@@ -8,10 +8,14 @@
 #include "wui_tk/dialog.h"
 #include "wui_tk/host_sdl3.h"
 
+#include <cstddef>
+#include <functional>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace wui_tk {
 
@@ -165,6 +169,9 @@ private:
 class WaylandResize {
 public:
     WaylandResize() noexcept = default;
+    WaylandResize(struct SDL_Window *window, bool mailbox) noexcept {
+        (void)init(window, mailbox);
+    }
     ~WaylandResize() noexcept { wui_tk_wayland_resize_destroy(&m_wr); }
 
     WaylandResize(const WaylandResize &) = delete;
@@ -195,6 +202,14 @@ public:
     }
     void end_frame(uint64_t elapsed_ns) noexcept { wui_tk_wayland_resize_end_frame(&m_wr, elapsed_ns); }
 
+    /* AutoEdit-compatible PascalCase aliases. */
+    [[nodiscard]] bool IsActive() const noexcept { return is_active(); }
+    [[nodiscard]] int32_t WaitMs() const noexcept { return wait_ms(); }
+    int32_t Update(bool size_pending) noexcept { return update(size_pending); }
+    void InvalidateTiming() noexcept { invalidate_timing(); }
+    const char *BeginFrame(bool size_pending) noexcept { return begin_frame(size_pending); }
+    void EndFrame(uint64_t elapsed_ns) noexcept { end_frame(elapsed_ns); }
+
 private:
     wui_tk_wayland_resize m_wr{};
 };
@@ -203,6 +218,18 @@ private:
 class WindowChrome {
 public:
     WindowChrome() noexcept = default;
+    explicit WindowChrome(
+        struct SDL_Window *window,
+        bool custom_decorations,
+        const wui_tk_window_decoration_layout *optional_layout = nullptr) noexcept {
+        (void)init(window, custom_decorations, optional_layout);
+    }
+    WindowChrome(
+        struct SDL_Window *window,
+        bool custom_decorations,
+        const wui_tk_window_decoration_layout &layout) noexcept {
+        (void)init(window, custom_decorations, &layout);
+    }
     ~WindowChrome() noexcept { wui_tk_window_chrome_destroy(&m_wc); }
 
     WindowChrome(const WindowChrome &) = delete;
@@ -277,77 +304,196 @@ public:
         wui_tk_window_chrome_process_event(&m_wc, event);
     }
 
+    /* AutoEdit-compatible PascalCase aliases using active theme scale and current imm context. */
+    [[nodiscard]] bool IsCustom() const noexcept { return is_custom(); }
+    [[nodiscard]] wui_tk_window_decoration_layout GetDecorationLayout() const noexcept { return layout(); }
+    [[nodiscard]] bool AreWindowControlsOnLeft() const noexcept { return controls_on_left(); }
+    void BeginFrame(float title_bar_height) noexcept { begin_frame(title_bar_height); }
+    void AddInteractiveItem() noexcept {
+        wui_tk_window_chrome_add_interactive_item(&m_wc, wui_tk_imm_current());
+    }
+    void AddInteractiveRect(wui_tk_vec2f min, wui_tk_vec2f max) noexcept { add_interactive_rect(min, max); }
+    void EndFrame(bool draggable) noexcept { end_frame(draggable, wui_tk_theme_scale()); }
+    [[nodiscard]] float GetWindowControlsWidth() const noexcept {
+        return controls_width(wui_tk_theme_scale());
+    }
+    bool DrawWindowControls(
+        wui_tk_vec2f origin,
+        float height,
+        detail::StrArg minimize_tooltip = {},
+        detail::StrArg maximize_tooltip = {},
+        detail::StrArg restore_tooltip = {},
+        detail::StrArg close_tooltip = {}) noexcept {
+        return wui_tk_window_chrome_draw_controls(
+            &m_wc, wui_tk_imm_current(), origin, height,
+            minimize_tooltip.c_str(), maximize_tooltip.c_str(),
+            restore_tooltip.c_str(), close_tooltip.c_str());
+    }
+    [[nodiscard]] bool IsMaximized() const noexcept { return is_maximized(); }
+    void ToggleMaximized() noexcept { toggle_maximized(); }
+    [[nodiscard]] bool IsFullscreen() const noexcept { return is_fullscreen(); }
+    void ToggleFullscreen() noexcept { toggle_fullscreen(); }
+    [[nodiscard]] bool HasPendingTooltip(double now_seconds) const noexcept {
+        return has_pending_tooltip(now_seconds);
+    }
+    void ProcessEvent(const union SDL_Event &event) noexcept { process_event(&event); }
+    [[nodiscard]] wui_tk_window_hit_area HitTest(float x, float y) noexcept { return hit_test(x, y); }
+
 private:
     wui_tk_window_chrome m_wc{};
 };
 
-/* Move-only RAII wrapper around wui_tk_menu_popup. */
+/* Move-only RAII wrapper around wui_tk_menu_popup with lambda support and leak-free closure storage. */
 class MenuPopup {
+private:
+    struct ActionSlot {
+        std::function<void()> fn;
+    };
+
+    struct ActionBag {
+        std::vector<std::unique_ptr<ActionSlot>> slots;
+    };
+
+    struct SubmenuState {
+        std::shared_ptr<ActionBag> bag;
+        const std::function<void(MenuPopup &)> *build = nullptr;
+    };
+
+    MenuPopup(
+        wui_tk_menu_popup *borrowed,
+        wui_tk_imm_ctx *bound_imm,
+        std::shared_ptr<ActionBag> bag) noexcept
+        : m_borrow_ptr(borrowed),
+          m_bound_imm(bound_imm),
+          m_borrowed(true),
+          m_bag(std::move(bag)) {}
+
 public:
     MenuPopup() noexcept = default;
-    explicit MenuPopup(std::string_view id) noexcept { (void)init(id); }
-    ~MenuPopup() noexcept { wui_tk_menu_popup_destroy(&m_menu); }
+    explicit MenuPopup(detail::StrArg id) noexcept { (void)init(id); }
+    ~MenuPopup() noexcept {
+        if (!m_borrowed) {
+            wui_tk_menu_popup_destroy(&m_menu);
+        }
+    }
 
     MenuPopup(const MenuPopup &) = delete;
     MenuPopup &operator=(const MenuPopup &) = delete;
 
     MenuPopup(MenuPopup &&other) noexcept
-        : m_menu(std::exchange(other.m_menu, wui_tk_menu_popup{})) {}
+        : m_menu(std::exchange(other.m_menu, wui_tk_menu_popup{})),
+          m_borrow_ptr(std::exchange(other.m_borrow_ptr, nullptr)),
+          m_bound_imm(std::exchange(other.m_bound_imm, nullptr)),
+          m_borrowed(std::exchange(other.m_borrowed, false)),
+          m_bag(std::move(other.m_bag)) {}
 
     MenuPopup &operator=(MenuPopup &&other) noexcept {
         if (this != &other) {
-            wui_tk_menu_popup_destroy(&m_menu);
+            if (!m_borrowed) {
+                wui_tk_menu_popup_destroy(&m_menu);
+            }
             m_menu = std::exchange(other.m_menu, wui_tk_menu_popup{});
+            m_borrow_ptr = std::exchange(other.m_borrow_ptr, nullptr);
+            m_bound_imm = std::exchange(other.m_bound_imm, nullptr);
+            m_borrowed = std::exchange(other.m_borrowed, false);
+            m_bag = std::move(other.m_bag);
         }
         return *this;
     }
 
-    [[nodiscard]] wui_tk_status init(std::string_view id) noexcept {
-        return wui_tk_menu_popup_init(&m_menu, to_str(id));
+    [[nodiscard]] wui_tk_status init(detail::StrArg id) noexcept {
+        if (m_borrowed) {
+            m_borrow_ptr = nullptr;
+            m_bound_imm = nullptr;
+            m_borrowed = false;
+        }
+        m_bag.reset();
+        return wui_tk_menu_popup_init(&m_menu, id.c_str());
     }
 
-    bool begin_item(ImmContext &imm) noexcept {
-        return wui_tk_menu_popup_begin_item(&m_menu, imm.raw());
-    }
-    bool begin_at(ImmContext &imm, bool open) noexcept {
-        return wui_tk_menu_popup_begin_at(&m_menu, imm.raw(), open);
-    }
-    bool begin_title(ImmContext &imm, bool open) noexcept {
-        return wui_tk_menu_popup_begin_title(&m_menu, imm.raw(), open);
-    }
-    [[nodiscard]] bool is_native() const noexcept { return wui_tk_menu_popup_is_native(&m_menu); }
+    bool begin_item() noexcept { return begin_item_raw(active_imm()); }
+    bool begin_at(bool open) noexcept { return begin_at_raw(active_imm(), open); }
+    bool begin_title(bool open) noexcept { return begin_title_raw(active_imm(), open); }
+
+    bool begin_item(ImmContext &imm) noexcept { return begin_item_raw(imm.raw()); }
+    bool begin_at(ImmContext &imm, bool open) noexcept { return begin_at_raw(imm.raw(), open); }
+    bool begin_title(ImmContext &imm, bool open) noexcept { return begin_title_raw(imm.raw(), open); }
+    [[nodiscard]] bool is_native() const noexcept { return wui_tk_menu_popup_is_native(raw()); }
 
     void item(
         ImmContext &imm,
-        std::string_view label,
+        detail::StrArg label,
         wui_tk_menu_action_fn action,
         void *userdata = nullptr,
-        std::string_view shortcut = {},
+        detail::StrArg shortcut = {},
         bool checked = false,
         bool enabled = true,
-        std::string_view tooltip = {}) noexcept {
+        detail::StrArg tooltip = {}) noexcept {
         wui_tk_menu_popup_item(
-            &m_menu, imm.raw(), to_str(label), action, userdata, to_str(shortcut),
-            checked, enabled, to_str(tooltip));
+            raw(), imm.raw(), label.c_str(), action, userdata, shortcut.c_str(),
+            checked, enabled, tooltip.c_str());
+    }
+
+    void item(
+        ImmContext &imm,
+        detail::StrArg label,
+        std::function<void()> action,
+        detail::StrArg shortcut = {},
+        bool checked = false,
+        bool enabled = true,
+        detail::StrArg tooltip = {}) {
+        item_raw(imm.raw(), label, std::move(action), shortcut, checked, enabled, tooltip);
+    }
+
+    void item(
+        detail::StrArg label,
+        std::function<void()> action,
+        detail::StrArg shortcut = {},
+        bool checked = false,
+        bool enabled = true,
+        detail::StrArg tooltip = {}) {
+        item_raw(active_imm(), label, std::move(action), shortcut, checked, enabled, tooltip);
     }
 
     void submenu(
         ImmContext &imm,
-        std::string_view label,
+        detail::StrArg label,
         wui_tk_menu_submenu_fn build,
         void *userdata = nullptr,
         bool enabled = true) noexcept {
-        wui_tk_menu_popup_submenu(&m_menu, imm.raw(), to_str(label), build, userdata, enabled);
+        wui_tk_menu_popup_submenu(raw(), imm.raw(), label.c_str(), build, userdata, enabled);
     }
 
-    void separator(ImmContext &imm) noexcept { wui_tk_menu_popup_separator(&m_menu, imm.raw()); }
-    void label(ImmContext &imm, std::string_view text) noexcept {
-        wui_tk_menu_popup_label(&m_menu, imm.raw(), to_str(text));
+    void submenu(
+        ImmContext &imm,
+        detail::StrArg label,
+        const std::function<void(MenuPopup &)> &build,
+        bool enabled = true) {
+        submenu_raw(imm.raw(), label, build, enabled);
     }
-    void info(ImmContext &imm, std::string_view text) noexcept {
-        wui_tk_menu_popup_info(&m_menu, imm.raw(), to_str(text));
+
+    void submenu(
+        detail::StrArg label,
+        const std::function<void(MenuPopup &)> &build,
+        bool enabled = true) {
+        submenu_raw(active_imm(), label, build, enabled);
     }
-    void end(ImmContext &imm) noexcept { wui_tk_menu_popup_end(&m_menu, imm.raw()); }
+
+    void separator() noexcept { wui_tk_menu_popup_separator(raw(), active_imm()); }
+    void separator(ImmContext &imm) noexcept { wui_tk_menu_popup_separator(raw(), imm.raw()); }
+
+    void label(detail::StrArg text) noexcept { wui_tk_menu_popup_label(raw(), active_imm(), text.c_str()); }
+    void label(ImmContext &imm, detail::StrArg text) noexcept {
+        wui_tk_menu_popup_label(raw(), imm.raw(), text.c_str());
+    }
+
+    void info(detail::StrArg text) noexcept { wui_tk_menu_popup_info(raw(), active_imm(), text.c_str()); }
+    void info(ImmContext &imm, detail::StrArg text) noexcept {
+        wui_tk_menu_popup_info(raw(), imm.raw(), text.c_str());
+    }
+
+    void end() noexcept { end_raw(active_imm()); }
+    void end(ImmContext &imm) noexcept { end_raw(imm.raw()); }
 
     static void set_native_hooks(const wui_tk_host_sdl3_native_menu_hooks *hooks) noexcept {
         wui_tk_menu_set_native_hooks(hooks);
@@ -356,8 +502,142 @@ public:
     static void set_style(wui_tk_menu_style style) noexcept { wui_tk_menu_set_style(style); }
     [[nodiscard]] static bool uses_native() noexcept { return wui_tk_menu_uses_native(); }
 
+    /* AutoEdit-compatible PascalCase aliases forwarding directly to the snake_case API. */
+    bool BeginItem() noexcept { return begin_item(); }
+    bool BeginAt(bool open) noexcept { return begin_at(open); }
+    bool BeginTitle(bool open) noexcept { return begin_title(open); }
+    [[nodiscard]] bool IsNative() const noexcept { return is_native(); }
+    void Item(
+        detail::StrArg label_arg,
+        std::function<void()> action,
+        detail::StrArg shortcut = {},
+        bool checked = false,
+        bool enabled = true,
+        detail::StrArg tooltip = {}) {
+        item(label_arg, std::move(action), shortcut, checked, enabled, tooltip);
+    }
+    void Submenu(
+        detail::StrArg label_arg,
+        const std::function<void(MenuPopup &)> &build,
+        bool enabled = true) {
+        submenu(label_arg, build, enabled);
+    }
+    void Separator() noexcept { separator(); }
+    void Label(detail::StrArg text) noexcept { label(text); }
+    void Info(detail::StrArg text) noexcept { info(text); }
+    void End() noexcept { end(); }
+
 private:
+    [[nodiscard]] wui_tk_menu_popup *raw() noexcept {
+        return m_borrowed ? m_borrow_ptr : &m_menu;
+    }
+    [[nodiscard]] const wui_tk_menu_popup *raw() const noexcept {
+        return m_borrowed ? m_borrow_ptr : &m_menu;
+    }
+    [[nodiscard]] wui_tk_imm_ctx *active_imm() const noexcept {
+        return m_bound_imm ? m_bound_imm : wui_tk_imm_current();
+    }
+
+    ActionBag &ensure_bag() {
+        if (!m_bag) {
+            m_bag = std::make_shared<ActionBag>();
+        }
+        return *m_bag;
+    }
+
+    bool begin_item_raw(wui_tk_imm_ctx *imm) noexcept {
+        if (!m_borrowed) {
+            m_bag.reset();
+        }
+        return wui_tk_menu_popup_begin_item(raw(), imm);
+    }
+
+    bool begin_at_raw(wui_tk_imm_ctx *imm, bool open) noexcept {
+        if (!m_borrowed) {
+            m_bag.reset();
+        }
+        return wui_tk_menu_popup_begin_at(raw(), imm, open);
+    }
+
+    bool begin_title_raw(wui_tk_imm_ctx *imm, bool open) noexcept {
+        if (!m_borrowed) {
+            m_bag.reset();
+        }
+        return wui_tk_menu_popup_begin_title(raw(), imm, open);
+    }
+
+    void item_raw(
+        wui_tk_imm_ctx *imm,
+        detail::StrArg label_arg,
+        std::function<void()> action,
+        detail::StrArg shortcut,
+        bool checked,
+        bool enabled,
+        detail::StrArg tooltip) {
+        if (!action) {
+            wui_tk_menu_popup_item(
+                raw(), imm, label_arg.c_str(), nullptr, nullptr, shortcut.c_str(),
+                checked, enabled, tooltip.c_str());
+            return;
+        }
+        ActionBag &bag = ensure_bag();
+        auto slot = std::make_unique<ActionSlot>();
+        slot->fn = std::move(action);
+        ActionSlot *slot_ptr = slot.get();
+        bag.slots.push_back(std::move(slot));
+        wui_tk_menu_popup_item(
+            raw(), imm, label_arg.c_str(), &MenuPopup::invoke_slot_cb, slot_ptr,
+            shortcut.c_str(), checked, enabled, tooltip.c_str());
+    }
+
+    void submenu_raw(
+        wui_tk_imm_ctx *imm,
+        detail::StrArg label_arg,
+        const std::function<void(MenuPopup &)> &build,
+        bool enabled) {
+        if (!build) {
+            return;
+        }
+        ensure_bag();
+        SubmenuState st{ m_bag, &build };
+        wui_tk_menu_popup_submenu(
+            raw(), imm, label_arg.c_str(), &MenuPopup::submenu_cb, &st, enabled);
+    }
+
+    void end_raw(wui_tk_imm_ctx *imm) noexcept {
+        wui_tk_menu_popup_end(raw(), imm);
+        if (!m_borrowed && imm && m_bag && !m_bag->slots.empty()) {
+            auto *held = new std::shared_ptr<ActionBag>(std::move(m_bag));
+            wui_tk_imm_defer_action(imm, &MenuPopup::release_bag_cb, held);
+        }
+    }
+
+    static void invoke_slot_cb(void *userdata) {
+        auto *slot = static_cast<ActionSlot *>(userdata);
+        if (slot && slot->fn) {
+            slot->fn();
+        }
+    }
+
+    static void release_bag_cb(void *userdata) {
+        auto *held = static_cast<std::shared_ptr<ActionBag> *>(userdata);
+        delete held;
+    }
+
+    static void submenu_cb(wui_tk_menu_popup *c_menu, wui_tk_imm_ctx *imm, void *userdata) {
+        auto *st = static_cast<SubmenuState *>(userdata);
+        if (!st || !st->build || !*st->build) {
+            return;
+        }
+        MenuPopup sub(c_menu, imm, st->bag);
+        (*st->build)(sub);
+    }
+
     wui_tk_menu_popup m_menu{};
+    wui_tk_menu_popup *m_borrow_ptr = nullptr;
+    wui_tk_imm_ctx *m_bound_imm = nullptr;
+    bool m_borrowed = false;
+    std::shared_ptr<ActionBag> m_bag;
 };
 
 namespace dialog {

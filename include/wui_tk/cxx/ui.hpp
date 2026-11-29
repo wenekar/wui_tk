@@ -23,6 +23,25 @@
 
 namespace wui_tk {
 
+namespace detail {
+
+/* Nullable string argument accepting const char*, nullptr, string_view, or std::string safely. */
+struct StrArg {
+    std::string_view sv{};
+
+    constexpr StrArg() noexcept = default;
+    constexpr StrArg(std::nullptr_t) noexcept {}
+    constexpr StrArg(std::string_view s) noexcept : sv(s) {}
+    StrArg(const char *s) noexcept : sv(s ? std::string_view(s) : std::string_view{}) {}
+    StrArg(const std::string &s) noexcept : sv(s) {}
+
+    [[nodiscard]] constexpr wui_tk_str c_str() const noexcept {
+        return wui_tk_str{ sv.empty() ? nullptr : sv.data(), sv.size() };
+    }
+};
+
+} /* namespace detail */
+
 /* Distributes delta remaining_space across 1D flex items matching layout water-filling rules. */
 inline float flex_distribute_space(
     std::span<wui_tk_flex_item> items,
@@ -617,6 +636,41 @@ public:
     [[nodiscard]] wui_tk_rect2f last_item_rect() const noexcept {
         return wui_tk_imm_last_item_rect(&m_ctx);
     }
+    [[nodiscard]] wui_tk_id last_item_id() const noexcept {
+        return wui_tk_imm_last_item_id(&m_ctx);
+    }
+    [[nodiscard]] wui_tk_id hovered_id() const noexcept { return wui_tk_imm_hovered_id(&m_ctx); }
+    [[nodiscard]] wui_tk_id prev_hovered_id() const noexcept { return wui_tk_imm_prev_hovered_id(&m_ctx); }
+    [[nodiscard]] wui_tk_id active_id() const noexcept { return wui_tk_imm_active_id(&m_ctx); }
+    [[nodiscard]] wui_tk_id prev_active_id() const noexcept { return wui_tk_imm_prev_active_id(&m_ctx); }
+    [[nodiscard]] wui_tk_id focused_field_id() const noexcept {
+        return wui_tk_imm_focused_field_id(&m_ctx);
+    }
+    [[nodiscard]] bool wants_keyboard_capture() const noexcept {
+        return wui_tk_imm_wants_keyboard_capture(&m_ctx);
+    }
+    [[nodiscard]] bool is_item_hovered(bool allow_when_disabled = false) const noexcept {
+        return wui_tk_imm_is_item_hovered(&m_ctx, allow_when_disabled);
+    }
+    [[nodiscard]] bool is_item_active() const noexcept { return wui_tk_imm_is_item_active(&m_ctx); }
+    [[nodiscard]] bool is_item_clicked(wui_tk_mouse_button btn = WUI_TK_MOUSE_LEFT) const noexcept {
+        return wui_tk_imm_is_item_clicked(&m_ctx, btn);
+    }
+    [[nodiscard]] bool is_item_deactivated() const noexcept {
+        return wui_tk_imm_is_item_deactivated(&m_ctx);
+    }
+    [[nodiscard]] bool is_item_deactivated_after_edit() const noexcept {
+        return wui_tk_imm_is_item_deactivated_after_edit(&m_ctx);
+    }
+    [[nodiscard]] float delta_time() const noexcept { return wui_tk_imm_delta_time(&m_ctx); }
+    [[nodiscard]] uint32_t now_ms() const noexcept { return wui_tk_imm_now_ms(&m_ctx); }
+    [[nodiscard]] double time_seconds() const noexcept { return wui_tk_imm_time_seconds(&m_ctx); }
+    [[nodiscard]] uint64_t frame_index() const noexcept { return wui_tk_imm_frame_index(&m_ctx); }
+    [[nodiscard]] wui_tk_slice *active_slice() const noexcept { return wui_tk_imm_active_slice(&m_ctx); }
+    [[nodiscard]] wui_tk_cursor cursor() const noexcept { return wui_tk_imm_cursor(&m_ctx); }
+    void set_cursor(wui_tk_cursor cursor) noexcept { wui_tk_imm_set_cursor(&m_ctx, cursor); }
+    void set_current() noexcept { wui_tk_imm_set_current(&m_ctx); }
+
     [[nodiscard]] std::span<const wui_tk_audit_entry> audit_entries() const noexcept {
         size_t count = 0;
         const wui_tk_audit_entry *ptr = wui_tk_imm_audit_entries(&m_ctx, &count);

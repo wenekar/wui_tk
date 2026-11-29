@@ -14,4 +14,6 @@
 #  endif
 #endif
 
+#include "wui_tk/cxx/imm_dsl.hpp"
+
 #endif /* WUI_TK_CXX_HPP */
