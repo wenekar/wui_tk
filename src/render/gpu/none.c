@@ -1,0 +1,177 @@
+/* No-GPU stub implementing wui_tk_gpu_* when Vulkan and Metal are disabled. */
+
+#include "wui_tk/gpu.h"
+
+#include <stddef.h>
+
+wui_tk_gpu_context *wui_tk_gpu_create(const wui_tk_gpu_desc *desc) {
+    (void)desc;
+    return NULL;
+}
+
+void wui_tk_gpu_destroy(wui_tk_gpu_context *ctx) {
+    (void)ctx;
+}
+
+wui_tk_gpu_backend_kind wui_tk_gpu_backend(const wui_tk_gpu_context *ctx) {
+    (void)ctx;
+    return WUI_TK_GPU_BACKEND_NONE;
+}
+
+bool wui_tk_gpu_is_software(const wui_tk_gpu_context *ctx) {
+    (void)ctx;
+    return false;
+}
+
+wui_tk_str wui_tk_gpu_description(const wui_tk_gpu_context *ctx) {
+    (void)ctx;
+    return wui_tk_str_from(NULL, 0);
+}
+
+void *wui_tk_gpu_native_device(const wui_tk_gpu_context *ctx) {
+    (void)ctx;
+    return NULL;
+}
+
+uint64_t wui_tk_gpu_submitted_serial(const wui_tk_gpu_context *ctx) {
+    (void)ctx;
+    return 0u;
+}
+
+uint64_t wui_tk_gpu_completed_serial(const wui_tk_gpu_context *ctx) {
+    (void)ctx;
+    return 0u;
+}
+
+bool wui_tk_gpu_wait_serial(wui_tk_gpu_context *ctx, uint64_t serial, uint64_t timeout_ns) {
+    (void)ctx;
+    (void)serial;
+    (void)timeout_ns;
+    return false;
+}
+
+void wui_tk_gpu_collect_retirements(wui_tk_gpu_context *ctx) {
+    (void)ctx;
+}
+
+size_t wui_tk_gpu_pending_retirement_count(const wui_tk_gpu_context *ctx) {
+    (void)ctx;
+    return 0u;
+}
+
+wui_tk_image_handle wui_tk_gpu_create_image(
+    wui_tk_gpu_context *ctx, const wui_tk_image_desc *desc) {
+    (void)ctx;
+    (void)desc;
+    return wui_tk_image_handle_nil();
+}
+
+wui_tk_status wui_tk_gpu_update_image(
+    wui_tk_gpu_context *ctx, wui_tk_image_handle handle, const wui_tk_image_desc *desc) {
+    (void)ctx;
+    (void)handle;
+    (void)desc;
+    return WUI_TK_ERR_UNSUPPORTED;
+}
+
+wui_tk_image_handle wui_tk_gpu_register_external_vk(
+    wui_tk_gpu_context *ctx, const wui_tk_external_vk_image_desc *desc) {
+    (void)ctx;
+    (void)desc;
+    return wui_tk_image_handle_nil();
+}
+
+void wui_tk_gpu_retire_image(wui_tk_gpu_context *ctx, wui_tk_image_handle handle) {
+    (void)ctx;
+    (void)handle;
+}
+
+bool wui_tk_gpu_is_image_valid(
+    const wui_tk_gpu_context *ctx, wui_tk_image_handle handle) {
+    (void)ctx;
+    (void)handle;
+    return false;
+}
+
+wui_tk_status wui_tk_gpu_sync_glyph_atlas(
+    wui_tk_gpu_context *ctx, const wui_tk_glyph_atlas_view *atlas) {
+    (void)ctx;
+    (void)atlas;
+    return WUI_TK_ERR_UNSUPPORTED;
+}
+
+wui_tk_status wui_tk_gpu_upload_waveform_peaks(
+    wui_tk_gpu_context *ctx, const uint16_t *peaks, size_t peak_count) {
+    (void)ctx;
+    (void)peaks;
+    (void)peak_count;
+    return WUI_TK_ERR_UNSUPPORTED;
+}
+
+void wui_tk_gpu_set_late_latch(
+    wui_tk_gpu_context *ctx, wui_tk_late_latch_fn fn, void *user) {
+    (void)ctx;
+    (void)fn;
+    (void)user;
+}
+
+wui_tk_gpu_target *wui_tk_gpu_target_create(
+    wui_tk_gpu_context *ctx, const wui_tk_gpu_target_desc *desc) {
+    (void)ctx;
+    (void)desc;
+    return NULL;
+}
+
+void wui_tk_gpu_target_destroy(wui_tk_gpu_target *target) {
+    (void)target;
+}
+
+wui_tk_status wui_tk_gpu_target_resize(
+    wui_tk_gpu_target *target, uint32_t width, uint32_t height) {
+    (void)target;
+    (void)width;
+    (void)height;
+    return WUI_TK_ERR_UNSUPPORTED;
+}
+
+wui_tk_status wui_tk_gpu_target_present(
+    wui_tk_gpu_target *target, const wui_tk_scene *scene,
+    float dpr, wui_tk_color clear, uint32_t frame_time_ms) {
+    (void)target;
+    (void)scene;
+    (void)dpr;
+    (void)clear;
+    (void)frame_time_ms;
+    return WUI_TK_ERR_UNSUPPORTED;
+}
+
+wui_tk_status wui_tk_gpu_render_offscreen(
+    wui_tk_gpu_context *ctx, const wui_tk_scene *scene,
+    uint32_t width, uint32_t height, float dpr, wui_tk_color clear,
+    uint8_t *out_rgba8, size_t out_bytes) {
+    (void)ctx;
+    (void)scene;
+    (void)width;
+    (void)height;
+    (void)dpr;
+    (void)clear;
+    (void)out_rgba8;
+    (void)out_bytes;
+    return WUI_TK_ERR_UNSUPPORTED;
+}
+
+wui_tk_status wui_tk_gpu_render_offscreen_at(
+    wui_tk_gpu_context *ctx, const wui_tk_scene *scene,
+    uint32_t width, uint32_t height, float dpr, wui_tk_color clear,
+    uint32_t frame_time_ms, uint8_t *out_rgba8, size_t out_bytes) {
+    (void)ctx;
+    (void)scene;
+    (void)width;
+    (void)height;
+    (void)dpr;
+    (void)clear;
+    (void)frame_time_ms;
+    (void)out_rgba8;
+    (void)out_bytes;
+    return WUI_TK_ERR_UNSUPPORTED;
+}

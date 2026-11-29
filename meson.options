@@ -1,0 +1,55 @@
+option(
+    'vulkan_render',
+    type: 'feature',
+    value: 'auto',
+    description: 'Build the Vulkan 1.3 GPU rendering backend.',
+)
+option(
+    'cpu_render',
+    type: 'feature',
+    value: 'auto',
+    description: 'Build the SIMD CPU scene rasterizer.',
+)
+option(
+    'cell_grid',
+    type: 'feature',
+    value: 'auto',
+    description: 'Build the incremental cell-grid damage planner and surface cache.',
+)
+option(
+    'host_yasl',
+    type: 'feature',
+    value: 'auto',
+    description: 'Build the YASL desktop window host adapter.',
+)
+option(
+    'host_sdl3',
+    type: 'feature',
+    value: 'auto',
+    description: 'Build the SDL3 window, event, clipboard, IME, and menu host adapter.',
+)
+option(
+    'font_backend',
+    type: 'combo',
+    choices: ['auto', 'freetype', 'coretext', 'directwrite'],
+    value: 'auto',
+    description: 'Select the font shaping and rasterization backend.',
+)
+option(
+    'json',
+    type: 'feature',
+    value: 'auto',
+    description: 'Enable yyjson look-pack loading and view description JSON output.',
+)
+option(
+    'accessibility',
+    type: 'feature',
+    value: 'auto',
+    description: 'Enable AccessKit accessibility tree integration.',
+)
+option(
+    'tests',
+    type: 'boolean',
+    value: false,
+    description: 'Build and register unit and FFI tests.',
+)

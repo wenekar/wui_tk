@@ -1,0 +1,489 @@
+/* Unit and offscreen rendering tests for wui_tk GPU, CPU SIMD, and cell-grid renderers. */
+
+#include "wui_tk/gpu.h"
+#include "wui_tk/grid.h"
+#include "wui_tk/palette.h"
+#include "wui_tk/render.h"
+#include "wui_tk/scene.h"
+
+#include "base/png.h"
+
+#include <assert.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static void assert_pixel_near(const uint8_t *rgba, uint32_t w, uint32_t x, uint32_t y,
+                              uint8_t er, uint8_t eg, uint8_t eb, uint8_t ea, int tol) {
+    const uint8_t *p = rgba + ((size_t)y * (size_t)w + (size_t)x) * 4u;
+    int dr = abs((int)p[0] - (int)er);
+    int dg = abs((int)p[1] - (int)eg);
+    int db = abs((int)p[2] - (int)eb);
+    int da = abs((int)p[3] - (int)ea);
+    if (!(dr <= tol && dg <= tol && db <= tol && da <= tol)) {
+        fprintf(stderr, "pixel mismatch at (%u, %u): got (%u, %u, %u, %u), expected (%u, %u, %u, %u)\n",
+                x, y, p[0], p[1], p[2], p[3], er, eg, eb, ea);
+    }
+    assert(dr <= tol && dg <= tol && db <= tol && da <= tol);
+}
+
+typedef struct late_latch_state {
+    uint32_t calls;
+    uint32_t last_time_ms;
+    float shift_x;
+} late_latch_state;
+
+static void on_late_latch(void *user, wui_tk_scene *scene, uint32_t frame_time_ms) {
+    late_latch_state *st = (late_latch_state *)user;
+    st->calls++;
+    st->last_time_ms = frame_time_ms;
+    if (scene && scene->xform_count > 1u) {
+        scene->xforms[1].dx += st->shift_x;
+    }
+}
+
+static void build_test_atlas(uint8_t *atlas_px, uint32_t w, uint32_t h,
+                             wui_tk_glyph_atlas_view *out_view) {
+    memset(atlas_px, 0, (size_t)w * (size_t)h);
+    /* Paint a crisp 16x16 glyph block at [8..24) x [8..24). */
+    for (uint32_t y = 8u; y < 24u; y++) {
+        for (uint32_t x = 8u; x < 24u; x++) {
+            bool border = (x < 11u || x >= 21u || y < 11u || (y >= 15u && y < 18u));
+            atlas_px[(size_t)y * w + x] = border ? 255u : 64u;
+        }
+    }
+    *out_view = (wui_tk_glyph_atlas_view){
+        .width = w,
+        .height = h,
+        .format = WUI_TK_GLYPH_ATLAS_R8,
+        .stride_bytes = w,
+        .pixels = wui_tk_bytes_from(atlas_px, (size_t)w * (size_t)h),
+        .upload_serial = 1u,
+    };
+}
+
+static void populate_demo_scene(wui_tk_scene *scene, wui_tk_rect2f viewport) {
+    assert(wui_tk_scene_reset(scene, viewport) == WUI_TK_OK);
+
+    /* Shadow behind rounded rect */
+    assert(wui_tk_scene_add_shadow(
+        scene, wui_tk_rect2f_make(24.0f, 24.0f, 120.0f, 60.0f),
+        8.0f, 10.0f, wui_tk_rgba(0, 0, 0, 140)) == WUI_TK_OK);
+
+    /* Rounded SDF rect with border */
+    assert(wui_tk_scene_add_rect(
+        scene, wui_tk_rect2f_make(24.0f, 24.0f, 120.0f, 60.0f),
+        wui_tk_rgb(44, 102, 188), 8.0f, wui_tk_rgb(220, 230, 245), 2.0f,
+        WUI_TK_CORNER_ALL) == WUI_TK_OK);
+
+    /* Rotatable chevron */
+    assert(wui_tk_scene_add_chevron(
+        scene, wui_tk_vec2f_make(190.0f, 54.0f), 20.0f, 0.0f,
+        wui_tk_rgb(240, 240, 245), 2.5f) == WUI_TK_OK);
+
+    /* NLE playhead cap */
+    assert(wui_tk_scene_add_playhead_cap(
+        scene, wui_tk_vec2f_make(250.0f, 24.0f), 20.0f, 24.0f,
+        wui_tk_rgb(235, 76, 76)) == WUI_TK_OK);
+
+    /* Glyph quad referencing [8..24) x [8..24) inside a 64x64 atlas */
+    wui_tk_instance glyph = {0};
+    glyph.x = 32.0f;
+    glyph.y = 112.0f;
+    glyph.width = 32.0f;
+    glyph.height = 32.0f;
+    glyph.uv_min_x = wui_tk_to_unorm16(8.0f / 64.0f);
+    glyph.uv_min_y = wui_tk_to_unorm16(8.0f / 64.0f);
+    glyph.uv_max_x = wui_tk_to_unorm16(24.0f / 64.0f);
+    glyph.uv_max_y = wui_tk_to_unorm16(24.0f / 64.0f);
+    glyph.fill_from = wui_tk_rgb(245, 220, 80);
+    glyph.fill_to = glyph.fill_from;
+    glyph.kind_and_corners = wui_tk_pack_kind_and_corners(WUI_TK_PRIM_GLYPH, 0u);
+    glyph.easing_and_texture = wui_tk_pack_easing_and_texture(WUI_TK_EASING_LINEAR, 0u);
+    assert(wui_tk_scene_add_instance(scene, glyph) == WUI_TK_OK);
+
+    /* Waveform rect */
+    wui_tk_waveform_draw wf = { 0u, 32u, 0.0f, 0.25f };
+    assert(wui_tk_scene_add_waveform(
+        scene, wui_tk_rect2f_make(96.0f, 112.0f, 128.0f, 36.0f),
+        wf, wui_tk_rgb(102, 204, 153), 1.0f) == WUI_TK_OK);
+
+    /* Spinner */
+    assert(wui_tk_scene_add_spinner(
+        scene, wui_tk_vec2f_make(264.0f, 130.0f), 14.0f, 3.0f,
+        wui_tk_rgb(90, 170, 255)) == WUI_TK_OK);
+
+    assert(wui_tk_scene_is_valid(scene));
+}
+
+static void test_gpu_fallback_texture_and_retirement(wui_tk_gpu_context *ctx) {
+    /* 1. Handle {0, 0} fallback texture lookup -> 1x1 white multiplied by tint. */
+    wui_tk_scene scene = {0};
+    assert(wui_tk_scene_reset(&scene, wui_tk_rect2f_make(0.0f, 0.0f, 64.0f, 64.0f)) == WUI_TK_OK);
+
+    wui_tk_instance nil_tex = {0};
+    nil_tex.x = 8.0f;
+    nil_tex.y = 8.0f;
+    nil_tex.width = 32.0f;
+    nil_tex.height = 32.0f;
+    nil_tex.uv_max_x = 65535u;
+    nil_tex.uv_max_y = 65535u;
+    nil_tex.fill_from = wui_tk_rgb(40, 120, 200);
+    nil_tex.fill_to = nil_tex.fill_from;
+    nil_tex.kind_and_corners = wui_tk_pack_kind_and_corners(WUI_TK_PRIM_TEXTURED, WUI_TK_CORNER_NONE);
+    nil_tex.easing_and_texture = wui_tk_pack_easing_and_texture(WUI_TK_EASING_LINEAR, 0u);
+    assert(wui_tk_scene_add_instance(&scene, nil_tex) == WUI_TK_OK);
+
+    uint8_t buf[64 * 64 * 4];
+    memset(buf, 0, sizeof(buf));
+    wui_tk_color clear = wui_tk_rgb(17, 17, 18);
+    assert(wui_tk_gpu_render_offscreen(ctx, &scene, 64u, 64u, 1.0f, clear, buf, sizeof(buf)) == WUI_TK_OK);
+    assert_pixel_near(buf, 64u, 24u, 24u, 40, 120, 200, 255, 1);
+    assert_pixel_near(buf, 64u, 2u, 2u, 17, 17, 18, 255, 1);
+
+    /* 2. Create real RGBA8 image, render, update, retire, and verify retirement ring cleanup. */
+    uint8_t img_px[4 * 4 * 4];
+    for (size_t i = 0u; i < 16u; i++) {
+        img_px[i * 4u + 0u] = 200u;
+        img_px[i * 4u + 1u] = 50u;
+        img_px[i * 4u + 2u] = 80u;
+        img_px[i * 4u + 3u] = 255u;
+    }
+    wui_tk_image_desc idesc = {
+        .width = 4u,
+        .height = 4u,
+        .format = WUI_TK_IMAGE_FORMAT_RGBA8,
+        .pixels = wui_tk_bytes_from(img_px, sizeof(img_px)),
+    };
+    wui_tk_image_handle img = wui_tk_gpu_create_image(ctx, &idesc);
+    assert(!wui_tk_image_handle_is_nil(img));
+    assert(wui_tk_gpu_is_image_valid(ctx, img));
+
+    assert(wui_tk_scene_reset(&scene, wui_tk_rect2f_make(0.0f, 0.0f, 64.0f, 64.0f)) == WUI_TK_OK);
+    assert(wui_tk_scene_add_image(
+        &scene, wui_tk_rect2f_make(12.0f, 12.0f, 24.0f, 24.0f),
+        img, wui_tk_rect2f_make(0.0f, 0.0f, 1.0f, 1.0f),
+        wui_tk_rgb(255, 255, 255), 0.0f, false) == WUI_TK_OK);
+    assert(wui_tk_gpu_render_offscreen(ctx, &scene, 64u, 64u, 1.0f, clear, buf, sizeof(buf)) == WUI_TK_OK);
+    assert_pixel_near(buf, 64u, 24u, 24u, 200, 50, 80, 255, 1);
+
+    /* Update RGBA8 image pixels in-place and re-verify rendered pixel color. */
+    for (size_t i = 0u; i < 16u; i++) {
+        img_px[i * 4u + 0u] = 30u;
+        img_px[i * 4u + 1u] = 210u;
+        img_px[i * 4u + 2u] = 110u;
+        img_px[i * 4u + 3u] = 255u;
+    }
+    idesc.pixels = wui_tk_bytes_from(img_px, sizeof(img_px));
+    assert(wui_tk_gpu_update_image(ctx, img, &idesc) == WUI_TK_OK);
+    assert(wui_tk_gpu_render_offscreen(ctx, &scene, 64u, 64u, 1.0f, clear, buf, sizeof(buf)) == WUI_TK_OK);
+    assert_pixel_near(buf, 64u, 24u, 24u, 30, 210, 110, 255, 1);
+
+    /* Invalid external VkImageView descriptor safely returns nil handle. */
+    wui_tk_external_vk_image_desc bad_ext = {0};
+    assert(wui_tk_image_handle_is_nil(wui_tk_gpu_register_external_vk(ctx, &bad_ext)));
+    assert(wui_tk_image_handle_is_nil(wui_tk_gpu_register_external_vk(ctx, NULL)));
+
+    /* Retire handle -> becomes invalid immediately; retirement ring collects on completion. */
+    wui_tk_gpu_retire_image(ctx, img);
+    assert(!wui_tk_gpu_is_image_valid(ctx, img));
+    assert(wui_tk_gpu_wait_serial(ctx, wui_tk_gpu_submitted_serial(ctx), UINT64_MAX));
+    wui_tk_gpu_collect_retirements(ctx);
+    assert(wui_tk_gpu_pending_retirement_count(ctx) == 0u);
+
+    /* Rendering again with the stale handle safely falls back to 1x1 white (white * white). */
+    assert(wui_tk_gpu_render_offscreen(ctx, &scene, 64u, 64u, 1.0f, clear, buf, sizeof(buf)) == WUI_TK_OK);
+    assert_pixel_near(buf, 64u, 24u, 24u, 255, 255, 255, 255, 1);
+
+    wui_tk_scene_destroy(&scene);
+}
+
+static void test_gpu_offscreen_smoke_and_stability(wui_tk_gpu_context *ctx) {
+    const uint32_t W = 320u;
+    const uint32_t H = 180u;
+    const size_t bytes = (size_t)W * (size_t)H * 4u;
+
+    uint8_t atlas_px[64u * 64u];
+    wui_tk_glyph_atlas_view atlas = {0};
+    build_test_atlas(atlas_px, 64u, 64u, &atlas);
+    assert(wui_tk_gpu_sync_glyph_atlas(ctx, &atlas) == WUI_TK_OK);
+
+    uint16_t peaks[32];
+    for (uint32_t i = 0u; i < 32u; i++) {
+        peaks[i] = (uint16_t)(16000u + (i % 8u) * 6000u);
+    }
+    assert(wui_tk_gpu_upload_waveform_peaks(ctx, peaks, 32u) == WUI_TK_OK);
+
+    wui_tk_scene scene = {0};
+    populate_demo_scene(&scene, wui_tk_rect2f_make(0.0f, 0.0f, (float)W, (float)H));
+
+    uint8_t *gpu_px = (uint8_t *)calloc(1u, bytes);
+    assert(gpu_px != NULL);
+    wui_tk_color clear = wui_tk_rgb(20, 22, 26);
+
+    assert(wui_tk_gpu_render_offscreen_at(
+        ctx, &scene, W, H, 1.0f, clear, 250u, gpu_px, bytes) == WUI_TK_OK);
+
+    /* Verify non-zero deterministic RGBA output across primitives. */
+    assert_pixel_near(gpu_px, W, 2u, 2u, 20, 22, 26, 255, 1);        /* clear */
+    assert_pixel_near(gpu_px, W, 84u, 54u, 44, 102, 188, 255, 2);    /* rounded rect fill */
+    assert_pixel_near(gpu_px, W, 250u, 32u, 235, 76, 76, 255, 2);    /* playhead cap */
+    assert_pixel_near(gpu_px, W, 193u, 54u, 240, 240, 245, 255, 2);  /* chevron tip interior */
+    assert_pixel_near(gpu_px, W, 34u, 114u, 245, 220, 80, 255, 2);   /* glyph solid border */
+    assert_pixel_near(gpu_px, W, 160u, 130u, 102, 204, 153, 255, 2); /* waveform center */
+
+    assert(wui_tk_png_write_rgba8(
+        "/tmp/wui_tk_render_smoke.png", gpu_px,
+        wui_tk_vec2i_make((int32_t)W, (int32_t)H), (int32_t)(W * 4u)));
+
+    /* Verify 10-frame cursor hover/drag stability using rebased retained slices. */
+    wui_tk_slice hover_slice = {0};
+    assert(wui_tk_slice_reset(&hover_slice, wui_tk_rect2f_make(0.0f, 0.0f, 160.0f, 80.0f)) == WUI_TK_OK);
+    assert(wui_tk_slice_add_rect(
+        &hover_slice, wui_tk_rect2f_make(4.0f, 4.0f, 120.0f, 36.0f),
+        wui_tk_rgb(60, 110, 210), 6.0f, wui_tk_rgb(230, 235, 245), 1.5f,
+        WUI_TK_CORNER_ALL) == WUI_TK_OK);
+    assert(wui_tk_slice_add_chevron(
+        &hover_slice, wui_tk_vec2f_make(140.0f, 22.0f), 16.0f, 90.0f,
+        wui_tk_rgb(240, 240, 245), 2.0f) == WUI_TK_OK);
+    assert(wui_tk_slice_add_playhead_cap(
+        &hover_slice, wui_tk_vec2f_make(60.0f, 46.0f), 14.0f, 18.0f,
+        wui_tk_rgb(240, 80, 80)) == WUI_TK_OK);
+    assert(wui_tk_slice_is_valid(&hover_slice));
+
+    uint8_t *ref_frame = (uint8_t *)calloc(1u, bytes);
+    uint8_t *cur_frame = (uint8_t *)calloc(1u, bytes);
+    assert(ref_frame != NULL && cur_frame != NULL);
+
+    for (uint32_t frame = 0u; frame < 10u; frame++) {
+        wui_tk_scene steady = {0};
+        assert(wui_tk_scene_reset(&steady, wui_tk_rect2f_make(0.0f, 0.0f, (float)W, (float)H)) == WUI_TK_OK);
+        assert(wui_tk_slice_commit_translated(
+            &steady, &hover_slice, wui_tk_vec2f_make(40.0f, 30.0f),
+            wui_tk_rect2f_make(40.0f, 30.0f, 160.0f, 80.0f)) == WUI_TK_OK);
+        assert(wui_tk_gpu_render_offscreen_at(
+            ctx, &steady, W, H, 1.0f, clear, 1000u + frame * 16u,
+            frame == 0u ? ref_frame : cur_frame, bytes) == WUI_TK_OK);
+        if (frame > 0u) {
+            int diffs = 0;
+            for (size_t i = 0u; i < bytes; i++) {
+                if (ref_frame[i] != cur_frame[i]) {
+                    diffs++;
+                }
+            }
+            assert(diffs == 0);
+        }
+        wui_tk_scene_destroy(&steady);
+    }
+
+    /* Verify late-latch hook transforms slot without mutating caller scene. */
+    wui_tk_scene latch_scene = {0};
+    assert(wui_tk_scene_reset(&latch_scene, wui_tk_rect2f_make(0.0f, 0.0f, 128.0f, 64.0f)) == WUI_TK_OK);
+    assert(wui_tk_scene_push_xform(&latch_scene, wui_tk_xform_translate(10.0f, 10.0f), true) == WUI_TK_OK);
+    assert(wui_tk_scene_add_rect(
+        &latch_scene, wui_tk_rect2f_make(0.0f, 0.0f, 20.0f, 20.0f),
+        wui_tk_rgb(255, 64, 64), 0.0f, wui_tk_rgba(0, 0, 0, 0), 0.0f, 0u) == WUI_TK_OK);
+    assert(wui_tk_scene_pop_xform(&latch_scene) == WUI_TK_OK);
+
+    late_latch_state ll = { 0u, 0u, 40.0f };
+    wui_tk_gpu_set_late_latch(ctx, on_late_latch, &ll);
+    assert(wui_tk_gpu_render_offscreen_at(
+        ctx, &latch_scene, 128u, 64u, 1.0f, clear, 777u, cur_frame, 128u * 64u * 4u) == WUI_TK_OK);
+    wui_tk_gpu_set_late_latch(ctx, NULL, NULL);
+    assert(ll.calls == 1u && ll.last_time_ms == 777u);
+    assert(fabsf(latch_scene.xforms[1].dx - 10.0f) < 1e-5f);
+    assert_pixel_near(cur_frame, 128u, 60u, 20u, 255, 64, 64, 255, 1);
+
+    free(ref_frame);
+    free(cur_frame);
+    free(gpu_px);
+    wui_tk_scene_destroy(&latch_scene);
+    wui_tk_slice_destroy(&hover_slice);
+    wui_tk_scene_destroy(&scene);
+}
+
+#ifdef WUI_TK_ENABLE_CPU_RENDER
+static void bbox_of_non_clear(const uint8_t *rgba, uint32_t w, uint32_t h,
+                              wui_tk_color clear, int32_t *out_min_x, int32_t *out_min_y,
+                              int32_t *out_max_x, int32_t *out_max_y) {
+    int32_t x0 = (int32_t)w, y0 = (int32_t)h, x1 = -1, y1 = -1;
+    for (uint32_t y = 0u; y < h; y++) {
+        for (uint32_t x = 0u; x < w; x++) {
+            const uint8_t *p = rgba + ((size_t)y * w + x) * 4u;
+            if (abs((int)p[0] - (int)clear.r) > 2 ||
+                abs((int)p[1] - (int)clear.g) > 2 ||
+                abs((int)p[2] - (int)clear.b) > 2) {
+                if ((int32_t)x < x0) x0 = (int32_t)x;
+                if ((int32_t)y < y0) y0 = (int32_t)y;
+                if ((int32_t)x > x1) x1 = (int32_t)x;
+                if ((int32_t)y > y1) y1 = (int32_t)y;
+            }
+        }
+    }
+    *out_min_x = x0;
+    *out_min_y = y0;
+    *out_max_x = x1;
+    *out_max_y = y1;
+}
+
+static void test_cpu_render_and_gpu_parity(wui_tk_gpu_context *gpu_ctx) {
+    int best_isa = wui_tk_render_isa_best();
+    int resolved = wui_tk_render_isa_resolve(WUI_TK_ISA_AUTO);
+    assert(resolved == best_isa);
+    assert(!wui_tk_str_is_empty(wui_tk_render_isa_name(resolved)));
+
+    const uint32_t W = 320u;
+    const uint32_t H = 180u;
+    const size_t bytes = (size_t)W * (size_t)H * 4u;
+
+    uint8_t atlas_px[64u * 64u];
+    wui_tk_glyph_atlas_view atlas = {0};
+    build_test_atlas(atlas_px, 64u, 64u, &atlas);
+
+    wui_tk_scene scene = {0};
+    assert(wui_tk_scene_reset(&scene, wui_tk_rect2f_make(0.0f, 0.0f, (float)W, (float)H)) == WUI_TK_OK);
+    assert(wui_tk_scene_add_rect(
+        &scene, wui_tk_rect2f_make(24.0f, 24.0f, 120.0f, 60.0f),
+        wui_tk_rgb(44, 102, 188), 8.0f, wui_tk_rgb(220, 230, 245), 2.0f,
+        WUI_TK_CORNER_ALL) == WUI_TK_OK);
+    assert(wui_tk_scene_add_chevron(
+        &scene, wui_tk_vec2f_make(190.0f, 54.0f), 20.0f, 0.0f,
+        wui_tk_rgb(240, 240, 245), 2.5f) == WUI_TK_OK);
+    assert(wui_tk_scene_add_playhead_cap(
+        &scene, wui_tk_vec2f_make(250.0f, 24.0f), 20.0f, 24.0f,
+        wui_tk_rgb(235, 76, 76)) == WUI_TK_OK);
+
+    wui_tk_instance glyph = {0};
+    glyph.x = 32.0f;
+    glyph.y = 112.0f;
+    glyph.width = 32.0f;
+    glyph.height = 32.0f;
+    glyph.uv_min_x = wui_tk_to_unorm16(8.0f / 64.0f);
+    glyph.uv_min_y = wui_tk_to_unorm16(8.0f / 64.0f);
+    glyph.uv_max_x = wui_tk_to_unorm16(24.0f / 64.0f);
+    glyph.uv_max_y = wui_tk_to_unorm16(24.0f / 64.0f);
+    glyph.fill_from = wui_tk_rgb(245, 220, 80);
+    glyph.fill_to = glyph.fill_from;
+    glyph.kind_and_corners = wui_tk_pack_kind_and_corners(WUI_TK_PRIM_GLYPH, 0u);
+    assert(wui_tk_scene_add_instance(&scene, glyph) == WUI_TK_OK);
+
+    wui_tk_renderer_desc rdesc = { .disable_gpu = true };
+    wui_tk_renderer *cpu_r = wui_tk_renderer_create(&rdesc);
+    assert(cpu_r != NULL);
+    assert(wui_tk_renderer_gpu(cpu_r) == NULL);
+    assert(wui_tk_renderer_sync_glyph_atlas(cpu_r, &atlas) == WUI_TK_OK);
+
+    uint8_t *cpu_px = (uint8_t *)calloc(1u, bytes);
+    uint8_t *gpu_px = (uint8_t *)calloc(1u, bytes);
+    assert(cpu_px != NULL && gpu_px != NULL);
+
+    wui_tk_color clear = wui_tk_rgb(20, 22, 26);
+    assert(wui_tk_renderer_render_offscreen(
+        cpu_r, &scene, W, H, 1.0f, clear, 0u, cpu_px, bytes) == WUI_TK_OK);
+    assert_pixel_near(cpu_px, W, 84u, 54u, 44, 102, 188, 255, 2);
+    assert_pixel_near(cpu_px, W, 250u, 32u, 235, 76, 76, 255, 2);
+    assert_pixel_near(cpu_px, W, 34u, 114u, 245, 220, 80, 255, 2);
+
+    if (gpu_ctx) {
+        assert(wui_tk_gpu_sync_glyph_atlas(gpu_ctx, &atlas) == WUI_TK_OK);
+        assert(wui_tk_gpu_render_offscreen_at(
+            gpu_ctx, &scene, W, H, 1.0f, clear, 0u, gpu_px, bytes) == WUI_TK_OK);
+
+        int32_t cx0, cy0, cx1, cy1;
+        int32_t gx0, gy0, gx1, gy1;
+        bbox_of_non_clear(cpu_px, W, H, clear, &cx0, &cy0, &cx1, &cy1);
+        bbox_of_non_clear(gpu_px, W, H, clear, &gx0, &gy0, &gx1, &gy1);
+        assert(abs(cx0 - gx0) <= 1 && abs(cy0 - gy0) <= 1);
+        assert(abs(cx1 - gx1) <= 1 && abs(cy1 - gy1) <= 1);
+    }
+
+    free(cpu_px);
+    free(gpu_px);
+    wui_tk_renderer_destroy(cpu_r);
+    wui_tk_scene_destroy(&scene);
+}
+#endif
+
+#ifdef WUI_TK_ENABLE_CELL_GRID
+static void test_cell_grid_planner(void) {
+    uint64_t old_keys[4] = { 101u, 102u, 103u, 104u };
+    uint64_t new_keys[4] = { 102u, 103u, 104u, 105u };
+    wui_tk_plan_span old_ui[5] = { {0, 0}, {0, 0}, {0, 0}, {0, 0}, {0, 0} };
+    wui_tk_damage ui_dmg = {0};
+
+    wui_tk_plan_row rows_out[4] = {0};
+    wui_tk_plan_move moves_out[4] = {0};
+    wui_tk_plan_window windows_out[WUI_TK_GRID_PLAN_WINDOWS_MAX(4)] = {0};
+
+    wui_tk_plan_input in = {
+        .canvas = wui_tk_vec2i_make(160, 80),
+        .grid = wui_tk_rect2i_make(0, 0, 160, 80),
+        .old_keys = old_keys,
+        .new_keys = new_keys,
+        .old_ui = old_ui,
+        .ui_damage = &ui_dmg,
+        .rows = 4,
+        .ch = 20,
+        .invalid = false,
+    };
+    wui_tk_plan_output out = {
+        .rows = rows_out,
+        .moves = moves_out,
+        .windows = windows_out,
+    };
+    wui_tk_grid_plan_frame(&in, &out);
+    assert(!out.all);
+    assert(out.shift == -1);
+    assert(out.n_moves == 1);
+    assert(out.moves[0].dst == 0 && out.moves[0].src == 1 && out.moves[0].count == 3);
+    assert(rows_out[3].op == WUI_TK_PLAN_PAINT);
+
+    wui_tk_grid_surface surf = {0};
+    wui_tk_grid_surface_init(&surf);
+    assert(wui_tk_grid_surface_reserve(&surf, 4));
+    wui_tk_grid_surface_key k = {0};
+    wui_tk_grid_surface_commit(&surf, &k, 4, new_keys, old_ui, NULL);
+    assert(surf.valid);
+    wui_tk_grid_surface_release(&surf);
+}
+#endif
+
+int main(void) {
+    /* Test software Vulkan fallback path explicitly first. */
+    wui_tk_gpu_desc sw_desc = {
+        .preferred_device_name = WUI_TK_LIT("llvmpipe"),
+        .allow_software_vulkan = true,
+    };
+    wui_tk_gpu_context *sw_ctx = wui_tk_gpu_create(&sw_desc);
+    if (sw_ctx) {
+        assert(wui_tk_gpu_backend(sw_ctx) == WUI_TK_GPU_BACKEND_VULKAN);
+        assert(wui_tk_gpu_is_software(sw_ctx));
+        test_gpu_fallback_texture_and_retirement(sw_ctx);
+        test_gpu_offscreen_smoke_and_stability(sw_ctx);
+        wui_tk_gpu_destroy(sw_ctx);
+        printf("test_render: software Vulkan (llvmpipe) assertions passed\n");
+    }
+
+    /* Test default GPU context creation (hardware or software fallback). */
+    wui_tk_gpu_desc def_desc = { .allow_software_vulkan = true };
+    wui_tk_gpu_context *ctx = wui_tk_gpu_create(&def_desc);
+    assert(ctx != NULL);
+    assert(!wui_tk_str_is_empty(wui_tk_gpu_description(ctx)));
+    test_gpu_fallback_texture_and_retirement(ctx);
+    test_gpu_offscreen_smoke_and_stability(ctx);
+
+#ifdef WUI_TK_ENABLE_CPU_RENDER
+    test_cpu_render_and_gpu_parity(ctx);
+    printf("test_render: CPU SIMD & GPU parity assertions passed\n");
+#endif
+
+#ifdef WUI_TK_ENABLE_CELL_GRID
+    test_cell_grid_planner();
+    printf("test_render: cell-grid planner assertions passed\n");
+#endif
+
+    wui_tk_gpu_destroy(ctx);
+    printf("test_render: all assertions passed\n");
+    return 0;
+}

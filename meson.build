@@ -1,0 +1,215 @@
+project(
+    'wui_tk',
+    'c',
+    version: '0.0.1',
+    license: 'MIT',
+    license_files: 'LICENSE',
+    meson_version: '>=1.1.0',
+    default_options: [
+        'c_std=c17',
+        'warning_level=3',
+    ],
+)
+
+cc = meson.get_compiler('c')
+python = find_program('python3', native: true, version: '>=3.10')
+system = host_machine.system()
+
+project_languages = ['c']
+if system == 'darwin'
+    add_languages('objc', native: false)
+    project_languages += ['objc']
+    add_project_arguments('-fblocks', language: 'objc')
+endif
+
+strict_c_args = cc.get_supported_arguments(
+    '-Werror=implicit-function-declaration',
+    '-Werror=incompatible-pointer-types',
+    '-Werror=return-type',
+)
+add_project_arguments(strict_c_args, language: project_languages)
+
+m_dep = cc.find_library('m', required: false)
+dl_dep = cc.find_library('dl', required: system == 'linux')
+thread_dep = dependency('threads')
+
+# Resolve font backend
+font_backend = get_option('font_backend')
+if font_backend == 'auto'
+    if system == 'darwin'
+        font_backend = 'coretext'
+    elif system == 'windows'
+        font_backend = 'directwrite'
+    else
+        font_backend = 'freetype'
+    endif
+endif
+
+if font_backend == 'coretext' and system != 'darwin'
+    error('CoreText font backend requires macOS')
+endif
+if font_backend == 'directwrite' and system != 'windows'
+    error('DirectWrite font backend requires Windows')
+endif
+
+harfbuzz_dep = dependency('harfbuzz', version: '>=7.0.0', required: font_backend != 'directwrite')
+font_deps = [thread_dep, m_dep]
+font_defines = []
+if font_backend == 'coretext'
+    font_defines += ['-DWUI_TK_USE_CORETEXT=1']
+    font_deps += [
+        harfbuzz_dep,
+        dependency('appleframeworks', modules: ['CoreText', 'CoreGraphics', 'CoreFoundation', 'Foundation']),
+    ]
+elif font_backend == 'directwrite'
+    font_defines += ['-DWUI_TK_USE_DIRECTWRITE=1']
+    font_deps += [cc.find_library('dwrite')]
+else
+    font_deps += [
+        dependency('freetype2'),
+        harfbuzz_dep,
+    ]
+    fontconfig_dep = dependency('fontconfig', required: false)
+    if fontconfig_dep.found()
+        font_deps += [fontconfig_dep]
+    endif
+endif
+
+# Resolve optional feature toggles and dependencies
+vulkan_opt = get_option('vulkan_render')
+has_vulkan = false
+vulkan_headers = []
+glslc = disabler()
+if vulkan_opt.allowed() and system != 'darwin'
+    vulkan_dep = dependency('vulkan', version: '>=1.3.0', required: vulkan_opt)
+    glslc = find_program('glslc', native: true, required: vulkan_opt)
+    if vulkan_dep.found() and glslc.found()
+        has_vulkan = true
+        vulkan_headers += [vulkan_dep.partial_dependency(compile_args: true, includes: true)]
+    endif
+endif
+has_metal = (system == 'darwin')
+
+cpu_opt = get_option('cpu_render')
+has_cpu_render = not cpu_opt.disabled()
+
+grid_opt = get_option('cell_grid')
+has_cell_grid = not grid_opt.disabled()
+
+json_opt = get_option('json')
+yyjson_dep = dependency('yyjson', version: '>=0.12.0', required: json_opt)
+has_json = yyjson_dep.found()
+
+a11y_opt = get_option('accessibility')
+has_accessibility = false
+accesskit_dep = disabler()
+if a11y_opt.allowed()
+    accesskit_dep = dependency(
+        'accesskit-c-0.23',
+        version: ['>=0.23.2', '<0.24.0'],
+        static: true,
+        fallback: ['accesskit-c', 'accesskit_c_dep'],
+        default_options: ['default_library=static'],
+        required: a11y_opt,
+    )
+    has_accessibility = accesskit_dep.found()
+endif
+
+sdl3_opt = get_option('host_sdl3')
+sdl3_dep = dependency('sdl3', required: sdl3_opt)
+has_sdl3 = sdl3_dep.found()
+
+yasl_opt = get_option('host_yasl')
+has_yasl = false
+yasl_dep = disabler()
+if yasl_opt.allowed() and (system == 'linux' or system == 'darwin')
+    yasl_dep = dependency(
+        'yasl',
+        fallback: ['yasl', 'yasl_dep'],
+        default_options: ['default_library=static', 'install=false', 'tests=false'],
+        required: yasl_opt,
+    )
+    has_yasl = yasl_dep.found()
+elif yasl_opt.enabled()
+    error('YASL host adapter is supported on Linux and macOS')
+endif
+
+public_defines = []
+private_defines = []
+if has_vulkan
+    public_defines += ['-DWUI_TK_ENABLE_VULKAN=1']
+endif
+if has_cpu_render
+    public_defines += ['-DWUI_TK_ENABLE_CPU_RENDER=1']
+endif
+if has_cell_grid
+    public_defines += ['-DWUI_TK_ENABLE_CELL_GRID=1']
+endif
+if has_json
+    public_defines += ['-DWUI_TK_ENABLE_JSON=1']
+endif
+if has_yasl
+    public_defines += ['-DWUI_TK_ENABLE_YASL=1']
+endif
+if has_accessibility
+    private_defines += ['-DWUI_TK_ENABLE_ACCESSIBILITY=1']
+endif
+
+add_project_arguments(public_defines + private_defines + font_defines, language: project_languages)
+
+pub_inc = include_directories('include')
+src_inc = include_directories('include', 'src')
+
+subdir('src')
+
+all_objects = [
+    wui_tk_base_lib.extract_all_objects(recursive: true),
+    wui_tk_scene_lib.extract_all_objects(recursive: true),
+    wui_tk_font_lib.extract_all_objects(recursive: true),
+    wui_tk_render_lib.extract_all_objects(recursive: true),
+    wui_tk_ui_lib.extract_all_objects(recursive: true),
+    wui_tk_host_yasl_lib.extract_all_objects(recursive: true),
+]
+wui_tk_link_deps = [
+    m_dep,
+    dl_dep,
+    thread_dep,
+] + font_deps + render_deps + ui_deps + host_yasl_deps
+
+if has_sdl3
+    all_objects += [wui_tk_host_sdl3_lib.extract_all_objects(recursive: true)]
+    wui_tk_link_deps += host_sdl3_deps
+endif
+
+wui_tk_lib = static_library(
+    'wui_tk',
+    objects: all_objects,
+    dependencies: wui_tk_link_deps,
+    pic: true,
+)
+
+wui_tk_dep = declare_dependency(
+    link_with: wui_tk_lib,
+    include_directories: pub_inc,
+    compile_args: public_defines,
+    dependencies: wui_tk_link_deps,
+)
+meson.override_dependency('wui_tk', wui_tk_dep)
+
+sanitizer_common = 'halt_on_error=1:abort_on_error=1:print_summary=1'
+asan_options = sanitizer_common + ':detect_stack_use_after_return=1:strict_string_checks=1:check_initialization_order=1:strict_init_order=1:detect_invalid_pointer_pairs=2'
+if system == 'linux'
+    asan_options += ':detect_leaks=1'
+endif
+add_test_setup(
+    'asan',
+    env: {
+        'ASAN_OPTIONS': asan_options,
+        'UBSAN_OPTIONS': sanitizer_common + ':print_stacktrace=1',
+        'LSAN_OPTIONS': 'report_objects=1',
+    },
+)
+
+if get_option('tests')
+    subdir('tests')
+endif

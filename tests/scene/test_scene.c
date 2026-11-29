@@ -1,0 +1,244 @@
+/* Unit tests for wui_tk scene/palette/anim/shadow layer under ASan and UBSan. */
+
+#include "wui_tk/anim.h"
+#include "wui_tk/palette.h"
+#include "wui_tk/scene.h"
+
+#include "scene/shadow.h"
+
+#include <assert.h>
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+
+static void test_xform_zero_init(void) {
+    wui_tk_xform xf = {0};
+    assert(fabsf(wui_tk_xform_opacity(xf) - 1.0f) < 1e-6f);
+
+    wui_tk_vec2f p = wui_tk_vec2f_make(42.5f, -17.25f);
+    wui_tk_vec2f q = wui_tk_xform_apply(xf, p);
+    assert(fabsf(q.x - p.x) < 1e-6f && fabsf(q.y - p.y) < 1e-6f);
+
+    wui_tk_vec2f inv = wui_tk_xform_inverse_apply(xf, q);
+    assert(fabsf(inv.x - p.x) < 1e-6f && fabsf(inv.y - p.y) < 1e-6f);
+
+    wui_tk_xform tr = wui_tk_xform_translate(10.0f, -5.0f);
+    wui_tk_xform sc = wui_tk_xform_scale(2.0f, 3.0f);
+    wui_tk_xform comp = wui_tk_xform_compose(tr, sc);
+    wui_tk_vec2f r = wui_tk_xform_apply(comp, wui_tk_vec2f_make(4.0f, 5.0f));
+    assert(fabsf(r.x - 18.0f) < 1e-5f);
+    assert(fabsf(r.y - 10.0f) < 1e-5f);
+    wui_tk_vec2f back = wui_tk_xform_inverse_apply(comp, r);
+    assert(fabsf(back.x - 4.0f) < 1e-4f && fabsf(back.y - 5.0f) < 1e-4f);
+}
+
+static void test_palette_presets_and_validation(void) {
+    const wui_tk_theme_preset presets[4] = {
+        WUI_TK_THEME_DARK,
+        WUI_TK_THEME_MIDNIGHT,
+        WUI_TK_THEME_HIGH_CONTRAST,
+        WUI_TK_THEME_LIGHT
+    };
+    for (int i = 0; i < 4; i++) {
+        wui_tk_palette p = wui_tk_palette_preset(presets[i]);
+        wui_tk_str err = {0};
+        wui_tk_status st = wui_tk_palette_validate(&p, &err);
+        assert(st == WUI_TK_OK);
+        assert(wui_tk_str_is_empty(err));
+    }
+
+    /* Preset name round-trip & poisoned empty parse */
+    wui_tk_theme_preset parsed = WUI_TK_THEME_DARK;
+    assert(wui_tk_theme_preset_parse(WUI_TK_LIT("  LIGHT "), &parsed));
+    assert(parsed == WUI_TK_THEME_LIGHT);
+    assert(wui_tk_theme_preset_parse(WUI_TK_LIT("high_contrast"), &parsed));
+    assert(parsed == WUI_TK_THEME_HIGH_CONTRAST);
+    assert(!wui_tk_theme_preset_parse(wui_tk_str_from((const char *)(uintptr_t)0x1u, 0u), &parsed));
+
+    /* Reject low-contrast text_muted */
+    wui_tk_palette bad = wui_tk_palette_preset(WUI_TK_THEME_DARK);
+    bad.text_muted = wui_tk_rgb(55, 55, 58);
+    wui_tk_str reason = {0};
+    assert(wui_tk_palette_validate(&bad, &reason) == WUI_TK_ERR_VALIDATION);
+    assert(!wui_tk_str_is_empty(reason));
+
+    /* Reject low-contrast border_strong */
+    bad = wui_tk_palette_preset(WUI_TK_THEME_DARK);
+    bad.border_strong = wui_tk_rgb(52, 52, 55);
+    assert(wui_tk_palette_validate(&bad, &reason) == WUI_TK_ERR_VALIDATION);
+
+    /* Reject non-monotonic surface elevation */
+    bad = wui_tk_palette_preset(WUI_TK_THEME_DARK);
+    bad.surface = bad.background;
+    assert(wui_tk_palette_validate(&bad, &reason) == WUI_TK_ERR_VALIDATION);
+
+    /* Reject low-contrast clip color */
+    bad = wui_tk_palette_preset(WUI_TK_THEME_LIGHT);
+    bad.clip_full = wui_tk_rgb(230, 230, 230);
+    assert(wui_tk_palette_validate(&bad, &reason) == WUI_TK_ERR_VALIDATION);
+
+    /* Metrics */
+    wui_tk_metrics m1 = wui_tk_metrics_default(1.0f);
+    assert(fabsf(wui_tk_metrics_frame_height(&m1) - 24.0f) < 1e-5f);
+    wui_tk_metrics m2 = wui_tk_metrics_default(2.0f);
+    assert(fabsf(wui_tk_metrics_frame_height(&m2) - 48.0f) < 1e-5f);
+}
+
+static void test_animations_and_springs(void) {
+    assert(fabsf(wui_tk_easing_eval(WUI_TK_EASING_LINEAR, 0.25f) - 0.25f) < 1e-5f);
+    assert(fabsf(wui_tk_easing_eval(WUI_TK_EASING_EASE_OUT_CUBIC, 1.0f) - 1.0f) < 1e-5f);
+    assert(wui_tk_easing_eval(WUI_TK_EASING_SPRING_BOUNCY, 0.5f) > 0.9f);
+
+    wui_tk_spring_state s = {0};
+    wui_tk_spring_snap(&s, 0.0f);
+    wui_tk_spring_set_target(&s, 100.0f);
+    assert(!wui_tk_spring_is_settled(&s, 0.25f));
+
+    for (int step = 0; step < 120; step++) {
+        wui_tk_spring_step_preset(&s, WUI_TK_MOTION_SNAPPY, false, 1.0f / 60.0f, 0.1f);
+    }
+    assert(wui_tk_spring_is_settled(&s, 0.1f));
+    assert(fabsf(s.position - 100.0f) < 1e-4f);
+
+    wui_tk_spring_set_target(&s, 200.0f);
+    assert(!wui_tk_spring_step_preset(&s, WUI_TK_MOTION_OFF, false, 1.0f / 60.0f, 0.1f));
+    assert(fabsf(s.position - 200.0f) < 1e-4f);
+
+    wui_tk_color_anim ca = {0};
+    wui_tk_color_anim_retarget(&ca, wui_tk_rgb(0, 0, 0), 100u, 0u, WUI_TK_EASING_LINEAR);
+    wui_tk_color_anim_retarget(&ca, wui_tk_rgb(200, 100, 50), 100u, 100u, WUI_TK_EASING_LINEAR);
+    assert(wui_tk_color_anim_is_active(&ca, 150u));
+    wui_tk_color mid = wui_tk_color_anim_sample(&ca, 150u);
+    assert(mid.r >= 99 && mid.r <= 101 && mid.g >= 49 && mid.g <= 51);
+    assert(!wui_tk_color_anim_is_active(&ca, 200u));
+}
+
+static void test_scene_and_slice_commit_translated(void) {
+    assert(sizeof(wui_tk_instance) == 64u);
+
+    wui_tk_slice slice = {0};
+    assert(wui_tk_slice_reset(&slice, wui_tk_rect2f_make(0.0f, 0.0f, 300.0f, 400.0f)) == WUI_TK_OK);
+
+    /* Push clip and transform inside slice */
+    assert(wui_tk_slice_push_clip(&slice, wui_tk_rect2f_make(10.0f, 10.0f, 200.0f, 150.0f), true) == WUI_TK_OK);
+    assert(wui_tk_slice_push_xform(&slice, wui_tk_xform_translate(5.0f, 8.0f), true) == WUI_TK_OK);
+
+    const float radii[4] = { 6.0f, 6.0f, 2.0f, 2.0f };
+    assert(wui_tk_slice_add_rounded_rect_radii(
+        &slice, wui_tk_rect2f_make(20.0f, 30.0f, 100.0f, 40.0f),
+        wui_tk_rgb(40, 80, 160), radii, wui_tk_rgb(200, 200, 200), 1.0f) == WUI_TK_OK);
+    assert(wui_tk_slice_add_circle(
+        &slice, wui_tk_vec2f_make(50.0f, 50.0f), 12.0f, wui_tk_rgb(255, 0, 0)) == WUI_TK_OK);
+    assert(wui_tk_slice_add_shadow(
+        &slice, wui_tk_rect2f_make(20.0f, 30.0f, 100.0f, 40.0f), 6.0f, 8.0f, wui_tk_rgba(0, 0, 0, 128)) == WUI_TK_OK);
+    assert(wui_tk_slice_add_chevron(
+        &slice, wui_tk_vec2f_make(12.0f, 12.0f), 10.0f, 90.0f, wui_tk_rgb(255, 255, 255), 1.5f) == WUI_TK_OK);
+    assert(wui_tk_slice_add_spinner(
+        &slice, wui_tk_vec2f_make(80.0f, 80.0f), 10.0f, 2.0f, wui_tk_rgb(89, 159, 255)) == WUI_TK_OK);
+    assert(wui_tk_slice_add_playhead_cap(
+        &slice, wui_tk_vec2f_make(100.0f, 0.0f), 12.0f, 14.0f, wui_tk_rgb(255, 96, 96)) == WUI_TK_OK);
+    assert(wui_tk_slice_add_linear_gradient(
+        &slice, wui_tk_rect2f_make(0.0f, 0.0f, 50.0f, 20.0f),
+        wui_tk_vec2f_make(0.0f, 0.0f), wui_tk_vec2f_make(50.0f, 0.0f),
+        wui_tk_rgb(0, 0, 0), wui_tk_rgb(255, 255, 255)) == WUI_TK_OK);
+    assert(wui_tk_slice_add_radial_gradient(
+        &slice, wui_tk_rect2f_make(0.0f, 0.0f, 50.0f, 50.0f),
+        wui_tk_vec2f_make(25.0f, 25.0f), 25.0f,
+        wui_tk_rgb(255, 255, 0), wui_tk_rgba(255, 255, 0, 0)) == WUI_TK_OK);
+
+    const wui_tk_vec2f poly[3] = {
+        { 0.0f, 0.0f }, { 20.0f, 0.0f }, { 10.0f, 20.0f }
+    };
+    assert(wui_tk_slice_add_path(&slice, poly, 3u, true, true, 1.0f, wui_tk_rgb(0, 255, 0)) == WUI_TK_OK);
+
+    wui_tk_waveform_draw wf = { 100u, 512u, 0.0f, 4.0f };
+    assert(wui_tk_slice_add_waveform(
+        &slice, wui_tk_rect2f_make(0.0f, 100.0f, 120.0f, 30.0f),
+        wf, wui_tk_rgb(122, 192, 161), 1.0f) == WUI_TK_OK);
+
+    assert(wui_tk_slice_add_text_run(
+        &slice, wui_tk_rect2f_make(10.0f, 10.0f, 100.0f, 20.0f),
+        WUI_TK_LIT("Timeline"), WUI_TK_FONT_BOLD, 14.0f, 0.0f, wui_tk_rgb(232, 233, 235)) == WUI_TK_OK);
+
+    /* Poisoned empty text run must be ignored safely */
+    assert(wui_tk_slice_add_text_run(
+        &slice, wui_tk_rect2f_make(0, 0, 10, 10),
+        wui_tk_str_from((const char *)(uintptr_t)0x1u, 0u),
+        WUI_TK_FONT_REGULAR, 14.0f, 0.0f, wui_tk_rgb(255, 255, 255)) == WUI_TK_OK);
+
+    wui_tk_image_handle img_h = { 3u, 1u };
+    assert(wui_tk_slice_add_image(
+        &slice, wui_tk_rect2f_make(0, 0, 32, 32), img_h,
+        wui_tk_rect2f_make(0, 0, 1, 1), wui_tk_rgb(255, 255, 255), 4.0f, true) == WUI_TK_OK);
+    assert(wui_tk_slice_add_external_image(
+        &slice, wui_tk_rect2f_make(32, 0, 32, 32), WUI_TK_TEX_SLOT_PROGRAM_MONITOR, 0u,
+        wui_tk_rect2f_make(0, 0, 1, 1), wui_tk_rgb(255, 255, 255), 0.0f, false) == WUI_TK_OK);
+
+    assert(wui_tk_slice_pop_xform(&slice) == WUI_TK_OK);
+    assert(wui_tk_slice_pop_clip(&slice) == WUI_TK_OK);
+    assert(wui_tk_slice_is_valid(&slice));
+
+    /* Commit translated into scene twice at different offsets without modifying slice */
+    wui_tk_scene scene = {0};
+    assert(wui_tk_scene_reset(&scene, wui_tk_rect2f_make(0.0f, 0.0f, 1280.0f, 800.0f)) == WUI_TK_OK);
+    assert(wui_tk_slice_commit_translated(
+        &scene, &slice, wui_tk_vec2f_make(100.0f, 200.0f),
+        wui_tk_rect2f_make(100.0f, 200.0f, 300.0f, 400.0f)) == WUI_TK_OK);
+    assert(wui_tk_scene_is_valid(&scene));
+    assert(scene.op_count == slice.op_count);
+    assert(scene.instance_count == slice.instance_count);
+
+    /* Verify translated clip and composed transform offsets */
+    uint16_t rect_xform_slot = scene.ops[2].xform_slot;
+    uint16_t rect_clip_slot = scene.ops[2].clip_slot;
+    assert(rect_xform_slot > 0u && rect_xform_slot < scene.xform_count);
+    assert(rect_clip_slot > 0u && rect_clip_slot < scene.clip_count);
+    /* Slice pushed translate(5, 8) and commit translated by (100, 200) -> (105, 208) */
+    assert(fabsf(scene.xforms[rect_xform_slot].dx - 105.0f) < 1e-5f);
+    assert(fabsf(scene.xforms[rect_xform_slot].dy - 208.0f) < 1e-5f);
+    /* Slice pushed clip(10, 10, 200, 150) intersected with slice bounds and translated by (100, 200) */
+    assert(fabsf(scene.clips[rect_clip_slot].min_x - 110.0f) < 1e-5f);
+    assert(fabsf(scene.clips[rect_clip_slot].min_y - 210.0f) < 1e-5f);
+    assert(fabsf(scene.clips[rect_clip_slot].max_x - 310.0f) < 1e-5f);
+    assert(fabsf(scene.clips[rect_clip_slot].max_y - 360.0f) < 1e-5f);
+
+    /* Verify text lookup in committed scene */
+    bool found_text = false;
+    for (uint32_t i = 0; i < scene.op_count; i++) {
+        if (scene.ops[i].kind == WUI_TK_OP_TEXT_RUN) {
+            wui_tk_str t = wui_tk_scene_op_text(&scene, &scene.ops[i]);
+            assert(wui_tk_str_eq(t, WUI_TK_LIT("Timeline")));
+            found_text = true;
+        }
+    }
+    assert(found_text);
+
+    /* Second translated commit tests waveform/text/point offset rebasing */
+    assert(wui_tk_slice_commit_translated(
+        &scene, &slice, wui_tk_vec2f_make(0.0f, -50.0f),
+        wui_tk_rect2f_make(0.0f, 0.0f, 0.0f, 0.0f)) == WUI_TK_OK);
+    assert(scene.waveform_count == 2u);
+    assert(scene.instances[scene.instance_count - 3u].uv_min_x == 1u);
+
+    /* Verify shadow mask cache */
+    const wui_tk_shadow_mask *sm = wui_tk_shadow_mask_shape(6, 12);
+    assert(sm != NULL && sm->extent == wui_tk_shadow_extent(12));
+    assert(wui_tk_shadow_coverage(sm, wui_tk_rect2i_make(0, 0, 100, 60), wui_tk_vec2i_make(50, 30)) > 200u);
+    wui_tk_shadow_cache_destroy();
+
+    /* Stack underflow marks scene invalid */
+    assert(wui_tk_scene_pop_clip(&scene) == WUI_TK_ERR_INVALID_ARG);
+    assert(!wui_tk_scene_is_valid(&scene));
+
+    wui_tk_scene_destroy(&scene);
+    wui_tk_slice_destroy(&slice);
+}
+
+int main(void) {
+    test_xform_zero_init();
+    test_palette_presets_and_validation();
+    test_animations_and_springs();
+    test_scene_and_slice_commit_translated();
+    printf("test_scene: all assertions passed\n");
+    return 0;
+}

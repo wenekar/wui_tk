@@ -1,0 +1,7 @@
+subdir('base')
+subdir('scene')
+subdir('font')
+subdir('render')
+subdir('ui')
+subdir('host/sdl3')
+subdir('host/yasl')

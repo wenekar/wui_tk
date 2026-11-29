@@ -1,0 +1,568 @@
+/* Comprehensive unit tests for wui_tk widgets, imm, CSS/look/view, audits, scripts, and hosts. */
+
+#include "wui_tk/wui_tk.h"
+#include "wui_tk/host_sdl3.h"
+#include "wui_tk/host_yasl.h"
+
+#include <assert.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static const char *resolve_test_font_path(const char *env_name, const char *fallback) {
+    const char *v = getenv(env_name);
+    return (v != NULL && v[0] != '\0') ? v : fallback;
+}
+
+static const char *inter_regular_path(void) {
+    return resolve_test_font_path(
+        "WUI_TK_TEST_INTER_TTF",
+        "/mnt/HDD/GitHub/autoedit/src/AutoEdit/Text/Fonts/Inter-Regular.ttf");
+}
+
+static const char *inter_bold_path(void) {
+    return resolve_test_font_path(
+        "WUI_TK_TEST_INTER_BOLD_TTF",
+        "/mnt/HDD/GitHub/autoedit/src/AutoEdit/Text/Fonts/Inter-Bold.ttf");
+}
+
+static const char *lucide_path(void) {
+    return resolve_test_font_path(
+        "WUI_TK_TEST_LUCIDE_TTF",
+        "/mnt/HDD/GitHub/autoedit/src/AutoEdit/UI/Toolkit/Fonts/Lucide.ttf");
+}
+
+static void test_poisoned_empty_slices(void) {
+    const char *poison = (const char *)(uintptr_t)0x1u;
+    wui_tk_str empty = wui_tk_str_from(poison, 0u);
+
+    wui_tk_parsed_label pl = wui_tk_split_label(empty);
+    assert(pl.display.len == 0u && pl.id_text.len == 0u);
+
+    wui_tk_imm_ctx imm = {0};
+    wui_tk_scene scene = {0};
+    wui_tk_rect2f vp = wui_tk_rect2f_make(0.0f, 0.0f, 800.0f, 600.0f);
+    assert(wui_tk_imm_begin_frame(&imm, &scene, vp, NULL) == WUI_TK_OK);
+    assert(wui_tk_imm_begin_slice(&imm, NULL, vp) == WUI_TK_OK);
+
+    assert(!wui_tk_imm_button(&imm, empty, wui_tk_vec2f_make(0.0f, 0.0f)));
+    char buf[32] = "abc";
+    wui_tk_imm_text_buf tbuf = { buf, 3u, sizeof(buf) };
+    wui_tk_imm_input_desc idesc = {0};
+    idesc.hint = empty;
+    assert(!wui_tk_imm_input_text(&imm, empty, &idesc, &tbuf));
+
+    assert(wui_tk_imm_end_frame(&imm) == WUI_TK_OK);
+    wui_tk_imm_destroy(&imm);
+    wui_tk_scene_destroy(&scene);
+
+    /* Poisoned empty CSS & script parse. */
+    wui_tk_css_sheet sheet = {0};
+    assert(wui_tk_css_parse(&sheet, empty) == WUI_TK_OK);
+    wui_tk_css_sheet_destroy(&sheet);
+
+    wui_tk_script script = {0};
+    assert(wui_tk_script_parse(empty, &script, NULL) == WUI_TK_OK);
+    assert(script.count == 0u);
+    wui_tk_script_destroy(&script);
+
+    /* Poisoned empty label inside wui_tk_view_mount. */
+    wui_tk_node_desc btn_node = {0};
+    btn_node.kind = WUI_TK_NODE_BUTTON;
+    btn_node.key = empty;
+    btn_node.props.button.text = empty;
+    wui_tk_view_diagnostic diag = {0};
+    struct wui_tk_view *view = wui_tk_view_mount(&btn_node, &diag);
+    assert(view != NULL);
+    assert(diag.error == WUI_TK_VIEW_OK);
+    wui_tk_view_destroy(view);
+}
+
+static void test_imm_widgets_and_ping_pong_frames(void) {
+    wui_tk_imm_ctx imm = {0};
+    wui_tk_scene scene = {0};
+    wui_tk_rect2f vp = wui_tk_rect2f_make(0.0f, 0.0f, 1024.0f, 768.0f);
+
+    bool checked = false;
+    float scrub_f = 12.0f;
+    int32_t scrub_i = 5;
+    double view_start = 10.0;
+    double view_end = 40.0;
+    wui_tk_zoom_scroll_state zstate = {0};
+    char text_storage[64] = "Hi";
+    wui_tk_imm_text_buf tbuf = { text_storage, 2u, sizeof(text_storage) };
+    int click_count = 0;
+
+    /* Run 20 frames across both ping-pong arenas with pointer click, text typing, undo, and zoom. */
+    wui_tk_rect2f btn_rect = {0};
+    wui_tk_rect2f chk_rect = {0};
+    wui_tk_rect2f inp_rect = {0};
+
+    for (uint32_t frame = 0u; frame < 20u; frame++) {
+        wui_tk_imm_input inp = {0};
+        inp.now_ms = frame * 16u;
+        inp.mouse_pos = wui_tk_vec2f_make(-1000.0f, -1000.0f);
+
+        wui_tk_imm_key_event ke = {0};
+        if (frame == 1u) {
+            /* Hover and press button. */
+            inp.mouse_pos = wui_tk_rect2f_center(btn_rect);
+            inp.mouse_down[WUI_TK_MOUSE_LEFT] = 1u;
+            inp.mouse_clicked[WUI_TK_MOUSE_LEFT] = 1u;
+            inp.mouse_click_origin[WUI_TK_MOUSE_LEFT] = inp.mouse_pos;
+        } else if (frame == 2u) {
+            /* Release button -> triggers click. */
+            inp.mouse_pos = wui_tk_rect2f_center(btn_rect);
+            inp.mouse_released[WUI_TK_MOUSE_LEFT] = 1u;
+        } else if (frame == 3u) {
+            inp.mouse_pos = wui_tk_rect2f_center(chk_rect);
+            inp.mouse_down[WUI_TK_MOUSE_LEFT] = 1u;
+            inp.mouse_clicked[WUI_TK_MOUSE_LEFT] = 1u;
+        } else if (frame == 4u) {
+            inp.mouse_pos = wui_tk_rect2f_center(chk_rect);
+            inp.mouse_released[WUI_TK_MOUSE_LEFT] = 1u;
+        } else if (frame == 5u) {
+            /* Focus input field. */
+            inp.mouse_pos = wui_tk_rect2f_center(inp_rect);
+            inp.mouse_down[WUI_TK_MOUSE_LEFT] = 1u;
+            inp.mouse_clicked[WUI_TK_MOUSE_LEFT] = 1u;
+        } else if (frame == 6u) {
+            /* Type UTF-8 emoji/combining sequence "e\xCC\x81!". */
+            inp.mouse_pos = wui_tk_rect2f_center(inp_rect);
+            inp.text_input = WUI_TK_LIT("e\xCC\x81!");
+        } else if (frame == 7u) {
+            /* Backspace deletes grapheme cluster or char cleanly. */
+            ke.keycode = WUI_TK_KEY_BACKSPACE;
+            inp.keys_pressed = &ke;
+            inp.keys_pressed_count = 1u;
+        } else if (frame == 8u) {
+            /* Ctrl+Z undoes backspace. */
+            ke.keycode = WUI_TK_KEY_Z;
+            inp.mods = WUI_TK_MOD_CTRL;
+            inp.keys_pressed = &ke;
+            inp.keys_pressed_count = 1u;
+        } else if (frame == 9u) {
+            /* Double-click zoom scrollbar directly (jump + double-click). */
+            inp.mouse_pos = wui_tk_vec2f_make(200.0f, 412.0f);
+            inp.mouse_double_clicked[WUI_TK_MOUSE_LEFT] = 1u;
+        }
+
+        assert(wui_tk_imm_begin_frame(&imm, &scene, vp, &inp) == WUI_TK_OK);
+        assert(wui_tk_imm_begin_slice(&imm, NULL, vp) == WUI_TK_OK);
+
+        if (wui_tk_imm_button(&imm, WUI_TK_LIT("Apply##btn1"), wui_tk_vec2f_make(0.0f, 0.0f))) {
+            click_count++;
+        }
+        btn_rect = wui_tk_imm_last_item_rect(&imm);
+
+        wui_tk_imm_same_line(&imm, 0.0f, -1.0f);
+        (void)wui_tk_imm_primary_button(&imm, WUI_TK_LIT("Render"), wui_tk_vec2f_make(0.0f, 0.0f));
+        wui_tk_imm_same_line(&imm, 0.0f, -1.0f);
+        (void)wui_tk_imm_icon_button(
+            &imm, WUI_TK_LIT("##play"), WUI_TK_LIT(WUI_TK_ICON_PLAY),
+            WUI_TK_LIT("Play preview"), 0.0f, true, false);
+
+        (void)wui_tk_imm_checkbox(&imm, WUI_TK_LIT("Auto captions"), &checked);
+        chk_rect = wui_tk_imm_last_item_rect(&imm);
+
+        wui_tk_imm_input_desc idesc = {0};
+        idesc.hint = WUI_TK_LIT("Project name");
+        (void)wui_tk_imm_input_text(&imm, WUI_TK_LIT("Name"), &idesc, &tbuf);
+        inp_rect = wui_tk_imm_last_item_rect(&imm);
+
+        wui_tk_imm_scrub_float_desc fdesc = { 0.5f, 0.0f, 100.0f, WUI_TK_LIT("%.1f px"), WUI_TK_SCRUB_ALWAYS_CLAMP, 0u };
+        (void)wui_tk_imm_scrub_float(&imm, WUI_TK_LIT("##sx"), WUI_TK_LIT("Scale"), &scrub_f, &fdesc);
+
+        wui_tk_imm_scrub_int_desc intd = { 1.0f, 0, 50, WUI_TK_LIT("%d"), WUI_TK_SCRUB_ALWAYS_CLAMP, 0u };
+        (void)wui_tk_imm_scrub_int(&imm, WUI_TK_LIT("##si"), WUI_TK_LIT("Count"), &scrub_i, &intd);
+
+        if (wui_tk_imm_begin_tab_bar(&imm, WUI_TK_LIT("##tabs"))) {
+            if (wui_tk_imm_begin_tab_item(&imm, WUI_TK_LIT("Timeline"))) {
+                (void)wui_tk_imm_selectable(&imm, WUI_TK_LIT("Clip 1"), true, wui_tk_vec2f_make(120.0f, 0.0f));
+                wui_tk_imm_end_tab_item(&imm);
+            }
+            if (wui_tk_imm_begin_tab_item(&imm, WUI_TK_LIT("Captions"))) {
+                wui_tk_imm_end_tab_item(&imm);
+            }
+            wui_tk_imm_end_tab_bar(&imm);
+        }
+
+        if (wui_tk_imm_begin_combo(&imm, WUI_TK_LIT("##preset"), WUI_TK_LIT("Dark"))) {
+            (void)wui_tk_imm_menu_item(&imm, WUI_TK_LIT("Dark"), WUI_TK_LIT("Ctrl+1"), true, true);
+            (void)wui_tk_imm_menu_item(&imm, WUI_TK_LIT("Light"), WUI_TK_LIT("Ctrl+2"), false, true);
+            wui_tk_imm_end_combo(&imm);
+        }
+
+        (void)wui_tk_imm_tree_folder_row(&imm, WUI_TK_LIT("##media"), WUI_TK_LIT("Media"),
+                                         WUI_TK_LIT(WUI_TK_ICON_FOLDER), true, false);
+        wui_tk_imm_separator(&imm);
+        wui_tk_imm_dummy(&imm, wui_tk_vec2f_make(10.0f, 4.0f));
+
+        bool fit_req = false;
+        (void)wui_tk_imm_zoom_scrollbar(
+            &imm, WUI_TK_LIT("##zoom"),
+            wui_tk_rect2f_make(20.0f, 400.0f, 400.0f, 24.0f),
+            100.0, 5.0, &view_start, &view_end, &zstate, &fit_req);
+        if (frame == 9u) {
+            assert(fit_req);
+            assert(fabs(view_start - 0.0) < 1e-6);
+            assert(fabs(view_end - 100.0) < 1e-6);
+        }
+
+        assert(wui_tk_imm_end_frame(&imm) == WUI_TK_OK);
+        assert(wui_tk_scene_is_valid(&scene));
+    }
+
+    assert(click_count == 1);
+    assert(checked == true);
+    assert(strcmp(text_storage, "Hie\xCC\x81!") == 0);
+
+    wui_tk_imm_destroy(&imm);
+    wui_tk_scene_destroy(&scene);
+}
+
+static void run_4scale_audits(wui_tk_font_system *fonts, bool with_ttf) {
+    float scales[WUI_TK_AUDIT_SCALE_COUNT];
+    wui_tk_audit_standard_scales(scales);
+
+    wui_tk_palette pal = wui_tk_palette_preset(WUI_TK_THEME_DARK);
+    wui_tk_imm_ctx imm = {0};
+    wui_tk_scene scene = {0};
+    assert(wui_tk_imm_init(&imm, &pal, NULL, fonts) == WUI_TK_OK);
+
+    for (size_t si = 0u; si < WUI_TK_AUDIT_SCALE_COUNT; si++) {
+        float sc = scales[si];
+        wui_tk_metrics m = wui_tk_metrics_default(sc);
+        wui_tk_imm_set_metrics(&imm, &m);
+        if (fonts) {
+            wui_tk_font_system_set_dpr(fonts, 1.0f);
+        }
+
+        wui_tk_rect2f vp = wui_tk_rect2f_make(0.0f, 0.0f, 1280.0f * sc, 720.0f * sc);
+        assert(wui_tk_imm_begin_frame(&imm, &scene, vp, NULL) == WUI_TK_OK);
+        assert(wui_tk_imm_begin_slice(&imm, NULL, vp) == WUI_TK_OK);
+
+        /* Row of auto-height buttons: standard, primary, icon, icon+text, tab, menu item, scrub. */
+        (void)wui_tk_imm_button(&imm, WUI_TK_LIT("Cancel"), wui_tk_vec2f_make(0.0f, 0.0f));
+        wui_tk_imm_same_line(&imm, 0.0f, -1.0f);
+        (void)wui_tk_imm_primary_button(&imm, WUI_TK_LIT("Export MP4"), wui_tk_vec2f_make(0.0f, 0.0f));
+        wui_tk_imm_same_line(&imm, 0.0f, -1.0f);
+        (void)wui_tk_imm_button(
+            &imm, WUI_TK_LIT(WUI_TK_ICON_PLAY " Play"), wui_tk_vec2f_make(0.0f, 0.0f));
+        wui_tk_imm_same_line(&imm, 0.0f, -1.0f);
+        (void)wui_tk_imm_icon_button(
+            &imm, WUI_TK_LIT("##settings"), WUI_TK_LIT(WUI_TK_ICON_SETTINGS),
+            WUI_TK_LIT("Settings"), 0.0f, false, false);
+
+        /* Explicit-height button (exempt from frame-height check). */
+        (void)wui_tk_imm_button(
+            &imm, WUI_TK_LIT("Tall Action"),
+            wui_tk_vec2f_make(160.0f * sc, floorf(36.0f * sc + 0.5f)));
+
+        if (wui_tk_imm_begin_tab_bar(&imm, WUI_TK_LIT("##audit_tabs"))) {
+            if (wui_tk_imm_begin_tab_item(&imm, WUI_TK_LIT("Edit"))) {
+                wui_tk_imm_end_tab_item(&imm);
+            }
+            if (wui_tk_imm_begin_tab_item(&imm, WUI_TK_LIT("Review"))) {
+                wui_tk_imm_end_tab_item(&imm);
+            }
+            wui_tk_imm_end_tab_bar(&imm);
+        }
+
+        float sval = 100.0f;
+        wui_tk_imm_scrub_float_desc sdesc = { 1.0f, 0.0f, 200.0f, WUI_TK_LIT("%.0f%%"), 0u, 0u };
+        (void)wui_tk_imm_scrub_float(&imm, WUI_TK_LIT("##pct"), WUI_TK_LIT(""), &sval, &sdesc);
+
+        (void)wui_tk_imm_menu_item(&imm, WUI_TK_LIT("Save Project"), WUI_TK_LIT("Ctrl+S"), false, true);
+
+        assert(wui_tk_imm_end_frame(&imm) == WUI_TK_OK);
+
+        wui_tk_centering_audit ca = {0};
+        assert(wui_tk_audit_centering(&scene, fonts, sc, NULL, &ca) == WUI_TK_OK);
+        if (ca.off_center_count != 0u) {
+            wui_tk_str js = wui_tk_audit_centering_to_json(&ca, wui_tk_imm_frame_arena(&imm));
+            fprintf(stderr, "Centering failure (with_ttf=%d scale=%.2f):\n%.*s\n",
+                    with_ttf ? 1 : 0, sc, (int)js.len, js.data);
+        }
+        assert(ca.item_count >= 6u);
+        assert(ca.off_center_count == 0u);
+        wui_tk_centering_audit_destroy(&ca);
+
+        wui_tk_button_size_audit ba = {0};
+        assert(wui_tk_audit_buttons(&imm, sc, NULL, &ba) == WUI_TK_OK);
+        assert(ba.button_count == 4u);
+        assert(ba.explicit_count == 1u);
+        assert(ba.mismatched_count == 0u);
+
+        wui_tk_str bjson = wui_tk_audit_buttons_to_json(&ba, wui_tk_imm_frame_arena(&imm));
+        assert(bjson.len > 0u && strstr(bjson.data, "\"mismatched\": 0") != NULL);
+        wui_tk_button_size_audit_destroy(&ba);
+
+        wui_tk_scene_lint_report lint = {0};
+        assert(wui_tk_audit_scene_lint(&scene, fonts, NULL, &lint) == WUI_TK_OK);
+        assert(lint.item_count == 0u);
+        wui_tk_scene_lint_report_destroy(&lint);
+    }
+
+    wui_tk_imm_destroy(&imm);
+    wui_tk_scene_destroy(&scene);
+}
+
+static void test_4scale_audits_font5x7_and_ttf(void) {
+    /* 1. Built-in 5x7 fallback (no external TTF loaded). */
+    wui_tk_font_system_desc desc = {0};
+    desc.flags = WUI_TK_FONT_SYS_DISABLE_SYSTEM_FONTS;
+    wui_tk_font_system *fallback_fonts = wui_tk_font_system_create(&desc);
+    assert(fallback_fonts != NULL);
+    run_4scale_audits(fallback_fonts, false);
+    wui_tk_font_system_destroy(fallback_fonts);
+
+    /* 2. Real Inter-Regular.ttf + Inter-Bold.ttf + Lucide.ttf. */
+    wui_tk_font_system *ttf_fonts = wui_tk_font_system_create(&desc);
+    assert(ttf_fonts != NULL);
+    assert(wui_tk_font_add_file(
+        ttf_fonts, WUI_TK_FONT_REGULAR, wui_tk_cstr(inter_regular_path()), NULL, NULL) == WUI_TK_OK);
+    assert(wui_tk_font_add_file(
+        ttf_fonts, WUI_TK_FONT_BOLD, wui_tk_cstr(inter_bold_path()), NULL, NULL) == WUI_TK_OK);
+    wui_tk_font_source_desc icon_desc = {0};
+    icon_desc.base_size_px = 14.0f;
+    icon_desc.flags = WUI_TK_FONT_SOURCE_CENTER_ON_LINE;
+    assert(wui_tk_font_add_file(
+        ttf_fonts, WUI_TK_FONT_ICON, wui_tk_cstr(lucide_path()), &icon_desc, NULL) == WUI_TK_OK);
+
+    run_4scale_audits(ttf_fonts, true);
+    wui_tk_font_system_destroy(ttf_fonts);
+}
+
+typedef struct slice_embed_state {
+    int imm_clicks;
+    int retained_clicks;
+} slice_embed_state;
+
+static bool on_retained_button_action(
+    struct wui_tk_widget *source,
+    const wui_tk_action *action,
+    void *userdata) {
+    (void)source;
+    slice_embed_state *st = (slice_embed_state *)userdata;
+    if (action->kind == WUI_TK_ACTION_ACTIVATE) {
+        st->retained_clicks++;
+        return true;
+    }
+    return false;
+}
+
+static wui_tk_vec2f embed_slice_measure(wui_tk_vec2f avail, void *userdata) {
+    (void)avail;
+    (void)userdata;
+    return wui_tk_vec2f_make(220.0f, 40.0f);
+}
+
+static void embed_slice_paint(
+    wui_tk_slice *slice,
+    wui_tk_imm_ctx *imm,
+    wui_tk_rect2f bounds,
+    void *userdata) {
+    (void)slice;
+    slice_embed_state *st = (slice_embed_state *)userdata;
+    assert(bounds.width > 100.0f && bounds.height >= 24.0f);
+    if (wui_tk_imm_button(imm, WUI_TK_LIT("Imm Inside Flex"), wui_tk_vec2f_make(0.0f, 0.0f))) {
+        st->imm_clicks++;
+    }
+}
+
+static void test_retained_view_css_look_and_slice_node(void) {
+    wui_tk_look look = {0};
+    wui_tk_metrics m = wui_tk_metrics_default(1.0f);
+    assert(wui_tk_look_init(&look, WUI_TK_THEME_DARK, &m) == WUI_TK_OK);
+    assert(wui_tk_look_theme_count(&look) == 4u);
+
+    /* Preview Light theme and verify sheet switches, then cancel back to Dark. */
+    assert(wui_tk_look_preview(&look, 3u));
+    assert(wui_tk_look_previewed(&look) == 3);
+    assert(wui_tk_look_palette(&look)->background.r > 200u);
+    wui_tk_look_cancel(&look);
+    assert(wui_tk_look_previewed(&look) == -1);
+    assert(wui_tk_look_palette(&look)->background.r < 30u);
+
+    /* Resolve CSS generated from palette. */
+    const wui_tk_css_sheet *sheet = wui_tk_look_sheet(&look);
+    assert(sheet != NULL);
+    wui_tk_css_style btn_style = {0};
+    wui_tk_css_style_resolve(
+        sheet, WUI_TK_LIT("primary"), wui_tk_str_from(NULL, 0u),
+        WUI_TK_LIT("button"), WUI_TK_CSS_PSEUDO_NONE, &btn_style);
+    assert((btn_style.has_flags & WUI_TK_CSS_HAS_BG_COLOR) != 0u);
+    assert(wui_tk_color_eq(btn_style.bg_color, wui_tk_look_palette(&look)->action));
+
+    /* Build declarative flex-box view with WUI_TK_NODE_SLICE embedding wui_tk_imm. */
+    wui_tk_imm_ctx imm = {0};
+    assert(wui_tk_imm_init(&imm, wui_tk_look_palette(&look), &m, NULL) == WUI_TK_OK);
+
+    slice_embed_state state = {0};
+    wui_tk_node_desc children[3];
+    memset(children, 0, sizeof(children));
+
+    children[0].kind = WUI_TK_NODE_LABEL;
+    children[0].key = WUI_TK_LIT("title");
+    children[0].props.label.text = WUI_TK_LIT("Inspector");
+
+    children[1].kind = WUI_TK_NODE_BUTTON;
+    children[1].key = WUI_TK_LIT("ok_btn");
+    children[1].class_name = WUI_TK_LIT("primary");
+    children[1].on_action = on_retained_button_action;
+    children[1].action_userdata = &state;
+    children[1].props.button.text = WUI_TK_LIT("OK");
+    children[1].props.button.primary = 1u;
+
+    children[2].kind = WUI_TK_NODE_SLICE;
+    children[2].key = WUI_TK_LIT("imm_slice");
+    children[2].props.slice.imm = &imm;
+    children[2].props.slice.measure = embed_slice_measure;
+    children[2].props.slice.paint = embed_slice_paint;
+    children[2].props.slice.userdata = &state;
+
+    wui_tk_node_desc root_desc = {0};
+    root_desc.kind = WUI_TK_NODE_COLUMN;
+    root_desc.key = WUI_TK_LIT("root");
+    root_desc.children = children;
+    root_desc.child_count = 3u;
+
+    wui_tk_view_diagnostic diag = {0};
+    struct wui_tk_view *view = wui_tk_view_mount(&root_desc, &diag);
+    assert(view != NULL);
+
+    struct wui_tk_surface *surface = wui_tk_surface_create(NULL);
+    assert(surface != NULL);
+    wui_tk_surface_set_sheet(surface, sheet);
+    wui_tk_surface_set_theme(surface, wui_tk_look_palette(&look), &m, NULL);
+    wui_tk_surface_resize(surface, wui_tk_vec2i_make(640, 480));
+    assert(wui_tk_surface_set_root(surface, wui_tk_view_root(view)));
+
+    wui_tk_scene scene = {0};
+    wui_tk_imm_input idle_inp = {0};
+    assert(wui_tk_imm_begin_frame(&imm, NULL, wui_tk_rect2f_make(0.0f, 0.0f, 640.0f, 480.0f), &idle_inp) == WUI_TK_OK);
+    assert(wui_tk_surface_build_scene(surface, &scene) == WUI_TK_OK);
+    assert(wui_tk_imm_end_frame(&imm) == WUI_TK_OK);
+    assert(wui_tk_scene_is_valid(&scene));
+    assert(scene.op_count >= 4u);
+
+    /* Verify flex column placed children top-to-bottom without overlap and slice embedded cleanly. */
+    struct wui_tk_widget *w_title = wui_tk_view_find_key(view, WUI_TK_LIT("title"));
+    struct wui_tk_widget *w_btn = wui_tk_view_find_key(view, WUI_TK_LIT("ok_btn"));
+    struct wui_tk_widget *w_slice = wui_tk_view_find_key(view, WUI_TK_LIT("imm_slice"));
+    assert(w_title && w_btn && w_slice);
+    wui_tk_rect2i rb = wui_tk_widget_bounds(w_btn);
+    wui_tk_rect2i rs = wui_tk_widget_bounds(w_slice);
+    assert(rb.y > wui_tk_widget_bounds(w_title).y);
+    assert(rs.y >= rb.y + rb.height);
+    assert(rs.height == 40);
+
+    /* Dispatch pointer click onto retained button and verify action callback fires. */
+    wui_tk_ui_event ev_down = {0};
+    ev_down.kind = WUI_TK_EVENT_POINTER;
+    ev_down.time_ms = 10u;
+    ev_down.data.pointer.kind = WUI_TK_POINTER_PRESS;
+    ev_down.data.pointer.button = WUI_TK_MOUSE_LEFT;
+    ev_down.data.pointer.pos = wui_tk_rect2i_center(rb);
+    assert(wui_tk_surface_dispatch(surface, &ev_down));
+
+    wui_tk_ui_event ev_up = ev_down;
+    ev_up.time_ms = 20u;
+    ev_up.data.pointer.kind = WUI_TK_POINTER_RELEASE;
+    assert(wui_tk_surface_dispatch(surface, &ev_up));
+    assert(state.retained_clicks == 1);
+
+    wui_tk_scene_destroy(&scene);
+    wui_tk_surface_destroy(surface);
+    wui_tk_view_destroy(view);
+    wui_tk_imm_destroy(&imm);
+    wui_tk_look_destroy(&look);
+}
+
+static void test_input_script_parsing_and_timing(void) {
+    wui_tk_str src = WUI_TK_LIT(
+        "# Verify InputScript seconds wait and click\n"
+        "wait 0.25\n"
+        "click 100 50\n"
+        "type \"Hello\"\n"
+        "key ctrl+a\n"
+        "quit\n");
+    wui_tk_script script = {0};
+    wui_tk_str err = {0};
+    assert(wui_tk_script_parse(src, &script, &err) == WUI_TK_OK);
+    assert(script.count == 5u);
+    assert(script.commands[0].kind == WUI_TK_SCRIPT_WAIT);
+    assert(fabs(script.commands[0].seconds - 0.25) < 1e-6);
+    assert(script.commands[1].kind == WUI_TK_SCRIPT_CLICK);
+    assert(fabsf(script.commands[1].x - 100.0f) < 1e-5f);
+    assert(script.commands[2].kind == WUI_TK_SCRIPT_TYPE);
+    assert(wui_tk_str_eq(script.commands[2].text, WUI_TK_LIT("Hello")));
+    assert(script.commands[3].kind == WUI_TK_SCRIPT_KEY);
+    assert(script.commands[3].mods == WUI_TK_MOD_CTRL && script.commands[3].keycode == WUI_TK_KEY_A);
+
+    wui_tk_script_runner runner = {0};
+    wui_tk_script_runner_init(&runner, &script);
+    wui_tk_imm_input inp = {0};
+
+    /* t = 0.0 -> still waiting */
+    assert(wui_tk_script_runner_step(&runner, 0.0, true, NULL, &inp) == WUI_TK_SCRIPT_RUNNING);
+    assert(runner.next_index == 0u);
+    /* t = 0.20 -> still waiting (0.25 s required) */
+    assert(wui_tk_script_runner_step(&runner, 0.20, true, NULL, &inp) == WUI_TK_SCRIPT_RUNNING);
+    assert(runner.next_index == 0u);
+    /* t = 0.26 -> wait completes, advances to click */
+    assert(wui_tk_script_runner_step(&runner, 0.26, true, NULL, &inp) == WUI_TK_SCRIPT_RUNNING);
+    assert(runner.next_index == 1u);
+    /* click press + release */
+    assert(wui_tk_script_runner_step(&runner, 0.27, true, NULL, &inp) == WUI_TK_SCRIPT_RUNNING);
+    assert(inp.mouse_clicked[WUI_TK_MOUSE_LEFT] == 1u);
+    assert(wui_tk_script_runner_step(&runner, 0.28, true, NULL, &inp) == WUI_TK_SCRIPT_RUNNING);
+    assert(inp.mouse_released[WUI_TK_MOUSE_LEFT] == 1u);
+    assert(runner.next_index == 2u);
+    /* type, key, quit */
+    assert(wui_tk_script_runner_step(&runner, 0.29, true, NULL, &inp) == WUI_TK_SCRIPT_RUNNING);
+    assert(wui_tk_str_eq(inp.text_input, WUI_TK_LIT("Hello")));
+    assert(wui_tk_script_runner_step(&runner, 0.30, true, NULL, &inp) == WUI_TK_SCRIPT_RUNNING);
+    assert(inp.keys_pressed_count == 1u && inp.mods == WUI_TK_MOD_CTRL);
+    assert(wui_tk_script_runner_step(&runner, 0.31, true, NULL, &inp) == WUI_TK_SCRIPT_DONE);
+
+    wui_tk_script_destroy(&script);
+}
+
+static void test_host_sdl3_pacer_and_yasl_stub(void) {
+    wui_tk_resize_pacer pacer = {0};
+    uint64_t period = 16666666ull;
+    wui_tk_resize_timing timing = {0};
+    timing.presented_ns = 1000000000ull;
+    timing.period_ns = period;
+
+    uint64_t target = 0u;
+    assert(!wui_tk_resize_pacer_begin_frame(&pacer, 1005000000ull, &target));
+    wui_tk_resize_pacer_record_cost(&pacer, 1000000ull);
+    wui_tk_resize_pacer_update(&pacer, 1006000000ull, timing, true, true);
+    /* Note: first draw sets drew_first_size once period_ns is known; update again next resize. */
+    wui_tk_resize_pacer_begin_frame(&pacer, 1007000000ull, &target);
+    wui_tk_resize_pacer_update(&pacer, 1008000000ull, timing, true, true);
+    assert(wui_tk_resize_pacer_wait_ms(&pacer, 1008000000ull) >= 0);
+    wui_tk_resize_pacer_reset(&pacer);
+
+    assert(!wui_tk_host_sdl3_consume_wake_event(NULL));
+
+#ifndef WUI_TK_ENABLE_YASL
+    wui_tk_yasl_window_spec spec = {0};
+    assert(wui_tk_host_yasl_run_window(&spec) == WUI_TK_ERR_UNSUPPORTED);
+#endif
+}
+
+int main(void) {
+    test_poisoned_empty_slices();
+    test_imm_widgets_and_ping_pong_frames();
+    test_4scale_audits_font5x7_and_ttf();
+    test_retained_view_css_look_and_slice_node();
+    test_input_script_parsing_and_timing();
+    test_host_sdl3_pacer_and_yasl_stub();
+    printf("test_ui: all tests passed!\n");
+    return 0;
+}

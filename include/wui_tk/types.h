@@ -1,0 +1,115 @@
+/* Shared ABI macros, status codes, identifiers, and base enums for wui_tk. */
+
+#ifndef WUI_TK_TYPES_H
+#define WUI_TK_TYPES_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+/* Symbol visibility attribute for shared and static builds. */
+#ifndef WUI_TK_EXPORT
+#  if defined(_WIN32) || defined(__CYGWIN__)
+#    ifdef WUI_TK_BUILD_SHARED
+#      define WUI_TK_EXPORT __declspec(dllexport)
+#    elif defined(WUI_TK_USE_SHARED)
+#      define WUI_TK_EXPORT __declspec(dllimport)
+#    else
+#      define WUI_TK_EXPORT
+#    endif
+#  elif defined(__GNUC__) && __GNUC__ >= 4
+#    define WUI_TK_EXPORT __attribute__((visibility("default")))
+#  else
+#    define WUI_TK_EXPORT
+#  endif
+#endif
+
+/* Portable compile-time assertion macro across C11/C17/C23 and C++20. */
+#ifdef __cplusplus
+#  define WUI_TK_STATIC_ASSERT(cond, msg) static_assert(cond, msg)
+#else
+#  define WUI_TK_STATIC_ASSERT(cond, msg) _Static_assert(cond, msg)
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Status codes returned by fallible wui_tk operations. Zero indicates success. */
+typedef enum wui_tk_status {
+    WUI_TK_OK = 0,
+    WUI_TK_ERR_INVALID_ARG = 1,
+    WUI_TK_ERR_OUT_OF_MEMORY = 2,
+    WUI_TK_ERR_OVERFLOW = 3,
+    WUI_TK_ERR_NOT_FOUND = 4,
+    WUI_TK_ERR_VALIDATION = 5,
+    WUI_TK_ERR_IO = 6,
+    WUI_TK_ERR_UNSUPPORTED = 7
+} wui_tk_status;
+
+/* Stable 64-bit widget identifier; zero represents no widget. */
+typedef uint64_t wui_tk_id;
+
+/* Mouse button identifiers indexed in pointer input arrays. */
+typedef enum wui_tk_mouse_button {
+    WUI_TK_MOUSE_LEFT = 0,
+    WUI_TK_MOUSE_RIGHT = 1,
+    WUI_TK_MOUSE_MIDDLE = 2,
+    WUI_TK_MOUSE_COUNT = 3
+} wui_tk_mouse_button;
+
+/* Logical cursor shapes requested by interactive hit regions. */
+typedef enum wui_tk_cursor {
+    WUI_TK_CURSOR_ARROW = 0,
+    WUI_TK_CURSOR_TEXT_INPUT = 1,
+    WUI_TK_CURSOR_RESIZE_ALL = 2,
+    WUI_TK_CURSOR_RESIZE_NS = 3,
+    WUI_TK_CURSOR_RESIZE_EW = 4,
+    WUI_TK_CURSOR_RESIZE_NESW = 5,
+    WUI_TK_CURSOR_RESIZE_NWSE = 6,
+    WUI_TK_CURSOR_HAND = 7,
+    WUI_TK_CURSOR_NOT_ALLOWED = 8
+} wui_tk_cursor;
+
+/* Keyboard modifier bit flags combined in input masks. */
+typedef enum wui_tk_mod_flag {
+    WUI_TK_MOD_NONE = 0,
+    WUI_TK_MOD_CTRL = 1 << 0,
+    WUI_TK_MOD_SHIFT = 1 << 1,
+    WUI_TK_MOD_ALT = 1 << 2,
+    WUI_TK_MOD_SUPER = 1 << 3
+} wui_tk_mod_flag;
+
+/* Compositing blend modes defined on 8-bit sRGB channels. */
+typedef enum wui_tk_blend {
+    WUI_TK_BLEND_PREMUL = 0,
+    WUI_TK_BLEND_ALPHA = 1,
+    WUI_TK_BLEND_ADDITIVE = 2,
+    WUI_TK_BLEND_MULTIPLY = 3,
+    WUI_TK_BLEND_NONE = 4
+} wui_tk_blend;
+
+/* Font face role selectors for scene text runs. */
+typedef enum wui_tk_font_role {
+    WUI_TK_FONT_REGULAR = 0,
+    WUI_TK_FONT_BOLD = 1,
+    WUI_TK_FONT_MONO = 2
+} wui_tk_font_role;
+
+/* Forward declarations for core scene and memory types. */
+struct wui_tk_arena;
+struct wui_tk_damage;
+struct wui_tk_palette;
+struct wui_tk_metrics;
+struct wui_tk_scene;
+struct wui_tk_slice;
+
+/* Returns a static null-terminated ASCII label for a status code.
+ * The returned string has static storage duration and must not be freed or modified. */
+WUI_TK_EXPORT const char *wui_tk_status_string(wui_tk_status status);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* WUI_TK_TYPES_H */

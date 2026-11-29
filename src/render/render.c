@@ -1,0 +1,115 @@
+/* Unified renderer coordinating GPU backend and optional SIMD CPU scene rasterizer. */
+
+#include "wui_tk/render.h"
+#ifdef WUI_TK_ENABLE_CPU_RENDER
+#include "render/cpu/isa.h"
+#endif
+
+#include <stdlib.h>
+#include <string.h>
+
+struct wui_tk_renderer {
+    wui_tk_gpu_context *gpu;
+    wui_tk_glyph_atlas_view last_atlas;
+    bool has_atlas;
+    int isa;
+};
+
+wui_tk_renderer *wui_tk_renderer_create(const wui_tk_renderer_desc *desc) {
+    wui_tk_renderer_desc cfg = {0};
+    if (desc) {
+        cfg = *desc;
+    }
+    wui_tk_renderer *r = (wui_tk_renderer *)calloc(1u, sizeof(*r));
+    if (!r) {
+        return NULL;
+    }
+#ifdef WUI_TK_ENABLE_CPU_RENDER
+    r->isa = wui_tk_render_isa_resolve(cfg.cpu_isa);
+#else
+    (void)cfg.cpu_isa;
+    r->isa = WUI_TK_ISA_SCALAR;
+#endif
+    if (!cfg.disable_gpu) {
+        r->gpu = wui_tk_gpu_create(&cfg.gpu);
+    }
+    return r;
+}
+
+void wui_tk_renderer_destroy(wui_tk_renderer *r) {
+    if (!r) {
+        return;
+    }
+    wui_tk_gpu_destroy(r->gpu);
+    free(r);
+}
+
+wui_tk_gpu_context *wui_tk_renderer_gpu(wui_tk_renderer *r) {
+    return r ? r->gpu : NULL;
+}
+
+int wui_tk_renderer_isa(const wui_tk_renderer *r) {
+#ifdef WUI_TK_ENABLE_CPU_RENDER
+    return r ? r->isa : wui_tk_render_isa_resolve(WUI_TK_ISA_AUTO);
+#else
+    return r ? r->isa : WUI_TK_ISA_SCALAR;
+#endif
+}
+
+wui_tk_status wui_tk_renderer_sync_glyph_atlas(
+    wui_tk_renderer *r, const wui_tk_glyph_atlas_view *atlas) {
+    if (!r) {
+        return WUI_TK_ERR_INVALID_ARG;
+    }
+    if (atlas) {
+        r->last_atlas = *atlas;
+        r->has_atlas = true;
+    } else {
+        memset(&r->last_atlas, 0, sizeof(r->last_atlas));
+        r->has_atlas = false;
+    }
+    if (r->gpu) {
+        return wui_tk_gpu_sync_glyph_atlas(r->gpu, atlas);
+    }
+    return WUI_TK_OK;
+}
+
+wui_tk_status wui_tk_renderer_render_offscreen(
+    wui_tk_renderer *r, const wui_tk_scene *scene,
+    uint32_t width, uint32_t height, float dpr, wui_tk_color clear,
+    uint32_t frame_time_ms, uint8_t *out_rgba8, size_t out_bytes) {
+    if (!r || !scene || width == 0u || height == 0u || !out_rgba8) {
+        return WUI_TK_ERR_INVALID_ARG;
+    }
+    if (r->gpu) {
+        return wui_tk_gpu_render_offscreen_at(
+            r->gpu, scene, width, height, dpr, clear, frame_time_ms, out_rgba8, out_bytes);
+    }
+#ifdef WUI_TK_ENABLE_CPU_RENDER
+    if (width > (uint32_t)(INT32_MAX / 4) || height > (uint32_t)INT32_MAX) {
+        return WUI_TK_ERR_OVERFLOW;
+    }
+    if (out_bytes < (size_t)width * (size_t)height * 4u) {
+        return WUI_TK_ERR_INVALID_ARG;
+    }
+    return wui_tk_render_scene_cpu_rgba8(
+        scene, r->has_atlas ? &r->last_atlas : NULL, NULL,
+        out_rgba8, (int32_t)width, (int32_t)height, (int32_t)width * 4,
+        wui_tk_rect2i_make(0, 0, 0, 0), clear, dpr, frame_time_ms);
+#else
+    (void)dpr;
+    (void)clear;
+    (void)frame_time_ms;
+    (void)out_bytes;
+    return WUI_TK_ERR_UNSUPPORTED;
+#endif
+}
+
+wui_tk_status wui_tk_renderer_present_target(
+    wui_tk_renderer *r, wui_tk_gpu_target *target,
+    const wui_tk_scene *scene, float dpr, wui_tk_color clear, uint32_t frame_time_ms) {
+    if (!r || !r->gpu) {
+        return WUI_TK_ERR_UNSUPPORTED;
+    }
+    return wui_tk_gpu_target_present(target, scene, dpr, clear, frame_time_ms);
+}

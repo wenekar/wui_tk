@@ -1,0 +1,238 @@
+/* GPU device context, generational images, swapchain targets, and offscreen readback. */
+
+#ifndef WUI_TK_GPU_H
+#define WUI_TK_GPU_H
+
+#include "wui_tk/color.h"
+#include "wui_tk/handle.h"
+#include "wui_tk/scene.h"
+#include "wui_tk/str.h"
+#include "wui_tk/types.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Opaque GPU device and command submission context. */
+typedef struct wui_tk_gpu_context wui_tk_gpu_context;
+
+/* Opaque window swapchain presentation target bound to one wui_tk_gpu_context. */
+typedef struct wui_tk_gpu_target wui_tk_gpu_target;
+
+/* Generic Vulkan procedure pointer compatible with PFN_vkVoidFunction. */
+typedef void (*wui_tk_vk_proc_fn)(void);
+
+/* Vulkan instance procedure resolver signature matching PFN_vkGetInstanceProcAddr. */
+typedef wui_tk_vk_proc_fn (*wui_tk_vk_get_instance_proc_addr_fn)(void *instance, const char *name);
+
+/* Callback invoked immediately before uploading scene transforms and instances for a frame.
+ * Implementations may update transform slots or instance records inside scene during the call. */
+typedef void (*wui_tk_late_latch_fn)(void *user, wui_tk_scene *scene, uint32_t frame_time_ms);
+
+/* Active GPU backend kind selected at context creation. */
+typedef enum wui_tk_gpu_backend_kind {
+    WUI_TK_GPU_BACKEND_NONE = 0,
+    WUI_TK_GPU_BACKEND_VULKAN = 1,
+    WUI_TK_GPU_BACKEND_METAL = 2
+} wui_tk_gpu_backend_kind;
+
+/* Pixel storage layout for GPU texture uploads and glyph atlas synchronization. */
+typedef enum wui_tk_image_format {
+    WUI_TK_IMAGE_FORMAT_RGBA8 = 0,
+    WUI_TK_IMAGE_FORMAT_BGRA8 = 1,
+    WUI_TK_IMAGE_FORMAT_R8 = 2,
+    WUI_TK_IMAGE_FORMAT_R16F = 3
+} wui_tk_image_format;
+
+/* Glyph atlas pixel layout selectors; zero selects single-channel R8 coverage. */
+typedef enum wui_tk_glyph_atlas_format {
+    WUI_TK_GLYPH_ATLAS_R8 = 0,
+    WUI_TK_GLYPH_ATLAS_RGBA8 = 1,
+    WUI_TK_GLYPH_ATLAS_BGRA8 = 2
+} wui_tk_glyph_atlas_format;
+
+/* Configuration flags for wui_tk_gpu_desc.flags. */
+typedef enum wui_tk_gpu_flag {
+    WUI_TK_GPU_FLAG_NONE = 0,
+    WUI_TK_GPU_FLAG_DISABLE_GPU = 1 << 0
+} wui_tk_gpu_flag;
+
+/* GPU context creation descriptor supporting owned or borrowed Vulkan/Metal handles.
+ * Zero-initialized {0} creates an owned context preferring hardware acceleration. */
+typedef struct wui_tk_gpu_desc {
+    uint32_t api_version;
+    uint32_t flags;
+    void *vk_instance;
+    void *vk_physical_device;
+    void *vk_device;
+    void *vk_graphics_queue;
+    uint32_t graphics_queue_family;
+    uint32_t reserved0;
+    wui_tk_vk_get_instance_proc_addr_fn vk_get_instance_proc_addr;
+    void *metal_device;
+    wui_tk_str preferred_device_name;
+    bool allow_software_vulkan;
+    bool enable_validation;
+    uint8_t reserved1[6];
+} wui_tk_gpu_desc;
+
+/* Texture creation or update descriptor for wui_tk_gpu_create_image() and update.
+ * Zero-initialized {0} represents an empty RGBA8 descriptor. */
+typedef struct wui_tk_image_desc {
+    uint32_t width;
+    uint32_t height;
+    uint32_t stride_bytes;
+    uint32_t format;
+    uint32_t flags;
+    uint32_t reserved;
+    wui_tk_bytes pixels;
+} wui_tk_image_desc;
+
+/* Borrowed external Vulkan image descriptor for zero-copy preview and monitor sampling.
+ * Caller retains ownership of vk_image_view, vk_image, and wait_semaphore. */
+typedef struct wui_tk_external_vk_image_desc {
+    void *vk_image_view;
+    void *vk_image;
+    uint32_t vk_image_layout;
+    uint32_t vk_format;
+    uint32_t width;
+    uint32_t height;
+    void *wait_semaphore;
+    uint64_t wait_semaphore_value;
+    uint32_t flags;
+    uint32_t reserved;
+} wui_tk_external_vk_image_desc;
+
+/* Borrowed glyph atlas pixel view uploaded when upload_serial or dimensions change.
+ * Zero-initialized {0} represents an empty atlas. */
+typedef struct wui_tk_glyph_atlas_view {
+    uint32_t width;
+    uint32_t height;
+    uint32_t format;
+    uint32_t stride_bytes;
+    wui_tk_bytes pixels;
+    uint64_t upload_serial;
+} wui_tk_glyph_atlas_view;
+
+/* Swapchain presentation target descriptor wrapping a VkSurfaceKHR or CAMetalLayer.
+ * Zero-initialized {0} represents an empty descriptor. */
+typedef struct wui_tk_gpu_target_desc {
+    void *vk_surface;
+    void *metal_layer;
+    uint32_t width;
+    uint32_t height;
+    uint32_t flags;
+    bool allow_tearing;
+    bool owns_vk_surface;
+    uint8_t reserved[2];
+} wui_tk_gpu_target_desc;
+
+/* Creates a GPU context according to desc (NULL selects zero-initialized defaults).
+ * Borrows any non-NULL Vulkan or Metal handles in desc without taking ownership.
+ * Returns NULL when no compatible GPU backend initializes or allocation fails. */
+WUI_TK_EXPORT wui_tk_gpu_context *wui_tk_gpu_create(const wui_tk_gpu_desc *desc);
+
+/* Waits for in-flight GPU submissions, destroys owned GPU resources, and frees ctx.
+ * Ignores NULL. */
+WUI_TK_EXPORT void wui_tk_gpu_destroy(wui_tk_gpu_context *ctx);
+
+/* Returns the active backend kind of ctx, or WUI_TK_GPU_BACKEND_NONE when ctx is NULL. */
+WUI_TK_EXPORT wui_tk_gpu_backend_kind wui_tk_gpu_backend(const wui_tk_gpu_context *ctx);
+
+/* Returns true when ctx runs on a software Vulkan implementation such as llvmpipe. */
+WUI_TK_EXPORT bool wui_tk_gpu_is_software(const wui_tk_gpu_context *ctx);
+
+/* Returns a borrowed UTF-8 description of the active GPU device (valid until destroy). */
+WUI_TK_EXPORT wui_tk_str wui_tk_gpu_description(const wui_tk_gpu_context *ctx);
+
+/* Returns the underlying VkDevice or id<MTLDevice> handle, or NULL when unavailable. */
+WUI_TK_EXPORT void *wui_tk_gpu_native_device(const wui_tk_gpu_context *ctx);
+
+/* Returns the serial number of the most recently submitted GPU command buffer. */
+WUI_TK_EXPORT uint64_t wui_tk_gpu_submitted_serial(const wui_tk_gpu_context *ctx);
+
+/* Queries the GPU timeline semaphore and returns the highest completed serial. */
+WUI_TK_EXPORT uint64_t wui_tk_gpu_completed_serial(const wui_tk_gpu_context *ctx);
+
+/* Blocks up to timeout_ns nanoseconds until completed serial reaches serial.
+ * Returns true when serial has completed, false on timeout or invalid context. */
+WUI_TK_EXPORT bool wui_tk_gpu_wait_serial(wui_tk_gpu_context *ctx, uint64_t serial, uint64_t timeout_ns);
+
+/* Reclaims GPU images whose retirement serial has completed on the timeline semaphore. */
+WUI_TK_EXPORT void wui_tk_gpu_collect_retirements(wui_tk_gpu_context *ctx);
+
+/* Returns the count of retired GPU images still awaiting timeline completion. */
+WUI_TK_EXPORT size_t wui_tk_gpu_pending_retirement_count(const wui_tk_gpu_context *ctx);
+
+/* Allocates a generational GPU image slot and queues pixel upload from desc.
+ * Returns {0, 0} on failure; handle {0, 0} resolves to the permanent 1x1 white fallback texture. */
+WUI_TK_EXPORT wui_tk_image_handle wui_tk_gpu_create_image(
+    wui_tk_gpu_context *ctx, const wui_tk_image_desc *desc);
+
+/* Replaces pixel contents of a live owned image handle, reallocating backing storage on resize.
+ * Returns WUI_TK_ERR_INVALID_ARG when handle is nil, stale, or external. */
+WUI_TK_EXPORT wui_tk_status wui_tk_gpu_update_image(
+    wui_tk_gpu_context *ctx, wui_tk_image_handle handle, const wui_tk_image_desc *desc);
+
+/* Registers an external Vulkan image view for sampling without transferring ownership.
+ * Returns {0, 0} when desc is invalid or ctx is not using Vulkan. */
+WUI_TK_EXPORT wui_tk_image_handle wui_tk_gpu_register_external_vk(
+    wui_tk_gpu_context *ctx, const wui_tk_external_vk_image_desc *desc);
+
+/* Marks handle stale and defers GPU resource destruction until submitted frames complete.
+ * Ignores NULL ctx, nil handle {0, 0}, and already-retired handles. */
+WUI_TK_EXPORT void wui_tk_gpu_retire_image(wui_tk_gpu_context *ctx, wui_tk_image_handle handle);
+
+/* Returns true when handle references a live owned or external image on ctx. */
+WUI_TK_EXPORT bool wui_tk_gpu_is_image_valid(
+    const wui_tk_gpu_context *ctx, wui_tk_image_handle handle);
+
+/* Stages glyph atlas pixels from atlas for the next rendered frame when upload_serial changes. */
+WUI_TK_EXPORT wui_tk_status wui_tk_gpu_sync_glyph_atlas(
+    wui_tk_gpu_context *ctx, const wui_tk_glyph_atlas_view *atlas);
+
+/* Copies peak_count 16-bit waveform samples into ctx for GPU SSBO binding during scene draws. */
+WUI_TK_EXPORT wui_tk_status wui_tk_gpu_upload_waveform_peaks(
+    wui_tk_gpu_context *ctx, const uint16_t *peaks, size_t peak_count);
+
+/* Installs an optional late-latch callback invoked before uploading frame buffers.
+ * Passing fn == NULL clears the active hook. */
+WUI_TK_EXPORT void wui_tk_gpu_set_late_latch(
+    wui_tk_gpu_context *ctx, wui_tk_late_latch_fn fn, void *user);
+
+/* Creates a swapchain target bound to ctx from desc.
+ * Returns NULL when desc is invalid or swapchain creation fails. */
+WUI_TK_EXPORT wui_tk_gpu_target *wui_tk_gpu_target_create(
+    wui_tk_gpu_context *ctx, const wui_tk_gpu_target_desc *desc);
+
+/* Waits for pending submissions and destroys target. Ignores NULL. */
+WUI_TK_EXPORT void wui_tk_gpu_target_destroy(wui_tk_gpu_target *target);
+
+/* Records a new pixel extent for target and marks its swapchain for rebuild. */
+WUI_TK_EXPORT wui_tk_status wui_tk_gpu_target_resize(
+    wui_tk_gpu_target *target, uint32_t width, uint32_t height);
+
+/* Renders scene scaled by dpr at frame_time_ms onto target after clearing to clear, then presents. */
+WUI_TK_EXPORT wui_tk_status wui_tk_gpu_target_present(
+    wui_tk_gpu_target *target, const wui_tk_scene *scene,
+    float dpr, wui_tk_color clear, uint32_t frame_time_ms);
+
+/* Renders scene offscreen at width x height pixels and copies straight-alpha sRGB RGBA8 bytes
+ * into out_rgba8 (requiring out_bytes >= (size_t)width * height * 4). */
+WUI_TK_EXPORT wui_tk_status wui_tk_gpu_render_offscreen(
+    wui_tk_gpu_context *ctx, const wui_tk_scene *scene,
+    uint32_t width, uint32_t height, float dpr, wui_tk_color clear,
+    uint8_t *out_rgba8, size_t out_bytes);
+
+/* Renders scene offscreen at explicit frame_time_ms and reads back straight-alpha sRGB RGBA8 bytes
+ * into out_rgba8 (requiring out_bytes >= (size_t)width * height * 4). */
+WUI_TK_EXPORT wui_tk_status wui_tk_gpu_render_offscreen_at(
+    wui_tk_gpu_context *ctx, const wui_tk_scene *scene,
+    uint32_t width, uint32_t height, float dpr, wui_tk_color clear,
+    uint32_t frame_time_ms, uint8_t *out_rgba8, size_t out_bytes);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* WUI_TK_GPU_H */

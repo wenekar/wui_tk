@@ -1,0 +1,5 @@
+# LeakSanitizer suppressions for third-party Vulkan ICDs unloaded on vkDestroyInstance.
+# Mesa radv and lavapipe initialize process-wide driver and worker-thread state
+# and are dlclosed by libvulkan before process exit, leaving unresolved <unknown module> frames.
+leak:pthread_once
+leak:<unknown module>
