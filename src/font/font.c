@@ -62,7 +62,7 @@ static uint32_t role_primary_source(const wui_tk_font_system *sys, uint32_t role
 
 static float snap_device_px(float v, float dpr) {
     float eff_dpr = clamp_dpr(dpr);
-    return floorf(v * eff_dpr + 0.5f) / eff_dpr;
+    return rintf(v * eff_dpr) / eff_dpr;
 }
 
 float wui_tk_font_unit_scale(const wui_tk_font_system *sys, uint32_t role,
@@ -397,25 +397,27 @@ const wui_tk_baked_glyph *wui_tk_font_bake_glyph_locked(
     float shift_x = snap_device_px(src->glyph_offset.x * offset_scale, sys->dpr);
     float shift_y = snap_device_px(src->glyph_offset.y * offset_scale, sys->dpr);
 
-    float baseline = bucket->primary_baseline;
-    if (center_on_line) {
-        float mid_above_base = (float)(src->hhea_ascender + src->hhea_descender) * 0.5f * unit_scale;
-        baseline = snap_device_px(bucket->cap_center + mid_above_base, sys->dpr);
-    }
-
     float lw = (float)bm->width / sys->dpr;
     float lh = (float)bm->height / sys->dpr;
+    wui_tk_rect2f local_ink = wui_tk_atlas_measure_local_ink(bm, lw, lh);
 
     entry.shaped.flags |= WUI_TK_GLYPH_VISIBLE;
     entry.shaped.offset_x = (float)bm->left / sys->dpr + shift_x;
-    entry.shaped.offset_y = (float)(-bm->top) / sys->dpr + shift_y + baseline;
+    if (center_on_line) {
+        float ink_mid_y = !wui_tk_rect2f_is_empty(local_ink)
+            ? (local_ink.y + local_ink.height * 0.5f)
+            : (lh * 0.5f);
+        entry.shaped.offset_y = (bucket->cap_center - ink_mid_y) + shift_y;
+    } else {
+        entry.shaped.offset_y = (float)(-bm->top) / sys->dpr + shift_y + bucket->primary_baseline;
+    }
     entry.shaped.quad = wui_tk_rect2f_make(entry.shaped.offset_x, entry.shaped.offset_y, lw, lh);
     entry.shaped.atlas_x = ax;
     entry.shaped.atlas_y = ay;
     entry.shaped.atlas_width = (uint16_t)bm->width;
     entry.shaped.atlas_height = (uint16_t)bm->height;
     wui_tk_atlas_fill_uv(&sys->atlas, ax, ay, (uint16_t)bm->width, (uint16_t)bm->height, &entry.shaped);
-    entry.shaped.local_ink = wui_tk_atlas_measure_local_ink(bm, lw, lh);
+    entry.shaped.local_ink = local_ink;
 
     return bucket_insert_glyph(bucket, &entry);
 }
@@ -493,6 +495,12 @@ wui_tk_size_bucket *wui_tk_font_ensure_bucket_locked(wui_tk_font_system *sys, ui
                 bucket->cap_bottom_offset = cap_h->shaped.offset_y +
                     wui_tk_rect2f_max_y(cap_h->shaped.local_ink);
                 bucket->cap_center = (bucket->cap_top_offset + bucket->cap_bottom_offset) * 0.5f;
+                for (uint32_t gi = 0u; gi < bucket->glyph_cap; gi++) {
+                    if (bucket->glyphs[gi].occupied) {
+                        bucket->glyphs[gi].shaped.cap_top_offset = bucket->cap_top_offset;
+                        bucket->glyphs[gi].shaped.cap_bottom_offset = bucket->cap_bottom_offset;
+                    }
+                }
             }
         }
     }
@@ -1506,7 +1514,8 @@ static wui_tk_status font_layout_locked(
             }
 
             float pen_x = origin.x + cursor_x + wt->x_offset;
-            float line_top = snap_device_px(origin.y + (float)line_idx * line_h - wt->y_offset, sys->dpr);
+            float raw_line_y = origin.y + (float)line_idx * line_h - wt->y_offset;
+            float line_top = snap_device_px(raw_line_y, sys->dpr);
             double dev_x = (double)pen_x * (double)sys->dpr;
             int64_t q_step = (int64_t)llround(dev_x * 4.0);
             int64_t dev_int = (q_step >= 0) ? (q_step / 4) : -((-q_step + 3) / 4);
@@ -1526,11 +1535,16 @@ static wui_tk_status font_layout_locked(
             sg.byte_offset = wt->byte_offset;
             sg.cluster = wt->cluster;
             sg.advance_x = wt->advance_x;
+            sg.cap_top_offset = bucket->cap_top_offset;
+            sg.cap_bottom_offset = bucket->cap_bottom_offset;
 
             if ((sg.flags & WUI_TK_GLYPH_VISIBLE) != 0u) {
+                float quad_y = wt->center_on_line
+                    ? snap_device_px(raw_line_y + sg.offset_y, sys->dpr)
+                    : (line_top + sg.offset_y);
                 sg.quad = wui_tk_rect2f_make(
                     aligned_pen_x + sg.offset_x,
-                    line_top + sg.offset_y,
+                    quad_y,
                     sg.quad.width,
                     sg.quad.height);
             } else {
