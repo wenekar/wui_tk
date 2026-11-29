@@ -192,20 +192,31 @@ wui_tk_dep = declare_dependency(
     dependencies: wui_tk_link_deps,
 )
 meson.override_dependency('wui_tk', wui_tk_dep)
-
-sanitizer_common = 'halt_on_error=1:abort_on_error=1:print_summary=1'
-asan_options = sanitizer_common + ':detect_stack_use_after_return=1:strict_string_checks=1:check_initialization_order=1:strict_init_order=1:detect_invalid_pointer_pairs=2'
-if system == 'linux'
-    asan_options += ':detect_leaks=1'
+meson.override_dependency('wui_tk-base', wui_tk_base_dep)
+meson.override_dependency('wui_tk-scene', wui_tk_scene_dep)
+meson.override_dependency('wui_tk-font', wui_tk_font_dep)
+meson.override_dependency('wui_tk-render', wui_tk_render_dep)
+meson.override_dependency('wui_tk-ui', wui_tk_ui_dep)
+meson.override_dependency('wui_tk-host-yasl', wui_tk_host_yasl_dep)
+if has_sdl3
+    meson.override_dependency('wui_tk-host-sdl3', wui_tk_host_sdl3_dep)
 endif
-add_test_setup(
-    'asan',
-    env: {
-        'ASAN_OPTIONS': asan_options,
-        'UBSAN_OPTIONS': sanitizer_common + ':print_stacktrace=1',
-        'LSAN_OPTIONS': 'report_objects=1',
-    },
-)
+
+if not meson.is_subproject()
+    sanitizer_common = 'halt_on_error=1:abort_on_error=1:print_summary=1'
+    asan_options = sanitizer_common + ':detect_stack_use_after_return=1:strict_string_checks=1:check_initialization_order=1:strict_init_order=1:detect_invalid_pointer_pairs=2'
+    if system == 'linux'
+        asan_options += ':detect_leaks=1'
+    endif
+    add_test_setup(
+        'asan',
+        env: {
+            'ASAN_OPTIONS': asan_options,
+            'UBSAN_OPTIONS': sanitizer_common + ':print_stacktrace=1',
+            'LSAN_OPTIONS': 'report_objects=1',
+        },
+    )
+endif
 
 if get_option('tests')
     subdir('tests')
