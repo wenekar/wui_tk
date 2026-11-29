@@ -535,6 +535,106 @@ static void test_sequence1_12px_bold_gpu_crispness_and_capture(wui_tk_gpu_contex
     wui_tk_font_system_destroy(fonts);
 }
 
+static void test_no_stem_darkening_srgb_symmetry_and_subpx(wui_tk_gpu_context *ctx) {
+    const char *env_reg = getenv("WUI_TK_TEST_INTER_REGULAR_TTF");
+    const char *reg_path = (env_reg != NULL && env_reg[0] != '\0')
+        ? env_reg
+        : "/mnt/HDD/GitHub/autoedit/src/AutoEdit/Text/Fonts/Inter-Regular.ttf";
+
+    wui_tk_font_system_desc fdesc = {
+        .device_pixel_ratio = 1.0f,
+        .hint_style = WUI_TK_FONT_HINT_NONE,
+        .aa_mode = WUI_TK_FONT_AA_RGB,
+    };
+    wui_tk_font_system *fonts = wui_tk_font_system_create(&fdesc);
+    assert(fonts != NULL);
+    assert(wui_tk_font_add_file(
+        fonts, WUI_TK_FONT_REGULAR, wui_tk_cstr(reg_path), NULL, NULL) == WUI_TK_OK);
+
+    wui_tk_arena arena = {0};
+    wui_tk_shaped_glyph *glyphs = NULL;
+    uint32_t count = 0u;
+    assert(wui_tk_font_shape_run_arena(
+        fonts, WUI_TK_FONT_REGULAR, 13.0f, wui_tk_vec2f_make(8.0f, 6.0f),
+        WUI_TK_LIT("Flip"), 0.0f, &arena, &glyphs, &count, NULL) == WUI_TK_OK);
+    assert(count == 4u);
+
+    const uint32_t W = 64u, H = 28u;
+    size_t bytes = (size_t)W * (size_t)H * 4u;
+    uint8_t *dark_px = (uint8_t *)calloc(1u, bytes);
+    uint8_t *light_px = (uint8_t *)calloc(1u, bytes);
+    assert(dark_px != NULL && light_px != NULL);
+
+    wui_tk_color dark_bg = wui_tk_rgb(32, 35, 38);
+    wui_tk_color dark_fg = wui_tk_rgb(252, 252, 252);
+    wui_tk_color light_bg = wui_tk_rgb(239, 240, 241);
+    wui_tk_color light_fg = wui_tk_rgb(35, 38, 41);
+
+    wui_tk_scene dark_scene = {0};
+    assert(wui_tk_scene_reset(&dark_scene, wui_tk_rect2f_make(0.0f, 0.0f, (float)W, (float)H)) == WUI_TK_OK);
+    assert(wui_tk_scene_add_shaped_glyphs(&dark_scene, glyphs, count, dark_fg) == WUI_TK_OK);
+
+    wui_tk_scene light_scene = {0};
+    assert(wui_tk_scene_reset(&light_scene, wui_tk_rect2f_make(0.0f, 0.0f, (float)W, (float)H)) == WUI_TK_OK);
+    assert(wui_tk_scene_add_shaped_glyphs(&light_scene, glyphs, count, light_fg) == WUI_TK_OK);
+
+    assert(wui_tk_gpu_sync_font_atlas(ctx, fonts) == WUI_TK_OK);
+    assert(wui_tk_gpu_render_offscreen_at(ctx, &dark_scene, W, H, 1.0f, dark_bg, 0u, dark_px, bytes) == WUI_TK_OK);
+    assert(wui_tk_gpu_render_offscreen_at(ctx, &light_scene, W, H, 1.0f, light_bg, 0u, light_px, bytes) == WUI_TK_OK);
+
+    double max_diff = 0.0;
+    bool has_subpx_color = false;
+    uint32_t active_px = 0u;
+    for (uint32_t i = 0u; i < W * H; i++) {
+        const uint8_t *dp = dark_px + (size_t)i * 4u;
+        const uint8_t *lp = light_px + (size_t)i * 4u;
+        double dcov[3] = {
+            (double)((int)dp[0] - (int)dark_bg.r) / (double)((int)dark_fg.r - (int)dark_bg.r),
+            (double)((int)dp[1] - (int)dark_bg.g) / (double)((int)dark_fg.g - (int)dark_bg.g),
+            (double)((int)dp[2] - (int)dark_bg.b) / (double)((int)dark_fg.b - (int)dark_bg.b),
+        };
+        double lcov[3] = {
+            (double)((int)light_bg.r - (int)lp[0]) / (double)((int)light_bg.r - (int)light_fg.r),
+            (double)((int)light_bg.g - (int)lp[1]) / (double)((int)light_bg.g - (int)light_fg.g),
+            (double)((int)light_bg.b - (int)lp[2]) / (double)((int)light_bg.b - (int)light_fg.b),
+        };
+        if (dcov[0] > 0.05 || dcov[1] > 0.05 || dcov[2] > 0.05) {
+            active_px++;
+        }
+        if (fabs(dcov[0] - dcov[2]) > 0.05) {
+            has_subpx_color = true;
+        }
+        for (int c = 0; c < 3; c++) {
+            double diff = fabs(dcov[c] - lcov[c]);
+            if (diff > max_diff) {
+                max_diff = diff;
+            }
+        }
+    }
+    assert(active_px >= 20u);
+    assert(max_diff <= 0.02);
+    if (!wui_tk_gpu_is_software(ctx)) {
+        assert(has_subpx_color);
+    }
+
+    wui_tk_gpu_desc flag_check = {
+        .flags = WUI_TK_GPU_FLAG_BORROWED_DUAL_SRC_BLEND,
+        .allow_software_vulkan = true,
+    };
+    assert((flag_check.flags & WUI_TK_GPU_FLAG_BORROWED_DUAL_SRC_BLEND) != 0u);
+    wui_tk_gpu_desc disabled_check = {
+        .flags = WUI_TK_GPU_FLAG_BORROWED_DUAL_SRC_BLEND | WUI_TK_GPU_FLAG_DISABLE_GPU,
+    };
+    assert(wui_tk_gpu_create(&disabled_check) == NULL);
+
+    free(dark_px);
+    free(light_px);
+    wui_tk_scene_destroy(&dark_scene);
+    wui_tk_scene_destroy(&light_scene);
+    wui_tk_arena_destroy(&arena);
+    wui_tk_font_system_destroy(fonts);
+}
+
 int main(void) {
     /* Test software Vulkan fallback path explicitly first. */
     wui_tk_gpu_desc sw_desc = {
@@ -548,6 +648,7 @@ int main(void) {
         test_gpu_fallback_texture_and_retirement(sw_ctx);
         test_gpu_offscreen_smoke_and_stability(sw_ctx);
         test_sequence1_12px_bold_gpu_crispness_and_capture(sw_ctx);
+        test_no_stem_darkening_srgb_symmetry_and_subpx(sw_ctx);
         wui_tk_gpu_destroy(sw_ctx);
         printf("test_render: software Vulkan (llvmpipe) assertions passed\n");
     }
@@ -560,6 +661,7 @@ int main(void) {
     test_gpu_fallback_texture_and_retirement(ctx);
     test_gpu_offscreen_smoke_and_stability(ctx);
     test_sequence1_12px_bold_gpu_crispness_and_capture(ctx);
+    test_no_stem_darkening_srgb_symmetry_and_subpx(ctx);
 
 #ifdef WUI_TK_ENABLE_CPU_RENDER
     test_cpu_render_and_gpu_parity(ctx);

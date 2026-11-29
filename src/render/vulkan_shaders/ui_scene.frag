@@ -67,25 +67,6 @@ vec3 srgbToLinear(vec3 srgb) {
         srgbChannelToLinear(srgb.b));
 }
 
-float linearChannelToSrgb(float u) {
-    return (u <= 0.0031308) ? (u * 12.92) : (1.055 * pow(max(u, 0.0), 1.0 / 2.4) - 0.055);
-}
-
-vec3 linearToSrgb(vec3 lin) {
-    return vec3(
-        linearChannelToSrgb(lin.r),
-        linearChannelToSrgb(lin.g),
-        linearChannelToSrgb(lin.b));
-}
-
-vec3 adjustGlyphCoverageSrgb(vec3 cov, vec3 fgSrgb) {
-    float fgLum = clamp(dot(srgbToLinear(fgSrgb), vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
-    vec3 c = clamp(cov, 0.0, 1.0);
-    vec3 darkCurve = vec3(1.0) - linearToSrgb(vec3(1.0) - c);
-    vec3 lightCurve = linearToSrgb(c);
-    return mix(darkCurve, lightCurve, fgLum);
-}
-
 float selectCornerRadius(vec2 p, uint cornerMask, float radius) {
     uint bit = (p.y < 0.0)
         ? ((p.x < 0.0) ? 1u : 2u)
@@ -276,9 +257,7 @@ void main() {
         if (cornerMask == 1u) {
             color = vec4(sampleTex.rgb, sampleTex.a * vFill.a);
         } else if (cornerMask == 2u) {
-            vec3 covRgb = (uOutputSrgbEncode == 0u)
-                ? adjustGlyphCoverageSrgb(sampleTex.rgb, vFill.rgb)
-                : clamp(sampleTex.rgb, 0.0, 1.0);
+            vec3 covRgb = clamp(sampleTex.rgb, 0.0, 1.0);
             vec3 maskRgb = covRgb * vFill.a * clipAlpha;
             float maskA = max(max(maskRgb.r, maskRgb.g), maskRgb.b);
             if (maskA <= 0.001) {
@@ -293,9 +272,7 @@ void main() {
 #endif
             return;
         } else {
-            float cov = (uOutputSrgbEncode == 0u)
-                ? adjustGlyphCoverageSrgb(vec3(sampleTex.r), vFill.rgb).r
-                : sampleTex.r;
+            float cov = sampleTex.r;
             color = vec4(vFill.rgb, vFill.a * cov);
         }
     } else if (kind == 3u) {

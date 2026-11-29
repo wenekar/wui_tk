@@ -529,6 +529,16 @@ static bool adopt_borrowed_device(wui_tk_gpu_context *ctx, const wui_tk_gpu_desc
     ctx->graphics_queue_family = desc->graphics_queue_family;
     ctx->owns_device = false;
     ctx->has_swapchain_ext = true;
+    ctx->has_dual_src_blend = false;
+
+    if ((desc->flags & WUI_TK_GPU_FLAG_BORROWED_DUAL_SRC_BLEND) != 0u &&
+        ctx->physical_device && ctx->vk.GetPhysicalDeviceFeatures2) {
+        VkPhysicalDeviceFeatures2 features2 = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+        };
+        ctx->vk.GetPhysicalDeviceFeatures2(ctx->physical_device, &features2);
+        ctx->has_dual_src_blend = (features2.features.dualSrcBlend == VK_TRUE);
+    }
 
     if (!load_device_fns(ctx)) {
         return false;

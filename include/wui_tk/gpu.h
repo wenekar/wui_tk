@@ -57,7 +57,9 @@ typedef enum wui_tk_glyph_atlas_format {
 /* Configuration flags for wui_tk_gpu_desc.flags. */
 typedef enum wui_tk_gpu_flag {
     WUI_TK_GPU_FLAG_NONE = 0,
-    WUI_TK_GPU_FLAG_DISABLE_GPU = 1 << 0
+    WUI_TK_GPU_FLAG_DISABLE_GPU = 1 << 0,
+    /* Caller enabled VkPhysicalDeviceFeatures::dualSrcBlend on borrowed vk_device. */
+    WUI_TK_GPU_FLAG_BORROWED_DUAL_SRC_BLEND = 1 << 1
 } wui_tk_gpu_flag;
 
 /* GPU context creation descriptor supporting owned or borrowed Vulkan/Metal handles.

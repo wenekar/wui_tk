@@ -491,6 +491,43 @@ static void test_sequence1_bold_12px_crispness_and_subpx(void) {
     assert(wui_tk_font_measure_text(sys, WUI_TK_FONT_REGULAR, 24.0f, WUI_TK_LIT("AV"), 0.0f, &av_b) == WUI_TK_OK);
     assert(av_b.width < (a_b.width + v_b.width) - 0.5f);
 
+    /* Switching hint styles increments epoch and preserves sharp Sequence 1 metrics. */
+    wui_tk_font_system_set_dpr(sys, 1.0f);
+    wui_tk_font_set_aa_mode(sys, WUI_TK_FONT_AA_AUTO);
+    wui_tk_font_hint_style styles[2] = { WUI_TK_FONT_HINT_NONE, WUI_TK_FONT_HINT_SLIGHT };
+    for (size_t si = 0u; si < 2u; si++) {
+        uint64_t prev_ep = wui_tk_font_system_epoch(sys);
+        wui_tk_font_set_hint_style(sys, styles[si]);
+        assert(wui_tk_font_system_epoch(sys) > prev_ep);
+        wui_tk_shaped_glyph *h_glyphs = NULL;
+        uint32_t h_count = 0u;
+        wui_tk_arena_reset(&arena);
+        assert(wui_tk_font_shape_run_arena(
+            sys, WUI_TK_FONT_BOLD, 12.0f, wui_tk_vec2f_make(10.0f, 5.0f),
+            WUI_TK_LIT("Sequence 1"), 0.0f, &arena, &h_glyphs, &h_count, NULL) == WUI_TK_OK);
+        assert(h_count == 10u);
+        uint8_t h_max = 0u;
+        float h_emin = 1e6f, h_emax = -1e6f;
+        for (uint32_t i = 0u; i < h_count; i++) {
+            const wui_tk_shaped_glyph *g = &h_glyphs[i];
+            if ((g->flags & WUI_TK_GLYPH_VISIBLE) == 0u) {
+                continue;
+            }
+            if (g->codepoint == (uint32_t)'e') {
+                if (g->quad.y < h_emin) h_emin = g->quad.y;
+                if (g->quad.y > h_emax) h_emax = g->quad.y;
+            }
+            for (uint16_t py = 0u; py < g->atlas_height; py++) {
+                for (uint16_t px = 0u; px < g->atlas_width; px++) {
+                    uint8_t a = wui_tk_font_atlas_sample(sys, g->atlas_x + (int32_t)px, g->atlas_y + (int32_t)py);
+                    if (a > h_max) h_max = a;
+                }
+            }
+        }
+        assert(h_max >= 200u);
+        assert((h_emax - h_emin) <= 1.0f);
+    }
+
     wui_tk_arena_destroy(&arena);
     wui_tk_font_system_destroy(sys);
 }

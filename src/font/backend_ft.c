@@ -83,7 +83,10 @@ typedef struct wui_tk_ft_state {
     FT_Library ft_lib;
     hb_buffer_t *hb_buf;
     uint32_t os_aa_mode;
-    bool os_aa_cached;
+    uint32_t os_hint_style;
+    bool os_autohint;
+    FT_LcdFilter os_lcd_filter;
+    bool os_prefs_cached;
 #ifdef WUI_TK_HAVE_FC_DLOPEN
     FcConfig *fc_cfg;
     bool fc_tried;
@@ -333,10 +336,15 @@ static bool ft_be_init(wui_tk_font_system *sys) {
         free(st);
         return false;
     }
-    FT_Bool no_darken = 0;
+    FT_Bool no_darken = 1;
     FT_Property_Set(st->ft_lib, "cff", "no-stem-darkening", &no_darken);
+    FT_Property_Set(st->ft_lib, "type1", "no-stem-darkening", &no_darken);
+    FT_Property_Set(st->ft_lib, "t1cid", "no-stem-darkening", &no_darken);
     FT_Property_Set(st->ft_lib, "autofit", "no-stem-darkening", &no_darken);
-    FT_Library_SetLcdFilter(st->ft_lib, FT_LCD_FILTER_DEFAULT);
+    st->os_aa_mode = WUI_TK_FONT_AA_RGB;
+    st->os_hint_style = WUI_TK_FONT_HINT_SLIGHT;
+    st->os_lcd_filter = FT_LCD_FILTER_DEFAULT;
+    FT_Library_SetLcdFilter(st->ft_lib, st->os_lcd_filter);
 
     st->hb_buf = hb_buffer_create();
     if (!st->hb_buf) {
@@ -547,14 +555,14 @@ static uint8_t ft_bitmap_alpha(const FT_Bitmap *bm, const uint8_t *row, uint32_t
     }
 }
 
-static uint32_t ft_query_os_aa_mode(wui_tk_ft_state *st) {
-    if (!st) {
-        return WUI_TK_FONT_AA_RGB;
-    }
-    if (st->os_aa_cached) {
-        return st->os_aa_mode;
+static void ft_ensure_os_prefs(wui_tk_ft_state *st) {
+    if (!st || st->os_prefs_cached) {
+        return;
     }
     uint32_t mode = WUI_TK_FONT_AA_RGB;
+    uint32_t hint_style = WUI_TK_FONT_HINT_SLIGHT;
+    bool autohint = false;
+    FT_LcdFilter lcd_filter = FT_LCD_FILTER_DEFAULT;
 #if defined(_WIN32)
     BOOL smoothing = FALSE;
     UINT smoothing_type = 0u;
@@ -575,6 +583,7 @@ static uint32_t ft_query_os_aa_mode(wui_tk_ft_state *st) {
     }
 #elif defined(__APPLE__)
     mode = WUI_TK_FONT_AA_GRAYSCALE;
+    hint_style = WUI_TK_FONT_HINT_NONE;
 #elif defined(WUI_TK_HAVE_FC_DLOPEN)
     FcConfig *cfg = ft_fc_ensure_state(st);
     if (cfg && g_wui_tk_fc.lib) {
@@ -611,6 +620,52 @@ static uint32_t ft_query_os_aa_mode(wui_tk_ft_state *st) {
                         }
                     }
                 }
+
+                FcBool fc_hinting = 1;
+                if (g_wui_tk_fc.FcPatternGetBool &&
+                    g_wui_tk_fc.FcPatternGetBool(match, "hinting", 0, &fc_hinting) == WUI_TK_FC_RESULT_MATCH &&
+                    fc_hinting == 0) {
+                    hint_style = WUI_TK_FONT_HINT_NONE;
+                } else {
+                    int fc_hintstyle = 1;
+                    if (g_wui_tk_fc.FcPatternGetInteger(match, "hintstyle", 0, &fc_hintstyle) ==
+                        WUI_TK_FC_RESULT_MATCH) {
+                        if (fc_hintstyle <= 0) {
+                            hint_style = WUI_TK_FONT_HINT_NONE;
+                        } else if (fc_hintstyle == 1) {
+                            hint_style = WUI_TK_FONT_HINT_SLIGHT;
+                        } else if (fc_hintstyle == 2) {
+                            hint_style = WUI_TK_FONT_HINT_MEDIUM;
+                        } else {
+                            hint_style = WUI_TK_FONT_HINT_FULL;
+                        }
+                    }
+                }
+
+                FcBool fc_autohint = 0;
+                if (g_wui_tk_fc.FcPatternGetBool &&
+                    g_wui_tk_fc.FcPatternGetBool(match, "autohint", 0, &fc_autohint) == WUI_TK_FC_RESULT_MATCH) {
+                    autohint = (fc_autohint != 0);
+                }
+
+                int fc_lcd = 1;
+                if (g_wui_tk_fc.FcPatternGetInteger(match, "lcdfilter", 0, &fc_lcd) == WUI_TK_FC_RESULT_MATCH) {
+                    switch (fc_lcd) {
+                    case 0:
+                        lcd_filter = FT_LCD_FILTER_NONE;
+                        break;
+                    case 2:
+                        lcd_filter = FT_LCD_FILTER_LIGHT;
+                        break;
+                    case 3:
+                        lcd_filter = FT_LCD_FILTER_LEGACY;
+                        break;
+                    case 1:
+                    default:
+                        lcd_filter = FT_LCD_FILTER_DEFAULT;
+                        break;
+                    }
+                }
                 g_wui_tk_fc.FcPatternDestroy(match);
             }
             g_wui_tk_fc.FcPatternDestroy(pat);
@@ -619,8 +674,21 @@ static uint32_t ft_query_os_aa_mode(wui_tk_ft_state *st) {
     }
 #endif
     st->os_aa_mode = mode;
-    st->os_aa_cached = true;
-    return mode;
+    st->os_hint_style = hint_style;
+    st->os_autohint = autohint;
+    st->os_lcd_filter = lcd_filter;
+    st->os_prefs_cached = true;
+    if (st->ft_lib) {
+        FT_Library_SetLcdFilter(st->ft_lib, lcd_filter);
+    }
+}
+
+static uint32_t ft_query_os_aa_mode(wui_tk_ft_state *st) {
+    if (!st) {
+        return WUI_TK_FONT_AA_RGB;
+    }
+    ft_ensure_os_prefs(st);
+    return st->os_aa_mode;
 }
 
 static uint32_t ft_effective_aa_mode(wui_tk_font_system *sys) {
@@ -786,7 +854,41 @@ static bool ft_be_rasterize_glyph(wui_tk_font_system *sys, void *be_face, uint32
             }
         }
 
-        FT_Int32 load_flags = FT_LOAD_TARGET_LIGHT | FT_LOAD_NO_BITMAP;
+        ft_ensure_os_prefs(st);
+        uint32_t hint_style = sys->hint_style;
+        if (hint_style == WUI_TK_FONT_HINT_AUTO) {
+            hint_style = st->os_hint_style;
+        }
+
+        FT_Int32 load_flags = FT_LOAD_NO_BITMAP;
+        switch (hint_style) {
+        case WUI_TK_FONT_HINT_NONE:
+            load_flags |= FT_LOAD_NO_HINTING;
+            break;
+        case WUI_TK_FONT_HINT_MEDIUM:
+        case WUI_TK_FONT_HINT_FULL:
+            if (render_mode == FT_RENDER_MODE_LCD) {
+                load_flags |= FT_LOAD_TARGET_LCD;
+            } else if (render_mode == FT_RENDER_MODE_LCD_V) {
+                load_flags |= FT_LOAD_TARGET_LCD_V;
+            } else if (render_mode == FT_RENDER_MODE_MONO) {
+                load_flags |= FT_LOAD_TARGET_MONO;
+            } else {
+                load_flags |= FT_LOAD_DEFAULT;
+            }
+            if (sys->hint_style == WUI_TK_FONT_HINT_AUTO && st->os_autohint) {
+                load_flags |= FT_LOAD_FORCE_AUTOHINT;
+            }
+            break;
+        case WUI_TK_FONT_HINT_SLIGHT:
+        default:
+            load_flags |= FT_LOAD_TARGET_LIGHT;
+            if (sys->hint_style == WUI_TK_FONT_HINT_AUTO && st->os_autohint) {
+                load_flags |= FT_LOAD_FORCE_AUTOHINT;
+            }
+            break;
+        }
+
         if (FT_Load_Glyph(ft_face, glyph_index, load_flags) == 0 &&
             ft_face->glyph->format == FT_GLYPH_FORMAT_OUTLINE) {
             if (ft_face->glyph->outline.n_points == 0) {

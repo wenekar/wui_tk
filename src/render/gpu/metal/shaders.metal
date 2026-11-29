@@ -302,25 +302,6 @@ static inline float3 srgbToLinear(float3 srgb) {
         srgbChannelToLinear(srgb.b));
 }
 
-static inline float linearChannelToSrgb(float u) {
-    return (u <= 0.0031308f) ? (u * 12.92f) : (1.055f * pow(max(u, 0.0f), 1.0f / 2.4f) - 0.055f);
-}
-
-static inline float3 linearToSrgb(float3 lin) {
-    return float3(
-        linearChannelToSrgb(lin.r),
-        linearChannelToSrgb(lin.g),
-        linearChannelToSrgb(lin.b));
-}
-
-static inline float3 adjustGlyphCoverageSrgb(float3 cov, float3 fgSrgb) {
-    float fgLum = clamp(dot(srgbToLinear(fgSrgb), float3(0.2126f, 0.7152f, 0.0722f)), 0.0f, 1.0f);
-    float3 c = clamp(cov, 0.0f, 1.0f);
-    float3 darkCurve = float3(1.0f) - linearToSrgb(float3(1.0f) - c);
-    float3 lightCurve = linearToSrgb(c);
-    return mix(darkCurve, lightCurve, fgLum);
-}
-
 fragment FragOut scene_fragment(
     SceneVertexOut in [[stage_in]],
     const device float4 *clipRects [[buffer(0)]],
@@ -401,7 +382,7 @@ fragment FragOut scene_fragment(
         if (cornerMask == 1u) {
             color = float4(sampleTex.rgb, sampleTex.a * in.fill.a);
         } else if (cornerMask == 2u) {
-            float3 covRgb = adjustGlyphCoverageSrgb(sampleTex.rgb, in.fill.rgb);
+            float3 covRgb = clamp(sampleTex.rgb, 0.0f, 1.0f);
             float3 maskRgb = covRgb * in.fill.a * clipAlpha;
             float maskA = max(max(maskRgb.r, maskRgb.g), maskRgb.b);
             if (maskA <= 0.001f) {
@@ -413,7 +394,7 @@ fragment FragOut scene_fragment(
             fo.mask = float4(maskRgb, lumaA);
             return fo;
         } else {
-            float cov = adjustGlyphCoverageSrgb(float3(sampleTex.r), in.fill.rgb).r;
+            float cov = sampleTex.r;
             color = float4(in.fill.rgb, in.fill.a * cov);
         }
     } else if (kind == 3u) {
