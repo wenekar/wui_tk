@@ -912,6 +912,159 @@ static void test_host_sdl3_pacer_and_yasl_stub(void) {
 #endif
 }
 
+static void test_v002_css_fkeys_scroll_text_and_slice_meta(void) {
+    /* 1. CSS named X11 gray colors */
+    static const struct {
+        const char *name;
+        uint8_t r;
+        uint8_t g;
+        uint8_t b;
+    } grays[] = {
+        { "darkgray", 169u, 169u, 169u },
+        { "darkgrey", 169u, 169u, 169u },
+        { "dimgray", 105u, 105u, 105u },
+        { "dimgrey", 105u, 105u, 105u },
+        { "lightgray", 211u, 211u, 211u },
+        { "lightgrey", 211u, 211u, 211u },
+        { "silver", 192u, 192u, 192u }
+    };
+    for (size_t i = 0u; i < sizeof(grays) / sizeof(grays[0]); i++) {
+        wui_tk_color c = {0};
+        assert(wui_tk_css_parse_color(wui_tk_cstr(grays[i].name), &c));
+        assert(c.r == grays[i].r && c.g == grays[i].g && c.b == grays[i].b && c.a == 255u);
+    }
+
+    /* 2. Script key f1..f12 + modifier combo */
+    wui_tk_script ks = {0};
+    wui_tk_str kerr = {0};
+    assert(wui_tk_script_parse(
+        WUI_TK_LIT("key f1\nkey F5\nkey Shift+f12\nkey Ctrl+F10\n"),
+        &ks, &kerr) == WUI_TK_OK);
+    assert(ks.count == 4u);
+    assert(ks.commands[0].keycode == WUI_TK_KEY_F1 && ks.commands[0].mods == WUI_TK_MOD_NONE);
+    assert(ks.commands[1].keycode == WUI_TK_KEY_F5 && ks.commands[1].mods == WUI_TK_MOD_NONE);
+    assert(ks.commands[2].keycode == WUI_TK_KEY_F12 && ks.commands[2].mods == WUI_TK_MOD_SHIFT);
+    assert(ks.commands[3].keycode == WUI_TK_KEY_F10 && ks.commands[3].mods == WUI_TK_MOD_CTRL);
+    wui_tk_script_destroy(&ks);
+
+    /* 3. Scroll state, text field state, and cached slice global_xform_base metadata */
+    wui_tk_palette pal = wui_tk_palette_preset(WUI_TK_THEME_DARK);
+    wui_tk_metrics metrics = wui_tk_metrics_default(1.0f);
+    wui_tk_imm_ctx imm = {0};
+    assert(wui_tk_imm_init(&imm, &pal, &metrics, NULL) == WUI_TK_OK);
+    wui_tk_imm_set_display_size(&imm, wui_tk_vec2f_make(800.0f, 600.0f), 1.0f);
+    wui_tk_imm_set_motion_preset(&imm, WUI_TK_MOTION_SNAPPY);
+
+    wui_tk_scene scene = {0};
+    char text_buf[64] = "hello";
+    wui_tk_imm_text_buf tbuf = { text_buf, 5u, sizeof(text_buf), NULL, NULL };
+    wui_tk_id fld_id = 0u;
+    wui_tk_id child_id = 0u;
+
+    for (int f = 0; f < 3; f++) {
+        wui_tk_imm_input inp = {0};
+        inp.dt_seconds = 1.0f / 60.0f;
+        inp.now_ms = (uint32_t)(100 + f * 16);
+        if (f == 1) {
+            /* Set text caret & blink before rendering text input on Frame 1. */
+            wui_tk_imm_set_focused_field_id(&imm, fld_id);
+            wui_tk_imm_text_field_info tinfo = {0};
+            tinfo.cursor_byte = 5u;
+            tinfo.selection_anchor_byte = 5u;
+            tinfo.last_blink_reset_ms = 555u;
+            tinfo.initialized = 1u;
+            assert(wui_tk_imm_set_text_field_state(&imm, fld_id, &tinfo));
+            wui_tk_imm_text_field_info readback = {0};
+            assert(wui_tk_imm_get_text_field_state(&imm, fld_id, &readback));
+            assert(readback.last_blink_reset_ms == 555u);
+            inp.text_input = WUI_TK_LIT("!");
+        } else if (f == 2) {
+            wui_tk_imm_scroll_state sstate = {0};
+            assert(wui_tk_imm_get_scroll_state(&imm, child_id, &sstate));
+            wui_tk_spring_set_target(&sstate.scroll_y, 75.0f);
+            assert(wui_tk_imm_set_scroll_state(&imm, child_id, &sstate));
+            assert(wui_tk_imm_needs_animation_frame(&imm));
+            wui_tk_spring_snap(&sstate.scroll_x, 0.0f);
+            wui_tk_spring_snap(&sstate.scroll_y, 0.0f);
+            assert(wui_tk_imm_set_scroll_state(&imm, child_id, &sstate));
+        }
+
+        assert(wui_tk_imm_begin_frame(
+            &imm, &scene, wui_tk_rect2f_make(0.0f, 0.0f, 800.0f, 600.0f), &inp) == WUI_TK_OK);
+
+        /* Earlier dynamic slice adds 2 transforms on Frame 0..1, then 3 transforms on Frame 2. */
+        assert(wui_tk_imm_begin_named_slice(
+            &imm, WUI_TK_LIT("workspace.tools"), wui_tk_rect2f_make(0.0f, 0.0f, 200.0f, 600.0f), true) != NULL);
+        int extra = (f == 2) ? 3 : 2;
+        for (int k = 0; k < extra; k++) {
+            (void)wui_tk_imm_push_transform(&imm, wui_tk_xform_translate((float)(k + 1) * 10.0f, 0.0f));
+            (void)wui_tk_imm_add_solid_rect(
+                &imm, wui_tk_rect2f_make(10.0f, 10.0f, 20.0f, 20.0f),
+                pal.surface, 0.0f, pal.border, 0.0f, WUI_TK_CORNER_ALL);
+            wui_tk_imm_pop_transform(&imm);
+        }
+        assert(wui_tk_imm_end_slice(&imm) == WUI_TK_OK);
+
+        /* Timeline slice builds on Frame 0 and stays cached (force_rebuild == false) on Frames 1..2. */
+        wui_tk_slice *tl = wui_tk_imm_begin_named_slice(
+            &imm, WUI_TK_LIT("workspace.timeline"),
+            wui_tk_rect2f_make(200.0f, 0.0f, 600.0f, 600.0f), f == 0);
+        assert(tl != NULL);
+        if (f > 0) {
+            assert(tl->dirty == 0u);
+        } else {
+            uint8_t local_slot = wui_tk_imm_push_transform(&imm, wui_tk_xform_translate(123.0f, 0.0f));
+            assert(local_slot == 1u);
+            (void)wui_tk_imm_add_playhead_cap(&imm, wui_tk_vec2f_make(0.0f, 10.0f), 10.0f, 12.0f, pal.accent);
+            wui_tk_imm_pop_transform(&imm);
+
+            fld_id = wui_tk_imm_resolve_id(&imm, WUI_TK_LIT("##Name"));
+            child_id = wui_tk_imm_resolve_id(&imm, WUI_TK_LIT("##ChildList"));
+        }
+        if (f == 1) {
+            (void)wui_tk_imm_end_slice(&imm);
+            assert(wui_tk_imm_begin_named_slice(
+                &imm, WUI_TK_LIT("workspace.editor"),
+                wui_tk_rect2f_make(200.0f, 0.0f, 300.0f, 100.0f), true) != NULL);
+            wui_tk_imm_input_desc idesc = {0};
+            (void)wui_tk_imm_input_text(&imm, WUI_TK_LIT("##Name"), &idesc, &tbuf);
+            if (wui_tk_imm_begin_child(&imm, WUI_TK_LIT("##ChildList"), wui_tk_vec2f_make(200.0f, 40.0f), false, true)) {
+                wui_tk_imm_dummy(&imm, wui_tk_vec2f_make(50.0f, 200.0f));
+                wui_tk_imm_end_child(&imm);
+            }
+            assert(wui_tk_imm_end_slice(&imm) == WUI_TK_OK);
+        } else {
+            assert(wui_tk_imm_end_slice(&imm) == WUI_TK_OK);
+        }
+
+        assert(wui_tk_imm_end_frame(&imm) == WUI_TK_OK);
+
+        const wui_tk_slice *found_tl = wui_tk_imm_find_slice(&imm, WUI_TK_LIT("workspace.timeline"));
+        assert(found_tl != NULL);
+        wui_tk_imm_slice_meta meta = {0};
+        assert(wui_tk_imm_slice_info(&imm, found_tl, &meta));
+        assert(wui_tk_str_eq(meta.name, WUI_TK_LIT("workspace.timeline")));
+        uint32_t expected_base = (f == 2) ? 4u : 3u;
+        assert(meta.global_xform_base == expected_base);
+        assert(meta.global_xform_base < scene.xform_count);
+        assert(fabsf(scene.xforms[meta.global_xform_base].dx - 123.0f) < 1e-3f);
+    }
+
+    assert(strcmp(text_buf, "hello!") == 0);
+    wui_tk_imm_text_field_info got_t = {0};
+    assert(wui_tk_imm_get_text_field_state(&imm, fld_id, &got_t));
+    assert(got_t.cursor_byte == 6u);
+    assert(got_t.last_blink_reset_ms == 116u);
+
+    wui_tk_imm_scroll_state got_s = {0};
+    assert(wui_tk_imm_get_scroll_state(&imm, child_id, &got_s));
+    assert(fabsf(got_s.scroll_y.position) < 1e-4f);
+    assert(fabsf(got_s.scroll_x.position) < 1e-4f);
+
+    wui_tk_scene_destroy(&scene);
+    wui_tk_imm_destroy(&imm);
+}
+
 int main(void) {
     test_poisoned_empty_slices();
     test_imm_widgets_and_ping_pong_frames();
@@ -923,6 +1076,7 @@ int main(void) {
     test_input_script_all_29_commands_and_errors();
     test_imm_v002_widgets_popups_dragdrop_zoom_and_dialog();
     test_host_sdl3_pacer_and_yasl_stub();
+    test_v002_css_fkeys_scroll_text_and_slice_meta();
     printf("test_ui: all tests passed!\n");
     return 0;
 }

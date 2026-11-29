@@ -243,33 +243,35 @@ static bool css_parse_color(const char *s, wui_tk_color *out) {
     if (css_parse_hex_color(s, out) || css_parse_rgb_color(s, out)) {
         return true;
     }
-    if (strcmp(s, "transparent") == 0) {
-        *out = wui_tk_rgba(0u, 0u, 0u, 0u);
-        return true;
-    }
-    if (strcmp(s, "white") == 0) {
-        *out = wui_tk_rgb(255u, 255u, 255u);
-        return true;
-    }
-    if (strcmp(s, "black") == 0) {
-        *out = wui_tk_rgb(0u, 0u, 0u);
-        return true;
-    }
-    if (strcmp(s, "red") == 0) {
-        *out = wui_tk_rgb(255u, 0u, 0u);
-        return true;
-    }
-    if (strcmp(s, "green") == 0) {
-        *out = wui_tk_rgb(0u, 128u, 0u);
-        return true;
-    }
-    if (strcmp(s, "blue") == 0) {
-        *out = wui_tk_rgb(0u, 0u, 255u);
-        return true;
-    }
-    if (strcmp(s, "gray") == 0 || strcmp(s, "grey") == 0) {
-        *out = wui_tk_rgb(128u, 128u, 128u);
-        return true;
+    static const struct {
+        const char *name;
+        uint8_t r;
+        uint8_t g;
+        uint8_t b;
+        uint8_t a;
+    } k_named_colors[] = {
+        { "transparent", 0u, 0u, 0u, 0u },
+        { "white", 255u, 255u, 255u, 255u },
+        { "black", 0u, 0u, 0u, 255u },
+        { "red", 255u, 0u, 0u, 255u },
+        { "green", 0u, 128u, 0u, 255u },
+        { "blue", 0u, 0u, 255u, 255u },
+        { "gray", 128u, 128u, 128u, 255u },
+        { "grey", 128u, 128u, 128u, 255u },
+        { "darkgray", 169u, 169u, 169u, 255u },
+        { "darkgrey", 169u, 169u, 169u, 255u },
+        { "dimgray", 105u, 105u, 105u, 255u },
+        { "dimgrey", 105u, 105u, 105u, 255u },
+        { "lightgray", 211u, 211u, 211u, 255u },
+        { "lightgrey", 211u, 211u, 211u, 255u },
+        { "silver", 192u, 192u, 192u, 255u }
+    };
+    for (size_t i = 0u; i < sizeof(k_named_colors) / sizeof(k_named_colors[0]); i++) {
+        if (strcmp(s, k_named_colors[i].name) == 0) {
+            *out = wui_tk_rgba(
+                k_named_colors[i].r, k_named_colors[i].g, k_named_colors[i].b, k_named_colors[i].a);
+            return true;
+        }
     }
     return false;
 }

@@ -446,11 +446,195 @@ static void test_imm_dsl_full_ergonomics(void) {
     SetCurrentUiContext(prev_ctx);
 }
 
+static void test_v002_autoedit_parity(void) {
+    using namespace wui_tk;
+
+    Theme::LoadFonts();
+    Theme::SetDevicePixelRatio(2.0f);
+    assert(std::abs(Theme::GetDevicePixelRatio() - 2.0f) < 1e-4f);
+    const Vec2 measured = Theme::MeasureText(UiFontRole::Regular, 13.0f, "Hello");
+    assert(measured.X >= 0.0f && measured.Y >= 0.0f);
+    const auto g = Theme::FindGlyph(UiFontRole::Regular, 13.0f, U'H', true);
+    assert(g.has_value());
+    Theme::SetDevicePixelRatio(1.0f);
+
+    UiContext *prev_ctx = GetCurrentUiContext();
+    UiContext ui;
+    ui.SetDisplaySize({ 1280.0f, 800.0f }, 1.0f);
+    ui.SetMotionPreset(UiMotionPreset::Snappy);
+    SetCurrentUiContext(&ui);
+
+    /* Theme::Set synchronizes active wui_tk_imm_current() immediately. */
+    const ThemePalette high_contrast = MakeThemePreset(ThemePresetId::HighContrast);
+    Theme::Set(high_contrast);
+    assert(wui_tk_color_to_rgba32_le(wui_tk_imm_palette(ui.GetRawContext()).accent) ==
+           Theme::Accent());
+
+    /* Cached slice GlobalTransformBase, active transform lookup, ScrollState, and TextFieldState. */
+    std::string field_val = "hello";
+    UiId fld_id = 0;
+    UiId child_id = 0;
+    int playhead_local = -1;
+    UiTransform active_xf_check{};
+
+    for (int f = 0; f < 3; f++) {
+        if (f == 2) {
+            ui.AddTextInput("!");
+        }
+        ui.BeginFrame(1.0f / 60.0f, static_cast<uint32_t>(100 + f * 16));
+
+        /* Frame 0..1 push 2 transforms in workspace.tools; Frame 2 pushes 3 transforms. */
+        {
+            UiSliceBuilder &tools = ui.BeginSlice("workspace.tools", RectF(0.0f, 0.0f, 240.0f, 800.0f), true);
+            const int xcount = (f == 2) ? 3 : 2;
+            for (int i = 0; i < xcount; i++) {
+                UiTransform xf{};
+                xf.TranslateX = static_cast<float>((i + 1) * 15);
+                tools.PushTransform(xf);
+                if (f == 0 && i == 0) {
+                    active_xf_check = ui.GetTransformSlot(tools.GetCurrentTransformSlot());
+                }
+                tools.AddSolidRect(RectF(4.0f, 4.0f, 20.0f, 20.0f), Theme::Surface());
+                tools.PopTransform();
+            }
+            ui.EndSlice();
+        }
+        assert(std::abs(active_xf_check.TranslateX - 15.0f) < 1e-3f);
+
+        /* Cached workspace.timeline slice on Frame 1..2 preserves playhead transform at its shifted global offset. */
+        {
+            UiSliceBuilder &tl = ui.BeginSlice("workspace.timeline", RectF(240.0f, 0.0f, 1040.0f, 800.0f), f == 0);
+            if (f == 0) {
+                UiTransform ph{};
+                ph.TranslateX = 222.0f;
+                const uint8_t slot = tl.PushTransform(ph);
+                playhead_local = static_cast<int>(slot) - static_cast<int>(tl.GetSliceTransformBase());
+                assert(playhead_local == 0);
+                tl.AddPlayheadCap({ 0.0f, 10.0f }, 10.0f, 12.0f, Theme::Accent());
+                assert(tl.GetSlice().Bounds.GetWidth() == 800.0f);
+                tl.PopTransform();
+            } else {
+                assert(tl.GetRawSlice()->dirty == 0u);
+            }
+            ui.EndSlice();
+        }
+
+        /* Third dynamic slice exercising ScrollState & TextFieldState write-through proxies. */
+        {
+            UiSliceBuilder &inspector = ui.BeginSlice("workspace.inspector", RectF(900.0f, 0.0f, 380.0f, 400.0f), true);
+            fld_id = inspector.ResolveId("##SlotValue");
+            child_id = inspector.ResolveId("##BrowserFiles");
+
+            if (f == 2) {
+                ui.SetFocusedFieldId(fld_id);
+                UiTextFieldState &tstate = ui.GetTextFieldState(fld_id);
+                tstate.CursorByte = field_val.size();
+                tstate.SelectionAnchorByte = field_val.size();
+                tstate.LastBlinkResetMs = 777u;
+                ui.FlushPendingStateSync();
+                assert(ui.GetTextFieldState(fld_id).LastBlinkResetMs == 777u);
+                tstate.LastBlinkResetMs = ui.GetNowMs();
+            }
+            (void)InputString("##SlotValue", field_val);
+
+            if (f == 1) {
+                UiScrollState &scroll = ui.GetScrollState(child_id);
+                scroll.ScrollY.SetTarget(90.0f);
+                assert(ui.NeedsAnimationFrame());
+            }
+            if (ui.BeginChild("##BrowserFiles", { 200.0f, 50.0f }, false, true)) {
+                inspector.Dummy({ 100.0f, 300.0f });
+            }
+            ui.EndChild();
+            if (f == 2) {
+                UiScrollState &scroll = ui.GetScrollState(child_id);
+                scroll.ScrollX.Snap(0.0f);
+                scroll.ScrollY.Snap(0.0f);
+            }
+            ui.EndSlice();
+        }
+
+        ui.EndFrame();
+
+        const UiPanelSlice *tl_slice = ui.FindSlice("workspace.timeline");
+        assert(tl_slice != nullptr);
+        assert(tl_slice->Name == "workspace.timeline");
+        const uint32_t expected_base = (f == 2) ? 4u : 3u;
+        assert(tl_slice->GlobalTransformBase == expected_base);
+
+        const UiWindowSceneView view = ui.BuildWindowSceneView(Theme::Background());
+        const size_t resolved_playhead = static_cast<size_t>(tl_slice->GlobalTransformBase) +
+            static_cast<size_t>(playhead_local);
+        assert(resolved_playhead < view.Transforms.size());
+        assert(std::abs(view.Transforms[resolved_playhead].TranslateX - 222.0f) < 1e-3f);
+        assert(std::abs(ui.GetTransformSlot(static_cast<uint8_t>(resolved_playhead)).TranslateX - 222.0f) < 1e-3f);
+
+        bool saw_timeline = false;
+        bool saw_tools = false;
+        for (const UiPanelSlice &s : ui.GetSlices()) {
+            if (s.Name == "workspace.timeline") {
+                saw_timeline = true;
+                for (const UiInstance &inst : s.Instances) {
+                    assert(inst.ClipSlot < view.ClipRects.size());
+                    assert(inst.TransformSlot < view.Transforms.size());
+                }
+            }
+            if (s.Name == "workspace.tools") {
+                saw_tools = true;
+            }
+        }
+        assert(saw_timeline && saw_tools);
+    }
+
+    assert(field_val == "hello!");
+    const UiTextFieldState final_tstate = ui.GetTextFieldState(fld_id);
+    assert(final_tstate.CursorByte == 6u);
+    assert(final_tstate.SelectionAnchorByte == 6u);
+    assert(final_tstate.LastBlinkResetMs == 132u);
+    assert(std::abs(ui.GetScrollState(child_id).ScrollY.Position) < 1e-4f);
+
+    /* SnapshotPendingImageTextures record wrapper & retirement lifecycle. */
+    const bool prev_active = IsImageTextureRendererActive();
+    SetImageTextureRendererActive(true);
+    ImageTexture record_tex;
+    const uint8_t white_px[4] = { 255u, 255u, 255u, 255u };
+    assert(record_tex.Update(white_px, 1, 1, 9u));
+    auto pending = SnapshotPendingImageTextures();
+    bool saw_record = false;
+    for (const UiTextureRecord &rec : pending) {
+        if (rec.Get() == record_tex.Get()) {
+            saw_record = true;
+            assert(rec.Status() == UiTextureStatus::WantCreate);
+            assert(rec.Width() == 1 && rec.Height() == 1);
+            rec->id = 777u;
+            rec->status = WUI_TK_UI_TEX_READY;
+        }
+    }
+    assert(saw_record);
+    assert(record_tex.GetTextureId() == 777u);
+    record_tex.Release();
+    auto pending_destroy = SnapshotPendingImageTextures();
+    for (const UiTextureRecord &rec : pending_destroy) {
+        if (rec.Id() == 777u && rec.Status() == UiTextureStatus::WantDestroy) {
+            rec->id = 0u;
+            rec->status = WUI_TK_UI_TEX_DESTROYED;
+        }
+    }
+    pending.clear();
+    pending_destroy.clear();
+    AcknowledgeDestroyedImageTextures();
+    SetImageTextureRendererActive(prev_active);
+
+    Theme::Set(MakeThemePreset(ThemePresetId::Dark));
+    SetCurrentUiContext(prev_ctx);
+}
+
 int main(void) {
     test_slice_conversions();
     test_raii_arena_and_pool();
     test_scene_slice_and_c_umbrella();
     test_v002_cxx_bindings();
     test_imm_dsl_full_ergonomics();
+    test_v002_autoedit_parity();
     return 0;
 }

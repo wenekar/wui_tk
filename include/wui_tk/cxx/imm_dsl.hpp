@@ -1228,6 +1228,9 @@ namespace Theme {
 inline void Set(const ThemePalette &palette) noexcept {
     const wui_tk_palette raw = ToWuiPalette(palette);
     wui_tk_theme_set(&raw);
+    if (wui_tk_imm_ctx *cur = wui_tk_imm_current()) {
+        wui_tk_imm_set_palette(cur, &raw);
+    }
 }
 
 [[nodiscard]] inline uint64_t GetEpoch() noexcept { return wui_tk_theme_epoch(); }
@@ -1365,6 +1368,37 @@ inline void UpdateInstalledFontFallback() noexcept {
     (void)wui_tk_font_poll_system_scan(GetSharedFonts());
 }
 
+inline void SetDevicePixelRatio(float dpr) noexcept {
+    wui_tk_font_system_set_dpr(GetSharedFonts(), dpr);
+}
+
+[[nodiscard]] inline float GetDevicePixelRatio() noexcept {
+    return wui_tk_font_system_get_dpr(GetSharedFonts());
+}
+
+[[nodiscard]] inline Vec2 MeasureText(
+    UiFontRole role,
+    float scaledSizePx,
+    std::string_view utf8,
+    float wrapWidth = 0.0f) noexcept {
+    return Vec2(wui_tk_ui_measure_text(
+        GetSharedFonts(), static_cast<wui_tk_font_role>(role), scaledSizePx, to_str(utf8), wrapWidth));
+}
+
+[[nodiscard]] inline std::optional<wui_tk_shaped_glyph> FindGlyph(
+    UiFontRole role,
+    float scaledSizePx,
+    char32_t codepoint,
+    bool allowFallback = true) noexcept {
+    wui_tk_shaped_glyph out{};
+    if (wui_tk_font_find_glyph(
+            GetSharedFonts(), static_cast<uint32_t>(role), scaledSizePx,
+            static_cast<uint32_t>(codepoint), allowFallback, &out) != WUI_TK_OK) {
+        return std::nullopt;
+    }
+    return out;
+}
+
 } /* namespace Theme */
 
 inline const UiFont *AddEngineFont(
@@ -1413,6 +1447,20 @@ inline void AddInstalledFontFallback(UiFontRole role, int weight) noexcept {
 inline void StartInstalledFontScan() noexcept { Theme::StartInstalledFontScan(); }
 inline void UpdateInstalledFontFallback() noexcept { Theme::UpdateInstalledFontFallback(); }
 [[nodiscard]] inline uint64_t GetFontFallbackEpoch() noexcept { return Theme::GetFontFallbackEpoch(); }
+[[nodiscard]] inline Vec2 MeasureText(
+    UiFontRole role,
+    float scaledSizePx,
+    std::string_view utf8,
+    float wrapWidth = 0.0f) noexcept {
+    return Theme::MeasureText(role, scaledSizePx, utf8, wrapWidth);
+}
+[[nodiscard]] inline std::optional<wui_tk_shaped_glyph> FindGlyph(
+    UiFontRole role,
+    float scaledSizePx,
+    char32_t codepoint,
+    bool allowFallback = true) noexcept {
+    return Theme::FindGlyph(role, scaledSizePx, codepoint, allowFallback);
+}
 
 /* ============================================================================
  * 4. RGBA8 Image Texture Registry Wrapper
@@ -1456,11 +1504,92 @@ private:
     wui_tk_ui_texture m_tex{};
 };
 
+enum class UiTextureStatus : uint8_t {
+    WantCreate = WUI_TK_UI_TEX_WANT_CREATE,
+    WantUpdate = WUI_TK_UI_TEX_WANT_UPDATE,
+    Ready = WUI_TK_UI_TEX_READY,
+    WantDestroy = WUI_TK_UI_TEX_WANT_DESTROY,
+    Destroyed = WUI_TK_UI_TEX_DESTROYED
+};
+
+class UiTextureRecord {
+public:
+    UiTextureRecord() noexcept = default;
+    explicit UiTextureRecord(wui_tk_ui_texture_data *ptr, bool retain = true) noexcept : m_ptr(ptr) {
+        if (m_ptr && retain) {
+            wui_tk_ui_texture_data_retain(m_ptr);
+        }
+    }
+    ~UiTextureRecord() noexcept {
+        if (m_ptr) {
+            wui_tk_ui_texture_data_release(m_ptr);
+        }
+    }
+    UiTextureRecord(const UiTextureRecord &other) noexcept : m_ptr(other.m_ptr) {
+        if (m_ptr) {
+            wui_tk_ui_texture_data_retain(m_ptr);
+        }
+    }
+    UiTextureRecord &operator=(const UiTextureRecord &other) noexcept {
+        if (this != &other) {
+            if (other.m_ptr) {
+                wui_tk_ui_texture_data_retain(other.m_ptr);
+            }
+            if (m_ptr) {
+                wui_tk_ui_texture_data_release(m_ptr);
+            }
+            m_ptr = other.m_ptr;
+        }
+        return *this;
+    }
+    UiTextureRecord(UiTextureRecord &&other) noexcept
+        : m_ptr(std::exchange(other.m_ptr, nullptr)) {}
+    UiTextureRecord &operator=(UiTextureRecord &&other) noexcept {
+        if (this != &other) {
+            if (m_ptr) {
+                wui_tk_ui_texture_data_release(m_ptr);
+            }
+            m_ptr = std::exchange(other.m_ptr, nullptr);
+        }
+        return *this;
+    }
+
+    [[nodiscard]] wui_tk_ui_texture_data *Get() const noexcept { return m_ptr; }
+    [[nodiscard]] wui_tk_ui_texture_data *operator->() const noexcept { return m_ptr; }
+    [[nodiscard]] explicit operator bool() const noexcept { return m_ptr != nullptr; }
+
+    [[nodiscard]] uint64_t Id() const noexcept { return m_ptr ? m_ptr->id : 0u; }
+    [[nodiscard]] int Width() const noexcept { return m_ptr ? m_ptr->width : 0; }
+    [[nodiscard]] int Height() const noexcept { return m_ptr ? m_ptr->height : 0; }
+    [[nodiscard]] uint64_t Serial() const noexcept { return m_ptr ? m_ptr->serial : UINT64_MAX; }
+    [[nodiscard]] int ArrayLayer() const noexcept { return m_ptr ? m_ptr->array_layer : -1; }
+    [[nodiscard]] UiTextureStatus Status() const noexcept {
+        return m_ptr ? static_cast<UiTextureStatus>(m_ptr->status) : UiTextureStatus::Destroyed;
+    }
+
+private:
+    wui_tk_ui_texture_data *m_ptr = nullptr;
+};
+
 inline void SetImageTextureRendererActive(bool active) noexcept {
     wui_tk_ui_texture_set_renderer_active(active);
 }
 [[nodiscard]] inline bool IsImageTextureRendererActive() noexcept {
     return wui_tk_ui_texture_is_renderer_active();
+}
+[[nodiscard]] inline std::vector<UiTextureRecord> SnapshotPendingImageTextures() {
+    std::vector<UiTextureRecord> out;
+    wui_tk_ui_texture_data **items = nullptr;
+    size_t count = 0u;
+    if (!wui_tk_ui_texture_snapshot_pending(&items, &count) || !items) {
+        return out;
+    }
+    out.reserve(count);
+    for (size_t i = 0u; i < count; i++) {
+        out.emplace_back(items[i], true);
+    }
+    wui_tk_ui_texture_snapshot_free(items, count);
+    return out;
 }
 inline void AcknowledgeDestroyedImageTextures() noexcept {
     wui_tk_ui_texture_acknowledge_destroyed();
@@ -1523,8 +1652,8 @@ struct UiPanelSlice {
     std::vector<UiTransform> Transforms;
     UiHitTable Hits;
     std::vector<UiGlyphAuditEntry> GlyphAudits;
-    uint8_t GlobalClipBase = 0;
-    uint8_t GlobalTransformBase = 0;
+    uint32_t GlobalClipBase = 0;
+    uint32_t GlobalTransformBase = 0;
 
     void ClearGeometry() noexcept {
         Instances.clear();
@@ -1541,6 +1670,9 @@ struct UiPanelSlice {
             return out;
         }
         out.Bounds = RectF(raw->bounds);
+        out.ThemeEpoch = raw->theme_epoch;
+        out.FontEpoch = raw->font_epoch;
+        out.Scale = raw->scale;
         out.Dirty = (raw->dirty != 0u);
         out.Instances.reserve(raw->instance_count);
         for (uint32_t i = 0u; i < raw->instance_count; i++) {
@@ -1628,6 +1760,130 @@ struct UiDragDropPayload {
     }
 };
 
+struct UiTextFieldState {
+    size_t CursorByte = 0;
+    size_t SelectionAnchorByte = 0;
+    float ScrollX = 0.0f;
+    float ScrollY = 0.0f;
+    std::string InitialValue;
+    std::vector<std::string> UndoStack;
+    uint32_t LastBlinkResetMs = 0;
+    bool Initialized = false;
+};
+
+struct UiScrollAxis {
+    float Position = 0.0f;
+    float Velocity = 0.0f;
+    float Target = 0.0f;
+    bool Initialized = false;
+
+    UiScrollAxis() noexcept = default;
+    UiScrollAxis(const UiScrollAxis &other) noexcept
+        : Position(other.Position),
+          Velocity(other.Velocity),
+          Target(other.Target),
+          Initialized(other.Initialized) {}
+    UiScrollAxis &operator=(const UiScrollAxis &other) noexcept {
+        Position = other.Position;
+        Velocity = other.Velocity;
+        Target = other.Target;
+        Initialized = other.Initialized;
+        return *this;
+    }
+
+    [[nodiscard]] operator UiSpring1D() const noexcept {
+        UiSpring1D out{};
+        out.Position = Position;
+        out.Velocity = Velocity;
+        out.Target = Target;
+        out.Initialized = Initialized;
+        return out;
+    }
+
+    [[nodiscard]] bool HasTarget() const noexcept { return Initialized && std::abs(Target - Position) > 1e-4f; }
+    [[nodiscard]] bool IsSettled(float epsilon = 0.25f) const noexcept {
+        const wui_tk_spring_state st = to_raw();
+        return wui_tk_spring_is_settled(&st, epsilon);
+    }
+    [[nodiscard]] bool IsActive(float epsilon = 0.25f) const noexcept {
+        return !IsSettled(epsilon);
+    }
+
+    void Snap(float value) noexcept {
+        wui_tk_spring_state st = to_raw();
+        wui_tk_spring_snap(&st, value);
+        from_raw(st);
+        write_to_c();
+    }
+
+    void SetTarget(float target) noexcept {
+        wui_tk_spring_state st = to_raw();
+        wui_tk_spring_set_target(&st, target);
+        from_raw(st);
+        write_to_c();
+    }
+
+    bool Step(float dt, UiMotionPreset preset = UiMotionPreset::Snappy, bool allowBounce = false, float epsilon = 0.25f) noexcept {
+        wui_tk_spring_state st = to_raw();
+        const bool moved = wui_tk_spring_step_preset(
+            &st, static_cast<wui_tk_motion_preset>(preset), allowBounce, dt, epsilon);
+        from_raw(st);
+        write_to_c();
+        return moved;
+    }
+
+private:
+    friend class UiContext;
+
+    [[nodiscard]] wui_tk_spring_state to_raw() const noexcept {
+        wui_tk_spring_state st{};
+        st.position = Position;
+        st.velocity = Velocity;
+        st.target = Target;
+        st.initialized = Initialized ? 1u : 0u;
+        return st;
+    }
+
+    void from_raw(const wui_tk_spring_state &st) noexcept {
+        Position = st.position;
+        Velocity = st.velocity;
+        Target = st.target;
+        Initialized = (st.initialized != 0u);
+    }
+
+    void write_to_c() noexcept {
+        if (!m_ctx) {
+            return;
+        }
+        wui_tk_imm_scroll_state cur{};
+        if (!wui_tk_imm_get_scroll_state(m_ctx, m_id, &cur)) {
+            return;
+        }
+        const wui_tk_spring_state raw_axis = to_raw();
+        if (m_is_x) {
+            cur.scroll_x = raw_axis;
+        } else {
+            cur.scroll_y = raw_axis;
+        }
+        (void)wui_tk_imm_set_scroll_state(m_ctx, m_id, &cur);
+        if (m_snapshot_axis) {
+            *m_snapshot_axis = raw_axis;
+        }
+    }
+
+    wui_tk_imm_ctx *m_ctx = nullptr;
+    UiId m_id = 0;
+    bool m_is_x = false;
+    wui_tk_spring_state *m_snapshot_axis = nullptr;
+};
+
+struct UiScrollState {
+    UiScrollAxis ScrollY;
+    UiScrollAxis ScrollX;
+    float ContentHeight = 0.0f;
+    float ContentWidth = 0.0f;
+};
+
 class UiContext;
 
 class UiSliceBuilder {
@@ -1637,7 +1893,25 @@ public:
 
     [[nodiscard]] UiContext &GetContext() const noexcept { return *m_context; }
     [[nodiscard]] wui_tk_slice *GetRawSlice() const noexcept { return m_slice; }
+    [[nodiscard]] UiPanelSlice GetSlice() const {
+        UiPanelSlice out = UiPanelSlice::FromRaw(m_slice);
+        wui_tk_imm_slice_meta meta{};
+        if (m_imm && m_slice && wui_tk_imm_slice_info(m_imm, m_slice, &meta)) {
+            out.Name = std::string(to_sv(meta.name));
+            out.GlobalClipBase = meta.global_clip_base;
+            out.GlobalTransformBase = meta.global_xform_base;
+        }
+        return out;
+    }
     [[nodiscard]] RectF GetBounds() const noexcept { return m_bounds; }
+    [[nodiscard]] uint8_t GetCurrentClipSlot() const noexcept {
+        return m_slice ? static_cast<uint8_t>(m_slice->current_clip_slot) : uint8_t{ 0 };
+    }
+    [[nodiscard]] uint8_t GetCurrentTransformSlot() const noexcept {
+        return m_slice ? static_cast<uint8_t>(m_slice->current_xform_slot) : uint8_t{ 0 };
+    }
+    [[nodiscard]] size_t GetSliceClipBase() const noexcept { return 1u; }
+    [[nodiscard]] size_t GetSliceTransformBase() const noexcept { return 1u; }
 
     [[nodiscard]] Vec2 GetCursorScreenPos() const noexcept { return wui_tk_imm_cursor_pos(m_imm); }
     [[nodiscard]] Vec2 GetLocalMousePos() const noexcept { return wui_tk_imm_local_mouse_pos(m_imm); }
@@ -1939,6 +2213,8 @@ private:
         m_anims.RebindBorrowed(borrowed ? wui_tk_imm_anims(borrowed) : nullptr);
         m_builder_stack.clear();
         m_fallback_builder.reset();
+        m_scroll_cache.clear();
+        m_text_cache.clear();
         m_slices_dirty = true;
     }
 
@@ -2077,6 +2353,7 @@ public:
     }
 
     void BeginFrame(float dtSeconds, uint32_t nowMs) {
+        FlushPendingStateSync();
         m_latest_now_ms = nowMs;
         wui_tk_imm_input c_inp{};
 #if WUI_TK_DSL_HAS_SDL3
@@ -2172,6 +2449,7 @@ public:
     }
 
     void EndFrame() {
+        FlushPendingStateSync();
         (void)wui_tk_imm_end_frame(raw());
 #if WUI_TK_DSL_HAS_SDL3
         if (m_has_sdl_events) {
@@ -2181,6 +2459,11 @@ public:
 #endif
         m_deferred_storage.clear();
         m_slices_dirty = true;
+    }
+
+    void FlushPendingStateSync() const noexcept {
+        flush_modified_scroll_states();
+        flush_modified_text_states();
     }
 
     [[nodiscard]] uint64_t GetFrameIndex() const noexcept { return wui_tk_imm_frame_index(raw()); }
@@ -2206,6 +2489,7 @@ public:
     }
 
     void EndSlice() noexcept {
+        FlushPendingStateSync();
         if (!m_builder_stack.empty()) {
             m_builder_stack.pop_back();
         }
@@ -2224,6 +2508,11 @@ public:
             UiPanelSlice &slot = m_find_cache[std::string(name)];
             slot = UiPanelSlice::FromRaw(raw_sl);
             slot.Name = std::string(name);
+            wui_tk_imm_slice_meta meta{};
+            if (wui_tk_imm_slice_info(raw(), raw_sl, &meta)) {
+                slot.GlobalClipBase = meta.global_clip_base;
+                slot.GlobalTransformBase = meta.global_xform_base;
+            }
             return &slot;
         }
         return nullptr;
@@ -2236,6 +2525,29 @@ public:
     [[nodiscard]] const std::vector<UiPanelSlice> &GetSlices() const {
         refresh_slices_cache();
         return m_slices_cache;
+    }
+
+    [[nodiscard]] RectF GetClipSlot(uint8_t slot) const noexcept {
+        const wui_tk_slice *active = wui_tk_imm_active_slice(raw());
+        const wui_tk_clip_rect *clips = active ? active->clips : m_frame_scene.clips;
+        const uint32_t count = active ? active->clip_count : m_frame_scene.clip_count;
+        if (!clips || count == 0u) {
+            const Vec2 disp = GetDisplaySize();
+            return { 0.0f, 0.0f, disp.X, disp.Y };
+        }
+        const uint32_t idx = std::min<uint32_t>(slot, count - 1u);
+        return RectF(wui_tk_clip_rect_to_rect2f(clips[idx]));
+    }
+
+    [[nodiscard]] UiTransform GetTransformSlot(uint8_t slot) const noexcept {
+        const wui_tk_slice *active = wui_tk_imm_active_slice(raw());
+        const wui_tk_xform *xfs = active ? active->xforms : m_frame_scene.xforms;
+        const uint32_t count = active ? active->xform_count : m_frame_scene.xform_count;
+        if (!xfs || count == 0u) {
+            return UiTransform{};
+        }
+        const uint32_t idx = std::min<uint32_t>(slot, count - 1u);
+        return FromWuiXform(xfs[idx]);
     }
 
     [[nodiscard]] UiSliceBuilder *GetActiveBuilder() noexcept {
@@ -2254,9 +2566,14 @@ public:
         Vec2 size,
         bool padded = false,
         bool scrollable = true) noexcept {
+        FlushPendingStateSync();
         return wui_tk_imm_begin_child(raw(), to_str(id), size, padded, scrollable);
     }
-    void EndChild() noexcept { wui_tk_imm_end_child(raw()); }
+    void EndChild() noexcept {
+        FlushPendingStateSync();
+        wui_tk_imm_end_child(raw());
+        refresh_cached_scroll_states();
+    }
 
     uint32_t UploadWaveformPeaks(
         const void *cacheKey,
@@ -2351,6 +2668,60 @@ public:
     }
     void SetBoolState(UiId id, bool value) noexcept { wui_tk_imm_set_bool_state(raw(), id, value); }
 
+    [[nodiscard]] UiScrollState &GetScrollState(UiId id) {
+        flush_modified_scroll_states();
+        ScrollCacheEntry &entry = m_scroll_cache[id];
+        wui_tk_imm_scroll_state cur{};
+        if (wui_tk_imm_get_scroll_state(raw(), id, &cur)) {
+            sync_scroll_entry_from_c(entry, id, cur);
+        } else {
+            bind_scroll_entry_links(entry, id);
+        }
+        return entry.Val;
+    }
+
+    [[nodiscard]] const UiScrollState &GetScrollState(UiId id) const {
+        return const_cast<UiContext *>(this)->GetScrollState(id);
+    }
+
+    [[nodiscard]] UiTextFieldState &GetTextFieldState(UiId id) {
+        flush_modified_text_states();
+        TextCacheEntry &entry = m_text_cache[id];
+        wui_tk_imm_text_field_info cur{};
+        if (wui_tk_imm_get_text_field_state(raw(), id, &cur)) {
+            entry.Val.CursorByte = cur.cursor_byte;
+            entry.Val.SelectionAnchorByte = cur.selection_anchor_byte;
+            entry.Val.ScrollX = cur.scroll_x;
+            entry.Val.ScrollY = cur.scroll_y;
+            entry.Val.LastBlinkResetMs = cur.last_blink_reset_ms;
+            entry.Val.Initialized = (cur.initialized != 0u);
+            entry.Snapshot = cur;
+        }
+        return entry.Val;
+    }
+
+    void SetTextFieldSelection(
+        UiId id,
+        size_t cursorByte,
+        size_t anchorByte,
+        uint32_t blinkResetMs) noexcept {
+        wui_tk_imm_text_field_info cur{};
+        (void)wui_tk_imm_get_text_field_state(raw(), id, &cur);
+        cur.cursor_byte = cursorByte;
+        cur.selection_anchor_byte = anchorByte;
+        cur.last_blink_reset_ms = blinkResetMs;
+        cur.initialized = 1u;
+        (void)wui_tk_imm_set_text_field_state(raw(), id, &cur);
+        auto it = m_text_cache.find(id);
+        if (it != m_text_cache.end()) {
+            it->second.Val.CursorByte = cursorByte;
+            it->second.Val.SelectionAnchorByte = anchorByte;
+            it->second.Val.LastBlinkResetMs = blinkResetMs;
+            it->second.Val.Initialized = true;
+            it->second.Snapshot = cur;
+        }
+    }
+
     void BeginDragDropPayload(
         std::string_view type,
         const void *data,
@@ -2407,6 +2778,7 @@ public:
     }
 
     [[nodiscard]] bool NeedsAnimationFrame() const noexcept {
+        FlushPendingStateSync();
         return wui_tk_imm_needs_animation_frame(raw());
     }
 
@@ -2540,6 +2912,19 @@ private:
         m_input_mirror.ImeSelectionLen = inp->ime_selection_len;
     }
 
+    [[nodiscard]] static uint8_t map_slice_slot_to_global(
+        uint32_t local_slot,
+        uint32_t global_base,
+        uint32_t local_count,
+        uint32_t scene_count) noexcept {
+        if (local_slot == 0u || local_count <= 1u || local_slot >= local_count || scene_count == 0u) {
+            return 0u;
+        }
+        const uint32_t idx = global_base + (local_slot - 1u);
+        const uint32_t max_valid = scene_count - 1u;
+        return static_cast<uint8_t>(std::min<uint32_t>(idx, std::min<uint32_t>(max_valid, 255u)));
+    }
+
     void refresh_slices_cache() const {
         if (!m_slices_dirty) {
             return;
@@ -2550,10 +2935,124 @@ private:
         if (arr && n > 0u) {
             m_slices_cache.reserve(n);
             for (size_t i = 0u; i < n; i++) {
-                m_slices_cache.push_back(UiPanelSlice::FromRaw(arr[i]));
+                const wui_tk_slice *sl = arr[i];
+                UiPanelSlice ps = UiPanelSlice::FromRaw(sl);
+                wui_tk_imm_slice_meta meta{};
+                if (wui_tk_imm_slice_info(raw(), sl, &meta)) {
+                    ps.Name = std::string(to_sv(meta.name));
+                    ps.GlobalClipBase = meta.global_clip_base;
+                    ps.GlobalTransformBase = meta.global_xform_base;
+                    for (UiInstance &inst : ps.Instances) {
+                        inst.ClipSlot = map_slice_slot_to_global(
+                            inst.ClipSlot, meta.global_clip_base, sl->clip_count, m_frame_scene.clip_count);
+                        inst.TransformSlot = map_slice_slot_to_global(
+                            inst.TransformSlot, meta.global_xform_base, sl->xform_count, m_frame_scene.xform_count);
+                    }
+                }
+                m_slices_cache.push_back(std::move(ps));
             }
         }
         m_slices_dirty = false;
+    }
+
+    struct ScrollCacheEntry {
+        UiScrollState Val{};
+        wui_tk_imm_scroll_state Snapshot{};
+    };
+
+    struct TextCacheEntry {
+        UiTextFieldState Val{};
+        wui_tk_imm_text_field_info Snapshot{};
+    };
+
+    void bind_scroll_entry_links(ScrollCacheEntry &entry, UiId id) const noexcept {
+        wui_tk_imm_ctx *im_ptr = const_cast<UiContext *>(this)->raw();
+        entry.Val.ScrollY.m_ctx = im_ptr;
+        entry.Val.ScrollY.m_id = id;
+        entry.Val.ScrollY.m_is_x = false;
+        entry.Val.ScrollY.m_snapshot_axis = &entry.Snapshot.scroll_y;
+        entry.Val.ScrollX.m_ctx = im_ptr;
+        entry.Val.ScrollX.m_id = id;
+        entry.Val.ScrollX.m_is_x = true;
+        entry.Val.ScrollX.m_snapshot_axis = &entry.Snapshot.scroll_x;
+    }
+
+    void sync_scroll_entry_from_c(ScrollCacheEntry &entry, UiId id, const wui_tk_imm_scroll_state &cur) const noexcept {
+        entry.Val.ScrollY.from_raw(cur.scroll_y);
+        entry.Val.ScrollX.from_raw(cur.scroll_x);
+        entry.Val.ContentHeight = cur.content_height;
+        entry.Val.ContentWidth = cur.content_width;
+        entry.Snapshot = cur;
+        bind_scroll_entry_links(entry, id);
+    }
+
+    [[nodiscard]] static bool spring_eq(const wui_tk_spring_state &a, const wui_tk_spring_state &b) noexcept {
+        return a.position == b.position && a.velocity == b.velocity &&
+               a.target == b.target && a.initialized == b.initialized;
+    }
+
+    void flush_modified_scroll_states() const noexcept {
+        wui_tk_imm_ctx *im_ptr = const_cast<UiContext *>(this)->raw();
+        if (!im_ptr) {
+            return;
+        }
+        for (auto &[id, entry] : m_scroll_cache) {
+            const wui_tk_spring_state ry = entry.Val.ScrollY.to_raw();
+            const wui_tk_spring_state rx = entry.Val.ScrollX.to_raw();
+            if (!spring_eq(ry, entry.Snapshot.scroll_y) ||
+                !spring_eq(rx, entry.Snapshot.scroll_x) ||
+                entry.Val.ContentHeight != entry.Snapshot.content_height ||
+                entry.Val.ContentWidth != entry.Snapshot.content_width) {
+                wui_tk_imm_scroll_state next{};
+                next.scroll_y = ry;
+                next.scroll_x = rx;
+                next.content_height = entry.Val.ContentHeight;
+                next.content_width = entry.Val.ContentWidth;
+                if (wui_tk_imm_set_scroll_state(im_ptr, id, &next)) {
+                    entry.Snapshot = next;
+                }
+            }
+        }
+    }
+
+    void refresh_cached_scroll_states() const noexcept {
+        wui_tk_imm_ctx *im_ptr = const_cast<UiContext *>(this)->raw();
+        if (!im_ptr) {
+            return;
+        }
+        for (auto &[id, entry] : m_scroll_cache) {
+            wui_tk_imm_scroll_state cur{};
+            if (wui_tk_imm_get_scroll_state(im_ptr, id, &cur)) {
+                sync_scroll_entry_from_c(entry, id, cur);
+            }
+        }
+    }
+
+    void flush_modified_text_states() const noexcept {
+        wui_tk_imm_ctx *im_ptr = const_cast<UiContext *>(this)->raw();
+        if (!im_ptr) {
+            return;
+        }
+        for (auto &[id, entry] : m_text_cache) {
+            const uint8_t init_u8 = entry.Val.Initialized ? 1u : 0u;
+            if (entry.Val.CursorByte != entry.Snapshot.cursor_byte ||
+                entry.Val.SelectionAnchorByte != entry.Snapshot.selection_anchor_byte ||
+                entry.Val.ScrollX != entry.Snapshot.scroll_x ||
+                entry.Val.ScrollY != entry.Snapshot.scroll_y ||
+                entry.Val.LastBlinkResetMs != entry.Snapshot.last_blink_reset_ms ||
+                init_u8 != entry.Snapshot.initialized) {
+                wui_tk_imm_text_field_info next{};
+                next.cursor_byte = entry.Val.CursorByte;
+                next.selection_anchor_byte = entry.Val.SelectionAnchorByte;
+                next.scroll_x = entry.Val.ScrollX;
+                next.scroll_y = entry.Val.ScrollY;
+                next.last_blink_reset_ms = entry.Val.LastBlinkResetMs;
+                next.initialized = init_u8;
+                if (wui_tk_imm_set_text_field_state(im_ptr, id, &next)) {
+                    entry.Snapshot = next;
+                }
+            }
+        }
     }
 
     wui_tk_imm_ctx m_owned_imm{};
@@ -2585,6 +3084,8 @@ private:
     std::optional<UiSliceBuilder> m_fallback_builder;
     mutable std::vector<UiPanelSlice> m_slices_cache;
     mutable std::unordered_map<std::string, UiPanelSlice> m_find_cache;
+    mutable std::unordered_map<UiId, ScrollCacheEntry> m_scroll_cache;
+    mutable std::unordered_map<UiId, TextCacheEntry> m_text_cache;
     mutable bool m_slices_dirty = true;
 
     std::vector<std::unique_ptr<std::function<void()>>> m_deferred_storage;
@@ -2674,6 +3175,9 @@ inline bool InputString(
     const char *label,
     std::string &value,
     uint32_t flags = UiInputText_None) {
+    if (UiContext *ui = GetCurrentUiContext()) {
+        ui->FlushPendingStateSync();
+    }
     wui_tk_imm_input_desc desc{};
     desc.flags = flags;
     ScopedTextBuf buf(value);
@@ -2685,6 +3189,9 @@ inline bool InputStringMultiline(
     std::string &value,
     Vec2 size,
     uint32_t flags = UiInputText_None) {
+    if (UiContext *ui = GetCurrentUiContext()) {
+        ui->FlushPendingStateSync();
+    }
     ScopedTextBuf buf(value);
     return wui_tk_imm_input_text_multiline(
         detail::imm_now(), wui_tk_cstr(label), size, flags | WUI_TK_INPUT_MULTILINE, buf.raw());
@@ -2695,6 +3202,9 @@ inline bool InputStringWithHint(
     const char *hint,
     std::string &value,
     uint32_t flags = UiInputText_None) {
+    if (UiContext *ui = GetCurrentUiContext()) {
+        ui->FlushPendingStateSync();
+    }
     wui_tk_imm_input_desc desc{};
     desc.hint = wui_tk_cstr(hint);
     desc.flags = flags;

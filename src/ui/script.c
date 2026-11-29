@@ -704,8 +704,23 @@ static uint32_t script_parse_key(wui_tk_str key_tok, uint32_t *out_mods) {
     if (wui_tk_str_eq_ignore_case(last, WUI_TK_LIT("space"))) return (uint32_t)' ';
     if (wui_tk_str_eq_ignore_case(last, WUI_TK_LIT("up"))) return 0x100u;
     if (wui_tk_str_eq_ignore_case(last, WUI_TK_LIT("down"))) return 0x101u;
-    if (wui_tk_str_eq_ignore_case(last, WUI_TK_LIT("pageup"))) return 0x102u;
-    if (wui_tk_str_eq_ignore_case(last, WUI_TK_LIT("pagedown"))) return 0x103u;
+    if (wui_tk_str_eq_ignore_case(last, WUI_TK_LIT("pageup"))) return WUI_TK_KEY_PAGE_UP;
+    if (wui_tk_str_eq_ignore_case(last, WUI_TK_LIT("pagedown"))) return WUI_TK_KEY_PAGE_DOWN;
+    if (last.len >= 2u && last.len <= 3u && (last.data[0] == 'f' || last.data[0] == 'F')) {
+        uint32_t fn = 0u;
+        bool digits = true;
+        for (size_t i = 1u; i < last.len; i++) {
+            unsigned char ch = (unsigned char)last.data[i];
+            if (ch < '0' || ch > '9') {
+                digits = false;
+                break;
+            }
+            fn = fn * 10u + (uint32_t)(ch - '0');
+        }
+        if (digits && fn >= 1u && fn <= 12u) {
+            return WUI_TK_KEY_F1 + (fn - 1u);
+        }
+    }
     if (last.len == 1u) {
         return (uint32_t)tolower((unsigned char)last.data[0]);
     }

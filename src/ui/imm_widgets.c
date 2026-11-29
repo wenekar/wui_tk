@@ -55,21 +55,6 @@ static void imm_w_set_tab(struct wui_tk_imm_impl *im, wui_tk_id bar_id, wui_tk_i
     im->tab_count++;
 }
 
-static imm_text_field_state *imm_w_get_text_state(struct wui_tk_imm_impl *im, wui_tk_id id) {
-    for (uint32_t i = 0u; i < im->text_field_count; i++) {
-        if (im->text_fields[i].id == id) {
-            return &im->text_fields[i];
-        }
-    }
-    if (!WUI_TK_GROW(im->text_fields, im->text_field_cap, im->text_field_count + 1u)) {
-        return NULL;
-    }
-    imm_text_field_state *st = &im->text_fields[im->text_field_count++];
-    memset(st, 0, sizeof(*st));
-    st->id = id;
-    return st;
-}
-
 static imm_scrub_state *imm_w_get_scrub_state(struct wui_tk_imm_impl *im, wui_tk_id id) {
     for (uint32_t i = 0u; i < im->scrub_count; i++) {
         if (im->scrubs[i].id == id) {
@@ -1054,7 +1039,7 @@ bool wui_tk_imm_input_text(
     wui_tk_id id = wui_tk_imm_i_resolve_id_b(bf, !wui_tk_str_is_empty(label) ? label : WUI_TK_LIT("##Input"));
     wui_tk_imm_i_submit_item_raw(im, bf, item_rect, id, WUI_TK_CURSOR_TEXT_INPUT, true);
 
-    imm_text_field_state *st = imm_w_get_text_state(im, id);
+    imm_text_field_state *st = wui_tk_imm_i_get_text_state(im, id);
     if (!st) {
         return false;
     }

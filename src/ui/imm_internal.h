@@ -52,7 +52,16 @@ typedef struct imm_slice_cache_entry {
     uint32_t audit_count;
     uint32_t audit_cap;
     uint64_t last_used_frame;
+    uint32_t global_clip_base;
+    uint32_t global_xform_base;
 } imm_slice_cache_entry;
+
+typedef struct imm_ordered_slice_meta {
+    const wui_tk_slice *slice;
+    wui_tk_str name;
+    uint32_t global_clip_base;
+    uint32_t global_xform_base;
+} imm_ordered_slice_meta;
 
 typedef struct imm_builder_frame {
     wui_tk_slice *slice;
@@ -246,8 +255,10 @@ struct wui_tk_imm_impl {
     uint32_t slice_cache_cap;
 
     const wui_tk_slice **ordered_slices;
+    imm_ordered_slice_meta *ordered_meta;
     uint32_t ordered_slice_count;
     uint32_t ordered_slice_cap;
+    uint32_t ordered_meta_cap;
 
     imm_child_scope child_stack[IMM_MAX_CHILD_DEPTH];
     uint32_t child_depth;
@@ -404,6 +415,7 @@ void wui_tk_imm_i_record_audit(
     bool primary,
     float standard_h);
 imm_scroll_entry *wui_tk_imm_i_get_scroll_state(struct wui_tk_imm_impl *im, wui_tk_id id);
+imm_text_field_state *wui_tk_imm_i_get_text_state(struct wui_tk_imm_impl *im, wui_tk_id id);
 bool wui_tk_imm_i_arena_grow(
     wui_tk_arena *arena,
     void **arr_ptr,

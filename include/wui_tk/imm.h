@@ -319,6 +319,38 @@ WUI_TK_EXPORT const wui_tk_slice *const *wui_tk_imm_ordered_slices(
     const wui_tk_imm_ctx *ctx,
     size_t *out_count);
 
+/* Post-commit slice identity and global clip/transform rebase metadata. */
+typedef struct wui_tk_imm_slice_meta {
+    wui_tk_str name;
+    uint32_t global_clip_base;
+    uint32_t global_xform_base;
+} wui_tk_imm_slice_meta;
+
+/* Retrieves recorded name and commit-time global clip/transform bases for slice. */
+WUI_TK_EXPORT bool wui_tk_imm_slice_info(
+    const wui_tk_imm_ctx *ctx,
+    const wui_tk_slice *slice,
+    wui_tk_imm_slice_meta *out_meta);
+
+/* Child scroll-container state snapshot/mutation record for public C & C++ sync. */
+typedef struct wui_tk_imm_scroll_state {
+    wui_tk_spring_state scroll_y;
+    wui_tk_spring_state scroll_x;
+    float content_height;
+    float content_width;
+} wui_tk_imm_scroll_state;
+
+/* Text-field caret, selection anchor, scroll offsets, and blink timer snapshot. */
+typedef struct wui_tk_imm_text_field_info {
+    size_t cursor_byte;
+    size_t selection_anchor_byte;
+    float scroll_x;
+    float scroll_y;
+    uint32_t last_blink_reset_ms;
+    uint8_t initialized;
+    uint8_t reserved[3];
+} wui_tk_imm_text_field_info;
+
 /* ---- Child Scroll Containers, Popups, Drag-Drop, Tooltips, Deferred Actions ---- */
 
 WUI_TK_EXPORT bool wui_tk_imm_begin_child(
@@ -390,6 +422,22 @@ WUI_TK_EXPORT bool wui_tk_imm_is_mouse_dragging(const wui_tk_imm_ctx *ctx, wui_t
 WUI_TK_EXPORT void wui_tk_imm_set_cursor(wui_tk_imm_ctx *ctx, wui_tk_cursor cursor);
 WUI_TK_EXPORT bool wui_tk_imm_get_bool_state(const wui_tk_imm_ctx *ctx, wui_tk_id id, bool default_value);
 WUI_TK_EXPORT void wui_tk_imm_set_bool_state(wui_tk_imm_ctx *ctx, wui_tk_id id, bool value);
+WUI_TK_EXPORT bool wui_tk_imm_get_scroll_state(
+    wui_tk_imm_ctx *ctx,
+    wui_tk_id id,
+    wui_tk_imm_scroll_state *out_state);
+WUI_TK_EXPORT bool wui_tk_imm_set_scroll_state(
+    wui_tk_imm_ctx *ctx,
+    wui_tk_id id,
+    const wui_tk_imm_scroll_state *state);
+WUI_TK_EXPORT bool wui_tk_imm_get_text_field_state(
+    wui_tk_imm_ctx *ctx,
+    wui_tk_id id,
+    wui_tk_imm_text_field_info *out_state);
+WUI_TK_EXPORT bool wui_tk_imm_set_text_field_state(
+    wui_tk_imm_ctx *ctx,
+    wui_tk_id id,
+    const wui_tk_imm_text_field_info *state);
 
 /* ---- Builder Cursor, Scopes, Item Queries & Primitive Emitters ---- */
 

@@ -105,6 +105,21 @@ imm_scroll_entry *wui_tk_imm_i_get_scroll_state(struct wui_tk_imm_impl *im, wui_
     return sc;
 }
 
+imm_text_field_state *wui_tk_imm_i_get_text_state(struct wui_tk_imm_impl *im, wui_tk_id id) {
+    for (uint32_t i = 0u; i < im->text_field_count; i++) {
+        if (im->text_fields[i].id == id) {
+            return &im->text_fields[i];
+        }
+    }
+    if (!WUI_TK_GROW(im->text_fields, im->text_field_cap, im->text_field_count + 1u)) {
+        return NULL;
+    }
+    imm_text_field_state *st = &im->text_fields[im->text_field_count++];
+    memset(st, 0, sizeof(*st));
+    st->id = id;
+    return st;
+}
+
 static bool imm_ctx_rect_eq(wui_tk_rect2f a, wui_tk_rect2f b) {
     return fabsf(a.x - b.x) < 1e-4f && fabsf(a.y - b.y) < 1e-4f &&
            fabsf(a.width - b.width) < 1e-4f && fabsf(a.height - b.height) < 1e-4f;
@@ -148,12 +163,25 @@ static imm_slice_cache_entry *imm_ctx_get_or_add_slice_cache(
     return ce;
 }
 
-static void imm_ctx_push_ordered_slice(struct wui_tk_imm_impl *im, const wui_tk_slice *sl) {
+static void imm_ctx_push_ordered_slice(
+    struct wui_tk_imm_impl *im,
+    const wui_tk_slice *sl,
+    wui_tk_str name,
+    uint32_t global_clip_base,
+    uint32_t global_xform_base) {
     if (!sl) return;
-    if (!WUI_TK_GROW(im->ordered_slices, im->ordered_slice_cap, im->ordered_slice_count + 1u)) {
+    if (!WUI_TK_GROW(im->ordered_slices, im->ordered_slice_cap, im->ordered_slice_count + 1u) ||
+        !WUI_TK_GROW(im->ordered_meta, im->ordered_meta_cap, im->ordered_slice_count + 1u)) {
         return;
     }
-    im->ordered_slices[im->ordered_slice_count++] = sl;
+    uint32_t idx = im->ordered_slice_count++;
+    im->ordered_slices[idx] = sl;
+    im->ordered_meta[idx] = (imm_ordered_slice_meta){
+        .slice = sl,
+        .name = name,
+        .global_clip_base = global_clip_base,
+        .global_xform_base = global_xform_base
+    };
 }
 
 static void imm_ctx_append_prev_hit(struct wui_tk_imm_impl *im, const imm_hit_entry *src, const wui_tk_slice *sl) {
@@ -289,6 +317,7 @@ void wui_tk_imm_destroy(wui_tk_imm_ctx *ctx) {
     }
     free(im->slice_cache);
     free(im->ordered_slices);
+    free(im->ordered_meta);
     free(im->prev_hits);
     free(im->deferred);
     free(im->waveform_peaks);
@@ -642,7 +671,18 @@ wui_tk_status wui_tk_imm_end_slice(wui_tk_imm_ctx *ctx) {
 
     if (bf.cache_entry) {
         sl->dirty = 0u;
-        imm_ctx_push_ordered_slice(im, sl);
+        uint32_t clip_base = 0u;
+        uint32_t xform_base = 0u;
+        if (im->scene) {
+            clip_base = (im->scene->clip_count > 0u) ? im->scene->clip_count : 1u;
+            xform_base = (im->scene->xform_count > 0u) ? im->scene->xform_count : 1u;
+        }
+        bf.cache_entry->global_clip_base = clip_base;
+        bf.cache_entry->global_xform_base = xform_base;
+        imm_ctx_push_ordered_slice(
+            im, sl,
+            wui_tk_str_from(bf.cache_entry->name, bf.cache_entry->name_len),
+            clip_base, xform_base);
         if (im->scene) {
             return wui_tk_slice_commit(im->scene, sl);
         }
@@ -650,7 +690,7 @@ wui_tk_status wui_tk_imm_end_slice(wui_tk_imm_ctx *ctx) {
     }
 
     if (sl) {
-        imm_ctx_push_ordered_slice(im, sl);
+        imm_ctx_push_ordered_slice(im, sl, wui_tk_str_from(NULL, 0u), 0u, 0u);
     }
     return WUI_TK_OK;
 }
@@ -670,6 +710,15 @@ wui_tk_status wui_tk_imm_commit_slice(wui_tk_imm_ctx *ctx) {
     }
     /* Cached slices already committed inside wui_tk_imm_end_slice(). */
     if (!had_cache && im->scene && sl) {
+        uint32_t clip_base = (im->scene->clip_count > 0u) ? im->scene->clip_count : 1u;
+        uint32_t xform_base = (im->scene->xform_count > 0u) ? im->scene->xform_count : 1u;
+        if (im->ordered_slice_count > 0u) {
+            imm_ordered_slice_meta *m = &im->ordered_meta[im->ordered_slice_count - 1u];
+            if (m->slice == sl) {
+                m->global_clip_base = clip_base;
+                m->global_xform_base = xform_base;
+            }
+        }
         st = wui_tk_slice_commit(im->scene, sl);
     }
     return st;
@@ -699,6 +748,38 @@ const wui_tk_slice *const *wui_tk_imm_ordered_slices(
     }
     if (out_count) *out_count = ctx->impl->ordered_slice_count;
     return ctx->impl->ordered_slices;
+}
+
+bool wui_tk_imm_slice_info(
+    const wui_tk_imm_ctx *ctx,
+    const wui_tk_slice *slice,
+    wui_tk_imm_slice_meta *out_meta) {
+    if (out_meta) {
+        memset(out_meta, 0, sizeof(*out_meta));
+    }
+    if (!ctx || !ctx->impl || !slice || !out_meta) {
+        return false;
+    }
+    const struct wui_tk_imm_impl *im = ctx->impl;
+    for (uint32_t i = im->ordered_slice_count; i > 0u; i--) {
+        const imm_ordered_slice_meta *m = &im->ordered_meta[i - 1u];
+        if (m->slice == slice) {
+            out_meta->name = m->name;
+            out_meta->global_clip_base = m->global_clip_base;
+            out_meta->global_xform_base = m->global_xform_base;
+            return true;
+        }
+    }
+    for (uint32_t i = 0u; i < im->slice_cache_count; i++) {
+        const imm_slice_cache_entry *ce = &im->slice_cache[i];
+        if (&ce->slice == slice) {
+            out_meta->name = wui_tk_str_from(ce->name, ce->name_len);
+            out_meta->global_clip_base = ce->global_clip_base;
+            out_meta->global_xform_base = ce->global_xform_base;
+            return true;
+        }
+    }
+    return false;
 }
 
 wui_tk_status wui_tk_imm_end_frame(wui_tk_imm_ctx *ctx) {
@@ -1458,6 +1539,94 @@ void wui_tk_imm_set_bool_state(wui_tk_imm_ctx *ctx, wui_tk_id id, bool value) {
     if (WUI_TK_GROW(im->bools, im->bool_cap, im->bool_count + 1u)) {
         im->bools[im->bool_count++] = (imm_bool_entry){ .id = id, .value = value ? 1u : 0u };
     }
+}
+
+bool wui_tk_imm_get_scroll_state(
+    wui_tk_imm_ctx *ctx,
+    wui_tk_id id,
+    wui_tk_imm_scroll_state *out_state) {
+    if (out_state) {
+        memset(out_state, 0, sizeof(*out_state));
+    }
+    if (!ctx || !out_state || wui_tk_imm_i_ensure_init(ctx) != WUI_TK_OK) {
+        return false;
+    }
+    imm_scroll_entry *sc = wui_tk_imm_i_get_scroll_state(ctx->impl, id);
+    if (!sc) {
+        return false;
+    }
+    out_state->scroll_y = sc->scroll_y;
+    out_state->scroll_x = sc->scroll_x;
+    out_state->content_height = sc->content_height;
+    out_state->content_width = sc->content_width;
+    return true;
+}
+
+bool wui_tk_imm_set_scroll_state(
+    wui_tk_imm_ctx *ctx,
+    wui_tk_id id,
+    const wui_tk_imm_scroll_state *state) {
+    if (!ctx || !state || wui_tk_imm_i_ensure_init(ctx) != WUI_TK_OK) {
+        return false;
+    }
+    struct wui_tk_imm_impl *im = ctx->impl;
+    imm_scroll_entry *sc = wui_tk_imm_i_get_scroll_state(im, id);
+    if (!sc) {
+        return false;
+    }
+    sc->scroll_y = state->scroll_y;
+    sc->scroll_x = state->scroll_x;
+    sc->content_height = state->content_height;
+    sc->content_width = state->content_width;
+    if (wui_tk_imm_motion_preset(ctx) != WUI_TK_MOTION_OFF &&
+        (!wui_tk_spring_is_settled(&sc->scroll_y, 0.25f) ||
+         !wui_tk_spring_is_settled(&sc->scroll_x, 0.25f))) {
+        im->any_spring_active = 1u;
+    }
+    return true;
+}
+
+bool wui_tk_imm_get_text_field_state(
+    wui_tk_imm_ctx *ctx,
+    wui_tk_id id,
+    wui_tk_imm_text_field_info *out_state) {
+    if (out_state) {
+        memset(out_state, 0, sizeof(*out_state));
+    }
+    if (!ctx || !out_state || wui_tk_imm_i_ensure_init(ctx) != WUI_TK_OK) {
+        return false;
+    }
+    imm_text_field_state *st = wui_tk_imm_i_get_text_state(ctx->impl, id);
+    if (!st) {
+        return false;
+    }
+    out_state->cursor_byte = st->cursor_byte;
+    out_state->selection_anchor_byte = st->sel_anchor_byte;
+    out_state->scroll_x = st->scroll_x;
+    out_state->scroll_y = st->scroll_y;
+    out_state->last_blink_reset_ms = st->last_blink_ms;
+    out_state->initialized = st->initialized;
+    return true;
+}
+
+bool wui_tk_imm_set_text_field_state(
+    wui_tk_imm_ctx *ctx,
+    wui_tk_id id,
+    const wui_tk_imm_text_field_info *state) {
+    if (!ctx || !state || wui_tk_imm_i_ensure_init(ctx) != WUI_TK_OK) {
+        return false;
+    }
+    imm_text_field_state *st = wui_tk_imm_i_get_text_state(ctx->impl, id);
+    if (!st) {
+        return false;
+    }
+    st->cursor_byte = state->cursor_byte;
+    st->sel_anchor_byte = state->selection_anchor_byte;
+    st->scroll_x = state->scroll_x;
+    st->scroll_y = state->scroll_y;
+    st->last_blink_ms = state->last_blink_reset_ms;
+    st->initialized = state->initialized;
+    return true;
 }
 
 const wui_tk_audit_entry *wui_tk_imm_audit_entries(const wui_tk_imm_ctx *ctx, size_t *out_count) {
