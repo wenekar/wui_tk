@@ -4,6 +4,7 @@
 #define WUI_TK_ANIM_H
 
 #include "wui_tk/color.h"
+#include "wui_tk/geom.h"
 #include "wui_tk/str.h"
 #include "wui_tk/types.h"
 
@@ -19,7 +20,12 @@ typedef enum wui_tk_easing {
     WUI_TK_EASING_EASE_OUT_CUBIC = 1,
     WUI_TK_EASING_EASE_IN_OUT = 2,
     WUI_TK_EASING_SPRING_SNAPPY = 3,
-    WUI_TK_EASING_SPRING_BOUNCY = 4
+    WUI_TK_EASING_SPRING_BOUNCY = 4,
+    WUI_TK_EASING_IN_QUAD = 5,
+    WUI_TK_EASING_OUT_QUAD = 6,
+    WUI_TK_EASING_IN_OUT_CUBIC = 7,
+    WUI_TK_EASING_OUT_EXPO = 8,
+    WUI_TK_EASING_OUT_BACK = 9
 } wui_tk_easing;
 
 /* Global motion profile controlling transition durations and spring damping. */
@@ -271,6 +277,71 @@ WUI_TK_EXPORT void wui_tk_meter_ballistics_reset_clip(wui_tk_meter_ballistics *m
 WUI_TK_EXPORT bool wui_tk_meter_ballistics_is_animating(
     const wui_tk_meter_ballistics *meter,
     float current_peak_linear);
+
+/* Scalar tween between from and to over [start_ms, start_ms + duration_ms].
+ * Zero-initialized {0} represents a finished tween at 0.0f. */
+typedef struct wui_tk_tween {
+    float from;
+    float to;
+    uint64_t start_ms;
+    uint32_t duration_ms;
+    wui_tk_easing easing;
+} wui_tk_tween;
+
+/* Evaluates tween at now_ms and optionally writes whether it has finished. */
+WUI_TK_EXPORT float wui_tk_tween_eval(wui_tk_tween t, uint64_t now_ms, bool *out_finished);
+
+/* Retargetable 0..1 hover/focus progress transition.
+ * Zero-initialized {0} represents settled value 0.0f. */
+typedef struct wui_tk_hover_anim {
+    uint64_t start_ms;
+    float value;
+    float from;
+    float to;
+} wui_tk_hover_anim;
+
+/* Sets a new target for hover animation a starting at now_ms. */
+WUI_TK_EXPORT void wui_tk_hover_anim_set_target(
+    wui_tk_hover_anim *a,
+    float target,
+    uint64_t now_ms);
+
+/* Advances hover animation a to now_ms over duration_ms using easing; returns true while active. */
+WUI_TK_EXPORT bool wui_tk_hover_anim_tick(
+    wui_tk_hover_anim *a,
+    uint64_t now_ms,
+    uint32_t duration_ms,
+    wui_tk_easing easing);
+
+/* Returns the current hover animation progress value (0.0f if a is NULL). */
+WUI_TK_EXPORT float wui_tk_hover_anim_value(const wui_tk_hover_anim *a);
+
+/* Expanding circular ripple animation clipped to widget bounds.
+ * Zero-initialized {0} represents an inactive ripple. */
+typedef struct wui_tk_ripple {
+    wui_tk_vec2i origin;
+    uint64_t start_ms;
+    uint32_t duration_ms;
+    int32_t max_radius;
+    wui_tk_color color;
+    bool active;
+} wui_tk_ripple;
+
+/* Starts a ripple expanding from click_pos to cover bounds over duration_ms. */
+WUI_TK_EXPORT void wui_tk_ripple_start(
+    wui_tk_ripple *r,
+    wui_tk_rect2i bounds,
+    wui_tk_vec2i click_pos,
+    wui_tk_color color,
+    uint64_t now_ms,
+    uint32_t duration_ms);
+
+/* Evaluates ripple at now_ms into out_radius and out_alpha; returns false once inactive or finished. */
+WUI_TK_EXPORT bool wui_tk_ripple_eval(
+    const wui_tk_ripple *r,
+    uint64_t now_ms,
+    int32_t *out_radius,
+    uint8_t *out_alpha);
 
 #ifdef __cplusplus
 }

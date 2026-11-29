@@ -1,0 +1,1336 @@
+#define _GNU_SOURCE
+
+#include <errno.h>
+#include <math.h>
+#include <poll.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <yasl/yasl.h>
+#include "host/yasl/gpu_surface_internal.h"
+#include "host/yasl/internal.h"
+#include "host/yasl/native_input_internal.h"
+#include "wui_tk/font.h"
+#include "wui_tk/platform.h"
+
+WUI_TK_STATIC_ASSERT((int)WUI_TK_YASL_CLIPBOARD == (int)YASL_CLIPBOARD &&
+                     (int)WUI_TK_YASL_PRIMARY == (int)YASL_PRIMARY,
+                     "wui_tk_yasl_selection must match yasl_selection");
+
+WUI_TK_STATIC_ASSERT((int)WUI_TK_YASL_TITLEBAR_SYSTEM == (int)YASL_TITLEBAR_SYSTEM &&
+                     (int)WUI_TK_YASL_TITLEBAR_TRANSPARENT == (int)YASL_TITLEBAR_TRANSPARENT &&
+                     (int)WUI_TK_YASL_TITLEBAR_BUTTONS == (int)YASL_TITLEBAR_BUTTONS,
+                     "wui_tk_yasl_titlebar_style must match yasl_titlebar_style");
+
+WUI_TK_STATIC_ASSERT((int)WUI_TK_YASL_DROP_OVER == (int)YASL_DROP_OVER &&
+                     (int)WUI_TK_YASL_DROP_LEAVE == (int)YASL_DROP_LEAVE &&
+                     (int)WUI_TK_YASL_DROP_RELEASE == (int)YASL_DROP_RELEASE &&
+                     (int)WUI_TK_YASL_DROP_CANCEL == (int)YASL_DROP_CANCEL,
+                     "wui_tk_yasl_drop_action must match yasl_drop_action");
+
+WUI_TK_STATIC_ASSERT(sizeof(wui_tk_yasl_geometry_info) == sizeof(struct yasl_surface_info) &&
+                     offsetof(wui_tk_yasl_geometry_info, width) == offsetof(struct yasl_surface_info, width) &&
+                     offsetof(wui_tk_yasl_geometry_info, height) == offsetof(struct yasl_surface_info, height) &&
+                     offsetof(wui_tk_yasl_geometry_info, pixel_width) == offsetof(struct yasl_surface_info, pixel_width) &&
+                     offsetof(wui_tk_yasl_geometry_info, pixel_height) == offsetof(struct yasl_surface_info, pixel_height) &&
+                     offsetof(wui_tk_yasl_geometry_info, scale) == offsetof(struct yasl_surface_info, scale) &&
+                     offsetof(wui_tk_yasl_geometry_info, state) == offsetof(struct yasl_surface_info, state) &&
+                     offsetof(wui_tk_yasl_geometry_info, titlebar_height) == offsetof(struct yasl_surface_info, titlebar_height) &&
+                     offsetof(wui_tk_yasl_geometry_info, controls_x) == offsetof(struct yasl_surface_info, controls_x) &&
+                     offsetof(wui_tk_yasl_geometry_info, controls_y) == offsetof(struct yasl_surface_info, controls_y) &&
+                     offsetof(wui_tk_yasl_geometry_info, controls_width) == offsetof(struct yasl_surface_info, controls_width) &&
+                     offsetof(wui_tk_yasl_geometry_info, controls_height) == offsetof(struct yasl_surface_info, controls_height),
+                     "wui_tk_yasl_geometry_info must match yasl_surface_info");
+
+static struct wui_tk_yasl_native *native_find(
+    wui_tk_yasl_window *w,
+    const struct yasl_surface *s);
+static void stats_collect_presented(wui_tk_yasl_window *w);
+
+/* The data types that a window takes from external drops, best first. */
+static const char *const window_drop_types[] = {
+    "image/png", "image/jpeg", "image/webp", "image/gif", "image/*",
+    "text/uri-list", "text/plain;charset=utf-8", "UTF8_STRING", "text/plain",
+};
+
+/* Creates a window surface that takes `window_drop_types`. Returns NULL when
+ * the surface cannot be created. */
+static struct yasl_surface *window_surface_create(const struct yasl_surface_options *options)
+{
+    struct yasl_surface *s = yasl_surface_create(options);
+    if (!s) {
+        return NULL;
+    }
+    int status = yasl_surface_set_drop_types(
+        s,
+        window_drop_types,
+        sizeof(window_drop_types) / sizeof(window_drop_types[0]));
+    if (status < 0) {
+        fprintf(stderr, "window: cannot set drop types: %s\n", strerror(-status));
+    }
+    return s;
+}
+
+wui_tk_vec2i wui_tk_yasl_default_size(const wui_tk_yasl_config *config)
+{
+    const wui_tk_cell_metrics *m =
+        wui_tk_font_instance_metrics(wui_tk_font_instance_default());
+    wui_tk_vec2i cfg_size = config ? config->size : (wui_tk_vec2i){0};
+    return (wui_tk_vec2i){
+        .x = cfg_size.x ? cfg_size.x : WUI_TK_YASL_DEFAULT_COLS * m->cell_w,
+        .y = cfg_size.y ? cfg_size.y : WUI_TK_YASL_DEFAULT_ROWS * m->cell_h,
+    };
+}
+
+uint32_t wui_tk_yasl_window_scale_120(const wui_tk_yasl_window *w)
+{
+    if (!w) {
+        return WUI_TK_YASL_SCALE_UNIT;
+    }
+    if (w->scale_120) {
+        return w->scale_120;
+    }
+    if (!w->surface) {
+        return WUI_TK_YASL_SCALE_UNIT;
+    }
+    return wui_tk_yasl_scale_120_of(yasl_surface_get_info(w->surface).scale);
+}
+
+double wui_tk_yasl_window_scale(const wui_tk_yasl_window *w)
+{
+    return (double)wui_tk_yasl_window_scale_120(w) / (double)WUI_TK_YASL_SCALE_UNIT;
+}
+
+/* Marks one native surface as due in the next host pass. A redraw asked for
+ * during a draw stays for the next pass, so no intent is lost. */
+void wui_tk_yasl_window_native_request_draw(
+    wui_tk_yasl_window *w,
+    struct yasl_surface *s)
+{
+    struct wui_tk_yasl_native *n = native_find(w, s);
+    if (n) {
+        n->needs_draw = true;
+    }
+}
+
+void wui_tk_yasl_window_redraw(wui_tk_yasl_window *w)
+{
+    if (!w || !w->surface || w->closed) {
+        return;
+    }
+    if (w->unpaced) {
+        /* The configuration asked for tearing, so a frame does not wait for
+         * the display. */
+        for (int i = 0; i < w->native_count; i++) {
+            if (w->natives[i].surface) {
+                wui_tk_yasl_window_native_request_draw(w, w->natives[i].surface);
+            }
+        }
+        wui_tk_yasl_host_schedule(w->host);
+        return;
+    }
+    /* The request paces the draw: the display answers it, so the window cannot
+     * draw faster than the display. Requests coalesce, and a request made
+     * during a draw is kept. Input is read at once; only the draw waits. */
+    for (int i = 0; i < w->native_count; i++) {
+        if (w->natives[i].surface) {
+            yasl_surface_request_frame(w->natives[i].surface);
+        }
+    }
+}
+
+uint64_t wui_tk_yasl_window_frame_time_ms(wui_tk_yasl_window *w)
+{
+    /* A host pass gives one time to its service step and to its frames. */
+    if (w && w->host && w->host->frame_ms) {
+        return w->host->frame_ms;
+    }
+    return yasl_time_ns() / 1000000;
+}
+
+/* The app ID of this process. It names the window when no title is set. */
+static const char *window_app_id(void)
+{
+    const wui_tk_app_identity *identity = wui_tk_app_identity_current();
+    return identity ? identity->id : "";
+}
+
+void wui_tk_yasl_window_set_title(wui_tk_yasl_window *w, const char *title)
+{
+    char *copy = NULL;
+    if (title && !(copy = strdup(title))) {
+        return;
+    }
+    free(w->title);
+    w->title = copy;
+    if (w->surface) {
+        yasl_surface_set_title(w->surface, w->title ? w->title : window_app_id());
+    }
+}
+
+const char *wui_tk_yasl_window_title(const wui_tk_yasl_window *w)
+{
+    return w ? w->title : NULL;
+}
+
+void wui_tk_yasl_window_set_background(wui_tk_yasl_window *w, uint32_t bg)
+{
+    if (!w) {
+        return;
+    }
+    if (w->has_bg && w->bg == bg) {
+        return;
+    }
+    w->bg = bg;
+    w->has_bg = true;
+    if (w->surface) {
+        yasl_surface_set_background_color(w->surface, bg);
+    }
+}
+
+uint32_t wui_tk_yasl_window_background(const wui_tk_yasl_window *w)
+{
+    return w ? w->bg : 0;
+}
+
+static bool fifo_push(struct wui_tk_yasl_fifo *f, const wui_tk_input_event *ev)
+{
+    if (f->len == f->cap) {
+        size_t cap = f->cap ? f->cap * 2 : 256;
+        wui_tk_input_event *grown = malloc(cap * sizeof(*grown));
+        if (!grown) {
+            return false;
+        }
+        for (size_t i = 0; i < f->len; i++) {
+            grown[i] = f->ev[(f->head + i) % f->cap];
+        }
+        free(f->ev);
+        f->ev = grown;
+        f->head = 0;
+        f->cap = cap;
+    }
+    f->ev[(f->head + f->len++) % f->cap] = *ev;
+    return true;
+}
+
+static bool fifo_pop(struct wui_tk_yasl_fifo *f, wui_tk_input_event *out)
+{
+    if (!f->len) {
+        return false;
+    }
+    *out = f->ev[f->head];
+    f->head = (f->head + 1) % f->cap;
+    f->len--;
+    return true;
+}
+
+bool wui_tk_yasl_window_inject_input(
+    wui_tk_yasl_window *w,
+    const wui_tk_input_event *ev)
+{
+    if (fifo_push(&w->inject, ev)) {
+        wui_tk_yasl_host_schedule(w->host);
+        return true;
+    }
+    wui_tk_input_event owned = *ev;
+    wui_tk_input_event_release(&owned);
+    return false;
+}
+
+bool wui_tk_yasl_inject_pop(wui_tk_yasl_window *w, wui_tk_input_event *ev)
+{
+    return fifo_pop(&w->inject, ev);
+}
+
+static struct wui_tk_yasl_native *native_find(
+    wui_tk_yasl_window *w,
+    const struct yasl_surface *s)
+{
+    for (int i = 0; i < w->native_count; i++) {
+        if (w->natives[i].surface == s) {
+            return &w->natives[i];
+        }
+    }
+    return NULL;
+}
+
+bool wui_tk_yasl_window_native_add(wui_tk_yasl_window *w, struct yasl_surface *s)
+{
+    if (w->native_count == WUI_TK_YASL_NATIVE_MAX) {
+        return false;
+    }
+    w->natives[w->native_count++] = (struct wui_tk_yasl_native){ .surface = s };
+    return true;
+}
+
+void wui_tk_yasl_window_native_remove(
+    wui_tk_yasl_window *w,
+    struct yasl_surface *s)
+{
+    struct wui_tk_yasl_native *n = native_find(w, s);
+    if (!n) {
+        return;
+    }
+    wui_tk_yasl_gpu_clear_cursor(s);
+    if (s == w->surface) {
+        w->cursor_overlay_active = false;
+    }
+    wui_tk_framebuffer_history_release(&n->history);
+    if (n->gpu_layer) {
+        wui_tk_yasl_gpu_detach(n->gpu_layer, n->surface);
+        n->gpu_layer = NULL;
+    }
+    wui_tk_yasl_present_watch_unref(n->watch);
+    free(n->pixels);
+    *n = w->natives[--w->native_count];
+    w->natives[w->native_count] = (struct wui_tk_yasl_native){0};
+}
+
+static bool native_report(
+    struct wui_tk_yasl_native *n,
+    bool ok,
+    const char *what,
+    int err)
+{
+    if (n && !ok && !n->failing) {
+        fprintf(stderr, "window: %s: %s\n", what, err ? strerror(err) : "failed");
+    }
+    if (n) {
+        n->failing = !ok;
+    }
+    return ok;
+}
+
+void wui_tk_yasl_window_native_compose_ptr(
+    wui_tk_yasl_window *w,
+    struct wui_tk_yasl_native *n,
+    wui_tk_framebuffer target)
+{
+    n->generation++;
+    /* A failed present lost the frame, so the next frame paints all. */
+    target.fresh = target.fresh || n->repaint;
+    n->repaint = false;
+    target.history = &n->history;
+    /* The frame goes to a drawable, whether the surface holds it already or
+     * asks for it while the renderer encodes. */
+    n->frame_drawable = target.drawable != NULL || target.acquire != NULL;
+    n->frame_submitted = false;
+    wui_tk_yasl_frame frame = {
+        .surface = n->surface,
+        .generation = n->generation,
+        .target = target,
+    };
+    wui_tk_yasl_window_compose_frame(w, &frame);
+}
+
+void wui_tk_yasl_window_native_compose(
+    wui_tk_yasl_window *w,
+    int index,
+    wui_tk_framebuffer target)
+{
+    if (!w || index < 0 || index >= w->native_count) {
+        return;
+    }
+    wui_tk_yasl_window_native_compose_ptr(w, &w->natives[index], target);
+}
+
+/*
+ * The CPU pixels of a native frame. The buffer grows by half and never
+ * shrinks. A live resize changes the size at every frame, and each frame
+ * would otherwise free and allocate a whole canvas.
+ *
+ * The renderer asks for these pixels only when the CPU paints the frame.
+ * A frame that the GPU takes needs no canvas, so a window whose frames the
+ * GPU draws allocates no canvas.
+ */
+static uint32_t *native_pixels(struct wui_tk_yasl_native *n, wui_tk_vec2i size)
+{
+    if (size.x <= 0 || size.y <= 0) {
+        return NULL;
+    }
+    size_t need = (size_t)size.x * (size_t)size.y;
+    if (n->pixels && need <= n->pixels_cap) {
+        return n->pixels;
+    }
+    size_t cap = n->pixels_cap + n->pixels_cap / 2;
+    if (cap < need) {
+        cap = need;
+    }
+    /* The old pixels are stale, so do not copy them with realloc. A new
+     * buffer has no pixels. A reallocation only happens when the size grew,
+     * and the surface key then repaints every pixel. */
+    free(n->pixels);
+    n->pixels = malloc(cap * sizeof(*n->pixels));
+    n->pixels_cap = n->pixels ? cap : 0;
+    return n->pixels;
+}
+
+struct gpu_draw {
+    wui_tk_yasl_window *w;
+    struct wui_tk_yasl_native *n;
+};
+
+/* Asks for the next frame of one surface. The display paces the answer, even
+ * when the window draws unpaced, so a failing draw cannot spin. */
+static void window_retry(wui_tk_yasl_window *w, struct yasl_surface *s)
+{
+    if (w && !w->closed && s) {
+        yasl_surface_request_frame(s);
+    }
+}
+
+/* The CPU canvas of one GPU frame, when the renderer paints it there. The
+ * allocation happens on this call, so a frame that the GPU takes makes no
+ * allocation. */
+static uint32_t *gpu_cpu_pixels(void *ud, wui_tk_vec2i size)
+{
+    struct wui_tk_yasl_native *n = ud;
+    uint32_t *pixels = native_pixels(n, size);
+    (void)native_report(n, pixels != NULL, "gpu frame pixels", ENOMEM);
+    return pixels;
+}
+
+static void gpu_compose(const wui_tk_yasl_gpu_frame *f, void *ud)
+{
+    struct gpu_draw *d = ud;
+    /* The frame carries no canvas. The renderer asks for one only when the
+     * CPU paints the frame. */
+    wui_tk_yasl_window_native_compose_ptr(d->w, d->n, (wui_tk_framebuffer){
+        .size = f->size,
+        .drawable = f->drawable,
+        .acquire = f->acquire,
+        .acquire_ud = f->acquire_ud,
+        .transaction = f->transaction,
+        .acquire_pixels = gpu_cpu_pixels,
+        .acquire_pixels_ud = d->n,
+    });
+}
+
+void wui_tk_yasl_window_native_draw(
+    wui_tk_yasl_window *w,
+    struct yasl_surface *s)
+{
+    struct wui_tk_yasl_native *n = native_find(w, s);
+    if (!n || w->closed) {
+        return;
+    }
+    bool is_main = (s == w->surface);
+    if (is_main) {
+        wui_tk_yasl_frame_stats_tick(&w->stats);
+        wui_tk_yasl_render_begin(&w->stats);
+        if (!w->suspended) {
+            w->frame++;
+        }
+    }
+    n->frame_drawable = false;
+    n->frame_submitted = false;
+    bool attempted = true;
+    if (n->gpu_layer) {
+        if (!n->watch) {
+            n->watch = wui_tk_yasl_present_watch_new();
+        }
+        struct gpu_draw d = { .w = w, .n = n };
+        if (!wui_tk_yasl_gpu_draw(n->gpu_layer, s,
+                                  (wui_tk_yasl_gpu_watch){
+                                      .presents = n->watch,
+                                      .sample = is_main,
+                                  },
+                                  w->refreshing, gpu_compose, &d)) {
+            native_report(n, false, "gpu drawable", 0);
+            attempted = false;
+        }
+    } else {
+        struct yasl_cpu_frame cf = {0};
+        int acquired = yasl_cpu_acquire(s, &cf);
+        if (acquired == -EAGAIN) {
+            /* Waiting for initial configure or a released Wayland buffer. */
+            n->frame_drawable = true;
+            attempted = false;
+        } else if (acquired == -ENOTSUP) {
+            /* Fall back to YASL canvas when direct acquire is unavailable. */
+            wui_tk_vec2i size = {0};
+            uint32_t *pixels = yasl_cpu_pixels(s, &size.x, &size.y);
+            native_report(n, pixels != NULL, "yasl_cpu_pixels", errno);
+            /* The canvas of yasl keeps the pixels of the last frame. */
+            wui_tk_yasl_window_native_compose_ptr(w, n, (wui_tk_framebuffer){
+                .pixels = pixels,
+                .size = size,
+            });
+        } else if (acquired != 0) {
+            native_report(n, false, "yasl_cpu_acquire", -acquired);
+            attempted = false;
+        } else {
+            n->cpu_direct = true;
+            n->cpu_committed = false;
+            /* The buffer of the display holds no pixels of ours, so every
+             * frame that draws into it starts fresh. */
+            wui_tk_yasl_window_native_compose_ptr(w, n, (wui_tk_framebuffer){
+                .pixels = cf.pixels,
+                .size = wui_tk_vec2i_make(cf.pixel_width, cf.pixel_height),
+                .fresh = true,
+            });
+            if (native_find(w, s) == n) {
+                if (n->cpu_direct && !n->cpu_committed) {
+                    yasl_cpu_discard(s);
+                }
+                n->cpu_direct = false;
+                n->cpu_committed = false;
+            }
+        }
+    }
+    /* Three outcomes need the frame again: the GPU dropped it under load, no
+     * drawable was free, or the draw reported no submit. A submitted frame is
+     * not on screen yet, so the window never waits for it here. Ask for the
+     * next frame of this surface. The request coalesces and waits for the
+     * display, even when ordinary output of the window is unpaced, so a busy
+     * GPU cannot spin. A closed or suspended window asks for nothing. */
+    if (n->frame_drawable && !n->frame_submitted && !w->suspended) {
+        window_retry(w, s);
+    }
+    if (is_main) {
+        /* A pass that the layer could not start is neither submitted nor
+         * dropped: there was no frame. */
+        if (attempted) {
+            if (n->frame_submitted) {
+                w->stats.frames_submitted++;
+            } else {
+                w->stats.frames_dropped++;
+            }
+        }
+        stats_collect_presented(w);
+        wui_tk_yasl_render_end_and_count_frame(&w->stats);
+    }
+}
+
+static void host_on_event(void *userdata, const struct yasl_event *ev)
+{
+    wui_tk_yasl_host_dispatch_event(userdata, ev);
+}
+
+/*
+ * yasl calls this while the platform blocks the loop, as during a macOS live
+ * resize, and when the window changes scale. No host pass runs then. The draw
+ * runs a modal service step first, so the owner still applies its due
+ * changes. The step and the frame use one time. yasl refuses to create or
+ * destroy a surface here, so the modal step opens and closes no window. The
+ * frame presents inside the Core Animation transaction of the change, so the
+ * new size or scale and its frame show together.
+ */
+static void on_refresh(struct yasl_surface *s)
+{
+    wui_tk_yasl_window *w = yasl_surface_get_userdata(s);
+    if (!w || w->closed || w->suspended) {
+        return;
+    }
+    wui_tk_yasl_host *host = w->host;
+    uint64_t outer_ms = host ? host->frame_ms : 0;
+    uint64_t now_ms = yasl_time_ns() / 1000000;
+    if (host) {
+        host->frame_ms = now_ms;
+    }
+    wui_tk_yasl_host_run_service(host, now_ms, true);
+    if (!w->closed && s == w->surface && wui_tk_yasl_window_mounted(w)) {
+        /* The system can draw before the WINDOW event reports a new size or
+         * scale. Without a change, the call lays out nothing. */
+        struct yasl_surface_info info = yasl_surface_get_info(s);
+        wui_tk_yasl_apply_geometry(w, &info);
+    }
+    w->refreshing = true;
+    wui_tk_yasl_window_native_draw(w, s);
+    w->refreshing = false;
+    if (host) {
+        host->frame_ms = outer_ms;
+    }
+}
+
+wui_tk_yasl_window *wui_tk_yasl_window_create(
+    wui_tk_yasl_host *host,
+    const wui_tk_yasl_open_spec *spec)
+{
+    wui_tk_yasl_window *w = calloc(1, sizeof(*w));
+    if (!w) {
+        return NULL;
+    }
+    if (spec && spec->title && !(w->title = strdup(spec->title))) {
+        free(w);
+        return NULL;
+    }
+    if (spec) {
+        w->compose = spec->compose;
+        w->compose_ud = spec->compose_ud;
+    }
+    if (!wui_tk_yasl_host_add(host, w)) {
+        free(w->title);
+        free(w);
+        return NULL;
+    }
+    w->host = host;
+    /* The keymap of a window is complete at once, so a key that arrives
+     * before the first frame still runs an app command. Every window copies
+     * the keymap of its host, so the windows start with the same bindings. */
+    if (host) {
+        if (!host->keymap_loaded) {
+            wui_tk_input_config_load(&host->keymap);
+            host->keymap_loaded = true;
+        }
+        for (uint8_t scope = 0; scope < WUI_TK_COMMAND_SCOPE_COUNT; scope++) {
+            wui_tk_keymap_copy_scope(&w->keymap, &host->keymap, scope);
+        }
+    }
+    w->stats = (wui_tk_yasl_frame_stats){
+        .started_ns = yasl_time_ns(),
+        .frame_min_ms = 1e18,
+    };
+    return w;
+}
+
+void wui_tk_yasl_window_destroy(wui_tk_yasl_window *w)
+{
+    if (!w) {
+        return;
+    }
+    wui_tk_yasl_host *host = w->host;
+    if (wui_tk_yasl_window_mounted(w)) {
+        wui_tk_yasl_ui_destroy(w);
+    }
+    wui_tk_yasl_host_remove(host, w);
+    while (w->native_count) {
+        wui_tk_yasl_window_native_remove(w, w->natives[w->native_count - 1].surface);
+    }
+    if (w->surface) {
+        yasl_surface_destroy(w->surface);
+    }
+    wui_tk_input_event ev;
+    while (fifo_pop(&w->inject, &ev)) {
+        wui_tk_input_event_release(&ev);
+    }
+    wui_tk_input_queue_reset(&w->input);
+    wui_tk_keymap_free(&w->keymap);
+    free(w->inject.ev);
+    free(w->ime_preedit);
+    free(w->titlebar_areas);
+    free(w->title);
+    free(w);
+}
+
+void wui_tk_yasl_window_close(wui_tk_yasl_window *w)
+{
+    if (!w || w->closed) {
+        return;
+    }
+    wui_tk_yasl_host *host = w->host;
+    w->closed = true;
+    wui_tk_yasl_host_remove(host, w);
+    if (host) {
+        w->next_closing = host->closing;
+        host->closing = w;
+        wui_tk_yasl_host_schedule(host);
+        wui_tk_yasl_host_report_empty(host, w);
+    }
+    if (wui_tk_yasl_window_mounted(w)) {
+        wui_tk_yasl_ui_closing(w);
+    }
+    wui_tk_yasl_window_native_remove(w, w->surface);
+    yasl_surface_destroy(w->surface);
+    w->surface = NULL;
+    if (!host) {
+        wui_tk_yasl_window_destroy(w);
+    }
+}
+
+wui_tk_yasl_window *wui_tk_yasl_window_open(
+    wui_tk_yasl_host *host,
+    const wui_tk_yasl_open_spec *spec)
+{
+    static const wui_tk_yasl_config default_cfg = {0};
+    const wui_tk_yasl_config *config = (host && host->config) ? host->config : &default_cfg;
+    wui_tk_yasl_window *w = wui_tk_yasl_window_create(host, spec);
+    if (!w) {
+        return NULL;
+    }
+
+    wui_tk_vec2i size = wui_tk_yasl_default_size(config);
+    if (spec && spec->size.x > 0) {
+        size.x = spec->size.x;
+    }
+    if (spec && spec->size.y > 0) {
+        size.y = spec->size.y;
+    }
+
+    int init = yasl_init(&(struct yasl_options){
+        .app_id = window_app_id(),
+        .loop = host ? host->loop : NULL,
+        .on_event = host_on_event,
+        .userdata = host,
+    });
+    if (init != 0 && init != -EALREADY) {
+        goto fail;
+    }
+
+    bool wants_gpu = spec && (spec->graphics_device != NULL || spec->acquire_device != NULL);
+#if !defined(__APPLE__)
+    if (wants_gpu && !yasl_has_feature(YASL_FEATURE_VULKAN)) {
+        wants_gpu = false;
+    }
+#endif
+    void *device = spec ? spec->graphics_device : NULL;
+    if (wants_gpu && !device && spec && spec->acquire_device) {
+        device = spec->acquire_device(spec->device_ud);
+    }
+    if (!wants_gpu) {
+        device = NULL;
+    }
+
+    struct yasl_surface_options options = {
+        .title = w->title ? w->title : window_app_id(),
+        .width = size.x,
+        .height = size.y,
+        .type = device ? YASL_SURFACE_NATIVE : YASL_SURFACE_CPU,
+        .userdata = w,
+        .refresh = on_refresh,
+        /* Vsync is on unless the configuration asks for tearing. The platform
+         * permits unpaced presentation only when this is set. */
+        .tearing = config->tearing,
+        .titlebar_overlay = spec ? spec->titlebar_overlay : false,
+    };
+    w->surface = window_surface_create(&options);
+    w->unpaced = config->tearing;
+    void *layer = NULL;
+    if (w->surface && options.type == YASL_SURFACE_NATIVE &&
+        !(layer = wui_tk_yasl_gpu_attach(w->surface, device))) {
+        fprintf(stderr, "window: no GPU surface, drawing on the CPU: %s\n",
+                strerror(errno));
+        yasl_surface_destroy(w->surface);
+        options.type = YASL_SURFACE_CPU;
+        w->surface = window_surface_create(&options);
+    }
+    if (!w->surface || !wui_tk_yasl_window_native_add(w, w->surface)) {
+        goto fail;
+    }
+    w->natives[w->native_count - 1].gpu_layer = layer;
+    if (w->has_bg) {
+        yasl_surface_set_background_color(w->surface, w->bg);
+    }
+
+    if (config->fullscreen && (!spec || !spec->windowed)) {
+        yasl_surface_request(w->surface, YASL_REQUEST_FULLSCREEN);
+    }
+
+    struct yasl_surface_info info = yasl_surface_get_info(w->surface);
+    w->scale_120 = wui_tk_yasl_scale_120_of(info.scale);
+    w->titlebar = wui_tk_yasl_titlebar_of(&info);
+
+    w->suspended = (info.state & YASL_STATE_SUSPENDED) != 0;
+    w->focused = (info.state & YASL_STATE_ACTIVATED) != 0;
+    if (w->focused) {
+        wui_tk_latency_probe_set_focus(true);
+    }
+    wui_tk_latency_probe_fullscreen((info.state & YASL_STATE_FULLSCREEN) != 0);
+
+    wui_tk_yasl_window_redraw(w);
+    return w;
+
+fail:
+    wui_tk_yasl_window_destroy(w);
+    return NULL;
+}
+
+wui_tk_yasl_titlebar wui_tk_yasl_titlebar_of(const struct yasl_surface_info *info)
+{
+    double scale = info->scale > 0 ? info->scale : 1.0;
+    int x0 = (int)lround(info->controls_x * scale);
+    int y0 = (int)lround(info->controls_y * scale);
+    int x1 = (int)lround((info->controls_x + info->controls_width) * scale);
+    int y1 = (int)lround((info->controls_y + info->controls_height) * scale);
+    return (wui_tk_yasl_titlebar){
+        .height = (int)lround(info->titlebar_height * scale),
+        .controls = { .x = x0, .y = y0, .width = x1 - x0, .height = y1 - y0 },
+    };
+}
+
+static bool titlebar_equal(wui_tk_yasl_titlebar a, wui_tk_yasl_titlebar b)
+{
+    return a.height == b.height && wui_tk_rect2i_eq(a.controls, b.controls);
+}
+
+wui_tk_yasl_titlebar wui_tk_yasl_window_titlebar(const wui_tk_yasl_window *w)
+{
+    return w ? w->titlebar : (wui_tk_yasl_titlebar){0};
+}
+
+/* Stores `titlebar` as the system title bar of `w`. Returns true when it
+ * changed. */
+static bool store_titlebar(wui_tk_yasl_window *w, wui_tk_yasl_titlebar titlebar)
+{
+    if (titlebar_equal(w->titlebar, titlebar)) {
+        return false;
+    }
+    w->titlebar = titlebar;
+    return true;
+}
+
+void wui_tk_yasl_apply_geometry(
+    wui_tk_yasl_window *w,
+    const struct yasl_surface_info *info)
+{
+    wui_tk_yasl_geometry g = {
+        .size = { .x = info->pixel_width, .y = info->pixel_height },
+        .scale_120 = wui_tk_yasl_scale_120_of(info->scale),
+    };
+    w->scale_120 = g.scale_120;
+    /* A new scale also changes the title bar in device pixels. Store it
+     * without a layout of its own: wui_tk_yasl_ui_configure lays out once for
+     * all three, after it builds the fonts for the new scale. */
+    bool retitled = store_titlebar(w, wui_tk_yasl_titlebar_of(info));
+    if (wui_tk_yasl_window_mounted(w)) {
+        wui_tk_yasl_ui_configure(w, g, retitled);
+    } else {
+        wui_tk_yasl_window_repaint_all(w);
+        wui_tk_yasl_window_redraw(w);
+    }
+}
+
+void wui_tk_yasl_window_test_apply_geometry(
+    wui_tk_yasl_window *w,
+    const wui_tk_yasl_geometry_info *info)
+{
+    if (!w || !info) {
+        return;
+    }
+    struct yasl_surface_info yasl_info = {
+        .width = info->width,
+        .height = info->height,
+        .pixel_width = info->pixel_width,
+        .pixel_height = info->pixel_height,
+        .scale = info->scale,
+        .state = info->state,
+        .titlebar_height = info->titlebar_height,
+        .controls_x = info->controls_x,
+        .controls_y = info->controls_y,
+        .controls_width = info->controls_width,
+        .controls_height = info->controls_height,
+    };
+    wui_tk_yasl_apply_geometry(w, &yasl_info);
+}
+
+void wui_tk_yasl_window_test_set_titlebar(
+    wui_tk_yasl_window *w,
+    wui_tk_yasl_titlebar titlebar)
+{
+    if (store_titlebar(w, titlebar) && wui_tk_yasl_window_mounted(w)) {
+        wui_tk_yasl_ui_configure(
+            w,
+            (wui_tk_yasl_geometry){
+                .size = wui_tk_surface_viewport(&w->ui.screen),
+                .scale_120 = w->scale_120,
+            },
+            true);
+    }
+}
+
+void wui_tk_yasl_window_set_titlebar_style(
+    wui_tk_yasl_window *w,
+    wui_tk_yasl_titlebar_style style)
+{
+    if (!w || w->titlebar_style == style) {
+        return;
+    }
+    w->titlebar_style = style;
+    if (w->surface) {
+        yasl_surface_set_titlebar_style(w->surface, (enum yasl_titlebar_style)style);
+    }
+}
+
+wui_tk_yasl_titlebar_style wui_tk_yasl_window_titlebar_style(
+    const wui_tk_yasl_window *w)
+{
+    return w ? w->titlebar_style : WUI_TK_YASL_TITLEBAR_SYSTEM;
+}
+
+bool wui_tk_yasl_window_set_titlebar_areas(
+    wui_tk_yasl_window *w,
+    const wui_tk_rect2i *areas,
+    int count)
+{
+    if (!w || count < 0 || (count && !areas)) {
+        return false;
+    }
+    bool same = count == w->titlebar_area_count;
+    for (int i = 0; same && i < count; i++) {
+        same = wui_tk_rect2i_eq(areas[i], w->titlebar_areas[i]);
+    }
+    if (same) {
+        return true;
+    }
+    wui_tk_rect2i *copy = NULL;
+    if (count) {
+        copy = malloc((size_t)count * sizeof(*copy));
+        if (!copy) {
+            return false;
+        }
+        memcpy(copy, areas, (size_t)count * sizeof(*copy));
+    }
+    free(w->titlebar_areas);
+    w->titlebar_areas = copy;
+    w->titlebar_area_count = count;
+    if (!w->surface) {
+        return false;
+    }
+    double scale = wui_tk_yasl_window_scale(w);
+    struct yasl_rect *logical = count ? malloc((size_t)count * sizeof(*logical)) : NULL;
+    if (count && !logical) {
+        return false;
+    }
+    for (int i = 0; i < count; i++) {
+        logical[i] = (struct yasl_rect){
+            .x = areas[i].x / scale,
+            .y = areas[i].y / scale,
+            .width = areas[i].width / scale,
+            .height = areas[i].height / scale,
+        };
+    }
+    bool set = yasl_surface_set_titlebar_areas(w->surface, logical, (size_t)count) == 0;
+    free(logical);
+    return set;
+}
+
+const wui_tk_rect2i *wui_tk_yasl_window_titlebar_areas(
+    const wui_tk_yasl_window *w,
+    int *count)
+{
+    if (count) {
+        *count = w ? w->titlebar_area_count : 0;
+    }
+    return w ? w->titlebar_areas : NULL;
+}
+
+bool wui_tk_yasl_window_has_gpu(const wui_tk_yasl_window *w)
+{
+    for (int i = 0; w && i < w->native_count; i++) {
+        if (w->natives[i].gpu_layer) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void wui_tk_yasl_window_compose_frame(
+    wui_tk_yasl_window *w,
+    wui_tk_yasl_frame *frame)
+{
+    if (w && !w->closed && w->compose) {
+        w->compose(w, frame, w->compose_ud);
+    } else if (w && frame) {
+        wui_tk_damage damage = {0};
+        wui_tk_damage_add_all(&damage);
+        (void)wui_tk_yasl_window_present(w, frame, &damage, false);
+    }
+}
+
+static struct yasl_damage yasl_damage_of(wui_tk_rect2i r)
+{
+    return (struct yasl_damage){
+        .x = r.x,
+        .y = r.y,
+        .width = r.width,
+        .height = r.height,
+    };
+}
+
+bool wui_tk_yasl_window_present(
+    wui_tk_yasl_window *w,
+    wui_tk_yasl_frame *frame,
+    const wui_tk_damage *damage,
+    bool presented)
+{
+    if (!w || w->closed || !frame || !frame->surface) {
+        return false;
+    }
+    struct wui_tk_yasl_native *n = native_find(w, frame->surface);
+    if (frame->target.drawable || frame->target.acquire) {
+        /* A drop is not an error: the GPU reports that it drew and presented
+         * nothing. A true result means that the GPU submitted the frame, not
+         * that the frame reached the screen. The display reports that later,
+         * through the presentation handler. The window asks for the next frame
+         * when the result is false. A failed present loses the pixels of the
+         * canvas, so the next frame paints every pixel again. */
+        if (n) {
+            n->frame_submitted = presented;
+            n->repaint = !presented;
+        }
+        return presented;
+    }
+    int status;
+    const struct yasl_damage *yd_ptr = NULL;
+    int yd_count = 0;
+    struct yasl_damage yd[WUI_TK_DAMAGE_MAX_RECTS];
+    if (damage && !wui_tk_damage_is_all(damage) && damage->count > 0) {
+        for (int i = 0; i < damage->count; i++) {
+            yd[i] = yasl_damage_of(damage->rects[i]);
+        }
+        yd_ptr = yd;
+        yd_count = damage->count;
+    }
+    if (n && n->cpu_direct) {
+        status = yasl_cpu_commit(frame->surface, yd_ptr, yd_count);
+        n->cpu_committed = true;
+        n->cpu_direct = false;
+        n->frame_submitted = (status == 0);
+        return native_report(n, status == 0, "yasl_cpu_commit", -status);
+    }
+    status = yd_ptr
+        ? yasl_cpu_present_damage(frame->surface, yd_ptr, yd_count)
+        : yasl_cpu_present(frame->surface);
+    if (n) {
+        n->frame_submitted = (status == 0);
+        /* The display did not take the canvas. Its damage is gone, so the
+         * next frame must present every pixel again. */
+        n->repaint = (status != 0);
+    }
+    return native_report(n, status == 0, "yasl_cpu_present", -status);
+}
+
+wui_tk_yasl_host *wui_tk_yasl_window_host(const wui_tk_yasl_window *w)
+{
+    return w ? w->host : NULL;
+}
+
+uint32_t wui_tk_yasl_window_double_click_ms(const wui_tk_yasl_window *w)
+{
+    return (w && w->double_click_ms)
+        ? w->double_click_ms
+        : (uint32_t)yasl_get_double_click_ms();
+}
+
+struct yasl_surface *wui_tk_yasl_window_surface(const wui_tk_yasl_window *w)
+{
+    return w ? w->surface : NULL;
+}
+
+/*
+ * Moves the reports that the display sent since the last read into the counts
+ * of the window. A report arrives on a thread of the display at any time, so a
+ * read of the stats includes a report that arrived since the last draw.
+ */
+static void stats_collect_presented(wui_tk_yasl_window *w)
+{
+    struct wui_tk_yasl_native *n = w->surface ? native_find(w, w->surface) : NULL;
+    if (n && n->watch) {
+        w->stats.frames_presented += wui_tk_yasl_present_watch_take_presented(n->watch);
+    }
+}
+
+wui_tk_yasl_frame_stats *wui_tk_yasl_window_stats(wui_tk_yasl_window *w)
+{
+    if (!w) {
+        return NULL;
+    }
+    stats_collect_presented(w);
+    return &w->stats;
+}
+
+bool wui_tk_yasl_window_closed(const wui_tk_yasl_window *w)
+{
+    return !w || w->closed;
+}
+
+wui_tk_vec2i wui_tk_yasl_window_size(const wui_tk_yasl_window *w)
+{
+    if (!w || !w->surface) {
+        return (wui_tk_vec2i){0};
+    }
+    struct yasl_surface_info info = yasl_surface_get_info(w->surface);
+    return (wui_tk_vec2i){ .x = info.pixel_width, .y = info.pixel_height };
+}
+
+bool wui_tk_yasl_window_suspended(const wui_tk_yasl_window *w)
+{
+    return w->suspended;
+}
+
+uint32_t wui_tk_yasl_window_frame_count(const wui_tk_yasl_window *w)
+{
+    return w->frame;
+}
+
+wui_tk_yasl_pointer wui_tk_yasl_window_pointer(const wui_tk_yasl_window *w)
+{
+    return w->pointer;
+}
+
+void wui_tk_yasl_window_repaint_all(wui_tk_yasl_window *w)
+{
+    if (w) {
+        w->repaint = true;
+    }
+}
+
+bool wui_tk_yasl_window_take_repaint(wui_tk_yasl_window *w)
+{
+    bool repaint = w && w->repaint;
+    if (w) {
+        w->repaint = false;
+    }
+    return repaint;
+}
+
+const wui_tk_input_keyboard_state *wui_tk_yasl_window_keyboard(
+    const wui_tk_yasl_window *w)
+{
+    return &w->keyboard;
+}
+
+const wui_tk_keymap *wui_tk_yasl_window_keymap(const wui_tk_yasl_window *w)
+{
+    return w ? &w->keymap : NULL;
+}
+
+wui_tk_keymap *wui_tk_yasl_window_keymap_mut(wui_tk_yasl_window *w)
+{
+    return w ? &w->keymap : NULL;
+}
+
+wui_tk_input_queue *wui_tk_yasl_window_input_queue(wui_tk_yasl_window *w)
+{
+    return w ? &w->input : NULL;
+}
+
+int wui_tk_yasl_window_native_count(const wui_tk_yasl_window *w)
+{
+    return w ? w->native_count : 0;
+}
+
+struct yasl_surface *wui_tk_yasl_window_native_surface_at(
+    const wui_tk_yasl_window *w,
+    int index)
+{
+    if (!w || index < 0 || index >= w->native_count) {
+        return NULL;
+    }
+    return w->natives[index].surface;
+}
+
+bool wui_tk_yasl_window_native_submitted(
+    const wui_tk_yasl_window *w,
+    int index)
+{
+    if (!w || index < 0 || index >= w->native_count) {
+        return false;
+    }
+    return w->natives[index].frame_submitted;
+}
+
+bool wui_tk_yasl_window_native_repaint(
+    const wui_tk_yasl_window *w,
+    int index)
+{
+    if (!w || index < 0 || index >= w->native_count) {
+        return false;
+    }
+    return w->natives[index].repaint;
+}
+
+void wui_tk_yasl_window_native_set_repaint(
+    wui_tk_yasl_window *w,
+    int index,
+    bool repaint)
+{
+    if (!w || index < 0 || index >= w->native_count) {
+        return;
+    }
+    w->natives[index].repaint = repaint;
+}
+
+wui_tk_yasl_present_watch *wui_tk_yasl_window_native_watch(
+    const wui_tk_yasl_window *w,
+    int index)
+{
+    if (!w || index < 0 || index >= w->native_count) {
+        return NULL;
+    }
+    return w->natives[index].watch;
+}
+
+void wui_tk_yasl_window_native_history_release(
+    wui_tk_yasl_window *w,
+    int index)
+{
+    if (!w || index < 0 || index >= w->native_count) {
+        return;
+    }
+    wui_tk_framebuffer_history_release(&w->natives[index].history);
+}
+
+void wui_tk_yasl_window_test_set_surface(
+    wui_tk_yasl_window *w,
+    struct yasl_surface *s)
+{
+    if (!w) {
+        return;
+    }
+    w->surface = s;
+    if (s && !native_find(w, s)) {
+        (void)wui_tk_yasl_window_native_add(w, s);
+    }
+}
+
+void wui_tk_yasl_host_reload_input(wui_tk_yasl_host *host)
+{
+    if (!host) {
+        return;
+    }
+    wui_tk_input_config_load(&host->keymap);
+    host->keymap_loaded = true;
+    /* The shortcut state of each window stays. A key that is down keeps the
+     * route of its press, so its repeats and its release do not reach the
+     * content. */
+    for (int i = 0; i < host->count; i++) {
+        wui_tk_keymap_copy_scope(&host->windows[i]->keymap, &host->keymap,
+                                 WUI_TK_COMMAND_SCOPE_APP);
+    }
+}
+
+bool wui_tk_yasl_host_bind_scope(
+    wui_tk_yasl_host *host,
+    const wui_tk_command_registry *reg,
+    uint8_t scope,
+    const char *spec)
+{
+    /* The app scope belongs to input.conf, and a reload replaces it. */
+    if (!host || scope == WUI_TK_COMMAND_SCOPE_APP ||
+        !wui_tk_keymap_apply_spec_registry(&host->keymap, reg, scope, spec)) {
+        return false;
+    }
+    bool copied = true;
+    for (int i = 0; i < host->count; i++) {
+        copied &= wui_tk_keymap_copy_scope(&host->windows[i]->keymap,
+                                           &host->keymap, scope);
+    }
+    return copied;
+}
+
+void wui_tk_yasl_host_release_scope(wui_tk_yasl_host *host, uint8_t scope)
+{
+    if (scope == WUI_TK_COMMAND_SCOPE_APP || scope >= WUI_TK_COMMAND_SCOPE_COUNT) {
+        return;
+    }
+    if (host) {
+        wui_tk_keymap_clear_scope(&host->keymap, scope);
+        for (int i = 0; i < host->count; i++) {
+            wui_tk_keymap_clear_scope(&host->windows[i]->keymap, scope);
+        }
+    }
+    wui_tk_command_scope_release(scope);
+}
+
+void wui_tk_yasl_window_copy(
+    wui_tk_yasl_window *w,
+    wui_tk_yasl_selection sel,
+    const char *text)
+{
+    (void)w;
+    yasl_clipboard_set((enum yasl_selection)sel, text);
+}
+
+void wui_tk_yasl_window_paste(wui_tk_yasl_window *w, wui_tk_yasl_selection sel)
+{
+    if (w && w->surface) {
+        yasl_clipboard_request(w->surface, (enum yasl_selection)sel);
+    }
+}
+
+int wui_tk_yasl_window_modifiers(const wui_tk_yasl_window *w)
+{
+    return w ? w->modifiers : 0;
+}
+
+wui_tk_yasl_logical_point wui_tk_yasl_window_logical(
+    const wui_tk_yasl_window *w,
+    wui_tk_vec2i device)
+{
+    double scale = wui_tk_yasl_window_scale(w);
+    return (wui_tk_yasl_logical_point){
+        .x = device.x / scale,
+        .y = device.y / scale,
+    };
+}
+
+bool wui_tk_yasl_window_place_under_pointer(
+    wui_tk_yasl_window *w,
+    wui_tk_yasl_logical_point at)
+{
+    return w && w->surface &&
+           yasl_surface_place_under_pointer(w->surface, at.x, at.y) == 0;
+}
+
+bool wui_tk_yasl_window_drag_carry(
+    wui_tk_yasl_window *w,
+    wui_tk_yasl_logical_point at)
+{
+    return w && w->surface && yasl_drag_carry(w->surface, at.x, at.y) == 0;
+}
+
+void wui_tk_yasl_window_set_drag_target(
+    wui_tk_yasl_window *w,
+    const wui_tk_yasl_drag_target *t,
+    void *ud)
+{
+    w->drag_target = t;
+    w->drag_ud = ud;
+}
+
+const char *wui_tk_yasl_window_ime_preedit(const wui_tk_yasl_window *w)
+{
+    return w ? w->ime_preedit : NULL;
+}
+
+int wui_tk_yasl_window_ime_preedit_begin(const wui_tk_yasl_window *w)
+{
+    return w ? w->ime_begin : 0;
+}
+
+int wui_tk_yasl_window_ime_preedit_end(const wui_tk_yasl_window *w)
+{
+    return w ? w->ime_end : 0;
+}
+
+bool wui_tk_yasl_window_cursor_overlay_supported(const wui_tk_yasl_window *w)
+{
+    return w && w->surface && wui_tk_yasl_gpu_cursor_supported(w->surface);
+}
+
+bool wui_tk_yasl_window_set_cursor_overlay(
+    wui_tk_yasl_window *w,
+    const wui_tk_yasl_cursor_overlay *ov)
+{
+    if (!w || !w->surface || !ov) {
+        return false;
+    }
+    bool ok = wui_tk_yasl_gpu_set_cursor(
+        w->surface, ov->active, ov->visible, ov->rect,
+        ov->color, ov->pixels, ov->key);
+    w->cursor_overlay_active = ov->active && ok;
+    return w->cursor_overlay_active;
+}
+
+bool wui_tk_yasl_window_cursor_overlay_visible(
+    wui_tk_yasl_window *w,
+    bool visible)
+{
+    if (!w || !w->surface || !w->cursor_overlay_active) {
+        return false;
+    }
+    return wui_tk_yasl_gpu_set_cursor_visible(w->surface, visible);
+}
+
+bool wui_tk_yasl_window_cursor_overlay_active(const wui_tk_yasl_window *w)
+{
+    return w && w->cursor_overlay_active;
+}
+
+bool wui_tk_yasl_window_has_popup(const wui_tk_yasl_window *w)
+{
+    return w && w->ui.menu_popups > 0;
+}

@@ -1,14 +1,18 @@
 scene_sources = files(
     'anim.c',
+    'damage_tracker.c',
     'palette.c',
     'scene.c',
     'shadow.c',
 )
 
+scene_c_args = cc.get_supported_arguments('-ffp-contract=off')
+
 wui_tk_scene_lib = static_library(
     'wui_tk_scene',
     scene_sources,
     include_directories: src_inc,
+    c_args: scene_c_args,
     dependencies: [wui_tk_base_dep, m_dep],
     override_options: ['werror=true'],
     pic: true,

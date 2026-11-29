@@ -1,0 +1,239 @@
+/* Retained icon widget implementation. */
+
+#include "ui_internal.h"
+
+#include "wui_tk/accessibility.h"
+#include "wui_tk/unicode.h"
+#include "wui_tk/widgets.h"
+
+#include <limits.h>
+#include <stdlib.h>
+#include <string.h>
+
+static wui_tk_icon *icon_of(wui_tk_widget *widget) {
+    return WUI_TK_CONTAINER_OF(widget, wui_tk_icon, widget);
+}
+
+static wui_tk_vec2i icon_measure(
+    const wui_tk_widget *widget,
+    wui_tk_constraints constraints) {
+    const wui_tk_icon *icon = widget
+        ? WUI_TK_CONTAINER_OF(widget, const wui_tk_icon, widget) : NULL;
+    if (!icon) {
+        return wui_tk_vec2i_make(0, 0);
+    }
+    wui_tk_insets2i pad = wui_tk_css_ctx_insets(&widget->style_scale, widget->style.padding, 0);
+    wui_tk_vec2i extent = wui_tk_insets2i_extent(pad);
+    int32_t border = wui_tk_widget_border_width(widget);
+    int64_t width = 0;
+    int64_t height = 0;
+    if (icon->state.image.pixels && icon->state.image.size.x > 0 && icon->state.image.size.y > 0) {
+        width = icon->state.image.size.x;
+        height = icon->state.image.size.y;
+    } else {
+        wui_tk_grid_text_style style = wui_tk_widget_text_style(&widget->style_scale);
+        const char *label = wui_tk_icon_label(icon);
+        width = (int64_t)wui_tk_utf8_run_cells(wui_tk_cstr(label)) * style.advance;
+        height = style.cell_h;
+    }
+    wui_tk_vec2i natural = wui_tk_vec2i_make(
+        wui_tk_sat_i32(width + extent.x + 2 * (int64_t)border),
+        wui_tk_sat_i32(height + extent.y + 2 * (int64_t)border));
+    return wui_tk_constraints_clamp(constraints, natural);
+}
+
+static void icon_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint) {
+    const wui_tk_icon *icon = widget
+        ? WUI_TK_CONTAINER_OF(widget, const wui_tk_icon, widget) : NULL;
+    if (!icon || !paint) {
+        return;
+    }
+    wui_tk_rect2i bounds = wui_tk_paint_bounds(paint);
+    wui_tk_paint_box_style box = wui_tk_paint_box_style_of(&widget->style, &widget->style_scale);
+    wui_tk_rect2i content = bounds;
+    wui_tk_rect2i fill = {0};
+    if (wui_tk_paint_box(paint, bounds, &box, &fill)) {
+        content = fill;
+    }
+    wui_tk_insets2i pad = wui_tk_css_ctx_insets(&widget->style_scale, widget->style.padding, 0);
+    content = wui_tk_rect2i_apply_insets(content, pad);
+    if (wui_tk_rect2i_is_empty(content)) {
+        return;
+    }
+    if (icon->state.image.pixels && icon->state.image.size.x > 0 && icon->state.image.size.y > 0) {
+        if (!wui_tk_paint_push_clip(paint, content)) {
+            return;
+        }
+        wui_tk_paint_image(paint, wui_tk_rect2i_pos(content), &icon->state.image);
+        wui_tk_paint_pop_clip(paint);
+        return;
+    }
+    const char *label = wui_tk_icon_label(icon);
+    if (!label[0]) {
+        return;
+    }
+    wui_tk_grid_text_style style = wui_tk_widget_text_style(&widget->style_scale);
+    wui_tk_color base_fg = (widget->style.has_flags & WUI_TK_CSS_HAS_TEXT_COLOR) != 0u
+        ? widget->style.text_color : wui_tk_rgba(255u, 255u, 255u, 255u);
+    wui_tk_color fg = wui_tk_color_opacity(base_fg, wui_tk_css_effective_opacity(&widget->style));
+    int32_t cap = style.advance > 0 ? (content.width / style.advance) : 0;
+    size_t len = wui_tk_utf8_fit_cells(wui_tk_cstr(label), cap);
+    if (len == 0u) {
+        return;
+    }
+    wui_tk_vec2i extent = wui_tk_vec2i_make(
+        (int32_t)((int64_t)wui_tk_utf8_run_cells(wui_tk_str_from(label, len)) * style.advance),
+        style.cell_h);
+    wui_tk_rect2i trect = wui_tk_rect2i_make(
+        wui_tk_sat_i32((int64_t)content.x + wui_tk_half_up((int64_t)content.width - extent.x)),
+        wui_tk_sat_i32((int64_t)content.y + wui_tk_half_up((int64_t)content.height - extent.y)),
+        extent.x,
+        extent.y);
+    wui_tk_paint_text(paint, trect, style, fg, wui_tk_str_from(label, len));
+}
+
+static bool icon_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
+    wui_tk_icon *icon = widget
+        ? WUI_TK_CONTAINER_OF(widget, wui_tk_icon, widget) : NULL;
+    if (!icon || !event || !icon->state.action_id) {
+        return false;
+    }
+    if (event->kind == WUI_TK_EVENT_CAPTURE_LOST) {
+        icon->state.pressed = false;
+        return true;
+    }
+    if (event->kind == WUI_TK_EVENT_FOCUS_OUT) {
+        icon->state.pressed = false;
+        return false;
+    }
+    if (event->kind != WUI_TK_EVENT_POINTER) {
+        return false;
+    }
+    const wui_tk_pointer_event *pointer = &event->data.pointer;
+    bool inside = wui_tk_rect2i_contains(widget->bounds, pointer->pos);
+    switch (pointer->kind) {
+    case WUI_TK_POINTER_PRESS:
+        if (!inside || pointer->button != 0u) {
+            return false;
+        }
+        icon->state.pressed = true;
+        wui_tk_widget_capture_pointer(widget);
+        return true;
+    case WUI_TK_POINTER_RELEASE: {
+        if (pointer->button != 0u) {
+            return false;
+        }
+        wui_tk_widget_release_pointer(widget);
+        bool activate = inside && icon->state.pressed;
+        icon->state.pressed = false;
+        if (!activate) {
+            return false;
+        }
+        wui_tk_action act = {0};
+        act.kind = WUI_TK_ACTION_ACTIVATE;
+        act.id = icon->state.action_id;
+        act.index = -1;
+        wui_tk_widget_notify(widget, act);
+        return true;
+    }
+    default:
+        return false;
+    }
+}
+
+static bool icon_accessibility(
+    const wui_tk_widget *widget,
+    wui_tk_accessibility_node_spec *out) {
+    const wui_tk_icon *icon = WUI_TK_CONTAINER_OF(widget, const wui_tk_icon, widget);
+    out->role = WUI_TK_ACCESSIBILITY_ROLE_IMAGE;
+    const char *label = wui_tk_icon_label(icon);
+    out->name = label[0] ? label : NULL;
+    out->states |= WUI_TK_ACCESSIBILITY_STATE_READ_ONLY;
+    if (icon->state.action_id != 0) {
+        out->actions |= WUI_TK_ACCESSIBILITY_ACTION_INVOKE;
+    }
+    return true;
+}
+
+static void icon_destroy(wui_tk_widget *widget) {
+    wui_tk_icon *icon = icon_of(widget);
+    free(icon->state.label);
+    icon->state.label = NULL;
+}
+
+static const wui_tk_widget_ops ICON_OPS = {
+    .name = "icon",
+    .measure = icon_measure,
+    .event = icon_event,
+    .paint = icon_paint,
+    .destroy = icon_destroy,
+    .accessibility = icon_accessibility
+};
+
+void wui_tk_icon_init(wui_tk_icon *icon) {
+    if (!icon) {
+        return;
+    }
+    *icon = (wui_tk_icon){0};
+    wui_tk_widget_init(&icon->widget, &ICON_OPS, NULL);
+    wui_tk_widget_set_style_identity(&icon->widget, "icon", NULL, "icon");
+    wui_tk_widget_set_keeps_press_focus(&icon->widget, true);
+}
+
+void wui_tk_icon_set_image(wui_tk_icon *icon, const wui_tk_image_ref *image) {
+    if (!icon) {
+        return;
+    }
+    wui_tk_icon_widget(icon);
+    wui_tk_image_ref next = image ? *image : (wui_tk_image_ref){0};
+    if (memcmp(&next, &icon->state.image, sizeof(next)) == 0) {
+        return;
+    }
+    icon->state.image = next;
+    wui_tk_widget_invalidate(&icon->widget);
+}
+
+bool wui_tk_icon_has_image(const wui_tk_icon *icon) {
+    return icon && icon->state.image.pixels &&
+           icon->state.image.size.x > 0 && icon->state.image.size.y > 0;
+}
+
+bool wui_tk_icon_set_label(wui_tk_icon *icon, const char *label) {
+    if (!icon) {
+        return false;
+    }
+    wui_tk_icon_widget(icon);
+    if (!label) {
+        label = "";
+    }
+    size_t len = strlen(label);
+    if (len > (size_t)INT_MAX) {
+        return false;
+    }
+    if (strcmp(wui_tk_icon_label(icon), label) == 0) {
+        return true;
+    }
+    char *copy = len > 0u ? (char *)malloc(len + 1u) : NULL;
+    if (len > 0u && !copy) {
+        return false;
+    }
+    if (copy) {
+        memcpy(copy, label, len + 1u);
+    }
+    free(icon->state.label);
+    icon->state.label = copy;
+    wui_tk_widget_invalidate(&icon->widget);
+    return true;
+}
+
+const char *wui_tk_icon_label(const wui_tk_icon *icon) {
+    return (icon && icon->state.label) ? icon->state.label : "";
+}
+
+void wui_tk_icon_set_action_id(wui_tk_icon *icon, int32_t id) {
+    if (!icon) {
+        return;
+    }
+    wui_tk_icon_widget(icon);
+    icon->state.action_id = id;
+}

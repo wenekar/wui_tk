@@ -1,0 +1,575 @@
+/* Retained searchable dropdown widget implementation. */
+
+#include "ui_internal.h"
+
+#include "wui_tk/accessibility.h"
+#include "wui_tk/widgets.h"
+
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static char *dup_str_slice(wui_tk_str s) {
+    size_t len = (s.data && s.len > 0u) ? s.len : 0u;
+    char *out = (char *)malloc(len + 1u);
+    if (!out) {
+        return NULL;
+    }
+    if (len > 0u) {
+        memcpy(out, s.data, len);
+    }
+    out[len] = '\0';
+    return out;
+}
+
+static bool ascii_casestr(const char *haystack, const char *needle) {
+    if (!needle || !needle[0]) {
+        return true;
+    }
+    if (!haystack) {
+        return false;
+    }
+    size_t nlen = strlen(needle);
+    for (size_t i = 0u; haystack[i]; i++) {
+        size_t j = 0u;
+        while (j < nlen && haystack[i + j]) {
+            char a = haystack[i + j];
+            char b = needle[j];
+            if (a >= 'A' && a <= 'Z') a = (char)(a + ('a' - 'A'));
+            if (b >= 'A' && b <= 'Z') b = (char)(b + ('a' - 'A'));
+            if (a != b) {
+                break;
+            }
+            j++;
+        }
+        if (j == nlen) {
+            return true;
+        }
+        if (!haystack[i + j]) {
+            return false;
+        }
+    }
+    return false;
+}
+
+static void free_items(wui_tk_dropdown_item_owned *items, size_t count) {
+    if (!items) {
+        return;
+    }
+    for (size_t i = 0u; i < count; i++) {
+        free(items[i].label);
+        free(items[i].value);
+    }
+    free(items);
+}
+
+static bool show_label(wui_tk_dropdown *d, const char *text) {
+    if (!text) {
+        text = "";
+    }
+    size_t len = strlen(text);
+    char *label = (char *)malloc(len + 4u);
+    if (!label) {
+        return false;
+    }
+    memcpy(label, text, len);
+    memcpy(label + len, "  v", 4u);
+    bool ok = wui_tk_button_set_text(&d->button, label);
+    free(label);
+    return ok;
+}
+
+static bool filter(wui_tk_dropdown *d) {
+    wui_tk_list_item *items = (wui_tk_list_item *)calloc(
+        d->state.count ? d->state.count : 1u, sizeof(*items));
+    if (!items) {
+        return false;
+    }
+    const char *query = wui_tk_input_text(&d->search);
+    int32_t count = 0;
+    int32_t selected = -1;
+    for (size_t i = 0u; i < d->state.count; i++) {
+        if (!ascii_casestr(d->state.items[i].label, query) &&
+            !ascii_casestr(d->state.items[i].value, query)) {
+            continue;
+        }
+        if ((int32_t)i == d->state.selected) {
+            selected = count;
+        }
+        items[count++] = (wui_tk_list_item){
+            .label = d->state.items[i].label,
+            .action = (int32_t)i,
+            .flags = ((int32_t)i == d->state.selected) ? WUI_TK_LIST_ITEM_CHECKED : 0u
+        };
+    }
+    bool ok = wui_tk_list_set_items(&d->list, items, count);
+    free(items);
+    if (!ok) {
+        return false;
+    }
+    wui_tk_list_select(&d->list, selected >= 0 ? selected : (count > 0 ? 0 : -1));
+    wui_tk_widget_set_hidden(wui_tk_label_widget(&d->empty), count != 0);
+    wui_tk_scrollview_scroll_to(&d->scroll, 0);
+    return true;
+}
+
+static void reveal_selection(wui_tk_dropdown *d) {
+    struct wui_tk_surface *surface = wui_tk_widget_surface(&d->layer);
+    if (!surface) {
+        return;
+    }
+    wui_tk_surface_prepare(surface);
+    wui_tk_rect2i row = wui_tk_list_item_rect(&d->list, wui_tk_list_selected(&d->list));
+    wui_tk_rect2i view = d->scroll.widget.bounds;
+    int32_t dy = row.y < view.y ? row.y - view.y
+               : (row.y + row.height > view.y + view.height)
+                     ? row.y + row.height - view.y - view.height
+                     : 0;
+    wui_tk_scrollview_scroll_by(&d->scroll, dy);
+}
+
+static void step_page(wui_tk_dropdown *d, int32_t dir) {
+    int32_t count = wui_tk_list_count(&d->list);
+    if (count == 0) {
+        return;
+    }
+    int32_t selected = wui_tk_list_selected(&d->list);
+    if (selected < 0) {
+        selected = dir > 0 ? -1 : count;
+    }
+    wui_tk_rect2i row = wui_tk_list_item_rect(&d->list, selected >= 0 ? selected : 0);
+    int32_t row_height = row.height;
+    int32_t page = row_height > 0 ? (d->scroll.widget.bounds.height / row_height) : 1;
+    if (page < 1) {
+        page = 1;
+    }
+    int32_t target = selected + (dir > 0 ? page : -page);
+    if (target < 0) target = 0;
+    if (target >= count) target = count - 1;
+    for (int32_t i = target; i >= 0 && i < count; i += dir) {
+        const wui_tk_list_item *item = wui_tk_list_item_at(&d->list, i);
+        if (item && (item->flags & (WUI_TK_LIST_ITEM_DISABLED | WUI_TK_LIST_ITEM_SEPARATOR)) == 0u) {
+            wui_tk_list_select(&d->list, i);
+            return;
+        }
+    }
+    for (int32_t i = target; i >= 0 && i < count; i -= dir) {
+        const wui_tk_list_item *item = wui_tk_list_item_at(&d->list, i);
+        if (item && (item->flags & (WUI_TK_LIST_ITEM_DISABLED | WUI_TK_LIST_ITEM_SEPARATOR)) == 0u) {
+            wui_tk_list_select(&d->list, i);
+            return;
+        }
+    }
+}
+
+static void step_selection(wui_tk_dropdown *d, int32_t dir) {
+    int32_t count = wui_tk_list_count(&d->list);
+    if (count == 0) {
+        return;
+    }
+    int32_t selected = wui_tk_list_selected(&d->list);
+    if (selected < 0) {
+        selected = dir > 0 ? -1 : count;
+    }
+    for (int32_t next = selected + dir; next >= 0 && next < count; next += dir) {
+        const wui_tk_list_item *item = wui_tk_list_item_at(&d->list, next);
+        if (item && (item->flags & (WUI_TK_LIST_ITEM_DISABLED | WUI_TK_LIST_ITEM_SEPARATOR)) == 0u) {
+            wui_tk_list_select(&d->list, next);
+            return;
+        }
+    }
+}
+
+static void choose(wui_tk_dropdown *d, int32_t index) {
+    if (index < 0 || (size_t)index >= d->state.count) {
+        return;
+    }
+    if (!show_label(d, d->state.items[index].label)) {
+        wui_tk_dropdown_close(d);
+        return;
+    }
+    bool is_changed = d->state.selected != index;
+    d->state.selected = index;
+    wui_tk_dropdown_close(d);
+    if (is_changed) {
+        wui_tk_action act = {0};
+        act.kind = WUI_TK_ACTION_CHANGE;
+        act.id = d->state.action_id;
+        act.index = index;
+        wui_tk_widget_notify(&d->widget, act);
+    }
+}
+
+static bool popup_action(
+    wui_tk_widget *source,
+    const wui_tk_action *action,
+    void *userdata) {
+    wui_tk_dropdown *d = (wui_tk_dropdown *)userdata;
+    if (source == wui_tk_input_widget(&d->search) && action->kind == WUI_TK_ACTION_CHANGE) {
+        if (!filter(d)) {
+            wui_tk_dropdown_close(d);
+        }
+        return true;
+    }
+    if (source != wui_tk_list_widget(&d->list)) {
+        return false;
+    }
+    if (action->kind == WUI_TK_ACTION_ACTIVATE) {
+        choose(d, action->id);
+    } else if (action->kind == WUI_TK_ACTION_CHANGE) {
+        reveal_selection(d);
+    }
+    return true;
+}
+
+static bool layer_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
+    wui_tk_dropdown *d = (wui_tk_dropdown *)widget->userdata;
+    if (event->kind == WUI_TK_EVENT_POINTER &&
+        wui_tk_pointer_is_button_press(&event->data.pointer) &&
+        !wui_tk_rect2i_contains(d->panel.widget.bounds, event->data.pointer.pos)) {
+        wui_tk_dropdown_close(d);
+        return true;
+    }
+    if (event->kind != WUI_TK_EVENT_KEY) {
+        return false;
+    }
+    switch (event->data.key.key) {
+    case WUI_TK_UI_KEY_ESCAPE:
+        if (event->data.key.action == WUI_TK_UI_KEY_PRESS) {
+            wui_tk_dropdown_close(d);
+        }
+        return true;
+    case WUI_TK_UI_KEY_UP:
+    case WUI_TK_UI_KEY_DOWN:
+        if (event->data.key.action == WUI_TK_UI_KEY_RELEASE) {
+            return true;
+        }
+        step_selection(d, event->data.key.key == WUI_TK_UI_KEY_UP ? -1 : 1);
+        reveal_selection(d);
+        return true;
+    case WUI_TK_UI_KEY_HOME:
+    case WUI_TK_UI_KEY_END:
+        if (event->data.key.action == WUI_TK_UI_KEY_PRESS) {
+            wui_tk_list_select_edge(&d->list, event->data.key.key == WUI_TK_UI_KEY_HOME ? 1 : -1);
+        }
+        reveal_selection(d);
+        return true;
+    case WUI_TK_UI_KEY_PAGE_UP:
+    case WUI_TK_UI_KEY_PAGE_DOWN:
+        if (event->data.key.action == WUI_TK_UI_KEY_RELEASE) {
+            return true;
+        }
+        step_page(d, event->data.key.key == WUI_TK_UI_KEY_PAGE_DOWN ? 1 : -1);
+        reveal_selection(d);
+        return true;
+    case WUI_TK_UI_KEY_ENTER: {
+        if (event->data.key.action != WUI_TK_UI_KEY_PRESS) {
+            return true;
+        }
+        int32_t selected = wui_tk_list_selected(&d->list);
+        if (selected >= 0) {
+            const wui_tk_list_item *item = wui_tk_list_item_at(&d->list, selected);
+            if (item && (item->flags & (WUI_TK_LIST_ITEM_DISABLED | WUI_TK_LIST_ITEM_SEPARATOR)) == 0u) {
+                choose(d, item->action);
+            }
+        }
+        return true;
+    }
+    default:
+        return false;
+    }
+}
+
+static bool button_action(
+    wui_tk_widget *source,
+    const wui_tk_action *action,
+    void *userdata) {
+    (void)source;
+    if (action->kind != WUI_TK_ACTION_ACTIVATE) {
+        return false;
+    }
+    wui_tk_dropdown_open((wui_tk_dropdown *)userdata);
+    return true;
+}
+
+static bool dropdown_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
+    if (event->kind != WUI_TK_EVENT_KEY ||
+        (event->data.key.key != WUI_TK_UI_KEY_DOWN &&
+         event->data.key.key != WUI_TK_UI_KEY_UP)) {
+        return false;
+    }
+    return wui_tk_dropdown_open((wui_tk_dropdown *)widget->userdata);
+}
+
+static bool dropdown_accessibility(
+    const wui_tk_widget *widget,
+    wui_tk_accessibility_node_spec *out) {
+    const wui_tk_dropdown *d = (const wui_tk_dropdown *)widget->userdata;
+    out->role = WUI_TK_ACCESSIBILITY_ROLE_COMBO_BOX;
+    out->states |= WUI_TK_ACCESSIBILITY_STATE_FOCUSABLE;
+    out->actions |= WUI_TK_ACCESSIBILITY_ACTION_FOCUS |
+                    WUI_TK_ACCESSIBILITY_ACTION_INVOKE;
+    if (wui_tk_widget_has_focus(&d->button.widget)) {
+        out->states |= WUI_TK_ACCESSIBILITY_STATE_FOCUSED;
+    }
+    if (d->state.open) {
+        out->states |= WUI_TK_ACCESSIBILITY_STATE_EXPANDED;
+    }
+    if (d->state.selected >= 0 && (size_t)d->state.selected < d->state.count) {
+        out->value = d->state.items[d->state.selected].label;
+    }
+    return true;
+}
+
+static bool dropdown_accessibility_action(
+    wui_tk_widget *widget,
+    uint64_t node_id,
+    const wui_tk_accessibility_action_request *request) {
+    wui_tk_dropdown *d = (wui_tk_dropdown *)widget->userdata;
+    if (node_id != wui_tk_widget_accessibility_id(widget)) {
+        return false;
+    }
+    if (request->action == WUI_TK_ACCESSIBILITY_ACTION_FOCUS) {
+        wui_tk_widget_focus(&d->button.widget);
+        return true;
+    }
+    if (request->action != WUI_TK_ACCESSIBILITY_ACTION_INVOKE) {
+        return false;
+    }
+    if (d->state.open) {
+        wui_tk_dropdown_close(d);
+        return true;
+    }
+    return wui_tk_dropdown_open(d);
+}
+
+static void dropdown_destroy(wui_tk_widget *widget) {
+    wui_tk_dropdown *d = (wui_tk_dropdown *)widget->userdata;
+    wui_tk_dropdown_close(d);
+    wui_tk_widget_destroy(&d->layer);
+    free_items(d->state.items, d->state.count);
+    d->state.items = NULL;
+    d->state.count = 0u;
+}
+
+static const wui_tk_widget_ops DROPDOWN_OPS = {
+    .name = "dropdown",
+    .event = dropdown_event,
+    .destroy = dropdown_destroy,
+    .accessibility = dropdown_accessibility,
+    .accessibility_action = dropdown_accessibility_action
+};
+
+static wui_tk_vec2i layer_measure(
+    const wui_tk_widget *widget,
+    wui_tk_constraints constraints) {
+    wui_tk_dropdown *d = (wui_tk_dropdown *)widget->userdata;
+    wui_tk_widget_measure(wui_tk_box_widget(&d->panel), constraints);
+    return constraints.max;
+}
+
+static void layer_prepare(wui_tk_widget *widget) {
+    wui_tk_dropdown *d = (wui_tk_dropdown *)widget->userdata;
+    if (d->state.open &&
+        wui_tk_widget_stale(wui_tk_widget_surface(widget), &d->widget)) {
+        wui_tk_dropdown_close(d);
+    } else if (d->state.open) {
+        wui_tk_widget *root = wui_tk_surface_root(wui_tk_widget_surface(widget));
+        if (wui_tk_widget_needs_layout(root)) {
+            wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_LAYOUT);
+        }
+    }
+}
+
+static bool anchor_visible(const wui_tk_dropdown *d) {
+    wui_tk_vec2i at = wui_tk_rect2i_center(d->widget.bounds);
+    for (const wui_tk_widget *w = d->widget.parent; w; w = w->parent) {
+        if (w->ops && w->ops->clip_children && !wui_tk_rect2i_contains(w->bounds, at)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void layer_layout(wui_tk_widget *widget, wui_tk_rect2i bounds) {
+    wui_tk_dropdown *d = (wui_tk_dropdown *)widget->userdata;
+    if (!anchor_visible(d)) {
+        wui_tk_dropdown_close(d);
+        return;
+    }
+    wui_tk_placement place = {0};
+    place.kind = WUI_TK_PLACE_BELOW;
+    place.anchor = d->widget.bounds;
+    wui_tk_widget_set_placement(&d->panel.widget, place);
+    wui_tk_widget_place_child(&d->panel.widget, bounds);
+}
+
+static const wui_tk_widget_ops LAYER_OPS = {
+    .name = "dropdown-layer",
+    .event = layer_event,
+    .measure = layer_measure,
+    .prepare = layer_prepare,
+    .layout = layer_layout
+};
+
+void wui_tk_dropdown_init(wui_tk_dropdown *d) {
+    if (!d) {
+        return;
+    }
+    *d = (wui_tk_dropdown){0};
+    d->state.selected = -1;
+    wui_tk_widget_init(&d->widget, &DROPDOWN_OPS, d);
+    wui_tk_widget_set_style_identity(&d->widget, "dropdown", NULL, "dropdown");
+    wui_tk_button_init(&d->button);
+    wui_tk_widget_set_accessibility_ignored(&d->button.widget, true);
+    wui_tk_widget_set_style_identity(&d->button.widget, "button dropdown-button", NULL, "button");
+    wui_tk_widget_set_action_handler(&d->button.widget, button_action, d);
+    wui_tk_widget_add_child(&d->widget, &d->button.widget);
+    wui_tk_widget_init(&d->layer, &LAYER_OPS, d);
+    wui_tk_widget_set_hidden(&d->layer, true);
+    wui_tk_widget_set_modal(&d->layer, true);
+    wui_tk_widget_set_action_handler(&d->layer, popup_action, d);
+    wui_tk_box_init(&d->panel);
+    wui_tk_box_set_direction(&d->panel, WUI_TK_BOX_COLUMN);
+    wui_tk_widget_set_style_identity(&d->panel.widget, "dropdown-popup", NULL, "box");
+    wui_tk_input_init(&d->search);
+    wui_tk_input_set_placeholder(&d->search, "Search choices...");
+    wui_tk_widget_set_accessible_name(&d->search.widget, "Search choices");
+    wui_tk_scrollview_init(&d->scroll);
+    wui_tk_scrollview_set_scrollbar(&d->scroll, true);
+    wui_tk_widget_set_style_identity(&d->scroll.widget, "dropdown-scroll", NULL, "scrollview");
+    wui_tk_list_init(&d->list);
+    wui_tk_list_set_wrap_navigation(&d->list, false);
+    wui_tk_label_init(&d->empty);
+    wui_tk_label_set_text(&d->empty, "No matching choices");
+    wui_tk_widget_add_child(&d->layer, &d->panel.widget);
+    wui_tk_widget *panel_children[3] = {
+        wui_tk_input_widget(&d->search),
+        wui_tk_scrollview_widget(&d->scroll),
+        wui_tk_label_widget(&d->empty)
+    };
+    wui_tk_widget_add_children(&d->panel.widget, panel_children, 3u);
+    wui_tk_widget_add_child(&d->scroll.widget, wui_tk_list_widget(&d->list));
+    show_label(d, "Choose");
+}
+
+bool wui_tk_dropdown_set_items(
+    wui_tk_dropdown *d,
+    const wui_tk_dropdown_item *items,
+    size_t count) {
+    if (!d) {
+        return false;
+    }
+    wui_tk_dropdown_widget(d);
+    if (count > (size_t)INT_MAX || (count > 0u && !items)) {
+        return false;
+    }
+    wui_tk_dropdown_item_owned *copy = (wui_tk_dropdown_item_owned *)calloc(
+        count ? count : 1u, sizeof(*copy));
+    if (!copy) {
+        return false;
+    }
+    for (size_t i = 0u; i < count; i++) {
+        copy[i].label = dup_str_slice(items[i].label);
+        copy[i].value = dup_str_slice(items[i].value);
+        if (!copy[i].label || !copy[i].value) {
+            free_items(copy, count);
+            return false;
+        }
+    }
+    if (!show_label(d, count > 0u ? copy[0].label : "Choose")) {
+        free_items(copy, count);
+        return false;
+    }
+    wui_tk_dropdown_close(d);
+    free_items(d->state.items, d->state.count);
+    d->state.items = copy;
+    d->state.count = count;
+    d->state.selected = count > 0u ? 0 : -1;
+    return true;
+}
+
+bool wui_tk_dropdown_set_value(wui_tk_dropdown *d, const char *value) {
+    if (!d) {
+        return false;
+    }
+    wui_tk_dropdown_widget(d);
+    int32_t selected = -1;
+    const char *target = value ? value : "";
+    for (size_t i = 0u; i < d->state.count; i++) {
+        if (strcmp(d->state.items[i].value, target) == 0) {
+            selected = (int32_t)i;
+            break;
+        }
+    }
+    if (!show_label(d, selected >= 0 ? d->state.items[selected].label : "Choose")) {
+        return false;
+    }
+    d->state.selected = selected;
+    return true;
+}
+
+void wui_tk_dropdown_set_action_id(wui_tk_dropdown *d, int32_t id) {
+    if (!d) {
+        return;
+    }
+    wui_tk_dropdown_widget(d);
+    d->state.action_id = id;
+}
+
+const char *wui_tk_dropdown_value(const wui_tk_dropdown *d) {
+    return (d && d->state.selected >= 0) ? d->state.items[d->state.selected].value : "";
+}
+
+bool wui_tk_dropdown_open(wui_tk_dropdown *d) {
+    if (!d) {
+        return false;
+    }
+    wui_tk_dropdown_widget(d);
+    if (d->state.open) {
+        return true;
+    }
+    struct wui_tk_surface *surface = wui_tk_widget_surface(&d->widget);
+    if (!surface || d->state.count == 0u) {
+        return false;
+    }
+    wui_tk_input_clear(&d->search);
+    if (!filter(d)) {
+        return false;
+    }
+    wui_tk_placement place = {0};
+    place.kind = WUI_TK_PLACE_BELOW;
+    place.anchor = d->widget.bounds;
+    wui_tk_widget_set_placement(&d->panel.widget, place);
+    wui_tk_widget_set_hidden(&d->layer, false);
+    if (!wui_tk_surface_add_overlay(surface, &d->layer)) {
+        wui_tk_widget_set_hidden(&d->layer, true);
+        return false;
+    }
+    d->state.open = true;
+    wui_tk_surface_prepare(surface);
+    wui_tk_widget_focus(wui_tk_input_widget(&d->search));
+    reveal_selection(d);
+    return true;
+}
+
+void wui_tk_dropdown_close(wui_tk_dropdown *d) {
+    if (!d || !d->state.open) {
+        return;
+    }
+    d->state.open = false;
+    wui_tk_widget_set_hidden(&d->layer, true);
+    struct wui_tk_surface *surface = wui_tk_widget_surface(&d->layer);
+    if (surface) {
+        wui_tk_surface_remove_overlay(surface, &d->layer);
+    }
+    surface = wui_tk_widget_surface(&d->widget);
+    if (surface) {
+        wui_tk_surface_prepare(surface);
+    }
+}
+
+bool wui_tk_dropdown_is_open(const wui_tk_dropdown *d) {
+    return d && d->state.open;
+}

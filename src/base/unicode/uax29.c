@@ -1675,40 +1675,73 @@ size_t wui_tk_utf8_break_before(wui_tk_str s, size_t start, size_t limit) {
     return result;
 }
 
-static int uax29_cluster_cells(wui_tk_str cluster) {
-    if (wui_tk_str_is_empty(cluster)) {
+int wui_tk_utf8_run_next(wui_tk_str s, uint32_t *out_cp, int32_t *out_cells) {
+    if (wui_tk_str_is_empty(s)) {
+        if (out_cp) {
+            *out_cp = 0u;
+        }
+        if (out_cells) {
+            *out_cells = 0;
+        }
         return 0;
     }
-    /* Match wsap-framework ui_text_run_cells semantics for single-cluster width:
-     * Regional indicator pairs and ZWJ/VS16 emoji clusters are 2 cells. */
-    size_t pos = 0u;
-    uint32_t first_cp = 0u;
-    size_t step = uax29_decode_next(cluster, pos, &first_cp);
-    int base_w = wui_tk_unicode_width(first_cp);
-    if (base_w < 0) {
-        base_w = 0;
-    }
-    if (first_cp >= 0x1F1E6u && first_cp <= 0x1F1FFu) {
-        return 2;
-    }
-    bool saw_vs16 = false;
-    bool saw_zwj = false;
-    bool is_ep = wui_tk_unicode_extended_pictographic(first_cp);
-    pos += step;
-    while (pos < cluster.len) {
-        uint32_t cp = 0u;
-        step = uax29_decode_next(cluster, pos, &cp);
-        if (cp == 0xFE0Fu) {
-            saw_vs16 = true;
-        } else if (cp == 0x200Du) {
-            saw_zwj = true;
+    unsigned char b0 = (unsigned char)s.data[0];
+    if (b0 >= 0x20u && b0 <= 0x7Eu) {
+        if (out_cp) {
+            *out_cp = b0;
         }
-        pos += step;
+        if (out_cells) {
+            *out_cells = 1;
+        }
+        return 1;
     }
-    if (is_ep && (saw_vs16 || saw_zwj)) {
-        return 2;
+    uint32_t cp = 0u;
+    int n = wui_tk_utf8_decode_one(s, &cp);
+    if (n <= 0) {
+        cp = 0xFFFDu;
+        n = 1;
     }
-    return base_w;
+    int w = wui_tk_unicode_width(cp);
+    if (w < 0) {
+        cp = 0xFFFDu;
+        w = 1;
+    }
+    if (out_cp) {
+        *out_cp = cp;
+    }
+    if (out_cells) {
+        *out_cells = (int32_t)w;
+    }
+    return n;
+}
+
+int32_t wui_tk_utf8_run_cells(wui_tk_str s) {
+    if (wui_tk_str_is_empty(s)) {
+        return 0;
+    }
+    size_t off = 0u;
+    int32_t cells = 0;
+    while (off < s.len) {
+        wui_tk_str rem = wui_tk_str_from(s.data + off, s.len - off);
+        size_t span = wui_tk_utf8_printable_span(rem, 0x7Fu);
+        if (span > 0u) {
+            cells += (int32_t)span;
+            off += span;
+            if (off >= s.len) {
+                break;
+            }
+            rem = wui_tk_str_from(s.data + off, s.len - off);
+        }
+        uint32_t cp = 0u;
+        int32_t w = 0;
+        int n = wui_tk_utf8_run_next(rem, &cp, &w);
+        if (n <= 0) {
+            break;
+        }
+        off += (size_t)n;
+        cells += w;
+    }
+    return cells;
 }
 
 size_t wui_tk_utf8_cluster_next(wui_tk_str s, size_t pos, int *out_cells) {
@@ -1728,7 +1761,7 @@ size_t wui_tk_utf8_cluster_next(wui_tk_str s, size_t pos, int *out_cells) {
     }
     size_t end = wui_tk_utf8_next_grapheme(s, pos);
     if (out_cells) {
-        *out_cells = uax29_cluster_cells(wui_tk_str_from(s.data + pos, end - pos));
+        *out_cells = (int)wui_tk_utf8_run_cells(wui_tk_str_from(s.data + pos, end - pos));
     }
     return end;
 }
@@ -1746,6 +1779,25 @@ size_t wui_tk_utf8_fit_cells(wui_tk_str s, int cap_cells) {
             break;
         }
         used += cells;
+        off = next;
+    }
+    return off;
+}
+
+size_t wui_tk_utf8_offset_at_x(wui_tk_str s, int32_t rel_x, int32_t cell_advance) {
+    if (wui_tk_str_is_empty(s)) {
+        return 0u;
+    }
+    size_t off = 0u;
+    int64_t left = 0;
+    while (off < s.len) {
+        int cells = 0;
+        size_t next = wui_tk_utf8_cluster_next(s, off, &cells);
+        int64_t width = (int64_t)cells * (int64_t)cell_advance;
+        if ((int64_t)rel_x < left + (width + 1) / 2) {
+            break;
+        }
+        left += width;
         off = next;
     }
     return off;

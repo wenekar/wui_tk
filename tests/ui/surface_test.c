@@ -1,0 +1,1094 @@
+#include <assert.h>
+#include <stdint.h>
+#include <stdlib.h>
+
+#include "wui_tk/audit.h"
+#include "wui_tk/ui.h"
+#include "wui_tk/view.h"
+#include "wui_tk/widgets.h"
+
+struct host_probe {
+    int requests;
+    int primary_copies, primary_pastes, text_inputs;
+};
+
+static void request_frame(void *userdata) {
+    ((struct host_probe *)userdata)->requests++;
+}
+
+static void copy_primary(void *userdata, wui_tk_str text) {
+    (void)text;
+    ((struct host_probe *)userdata)->primary_copies++;
+}
+
+static void paste_primary(void *userdata) {
+    ((struct host_probe *)userdata)->primary_pastes++;
+}
+
+static void set_text_input(void *userdata, const wui_tk_text_input *input) {
+    if (input) {
+        ((struct host_probe *)userdata)->text_inputs++;
+    }
+}
+
+static void paint_widget(const wui_tk_widget *widget, wui_tk_paint_context *paint) {
+    uint32_t color = (uint32_t)(uintptr_t)widget->userdata;
+    assert(wui_tk_paint_rect(paint, wui_tk_rect2i_make(1, 2, 4, 5), wui_tk_color_from_argb32(color)));
+}
+
+static const wui_tk_widget_ops OPS = { .paint = paint_widget };
+
+static void independent_surfaces_test(void) {
+    struct host_probe first_host = {0};
+    struct host_probe second_host = {0};
+    const wui_tk_surface_host host = {
+        .request_frame = request_frame,
+    };
+    wui_tk_surface first = {0};
+    wui_tk_surface second = {0};
+    wui_tk_widget first_root = {0};
+    wui_tk_widget second_root = {0};
+    wui_tk_widget_init(&first_root, &OPS, (void *)(uintptr_t)0xff000001u);
+    wui_tk_widget_init(&second_root, &OPS, (void *)(uintptr_t)0xff000002u);
+
+    wui_tk_surface_init(&first, &host, &first_host);
+    wui_tk_surface_init(&second, &host, &second_host);
+    wui_tk_surface_set_root(&first, &first_root);
+    wui_tk_surface_set_root(&second, &second_root);
+    wui_tk_surface_set_scale(&first, (wui_tk_css_scale_ctx){
+        .dpi_scale = 1.0f,
+        .cell_w = 8.0f,
+        .cell_h = 16.0f,
+    });
+    wui_tk_surface_resize(&first, wui_tk_vec2i_make(80, 40));
+    wui_tk_surface_set_scale(&second, (wui_tk_css_scale_ctx){
+        .dpi_scale = 2.0f,
+        .cell_w = 9.0f,
+        .cell_h = 18.0f,
+    });
+    wui_tk_surface_resize(&second, wui_tk_vec2i_make(120, 60));
+
+    assert(first_host.requests == 1 && second_host.requests == 1);
+    assert(wui_tk_surface_viewport(&first).x == 80);
+    assert(wui_tk_surface_viewport(&second).x == 120);
+    assert(wui_tk_surface_scale(&first).dpi_scale == 1.0f);
+    assert(wui_tk_surface_scale(&second).dpi_scale == 2.0f);
+
+    wui_tk_scene first_scene = {0};
+    wui_tk_scene second_scene = {0};
+    assert(wui_tk_surface_build_scene(&first, &first_scene) == WUI_TK_OK);
+    assert(wui_tk_surface_build_scene(&second, &second_scene) == WUI_TK_OK);
+    assert(first_scene.op_count == 1 && second_scene.op_count == 1);
+    assert(wui_tk_color_to_argb32(first_scene.ops[0].color0) == 0xff000001u);
+    assert(wui_tk_color_to_argb32(second_scene.ops[0].color0) == 0xff000002u);
+
+    assert(wui_tk_surface_frame_pending(&first));
+    assert(wui_tk_surface_take_frame_request(&first));
+    assert(!wui_tk_surface_frame_pending(&first));
+    wui_tk_surface_destroy(&first);
+
+    assert(wui_tk_surface_root(&first) == NULL);
+    wui_tk_surface_destroy(&second);
+
+    wui_tk_widget_destroy(&first_root);
+    wui_tk_widget_destroy(&second_root);
+    wui_tk_scene_destroy(&first_scene);
+    wui_tk_scene_destroy(&second_scene);
+}
+
+struct flex_probe {
+    wui_tk_vec2i preferred;
+    int measures;
+};
+
+static wui_tk_vec2i flex_measure(const wui_tk_widget *widget, wui_tk_constraints constraints) {
+    struct flex_probe *probe = widget->userdata;
+    probe->measures++;
+    return wui_tk_constraints_clamp(constraints, probe->preferred);
+}
+
+static const wui_tk_widget_ops FLEX_OPS = { .measure = flex_measure };
+
+static void primary_and_text_input_host_test(void) {
+    struct host_probe probe = {0};
+    const wui_tk_surface_host host = {
+        .copy_primary = copy_primary,
+        .paste_primary = paste_primary,
+        .set_text_input = set_text_input,
+    };
+    wui_tk_surface surface = {0};
+    wui_tk_surface_init(&surface, &host, &probe);
+
+    assert(wui_tk_surface_can_copy_primary(&surface));
+    assert(wui_tk_surface_can_paste_primary(&surface));
+    assert(wui_tk_surface_copy_primary(&surface, "primary"));
+    assert(wui_tk_surface_paste_primary(&surface));
+    wui_tk_text_input input = {
+        .purpose = WUI_TK_TEXT_NORMAL,
+        .text = "ab",
+        .length = 2,
+        .revision = 3,
+    };
+    assert(wui_tk_surface_set_text_input(&surface, &input));
+    assert(probe.primary_copies == 1 && probe.primary_pastes == 1);
+    assert(probe.text_inputs == 1);
+
+    wui_tk_surface_destroy(&surface);
+}
+
+static void style_application_grow_test(void) {
+    wui_tk_css_sheet sheet = {0};
+    assert(wui_tk_css_parse(&sheet, WUI_TK_LIT(".grow { width: grow; }")) == WUI_TK_OK);
+
+    wui_tk_box row = {0};
+    wui_tk_box_init(&row);
+
+    struct flex_probe fixed_probe = { .preferred = { .x = 20, .y = 10 } };
+    struct flex_probe grow_probe = { .preferred = { .x = 20, .y = 10 } };
+    wui_tk_widget fixed = {0};
+    wui_tk_widget grow = {0};
+    wui_tk_widget_init(&fixed, &FLEX_OPS, &fixed_probe);
+    wui_tk_widget_init(&grow, &FLEX_OPS, &grow_probe);
+    wui_tk_widget_set_style_identity(&grow, "grow", NULL, NULL);
+
+    assert(wui_tk_widget_add_child(&row.widget, &fixed));
+    assert(wui_tk_widget_add_child(&row.widget, &grow));
+
+    wui_tk_surface surface = {0};
+    wui_tk_surface_init(&surface, NULL, NULL);
+    wui_tk_surface_set_sheet(&surface, &sheet);
+    wui_tk_surface_set_root(&surface, &row.widget);
+    wui_tk_surface_set_scale(&surface, (wui_tk_css_scale_ctx){0});
+    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(100, 10));
+
+    wui_tk_scene scene = {0};
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+
+    assert(fixed.bounds.width == 20);
+    assert(grow.bounds.width == 80);
+    assert(grow.bounds.x == 20 && fixed.bounds.x == 0);
+
+    wui_tk_surface_destroy(&surface);
+    wui_tk_widget_destroy(&row.widget);
+    wui_tk_scene_destroy(&scene);
+    wui_tk_css_sheet_clear(&sheet);
+}
+
+static bool scene_has_color(const wui_tk_scene *scene, uint32_t color) {
+    for (uint32_t i = 0; i < scene->op_count; i++) {
+        if (wui_tk_color_to_argb32(scene->ops[i].color0) == color) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void hover_restyle_test(void) {
+    wui_tk_css_sheet sheet = {0};
+    assert(wui_tk_css_parse(&sheet, WUI_TK_LIT(
+        ".tint:hover { background: #112233; }"
+        ".grow:hover { padding: 0 10px; }")) == WUI_TK_OK);
+
+    wui_tk_box row = {0};
+    wui_tk_box_init(&row);
+    wui_tk_label tint = {0}, grow = {0};
+    wui_tk_label_init(&tint);
+    wui_tk_label_init(&grow);
+    wui_tk_label_set_text(&tint, "ab");
+    wui_tk_label_set_text(&grow, "ab");
+    wui_tk_widget_set_style_identity(&tint.widget, "tint", NULL, "label");
+    wui_tk_widget_set_style_identity(&grow.widget, "grow", NULL, "label");
+    struct flex_probe probe = { .preferred = { .x = 30, .y = 10 } };
+    wui_tk_widget meter = {0};
+    wui_tk_widget_init(&meter, &FLEX_OPS, &probe);
+    assert(wui_tk_widget_add_child(&row.widget, &tint.widget));
+    assert(wui_tk_widget_add_child(&row.widget, &grow.widget));
+    assert(wui_tk_widget_add_child(&row.widget, &meter));
+
+    wui_tk_surface surface = {0};
+    wui_tk_surface_init(&surface, NULL, NULL);
+    wui_tk_surface_set_sheet(&surface, &sheet);
+    wui_tk_surface_set_root(&surface, &row.widget);
+    wui_tk_surface_set_scale(&surface, (wui_tk_css_scale_ctx){
+        .dpi_scale = 1.0f,
+        .cell_w = 8.0f,
+        .cell_h = 16.0f,
+    });
+    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(200, 40));
+    wui_tk_scene scene = {0};
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(!scene_has_color(&scene, 0xFF112233u));
+    int measures = probe.measures;
+    int grow_width = grow.widget.bounds.width;
+
+    wui_tk_widget_set_style_pseudo(&tint.widget, WUI_TK_CSS_PSEUDO_HOVER);
+    assert(wui_tk_surface_frame_pending(&surface));
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(scene_has_color(&scene, 0xFF112233u));
+    assert(probe.measures == measures);
+
+    wui_tk_widget_set_style_pseudo(&grow.widget, WUI_TK_CSS_PSEUDO_HOVER);
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(grow.widget.bounds.width == grow_width + 20);
+    assert(meter.bounds.x == grow.widget.bounds.x + grow.widget.bounds.width);
+
+    wui_tk_surface_destroy(&surface);
+    wui_tk_widget_destroy(&row.widget);
+    wui_tk_scene_destroy(&scene);
+    wui_tk_css_sheet_clear(&sheet);
+}
+
+static void update_cycle_test(void) {
+    struct host_probe host = {0};
+    const wui_tk_surface_host surface_host = {
+        .request_frame = request_frame,
+    };
+    wui_tk_surface surface = {0};
+    wui_tk_box box = {0};
+    wui_tk_box_init(&box);
+    wui_tk_box_set_direction(&box, WUI_TK_BOX_COLUMN);
+    wui_tk_label label = {0};
+    wui_tk_label_init(&label);
+    struct flex_probe probe = { .preferred = { .x = 30, .y = 10 } };
+    wui_tk_widget meter = {0};
+    wui_tk_widget_init(&meter, &FLEX_OPS, &probe);
+    assert(wui_tk_widget_add_child(&box.widget, &label.widget));
+    assert(wui_tk_widget_add_child(&box.widget, &meter));
+
+    wui_tk_surface_init(&surface, &surface_host, &host);
+    wui_tk_surface_set_root(&surface, &box.widget);
+    wui_tk_surface_set_scale(&surface, (wui_tk_css_scale_ctx){
+        .dpi_scale = 1.0f,
+        .cell_w = 8.0f,
+        .cell_h = 16.0f,
+    });
+    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(200, 100));
+    wui_tk_scene scene = {0};
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(wui_tk_surface_take_frame_request(&surface));
+    assert(label.widget.bounds.height == 16);
+
+    int requests = host.requests;
+    wui_tk_widget_set_fixed_size(&label.widget, wui_tk_vec2i_make(80, 24));
+    wui_tk_label_set_text(&label, "changed");
+    assert(host.requests == requests + 1);
+
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(label.widget.bounds.width == 80);
+    assert(label.widget.bounds.height == 24);
+    assert(!wui_tk_widget_needs_layout(&box.widget));
+
+    int measures = probe.measures;
+    wui_tk_widget_invalidate_flags(&meter, WUI_TK_WIDGET_INVALIDATE_LAYOUT);
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(probe.measures == measures);
+    assert(!wui_tk_widget_needs_layout(&meter));
+
+    wui_tk_surface_destroy(&surface);
+    wui_tk_widget_destroy(&box.widget);
+    wui_tk_scene_destroy(&scene);
+}
+
+static void zero_size_retains_layout_test(void) {
+    wui_tk_surface surface = {0};
+    wui_tk_box box = {0};
+    wui_tk_box_init(&box);
+    struct flex_probe probe = { .preferred = { .x = 30, .y = 10 } };
+    wui_tk_widget meter = {0};
+    wui_tk_widget_init(&meter, &FLEX_OPS, &probe);
+    assert(wui_tk_widget_add_child(&box.widget, &meter));
+
+    wui_tk_surface_init(&surface, NULL, NULL);
+    wui_tk_surface_set_root(&surface, &box.widget);
+    assert(probe.measures == 1);
+
+    wui_tk_scene scene = {0};
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(wui_tk_widget_needs_layout(&box.widget));
+    assert(probe.measures == 1);
+
+    wui_tk_surface_set_scale(&surface, (wui_tk_css_scale_ctx){0});
+    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(100, 50));
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(!wui_tk_widget_needs_layout(&box.widget));
+    assert(meter.bounds.width == 30 && meter.bounds.height == 10);
+
+    wui_tk_surface_destroy(&surface);
+    wui_tk_widget_destroy(&box.widget);
+    wui_tk_scene_destroy(&scene);
+}
+
+struct focus_probe {
+    int focus_in;
+    int focus_out;
+};
+
+static bool focus_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
+    struct focus_probe *probe = widget->userdata;
+    if (event && event->kind == WUI_TK_EVENT_FOCUS_IN) {
+        probe->focus_in++;
+    }
+    if (event && event->kind == WUI_TK_EVENT_FOCUS_OUT) {
+        probe->focus_out++;
+    }
+    return true;
+}
+
+static const wui_tk_widget_ops FOCUS_OPS = { .event = focus_event };
+
+static void destroy_releases_focus_capture_test(void) {
+    struct host_probe host = {0};
+    wui_tk_surface surface = {0};
+    wui_tk_widget root = {0}, child = {0};
+    struct focus_probe probe = {0};
+    wui_tk_widget_init(&root, NULL, NULL);
+    wui_tk_widget_init(&child, &FOCUS_OPS, &probe);
+    assert(wui_tk_widget_add_child(&root, &child));
+
+    wui_tk_surface_init(&surface, NULL, &host);
+    wui_tk_surface_set_root(&surface, &root);
+    wui_tk_surface_focus(&surface, &child);
+    wui_tk_widget_capture_pointer(&child);
+    assert(probe.focus_in == 1);
+    assert(wui_tk_surface_focused(&surface) == &child);
+    assert(wui_tk_surface_captured(&surface) == &child);
+
+    wui_tk_surface_destroy(&surface);
+    assert(probe.focus_out == 1);
+    assert(wui_tk_widget_surface(&root) == NULL && wui_tk_widget_surface(&child) == NULL);
+    assert(wui_tk_surface_root(&surface) == NULL);
+
+    wui_tk_widget_destroy(&root);
+}
+
+static void destroy_detaches_external_root_test(void) {
+    struct host_probe host = {0};
+    wui_tk_surface surface = {0};
+    wui_tk_widget root = {0};
+    wui_tk_widget_init(&root, &OPS, (void *)(uintptr_t)0xff000003u);
+    wui_tk_surface_init(&surface, NULL, &host);
+    wui_tk_surface_set_root(&surface, &root);
+    assert(wui_tk_widget_surface(&root) == &surface);
+
+    wui_tk_surface_destroy(&surface);
+    assert(wui_tk_widget_surface(&root) == NULL);
+
+    wui_tk_widget_destroy(&root);
+}
+
+static void set_scale_rescales_styled_size_test(void) {
+    wui_tk_css_sheet sheet = {0};
+    assert(wui_tk_css_parse(&sheet, WUI_TK_LIT(".fixed { width: 20px; height: 10px; }")) == WUI_TK_OK);
+
+    wui_tk_surface surface = {0};
+    wui_tk_box box = {0};
+    wui_tk_widget child = {0};
+    wui_tk_box_init(&box);
+    wui_tk_widget_init(&child, NULL, NULL);
+    wui_tk_widget_set_style_identity(&child, "fixed", NULL, NULL);
+    assert(wui_tk_widget_add_child(&box.widget, &child));
+    wui_tk_surface_init(&surface, NULL, NULL);
+    wui_tk_surface_set_sheet(&surface, &sheet);
+    wui_tk_surface_set_root(&surface, &box.widget);
+    wui_tk_surface_set_scale(&surface, (wui_tk_css_scale_ctx){
+        .dpi_scale = 1.0f,
+        .cell_w = 8.0f,
+        .cell_h = 16.0f,
+    });
+    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(100, 50));
+    wui_tk_scene scene = {0};
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(child.measured_size.x == 20 && child.measured_size.y == 10);
+    assert(child.bounds.width == 20 && child.bounds.height == 10);
+
+    wui_tk_surface_set_scale(&surface, (wui_tk_css_scale_ctx){
+        .dpi_scale = 2.0f,
+        .cell_w = 8.0f,
+        .cell_h = 16.0f,
+    });
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(child.measured_size.x == 40 && child.measured_size.y == 20);
+    assert(child.bounds.width == 40 && child.bounds.height == 20);
+
+    wui_tk_widget_destroy(&box.widget);
+    wui_tk_surface_destroy(&surface);
+    wui_tk_scene_destroy(&scene);
+    wui_tk_css_sheet_clear(&sheet);
+}
+
+static void nested_scale_change_keeps_text_visible_test(void) {
+    wui_tk_widget root = {0};
+    wui_tk_box panel = {0}, fields = {0};
+    wui_tk_label title = {0}, first = {0}, second = {0};
+    wui_tk_scrollview scroll = {0};
+    wui_tk_widget_init(&root, NULL, NULL);
+    wui_tk_box_init(&panel);
+    wui_tk_box_set_direction(&panel, WUI_TK_BOX_COLUMN);
+    wui_tk_box_init(&fields);
+    wui_tk_box_set_direction(&fields, WUI_TK_BOX_COLUMN);
+    wui_tk_label_init(&title);
+    wui_tk_label_init(&first);
+    wui_tk_label_init(&second);
+    wui_tk_label_set_text(&title, "Settings");
+    wui_tk_label_set_text(&first, "First");
+    wui_tk_label_set_text(&second, "Second");
+    wui_tk_scrollview_init(&scroll);
+    wui_tk_widget_set_style_identity(&scroll.widget, "view", NULL, NULL);
+    assert(wui_tk_widget_add_child(&root, &panel.widget));
+    assert(wui_tk_widget_add_child(&panel.widget, &title.widget));
+    assert(wui_tk_widget_add_child(&panel.widget, &scroll.widget));
+    assert(wui_tk_widget_add_child(&scroll.widget, &fields.widget));
+    assert(wui_tk_widget_add_child(&fields.widget, &first.widget));
+    assert(wui_tk_widget_add_child(&fields.widget, &second.widget));
+
+    wui_tk_css_sheet sheet = {0};
+    assert(wui_tk_css_parse(&sheet, WUI_TK_LIT(".view { height: grow; }")) == WUI_TK_OK);
+    wui_tk_surface surface = {0};
+    wui_tk_scene scene = {0};
+    wui_tk_surface_init(&surface, NULL, NULL);
+    wui_tk_surface_set_sheet(&surface, &sheet);
+    wui_tk_surface_set_root(&surface, &root);
+    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(240, 80));
+
+    const int scales[] = { 1, 2, 1, 2 };
+    for (size_t i = 0; i < sizeof(scales) / sizeof(scales[0]); i++) {
+        int scale = scales[i];
+        wui_tk_surface_set_scale(&surface, (wui_tk_css_scale_ctx){
+            .dpi_scale = (float)scale,
+            .cell_w = (float)(8 * scale),
+            .cell_h = (float)(16 * scale),
+        });
+        for (int frame = 0; frame < 3; frame++) {
+            if (frame == 1) {
+                wui_tk_scrollview_scroll_by(&scroll, 8);
+            }
+            assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+            int text_runs = 0;
+            for (uint32_t op = 0; op < scene.op_count; op++) {
+                if (scene.ops[op].kind == WUI_TK_OP_GRID_TEXT) {
+                    text_runs++;
+                }
+            }
+            assert(text_runs == 3);
+            const wui_tk_debug_view view = {
+                .root = &root,
+                .surface = &surface,
+                .scene = &scene,
+            };
+            assert(wui_tk_debug_lint_scene(&view, NULL, 0) == 0);
+        }
+    }
+
+    wui_tk_surface_destroy(&surface);
+    wui_tk_widget_destroy(&root);
+    wui_tk_scene_destroy(&scene);
+    wui_tk_css_sheet_clear(&sheet);
+}
+
+static void zero_surface_test(void) {
+    wui_tk_surface surface = {0};
+    wui_tk_scene scene = {0};
+    assert(!wui_tk_surface_dispatch(&surface, NULL));
+    assert(!wui_tk_surface_tick(&surface, 0));
+    assert(!wui_tk_surface_frame_pending(&surface));
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(scene.op_count == 0);
+    wui_tk_surface_destroy(&surface);
+    wui_tk_scene_destroy(&scene);
+}
+
+/* A widget that fills its placement, takes the pointer, and records events. */
+struct layer_probe {
+    wui_tk_widget widget;
+    int presses;
+    uint32_t color;
+    bool small;
+};
+
+static void layer_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint) {
+    const struct layer_probe *probe = widget->userdata;
+    wui_tk_paint_rect(
+        paint, wui_tk_paint_bounds(paint), wui_tk_color_from_argb32(probe->color));
+}
+
+static bool layer_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
+    struct layer_probe *probe = (struct layer_probe *)widget->userdata;
+    if (event->kind != WUI_TK_EVENT_POINTER ||
+        event->data.pointer.kind != WUI_TK_POINTER_PRESS) {
+        return false;
+    }
+    probe->presses++;
+    return true;
+}
+
+static wui_tk_vec2i overlay_measure(const wui_tk_widget *widget, wui_tk_constraints constraints) {
+    const struct layer_probe *probe = widget->userdata;
+    return probe->small ? wui_tk_vec2i_make(20, 20) : constraints.max;
+}
+
+static const wui_tk_widget_ops LAYER_OPS = {
+    .name = "overlay-probe",
+    .measure = overlay_measure,
+    .event = layer_event,
+    .paint = layer_paint,
+};
+
+struct changing_measure {
+    int width;
+    bool change_during_measure;
+};
+
+static wui_tk_vec2i changing_measure_cb(const wui_tk_widget *widget, wui_tk_constraints constraints) {
+    struct changing_measure *state = widget->userdata;
+    int width = state->width;
+    if (state->change_during_measure) {
+        state->change_during_measure = false;
+        state->width = 40;
+        wui_tk_widget_invalidate_flags((wui_tk_widget *)widget, WUI_TK_WIDGET_INVALIDATE_MEASURE);
+    }
+    return wui_tk_constraints_clamp(constraints, wui_tk_vec2i_make(width, 10));
+}
+
+static void measurement_change_requests_another_frame_test(void) {
+    wui_tk_surface surface = {0};
+    wui_tk_box box = {0};
+    wui_tk_widget child = {0};
+    struct changing_measure state = { .width = 20 };
+    const wui_tk_widget_ops ops = { .measure = changing_measure_cb };
+    wui_tk_box_init(&box);
+    wui_tk_widget_init(&child, &ops, &state);
+    assert(wui_tk_widget_add_child(&box.widget, &child));
+    wui_tk_surface_init(&surface, NULL, NULL);
+    wui_tk_surface_set_root(&surface, &box.widget);
+    wui_tk_surface_set_scale(&surface, (wui_tk_css_scale_ctx){0});
+    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(100, 50));
+    wui_tk_scene scene = {0};
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    wui_tk_surface_take_frame_request(&surface);
+    state.change_during_measure = true;
+    wui_tk_widget_invalidate_flags(&child, WUI_TK_WIDGET_INVALIDATE_MEASURE);
+    assert(wui_tk_surface_take_frame_request(&surface));
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(wui_tk_surface_take_frame_request(&surface));
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(child.bounds.width == 40);
+    assert(!wui_tk_surface_frame_pending(&surface));
+    wui_tk_surface_destroy(&surface);
+    wui_tk_widget_destroy(&box.widget);
+    wui_tk_scene_destroy(&scene);
+}
+
+static void overlay_layer_test(void) {
+    wui_tk_surface surface = {0};
+    wui_tk_box root = {0};
+    struct layer_probe first = { .color = 0xFF000001u };
+    struct layer_probe second = { .color = 0xFF000002u };
+    wui_tk_widget child = {0};
+    wui_tk_box_init(&root);
+    wui_tk_widget_init(&first.widget, &LAYER_OPS, &first);
+    wui_tk_widget_init(&second.widget, &LAYER_OPS, &second);
+    wui_tk_widget_init(&child, NULL, NULL);
+    assert(wui_tk_widget_add_child(&root.widget, &child));
+
+    struct host_probe host = {0};
+    const wui_tk_surface_host surface_host = { .request_frame = request_frame };
+    wui_tk_surface_init(&surface, &surface_host, &host);
+    wui_tk_surface_set_root(&surface, &root.widget);
+    wui_tk_surface_set_scale(&surface, (wui_tk_css_scale_ctx){
+        .dpi_scale = 1.0f,
+        .cell_w = 8.0f,
+        .cell_h = 16.0f,
+    });
+    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(100, 80));
+
+    /* A widget that another widget holds is not an overlay. */
+    assert(!wui_tk_surface_add_overlay(&surface, &child));
+    assert(wui_tk_surface_add_overlay(&surface, &first.widget));
+    assert(wui_tk_surface_add_overlay(&surface, &second.widget));
+    assert(wui_tk_surface_overlay_count(&surface) == 2);
+    assert(wui_tk_surface_overlay_at(&surface, 0) == &first.widget);
+    assert(wui_tk_surface_overlay_at(&surface, 1) == &second.widget);
+
+    wui_tk_scene scene = {0};
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    /* The overlays are placed against the viewport and painted last. */
+    assert(wui_tk_rect2i_eq(first.widget.bounds, wui_tk_rect2i_make(0, 0, 100, 80)));
+    assert(wui_tk_rect2i_eq(second.widget.bounds, first.widget.bounds));
+    assert(scene.op_count == 2);
+    assert(wui_tk_color_to_argb32(scene.ops[0].color0) == 0xFF000001u);
+    assert(wui_tk_color_to_argb32(scene.ops[1].color0) == 0xFF000002u);
+
+    /* The topmost overlay takes the press. */
+    wui_tk_ui_event press = wui_tk_ui_event_pointer(
+        (wui_tk_pointer_event){
+            .kind = WUI_TK_POINTER_PRESS,
+            .pos = { .x = 10, .y = 10 },
+        },
+        0);
+    assert(wui_tk_surface_dispatch(&surface, &press));
+    assert(second.presses == 1 && first.presses == 0);
+
+    assert(wui_tk_surface_remove_overlay(&surface, &second.widget));
+    assert(wui_tk_surface_overlay_count(&surface) == 1);
+    assert(!wui_tk_surface_remove_overlay(&surface, &second.widget));
+    assert(wui_tk_widget_surface(&second.widget) == NULL);
+    press.data.pointer.pos = wui_tk_vec2i_make(20, 20);
+    assert(wui_tk_surface_dispatch(&surface, &press));
+    assert(first.presses == 1);
+
+    wui_tk_surface_destroy(&surface);
+    assert(wui_tk_surface_overlay_count(&surface) == 0);
+    wui_tk_widget_destroy(&root.widget);
+    wui_tk_widget_destroy(&first.widget);
+    wui_tk_widget_destroy(&second.widget);
+    wui_tk_scene_destroy(&scene);
+}
+
+static void overlay_growth_test(void) {
+    enum { OVERLAYS = 6 };
+    wui_tk_box root = {0};
+    struct layer_probe layers[OVERLAYS] = {0};
+    wui_tk_box_init(&root);
+    for (int i = 0; i < OVERLAYS; i++) {
+        layers[i].color = 0xFF000100u + (uint32_t)i;
+        wui_tk_widget_init(&layers[i].widget, &LAYER_OPS, &layers[i]);
+    }
+
+    struct host_probe host = {0};
+    const wui_tk_surface_host surface_host = { .request_frame = request_frame };
+    wui_tk_surface surface = {0};
+    wui_tk_surface_init(&surface, &surface_host, &host);
+    wui_tk_surface_set_root(&surface, &root.widget);
+    wui_tk_surface_set_scale(&surface, (wui_tk_css_scale_ctx){
+        .dpi_scale = 1.0f,
+        .cell_w = 8.0f,
+        .cell_h = 16.0f,
+    });
+    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(100, 80));
+
+    /* The surface grows its list, so it takes more than the first four. */
+    for (int i = 0; i < OVERLAYS; i++) {
+        assert(wui_tk_surface_add_overlay(&surface, &layers[i].widget));
+    }
+    assert(wui_tk_surface_overlay_count(&surface) == OVERLAYS);
+    for (int i = 0; i < OVERLAYS; i++) {
+        assert(wui_tk_surface_overlay_at(&surface, (size_t)i) == &layers[i].widget);
+    }
+
+    wui_tk_scene scene = {0};
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(scene.op_count == OVERLAYS);
+    for (int i = 0; i < OVERLAYS; i++) {
+        assert(wui_tk_rect2i_eq(layers[i].widget.bounds, wui_tk_rect2i_make(0, 0, 100, 80)));
+        assert(wui_tk_color_to_argb32(scene.ops[i].color0) == layers[i].color);
+    }
+
+    /* The last overlay in the list takes the press. */
+    wui_tk_ui_event press = wui_tk_ui_event_pointer(
+        (wui_tk_pointer_event){
+            .kind = WUI_TK_POINTER_PRESS,
+            .pos = { .x = 10, .y = 10 },
+        },
+        0);
+    assert(wui_tk_surface_dispatch(&surface, &press));
+    assert(layers[OVERLAYS - 1].presses == 1);
+    for (int i = 0; i < OVERLAYS - 1; i++) {
+        assert(layers[i].presses == 0);
+    }
+
+    /* A remove in the middle keeps the order of the rest. */
+    assert(wui_tk_surface_remove_overlay(&surface, &layers[2].widget));
+    assert(wui_tk_widget_surface(&layers[2].widget) == NULL);
+    assert(wui_tk_surface_overlay_count(&surface) == OVERLAYS - 1);
+    const int order[] = { 0, 1, 3, 4, 5 };
+    for (size_t i = 0; i < sizeof(order) / sizeof(order[0]); i++) {
+        assert(wui_tk_surface_overlay_at(&surface, i) == &layers[order[i]].widget);
+    }
+
+    wui_tk_surface_destroy(&surface);
+    assert(wui_tk_surface_overlay_count(&surface) == 0);
+    wui_tk_widget_destroy(&root.widget);
+    for (int i = 0; i < OVERLAYS; i++) {
+        wui_tk_widget_destroy(&layers[i].widget);
+    }
+    wui_tk_scene_destroy(&scene);
+}
+
+static void overlay_modal_focus_test(void) {
+    struct layer_probe root_button = { .color = 0xFF000003u };
+    struct layer_probe layer = { .color = 0xFF000004u, .small = true };
+    struct layer_probe row = { .color = 0xFF000005u, .small = true };
+    wui_tk_box root = {0};
+    wui_tk_box_init(&root);
+    wui_tk_widget_init(&root_button.widget, &LAYER_OPS, &root_button);
+    wui_tk_widget_set_focusable(&root_button.widget, true);
+    wui_tk_widget_init(&layer.widget, &LAYER_OPS, &layer);
+    wui_tk_widget_init(&row.widget, &LAYER_OPS, &row);
+    wui_tk_widget_set_focusable(&row.widget, true);
+    assert(wui_tk_widget_add_child(&layer.widget, &row.widget));
+    assert(wui_tk_widget_add_child(&root.widget, &root_button.widget));
+    wui_tk_widget_set_modal(&layer.widget, true);
+
+    wui_tk_surface surface = {0};
+    wui_tk_surface_init(&surface, NULL, NULL);
+    wui_tk_surface_set_root(&surface, &root.widget);
+    wui_tk_surface_set_scale(&surface, (wui_tk_css_scale_ctx){
+        .dpi_scale = 1.0f,
+        .cell_w = 8.0f,
+        .cell_h = 16.0f,
+    });
+    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(100, 80));
+    wui_tk_surface_prepare(&surface);
+    wui_tk_surface_focus(&surface, &root_button.widget);
+    assert(wui_tk_surface_focused(&surface) == &root_button.widget);
+    assert(!wui_tk_surface_has_modal(&surface));
+
+    /* A modal overlay takes the focus and masks the root. */
+    wui_tk_widget_set_placement(&layer.widget, (wui_tk_placement){ .kind = WUI_TK_PLACE_CENTER });
+    assert(wui_tk_surface_add_overlay(&surface, &layer.widget));
+    assert(wui_tk_surface_has_modal(&surface));
+    assert(wui_tk_rect2i_eq(layer.widget.bounds, wui_tk_rect2i_make(40, 0, 20, 20)));
+    assert(wui_tk_surface_focused(&surface) == &row.widget);
+    assert(wui_tk_surface_hit_test(&surface, wui_tk_vec2i_make(45, 5)) == &row.widget);
+
+    wui_tk_ui_event press = wui_tk_ui_event_pointer(
+        (wui_tk_pointer_event){
+            .kind = WUI_TK_POINTER_PRESS,
+            .pos = { .x = 90, .y = 70 },
+        },
+        0);
+    assert(wui_tk_surface_hit_test(&surface, press.data.pointer.pos) == &layer.widget);
+    assert(wui_tk_surface_dispatch(&surface, &press));
+    assert(layer.presses == 1 && root_button.presses == 0);
+    assert(wui_tk_surface_focused(&surface) == &root_button.widget ||
+           wui_tk_surface_focused(&surface) == &row.widget);
+
+    /* The focus goes back to the widget that held it before. */
+    assert(wui_tk_surface_remove_overlay(&surface, &layer.widget));
+    assert(!wui_tk_surface_has_modal(&surface));
+    wui_tk_surface_prepare(&surface);
+    assert(wui_tk_surface_focused(&surface) == &root_button.widget);
+
+    wui_tk_surface_destroy(&surface);
+    wui_tk_widget_destroy(&root.widget);
+    wui_tk_widget_destroy(&layer.widget);
+}
+
+struct modal_probe {
+    wui_tk_widget widget;
+    int focus_in;
+    int focus_out;
+};
+
+static bool modal_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
+    struct modal_probe *probe = widget->userdata;
+    if (event->kind == WUI_TK_EVENT_FOCUS_IN) {
+        probe->focus_in++;
+        return true;
+    }
+    if (event->kind == WUI_TK_EVENT_FOCUS_OUT) {
+        probe->focus_out++;
+        return true;
+    }
+    return false;
+}
+
+static const wui_tk_widget_ops MODAL_OPS = {
+    .name = "modal-probe",
+    .event = modal_event,
+};
+
+static void nested_modal_focus_test(void) {
+    struct modal_probe button = {0}, first_row = {0}, last_row = {0};
+    struct modal_probe second_row = {0};
+    wui_tk_box root = {0};
+    wui_tk_widget first_modal = {0}, second_modal = {0};
+    wui_tk_box_init(&root);
+    wui_tk_widget_init(&button.widget, &MODAL_OPS, &button);
+    wui_tk_widget_init(&first_row.widget, &MODAL_OPS, &first_row);
+    wui_tk_widget_init(&last_row.widget, &MODAL_OPS, &last_row);
+    wui_tk_widget_init(&second_row.widget, &MODAL_OPS, &second_row);
+    wui_tk_widget_init(&first_modal, NULL, NULL);
+    wui_tk_widget_init(&second_modal, NULL, NULL);
+    wui_tk_widget_set_focusable(&button.widget, true);
+    wui_tk_widget_set_focusable(&first_row.widget, true);
+    wui_tk_widget_set_focusable(&last_row.widget, true);
+    wui_tk_widget_set_focusable(&second_row.widget, true);
+    assert(wui_tk_widget_add_child(&root.widget, &button.widget));
+    assert(wui_tk_widget_add_child(&first_modal, &first_row.widget));
+    assert(wui_tk_widget_add_child(&first_modal, &last_row.widget));
+    assert(wui_tk_widget_add_child(&second_modal, &second_row.widget));
+    wui_tk_widget_set_modal(&first_modal, true);
+    wui_tk_widget_set_modal(&second_modal, true);
+
+    wui_tk_surface surface = {0};
+    wui_tk_surface_init(&surface, NULL, NULL);
+    wui_tk_surface_set_root(&surface, &root.widget);
+    wui_tk_surface_set_scale(&surface, (wui_tk_css_scale_ctx){
+        .dpi_scale = 1.0f,
+        .cell_w = 8.0f,
+        .cell_h = 16.0f,
+    });
+    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(100, 80));
+    wui_tk_surface_prepare(&surface);
+    wui_tk_surface_focus(&surface, &button.widget);
+    assert(button.focus_in == 1);
+
+    /* Each modal takes the focus, and it gives the focus back in reverse order. */
+    assert(wui_tk_surface_add_overlay(&surface, &first_modal));
+    assert(wui_tk_surface_focused(&surface) == &first_row.widget);
+    wui_tk_surface_focus(&surface, &last_row.widget);
+    assert(wui_tk_surface_add_overlay(&surface, &second_modal));
+    assert(wui_tk_surface_focused(&surface) == &second_row.widget);
+    assert(button.focus_out == 1 && last_row.focus_out == 1);
+
+    /* The top modal gives the focus back to the widget that it took it from,
+     * not to the widget below the first modal. */
+    assert(wui_tk_surface_remove_overlay(&surface, &second_modal));
+    assert(wui_tk_surface_focused(&surface) == &last_row.widget);
+    assert(wui_tk_surface_has_modal(&surface));
+    assert(wui_tk_surface_remove_overlay(&surface, &first_modal));
+    assert(wui_tk_surface_focused(&surface) == &button.widget);
+    assert(!wui_tk_surface_has_modal(&surface));
+
+    /* A modal can close below the top one. */
+    assert(wui_tk_surface_add_overlay(&surface, &first_modal));
+    assert(wui_tk_surface_focused(&surface) == &first_row.widget);
+    wui_tk_surface_focus(&surface, &last_row.widget);
+    assert(wui_tk_surface_add_overlay(&surface, &second_modal));
+    assert(wui_tk_surface_focused(&surface) == &second_row.widget);
+    assert(wui_tk_surface_remove_overlay(&surface, &first_modal));
+    assert(wui_tk_surface_has_modal(&surface));
+    assert(wui_tk_surface_focused(&surface) == &second_row.widget);
+    assert(wui_tk_surface_remove_overlay(&surface, &second_modal));
+    assert(!wui_tk_surface_has_modal(&surface));
+    assert(wui_tk_surface_focused(&surface) == &button.widget);
+
+    /* Dialogs that stop being modal give the focus back in the same way. */
+    assert(wui_tk_surface_add_overlay(&surface, &first_modal));
+    assert(wui_tk_surface_focused(&surface) == &first_row.widget);
+    wui_tk_surface_focus(&surface, &last_row.widget);
+    assert(wui_tk_surface_add_overlay(&surface, &second_modal));
+    assert(wui_tk_surface_focused(&surface) == &second_row.widget);
+    wui_tk_widget_set_modal(&first_modal, false);
+    assert(wui_tk_surface_focused(&surface) == &second_row.widget);
+    wui_tk_widget_set_modal(&second_modal, false);
+    assert(!wui_tk_surface_has_modal(&surface));
+    assert(wui_tk_surface_focused(&surface) == &button.widget);
+
+    wui_tk_surface_destroy(&surface);
+    wui_tk_widget_destroy(&root.widget);
+    wui_tk_widget_destroy(&first_modal);
+    wui_tk_widget_destroy(&second_modal);
+}
+
+struct post_probe {
+    int runs;
+    bool ran_busy;
+    wui_tk_widget widget;
+};
+
+static void post_run(wui_tk_surface *surface, void *userdata) {
+    struct post_probe *probe = userdata;
+    probe->runs++;
+    probe->ran_busy = wui_tk_surface_busy(surface);
+}
+
+static bool post_press(wui_tk_widget *widget, const wui_tk_ui_event *event) {
+    struct post_probe *probe = widget->userdata;
+    if (event->kind != WUI_TK_EVENT_KEY) {
+        return false;
+    }
+    /* The surface is busy during dispatch, so a handler posts its work
+     * instead of freeing a widget. */
+    assert(wui_tk_surface_busy(wui_tk_widget_surface(widget)));
+    assert(wui_tk_surface_post(wui_tk_widget_surface(widget), post_run, probe));
+    return true;
+}
+
+static bool post_handler(wui_tk_widget *widget, const wui_tk_ui_event *event, void *userdata) {
+    (void)userdata;
+    return post_press(widget, event);
+}
+
+static const wui_tk_widget_ops POST_OPS = {
+    .name = "post-probe",
+    .event = post_press,
+};
+
+static void surface_post_runs_after_dispatch_test(void) {
+    struct post_probe probe = {0};
+    wui_tk_widget_init(&probe.widget, &POST_OPS, &probe);
+    wui_tk_widget_set_focusable(&probe.widget, true);
+
+    wui_tk_surface surface = {0};
+    wui_tk_surface_init(&surface, NULL, NULL);
+    wui_tk_surface_set_root(&surface, &probe.widget);
+    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(100, 80));
+    wui_tk_surface_prepare(&surface);
+
+    wui_tk_ui_event key = wui_tk_ui_event_key(
+        (wui_tk_key_event){
+            .key = WUI_TK_UI_KEY_CHAR,
+            .text = 'k',
+        },
+        0);
+    assert(wui_tk_surface_dispatch(&surface, &key));
+    assert(probe.runs == 1 && !probe.ran_busy);
+
+    /* An idle surface runs the function at once. */
+    assert(wui_tk_surface_post(&surface, post_run, &probe));
+    assert(probe.runs == 2);
+
+    /* A post from the dispatch runs when the dispatch ends. */
+    wui_tk_widget_set_event_handler(&probe.widget, post_handler, &probe);
+    assert(wui_tk_surface_dispatch(&surface, &key));
+    assert(wui_tk_surface_busy(&surface) == false);
+    wui_tk_surface_destroy(&surface);
+    assert(wui_tk_surface_root(&surface) == NULL);
+    assert(wui_tk_surface_overlay_count(&surface) == 0);
+    wui_tk_widget_destroy(&probe.widget);
+}
+
+static bool drop_over_event(wui_tk_widget *widget, const wui_tk_ui_event *event, void *userdata) {
+    (void)widget;
+    (void)userdata;
+    return event->kind == WUI_TK_EVENT_DRAG_OVER;
+}
+
+static void drag_hover_leave_once_test(void) {
+    wui_tk_surface surface = {0};
+    wui_tk_surface_init(&surface, NULL, NULL);
+    wui_tk_widget a = {0}, b = {0};
+    bool enter = false;
+    assert(!wui_tk_surface_drag_hover(&surface, &a, &enter) && enter);
+    assert(!wui_tk_surface_drag_hover(&surface, &a, &enter) && !enter);
+    assert(wui_tk_surface_drag_target(&surface) == &a);
+    assert(wui_tk_surface_drag_hover(&surface, &b, &enter) == &a && enter);
+    assert(wui_tk_surface_drag_target(&surface) == &b);
+    assert(wui_tk_surface_drag_hover(&surface, NULL, &enter) == &b);
+    assert(wui_tk_surface_drag_target(&surface) == NULL);
+    assert(!wui_tk_surface_drag_hover(&surface, NULL, &enter));
+    wui_tk_surface_destroy(&surface);
+}
+
+static void drop_target_clears_on_leave_test(void) {
+    wui_tk_surface surface = {0};
+    wui_tk_surface_init(&surface, NULL, NULL);
+    wui_tk_widget root = {0};
+    wui_tk_widget_init(&root, NULL, NULL);
+    assert(wui_tk_surface_set_root(&surface, &root));
+
+    wui_tk_widget *target = malloc(sizeof *target);
+    assert(target);
+    wui_tk_widget_init(target, NULL, NULL);
+    wui_tk_widget_set_event_handler(target, drop_over_event, NULL);
+    assert(wui_tk_widget_add_child(&root, target));
+
+    bool enter = false;
+    assert(!wui_tk_surface_drag_hover(&surface, target, &enter) && enter);
+    assert(wui_tk_surface_drag_target(&surface) == target);
+
+    wui_tk_widget_destroy(target);
+    free(target);
+
+    wui_tk_ui_event over = { .kind = WUI_TK_EVENT_DRAG_OVER };
+    wui_tk_widget *stale = wui_tk_surface_drag_target(&surface);
+    if (stale) {
+        wui_tk_widget_event(stale, &over);
+    }
+    assert(wui_tk_surface_drag_target(&surface) == NULL);
+
+    wui_tk_surface_destroy(&surface);
+    wui_tk_widget_destroy(&root);
+}
+
+struct pointer_probe {
+    int motions;
+    int leaves;
+};
+
+static bool pointer_probe_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
+    struct pointer_probe *probe = widget->userdata;
+    if (event->kind != WUI_TK_EVENT_POINTER) {
+        return false;
+    }
+    if (event->data.pointer.kind == WUI_TK_POINTER_MOTION) {
+        probe->motions++;
+    }
+    if (event->data.pointer.kind == WUI_TK_POINTER_LEAVE) {
+        probe->leaves++;
+    }
+    return true;
+}
+
+static const wui_tk_widget_ops POINTER_PROBE_OPS = {
+    .name = "pointer-probe",
+    .event = pointer_probe_event,
+};
+
+static void hover_leave_skips_a_destroyed_subtree_test(void) {
+    for (int destroy = 0; destroy < 2; destroy++) {
+        wui_tk_surface surface = {0};
+        wui_tk_surface_init(&surface, NULL, NULL);
+        wui_tk_widget root = {0}, parent = {0};
+        struct pointer_probe probe = {0};
+        wui_tk_widget child = {0};
+        wui_tk_widget_init(&root, NULL, NULL);
+        wui_tk_widget_init(&parent, NULL, NULL);
+        wui_tk_widget_init(&child, &POINTER_PROBE_OPS, &probe);
+        wui_tk_widget_set_fixed_size(&child, wui_tk_vec2i_make(40, 40));
+        assert(wui_tk_widget_add_child(&root, &parent));
+        assert(wui_tk_widget_add_child(&parent, &child));
+        assert(wui_tk_surface_set_root(&surface, &root));
+        wui_tk_surface_resize(&surface, wui_tk_vec2i_make(100, 100));
+        wui_tk_surface_prepare(&surface);
+        wui_tk_ui_event move = wui_tk_ui_event_pointer(
+            (wui_tk_pointer_event){
+                .kind = WUI_TK_POINTER_MOTION,
+                .pos = { .x = 10, .y = 10 },
+            },
+            0);
+        wui_tk_surface_dispatch(&surface, &move);
+        assert(probe.motions == 1 && probe.leaves == 0);
+
+        if (destroy) {
+            wui_tk_widget_destroy(&parent);
+            assert(probe.leaves == 0);
+        } else {
+            assert(wui_tk_widget_remove_child(&root, &parent));
+            assert(probe.leaves == 1);
+        }
+        wui_tk_surface_dispatch(&surface, &move);
+        assert(probe.leaves == (destroy ? 0 : 1));
+        wui_tk_surface_destroy(&surface);
+        wui_tk_widget_destroy(&child);
+        wui_tk_widget_destroy(&parent);
+        wui_tk_widget_destroy(&root);
+    }
+}
+
+int main(void) {
+    surface_post_runs_after_dispatch_test();
+    overlay_layer_test();
+    overlay_growth_test();
+    overlay_modal_focus_test();
+    nested_modal_focus_test();
+    measurement_change_requests_another_frame_test();
+    independent_surfaces_test();
+    primary_and_text_input_host_test();
+    style_application_grow_test();
+    hover_restyle_test();
+    update_cycle_test();
+    zero_size_retains_layout_test();
+    destroy_releases_focus_capture_test();
+    destroy_detaches_external_root_test();
+    set_scale_rescales_styled_size_test();
+    nested_scale_change_keeps_text_visible_test();
+    zero_surface_test();
+    drag_hover_leave_once_test();
+    drop_target_clears_on_leave_test();
+    hover_leave_skips_a_destroyed_subtree_test();
+    wui_tk_ui_shutdown();
+    return 0;
+}

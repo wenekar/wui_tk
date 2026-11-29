@@ -222,3 +222,45 @@ bool wui_tk_gpu_surface_supports_mailbox(const wui_tk_gpu_context *ctx, void *vk
     (void)vk_surface;
     return false;
 }
+
+bool wui_tk_gpu_get_native_handles(
+    const wui_tk_gpu_context *ctx, wui_tk_gpu_native_handles *out) {
+    (void)ctx;
+    if (out) {
+        *out = (wui_tk_gpu_native_handles){0};
+    }
+    return false;
+}
+
+bool wui_tk_gpu_idle(wui_tk_gpu_context *ctx) {
+    (void)ctx;
+    return true;
+}
+
+#ifdef WUI_TK_ENABLE_CELL_GRID
+
+wui_tk_gpu_grid_status wui_tk_gpu_draw_grid_frame(
+    wui_tk_gpu_context *ctx, struct wui_tk_framebuffer *fb,
+    struct wui_tk_grid_surface *surface, const wui_tk_gpu_grid_frame *frame) {
+    (void)ctx;
+    (void)fb;
+    (void)surface;
+    (void)frame;
+    return WUI_TK_GPU_GRID_UNUSED;
+}
+
+wui_tk_gpu_grid_status wui_tk_gpu_present_pixels(
+    wui_tk_gpu_context *ctx, struct wui_tk_grid_surface *surface,
+    const struct wui_tk_framebuffer *fb, const struct wui_tk_damage *damage) {
+    (void)ctx;
+    (void)surface;
+    (void)fb;
+    (void)damage;
+    return WUI_TK_GPU_GRID_UNUSED;
+}
+
+void wui_tk_gpu_grid_surface_free(void *gpu_state) {
+    (void)gpu_state;
+}
+
+#endif /* WUI_TK_ENABLE_CELL_GRID */

@@ -64,6 +64,9 @@ WUI_TK_EXPORT wui_tk_color wui_tk_color_lerp(wui_tk_color from, wui_tk_color to,
 /* Returns c with its alpha channel multiplied by alpha clamped to [0, 1]. */
 WUI_TK_EXPORT wui_tk_color wui_tk_color_with_alpha(wui_tk_color c, float alpha);
 
+/* Returns c with its alpha channel scaled by opacity clamped to [0, 1]. */
+WUI_TK_EXPORT wui_tk_color wui_tk_color_scale_alpha(wui_tk_color c, float opacity);
+
 /* Moves RGB channels of c toward white by amount clamped to [0, 1], preserving alpha. */
 WUI_TK_EXPORT wui_tk_color wui_tk_color_lighten(wui_tk_color c, float amount);
 
@@ -75,6 +78,56 @@ WUI_TK_EXPORT float wui_tk_relative_luminance(wui_tk_color c);
 
 /* Returns WCAG 2.1 contrast ratio in [1, 21] between two opaque sRGB colors. */
 WUI_TK_EXPORT float wui_tk_contrast_ratio(wui_tk_color a, wui_tk_color b);
+
+/* Global IEC 61966-2-1 sRGB/linear lookup tables initialized by wui_tk_srgb_build_luts(). */
+WUI_TK_EXPORT extern uint16_t wui_tk_srgb_to_linear[258];
+WUI_TK_EXPORT extern uint8_t wui_tk_srgb_from_linear[65540];
+
+/* Initializes the global IEC 61966-2-1 sRGB/linear lookup tables idempotently and thread-safely. */
+WUI_TK_EXPORT void wui_tk_srgb_build_luts(void);
+
+/* Linear-light blends 8-bit foreground channel fg over background channel bg at coverage alpha [0, 255].
+ * Caller must have ensured wui_tk_srgb_build_luts() ran before calling. */
+static inline uint8_t wui_tk_blend_channel_lut(uint8_t fg, uint8_t bg, uint8_t alpha) {
+    uint32_t t = (uint32_t)wui_tk_srgb_to_linear[fg] * (uint32_t)alpha +
+                 (uint32_t)wui_tk_srgb_to_linear[bg] * (255u - (uint32_t)alpha) + 127u;
+    uint32_t d = (uint32_t)(((uint64_t)t * UINT64_C(0x808081)) >> 31);
+    return wui_tk_srgb_from_linear[d];
+}
+
+/* Returns max(a, b, c). */
+static inline uint32_t wui_tk_blend_max3(uint32_t a, uint32_t b, uint32_t c) {
+    uint32_t m = a > b ? a : b;
+    return m > c ? m : c;
+}
+
+/* Computes Porter-Duff Over output alpha for background alpha bg_a and coverage alpha a. */
+static inline uint32_t wui_tk_blend_out_alpha(uint32_t bg_a, uint32_t a) {
+    return bg_a == 255u ? 255u : a + (bg_a * (255u - a) + 127u) / 255u;
+}
+
+/* Linear-light blends 8-bit foreground channel fg over background channel bg at coverage alpha [0, 255]. */
+WUI_TK_EXPORT uint8_t wui_tk_blend_channel_u8(uint8_t fg, uint8_t bg, uint8_t alpha);
+
+/* Returns 16-bit linear luminance [0, 65535] for packed 0xAARRGGBB color rgb. */
+WUI_TK_EXPORT uint32_t wui_tk_blend_lum16_u32(uint32_t rgb);
+
+/* Adjusts alpha coverage to compensate for sRGB gamma perception between linear fg_l and bg_l. */
+WUI_TK_EXPORT uint8_t wui_tk_blend_correct_coverage_u8(int32_t fg_l, int32_t bg_l, uint8_t alpha);
+
+/* Adjusts coverage cov to compensate for sRGB gamma perception between 8-bit sRGB channels fg_c and bg_c. */
+WUI_TK_EXPORT uint8_t wui_tk_blend_correct_channel_u8(int32_t fg_c, int32_t bg_c, uint8_t cov);
+
+/* Linear-light blends packed 0xAARRGGBB fg over bg using RGB subpixel coverages. */
+WUI_TK_EXPORT uint32_t wui_tk_blend_subpx_u32(
+    uint32_t fg, uint32_t bg, uint8_t subpx_r, uint8_t subpx_g, uint8_t subpx_b);
+
+/* Linear-light blends packed 0xAARRGGBB fg over bg using precomputed linear luminances and alpha. */
+WUI_TK_EXPORT uint32_t wui_tk_blend_px_lum_u32(
+    uint32_t fg, uint32_t bg, int32_t fg_l, int32_t bg_l, uint8_t alpha);
+
+/* Linear-light blends packed 0xAARRGGBB fg over bg at scalar coverage alpha [0, 255]. */
+WUI_TK_EXPORT uint32_t wui_tk_blend_px_u32(uint32_t fg, uint32_t bg, uint8_t alpha);
 
 #ifdef __cplusplus
 }

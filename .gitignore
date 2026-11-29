@@ -10,3 +10,5 @@ compile_commands.json
 *.spv
 __pycache__/
 .DS_Store
+subprojects/packagecache/
+subprojects/accesskit-c-*/

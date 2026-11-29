@@ -65,6 +65,7 @@ typedef struct wui_tk_vk_fns {
     PFN_vkCreateDescriptorSetLayout CreateDescriptorSetLayout;
     PFN_vkDestroyDescriptorSetLayout DestroyDescriptorSetLayout;
     PFN_vkAllocateDescriptorSets AllocateDescriptorSets;
+    PFN_vkFreeDescriptorSets FreeDescriptorSets;
     PFN_vkUpdateDescriptorSets UpdateDescriptorSets;
     PFN_vkCreatePipelineLayout CreatePipelineLayout;
     PFN_vkDestroyPipelineLayout DestroyPipelineLayout;
@@ -91,6 +92,7 @@ typedef struct wui_tk_vk_fns {
     PFN_vkCmdSetScissor CmdSetScissor;
     PFN_vkCmdPushConstants CmdPushConstants;
     PFN_vkCmdBindDescriptorSets CmdBindDescriptorSets;
+    PFN_vkCmdBindVertexBuffers CmdBindVertexBuffers;
     PFN_vkCmdBindPipeline CmdBindPipeline;
     PFN_vkCmdDraw CmdDraw;
     PFN_vkCreateSemaphore CreateSemaphore;
@@ -284,6 +286,10 @@ struct wui_tk_gpu_context {
     uint32_t scratch_transforms_cap;
     wui_tk_xform *scratch_xforms;
     uint32_t scratch_xforms_cap;
+
+#ifdef WUI_TK_ENABLE_CELL_GRID
+    struct wui_tk_vk_grid_state *grid;
+#endif
 };
 
 /* ---- device.c helpers ---- */
@@ -309,5 +315,12 @@ void wui_tk_vk_record_image_barrier(wui_tk_gpu_context *ctx, VkCommandBuffer cmd
 
 bool wui_tk_vk_target_ensure_swapchain(wui_tk_gpu_target *target, uint32_t req_w, uint32_t req_h);
 void wui_tk_vk_target_destroy_swapchain(wui_tk_gpu_target *target);
+
+#ifdef WUI_TK_ENABLE_CELL_GRID
+/* ---- grid_frame.c helpers ---- */
+
+void wui_tk_vk_grid_destroy(wui_tk_gpu_context *ctx);
+void wui_tk_vk_grid_idle(wui_tk_gpu_context *ctx);
+#endif
 
 #endif /* WUI_TK_RENDER_GPU_VULKAN_INTERNAL_H */

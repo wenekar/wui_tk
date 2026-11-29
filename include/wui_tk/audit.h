@@ -6,6 +6,7 @@
 #include "wui_tk/arena.h"
 #include "wui_tk/geom.h"
 #include "wui_tk/imm.h"
+#include "wui_tk/platform.h"
 #include "wui_tk/scene.h"
 #include "wui_tk/str.h"
 #include "wui_tk/types.h"
@@ -14,6 +15,9 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+struct wui_tk_widget;
+struct wui_tk_surface;
 
 /* Standard UI scale factors tested by the 4-scale centering and button audits. */
 #define WUI_TK_AUDIT_SCALE_COUNT 4u
@@ -323,6 +327,137 @@ WUI_TK_EXPORT wui_tk_status wui_tk_audit_write_button_report(
 WUI_TK_EXPORT wui_tk_str wui_tk_audit_scene_lint_to_json(
     const wui_tk_scene_lint_report *report,
     wui_tk_arena *arena);
+
+/* ---------------------------------------------------------------------------
+ * Retained widget tree inspection, sub-parts, selector queries, and overlays
+ * --------------------------------------------------------------------------- */
+
+/* One named sub-rectangle reported by widget debug_parts for hit/lint inspection. */
+typedef struct wui_tk_debug_part_item {
+    const char *name;
+    char *text;
+    wui_tk_rect2i rect;
+    int32_t index;
+} wui_tk_debug_part_item;
+
+/* Dynamic collection of debug sub-parts. Zero-initialized {0} is valid empty. */
+typedef struct wui_tk_debug_parts {
+    wui_tk_debug_part_item *items;
+    int32_t n;
+    int32_t cap;
+} wui_tk_debug_parts;
+
+WUI_TK_EXPORT void wui_tk_debug_parts_free(wui_tk_debug_parts *parts);
+WUI_TK_EXPORT void wui_tk_debug_part(
+    wui_tk_debug_parts *out,
+    const char *name,
+    int32_t index,
+    wui_tk_rect2i rect);
+WUI_TK_EXPORT void wui_tk_debug_part_text(
+    wui_tk_debug_parts *out,
+    const char *name,
+    int32_t index,
+    wui_tk_rect2i rect,
+    const char *text,
+    size_t len);
+WUI_TK_EXPORT void wui_tk_debug_collect_parts(
+    const struct wui_tk_widget *widget,
+    wui_tk_debug_parts *out);
+
+/* View bundle inspected by retained debug tree/hit/scene/lint routines. */
+typedef struct wui_tk_debug_view {
+    const char *name;
+    const struct wui_tk_widget *root;
+    const struct wui_tk_surface *surface;
+    const wui_tk_scene *scene;
+} wui_tk_debug_view;
+
+WUI_TK_EXPORT const char *wui_tk_debug_type_name(const struct wui_tk_widget *widget);
+WUI_TK_EXPORT const struct wui_tk_widget *wui_tk_debug_find(
+    const struct wui_tk_widget *root,
+    const char *selector);
+WUI_TK_EXPORT bool wui_tk_debug_path(
+    const struct wui_tk_widget *root,
+    const struct wui_tk_widget *widget,
+    char *buf,
+    size_t cap);
+WUI_TK_EXPORT const struct wui_tk_widget *wui_tk_debug_widget_at(
+    const struct wui_tk_widget *root,
+    wui_tk_vec2i p);
+WUI_TK_EXPORT const struct wui_tk_widget *wui_tk_debug_op_owner(
+    const wui_tk_debug_view *view,
+    int32_t op_index);
+WUI_TK_EXPORT wui_tk_rect2i wui_tk_debug_text_box(
+    const wui_tk_scene *scene,
+    const wui_tk_scene_op *op);
+
+WUI_TK_EXPORT void wui_tk_debug_write_tree(
+    wui_tk_json_writer *j,
+    const wui_tk_debug_view *view,
+    const struct wui_tk_widget *start,
+    int32_t max_depth);
+WUI_TK_EXPORT void wui_tk_debug_write_widget(
+    wui_tk_json_writer *j,
+    const wui_tk_debug_view *view,
+    const struct wui_tk_widget *widget);
+WUI_TK_EXPORT void wui_tk_debug_write_hit(
+    wui_tk_json_writer *j,
+    const wui_tk_debug_view *view,
+    wui_tk_vec2i p);
+WUI_TK_EXPORT void wui_tk_debug_write_scene(
+    wui_tk_json_writer *j,
+    const wui_tk_debug_view *view,
+    const struct wui_tk_widget *filter);
+
+typedef enum wui_tk_debug_lint_kind {
+    WUI_TK_DEBUG_LINT_V_CENTER = 0,
+    WUI_TK_DEBUG_LINT_OVERFLOW = 1,
+    WUI_TK_DEBUG_LINT_ROW = 2
+} wui_tk_debug_lint_kind;
+
+typedef struct wui_tk_debug_lint {
+    const struct wui_tk_widget *owner;
+    wui_tk_rect2i text_box;
+    wui_tk_rect2i surface;
+    uint32_t kind;
+    int32_t op;
+    int32_t other_op;
+    int32_t offset;
+} wui_tk_debug_lint;
+
+WUI_TK_EXPORT int32_t wui_tk_debug_lint_scene(
+    const wui_tk_debug_view *view,
+    wui_tk_debug_lint *out,
+    int32_t cap);
+WUI_TK_EXPORT void wui_tk_debug_write_lint(
+    wui_tk_json_writer *j,
+    const wui_tk_debug_view *view);
+
+typedef enum wui_tk_debug_overlay_flags {
+    WUI_TK_DEBUG_OVERLAY_BOUNDS = 1 << 0,
+    WUI_TK_DEBUG_OVERLAY_BOX    = 1 << 1,
+    WUI_TK_DEBUG_OVERLAY_TEXT   = 1 << 2,
+    WUI_TK_DEBUG_OVERLAY_PARTS  = 1 << 3,
+    WUI_TK_DEBUG_OVERLAY_LABEL  = 1 << 4,
+    WUI_TK_DEBUG_OVERLAY_LINT   = 1 << 5
+} wui_tk_debug_overlay_flags;
+
+#define WUI_TK_DEBUG_OVERLAY_DEFAULT \
+    (WUI_TK_DEBUG_OVERLAY_BOUNDS | WUI_TK_DEBUG_OVERLAY_BOX | \
+     WUI_TK_DEBUG_OVERLAY_PARTS | WUI_TK_DEBUG_OVERLAY_LABEL | \
+     WUI_TK_DEBUG_OVERLAY_LINT)
+
+typedef struct wui_tk_debug_overlay {
+    const struct wui_tk_widget *selected;
+    wui_tk_vec2i pointer;
+    unsigned flags;
+    bool has_pointer;
+} wui_tk_debug_overlay;
+
+WUI_TK_EXPORT bool wui_tk_debug_overlay_append(
+    wui_tk_scene *scene,
+    const wui_tk_debug_view *view,
+    const wui_tk_debug_overlay *overlay);
 
 #ifdef __cplusplus
 }

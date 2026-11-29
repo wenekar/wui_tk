@@ -45,10 +45,10 @@ test "wui_tk_xform zero initialization and translation" {
     try std.testing.expectApproxEqAbs(@as(f32, 4.0), moved.y, 1e-6);
 }
 
-test "wui_tk v0.0.2 version, uax29, chrome, and flex" {
+test "wui_tk v0.0.3 version, uax29, chrome, and flex" {
     try std.testing.expectEqual(@as(c_int, 0), c.WUI_TK_VERSION_MAJOR);
     try std.testing.expectEqual(@as(c_int, 0), c.WUI_TK_VERSION_MINOR);
-    try std.testing.expectEqual(@as(c_int, 2), c.WUI_TK_VERSION_PATCH);
+    try std.testing.expectEqual(@as(c_int, 3), c.WUI_TK_VERSION_PATCH);
 
     const sample = c.wui_tk_str_from("hello world", 11);
     try std.testing.expectEqual(@as(usize, 6), c.wui_tk_utf8_next_word(sample, 0));

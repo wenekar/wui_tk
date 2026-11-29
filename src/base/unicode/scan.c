@@ -2,6 +2,7 @@
 
 #include "base/unicode.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 #define WUI_TK_UTF8_3BYTE_MIN 0x800u
@@ -240,6 +241,16 @@ size_t wui_tk_utf8_sanitize(char *dst, size_t cap, wui_tk_str src) {
     }
     dst[out_len] = '\0';
     return out_len;
+}
+
+char *wui_tk_utf8_sanitize_dup(wui_tk_str src) {
+    size_t cap = src.len + 1u;
+    char *dst = (char *)malloc(cap);
+    if (!dst) {
+        return NULL;
+    }
+    (void)wui_tk_utf8_sanitize(dst, cap, src);
+    return dst;
 }
 
 int wui_tk_utf8_cell_width(wui_tk_str s) {

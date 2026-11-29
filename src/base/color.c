@@ -95,6 +95,17 @@ wui_tk_color wui_tk_color_with_alpha(wui_tk_color c, float alpha) {
     return wui_tk_rgba(c.r, c.g, c.b, float_to_u8(scaled));
 }
 
+wui_tk_color wui_tk_color_scale_alpha(wui_tk_color c, float opacity) {
+    if (!(opacity > 0.0f)) {
+        return wui_tk_rgba(c.r, c.g, c.b, 0u);
+    }
+    if (opacity >= 1.0f) {
+        return c;
+    }
+    uint8_t a = (uint8_t)((float)c.a * opacity + 0.5f);
+    return wui_tk_rgba(c.r, c.g, c.b, a);
+}
+
 wui_tk_color wui_tk_color_lighten(wui_tk_color c, float amount) {
     float u = clamp01(amount);
     float r = (float)c.r / 255.0f;

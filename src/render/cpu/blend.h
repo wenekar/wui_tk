@@ -19,13 +19,8 @@ static inline void wui_tk_srgb_ensure_luts(void) {
 }
 
 static inline unsigned wui_tk_blend_channel(unsigned fg, unsigned bg, unsigned a) {
-    fg &= 0xFFu;
-    bg &= 0xFFu;
     wui_tk_srgb_ensure_luts();
-    unsigned t = wui_tk_srgb_to_linear[fg] * a +
-                 wui_tk_srgb_to_linear[bg] * (255u - a) + 127u;
-    unsigned d = (unsigned)(((uint64_t)t * 0x808081ull) >> 31);
-    return wui_tk_srgb_from_linear[d];
+    return wui_tk_blend_channel_lut((uint8_t)fg, (uint8_t)bg, (uint8_t)a);
 }
 
 static inline unsigned wui_tk_blend_lum16(uint32_t rgb) {
@@ -82,15 +77,6 @@ static inline uint8_t wui_tk_blend_correct_channel(int fg_c, int bg_c, uint8_t c
         return cov;
     }
     return wui_tk_srgb_coverage(fg_c & 0xFF, bg_c & 0xFF, cov);
-}
-
-static inline unsigned wui_tk_blend_max3(unsigned a, unsigned b, unsigned c) {
-    unsigned m = a > b ? a : b;
-    return m > c ? m : c;
-}
-
-static inline unsigned wui_tk_blend_out_alpha(unsigned bg_a, unsigned a) {
-    return bg_a == 255u ? 255u : a + (bg_a * (255u - a) + 127u) / 255u;
 }
 
 static inline uint32_t wui_tk_blend_subpx(uint32_t fg, uint32_t bg,

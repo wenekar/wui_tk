@@ -68,7 +68,11 @@ typedef enum wui_tk_cursor {
     WUI_TK_CURSOR_RESIZE_NESW = 5,
     WUI_TK_CURSOR_RESIZE_NWSE = 6,
     WUI_TK_CURSOR_HAND = 7,
-    WUI_TK_CURSOR_NOT_ALLOWED = 8
+    WUI_TK_CURSOR_NOT_ALLOWED = 8,
+    WUI_TK_CURSOR_NONE = 9,
+    WUI_TK_CURSOR_CROSSHAIR = 10,
+    WUI_TK_CURSOR_GRAB = 11,
+    WUI_TK_CURSOR_AUTO = 12
 } wui_tk_cursor;
 
 /* Keyboard modifier bit flags combined in input masks. */
@@ -107,6 +111,29 @@ struct wui_tk_slice;
 /* Returns a static null-terminated ASCII label for a status code.
  * The returned string has static storage duration and must not be freed or modified. */
 WUI_TK_EXPORT const char *wui_tk_status_string(wui_tk_status status);
+
+#define WUI_TK_MS_TO_NS(ms) ((uint64_t)(ms) * UINT64_C(1000000))
+#define WUI_TK_US_TO_NS(us) ((uint64_t)(us) * UINT64_C(1000))
+
+/* Returns monotonic clock time in nanoseconds. */
+WUI_TK_EXPORT uint64_t wui_tk_time_now_ns(void);
+
+/* Returns monotonic clock time in milliseconds. */
+WUI_TK_EXPORT uint32_t wui_tk_time_now_ms(void);
+
+/* Expands buffer *buf to hold at least need elements of elem bytes and updates *cap.
+ * Returns false when allocation fails or capacity overflows uint32_t / size_t. */
+WUI_TK_EXPORT bool wui_tk_grow(void *buf, uint32_t *cap, uint32_t need, size_t elem);
+
+/* Expands buffer *buf to hold at least need elements of elem bytes and updates *cap.
+ * Returns false when need is negative, allocation fails, or capacity overflows int / size_t. */
+WUI_TK_EXPORT bool wui_tk_grow_i32(void *buf, int *cap, int need, size_t elem);
+
+#define WUI_TK_GROW(arr, cap, need) \
+    wui_tk_grow(&(arr), &(cap), (need), sizeof(*(arr)))
+
+#define WUI_TK_GROW_I32(arr, cap, need) \
+    wui_tk_grow_i32(&(arr), &(cap), (need), sizeof(*(arr)))
 
 #ifdef __cplusplus
 }

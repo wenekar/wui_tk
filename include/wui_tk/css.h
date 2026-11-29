@@ -9,6 +9,9 @@
 #include "wui_tk/str.h"
 #include "wui_tk/types.h"
 
+#include <limits.h>
+#include <math.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -254,6 +257,24 @@ WUI_TK_EXPORT wui_tk_status wui_tk_css_parse_deferred(
 /* Appends rules and custom properties from src into dst and resolves deferred var() entries. */
 WUI_TK_EXPORT wui_tk_status wui_tk_css_sheet_append(wui_tk_css_sheet *dst, const wui_tk_css_sheet *src);
 
+/* Populates sheet with the embedded core UI rules from assets/ui/core.css. */
+WUI_TK_EXPORT void wui_tk_css_init_default(wui_tk_css_sheet *sheet);
+
+/* Returns the shared default core stylesheet (lazily initialized, valid until wui_tk_css_shutdown). */
+WUI_TK_EXPORT const wui_tk_css_sheet *wui_tk_css_default_sheet(void);
+
+/* Releases the shared default core stylesheet. */
+WUI_TK_EXPORT void wui_tk_css_shutdown(void);
+
+/* Returns the number of compiled rules in sheet. */
+WUI_TK_EXPORT size_t wui_tk_css_sheet_rule_count(const wui_tk_css_sheet *sheet);
+
+/* Returns true when sheet includes the embedded core UI defaults. */
+WUI_TK_EXPORT bool wui_tk_css_sheet_has_defaults(const wui_tk_css_sheet *sheet);
+
+/* Marks whether sheet already accounts for core UI defaults (suppressing implicit core.css merge). */
+WUI_TK_EXPORT void wui_tk_css_sheet_set_has_defaults(wui_tk_css_sheet *sheet, bool has_defaults);
+
 /* Populates sheet with generated base rules and custom properties derived from palette and metrics.
  * Uses WUI_TK_THEME_DARK and 1.0 default metrics when palette or metrics is NULL. */
 WUI_TK_EXPORT wui_tk_status wui_tk_css_from_palette(
@@ -362,6 +383,227 @@ static inline float wui_tk_css_effective_opacity(const wui_tk_css_style *s) {
         return 1.0f;
     }
     return wui_tk_clamp_f(s->opacity, 0.0f, 1.0f);
+}
+
+/* Returns v when finite and strictly positive, else fallback. */
+static inline float wui_tk_css_positive_or(float v, float fallback) {
+    return (isfinite(v) && v > 0.0f) ? v : fallback;
+}
+
+/* Returns dpi_scale when finite and positive, else 1.0f. */
+static inline float wui_tk_css_dpi_scale(float dpi_scale) {
+    return wui_tk_css_positive_or(dpi_scale, 1.0f);
+}
+
+/* Resolves px logical pixels to physical pixels at dpi_scale. */
+static inline int32_t wui_tk_px(float dpi_scale, int32_t px) {
+    float v = (float)px * wui_tk_css_dpi_scale(dpi_scale);
+    return (v > 0.0f && v < (float)INT32_MAX) ? (int32_t)lroundf(v) : px;
+}
+
+/* Resolves px logical pixels to physical pixels under ctx. */
+static inline int32_t wui_tk_ctx_px(const wui_tk_css_scale_ctx *ctx, int32_t px) {
+    return wui_tk_px(ctx ? ctx->dpi_scale : 0.0f, px);
+}
+
+/* Stores dpi_scale, cell_w, and cell_h in ctx when finite and strictly positive. */
+static inline void wui_tk_css_scale_set(
+    wui_tk_css_scale_ctx *ctx,
+    float dpi_scale,
+    float cell_w,
+    float cell_h) {
+    if (!ctx) {
+        return;
+    }
+    if (isfinite(dpi_scale) && dpi_scale > 0.0f) ctx->dpi_scale = dpi_scale;
+    if (isfinite(cell_w) && cell_w > 0.0f) ctx->cell_w = cell_w;
+    if (isfinite(cell_h) && cell_h > 0.0f) ctx->cell_h = cell_h;
+}
+
+/* Returns c with its alpha channel multiplied by opacity in [0, 1]. */
+static inline wui_tk_color wui_tk_color_opacity(wui_tk_color c, float opacity) {
+    if (!isfinite(opacity) || opacity <= 0.0f) {
+        c.a = 0u;
+        return c;
+    }
+    if (opacity >= 1.0f) {
+        return c;
+    }
+    uint32_t a = (uint32_t)((float)c.a * opacity + 0.5f);
+    c.a = (uint8_t)(a > 255u ? 255u : a);
+    return c;
+}
+
+/* Rounds a float pixel value to int32_t, clamping to [0, INT32_MAX] when nonnegative. */
+static inline int32_t wui_tk_css_float_to_int(float v, bool nonnegative) {
+    if (!isfinite(v)) {
+        return 0;
+    }
+    if (nonnegative && v < 0.0f) {
+        return 0;
+    }
+    if (v >= (float)INT32_MAX) {
+        return INT32_MAX;
+    }
+    if (v <= (float)INT32_MIN) {
+        return nonnegative ? 0 : INT32_MIN;
+    }
+    return (int32_t)lroundf(v);
+}
+
+/* Resolves v to whole pixels with fallback when non-positive or overflowing. */
+static inline int32_t wui_tk_css_ctx_size(
+    const wui_tk_css_scale_ctx *ctx,
+    wui_tk_css_value v,
+    float fallback) {
+    float resolved = wui_tk_css_value_resolve(v, 0.0f, fallback, ctx);
+    if (!isfinite(resolved) || resolved <= 0.0f) {
+        return (int32_t)fallback;
+    }
+    return resolved < (float)INT32_MAX ? wui_tk_css_float_to_int(resolved, true) : (int32_t)fallback;
+}
+
+/* Resolves v to a non-negative whole pixel inset. */
+static inline int32_t wui_tk_css_ctx_inset(
+    const wui_tk_css_scale_ctx *ctx,
+    wui_tk_css_value v,
+    float fallback) {
+    int32_t px = wui_tk_css_ctx_size(ctx, v, fallback);
+    return px < 0 ? 0 : px;
+}
+
+/* Resolves box edges into whole-pixel insets. */
+static inline wui_tk_insets2i wui_tk_css_ctx_insets(
+    const wui_tk_css_scale_ctx *ctx,
+    wui_tk_css_box box,
+    float fallback) {
+    wui_tk_insets2i out;
+    out.top = wui_tk_css_ctx_inset(ctx, box.edges[0], fallback);
+    out.right = wui_tk_css_ctx_inset(ctx, box.edges[1], fallback);
+    out.bottom = wui_tk_css_ctx_inset(ctx, box.edges[2], fallback);
+    out.left = wui_tk_css_ctx_inset(ctx, box.edges[3], fallback);
+    return out;
+}
+
+/* Resolves the border width on edge (0=top, 1=right, 2=bottom, 3=left) in pixels. */
+static inline int32_t wui_tk_css_border_edge(
+    const wui_tk_css_style *style,
+    const wui_tk_css_scale_ctx *scale,
+    int edge) {
+    if (!style || (style->has_flags & WUI_TK_CSS_HAS_BORDER_COLOR) == 0u) {
+        return 0;
+    }
+    if (edge >= 0 && edge < 4 &&
+        style->border_edges.edges[edge].unit != WUI_TK_CSS_UNIT_NONE &&
+        style->border_edges.edges[edge].unit != WUI_TK_CSS_UNIT_AUTO) {
+        return wui_tk_css_resolve_int(style->border_edges.edges[edge], 0.0f, 0.0f, scale, true);
+    }
+    return wui_tk_css_resolve_int(style->border_width, 0.0f, 0.0f, scale, true);
+}
+
+/* Returns the widest resolved border edge width of style in pixels (0 if no border color). */
+static inline int32_t wui_tk_css_border_width(
+    const wui_tk_css_style *style,
+    const wui_tk_css_scale_ctx *scale) {
+    int32_t width = 0;
+    for (int edge = 0; edge < 4; edge++) {
+        int32_t w = wui_tk_css_border_edge(style, scale, edge);
+        if (w > width) {
+            width = w;
+        }
+    }
+    return width;
+}
+
+/* Resolves all four border widths (top, right, bottom, left) in pixels. */
+static inline wui_tk_insets2i wui_tk_css_border_insets(
+    const wui_tk_css_style *style,
+    const wui_tk_css_scale_ctx *scale) {
+    wui_tk_insets2i out;
+    out.top = wui_tk_css_border_edge(style, scale, 0);
+    out.right = wui_tk_css_border_edge(style, scale, 1);
+    out.bottom = wui_tk_css_border_edge(style, scale, 2);
+    out.left = wui_tk_css_border_edge(style, scale, 3);
+    return out;
+}
+
+/* Resolves font-size in pixels or returns fallback when unset. */
+static inline float wui_tk_css_font_size(
+    const wui_tk_css_style *style,
+    const wui_tk_css_scale_ctx *scale,
+    float fallback) {
+    return (style && (style->has_flags & WUI_TK_CSS_HAS_FONT_SIZE) != 0u)
+        ? wui_tk_css_value_resolve(style->font_size, 0.0f, fallback, scale)
+        : fallback;
+}
+
+/* Resolves line-height in pixels (unitless multipliers use WUI_TK_CSS_UNIT_PERCENT of font-size). */
+static inline float wui_tk_css_line_height(
+    const wui_tk_css_style *style,
+    const wui_tk_css_scale_ctx *scale,
+    float fallback) {
+    if (!style || (style->has_flags & WUI_TK_CSS_HAS_LINE_HEIGHT) == 0u) {
+        return fallback;
+    }
+    if (style->line_height.unit == WUI_TK_CSS_UNIT_PERCENT) {
+        return wui_tk_css_font_size(style, scale, fallback) * (style->line_height.val / 100.0f);
+    }
+    return wui_tk_css_value_resolve(style->line_height, 0.0f, fallback, scale);
+}
+
+/* Returns CSS font-weight or fallback when unset. */
+static inline int32_t wui_tk_css_font_weight(const wui_tk_css_style *style, int32_t fallback) {
+    return (style && (style->has_flags & WUI_TK_CSS_HAS_FONT_WEIGHT) != 0u)
+        ? style->font_weight
+        : fallback;
+}
+
+/* Returns CSS font-style or fallback when unset. */
+static inline wui_tk_css_font_style wui_tk_css_font_style_or(
+    const wui_tk_css_style *style,
+    wui_tk_css_font_style fallback) {
+    return (style && (style->has_flags & WUI_TK_CSS_HAS_FONT_STYLE) != 0u)
+        ? (wui_tk_css_font_style)style->font_style
+        : fallback;
+}
+
+/* Returns CSS overflow or fallback when unset. */
+static inline wui_tk_css_overflow wui_tk_css_overflow_or(
+    const wui_tk_css_style *style,
+    wui_tk_css_overflow fallback) {
+    return (style && (style->has_flags & WUI_TK_CSS_HAS_OVERFLOW) != 0u)
+        ? (wui_tk_css_overflow)style->overflow
+        : fallback;
+}
+
+/* Returns CSS position or fallback when unset. */
+static inline wui_tk_css_position wui_tk_css_position_or(
+    const wui_tk_css_style *style,
+    wui_tk_css_position fallback) {
+    return (style && (style->has_flags & WUI_TK_CSS_HAS_POSITION) != 0u)
+        ? (wui_tk_css_position)style->position
+        : fallback;
+}
+
+/* Resolves one inset edge (0=top, 1=right, 2=bottom, 3=left) or returns fallback when unset/auto. */
+static inline int32_t wui_tk_css_inset(
+    const wui_tk_css_style *style,
+    int edge,
+    const wui_tk_css_scale_ctx *scale,
+    int32_t fallback) {
+    if (!style || edge < 0 || edge > 3 ||
+        style->inset[edge].unit == WUI_TK_CSS_UNIT_NONE ||
+        style->inset[edge].unit == WUI_TK_CSS_UNIT_AUTO) {
+        return fallback;
+    }
+    return wui_tk_css_resolve_int(style->inset[edge], 0.0f, 0.0f, scale, false);
+}
+
+/* Returns CSS z-index or fallback when unset. */
+static inline int32_t wui_tk_css_z_index(const wui_tk_css_style *style, int32_t fallback) {
+    return (style && (style->has_flags & WUI_TK_CSS_HAS_Z_INDEX) != 0u)
+        ? style->z_index
+        : fallback;
 }
 
 #ifdef __cplusplus

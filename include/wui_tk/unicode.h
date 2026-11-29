@@ -14,9 +14,29 @@
 extern "C" {
 #endif
 
+#define WUI_TK_UNICODE_DATA_VERSION "18.0.0"
+
 #define WUI_TK_UTF8_ACCEPT 0u
 #define WUI_TK_UTF8_REJECT 1u
 #define WUI_TK_UTF8_MAX_BYTES 4
+
+#define WUI_TK_GRAPHEME_MAX_LEN 20
+#define WUI_TK_GRAPHEME_HANDLE_BASE 0x7F000000u
+
+/* Returns true when cp encodes a multi-codepoint grapheme cluster handle. */
+static inline bool wui_tk_grapheme_is_handle(uint32_t cp) {
+    return cp >= WUI_TK_GRAPHEME_HANDLE_BASE;
+}
+
+/* Returns true when cp is a Unicode Regional_Indicator (U+1F1E6..U+1F1FF). */
+static inline bool wui_tk_grapheme_regional_indicator(uint32_t cp) {
+    return cp >= 0x1F1E6u && cp <= 0x1F1FFu;
+}
+
+/* Returns true when cp is an Emoji_Modifier skin-tone scalar (U+1F3FB..U+1F3FF). */
+static inline bool wui_tk_grapheme_emoji_modifier(uint32_t cp) {
+    return cp >= 0x1F3FBu && cp <= 0x1F3FFu;
+}
 
 /* Unicode 17.0.0 UAX#29 Grapheme_Cluster_Break classes. */
 typedef enum wui_tk_uax29_gcb {
@@ -130,6 +150,10 @@ WUI_TK_EXPORT size_t wui_tk_utf8_printable_span(wui_tk_str s, unsigned char hi);
 /* Copies valid UTF-8 sequences from src into dst (up to cap - 1 bytes) and null-terminates.
  * Never reads src.data when src.len == 0. Returns bytes written excluding the null byte. */
 WUI_TK_EXPORT size_t wui_tk_utf8_sanitize(char *dst, size_t cap, wui_tk_str src);
+
+/* Allocates and returns a null-terminated copy of src containing only valid UTF-8 sequences.
+ * Caller owns the returned buffer and must release it with free(). Returns NULL on OOM. */
+WUI_TK_EXPORT char *wui_tk_utf8_sanitize_dup(wui_tk_str src);
 
 /* Computes total terminal cell width of s using wui_tk_unicode_width().
  * Never reads s.data when s.len == 0. */
@@ -248,6 +272,16 @@ WUI_TK_EXPORT size_t wui_tk_utf8_cluster_next(wui_tk_str s, size_t pos, int *out
 
 /* Returns how many bytes from the start of s fit within cap_cells without splitting a cluster. */
 WUI_TK_EXPORT size_t wui_tk_utf8_fit_cells(wui_tk_str s, int cap_cells);
+
+/* Returns the byte offset nearest to rel_x pixels from the start of s given cell_advance. */
+WUI_TK_EXPORT size_t wui_tk_utf8_offset_at_x(wui_tk_str s, int32_t rel_x, int32_t cell_advance);
+
+/* Decodes one code point for painted text runs, replacing invalid/nonprintable bytes with U+FFFD (1 cell).
+ * Returns byte count [1, 4], or 0 when s is empty. */
+WUI_TK_EXPORT int wui_tk_utf8_run_next(wui_tk_str s, uint32_t *out_cp, int32_t *out_cells);
+
+/* Computes total painted cell width of s using wui_tk_utf8_run_next() semantics. */
+WUI_TK_EXPORT int32_t wui_tk_utf8_run_cells(wui_tk_str s);
 
 #ifdef __cplusplus
 }

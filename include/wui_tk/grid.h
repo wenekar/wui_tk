@@ -8,11 +8,18 @@
 #include "wui_tk/scene.h"
 #include "wui_tk/types.h"
 
+#ifdef WUI_TK_ENABLE_CELL_GRID
+#include "wui_tk/font.h"
+#include "wui_tk/str.h"
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 #ifdef WUI_TK_ENABLE_CELL_GRID
+
+struct wui_tk_renderer;
 
 /* Maximum capacity of UI damage rectangles per planned frame. */
 #define WUI_TK_GRID_MAX_UI_RECTS WUI_TK_DAMAGE_MAX_RECTS
@@ -36,6 +43,13 @@ typedef enum wui_tk_grid_cell_flag {
     WUI_TK_CELL_UL_COLOR = 1 << 12
 } wui_tk_grid_cell_flag;
 
+#define WUI_TK_CELL_DECOR_MASK \
+    (WUI_TK_CELL_UNDERLINE_MASK | WUI_TK_CELL_STRIKE | WUI_TK_CELL_OVERLINE)
+#define WUI_TK_CELL_CURSOR_MASK \
+    (WUI_TK_CELL_CURSOR_BAR | WUI_TK_CELL_CURSOR_UNDERLINE)
+#define WUI_TK_CELL_PIXEL_MASK \
+    (WUI_TK_CELL_FAINT | WUI_TK_CELL_DECOR_MASK | WUI_TK_CELL_CURSOR_MASK)
+
 /* Cell underline decoration styles encoded in bits 2..4 of wui_tk_grid_cell.flags. */
 typedef enum wui_tk_grid_underline {
     WUI_TK_UNDERLINE_NONE = 0,
@@ -45,6 +59,28 @@ typedef enum wui_tk_grid_underline {
     WUI_TK_UNDERLINE_DOTTED = 4,
     WUI_TK_UNDERLINE_DASHED = 5
 } wui_tk_grid_underline;
+
+/* Extracts the underline decoration kind from wui_tk_grid_cell.flags. */
+static inline wui_tk_grid_underline wui_tk_grid_cell_underline(uint16_t flags) {
+    return (wui_tk_grid_underline)((flags & WUI_TK_CELL_UNDERLINE_MASK) >>
+                                   WUI_TK_CELL_UNDERLINE_SHIFT);
+}
+
+#define WUI_TK_GLYPH_ID_SHAPED (UINT64_C(1) << 63)
+#define WUI_TK_GLYPH_ID_BLANK ((uint64_t)' ')
+#define WUI_TK_GLYPH_EPOCH_MASK 0x7FFFu
+
+/* Computes a stable cell-cache glyph identifier for an unshaped cell. */
+static inline uint64_t wui_tk_grid_glyph_id_unshaped(
+    uint32_t text, uint16_t style, uint32_t epoch) {
+    uint64_t e = text > 0x10FFFFu ? (uint64_t)(epoch & WUI_TK_GLYPH_EPOCH_MASK) : 0u;
+    return (uint64_t)text | ((uint64_t)style << 32) | (e << 48);
+}
+
+/* Computes a stable cell-cache glyph identifier for a glyph inside a shaped span. */
+static inline uint64_t wui_tk_grid_glyph_id_shaped(uint64_t span_id, int index) {
+    return wui_tk_hash64_finish(span_id ^ (uint64_t)(uint32_t)index) | WUI_TK_GLYPH_ID_SHAPED;
+}
 
 /* Row scaling modes for terminal double-width and double-height lines. */
 typedef enum wui_tk_grid_line_size {
@@ -167,12 +203,55 @@ typedef struct wui_tk_grid_surface {
     uint8_t reserved[3];
 } wui_tk_grid_surface;
 
+/* Lazy glyph reference passed to walk cell callbacks. */
+typedef struct wui_tk_grid_glyph_ref {
+    const wui_tk_glyph *g;
+    uint64_t id;
+    wui_tk_font_instance *font_;
+    uint32_t text_;
+    uint16_t style_;
+    bool blank_;
+    uint8_t reserved;
+} wui_tk_grid_glyph_ref;
+
+/* Resolves the rasterized glyph for ref, fetching unshaped glyphs on cache miss. */
+static inline const wui_tk_glyph *wui_tk_grid_glyph_ref_get(const wui_tk_grid_glyph_ref *ref) {
+    if (!ref || ref->g || ref->blank_) {
+        return ref ? ref->g : NULL;
+    }
+    return wui_tk_glyph_cache_fetch(ref->font_, ref->text_, ref->style_);
+}
+
+typedef void (*wui_tk_grid_cell_fn)(
+    void *ctx, int32_t col, const wui_tk_grid_cell *cell,
+    const wui_tk_grid_glyph_ref *glyph);
+typedef void (*wui_tk_grid_run_fn)(void *ctx, int32_t c0, int32_t c1, uint32_t bg);
+typedef int32_t (*wui_tk_grid_text_fn)(
+    void *ctx, int32_t c0, int32_t c1, uint32_t fg, uint32_t bg,
+    uint16_t style, const uint32_t *text, int32_t stride);
+typedef int32_t (*wui_tk_grid_span_fn)(
+    void *ctx, int32_t c0, int32_t c1, uint32_t fg, uint32_t bg,
+    const uint64_t *ids);
+
+/* Structured row-walk consumer callbacks; cell is required, run/text/span are optional. */
+typedef struct wui_tk_grid_walk_sink {
+    wui_tk_grid_cell_fn cell;
+    wui_tk_grid_run_fn run;
+    wui_tk_grid_text_fn text;
+    wui_tk_grid_span_fn span;
+    void *ctx;
+} wui_tk_grid_walk_sink;
+
+/* Flags passed to wui_tk_grid_ops.walk. */
+typedef enum wui_tk_grid_walk_flag {
+    WUI_TK_GRID_WALK_PEEK = 1u << 0
+} wui_tk_grid_walk_flag;
+
 /* Callback table resolving grid rows from caller-owned terminal buffers. */
 typedef struct wui_tk_grid_ops {
-    void (*walk)(void *font, const void *source, int32_t row,
+    void (*walk)(wui_tk_font_instance *font, const void *source, int32_t row,
                  int32_t c0, int32_t c1, uint32_t flags,
-                 void (*emit_cell)(void *ctx, int32_t col, const wui_tk_grid_cell *cell),
-                 void *emit_ctx);
+                 const wui_tk_grid_walk_sink *sink);
     wui_tk_grid_line_size (*line_size)(const void *source, int32_t row);
     uint64_t (*row_key)(const void *source, int32_t row);
     bool (*reserve_walk)(int32_t cols);
@@ -182,7 +261,7 @@ typedef struct wui_tk_grid_ops {
 typedef struct wui_tk_grid_view {
     const wui_tk_grid_ops *ops;
     const void *source;
-    void *font;
+    wui_tk_font_instance *font;
     wui_tk_rect2i rect;
     wui_tk_vec2i cells;
     uint64_t palette_gen;
@@ -195,6 +274,68 @@ typedef struct wui_tk_grid_view {
     bool blink_on;
     uint8_t reserved[2];
 } wui_tk_grid_view;
+
+/* Opaque per-surface retained grid history state owned by the renderer. */
+typedef struct wui_tk_framebuffer_history {
+    void *data;
+    void (*destroy)(void *);
+} wui_tk_framebuffer_history;
+
+/* Target framebuffer passed to wui_tk_renderer_draw_grid() for CPU or GPU presentation. */
+typedef struct wui_tk_framebuffer {
+    uint32_t *pixels;
+    wui_tk_framebuffer_history *history;
+    void *drawable;
+    void *(*acquire)(void *ud);
+    void *acquire_ud;
+    uint32_t *(*acquire_pixels)(void *ud, wui_tk_vec2i size);
+    void *acquire_pixels_ud;
+    wui_tk_vec2i size;
+    bool fresh;
+    bool transaction;
+    uint8_t reserved[2];
+} wui_tk_framebuffer;
+
+/* Cursor shapes rendered on grid cells or cursor bands. */
+typedef enum wui_tk_grid_cursor_style {
+    WUI_TK_GRID_CURSOR_NONE = 0,
+    WUI_TK_GRID_CURSOR_BLOCK = 1,
+    WUI_TK_GRID_CURSOR_BAR = 2,
+    WUI_TK_GRID_CURSOR_UNDERLINE = 3
+} wui_tk_grid_cursor_style;
+
+/* Resolved grid cursor placement and visibility descriptor. */
+typedef struct wui_tk_grid_cursor {
+    int32_t row;
+    int32_t col;
+    int32_t span_cols;
+    uint8_t style;
+    bool visible;
+    uint8_t reserved[2];
+} wui_tk_grid_cursor;
+
+/* Frame composition payload passed to wui_tk_renderer_draw_grid(). */
+typedef struct wui_tk_grid_frame {
+    struct wui_tk_font_system *fonts;
+    const wui_tk_grid_view *grid;
+    const wui_tk_scene *graphics;
+    const wui_tk_scene *behind_text;
+    const wui_tk_scene *behind_cells;
+    const wui_tk_scene *ui;
+    wui_tk_font_instance *ui_font;
+    const wui_tk_damage *ui_damage;
+    uint32_t base;
+    bool repaint;
+    bool cpu_only;
+    uint8_t reserved[2];
+} wui_tk_grid_frame;
+
+/* Incremental damage and GPU presentation outcome of wui_tk_renderer_draw_grid(). */
+typedef struct wui_tk_grid_result {
+    wui_tk_damage damage;
+    bool presented;
+    uint8_t reserved[3];
+} wui_tk_grid_result;
 
 /* Computes row operations, vertical block moves, overlay windows, and output damage
  * from in into caller-provided arrays in out. */
@@ -237,6 +378,19 @@ WUI_TK_EXPORT bool wui_tk_grid_thread_scratch_reserve(int32_t words);
 
 /* Frees the thread-local scratch buffer owned by the calling thread. */
 WUI_TK_EXPORT void wui_tk_grid_thread_scratch_release(void);
+
+/* Releases retained history pixel buffer owned by h and resets *h to zero. */
+WUI_TK_EXPORT void wui_tk_framebuffer_history_release(wui_tk_framebuffer_history *h);
+
+/* Renders a cell grid and pixel-space UI scenes incrementally into fb, or directly via GPU. */
+WUI_TK_EXPORT wui_tk_grid_result wui_tk_renderer_draw_grid(
+    struct wui_tk_renderer *r, wui_tk_framebuffer *fb, const wui_tk_grid_frame *frame);
+
+/* Paints one or two columns starting at span_begin on a single-size row into out (0xAARRGGBB). */
+WUI_TK_EXPORT bool wui_tk_renderer_cursor_band(
+    struct wui_tk_renderer *r, const wui_tk_grid_view *grid, int32_t row,
+    int32_t span_begin, int32_t span_cols,
+    uint32_t *out, size_t max_px, int32_t *out_w, int32_t *out_h);
 
 #endif /* WUI_TK_ENABLE_CELL_GRID */
 

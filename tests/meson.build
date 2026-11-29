@@ -6,6 +6,104 @@ test_core = executable(
 )
 test('wui_tk_core', test_core)
 
+test_text_break = executable(
+    'wui_tk_test_text_break',
+    files('core/text_break_test.c'),
+    dependencies: [wui_tk_base_dep],
+    override_options: ['werror=true'],
+)
+test('wui_tk_text_break', test_text_break)
+
+test_app_identity = executable(
+    'wui_tk_test_app_identity',
+    files('util/app_identity_test.c'),
+    dependencies: [wui_tk_base_dep],
+    override_options: ['werror=true'],
+)
+test('wui_tk_app_identity', test_app_identity)
+
+if has_json
+    test_json = executable(
+        'wui_tk_test_json',
+        files('util/json_test.c'),
+        dependencies: [wui_tk_base_dep, yyjson_dep],
+        override_options: ['werror=true'],
+    )
+    test('wui_tk_json', test_json)
+endif
+
+test_options = executable(
+    'wui_tk_test_options',
+    files('util/options_test.c'),
+    dependencies: [wui_tk_base_dep],
+    override_options: ['werror=true'],
+)
+test('wui_tk_options', test_options)
+
+test_proc = executable(
+    'wui_tk_test_proc',
+    files('util/proc_test.c'),
+    dependencies: [wui_tk_base_dep],
+    override_options: ['werror=true'],
+)
+test('wui_tk_proc', test_proc)
+
+test_latency_probe = executable(
+    'wui_tk_test_latency_probe',
+    files('loop/latency_probe_test.c'),
+    dependencies: [wui_tk_base_dep, thread_dep],
+    override_options: ['werror=true'],
+)
+test('wui_tk_latency_probe', test_latency_probe)
+
+test_input = executable(
+    'wui_tk_test_input',
+    files('input/input_test.c'),
+    dependencies: [wui_tk_base_dep],
+    override_options: ['werror=true'],
+)
+test('wui_tk_input', test_input)
+
+if has_yasl
+    test_watch = executable(
+        'wui_tk_test_watch',
+        files('loop/watch_test.c'),
+        dependencies: [wui_tk_host_yasl_dep, yasl_dep],
+        override_options: ['werror=true'],
+    )
+    test('wui_tk_watch', test_watch)
+
+    test_worker = executable(
+        'wui_tk_test_worker',
+        files('loop/worker_test.c'),
+        dependencies: [wui_tk_host_yasl_dep, yasl_dep, thread_dep],
+        override_options: ['werror=true'],
+    )
+    test('wui_tk_worker', test_worker)
+
+    host_yasl_test_names = [
+        'host_registry',
+        'host_veto',
+        'stats',
+        'window_present',
+        'ui_input',
+        'text_menu',
+        'native_input',
+        'key_route',
+        'drop_route',
+        'drop_route_regress',
+    ]
+    foreach name : host_yasl_test_names
+        t = executable(
+            'wui_tk_test_yasl_' + name,
+            files('host_yasl/' + name + '_test.c'),
+            dependencies: [wui_tk_host_yasl_dep, yasl_dep],
+            override_options: ['werror=true'],
+        )
+        test('wui_tk_yasl_' + name, t)
+    endforeach
+endif
+
 test_scene = executable(
     'wui_tk_test_scene',
     files('scene/test_scene.c'),
@@ -13,6 +111,22 @@ test_scene = executable(
     dependencies: [wui_tk_scene_dep],
 )
 test('wui_tk_scene', test_scene)
+
+test_anim = executable(
+    'wui_tk_test_anim',
+    files('scene/anim_test.c'),
+    dependencies: [wui_tk_scene_dep, m_dep],
+    override_options: ['werror=true'],
+)
+test('wui_tk_anim', test_anim)
+
+test_scene_px = executable(
+    'wui_tk_test_scene_px',
+    files('scene/scene_px_test.c'),
+    dependencies: [wui_tk_scene_dep],
+    override_options: ['werror=true'],
+)
+test('wui_tk_scene_px', test_scene_px)
 
 test_font = executable(
     'wui_tk_test_font',
@@ -35,6 +149,56 @@ test_render = executable(
 )
 test('wui_tk_render', test_render, env: render_test_env)
 
+if has_cpu_render
+    test_render_kernels = executable(
+        'wui_tk_test_render_kernels',
+        files('render/kernels_test.c'),
+        include_directories: src_inc,
+        dependencies: [wui_tk_render_dep],
+        override_options: ['werror=true'],
+    )
+    test('wui_tk_render_kernels', test_render_kernels)
+endif
+
+if has_cell_grid
+    test_render_gpu_build = executable(
+        'wui_tk_test_render_gpu_build',
+        files('render/gpu_build_test.c'),
+        include_directories: src_inc,
+        dependencies: [wui_tk_render_dep],
+        override_options: ['werror=true'],
+    )
+    test('wui_tk_render_gpu_build', test_render_gpu_build)
+
+    test_render_plan_ink = executable(
+        'wui_tk_test_render_plan_ink',
+        files('render/plan_ink_test.c'),
+        dependencies: [wui_tk_render_dep],
+        override_options: ['werror=true'],
+    )
+    test('wui_tk_render_plan_ink', test_render_plan_ink)
+endif
+
+if has_cell_grid and has_cpu_render
+    test_render_pool = executable(
+        'wui_tk_test_render_pool',
+        files('render/pool_test.c'),
+        include_directories: src_inc,
+        dependencies: [wui_tk_render_dep, thread_dep],
+        override_options: ['werror=true'],
+    )
+    test('wui_tk_render_pool', test_render_pool, env: render_test_env)
+
+    test_render_scene = executable(
+        'wui_tk_test_render_scene',
+        files('render/scene_test.c'),
+        include_directories: src_inc,
+        dependencies: [wui_tk_render_dep],
+        override_options: ['werror=true'],
+    )
+    test('wui_tk_render_scene', test_render_scene, env: render_test_env)
+endif
+
 ui_test_deps = [wui_tk_ui_dep, wui_tk_render_dep, wui_tk_host_yasl_dep]
 if has_sdl3
     ui_test_deps += [wui_tk_host_sdl3_dep]
@@ -47,6 +211,62 @@ test_ui = executable(
     dependencies: ui_test_deps,
 )
 test('wui_tk_ui', test_ui)
+
+ui_unit_tests = [
+    ['wui_tk_ui_css_parser', 'ui/css/parser_test.c'],
+    ['wui_tk_ui_css_selector', 'ui/css/selector_test.c'],
+    ['wui_tk_ui_css_lookup', 'ui/css/lookup_test.c'],
+    ['wui_tk_ui_anchor', 'ui/anchor_test.c'],
+    ['wui_tk_ui_drag_event', 'ui/drag_event_test.c'],
+    ['wui_tk_ui_text_select', 'ui/text_select_test.c'],
+    ['wui_tk_ui_widget', 'ui/widget_test.c'],
+    ['wui_tk_ui_box', 'ui/box_test.c'],
+    ['wui_tk_ui_focus', 'ui/focus_test.c'],
+    ['wui_tk_ui_dispatch', 'ui/dispatch_test.c'],
+    ['wui_tk_ui_surface', 'ui/surface_test.c'],
+    ['wui_tk_ui_style_context', 'ui/style_context_test.c'],
+    ['wui_tk_ui_part_handle', 'ui/part_handle_test.c'],
+    ['wui_tk_ui_paint', 'ui/paint_test.c'],
+    ['wui_tk_ui_transition', 'ui/transition_test.c'],
+    ['wui_tk_ui_typed_widgets', 'ui/typed_widgets_test.c'],
+    ['wui_tk_ui_core_contract', 'ui/core_contract_test.c'],
+    ['wui_tk_ui_model_contract', 'ui/model_contract_test.c'],
+    ['wui_tk_ui_acceptance', 'ui/acceptance_test.c'],
+    ['wui_tk_ui_accessibility', 'ui/accessibility_test.c'],
+    ['wui_tk_ui_debug', 'ui/debug_test.c'],
+    ['wui_tk_ui_view_oom', 'ui/view_oom_test.c'],
+    ['wui_tk_ui_look_catalog', 'ui/look_catalog_test.c'],
+    ['wui_tk_ui_widgets_controls', 'ui/widgets/controls_test.c'],
+    ['wui_tk_ui_widgets_dropdown', 'ui/widgets/dropdown_test.c'],
+    ['wui_tk_ui_widgets_input', 'ui/widgets/input_test.c'],
+    ['wui_tk_ui_widgets_input_oom', 'ui/widgets/input_oom_test.c'],
+    ['wui_tk_ui_widgets_label', 'ui/widgets/label_test.c'],
+    ['wui_tk_ui_widgets_list', 'ui/widgets/list_test.c'],
+    ['wui_tk_ui_widgets_menu', 'ui/widgets/menu_test.c'],
+    ['wui_tk_ui_widgets_palette', 'ui/widgets/palette_test.c'],
+    ['wui_tk_ui_widgets_scrollview', 'ui/widgets/scrollview_test.c'],
+    ['wui_tk_ui_widgets_toggle', 'ui/widgets/toggle_test.c'],
+]
+
+foreach t : ui_unit_tests
+    exe = executable(
+        t[0],
+        files(t[1]),
+        dependencies: [wui_tk_ui_dep, m_dep, dl_dep],
+        override_options: ['werror=true'],
+    )
+    test(t[0], exe)
+endforeach
+
+if has_cpu_render
+    test_ui_css_clipping = executable(
+        'wui_tk_ui_css_clipping',
+        files('ui/css/clipping_test.c'),
+        dependencies: [wui_tk_ui_dep, wui_tk_render_dep, m_dep],
+        override_options: ['werror=true'],
+    )
+    test('wui_tk_ui_css_clipping', test_ui_css_clipping)
+endif
 
 if add_languages('cpp', native: false, required: false)
     test_cxx = executable(

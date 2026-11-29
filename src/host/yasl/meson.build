@@ -1,11 +1,63 @@
-host_yasl_deps = []
+host_yasl_deps = [thread_dep]
 if has_yasl
-    host_yasl_deps = [yasl_dep]
+    host_yasl_deps += [yasl_dep, m_dep]
+endif
+
+host_yasl_sources = files(
+    'host_yasl.c',
+    'watch.c',
+    'worker.c',
+)
+if system == 'linux'
+    host_yasl_sources += files('watch_inotify.c')
+else
+    host_yasl_sources += files('watch_stub.c')
+endif
+
+if has_yasl
+    host_yasl_sources += files(
+        'debug.c',
+        'debug_cmd.c',
+        'debug_server.c',
+        'desktop.c',
+        'drop.c',
+        'host.c',
+        'native_input.c',
+        'stats.c',
+        'ui.c',
+        'ui_accessibility.c',
+        'ui_draw.c',
+        'ui_input.c',
+        'ui_menu.c',
+        'ui_root.c',
+        'ui_route.c',
+        'window.c',
+    )
+    if system == 'darwin'
+        host_yasl_sources += files('metal.m')
+        host_yasl_deps += dependency(
+            'appleframeworks',
+            modules: ['AppKit', 'Metal', 'QuartzCore', 'CoreGraphics', 'Foundation'],
+        )
+    elif has_vulkan
+        host_yasl_sources += files('vulkan.c')
+        host_yasl_deps += vulkan_headers
+    else
+        host_yasl_sources += files('gpu_none.c')
+    endif
+
+    if has_accessibility
+        host_yasl_sources += files('accessibility/accessibility.c')
+        host_yasl_deps += [accesskit_dep]
+        if system == 'linux'
+            host_yasl_deps += [dl_dep]
+        endif
+    endif
 endif
 
 wui_tk_host_yasl_lib = static_library(
     'wui_tk_host_yasl',
-    files('host_yasl.c'),
+    host_yasl_sources,
     include_directories: src_inc,
     dependencies: [wui_tk_ui_dep, wui_tk_render_dep, wui_tk_font_dep, wui_tk_scene_dep, wui_tk_base_dep] + host_yasl_deps,
     override_options: ['werror=true'],

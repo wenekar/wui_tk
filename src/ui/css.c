@@ -1,10 +1,10 @@
-/* CSS stylesheet parser, selector matcher, variable expansion, and palette bridge. */
+/* CSS stylesheet parser, selector compiler/index, var() cascade, and palette bridge. */
 
 #include "wui_tk/css.h"
-
-#include "base/grow.h"
+#include "wui_tk_core_css.h"
 
 #include <ctype.h>
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,10 +25,11 @@ typedef struct css_var {
 } css_var;
 
 typedef struct css_var_prop {
-    char *prop_name;
     char *value;
     size_t line;
     size_t column;
+    uint16_t prop_idx;
+    bool reported;
 } css_var_prop;
 
 typedef struct css_class_tok {
@@ -45,89 +46,44 @@ typedef struct css_sel_part {
     uint8_t reserved[3];
 } css_sel_part;
 
-#define CSS_PROP_MAX 48u
-
 typedef struct css_rule {
     char *selector;
     uint64_t set_mask;
     uint32_t pseudo;
-    uint32_t specificity;
-    uint32_t order;
     css_sel_part *parts;
-    uint32_t part_count;
-    uint32_t part_cap;
+    uint16_t part_count;
+    uint16_t part_cap;
     css_class_tok *classes;
-    uint32_t class_count;
-    uint32_t class_cap;
+    uint16_t class_count;
+    uint16_t class_cap;
     css_var_prop *var_props;
-    uint32_t var_prop_count;
-    uint32_t var_prop_cap;
+    int var_prop_count;
+    int var_prop_cap;
     wui_tk_css_style style;
 } css_rule;
 
+typedef struct css_index_entry {
+    const char *key;
+    uint32_t rule;
+    uint16_t key_len;
+    uint8_t kind;
+    uint8_t reserved;
+} css_index_entry;
+
 struct wui_tk_css_sheet_impl {
     css_rule *rules;
-    uint32_t rule_count;
-    uint32_t rule_cap;
+    int rule_count;
+    int rule_cap;
+    css_index_entry *index;
+    int index_count;
     css_var *vars;
-    uint32_t var_count;
-    uint32_t var_cap;
-    uint32_t next_order;
+    int var_count;
+    int var_cap;
+    bool index_ready;
+    bool has_defaults;
 };
 
-/* Property indices stored in css_rule.set_mask (<= 64 properties). */
-enum css_prop_idx {
-    PROP_WIDTH = 0,
-    PROP_HEIGHT,
-    PROP_MIN_WIDTH,
-    PROP_MIN_HEIGHT,
-    PROP_MAX_WIDTH,
-    PROP_MAX_HEIGHT,
-    PROP_PADDING_TOP,
-    PROP_PADDING_RIGHT,
-    PROP_PADDING_BOTTOM,
-    PROP_PADDING_LEFT,
-    PROP_MARGIN_TOP,
-    PROP_MARGIN_RIGHT,
-    PROP_MARGIN_BOTTOM,
-    PROP_MARGIN_LEFT,
-    PROP_GAP,
-    PROP_BG_COLOR,
-    PROP_TEXT_COLOR,
-    PROP_BORDER_COLOR,
-    PROP_BORDER_WIDTH,
-    PROP_BORDER_RADIUS,
-    PROP_BORDER_TOP,
-    PROP_BORDER_RIGHT,
-    PROP_BORDER_BOTTOM,
-    PROP_BORDER_LEFT,
-    PROP_OPACITY,
-    PROP_FLEX_DIRECTION,
-    PROP_ALIGN_ITEMS,
-    PROP_JUSTIFY_CONTENT,
-    PROP_FLEX_WRAP,
-    PROP_FLEX_GROW,
-    PROP_FLEX_SHRINK,
-    PROP_ALIGN_SELF,
-    PROP_FONT_SIZE,
-    PROP_LINE_HEIGHT,
-    PROP_FONT_WEIGHT,
-    PROP_FONT_STYLE,
-    PROP_FONT_FAMILY,
-    PROP_OVERFLOW,
-    PROP_POSITION,
-    PROP_Z_INDEX,
-    PROP_TOP,
-    PROP_RIGHT,
-    PROP_BOTTOM,
-    PROP_LEFT,
-    PROP_CURSOR,
-    PROP_TRANSITION_DURATION,
-    PROP_SHADOW_COLOR,
-    PROP_RIPPLE_COLOR
-};
-
-static char *css_strdup_n(const char *s, size_t n) {
+static char *css_dup_range(const char *s, size_t n) {
     char *out = (char *)malloc(n + 1u);
     if (!out) {
         return NULL;
@@ -139,26 +95,41 @@ static char *css_strdup_n(const char *s, size_t n) {
     return out;
 }
 
-static void css_emit_diag(
-    wui_tk_css_diagnostic_fn report,
-    void *userdata,
-    wui_tk_css_diagnostic_kind kind,
-    size_t line,
-    size_t col,
-    const char *prop,
-    const char *val) {
-    if (!report) {
-        return;
-    }
-    wui_tk_css_diagnostic d;
-    d.kind = (uint32_t)kind;
-    d.reserved = 0u;
-    d.line = line;
-    d.column = col;
-    d.property = wui_tk_cstr(prop);
-    d.value = wui_tk_cstr(val);
-    report(&d, userdata);
+static char *css_strdup(const char *s) {
+    return s ? css_dup_range(s, strlen(s)) : NULL;
 }
+
+static const char *skip_ws_and_comments(const char *p) {
+    while (*p && (isspace((unsigned char)*p) || *p == '/')) {
+        if (p[0] == '/' && p[1] == '*') {
+            p += 2;
+            while (*p && !(p[0] == '*' && p[1] == '/')) {
+                p++;
+            }
+            if (*p) {
+                p += 2;
+            }
+        } else {
+            p++;
+        }
+    }
+    return p;
+}
+
+static int css_ctz64(uint64_t mask) {
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_ctzll(mask);
+#else
+    int bit = 0;
+    while ((mask & UINT64_C(1)) == 0u) {
+        mask >>= 1;
+        bit++;
+    }
+    return bit;
+#endif
+}
+
+/* --- Color & length parsers --- */
 
 static bool css_parse_hex_color(const char *s, wui_tk_color *out) {
     if (!s || s[0] != '#') {
@@ -169,7 +140,7 @@ static bool css_parse_hex_color(const char *s, wui_tk_color *out) {
     while (isxdigit((unsigned char)s[len])) {
         len++;
     }
-    if (s[len] != '\0' || (len != 3u && len != 6u && len != 8u)) {
+    if (s[len] != '\0' || (len != 3u && len != 4u && len != 6u && len != 8u)) {
         return false;
     }
     unsigned long v = strtoul(s, NULL, 16);
@@ -182,11 +153,15 @@ static bool css_parse_hex_color(const char *s, wui_tk_color *out) {
                            (uint8_t)((v >> 16) & 0xFFu),
                            (uint8_t)((v >> 8) & 0xFFu),
                            (uint8_t)(v & 0xFFu));
+    } else if (len == 4u) {
+        *out = wui_tk_rgba((uint8_t)(((v >> 12) & 0xFu) * 0x11u),
+                           (uint8_t)(((v >> 8) & 0xFu) * 0x11u),
+                           (uint8_t)(((v >> 4) & 0xFu) * 0x11u),
+                           (uint8_t)((v & 0xFu) * 0x11u));
     } else {
-        uint8_t r = (uint8_t)(((v >> 8) & 0xFu) * 0x11u);
-        uint8_t g = (uint8_t)(((v >> 4) & 0xFu) * 0x11u);
-        uint8_t b = (uint8_t)((v & 0xFu) * 0x11u);
-        *out = wui_tk_rgb(r, g, b);
+        *out = wui_tk_rgb((uint8_t)(((v >> 8) & 0xFu) * 0x11u),
+                          (uint8_t)(((v >> 4) & 0xFu) * 0x11u),
+                          (uint8_t)((v & 0xFu) * 0x11u));
     }
     return true;
 }
@@ -204,13 +179,13 @@ static bool css_parse_rgb_color(const char *s, wui_tk_color *out) {
         char *end = NULL;
         if (i == 3 && strchr(p, '.') != NULL) {
             float af = strtof(p, &end);
-            if (end == p || !isfinite(af)) {
+            if (!end || end == p || !isfinite(af)) {
                 return false;
             }
             parts[3] = (int)(wui_tk_clamp_f(af, 0.0f, 1.0f) * 255.0f + 0.5f);
         } else {
             long v = strtol(p, &end, 10);
-            if (end == p || v < 0 || v > 255) {
+            if (!end || end == p || v < 0 || v > 255) {
                 return false;
             }
             parts[i] = (int)v;
@@ -236,8 +211,8 @@ static bool css_parse_rgb_color(const char *s, wui_tk_color *out) {
     return true;
 }
 
-static bool css_parse_color(const char *s, wui_tk_color *out) {
-    if (!s || !s[0]) {
+static bool parse_color(const char *s, wui_tk_color *out) {
+    if (!s || !s[0] || !out) {
         return false;
     }
     if (css_parse_hex_color(s, out) || css_parse_rgb_color(s, out)) {
@@ -276,570 +251,1796 @@ static bool css_parse_color(const char *s, wui_tk_color *out) {
     return false;
 }
 
-static wui_tk_css_value css_parse_value(const char *s) {
-    while (isspace((unsigned char)*s)) s++;
-    if (strcmp(s, "auto") == 0 || strcmp(s, "fit") == 0) {
-        return wui_tk_css_val(0.0f, WUI_TK_CSS_UNIT_AUTO);
-    }
-    if (strcmp(s, "grow") == 0) {
-        return wui_tk_css_val(0.0f, WUI_TK_CSS_UNIT_GROW);
-    }
-    char *end = NULL;
-    float val = strtof(s, &end);
-    if (!end || end == s || !isfinite(val)) {
+static wui_tk_css_value parse_value_len(const char *s, size_t len) {
+    char stack_buf[64];
+    char *buf = stack_buf;
+    if (len == 0u) {
         return wui_tk_css_val(0.0f, WUI_TK_CSS_UNIT_NONE);
     }
-    while (isspace((unsigned char)*end)) end++;
-    if (*end == '\0' || strcmp(end, "px") == 0) {
-        return wui_tk_css_val(val, WUI_TK_CSS_UNIT_PX);
+    if (len + 1u > sizeof(stack_buf)) {
+        buf = (char *)malloc(len + 1u);
+        if (!buf) {
+            return wui_tk_css_val(0.0f, WUI_TK_CSS_UNIT_NONE);
+        }
     }
-    if (strcmp(end, "%") == 0) {
-        return wui_tk_css_val(val, WUI_TK_CSS_UNIT_PERCENT);
+    memcpy(buf, s, len);
+    buf[len] = '\0';
+
+    wui_tk_css_value out = wui_tk_css_val(0.0f, WUI_TK_CSS_UNIT_NONE);
+    const char *p = buf;
+    while (isspace((unsigned char)*p)) p++;
+    if (strcmp(p, "auto") == 0 || strcmp(p, "fit") == 0) {
+        out = wui_tk_css_val(0.0f, WUI_TK_CSS_UNIT_AUTO);
+    } else if (strcmp(p, "grow") == 0) {
+        out = wui_tk_css_val(0.0f, WUI_TK_CSS_UNIT_GROW);
+    } else {
+        char *end = NULL;
+        float val = strtof(p, &end);
+        if (end && end != p && isfinite(val)) {
+            while (isspace((unsigned char)*end)) end++;
+            if (*end == '\0' || strcmp(end, "px") == 0) {
+                out = wui_tk_css_val(val, WUI_TK_CSS_UNIT_PX);
+            } else if (strcmp(end, "%") == 0) {
+                out = wui_tk_css_val(val, WUI_TK_CSS_UNIT_PERCENT);
+            } else if (strcmp(end, "em") == 0) {
+                out = wui_tk_css_val(val, WUI_TK_CSS_UNIT_EM);
+            } else if (strcmp(end, "rem") == 0) {
+                out = wui_tk_css_val(val, WUI_TK_CSS_UNIT_REM);
+            } else if (strcmp(end, "ch") == 0) {
+                out = wui_tk_css_val(val, WUI_TK_CSS_UNIT_CH);
+            }
+        }
     }
-    if (strcmp(end, "em") == 0) {
-        return wui_tk_css_val(val, WUI_TK_CSS_UNIT_EM);
+    if (buf != stack_buf) {
+        free(buf);
     }
-    if (strcmp(end, "rem") == 0) {
-        return wui_tk_css_val(val, WUI_TK_CSS_UNIT_REM);
-    }
-    if (strcmp(end, "ch") == 0) {
-        return wui_tk_css_val(val, WUI_TK_CSS_UNIT_CH);
-    }
-    return wui_tk_css_val(0.0f, WUI_TK_CSS_UNIT_NONE);
+    return out;
 }
 
-static const char *css_lookup_var(const struct wui_tk_css_sheet_impl *sh, const char *name) {
-    if (!sh || !name) {
-        return NULL;
+static wui_tk_css_value parse_value_token(const char *s) {
+    if (!s) {
+        return wui_tk_css_val(0.0f, WUI_TK_CSS_UNIT_NONE);
     }
-    for (uint32_t i = sh->var_count; i > 0u; i--) {
-        if (strcmp(sh->vars[i - 1u].name, name) == 0) {
-            return sh->vars[i - 1u].value;
+    while (isspace((unsigned char)*s)) s++;
+    size_t len = 0u;
+    while (s[len] && s[len] != ';' && !isspace((unsigned char)s[len])) {
+        len++;
+    }
+    return parse_value_len(s, len);
+}
+
+static bool parse_insets(const char *s, wui_tk_css_box *out) {
+    wui_tk_css_value vals[4] = { { 0 } };
+    int count = 0;
+    while (*s && count < 4) {
+        s = skip_ws_and_comments(s);
+        if (!*s || *s == ';') break;
+        vals[count++] = parse_value_token(s);
+        if (vals[count - 1].unit == WUI_TK_CSS_UNIT_NONE) {
+            return false;
+        }
+        while (*s && !isspace((unsigned char)*s) && *s != ';') s++;
+    }
+    s = skip_ws_and_comments(s);
+    if (*s && *s != ';') {
+        return false;
+    }
+    switch (count) {
+    case 1:
+        out->edges[0] = vals[0];
+        out->edges[1] = vals[0];
+        out->edges[2] = vals[0];
+        out->edges[3] = vals[0];
+        break;
+    case 2:
+        out->edges[0] = vals[0];
+        out->edges[1] = vals[1];
+        out->edges[2] = vals[0];
+        out->edges[3] = vals[1];
+        break;
+    case 3:
+        out->edges[0] = vals[0];
+        out->edges[1] = vals[1];
+        out->edges[2] = vals[2];
+        out->edges[3] = vals[1];
+        break;
+    case 4:
+        out->edges[0] = vals[0];
+        out->edges[1] = vals[1];
+        out->edges[2] = vals[2];
+        out->edges[3] = vals[3];
+        break;
+    default:
+        return false;
+    }
+    return true;
+}
+
+static bool parse_box_shadow(const char *s, wui_tk_css_style *out) {
+    if (!strcmp(s, "none")) {
+        out->has_flags &= ~WUI_TK_CSS_HAS_SHADOW;
+        return true;
+    }
+    wui_tk_css_value lengths[3] = {
+        { 0.0f, WUI_TK_CSS_UNIT_NONE },
+        { 0.0f, WUI_TK_CSS_UNIT_NONE },
+        { 0.0f, WUI_TK_CSS_UNIT_NONE }
+    };
+    wui_tk_color color = wui_tk_rgba(0u, 0u, 0u, 0x80u);
+    int n_len = 0;
+    while (*s) {
+        s = skip_ws_and_comments(s);
+        if (!*s || *s == ';') break;
+        const char *start = s;
+        while (*s && !isspace((unsigned char)*s) && *s != ';') s++;
+        char tok[32];
+        size_t len = (size_t)(s - start);
+        if (len >= sizeof(tok)) {
+            return false;
+        }
+        memcpy(tok, start, len);
+        tok[len] = '\0';
+        wui_tk_color c;
+        if (parse_color(tok, &c)) {
+            color = c;
+        } else if (n_len < 3) {
+            wui_tk_css_value v = parse_value_token(tok);
+            if (v.unit == WUI_TK_CSS_UNIT_NONE) {
+                return false;
+            }
+            lengths[n_len++] = v;
+        } else {
+            return false;
+        }
+    }
+    if (n_len < 2) {
+        return false;
+    }
+    out->shadow_x = lengths[0];
+    out->shadow_y = lengths[1];
+    out->shadow_blur = lengths[2];
+    out->shadow_color = color;
+    out->has_flags |= WUI_TK_CSS_HAS_SHADOW;
+    return true;
+}
+
+static bool is_border_style_keyword(const char *tok) {
+    static const char *const keywords[] = {
+        "solid", "dashed", "dotted", "double",
+        "groove", "ridge", "inset", "outset", "hidden"
+    };
+    for (size_t i = 0u; i < sizeof(keywords) / sizeof(keywords[0]); i++) {
+        if (!strcmp(tok, keywords[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool parse_border(const char *s, wui_tk_css_style *out, bool *out_has_width) {
+    bool width_set = false;
+    bool color_set = false;
+    while (*s) {
+        s = skip_ws_and_comments(s);
+        if (!*s) break;
+        const char *start = s;
+        while (*s && !isspace((unsigned char)*s)) s++;
+        char tok[32];
+        size_t len = (size_t)(s - start);
+        if (len >= sizeof(tok)) {
+            return false;
+        }
+        memcpy(tok, start, len);
+        tok[len] = '\0';
+        if (!strcmp(tok, "none")) {
+            out->border_width = wui_tk_css_val(0.0f, WUI_TK_CSS_UNIT_PX);
+            width_set = true;
+            continue;
+        }
+        if (is_border_style_keyword(tok)) {
+            continue;
+        }
+        wui_tk_color color;
+        if (!color_set && parse_color(tok, &color)) {
+            out->border_color = color;
+            out->has_flags |= WUI_TK_CSS_HAS_BORDER_COLOR;
+            color_set = true;
+            continue;
+        }
+        if (width_set) {
+            return false;
+        }
+        wui_tk_css_value v = parse_value_token(tok);
+        if (v.unit == WUI_TK_CSS_UNIT_NONE) {
+            return false;
+        }
+        out->border_width = v;
+        width_set = true;
+    }
+    *out_has_width = width_set;
+    return width_set || color_set;
+}
+
+/* --- Property table --- */
+
+typedef enum prop_kind {
+    P_VAL = 0,
+    P_INSETS,
+    P_COLOR,
+    P_FLOAT,
+    P_FLEX_DIR,
+    P_ALIGN,
+    P_JUSTIFY,
+    P_CURSOR,
+    P_DURATION,
+    P_RIPPLE_DURATION,
+    P_SHADOW,
+    P_BORDER,
+    P_WRAP,
+    P_ALIGN_SELF,
+    P_FAMILY,
+    P_FONT_WEIGHT,
+    P_FONT_STYLE,
+    P_LINE_HEIGHT,
+    P_OVERFLOW,
+    P_POSITION,
+    P_INT,
+    P_PAD_EDGE,
+    P_MARGIN_EDGE,
+    P_BORDER_EDGE,
+    P_INSET
+} prop_kind;
+
+typedef struct prop_info {
+    const char *name;
+    uint16_t offset;
+    uint8_t kind;
+    uint8_t size;
+    uint32_t has_flag;
+} prop_info;
+
+#define PROP_FIELD_SIZE(m) ((uint8_t)sizeof(((wui_tk_css_style *)0)->m))
+#define PROP(n, k, m) { \
+    (n), (uint16_t)offsetof(wui_tk_css_style, m), (uint8_t)(k), PROP_FIELD_SIZE(m), 0u \
+}
+#define PROP_HAS(n, k, m, hf) { \
+    (n), (uint16_t)offsetof(wui_tk_css_style, m), (uint8_t)(k), PROP_FIELD_SIZE(m), (uint32_t)(hf) \
+}
+#define PROP_ENUM(n, k, hf) { \
+    (n), 0u, (uint8_t)(k), 0u, (uint32_t)(hf) \
+}
+#define PROP_COLOR(n, m, hf) PROP_HAS(n, P_COLOR, m, hf)
+#define PROP_FLOAT(n, m, hf) PROP_HAS(n, P_FLOAT, m, hf)
+#define PROP_SHADOW(n, m, hf) { \
+    (n), (uint16_t)offsetof(wui_tk_css_style, m), (uint8_t)P_SHADOW, 0u, (uint32_t)(hf) \
+}
+#define PROP_BORDER(n, m) { \
+    (n), (uint16_t)offsetof(wui_tk_css_style, m), (uint8_t)P_BORDER, PROP_FIELD_SIZE(m), 0u \
+}
+#define PROP_RIPPLE_DURATION(n, hf) { \
+    (n), (uint16_t)offsetof(wui_tk_css_style, ripple_duration_ms), (uint8_t)P_RIPPLE_DURATION, 2u, (uint32_t)(hf) \
+}
+#define PROP_EDGE(n, k, m, edge) { \
+    (n), (uint16_t)offsetof(wui_tk_css_style, m), (uint8_t)(k), (uint8_t)(edge), 0u \
+}
+
+static const prop_info props[] = {
+    PROP("width",            P_VAL,      width),
+    PROP("height",           P_VAL,      height),
+    PROP("min-width",        P_VAL,      min_width),
+    PROP("min-height",       P_VAL,      min_height),
+    PROP("max-width",        P_VAL,      max_width),
+    PROP("max-height",       P_VAL,      max_height),
+    PROP("gap",              P_VAL,      gap),
+    PROP("border-radius",    P_VAL,      border_radius),
+    PROP("border-width",     P_VAL,      border_width),
+    PROP_BORDER("border",    border_width),
+    PROP("padding",          P_INSETS,   padding),
+    PROP("margin",           P_INSETS,   margin),
+    PROP_COLOR("background-color", bg_color,     WUI_TK_CSS_HAS_BG_COLOR),
+    PROP_COLOR("background",       bg_color,     WUI_TK_CSS_HAS_BG_COLOR),
+    PROP_COLOR("color",            text_color,   WUI_TK_CSS_HAS_TEXT_COLOR),
+    PROP_COLOR("border-color",     border_color, WUI_TK_CSS_HAS_BORDER_COLOR),
+    PROP_FLOAT("opacity",          opacity,      WUI_TK_CSS_HAS_OPACITY),
+    PROP_ENUM("flex-direction",    P_FLEX_DIR,   WUI_TK_CSS_HAS_FLEX_DIRECTION),
+    PROP_ENUM("align-items",       P_ALIGN,      WUI_TK_CSS_HAS_ALIGN_ITEMS),
+    PROP_ENUM("justify-content",   P_JUSTIFY,    WUI_TK_CSS_HAS_JUSTIFY_CONTENT),
+    PROP_ENUM("flex-wrap",         P_WRAP,       WUI_TK_CSS_HAS_FLEX_WRAP),
+    PROP_ENUM("align-self",        P_ALIGN_SELF, WUI_TK_CSS_HAS_ALIGN_SELF),
+    PROP_FLOAT("flex-grow",        flex_grow,    WUI_TK_CSS_HAS_FLEX_GROW),
+    PROP_FLOAT("flex-shrink",      flex_shrink,  WUI_TK_CSS_HAS_FLEX_SHRINK),
+    PROP_ENUM("cursor",            P_CURSOR,     WUI_TK_CSS_HAS_CURSOR),
+    PROP_HAS("transition-duration", P_DURATION, transition_duration, WUI_TK_CSS_HAS_TRANSITION_DURATION),
+    PROP_HAS("animation-duration",  P_DURATION, transition_duration, WUI_TK_CSS_HAS_TRANSITION_DURATION),
+    PROP_HAS("transition",          P_DURATION, transition_duration, WUI_TK_CSS_HAS_TRANSITION_DURATION),
+    PROP_RIPPLE_DURATION("ripple-duration", WUI_TK_CSS_HAS_RIPPLE_DURATION),
+    PROP_SHADOW("box-shadow",       shadow_x,                        WUI_TK_CSS_HAS_SHADOW),
+    PROP_COLOR("ripple-color",     ripple_color, WUI_TK_CSS_HAS_RIPPLE_COLOR),
+    PROP_COLOR("ripple",           ripple_color, WUI_TK_CSS_HAS_RIPPLE_COLOR),
+    PROP_HAS("font-family",  P_FAMILY,      font_family, WUI_TK_CSS_HAS_FONT_FAMILY),
+    PROP_HAS("font-size",    P_VAL,         font_size,   WUI_TK_CSS_HAS_FONT_SIZE),
+    PROP_HAS("font-weight",  P_FONT_WEIGHT, font_weight, WUI_TK_CSS_HAS_FONT_WEIGHT),
+    PROP_ENUM("font-style",  P_FONT_STYLE,  WUI_TK_CSS_HAS_FONT_STYLE),
+    PROP_HAS("line-height",  P_LINE_HEIGHT, line_height, WUI_TK_CSS_HAS_LINE_HEIGHT),
+    PROP_ENUM("overflow",    P_OVERFLOW,    WUI_TK_CSS_HAS_OVERFLOW),
+    PROP_ENUM("position",    P_POSITION,    WUI_TK_CSS_HAS_POSITION),
+    PROP_HAS("z-index",      P_INT,         z_index,     WUI_TK_CSS_HAS_Z_INDEX),
+    PROP_EDGE("padding-top",    P_PAD_EDGE,    padding, 0),
+    PROP_EDGE("padding-right",  P_PAD_EDGE,    padding, 1),
+    PROP_EDGE("padding-bottom", P_PAD_EDGE,    padding, 2),
+    PROP_EDGE("padding-left",   P_PAD_EDGE,    padding, 3),
+    PROP_EDGE("margin-top",     P_MARGIN_EDGE, margin,  0),
+    PROP_EDGE("margin-right",   P_MARGIN_EDGE, margin,  1),
+    PROP_EDGE("margin-bottom",  P_MARGIN_EDGE, margin,  2),
+    PROP_EDGE("margin-left",    P_MARGIN_EDGE, margin,  3),
+    PROP_EDGE("border-top-width",    P_BORDER_EDGE, border_edges, 0),
+    PROP_EDGE("border-right-width",  P_BORDER_EDGE, border_edges, 1),
+    PROP_EDGE("border-bottom-width", P_BORDER_EDGE, border_edges, 2),
+    PROP_EDGE("border-left-width",   P_BORDER_EDGE, border_edges, 3),
+    PROP_EDGE("top",    P_INSET, inset, 0),
+    PROP_EDGE("right",  P_INSET, inset, 1),
+    PROP_EDGE("bottom", P_INSET, inset, 2),
+    PROP_EDGE("left",   P_INSET, inset, 3)
+};
+
+static const size_t prop_count = sizeof(props) / sizeof(props[0]);
+WUI_TK_STATIC_ASSERT(sizeof(props) / sizeof(props[0]) <= 64u,
+                     "CSS property indices must fit in uint64_t set_mask");
+
+typedef enum css_decl_result {
+    CSS_DECL_OK = 0,
+    CSS_DECL_INVALID = 1,
+    CSS_DECL_UNKNOWN = 2,
+    CSS_DECL_SYNTAX = 3,
+    CSS_DECL_SELECTOR = 4
+} css_decl_result;
+
+static int find_prop_idx(const char *key) {
+    while (isspace((unsigned char)*key)) key++;
+    for (size_t i = 0u; i < prop_count; i++) {
+        if (strcmp(key, props[i].name) == 0) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+static bool parse_duration_ms(const char *val, float *out) {
+    const char *s = val;
+    while (*s && !isdigit((unsigned char)*s) && *s != '.') {
+        s++;
+    }
+    char *end = NULL;
+    float f = strtof(s, &end);
+    if (!end || end == s || !isfinite(f)) {
+        return false;
+    }
+    while (isspace((unsigned char)*end)) end++;
+    if (strncmp(end, "s", 1) == 0 && strncmp(end, "ms", 2) != 0) {
+        f *= 1000.0f;
+    }
+    if (f < 0.0f) {
+        f = 0.0f;
+    }
+    if (f > 3600000.0f) {
+        f = 3600000.0f;
+    }
+    *out = f;
+    return true;
+}
+
+static css_decl_result apply_prop_at(css_rule *r, size_t idx, const char *val) {
+    while (isspace((unsigned char)*val)) val++;
+    const prop_info *p = &props[idx];
+    char *dst = (char *)&r->style + p->offset;
+    bool sets_field = true;
+    bool sets_has = true;
+
+    switch ((prop_kind)p->kind) {
+    case P_VAL: {
+        wui_tk_css_value v = parse_value_token(val);
+        if (v.unit == WUI_TK_CSS_UNIT_NONE) {
+            return CSS_DECL_INVALID;
+        }
+        const char *end = val;
+        while (*end && !isspace((unsigned char)*end)) end++;
+        while (isspace((unsigned char)*end)) end++;
+        if (*end) {
+            return CSS_DECL_INVALID;
+        }
+        memcpy(dst, &v, sizeof(v));
+        break;
+    }
+    case P_INSETS:
+        if (!parse_insets(val, (wui_tk_css_box *)dst)) {
+            return CSS_DECL_INVALID;
+        }
+        break;
+    case P_COLOR: {
+        wui_tk_color c;
+        if (!parse_color(val, &c)) {
+            return CSS_DECL_INVALID;
+        }
+        memcpy(dst, &c, sizeof(c));
+        break;
+    }
+    case P_FLOAT: {
+        char *end = NULL;
+        float f = strtof(val, &end);
+        while (end && isspace((unsigned char)*end)) end++;
+        if (!end || end == val || *end != '\0' || !isfinite(f)) {
+            return CSS_DECL_INVALID;
+        }
+        if (p->offset == offsetof(wui_tk_css_style, opacity)) {
+            f = wui_tk_clamp_f(f, 0.0f, 1.0f);
+        } else if (p->offset == offsetof(wui_tk_css_style, flex_grow) ||
+                   p->offset == offsetof(wui_tk_css_style, flex_shrink)) {
+            if (f < 0.0f) f = 0.0f;
+        }
+        memcpy(dst, &f, sizeof(f));
+        break;
+    }
+    case P_FLEX_DIR:
+        if (!strcmp(val, "column")) r->style.flex_direction = WUI_TK_CSS_FLEX_COLUMN;
+        else if (!strcmp(val, "row")) r->style.flex_direction = WUI_TK_CSS_FLEX_ROW;
+        else return CSS_DECL_INVALID;
+        break;
+    case P_ALIGN: {
+        static const struct { const char *name; uint8_t val; } map[] = {
+            { "center", WUI_TK_CSS_ALIGN_CENTER },
+            { "flex-start", WUI_TK_CSS_ALIGN_START },
+            { "start", WUI_TK_CSS_ALIGN_START },
+            { "flex-end", WUI_TK_CSS_ALIGN_END },
+            { "end", WUI_TK_CSS_ALIGN_END },
+            { "stretch", WUI_TK_CSS_ALIGN_STRETCH }
+        };
+        bool found = false;
+        for (size_t k = 0u; k < sizeof(map) / sizeof(map[0]); k++) {
+            if (!strcmp(val, map[k].name)) {
+                r->style.align_items = map[k].val;
+                found = true;
+                break;
+            }
+        }
+        if (!found) return CSS_DECL_INVALID;
+        break;
+    }
+    case P_JUSTIFY: {
+        static const struct { const char *name; uint8_t val; } map[] = {
+            { "center", WUI_TK_CSS_JUSTIFY_CENTER },
+            { "flex-end", WUI_TK_CSS_JUSTIFY_END },
+            { "end", WUI_TK_CSS_JUSTIFY_END },
+            { "flex-start", WUI_TK_CSS_JUSTIFY_START },
+            { "start", WUI_TK_CSS_JUSTIFY_START },
+            { "space-between", WUI_TK_CSS_JUSTIFY_SPACE_BETWEEN },
+            { "space-around", WUI_TK_CSS_JUSTIFY_SPACE_AROUND },
+            { "space-evenly", WUI_TK_CSS_JUSTIFY_SPACE_EVENLY }
+        };
+        bool found = false;
+        for (size_t k = 0u; k < sizeof(map) / sizeof(map[0]); k++) {
+            if (!strcmp(val, map[k].name)) {
+                r->style.justify_content = map[k].val;
+                found = true;
+                break;
+            }
+        }
+        if (!found) return CSS_DECL_INVALID;
+        break;
+    }
+    case P_WRAP:
+        if (!strcmp(val, "nowrap")) r->style.flex_wrap = WUI_TK_CSS_WRAP_NONE;
+        else if (!strcmp(val, "wrap")) r->style.flex_wrap = WUI_TK_CSS_WRAP_WRAP;
+        else if (!strcmp(val, "wrap-reverse")) r->style.flex_wrap = WUI_TK_CSS_WRAP_REVERSE;
+        else return CSS_DECL_INVALID;
+        break;
+    case P_ALIGN_SELF:
+        if (!strcmp(val, "auto")) {
+            sets_has = false;
+            r->style.has_flags &= ~WUI_TK_CSS_HAS_ALIGN_SELF;
+            break;
+        } else {
+            static const struct { const char *name; uint8_t val; } map[] = {
+                { "center", WUI_TK_CSS_ALIGN_CENTER },
+                { "flex-start", WUI_TK_CSS_ALIGN_START },
+                { "start", WUI_TK_CSS_ALIGN_START },
+                { "flex-end", WUI_TK_CSS_ALIGN_END },
+                { "end", WUI_TK_CSS_ALIGN_END },
+                { "stretch", WUI_TK_CSS_ALIGN_STRETCH }
+            };
+            bool found = false;
+            for (size_t k = 0u; k < sizeof(map) / sizeof(map[0]); k++) {
+                if (!strcmp(val, map[k].name)) {
+                    r->style.align_self = map[k].val;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) return CSS_DECL_INVALID;
+        }
+        break;
+    case P_CURSOR: {
+        static const struct { const char *name; uint8_t val; } map[] = {
+            { "auto", WUI_TK_CURSOR_AUTO },
+            { "default", WUI_TK_CURSOR_ARROW },
+            { "arrow", WUI_TK_CURSOR_ARROW },
+            { "text", WUI_TK_CURSOR_TEXT_INPUT },
+            { "ibeam", WUI_TK_CURSOR_TEXT_INPUT },
+            { "pointer", WUI_TK_CURSOR_HAND },
+            { "clickable", WUI_TK_CURSOR_HAND },
+            { "link", WUI_TK_CURSOR_HAND },
+            { "hand", WUI_TK_CURSOR_HAND },
+            { "none", WUI_TK_CURSOR_NONE },
+            { "crosshair", WUI_TK_CURSOR_CROSSHAIR },
+            { "move", WUI_TK_CURSOR_RESIZE_ALL },
+            { "grab", WUI_TK_CURSOR_GRAB },
+            { "grabbing", WUI_TK_CURSOR_GRAB },
+            { "ew-resize", WUI_TK_CURSOR_RESIZE_EW },
+            { "col-resize", WUI_TK_CURSOR_RESIZE_EW },
+            { "ns-resize", WUI_TK_CURSOR_RESIZE_NS },
+            { "row-resize", WUI_TK_CURSOR_RESIZE_NS },
+            { "nwse-resize", WUI_TK_CURSOR_RESIZE_NWSE },
+            { "se-resize", WUI_TK_CURSOR_RESIZE_NWSE },
+            { "nesw-resize", WUI_TK_CURSOR_RESIZE_NESW },
+            { "sw-resize", WUI_TK_CURSOR_RESIZE_NESW }
+        };
+        bool found = false;
+        for (size_t k = 0u; k < sizeof(map) / sizeof(map[0]); k++) {
+            if (!strcmp(val, map[k].name)) {
+                r->style.cursor = map[k].val;
+                found = true;
+                break;
+            }
+        }
+        if (!found) return CSS_DECL_INVALID;
+        break;
+    }
+    case P_FAMILY: {
+        size_t len = strlen(val);
+        if (len == 0u || len >= sizeof(r->style.font_family)) {
+            return CSS_DECL_INVALID;
+        }
+        memcpy(r->style.font_family, val, len + 1u);
+        break;
+    }
+    case P_FONT_WEIGHT: {
+        int32_t weight = 400;
+        if (!strcmp(val, "normal")) {
+            weight = 400;
+        } else if (!strcmp(val, "bold")) {
+            weight = 700;
+        } else {
+            char *end = NULL;
+            long v = strtol(val, &end, 10);
+            if (!end || end == val || *end || v < 1 || v > 1000) {
+                return CSS_DECL_INVALID;
+            }
+            weight = (int32_t)v;
+        }
+        r->style.font_weight = weight;
+        break;
+    }
+    case P_FONT_STYLE:
+        if (!strcmp(val, "normal")) r->style.font_style = WUI_TK_CSS_FONT_NORMAL;
+        else if (!strcmp(val, "italic")) r->style.font_style = WUI_TK_CSS_FONT_ITALIC;
+        else if (!strcmp(val, "oblique")) r->style.font_style = WUI_TK_CSS_FONT_OBLIQUE;
+        else return CSS_DECL_INVALID;
+        break;
+    case P_LINE_HEIGHT: {
+        if (!strcmp(val, "normal")) {
+            r->style.line_height = wui_tk_css_val(0.0f, WUI_TK_CSS_UNIT_AUTO);
+            break;
+        }
+        char *end = NULL;
+        float f = strtof(val, &end);
+        while (end && isspace((unsigned char)*end)) end++;
+        if (end && end != val && *end == '\0') {
+            if (!isfinite(f) || f < 0.0f) {
+                return CSS_DECL_INVALID;
+            }
+            r->style.line_height = wui_tk_css_val(f * 100.0f, WUI_TK_CSS_UNIT_PERCENT);
+            break;
+        }
+        wui_tk_css_value v = parse_value_token(val);
+        if (v.unit == WUI_TK_CSS_UNIT_NONE) {
+            return CSS_DECL_INVALID;
+        }
+        r->style.line_height = v;
+        break;
+    }
+    case P_OVERFLOW:
+        if (!strcmp(val, "visible")) r->style.overflow = WUI_TK_CSS_OVERFLOW_VISIBLE;
+        else if (!strcmp(val, "hidden")) r->style.overflow = WUI_TK_CSS_OVERFLOW_HIDDEN;
+        else if (!strcmp(val, "clip")) r->style.overflow = WUI_TK_CSS_OVERFLOW_CLIP;
+        else if (!strcmp(val, "scroll")) r->style.overflow = WUI_TK_CSS_OVERFLOW_SCROLL;
+        else if (!strcmp(val, "auto")) r->style.overflow = WUI_TK_CSS_OVERFLOW_AUTO;
+        else return CSS_DECL_INVALID;
+        break;
+    case P_POSITION:
+        if (!strcmp(val, "static")) r->style.position = WUI_TK_CSS_POSITION_STATIC;
+        else if (!strcmp(val, "relative")) r->style.position = WUI_TK_CSS_POSITION_RELATIVE;
+        else if (!strcmp(val, "absolute")) r->style.position = WUI_TK_CSS_POSITION_ABSOLUTE;
+        else return CSS_DECL_INVALID;
+        break;
+    case P_INT: {
+        char *end = NULL;
+        long v = strtol(val, &end, 10);
+        if (!end || end == val || *end || v < INT32_MIN || v > INT32_MAX) {
+            return CSS_DECL_INVALID;
+        }
+        r->style.z_index = (int32_t)v;
+        break;
+    }
+    case P_PAD_EDGE:
+    case P_MARGIN_EDGE:
+    case P_BORDER_EDGE:
+    case P_INSET: {
+        wui_tk_css_value v = parse_value_token(val);
+        if (v.unit == WUI_TK_CSS_UNIT_NONE) {
+            return CSS_DECL_INVALID;
+        }
+        wui_tk_css_value *edges = (wui_tk_css_value *)dst;
+        edges[p->size] = v;
+        break;
+    }
+    case P_SHADOW:
+        if (!parse_box_shadow(val, &r->style)) {
+            return CSS_DECL_INVALID;
+        }
+        break;
+    case P_BORDER: {
+        wui_tk_css_style border = { 0 };
+        bool has_width = false;
+        if (!parse_border(val, &border, &has_width)) {
+            return CSS_DECL_INVALID;
+        }
+        if (has_width) {
+            r->style.border_width = border.border_width;
+        } else {
+            sets_field = false;
+        }
+        if ((border.has_flags & WUI_TK_CSS_HAS_BORDER_COLOR) != 0u) {
+            int color_idx = find_prop_idx("border-color");
+            r->style.border_color = border.border_color;
+            r->style.has_flags |= WUI_TK_CSS_HAS_BORDER_COLOR;
+            if (color_idx >= 0) {
+                r->set_mask |= UINT64_C(1) << (unsigned)color_idx;
+            }
+        }
+        break;
+    }
+    case P_DURATION: {
+        float f = 0.0f;
+        if (!parse_duration_ms(val, &f)) {
+            return CSS_DECL_INVALID;
+        }
+        r->style.transition_duration = f;
+        break;
+    }
+    case P_RIPPLE_DURATION: {
+        float f = 0.0f;
+        if (!parse_duration_ms(val, &f)) {
+            return CSS_DECL_INVALID;
+        }
+        if (f > 65535.0f) {
+            f = 65535.0f;
+        }
+        r->style.ripple_duration_ms = (uint16_t)(f + 0.5f);
+        break;
+    }
+    }
+
+    if (p->has_flag != 0u && p->kind != P_SHADOW && sets_has) {
+        r->style.has_flags |= p->has_flag;
+    }
+    if (sets_field) {
+        r->set_mask |= UINT64_C(1) << (unsigned)idx;
+    }
+    return CSS_DECL_OK;
+}
+
+/* --- Selector compiler --- */
+
+static bool rule_add_part(css_rule *r, uint32_t offset, uint16_t length) {
+    if (r->part_count == r->part_cap) {
+        uint16_t cap = r->part_cap ? (uint16_t)(r->part_cap * 2u) : 4u;
+        css_sel_part *next = (css_sel_part *)realloc(r->parts, (size_t)cap * sizeof(*next));
+        if (!next) {
+            return false;
+        }
+        r->parts = next;
+        r->part_cap = cap;
+    }
+    css_sel_part *part = &r->parts[r->part_count++];
+    memset(part, 0, sizeof(*part));
+    part->offset = offset;
+    part->length = length;
+    return true;
+}
+
+static bool rule_add_class(css_rule *r, uint32_t offset, uint16_t length) {
+    if (r->class_count == r->class_cap) {
+        uint16_t cap = r->class_cap ? (uint16_t)(r->class_cap * 2u) : 4u;
+        css_class_tok *next = (css_class_tok *)realloc(r->classes, (size_t)cap * sizeof(*next));
+        if (!next) {
+            return false;
+        }
+        r->classes = next;
+        r->class_cap = cap;
+    }
+    css_class_tok *tok = &r->classes[r->class_count++];
+    tok->offset = offset;
+    tok->length = length;
+    return true;
+}
+
+static bool parse_pseudo_name(const char *s, wui_tk_css_pseudo *out) {
+    if (!strcmp(s, "hover")) *out = WUI_TK_CSS_PSEUDO_HOVER;
+    else if (!strcmp(s, "active")) *out = WUI_TK_CSS_PSEUDO_ACTIVE;
+    else if (!strcmp(s, "focus")) *out = WUI_TK_CSS_PSEUDO_FOCUS;
+    else if (!strcmp(s, "disabled")) *out = WUI_TK_CSS_PSEUDO_DISABLED;
+    else if (!strcmp(s, "checked")) *out = WUI_TK_CSS_PSEUDO_CHECKED;
+    else return false;
+    return true;
+}
+
+static bool rule_compile_part(css_rule *r, css_sel_part *part) {
+    const char *text = r->selector + part->offset;
+    uint16_t total_len = part->length;
+    part->class_first = r->class_count;
+    part->class_count = 0u;
+    if (total_len == 0u) {
+        part->kind = CSS_KEY_NONE;
+        return true;
+    }
+    uint16_t i = 0u;
+    if (text[0] == '#') {
+        part->kind = CSS_KEY_ID;
+        i = 1u;
+        while (i < total_len && text[i] != '.') {
+            i++;
+        }
+        part->length = i;
+    } else if (text[0] != '.') {
+        part->kind = CSS_KEY_TAG;
+        while (i < total_len && text[i] != '.') {
+            i++;
+        }
+        part->length = i;
+    } else {
+        part->kind = CSS_KEY_CLASS;
+    }
+    while (i < total_len) {
+        if (text[i] != '.') {
+            part->kind = CSS_KEY_NONE;
+            part->class_count = 0u;
+            return true;
+        }
+        uint16_t start = (uint16_t)(i + 1u);
+        i = start;
+        while (i < total_len && text[i] != '.') {
+            i++;
+        }
+        if (i == start) {
+            if (!(part->class_count == 0u && start == total_len && part->kind == CSS_KEY_CLASS)) {
+                part->kind = CSS_KEY_NONE;
+                part->class_count = 0u;
+            }
+            return true;
+        }
+        if (!rule_add_class(r, part->offset + start, (uint16_t)(i - start))) {
+            return false;
+        }
+        part->class_count++;
+    }
+    return true;
+}
+
+static bool rule_compile_selector(css_rule *r, bool *supported) {
+    *supported = true;
+    r->part_count = 0u;
+    r->class_count = 0u;
+    r->pseudo = WUI_TK_CSS_PSEUDO_NONE;
+    const char *s = r->selector;
+    size_t n = strlen(s);
+    size_t i = 0u;
+    while (i < n) {
+        while (i < n && isspace((unsigned char)s[i])) i++;
+        if (i == n) break;
+        size_t start = i;
+        while (i < n && !isspace((unsigned char)s[i])) i++;
+        if (!rule_add_part(r, (uint32_t)start, (uint16_t)(i - start))) {
+            return false;
+        }
+    }
+    for (uint16_t p = 0u; p < r->part_count; p++) {
+        css_sel_part *part = &r->parts[p];
+        const char *text = r->selector + part->offset;
+        const char *colon = (const char *)memchr(text, ':', part->length);
+        if (!colon) {
+            continue;
+        }
+        if (p + 1u != r->part_count) {
+            *supported = false;
+            part->length = (uint16_t)(colon - text);
+            continue;
+        }
+        wui_tk_css_pseudo pseudo = WUI_TK_CSS_PSEUDO_NONE;
+        part->length = (uint16_t)(colon - text);
+        size_t tail_len = (size_t)(text + part->length - colon);
+        (void)tail_len;
+        /* colon + 1 runs to end of selector token if last part has no trailing whitespace */
+        const char *p_end = text;
+        size_t rem_len = strlen(colon + 1);
+        (void)p_end;
+        (void)rem_len;
+        /* Copy pseudo suffix up to part token end */
+        const char *pseudo_start = colon + 1;
+        size_t p_tok_len = 0u;
+        while (pseudo_start[p_tok_len] && !isspace((unsigned char)pseudo_start[p_tok_len])) {
+            p_tok_len++;
+        }
+        char pbuf[32];
+        if (p_tok_len < sizeof(pbuf)) {
+            memcpy(pbuf, pseudo_start, p_tok_len);
+            pbuf[p_tok_len] = '\0';
+            if (parse_pseudo_name(pbuf, &pseudo)) {
+                r->pseudo = (uint32_t)pseudo;
+            } else {
+                *supported = false;
+            }
+        } else {
+            *supported = false;
+        }
+    }
+    for (uint16_t p = 0u; p < r->part_count; p++) {
+        if (!rule_compile_part(r, &r->parts[p])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void rule_clear_selector(css_rule *r) {
+    free(r->selector);
+    free(r->parts);
+    free(r->classes);
+    r->set_mask = 0u;
+    r->selector = NULL;
+    r->parts = NULL;
+    r->classes = NULL;
+    r->part_count = 0u;
+    r->part_cap = 0u;
+    r->class_count = 0u;
+    r->class_cap = 0u;
+}
+
+static bool parse_single_selector(css_rule *r, const char *s, size_t len, bool *supported) {
+    while (len && isspace((unsigned char)*s)) { s++; len--; }
+    while (len && isspace((unsigned char)s[len - 1u])) { len--; }
+    r->selector = css_dup_range(s, len);
+    if (!r->selector) {
+        return false;
+    }
+    return rule_compile_selector(r, supported);
+}
+
+/* --- Custom property (var) expansion --- */
+
+#define CSS_VAR_MAX_DEPTH 32
+#define CSS_VAR_MAX_BYTES (64u * 1024u)
+
+typedef enum css_var_status {
+    CSS_VAR_OK = 0,
+    CSS_VAR_SYNTAX = 1,
+    CSS_VAR_MISSING = 2,
+    CSS_VAR_CYCLE = 3,
+    CSS_VAR_LIMIT = 4,
+    CSS_VAR_OOM = 5
+} css_var_status;
+
+typedef struct css_buf {
+    char *data;
+    size_t len;
+    size_t cap;
+} css_buf;
+
+typedef struct css_expand_ctx {
+    size_t bytes;
+    size_t calls;
+} css_expand_ctx;
+
+static css_var_status css_buf_append(css_buf *b, const char *s, size_t n, size_t *work_bytes) {
+    if (work_bytes) {
+        if (n > CSS_VAR_MAX_BYTES - *work_bytes) {
+            return CSS_VAR_LIMIT;
+        }
+        *work_bytes += n;
+    }
+    if (n > CSS_VAR_MAX_BYTES - b->len) {
+        return CSS_VAR_LIMIT;
+    }
+    size_t need = b->len + n + 1u;
+    if (need > b->cap) {
+        size_t cap = b->cap ? b->cap : 64u;
+        while (cap < need) {
+            if (cap > (size_t)-1 / 2u) {
+                cap = need;
+                break;
+            }
+            cap *= 2u;
+        }
+        char *next = (char *)realloc(b->data, cap);
+        if (!next) {
+            return CSS_VAR_OOM;
+        }
+        b->data = next;
+        b->cap = cap;
+    }
+    if (n > 0u) {
+        memcpy(b->data + b->len, s, n);
+    }
+    b->len += n;
+    b->data[b->len] = '\0';
+    return CSS_VAR_OK;
+}
+
+static void rule_clear_vars(css_rule *r) {
+    for (int i = 0; i < r->var_prop_count; i++) {
+        free(r->var_props[i].value);
+    }
+    free(r->var_props);
+    r->var_props = NULL;
+    r->var_prop_count = 0;
+    r->var_prop_cap = 0;
+}
+
+static bool rule_copy_var_props(css_rule *dst, const css_rule *src) {
+    dst->var_props = NULL;
+    dst->var_prop_count = 0;
+    dst->var_prop_cap = 0;
+    if (src->var_prop_count <= 0) {
+        return true;
+    }
+    dst->var_props = (css_var_prop *)calloc((size_t)src->var_prop_count, sizeof(*dst->var_props));
+    if (!dst->var_props) {
+        return false;
+    }
+    dst->var_prop_cap = src->var_prop_count;
+    for (int i = 0; i < src->var_prop_count; i++) {
+        dst->var_props[i] = src->var_props[i];
+        dst->var_props[i].value = css_strdup(src->var_props[i].value);
+        if (!dst->var_props[i].value) {
+            rule_clear_vars(dst);
+            return false;
+        }
+        dst->var_prop_count++;
+    }
+    return true;
+}
+
+static void rule_remove_var_prop(css_rule *r, int idx) {
+    free(r->var_props[idx].value);
+    if (idx + 1 < r->var_prop_count) {
+        memmove(&r->var_props[idx], &r->var_props[idx + 1],
+                (size_t)(r->var_prop_count - 1 - idx) * sizeof(*r->var_props));
+    }
+    r->var_prop_count--;
+}
+
+static int rule_drop_matching_var_props(css_rule *r, int limit_idx, size_t prop_idx) {
+    uint16_t off = props[prop_idx].offset;
+    int dropped = 0;
+    for (int i = limit_idx - 1; i >= 0; i--) {
+        size_t cur = r->var_props[i].prop_idx;
+        if (off == 0u ? (cur == prop_idx) : (props[cur].offset == off)) {
+            rule_remove_var_prop(r, i);
+            dropped++;
+        }
+    }
+    return limit_idx - dropped;
+}
+
+static bool rule_set_var_prop(
+    css_rule *r,
+    size_t prop_idx,
+    const char *val,
+    size_t line,
+    size_t col,
+    bool replace) {
+    char *copy = css_strdup(val);
+    if (!copy) {
+        return false;
+    }
+    if (r->var_prop_count == r->var_prop_cap) {
+        int cap = r->var_prop_cap ? r->var_prop_cap * 2 : 4;
+        css_var_prop *next = (css_var_prop *)realloc(r->var_props, (size_t)cap * sizeof(*next));
+        if (!next) {
+            free(copy);
+            return false;
+        }
+        r->var_props = next;
+        r->var_prop_cap = cap;
+    }
+    if (replace) {
+        (void)rule_drop_matching_var_props(r, r->var_prop_count, prop_idx);
+    }
+    css_var_prop *vp = &r->var_props[r->var_prop_count++];
+    memset(vp, 0, sizeof(*vp));
+    vp->prop_idx = (uint16_t)prop_idx;
+    vp->value = copy;
+    vp->line = line;
+    vp->column = col;
+    return true;
+}
+
+static bool is_valid_var_name(const char *s, size_t len) {
+    if (len <= 2u || s[0] != '-' || s[1] != '-') {
+        return false;
+    }
+    for (size_t i = 2u; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (!isalnum(c) && c != '-' && c != '_') {
+            return false;
+        }
+    }
+    return true;
+}
+
+static const css_var *sheet_find_var(
+    const struct wui_tk_css_sheet_impl *sh,
+    const char *name,
+    size_t len) {
+    for (int i = 0; i < sh->var_count; i++) {
+        const char *vn = sh->vars[i].name;
+        if (strlen(vn) == len && memcmp(vn, name, len) == 0) {
+            return &sh->vars[i];
         }
     }
     return NULL;
 }
 
-static bool css_set_var(
+static bool sheet_set_var(
     struct wui_tk_css_sheet_impl *sh,
     const char *name,
-    const char *value,
+    const char *val,
     size_t line,
     size_t col) {
-    for (uint32_t i = 0u; i < sh->var_count; i++) {
+    char *vcopy = css_strdup(val);
+    if (!vcopy) {
+        return false;
+    }
+    for (int i = 0; i < sh->var_count; i++) {
         if (strcmp(sh->vars[i].name, name) == 0) {
-            char *copy = css_strdup_n(value, strlen(value));
-            if (!copy) {
-                return false;
-            }
             free(sh->vars[i].value);
-            sh->vars[i].value = copy;
+            sh->vars[i].value = vcopy;
             sh->vars[i].line = line;
             sh->vars[i].column = col;
             return true;
         }
     }
-    if (!WUI_TK_GROW(sh->vars, sh->var_cap, sh->var_count + 1u)) {
+    char *ncopy = css_strdup(name);
+    if (!ncopy) {
+        free(vcopy);
         return false;
     }
-    css_var *v = &sh->vars[sh->var_count++];
-    v->name = css_strdup_n(name, strlen(name));
-    v->value = css_strdup_n(value, strlen(value));
-    v->line = line;
-    v->column = col;
-    if (!v->name || !v->value) {
-        free(v->name);
-        free(v->value);
-        sh->var_count--;
-        return false;
-    }
-    return true;
-}
-
-static bool css_expand_vars(
-    const struct wui_tk_css_sheet_impl *sh,
-    const char *in,
-    char *out,
-    size_t out_cap,
-    int depth) {
-    if (!in || depth > 8) {
-        return false;
-    }
-    size_t oi = 0u;
-    const char *p = in;
-    while (*p) {
-        if (strncmp(p, "var(", 4) == 0) {
-            const char *start = p + 4;
-            while (isspace((unsigned char)*start)) start++;
-            const char *comma = NULL;
-            const char *close = start;
-            int paren = 1;
-            while (*close && paren > 0) {
-                if (*close == '(') paren++;
-                else if (*close == ')') paren--;
-                else if (*close == ',' && paren == 1 && !comma) comma = close;
-                if (paren > 0) close++;
-            }
-            if (paren != 0) {
-                return false;
-            }
-            const char *name_end = comma ? comma : close;
-            while (name_end > start && isspace((unsigned char)name_end[-1])) name_end--;
-            char name_buf[128];
-            size_t nlen = (size_t)(name_end - start);
-            if (nlen == 0u || nlen >= sizeof(name_buf)) {
-                return false;
-            }
-            memcpy(name_buf, start, nlen);
-            name_buf[nlen] = '\0';
-
-            const char *resolved = css_lookup_var(sh, name_buf);
-            char fallback_buf[256];
-            if (!resolved && comma) {
-                const char *fb = comma + 1;
-                while (isspace((unsigned char)*fb)) fb++;
-                const char *fb_end = close;
-                while (fb_end > fb && isspace((unsigned char)fb_end[-1])) fb_end--;
-                size_t flen = (size_t)(fb_end - fb);
-                if (flen < sizeof(fallback_buf)) {
-                    memcpy(fallback_buf, fb, flen);
-                    fallback_buf[flen] = '\0';
-                    resolved = fallback_buf;
-                }
-            }
-            if (!resolved) {
-                return false;
-            }
-            char nested[512];
-            if (!css_expand_vars(sh, resolved, nested, sizeof(nested), depth + 1)) {
-                return false;
-            }
-            size_t rlen = strlen(nested);
-            if (oi + rlen >= out_cap) {
-                return false;
-            }
-            memcpy(out + oi, nested, rlen);
-            oi += rlen;
-            p = close + 1;
-        } else {
-            if (oi + 1u >= out_cap) {
-                return false;
-            }
-            out[oi++] = *p++;
-        }
-    }
-    out[oi] = '\0';
-    return true;
-}
-
-static bool css_apply_box_values(
-    wui_tk_css_box *box,
-    uint64_t *mask,
-    int prop_base,
-    const char *val) {
-    char copy[256];
-    size_t vlen = strlen(val);
-    if (vlen >= sizeof(copy)) {
-        return false;
-    }
-    memcpy(copy, val, vlen + 1u);
-
-    wui_tk_css_value vals[4];
-    int count = 0;
-    char *p = copy;
-    while (*p && count < 4) {
-        while (isspace((unsigned char)*p)) p++;
-        if (!*p) break;
-        char *tok = p;
-        while (*p && !isspace((unsigned char)*p)) p++;
-        if (*p) *p++ = '\0';
-        wui_tk_css_value cv = css_parse_value(tok);
-        if (cv.unit == WUI_TK_CSS_UNIT_NONE) {
+    if (sh->var_count == sh->var_cap) {
+        int cap = sh->var_cap ? sh->var_cap * 2 : 16;
+        css_var *vars = (css_var *)realloc(sh->vars, (size_t)cap * sizeof(*vars));
+        if (!vars) {
+            free(ncopy);
+            free(vcopy);
             return false;
         }
-        vals[count++] = cv;
+        sh->vars = vars;
+        sh->var_cap = cap;
+    }
+    css_var *slot = &sh->vars[sh->var_count++];
+    slot->name = ncopy;
+    slot->value = vcopy;
+    slot->line = line;
+    slot->column = col;
+    return true;
+}
+
+static bool selector_is_root(const char *s, const char *e) {
+    const char *p = s;
+    const char *tok = NULL;
+    size_t tok_len = 0u;
+    while (p < e) {
+        if (isspace((unsigned char)*p)) {
+            p++;
+            continue;
+        }
+        if (p + 1 < e && p[0] == '/' && p[1] == '*') {
+            p += 2;
+            while (p + 1 < e && !(p[0] == '*' && p[1] == '/')) p++;
+            p = p + 1 < e ? p + 2 : e;
+            continue;
+        }
+        if (tok) {
+            return false;
+        }
+        tok = p;
+        while (p < e && !isspace((unsigned char)*p) &&
+               !(p + 1 < e && p[0] == '/' && p[1] == '*')) {
+            p++;
+        }
+        tok_len = (size_t)(p - tok);
+    }
+    return tok && tok_len == 5u && memcmp(tok, ":root", 5) == 0;
+}
+
+static const char *find_var_call(const char *s, const char *base) {
+    const char *p = s;
+    while ((p = strstr(p, "var(")) != NULL) {
+        if (p == base) {
+            return p;
+        }
+        unsigned char prev = (unsigned char)p[-1];
+        if (!isalnum(prev) && prev != '-' && prev != '_') {
+            return p;
+        }
+        p += 4;
+    }
+    return NULL;
+}
+
+static bool parse_var_call(
+    const char *start,
+    const char **out_end,
+    const char **out_name,
+    size_t *out_nlen,
+    const char **out_fb,
+    size_t *out_flen,
+    bool *out_has_fb) {
+    const char *p = start + 4;
+    int depth = 1;
+    const char *comma = NULL;
+    while (*p && depth > 0) {
+        if (*p == '(') {
+            depth++;
+        } else if (*p == ')') {
+            depth--;
+            if (depth == 0) {
+                break;
+            }
+        } else if (*p == ',' && depth == 1 && !comma) {
+            comma = p;
+        }
+        p++;
+    }
+    if (depth != 0) {
+        return false;
+    }
+    const char *n_start = start + 4;
+    const char *n_end = comma ? comma : p;
+    while (n_start < n_end && isspace((unsigned char)*n_start)) n_start++;
+    while (n_end > n_start && isspace((unsigned char)n_end[-1])) n_end--;
+    size_t n_len = (size_t)(n_end - n_start);
+    if (!is_valid_var_name(n_start, n_len)) {
+        return false;
+    }
+    *out_end = p + 1;
+    *out_name = n_start;
+    *out_nlen = n_len;
+    *out_has_fb = (comma != NULL);
+    if (comma) {
+        const char *f_start = comma + 1;
+        const char *f_end = p;
+        while (f_start < f_end && isspace((unsigned char)*f_start)) f_start++;
+        while (f_end > f_start && isspace((unsigned char)f_end[-1])) f_end--;
+        *out_fb = f_start;
+        *out_flen = (size_t)(f_end - f_start);
+    } else {
+        *out_fb = NULL;
+        *out_flen = 0u;
+    }
+    return true;
+}
+
+static css_var_status expand_var_text(
+    const struct wui_tk_css_sheet_impl *sh,
+    const char *text,
+    const char *stack[],
+    int stack_len,
+    int depth,
+    css_buf *out,
+    css_expand_ctx *ctx) {
+    if (depth >= CSS_VAR_MAX_DEPTH || ctx->calls >= CSS_VAR_MAX_BYTES) {
+        return CSS_VAR_LIMIT;
+    }
+    ctx->calls++;
+    const char *p = text;
+    const char *call;
+    while ((call = find_var_call(p, text)) != NULL) {
+        css_var_status lit_st = css_buf_append(out, p, (size_t)(call - p), &ctx->bytes);
+        if (lit_st != CSS_VAR_OK) {
+            return lit_st;
+        }
+        const char *call_end, *name, *fb;
+        size_t nlen, flen;
+        bool has_fb;
+        if (!parse_var_call(call, &call_end, &name, &nlen, &fb, &flen, &has_fb)) {
+            return CSS_VAR_SYNTAX;
+        }
+        const css_var *v = sheet_find_var(sh, name, nlen);
+        if (v) {
+            for (int k = 0; k < stack_len; k++) {
+                if (strcmp(stack[k], v->name) == 0) {
+                    return CSS_VAR_CYCLE;
+                }
+            }
+            stack[stack_len] = v->name;
+            css_buf sub = { 0 };
+            css_var_status st = expand_var_text(
+                sh, v->value, stack, stack_len + 1, depth + 1, &sub, ctx);
+            if (st == CSS_VAR_OK) {
+                css_var_status cp = css_buf_append(
+                    out, sub.data ? sub.data : "", sub.len, NULL);
+                free(sub.data);
+                if (cp != CSS_VAR_OK) {
+                    return cp;
+                }
+                p = call_end;
+                continue;
+            }
+            free(sub.data);
+            if (st != CSS_VAR_MISSING || !has_fb) {
+                return st;
+            }
+        } else if (!has_fb) {
+            return CSS_VAR_MISSING;
+        }
+        char *fb_copy = css_dup_range(fb, flen);
+        if (!fb_copy) {
+            return CSS_VAR_OOM;
+        }
+        css_var_status st = expand_var_text(
+            sh, fb_copy, stack, stack_len, depth + 1, out, ctx);
+        free(fb_copy);
+        if (st != CSS_VAR_OK) {
+            return st;
+        }
+        p = call_end;
+    }
+    return css_buf_append(out, p, strlen(p), &ctx->bytes);
+}
+
+/* --- Sheet rule storage, sorting & indexing --- */
+
+static bool sheet_reserve(struct wui_tk_css_sheet_impl *sh, int extra) {
+    if (sh->rule_count + extra <= sh->rule_cap) {
+        return true;
+    }
+    int cap = sh->rule_cap ? sh->rule_cap : 32;
+    while (cap < sh->rule_count + extra) {
+        cap *= 2;
+    }
+    css_rule *rules = (css_rule *)realloc(sh->rules, (size_t)cap * sizeof(*rules));
+    if (!rules) {
+        return false;
+    }
+    sh->rules = rules;
+    sh->rule_cap = cap;
+    return true;
+}
+
+static bool sheet_append_rule(
+    struct wui_tk_css_sheet_impl *sh,
+    const css_rule *src,
+    const char *sel,
+    size_t sel_len,
+    bool *out_supported) {
+    if (!sheet_reserve(sh, 1)) {
+        return false;
+    }
+    css_rule *r = &sh->rules[sh->rule_count];
+    *r = *src;
+    r->selector = NULL;
+    r->parts = NULL;
+    r->part_cap = 0u;
+    r->classes = NULL;
+    r->class_cap = 0u;
+    r->var_props = NULL;
+    r->var_prop_count = 0;
+    r->var_prop_cap = 0;
+
+    if (out_supported) {
+        bool supported = true;
+        *out_supported = true;
+        if (!parse_single_selector(r, sel, sel_len, &supported)) {
+            rule_clear_selector(r);
+            return false;
+        }
+        *out_supported = supported;
+        if (!supported) {
+            rule_clear_selector(r);
+            return true;
+        }
+    } else {
+        bool supported = true;
+        if (!parse_single_selector(r, src->selector, strlen(src->selector), &supported)) {
+            rule_clear_selector(r);
+            return false;
+        }
+    }
+    if (!rule_copy_var_props(r, src)) {
+        rule_clear_selector(r);
+        return false;
+    }
+    sh->rule_count++;
+    return true;
+}
+
+static uint32_t rule_tier(const css_rule *r) {
+    if (r->part_count == 0u) {
+        return 0u;
+    }
+    const css_sel_part *last = &r->parts[r->part_count - 1u];
+    if (last->kind == CSS_KEY_ID) {
+        return 2u;
+    }
+    if (last->kind == CSS_KEY_CLASS || last->class_count > 0u) {
+        return 1u;
+    }
+    return 0u;
+}
+
+static uint32_t rule_rank(const css_rule *r) {
+    if (r->part_count == 0u) {
+        return 1u;
+    }
+    const css_sel_part *last = &r->parts[r->part_count - 1u];
+    uint32_t class_cnt = (last->kind == CSS_KEY_CLASS && last->class_count == 0u)
+        ? 1u
+        : (uint32_t)last->class_count;
+    uint32_t tag_weight = (last->kind == CSS_KEY_TAG) ? 1u : 0u;
+    return (class_cnt << 8u) + tag_weight;
+}
+
+static int cmp_u32(uint32_t a, uint32_t b) {
+    return (a > b) - (a < b);
+}
+
+typedef struct rule_order {
+    uint32_t tier;
+    uint32_t rank;
+    uint32_t pos;
+} rule_order;
+
+static int cmp_rule_order(const void *pa, const void *pb) {
+    const rule_order *a = (const rule_order *)pa;
+    const rule_order *b = (const rule_order *)pb;
+    int c = cmp_u32(a->tier, b->tier);
+    if (c) return c;
+    c = cmp_u32(a->rank, b->rank);
+    return c ? c : cmp_u32(a->pos, b->pos);
+}
+
+static bool sheet_sort_rules(struct wui_tk_css_sheet_impl *sh) {
+    size_t n = (size_t)sh->rule_count;
+    if (n < 2u) {
+        return true;
+    }
+    rule_order *keys = (rule_order *)malloc(n * sizeof(*keys));
+    css_rule *sorted = (css_rule *)malloc(n * sizeof(*sorted));
+    if (!keys || !sorted) {
+        free(keys);
+        free(sorted);
+        return false;
+    }
+    for (size_t i = 0u; i < n; i++) {
+        keys[i].tier = rule_tier(&sh->rules[i]);
+        keys[i].rank = rule_rank(&sh->rules[i]);
+        keys[i].pos = (uint32_t)i;
+    }
+    qsort(keys, n, sizeof(*keys), cmp_rule_order);
+    for (size_t i = 0u; i < n; i++) {
+        sorted[i] = sh->rules[keys[i].pos];
+    }
+    memcpy(sh->rules, sorted, n * sizeof(*sorted));
+    free(keys);
+    free(sorted);
+    return true;
+}
+
+static int index_cmp_key(css_key_kind kind, const char *key, size_t len,
+                         const css_index_entry *entry) {
+    if ((uint8_t)kind != entry->kind) {
+        return (uint8_t)kind < entry->kind ? -1 : 1;
+    }
+    size_t n = entry->key_len < len ? entry->key_len : len;
+    int c = memcmp(key, entry->key, n);
+    if (c) {
+        return c < 0 ? -1 : 1;
+    }
+    if (len == entry->key_len) {
+        return 0;
+    }
+    return len < entry->key_len ? -1 : 1;
+}
+
+static int cmp_index_entry(const void *pa, const void *pb) {
+    const css_index_entry *a = (const css_index_entry *)pa;
+    const css_index_entry *b = (const css_index_entry *)pb;
+    if (a->kind != b->kind) {
+        return a->kind < b->kind ? -1 : 1;
+    }
+    size_t n = a->key_len < b->key_len ? a->key_len : b->key_len;
+    int c = memcmp(a->key, b->key, n);
+    if (c) {
+        return c;
+    }
+    if (a->key_len != b->key_len) {
+        return a->key_len < b->key_len ? -1 : 1;
+    }
+    return (a->rule > b->rule) - (a->rule < b->rule);
+}
+
+static bool sheet_build_index(struct wui_tk_css_sheet_impl *sh) {
+    free(sh->index);
+    sh->index = NULL;
+    sh->index_count = 0;
+    sh->index_ready = false;
+
+    int count = 0;
+    for (int i = 0; i < sh->rule_count; i++) {
+        const css_rule *r = &sh->rules[i];
+        if (r->part_count == 0u) {
+            continue;
+        }
+        if (r->parts[r->part_count - 1u].kind != CSS_KEY_NONE) {
+            count++;
+        }
     }
     if (count == 0) {
+        sh->index_ready = true;
+        return true;
+    }
+    css_index_entry *index = (css_index_entry *)malloc((size_t)count * sizeof(*index));
+    if (!index) {
         return false;
     }
-    if (count == 1) {
-        vals[1] = vals[2] = vals[3] = vals[0];
-    } else if (count == 2) {
-        vals[2] = vals[0];
-        vals[3] = vals[1];
-    } else if (count == 3) {
-        vals[3] = vals[1];
+    int at = 0;
+    for (int i = 0; i < sh->rule_count; i++) {
+        const css_rule *r = &sh->rules[i];
+        if (r->part_count == 0u) {
+            continue;
+        }
+        const css_sel_part *last = &r->parts[r->part_count - 1u];
+        if (last->kind == CSS_KEY_NONE) {
+            continue;
+        }
+        const char *text = r->selector + last->offset;
+        css_index_entry *entry = &index[at++];
+        entry->kind = last->kind;
+        entry->reserved = 0u;
+        entry->rule = (uint32_t)i;
+        if (last->kind == CSS_KEY_CLASS) {
+            if (last->class_count == 0u) {
+                entry->key = "";
+                entry->key_len = 0u;
+            } else {
+                const css_class_tok *tok = &r->classes[last->class_first];
+                entry->key = r->selector + tok->offset;
+                entry->key_len = tok->length;
+            }
+        } else if (last->kind == CSS_KEY_ID) {
+            entry->key = text + 1;
+            entry->key_len = (uint16_t)(last->length - 1u);
+        } else {
+            entry->key = text;
+            entry->key_len = last->length;
+        }
     }
-    for (int i = 0; i < 4; i++) {
-        box->edges[i] = vals[i];
-        *mask |= (UINT64_C(1) << (prop_base + i));
-    }
+    qsort(index, (size_t)count, sizeof(*index), cmp_index_entry);
+    sh->index = index;
+    sh->index_count = count;
+    sh->index_ready = true;
     return true;
 }
 
-static bool css_apply_declaration(
-    css_rule *rule,
-    const char *prop,
-    const char *val,
+/* --- Diagnostics & var re-resolution --- */
+
+static void source_line_col(
+    const char *source,
+    const char *position,
+    size_t *out_line,
+    size_t *out_col) {
+    size_t line = 1u;
+    size_t col = 1u;
+    for (const char *p = source; p < position; p++) {
+        if (*p == '\n') {
+            line++;
+            col = 1u;
+        } else {
+            col++;
+        }
+    }
+    *out_line = line;
+    *out_col = col;
+}
+
+static void report_at(
     wui_tk_css_diagnostic_fn report,
     void *userdata,
+    css_decl_result result,
     size_t line,
-    size_t col) {
-    wui_tk_css_style *st = &rule->style;
-    wui_tk_color c;
-    wui_tk_css_value cv;
+    size_t col,
+    const char *key,
+    const char *val) {
+    if (!report || result == CSS_DECL_OK) {
+        return;
+    }
+    wui_tk_css_diagnostic d;
+    d.kind = result == CSS_DECL_UNKNOWN ? (uint32_t)WUI_TK_CSS_DIAG_UNKNOWN_PROPERTY
+           : result == CSS_DECL_SYNTAX ? (uint32_t)WUI_TK_CSS_DIAG_INVALID_SYNTAX
+           : result == CSS_DECL_SELECTOR ? (uint32_t)WUI_TK_CSS_DIAG_UNSUPPORTED_SELECTOR
+           : (uint32_t)WUI_TK_CSS_DIAG_INVALID_VALUE;
+    d.reserved = 0u;
+    d.line = line;
+    d.column = col;
+    d.property = wui_tk_cstr(key);
+    d.value = wui_tk_cstr(val);
+    report(&d, userdata);
+}
 
-    if (strcmp(prop, "width") == 0) {
-        cv = css_parse_value(val);
-        if (cv.unit == WUI_TK_CSS_UNIT_NONE) goto bad_val;
-        st->width = cv;
-        rule->set_mask |= (UINT64_C(1) << PROP_WIDTH);
-    } else if (strcmp(prop, "height") == 0) {
-        cv = css_parse_value(val);
-        if (cv.unit == WUI_TK_CSS_UNIT_NONE) goto bad_val;
-        st->height = cv;
-        rule->set_mask |= (UINT64_C(1) << PROP_HEIGHT);
-    } else if (strcmp(prop, "min-width") == 0) {
-        cv = css_parse_value(val);
-        if (cv.unit == WUI_TK_CSS_UNIT_NONE) goto bad_val;
-        st->min_width = cv;
-        rule->set_mask |= (UINT64_C(1) << PROP_MIN_WIDTH);
-    } else if (strcmp(prop, "min-height") == 0) {
-        cv = css_parse_value(val);
-        if (cv.unit == WUI_TK_CSS_UNIT_NONE) goto bad_val;
-        st->min_height = cv;
-        rule->set_mask |= (UINT64_C(1) << PROP_MIN_HEIGHT);
-    } else if (strcmp(prop, "max-width") == 0) {
-        cv = css_parse_value(val);
-        if (cv.unit == WUI_TK_CSS_UNIT_NONE) goto bad_val;
-        st->max_width = cv;
-        rule->set_mask |= (UINT64_C(1) << PROP_MAX_WIDTH);
-    } else if (strcmp(prop, "max-height") == 0) {
-        cv = css_parse_value(val);
-        if (cv.unit == WUI_TK_CSS_UNIT_NONE) goto bad_val;
-        st->max_height = cv;
-        rule->set_mask |= (UINT64_C(1) << PROP_MAX_HEIGHT);
-    } else if (strcmp(prop, "padding") == 0) {
-        if (!css_apply_box_values(&st->padding, &rule->set_mask, PROP_PADDING_TOP, val)) goto bad_val;
-    } else if (strcmp(prop, "padding-top") == 0) {
-        cv = css_parse_value(val);
-        if (cv.unit == WUI_TK_CSS_UNIT_NONE) goto bad_val;
-        st->padding.edges[0] = cv;
-        rule->set_mask |= (UINT64_C(1) << PROP_PADDING_TOP);
-    } else if (strcmp(prop, "padding-right") == 0) {
-        cv = css_parse_value(val);
-        if (cv.unit == WUI_TK_CSS_UNIT_NONE) goto bad_val;
-        st->padding.edges[1] = cv;
-        rule->set_mask |= (UINT64_C(1) << PROP_PADDING_RIGHT);
-    } else if (strcmp(prop, "padding-bottom") == 0) {
-        cv = css_parse_value(val);
-        if (cv.unit == WUI_TK_CSS_UNIT_NONE) goto bad_val;
-        st->padding.edges[2] = cv;
-        rule->set_mask |= (UINT64_C(1) << PROP_PADDING_BOTTOM);
-    } else if (strcmp(prop, "padding-left") == 0) {
-        cv = css_parse_value(val);
-        if (cv.unit == WUI_TK_CSS_UNIT_NONE) goto bad_val;
-        st->padding.edges[3] = cv;
-        rule->set_mask |= (UINT64_C(1) << PROP_PADDING_LEFT);
-    } else if (strcmp(prop, "margin") == 0) {
-        if (!css_apply_box_values(&st->margin, &rule->set_mask, PROP_MARGIN_TOP, val)) goto bad_val;
-    } else if (strcmp(prop, "margin-top") == 0) {
-        cv = css_parse_value(val);
-        if (cv.unit == WUI_TK_CSS_UNIT_NONE) goto bad_val;
-        st->margin.edges[0] = cv;
-        rule->set_mask |= (UINT64_C(1) << PROP_MARGIN_TOP);
-    } else if (strcmp(prop, "margin-right") == 0) {
-        cv = css_parse_value(val);
-        if (cv.unit == WUI_TK_CSS_UNIT_NONE) goto bad_val;
-        st->margin.edges[1] = cv;
-        rule->set_mask |= (UINT64_C(1) << PROP_MARGIN_RIGHT);
-    } else if (strcmp(prop, "margin-bottom") == 0) {
-        cv = css_parse_value(val);
-        if (cv.unit == WUI_TK_CSS_UNIT_NONE) goto bad_val;
-        st->margin.edges[2] = cv;
-        rule->set_mask |= (UINT64_C(1) << PROP_MARGIN_BOTTOM);
-    } else if (strcmp(prop, "margin-left") == 0) {
-        cv = css_parse_value(val);
-        if (cv.unit == WUI_TK_CSS_UNIT_NONE) goto bad_val;
-        st->margin.edges[3] = cv;
-        rule->set_mask |= (UINT64_C(1) << PROP_MARGIN_LEFT);
-    } else if (strcmp(prop, "gap") == 0) {
-        cv = css_parse_value(val);
-        if (cv.unit == WUI_TK_CSS_UNIT_NONE) goto bad_val;
-        st->gap = cv;
-        rule->set_mask |= (UINT64_C(1) << PROP_GAP);
-    } else if (strcmp(prop, "background") == 0 || strcmp(prop, "background-color") == 0) {
-        if (!css_parse_color(val, &c)) goto bad_val;
-        st->bg_color = c;
-        st->has_flags |= WUI_TK_CSS_HAS_BG_COLOR;
-        rule->set_mask |= (UINT64_C(1) << PROP_BG_COLOR);
-    } else if (strcmp(prop, "color") == 0) {
-        if (!css_parse_color(val, &c)) goto bad_val;
-        st->text_color = c;
-        st->has_flags |= WUI_TK_CSS_HAS_TEXT_COLOR;
-        rule->set_mask |= (UINT64_C(1) << PROP_TEXT_COLOR);
-    } else if (strcmp(prop, "border-color") == 0) {
-        if (!css_parse_color(val, &c)) goto bad_val;
-        st->border_color = c;
-        st->has_flags |= WUI_TK_CSS_HAS_BORDER_COLOR;
-        rule->set_mask |= (UINT64_C(1) << PROP_BORDER_COLOR);
-    } else if (strcmp(prop, "border-width") == 0) {
-        cv = css_parse_value(val);
-        if (cv.unit == WUI_TK_CSS_UNIT_NONE) goto bad_val;
-        st->border_width = cv;
-        rule->set_mask |= (UINT64_C(1) << PROP_BORDER_WIDTH);
-    } else if (strcmp(prop, "border-radius") == 0) {
-        cv = css_parse_value(val);
-        if (cv.unit == WUI_TK_CSS_UNIT_NONE) goto bad_val;
-        st->border_radius = cv;
-        rule->set_mask |= (UINT64_C(1) << PROP_BORDER_RADIUS);
-    } else if (strcmp(prop, "opacity") == 0) {
-        char *end = NULL;
-        float op = strtof(val, &end);
-        if (!end || end == val || !isfinite(op)) goto bad_val;
-        st->opacity = wui_tk_clamp_f(op, 0.0f, 1.0f);
-        st->has_flags |= WUI_TK_CSS_HAS_OPACITY;
-        rule->set_mask |= (UINT64_C(1) << PROP_OPACITY);
-    } else if (strcmp(prop, "flex-direction") == 0) {
-        if (strcmp(val, "row") == 0) st->flex_direction = WUI_TK_CSS_FLEX_ROW;
-        else if (strcmp(val, "column") == 0) st->flex_direction = WUI_TK_CSS_FLEX_COLUMN;
-        else goto bad_val;
-        st->has_flags |= WUI_TK_CSS_HAS_FLEX_DIRECTION;
-        rule->set_mask |= (UINT64_C(1) << PROP_FLEX_DIRECTION);
-    } else if (strcmp(prop, "align-items") == 0) {
-        if (strcmp(val, "stretch") == 0) st->align_items = WUI_TK_CSS_ALIGN_STRETCH;
-        else if (strcmp(val, "start") == 0 || strcmp(val, "flex-start") == 0) st->align_items = WUI_TK_CSS_ALIGN_START;
-        else if (strcmp(val, "center") == 0) st->align_items = WUI_TK_CSS_ALIGN_CENTER;
-        else if (strcmp(val, "end") == 0 || strcmp(val, "flex-end") == 0) st->align_items = WUI_TK_CSS_ALIGN_END;
-        else goto bad_val;
-        st->has_flags |= WUI_TK_CSS_HAS_ALIGN_ITEMS;
-        rule->set_mask |= (UINT64_C(1) << PROP_ALIGN_ITEMS);
-    } else if (strcmp(prop, "justify-content") == 0) {
-        if (strcmp(val, "start") == 0 || strcmp(val, "flex-start") == 0) st->justify_content = WUI_TK_CSS_JUSTIFY_START;
-        else if (strcmp(val, "center") == 0) st->justify_content = WUI_TK_CSS_JUSTIFY_CENTER;
-        else if (strcmp(val, "end") == 0 || strcmp(val, "flex-end") == 0) st->justify_content = WUI_TK_CSS_JUSTIFY_END;
-        else if (strcmp(val, "space-between") == 0) st->justify_content = WUI_TK_CSS_JUSTIFY_SPACE_BETWEEN;
-        else if (strcmp(val, "space-around") == 0) st->justify_content = WUI_TK_CSS_JUSTIFY_SPACE_AROUND;
-        else if (strcmp(val, "space-evenly") == 0) st->justify_content = WUI_TK_CSS_JUSTIFY_SPACE_EVENLY;
-        else goto bad_val;
-        st->has_flags |= WUI_TK_CSS_HAS_JUSTIFY_CONTENT;
-        rule->set_mask |= (UINT64_C(1) << PROP_JUSTIFY_CONTENT);
-    } else if (strcmp(prop, "flex-wrap") == 0) {
-        if (strcmp(val, "nowrap") == 0) st->flex_wrap = WUI_TK_CSS_WRAP_NONE;
-        else if (strcmp(val, "wrap") == 0) st->flex_wrap = WUI_TK_CSS_WRAP_WRAP;
-        else if (strcmp(val, "wrap-reverse") == 0) st->flex_wrap = WUI_TK_CSS_WRAP_REVERSE;
-        else goto bad_val;
-        st->has_flags |= WUI_TK_CSS_HAS_FLEX_WRAP;
-        rule->set_mask |= (UINT64_C(1) << PROP_FLEX_WRAP);
-    } else if (strcmp(prop, "flex-grow") == 0) {
-        char *end = NULL;
-        float g = strtof(val, &end);
-        if (!end || end == val || !isfinite(g) || g < 0.0f) goto bad_val;
-        st->flex_grow = g;
-        st->has_flags |= WUI_TK_CSS_HAS_FLEX_GROW;
-        rule->set_mask |= (UINT64_C(1) << PROP_FLEX_GROW);
-    } else if (strcmp(prop, "flex-shrink") == 0) {
-        char *end = NULL;
-        float sh = strtof(val, &end);
-        if (!end || end == val || !isfinite(sh) || sh < 0.0f) goto bad_val;
-        st->flex_shrink = sh;
-        st->has_flags |= WUI_TK_CSS_HAS_FLEX_SHRINK;
-        rule->set_mask |= (UINT64_C(1) << PROP_FLEX_SHRINK);
-    } else if (strcmp(prop, "align-self") == 0) {
-        if (strcmp(val, "stretch") == 0) st->align_self = WUI_TK_CSS_ALIGN_STRETCH;
-        else if (strcmp(val, "start") == 0 || strcmp(val, "flex-start") == 0) st->align_self = WUI_TK_CSS_ALIGN_START;
-        else if (strcmp(val, "center") == 0) st->align_self = WUI_TK_CSS_ALIGN_CENTER;
-        else if (strcmp(val, "end") == 0 || strcmp(val, "flex-end") == 0) st->align_self = WUI_TK_CSS_ALIGN_END;
-        else goto bad_val;
-        st->has_flags |= WUI_TK_CSS_HAS_ALIGN_SELF;
-        rule->set_mask |= (UINT64_C(1) << PROP_ALIGN_SELF);
-    } else if (strcmp(prop, "font-size") == 0) {
-        cv = css_parse_value(val);
-        if (cv.unit == WUI_TK_CSS_UNIT_NONE) goto bad_val;
-        st->font_size = cv;
-        st->has_flags |= WUI_TK_CSS_HAS_FONT_SIZE;
-        rule->set_mask |= (UINT64_C(1) << PROP_FONT_SIZE);
-    } else if (strcmp(prop, "line-height") == 0) {
-        if (strcmp(val, "normal") == 0) {
-            st->line_height = wui_tk_css_val(0.0f, WUI_TK_CSS_UNIT_AUTO);
-        } else {
-            cv = css_parse_value(val);
-            if (cv.unit == WUI_TK_CSS_UNIT_NONE) goto bad_val;
-            st->line_height = cv;
-        }
-        st->has_flags |= WUI_TK_CSS_HAS_LINE_HEIGHT;
-        rule->set_mask |= (UINT64_C(1) << PROP_LINE_HEIGHT);
-    } else if (strcmp(prop, "font-weight") == 0) {
-        if (strcmp(val, "bold") == 0) st->font_weight = 700;
-        else if (strcmp(val, "normal") == 0) st->font_weight = 400;
-        else {
-            char *end = NULL;
-            long w = strtol(val, &end, 10);
-            if (!end || end == val || w <= 0) goto bad_val;
-            st->font_weight = (int32_t)w;
-        }
-        st->has_flags |= WUI_TK_CSS_HAS_FONT_WEIGHT;
-        rule->set_mask |= (UINT64_C(1) << PROP_FONT_WEIGHT);
-    } else if (strcmp(prop, "overflow") == 0) {
-        if (strcmp(val, "visible") == 0) st->overflow = WUI_TK_CSS_OVERFLOW_VISIBLE;
-        else if (strcmp(val, "hidden") == 0) st->overflow = WUI_TK_CSS_OVERFLOW_HIDDEN;
-        else if (strcmp(val, "clip") == 0) st->overflow = WUI_TK_CSS_OVERFLOW_CLIP;
-        else if (strcmp(val, "scroll") == 0) st->overflow = WUI_TK_CSS_OVERFLOW_SCROLL;
-        else if (strcmp(val, "auto") == 0) st->overflow = WUI_TK_CSS_OVERFLOW_AUTO;
-        else goto bad_val;
-        st->has_flags |= WUI_TK_CSS_HAS_OVERFLOW;
-        rule->set_mask |= (UINT64_C(1) << PROP_OVERFLOW);
-    } else if (strcmp(prop, "position") == 0) {
-        if (strcmp(val, "static") == 0) st->position = WUI_TK_CSS_POSITION_STATIC;
-        else if (strcmp(val, "relative") == 0) st->position = WUI_TK_CSS_POSITION_RELATIVE;
-        else if (strcmp(val, "absolute") == 0) st->position = WUI_TK_CSS_POSITION_ABSOLUTE;
-        else goto bad_val;
-        st->has_flags |= WUI_TK_CSS_HAS_POSITION;
-        rule->set_mask |= (UINT64_C(1) << PROP_POSITION);
-    } else if (strcmp(prop, "z-index") == 0) {
-        char *end = NULL;
-        long z = strtol(val, &end, 10);
-        if (!end || end == val) goto bad_val;
-        st->z_index = (int32_t)z;
-        st->has_flags |= WUI_TK_CSS_HAS_Z_INDEX;
-        rule->set_mask |= (UINT64_C(1) << PROP_Z_INDEX);
-    } else if (strcmp(prop, "cursor") == 0) {
-        if (strcmp(val, "pointer") == 0) st->cursor = WUI_TK_CURSOR_HAND;
-        else if (strcmp(val, "text") == 0) st->cursor = WUI_TK_CURSOR_TEXT_INPUT;
-        else if (strcmp(val, "ew-resize") == 0) st->cursor = WUI_TK_CURSOR_RESIZE_EW;
-        else if (strcmp(val, "ns-resize") == 0) st->cursor = WUI_TK_CURSOR_RESIZE_NS;
-        else st->cursor = WUI_TK_CURSOR_ARROW;
-        st->has_flags |= WUI_TK_CSS_HAS_CURSOR;
-        rule->set_mask |= (UINT64_C(1) << PROP_CURSOR);
-    } else if (strcmp(prop, "transition-duration") == 0) {
-        char *end = NULL;
-        float t = strtof(val, &end);
-        if (!end || end == val || !isfinite(t) || t < 0.0f) goto bad_val;
-        if (strcmp(end, "ms") == 0) t /= 1000.0f;
-        st->transition_duration = t;
-        st->has_flags |= WUI_TK_CSS_HAS_TRANSITION_DURATION;
-        rule->set_mask |= (UINT64_C(1) << PROP_TRANSITION_DURATION);
-    } else {
-        css_emit_diag(report, userdata, WUI_TK_CSS_DIAG_UNKNOWN_PROPERTY, line, col, prop, val);
+static void report_decl(
+    wui_tk_css_diagnostic_fn report,
+    void *userdata,
+    css_decl_result result,
+    const char *source,
+    const char *position,
+    const char *key,
+    const char *val) {
+    if (!report || result == CSS_DECL_OK) {
+        return;
+    }
+    size_t line = 1u;
+    size_t col = 1u;
+    source_line_col(source, position, &line, &col);
+    report_at(report, userdata, result, line, col, key, val);
+}
+
+static bool try_expand_and_apply(
+    const struct wui_tk_css_sheet_impl *sh,
+    css_rule *rule,
+    size_t prop_idx,
+    const char *val,
+    css_var_status *out_st,
+    css_decl_result *out_res) {
+    const char *stack[CSS_VAR_MAX_DEPTH];
+    css_buf buf = { 0 };
+    css_expand_ctx ctx = { 0 };
+    *out_st = expand_var_text(sh, val, stack, 0, 0, &buf, &ctx);
+    if (*out_st != CSS_VAR_OK) {
+        free(buf.data);
+        *out_res = CSS_DECL_INVALID;
         return false;
+    }
+    css_rule tmp = { 0 };
+    tmp.style = rule->style;
+    tmp.set_mask = rule->set_mask;
+    *out_res = apply_prop_at(&tmp, prop_idx, buf.data ? buf.data : "");
+    free(buf.data);
+    if (*out_res != CSS_DECL_OK) {
+        return false;
+    }
+    rule->style = tmp.style;
+    rule->set_mask = tmp.set_mask;
+    return true;
+}
+
+static bool sheet_resolve_vars(
+    struct wui_tk_css_sheet_impl *sh,
+    wui_tk_css_diagnostic_fn report,
+    void *userdata) {
+    for (int i = 0; i < sh->rule_count; i++) {
+        css_rule *r = &sh->rules[i];
+        for (int j = 0; j < r->var_prop_count; j++) {
+            css_var_prop *vp = &r->var_props[j];
+            css_var_status st = CSS_VAR_OK;
+            css_decl_result res = CSS_DECL_OK;
+            if (try_expand_and_apply(sh, r, vp->prop_idx, vp->value, &st, &res)) {
+                vp->reported = false;
+                continue;
+            }
+            if (st == CSS_VAR_OOM) {
+                return false;
+            }
+            if (vp->reported) {
+                continue;
+            }
+            vp->reported = true;
+            report_at(report, userdata, CSS_DECL_INVALID, vp->line, vp->column,
+                      props[vp->prop_idx].name, vp->value);
+        }
     }
     return true;
-
-bad_val:
-    css_emit_diag(report, userdata, WUI_TK_CSS_DIAG_INVALID_VALUE, line, col, prop, val);
-    return false;
 }
 
-static bool css_compile_rule_selector(css_rule *rule, const char *sel_raw) {
-    char buf[256];
-    size_t len = strlen(sel_raw);
-    if (len == 0u || len >= sizeof(buf)) {
-        return false;
+static bool handle_root_decl(
+    struct wui_tk_css_sheet_impl *sh,
+    const char *source,
+    const char *k_start,
+    const char *key,
+    const char *val,
+    wui_tk_css_diagnostic_fn report,
+    void *userdata) {
+    if (key[0] != '-' || key[1] != '-') {
+        report_decl(report, userdata, CSS_DECL_UNKNOWN, source, k_start, key, val);
+        return true;
     }
-    memcpy(buf, sel_raw, len + 1u);
-
-    /* Extract trailing pseudo-classes (:hover, :active, :focus, :disabled, :checked). */
-    for (;;) {
-        char *colon = strrchr(buf, ':');
-        if (!colon) break;
-        if (strcmp(colon, ":hover") == 0) rule->pseudo |= WUI_TK_CSS_PSEUDO_HOVER;
-        else if (strcmp(colon, ":active") == 0) rule->pseudo |= WUI_TK_CSS_PSEUDO_ACTIVE;
-        else if (strcmp(colon, ":focus") == 0) rule->pseudo |= WUI_TK_CSS_PSEUDO_FOCUS;
-        else if (strcmp(colon, ":disabled") == 0) rule->pseudo |= WUI_TK_CSS_PSEUDO_DISABLED;
-        else if (strcmp(colon, ":checked") == 0) rule->pseudo |= WUI_TK_CSS_PSEUDO_CHECKED;
-        else break;
-        *colon = '\0';
+    if (!is_valid_var_name(key, strlen(key)) || val[0] == '\0') {
+        report_decl(report, userdata, CSS_DECL_INVALID, source, k_start, key, val);
+        return true;
     }
+    size_t line = 1u;
+    size_t col = 1u;
+    source_line_col(source, k_start, &line, &col);
+    return sheet_set_var(sh, key, val, line, col);
+}
 
-    rule->selector = css_strdup_n(buf, strlen(buf));
-    if (!rule->selector) {
-        return false;
+static bool handle_rule_decl(
+    const struct wui_tk_css_sheet_impl *sh,
+    css_rule *proto,
+    const char *source,
+    const char *k_start,
+    const char *key,
+    const char *val,
+    wui_tk_css_diagnostic_fn report,
+    void *userdata) {
+    int idx = find_prop_idx(key);
+    if (idx < 0) {
+        report_decl(report, userdata, CSS_DECL_UNKNOWN, source, k_start, key, val);
+        return true;
     }
-
-    uint32_t spec_id = 0u;
-    uint32_t spec_cls = 0u;
-    uint32_t spec_tag = 0u;
-    if (rule->pseudo != 0u) {
-        for (uint32_t b = 0u; b < 5u; b++) {
-            if ((rule->pseudo & (1u << b)) != 0u) spec_cls++;
+    if (!find_var_call(val, val)) {
+        css_decl_result res = apply_prop_at(proto, (size_t)idx, val);
+        if (res == CSS_DECL_OK && ((proto->set_mask >> (unsigned)idx) & UINT64_C(1)) != 0u) {
+            (void)rule_drop_matching_var_props(proto, proto->var_prop_count, (size_t)idx);
         }
+        report_decl(report, userdata, res, source, k_start, key, val);
+        return true;
     }
+    size_t line = 1u;
+    size_t col = 1u;
+    source_line_col(source, k_start, &line, &col);
+    css_var_status st = CSS_VAR_OK;
+    css_decl_result res = CSS_DECL_OK;
+    bool resolved = try_expand_and_apply(sh, proto, (size_t)idx, val, &st, &res);
+    if (st == CSS_VAR_OOM) {
+        return false;
+    }
+    return rule_set_var_prop(proto, (size_t)idx, val, line, col, resolved);
+}
 
-    const char *p = rule->selector;
+static bool parse_rules(
+    struct wui_tk_css_sheet_impl *sh,
+    const char *source,
+    wui_tk_css_diagnostic_fn report,
+    void *userdata) {
+    bool ok = true;
+    css_rule proto = { 0 };
+    const char *p = source;
     while (*p) {
-        while (isspace((unsigned char)*p)) p++;
+        p = skip_ws_and_comments(p);
         if (!*p) break;
-        const char *comp_start = p;
-        while (*p && !isspace((unsigned char)*p)) p++;
-        const char *comp_end = p;
-
-        if (!WUI_TK_GROW(rule->parts, rule->part_cap, rule->part_count + 1u)) {
-            return false;
-        }
-        css_sel_part *part = &rule->parts[rule->part_count++];
-        memset(part, 0, sizeof(*part));
-        part->offset = (uint32_t)(comp_start - rule->selector);
-        part->length = (uint16_t)(comp_end - comp_start);
-        part->class_first = rule->class_count;
-
-        const char *s = comp_start;
-        if (*s == '*') {
-            part->kind = CSS_KEY_TAG;
-            part->length = 0u;
-            s++;
-        } else if (*s != '.' && *s != '#') {
-            part->kind = CSS_KEY_TAG;
-            const char *t_start = s;
-            while (s < comp_end && *s != '.' && *s != '#') s++;
-            part->offset = (uint32_t)(t_start - rule->selector);
-            part->length = (uint16_t)(s - t_start);
-            spec_tag++;
-        } else if (*s == '#') {
-            part->kind = CSS_KEY_ID;
-            s++;
-            const char *id_start = s;
-            while (s < comp_end && *s != '.' && *s != '#') s++;
-            part->offset = (uint32_t)(id_start - rule->selector);
-            part->length = (uint16_t)(s - id_start);
-            spec_id++;
-        } else {
-            part->kind = CSS_KEY_CLASS;
-        }
-
-        while (s < comp_end) {
-            if (*s == '.') {
-                s++;
-                const char *c_start = s;
-                while (s < comp_end && *s != '.' && *s != '#') s++;
-                if (s > c_start) {
-                    if (!WUI_TK_GROW(rule->classes, rule->class_cap, rule->class_count + 1u)) {
-                        return false;
-                    }
-                    css_class_tok *ct = &rule->classes[rule->class_count++];
-                    ct->offset = (uint32_t)(c_start - rule->selector);
-                    ct->length = (uint16_t)(s - c_start);
-                    part->class_count++;
-                    spec_cls++;
-                }
+        const char *s_start = p;
+        while (*p && *p != '{') {
+            if (p[0] == '/' && p[1] == '*') {
+                p += 2;
+                while (*p && !(p[0] == '*' && p[1] == '/')) p++;
+                if (*p) p += 2;
             } else {
-                s++;
+                p++;
             }
         }
+        if (!*p) {
+            report_decl(report, userdata, CSS_DECL_SYNTAX, source, s_start, "rule", "missing '{'");
+            break;
+        }
+        const char *s_end = p;
+        bool is_root = selector_is_root(s_start, s_end);
+
+        memset(&proto, 0, sizeof(proto));
+        p++;
+        while (*p && *p != '}') {
+            p = skip_ws_and_comments(p);
+            if (!*p || *p == '}') break;
+            const char *k_start = p;
+            while (*p && *p != ':' && *p != ';' && *p != '}') p++;
+            if (*p != ':') {
+                report_decl(report, userdata, CSS_DECL_SYNTAX, source, k_start, "declaration", "missing ':'");
+                if (*p == ';') {
+                    p++;
+                    continue;
+                }
+                break;
+            }
+            const char *k_end = p++;
+            const char *v_start = p;
+            while (*p && *p != ';' && *p != '}') p++;
+            const char *v_end = p;
+            if (*p == ';') p++;
+
+            while (k_end > k_start && isspace((unsigned char)k_end[-1])) k_end--;
+            while (v_start < v_end && isspace((unsigned char)*v_start)) v_start++;
+            while (v_end > v_start && isspace((unsigned char)v_end[-1])) v_end--;
+
+            char *key = css_dup_range(k_start, (size_t)(k_end - k_start));
+            char *val = css_dup_range(v_start, (size_t)(v_end - v_start));
+            if (!key || !val) {
+                free(key);
+                free(val);
+                ok = false;
+                goto done;
+            }
+            bool decl_ok = is_root
+                ? handle_root_decl(sh, source, k_start, key, val, report, userdata)
+                : handle_rule_decl(sh, &proto, source, k_start, key, val, report, userdata);
+            free(key);
+            free(val);
+            if (!decl_ok) {
+                ok = false;
+                goto done;
+            }
+        }
+        if (*p == '}') {
+            p++;
+        } else {
+            report_decl(report, userdata, CSS_DECL_SYNTAX, source, s_start, "rule", "missing '}'");
+        }
+
+        if (is_root) {
+            rule_clear_vars(&proto);
+            continue;
+        }
+
+        const char *sel_ptr = s_start;
+        while (sel_ptr < s_end) {
+            sel_ptr = skip_ws_and_comments(sel_ptr);
+            if (sel_ptr > s_end) break;
+            const char *comma = sel_ptr;
+            while (comma < s_end && *comma != ',') {
+                if (comma[0] == '/' && comma + 1 < s_end && comma[1] == '*') {
+                    comma += 2;
+                    while (comma + 1 < s_end && !(comma[0] == '*' && comma[1] == '/')) {
+                        comma++;
+                    }
+                    comma = comma + 1 < s_end ? comma + 2 : s_end;
+                } else {
+                    comma++;
+                }
+            }
+            if (comma == s_end) comma = NULL;
+            const char *chunk_end = comma ? comma : s_end;
+            if (chunk_end > sel_ptr) {
+                bool supported = true;
+                if (!sheet_append_rule(sh, &proto, sel_ptr, (size_t)(chunk_end - sel_ptr), &supported)) {
+                    ok = false;
+                    goto done;
+                }
+                if (!supported && report) {
+                    char *sel_copy = css_dup_range(sel_ptr, (size_t)(chunk_end - sel_ptr));
+                    if (!sel_copy) {
+                        ok = false;
+                        goto done;
+                    }
+                    report_decl(report, userdata, CSS_DECL_SELECTOR, source, sel_ptr,
+                                sel_copy, "unsupported pseudo-class");
+                    free(sel_copy);
+                }
+            }
+            if (!comma) break;
+            sel_ptr = comma + 1;
+        }
+        rule_clear_vars(&proto);
     }
 
-    rule->specificity = (spec_id << 16) | (spec_cls << 8) | spec_tag;
-    return rule->part_count > 0u;
-}
-
-static void css_rule_destroy(css_rule *r) {
-    free(r->selector);
-    free(r->parts);
-    free(r->classes);
-    for (uint32_t i = 0u; i < r->var_prop_count; i++) {
-        free(r->var_props[i].prop_name);
-        free(r->var_props[i].value);
-    }
-    free(r->var_props);
+done:
+    rule_clear_vars(&proto);
+    return ok;
 }
 
 static bool css_ensure_sheet(wui_tk_css_sheet *sheet) {
@@ -853,32 +2054,28 @@ static bool css_ensure_sheet(wui_tk_css_sheet *sheet) {
     return sheet->impl != NULL;
 }
 
-void wui_tk_css_sheet_destroy(wui_tk_css_sheet *sheet) {
-    if (!sheet || !sheet->impl) {
-        return;
-    }
-    wui_tk_css_sheet_clear(sheet);
-    free(sheet->impl->rules);
-    free(sheet->impl->vars);
-    free(sheet->impl);
-    sheet->impl = NULL;
-}
-
 void wui_tk_css_sheet_clear(wui_tk_css_sheet *sheet) {
     if (!sheet || !sheet->impl) {
         return;
     }
     struct wui_tk_css_sheet_impl *sh = sheet->impl;
-    for (uint32_t i = 0u; i < sh->rule_count; i++) {
-        css_rule_destroy(&sh->rules[i]);
+    for (int i = 0; i < sh->rule_count; i++) {
+        rule_clear_selector(&sh->rules[i]);
+        rule_clear_vars(&sh->rules[i]);
     }
-    sh->rule_count = 0u;
-    for (uint32_t i = 0u; i < sh->var_count; i++) {
+    free(sh->rules);
+    free(sh->index);
+    for (int i = 0; i < sh->var_count; i++) {
         free(sh->vars[i].name);
         free(sh->vars[i].value);
     }
-    sh->var_count = 0u;
-    sh->next_order = 0u;
+    free(sh->vars);
+    free(sh);
+    sheet->impl = NULL;
+}
+
+void wui_tk_css_sheet_destroy(wui_tk_css_sheet *sheet) {
+    wui_tk_css_sheet_clear(sheet);
 }
 
 static wui_tk_status css_parse_internal(
@@ -887,176 +2084,32 @@ static wui_tk_status css_parse_internal(
     bool deferred,
     wui_tk_css_diagnostic_fn report,
     void *userdata) {
-    if (!sheet) {
+    if (!sheet || (!css_text.data && css_text.len > 0u)) {
         return WUI_TK_ERR_INVALID_ARG;
     }
     if (!css_ensure_sheet(sheet)) {
         return WUI_TK_ERR_OUT_OF_MEMORY;
     }
-    if (wui_tk_str_is_empty(css_text)) {
+    if (css_text.len == 0u) {
+        (void)sheet_build_index(sheet->impl);
         return WUI_TK_OK;
     }
-
-    char *buf = css_strdup_n(css_text.data, css_text.len);
-    if (!buf) {
+    char *src_copy = css_dup_range(css_text.data, css_text.len);
+    if (!src_copy) {
         return WUI_TK_ERR_OUT_OF_MEMORY;
     }
-    struct wui_tk_css_sheet_impl *sh = sheet->impl;
-    const char *p = buf;
-    size_t line = 1u;
-
-    while (*p) {
-        while (*p) {
-            if (*p == '\n') { line++; p++; }
-            else if (isspace((unsigned char)*p)) { p++; }
-            else if (*p == '/' && p[1] == '*') {
-                p += 2;
-                while (*p && !(p[0] == '*' && p[1] == '/')) {
-                    if (*p == '\n') line++;
-                    p++;
-                }
-                if (*p) p += 2;
-            } else {
-                break;
-            }
-        }
-        if (!*p) break;
-
-        const char *sel_start = p;
-        size_t sel_line = line;
-        while (*p && *p != '{') {
-            if (*p == '\n') line++;
-            p++;
-        }
-        if (*p != '{') {
-            css_emit_diag(report, userdata, WUI_TK_CSS_DIAG_INVALID_SYNTAX, sel_line, 1u, "", "");
-            break;
-        }
-        const char *sel_end = p;
-        p++; /* skip '{' */
-
-        const char *body_start = p;
-        while (*p && *p != '}') {
-            if (*p == '\n') line++;
-            p++;
-        }
-        if (*p != '}') {
-            css_emit_diag(report, userdata, WUI_TK_CSS_DIAG_INVALID_SYNTAX, line, 1u, "", "");
-            break;
-        }
-        const char *body_end = p;
-        p++; /* skip '}' */
-
-        /* Split comma-separated selectors. */
-        const char *sp = sel_start;
-        while (sp < sel_end) {
-            const char *comma = sp;
-            while (comma < sel_end && *comma != ',') comma++;
-            const char *s0 = sp;
-            const char *s1 = comma;
-            while (s0 < s1 && isspace((unsigned char)*s0)) s0++;
-            while (s1 > s0 && isspace((unsigned char)s1[-1])) s1--;
-
-            bool is_root = ((size_t)(s1 - s0) == 5u && strncmp(s0, ":root", 5) == 0);
-            css_rule *target_rule = NULL;
-            if (!is_root && s1 > s0) {
-                char sel_copy[256];
-                size_t slen = (size_t)(s1 - s0);
-                if (slen < sizeof(sel_copy)) {
-                    memcpy(sel_copy, s0, slen);
-                    sel_copy[slen] = '\0';
-                    if (!WUI_TK_GROW(sh->rules, sh->rule_cap, sh->rule_count + 1u)) {
-                        free(buf);
-                        return WUI_TK_ERR_OUT_OF_MEMORY;
-                    }
-                    target_rule = &sh->rules[sh->rule_count];
-                    memset(target_rule, 0, sizeof(*target_rule));
-                    target_rule->order = sh->next_order++;
-                    if (css_compile_rule_selector(target_rule, sel_copy)) {
-                        sh->rule_count++;
-                    } else {
-                        css_rule_destroy(target_rule);
-                        target_rule = NULL;
-                    }
-                }
-            }
-
-            /* Parse declarations inside { ... } for this selector. */
-            const char *dp = body_start;
-            size_t dline = sel_line;
-            while (dp < body_end) {
-                while (dp < body_end && (isspace((unsigned char)*dp) || *dp == ';')) {
-                    if (*dp == '\n') dline++;
-                    dp++;
-                }
-                if (dp < body_end && dp[0] == '/' && dp[1] == '*') {
-                    dp += 2;
-                    while (dp < body_end && !(dp[0] == '*' && dp[1] == '/')) {
-                        if (*dp == '\n') dline++;
-                        dp++;
-                    }
-                    if (dp < body_end) dp += 2;
-                    continue;
-                }
-                if (dp >= body_end) break;
-
-                const char *prop_start = dp;
-                while (dp < body_end && *dp != ':' && *dp != ';') dp++;
-                if (dp >= body_end || *dp != ':') {
-                    while (dp < body_end && *dp != ';') dp++;
-                    continue;
-                }
-                const char *prop_end = dp;
-                dp++; /* skip ':' */
-                const char *val_start = dp;
-                while (dp < body_end && *dp != ';') dp++;
-                const char *val_end = dp;
-                if (dp < body_end && *dp == ';') dp++;
-
-                while (prop_start < prop_end && isspace((unsigned char)*prop_start)) prop_start++;
-                while (prop_end > prop_start && isspace((unsigned char)prop_end[-1])) prop_end--;
-                while (val_start < val_end && isspace((unsigned char)*val_start)) val_start++;
-                while (val_end > val_start && isspace((unsigned char)val_end[-1])) val_end--;
-
-                char prop_buf[128];
-                char val_buf[512];
-                size_t plen = (size_t)(prop_end - prop_start);
-                size_t vlen = (size_t)(val_end - val_start);
-                if (plen == 0u || plen >= sizeof(prop_buf) || vlen >= sizeof(val_buf)) {
-                    continue;
-                }
-                memcpy(prop_buf, prop_start, plen);
-                prop_buf[plen] = '\0';
-                memcpy(val_buf, val_start, vlen);
-                val_buf[vlen] = '\0';
-
-                if (is_root && strncmp(prop_buf, "--", 2) == 0) {
-                    (void)css_set_var(sh, prop_buf, val_buf, dline, 1u);
-                } else if (target_rule) {
-                    if (strstr(val_buf, "var(") != NULL) {
-                        char expanded[512];
-                        if (!deferred && css_expand_vars(sh, val_buf, expanded, sizeof(expanded), 0)) {
-                            (void)css_apply_declaration(target_rule, prop_buf, expanded, report, userdata, dline, 1u);
-                        } else if (WUI_TK_GROW(target_rule->var_props, target_rule->var_prop_cap,
-                                               target_rule->var_prop_count + 1u)) {
-                            css_var_prop *vp = &target_rule->var_props[target_rule->var_prop_count++];
-                            vp->prop_name = css_strdup_n(prop_buf, plen);
-                            vp->value = css_strdup_n(val_buf, vlen);
-                            vp->line = dline;
-                            vp->column = 1u;
-                        }
-                    } else {
-                        (void)css_apply_declaration(target_rule, prop_buf, val_buf, report, userdata, dline, 1u);
-                    }
-                }
-            }
-
-            sp = comma < sel_end ? comma + 1 : sel_end;
-        }
+    bool ok = parse_rules(sheet->impl, src_copy, report, userdata);
+    free(src_copy);
+    if (!sheet_sort_rules(sheet->impl)) {
+        return WUI_TK_ERR_OUT_OF_MEMORY;
     }
-
-    free(buf);
-    return WUI_TK_OK;
+    if (!deferred && !sheet_resolve_vars(sheet->impl, report, userdata)) {
+        ok = false;
+    }
+    if (!sheet_build_index(sheet->impl)) {
+        return WUI_TK_ERR_OUT_OF_MEMORY;
+    }
+    return ok ? WUI_TK_OK : WUI_TK_ERR_VALIDATION;
 }
 
 wui_tk_status wui_tk_css_parse_with_diagnostics(
@@ -1079,8 +2132,30 @@ wui_tk_status wui_tk_css_parse_deferred(
     return css_parse_internal(sheet, css_text, true, report, userdata);
 }
 
+static bool append_vars(struct wui_tk_css_sheet_impl *dst, const struct wui_tk_css_sheet_impl *src) {
+    for (int i = 0; i < src->var_count; i++) {
+        const css_var *v = &src->vars[i];
+        if (!sheet_set_var(dst, v->name, v->value, v->line, v->column)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool append_rules(struct wui_tk_css_sheet_impl *dst, const struct wui_tk_css_sheet_impl *src) {
+    if (!sheet_reserve(dst, src->rule_count)) {
+        return false;
+    }
+    for (int i = 0; i < src->rule_count; i++) {
+        if (!sheet_append_rule(dst, &src->rules[i], NULL, 0u, NULL)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 wui_tk_status wui_tk_css_sheet_append(wui_tk_css_sheet *dst, const wui_tk_css_sheet *src) {
-    if (!dst || !src) {
+    if (!dst || !src || dst == src) {
         return WUI_TK_ERR_INVALID_ARG;
     }
     if (!css_ensure_sheet(dst)) {
@@ -1089,51 +2164,67 @@ wui_tk_status wui_tk_css_sheet_append(wui_tk_css_sheet *dst, const wui_tk_css_sh
     if (!src->impl) {
         return WUI_TK_OK;
     }
-    struct wui_tk_css_sheet_impl *dsh = dst->impl;
-    const struct wui_tk_css_sheet_impl *ssh = src->impl;
-
-    for (uint32_t i = 0u; i < ssh->var_count; i++) {
-        (void)css_set_var(dsh, ssh->vars[i].name, ssh->vars[i].value, ssh->vars[i].line, ssh->vars[i].column);
+    bool ok = append_vars(dst->impl, src->impl) && append_rules(dst->impl, src->impl);
+    dst->impl->has_defaults = dst->impl->has_defaults || src->impl->has_defaults;
+    if (!sheet_sort_rules(dst->impl)) {
+        return WUI_TK_ERR_OUT_OF_MEMORY;
     }
-
-    for (uint32_t i = 0u; i < ssh->rule_count; i++) {
-        const css_rule *sr = &ssh->rules[i];
-        if (!WUI_TK_GROW(dsh->rules, dsh->rule_cap, dsh->rule_count + 1u)) {
-            return WUI_TK_ERR_OUT_OF_MEMORY;
-        }
-        css_rule *dr = &dsh->rules[dsh->rule_count++];
-        memset(dr, 0, sizeof(*dr));
-        dr->selector = sr->selector ? css_strdup_n(sr->selector, strlen(sr->selector)) : NULL;
-        dr->set_mask = sr->set_mask;
-        dr->pseudo = sr->pseudo;
-        dr->specificity = sr->specificity;
-        dr->order = dsh->next_order++;
-        dr->style = sr->style;
-        if (sr->part_count > 0u) {
-            dr->parts = (css_sel_part *)malloc(sr->part_count * sizeof(css_sel_part));
-            if (dr->parts) {
-                memcpy(dr->parts, sr->parts, sr->part_count * sizeof(css_sel_part));
-                dr->part_count = dr->part_cap = sr->part_count;
-            }
-        }
-        if (sr->class_count > 0u) {
-            dr->classes = (css_class_tok *)malloc(sr->class_count * sizeof(css_class_tok));
-            if (dr->classes) {
-                memcpy(dr->classes, sr->classes, sr->class_count * sizeof(css_class_tok));
-                dr->class_count = dr->class_cap = sr->class_count;
-            }
-        }
-        for (uint32_t v = 0u; v < sr->var_prop_count; v++) {
-            char expanded[512];
-            if (sr->var_props[v].prop_name && sr->var_props[v].value &&
-                css_expand_vars(dsh, sr->var_props[v].value, expanded, sizeof(expanded), 0)) {
-                (void)css_apply_declaration(
-                    dr, sr->var_props[v].prop_name, expanded, NULL, NULL,
-                    sr->var_props[v].line, sr->var_props[v].column);
-            }
-        }
+    if (!sheet_resolve_vars(dst->impl, NULL, NULL)) {
+        ok = false;
     }
-    return WUI_TK_OK;
+    if (!sheet_build_index(dst->impl)) {
+        return WUI_TK_ERR_OUT_OF_MEMORY;
+    }
+    return ok ? WUI_TK_OK : WUI_TK_ERR_OUT_OF_MEMORY;
+}
+
+void wui_tk_css_init_default(wui_tk_css_sheet *sheet) {
+    if (!sheet) {
+        return;
+    }
+    wui_tk_css_sheet_clear(sheet);
+    if (wui_tk_css_parse(sheet, wui_tk_cstr(kWuiTkCoreCss)) == WUI_TK_OK && sheet->impl) {
+        sheet->impl->has_defaults = true;
+    }
+}
+
+static wui_tk_css_sheet g_default_sheet = { 0 };
+static bool g_default_sheet_ready = false;
+
+const wui_tk_css_sheet *wui_tk_css_default_sheet(void) {
+    if (!g_default_sheet_ready) {
+        wui_tk_css_init_default(&g_default_sheet);
+        g_default_sheet_ready = true;
+    }
+    return &g_default_sheet;
+}
+
+void wui_tk_css_shutdown(void) {
+    if (g_default_sheet_ready) {
+        wui_tk_css_sheet_clear(&g_default_sheet);
+        g_default_sheet_ready = false;
+    }
+}
+
+size_t wui_tk_css_sheet_rule_count(const wui_tk_css_sheet *sheet) {
+    return (sheet && sheet->impl) ? (size_t)sheet->impl->rule_count : 0u;
+}
+
+bool wui_tk_css_sheet_has_defaults(const wui_tk_css_sheet *sheet) {
+    return sheet && sheet->impl && sheet->impl->has_defaults;
+}
+
+void wui_tk_css_sheet_set_has_defaults(wui_tk_css_sheet *sheet, bool has_defaults) {
+    if (!sheet) {
+        return;
+    }
+    if (!has_defaults && !sheet->impl) {
+        return;
+    }
+    if (!css_ensure_sheet(sheet)) {
+        return;
+    }
+    sheet->impl->has_defaults = has_defaults;
 }
 
 wui_tk_status wui_tk_css_from_palette(
@@ -1224,132 +2315,321 @@ wui_tk_status wui_tk_css_from_palette(
     return wui_tk_css_parse(sheet, wui_tk_str_from(buf, (size_t)n));
 }
 
-static bool css_element_has_class(wui_tk_str class_list, const char *tok, uint16_t tok_len) {
-    if (wui_tk_str_is_empty(class_list) || tok_len == 0u) {
+/* --- Selector matching & indexed cascade --- */
+
+static bool class_list_has(wui_tk_str list, const char *tok, size_t tlen) {
+    if (!list.data || list.len == 0u) {
         return false;
     }
-    size_t i = 0u;
-    while (i < class_list.len) {
-        while (i < class_list.len && isspace((unsigned char)class_list.data[i])) i++;
-        size_t start = i;
-        while (i < class_list.len && !isspace((unsigned char)class_list.data[i])) i++;
-        size_t len = i - start;
-        if (len == tok_len && memcmp(class_list.data + start, tok, len) == 0) {
+    const char *end = list.data + list.len;
+    for (const char *p = list.data; p < end;) {
+        while (p < end && isspace((unsigned char)*p)) p++;
+        const char *start = p;
+        while (p < end && !isspace((unsigned char)*p)) p++;
+        if ((size_t)(p - start) == tlen && memcmp(start, tok, tlen) == 0) {
             return true;
         }
     }
     return false;
 }
 
-static bool css_part_matches(
+static bool range_equals_str(const char *a, size_t alen, wui_tk_str b) {
+    return b.data != NULL && b.len == alen && (alen == 0u || memcmp(a, b.data, alen) == 0);
+}
+
+static bool part_matches(
     const css_rule *r,
     const css_sel_part *part,
-    const wui_tk_css_element *el) {
-    if (!el) {
+    const wui_tk_css_element *element) {
+    if (!element) {
         return false;
     }
-    if (part->kind == CSS_KEY_TAG && part->length > 0u) {
-        wui_tk_str tag = wui_tk_str_from(r->selector + part->offset, part->length);
-        if (!wui_tk_str_eq(el->tag_name, tag)) {
+    const char *text = r->selector + part->offset;
+    switch ((css_key_kind)part->kind) {
+    case CSS_KEY_CLASS:
+        if (!element->class_name.data) {
             return false;
         }
-    } else if (part->kind == CSS_KEY_ID) {
-        wui_tk_str id = wui_tk_str_from(r->selector + part->offset, part->length);
-        if (!wui_tk_str_eq(el->id_name, id)) {
+        break;
+    case CSS_KEY_ID:
+        if (part->length == 0u ||
+            !range_equals_str(text + 1, part->length - 1u, element->id_name)) {
             return false;
         }
+        break;
+    case CSS_KEY_TAG:
+        if (!range_equals_str(text, part->length, element->tag_name)) {
+            return false;
+        }
+        break;
+    case CSS_KEY_NONE:
+    default:
+        return false;
     }
-    for (uint32_t c = 0u; c < part->class_count; c++) {
-        const css_class_tok *ct = &r->classes[part->class_first + c];
-        if (!css_element_has_class(el->class_name, r->selector + ct->offset, ct->length)) {
+    if (part->class_count > 0u) {
+        if (!element->class_name.data) {
             return false;
+        }
+        for (uint16_t i = 0u; i < part->class_count; i++) {
+            const css_class_tok *tok = &r->classes[part->class_first + i];
+            if (!class_list_has(element->class_name, r->selector + tok->offset, tok->length)) {
+                return false;
+            }
         }
     }
     return true;
 }
 
-static bool css_rule_matches(
+static bool rule_matches(
     const css_rule *r,
-    const wui_tk_css_element *el,
+    const wui_tk_css_element *element,
     uint32_t pseudo_flags,
     const wui_tk_css_element *ancestors,
     size_t ancestor_count) {
-    if ((r->pseudo & pseudo_flags) != r->pseudo || r->part_count == 0u) {
+    if (r->pseudo != WUI_TK_CSS_PSEUDO_NONE && (pseudo_flags & r->pseudo) == 0u) {
         return false;
     }
-    if (!css_part_matches(r, &r->parts[r->part_count - 1u], el)) {
+    if (r->part_count == 0u) {
         return false;
     }
-    if (r->part_count == 1u) {
-        return true;
+    if (!part_matches(r, &r->parts[r->part_count - 1u], element)) {
+        return false;
     }
-    size_t anc_idx = ancestor_count;
-    for (uint32_t p = r->part_count - 1u; p > 0u; p--) {
-        const css_sel_part *part = &r->parts[p - 1u];
-        bool matched = false;
-        while (anc_idx > 0u) {
-            anc_idx--;
-            if (css_part_matches(r, part, &ancestors[anc_idx])) {
-                matched = true;
+    size_t cursor = ancestor_count;
+    for (int i = (int)r->part_count - 2; i >= 0; i--) {
+        bool found = false;
+        while (cursor > 0u) {
+            cursor--;
+            if (part_matches(r, &r->parts[i], &ancestors[cursor])) {
+                found = true;
                 break;
             }
         }
-        if (!matched) {
+        if (!found) {
             return false;
         }
     }
     return true;
 }
 
-static void css_merge_rule(wui_tk_css_style *dst, const css_rule *r) {
-    uint64_t m = r->set_mask;
-    const wui_tk_css_style *s = &r->style;
-    if (m & (UINT64_C(1) << PROP_WIDTH)) dst->width = s->width;
-    if (m & (UINT64_C(1) << PROP_HEIGHT)) dst->height = s->height;
-    if (m & (UINT64_C(1) << PROP_MIN_WIDTH)) dst->min_width = s->min_width;
-    if (m & (UINT64_C(1) << PROP_MIN_HEIGHT)) dst->min_height = s->min_height;
-    if (m & (UINT64_C(1) << PROP_MAX_WIDTH)) dst->max_width = s->max_width;
-    if (m & (UINT64_C(1) << PROP_MAX_HEIGHT)) dst->max_height = s->max_height;
-    for (int i = 0; i < 4; i++) {
-        if (m & (UINT64_C(1) << (PROP_PADDING_TOP + i))) dst->padding.edges[i] = s->padding.edges[i];
-        if (m & (UINT64_C(1) << (PROP_MARGIN_TOP + i))) dst->margin.edges[i] = s->margin.edges[i];
-        if (m & (UINT64_C(1) << (PROP_BORDER_TOP + i))) dst->border_edges.edges[i] = s->border_edges.edges[i];
+static void apply_rule_props(const css_rule *r, wui_tk_css_style *out) {
+    uint64_t mask = r->set_mask;
+    while (mask) {
+        int bit = css_ctz64(mask);
+        mask &= ~(UINT64_C(1) << (unsigned)bit);
+        size_t index = (size_t)bit;
+        if (index >= prop_count) {
+            continue;
+        }
+        const prop_info *p = &props[index];
+        char *dst = (char *)out + p->offset;
+        const char *src = (const char *)&r->style + p->offset;
+        switch ((prop_kind)p->kind) {
+        case P_INSETS: {
+            const wui_tk_css_value *srcv = (const wui_tk_css_value *)src;
+            wui_tk_css_value *dstv = (wui_tk_css_value *)dst;
+            for (int e = 0; e < 4; e++) {
+                if (srcv[e].unit != WUI_TK_CSS_UNIT_NONE) {
+                    dstv[e] = srcv[e];
+                }
+            }
+            break;
+        }
+        case P_PAD_EDGE:
+        case P_MARGIN_EDGE:
+        case P_BORDER_EDGE:
+        case P_INSET: {
+            wui_tk_css_value *dstv = (wui_tk_css_value *)dst;
+            const wui_tk_css_value *srcv = (const wui_tk_css_value *)src;
+            dstv[p->size] = srcv[p->size];
+            break;
+        }
+        case P_SHADOW:
+            out->shadow_x = r->style.shadow_x;
+            out->shadow_y = r->style.shadow_y;
+            out->shadow_blur = r->style.shadow_blur;
+            out->shadow_color = r->style.shadow_color;
+            break;
+        case P_FLEX_DIR: out->flex_direction = r->style.flex_direction; break;
+        case P_ALIGN: out->align_items = r->style.align_items; break;
+        case P_JUSTIFY: out->justify_content = r->style.justify_content; break;
+        case P_CURSOR: out->cursor = r->style.cursor; break;
+        case P_WRAP: out->flex_wrap = r->style.flex_wrap; break;
+        case P_ALIGN_SELF: out->align_self = r->style.align_self; break;
+        case P_FONT_STYLE: out->font_style = r->style.font_style; break;
+        case P_OVERFLOW: out->overflow = r->style.overflow; break;
+        case P_POSITION: out->position = r->style.position; break;
+        case P_FONT_WEIGHT: out->font_weight = r->style.font_weight; break;
+        case P_INT: out->z_index = r->style.z_index; break;
+        case P_RIPPLE_DURATION: out->ripple_duration_ms = r->style.ripple_duration_ms; break;
+        default:
+            memcpy(dst, src, p->size);
+            break;
+        }
+        if (p->has_flag != 0u) {
+            if ((r->style.has_flags & p->has_flag) != 0u) {
+                out->has_flags |= p->has_flag;
+            } else {
+                out->has_flags &= ~p->has_flag;
+            }
+        }
     }
-    if (m & (UINT64_C(1) << PROP_GAP)) dst->gap = s->gap;
-    if (m & (UINT64_C(1) << PROP_BG_COLOR)) { dst->bg_color = s->bg_color; dst->has_flags |= WUI_TK_CSS_HAS_BG_COLOR; }
-    if (m & (UINT64_C(1) << PROP_TEXT_COLOR)) { dst->text_color = s->text_color; dst->has_flags |= WUI_TK_CSS_HAS_TEXT_COLOR; }
-    if (m & (UINT64_C(1) << PROP_BORDER_COLOR)) { dst->border_color = s->border_color; dst->has_flags |= WUI_TK_CSS_HAS_BORDER_COLOR; }
-    if (m & (UINT64_C(1) << PROP_BORDER_WIDTH)) dst->border_width = s->border_width;
-    if (m & (UINT64_C(1) << PROP_BORDER_RADIUS)) dst->border_radius = s->border_radius;
-    if (m & (UINT64_C(1) << PROP_OPACITY)) { dst->opacity = s->opacity; dst->has_flags |= WUI_TK_CSS_HAS_OPACITY; }
-    if (m & (UINT64_C(1) << PROP_FLEX_DIRECTION)) { dst->flex_direction = s->flex_direction; dst->has_flags |= WUI_TK_CSS_HAS_FLEX_DIRECTION; }
-    if (m & (UINT64_C(1) << PROP_ALIGN_ITEMS)) { dst->align_items = s->align_items; dst->has_flags |= WUI_TK_CSS_HAS_ALIGN_ITEMS; }
-    if (m & (UINT64_C(1) << PROP_JUSTIFY_CONTENT)) { dst->justify_content = s->justify_content; dst->has_flags |= WUI_TK_CSS_HAS_JUSTIFY_CONTENT; }
-    if (m & (UINT64_C(1) << PROP_FLEX_WRAP)) { dst->flex_wrap = s->flex_wrap; dst->has_flags |= WUI_TK_CSS_HAS_FLEX_WRAP; }
-    if (m & (UINT64_C(1) << PROP_FLEX_GROW)) { dst->flex_grow = s->flex_grow; dst->has_flags |= WUI_TK_CSS_HAS_FLEX_GROW; }
-    if (m & (UINT64_C(1) << PROP_FLEX_SHRINK)) { dst->flex_shrink = s->flex_shrink; dst->has_flags |= WUI_TK_CSS_HAS_FLEX_SHRINK; }
-    if (m & (UINT64_C(1) << PROP_ALIGN_SELF)) { dst->align_self = s->align_self; dst->has_flags |= WUI_TK_CSS_HAS_ALIGN_SELF; }
-    if (m & (UINT64_C(1) << PROP_FONT_SIZE)) { dst->font_size = s->font_size; dst->has_flags |= WUI_TK_CSS_HAS_FONT_SIZE; }
-    if (m & (UINT64_C(1) << PROP_LINE_HEIGHT)) { dst->line_height = s->line_height; dst->has_flags |= WUI_TK_CSS_HAS_LINE_HEIGHT; }
-    if (m & (UINT64_C(1) << PROP_FONT_WEIGHT)) { dst->font_weight = s->font_weight; dst->has_flags |= WUI_TK_CSS_HAS_FONT_WEIGHT; }
-    if (m & (UINT64_C(1) << PROP_OVERFLOW)) { dst->overflow = s->overflow; dst->has_flags |= WUI_TK_CSS_HAS_OVERFLOW; }
-    if (m & (UINT64_C(1) << PROP_POSITION)) { dst->position = s->position; dst->has_flags |= WUI_TK_CSS_HAS_POSITION; }
-    if (m & (UINT64_C(1) << PROP_Z_INDEX)) { dst->z_index = s->z_index; dst->has_flags |= WUI_TK_CSS_HAS_Z_INDEX; }
-    if (m & (UINT64_C(1) << PROP_CURSOR)) { dst->cursor = s->cursor; dst->has_flags |= WUI_TK_CSS_HAS_CURSOR; }
-    if (m & (UINT64_C(1) << PROP_TRANSITION_DURATION)) { dst->transition_duration = s->transition_duration; dst->has_flags |= WUI_TK_CSS_HAS_TRANSITION_DURATION; }
 }
 
-typedef struct css_matched_rule {
-    const css_rule *rule;
-} css_matched_rule;
-
-static int css_cmp_matched(const void *a, const void *b) {
-    const css_rule *ra = ((const css_matched_rule *)a)->rule;
-    const css_rule *rb = ((const css_matched_rule *)b)->rule;
-    if (ra->specificity != rb->specificity) {
-        return ra->specificity < rb->specificity ? -1 : 1;
+static int index_lower_bound(
+    const struct wui_tk_css_sheet_impl *sh,
+    css_key_kind kind,
+    const char *key,
+    size_t len) {
+    int lo = 0;
+    int hi = sh->index_count;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        if (index_cmp_key(kind, key, len, &sh->index[mid]) > 0) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
     }
-    return ra->order < rb->order ? -1 : (ra->order > rb->order ? 1 : 0);
+    return lo;
+}
+
+#define CANDIDATE_INLINE 128
+
+static bool candidates_add_key(
+    const struct wui_tk_css_sheet_impl *sh,
+    css_key_kind kind,
+    const char *key,
+    size_t len,
+    uint32_t *candidates,
+    size_t *count,
+    size_t cap) {
+    for (int i = index_lower_bound(sh, kind, key, len);
+         i < sh->index_count && index_cmp_key(kind, key, len, &sh->index[i]) == 0;
+         i++) {
+        uint32_t rule = sh->index[i].rule;
+        if (*count == cap) {
+            return false;
+        }
+        size_t at = *count;
+        while (at > 0u && candidates[at - 1u] > rule) {
+            candidates[at] = candidates[at - 1u];
+            at--;
+        }
+        candidates[at] = rule;
+        (*count)++;
+    }
+    return true;
+}
+
+static bool candidates_add_classes(
+    const struct wui_tk_css_sheet_impl *sh,
+    wui_tk_str list,
+    uint32_t *candidates,
+    size_t *count,
+    size_t cap) {
+    if (!list.data || list.len == 0u) {
+        return true;
+    }
+    const char *end = list.data + list.len;
+    for (const char *p = list.data; p < end;) {
+        while (p < end && isspace((unsigned char)*p)) p++;
+        const char *start = p;
+        while (p < end && !isspace((unsigned char)*p)) p++;
+        if (p == start) {
+            break;
+        }
+        if (!candidates_add_key(sh, CSS_KEY_CLASS, start, (size_t)(p - start),
+                                candidates, count, cap)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void apply_candidates(
+    const struct wui_tk_css_sheet_impl *sh,
+    const wui_tk_css_element *element,
+    uint32_t pseudo_flags,
+    const wui_tk_css_element *ancestors,
+    size_t ancestor_count,
+    const uint32_t *candidates,
+    size_t count,
+    wui_tk_css_style *out) {
+    uint32_t previous = UINT32_MAX;
+    for (size_t i = 0u; i < count; i++) {
+        uint32_t rule = candidates[i];
+        if (rule == previous) {
+            continue;
+        }
+        previous = rule;
+        const css_rule *r = &sh->rules[rule];
+        if (rule_matches(r, element, pseudo_flags, ancestors, ancestor_count)) {
+            apply_rule_props(r, out);
+        }
+    }
+}
+
+static bool apply_indexed(
+    const struct wui_tk_css_sheet_impl *sh,
+    const wui_tk_css_element *element,
+    uint32_t pseudo_flags,
+    const wui_tk_css_element *ancestors,
+    size_t ancestor_count,
+    wui_tk_css_style *out) {
+    uint32_t stack_candidates[CANDIDATE_INLINE];
+    size_t count = 0u;
+    bool fits = true;
+    if (element->class_name.data) {
+        fits = candidates_add_key(sh, CSS_KEY_CLASS, "", 0u, stack_candidates, &count, CANDIDATE_INLINE);
+        if (fits) {
+            fits = candidates_add_classes(sh, element->class_name, stack_candidates, &count, CANDIDATE_INLINE);
+        }
+    }
+    if (fits && element->id_name.data) {
+        fits = candidates_add_key(sh, CSS_KEY_ID, element->id_name.data, element->id_name.len,
+                                  stack_candidates, &count, CANDIDATE_INLINE);
+    }
+    if (fits && element->tag_name.data) {
+        fits = candidates_add_key(sh, CSS_KEY_TAG, element->tag_name.data, element->tag_name.len,
+                                  stack_candidates, &count, CANDIDATE_INLINE);
+    }
+    if (!fits) {
+        return false;
+    }
+    apply_candidates(sh, element, pseudo_flags, ancestors, ancestor_count,
+                     stack_candidates, count, out);
+    return true;
+}
+
+void wui_tk_css_style_resolve_node(
+    const wui_tk_css_sheet *sheet,
+    const wui_tk_css_element *element,
+    uint32_t pseudo_flags,
+    const wui_tk_css_element *ancestors,
+    size_t ancestor_count,
+    wui_tk_css_style *out_style) {
+    if (!out_style) {
+        return;
+    }
+    memset(out_style, 0, sizeof(*out_style));
+    out_style->opacity = 1.0f;
+    if (!sheet || !sheet->impl || !element) {
+        return;
+    }
+    const struct wui_tk_css_sheet_impl *sh = sheet->impl;
+    if (sh->index_ready &&
+        apply_indexed(sh, element, pseudo_flags, ancestors, ancestor_count, out_style)) {
+        return;
+    }
+    memset(out_style, 0, sizeof(*out_style));
+    out_style->opacity = 1.0f;
+    for (int i = 0; i < sh->rule_count; i++) {
+        const css_rule *r = &sh->rules[i];
+        if (rule_matches(r, element, pseudo_flags, ancestors, ancestor_count)) {
+            apply_rule_props(r, out_style);
+        }
+    }
 }
 
 void wui_tk_css_style_resolve(
@@ -1366,84 +2646,37 @@ void wui_tk_css_style_resolve(
     wui_tk_css_style_resolve_node(sheet, &el, pseudo_flags, NULL, 0u, out_style);
 }
 
-void wui_tk_css_style_resolve_node(
-    const wui_tk_css_sheet *sheet,
-    const wui_tk_css_element *element,
-    uint32_t pseudo_flags,
-    const wui_tk_css_element *ancestors,
-    size_t ancestor_count,
-    wui_tk_css_style *out_style) {
-    if (!out_style) {
-        return;
-    }
-    memset(out_style, 0, sizeof(*out_style));
-    out_style->opacity = 1.0f;
-    out_style->flex_shrink = 1.0f;
-    if (!sheet || !sheet->impl || !element) {
-        return;
-    }
-
-    const struct wui_tk_css_sheet_impl *sh = sheet->impl;
-    css_matched_rule stack_matches[64];
-    css_matched_rule *matches = stack_matches;
-    size_t cap = sizeof(stack_matches) / sizeof(stack_matches[0]);
-    size_t count = 0u;
-
-    for (uint32_t i = 0u; i < sh->rule_count; i++) {
-        const css_rule *r = &sh->rules[i];
-        if (!css_rule_matches(r, element, pseudo_flags, ancestors, ancestor_count)) {
-            continue;
-        }
-        if (count == cap) {
-            size_t next_cap = cap * 2u;
-            css_matched_rule *next = (css_matched_rule *)malloc(next_cap * sizeof(css_matched_rule));
-            if (!next) {
-                break;
-            }
-            memcpy(next, matches, count * sizeof(css_matched_rule));
-            if (matches != stack_matches) free(matches);
-            matches = next;
-            cap = next_cap;
-        }
-        matches[count++].rule = r;
-    }
-
-    if (count > 1u) {
-        qsort(matches, count, sizeof(css_matched_rule), css_cmp_matched);
-    }
-    for (size_t i = 0u; i < count; i++) {
-        css_merge_rule(out_style, matches[i].rule);
-    }
-    if (matches != stack_matches) {
-        free(matches);
-    }
-}
-
 float wui_tk_css_value_resolve(
     wui_tk_css_value v,
     float parent_dim,
     float auto_val,
     const wui_tk_css_scale_ctx *ctx) {
+    if (!isfinite(v.val) || !isfinite(parent_dim) || !isfinite(auto_val)) {
+        return isfinite(auto_val) ? auto_val : 0.0f;
+    }
+    if (v.unit == WUI_TK_CSS_UNIT_PERCENT && parent_dim >= 1e9f) {
+        return auto_val;
+    }
     float dpi = (ctx && isfinite(ctx->dpi_scale) && ctx->dpi_scale > 0.0f) ? ctx->dpi_scale : 1.0f;
-    float cw = (ctx && isfinite(ctx->cell_w) && ctx->cell_w > 0.0f) ? ctx->cell_w : 8.0f;
-    float ch = (ctx && isfinite(ctx->cell_h) && ctx->cell_h > 0.0f) ? ctx->cell_h : 16.0f;
+    float cw = (ctx && isfinite(ctx->cell_w) && ctx->cell_w > 0.0f) ? ctx->cell_w : 8.0f * dpi;
+    float ch = (ctx && isfinite(ctx->cell_h) && ctx->cell_h > 0.0f) ? ctx->cell_h : 16.0f * dpi;
 
     switch (v.unit) {
-        case WUI_TK_CSS_UNIT_AUTO:
-        case WUI_TK_CSS_UNIT_NONE:
-        case WUI_TK_CSS_UNIT_GROW:
-            return auto_val;
-        case WUI_TK_CSS_UNIT_PX:
-            return v.val * dpi;
-        case WUI_TK_CSS_UNIT_PERCENT:
-            return parent_dim * (v.val / 100.0f);
-        case WUI_TK_CSS_UNIT_EM:
-        case WUI_TK_CSS_UNIT_REM:
-            return v.val * ch;
-        case WUI_TK_CSS_UNIT_CH:
-            return v.val * cw;
-        default:
-            return auto_val;
+    case WUI_TK_CSS_UNIT_AUTO:
+    case WUI_TK_CSS_UNIT_NONE:
+    case WUI_TK_CSS_UNIT_GROW:
+        return auto_val;
+    case WUI_TK_CSS_UNIT_PX:
+        return v.val * dpi;
+    case WUI_TK_CSS_UNIT_PERCENT:
+        return parent_dim * (v.val / 100.0f);
+    case WUI_TK_CSS_UNIT_EM:
+    case WUI_TK_CSS_UNIT_REM:
+        return v.val * ch;
+    case WUI_TK_CSS_UNIT_CH:
+        return v.val * cw;
+    default:
+        return auto_val;
     }
 }
 
@@ -1453,20 +2686,9 @@ int32_t wui_tk_css_resolve_int(
     float auto_val,
     const wui_tk_css_scale_ctx *ctx,
     bool nonnegative) {
-    float f = wui_tk_css_value_resolve(v, parent_dim, auto_val, ctx);
-    if (!isfinite(f)) {
-        return 0;
-    }
-    if (nonnegative && f < 0.0f) {
-        return 0;
-    }
-    if (f >= (float)INT32_MAX) {
-        return INT32_MAX;
-    }
-    if (f <= (float)INT32_MIN) {
-        return nonnegative ? 0 : INT32_MIN;
-    }
-    return (int32_t)lroundf(f);
+    return wui_tk_css_float_to_int(
+        wui_tk_css_value_resolve(v, parent_dim, auto_val, ctx),
+        nonnegative);
 }
 
 wui_tk_insets2i wui_tk_css_resolve_insets(
@@ -1503,7 +2725,18 @@ bool wui_tk_css_style_layout_eq(const wui_tk_css_style *a, const wui_tk_css_styl
             return false;
         }
     }
-    return a->flex_direction == b->flex_direction &&
+    uint32_t layout_mask =
+        WUI_TK_CSS_HAS_FLEX_DIRECTION |
+        WUI_TK_CSS_HAS_ALIGN_ITEMS |
+        WUI_TK_CSS_HAS_JUSTIFY_CONTENT |
+        WUI_TK_CSS_HAS_FLEX_WRAP |
+        WUI_TK_CSS_HAS_FLEX_GROW |
+        WUI_TK_CSS_HAS_FLEX_SHRINK |
+        WUI_TK_CSS_HAS_ALIGN_SELF |
+        WUI_TK_CSS_HAS_OVERFLOW |
+        WUI_TK_CSS_HAS_POSITION;
+    return (a->has_flags & layout_mask) == (b->has_flags & layout_mask) &&
+           a->flex_direction == b->flex_direction &&
            a->align_items == b->align_items &&
            a->justify_content == b->justify_content &&
            a->flex_wrap == b->flex_wrap &&
@@ -1516,16 +2749,16 @@ bool wui_tk_css_style_layout_eq(const wui_tk_css_style *a, const wui_tk_css_styl
 
 wui_tk_str wui_tk_css_diagnostic_message(wui_tk_css_diagnostic_kind kind) {
     switch (kind) {
-        case WUI_TK_CSS_DIAG_UNKNOWN_PROPERTY:
-            return WUI_TK_LIT("unknown CSS property");
-        case WUI_TK_CSS_DIAG_INVALID_VALUE:
-            return WUI_TK_LIT("invalid CSS property value");
-        case WUI_TK_CSS_DIAG_INVALID_SYNTAX:
-            return WUI_TK_LIT("invalid CSS syntax");
-        case WUI_TK_CSS_DIAG_UNSUPPORTED_SELECTOR:
-            return WUI_TK_LIT("unsupported CSS selector");
-        default:
-            return WUI_TK_LIT("unknown CSS diagnostic");
+    case WUI_TK_CSS_DIAG_UNKNOWN_PROPERTY:
+        return WUI_TK_LIT("unknown property");
+    case WUI_TK_CSS_DIAG_INVALID_VALUE:
+        return WUI_TK_LIT("invalid value");
+    case WUI_TK_CSS_DIAG_INVALID_SYNTAX:
+        return WUI_TK_LIT("invalid syntax");
+    case WUI_TK_CSS_DIAG_UNSUPPORTED_SELECTOR:
+        return WUI_TK_LIT("unsupported selector");
+    default:
+        return WUI_TK_LIT("unknown error");
     }
 }
 
@@ -1543,7 +2776,7 @@ bool wui_tk_css_parse_color(wui_tk_str text, wui_tk_color *out_color) {
     }
     memcpy(buf, text.data, text.len);
     buf[text.len] = '\0';
-    bool ok = css_parse_color(buf, out_color);
+    bool ok = parse_color(buf, out_color);
     if (buf != stack_buf) {
         free(buf);
     }
@@ -1554,19 +2787,5 @@ wui_tk_css_value wui_tk_css_parse_value(wui_tk_str text) {
     if (wui_tk_str_is_empty(text)) {
         return wui_tk_css_val(0.0f, WUI_TK_CSS_UNIT_NONE);
     }
-    char stack_buf[64];
-    char *buf = stack_buf;
-    if (text.len + 1u > sizeof(stack_buf)) {
-        buf = (char *)malloc(text.len + 1u);
-        if (!buf) {
-            return wui_tk_css_val(0.0f, WUI_TK_CSS_UNIT_NONE);
-        }
-    }
-    memcpy(buf, text.data, text.len);
-    buf[text.len] = '\0';
-    wui_tk_css_value v = css_parse_value(buf);
-    if (buf != stack_buf) {
-        free(buf);
-    }
-    return v;
+    return parse_value_len(text.data, text.len);
 }

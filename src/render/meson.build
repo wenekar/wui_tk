@@ -11,16 +11,25 @@ if has_cpu_render
         'cpu/kernels.c',
         'cpu/pair_lut.c',
         'cpu/scene_paint.c',
-        'cpu/srgb_tables.c',
     )
 endif
 
 if has_cell_grid
     render_sources += files(
+        'cpu/decor.c',
+        'gpu/grid_build.c',
+        'grid/draw.c',
         'grid/plan.c',
         'grid/scratch.c',
         'grid/surface.c',
     )
+    if has_cpu_render
+        render_sources += files(
+            'cpu/cell_cache.c',
+            'cpu/pool.c',
+            'cpu/raster.c',
+        )
+    endif
 endif
 
 if has_metal
@@ -33,6 +42,7 @@ if has_metal
             files('../../tools/embed_metal.py'),
             '@INPUT@',
             '@OUTPUT@',
+            meson.project_source_root() / 'src',
         ],
     )
     render_sources += [metal_shaders] + files('gpu/metal/render.m')
@@ -51,6 +61,7 @@ wui_tk_render_lib = static_library(
     render_sources,
     include_directories: src_inc,
     dependencies: [wui_tk_font_dep, wui_tk_scene_dep, wui_tk_base_dep] + render_deps,
+    c_args: cc.get_supported_arguments('-ffp-contract=off'),
     override_options: ['werror=true'],
     pic: true,
 )

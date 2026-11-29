@@ -1,0 +1,153 @@
+/* Shared dlopen("libfontconfig.so.1") loader for wui_tk FreeType font modules. */
+
+#include "font/internal/fc_dl.h"
+
+#ifdef WUI_TK_HAVE_FC_DLOPEN
+
+#include <dlfcn.h>
+#include <pthread.h>
+#include <string.h>
+
+static pthread_mutex_t g_fc_ref_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_fc_query_mu = PTHREAD_MUTEX_INITIALIZER;
+static wui_tk_fc_api g_fc_api;
+static bool g_fc_load_tried = false;
+static uint32_t g_fc_refs = 0u;
+
+static bool fc_sym(void *lib, const char *name, void *out_fn) {
+    void *sym = dlsym(lib, name);
+    if (!sym) {
+        return false;
+    }
+    memcpy(out_fn, &sym, sizeof(void *));
+    return true;
+}
+
+static bool fc_load_locked(void) {
+    if (g_fc_api.lib) {
+        return true;
+    }
+    if (g_fc_load_tried) {
+        return false;
+    }
+    g_fc_load_tried = true;
+
+    void *lib = dlopen("libfontconfig.so.1", RTLD_LAZY | RTLD_LOCAL);
+    if (!lib) {
+        lib = dlopen("libfontconfig.so", RTLD_LAZY | RTLD_LOCAL);
+    }
+    if (!lib) {
+        return false;
+    }
+
+    wui_tk_fc_api api;
+    memset(&api, 0, sizeof(api));
+    api.lib = lib;
+    bool ok = fc_sym(lib, "FcInit", &api.FcInit) &&
+              fc_sym(lib, "FcFini", &api.FcFini) &&
+              fc_sym(lib, "FcInitLoadConfigAndFonts", &api.FcInitLoadConfigAndFonts) &&
+              fc_sym(lib, "FcConfigDestroy", &api.FcConfigDestroy) &&
+              fc_sym(lib, "FcConfigAppFontAddDir", &api.FcConfigAppFontAddDir) &&
+              fc_sym(lib, "FcPatternCreate", &api.FcPatternCreate) &&
+              fc_sym(lib, "FcPatternDestroy", &api.FcPatternDestroy) &&
+              fc_sym(lib, "FcNameParse", &api.FcNameParse) &&
+              fc_sym(lib, "FcPatternAddString", &api.FcPatternAddString) &&
+              fc_sym(lib, "FcPatternAddInteger", &api.FcPatternAddInteger) &&
+              fc_sym(lib, "FcPatternAddCharSet", &api.FcPatternAddCharSet) &&
+              fc_sym(lib, "FcPatternGetString", &api.FcPatternGetString) &&
+              fc_sym(lib, "FcPatternGetInteger", &api.FcPatternGetInteger) &&
+              fc_sym(lib, "FcPatternGetCharSet", &api.FcPatternGetCharSet) &&
+              fc_sym(lib, "FcConfigSubstitute", &api.FcConfigSubstitute) &&
+              fc_sym(lib, "FcDefaultSubstitute", &api.FcDefaultSubstitute) &&
+              fc_sym(lib, "FcFontMatch", &api.FcFontMatch) &&
+              fc_sym(lib, "FcFontSort", &api.FcFontSort) &&
+              fc_sym(lib, "FcFontList", &api.FcFontList) &&
+              fc_sym(lib, "FcFontSetDestroy", &api.FcFontSetDestroy) &&
+              fc_sym(lib, "FcObjectSetCreate", &api.FcObjectSetCreate) &&
+              fc_sym(lib, "FcObjectSetAdd", &api.FcObjectSetAdd) &&
+              fc_sym(lib, "FcObjectSetDestroy", &api.FcObjectSetDestroy) &&
+              fc_sym(lib, "FcCharSetCreate", &api.FcCharSetCreate) &&
+              fc_sym(lib, "FcCharSetDestroy", &api.FcCharSetDestroy) &&
+              fc_sym(lib, "FcCharSetAddChar", &api.FcCharSetAddChar) &&
+              fc_sym(lib, "FcCharSetHasChar", &api.FcCharSetHasChar) &&
+              fc_sym(lib, "FcCharSetFirstPage", &api.FcCharSetFirstPage) &&
+              fc_sym(lib, "FcCharSetNextPage", &api.FcCharSetNextPage);
+    if (!ok) {
+        dlclose(lib);
+        return false;
+    }
+    fc_sym(lib, "FcPatternGetBool", &api.FcPatternGetBool);
+    fc_sym(lib, "FcFreeTypeQuery", &api.FcFreeTypeQuery);
+    g_fc_api = api;
+    return true;
+}
+
+const wui_tk_fc_api *wui_tk_fc_get(void) {
+    pthread_mutex_lock(&g_fc_ref_mu);
+    bool ok = fc_load_locked();
+    pthread_mutex_unlock(&g_fc_ref_mu);
+    return ok ? &g_fc_api : NULL;
+}
+
+bool wui_tk_fc_retain(void) {
+    pthread_mutex_lock(&g_fc_ref_mu);
+    if (!fc_load_locked()) {
+        pthread_mutex_unlock(&g_fc_ref_mu);
+        return false;
+    }
+    bool ok = g_fc_api.FcInit() != WUI_TK_FC_FALSE;
+    if (ok) {
+        g_fc_refs++;
+    }
+    pthread_mutex_unlock(&g_fc_ref_mu);
+    return ok;
+}
+
+void wui_tk_fc_release_ref(void) {
+    pthread_mutex_lock(&g_fc_ref_mu);
+    if (g_fc_api.lib && g_fc_refs > 0u) {
+        g_fc_refs--;
+        if (g_fc_refs == 0u && g_fc_api.FcFini) {
+            g_fc_api.FcFini();
+        }
+    }
+    pthread_mutex_unlock(&g_fc_ref_mu);
+}
+
+FcConfig *wui_tk_fc_acquire_config(void) {
+    if (!wui_tk_fc_retain()) {
+        return NULL;
+    }
+    pthread_mutex_lock(&g_fc_query_mu);
+    FcConfig *cfg = g_fc_api.FcInitLoadConfigAndFonts();
+    pthread_mutex_unlock(&g_fc_query_mu);
+    if (!cfg) {
+        wui_tk_fc_release_ref();
+        return NULL;
+    }
+    return cfg;
+}
+
+void wui_tk_fc_release_config(FcConfig *cfg) {
+    if (cfg && g_fc_api.lib && g_fc_api.FcConfigDestroy) {
+        pthread_mutex_lock(&g_fc_query_mu);
+        g_fc_api.FcConfigDestroy(cfg);
+        pthread_mutex_unlock(&g_fc_query_mu);
+    }
+    wui_tk_fc_release_ref();
+}
+
+void wui_tk_fc_query_lock(void) {
+    pthread_mutex_lock(&g_fc_query_mu);
+}
+
+void wui_tk_fc_query_unlock(void) {
+    pthread_mutex_unlock(&g_fc_query_mu);
+}
+
+#else
+
+/* Empty translation unit guard for strict ISO C17. */
+typedef int wui_tk_fc_dl_unused_t;
+
+#endif /* WUI_TK_HAVE_FC_DLOPEN */

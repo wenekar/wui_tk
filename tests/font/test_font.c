@@ -3,6 +3,7 @@
 #include "wui_tk/arena.h"
 #include "wui_tk/font.h"
 #include "wui_tk/icons.h"
+#include "wui_tk/unicode.h"
 
 #include <assert.h>
 #include <math.h>
@@ -683,6 +684,167 @@ static void test_find_glyph_prepare_and_async_scan(void) {
     wui_tk_font_system_destroy(async_sys);
 }
 
+static void test_glyph_intern_expand_and_epoch(void) {
+    uint32_t out[4] = { 0xdeadbeefu, 0, 0, 0 };
+    assert(wui_tk_glyph_intern_expand('a', out, 0) == 0);
+    assert(out[0] == 0xdeadbeefu);
+    assert(wui_tk_glyph_intern_expand('a', out, 4) == 1);
+    assert(out[0] == 'a');
+
+    uint32_t cps[2] = { 'x', 0x0301u };
+    uint32_t h = wui_tk_glyph_intern(cps, 2);
+    assert(wui_tk_grapheme_is_handle(h));
+    assert(wui_tk_glyph_intern_expand(h, out, 0) == 0);
+    assert(wui_tk_glyph_intern_expand(h, out, 4) == 2);
+    assert(out[0] == 'x' && out[1] == 0x0301u);
+    assert(wui_tk_glyph_intern_expand(WUI_TK_GRAPHEME_HANDLE_BASE + 0xffffu, out, 0) == 0);
+
+    uint32_t before = wui_tk_glyph_intern_epoch();
+    uint32_t same[2] = { 'q', 0x0302u };
+    (void)wui_tk_glyph_intern(same, 2);
+    (void)wui_tk_glyph_intern(same, 2);
+    assert(wui_tk_glyph_intern_epoch() == before);
+
+    for (uint32_t i = 0; i < 70000u; i++) {
+        uint32_t seq[2] = { 0x41u + (i % 26u), 0x0300u + (i / 26u) };
+        (void)wui_tk_glyph_intern(seq, 2);
+    }
+    assert(wui_tk_glyph_intern_epoch() == before + 1u);
+}
+
+static void test_cell_font_settings_and_size(void) {
+    wui_tk_font_hint_style hs = WUI_TK_FONT_HINT_NONE;
+    assert(wui_tk_font_parse_hint_style("full", &hs) && hs == WUI_TK_FONT_HINT_FULL);
+    assert(wui_tk_font_parse_hint_style("SLIGHT", &hs) && hs == WUI_TK_FONT_HINT_SLIGHT);
+    assert(strcmp(wui_tk_font_hint_style_name(WUI_TK_FONT_HINT_MEDIUM), "medium") == 0);
+    assert(!wui_tk_font_parse_hint_style("bogus", &hs));
+
+    wui_tk_font_aa_mode aa = WUI_TK_FONT_AA_AUTO;
+    assert(wui_tk_font_parse_aa_mode("subpixel", &aa) && aa == WUI_TK_FONT_AA_RGB);
+    assert(wui_tk_font_parse_aa_mode("gray", &aa) && aa == WUI_TK_FONT_AA_GRAYSCALE);
+    assert(strcmp(wui_tk_font_aa_mode_name(WUI_TK_FONT_AA_MONO), "mono") == 0);
+    assert(!wui_tk_font_parse_aa_mode("bogus", &aa));
+
+    wui_tk_font_set_configured_size(12);
+    assert(wui_tk_font_configured_size() == 12);
+    wui_tk_font_size resolved = wui_tk_font_size_resolve((wui_tk_font_size){0});
+    assert(resolved.pt == 12 && resolved.scale_120 == 120u);
+    assert(wui_tk_font_size_px(resolved) == WUI_TK_FONT_PT_TO_PX(12));
+    wui_tk_font_set_configured_size(WUI_TK_FONT_DEFAULT_SIZE_PT);
+
+    wui_tk_font_settings next = {
+        .family = "monospace",
+        .size_pt = 11,
+        .hinting = WUI_TK_FONT_HINT_SLIGHT,
+        .antialias = WUI_TK_FONT_AA_GRAYSCALE,
+        .smoothing = true
+    };
+    wui_tk_font_apply_settings(NULL, &next);
+    assert(strcmp(wui_tk_font_get_family(), "monospace") == 0);
+    assert(wui_tk_font_configured_size() == 11);
+
+    wui_tk_font_set_family(WUI_TK_FONT_DEFAULT_FAMILY);
+    wui_tk_font_set_configured_size(WUI_TK_FONT_DEFAULT_SIZE_PT);
+}
+
+typedef struct {
+    int total_cells;
+    int spans;
+} cell_span_accum;
+
+static void accum_span(void *ctx, const wui_tk_glyph_span *span) {
+    cell_span_accum *a = (cell_span_accum *)ctx;
+    assert(span && span->count > 0 && span->cells && span->tiles);
+    a->spans++;
+    a->total_cells += span->count;
+}
+
+static void test_cell_font_instance_cache_and_draw(void) {
+    wui_tk_font_set_family("DejaVu Sans Mono,Liberation Mono,monospace");
+    assert(wui_tk_cell_font_init());
+
+    wui_tk_font_instance *def = wui_tk_font_instance_default();
+    assert(def != NULL);
+    const wui_tk_cell_metrics *m = wui_tk_font_instance_metrics(def);
+    assert(m->cell_w > 0 && m->cell_h > 0 && m->baseline > 0);
+    assert(wui_tk_font_instance_size_pt(def) > 0);
+    assert(wui_tk_font_instance_scale_120(def) == 120u);
+    assert(wui_tk_font_instance_weight(def) == WUI_TK_FONT_WEIGHT_REGULAR);
+    assert(wui_tk_font_instance_monospace(def));
+
+    wui_tk_font_bind_thread(def);
+    wui_tk_cell_metrics tm = wui_tk_font_thread_cell_metrics();
+    assert(tm.cell_w == m->cell_w && tm.cell_h == m->cell_h);
+
+    /* Box-drawing cell-aligned symbol + 5x7 fallback + unknown box. */
+    assert(wui_tk_is_cell_aligned_symbol(0x2500u));
+    wui_tk_glyph sym = {0};
+    assert(wui_tk_draw_cell_aligned_symbol(0x2500u, &sym));
+    assert(sym.width == (uint16_t)m->cell_w && sym.height == (uint16_t)m->cell_h);
+    wui_tk_glyph_release(&sym);
+
+    wui_tk_glyph g5x7 = {0};
+    assert(wui_tk_glyph_prepare(&g5x7, (unsigned)m->cell_w, (unsigned)m->cell_h));
+    wui_tk_glyph_render_5x7('A', &g5x7);
+    bool g5x7_inked = false;
+    for (int y = 0; y < wui_tk_glyph_rows(&g5x7); y++) {
+        if (wui_tk_glyph_row_inked(&g5x7, y)) {
+            g5x7_inked = true;
+            break;
+        }
+    }
+    assert(g5x7_inked);
+    wui_tk_glyph_release(&g5x7);
+
+    wui_tk_glyph gbox = {0};
+    wui_tk_glyph_render_unknown_box(&gbox);
+    assert(gbox.width > 0 && gbox.height > 0);
+    wui_tk_glyph_release(&gbox);
+
+    /* Glyph cache fetch, tile, parallel toggle, and segment shaping. */
+    wui_tk_glyph_cache_set_parallel(true);
+    wui_tk_glyph_cache_begin_frame(def, 0xFFFFFFFFu, 0xFF000000u);
+
+    const wui_tk_glyph *gA = wui_tk_glyph_cache_fetch(def, 'A', WUI_TK_FONT_STYLE_NONE);
+    assert(gA != NULL);
+    const wui_tk_glyph *gA_bold_ph = wui_tk_glyph_cache_fetch_at(def, 'A', WUI_TK_FONT_STYLE_BOLD, 1u);
+    assert(gA_bold_ph != NULL);
+    const uint32_t *tile = wui_tk_glyph_cache_fetch_tile(def, 'A', WUI_TK_FONT_STYLE_NONE);
+    assert(tile != NULL);
+
+    uint32_t seg[5] = { 'h', 'e', 'l', 'l', 'o' };
+    cell_span_accum acc = {0};
+    assert(wui_tk_glyph_cache_reserve_segment(5));
+    wui_tk_glyph_cache_shape_segment(def, seg, 5, WUI_TK_FONT_STYLE_NONE, accum_span, &acc);
+    assert(acc.total_cells >= 0 && acc.total_cells <= 5);
+
+    uint32_t seg_comb[4] = { 'e', 0x0301u, '-', '>' };
+    cell_span_accum acc_comb = {0};
+    wui_tk_glyph_cache_shape_segment(def, seg_comb, 4, WUI_TK_FONT_STYLE_NONE, accum_span, &acc_comb);
+    assert(acc_comb.total_cells >= 0 && acc_comb.total_cells <= 4);
+
+    /* Secondary font instance acquisition & ref/unref. */
+    wui_tk_font_instance_desc prop_desc = {
+        .family_list = "DejaVu Sans,sans-serif",
+        .size = { .pt = 12, .scale_120 = 120u },
+        .weight = WUI_TK_FONT_WEIGHT_BOLD_MIN,
+        .slant = WUI_TK_FONT_SLANT_ITALIC,
+        .proportional = true
+    };
+    wui_tk_font_instance *prop = wui_tk_font_instance_acquire(&prop_desc);
+    assert(prop != NULL);
+    assert(wui_tk_font_instance_weight(prop) == WUI_TK_FONT_WEIGHT_BOLD_MIN);
+    assert(!wui_tk_font_instance_monospace(prop));
+    wui_tk_font_instance_ref(prop);
+    wui_tk_font_instance_unref(prop);
+    wui_tk_font_instance_unref(prop);
+
+    wui_tk_glyph_cache_flush_frame();
+    wui_tk_glyph_cache_flush_deferred();
+    wui_tk_cell_font_shutdown();
+    wui_tk_font_set_family(WUI_TK_FONT_DEFAULT_FAMILY);
+}
+
 int main(void) {
     test_font5x7_zero_ttf_fallback();
     test_poisoned_empty_slices();
@@ -691,6 +853,9 @@ int main(void) {
     test_atlas_growth_and_system_fallback();
     test_sequence1_bold_12px_crispness_and_subpx();
     test_find_glyph_prepare_and_async_scan();
+    test_glyph_intern_expand_and_epoch();
+    test_cell_font_settings_and_size();
+    test_cell_font_instance_cache_and_draw();
     printf("test_font: all assertions passed\n");
     return 0;
 }

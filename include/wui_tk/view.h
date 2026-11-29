@@ -1,11 +1,13 @@
-/* Retained widget tree, flex-box layout, surface dispatch, and declarative view mounting. */
+/* Retained widget tree, flex-box layout, style context, surface dispatch, and declarative view mounting. */
 
 #ifndef WUI_TK_VIEW_H
 #define WUI_TK_VIEW_H
 
+#include "wui_tk/accessibility.h"
 #include "wui_tk/css.h"
 #include "wui_tk/geom.h"
 #include "wui_tk/imm.h"
+#include "wui_tk/input.h"
 #include "wui_tk/palette.h"
 #include "wui_tk/scene.h"
 #include "wui_tk/str.h"
@@ -14,12 +16,43 @@
 
 #ifdef __cplusplus
 extern "C" {
+#  define WUI_TK_VIEW_ZERO_ {}
+#else
+#  define WUI_TK_VIEW_ZERO_ { 0 }
 #endif
 
-/* Opaque retained widget, surface, and declarative view types. */
+#define WUI_TK_DEFAULT_CELL_W 8
+#define WUI_TK_DEFAULT_CELL_H 16
+#define WUI_TK_DOUBLE_CLICK_FALLBACK_MS 400u
+#define WUI_TK_TEXT_SELECT_DRAG_PX 4
+#define WUI_TK_DRAG_MIME_MAX 64
+
 struct wui_tk_widget;
+struct wui_tk_widget_ops;
 struct wui_tk_surface;
 struct wui_tk_view;
+struct wui_tk_debug_parts;
+
+/* Forward declarations for typed widget bindings. */
+struct wui_tk_box;
+struct wui_tk_label;
+struct wui_tk_button;
+struct wui_tk_input;
+struct wui_tk_dropdown;
+struct wui_tk_scrollview;
+struct wui_tk_list;
+struct wui_tk_menu;
+struct wui_tk_toggle;
+struct wui_tk_slider;
+struct wui_tk_progress;
+struct wui_tk_spinner;
+struct wui_tk_icon;
+struct wui_tk_tabbar;
+struct wui_tk_cmd_palette;
+
+/* ---------------------------------------------------------------------------
+ * Actions
+ * --------------------------------------------------------------------------- */
 
 /* Retained widget action kinds emitted by interactive controls. */
 typedef enum wui_tk_action_kind {
@@ -27,7 +60,9 @@ typedef enum wui_tk_action_kind {
     WUI_TK_ACTION_ACTIVATE = 1,
     WUI_TK_ACTION_CHANGE = 2,
     WUI_TK_ACTION_HIGHLIGHT = 3,
-    WUI_TK_ACTION_CLOSE = 4
+    WUI_TK_ACTION_CLOSE = 4,
+    WUI_TK_ACTION_MENU = 5,
+    WUI_TK_ACTION_USER = 64
 } wui_tk_action_kind;
 
 /* Action payload delivered to a widget action callback. */
@@ -44,6 +79,248 @@ typedef bool (*wui_tk_action_fn)(
     struct wui_tk_widget *source,
     const wui_tk_action *action,
     void *userdata);
+
+/* Paired action callback and userdata. */
+typedef struct wui_tk_action_handler {
+    wui_tk_action_fn fn;
+    void *userdata;
+} wui_tk_action_handler;
+
+/* ---------------------------------------------------------------------------
+ * Keyboard, text edit, drag-and-drop, and pointer events
+ * --------------------------------------------------------------------------- */
+
+/* Modifier flags matching WUI_TK_INPUT_MOD_*. */
+typedef enum wui_tk_ui_mod {
+    WUI_TK_UI_MOD_SHIFT = 1,
+    WUI_TK_UI_MOD_ALT = 2,
+    WUI_TK_UI_MOD_CTRL = 4,
+    WUI_TK_UI_MOD_SUPER = 8
+} wui_tk_ui_mod;
+
+/* Logical key symbols delivered in retained UI key events. */
+typedef enum wui_tk_ui_key {
+    WUI_TK_UI_KEY_NONE = 0,
+    WUI_TK_UI_KEY_ENTER,
+    WUI_TK_UI_KEY_ESCAPE,
+    WUI_TK_UI_KEY_TAB,
+    WUI_TK_UI_KEY_BACKSPACE,
+    WUI_TK_UI_KEY_DELETE,
+    WUI_TK_UI_KEY_INSERT,
+    WUI_TK_UI_KEY_UP,
+    WUI_TK_UI_KEY_DOWN,
+    WUI_TK_UI_KEY_LEFT,
+    WUI_TK_UI_KEY_RIGHT,
+    WUI_TK_UI_KEY_HOME,
+    WUI_TK_UI_KEY_END,
+    WUI_TK_UI_KEY_PAGE_UP,
+    WUI_TK_UI_KEY_PAGE_DOWN,
+    WUI_TK_UI_KEY_F1,
+    WUI_TK_UI_KEY_F2,
+    WUI_TK_UI_KEY_F3,
+    WUI_TK_UI_KEY_F4,
+    WUI_TK_UI_KEY_F5,
+    WUI_TK_UI_KEY_F6,
+    WUI_TK_UI_KEY_F7,
+    WUI_TK_UI_KEY_F8,
+    WUI_TK_UI_KEY_F9,
+    WUI_TK_UI_KEY_F10,
+    WUI_TK_UI_KEY_F11,
+    WUI_TK_UI_KEY_F12,
+    WUI_TK_UI_KEY_F13,
+    WUI_TK_UI_KEY_F14,
+    WUI_TK_UI_KEY_F15,
+    WUI_TK_UI_KEY_F16,
+    WUI_TK_UI_KEY_F17,
+    WUI_TK_UI_KEY_F18,
+    WUI_TK_UI_KEY_F19,
+    WUI_TK_UI_KEY_F20,
+    WUI_TK_UI_KEY_F21,
+    WUI_TK_UI_KEY_F22,
+    WUI_TK_UI_KEY_F23,
+    WUI_TK_UI_KEY_F24,
+    WUI_TK_UI_KEY_F25,
+    WUI_TK_UI_KEY_F26,
+    WUI_TK_UI_KEY_F27,
+    WUI_TK_UI_KEY_F28,
+    WUI_TK_UI_KEY_F29,
+    WUI_TK_UI_KEY_F30,
+    WUI_TK_UI_KEY_F31,
+    WUI_TK_UI_KEY_F32,
+    WUI_TK_UI_KEY_F33,
+    WUI_TK_UI_KEY_F34,
+    WUI_TK_UI_KEY_F35,
+    WUI_TK_UI_KEY_KP_0,
+    WUI_TK_UI_KEY_KP_1,
+    WUI_TK_UI_KEY_KP_2,
+    WUI_TK_UI_KEY_KP_3,
+    WUI_TK_UI_KEY_KP_4,
+    WUI_TK_UI_KEY_KP_5,
+    WUI_TK_UI_KEY_KP_6,
+    WUI_TK_UI_KEY_KP_7,
+    WUI_TK_UI_KEY_KP_8,
+    WUI_TK_UI_KEY_KP_9,
+    WUI_TK_UI_KEY_KP_DECIMAL,
+    WUI_TK_UI_KEY_KP_ENTER,
+    WUI_TK_UI_KEY_KP_ADD,
+    WUI_TK_UI_KEY_KP_SUBTRACT,
+    WUI_TK_UI_KEY_KP_MULTIPLY,
+    WUI_TK_UI_KEY_KP_DIVIDE,
+    WUI_TK_UI_KEY_KP_EQUAL,
+    WUI_TK_UI_KEY_KP_SEPARATOR,
+    WUI_TK_UI_KEY_KP_LEFT,
+    WUI_TK_UI_KEY_KP_RIGHT,
+    WUI_TK_UI_KEY_KP_UP,
+    WUI_TK_UI_KEY_KP_DOWN,
+    WUI_TK_UI_KEY_KP_PAGE_UP,
+    WUI_TK_UI_KEY_KP_PAGE_DOWN,
+    WUI_TK_UI_KEY_KP_HOME,
+    WUI_TK_UI_KEY_KP_END,
+    WUI_TK_UI_KEY_KP_INSERT,
+    WUI_TK_UI_KEY_KP_DELETE,
+    WUI_TK_UI_KEY_KP_BEGIN,
+    WUI_TK_UI_KEY_CAPS_LOCK,
+    WUI_TK_UI_KEY_SCROLL_LOCK,
+    WUI_TK_UI_KEY_NUM_LOCK,
+    WUI_TK_UI_KEY_PRINT_SCREEN,
+    WUI_TK_UI_KEY_PAUSE,
+    WUI_TK_UI_KEY_MENU,
+    WUI_TK_UI_KEY_MEDIA_PLAY,
+    WUI_TK_UI_KEY_MEDIA_PAUSE,
+    WUI_TK_UI_KEY_MEDIA_STOP,
+    WUI_TK_UI_KEY_MEDIA_FORWARD,
+    WUI_TK_UI_KEY_MEDIA_REWIND,
+    WUI_TK_UI_KEY_MEDIA_NEXT,
+    WUI_TK_UI_KEY_MEDIA_PREV,
+    WUI_TK_UI_KEY_MEDIA_RECORD,
+    WUI_TK_UI_KEY_VOLUME_DOWN,
+    WUI_TK_UI_KEY_VOLUME_UP,
+    WUI_TK_UI_KEY_MUTE,
+    WUI_TK_UI_KEY_LSHIFT,
+    WUI_TK_UI_KEY_LCTRL,
+    WUI_TK_UI_KEY_LALT,
+    WUI_TK_UI_KEY_LSUPER,
+    WUI_TK_UI_KEY_LHYPER,
+    WUI_TK_UI_KEY_LMETA,
+    WUI_TK_UI_KEY_RSHIFT,
+    WUI_TK_UI_KEY_RCTRL,
+    WUI_TK_UI_KEY_RALT,
+    WUI_TK_UI_KEY_RSUPER,
+    WUI_TK_UI_KEY_RHYPER,
+    WUI_TK_UI_KEY_RMETA,
+    WUI_TK_UI_KEY_ISO_LEVEL3_SHIFT,
+    WUI_TK_UI_KEY_ISO_LEVEL5_SHIFT,
+    WUI_TK_UI_KEY_CHAR
+} wui_tk_ui_key;
+
+/* Text movement and word/line selection granularity. */
+typedef enum wui_tk_edit_unit {
+    WUI_TK_EDIT_CHARACTER = 0,
+    WUI_TK_EDIT_WORD = 1,
+    WUI_TK_EDIT_WORD_END = 2,
+    WUI_TK_EDIT_LINE = 3
+} wui_tk_edit_unit;
+
+/* Platform editing keymap convention. */
+typedef enum wui_tk_edit_bindings {
+    WUI_TK_EDIT_BINDINGS_DEFAULT = 0,
+    WUI_TK_EDIT_BINDINGS_MACOS = 1
+} wui_tk_edit_bindings;
+
+/* Semantic text editing command resolved from keyboard chords. */
+typedef enum wui_tk_edit_command {
+    WUI_TK_EDIT_NONE = 0,
+    WUI_TK_EDIT_START,
+    WUI_TK_EDIT_END,
+    WUI_TK_EDIT_LEFT,
+    WUI_TK_EDIT_RIGHT,
+    WUI_TK_EDIT_DELETE_BACK,
+    WUI_TK_EDIT_DELETE_FORWARD,
+    WUI_TK_EDIT_SELECT_ALL,
+    WUI_TK_EDIT_COPY,
+    WUI_TK_EDIT_CUT,
+    WUI_TK_EDIT_PASTE,
+    WUI_TK_EDIT_UNDO,
+    WUI_TK_EDIT_REDO,
+    WUI_TK_EDIT_KILL_START,
+    WUI_TK_EDIT_KILL_END,
+    WUI_TK_EDIT_KILL_WORD,
+    WUI_TK_EDIT_YANK,
+    WUI_TK_EDIT_TRANSPOSE
+} wui_tk_edit_command;
+
+/* Key transition kind for retained UI events. */
+typedef enum wui_tk_ui_key_action {
+    WUI_TK_UI_KEY_PRESS = 0,
+    WUI_TK_UI_KEY_REPEAT = 1,
+    WUI_TK_UI_KEY_RELEASE = 2
+} wui_tk_ui_key_action;
+
+/* Returns the edit unit selected by modifier mask mods under bindings. */
+static inline wui_tk_edit_unit wui_tk_edit_unit_for_mods(
+    unsigned mods,
+    wui_tk_edit_bindings bindings) {
+    if (bindings == WUI_TK_EDIT_BINDINGS_MACOS) {
+        if ((mods & WUI_TK_UI_MOD_SUPER) != 0u) {
+            return WUI_TK_EDIT_LINE;
+        }
+        if ((mods & WUI_TK_UI_MOD_ALT) != 0u) {
+            return WUI_TK_EDIT_WORD_END;
+        }
+    } else if ((mods & WUI_TK_UI_MOD_CTRL) != 0u) {
+        return WUI_TK_EDIT_WORD;
+    }
+    return WUI_TK_EDIT_CHARACTER;
+}
+
+/* Resolves an editing command for key, Unicode scalar text, and mods under bindings. */
+static inline wui_tk_edit_command wui_tk_edit_command_for_key(
+    wui_tk_ui_key key,
+    uint32_t text,
+    unsigned mods,
+    wui_tk_edit_bindings bindings) {
+    unsigned primary = bindings == WUI_TK_EDIT_BINDINGS_MACOS ? WUI_TK_UI_MOD_SUPER : WUI_TK_UI_MOD_CTRL;
+    if ((mods & (WUI_TK_UI_MOD_CTRL | WUI_TK_UI_MOD_ALT | WUI_TK_UI_MOD_SUPER)) == primary &&
+        key == WUI_TK_UI_KEY_CHAR) {
+        uint32_t lc = (text >= 'A' && text <= 'Z') ? (text + 'a' - 'A') : text;
+        switch (lc) {
+        case 'a': return WUI_TK_EDIT_SELECT_ALL;
+        case 'c': return WUI_TK_EDIT_COPY;
+        case 'x': return WUI_TK_EDIT_CUT;
+        case 'v': return WUI_TK_EDIT_PASTE;
+        case 'z': return (mods & WUI_TK_UI_MOD_SHIFT) ? WUI_TK_EDIT_REDO : WUI_TK_EDIT_UNDO;
+        case 'y':
+            if (bindings == WUI_TK_EDIT_BINDINGS_DEFAULT) {
+                return WUI_TK_EDIT_REDO;
+            }
+            break;
+        default: break;
+        }
+    }
+    if (bindings == WUI_TK_EDIT_BINDINGS_MACOS) {
+        if (key == WUI_TK_UI_KEY_UP && (mods & WUI_TK_UI_MOD_SUPER)) return WUI_TK_EDIT_START;
+        if (key == WUI_TK_UI_KEY_DOWN && (mods & WUI_TK_UI_MOD_SUPER)) return WUI_TK_EDIT_END;
+        if ((mods & (WUI_TK_UI_MOD_CTRL | WUI_TK_UI_MOD_ALT | WUI_TK_UI_MOD_SUPER)) == WUI_TK_UI_MOD_CTRL &&
+            key == WUI_TK_UI_KEY_CHAR) {
+            uint32_t lc = (text >= 'A' && text <= 'Z') ? (text + 'a' - 'A') : text;
+            switch (lc) {
+            case 'a': case 'p': return WUI_TK_EDIT_START;
+            case 'e': case 'n': return WUI_TK_EDIT_END;
+            case 'b': return WUI_TK_EDIT_LEFT;
+            case 'f': return WUI_TK_EDIT_RIGHT;
+            case 'h': return WUI_TK_EDIT_DELETE_BACK;
+            case 'd': return WUI_TK_EDIT_DELETE_FORWARD;
+            case 'k': return WUI_TK_EDIT_KILL_END;
+            case 'u': return WUI_TK_EDIT_KILL_START;
+            case 'w': return WUI_TK_EDIT_KILL_WORD;
+            case 'y': return WUI_TK_EDIT_YANK;
+            case 't': return WUI_TK_EDIT_TRANSPOSE;
+            default: break;
+            }
+        }
+    }
+    return WUI_TK_EDIT_NONE;
+}
 
 /* Pointer event sub-kinds dispatched to a retained surface. */
 typedef enum wui_tk_pointer_kind {
@@ -64,7 +341,16 @@ typedef enum wui_tk_event_kind {
     WUI_TK_EVENT_FOCUS_IN = 4,
     WUI_TK_EVENT_FOCUS_OUT = 5,
     WUI_TK_EVENT_CAPTURE_LOST = 6,
-    WUI_TK_EVENT_WINDOW_FOCUS = 7
+    WUI_TK_EVENT_WINDOW_FOCUS = 7,
+    WUI_TK_EVENT_PASTE = 8,
+    WUI_TK_EVENT_SHORTCUT = 9,
+    WUI_TK_EVENT_DROP_FILES = 10,
+    WUI_TK_EVENT_DRAG_ENTER = 11,
+    WUI_TK_EVENT_DRAG_OVER = 12,
+    WUI_TK_EVENT_DRAG_LEAVE = 13,
+    WUI_TK_EVENT_DROP = 14,
+    WUI_TK_EVENT_COMPOSITION = 15,
+    WUI_TK_EVENT_TEXT_EDIT = 16
 } wui_tk_event_kind;
 
 /* Pointer input payload for wui_tk_ui_event. */
@@ -75,7 +361,21 @@ typedef struct wui_tk_pointer_event {
     uint32_t mods;
     float scroll_x;
     float scroll_y;
+    int32_t scroll_lines;
+    float scroll_delta;
+    wui_tk_pointer_pen pen;
+    uint8_t device;
+    uint8_t reserved[3];
 } wui_tk_pointer_event;
+
+static inline bool wui_tk_pointer_is_button_press(const wui_tk_pointer_event *p) {
+    return p && p->kind == WUI_TK_POINTER_PRESS && p->button < (uint32_t)WUI_TK_POINTER_WHEEL_UP;
+}
+
+static inline bool wui_tk_pointer_is_horizontal_wheel(const wui_tk_pointer_event *p) {
+    return p && (p->button == (uint32_t)(WUI_TK_POINTER_WHEEL_UP + 2) ||
+                 p->button == (uint32_t)(WUI_TK_POINTER_WHEEL_UP + 3));
+}
 
 /* Key input payload for wui_tk_ui_event. */
 typedef struct wui_tk_key_event {
@@ -84,7 +384,150 @@ typedef struct wui_tk_key_event {
     uint8_t pressed;
     uint8_t repeat;
     uint8_t reserved[2];
+    const void *native;
+    uint32_t text;
+    uint8_t key;
+    uint8_t edit_unit;
+    uint8_t edit_command;
+    uint8_t action;
+    uint8_t text_deferred;
+    uint8_t reserved2[3];
 } wui_tk_key_event;
+
+/* Input method composition or replacement text event payload. */
+typedef struct wui_tk_ime_text_event {
+    const char *data;
+    size_t len;
+    int32_t begin;
+    int32_t end;
+    uint64_t revision;
+} wui_tk_ime_text_event;
+
+/* Drag-and-drop payload source queried lazily by drop targets. */
+typedef struct wui_tk_drop_source {
+    bool (*read)(void *userdata, const char *mime, const char **data, size_t *len);
+    void *userdata;
+} wui_tk_drop_source;
+
+/* Drag-enter/over/leave/drop event payload in surface coordinates. */
+typedef struct wui_tk_drag_event {
+    const char *const *mimes;
+    size_t mime_count;
+    const char *mime;
+    const char *data;
+    size_t len;
+    const wui_tk_drop_source *source;
+    wui_tk_vec2i pos;
+} wui_tk_drag_event;
+
+/* Shortcut command event payload. */
+typedef struct wui_tk_shortcut_event {
+    int32_t action;
+    uint32_t edit;
+} wui_tk_shortcut_event;
+
+/* Returns the length of the MIME type token prior to ';' or space. */
+static inline size_t wui_tk_mime_type_length(const char *mime) {
+    size_t n = 0u;
+    if (!mime) {
+        return 0u;
+    }
+    while (mime[n] && mime[n] != ';' && mime[n] != ' ') {
+        n++;
+    }
+    return n;
+}
+
+/* Returns the length of the major type before '/' (or len when absent). */
+static inline size_t wui_tk_mime_major_length(const char *type, size_t len) {
+    size_t n = 0u;
+    while (n < len && type[n] != '/') {
+        n++;
+    }
+    return n;
+}
+
+/* ASCII case-insensitive equality for MIME type components. */
+static inline bool wui_tk_mime_part_eq(const char *a, size_t alen, const char *b, size_t blen) {
+    if (alen != blen) {
+        return false;
+    }
+    for (size_t i = 0u; i < alen; i++) {
+        char ca = a[i];
+        char cb = b[i];
+        if (ca >= 'A' && ca <= 'Z') ca = (char)(ca + ('a' - 'A'));
+        if (cb >= 'A' && cb <= 'Z') cb = (char)(cb + ('a' - 'A'));
+        if (ca != cb) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* RFC 6838 MIME offer matching with wildcard support ('*' or 'type/...'). */
+static inline bool wui_tk_mime_offer_matches(const char *offer, const char *mime) {
+    size_t on = wui_tk_mime_type_length(offer);
+    size_t mn = wui_tk_mime_type_length(mime);
+    if (!on || !mn) {
+        return false;
+    }
+    if (on == 1u && offer[0] == '*') {
+        return true;
+    }
+    size_t om = wui_tk_mime_major_length(offer, on);
+    size_t mm = wui_tk_mime_major_length(mime, mn);
+    bool major_star = (om == 1u && offer[0] == '*');
+    if (!major_star && !wui_tk_mime_part_eq(offer, om, mime, mm)) {
+        return false;
+    }
+    if (major_star && on == om + 2u && offer[om + 1u] == '*') {
+        return true;
+    }
+    if (om == on || mm == mn) {
+        return om == on && mm == mn;
+    }
+    const char *osub = offer + om + 1u;
+    const char *msub = mime + mm + 1u;
+    size_t osn = on - om - 1u;
+    size_t msn = mn - mm - 1u;
+    if (osn == 1u && osub[0] == '*') {
+        return msn > 0u;
+    }
+    return wui_tk_mime_part_eq(osub, osn, msub, msn);
+}
+
+/* Returns true when drag offers a MIME type matching mime. */
+static inline bool wui_tk_drag_offers(const wui_tk_drag_event *drag, const char *mime) {
+    if (!drag || !mime) {
+        return false;
+    }
+    for (size_t i = 0u; i < drag->mime_count; i++) {
+        const char *offer = drag->mimes[i];
+        if (offer && wui_tk_mime_offer_matches(offer, mime)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Reads payload for mime from drag's source into *data and *len. */
+static inline bool wui_tk_drag_event_read(
+    const wui_tk_drag_event *drag,
+    const char *mime,
+    const char **data,
+    size_t *len) {
+    if (!drag || !mime || !drag->source || !drag->source->read) {
+        return false;
+    }
+    const char *out = NULL;
+    size_t size = 0u;
+    if (!drag->source->read(drag->source->userdata, mime, &out, &size) || !out) {
+        return false;
+    }
+    if (data) *data = out;
+    if (len) *len = size;
+    return true;
+}
 
 /* Tagged union event dispatched through wui_tk_surface_dispatch(). */
 typedef union wui_tk_event_payload {
@@ -92,6 +535,9 @@ typedef union wui_tk_event_payload {
     wui_tk_key_event key;
     wui_tk_str text;
     uint8_t window_focused;
+    wui_tk_ime_text_event ime;
+    wui_tk_drag_event drag;
+    wui_tk_shortcut_event shortcut;
 } wui_tk_event_payload;
 
 /* Input or lifecycle event dispatched to a retained surface and widget subtree. */
@@ -102,21 +548,829 @@ typedef struct wui_tk_ui_event {
     wui_tk_event_payload data;
 } wui_tk_ui_event;
 
+static inline wui_tk_ui_event wui_tk_ui_event_pointer(wui_tk_pointer_event p, uint64_t time_ms) {
+    wui_tk_ui_event ev = WUI_TK_VIEW_ZERO_;
+    ev.time_ms = time_ms;
+    ev.kind = WUI_TK_EVENT_POINTER;
+    ev.data.pointer = p;
+    return ev;
+}
+
+static inline wui_tk_ui_event wui_tk_ui_event_key(wui_tk_key_event k, uint64_t time_ms) {
+    wui_tk_ui_event ev = WUI_TK_VIEW_ZERO_;
+    ev.time_ms = time_ms;
+    ev.kind = WUI_TK_EVENT_KEY;
+    ev.data.key = k;
+    return ev;
+}
+
+static inline wui_tk_ui_event wui_tk_ui_event_focus(bool focused, uint64_t time_ms) {
+    wui_tk_ui_event ev = WUI_TK_VIEW_ZERO_;
+    ev.time_ms = time_ms;
+    ev.kind = focused ? WUI_TK_EVENT_FOCUS_IN : WUI_TK_EVENT_FOCUS_OUT;
+    return ev;
+}
+
+static inline wui_tk_ui_event wui_tk_ui_event_text(const char *data, size_t len, uint64_t time_ms) {
+    wui_tk_ui_event ev = WUI_TK_VIEW_ZERO_;
+    ev.time_ms = time_ms;
+    ev.kind = WUI_TK_EVENT_TEXT;
+    ev.data.text = wui_tk_str_from(data, len);
+    return ev;
+}
+
+static inline wui_tk_ui_event wui_tk_ui_event_paste(const char *data, size_t len, uint64_t time_ms) {
+    wui_tk_ui_event ev = WUI_TK_VIEW_ZERO_;
+    ev.time_ms = time_ms;
+    ev.kind = WUI_TK_EVENT_PASTE;
+    ev.data.text = wui_tk_str_from(data, len);
+    return ev;
+}
+
+static inline wui_tk_ui_event wui_tk_ui_event_shortcut(
+    int32_t action,
+    wui_tk_edit_command edit,
+    uint64_t time_ms) {
+    wui_tk_ui_event ev = WUI_TK_VIEW_ZERO_;
+    ev.time_ms = time_ms;
+    ev.kind = WUI_TK_EVENT_SHORTCUT;
+    ev.data.shortcut.action = action;
+    ev.data.shortcut.edit = (uint32_t)edit;
+    return ev;
+}
+
+static inline wui_tk_ui_event wui_tk_ui_event_drop_files(
+    const char *data,
+    size_t len,
+    uint64_t time_ms) {
+    wui_tk_ui_event ev = WUI_TK_VIEW_ZERO_;
+    ev.time_ms = time_ms;
+    ev.kind = WUI_TK_EVENT_DROP_FILES;
+    ev.data.text = wui_tk_str_from(data, len);
+    return ev;
+}
+
+static inline wui_tk_ui_event wui_tk_ui_event_composition(
+    const wui_tk_ime_text_event *ime,
+    uint64_t time_ms) {
+    wui_tk_ui_event ev = WUI_TK_VIEW_ZERO_;
+    ev.time_ms = time_ms;
+    ev.kind = WUI_TK_EVENT_COMPOSITION;
+    if (ime) ev.data.ime = *ime;
+    return ev;
+}
+
+static inline wui_tk_ui_event wui_tk_ui_event_text_edit(
+    const wui_tk_ime_text_event *ime,
+    uint64_t time_ms) {
+    wui_tk_ui_event ev = WUI_TK_VIEW_ZERO_;
+    ev.time_ms = time_ms;
+    ev.kind = WUI_TK_EVENT_TEXT_EDIT;
+    if (ime) ev.data.ime = *ime;
+    return ev;
+}
+
+static inline wui_tk_ui_event wui_tk_ui_event_drag(
+    wui_tk_event_kind kind,
+    const wui_tk_drag_event *drag,
+    uint64_t time_ms) {
+    wui_tk_ui_event ev = WUI_TK_VIEW_ZERO_;
+    ev.time_ms = time_ms;
+    ev.kind = (uint32_t)kind;
+    if (drag) ev.data.drag = *drag;
+    return ev;
+}
+
+static inline wui_tk_ui_event wui_tk_ui_event_window_focus(bool focused, uint64_t time_ms) {
+    wui_tk_ui_event ev = WUI_TK_VIEW_ZERO_;
+    ev.time_ms = time_ms;
+    ev.kind = WUI_TK_EVENT_WINDOW_FOCUS;
+    ev.data.window_focused = focused ? 1u : 0u;
+    return ev;
+}
+
 /* Callback invoked when a widget receives an event directly. */
 typedef bool (*wui_tk_event_fn)(
     struct wui_tk_widget *widget,
     const wui_tk_ui_event *event,
     void *userdata);
 
-/* Host callbacks supplied to wui_tk_surface_create(). Zero-initialized {0} uses no-op defaults. */
+/* Key-capture callback invoked top-down prior to bubbling. */
+typedef bool (*wui_tk_capture_fn)(
+    struct wui_tk_widget *widget,
+    const wui_tk_ui_event *event,
+    void *userdata);
+
+/* ---------------------------------------------------------------------------
+ * Layout constraints, overlay placement, anchor helpers, and paint context
+ * --------------------------------------------------------------------------- */
+
+/* Measure min/max bounds passed during two-pass layout. */
+typedef struct wui_tk_constraints {
+    wui_tk_vec2i min;
+    wui_tk_vec2i max;
+} wui_tk_constraints;
+
+static inline wui_tk_constraints wui_tk_constraints_unbounded(void) {
+    wui_tk_constraints c = WUI_TK_VIEW_ZERO_;
+    c.max = wui_tk_vec2i_make(INT32_MAX, INT32_MAX);
+    return c;
+}
+
+static inline wui_tk_vec2i wui_tk_constraints_clamp(
+    wui_tk_constraints constraints,
+    wui_tk_vec2i size) {
+    return wui_tk_vec2i_clamp(size, constraints.min, constraints.max);
+}
+
+/* Overlay / out-of-flow placement strategy inside parent or surface bounds. */
+typedef enum wui_tk_place_kind {
+    WUI_TK_PLACE_FILL = 0,
+    WUI_TK_PLACE_BELOW = 1,
+    WUI_TK_PLACE_RIGHT = 2,
+    WUI_TK_PLACE_AT = 3,
+    WUI_TK_PLACE_CENTER = 4
+} wui_tk_place_kind;
+
+typedef struct wui_tk_placement {
+    wui_tk_rect2i anchor;
+    int32_t gap;
+    float y_fraction;
+    uint8_t kind;
+    uint8_t reserved[3];
+} wui_tk_placement;
+
+/* Places popup of size below anchor, flipping above flip_to if clipped at extent bottom. */
+WUI_TK_EXPORT wui_tk_rect2i wui_tk_anchor_place_below(
+    wui_tk_vec2i anchor,
+    wui_tk_vec2i size,
+    int32_t gap,
+    int32_t flip_to,
+    wui_tk_rect2i extent);
+
+/* Places submenu of size to the right of anchor, flipping left of flip_to if clipped. */
+WUI_TK_EXPORT wui_tk_rect2i wui_tk_anchor_place_right(
+    wui_tk_vec2i anchor,
+    wui_tk_vec2i size,
+    int32_t gap,
+    int32_t flip_to,
+    wui_tk_vec2i extent);
+
+/* Retained widget paint context in widget-local pixel coordinates. */
+typedef struct wui_tk_paint_context {
+    wui_tk_scene *scene;
+    wui_tk_vec2i size;
+} wui_tk_paint_context;
+
+/* Resolved CSS box painting parameters (fill, border, corner radius, shadow). */
+typedef struct wui_tk_paint_box_style {
+    wui_tk_color bg_color;
+    wui_tk_color border_color;
+    int32_t border_width;
+    int32_t radius;
+    wui_tk_color shadow_color;
+    wui_tk_vec2i shadow_offset;
+    int32_t shadow_blur;
+} wui_tk_paint_box_style;
+
+WUI_TK_EXPORT bool wui_tk_paint_shadow_style_of(
+    const wui_tk_css_style *style,
+    const wui_tk_css_scale_ctx *scale,
+    int32_t radius,
+    wui_tk_paint_box_style *out);
+
+WUI_TK_EXPORT bool wui_tk_paint_box_shadow(
+    wui_tk_paint_context *paint,
+    wui_tk_rect2i local,
+    const wui_tk_paint_box_style *style);
+
+WUI_TK_EXPORT wui_tk_paint_box_style wui_tk_paint_box_style_of(
+    const wui_tk_css_style *style,
+    const wui_tk_css_scale_ctx *scale);
+
+WUI_TK_EXPORT bool wui_tk_paint_box(
+    wui_tk_paint_context *paint,
+    wui_tk_rect2i local,
+    const wui_tk_paint_box_style *style,
+    wui_tk_rect2i *out_fill);
+
+WUI_TK_EXPORT wui_tk_rect2i wui_tk_paint_bounds(const wui_tk_paint_context *paint);
+WUI_TK_EXPORT bool wui_tk_paint_push_clip(wui_tk_paint_context *paint, wui_tk_rect2i local);
+WUI_TK_EXPORT bool wui_tk_paint_pop_clip(wui_tk_paint_context *paint);
+WUI_TK_EXPORT bool wui_tk_paint_rect(wui_tk_paint_context *paint, wui_tk_rect2i local, wui_tk_color color);
+WUI_TK_EXPORT bool wui_tk_paint_rect_stroke(wui_tk_paint_context *paint, wui_tk_rect2i local, int32_t width, wui_tk_color color);
+WUI_TK_EXPORT bool wui_tk_paint_rounded_rect(wui_tk_paint_context *paint, wui_tk_rect2i local, int32_t radius, wui_tk_color color);
+WUI_TK_EXPORT bool wui_tk_paint_shadow(wui_tk_paint_context *paint, wui_tk_rect2i local, int32_t radius, int32_t blur, wui_tk_color color);
+WUI_TK_EXPORT bool wui_tk_paint_image(wui_tk_paint_context *paint, wui_tk_vec2i local, const wui_tk_image_ref *image);
+WUI_TK_EXPORT bool wui_tk_paint_text(wui_tk_paint_context *paint, wui_tk_rect2i local, wui_tk_grid_text_style style, wui_tk_color color, wui_tk_str text);
+
+/* ---------------------------------------------------------------------------
+ * Shared text caret & multi-click selection model
+ * --------------------------------------------------------------------------- */
+
+typedef struct wui_tk_text_select {
+    size_t caret;
+    size_t anchor;
+    size_t gesture_start;
+    size_t gesture_end;
+    wui_tk_vec2i press_pos;
+    wui_tk_vec2i click_pos;
+    uint64_t click_at;
+    uint32_t clicks;
+    bool pressed;
+    bool dragged;
+    bool selects;
+} wui_tk_text_select;
+
+typedef struct wui_tk_text_select_click {
+    wui_tk_vec2i pos;
+    uint64_t time_ms;
+    size_t offset;
+    uint32_t interval_ms;
+    int32_t threshold_px;
+    unsigned mods;
+    bool selects;
+} wui_tk_text_select_click;
+
+WUI_TK_EXPORT void wui_tk_text_select_clear(wui_tk_text_select *sel);
+WUI_TK_EXPORT void wui_tk_text_select_end(wui_tk_text_select *sel);
+WUI_TK_EXPORT void wui_tk_text_select_to(wui_tk_text_select *sel, size_t offset, bool extend);
+WUI_TK_EXPORT void wui_tk_text_select_move(
+    wui_tk_text_select *sel,
+    const char *text,
+    size_t len,
+    wui_tk_edit_unit unit,
+    bool backward,
+    bool extend);
+WUI_TK_EXPORT void wui_tk_text_select_all(wui_tk_text_select *sel, size_t len);
+WUI_TK_EXPORT void wui_tk_text_select_apply(
+    wui_tk_text_select *sel,
+    const char *text,
+    size_t len,
+    size_t start,
+    size_t end,
+    size_t caret);
+WUI_TK_EXPORT void wui_tk_text_select_press(
+    wui_tk_text_select *sel,
+    const char *text,
+    size_t len,
+    const wui_tk_text_select_click *click);
+WUI_TK_EXPORT bool wui_tk_text_select_drag(
+    wui_tk_text_select *sel,
+    const char *text,
+    size_t len,
+    size_t offset,
+    wui_tk_vec2i pos,
+    int32_t threshold_px);
+WUI_TK_EXPORT void wui_tk_text_select_release(wui_tk_text_select *sel);
+WUI_TK_EXPORT bool wui_tk_text_select_range(
+    const wui_tk_text_select *sel,
+    size_t *start,
+    size_t *end);
+
+/* ---------------------------------------------------------------------------
+ * Style context & interned widget sub-part styles
+ * --------------------------------------------------------------------------- */
+
+typedef uint32_t wui_tk_part_id;
+
+WUI_TK_EXPORT wui_tk_part_id wui_tk_part_intern(const char *name);
+WUI_TK_EXPORT const char *wui_tk_part_name(wui_tk_part_id part);
+WUI_TK_EXPORT uint32_t wui_tk_part_epoch(void);
+WUI_TK_EXPORT void wui_tk_part_shutdown(void);
+
+typedef struct wui_tk_part_slot {
+    struct wui_tk_part_slot *next;
+    uint64_t context_generation;
+    uint64_t style_generation;
+    wui_tk_part_id part;
+    uint32_t pseudo;
+    bool valid;
+    wui_tk_css_style style;
+} wui_tk_part_slot;
+
+typedef struct wui_tk_style_context {
+    const wui_tk_css_sheet *sheet;
+    const wui_tk_css_sheet *host_sheet;
+    const wui_tk_css_sheet *overlay_sheet;
+    wui_tk_css_sheet *owned_sheet;
+    uint64_t generation;
+    wui_tk_css_scale_ctx scale;
+    wui_tk_css_element *path;
+    size_t path_count;
+    size_t path_cap;
+} wui_tk_style_context;
+
+WUI_TK_EXPORT void wui_tk_style_context_init(wui_tk_style_context *context);
+WUI_TK_EXPORT void wui_tk_style_context_destroy(wui_tk_style_context *context);
+WUI_TK_EXPORT void wui_tk_style_context_set_sheet(
+    wui_tk_style_context *context,
+    const wui_tk_css_sheet *sheet);
+WUI_TK_EXPORT void wui_tk_style_context_set_overlay_sheet(
+    wui_tk_style_context *context,
+    const wui_tk_css_sheet *sheet);
+WUI_TK_EXPORT void wui_tk_style_context_set_scale(
+    wui_tk_style_context *context,
+    wui_tk_css_scale_ctx scale);
+WUI_TK_EXPORT const wui_tk_css_sheet *wui_tk_style_context_sheet(
+    const wui_tk_style_context *context);
+WUI_TK_EXPORT wui_tk_css_style wui_tk_style_context_style(
+    const wui_tk_style_context *context,
+    const char *class_name,
+    unsigned pseudo_flags);
+WUI_TK_EXPORT uint64_t wui_tk_style_context_generation(
+    const wui_tk_style_context *context);
+WUI_TK_EXPORT void wui_tk_style_context_apply(
+    wui_tk_style_context *context,
+    struct wui_tk_widget *root);
+
+/* Resolves and caches a sub-part style on widget for interned part and pseudo_flags. */
+WUI_TK_EXPORT wui_tk_css_style wui_tk_widget_part(
+    const struct wui_tk_widget *widget,
+    wui_tk_part_id part,
+    unsigned pseudo_flags);
+
+/* Resolves a sub-part style on widget by CSS class name without interning. */
+WUI_TK_EXPORT wui_tk_css_style wui_tk_widget_part_style(
+    const struct wui_tk_widget *widget,
+    const char *class_name,
+    unsigned pseudo_flags);
+
+/* Returns widget's currently resolved style if valid, or NULL. */
+WUI_TK_EXPORT const wui_tk_css_style *wui_tk_widget_resolved_style(
+    const struct wui_tk_widget *widget);
+
+/* ---------------------------------------------------------------------------
+ * Retained widget base, vtable, CSS style transitions, and containers
+ * --------------------------------------------------------------------------- */
+
+#define WUI_TK_CONTAINER_OF(ptr, type, member) \
+    ((type *)((char *)(ptr) - offsetof(type, member)))
+#define WUI_TK_WIDGET(w) (&(w)->widget)
+
+typedef enum wui_tk_widget_invalidation {
+    WUI_TK_WIDGET_INVALIDATE_NONE = 0,
+    WUI_TK_WIDGET_INVALIDATE_MEASURE = 1 << 0,
+    WUI_TK_WIDGET_INVALIDATE_LAYOUT = 1 << 1,
+    WUI_TK_WIDGET_INVALIDATE_PAINT = 1 << 2
+} wui_tk_widget_invalidation;
+
+typedef struct wui_tk_widget_ops {
+    const char *name;
+    void (*prepare)(struct wui_tk_widget *widget);
+    wui_tk_vec2i (*measure)(const struct wui_tk_widget *widget, wui_tk_constraints constraints);
+    void (*layout)(struct wui_tk_widget *widget, wui_tk_rect2i bounds);
+    bool (*event)(struct wui_tk_widget *widget, const wui_tk_ui_event *event);
+    bool (*hit_test)(const struct wui_tk_widget *widget, wui_tk_vec2i pos);
+    uint64_t (*tick)(struct wui_tk_widget *widget, uint64_t now_ms);
+    void (*destroy)(struct wui_tk_widget *widget);
+    void (*paint)(const struct wui_tk_widget *widget, wui_tk_paint_context *paint);
+    void (*style_changed)(struct wui_tk_widget *widget);
+    void (*reveal)(struct wui_tk_widget *widget, struct wui_tk_widget *descendant);
+    wui_tk_cursor (*cursor)(const struct wui_tk_widget *widget, wui_tk_vec2i pos);
+    void (*debug_parts)(const struct wui_tk_widget *widget, struct wui_tk_debug_parts *out);
+    bool (*accessibility)(const struct wui_tk_widget *widget, wui_tk_accessibility_node_spec *out);
+    size_t (*accessibility_child_count)(const struct wui_tk_widget *widget);
+    bool (*accessibility_child)(const struct wui_tk_widget *widget, size_t index, wui_tk_accessibility_node_spec *out);
+    bool (*accessibility_action)(struct wui_tk_widget *widget, uint64_t node_id, const wui_tk_accessibility_action_request *request);
+    size_t child_limit;
+    bool clip_children;
+    bool key_release;
+    bool width_sensitive;
+} wui_tk_widget_ops;
+
+typedef enum wui_tk_style_channel {
+    WUI_TK_STYLE_CHANNEL_BG = 0,
+    WUI_TK_STYLE_CHANNEL_BORDER = 1,
+    WUI_TK_STYLE_CHANNEL_TEXT = 2,
+    WUI_TK_STYLE_CHANNEL_COUNT = 3
+} wui_tk_style_channel;
+
+typedef struct wui_tk_widget_style_anim {
+    wui_tk_color from[WUI_TK_STYLE_CHANNEL_COUNT];
+    wui_tk_color to[WUI_TK_STYLE_CHANNEL_COUNT];
+    wui_tk_color current[WUI_TK_STYLE_CHANNEL_COUNT];
+    float opacity_from;
+    float opacity_to;
+    float opacity_current;
+    uint64_t start_ms;
+    uint32_t duration_ms;
+    bool valid;
+} wui_tk_widget_style_anim;
+
+typedef struct wui_tk_widget_impl {
+    uint16_t style_pseudo;
+    uint16_t style_pseudo_auto;
+    uint8_t invalidation;
+    bool accessibility_ignored;
+    bool accessibility_invalid;
+    bool style_valid;
+    bool destroyed;
+    bool hidden;
+    bool focusable;
+    bool modal;
+    bool pointer_transparent;
+    bool keeps_press_focus;
+    wui_tk_vec2i fixed_size;
+    wui_tk_placement placement;
+    struct wui_tk_surface *surface;
+    wui_tk_action_handler actions;
+    wui_tk_event_fn event_fn;
+    void *event_userdata;
+    wui_tk_capture_fn key_capture;
+    void *key_capture_userdata;
+    void (*destroy_observer)(struct wui_tk_widget *widget, void *userdata);
+    void *destroy_observer_userdata;
+    uint64_t accessibility_id;
+    char *accessible_name;
+    char *accessible_description;
+    const char *style_class;
+    const char *style_id;
+    const char *style_tag;
+    char *owned_class;
+    char *owned_id;
+    char *owned_tag;
+    const char *debug_key;
+    uint64_t style_generation;
+    wui_tk_part_slot *part_slots;
+    uint64_t deadline;
+    size_t child_count;
+    wui_tk_widget_style_anim style_anim;
+} wui_tk_widget_impl;
+
+/* Value-embeddable retained widget base. Zero-initialized {0} is safe before init. */
+typedef struct wui_tk_widget {
+    const wui_tk_widget_ops *ops;
+    struct wui_tk_widget *first_child;
+    struct wui_tk_widget *last_child;
+    struct wui_tk_widget *prev_sibling;
+    struct wui_tk_widget *next_sibling;
+    struct wui_tk_widget *parent;
+    wui_tk_rect2i bounds;
+    void *userdata;
+    wui_tk_rect2f layout_bounds;
+    wui_tk_vec2i measured_size;
+    uint8_t command_scope;
+    struct wui_tk_widget_impl impl;
+    wui_tk_css_style style;
+    wui_tk_css_scale_ctx style_scale;
+} wui_tk_widget;
+
+WUI_TK_EXPORT void wui_tk_widget_init(
+    struct wui_tk_widget *widget,
+    const wui_tk_widget_ops *ops,
+    void *userdata);
+WUI_TK_EXPORT void wui_tk_widget_destroy(struct wui_tk_widget *widget);
+WUI_TK_EXPORT uint64_t wui_tk_widget_accessibility_id(const struct wui_tk_widget *widget);
+WUI_TK_EXPORT uint64_t wui_tk_widget_accessibility_id_allocate(void);
+WUI_TK_EXPORT void wui_tk_widget_shutdown(void);
+
+WUI_TK_EXPORT bool wui_tk_widget_set_accessible_name(struct wui_tk_widget *widget, const char *name);
+WUI_TK_EXPORT bool wui_tk_widget_set_accessible_description(struct wui_tk_widget *widget, const char *description);
+WUI_TK_EXPORT bool wui_tk_widget_set_accessible_invalid(struct wui_tk_widget *widget, bool invalid);
+WUI_TK_EXPORT void wui_tk_widget_set_accessibility_ignored(struct wui_tk_widget *widget, bool ignored);
+
+WUI_TK_EXPORT bool wui_tk_widget_add_child(struct wui_tk_widget *parent, struct wui_tk_widget *child);
+WUI_TK_EXPORT bool wui_tk_widget_add_children(struct wui_tk_widget *parent, struct wui_tk_widget *const children[], size_t count);
+WUI_TK_EXPORT bool wui_tk_widget_insert_child(struct wui_tk_widget *parent, struct wui_tk_widget *child, struct wui_tk_widget *before);
+WUI_TK_EXPORT bool wui_tk_widget_remove_child(struct wui_tk_widget *parent, struct wui_tk_widget *child);
+WUI_TK_EXPORT size_t wui_tk_widget_child_count(const struct wui_tk_widget *widget);
+WUI_TK_EXPORT struct wui_tk_widget *wui_tk_widget_child_at(const struct wui_tk_widget *widget, size_t index);
+WUI_TK_EXPORT struct wui_tk_surface *wui_tk_widget_surface(const struct wui_tk_widget *widget);
+
+WUI_TK_EXPORT void wui_tk_widget_set_hidden(struct wui_tk_widget *widget, bool hidden);
+WUI_TK_EXPORT bool wui_tk_widget_is_hidden(const struct wui_tk_widget *widget);
+WUI_TK_EXPORT bool wui_tk_widget_is_destroyed(const struct wui_tk_widget *widget);
+WUI_TK_EXPORT void wui_tk_widget_set_placement(struct wui_tk_widget *widget, wui_tk_placement placement);
+WUI_TK_EXPORT wui_tk_placement wui_tk_widget_placement(const struct wui_tk_widget *widget);
+WUI_TK_EXPORT void wui_tk_widget_set_fixed_size(struct wui_tk_widget *widget, wui_tk_vec2i size);
+WUI_TK_EXPORT void wui_tk_widget_set_modal(struct wui_tk_widget *widget, bool modal);
+WUI_TK_EXPORT void wui_tk_widget_set_pointer_transparent(struct wui_tk_widget *widget, bool transparent);
+
+WUI_TK_EXPORT bool wui_tk_widget_needs_layout(const struct wui_tk_widget *widget);
+WUI_TK_EXPORT bool wui_tk_widget_needs_measure(const struct wui_tk_widget *widget);
+WUI_TK_EXPORT bool wui_tk_widget_is_style_current(const struct wui_tk_widget *widget);
+
+WUI_TK_EXPORT void wui_tk_widget_set_action_handler(struct wui_tk_widget *widget, wui_tk_action_fn fn, void *userdata);
+WUI_TK_EXPORT void wui_tk_widget_set_event_handler(struct wui_tk_widget *widget, wui_tk_event_fn fn, void *userdata);
+WUI_TK_EXPORT void wui_tk_widget_set_key_capture(struct wui_tk_widget *widget, wui_tk_capture_fn fn, void *userdata);
+WUI_TK_EXPORT void wui_tk_widget_set_destroy_observer(
+    struct wui_tk_widget *widget,
+    void (*fn)(struct wui_tk_widget *widget, void *userdata),
+    void *userdata);
+
+WUI_TK_EXPORT bool wui_tk_widget_event(struct wui_tk_widget *widget, const wui_tk_ui_event *event);
+
+/* Borrows class/id/tag strings without copying (caller keeps alive). */
+WUI_TK_EXPORT void wui_tk_widget_set_style_identity(
+    struct wui_tk_widget *widget,
+    const char *class_name,
+    const char *id_name,
+    const char *tag_name);
+
+/* Copies class/id/tag slices internally and invalidates style. */
+WUI_TK_EXPORT wui_tk_status wui_tk_widget_set_identity(
+    struct wui_tk_widget *widget,
+    wui_tk_str class_name,
+    wui_tk_str id_name,
+    wui_tk_str tag_name);
+
+WUI_TK_EXPORT void wui_tk_widget_set_debug_key(struct wui_tk_widget *widget, const char *key);
+WUI_TK_EXPORT void wui_tk_widget_invalidate(struct wui_tk_widget *widget);
+WUI_TK_EXPORT void wui_tk_widget_invalidate_flags(struct wui_tk_widget *widget, uint32_t flags);
+
+WUI_TK_EXPORT void wui_tk_widget_set_focusable(struct wui_tk_widget *widget, bool focusable);
+WUI_TK_EXPORT bool wui_tk_widget_is_focusable(const struct wui_tk_widget *widget);
+WUI_TK_EXPORT void wui_tk_widget_set_keeps_press_focus(struct wui_tk_widget *widget, bool keeps);
+WUI_TK_EXPORT void wui_tk_widget_set_style_pseudo(struct wui_tk_widget *widget, unsigned pseudo_flags);
+WUI_TK_EXPORT unsigned wui_tk_widget_style_pseudo(const struct wui_tk_widget *widget);
+WUI_TK_EXPORT void wui_tk_widget_restyle(struct wui_tk_widget *widget);
+WUI_TK_EXPORT bool wui_tk_widget_notify(struct wui_tk_widget *source, wui_tk_action action);
+
+WUI_TK_EXPORT void wui_tk_widget_focus(struct wui_tk_widget *widget);
+WUI_TK_EXPORT bool wui_tk_widget_has_focus(const struct wui_tk_widget *widget);
+WUI_TK_EXPORT void wui_tk_widget_capture_pointer(struct wui_tk_widget *widget);
+WUI_TK_EXPORT void wui_tk_widget_release_pointer(struct wui_tk_widget *widget);
+WUI_TK_EXPORT bool wui_tk_widget_is_captured(const struct wui_tk_widget *widget);
+WUI_TK_EXPORT bool wui_tk_widget_stale(const struct wui_tk_surface *surface, const struct wui_tk_widget *widget);
+WUI_TK_EXPORT bool wui_tk_widget_route_pointer(struct wui_tk_widget *root, const wui_tk_ui_event *event);
+
+WUI_TK_EXPORT wui_tk_vec2i wui_tk_widget_measure(struct wui_tk_widget *widget, wui_tk_constraints constraints);
+WUI_TK_EXPORT void wui_tk_widget_layout(struct wui_tk_widget *widget, wui_tk_rect2i bounds);
+WUI_TK_EXPORT void wui_tk_widget_place(struct wui_tk_widget *widget, wui_tk_rect2i bounds);
+WUI_TK_EXPORT void wui_tk_widget_place_child(struct wui_tk_widget *child, wui_tk_rect2i parent_bounds);
+
+WUI_TK_EXPORT wui_tk_rect2i wui_tk_widget_bounds(const struct wui_tk_widget *widget);
+WUI_TK_EXPORT const wui_tk_css_style *wui_tk_widget_style(const struct wui_tk_widget *widget);
+WUI_TK_EXPORT wui_tk_str wui_tk_widget_text(const struct wui_tk_widget *widget);
+
+static inline wui_tk_vec2i wui_tk_widget_to_local(const struct wui_tk_widget *widget, wui_tk_vec2i surface) {
+    return widget ? wui_tk_vec2i_sub(surface, wui_tk_rect2i_pos(widget->bounds)) : surface;
+}
+
+static inline wui_tk_rect2i wui_tk_widget_rect_to_surface(const struct wui_tk_widget *widget, wui_tk_rect2i local) {
+    return widget ? wui_tk_rect2i_translate(local, wui_tk_rect2i_pos(widget->bounds)) : local;
+}
+
+static inline int32_t wui_tk_cell_dim(float cell, int32_t fallback) {
+    return (isfinite(cell) && cell >= 1.0f && cell < (float)INT32_MAX) ? (int32_t)lroundf(cell) : fallback;
+}
+
+static inline wui_tk_grid_text_style wui_tk_widget_text_style(const wui_tk_css_scale_ctx *scale) {
+    wui_tk_grid_text_style s = WUI_TK_VIEW_ZERO_;
+    s.advance = wui_tk_cell_dim(scale ? scale->cell_w : 0.0f, WUI_TK_DEFAULT_CELL_W);
+    s.cell_h = wui_tk_cell_dim(scale ? scale->cell_h : 0.0f, WUI_TK_DEFAULT_CELL_H);
+    return s;
+}
+
+static inline int32_t wui_tk_widget_cell_w(const struct wui_tk_widget *widget) {
+    return wui_tk_widget_text_style(widget ? &widget->style_scale : NULL).advance;
+}
+
+static inline int32_t wui_tk_widget_cell_h(const struct wui_tk_widget *widget) {
+    return wui_tk_widget_text_style(widget ? &widget->style_scale : NULL).cell_h;
+}
+
+static inline int32_t wui_tk_widget_border_width(const struct wui_tk_widget *widget) {
+    return widget ? wui_tk_css_border_width(&widget->style, &widget->style_scale) : 0;
+}
+
+/* Flex container widget (ROW / COLUMN / STACK). */
+typedef enum wui_tk_box_direction {
+    WUI_TK_BOX_ROW = 0,
+    WUI_TK_BOX_COLUMN = 1,
+    WUI_TK_BOX_STACK = 2
+} wui_tk_box_direction;
+
+typedef struct wui_tk_box {
+    wui_tk_widget widget;
+    uint8_t direction;
+    uint8_t reserved[3];
+} wui_tk_box;
+
+WUI_TK_EXPORT void wui_tk_box_init(wui_tk_box *box);
+WUI_TK_EXPORT void wui_tk_box_set_direction(wui_tk_box *box, wui_tk_box_direction direction);
+static inline struct wui_tk_widget *wui_tk_box_widget(wui_tk_box *box) {
+    if (box && !box->widget.ops) {
+        wui_tk_box_init(box);
+    }
+    return box ? &box->widget : NULL;
+}
+
+/* ---------------------------------------------------------------------------
+ * Surface, overlays, modal focus stack, DND hover, IME, and post queue
+ * --------------------------------------------------------------------------- */
+
+typedef enum wui_tk_drop_mark {
+    WUI_TK_DROP_MARK_NONE = 0,
+    WUI_TK_DROP_MARK_TAB = 1,
+    WUI_TK_DROP_MARK_ROW = 2,
+    WUI_TK_DROP_MARK_PANE = 3
+} wui_tk_drop_mark;
+
+typedef struct wui_tk_drop_indicator {
+    wui_tk_rect2i rect;
+    uint32_t mark;
+} wui_tk_drop_indicator;
+
+static inline bool wui_tk_drop_indicator_active(const wui_tk_drop_indicator *indicator) {
+    return indicator && indicator->mark != WUI_TK_DROP_MARK_NONE &&
+           indicator->rect.width > 0 && indicator->rect.height > 0;
+}
+
+typedef enum wui_tk_text_purpose {
+    WUI_TK_TEXT_NORMAL = 0,
+    WUI_TK_TEXT_PASSWORD = 1,
+    WUI_TK_TEXT_NUMBER = 2,
+    WUI_TK_TEXT_TERMINAL = 3
+} wui_tk_text_purpose;
+
+typedef struct wui_tk_text_input {
+    uint32_t purpose;
+    uint32_t reserved;
+    const char *text;
+    size_t length;
+    size_t selection_begin;
+    size_t selection_end;
+    uint64_t revision;
+    float caret_x;
+    float caret_y;
+    float caret_width;
+    float caret_height;
+} wui_tk_text_input;
+
+/* Host callbacks supplied to wui_tk_surface_create() or wui_tk_surface_init().
+ * Zero-initialized {0} uses no-op defaults. */
 typedef struct wui_tk_surface_host {
     void (*request_frame)(void *userdata);
     void (*copy_text)(void *userdata, wui_tk_str text);
     void (*paste_text)(void *userdata);
     void *userdata;
+    void (*copy_primary)(void *userdata, wui_tk_str text);
+    void (*paste_primary)(void *userdata);
+    void (*set_text_input)(void *userdata, const wui_tk_text_input *input);
+    void (*open_url)(void *userdata, const char *target);
+    uint32_t (*double_click_interval_ms)(void *userdata);
 } wui_tk_surface_host;
 
-/* Declarative node kind discriminant for wui_tk_node_desc. */
+typedef void (*wui_tk_post_fn)(struct wui_tk_surface *surface, void *userdata);
+
+typedef struct wui_tk_surface_post_entry {
+    wui_tk_post_fn fn;
+    void *userdata;
+} wui_tk_surface_post_entry;
+
+typedef struct wui_tk_surface_focus_frame {
+    struct wui_tk_widget *modal;
+    struct wui_tk_widget *focus;
+} wui_tk_surface_focus_frame;
+
+typedef struct wui_tk_drop_hover {
+    struct wui_tk_widget *target;
+    struct wui_tk_widget *previous;
+    bool active;
+    bool entered;
+} wui_tk_drop_hover;
+
+typedef struct wui_tk_surface_impl {
+    wui_tk_surface_host host;
+    void *host_userdata;
+    struct wui_tk_widget *root;
+    struct wui_tk_widget **overlays;
+    size_t overlay_count;
+    size_t overlay_cap;
+    struct wui_tk_widget *focused;
+    struct wui_tk_widget *captured;
+    struct wui_tk_widget *hovered;
+    wui_tk_drop_hover drop_hover;
+    wui_tk_vec2i pointer;
+    struct wui_tk_widget *modal;
+    wui_tk_surface_focus_frame *focus_stack;
+    size_t focus_count;
+    size_t focus_cap;
+    struct wui_tk_widget *default_focus;
+    struct wui_tk_widget *paste_target;
+    struct wui_tk_widget *context_target;
+    wui_tk_vec2i viewport;
+    wui_tk_style_context style;
+    wui_tk_palette palette;
+    wui_tk_metrics metrics;
+    wui_tk_font_system *fonts;
+    uint64_t deadline;
+    uint64_t anim_deadline;
+    uint64_t now_ms;
+    uint64_t generation;
+    wui_tk_surface_post_entry *post;
+    size_t post_count;
+    size_t post_cap;
+    bool key_text_kept;
+    bool frame_requested;
+    bool busy;
+    bool owns_storage;
+} wui_tk_surface_impl;
+
+/* Value-embeddable or heap-allocated retained UI surface. Zero-initialized {0} is valid. */
+typedef struct wui_tk_surface {
+    wui_tk_surface_impl impl;
+} wui_tk_surface;
+
+/* Initializes a caller-owned surface. Passing NULL host uses no-op defaults. */
+WUI_TK_EXPORT void wui_tk_surface_init(
+    struct wui_tk_surface *surface,
+    const wui_tk_surface_host *host,
+    void *host_userdata);
+
+/* Allocates and initializes a retained widget surface. */
+WUI_TK_EXPORT struct wui_tk_surface *wui_tk_surface_create(const wui_tk_surface_host *host);
+
+/* Tears down a caller-owned or heap surface, returning false when surface is NULL or busy. */
+WUI_TK_EXPORT bool wui_tk_surface_finish(struct wui_tk_surface *surface);
+
+/* Destroys surface (and frees storage if allocated by wui_tk_surface_create). Accepts NULL. */
+WUI_TK_EXPORT void wui_tk_surface_destroy(struct wui_tk_surface *surface);
+
+WUI_TK_EXPORT bool wui_tk_surface_post(
+    struct wui_tk_surface *surface,
+    wui_tk_post_fn fn,
+    void *userdata);
+WUI_TK_EXPORT bool wui_tk_surface_busy(const struct wui_tk_surface *surface);
+
+WUI_TK_EXPORT struct wui_tk_widget *wui_tk_surface_drag_hover(
+    struct wui_tk_surface *surface,
+    struct wui_tk_widget *target,
+    bool *enter);
+WUI_TK_EXPORT struct wui_tk_widget *wui_tk_surface_drag_target(const struct wui_tk_surface *surface);
+
+WUI_TK_EXPORT bool wui_tk_surface_set_root(struct wui_tk_surface *surface, struct wui_tk_widget *root);
+WUI_TK_EXPORT struct wui_tk_widget *wui_tk_surface_root(const struct wui_tk_surface *surface);
+
+WUI_TK_EXPORT bool wui_tk_surface_add_overlay(struct wui_tk_surface *surface, struct wui_tk_widget *overlay);
+WUI_TK_EXPORT bool wui_tk_surface_remove_overlay(struct wui_tk_surface *surface, struct wui_tk_widget *overlay);
+WUI_TK_EXPORT size_t wui_tk_surface_overlay_count(const struct wui_tk_surface *surface);
+WUI_TK_EXPORT struct wui_tk_widget *wui_tk_surface_overlay_at(const struct wui_tk_surface *surface, size_t index);
+
+WUI_TK_EXPORT void wui_tk_surface_set_sheet(struct wui_tk_surface *surface, const wui_tk_css_sheet *sheet);
+WUI_TK_EXPORT void wui_tk_surface_set_overlay_sheet(struct wui_tk_surface *surface, const wui_tk_css_sheet *sheet);
+WUI_TK_EXPORT void wui_tk_surface_set_theme(
+    struct wui_tk_surface *surface,
+    const wui_tk_palette *palette,
+    const wui_tk_metrics *metrics,
+    wui_tk_font_system *fonts);
+WUI_TK_EXPORT void wui_tk_surface_set_scale(struct wui_tk_surface *surface, wui_tk_css_scale_ctx scale);
+WUI_TK_EXPORT wui_tk_css_scale_ctx wui_tk_surface_scale(const struct wui_tk_surface *surface);
+WUI_TK_EXPORT void wui_tk_surface_resize(struct wui_tk_surface *surface, wui_tk_vec2i viewport);
+WUI_TK_EXPORT wui_tk_vec2i wui_tk_surface_viewport(const struct wui_tk_surface *surface);
+
+WUI_TK_EXPORT bool wui_tk_surface_dispatch(struct wui_tk_surface *surface, const wui_tk_ui_event *event);
+WUI_TK_EXPORT void wui_tk_surface_set_default_focus(struct wui_tk_surface *surface, struct wui_tk_widget *widget);
+WUI_TK_EXPORT struct wui_tk_widget *wui_tk_surface_key_target(const struct wui_tk_surface *surface);
+WUI_TK_EXPORT uint8_t wui_tk_surface_command_scope(const struct wui_tk_surface *surface);
+WUI_TK_EXPORT void wui_tk_surface_keep_key_text(struct wui_tk_surface *surface);
+WUI_TK_EXPORT bool wui_tk_surface_key_text_kept(const struct wui_tk_surface *surface);
+
+WUI_TK_EXPORT void wui_tk_surface_focus(struct wui_tk_surface *surface, struct wui_tk_widget *widget);
+WUI_TK_EXPORT struct wui_tk_widget *wui_tk_surface_focused(const struct wui_tk_surface *surface);
+WUI_TK_EXPORT struct wui_tk_widget *wui_tk_surface_captured(const struct wui_tk_surface *surface);
+WUI_TK_EXPORT struct wui_tk_widget *wui_tk_surface_context_target(const struct wui_tk_surface *surface);
+WUI_TK_EXPORT void wui_tk_surface_set_context_target(struct wui_tk_surface *surface, struct wui_tk_widget *target);
+WUI_TK_EXPORT bool wui_tk_surface_focus_next(struct wui_tk_surface *surface);
+WUI_TK_EXPORT bool wui_tk_surface_focus_prev(struct wui_tk_surface *surface);
+WUI_TK_EXPORT void wui_tk_surface_cancel_capture(struct wui_tk_surface *surface);
+WUI_TK_EXPORT bool wui_tk_surface_has_modal(const struct wui_tk_surface *surface);
+
+WUI_TK_EXPORT struct wui_tk_widget *wui_tk_surface_hit_test(struct wui_tk_surface *surface, wui_tk_vec2i pos);
+WUI_TK_EXPORT struct wui_tk_widget *wui_tk_surface_drop_target(struct wui_tk_surface *surface, wui_tk_vec2i pos);
+WUI_TK_EXPORT bool wui_tk_surface_drop_event(struct wui_tk_surface *surface, struct wui_tk_widget *target, const wui_tk_ui_event *event);
+
+WUI_TK_EXPORT wui_tk_cursor wui_tk_surface_cursor(const struct wui_tk_surface *surface);
+WUI_TK_EXPORT bool wui_tk_surface_tick(struct wui_tk_surface *surface, uint64_t now_ms);
+WUI_TK_EXPORT uint64_t wui_tk_surface_next_deadline(const struct wui_tk_surface *surface);
+
+WUI_TK_EXPORT bool wui_tk_surface_can_copy(const struct wui_tk_surface *surface);
+WUI_TK_EXPORT bool wui_tk_surface_can_paste(const struct wui_tk_surface *surface);
+WUI_TK_EXPORT bool wui_tk_surface_copy_text(struct wui_tk_surface *surface, const char *text);
+WUI_TK_EXPORT bool wui_tk_surface_paste_text(struct wui_tk_surface *surface);
+WUI_TK_EXPORT bool wui_tk_surface_can_copy_primary(const struct wui_tk_surface *surface);
+WUI_TK_EXPORT bool wui_tk_surface_can_paste_primary(const struct wui_tk_surface *surface);
+WUI_TK_EXPORT bool wui_tk_surface_copy_primary(struct wui_tk_surface *surface, const char *text);
+WUI_TK_EXPORT bool wui_tk_surface_paste_primary(struct wui_tk_surface *surface);
+WUI_TK_EXPORT bool wui_tk_surface_set_text_input(struct wui_tk_surface *surface, const wui_tk_text_input *input);
+WUI_TK_EXPORT bool wui_tk_surface_open_url(struct wui_tk_surface *surface, const char *target);
+WUI_TK_EXPORT uint32_t wui_tk_surface_double_click_interval_ms(const struct wui_tk_surface *surface);
+
+WUI_TK_EXPORT void wui_tk_surface_request_frame(struct wui_tk_surface *surface);
+WUI_TK_EXPORT bool wui_tk_surface_frame_pending(const struct wui_tk_surface *surface);
+WUI_TK_EXPORT bool wui_tk_surface_take_frame_request(struct wui_tk_surface *surface);
+
+WUI_TK_EXPORT void wui_tk_surface_prepare(struct wui_tk_surface *surface);
+WUI_TK_EXPORT wui_tk_status wui_tk_surface_build_scene(struct wui_tk_surface *surface, wui_tk_scene *scene);
+
+/* ---------------------------------------------------------------------------
+ * Declarative node descriptors and view reconciliation
+ * --------------------------------------------------------------------------- */
+
+/* Declarative node kind discriminant for wui_tk_node_desc.
+ * Values 0..10 remain stable; 11..20 extend with retained widgets. */
 typedef enum wui_tk_node_kind {
     WUI_TK_NODE_ROW = 0,
     WUI_TK_NODE_COLUMN = 1,
@@ -128,7 +1382,17 @@ typedef enum wui_tk_node_kind {
     WUI_TK_NODE_DROPDOWN = 7,
     WUI_TK_NODE_SCROLLVIEW = 8,
     WUI_TK_NODE_SLICE = 9,
-    WUI_TK_NODE_WIDGET = 10
+    WUI_TK_NODE_WIDGET = 10,
+    WUI_TK_NODE_LIST = 11,
+    WUI_TK_NODE_MENU = 12,
+    WUI_TK_NODE_RADIO = 13,
+    WUI_TK_NODE_SWITCH = 14,
+    WUI_TK_NODE_SLIDER = 15,
+    WUI_TK_NODE_PROGRESS = 16,
+    WUI_TK_NODE_SPINNER = 17,
+    WUI_TK_NODE_ICON = 18,
+    WUI_TK_NODE_TABBAR = 19,
+    WUI_TK_NODE_PALETTE = 20
 } wui_tk_node_kind;
 
 /* Label alignment modes for WUI_TK_NODE_LABEL. */
@@ -138,16 +1402,24 @@ typedef enum wui_tk_label_align {
     WUI_TK_LABEL_RIGHT = 2
 } wui_tk_label_align;
 
-/* Properties for WUI_TK_NODE_LABEL. */
+/* Label wrapping modes for WUI_TK_NODE_LABEL and wui_tk_label. */
+typedef enum wui_tk_label_wrap {
+    WUI_TK_LABEL_WRAP_WORD = 0,
+    WUI_TK_LABEL_WRAP_CHAR = 1,
+    WUI_TK_LABEL_CLIP = 2,
+    WUI_TK_LABEL_ELLIPSIS = 3
+} wui_tk_label_wrap;
+
 typedef struct wui_tk_node_label_props {
     wui_tk_str text;
     uint32_t align;
     uint8_t wrap;
     uint8_t disabled;
-    uint8_t reserved[2];
+    uint8_t selectable;
+    uint8_t reserved;
+    wui_tk_str link;
 } wui_tk_node_label_props;
 
-/* Properties for WUI_TK_NODE_BUTTON. */
 typedef struct wui_tk_node_button_props {
     wui_tk_str text;
     uint8_t primary;
@@ -155,7 +1427,6 @@ typedef struct wui_tk_node_button_props {
     uint8_t reserved[6];
 } wui_tk_node_button_props;
 
-/* Properties for WUI_TK_NODE_CHECKBOX. */
 typedef struct wui_tk_node_checkbox_props {
     wui_tk_str text;
     uint8_t checked;
@@ -163,7 +1434,6 @@ typedef struct wui_tk_node_checkbox_props {
     uint8_t reserved[6];
 } wui_tk_node_checkbox_props;
 
-/* Properties for WUI_TK_NODE_INPUT. */
 typedef struct wui_tk_node_input_props {
     wui_tk_str text;
     wui_tk_str placeholder;
@@ -173,40 +1443,90 @@ typedef struct wui_tk_node_input_props {
     uint8_t reserved[6];
 } wui_tk_node_input_props;
 
-/* Single selectable item for WUI_TK_NODE_DROPDOWN. */
 typedef struct wui_tk_dropdown_item {
     wui_tk_str label;
     wui_tk_str value;
 } wui_tk_dropdown_item;
 
-/* Properties for WUI_TK_NODE_DROPDOWN. */
 typedef struct wui_tk_node_dropdown_props {
     const wui_tk_dropdown_item *items;
     size_t item_count;
     size_t selected_index;
     uint8_t disabled;
     uint8_t reserved[7];
+    wui_tk_str selected_value;
+    wui_tk_str accessible_name;
 } wui_tk_node_dropdown_props;
 
-/* Properties for WUI_TK_NODE_SCROLLVIEW. */
 typedef struct wui_tk_node_scrollview_props {
     int32_t scroll_step;
     uint8_t scrollbar;
     uint8_t reserved[3];
 } wui_tk_node_scrollview_props;
 
+typedef struct wui_tk_list_item {
+    const char *label;
+    const char *shortcut;
+    int32_t action;
+    uint32_t flags;
+} wui_tk_list_item;
+
+typedef wui_tk_list_item wui_tk_menu_item;
+
+typedef const wui_tk_menu_item *(*wui_tk_menu_submenu_provider_fn)(
+    void *userdata,
+    int32_t action,
+    int32_t *n);
+
+typedef struct wui_tk_node_list_props {
+    const wui_tk_list_item *items;
+    int32_t count;
+    int32_t selected;
+    bool wrap_navigation;
+} wui_tk_node_list_props;
+
+typedef struct wui_tk_node_menu_props {
+    const wui_tk_menu_item *items;
+    int32_t count;
+    wui_tk_vec2i pos;
+    wui_tk_menu_submenu_provider_fn on_submenu;
+    void *submenu_userdata;
+    uint32_t hover_delay_ms;
+} wui_tk_node_menu_props;
+
+typedef struct wui_tk_node_slider_props {
+    float min;
+    float max;
+    float value;
+    float step;
+    bool disabled;
+} wui_tk_node_slider_props;
+
+typedef struct wui_tk_node_progress_props {
+    float value;
+    bool indeterminate;
+} wui_tk_node_progress_props;
+
+typedef struct wui_tk_node_spinner_props {
+    int32_t cell_span;
+    bool running;
+} wui_tk_node_spinner_props;
+
+typedef struct wui_tk_node_icon_props {
+    wui_tk_str label;
+    const wui_tk_image_ref *image;
+} wui_tk_node_icon_props;
+
 /* Measure callback for WUI_TK_NODE_SLICE invoked during flex layout. */
 typedef wui_tk_vec2f (*wui_tk_slice_measure_fn)(wui_tk_vec2f avail, void *userdata);
 
-/* Paint callback for WUI_TK_NODE_SLICE invoked during scene building.
- * When imm is non-NULL, paint runs inside an active begin_slice/end_slice block on slice. */
+/* Paint callback for WUI_TK_NODE_SLICE invoked during scene building. */
 typedef void (*wui_tk_slice_paint_fn)(
     wui_tk_slice *slice,
     wui_tk_imm_ctx *imm,
     wui_tk_rect2f bounds,
     void *userdata);
 
-/* Properties for WUI_TK_NODE_SLICE embedding immediate-mode or retained slices into flex layout. */
 typedef struct wui_tk_node_slice_props {
     wui_tk_slice *slice;
     wui_tk_imm_ctx *imm;
@@ -216,7 +1536,6 @@ typedef struct wui_tk_node_slice_props {
     wui_tk_vec2f natural_size;
 } wui_tk_node_slice_props;
 
-/* Tagged union of per-node-kind properties inside wui_tk_node_desc. */
 typedef union wui_tk_node_props {
     wui_tk_node_label_props label;
     wui_tk_node_button_props button;
@@ -226,9 +1545,33 @@ typedef union wui_tk_node_props {
     wui_tk_node_scrollview_props scrollview;
     wui_tk_node_slice_props slice;
     struct wui_tk_widget *widget;
+    wui_tk_node_list_props list;
+    wui_tk_node_menu_props menu;
+    wui_tk_node_slider_props slider;
+    wui_tk_node_progress_props progress;
+    wui_tk_node_spinner_props spinner;
+    wui_tk_node_icon_props icon;
 } wui_tk_node_props;
 
-/* Declarative retained widget node descriptor. Zero-initialized {0} is a valid empty row. */
+/* Typed pointer bindings written when mounting/updating a view. */
+typedef struct wui_tk_node_bindings {
+    struct wui_tk_box **box;
+    struct wui_tk_label **label;
+    struct wui_tk_button **button;
+    struct wui_tk_input **input;
+    struct wui_tk_dropdown **dropdown;
+    struct wui_tk_scrollview **scrollview;
+    struct wui_tk_list **list;
+    struct wui_tk_menu **menu;
+    struct wui_tk_toggle **toggle;
+    struct wui_tk_slider **slider;
+    struct wui_tk_progress **progress;
+    struct wui_tk_spinner **spinner;
+    struct wui_tk_icon **icon;
+    struct wui_tk_tabbar **tabbar;
+    struct wui_tk_cmd_palette **palette;
+} wui_tk_node_bindings;
+
 typedef struct wui_tk_node_desc {
     uint32_t kind;
     int32_t action_id;
@@ -244,9 +1587,9 @@ typedef struct wui_tk_node_desc {
     void *event_userdata;
     struct wui_tk_widget **bind_widget;
     wui_tk_node_props props;
+    wui_tk_node_bindings bind;
 } wui_tk_node_desc;
 
-/* View mount and update error codes. */
 typedef enum wui_tk_view_error {
     WUI_TK_VIEW_OK = 0,
     WUI_TK_VIEW_ERR_INVALID_ARG = 1,
@@ -254,10 +1597,10 @@ typedef enum wui_tk_view_error {
     WUI_TK_VIEW_ERR_INVALID_CHILDREN = 3,
     WUI_TK_VIEW_ERR_DUPLICATE_KEY = 4,
     WUI_TK_VIEW_ERR_OUT_OF_MEMORY = 5,
-    WUI_TK_VIEW_ERR_BUSY = 6
+    WUI_TK_VIEW_ERR_BUSY = 6,
+    WUI_TK_VIEW_ERR_INIT_FAILED = 7
 } wui_tk_view_error;
 
-/* Diagnostic detail populated on wui_tk_view_mount() or update failure. */
 typedef struct wui_tk_view_diagnostic {
     uint32_t error;
     uint32_t reserved;
@@ -265,137 +1608,46 @@ typedef struct wui_tk_view_diagnostic {
     wui_tk_str detail;
 } wui_tk_view_diagnostic;
 
-/* Allocates and mounts a retained widget tree from root.
- * Returns NULL and populates *out_diag on invalid descriptors or allocation failure. */
+WUI_TK_EXPORT const char *wui_tk_view_error_message(wui_tk_view_error error);
+
 WUI_TK_EXPORT struct wui_tk_view *wui_tk_view_mount(
     const wui_tk_node_desc *root,
     wui_tk_view_diagnostic *out_diag);
 
-/* Reconciles view to match root, preserving matched keyed/positional widgets and focus state.
- * Returns true on success or false on failure while leaving prior widgets intact. */
 WUI_TK_EXPORT bool wui_tk_view_update(
     struct wui_tk_view *view,
     const wui_tk_node_desc *root,
     wui_tk_view_diagnostic *out_diag);
 
-/* Destroys view and all widgets owned by view. Accepts NULL. */
 WUI_TK_EXPORT void wui_tk_view_destroy(struct wui_tk_view *view);
-
-/* Returns the root widget of view, or NULL when view is NULL. */
 WUI_TK_EXPORT struct wui_tk_widget *wui_tk_view_root(const struct wui_tk_view *view);
-
-/* Finds the mounted widget associated with key in view, or NULL when absent. */
 WUI_TK_EXPORT struct wui_tk_widget *wui_tk_view_find_key(
     const struct wui_tk_view *view,
     wui_tk_str key);
 
-/* Creates a retained widget surface hosting root trees, styles, layout, and input dispatch. */
-WUI_TK_EXPORT struct wui_tk_surface *wui_tk_surface_create(const wui_tk_surface_host *host);
-
-/* Destroys surface, detaching its root without freeing caller-owned view resources. Accepts NULL. */
-WUI_TK_EXPORT void wui_tk_surface_destroy(struct wui_tk_surface *surface);
-
-/* Attaches root widget tree to surface. Passing NULL detaches the current root. */
-WUI_TK_EXPORT bool wui_tk_surface_set_root(
-    struct wui_tk_surface *surface,
-    struct wui_tk_widget *root);
-
-/* Returns the current root widget attached to surface, or NULL. */
-WUI_TK_EXPORT struct wui_tk_widget *wui_tk_surface_root(const struct wui_tk_surface *surface);
-
-/* Sets the base CSS stylesheet on surface (borrowed; caller keeps sheet alive). */
-WUI_TK_EXPORT void wui_tk_surface_set_sheet(
-    struct wui_tk_surface *surface,
-    const wui_tk_css_sheet *sheet);
-
-/* Sets an overlay CSS stylesheet applied above the base stylesheet (borrowed; NULL clears). */
-WUI_TK_EXPORT void wui_tk_surface_set_overlay_sheet(
-    struct wui_tk_surface *surface,
-    const wui_tk_css_sheet *sheet);
-
-/* Updates palette, metrics, and font system used by retained widget painters on surface. */
-WUI_TK_EXPORT void wui_tk_surface_set_theme(
-    struct wui_tk_surface *surface,
-    const wui_tk_palette *palette,
-    const wui_tk_metrics *metrics,
-    wui_tk_font_system *fonts);
-
-/* Updates the CSS scale context on surface. */
-WUI_TK_EXPORT void wui_tk_surface_set_scale(
-    struct wui_tk_surface *surface,
-    wui_tk_css_scale_ctx scale);
-
-/* Updates the viewport size of surface in logical/device pixels and marks layout dirty. */
-WUI_TK_EXPORT void wui_tk_surface_resize(struct wui_tk_surface *surface, wui_tk_vec2i viewport);
-
-/* Returns the current viewport size of surface. */
-WUI_TK_EXPORT wui_tk_vec2i wui_tk_surface_viewport(const struct wui_tk_surface *surface);
-
-/* Dispatches an input or focus event to surface and returns true if consumed. */
-WUI_TK_EXPORT bool wui_tk_surface_dispatch(
-    struct wui_tk_surface *surface,
-    const wui_tk_ui_event *event);
-
-/* Advances active CSS transitions and animations to now_ms. Returns true when redraw is needed. */
-WUI_TK_EXPORT bool wui_tk_surface_tick(struct wui_tk_surface *surface, uint64_t now_ms);
-
-/* Resolves styles, measures, and lays out the widget tree of surface. */
-WUI_TK_EXPORT void wui_tk_surface_prepare(struct wui_tk_surface *surface);
-
-/* Prepares surface if needed and emits all visible widget commands into scene. */
-WUI_TK_EXPORT wui_tk_status wui_tk_surface_build_scene(
-    struct wui_tk_surface *surface,
-    wui_tk_scene *scene);
-
-/* Returns the logical cursor requested by the currently hovered or captured widget. */
-WUI_TK_EXPORT wui_tk_cursor wui_tk_surface_cursor(const struct wui_tk_surface *surface);
-
-/* Returns the currently focused widget on surface, or NULL. */
-WUI_TK_EXPORT struct wui_tk_widget *wui_tk_surface_focused(const struct wui_tk_surface *surface);
-
-/* Sets keyboard focus to widget on surface, or clears focus when widget is NULL. */
-WUI_TK_EXPORT void wui_tk_surface_focus(
-    struct wui_tk_surface *surface,
-    struct wui_tk_widget *widget);
-
-/* Returns the topmost visible widget at pos under surface, or NULL. */
-WUI_TK_EXPORT struct wui_tk_widget *wui_tk_surface_hit_test(
-    struct wui_tk_surface *surface,
-    wui_tk_vec2i pos);
-
-/* Returns the laid-out bounds of widget in surface coordinates. */
-WUI_TK_EXPORT wui_tk_rect2i wui_tk_widget_bounds(const struct wui_tk_widget *widget);
-
-/* Returns the resolved CSS style of widget. */
-WUI_TK_EXPORT const wui_tk_css_style *wui_tk_widget_style(const struct wui_tk_widget *widget);
-
-/* Returns the text content of a label, button, checkbox, or input widget, or empty slice. */
-WUI_TK_EXPORT wui_tk_str wui_tk_widget_text(const struct wui_tk_widget *widget);
-
-/* Sets CSS class, id, and tag names on widget (copied internally) and invalidates style. */
-WUI_TK_EXPORT wui_tk_status wui_tk_widget_set_identity(
-    struct wui_tk_widget *widget,
-    wui_tk_str class_name,
-    wui_tk_str id_name,
-    wui_tk_str tag_name);
-
-/* Marks a WUI_TK_NODE_SLICE widget as needing repaint on the next build_scene(). */
-WUI_TK_EXPORT void wui_tk_widget_invalidate(struct wui_tk_widget *widget);
-
-/* Returns the child count of widget. */
-WUI_TK_EXPORT size_t wui_tk_widget_child_count(const struct wui_tk_widget *widget);
-
-/* Returns the child at index, or NULL when out of range. */
-WUI_TK_EXPORT struct wui_tk_widget *wui_tk_widget_child_at(
-    const struct wui_tk_widget *widget,
-    size_t index);
+WUI_TK_EXPORT struct wui_tk_box *wui_tk_view_box(struct wui_tk_view *view, const char *key);
+WUI_TK_EXPORT struct wui_tk_label *wui_tk_view_label(struct wui_tk_view *view, const char *key);
+WUI_TK_EXPORT struct wui_tk_button *wui_tk_view_button(struct wui_tk_view *view, const char *key);
+WUI_TK_EXPORT struct wui_tk_input *wui_tk_view_input(struct wui_tk_view *view, const char *key);
+WUI_TK_EXPORT struct wui_tk_dropdown *wui_tk_view_dropdown(struct wui_tk_view *view, const char *key);
+WUI_TK_EXPORT struct wui_tk_scrollview *wui_tk_view_scrollview(struct wui_tk_view *view, const char *key);
+WUI_TK_EXPORT struct wui_tk_list *wui_tk_view_list(struct wui_tk_view *view, const char *key);
+WUI_TK_EXPORT struct wui_tk_menu *wui_tk_view_menu(struct wui_tk_view *view, const char *key);
+WUI_TK_EXPORT struct wui_tk_toggle *wui_tk_view_toggle(struct wui_tk_view *view, const char *key);
+WUI_TK_EXPORT struct wui_tk_slider *wui_tk_view_slider(struct wui_tk_view *view, const char *key);
+WUI_TK_EXPORT struct wui_tk_progress *wui_tk_view_progress(struct wui_tk_view *view, const char *key);
+WUI_TK_EXPORT struct wui_tk_spinner *wui_tk_view_spinner(struct wui_tk_view *view, const char *key);
+WUI_TK_EXPORT struct wui_tk_icon *wui_tk_view_icon(struct wui_tk_view *view, const char *key);
+WUI_TK_EXPORT struct wui_tk_tabbar *wui_tk_view_tabbar(struct wui_tk_view *view, const char *key);
+WUI_TK_EXPORT struct wui_tk_cmd_palette *wui_tk_view_cmd_palette(struct wui_tk_view *view, const char *key);
 
 #ifdef WUI_TK_ENABLE_JSON
-/* Serializes the surface widget tree and laid-out bounds as JSON into scratch_arena. */
 WUI_TK_EXPORT wui_tk_str wui_tk_view_inspect_json(
     const struct wui_tk_surface *surface,
     wui_tk_arena *scratch_arena);
 #endif
+
+#undef WUI_TK_VIEW_ZERO_
 
 #ifdef __cplusplus
 }

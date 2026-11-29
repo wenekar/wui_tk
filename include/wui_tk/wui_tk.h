@@ -13,6 +13,8 @@
 #include "wui_tk/damage.h"
 #include "wui_tk/png.h"
 #include "wui_tk/unicode.h"
+#include "wui_tk/platform.h"
+#include "wui_tk/input.h"
 #include "wui_tk/palette.h"
 #include "wui_tk/anim.h"
 #include "wui_tk/scene.h"
@@ -32,11 +34,13 @@
 #  endif
 #endif
 
+#include "wui_tk/accessibility.h"
 #include "wui_tk/ui.h"
 #include "wui_tk/imm.h"
 #include "wui_tk/css.h"
 #include "wui_tk/look.h"
 #include "wui_tk/view.h"
+#include "wui_tk/widgets.h"
 #include "wui_tk/chrome.h"
 #include "wui_tk/audit.h"
 #include "wui_tk/script.h"

@@ -66,7 +66,9 @@ typedef enum wui_tk_scene_op_kind {
     WUI_TK_OP_PATH = 13,
     WUI_TK_OP_WAVEFORM = 14,
     WUI_TK_OP_TEXT_RUN = 15,
-    WUI_TK_OP_IMAGE = 16
+    WUI_TK_OP_IMAGE = 16,
+    WUI_TK_OP_BLEND_RECT = 17,
+    WUI_TK_OP_GRID_TEXT = 18
 } wui_tk_scene_op_kind;
 
 /* Option flags stored in wui_tk_scene_op.flags. */
@@ -76,7 +78,10 @@ typedef enum wui_tk_op_flag {
     WUI_TK_OP_FLAG_PATH_FILLED = 1 << 1,
     WUI_TK_OP_FLAG_IMAGE_LINEAR = 1 << 2,
     WUI_TK_OP_FLAG_IMAGE_EXTERNAL = 1 << 3,
-    WUI_TK_OP_FLAG_TEXT_WRAP = 1 << 4
+    WUI_TK_OP_FLAG_TEXT_WRAP = 1 << 4,
+    WUI_TK_OP_FLAG_PIXEL_COORDS = 1 << 5,
+    WUI_TK_OP_FLAG_IMAGE_CPU_PIXELS = 1 << 6,
+    WUI_TK_OP_FLAG_RECT_F = 1 << 7
 } wui_tk_op_flag;
 
 /* 2D affine transform plus fade attenuation.
@@ -158,6 +163,67 @@ typedef struct wui_tk_instance {
 
 WUI_TK_STATIC_ASSERT(sizeof(wui_tk_instance) == 64, "wui_tk_instance must be exactly 64 bytes");
 
+/* Non-owning CPU pixel image reference (premultiplied 0xAARRGGBB words).
+ * Zero-initialized {0} represents an empty image reference. */
+typedef struct wui_tk_image_ref {
+    const uint32_t *pixels;
+    wui_tk_vec2i size;
+    uint64_t gen;
+} wui_tk_image_ref;
+
+/* Options for pixel-space CPU image draws.
+ * Zero-initialized {0} samples the whole image with nearest filter, full opacity, and no tint. */
+typedef struct wui_tk_cpu_image_options {
+    wui_tk_rect2i uv;
+    wui_tk_color tint;
+    uint8_t opacity;
+    uint16_t flags;
+} wui_tk_cpu_image_options;
+
+/* Style for floating-point pixel-space scene operations.
+ * Zero-initialized {0} uses transparent color, WUI_TK_BLEND_PREMUL, and identity xform. */
+typedef struct wui_tk_scene_style {
+    wui_tk_color color;
+    wui_tk_blend blend;
+    wui_tk_xform xform;
+} wui_tk_scene_style;
+
+/* Monospace cell-grid text run flags for WUI_TK_OP_GRID_TEXT. */
+typedef enum wui_tk_grid_text_flag {
+    WUI_TK_GRID_TEXT_PLAIN = 0,
+    WUI_TK_GRID_TEXT_BOLD = 1 << 0,
+    WUI_TK_GRID_TEXT_ITALIC = 1 << 1
+} wui_tk_grid_text_flag;
+
+/* Monospace cell-grid text metrics and style for WUI_TK_OP_GRID_TEXT.
+ * Zero-initialized {0} represents empty metrics. */
+typedef struct wui_tk_grid_text_style {
+    int32_t advance;
+    int32_t cell_h;
+    uint16_t flags;
+    uint16_t reserved;
+} wui_tk_grid_text_style;
+
+/* Tracked UI node or part scope for incremental scene damage diffing.
+ * Zero-initialized {0} represents an empty scope. */
+typedef struct wui_tk_scene_scope {
+    uint64_t key;
+    uint64_t hash;
+    const void *owner;
+    wui_tk_rect2i ink;
+    int32_t depth;
+    int32_t first_op;
+    int32_t end_op;
+    int32_t children;
+} wui_tk_scene_scope;
+
+/* Scope stack frame entry saved across nested begin_node / begin_part / end_scope calls. */
+typedef struct wui_tk_scene_frame {
+    int32_t scope;
+    uint32_t clip_base;
+    wui_tk_vec2i origin;
+} wui_tk_scene_frame;
+
 /* Unified logical scene command for CPU/damage painters and GPU scene builders.
  * Zero-initialized {0} represents WUI_TK_OP_NONE. */
 typedef struct wui_tk_scene_op {
@@ -191,10 +257,14 @@ typedef struct wui_tk_scene_op {
     uint32_t anim_start_ms;
     uint16_t anim_duration_ms;
     uint8_t font_role;
-    uint8_t reserved;
+    uint8_t opacity;
 
     float delta_x;
     float delta_y;
+
+    wui_tk_rect2i bounds_px;
+    wui_tk_rect2i uv_px;
+    wui_tk_grid_text_style grid_text;
 } wui_tk_scene_op;
 
 /* Per-glyph visual/ink box recorded onto a slice for sub-pixel centering audits. */
@@ -319,6 +389,24 @@ typedef struct wui_tk_scene {
     wui_tk_damage damage;
     uint8_t overflow;
     uint8_t reserved[3];
+
+    wui_tk_scene_scope *scopes;
+    uint32_t scope_count;
+    uint32_t scope_cap;
+
+    wui_tk_scene_frame *scope_stack;
+    uint32_t scope_depth;
+    uint32_t scope_stack_cap;
+
+    wui_tk_vec2i scope_origin;
+
+    wui_tk_image_ref *cpu_images;
+    uint32_t cpu_image_count;
+    uint32_t cpu_image_cap;
+
+    wui_tk_rect2i *pixel_clips;
+    uint32_t pixel_clip_depth;
+    uint32_t pixel_clip_cap;
 } wui_tk_scene;
 
 /* Packs primitive kind (low 4 bits) and corner mask (high 4 bits) into one byte. */
@@ -617,11 +705,224 @@ WUI_TK_EXPORT wui_tk_status wui_tk_slice_add_glyph_audit(
     wui_tk_slice *slice,
     wui_tk_slice_glyph_audit entry);
 
-/* Returns the borrowed text slice for a WUI_TK_OP_TEXT_RUN op inside scene, or empty if invalid. */
+/* Returns the borrowed text slice for a WUI_TK_OP_TEXT_RUN or WUI_TK_OP_GRID_TEXT op inside scene, or empty if invalid. */
 WUI_TK_EXPORT wui_tk_str wui_tk_scene_op_text(const wui_tk_scene *scene, const wui_tk_scene_op *op);
 
-/* Returns the borrowed text slice for a WUI_TK_OP_TEXT_RUN op inside slice, or empty if invalid. */
+/* Returns the borrowed text slice for a WUI_TK_OP_TEXT_RUN or WUI_TK_OP_GRID_TEXT op inside slice, or empty if invalid. */
 WUI_TK_EXPORT wui_tk_str wui_tk_slice_op_text(const wui_tk_slice *slice, const wui_tk_scene_op *op);
+
+/* Deep-copies src into dst, reusing dst's allocated heap buffers where possible. */
+WUI_TK_EXPORT wui_tk_status wui_tk_scene_copy(wui_tk_scene *dst, const wui_tk_scene *src);
+
+/* Returns the union of all recorded scope ink rectangles in scene, or empty when invalid/empty. */
+WUI_TK_EXPORT wui_tk_rect2i wui_tk_scene_bounds_px(const wui_tk_scene *scene);
+
+/* Returns true when any visible op in scene intersects rect under its active clip stack. */
+WUI_TK_EXPORT bool wui_tk_scene_intersects_rect(const wui_tk_scene *scene, wui_tk_rect2i rect);
+
+/* Returns true when op produces visible pixels. */
+WUI_TK_EXPORT bool wui_tk_scene_op_draws(const wui_tk_scene_op *op);
+
+/* Begins a keyed UI node scope with local pixel origin for subsequent pixel-space ops. */
+WUI_TK_EXPORT wui_tk_status wui_tk_scene_begin_node(
+    wui_tk_scene *scene,
+    const void *owner,
+    wui_tk_vec2i origin);
+
+/* Begins a keyed child part scope nested within the current scope. */
+WUI_TK_EXPORT wui_tk_status wui_tk_scene_begin_part(wui_tk_scene *scene, uint64_t id);
+
+/* Ends the current node or part scope and validates clip stack balance. */
+WUI_TK_EXPORT wui_tk_status wui_tk_scene_end_scope(wui_tk_scene *scene);
+
+/* Pushes an integer pixel-space clip rectangle onto scene (intersected with active pixel clip). */
+WUI_TK_EXPORT wui_tk_status wui_tk_scene_push_clip_px(wui_tk_scene *scene, wui_tk_rect2i rect);
+
+/* Pops the top pixel-space clip rectangle from scene. */
+WUI_TK_EXPORT wui_tk_status wui_tk_scene_pop_clip_px(wui_tk_scene *scene);
+
+/* Appends an integer pixel-space solid rectangle to scene. */
+WUI_TK_EXPORT wui_tk_status wui_tk_scene_add_rect_px(
+    wui_tk_scene *scene, wui_tk_rect2i rect, wui_tk_color color);
+
+/* Outlines box with non-overlapping integer pixel rectangles of width pixels. */
+WUI_TK_EXPORT wui_tk_status wui_tk_scene_add_rect_stroke_px(
+    wui_tk_scene *scene, wui_tk_rect2i box, int32_t width, wui_tk_color color);
+
+/* Emits one integer pixel rectangle per side with width > 0 without corner overlap. */
+WUI_TK_EXPORT wui_tk_status wui_tk_scene_add_rect_border_px(
+    wui_tk_scene *scene, wui_tk_rect2i box, wui_tk_insets2i widths, wui_tk_color color);
+
+/* Emits a staircase wavy underline across run using pixel-space rectangles. */
+WUI_TK_EXPORT wui_tk_status wui_tk_scene_add_wavy_underline_px(
+    wui_tk_scene *scene, wui_tk_rect2i run, int32_t amplitude, int32_t period,
+    int32_t thickness, wui_tk_color color);
+
+/* Appends a pixel-space alpha-overlaid rectangle using separate color and alpha override. */
+WUI_TK_EXPORT wui_tk_status wui_tk_scene_add_blend_rect_px(
+    wui_tk_scene *scene, wui_tk_rect2i rect, wui_tk_color color, uint8_t alpha);
+
+/* Appends a pixel-space uniform-rounded rectangle (delegates to rect_px when radius <= 0). */
+WUI_TK_EXPORT wui_tk_status wui_tk_scene_add_rounded_rect_px(
+    wui_tk_scene *scene, wui_tk_rect2i rect, int32_t radius, wui_tk_color color);
+
+/* Appends a pixel-space filled circle centered at center with radius and alpha override. */
+WUI_TK_EXPORT wui_tk_status wui_tk_scene_add_circle_px(
+    wui_tk_scene *scene, wui_tk_vec2i center, int32_t radius, wui_tk_color color, uint8_t alpha);
+
+/* Appends a pixel-space Gaussian drop shadow around box (delegates to rounded_rect_px when blur <= 0). */
+WUI_TK_EXPORT wui_tk_status wui_tk_scene_add_shadow_px(
+    wui_tk_scene *scene, wui_tk_rect2i box, int32_t radius, int32_t blur, wui_tk_color color);
+
+/* Appends a transformed floating-point pixel-space rectangle using style. */
+WUI_TK_EXPORT wui_tk_status wui_tk_scene_add_rect_f_px(
+    wui_tk_scene *scene, wui_tk_rect2f rect, const wui_tk_scene_style *style);
+
+/* Appends a transformed floating-point pixel-space polyline or polygon path using style. */
+WUI_TK_EXPORT wui_tk_status wui_tk_scene_add_path_px(
+    wui_tk_scene *scene, const wui_tk_vec2f *points, uint32_t count,
+    bool closed, bool filled, float width, const wui_tk_scene_style *style);
+
+/* Appends a transformed pixel-space linear gradient inside rect using style. */
+WUI_TK_EXPORT wui_tk_status wui_tk_scene_add_linear_gradient_px(
+    wui_tk_scene *scene, wui_tk_rect2f rect, wui_tk_vec2f from, wui_tk_vec2f to,
+    wui_tk_color color0, wui_tk_color color1, const wui_tk_scene_style *style);
+
+/* Appends a transformed pixel-space radial gradient inside rect using style. */
+WUI_TK_EXPORT wui_tk_status wui_tk_scene_add_radial_gradient_px(
+    wui_tk_scene *scene, wui_tk_rect2f rect, wui_tk_vec2f center, float radius,
+    wui_tk_color color0, wui_tk_color color1, const wui_tk_scene_style *style);
+
+/* Appends a monospace cell-grid text run in pixel space copying utf8 bytes into scene. */
+WUI_TK_EXPORT wui_tk_status wui_tk_scene_add_grid_text_px(
+    wui_tk_scene *scene, wui_tk_rect2i bounds, wui_tk_grid_text_style style,
+    wui_tk_color color, wui_tk_str utf8);
+
+/* Appends a 1:1 CPU pixel image draw at pixel position pos. */
+WUI_TK_EXPORT wui_tk_status wui_tk_scene_add_cpu_image_px(
+    wui_tk_scene *scene, wui_tk_vec2i pos, const wui_tk_image_ref *image);
+
+/* Appends a scaled/cropped CPU pixel image draw into pixel rectangle dst (opt may be NULL). */
+WUI_TK_EXPORT wui_tk_status wui_tk_scene_add_cpu_image_rect_px(
+    wui_tk_scene *scene, wui_tk_rect2i dst, const wui_tk_image_ref *image,
+    const wui_tk_cpu_image_options *opt);
+
+/* Returns the CPU pixel image descriptor for an image op with WUI_TK_OP_FLAG_IMAGE_CPU_PIXELS, or NULL. */
+WUI_TK_EXPORT const wui_tk_image_ref *wui_tk_scene_op_cpu_image(
+    const wui_tk_scene *scene, const wui_tk_scene_op *op);
+
+/* Computes the logical cell bounding box of a WUI_TK_OP_GRID_TEXT op. */
+WUI_TK_EXPORT wui_tk_rect2i wui_tk_scene_grid_text_box(
+    const wui_tk_scene *scene, const wui_tk_scene_op *op);
+
+/* Computes the padded ink bounding box (accounting for overhang) of a WUI_TK_OP_GRID_TEXT op. */
+WUI_TK_EXPORT wui_tk_rect2i wui_tk_scene_grid_text_ink(
+    const wui_tk_scene *scene, const wui_tk_scene_op *op);
+
+/* Cached scope snapshot entry used by wui_tk_damage_tracker. */
+typedef struct wui_tk_damage_record {
+    uint64_t key;
+    uint64_t hash;
+    wui_tk_rect2i ink;
+    bool used;
+} wui_tk_damage_record;
+
+/* Incremental scope-based damage diff tracker across frames.
+ * Zero-initialized {0} is valid and triggers full damage on the first frame. */
+typedef struct wui_tk_damage_tracker {
+    wui_tk_damage_record *records;
+    int32_t *slots;
+    int32_t count;
+    int32_t cap;
+    int32_t slot_cap;
+    bool valid;
+} wui_tk_damage_tracker;
+
+/* Computes incremental damage rectangles between the previous tracked frame and scene into out. */
+WUI_TK_EXPORT void wui_tk_damage_track(
+    wui_tk_damage_tracker *tracker,
+    const wui_tk_scene *scene,
+    struct wui_tk_damage *out);
+
+/* Clears tracked scope history while retaining allocated capacity. */
+WUI_TK_EXPORT void wui_tk_damage_tracker_reset(wui_tk_damage_tracker *tracker);
+
+/* Frees heap storage owned by tracker and zeroes all fields. */
+WUI_TK_EXPORT void wui_tk_damage_tracker_destroy(wui_tk_damage_tracker *tracker);
+
+#define WUI_TK_SHADOW_MAX_BLUR 64
+#define WUI_TK_SHADOW_MAX_RADIUS 48
+#define WUI_TK_SHADOW_MAX_EXTENT ((WUI_TK_SHADOW_MAX_BLUR * 3 + 1) / 2)
+
+/* Returns the padded halo extent (in pixels) for Gaussian shadow blur radius. */
+static inline int32_t wui_tk_shadow_extent(int32_t blur) {
+    if (blur <= 0) {
+        return 0;
+    }
+    blur = wui_tk_min_i32(blur, WUI_TK_SHADOW_MAX_BLUR);
+    return (blur * 3 + 1) / 2;
+}
+
+/* Cached analytical Gaussian drop-shadow tile and 1D edge profile. */
+typedef struct wui_tk_shadow_mask {
+    int32_t radius;
+    int32_t blur;
+    int32_t extent;
+    int32_t corner;
+    const uint8_t *tile;
+    const uint8_t *edge;
+} wui_tk_shadow_mask;
+
+/* Builds or returns a cached shadow mask for (radius, blur) on the calling thread.
+ * Returns NULL when blur <= 0. */
+WUI_TK_EXPORT const wui_tk_shadow_mask *wui_tk_shadow_mask_shape(int32_t radius, int32_t blur);
+
+/* Frees cached shadow masks owned by the calling thread. */
+WUI_TK_EXPORT void wui_tk_shadow_cache_destroy(void);
+
+static inline uint8_t wui_tk_shadow_edge_at(const wui_tk_shadow_mask *m, int32_t p) {
+    int32_t i = p + m->extent;
+    if (i < 0) {
+        return 0u;
+    }
+    if (i > 2 * m->extent) {
+        return 255u;
+    }
+    return m->edge[i];
+}
+
+static inline uint8_t wui_tk_shadow_slab(const wui_tk_shadow_mask *m, int32_t p, int32_t len) {
+    uint32_t near_cov = wui_tk_shadow_edge_at(m, p);
+    uint32_t far_cov = wui_tk_shadow_edge_at(m, len - 1 - p);
+    return (near_cov + far_cov > 255u) ? (uint8_t)(near_cov + far_cov - 255u) : 0u;
+}
+
+/* Evaluates cached analytical Gaussian shadow coverage [0, 255] at pixel p for box. */
+static inline uint8_t wui_tk_shadow_coverage(const wui_tk_shadow_mask *m,
+                                             wui_tk_rect2i box,
+                                             wui_tk_vec2i p) {
+    int32_t px = p.x - box.x;
+    int32_t py = p.y - box.y;
+    int32_t span = 2 * (m->radius + m->extent);
+    if (m->tile && box.width >= span && box.height >= span) {
+        int32_t cx = px + m->extent;
+        int32_t cy = py + m->extent;
+        int32_t mx = box.width - 1 - px + m->extent;
+        int32_t my = box.height - 1 - py + m->extent;
+        if (mx < cx) {
+            cx = mx;
+        }
+        if (my < cy) {
+            cy = my;
+        }
+        if (cx < m->corner && cy < m->corner) {
+            return (cx < 0 || cy < 0) ? 0u : m->tile[(size_t)cy * (size_t)m->corner + (size_t)cx];
+        }
+    }
+    uint32_t sx = wui_tk_shadow_slab(m, px, box.width);
+    uint32_t sy = wui_tk_shadow_slab(m, py, box.height);
+    return (uint8_t)((sx * sy + 127u) / 255u);
+}
 
 /* Computes the padded halo extent (in pixels) for Gaussian shadow blur radius. */
 WUI_TK_EXPORT int32_t wui_tk_shadow_blur_extent(int32_t blur);

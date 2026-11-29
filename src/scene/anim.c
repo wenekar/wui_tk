@@ -68,6 +68,23 @@ float wui_tk_easing_eval(wui_tk_easing easing, float t) {
             float norm = 1.0f - expf(-5.0f) * (cosf(7.0f) + (5.0f / 7.0f) * sinf(7.0f));
             return raw / norm;
         }
+        case WUI_TK_EASING_IN_QUAD:
+            return u * u;
+        case WUI_TK_EASING_OUT_QUAD:
+            return u * (2.0f - u);
+        case WUI_TK_EASING_IN_OUT_CUBIC: {
+            if (u < 0.5f) {
+                return 4.0f * u * u * u;
+            }
+            float k = 2.0f * u - 2.0f;
+            return (u - 1.0f) * k * k + 1.0f;
+        }
+        case WUI_TK_EASING_OUT_EXPO:
+            return u >= 1.0f ? 1.0f : 1.0f - exp2f(-10.0f * u);
+        case WUI_TK_EASING_OUT_BACK: {
+            float f = u - 1.0f;
+            return 1.0f + 2.70158f * f * f * f + 1.70158f * f * f;
+        }
     }
     return u;
 }
@@ -854,4 +871,118 @@ bool wui_tk_meter_ballistics_is_animating(
     return fabsf(meter->display_linear - target) > WUI_TK_METER_SILENCE_FLOOR ||
            meter->peak_hold_linear > target + WUI_TK_METER_SILENCE_FLOOR ||
            meter->peak_hold_remaining_s > 0.0f;
+}
+
+float wui_tk_tween_eval(wui_tk_tween t, uint64_t now_ms, bool *out_finished) {
+    if (t.duration_ms == 0u ||
+        (now_ms >= t.start_ms && (now_ms - t.start_ms) >= (uint64_t)t.duration_ms)) {
+        if (out_finished) {
+            *out_finished = true;
+        }
+        return t.to;
+    }
+    if (now_ms <= t.start_ms) {
+        if (out_finished) {
+            *out_finished = false;
+        }
+        return t.from;
+    }
+    if (out_finished) {
+        *out_finished = false;
+    }
+    float p = (float)(now_ms - t.start_ms) / (float)t.duration_ms;
+    return t.from + (t.to - t.from) * wui_tk_easing_eval(t.easing, p);
+}
+
+void wui_tk_hover_anim_set_target(wui_tk_hover_anim *a, float target, uint64_t now_ms) {
+    if (!a || !isfinite(target) || a->to == target) {
+        return;
+    }
+    a->from = a->value;
+    a->to = target;
+    a->start_ms = now_ms;
+}
+
+bool wui_tk_hover_anim_tick(wui_tk_hover_anim *a,
+                            uint64_t now_ms,
+                            uint32_t duration_ms,
+                            wui_tk_easing easing) {
+    if (!a || a->value == a->to) {
+        return false;
+    }
+    if (!a->start_ms || !duration_ms) {
+        a->value = a->to;
+        return false;
+    }
+    bool finished = false;
+    wui_tk_tween t = {
+        .from = a->from,
+        .to = a->to,
+        .start_ms = a->start_ms,
+        .duration_ms = duration_ms,
+        .easing = easing
+    };
+    a->value = wui_tk_tween_eval(t, now_ms, &finished);
+    return !finished;
+}
+
+float wui_tk_hover_anim_value(const wui_tk_hover_anim *a) {
+    return a ? a->value : 0.0f;
+}
+
+void wui_tk_ripple_start(wui_tk_ripple *r,
+                         wui_tk_rect2i bounds,
+                         wui_tk_vec2i click_pos,
+                         wui_tk_color color,
+                         uint64_t now_ms,
+                         uint32_t duration_ms) {
+    if (!r) {
+        return;
+    }
+    r->origin = click_pos;
+    r->start_ms = now_ms;
+    r->duration_ms = duration_ms > 0u ? duration_ms : 300u;
+    r->color = color;
+    r->active = true;
+
+    wui_tk_vec2i end = wui_tk_rect2i_end(bounds);
+    int64_t dx1 = (int64_t)click_pos.x - bounds.x;
+    int64_t dx2 = (int64_t)end.x - click_pos.x;
+    int64_t dy1 = (int64_t)click_pos.y - bounds.y;
+    int64_t dy2 = (int64_t)end.y - click_pos.y;
+    double dx = (double)(dx1 > dx2 ? dx1 : dx2);
+    double dy = (double)(dy1 > dy2 ? dy1 : dy2);
+    double d2 = dx * dx + dy * dy;
+    r->max_radius = d2 > 0.0 ? (int32_t)ceil(sqrt(d2)) + 4 : 4;
+}
+
+bool wui_tk_ripple_eval(const wui_tk_ripple *r,
+                        uint64_t now_ms,
+                        int32_t *out_radius,
+                        uint8_t *out_alpha) {
+    if (!r || !r->active) {
+        return false;
+    }
+    if (now_ms < r->start_ms) {
+        if (out_radius) {
+            *out_radius = 0;
+        }
+        if (out_alpha) {
+            *out_alpha = r->color.a;
+        }
+        return true;
+    }
+    if ((now_ms - r->start_ms) >= (uint64_t)r->duration_ms) {
+        return false;
+    }
+    float p = (float)(now_ms - r->start_ms) / (float)r->duration_ms;
+    float rad_p = wui_tk_easing_eval(WUI_TK_EASING_EASE_OUT_CUBIC, p);
+    float alpha_p = 1.0f - wui_tk_easing_eval(WUI_TK_EASING_OUT_QUAD, p);
+    if (out_radius) {
+        *out_radius = (int32_t)((float)r->max_radius * rad_p);
+    }
+    if (out_alpha) {
+        *out_alpha = (uint8_t)((float)r->color.a * alpha_p + 0.5f);
+    }
+    return true;
 }

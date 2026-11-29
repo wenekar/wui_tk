@@ -1,0 +1,465 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <yasl/yasl.h>
+#include "host/yasl/internal.h"
+#include "wui_tk/platform.h"
+#include "wui_tk/types.h"
+
+/* The live hosts of the process. The debugger reads this array, so it must
+ * stay a global array with external linkage. A host enters on init and leaves
+ * on destroy. */
+wui_tk_yasl_host *wui_tk_yasl_host_registry[WUI_TK_YASL_HOST_REGISTRY_MAX];
+int wui_tk_yasl_host_registry_num;
+
+void wui_tk_yasl_host_registry_add(wui_tk_yasl_host *host)
+{
+    for (int i = 0; i < wui_tk_yasl_host_registry_num; i++) {
+        if (wui_tk_yasl_host_registry[i] == host) {
+            return;
+        }
+    }
+    if (wui_tk_yasl_host_registry_num == WUI_TK_YASL_HOST_REGISTRY_MAX) {
+        return;
+    }
+    wui_tk_yasl_host_registry[wui_tk_yasl_host_registry_num++] = host;
+}
+
+void wui_tk_yasl_host_registry_remove(wui_tk_yasl_host *host)
+{
+    for (int i = 0; i < wui_tk_yasl_host_registry_num; i++) {
+        if (wui_tk_yasl_host_registry[i] != host) {
+            continue;
+        }
+        memmove(&wui_tk_yasl_host_registry[i], &wui_tk_yasl_host_registry[i + 1],
+                (size_t)(wui_tk_yasl_host_registry_num - i - 1) *
+                    sizeof(*wui_tk_yasl_host_registry));
+        wui_tk_yasl_host_registry[--wui_tk_yasl_host_registry_num] = NULL;
+        return;
+    }
+}
+
+int wui_tk_yasl_host_registry_count(void)
+{
+    return wui_tk_yasl_host_registry_num;
+}
+
+wui_tk_yasl_host *wui_tk_yasl_host_registry_at(int index)
+{
+    if (index < 0 || index >= wui_tk_yasl_host_registry_num) {
+        return NULL;
+    }
+    return wui_tk_yasl_host_registry[index];
+}
+
+wui_tk_yasl_host *wui_tk_yasl_host_registry_first(void)
+{
+    return wui_tk_yasl_host_registry_num > 0 ? wui_tk_yasl_host_registry[0] : NULL;
+}
+
+void wui_tk_yasl_host_init(
+    wui_tk_yasl_host *host,
+    struct yasl_loop *loop,
+    const wui_tk_yasl_config *config,
+    const wui_tk_yasl_host_hooks *hooks)
+{
+    *host = (wui_tk_yasl_host){
+        .loop = loop,
+        .config = config,
+        .hooks = hooks ? *hooks : (wui_tk_yasl_host_hooks){0},
+    };
+    wui_tk_yasl_host_registry_add(host);
+}
+
+void wui_tk_yasl_host_destroy(wui_tk_yasl_host *host)
+{
+    host->destroying = true;
+    while (host->count > 0) {
+        wui_tk_yasl_window_close(host->windows[host->count - 1]);
+    }
+    wui_tk_yasl_host_reap(host);
+    yasl_loop_del_timer(host->loop, host->service);
+    yasl_loop_del_timer(host->loop, host->wake);
+    int status = yasl_shutdown();
+    if (status < 0) {
+        fprintf(stderr, "window host: yasl_shutdown: %s\n", strerror(-status));
+    }
+    wui_tk_yasl_host_registry_remove(host);
+    free(host->windows);
+    wui_tk_keymap_free(&host->keymap);
+    *host = (wui_tk_yasl_host){0};
+}
+
+bool wui_tk_yasl_host_add(wui_tk_yasl_host *host, wui_tk_yasl_window *w)
+{
+    if (!host) {
+        return true;
+    }
+    if (host->count == host->cap) {
+        int cap = host->cap ? host->cap * 2 : 4;
+        wui_tk_yasl_window **ws = realloc(host->windows, (size_t)cap * sizeof(*ws));
+        if (!ws) {
+            return false;
+        }
+        host->windows = ws;
+        host->cap = cap;
+    }
+    host->windows[host->count++] = w;
+    if (!host->primary) {
+        host->primary = w;
+    }
+    return true;
+}
+
+void wui_tk_yasl_host_remove(wui_tk_yasl_host *host, wui_tk_yasl_window *w)
+{
+    if (!host) {
+        return;
+    }
+    for (int i = 0; i < host->count; i++) {
+        if (host->windows[i] == w) {
+            memmove(&host->windows[i], &host->windows[i + 1],
+                    (size_t)(host->count - i - 1) * sizeof(*host->windows));
+            host->windows[--host->count] = NULL;
+            break;
+        }
+    }
+    if (host->primary == w) {
+        host->primary = host->count ? host->windows[0] : NULL;
+    }
+}
+
+bool wui_tk_yasl_host_request_close(wui_tk_yasl_window *w)
+{
+    wui_tk_yasl_host *host = w->host;
+    return !host || !host->hooks.close || host->hooks.close(host->hooks.ud, w);
+}
+
+bool wui_tk_yasl_host_request_quit(wui_tk_yasl_host *host)
+{
+    return !host->hooks.quit_request || host->hooks.quit_request(host->hooks.ud);
+}
+
+void wui_tk_yasl_host_reap(wui_tk_yasl_host *host)
+{
+    while (host->closing) {
+        wui_tk_yasl_window *w = host->closing;
+        host->closing = w->next_closing;
+        wui_tk_yasl_window_destroy(w);
+    }
+}
+
+static void draw_windows(wui_tk_yasl_host *host)
+{
+    for (int i = 0; i < host->count; i++) {
+        wui_tk_yasl_window *w = host->windows[i];
+        if (!w->surface || w->closed || w->suspended) {
+            continue;
+        }
+        /* The main surface first, then the popups that are due. Take the intent
+         * of each surface before it draws, so a redraw asked for during the
+         * draw stays for the next pass, and no surface draws twice in one. */
+        struct yasl_surface *due[WUI_TK_YASL_NATIVE_MAX];
+        int count = 0;
+        for (int pass = 0; pass < 2; pass++) {
+            for (int j = 0; j < w->native_count && count < WUI_TK_YASL_NATIVE_MAX; j++) {
+                struct wui_tk_yasl_native *n = &w->natives[j];
+                if (!n->surface || !n->needs_draw ||
+                    (n->surface == w->surface) != (pass == 0)) {
+                    continue;
+                }
+                n->needs_draw = false;
+                due[count++] = n->surface;
+            }
+        }
+        for (int d = 0; d < count && !w->closed; d++) {
+            wui_tk_yasl_window_native_draw(w, due[d]);
+        }
+        if (i >= host->count) {
+            break;
+        }
+        if (host->windows[i] != w) {
+            i = -1;
+        }
+    }
+}
+
+void wui_tk_yasl_host_run_service(
+    wui_tk_yasl_host *host,
+    uint64_t now_ms,
+    bool modal)
+{
+    if (host && host->hooks.service) {
+        host->hooks.service(host->hooks.ud, now_ms, modal);
+    }
+}
+
+static uint64_t host_service(void *ud, uint64_t id, uint64_t interval_ns)
+{
+    (void)id;
+    (void)interval_ns;
+    wui_tk_yasl_host *host = ud;
+    host->service = 0;
+    wui_tk_yasl_host_reap(host);
+    /* The owner changes its model outside every frame. The first step
+     * follows the reap. */
+    wui_tk_yasl_host_run_service(host, yasl_time_ns() / 1000000, false);
+    for (int i = host->count - 1; i >= 0; i--) {
+        wui_tk_yasl_window *w = host->windows[i];
+        if (w->surface && !w->closed) {
+            wui_tk_yasl_window_drain_input(w);
+        }
+    }
+    /* The second step follows the input. It and the frames of this pass use
+     * one time, so no frame sees a deadline that the step did not apply. */
+    host->frame_ms = yasl_time_ns() / 1000000;
+    wui_tk_yasl_host_run_service(host, host->frame_ms, false);
+    draw_windows(host);
+    host->frame_ms = 0;
+    return 0;
+}
+
+void wui_tk_yasl_host_schedule(wui_tk_yasl_host *host)
+{
+    if (!host || !host->loop || host->destroying || host->service) {
+        return;
+    }
+    host->service = yasl_loop_add_timer(host->loop, 0, host_service, host);
+}
+
+static void arm_wake(wui_tk_yasl_host *host);
+
+static uint64_t host_wake(void *ud, uint64_t id, uint64_t interval_ns)
+{
+    (void)id;
+    (void)interval_ns;
+    wui_tk_yasl_host *host = ud;
+    host->wake = 0;
+    host->wake_at_ms = 0;
+    uint64_t now_ms = yasl_time_ns() / 1000000;
+    for (int i = 0; i < host->count; i++) {
+        wui_tk_yasl_window *w = host->windows[i];
+        if (w->wake_ms && w->wake_ms <= now_ms) {
+            w->wake_ms = 0;
+            if (!host->hooks.wake || !host->hooks.wake(host->hooks.ud, w, now_ms)) {
+                wui_tk_yasl_window_redraw(w);
+            }
+        }
+    }
+    arm_wake(host);
+    return 0;
+}
+
+static void arm_wake(wui_tk_yasl_host *host)
+{
+    if (!host || !host->loop) {
+        return;
+    }
+    uint64_t next = 0;
+    for (int i = 0; i < host->count; i++) {
+        uint64_t at = host->windows[i]->wake_ms;
+        if (at && (!next || at < next)) {
+            next = at;
+        }
+    }
+    if (host->wake && next == host->wake_at_ms) {
+        return;
+    }
+    yasl_loop_del_timer(host->loop, host->wake);
+    host->wake = 0;
+    host->wake_at_ms = 0;
+    if (!next || host->destroying) {
+        return;
+    }
+    uint64_t now_ms = yasl_time_ns() / 1000000;
+    host->wake = yasl_loop_add_timer(
+        host->loop,
+        next > now_ms ? WUI_TK_MS_TO_NS(next - now_ms) : 0,
+        host_wake,
+        host);
+    if (host->wake) {
+        host->wake_at_ms = next;
+    }
+}
+
+void wui_tk_yasl_window_wake_at(wui_tk_yasl_window *w, uint64_t at_ms)
+{
+    w->wake_ms = at_ms;
+    arm_wake(w->host);
+}
+
+bool wui_tk_yasl_host_command(wui_tk_yasl_window *w, wui_tk_command_id action)
+{
+    wui_tk_yasl_host *host = w->host;
+    return host && host->hooks.command && host->hooks.command(host->hooks.ud, w, action);
+}
+
+void wui_tk_yasl_host_hold(wui_tk_yasl_host *host)
+{
+    host->holds++;
+}
+
+void wui_tk_yasl_host_release(wui_tk_yasl_host *host)
+{
+    if (host->holds == 0) {
+        return;
+    }
+    host->holds--;
+    wui_tk_yasl_host_report_empty(host, NULL);
+}
+
+bool wui_tk_yasl_host_destroying(const wui_tk_yasl_host *host)
+{
+    return host->destroying;
+}
+
+static wui_tk_yasl_window *window_of_surface(
+    wui_tk_yasl_host *host,
+    const struct yasl_surface *s,
+    bool *is_main)
+{
+    for (int i = 0; s && i < host->count; i++) {
+        wui_tk_yasl_window *w = host->windows[i];
+        for (int j = 0; j < w->native_count; j++) {
+            if (w->natives[j].surface == s) {
+                *is_main = (s == w->surface);
+                return w;
+            }
+        }
+    }
+    return NULL;
+}
+
+static void window_geometry_event(
+    wui_tk_yasl_window *w,
+    const struct yasl_event *ev)
+{
+    wui_tk_latency_probe_fullscreen((ev->window.state & YASL_STATE_FULLSCREEN) != 0);
+    bool focused = (ev->window.state & YASL_STATE_ACTIVATED) != 0;
+    if (focused != w->focused) {
+        wui_tk_latency_probe_set_focus(focused);
+        w->focused = focused;
+        if (!focused) {
+            wui_tk_input_keyboard_reset(&w->keyboard);
+        } else {
+            w->double_click_ms = (uint32_t)yasl_get_double_click_ms();
+        }
+        wui_tk_input_queue_add(&w->input, &(wui_tk_input_event){
+            .kind = WUI_TK_INPUT_KIND_FOCUS,
+            .focus = { .focused = focused },
+        });
+    }
+    bool suspended = (ev->window.state & YASL_STATE_SUSPENDED) != 0;
+    if (suspended != w->suspended) {
+        w->suspended = suspended;
+        if (!w->suspended) {
+            wui_tk_yasl_window_redraw(w);
+        }
+        if (wui_tk_yasl_window_mounted(w)) {
+            wui_tk_yasl_ui_state_changed(w);
+        }
+    }
+    wui_tk_yasl_apply_geometry(w, &ev->window);
+}
+
+static void dispatch_event(wui_tk_yasl_host *host, const struct yasl_event *ev)
+{
+    switch (ev->type) {
+    case YASL_EVENT_QUIT:
+        if (wui_tk_yasl_host_request_quit(host) && host->hooks.quit) {
+            host->hooks.quit(host->hooks.ud);
+        }
+        return;
+    case YASL_EVENT_REOPEN:
+        if (host->hooks.reopen) {
+            host->hooks.reopen(host->hooks.ud);
+        }
+        return;
+    case YASL_EVENT_DISPLAY_LOST:
+        if (ev->action == YASL_LOST_FINAL &&
+            wui_tk_yasl_host_request_quit(host) && host->hooks.quit) {
+            host->hooks.quit(host->hooks.ud);
+        }
+        return;
+    case YASL_EVENT_DISPLAY_RESTORED:
+        /* The platform lost every surface, so each one draws again at once. */
+        for (int i = 0; i < host->count; i++) {
+            wui_tk_yasl_window *w = host->windows[i];
+            wui_tk_yasl_window_repaint_all(w);
+            for (int j = 0; j < w->native_count; j++) {
+                wui_tk_yasl_window_native_request_draw(w, w->natives[j].surface);
+            }
+        }
+        return;
+    default:
+        break;
+    }
+
+    bool is_main = false;
+    wui_tk_yasl_window *w = window_of_surface(host, ev->surface, &is_main);
+    if (!w) {
+        return;
+    }
+    switch (ev->type) {
+    case YASL_EVENT_CLOSE:
+        if (!is_main) {
+            wui_tk_yasl_menu_close(w);
+        } else if (wui_tk_yasl_host_request_close(w)) {
+            wui_tk_yasl_window_close(w);
+        }
+        break;
+    case YASL_EVENT_WINDOW:
+        if (is_main) {
+            window_geometry_event(w, ev);
+        }
+        break;
+    case YASL_EVENT_REFRESH:
+        /* A refresh is the paced answer to a redraw request. It names one
+         * surface, so only that surface draws. An unpaced window draws from
+         * its own intent instead. */
+        wui_tk_yasl_window_native_request_draw(w, ev->surface);
+        break;
+    default:
+        wui_tk_yasl_window_native_input(w, ev);
+        break;
+    }
+}
+
+void wui_tk_yasl_host_dispatch_event(
+    wui_tk_yasl_host *host,
+    const struct yasl_event *ev)
+{
+    dispatch_event(host, ev);
+    wui_tk_yasl_host_schedule(host);
+}
+
+void wui_tk_yasl_host_report_empty(
+    wui_tk_yasl_host *host,
+    wui_tk_yasl_window *last)
+{
+    if (host && !host->destroying && host->count == 0 && host->holds == 0 &&
+        host->hooks.empty) {
+        host->hooks.empty(host->hooks.ud, last);
+    }
+}
+
+void wui_tk_yasl_host_test_set_destroying(
+    wui_tk_yasl_host *host,
+    bool destroying)
+{
+    if (host) {
+        host->destroying = destroying;
+    }
+}
+
+void wui_tk_yasl_host_test_cleanup(wui_tk_yasl_host *host)
+{
+    if (!host) {
+        return;
+    }
+    wui_tk_yasl_host_registry_remove(host);
+    free(host->windows);
+    wui_tk_keymap_free(&host->keymap);
+    *host = (wui_tk_yasl_host){0};
+}

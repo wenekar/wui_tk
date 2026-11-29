@@ -1,0 +1,236 @@
+#ifndef WUI_TK_HOST_YASL_INTERNAL_H
+#define WUI_TK_HOST_YASL_INTERNAL_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include <yasl/yasl.h>
+#include "wui_tk/damage.h"
+#include "wui_tk/grid.h"
+#include "wui_tk/host_yasl.h"
+#include "wui_tk/host_yasl_inspector.h"
+#include "wui_tk/host_yasl_testing.h"
+#include "wui_tk/input.h"
+#include "wui_tk/scene.h"
+#include "wui_tk/view.h"
+#include "wui_tk/widgets.h"
+
+#define WUI_TK_YASL_SCALE_UNIT 120
+
+/* Converts a platform scale factor into the 120ths of a UI scale. */
+static inline uint32_t wui_tk_yasl_scale_120_of(double scale)
+{
+    return (uint32_t)(scale * WUI_TK_YASL_SCALE_UNIT + 0.5);
+}
+
+#define WUI_TK_YASL_NATIVE_MAX 16
+
+struct wui_tk_yasl_native {
+    struct yasl_surface *surface;
+    wui_tk_framebuffer_history history;
+    uint64_t generation;
+    /* The GPU surface of this native surface, or NULL when it draws on the
+     * CPU. */
+    void *gpu_layer;
+    uint32_t *pixels;
+    /* The allocated words of `pixels`. A resize reuses them while they fit. */
+    size_t pixels_cap;
+    /* The presentations of this surface, as the display reports them. It is
+     * NULL for a surface without a GPU layer, which reports no feedback. */
+    wui_tk_yasl_present_watch *watch;
+    /* A draw of this surface is due in the next host pass. Each native surface
+     * has its own intent, so a popup refresh draws only that popup. */
+    bool needs_draw;
+    /* The frame of the last draw went to a drawable. */
+    bool frame_drawable;
+    /* The GPU or the surface submitted the frame. A drawable frame that did not
+     * submit is asked for again. */
+    bool frame_submitted;
+    bool cpu_direct;
+    bool cpu_committed;
+    /* The display did not take the last frame. The next frame of this
+     * surface paints every pixel. */
+    bool repaint;
+    bool failing;
+};
+
+struct wui_tk_yasl_fifo {
+    wui_tk_input_event *ev;
+    size_t head;
+    size_t len;
+    size_t cap;
+};
+
+struct wui_tk_yasl_accessibility;
+struct wui_tk_yasl_debug;
+
+struct wui_tk_yasl_menu_popup {
+    struct yasl_surface *surface;
+    wui_tk_surface ui;
+    wui_tk_widget root;
+    wui_tk_rect2i anchor;
+    /* Set when the popup closed while its surface was busy or while a
+     * child popup was still open. wui_tk_yasl_menu_reap destroys it later. */
+    bool closing;
+};
+
+struct wui_tk_yasl_ui {
+    wui_tk_yasl_ui_spec spec;
+    const wui_tk_css_sheet *sheet;
+    const wui_tk_css_sheet *theme_sheet;
+    wui_tk_font_instance *ui_font;
+    /* The scale that ui_font and the UI style were built for. */
+    uint32_t styled_scale_120;
+    struct wui_tk_yasl_debug *debug;
+    struct wui_tk_yasl_accessibility *accessibility;
+    wui_tk_scene *scene_scratch;
+
+    wui_tk_widget root;
+    wui_tk_surface screen;
+
+    wui_tk_menu menu;
+    wui_tk_menu_layer menu_layer;
+    struct wui_tk_yasl_menu_popup *menu_popup;
+    wui_tk_damage_tracker ui_damage;
+
+    wui_tk_vec2i menu_at;
+    uint32_t background;
+    int menu_popups;
+    int menu_inline_from;
+    uint32_t menu_shown;
+
+    bool mounted;
+    bool pointer_hidden;
+    bool replace_key_text;
+    /* The keymap took the last key press or repeat, so its text is
+     * dropped. */
+    bool key_to_keymap;
+    bool suspended;
+};
+
+struct wui_tk_yasl_window {
+    wui_tk_yasl_host *host;
+    char *title;
+    const wui_tk_yasl_drag_target *drag_target;
+    void *drag_ud;
+    struct yasl_surface *surface;
+    wui_tk_yasl_frame_composer compose;
+    void *compose_ud;
+    wui_tk_yasl_window *next_closing;
+    char *ime_preedit;
+    uint64_t wake_ms;
+
+    struct wui_tk_yasl_native natives[WUI_TK_YASL_NATIVE_MAX];
+    wui_tk_input_keyboard_state keyboard;
+    /* The key bindings of this window. Each window holds its own copy of the
+     * host keymap, so a change to one window never changes another. */
+    wui_tk_keymap keymap;
+    wui_tk_input_queue input;
+    wui_tk_input_shortcut_state sc_state;
+    struct yasl_event native_key;
+    struct wui_tk_yasl_fifo inject;
+    struct wui_tk_yasl_ui ui;
+    wui_tk_yasl_frame_stats stats;
+
+    wui_tk_yasl_pointer pointer;
+    uint32_t bg;
+    wui_tk_yasl_titlebar titlebar;
+    wui_tk_yasl_titlebar_style titlebar_style;
+    /* The yasl refresh callback is drawing: its frame shows together with the
+     * change of the native surface that asked for it. */
+    bool refreshing;
+    wui_tk_rect2i *titlebar_areas;
+    int titlebar_area_count;
+
+    int native_count;
+    /* The button that owns the mouse drag. It counts only while yasl
+     * reports that button held. */
+    wui_tk_pointer_button held_button;
+    uint32_t double_click_ms;
+    uint32_t frame;
+    int ime_begin;
+    int ime_end;
+    /* The revision of the text that the input method edits. */
+    uint64_t ime_revision;
+    uint32_t scale_120;
+    int modifiers;
+
+    bool key_text_pending;
+    /* The pen tip touches the surface. Pen events carry no button mask. */
+    bool pen_contact;
+    bool closed;
+    bool suspended;
+    bool repaint;
+    bool focused;
+    /* The configuration permits unpaced presentation: draw at once. */
+    bool unpaced;
+    bool has_bg;
+    bool cursor_overlay_active;
+};
+
+bool wui_tk_yasl_host_add(wui_tk_yasl_host *host, wui_tk_yasl_window *w);
+void wui_tk_yasl_host_remove(wui_tk_yasl_host *host, wui_tk_yasl_window *w);
+bool wui_tk_yasl_inject_pop(wui_tk_yasl_window *w, wui_tk_input_event *ev);
+void wui_tk_yasl_host_report_empty(wui_tk_yasl_host *host, wui_tk_yasl_window *last);
+/* Runs the service step of the owner. See wui_tk_yasl_host_hooks.service. */
+void wui_tk_yasl_host_run_service(wui_tk_yasl_host *host, uint64_t now_ms, bool modal);
+
+/* The live hosts in start order. The debugger reads this registry. A host
+ * enters on init and leaves on destroy, so the array holds no stale pointer. */
+#define WUI_TK_YASL_HOST_REGISTRY_MAX 8
+extern wui_tk_yasl_host *wui_tk_yasl_host_registry[];
+extern int wui_tk_yasl_host_registry_num;
+void wui_tk_yasl_host_registry_add(wui_tk_yasl_host *host);
+
+static inline struct wui_tk_yasl_ui *wui_tk_yasl_ui_ptr(const wui_tk_yasl_window *w)
+{
+    return (struct wui_tk_yasl_ui *)&w->ui;
+}
+
+static inline bool wui_tk_yasl_window_mounted(const wui_tk_yasl_window *w)
+{
+    return w->ui.mounted;
+}
+
+enum wui_tk_yasl_input_result {
+    WUI_TK_YASL_INPUT_UNHANDLED = 0,
+    WUI_TK_YASL_INPUT_HANDLED,
+    WUI_TK_YASL_INPUT_REPLACE_TEXT
+};
+
+void wui_tk_yasl_window_native_compose_ptr(
+    wui_tk_yasl_window *w,
+    struct wui_tk_yasl_native *n,
+    wui_tk_framebuffer target);
+
+void wui_tk_yasl_ui_route(wui_tk_yasl_window *w, wui_tk_input_event *ev);
+void wui_tk_yasl_ui_configure(
+    wui_tk_yasl_window *w,
+    wui_tk_yasl_geometry g,
+    bool retitled);
+void wui_tk_yasl_ui_state_changed(wui_tk_yasl_window *w);
+void wui_tk_yasl_apply_geometry(
+    wui_tk_yasl_window *w,
+    const struct yasl_surface_info *info);
+wui_tk_yasl_titlebar wui_tk_yasl_titlebar_of(const struct yasl_surface_info *info);
+void wui_tk_yasl_ui_closing(wui_tk_yasl_window *w);
+void wui_tk_yasl_ui_destroy(wui_tk_yasl_window *w);
+void wui_tk_yasl_menu_relayout(wui_tk_yasl_window *w);
+void wui_tk_yasl_menu_reap(wui_tk_yasl_window *w);
+wui_tk_surface *wui_tk_yasl_ui_surface_of(
+    wui_tk_yasl_window *w,
+    const struct yasl_surface *s);
+wui_tk_surface *wui_tk_yasl_ui_surface_at(wui_tk_yasl_window *w, int popup);
+void wui_tk_yasl_ui_root_init(wui_tk_yasl_window *w);
+void wui_tk_yasl_ui_arm(wui_tk_yasl_window *w, uint64_t now_ms);
+void wui_tk_yasl_ui_root_destroy(wui_tk_yasl_window *w);
+void wui_tk_yasl_accessibility_create(wui_tk_yasl_window *w);
+void wui_tk_yasl_accessibility_stop(wui_tk_yasl_window *w);
+void wui_tk_yasl_accessibility_destroy(wui_tk_yasl_window *w);
+void wui_tk_yasl_accessibility_publish(wui_tk_yasl_window *w);
+void wui_tk_yasl_accessibility_menu_popup_open(wui_tk_yasl_window *w, int depth);
+void wui_tk_yasl_accessibility_menu_popup_close(wui_tk_yasl_window *w, int depth);
+extern const wui_tk_surface_host wui_tk_yasl_surface_host;
+void wui_tk_yasl_menu_destroy(wui_tk_yasl_window *w);
+
+#endif /* WUI_TK_HOST_YASL_INTERNAL_H */

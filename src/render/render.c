@@ -5,15 +5,26 @@
 #ifdef WUI_TK_ENABLE_CPU_RENDER
 #include "render/cpu/isa.h"
 #endif
+#ifdef WUI_TK_ENABLE_CELL_GRID
+#include "render/internal/grid_draw.h"
+#endif
 
 #include <stdlib.h>
 #include <string.h>
 
 struct wui_tk_renderer {
     wui_tk_gpu_context *gpu;
+    wui_tk_gpu_desc gpu_desc;
     wui_tk_glyph_atlas_view last_atlas;
     bool has_atlas;
+    bool disable_gpu;
+    bool gpu_tried;
     int isa;
+    int cpu_threads;
+    ptrdiff_t cache_bytes;
+#ifdef WUI_TK_ENABLE_CELL_GRID
+    struct wui_tk_grid_renderer *grid;
+#endif
 };
 
 wui_tk_renderer *wui_tk_renderer_create(const wui_tk_renderer_desc *desc) {
@@ -25,6 +36,10 @@ wui_tk_renderer *wui_tk_renderer_create(const wui_tk_renderer_desc *desc) {
     if (!r) {
         return NULL;
     }
+    r->gpu_desc = cfg.gpu;
+    r->disable_gpu = cfg.disable_gpu;
+    r->cpu_threads = cfg.cpu_threads;
+    r->cache_bytes = cfg.cache_bytes;
 #ifdef WUI_TK_ENABLE_CPU_RENDER
     r->isa = wui_tk_render_isa_resolve(cfg.cpu_isa);
 #else
@@ -32,6 +47,7 @@ wui_tk_renderer *wui_tk_renderer_create(const wui_tk_renderer_desc *desc) {
     r->isa = WUI_TK_ISA_SCALAR;
 #endif
     if (!cfg.disable_gpu) {
+        r->gpu_tried = true;
         r->gpu = wui_tk_gpu_create(&cfg.gpu);
     }
     return r;
@@ -41,12 +57,52 @@ void wui_tk_renderer_destroy(wui_tk_renderer *r) {
     if (!r) {
         return;
     }
+#ifdef WUI_TK_ENABLE_CELL_GRID
+    wui_tk_grid_renderer_destroy(r->grid);
+#endif
     wui_tk_gpu_destroy(r->gpu);
     free(r);
 }
 
 wui_tk_gpu_context *wui_tk_renderer_gpu(wui_tk_renderer *r) {
     return r ? r->gpu : NULL;
+}
+
+bool wui_tk_renderer_start_gpu(wui_tk_renderer *r) {
+    if (!r || r->disable_gpu) {
+        return false;
+    }
+    if (r->gpu) {
+        return true;
+    }
+    if (r->gpu_tried) {
+        return false;
+    }
+    r->gpu_tried = true;
+    r->gpu = wui_tk_gpu_create(&r->gpu_desc);
+    return r->gpu != NULL;
+}
+
+void wui_tk_renderer_drop_gpu(wui_tk_renderer *r) {
+    if (!r) {
+        return;
+    }
+    wui_tk_gpu_destroy(r->gpu);
+    r->gpu = NULL;
+    r->has_atlas = false;
+    r->gpu_tried = false;
+}
+
+bool wui_tk_renderer_idle_gpu(wui_tk_renderer *r) {
+    return !r || !r->gpu || wui_tk_gpu_idle(r->gpu);
+}
+
+bool wui_tk_renderer_native_gpu_device(
+    wui_tk_renderer *r, wui_tk_gpu_native_handles *out) {
+    if (!r || !wui_tk_renderer_start_gpu(r)) {
+        return false;
+    }
+    return wui_tk_gpu_get_native_handles(r->gpu, out);
 }
 
 int wui_tk_renderer_isa(const wui_tk_renderer *r) {
@@ -189,3 +245,44 @@ wui_tk_status wui_tk_renderer_capture_target(
     return wui_tk_gpu_target_capture(
         target, scene, dpr, clear, frame_time_ms, out_rgba8, out_bytes, out_width, out_height);
 }
+
+#ifdef WUI_TK_ENABLE_CELL_GRID
+
+static struct wui_tk_grid_renderer *grid_renderer_ensure(wui_tk_renderer *r) {
+    if (!r) {
+        return NULL;
+    }
+    if (!r->grid) {
+        r->grid = wui_tk_grid_renderer_create(r->isa, r->cpu_threads, r->cache_bytes);
+    }
+    return r->grid;
+}
+
+wui_tk_grid_result wui_tk_renderer_draw_grid(
+    wui_tk_renderer *r, wui_tk_framebuffer *fb, const wui_tk_grid_frame *frame) {
+    struct wui_tk_grid_renderer *gr = grid_renderer_ensure(r);
+    if (!gr) {
+        wui_tk_grid_result res = {0};
+        if (fb && fb->size.x > 0 && fb->size.y > 0) {
+            wui_tk_damage_add_all(&res.damage);
+            wui_tk_damage_add(
+                &res.damage, wui_tk_rect2i_from_pos_size(wui_tk_vec2i_splat(0), fb->size));
+        }
+        return res;
+    }
+    return wui_tk_grid_draw_exec(r, gr, fb, frame);
+}
+
+bool wui_tk_renderer_cursor_band(
+    wui_tk_renderer *r, const wui_tk_grid_view *grid, int32_t row,
+    int32_t span_begin, int32_t span_cols,
+    uint32_t *out, size_t max_px, int32_t *out_w, int32_t *out_h) {
+    struct wui_tk_grid_renderer *gr = grid_renderer_ensure(r);
+    if (!gr) {
+        return false;
+    }
+    return wui_tk_grid_cursor_band_exec(
+        gr, grid, row, span_begin, span_cols, out, max_px, out_w, out_h);
+}
+
+#endif /* WUI_TK_ENABLE_CELL_GRID */

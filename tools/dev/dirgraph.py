@@ -41,6 +41,8 @@ PUBLIC_HEADER_MODULES = {
     "wui_tk/damage.h": "base",
     "wui_tk/png.h": "base",
     "wui_tk/unicode.h": "base",
+    "wui_tk/platform.h": "base",
+    "wui_tk/input.h": "base",
     "wui_tk/palette.h": "scene",
     "wui_tk/anim.h": "scene",
     "wui_tk/scene.h": "scene",
@@ -54,22 +56,32 @@ PUBLIC_HEADER_MODULES = {
     "wui_tk/css.h": "ui",
     "wui_tk/look.h": "ui",
     "wui_tk/view.h": "ui",
+    "wui_tk/widgets.h": "ui",
+    "wui_tk/accessibility.h": "ui",
     "wui_tk/chrome.h": "ui",
     "wui_tk/audit.h": "ui",
     "wui_tk/script.h": "ui",
     "wui_tk/host_sdl3.h": "host/sdl3",
     "wui_tk/dialog.h": "host/sdl3",
     "wui_tk/host_yasl.h": "host/yasl",
+    "wui_tk/host_yasl_inspector.h": "host/yasl",
+    "wui_tk/host_yasl_testing.h": "host/yasl",
 }
 
 PRIVATE_HEADER_SUFFIXES = ("internal.h",)
 PRIVATE_EXACT = {
     "font/font5x7.h",
     "render/cpu/blend.h",
+    "render/cpu/cell_cache.h",
+    "render/cpu/decor.h",
     "render/cpu/isa.h",
     "render/cpu/kernels.h",
     "render/cpu/pair_lut.h",
+    "render/cpu/pool.h",
+    "render/cpu/raster.h",
+    "render/gpu/grid_build.h",
     "render/gpu/metal/metal_shader_source.h",
+    "render/gpu/vulkan/vulkan_grid_shaders_spv.h",
     "render/gpu/vulkan/vulkan_shaders_spv.h",
 }
 

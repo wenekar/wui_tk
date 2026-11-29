@@ -1,6 +1,7 @@
 /* FreeType, HarfBuzz, and dlopen-ed Fontconfig backend for wui_tk font module. */
 
 #include "font/internal.h"
+#include "font/internal/fc_dl.h"
 
 #include <ft2build.h>
 #include FT_FREETYPE_H
@@ -19,9 +20,7 @@
 #    define WIN32_LEAN_AND_MEAN
 #  endif
 #  include <windows.h>
-#elif !defined(__APPLE__)
-#  define WUI_TK_HAVE_FC_DLOPEN 1
-#  include <dlfcn.h>
+#elif defined(WUI_TK_HAVE_FC_DLOPEN)
 #  include <pthread.h>
 #endif
 
@@ -30,54 +29,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-#ifdef WUI_TK_HAVE_FC_DLOPEN
-typedef struct FcConfig FcConfig;
-typedef struct FcPattern FcPattern;
-typedef struct FcCharSet FcCharSet;
-typedef unsigned char FcChar8;
-typedef unsigned int FcChar32;
-typedef int FcBool;
-
-enum {
-    WUI_TK_FC_MATCH_PATTERN = 0,
-    WUI_TK_FC_RESULT_MATCH = 0,
-    WUI_TK_FC_RESULT_NO_MATCH = 1,
-    WUI_TK_FC_RGBA_UNKNOWN = 0,
-    WUI_TK_FC_RGBA_RGB = 1,
-    WUI_TK_FC_RGBA_BGR = 2,
-    WUI_TK_FC_RGBA_VRGB = 3,
-    WUI_TK_FC_RGBA_VBGR = 4,
-    WUI_TK_FC_RGBA_NONE = 5,
-    WUI_TK_FC_WEIGHT_REGULAR = 80,
-    WUI_TK_FC_WEIGHT_BOLD = 200,
-    WUI_TK_FC_SLANT_ROMAN = 0,
-    WUI_TK_FC_SLANT_ITALIC = 100
-};
-
-typedef struct wui_tk_fc_api {
-    void *lib;
-    FcBool (*FcInit)(void);
-    void (*FcFini)(void);
-    FcConfig *(*FcInitLoadConfigAndFonts)(void);
-    void (*FcConfigDestroy)(FcConfig *);
-    FcPattern *(*FcPatternCreate)(void);
-    void (*FcPatternDestroy)(FcPattern *);
-    FcCharSet *(*FcCharSetCreate)(void);
-    void (*FcCharSetDestroy)(FcCharSet *);
-    FcBool (*FcCharSetAddChar)(FcCharSet *, FcChar32);
-    FcBool (*FcCharSetHasChar)(const FcCharSet *, FcChar32);
-    FcBool (*FcPatternAddCharSet)(FcPattern *, const char *, const FcCharSet *);
-    FcBool (*FcPatternAddInteger)(FcPattern *, const char *, int);
-    FcBool (*FcConfigSubstitute)(FcConfig *, FcPattern *, int);
-    void (*FcDefaultSubstitute)(FcPattern *);
-    FcPattern *(*FcFontMatch)(FcConfig *, FcPattern *, int *);
-    int (*FcPatternGetString)(const FcPattern *, const char *, int, FcChar8 **);
-    int (*FcPatternGetInteger)(const FcPattern *, const char *, int, int *);
-    int (*FcPatternGetCharSet)(const FcPattern *, const char *, int, FcCharSet **);
-    int (*FcPatternGetBool)(const FcPattern *, const char *, int, FcBool *);
-} wui_tk_fc_api;
-#endif
 
 typedef struct wui_tk_ft_state {
     FT_Library ft_lib;
@@ -96,103 +47,6 @@ typedef struct wui_tk_ft_state {
 } wui_tk_ft_state;
 
 #ifdef WUI_TK_HAVE_FC_DLOPEN
-static pthread_mutex_t g_wui_tk_fc_mu = PTHREAD_MUTEX_INITIALIZER;
-static uint32_t g_wui_tk_fc_refs = 0u;
-static wui_tk_fc_api g_wui_tk_fc;
-static bool g_wui_tk_fc_load_tried = false;
-
-static bool ft_fc_sym(void *lib, const char *name, void *out_fn) {
-    void *sym = dlsym(lib, name);
-    if (!sym) {
-        return false;
-    }
-    memcpy(out_fn, &sym, sizeof(void *));
-    return true;
-}
-
-static bool ft_fc_load_locked(void) {
-    if (g_wui_tk_fc.lib) {
-        return true;
-    }
-    if (g_wui_tk_fc_load_tried) {
-        return false;
-    }
-    g_wui_tk_fc_load_tried = true;
-
-    void *lib = dlopen("libfontconfig.so.1", RTLD_LAZY | RTLD_LOCAL);
-    if (!lib) {
-        lib = dlopen("libfontconfig.so", RTLD_LAZY | RTLD_LOCAL);
-    }
-    if (!lib) {
-        return false;
-    }
-
-    wui_tk_fc_api api;
-    memset(&api, 0, sizeof(api));
-    api.lib = lib;
-    bool ok = ft_fc_sym(lib, "FcInit", &api.FcInit) &&
-              ft_fc_sym(lib, "FcFini", &api.FcFini) &&
-              ft_fc_sym(lib, "FcInitLoadConfigAndFonts", &api.FcInitLoadConfigAndFonts) &&
-              ft_fc_sym(lib, "FcConfigDestroy", &api.FcConfigDestroy) &&
-              ft_fc_sym(lib, "FcPatternCreate", &api.FcPatternCreate) &&
-              ft_fc_sym(lib, "FcPatternDestroy", &api.FcPatternDestroy) &&
-              ft_fc_sym(lib, "FcCharSetCreate", &api.FcCharSetCreate) &&
-              ft_fc_sym(lib, "FcCharSetDestroy", &api.FcCharSetDestroy) &&
-              ft_fc_sym(lib, "FcCharSetAddChar", &api.FcCharSetAddChar) &&
-              ft_fc_sym(lib, "FcCharSetHasChar", &api.FcCharSetHasChar) &&
-              ft_fc_sym(lib, "FcPatternAddCharSet", &api.FcPatternAddCharSet) &&
-              ft_fc_sym(lib, "FcPatternAddInteger", &api.FcPatternAddInteger) &&
-              ft_fc_sym(lib, "FcConfigSubstitute", &api.FcConfigSubstitute) &&
-              ft_fc_sym(lib, "FcDefaultSubstitute", &api.FcDefaultSubstitute) &&
-              ft_fc_sym(lib, "FcFontMatch", &api.FcFontMatch) &&
-              ft_fc_sym(lib, "FcPatternGetString", &api.FcPatternGetString) &&
-              ft_fc_sym(lib, "FcPatternGetInteger", &api.FcPatternGetInteger) &&
-              ft_fc_sym(lib, "FcPatternGetCharSet", &api.FcPatternGetCharSet);
-    if (!ok) {
-        dlclose(lib);
-        return false;
-    }
-    ft_fc_sym(lib, "FcPatternGetBool", &api.FcPatternGetBool);
-    g_wui_tk_fc = api;
-    return true;
-}
-
-static FcConfig *ft_fc_acquire(void) {
-    pthread_mutex_lock(&g_wui_tk_fc_mu);
-    if (!ft_fc_load_locked()) {
-        pthread_mutex_unlock(&g_wui_tk_fc_mu);
-        return NULL;
-    }
-    if (!g_wui_tk_fc.FcInit()) {
-        pthread_mutex_unlock(&g_wui_tk_fc_mu);
-        return NULL;
-    }
-    FcConfig *cfg = g_wui_tk_fc.FcInitLoadConfigAndFonts();
-    if (cfg) {
-        g_wui_tk_fc_refs++;
-    } else if (g_wui_tk_fc_refs == 0u) {
-        g_wui_tk_fc.FcFini();
-    }
-    pthread_mutex_unlock(&g_wui_tk_fc_mu);
-    return cfg;
-}
-
-static void ft_fc_release(FcConfig *cfg) {
-    pthread_mutex_lock(&g_wui_tk_fc_mu);
-    if (g_wui_tk_fc.lib) {
-        if (cfg && g_wui_tk_fc.FcConfigDestroy) {
-            g_wui_tk_fc.FcConfigDestroy(cfg);
-        }
-        if (g_wui_tk_fc_refs > 0u) {
-            g_wui_tk_fc_refs--;
-            if (g_wui_tk_fc_refs == 0u && g_wui_tk_fc.FcFini) {
-                g_wui_tk_fc.FcFini();
-            }
-        }
-    }
-    pthread_mutex_unlock(&g_wui_tk_fc_mu);
-}
-
 static FcConfig *ft_fc_ensure_state(wui_tk_ft_state *st) {
     if (!st) {
         return NULL;
@@ -200,7 +54,7 @@ static FcConfig *ft_fc_ensure_state(wui_tk_ft_state *st) {
     pthread_mutex_lock(&st->fc_mu);
     if (!st->fc_cfg && !st->fc_tried) {
         st->fc_tried = true;
-        st->fc_cfg = ft_fc_acquire();
+        st->fc_cfg = wui_tk_fc_acquire_config();
         st->fc_pinned = (st->fc_cfg != NULL);
     }
     FcConfig *cfg = st->fc_cfg;
@@ -374,7 +228,7 @@ static void ft_be_destroy(wui_tk_font_system *sys) {
 #ifdef WUI_TK_HAVE_FC_DLOPEN
     pthread_mutex_lock(&st->fc_mu);
     if (st->fc_pinned) {
-        ft_fc_release(st->fc_cfg);
+        wui_tk_fc_release_config(st->fc_cfg);
         st->fc_cfg = NULL;
         st->fc_pinned = false;
     }
@@ -596,23 +450,24 @@ static void ft_ensure_os_prefs(wui_tk_ft_state *st) {
     hint_style = WUI_TK_FONT_HINT_NONE;
 #elif defined(WUI_TK_HAVE_FC_DLOPEN)
     FcConfig *cfg = ft_fc_ensure_state(st);
-    if (cfg && g_wui_tk_fc.lib) {
-        pthread_mutex_lock(&g_wui_tk_fc_mu);
-        FcPattern *pat = g_wui_tk_fc.FcPatternCreate();
+    const wui_tk_fc_api *fc = wui_tk_fc_get();
+    if (cfg && fc) {
+        wui_tk_fc_query_lock();
+        FcPattern *pat = fc->FcPatternCreate();
         if (pat) {
-            g_wui_tk_fc.FcConfigSubstitute(cfg, pat, WUI_TK_FC_MATCH_PATTERN);
-            g_wui_tk_fc.FcDefaultSubstitute(pat);
+            fc->FcConfigSubstitute(cfg, pat, WUI_TK_FC_MATCH_PATTERN);
+            fc->FcDefaultSubstitute(pat);
             int res = WUI_TK_FC_RESULT_NO_MATCH;
-            FcPattern *match = g_wui_tk_fc.FcFontMatch(cfg, pat, &res);
+            FcPattern *match = fc->FcFontMatch(cfg, pat, &res);
             if (match) {
                 FcBool aa = 1;
-                if (g_wui_tk_fc.FcPatternGetBool &&
-                    g_wui_tk_fc.FcPatternGetBool(match, "antialias", 0, &aa) == WUI_TK_FC_RESULT_MATCH &&
+                if (fc->FcPatternGetBool &&
+                    fc->FcPatternGetBool(match, "antialias", 0, &aa) == WUI_TK_FC_RESULT_MATCH &&
                     aa == 0) {
                     mode = WUI_TK_FONT_AA_MONO;
                 } else {
                     int rgba = WUI_TK_FC_RGBA_UNKNOWN;
-                    if (g_wui_tk_fc.FcPatternGetInteger(match, "rgba", 0, &rgba) == WUI_TK_FC_RESULT_MATCH) {
+                    if (fc->FcPatternGetInteger(match, "rgba", 0, &rgba) == WUI_TK_FC_RESULT_MATCH) {
                         switch (rgba) {
                         case WUI_TK_FC_RGBA_BGR:
                             mode = WUI_TK_FONT_AA_BGR;
@@ -632,13 +487,13 @@ static void ft_ensure_os_prefs(wui_tk_ft_state *st) {
                 }
 
                 FcBool fc_hinting = 1;
-                if (g_wui_tk_fc.FcPatternGetBool &&
-                    g_wui_tk_fc.FcPatternGetBool(match, "hinting", 0, &fc_hinting) == WUI_TK_FC_RESULT_MATCH &&
+                if (fc->FcPatternGetBool &&
+                    fc->FcPatternGetBool(match, "hinting", 0, &fc_hinting) == WUI_TK_FC_RESULT_MATCH &&
                     fc_hinting == 0) {
                     hint_style = WUI_TK_FONT_HINT_NONE;
                 } else {
                     int fc_hintstyle = 1;
-                    if (g_wui_tk_fc.FcPatternGetInteger(match, "hintstyle", 0, &fc_hintstyle) ==
+                    if (fc->FcPatternGetInteger(match, "hintstyle", 0, &fc_hintstyle) ==
                         WUI_TK_FC_RESULT_MATCH) {
                         if (fc_hintstyle <= 0) {
                             hint_style = WUI_TK_FONT_HINT_NONE;
@@ -653,13 +508,13 @@ static void ft_ensure_os_prefs(wui_tk_ft_state *st) {
                 }
 
                 FcBool fc_autohint = 0;
-                if (g_wui_tk_fc.FcPatternGetBool &&
-                    g_wui_tk_fc.FcPatternGetBool(match, "autohint", 0, &fc_autohint) == WUI_TK_FC_RESULT_MATCH) {
+                if (fc->FcPatternGetBool &&
+                    fc->FcPatternGetBool(match, "autohint", 0, &fc_autohint) == WUI_TK_FC_RESULT_MATCH) {
                     autohint = (fc_autohint != 0);
                 }
 
                 int fc_lcd = 1;
-                if (g_wui_tk_fc.FcPatternGetInteger(match, "lcdfilter", 0, &fc_lcd) == WUI_TK_FC_RESULT_MATCH) {
+                if (fc->FcPatternGetInteger(match, "lcdfilter", 0, &fc_lcd) == WUI_TK_FC_RESULT_MATCH) {
                     switch (fc_lcd) {
                     case 0:
                         lcd_filter = FT_LCD_FILTER_NONE;
@@ -676,11 +531,11 @@ static void ft_ensure_os_prefs(wui_tk_ft_state *st) {
                         break;
                     }
                 }
-                g_wui_tk_fc.FcPatternDestroy(match);
+                fc->FcPatternDestroy(match);
             }
-            g_wui_tk_fc.FcPatternDestroy(pat);
+            fc->FcPatternDestroy(pat);
         }
-        pthread_mutex_unlock(&g_wui_tk_fc_mu);
+        wui_tk_fc_query_unlock();
     }
 #endif
     st->os_aa_mode = mode;
@@ -1007,50 +862,51 @@ static bool ft_be_find_system_font(wui_tk_font_system *sys, uint32_t cp, uint32_
 #ifdef WUI_TK_HAVE_FC_DLOPEN
     wui_tk_ft_state *st = (wui_tk_ft_state *)sys->backend_state;
     FcConfig *cfg = ft_fc_ensure_state(st);
-    if (!cfg || !g_wui_tk_fc.lib) {
+    const wui_tk_fc_api *fc = wui_tk_fc_get();
+    if (!cfg || !fc) {
         return false;
     }
-    pthread_mutex_lock(&g_wui_tk_fc_mu);
+    wui_tk_fc_query_lock();
 
-    FcPattern *pat = g_wui_tk_fc.FcPatternCreate();
-    FcCharSet *cs = g_wui_tk_fc.FcCharSetCreate();
+    FcPattern *pat = fc->FcPatternCreate();
+    FcCharSet *cs = fc->FcCharSetCreate();
     if (!pat || !cs) {
-        if (cs) g_wui_tk_fc.FcCharSetDestroy(cs);
-        if (pat) g_wui_tk_fc.FcPatternDestroy(pat);
-        pthread_mutex_unlock(&g_wui_tk_fc_mu);
+        if (cs) fc->FcCharSetDestroy(cs);
+        if (pat) fc->FcPatternDestroy(pat);
+        wui_tk_fc_query_unlock();
         return false;
     }
-    g_wui_tk_fc.FcCharSetAddChar(cs, (FcChar32)cp);
-    g_wui_tk_fc.FcPatternAddCharSet(pat, "charset", cs);
-    g_wui_tk_fc.FcPatternAddInteger(
+    fc->FcCharSetAddChar(cs, (FcChar32)cp);
+    fc->FcPatternAddCharSet(pat, "charset", cs);
+    fc->FcPatternAddInteger(
         pat, "weight", weight >= 600u ? WUI_TK_FC_WEIGHT_BOLD : WUI_TK_FC_WEIGHT_REGULAR);
-    g_wui_tk_fc.FcPatternAddInteger(
+    fc->FcPatternAddInteger(
         pat, "slant", italic ? WUI_TK_FC_SLANT_ITALIC : WUI_TK_FC_SLANT_ROMAN);
-    g_wui_tk_fc.FcConfigSubstitute(cfg, pat, WUI_TK_FC_MATCH_PATTERN);
-    g_wui_tk_fc.FcDefaultSubstitute(pat);
+    fc->FcConfigSubstitute(cfg, pat, WUI_TK_FC_MATCH_PATTERN);
+    fc->FcDefaultSubstitute(pat);
 
     int res = WUI_TK_FC_RESULT_NO_MATCH;
-    FcPattern *match = g_wui_tk_fc.FcFontMatch(cfg, pat, &res);
+    FcPattern *match = fc->FcFontMatch(cfg, pat, &res);
     bool ok = false;
     if (match) {
         FcChar8 *file = NULL;
         int idx = 0;
         FcCharSet *match_cs = NULL;
-        if (g_wui_tk_fc.FcPatternGetString(match, "file", 0, &file) == WUI_TK_FC_RESULT_MATCH && file) {
-            g_wui_tk_fc.FcPatternGetInteger(match, "index", 0, &idx);
-            if (g_wui_tk_fc.FcPatternGetCharSet(match, "charset", 0, &match_cs) != WUI_TK_FC_RESULT_MATCH ||
-                !match_cs || g_wui_tk_fc.FcCharSetHasChar(match_cs, (FcChar32)cp)) {
+        if (fc->FcPatternGetString(match, "file", 0, &file) == WUI_TK_FC_RESULT_MATCH && file) {
+            fc->FcPatternGetInteger(match, "index", 0, &idx);
+            if (fc->FcPatternGetCharSet(match, "charset", 0, &match_cs) != WUI_TK_FC_RESULT_MATCH ||
+                !match_cs || fc->FcCharSetHasChar(match_cs, (FcChar32)cp)) {
                 if (ft_read_file_bytes((const char *)file, out_bytes, out_len)) {
                     *out_face_index = idx >= 0 ? (uint32_t)idx : 0u;
                     ok = true;
                 }
             }
         }
-        g_wui_tk_fc.FcPatternDestroy(match);
+        fc->FcPatternDestroy(match);
     }
-    g_wui_tk_fc.FcCharSetDestroy(cs);
-    g_wui_tk_fc.FcPatternDestroy(pat);
-    pthread_mutex_unlock(&g_wui_tk_fc_mu);
+    fc->FcCharSetDestroy(cs);
+    fc->FcPatternDestroy(pat);
+    wui_tk_fc_query_unlock();
     return ok;
 #else
     (void)sys;

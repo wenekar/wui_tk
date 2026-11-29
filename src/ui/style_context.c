@@ -1,147 +1,513 @@
-/* Cascading style context resolution and CSS color/opacity transition tracking. */
+/* Hierarchical CSS style resolution, inheritance, scale tracking, and sub-part cache. */
 
-#include "ui/ui_internal.h"
+#include "ui_internal.h"
+#include "wui_tk/platform.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-void wui_tk_style_ctx_init(wui_tk_style_context *ctx) {
-    if (!ctx) {
+static void drop_owned_sheet(wui_tk_style_context *context) {
+    if (!context->owned_sheet) {
         return;
     }
-    memset(ctx, 0, sizeof(*ctx));
-    ctx->generation = 1u;
-    ctx->scale = wui_tk_css_scale_default();
+    wui_tk_css_sheet_clear(context->owned_sheet);
+    free(context->owned_sheet);
+    context->owned_sheet = NULL;
 }
 
-void wui_tk_style_ctx_destroy(wui_tk_style_context *ctx) {
-    if (!ctx) {
+static void rebuild_sheet(wui_tk_style_context *context) {
+    if (!context) {
         return;
     }
-    wui_tk_css_sheet_destroy(&ctx->merged_sheet);
-    free(ctx->path);
-    memset(ctx, 0, sizeof(*ctx));
-}
-
-void wui_tk_style_ctx_set_sheet(wui_tk_style_context *ctx, const wui_tk_css_sheet *sheet) {
-    if (!ctx) {
+    const wui_tk_css_sheet *host = context->host_sheet;
+    const wui_tk_css_sheet *overlay = context->overlay_sheet;
+    if (!host && !overlay) {
+        drop_owned_sheet(context);
+        context->sheet = wui_tk_css_default_sheet();
         return;
     }
-    ctx->host_sheet = sheet;
-    ctx->merged_valid = 0u;
-    ctx->generation++;
-}
-
-void wui_tk_style_ctx_set_overlay(wui_tk_style_context *ctx, const wui_tk_css_sheet *overlay) {
-    if (!ctx) {
+    if (host && !overlay && wui_tk_css_sheet_has_defaults(host)) {
+        drop_owned_sheet(context);
+        context->sheet = host;
         return;
     }
-    ctx->overlay_sheet = overlay;
-    ctx->merged_valid = 0u;
-    ctx->generation++;
+
+    if (!context->owned_sheet) {
+        context->owned_sheet = (wui_tk_css_sheet *)calloc(1u, sizeof(*context->owned_sheet));
+        if (!context->owned_sheet) {
+            context->sheet = (host && wui_tk_css_sheet_has_defaults(host))
+                ? host : wui_tk_css_default_sheet();
+            return;
+        }
+    }
+
+    wui_tk_css_sheet_clear(context->owned_sheet);
+    if (host && wui_tk_css_sheet_has_defaults(host)) {
+        (void)wui_tk_css_sheet_append(context->owned_sheet, host);
+    } else {
+        wui_tk_css_init_default(context->owned_sheet);
+        if (host) {
+            (void)wui_tk_css_sheet_append(context->owned_sheet, host);
+        }
+    }
+    if (overlay) {
+        (void)wui_tk_css_sheet_append(context->owned_sheet, overlay);
+    }
+    context->sheet = context->owned_sheet;
 }
 
-void wui_tk_style_ctx_set_scale(wui_tk_style_context *ctx, wui_tk_css_scale_ctx scale) {
-    if (!ctx) {
+static uint64_t next_generation(uint64_t generation) {
+    return generation == UINT64_MAX ? 1u : generation + 1u;
+}
+
+void wui_tk_style_context_init(wui_tk_style_context *context) {
+    if (!context) {
         return;
     }
-    if (scale.dpi_scale > 0.0f) ctx->scale.dpi_scale = scale.dpi_scale;
-    if (scale.cell_w > 0.0f) ctx->scale.cell_w = scale.cell_w;
-    if (scale.cell_h > 0.0f) ctx->scale.cell_h = scale.cell_h;
-    ctx->generation++;
+    memset(context, 0, sizeof(*context));
+    context->scale = wui_tk_css_scale_default();
+    rebuild_sheet(context);
 }
 
-static const wui_tk_css_sheet *style_ctx_effective_sheet(wui_tk_style_context *ctx) {
-    if (!ctx->host_sheet && !ctx->overlay_sheet) {
+void wui_tk_style_context_destroy(wui_tk_style_context *context) {
+    if (!context) {
+        return;
+    }
+    wui_tk_css_sheet_clear(context->owned_sheet);
+    free(context->owned_sheet);
+    free(context->path);
+    context->owned_sheet = NULL;
+    context->path = NULL;
+    context->path_count = 0u;
+    context->path_cap = 0u;
+    context->sheet = NULL;
+    context->host_sheet = NULL;
+    context->overlay_sheet = NULL;
+}
+
+void wui_tk_style_context_set_sheet(
+    wui_tk_style_context *context,
+    const wui_tk_css_sheet *sheet) {
+    if (!context) {
+        return;
+    }
+    context->host_sheet = sheet;
+    rebuild_sheet(context);
+    context->generation = next_generation(context->generation);
+}
+
+void wui_tk_style_context_set_overlay_sheet(
+    wui_tk_style_context *context,
+    const wui_tk_css_sheet *sheet) {
+    if (!context) {
+        return;
+    }
+    context->overlay_sheet = sheet;
+    rebuild_sheet(context);
+    context->generation = next_generation(context->generation);
+}
+
+void wui_tk_style_context_set_scale(
+    wui_tk_style_context *context,
+    wui_tk_css_scale_ctx scale) {
+    if (!context) {
+        return;
+    }
+    wui_tk_css_scale_ctx before = context->scale;
+    wui_tk_css_scale_set(&context->scale, scale.dpi_scale, scale.cell_w, scale.cell_h);
+    if (before.dpi_scale != context->scale.dpi_scale ||
+        before.cell_w != context->scale.cell_w ||
+        before.cell_h != context->scale.cell_h) {
+        context->generation = next_generation(context->generation);
+    }
+}
+
+const wui_tk_css_sheet *wui_tk_style_context_sheet(const wui_tk_style_context *context) {
+    return (context && context->sheet) ? context->sheet : wui_tk_css_default_sheet();
+}
+
+wui_tk_css_style wui_tk_style_context_style(
+    const wui_tk_style_context *context,
+    const char *class_name,
+    unsigned pseudo_flags) {
+    wui_tk_css_style style = { 0 };
+    wui_tk_css_style_resolve(
+        wui_tk_style_context_sheet(context),
+        wui_tk_cstr(class_name),
+        wui_tk_str_from(NULL, 0u),
+        wui_tk_str_from(NULL, 0u),
+        (uint32_t)pseudo_flags,
+        &style);
+    return style;
+}
+
+uint64_t wui_tk_style_context_generation(const wui_tk_style_context *context) {
+    return context ? context->generation : 0u;
+}
+
+static void element_from_widget(const wui_tk_widget *widget, wui_tk_css_element *element) {
+    element->class_name = wui_tk_cstr(widget->impl.style_class);
+    element->id_name = wui_tk_cstr(widget->impl.style_id);
+    element->tag_name = wui_tk_cstr(widget->impl.style_tag);
+}
+
+static bool reserve_path(wui_tk_style_context *context, size_t count) {
+    if (count <= context->path_cap) {
+        return true;
+    }
+    size_t cap = context->path_cap ? context->path_cap * 2u : 16u;
+    while (cap < count) {
+        cap *= 2u;
+    }
+    wui_tk_css_element *next = (wui_tk_css_element *)realloc(context->path, cap * sizeof(*next));
+    if (!next) {
+        return false;
+    }
+    context->path = next;
+    context->path_cap = cap;
+    return true;
+}
+
+static void apply_widget_subtree(
+    wui_tk_style_context *context,
+    wui_tk_widget *widget,
+    bool parent_changed,
+    size_t depth) {
+    if (!widget) {
+        return;
+    }
+
+    uint64_t generation = context ? context->generation : 0u;
+    bool same_sheet = widget->impl.style_generation == generation;
+    bool changed = parent_changed || !widget->impl.style_valid || !same_sheet;
+    wui_tk_css_style before = widget->style;
+    if (changed) {
+        wui_tk_css_element element;
+        element_from_widget(widget, &element);
+        const wui_tk_css_element *ancestors = NULL;
+        size_t ancestor_count = 0u;
+        if (context && depth > 0u && depth <= context->path_count) {
+            ancestors = context->path;
+            ancestor_count = depth;
+        }
+        wui_tk_css_style_resolve_node(
+            wui_tk_style_context_sheet(context),
+            &element,
+            widget->impl.style_pseudo,
+            ancestors,
+            ancestor_count,
+            &widget->style);
+
+        if ((widget->style.has_flags & WUI_TK_CSS_HAS_TEXT_COLOR) == 0u &&
+            widget->parent &&
+            widget->parent->impl.style_valid &&
+            (widget->parent->style.has_flags & WUI_TK_CSS_HAS_TEXT_COLOR) != 0u) {
+            widget->style.text_color = widget->parent->style.text_color;
+            widget->style.has_flags |= WUI_TK_CSS_HAS_TEXT_COLOR;
+        }
+        if (widget->parent && widget->parent->impl.style_valid) {
+            float parent_opacity = wui_tk_clamp_f(widget->parent->style.opacity, 0.0f, 1.0f);
+            widget->style.opacity *= parent_opacity;
+            if ((widget->parent->style.has_flags & WUI_TK_CSS_HAS_OPACITY) != 0u) {
+                widget->style.has_flags |= WUI_TK_CSS_HAS_OPACITY;
+            }
+        }
+        widget->impl.style_generation = generation;
+        widget->impl.style_valid = true;
+    }
+    widget->style_scale = context ? context->scale : (wui_tk_css_scale_ctx){ 0 };
+    if (changed) {
+        bool layout = !same_sheet || !wui_tk_css_style_layout_eq(&before, &widget->style);
+        wui_tk_widget_invalidate_flags(
+            widget,
+            layout ? WUI_TK_WIDGET_INVALIDATE_MEASURE : WUI_TK_WIDGET_INVALIDATE_PAINT);
+        if (widget->ops && widget->ops->style_changed) {
+            widget->ops->style_changed(widget);
+        }
+    }
+
+    if (context && reserve_path(context, depth + 1u)) {
+        element_from_widget(widget, &context->path[depth]);
+        context->path_count = depth + 1u;
+    }
+
+    for (wui_tk_widget *c = widget->first_child; c; c = c->next_sibling) {
+        if (!c->impl.hidden) {
+            apply_widget_subtree(context, c, changed, depth + 1u);
+        }
+    }
+}
+
+void wui_tk_style_context_apply(wui_tk_style_context *context, wui_tk_widget *root) {
+    if (context) {
+        context->path_count = 0u;
+    }
+    if (root) {
+        apply_widget_subtree(context, root, false, 0u);
+    }
+}
+
+#define PART_ANCESTOR_STACK 32
+
+typedef struct css_element_list {
+    wui_tk_css_element stack[PART_ANCESTOR_STACK];
+    wui_tk_css_element *heap;
+    size_t count;
+} css_element_list;
+
+static wui_tk_css_element *element_list_items(css_element_list *list) {
+    return list->heap ? list->heap : list->stack;
+}
+
+static bool element_list_fill(css_element_list *list, const wui_tk_widget *widget) {
+    size_t count = 0u;
+    for (const wui_tk_widget *p = widget; p; p = p->parent) {
+        count++;
+    }
+    if (count > PART_ANCESTOR_STACK) {
+        list->heap = (wui_tk_css_element *)malloc(count * sizeof(*list->heap));
+        if (!list->heap) {
+            return false;
+        }
+    }
+    wui_tk_css_element *items = element_list_items(list);
+    size_t i = count;
+    for (const wui_tk_widget *p = widget; p; p = p->parent) {
+        element_from_widget(p, &items[--i]);
+    }
+    list->count = count;
+    return true;
+}
+
+static void resolve_part_style(
+    const wui_tk_widget *widget,
+    const char *class_name,
+    unsigned pseudo_flags,
+    wui_tk_css_style *out) {
+    wui_tk_css_element element = { 0 };
+    element.class_name = wui_tk_cstr(class_name);
+    css_element_list list = { 0 };
+    const wui_tk_css_element *ancestors = NULL;
+    size_t ancestor_count = 0u;
+    if (widget && element_list_fill(&list, widget)) {
+        ancestors = element_list_items(&list);
+        ancestor_count = list.count;
+    }
+    wui_tk_css_style_resolve_node(
+        wui_tk_widget_sheet(widget),
+        &element,
+        (uint32_t)pseudo_flags,
+        ancestors,
+        ancestor_count,
+        out);
+    free(list.heap);
+}
+
+wui_tk_css_style wui_tk_widget_part_style(
+    const wui_tk_widget *widget,
+    const char *class_name,
+    unsigned pseudo_flags) {
+    wui_tk_css_style style = { 0 };
+    resolve_part_style(widget, class_name, pseudo_flags, &style);
+    return style;
+}
+
+typedef struct part_table {
+    char **names;
+    uint32_t count;
+    uint32_t name_cap;
+    uint32_t *buckets;
+    uint32_t bucket_cap;
+} part_table;
+
+static part_table g_part_table = { 0 };
+static uint32_t g_part_epoch = 1u;
+
+static uint32_t part_hash(const char *name) {
+    uint32_t h = 2166136261u;
+    for (const unsigned char *p = (const unsigned char *)name; *p; p++) {
+        h ^= *p;
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static void part_bucket_insert(uint32_t *buckets, uint32_t cap, uint32_t id, uint32_t hash) {
+    uint32_t mask = cap - 1u;
+    uint32_t slot = hash & mask;
+    while (buckets[slot]) {
+        slot = (slot + 1u) & mask;
+    }
+    buckets[slot] = id;
+}
+
+static void part_log(const char *message) {
+    const wui_tk_app_identity *identity = wui_tk_app_identity_current();
+    fprintf(stderr, "%s: %s\n", (identity && identity->id[0]) ? identity->id : "ui", message);
+}
+
+static void part_abort(const char *message) {
+    part_log(message);
+    abort();
+}
+
+static bool part_table_grow(void) {
+    uint32_t cap = g_part_table.bucket_cap ? g_part_table.bucket_cap * 2u : 64u;
+    uint32_t *buckets = (uint32_t *)calloc(cap, sizeof(*buckets));
+    if (!buckets) {
+        return false;
+    }
+    for (uint32_t i = 0u; i < g_part_table.count; i++) {
+        part_bucket_insert(buckets, cap, i + 1u, part_hash(g_part_table.names[i]));
+    }
+    free(g_part_table.buckets);
+    g_part_table.buckets = buckets;
+    g_part_table.bucket_cap = cap;
+    return true;
+}
+
+wui_tk_part_id wui_tk_part_intern(const char *name) {
+    if (!name || !name[0]) {
+        return 0u;
+    }
+    uint32_t hash = part_hash(name);
+    if (g_part_table.bucket_cap) {
+        uint32_t mask = g_part_table.bucket_cap - 1u;
+        for (uint32_t slot = hash & mask; g_part_table.buckets[slot]; slot = (slot + 1u) & mask) {
+            wui_tk_part_id id = g_part_table.buckets[slot];
+            if (strcmp(g_part_table.names[id - 1u], name) == 0) {
+                return id;
+            }
+        }
+    }
+    if ((g_part_table.count + 1u) * 2u > g_part_table.bucket_cap && !part_table_grow()) {
+        part_log("out of memory growing the UI part table");
+        return 0u;
+    }
+    if (g_part_table.count == g_part_table.name_cap) {
+        uint32_t cap = g_part_table.name_cap ? g_part_table.name_cap * 2u : 32u;
+        char **names = (char **)realloc(g_part_table.names, cap * sizeof(*names));
+        if (!names) {
+            part_log("out of memory growing the UI part names");
+            return 0u;
+        }
+        g_part_table.names = names;
+        g_part_table.name_cap = cap;
+    }
+    size_t len = strlen(name);
+    char *copy = (char *)malloc(len + 1u);
+    if (!copy) {
+        part_log("out of memory copying a UI part name");
+        return 0u;
+    }
+    memcpy(copy, name, len + 1u);
+    g_part_table.names[g_part_table.count++] = copy;
+    wui_tk_part_id id = g_part_table.count;
+    part_bucket_insert(g_part_table.buckets, g_part_table.bucket_cap, id, hash);
+    return id;
+}
+
+const char *wui_tk_part_name(wui_tk_part_id part) {
+    if (part == 0u) {
         return NULL;
     }
-    if (ctx->host_sheet && !ctx->overlay_sheet) {
-        return ctx->host_sheet;
+    if (part > g_part_table.count) {
+        part_abort("unknown UI part handle");
     }
-    if (!ctx->host_sheet && ctx->overlay_sheet) {
-        return ctx->overlay_sheet;
-    }
-    if (!ctx->merged_valid) {
-        wui_tk_css_sheet_clear(&ctx->merged_sheet);
-        (void)wui_tk_css_sheet_append(&ctx->merged_sheet, ctx->host_sheet);
-        (void)wui_tk_css_sheet_append(&ctx->merged_sheet, ctx->overlay_sheet);
-        ctx->merged_valid = 1u;
-    }
-    return &ctx->merged_sheet;
+    return g_part_table.names[part - 1u];
 }
 
-static wui_tk_css_element style_element_for(const struct wui_tk_widget *w) {
-    wui_tk_css_element el;
-    el.class_name = w->class_name ? wui_tk_cstr(w->class_name) : wui_tk_cstr(w->ops ? w->ops->default_class : NULL);
-    el.id_name = wui_tk_cstr(w->id_name);
-    el.tag_name = w->tag_name ? wui_tk_cstr(w->tag_name) : wui_tk_cstr(w->ops ? w->ops->default_tag : NULL);
-    return el;
+uint32_t wui_tk_part_epoch(void) {
+    return g_part_epoch;
 }
 
-static void style_apply_recursive(
-    wui_tk_style_context *ctx,
-    const wui_tk_css_sheet *sheet,
-    struct wui_tk_widget *w,
-    size_t depth,
-    uint64_t now_ms) {
-    if (!w || w->destroyed) {
-        return;
+void wui_tk_part_shutdown(void) {
+    for (uint32_t i = 0u; i < g_part_table.count; i++) {
+        free(g_part_table.names[i]);
     }
-
-    if (depth >= ctx->path_cap) {
-        size_t next_cap = ctx->path_cap > 0u ? ctx->path_cap * 2u : 32u;
-        wui_tk_css_element *next = (wui_tk_css_element *)realloc(
-            ctx->path, next_cap * sizeof(wui_tk_css_element));
-        if (next) {
-            ctx->path = next;
-            ctx->path_cap = next_cap;
-        }
-    }
-
-    bool need_resolve = !w->style_valid || w->style_generation != ctx->generation;
-    if (need_resolve) {
-        wui_tk_css_style prev = w->style;
-        wui_tk_css_element el = style_element_for(w);
-        size_t anc_count = depth < ctx->path_cap ? depth : ctx->path_cap;
-        wui_tk_css_style_resolve_node(
-            sheet, &el, w->pseudo_flags, ctx->path, anc_count, &w->style);
-        w->style_scale = ctx->scale;
-        w->style_generation = ctx->generation;
-        w->style_valid = 1u;
-
-        if (!wui_tk_css_style_layout_eq(&prev, &w->style)) {
-            w->invalidation |= (WUI_TK_INV_MEASURE | WUI_TK_INV_LAYOUT);
-        }
-
-        uint16_t dur_ms = 0u;
-        if ((w->style.has_flags & WUI_TK_CSS_HAS_TRANSITION_DURATION) != 0u &&
-            w->style.transition_duration > 0.0f) {
-            float ms = w->style.transition_duration * 1000.0f;
-            dur_ms = ms > 65535.0f ? 65535u : (uint16_t)(ms + 0.5f);
-        }
-        wui_tk_color_anim_retarget(
-            &w->anim.bg, w->style.bg_color, (uint32_t)now_ms, dur_ms, WUI_TK_EASING_EASE_OUT_CUBIC);
-        wui_tk_color_anim_retarget(
-            &w->anim.border, w->style.border_color, (uint32_t)now_ms, dur_ms, WUI_TK_EASING_EASE_OUT_CUBIC);
-        wui_tk_color_anim_retarget(
-            &w->anim.text, w->style.text_color, (uint32_t)now_ms, dur_ms, WUI_TK_EASING_EASE_OUT_CUBIC);
-        wui_tk_scalar_anim_retarget(
-            &w->anim.opacity, wui_tk_css_effective_opacity(&w->style),
-            (uint32_t)now_ms, dur_ms, WUI_TK_EASING_EASE_OUT_CUBIC);
-    }
-
-    if (depth < ctx->path_cap) {
-        ctx->path[depth] = style_element_for(w);
-    }
-    for (struct wui_tk_widget *c = w->first_child; c; c = c->next_sibling) {
-        style_apply_recursive(ctx, sheet, c, depth + 1u, now_ms);
+    free(g_part_table.names);
+    free(g_part_table.buckets);
+    g_part_table = (part_table){ 0 };
+    if (++g_part_epoch == 0u) {
+        g_part_epoch = 1u;
     }
 }
 
-void wui_tk_style_ctx_apply(wui_tk_style_context *ctx, struct wui_tk_widget *root, uint64_t now_ms) {
-    if (!ctx || !root) {
-        return;
+static wui_tk_part_slot *find_part_slot(
+    const wui_tk_widget *widget,
+    wui_tk_part_id part,
+    unsigned pseudo_flags) {
+    for (wui_tk_part_slot *s = widget->impl.part_slots; s; s = s->next) {
+        if (s->part == part && s->pseudo == (uint32_t)pseudo_flags) {
+            return s;
+        }
     }
-    const wui_tk_css_sheet *sheet = style_ctx_effective_sheet(ctx);
-    style_apply_recursive(ctx, sheet, root, 0u, now_ms);
+    return NULL;
+}
+
+static uint64_t part_context_generation(const wui_tk_widget *widget) {
+    const wui_tk_surface *surface = wui_tk_widget_surface(widget);
+    return surface ? wui_tk_style_context_generation(&surface->impl.style) : 0u;
+}
+
+wui_tk_css_style wui_tk_widget_part(
+    const wui_tk_widget *widget,
+    wui_tk_part_id part,
+    unsigned pseudo_flags) {
+    const char *name = wui_tk_part_name(part);
+    wui_tk_css_style out = { 0 };
+    if (!widget) {
+        return out;
+    }
+    uint64_t context = part_context_generation(widget);
+    uint64_t style = widget->impl.style_generation;
+    wui_tk_part_slot *slot = find_part_slot(widget, part, pseudo_flags);
+    if (!slot) {
+        slot = (wui_tk_part_slot *)calloc(1u, sizeof(*slot));
+        if (!slot) {
+            resolve_part_style(widget, name, pseudo_flags, &out);
+            return out;
+        }
+        wui_tk_widget *owner = (wui_tk_widget *)widget;
+        slot->part = part;
+        slot->pseudo = (uint32_t)pseudo_flags;
+        slot->next = owner->impl.part_slots;
+        owner->impl.part_slots = slot;
+    }
+    if (!slot->valid || slot->context_generation != context ||
+        slot->style_generation != style) {
+        resolve_part_style(widget, name, pseudo_flags, &slot->style);
+        slot->context_generation = context;
+        slot->style_generation = style;
+        slot->valid = true;
+    }
+    return slot->style;
+}
+
+void wui_tk_widget_part_cache_stale(wui_tk_widget *widget) {
+    for (wui_tk_part_slot *s = widget->impl.part_slots; s; s = s->next) {
+        s->valid = false;
+    }
+}
+
+void wui_tk_widget_part_cache_stale_subtree(wui_tk_widget *widget) {
+    wui_tk_widget_part_cache_stale(widget);
+    for (wui_tk_widget *c = widget->first_child; c; c = c->next_sibling) {
+        wui_tk_widget_part_cache_stale_subtree(c);
+    }
+}
+
+void wui_tk_widget_part_cache_free(wui_tk_widget *widget) {
+    wui_tk_part_slot *s = widget->impl.part_slots;
+    while (s) {
+        wui_tk_part_slot *next = s->next;
+        free(s);
+        s = next;
+    }
+    widget->impl.part_slots = NULL;
+}
+
+const wui_tk_css_style *wui_tk_widget_resolved_style(const wui_tk_widget *widget) {
+    return (widget && widget->impl.style_valid) ? &widget->style : NULL;
 }

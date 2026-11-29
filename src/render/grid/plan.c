@@ -90,16 +90,13 @@ static wui_tk_plan_span span_union(wui_tk_plan_span a, wui_tk_plan_span b) {
 }
 
 static void plan_all(const struct grid_geom *g, int32_t rows, wui_tk_plan_output *out) {
+    (void)g;
     for (int32_t r = 0; r < rows; r++) {
         out->rows[r] = (wui_tk_plan_row){ .op = WUI_TK_PLAN_PAINT };
     }
     out->all = true;
     wui_tk_damage_add_all(&out->ui);
     wui_tk_damage_add_all(&out->damage);
-    if (!wui_tk_rect2i_is_empty(g->canvas)) {
-        wui_tk_damage_add(&out->ui, g->canvas);
-        wui_tk_damage_add(&out->damage, g->canvas);
-    }
 }
 
 static uint32_t key_slot(uint64_t key, uint32_t mask) {
@@ -227,7 +224,6 @@ static void plan_regions(const struct grid_geom *g, const wui_tk_plan_input *in,
     if (!ud || wui_tk_damage_is_all(ud)) {
         wui_tk_damage_add_all(&out->ui);
         if (!wui_tk_rect2i_is_empty(g->canvas)) {
-            wui_tk_damage_add(&out->ui, g->canvas);
             wui_tk_damage_add(&out->damage, g->canvas);
         }
         return;
@@ -278,8 +274,10 @@ static int32_t join_row_windows(wui_tk_plan_window *w, int32_t first, int32_t n)
 
 static void plan_windows(const struct grid_geom *g, const wui_tk_plan_input *in,
                          wui_tk_plan_output *out) {
+    bool ui_all = wui_tk_damage_is_all(&out->ui);
+    int32_t ui_count = ui_all ? (wui_tk_rect2i_is_empty(g->canvas) ? 0 : 1) : out->ui.count;
     int32_t n = 0;
-    for (int32_t r = 0; r <= g->rows && out->ui.count > 0; r++) {
+    for (int32_t r = 0; r <= g->rows && ui_count > 0; r++) {
         int32_t src = r;
         if (r < g->rows) {
             if (out->rows[r].op == WUI_TK_PLAN_PAINT) {
@@ -296,8 +294,8 @@ static void plan_windows(const struct grid_geom *g, const wui_tk_plan_input *in,
             continue;
         }
         int32_t first = n;
-        for (int32_t i = 0; i < out->ui.count; i++) {
-            wui_tk_rect2i q = out->ui.rects[i];
+        for (int32_t i = 0; i < ui_count; i++) {
+            wui_tk_rect2i q = ui_all ? g->canvas : out->ui.rects[i];
             if (q.y >= y1 || q.y + q.height <= y0) {
                 continue;
             }
@@ -337,8 +335,16 @@ void wui_tk_grid_plan_frame(const wui_tk_plan_input *in, wui_tk_plan_output *out
     plan_windows(&g, in, out);
 }
 
-static bool op_draws(uint8_t kind) {
-    return kind >= WUI_TK_OP_RECT && kind <= WUI_TK_OP_IMAGE;
+static wui_tk_rect2i op_ink_rect(const wui_tk_scene *scene, const wui_tk_scene_op *op) {
+    if (op->kind == WUI_TK_OP_GRID_TEXT) {
+        return wui_tk_scene_grid_text_ink(scene, op);
+    }
+    if ((op->flags & WUI_TK_OP_FLAG_PIXEL_COORDS) != 0u) {
+        return op->bounds_px;
+    }
+    return wui_tk_rect2i_make(
+        (int32_t)floorf(op->bounds.x), (int32_t)floorf(op->bounds.y),
+        (int32_t)ceilf(op->bounds.width), (int32_t)ceilf(op->bounds.height));
 }
 
 void wui_tk_grid_plan_ui_ink(
@@ -362,9 +368,7 @@ void wui_tk_grid_plan_ui_ink(
     for (uint32_t i = 0u; i < scene->op_count; i++) {
         const wui_tk_scene_op *op = &scene->ops[i];
         if (op->kind == WUI_TK_OP_PUSH_CLIP) {
-            wui_tk_rect2i cr = wui_tk_rect2i_make(
-                (int32_t)floorf(op->bounds.x), (int32_t)floorf(op->bounds.y),
-                (int32_t)ceilf(op->bounds.width), (int32_t)ceilf(op->bounds.height));
+            wui_tk_rect2i cr = op_ink_rect(scene, op);
             if (depth < WUI_TK_PLAN_CLIP_DEPTH) {
                 stack[depth] = clip;
                 clip = wui_tk_rect2i_intersect(clip, cr);
@@ -378,12 +382,10 @@ void wui_tk_grid_plan_ui_ink(
             }
             continue;
         }
-        if (!op_draws(op->kind)) {
+        if (!wui_tk_scene_op_draws(op)) {
             continue;
         }
-        wui_tk_rect2i ink = wui_tk_rect2i_make(
-            (int32_t)floorf(op->bounds.x), (int32_t)floorf(op->bounds.y),
-            (int32_t)ceilf(op->bounds.width), (int32_t)ceilf(op->bounds.height));
+        wui_tk_rect2i ink = op_ink_rect(scene, op);
         ink = wui_tk_rect2i_intersect(ink, clip);
         if (wui_tk_rect2i_is_empty(ink)) {
             continue;

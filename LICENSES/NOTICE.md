@@ -28,4 +28,10 @@ The `wui_tk` repository bundles or references the third-party components listed 
 
 `subprojects/accesskit-c.wrap` and `subprojects/packagefiles/accesskit-c/` define an optional Meson wrap for AccessKit C bindings when `accessibility` is enabled.
 
-- License: MIT OR Apache-2.0 (crate) with transitive Rust crate licenses documented by upstream `accesskit-c`
+- License: MIT OR Apache-2.0 (`LICENSES/accesskit-c-MIT.txt` and `LICENSES/accesskit-c-APACHE-2.0.txt`)
+- Chromium subset (`LICENSE.chromium`): BSD-3-Clause (`LICENSES/accesskit-c-BSD-3-Clause-chromium.txt`)
+- Build scripts: LGPL-2.1 (`LICENSES/accesskit-c-LGPL-2.1.txt`)
+
+## SIL Open Font License 1.1
+
+`LICENSES/OFL-1.1.txt` provides the SIL Open Font License 1.1 text for bundled font subsets such as `src/font/backends/freetype/cards_font.inc` (Adwaita Mono subset).

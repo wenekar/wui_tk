@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(wui_tk VERSION 0.0.2 LANGUAGES C CXX)
+project(wui_tk VERSION 0.0.3 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 17)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -10,6 +10,7 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+include(CheckCCompilerFlag)
 include(CMakeDependentOption)
 include(CMakePackageConfigHelpers)
 include(GNUInstallDirs)
@@ -113,21 +114,66 @@ endif()
 # ---------------------------------------------------------------------------
 # 1. base module
 # ---------------------------------------------------------------------------
-add_library(wui_tk_base STATIC
+set(WUI_TK_BASE_SOURCES
+    src/base/app_identity.c
     src/base/arena.c
     src/base/color.c
+    src/base/config.c
     src/base/damage.c
+    src/base/file.c
+    src/base/fs.c
+    src/base/grow.c
     src/base/handle.c
     src/base/hash.c
+    src/base/input/command.c
+    src/base/input/config.c
+    src/base/input/input.c
+    src/base/input/keybind.c
+    src/base/json.c
+    src/base/latency_probe.c
+    src/base/options.c
+    src/base/path.c
     src/base/png.c
+    src/base/proc.c
+    src/base/signals.c
+    src/base/srgb_tables.c
     src/base/str.c
     src/base/time.c
     src/base/unicode/scan.c
     src/base/unicode/uax29.c
     src/base/version.c
 )
+set(WUI_TK_BASE_DEPS Threads::Threads ${WUI_TK_MATH_LIB})
+if(WUI_TK_HAVE_JSON)
+    list(APPEND WUI_TK_BASE_DEPS ${WUI_TK_JSON_TARGET})
+endif()
+if(APPLE)
+    list(APPEND WUI_TK_BASE_SOURCES
+        src/base/platform/darwin/platform.c
+        src/base/platform/darwin/notify.m
+    )
+    list(APPEND WUI_TK_BASE_DEPS "-framework AppKit" "-framework CoreFoundation" "-framework Foundation" "-framework UserNotifications")
+elseif(WIN32)
+    list(APPEND WUI_TK_BASE_SOURCES src/base/platform/win32/platform.c)
+else()
+    list(APPEND WUI_TK_BASE_SOURCES src/base/platform/linux/platform.c)
+endif()
+
+add_library(wui_tk_base STATIC ${WUI_TK_BASE_SOURCES})
 add_library(wui_tk::base ALIAS wui_tk_base)
-set_source_files_properties(src/base/time.c PROPERTIES SKIP_UNITY_BUILD_INCLUSION TRUE)
+set_source_files_properties(
+    src/base/app_identity.c
+    src/base/config.c
+    src/base/file.c
+    src/base/input/config.c
+    src/base/latency_probe.c
+    src/base/options.c
+    src/base/path.c
+    src/base/proc.c
+    src/base/signals.c
+    src/base/time.c
+    PROPERTIES SKIP_UNITY_BUILD_INCLUSION TRUE
+)
 target_include_directories(wui_tk_base
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -136,7 +182,7 @@ target_include_directories(wui_tk_base
         ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 target_compile_definitions(wui_tk_base PUBLIC ${WUI_TK_PUBLIC_DEFINES})
-target_link_libraries(wui_tk_base PUBLIC ${WUI_TK_MATH_LIB})
+target_link_libraries(wui_tk_base PUBLIC ${WUI_TK_BASE_DEPS})
 wui_tk_apply_strict_flags(wui_tk_base)
 
 # ---------------------------------------------------------------------------
@@ -144,6 +190,7 @@ wui_tk_apply_strict_flags(wui_tk_base)
 # ---------------------------------------------------------------------------
 add_library(wui_tk_scene STATIC
     src/scene/anim.c
+    src/scene/damage_tracker.c
     src/scene/palette.c
     src/scene/scene.c
     src/scene/shadow.c
@@ -156,6 +203,10 @@ target_include_directories(wui_tk_scene
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
+check_c_compiler_flag("-ffp-contract=off" WUI_TK_HAVE_FP_CONTRACT_OFF)
+if(WUI_TK_HAVE_FP_CONTRACT_OFF)
+    target_compile_options(wui_tk_scene PRIVATE -ffp-contract=off)
+endif()
 target_link_libraries(wui_tk_scene PUBLIC wui_tk::base ${WUI_TK_MATH_LIB})
 wui_tk_apply_strict_flags(wui_tk_scene)
 
@@ -164,8 +215,19 @@ wui_tk_apply_strict_flags(wui_tk_scene)
 # ---------------------------------------------------------------------------
 set(WUI_TK_FONT_SOURCES
     src/font/atlas.c
+    src/font/cell_draw.c
+    src/font/cell_font.c
+    src/font/fc_dl.c
     src/font/font.c
+    src/font/glyph/cache.c
+    src/font/glyph/glyph_mem.c
+    src/font/glyph/intern.c
+    src/font/glyph/layout.c
+    src/font/glyph/run.c
+    src/font/glyph/tile.c
     src/font/grid_cache.c
+    src/font/hinting.c
+    src/font/settings.c
 )
 set(WUI_TK_FONT_DEPS Threads::Threads ${WUI_TK_MATH_LIB})
 set(WUI_TK_FONT_DEFINES "")
@@ -174,7 +236,10 @@ if(WUI_TK_FONT_BACKEND_RESOLVED STREQUAL "coretext")
     if(NOT APPLE)
         message(FATAL_ERROR "CoreText font backend requires macOS")
     endif()
-    list(APPEND WUI_TK_FONT_SOURCES src/font/backend_coretext.m)
+    list(APPEND WUI_TK_FONT_SOURCES
+        src/font/backend_coretext.m
+        src/font/backends/coretext.m
+    )
     list(APPEND WUI_TK_FONT_DEFINES WUI_TK_USE_CORETEXT=1)
     find_package(harfbuzz QUIET)
     if(TARGET harfbuzz::harfbuzz)
@@ -192,8 +257,22 @@ elseif(WUI_TK_FONT_BACKEND_RESOLVED STREQUAL "directwrite")
     list(APPEND WUI_TK_FONT_DEFINES WUI_TK_USE_DIRECTWRITE=1)
     list(APPEND WUI_TK_FONT_DEPS dwrite)
 else()
-    list(APPEND WUI_TK_FONT_SOURCES src/font/backend_ft.c)
-    set_source_files_properties(src/font/backend_ft.c PROPERTIES SKIP_UNITY_BUILD_INCLUSION TRUE)
+    list(APPEND WUI_TK_FONT_SOURCES
+        src/font/backend_ft.c
+        src/font/backends/freetype/blit.c
+        src/font/backends/freetype/face.c
+        src/font/backends/freetype/fallback.c
+        src/font/backends/freetype/freetype.c
+        src/font/backends/freetype/shape.c
+    )
+    set_source_files_properties(
+        src/font/backend_ft.c
+        src/font/backends/freetype/face.c
+        src/font/backends/freetype/fallback.c
+        src/font/backends/freetype/freetype.c
+        src/font/backends/freetype/shape.c
+        PROPERTIES SKIP_UNITY_BUILD_INCLUSION TRUE
+    )
     find_package(Freetype QUIET)
     if(TARGET Freetype::Freetype)
         list(APPEND WUI_TK_FONT_DEPS Freetype::Freetype)
@@ -250,16 +329,25 @@ if(WUI_TK_ENABLE_CPU_RENDER)
         src/render/cpu/kernels.c
         src/render/cpu/pair_lut.c
         src/render/cpu/scene_paint.c
-        src/render/cpu/srgb_tables.c
     )
 endif()
 
 if(WUI_TK_ENABLE_CELL_GRID)
     list(APPEND WUI_TK_RENDER_SOURCES
+        src/render/cpu/decor.c
+        src/render/gpu/grid_build.c
+        src/render/grid/draw.c
         src/render/grid/plan.c
         src/render/grid/scratch.c
         src/render/grid/surface.c
     )
+    if(WUI_TK_ENABLE_CPU_RENDER)
+        list(APPEND WUI_TK_RENDER_SOURCES
+            src/render/cpu/cell_cache.c
+            src/render/cpu/pool.c
+            src/render/cpu/raster.c
+        )
+    endif()
 endif()
 
 if(APPLE)
@@ -271,6 +359,7 @@ if(APPLE)
             "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_metal.py"
             "${CMAKE_CURRENT_SOURCE_DIR}/src/render/gpu/metal/shaders.metal"
             "${WUI_TK_METAL_HDR}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src"
         DEPENDS
             "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_metal.py"
             "${CMAKE_CURRENT_SOURCE_DIR}/src/render/gpu/metal/shaders.metal"
@@ -326,6 +415,37 @@ elseif(WUI_TK_ENABLE_VULKAN)
         src/render/gpu/vulkan/frame.c
         src/render/gpu/vulkan/swapchain.c
     )
+    if(WUI_TK_ENABLE_CELL_GRID)
+        set(WUI_TK_GRID_SPV_HDR "${CMAKE_CURRENT_BINARY_DIR}/generated/render/gpu/vulkan/vulkan_grid_shaders_spv.h")
+        set(WUI_TK_GRID_SPV_WORKDIR "${CMAKE_CURRENT_BINARY_DIR}/spv_grid")
+        add_custom_command(
+            OUTPUT "${WUI_TK_GRID_SPV_HDR}"
+            COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/generated/render/gpu/vulkan"
+            COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_spirv.py"
+                "${WUI_TK_GLSLC_EXECUTABLE}"
+                "${WUI_TK_GRID_SPV_HDR}"
+                "${WUI_TK_GRID_SPV_WORKDIR}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/vulkan_shaders/glyph.vert"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/vulkan_shaders/glyph.frag"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/vulkan_shaders/shape.vert"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/vulkan_shaders/shape.frag"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/vulkan_shaders/copy.frag"
+            DEPENDS
+                "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_spirv.py"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/vulkan_shaders/glyph.vert"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/vulkan_shaders/glyph.frag"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/vulkan_shaders/shape.vert"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/vulkan_shaders/shape.frag"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/vulkan_shaders/copy.frag"
+            COMMENT "Compiling cell-grid GLSL shaders to SPIR-V header"
+            VERBATIM
+        )
+        list(APPEND WUI_TK_RENDER_SOURCES
+            "${WUI_TK_GRID_SPV_HDR}"
+            src/render/gpu/vulkan/grid_frame.c
+        )
+    endif()
     list(APPEND WUI_TK_RENDER_PRIVATE_INCLUDES "${CMAKE_CURRENT_BINARY_DIR}/generated")
     # Header-only Vulkan dependency (device.c loads libvulkan dynamically via dlopen/LoadLibrary).
     add_library(wui_tk_vk_headers INTERFACE)
@@ -348,26 +468,68 @@ target_include_directories(wui_tk_render
         ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 target_link_libraries(wui_tk_render PUBLIC wui_tk::font wui_tk::scene wui_tk::base ${WUI_TK_RENDER_DEPS})
+target_compile_options(wui_tk_render PRIVATE $<$<C_COMPILER_ID:GNU,Clang,AppleClang>:-ffp-contract=off>)
 wui_tk_apply_strict_flags(wui_tk_render)
 
 # ---------------------------------------------------------------------------
 # 5. ui module
 # ---------------------------------------------------------------------------
+set(WUI_TK_CORE_CSS_HDR "${CMAKE_CURRENT_BINARY_DIR}/generated/ui/wui_tk_core_css.h")
+add_custom_command(
+    OUTPUT "${WUI_TK_CORE_CSS_HDR}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/generated/ui"
+    COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_css.py"
+        "kWuiTkCoreCss"
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/ui/core.css"
+        "${WUI_TK_CORE_CSS_HDR}"
+    DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_css.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/ui/core.css"
+    COMMENT "Embedding default core.css stylesheet"
+    VERBATIM
+)
+
 add_library(wui_tk_ui STATIC
+    "${WUI_TK_CORE_CSS_HDR}"
+    src/ui/accessibility.c
+    src/ui/anchor.c
     src/ui/audit.c
+    src/ui/box.c
     src/ui/chrome.c
     src/ui/css.c
+    src/ui/debug.c
     src/ui/describe.c
     src/ui/imm_context.c
     src/ui/imm_slice.c
     src/ui/imm_widgets.c
     src/ui/layout.c
     src/ui/look.c
+    src/ui/paint.c
     src/ui/paint_controls.c
     src/ui/script.c
     src/ui/style_context.c
     src/ui/surface.c
+    src/ui/text_select.c
     src/ui/widget.c
+    src/ui/widgets/button.c
+    src/ui/widgets/dropdown.c
+    src/ui/widgets/icon.c
+    src/ui/widgets/input.c
+    src/ui/widgets/label.c
+    src/ui/widgets/list.c
+    src/ui/widgets/menu.c
+    src/ui/widgets/palette.c
+    src/ui/widgets/progress.c
+    src/ui/widgets/scrollview.c
+    src/ui/widgets/slider.c
+    src/ui/widgets/spinner.c
+    src/ui/widgets/tab_preview.c
+    src/ui/widgets/toggle.c
+    src/ui/widgets/tabbar/geometry.c
+    src/ui/widgets/tabbar/scene.c
+    src/ui/widgets/tabbar/style.c
+    src/ui/widgets/tabbar/tabbar.c
 )
 add_library(wui_tk::ui ALIAS wui_tk_ui)
 set_source_files_properties(src/ui/script.c PROPERTIES SKIP_UNITY_BUILD_INCLUSION TRUE)
@@ -376,6 +538,8 @@ target_include_directories(wui_tk_ui
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
     PRIVATE
+        "${CMAKE_CURRENT_BINARY_DIR}/generated/ui"
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/ui
         ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 set(WUI_TK_UI_DEPS ${WUI_TK_MATH_LIB})
@@ -428,8 +592,54 @@ endif()
 
 # host_yasl compiles as a full YASL adapter when WUI_TK_ENABLE_HOST_YASL=ON
 # or as a lightweight WUI_TK_ERR_UNSUPPORTED stub when OFF.
-add_library(wui_tk_host_yasl STATIC src/host/yasl/host_yasl.c)
+set(WUI_TK_HOST_YASL_SOURCES
+    src/host/yasl/host_yasl.c
+    src/host/yasl/watch.c
+    src/host/yasl/worker.c
+)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    list(APPEND WUI_TK_HOST_YASL_SOURCES src/host/yasl/watch_inotify.c)
+else()
+    list(APPEND WUI_TK_HOST_YASL_SOURCES src/host/yasl/watch_stub.c)
+endif()
+if(WUI_TK_ENABLE_HOST_YASL)
+    list(APPEND WUI_TK_HOST_YASL_SOURCES
+        src/host/yasl/debug.c
+        src/host/yasl/debug_cmd.c
+        src/host/yasl/debug_server.c
+        src/host/yasl/desktop.c
+        src/host/yasl/drop.c
+        src/host/yasl/host.c
+        src/host/yasl/native_input.c
+        src/host/yasl/stats.c
+        src/host/yasl/ui.c
+        src/host/yasl/ui_accessibility.c
+        src/host/yasl/ui_draw.c
+        src/host/yasl/ui_input.c
+        src/host/yasl/ui_menu.c
+        src/host/yasl/ui_root.c
+        src/host/yasl/ui_route.c
+        src/host/yasl/window.c
+    )
+    if(APPLE)
+        list(APPEND WUI_TK_HOST_YASL_SOURCES src/host/yasl/metal.m)
+    elseif(TARGET wui_tk_vk_headers)
+        list(APPEND WUI_TK_HOST_YASL_SOURCES src/host/yasl/vulkan.c)
+    else()
+        list(APPEND WUI_TK_HOST_YASL_SOURCES src/host/yasl/gpu_none.c)
+    endif()
+    if(WUI_TK_ENABLE_ACCESSIBILITY)
+        list(APPEND WUI_TK_HOST_YASL_SOURCES src/host/yasl/accessibility/accessibility.c)
+    endif()
+endif()
+add_library(wui_tk_host_yasl STATIC ${WUI_TK_HOST_YASL_SOURCES})
 add_library(wui_tk::host_yasl ALIAS wui_tk_host_yasl)
+set_source_files_properties(
+    src/host/yasl/watch.c
+    src/host/yasl/watch_inotify.c
+    src/host/yasl/worker.c
+    PROPERTIES SKIP_UNITY_BUILD_INCLUSION TRUE
+)
 target_include_directories(wui_tk_host_yasl
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -437,14 +647,32 @@ target_include_directories(wui_tk_host_yasl
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
-set(WUI_TK_HOST_YASL_DEPS "")
+set(WUI_TK_HOST_YASL_DEPS Threads::Threads)
 if(WUI_TK_ENABLE_HOST_YASL)
+    list(APPEND WUI_TK_HOST_YASL_DEPS ${WUI_TK_MATH_LIB})
     if(PkgConfig_FOUND)
         pkg_check_modules(WUI_TK_YASL REQUIRED IMPORTED_TARGET yasl)
         list(APPEND WUI_TK_HOST_YASL_DEPS PkgConfig::WUI_TK_YASL)
     else()
         find_package(yasl REQUIRED)
         list(APPEND WUI_TK_HOST_YASL_DEPS yasl::yasl)
+    endif()
+    if(APPLE)
+        list(APPEND WUI_TK_HOST_YASL_DEPS "-framework AppKit" "-framework Metal" "-framework QuartzCore" "-framework CoreGraphics" "-framework Foundation")
+    elseif(TARGET wui_tk_vk_headers)
+        list(APPEND WUI_TK_HOST_YASL_DEPS wui_tk_vk_headers)
+    endif()
+    if(WUI_TK_ENABLE_ACCESSIBILITY)
+        target_compile_definitions(wui_tk_host_yasl PRIVATE WUI_TK_ENABLE_ACCESSIBILITY=1)
+        if(TARGET accesskit_c)
+            list(APPEND WUI_TK_HOST_YASL_DEPS accesskit_c)
+        elseif(PkgConfig_FOUND)
+            pkg_check_modules(WUI_TK_ACCESSKIT REQUIRED IMPORTED_TARGET accesskit-c-0.23)
+            list(APPEND WUI_TK_HOST_YASL_DEPS PkgConfig::WUI_TK_ACCESSKIT)
+        endif()
+        if(WUI_TK_DL_LIB)
+            list(APPEND WUI_TK_HOST_YASL_DEPS ${WUI_TK_DL_LIB})
+        endif()
     endif()
 endif()
 target_link_libraries(wui_tk_host_yasl
@@ -512,11 +740,90 @@ if(WUI_TK_BUILD_TESTS)
     wui_tk_apply_strict_flags(wui_tk_test_core)
     add_test(NAME wui_tk_core COMMAND wui_tk_test_core)
 
+    add_executable(wui_tk_test_text_break tests/core/text_break_test.c)
+    target_link_libraries(wui_tk_test_text_break PRIVATE wui_tk::base)
+    wui_tk_apply_strict_flags(wui_tk_test_text_break)
+    add_test(NAME wui_tk_text_break COMMAND wui_tk_test_text_break)
+
+    if(NOT WIN32)
+        add_executable(wui_tk_test_app_identity tests/util/app_identity_test.c)
+        target_link_libraries(wui_tk_test_app_identity PRIVATE wui_tk::base)
+        wui_tk_apply_strict_flags(wui_tk_test_app_identity)
+        add_test(NAME wui_tk_app_identity COMMAND wui_tk_test_app_identity)
+
+        if(WUI_TK_HAVE_JSON)
+            add_executable(wui_tk_test_json tests/util/json_test.c)
+            target_link_libraries(wui_tk_test_json PRIVATE wui_tk::base ${WUI_TK_JSON_TARGET})
+            wui_tk_apply_strict_flags(wui_tk_test_json)
+            add_test(NAME wui_tk_json COMMAND wui_tk_test_json)
+        endif()
+
+        add_executable(wui_tk_test_options tests/util/options_test.c)
+        target_link_libraries(wui_tk_test_options PRIVATE wui_tk::base)
+        wui_tk_apply_strict_flags(wui_tk_test_options)
+        add_test(NAME wui_tk_options COMMAND wui_tk_test_options)
+
+        add_executable(wui_tk_test_proc tests/util/proc_test.c)
+        target_link_libraries(wui_tk_test_proc PRIVATE wui_tk::base)
+        wui_tk_apply_strict_flags(wui_tk_test_proc)
+        add_test(NAME wui_tk_proc COMMAND wui_tk_test_proc)
+
+        add_executable(wui_tk_test_latency_probe tests/loop/latency_probe_test.c)
+        target_link_libraries(wui_tk_test_latency_probe PRIVATE wui_tk::base Threads::Threads)
+        wui_tk_apply_strict_flags(wui_tk_test_latency_probe)
+        add_test(NAME wui_tk_latency_probe COMMAND wui_tk_test_latency_probe)
+
+        add_executable(wui_tk_test_input tests/input/input_test.c)
+        target_link_libraries(wui_tk_test_input PRIVATE wui_tk::base)
+        wui_tk_apply_strict_flags(wui_tk_test_input)
+        add_test(NAME wui_tk_input COMMAND wui_tk_test_input)
+
+        if(WUI_TK_ENABLE_HOST_YASL)
+            add_executable(wui_tk_test_watch tests/loop/watch_test.c)
+            target_link_libraries(wui_tk_test_watch PRIVATE wui_tk::host_yasl ${WUI_TK_HOST_YASL_DEPS})
+            wui_tk_apply_strict_flags(wui_tk_test_watch)
+            add_test(NAME wui_tk_watch COMMAND wui_tk_test_watch)
+
+            add_executable(wui_tk_test_worker tests/loop/worker_test.c)
+            target_link_libraries(wui_tk_test_worker PRIVATE wui_tk::host_yasl ${WUI_TK_HOST_YASL_DEPS} Threads::Threads)
+            wui_tk_apply_strict_flags(wui_tk_test_worker)
+            add_test(NAME wui_tk_worker COMMAND wui_tk_test_worker)
+
+            foreach(WUI_TK_YASL_TEST IN ITEMS
+                host_registry
+                host_veto
+                stats
+                window_present
+                ui_input
+                text_menu
+                native_input
+                key_route
+                drop_route
+                drop_route_regress
+            )
+                add_executable(wui_tk_test_yasl_${WUI_TK_YASL_TEST} tests/host_yasl/${WUI_TK_YASL_TEST}_test.c)
+                target_link_libraries(wui_tk_test_yasl_${WUI_TK_YASL_TEST} PRIVATE wui_tk::host_yasl ${WUI_TK_HOST_YASL_DEPS})
+                wui_tk_apply_strict_flags(wui_tk_test_yasl_${WUI_TK_YASL_TEST})
+                add_test(NAME wui_tk_yasl_${WUI_TK_YASL_TEST} COMMAND wui_tk_test_yasl_${WUI_TK_YASL_TEST})
+            endforeach()
+        endif()
+    endif()
+
     add_executable(wui_tk_test_scene tests/scene/test_scene.c)
     target_include_directories(wui_tk_test_scene PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(wui_tk_test_scene PRIVATE wui_tk::scene)
     wui_tk_apply_strict_flags(wui_tk_test_scene)
     add_test(NAME wui_tk_scene COMMAND wui_tk_test_scene)
+
+    add_executable(wui_tk_test_anim tests/scene/anim_test.c)
+    target_link_libraries(wui_tk_test_anim PRIVATE wui_tk::scene ${WUI_TK_MATH_LIB})
+    wui_tk_apply_strict_flags(wui_tk_test_anim)
+    add_test(NAME wui_tk_anim COMMAND wui_tk_test_anim)
+
+    add_executable(wui_tk_test_scene_px tests/scene/scene_px_test.c)
+    target_link_libraries(wui_tk_test_scene_px PRIVATE wui_tk::scene)
+    wui_tk_apply_strict_flags(wui_tk_test_scene_px)
+    add_test(NAME wui_tk_scene_px COMMAND wui_tk_test_scene_px)
 
     add_executable(wui_tk_test_font tests/font/test_font.c)
     target_include_directories(wui_tk_test_font PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -530,11 +837,94 @@ if(WUI_TK_BUILD_TESTS)
     wui_tk_apply_strict_flags(wui_tk_test_render)
     add_test(NAME wui_tk_render COMMAND wui_tk_test_render)
 
+    if(WUI_TK_ENABLE_CPU_RENDER)
+        add_executable(wui_tk_test_render_kernels tests/render/kernels_test.c)
+        target_include_directories(wui_tk_test_render_kernels PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+        target_link_libraries(wui_tk_test_render_kernels PRIVATE wui_tk::render)
+        wui_tk_apply_strict_flags(wui_tk_test_render_kernels)
+        add_test(NAME wui_tk_render_kernels COMMAND wui_tk_test_render_kernels)
+    endif()
+
+    if(WUI_TK_ENABLE_CELL_GRID)
+        add_executable(wui_tk_test_render_gpu_build tests/render/gpu_build_test.c)
+        target_include_directories(wui_tk_test_render_gpu_build PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+        target_link_libraries(wui_tk_test_render_gpu_build PRIVATE wui_tk::render)
+        wui_tk_apply_strict_flags(wui_tk_test_render_gpu_build)
+        add_test(NAME wui_tk_render_gpu_build COMMAND wui_tk_test_render_gpu_build)
+
+        add_executable(wui_tk_test_render_plan_ink tests/render/plan_ink_test.c)
+        target_link_libraries(wui_tk_test_render_plan_ink PRIVATE wui_tk::render)
+        wui_tk_apply_strict_flags(wui_tk_test_render_plan_ink)
+        add_test(NAME wui_tk_render_plan_ink COMMAND wui_tk_test_render_plan_ink)
+    endif()
+
+    if(WUI_TK_ENABLE_CELL_GRID AND WUI_TK_ENABLE_CPU_RENDER)
+        add_executable(wui_tk_test_render_pool tests/render/pool_test.c)
+        target_include_directories(wui_tk_test_render_pool PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+        target_link_libraries(wui_tk_test_render_pool PRIVATE wui_tk::render Threads::Threads)
+        wui_tk_apply_strict_flags(wui_tk_test_render_pool)
+        add_test(NAME wui_tk_render_pool COMMAND wui_tk_test_render_pool)
+
+        add_executable(wui_tk_test_render_scene tests/render/scene_test.c)
+        target_include_directories(wui_tk_test_render_scene PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+        target_link_libraries(wui_tk_test_render_scene PRIVATE wui_tk::render)
+        wui_tk_apply_strict_flags(wui_tk_test_render_scene)
+        add_test(NAME wui_tk_render_scene COMMAND wui_tk_test_render_scene)
+    endif()
+
     add_executable(wui_tk_test_ui tests/ui/test_ui.c)
     target_include_directories(wui_tk_test_ui PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(wui_tk_test_ui PRIVATE wui_tk::wui_tk)
     wui_tk_apply_strict_flags(wui_tk_test_ui)
     add_test(NAME wui_tk_ui COMMAND wui_tk_test_ui)
+
+    function(wui_tk_add_ui_test name src)
+        add_executable(${name} ${src})
+        target_link_libraries(${name} PRIVATE wui_tk::ui ${WUI_TK_MATH_LIB} ${CMAKE_DL_LIBS})
+        wui_tk_apply_strict_flags(${name})
+        add_test(NAME ${name} COMMAND ${name})
+    endfunction()
+
+    wui_tk_add_ui_test(wui_tk_ui_css_parser tests/ui/css/parser_test.c)
+    wui_tk_add_ui_test(wui_tk_ui_css_selector tests/ui/css/selector_test.c)
+    wui_tk_add_ui_test(wui_tk_ui_css_lookup tests/ui/css/lookup_test.c)
+    wui_tk_add_ui_test(wui_tk_ui_anchor tests/ui/anchor_test.c)
+    wui_tk_add_ui_test(wui_tk_ui_drag_event tests/ui/drag_event_test.c)
+    wui_tk_add_ui_test(wui_tk_ui_text_select tests/ui/text_select_test.c)
+    wui_tk_add_ui_test(wui_tk_ui_widget tests/ui/widget_test.c)
+    wui_tk_add_ui_test(wui_tk_ui_box tests/ui/box_test.c)
+    wui_tk_add_ui_test(wui_tk_ui_focus tests/ui/focus_test.c)
+    wui_tk_add_ui_test(wui_tk_ui_dispatch tests/ui/dispatch_test.c)
+    wui_tk_add_ui_test(wui_tk_ui_surface tests/ui/surface_test.c)
+    wui_tk_add_ui_test(wui_tk_ui_style_context tests/ui/style_context_test.c)
+    wui_tk_add_ui_test(wui_tk_ui_part_handle tests/ui/part_handle_test.c)
+    wui_tk_add_ui_test(wui_tk_ui_paint tests/ui/paint_test.c)
+    wui_tk_add_ui_test(wui_tk_ui_transition tests/ui/transition_test.c)
+    wui_tk_add_ui_test(wui_tk_ui_typed_widgets tests/ui/typed_widgets_test.c)
+    wui_tk_add_ui_test(wui_tk_ui_core_contract tests/ui/core_contract_test.c)
+    wui_tk_add_ui_test(wui_tk_ui_model_contract tests/ui/model_contract_test.c)
+    wui_tk_add_ui_test(wui_tk_ui_acceptance tests/ui/acceptance_test.c)
+    wui_tk_add_ui_test(wui_tk_ui_accessibility tests/ui/accessibility_test.c)
+    wui_tk_add_ui_test(wui_tk_ui_debug tests/ui/debug_test.c)
+    wui_tk_add_ui_test(wui_tk_ui_view_oom tests/ui/view_oom_test.c)
+    wui_tk_add_ui_test(wui_tk_ui_look_catalog tests/ui/look_catalog_test.c)
+    wui_tk_add_ui_test(wui_tk_ui_widgets_controls tests/ui/widgets/controls_test.c)
+    wui_tk_add_ui_test(wui_tk_ui_widgets_dropdown tests/ui/widgets/dropdown_test.c)
+    wui_tk_add_ui_test(wui_tk_ui_widgets_input tests/ui/widgets/input_test.c)
+    wui_tk_add_ui_test(wui_tk_ui_widgets_input_oom tests/ui/widgets/input_oom_test.c)
+    wui_tk_add_ui_test(wui_tk_ui_widgets_label tests/ui/widgets/label_test.c)
+    wui_tk_add_ui_test(wui_tk_ui_widgets_list tests/ui/widgets/list_test.c)
+    wui_tk_add_ui_test(wui_tk_ui_widgets_menu tests/ui/widgets/menu_test.c)
+    wui_tk_add_ui_test(wui_tk_ui_widgets_palette tests/ui/widgets/palette_test.c)
+    wui_tk_add_ui_test(wui_tk_ui_widgets_scrollview tests/ui/widgets/scrollview_test.c)
+    wui_tk_add_ui_test(wui_tk_ui_widgets_toggle tests/ui/widgets/toggle_test.c)
+
+    if(WUI_TK_ENABLE_CPU_RENDER)
+        add_executable(wui_tk_ui_css_clipping tests/ui/css/clipping_test.c)
+        target_link_libraries(wui_tk_ui_css_clipping PRIVATE wui_tk::ui wui_tk::render ${WUI_TK_MATH_LIB})
+        wui_tk_apply_strict_flags(wui_tk_ui_css_clipping)
+        add_test(NAME wui_tk_ui_css_clipping COMMAND wui_tk_ui_css_clipping)
+    endif()
 
     add_executable(wui_tk_test_cxx tests/ffi/test_cxx.cpp)
     target_link_libraries(wui_tk_test_cxx PRIVATE wui_tk::wui_tk)

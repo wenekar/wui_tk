@@ -1,0 +1,318 @@
+/* Retained button widget implementation. */
+
+#include "ui_internal.h"
+
+#include "wui_tk/accessibility.h"
+#include "wui_tk/unicode.h"
+#include "wui_tk/widgets.h"
+
+#include <limits.h>
+#include <stdlib.h>
+#include <string.h>
+
+enum {
+    BUTTON_DISABLED = 1u << 0,
+    BUTTON_PRESSED  = 1u << 1,
+    BUTTON_HOVERED  = 1u << 2,
+    BUTTON_FOCUSED  = 1u << 3
+};
+
+static wui_tk_grid_text_style button_style(const wui_tk_button *button) {
+    return wui_tk_widget_text_style(&button->widget.style_scale);
+}
+
+static const wui_tk_css_scale_ctx *button_scale_ctx(const wui_tk_button *button) {
+    return &button->widget.style_scale;
+}
+
+static wui_tk_vec2i button_measure(
+    const wui_tk_widget *widget,
+    wui_tk_constraints constraints) {
+    const wui_tk_button *button = widget
+        ? WUI_TK_CONTAINER_OF(widget, const wui_tk_button, widget) : NULL;
+    if (!button) {
+        return wui_tk_vec2i_make(0, 0);
+    }
+    wui_tk_grid_text_style style = button_style(button);
+    const wui_tk_css_scale_ctx *ctx = button_scale_ctx(button);
+    wui_tk_insets2i pad = wui_tk_css_ctx_insets(ctx, widget->style.padding, 0);
+    wui_tk_vec2i extent = wui_tk_insets2i_extent(pad);
+    int32_t border = wui_tk_widget_border_width(widget);
+    const char *text = wui_tk_button_text(button);
+    wui_tk_vec2i natural = wui_tk_vec2i_make(
+        wui_tk_sat_i32((int64_t)wui_tk_utf8_run_cells(wui_tk_cstr(text)) *
+                       style.advance + extent.x + 2 * (int64_t)border),
+        wui_tk_sat_i32((int64_t)style.cell_h + extent.y + 2 * (int64_t)border));
+    return wui_tk_constraints_clamp(constraints, natural);
+}
+
+static void button_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint) {
+    const wui_tk_button *button = widget
+        ? WUI_TK_CONTAINER_OF(widget, const wui_tk_button, widget) : NULL;
+    if (!button || !paint) {
+        return;
+    }
+    wui_tk_rect2i bounds = wui_tk_paint_bounds(paint);
+    const wui_tk_css_scale_ctx *ctx = button_scale_ctx(button);
+    wui_tk_color base_fg = (widget->style.has_flags & WUI_TK_CSS_HAS_TEXT_COLOR) != 0u
+        ? widget->style.text_color
+        : wui_tk_rgba(255u, 255u, 255u, 255u);
+    wui_tk_color fg = wui_tk_color_opacity(base_fg, wui_tk_css_effective_opacity(&widget->style));
+    wui_tk_paint_box_style box = wui_tk_paint_box_style_of(&widget->style, ctx);
+    wui_tk_rect2i fill = {0};
+    if (!wui_tk_paint_box(paint, bounds, &box, &fill)) {
+        return;
+    }
+    bool bordered = box.border_width > 0 && box.border_color.a > 0u;
+    if (!bordered && (button->state.flags & BUTTON_FOCUSED) != 0u) {
+        wui_tk_paint_rect_stroke(paint, bounds, 1, fg);
+    }
+
+    const char *text = wui_tk_button_text(button);
+    if (!text[0] || wui_tk_rect2i_is_empty(fill)) {
+        return;
+    }
+    wui_tk_grid_text_style style = button_style(button);
+    wui_tk_insets2i pad = wui_tk_css_ctx_insets(ctx, widget->style.padding, 0);
+    wui_tk_rect2i content = wui_tk_rect2i_apply_insets(fill, pad);
+    int32_t cap = (style.advance > 0 && content.width > 0)
+        ? (content.width / style.advance) : 0;
+    size_t len = wui_tk_utf8_fit_cells(wui_tk_cstr(text), cap);
+    if (len == 0u) {
+        return;
+    }
+    int32_t cells = wui_tk_utf8_run_cells(wui_tk_str_from(text, len));
+    wui_tk_vec2i extent = wui_tk_vec2i_make(cells * style.advance, style.cell_h);
+    wui_tk_rect2i trect = wui_tk_rect2i_make(
+        wui_tk_sat_i32((int64_t)content.x + wui_tk_half_up((int64_t)content.width - extent.x)),
+        wui_tk_sat_i32((int64_t)content.y + wui_tk_half_up((int64_t)content.height - extent.y)),
+        extent.x,
+        extent.y);
+    wui_tk_paint_text(paint, trect, style, fg, wui_tk_str_from(text, len));
+}
+
+static bool button_set_state(wui_tk_button *button, unsigned state) {
+    if (button->state.flags == state) {
+        return false;
+    }
+    button->state.flags = state;
+    unsigned pseudo = 0u;
+    if ((state & BUTTON_HOVERED) != 0u) pseudo |= WUI_TK_CSS_PSEUDO_HOVER;
+    if ((state & BUTTON_PRESSED) != 0u) pseudo |= WUI_TK_CSS_PSEUDO_ACTIVE;
+    if ((state & BUTTON_FOCUSED) != 0u) pseudo |= WUI_TK_CSS_PSEUDO_FOCUS;
+    if ((state & BUTTON_DISABLED) != 0u) pseudo |= WUI_TK_CSS_PSEUDO_DISABLED;
+    wui_tk_widget_set_style_pseudo(&button->widget, pseudo);
+    wui_tk_widget_invalidate_flags(&button->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+    return true;
+}
+
+static void button_clicked(wui_tk_button *button) {
+    wui_tk_action act = {0};
+    act.kind = WUI_TK_ACTION_ACTIVATE;
+    act.id = button->state.action_id;
+    act.index = -1;
+    wui_tk_widget_notify(&button->widget, act);
+}
+
+static bool button_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
+    wui_tk_button *button = widget
+        ? WUI_TK_CONTAINER_OF(widget, wui_tk_button, widget) : NULL;
+    if (!button || !event) {
+        return false;
+    }
+
+    if (event->kind == WUI_TK_EVENT_CAPTURE_LOST) {
+        button_set_state(button, button->state.flags & ~BUTTON_PRESSED);
+        return true;
+    }
+    if ((button->state.flags & BUTTON_DISABLED) != 0u) {
+        return false;
+    }
+    if (event->kind == WUI_TK_EVENT_FOCUS_IN) {
+        button_set_state(button, button->state.flags | BUTTON_FOCUSED);
+        return true;
+    }
+    if (event->kind == WUI_TK_EVENT_FOCUS_OUT) {
+        button_set_state(button, button->state.flags & ~(BUTTON_FOCUSED | BUTTON_PRESSED));
+        return true;
+    }
+    if (event->kind == WUI_TK_EVENT_KEY) {
+        const wui_tk_key_event *key = &event->data.key;
+        if (key->key != WUI_TK_UI_KEY_ENTER &&
+            !(key->key == WUI_TK_UI_KEY_CHAR && key->text == ' ')) {
+            return false;
+        }
+        if (key->action == WUI_TK_UI_KEY_PRESS) {
+            button_clicked(button);
+        }
+        return true;
+    }
+    if (event->kind != WUI_TK_EVENT_POINTER) {
+        return false;
+    }
+
+    const wui_tk_pointer_event *pointer = &event->data.pointer;
+    bool inside = wui_tk_rect2i_contains(button->widget.bounds, pointer->pos);
+    switch (pointer->kind) {
+    case WUI_TK_POINTER_MOTION: {
+        unsigned state = button->state.flags;
+        if (inside) state |= BUTTON_HOVERED;
+        else state &= ~BUTTON_HOVERED;
+        button_set_state(button, state);
+        return false;
+    }
+    case WUI_TK_POINTER_LEAVE:
+        button_set_state(button, button->state.flags & ~BUTTON_HOVERED);
+        return false;
+    case WUI_TK_POINTER_PRESS:
+        if (!inside || pointer->button != 0u) {
+            return false;
+        }
+        button_set_state(button, button->state.flags | BUTTON_PRESSED);
+        wui_tk_widget_focus(widget);
+        wui_tk_widget_capture_pointer(widget);
+        return true;
+    case WUI_TK_POINTER_RELEASE: {
+        if (pointer->button != 0u) {
+            return false;
+        }
+        wui_tk_widget_release_pointer(widget);
+        bool activate = inside && (button->state.flags & BUTTON_PRESSED) != 0u;
+        button_set_state(button, button->state.flags & ~BUTTON_PRESSED);
+        if (activate) {
+            button_clicked(button);
+        }
+        return activate;
+    }
+    default:
+        return false;
+    }
+}
+
+static bool button_accessibility(
+    const wui_tk_widget *widget,
+    wui_tk_accessibility_node_spec *out) {
+    const wui_tk_button *button = WUI_TK_CONTAINER_OF(widget, const wui_tk_button, widget);
+    out->role = WUI_TK_ACCESSIBILITY_ROLE_BUTTON;
+    const char *text = wui_tk_button_text(button);
+    out->name = text[0] ? text : NULL;
+    if ((button->state.flags & BUTTON_DISABLED) != 0u) {
+        out->states |= WUI_TK_ACCESSIBILITY_STATE_DISABLED;
+    } else {
+        out->actions |= WUI_TK_ACCESSIBILITY_ACTION_INVOKE;
+    }
+    return true;
+}
+
+static bool button_accessibility_action(
+    wui_tk_widget *widget,
+    uint64_t node_id,
+    const wui_tk_accessibility_action_request *request) {
+    wui_tk_button *button = WUI_TK_CONTAINER_OF(widget, wui_tk_button, widget);
+    if (node_id != wui_tk_widget_accessibility_id(widget) ||
+        request->action != WUI_TK_ACCESSIBILITY_ACTION_INVOKE ||
+        (button->state.flags & BUTTON_DISABLED) != 0u) {
+        return false;
+    }
+    button_clicked(button);
+    return true;
+}
+
+static void button_destroy(wui_tk_widget *widget) {
+    wui_tk_button *button = WUI_TK_CONTAINER_OF(widget, wui_tk_button, widget);
+    free(button->state.text);
+    button->state.text = NULL;
+}
+
+static const wui_tk_widget_ops BUTTON_OPS = {
+    .name = "button",
+    .measure = button_measure,
+    .event = button_event,
+    .paint = button_paint,
+    .destroy = button_destroy,
+    .accessibility = button_accessibility,
+    .accessibility_action = button_accessibility_action
+};
+
+static void button_ensure_init(wui_tk_button *button) {
+    if (!button || button->widget.ops) {
+        return;
+    }
+    wui_tk_widget_init(&button->widget, &BUTTON_OPS, NULL);
+    wui_tk_widget_set_focusable(&button->widget, true);
+    wui_tk_widget_set_style_identity(&button->widget, "button", NULL, "button");
+}
+
+void wui_tk_button_init(wui_tk_button *button) {
+    if (!button) {
+        return;
+    }
+    *button = (wui_tk_button){0};
+    button_ensure_init(button);
+}
+
+bool wui_tk_button_set_text(wui_tk_button *button, const char *text) {
+    if (!button) {
+        return false;
+    }
+    button_ensure_init(button);
+    if (!text) {
+        text = "";
+    }
+    size_t len = strlen(text);
+    if (len > (size_t)INT_MAX) {
+        return false;
+    }
+    if (strcmp(wui_tk_button_text(button), text) == 0) {
+        return true;
+    }
+    char *copy = len > 0u ? (char *)malloc(len + 1u) : NULL;
+    if (len > 0u && !copy) {
+        return false;
+    }
+    if (copy) {
+        memcpy(copy, text, len + 1u);
+    }
+    free(button->state.text);
+    button->state.text = copy;
+    wui_tk_widget_invalidate(&button->widget);
+    return true;
+}
+
+const char *wui_tk_button_text(const wui_tk_button *button) {
+    return (button && button->state.text) ? button->state.text : "";
+}
+
+void wui_tk_button_set_action_id(wui_tk_button *button, int32_t id) {
+    if (!button) {
+        return;
+    }
+    button_ensure_init(button);
+    button->state.action_id = id;
+}
+
+void wui_tk_button_set_disabled(wui_tk_button *button, bool disabled) {
+    if (!button) {
+        return;
+    }
+    button_ensure_init(button);
+    wui_tk_widget_set_focusable(&button->widget, !disabled);
+    if (disabled) {
+        wui_tk_widget_release_pointer(&button->widget);
+    }
+    unsigned state = button->state.flags;
+    if (disabled) {
+        state = (state | BUTTON_DISABLED) & ~(BUTTON_PRESSED | BUTTON_HOVERED | BUTTON_FOCUSED);
+    } else {
+        state &= ~BUTTON_DISABLED;
+    }
+    button_set_state(button, state);
+}
+
+bool wui_tk_button_is_disabled(const wui_tk_button *button) {
+    return button && (button->state.flags & BUTTON_DISABLED) != 0u;
+}
+
+bool wui_tk_button_is_pressed(const wui_tk_button *button) {
+    return button && (button->state.flags & BUTTON_PRESSED) != 0u;
+}

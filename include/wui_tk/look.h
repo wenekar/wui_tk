@@ -6,6 +6,7 @@
 #include "wui_tk/arena.h"
 #include "wui_tk/css.h"
 #include "wui_tk/palette.h"
+#include "wui_tk/platform.h"
 #include "wui_tk/str.h"
 #include "wui_tk/types.h"
 
@@ -48,6 +49,26 @@ WUI_TK_EXPORT wui_tk_status wui_tk_look_init(
     wui_tk_look *look,
     wui_tk_theme_preset initial_preset,
     const wui_tk_metrics *metrics);
+
+/* Initializes look in directory-catalog mode loading .theme INI metadata and .css files.
+ * initial_theme may be empty, a catalog theme name/label, or a .css file path. */
+WUI_TK_EXPORT wui_tk_status wui_tk_look_init_catalog(
+    wui_tk_look *look,
+    wui_tk_str initial_theme,
+    const wui_tk_metrics *metrics);
+
+/* Overrides the application identity used by catalog mode directory discovery. */
+WUI_TK_EXPORT void wui_tk_look_set_identity(
+    wui_tk_look *look,
+    const wui_tk_app_identity *identity);
+
+/* Sets an optional development themes directory scanned in catalog mode. */
+WUI_TK_EXPORT void wui_tk_look_set_dev_themes_dir(
+    wui_tk_look *look,
+    wui_tk_str dir);
+
+/* Cancels any active preview and rescans the theme catalog, returning total entries. */
+WUI_TK_EXPORT size_t wui_tk_look_rescan(wui_tk_look *look);
 
 /* Releases all catalog entries, stylesheets, and internal storage owned by look and resets *look to zero. */
 WUI_TK_EXPORT void wui_tk_look_destroy(wui_tk_look *look);
@@ -117,6 +138,15 @@ WUI_TK_EXPORT uint64_t wui_tk_look_epoch(const wui_tk_look *look);
 
 /* Returns the committed theme name, or empty when unnamed. */
 WUI_TK_EXPORT wui_tk_str wui_tk_look_committed_name(const wui_tk_look *look);
+
+/* Returns true when catalog theme index matches the committed theme name. */
+WUI_TK_EXPORT bool wui_tk_look_is_committed(const wui_tk_look *look, size_t index);
+
+/* Returns a borrowed metadata value for [block] key from the active .theme file, or NULL. */
+WUI_TK_EXPORT const char *wui_tk_look_theme_value(
+    const wui_tk_look *look,
+    const char *block,
+    const char *key);
 
 #ifdef WUI_TK_ENABLE_JSON
 /* Serializes the active palette and catalog metadata as JSON into scratch_arena. */

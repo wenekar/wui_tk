@@ -1,7 +1,7 @@
 project(
     'wui_tk',
     'c',
-    version: '0.0.2',
+    version: '0.0.3',
     license: 'MIT',
     license_files: 'LICENSE',
     meson_version: '>=1.1.0',
@@ -171,7 +171,7 @@ wui_tk_link_deps = [
     m_dep,
     dl_dep,
     thread_dep,
-] + font_deps + render_deps + ui_deps + host_yasl_deps
+] + base_deps + font_deps + render_deps + ui_deps + host_yasl_deps
 
 if has_sdl3
     all_objects += [wui_tk_host_sdl3_lib.extract_all_objects(recursive: true)]

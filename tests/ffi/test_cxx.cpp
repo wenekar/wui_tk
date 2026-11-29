@@ -1,6 +1,9 @@
 /* C++20 FFI smoke tests for wui_tk/cxx.hpp and wui_tk/wui_tk.h. */
 
 #include "wui_tk/cxx.hpp"
+#include "wui_tk/host_yasl.h"
+#include "wui_tk/host_yasl_inspector.h"
+#include "wui_tk/host_yasl_testing.h"
 #include "wui_tk/icons.h"
 #include "wui_tk/wui_tk.h"
 
@@ -58,7 +61,7 @@ static void test_raii_arena_and_pool(void) {
 }
 
 static void test_scene_slice_and_c_umbrella(void) {
-    assert(std::strcmp(wui_tk_version_string(), "0.0.2") == 0);
+    assert(std::strcmp(wui_tk_version_string(), "0.0.3") == 0);
 
     const wui_tk_palette pal = wui_tk_palette_preset(WUI_TK_THEME_DARK);
     assert(pal.background.a == 255u);

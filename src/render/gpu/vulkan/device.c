@@ -149,6 +149,7 @@ static bool load_device_fns(wui_tk_gpu_context *ctx) {
         VK_SYM_REQ(CreateDescriptorSetLayout),
         VK_SYM_REQ(DestroyDescriptorSetLayout),
         VK_SYM_REQ(AllocateDescriptorSets),
+        VK_SYM_REQ(FreeDescriptorSets),
         VK_SYM_REQ(UpdateDescriptorSets),
         VK_SYM_REQ(CreatePipelineLayout),
         VK_SYM_REQ(DestroyPipelineLayout),
@@ -175,6 +176,7 @@ static bool load_device_fns(wui_tk_gpu_context *ctx) {
         VK_SYM_REQ(CmdSetScissor),
         VK_SYM_REQ(CmdPushConstants),
         VK_SYM_REQ(CmdBindDescriptorSets),
+        VK_SYM_REQ(CmdBindVertexBuffers),
         VK_SYM_REQ(CmdBindPipeline),
         VK_SYM_REQ(CmdDraw),
         VK_SYM_REQ(CreateSemaphore),
@@ -1206,6 +1208,9 @@ void wui_tk_gpu_destroy(wui_tk_gpu_context *ctx) {
             (void)ctx->vk.DeviceWaitIdle(ctx->device);
         }
 
+#ifdef WUI_TK_ENABLE_CELL_GRID
+        wui_tk_vk_grid_destroy(ctx);
+#endif
         for (uint32_t i = 0; i < ctx->retiring_count; i++) {
             wui_tk_vk_retired_image *r = &ctx->retiring[i];
             if (!r->external) {
@@ -1321,6 +1326,41 @@ wui_tk_str wui_tk_gpu_description(const wui_tk_gpu_context *ctx) {
 
 void *wui_tk_gpu_native_device(const wui_tk_gpu_context *ctx) {
     return ctx ? (void *)ctx->device : NULL;
+}
+
+bool wui_tk_gpu_get_native_handles(
+    const wui_tk_gpu_context *ctx, wui_tk_gpu_native_handles *out) {
+    if (!ctx || !out || !ctx->device) {
+        if (out) {
+            memset(out, 0, sizeof(*out));
+        }
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+    out->backend = (uint32_t)WUI_TK_GPU_BACKEND_VULKAN;
+    out->graphics_queue_family = ctx->graphics_queue_family;
+    out->vk_instance = (void *)ctx->instance;
+    out->vk_physical_device = (void *)ctx->physical_device;
+    out->vk_device = (void *)ctx->device;
+    out->vk_graphics_queue = (void *)ctx->graphics_queue;
+    out->vk_get_instance_proc_addr =
+        (wui_tk_vk_get_instance_proc_addr_fn)(wui_tk_vk_proc_fn)ctx->get_instance_proc_addr;
+    return true;
+}
+
+bool wui_tk_gpu_idle(wui_tk_gpu_context *ctx) {
+    if (!ctx || !ctx->device) {
+        return true;
+    }
+    if (ctx->submitted_serial > 0u &&
+        wui_tk_gpu_completed_serial(ctx) < ctx->submitted_serial) {
+        return false;
+    }
+    wui_tk_gpu_collect_retirements(ctx);
+#ifdef WUI_TK_ENABLE_CELL_GRID
+    wui_tk_vk_grid_idle(ctx);
+#endif
+    return true;
 }
 
 uint64_t wui_tk_gpu_submitted_serial(const wui_tk_gpu_context *ctx) {

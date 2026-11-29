@@ -1,6 +1,7 @@
 /* Persistent cell-grid surface key and row state tracking. */
 
 #include "wui_tk/grid.h"
+#include "wui_tk/gpu.h"
 
 #ifdef WUI_TK_ENABLE_CELL_GRID
 
@@ -37,6 +38,9 @@ void wui_tk_grid_surface_init(wui_tk_grid_surface *s) {
 void wui_tk_grid_surface_release(wui_tk_grid_surface *s) {
     if (!s) {
         return;
+    }
+    if (s->gpu) {
+        wui_tk_gpu_grid_surface_free(s->gpu);
     }
     free(s->keys);
     free(s->ui);

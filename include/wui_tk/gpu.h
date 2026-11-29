@@ -19,8 +19,13 @@ typedef struct wui_tk_gpu_context wui_tk_gpu_context;
 /* Opaque window swapchain presentation target bound to one wui_tk_gpu_context. */
 typedef struct wui_tk_gpu_target wui_tk_gpu_target;
 
-/* Forward declaration of font system for atlas synchronization helpers. */
+/* Forward declarations for font atlas and cell-grid helpers. */
+struct wui_tk_damage;
+struct wui_tk_font_instance;
 struct wui_tk_font_system;
+struct wui_tk_framebuffer;
+struct wui_tk_grid_surface;
+struct wui_tk_grid_view;
 
 /* Generic Vulkan procedure pointer compatible with PFN_vkVoidFunction. */
 typedef void (*wui_tk_vk_proc_fn)(void);
@@ -128,6 +133,7 @@ typedef struct wui_tk_glyph_atlas_view {
 typedef struct wui_tk_gpu_target_desc {
     void *vk_surface;
     void *metal_layer;
+    void *userdata;
     uint32_t width;
     uint32_t height;
     uint32_t flags;
@@ -135,6 +141,18 @@ typedef struct wui_tk_gpu_target_desc {
     bool owns_vk_surface;
     uint8_t reserved[2];
 } wui_tk_gpu_target_desc;
+
+/* Borrowed native Vulkan or Metal handles for surface integration. */
+typedef struct wui_tk_gpu_native_handles {
+    uint32_t backend; /* enum wui_tk_gpu_backend_kind */
+    uint32_t graphics_queue_family;
+    void *vk_instance;
+    void *vk_physical_device;
+    void *vk_device;
+    void *vk_graphics_queue;
+    wui_tk_vk_get_instance_proc_addr_fn vk_get_instance_proc_addr;
+    void *metal_device;
+} wui_tk_gpu_native_handles;
 
 /* Creates a GPU context according to desc (NULL selects zero-initialized defaults).
  * Borrows any non-NULL Vulkan or Metal handles in desc without taking ownership.
@@ -272,6 +290,54 @@ WUI_TK_EXPORT wui_tk_status wui_tk_gpu_render_offscreen_at(
     wui_tk_gpu_context *ctx, const wui_tk_scene *scene,
     uint32_t width, uint32_t height, float dpr, wui_tk_color clear,
     uint32_t frame_time_ms, uint8_t *out_rgba8, size_t out_bytes);
+
+/* Populates out with the native Vulkan or Metal device handles backing ctx. */
+WUI_TK_EXPORT bool wui_tk_gpu_get_native_handles(
+    const wui_tk_gpu_context *ctx, wui_tk_gpu_native_handles *out);
+
+/* Releases idle transient GPU resources when no submissions are in flight.
+ * Returns true when the GPU is idle (or NULL), false when work is still active. */
+WUI_TK_EXPORT bool wui_tk_gpu_idle(wui_tk_gpu_context *ctx);
+
+#ifdef WUI_TK_ENABLE_CELL_GRID
+
+/* Disposition of a GPU cell-grid frame draw attempt. */
+typedef enum wui_tk_gpu_grid_status {
+    WUI_TK_GPU_GRID_UNUSED = 0,
+    WUI_TK_GPU_GRID_PRESENTED = 1,
+    WUI_TK_GPU_GRID_DROPPED = 2
+} wui_tk_gpu_grid_status;
+
+/* Borrowed cell-grid and pixel-space UI frame payload passed to wui_tk_gpu_draw_grid_frame(). */
+typedef struct wui_tk_gpu_grid_frame {
+    struct wui_tk_font_system *fonts;
+    const struct wui_tk_grid_view *grid;
+    const wui_tk_scene *graphics;
+    const wui_tk_scene *behind_text;
+    const wui_tk_scene *behind_cells;
+    const wui_tk_scene *ui;
+    struct wui_tk_font_instance *ui_font;
+    const struct wui_tk_damage *ui_damage;
+    uint32_t base;
+    bool repaint;
+    uint8_t reserved[3];
+} wui_tk_gpu_grid_frame;
+
+/* Renders and presents a cell-grid frame onto fb->drawable when backed by GPU.
+ * Returns WUI_TK_GPU_GRID_UNUSED when ctx/drawable cannot present directly on GPU. */
+WUI_TK_EXPORT wui_tk_gpu_grid_status wui_tk_gpu_draw_grid_frame(
+    wui_tk_gpu_context *ctx, struct wui_tk_framebuffer *fb,
+    struct wui_tk_grid_surface *surface, const wui_tk_gpu_grid_frame *frame);
+
+/* Uploads and presents CPU-rendered 0xAARRGGBB pixels from fb->pixels onto fb->drawable. */
+WUI_TK_EXPORT wui_tk_gpu_grid_status wui_tk_gpu_present_pixels(
+    wui_tk_gpu_context *ctx, struct wui_tk_grid_surface *surface,
+    const struct wui_tk_framebuffer *fb, const struct wui_tk_damage *damage);
+
+/* Frees opaque per-surface GPU state owned by wui_tk_grid_surface.gpu. Ignores NULL. */
+WUI_TK_EXPORT void wui_tk_gpu_grid_surface_free(void *gpu_state);
+
+#endif /* WUI_TK_ENABLE_CELL_GRID */
 
 #ifdef __cplusplus
 }

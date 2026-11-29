@@ -219,3 +219,24 @@ uint64_t wui_tk_bytes_hash64(wui_tk_bytes b) {
     }
     return wui_tk_fnv1a64_bytes(b.data, b.len, WUI_TK_FNV1A64_BASIS);
 }
+
+bool wui_tk_str_url_scheme_allowed(const char *url) {
+    static const wui_tk_str schemes[] = {
+        { "http://", 7u },
+        { "https://", 8u },
+        { "ftp://", 6u },
+        { "mailto:", 7u },
+    };
+    if (!url || url[0] == '-') {
+        return false;
+    }
+    wui_tk_str s = wui_tk_cstr(url);
+    for (size_t i = 0; i < sizeof(schemes) / sizeof(schemes[0]); i++) {
+        if (s.len >= schemes[i].len &&
+            wui_tk_str_eq_ignore_case(wui_tk_str_slice(s, 0u, schemes[i].len),
+                                      schemes[i])) {
+            return true;
+        }
+    }
+    return false;
+}

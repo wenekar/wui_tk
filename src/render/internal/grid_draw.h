@@ -1,0 +1,30 @@
+/* Internal lazy cell-grid frame renderer attached to wui_tk_renderer. */
+
+#ifndef WUI_TK_RENDER_INTERNAL_GRID_DRAW_H
+#define WUI_TK_RENDER_INTERNAL_GRID_DRAW_H
+
+#include "wui_tk/grid.h"
+#include "wui_tk/render.h"
+
+#include <stddef.h>
+
+#ifdef WUI_TK_ENABLE_CELL_GRID
+
+struct wui_tk_grid_renderer;
+
+struct wui_tk_grid_renderer *wui_tk_grid_renderer_create(
+    int isa, int cpu_threads, ptrdiff_t cache_bytes);
+void wui_tk_grid_renderer_destroy(struct wui_tk_grid_renderer *gr);
+
+wui_tk_grid_result wui_tk_grid_draw_exec(
+    wui_tk_renderer *r, struct wui_tk_grid_renderer *gr,
+    wui_tk_framebuffer *fb, const wui_tk_grid_frame *frame);
+
+bool wui_tk_grid_cursor_band_exec(
+    struct wui_tk_grid_renderer *gr, const wui_tk_grid_view *grid,
+    int32_t row, int32_t span_begin, int32_t span_cols,
+    uint32_t *out, size_t max_px, int32_t *out_w, int32_t *out_h);
+
+#endif /* WUI_TK_ENABLE_CELL_GRID */
+
+#endif /* WUI_TK_RENDER_INTERNAL_GRID_DRAW_H */

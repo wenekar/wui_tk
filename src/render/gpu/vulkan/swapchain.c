@@ -209,6 +209,9 @@ bool wui_tk_vk_target_ensure_swapchain(wui_tk_gpu_target *target, uint32_t req_w
     if (ctx->submitted_serial > 0u) {
         (void)wui_tk_gpu_wait_serial(ctx, ctx->submitted_serial, UINT64_MAX);
     }
+    if (ctx->vk.DeviceWaitIdle) {
+        (void)ctx->vk.DeviceWaitIdle(ctx->device);
+    }
     target->swapchain = VK_NULL_HANDLE;
     wui_tk_vk_target_destroy_swapchain(target);
     if (old_swapchain) {
@@ -307,6 +310,9 @@ void wui_tk_gpu_target_destroy(wui_tk_gpu_target *target) {
     if (ctx && ctx->device) {
         if (ctx->submitted_serial > 0u) {
             (void)wui_tk_gpu_wait_serial(ctx, ctx->submitted_serial, UINT64_MAX);
+        }
+        if (ctx->vk.DeviceWaitIdle) {
+            (void)ctx->vk.DeviceWaitIdle(ctx->device);
         }
         wui_tk_vk_buffer_destroy(ctx, &target->capture_readback);
         wui_tk_vk_target_destroy_swapchain(target);

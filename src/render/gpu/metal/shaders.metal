@@ -472,3 +472,228 @@ fragment FragOut scene_fragment(
     fo.mask = float4(color.a);
     return fo;
 }
+
+/* ---- Cell-grid & pixel-space UI shaders (wsap-framework parity) ---- */
+
+#define WUI_TK_SHAPE_FN static inline
+#define WUI_TK_SHAPE_SQRT(x) sqrt(x)
+#define WUI_TK_SHAPE_EXP(x) exp(x)
+#include "scene/shape_math.h"
+
+#define GRID_MODE_SOLID 0u
+#define GRID_MODE_ALPHA 1u
+#define GRID_MODE_COLOR 2u
+#define GRID_MODE_IMAGE 3u
+#define GRID_MODE_SUBPX 4u
+#define GRID_MODE_IMAGE_LINEAR 5u
+
+#define GRID_BLEND_NONE 4u
+
+#define GRID_SHAPE_ROUNDED 1u
+#define GRID_SHAPE_CIRCLE 2u
+#define GRID_SHAPE_SHADOW 3u
+
+struct GridUniforms {
+    float2 viewport_size;
+};
+
+static inline float2 grid_quad_corner(uint vertex_id) {
+    constexpr float2 corners[] = {
+        float2(0, 0), float2(1, 0), float2(1, 1),
+        float2(0, 0), float2(1, 1), float2(0, 1)
+    };
+    return corners[vertex_id];
+}
+
+static inline float4 grid_pixel_to_ndc(float2 pos, float2 viewport) {
+    return float4(pos.x / (viewport.x * 0.5f) - 1.0f,
+                  1.0f - pos.y / (viewport.y * 0.5f), 0.0f, 1.0f);
+}
+
+struct GridGlyphInstance {
+    float4 rect;
+    float4 uv;
+    float4 color;
+    uint mode;
+    uint blend;
+    uint pad0;
+    uint pad1;
+};
+
+struct GridGlyphVertexOut {
+    float4 position [[position]];
+    float2 uv;
+    float4 uv_rect [[flat]];
+    float4 color [[flat]];
+    uint mode [[flat]];
+    uint blend [[flat]];
+};
+
+vertex GridGlyphVertexOut grid_glyph_vertex(
+    uint vertex_id [[vertex_id]],
+    uint instance_id [[instance_id]],
+    const device GridGlyphInstance *instances [[buffer(0)]],
+    constant GridUniforms &uniforms [[buffer(1)]]) {
+    GridGlyphInstance in = instances[instance_id];
+    float2 corner = grid_quad_corner(vertex_id);
+    GridGlyphVertexOut out;
+    out.position = grid_pixel_to_ndc(in.rect.xy + corner * in.rect.zw, uniforms.viewport_size);
+    out.uv = mix(in.uv.xy, in.uv.zw, corner);
+    out.uv_rect = in.uv;
+    out.color = in.color;
+    out.mode = in.mode;
+    out.blend = in.blend;
+    return out;
+}
+
+static inline float4 grid_image_texel(
+    texture2d<float, access::read> image, int2 uv, int2 lo, int2 hi) {
+    return image.read(uint2(max(min(uv, hi), lo)));
+}
+
+static inline float4 grid_image_sample(
+    texture2d<float, access::read> image, float2 uv, bool linear, float4 uv_rect) {
+    int2 lo = int2(uv_rect.xy);
+    int2 hi = int2(uv_rect.zw) - int2(1);
+    if (!linear) {
+        return grid_image_texel(image, int2(floor(uv)), lo, hi);
+    }
+    float2 p = max(min(uv - 0.5f, float2(hi)), float2(lo));
+    float2 f = p - floor(p);
+    int2 i = int2(floor(p));
+    float4 top = mix(
+        grid_image_texel(image, i, lo, hi),
+        grid_image_texel(image, i + int2(1, 0), lo, hi), f.x);
+    float4 bottom = mix(
+        grid_image_texel(image, i + int2(0, 1), lo, hi),
+        grid_image_texel(image, i + int2(1, 1), lo, hi), f.x);
+    return mix(top, bottom, f.y);
+}
+
+fragment float4 grid_glyph_fragment(
+    GridGlyphVertexOut in [[stage_in]],
+    texture2d<float, access::read> atlas [[texture(0)]],
+    texture2d<float, access::read> image [[texture(1)]],
+    constant uint &channel [[buffer(0)]]) {
+    float4 c = in.color;
+    float dim = (in.blend == GRID_BLEND_NONE) ? 1.0f : c.a;
+    if (in.mode == GRID_MODE_SOLID) {
+        return float4(c.rgb * dim, c.a);
+    }
+    if (in.mode == GRID_MODE_ALPHA) {
+        float a = c.a * atlas.read(uint2(in.uv)).a;
+        return float4(c.rgb * a, a);
+    }
+    if (in.mode == GRID_MODE_COLOR) {
+        return atlas.read(uint2(in.uv)) * dim;
+    }
+    if (in.mode == GRID_MODE_IMAGE || in.mode == GRID_MODE_IMAGE_LINEAR) {
+        float4 t = grid_image_sample(image, in.uv, in.mode == GRID_MODE_IMAGE_LINEAR, in.uv_rect);
+        float a = t.a * c.a;
+        return float4(t.rgb * c.rgb * dim, a);
+    }
+    float3 cov = atlas.read(uint2(in.uv)).rgb;
+    float a = c.a * cov[channel];
+    return float4(c.rgb * a, a);
+}
+
+fragment float4 grid_copy_fragment(
+    GridGlyphVertexOut in [[stage_in]],
+    texture2d<float, access::read> pixels [[texture(0)]]) {
+    return pixels.read(uint2(in.uv));
+}
+
+struct GridShapeInstance {
+    float4 rect;
+    float4 color;
+    float radius;
+    uint mode;
+    uint blur;
+    uint blend;
+};
+
+struct GridShapeVertexOut {
+    float4 position [[position]];
+    float4 rect [[flat]];
+    float4 color [[flat]];
+    float radius [[flat]];
+    uint mode [[flat]];
+    uint blur [[flat]];
+};
+
+vertex GridShapeVertexOut grid_shape_vertex(
+    uint vertex_id [[vertex_id]],
+    uint instance_id [[instance_id]],
+    const device GridShapeInstance *instances [[buffer(0)]],
+    constant GridUniforms &uniforms [[buffer(1)]]) {
+    GridShapeInstance in = instances[instance_id];
+    GridShapeVertexOut out;
+    out.position = grid_pixel_to_ndc(
+        in.rect.xy + grid_quad_corner(vertex_id) * in.rect.zw, uniforms.viewport_size);
+    out.rect = in.rect;
+    out.color = in.color;
+    out.radius = in.radius;
+    out.mode = in.mode;
+    out.blur = in.blur;
+    return out;
+}
+
+static inline int grid_shadow_edge_at(int p, int extent, float sigma) {
+    if (p < -extent) return 0;
+    if (p > extent) return 255;
+    return wui_tk_shape_shadow_edge(p, sigma);
+}
+
+static inline int grid_shadow_slab(int p, int len, int extent, float sigma) {
+    int near_edge = grid_shadow_edge_at(p, extent, sigma);
+    int far_edge = grid_shadow_edge_at(len - 1 - p, extent, sigma);
+    return near_edge + far_edge > 255 ? near_edge + far_edge - 255 : 0;
+}
+
+static inline int grid_shadow_coverage(int2 pixel, float4 painted, int radius, int blur) {
+    float sigma = float(blur) * 0.5f;
+    int extent = (blur * 3 + 1) / 2;
+    int2 box_pos = int2(painted.xy) + extent;
+    int2 box_size = max(int2(painted.zw) - 2 * extent, int2(0));
+    int px = pixel.x - box_pos.x;
+    int py = pixel.y - box_pos.y;
+    int span = 2 * (radius + extent);
+    if (radius > 0 && box_size.x >= span && box_size.y >= span) {
+        int cx = min(px + extent, box_size.x - 1 - px + extent);
+        int cy = min(py + extent, box_size.y - 1 - py + extent);
+        if (cx < radius + 2 * extent && cy < radius + 2 * extent) {
+            if (cx < 0 || cy < 0) return 0;
+            float x = float(cx - extent) + 0.5f;
+            float y = float(cy - extent) + 0.5f;
+            float r = float(radius);
+            int n = radius * 4 < 32 ? 32 : radius * 4;
+            float sum = 0.0f;
+            for (int k = 0; k < n; k++) {
+                float v = wui_tk_shape_shadow_slice(r, k, n);
+                sum += wui_tk_shape_shadow_row_term(y, v, r, n, sigma) *
+                       wui_tk_shape_shadow_col_term(x, v, r, sigma);
+            }
+            return wui_tk_shape_shadow_tile(sum, x, y, r, sigma);
+        }
+    }
+    int sx = grid_shadow_slab(px, box_size.x, extent, sigma);
+    int sy = grid_shadow_slab(py, box_size.y, extent, sigma);
+    return (sx * sy + 127) / 255;
+}
+
+fragment float4 grid_shape_fragment(GridShapeVertexOut in [[stage_in]]) {
+    float2 p = floor(in.position.xy);
+    float cov;
+    if (in.mode == GRID_SHAPE_ROUNDED) {
+        cov = float(wui_tk_shape_rrect_cov(
+            p.x, p.y, in.rect.x, in.rect.y, in.rect.z, in.rect.w, in.radius)) / 255.0f;
+    } else if (in.mode == GRID_SHAPE_CIRCLE) {
+        float cx = in.rect.x + in.radius - 0.5f;
+        float cy = in.rect.y + in.radius - 0.5f;
+        cov = float(wui_tk_shape_circle_cov(p.x, p.y, cx, cy, in.radius)) / 255.0f;
+    } else {
+        cov = float(grid_shadow_coverage(int2(p), in.rect, int(in.radius), int(in.blur))) / 255.0f;
+    }
+    float a = in.color.a * cov;
+    return float4(in.color.rgb * a, a);
+}

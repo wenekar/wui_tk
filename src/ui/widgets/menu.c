@@ -1,0 +1,594 @@
+/* Retained multi-level cascading popup menu and modal menu layer implementation. */
+
+#include "ui/ui_internal.h"
+
+#include "wui_tk/widgets.h"
+
+#include <ctype.h>
+#include <limits.h>
+#include <string.h>
+
+#define MENU_HOVER_DELAY_MS 400u
+#define MENU_AIM_GRACE_MS   300u
+
+static wui_tk_menu_level *level_of(const wui_tk_widget *widget) {
+    return WUI_TK_CONTAINER_OF((wui_tk_widget *)widget, wui_tk_menu_level, widget);
+}
+
+static wui_tk_menu_level *top_level(wui_tk_menu *m) {
+    return m->state.n_levels > 0 ? &m->levels[m->state.n_levels - 1] : NULL;
+}
+
+static void emit(
+    wui_tk_menu *m,
+    wui_tk_widget *source,
+    wui_tk_action_kind kind,
+    int32_t id,
+    int32_t index) {
+    if (m->state.actions.fn) {
+        wui_tk_action act = {0};
+        act.kind = kind;
+        act.id = id;
+        act.index = index;
+        m->state.actions.fn(source, &act, m->state.actions.userdata);
+    }
+}
+
+static void changed(wui_tk_menu *m) {
+    m->state.generation++;
+    wui_tk_widget_invalidate(&m->levels[0].widget);
+}
+
+static int32_t highlighted(wui_tk_menu *m) {
+    wui_tk_menu_level *top = top_level(m);
+    if (!top) {
+        return -1;
+    }
+    int32_t index = wui_tk_list_hovered(&top->list);
+    return index >= 0 ? index : wui_tk_list_selected(&top->list);
+}
+
+static void report_highlight(wui_tk_menu *m) {
+    wui_tk_menu_level *top = top_level(m);
+    int32_t index = highlighted(m);
+    const wui_tk_list_item *it = top ? wui_tk_list_item_at(&top->list, index) : NULL;
+    int32_t action = it ? it->action : -1;
+    if (m->state.highlight_known && action == m->state.highlight) {
+        return;
+    }
+    m->state.highlight = action;
+    m->state.highlight_known = true;
+    emit(m, top ? &top->widget : NULL, WUI_TK_ACTION_HIGHLIGHT, action, index);
+}
+
+static void close_above(wui_tk_menu *m, int32_t depth) {
+    if (m->state.n_levels > depth + 1) {
+        m->state.n_levels = depth + 1;
+        changed(m);
+    }
+    m->state.pending_level = 0;
+    m->state.aim_level = 0;
+}
+
+static bool open_submenu(
+    wui_tk_menu *m,
+    int32_t depth,
+    int32_t index,
+    bool select_first) {
+    if (depth + 1 >= WUI_TK_MENU_MAX_LEVELS || depth >= m->state.n_levels) {
+        return false;
+    }
+    wui_tk_menu_level *parent = &m->levels[depth];
+    const wui_tk_list_item *it = wui_tk_list_item_at(&parent->list, index);
+    if (!it || (it->flags & WUI_TK_LIST_ITEM_SUBMENU) == 0u) {
+        return false;
+    }
+    int32_t n = 0;
+    const wui_tk_menu_item *items = m->state.submenu
+        ? m->state.submenu(m->state.submenu_userdata, it->action, &n)
+        : NULL;
+    close_above(m, depth);
+    if (!items || n <= 0) {
+        return false;
+    }
+    wui_tk_menu_level *child = &m->levels[depth + 1];
+    if (!wui_tk_list_set_items(&child->list, items, n)) {
+        return false;
+    }
+    wui_tk_list_pin_metrics(&child->list, &m->levels[0].list);
+    child->parent_item = index;
+    m->state.n_levels = depth + 2;
+    changed(m);
+    if (select_first) {
+        wui_tk_list_step(&child->list, 1);
+    }
+    report_highlight(m);
+    return true;
+}
+
+static void activate(wui_tk_menu *m, wui_tk_menu_level *level, int32_t index) {
+    const wui_tk_list_item *it = wui_tk_list_item_at(&level->list, index);
+    if (!it || (it->flags & (WUI_TK_LIST_ITEM_DISABLED | WUI_TK_LIST_ITEM_SEPARATOR)) != 0u) {
+        return;
+    }
+    if ((it->flags & WUI_TK_LIST_ITEM_SUBMENU) != 0u) {
+        open_submenu(m, level->depth, index, false);
+        return;
+    }
+    emit(m, &level->widget, WUI_TK_ACTION_ACTIVATE, it->action, index);
+    wui_tk_menu_close(m);
+}
+
+static wui_tk_rect2i child_rect(const wui_tk_menu *m, int32_t depth) {
+    const wui_tk_menu_level *child = &m->levels[depth + 1];
+    if (wui_tk_widget_surface(&child->widget) ==
+        wui_tk_widget_surface(&m->levels[depth].widget)) {
+        return child->widget.bounds;
+    }
+    wui_tk_rect2i anchor = wui_tk_menu_level_anchor(m, depth + 1);
+    return wui_tk_rect2i_make(
+        anchor.x + anchor.width,
+        anchor.y,
+        child->widget.measured_size.x,
+        child->widget.measured_size.y);
+}
+
+static void pointer_moved(
+    wui_tk_menu *m,
+    wui_tk_menu_level *level,
+    wui_tk_vec2i pos) {
+    int32_t depth = level->depth;
+    if (m->state.aim_level != 0 && depth >= m->state.aim_level) {
+        m->state.aim_level = 0;
+    }
+    int32_t hovered = wui_tk_list_hovered(&level->list);
+    bool child_open = (depth + 1 < m->state.n_levels);
+    if (child_open && hovered != m->levels[depth + 1].parent_item) {
+        wui_tk_rect2i sub = child_rect(m, depth);
+        int32_t dx = pos.x - m->state.last_pointer.x;
+        bool toward = (sub.x > m->state.last_pointer.x && dx > 0) ||
+                      (wui_tk_rect2i_end(sub).x < m->state.last_pointer.x && dx < 0);
+        if (toward) {
+            m->state.aim_level = depth + 1;
+            m->state.aim_deadline = m->state.now_ms + MENU_AIM_GRACE_MS;
+        } else {
+            close_above(m, depth);
+            child_open = false;
+        }
+    } else if (child_open) {
+        m->state.aim_level = 0;
+    }
+
+    const wui_tk_list_item *it = wui_tk_list_item_at(&level->list, hovered);
+    bool opens_child = child_open && m->levels[depth + 1].parent_item == hovered;
+    if (it && (it->flags & WUI_TK_LIST_ITEM_SUBMENU) != 0u &&
+        !opens_child && m->state.aim_level == 0) {
+        m->state.pending_level = depth + 1;
+        m->state.pending_item = hovered;
+        m->state.hover_deadline = m->state.now_ms +
+            (m->state.hover_delay_ms ? m->state.hover_delay_ms : MENU_HOVER_DELAY_MS);
+    } else if (m->state.pending_level == depth + 1 &&
+               m->state.pending_item != hovered) {
+        m->state.pending_level = 0;
+    }
+    m->state.last_pointer = pos;
+    report_highlight(m);
+}
+
+static void pop_level(wui_tk_menu *m) {
+    close_above(m, m->state.n_levels - 2);
+    report_highlight(m);
+}
+
+static bool mnemonic(wui_tk_menu *m, wui_tk_menu_level *top, uint32_t ch) {
+    int want = tolower((int)ch);
+    for (int32_t i = 0; i < wui_tk_list_count(&top->list); i++) {
+        const wui_tk_list_item *it = wui_tk_list_item_at(&top->list, i);
+        if (!it->label || (it->flags & (WUI_TK_LIST_ITEM_DISABLED | WUI_TK_LIST_ITEM_SEPARATOR)) != 0u) {
+            continue;
+        }
+        const char *amp = strchr(it->label, '&');
+        const char *key = (amp && amp[1]) ? amp + 1 : it->label;
+        if (tolower((unsigned char)key[0]) != want) {
+            continue;
+        }
+        wui_tk_list_select(&top->list, i);
+        report_highlight(m);
+        if ((it->flags & WUI_TK_LIST_ITEM_SUBMENU) != 0u) {
+            open_submenu(m, top->depth, i, true);
+        } else {
+            activate(m, top, i);
+        }
+        return true;
+    }
+    return false;
+}
+
+static void menu_key(wui_tk_menu *m, const wui_tk_key_event *key) {
+    if (key->action == WUI_TK_UI_KEY_RELEASE) {
+        return;
+    }
+    wui_tk_menu_level *top = top_level(m);
+    if (!top) {
+        return;
+    }
+    int32_t selected = wui_tk_list_selected(&top->list);
+    const wui_tk_list_item *it = wui_tk_list_item_at(&top->list, selected);
+    bool ctrl = (key->mods & WUI_TK_UI_MOD_CTRL) != 0u;
+    switch (key->key) {
+    case WUI_TK_UI_KEY_ESCAPE:
+        if (m->state.n_levels > 1) pop_level(m);
+        else wui_tk_menu_close(m);
+        return;
+    case WUI_TK_UI_KEY_LEFT:
+    case WUI_TK_UI_KEY_BACKSPACE:
+        if (m->state.n_levels > 1) pop_level(m);
+        return;
+    case WUI_TK_UI_KEY_UP:
+    case WUI_TK_UI_KEY_DOWN:
+        wui_tk_list_step(&top->list, key->key == WUI_TK_UI_KEY_DOWN ? 1 : -1);
+        report_highlight(m);
+        return;
+    case WUI_TK_UI_KEY_HOME:
+    case WUI_TK_UI_KEY_END:
+        wui_tk_list_select_edge(&top->list, key->key == WUI_TK_UI_KEY_HOME ? 1 : -1);
+        report_highlight(m);
+        return;
+    case WUI_TK_UI_KEY_PAGE_UP:
+    case WUI_TK_UI_KEY_PAGE_DOWN: {
+        int32_t direction = key->key == WUI_TK_UI_KEY_PAGE_DOWN ? 1 : -1;
+        int32_t page = top->list.widget.bounds.height;
+        int32_t row = wui_tk_list_item_rect(&top->list, selected).height;
+        int32_t steps = row > 0 ? page / row : 1;
+        if (steps < 1) {
+            steps = 1;
+        }
+        for (int32_t i = 0; i < steps; i++) {
+            wui_tk_list_step(&top->list, direction);
+        }
+        report_highlight(m);
+        return;
+    }
+    case WUI_TK_UI_KEY_RIGHT:
+    case WUI_TK_UI_KEY_ENTER:
+        if (it && (it->flags & WUI_TK_LIST_ITEM_SUBMENU) != 0u) {
+            open_submenu(m, top->depth, selected, true);
+        } else if (it && key->key == WUI_TK_UI_KEY_ENTER) {
+            activate(m, top, selected);
+        }
+        return;
+    case WUI_TK_UI_KEY_CHAR:
+        if (ctrl && (key->text == 'c' || key->text == 'C')) {
+            if (m->state.n_levels > 1) pop_level(m);
+            else wui_tk_menu_close(m);
+            return;
+        }
+        if (key->text && key->text <= 0x7fu && isprint((int)key->text) &&
+            (key->mods & (WUI_TK_UI_MOD_ALT | WUI_TK_UI_MOD_CTRL | WUI_TK_UI_MOD_SUPER)) == 0u) {
+            mnemonic(m, top, key->text);
+        }
+        return;
+    default:
+        return;
+    }
+}
+
+static bool level_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
+    wui_tk_menu_level *level = level_of(widget);
+    wui_tk_menu *m = level->menu;
+    if (event->time_ms != 0u) {
+        m->state.now_ms = event->time_ms;
+    }
+    switch (event->kind) {
+    case WUI_TK_EVENT_KEY:
+        menu_key(m, &event->data.key);
+        return true;
+    case WUI_TK_EVENT_TEXT:
+        for (size_t i = 0u; m->state.open && i < event->data.text.len; i++) {
+            unsigned char c = (unsigned char)event->data.text.data[i];
+            if (c < 0x80u) {
+                wui_tk_key_event kev = {0};
+                kev.key = WUI_TK_UI_KEY_CHAR;
+                kev.text = c;
+                menu_key(m, &kev);
+            }
+        }
+        return true;
+    case WUI_TK_EVENT_POINTER:
+        if (event->data.pointer.kind == WUI_TK_POINTER_MOTION && m->state.open) {
+            pointer_moved(m, level, event->data.pointer.pos);
+        }
+        return true;
+    case WUI_TK_EVENT_FOCUS_IN:
+    case WUI_TK_EVENT_FOCUS_OUT:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool level_action(
+    wui_tk_widget *source,
+    const wui_tk_action *action,
+    void *userdata) {
+    (void)source;
+    wui_tk_menu_level *level = (wui_tk_menu_level *)userdata;
+    if (action->kind == WUI_TK_ACTION_ACTIVATE) {
+        activate(level->menu, level, action->index);
+    }
+    return true;
+}
+
+static uint64_t level_tick(wui_tk_widget *widget, uint64_t now_ms) {
+    wui_tk_menu_level *level = level_of(widget);
+    return level->depth == 0 ? wui_tk_menu_tick(level->menu, now_ms) : 0u;
+}
+
+static const wui_tk_widget_ops LEVEL_OPS = {
+    .name = "menu-level",
+    .event = level_event,
+    .tick = level_tick
+};
+
+void wui_tk_menu_init(wui_tk_menu *m) {
+    if (!m) {
+        return;
+    }
+    *m = (wui_tk_menu){0};
+    for (int32_t i = 0; i < WUI_TK_MENU_MAX_LEVELS; i++) {
+        wui_tk_menu_level *level = &m->levels[i];
+        level->menu = m;
+        level->depth = i;
+        wui_tk_widget_init(&level->widget, &LEVEL_OPS, NULL);
+        wui_tk_widget_set_focusable(&level->widget, true);
+        wui_tk_list_init(&level->list);
+        wui_tk_list_set_style_class(&level->list, "context-menu");
+        wui_tk_list_set_focusable(&level->list, false);
+        wui_tk_widget_set_action_handler(&level->list.widget, level_action, level);
+        wui_tk_widget_add_child(&level->widget, &level->list.widget);
+    }
+}
+
+void wui_tk_menu_destroy(wui_tk_menu *m) {
+    if (!m) {
+        return;
+    }
+    m->state.open = false;
+    m->state.n_levels = 0;
+    for (int32_t i = 0; i < WUI_TK_MENU_MAX_LEVELS; i++) {
+        wui_tk_widget_destroy(&m->levels[i].widget);
+    }
+}
+
+void wui_tk_menu_set_action_handler(
+    wui_tk_menu *m,
+    wui_tk_action_fn fn,
+    void *userdata) {
+    if (m) {
+        m->state.actions = (wui_tk_action_handler){ .fn = fn, .userdata = userdata };
+    }
+}
+
+void wui_tk_menu_set_submenu_provider(
+    wui_tk_menu *m,
+    wui_tk_menu_submenu_provider_fn fn,
+    void *userdata) {
+    if (!m) {
+        return;
+    }
+    m->state.submenu = fn;
+    m->state.submenu_userdata = userdata;
+}
+
+void wui_tk_menu_set_hover_delay(wui_tk_menu *m, uint32_t ms) {
+    if (m) {
+        m->state.hover_delay_ms = ms;
+    }
+}
+
+bool wui_tk_menu_open(
+    wui_tk_menu *m,
+    const wui_tk_menu_item *items,
+    int32_t n) {
+    if (!m || !items || n <= 0) {
+        return false;
+    }
+    wui_tk_menu_close(m);
+    wui_tk_menu_level *root = &m->levels[0];
+    if (!wui_tk_list_set_items(&root->list, items, n)) {
+        return false;
+    }
+    root->list.state.metrics.valid = false;
+    wui_tk_widget_restyle(&root->list.widget);
+    wui_tk_list_pin_metrics(&root->list, NULL);
+    m->state.n_levels = 1;
+    m->state.open = true;
+    m->state.highlight_known = false;
+    m->state.pending_level = 0;
+    m->state.aim_level = 0;
+    changed(m);
+    return true;
+}
+
+void wui_tk_menu_close(wui_tk_menu *m) {
+    if (!wui_tk_menu_is_open(m)) {
+        return;
+    }
+    wui_tk_widget *source = &m->levels[0].widget;
+    m->state.open = false;
+    m->state.n_levels = 0;
+    m->state.pending_level = 0;
+    m->state.aim_level = 0;
+    changed(m);
+    emit(m, source, WUI_TK_ACTION_CLOSE, -1, -1);
+}
+
+void wui_tk_menu_close_submenus(wui_tk_menu *m) {
+    if (wui_tk_menu_is_open(m)) {
+        close_above(m, 0);
+    }
+}
+
+bool wui_tk_menu_is_open(const wui_tk_menu *m) {
+    return m && m->state.open;
+}
+
+uint32_t wui_tk_menu_generation(const wui_tk_menu *m) {
+    return m ? m->state.generation : 0u;
+}
+
+int32_t wui_tk_menu_level_count(const wui_tk_menu *m) {
+    return m ? m->state.n_levels : 0;
+}
+
+wui_tk_widget *wui_tk_menu_level_widget(wui_tk_menu *m, int32_t depth) {
+    return (m && depth >= 0 && depth < m->state.n_levels)
+        ? &m->levels[depth].widget : NULL;
+}
+
+wui_tk_rect2i wui_tk_menu_level_anchor(const wui_tk_menu *m, int32_t depth) {
+    if (!m || depth <= 0 || depth >= m->state.n_levels) {
+        return (wui_tk_rect2i){0};
+    }
+    const wui_tk_menu_level *child = &m->levels[depth];
+    wui_tk_rect2i row = wui_tk_list_item_rect(
+        &m->levels[depth - 1].list, child->parent_item);
+    row.y -= child->list.state.metrics.edge_pad;
+    return row;
+}
+
+wui_tk_insets2i wui_tk_menu_level_shadow(const wui_tk_menu *m, int32_t depth) {
+    return (m && depth >= 0 && depth < m->state.n_levels)
+        ? wui_tk_list_shadow(&m->levels[depth].list) : (wui_tk_insets2i){0};
+}
+
+uint64_t wui_tk_menu_tick(wui_tk_menu *m, uint64_t now_ms) {
+    if (!wui_tk_menu_is_open(m)) {
+        return 0u;
+    }
+    m->state.now_ms = now_ms;
+    if (m->state.pending_level != 0 && now_ms >= m->state.hover_deadline) {
+        int32_t depth = m->state.pending_level - 1;
+        m->state.pending_level = 0;
+        open_submenu(m, depth, m->state.pending_item, false);
+    }
+    if (m->state.aim_level != 0 && now_ms >= m->state.aim_deadline) {
+        close_above(m, m->state.aim_level - 1);
+    }
+    uint64_t next = m->state.pending_level ? m->state.hover_deadline : 0u;
+    if (m->state.aim_level != 0 && (next == 0u || m->state.aim_deadline < next)) {
+        next = m->state.aim_deadline;
+    }
+    return next;
+}
+
+static wui_tk_menu_layer *layer_of(const wui_tk_widget *widget) {
+    return WUI_TK_CONTAINER_OF((wui_tk_widget *)widget, wui_tk_menu_layer, widget);
+}
+
+static void layer_prepare(wui_tk_widget *widget) {
+    wui_tk_menu_layer *layer = layer_of(widget);
+    wui_tk_menu *m = layer->state.menu;
+    uint32_t gen = wui_tk_menu_generation(m);
+    if (!layer->state.stale && layer->state.shown == gen) {
+        return;
+    }
+    layer->state.stale = false;
+    layer->state.shown = gen;
+    int32_t first = layer->state.first_level;
+    int32_t count = wui_tk_menu_level_count(m);
+    for (wui_tk_widget *c = widget->first_child, *next = NULL; c; c = next) {
+        next = c->next_sibling;
+        int32_t depth = level_of(c)->depth;
+        if (depth < first || depth >= count) {
+            wui_tk_widget_remove_child(widget, c);
+        }
+    }
+    for (int32_t d = first; d < count; d++) {
+        wui_tk_widget *level = wui_tk_menu_level_widget(m, d);
+        wui_tk_rect2i anchor = (d == 0)
+            ? wui_tk_rect2i_make(layer->state.origin.x, layer->state.origin.y, 0, 0)
+            : wui_tk_menu_level_anchor(m, d);
+        wui_tk_placement place = {0};
+        place.kind = WUI_TK_PLACE_RIGHT;
+        place.anchor = anchor;
+        wui_tk_widget_set_placement(level, place);
+        if (level->parent == widget) {
+            continue;
+        }
+        if (level->parent) {
+            wui_tk_widget_remove_child(level->parent, level);
+        }
+        wui_tk_widget_add_child(widget, level);
+    }
+    wui_tk_widget_set_hidden(widget, widget->first_child == NULL);
+}
+
+static bool layer_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
+    if (event->kind != WUI_TK_EVENT_POINTER) {
+        return false;
+    }
+    if (wui_tk_pointer_is_button_press(&event->data.pointer)) {
+        wui_tk_menu_close(layer_of(widget)->state.menu);
+    }
+    return true;
+}
+
+static const wui_tk_widget_ops LAYER_OPS = {
+    .name = "menu-layer",
+    .prepare = layer_prepare,
+    .event = layer_event
+};
+
+void wui_tk_menu_layer_init(wui_tk_menu_layer *layer, wui_tk_menu *menu) {
+    if (!layer) {
+        return;
+    }
+    *layer = (wui_tk_menu_layer){ .state.menu = menu, .state.stale = true };
+    wui_tk_widget_init(&layer->widget, &LAYER_OPS, NULL);
+    wui_tk_widget_set_modal(&layer->widget, true);
+    wui_tk_widget_set_hidden(&layer->widget, true);
+}
+
+void wui_tk_menu_layer_set_origin(wui_tk_menu_layer *layer, wui_tk_vec2i origin) {
+    if (!layer) {
+        return;
+    }
+    layer->state.origin = origin;
+    layer->state.stale = true;
+    wui_tk_widget_invalidate(&layer->widget);
+}
+
+void wui_tk_menu_layer_set_first_level(wui_tk_menu_layer *layer, int32_t first) {
+    if (!layer) {
+        return;
+    }
+    if (first < 0) first = 0;
+    if (first > WUI_TK_MENU_MAX_LEVELS) first = WUI_TK_MENU_MAX_LEVELS;
+    if (layer->state.first_level == first) {
+        return;
+    }
+    layer->state.first_level = first;
+    layer->state.stale = true;
+    wui_tk_widget_invalidate(&layer->widget);
+}
+
+bool wui_tk_menu_show(
+    wui_tk_menu *menu,
+    wui_tk_menu_layer *layer,
+    const wui_tk_menu_desc *desc) {
+    if (!menu || !desc) {
+        return false;
+    }
+    wui_tk_menu_close(menu);
+    wui_tk_menu_set_action_handler(menu, desc->on_action, desc->userdata);
+    wui_tk_menu_set_submenu_provider(menu, desc->on_submenu, desc->userdata);
+    wui_tk_menu_set_hover_delay(menu, desc->hover_delay_ms);
+    if (!wui_tk_menu_open(menu, desc->items, desc->count)) {
+        return false;
+    }
+    if (layer) {
+        wui_tk_menu_layer_set_origin(layer, desc->pos);
+    }
+    return true;
+}

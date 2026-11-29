@@ -121,6 +121,36 @@ WUI_TK_EXPORT wui_tk_bytes wui_tk_bytes_slice(wui_tk_bytes b, size_t start, size
 /* Computes a 64-bit hash of b. Never reads data when b.len == 0. */
 WUI_TK_EXPORT uint64_t wui_tk_bytes_hash64(wui_tk_bytes b);
 
+#define WUI_TK_HASH64_BASIS UINT64_C(0x9E3779B97F4A7C15)
+#define WUI_TK_KNUTH_HASH_MULT UINT32_C(2654435761)
+#define WUI_TK_FNV1A64_BASIS UINT64_C(14695981039346656037)
+#define WUI_TK_FNV1A64_PRIME UINT64_C(1099511628211)
+
+/* Mixes a 32-bit value into a running 64-bit hash initialized with WUI_TK_HASH64_BASIS. */
+static inline uint64_t wui_tk_hash64_step(uint64_t hash, uint32_t value) {
+    hash ^= value;
+    hash *= WUI_TK_HASH64_BASIS;
+    return hash ^ (hash >> 29);
+}
+
+/* Finalizes a hash produced by wui_tk_hash64_step(). */
+static inline uint64_t wui_tk_hash64_finish(uint64_t hash) {
+    hash ^= hash >> 32;
+    hash *= UINT64_C(0xD6E8FEB86659FD93);
+    hash ^= hash >> 32;
+    return hash;
+}
+
+/* Hashes len bytes starting from seed using FNV-1a. Never reads data when len == 0. */
+WUI_TK_EXPORT uint64_t wui_tk_fnv1a64_bytes(const uint8_t *data, size_t len, uint64_t seed);
+
+/* Mixes a 64-bit integer using SplitMix64 avalanche. */
+WUI_TK_EXPORT uint64_t wui_tk_mix64(uint64_t x);
+
+/* Returns true when url uses an allowed scheme (http://, https://, ftp://, mailto:).
+ * Rejects NULL pointers and option-like strings beginning with '-'. */
+WUI_TK_EXPORT bool wui_tk_str_url_scheme_allowed(const char *url);
+
 #ifdef __cplusplus
 }
 #endif

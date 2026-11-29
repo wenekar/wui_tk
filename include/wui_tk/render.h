@@ -56,6 +56,22 @@ WUI_TK_EXPORT void wui_tk_renderer_destroy(wui_tk_renderer *r);
 /* Returns the borrowed GPU context owned by r, or NULL when GPU rendering is disabled. */
 WUI_TK_EXPORT wui_tk_gpu_context *wui_tk_renderer_gpu(wui_tk_renderer *r);
 
+/* Initializes the GPU backend on r when not disabled and not already attempted.
+ * Returns true if an active GPU context exists on r. */
+WUI_TK_EXPORT bool wui_tk_renderer_start_gpu(wui_tk_renderer *r);
+
+/* Releases the GPU context owned by r and frees GPU resources. Ignores NULL. */
+WUI_TK_EXPORT void wui_tk_renderer_drop_gpu(wui_tk_renderer *r);
+
+/* Releases idle GPU resources when no GPU submissions are in flight.
+ * Returns true when idle or without GPU; false when work is still in flight. */
+WUI_TK_EXPORT bool wui_tk_renderer_idle_gpu(wui_tk_renderer *r);
+
+/* Starts the GPU backend if needed and populates out with its native Vulkan/Metal handles.
+ * Returns true when a GPU context is active, false on CPU-only or GPU init failure. */
+WUI_TK_EXPORT bool wui_tk_renderer_native_gpu_device(
+    wui_tk_renderer *r, wui_tk_gpu_native_handles *out);
+
 /* Returns the resolved wui_tk_render_isa level selected for r (never WUI_TK_ISA_AUTO). */
 WUI_TK_EXPORT int wui_tk_renderer_isa(const wui_tk_renderer *r);
 
@@ -127,6 +143,18 @@ WUI_TK_EXPORT wui_tk_status wui_tk_render_scene_cpu_rgba8(
     float dpr,
     uint32_t frame_time_ms);
 
+/* Paints pixel-space scene ops onto an existing 0xAARRGGBB pixel buffer without clearing,
+ * clipped to clip (intersected with buffer bounds). Uses ui_font (or fonts default font). */
+WUI_TK_EXPORT void wui_tk_render_scene_cpu_clipped(
+    const wui_tk_scene *scene,
+    struct wui_tk_font_instance *ui_font,
+    struct wui_tk_font_system *fonts,
+    uint32_t *out_xrgb,
+    int32_t width,
+    int32_t height,
+    int32_t stride_pixels,
+    wui_tk_rect2i clip);
+
 /* ---- Shared CPU sRGB & pair-LUT caches (wsap-framework) ---- */
 
 #define WUI_TK_PAIR_LUT_SLOTS 16
@@ -152,15 +180,6 @@ typedef struct wui_tk_pair_lut {
     wui_tk_pair_lut_tag subpx_tags[WUI_TK_PAIR_LUT_SLOTS];
     wui_tk_pair_lut_tag subpx_pending[WUI_TK_PAIR_LUT_SLOTS];
 } wui_tk_pair_lut;
-
-WUI_TK_EXPORT extern uint16_t wui_tk_srgb_to_linear[258];
-WUI_TK_EXPORT extern uint8_t wui_tk_srgb_from_linear[65540];
-
-/* Initializes the global IEC 61966-2-1 sRGB/linear lookup tables idempotently and thread-safely. */
-WUI_TK_EXPORT void wui_tk_srgb_build_luts(void);
-
-/* Linear-light blends 8-bit foreground channel fg over background channel bg at coverage alpha [0, 255]. */
-WUI_TK_EXPORT uint8_t wui_tk_blend_channel_u8(uint8_t fg, uint8_t bg, uint8_t alpha);
 
 /* Looks up or builds a 256-entry alpha blend lookup table for (fg, bg, faint) after 2 hits. */
 WUI_TK_EXPORT const uint32_t *wui_tk_pair_lut_alpha(

@@ -1,0 +1,262 @@
+#include <stdlib.h>
+
+#include "host/yasl/internal.h"
+#include "wui_tk/font.h"
+#include "wui_tk/host_yasl_inspector.h"
+#include "wui_tk/host_yasl_testing.h"
+#include "wui_tk/scene.h"
+
+wui_tk_yasl_ui *wui_tk_yasl_ui_of(const wui_tk_yasl_window *w)
+{
+    return (w && w->ui.mounted) ? wui_tk_yasl_ui_ptr(w) : NULL;
+}
+
+static void update_ui_font(wui_tk_yasl_window *w)
+{
+    struct wui_tk_yasl_ui *ui = wui_tk_yasl_ui_ptr(w);
+    wui_tk_yasl_host *host = wui_tk_yasl_window_host(w);
+    int font_size = ui->spec.ui_font_size > 0
+        ? ui->spec.ui_font_size
+        : (host && host->config ? host->config->font_size : 0);
+    const wui_tk_font_instance_desc desc = {
+        .size = {
+            .pt = font_size,
+            .scale_120 = wui_tk_yasl_window_scale_120(w),
+        },
+    };
+    wui_tk_font_instance *fi = wui_tk_font_instance_acquire(&desc);
+    if (!fi) {
+        return;
+    }
+    wui_tk_font_instance_unref(ui->ui_font);
+    ui->ui_font = fi;
+}
+
+wui_tk_css_scale_ctx wui_tk_yasl_ui_scale(const wui_tk_yasl_window *w)
+{
+    const struct wui_tk_yasl_ui *ui = wui_tk_yasl_ui_of(w);
+    if (!ui) {
+        return (wui_tk_css_scale_ctx){0};
+    }
+    const wui_tk_cell_metrics *m = wui_tk_font_instance_metrics(ui->ui_font);
+    return (wui_tk_css_scale_ctx){
+        .dpi_scale = (float)wui_tk_yasl_window_scale(w),
+        .cell_w = (float)m->cell_w,
+        .cell_h = (float)m->cell_h,
+    };
+}
+
+bool wui_tk_yasl_ui_mount(
+    wui_tk_yasl_window *w,
+    const wui_tk_yasl_ui_spec *spec)
+{
+    if (!w || !spec || wui_tk_yasl_ui_of(w)) {
+        return false;
+    }
+    struct wui_tk_yasl_ui *ui = wui_tk_yasl_ui_ptr(w);
+    ui->mounted = true;
+    ui->spec = *spec;
+    ui->ui_font = wui_tk_font_instance_ref(wui_tk_font_instance_default());
+    wui_tk_yasl_ui_root_init(w);
+    struct yasl_surface *surface = wui_tk_yasl_window_surface(w);
+    if (surface) {
+        wui_tk_yasl_ui_relayout(w);
+        wui_tk_yasl_accessibility_create(w);
+        wui_tk_yasl_ui_state_changed(w);
+        wui_tk_yasl_window_redraw(w);
+    }
+    return true;
+}
+
+const void *wui_tk_yasl_ui_kind(const wui_tk_yasl_window *w)
+{
+    const struct wui_tk_yasl_ui *ui = wui_tk_yasl_ui_of(w);
+    return ui ? ui->spec.kind : NULL;
+}
+
+void wui_tk_yasl_ui_restyle(wui_tk_yasl_window *w)
+{
+    struct wui_tk_yasl_ui *ui = wui_tk_yasl_ui_of(w);
+    if (!ui) {
+        return;
+    }
+    update_ui_font(w);
+    ui->styled_scale_120 = wui_tk_yasl_window_scale_120(w);
+    wui_tk_css_scale_ctx scale = wui_tk_yasl_ui_scale(w);
+    wui_tk_surface_set_scale(&ui->screen, scale);
+    struct yasl_surface *surface = wui_tk_yasl_window_surface(w);
+    if (surface) {
+        wui_tk_surface_resize(&ui->screen, wui_tk_yasl_window_size(w));
+    }
+    wui_tk_surface_set_sheet(&ui->screen, ui->sheet);
+    wui_tk_surface_set_overlay_sheet(&ui->screen, ui->theme_sheet);
+    for (int i = 0; i < ui->menu_popups; i++) {
+        wui_tk_surface_set_sheet(&ui->menu_popup[i].ui, ui->sheet);
+        wui_tk_surface_set_overlay_sheet(&ui->menu_popup[i].ui, ui->theme_sheet);
+        wui_tk_surface_set_scale(&ui->menu_popup[i].ui, scale);
+    }
+    wui_tk_yasl_menu_relayout(w);
+    if (ui->spec.restyle) {
+        ui->spec.restyle(w);
+    }
+    wui_tk_yasl_window_set_background(w, ui->background);
+    wui_tk_yasl_window_repaint_all(w);
+}
+
+void wui_tk_yasl_ui_set_style(
+    wui_tk_yasl_window *w,
+    const wui_tk_css_sheet *sheet,
+    const wui_tk_css_sheet *theme_sheet,
+    uint32_t background)
+{
+    struct wui_tk_yasl_ui *ui = wui_tk_yasl_ui_of(w);
+    if (!ui) {
+        return;
+    }
+    ui->sheet = sheet;
+    ui->theme_sheet = theme_sheet;
+    ui->background = background;
+    wui_tk_yasl_ui_restyle(w);
+    wui_tk_yasl_window_redraw(w);
+}
+
+static void ui_resize(wui_tk_yasl_window *w, wui_tk_vec2i size)
+{
+    struct wui_tk_yasl_ui *ui = wui_tk_yasl_ui_ptr(w);
+    wui_tk_yasl_window_repaint_all(w);
+    wui_tk_surface_set_scale(&ui->screen, wui_tk_yasl_ui_scale(w));
+    wui_tk_surface_resize(&ui->screen, size);
+    if (ui->spec.resize) {
+        ui->spec.resize(w, size);
+    }
+    wui_tk_yasl_window_redraw(w);
+}
+
+void wui_tk_yasl_ui_relayout(wui_tk_yasl_window *w)
+{
+    if (!wui_tk_yasl_ui_of(w)) {
+        return;
+    }
+    wui_tk_yasl_ui_restyle(w);
+    struct yasl_surface *surface = wui_tk_yasl_window_surface(w);
+    if (surface) {
+        ui_resize(w, wui_tk_yasl_window_size(w));
+    }
+}
+
+void wui_tk_yasl_ui_configure(
+    wui_tk_yasl_window *w,
+    wui_tk_yasl_geometry g,
+    bool retitled)
+{
+    struct wui_tk_yasl_ui *ui = wui_tk_yasl_ui_ptr(w);
+    /* Compare with the scale of the fonts, not of the UI surface: a layout
+     * since the scale changed can have set the surface scale already. */
+    uint32_t old = ui->styled_scale_120;
+    bool rescaled = g.scale_120 != old;
+    if (!rescaled && !retitled &&
+        wui_tk_vec2i_eq(g.size, wui_tk_surface_viewport(&ui->screen))) {
+        return;
+    }
+    /* A new title bar changes the layout even when the viewport stays. */
+    if (retitled && ui->spec.root) {
+        wui_tk_widget_invalidate_flags(ui->spec.root, WUI_TK_WIDGET_INVALIDATE_MEASURE);
+    }
+    if (rescaled) {
+        if (old > 0) {
+            float ratio = (float)g.scale_120 / (float)old;
+            ui->menu_at = (wui_tk_vec2i){
+                .x = (int32_t)((float)ui->menu_at.x * ratio + 0.5f),
+                .y = (int32_t)((float)ui->menu_at.y * ratio + 0.5f),
+            };
+        }
+        wui_tk_yasl_ui_restyle(w);
+    }
+    ui_resize(w, g.size);
+}
+
+void wui_tk_yasl_ui_state_changed(wui_tk_yasl_window *w)
+{
+    struct wui_tk_yasl_ui *ui = wui_tk_yasl_ui_ptr(w);
+    bool suspended = wui_tk_yasl_window_suspended(w);
+    if (suspended == ui->suspended) {
+        return;
+    }
+    ui->suspended = suspended;
+    if (ui->spec.suspended) {
+        ui->spec.suspended(w, suspended);
+    }
+}
+
+void wui_tk_yasl_ui_closing(wui_tk_yasl_window *w)
+{
+    wui_tk_yasl_menu_close(w);
+    wui_tk_yasl_accessibility_stop(w);
+}
+
+void wui_tk_yasl_ui_destroy(wui_tk_yasl_window *w)
+{
+    struct wui_tk_yasl_ui *ui = wui_tk_yasl_ui_ptr(w);
+    wui_tk_yasl_accessibility_destroy(w);
+    wui_tk_yasl_debug_destroy(w);
+    wui_tk_yasl_menu_destroy(w);
+    wui_tk_yasl_ui_root_destroy(w);
+    if (ui->spec.destroy) {
+        ui->spec.destroy(w);
+    }
+    wui_tk_font_instance_unref(ui->ui_font);
+    wui_tk_scene_destroy(ui->scene_scratch);
+    free(ui->scene_scratch);
+    wui_tk_damage_tracker_destroy(&ui->ui_damage);
+}
+
+wui_tk_surface *wui_tk_yasl_ui_surface(wui_tk_yasl_window *w)
+{
+    struct wui_tk_yasl_ui *ui = wui_tk_yasl_ui_of(w);
+    return ui ? &ui->screen : NULL;
+}
+
+wui_tk_widget *wui_tk_yasl_ui_root(wui_tk_yasl_window *w)
+{
+    struct wui_tk_yasl_ui *ui = wui_tk_yasl_ui_of(w);
+    return ui ? &ui->root : NULL;
+}
+
+wui_tk_font_instance *wui_tk_yasl_ui_font(const wui_tk_yasl_window *w)
+{
+    const struct wui_tk_yasl_ui *ui = wui_tk_yasl_ui_of(w);
+    return ui ? ui->ui_font : NULL;
+}
+
+void *wui_tk_yasl_ui_content(const wui_tk_yasl_window *w)
+{
+    const struct wui_tk_yasl_ui *ui = wui_tk_yasl_ui_of(w);
+    return ui ? ui->spec.content : NULL;
+}
+
+wui_tk_menu *wui_tk_yasl_ui_menu(wui_tk_yasl_window *w)
+{
+    struct wui_tk_yasl_ui *ui = wui_tk_yasl_ui_of(w);
+    return ui ? &ui->menu : NULL;
+}
+
+wui_tk_menu_layer *wui_tk_yasl_ui_menu_layer(wui_tk_yasl_window *w)
+{
+    struct wui_tk_yasl_ui *ui = wui_tk_yasl_ui_of(w);
+    return ui ? &ui->menu_layer : NULL;
+}
+
+int wui_tk_yasl_ui_menu_popups(const wui_tk_yasl_window *w)
+{
+    const struct wui_tk_yasl_ui *ui = wui_tk_yasl_ui_of(w);
+    return ui ? ui->menu_popups : 0;
+}
+
+void wui_tk_yasl_ui_test_route(
+    wui_tk_yasl_window *w,
+    wui_tk_input_event *ev)
+{
+    if (wui_tk_yasl_ui_of(w)) {
+        wui_tk_yasl_ui_route(w, ev);
+    }
+}

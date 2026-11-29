@@ -1,15 +1,33 @@
 font_sources = files(
     'atlas.c',
+    'cell_draw.c',
+    'cell_font.c',
+    'fc_dl.c',
     'font.c',
+    'glyph/cache.c',
+    'glyph/glyph_mem.c',
+    'glyph/intern.c',
+    'glyph/layout.c',
+    'glyph/run.c',
+    'glyph/tile.c',
     'grid_cache.c',
+    'hinting.c',
+    'settings.c',
 )
 
 if font_backend == 'coretext'
-    font_sources += files('backend_coretext.m')
+    font_sources += files('backend_coretext.m', 'backends/coretext.m')
 elif font_backend == 'directwrite'
     font_sources += files('backend_dwrite.c')
 else
-    font_sources += files('backend_ft.c')
+    font_sources += files(
+        'backend_ft.c',
+        'backends/freetype/blit.c',
+        'backends/freetype/face.c',
+        'backends/freetype/fallback.c',
+        'backends/freetype/freetype.c',
+        'backends/freetype/shape.c',
+    )
 endif
 
 wui_tk_font_lib = static_library(

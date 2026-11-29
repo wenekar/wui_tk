@@ -1,0 +1,901 @@
+/* Retained selectable/linkable/multi-line wrapped label widget implementation. */
+
+#include "ui_internal.h"
+
+#include "wui_tk/accessibility.h"
+#include "wui_tk/audit.h"
+#include "wui_tk/unicode.h"
+#include "wui_tk/widgets.h"
+
+#include <limits.h>
+#include <stdlib.h>
+#include <string.h>
+
+static char *label_dup(const char *s) {
+    if (!s) {
+        return NULL;
+    }
+    size_t len = strlen(s);
+    char *out = (char *)malloc(len + 1u);
+    if (out) {
+        memcpy(out, s, len + 1u);
+    }
+    return out;
+}
+
+static wui_tk_label *label_of(const wui_tk_widget *widget) {
+    return WUI_TK_CONTAINER_OF((wui_tk_widget *)widget, wui_tk_label, widget);
+}
+
+typedef struct label_parts {
+    uint32_t epoch;
+    wui_tk_part_id selection;
+    wui_tk_part_id link;
+    wui_tk_part_id focus;
+} label_parts;
+
+static label_parts label_parts_cache;
+
+static const label_parts *label_parts_ids(void) {
+    uint32_t epoch = wui_tk_part_epoch();
+    if (label_parts_cache.epoch != epoch) {
+        label_parts_cache.epoch = epoch;
+        label_parts_cache.selection = wui_tk_part_intern("label-selection");
+        label_parts_cache.link = wui_tk_part_intern("label-link");
+        label_parts_cache.focus = wui_tk_part_intern("label-focus");
+    }
+    return &label_parts_cache;
+}
+
+static wui_tk_css_style label_part(const wui_tk_label *label, wui_tk_part_id part) {
+    return wui_tk_widget_part(&label->widget, part, wui_tk_widget_style_pseudo(&label->widget));
+}
+
+typedef struct label_scan {
+    const char *text;
+    size_t len;
+    size_t off;
+    size_t end;
+    size_t next;
+    int32_t cap;
+    wui_tk_label_wrap wrap;
+    bool segment;
+    bool done;
+} label_scan;
+
+typedef struct label_iter {
+    const wui_tk_label_lines *lines;
+    size_t index;
+} label_iter;
+
+static size_t fit_end(
+    const char *text,
+    size_t start,
+    size_t end,
+    int32_t cap,
+    int32_t *cells) {
+    wui_tk_str s = wui_tk_str_from(text, end);
+    size_t pos = start;
+    int32_t used = 0;
+    while (pos < end) {
+        int width = 0;
+        size_t next = wui_tk_utf8_cluster_next(s, pos, &width);
+        if ((int32_t)width > cap - used) {
+            break;
+        }
+        used += (int32_t)width;
+        pos = next;
+    }
+    *cells = used;
+    return pos;
+}
+
+static bool scan_line(label_scan *it, wui_tk_label_line *line) {
+    if (it->done) {
+        return false;
+    }
+    const char *text = it->text;
+    size_t len = it->len;
+    if (!it->segment) {
+        const char *nl = (const char *)memchr(text + it->off, '\n', len - it->off);
+        it->end = nl ? (size_t)(nl - text) : len;
+        it->next = nl ? it->end + 1u : len;
+        if (nl && it->end > it->off && text[it->end - 1u] == '\r') {
+            it->end--;
+        }
+        it->segment = true;
+    }
+    *line = (wui_tk_label_line){ .start = it->off };
+    int32_t used = 0;
+    size_t pos = fit_end(text, it->off, it->end, it->cap, &used);
+    wui_tk_label_wrap wrap = it->wrap;
+    if (pos < it->end && wrap == WUI_TK_LABEL_WRAP_WORD) {
+        size_t wrap_at = wui_tk_utf8_break_before(
+            wui_tk_str_from(text, it->end), it->off, pos);
+        if (wrap_at > it->off) {
+            pos = wrap_at;
+            used = wui_tk_utf8_run_cells(wui_tk_str_from(text + it->off, pos - it->off));
+        }
+    }
+    if (pos < it->end && wrap == WUI_TK_LABEL_ELLIPSIS && it->cap > 0) {
+        pos = fit_end(text, it->off, it->end, it->cap - 1, &used);
+        line->ellipsis = true;
+    } else if (pos == it->off && pos < it->end && wrap <= WUI_TK_LABEL_WRAP_CHAR) {
+        int w = 0;
+        pos = wui_tk_utf8_cluster_next(wui_tk_str_from(text, it->end), pos, &w);
+        used = (int32_t)w;
+    }
+    line->len = pos - it->off;
+    line->cells = used;
+    if (pos == it->end || wrap >= WUI_TK_LABEL_CLIP) {
+        it->done = (it->next == len) && (it->end == len || text[len - 1u] != '\n');
+        it->off = it->next;
+        it->segment = false;
+    } else {
+        it->off = pos;
+    }
+    return true;
+}
+
+static wui_tk_rect2i content_rect(const wui_tk_label *label, wui_tk_vec2i size) {
+    wui_tk_rect2i fill = wui_tk_rect2i_inset(
+        wui_tk_rect2i_make(0, 0, size.x, size.y),
+        wui_tk_widget_border_width(&label->widget));
+    return wui_tk_rect2i_apply_insets(
+        fill,
+        wui_tk_css_ctx_insets(&label->widget.style_scale, label->widget.style.padding, 0));
+}
+
+static bool lines_reserve(wui_tk_label_lines *lines, size_t count) {
+    if (count <= lines->capacity) {
+        return true;
+    }
+    size_t capacity = lines->capacity ? lines->capacity : 8u;
+    while (capacity < count) {
+        capacity *= 2u;
+    }
+    wui_tk_label_line *items = (wui_tk_label_line *)realloc(
+        lines->items, capacity * sizeof(*items));
+    if (!items) {
+        return false;
+    }
+    lines->items = items;
+    lines->capacity = capacity;
+    return true;
+}
+
+static const wui_tk_label_lines *lines_for(const wui_tk_label *label, int32_t width) {
+    wui_tk_label_lines *lines = &((wui_tk_label *)label)->state.lines;
+    wui_tk_grid_text_style style = wui_tk_widget_text_style(&label->widget.style_scale);
+    if (lines->items && lines->text_gen == label->state.text_gen &&
+        lines->width == width && lines->advance == style.advance &&
+        lines->cell_h == style.cell_h && lines->wrap == label->state.wrap) {
+        return lines;
+    }
+    lines->count = 0u;
+    label_scan scan = {
+        .text = wui_tk_label_text(label),
+        .len = label->state.len,
+        .cap = (style.advance > 0 && width > 0) ? (width / style.advance) : 0,
+        .wrap = (wui_tk_label_wrap)label->state.wrap
+    };
+    wui_tk_label_line line = {0};
+    while (scan_line(&scan, &line)) {
+        if (!lines_reserve(lines, lines->count + 1u)) {
+            free(lines->items);
+            *lines = (wui_tk_label_lines){0};
+            return lines;
+        }
+        lines->items[lines->count++] = line;
+    }
+    lines->text_gen = label->state.text_gen;
+    lines->width = width;
+    lines->advance = style.advance;
+    lines->cell_h = style.cell_h;
+    lines->wrap = label->state.wrap;
+    return lines;
+}
+
+static label_iter line_iter(const wui_tk_label *label, int32_t width) {
+    return (label_iter){ .lines = lines_for(label, width), .index = 0u };
+}
+
+static bool next_line(label_iter *it, wui_tk_label_line *line) {
+    if (!it->lines || it->index >= it->lines->count) {
+        return false;
+    }
+    *line = it->lines->items[it->index++];
+    return true;
+}
+
+static wui_tk_vec2i label_measure(
+    const wui_tk_widget *widget,
+    wui_tk_constraints constraints) {
+    const wui_tk_label *label = label_of(widget);
+    wui_tk_grid_text_style style = wui_tk_widget_text_style(&widget->style_scale);
+    wui_tk_vec2i pad = wui_tk_insets2i_extent(
+        wui_tk_css_ctx_insets(&widget->style_scale, widget->style.padding, 0));
+    int32_t border = wui_tk_widget_border_width(widget);
+    wui_tk_vec2i chrome = wui_tk_vec2i_make(
+        wui_tk_sat_i32((int64_t)pad.x + 2 * (int64_t)border),
+        wui_tk_sat_i32((int64_t)pad.y + 2 * (int64_t)border));
+    int32_t content_w = wui_tk_sat_i32((int64_t)constraints.max.x - chrome.x);
+    label_iter it = line_iter(label, content_w);
+    wui_tk_label_line line = {0};
+    int32_t widest = 0;
+    int64_t lines = 0;
+    while (next_line(&it, &line)) {
+        int32_t cells = line.cells + (line.ellipsis ? 1 : 0);
+        if (cells > widest) widest = cells;
+        lines++;
+    }
+    return wui_tk_constraints_clamp(
+        constraints,
+        wui_tk_vec2i_make(
+            wui_tk_sat_i32((int64_t)widest * style.advance + chrome.x),
+            wui_tk_sat_i32(lines * style.cell_h + chrome.y)));
+}
+
+static wui_tk_rect2i line_rect(
+    const wui_tk_label *label,
+    wui_tk_rect2i content,
+    const wui_tk_label_line *line,
+    int32_t row) {
+    wui_tk_grid_text_style style = wui_tk_widget_text_style(&label->widget.style_scale);
+    int32_t width = wui_tk_sat_i32((int64_t)(line->cells + (line->ellipsis ? 1 : 0)) * style.advance);
+    int32_t free_w = content.width > width ? content.width - width : 0;
+    int32_t dx = label->state.align == WUI_TK_LABEL_CENTER ? free_w / 2
+               : label->state.align == WUI_TK_LABEL_RIGHT  ? free_w : 0;
+    int32_t dy = 0;
+    if (row == 0 && lines_for(label, content.width)->count == 1u) {
+        dy = wui_tk_sat_i32(wui_tk_half_up((int64_t)content.height - style.cell_h));
+    }
+    return wui_tk_rect2i_make(
+        content.x + dx,
+        wui_tk_sat_i32((int64_t)content.y + (int64_t)row * style.cell_h + dy),
+        width,
+        style.cell_h);
+}
+
+bool wui_tk_label_selection(const wui_tk_label *label, size_t *start, size_t *end) {
+    if (!label) {
+        return false;
+    }
+    return wui_tk_text_select_range(&label->state.select, start, end);
+}
+
+static void paint_span(
+    const wui_tk_label *label,
+    wui_tk_paint_context *paint,
+    wui_tk_rect2i rect,
+    size_t start,
+    size_t end,
+    wui_tk_color color) {
+    if (start >= end) {
+        return;
+    }
+    wui_tk_grid_text_style style = wui_tk_widget_text_style(&label->widget.style_scale);
+    const char *text = wui_tk_label_text(label);
+    rect.width = wui_tk_sat_i32(
+        (int64_t)wui_tk_utf8_run_cells(wui_tk_str_from(text + start, end - start)) * style.advance);
+    wui_tk_paint_text(paint, rect, style, color, wui_tk_str_from(text + start, end - start));
+}
+
+static void paint_line(
+    const wui_tk_label *label,
+    wui_tk_paint_context *paint,
+    wui_tk_rect2i rect,
+    const wui_tk_label_line *line,
+    wui_tk_color color) {
+    const char *text = wui_tk_label_text(label);
+    wui_tk_grid_text_style style = wui_tk_widget_text_style(&label->widget.style_scale);
+    float opacity = wui_tk_css_effective_opacity(&label->widget.style);
+    size_t lo = 0u, hi = 0u, end = line->start + line->len;
+    bool selected = wui_tk_label_selection(label, &lo, &hi) && hi > line->start && lo < end;
+    if (selected) {
+        if (lo < line->start) lo = line->start;
+        if (hi > end) hi = end;
+        int32_t before = wui_tk_sat_i32(
+            (int64_t)wui_tk_utf8_run_cells(wui_tk_str_from(text + line->start, lo - line->start)) * style.advance);
+        int32_t width = wui_tk_sat_i32(
+            (int64_t)wui_tk_utf8_run_cells(wui_tk_str_from(text + lo, hi - lo)) * style.advance);
+        wui_tk_rect2i selection = rect;
+        selection.x += before;
+        selection.width = width;
+        wui_tk_css_style sel = label_part(label, label_parts_ids()->selection);
+        float sel_opacity = opacity * wui_tk_css_effective_opacity(&sel);
+        wui_tk_color bg = wui_tk_color_opacity(
+            (sel.has_flags & WUI_TK_CSS_HAS_BG_COLOR) != 0u ? sel.bg_color : (wui_tk_color){0},
+            sel_opacity);
+        wui_tk_color fg = (sel.has_flags & WUI_TK_CSS_HAS_TEXT_COLOR) != 0u
+            ? wui_tk_color_opacity(sel.text_color, sel_opacity) : color;
+        wui_tk_paint_rect(paint, selection, bg);
+        paint_span(label, paint, rect, line->start, lo, color);
+        paint_span(label, paint, selection, lo, hi, fg);
+        rect.x += before + width;
+        paint_span(label, paint, rect, hi, end, color);
+        rect.x -= before + width;
+    } else {
+        paint_span(label, paint, rect, line->start, end, color);
+    }
+    if (line->ellipsis) {
+        wui_tk_rect2i marker = rect;
+        marker.x += wui_tk_sat_i32((int64_t)line->cells * style.advance);
+        marker.width = style.advance;
+        wui_tk_paint_text(paint, marker, style, color, wui_tk_str_from("\xE2\x80\xA6", 3u));
+    }
+    if (label->state.link && rect.width > 0) {
+        wui_tk_css_style link = label_part(label, label_parts_ids()->link);
+        int32_t thickness = wui_tk_css_resolve_int(
+            link.border_width, 0.0f, 1.0f, &label->widget.style_scale, true);
+        thickness = wui_tk_clamp_i32(thickness, 0, rect.height);
+        wui_tk_rect2i underline = rect;
+        underline.y += rect.height - thickness;
+        underline.height = thickness;
+        if (thickness > 0) {
+            wui_tk_paint_rect(paint, underline, color);
+        }
+    }
+}
+
+static void label_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint) {
+    const wui_tk_label *label = label_of(widget);
+    wui_tk_rect2i bounds = wui_tk_paint_bounds(paint);
+    wui_tk_paint_box_style box = wui_tk_paint_box_style_of(&widget->style, &widget->style_scale);
+    if (!wui_tk_paint_box(paint, bounds, &box, NULL)) {
+        return;
+    }
+    wui_tk_rect2i content = content_rect(label, wui_tk_rect2i_size(bounds));
+    wui_tk_grid_text_style style = wui_tk_widget_text_style(&widget->style_scale);
+    if (content.width <= 0 || content.height < style.cell_h || label->state.len == 0u) {
+        return;
+    }
+    float opacity = wui_tk_css_effective_opacity(&widget->style);
+    wui_tk_color color = (widget->style.has_flags & WUI_TK_CSS_HAS_TEXT_COLOR) != 0u
+        ? widget->style.text_color : (wui_tk_color){0};
+    if (label->state.link) {
+        wui_tk_css_style link = label_part(label, label_parts_ids()->link);
+        if ((link.has_flags & WUI_TK_CSS_HAS_TEXT_COLOR) != 0u) {
+            color = link.text_color;
+        }
+        opacity *= wui_tk_css_effective_opacity(&link);
+    }
+    color = wui_tk_color_opacity(color, opacity);
+    if (!wui_tk_paint_push_clip(paint, content)) {
+        return;
+    }
+    label_iter it = line_iter(label, content.width);
+    wui_tk_label_line line = {0};
+    int32_t row = 0;
+    while (next_line(&it, &line)) {
+        wui_tk_rect2i rect = line_rect(label, content, &line, row++);
+        if ((int64_t)rect.y + rect.height > (int64_t)content.y + content.height) {
+            break;
+        }
+        paint_line(label, paint, rect, &line, color);
+    }
+    wui_tk_paint_pop_clip(paint);
+    if (wui_tk_widget_has_focus(widget) && !label->state.disabled) {
+        wui_tk_css_style fs = label_part(label, label_parts_ids()->focus);
+        wui_tk_color focus = wui_tk_color_opacity(
+            (fs.has_flags & WUI_TK_CSS_HAS_BORDER_COLOR) != 0u ? fs.border_color : (wui_tk_color){0},
+            wui_tk_css_effective_opacity(&widget->style) * wui_tk_css_effective_opacity(&fs));
+        int32_t edge = wui_tk_css_resolve_int(
+            fs.border_width, 0.0f, 1.0f, &widget->style_scale, true);
+        wui_tk_paint_rect_stroke(paint, bounds, edge, focus);
+    }
+}
+
+static void label_parts_cb(const wui_tk_widget *widget, wui_tk_debug_parts *parts) {
+    const wui_tk_label *label = label_of(widget);
+    wui_tk_rect2i content = content_rect(label, wui_tk_rect2i_size(widget->bounds));
+    wui_tk_debug_part(parts, "content", -1, wui_tk_widget_rect_to_surface(widget, content));
+    if (label->state.selectable) {
+        wui_tk_debug_part(parts, "selection-area", -1, widget->bounds);
+    }
+    if (content.width <= 0 || content.height < wui_tk_widget_text_style(&widget->style_scale).cell_h) {
+        return;
+    }
+    label_iter it = line_iter(label, content.width);
+    wui_tk_label_line line = {0};
+    int32_t row = 0;
+    while (next_line(&it, &line)) {
+        wui_tk_rect2i rect = line_rect(label, content, &line, row);
+        if ((int64_t)rect.y + rect.height > (int64_t)content.y + content.height) {
+            break;
+        }
+        wui_tk_debug_part(
+            parts, "text-line", row++,
+            wui_tk_widget_rect_to_surface(widget, wui_tk_rect2i_intersect(rect, content)));
+    }
+}
+
+static size_t offset_at(const wui_tk_label *label, wui_tk_vec2i pos) {
+    wui_tk_rect2i content = content_rect(label, wui_tk_rect2i_size(label->widget.bounds));
+    wui_tk_grid_text_style style = wui_tk_widget_text_style(&label->widget.style_scale);
+    label_iter it = line_iter(label, content.width);
+    wui_tk_label_line line = {0};
+    int32_t row = 0;
+    while (next_line(&it, &line)) {
+        wui_tk_rect2i rect = line_rect(label, content, &line, row++);
+        if (pos.y >= (int64_t)rect.y + rect.height) {
+            continue;
+        }
+        const char *text = wui_tk_label_text(label) + line.start;
+        return line.start + wui_tk_utf8_offset_at_x(
+            wui_tk_str_from(text, line.len),
+            wui_tk_sat_i32((int64_t)pos.x - rect.x),
+            style.advance);
+    }
+    return label->state.len;
+}
+
+static bool text_hit(const wui_tk_label *label, wui_tk_vec2i surface) {
+    wui_tk_vec2i pos = wui_tk_widget_to_local(&label->widget, surface);
+    wui_tk_rect2i content = content_rect(label, wui_tk_rect2i_size(label->widget.bounds));
+    label_iter it = line_iter(label, content.width);
+    wui_tk_label_line line = {0};
+    int32_t row = 0;
+    while (next_line(&it, &line)) {
+        wui_tk_rect2i rect = line_rect(label, content, &line, row++);
+        if ((int64_t)rect.y + rect.height > (int64_t)content.y + content.height) {
+            break;
+        }
+        if (wui_tk_rect2i_contains(wui_tk_rect2i_intersect(rect, content), pos)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool label_hit_test(const wui_tk_widget *widget, wui_tk_vec2i pos) {
+    const wui_tk_label *label = label_of(widget);
+    return (label->state.link && !label->state.selectable)
+        ? text_hit(label, pos) : wui_tk_rect2i_contains(widget->bounds, pos);
+}
+
+static void update_pseudo(wui_tk_label *label) {
+    unsigned pseudo = wui_tk_widget_style_pseudo(&label->widget) & WUI_TK_CSS_PSEUDO_HOVER;
+    if (label->state.select.pressed) pseudo |= WUI_TK_CSS_PSEUDO_ACTIVE;
+    if (label->state.disabled) pseudo |= WUI_TK_CSS_PSEUDO_DISABLED;
+    if (wui_tk_widget_has_focus(&label->widget)) pseudo |= WUI_TK_CSS_PSEUDO_FOCUS;
+    wui_tk_widget_set_style_pseudo(&label->widget, pseudo);
+}
+
+static void activate(wui_tk_label *label) {
+    wui_tk_action act = {0};
+    act.kind = WUI_TK_ACTION_ACTIVATE;
+    act.id = label->state.action_id;
+    act.index = -1;
+    bool handled = wui_tk_widget_notify(&label->widget, act);
+    if (!handled && !wui_tk_widget_is_destroyed(&label->widget) && label->state.link) {
+        wui_tk_surface_open_url(wui_tk_widget_surface(&label->widget), label->state.link);
+    }
+}
+
+static bool label_accessibility(
+    const wui_tk_widget *widget,
+    wui_tk_accessibility_node_spec *out) {
+    const wui_tk_label *label = label_of(widget);
+    const char *text = wui_tk_label_text(label);
+    out->role = label->state.link ? WUI_TK_ACCESSIBILITY_ROLE_LINK
+                                  : WUI_TK_ACCESSIBILITY_ROLE_LABEL;
+    out->name = text[0] ? text : NULL;
+    if (label->state.disabled) {
+        out->states |= WUI_TK_ACCESSIBILITY_STATE_DISABLED;
+    }
+    if (!label->state.disabled && label->state.link) {
+        out->actions |= WUI_TK_ACCESSIBILITY_ACTION_INVOKE;
+    }
+    if (!label->state.disabled && label->state.selectable) {
+        out->value = text;
+        out->actions |= WUI_TK_ACCESSIBILITY_ACTION_SET_SELECTION;
+        wui_tk_text_select_range(&label->state.select, &out->selection_start, &out->selection_end);
+        out->caret_offset = label->state.select.caret;
+    }
+    return true;
+}
+
+static bool label_accessibility_action(
+    wui_tk_widget *widget,
+    uint64_t node_id,
+    const wui_tk_accessibility_action_request *request) {
+    wui_tk_label *label = label_of(widget);
+    if (node_id != wui_tk_widget_accessibility_id(widget) || label->state.disabled) {
+        return false;
+    }
+    if (request->action == WUI_TK_ACCESSIBILITY_ACTION_INVOKE && label->state.link) {
+        activate(label);
+        return true;
+    }
+    if (request->action == WUI_TK_ACCESSIBILITY_ACTION_SET_SELECTION && label->state.selectable) {
+        wui_tk_text_select_apply(
+            &label->state.select, wui_tk_label_text(label), label->state.len,
+            request->selection_start, request->selection_end, request->caret_offset);
+        wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+        return true;
+    }
+    return false;
+}
+
+static bool label_edit(wui_tk_label *label, wui_tk_edit_command command, bool extend) {
+    if (command == WUI_TK_EDIT_NONE) {
+        return false;
+    }
+    switch (command) {
+    case WUI_TK_EDIT_COPY:
+        return label->state.selectable && wui_tk_label_copy_selection(label);
+    case WUI_TK_EDIT_SELECT_ALL:
+        if (!label->state.selectable) {
+            return false;
+        }
+        wui_tk_label_select_all(label);
+        return true;
+    case WUI_TK_EDIT_START:
+    case WUI_TK_EDIT_END:
+    case WUI_TK_EDIT_LEFT:
+    case WUI_TK_EDIT_RIGHT:
+        if (!label->state.selectable) {
+            return false;
+        }
+        break;
+    default:
+        return false;
+    }
+    switch (command) {
+    case WUI_TK_EDIT_START:
+    case WUI_TK_EDIT_END:
+        wui_tk_text_select_to(
+            &label->state.select,
+            command == WUI_TK_EDIT_START ? 0u : label->state.len,
+            extend);
+        break;
+    default:
+        wui_tk_text_select_move(
+            &label->state.select, wui_tk_label_text(label),
+            label->state.len, WUI_TK_EDIT_CHARACTER,
+            command == WUI_TK_EDIT_LEFT, extend);
+        break;
+    }
+    wui_tk_widget_invalidate_flags(&label->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+    return true;
+}
+
+static bool label_key(wui_tk_label *label, const wui_tk_key_event *key) {
+    bool shift = (key->mods & WUI_TK_UI_MOD_SHIFT) != 0u;
+    bool key_only = (key->mods & (WUI_TK_UI_MOD_ALT | WUI_TK_UI_MOD_CTRL | WUI_TK_UI_MOD_SUPER)) == 0u;
+    if (label_edit(label, (wui_tk_edit_command)key->edit_command, shift)) {
+        return true;
+    }
+    if (label->state.selectable) {
+        switch (key->key) {
+        case WUI_TK_UI_KEY_LEFT:
+        case WUI_TK_UI_KEY_RIGHT:
+            wui_tk_text_select_move(
+                &label->state.select, wui_tk_label_text(label),
+                label->state.len, (wui_tk_edit_unit)key->edit_unit,
+                key->key == WUI_TK_UI_KEY_LEFT, shift);
+            wui_tk_widget_invalidate_flags(&label->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+            return true;
+        case WUI_TK_UI_KEY_HOME:
+            wui_tk_text_select_to(&label->state.select, 0u, shift);
+            wui_tk_widget_invalidate_flags(&label->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+            return true;
+        case WUI_TK_UI_KEY_END:
+            wui_tk_text_select_to(&label->state.select, label->state.len, shift);
+            wui_tk_widget_invalidate_flags(&label->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+            return true;
+        case WUI_TK_UI_KEY_ESCAPE:
+            wui_tk_label_clear_selection(label);
+            return true;
+        default:
+            break;
+        }
+    }
+    if (label->state.link && key_only &&
+        (key->key == WUI_TK_UI_KEY_ENTER || (key->key == WUI_TK_UI_KEY_CHAR && key->text == ' '))) {
+        if (key->action == WUI_TK_UI_KEY_PRESS) {
+            activate(label);
+        }
+        return true;
+    }
+    return false;
+}
+
+static bool label_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
+    wui_tk_label *label = label_of(widget);
+    if (event->kind == WUI_TK_EVENT_CAPTURE_LOST || event->kind == WUI_TK_EVENT_FOCUS_OUT) {
+        wui_tk_text_select_end(&label->state.select);
+        wui_tk_widget_release_pointer(widget);
+        if (event->kind == WUI_TK_EVENT_FOCUS_OUT) {
+            wui_tk_label_clear_selection(label);
+        }
+        update_pseudo(label);
+        return false;
+    }
+    if (event->kind == WUI_TK_EVENT_FOCUS_IN) {
+        update_pseudo(label);
+        return true;
+    }
+    if (label->state.disabled) {
+        return false;
+    }
+    if (event->kind == WUI_TK_EVENT_SHORTCUT) {
+        return label_edit(label, (wui_tk_edit_command)event->data.shortcut.edit, false);
+    }
+    if (event->kind == WUI_TK_EVENT_KEY) {
+        return label_key(label, &event->data.key);
+    }
+    if (event->kind != WUI_TK_EVENT_POINTER) {
+        return false;
+    }
+    const wui_tk_pointer_event *p = &event->data.pointer;
+    if (p->kind == WUI_TK_POINTER_LEAVE || p->kind == WUI_TK_POINTER_MOTION) {
+        unsigned pseudo = wui_tk_widget_style_pseudo(widget) & ~WUI_TK_CSS_PSEUDO_HOVER;
+        if (p->kind == WUI_TK_POINTER_MOTION && text_hit(label, p->pos)) {
+            pseudo |= WUI_TK_CSS_PSEUDO_HOVER;
+        }
+        wui_tk_widget_set_style_pseudo(widget, pseudo);
+    }
+    if (p->kind == WUI_TK_POINTER_PRESS) {
+        if (p->button != 0u || (!label->state.selectable && !label->state.link) ||
+            !wui_tk_rect2i_contains(widget->bounds, p->pos) ||
+            (!label->state.selectable && !text_hit(label, p->pos))) {
+            return false;
+        }
+        wui_tk_widget_focus(widget);
+        wui_tk_widget_capture_pointer(widget);
+        wui_tk_text_select_click click = {
+            .pos = p->pos,
+            .time_ms = event->time_ms,
+            .offset = offset_at(label, wui_tk_widget_to_local(widget, p->pos)),
+            .interval_ms = wui_tk_surface_double_click_interval_ms(wui_tk_widget_surface(widget)),
+            .threshold_px = wui_tk_px(widget->style_scale.dpi_scale, WUI_TK_TEXT_SELECT_DRAG_PX),
+            .mods = p->mods,
+            .selects = label->state.selectable
+        };
+        wui_tk_text_select_press(
+            &label->state.select, wui_tk_label_text(label), label->state.len, &click);
+        update_pseudo(label);
+        wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+        return true;
+    }
+    if (p->kind == WUI_TK_POINTER_MOTION && label->state.select.pressed) {
+        if (wui_tk_text_select_drag(
+                &label->state.select, wui_tk_label_text(label), label->state.len,
+                offset_at(label, wui_tk_widget_to_local(widget, p->pos)),
+                p->pos,
+                wui_tk_px(widget->style_scale.dpi_scale, WUI_TK_TEXT_SELECT_DRAG_PX))) {
+            wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+        }
+        return true;
+    }
+    if (p->kind == WUI_TK_POINTER_RELEASE && p->button == 0u && label->state.select.pressed) {
+        bool open = label->state.link && !label->state.select.dragged &&
+                    label->state.select.clicks == 1u &&
+                    !wui_tk_label_selection(label, NULL, NULL) && text_hit(label, p->pos);
+        wui_tk_text_select_release(&label->state.select);
+        wui_tk_widget_release_pointer(widget);
+        update_pseudo(label);
+        if (open) {
+            activate(label);
+        }
+        return true;
+    }
+    return false;
+}
+
+static wui_tk_cursor label_cursor(const wui_tk_widget *widget, wui_tk_vec2i pos) {
+    const wui_tk_label *label = label_of(widget);
+    if ((widget->style.has_flags & WUI_TK_CSS_HAS_CURSOR) != 0u &&
+        widget->style.cursor != WUI_TK_CURSOR_AUTO) {
+        return (wui_tk_cursor)widget->style.cursor;
+    }
+    if (label->state.disabled) return WUI_TK_CURSOR_ARROW;
+    if (label->state.link && text_hit(label, pos)) return WUI_TK_CURSOR_HAND;
+    return label->state.selectable ? WUI_TK_CURSOR_TEXT_INPUT : WUI_TK_CURSOR_AUTO;
+}
+
+static void label_destroy(wui_tk_widget *widget) {
+    wui_tk_label *label = label_of(widget);
+    free(label->state.lines.items);
+    label->state.lines = (wui_tk_label_lines){0};
+    free(label->state.text);
+    free(label->state.link);
+    label->state.text = NULL;
+    label->state.link = NULL;
+    label->state.len = 0u;
+    wui_tk_text_select_clear(&label->state.select);
+}
+
+static const wui_tk_widget_ops LABEL_OPS = {
+    .name = "label",
+    .width_sensitive = true,
+    .measure = label_measure,
+    .event = label_event,
+    .hit_test = label_hit_test,
+    .paint = label_paint,
+    .cursor = label_cursor,
+    .debug_parts = label_parts_cb,
+    .destroy = label_destroy,
+    .accessibility = label_accessibility,
+    .accessibility_action = label_accessibility_action
+};
+
+static void label_ensure_init(wui_tk_label *label) {
+    if (!label || label->widget.ops) {
+        return;
+    }
+    wui_tk_widget_init(&label->widget, &LABEL_OPS, NULL);
+    wui_tk_widget_set_style_identity(&label->widget, "label", NULL, "label");
+}
+
+void wui_tk_label_init(wui_tk_label *label) {
+    if (!label) {
+        return;
+    }
+    *label = (wui_tk_label){0};
+    label_ensure_init(label);
+}
+
+bool wui_tk_label_set_text(wui_tk_label *label, const char *text) {
+    if (!label) {
+        return false;
+    }
+    label_ensure_init(label);
+    if (!text) {
+        text = "";
+    }
+    size_t len = strlen(text);
+    if (len > (size_t)INT_MAX) {
+        return false;
+    }
+    if (len == label->state.len && memcmp(wui_tk_label_text(label), text, len) == 0) {
+        return true;
+    }
+    char *copy = len > 0u ? label_dup(text) : NULL;
+    if (len > 0u && !copy) {
+        return false;
+    }
+    free(label->state.text);
+    label->state.text = copy;
+    label->state.len = len;
+    label->state.text_gen++;
+    wui_tk_text_select_clear(&label->state.select);
+    wui_tk_widget_release_pointer(&label->widget);
+    update_pseudo(label);
+    wui_tk_widget_invalidate(&label->widget);
+    return true;
+}
+
+const char *wui_tk_label_text(const wui_tk_label *label) {
+    return (label && label->state.text) ? label->state.text : "";
+}
+
+void wui_tk_label_set_wrap(wui_tk_label *label, wui_tk_label_wrap wrap) {
+    if (!label || wrap > WUI_TK_LABEL_ELLIPSIS) {
+        return;
+    }
+    label_ensure_init(label);
+    if (label->state.wrap == (uint8_t)wrap) {
+        return;
+    }
+    label->state.wrap = (uint8_t)wrap;
+    wui_tk_widget_invalidate(&label->widget);
+}
+
+void wui_tk_label_set_align(wui_tk_label *label, wui_tk_label_align align) {
+    if (!label || align > WUI_TK_LABEL_RIGHT) {
+        return;
+    }
+    label_ensure_init(label);
+    if (label->state.align == (uint8_t)align) {
+        return;
+    }
+    label->state.align = (uint8_t)align;
+    wui_tk_widget_invalidate_flags(&label->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+}
+
+static void update_focusable(wui_tk_label *label) {
+    wui_tk_widget_set_focusable(
+        &label->widget,
+        !label->state.disabled && (label->state.selectable || label->state.link));
+}
+
+void wui_tk_label_set_selectable(wui_tk_label *label, bool selectable) {
+    if (!label) {
+        return;
+    }
+    label_ensure_init(label);
+    label->state.selectable = selectable;
+    wui_tk_text_select_end(&label->state.select);
+    wui_tk_widget_release_pointer(&label->widget);
+    if (!selectable) {
+        wui_tk_label_clear_selection(label);
+    }
+    update_focusable(label);
+    update_pseudo(label);
+    wui_tk_widget_invalidate_flags(&label->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+}
+
+void wui_tk_label_select_all(wui_tk_label *label) {
+    if (!label || !label->state.selectable) {
+        return;
+    }
+    wui_tk_text_select_all(&label->state.select, label->state.len);
+    wui_tk_widget_invalidate_flags(&label->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+}
+
+void wui_tk_label_clear_selection(wui_tk_label *label) {
+    if (!label) {
+        return;
+    }
+    wui_tk_text_select_clear(&label->state.select);
+    wui_tk_widget_invalidate_flags(&label->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+}
+
+bool wui_tk_label_copy_selection(wui_tk_label *label) {
+    size_t lo = 0u, hi = 0u;
+    if (!wui_tk_label_selection(label, &lo, &hi)) {
+        return false;
+    }
+    char *copy = (char *)malloc(hi - lo + 1u);
+    if (!copy) {
+        return false;
+    }
+    memcpy(copy, wui_tk_label_text(label) + lo, hi - lo);
+    copy[hi - lo] = '\0';
+    bool copied = wui_tk_surface_copy_text(wui_tk_widget_surface(&label->widget), copy);
+    free(copy);
+    return copied;
+}
+
+bool wui_tk_label_set_link(wui_tk_label *label, const char *target) {
+    if (!label) {
+        return false;
+    }
+    label_ensure_init(label);
+    if (!target) {
+        target = "";
+    }
+    if (strcmp(wui_tk_label_link(label), target) == 0) {
+        return true;
+    }
+    char *copy = target[0] ? label_dup(target) : NULL;
+    if (target[0] && !copy) {
+        return false;
+    }
+    free(label->state.link);
+    label->state.link = copy;
+    wui_tk_text_select_end(&label->state.select);
+    wui_tk_widget_release_pointer(&label->widget);
+    update_focusable(label);
+    update_pseudo(label);
+    wui_tk_widget_invalidate_flags(&label->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+    return true;
+}
+
+const char *wui_tk_label_link(const wui_tk_label *label) {
+    return (label && label->state.link) ? label->state.link : "";
+}
+
+void wui_tk_label_set_action_id(wui_tk_label *label, int32_t id) {
+    if (!label) {
+        return;
+    }
+    label_ensure_init(label);
+    label->state.action_id = id;
+}
+
+void wui_tk_label_set_disabled(wui_tk_label *label, bool disabled) {
+    if (!label) {
+        return;
+    }
+    label_ensure_init(label);
+    label->state.disabled = disabled;
+    wui_tk_text_select_end(&label->state.select);
+    wui_tk_widget_release_pointer(&label->widget);
+    update_focusable(label);
+    update_pseudo(label);
+    wui_tk_widget_invalidate_flags(&label->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+}

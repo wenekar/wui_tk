@@ -1,0 +1,422 @@
+/* Platform, filesystem, process, options, JSON writer, signals, and latency probe APIs. */
+
+#ifndef WUI_TK_PLATFORM_H
+#define WUI_TK_PLATFORM_H
+
+#include "wui_tk/geom.h"
+#include "wui_tk/str.h"
+#include "wui_tk/types.h"
+
+#include <signal.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+
+#ifndef _WIN32
+#  include <sys/types.h>
+typedef pid_t wui_tk_pid_t;
+#else
+typedef intptr_t wui_tk_pid_t;
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* ---------------------------------------------------------------------------
+ * Text limits
+ * --------------------------------------------------------------------------- */
+
+#define WUI_TK_TEXT_LIMIT_INPUT (16u * 1024u * 1024u)
+#define WUI_TK_TEXT_LIMIT_INPUT_MAX WUI_TK_TEXT_LIMIT_INPUT
+
+/* ---------------------------------------------------------------------------
+ * Application identity
+ * --------------------------------------------------------------------------- */
+
+#define WUI_TK_APP_IDENTITY_PATH_MAX 4096
+
+/* Identity of one application: its app ID, config/cache directories, and installed data directory.
+ * Zero-initialized {0} is valid and names nothing. */
+typedef struct wui_tk_app_identity {
+    char id[128];
+    char config_dir[WUI_TK_APP_IDENTITY_PATH_MAX];
+    char cache_dir[WUI_TK_APP_IDENTITY_PATH_MAX];
+    char data_dir[WUI_TK_APP_IDENTITY_PATH_MAX];
+} wui_tk_app_identity;
+
+/* Fills out for app_id after zeroing it. Returns false when app_id is NULL/empty or paths fail. */
+WUI_TK_EXPORT bool wui_tk_app_identity_init(wui_tk_app_identity *out, const char *app_id);
+
+/* Builds "<config_dir>/<rel>" into out. Returns false when config_dir is empty or path overflows. */
+WUI_TK_EXPORT bool wui_tk_app_identity_config_path(
+    const wui_tk_app_identity *identity,
+    char *out,
+    size_t sz,
+    const char *rel);
+
+/* Builds "<cache_dir>/<rel>" into out. Returns false when cache_dir is empty or path overflows. */
+WUI_TK_EXPORT bool wui_tk_app_identity_cache_path(
+    const wui_tk_app_identity *identity,
+    char *out,
+    size_t sz,
+    const char *rel);
+
+/* Builds "<data_dir>/<rel>" into out. Returns false when data_dir is empty or path overflows. */
+WUI_TK_EXPORT bool wui_tk_app_identity_data_path(
+    const wui_tk_app_identity *identity,
+    char *out,
+    size_t sz,
+    const char *rel);
+
+/* Borrows identity as the process-wide current application identity (must outlive process use). */
+WUI_TK_EXPORT void wui_tk_app_identity_set_current(const wui_tk_app_identity *identity);
+
+/* Returns the current borrowed application identity, or NULL if unset. */
+WUI_TK_EXPORT const wui_tk_app_identity *wui_tk_app_identity_current(void);
+
+/* ---------------------------------------------------------------------------
+ * File, filesystem, path, and flat key=value config helpers
+ * --------------------------------------------------------------------------- */
+
+/* Reads a regular file (< 1 MiB) into a heap-allocated NUL-terminated buffer; caller frees. */
+WUI_TK_EXPORT char *wui_tk_file_read(const char *path, const char *what);
+
+/* Creates path and its parent directories for writing; logs errors with tag prefix. */
+WUI_TK_EXPORT FILE *wui_tk_fs_create(const char *tag, const char *path);
+
+/* Resolves XDG_CONFIG_HOME (falling back to "<home>/.config"). */
+WUI_TK_EXPORT bool wui_tk_path_xdg_config_home(char *out, size_t sz);
+
+/* Resolves XDG_CACHE_HOME (falling back to "<home>/.cache"). */
+WUI_TK_EXPORT bool wui_tk_path_xdg_cache_home(char *out, size_t sz);
+
+/* Builds "<xdg_config_home>/<file>" into out. */
+WUI_TK_EXPORT bool wui_tk_path_xdg_config_path(char *out, size_t sz, const char *file);
+
+/* Creates all missing parent directories of path. */
+WUI_TK_EXPORT bool wui_tk_path_mkdir_parents(const char *path);
+
+/* Callback invoked for each non-empty, non-comment line in a flat key=value config file. */
+typedef void (*wui_tk_config_kv_fn)(
+    void *ctx,
+    const char *path,
+    int line,
+    const char *key,
+    const char *val);
+
+/* Parses a flat key=value config file, invoking fn for each entry. */
+WUI_TK_EXPORT bool wui_tk_config_parse_file(const char *path, wui_tk_config_kv_fn fn, void *ctx);
+
+/* ---------------------------------------------------------------------------
+ * Typed options parser & config persistence
+ * --------------------------------------------------------------------------- */
+
+struct wui_tk_opt;
+
+typedef enum wui_tk_opt_kind {
+    WUI_TK_OPT_KIND_TEXT = 0,
+    WUI_TK_OPT_KIND_NUMBER = 1,
+    WUI_TK_OPT_KIND_COLOR = 2,
+    WUI_TK_OPT_KIND_CHOICE = 3
+} wui_tk_opt_kind;
+
+typedef struct wui_tk_opt_type {
+    bool (*parse)(const struct wui_tk_opt *o, const char *val, void *field);
+    void (*format)(const struct wui_tk_opt *o, const void *field, char *buf, size_t n);
+    void (*release)(void *field);
+    const char *(*choice)(const struct wui_tk_opt *o, size_t index);
+    size_t size;
+    wui_tk_opt_kind kind;
+} wui_tk_opt_type;
+
+typedef struct wui_tk_enum_name {
+    const char *name;
+    int value;
+} wui_tk_enum_name;
+
+typedef struct wui_tk_opt {
+    const char *key;
+    const char *doc;
+    const char *example;
+    const wui_tk_opt_type *type;
+    size_t off;
+    int min;
+    int max;
+    const wui_tk_enum_name *names;
+    bool unlisted;
+} wui_tk_opt;
+
+WUI_TK_EXPORT extern const wui_tk_opt_type WUI_TK_OPT_TYPE_TEXT;
+WUI_TK_EXPORT extern const wui_tk_opt_type WUI_TK_OPT_TYPE_INT;
+WUI_TK_EXPORT extern const wui_tk_opt_type WUI_TK_OPT_TYPE_SIZE;
+WUI_TK_EXPORT extern const wui_tk_opt_type WUI_TK_OPT_TYPE_BOOL;
+WUI_TK_EXPORT extern const wui_tk_opt_type WUI_TK_OPT_TYPE_NOT_BOOL;
+WUI_TK_EXPORT extern const wui_tk_opt_type WUI_TK_OPT_TYPE_ENUM;
+
+typedef struct wui_tk_opts_spec {
+    const wui_tk_opt *table;
+    size_t count;
+    size_t size;
+    void (*defaults)(void *base);
+    const char *(*name)(void);
+    const char *env_prefix;
+    const char *config_env;
+    const char *config_file;
+    const char *file_note;
+    const char *usage_tail;
+} wui_tk_opts_spec;
+
+typedef struct wui_tk_opts_option {
+    const char *key;
+    const char *doc;
+    wui_tk_opt_kind kind;
+    int min;
+    int max;
+} wui_tk_opts_option;
+
+/* Loads options from defaults, config file, environment, and argv. Returns 0, 1 (help), or 2 (error). */
+WUI_TK_EXPORT int wui_tk_options_load(
+    const wui_tk_opts_spec *spec,
+    void *base,
+    int argc,
+    char **argv,
+    char **config_path);
+
+/* Releases heap-allocated option fields in base. */
+WUI_TK_EXPORT void wui_tk_options_destroy(const wui_tk_opts_spec *spec, void *base);
+
+/* Deep-copies option struct src into dst. */
+WUI_TK_EXPORT bool wui_tk_options_copy(const wui_tk_opts_spec *spec, void *dst, const void *src);
+
+/* Parses and sets a single option key in base. */
+WUI_TK_EXPORT bool wui_tk_options_set(
+    const wui_tk_opts_spec *spec,
+    void *base,
+    const char *key,
+    const char *val);
+
+/* Validates a string value for key without mutating an option struct. */
+WUI_TK_EXPORT bool wui_tk_options_validate(
+    const wui_tk_opts_spec *spec,
+    const char *key,
+    const char *val);
+
+/* Formats the current value of key in base into out. */
+WUI_TK_EXPORT bool wui_tk_options_format(
+    const wui_tk_opts_spec *spec,
+    const void *base,
+    const char *key,
+    char *out,
+    size_t size);
+
+/* Atomically updates or appends the given keys in path while preserving comments and other keys. */
+WUI_TK_EXPORT bool wui_tk_options_save(
+    const wui_tk_opts_spec *spec,
+    const void *base,
+    const char *path,
+    const char *const *keys,
+    size_t count);
+
+/* Writes a commented default config file to out. */
+WUI_TK_EXPORT void wui_tk_options_write_default(
+    const wui_tk_opts_spec *spec,
+    const void *base,
+    FILE *out);
+
+/* Returns the count of non-unlisted options in spec. */
+WUI_TK_EXPORT size_t wui_tk_options_count(const wui_tk_opts_spec *spec);
+
+/* Retrieves metadata for the index-th non-unlisted option. */
+WUI_TK_EXPORT bool wui_tk_options_at(
+    const wui_tk_opts_spec *spec,
+    size_t index,
+    wui_tk_opts_option *out);
+
+/* Returns the index-th valid choice string for key, or NULL when out of range. */
+WUI_TK_EXPORT const char *wui_tk_options_choice_at(
+    const wui_tk_opts_spec *spec,
+    const char *key,
+    size_t index);
+
+/* ---------------------------------------------------------------------------
+ * Incremental JSON writer (yyjson-backed when WUI_TK_ENABLE_JSON is enabled)
+ * --------------------------------------------------------------------------- */
+
+/* Incremental JSON document writer. Zero-initialized {0} is valid. */
+typedef struct wui_tk_json_writer {
+    void *doc;
+    void **stack;
+    void *key;
+    int depth;
+    int depth_cap;
+    bool failed;
+} wui_tk_json_writer;
+
+WUI_TK_EXPORT void wui_tk_json_obj_begin(wui_tk_json_writer *j);
+WUI_TK_EXPORT void wui_tk_json_obj_end(wui_tk_json_writer *j);
+WUI_TK_EXPORT void wui_tk_json_arr_begin(wui_tk_json_writer *j);
+WUI_TK_EXPORT void wui_tk_json_arr_end(wui_tk_json_writer *j);
+WUI_TK_EXPORT void wui_tk_json_key(wui_tk_json_writer *j, const char *key);
+
+WUI_TK_EXPORT void wui_tk_json_str(wui_tk_json_writer *j, const char *s);
+WUI_TK_EXPORT void wui_tk_json_strn(wui_tk_json_writer *j, const char *s, size_t len);
+WUI_TK_EXPORT void wui_tk_json_int(wui_tk_json_writer *j, int64_t v);
+WUI_TK_EXPORT void wui_tk_json_uint(wui_tk_json_writer *j, uint64_t v);
+WUI_TK_EXPORT void wui_tk_json_hex(wui_tk_json_writer *j, uint64_t v);
+WUI_TK_EXPORT void wui_tk_json_double(wui_tk_json_writer *j, double v);
+WUI_TK_EXPORT void wui_tk_json_bool(wui_tk_json_writer *j, bool v);
+WUI_TK_EXPORT void wui_tk_json_null(wui_tk_json_writer *j);
+WUI_TK_EXPORT void wui_tk_json_append(wui_tk_json_writer *j, wui_tk_json_writer *source);
+
+WUI_TK_EXPORT void wui_tk_json_rect(wui_tk_json_writer *j, wui_tk_rect2i r);
+WUI_TK_EXPORT void wui_tk_json_vec(wui_tk_json_writer *j, wui_tk_vec2i v);
+WUI_TK_EXPORT void wui_tk_json_insets(wui_tk_json_writer *j, wui_tk_insets2i i);
+
+/* Serializes the completed JSON document into a heap string (caller frees) and resets j. */
+WUI_TK_EXPORT char *wui_tk_json_take(wui_tk_json_writer *j, size_t *len);
+
+/* Frees all resources owned by j and resets it to {0}. */
+WUI_TK_EXPORT void wui_tk_json_reset(wui_tk_json_writer *j);
+
+/* ---------------------------------------------------------------------------
+ * Child process & pipe utilities
+ * --------------------------------------------------------------------------- */
+
+WUI_TK_EXPORT void wui_tk_proc_child_unblock_signals(void);
+WUI_TK_EXPORT void wui_tk_proc_spawn_detached(char *const argv[]);
+WUI_TK_EXPORT int wui_tk_proc_nonblocking_pipe(int fds[2]);
+WUI_TK_EXPORT void wui_tk_proc_eventfd_close(int rd_fd, int wr_fd);
+WUI_TK_EXPORT const char *wui_tk_proc_home_dir(void);
+
+/* Child process with nonblocking close-on-exec standard stream pipes. Zero-initialized {0} is empty. */
+typedef struct wui_tk_proc_child {
+    wui_tk_pid_t pid;
+    int in_fd;
+    int out_fd;
+    int err_fd;
+} wui_tk_proc_child;
+
+WUI_TK_EXPORT int wui_tk_proc_spawn(char *const argv[], wui_tk_proc_child *child);
+WUI_TK_EXPORT int wui_tk_proc_wait(wui_tk_proc_child *child, int *status);
+WUI_TK_EXPORT int wui_tk_proc_reap(wui_tk_proc_child *child, int *status);
+WUI_TK_EXPORT void wui_tk_proc_child_close(wui_tk_proc_child *child);
+
+/* ---------------------------------------------------------------------------
+ * OS platform helpers
+ * --------------------------------------------------------------------------- */
+
+#ifdef __linux__
+#  define wui_tk_platform_madv_dontfork(p, n) madvise((p), (n), MADV_DONTFORK)
+#  define wui_tk_platform_madv_nohugepage(p, n) madvise((p), (n), MADV_NOHUGEPAGE)
+#  define WUI_TK_PLATFORM_CLOCK_COARSE CLOCK_MONOTONIC_COARSE
+#else
+#  define wui_tk_platform_madv_dontfork(p, n) ((void)(p), (void)(n))
+#  define wui_tk_platform_madv_nohugepage(p, n) ((void)(p), (void)(n))
+#  define WUI_TK_PLATFORM_CLOCK_COARSE CLOCK_MONOTONIC
+#endif
+
+#ifndef MAP_ANONYMOUS
+#  ifdef MAP_ANON
+#    define WUI_TK_MAP_ANONYMOUS MAP_ANON
+#  else
+#    define WUI_TK_MAP_ANONYMOUS 0x1000
+#  endif
+#else
+#  define WUI_TK_MAP_ANONYMOUS MAP_ANONYMOUS
+#endif
+
+WUI_TK_EXPORT int wui_tk_platform_eventfd(int *wr_fd);
+WUI_TK_EXPORT int wui_tk_platform_exe_path(char *out, size_t n);
+WUI_TK_EXPORT int wui_tk_platform_resource_dir(char *out, size_t n);
+WUI_TK_EXPORT void wui_tk_platform_locale_default(char *out, size_t n);
+WUI_TK_EXPORT bool wui_tk_platform_locale_valid(const char *loc);
+WUI_TK_EXPORT char **wui_tk_platform_locales_list(size_t *count);
+WUI_TK_EXPORT void wui_tk_platform_close_fds_from(int first);
+WUI_TK_EXPORT void wui_tk_platform_reserve_fds(void);
+WUI_TK_EXPORT void wui_tk_platform_thread_interactive(void);
+WUI_TK_EXPORT void wui_tk_platform_open_url(const char *url);
+WUI_TK_EXPORT void wui_tk_platform_notify(const char *title, const char *body);
+WUI_TK_EXPORT void wui_tk_platform_bell(void);
+WUI_TK_EXPORT bool wui_tk_platform_prefers_high_contrast(void);
+
+/* ---------------------------------------------------------------------------
+ * Signal disposition helpers
+ * --------------------------------------------------------------------------- */
+
+struct sigaction;
+
+/* Sets signal disposition to SIG_IGN, optionally saving previous action in *old. */
+WUI_TK_EXPORT bool wui_tk_signal_ignore(int signo, struct sigaction *old);
+
+/* Restores signal disposition from *old. */
+WUI_TK_EXPORT void wui_tk_signal_restore(int signo, const struct sigaction *old);
+
+/* ---------------------------------------------------------------------------
+ * Shared-memory latency probe
+ * --------------------------------------------------------------------------- */
+
+#define WUI_TK_LATENCY_PRESENTATION_VSYNC (1u << 0)
+#define WUI_TK_LATENCY_PRESENTATION_ZERO_COPY (1u << 3)
+
+typedef enum wui_tk_latency_stage {
+    WUI_TK_LATENCY_STAGE_KEY_IN = 0,
+    WUI_TK_LATENCY_STAGE_PTY_WRITTEN = 1,
+    WUI_TK_LATENCY_STAGE_PTY_READ = 2,
+    WUI_TK_LATENCY_STAGE_RENDER_START = 3,
+    WUI_TK_LATENCY_STAGE_COMMIT = 4,
+    WUI_TK_LATENCY_STAGE_COUNT = 5
+} wui_tk_latency_stage;
+
+/* Shared-memory latency probe layout. Fields match atomic 32/64-bit ABI; use the
+ * wui_tk_latency_probe_shm_* helpers for atomic cross-thread/cross-process reads and writes. */
+typedef struct wui_tk_latency_probe_shm {
+    uint32_t focused;
+    uint32_t ready;
+    uint64_t focus_losses;
+    uint32_t presentation_supported;
+    uint32_t fullscreen;
+    uint64_t request;
+    uint64_t completed;
+    uint64_t presented;
+    uint64_t stage_ns[WUI_TK_LATENCY_STAGE_COUNT];
+    uint64_t presentation_ns;
+    uint64_t presentation_received_ns;
+    uint32_t presentation_refresh_ns;
+    uint32_t presentation_flags;
+    uint64_t discarded;
+} wui_tk_latency_probe_shm;
+
+WUI_TK_EXPORT void wui_tk_latency_probe_init(void);
+WUI_TK_EXPORT void wui_tk_latency_probe_complete(void);
+WUI_TK_EXPORT void wui_tk_latency_probe_set_focus(bool focused);
+WUI_TK_EXPORT void wui_tk_latency_probe_stage(wui_tk_latency_stage stage);
+WUI_TK_EXPORT void wui_tk_latency_probe_scan_output(const char *data, size_t len);
+WUI_TK_EXPORT void wui_tk_latency_probe_fullscreen(bool fullscreen);
+WUI_TK_EXPORT uint64_t wui_tk_latency_probe_frame_target(void);
+WUI_TK_EXPORT void wui_tk_latency_probe_presented(
+    uint64_t sample,
+    uint64_t presented_ns,
+    uint64_t received_ns,
+    uint32_t refresh_ns,
+    uint32_t flags);
+
+/* Atomic SHM field accessors for benchmark readers and tests. */
+WUI_TK_EXPORT void wui_tk_latency_probe_shm_set_request(wui_tk_latency_probe_shm *shm, uint64_t sample);
+WUI_TK_EXPORT uint64_t wui_tk_latency_probe_shm_request(const wui_tk_latency_probe_shm *shm);
+WUI_TK_EXPORT uint64_t wui_tk_latency_probe_shm_completed(const wui_tk_latency_probe_shm *shm);
+WUI_TK_EXPORT uint64_t wui_tk_latency_probe_shm_presented(const wui_tk_latency_probe_shm *shm);
+WUI_TK_EXPORT void wui_tk_latency_probe_shm_set_presented(wui_tk_latency_probe_shm *shm, uint64_t sample);
+WUI_TK_EXPORT uint64_t wui_tk_latency_probe_shm_discarded(const wui_tk_latency_probe_shm *shm);
+WUI_TK_EXPORT uint32_t wui_tk_latency_probe_shm_presentation_supported(const wui_tk_latency_probe_shm *shm);
+WUI_TK_EXPORT uint32_t wui_tk_latency_probe_shm_focused(const wui_tk_latency_probe_shm *shm);
+WUI_TK_EXPORT uint32_t wui_tk_latency_probe_shm_ready(const wui_tk_latency_probe_shm *shm);
+WUI_TK_EXPORT uint32_t wui_tk_latency_probe_shm_fullscreen(const wui_tk_latency_probe_shm *shm);
+WUI_TK_EXPORT uint64_t wui_tk_latency_probe_shm_focus_losses(const wui_tk_latency_probe_shm *shm);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* WUI_TK_PLATFORM_H */

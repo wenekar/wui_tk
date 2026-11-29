@@ -500,6 +500,376 @@ WUI_TK_EXPORT bool wui_tk_font_system_scan_is_ready(const wui_tk_font_system *sy
 /* Returns the monotonic counter incremented whenever system-font fallback discards cached placeholders. */
 WUI_TK_EXPORT uint64_t wui_tk_font_fallback_epoch(const wui_tk_font_system *sys);
 
+/* ---------------------------------------------------------------------------
+ * Terminal cell-font, instance, shaping, glyph cache, and cell-draw APIs
+ * --------------------------------------------------------------------------- */
+
+/* Style bitflags for monospace cell glyph caching and shaping. */
+typedef enum wui_tk_font_style_flag {
+    WUI_TK_FONT_STYLE_NONE = 0,
+    WUI_TK_FONT_STYLE_BOLD = 1 << 0,
+    WUI_TK_FONT_STYLE_ITALIC = 1 << 1,
+    WUI_TK_FONT_STYLE_EMOJI = 1 << 6,
+    WUI_TK_FONT_STYLE_TEXT = 1 << 7,
+    WUI_TK_FONT_STYLE_WIDE = 1 << 8
+} wui_tk_font_style_flag;
+
+#define WUI_TK_FONT_STYLE_VARIANT_MASK (WUI_TK_FONT_STYLE_BOLD | WUI_TK_FONT_STYLE_ITALIC)
+
+/* Font face style variant index matching WUI_TK_FONT_STYLE_VARIANT_MASK. */
+typedef enum wui_tk_font_variant {
+    WUI_TK_FONT_VARIANT_REGULAR = 0,
+    WUI_TK_FONT_VARIANT_BOLD = 1,
+    WUI_TK_FONT_VARIANT_ITALIC = 2,
+    WUI_TK_FONT_VARIANT_BOLD_ITALIC = 3,
+    WUI_TK_FONT_VARIANT_COUNT = 4
+} wui_tk_font_variant;
+
+WUI_TK_STATIC_ASSERT((unsigned)WUI_TK_FONT_VARIANT_BOLD == (unsigned)WUI_TK_FONT_STYLE_BOLD &&
+                     (unsigned)WUI_TK_FONT_VARIANT_ITALIC == (unsigned)WUI_TK_FONT_STYLE_ITALIC &&
+                     (unsigned)WUI_TK_FONT_VARIANT_BOLD_ITALIC == (unsigned)WUI_TK_FONT_STYLE_VARIANT_MASK &&
+                     WUI_TK_FONT_VARIANT_COUNT == WUI_TK_FONT_STYLE_VARIANT_MASK + 1,
+                     "wui_tk_font_variant must match wui_tk_font_style_flag variant bits");
+
+/* Extracts the bold/italic variant index from cell style flags. */
+static inline wui_tk_font_variant wui_tk_font_variant_of(uint16_t style) {
+    return (wui_tk_font_variant)(style & WUI_TK_FONT_STYLE_VARIANT_MASK);
+}
+
+/* Returns true when code point cp with style prefers emoji presentation. */
+WUI_TK_EXPORT bool wui_tk_font_prefers_emoji(uint32_t cp, uint16_t style);
+
+#define WUI_TK_FONT_DEFAULT_SIZE_PT 10
+#if defined(__APPLE__) && defined(WUI_TK_USE_CORETEXT)
+#  define WUI_TK_FONT_DEFAULT_FAMILY "FiraCode Nerd Font Mono,SF Mono,Menlo,Monaco"
+#else
+#  define WUI_TK_FONT_DEFAULT_FAMILY "JetBrainsMono Nerd Font,JetBrainsMono,JetBrains Mono,FiraCode Nerd Font Mono"
+#endif
+#define WUI_TK_FONT_MIN_SIZE_PT 6
+#define WUI_TK_FONT_MAX_SIZE_PT 1000
+#define WUI_TK_FONT_PT_TO_PX(pt) ((pt) * 96 / 72)
+#define WUI_TK_FONT_DEFAULT_PIXEL_SIZE WUI_TK_FONT_PT_TO_PX(WUI_TK_FONT_DEFAULT_SIZE_PT)
+#define WUI_TK_FONT_RUN_MAX 32
+
+#define WUI_TK_FONT_WEIGHT_MIN 100
+#define WUI_TK_FONT_WEIGHT_REGULAR 400
+#define WUI_TK_FONT_WEIGHT_BOLD_MIN 600
+#define WUI_TK_FONT_WEIGHT_MAX 900
+
+/* Base slant requested for a font instance descriptor. */
+typedef enum wui_tk_font_slant {
+    WUI_TK_FONT_SLANT_NORMAL = 0,
+    WUI_TK_FONT_SLANT_ITALIC = 1,
+    WUI_TK_FONT_SLANT_OBLIQUE = 2
+} wui_tk_font_slant;
+
+/* Point size and display scale in 1/120 units (120 = 1.0x).
+ * Zero-initialized {0} resolves to configured default point size and 120 scale. */
+typedef struct wui_tk_font_size {
+    int pt;
+    uint32_t scale_120;
+} wui_tk_font_size;
+
+/* Returns the configured default point size for cell font instances. */
+WUI_TK_EXPORT int wui_tk_font_configured_size(void);
+
+/* Sets the configured default point size for subsequently acquired font instances. */
+WUI_TK_EXPORT void wui_tk_font_set_configured_size(int size_pt);
+
+/* Resolves unset dimensions in size to configured defaults. */
+static inline wui_tk_font_size wui_tk_font_size_resolve(wui_tk_font_size size) {
+    wui_tk_font_size out;
+    out.pt = size.pt > 0 ? size.pt : wui_tk_font_configured_size();
+    out.scale_120 = size.scale_120 ? size.scale_120 : 120u;
+    return out;
+}
+
+/* Converts font size to rounded pixel height. */
+WUI_TK_EXPORT int wui_tk_font_size_px(wui_tk_font_size size);
+
+/* Descriptor for acquiring a cached cell-font or proportional font instance.
+ * Zero-initialized {0} uses configured family list, configured point size, 120 scale,
+ * regular weight (400), normal slant, and monospace cell metrics. */
+typedef struct wui_tk_font_instance_desc {
+    const char *family_list;
+    wui_tk_font_size size;
+    uint16_t weight;
+    uint8_t slant;
+    bool proportional;
+} wui_tk_font_instance_desc;
+
+/* Returns clamped weight for desc (WUI_TK_FONT_WEIGHT_REGULAR when NULL or 0). */
+static inline uint16_t wui_tk_font_instance_desc_weight(const wui_tk_font_instance_desc *desc) {
+    if (!desc || !desc->weight) {
+        return WUI_TK_FONT_WEIGHT_REGULAR;
+    }
+    if (desc->weight < WUI_TK_FONT_WEIGHT_MIN) {
+        return WUI_TK_FONT_WEIGHT_MIN;
+    }
+    if (desc->weight > WUI_TK_FONT_WEIGHT_MAX) {
+        return WUI_TK_FONT_WEIGHT_MAX;
+    }
+    return desc->weight;
+}
+
+/* Returns base WUI_TK_FONT_STYLE_{BOLD,ITALIC} flags implied by desc. */
+static inline uint16_t wui_tk_font_instance_desc_base_style(const wui_tk_font_instance_desc *desc) {
+    uint16_t style = 0u;
+    if (!desc) {
+        return 0u;
+    }
+    if (wui_tk_font_instance_desc_weight(desc) >= WUI_TK_FONT_WEIGHT_BOLD_MIN) {
+        style |= WUI_TK_FONT_STYLE_BOLD;
+    }
+    if (desc->slant != WUI_TK_FONT_SLANT_NORMAL) {
+        style |= WUI_TK_FONT_STYLE_ITALIC;
+    }
+    return style;
+}
+
+/* Cell dimensions and baseline metrics in device pixels for a font instance. */
+typedef struct wui_tk_cell_metrics {
+    int cell_w;
+    int cell_h;
+    int baseline;
+    int pixel_size;
+    int ink_rows;
+} wui_tk_cell_metrics;
+
+/* Opaque handle representing a reference-counted cell/text font instance with cached glyphs. */
+typedef struct wui_tk_font_instance wui_tk_font_instance;
+
+/* One 64-byte rasterized cell glyph holding alpha, optional subpixel RGB coverage, optional ARGB color,
+ * and per-row 64-column ink bitmasks. Zero-initialized {0} is empty. */
+typedef struct wui_tk_glyph {
+    uint64_t *row_masks;
+    uint8_t **alpha;
+    uint8_t **subpx;
+    uint32_t *color;
+    void *raster;
+    uint32_t raster_capacity;
+    uint32_t color_capacity;
+    uint32_t subpx_capacity;
+    uint16_t width;
+    uint16_t height;
+    uint16_t mask_words : 11;
+    uint16_t has_color : 1;
+    uint16_t has_subpx_ink : 1;
+    int16_t x_offset;
+    int16_t y_offset;
+    int16_t advance;
+} wui_tk_glyph;
+
+WUI_TK_STATIC_ASSERT(sizeof(wui_tk_glyph) == 64, "wui_tk_glyph must fit in one 64-byte cacheline");
+
+/* Returns the height (row count) of glyph g. */
+static inline int wui_tk_glyph_rows(const wui_tk_glyph *g) {
+    return g->height;
+}
+
+/* Returns the ink mask words for row y of glyph g. */
+static inline uint64_t *wui_tk_glyph_mask(const wui_tk_glyph *g, int y) {
+    return g->row_masks + (size_t)y * (size_t)g->mask_words;
+}
+
+/* Sets the ink mask bit for column x in row y of glyph g. */
+static inline void wui_tk_glyph_mark(wui_tk_glyph *g, int y, int x) {
+    wui_tk_glyph_mask(g, y)[x >> 6] |= UINT64_C(1) << (x & 63);
+}
+
+/* Returns true when row y of glyph g has any inked pixels. */
+static inline bool wui_tk_glyph_row_inked(const wui_tk_glyph *g, int y) {
+    const uint64_t *m = wui_tk_glyph_mask(g, y);
+    for (int i = 0; i < (int)g->mask_words; i++) {
+        if (m[i]) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Returns true when column x of row y in glyph g is inked. */
+static inline bool wui_tk_glyph_inked(const wui_tk_glyph *g, int y, int x) {
+    return ((wui_tk_glyph_mask(g, y)[x >> 6] >> (x & 63)) & 1u) != 0u;
+}
+
+/* Returns a pointer to the ARGB pixel at column x of row y in glyph g. */
+static inline uint32_t *wui_tk_glyph_color_at(const wui_tk_glyph *g, int y, int x) {
+    return g->color + (size_t)y * (size_t)g->width + (size_t)x;
+}
+
+/* Returns a pointer to the three RGB subpixel alpha bytes at column x of row y in glyph g. */
+static inline const uint8_t *wui_tk_glyph_subpx_at(const wui_tk_glyph *g, int y, int x) {
+    return g->subpx[y] + (size_t)x * 3u;
+}
+
+/* Allocates and clears the ARGB color plane of glyph g at its current dimensions. */
+WUI_TK_EXPORT bool wui_tk_glyph_color_plane(wui_tk_glyph *g);
+
+/* Allocates and clears the subpixel alpha plane of glyph g and marks has_subpx_ink. */
+WUI_TK_EXPORT bool wui_tk_glyph_subpx_plane(wui_tk_glyph *g);
+
+/* Prepares the raster of glyph g for width columns and rows rows and zeroes it. */
+WUI_TK_EXPORT bool wui_tk_glyph_prepare(wui_tk_glyph *g, unsigned width, unsigned rows);
+
+/* Frees the raster, color, and subpixel buffers of glyph g and resets it to {0}. */
+WUI_TK_EXPORT void wui_tk_glyph_release(wui_tk_glyph *g);
+
+/* Acquires a reference to the font instance matching desc (NULL returns NULL). */
+WUI_TK_EXPORT wui_tk_font_instance *wui_tk_font_instance_acquire(const wui_tk_font_instance_desc *desc);
+
+/* Increments the reference count of fi and returns fi. */
+WUI_TK_EXPORT wui_tk_font_instance *wui_tk_font_instance_ref(wui_tk_font_instance *fi);
+
+/* Decrements the reference count of fi and frees it on zero. */
+WUI_TK_EXPORT void wui_tk_font_instance_unref(wui_tk_font_instance *fi);
+
+/* Returns the borrowed default font instance, or NULL before init / after shutdown. */
+WUI_TK_EXPORT wui_tk_font_instance *wui_tk_font_instance_default(void);
+
+/* Returns the cell metrics stored at the head of fi. */
+static inline const wui_tk_cell_metrics *wui_tk_font_instance_metrics(const wui_tk_font_instance *fi) {
+    return (const wui_tk_cell_metrics *)fi;
+}
+
+WUI_TK_EXPORT int wui_tk_font_instance_size_pt(const wui_tk_font_instance *fi);
+WUI_TK_EXPORT uint32_t wui_tk_font_instance_scale_120(const wui_tk_font_instance *fi);
+WUI_TK_EXPORT uint64_t wui_tk_font_instance_version(const wui_tk_font_instance *fi);
+WUI_TK_EXPORT uint16_t wui_tk_font_instance_weight(const wui_tk_font_instance *fi);
+WUI_TK_EXPORT bool wui_tk_font_instance_monospace(const wui_tk_font_instance *fi);
+
+/* Renders glyph g for code point cp with style from fi (caller releases via wui_tk_glyph_release()). */
+WUI_TK_EXPORT bool wui_tk_font_instance_render_glyph(
+    const wui_tk_font_instance *fi,
+    uint32_t cp,
+    uint16_t style,
+    wui_tk_glyph *g);
+
+/* Renders glyph g for code point cp with style at quarter-pixel phase [0, 3]. */
+WUI_TK_EXPORT bool wui_tk_font_instance_render_glyph_at(
+    const wui_tk_font_instance *fi,
+    uint32_t cp,
+    uint16_t style,
+    uint8_t phase,
+    wui_tk_glyph *g);
+
+/* Binds rasterization size and cell metrics of fi to the calling thread. */
+WUI_TK_EXPORT void wui_tk_font_bind_thread(const wui_tk_font_instance *fi);
+
+/* Returns the cell metrics currently bound to the calling thread. */
+WUI_TK_EXPORT wui_tk_cell_metrics wui_tk_font_thread_cell_metrics(void);
+
+/* Platform cell-font backend initialization, shutdown, and thread attach/detach. */
+WUI_TK_EXPORT bool wui_tk_font_backend_init(void);
+WUI_TK_EXPORT void wui_tk_font_backend_shutdown(void);
+WUI_TK_EXPORT bool wui_tk_font_thread_attach(void);
+WUI_TK_EXPORT void wui_tk_font_thread_detach(void);
+
+/* Global cell-font configuration generation counter. */
+WUI_TK_EXPORT uint64_t wui_tk_font_generation(void);
+WUI_TK_EXPORT void wui_tk_font_bump_generation(void);
+
+/* Global cell-font hinting, antialiasing, smoothing, family, and directory configuration. */
+WUI_TK_EXPORT void wui_tk_font_global_set_hint_style(wui_tk_font_hint_style style);
+WUI_TK_EXPORT void wui_tk_font_global_set_aa_mode(wui_tk_font_aa_mode aa);
+WUI_TK_EXPORT void wui_tk_font_set_smoothing(bool enabled);
+WUI_TK_EXPORT void wui_tk_font_set_family(const char *name);
+WUI_TK_EXPORT const char *wui_tk_font_get_family(void);
+WUI_TK_EXPORT void wui_tk_font_set_dev_fonts_dir(const char *dir);
+WUI_TK_EXPORT char **wui_tk_font_list_families(size_t *count);
+
+WUI_TK_EXPORT bool wui_tk_font_parse_hint_style(const char *str, wui_tk_font_hint_style *out);
+WUI_TK_EXPORT bool wui_tk_font_parse_aa_mode(const char *str, wui_tk_font_aa_mode *out);
+WUI_TK_EXPORT const char *wui_tk_font_hint_style_name(wui_tk_font_hint_style style);
+WUI_TK_EXPORT const char *wui_tk_font_aa_mode_name(wui_tk_font_aa_mode aa);
+
+/* Bundled global cell-font settings applied by wui_tk_font_apply_settings(). */
+typedef struct wui_tk_font_settings {
+    const char *family;
+    int size_pt;
+    wui_tk_font_hint_style hinting;
+    wui_tk_font_aa_mode antialias;
+    bool smoothing;
+} wui_tk_font_settings;
+
+/* Applies differences between prev and next font settings (NULL prev applies all fields). */
+WUI_TK_EXPORT void wui_tk_font_apply_settings(
+    const wui_tk_font_settings *prev,
+    const wui_tk_font_settings *next);
+
+/* Outcome of single-face shaping for a run. */
+typedef enum wui_tk_font_shape_result {
+    WUI_TK_FONT_SHAPE_UNAVAILABLE = 0,
+    WUI_TK_FONT_SHAPE_NO_SUBST = 1,
+    WUI_TK_FONT_SHAPE_SHAPED = 2
+} wui_tk_font_shape_result;
+
+/* Outcome of multi-column run shaping and cell fitting. */
+typedef enum wui_tk_font_run_result {
+    WUI_TK_FONT_RUN_UNAVAILABLE = 0,
+    WUI_TK_FONT_RUN_UNCHANGED = 1,
+    WUI_TK_FONT_RUN_SHAPED = 2
+} wui_tk_font_run_result;
+
+/* Borrowed shaped cell run emitted by wui_tk_glyph_cache_shape_segment(). */
+typedef struct wui_tk_glyph_span {
+    int start;
+    int count;
+    const wui_tk_glyph *cells;
+    const uint32_t *tiles;
+    uint64_t id;
+} wui_tk_glyph_span;
+
+typedef void (*wui_tk_glyph_span_fn)(void *ctx, const wui_tk_glyph_span *span);
+
+/* Global cell-font and glyph-cache subsystem initialization and shutdown. */
+WUI_TK_EXPORT bool wui_tk_cell_font_init(void);
+WUI_TK_EXPORT void wui_tk_cell_font_shutdown(void);
+
+WUI_TK_EXPORT void wui_tk_glyph_cache_rebuild(wui_tk_font_instance *fi);
+WUI_TK_EXPORT void wui_tk_glyph_cache_begin_frame(
+    wui_tk_font_instance *fi,
+    uint32_t default_fg,
+    uint32_t default_bg);
+WUI_TK_EXPORT void wui_tk_glyph_cache_refresh(wui_tk_font_instance *fi);
+WUI_TK_EXPORT void wui_tk_glyph_cache_set_parallel(bool on);
+WUI_TK_EXPORT void wui_tk_glyph_cache_flush_deferred(void);
+WUI_TK_EXPORT void wui_tk_glyph_cache_flush_frame(void);
+WUI_TK_EXPORT void wui_tk_glyph_cache_thread_detach(void);
+
+WUI_TK_EXPORT const wui_tk_glyph *wui_tk_glyph_cache_fetch(
+    wui_tk_font_instance *fi,
+    uint32_t cp,
+    uint16_t style);
+WUI_TK_EXPORT const wui_tk_glyph *wui_tk_glyph_cache_fetch_at(
+    wui_tk_font_instance *fi,
+    uint32_t cp,
+    uint16_t style,
+    uint8_t phase);
+WUI_TK_EXPORT const uint32_t *wui_tk_glyph_cache_fetch_tile(
+    wui_tk_font_instance *fi,
+    uint32_t cp,
+    uint16_t style);
+WUI_TK_EXPORT void wui_tk_glyph_cache_shape_segment(
+    wui_tk_font_instance *fi,
+    const uint32_t *cps,
+    int count,
+    uint16_t style,
+    wui_tk_glyph_span_fn emit,
+    void *ctx);
+WUI_TK_EXPORT bool wui_tk_glyph_cache_reserve_segment(int count);
+
+/* Multi-codepoint grapheme cluster interning table. */
+WUI_TK_EXPORT uint32_t wui_tk_glyph_intern(const uint32_t *cps, int len);
+WUI_TK_EXPORT int wui_tk_glyph_intern_expand(uint32_t c, uint32_t *out, size_t out_cap);
+WUI_TK_EXPORT uint32_t wui_tk_glyph_intern_epoch(void);
+
+/* Cell-aligned box/block/legacy-computing symbol drawing and 5x7 / unknown-box fallbacks. */
+WUI_TK_EXPORT bool wui_tk_is_cell_aligned_symbol(uint32_t cp);
+WUI_TK_EXPORT bool wui_tk_draw_cell_aligned_symbol(uint32_t cp, wui_tk_glyph *g);
+WUI_TK_EXPORT void wui_tk_glyph_render_5x7(uint32_t cp, wui_tk_glyph *g);
+WUI_TK_EXPORT void wui_tk_glyph_render_unknown_box(wui_tk_glyph *g);
+
 #ifdef __cplusplus
 }
 #endif
