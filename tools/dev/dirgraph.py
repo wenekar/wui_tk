@@ -39,6 +39,8 @@ PUBLIC_HEADER_MODULES = {
     "wui_tk/arena.h": "base",
     "wui_tk/handle.h": "base",
     "wui_tk/damage.h": "base",
+    "wui_tk/png.h": "base",
+    "wui_tk/unicode.h": "base",
     "wui_tk/palette.h": "scene",
     "wui_tk/anim.h": "scene",
     "wui_tk/scene.h": "scene",
@@ -52,9 +54,11 @@ PUBLIC_HEADER_MODULES = {
     "wui_tk/css.h": "ui",
     "wui_tk/look.h": "ui",
     "wui_tk/view.h": "ui",
+    "wui_tk/chrome.h": "ui",
     "wui_tk/audit.h": "ui",
     "wui_tk/script.h": "ui",
     "wui_tk/host_sdl3.h": "host/sdl3",
+    "wui_tk/dialog.h": "host/sdl3",
     "wui_tk/host_yasl.h": "host/yasl",
 }
 

@@ -1,7 +1,7 @@
 project(
     'wui_tk',
     'c',
-    version: '0.0.1',
+    version: '0.0.2',
     license: 'MIT',
     license_files: 'LICENSE',
     meson_version: '>=1.1.0',

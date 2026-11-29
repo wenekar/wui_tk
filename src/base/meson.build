@@ -8,6 +8,7 @@ base_sources = files(
     'str.c',
     'time.c',
     'unicode/scan.c',
+    'unicode/uax29.c',
     'version.c',
 )
 

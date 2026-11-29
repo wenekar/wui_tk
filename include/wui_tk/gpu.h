@@ -188,6 +188,19 @@ WUI_TK_EXPORT wui_tk_status wui_tk_gpu_update_image(
 WUI_TK_EXPORT wui_tk_image_handle wui_tk_gpu_register_external_vk(
     wui_tk_gpu_context *ctx, const wui_tk_external_vk_image_desc *desc);
 
+/* Binds an external Vulkan image view directly to fixed texture descriptor slot [1, 31]
+ * (for example WUI_TK_TEX_SLOT_PROGRAM_MONITOR or WUI_TK_TEX_SLOT_SOURCE_MONITOR).
+ * Passing a new view retires the previous external slot registration cleanly. */
+WUI_TK_EXPORT wui_tk_status wui_tk_gpu_bind_external_vk_slot(
+    wui_tk_gpu_context *ctx, uint8_t slot, const wui_tk_external_vk_image_desc *desc);
+
+/* Unbinds any external texture previously attached to descriptor slot. */
+WUI_TK_EXPORT void wui_tk_gpu_unbind_external_slot(
+    wui_tk_gpu_context *ctx, uint8_t slot);
+
+/* Unbinds all external slot bindings after waiting for submitted frames if needed. */
+WUI_TK_EXPORT void wui_tk_gpu_clear_external_slots(wui_tk_gpu_context *ctx);
+
 /* Marks handle stale and defers GPU resource destruction until submitted frames complete.
  * Ignores NULL ctx, nil handle {0, 0}, and already-retired handles. */
 WUI_TK_EXPORT void wui_tk_gpu_retire_image(wui_tk_gpu_context *ctx, wui_tk_image_handle handle);
@@ -224,6 +237,14 @@ WUI_TK_EXPORT void wui_tk_gpu_target_destroy(wui_tk_gpu_target *target);
 /* Records a new pixel extent for target and marks its swapchain for rebuild. */
 WUI_TK_EXPORT wui_tk_status wui_tk_gpu_target_resize(
     wui_tk_gpu_target *target, uint32_t width, uint32_t height);
+
+/* Writes the current swapchain pixel extent of target into out_width / out_height. */
+WUI_TK_EXPORT void wui_tk_gpu_target_extent(
+    const wui_tk_gpu_target *target, uint32_t *out_width, uint32_t *out_height);
+
+/* Returns true when Vulkan vk_surface advertises VK_PRESENT_MODE_MAILBOX_KHR support. */
+WUI_TK_EXPORT bool wui_tk_gpu_surface_supports_mailbox(
+    const wui_tk_gpu_context *ctx, void *vk_surface);
 
 /* Renders scene scaled by dpr at frame_time_ms onto target after clearing to clear, then presents. */
 WUI_TK_EXPORT wui_tk_status wui_tk_gpu_target_present(

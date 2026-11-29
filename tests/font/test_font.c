@@ -6,9 +6,11 @@
 
 #include <assert.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <threads.h>
 
 static const char *resolve_test_font_path(const char *env_name, const char *fallback) {
     const char *v = getenv(env_name);
@@ -532,6 +534,64 @@ static void test_sequence1_bold_12px_crispness_and_subpx(void) {
     wui_tk_font_system_destroy(sys);
 }
 
+typedef struct font_scan_wake_state {
+    atomic_uint calls;
+} font_scan_wake_state;
+
+static void on_font_scan_wake(void *userdata) {
+    font_scan_wake_state *st = (font_scan_wake_state *)userdata;
+    if (st) {
+        atomic_fetch_add(&st->calls, 1u);
+    }
+}
+
+static void test_find_glyph_prepare_and_async_scan(void) {
+    wui_tk_font_system_desc disabled_desc = { .flags = WUI_TK_FONT_SYS_DISABLE_SYSTEM_FONTS };
+    wui_tk_font_system *sys = wui_tk_font_system_create(&disabled_desc);
+    assert(sys != NULL);
+
+    wui_tk_font_face inter_face = wui_tk_font_face_nil();
+    assert(wui_tk_font_add_file(
+        sys, WUI_TK_FONT_REGULAR, wui_tk_cstr(inter_regular_path()), NULL, &inter_face) == WUI_TK_OK);
+    wui_tk_font_prepare_cap_metrics(sys, 1.5f);
+
+    wui_tk_shaped_glyph g = {0};
+    assert(wui_tk_font_find_glyph(sys, WUI_TK_FONT_REGULAR, 14.0f, (uint32_t)'A', false, &g) == WUI_TK_OK);
+    assert((g.flags & WUI_TK_GLYPH_VISIBLE) != 0u);
+    assert((g.flags & WUI_TK_GLYPH_FALLBACK_5X7) == 0u);
+
+    /* Unmapped PUA glyph rejects when allow_fallback is false and falls back when true. */
+    wui_tk_shaped_glyph missing = {0};
+    assert(wui_tk_font_find_glyph(
+        sys, WUI_TK_FONT_REGULAR, 14.0f, 0xE999u, false, &missing) == WUI_TK_ERR_NOT_FOUND);
+    assert(wui_tk_font_find_glyph(
+        sys, WUI_TK_FONT_REGULAR, 14.0f, 0xE999u, true, &missing) == WUI_TK_OK);
+    (void)wui_tk_font_discard_missing_glyphs(sys);
+    wui_tk_font_system_destroy(sys);
+
+    /* Async system-font scan completes and discards placeholder glyphs. */
+    wui_tk_font_system *async_sys = wui_tk_font_system_create(NULL);
+    assert(async_sys != NULL);
+    wui_tk_font_face reg_face = wui_tk_font_face_nil();
+    assert(wui_tk_font_add_file(
+        async_sys, WUI_TK_FONT_REGULAR, wui_tk_cstr(inter_regular_path()), NULL, &reg_face) == WUI_TK_OK);
+    wui_tk_shaped_glyph ph = {0};
+    assert(wui_tk_font_find_glyph(async_sys, WUI_TK_FONT_REGULAR, 14.0f, 0x1F600u, true, &ph) == WUI_TK_OK);
+
+    font_scan_wake_state wake = {0};
+    uint64_t ep_before = wui_tk_font_fallback_epoch(async_sys);
+    wui_tk_font_start_system_scan(async_sys, on_font_scan_wake, &wake);
+    struct timespec ts = { .tv_sec = 0, .tv_nsec = 2000000L };
+    for (int spin = 0; spin < 1000 && !wui_tk_font_system_scan_is_ready(async_sys); spin++) {
+        (void)thrd_sleep(&ts, NULL);
+    }
+    assert(wui_tk_font_system_scan_is_ready(async_sys));
+    assert(atomic_load(&wake.calls) >= 1u);
+    (void)wui_tk_font_poll_system_scan(async_sys);
+    assert(wui_tk_font_fallback_epoch(async_sys) >= ep_before);
+    wui_tk_font_system_destroy(async_sys);
+}
+
 int main(void) {
     test_font5x7_zero_ttf_fallback();
     test_poisoned_empty_slices();
@@ -539,6 +599,7 @@ int main(void) {
     test_grid_shaping_phases_and_parallel_cache();
     test_atlas_growth_and_system_fallback();
     test_sequence1_bold_12px_crispness_and_subpx();
+    test_find_glyph_prepare_and_async_scan();
     printf("test_font: all assertions passed\n");
     return 0;
 }

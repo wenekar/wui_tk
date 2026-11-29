@@ -1,8 +1,11 @@
 ui_sources = files(
     'audit.c',
+    'chrome.c',
     'css.c',
     'describe.c',
-    'imm.c',
+    'imm_context.c',
+    'imm_slice.c',
+    'imm_widgets.c',
     'layout.c',
     'look.c',
     'paint_controls.c',

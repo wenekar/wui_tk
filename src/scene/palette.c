@@ -3,7 +3,24 @@
 #include "wui_tk/palette.h"
 
 #include <math.h>
+#include <stdatomic.h>
 #include <stddef.h>
+#include <string.h>
+
+#ifdef _WIN32
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <windows.h>
+static SRWLOCK g_palette_theme_lock = SRWLOCK_INIT;
+static void palette_theme_lock(void) { AcquireSRWLockExclusive(&g_palette_theme_lock); }
+static void palette_theme_unlock(void) { ReleaseSRWLockExclusive(&g_palette_theme_lock); }
+#else
+#  include <pthread.h>
+static pthread_mutex_t g_palette_theme_lock = PTHREAD_MUTEX_INITIALIZER;
+static void palette_theme_lock(void) { pthread_mutex_lock(&g_palette_theme_lock); }
+static void palette_theme_unlock(void) { pthread_mutex_unlock(&g_palette_theme_lock); }
+#endif
 
 static wui_tk_palette make_dark_base(void) {
     wui_tk_palette p;
@@ -327,4 +344,293 @@ float wui_tk_metrics_frame_height(const wui_tk_metrics *metrics) {
     wui_tk_metrics m = metrics ? *metrics : wui_tk_metrics_default(1.0f);
     float scale = (m.scale > 0.0f) ? m.scale : 1.0f;
     return roundf(m.body_size * scale) + 2.0f * roundf(m.frame_padding_y * scale);
+}
+
+static void palette_builder_ensure_init(wui_tk_palette_builder *b) {
+    if (b && !b->initialized) {
+        b->palette = make_dark_base();
+        b->derive_accent = false;
+        b->has_explicit_accent_derived = false;
+        b->initialized = true;
+    }
+}
+
+void wui_tk_palette_builder_init(
+    wui_tk_palette_builder *builder,
+    const wui_tk_palette *base) {
+    if (!builder) {
+        return;
+    }
+    builder->palette = base ? *base : make_dark_base();
+    builder->derive_accent = false;
+    builder->has_explicit_accent_derived = false;
+    builder->initialized = true;
+}
+
+wui_tk_palette_builder *wui_tk_palette_builder_surfaces(
+    wui_tk_palette_builder *builder,
+    wui_tk_color background,
+    wui_tk_color surface,
+    wui_tk_color surface_raised) {
+    if (!builder) {
+        return NULL;
+    }
+    palette_builder_ensure_init(builder);
+    builder->palette.background = background;
+    builder->palette.surface = surface;
+    builder->palette.surface_raised = surface_raised;
+    return builder;
+}
+
+wui_tk_palette_builder *wui_tk_palette_builder_surface_hover(
+    wui_tk_palette_builder *builder,
+    wui_tk_color hover) {
+    if (!builder) {
+        return NULL;
+    }
+    palette_builder_ensure_init(builder);
+    builder->palette.surface_hover = hover;
+    return builder;
+}
+
+wui_tk_palette_builder *wui_tk_palette_builder_field(
+    wui_tk_palette_builder *builder,
+    wui_tk_color field) {
+    if (!builder) {
+        return NULL;
+    }
+    palette_builder_ensure_init(builder);
+    builder->palette.field = field;
+    return builder;
+}
+
+wui_tk_palette_builder *wui_tk_palette_builder_monitor(
+    wui_tk_palette_builder *builder,
+    wui_tk_color monitor) {
+    if (!builder) {
+        return NULL;
+    }
+    palette_builder_ensure_init(builder);
+    builder->palette.monitor = monitor;
+    return builder;
+}
+
+wui_tk_palette_builder *wui_tk_palette_builder_borders(
+    wui_tk_palette_builder *builder,
+    wui_tk_color border,
+    wui_tk_color border_strong) {
+    if (!builder) {
+        return NULL;
+    }
+    palette_builder_ensure_init(builder);
+    builder->palette.border = border;
+    builder->palette.border_strong = border_strong;
+    return builder;
+}
+
+wui_tk_palette_builder *wui_tk_palette_builder_text(
+    wui_tk_palette_builder *builder,
+    wui_tk_color primary,
+    wui_tk_color secondary,
+    wui_tk_color muted) {
+    if (!builder) {
+        return NULL;
+    }
+    palette_builder_ensure_init(builder);
+    builder->palette.text_primary = primary;
+    builder->palette.text_secondary = secondary;
+    builder->palette.text_muted = muted;
+    return builder;
+}
+
+wui_tk_palette_builder *wui_tk_palette_builder_accent(
+    wui_tk_palette_builder *builder,
+    wui_tk_color accent) {
+    if (!builder) {
+        return NULL;
+    }
+    palette_builder_ensure_init(builder);
+    builder->palette.accent = accent;
+    builder->derive_accent = true;
+    return builder;
+}
+
+wui_tk_palette_builder *wui_tk_palette_builder_accent_derived(
+    wui_tk_palette_builder *builder,
+    wui_tk_color hover,
+    wui_tk_color soft,
+    wui_tk_color marked_range) {
+    if (!builder) {
+        return NULL;
+    }
+    palette_builder_ensure_init(builder);
+    builder->palette.accent_hover = hover;
+    builder->palette.accent_soft = soft;
+    builder->palette.marked_range = marked_range;
+    builder->has_explicit_accent_derived = true;
+    return builder;
+}
+
+wui_tk_palette_builder *wui_tk_palette_builder_actions(
+    wui_tk_palette_builder *builder,
+    wui_tk_color action,
+    wui_tk_color hover,
+    wui_tk_color active) {
+    if (!builder) {
+        return NULL;
+    }
+    palette_builder_ensure_init(builder);
+    builder->palette.action = action;
+    builder->palette.action_hover = hover;
+    builder->palette.action_active = active;
+    return builder;
+}
+
+wui_tk_palette_builder *wui_tk_palette_builder_semantics(
+    wui_tk_palette_builder *builder,
+    wui_tk_color success,
+    wui_tk_color warning,
+    wui_tk_color danger) {
+    if (!builder) {
+        return NULL;
+    }
+    palette_builder_ensure_init(builder);
+    builder->palette.success = success;
+    builder->palette.warning = warning;
+    builder->palette.danger = danger;
+    return builder;
+}
+
+wui_tk_palette_builder *wui_tk_palette_builder_clip_colors(
+    wui_tk_palette_builder *builder,
+    wui_tk_color full,
+    wui_tk_color split,
+    wui_tk_color material,
+    wui_tk_color sequence,
+    wui_tk_color audio) {
+    if (!builder) {
+        return NULL;
+    }
+    palette_builder_ensure_init(builder);
+    builder->palette.clip_full = full;
+    builder->palette.clip_split = split;
+    builder->palette.clip_material = material;
+    builder->palette.clip_sequence = sequence;
+    builder->palette.clip_audio = audio;
+    return builder;
+}
+
+wui_tk_palette_builder *wui_tk_palette_builder_color_label(
+    wui_tk_palette_builder *builder,
+    size_t index,
+    wui_tk_color color) {
+    if (!builder) {
+        return NULL;
+    }
+    palette_builder_ensure_init(builder);
+    if (index < sizeof(builder->palette.color_labels) / sizeof(builder->palette.color_labels[0])) {
+        builder->palette.color_labels[index] = color;
+    }
+    return builder;
+}
+
+wui_tk_status wui_tk_palette_builder_build(
+    const wui_tk_palette_builder *builder,
+    wui_tk_palette *out_palette,
+    wui_tk_str *out_error) {
+    if (!builder || !out_palette) {
+        if (out_error) {
+            *out_error = WUI_TK_LIT("invalid palette builder argument");
+        }
+        return WUI_TK_ERR_INVALID_ARG;
+    }
+    wui_tk_palette p = builder->initialized ? builder->palette : make_dark_base();
+    if (builder->derive_accent && !builder->has_explicit_accent_derived) {
+        p.accent_hover = wui_tk_color_lighten(p.accent, 0.25f);
+        p.accent_soft = wui_tk_color_with_alpha(p.accent, 48.0f / 255.0f);
+        p.marked_range = wui_tk_color_with_alpha(p.accent, 60.0f / 255.0f);
+    }
+    wui_tk_status st = wui_tk_palette_validate(&p, out_error);
+    if (st != WUI_TK_OK) {
+        return st;
+    }
+    *out_palette = p;
+    return WUI_TK_OK;
+}
+
+static wui_tk_palette g_theme_palette;
+static bool g_theme_initialized = false;
+static atomic_uint_fast64_t g_theme_epoch = 1;
+static float g_theme_scale = 1.0f;
+
+static void theme_ensure_init_locked(void) {
+    if (!g_theme_initialized) {
+        g_theme_palette = make_dark_base();
+        g_theme_initialized = true;
+    }
+}
+
+wui_tk_palette wui_tk_theme_get(void) {
+    palette_theme_lock();
+    theme_ensure_init_locked();
+    wui_tk_palette copy = g_theme_palette;
+    palette_theme_unlock();
+    return copy;
+}
+
+void wui_tk_theme_set(const wui_tk_palette *palette) {
+    if (!palette) {
+        return;
+    }
+    palette_theme_lock();
+    theme_ensure_init_locked();
+    g_theme_palette = *palette;
+    atomic_fetch_add_explicit(&g_theme_epoch, 1u, memory_order_release);
+    palette_theme_unlock();
+}
+
+wui_tk_status wui_tk_theme_apply_palette(
+    const wui_tk_palette *palette,
+    wui_tk_str *out_error) {
+    wui_tk_status st = wui_tk_palette_validate(palette, out_error);
+    if (st != WUI_TK_OK) {
+        return st;
+    }
+    wui_tk_theme_set(palette);
+    return WUI_TK_OK;
+}
+
+void wui_tk_theme_apply_preset(wui_tk_theme_preset preset) {
+    wui_tk_palette p = wui_tk_palette_preset(preset);
+    wui_tk_theme_set(&p);
+}
+
+uint64_t wui_tk_theme_epoch(void) {
+    return (uint64_t)atomic_load_explicit(&g_theme_epoch, memory_order_acquire);
+}
+
+void wui_tk_theme_set_scale(float scale) {
+    palette_theme_lock();
+    g_theme_scale = (scale > 0.0f && isfinite(scale)) ? scale : 1.0f;
+    palette_theme_unlock();
+}
+
+float wui_tk_theme_scale(void) {
+    palette_theme_lock();
+    float s = g_theme_scale;
+    palette_theme_unlock();
+    return s;
+}
+
+float wui_tk_theme_px(float pixels) {
+    return pixels * wui_tk_theme_scale();
+}
+
+float wui_tk_theme_frame_height(void) {
+    wui_tk_metrics m = wui_tk_metrics_default(wui_tk_theme_scale());
+    return wui_tk_metrics_frame_height(&m);
+}
+
+wui_tk_metrics wui_tk_theme_metrics(void) {
+    return wui_tk_metrics_default(wui_tk_theme_scale());
 }

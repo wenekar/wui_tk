@@ -88,6 +88,7 @@ typedef struct wui_tk_ft_state {
     FT_LcdFilter os_lcd_filter;
     bool os_prefs_cached;
 #ifdef WUI_TK_HAVE_FC_DLOPEN
+    pthread_mutex_t fc_mu;
     FcConfig *fc_cfg;
     bool fc_tried;
     bool fc_pinned;
@@ -196,12 +197,15 @@ static FcConfig *ft_fc_ensure_state(wui_tk_ft_state *st) {
     if (!st) {
         return NULL;
     }
+    pthread_mutex_lock(&st->fc_mu);
     if (!st->fc_cfg && !st->fc_tried) {
         st->fc_tried = true;
         st->fc_cfg = ft_fc_acquire();
         st->fc_pinned = (st->fc_cfg != NULL);
     }
-    return st->fc_cfg;
+    FcConfig *cfg = st->fc_cfg;
+    pthread_mutex_unlock(&st->fc_mu);
+    return cfg;
 }
 #endif
 
@@ -352,6 +356,9 @@ static bool ft_be_init(wui_tk_font_system *sys) {
         free(st);
         return false;
     }
+#ifdef WUI_TK_HAVE_FC_DLOPEN
+    pthread_mutex_init(&st->fc_mu, NULL);
+#endif
     sys->backend_state = st;
     return true;
 }
@@ -365,11 +372,14 @@ static void ft_be_destroy(wui_tk_font_system *sys) {
         hb_buffer_destroy(st->hb_buf);
     }
 #ifdef WUI_TK_HAVE_FC_DLOPEN
+    pthread_mutex_lock(&st->fc_mu);
     if (st->fc_pinned) {
         ft_fc_release(st->fc_cfg);
         st->fc_cfg = NULL;
         st->fc_pinned = false;
     }
+    pthread_mutex_unlock(&st->fc_mu);
+    pthread_mutex_destroy(&st->fc_mu);
 #endif
     if (st->ft_lib) {
         FT_Done_FreeType(st->ft_lib);
@@ -1055,6 +1065,19 @@ static void ft_be_free_system_font_bytes(uint8_t *bytes) {
     free(bytes);
 }
 
+static bool ft_be_warmup_system_fonts(wui_tk_font_system *sys) {
+#ifdef WUI_TK_HAVE_FC_DLOPEN
+    if (!sys || !sys->backend_state) {
+        return false;
+    }
+    wui_tk_ft_state *st = (wui_tk_ft_state *)sys->backend_state;
+    return ft_fc_ensure_state(st) != NULL;
+#else
+    (void)sys;
+    return false;
+#endif
+}
+
 static const wui_tk_font_backend g_wui_tk_ft_backend = {
     "freetype",
     ft_be_init,
@@ -1066,7 +1089,8 @@ static const wui_tk_font_backend g_wui_tk_ft_backend = {
     ft_be_rasterize_glyph,
     ft_be_find_system_font,
     ft_be_free_system_font_bytes,
-    ft_be_detect_aa_mode
+    ft_be_detect_aa_mode,
+    ft_be_warmup_system_fonts
 };
 
 const wui_tk_font_backend *wui_tk_font_freetype_backend(void) {

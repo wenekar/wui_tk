@@ -310,6 +310,35 @@ WUI_TK_EXPORT bool wui_tk_css_style_layout_eq(
 /* Returns a static ASCII description for a CSS diagnostic kind. */
 WUI_TK_EXPORT wui_tk_str wui_tk_css_diagnostic_message(wui_tk_css_diagnostic_kind kind);
 
+/* Parses a CSS color token (#rgb/#rgba/#rrggbb/#rrggbbaa, rgb(), rgba(), or named). */
+WUI_TK_EXPORT bool wui_tk_css_parse_color(wui_tk_str text, wui_tk_color *out_color);
+
+/* Parses a single CSS length or keyword value (auto, fit, grow, px, %, em, rem, ch). */
+WUI_TK_EXPORT wui_tk_css_value wui_tk_css_parse_value(wui_tk_str text);
+
+/* One 1D flex distribution item used by wui_tk_flex_distribute_space(). */
+typedef struct wui_tk_flex_item {
+    float size;
+    float min_size;
+    float max_size;
+    float grow;
+    float shrink;
+    uint8_t can_grow;
+    uint8_t can_shrink;
+    uint8_t reserved[2];
+} wui_tk_flex_item;
+
+/* Water-filling 1D flex space distributor shared with layout engines.
+ * Grows items toward uniform weighted level when remaining_space > 0 or compresses
+ * resizable items toward their min_size when remaining_space < 0.
+ * scratch_indices may be NULL or an array of at least count elements.
+ * Returns any unabsorbed remaining space. */
+WUI_TK_EXPORT float wui_tk_flex_distribute_space(
+    wui_tk_flex_item *items,
+    size_t count,
+    float remaining_space,
+    size_t *scratch_indices);
+
 /* Returns default scale context (1.0 DPI scale, 8x16 cell fallback). */
 static inline wui_tk_css_scale_ctx wui_tk_css_scale_default(void) {
     wui_tk_css_scale_ctx ctx;

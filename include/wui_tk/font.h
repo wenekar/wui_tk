@@ -461,6 +461,45 @@ WUI_TK_EXPORT uint8_t wui_tk_font_atlas_sample(const wui_tk_font_system *sys, in
 /* Returns the straight-alpha RGBA8 texel at atlas pixel (x, y), or {0} when out of bounds. */
 WUI_TK_EXPORT wui_tk_color wui_tk_font_atlas_sample_rgba(const wui_tk_font_system *sys, int32_t x, int32_t y);
 
+/* Completion notification callback invoked on the background system font scanner thread. */
+typedef void (*wui_tk_font_scan_wake_fn)(void *userdata);
+
+/* Shapes and bakes a single Unicode codepoint for role at size_px.
+ * When allow_fallback is false, returns WUI_TK_ERR_NOT_FOUND unless codepoint maps to
+ * an explicit source registered in role (excluding 5x7 and system-font fallbacks). */
+WUI_TK_EXPORT wui_tk_status wui_tk_font_find_glyph(
+    wui_tk_font_system *sys,
+    uint32_t role,
+    float size_px,
+    uint32_t codepoint,
+    bool allow_fallback,
+    wui_tk_shaped_glyph *out_glyph);
+
+/* Prewarms cap-center and baseline metrics for standard UI sizes (Small, Body, Title, Hero)
+ * scaled by scale across all roles that have registered explicit font sources. */
+WUI_TK_EXPORT void wui_tk_font_prepare_cap_metrics(wui_tk_font_system *sys, float scale);
+
+/* Discards cached placeholder/5x7 fallback glyphs across all role size buckets so missing glyphs
+ * re-resolve cleanly after new fallback fonts arrive. Returns true if any entry was discarded. */
+WUI_TK_EXPORT bool wui_tk_font_discard_missing_glyphs(wui_tk_font_system *sys);
+
+/* Launches asynchronous system-font discovery once on a background worker thread and invokes
+ * on_ready(userdata) upon completion. Safe to call repeatedly; subsequent calls are no-ops. */
+WUI_TK_EXPORT void wui_tk_font_start_system_scan(
+    wui_tk_font_system *sys,
+    wui_tk_font_scan_wake_fn on_ready,
+    void *userdata);
+
+/* Polls background system-font discovery status and discards cached missing placeholders
+ * once ready, incrementing wui_tk_font_fallback_epoch(). Returns true if placeholders cleared. */
+WUI_TK_EXPORT bool wui_tk_font_poll_system_scan(wui_tk_font_system *sys);
+
+/* Returns true when the system-font discovery scan has completed. */
+WUI_TK_EXPORT bool wui_tk_font_system_scan_is_ready(const wui_tk_font_system *sys);
+
+/* Returns the monotonic counter incremented whenever system-font fallback discards cached placeholders. */
+WUI_TK_EXPORT uint64_t wui_tk_font_fallback_epoch(const wui_tk_font_system *sys);
+
 #ifdef __cplusplus
 }
 #endif

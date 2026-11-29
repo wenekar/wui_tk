@@ -7,11 +7,10 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-extern uint16_t wui_tk_srgb_to_linear[258];
-extern uint8_t wui_tk_srgb_from_linear[65540];
-extern _Atomic bool wui_tk_srgb_luts_ready;
+struct wui_tk_subpx_lut;
+#include "wui_tk/render.h"
 
-void wui_tk_srgb_build_luts(void);
+extern _Atomic bool wui_tk_srgb_luts_ready;
 
 static inline void wui_tk_srgb_ensure_luts(void) {
     if (!atomic_load_explicit(&wui_tk_srgb_luts_ready, memory_order_acquire)) {
@@ -118,12 +117,6 @@ static inline uint32_t wui_tk_blend_subpx(uint32_t fg, uint32_t bg,
         bg >> 24, wui_tk_blend_max3(subpx_r, subpx_g, subpx_b));
     return (out_a << 24) | (r << 16) | (g << 8) | b;
 }
-
-struct wui_tk_subpx_lut {
-    uint32_t r[256];
-    uint32_t g[256];
-    uint32_t b[256];
-};
 
 static inline void wui_tk_blend_build_subpx_channel(uint32_t *out, int shift,
                                                     unsigned fg_c, unsigned bg_c) {

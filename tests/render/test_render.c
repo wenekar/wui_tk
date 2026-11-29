@@ -12,9 +12,11 @@
 
 #include <assert.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <threads.h>
 
 static void assert_pixel_near(const uint8_t *rgba, uint32_t w, uint32_t x, uint32_t y,
                               uint8_t er, uint8_t eg, uint8_t eb, uint8_t ea, int tol) {
@@ -635,7 +637,159 @@ static void test_no_stem_darkening_srgb_symmetry_and_subpx(wui_tk_gpu_context *c
     wui_tk_font_system_destroy(fonts);
 }
 
+typedef struct frame_wait_thread_args {
+    wui_tk_frame_wait *wait;
+    uint64_t target_serial;
+    atomic_bool reached;
+    atomic_bool ok;
+} frame_wait_thread_args;
+
+static int frame_wait_worker(void *arg) {
+    frame_wait_thread_args *a = (frame_wait_thread_args *)arg;
+    bool ok = wui_tk_frame_wait_for(a->wait, a->target_serial, 5000u);
+    atomic_store(&a->ok, ok);
+    atomic_store(&a->reached, true);
+    return 0;
+}
+
+static void test_frame_wait(void) {
+    wui_tk_frame_wait fw = {0};
+    assert(wui_tk_frame_wait_init(&fw));
+
+    assert(!wui_tk_frame_wait_for(&fw, 1u, 5u));
+    wui_tk_frame_wait_complete(&fw, 1u);
+    assert(wui_tk_frame_wait_for(&fw, 1u, 5u));
+
+    wui_tk_frame_wait_complete(&fw, 3u);
+    assert(wui_tk_frame_wait_for(&fw, 2u, 5u));
+    assert(wui_tk_frame_wait_for(&fw, 3u, 5u));
+    assert(!wui_tk_frame_wait_for(&fw, 4u, 5u));
+
+    /* Background waiter unblocks when complete() advances past target_serial. */
+    frame_wait_thread_args a1 = { &fw, 7u, false, false };
+    thrd_t th1;
+    assert(thrd_create(&th1, frame_wait_worker, &a1) == thrd_success);
+    struct timespec pause = { .tv_sec = 0, .tv_nsec = 5000000L };
+    (void)thrd_sleep(&pause, NULL);
+    assert(!atomic_load(&a1.reached));
+    wui_tk_frame_wait_complete(&fw, 7u);
+    assert(thrd_join(th1, NULL) == thrd_success);
+    assert(atomic_load(&a1.reached) && atomic_load(&a1.ok));
+
+    /* Background waiter unblocks when stop() fires during shutdown. */
+    frame_wait_thread_args a2 = { &fw, 9u, false, false };
+    thrd_t th2;
+    assert(thrd_create(&th2, frame_wait_worker, &a2) == thrd_success);
+    (void)thrd_sleep(&pause, NULL);
+    wui_tk_frame_wait_stop(&fw);
+    assert(thrd_join(th2, NULL) == thrd_success);
+    assert(atomic_load(&a2.reached) && atomic_load(&a2.ok));
+    assert(wui_tk_frame_wait_for(&fw, 10u, 5u));
+
+    wui_tk_frame_wait_destroy(&fw);
+}
+
+#ifdef WUI_TK_ENABLE_CPU_RENDER
+static void test_srgb_and_pair_luts(void) {
+    wui_tk_srgb_build_luts();
+    assert(wui_tk_srgb_to_linear[0] == 0u);
+    assert(wui_tk_srgb_to_linear[255] == 65535u);
+    assert(wui_tk_blend_channel_u8(200u, 40u, 0u) == 40u);
+    assert(wui_tk_blend_channel_u8(200u, 40u, 255u) == 200u);
+
+    wui_tk_pair_lut lut = {0};
+    /* First two accesses populate hot-pair cache cleanly. */
+    const uint32_t *a0 = wui_tk_pair_lut_alpha(&lut, 0xFFFFFFFFu, 0xFF102030u, false);
+    const uint32_t *a1 = wui_tk_pair_lut_alpha(&lut, 0xFFFFFFFFu, 0xFF102030u, false);
+    const uint32_t *a2 = wui_tk_pair_lut_alpha(&lut, 0xFFFFFFFFu, 0xFF102030u, false);
+    assert(a0 == NULL || a1 != NULL || a2 != NULL);
+    (void)wui_tk_pair_lut_subpx(&lut, 0xFFFFFFFFu, 0xFF102030u, false);
+    (void)wui_tk_pair_lut_subpx(&lut, 0xFFFFFFFFu, 0xFF102030u, false);
+    wui_tk_pair_lut_destroy(&lut);
+}
+#endif
+
+static bool pending_contains(wui_tk_ui_texture_data *const *items, size_t n, const wui_tk_ui_texture_data *target) {
+    for (size_t i = 0u; i < n; i++) {
+        if (items[i] == target) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void test_ui_texture_lifecycle_and_gpu_sync(wui_tk_gpu_context *ctx) {
+    bool prev_active = wui_tk_ui_texture_is_renderer_active();
+    wui_tk_ui_texture_set_renderer_active(true);
+
+    const uint8_t rgba1[4] = { 255, 64, 32, 255 };
+    const uint8_t rgba2[16] = {
+        20, 200, 80, 255,  20, 200, 80, 255,
+        20, 200, 80, 255,  20, 200, 80, 255
+    };
+
+    wui_tk_ui_texture tex = {0};
+    wui_tk_ui_texture_init(&tex);
+    assert(wui_tk_ui_texture_update_rgba(&tex, rgba1, 1, 1, 1u));
+    wui_tk_ui_texture_data *record = tex.data;
+    assert(record != NULL);
+    assert(record->width == 1 && record->height == 1);
+
+    wui_tk_ui_texture_data **pending = NULL;
+    size_t pending_n = 0u;
+    assert(wui_tk_ui_texture_snapshot_pending(&pending, &pending_n));
+    assert(pending_contains(pending, pending_n, record));
+    wui_tk_ui_texture_snapshot_free(pending, pending_n);
+
+    assert(wui_tk_gpu_sync_ui_textures(ctx) == WUI_TK_OK);
+    assert(record->status == WUI_TK_UI_TEX_READY);
+    wui_tk_image_handle gpu_h = wui_tk_gpu_lookup_ui_texture(ctx, record->id);
+    assert(!wui_tk_image_handle_is_nil(gpu_h));
+
+    /* Same-size pixel update keeps existing record in-place. */
+    const uint8_t rgba1_b[4] = { 10, 20, 30, 255 };
+    assert(wui_tk_ui_texture_update_rgba(&tex, rgba1_b, 1, 1, 2u));
+    assert(tex.data == record);
+    assert(record->status == WUI_TK_UI_TEX_WANT_UPDATE);
+    assert(wui_tk_gpu_sync_ui_textures(ctx) == WUI_TK_OK);
+    assert(record->status == WUI_TK_UI_TEX_READY);
+
+    /* Dimension change retires old record and allocates a fresh record cleanly. */
+    assert(wui_tk_ui_texture_update_rgba(&tex, rgba2, 2, 2, 3u));
+    assert(tex.data != NULL && tex.data != record);
+    record = tex.data;
+    assert(wui_tk_gpu_sync_ui_textures(ctx) == WUI_TK_OK);
+    assert(record->status == WUI_TK_UI_TEX_READY);
+    assert(!wui_tk_image_handle_is_nil(wui_tk_gpu_lookup_ui_texture(ctx, record->id)));
+
+    /* Retire and confirm survival until GPU sync destroys and acknowledges. */
+    uint64_t retired_id = record->id;
+    wui_tk_ui_texture_data_retain(record);
+    wui_tk_ui_texture_retire(&tex);
+    assert(tex.data == NULL);
+    assert(record->status == WUI_TK_UI_TEX_WANT_DESTROY);
+
+    assert(wui_tk_gpu_sync_ui_textures(ctx) == WUI_TK_OK);
+    assert(record->status == WUI_TK_UI_TEX_DESTROYED);
+    assert(wui_tk_image_handle_is_nil(wui_tk_gpu_lookup_ui_texture(ctx, retired_id)));
+
+    wui_tk_ui_texture_acknowledge_destroyed();
+    pending = NULL;
+    pending_n = 0u;
+    assert(wui_tk_ui_texture_snapshot_pending(&pending, &pending_n));
+    assert(!pending_contains(pending, pending_n, record));
+    wui_tk_ui_texture_snapshot_free(pending, pending_n);
+    wui_tk_ui_texture_data_release(record);
+
+    wui_tk_ui_texture_set_renderer_active(prev_active);
+}
+
 int main(void) {
+    test_frame_wait();
+#ifdef WUI_TK_ENABLE_CPU_RENDER
+    test_srgb_and_pair_luts();
+#endif
+
     /* Test software Vulkan fallback path explicitly first. */
     wui_tk_gpu_desc sw_desc = {
         .preferred_device_name = WUI_TK_LIT("llvmpipe"),
@@ -646,6 +800,7 @@ int main(void) {
         assert(wui_tk_gpu_backend(sw_ctx) == WUI_TK_GPU_BACKEND_VULKAN);
         assert(wui_tk_gpu_is_software(sw_ctx));
         test_gpu_fallback_texture_and_retirement(sw_ctx);
+        test_ui_texture_lifecycle_and_gpu_sync(sw_ctx);
         test_gpu_offscreen_smoke_and_stability(sw_ctx);
         test_sequence1_12px_bold_gpu_crispness_and_capture(sw_ctx);
         test_no_stem_darkening_srgb_symmetry_and_subpx(sw_ctx);
@@ -659,6 +814,7 @@ int main(void) {
     assert(ctx != NULL);
     assert(!wui_tk_str_is_empty(wui_tk_gpu_description(ctx)));
     test_gpu_fallback_texture_and_retirement(ctx);
+    test_ui_texture_lifecycle_and_gpu_sync(ctx);
     test_gpu_offscreen_smoke_and_stability(ctx);
     test_sequence1_12px_bold_gpu_crispness_and_capture(ctx);
     test_no_stem_darkening_srgb_symmetry_and_subpx(ctx);

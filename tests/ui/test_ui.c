@@ -1,8 +1,10 @@
 /* Comprehensive unit tests for wui_tk widgets, imm, CSS/look/view, audits, scripts, and hosts. */
 
 #include "wui_tk/wui_tk.h"
+#include "wui_tk/dialog.h"
 #include "wui_tk/host_sdl3.h"
 #include "wui_tk/host_yasl.h"
+#include "wui_tk/icons.h"
 
 #include <assert.h>
 #include <math.h>
@@ -48,7 +50,7 @@ static void test_poisoned_empty_slices(void) {
 
     assert(!wui_tk_imm_button(&imm, empty, wui_tk_vec2f_make(0.0f, 0.0f)));
     char buf[32] = "abc";
-    wui_tk_imm_text_buf tbuf = { buf, 3u, sizeof(buf) };
+    wui_tk_imm_text_buf tbuf = { buf, 3u, sizeof(buf), NULL, NULL };
     wui_tk_imm_input_desc idesc = {0};
     idesc.hint = empty;
     assert(!wui_tk_imm_input_text(&imm, empty, &idesc, &tbuf));
@@ -91,7 +93,7 @@ static void test_imm_widgets_and_ping_pong_frames(void) {
     double view_end = 40.0;
     wui_tk_zoom_scroll_state zstate = {0};
     char text_storage[64] = "Hi";
-    wui_tk_imm_text_buf tbuf = { text_storage, 2u, sizeof(text_storage) };
+    wui_tk_imm_text_buf tbuf = { text_storage, 2u, sizeof(text_storage), NULL, NULL };
     int click_count = 0;
 
     /* Run 20 frames across both ping-pong arenas with pointer click, text typing, undo, and zoom. */
@@ -486,7 +488,7 @@ static void test_input_script_parsing_and_timing(void) {
         "# Verify InputScript seconds wait and click\n"
         "wait 0.25\n"
         "click 100 50\n"
-        "type \"Hello\"\n"
+        "type Hello\n"
         "key ctrl+a\n"
         "quit\n");
     wui_tk_script script = {0};
@@ -531,22 +533,376 @@ static void test_input_script_parsing_and_timing(void) {
     wui_tk_script_destroy(&script);
 }
 
+static bool grow_c_text_buf(void *userdata, char **io_data, size_t *io_cap, size_t needed) {
+    (void)userdata;
+    char *grown = (char *)realloc(*io_data, needed);
+    if (!grown) {
+        return false;
+    }
+    *io_data = grown;
+    *io_cap = needed;
+    return true;
+}
+
+typedef struct deferred_counter {
+    int count;
+} deferred_counter;
+
+static void on_deferred_increment(void *userdata) {
+    deferred_counter *dc = (deferred_counter *)userdata;
+    if (dc) {
+        dc->count++;
+    }
+}
+
+static bool test_dialog_escape_block(void *userdata) {
+    const bool *blocked = (const bool *)userdata;
+    return blocked && *blocked;
+}
+
+static void test_window_chrome_layouts_and_hit_testing(void) {
+    const wui_tk_chrome_rect rects[2] = {
+        { 60.0f, 9.0f, 380.0f, 37.0f },
+        { 862.0f, 0.0f, 1000.0f, 46.0f }
+    };
+    wui_tk_window_hit_test_input in = {0};
+    in.width = 1000.0f;
+    in.height = 600.0f;
+    in.title_bar_height = 46.0f;
+    in.resize_border = 5.0f;
+    in.title_bar_draggable = 1u;
+    in.interactive = rects;
+    in.interactive_count = 2u;
+
+    assert(wui_tk_chrome_compute_hit_area(&in, 500.0f, 20.0f) == WUI_TK_HIT_DRAGGABLE);
+    assert(wui_tk_chrome_compute_hit_area(&in, 100.0f, 20.0f) == WUI_TK_HIT_NORMAL);
+    assert(wui_tk_chrome_compute_hit_area(&in, 100.0f, 40.0f) == WUI_TK_HIT_DRAGGABLE);
+    assert(wui_tk_chrome_compute_hit_area(&in, 950.0f, 20.0f) == WUI_TK_HIT_NORMAL);
+    assert(wui_tk_chrome_compute_hit_area(&in, 500.0f, 2.0f) == WUI_TK_HIT_RESIZE_TOP);
+    assert(wui_tk_chrome_compute_hit_area(&in, 500.0f, 598.0f) == WUI_TK_HIT_RESIZE_BOTTOM);
+    assert(wui_tk_chrome_compute_hit_area(&in, 2.0f, 300.0f) == WUI_TK_HIT_RESIZE_LEFT);
+    assert(wui_tk_chrome_compute_hit_area(&in, 998.0f, 300.0f) == WUI_TK_HIT_RESIZE_RIGHT);
+    assert(wui_tk_chrome_compute_hit_area(&in, 12.0f, 2.0f) == WUI_TK_HIT_RESIZE_TOP_LEFT);
+    assert(wui_tk_chrome_compute_hit_area(&in, 998.0f, 2.0f) == WUI_TK_HIT_RESIZE_TOP_RIGHT);
+    assert(wui_tk_chrome_compute_hit_area(&in, 2.0f, 598.0f) == WUI_TK_HIT_RESIZE_BOTTOM_LEFT);
+    assert(wui_tk_chrome_compute_hit_area(&in, 998.0f, 598.0f) == WUI_TK_HIT_RESIZE_BOTTOM_RIGHT);
+
+    in.resize_border = 0.0f;
+    assert(wui_tk_chrome_compute_hit_area(&in, 998.0f, 2.0f) == WUI_TK_HIT_NORMAL);
+    in.title_bar_draggable = 0u;
+    assert(wui_tk_chrome_compute_hit_area(&in, 500.0f, 20.0f) == WUI_TK_HIT_NORMAL);
+
+    wui_tk_platform_decoration_env empty = {0};
+    wui_tk_window_decoration_layout win = wui_tk_chrome_resolve_layout(WUI_TK_PLATFORM_WINDOWS, &empty);
+    assert(win.style == WUI_TK_DECOR_WINDOWS && win.on_left == 0u && fabsf(win.width - 138.0f) < 1e-4f);
+    assert(win.order[0] == WUI_TK_WIN_CTRL_MINIMIZE && win.order[2] == WUI_TK_WIN_CTRL_CLOSE);
+
+    wui_tk_window_decoration_layout mac = wui_tk_chrome_resolve_layout(WUI_TK_PLATFORM_MACOS, &empty);
+    assert(mac.style == WUI_TK_DECOR_MACOS && mac.on_left == 1u && fabsf(mac.width - 66.0f) < 1e-4f);
+    assert(mac.order[0] == WUI_TK_WIN_CTRL_CLOSE && mac.order[2] == WUI_TK_WIN_CTRL_MAXIMIZE);
+
+    wui_tk_platform_decoration_env gnome = {0};
+    gnome.xdg_current_desktop = WUI_TK_LIT("ubuntu:GNOME");
+    gnome.gtk_decoration_layout = WUI_TK_LIT("close,minimize,maximize:menu");
+    wui_tk_window_decoration_layout gtk = wui_tk_chrome_resolve_layout(WUI_TK_PLATFORM_LINUX, &gnome);
+    assert(gtk.style == WUI_TK_DECOR_GTK && gtk.on_left == 1u);
+    assert(gtk.order[0] == WUI_TK_WIN_CTRL_CLOSE && gtk.order[1] == WUI_TK_WIN_CTRL_MINIMIZE);
+
+    wui_tk_platform_decoration_env kde = {0};
+    kde.kde_full_session = WUI_TK_LIT("true");
+    kde.kwin_buttons_on_left = WUI_TK_LIT("XIA");
+    wui_tk_window_decoration_layout qt = wui_tk_chrome_resolve_layout(WUI_TK_PLATFORM_LINUX, &kde);
+    assert(qt.style == WUI_TK_DECOR_QT && qt.on_left == 1u);
+    assert(qt.order[0] == WUI_TK_WIN_CTRL_CLOSE);
+    assert(strcmp(wui_tk_chrome_decoration_style_name(WUI_TK_DECOR_QT), "Qt") == 0);
+}
+
+static void test_flex_distributor_and_inline_audit(void) {
+    wui_tk_flex_item items[3] = {
+        { 50.0f, 20.0f, 100.0f, 1.0f, 1.0f, 1u, 1u, {0} },
+        { 50.0f, 40.0f, 80.0f, 2.0f, 1.0f, 1u, 1u, {0} },
+        { 50.0f, 50.0f, 50.0f, 0.0f, 0.0f, 0u, 0u, {0} }
+    };
+    float leftover = wui_tk_flex_distribute_space(items, 3u, 90.0f, NULL);
+    assert(fabsf(leftover - 10.0f) < 1e-4f);
+    assert(fabsf(items[0].size - 100.0f) < 1e-4f);
+    assert(fabsf(items[1].size - 80.0f) < 1e-4f);
+    assert(fabsf(items[2].size - 50.0f) < 1e-4f);
+
+    float shrink_left = wui_tk_flex_distribute_space(items, 3u, -100.0f, NULL);
+    assert(fabsf(shrink_left) < 1e-4f);
+    assert(items[0].size >= 20.0f && items[1].size >= 40.0f);
+
+    /* Frames containing inline visual ornaments must suppress horizontal centering error checks. */
+    wui_tk_audit_glyph glyph = { (uint32_t)'A', 0u, {0}, { 20.0f, 10.0f, 10.0f, 14.0f }, { 20.0f, 10.0f, 10.0f, 14.0f } };
+    wui_tk_audit_text_run run = { &glyph, 1u, 0, 2, WUI_TK_FONT_REGULAR, 13.0f, WUI_TK_LIT("A") };
+    wui_tk_audit_shape shapes[2] = {
+        { { 10.0f, 6.0f, 140.0f, 22.0f }, 0, 1, wui_tk_rgb(40, 40, 44) },
+        { { 120.0f, 10.0f, 20.0f, 14.0f }, 0, 3, wui_tk_rgb(180, 100, 100) }
+    };
+    wui_tk_arena arena = {0};
+    wui_tk_centering_audit ca = {0};
+    assert(wui_tk_audit_pair_runs(&run, 1u, shapes, 2u, 1.0f, &arena, &ca) == WUI_TK_OK);
+    assert(ca.item_count == 1u);
+    assert(ca.items[0].measurement.check_x == 0u);
+    assert(ca.off_center_count == 0u);
+
+    wui_tk_str json = wui_tk_audit_centering_to_json(&ca, &arena);
+    assert(wui_tk_str_find(json, WUI_TK_LIT("offCenter"), NULL));
+    wui_tk_arena_destroy(&arena);
+}
+
+static bool test_resolve_target_ex_cb(void *userdata, wui_tk_str name, wui_tk_script_target *out_target) {
+    (void)userdata;
+    if (wui_tk_str_eq(name, WUI_TK_LIT("btn.ok"))) {
+        out_target->rect = wui_tk_rect2f_make(100.0f, 200.0f, 80.0f, 24.0f);
+        out_target->viewport = 0u;
+        out_target->id = 77u;
+        out_target->enabled = 1u;
+        return true;
+    }
+    return false;
+}
+
+static void test_input_script_all_29_commands_and_errors(void) {
+    wui_tk_str full = WUI_TK_LIT(
+        "# Full 29-command parse check\n"
+        "wait 0.1\n"
+        "wait-idle 5\n"
+        "click 10 20\n"
+        "doubleclick 15 25\n"
+        "rightclick 30 40\n"
+        "drag 1 2 3 4 hold\n"
+        "release\n"
+        "wheel 10 20 -2.5\n"
+        "hover 50 60\n"
+        "drop /tmp/a.mp4\n"
+        "key alt+shift+return\n"
+        "type Auto Edit\n"
+        "screenshot /tmp/out.png\n"
+        "audit-centering /tmp/c.json\n"
+        "audit-buttons /tmp/b.json\n"
+        "click-target btn.ok\n"
+        "doubleclick-target btn.ok@0.25,0.5 2\n"
+        "rightclick-target btn.ok 2\n"
+        "drag-target btn.ok btn.ok@0.9,0.5 2 hold\n"
+        "wheel-target btn.ok 1.5 2\n"
+        "hover-target btn.ok 2\n"
+        "wait-target btn.ok 2\n"
+        "file-dialog /tmp/c.wav\n"
+        "mark-log\n"
+        "expect-log ready 1\n"
+        "expect-no-log panic 0.2\n"
+        "expect-playing 0.2 0.1\n"
+        "failure-screenshot /tmp/fail.png\n"
+        "quit\n");
+    wui_tk_script s = {0};
+    wui_tk_str err = {0};
+    assert(wui_tk_script_parse(full, &s, &err) == WUI_TK_OK);
+    assert(s.count == 29u);
+    assert(s.commands[5].hold == 1u);
+    assert(s.commands[16].kind == WUI_TK_SCRIPT_DOUBLE_CLICK_TARGET);
+    assert(fabsf(s.commands[16].x - 0.25f) < 1e-4f);
+    wui_tk_script_destroy(&s);
+
+    const char *bad_lines[] = {
+        "wait 1\nclick 10\n",
+        "drag 1 2 3\n",
+        "wheel 1 2 0\n",
+        "swipe 1 2\n",
+        "quit extra\n",
+        "audit-centering a.json b.json\n"
+    };
+    for (size_t i = 0u; i < 6u; i++) {
+        wui_tk_script bad = {0};
+        wui_tk_str msg = {0};
+        assert(wui_tk_script_parse(wui_tk_cstr(bad_lines[i]), &bad, &msg) != WUI_TK_OK);
+        assert(!wui_tk_str_is_empty(msg));
+        wui_tk_script_destroy(&bad);
+    }
+
+    /* Execute target click and captured-log assertion cleanly. */
+    wui_tk_script_targets_clear();
+    wui_tk_script_clear_captured_logs();
+    wui_tk_script_capture_log_line(WUI_TK_LIT("vulkan ready"));
+
+    wui_tk_script run_script = {0};
+    assert(wui_tk_script_parse(
+        WUI_TK_LIT("mark-log\nexpect-no-log fatal 0.05\nclick-target btn.ok 1\nquit\n"),
+        &run_script, &err) == WUI_TK_OK);
+    wui_tk_script_runner runner = {0};
+    wui_tk_script_runner_init(&runner, &run_script);
+    wui_tk_script_host host = {0};
+    host.resolve_target_ex = test_resolve_target_ex_cb;
+    wui_tk_imm_input inp = {0};
+    double t = 0.0;
+    wui_tk_script_run_status st = WUI_TK_SCRIPT_RUNNING;
+    for (int step = 0; step < 30 && st == WUI_TK_SCRIPT_RUNNING; step++) {
+        st = wui_tk_script_runner_step(&runner, t, true, &host, &inp);
+        t += 0.05;
+    }
+    assert(st == WUI_TK_SCRIPT_DONE);
+    assert(runner.clicks == 1u);
+    wui_tk_script_runner_destroy(&runner);
+    wui_tk_script_destroy(&run_script);
+    wui_tk_script_targets_clear();
+    wui_tk_script_clear_captured_logs();
+}
+
+static void test_imm_v002_widgets_popups_dragdrop_zoom_and_dialog(void) {
+    wui_tk_palette pal = wui_tk_palette_preset(WUI_TK_THEME_DARK);
+    wui_tk_metrics metrics = wui_tk_metrics_default(1.0f);
+    wui_tk_imm_ctx imm = {0};
+    assert(wui_tk_imm_init(&imm, &pal, &metrics, NULL) == WUI_TK_OK);
+    wui_tk_imm_set_display_size(&imm, wui_tk_vec2f_make(900.0f, 600.0f), 1.0f);
+    wui_tk_imm_set_motion_preset(&imm, WUI_TK_MOTION_OFF);
+    wui_tk_imm_set_current(&imm);
+
+    wui_tk_scene scene = {0};
+    wui_tk_zoom_scroll_state zoom_st = {0};
+    double view_start = 0.0;
+    double view_end = 1000.0;
+    bool fit_req = false;
+    deferred_counter deferred = { 0 };
+    bool escape_blocked = false;
+    bool combo_open = false;
+
+    size_t text_cap = 16u;
+    char *text_data = (char *)calloc(1u, text_cap);
+    assert(text_data != NULL);
+    wui_tk_imm_text_buf tbuf = { text_data, 0u, text_cap, NULL, grow_c_text_buf };
+
+    wui_tk_imm_open_popup(&imm, WUI_TK_LIT("##ctx_menu"), wui_tk_vec2f_make(40.0f, 40.0f), true);
+
+    for (int f = 0; f < 8; f++) {
+        wui_tk_imm_input inp = {0};
+        wui_tk_imm_key_event keys[1] = { {0} };
+        inp.dt_seconds = 1.0f / 60.0f;
+        inp.now_ms = (uint32_t)(1000 + f * 16);
+        if (f == 1) {
+            /* Drag right circle handle of zoom_scrollbar inward using exact handle radius 5.44 + 3.0. */
+            inp.mouse_pos = wui_tk_vec2f_make(500.0f - (5.44f + 3.0f), 58.0f);
+            inp.mouse_down[WUI_TK_MOUSE_LEFT] = 1u;
+            inp.mouse_clicked[WUI_TK_MOUSE_LEFT] = 1u;
+        } else if (f == 2) {
+            inp.mouse_pos = wui_tk_vec2f_make(500.0f - (5.44f + 3.0f) - 100.0f, 58.0f);
+            inp.mouse_down[WUI_TK_MOUSE_LEFT] = 1u;
+        } else if (f == 3) {
+            inp.mouse_pos = wui_tk_vec2f_make(500.0f - (5.44f + 3.0f) - 100.0f, 58.0f);
+            inp.mouse_released[WUI_TK_MOUSE_LEFT] = 1u;
+        } else if (f == 4) {
+            inp.text_input = WUI_TK_LIT("Line1\nLine2_longer_than_initial_16b_buffer");
+        } else if (f == 5) {
+            wui_tk_dialog_open(WUI_TK_LIT("SettingsModal"));
+        } else if (f == 7) {
+            keys[0].keycode = WUI_TK_KEY_ESCAPE;
+            inp.keys_pressed = keys;
+            inp.keys_pressed_count = 1u;
+        }
+
+        assert(wui_tk_imm_begin_frame(
+            &imm, &scene, wui_tk_rect2f_make(0.0f, 0.0f, 900.0f, 600.0f), &inp) == WUI_TK_OK);
+        wui_tk_slice *ps = wui_tk_imm_begin_named_slice(
+            &imm, WUI_TK_LIT("##MainSlice"), wui_tk_rect2f_make(0.0f, 0.0f, 900.0f, 600.0f), true);
+        assert(ps != NULL);
+
+        (void)wui_tk_imm_zoom_scrollbar(
+            &imm, WUI_TK_LIT("##Zoom"), wui_tk_rect2f_make(100.0f, 50.0f, 400.0f, 16.0f),
+            1000.0, 10.0, &view_start, &view_end, &zoom_st, &fit_req);
+
+        /* Focus multiline input cleanly on frame 3 via request_focus_next_item. */
+        if (f == 3) {
+            wui_tk_imm_request_focus_next_item(&imm);
+        }
+        (void)wui_tk_imm_input_text_multiline(
+            &imm, WUI_TK_LIT("##Notes"), wui_tk_vec2f_make(240.0f, 70.0f),
+            WUI_TK_INPUT_MULTILINE, &tbuf);
+
+        combo_open = wui_tk_imm_begin_labeled_combo(
+            &imm, WUI_TK_LIT("##Preset"), WUI_TK_LIT("Preset##HiddenId"), WUI_TK_LIT("Dark"));
+        if (combo_open) {
+            (void)wui_tk_imm_selectable(&imm, WUI_TK_LIT("Dark"), true, wui_tk_vec2f_make(0.0f, 0.0f));
+            wui_tk_imm_end_combo(&imm);
+        }
+
+        if (wui_tk_imm_begin_child(&imm, WUI_TK_LIT("##ScrollChild"), wui_tk_vec2f_make(200.0f, 60.0f), true, true)) {
+            wui_tk_imm_text_unformatted(&imm, WUI_TK_LIT("Scrollable content"));
+            wui_tk_imm_end_child(&imm);
+        }
+
+        /* Cross-slice drag-and-drop payload smoke check. */
+        const char payload_bytes[] = "clip-7";
+        wui_tk_imm_begin_drag_drop_payload(
+            &imm, WUI_TK_LIT("AE_CLIP"), payload_bytes, sizeof(payload_bytes), WUI_TK_LIT("Clip 7"), 101u);
+        assert(wui_tk_imm_get_drag_drop_payload(&imm) != NULL);
+
+        if (wui_tk_imm_begin_popup(&imm, WUI_TK_LIT("##ctx_menu"), wui_tk_vec2f_make(120.0f, 40.0f))) {
+            assert(wui_tk_imm_popup_depth(&imm) >= 1);
+            (void)wui_tk_imm_menu_item(&imm, WUI_TK_LIT("Split"), WUI_TK_LIT("Ctrl+K"), false, true);
+            if (f == 0) {
+                wui_tk_imm_close_current_popup(&imm);
+            }
+            wui_tk_imm_end_popup(&imm);
+        }
+
+        /* Defer callback on frame 0 and execute cleanly in end_frame. */
+        if (f == 0) {
+            wui_tk_imm_defer_action(&imm, on_deferred_increment, &deferred);
+        }
+
+        wui_tk_dialog_options dopt = wui_tk_dialog_options_default();
+        dopt.escape_handled = test_dialog_escape_block;
+        dopt.escape_userdata = &escape_blocked;
+        bool open_flag = true;
+        if (wui_tk_dialog_begin(&imm, WUI_TK_LIT("SettingsModal"), WUI_TK_LIT("Settings"), &dopt, &open_flag)) {
+            wui_tk_imm_text_unformatted(&imm, WUI_TK_LIT("Modal body"));
+            wui_tk_dialog_end(&imm);
+        }
+
+        assert(wui_tk_imm_end_slice(&imm) == WUI_TK_OK);
+        assert(wui_tk_imm_end_frame(&imm) == WUI_TK_OK);
+    }
+
+    assert(deferred.count == 1);
+    assert(fabs(view_start) < 1e-6 && view_end < 800.0 && view_end > 650.0);
+    assert(tbuf.len > 16u);
+    assert(strstr(tbuf.data, "Line2") != NULL);
+    /* Escape on frame 7 closes modal dialog in-window card mode. */
+    assert(!wui_tk_dialog_is_open(WUI_TK_LIT("SettingsModal")));
+
+    wui_tk_dialog_shutdown();
+    free(tbuf.data);
+    wui_tk_scene_destroy(&scene);
+    wui_tk_imm_set_current(NULL);
+    wui_tk_imm_destroy(&imm);
+}
+
 static void test_host_sdl3_pacer_and_yasl_stub(void) {
     wui_tk_resize_pacer pacer = {0};
     uint64_t period = 16666666ull;
     wui_tk_resize_timing timing = {0};
     timing.presented_ns = 1000000000ull;
     timing.period_ns = period;
+    assert(wui_tk_resize_timing_is_fresh(timing, 1020000000ull));
+    assert(!wui_tk_resize_timing_is_fresh(timing, 1400000000ull));
+    assert(wui_tk_resize_pacer_has_budget(&pacer, period));
+    assert(wui_tk_resize_pacer_can_schedule(&pacer));
 
     uint64_t target = 0u;
     assert(!wui_tk_resize_pacer_begin_frame(&pacer, 1005000000ull, &target));
     wui_tk_resize_pacer_record_cost(&pacer, 1000000ull);
     wui_tk_resize_pacer_update(&pacer, 1006000000ull, timing, true, true);
-    /* Note: first draw sets drew_first_size once period_ns is known; update again next resize. */
     wui_tk_resize_pacer_begin_frame(&pacer, 1007000000ull, &target);
     wui_tk_resize_pacer_update(&pacer, 1008000000ull, timing, true, true);
     assert(wui_tk_resize_pacer_wait_ms(&pacer, 1008000000ull) >= 0);
+
+    /* Three missed refreshes exhaust probe cutoff attempts cleanly. */
+    for (int i = 0; i < 4; i++) {
+        wui_tk_resize_pacer_note_missed_refresh(&pacer);
+    }
+    assert(!wui_tk_resize_pacer_can_schedule(&pacer));
     wui_tk_resize_pacer_reset(&pacer);
+    assert(wui_tk_resize_pacer_can_schedule(&pacer));
 
     assert(!wui_tk_host_sdl3_consume_wake_event(NULL));
 
@@ -562,6 +918,10 @@ int main(void) {
     test_4scale_audits_font5x7_and_ttf();
     test_retained_view_css_look_and_slice_node();
     test_input_script_parsing_and_timing();
+    test_window_chrome_layouts_and_hit_testing();
+    test_flex_distributor_and_inline_audit();
+    test_input_script_all_29_commands_and_errors();
+    test_imm_v002_widgets_popups_dragdrop_zoom_and_dialog();
     test_host_sdl3_pacer_and_yasl_stub();
     printf("test_ui: all tests passed!\n");
     return 0;

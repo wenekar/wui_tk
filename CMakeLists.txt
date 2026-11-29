@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(wui_tk VERSION 0.0.1 LANGUAGES C CXX)
+project(wui_tk VERSION 0.0.2 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 17)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -123,6 +123,7 @@ add_library(wui_tk_base STATIC
     src/base/str.c
     src/base/time.c
     src/base/unicode/scan.c
+    src/base/unicode/uax29.c
     src/base/version.c
 )
 add_library(wui_tk::base ALIAS wui_tk_base)
@@ -234,7 +235,12 @@ wui_tk_apply_strict_flags(wui_tk_font)
 # ---------------------------------------------------------------------------
 # 4. render module
 # ---------------------------------------------------------------------------
-set(WUI_TK_RENDER_SOURCES src/render/render.c)
+set(WUI_TK_RENDER_SOURCES
+    src/render/frame_wait.c
+    src/render/render.c
+    src/render/ui_texture.c
+)
+set_source_files_properties(src/render/frame_wait.c PROPERTIES SKIP_UNITY_BUILD_INCLUSION TRUE)
 set(WUI_TK_RENDER_DEPS Threads::Threads ${WUI_TK_MATH_LIB})
 set(WUI_TK_RENDER_PRIVATE_INCLUDES "")
 
@@ -349,9 +355,12 @@ wui_tk_apply_strict_flags(wui_tk_render)
 # ---------------------------------------------------------------------------
 add_library(wui_tk_ui STATIC
     src/ui/audit.c
+    src/ui/chrome.c
     src/ui/css.c
     src/ui/describe.c
-    src/ui/imm.c
+    src/ui/imm_context.c
+    src/ui/imm_slice.c
+    src/ui/imm_widgets.c
     src/ui/layout.c
     src/ui/look.c
     src/ui/paint_controls.c
@@ -361,6 +370,7 @@ add_library(wui_tk_ui STATIC
     src/ui/widget.c
 )
 add_library(wui_tk::ui ALIAS wui_tk_ui)
+set_source_files_properties(src/ui/script.c PROPERTIES SKIP_UNITY_BUILD_INCLUSION TRUE)
 target_include_directories(wui_tk_ui
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -391,7 +401,12 @@ if(WUI_TK_ENABLE_HOST_SDL3)
         message(FATAL_ERROR "WUI_TK_ENABLE_HOST_SDL3 is ON but SDL3 was not found")
     endif()
 
-    add_library(wui_tk_host_sdl3 STATIC src/host/sdl3/host_sdl3.c)
+    add_library(wui_tk_host_sdl3 STATIC
+        src/host/sdl3/chrome_sdl3.c
+        src/host/sdl3/dialog_sdl3.c
+        src/host/sdl3/host_sdl3.c
+        src/host/sdl3/wayland_resize.c
+    )
     add_library(wui_tk::host_sdl3 ALIAS wui_tk_host_sdl3)
     target_include_directories(wui_tk_host_sdl3
         PUBLIC

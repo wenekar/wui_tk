@@ -192,3 +192,33 @@ wui_tk_status wui_tk_gpu_render_offscreen_at(
     (void)out_bytes;
     return WUI_TK_ERR_UNSUPPORTED;
 }
+
+wui_tk_status wui_tk_gpu_bind_external_vk_slot(
+    wui_tk_gpu_context *ctx, uint8_t slot, const wui_tk_external_vk_image_desc *desc) {
+    (void)ctx;
+    (void)slot;
+    (void)desc;
+    return WUI_TK_ERR_UNSUPPORTED;
+}
+
+void wui_tk_gpu_unbind_external_slot(wui_tk_gpu_context *ctx, uint8_t slot) {
+    (void)ctx;
+    (void)slot;
+}
+
+void wui_tk_gpu_clear_external_slots(wui_tk_gpu_context *ctx) {
+    (void)ctx;
+}
+
+void wui_tk_gpu_target_extent(
+    const wui_tk_gpu_target *target, uint32_t *out_width, uint32_t *out_height) {
+    (void)target;
+    if (out_width) *out_width = 0u;
+    if (out_height) *out_height = 0u;
+}
+
+bool wui_tk_gpu_surface_supports_mailbox(const wui_tk_gpu_context *ctx, void *vk_surface) {
+    (void)ctx;
+    (void)vk_surface;
+    return false;
+}

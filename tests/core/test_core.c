@@ -5,8 +5,10 @@
 #include "wui_tk/damage.h"
 #include "wui_tk/geom.h"
 #include "wui_tk/handle.h"
+#include "wui_tk/png.h"
 #include "wui_tk/str.h"
 #include "wui_tk/types.h"
+#include "wui_tk/unicode.h"
 #include "wui_tk/version.h"
 
 #include "base/hash.h"
@@ -30,9 +32,9 @@ static uint32_t read_be32(const uint8_t *p) {
 static void test_version_and_status(void) {
     assert(WUI_TK_VERSION_MAJOR == 0);
     assert(WUI_TK_VERSION_MINOR == 0);
-    assert(WUI_TK_VERSION_PATCH == 1);
+    assert(WUI_TK_VERSION_PATCH == 2);
     assert(WUI_TK_API_VERSION == 1u);
-    assert(strcmp(wui_tk_version_string(), "0.0.1") == 0);
+    assert(strcmp(wui_tk_version_string(), "0.0.2") == 0);
     assert(strcmp(wui_tk_status_string(WUI_TK_OK), "ok") == 0);
     assert(strcmp(wui_tk_status_string(WUI_TK_ERR_VALIDATION), "validation failed") == 0);
 }
@@ -339,6 +341,95 @@ static void test_unicode_and_time(void) {
     assert(wui_tk_hash64_finish(wui_tk_hash64_step(WUI_TK_HASH64_BASIS, 123u)) != 0u);
 }
 
+typedef struct test_png_mem_buf {
+    uint8_t data[1024];
+    size_t len;
+    bool overflow;
+} test_png_mem_buf;
+
+static bool test_png_write_cb(void *userdata, const void *bytes, size_t len) {
+    test_png_mem_buf *b = (test_png_mem_buf *)userdata;
+    if (!b || b->len + len > sizeof(b->data)) {
+        if (b) b->overflow = true;
+        return false;
+    }
+    memcpy(b->data + b->len, bytes, len);
+    b->len += len;
+    return true;
+}
+
+static void test_png_encode_callbacks_and_alloc(void) {
+    uint8_t rgba[16] = {
+        255, 0, 0, 255,  0, 255, 0, 128,
+        0, 0, 255, 255,  255, 255, 255, 255
+    };
+    test_png_mem_buf cb_buf = {0};
+    assert(wui_tk_png_encode_rgba8(rgba, wui_tk_vec2i_make(2, 2), 8, test_png_write_cb, &cb_buf));
+    assert(!cb_buf.overflow);
+    assert(cb_buf.len > 33u);
+
+    uint8_t *alloc_buf = NULL;
+    size_t alloc_len = 0u;
+    assert(wui_tk_png_encode_rgba8_alloc(rgba, wui_tk_vec2i_make(2, 2), 8, &alloc_buf, &alloc_len));
+    assert(alloc_buf != NULL);
+    assert(alloc_len == cb_buf.len);
+    assert(memcmp(alloc_buf, cb_buf.data, alloc_len) == 0);
+    free(alloc_buf);
+
+    /* Zero/negative dimensions must fail cleanly without allocating. */
+    assert(!wui_tk_png_encode_rgba8_alloc(rgba, wui_tk_vec2i_make(0, 2), 8, &alloc_buf, &alloc_len));
+    assert(!wui_tk_png_write_rgba8(NULL, rgba, wui_tk_vec2i_make(2, 2), 8));
+}
+
+static bool count_graphemes_cb(size_t start, size_t end, void *userdata) {
+    (void)start;
+    (void)end;
+    size_t *count = (size_t *)userdata;
+    (*count)++;
+    return true;
+}
+
+static void test_uax29_grapheme_and_word(void) {
+    /* ZWJ family emoji forms one grapheme cluster. */
+    wui_tk_str zwj = WUI_TK_LIT("\xF0\x9F\x91\xA8\xE2\x80\x8D\xF0\x9F\x91\xA9\xE2\x80\x8D\xF0\x9F\x91\xA7");
+    size_t gc = 0u;
+    wui_tk_utf8_each_grapheme(zwj, count_graphemes_cb, &gc);
+    assert(gc == 1u);
+    assert(wui_tk_utf8_next_grapheme(zwj, 0u) == zwj.len);
+    assert(wui_tk_utf8_prev_grapheme(zwj, zwj.len) == 0u);
+
+    /* Regional indicator pairs group into two flags (8 bytes each). */
+    wui_tk_str flags = WUI_TK_LIT("\xF0\x9F\x87\xBA\xF0\x9F\x87\xB8\xF0\x9F\x87\xA8\xF0\x9F\x87\xA6");
+    gc = 0u;
+    wui_tk_utf8_each_grapheme(flags, count_graphemes_cb, &gc);
+    assert(gc == 2u);
+    assert(wui_tk_utf8_next_grapheme(flags, 0u) == 8u);
+    assert(wui_tk_utf8_prev_grapheme(flags, flags.len) == 8u);
+
+    /* CRLF stays one grapheme cluster, and clamp_boundary snaps continuation bytes back. */
+    wui_tk_str crlf = WUI_TK_LIT("\r\nA");
+    assert(wui_tk_utf8_next_grapheme(crlf, 0u) == 2u);
+    wui_tk_str multibyte = WUI_TK_LIT("A\xE4\xB8\xAD" "B");
+    assert(wui_tk_utf8_clamp_boundary(multibyte, 2u) == 1u);
+    assert(wui_tk_utf8_clamp_boundary(multibyte, 3u) == 1u);
+    assert(wui_tk_utf8_clamp_boundary(multibyte, 4u) == 4u);
+
+    /* UAX#29 property and word boundary stepping. */
+    wui_tk_uax29_prop p_zwj = wui_tk_uax29_prop_for(0x200Du);
+    assert(p_zwj.gcb != 0u);
+    wui_tk_str words = WUI_TK_LIT("hello, world_42! 3.14 don't");
+    size_t ws = 0u, we = 0u;
+    wui_tk_utf8_word_range(words, 1u, &ws, &we);
+    assert(ws == 0u && we == 5u);
+    size_t w2 = wui_tk_utf8_next_word(words, 0u);
+    assert(wui_tk_str_eq(wui_tk_str_slice(words, w2, wui_tk_utf8_next_word_end(words, w2)), WUI_TK_LIT("world_42")));
+    size_t w3 = wui_tk_utf8_next_word(words, w2);
+    assert(wui_tk_str_eq(wui_tk_str_slice(words, w3, wui_tk_utf8_next_word_end(words, w3)), WUI_TK_LIT("3.14")));
+    size_t w4 = wui_tk_utf8_next_word(words, w3);
+    assert(wui_tk_str_eq(wui_tk_str_slice(words, w4, wui_tk_utf8_next_word_end(words, w4)), WUI_TK_LIT("don't")));
+    assert(wui_tk_utf8_prev_word(words, words.len) == w4);
+}
+
 int main(void) {
     test_version_and_status();
     test_poisoned_empty_slices();
@@ -348,7 +439,9 @@ int main(void) {
     test_handle_pool();
     test_damage();
     test_png_writer();
+    test_png_encode_callbacks_and_alloc();
     test_unicode_and_time();
+    test_uax29_grapheme_and_word();
     printf("test_core: all assertions passed\n");
     return 0;
 }

@@ -1,9 +1,10 @@
-/* Optional SDL3 window, event, wake-latch, resize-pacer, clipboard, IME, Vulkan, and menu host adapter. */
+/* Optional SDL3 window, chrome, Wayland resize pacer, IME, Vulkan, and MenuPopup host adapter. */
 
 #ifndef WUI_TK_HOST_SDL3_H
 #define WUI_TK_HOST_SDL3_H
 
 #include "wui_tk/arena.h"
+#include "wui_tk/chrome.h"
 #include "wui_tk/geom.h"
 #include "wui_tk/imm.h"
 #include "wui_tk/str.h"
@@ -59,7 +60,7 @@ typedef struct wui_tk_menu_item_desc {
     uint8_t reserved[5];
 } wui_tk_menu_item_desc;
 
-/* Platform menu host callback table bridging MenuPopup triggers. */
+/* Platform menu host callback table bridging simple flat popup triggers. */
 typedef struct wui_tk_host_sdl3_menu_hooks {
     void *userdata;
     bool (*show_popup)(
@@ -69,6 +70,58 @@ typedef struct wui_tk_host_sdl3_menu_hooks {
         const wui_tk_menu_item_desc *items,
         size_t item_count);
 } wui_tk_host_sdl3_menu_hooks;
+
+/* Presentation style for wui_tk_menu_popup (system native OS controls vs. custom GPU popup). */
+typedef enum wui_tk_menu_style {
+    WUI_TK_MENU_STYLE_SYSTEM = 0,
+    WUI_TK_MENU_STYLE_CUSTOM = 1
+} wui_tk_menu_style;
+
+/* Entry kind in a normalized native menu tree passed to host native-menu hooks. */
+typedef enum wui_tk_native_menu_item_kind {
+    WUI_TK_NATIVE_MENU_COMMAND = 0,
+    WUI_TK_NATIVE_MENU_SUBMENU = 1,
+    WUI_TK_NATIVE_MENU_SEPARATOR = 2,
+    WUI_TK_NATIVE_MENU_LABEL = 3
+} wui_tk_native_menu_item_kind;
+
+/* Normalized hierarchical menu entry with PUA glyphs stripped for OS native menu bars/popups. */
+typedef struct wui_tk_native_menu_item {
+    wui_tk_native_menu_item_kind kind;
+    int32_t command_id;
+    const char *label;
+    const char *shortcut;
+    uint8_t checked;
+    uint8_t enabled;
+    uint8_t reserved[2];
+    const struct wui_tk_native_menu_item *children;
+    size_t child_count;
+} wui_tk_native_menu_item;
+
+/* Native menu platform bridge installed once at application startup (Win32 / AppKit). */
+typedef struct wui_tk_host_sdl3_native_menu_hooks {
+    void *userdata;
+    bool (*uses_native_controls)(void *userdata);
+    int32_t (*show_native_menu)(
+        void *userdata,
+        struct SDL_Window *window,
+        const wui_tk_native_menu_item *items,
+        size_t item_count,
+        const float *optional_anchor_xy);
+} wui_tk_host_sdl3_native_menu_hooks;
+
+/* Callback invoked when a MenuPopup item is activated (deferred via wui_tk_imm_defer_action). */
+typedef void (*wui_tk_menu_action_fn)(void *userdata);
+
+struct wui_tk_menu_popup_impl;
+
+/* Retained/immediate builder bridging context, button, and title-bar dropdown menus.
+ * Zero-initialized {0} is valid; call wui_tk_menu_popup_init() / destroy() or stack usage. */
+typedef struct wui_tk_menu_popup {
+    struct wui_tk_menu_popup_impl *impl;
+} wui_tk_menu_popup;
+
+typedef void (*wui_tk_menu_submenu_fn)(wui_tk_menu_popup *submenu, wui_tk_imm_ctx *imm, void *userdata);
 
 /* Maximum key presses queued per frame by wui_tk_host_sdl3_push_event(). */
 #define WUI_TK_SDL3_MAX_FRAME_KEYS 32u
@@ -97,7 +150,29 @@ typedef struct wui_tk_host_sdl3_state {
     uint32_t last_cursor_applied;
     wui_tk_cursor active_cursor;
     void *sdl_cursors[9];
+    uint32_t keys_down[WUI_TK_SDL3_MAX_FRAME_KEYS];
+    size_t keys_down_count;
+    char ime_comp_buf[256];
+    size_t ime_comp_len;
+    int32_t ime_cursor;
+    int32_t ime_selection_len;
 } wui_tk_host_sdl3_state;
+
+/* Wayland interactive resize presentation pacer wrapping SDL property contract.
+ * Zero-initialized {0} is valid (inactive until init succeeds). */
+struct wui_tk_wayland_resize_impl;
+typedef struct wui_tk_wayland_resize {
+    struct wui_tk_wayland_resize_impl *impl;
+} wui_tk_wayland_resize;
+
+/* SDL3 custom title-bar chrome helper managing hit testing, platform controls, and double-click maximize.
+ * Zero-initialized {0} is valid. */
+struct wui_tk_window_chrome_impl;
+typedef struct wui_tk_window_chrome {
+    struct wui_tk_window_chrome_impl *impl;
+} wui_tk_window_chrome;
+
+/* ---- Core SDL3 Input, Wake Latch, Display Scale, Clipboard, IME, Vulkan ---- */
 
 /* Releases cached SDL cursor objects in state and resets *state to zero. */
 WUI_TK_EXPORT void wui_tk_host_sdl3_destroy(wui_tk_host_sdl3_state *state);
@@ -108,10 +183,22 @@ WUI_TK_EXPORT bool wui_tk_host_sdl3_push_event(
     wui_tk_host_sdl3_state *state,
     const union SDL_Event *event);
 
+/* Alias matching ProcessSdlEvent terminology; forwards to wui_tk_host_sdl3_push_event(). */
+WUI_TK_EXPORT bool wui_tk_host_sdl3_process_event(
+    wui_tk_host_sdl3_state *state,
+    const union SDL_Event *event);
+
 /* Translates one SDL_Event into a retained wui_tk_ui_event; returns true when translated. */
 WUI_TK_EXPORT bool wui_tk_host_sdl3_translate_ui_event(
     const union SDL_Event *event,
     wui_tk_ui_event *out_event);
+
+/* Queries logical window size and device pixel ratio (DPR) from window, optionally updating imm. */
+WUI_TK_EXPORT void wui_tk_host_sdl3_update_display_scale(
+    struct SDL_Window *window,
+    wui_tk_imm_ctx *optional_imm,
+    wui_tk_vec2f *out_logical_size,
+    float *out_dpr);
 
 /* Populates out_input from accumulated per-frame state at now_ms. */
 WUI_TK_EXPORT void wui_tk_host_sdl3_begin_frame(
@@ -170,6 +257,21 @@ WUI_TK_EXPORT bool wui_tk_host_sdl3_show_menu(
     const wui_tk_menu_item_desc *items,
     size_t item_count);
 
+/* ---- ResizeFramePacer & WaylandResize ---- */
+
+/* Returns true when timing holds a usable, fresh presentation sample relative to now_ns. */
+WUI_TK_EXPORT bool wui_tk_resize_timing_is_fresh(
+    wui_tk_resize_timing timing,
+    uint64_t now_ns);
+
+/* Returns true when smoothed frame cost fits inside period_ns with scheduling margin. */
+WUI_TK_EXPORT bool wui_tk_resize_pacer_has_budget(
+    const wui_tk_resize_pacer *pacer,
+    uint64_t period_ns);
+
+/* Returns true while cutoff probe attempts remain before scheduling disables itself. */
+WUI_TK_EXPORT bool wui_tk_resize_pacer_can_schedule(const wui_tk_resize_pacer *pacer);
+
 /* Updates resize pacer cutoff timing for an interactive resize cycle at now_ns. */
 WUI_TK_EXPORT void wui_tk_resize_pacer_update(
     wui_tk_resize_pacer *pacer,
@@ -199,6 +301,94 @@ WUI_TK_EXPORT void wui_tk_resize_pacer_note_missed_refresh(wui_tk_resize_pacer *
 
 /* Resets pacer schedule and probe counter (for example after moving to another display). */
 WUI_TK_EXPORT void wui_tk_resize_pacer_reset(wui_tk_resize_pacer *pacer);
+
+/* Initializes Wayland resize pacing for window (only active on wayland + mailbox swapchains). */
+WUI_TK_EXPORT wui_tk_status wui_tk_wayland_resize_init(
+    wui_tk_wayland_resize *wr,
+    struct SDL_Window *window,
+    bool mailbox);
+
+/* Releases Wayland resize pacing properties and internal state. */
+WUI_TK_EXPORT void wui_tk_wayland_resize_destroy(wui_tk_wayland_resize *wr);
+
+WUI_TK_EXPORT bool wui_tk_wayland_resize_is_active(const wui_tk_wayland_resize *wr);
+WUI_TK_EXPORT int32_t wui_tk_wayland_resize_wait_ms(const wui_tk_wayland_resize *wr);
+WUI_TK_EXPORT int32_t wui_tk_wayland_resize_update(wui_tk_wayland_resize *wr, bool size_pending);
+WUI_TK_EXPORT void wui_tk_wayland_resize_invalidate_timing(wui_tk_wayland_resize *wr);
+WUI_TK_EXPORT const char *wui_tk_wayland_resize_begin_frame(wui_tk_wayland_resize *wr, bool size_pending);
+WUI_TK_EXPORT void wui_tk_wayland_resize_end_frame(wui_tk_wayland_resize *wr, uint64_t elapsed_ns);
+
+/* ---- SDL3 Window Chrome ---- */
+
+WUI_TK_EXPORT wui_tk_status wui_tk_window_chrome_init(
+    wui_tk_window_chrome *wc,
+    struct SDL_Window *window,
+    bool custom_decorations,
+    const wui_tk_window_decoration_layout *optional_layout);
+
+WUI_TK_EXPORT void wui_tk_window_chrome_destroy(wui_tk_window_chrome *wc);
+WUI_TK_EXPORT bool wui_tk_window_chrome_is_custom(const wui_tk_window_chrome *wc);
+WUI_TK_EXPORT wui_tk_window_decoration_layout wui_tk_window_chrome_layout(const wui_tk_window_chrome *wc);
+WUI_TK_EXPORT bool wui_tk_window_chrome_controls_on_left(const wui_tk_window_chrome *wc);
+
+WUI_TK_EXPORT void wui_tk_window_chrome_begin_frame(wui_tk_window_chrome *wc, float title_bar_height);
+WUI_TK_EXPORT void wui_tk_window_chrome_add_interactive_item(wui_tk_window_chrome *wc, const wui_tk_imm_ctx *imm);
+WUI_TK_EXPORT void wui_tk_window_chrome_add_interactive_rect(wui_tk_window_chrome *wc, wui_tk_vec2f min, wui_tk_vec2f max);
+WUI_TK_EXPORT void wui_tk_window_chrome_end_frame(wui_tk_window_chrome *wc, bool draggable, float ui_scale);
+WUI_TK_EXPORT wui_tk_window_hit_area wui_tk_window_chrome_hit_test(wui_tk_window_chrome *wc, float x, float y);
+
+WUI_TK_EXPORT float wui_tk_window_chrome_controls_width(const wui_tk_window_chrome *wc, float ui_scale);
+WUI_TK_EXPORT bool wui_tk_window_chrome_draw_controls(
+    wui_tk_window_chrome *wc,
+    wui_tk_imm_ctx *imm,
+    wui_tk_vec2f origin,
+    float height,
+    wui_tk_str minimize_tooltip,
+    wui_tk_str maximize_tooltip,
+    wui_tk_str restore_tooltip,
+    wui_tk_str close_tooltip);
+
+WUI_TK_EXPORT bool wui_tk_window_chrome_is_maximized(const wui_tk_window_chrome *wc);
+WUI_TK_EXPORT void wui_tk_window_chrome_toggle_maximized(wui_tk_window_chrome *wc);
+WUI_TK_EXPORT bool wui_tk_window_chrome_is_fullscreen(const wui_tk_window_chrome *wc);
+WUI_TK_EXPORT void wui_tk_window_chrome_toggle_fullscreen(wui_tk_window_chrome *wc);
+WUI_TK_EXPORT bool wui_tk_window_chrome_has_pending_tooltip(const wui_tk_window_chrome *wc, double now_seconds);
+WUI_TK_EXPORT void wui_tk_window_chrome_process_event(wui_tk_window_chrome *wc, const union SDL_Event *event);
+
+/* ---- MenuPopup Controller (System Native Menus or Custom GPU Menus) ---- */
+
+WUI_TK_EXPORT void wui_tk_menu_set_native_hooks(const wui_tk_host_sdl3_native_menu_hooks *hooks);
+WUI_TK_EXPORT void wui_tk_menu_set_native_replay(bool replay);
+WUI_TK_EXPORT void wui_tk_menu_set_style(wui_tk_menu_style style);
+WUI_TK_EXPORT bool wui_tk_menu_uses_native(void);
+
+WUI_TK_EXPORT wui_tk_status wui_tk_menu_popup_init(wui_tk_menu_popup *menu, wui_tk_str id);
+WUI_TK_EXPORT void wui_tk_menu_popup_destroy(wui_tk_menu_popup *menu);
+WUI_TK_EXPORT bool wui_tk_menu_popup_begin_item(wui_tk_menu_popup *menu, wui_tk_imm_ctx *imm);
+WUI_TK_EXPORT bool wui_tk_menu_popup_begin_at(wui_tk_menu_popup *menu, wui_tk_imm_ctx *imm, bool open);
+WUI_TK_EXPORT bool wui_tk_menu_popup_begin_title(wui_tk_menu_popup *menu, wui_tk_imm_ctx *imm, bool open);
+WUI_TK_EXPORT bool wui_tk_menu_popup_is_native(const wui_tk_menu_popup *menu);
+WUI_TK_EXPORT void wui_tk_menu_popup_item(
+    wui_tk_menu_popup *menu,
+    wui_tk_imm_ctx *imm,
+    wui_tk_str label,
+    wui_tk_menu_action_fn action,
+    void *userdata,
+    wui_tk_str shortcut,
+    bool checked,
+    bool enabled,
+    wui_tk_str tooltip);
+WUI_TK_EXPORT void wui_tk_menu_popup_submenu(
+    wui_tk_menu_popup *menu,
+    wui_tk_imm_ctx *imm,
+    wui_tk_str label,
+    wui_tk_menu_submenu_fn build,
+    void *userdata,
+    bool enabled);
+WUI_TK_EXPORT void wui_tk_menu_popup_separator(wui_tk_menu_popup *menu, wui_tk_imm_ctx *imm);
+WUI_TK_EXPORT void wui_tk_menu_popup_label(wui_tk_menu_popup *menu, wui_tk_imm_ctx *imm, wui_tk_str text);
+WUI_TK_EXPORT void wui_tk_menu_popup_info(wui_tk_menu_popup *menu, wui_tk_imm_ctx *imm, wui_tk_str text);
+WUI_TK_EXPORT void wui_tk_menu_popup_end(wui_tk_menu_popup *menu, wui_tk_imm_ctx *imm);
 
 #ifdef __cplusplus
 }

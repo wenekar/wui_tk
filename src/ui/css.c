@@ -1526,3 +1526,45 @@ wui_tk_str wui_tk_css_diagnostic_message(wui_tk_css_diagnostic_kind kind) {
             return WUI_TK_LIT("unknown CSS diagnostic");
     }
 }
+
+bool wui_tk_css_parse_color(wui_tk_str text, wui_tk_color *out_color) {
+    if (!out_color || wui_tk_str_is_empty(text)) {
+        return false;
+    }
+    char stack_buf[128];
+    char *buf = stack_buf;
+    if (text.len + 1u > sizeof(stack_buf)) {
+        buf = (char *)malloc(text.len + 1u);
+        if (!buf) {
+            return false;
+        }
+    }
+    memcpy(buf, text.data, text.len);
+    buf[text.len] = '\0';
+    bool ok = css_parse_color(buf, out_color);
+    if (buf != stack_buf) {
+        free(buf);
+    }
+    return ok;
+}
+
+wui_tk_css_value wui_tk_css_parse_value(wui_tk_str text) {
+    if (wui_tk_str_is_empty(text)) {
+        return wui_tk_css_val(0.0f, WUI_TK_CSS_UNIT_NONE);
+    }
+    char stack_buf[64];
+    char *buf = stack_buf;
+    if (text.len + 1u > sizeof(stack_buf)) {
+        buf = (char *)malloc(text.len + 1u);
+        if (!buf) {
+            return wui_tk_css_val(0.0f, WUI_TK_CSS_UNIT_NONE);
+        }
+    }
+    memcpy(buf, text.data, text.len);
+    buf[text.len] = '\0';
+    wui_tk_css_value v = css_parse_value(buf);
+    if (buf != stack_buf) {
+        free(buf);
+    }
+    return v;
+}

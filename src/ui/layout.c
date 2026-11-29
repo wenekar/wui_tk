@@ -257,32 +257,47 @@ static void lay_place_subtree(struct wui_tk_widget *w, float x, float y, float w
     }
 
     float free_space = main_avail - used_main;
-    if (free_space > 0.01f && total_grow > 0.0f) {
-        for (size_t i = 0u; i < flow_count; i++) {
-            if (items[i].grow > 0.0f) {
-                items[i].main_size += free_space * (items[i].grow / total_grow);
-            }
-        }
-        free_space = 0.0f;
-    } else if (free_space < -0.01f && total_shrink > 0.0f) {
-        float overflow = -free_space;
-        for (size_t i = 0u; i < flow_count; i++) {
-            if (items[i].shrink > 0.0f) {
-                float share = (items[i].shrink * items[i].main_size) / total_shrink;
-                items[i].main_size = wui_tk_max_f(0.0f, items[i].main_size - overflow * share);
-            }
-        }
-        free_space = 0.0f;
-    }
+    (void)total_grow;
+    (void)total_shrink;
 
-    for (size_t i = 0u; i < flow_count; i++) {
-        struct wui_tk_widget *c = items[i].w;
-        items[i].main_size = lay_clamp_dim(
-            items[i].main_size,
-            is_col ? c->style.min_height : c->style.min_width,
-            is_col ? c->style.max_height : c->style.max_width,
-            main_avail, &c->style_scale);
+    wui_tk_flex_item stack_flex[64];
+    size_t stack_scratch[64];
+    wui_tk_flex_item *fitems = stack_flex;
+    size_t *fscratch = stack_scratch;
+    if (flow_count > 64u) {
+        fitems = (wui_tk_flex_item *)malloc(flow_count * sizeof(*fitems));
+        fscratch = (size_t *)malloc(flow_count * sizeof(*fscratch));
     }
+    if (fitems && fscratch) {
+        for (size_t i = 0u; i < flow_count; i++) {
+            struct wui_tk_widget *c = items[i].w;
+            wui_tk_css_value min_v = is_col ? c->style.min_height : c->style.min_width;
+            wui_tk_css_value max_v = is_col ? c->style.max_height : c->style.max_width;
+            float mn = (min_v.unit != WUI_TK_CSS_UNIT_AUTO && min_v.unit != WUI_TK_CSS_UNIT_NONE)
+                ? wui_tk_css_value_resolve(min_v, main_avail, 0.0f, &c->style_scale)
+                : 0.0f;
+            float mx = (max_v.unit != WUI_TK_CSS_UNIT_AUTO && max_v.unit != WUI_TK_CSS_UNIT_NONE)
+                ? wui_tk_css_value_resolve(max_v, main_avail, FLT_MAX, &c->style_scale)
+                : FLT_MAX;
+            if (mn < 0.0f) mn = 0.0f;
+            if (mx < mn) mx = mn;
+            fitems[i].size = wui_tk_clamp_f(items[i].main_size, mn, mx);
+            fitems[i].min_size = mn;
+            fitems[i].max_size = mx;
+            fitems[i].grow = items[i].grow;
+            fitems[i].shrink = items[i].shrink;
+            fitems[i].can_grow = (items[i].grow > 0.0f) ? 1u : 0u;
+            fitems[i].can_shrink = (items[i].shrink > 0.0f) ? 1u : 0u;
+            fitems[i].reserved[0] = 0u;
+            fitems[i].reserved[1] = 0u;
+        }
+        free_space = wui_tk_flex_distribute_space(fitems, flow_count, free_space, fscratch);
+        for (size_t i = 0u; i < flow_count; i++) {
+            items[i].main_size = fitems[i].size;
+        }
+    }
+    if (fitems != stack_flex) free(fitems);
+    if (fscratch != stack_scratch) free(fscratch);
 
     float cursor_main = 0.0f;
     float extra_gap = 0.0f;
@@ -355,4 +370,133 @@ void wui_tk_layout_run(struct wui_tk_widget *root, wui_tk_vec2i viewport) {
     }
     (void)lay_measure_natural(root, viewport);
     lay_place_subtree(root, 0.0f, 0.0f, (float)viewport.x, (float)viewport.y);
+}
+
+static bool flex_feq(float a, float b) {
+    float d = a - b;
+    return d < 0.01f && d > -0.01f;
+}
+
+float wui_tk_flex_distribute_space(
+    wui_tk_flex_item *items,
+    size_t count,
+    float remaining_space,
+    size_t *scratch_indices) {
+    if (!items || count == 0u) {
+        return remaining_space;
+    }
+    size_t stack_idx[64];
+    size_t *idx_buf = scratch_indices ? scratch_indices : stack_idx;
+    if (!scratch_indices && count > 64u) {
+        idx_buf = (size_t *)malloc(count * sizeof(size_t));
+        if (!idx_buf) {
+            return remaining_space;
+        }
+    }
+
+    float rem = remaining_space;
+    if (rem > 0.01f) {
+        size_t growing = 0u;
+        for (size_t i = 0u; i < count; i++) {
+            if (items[i].can_grow != 0u && items[i].grow > 0.0f &&
+                items[i].size < items[i].max_size) {
+                idx_buf[growing++] = i;
+            }
+        }
+        while (rem > 0.01f && growing > 0u) {
+            float lowest = FLT_MAX;
+            float second = FLT_MAX;
+            for (size_t i = 0u; i < growing; i++) {
+                const wui_tk_flex_item *c = &items[idx_buf[i]];
+                float lvl = c->size / c->grow;
+                if (flex_feq(lvl, lowest)) continue;
+                if (lvl < lowest) {
+                    second = lowest;
+                    lowest = lvl;
+                } else {
+                    second = wui_tk_min_f(second, lvl);
+                }
+            }
+            float wsum = 0.0f;
+            for (size_t i = 0u; i < growing; i++) {
+                const wui_tk_flex_item *c = &items[idx_buf[i]];
+                if (flex_feq(c->size / c->grow, lowest)) {
+                    wsum += c->grow;
+                }
+            }
+            if (!(wsum > 0.0f)) break;
+            float delta = rem / wsum;
+            if (second < FLT_MAX) {
+                delta = wui_tk_min_f(delta, second - lowest);
+            }
+            bool moved = false;
+            for (size_t i = 0u; i < growing; i++) {
+                wui_tk_flex_item *c = &items[idx_buf[i]];
+                if (!flex_feq(c->size / c->grow, lowest)) continue;
+                float before = c->size;
+                float target = wui_tk_min_f(c->max_size, (lowest + delta) * c->grow);
+                if (target < before) target = before;
+                c->size = target;
+                rem -= (target - before);
+                if (target >= c->max_size) {
+                    idx_buf[i--] = idx_buf[--growing];
+                }
+                if (target != before) moved = true;
+            }
+            if (!moved) break;
+        }
+    } else if (rem < -0.01f) {
+        size_t resizable = 0u;
+        for (size_t i = 0u; i < count; i++) {
+            if (items[i].can_shrink != 0u && items[i].shrink > 0.0f &&
+                items[i].size > items[i].min_size) {
+                idx_buf[resizable++] = i;
+            }
+        }
+        while (rem < -0.01f && resizable > 0u) {
+            float wsum = 0.0f;
+            for (size_t i = 0u; i < resizable; i++) {
+                wsum += items[idx_buf[i]].shrink;
+            }
+            if (!(wsum > 0.0f)) break;
+            float mean_w = wsum / (float)resizable;
+            float largest = 0.0f;
+            float second = 0.0f;
+            float delta = rem;
+            for (size_t i = 0u; i < resizable; i++) {
+                float sz = items[idx_buf[i]].size;
+                if (flex_feq(sz, largest)) continue;
+                if (sz > largest) {
+                    second = largest;
+                    largest = sz;
+                }
+                if (sz < largest) {
+                    second = wui_tk_max_f(second, sz);
+                    delta = second - largest;
+                }
+            }
+            float step_min = rem / (float)resizable;
+            if (step_min > delta) delta = step_min;
+            bool moved = false;
+            for (size_t i = 0u; i < resizable; i++) {
+                wui_tk_flex_item *c = &items[idx_buf[i]];
+                if (!flex_feq(c->size, largest)) continue;
+                float before = c->size;
+                float share = delta * (c->shrink / mean_w);
+                float next_sz = wui_tk_max_f(c->min_size, before + share);
+                c->size = next_sz;
+                rem -= (next_sz - before);
+                if (next_sz <= c->min_size) {
+                    idx_buf[i--] = idx_buf[--resizable];
+                }
+                if (next_sz != before) moved = true;
+            }
+            if (!moved) break;
+        }
+    }
+
+    if (!scratch_indices && idx_buf != stack_idx) {
+        free(idx_buf);
+    }
+    return rem;
 }

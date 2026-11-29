@@ -234,6 +234,29 @@ static bool prepare_scene_buffers(wui_tk_gpu_context *ctx, wui_tk_vk_frame_slot 
             }
             inst->easing_and_texture = wui_tk_pack_easing_and_texture(
                 wui_tk_unpack_easing(inst->easing_and_texture), resolved_slot);
+        } else if (inst->anim_duration_ms == 0u && inst->anim_start_ms == 0u) {
+            uint8_t explicit_slot = wui_tk_unpack_texture_slot(inst->easing_and_texture);
+            if (explicit_slot > 0u && explicit_slot < WUI_TK_VK_TEXTURE_ARRAY_COUNT &&
+                !wui_tk_image_handle_is_nil(ctx->bound_slots[explicit_slot])) {
+                uint32_t idx = wui_tk_slot_pool_lookup(
+                    &ctx->image_pool, wui_tk_slot_handle_from_image(ctx->bound_slots[explicit_slot]));
+                if (idx > 0u && idx < ctx->image_slots_cap && ctx->image_slots[idx].live &&
+                    ctx->image_slots[idx].view != VK_NULL_HANDLE) {
+                    slot_locked[explicit_slot] = true;
+                    slot_views[explicit_slot] = ctx->image_slots[idx].view;
+                    if (ctx->image_slots[idx].wait_pending &&
+                        ctx->image_slots[idx].wait_semaphore != VK_NULL_HANDLE &&
+                        *extra_wait_count < max_extra_waits) {
+                        extra_waits[(*extra_wait_count)++] = (VkSemaphoreSubmitInfo){
+                            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+                            .semaphore = ctx->image_slots[idx].wait_semaphore,
+                            .value = ctx->image_slots[idx].wait_semaphore_value,
+                            .stageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                        };
+                        ctx->image_slots[idx].wait_pending = false;
+                    }
+                }
+            }
         }
     }
 

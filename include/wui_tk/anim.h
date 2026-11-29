@@ -11,6 +11,8 @@
 extern "C" {
 #endif
 
+struct wui_tk_instance;
+
 /* Transition easing curves shared by CPU evaluation and GPU scene shaders. */
 typedef enum wui_tk_easing {
     WUI_TK_EASING_LINEAR = 0,
@@ -144,6 +146,131 @@ WUI_TK_EXPORT void wui_tk_scalar_anim_retarget(wui_tk_scalar_anim *anim,
 
 /* Returns true while anim has remaining transition time past now_ms. */
 WUI_TK_EXPORT bool wui_tk_scalar_anim_is_active(const wui_tk_scalar_anim *anim, uint32_t now_ms);
+
+/* Per-widget transition state stored across slice rebuilds.
+ * Zero-initialized {0} represents an uninitialized widget animation slot. */
+typedef struct wui_tk_widget_anim_state {
+    wui_tk_color_anim fill;
+    wui_tk_color_anim border;
+    wui_tk_color_anim text;
+    wui_tk_scalar_anim offset_x;
+    wui_tk_scalar_anim offset_y;
+    wui_tk_scalar_anim angle_deg;
+    uint64_t last_touched_frame;
+} wui_tk_widget_anim_state;
+
+typedef struct wui_tk_anim_entry {
+    wui_tk_id id;
+    wui_tk_widget_anim_state state;
+    uint8_t state_tag;
+    uint8_t reserved[7];
+} wui_tk_anim_entry;
+
+/* Hash-table tracking per-widget transitions across immediate/retained rebuilds.
+ * Zero-initialized {0} is valid for immediate use without init(). */
+typedef struct wui_tk_anim_table {
+    wui_tk_anim_entry *entries;
+    size_t count;
+    size_t tombstones;
+    size_t cap;
+    uint64_t frame_index;
+    uint32_t now_ms;
+    uint32_t latest_end_ms;
+    wui_tk_motion_preset preset;
+} wui_tk_anim_table;
+
+/* Broadcast-style audio meter ballistics: fast attack, 20 dB/s falloff, 1.2 s peak hold.
+ * Zero-initialized {0} represents silence at 0.0 linear amplitude. */
+typedef struct wui_tk_meter_ballistics {
+    float display_linear;
+    float peak_hold_linear;
+    float peak_hold_remaining_s;
+    bool clipped;
+} wui_tk_meter_ballistics;
+
+/* Initializes table to empty state. Safe on zero-initialized structs. */
+WUI_TK_EXPORT void wui_tk_anim_table_init(wui_tk_anim_table *table);
+
+/* Releases internal hash storage owned by table and zeroes all fields. */
+WUI_TK_EXPORT void wui_tk_anim_table_destroy(wui_tk_anim_table *table);
+
+/* Clears tracked states without releasing backing table capacity. */
+WUI_TK_EXPORT void wui_tk_anim_table_clear(wui_tk_anim_table *table);
+
+/* Begins frame frame_index at now_ms under preset. */
+WUI_TK_EXPORT void wui_tk_anim_table_begin_frame(
+    wui_tk_anim_table *table,
+    uint64_t frame_index,
+    uint32_t now_ms,
+    wui_tk_motion_preset preset);
+
+/* Removes entries untouched for more than max_age_frames when tracked count exceeds 4096. */
+WUI_TK_EXPORT void wui_tk_anim_table_prune_stale(
+    wui_tk_anim_table *table,
+    uint64_t max_age_frames);
+
+/* Updates fill/border transitions for id and stamps inst transition fields cleanly. */
+WUI_TK_EXPORT void wui_tk_anim_table_apply_box_colors(
+    wui_tk_anim_table *table,
+    wui_tk_id id,
+    wui_tk_color fill_target,
+    wui_tk_color border_target,
+    uint16_t snappy_ms,
+    uint16_t expressive_ms,
+    wui_tk_easing easing,
+    uint8_t texture_slot,
+    struct wui_tk_instance *inst);
+
+/* Updates sliding pill/indicator X/Y glide for id and stamps inst DeltaX/DeltaY fields. */
+WUI_TK_EXPORT void wui_tk_anim_table_apply_spatial_glide(
+    wui_tk_anim_table *table,
+    wui_tk_id id,
+    float target_x,
+    float target_y,
+    uint16_t snappy_ms,
+    uint16_t expressive_ms,
+    bool allow_bounce,
+    uint8_t texture_slot,
+    struct wui_tk_instance *inst);
+
+/* Updates chevron/knob rotation in degrees for id and stamps AngleFromDeg2/AngleToDeg2. */
+WUI_TK_EXPORT void wui_tk_anim_table_apply_rotation(
+    wui_tk_anim_table *table,
+    wui_tk_id id,
+    float target_angle_deg,
+    uint16_t snappy_ms,
+    uint16_t expressive_ms,
+    struct wui_tk_instance *inst);
+
+/* Advances and returns the animated text color for widget id at current table time. */
+WUI_TK_EXPORT wui_tk_color wui_tk_anim_table_animate_text_color(
+    wui_tk_anim_table *table,
+    wui_tk_id id,
+    wui_tk_color target,
+    uint16_t snappy_ms,
+    uint16_t expressive_ms);
+
+/* Returns true while any tracked transition finishes strictly after now_ms. */
+WUI_TK_EXPORT bool wui_tk_anim_table_has_active_transitions(
+    const wui_tk_anim_table *table,
+    uint32_t now_ms);
+
+/* Returns the latest transition completion timestamp in milliseconds. */
+WUI_TK_EXPORT uint32_t wui_tk_anim_table_latest_end_ms(const wui_tk_anim_table *table);
+
+/* Advances audio meter ballistics by dt_seconds with peak current_peak_linear. */
+WUI_TK_EXPORT void wui_tk_meter_ballistics_update(
+    wui_tk_meter_ballistics *meter,
+    float current_peak_linear,
+    float dt_seconds);
+
+/* Clears the latched clip indicator on meter. */
+WUI_TK_EXPORT void wui_tk_meter_ballistics_reset_clip(wui_tk_meter_ballistics *meter);
+
+/* Returns true while meter display or peak-hold indicator is still settling toward current_peak_linear. */
+WUI_TK_EXPORT bool wui_tk_meter_ballistics_is_animating(
+    const wui_tk_meter_ballistics *meter,
+    float current_peak_linear);
 
 #ifdef __cplusplus
 }

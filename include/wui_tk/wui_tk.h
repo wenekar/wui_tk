@@ -11,6 +11,8 @@
 #include "wui_tk/arena.h"
 #include "wui_tk/handle.h"
 #include "wui_tk/damage.h"
+#include "wui_tk/png.h"
+#include "wui_tk/unicode.h"
 #include "wui_tk/palette.h"
 #include "wui_tk/anim.h"
 #include "wui_tk/scene.h"
@@ -35,6 +37,7 @@
 #include "wui_tk/css.h"
 #include "wui_tk/look.h"
 #include "wui_tk/view.h"
+#include "wui_tk/chrome.h"
 #include "wui_tk/audit.h"
 #include "wui_tk/script.h"
 

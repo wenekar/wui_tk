@@ -242,6 +242,7 @@ struct wui_tk_gpu_context {
     wui_tk_slot_pool image_pool;
     wui_tk_vk_image_slot *image_slots;
     uint32_t image_slots_cap;
+    wui_tk_image_handle bound_slots[WUI_TK_VK_TEXTURE_ARRAY_COUNT];
 
     wui_tk_vk_retired_image *retiring;
     uint32_t retiring_count;

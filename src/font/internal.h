@@ -181,6 +181,7 @@ typedef struct wui_tk_font_backend {
                              uint32_t *out_face_index);
     void (*free_system_font_bytes)(uint8_t *bytes);
     uint32_t (*detect_aa_mode)(wui_tk_font_system *sys);
+    bool (*warmup_system_fonts)(wui_tk_font_system *sys);
 } wui_tk_font_backend;
 
 /* Concrete font system structure backing opaque wui_tk_font_system handle. */
@@ -194,6 +195,20 @@ struct wui_tk_font_system {
     uint32_t hint_style;
     uint32_t aa_mode;
     uint64_t epoch;
+    _Atomic uint64_t fallback_epoch;
+    bool has_missing_glyphs;
+
+    wui_tk_font_scan_wake_fn scan_wake_fn;
+    void *scan_wake_user;
+    _Atomic bool scan_started;
+    _Atomic bool scan_ready;
+    _Atomic bool scan_cancel;
+#ifdef _WIN32
+    HANDLE scan_thread;
+#else
+    pthread_t scan_thread;
+    bool scan_thread_created;
+#endif
 
     wui_tk_font_source *sources;
     uint32_t source_count;

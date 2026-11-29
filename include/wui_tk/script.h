@@ -1,4 +1,4 @@
-/* Input replay script parser and deterministic frame-stepped executor. */
+/* Input replay script parser, deterministic runner, and named target registry. */
 
 #ifndef WUI_TK_SCRIPT_H
 #define WUI_TK_SCRIPT_H
@@ -13,7 +13,7 @@
 extern "C" {
 #endif
 
-/* Command discriminant matching AutoEdit's InputScript grammar. */
+/* Command discriminant matching AutoEdit's 29 InputScript commands. */
 typedef enum wui_tk_script_cmd_kind {
     WUI_TK_SCRIPT_WAIT = 0,
     WUI_TK_SCRIPT_WAIT_IDLE = 1,
@@ -37,14 +37,30 @@ typedef enum wui_tk_script_cmd_kind {
     WUI_TK_SCRIPT_DRAG_TARGET = 19,
     WUI_TK_SCRIPT_WHEEL_TARGET = 20,
     WUI_TK_SCRIPT_HOVER_TARGET = 21,
-    WUI_TK_SCRIPT_WAIT_TARGET = 22
+    WUI_TK_SCRIPT_WAIT_TARGET = 22,
+    WUI_TK_SCRIPT_FILE_DIALOG = 23,
+    WUI_TK_SCRIPT_MARK_LOG = 24,
+    WUI_TK_SCRIPT_EXPECT_LOG = 25,
+    WUI_TK_SCRIPT_EXPECT_NO_LOG = 26,
+    WUI_TK_SCRIPT_EXPECT_PLAYING = 27,
+    WUI_TK_SCRIPT_FAILURE_SCREENSHOT = 28
 } wui_tk_script_cmd_kind;
+
+/* Resolved UI widget geometry recorded for target-based script actions. */
+typedef struct wui_tk_script_target {
+    wui_tk_rect2f rect;
+    uint32_t viewport;
+    wui_tk_id id;
+    uint8_t enabled;
+    uint8_t reserved[3];
+} wui_tk_script_target;
 
 /* One parsed input script command. Strings point into the owning wui_tk_script arena. */
 typedef struct wui_tk_script_cmd {
     uint32_t kind;
     int32_t line;
     double seconds;
+    double limit;
     float x;
     float y;
     float x2;
@@ -69,15 +85,21 @@ typedef struct wui_tk_script {
     wui_tk_arena arena;
 } wui_tk_script;
 
-/* Host callbacks invoked by wui_tk_script_runner_step() for target lookup and actions.
- * Zero-initialized {0} uses coordinate-only execution without external side effects. */
+/* Host callbacks invoked by wui_tk_script_runner_step() for targets, logs, dialogs, and captures.
+ * Zero-initialized {0} uses built-in script-target lookup and coordinate-only execution. */
 typedef struct wui_tk_script_host {
     void *userdata;
     bool (*resolve_target)(void *userdata, wui_tk_str name, wui_tk_rect2f *out_rect);
+    bool (*resolve_target_ex)(void *userdata, wui_tk_str name, wui_tk_script_target *out_target);
     void (*on_screenshot)(void *userdata, wui_tk_str path);
+    bool (*is_capture_pending)(void *userdata);
     void (*on_audit_centering)(void *userdata, wui_tk_str optional_path);
     void (*on_audit_buttons)(void *userdata, wui_tk_str optional_path);
     void (*on_drop_files)(void *userdata, const wui_tk_str *paths, size_t count);
+    bool (*on_file_dialog)(void *userdata, const wui_tk_str *paths, size_t count);
+    bool (*take_logs)(void *userdata, wui_tk_arena *arena, wui_tk_str **out_lines, size_t *out_count);
+    bool (*query_playback)(void *userdata, bool *out_playing, uint64_t *out_serial, uint64_t *out_frame_pos);
+    void (*on_failure)(void *userdata, int32_t line, wui_tk_str reason);
     void (*on_quit)(void *userdata);
 } wui_tk_script_host;
 
@@ -99,24 +121,96 @@ typedef struct wui_tk_script_runner {
     double idle_since_sec;
     wui_tk_vec2f mouse_pos;
     uint8_t mouse_down[WUI_TK_MOUSE_COUNT];
+    uint8_t alt_held;
     uint8_t initialized;
     uint8_t failed;
     uint8_t done;
-    uint8_t reserved[2];
+    uint8_t failure_capture_pending;
+    uint8_t is_aimed;
+    uint8_t reserved_pad[2];
     uint32_t clicks;
     uint32_t drags;
+    uint32_t drops;
     uint32_t wheels;
     uint32_t keys;
     uint32_t texts;
     wui_tk_str failure_reason;
     int32_t failure_line;
-    uint32_t pad;
+    int32_t hover_frames;
+    int32_t hover_steps;
+    uint32_t aimed_viewport;
+    wui_tk_script_cmd aimed_cmd;
+    wui_tk_str failure_screenshot;
+    uint64_t playing_serial;
+    double playing_change_sec;
+    uint64_t playing_frames;
+    size_t log_mark;
+    char **captured_logs;
+    size_t captured_log_count;
+    size_t captured_log_cap;
     wui_tk_imm_key_event pending_key;
     char pending_text_buf[64];
     size_t pending_text_len;
 } wui_tk_script_runner;
 
-/* Parses AutoEdit InputScript text (wait <seconds>, click, drag, key, type, etc.) into out_script.
+/* Enables or disables recording of named automation targets during widget submission. */
+WUI_TK_EXPORT void wui_tk_script_targets_enable(bool enabled);
+
+/* Returns true when automation script target recording is enabled. */
+WUI_TK_EXPORT bool wui_tk_script_targets_is_enabled(void);
+
+/* Marks the most recently submitted item in ctx under name when targets are enabled. */
+WUI_TK_EXPORT void wui_tk_script_targets_mark(wui_tk_imm_ctx *ctx, wui_tk_str name);
+
+/* Marks the most recently submitted item under "<name>.<index>". */
+WUI_TK_EXPORT void wui_tk_script_targets_mark_index(wui_tk_imm_ctx *ctx, wui_tk_str name, size_t index);
+
+/* Marks the most recently submitted item under "<name>.<suffix>". */
+WUI_TK_EXPORT void wui_tk_script_targets_mark_suffix(
+    wui_tk_imm_ctx *ctx,
+    wui_tk_str name,
+    wui_tk_str suffix);
+
+/* Marks explicit local_rect relative to the active slice of ctx under name. */
+WUI_TK_EXPORT void wui_tk_script_targets_mark_rect(
+    wui_tk_imm_ctx *ctx,
+    wui_tk_str name,
+    wui_tk_rect2f local_rect,
+    bool enabled,
+    wui_tk_id id);
+
+/* Requests scrolling attention toward target name on subsequent frames (empty clears). */
+WUI_TK_EXPORT void wui_tk_script_targets_request(wui_tk_str name);
+
+/* Begins an explicit frame generation boundary for named script targets. */
+WUI_TK_EXPORT void wui_tk_script_targets_begin_frame(void);
+
+/* Ends an explicit frame generation boundary for named script targets. */
+WUI_TK_EXPORT void wui_tk_script_targets_end_frame(void);
+
+/* Looks up a target recorded in the current frame generation (optionally constrained to ctx). */
+WUI_TK_EXPORT bool wui_tk_script_targets_find(
+    const wui_tk_imm_ctx *ctx,
+    wui_tk_str name,
+    wui_tk_script_target *out_target);
+
+/* Collects sorted target names recorded in the current frame generation into arena. */
+WUI_TK_EXPORT wui_tk_status wui_tk_script_targets_list(
+    const wui_tk_imm_ctx *ctx,
+    wui_tk_arena *arena,
+    wui_tk_str **out_names,
+    size_t *out_count);
+
+/* Clears all recorded named script targets and resets frame tracking state. */
+WUI_TK_EXPORT void wui_tk_script_targets_clear(void);
+
+/* Appends one log line to the internal captured log buffer queried by mark-log/expect-log. */
+WUI_TK_EXPORT void wui_tk_script_capture_log_line(wui_tk_str line);
+
+/* Clears internal captured log lines. */
+WUI_TK_EXPORT void wui_tk_script_clear_captured_logs(void);
+
+/* Parses AutoEdit InputScript text into out_script (all 29 commands, line-numbered diagnostics).
  * When out_error is non-NULL, populates a diagnostic string in out_script->arena on failure. */
 WUI_TK_EXPORT wui_tk_status wui_tk_script_parse(
     wui_tk_str text,
@@ -130,6 +224,9 @@ WUI_TK_EXPORT void wui_tk_script_destroy(wui_tk_script *script);
 WUI_TK_EXPORT void wui_tk_script_runner_init(
     wui_tk_script_runner *runner,
     const wui_tk_script *script);
+
+/* Frees log buffers retained inside runner and resets *runner to zero. */
+WUI_TK_EXPORT void wui_tk_script_runner_destroy(wui_tk_script_runner *runner);
 
 /* Advances runner at monotonic timestamp now_seconds and writes synthetic frame input into out_input.
  * Returns WUI_TK_SCRIPT_RUNNING while active, WUI_TK_SCRIPT_DONE on completion, or FAILED on error. */

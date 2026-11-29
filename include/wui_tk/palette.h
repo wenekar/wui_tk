@@ -109,6 +109,121 @@ WUI_TK_EXPORT wui_tk_metrics wui_tk_metrics_default(float scale);
  * Uses default 1.0 metrics when metrics is NULL. */
 WUI_TK_EXPORT float wui_tk_metrics_frame_height(const wui_tk_metrics *metrics);
 
+/* Contrast-validating fluent builder starting from a base palette (defaults to Dark). */
+typedef struct wui_tk_palette_builder {
+    wui_tk_palette palette;
+    bool derive_accent;
+    bool has_explicit_accent_derived;
+    bool initialized;
+} wui_tk_palette_builder;
+
+/* Initializes builder from base (or WUI_TK_THEME_DARK defaults when base is NULL). */
+WUI_TK_EXPORT void wui_tk_palette_builder_init(
+    wui_tk_palette_builder *builder,
+    const wui_tk_palette *base);
+
+WUI_TK_EXPORT wui_tk_palette_builder *wui_tk_palette_builder_surfaces(
+    wui_tk_palette_builder *builder,
+    wui_tk_color background,
+    wui_tk_color surface,
+    wui_tk_color surface_raised);
+
+WUI_TK_EXPORT wui_tk_palette_builder *wui_tk_palette_builder_surface_hover(
+    wui_tk_palette_builder *builder,
+    wui_tk_color hover);
+
+WUI_TK_EXPORT wui_tk_palette_builder *wui_tk_palette_builder_field(
+    wui_tk_palette_builder *builder,
+    wui_tk_color field);
+
+WUI_TK_EXPORT wui_tk_palette_builder *wui_tk_palette_builder_monitor(
+    wui_tk_palette_builder *builder,
+    wui_tk_color monitor);
+
+WUI_TK_EXPORT wui_tk_palette_builder *wui_tk_palette_builder_borders(
+    wui_tk_palette_builder *builder,
+    wui_tk_color border,
+    wui_tk_color border_strong);
+
+WUI_TK_EXPORT wui_tk_palette_builder *wui_tk_palette_builder_text(
+    wui_tk_palette_builder *builder,
+    wui_tk_color primary,
+    wui_tk_color secondary,
+    wui_tk_color muted);
+
+WUI_TK_EXPORT wui_tk_palette_builder *wui_tk_palette_builder_accent(
+    wui_tk_palette_builder *builder,
+    wui_tk_color accent);
+
+WUI_TK_EXPORT wui_tk_palette_builder *wui_tk_palette_builder_accent_derived(
+    wui_tk_palette_builder *builder,
+    wui_tk_color hover,
+    wui_tk_color soft,
+    wui_tk_color marked_range);
+
+WUI_TK_EXPORT wui_tk_palette_builder *wui_tk_palette_builder_actions(
+    wui_tk_palette_builder *builder,
+    wui_tk_color action,
+    wui_tk_color hover,
+    wui_tk_color active);
+
+WUI_TK_EXPORT wui_tk_palette_builder *wui_tk_palette_builder_semantics(
+    wui_tk_palette_builder *builder,
+    wui_tk_color success,
+    wui_tk_color warning,
+    wui_tk_color danger);
+
+WUI_TK_EXPORT wui_tk_palette_builder *wui_tk_palette_builder_clip_colors(
+    wui_tk_palette_builder *builder,
+    wui_tk_color full,
+    wui_tk_color split,
+    wui_tk_color material,
+    wui_tk_color sequence,
+    wui_tk_color audio);
+
+WUI_TK_EXPORT wui_tk_palette_builder *wui_tk_palette_builder_color_label(
+    wui_tk_palette_builder *builder,
+    size_t index,
+    wui_tk_color color);
+
+/* Derives dependent accent colors when requested and validates the built palette. */
+WUI_TK_EXPORT wui_tk_status wui_tk_palette_builder_build(
+    const wui_tk_palette_builder *builder,
+    wui_tk_palette *out_palette,
+    wui_tk_str *out_error);
+
+/* Returns the currently active process-wide UI palette (defaults to Dark preset). */
+WUI_TK_EXPORT wui_tk_palette wui_tk_theme_get(void);
+
+/* Replaces the active process-wide palette unconditionally and increments the theme epoch. */
+WUI_TK_EXPORT void wui_tk_theme_set(const wui_tk_palette *palette);
+
+/* Validates palette and applies the palette on success, incrementing the theme epoch. */
+WUI_TK_EXPORT wui_tk_status wui_tk_theme_apply_palette(
+    const wui_tk_palette *palette,
+    wui_tk_str *out_error);
+
+/* Switches the active theme to preset and increments the theme epoch. */
+WUI_TK_EXPORT void wui_tk_theme_apply_preset(wui_tk_theme_preset preset);
+
+/* Returns the monotonic theme epoch counter (starts at 1). */
+WUI_TK_EXPORT uint64_t wui_tk_theme_epoch(void);
+
+/* Updates the active UI scale factor (non-positive values clamp to 1.0). */
+WUI_TK_EXPORT void wui_tk_theme_set_scale(float scale);
+
+/* Returns the active UI scale factor. */
+WUI_TK_EXPORT float wui_tk_theme_scale(void);
+
+/* Scales logical pixels by the active UI scale factor. */
+WUI_TK_EXPORT float wui_tk_theme_px(float pixels);
+
+/* Returns the standard control frame height at the active UI scale factor. */
+WUI_TK_EXPORT float wui_tk_theme_frame_height(void);
+
+/* Returns default metrics populated at the active UI scale factor. */
+WUI_TK_EXPORT wui_tk_metrics wui_tk_theme_metrics(void);
+
 #ifdef __cplusplus
 }
 #endif

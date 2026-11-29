@@ -31,3 +31,7 @@ void wui_tk_srgb_build_luts(void) {
     }
     pthread_mutex_unlock(&mu);
 }
+
+uint8_t wui_tk_blend_channel_u8(uint8_t fg, uint8_t bg, uint8_t alpha) {
+    return (uint8_t)wui_tk_blend_channel(fg, bg, alpha);
+}

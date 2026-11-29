@@ -1,11 +1,16 @@
 /* Analytical Gaussian box shadow mask generator adapted from wsap-framework. */
 
+#include "wui_tk/scene.h"
 #include "scene/shadow.h"
 #include "scene/shape_math.h"
 
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if !defined(_WIN32)
+#  include <pthread.h>
+#endif
 
 #define WUI_TK_SHADOW_CACHE_SLOTS 4
 
@@ -25,9 +30,48 @@ struct wui_tk_shadow_slot {
 struct wui_tk_shadow_cache {
     struct wui_tk_shadow_slot slots[WUI_TK_SHADOW_CACHE_SLOTS];
     int next;
+    bool tls_registered;
 };
 
 static WUI_TK_THREAD_LOCAL struct wui_tk_shadow_cache g_shadow_cache;
+
+static void shadow_cache_clear_ptr(struct wui_tk_shadow_cache *cache) {
+    if (!cache) {
+        return;
+    }
+    for (int i = 0; i < WUI_TK_SHADOW_CACHE_SLOTS; i++) {
+        free(cache->slots[i].tile);
+        memset(&cache->slots[i], 0, sizeof(cache->slots[i]));
+    }
+    cache->next = 0;
+    cache->tls_registered = false;
+}
+
+#if !defined(_WIN32)
+static pthread_once_t g_shadow_tls_once = PTHREAD_ONCE_INIT;
+static pthread_key_t g_shadow_tls_key;
+
+static void shadow_tls_destructor(void *ptr) {
+    shadow_cache_clear_ptr((struct wui_tk_shadow_cache *)ptr);
+}
+
+static void shadow_tls_init_key(void) {
+    (void)pthread_key_create(&g_shadow_tls_key, shadow_tls_destructor);
+}
+
+static void shadow_register_tls_cleanup(struct wui_tk_shadow_cache *cache) {
+    if (cache->tls_registered) {
+        return;
+    }
+    (void)pthread_once(&g_shadow_tls_once, shadow_tls_init_key);
+    (void)pthread_setspecific(g_shadow_tls_key, cache);
+    cache->tls_registered = true;
+}
+#else
+static void shadow_register_tls_cleanup(struct wui_tk_shadow_cache *cache) {
+    (void)cache;
+}
+#endif
 
 static uint8_t *shadow_build_tile_shape(int32_t radius, int32_t extent, float sigma) {
     int32_t c = radius + 2 * extent;
@@ -75,6 +119,8 @@ const wui_tk_shadow_mask *wui_tk_shadow_mask_shape(int32_t radius, int32_t blur)
     if (blur <= 0) {
         return NULL;
     }
+    shadow_register_tls_cleanup(&g_shadow_cache);
+
     blur = wui_tk_min_i32(blur, WUI_TK_SHADOW_MAX_BLUR);
     radius = wui_tk_clamp_i32(radius, 0, WUI_TK_SHADOW_MAX_RADIUS);
 
@@ -111,9 +157,55 @@ const wui_tk_shadow_mask *wui_tk_shadow_mask_shape(int32_t radius, int32_t blur)
 }
 
 void wui_tk_shadow_cache_destroy(void) {
-    for (int i = 0; i < WUI_TK_SHADOW_CACHE_SLOTS; i++) {
-        free(g_shadow_cache.slots[i].tile);
-        memset(&g_shadow_cache.slots[i], 0, sizeof(g_shadow_cache.slots[i]));
+#if !defined(_WIN32)
+    if (g_shadow_cache.tls_registered) {
+        (void)pthread_setspecific(g_shadow_tls_key, NULL);
     }
-    g_shadow_cache.next = 0;
+#endif
+    shadow_cache_clear_ptr(&g_shadow_cache);
+}
+
+int32_t wui_tk_shadow_blur_extent(int32_t blur) {
+    return wui_tk_shadow_extent(blur);
+}
+
+uint8_t wui_tk_shadow_box_alpha(wui_tk_rect2i box, int32_t radius, int32_t blur,
+                                wui_tk_vec2i p) {
+    if (box.width <= 0 || box.height <= 0) {
+        return 0u;
+    }
+    const wui_tk_shadow_mask *mask = wui_tk_shadow_mask_shape(radius, blur);
+    if (!mask) {
+        bool inside = p.x >= box.x && p.x < box.x + box.width &&
+                      p.y >= box.y && p.y < box.y + box.height;
+        return inside ? 255u : 0u;
+    }
+    return wui_tk_shadow_coverage(mask, box, p);
+}
+
+void wui_tk_shadow_box_row(wui_tk_rect2i box, int32_t radius, int32_t blur,
+                           int32_t y, int32_t x0, int32_t count, uint8_t *out_alpha) {
+    if (!out_alpha || count <= 0) {
+        return;
+    }
+    if (box.width <= 0 || box.height <= 0) {
+        memset(out_alpha, 0, (size_t)count);
+        return;
+    }
+    const wui_tk_shadow_mask *mask = wui_tk_shadow_mask_shape(radius, blur);
+    if (!mask) {
+        bool y_ok = (y >= box.y && y < box.y + box.height);
+        for (int32_t i = 0; i < count; i++) {
+            int32_t px = x0 + i;
+            out_alpha[i] = (y_ok && px >= box.x && px < box.x + box.width) ? 255u : 0u;
+        }
+        return;
+    }
+    for (int32_t i = 0; i < count; i++) {
+        out_alpha[i] = wui_tk_shadow_coverage(mask, box, wui_tk_vec2i_make(x0 + i, y));
+    }
+}
+
+void wui_tk_shadow_release_thread_cache(void) {
+    wui_tk_shadow_cache_destroy();
 }

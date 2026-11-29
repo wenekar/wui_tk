@@ -197,6 +197,18 @@ typedef struct wui_tk_scene_op {
     float delta_y;
 } wui_tk_scene_op;
 
+/* Per-glyph visual/ink box recorded onto a slice for sub-pixel centering audits. */
+typedef struct wui_tk_slice_glyph_audit {
+    uint32_t instance_index;
+    uint32_t codepoint;
+    uint32_t font_role;
+    float font_size;
+    wui_tk_rect2f ink_rect;
+    wui_tk_rect2f visual_rect;
+    uint8_t is_icon;
+    uint8_t reserved[3];
+} wui_tk_slice_glyph_audit;
+
 /* Retained command and GPU instance slice for a panel, toolbar, or overlay.
  * Zero-initialized {0} is a valid empty slice. */
 typedef struct wui_tk_slice {
@@ -218,6 +230,10 @@ typedef struct wui_tk_slice {
     wui_tk_waveform_draw *waveforms;
     uint32_t waveform_count;
     uint32_t waveform_cap;
+
+    wui_tk_slice_glyph_audit *glyph_audits;
+    uint32_t glyph_audit_count;
+    uint32_t glyph_audit_cap;
 
     wui_tk_clip_rect *clips;
     uint32_t clip_count;
@@ -268,6 +284,10 @@ typedef struct wui_tk_scene {
     wui_tk_waveform_draw *waveforms;
     uint32_t waveform_count;
     uint32_t waveform_cap;
+
+    wui_tk_slice_glyph_audit *glyph_audits;
+    uint32_t glyph_audit_count;
+    uint32_t glyph_audit_cap;
 
     wui_tk_clip_rect *clips;
     uint32_t clip_count;
@@ -592,11 +612,41 @@ WUI_TK_EXPORT wui_tk_status wui_tk_slice_add_external_image(
 /* Appends a raw pre-built 64-byte GPU instance to slice using slice's current clip and xform. */
 WUI_TK_EXPORT wui_tk_status wui_tk_slice_add_instance(wui_tk_slice *slice, wui_tk_instance inst);
 
+/* Appends a per-glyph visual/ink audit record onto slice. */
+WUI_TK_EXPORT wui_tk_status wui_tk_slice_add_glyph_audit(
+    wui_tk_slice *slice,
+    wui_tk_slice_glyph_audit entry);
+
 /* Returns the borrowed text slice for a WUI_TK_OP_TEXT_RUN op inside scene, or empty if invalid. */
 WUI_TK_EXPORT wui_tk_str wui_tk_scene_op_text(const wui_tk_scene *scene, const wui_tk_scene_op *op);
 
 /* Returns the borrowed text slice for a WUI_TK_OP_TEXT_RUN op inside slice, or empty if invalid. */
 WUI_TK_EXPORT wui_tk_str wui_tk_slice_op_text(const wui_tk_slice *slice, const wui_tk_scene_op *op);
+
+/* Computes the padded halo extent (in pixels) for Gaussian shadow blur radius. */
+WUI_TK_EXPORT int32_t wui_tk_shadow_blur_extent(int32_t blur);
+
+/* Evaluates the analytical Gaussian drop-shadow coverage [0, 255] at pixel p for
+ * rounded rectangle box with corner radius and blur radius. */
+WUI_TK_EXPORT uint8_t wui_tk_shadow_box_alpha(
+    wui_tk_rect2i box,
+    int32_t radius,
+    int32_t blur,
+    wui_tk_vec2i p);
+
+/* Evaluates count horizontal pixels starting at (x0, y) of the analytical Gaussian
+ * shadow coverage into out_alpha[0..count). */
+WUI_TK_EXPORT void wui_tk_shadow_box_row(
+    wui_tk_rect2i box,
+    int32_t radius,
+    int32_t blur,
+    int32_t y,
+    int32_t x0,
+    int32_t count,
+    uint8_t *out_alpha);
+
+/* Frees analytical shadow masks cached on the calling thread. */
+WUI_TK_EXPORT void wui_tk_shadow_release_thread_cache(void);
 
 #ifdef __cplusplus
 }

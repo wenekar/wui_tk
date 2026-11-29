@@ -328,3 +328,42 @@ wui_tk_status wui_tk_gpu_target_resize(
     target->needs_rebuild = true;
     return WUI_TK_OK;
 }
+
+void wui_tk_gpu_target_extent(
+    const wui_tk_gpu_target *target, uint32_t *out_width, uint32_t *out_height) {
+    if (out_width) {
+        *out_width = target ? (target->extent.width > 0u ? target->extent.width : target->req_width) : 0u;
+    }
+    if (out_height) {
+        *out_height = target ? (target->extent.height > 0u ? target->extent.height : target->req_height) : 0u;
+    }
+}
+
+bool wui_tk_gpu_surface_supports_mailbox(const wui_tk_gpu_context *ctx, void *vk_surface) {
+    if (!ctx || !vk_surface || !ctx->vk.GetPhysicalDeviceSurfacePresentModesKHR) {
+        return false;
+    }
+    VkSurfaceKHR surf = (VkSurfaceKHR)vk_surface;
+    uint32_t count = 0u;
+    if (ctx->vk.GetPhysicalDeviceSurfacePresentModesKHR(
+            ctx->physical_device, surf, &count, NULL) != VK_SUCCESS ||
+        count == 0u) {
+        return false;
+    }
+    VkPresentModeKHR *modes = (VkPresentModeKHR *)calloc(count, sizeof(*modes));
+    if (!modes) {
+        return false;
+    }
+    bool has_mailbox = false;
+    if (ctx->vk.GetPhysicalDeviceSurfacePresentModesKHR(
+            ctx->physical_device, surf, &count, modes) == VK_SUCCESS) {
+        for (uint32_t i = 0u; i < count; i++) {
+            if (modes[i] == VK_PRESENT_MODE_MAILBOX_KHR) {
+                has_mailbox = true;
+                break;
+            }
+        }
+    }
+    free(modes);
+    return has_mailbox;
+}

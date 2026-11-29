@@ -1567,6 +1567,50 @@ wui_tk_image_handle wui_tk_gpu_register_external_vk(
     return wui_tk_image_handle_from_slot(sh);
 }
 
+wui_tk_status wui_tk_gpu_bind_external_vk_slot(
+    wui_tk_gpu_context *ctx, uint8_t slot, const wui_tk_external_vk_image_desc *desc) {
+    if (!ctx || slot == 0u || slot >= WUI_TK_VK_TEXTURE_ARRAY_COUNT ||
+        !desc || !desc->vk_image_view) {
+        return WUI_TK_ERR_INVALID_ARG;
+    }
+    wui_tk_image_handle prev = ctx->bound_slots[slot];
+    if (!wui_tk_image_handle_is_nil(prev)) {
+        wui_tk_gpu_retire_image(ctx, prev);
+        ctx->bound_slots[slot] = wui_tk_image_handle_nil();
+    }
+    wui_tk_image_handle next = wui_tk_gpu_register_external_vk(ctx, desc);
+    if (wui_tk_image_handle_is_nil(next)) {
+        return WUI_TK_ERR_OUT_OF_MEMORY;
+    }
+    ctx->bound_slots[slot] = next;
+    return WUI_TK_OK;
+}
+
+void wui_tk_gpu_unbind_external_slot(wui_tk_gpu_context *ctx, uint8_t slot) {
+    if (!ctx || slot == 0u || slot >= WUI_TK_VK_TEXTURE_ARRAY_COUNT) {
+        return;
+    }
+    if (!wui_tk_image_handle_is_nil(ctx->bound_slots[slot])) {
+        wui_tk_gpu_retire_image(ctx, ctx->bound_slots[slot]);
+        ctx->bound_slots[slot] = wui_tk_image_handle_nil();
+    }
+}
+
+void wui_tk_gpu_clear_external_slots(wui_tk_gpu_context *ctx) {
+    if (!ctx) {
+        return;
+    }
+    if (ctx->submitted_serial > 0u) {
+        (void)wui_tk_gpu_wait_serial(ctx, ctx->submitted_serial, UINT64_MAX);
+    }
+    for (uint32_t i = 1u; i < WUI_TK_VK_TEXTURE_ARRAY_COUNT; i++) {
+        if (!wui_tk_image_handle_is_nil(ctx->bound_slots[i])) {
+            wui_tk_gpu_retire_image(ctx, ctx->bound_slots[i]);
+            ctx->bound_slots[i] = wui_tk_image_handle_nil();
+        }
+    }
+}
+
 void wui_tk_gpu_retire_image(wui_tk_gpu_context *ctx, wui_tk_image_handle handle) {
     if (!ctx || wui_tk_image_handle_is_nil(handle)) {
         return;

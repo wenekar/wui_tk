@@ -27,6 +27,34 @@ typedef struct wui_tk_centering_tolerance {
     float horizontal;
 } wui_tk_centering_tolerance;
 
+/* Single measured glyph with separate ink and visual (cap-box) rectangles. */
+typedef struct wui_tk_audit_glyph {
+    uint32_t codepoint;
+    uint8_t is_icon;
+    uint8_t reserved[3];
+    wui_tk_rect2f ink;
+    wui_tk_rect2f visual;
+} wui_tk_audit_glyph;
+
+/* Contiguous text or icon run drawn within one draw list at draw_order. */
+typedef struct wui_tk_audit_text_run {
+    const wui_tk_audit_glyph *glyphs;
+    size_t glyph_count;
+    int32_t draw_list;
+    int32_t draw_order;
+    uint32_t font_role;
+    float font_size;
+    wui_tk_str fallback_label;
+} wui_tk_audit_text_run;
+
+/* Filled control surface shape considered as a candidate parent frame. */
+typedef struct wui_tk_audit_shape {
+    wui_tk_rect2f rect;
+    int32_t draw_list;
+    int32_t draw_order;
+    wui_tk_color color;
+} wui_tk_audit_shape;
+
 /* Subpixel ink and visual bounds of one single-line label or icon-label pair inside parent. */
 typedef struct wui_tk_centering_measurement {
     wui_tk_rect2f parent;
@@ -42,7 +70,7 @@ typedef struct wui_tk_centering_measurement {
     uint8_t reserved[3];
 } wui_tk_centering_measurement;
 
-/* Audited label-on-frame item produced by wui_tk_audit_centering(). */
+/* Audited label-on-frame item produced by centering audits. */
 typedef struct wui_tk_centering_item {
     wui_tk_str label;
     wui_tk_str widget;
@@ -67,7 +95,7 @@ typedef struct wui_tk_centering_audit {
     wui_tk_arena owned_arena;
 } wui_tk_centering_audit;
 
-/* Audited framed button item produced by wui_tk_audit_buttons(). */
+/* Audited framed button item produced by button-size audits. */
 typedef struct wui_tk_button_size_item {
     wui_tk_str label;
     wui_tk_rect2f rect;
@@ -119,6 +147,70 @@ typedef struct wui_tk_scene_lint_report {
 /* Returns centering tolerance { 0.5f * scale, 1.0f * scale } (non-positive scale defaults to 1.0). */
 WUI_TK_EXPORT wui_tk_centering_tolerance wui_tk_centering_tolerance_for_scale(float scale);
 
+/* Prepares glyph cap-box metrics on fonts at scale before capturing a centering audit frame. */
+WUI_TK_EXPORT void wui_tk_audit_prepare(wui_tk_font_system *fonts, float scale);
+
+/* Returns true when visual has positive interior margin on both sides and balanced L/R spacing. */
+WUI_TK_EXPORT bool wui_tk_audit_looks_centered_x(wui_tk_rect2f parent, wui_tk_rect2f visual);
+
+/* Measures ink and visual centering offsets of runs relative to parent. */
+WUI_TK_EXPORT wui_tk_centering_measurement wui_tk_audit_measure_centering(
+    wui_tk_rect2f parent,
+    const wui_tk_audit_text_run *runs,
+    size_t run_count,
+    bool check_x);
+
+/* Formats runs in left-to-right visual order into arena (icons formatted as <U+XXXX>). */
+WUI_TK_EXPORT wui_tk_str wui_tk_audit_describe_runs(
+    const wui_tk_audit_text_run *runs,
+    size_t run_count,
+    wui_tk_arena *arena);
+
+/* Pairs text runs with their smallest enclosing control shapes (excluding multiline parents,
+ * wide control strips, and frames containing inline visual ornaments on horizontal check). */
+WUI_TK_EXPORT wui_tk_status wui_tk_audit_pair_runs(
+    const wui_tk_audit_text_run *runs,
+    size_t run_count,
+    const wui_tk_audit_shape *shapes,
+    size_t shape_count,
+    float scale,
+    wui_tk_arena *arena,
+    wui_tk_centering_audit *out_audit);
+
+/* Extracts filled rectangular shapes from slice (instances first, falling back to scene ops). */
+WUI_TK_EXPORT wui_tk_status wui_tk_audit_collect_slice_shapes(
+    const wui_tk_slice *slice,
+    int32_t slice_index,
+    wui_tk_arena *arena,
+    wui_tk_audit_shape **out_shapes,
+    size_t *out_count);
+
+/* Extracts merged text/icon runs from slice within instance/op range [first_idx, end_idx).
+ * Uses slice->glyph_audits when populated, otherwise shapes WUI_TK_OP_TEXT_RUN via fonts. */
+WUI_TK_EXPORT wui_tk_status wui_tk_audit_collect_slice_runs(
+    const wui_tk_slice *slice,
+    int32_t slice_index,
+    size_t first_idx,
+    size_t end_idx,
+    wui_tk_font_system *fonts,
+    wui_tk_arena *arena,
+    wui_tk_audit_text_run **out_runs,
+    size_t *out_count);
+
+/* Returns off-center items exceeding tolerance sorted descending by worst axis error. */
+WUI_TK_EXPORT wui_tk_status wui_tk_audit_select_off_center(
+    const wui_tk_centering_item *items,
+    size_t item_count,
+    wui_tk_centering_tolerance tolerance,
+    wui_tk_arena *arena,
+    wui_tk_centering_item **out_items,
+    size_t *out_count);
+
+/* Formats one centering audit item as a human-readable diagnostic line inside arena. */
+WUI_TK_EXPORT wui_tk_str wui_tk_audit_format_centering_item(
+    const wui_tk_centering_item *item,
+    wui_tk_arena *arena);
+
 /* Audits every text run paired with a filled control frame in scene using fonts at scale.
  * Allocates output slices in arena when non-NULL, or in out_audit->owned_arena when arena is NULL. */
 WUI_TK_EXPORT wui_tk_status wui_tk_audit_centering(
@@ -128,8 +220,59 @@ WUI_TK_EXPORT wui_tk_status wui_tk_audit_centering(
     wui_tk_arena *arena,
     wui_tk_centering_audit *out_audit);
 
+/* Audits every slice[0..slice_count) at scale with fonts. */
+WUI_TK_EXPORT wui_tk_status wui_tk_audit_centering_slices(
+    const wui_tk_slice *const *slices,
+    size_t slice_count,
+    wui_tk_font_system *fonts,
+    float scale,
+    wui_tk_arena *arena,
+    wui_tk_centering_audit *out_audit);
+
+/* Audits all panel slices recorded during the current/last frame of imm at scale. */
+WUI_TK_EXPORT wui_tk_status wui_tk_audit_centering_imm(
+    const wui_tk_imm_ctx *imm,
+    float scale,
+    wui_tk_arena *arena,
+    wui_tk_centering_audit *out_audit);
+
 /* Releases any internal arena owned by audit and resets *audit to zero. */
 WUI_TK_EXPORT void wui_tk_centering_audit_destroy(wui_tk_centering_audit *audit);
+
+/* Starts process-wide recording of framed button sizes emitted by widgets. */
+WUI_TK_EXPORT void wui_tk_button_audit_start(void);
+
+/* Returns true when button-size recording is active. */
+WUI_TK_EXPORT bool wui_tk_button_audit_is_active(void);
+
+/* Records one framed button when button-size recording is active. */
+WUI_TK_EXPORT void wui_tk_button_audit_record(
+    wui_tk_str label,
+    wui_tk_rect2f rect,
+    bool auto_width,
+    bool auto_height,
+    bool primary,
+    float standard_height);
+
+/* Stops button-size recording and copies captured items into arena. */
+WUI_TK_EXPORT wui_tk_status wui_tk_button_audit_finish(
+    wui_tk_arena *arena,
+    wui_tk_button_size_item **out_items,
+    size_t *out_count);
+
+/* Evaluates explicit button items against each item's standard_height within tolerance. */
+WUI_TK_EXPORT wui_tk_status wui_tk_audit_button_items(
+    const wui_tk_button_size_item *buttons,
+    size_t button_count,
+    float scale,
+    float tolerance,
+    wui_tk_arena *arena,
+    wui_tk_button_size_audit *out_audit);
+
+/* Formats one button-size item as a human-readable diagnostic line inside arena. */
+WUI_TK_EXPORT wui_tk_str wui_tk_audit_format_button_size_item(
+    const wui_tk_button_size_item *item,
+    wui_tk_arena *arena);
 
 /* Audits every framed button recorded in imm against its recorded standard_height at scale.
  * Allocates output slices in arena when non-NULL, or in out_audit->owned_arena when arena is NULL. */
@@ -158,10 +301,23 @@ WUI_TK_EXPORT wui_tk_str wui_tk_audit_centering_to_json(
     const wui_tk_centering_audit *audit,
     wui_tk_arena *arena);
 
+/* Writes centering audit JSON report atomically to UTF-8 file path. */
+WUI_TK_EXPORT wui_tk_status wui_tk_audit_write_centering_report(
+    wui_tk_str path,
+    const wui_tk_centering_audit *audit,
+    wui_tk_centering_tolerance tolerance,
+    float scale);
+
 /* Formats a button-size audit summary and mismatched items as structured JSON inside arena. */
 WUI_TK_EXPORT wui_tk_str wui_tk_audit_buttons_to_json(
     const wui_tk_button_size_audit *audit,
     wui_tk_arena *arena);
+
+/* Writes button-size audit JSON report atomically to UTF-8 file path. */
+WUI_TK_EXPORT wui_tk_status wui_tk_audit_write_button_report(
+    wui_tk_str path,
+    const wui_tk_button_size_audit *audit,
+    float scale);
 
 /* Formats a scene-lint report as structured JSON inside arena. */
 WUI_TK_EXPORT wui_tk_str wui_tk_audit_scene_lint_to_json(

@@ -224,10 +224,12 @@ static void test_scene_and_slice_commit_translated(void) {
     assert(scene.waveform_count == 2u);
     assert(scene.instances[scene.instance_count - 3u].uv_min_x == 1u);
 
-    /* Verify shadow mask cache */
+    /* Verify shadow mask cache and scalar shadow box alpha evaluator. */
     const wui_tk_shadow_mask *sm = wui_tk_shadow_mask_shape(6, 12);
     assert(sm != NULL && sm->extent == wui_tk_shadow_extent(12));
     assert(wui_tk_shadow_coverage(sm, wui_tk_rect2i_make(0, 0, 100, 60), wui_tk_vec2i_make(50, 30)) > 200u);
+    assert(wui_tk_shadow_box_alpha(wui_tk_rect2i_make(10, 10, 80, 40), 6, 12, wui_tk_vec2i_make(50, 30)) > 200u);
+    assert(wui_tk_shadow_box_alpha(wui_tk_rect2i_make(10, 10, 80, 40), 6, 12, wui_tk_vec2i_make(200, 200)) < 5u);
     wui_tk_shadow_cache_destroy();
 
     /* Stack underflow marks scene invalid */
@@ -238,10 +240,132 @@ static void test_scene_and_slice_commit_translated(void) {
     wui_tk_slice_destroy(&slice);
 }
 
+static void test_palette_builder_and_theme_state(void) {
+    /* Default builder must match Dark preset field by field. */
+    wui_tk_palette_builder b = {0};
+    wui_tk_palette_builder_init(&b, NULL);
+    wui_tk_palette built = {0};
+    wui_tk_str err = {0};
+    assert(wui_tk_palette_builder_build(&b, &built, &err) == WUI_TK_OK);
+    wui_tk_palette expected_dark = wui_tk_palette_preset(WUI_TK_THEME_DARK);
+    assert(memcmp(&built, &expected_dark, sizeof(wui_tk_palette)) == 0);
+
+    /* Accent derives hover, soft, and marked_range unless overridden explicitly. */
+    wui_tk_color custom_accent = wui_tk_rgba(96, 188, 132, 255);
+    wui_tk_palette_builder_init(&b, NULL);
+    wui_tk_palette_builder_accent(&b, custom_accent);
+    wui_tk_palette derived = {0};
+    assert(wui_tk_palette_builder_build(&b, &derived, &err) == WUI_TK_OK);
+    assert(wui_tk_color_eq(derived.accent, custom_accent));
+    assert(!wui_tk_color_eq(derived.accent_hover, expected_dark.accent_hover));
+    assert(derived.accent_soft.a < 255u);
+    assert(derived.marked_range.a < 255u);
+
+    wui_tk_color explicit_hover = wui_tk_rgba(148, 224, 176, 255);
+    wui_tk_color explicit_soft = wui_tk_rgba(96, 188, 132, 42);
+    wui_tk_color explicit_marked = wui_tk_rgba(96, 188, 132, 76);
+    wui_tk_palette_builder_accent_derived(&b, explicit_hover, explicit_soft, explicit_marked);
+    wui_tk_palette overridden = {0};
+    assert(wui_tk_palette_builder_build(&b, &overridden, NULL) == WUI_TK_OK);
+    assert(wui_tk_color_eq(overridden.accent_hover, explicit_hover));
+    assert(wui_tk_color_eq(overridden.accent_soft, explicit_soft));
+    assert(wui_tk_color_eq(overridden.marked_range, explicit_marked));
+
+    /* Reject inverted surfaces, bright field, weak borders, and pastel clip/label colors. */
+    wui_tk_palette_builder_init(&b, NULL);
+    wui_tk_palette_builder_surfaces(&b, wui_tk_rgb(35, 35, 37), wui_tk_rgb(24, 24, 26), wui_tk_rgb(39, 39, 41));
+    assert(wui_tk_palette_builder_build(&b, &built, &err) == WUI_TK_ERR_VALIDATION);
+
+    wui_tk_palette_builder_init(&b, NULL);
+    wui_tk_palette_builder_field(&b, expected_dark.surface);
+    assert(wui_tk_palette_builder_build(&b, &built, &err) == WUI_TK_ERR_VALIDATION);
+
+    wui_tk_palette_builder_init(&b, NULL);
+    wui_tk_palette_builder_clip_colors(&b, wui_tk_rgb(220, 228, 235),
+        expected_dark.clip_split, expected_dark.clip_material, expected_dark.clip_sequence, expected_dark.clip_audio);
+    assert(wui_tk_palette_builder_build(&b, &built, &err) == WUI_TK_ERR_VALIDATION);
+
+    wui_tk_palette_builder_init(&b, NULL);
+    wui_tk_palette_builder_color_label(&b, 4u, wui_tk_rgb(220, 228, 235));
+    assert(wui_tk_palette_builder_build(&b, &built, &err) == WUI_TK_ERR_VALIDATION);
+
+    /* Active process-wide theme state and monotonic epochs. */
+    uint64_t e0 = wui_tk_theme_epoch();
+    wui_tk_theme_apply_preset(WUI_TK_THEME_MIDNIGHT);
+    uint64_t e1 = wui_tk_theme_epoch();
+    assert(e1 > e0);
+    assert(wui_tk_theme_apply_palette(&overridden, &err) == WUI_TK_OK);
+    uint64_t e2 = wui_tk_theme_epoch();
+    assert(e2 > e1);
+    wui_tk_palette cur = wui_tk_theme_get();
+    assert(wui_tk_color_eq(cur.accent, custom_accent));
+
+    wui_tk_theme_set_scale(1.5f);
+    assert(fabsf(wui_tk_theme_scale() - 1.5f) < 1e-5f);
+    assert(fabsf(wui_tk_theme_px(10.0f) - 15.0f) < 1e-5f);
+    /* round(13 * 1.5) + 2 * round(5 * 1.5) = 20 + 16 = 36. */
+    assert(fabsf(wui_tk_theme_frame_height() - 36.0f) < 0.5f);
+    assert(fabsf(wui_tk_theme_metrics().scale - 1.5f) < 1e-5f);
+
+    /* Restore default global theme state for subsequent tests. */
+    wui_tk_theme_apply_preset(WUI_TK_THEME_DARK);
+    wui_tk_theme_set_scale(1.0f);
+}
+
+static void test_anim_table_and_meter_ballistics(void) {
+    wui_tk_anim_table table = {0};
+    wui_tk_anim_table_init(&table);
+
+    wui_tk_anim_table_begin_frame(&table, 1u, 100u, WUI_TK_MOTION_SNAPPY);
+    wui_tk_id box_id = 42u;
+    wui_tk_instance inst = {0};
+    wui_tk_anim_table_apply_box_colors(
+        &table, box_id, wui_tk_rgb(20, 40, 60), wui_tk_rgb(100, 120, 140),
+        120u, 200u, WUI_TK_EASING_EASE_OUT_CUBIC, 0u, &inst);
+
+    /* First frame snaps immediately; second frame with a new target starts active transition. */
+    wui_tk_anim_table_begin_frame(&table, 2u, 116u, WUI_TK_MOTION_SNAPPY);
+    wui_tk_anim_table_apply_box_colors(
+        &table, box_id, wui_tk_rgb(200, 220, 240), wui_tk_rgb(255, 255, 255),
+        120u, 200u, WUI_TK_EASING_EASE_OUT_CUBIC, 0u, &inst);
+    assert(wui_tk_anim_table_has_active_transitions(&table, 150u));
+    assert(wui_tk_anim_table_latest_end_ms(&table) >= 236u);
+
+    wui_tk_anim_table_apply_spatial_glide(
+        &table, box_id, 50.0f, 80.0f, 120u, 200u, false, 0u, &inst);
+    wui_tk_anim_table_apply_rotation(
+        &table, box_id, 90.0f, 120u, 200u, &inst);
+    wui_tk_color txt_col = wui_tk_anim_table_animate_text_color(
+        &table, box_id, wui_tk_rgb(240, 240, 240), 120u, 200u);
+    assert(txt_col.a == 255u);
+
+    /* Advance past transition completion and prune stale slots cleanly. */
+    wui_tk_anim_table_begin_frame(&table, 20u, 600u, WUI_TK_MOTION_SNAPPY);
+    assert(!wui_tk_anim_table_has_active_transitions(&table, 600u));
+    wui_tk_anim_table_prune_stale(&table, 4u);
+    wui_tk_anim_table_clear(&table);
+    wui_tk_anim_table_destroy(&table);
+
+    /* Audio meter ballistics: spike, clip latch, hold decay, and clip reset. */
+    wui_tk_meter_ballistics meter = {0};
+    wui_tk_meter_ballistics_update(&meter, 1.25f, 1.0f / 60.0f);
+    assert(meter.clipped != 0u);
+    assert(meter.peak_hold_linear > 0.5f);
+    assert(wui_tk_meter_ballistics_is_animating(&meter, 0.0f));
+    for (int i = 0; i < 20; i++) {
+        wui_tk_meter_ballistics_update(&meter, 0.0f, 0.1f);
+    }
+    assert(meter.peak_hold_linear < 0.5f);
+    wui_tk_meter_ballistics_reset_clip(&meter);
+    assert(meter.clipped == 0u);
+}
+
 int main(void) {
     test_xform_zero_init();
     test_palette_presets_and_validation();
+    test_palette_builder_and_theme_state();
     test_animations_and_springs();
+    test_anim_table_and_meter_ballistics();
     test_scene_and_slice_commit_translated();
     printf("test_scene: all assertions passed\n");
     return 0;

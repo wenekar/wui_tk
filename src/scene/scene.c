@@ -1030,6 +1030,7 @@ wui_tk_status wui_tk_slice_reset(wui_tk_slice *slice, wui_tk_rect2f bounds) {
     }
     slice->bounds = bounds;
     slice->dirty = 1u;
+    slice->glyph_audit_count = 0u;
     return stream_reset(stream_from_slice(slice));
 }
 
@@ -1038,6 +1039,7 @@ void wui_tk_slice_destroy(wui_tk_slice *slice) {
         return;
     }
     stream_destroy(stream_from_slice(slice));
+    free(slice->glyph_audits);
     memset(slice, 0, sizeof(*slice));
 }
 
@@ -1608,6 +1610,19 @@ wui_tk_status wui_tk_slice_add_instance(wui_tk_slice *slice, wui_tk_instance ins
         return WUI_TK_ERR_INVALID_ARG;
     }
     return stream_add_instance(stream_from_slice(slice), inst);
+}
+
+wui_tk_status wui_tk_slice_add_glyph_audit(
+    wui_tk_slice *slice,
+    wui_tk_slice_glyph_audit entry) {
+    if (!slice) {
+        return WUI_TK_ERR_INVALID_ARG;
+    }
+    if (!WUI_TK_GROW(slice->glyph_audits, slice->glyph_audit_cap, slice->glyph_audit_count + 1u)) {
+        return WUI_TK_ERR_OUT_OF_MEMORY;
+    }
+    slice->glyph_audits[slice->glyph_audit_count++] = entry;
+    return WUI_TK_OK;
 }
 
 static wui_tk_str lookup_op_text(const char *text_buf, uint32_t text_len, const wui_tk_scene_op *op) {

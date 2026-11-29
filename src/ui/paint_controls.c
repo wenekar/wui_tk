@@ -199,11 +199,13 @@ wui_tk_status wui_tk_paint_aligned_text(
     bool has_icon = false;
     bool has_text = false;
 
+    wui_tk_shaped_glyph stack_glyphs[128];
+    wui_tk_shaped_glyph *glyphs = NULL;
+    uint32_t total = 0u;
+
     if (fonts) {
-        wui_tk_shaped_glyph stack_glyphs[128];
-        wui_tk_shaped_glyph *glyphs = stack_glyphs;
+        glyphs = stack_glyphs;
         uint32_t cap = (uint32_t)(sizeof(stack_glyphs) / sizeof(stack_glyphs[0]));
-        uint32_t total = 0u;
         wui_tk_text_bounds tb;
         memset(&tb, 0, sizeof(tb));
         wui_tk_status st = wui_tk_font_shape_run(
@@ -239,9 +241,12 @@ wui_tk_status wui_tk_paint_aligned_text(
                     has_text = true;
                 }
             }
-        }
-        if (glyphs != stack_glyphs) {
-            free(glyphs);
+        } else {
+            if (glyphs && glyphs != stack_glyphs) {
+                free(glyphs);
+            }
+            glyphs = NULL;
+            total = 0u;
         }
     } else {
         /* 5x7 fallback: glyphs span [0, sz] vertically and [0, adv - 1px] horizontally. */
@@ -271,7 +276,46 @@ wui_tk_status wui_tk_paint_aligned_text(
     }
 
     wui_tk_rect2f text_bounds = wui_tk_rect2f_make(origin_x, line_top, measured.x, measured.y);
-    return wui_tk_slice_add_text_run(slice, text_bounds, text, role, sz, 0.0f, color);
+    wui_tk_status out_st = wui_tk_slice_add_text_run(slice, text_bounds, text, role, sz, 0.0f, color);
+    if (glyphs && total > 0u) {
+        for (uint32_t i = 0u; i < total; i++) {
+            wui_tk_shaped_glyph sg = glyphs[i];
+            sg.quad.x += origin_x;
+            sg.quad.y += line_top;
+            if ((sg.flags & WUI_TK_GLYPH_VISIBLE) != 0u &&
+                sg.quad.width > 0.0f && sg.quad.height > 0.0f) {
+                uint32_t inst_idx = slice->instance_count;
+                if (wui_tk_slice_add_shaped_glyphs(slice, &sg, 1u, color) == WUI_TK_OK &&
+                    !wui_tk_rect2f_is_empty(sg.local_ink)) {
+                    bool is_ic = (sg.codepoint >= WUI_TK_ICON_FIRST_CP && sg.codepoint <= WUI_TK_ICON_LAST_CP);
+                    wui_tk_rect2f ink = wui_tk_rect2f_make(
+                        sg.quad.x + sg.local_ink.x,
+                        sg.quad.y + sg.local_ink.y,
+                        sg.local_ink.width,
+                        sg.local_ink.height);
+                    wui_tk_rect2f vis = ink;
+                    float ltop = sg.quad.y - sg.offset_y;
+                    if (!is_ic && sg.cap_bottom_offset > sg.cap_top_offset) {
+                        vis.y = ltop + sg.cap_top_offset;
+                        vis.height = sg.cap_bottom_offset - sg.cap_top_offset;
+                    }
+                    wui_tk_slice_glyph_audit aud = {0};
+                    aud.instance_index = inst_idx;
+                    aud.codepoint = sg.codepoint;
+                    aud.font_role = (uint32_t)role;
+                    aud.font_size = sz;
+                    aud.ink_rect = ink;
+                    aud.visual_rect = vis;
+                    aud.is_icon = is_ic ? 1u : 0u;
+                    (void)wui_tk_slice_add_glyph_audit(slice, aud);
+                }
+            }
+        }
+        if (glyphs != stack_glyphs) {
+            free(glyphs);
+        }
+    }
+    return out_st;
 }
 
 wui_tk_status wui_tk_paint_button(

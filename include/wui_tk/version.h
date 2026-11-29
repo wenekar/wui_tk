@@ -12,7 +12,10 @@
 #define WUI_TK_VERSION_MINOR 0
 
 /* Patch semantic version number. */
-#define WUI_TK_VERSION_PATCH 1
+#define WUI_TK_VERSION_PATCH 2
+
+/* Static semantic version string literal. */
+#define WUI_TK_VERSION_STRING "0.0.2"
 
 /* Public C ABI and API revision counter. */
 #define WUI_TK_API_VERSION 1u

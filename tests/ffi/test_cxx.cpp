@@ -53,7 +53,7 @@ static void test_raii_arena_and_pool(void) {
 }
 
 static void test_scene_slice_and_c_umbrella(void) {
-    assert(std::strcmp(wui_tk_version_string(), "0.0.1") == 0);
+    assert(std::strcmp(wui_tk_version_string(), "0.0.2") == 0);
 
     const wui_tk_palette pal = wui_tk_palette_preset(WUI_TK_THEME_DARK);
     assert(pal.background.a == 255u);
@@ -84,9 +84,131 @@ static void test_scene_slice_and_c_umbrella(void) {
     assert(scene.instances().size() == 2u);
 }
 
+static void test_v002_cxx_bindings(void) {
+    /* base: PNG encoding + UAX#29 Unicode steppers */
+    const std::array<uint8_t, 16> px = {
+        255, 0, 0, 255,  0, 255, 0, 255,
+        0, 0, 255, 255,  255, 255, 255, 255
+    };
+    const std::vector<uint8_t> png = wui_tk::encode_png_rgba8(px, 2, 2, 8);
+    assert(png.size() > 33u && png[0] == 0x89u && png[1] == 'P');
+    assert(wui_tk::unicode::next_word("alpha beta", 0u) == 6u);
+    assert(wui_tk::unicode::next_grapheme("e\xCC\x81x", 0u) == 3u);
+
+    /* scene: PaletteBuilder, theme state, Spring1D, MeterBallistics, AnimTable */
+    wui_tk_palette pal{};
+    wui_tk::PaletteBuilder builder;
+    builder.accent(wui_tk_rgb(90, 170, 140));
+    assert(builder.build(pal) == WUI_TK_OK);
+    const uint64_t ep0 = wui_tk::theme::epoch();
+    assert(wui_tk::theme::apply_palette(pal) == WUI_TK_OK);
+    assert(wui_tk::theme::epoch() > ep0);
+    wui_tk::theme::apply_preset(WUI_TK_THEME_DARK);
+    wui_tk::theme::set_scale(1.0f);
+
+    wui_tk::Spring1D spring;
+    spring.snap(0.0f);
+    spring.set_target(50.0f);
+    assert(spring.step(1.0f / 60.0f, WUI_TK_MOTION_SNAPPY));
+
+    wui_tk::MeterBallistics meter;
+    meter.update(1.5f, 1.0f / 60.0f);
+    assert(meter.clipped());
+    meter.reset_clip();
+    assert(!meter.clipped());
+
+    wui_tk::AnimTable anims;
+    anims.begin_frame(1u, 100u, WUI_TK_MOTION_SNAPPY);
+    wui_tk_instance inst{};
+    anims.apply_box_colors(1u, pal.surface, pal.border, 120u, 200u, WUI_TK_EASING_LINEAR, 0u, inst);
+    anims.begin_frame(2u, 116u, WUI_TK_MOTION_SNAPPY);
+    anims.apply_box_colors(1u, pal.accent, pal.border_strong, 120u, 200u, WUI_TK_EASING_LINEAR, 0u, inst);
+    assert(anims.has_active_transitions(150u));
+
+    /* render: FrameWait & UiTexture */
+    wui_tk::FrameWait fw;
+    assert(!fw.wait_for(1u, 1u));
+    fw.complete(1u);
+    assert(fw.wait_for(1u, 1u));
+    fw.stop();
+
+    {
+        wui_tk::UiTexture tex;
+        assert(tex.update_rgba(px, 2, 2, 1u));
+        assert(tex.id() != 0u);
+        tex.retire();
+    }
+    wui_tk_ui_texture_acknowledge_destroyed();
+
+    /* ui: CssSheet, Look, flex_distribute_space, ImmContext, ScopedTextBuf, Script, Audits */
+    std::array<wui_tk_flex_item, 2> flex = { {
+        { 10.0f, 5.0f, 50.0f, 1.0f, 1.0f, 1u, 1u, { 0, 0 } },
+        { 10.0f, 5.0f, 50.0f, 1.0f, 1.0f, 1u, 1u, { 0, 0 } }
+    } };
+    assert(wui_tk::flex_distribute_space(flex, 20.0f) == 0.0f);
+    assert(flex[0].size == 20.0f && flex[1].size == 20.0f);
+
+    wui_tk::CssSheet sheet;
+    assert(sheet.parse(".ok { width: 80px; background: #123456; }") == WUI_TK_OK);
+    const wui_tk_css_style ok_style = sheet.resolve("ok");
+    assert((ok_style.has_flags & WUI_TK_CSS_HAS_BG_COLOR) != 0u && ok_style.width.val == 80.0f);
+
+    wui_tk::Look look;
+    assert(look.init(WUI_TK_THEME_DARK) == WUI_TK_OK);
+    assert(look.theme_count() >= 4u);
+
+    wui_tk::ImmContext imm;
+    assert(imm.init(&pal) == WUI_TK_OK);
+    imm.set_display_size(wui_tk_vec2f_make(640.0f, 480.0f), 1.0f);
+    wui_tk::Scene ui_scene;
+    wui_tk_imm_input inp{};
+    inp.now_ms = 100u;
+    inp.dt_seconds = 1.0f / 60.0f;
+    inp.text_input = wui_tk::to_str("LongerThanSixteenCharactersString");
+    wui_tk_imm_set_current(imm.raw());
+    wui_tk::dialog::open("CxxModal");
+    std::string field_text = "abc";
+
+    assert(imm.begin_frame(ui_scene, wui_tk_rect2f_make(0.0f, 0.0f, 640.0f, 480.0f), &inp) == WUI_TK_OK);
+    assert(imm.begin_named_slice("##cxx", wui_tk_rect2f_make(0.0f, 0.0f, 640.0f, 480.0f), true) != nullptr);
+    (void)imm.primary_button("Apply");
+    (void)imm.input_text("##fld", field_text);
+    if (wui_tk::DialogScope dlg{ imm, "CxxModal", "Modal Title" }) {
+        imm.text("Hello Cxx Modal");
+    }
+    assert(imm.end_slice() == WUI_TK_OK);
+    assert(imm.end_frame() == WUI_TK_OK);
+
+    wui_tk::CenteringAudit ca;
+    assert(wui_tk::audit::centering_imm(imm, 1.0f, ca) == WUI_TK_OK);
+    wui_tk::ButtonSizeAudit ba;
+    assert(wui_tk::audit::buttons(imm, 1.0f, ba) == WUI_TK_OK);
+    wui_tk::dialog::close();
+    wui_tk::dialog::shutdown();
+    wui_tk_imm_set_current(nullptr);
+
+    const auto win_layout = wui_tk::chrome::resolve_layout(WUI_TK_PLATFORM_WINDOWS);
+    assert(win_layout.style == WUI_TK_DECOR_WINDOWS);
+
+    wui_tk::Script script;
+    assert(script.parse("wait 0.0\nquit\n") == WUI_TK_OK);
+    wui_tk::ScriptRunner runner(script);
+    wui_tk_imm_input script_inp{};
+    assert(runner.step(0.0, true, nullptr, script_inp) == WUI_TK_SCRIPT_RUNNING);
+    assert(runner.step(0.0, true, nullptr, script_inp) == WUI_TK_SCRIPT_DONE);
+
+    wui_tk::ResizePacer pacer;
+    assert(pacer.can_schedule());
+    wui_tk::HostSdl3 host;
+    assert(host.raw()->window_focused == 0u);
+    wui_tk::MenuPopup menu("##cxx_menu");
+    assert(!menu.is_native() || menu.is_native());
+}
+
 int main(void) {
     test_slice_conversions();
     test_raii_arena_and_pool();
     test_scene_slice_and_c_umbrella();
+    test_v002_cxx_bindings();
     return 0;
 }

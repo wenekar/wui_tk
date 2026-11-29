@@ -755,6 +755,10 @@ wui_tk_font_system *wui_tk_font_system_create(const wui_tk_font_system_desc *des
     sys->epoch = 1u;
     sys->next_generation = 1u;
     atomic_init(&sys->parallel_mode, false);
+    atomic_init(&sys->fallback_epoch, 0u);
+    atomic_init(&sys->scan_started, false);
+    atomic_init(&sys->scan_ready, false);
+    atomic_init(&sys->scan_cancel, false);
 
     uint32_t init_sz = desc ? desc->initial_atlas_size : 0u;
     uint32_t max_sz = desc ? desc->max_atlas_size : 0u;
@@ -768,10 +772,30 @@ wui_tk_font_system *wui_tk_font_system_create(const wui_tk_font_system_desc *des
     return sys;
 }
 
+static void font_join_scan_thread(wui_tk_font_system *sys) {
+    if (!sys) {
+        return;
+    }
+    atomic_store_explicit(&sys->scan_cancel, true, memory_order_release);
+#ifdef _WIN32
+    if (sys->scan_thread != NULL) {
+        WaitForSingleObject(sys->scan_thread, INFINITE);
+        CloseHandle(sys->scan_thread);
+        sys->scan_thread = NULL;
+    }
+#else
+    if (sys->scan_thread_created) {
+        (void)pthread_join(sys->scan_thread, NULL);
+        sys->scan_thread_created = false;
+    }
+#endif
+}
+
 void wui_tk_font_system_destroy(wui_tk_font_system *sys) {
     if (!sys) {
         return;
     }
+    font_join_scan_thread(sys);
     wui_tk_font_mutex_lock(&sys->mutex);
     clear_all_sources_locked(sys);
     for (uint32_t r = 0u; r < WUI_TK_FONT_ROLE_COUNT; r++) {
@@ -1531,6 +1555,10 @@ static wui_tk_status font_layout_locked(
             }
 
             wui_tk_shaped_glyph sg = baked->shaped;
+            if ((sg.flags & (WUI_TK_GLYPH_MISSING | WUI_TK_GLYPH_FALLBACK_5X7)) != 0u &&
+                sys->roles[role].source_count > 0u) {
+                sys->has_missing_glyphs = true;
+            }
             sg.codepoint = wt->codepoint;
             sg.byte_offset = wt->byte_offset;
             sg.cluster = wt->cluster;
@@ -1964,4 +1992,247 @@ wui_tk_status wui_tk_slice_add_shaped_glyphs(
         }
     }
     return WUI_TK_OK;
+}
+
+static bool font_glyph_is_explicit_source_locked(
+    const wui_tk_font_system *sys,
+    uint32_t role,
+    const wui_tk_shaped_glyph *sg) {
+    if (!sys || !sg || role >= WUI_TK_FONT_ROLE_COUNT || sg->face.index == 0u) {
+        return false;
+    }
+    const wui_tk_role_chain *chain = &sys->roles[role];
+    for (uint32_t i = 0u; i < chain->source_count; i++) {
+        if (chain->source_indices[i] == sg->face.index) {
+            return true;
+        }
+    }
+    if (role == WUI_TK_FONT_BOLD) {
+        const wui_tk_role_chain *reg = &sys->roles[WUI_TK_FONT_REGULAR];
+        for (uint32_t i = 0u; i < reg->source_count; i++) {
+            if (reg->source_indices[i] == sg->face.index) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+wui_tk_status wui_tk_font_find_glyph(
+    wui_tk_font_system *sys,
+    uint32_t role,
+    float size_px,
+    uint32_t codepoint,
+    bool allow_fallback,
+    wui_tk_shaped_glyph *out_glyph) {
+    if (out_glyph) {
+        memset(out_glyph, 0, sizeof(*out_glyph));
+    }
+    if (!sys || !out_glyph || role >= WUI_TK_FONT_ROLE_COUNT || codepoint == 0u) {
+        return WUI_TK_ERR_INVALID_ARG;
+    }
+
+    char utf8_buf[WUI_TK_UTF8_MAX_BYTES];
+    int utf8_len = wui_tk_utf8_encode(codepoint, utf8_buf);
+    if (utf8_len <= 0) {
+        return WUI_TK_ERR_INVALID_ARG;
+    }
+    wui_tk_str utf8 = wui_tk_str_from(utf8_buf, (size_t)utf8_len);
+
+    wui_tk_font_mutex_lock(&sys->mutex);
+    wui_tk_shaped_glyph sg = {0};
+    uint32_t count = 0u;
+    wui_tk_status st = font_layout_locked(
+        sys, role, size_px, wui_tk_vec2f_make(0.0f, 0.0f),
+        utf8, 0.0f, &sg, 1u, &count, NULL);
+    if (st != WUI_TK_OK || count == 0u) {
+        wui_tk_font_mutex_unlock(&sys->mutex);
+        return st != WUI_TK_OK ? st : WUI_TK_ERR_NOT_FOUND;
+    }
+
+    if ((sg.flags & (WUI_TK_GLYPH_MISSING | WUI_TK_GLYPH_FALLBACK_5X7)) != 0u &&
+        sys->roles[role].source_count > 0u) {
+        sys->has_missing_glyphs = true;
+    }
+
+    if (!allow_fallback && !font_glyph_is_explicit_source_locked(sys, role, &sg)) {
+        wui_tk_font_mutex_unlock(&sys->mutex);
+        memset(out_glyph, 0, sizeof(*out_glyph));
+        return WUI_TK_ERR_NOT_FOUND;
+    }
+    *out_glyph = sg;
+    wui_tk_font_mutex_unlock(&sys->mutex);
+    return WUI_TK_OK;
+}
+
+void wui_tk_font_prepare_cap_metrics(wui_tk_font_system *sys, float scale) {
+    if (!sys) {
+        return;
+    }
+    float eff_scale = (scale > 0.0f && isfinite(scale)) ? scale : 1.0f;
+    static const float standard_sizes[4] = { 12.0f, 13.0f, 16.0f, 24.0f };
+    wui_tk_font_mutex_lock(&sys->mutex);
+    for (uint32_t r = 0u; r < WUI_TK_FONT_ROLE_COUNT; r++) {
+        if (sys->roles[r].source_count == 0u) {
+            continue;
+        }
+        for (size_t s = 0u; s < 4u; s++) {
+            wui_tk_size_bucket *b = wui_tk_font_ensure_bucket_locked(
+                sys, r, standard_sizes[s] * eff_scale);
+            (void)b;
+        }
+    }
+    wui_tk_font_mutex_unlock(&sys->mutex);
+}
+
+bool wui_tk_font_discard_missing_glyphs(wui_tk_font_system *sys) {
+    if (!sys) {
+        return false;
+    }
+    wui_tk_font_mutex_lock(&sys->mutex);
+    bool discarded = sys->has_missing_glyphs;
+    sys->has_missing_glyphs = false;
+
+    for (uint32_t r = 0u; r < WUI_TK_FONT_ROLE_COUNT; r++) {
+        wui_tk_role_chain *chain = &sys->roles[r];
+        for (uint32_t bi = 0u; bi < chain->bucket_count; bi++) {
+            wui_tk_size_bucket *b = &chain->buckets[bi];
+            if (!b->glyphs || b->glyph_count == 0u) {
+                continue;
+            }
+            bool bucket_has_missing = false;
+            for (uint32_t gi = 0u; gi < b->glyph_cap; gi++) {
+                const wui_tk_baked_glyph *e = &b->glyphs[gi];
+                if (e->occupied &&
+                    (e->shaped.flags & (WUI_TK_GLYPH_MISSING | WUI_TK_GLYPH_FALLBACK_5X7)) != 0u) {
+                    bucket_has_missing = true;
+                    break;
+                }
+            }
+            if (!bucket_has_missing) {
+                continue;
+            }
+            discarded = true;
+            wui_tk_baked_glyph *kept = (wui_tk_baked_glyph *)malloc(
+                (size_t)b->glyph_count * sizeof(*kept));
+            if (!kept) {
+                continue;
+            }
+            uint32_t kept_count = 0u;
+            for (uint32_t gi = 0u; gi < b->glyph_cap; gi++) {
+                const wui_tk_baked_glyph *e = &b->glyphs[gi];
+                if (!e->occupied) {
+                    continue;
+                }
+                if ((e->shaped.flags & (WUI_TK_GLYPH_MISSING | WUI_TK_GLYPH_FALLBACK_5X7)) != 0u) {
+                    continue;
+                }
+                kept[kept_count++] = *e;
+            }
+            memset(b->glyphs, 0, (size_t)b->glyph_cap * sizeof(*b->glyphs));
+            b->glyph_count = 0u;
+            uint32_t mask = b->glyph_cap - 1u;
+            for (uint32_t ki = 0u; ki < kept_count; ki++) {
+                uint32_t slot = (uint32_t)(kept[ki].hash & mask);
+                while (b->glyphs[slot].occupied) {
+                    slot = (slot + 1u) & mask;
+                }
+                b->glyphs[slot] = kept[ki];
+                b->glyph_count++;
+            }
+            free(kept);
+        }
+    }
+    if (discarded) {
+        sys->epoch++;
+    }
+    wui_tk_font_mutex_unlock(&sys->mutex);
+    return discarded;
+}
+
+#ifdef _WIN32
+static DWORD WINAPI font_scan_worker_proc(LPVOID param) {
+#else
+static void *font_scan_worker_proc(void *param) {
+#endif
+    wui_tk_font_system *sys = (wui_tk_font_system *)param;
+    if (sys && !atomic_load_explicit(&sys->scan_cancel, memory_order_acquire) &&
+        (sys->sys_flags & WUI_TK_FONT_SYS_DISABLE_SYSTEM_FONTS) == 0u &&
+        sys->backend && sys->backend->warmup_system_fonts) {
+        (void)sys->backend->warmup_system_fonts(sys);
+    }
+    if (sys) {
+        atomic_store_explicit(&sys->scan_ready, true, memory_order_release);
+        if (!atomic_load_explicit(&sys->scan_cancel, memory_order_acquire) &&
+            sys->scan_wake_fn) {
+            sys->scan_wake_fn(sys->scan_wake_user);
+        }
+    }
+#ifdef _WIN32
+    return 0u;
+#else
+    return NULL;
+#endif
+}
+
+void wui_tk_font_start_system_scan(
+    wui_tk_font_system *sys,
+    wui_tk_font_scan_wake_fn on_ready,
+    void *userdata) {
+    if (!sys) {
+        return;
+    }
+    bool expected = false;
+    if (!atomic_compare_exchange_strong_explicit(
+            &sys->scan_started, &expected, true,
+            memory_order_acq_rel, memory_order_acquire)) {
+        return;
+    }
+    sys->scan_wake_fn = on_ready;
+    sys->scan_wake_user = userdata;
+    if ((sys->sys_flags & WUI_TK_FONT_SYS_DISABLE_SYSTEM_FONTS) != 0u ||
+        !sys->backend || !sys->backend->warmup_system_fonts) {
+        atomic_store_explicit(&sys->scan_ready, true, memory_order_release);
+        if (on_ready) {
+            on_ready(userdata);
+        }
+        return;
+    }
+#ifdef _WIN32
+    sys->scan_thread = CreateThread(NULL, 0u, font_scan_worker_proc, sys, 0u, NULL);
+    if (!sys->scan_thread) {
+        atomic_store_explicit(&sys->scan_ready, true, memory_order_release);
+        if (on_ready) {
+            on_ready(userdata);
+        }
+    }
+#else
+    if (pthread_create(&sys->scan_thread, NULL, font_scan_worker_proc, sys) == 0) {
+        sys->scan_thread_created = true;
+    } else {
+        atomic_store_explicit(&sys->scan_ready, true, memory_order_release);
+        if (on_ready) {
+            on_ready(userdata);
+        }
+    }
+#endif
+}
+
+bool wui_tk_font_poll_system_scan(wui_tk_font_system *sys) {
+    if (!sys || !atomic_load_explicit(&sys->scan_ready, memory_order_acquire)) {
+        return false;
+    }
+    if (wui_tk_font_discard_missing_glyphs(sys)) {
+        atomic_fetch_add_explicit(&sys->fallback_epoch, 1u, memory_order_release);
+        return true;
+    }
+    return false;
+}
+
+bool wui_tk_font_system_scan_is_ready(const wui_tk_font_system *sys) {
+    return sys != NULL && atomic_load_explicit(&sys->scan_ready, memory_order_acquire);
+}
+
+uint64_t wui_tk_font_fallback_epoch(const wui_tk_font_system *sys) {
+    return sys ? (uint64_t)atomic_load_explicit(&sys->fallback_epoch, memory_order_acquire) : 0u;
 }

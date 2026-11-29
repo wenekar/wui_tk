@@ -45,6 +45,26 @@ test "wui_tk_xform zero initialization and translation" {
     try std.testing.expectApproxEqAbs(@as(f32, 4.0), moved.y, 1e-6);
 }
 
+test "wui_tk v0.0.2 version, uax29, chrome, and flex" {
+    try std.testing.expectEqual(@as(c_int, 0), c.WUI_TK_VERSION_MAJOR);
+    try std.testing.expectEqual(@as(c_int, 0), c.WUI_TK_VERSION_MINOR);
+    try std.testing.expectEqual(@as(c_int, 2), c.WUI_TK_VERSION_PATCH);
+
+    const sample = c.wui_tk_str_from("hello world", 11);
+    try std.testing.expectEqual(@as(usize, 6), c.wui_tk_utf8_next_word(sample, 0));
+
+    var items = [_]c.wui_tk_flex_item{
+        .{ .size = 20.0, .min_size = 10.0, .max_size = 80.0, .grow = 1.0, .shrink = 1.0, .can_grow = 1, .can_shrink = 1, .reserved = .{ 0, 0 } },
+        .{ .size = 20.0, .min_size = 10.0, .max_size = 80.0, .grow = 1.0, .shrink = 1.0, .can_grow = 1, .can_shrink = 1, .reserved = .{ 0, 0 } },
+    };
+    const rem = c.wui_tk_flex_distribute_space(&items, items.len, 40.0, null);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), rem, 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 40.0), items[0].size, 1e-4);
+
+    const layout = c.wui_tk_chrome_resolve_layout(c.WUI_TK_PLATFORM_MACOS, null);
+    try std.testing.expectEqual(@as(u8, 1), layout.on_left);
+}
+
 test "wui_tk_arena and wui_tk_scene lifecycle" {
     var arena = std.mem.zeroes(c.wui_tk_arena);
     try std.testing.expectEqual(@as(c.wui_tk_status, c.WUI_TK_OK), c.wui_tk_arena_init(&arena, 2048));
