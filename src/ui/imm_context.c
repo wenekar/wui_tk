@@ -557,18 +557,28 @@ wui_tk_status wui_tk_imm_begin_frame(
 
     im->prev_active_id = im->active_id;
     im->prev_active_edited = im->active_edited;
-    im->active_edited = 0u;
+    if (im->active_id != 0u && im->input.mouse_down[WUI_TK_MOUSE_LEFT] == 0u) {
+        im->active_id = 0u;
+        im->active_edited = 0u;
+    }
     im->prev_hovered_id = im->hovered_id;
 
     imm_ctx_resolve_hit_test(im);
 
     if (im->input.mouse_clicked[WUI_TK_MOUSE_LEFT] != 0u) {
-        if (im->hovered_id != 0u) {
-            im->active_id = im->hovered_id;
-        } else {
-            im->active_id = 0u;
+        if (im->hovered_id != im->focused_field_id) {
             im->focused_field_id = 0u;
         }
+        if (im->hovered_id != 0u && im->active_id == 0u) {
+            im->active_id = im->hovered_id;
+            im->active_edited = 0u;
+        }
+    }
+
+    im->frame_start_focused_field_id = im->focused_field_id;
+    im->frame_start_active_id = im->active_id;
+    if (im->focused_field_id != im->prev_focused_field_id) {
+        im->focused_field_edited = 0u;
     }
 
     return WUI_TK_OK;
@@ -938,9 +948,6 @@ wui_tk_status wui_tk_imm_end_frame(wui_tk_imm_ctx *ctx) {
         memset(&im->drag_drop, 0, sizeof(im->drag_drop));
     }
 
-    if (im->input.mouse_down[WUI_TK_MOUSE_LEFT] == 0u) {
-        im->active_id = 0u;
-    }
     im->prev_mouse_pos = im->input.mouse_pos;
     im->in_frame = 0u;
 
@@ -952,6 +959,9 @@ wui_tk_status wui_tk_imm_end_frame(wui_tk_imm_ctx *ctx) {
             im->deferred[i].fn(im->deferred[i].userdata);
         }
     }
+
+    im->prev_focused_field_id = im->focused_field_id;
+    im->prev_focused_field_edited = (im->focused_field_id != 0u) ? im->focused_field_edited : 0u;
     return WUI_TK_OK;
 }
 
@@ -1490,11 +1500,19 @@ wui_tk_id wui_tk_imm_focused_field_id(const wui_tk_imm_ctx *ctx) {
 }
 
 void wui_tk_imm_set_active_id(wui_tk_imm_ctx *ctx, wui_tk_id id) {
-    if (ctx && ctx->impl) ctx->impl->active_id = id;
+    if (!ctx || !ctx->impl) return;
+    ctx->impl->active_id = id;
+    if (id == 0u) {
+        ctx->impl->active_edited = 0u;
+    }
 }
 
 void wui_tk_imm_clear_active_id(wui_tk_imm_ctx *ctx) {
-    if (ctx && ctx->impl) ctx->impl->active_id = 0u;
+    if (!ctx || !ctx->impl) return;
+    ctx->impl->active_id = 0u;
+    ctx->impl->active_edited = 0u;
+    ctx->impl->focused_field_id = 0u;
+    ctx->impl->focused_field_edited = 0u;
 }
 
 void wui_tk_imm_set_focused_field_id(wui_tk_imm_ctx *ctx, wui_tk_id id) {
@@ -1506,11 +1524,22 @@ void wui_tk_imm_request_focus_next_item(wui_tk_imm_ctx *ctx) {
 }
 
 void wui_tk_imm_mark_active_edited(wui_tk_imm_ctx *ctx) {
-    if (ctx && ctx->impl) ctx->impl->active_edited = 1u;
+    if (!ctx || !ctx->impl) return;
+    ctx->impl->active_edited = 1u;
+    if (ctx->impl->focused_field_id != 0u) {
+        ctx->impl->focused_field_edited = 1u;
+    }
 }
 
 bool wui_tk_imm_wants_keyboard_capture(const wui_tk_imm_ctx *ctx) {
-    return ctx && ctx->impl && (ctx->impl->focused_field_id != 0u || ctx->impl->popup_count > 0u);
+    if (!ctx || !ctx->impl) return false;
+    const struct wui_tk_imm_impl *im = ctx->impl;
+    return im->focused_field_id != 0u ||
+           im->frame_start_focused_field_id != 0u ||
+           im->active_id != 0u ||
+           im->frame_start_active_id != 0u ||
+           im->popup_count > 0u ||
+           im->had_popup_at_frame_start != 0u;
 }
 
 bool wui_tk_imm_is_mouse_dragging(const wui_tk_imm_ctx *ctx, wui_tk_mouse_button btn, float threshold_px) {

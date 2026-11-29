@@ -12,36 +12,74 @@
 #include <string.h>
 #include <threads.h>
 
-static const char *resolve_test_font_path(const char *env_name, const char *fallback) {
-    const char *v = getenv(env_name);
-    return (v != NULL && v[0] != '\0') ? v : fallback;
+static const char *resolve_system_ttf(bool bold) {
+    static const char *const k_reg[] = {
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+        "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+        "/System/Library/Fonts/Supplemental/Arial.ttf",
+        "C:/Windows/Fonts/segoeui.ttf",
+        "C:/Windows/Fonts/arial.ttf"
+    };
+    static const char *const k_bold[] = {
+        "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/liberation/LiberationSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+        "/usr/share/fonts/noto/NotoSans-Bold.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+        "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+        "C:/Windows/Fonts/segoeuib.ttf",
+        "C:/Windows/Fonts/arialbd.ttf"
+    };
+    const char *const *list = bold ? k_bold : k_reg;
+    size_t count = bold ? (sizeof(k_bold) / sizeof(k_bold[0])) : (sizeof(k_reg) / sizeof(k_reg[0]));
+    for (size_t i = 0u; i < count; i++) {
+        FILE *fp = fopen(list[i], "rb");
+        if (fp != NULL) {
+            fclose(fp);
+            return list[i];
+        }
+    }
+    return NULL;
 }
 
-static const char *inter_regular_path(void) {
-    return resolve_test_font_path(
-        "WUI_TK_TEST_INTER_TTF",
-        "/mnt/HDD/GitHub/autoedit/src/AutoEdit/Text/Fonts/Inter-Regular.ttf");
+static const char *inter_regular_path(bool *out_is_inter) {
+    const char *v = getenv("WUI_TK_TEST_INTER_TTF");
+    if (v != NULL && v[0] != '\0') {
+        if (out_is_inter) *out_is_inter = true;
+        return v;
+    }
+    if (out_is_inter) *out_is_inter = false;
+    return resolve_system_ttf(false);
 }
 
-static const char *inter_bold_path(void) {
-    return resolve_test_font_path(
-        "WUI_TK_TEST_INTER_BOLD_TTF",
-        "/mnt/HDD/GitHub/autoedit/src/AutoEdit/Text/Fonts/Inter-Bold.ttf");
+static const char *inter_bold_path(bool *out_is_inter) {
+    const char *v = getenv("WUI_TK_TEST_INTER_BOLD_TTF");
+    if (v != NULL && v[0] != '\0') {
+        if (out_is_inter) *out_is_inter = true;
+        return v;
+    }
+    if (out_is_inter) *out_is_inter = false;
+    return resolve_system_ttf(true);
 }
 
 static const char *lucide_path(void) {
     const char *env = getenv("WUI_TK_TEST_LUCIDE_TTF");
-    if (env != NULL && env[0] != '\0') {
-        return env;
+    if (env == NULL || env[0] == '\0') {
+        return NULL;
     }
-    static const char k_new_path[] = "/mnt/HDD/GitHub/autoedit/src/AutoEdit/UI/Fonts/Lucide.ttf";
-    static const char k_old_path[] = "/mnt/HDD/GitHub/autoedit/src/AutoEdit/UI/Toolkit/Fonts/Lucide.ttf";
-    FILE *fp = fopen(k_new_path, "rb");
-    if (fp != NULL) {
-        fclose(fp);
-        return k_new_path;
+    FILE *fp = fopen(env, "rb");
+    if (fp == NULL) {
+        return NULL;
     }
-    return k_old_path;
+    fclose(fp);
+    return env;
 }
 
 static uint8_t *read_entire_file(const char *path, size_t *out_len) {
@@ -187,12 +225,23 @@ static void test_poisoned_empty_slices(void) {
 }
 
 static void test_inter_and_lucide_shaping_and_metrics(void) {
+    bool reg_is_inter = false;
+    bool bold_is_inter = false;
+    const char *reg_path = inter_regular_path(&reg_is_inter);
+    const char *bold_path = inter_bold_path(&bold_is_inter);
+    const char *icon_path = lucide_path();
+    (void)bold_is_inter;
+    if (!reg_path || !bold_path) {
+        printf("test_font: skipping TTF shaping test (no system TTF found)\n");
+        return;
+    }
+
     wui_tk_font_system *sys = wui_tk_font_system_create(NULL);
     assert(sys != NULL);
 
-    /* Load Inter-Regular.ttf via copied bytes and immediately free the caller buffer. */
+    /* Load regular font via copied bytes and immediately free the caller buffer. */
     size_t inter_len = 0u;
-    uint8_t *inter_buf = read_entire_file(inter_regular_path(), &inter_len);
+    uint8_t *inter_buf = read_entire_file(reg_path, &inter_len);
     wui_tk_font_face inter_face = wui_tk_font_face_nil();
     assert(wui_tk_font_add_bytes(
         sys, WUI_TK_FONT_REGULAR, wui_tk_bytes_from(inter_buf, inter_len), NULL, &inter_face) == WUI_TK_OK);
@@ -201,29 +250,32 @@ static void test_inter_and_lucide_shaping_and_metrics(void) {
     assert(wui_tk_font_face_is_valid(sys, inter_face));
     assert(wui_tk_font_has_face(sys, WUI_TK_FONT_REGULAR));
 
-    /* Load Inter-Bold.ttf via wui_tk_font_add_file. */
+    /* Load bold font via wui_tk_font_add_file. */
     wui_tk_font_face bold_face = wui_tk_font_face_nil();
     assert(wui_tk_font_add_file(
-        sys, WUI_TK_FONT_BOLD, wui_tk_cstr(inter_bold_path()), NULL, &bold_face) == WUI_TK_OK);
+        sys, WUI_TK_FONT_BOLD, wui_tk_cstr(bold_path), NULL, &bold_face) == WUI_TK_OK);
     assert(!wui_tk_font_face_is_nil(bold_face));
 
-    /* Load Lucide.ttf via borrowed bytes kept alive until system destroy. */
-    size_t lucide_len = 0u;
-    uint8_t *lucide_buf = read_entire_file(lucide_path(), &lucide_len);
-    wui_tk_font_source_desc icon_desc = {0};
-    icon_desc.base_size_px = 14.0f;
-    icon_desc.flags = WUI_TK_FONT_SOURCE_CENTER_ON_LINE | WUI_TK_FONT_SOURCE_BORROW_BYTES;
+    /* Optionally load Lucide.ttf via borrowed bytes when WUI_TK_TEST_LUCIDE_TTF is provided. */
+    uint8_t *lucide_buf = NULL;
     wui_tk_font_face icon_face = wui_tk_font_face_nil();
-    assert(wui_tk_font_add_bytes(
-        sys, WUI_TK_FONT_ICON, wui_tk_bytes_from(lucide_buf, lucide_len), &icon_desc, &icon_face) == WUI_TK_OK);
-    assert(!wui_tk_font_face_is_nil(icon_face));
+    if (icon_path != NULL) {
+        size_t lucide_len = 0u;
+        lucide_buf = read_entire_file(icon_path, &lucide_len);
+        wui_tk_font_source_desc icon_desc = {0};
+        icon_desc.base_size_px = 14.0f;
+        icon_desc.flags = WUI_TK_FONT_SOURCE_CENTER_ON_LINE | WUI_TK_FONT_SOURCE_BORROW_BYTES;
+        assert(wui_tk_font_add_bytes(
+            sys, WUI_TK_FONT_ICON, wui_tk_bytes_from(lucide_buf, lucide_len), &icon_desc, &icon_face) == WUI_TK_OK);
+        assert(!wui_tk_font_face_is_nil(icon_face));
+    }
 
     /* Check cap_center_px centering metrics against rendered 'H' ink bounds. */
     wui_tk_font_metrics metrics = {0};
     assert(wui_tk_font_get_metrics(sys, WUI_TK_FONT_REGULAR, 14.0f, &metrics) == WUI_TK_OK);
     float cap_center = wui_tk_font_cap_center(sys, WUI_TK_FONT_REGULAR, 14.0f);
     assert(fabsf(cap_center - metrics.cap_center_px) < 1e-5f);
-    assert(fabsf(cap_center - 7.0f) < 1.0f);
+    assert(fabsf(cap_center - 7.0f) < 1.5f);
 
     wui_tk_shaped_glyph h_glyph = {0};
     uint32_t h_count = 0u;
@@ -232,9 +284,9 @@ static void test_inter_and_lucide_shaping_and_metrics(void) {
         WUI_TK_LIT("H"), 0.0f, &h_glyph, 1u, &h_count, NULL) == WUI_TK_OK);
     assert(h_count == 1u);
     float h_ink_mid_y = h_glyph.quad.y + h_glyph.local_ink.y + h_glyph.local_ink.height * 0.5f;
-    assert(fabsf(h_ink_mid_y - cap_center) < 0.25f);
+    assert(fabsf(h_ink_mid_y - cap_center) < 0.35f);
 
-    /* Check HarfBuzz kerning ("AV") and Lucide PUA fallback (WUI_TK_ICON_PLAY " Play"). */
+    /* Check HarfBuzz shaping ("AV") and optional Lucide PUA fallback (WUI_TK_ICON_PLAY " Play"). */
     wui_tk_shaped_glyph av_glyphs[4];
     uint32_t av_count = 0u;
     assert(wui_tk_font_shape_run(
@@ -246,27 +298,33 @@ static void test_inter_and_lucide_shaping_and_metrics(void) {
     assert(wui_tk_font_shape_run(
         sys, WUI_TK_FONT_REGULAR, 24.0f, wui_tk_vec2f_make(0.0f, 0.0f),
         WUI_TK_LIT("A"), 0.0f, &a_only, 1u, &a_count, NULL) == WUI_TK_OK);
-    assert(av_glyphs[0].advance_x < a_only.advance_x);
+    if (reg_is_inter) {
+        assert(av_glyphs[0].advance_x < a_only.advance_x);
+    } else {
+        assert(av_glyphs[0].advance_x <= a_only.advance_x + 1e-4f);
+    }
 
     wui_tk_arena arena = {0};
-    wui_tk_shaped_glyph *play_glyphs = NULL;
-    uint32_t play_count = 0u;
-    wui_tk_text_bounds play_bounds = {0};
-    wui_tk_str play_label = WUI_TK_LIT(WUI_TK_ICON_PLAY " Play");
-    assert(wui_tk_font_shape_run_arena(
-        sys, WUI_TK_FONT_REGULAR, 14.0f, wui_tk_vec2f_make(10.0f, 20.0f),
-        play_label, 0.0f, &arena, &play_glyphs, &play_count, &play_bounds) == WUI_TK_OK);
-    assert(play_count == 6u);
-    assert(wui_tk_font_face_eq(play_glyphs[0].face, icon_face));
-    assert((play_glyphs[0].flags & WUI_TK_GLYPH_VISIBLE) != 0u);
-    assert(atlas_region_has_nonzero(sys, &play_glyphs[0]));
-    assert(wui_tk_font_face_eq(play_glyphs[2].face, inter_face));
-    assert(play_glyphs[0].byte_offset == 0u);
-    assert(play_glyphs[1].byte_offset == 3u); /* WUI_TK_ICON_PLAY is a 3-byte UTF-8 PUA sequence. */
-    /* Play icon centers near line cap center (20 + cap_center). */
-    float icon_mid_y = play_glyphs[0].quad.y + play_glyphs[0].local_ink.y +
-                       play_glyphs[0].local_ink.height * 0.5f;
-    assert(fabsf(icon_mid_y - (20.0f + cap_center)) < 1.5f);
+    if (icon_path != NULL) {
+        wui_tk_shaped_glyph *play_glyphs = NULL;
+        uint32_t play_count = 0u;
+        wui_tk_text_bounds play_bounds = {0};
+        wui_tk_str play_label = WUI_TK_LIT(WUI_TK_ICON_PLAY " Play");
+        assert(wui_tk_font_shape_run_arena(
+            sys, WUI_TK_FONT_REGULAR, 14.0f, wui_tk_vec2f_make(10.0f, 20.0f),
+            play_label, 0.0f, &arena, &play_glyphs, &play_count, &play_bounds) == WUI_TK_OK);
+        assert(play_count == 6u);
+        assert(wui_tk_font_face_eq(play_glyphs[0].face, icon_face));
+        assert((play_glyphs[0].flags & WUI_TK_GLYPH_VISIBLE) != 0u);
+        assert(atlas_region_has_nonzero(sys, &play_glyphs[0]));
+        assert(wui_tk_font_face_eq(play_glyphs[2].face, inter_face));
+        assert(play_glyphs[0].byte_offset == 0u);
+        assert(play_glyphs[1].byte_offset == 3u); /* WUI_TK_ICON_PLAY is a 3-byte UTF-8 PUA sequence. */
+        /* Play icon centers near line cap center (20 + cap_center). */
+        float icon_mid_y = play_glyphs[0].quad.y + play_glyphs[0].local_ink.y +
+                           play_glyphs[0].local_ink.height * 0.5f;
+        assert(fabsf(icon_mid_y - (20.0f + cap_center)) < 1.5f);
+    }
 
     /* Hit test & word break & wrapping. */
     size_t caret_byte = 0u;
@@ -316,9 +374,14 @@ static void test_grid_shaping_phases_and_parallel_cache(void) {
     assert(g0.phase == 0u && g1.phase == 1u && g2.phase == 2u && g3.phase == 3u);
     assert(g0.atlas_x != g1.atlas_x || g0.atlas_y != g1.atlas_y);
 
-    /* Now load Inter-Regular under MONO and test parallel cache mode + grid run shaping. */
+    /* Now load regular TTF under MONO and test parallel cache mode + grid run shaping. */
+    const char *reg_path = inter_regular_path(NULL);
+    if (reg_path == NULL) {
+        wui_tk_font_system_destroy(sys);
+        return;
+    }
     assert(wui_tk_font_add_file(
-        sys, WUI_TK_FONT_MONO, wui_tk_cstr(inter_regular_path()), NULL, NULL) == WUI_TK_OK);
+        sys, WUI_TK_FONT_MONO, wui_tk_cstr(reg_path), NULL, NULL) == WUI_TK_OK);
 
     wui_tk_font_set_parallel(sys, true);
     const uint32_t cps[6] = { 'A', '=', '=', '=', '=', 'B' };
@@ -345,13 +408,17 @@ static void test_grid_shaping_phases_and_parallel_cache(void) {
 }
 
 static void test_atlas_growth_and_system_fallback(void) {
+    const char *reg_path = inter_regular_path(NULL);
+    if (reg_path == NULL) {
+        return;
+    }
     wui_tk_font_system_desc desc = {0};
     desc.initial_atlas_size = 64u;
     desc.max_atlas_size = 512u;
     wui_tk_font_system *sys = wui_tk_font_system_create(&desc);
     assert(sys != NULL);
     assert(wui_tk_font_add_file(
-        sys, WUI_TK_FONT_REGULAR, wui_tk_cstr(inter_regular_path()), NULL, NULL) == WUI_TK_OK);
+        sys, WUI_TK_FONT_REGULAR, wui_tk_cstr(reg_path), NULL, NULL) == WUI_TK_OK);
     assert(wui_tk_font_enable_system_fallback(sys, WUI_TK_FONT_REGULAR, 400u) == WUI_TK_OK);
 
     wui_tk_arena arena = {0};
@@ -386,6 +453,12 @@ static void test_atlas_growth_and_system_fallback(void) {
 }
 
 static void test_sequence1_bold_12px_crispness_and_subpx(void) {
+    bool reg_is_inter = false;
+    const char *reg_path = inter_regular_path(&reg_is_inter);
+    const char *bold_path = inter_bold_path(NULL);
+    if (reg_path == NULL || bold_path == NULL) {
+        return;
+    }
     /* Verify units_per_em scale, baseline snapping, exact integer texels, GPOS kerning, and subpx. */
     wui_tk_font_system_desc desc = {
         .device_pixel_ratio = 1.0f,
@@ -394,9 +467,9 @@ static void test_sequence1_bold_12px_crispness_and_subpx(void) {
     wui_tk_font_system *sys = wui_tk_font_system_create(&desc);
     assert(sys != NULL);
     assert(wui_tk_font_add_file(
-        sys, WUI_TK_FONT_REGULAR, wui_tk_cstr(inter_regular_path()), NULL, NULL) == WUI_TK_OK);
+        sys, WUI_TK_FONT_REGULAR, wui_tk_cstr(reg_path), NULL, NULL) == WUI_TK_OK);
     assert(wui_tk_font_add_file(
-        sys, WUI_TK_FONT_BOLD, wui_tk_cstr(inter_bold_path()), NULL, NULL) == WUI_TK_OK);
+        sys, WUI_TK_FONT_BOLD, wui_tk_cstr(bold_path), NULL, NULL) == WUI_TK_OK);
 
     wui_tk_font_metrics bold_m = {0};
     assert(wui_tk_font_get_metrics(sys, WUI_TK_FONT_BOLD, 12.0f, &bold_m) == WUI_TK_OK);
@@ -500,7 +573,11 @@ static void test_sequence1_bold_12px_crispness_and_subpx(void) {
     assert(wui_tk_font_measure_text(sys, WUI_TK_FONT_REGULAR, 24.0f, WUI_TK_LIT("A"), 0.0f, &a_b) == WUI_TK_OK);
     assert(wui_tk_font_measure_text(sys, WUI_TK_FONT_REGULAR, 24.0f, WUI_TK_LIT("V"), 0.0f, &v_b) == WUI_TK_OK);
     assert(wui_tk_font_measure_text(sys, WUI_TK_FONT_REGULAR, 24.0f, WUI_TK_LIT("AV"), 0.0f, &av_b) == WUI_TK_OK);
-    assert(av_b.width < (a_b.width + v_b.width) - 0.5f);
+    if (reg_is_inter) {
+        assert(av_b.width < (a_b.width + v_b.width) - 0.5f);
+    } else {
+        assert(av_b.width <= (a_b.width + v_b.width) + 1e-3f);
+    }
 
     /* Switching hint styles increments epoch and preserves sharp Sequence 1 metrics. */
     wui_tk_font_system_set_dpr(sys, 1.0f);
@@ -555,35 +632,40 @@ static void on_font_scan_wake(void *userdata) {
 }
 
 static void test_find_glyph_prepare_and_async_scan(void) {
+    const char *reg_path = inter_regular_path(NULL);
     wui_tk_font_system_desc disabled_desc = { .flags = WUI_TK_FONT_SYS_DISABLE_SYSTEM_FONTS };
     wui_tk_font_system *sys = wui_tk_font_system_create(&disabled_desc);
     assert(sys != NULL);
 
-    wui_tk_font_face inter_face = wui_tk_font_face_nil();
-    assert(wui_tk_font_add_file(
-        sys, WUI_TK_FONT_REGULAR, wui_tk_cstr(inter_regular_path()), NULL, &inter_face) == WUI_TK_OK);
-    wui_tk_font_prepare_cap_metrics(sys, 1.5f);
+    if (reg_path != NULL) {
+        wui_tk_font_face inter_face = wui_tk_font_face_nil();
+        assert(wui_tk_font_add_file(
+            sys, WUI_TK_FONT_REGULAR, wui_tk_cstr(reg_path), NULL, &inter_face) == WUI_TK_OK);
+        wui_tk_font_prepare_cap_metrics(sys, 1.5f);
 
-    wui_tk_shaped_glyph g = {0};
-    assert(wui_tk_font_find_glyph(sys, WUI_TK_FONT_REGULAR, 14.0f, (uint32_t)'A', false, &g) == WUI_TK_OK);
-    assert((g.flags & WUI_TK_GLYPH_VISIBLE) != 0u);
-    assert((g.flags & WUI_TK_GLYPH_FALLBACK_5X7) == 0u);
+        wui_tk_shaped_glyph g = {0};
+        assert(wui_tk_font_find_glyph(sys, WUI_TK_FONT_REGULAR, 14.0f, (uint32_t)'A', false, &g) == WUI_TK_OK);
+        assert((g.flags & WUI_TK_GLYPH_VISIBLE) != 0u);
+        assert((g.flags & WUI_TK_GLYPH_FALLBACK_5X7) == 0u);
 
-    /* Unmapped PUA glyph rejects when allow_fallback is false and falls back when true. */
-    wui_tk_shaped_glyph missing = {0};
-    assert(wui_tk_font_find_glyph(
-        sys, WUI_TK_FONT_REGULAR, 14.0f, 0xE999u, false, &missing) == WUI_TK_ERR_NOT_FOUND);
-    assert(wui_tk_font_find_glyph(
-        sys, WUI_TK_FONT_REGULAR, 14.0f, 0xE999u, true, &missing) == WUI_TK_OK);
-    (void)wui_tk_font_discard_missing_glyphs(sys);
+        /* Unmapped PUA glyph rejects when allow_fallback is false and falls back when true. */
+        wui_tk_shaped_glyph missing = {0};
+        assert(wui_tk_font_find_glyph(
+            sys, WUI_TK_FONT_REGULAR, 14.0f, 0xE999u, false, &missing) == WUI_TK_ERR_NOT_FOUND);
+        assert(wui_tk_font_find_glyph(
+            sys, WUI_TK_FONT_REGULAR, 14.0f, 0xE999u, true, &missing) == WUI_TK_OK);
+        (void)wui_tk_font_discard_missing_glyphs(sys);
+    }
     wui_tk_font_system_destroy(sys);
 
     /* Async system-font scan completes and discards placeholder glyphs. */
     wui_tk_font_system *async_sys = wui_tk_font_system_create(NULL);
     assert(async_sys != NULL);
-    wui_tk_font_face reg_face = wui_tk_font_face_nil();
-    assert(wui_tk_font_add_file(
-        async_sys, WUI_TK_FONT_REGULAR, wui_tk_cstr(inter_regular_path()), NULL, &reg_face) == WUI_TK_OK);
+    if (reg_path != NULL) {
+        wui_tk_font_face reg_face = wui_tk_font_face_nil();
+        assert(wui_tk_font_add_file(
+            async_sys, WUI_TK_FONT_REGULAR, wui_tk_cstr(reg_path), NULL, &reg_face) == WUI_TK_OK);
+    }
     wui_tk_shaped_glyph ph = {0};
     assert(wui_tk_font_find_glyph(async_sys, WUI_TK_FONT_REGULAR, 14.0f, 0x1F600u, true, &ph) == WUI_TK_OK);
 

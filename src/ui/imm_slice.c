@@ -514,8 +514,11 @@ bool wui_tk_imm_is_item_hovered(const wui_tk_imm_ctx *ctx, bool allow_when_disab
 
 bool wui_tk_imm_is_item_active(const wui_tk_imm_ctx *ctx) {
     imm_builder_frame *bf = wui_tk_imm_i_active_builder(ctx);
-    return bf && bf->last_item_id != 0u &&
-           wui_tk_imm_i_item_active(ctx->impl, bf, bf->last_item_id);
+    if (!bf || bf->last_item_disabled != 0u || bf->last_item_id == 0u || !ctx->impl) {
+        return false;
+    }
+    return ctx->impl->active_id == bf->last_item_id ||
+           ctx->impl->focused_field_id == bf->last_item_id;
 }
 
 bool wui_tk_imm_is_item_clicked(const wui_tk_imm_ctx *ctx, wui_tk_mouse_button btn) {
@@ -527,12 +530,22 @@ bool wui_tk_imm_is_item_clicked(const wui_tk_imm_ctx *ctx, wui_tk_mouse_button b
 bool wui_tk_imm_is_item_deactivated(const wui_tk_imm_ctx *ctx) {
     imm_builder_frame *bf = wui_tk_imm_i_active_builder(ctx);
     if (!bf || bf->last_item_id == 0u || !ctx->impl) return false;
-    return ctx->impl->prev_active_id == bf->last_item_id &&
-           ctx->impl->active_id != bf->last_item_id;
+    const struct wui_tk_imm_impl *im = ctx->impl;
+    wui_tk_id id = bf->last_item_id;
+    if (im->active_id == id || im->focused_field_id == id) return false;
+    return im->prev_active_id == id ||
+           im->prev_focused_field_id == id ||
+           im->frame_start_focused_field_id == id;
 }
 
 bool wui_tk_imm_is_item_deactivated_after_edit(const wui_tk_imm_ctx *ctx) {
-    return wui_tk_imm_is_item_deactivated(ctx) && ctx->impl->prev_active_edited != 0u;
+    if (!wui_tk_imm_is_item_deactivated(ctx)) return false;
+    imm_builder_frame *bf = wui_tk_imm_i_active_builder(ctx);
+    const struct wui_tk_imm_impl *im = ctx->impl;
+    wui_tk_id id = bf->last_item_id;
+    return (im->prev_active_id == id && im->prev_active_edited != 0u) ||
+           ((im->prev_focused_field_id == id || im->frame_start_focused_field_id == id) &&
+            (im->prev_focused_field_edited != 0u || im->focused_field_edited != 0u));
 }
 
 size_t wui_tk_imm_add_instance(wui_tk_imm_ctx *ctx, wui_tk_instance inst) {

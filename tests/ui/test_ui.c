@@ -12,36 +12,70 @@
 #include <stdlib.h>
 #include <string.h>
 
-static const char *resolve_test_font_path(const char *env_name, const char *fallback) {
-    const char *v = getenv(env_name);
-    return (v != NULL && v[0] != '\0') ? v : fallback;
+static const char *resolve_system_ttf(bool bold) {
+    static const char *const k_reg[] = {
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+        "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+        "/System/Library/Fonts/Supplemental/Arial.ttf",
+        "C:/Windows/Fonts/segoeui.ttf",
+        "C:/Windows/Fonts/arial.ttf"
+    };
+    static const char *const k_bold[] = {
+        "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/liberation/LiberationSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+        "/usr/share/fonts/noto/NotoSans-Bold.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+        "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+        "C:/Windows/Fonts/segoeuib.ttf",
+        "C:/Windows/Fonts/arialbd.ttf"
+    };
+    const char *const *list = bold ? k_bold : k_reg;
+    size_t count = bold ? (sizeof(k_bold) / sizeof(k_bold[0])) : (sizeof(k_reg) / sizeof(k_reg[0]));
+    for (size_t i = 0u; i < count; i++) {
+        FILE *fp = fopen(list[i], "rb");
+        if (fp != NULL) {
+            fclose(fp);
+            return list[i];
+        }
+    }
+    return NULL;
 }
 
 static const char *inter_regular_path(void) {
-    return resolve_test_font_path(
-        "WUI_TK_TEST_INTER_TTF",
-        "/mnt/HDD/GitHub/autoedit/src/AutoEdit/Text/Fonts/Inter-Regular.ttf");
+    const char *v = getenv("WUI_TK_TEST_INTER_TTF");
+    if (v != NULL && v[0] != '\0') {
+        return v;
+    }
+    return resolve_system_ttf(false);
 }
 
 static const char *inter_bold_path(void) {
-    return resolve_test_font_path(
-        "WUI_TK_TEST_INTER_BOLD_TTF",
-        "/mnt/HDD/GitHub/autoedit/src/AutoEdit/Text/Fonts/Inter-Bold.ttf");
+    const char *v = getenv("WUI_TK_TEST_INTER_BOLD_TTF");
+    if (v != NULL && v[0] != '\0') {
+        return v;
+    }
+    return resolve_system_ttf(true);
 }
 
 static const char *lucide_path(void) {
     const char *env = getenv("WUI_TK_TEST_LUCIDE_TTF");
-    if (env != NULL && env[0] != '\0') {
-        return env;
+    if (env == NULL || env[0] == '\0') {
+        return NULL;
     }
-    static const char k_new_path[] = "/mnt/HDD/GitHub/autoedit/src/AutoEdit/UI/Fonts/Lucide.ttf";
-    static const char k_old_path[] = "/mnt/HDD/GitHub/autoedit/src/AutoEdit/UI/Toolkit/Fonts/Lucide.ttf";
-    FILE *fp = fopen(k_new_path, "rb");
-    if (fp != NULL) {
-        fclose(fp);
-        return k_new_path;
+    FILE *fp = fopen(env, "rb");
+    if (fp == NULL) {
+        return NULL;
     }
-    return k_old_path;
+    fclose(fp);
+    return env;
 }
 
 static void test_poisoned_empty_slices(void) {
@@ -329,21 +363,28 @@ static void test_4scale_audits_font5x7_and_ttf(void) {
     run_4scale_audits(fallback_fonts, false);
     wui_tk_font_system_destroy(fallback_fonts);
 
-    /* 2. Real Inter-Regular.ttf + Inter-Bold.ttf + Lucide.ttf. */
-    wui_tk_font_system *ttf_fonts = wui_tk_font_system_create(&desc);
-    assert(ttf_fonts != NULL);
-    assert(wui_tk_font_add_file(
-        ttf_fonts, WUI_TK_FONT_REGULAR, wui_tk_cstr(inter_regular_path()), NULL, NULL) == WUI_TK_OK);
-    assert(wui_tk_font_add_file(
-        ttf_fonts, WUI_TK_FONT_BOLD, wui_tk_cstr(inter_bold_path()), NULL, NULL) == WUI_TK_OK);
-    wui_tk_font_source_desc icon_desc = {0};
-    icon_desc.base_size_px = 14.0f;
-    icon_desc.flags = WUI_TK_FONT_SOURCE_CENTER_ON_LINE;
-    assert(wui_tk_font_add_file(
-        ttf_fonts, WUI_TK_FONT_ICON, wui_tk_cstr(lucide_path()), &icon_desc, NULL) == WUI_TK_OK);
+    /* 2. Real regular/bold TTF (+ optional Lucide.ttf when WUI_TK_TEST_LUCIDE_TTF is set). */
+    const char *reg_path = inter_regular_path();
+    const char *bold_path = inter_bold_path();
+    const char *icon_path = lucide_path();
+    if (reg_path != NULL && bold_path != NULL) {
+        wui_tk_font_system *ttf_fonts = wui_tk_font_system_create(&desc);
+        assert(ttf_fonts != NULL);
+        assert(wui_tk_font_add_file(
+            ttf_fonts, WUI_TK_FONT_REGULAR, wui_tk_cstr(reg_path), NULL, NULL) == WUI_TK_OK);
+        assert(wui_tk_font_add_file(
+            ttf_fonts, WUI_TK_FONT_BOLD, wui_tk_cstr(bold_path), NULL, NULL) == WUI_TK_OK);
+        if (icon_path != NULL) {
+            wui_tk_font_source_desc icon_desc = {0};
+            icon_desc.base_size_px = 14.0f;
+            icon_desc.flags = WUI_TK_FONT_SOURCE_CENTER_ON_LINE;
+            assert(wui_tk_font_add_file(
+                ttf_fonts, WUI_TK_FONT_ICON, wui_tk_cstr(icon_path), &icon_desc, NULL) == WUI_TK_OK);
+        }
 
-    run_4scale_audits(ttf_fonts, true);
-    wui_tk_font_system_destroy(ttf_fonts);
+        run_4scale_audits(ttf_fonts, true);
+        wui_tk_font_system_destroy(ttf_fonts);
+    }
 }
 
 typedef struct slice_embed_state {
@@ -1176,6 +1217,183 @@ static void test_popup_opening_click_persistence(void) {
     wui_tk_imm_destroy(&imm);
 }
 
+static void test_text_field_focus_and_deactivation_lifecycle(void) {
+    wui_tk_palette pal = wui_tk_palette_preset(WUI_TK_THEME_DARK);
+    wui_tk_imm_ctx imm = {0};
+    wui_tk_scene scene = {0};
+    assert(wui_tk_imm_init(&imm, &pal, NULL, NULL) == WUI_TK_OK);
+    wui_tk_rect2f vp = wui_tk_rect2f_make(0.0f, 0.0f, 640.0f, 360.0f);
+
+    char storage[64] = "Title";
+    wui_tk_imm_text_buf tbuf = { storage, strlen(storage), sizeof(storage), NULL, NULL };
+    wui_tk_rect2f input_rect = {0};
+    wui_tk_rect2f btn_rect = {0};
+
+    /* Frame 1: seed geometry. */
+    wui_tk_imm_input in = {0};
+    in.now_ms = 100u;
+    assert(wui_tk_imm_begin_frame(&imm, &scene, vp, &in) == WUI_TK_OK);
+    assert(wui_tk_imm_begin_slice(&imm, NULL, vp) == WUI_TK_OK);
+    (void)wui_tk_imm_input_text(&imm, WUI_TK_LIT("##TitleText"), NULL, &tbuf);
+    input_rect = wui_tk_imm_last_item_rect(&imm);
+    (void)wui_tk_imm_button(&imm, WUI_TK_LIT("OtherBtn"), wui_tk_vec2f_make(0.0f, 0.0f));
+    btn_rect = wui_tk_imm_last_item_rect(&imm);
+    assert(wui_tk_imm_end_slice(&imm) == WUI_TK_OK);
+    assert(wui_tk_imm_end_frame(&imm) == WUI_TK_OK);
+
+    /* Case A: clicking a different widget clears focused_field_id, fires deactivated-after-edit,
+       and drops wants_keyboard_capture after unmounting the input field. */
+    in = (wui_tk_imm_input){0};
+    in.now_ms = 120u;
+    in.mouse_pos = wui_tk_vec2f_make(input_rect.x + 8.0f, input_rect.y + 8.0f);
+    in.mouse_down[WUI_TK_MOUSE_LEFT] = 1u;
+    in.mouse_clicked[WUI_TK_MOUSE_LEFT] = 1u;
+    assert(wui_tk_imm_begin_frame(&imm, &scene, vp, &in) == WUI_TK_OK);
+    assert(wui_tk_imm_begin_slice(&imm, NULL, vp) == WUI_TK_OK);
+    (void)wui_tk_imm_input_text(&imm, WUI_TK_LIT("##TitleText"), NULL, &tbuf);
+    assert(wui_tk_imm_is_item_active(&imm));
+    (void)wui_tk_imm_button(&imm, WUI_TK_LIT("OtherBtn"), wui_tk_vec2f_make(0.0f, 0.0f));
+    assert(wui_tk_imm_end_slice(&imm) == WUI_TK_OK);
+    assert(wui_tk_imm_end_frame(&imm) == WUI_TK_OK);
+    assert(wui_tk_imm_wants_keyboard_capture(&imm));
+
+    /* Edit text while focused. */
+    in = (wui_tk_imm_input){0};
+    in.now_ms = 140u;
+    in.mouse_pos = wui_tk_vec2f_make(input_rect.x + 8.0f, input_rect.y + 8.0f);
+    in.text_input = WUI_TK_LIT("!");
+    assert(wui_tk_imm_begin_frame(&imm, &scene, vp, &in) == WUI_TK_OK);
+    assert(wui_tk_imm_begin_slice(&imm, NULL, vp) == WUI_TK_OK);
+    assert(wui_tk_imm_input_text(&imm, WUI_TK_LIT("##TitleText"), NULL, &tbuf));
+    assert(wui_tk_imm_is_item_active(&imm));
+    assert(!wui_tk_imm_is_item_deactivated(&imm));
+    (void)wui_tk_imm_button(&imm, WUI_TK_LIT("OtherBtn"), wui_tk_vec2f_make(0.0f, 0.0f));
+    assert(wui_tk_imm_end_slice(&imm) == WUI_TK_OK);
+    assert(wui_tk_imm_end_frame(&imm) == WUI_TK_OK);
+
+    /* Keep drawing input on deactivation frame first to verify IsItemDeactivatedAfterEdit. */
+    in = (wui_tk_imm_input){0};
+    in.now_ms = 160u;
+    in.mouse_pos = wui_tk_vec2f_make(btn_rect.x + 8.0f, btn_rect.y + 8.0f);
+    in.mouse_down[WUI_TK_MOUSE_LEFT] = 1u;
+    in.mouse_clicked[WUI_TK_MOUSE_LEFT] = 1u;
+    assert(wui_tk_imm_begin_frame(&imm, &scene, vp, &in) == WUI_TK_OK);
+    assert(wui_tk_imm_focused_field_id(&imm) == 0u);
+    assert(wui_tk_imm_begin_slice(&imm, NULL, vp) == WUI_TK_OK);
+    (void)wui_tk_imm_input_text(&imm, WUI_TK_LIT("##TitleText"), NULL, &tbuf);
+    assert(!wui_tk_imm_is_item_active(&imm));
+    assert(wui_tk_imm_is_item_deactivated(&imm));
+    assert(wui_tk_imm_is_item_deactivated_after_edit(&imm));
+    bool btn_clicked = wui_tk_imm_button(&imm, WUI_TK_LIT("OtherBtn"), wui_tk_vec2f_make(0.0f, 0.0f));
+    assert(btn_clicked);
+    (void)btn_clicked;
+    assert(wui_tk_imm_end_slice(&imm) == WUI_TK_OK);
+    assert(wui_tk_imm_end_frame(&imm) == WUI_TK_OK);
+
+    /* Next idle frame: input unmounts, wants_keyboard_capture is false. */
+    in = (wui_tk_imm_input){0};
+    in.now_ms = 180u;
+    in.mouse_pos = wui_tk_vec2f_make(btn_rect.x + 8.0f, btn_rect.y + 8.0f);
+    assert(wui_tk_imm_begin_frame(&imm, &scene, vp, &in) == WUI_TK_OK);
+    assert(wui_tk_imm_begin_slice(&imm, NULL, vp) == WUI_TK_OK);
+    (void)wui_tk_imm_button(&imm, WUI_TK_LIT("OtherBtn"), wui_tk_vec2f_make(0.0f, 0.0f));
+    assert(!wui_tk_imm_wants_keyboard_capture(&imm));
+    assert(wui_tk_imm_end_slice(&imm) == WUI_TK_OK);
+    assert(wui_tk_imm_end_frame(&imm) == WUI_TK_OK);
+
+    /* Case B: re-mount input for 1 frame, focus on click, unmount on click of another button without redrawing input. */
+    in = (wui_tk_imm_input){0};
+    in.now_ms = 190u;
+    in.mouse_pos = wui_tk_vec2f_make(input_rect.x + 8.0f, input_rect.y + 8.0f);
+    assert(wui_tk_imm_begin_frame(&imm, &scene, vp, &in) == WUI_TK_OK);
+    assert(wui_tk_imm_begin_slice(&imm, NULL, vp) == WUI_TK_OK);
+    (void)wui_tk_imm_input_text(&imm, WUI_TK_LIT("##TitleText"), NULL, &tbuf);
+    (void)wui_tk_imm_button(&imm, WUI_TK_LIT("OtherBtn"), wui_tk_vec2f_make(0.0f, 0.0f));
+    assert(wui_tk_imm_end_slice(&imm) == WUI_TK_OK);
+    assert(wui_tk_imm_end_frame(&imm) == WUI_TK_OK);
+
+    in = (wui_tk_imm_input){0};
+    in.now_ms = 200u;
+    in.mouse_pos = wui_tk_vec2f_make(input_rect.x + 8.0f, input_rect.y + 8.0f);
+    in.mouse_down[WUI_TK_MOUSE_LEFT] = 1u;
+    in.mouse_clicked[WUI_TK_MOUSE_LEFT] = 1u;
+    assert(wui_tk_imm_begin_frame(&imm, &scene, vp, &in) == WUI_TK_OK);
+    assert(wui_tk_imm_begin_slice(&imm, NULL, vp) == WUI_TK_OK);
+    (void)wui_tk_imm_input_text(&imm, WUI_TK_LIT("##TitleText"), NULL, &tbuf);
+    (void)wui_tk_imm_button(&imm, WUI_TK_LIT("OtherBtn"), wui_tk_vec2f_make(0.0f, 0.0f));
+    assert(wui_tk_imm_end_slice(&imm) == WUI_TK_OK);
+    assert(wui_tk_imm_end_frame(&imm) == WUI_TK_OK);
+    assert(wui_tk_imm_focused_field_id(&imm) != 0u);
+
+    in = (wui_tk_imm_input){0};
+    in.now_ms = 220u;
+    in.mouse_pos = wui_tk_vec2f_make(btn_rect.x + 8.0f, btn_rect.y + 8.0f);
+    in.mouse_down[WUI_TK_MOUSE_LEFT] = 1u;
+    in.mouse_clicked[WUI_TK_MOUSE_LEFT] = 1u;
+    assert(wui_tk_imm_begin_frame(&imm, &scene, vp, &in) == WUI_TK_OK);
+    assert(wui_tk_imm_focused_field_id(&imm) == 0u);
+    assert(wui_tk_imm_begin_slice(&imm, NULL, vp) == WUI_TK_OK);
+    assert(wui_tk_imm_button(&imm, WUI_TK_LIT("OtherBtn"), wui_tk_vec2f_make(0.0f, 0.0f)));
+    assert(wui_tk_imm_end_slice(&imm) == WUI_TK_OK);
+    assert(wui_tk_imm_end_frame(&imm) == WUI_TK_OK);
+
+    in = (wui_tk_imm_input){0};
+    in.now_ms = 240u;
+    assert(wui_tk_imm_begin_frame(&imm, &scene, vp, &in) == WUI_TK_OK);
+    assert(wui_tk_imm_begin_slice(&imm, NULL, vp) == WUI_TK_OK);
+    assert(!wui_tk_imm_wants_keyboard_capture(&imm));
+    assert(wui_tk_imm_end_slice(&imm) == WUI_TK_OK);
+    assert(wui_tk_imm_end_frame(&imm) == WUI_TK_OK);
+
+    /* Case C: Escape inside focused input field deactivates item while keeping keyboard capture
+       true for that frame, then drops keyboard capture on the next frame. */
+    in = (wui_tk_imm_input){0};
+    in.now_ms = 250u;
+    in.mouse_pos = wui_tk_vec2f_make(input_rect.x + 8.0f, input_rect.y + 8.0f);
+    assert(wui_tk_imm_begin_frame(&imm, &scene, vp, &in) == WUI_TK_OK);
+    assert(wui_tk_imm_begin_slice(&imm, NULL, vp) == WUI_TK_OK);
+    (void)wui_tk_imm_input_text(&imm, WUI_TK_LIT("##TitleText"), NULL, &tbuf);
+    assert(wui_tk_imm_end_slice(&imm) == WUI_TK_OK);
+    assert(wui_tk_imm_end_frame(&imm) == WUI_TK_OK);
+
+    in = (wui_tk_imm_input){0};
+    in.now_ms = 260u;
+    in.mouse_pos = wui_tk_vec2f_make(input_rect.x + 8.0f, input_rect.y + 8.0f);
+    in.mouse_down[WUI_TK_MOUSE_LEFT] = 1u;
+    in.mouse_clicked[WUI_TK_MOUSE_LEFT] = 1u;
+    assert(wui_tk_imm_begin_frame(&imm, &scene, vp, &in) == WUI_TK_OK);
+    assert(wui_tk_imm_begin_slice(&imm, NULL, vp) == WUI_TK_OK);
+    (void)wui_tk_imm_input_text(&imm, WUI_TK_LIT("##TitleText"), NULL, &tbuf);
+    assert(wui_tk_imm_end_slice(&imm) == WUI_TK_OK);
+    assert(wui_tk_imm_end_frame(&imm) == WUI_TK_OK);
+    assert(wui_tk_imm_focused_field_id(&imm) != 0u);
+
+    wui_tk_imm_key_event esc_ev = { .keycode = WUI_TK_KEY_ESCAPE, .repeat = false };
+    in = (wui_tk_imm_input){0};
+    in.now_ms = 280u;
+    in.keys_pressed = &esc_ev;
+    in.keys_pressed_count = 1u;
+    assert(wui_tk_imm_begin_frame(&imm, &scene, vp, &in) == WUI_TK_OK);
+    assert(wui_tk_imm_begin_slice(&imm, NULL, vp) == WUI_TK_OK);
+    (void)wui_tk_imm_input_text(&imm, WUI_TK_LIT("##TitleText"), NULL, &tbuf);
+    assert(!wui_tk_imm_is_item_active(&imm));
+    assert(wui_tk_imm_is_item_deactivated(&imm));
+    assert(wui_tk_imm_wants_keyboard_capture(&imm));
+    assert(wui_tk_imm_end_slice(&imm) == WUI_TK_OK);
+    assert(wui_tk_imm_end_frame(&imm) == WUI_TK_OK);
+
+    in = (wui_tk_imm_input){0};
+    in.now_ms = 300u;
+    assert(wui_tk_imm_begin_frame(&imm, &scene, vp, &in) == WUI_TK_OK);
+    assert(wui_tk_imm_begin_slice(&imm, NULL, vp) == WUI_TK_OK);
+    assert(!wui_tk_imm_wants_keyboard_capture(&imm));
+    assert(wui_tk_imm_end_slice(&imm) == WUI_TK_OK);
+    assert(wui_tk_imm_end_frame(&imm) == WUI_TK_OK);
+
+    wui_tk_scene_destroy(&scene);
+    wui_tk_imm_destroy(&imm);
+}
+
 int main(void) {
     test_poisoned_empty_slices();
     test_imm_widgets_and_ping_pong_frames();
@@ -1189,6 +1407,7 @@ int main(void) {
     test_host_sdl3_pacer_and_yasl_stub();
     test_v002_css_fkeys_scroll_text_and_slice_meta();
     test_popup_opening_click_persistence();
+    test_text_field_focus_and_deactivation_lifecycle();
     printf("test_ui: all tests passed!\n");
     return 0;
 }

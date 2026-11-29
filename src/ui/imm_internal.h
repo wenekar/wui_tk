@@ -330,8 +330,13 @@ struct wui_tk_imm_impl {
     wui_tk_id prev_active_id;
     wui_tk_vec2f prev_mouse_pos;
     wui_tk_id focused_field_id;
+    wui_tk_id prev_focused_field_id;
+    wui_tk_id frame_start_focused_field_id;
+    wui_tk_id frame_start_active_id;
     uint8_t active_edited;
     uint8_t prev_active_edited;
+    uint8_t focused_field_edited;
+    uint8_t prev_focused_field_edited;
     uint8_t focus_next_item;
     wui_tk_cursor requested_cursor;
 

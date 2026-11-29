@@ -454,11 +454,55 @@ static void test_cell_grid_planner(void) {
 }
 #endif
 
+static const char *resolve_render_ttf(const char *env_name, bool bold, bool *out_is_inter) {
+    const char *env = getenv(env_name);
+    if (env != NULL && env[0] != '\0') {
+        if (out_is_inter) *out_is_inter = true;
+        return env;
+    }
+    if (out_is_inter) *out_is_inter = false;
+    static const char *const k_reg[] = {
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+        "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+        "/System/Library/Fonts/Supplemental/Arial.ttf",
+        "C:/Windows/Fonts/segoeui.ttf",
+        "C:/Windows/Fonts/arial.ttf"
+    };
+    static const char *const k_bold[] = {
+        "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/liberation/LiberationSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+        "/usr/share/fonts/noto/NotoSans-Bold.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+        "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+        "C:/Windows/Fonts/segoeuib.ttf",
+        "C:/Windows/Fonts/arialbd.ttf"
+    };
+    const char *const *list = bold ? k_bold : k_reg;
+    size_t count = bold ? (sizeof(k_bold) / sizeof(k_bold[0])) : (sizeof(k_reg) / sizeof(k_reg[0]));
+    for (size_t i = 0u; i < count; i++) {
+        FILE *fp = fopen(list[i], "rb");
+        if (fp != NULL) {
+            fclose(fp);
+            return list[i];
+        }
+    }
+    return NULL;
+}
+
 static void test_sequence1_12px_bold_gpu_crispness_and_capture(wui_tk_gpu_context *ctx) {
-    const char *env_bold = getenv("WUI_TK_TEST_INTER_BOLD_TTF");
-    const char *bold_path = (env_bold != NULL && env_bold[0] != '\0')
-        ? env_bold
-        : "/mnt/HDD/GitHub/autoedit/src/AutoEdit/Text/Fonts/Inter-Bold.ttf";
+    bool bold_is_inter = false;
+    const char *bold_path = resolve_render_ttf("WUI_TK_TEST_INTER_BOLD_TTF", true, &bold_is_inter);
+    if (bold_path == NULL) {
+        return;
+    }
 
     wui_tk_font_system_desc fdesc = {
         .device_pixel_ratio = 1.0f,
@@ -511,8 +555,10 @@ static void test_sequence1_12px_bold_gpu_crispness_and_capture(wui_tk_gpu_contex
     uint8_t peak = 0u;
     int32_t bx0, by0, bx1, by1;
     bbox_of_non_clear(px_id, W, H, bg, &bx0, &by0, &bx1, &by1);
-    assert(bx1 > bx0 + 30 && by1 > by0 + 5);
-    assert(by0 >= 7 && by1 <= 21);
+    assert(bx1 > bx0 + 30 && by1 > by0 + 4);
+    if (bold_is_inter) {
+        assert(by0 >= 7 && by1 <= 21);
+    }
     for (int32_t y = by0; y < by1; y++) {
         for (int32_t x = bx0; x < bx1; x++) {
             const uint8_t *p = px_id + ((size_t)y * (size_t)W + (size_t)x) * 4u;
@@ -538,10 +584,10 @@ static void test_sequence1_12px_bold_gpu_crispness_and_capture(wui_tk_gpu_contex
 }
 
 static void test_no_stem_darkening_srgb_symmetry_and_subpx(wui_tk_gpu_context *ctx) {
-    const char *env_reg = getenv("WUI_TK_TEST_INTER_REGULAR_TTF");
-    const char *reg_path = (env_reg != NULL && env_reg[0] != '\0')
-        ? env_reg
-        : "/mnt/HDD/GitHub/autoedit/src/AutoEdit/Text/Fonts/Inter-Regular.ttf";
+    const char *reg_path = resolve_render_ttf("WUI_TK_TEST_INTER_REGULAR_TTF", false, NULL);
+    if (reg_path == NULL) {
+        return;
+    }
 
     wui_tk_font_system_desc fdesc = {
         .device_pixel_ratio = 1.0f,

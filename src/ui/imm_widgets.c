@@ -1185,6 +1185,7 @@ bool wui_tk_imm_input_text(
                             st->sel_anchor_byte = s0;
                             st->last_blink_ms = im->input.now_ms;
                             im->active_edited = 1u;
+                            im->focused_field_edited = 1u;
                             modified = true;
                         }
                     }
@@ -1199,6 +1200,7 @@ bool wui_tk_imm_input_text(
                         st->sel_anchor_byte = st->cursor_byte;
                         st->last_blink_ms = im->input.now_ms;
                         im->active_edited = 1u;
+                        im->focused_field_edited = 1u;
                         modified = true;
                     }
                 }
@@ -1219,6 +1221,7 @@ bool wui_tk_imm_input_text(
                         st->sel_anchor_byte = copy_len;
                         st->last_blink_ms = im->input.now_ms;
                         im->active_edited = 1u;
+                        im->focused_field_edited = 1u;
                         modified = true;
                     }
                     free(st->undo_bufs[top]);
@@ -1232,6 +1235,7 @@ bool wui_tk_imm_input_text(
                         st->cursor_byte = s0;
                         st->sel_anchor_byte = s0;
                         im->active_edited = 1u;
+                        im->focused_field_edited = 1u;
                         modified = true;
                     }
                 } else if (st->cursor_byte > 0u) {
@@ -1243,6 +1247,7 @@ bool wui_tk_imm_input_text(
                         st->cursor_byte = prev;
                         st->sel_anchor_byte = prev;
                         im->active_edited = 1u;
+                        im->focused_field_edited = 1u;
                         modified = true;
                     }
                 }
@@ -1254,6 +1259,7 @@ bool wui_tk_imm_input_text(
                         st->cursor_byte = s0;
                         st->sel_anchor_byte = s0;
                         im->active_edited = 1u;
+                        im->focused_field_edited = 1u;
                         modified = true;
                     }
                 } else if (st->cursor_byte < io_buf->len) {
@@ -1264,6 +1270,7 @@ bool wui_tk_imm_input_text(
                     if (imm_w_replace_range(io_buf, st->cursor_byte, next, wui_tk_str_from(NULL, 0u), multiline, NULL)) {
                         st->sel_anchor_byte = st->cursor_byte;
                         im->active_edited = 1u;
+                        im->focused_field_edited = 1u;
                         modified = true;
                     }
                 }
@@ -1277,6 +1284,7 @@ bool wui_tk_imm_input_text(
                         st->sel_anchor_byte = st->cursor_byte;
                         st->last_blink_ms = im->input.now_ms;
                         im->active_edited = 1u;
+                        im->focused_field_edited = 1u;
                         modified = true;
                     }
                 } else {
@@ -1301,6 +1309,7 @@ bool wui_tk_imm_input_text(
                 st->sel_anchor_byte = st->cursor_byte;
                 st->last_blink_ms = im->input.now_ms;
                 im->active_edited = 1u;
+                im->focused_field_edited = 1u;
                 modified = true;
             }
         }
