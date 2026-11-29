@@ -68,11 +68,8 @@ else
     font_deps += [
         dependency('freetype2'),
         harfbuzz_dep,
+        dl_dep,
     ]
-    fontconfig_dep = dependency('fontconfig', required: false)
-    if fontconfig_dep.found()
-        font_deps += [fontconfig_dep]
-    endif
 endif
 
 # Resolve optional feature toggles and dependencies

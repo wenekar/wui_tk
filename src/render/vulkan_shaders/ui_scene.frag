@@ -28,6 +28,7 @@ layout(std430, set = 0, binding = 4) readonly buffer WaveformPeakBuffer {
 
 layout(set = 0, binding = 5) uniform sampler2D uGlyphAtlas;
 layout(set = 0, binding = 6) uniform sampler2D uTextures[32];
+layout(set = 0, binding = 7) uniform sampler2D uGlyphAtlasRgba;
 
 layout(push_constant) uniform PushConstants {
     float invViewportWidth;
@@ -44,9 +45,16 @@ layout(location = 4) flat in vec4 vFill;
 layout(location = 5) flat in vec4 vBorder;
 layout(location = 6) flat in vec4 vParams;
 layout(location = 7) flat in uvec4 vFlags;
-layout(location = 8) flat in uvec2 vRawUvMin;
+layout(location = 8) flat in uvec4 vRawUv;
+layout(location = 9) flat in vec4 vGlyphPx;
+layout(location = 10) flat in uint vLinearIdentity;
 
+#if defined(DUAL_SRC_BLEND) && DUAL_SRC_BLEND != 0
+layout(location = 0, index = 0) out vec4 outColor;
+layout(location = 0, index = 1) out vec4 outMask;
+#else
 layout(location = 0) out vec4 outColor;
+#endif
 
 float srgbChannelToLinear(float c) {
     return (c <= 0.04045) ? (c / 12.92) : pow((c + 0.055) / 1.055, 2.4);
@@ -57,6 +65,25 @@ vec3 srgbToLinear(vec3 srgb) {
         srgbChannelToLinear(srgb.r),
         srgbChannelToLinear(srgb.g),
         srgbChannelToLinear(srgb.b));
+}
+
+float linearChannelToSrgb(float u) {
+    return (u <= 0.0031308) ? (u * 12.92) : (1.055 * pow(max(u, 0.0), 1.0 / 2.4) - 0.055);
+}
+
+vec3 linearToSrgb(vec3 lin) {
+    return vec3(
+        linearChannelToSrgb(lin.r),
+        linearChannelToSrgb(lin.g),
+        linearChannelToSrgb(lin.b));
+}
+
+vec3 adjustGlyphCoverageSrgb(vec3 cov, vec3 fgSrgb) {
+    float fgLum = clamp(dot(srgbToLinear(fgSrgb), vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+    vec3 c = clamp(cov, 0.0, 1.0);
+    vec3 darkCurve = vec3(1.0) - linearToSrgb(vec3(1.0) - c);
+    vec3 lightCurve = linearToSrgb(c);
+    return mix(darkCurve, lightCurve, fgLum);
 }
 
 float selectCornerRadius(vec2 p, uint cornerMask, float radius) {
@@ -213,22 +240,63 @@ void main() {
         color = blendInnerStroke(base, vBorder, d, borderWidthPx, effDpr);
         color.a *= outerCov;
     } else if (kind == 2u) {
-        vec4 sampleTex = (texSlot == 0u)
-            ? textureLod(uGlyphAtlas, vUv, 0.0)
-            : sampleUiTexture(texSlot, vUv);
-        if (cornerMask == 1u) {
-            /* Premultiplied RGBA color glyph converted to straight alpha for blending. */
-            float outA = sampleTex.a * vFill.a;
-            vec3 outRgb = (sampleTex.a > 1e-5)
-                ? (sampleTex.rgb / sampleTex.a)
-                : vec3(0.0);
-            color = vec4(outRgb, outA);
-        } else if (cornerMask == 2u) {
-            /* Subpixel RGB glyph coverage averaged across subpixel channels. */
-            float subCov = dot(sampleTex.rgb, vec3(0.299, 0.587, 0.114));
-            color = vec4(vFill.rgb, vFill.a * subCov);
+        vec4 sampleTex;
+        if (texSlot == 0u) {
+            bool useRgbaAtlas = (cornerMask == 1u || cornerMask == 2u);
+            vec2 texSize = useRgbaAtlas
+                ? vec2(textureSize(uGlyphAtlasRgba, 0))
+                : vec2(textureSize(uGlyphAtlas, 0));
+            vec2 uvMinF = vec2(float(vRawUv.x), float(vRawUv.y)) * (1.0 / 65535.0);
+            vec2 uvMaxF = vec2(float(vRawUv.z), float(vRawUv.w)) * (1.0 / 65535.0);
+            ivec2 texMin = ivec2(round(uvMinF * texSize));
+            ivec2 texMax = max(ivec2(round(uvMaxF * texSize)), texMin + ivec2(1));
+            vec2 texSpan = vec2(texMax - texMin);
+            bool oneToOne = (vLinearIdentity != 0u) && (texSize.x > 0.0) && (texSize.y > 0.0) &&
+                            abs(vGlyphPx.z - texSpan.x) < 0.25 && abs(vGlyphPx.w - texSpan.y) < 0.25;
+            if (oneToOne) {
+                ivec2 localPx = ivec2(floor(gl_FragCoord.xy - vGlyphPx.xy));
+                ivec2 coord = clamp(texMin + localPx, texMin, texMax - ivec2(1));
+                sampleTex = useRgbaAtlas
+                    ? texelFetch(uGlyphAtlasRgba, coord, 0)
+                    : texelFetch(uGlyphAtlas, coord, 0);
+            } else {
+                vec2 halfTexel = 0.5 / max(texSize, vec2(1.0));
+                vec2 clampedUv = clamp(
+                    vUv,
+                    vec2(texMin) / max(texSize, vec2(1.0)) + halfTexel,
+                    vec2(texMax) / max(texSize, vec2(1.0)) - halfTexel);
+                sampleTex = useRgbaAtlas
+                    ? textureLod(uGlyphAtlasRgba, clampedUv, 0.0)
+                    : textureLod(uGlyphAtlas, clampedUv, 0.0);
+            }
         } else {
-            color = vec4(vFill.rgb, vFill.a * sampleTex.r);
+            sampleTex = sampleUiTexture(texSlot, vUv);
+        }
+
+        if (cornerMask == 1u) {
+            color = vec4(sampleTex.rgb, sampleTex.a * vFill.a);
+        } else if (cornerMask == 2u) {
+            vec3 covRgb = (uOutputSrgbEncode == 0u)
+                ? adjustGlyphCoverageSrgb(sampleTex.rgb, vFill.rgb)
+                : clamp(sampleTex.rgb, 0.0, 1.0);
+            vec3 maskRgb = covRgb * vFill.a * clipAlpha;
+            float maskA = max(max(maskRgb.r, maskRgb.g), maskRgb.b);
+            if (maskA <= 0.001) {
+                discard;
+            }
+            vec3 fgRgb = (uOutputSrgbEncode != 0u) ? srgbToLinear(vFill.rgb) : vFill.rgb;
+#if defined(DUAL_SRC_BLEND) && DUAL_SRC_BLEND != 0
+            outColor = vec4(fgRgb * maskRgb, dot(maskRgb, vec3(0.2126, 0.7152, 0.0722)));
+            outMask = vec4(maskRgb, dot(maskRgb, vec3(0.2126, 0.7152, 0.0722)));
+#else
+            outColor = vec4(fgRgb, dot(maskRgb, vec3(0.2126, 0.7152, 0.0722)));
+#endif
+            return;
+        } else {
+            float cov = (uOutputSrgbEncode == 0u)
+                ? adjustGlyphCoverageSrgb(vec3(sampleTex.r), vFill.rgb).r
+                : sampleTex.r;
+            color = vec4(vFill.rgb, vFill.a * cov);
         }
     } else if (kind == 3u) {
         float blurSigma = max(borderWidthPx * 0.5, 0.5);
@@ -271,7 +339,7 @@ void main() {
         color = blendInnerStroke(vFill, vBorder, d, borderWidthPx, effDpr);
         color.a *= cov;
     } else if (kind == 7u) {
-        UiWaveformDrawGpu wf = waveformDraws[vRawUvMin.x];
+        UiWaveformDrawGpu wf = waveformDraws[vRawUv.x];
         if (wf.sampleCount == 0u) {
             discard;
         }
@@ -289,7 +357,7 @@ void main() {
                 maxPeak = max(maxPeak, readWaveformPeak16(sampleIndex));
             }
         }
-        float gain = (vRawUvMin.y > 0u) ? (float(vRawUvMin.y) * (1.0 / 256.0)) : 1.0;
+        float gain = (vRawUv.y > 0u) ? (float(vRawUv.y) * (1.0 / 256.0)) : 1.0;
         float amp = clamp((float(maxPeak) * (1.0 / 65535.0)) * gain, 0.0, 1.0);
         float dBar = abs(vLocalPos.y) - amp * vHalfSize.y;
         float cov = clamp(0.5 - dBar * effDpr, 0.0, 1.0);
@@ -303,5 +371,10 @@ void main() {
     if (uOutputSrgbEncode != 0u) {
         color.rgb = srgbToLinear(color.rgb);
     }
+#if defined(DUAL_SRC_BLEND) && DUAL_SRC_BLEND != 0
+    outColor = vec4(color.rgb * color.a, color.a);
+    outMask = vec4(color.a);
+#else
     outColor = color;
+#endif
 }

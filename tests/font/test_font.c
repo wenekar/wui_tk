@@ -374,12 +374,134 @@ static void test_atlas_growth_and_system_fallback(void) {
     wui_tk_font_system_destroy(sys);
 }
 
+static void test_sequence1_bold_12px_crispness_and_subpx(void) {
+    /* Verify units_per_em scale, baseline snapping, exact integer texels, GPOS kerning, and subpx. */
+    wui_tk_font_system_desc desc = {
+        .device_pixel_ratio = 1.0f,
+        .aa_mode = WUI_TK_FONT_AA_AUTO
+    };
+    wui_tk_font_system *sys = wui_tk_font_system_create(&desc);
+    assert(sys != NULL);
+    assert(wui_tk_font_add_file(
+        sys, WUI_TK_FONT_REGULAR, wui_tk_cstr(inter_regular_path()), NULL, NULL) == WUI_TK_OK);
+    assert(wui_tk_font_add_file(
+        sys, WUI_TK_FONT_BOLD, wui_tk_cstr(inter_bold_path()), NULL, NULL) == WUI_TK_OK);
+
+    wui_tk_font_metrics bold_m = {0};
+    assert(wui_tk_font_get_metrics(sys, WUI_TK_FONT_BOLD, 12.0f, &bold_m) == WUI_TK_OK);
+    float baseline_12 = wui_tk_font_baseline(sys, WUI_TK_FONT_BOLD, 12.0f);
+    assert(fabsf(baseline_12 - bold_m.baseline_px) < 1e-4f);
+    assert(fabsf(baseline_12 - floorf(baseline_12 + 0.5f)) < 1e-4f);
+    assert(baseline_12 > 7.0f && baseline_12 < 12.0f);
+
+    wui_tk_arena arena = {0};
+    wui_tk_shaped_glyph *glyphs = NULL;
+    uint32_t count = 0u;
+    wui_tk_text_bounds bounds = {0};
+    assert(wui_tk_font_shape_run_arena(
+        sys, WUI_TK_FONT_BOLD, 12.0f, wui_tk_vec2f_make(10.3f, 5.2f),
+        WUI_TK_LIT("Sequence 1"), 0.0f, &arena, &glyphs, &count, &bounds) == WUI_TK_OK);
+    assert(count == 10u);
+
+    uint32_t visible = 0u;
+    uint8_t max_cov = 0u;
+    float e_top_min = 1e6f, e_top_max = -1e6f;
+    for (uint32_t i = 0u; i < count; i++) {
+        const wui_tk_shaped_glyph *g = &glyphs[i];
+        if ((g->flags & WUI_TK_GLYPH_VISIBLE) == 0u) {
+            continue;
+        }
+        visible++;
+        /* Exact integer texel bounds at 1x DPR. */
+        assert(fabsf(g->quad.x - roundf(g->quad.x)) < 1e-4f);
+        assert(fabsf(g->quad.y - roundf(g->quad.y)) < 1e-4f);
+        assert(fabsf(g->quad.width - (float)g->atlas_width) < 1e-4f);
+        assert(fabsf(g->quad.height - (float)g->atlas_height) < 1e-4f);
+        if (g->codepoint == (uint32_t)'e') {
+            if (g->quad.y < e_top_min) e_top_min = g->quad.y;
+            if (g->quad.y > e_top_max) e_top_max = g->quad.y;
+        }
+        for (uint16_t py = 0u; py < g->atlas_height; py++) {
+            for (uint16_t px = 0u; px < g->atlas_width; px++) {
+                uint8_t a = wui_tk_font_atlas_sample(sys, g->atlas_x + (int32_t)px, g->atlas_y + (int32_t)py);
+                if (a > max_cov) max_cov = a;
+            }
+        }
+    }
+    assert(visible == 9u);
+    assert(max_cov >= 200u);
+    assert((e_top_max - e_top_min) <= 1.0f);
+
+    /* Verify wui_tk_scene_add_shaped_glyphs emits WUI_TK_PRIM_GLYPH instances. */
+    wui_tk_scene scene = {0};
+    assert(wui_tk_scene_reset(&scene, wui_tk_rect2f_make(0.0f, 0.0f, 200.0f, 40.0f)) == WUI_TK_OK);
+    assert(wui_tk_scene_add_shaped_glyphs(&scene, glyphs, count, wui_tk_rgb(230, 232, 236)) == WUI_TK_OK);
+    assert(scene.instance_count == 9u);
+    assert(wui_tk_unpack_primitive_kind(scene.instances[0].kind_and_corners) == WUI_TK_PRIM_GLYPH);
+    wui_tk_scene_destroy(&scene);
+
+    /* Explicit WUI_TK_FONT_AA_RGB at 1x produces WUI_TK_GLYPH_SUBPX with distinct subpixel channels. */
+    wui_tk_font_set_aa_mode(sys, WUI_TK_FONT_AA_RGB);
+    wui_tk_shaped_glyph *rgb_glyphs = NULL;
+    uint32_t rgb_count = 0u;
+    wui_tk_arena_reset(&arena);
+    assert(wui_tk_font_shape_run_arena(
+        sys, WUI_TK_FONT_BOLD, 12.0f, wui_tk_vec2f_make(0.0f, 0.0f),
+        WUI_TK_LIT("Sequence 1"), 0.0f, &arena, &rgb_glyphs, &rgb_count, NULL) == WUI_TK_OK);
+    assert(rgb_count == 10u);
+    assert((rgb_glyphs[0].flags & WUI_TK_GLYPH_SUBPX) != 0u);
+    bool has_subpx_fringe = false;
+    for (uint16_t py = 0u; py < rgb_glyphs[0].atlas_height; py++) {
+        for (uint16_t px = 0u; px < rgb_glyphs[0].atlas_width; px++) {
+            wui_tk_color c = wui_tk_font_atlas_sample_rgba(
+                sys, rgb_glyphs[0].atlas_x + (int32_t)px, rgb_glyphs[0].atlas_y + (int32_t)py);
+            if (c.r != c.g || c.g != c.b) {
+                has_subpx_fringe = true;
+            }
+        }
+    }
+    assert(has_subpx_fringe);
+
+    /* HiDPI DPR 2.0 under WUI_TK_FONT_AA_AUTO automatically falls back to grayscale. */
+    wui_tk_font_set_aa_mode(sys, WUI_TK_FONT_AA_AUTO);
+    wui_tk_font_system_set_dpr(sys, 2.0f);
+    wui_tk_shaped_glyph *hidpi_glyphs = NULL;
+    uint32_t hidpi_count = 0u;
+    wui_tk_arena_reset(&arena);
+    assert(wui_tk_font_shape_run_arena(
+        sys, WUI_TK_FONT_BOLD, 12.0f, wui_tk_vec2f_make(4.15f, 3.3f),
+        WUI_TK_LIT("Sequence 1"), 0.0f, &arena, &hidpi_glyphs, &hidpi_count, NULL) == WUI_TK_OK);
+    assert(hidpi_count == 10u);
+    for (uint32_t i = 0u; i < hidpi_count; i++) {
+        const wui_tk_shaped_glyph *g = &hidpi_glyphs[i];
+        if ((g->flags & WUI_TK_GLYPH_VISIBLE) == 0u) {
+            continue;
+        }
+        assert((g->flags & WUI_TK_GLYPH_SUBPX) == 0u);
+        assert(fabsf(g->quad.x * 2.0f - roundf(g->quad.x * 2.0f)) < 1e-3f);
+        assert(fabsf(g->quad.y * 2.0f - roundf(g->quad.y * 2.0f)) < 1e-3f);
+        assert(fabsf(g->quad.width * 2.0f - (float)g->atlas_width) < 1e-3f);
+        assert(fabsf(g->quad.height * 2.0f - (float)g->atlas_height) < 1e-3f);
+    }
+
+    /* HarfBuzz GPOS kerning pair ("AV") shrinks total advance compared to isolated 'A' + 'V'. */
+    wui_tk_text_bounds a_b = {0}, v_b = {0}, av_b = {0};
+    assert(wui_tk_font_measure_text(sys, WUI_TK_FONT_REGULAR, 24.0f, WUI_TK_LIT("A"), 0.0f, &a_b) == WUI_TK_OK);
+    assert(wui_tk_font_measure_text(sys, WUI_TK_FONT_REGULAR, 24.0f, WUI_TK_LIT("V"), 0.0f, &v_b) == WUI_TK_OK);
+    assert(wui_tk_font_measure_text(sys, WUI_TK_FONT_REGULAR, 24.0f, WUI_TK_LIT("AV"), 0.0f, &av_b) == WUI_TK_OK);
+    assert(av_b.width < (a_b.width + v_b.width) - 0.5f);
+
+    wui_tk_arena_destroy(&arena);
+    wui_tk_font_system_destroy(sys);
+}
+
 int main(void) {
     test_font5x7_zero_ttf_fallback();
     test_poisoned_empty_slices();
     test_inter_and_lucide_shaping_and_metrics();
     test_grid_shaping_phases_and_parallel_cache();
     test_atlas_growth_and_system_fallback();
+    test_sequence1_bold_12px_crispness_and_subpx();
     printf("test_font: all assertions passed\n");
     return 0;
 }

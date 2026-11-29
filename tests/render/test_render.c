@@ -1,5 +1,7 @@
 /* Unit and offscreen rendering tests for wui_tk GPU, CPU SIMD, and cell-grid renderers. */
 
+#include "wui_tk/arena.h"
+#include "wui_tk/font.h"
 #include "wui_tk/gpu.h"
 #include "wui_tk/grid.h"
 #include "wui_tk/palette.h"
@@ -303,7 +305,6 @@ static void test_gpu_offscreen_smoke_and_stability(wui_tk_gpu_context *ctx) {
     wui_tk_scene_destroy(&scene);
 }
 
-#ifdef WUI_TK_ENABLE_CPU_RENDER
 static void bbox_of_non_clear(const uint8_t *rgba, uint32_t w, uint32_t h,
                               wui_tk_color clear, int32_t *out_min_x, int32_t *out_min_y,
                               int32_t *out_max_x, int32_t *out_max_y) {
@@ -326,6 +327,8 @@ static void bbox_of_non_clear(const uint8_t *rgba, uint32_t w, uint32_t h,
     *out_max_x = x1;
     *out_max_y = y1;
 }
+
+#ifdef WUI_TK_ENABLE_CPU_RENDER
 
 static void test_cpu_render_and_gpu_parity(wui_tk_gpu_context *gpu_ctx) {
     int best_isa = wui_tk_render_isa_best();
@@ -449,6 +452,89 @@ static void test_cell_grid_planner(void) {
 }
 #endif
 
+static void test_sequence1_12px_bold_gpu_crispness_and_capture(wui_tk_gpu_context *ctx) {
+    const char *env_bold = getenv("WUI_TK_TEST_INTER_BOLD_TTF");
+    const char *bold_path = (env_bold != NULL && env_bold[0] != '\0')
+        ? env_bold
+        : "/mnt/HDD/GitHub/autoedit/src/AutoEdit/Text/Fonts/Inter-Bold.ttf";
+
+    wui_tk_font_system_desc fdesc = {
+        .device_pixel_ratio = 1.0f,
+        .aa_mode = WUI_TK_FONT_AA_AUTO
+    };
+    wui_tk_font_system *fonts = wui_tk_font_system_create(&fdesc);
+    assert(fonts != NULL);
+    assert(wui_tk_font_add_file(
+        fonts, WUI_TK_FONT_BOLD, wui_tk_cstr(bold_path), NULL, NULL) == WUI_TK_OK);
+
+    wui_tk_arena arena = {0};
+    wui_tk_shaped_glyph *glyphs = NULL;
+    uint32_t count = 0u;
+    assert(wui_tk_font_shape_run_arena(
+        fonts, WUI_TK_FONT_BOLD, 12.0f, wui_tk_vec2f_make(12.0f, 8.0f),
+        WUI_TK_LIT("Sequence 1"), 0.0f, &arena, &glyphs, &count, NULL) == WUI_TK_OK);
+    assert(count == 10u);
+
+    wui_tk_scene scene_id = {0};
+    assert(wui_tk_scene_reset(&scene_id, wui_tk_rect2f_make(0.0f, 0.0f, 128.0f, 32.0f)) == WUI_TK_OK);
+    assert(wui_tk_scene_add_shaped_glyphs(
+        &scene_id, glyphs, count, wui_tk_rgb(230, 232, 236)) == WUI_TK_OK);
+
+    /* Fractional tf.translate(0.37, 0.41) must snap identically to device pixels in vertex shader. */
+    wui_tk_scene scene_frac = {0};
+    assert(wui_tk_scene_reset(&scene_frac, wui_tk_rect2f_make(0.0f, 0.0f, 128.0f, 32.0f)) == WUI_TK_OK);
+    assert(wui_tk_scene_push_xform(&scene_frac, wui_tk_xform_translate(0.37f, 0.41f), false) == WUI_TK_OK);
+    assert(wui_tk_scene_add_shaped_glyphs(
+        &scene_frac, glyphs, count, wui_tk_rgb(230, 232, 236)) == WUI_TK_OK);
+    assert(wui_tk_scene_pop_xform(&scene_frac) == WUI_TK_OK);
+
+    assert(wui_tk_gpu_sync_font_atlas(ctx, fonts) == WUI_TK_OK);
+
+    const uint32_t W = 128u, H = 32u;
+    size_t bytes = (size_t)W * (size_t)H * 4u;
+    uint8_t *px_id = (uint8_t *)calloc(1u, bytes);
+    uint8_t *px_frac = (uint8_t *)calloc(1u, bytes);
+    assert(px_id != NULL && px_frac != NULL);
+
+    wui_tk_color bg = wui_tk_rgb(30, 31, 34);
+    assert(wui_tk_gpu_render_offscreen_at(
+        ctx, &scene_id, W, H, 1.0f, bg, 0u, px_id, bytes) == WUI_TK_OK);
+    assert(wui_tk_gpu_render_offscreen_at(
+        ctx, &scene_frac, W, H, 1.0f, bg, 0u, px_frac, bytes) == WUI_TK_OK);
+
+    /* Verify vertex device-pixel snap produces byte-identical output under small fractional shift. */
+    assert(memcmp(px_id, px_frac, bytes) == 0);
+
+    /* Verify crisp bright foreground stems and clean background above/below glyph box. */
+    uint8_t peak = 0u;
+    int32_t bx0, by0, bx1, by1;
+    bbox_of_non_clear(px_id, W, H, bg, &bx0, &by0, &bx1, &by1);
+    assert(bx1 > bx0 + 30 && by1 > by0 + 5);
+    assert(by0 >= 7 && by1 <= 21);
+    for (int32_t y = by0; y < by1; y++) {
+        for (int32_t x = bx0; x < bx1; x++) {
+            const uint8_t *p = px_id + ((size_t)y * (size_t)W + (size_t)x) * 4u;
+            if (p[0] > peak) peak = p[0];
+            if (p[1] > peak) peak = p[1];
+            if (p[2] > peak) peak = p[2];
+        }
+    }
+    assert(peak >= 190u);
+
+    /* Also exercise target capture API defensive guards without needing a window surface. */
+    uint32_t cw = 99u, ch = 99u;
+    assert(wui_tk_gpu_target_capture(
+        NULL, &scene_id, 1.0f, bg, 0u, px_id, bytes, &cw, &ch) == WUI_TK_ERR_INVALID_ARG);
+    assert(cw == 0u && ch == 0u);
+
+    free(px_id);
+    free(px_frac);
+    wui_tk_scene_destroy(&scene_id);
+    wui_tk_scene_destroy(&scene_frac);
+    wui_tk_arena_destroy(&arena);
+    wui_tk_font_system_destroy(fonts);
+}
+
 int main(void) {
     /* Test software Vulkan fallback path explicitly first. */
     wui_tk_gpu_desc sw_desc = {
@@ -461,6 +547,7 @@ int main(void) {
         assert(wui_tk_gpu_is_software(sw_ctx));
         test_gpu_fallback_texture_and_retirement(sw_ctx);
         test_gpu_offscreen_smoke_and_stability(sw_ctx);
+        test_sequence1_12px_bold_gpu_crispness_and_capture(sw_ctx);
         wui_tk_gpu_destroy(sw_ctx);
         printf("test_render: software Vulkan (llvmpipe) assertions passed\n");
     }
@@ -472,6 +559,7 @@ int main(void) {
     assert(!wui_tk_str_is_empty(wui_tk_gpu_description(ctx)));
     test_gpu_fallback_texture_and_retirement(ctx);
     test_gpu_offscreen_smoke_and_stability(ctx);
+    test_sequence1_12px_bold_gpu_crispness_and_capture(ctx);
 
 #ifdef WUI_TK_ENABLE_CPU_RENDER
     test_cpu_render_and_gpu_parity(ctx);

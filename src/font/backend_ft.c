@@ -1,10 +1,11 @@
-/* FreeType, HarfBuzz, and optional Fontconfig backend for wui_tk font module. */
+/* FreeType, HarfBuzz, and dlopen-ed Fontconfig backend for wui_tk font module. */
 
 #include "font/internal.h"
 
 #include <ft2build.h>
 #include FT_FREETYPE_H
 #include FT_GLYPH_H
+#include FT_LCD_FILTER_H
 #include FT_MODULE_H
 #include FT_OUTLINE_H
 #include FT_SYNTHESIS_H
@@ -13,12 +14,15 @@
 #include <hb.h>
 #include <hb-ft.h>
 
-#if defined(__has_include)
-#  if __has_include(<fontconfig/fontconfig.h>) && !defined(_WIN32) && !defined(__APPLE__)
-#    define WUI_TK_HAVE_FONTCONFIG 1
-#    include <fontconfig/fontconfig.h>
-#    include <pthread.h>
+#if defined(_WIN32)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
 #  endif
+#  include <windows.h>
+#elif !defined(__APPLE__)
+#  define WUI_TK_HAVE_FC_DLOPEN 1
+#  include <dlfcn.h>
+#  include <pthread.h>
 #endif
 
 #include <limits.h>
@@ -27,31 +31,143 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef WUI_TK_HAVE_FC_DLOPEN
+typedef struct FcConfig FcConfig;
+typedef struct FcPattern FcPattern;
+typedef struct FcCharSet FcCharSet;
+typedef unsigned char FcChar8;
+typedef unsigned int FcChar32;
+typedef int FcBool;
+
+enum {
+    WUI_TK_FC_MATCH_PATTERN = 0,
+    WUI_TK_FC_RESULT_MATCH = 0,
+    WUI_TK_FC_RESULT_NO_MATCH = 1,
+    WUI_TK_FC_RGBA_UNKNOWN = 0,
+    WUI_TK_FC_RGBA_RGB = 1,
+    WUI_TK_FC_RGBA_BGR = 2,
+    WUI_TK_FC_RGBA_VRGB = 3,
+    WUI_TK_FC_RGBA_VBGR = 4,
+    WUI_TK_FC_RGBA_NONE = 5,
+    WUI_TK_FC_WEIGHT_REGULAR = 80,
+    WUI_TK_FC_WEIGHT_BOLD = 200,
+    WUI_TK_FC_SLANT_ROMAN = 0,
+    WUI_TK_FC_SLANT_ITALIC = 100
+};
+
+typedef struct wui_tk_fc_api {
+    void *lib;
+    FcBool (*FcInit)(void);
+    void (*FcFini)(void);
+    FcConfig *(*FcInitLoadConfigAndFonts)(void);
+    void (*FcConfigDestroy)(FcConfig *);
+    FcPattern *(*FcPatternCreate)(void);
+    void (*FcPatternDestroy)(FcPattern *);
+    FcCharSet *(*FcCharSetCreate)(void);
+    void (*FcCharSetDestroy)(FcCharSet *);
+    FcBool (*FcCharSetAddChar)(FcCharSet *, FcChar32);
+    FcBool (*FcCharSetHasChar)(const FcCharSet *, FcChar32);
+    FcBool (*FcPatternAddCharSet)(FcPattern *, const char *, const FcCharSet *);
+    FcBool (*FcPatternAddInteger)(FcPattern *, const char *, int);
+    FcBool (*FcConfigSubstitute)(FcConfig *, FcPattern *, int);
+    void (*FcDefaultSubstitute)(FcPattern *);
+    FcPattern *(*FcFontMatch)(FcConfig *, FcPattern *, int *);
+    int (*FcPatternGetString)(const FcPattern *, const char *, int, FcChar8 **);
+    int (*FcPatternGetInteger)(const FcPattern *, const char *, int, int *);
+    int (*FcPatternGetCharSet)(const FcPattern *, const char *, int, FcCharSet **);
+    int (*FcPatternGetBool)(const FcPattern *, const char *, int, FcBool *);
+} wui_tk_fc_api;
+#endif
+
 typedef struct wui_tk_ft_state {
     FT_Library ft_lib;
     hb_buffer_t *hb_buf;
-#ifdef WUI_TK_HAVE_FONTCONFIG
+    uint32_t os_aa_mode;
+    bool os_aa_cached;
+#ifdef WUI_TK_HAVE_FC_DLOPEN
     FcConfig *fc_cfg;
     bool fc_tried;
     bool fc_pinned;
 #endif
 } wui_tk_ft_state;
 
-#ifdef WUI_TK_HAVE_FONTCONFIG
+#ifdef WUI_TK_HAVE_FC_DLOPEN
 static pthread_mutex_t g_wui_tk_fc_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t g_wui_tk_fc_refs = 0u;
+static wui_tk_fc_api g_wui_tk_fc;
+static bool g_wui_tk_fc_load_tried = false;
+
+static bool ft_fc_sym(void *lib, const char *name, void *out_fn) {
+    void *sym = dlsym(lib, name);
+    if (!sym) {
+        return false;
+    }
+    memcpy(out_fn, &sym, sizeof(void *));
+    return true;
+}
+
+static bool ft_fc_load_locked(void) {
+    if (g_wui_tk_fc.lib) {
+        return true;
+    }
+    if (g_wui_tk_fc_load_tried) {
+        return false;
+    }
+    g_wui_tk_fc_load_tried = true;
+
+    void *lib = dlopen("libfontconfig.so.1", RTLD_LAZY | RTLD_LOCAL);
+    if (!lib) {
+        lib = dlopen("libfontconfig.so", RTLD_LAZY | RTLD_LOCAL);
+    }
+    if (!lib) {
+        return false;
+    }
+
+    wui_tk_fc_api api;
+    memset(&api, 0, sizeof(api));
+    api.lib = lib;
+    bool ok = ft_fc_sym(lib, "FcInit", &api.FcInit) &&
+              ft_fc_sym(lib, "FcFini", &api.FcFini) &&
+              ft_fc_sym(lib, "FcInitLoadConfigAndFonts", &api.FcInitLoadConfigAndFonts) &&
+              ft_fc_sym(lib, "FcConfigDestroy", &api.FcConfigDestroy) &&
+              ft_fc_sym(lib, "FcPatternCreate", &api.FcPatternCreate) &&
+              ft_fc_sym(lib, "FcPatternDestroy", &api.FcPatternDestroy) &&
+              ft_fc_sym(lib, "FcCharSetCreate", &api.FcCharSetCreate) &&
+              ft_fc_sym(lib, "FcCharSetDestroy", &api.FcCharSetDestroy) &&
+              ft_fc_sym(lib, "FcCharSetAddChar", &api.FcCharSetAddChar) &&
+              ft_fc_sym(lib, "FcCharSetHasChar", &api.FcCharSetHasChar) &&
+              ft_fc_sym(lib, "FcPatternAddCharSet", &api.FcPatternAddCharSet) &&
+              ft_fc_sym(lib, "FcPatternAddInteger", &api.FcPatternAddInteger) &&
+              ft_fc_sym(lib, "FcConfigSubstitute", &api.FcConfigSubstitute) &&
+              ft_fc_sym(lib, "FcDefaultSubstitute", &api.FcDefaultSubstitute) &&
+              ft_fc_sym(lib, "FcFontMatch", &api.FcFontMatch) &&
+              ft_fc_sym(lib, "FcPatternGetString", &api.FcPatternGetString) &&
+              ft_fc_sym(lib, "FcPatternGetInteger", &api.FcPatternGetInteger) &&
+              ft_fc_sym(lib, "FcPatternGetCharSet", &api.FcPatternGetCharSet);
+    if (!ok) {
+        dlclose(lib);
+        return false;
+    }
+    ft_fc_sym(lib, "FcPatternGetBool", &api.FcPatternGetBool);
+    g_wui_tk_fc = api;
+    return true;
+}
 
 static FcConfig *ft_fc_acquire(void) {
     pthread_mutex_lock(&g_wui_tk_fc_mu);
-    if (!FcInit()) {
+    if (!ft_fc_load_locked()) {
         pthread_mutex_unlock(&g_wui_tk_fc_mu);
         return NULL;
     }
-    FcConfig *cfg = FcInitLoadConfigAndFonts();
+    if (!g_wui_tk_fc.FcInit()) {
+        pthread_mutex_unlock(&g_wui_tk_fc_mu);
+        return NULL;
+    }
+    FcConfig *cfg = g_wui_tk_fc.FcInitLoadConfigAndFonts();
     if (cfg) {
         g_wui_tk_fc_refs++;
     } else if (g_wui_tk_fc_refs == 0u) {
-        FcFini();
+        g_wui_tk_fc.FcFini();
     }
     pthread_mutex_unlock(&g_wui_tk_fc_mu);
     return cfg;
@@ -59,16 +175,30 @@ static FcConfig *ft_fc_acquire(void) {
 
 static void ft_fc_release(FcConfig *cfg) {
     pthread_mutex_lock(&g_wui_tk_fc_mu);
-    if (cfg) {
-        FcConfigDestroy(cfg);
-    }
-    if (g_wui_tk_fc_refs > 0u) {
-        g_wui_tk_fc_refs--;
-        if (g_wui_tk_fc_refs == 0u) {
-            FcFini();
+    if (g_wui_tk_fc.lib) {
+        if (cfg && g_wui_tk_fc.FcConfigDestroy) {
+            g_wui_tk_fc.FcConfigDestroy(cfg);
+        }
+        if (g_wui_tk_fc_refs > 0u) {
+            g_wui_tk_fc_refs--;
+            if (g_wui_tk_fc_refs == 0u && g_wui_tk_fc.FcFini) {
+                g_wui_tk_fc.FcFini();
+            }
         }
     }
     pthread_mutex_unlock(&g_wui_tk_fc_mu);
+}
+
+static FcConfig *ft_fc_ensure_state(wui_tk_ft_state *st) {
+    if (!st) {
+        return NULL;
+    }
+    if (!st->fc_cfg && !st->fc_tried) {
+        st->fc_tried = true;
+        st->fc_cfg = ft_fc_acquire();
+        st->fc_pinned = (st->fc_cfg != NULL);
+    }
+    return st->fc_cfg;
 }
 #endif
 
@@ -78,6 +208,7 @@ typedef struct wui_tk_ft_face {
     hb_face_t *hb_face;
     hb_font_t *hb_font;
     int32_t ref_size_px;
+    int32_t applied_ppem_26;
     bool is_scalable;
 } wui_tk_ft_face;
 
@@ -205,6 +336,7 @@ static bool ft_be_init(wui_tk_font_system *sys) {
     FT_Bool no_darken = 0;
     FT_Property_Set(st->ft_lib, "cff", "no-stem-darkening", &no_darken);
     FT_Property_Set(st->ft_lib, "autofit", "no-stem-darkening", &no_darken);
+    FT_Library_SetLcdFilter(st->ft_lib, FT_LCD_FILTER_DEFAULT);
 
     st->hb_buf = hb_buffer_create();
     if (!st->hb_buf) {
@@ -224,7 +356,7 @@ static void ft_be_destroy(wui_tk_font_system *sys) {
     if (st->hb_buf) {
         hb_buffer_destroy(st->hb_buf);
     }
-#ifdef WUI_TK_HAVE_FONTCONFIG
+#ifdef WUI_TK_HAVE_FC_DLOPEN
     if (st->fc_pinned) {
         ft_fc_release(st->fc_cfg);
         st->fc_cfg = NULL;
@@ -293,6 +425,7 @@ static void *ft_be_open_memory_face(wui_tk_font_system *sys, const uint8_t *byte
     bf->hb_face = hb_face;
     bf->hb_font = hb_font;
     bf->ref_size_px = WUI_TK_FONT_REF_SIZE_PX;
+    bf->applied_ppem_26 = 0;
     bf->is_scalable = scalable;
     return bf;
 }
@@ -414,11 +547,112 @@ static uint8_t ft_bitmap_alpha(const FT_Bitmap *bm, const uint8_t *row, uint32_t
     }
 }
 
+static uint32_t ft_query_os_aa_mode(wui_tk_ft_state *st) {
+    if (!st) {
+        return WUI_TK_FONT_AA_RGB;
+    }
+    if (st->os_aa_cached) {
+        return st->os_aa_mode;
+    }
+    uint32_t mode = WUI_TK_FONT_AA_RGB;
+#if defined(_WIN32)
+    BOOL smoothing = FALSE;
+    UINT smoothing_type = 0u;
+    UINT orient = 1u;
+    if (SystemParametersInfoW(SPI_GETFONTSMOOTHING, 0u, &smoothing, 0u) && smoothing) {
+        if (SystemParametersInfoW(SPI_GETFONTSMOOTHINGTYPE, 0u, &smoothing_type, 0u) &&
+            smoothing_type == 0x0002u) {
+            if (SystemParametersInfoW(0x2012u, 0u, &orient, 0u) && orient == 0u) {
+                mode = WUI_TK_FONT_AA_BGR;
+            } else {
+                mode = WUI_TK_FONT_AA_RGB;
+            }
+        } else {
+            mode = WUI_TK_FONT_AA_GRAYSCALE;
+        }
+    } else {
+        mode = WUI_TK_FONT_AA_GRAYSCALE;
+    }
+#elif defined(__APPLE__)
+    mode = WUI_TK_FONT_AA_GRAYSCALE;
+#elif defined(WUI_TK_HAVE_FC_DLOPEN)
+    FcConfig *cfg = ft_fc_ensure_state(st);
+    if (cfg && g_wui_tk_fc.lib) {
+        pthread_mutex_lock(&g_wui_tk_fc_mu);
+        FcPattern *pat = g_wui_tk_fc.FcPatternCreate();
+        if (pat) {
+            g_wui_tk_fc.FcConfigSubstitute(cfg, pat, WUI_TK_FC_MATCH_PATTERN);
+            g_wui_tk_fc.FcDefaultSubstitute(pat);
+            int res = WUI_TK_FC_RESULT_NO_MATCH;
+            FcPattern *match = g_wui_tk_fc.FcFontMatch(cfg, pat, &res);
+            if (match) {
+                FcBool aa = 1;
+                if (g_wui_tk_fc.FcPatternGetBool &&
+                    g_wui_tk_fc.FcPatternGetBool(match, "antialias", 0, &aa) == WUI_TK_FC_RESULT_MATCH &&
+                    aa == 0) {
+                    mode = WUI_TK_FONT_AA_MONO;
+                } else {
+                    int rgba = WUI_TK_FC_RGBA_UNKNOWN;
+                    if (g_wui_tk_fc.FcPatternGetInteger(match, "rgba", 0, &rgba) == WUI_TK_FC_RESULT_MATCH) {
+                        switch (rgba) {
+                        case WUI_TK_FC_RGBA_BGR:
+                            mode = WUI_TK_FONT_AA_BGR;
+                            break;
+                        case WUI_TK_FC_RGBA_NONE:
+                        case WUI_TK_FC_RGBA_VRGB:
+                        case WUI_TK_FC_RGBA_VBGR:
+                            mode = WUI_TK_FONT_AA_GRAYSCALE;
+                            break;
+                        case WUI_TK_FC_RGBA_RGB:
+                        case WUI_TK_FC_RGBA_UNKNOWN:
+                        default:
+                            mode = WUI_TK_FONT_AA_RGB;
+                            break;
+                        }
+                    }
+                }
+                g_wui_tk_fc.FcPatternDestroy(match);
+            }
+            g_wui_tk_fc.FcPatternDestroy(pat);
+        }
+        pthread_mutex_unlock(&g_wui_tk_fc_mu);
+    }
+#endif
+    st->os_aa_mode = mode;
+    st->os_aa_cached = true;
+    return mode;
+}
+
+static uint32_t ft_effective_aa_mode(wui_tk_font_system *sys) {
+    if (!sys) {
+        return WUI_TK_FONT_AA_GRAYSCALE;
+    }
+    uint32_t mode = sys->aa_mode;
+    if (mode == WUI_TK_FONT_AA_AUTO) {
+        if (fabsf(sys->dpr - 1.0f) <= 0.05f && sys->atlas.enable_rgba8) {
+            mode = ft_query_os_aa_mode((wui_tk_ft_state *)sys->backend_state);
+        } else {
+            mode = WUI_TK_FONT_AA_GRAYSCALE;
+        }
+    }
+    if ((mode == WUI_TK_FONT_AA_RGB || mode == WUI_TK_FONT_AA_BGR) &&
+        !sys->atlas.enable_rgba8) {
+        mode = WUI_TK_FONT_AA_GRAYSCALE;
+    }
+    return mode;
+}
+
+static uint32_t ft_be_detect_aa_mode(wui_tk_font_system *sys) {
+    return ft_effective_aa_mode(sys);
+}
+
 static void ft_copy_bitmap(const FT_Bitmap *bm, int32_t left, int32_t top,
-                           float advance_x_px, wui_tk_raster_bitmap *out_bm) {
+                           float advance_x_px, bool subpx_bgr,
+                           wui_tk_raster_bitmap *out_bm) {
     uint32_t w = (uint32_t)bm->width;
     uint32_t h = (uint32_t)bm->rows;
     bool color = bm->pixel_mode == FT_PIXEL_MODE_BGRA;
+    bool subpx = !color && (bm->pixel_mode == FT_PIXEL_MODE_LCD || bm->pixel_mode == FT_PIXEL_MODE_LCD_V);
     if (bm->pixel_mode == FT_PIXEL_MODE_LCD) {
         w /= 3u;
     } else if (bm->pixel_mode == FT_PIXEL_MODE_LCD_V) {
@@ -428,11 +662,15 @@ static void ft_copy_bitmap(const FT_Bitmap *bm, int32_t left, int32_t top,
     out_bm->left = left;
     out_bm->top = top;
     out_bm->advance_x_px = advance_x_px;
-    if (!wui_tk_raster_bitmap_alloc(out_bm, w, h, color)) {
+    if (!wui_tk_raster_bitmap_alloc(out_bm, w, h, color || subpx)) {
         out_bm->width = 0u;
         out_bm->height = 0u;
+        out_bm->is_color = false;
+        out_bm->is_subpx = false;
         return;
     }
+    out_bm->is_color = color;
+    out_bm->is_subpx = subpx;
     if (w == 0u || h == 0u || !bm->buffer) {
         return;
     }
@@ -467,9 +705,41 @@ static void ft_copy_bitmap(const FT_Bitmap *bm, int32_t left, int32_t top,
                 dst_a[c] = a;
             }
         } else if (bm->pixel_mode == FT_PIXEL_MODE_LCD) {
+            uint8_t *dst_rgba = out_bm->rgba8 + (size_t)r * (size_t)w * 4u;
             for (uint32_t c = 0u; c < w; c++) {
                 const uint8_t *p = src + (size_t)c * 3u;
-                dst_a[c] = (uint8_t)(((unsigned int)p[0] * 77u + (unsigned int)p[1] * 150u + (unsigned int)p[2] * 29u) >> 8);
+                uint8_t cr = p[subpx_bgr ? 2u : 0u];
+                uint8_t cg = p[1u];
+                uint8_t cb = p[subpx_bgr ? 0u : 2u];
+                uint8_t luma = (uint8_t)(((unsigned int)cr * 77u + (unsigned int)cg * 150u + (unsigned int)cb * 29u) >> 8);
+                if (luma == 0u && (cr | cg | cb) != 0u) {
+                    luma = 1u;
+                }
+                dst_rgba[c * 4u + 0u] = cr;
+                dst_rgba[c * 4u + 1u] = cg;
+                dst_rgba[c * 4u + 2u] = cb;
+                dst_rgba[c * 4u + 3u] = luma;
+                dst_a[c] = luma;
+            }
+        } else if (bm->pixel_mode == FT_PIXEL_MODE_LCD_V) {
+            uint8_t *dst_rgba = out_bm->rgba8 + (size_t)r * (size_t)w * 4u;
+            uint32_t row0_idx = pitch >= 0 ? (r * 3u + 0u) : ((uint32_t)bm->rows - 1u - (r * 3u + 0u));
+            uint32_t row2_idx = pitch >= 0 ? (r * 3u + 2u) : ((uint32_t)bm->rows - 1u - (r * 3u + 2u));
+            const uint8_t *src0 = bm->buffer + (size_t)row0_idx * apitch;
+            const uint8_t *src2 = bm->buffer + (size_t)row2_idx * apitch;
+            for (uint32_t c = 0u; c < w; c++) {
+                uint8_t cr = src0[c];
+                uint8_t cg = src[c];
+                uint8_t cb = src2[c];
+                uint8_t luma = (uint8_t)(((unsigned int)cr * 77u + (unsigned int)cg * 150u + (unsigned int)cb * 29u) >> 8);
+                if (luma == 0u && (cr | cg | cb) != 0u) {
+                    luma = 1u;
+                }
+                dst_rgba[c * 4u + 0u] = cr;
+                dst_rgba[c * 4u + 1u] = cg;
+                dst_rgba[c * 4u + 2u] = cb;
+                dst_rgba[c * 4u + 3u] = luma;
+                dst_a[c] = luma;
             }
         } else {
             for (uint32_t c = 0u; c < w; c++) {
@@ -495,10 +765,28 @@ static bool ft_be_rasterize_glyph(wui_tk_font_system *sys, void *be_face, uint32
     FT_Pos hb_adv_26 = (FT_Pos)hb_font_get_glyph_h_advance(bf->hb_font, glyph_index);
     float adv_px = ((float)hb_adv_26 / 64.0f) * scale_x;
 
-    FT_Render_Mode render_mode = (sys->aa_mode == WUI_TK_FONT_AA_MONO) ? FT_RENDER_MODE_MONO : FT_RENDER_MODE_NORMAL;
+    uint32_t aa = ft_effective_aa_mode(sys);
+    bool subpx_bgr = (aa == WUI_TK_FONT_AA_BGR);
+    FT_Render_Mode render_mode = FT_RENDER_MODE_NORMAL;
+    if (aa == WUI_TK_FONT_AA_MONO) {
+        render_mode = FT_RENDER_MODE_MONO;
+    } else if (aa == WUI_TK_FONT_AA_RGB || aa == WUI_TK_FONT_AA_BGR) {
+        render_mode = FT_RENDER_MODE_LCD;
+    }
 
     if (bf->is_scalable) {
-        FT_Int32 load_flags = FT_LOAD_NO_HINTING | FT_LOAD_NO_BITMAP;
+        float target_ppem_y = scale_y * (float)bf->ref_size_px;
+        FT_F26Dot6 want_ppem_26 = (FT_F26Dot6)llround((double)target_ppem_y * 64.0);
+        if (want_ppem_26 < 64) {
+            want_ppem_26 = 64;
+        }
+        if (want_ppem_26 != bf->applied_ppem_26) {
+            if (FT_Set_Char_Size(ft_face, 0, want_ppem_26, 72u, 72u) == 0) {
+                bf->applied_ppem_26 = want_ppem_26;
+            }
+        }
+
+        FT_Int32 load_flags = FT_LOAD_TARGET_LIGHT | FT_LOAD_NO_BITMAP;
         if (FT_Load_Glyph(ft_face, glyph_index, load_flags) == 0 &&
             ft_face->glyph->format == FT_GLYPH_FORMAT_OUTLINE) {
             if (ft_face->glyph->outline.n_points == 0) {
@@ -506,6 +794,8 @@ static bool ft_be_rasterize_glyph(wui_tk_font_system *sys, void *be_face, uint32
                 out_bm->left = 0;
                 out_bm->top = 0;
                 out_bm->advance_x_px = adv_px;
+                out_bm->is_color = false;
+                out_bm->is_subpx = false;
                 return true;
             }
             if ((style_flags & WUI_TK_GRID_BOLD) != 0u) {
@@ -515,30 +805,28 @@ static bool ft_be_rasterize_glyph(wui_tk_font_system *sys, void *be_face, uint32
                 FT_GlyphSlot_Oblique(ft_face->glyph);
             }
 
-            FT_Glyph glyph = NULL;
-            if (FT_Get_Glyph(ft_face->glyph, &glyph) != 0 || !glyph) {
-                return false;
+            FT_Outline *ol = &ft_face->glyph->outline;
+            if (fabsf(scale_x - scale_y) > 1e-4f) {
+                FT_Matrix matrix;
+                matrix.xx = (FT_Fixed)lround(((double)scale_x / (double)scale_y) * 65536.0);
+                matrix.xy = 0;
+                matrix.yx = 0;
+                matrix.yy = 65536;
+                FT_Outline_Transform(ol, &matrix);
             }
-            FT_Outline *ol = &((FT_OutlineGlyph)glyph)->outline;
-            FT_Matrix matrix;
-            matrix.xx = (FT_Fixed)lround((double)scale_x * 65536.0);
-            matrix.xy = 0;
-            matrix.yx = 0;
-            matrix.yy = (FT_Fixed)lround((double)scale_y * 65536.0);
-            FT_Outline_Transform(ol, &matrix);
 
             FT_Pos shift_x = (FT_Pos)((uint32_t)(phase & 3u) * 16u);
             if (shift_x != 0) {
                 FT_Outline_Translate(ol, shift_x, 0);
             }
 
-            if (FT_Glyph_To_Bitmap(&glyph, render_mode, NULL, 1) != 0) {
-                FT_Done_Glyph(glyph);
+            if (FT_Render_Glyph(ft_face->glyph, render_mode) != 0) {
                 return false;
             }
-            const FT_BitmapGlyph bg = (FT_BitmapGlyph)glyph;
-            ft_copy_bitmap(&bg->bitmap, (int32_t)bg->left, (int32_t)bg->top, adv_px, out_bm);
-            FT_Done_Glyph(glyph);
+            ft_copy_bitmap(&ft_face->glyph->bitmap,
+                           (int32_t)ft_face->glyph->bitmap_left,
+                           (int32_t)ft_face->glyph->bitmap_top,
+                           adv_px, subpx_bgr, out_bm);
             return true;
         }
     }
@@ -553,10 +841,11 @@ static bool ft_be_rasterize_glyph(wui_tk_font_system *sys, void *be_face, uint32
                    (int32_t)ft_face->glyph->bitmap_left,
                    (int32_t)ft_face->glyph->bitmap_top,
                    adv_px > 0.0f ? adv_px : ((float)ft_face->glyph->advance.x / 64.0f),
-                   out_bm);
+                   false, out_bm);
     return true;
 }
 
+#ifdef WUI_TK_HAVE_FC_DLOPEN
 static bool ft_read_file_bytes(const char *path, uint8_t **out_bytes, size_t *out_len) {
     *out_bytes = NULL;
     *out_len = 0u;
@@ -595,6 +884,7 @@ static bool ft_read_file_bytes(const char *path, uint8_t **out_bytes, size_t *ou
     *out_len = got;
     return true;
 }
+#endif
 
 static bool ft_be_find_system_font(wui_tk_font_system *sys, uint32_t cp, uint32_t weight,
                                    bool italic, uint8_t **out_bytes, size_t *out_len,
@@ -602,57 +892,52 @@ static bool ft_be_find_system_font(wui_tk_font_system *sys, uint32_t cp, uint32_
     *out_bytes = NULL;
     *out_len = 0u;
     *out_face_index = 0u;
-#ifdef WUI_TK_HAVE_FONTCONFIG
+#ifdef WUI_TK_HAVE_FC_DLOPEN
     wui_tk_ft_state *st = (wui_tk_ft_state *)sys->backend_state;
-    if (!st) {
-        return false;
-    }
-    if (!st->fc_cfg && !st->fc_tried) {
-        st->fc_tried = true;
-        st->fc_cfg = ft_fc_acquire();
-        st->fc_pinned = (st->fc_cfg != NULL);
-    }
-    if (!st->fc_cfg) {
+    FcConfig *cfg = ft_fc_ensure_state(st);
+    if (!cfg || !g_wui_tk_fc.lib) {
         return false;
     }
     pthread_mutex_lock(&g_wui_tk_fc_mu);
 
-    FcPattern *pat = FcPatternCreate();
-    FcCharSet *cs = FcCharSetCreate();
+    FcPattern *pat = g_wui_tk_fc.FcPatternCreate();
+    FcCharSet *cs = g_wui_tk_fc.FcCharSetCreate();
     if (!pat || !cs) {
-        if (cs) FcCharSetDestroy(cs);
-        if (pat) FcPatternDestroy(pat);
+        if (cs) g_wui_tk_fc.FcCharSetDestroy(cs);
+        if (pat) g_wui_tk_fc.FcPatternDestroy(pat);
         pthread_mutex_unlock(&g_wui_tk_fc_mu);
         return false;
     }
-    FcCharSetAddChar(cs, (FcChar32)cp);
-    FcPatternAddCharSet(pat, FC_CHARSET, cs);
-    FcPatternAddInteger(pat, FC_WEIGHT, weight >= 600u ? FC_WEIGHT_BOLD : FC_WEIGHT_REGULAR);
-    FcPatternAddInteger(pat, FC_SLANT, italic ? FC_SLANT_ITALIC : FC_SLANT_ROMAN);
-    FcConfigSubstitute(st->fc_cfg, pat, FcMatchPattern);
-    FcDefaultSubstitute(pat);
+    g_wui_tk_fc.FcCharSetAddChar(cs, (FcChar32)cp);
+    g_wui_tk_fc.FcPatternAddCharSet(pat, "charset", cs);
+    g_wui_tk_fc.FcPatternAddInteger(
+        pat, "weight", weight >= 600u ? WUI_TK_FC_WEIGHT_BOLD : WUI_TK_FC_WEIGHT_REGULAR);
+    g_wui_tk_fc.FcPatternAddInteger(
+        pat, "slant", italic ? WUI_TK_FC_SLANT_ITALIC : WUI_TK_FC_SLANT_ROMAN);
+    g_wui_tk_fc.FcConfigSubstitute(cfg, pat, WUI_TK_FC_MATCH_PATTERN);
+    g_wui_tk_fc.FcDefaultSubstitute(pat);
 
-    FcResult res = FcResultNoMatch;
-    FcPattern *match = FcFontMatch(st->fc_cfg, pat, &res);
+    int res = WUI_TK_FC_RESULT_NO_MATCH;
+    FcPattern *match = g_wui_tk_fc.FcFontMatch(cfg, pat, &res);
     bool ok = false;
     if (match) {
         FcChar8 *file = NULL;
         int idx = 0;
         FcCharSet *match_cs = NULL;
-        if (FcPatternGetString(match, FC_FILE, 0, &file) == FcResultMatch && file) {
-            FcPatternGetInteger(match, FC_INDEX, 0, &idx);
-            if (FcPatternGetCharSet(match, FC_CHARSET, 0, &match_cs) != FcResultMatch ||
-                !match_cs || FcCharSetHasChar(match_cs, (FcChar32)cp)) {
+        if (g_wui_tk_fc.FcPatternGetString(match, "file", 0, &file) == WUI_TK_FC_RESULT_MATCH && file) {
+            g_wui_tk_fc.FcPatternGetInteger(match, "index", 0, &idx);
+            if (g_wui_tk_fc.FcPatternGetCharSet(match, "charset", 0, &match_cs) != WUI_TK_FC_RESULT_MATCH ||
+                !match_cs || g_wui_tk_fc.FcCharSetHasChar(match_cs, (FcChar32)cp)) {
                 if (ft_read_file_bytes((const char *)file, out_bytes, out_len)) {
                     *out_face_index = idx >= 0 ? (uint32_t)idx : 0u;
                     ok = true;
                 }
             }
         }
-        FcPatternDestroy(match);
+        g_wui_tk_fc.FcPatternDestroy(match);
     }
-    FcCharSetDestroy(cs);
-    FcPatternDestroy(pat);
+    g_wui_tk_fc.FcCharSetDestroy(cs);
+    g_wui_tk_fc.FcPatternDestroy(pat);
     pthread_mutex_unlock(&g_wui_tk_fc_mu);
     return ok;
 #else
@@ -678,7 +963,8 @@ static const wui_tk_font_backend g_wui_tk_ft_backend = {
     ft_be_shape_run,
     ft_be_rasterize_glyph,
     ft_be_find_system_font,
-    ft_be_free_system_font_bytes
+    ft_be_free_system_font_bytes,
+    ft_be_detect_aa_mode
 };
 
 const wui_tk_font_backend *wui_tk_font_freetype_backend(void) {

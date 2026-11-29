@@ -145,6 +145,23 @@ wui_tk_status wui_tk_gpu_target_present(
     return WUI_TK_ERR_UNSUPPORTED;
 }
 
+wui_tk_status wui_tk_gpu_target_capture(
+    wui_tk_gpu_target *target, const wui_tk_scene *scene,
+    float dpr, wui_tk_color clear, uint32_t frame_time_ms,
+    uint8_t *out_rgba8, size_t out_bytes,
+    uint32_t *out_width, uint32_t *out_height) {
+    (void)target;
+    (void)scene;
+    (void)dpr;
+    (void)clear;
+    (void)frame_time_ms;
+    (void)out_rgba8;
+    (void)out_bytes;
+    if (out_width) *out_width = 0u;
+    if (out_height) *out_height = 0u;
+    return WUI_TK_ERR_UNSUPPORTED;
+}
+
 wui_tk_status wui_tk_gpu_render_offscreen(
     wui_tk_gpu_context *ctx, const wui_tk_scene *scene,
     uint32_t width, uint32_t height, float dpr, wui_tk_color clear,

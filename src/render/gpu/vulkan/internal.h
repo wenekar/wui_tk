@@ -184,6 +184,7 @@ struct wui_tk_gpu_target {
     bool owns_surface;
     bool allow_tearing;
     bool needs_rebuild;
+    bool capture_supported;
     uint32_t req_width;
     uint32_t req_height;
 
@@ -200,6 +201,8 @@ struct wui_tk_gpu_target {
     uint32_t acquire_count;
     VkSemaphore acquire_sems[WUI_TK_VK_SWAPCHAIN_IMAGES_MAX + 2];
     uint32_t acquire_index;
+
+    wui_tk_vk_buffer capture_readback;
 };
 
 struct wui_tk_gpu_context {
@@ -218,6 +221,7 @@ struct wui_tk_gpu_context {
     bool is_software;
     bool has_surface_ext;
     bool has_swapchain_ext;
+    bool has_dual_src_blend;
     char description[256];
 
     VkSemaphore frame_semaphore;
@@ -245,6 +249,8 @@ struct wui_tk_gpu_context {
 
     wui_tk_vk_image_slot fallback_white;
     wui_tk_vk_image_slot fallback_r8;
+    wui_tk_vk_image_slot fallback_rgba_zero;
+
     wui_tk_vk_image_slot glyph_atlas;
     uint64_t glyph_atlas_serial;
     uint32_t glyph_atlas_req_width;
@@ -253,6 +259,15 @@ struct wui_tk_gpu_context {
     uint8_t *glyph_atlas_pending;
     size_t glyph_atlas_pending_bytes;
     bool glyph_atlas_dirty;
+
+    wui_tk_vk_image_slot glyph_atlas_rgba;
+    uint64_t glyph_atlas_rgba_serial;
+    uint32_t glyph_atlas_rgba_req_width;
+    uint32_t glyph_atlas_rgba_req_height;
+    uint32_t glyph_atlas_rgba_req_format;
+    uint8_t *glyph_atlas_rgba_pending;
+    size_t glyph_atlas_rgba_pending_bytes;
+    bool glyph_atlas_rgba_dirty;
 
     uint16_t *waveform_peaks;
     size_t waveform_peak_count;

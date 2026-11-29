@@ -309,10 +309,10 @@ bool wui_tk_theme_preset_parse(wui_tk_str name, wui_tk_theme_preset *out_preset)
 
 wui_tk_metrics wui_tk_metrics_default(float scale) {
     wui_tk_metrics m;
-    m.body_size = 14.0f;
+    m.body_size = 13.0f;
     m.small_size = 12.0f;
-    m.title_size = 17.0f;
-    m.hero_size = 26.0f;
+    m.title_size = 16.0f;
+    m.hero_size = 24.0f;
     m.top_bar_height = 46.0f;
     m.panel_header_height = 32.0f;
     m.panel_gap = 6.0f;

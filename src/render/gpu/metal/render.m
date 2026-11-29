@@ -77,8 +77,11 @@ struct wui_tk_gpu_context {
 
     id<MTLTexture> fallback_white;
     id<MTLTexture> fallback_r8;
+    id<MTLTexture> fallback_rgba_zero;
     id<MTLTexture> glyph_atlas;
     uint64_t glyph_atlas_serial;
+    id<MTLTexture> glyph_atlas_rgba;
+    uint64_t glyph_atlas_rgba_serial;
 
     id<MTLTexture> offscreen_tex;
     uint32_t offscreen_w;
@@ -152,11 +155,11 @@ static id<MTLRenderPipelineState> make_pipeline(id<MTLDevice> dev, id<MTLLibrary
     desc.fragmentFunction = frag;
     desc.colorAttachments[0].pixelFormat = fmt;
     desc.colorAttachments[0].blendingEnabled = YES;
-    desc.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
-    desc.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    desc.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorOne;
+    desc.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSource1Color;
     desc.colorAttachments[0].rgbBlendOperation = MTLBlendOperationAdd;
     desc.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
-    desc.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    desc.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSource1Alpha;
     desc.colorAttachments[0].alphaBlendOperation = MTLBlendOperationAdd;
 
     NSError *err = nil;
@@ -251,6 +254,15 @@ wui_tk_gpu_context *wui_tk_gpu_create(const wui_tk_gpu_desc *desc) {
     [ctx->fallback_r8 replaceRegion:MTLRegionMake2D(0u, 0u, 1u, 1u)
                         mipmapLevel:0u withBytes:zero_r8 bytesPerRow:1u];
 
+    MTLTextureDescriptor *ztd =
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                           width:1u height:1u mipmapped:NO];
+    ztd.usage = MTLTextureUsageShaderRead;
+    ctx->fallback_rgba_zero = [ctx->device newTextureWithDescriptor:ztd];
+    const uint8_t zero_rgba[4] = { 0u, 0u, 0u, 0u };
+    [ctx->fallback_rgba_zero replaceRegion:MTLRegionMake2D(0u, 0u, 1u, 1u)
+                               mipmapLevel:0u withBytes:zero_rgba bytesPerRow:4u];
+
     for (uint32_t i = 0u; i < WUI_TK_MTL_FRAME_SLOTS; i++) {
         ctx->slots[i].ready = dispatch_semaphore_create(1);
     }
@@ -295,8 +307,10 @@ void wui_tk_gpu_destroy(wui_tk_gpu_context *ctx) {
 
     [ctx->offscreen_tex release];
     [ctx->glyph_atlas release];
+    [ctx->glyph_atlas_rgba release];
     [ctx->fallback_white release];
     [ctx->fallback_r8 release];
+    [ctx->fallback_rgba_zero release];
     [ctx->linear_sampler release];
     [ctx->pipeline_rgba8 release];
     [ctx->pipeline_bgra8 release];
@@ -475,47 +489,77 @@ bool wui_tk_gpu_is_image_valid(const wui_tk_gpu_context *ctx, wui_tk_image_handl
     return idx > 0u && idx < ctx->image_slots_cap && ctx->image_slots[idx].live;
 }
 
-wui_tk_status wui_tk_gpu_sync_glyph_atlas(
-    wui_tk_gpu_context *ctx, const wui_tk_glyph_atlas_view *atlas) {
-    if (!ctx) {
-        return WUI_TK_ERR_INVALID_ARG;
-    }
-    if (!atlas || atlas->width == 0u || atlas->height == 0u ||
-        atlas->pixels.len == 0u || !atlas->pixels.data) {
+static wui_tk_status sync_mtl_atlas_plane(
+    wui_tk_gpu_context *ctx, uint32_t width, uint32_t height,
+    uint32_t format, uint32_t stride_bytes, wui_tk_bytes pixels,
+    uint64_t upload_serial, id<MTLTexture> __strong *io_tex, uint64_t *io_serial) {
+    if (pixels.len == 0u || !pixels.data) {
         return WUI_TK_OK;
     }
-    if (ctx->glyph_atlas && ctx->glyph_atlas_serial == atlas->upload_serial &&
-        ctx->glyph_atlas.width == atlas->width && ctx->glyph_atlas.height == atlas->height) {
+    if (*io_tex && *io_serial == upload_serial &&
+        (*io_tex).width == width && (*io_tex).height == height) {
         return WUI_TK_OK;
     }
     MTLPixelFormat fmt = MTLPixelFormatR8Unorm;
     uint32_t bpp = 1u;
-    if (atlas->format == WUI_TK_GLYPH_ATLAS_RGBA8) {
+    if (format == WUI_TK_GLYPH_ATLAS_RGBA8) {
         fmt = MTLPixelFormatRGBA8Unorm;
         bpp = 4u;
-    } else if (atlas->format == WUI_TK_GLYPH_ATLAS_BGRA8) {
+    } else if (format == WUI_TK_GLYPH_ATLAS_BGRA8) {
         fmt = MTLPixelFormatBGRA8Unorm;
         bpp = 4u;
     }
     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
-                                                                                  width:atlas->width
-                                                                                 height:atlas->height
+                                                                                  width:width
+                                                                                 height:height
                                                                               mipmapped:NO];
     td.usage = MTLTextureUsageShaderRead;
     id<MTLTexture> tex = [ctx->device newTextureWithDescriptor:td];
     if (!tex) {
         return WUI_TK_ERR_OUT_OF_MEMORY;
     }
-    size_t row_bytes = (size_t)atlas->width * (size_t)bpp;
-    size_t stride = atlas->stride_bytes >= row_bytes ? (size_t)atlas->stride_bytes : row_bytes;
-    [tex replaceRegion:MTLRegionMake2D(0u, 0u, atlas->width, atlas->height)
-           mipmapLevel:0u withBytes:atlas->pixels.data bytesPerRow:stride];
-    if (ctx->glyph_atlas) {
-        [ctx->glyph_atlas release];
+    size_t row_bytes = (size_t)width * (size_t)bpp;
+    size_t stride = stride_bytes >= row_bytes ? (size_t)stride_bytes : row_bytes;
+    [tex replaceRegion:MTLRegionMake2D(0u, 0u, width, height)
+           mipmapLevel:0u withBytes:pixels.data bytesPerRow:stride];
+    if (*io_tex) {
+        [*io_tex release];
     }
-    ctx->glyph_atlas = tex;
-    ctx->glyph_atlas_serial = atlas->upload_serial;
+    *io_tex = tex;
+    *io_serial = upload_serial;
     return WUI_TK_OK;
+}
+
+wui_tk_status wui_tk_gpu_sync_glyph_atlas(
+    wui_tk_gpu_context *ctx, const wui_tk_glyph_atlas_view *atlas) {
+    if (!ctx) {
+        return WUI_TK_ERR_INVALID_ARG;
+    }
+    if (!atlas || atlas->width == 0u || atlas->height == 0u) {
+        return WUI_TK_OK;
+    }
+    wui_tk_status st = sync_mtl_atlas_plane(
+        ctx, atlas->width, atlas->height, atlas->format, atlas->stride_bytes,
+        atlas->pixels, atlas->upload_serial, &ctx->glyph_atlas, &ctx->glyph_atlas_serial);
+    if (st != WUI_TK_OK) {
+        return st;
+    }
+    if (atlas->rgba8_pixels.len > 0u && atlas->rgba8_pixels.data) {
+        uint32_t rgba_fmt = atlas->rgba8_format != 0u
+            ? atlas->rgba8_format
+            : (uint32_t)WUI_TK_GLYPH_ATLAS_RGBA8;
+        st = sync_mtl_atlas_plane(
+            ctx, atlas->width, atlas->height, rgba_fmt, atlas->rgba8_stride_bytes,
+            atlas->rgba8_pixels, atlas->upload_serial,
+            &ctx->glyph_atlas_rgba, &ctx->glyph_atlas_rgba_serial);
+    } else if (atlas->format != WUI_TK_GLYPH_ATLAS_R8 &&
+               atlas->pixels.len > 0u && atlas->pixels.data) {
+        st = sync_mtl_atlas_plane(
+            ctx, atlas->width, atlas->height, atlas->format, atlas->stride_bytes,
+            atlas->pixels, atlas->upload_serial,
+            &ctx->glyph_atlas_rgba, &ctx->glyph_atlas_rgba_serial);
+    }
+    return st;
 }
 
 wui_tk_status wui_tk_gpu_upload_waveform_peaks(
@@ -565,6 +609,7 @@ wui_tk_gpu_target *wui_tk_gpu_target_create(
     target->allow_tearing = desc->allow_tearing;
     target->layer.device = ctx->device;
     target->layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+    target->layer.framebufferOnly = NO;
     return target;
 }
 
@@ -744,6 +789,7 @@ static wui_tk_status render_into_texture(
         [enc setFragmentBytes:&push length:sizeof(push) atIndex:3u];
         [enc setFragmentTexture:(ctx->glyph_atlas ? ctx->glyph_atlas : ctx->fallback_r8) atIndex:0u];
         [enc setFragmentTextures:tex_array withRange:NSMakeRange(1u, WUI_TK_MTL_TEXTURE_ARRAY_COUNT)];
+        [enc setFragmentTexture:(ctx->glyph_atlas_rgba ? ctx->glyph_atlas_rgba : ctx->fallback_rgba_zero) atIndex:33u];
         [enc setFragmentSamplerState:ctx->linear_sampler atIndex:0u];
         [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0u vertexCount:4u
               instanceCount:inst_count];
@@ -785,6 +831,47 @@ wui_tk_status wui_tk_gpu_target_present(
     return render_into_texture(
         target->ctx, scene, drawable.texture, target->ctx->pipeline_bgra8,
         w, h, dpr, clear, frame_time_ms, drawable, false);
+}
+
+wui_tk_status wui_tk_gpu_target_capture(
+    wui_tk_gpu_target *target, const wui_tk_scene *scene,
+    float dpr, wui_tk_color clear, uint32_t frame_time_ms,
+    uint8_t *out_rgba8, size_t out_bytes,
+    uint32_t *out_width, uint32_t *out_height) {
+    if (out_width) *out_width = 0u;
+    if (out_height) *out_height = 0u;
+    if (!target || !target->ctx || !scene || !out_rgba8 || !wui_tk_scene_is_valid(scene)) {
+        return WUI_TK_ERR_INVALID_ARG;
+    }
+    id<CAMetalDrawable> drawable = [target->layer nextDrawable];
+    if (!drawable || !drawable.texture) {
+        return WUI_TK_ERR_IO;
+    }
+    uint32_t w = (uint32_t)drawable.texture.width;
+    uint32_t h = (uint32_t)drawable.texture.height;
+    size_t required = (size_t)w * (size_t)h * 4u;
+    if (out_bytes < required) {
+        return WUI_TK_ERR_INVALID_ARG;
+    }
+    wui_tk_status st = render_into_texture(
+        target->ctx, scene, drawable.texture, target->ctx->pipeline_bgra8,
+        w, h, dpr, clear, frame_time_ms, drawable, true);
+    if (st != WUI_TK_OK) {
+        return st;
+    }
+    [drawable.texture getBytes:out_rgba8
+                   bytesPerRow:(NSUInteger)w * 4u
+                    fromRegion:MTLRegionMake2D(0u, 0u, w, h)
+                   mipmapLevel:0u];
+    size_t px_count = (size_t)w * (size_t)h;
+    for (size_t p = 0u; p < px_count; p++) {
+        uint8_t b = out_rgba8[p * 4u + 0u];
+        out_rgba8[p * 4u + 0u] = out_rgba8[p * 4u + 2u];
+        out_rgba8[p * 4u + 2u] = b;
+    }
+    if (out_width) *out_width = w;
+    if (out_height) *out_height = h;
+    return WUI_TK_OK;
 }
 
 wui_tk_status wui_tk_gpu_render_offscreen_at(

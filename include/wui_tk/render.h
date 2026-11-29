@@ -63,6 +63,10 @@ WUI_TK_EXPORT int wui_tk_renderer_isa(const wui_tk_renderer *r);
 WUI_TK_EXPORT wui_tk_status wui_tk_renderer_sync_glyph_atlas(
     wui_tk_renderer *r, const wui_tk_glyph_atlas_view *atlas);
 
+/* Synchronizes both R8 and RGBA8 glyph atlases from fonts into r and marks upload_serial uploaded. */
+WUI_TK_EXPORT wui_tk_status wui_tk_renderer_sync_font_atlas(
+    wui_tk_renderer *r, struct wui_tk_font_system *fonts);
+
 /* Renders scene offscreen to straight-alpha sRGB RGBA8 bytes using GPU when available,
  * or CPU scene rasterization when compiled with WUI_TK_ENABLE_CPU_RENDER. */
 WUI_TK_EXPORT wui_tk_status wui_tk_renderer_render_offscreen(
@@ -74,6 +78,12 @@ WUI_TK_EXPORT wui_tk_status wui_tk_renderer_render_offscreen(
 WUI_TK_EXPORT wui_tk_status wui_tk_renderer_present_target(
     wui_tk_renderer *r, wui_tk_gpu_target *target,
     const wui_tk_scene *scene, float dpr, wui_tk_color clear, uint32_t frame_time_ms);
+
+/* Renders, captures, and presents scene on target when a GPU context is active. */
+WUI_TK_EXPORT wui_tk_status wui_tk_renderer_capture_target(
+    wui_tk_renderer *r, wui_tk_gpu_target *target,
+    const wui_tk_scene *scene, float dpr, wui_tk_color clear, uint32_t frame_time_ms,
+    uint8_t *out_rgba8, size_t out_bytes, uint32_t *out_width, uint32_t *out_height);
 
 #ifdef WUI_TK_ENABLE_CPU_RENDER
 

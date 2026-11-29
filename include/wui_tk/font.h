@@ -10,6 +10,7 @@
 #include "wui_tk/arena.h"
 #include "wui_tk/color.h"
 #include "wui_tk/geom.h"
+#include "wui_tk/scene.h"
 #include "wui_tk/str.h"
 #include "wui_tk/types.h"
 
@@ -25,7 +26,7 @@ enum {
 };
 
 /* Default base UI font size in logical pixels when a caller passes 0. */
-#define WUI_TK_FONT_DEFAULT_SIZE_PX 14.0f
+#define WUI_TK_FONT_DEFAULT_SIZE_PX 13.0f
 
 /* Quarter-pixel subpixel phase count for grid-aligned glyph placement [0, 3]. */
 #define WUI_TK_FONT_PHASE_COUNT 4u
@@ -130,7 +131,7 @@ typedef struct wui_tk_font_system_desc {
 } wui_tk_font_system_desc;
 
 /* Optional descriptor for wui_tk_font_add_bytes() and wui_tk_font_add_file().
- * Zero-initialized {0} creates a primary face at 14 px that copies input bytes. */
+ * Zero-initialized {0} creates a primary face at 13 px that copies input bytes. */
 typedef struct wui_tk_font_source_desc {
     wui_tk_str name;
     float base_size_px;
@@ -142,7 +143,7 @@ typedef struct wui_tk_font_source_desc {
 } wui_tk_font_source_desc;
 
 /* Font query descriptor for wui_tk_font_get_metrics_desc().
- * Zero-initialized {0} selects WUI_TK_FONT_REGULAR at 14 px with weight 400. */
+ * Zero-initialized {0} selects WUI_TK_FONT_REGULAR at 13 px with weight 400. */
 typedef struct wui_tk_font_desc {
     uint32_t role;
     uint32_t weight;
@@ -315,6 +316,26 @@ WUI_TK_EXPORT wui_tk_status wui_tk_font_get_metrics_desc(
 /* Returns the distance in logical pixels from line top to the visual center of 'H' at size_px.
  * Falls back to 5x7 cap metrics when no external font face is loaded, or size_px * 0.5 when sys is NULL. */
 WUI_TK_EXPORT float wui_tk_font_cap_center(wui_tk_font_system *sys, uint32_t role, float size_px);
+
+/* Returns the device-pixel-snapped distance in logical pixels from line top to the baseline at size_px.
+ * Falls back to 5x7 baseline metrics when no external font face is loaded, or size_px * 0.8 when sys is NULL. */
+WUI_TK_EXPORT float wui_tk_font_baseline(wui_tk_font_system *sys, uint32_t role, float size_px);
+
+/* Appends WUI_TK_PRIM_GLYPH GPU instances for shaped glyphs[0..count) into scene using color.
+ * Skips invisible glyphs; returns WUI_TK_ERR_INVALID_ARG when scene is NULL or count > 0 with NULL glyphs. */
+WUI_TK_EXPORT wui_tk_status wui_tk_scene_add_shaped_glyphs(
+    wui_tk_scene *scene,
+    const wui_tk_shaped_glyph *glyphs,
+    uint32_t count,
+    wui_tk_color color);
+
+/* Appends WUI_TK_PRIM_GLYPH GPU instances for shaped glyphs[0..count) into slice using color.
+ * Skips invisible glyphs; returns WUI_TK_ERR_INVALID_ARG when slice is NULL or count > 0 with NULL glyphs. */
+WUI_TK_EXPORT wui_tk_status wui_tk_slice_add_shaped_glyphs(
+    wui_tk_slice *slice,
+    const wui_tk_shaped_glyph *glyphs,
+    uint32_t count,
+    wui_tk_color color);
 
 /* Measures UTF-8 text bounds with HarfBuzz shaping and optional wrapping at wrap_width_px (> 0).
  * Never reads utf8.data when utf8.len == 0. Writes bounds to out_bounds when non-NULL. */

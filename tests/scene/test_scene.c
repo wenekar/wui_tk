@@ -79,9 +79,13 @@ static void test_palette_presets_and_validation(void) {
 
     /* Metrics */
     wui_tk_metrics m1 = wui_tk_metrics_default(1.0f);
-    assert(fabsf(wui_tk_metrics_frame_height(&m1) - 24.0f) < 1e-5f);
+    assert(fabsf(m1.small_size - 12.0f) < 1e-5f);
+    assert(fabsf(m1.body_size - 13.0f) < 1e-5f);
+    assert(fabsf(m1.title_size - 16.0f) < 1e-5f);
+    assert(fabsf(m1.hero_size - 24.0f) < 1e-5f);
+    assert(fabsf(wui_tk_metrics_frame_height(&m1) - 23.0f) < 1e-5f);
     wui_tk_metrics m2 = wui_tk_metrics_default(2.0f);
-    assert(fabsf(wui_tk_metrics_frame_height(&m2) - 48.0f) < 1e-5f);
+    assert(fabsf(wui_tk_metrics_frame_height(&m2) - 46.0f) < 1e-5f);
 }
 
 static void test_animations_and_springs(void) {

@@ -122,9 +122,8 @@ static float shadow_erf(float x) {
     return s - s / (sq * sq);
 }
 
-static uint8_t sample_atlas_cov(const wui_tk_glyph_atlas_view *atlas, float u, float v) {
-    if (!atlas || atlas->width == 0u || atlas->height == 0u ||
-        atlas->pixels.len == 0u || !atlas->pixels.data) {
+static uint8_t sample_atlas_cov(const wui_tk_glyph_atlas_view *atlas, uint8_t corner_mask, float u, float v) {
+    if (!atlas || atlas->width == 0u || atlas->height == 0u) {
         return 0u;
     }
     int32_t ax = floor_i32(u * (float)atlas->width);
@@ -134,6 +133,22 @@ static uint8_t sample_atlas_cov(const wui_tk_glyph_atlas_view *atlas, float u, f
     if (ax >= (int32_t)atlas->width) ax = (int32_t)atlas->width - 1;
     if (ay >= (int32_t)atlas->height) ay = (int32_t)atlas->height - 1;
 
+    if ((corner_mask == 1u || corner_mask == 2u) && atlas->rgba8_pixels.data && atlas->rgba8_pixels.len > 0u) {
+        size_t row_bytes = (size_t)atlas->width * 4u;
+        size_t stride = atlas->rgba8_stride_bytes >= row_bytes ? (size_t)atlas->rgba8_stride_bytes : row_bytes;
+        size_t off = (size_t)ay * stride + (size_t)ax * 4u;
+        if (off + 4u <= atlas->rgba8_pixels.len) {
+            if (corner_mask == 2u) {
+                const uint8_t *p = atlas->rgba8_pixels.data + off;
+                return (uint8_t)(((unsigned int)p[0] * 77u + (unsigned int)p[1] * 150u + (unsigned int)p[2] * 29u) >> 8);
+            }
+            return atlas->rgba8_pixels.data[off + 3u];
+        }
+    }
+
+    if (atlas->pixels.len == 0u || !atlas->pixels.data) {
+        return 0u;
+    }
     uint32_t bpp = atlas->format == WUI_TK_GLYPH_ATLAS_R8 ? 1u : 4u;
     size_t row_bytes = (size_t)atlas->width * (size_t)bpp;
     size_t stride = atlas->stride_bytes >= row_bytes ? (size_t)atlas->stride_bytes : row_bytes;
@@ -367,7 +382,7 @@ static void paint_cpu_instance(
                     float ny = box_h > 1e-5f ? ((ly + hy) / box_h) : 0.0f;
                     float u = uv_min_x + (uv_max_x - uv_min_x) * nx;
                     float v = uv_min_y + (uv_max_y - uv_min_y) * ny;
-                    uint8_t gcov = sample_atlas_cov(atlas, u, v);
+                    uint8_t gcov = sample_atlas_cov(atlas, corner_mask, u, v);
                     cov_buf[j] = quantize_cov_f(
                         ((float)fill.a / 255.0f) * ((float)gcov / 255.0f) * clip_alpha);
                 } else if (kind == WUI_TK_PRIM_SHADOW) {

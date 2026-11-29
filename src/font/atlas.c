@@ -25,6 +25,7 @@ bool wui_tk_raster_bitmap_alloc(wui_tk_raster_bitmap *bm, uint32_t width, uint32
     bm->width = width;
     bm->height = height;
     bm->is_color = color;
+    bm->is_subpx = false;
     if (width == 0u || height == 0u) {
         return true;
     }
@@ -298,7 +299,7 @@ bool wui_tk_atlas_pack(wui_tk_font_system *sys, const wui_tk_raster_bitmap *bm,
         if (atlas->rgba8_pixels) {
             uint8_t *rgba_dst = atlas->rgba8_pixels +
                 ((size_t)(dst_y + row) * (size_t)atlas->width + dst_x) * 4u;
-            if (bm->is_color && bm->rgba8) {
+            if ((bm->is_color || bm->is_subpx) && bm->rgba8) {
                 const uint8_t *rgba_src = bm->rgba8 + (size_t)row * (size_t)bm->width * 4u;
                 memcpy(rgba_dst, rgba_src, (size_t)bm->width * 4u);
             } else {

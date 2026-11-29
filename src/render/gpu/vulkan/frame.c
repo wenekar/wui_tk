@@ -23,61 +23,85 @@ static bool push_staging_buffer(wui_tk_gpu_context *ctx, wui_tk_vk_frame_slot *s
     return true;
 }
 
+static bool flush_atlas_slot(wui_tk_gpu_context *ctx, wui_tk_vk_frame_slot *slot,
+                             VkCommandBuffer cmd, uint64_t serial,
+                             wui_tk_vk_image_slot *atlas_slot, uint32_t req_w, uint32_t req_h,
+                             uint32_t req_format, uint8_t **io_pending,
+                             size_t *io_pending_bytes, bool *io_dirty) {
+    if (!*io_dirty || !*io_pending) {
+        return true;
+    }
+    VkFormat atlas_fmt = VK_FORMAT_R8_UNORM;
+    if (req_format == WUI_TK_GLYPH_ATLAS_RGBA8) {
+        atlas_fmt = VK_FORMAT_R8G8B8A8_UNORM;
+    } else if (req_format == WUI_TK_GLYPH_ATLAS_BGRA8) {
+        atlas_fmt = VK_FORMAT_B8G8R8A8_UNORM;
+    }
+
+    if (atlas_slot->image) {
+        if (!wui_tk_vk_retire_image_resources(
+                ctx, serial,
+                atlas_slot->image, atlas_slot->memory, atlas_slot->view, false)) {
+            return false;
+        }
+        memset(atlas_slot, 0, sizeof(*atlas_slot));
+    }
+
+    if (!wui_tk_vk_create_image_2d(
+            ctx, req_w, req_h, atlas_fmt,
+            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, atlas_slot)) {
+        return false;
+    }
+
+    VkBuffer stage_buf = VK_NULL_HANDLE;
+    if (!push_staging_buffer(ctx, slot, *io_pending, *io_pending_bytes, &stage_buf)) {
+        return false;
+    }
+
+    wui_tk_vk_record_image_barrier(
+        ctx, cmd, atlas_slot->image,
+        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+        VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+
+    VkBufferImageCopy region = {
+        .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u },
+        .imageExtent = { atlas_slot->width, atlas_slot->height, 1u },
+    };
+    ctx->vk.CmdCopyBufferToImage(cmd, stage_buf, atlas_slot->image,
+                                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &region);
+
+    wui_tk_vk_record_image_barrier(
+        ctx, cmd, atlas_slot->image,
+        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    atlas_slot->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+    free(*io_pending);
+    *io_pending = NULL;
+    *io_pending_bytes = 0u;
+    *io_dirty = false;
+    return true;
+}
+
 static bool flush_pending_uploads(wui_tk_gpu_context *ctx, wui_tk_vk_frame_slot *slot,
                                   VkCommandBuffer cmd, uint64_t serial) {
-    if (ctx->glyph_atlas_dirty && ctx->glyph_atlas_pending) {
-        VkFormat atlas_fmt = VK_FORMAT_R8_UNORM;
-        if (ctx->glyph_atlas_req_format == WUI_TK_GLYPH_ATLAS_RGBA8) {
-            atlas_fmt = VK_FORMAT_R8G8B8A8_UNORM;
-        } else if (ctx->glyph_atlas_req_format == WUI_TK_GLYPH_ATLAS_BGRA8) {
-            atlas_fmt = VK_FORMAT_B8G8R8A8_UNORM;
-        }
-
-        if (ctx->glyph_atlas.image) {
-            if (!wui_tk_vk_retire_image_resources(
-                    ctx, serial,
-                    ctx->glyph_atlas.image, ctx->glyph_atlas.memory, ctx->glyph_atlas.view, false)) {
-                return false;
-            }
-            memset(&ctx->glyph_atlas, 0, sizeof(ctx->glyph_atlas));
-        }
-
-        if (!wui_tk_vk_create_image_2d(
-                ctx, ctx->glyph_atlas_req_width, ctx->glyph_atlas_req_height, atlas_fmt,
-                VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, &ctx->glyph_atlas)) {
-            return false;
-        }
-
-        VkBuffer stage_buf = VK_NULL_HANDLE;
-        if (!push_staging_buffer(ctx, slot, ctx->glyph_atlas_pending,
-                                 ctx->glyph_atlas_pending_bytes, &stage_buf)) {
-            return false;
-        }
-
-        wui_tk_vk_record_image_barrier(
-            ctx, cmd, ctx->glyph_atlas.image,
-            VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-            VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
-            VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-
-        VkBufferImageCopy region = {
-            .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u },
-            .imageExtent = { ctx->glyph_atlas.width, ctx->glyph_atlas.height, 1u },
-        };
-        ctx->vk.CmdCopyBufferToImage(cmd, stage_buf, ctx->glyph_atlas.image,
-                                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &region);
-
-        wui_tk_vk_record_image_barrier(
-            ctx, cmd, ctx->glyph_atlas.image,
-            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-            VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-        ctx->glyph_atlas.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-
-        free(ctx->glyph_atlas_pending);
-        ctx->glyph_atlas_pending = NULL;
-        ctx->glyph_atlas_pending_bytes = 0u;
-        ctx->glyph_atlas_dirty = false;
+    if (!flush_atlas_slot(
+            ctx, slot, cmd, serial, &ctx->glyph_atlas,
+            ctx->glyph_atlas_req_width, ctx->glyph_atlas_req_height,
+            ctx->glyph_atlas_req_format,
+            &ctx->glyph_atlas_pending, &ctx->glyph_atlas_pending_bytes,
+            &ctx->glyph_atlas_dirty)) {
+        return false;
+    }
+    if (!flush_atlas_slot(
+            ctx, slot, cmd, serial, &ctx->glyph_atlas_rgba,
+            ctx->glyph_atlas_rgba_req_width, ctx->glyph_atlas_rgba_req_height,
+            ctx->glyph_atlas_rgba_req_format,
+            &ctx->glyph_atlas_rgba_pending, &ctx->glyph_atlas_rgba_pending_bytes,
+            &ctx->glyph_atlas_rgba_dirty)) {
+        return false;
     }
 
     for (uint32_t i = 1u; i < ctx->image_slots_cap; i++) {
@@ -317,6 +341,13 @@ static bool prepare_scene_buffers(wui_tk_gpu_context *ctx, wui_tk_vk_frame_slot 
         .imageView = ctx->glyph_atlas.view ? ctx->glyph_atlas.view : ctx->fallback_r8.view,
         .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
     };
+    VkDescriptorImageInfo glyph_rgba_info = {
+        .sampler = ctx->linear_sampler,
+        .imageView = ctx->glyph_atlas_rgba.view
+            ? ctx->glyph_atlas_rgba.view
+            : ctx->fallback_rgba_zero.view,
+        .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+    };
     VkDescriptorImageInfo tex_infos[WUI_TK_VK_TEXTURE_ARRAY_COUNT];
     for (uint32_t i = 0u; i < WUI_TK_VK_TEXTURE_ARRAY_COUNT; i++) {
         tex_infos[i] = (VkDescriptorImageInfo){
@@ -326,7 +357,7 @@ static bool prepare_scene_buffers(wui_tk_gpu_context *ctx, wui_tk_vk_frame_slot 
         };
     }
 
-    VkWriteDescriptorSet writes[7];
+    VkWriteDescriptorSet writes[8];
     memset(writes, 0, sizeof(writes));
     for (uint32_t b = 0u; b < 5u; b++) {
         writes[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -350,7 +381,14 @@ static bool prepare_scene_buffers(wui_tk_gpu_context *ctx, wui_tk_vk_frame_slot 
     writes[6].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     writes[6].pImageInfo = tex_infos;
 
-    ctx->vk.UpdateDescriptorSets(ctx->device, 7u, writes, 0u, NULL);
+    writes[7].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[7].dstSet = slot->desc_set;
+    writes[7].dstBinding = 7u;
+    writes[7].descriptorCount = 1u;
+    writes[7].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    writes[7].pImageInfo = &glyph_rgba_info;
+
+    ctx->vk.UpdateDescriptorSets(ctx->device, 8u, writes, 0u, NULL);
     *out_instance_count = inst_count;
     return true;
 }
@@ -605,9 +643,17 @@ wui_tk_status wui_tk_gpu_render_offscreen(
         ctx, scene, width, height, dpr, clear, 0u, out_rgba8, out_bytes);
 }
 
-wui_tk_status wui_tk_gpu_target_present(
+static bool vk_format_is_bgra(VkFormat fmt) {
+    return fmt == VK_FORMAT_B8G8R8A8_UNORM || fmt == VK_FORMAT_B8G8R8A8_SRGB;
+}
+
+static wui_tk_status vk_target_render_internal(
     wui_tk_gpu_target *target, const wui_tk_scene *scene,
-    float dpr, wui_tk_color clear, uint32_t frame_time_ms) {
+    float dpr, wui_tk_color clear, uint32_t frame_time_ms,
+    uint8_t *out_rgba8, size_t out_bytes,
+    uint32_t *out_width, uint32_t *out_height) {
+    if (out_width) *out_width = 0u;
+    if (out_height) *out_height = 0u;
     if (!target || !target->ctx || !scene) {
         return WUI_TK_ERR_INVALID_ARG;
     }
@@ -636,13 +682,28 @@ wui_tk_status wui_tk_gpu_target_present(
         return WUI_TK_ERR_IO;
     }
 
+    size_t required_bytes = 0u;
+    if (out_rgba8) {
+        if (!target->capture_supported) {
+            return WUI_TK_ERR_UNSUPPORTED;
+        }
+        required_bytes = (size_t)target->extent.width * (size_t)target->extent.height * 4u;
+        if (out_bytes < required_bytes) {
+            return WUI_TK_ERR_INVALID_ARG;
+        }
+        if (!wui_tk_vk_buffer_ensure(ctx, &target->capture_readback, required_bytes,
+                                     VK_BUFFER_USAGE_TRANSFER_DST_BIT)) {
+            return WUI_TK_ERR_OUT_OF_MEMORY;
+        }
+    }
+
     VkSemaphore acq_sem = target->acquire_sems[target->acquire_index];
     uint32_t image_index = 0u;
     VkResult acq_res = ctx->vk.AcquireNextImageKHR(
         ctx->device, target->swapchain, UINT64_MAX, acq_sem, VK_NULL_HANDLE, &image_index);
     if (acq_res == VK_ERROR_OUT_OF_DATE_KHR) {
         target->needs_rebuild = true;
-        return WUI_TK_OK;
+        return out_rgba8 ? WUI_TK_ERR_IO : WUI_TK_OK;
     }
     if (acq_res == VK_SUBOPTIMAL_KHR) {
         target->needs_rebuild = true;
@@ -695,11 +756,33 @@ wui_tk_status wui_tk_gpu_target_present(
                       target->extent.width, target->extent.height,
                       dpr, clear, frame_time_ms, slot->desc_set, instance_count);
 
-    wui_tk_vk_record_image_barrier(
-        ctx, cmd, target->images[image_index],
-        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-        VK_PIPELINE_STAGE_2_NONE, 0);
+    if (out_rgba8) {
+        wui_tk_vk_record_image_barrier(
+            ctx, cmd, target->images[image_index],
+            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+            VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+
+        VkBufferImageCopy copy_region = {
+            .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u },
+            .imageExtent = { target->extent.width, target->extent.height, 1u },
+        };
+        ctx->vk.CmdCopyImageToBuffer(
+            cmd, target->images[image_index], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            target->capture_readback.buffer, 1u, &copy_region);
+
+        wui_tk_vk_record_image_barrier(
+            ctx, cmd, target->images[image_index],
+            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+            VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
+            VK_PIPELINE_STAGE_2_NONE, 0);
+    } else {
+        wui_tk_vk_record_image_barrier(
+            ctx, cmd, target->images[image_index],
+            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+            VK_PIPELINE_STAGE_2_NONE, 0);
+    }
 
     if (ctx->vk.EndCommandBuffer(cmd) != VK_SUCCESS) {
         return WUI_TK_ERR_IO;
@@ -738,6 +821,27 @@ wui_tk_status wui_tk_gpu_target_present(
     slot->submitted_serial = serial;
     ctx->submitted_serial = serial;
 
+    if (out_rgba8) {
+        if (!wui_tk_gpu_wait_serial(ctx, serial, UINT64_MAX)) {
+            return WUI_TK_ERR_IO;
+        }
+        wui_tk_gpu_collect_retirements(ctx);
+        const uint8_t *src = (const uint8_t *)target->capture_readback.mapped;
+        if (vk_format_is_bgra(target->surface_format.format)) {
+            size_t px_count = (size_t)target->extent.width * (size_t)target->extent.height;
+            for (size_t p = 0u; p < px_count; p++) {
+                out_rgba8[p * 4u + 0u] = src[p * 4u + 2u];
+                out_rgba8[p * 4u + 1u] = src[p * 4u + 1u];
+                out_rgba8[p * 4u + 2u] = src[p * 4u + 0u];
+                out_rgba8[p * 4u + 3u] = src[p * 4u + 3u];
+            }
+        } else {
+            memcpy(out_rgba8, src, required_bytes);
+        }
+        if (out_width) *out_width = target->extent.width;
+        if (out_height) *out_height = target->extent.height;
+    }
+
     VkPresentInfoKHR pinfo = {
         .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
         .waitSemaphoreCount = 1u,
@@ -753,4 +857,26 @@ wui_tk_status wui_tk_gpu_target_present(
         return WUI_TK_ERR_IO;
     }
     return WUI_TK_OK;
+}
+
+wui_tk_status wui_tk_gpu_target_present(
+    wui_tk_gpu_target *target, const wui_tk_scene *scene,
+    float dpr, wui_tk_color clear, uint32_t frame_time_ms) {
+    return vk_target_render_internal(
+        target, scene, dpr, clear, frame_time_ms, NULL, 0u, NULL, NULL);
+}
+
+wui_tk_status wui_tk_gpu_target_capture(
+    wui_tk_gpu_target *target, const wui_tk_scene *scene,
+    float dpr, wui_tk_color clear, uint32_t frame_time_ms,
+    uint8_t *out_rgba8, size_t out_bytes,
+    uint32_t *out_width, uint32_t *out_height) {
+    if (!out_rgba8) {
+        if (out_width) *out_width = 0u;
+        if (out_height) *out_height = 0u;
+        return WUI_TK_ERR_INVALID_ARG;
+    }
+    return vk_target_render_internal(
+        target, scene, dpr, clear, frame_time_ms,
+        out_rgba8, out_bytes, out_width, out_height);
 }

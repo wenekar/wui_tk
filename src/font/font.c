@@ -60,6 +60,11 @@ static uint32_t role_primary_source(const wui_tk_font_system *sys, uint32_t role
     return 0u;
 }
 
+static float snap_device_px(float v, float dpr) {
+    float eff_dpr = clamp_dpr(dpr);
+    return floorf(v * eff_dpr + 0.5f) / eff_dpr;
+}
+
 float wui_tk_font_unit_scale(const wui_tk_font_system *sys, uint32_t role,
                              const wui_tk_font_source *src, float scaled_size_px) {
     if (!src || !src->live) {
@@ -74,8 +79,7 @@ float wui_tk_font_unit_scale(const wui_tk_font_system *sys, uint32_t role,
             size *= src->base_size_px / primary->base_size_px;
         }
     }
-    int32_t hhea_height = src->hhea_ascender - src->hhea_descender;
-    return hhea_height > 0 ? (size / (float)hhea_height) : 0.0f;
+    return src->units_per_em > 0 ? (size / (float)src->units_per_em) : 0.0f;
 }
 
 void wui_tk_font5x7_metrics(float size_px, float dpr, wui_tk_font_metrics *out_metrics) {
@@ -99,7 +103,7 @@ void wui_tk_font5x7_metrics(float size_px, float dpr, wui_tk_font_metrics *out_m
     }
 
     float cap_h = (float)cap_dev / eff_dpr;
-    float baseline = floorf((eff_size + cap_h) * 0.5f + 0.5f);
+    float baseline = floorf(((eff_size + cap_h) * 0.5f) * eff_dpr + 0.5f) / eff_dpr;
     float cell_w = (float)(w_dev + gap_dev) / eff_dpr;
 
     out_metrics->line_height_px = eff_size;
@@ -371,6 +375,8 @@ const wui_tk_baked_glyph *wui_tk_font_bake_glyph_locked(
     entry.shaped.advance_x = bm->advance_x_px / sys->dpr;
     if (bm->is_color) {
         entry.shaped.flags |= WUI_TK_GLYPH_COLOR;
+    } else if (bm->is_subpx) {
+        entry.shaped.flags |= WUI_TK_GLYPH_SUBPX;
     }
 
     if (bm->width == 0u || bm->height == 0u) {
@@ -388,13 +394,13 @@ const wui_tk_baked_glyph *wui_tk_font_bake_glyph_locked(
         ? sys->sources[primary_idx - 1u].base_size_px
         : WUI_TK_FONT_DEFAULT_SIZE_PX;
     float offset_scale = primary_base > 0.0f ? (bucket->scaled_size_px / primary_base) : 1.0f;
-    float shift_x = floorf(src->glyph_offset.x * offset_scale + 0.5f);
-    float shift_y = floorf(src->glyph_offset.y * offset_scale + 0.5f);
+    float shift_x = snap_device_px(src->glyph_offset.x * offset_scale, sys->dpr);
+    float shift_y = snap_device_px(src->glyph_offset.y * offset_scale, sys->dpr);
 
     float baseline = bucket->primary_baseline;
     if (center_on_line) {
         float mid_above_base = (float)(src->hhea_ascender + src->hhea_descender) * 0.5f * unit_scale;
-        baseline = bucket->cap_center + mid_above_base;
+        baseline = snap_device_px(bucket->cap_center + mid_above_base, sys->dpr);
     }
 
     float lw = (float)bm->width / sys->dpr;
@@ -461,14 +467,15 @@ wui_tk_size_bucket *wui_tk_font_ensure_bucket_locked(wui_tk_font_system *sys, ui
     }
 
     const wui_tk_font_source *primary = &sys->sources[primary_idx - 1u];
+    float eff_dpr = clamp_dpr(sys->dpr);
     float unit_scale = wui_tk_font_unit_scale(sys, role, primary, bucket->scaled_size_px);
-    float ascent = ceilf((float)primary->hhea_ascender * unit_scale);
+    float ascent = ceilf((float)primary->hhea_ascender * unit_scale * eff_dpr) / eff_dpr;
     float cap_px = primary->cap_height_units * unit_scale;
     if (cap_px > 0.0f) {
-        ascent = floorf((bucket->scaled_size_px + cap_px) * 0.5f + 0.5f);
+        ascent = floorf(((bucket->scaled_size_px + cap_px) * 0.5f) * eff_dpr + 0.5f) / eff_dpr;
     }
 
-    bucket->primary_baseline = roundf(ascent);
+    bucket->primary_baseline = ascent;
     bucket->cap_top_offset = cap_px > 0.0f ? (bucket->primary_baseline - cap_px) : 0.0f;
     bucket->cap_bottom_offset = bucket->primary_baseline;
     bucket->cap_center = (bucket->cap_top_offset + bucket->cap_bottom_offset) * 0.5f;
@@ -1117,6 +1124,18 @@ float wui_tk_font_cap_center(wui_tk_font_system *sys, uint32_t role, float size_
     return center;
 }
 
+float wui_tk_font_baseline(wui_tk_font_system *sys, uint32_t role, float size_px) {
+    float eff_size = size_px > 0.0f ? size_px : WUI_TK_FONT_DEFAULT_SIZE_PX;
+    if (!sys || role >= WUI_TK_FONT_ROLE_COUNT) {
+        return floorf(eff_size * 0.8f + 0.5f);
+    }
+    wui_tk_font_mutex_lock(&sys->mutex);
+    wui_tk_size_bucket *bucket = wui_tk_font_ensure_bucket_locked(sys, role, eff_size);
+    float base = bucket ? bucket->primary_baseline : floorf(eff_size * 0.8f + 0.5f);
+    wui_tk_font_mutex_unlock(&sys->mutex);
+    return base;
+}
+
 static uint32_t decode_utf8_stream_locked(wui_tk_font_system *sys, wui_tk_str utf8) {
     if (wui_tk_str_is_empty(utf8)) {
         return 0u;
@@ -1266,12 +1285,6 @@ static bool shape_word_range_locked(
                     uint32_t cp = sys->scratch_cps[cp_idx];
                     bool col = center_on_line || wui_tk_icon_is_pua(cp);
 
-                    const wui_tk_baked_glyph *baked = wui_tk_font_bake_glyph_locked(
-                        sys, role, bucket, src_idx, sg->glyph_index, cp, 0u, 0u, col);
-                    if (!baked) {
-                        return false;
-                    }
-
                     word_glyph_tmp *wt = &(*out_tmp)[tmp_count++];
                     wt->source_idx = src_idx;
                     wt->glyph_index = sg->glyph_index;
@@ -1282,7 +1295,7 @@ static bool shape_word_range_locked(
                     wt->x_offset = ((float)sg->x_offset_26 / 64.0f) * layout_scale;
                     wt->y_offset = ((float)sg->y_offset_26 / 64.0f) * layout_scale;
                     wt->center_on_line = col;
-                    wt->shaped = baked->shaped;
+                    memset(&wt->shaped, 0, sizeof(wt->shaped));
                 }
                 run_start = run_end;
                 continue;
@@ -1493,8 +1506,22 @@ static wui_tk_status font_layout_locked(
             }
 
             float pen_x = origin.x + cursor_x + wt->x_offset;
-            float line_top = origin.y + (float)line_idx * line_h - wt->y_offset;
-            wui_tk_shaped_glyph sg = wt->shaped;
+            float line_top = snap_device_px(origin.y + (float)line_idx * line_h - wt->y_offset, sys->dpr);
+            double dev_x = (double)pen_x * (double)sys->dpr;
+            int64_t q_step = (int64_t)llround(dev_x * 4.0);
+            int64_t dev_int = (q_step >= 0) ? (q_step / 4) : -((-q_step + 3) / 4);
+            uint8_t phase = (uint8_t)(q_step - dev_int * 4);
+            float aligned_pen_x = (float)dev_int / sys->dpr;
+
+            const wui_tk_baked_glyph *baked = wui_tk_font_bake_glyph_locked(
+                sys, role, bucket, wt->source_idx, wt->glyph_index,
+                wt->codepoint, 0u, phase, wt->center_on_line);
+            if (!baked) {
+                free(word_tmp);
+                return WUI_TK_ERR_OUT_OF_MEMORY;
+            }
+
+            wui_tk_shaped_glyph sg = baked->shaped;
             sg.codepoint = wt->codepoint;
             sg.byte_offset = wt->byte_offset;
             sg.cluster = wt->cluster;
@@ -1502,12 +1529,12 @@ static wui_tk_status font_layout_locked(
 
             if ((sg.flags & WUI_TK_GLYPH_VISIBLE) != 0u) {
                 sg.quad = wui_tk_rect2f_make(
-                    pen_x + sg.offset_x,
+                    aligned_pen_x + sg.offset_x,
                     line_top + sg.offset_y,
                     sg.quad.width,
                     sg.quad.height);
             } else {
-                sg.quad = wui_tk_rect2f_make(pen_x, line_top, wt->advance_x, line_h);
+                sg.quad = wui_tk_rect2f_make(aligned_pen_x, line_top, wt->advance_x, line_h);
             }
             layout_emit_glyph(&emit, &sg);
 
@@ -1852,6 +1879,75 @@ wui_tk_status wui_tk_font_word_break(
     }
     if (out_line_width) {
         *out_line_width = fit_w;
+    }
+    return WUI_TK_OK;
+}
+
+static wui_tk_instance instance_from_shaped_glyph(const wui_tk_shaped_glyph *g, wui_tk_color color) {
+    wui_tk_instance inst;
+    memset(&inst, 0, sizeof(inst));
+    uint8_t corner_mode = 0u;
+    if ((g->flags & WUI_TK_GLYPH_COLOR) != 0u) {
+        corner_mode = 1u;
+    } else if ((g->flags & WUI_TK_GLYPH_SUBPX) != 0u) {
+        corner_mode = 2u;
+    }
+    inst.x = g->quad.x;
+    inst.y = g->quad.y;
+    inst.width = g->quad.width;
+    inst.height = g->quad.height;
+    inst.uv_min_x = g->uv_min_x;
+    inst.uv_min_y = g->uv_min_y;
+    inst.uv_max_x = g->uv_max_x;
+    inst.uv_max_y = g->uv_max_y;
+    inst.fill_from = color;
+    inst.fill_to = color;
+    inst.kind_and_corners = wui_tk_pack_kind_and_corners(WUI_TK_PRIM_GLYPH, corner_mode);
+    inst.easing_and_texture = wui_tk_pack_easing_and_texture(
+        WUI_TK_EASING_LINEAR, (uint8_t)WUI_TK_TEX_SLOT_GLYPH_ATLAS);
+    return inst;
+}
+
+wui_tk_status wui_tk_scene_add_shaped_glyphs(
+    wui_tk_scene *scene,
+    const wui_tk_shaped_glyph *glyphs,
+    uint32_t count,
+    wui_tk_color color) {
+    if (!scene || (count > 0u && !glyphs)) {
+        return WUI_TK_ERR_INVALID_ARG;
+    }
+    for (uint32_t i = 0u; i < count; i++) {
+        const wui_tk_shaped_glyph *g = &glyphs[i];
+        if ((g->flags & WUI_TK_GLYPH_VISIBLE) == 0u ||
+            g->quad.width <= 0.0f || g->quad.height <= 0.0f) {
+            continue;
+        }
+        wui_tk_status st = wui_tk_scene_add_instance(scene, instance_from_shaped_glyph(g, color));
+        if (st != WUI_TK_OK) {
+            return st;
+        }
+    }
+    return WUI_TK_OK;
+}
+
+wui_tk_status wui_tk_slice_add_shaped_glyphs(
+    wui_tk_slice *slice,
+    const wui_tk_shaped_glyph *glyphs,
+    uint32_t count,
+    wui_tk_color color) {
+    if (!slice || (count > 0u && !glyphs)) {
+        return WUI_TK_ERR_INVALID_ARG;
+    }
+    for (uint32_t i = 0u; i < count; i++) {
+        const wui_tk_shaped_glyph *g = &glyphs[i];
+        if ((g->flags & WUI_TK_GLYPH_VISIBLE) == 0u ||
+            g->quad.width <= 0.0f || g->quad.height <= 0.0f) {
+            continue;
+        }
+        wui_tk_status st = wui_tk_slice_add_instance(slice, instance_from_shaped_glyph(g, color));
+        if (st != WUI_TK_OK) {
+            return st;
+        }
     }
     return WUI_TK_OK;
 }

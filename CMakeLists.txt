@@ -213,14 +213,8 @@ else()
         message(FATAL_ERROR "HarfBuzz was not found")
     endif()
 
-    find_package(Fontconfig QUIET)
-    if(TARGET Fontconfig::Fontconfig)
-        list(APPEND WUI_TK_FONT_DEPS Fontconfig::Fontconfig)
-    elseif(PkgConfig_FOUND)
-        pkg_check_modules(WUI_TK_FC QUIET IMPORTED_TARGET fontconfig)
-        if(TARGET PkgConfig::WUI_TK_FC)
-            list(APPEND WUI_TK_FONT_DEPS PkgConfig::WUI_TK_FC)
-        endif()
+    if(WUI_TK_DL_LIB)
+        list(APPEND WUI_TK_FONT_DEPS ${WUI_TK_DL_LIB})
     endif()
 endif()
 
@@ -281,16 +275,21 @@ if(APPLE)
     list(APPEND WUI_TK_RENDER_PRIVATE_INCLUDES "${CMAKE_CURRENT_BINARY_DIR}/generated")
     list(APPEND WUI_TK_RENDER_DEPS "-framework Metal" "-framework QuartzCore" "-framework Foundation" "-framework CoreGraphics")
 elseif(WUI_TK_ENABLE_VULKAN)
-    find_package(Vulkan QUIET)
-    if(NOT TARGET Vulkan::Vulkan)
-        if(PkgConfig_FOUND)
+    find_package(VulkanHeaders CONFIG QUIET)
+    if(TARGET Vulkan::Headers)
+        set(WUI_TK_VK_TARGET Vulkan::Headers)
+    else()
+        find_package(Vulkan QUIET)
+        if(TARGET Vulkan::Headers)
+            set(WUI_TK_VK_TARGET Vulkan::Headers)
+        elseif(TARGET Vulkan::Vulkan)
+            set(WUI_TK_VK_TARGET Vulkan::Vulkan)
+        elseif(PkgConfig_FOUND)
             pkg_check_modules(WUI_TK_VK REQUIRED IMPORTED_TARGET vulkan>=1.3.0)
             set(WUI_TK_VK_TARGET PkgConfig::WUI_TK_VK)
         else()
             message(FATAL_ERROR "WUI_TK_ENABLE_VULKAN is ON but Vulkan headers were not found")
         endif()
-    else()
-        set(WUI_TK_VK_TARGET Vulkan::Vulkan)
     endif()
 
     find_program(WUI_TK_GLSLC_EXECUTABLE NAMES glslc HINTS "$ENV{VULKAN_SDK}/bin" REQUIRED)
@@ -302,6 +301,7 @@ elseif(WUI_TK_ENABLE_VULKAN)
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/generated/render/gpu/vulkan"
         COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_spirv.py"
+            --dual-src
             "${WUI_TK_GLSLC_EXECUTABLE}"
             "${WUI_TK_SPV_HDR}"
             "${WUI_TK_SPV_WORKDIR}"

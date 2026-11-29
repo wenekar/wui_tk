@@ -914,7 +914,7 @@ static wui_tk_status stream_add_text_run(
     op->data_offset = text_off;
     op->data_count = len32;
     op->font_role = (uint8_t)font_role;
-    op->param0 = font_size_px > 0.0f ? font_size_px : 14.0f;
+    op->param0 = font_size_px > 0.0f ? font_size_px : 13.0f;
     op->param1 = wrap_width_px > 0.0f ? wrap_width_px : 0.0f;
     if (wrap_width_px > 0.0f) {
         op->flags |= WUI_TK_OP_FLAG_TEXT_WRAP;

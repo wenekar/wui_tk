@@ -280,8 +280,10 @@ wui_tk_status wui_tk_font_shape_grid_run(
                     return WUI_TK_ERR_OUT_OF_MEMORY;
                 }
 
-                float pen_x = (float)sg->cluster * cell_w + ((float)sg->x_offset_26 / 64.0f) * layout_scale;
-                float pen_y = -((float)sg->y_offset_26 / 64.0f) * layout_scale;
+                float pen_x = (float)sg->cluster * cell_w +
+                    floorf((((float)sg->x_offset_26 / 64.0f) * layout_scale) * sys->dpr + 0.5f) / sys->dpr;
+                float pen_y =
+                    floorf((-((float)sg->y_offset_26 / 64.0f) * layout_scale) * sys->dpr + 0.5f) / sys->dpr;
                 wui_tk_shaped_glyph g = baked->shaped;
                 g.codepoint = cp;
                 g.cluster = sg->cluster;

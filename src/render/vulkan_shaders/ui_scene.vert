@@ -40,7 +40,9 @@ layout(location = 4) flat out vec4 vFill;
 layout(location = 5) flat out vec4 vBorder;
 layout(location = 6) flat out vec4 vParams;
 layout(location = 7) flat out uvec4 vFlags;
-layout(location = 8) flat out uvec2 vRawUvMin;
+layout(location = 8) flat out uvec4 vRawUv;
+layout(location = 9) flat out vec4 vGlyphPx;
+layout(location = 10) flat out uint vLinearIdentity;
 
 float evaluateEasing(uint easing, float t) {
     if (easing == 1u) {
@@ -137,9 +139,23 @@ void main() {
     vec2 preTransformPos = center + worldOffset;
 
     WuiTkTransformGpu tf = transforms[transformSlot];
-    vec2 worldPos = preTransformPos +
-                    vec2(dot(tf.mat.xy, preTransformPos), dot(tf.mat.zw, preTransformPos)) +
-                    tf.extra.xy;
+    float maxMat = max(max(abs(tf.mat.x), abs(tf.mat.y)), max(abs(tf.mat.z), abs(tf.mat.w)));
+    bool linearIdentity = (maxMat < 1e-4) && (abs(angleDeg) <= 0.01);
+
+    float dpr = max(uPush.devicePixelRatio, 0.5);
+    vec2 worldPos;
+    vec4 glyphPx = vec4(0.0);
+    if (kind == 2u && linearIdentity) {
+        vec2 originWorld = boxPos + tf.extra.xy;
+        vec2 originPx = floor(originWorld * dpr + vec2(0.5));
+        vec2 snappedOrigin = originPx / dpr;
+        worldPos = snappedOrigin + corner * boxSize;
+        glyphPx = vec4(originPx, boxSize * dpr);
+    } else {
+        worldPos = preTransformPos +
+                   vec2(dot(tf.mat.xy, preTransformPos), dot(tf.mat.zw, preTransformPos)) +
+                   tf.extra.xy;
+    }
 
     fill.a *= tf.extra.z;
     border.a *= tf.extra.z;
@@ -151,7 +167,7 @@ void main() {
         : corner;
 
     float minScale = max(tf.extra.w, 0.001);
-    float effDpr = max(uPush.devicePixelRatio, 0.5) * minScale;
+    float effDpr = dpr * minScale;
 
     vWorldPos = worldPos;
     vLocalPos = localPos;
@@ -161,7 +177,9 @@ void main() {
     vBorder = border;
     vParams = vec4(radiusPx, borderWidthPx, angleDeg, effDpr);
     vFlags = uvec4(kind, cornerMask, texSlot, clipSlot);
-    vRawUvMin = uvec2(uvMinX, uvMinY);
+    vRawUv = uvec4(uvMinX, uvMinY, uvMaxX, uvMaxY);
+    vGlyphPx = glyphPx;
+    vLinearIdentity = linearIdentity ? 1u : 0u;
 
     float ndcX = worldPos.x * 2.0 * uPush.invViewportWidth - 1.0;
     float ndcY = worldPos.y * 2.0 * uPush.invViewportHeight - 1.0;

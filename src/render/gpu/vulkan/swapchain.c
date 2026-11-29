@@ -178,6 +178,8 @@ bool wui_tk_vk_target_ensure_swapchain(wui_tk_gpu_target *target, uint32_t req_w
         }
     }
 
+    target->capture_supported = (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0u;
+
     VkSwapchainKHR old_swapchain = target->swapchain;
     VkSwapchainCreateInfoKHR scinfo = {
         .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
@@ -187,7 +189,8 @@ bool wui_tk_vk_target_ensure_swapchain(wui_tk_gpu_target *target, uint32_t req_w
         .imageColorSpace = target->surface_format.colorSpace,
         .imageExtent = { w, h },
         .imageArrayLayers = 1u,
-        .imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+        .imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                      (target->capture_supported ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0u),
         .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
         .preTransform = (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR)
             ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR
@@ -305,6 +308,7 @@ void wui_tk_gpu_target_destroy(wui_tk_gpu_target *target) {
         if (ctx->submitted_serial > 0u) {
             (void)wui_tk_gpu_wait_serial(ctx, ctx->submitted_serial, UINT64_MAX);
         }
+        wui_tk_vk_buffer_destroy(ctx, &target->capture_readback);
         wui_tk_vk_target_destroy_swapchain(target);
     }
     if (ctx && ctx->instance && target->owns_surface && target->surface &&

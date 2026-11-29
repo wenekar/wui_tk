@@ -40,7 +40,9 @@ struct SceneVertexOut {
     float4 border [[flat]];
     float4 params [[flat]];
     uint4 flags [[flat]];
-    uint2 rawUvMin [[flat]];
+    uint4 rawUv [[flat]];
+    float4 glyphPx [[flat]];
+    uint linearIdentity [[flat]];
 };
 
 static inline float4 unpackUnorm4x8_le(uint packed) {
@@ -155,9 +157,23 @@ vertex SceneVertexOut scene_vertex(
     float2 preTransformPos = center + worldOffset;
 
     WuiTkTransformGpu tf = transforms[transformSlot];
-    float2 worldPos = preTransformPos +
-                      float2(dot(tf.mat.xy, preTransformPos), dot(tf.mat.zw, preTransformPos)) +
-                      tf.extra.xy;
+    float maxMat = max(max(abs(tf.mat.x), abs(tf.mat.y)), max(abs(tf.mat.z), abs(tf.mat.w)));
+    bool linearIdentity = (maxMat < 1e-4f) && (abs(angleDeg) <= 0.01f);
+
+    float dpr = max(uPush.devicePixelRatio, 0.5f);
+    float2 worldPos;
+    float4 glyphPx = float4(0.0f);
+    if (kind == 2u && linearIdentity) {
+        float2 originWorld = boxPos + tf.extra.xy;
+        float2 originPx = floor(originWorld * dpr + float2(0.5f));
+        float2 snappedOrigin = originPx / dpr;
+        worldPos = snappedOrigin + corner * boxSize;
+        glyphPx = float4(originPx, boxSize * dpr);
+    } else {
+        worldPos = preTransformPos +
+                   float2(dot(tf.mat.xy, preTransformPos), dot(tf.mat.zw, preTransformPos)) +
+                   tf.extra.xy;
+    }
 
     fill.a *= tf.extra.z;
     border.a *= tf.extra.z;
@@ -169,7 +185,7 @@ vertex SceneVertexOut scene_vertex(
         : corner;
 
     float minScale = max(tf.extra.w, 0.001f);
-    float effDpr = max(uPush.devicePixelRatio, 0.5f) * minScale;
+    float effDpr = dpr * minScale;
 
     SceneVertexOut out;
     out.worldPos = worldPos;
@@ -180,7 +196,9 @@ vertex SceneVertexOut scene_vertex(
     out.border = border;
     out.params = float4(radiusPx, borderWidthPx, angleDeg, effDpr);
     out.flags = uint4(kind, cornerMask, texSlot, clipSlot);
-    out.rawUvMin = uint2(uvMinX, uvMinY);
+    out.rawUv = uint4(uvMinX, uvMinY, uvMaxX, uvMaxY);
+    out.glyphPx = glyphPx;
+    out.linearIdentity = linearIdentity ? 1u : 0u;
 
     float ndcX = worldPos.x * 2.0f * uPush.invViewportWidth - 1.0f;
     float ndcY = 1.0f - worldPos.y * 2.0f * uPush.invViewportHeight;
@@ -268,7 +286,42 @@ static inline uint readWaveformPeak16(const device uint *packedPeaks, uint sampl
     return ((sampleIndex & 1u) == 0u) ? (word & 0xFFFFu) : ((word >> 16u) & 0xFFFFu);
 }
 
-fragment float4 scene_fragment(
+struct FragOut {
+    float4 color [[color(0), index(0)]];
+    float4 mask [[color(0), index(1)]];
+};
+
+static inline float srgbChannelToLinear(float c) {
+    return (c <= 0.04045f) ? (c / 12.92f) : pow((c + 0.055f) / 1.055f, 2.4f);
+}
+
+static inline float3 srgbToLinear(float3 srgb) {
+    return float3(
+        srgbChannelToLinear(srgb.r),
+        srgbChannelToLinear(srgb.g),
+        srgbChannelToLinear(srgb.b));
+}
+
+static inline float linearChannelToSrgb(float u) {
+    return (u <= 0.0031308f) ? (u * 12.92f) : (1.055f * pow(max(u, 0.0f), 1.0f / 2.4f) - 0.055f);
+}
+
+static inline float3 linearToSrgb(float3 lin) {
+    return float3(
+        linearChannelToSrgb(lin.r),
+        linearChannelToSrgb(lin.g),
+        linearChannelToSrgb(lin.b));
+}
+
+static inline float3 adjustGlyphCoverageSrgb(float3 cov, float3 fgSrgb) {
+    float fgLum = clamp(dot(srgbToLinear(fgSrgb), float3(0.2126f, 0.7152f, 0.0722f)), 0.0f, 1.0f);
+    float3 c = clamp(cov, 0.0f, 1.0f);
+    float3 darkCurve = float3(1.0f) - linearToSrgb(float3(1.0f) - c);
+    float3 lightCurve = linearToSrgb(c);
+    return mix(darkCurve, lightCurve, fgLum);
+}
+
+fragment FragOut scene_fragment(
     SceneVertexOut in [[stage_in]],
     const device float4 *clipRects [[buffer(0)]],
     const device UiWaveformDrawGpu *waveformDraws [[buffer(1)]],
@@ -276,6 +329,7 @@ fragment float4 scene_fragment(
     constant PushConstants &uPush [[buffer(3)]],
     texture2d<float> glyphAtlas [[texture(0)]],
     array<texture2d<float>, 32> textures [[texture(1)]],
+    texture2d<float> glyphAtlasRgba [[texture(33)]],
     sampler linearSampler [[sampler(0)]]) {
     uint kind = in.flags.x;
     uint cornerMask = in.flags.y;
@@ -313,18 +367,54 @@ fragment float4 scene_fragment(
         color = blendInnerStroke(base, in.border, d, borderWidthPx, effDpr);
         color.a *= outerCov;
     } else if (kind == 2u) {
-        float4 sampleTex = (texSlot == 0u)
-            ? glyphAtlas.sample(linearSampler, in.uv, level(0.0f))
-            : textures[texSlot & 31u].sample(linearSampler, in.uv, level(0.0f));
-        if (cornerMask == 1u) {
-            float outA = sampleTex.a * in.fill.a;
-            float3 outRgb = (sampleTex.a > 1e-5f) ? (sampleTex.rgb / sampleTex.a) : float3(0.0f);
-            color = float4(outRgb, outA);
-        } else if (cornerMask == 2u) {
-            float subCov = dot(sampleTex.rgb, float3(0.299f, 0.587f, 0.114f));
-            color = float4(in.fill.rgb, in.fill.a * subCov);
+        float4 sampleTex;
+        if (texSlot == 0u) {
+            bool useRgbaAtlas = (cornerMask == 1u || cornerMask == 2u);
+            float2 texSize = useRgbaAtlas
+                ? float2(float(glyphAtlasRgba.get_width()), float(glyphAtlasRgba.get_height()))
+                : float2(float(glyphAtlas.get_width()), float(glyphAtlas.get_height()));
+            float2 uvMinF = float2(float(in.rawUv.x), float(in.rawUv.y)) * (1.0f / 65535.0f);
+            float2 uvMaxF = float2(float(in.rawUv.z), float(in.rawUv.w)) * (1.0f / 65535.0f);
+            int2 texMin = int2(round(uvMinF * texSize));
+            int2 texMax = max(int2(round(uvMaxF * texSize)), texMin + int2(1));
+            float2 texSpan = float2(texMax - texMin);
+            bool oneToOne = (in.linearIdentity != 0u) && (texSize.x > 0.0f) && (texSize.y > 0.0f) &&
+                            abs(in.glyphPx.z - texSpan.x) < 0.25f && abs(in.glyphPx.w - texSpan.y) < 0.25f;
+            if (oneToOne) {
+                int2 localPx = int2(floor(in.position.xy - in.glyphPx.xy));
+                uint2 coord = uint2(clamp(texMin + localPx, texMin, texMax - int2(1)));
+                sampleTex = useRgbaAtlas ? glyphAtlasRgba.read(coord, 0) : glyphAtlas.read(coord, 0);
+            } else {
+                float2 halfTexel = 0.5f / max(texSize, float2(1.0f));
+                float2 clampedUv = clamp(
+                    in.uv,
+                    float2(texMin) / max(texSize, float2(1.0f)) + halfTexel,
+                    float2(texMax) / max(texSize, float2(1.0f)) - halfTexel);
+                sampleTex = useRgbaAtlas
+                    ? glyphAtlasRgba.sample(linearSampler, clampedUv, level(0.0f))
+                    : glyphAtlas.sample(linearSampler, clampedUv, level(0.0f));
+            }
         } else {
-            color = float4(in.fill.rgb, in.fill.a * sampleTex.r);
+            sampleTex = textures[texSlot & 31u].sample(linearSampler, in.uv, level(0.0f));
+        }
+
+        if (cornerMask == 1u) {
+            color = float4(sampleTex.rgb, sampleTex.a * in.fill.a);
+        } else if (cornerMask == 2u) {
+            float3 covRgb = adjustGlyphCoverageSrgb(sampleTex.rgb, in.fill.rgb);
+            float3 maskRgb = covRgb * in.fill.a * clipAlpha;
+            float maskA = max(max(maskRgb.r, maskRgb.g), maskRgb.b);
+            if (maskA <= 0.001f) {
+                discard_fragment();
+            }
+            float lumaA = dot(maskRgb, float3(0.2126f, 0.7152f, 0.0722f));
+            FragOut fo;
+            fo.color = float4(in.fill.rgb * maskRgb, lumaA);
+            fo.mask = float4(maskRgb, lumaA);
+            return fo;
+        } else {
+            float cov = adjustGlyphCoverageSrgb(float3(sampleTex.r), in.fill.rgb).r;
+            color = float4(in.fill.rgb, in.fill.a * cov);
         }
     } else if (kind == 3u) {
         float blurSigma = max(borderWidthPx * 0.5f, 0.5f);
@@ -367,7 +457,7 @@ fragment float4 scene_fragment(
         color = blendInnerStroke(in.fill, in.border, d, borderWidthPx, effDpr);
         color.a *= cov;
     } else if (kind == 7u) {
-        UiWaveformDrawGpu wf = waveformDraws[in.rawUvMin.x];
+        UiWaveformDrawGpu wf = waveformDraws[in.rawUv.x];
         if (wf.sampleCount == 0u) {
             discard_fragment();
         }
@@ -385,7 +475,7 @@ fragment float4 scene_fragment(
                 maxPeak = max(maxPeak, readWaveformPeak16(packedPeaks, sampleIndex));
             }
         }
-        float gain = (in.rawUvMin.y > 0u) ? (float(in.rawUvMin.y) * (1.0f / 256.0f)) : 1.0f;
+        float gain = (in.rawUv.y > 0u) ? (float(in.rawUv.y) * (1.0f / 256.0f)) : 1.0f;
         float amp = clamp((float(maxPeak) * (1.0f / 65535.0f)) * gain, 0.0f, 1.0f);
         float dBar = abs(in.localPos.y) - amp * in.halfSize.y;
         float cov = clamp(0.5f - dBar * effDpr, 0.0f, 1.0f);
@@ -396,5 +486,8 @@ fragment float4 scene_fragment(
     if (color.a <= 0.001f) {
         discard_fragment();
     }
-    return color;
+    FragOut fo;
+    fo.color = float4(color.rgb * color.a, color.a);
+    fo.mask = float4(color.a);
+    return fo;
 }

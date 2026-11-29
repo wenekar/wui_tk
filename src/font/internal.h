@@ -50,6 +50,7 @@ typedef struct wui_tk_raster_bitmap {
     uint32_t height;
     float advance_x_px;
     bool is_color;
+    bool is_subpx;
     uint32_t alpha_cap;
     uint32_t rgba8_cap;
 } wui_tk_raster_bitmap;
@@ -179,6 +180,7 @@ typedef struct wui_tk_font_backend {
                              bool italic, uint8_t **out_bytes, size_t *out_len,
                              uint32_t *out_face_index);
     void (*free_system_font_bytes)(uint8_t *bytes);
+    uint32_t (*detect_aa_mode)(wui_tk_font_system *sys);
 } wui_tk_font_backend;
 
 /* Concrete font system structure backing opaque wui_tk_font_system handle. */

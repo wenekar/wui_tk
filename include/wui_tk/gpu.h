@@ -19,6 +19,9 @@ typedef struct wui_tk_gpu_context wui_tk_gpu_context;
 /* Opaque window swapchain presentation target bound to one wui_tk_gpu_context. */
 typedef struct wui_tk_gpu_target wui_tk_gpu_target;
 
+/* Forward declaration of font system for atlas synchronization helpers. */
+struct wui_tk_font_system;
+
 /* Generic Vulkan procedure pointer compatible with PFN_vkVoidFunction. */
 typedef void (*wui_tk_vk_proc_fn)(void);
 
@@ -104,7 +107,8 @@ typedef struct wui_tk_external_vk_image_desc {
 } wui_tk_external_vk_image_desc;
 
 /* Borrowed glyph atlas pixel view uploaded when upload_serial or dimensions change.
- * Zero-initialized {0} represents an empty atlas. */
+ * Zero-initialized {0} represents an empty atlas. Optional rgba8_pixels holds straight-alpha
+ * RGBA8 color/subpixel glyphs alongside R8 grayscale coverage in pixels. */
 typedef struct wui_tk_glyph_atlas_view {
     uint32_t width;
     uint32_t height;
@@ -112,6 +116,9 @@ typedef struct wui_tk_glyph_atlas_view {
     uint32_t stride_bytes;
     wui_tk_bytes pixels;
     uint64_t upload_serial;
+    uint32_t rgba8_stride_bytes;
+    uint32_t rgba8_format;
+    wui_tk_bytes rgba8_pixels;
 } wui_tk_glyph_atlas_view;
 
 /* Swapchain presentation target descriptor wrapping a VkSurfaceKHR or CAMetalLayer.
@@ -191,6 +198,10 @@ WUI_TK_EXPORT bool wui_tk_gpu_is_image_valid(
 WUI_TK_EXPORT wui_tk_status wui_tk_gpu_sync_glyph_atlas(
     wui_tk_gpu_context *ctx, const wui_tk_glyph_atlas_view *atlas);
 
+/* Synchronizes both R8 and RGBA8 glyph atlases from fonts into ctx and marks upload_serial uploaded. */
+WUI_TK_EXPORT wui_tk_status wui_tk_gpu_sync_font_atlas(
+    wui_tk_gpu_context *ctx, struct wui_tk_font_system *fonts);
+
 /* Copies peak_count 16-bit waveform samples into ctx for GPU SSBO binding during scene draws. */
 WUI_TK_EXPORT wui_tk_status wui_tk_gpu_upload_waveform_peaks(
     wui_tk_gpu_context *ctx, const uint16_t *peaks, size_t peak_count);
@@ -216,6 +227,14 @@ WUI_TK_EXPORT wui_tk_status wui_tk_gpu_target_resize(
 WUI_TK_EXPORT wui_tk_status wui_tk_gpu_target_present(
     wui_tk_gpu_target *target, const wui_tk_scene *scene,
     float dpr, wui_tk_color clear, uint32_t frame_time_ms);
+
+/* Renders scene onto target, copies the swapchain image as straight-alpha sRGB RGBA8 bytes into
+ * out_rgba8 before presenting, and writes the target pixel extent to out_width / out_height. */
+WUI_TK_EXPORT wui_tk_status wui_tk_gpu_target_capture(
+    wui_tk_gpu_target *target, const wui_tk_scene *scene,
+    float dpr, wui_tk_color clear, uint32_t frame_time_ms,
+    uint8_t *out_rgba8, size_t out_bytes,
+    uint32_t *out_width, uint32_t *out_height);
 
 /* Renders scene offscreen at width x height pixels and copies straight-alpha sRGB RGBA8 bytes
  * into out_rgba8 (requiring out_bytes >= (size_t)width * height * 4). */

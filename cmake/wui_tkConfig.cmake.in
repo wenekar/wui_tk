@@ -16,7 +16,10 @@ if(@WUI_TK_HAVE_JSON@)
 endif()
 
 if(@WUI_TK_ENABLE_VULKAN@)
-    find_dependency(Vulkan QUIET)
+    find_dependency(VulkanHeaders CONFIG QUIET)
+    if(NOT TARGET Vulkan::Headers)
+        find_dependency(Vulkan QUIET)
+    endif()
 endif()
 
 if(@WUI_TK_ENABLE_HOST_SDL3@)

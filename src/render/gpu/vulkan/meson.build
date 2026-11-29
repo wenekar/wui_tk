@@ -8,6 +8,7 @@ vulkan_shaders = custom_target(
     command: [
         python,
         files('../../../../tools/embed_spirv.py'),
+        '--dual-src',
         glslc,
         '@OUTPUT@',
         '@PRIVATE_DIR@',
