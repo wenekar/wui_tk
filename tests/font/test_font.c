@@ -30,9 +30,18 @@ static const char *inter_bold_path(void) {
 }
 
 static const char *lucide_path(void) {
-    return resolve_test_font_path(
-        "WUI_TK_TEST_LUCIDE_TTF",
-        "/mnt/HDD/GitHub/autoedit/src/AutoEdit/UI/Toolkit/Fonts/Lucide.ttf");
+    const char *env = getenv("WUI_TK_TEST_LUCIDE_TTF");
+    if (env != NULL && env[0] != '\0') {
+        return env;
+    }
+    static const char k_new_path[] = "/mnt/HDD/GitHub/autoedit/src/AutoEdit/UI/Fonts/Lucide.ttf";
+    static const char k_old_path[] = "/mnt/HDD/GitHub/autoedit/src/AutoEdit/UI/Toolkit/Fonts/Lucide.ttf";
+    FILE *fp = fopen(k_new_path, "rb");
+    if (fp != NULL) {
+        fclose(fp);
+        return k_new_path;
+    }
+    return k_old_path;
 }
 
 static uint8_t *read_entire_file(const char *path, size_t *out_len) {

@@ -117,6 +117,7 @@ typedef struct imm_popup_entry {
     wui_tk_id keyboard_selected_id;
     bool has_fitted;
     bool drawn_this_frame;
+    uint8_t opened_this_frame;
 } imm_popup_entry;
 
 typedef struct imm_tab_scope {

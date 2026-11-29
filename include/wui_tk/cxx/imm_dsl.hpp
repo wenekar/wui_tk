@@ -2156,6 +2156,7 @@ namespace detail {
 
 [[nodiscard]] inline uint32_t TranslateSyntheticKey(uint32_t keycode) noexcept {
     switch (keycode) {
+        case 8u: return WUI_TK_KEY_BACKSPACE;
         case 13u: return WUI_TK_KEY_RETURN;
         case 27u: return WUI_TK_KEY_ESCAPE;
         case 127u: return WUI_TK_KEY_DELETE;
@@ -2168,6 +2169,7 @@ namespace detail {
         case 0x4000004bu: return WUI_TK_KEY_PAGE_UP;
         case 0x4000004eu: return WUI_TK_KEY_PAGE_DOWN;
         case 0x4000004cu: return WUI_TK_KEY_DELETE;
+        case 0x40000058u: return WUI_TK_KEY_RETURN;
         case 0x4000003au: return WUI_TK_KEY_F1;
         case 0x4000003bu: return WUI_TK_KEY_F2;
         case 0x4000003cu: return WUI_TK_KEY_F3;
@@ -2309,16 +2311,8 @@ public:
             if (!m_pending_input.MouseDown[b]) {
                 m_pending_input.MouseClicked[b] = true;
                 m_pending_input.MouseClickOrigin[b] = m_pending_input.MousePos;
-                const uint32_t dt = m_latest_now_ms - m_last_click_ms[b];
-                const float dx = m_pending_input.MousePos.X - m_last_click_pos[b].X;
-                const float dy = m_pending_input.MousePos.Y - m_last_click_pos[b].Y;
-                if (m_last_click_ms[b] > 0u && dt <= 400u && (dx * dx + dy * dy) <= 36.0f) {
-                    m_pending_input.MouseDoubleClicked[b] = true;
-                    m_last_click_ms[b] = 0u;
-                } else {
-                    m_last_click_ms[b] = m_latest_now_ms;
-                    m_last_click_pos[b] = m_pending_input.MousePos;
-                }
+                m_pending_press[b] = true;
+                m_pending_press_pos[b] = m_pending_input.MousePos;
             }
             m_pending_input.MouseDown[b] = true;
         } else {
@@ -2354,7 +2348,25 @@ public:
 
     void BeginFrame(float dtSeconds, uint32_t nowMs) {
         FlushPendingStateSync();
-        m_latest_now_ms = nowMs;
+        for (size_t b = 0; b < static_cast<size_t>(UiMouseButton::Count); b++) {
+            if (!m_pending_press[b]) {
+                continue;
+            }
+            const Vec2 pos = m_pending_press_pos[b];
+            const float dx = pos.X - m_last_click_pos[b].X;
+            const float dy = pos.Y - m_last_click_pos[b].Y;
+            if (m_has_last_click[b] && nowMs >= m_last_click_ms[b] &&
+                (nowMs - m_last_click_ms[b]) <= 400u && (dx * dx + dy * dy) <= 36.0f) {
+                m_pending_input.MouseDoubleClicked[b] = true;
+                m_has_last_click[b] = false;
+                m_last_click_ms[b] = 0u;
+            } else {
+                m_has_last_click[b] = true;
+                m_last_click_ms[b] = nowMs;
+                m_last_click_pos[b] = pos;
+            }
+            m_pending_press[b] = false;
+        }
         wui_tk_imm_input c_inp{};
 #if WUI_TK_DSL_HAS_SDL3
         if (m_has_sdl_events && m_window) {
@@ -2634,8 +2646,7 @@ public:
         const uint32_t target = detail::TranslateSyntheticKey(sdlKeycode);
         for (size_t i = 0; i < inp->keys_pressed_count; i++) {
             const wui_tk_imm_key_event &ev = inp->keys_pressed[i];
-            if ((ev.keycode == sdlKeycode || ev.keycode == target) &&
-                (allowRepeat || ev.repeat == 0u)) {
+            if (ev.keycode == target && (allowRepeat || ev.repeat == 0u)) {
                 return true;
             }
         }
@@ -2649,7 +2660,7 @@ public:
         }
         const uint32_t target = detail::TranslateSyntheticKey(sdlKeycode);
         for (size_t i = 0; i < inp->keys_down_count; i++) {
-            if (inp->keys_down[i] == sdlKeycode || inp->keys_down[i] == target) {
+            if (inp->keys_down[i] == target) {
                 return true;
             }
         }
@@ -3070,9 +3081,11 @@ private:
 #endif
     UiInputState m_pending_input{};
     bool m_has_pending_mouse = false;
-    uint32_t m_latest_now_ms = 0u;
+    std::array<bool, static_cast<size_t>(UiMouseButton::Count)> m_has_last_click{};
     std::array<uint32_t, static_cast<size_t>(UiMouseButton::Count)> m_last_click_ms{};
     std::array<Vec2, static_cast<size_t>(UiMouseButton::Count)> m_last_click_pos{};
+    std::array<bool, static_cast<size_t>(UiMouseButton::Count)> m_pending_press{};
+    std::array<Vec2, static_cast<size_t>(UiMouseButton::Count)> m_pending_press_pos{};
 
     std::vector<wui_tk_imm_key_event> m_active_keys_pressed;
     std::vector<uint32_t> m_active_keys_down;

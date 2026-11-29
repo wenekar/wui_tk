@@ -30,9 +30,18 @@ static const char *inter_bold_path(void) {
 }
 
 static const char *lucide_path(void) {
-    return resolve_test_font_path(
-        "WUI_TK_TEST_LUCIDE_TTF",
-        "/mnt/HDD/GitHub/autoedit/src/AutoEdit/UI/Toolkit/Fonts/Lucide.ttf");
+    const char *env = getenv("WUI_TK_TEST_LUCIDE_TTF");
+    if (env != NULL && env[0] != '\0') {
+        return env;
+    }
+    static const char k_new_path[] = "/mnt/HDD/GitHub/autoedit/src/AutoEdit/UI/Fonts/Lucide.ttf";
+    static const char k_old_path[] = "/mnt/HDD/GitHub/autoedit/src/AutoEdit/UI/Toolkit/Fonts/Lucide.ttf";
+    FILE *fp = fopen(k_new_path, "rb");
+    if (fp != NULL) {
+        fclose(fp);
+        return k_new_path;
+    }
+    return k_old_path;
 }
 
 static void test_poisoned_empty_slices(void) {
@@ -1065,6 +1074,108 @@ static void test_v002_css_fkeys_scroll_text_and_slice_meta(void) {
     wui_tk_imm_destroy(&imm);
 }
 
+static void test_popup_opening_click_persistence(void) {
+    wui_tk_palette pal = wui_tk_palette_preset(WUI_TK_THEME_DARK);
+    wui_tk_metrics metrics = wui_tk_metrics_default(1.0f);
+    wui_tk_imm_ctx imm = {0};
+    assert(wui_tk_imm_init(&imm, &pal, &metrics, NULL) == WUI_TK_OK);
+    wui_tk_imm_set_display_size(&imm, wui_tk_vec2f_make(800.0f, 600.0f), 1.0f);
+
+    wui_tk_scene scene = {0};
+    wui_tk_vec2f sub_pos = wui_tk_vec2f_make(0.0f, 0.0f);
+
+    /* Frames:
+     * 0: seed hit rects for File (100..160, 10..36) and Edit (170..230, 10..36).
+     * 1: left-click (131, 23) opens popup "menu.file" at (131, 46); popup must survive end_frame.
+     * 2: idle frame confirms "menu.file" remains open.
+     * 3: click inside "menu.file" item opens submenu "menu.file.sub"; both must survive end_frame.
+     * 4: click Edit title button at (200, 23) replaces open stack with "menu.edit" at (200, 46).
+     * 5: outside click at (600, 500) dismisses "menu.edit". */
+    for (int f = 0; f < 6; f++) {
+        wui_tk_imm_input inp = {0};
+        inp.dt_seconds = 1.0f / 60.0f;
+        inp.now_ms = (uint32_t)(100 + f * 16);
+        if (f == 1) {
+            inp.mouse_pos = wui_tk_vec2f_make(131.0f, 23.0f);
+            inp.mouse_down[WUI_TK_MOUSE_LEFT] = 1u;
+            inp.mouse_clicked[WUI_TK_MOUSE_LEFT] = 1u;
+        } else if (f == 2) {
+            inp.mouse_pos = wui_tk_vec2f_make(131.0f, 23.0f);
+        } else if (f == 3) {
+            inp.mouse_pos = sub_pos;
+            inp.mouse_down[WUI_TK_MOUSE_LEFT] = 1u;
+            inp.mouse_clicked[WUI_TK_MOUSE_LEFT] = 1u;
+        } else if (f == 4) {
+            inp.mouse_pos = wui_tk_vec2f_make(200.0f, 23.0f);
+            inp.mouse_down[WUI_TK_MOUSE_LEFT] = 1u;
+            inp.mouse_clicked[WUI_TK_MOUSE_LEFT] = 1u;
+        } else if (f == 5) {
+            inp.mouse_pos = wui_tk_vec2f_make(600.0f, 500.0f);
+            inp.mouse_down[WUI_TK_MOUSE_LEFT] = 1u;
+            inp.mouse_clicked[WUI_TK_MOUSE_LEFT] = 1u;
+        }
+
+        assert(wui_tk_imm_begin_frame(
+            &imm, &scene, wui_tk_rect2f_make(0.0f, 0.0f, 800.0f, 600.0f), &inp) == WUI_TK_OK);
+        assert(wui_tk_imm_begin_named_slice(
+            &imm, WUI_TK_LIT("titlebar"), wui_tk_rect2f_make(0.0f, 0.0f, 800.0f, 46.0f), true) != NULL);
+
+        wui_tk_id file_btn = wui_tk_imm_resolve_id(&imm, WUI_TK_LIT("##title.file"));
+        wui_tk_imm_submit_item(&imm, wui_tk_rect2f_make(100.0f, 10.0f, 60.0f, 26.0f), file_btn, WUI_TK_CURSOR_HAND);
+        if (wui_tk_imm_is_item_clicked(&imm, WUI_TK_MOUSE_LEFT)) {
+            wui_tk_imm_open_popup(&imm, WUI_TK_LIT("menu.file"), wui_tk_vec2f_make(131.0f, 46.0f), true);
+        }
+
+        wui_tk_id edit_btn = wui_tk_imm_resolve_id(&imm, WUI_TK_LIT("##title.edit"));
+        wui_tk_imm_submit_item(&imm, wui_tk_rect2f_make(170.0f, 10.0f, 60.0f, 26.0f), edit_btn, WUI_TK_CURSOR_HAND);
+        if (wui_tk_imm_is_item_clicked(&imm, WUI_TK_MOUSE_LEFT)) {
+            wui_tk_imm_open_popup(&imm, WUI_TK_LIT("menu.edit"), wui_tk_vec2f_make(200.0f, 46.0f), true);
+        }
+
+        if (wui_tk_imm_begin_menu_popup(&imm, WUI_TK_LIT("menu.file"))) {
+            bool sub_clicked = wui_tk_imm_selectable(
+                &imm, WUI_TK_LIT("Recent >"), false, wui_tk_vec2f_make(0.0f, 0.0f));
+            wui_tk_rect2f r = wui_tk_imm_last_item_rect(&imm);
+            sub_pos = wui_tk_vec2f_make(r.x + r.width * 0.5f, r.y + r.height * 0.5f);
+            if (sub_clicked) {
+                wui_tk_imm_open_popup(
+                    &imm, WUI_TK_LIT("menu.file.sub"),
+                    wui_tk_vec2f_make(r.x + r.width + 2.0f, r.y), true);
+            }
+            if (wui_tk_imm_begin_menu_popup(&imm, WUI_TK_LIT("menu.file.sub"))) {
+                (void)wui_tk_imm_menu_item(&imm, WUI_TK_LIT("Demo"), WUI_TK_LIT(""), false, true);
+                wui_tk_imm_end_menu_popup(&imm);
+            }
+            wui_tk_imm_end_menu_popup(&imm);
+        }
+        if (wui_tk_imm_begin_menu_popup(&imm, WUI_TK_LIT("menu.edit"))) {
+            (void)wui_tk_imm_menu_item(&imm, WUI_TK_LIT("Undo"), WUI_TK_LIT("Ctrl+Z"), false, true);
+            wui_tk_imm_end_menu_popup(&imm);
+        }
+
+        assert(wui_tk_imm_end_slice(&imm) == WUI_TK_OK);
+        assert(wui_tk_imm_end_frame(&imm) == WUI_TK_OK);
+
+        if (f == 1 || f == 2) {
+            assert(wui_tk_imm_is_popup_open(&imm, WUI_TK_LIT("menu.file")));
+            assert(wui_tk_imm_popup_depth(&imm) == 1);
+        } else if (f == 3) {
+            assert(wui_tk_imm_is_popup_open(&imm, WUI_TK_LIT("menu.file")));
+            assert(wui_tk_imm_is_popup_open(&imm, WUI_TK_LIT("menu.file.sub")));
+            assert(wui_tk_imm_popup_depth(&imm) == 2);
+        } else if (f == 4) {
+            assert(!wui_tk_imm_is_popup_open(&imm, WUI_TK_LIT("menu.file")));
+            assert(wui_tk_imm_is_popup_open(&imm, WUI_TK_LIT("menu.edit")));
+            assert(wui_tk_imm_popup_depth(&imm) == 1);
+        } else if (f == 5) {
+            assert(wui_tk_imm_popup_depth(&imm) == 0);
+        }
+    }
+
+    wui_tk_scene_destroy(&scene);
+    wui_tk_imm_destroy(&imm);
+}
+
 int main(void) {
     test_poisoned_empty_slices();
     test_imm_widgets_and_ping_pong_frames();
@@ -1077,6 +1188,7 @@ int main(void) {
     test_imm_v002_widgets_popups_dragdrop_zoom_and_dialog();
     test_host_sdl3_pacer_and_yasl_stub();
     test_v002_css_fkeys_scroll_text_and_slice_meta();
+    test_popup_opening_click_persistence();
     printf("test_ui: all tests passed!\n");
     return 0;
 }

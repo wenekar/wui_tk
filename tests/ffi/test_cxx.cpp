@@ -629,6 +629,126 @@ static void test_v002_autoedit_parity(void) {
     SetCurrentUiContext(prev_ctx);
 }
 
+static void test_v002_popup_keys_and_double_click_regressions(void) {
+    using namespace wui_tk;
+
+    UiContext *prev_ctx = GetCurrentUiContext();
+    UiContext ui;
+    ui.SetDisplaySize({ 1280.0f, 800.0f }, 1.0f);
+    ui.SetMotionPreset(UiMotionPreset::Off);
+    SetCurrentUiContext(&ui);
+
+    /* 1. Opening-frame popup click persistence at (131, 23) -> (131, 46). */
+    for (int f = 0; f < 3; f++) {
+        if (f == 1) {
+            ui.AddMousePosEvent(131.0f, 23.0f);
+            ui.AddMouseButtonEvent(UiMouseButton::Left, true);
+        } else if (f == 2) {
+            ui.AddMousePosEvent(131.0f, 23.0f);
+            ui.AddMouseButtonEvent(UiMouseButton::Left, false);
+        }
+        ui.BeginFrame(1.0f / 60.0f, static_cast<uint32_t>(100 + f * 16));
+        UiSliceBuilder &b = ui.BeginSlice("regression.titlebar", RectF(0.0f, 0.0f, 800.0f, 600.0f), true);
+        const UiId btn_id = b.ResolveId("##menu.file.btn");
+        b.SubmitItem(RectF(110.0f, 8.0f, 160.0f, 38.0f), btn_id, UiCursor::Hand);
+        if (b.IsItemClicked(UiMouseButton::Left)) {
+            ui.OpenPopup("menu.file", Vec2{ 131.0f, 46.0f });
+        }
+        if (BeginMenuPopup("menu.file")) {
+            (void)MenuItemWidget("New Project", "Ctrl+N", false, true);
+            EndMenuPopup();
+        }
+        ui.EndSlice();
+        ui.EndFrame();
+
+        if (f >= 1) {
+            assert(ui.IsPopupOpen("menu.file"));
+        }
+    }
+
+    /* 2. Synthetic Backspace (8u), Escape (27u), and KP_Enter (0x40000058u) translation & isolation. */
+    std::string edit_text = "abc";
+    UiId edit_id = 0;
+    for (int f = 0; f < 4; f++) {
+        if (f == 1) {
+            ui.AddKeyEvent(8u, true); /* SDLK_BACKSPACE */
+        } else if (f == 2) {
+            ui.AddKeyEvent(0x40000058u, true); /* SDLK_KP_ENTER */
+        } else if (f == 3) {
+            ui.AddKeyEvent(27u, true); /* SDLK_ESCAPE */
+        }
+        ui.BeginFrame(1.0f / 60.0f, static_cast<uint32_t>(200 + f * 16));
+        UiSliceBuilder &b = ui.BeginSlice("regression.keys", RectF(0.0f, 0.0f, 800.0f, 600.0f), true);
+        edit_id = b.ResolveId("##BackBox");
+        if (f == 1) {
+            ui.SetFocusedFieldId(edit_id);
+            UiTextFieldState &ts = ui.GetTextFieldState(edit_id);
+            ts.CursorByte = edit_text.size();
+            ts.SelectionAnchorByte = edit_text.size();
+        }
+        if (BeginMenuPopup("menu.file")) {
+            (void)MenuItemWidget("KeepAlive", nullptr, false, true);
+            EndMenuPopup();
+        }
+        (void)InputString("##BackBox", edit_text);
+        ui.EndSlice();
+
+        if (f == 1) {
+            assert(ui.IsKeyPressed(8u));
+            assert(!ui.IsKeyPressed(27u));
+        } else if (f == 2) {
+            assert(ui.IsKeyPressed(13u));
+            assert(ui.IsKeyPressed(0x40000058u));
+            assert(!ui.IsKeyPressed(8u));
+        } else if (f == 3) {
+            assert(ui.IsKeyPressed(27u));
+            assert(!ui.IsKeyPressed(8u));
+        }
+
+        ui.EndFrame();
+        if (f == 1 || f == 2) {
+            assert(ui.IsPopupOpen("menu.file"));
+        } else if (f == 3) {
+            assert(!ui.IsPopupOpen("menu.file"));
+        }
+    }
+    assert(edit_text == "ab");
+
+    /* 3. Deferred double-click evaluation in BeginFrame(dtSeconds, nowMs). */
+    ui.AddMousePosEvent(240.0f, 240.0f);
+    ui.AddMouseButtonEvent(UiMouseButton::Left, true);
+    ui.BeginFrame(1.0f / 60.0f, 1000u);
+    assert(!ui.IsMouseDoubleClicked(UiMouseButton::Left));
+    ui.EndFrame();
+
+    ui.AddMouseButtonEvent(UiMouseButton::Left, false);
+    ui.BeginFrame(1.0f / 60.0f, 1020u);
+    assert(!ui.IsMouseDoubleClicked(UiMouseButton::Left));
+    ui.EndFrame();
+
+    /* +600 ms gap before next BeginFrame must NOT trigger double-click. */
+    ui.AddMousePosEvent(240.0f, 240.0f);
+    ui.AddMouseButtonEvent(UiMouseButton::Left, true);
+    ui.BeginFrame(1.0f / 60.0f, 1620u);
+    assert(ui.IsMouseClicked(UiMouseButton::Left));
+    assert(!ui.IsMouseDoubleClicked(UiMouseButton::Left));
+    ui.EndFrame();
+
+    ui.AddMouseButtonEvent(UiMouseButton::Left, false);
+    ui.BeginFrame(1.0f / 60.0f, 1640u);
+    assert(!ui.IsMouseDoubleClicked(UiMouseButton::Left));
+    ui.EndFrame();
+
+    /* +40 ms after prior press (1660 - 1620 == 40 ms) MUST trigger double-click. */
+    ui.AddMousePosEvent(240.0f, 240.0f);
+    ui.AddMouseButtonEvent(UiMouseButton::Left, true);
+    ui.BeginFrame(1.0f / 60.0f, 1660u);
+    assert(ui.IsMouseDoubleClicked(UiMouseButton::Left));
+    ui.EndFrame();
+
+    SetCurrentUiContext(prev_ctx);
+}
+
 int main(void) {
     test_slice_conversions();
     test_raii_arena_and_pool();
@@ -636,5 +756,6 @@ int main(void) {
     test_v002_cxx_bindings();
     test_imm_dsl_full_ergonomics();
     test_v002_autoedit_parity();
+    test_v002_popup_keys_and_double_click_regressions();
     return 0;
 }

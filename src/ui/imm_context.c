@@ -536,6 +536,7 @@ wui_tk_status wui_tk_imm_begin_frame(
     im->had_popup_at_frame_start = im->popup_count > 0u ? 1u : 0u;
     for (uint32_t p = 0u; p < im->popup_count; p++) {
         im->popups[p].drawn_this_frame = false;
+        im->popups[p].opened_this_frame = 0u;
     }
     im->in_frame = 1u;
 
@@ -876,7 +877,7 @@ wui_tk_status wui_tk_imm_end_frame(wui_tk_imm_ctx *ctx) {
         imm_ctx_append_prev_hit(im, &im->hits[h], NULL);
     }
 
-    /* Close popups on outside left click or Escape key. */
+    /* Close popups on outside left click or Escape key, keeping any popup opened during this frame. */
     if (im->popup_count > 0u) {
         bool esc_pressed = false;
         for (size_t i = 0u; i < im->input.keys_pressed_count; i++) {
@@ -887,19 +888,29 @@ wui_tk_status wui_tk_imm_end_frame(wui_tk_imm_ctx *ctx) {
         }
         if (esc_pressed) {
             im->popup_count--;
-        } else if (im->input.mouse_clicked[WUI_TK_MOUSE_LEFT] != 0u) {
+        } else if (im->had_popup_at_frame_start != 0u &&
+                   im->input.mouse_clicked[WUI_TK_MOUSE_LEFT] != 0u) {
             uint32_t deepest = im->popup_count;
             for (uint32_t p = 0u; p < im->popup_count; p++) {
                 if (wui_tk_rect2f_contains(im->popups[p].last_bounds, im->input.mouse_pos)) {
                     deepest = p;
                 }
             }
-            if (deepest == im->popup_count) {
-                im->popup_count = 0u;
-            } else if (deepest + 1u < im->popup_count) {
-                im->popup_count = deepest + 1u;
+            uint32_t next_count = (deepest == im->popup_count) ? 0u : (deepest + 1u);
+            uint32_t min_keep = 0u;
+            for (uint32_t p = 0u; p < im->popup_count; p++) {
+                if (im->popups[p].opened_this_frame != 0u) {
+                    min_keep = p + 1u;
+                }
             }
+            if (next_count < min_keep) {
+                next_count = min_keep;
+            }
+            im->popup_count = next_count;
         }
+    }
+    for (uint32_t p = 0u; p < im->popup_count; p++) {
+        im->popups[p].opened_this_frame = 0u;
     }
 
     if (im->open_combo_id != 0u && !im->combo_opened_this_frame &&
@@ -1249,6 +1260,7 @@ void wui_tk_imm_open_popup(
     pe->name[clen] = '\0';
     pe->anchor = pa;
     pe->drawn_this_frame = true;
+    pe->opened_this_frame = 1u;
 }
 
 bool wui_tk_imm_begin_popup(wui_tk_imm_ctx *ctx, wui_tk_str id, wui_tk_vec2f min_size) {
