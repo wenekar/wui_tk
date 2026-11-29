@@ -10,6 +10,13 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+# This project's sources are not unity-safe: sibling files define file-local
+# helpers that share a name (wui_tk_ui), and sources such as
+# src/base/platform/linux/platform.c set feature macros that land after a
+# sibling in the same batch has included a libc header already. Build one file
+# per translation unit, even when the host sets CMAKE_UNITY_BUILD.
+set(CMAKE_UNITY_BUILD OFF)
+
 include(CheckCCompilerFlag)
 include(CMakeDependentOption)
 include(CMakePackageConfigHelpers)
