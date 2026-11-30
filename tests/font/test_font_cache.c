@@ -1,0 +1,100 @@
+/* Regression test: glyph-cache rebuilds skipped inside a parallel window are
+ * drained by glyph_cache_set_parallel(false), so a font-family change can never
+ * leave an instance serving stale cached glyphs (or rendering with the previous
+ * face on backends that bind faces to instances) across frames. */
+
+#include "wui_tk/font.h"
+
+#include <assert.h>
+#include <math.h>
+#include <stdio.h>
+
+/* Renders cp with fi's current face and sums alpha coverage (0..255 per pixel,
+ * normalized to ink units where a fully covered pixel is 1.0). */
+static double render_ink(wui_tk_font_instance *fi, uint32_t cp) {
+    wui_tk_glyph g = {0};
+    assert(wui_tk_font_instance_render_glyph(fi, cp, WUI_TK_FONT_STYLE_NONE, &g));
+    double ink = 0.0;
+    for (int y = 0; y < wui_tk_glyph_rows(&g); y++) {
+        for (int x = 0; x < g.width; x++) {
+            ink += (double)g.alpha[y][x] / 255.0;
+        }
+    }
+    wui_tk_glyph_release(&g);
+    return ink;
+}
+
+/* Same measurement taken from the instance's glyph cache (borrowed glyph). */
+static double cache_ink(wui_tk_font_instance *fi, uint32_t cp) {
+    const wui_tk_glyph *g = wui_tk_glyph_cache_fetch(fi, cp, WUI_TK_FONT_STYLE_NONE);
+    assert(g != NULL);
+    double ink = 0.0;
+    for (int y = 0; y < wui_tk_glyph_rows(g); y++) {
+        for (int x = 0; x < g->width; x++) {
+            ink += (double)g->alpha[y][x] / 255.0;
+        }
+    }
+    return ink;
+}
+
+static void test_parallel_window_drain(void) {
+    assert(wui_tk_cell_font_init());
+
+    wui_tk_font_instance_desc desc = { .size = { .pt = 20, .scale_120 = 120u } };
+    wui_tk_font_instance *fi = wui_tk_font_instance_acquire(&desc);
+    assert(fi != NULL);
+    assert(wui_tk_font_instance_size_pt(fi) == 20);
+
+    const double ink_before = render_ink(fi, 'H');
+    assert(ink_before > 0.0);
+
+    /* Open a parallel window and populate the instance's glyph slots with the
+     * current (regular) face. */
+    wui_tk_glyph_cache_set_parallel(true);
+    const double ink_cached_before = cache_ink(fi, 'H');
+    assert(ink_cached_before == ink_before);
+
+    /* Family change while the window is active: serial rebuild entry points
+     * skip the instance mid-window, so subsequent fetches may return the
+     * previous face. The contract does not pin this step; do not assert. */
+    wui_tk_font_set_family("JetBrains Mono Thin");
+    (void)cache_ink(fi, 'H');
+
+    /* Ending the parallel window must drain: every instance whose built_gen
+     * lags the current generation is rebuilt on the main thread with workers
+     * idle, which clears the stale slots. */
+    wui_tk_glyph_cache_set_parallel(false);
+    wui_tk_glyph_cache_flush_deferred();
+
+    const double ink_thin = render_ink(fi, 'H');
+    assert(ink_thin != ink_before);
+    /* Thin is much lighter than regular. */
+    assert(ink_thin < ink_before);
+    assert(render_ink(fi, 'H') == ink_thin);
+
+    /* The drained cache must serve the new face: a fetch after the drain
+     * re-renders into a cleared slot, so it matches the fresh raster. Without
+     * the drain the slot still holds the regular-face glyph from above. */
+    assert(cache_ink(fi, 'H') == ink_thin);
+    assert(cache_ink(fi, 'H') == ink_thin);
+
+    /* Control: a family change in serial mode is covered by the documented
+     * serial refresh entry point and returns the instance to the regular face
+     * it was acquired with. */
+    wui_tk_font_set_family("JetBrains Mono");
+    wui_tk_glyph_cache_refresh(fi);
+    const double ink_control = render_ink(fi, 'H');
+    assert(fabs(ink_control - ink_before) <= 0.10 * ink_before);
+    assert(render_ink(fi, 'H') == ink_control);
+    assert(cache_ink(fi, 'H') == ink_control);
+
+    wui_tk_glyph_cache_flush_frame();
+    wui_tk_cell_font_shutdown();
+    wui_tk_font_set_family(WUI_TK_FONT_DEFAULT_FAMILY);
+}
+
+int main(void) {
+    test_parallel_window_drain();
+    printf("test_font_cache: all assertions passed\n");
+    return 0;
+}

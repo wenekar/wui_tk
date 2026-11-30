@@ -103,7 +103,7 @@ A font configuration change increments `font_generation()`. Rebuild operations o
 
 A fetch operation after a generation increment and before the next frame-start rebuild returns a glyph from the previous face. Memory remains allocated and valid. The subsequent frame displays the new face.
 
-In parallel mode, `glyph_cache_refresh()`, `glyph_cache_begin_frame()`, `font_instance_acquire()` on a hit, and `font_instance_default()` do not rebuild. `glyph_cache_rebuild()` requires serial execution because active paint workers read cache memory. The renderer invokes `glyph_cache_refresh()` before enabling parallel mode.
+In parallel mode, `glyph_cache_refresh()`, `glyph_cache_begin_frame()`, `font_instance_acquire()` on a hit, and `font_instance_default()` do not rebuild. `glyph_cache_rebuild()` requires serial execution because active paint workers read cache memory. The renderer invokes `glyph_cache_refresh()` before enabling parallel mode. Rebuilds skipped during a parallel window are drained when parallel mode ends: `glyph_cache_set_parallel(false)` sweeps the instance list and rebuilds every instance whose `built_gen` lags the current font generation (a no-op before init). A family or configuration change can therefore never leave an instance stale across frames.
 
 Tile colors are process-global. Each frame defines one color pair. Only `glyph_cache_begin_frame()` updates tiles to match current colors. A `glyph_span.tiles` pointer performs no color check.
 

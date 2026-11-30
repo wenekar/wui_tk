@@ -33,8 +33,13 @@ static inline void inst_free64(void *p) { free(p); }
 
 _Atomic bool wui_tk_cache_parallel;
 
+static void glyph_cache_drain_stale(void);
+
 void wui_tk_glyph_cache_set_parallel(bool on) {
     atomic_store_explicit(&wui_tk_cache_parallel, on, memory_order_release);
+    if (!on) {
+        glyph_cache_drain_stale();
+    }
 }
 
 static _Thread_local wui_tk_bufhead *tls_pool;
@@ -372,6 +377,20 @@ void wui_tk_glyph_cache_rebuild(wui_tk_font_instance *fi) {
     atomic_store_explicit(&fi->built_fg, wui_tk_glyph_tile_fg(), memory_order_relaxed);
     atomic_store_explicit(&fi->built_bg, wui_tk_glyph_tile_bg(), memory_order_relaxed);
     drop_all(fi);
+}
+
+/* Rebuilds every registered instance whose built_gen lags the current font
+ * generation. Called when parallel mode ends: the flag is already cleared and
+ * workers are idle, so this is a serial context where rebuild() is safe per the
+ * documented contract. The sweep is cheap when nothing is stale (one atomic
+ * load per instance) and no-ops before init while the instance list is empty. */
+static void glyph_cache_drain_stale(void) {
+    for (wui_tk_font_instance *fi = instances; fi; fi = fi->next) {
+        if (atomic_load_explicit(&fi->built_gen, memory_order_acquire) !=
+            wui_tk_font_generation()) {
+            wui_tk_glyph_cache_rebuild(fi);
+        }
+    }
 }
 
 static void instance_refresh(wui_tk_font_instance *fi) {
