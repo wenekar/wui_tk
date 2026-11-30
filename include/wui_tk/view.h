@@ -464,36 +464,70 @@ static inline bool wui_tk_mime_part_eq(const char *a, size_t alen, const char *b
     return true;
 }
 
+/* True when c ends a MIME type: NUL, a parameter separator, or a space. */
+static inline bool wui_tk_mime_type_end(char c) {
+    return c == '\0' || c == ';' || c == ' ';
+}
+
+/* Returns c folded to ASCII lowercase. */
+static inline char wui_tk_mime_fold(char c) {
+    return (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : c;
+}
+
 /* RFC 6838 MIME offer matching with wildcard support ('*' or 'type/...'). */
 static inline bool wui_tk_mime_offer_matches(const char *offer, const char *mime) {
-    size_t on = wui_tk_mime_type_length(offer);
-    size_t mn = wui_tk_mime_type_length(mime);
-    if (!on || !mn) {
+    /* Each read follows a check that the previous character was not a
+     * terminator. Indexing by precomputed lengths instead trips GCC's
+     * -Warray-bounds at -O3 when callers pass short literals. */
+    if (!offer || !mime || wui_tk_mime_type_end(offer[0]) || wui_tk_mime_type_end(mime[0])) {
         return false;
     }
-    if (on == 1u && offer[0] == '*') {
+    if (offer[0] == '*' && wui_tk_mime_type_end(offer[1])) {
         return true;
     }
-    size_t om = wui_tk_mime_major_length(offer, on);
-    size_t mm = wui_tk_mime_major_length(mime, mn);
-    bool major_star = (om == 1u && offer[0] == '*');
-    if (!major_star && !wui_tk_mime_part_eq(offer, om, mime, mm)) {
+    const char *o = offer;
+    const char *m = mime;
+    bool major_star = (o[0] == '*' && o[1] == '/');
+    if (major_star) {
+        o++;
+        while (!wui_tk_mime_type_end(*m) && *m != '/') {
+            m++;
+        }
+    } else {
+        while (!wui_tk_mime_type_end(*o) && *o != '/' &&
+               !wui_tk_mime_type_end(*m) && *m != '/' &&
+               wui_tk_mime_fold(*o) == wui_tk_mime_fold(*m)) {
+            o++;
+            m++;
+        }
+        bool o_stop = wui_tk_mime_type_end(*o) || *o == '/';
+        bool m_stop = wui_tk_mime_type_end(*m) || *m == '/';
+        if (!o_stop || !m_stop) {
+            return false;
+        }
+    }
+    /* o and m now point at '/' or at the end of their major types. */
+    if (*o != '/') {
+        return *m != '/';
+    }
+    o++;
+    bool sub_star = (o[0] == '*' && wui_tk_mime_type_end(o[1]));
+    if (major_star && sub_star) {
+        return true;
+    }
+    if (*m != '/') {
         return false;
     }
-    if (major_star && on == om + 2u && offer[om + 1u] == '*') {
-        return true;
+    m++;
+    if (sub_star) {
+        return !wui_tk_mime_type_end(*m);
     }
-    if (om == on || mm == mn) {
-        return om == on && mm == mn;
+    while (!wui_tk_mime_type_end(*o) && !wui_tk_mime_type_end(*m) &&
+           wui_tk_mime_fold(*o) == wui_tk_mime_fold(*m)) {
+        o++;
+        m++;
     }
-    const char *osub = offer + om + 1u;
-    const char *msub = mime + mm + 1u;
-    size_t osn = on - om - 1u;
-    size_t msn = mn - mm - 1u;
-    if (osn == 1u && osub[0] == '*') {
-        return msn > 0u;
-    }
-    return wui_tk_mime_part_eq(osub, osn, msub, msn);
+    return wui_tk_mime_type_end(*o) && wui_tk_mime_type_end(*m);
 }
 
 /* Returns true when drag offers a MIME type matching mime. */
