@@ -4,6 +4,7 @@
 
 #include "wui_tk/accessibility.h"
 #include "wui_tk/audit.h"
+#include "wui_tk/css.h"
 #include "wui_tk/ui.h"
 #include "wui_tk/view.h"
 #include "wui_tk/widgets.h"
@@ -169,12 +170,58 @@ static void switch_test(void) {
     teardown(&f);
 }
 
+/* Returns true when a scene rect op paints with the given 0xAARRGGBB color. */
+static bool scene_has_rect_color(const wui_tk_scene *scene, uint32_t argb) {
+    for (uint32_t i = 0; i < scene->op_count; i++) {
+        if (scene->ops[i].kind != WUI_TK_OP_RECT) {
+            continue;
+        }
+        if (wui_tk_color_to_argb32(scene->ops[i].color0) == argb) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* A stylesheet colors the box background and border distinctly from the text
+ * color; the checked mark (or radio dot) must paint in the text color, never
+ * in the background color, so it stays visible. */
+static void checked_mark_color_test(wui_tk_toggle_kind kind) {
+    struct fixture f;
+    show(&f, kind);
+    wui_tk_css_sheet sheet = {0};
+    assert(wui_tk_css_parse(&sheet, WUI_TK_LIT(
+        ".checkbox { background: #101010; border-color: #808080; color: #00ccff; }"
+        ".radio { background: #101010; border-color: #808080; color: #00ccff; }")) ==
+        WUI_TK_OK);
+    wui_tk_surface_set_sheet(&f.surface, &sheet);
+    wui_tk_toggle_set_checked(&f.toggle, true);
+    wui_tk_scene scene = {0};
+    assert(wui_tk_surface_build_scene(&f.surface, &scene) == WUI_TK_OK);
+    assert(scene_has_rect_color(&scene, 0xFF101010u)); /* box fill */
+    assert(scene_has_rect_color(&scene, 0xFF808080u)); /* box border */
+    assert(scene_has_rect_color(&scene, 0xFF00CCFFu)); /* mark = text color */
+    wui_tk_scene_destroy(&scene);
+    teardown(&f);
+    wui_tk_css_sheet_clear(&sheet);
+}
+
+static void checkbox_mark_color_test(void) {
+    checked_mark_color_test(WUI_TK_TOGGLE_CHECKBOX);
+}
+
+static void radio_mark_color_test(void) {
+    checked_mark_color_test(WUI_TK_TOGGLE_RADIO);
+}
+
 int main(void) {
     checkbox_state_test();
     checkbox_keyboard_test();
     disabled_test();
     radio_range_test();
     switch_test();
+    checkbox_mark_color_test();
+    radio_mark_color_test();
     wui_tk_ui_shutdown();
     printf("toggle tests passed\n");
     return 0;

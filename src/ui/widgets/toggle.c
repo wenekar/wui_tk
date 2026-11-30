@@ -69,13 +69,6 @@ static wui_tk_vec2i toggle_measure(
     return wui_tk_constraints_clamp(constraints, natural);
 }
 
-static wui_tk_color toggle_accent(const wui_tk_widget *widget, wui_tk_color fallback) {
-    if ((widget->style.has_flags & WUI_TK_CSS_HAS_BG_COLOR) != 0u) {
-        return widget->style.bg_color;
-    }
-    return fallback;
-}
-
 static void toggle_paint_checkbox(
     const wui_tk_toggle *toggle,
     wui_tk_paint_context *paint,
@@ -103,8 +96,7 @@ static void toggle_paint_checkbox(
     }
     wui_tk_rect2i mark = wui_tk_rect2i_inset(box, inset);
     wui_tk_paint_rounded_rect(
-        paint, mark, radius > inset ? radius - inset : 0,
-        toggle_accent(widget, wui_tk_rgba(76u, 141u, 255u, 255u)));
+        paint, mark, radius > inset ? radius - inset : 0, fg);
 }
 
 static void toggle_paint_radio(
@@ -130,8 +122,7 @@ static void toggle_paint_radio(
     }
     wui_tk_rect2i dot = wui_tk_rect2i_inset(box, inset);
     wui_tk_paint_rounded_rect(
-        paint, dot, dot.height / 2,
-        toggle_accent(widget, wui_tk_rgba(76u, 141u, 255u, 255u)));
+        paint, dot, dot.height / 2, fg);
 }
 
 static void toggle_paint_switch(
