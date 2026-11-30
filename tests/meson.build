@@ -136,6 +136,14 @@ test_font = executable(
 )
 test('wui_tk_font', test_font)
 
+test_font_variant = executable(
+    'wui_tk_test_font_variant',
+    files('font/test_font_variant.c'),
+    include_directories: src_inc,
+    dependencies: [wui_tk_font_dep],
+)
+test('wui_tk_font_variant', test_font_variant)
+
 render_test_env = environment()
 if get_option('b_sanitize').contains('address')
     render_test_env.set('LSAN_OPTIONS', 'suppressions=' + (meson.project_source_root() / 'tests' / 'sanitizers' / 'lsan.supp'))

@@ -15,6 +15,7 @@
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -385,6 +386,42 @@ FcPattern *wui_tk_ft_fc_font_match(FcPattern *pat) {
     FcResult result = WUI_TK_FC_RESULT_NO_MATCH;
     return fc->FcFontMatch(NULL, pat, &result);
 }
+
+/* Tolerance for style-probe weight matching: accept a file whose registered
+ * fontconfig weight is close to the requested one, but a bold-or-heavier
+ * request must never resolve to a regular-weight file. */
+#define WUI_TK_FC_WEIGHT_PROBE_TOLERANCE 35
+
+static bool fc_weight_matches(int file_weight, int wanted) {
+    if (wanted >= WUI_TK_FC_WEIGHT_DEMIBOLD) {
+        return file_weight >= WUI_TK_FC_WEIGHT_DEMIBOLD;
+    }
+    int delta = file_weight > wanted ? file_weight - wanted : wanted - file_weight;
+    return delta <= WUI_TK_FC_WEIGHT_PROBE_TOLERANCE;
+}
+
+/* Checks the weight a font file registers against the requested probe weight.
+ * Returns true when no weight info is available (no fontconfig, query failure). */
+static bool fc_file_weight_matches(const char *path, int index, int wanted) {
+    const wui_tk_fc_api *fc = wui_tk_fc_get();
+    if (!fc || !fc->FcFreeTypeQuery || !path || !wui_tk_ft_fc_pin()) {
+        return true;
+    }
+    bool ok = true;
+    wui_tk_ft_fc_query_lock();
+    int count = 0;
+    FcPattern *query = fc->FcFreeTypeQuery((const FcChar8 *)path, (unsigned)index, NULL, &count);
+    if (query) {
+        int file_weight = 0;
+        if (fc->FcPatternGetInteger(query, "weight", 0, &file_weight) == WUI_TK_FC_RESULT_MATCH) {
+            ok = fc_weight_matches(file_weight, wanted);
+        }
+        fc->FcPatternDestroy(query);
+    }
+    wui_tk_ft_fc_query_unlock();
+    wui_tk_ft_fc_unpin();
+    return ok;
+}
 #endif
 
 static FT_Face load_verified_style_face(const char *path, int index, int slant,
@@ -396,7 +433,7 @@ static FT_Face load_verified_style_face(const char *path, int index, int slant,
     }
 #ifdef WUI_TK_HAVE_FC_DLOPEN
     if ((slant != WUI_TK_FC_SLANT_ROMAN && !(styled->style_flags & FT_STYLE_FLAG_ITALIC)) ||
-        (weight != WUI_TK_FC_WEIGHT_REGULAR && !(styled->style_flags & FT_STYLE_FLAG_BOLD))) {
+        !fc_file_weight_matches(path, index, weight)) {
         FT_Done_Face(styled);
         ft_blob_release(blob);
         return NULL;
@@ -409,7 +446,83 @@ static FT_Face load_verified_style_face(const char *path, int index, int slant,
     return styled;
 }
 
-static FT_Face probe_style_face(const char *family_name, int slant, int weight,
+/* Identity a styled-face probe is issued for: the family value list of the
+ * slot's regular FILE plus its real fontconfig weight. The FT face's
+ * family_name string only carries the base family, so weight-named legacy
+ * aliases ("JetBrains Mono Thin") must come from the file's registered
+ * families; otherwise the italic probe would resolve to the base family's
+ * italic file for every weight. */
+#define WUI_TK_STYLE_PROBE_FAMILY_MAX 8
+
+struct style_probe_id {
+    char *family[WUI_TK_STYLE_PROBE_FAMILY_MAX];
+    int n_family;
+    int weight;
+};
+
+static void style_probe_id_init(struct style_probe_id *id, int weight) {
+    memset(id, 0, sizeof(*id));
+    id->weight = weight;
+}
+
+static void style_probe_id_add_family(struct style_probe_id *id, const char *family) {
+    if (!family || id->n_family >= WUI_TK_STYLE_PROBE_FAMILY_MAX) {
+        return;
+    }
+    for (int i = 0; i < id->n_family; i++) {
+        if (strcasecmp(id->family[i], family) == 0) {
+            return;
+        }
+    }
+    char *copy = strdup(family);
+    if (copy) {
+        id->family[id->n_family++] = copy;
+    }
+}
+
+static void style_probe_id_clear(struct style_probe_id *id) {
+    for (int i = 0; i < id->n_family; i++) {
+        free(id->family[i]);
+    }
+    memset(id, 0, sizeof(*id));
+}
+
+#ifdef WUI_TK_HAVE_FC_DLOPEN
+/* Adds every FC_FAMILY value the regular file registers, and (when allowed)
+ * adopts the file's real FC_WEIGHT as the probe weight for non-bold variants. */
+static void style_probe_id_add_file(struct style_probe_id *id, const char *path, int index,
+                                    bool take_weight) {
+    const wui_tk_fc_api *fc = wui_tk_fc_get();
+    if (!fc || !fc->FcFreeTypeQuery || !path || !wui_tk_ft_fc_pin()) {
+        return;
+    }
+    wui_tk_ft_fc_query_lock();
+    int count = 0;
+    FcPattern *query = fc->FcFreeTypeQuery((const FcChar8 *)path, (unsigned)index, NULL, &count);
+    if (query) {
+        for (int i = 0; i < WUI_TK_STYLE_PROBE_FAMILY_MAX * 2; i++) {
+            FcChar8 *family = NULL;
+            if (fc->FcPatternGetString(query, "family", i, &family) != WUI_TK_FC_RESULT_MATCH ||
+                !family) {
+                break;
+            }
+            style_probe_id_add_family(id, (const char *)family);
+        }
+        if (take_weight) {
+            int file_weight = 0;
+            if (fc->FcPatternGetInteger(query, "weight", 0, &file_weight) ==
+                WUI_TK_FC_RESULT_MATCH) {
+                id->weight = file_weight;
+            }
+        }
+        fc->FcPatternDestroy(query);
+    }
+    wui_tk_ft_fc_query_unlock();
+    wui_tk_ft_fc_unpin();
+}
+#endif
+
+static FT_Face probe_style_face(const struct style_probe_id *id, int slant,
                                 struct wui_tk_ft_font_blob **out_blob,
                                 char **out_path, int *out_index) {
     *out_blob = NULL;
@@ -417,16 +530,18 @@ static FT_Face probe_style_face(const char *family_name, int slant, int weight,
     *out_index = 0;
 #ifdef WUI_TK_HAVE_FC_DLOPEN
     const wui_tk_fc_api *fc = wui_tk_fc_get();
-    if (!fc || !wui_tk_ft_fc_pin()) {
+    if (!fc || !wui_tk_ft_fc_pin() || !id || id->n_family == 0) {
         return NULL;
     }
     wui_tk_ft_fc_query_lock();
     FcPattern *pat = fc->FcPatternCreate();
     FcPattern *match = NULL;
     if (pat) {
-        fc->FcPatternAddString(pat, "family", (const FcChar8 *)family_name);
+        for (int i = 0; i < id->n_family; i++) {
+            fc->FcPatternAddString(pat, "family", (const FcChar8 *)id->family[i]);
+        }
         fc->FcPatternAddInteger(pat, "slant", slant);
-        fc->FcPatternAddInteger(pat, "weight", weight);
+        fc->FcPatternAddInteger(pat, "weight", id->weight);
         match = wui_tk_ft_fc_font_match(pat);
         fc->FcPatternDestroy(pat);
     }
@@ -436,12 +551,12 @@ static FT_Face probe_style_face(const char *family_name, int slant, int weight,
         FcChar8 *file = NULL;
         int mslant = 0, mweight = 0;
         fc->FcPatternGetInteger(match, "slant", 0, &mslant);
-        fc->FcPatternGetInteger(match, "weight", 0, &mweight);
+        bool have_mweight =
+            fc->FcPatternGetInteger(match, "weight", 0, &mweight) == WUI_TK_FC_RESULT_MATCH;
         bool slant_ok = (slant == WUI_TK_FC_SLANT_ROMAN)
             ? (mslant == WUI_TK_FC_SLANT_ROMAN)
             : (mslant == WUI_TK_FC_SLANT_ITALIC || mslant == WUI_TK_FC_SLANT_OBLIQUE);
-        bool weight_ok = (weight == WUI_TK_FC_WEIGHT_REGULAR) ||
-                         (mweight >= WUI_TK_FC_WEIGHT_DEMIBOLD);
+        bool weight_ok = !have_mweight || fc_weight_matches(mweight, id->weight);
         if (slant_ok && weight_ok &&
             fc->FcPatternGetString(match, "file", 0, &file) == WUI_TK_FC_RESULT_MATCH && file) {
             fc->FcPatternGetInteger(match, "index", 0, &index);
@@ -454,7 +569,7 @@ static FT_Face probe_style_face(const char *family_name, int slant, int weight,
     if (!matched_path) {
         return NULL;
     }
-    FT_Face styled = load_verified_style_face(matched_path, index, slant, weight, out_blob);
+    FT_Face styled = load_verified_style_face(matched_path, index, slant, id->weight, out_blob);
     if (styled) {
         *out_path = matched_path;
         *out_index = index;
@@ -463,11 +578,29 @@ static FT_Face probe_style_face(const char *family_name, int slant, int weight,
     }
     return styled;
 #else
-    (void)family_name;
+    (void)id;
     (void)slant;
-    (void)weight;
     return NULL;
 #endif
+}
+
+/* Builds the probe identity from the slot's regular file (registered families
+ * and real weight for non-bold variants) with the FT face's family_name and
+ * the requested weight as fallbacks, then runs the fontconfig probe. */
+static FT_Face probe_slot_style_face(const wui_tk_ft_face_slot *f, FT_Face regular,
+                                     wui_tk_font_variant variant, int slant, int weight,
+                                     struct wui_tk_ft_font_blob **out_blob,
+                                     char **out_path, int *out_index) {
+    struct style_probe_id id;
+    style_probe_id_init(&id, weight);
+#ifdef WUI_TK_HAVE_FC_DLOPEN
+    style_probe_id_add_file(&id, f->path, f->index,
+                            (variant & WUI_TK_FONT_VARIANT_BOLD) == 0);
+#endif
+    style_probe_id_add_family(&id, regular->family_name);
+    FT_Face styled = probe_style_face(&id, slant, out_blob, out_path, out_index);
+    style_probe_id_clear(&id);
+    return styled;
 }
 
 static bool slot_matches_cfg_locked(int slot_idx, const wui_tk_ft_face_slot *f) {
@@ -507,8 +640,8 @@ static FT_Face load_style_face(int slot_idx, const wui_tk_ft_face_slot *f,
     if (!is_cfg) {
         char *unused_path = NULL;
         int unused_index = 0;
-        FT_Face styled = probe_style_face(regular->family_name, slant, weight,
-                                          out_blob, &unused_path, &unused_index);
+        FT_Face styled = probe_slot_style_face(f, regular, variant, slant, weight,
+                                               out_blob, &unused_path, &unused_index);
         free(unused_path);
         return styled;
     }
@@ -536,8 +669,8 @@ static FT_Face load_style_face(int slot_idx, const wui_tk_ft_face_slot *f,
 
     char *found_path = NULL;
     int found_index = 0;
-    styled = probe_style_face(regular->family_name, slant, weight,
-                              out_blob, &found_path, &found_index);
+    styled = probe_slot_style_face(f, regular, variant, slant, weight,
+                                   out_blob, &found_path, &found_index);
     pthread_mutex_lock(&cfg_style_mu);
     if (slot_matches_cfg_locked(slot_idx, f) &&
         cfg_specs[slot_idx].styles[variant].state == CFG_STYLE_UNPROBED) {
