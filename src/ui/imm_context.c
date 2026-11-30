@@ -137,7 +137,7 @@ static imm_slice_cache_entry *imm_ctx_get_or_add_slice_cache(
     struct wui_tk_imm_impl *im,
     wui_tk_str name) {
     for (uint32_t i = 0u; i < im->slice_cache_count; i++) {
-        imm_slice_cache_entry *ce = &im->slice_cache[i];
+        imm_slice_cache_entry *ce = im->slice_cache[i];
         if (ce->name_len == name.len &&
             (name.len == 0u || memcmp(ce->name, name.data, name.len) == 0)) {
             return ce;
@@ -150,12 +150,18 @@ static imm_slice_cache_entry *imm_ctx_get_or_add_slice_cache(
     if (!copy) {
         return NULL;
     }
+    /* Each entry has its own allocation so that growing the table leaves the
+     * slice and entry pointers that open builder frames hold valid. */
+    imm_slice_cache_entry *ce = (imm_slice_cache_entry *)calloc(1u, sizeof(*ce));
+    if (!ce) {
+        free(copy);
+        return NULL;
+    }
     if (name.len > 0u && name.data) {
         memcpy(copy, name.data, name.len);
     }
     copy[name.len] = '\0';
-    imm_slice_cache_entry *ce = &im->slice_cache[im->slice_cache_count++];
-    memset(ce, 0, sizeof(*ce));
+    im->slice_cache[im->slice_cache_count++] = ce;
     ce->name = copy;
     ce->name_len = name.len;
     ce->slice.id = imm_i_hash_str(WUI_TK_FNV1A64_BASIS, name);
@@ -309,10 +315,11 @@ void wui_tk_imm_destroy(wui_tk_imm_ctx *ctx) {
         g_imm_current_ctx = NULL;
     }
     for (uint32_t i = 0u; i < im->slice_cache_count; i++) {
-        free(im->slice_cache[i].name);
-        wui_tk_slice_destroy(&im->slice_cache[i].slice);
-        free(im->slice_cache[i].hits);
-        free(im->slice_cache[i].audits);
+        free(im->slice_cache[i]->name);
+        wui_tk_slice_destroy(&im->slice_cache[i]->slice);
+        free(im->slice_cache[i]->hits);
+        free(im->slice_cache[i]->audits);
+        free(im->slice_cache[i]);
     }
     free(im->slice_cache);
     free(im->ordered_slices);
@@ -356,7 +363,7 @@ void wui_tk_imm_set_palette(wui_tk_imm_ctx *ctx, const wui_tk_palette *palette) 
     }
     ctx->impl->palette = palette ? *palette : wui_tk_palette_preset(WUI_TK_THEME_DARK);
     for (uint32_t i = 0u; i < ctx->impl->slice_cache_count; i++) {
-        ctx->impl->slice_cache[i].slice.dirty = 1u;
+        ctx->impl->slice_cache[i]->slice.dirty = 1u;
     }
 }
 
@@ -375,7 +382,7 @@ void wui_tk_imm_set_metrics(wui_tk_imm_ctx *ctx, const wui_tk_metrics *metrics) 
         ? *metrics
         : wui_tk_metrics_default(metrics ? metrics->scale : 1.0f);
     for (uint32_t i = 0u; i < ctx->impl->slice_cache_count; i++) {
-        ctx->impl->slice_cache[i].slice.dirty = 1u;
+        ctx->impl->slice_cache[i]->slice.dirty = 1u;
     }
 }
 
@@ -728,7 +735,7 @@ const wui_tk_slice *wui_tk_imm_find_slice(const wui_tk_imm_ctx *ctx, wui_tk_str 
     }
     const struct wui_tk_imm_impl *im = ctx->impl;
     for (uint32_t i = 0u; i < im->slice_cache_count; i++) {
-        const imm_slice_cache_entry *ce = &im->slice_cache[i];
+        const imm_slice_cache_entry *ce = im->slice_cache[i];
         if (ce->name_len == name.len &&
             (name.len == 0u || memcmp(ce->name, name.data, name.len) == 0)) {
             return &ce->slice;
@@ -769,7 +776,7 @@ bool wui_tk_imm_slice_info(
         }
     }
     for (uint32_t i = 0u; i < im->slice_cache_count; i++) {
-        const imm_slice_cache_entry *ce = &im->slice_cache[i];
+        const imm_slice_cache_entry *ce = im->slice_cache[i];
         if (&ce->slice == slice) {
             out_meta->name = wui_tk_str_from(ce->name, ce->name_len);
             out_meta->global_clip_base = ce->global_clip_base;
@@ -864,7 +871,7 @@ wui_tk_status wui_tk_imm_end_frame(wui_tk_imm_ctx *ctx) {
     /* Rebuild prev_hits snapshot from cached slices (preserving layer order) and anonymous hits. */
     im->prev_hit_count = 0u;
     for (uint32_t s = 0u; s < im->slice_cache_count; s++) {
-        imm_slice_cache_entry *ce = &im->slice_cache[s];
+        imm_slice_cache_entry *ce = im->slice_cache[s];
         if (ce->last_used_frame != im->frame_index) continue;
         for (uint32_t h = 0u; h < ce->hit_count; h++) {
             imm_ctx_append_prev_hit(im, &ce->hits[h], &ce->slice);
@@ -1110,7 +1117,7 @@ uint32_t wui_tk_imm_upload_waveform_peaks(
         im->waveform_peak_count = 0u;
         im->waveform_cache_count = 0u;
         for (uint32_t i = 0u; i < im->slice_cache_count; i++) {
-            im->slice_cache[i].slice.dirty = 1u;
+            im->slice_cache[i]->slice.dirty = 1u;
         }
     }
 

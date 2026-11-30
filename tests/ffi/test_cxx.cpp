@@ -757,6 +757,40 @@ static void test_v002_popup_keys_and_double_click_regressions(void) {
     SetCurrentUiContext(prev_ctx);
 }
 
+/* Named slices that begin while another slice is open grow the slice cache.
+ * The open slice's builder must keep writing to its own slice afterward, and the
+ * slice must still reach the frame scene. ASan reports a use-after-free here
+ * when cache growth moves the open slice. */
+static void test_open_slice_survives_slice_cache_growth(void) {
+    using namespace wui_tk;
+    UiContext *prev_ctx = GetCurrentUiContext();
+    UiContext ui;
+    ui.SetDisplaySize({400.0f, 300.0f}, 1.0f);
+    SetCurrentUiContext(&ui);
+
+    const RectF bounds{0.0f, 0.0f, 400.0f, 300.0f};
+    const ColorRgba8 outer_color = PackRgba(30, 140, 200);
+    ui.BeginFrame(1.0f / 60.0f, 100u);
+    ui.BeginSlice("outer", bounds);
+    for (int i = 0; i < 32; i++) {
+        ui.BeginSlice("inner-" + std::to_string(i), bounds);
+        ui.EndSlice();
+    }
+    RequireActiveBuilder().AddSolidRect(RectF{10.0f, 10.0f, 50.0f, 50.0f}, outer_color);
+    ui.EndSlice();
+    ui.EndFrame();
+
+    const UiWindowSceneView scene = ui.BuildWindowSceneView(Theme::Background());
+    size_t outer_rects = 0u;
+    for (const UiInstance &instance : scene.Instances) {
+        if (instance.FillTo == outer_color) {
+            outer_rects++;
+        }
+    }
+    assert(outer_rects == 1u);
+    SetCurrentUiContext(prev_ctx);
+}
+
 int main(void) {
     test_slice_conversions();
     test_raii_arena_and_pool();
@@ -765,6 +799,7 @@ int main(void) {
     test_imm_dsl_full_ergonomics();
     test_v002_autoedit_parity();
     test_v002_popup_keys_and_double_click_regressions();
+    test_open_slice_survives_slice_cache_growth();
     /* Immediate-mode contexts create the shared font system; the font session ends
      * here and releases it and its fontconfig reference before exit. */
     wui_tk_font_done();

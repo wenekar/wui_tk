@@ -251,7 +251,9 @@ struct wui_tk_imm_impl {
     imm_builder_frame builders[IMM_MAX_SLICE_DEPTH];
     uint32_t builder_depth;
 
-    imm_slice_cache_entry *slice_cache;
+    /* Separately allocated entries, never evicted, so entry and slice pointers
+     * stay valid until wui_tk_imm_destroy() even when the table grows. */
+    imm_slice_cache_entry **slice_cache;
     uint32_t slice_cache_count;
     uint32_t slice_cache_cap;
 
