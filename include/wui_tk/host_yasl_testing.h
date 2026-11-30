@@ -46,6 +46,11 @@ WUI_TK_EXPORT wui_tk_scene *wui_tk_yasl_ui_scene_scratch(wui_tk_yasl_window *w);
 WUI_TK_EXPORT void wui_tk_yasl_ui_test_route(
     wui_tk_yasl_window *w,
     wui_tk_input_event *ev);
+/* Routes a popup mouse event with a synthetic native origin in logical units. */
+WUI_TK_EXPORT void wui_tk_yasl_ui_test_route_popup_pointer(
+    wui_tk_yasl_window *w,
+    wui_tk_input_event *ev,
+    wui_tk_vec2i popup_offset);
 
 /* Applies titlebar to w as a WINDOW event of the platform would. */
 WUI_TK_EXPORT void wui_tk_yasl_window_test_set_titlebar(

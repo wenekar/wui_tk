@@ -5,6 +5,7 @@
  * that owns it. Step 1 is `native_input.c`. Step 2 is `ui_input.c`.
  */
 
+#include <math.h>
 #include <stdio.h>
 
 #include "host/yasl/internal.h"
@@ -360,7 +361,8 @@ void wui_tk_yasl_ui_route(wui_tk_yasl_window *w, wui_tk_input_event *ev)
 
 static void track_pointer(
     wui_tk_yasl_window *w,
-    wui_tk_input_mouse_event *m)
+    wui_tk_input_mouse_event *m,
+    const wui_tk_vec2i *popup_offset)
 {
     if (m->kind == WUI_TK_PTR_LEAVE) {
         w->pointer.inside = false;
@@ -369,8 +371,43 @@ static void track_pointer(
     if ((m->scroll_lines || m->scroll_delta != 0.0f) && m->kind != WUI_TK_PTR_SCROLL) {
         m->kind = WUI_TK_PTR_SCROLL;
     }
-    w->pointer.pos = m->pos;
-    w->pointer.inside = true;
+    wui_tk_vec2i pos = m->pos;
+    if (m->popup > 0) {
+        if (!popup_offset) {
+            w->pointer.inside = false;
+            return;
+        }
+        /* Keep the event local for popup dispatch and expose window-relative
+         * coordinates to callers such as menu dismissal handlers. */
+        double scale = wui_tk_yasl_window_scale(w);
+        pos.x += (int32_t)lround(popup_offset->x * scale);
+        pos.y += (int32_t)lround(popup_offset->y * scale);
+        wui_tk_vec2i size = wui_tk_surface_viewport(&w->ui.screen);
+        w->pointer.inside = pos.x >= 0 && pos.x < size.x && pos.y >= 0 && pos.y < size.y;
+    } else {
+        w->pointer.inside = true;
+    }
+    w->pointer.pos = pos;
+}
+
+static bool popup_offset_of(
+    const wui_tk_yasl_window *w, int popup, wui_tk_vec2i *offset)
+{
+    int x, y, popup_x, popup_y;
+    if (popup <= 0 || popup >= w->native_count || !w->surface ||
+        yasl_surface_get_position(w->surface, &x, &y) < 0 ||
+        yasl_surface_get_position(w->natives[popup].surface, &popup_x, &popup_y) < 0) {
+        return false;
+    }
+    *offset = wui_tk_vec2i_make(popup_x - x, popup_y - y);
+    return true;
+}
+
+void wui_tk_yasl_ui_test_route_popup_pointer(
+    wui_tk_yasl_window *w, wui_tk_input_event *ev, wui_tk_vec2i popup_offset)
+{
+    track_pointer(w, &ev->mouse, &popup_offset);
+    wui_tk_yasl_ui_route(w, ev);
 }
 
 /* Takes the held keys and the pointer of one input event into the window, so
@@ -378,9 +415,12 @@ static void track_pointer(
 static void track_native(wui_tk_yasl_window *w, wui_tk_input_event *ev)
 {
     switch (ev->kind) {
-    case WUI_TK_INPUT_KIND_MOUSE:
-        track_pointer(w, &ev->mouse);
+    case WUI_TK_INPUT_KIND_MOUSE: {
+        wui_tk_vec2i offset;
+        bool has_offset = popup_offset_of(w, ev->mouse.popup, &offset);
+        track_pointer(w, &ev->mouse, has_offset ? &offset : NULL);
         break;
+    }
     case WUI_TK_INPUT_KIND_KEY:
         wui_tk_input_keyboard_update(&w->keyboard, &ev->key);
         break;

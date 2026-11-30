@@ -14,6 +14,7 @@
 #include "common/timing.h"
 #include "common/loop.h"
 #include "platform/cocoa/keycodes.h"
+#include "platform/cocoa/cpu_rows.h"
 #include "common/keyboard.h"
 #include "keymap.h"
 
@@ -99,6 +100,7 @@ enum { COCOA_CPU_SLOTS = 3 };
 struct cocoa_cpu_slot {
     IOSurfaceRef surface;
     struct yasl_private_vector2i size;
+    uint32_t *packed_pixels;
     bool locked;
 };
 
@@ -454,6 +456,8 @@ static void cpu_release_slot(struct cocoa_cpu_slot *slot)
         CFRelease(slot->surface);
         slot->surface = NULL;
     }
+    free(slot->packed_pixels);
+    slot->packed_pixels = NULL;
     slot->size = (struct yasl_private_vector2i){0};
 }
 
@@ -605,7 +609,7 @@ static int cpu_acquire_slot(struct cocoa_surface *w, uint32_t **out_pixels, int 
             (id)kIOSurfaceWidth: @(w->size.x),
             (id)kIOSurfaceHeight: @(w->size.y),
             (id)kIOSurfaceBytesPerElement: @4,
-            (id)kIOSurfaceBytesPerRow: @(bpr),
+            (id)kIOSurfaceBytesPerRow: @(cocoa_cpu_row_stride(bpr)),
             (id)kIOSurfacePixelFormat: @((uint32_t)'BGRA'),
         };
         slot->surface = IOSurfaceCreate((__bridge CFDictionaryRef)props);
@@ -622,15 +626,23 @@ static int cpu_acquire_slot(struct cocoa_surface *w, uint32_t **out_pixels, int 
     }
     size_t actual_bpr = IOSurfaceGetBytesPerRow(slot->surface);
     void *addr = IOSurfaceGetBaseAddress(slot->surface);
-    if (!addr || actual_bpr != bpr) {
+    if (!addr || actual_bpr < bpr) {
         IOSurfaceUnlock(slot->surface, 0, NULL);
         cpu_release_slot(slot);
-        errno = actual_bpr != bpr ? ENOTSUP : ENOMEM;
+        errno = actual_bpr < bpr ? ENOTSUP : ENOMEM;
         return -1;
     }
     slot->locked = true;
+    if (actual_bpr != bpr && !slot->packed_pixels) {
+        slot->packed_pixels = malloc(bpr * (size_t)w->size.y);
+        if (!slot->packed_pixels) {
+            cpu_release_slot(slot);
+            errno = ENOMEM;
+            return -1;
+        }
+    }
     slot->size = w->size;
-    *out_pixels = (uint32_t *)addr;
+    *out_pixels = slot->packed_pixels ? slot->packed_pixels : addr;
     *out_stride_bytes = (int)bpr;
     return idx;
 }
@@ -638,6 +650,14 @@ static int cpu_acquire_slot(struct cocoa_surface *w, uint32_t **out_pixels, int 
 static void cpu_commit_slot(struct cocoa_surface *w, int idx)
 {
     struct cocoa_cpu_slot *slot = &w->cpu_slots[idx];
+    /* CPU clients write packed rows. The compositor imports the IOSurface as
+     * a texture, so its rows need the platform's alignment before publication. */
+    if (slot->packed_pixels) {
+        size_t packed = (size_t)slot->size.x * sizeof(uint32_t);
+        cocoa_cpu_copy_rows(IOSurfaceGetBaseAddress(slot->surface),
+                            IOSurfaceGetBytesPerRow(slot->surface), slot->packed_pixels,
+                            packed, (size_t)slot->size.y, packed);
+    }
     cpu_unlock_slot(slot);
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
@@ -4180,7 +4200,9 @@ static bool impl_surface_cpu_commit(struct yasl_surface *s, const struct yasl_pr
         return false;
     }
     struct cocoa_cpu_slot *slot = &w->cpu_slots[idx];
-    void *addr = slot->surface ? IOSurfaceGetBaseAddress(slot->surface) : NULL;
+    void *addr = slot->packed_pixels;
+    if (!addr && slot->surface)
+        addr = IOSurfaceGetBaseAddress(slot->surface);
     if (!fb || !damage || fb->pixels != addr ||
         fb->size.x != w->size.x || fb->size.y != w->size.y ||
         slot->size.x != w->size.x || slot->size.y != w->size.y) {
@@ -4230,9 +4252,14 @@ static bool impl_surface_read_pixels(struct yasl_surface *s, uint32_t *out, size
         if (IOSurfaceLock(slot->surface, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess)
             return false;
         const uint32_t *px = (const uint32_t *)IOSurfaceGetBaseAddress(slot->surface);
-        bool ok = px &&
-                  IOSurfaceGetBytesPerRow(slot->surface) == (size_t)w->shown_size.x * sizeof(uint32_t) &&
-                  yasl_private_copy_frame(px, w->shown_size, out, cap, size);
+        *size = w->shown_size;
+        size_t count = (size_t)size->x * (size_t)size->y;
+        bool ok = px && count && count <= cap;
+        if (ok) {
+            size_t packed = (size_t)size->x * sizeof(*px);
+            cocoa_cpu_copy_rows(out, packed, px, IOSurfaceGetBytesPerRow(slot->surface),
+                                (size_t)size->y, packed);
+        }
         IOSurfaceUnlock(slot->surface, kIOSurfaceLockReadOnly, NULL);
         return ok;
     }
@@ -4260,6 +4287,24 @@ static void *impl_surface_get_native_handle(struct yasl_surface *s)
 {
     struct cocoa_surface *w = (struct cocoa_surface *)s;
     return w ? (void *)w->window : NULL;
+}
+
+static bool impl_surface_get_position(const struct yasl_surface *s,
+                                     struct yasl_private_vector2i *pos)
+{
+    const struct cocoa_surface *w = (const struct cocoa_surface *)s;
+    NSScreen *primary = NSScreen.screens.firstObject;
+    if (!w->window || !w->view || !primary)
+        return false;
+    NSRect bounds = w->view.bounds;
+    NSPoint origin = [w->view convertPoint:NSMakePoint(NSMinX(bounds), NSMaxY(bounds))
+                                    toView:nil];
+    origin = [w->window convertPointToScreen:origin];
+    *pos = (struct yasl_private_vector2i){
+        .x = (int)lround(origin.x),
+        .y = (int)lround(NSMaxY(primary.frame) - origin.y),
+    };
+    return true;
 }
 
 static bool impl_surface_get_native_frame(struct yasl_surface *s,
@@ -4315,6 +4360,7 @@ const struct yasl_private_backend_ops yasl_private_cocoa_backend = {
     .surface_cpu_commit = impl_surface_cpu_commit,
     .surface_cpu_discard = impl_surface_cpu_discard,
     .surface_geometry = impl_surface_geometry,
+    .surface_get_position = impl_surface_get_position,
     .surface_timing = impl_surface_timing,
     .surface_frame_time_ns = impl_surface_frame_time_ns,
     .surface_set_cursor = impl_surface_set_cursor,

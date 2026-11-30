@@ -53,6 +53,11 @@ if system == 'linux'
         include_directories: inc, dependencies: yasl_dep)
     test('runtime', runtime_test)
 endif
+if has_cocoa
+    cpu_rows_test = executable('yasl-cpu-rows-cocoa-test', 'cocoa/test_cpu_rows.m',
+        include_directories: inc, dependencies: yasl_dep)
+    test('cpu-rows-cocoa', cpu_rows_test)
+endif
 keyboard_sources = files('common/test_keyboard.c')
 if not has_wayland
     keyboard_sources += files('../src/platform/wayland/keymap.c')

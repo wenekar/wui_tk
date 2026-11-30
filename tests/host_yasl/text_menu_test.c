@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "wui_tk/font.h"
 #include "wui_tk/host_yasl.h"
 #include "wui_tk/host_yasl_testing.h"
 #include "wui_tk/input.h"
@@ -142,10 +143,87 @@ static void edit_shortcut_runs_the_text_command_test(void)
     destroy_window(w, &in);
 }
 
+struct popup_close_probe {
+    wui_tk_yasl_window *window;
+    wui_tk_yasl_pointer pointer;
+    bool closed;
+};
+
+static bool record_popup_close(wui_tk_widget *source, const wui_tk_action *action, void *ud)
+{
+    (void)source;
+    struct popup_close_probe *probe = ud;
+    if (action->kind != WUI_TK_ACTION_CLOSE) {
+        return false;
+    }
+    probe->pointer = wui_tk_yasl_window_pointer(probe->window);
+    probe->closed = true;
+    return true;
+}
+
+static bool press_popup_shadow(wui_tk_widget *widget, const wui_tk_ui_event *event)
+{
+    if (event->kind != WUI_TK_EVENT_POINTER ||
+        event->data.pointer.kind != WUI_TK_POINTER_PRESS) {
+        return false;
+    }
+    /* The popup widget must continue to receive the local point. */
+    assert(wui_tk_vec2i_eq(event->data.pointer.pos, wui_tk_vec2i_make(4, 6)));
+    wui_tk_yasl_menu_close(widget->userdata);
+    return true;
+}
+
+static const wui_tk_widget_ops POPUP_SHADOW_OPS = {
+    .name = "popup-shadow-probe",
+    .event = press_popup_shadow,
+};
+
+/* A popup's shadow can receive a press over the parent menu strip. Keep both
+ * coordinate spaces correct without a display server or a native window. */
+static void popup_shadow_press_test(void)
+{
+    assert(wui_tk_cell_font_init());
+    wui_tk_input in;
+    wui_tk_yasl_window *w = make_window(&in, "");
+    wui_tk_yasl_window_test_apply_geometry(w, &(wui_tk_yasl_geometry_info){ .scale = 2.0 });
+    wui_tk_surface_resize(wui_tk_yasl_ui_surface(w), wui_tk_vec2i_make(480, 320));
+
+    const wui_tk_menu_item items[] = { { .label = "One" } };
+    struct popup_close_probe probe = { .window = w };
+    assert(wui_tk_yasl_menu_open(w, items, 1, (wui_tk_vec2i){ 160, 80 },
+                                record_popup_close, NULL, &probe));
+    assert(wui_tk_yasl_window_test_open_fake_popup(w));
+    wui_tk_widget root;
+    wui_tk_widget_init(&root, &POPUP_SHADOW_OPS, w);
+    wui_tk_surface *popup = wui_tk_yasl_ui_key_surface(w);
+    wui_tk_surface_set_root(popup, &root);
+    wui_tk_surface_resize(popup, wui_tk_vec2i_make(160, 100));
+
+    wui_tk_input_event press = {
+        .kind = WUI_TK_INPUT_KIND_MOUSE,
+        .mouse = {
+            .kind = WUI_TK_PTR_PRESS,
+            .pos = { 4, 6 },
+            .button = WUI_TK_POINTER_BUTTON_PRIMARY,
+            .popup = 1,
+        },
+    };
+    wui_tk_yasl_ui_test_route_popup_pointer(w, &press, wui_tk_vec2i_make(80, 7));
+    assert(probe.closed && probe.pointer.inside);
+    assert(wui_tk_vec2i_eq(probe.pointer.pos, wui_tk_vec2i_make(164, 20)));
+    assert(!wui_tk_menu_is_open(wui_tk_yasl_ui_menu(w)));
+
+    wui_tk_yasl_window_test_close_fake_popup(w);
+    wui_tk_widget_destroy(&root);
+    destroy_window(w, &in);
+    wui_tk_cell_font_shutdown();
+}
+
 int main(void)
 {
     text_menu_test();
     edit_shortcut_runs_the_text_command_test();
     disabled_command_test();
+    popup_shadow_press_test();
     return 0;
 }

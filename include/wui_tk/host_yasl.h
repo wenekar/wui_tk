@@ -283,6 +283,7 @@ typedef struct wui_tk_yasl_drag_target {
 } wui_tk_yasl_drag_target;
 
 typedef struct wui_tk_yasl_pointer {
+    /* Device coordinates in the main window, also when a popup receives input. */
     wui_tk_vec2i pos;
     bool inside;
 } wui_tk_yasl_pointer;
