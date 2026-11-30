@@ -110,7 +110,10 @@ bool wui_tk_fc_retain(void) {
         pthread_mutex_unlock(&g_fc_ref_mu);
         return false;
     }
-    bool ok = g_fc_api.FcInit() != WUI_TK_FC_FALSE;
+    /* fontconfig 2.18 takes a reference on its current configuration for every FcInit()
+     * call and drops one per FcFini(), so only the first retain initializes; the last
+     * release calls FcFini() once. */
+    bool ok = g_fc_refs > 0u || g_fc_api.FcInit() != WUI_TK_FC_FALSE;
     if (ok) {
         g_fc_refs++;
     }
