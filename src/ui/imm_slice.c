@@ -198,7 +198,7 @@ void wui_tk_imm_i_draw_aligned_text(
     }
     float font_px = wui_tk_imm_i_roundf(wui_tk_imm_i_px(im, bf->unscaled_font_size));
     (void)wui_tk_paint_aligned_text(
-        bf->slice, &im->metrics, im->fonts, frame, text,
+        bf->slice, &im->metrics, frame, text,
         bf->font_role, font_px, color, center_x);
 }
 
@@ -741,17 +741,18 @@ wui_tk_vec2f wui_tk_imm_add_text(
         return wui_tk_vec2f_make(0.0f, font_px);
     }
 
-    wui_tk_vec2f sz = wui_tk_ui_measure_text(im->fonts, bf->font_role, font_px, utf8, wrap_width_px);
+    wui_tk_vec2f sz = wui_tk_ui_measure_text(bf->font_role, font_px, utf8, wrap_width_px);
     wui_tk_rect2f tbox = wui_tk_rect2f_make(pos.x, pos.y, sz.x, sz.y);
     (void)wui_tk_slice_add_text_run(bf->slice, tbox, utf8, bf->font_role, font_px, wrap_width_px, color);
 
-    if (im->fonts && im->arena) {
+    wui_tk_font_system *fonts = wui_tk_font_shared_system_peek();
+    if (fonts && im->arena) {
         wui_tk_shaped_glyph *glyphs = NULL;
         uint32_t gcount = 0u;
         wui_tk_text_bounds tb = {0};
         wui_tk_arena_mark mk = wui_tk_arena_save(im->arena);
         if (wui_tk_font_shape_run_arena(
-                im->fonts, (uint32_t)bf->font_role, font_px, pos, utf8, wrap_width_px,
+                fonts, (uint32_t)bf->font_role, font_px, pos, utf8, wrap_width_px,
                 im->arena, &glyphs, &gcount, &tb) == WUI_TK_OK && glyphs) {
             for (uint32_t i = 0u; i < gcount; i++) {
                 const wui_tk_shaped_glyph *g = &glyphs[i];
@@ -798,6 +799,5 @@ wui_tk_vec2f wui_tk_imm_measure_text(
         ? wui_tk_imm_i_roundf(wui_tk_imm_i_px(ctx->impl, bf->unscaled_font_size))
         : 13.0f;
     wui_tk_font_role role = bf ? bf->font_role : WUI_TK_FONT_REGULAR;
-    wui_tk_font_system *fonts = (ctx && ctx->impl) ? ctx->impl->fonts : NULL;
-    return wui_tk_ui_measure_text(fonts, role, font_px, utf8, wrap_width_px);
+    return wui_tk_ui_measure_text(role, font_px, utf8, wrap_width_px);
 }

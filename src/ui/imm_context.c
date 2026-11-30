@@ -33,7 +33,7 @@ wui_tk_status wui_tk_imm_i_ensure_init(wui_tk_imm_ctx *ctx) {
     if (ctx->impl) {
         return WUI_TK_OK;
     }
-    return wui_tk_imm_init(ctx, NULL, NULL, NULL);
+    return wui_tk_imm_init(ctx, NULL, NULL);
 }
 
 imm_builder_frame *wui_tk_imm_i_active_builder(const wui_tk_imm_ctx *ctx) {
@@ -125,11 +125,11 @@ static bool imm_ctx_rect_eq(wui_tk_rect2f a, wui_tk_rect2f b) {
            fabsf(a.width - b.width) < 1e-4f && fabsf(a.height - b.height) < 1e-4f;
 }
 
-static uint64_t imm_ctx_font_epoch(const struct wui_tk_imm_impl *im) {
-    uint64_t e = wui_tk_font_fallback_epoch(im->fonts);
-    if (im->fonts) {
-        e ^= wui_tk_font_system_epoch(im->fonts);
-    }
+/* The public epoch carries the last value of a destroyed shared font system into its successor,
+ * so a recreated system cannot reproduce the key of a slice cached against the old one. */
+static uint64_t imm_ctx_font_epoch(void) {
+    uint64_t e = 0u;
+    (void)wui_tk_font_get_epoch(&e);
     return e;
 }
 
@@ -268,8 +268,7 @@ static void imm_ctx_init_builder_frame(
 wui_tk_status wui_tk_imm_init(
     wui_tk_imm_ctx *ctx,
     const wui_tk_palette *palette,
-    const wui_tk_metrics *metrics,
-    wui_tk_font_system *fonts) {
+    const wui_tk_metrics *metrics) {
     if (!ctx) {
         return WUI_TK_ERR_INVALID_ARG;
     }
@@ -290,7 +289,7 @@ wui_tk_status wui_tk_imm_init(
     im->metrics = (metrics && metrics->scale > 0.0f && metrics->body_size > 0.0f)
         ? *metrics
         : wui_tk_metrics_default(metrics ? metrics->scale : 1.0f);
-    im->fonts = fonts;
+    (void)wui_tk_font_shared_system();
     im->display_size = wui_tk_vec2f_make(1280.0f, 800.0f);
     im->device_pixel_ratio = 1.0f;
     im->viewport_id = 1u;
@@ -387,23 +386,6 @@ wui_tk_metrics wui_tk_imm_metrics(const wui_tk_imm_ctx *ctx) {
     return ctx->impl->metrics;
 }
 
-void wui_tk_imm_set_fonts(wui_tk_imm_ctx *ctx, wui_tk_font_system *fonts) {
-    if (!ctx || wui_tk_imm_i_ensure_init(ctx) != WUI_TK_OK) {
-        return;
-    }
-    ctx->impl->fonts = fonts;
-    for (uint32_t i = 0u; i < ctx->impl->slice_cache_count; i++) {
-        ctx->impl->slice_cache[i].slice.dirty = 1u;
-    }
-}
-
-wui_tk_font_system *wui_tk_imm_fonts(const wui_tk_imm_ctx *ctx) {
-    if (!ctx || !ctx->impl) {
-        return NULL;
-    }
-    return ctx->impl->fonts;
-}
-
 void wui_tk_imm_set_clipboard(wui_tk_imm_ctx *ctx, const wui_tk_imm_clipboard_hooks *hooks) {
     if (!ctx || wui_tk_imm_i_ensure_init(ctx) != WUI_TK_OK) {
         return;
@@ -427,6 +409,10 @@ void wui_tk_imm_set_display_size(wui_tk_imm_ctx *ctx, wui_tk_vec2f logical_size,
     }
     ctx->impl->display_size = logical_size;
     ctx->impl->device_pixel_ratio = dpr > 0.0f ? dpr : 1.0f;
+    wui_tk_font_system *sys = wui_tk_font_shared_system();
+    if (sys) {
+        wui_tk_font_system_set_dpr(sys, ctx->impl->device_pixel_ratio);
+    }
 }
 
 wui_tk_vec2f wui_tk_imm_display_size(const wui_tk_imm_ctx *ctx) {
@@ -475,6 +461,7 @@ wui_tk_status wui_tk_imm_begin_frame(
         return st;
     }
     struct wui_tk_imm_impl *im = ctx->impl;
+    wui_tk_font_shared_begin_frame(0.0f);
 
     im->arena = wui_tk_frame_arenas_begin(&im->frame_arenas, im->frame_index++);
     if (!im->arena) {
@@ -608,7 +595,7 @@ wui_tk_status wui_tk_imm_begin_slice(
         return st;
     }
     target->theme_epoch = wui_tk_theme_epoch();
-    target->font_epoch = imm_ctx_font_epoch(im);
+    target->font_epoch = imm_ctx_font_epoch();
     target->scale = im->metrics.scale;
 
     imm_builder_frame *bf = &im->builders[im->builder_depth++];
@@ -643,7 +630,7 @@ wui_tk_slice *wui_tk_imm_begin_named_slice(
     ce->last_used_frame = im->frame_index;
 
     uint64_t theme_ep = wui_tk_theme_epoch();
-    uint64_t font_ep = imm_ctx_font_epoch(im);
+    uint64_t font_ep = imm_ctx_font_epoch();
     float scale = im->metrics.scale;
     bool valid = !force_rebuild &&
                  ce->slice.dirty == 0u &&
@@ -829,7 +816,7 @@ wui_tk_status wui_tk_imm_end_frame(wui_tk_imm_ctx *ctx) {
         float pad_y = wui_tk_imm_i_px(im, 5.0f);
         float max_wrap = wui_tk_imm_i_px(im, 320.0f);
         wui_tk_vec2f sz = wui_tk_ui_measure_text(
-            im->fonts, WUI_TK_FONT_REGULAR, font_px, im->tooltip_text, max_wrap);
+            WUI_TK_FONT_REGULAR, font_px, im->tooltip_text, max_wrap);
         float tip_w = sz.x + pad_x * 2.0f;
         float tip_h = sz.y + pad_y * 2.0f;
         float tip_x = wui_tk_clamp_f(
@@ -842,7 +829,7 @@ wui_tk_status wui_tk_imm_end_frame(wui_tk_imm_ctx *ctx) {
             wui_tk_max_f(im->viewport.y + 4.0f, im->viewport.y + im->viewport.height - tip_h - 4.0f));
         wui_tk_rect2f tip_rect = wui_tk_rect2f_make(tip_x, tip_y, tip_w, tip_h);
         if (wui_tk_slice_reset(&im->tooltip_slice, tip_rect) == WUI_TK_OK) {
-            if (wui_tk_paint_tooltip(&im->tooltip_slice, &im->palette, &im->metrics, im->fonts,
+            if (wui_tk_paint_tooltip(&im->tooltip_slice, &im->palette, &im->metrics,
                                      tip_rect, im->tooltip_text) == WUI_TK_OK) {
                 (void)wui_tk_slice_commit(im->scene, &im->tooltip_slice);
             }
@@ -856,7 +843,7 @@ wui_tk_status wui_tk_imm_end_frame(wui_tk_imm_ctx *ctx) {
         float py = wui_tk_imm_i_px(im, 4.0f);
         float fsz = wui_tk_imm_i_roundf(wui_tk_imm_i_px(im, im->metrics.small_size));
         wui_tk_vec2f tsz = wui_tk_ui_measure_text(
-            im->fonts, WUI_TK_FONT_REGULAR, fsz, im->drag_drop.preview_label, 0.0f);
+            WUI_TK_FONT_REGULAR, fsz, im->drag_drop.preview_label, 0.0f);
         wui_tk_rect2f prect = wui_tk_rect2f_make(
             im->input.mouse_pos.x + wui_tk_imm_i_px(im, 14.0f),
             im->input.mouse_pos.y + wui_tk_imm_i_px(im, 14.0f),
@@ -868,7 +855,7 @@ wui_tk_status wui_tk_imm_end_frame(wui_tk_imm_ctx *ctx) {
                 wui_tk_color_with_alpha(im->palette.surface_raised, 0.94f),
                 wui_tk_imm_i_px(im, 4.0f), im->palette.accent, 1.0f, WUI_TK_CORNER_ALL);
             (void)wui_tk_paint_aligned_text(
-                &im->drag_preview_slice, &im->metrics, im->fonts, prect,
+                &im->drag_preview_slice, &im->metrics, prect,
                 im->drag_drop.preview_label, WUI_TK_FONT_REGULAR, fsz, im->palette.text_primary, true);
             (void)wui_tk_slice_commit(im->scene, &im->drag_preview_slice);
         }

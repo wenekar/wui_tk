@@ -151,8 +151,9 @@ typedef struct wui_tk_scene_lint_report {
 /* Returns centering tolerance { 0.5f * scale, 1.0f * scale } (non-positive scale defaults to 1.0). */
 WUI_TK_EXPORT wui_tk_centering_tolerance wui_tk_centering_tolerance_for_scale(float scale);
 
-/* Prepares glyph cap-box metrics on fonts at scale before capturing a centering audit frame. */
-WUI_TK_EXPORT void wui_tk_audit_prepare(wui_tk_font_system *fonts, float scale);
+/* Prepares glyph cap-box metrics of the shared font system at scale before capturing a centering
+ * audit frame. Does nothing when no shared font system exists. */
+WUI_TK_EXPORT void wui_tk_audit_prepare(float scale);
 
 /* Returns true when visual has positive interior margin on both sides and balanced L/R spacing. */
 WUI_TK_EXPORT bool wui_tk_audit_looks_centered_x(wui_tk_rect2f parent, wui_tk_rect2f visual);
@@ -190,13 +191,13 @@ WUI_TK_EXPORT wui_tk_status wui_tk_audit_collect_slice_shapes(
     size_t *out_count);
 
 /* Extracts merged text/icon runs from slice within instance/op range [first_idx, end_idx).
- * Uses slice->glyph_audits when populated, otherwise shapes WUI_TK_OP_TEXT_RUN via fonts. */
+ * Uses slice->glyph_audits when populated, otherwise shapes WUI_TK_OP_TEXT_RUN with the shared
+ * font system. */
 WUI_TK_EXPORT wui_tk_status wui_tk_audit_collect_slice_runs(
     const wui_tk_slice *slice,
     int32_t slice_index,
     size_t first_idx,
     size_t end_idx,
-    wui_tk_font_system *fonts,
     wui_tk_arena *arena,
     wui_tk_audit_text_run **out_runs,
     size_t *out_count);
@@ -215,20 +216,19 @@ WUI_TK_EXPORT wui_tk_str wui_tk_audit_format_centering_item(
     const wui_tk_centering_item *item,
     wui_tk_arena *arena);
 
-/* Audits every text run paired with a filled control frame in scene using fonts at scale.
+/* Audits every text run paired with a filled control frame in scene at scale, measuring text with
+ * the shared font system, or the 5x7 bitmap font when no shared font system exists.
  * Allocates output slices in arena when non-NULL, or in out_audit->owned_arena when arena is NULL. */
 WUI_TK_EXPORT wui_tk_status wui_tk_audit_centering(
     const wui_tk_scene *scene,
-    wui_tk_font_system *fonts,
     float scale,
     wui_tk_arena *arena,
     wui_tk_centering_audit *out_audit);
 
-/* Audits every slice[0..slice_count) at scale with fonts. */
+/* Audits every slice[0..slice_count) at scale, measuring text like wui_tk_audit_centering(). */
 WUI_TK_EXPORT wui_tk_status wui_tk_audit_centering_slices(
     const wui_tk_slice *const *slices,
     size_t slice_count,
-    wui_tk_font_system *fonts,
     float scale,
     wui_tk_arena *arena,
     wui_tk_centering_audit *out_audit);
@@ -293,7 +293,6 @@ WUI_TK_EXPORT void wui_tk_button_size_audit_destroy(wui_tk_button_size_audit *au
  * and misaligned same-row text labels. */
 WUI_TK_EXPORT wui_tk_status wui_tk_audit_scene_lint(
     const wui_tk_scene *scene,
-    wui_tk_font_system *fonts,
     wui_tk_arena *arena,
     wui_tk_scene_lint_report *out_report);
 

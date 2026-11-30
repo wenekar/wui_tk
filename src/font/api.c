@@ -28,6 +28,10 @@ static wui_tk_font_hint_style applied_hinting = WUI_TK_FONT_HINT_AUTO;
 static wui_tk_font_aa_mode applied_antialias = WUI_TK_FONT_AA_AUTO;
 static bool applied_smoothing;
 
+wui_tk_font_system *wui_tk_font_shared_system_peek(void) {
+    return shared_system;
+}
+
 static void shared_scan_finished(void *userdata) {
     (void)userdata;
     wui_tk_font_wake_fn wake = atomic_load_explicit(&shared_wake, memory_order_acquire);

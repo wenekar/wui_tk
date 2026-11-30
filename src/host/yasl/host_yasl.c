@@ -155,7 +155,7 @@ wui_tk_status wui_tk_host_yasl_run_window(const wui_tk_yasl_window_spec *spec) {
     }
 
     wui_tk_surface_set_root(ui_surf, spec->root);
-    wui_tk_surface_set_theme(ui_surf, spec->palette, spec->metrics, NULL);
+    wui_tk_surface_set_theme(ui_surf, spec->palette, spec->metrics);
     wui_tk_surface_set_sheet(ui_surf, spec->sheet);
     wui_tk_surface_resize(ui_surf, wui_tk_vec2i_make(w, h));
 
@@ -192,7 +192,7 @@ wui_tk_status wui_tk_host_yasl_run_window(const wui_tk_yasl_window_spec *spec) {
                 wui_tk_palette pal = spec->palette ? *spec->palette : wui_tk_palette_preset(WUI_TK_THEME_DARK);
 #ifdef WUI_TK_ENABLE_CPU_RENDER
                 (void)wui_tk_render_scene_cpu(
-                    &scene, NULL, NULL, pixels,
+                    &scene, NULL, pixels,
                     pw, ph, pw,
                     wui_tk_rect2i_make(0, 0, pw, ph),
                     pal.background, (float)info.scale, (uint32_t)wui_tk_time_now_ms());

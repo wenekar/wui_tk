@@ -5,6 +5,11 @@
 
 #include "wui_tk/font.h"
 
+/* Returns the shared font system without creating it, or NULL when it does not exist. Code that
+ * only renders or measures text uses this function, so an application that never creates the
+ * shared font system keeps the 5x7 bitmap fallback. */
+wui_tk_font_system *wui_tk_font_shared_system_peek(void);
+
 /* Thread-safe function that wakes the host's main loop. */
 typedef void (*wui_tk_font_wake_fn)(void);
 

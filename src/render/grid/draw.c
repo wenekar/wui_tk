@@ -633,7 +633,6 @@ wui_tk_grid_result wui_tk_grid_draw_exec(
         (void)wui_tk_renderer_start_gpu(r);
         wui_tk_gpu_context *gpu = wui_tk_renderer_gpu(r);
         wui_tk_gpu_grid_frame gf = {
-            .fonts = frame->fonts,
             .grid = grid_view,
             .graphics = frame->graphics,
             .behind_text = frame->behind_text,
@@ -694,7 +693,7 @@ wui_tk_grid_result wui_tk_grid_draw_exec(
         fill_rect(gr, px, stride, grid, grid_view->default_bg);
         if (behind_cells) {
             wui_tk_render_scene_cpu_clipped(
-                frame->behind_cells, ufont, frame->fonts, px, canvas.x, canvas.y, stride, grid);
+                frame->behind_cells, ufont, px, canvas.x, canvas.y, stride, grid);
         }
         reserve_walk(gr, grid_view->ops, grid_view->cells.x);
         struct background_walk bg = {
@@ -709,7 +708,7 @@ wui_tk_grid_result wui_tk_grid_draw_exec(
         paint_cell_backgrounds(&bg, grid_view, gfont, cols, rows);
         if (behind_text) {
             wui_tk_render_scene_cpu_clipped(
-                frame->behind_text, ufont, frame->fonts, px, canvas.x, canvas.y, stride, grid);
+                frame->behind_text, ufont, px, canvas.x, canvas.y, stride, grid);
         }
     } else if (out.all) {
         fill_rect(gr, px, stride, margin, has_grid ? grid_view->default_bg : frame->base);
@@ -776,7 +775,7 @@ wui_tk_grid_result wui_tk_grid_draw_exec(
 
     if (graphics_ok) {
         wui_tk_render_scene_cpu_clipped(
-            graphics, ufont, frame->fonts, px, canvas.x, canvas.y, stride, grid);
+            graphics, ufont, px, canvas.x, canvas.y, stride, grid);
     }
     wui_tk_rect2i bounds = wui_tk_rect2i_from_pos_size(wui_tk_vec2i_splat(0), canvas);
     if (scene_ok && scene->scope_count > 0u) {
@@ -797,7 +796,7 @@ wui_tk_grid_result wui_tk_grid_draw_exec(
         wui_tk_rect2i p = wui_tk_rect2i_intersect(q, bounds);
         if (scene_ok && ufont && !wui_tk_rect2i_is_empty(p)) {
             wui_tk_render_scene_cpu_clipped(
-                scene, ufont, frame->fonts, px, canvas.x, canvas.y, stride, p);
+                scene, ufont, px, canvas.x, canvas.y, stride, p);
         }
     }
 

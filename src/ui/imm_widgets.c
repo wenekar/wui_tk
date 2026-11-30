@@ -214,7 +214,6 @@ static bool imm_w_replace_range(
 }
 
 static size_t imm_w_hit_test_line_x(
-    const struct wui_tk_imm_impl *im,
     wui_tk_font_role role,
     float font_px,
     float line_origin_x,
@@ -231,7 +230,7 @@ static size_t imm_w_hit_test_line_x(
             next_off = prev_off + 1u;
         }
         float next_w = wui_tk_ui_measure_text(
-            im->fonts, role, font_px, wui_tk_str_slice(line, 0u, next_off), 0.0f).x;
+            role, font_px, wui_tk_str_slice(line, 0u, next_off), 0.0f).x;
         float mid_x = line_origin_x + (prev_w + next_w) * 0.5f;
         if (click_x < mid_x) {
             return prev_off;
@@ -242,10 +241,11 @@ static size_t imm_w_hit_test_line_x(
     return line.len;
 }
 
-static float imm_w_line_step(struct wui_tk_imm_impl *im, wui_tk_font_role role, float font_px) {
-    if (im->fonts) {
+static float imm_w_line_step(wui_tk_font_role role, float font_px) {
+    wui_tk_font_system *fonts = wui_tk_font_shared_system_peek();
+    if (fonts) {
         wui_tk_font_metrics fm = {0};
-        if (wui_tk_font_get_metrics(im->fonts, role, font_px, &fm) == WUI_TK_OK && fm.line_height_px > 0.0f) {
+        if (wui_tk_font_get_metrics(fonts, role, font_px, &fm) == WUI_TK_OK && fm.line_height_px > 0.0f) {
             return fm.line_height_px;
         }
     }
@@ -253,7 +253,6 @@ static float imm_w_line_step(struct wui_tk_imm_impl *im, wui_tk_font_role role, 
 }
 
 static wui_tk_vec2f imm_w_measure_caret_offset(
-    struct wui_tk_imm_impl *im,
     wui_tk_font_role role,
     float font_px,
     wui_tk_str text,
@@ -264,7 +263,7 @@ static wui_tk_vec2f imm_w_measure_caret_offset(
     }
     if (!multiline) {
         float x = byte_offset > 0u
-            ? wui_tk_ui_measure_text(im->fonts, role, font_px, wui_tk_str_slice(text, 0u, byte_offset), 0.0f).x
+            ? wui_tk_ui_measure_text(role, font_px, wui_tk_str_slice(text, 0u, byte_offset), 0.0f).x
             : 0.0f;
         return wui_tk_vec2f_make(x, 0.0f);
     }
@@ -277,14 +276,13 @@ static wui_tk_vec2f imm_w_measure_caret_offset(
         }
     }
     float x = byte_offset > line_start
-        ? wui_tk_ui_measure_text(im->fonts, role, font_px, wui_tk_str_slice(text, line_start, byte_offset), 0.0f).x
+        ? wui_tk_ui_measure_text(role, font_px, wui_tk_str_slice(text, line_start, byte_offset), 0.0f).x
         : 0.0f;
-    float y = (float)line_idx * imm_w_line_step(im, role, font_px);
+    float y = (float)line_idx * imm_w_line_step(role, font_px);
     return wui_tk_vec2f_make(x, y);
 }
 
 static size_t imm_w_hit_test_caret(
-    struct wui_tk_imm_impl *im,
     wui_tk_font_role role,
     float font_px,
     wui_tk_vec2f origin,
@@ -292,9 +290,9 @@ static size_t imm_w_hit_test_caret(
     wui_tk_vec2f click_pos,
     bool multiline) {
     if (!multiline) {
-        return imm_w_hit_test_line_x(im, role, font_px, origin.x, text, click_pos.x);
+        return imm_w_hit_test_line_x(role, font_px, origin.x, text, click_pos.x);
     }
-    float step = imm_w_line_step(im, role, font_px);
+    float step = imm_w_line_step(role, font_px);
     int32_t target_line = (click_pos.y <= origin.y) ? 0 : (int32_t)floorf((click_pos.y - origin.y) / step);
     size_t cur_start = 0u;
     int32_t line_idx = 0;
@@ -304,7 +302,7 @@ static size_t imm_w_hit_test_caret(
         if (at_end || at_nl) {
             if (line_idx == target_line || at_end) {
                 wui_tk_str slice = wui_tk_str_slice(text, cur_start, i);
-                return cur_start + imm_w_hit_test_line_x(im, role, font_px, origin.x, slice, click_pos.x);
+                return cur_start + imm_w_hit_test_line_x(role, font_px, origin.x, slice, click_pos.x);
             }
             cur_start = i + 1u;
             line_idx++;
@@ -314,7 +312,6 @@ static size_t imm_w_hit_test_caret(
 }
 
 static size_t imm_w_move_vertical_line(
-    struct wui_tk_imm_impl *im,
     wui_tk_font_role role,
     float font_px,
     wui_tk_str text,
@@ -333,7 +330,7 @@ static size_t imm_w_move_vertical_line(
     }
     float cur_x = cursor_byte > cur_line_start
         ? wui_tk_ui_measure_text(
-              im->fonts, role, font_px, wui_tk_str_slice(text, cur_line_start, cursor_byte), 0.0f).x
+              role, font_px, wui_tk_str_slice(text, cur_line_start, cursor_byte), 0.0f).x
         : 0.0f;
 
     if (dir < 0) {
@@ -346,7 +343,7 @@ static size_t imm_w_move_vertical_line(
             prev_start--;
         }
         wui_tk_str prev_line = wui_tk_str_slice(text, prev_start, prev_end);
-        return prev_start + imm_w_hit_test_line_x(im, role, font_px, 0.0f, prev_line, cur_x);
+        return prev_start + imm_w_hit_test_line_x(role, font_px, 0.0f, prev_line, cur_x);
     }
 
     if (cur_line_end >= text.len) {
@@ -358,7 +355,7 @@ static size_t imm_w_move_vertical_line(
         next_end++;
     }
     wui_tk_str next_line = wui_tk_str_slice(text, next_start, next_end);
-    return next_start + imm_w_hit_test_line_x(im, role, font_px, 0.0f, next_line, cur_x);
+    return next_start + imm_w_hit_test_line_x(role, font_px, 0.0f, next_line, cur_x);
 }
 
 static wui_tk_color imm_w_dim_if_disabled(const imm_builder_frame *bf, wui_tk_color c) {
@@ -376,7 +373,7 @@ static void imm_w_draw_multiline_text(
         return;
     }
     float font_px = wui_tk_imm_i_roundf(wui_tk_imm_i_px(im, bf->unscaled_font_size));
-    float step = imm_w_line_step(im, bf->font_role, font_px);
+    float step = imm_w_line_step(bf->font_role, font_px);
     size_t ls = 0u;
     float y = origin.y;
     for (size_t i = 0u; i <= text.len; i++) {
@@ -507,7 +504,6 @@ wui_tk_str wui_tk_imm_format_clock(double seconds, wui_tk_arena *arena) {
 }
 
 static wui_tk_str imm_w_compute_ellipsized(
-    wui_tk_font_system *fonts,
     wui_tk_font_role role,
     float font_px,
     wui_tk_str text,
@@ -520,7 +516,7 @@ static wui_tk_str imm_w_compute_ellipsized(
     if (!arena || wui_tk_str_is_empty(text)) {
         return wui_tk_str_from(NULL, 0u);
     }
-    float full_w = wui_tk_ui_measure_text(fonts, role, font_px, text, 0.0f).x;
+    float full_w = wui_tk_ui_measure_text(role, font_px, text, 0.0f).x;
     if (max_width <= 0.0f || full_w <= max_width) {
         return wui_tk_arena_dup_str(arena, text);
     }
@@ -574,7 +570,7 @@ static wui_tk_str imm_w_compute_ellipsized(
                 memcpy(cand + head_bytes + ell_len, text.data + tail_start, tail_bytes);
             }
             cand[clen] = '\0';
-            float cw = wui_tk_ui_measure_text(fonts, role, font_px, wui_tk_str_from(cand, clen), 0.0f).x;
+            float cw = wui_tk_ui_measure_text(role, font_px, wui_tk_str_from(cand, clen), 0.0f).x;
             if (cw <= max_width) {
                 memcpy(best, cand, clen + 1u);
                 best_len = clen;
@@ -596,12 +592,10 @@ wui_tk_str wui_tk_imm_ellipsize_middle(
     float max_width,
     wui_tk_arena *arena) {
     wui_tk_arena *dst_arena = arena;
-    wui_tk_font_system *fonts = NULL;
     wui_tk_font_role role = WUI_TK_FONT_REGULAR;
     float font_px = 14.0f;
     struct wui_tk_imm_impl *im = ctx ? ctx->impl : NULL;
     if (im) {
-        fonts = im->fonts;
         if (!dst_arena) {
             dst_arena = im->arena;
         }
@@ -637,7 +631,7 @@ wui_tk_str wui_tk_imm_ellipsize_middle(
         }
 
         bool fits = true;
-        wui_tk_str computed = imm_w_compute_ellipsized(fonts, role, font_px, text, max_width, dst_arena, &fits);
+        wui_tk_str computed = imm_w_compute_ellipsized(role, font_px, text, max_width, dst_arena, &fits);
         imm_ellipsize_slot *sl0 = &im->ellipsize_cache[slot_base];
         imm_ellipsize_slot *sl1 = &im->ellipsize_cache[slot_base + 1u];
         imm_ellipsize_slot *victim = (sl0->last_used <= sl1->last_used) ? sl0 : sl1;
@@ -666,7 +660,7 @@ wui_tk_str wui_tk_imm_ellipsize_middle(
         return computed;
     }
 
-    return imm_w_compute_ellipsized(fonts, role, font_px, text, max_width, dst_arena, NULL);
+    return imm_w_compute_ellipsized(role, font_px, text, max_width, dst_arena, NULL);
 }
 
 /* ---- Alignment & Text Helpers ---- */
@@ -696,7 +690,7 @@ void wui_tk_imm_text_colored(wui_tk_imm_ctx *ctx, wui_tk_color color, wui_tk_str
     }
     wui_tk_vec2f pos = bf->cursor;
     float font_px = wui_tk_imm_i_roundf(wui_tk_imm_i_px(im, bf->unscaled_font_size));
-    wui_tk_vec2f sz = wui_tk_ui_measure_text(im->fonts, bf->font_role, font_px, text, 0.0f);
+    wui_tk_vec2f sz = wui_tk_ui_measure_text(bf->font_role, font_px, text, 0.0f);
     if (aligned_h > 0.0f) {
         wui_tk_rect2f frame = wui_tk_rect2f_make(pos.x, pos.y, sz.x, aligned_h);
         wui_tk_imm_i_draw_aligned_text(im, bf, frame, text, color, false);
@@ -779,13 +773,11 @@ void wui_tk_imm_item_tooltip(wui_tk_imm_ctx *ctx, wui_tk_str text) {
 float wui_tk_imm_measure_button_width(wui_tk_imm_ctx *ctx, wui_tk_str label, bool primary) {
     wui_tk_parsed_label parsed = wui_tk_split_label(label);
     wui_tk_metrics m = wui_tk_metrics_default(1.0f);
-    wui_tk_font_system *fonts = NULL;
     wui_tk_font_role role = primary ? WUI_TK_FONT_BOLD : WUI_TK_FONT_REGULAR;
     float scaled_size = m.body_size;
     const imm_builder_frame *bf = wui_tk_imm_i_active_builder(ctx);
     if (ctx && ctx->impl) {
         m = ctx->impl->metrics;
-        fonts = ctx->impl->fonts;
         if (!primary && bf) {
             role = bf->font_role;
         }
@@ -795,7 +787,7 @@ float wui_tk_imm_measure_button_width(wui_tk_imm_ctx *ctx, wui_tk_str label, boo
     }
     float s = m.scale > 0.0f ? m.scale : 1.0f;
     float pad_x = primary ? floorf(16.0f * s + 0.5f) : floorf(m.frame_padding_x * s + 0.5f);
-    float text_w = wui_tk_ui_measure_text(fonts, role, scaled_size, parsed.display, 0.0f).x;
+    float text_w = wui_tk_ui_measure_text(role, scaled_size, parsed.display, 0.0f).x;
     return ceilf(text_w) + pad_x * 2.0f;
 }
 
@@ -813,7 +805,7 @@ static bool imm_w_button_impl(wui_tk_imm_ctx *ctx, wui_tk_str label, wui_tk_vec2
     float pad_x = primary
         ? wui_tk_imm_i_roundf(wui_tk_imm_i_px(im, 16.0f))
         : wui_tk_imm_i_roundf(wui_tk_imm_i_px(im, im->metrics.frame_padding_x));
-    wui_tk_vec2f text_sz = wui_tk_ui_measure_text(im->fonts, role, font_px, parsed.display, 0.0f);
+    wui_tk_vec2f text_sz = wui_tk_ui_measure_text(role, font_px, parsed.display, 0.0f);
     float w = size.x > 0.0f ? size.x : (ceilf(text_sz.x) + pad_x * 2.0f);
     float h = size.y > 0.0f ? size.y : standard_h;
 
@@ -833,7 +825,7 @@ static bool imm_w_button_impl(wui_tk_imm_ctx *ctx, wui_tk_str label, wui_tk_vec2
     if (disabled) flags |= WUI_TK_STATE_DISABLED;
 
     uint32_t op_first = bf->slice->op_count;
-    (void)wui_tk_paint_button(bf->slice, &im->palette, &im->metrics, im->fonts, rect, label, flags);
+    (void)wui_tk_paint_button(bf->slice, &im->palette, &im->metrics, rect, label, flags);
     uint32_t op_end = bf->slice->op_count;
 
     wui_tk_imm_i_record_audit(
@@ -888,7 +880,7 @@ bool wui_tk_imm_icon_button(
     if (wui_tk_imm_i_is_disabled(bf)) flags |= WUI_TK_STATE_DISABLED;
 
     uint32_t op_first = bf->slice->op_count;
-    (void)wui_tk_paint_icon_button(bf->slice, &im->palette, &im->metrics, im->fonts, rect, icon_utf8, flags);
+    (void)wui_tk_paint_icon_button(bf->slice, &im->palette, &im->metrics, rect, icon_utf8, flags);
     uint32_t op_end = bf->slice->op_count;
 
     wui_tk_imm_i_record_audit(
@@ -912,7 +904,7 @@ bool wui_tk_imm_checkbox(wui_tk_imm_ctx *ctx, wui_tk_str label, bool *io_checked
     float box_side = wui_tk_min_f(frame_h, wui_tk_imm_i_roundf(wui_tk_imm_i_px(im, 18.0f)));
     wui_tk_parsed_label parsed = wui_tk_split_label(label);
     float font_px = wui_tk_imm_i_roundf(wui_tk_imm_i_px(im, bf->unscaled_font_size));
-    float text_w = wui_tk_ui_measure_text(im->fonts, bf->font_role, font_px, parsed.display, 0.0f).x;
+    float text_w = wui_tk_ui_measure_text(bf->font_role, font_px, parsed.display, 0.0f).x;
     float total_w = box_side + (wui_tk_str_is_empty(parsed.display) ? 0.0f : (wui_tk_imm_i_px(im, 8.0f) + text_w));
 
     wui_tk_rect2f rect = wui_tk_rect2f_make(bf->cursor.x, bf->cursor.y, total_w, frame_h);
@@ -930,7 +922,7 @@ bool wui_tk_imm_checkbox(wui_tk_imm_ctx *ctx, wui_tk_str label, bool *io_checked
     if (wui_tk_imm_i_is_disabled(bf)) flags |= WUI_TK_STATE_DISABLED;
 
     uint32_t op_first = bf->slice->op_count;
-    (void)wui_tk_paint_checkbox(bf->slice, &im->palette, &im->metrics, im->fonts, rect, label, flags);
+    (void)wui_tk_paint_checkbox(bf->slice, &im->palette, &im->metrics, rect, label, flags);
     uint32_t op_end = bf->slice->op_count;
 
     wui_tk_imm_i_record_audit(
@@ -1032,7 +1024,7 @@ bool wui_tk_imm_input_text(
     float label_gap = wui_tk_imm_i_px(im, 6.0f);
     float label_w = wui_tk_str_is_empty(parsed.display)
         ? 0.0f
-        : (label_gap + wui_tk_ui_measure_text(im->fonts, bf->font_role, font_px, parsed.display, 0.0f).x);
+        : (label_gap + wui_tk_ui_measure_text(bf->font_role, font_px, parsed.display, 0.0f).x);
 
     wui_tk_rect2f box_rect = wui_tk_rect2f_make(bf->cursor.x, bf->cursor.y, box_w, box_h);
     wui_tk_rect2f item_rect = wui_tk_rect2f_make(bf->cursor.x, bf->cursor.y, box_w + label_w, box_h);
@@ -1050,7 +1042,8 @@ bool wui_tk_imm_input_text(
 
     float pad_x = wui_tk_imm_i_roundf(wui_tk_imm_i_px(im, 8.0f));
     float pad_y = wui_tk_imm_i_roundf(wui_tk_imm_i_px(im, im->metrics.frame_padding_y));
-    float cap_center = im->fonts ? wui_tk_font_cap_center(im->fonts, bf->font_role, font_px) : font_px * 0.5f;
+    wui_tk_font_system *fonts = wui_tk_font_shared_system_peek();
+    float cap_center = fonts ? wui_tk_font_cap_center(fonts, bf->font_role, font_px) : font_px * 0.5f;
     wui_tk_vec2f text_origin = multiline
         ? wui_tk_vec2f_make(box_rect.x + pad_x - st->scroll_x, box_rect.y + pad_y - st->scroll_y)
         : wui_tk_vec2f_make(box_rect.x + pad_x - st->scroll_x, box_rect.y + box_rect.height * 0.5f - cap_center);
@@ -1076,7 +1069,7 @@ bool wui_tk_imm_input_text(
             st->sel_anchor_byte = 0u;
             st->cursor_byte = io_buf->len;
         } else {
-            size_t hit = imm_w_hit_test_caret(im, bf->font_role, font_px, text_origin, cur_str, mouse, multiline);
+            size_t hit = imm_w_hit_test_caret(bf->font_role, font_px, text_origin, cur_str, mouse, multiline);
             st->cursor_byte = hit;
             st->sel_anchor_byte = hit;
         }
@@ -1086,7 +1079,7 @@ bool wui_tk_imm_input_text(
             st->sel_anchor_byte = 0u;
             st->cursor_byte = io_buf->len;
         } else {
-            size_t hit = imm_w_hit_test_caret(im, bf->font_role, font_px, text_origin, cur_str, mouse, multiline);
+            size_t hit = imm_w_hit_test_caret(bf->font_role, font_px, text_origin, cur_str, mouse, multiline);
             st->cursor_byte = hit;
             if ((im->input.mods & WUI_TK_MOD_SHIFT) == 0u) {
                 st->sel_anchor_byte = hit;
@@ -1095,7 +1088,7 @@ bool wui_tk_imm_input_text(
     } else if (was_focused && wui_tk_imm_i_item_active(im, bf, id) &&
                im->input.mouse_down[WUI_TK_MOUSE_LEFT] != 0u &&
                wui_tk_imm_is_mouse_dragging(ctx, WUI_TK_MOUSE_LEFT, 2.0f)) {
-        size_t hit = imm_w_hit_test_caret(im, bf->font_role, font_px, text_origin, cur_str, mouse, multiline);
+        size_t hit = imm_w_hit_test_caret(bf->font_role, font_px, text_origin, cur_str, mouse, multiline);
         st->cursor_byte = hit;
         st->last_blink_ms = im->input.now_ms;
     }
@@ -1140,11 +1133,11 @@ bool wui_tk_imm_input_text(
                 if (!shift) st->sel_anchor_byte = st->cursor_byte;
                 st->last_blink_ms = im->input.now_ms;
             } else if (kc == WUI_TK_KEY_UP && multiline) {
-                st->cursor_byte = imm_w_move_vertical_line(im, bf->font_role, font_px, cur_str, st->cursor_byte, -1);
+                st->cursor_byte = imm_w_move_vertical_line(bf->font_role, font_px, cur_str, st->cursor_byte, -1);
                 if (!shift) st->sel_anchor_byte = st->cursor_byte;
                 st->last_blink_ms = im->input.now_ms;
             } else if (kc == WUI_TK_KEY_DOWN && multiline) {
-                st->cursor_byte = imm_w_move_vertical_line(im, bf->font_role, font_px, cur_str, st->cursor_byte, 1);
+                st->cursor_byte = imm_w_move_vertical_line(bf->font_role, font_px, cur_str, st->cursor_byte, 1);
                 if (!shift) st->sel_anchor_byte = st->cursor_byte;
                 st->last_blink_ms = im->input.now_ms;
             } else if (kc == WUI_TK_KEY_HOME) {
@@ -1316,7 +1309,7 @@ bool wui_tk_imm_input_text(
     }
 
     cur_str = wui_tk_str_from(io_buf->data, io_buf->len);
-    wui_tk_vec2f caret_off = imm_w_measure_caret_offset(im, bf->font_role, font_px, cur_str, st->cursor_byte, multiline);
+    wui_tk_vec2f caret_off = imm_w_measure_caret_offset(bf->font_role, font_px, cur_str, st->cursor_byte, multiline);
     float inner_w = wui_tk_max_f(1.0f, box_w - pad_x * 2.0f);
     if (caret_off.x - st->scroll_x > inner_w - wui_tk_imm_i_px(im, 2.0f)) {
         st->scroll_x = caret_off.x - (inner_w - wui_tk_imm_i_px(im, 2.0f));
@@ -1328,7 +1321,7 @@ bool wui_tk_imm_input_text(
     }
     if (multiline) {
         float inner_h = wui_tk_max_f(1.0f, box_h - pad_y * 2.0f);
-        float lh = imm_w_line_step(im, bf->font_role, font_px);
+        float lh = imm_w_line_step(bf->font_role, font_px);
         if (caret_off.y + lh - st->scroll_y > inner_h) {
             st->scroll_y = caret_off.y + lh - inner_h;
         } else if (caret_off.y - st->scroll_y < 0.0f) {
@@ -1347,7 +1340,7 @@ bool wui_tk_imm_input_text(
     uint32_t op_first = bf->slice->op_count;
     if (!multiline && wui_tk_str_is_empty(im->input.ime_composition)) {
         (void)wui_tk_paint_input(
-            bf->slice, &im->palette, &im->metrics, im->fonts, box_rect,
+            bf->slice, &im->palette, &im->metrics, box_rect,
             cur_str, d.hint, st->cursor_byte, st->sel_anchor_byte, st->scroll_x, pflags);
     } else {
         wui_tk_color fill = disabled
@@ -1377,8 +1370,8 @@ bool wui_tk_imm_input_text(
         if (focused && st->cursor_byte != st->sel_anchor_byte) {
             size_t s0 = st->cursor_byte < st->sel_anchor_byte ? st->cursor_byte : st->sel_anchor_byte;
             size_t s1 = st->cursor_byte > st->sel_anchor_byte ? st->cursor_byte : st->sel_anchor_byte;
-            wui_tk_vec2f o0 = imm_w_measure_caret_offset(im, bf->font_role, font_px, cur_str, s0, multiline);
-            wui_tk_vec2f o1 = imm_w_measure_caret_offset(im, bf->font_role, font_px, cur_str, s1, multiline);
+            wui_tk_vec2f o0 = imm_w_measure_caret_offset(bf->font_role, font_px, cur_str, s0, multiline);
+            wui_tk_vec2f o1 = imm_w_measure_caret_offset(bf->font_role, font_px, cur_str, s1, multiline);
             if (!multiline || fabsf(o0.y - o1.y) < 0.5f) {
                 float top = multiline ? (text_origin.y + o0.y) : (box_rect.y + wui_tk_imm_i_px(im, 3.0f));
                 float bot = multiline ? (top + font_px) : (box_rect.y + box_rect.height - wui_tk_imm_i_px(im, 3.0f));
@@ -1474,7 +1467,7 @@ static void imm_w_draw_axis_letter(struct wui_tk_imm_impl *im, imm_builder_frame
     char ch[2] = { axis, '\0' };
     wui_tk_str s = wui_tk_str_from(ch, 1u);
     float font_px = wui_tk_imm_i_roundf(wui_tk_imm_i_px(im, bf->unscaled_font_size));
-    float lw = wui_tk_ui_measure_text(im->fonts, bf->font_role, font_px, s, 0.0f).x;
+    float lw = wui_tk_ui_measure_text(bf->font_role, font_px, s, 0.0f).x;
     if (rect.width * 0.5f < lw * 3.0f) {
         return;
     }
@@ -1624,7 +1617,7 @@ static bool imm_w_scrub_scalar_box(
 
     uint32_t op_first = bf->slice->op_count;
     (void)wui_tk_paint_scrub_box(
-        bf->slice, &im->palette, &im->metrics, im->fonts, rect, disp_str, '\0', pflags);
+        bf->slice, &im->palette, &im->metrics, rect, disp_str, '\0', pflags);
     uint32_t op_end = bf->slice->op_count;
 
     wui_tk_imm_i_record_audit(
@@ -1978,7 +1971,7 @@ bool wui_tk_imm_begin_combo(wui_tk_imm_ctx *ctx, wui_tk_str id_str, wui_tk_str p
     float label_gap = wui_tk_imm_i_px(im, 6.0f);
     float label_w = wui_tk_str_is_empty(parsed.display)
         ? 0.0f
-        : (label_gap + wui_tk_ui_measure_text(im->fonts, bf->font_role, font_px, parsed.display, 0.0f).x);
+        : (label_gap + wui_tk_ui_measure_text(bf->font_role, font_px, parsed.display, 0.0f).x);
 
     wui_tk_rect2f box_rect = wui_tk_rect2f_make(bf->cursor.x, bf->cursor.y, box_w, frame_h);
     wui_tk_rect2f item_rect = wui_tk_rect2f_make(bf->cursor.x, bf->cursor.y, box_w + label_w, frame_h);
@@ -2172,7 +2165,7 @@ bool wui_tk_imm_begin_tab_item(wui_tk_imm_ctx *ctx, wui_tk_str label) {
     bar->tab_index++;
 
     float font_px = wui_tk_imm_i_roundf(wui_tk_imm_i_px(im, bf->unscaled_font_size));
-    float tab_w = ceilf(wui_tk_ui_measure_text(im->fonts, bf->font_role, font_px, parsed.display, 0.0f).x)
+    float tab_w = ceilf(wui_tk_ui_measure_text(bf->font_role, font_px, parsed.display, 0.0f).x)
         + wui_tk_imm_i_px(im, 20.0f);
     wui_tk_rect2f tab_rect = wui_tk_rect2f_make(bar->next_tab_x, bar->origin.y, tab_w, bar->bar_height);
     bar->next_tab_x = tab_rect.x + tab_rect.width + wui_tk_imm_i_px(im, 2.0f);
@@ -2192,7 +2185,7 @@ bool wui_tk_imm_begin_tab_item(wui_tk_imm_ctx *ctx, wui_tk_str label) {
     if (wui_tk_imm_i_is_disabled(bf)) flags |= WUI_TK_STATE_DISABLED;
 
     uint32_t op_first = bf->slice->op_count;
-    (void)wui_tk_paint_tab(bf->slice, &im->palette, &im->metrics, im->fonts, tab_rect, label, flags);
+    (void)wui_tk_paint_tab(bf->slice, &im->palette, &im->metrics, tab_rect, label, flags);
     uint32_t op_end = bf->slice->op_count;
 
     wui_tk_imm_i_record_audit(
@@ -2274,7 +2267,7 @@ bool wui_tk_imm_tree_folder_row(
 
     uint32_t op_first = bf->slice->op_count;
     (void)wui_tk_paint_tree_row(
-        bf->slice, &im->palette, &im->metrics, im->fonts, rect, label, folder_icon_utf8, flags);
+        bf->slice, &im->palette, &im->metrics, rect, label, folder_icon_utf8, flags);
     uint32_t op_end = bf->slice->op_count;
 
     wui_tk_parsed_label parsed = wui_tk_split_label(label);
@@ -2443,10 +2436,10 @@ bool wui_tk_imm_menu_item(
     struct wui_tk_imm_impl *im = ctx->impl;
     wui_tk_parsed_label parsed = wui_tk_split_label(label);
     float font_px = wui_tk_imm_i_roundf(wui_tk_imm_i_px(im, bf->unscaled_font_size));
-    float label_w = wui_tk_ui_measure_text(im->fonts, bf->font_role, font_px, parsed.display, 0.0f).x;
+    float label_w = wui_tk_ui_measure_text(bf->font_role, font_px, parsed.display, 0.0f).x;
     float sc_w = wui_tk_str_is_empty(shortcut)
         ? 0.0f
-        : (wui_tk_imm_i_px(im, 24.0f) + wui_tk_ui_measure_text(im->fonts, bf->font_role, font_px, shortcut, 0.0f).x);
+        : (wui_tk_imm_i_px(im, 24.0f) + wui_tk_ui_measure_text(bf->font_role, font_px, shortcut, 0.0f).x);
     float gutter = checked ? wui_tk_imm_i_px(im, 22.0f) : wui_tk_imm_i_px(im, 8.0f);
     float min_w = gutter + label_w + sc_w + wui_tk_imm_i_px(im, 10.0f);
     float avail_w = wui_tk_imm_content_region_avail(ctx).x;
@@ -2471,7 +2464,7 @@ bool wui_tk_imm_menu_item(
 
     uint32_t op_first = bf->slice->op_count;
     (void)wui_tk_paint_menu_item(
-        bf->slice, &im->palette, &im->metrics, im->fonts, rect, label, shortcut, flags);
+        bf->slice, &im->palette, &im->metrics, rect, label, shortcut, flags);
     uint32_t op_end = bf->slice->op_count;
 
     wui_tk_imm_i_record_audit(
@@ -2553,7 +2546,7 @@ bool wui_tk_imm_header_with_icon_action(
     bf = wui_tk_imm_i_active_builder(ctx);
     float font_px = wui_tk_imm_i_roundf(wui_tk_imm_i_px(im, bf->unscaled_font_size));
     wui_tk_vec2f row_pos = bf->cursor;
-    wui_tk_vec2f measured = wui_tk_ui_measure_text(im->fonts, bf->font_role, font_px, title, wrap_limit);
+    wui_tk_vec2f measured = wui_tk_ui_measure_text(bf->font_role, font_px, title, wrap_limit);
     float row_h = wui_tk_max_f(frame, measured.y);
     wui_tk_rect2f title_frame = wui_tk_rect2f_make(row_pos.x, row_pos.y, measured.x, row_h);
     if (measured.y <= font_px * 1.3f) {
@@ -2576,7 +2569,7 @@ bool wui_tk_imm_link_button(wui_tk_imm_ctx *ctx, wui_tk_str label) {
     struct wui_tk_imm_impl *im = ctx->impl;
     wui_tk_parsed_label parsed = wui_tk_split_label(label);
     float font_px = wui_tk_imm_i_roundf(wui_tk_imm_i_px(im, bf->unscaled_font_size));
-    wui_tk_vec2f sz = wui_tk_ui_measure_text(im->fonts, bf->font_role, font_px, parsed.display, 0.0f);
+    wui_tk_vec2f sz = wui_tk_ui_measure_text(bf->font_role, font_px, parsed.display, 0.0f);
     wui_tk_vec2f pos = bf->cursor;
     wui_tk_rect2f rect = wui_tk_rect2f_make(pos.x, pos.y, sz.x, sz.y);
     wui_tk_id id = wui_tk_imm_i_resolve_id_b(bf, !wui_tk_str_is_empty(label) ? label : WUI_TK_LIT("##Link"));
@@ -2713,7 +2706,7 @@ void wui_tk_imm_chip(wui_tk_imm_ctx *ctx, wui_tk_str text, wui_tk_color color) {
     wui_tk_imm_push_font(ctx, WUI_TK_FONT_BOLD, im->metrics.small_size);
     bf = wui_tk_imm_i_active_builder(ctx);
     float font_px = wui_tk_imm_i_roundf(wui_tk_imm_i_px(im, bf->unscaled_font_size));
-    wui_tk_vec2f tsz = wui_tk_ui_measure_text(im->fonts, bf->font_role, font_px, text, 0.0f);
+    wui_tk_vec2f tsz = wui_tk_ui_measure_text(bf->font_role, font_px, text, 0.0f);
     float px = wui_tk_imm_i_px(im, 8.0f);
     float py = wui_tk_imm_i_px(im, 3.0f);
     wui_tk_vec2f pos = bf->cursor;
@@ -2730,14 +2723,12 @@ void wui_tk_imm_chip(wui_tk_imm_ctx *ctx, wui_tk_str text, wui_tk_color color) {
 
 float wui_tk_imm_measure_chip_width(wui_tk_imm_ctx *ctx, wui_tk_str text) {
     wui_tk_metrics m = wui_tk_metrics_default(1.0f);
-    wui_tk_font_system *fonts = NULL;
     if (ctx && ctx->impl) {
         m = ctx->impl->metrics;
-        fonts = ctx->impl->fonts;
     }
     float s = m.scale > 0.0f ? m.scale : 1.0f;
     float font_px = floorf(m.small_size * s + 0.5f);
-    return wui_tk_ui_measure_text(fonts, WUI_TK_FONT_BOLD, font_px, text, 0.0f).x + 16.0f * s;
+    return wui_tk_ui_measure_text(WUI_TK_FONT_BOLD, font_px, text, 0.0f).x + 16.0f * s;
 }
 
 bool wui_tk_imm_segmented_control(
@@ -2817,7 +2808,7 @@ bool wui_tk_imm_segmented_control(
             ? im->palette.text_muted
             : (selected ? wui_tk_rgba(255u, 255u, 255u, 255u) : im->palette.text_secondary);
         (void)wui_tk_paint_aligned_text(
-            bf->slice, &im->metrics, im->fonts, seg_rect, disp, bf->font_role, font_px, lcol, true);
+            bf->slice, &im->metrics, seg_rect, disp, bf->font_role, font_px, lcol, true);
 
         if (hovered) {
             if (optional_tooltips && !wui_tk_str_is_empty(optional_tooltips[i])) {
@@ -2874,7 +2865,7 @@ bool wui_tk_imm_pill(
     struct wui_tk_imm_impl *im = ctx->impl;
     wui_tk_parsed_label parsed = wui_tk_split_label(label);
     float font_px = wui_tk_imm_i_roundf(wui_tk_imm_i_px(im, bf->unscaled_font_size));
-    float width = ceilf(wui_tk_ui_measure_text(im->fonts, bf->font_role, font_px, parsed.display, 0.0f).x)
+    float width = ceilf(wui_tk_ui_measure_text(bf->font_role, font_px, parsed.display, 0.0f).x)
         + wui_tk_imm_i_px(im, 20.0f);
     float height = wui_tk_metrics_frame_height(&im->metrics);
     float spacing = wui_tk_imm_i_px(im, 6.0f);

@@ -467,15 +467,13 @@ void wui_tk_surface_set_overlay_sheet(wui_tk_surface *surface, const wui_tk_css_
 void wui_tk_surface_set_theme(
     wui_tk_surface *surface,
     const wui_tk_palette *palette,
-    const wui_tk_metrics *metrics,
-    wui_tk_font_system *fonts) {
+    const wui_tk_metrics *metrics) {
     if (!surface) {
         return;
     }
     surface->impl.palette = palette ? *palette : wui_tk_palette_preset(WUI_TK_THEME_DARK);
     surface->impl.metrics = (metrics && metrics->scale > 0.0f && metrics->body_size > 0.0f)
         ? *metrics : wui_tk_metrics_default(metrics ? metrics->scale : 1.0f);
-    surface->impl.fonts = fonts;
     if (surface->impl.root) {
         wui_tk_widget_invalidate_flags(surface->impl.root, WUI_TK_WIDGET_INVALIDATE_MEASURE);
     }

@@ -4,6 +4,7 @@
 
 #include "base/grow.h"
 #include "base/unicode.h"
+#include "font/internal/shared.h"
 
 #include <math.h>
 #include <stdarg.h>
@@ -43,7 +44,8 @@ wui_tk_centering_tolerance wui_tk_centering_tolerance_for_scale(float scale) {
     return t;
 }
 
-void wui_tk_audit_prepare(wui_tk_font_system *fonts, float scale) {
+void wui_tk_audit_prepare(float scale) {
+    wui_tk_font_system *fonts = wui_tk_font_shared_system_peek();
     if (fonts) {
         wui_tk_font_prepare_cap_metrics(fonts, scale);
     }
@@ -725,7 +727,7 @@ wui_tk_status wui_tk_audit_collect_slice_shapes(
     return WUI_TK_OK;
 }
 
-wui_tk_status wui_tk_audit_collect_slice_runs(
+static wui_tk_status audit_collect_slice_runs_with(
     const wui_tk_slice *slice,
     int32_t slice_index,
     size_t first_idx,
@@ -845,9 +847,20 @@ wui_tk_status wui_tk_audit_collect_slice_runs(
     return WUI_TK_OK;
 }
 
+wui_tk_status wui_tk_audit_collect_slice_runs(
+    const wui_tk_slice *slice,
+    int32_t slice_index,
+    size_t first_idx,
+    size_t end_idx,
+    wui_tk_arena *arena,
+    wui_tk_audit_text_run **out_runs,
+    size_t *out_count) {
+    return audit_collect_slice_runs_with(
+        slice, slice_index, first_idx, end_idx, wui_tk_font_shared_system_peek(), arena, out_runs, out_count);
+}
+
 wui_tk_status wui_tk_audit_centering(
     const wui_tk_scene *scene,
-    wui_tk_font_system *fonts,
     float scale,
     wui_tk_arena *arena,
     wui_tk_centering_audit *out_audit) {
@@ -869,6 +882,7 @@ wui_tk_status wui_tk_audit_centering(
         : NULL;
     size_t shape_count = 0u;
     size_t run_count = 0u;
+    wui_tk_font_system *fonts = wui_tk_font_shared_system_peek();
 
     for (uint32_t i = 0u; i < scene->op_count; i++) {
         const wui_tk_scene_op *op = &scene->ops[i];
@@ -899,7 +913,7 @@ wui_tk_status wui_tk_audit_centering(
     return st;
 }
 
-wui_tk_status wui_tk_audit_centering_slices(
+static wui_tk_status audit_centering_slices_with(
     const wui_tk_slice *const *slices,
     size_t slice_count,
     wui_tk_font_system *fonts,
@@ -945,7 +959,7 @@ wui_tk_status wui_tk_audit_centering_slices(
 
         wui_tk_audit_text_run *rr = NULL;
         size_t r_n = 0u;
-        st = wui_tk_audit_collect_slice_runs(slices[si], (int32_t)si, 0u, SIZE_MAX, fonts, &scratch, &rr, &r_n);
+        st = audit_collect_slice_runs_with(slices[si], (int32_t)si, 0u, SIZE_MAX, fonts, &scratch, &rr, &r_n);
         if (st != WUI_TK_OK) {
             free(all_shapes);
             free(all_runs);
@@ -972,6 +986,16 @@ wui_tk_status wui_tk_audit_centering_slices(
     return st;
 }
 
+wui_tk_status wui_tk_audit_centering_slices(
+    const wui_tk_slice *const *slices,
+    size_t slice_count,
+    float scale,
+    wui_tk_arena *arena,
+    wui_tk_centering_audit *out_audit) {
+    return audit_centering_slices_with(
+        slices, slice_count, wui_tk_font_shared_system_peek(), scale, arena, out_audit);
+}
+
 wui_tk_status wui_tk_audit_centering_imm(
     const wui_tk_imm_ctx *imm,
     float scale,
@@ -983,7 +1007,7 @@ wui_tk_status wui_tk_audit_centering_imm(
     size_t slice_count = 0u;
     const wui_tk_slice *const *slices = wui_tk_imm_ordered_slices(imm, &slice_count);
     if (slices && slice_count > 0u) {
-        return wui_tk_audit_centering_slices(slices, slice_count, NULL, scale, arena, out_audit);
+        return audit_centering_slices_with(slices, slice_count, NULL, scale, arena, out_audit);
     }
     const wui_tk_slice *active = wui_tk_imm_active_slice(imm);
     if (!active) {
@@ -992,7 +1016,7 @@ wui_tk_status wui_tk_audit_centering_imm(
         out_audit->tolerance = wui_tk_centering_tolerance_for_scale(out_audit->scale);
         return WUI_TK_OK;
     }
-    return wui_tk_audit_centering_slices(&active, 1u, NULL, scale, arena, out_audit);
+    return audit_centering_slices_with(&active, 1u, NULL, scale, arena, out_audit);
 }
 
 void wui_tk_centering_audit_destroy(wui_tk_centering_audit *audit) {
@@ -1232,7 +1256,6 @@ void wui_tk_button_size_audit_destroy(wui_tk_button_size_audit *audit) {
 
 wui_tk_status wui_tk_audit_scene_lint(
     const wui_tk_scene *scene,
-    wui_tk_font_system *fonts,
     wui_tk_arena *arena,
     wui_tk_scene_lint_report *out_report) {
     if (!scene || !out_report) {
@@ -1272,6 +1295,7 @@ wui_tk_status wui_tk_audit_scene_lint(
         it->text = wui_tk_arena_dup_str(dst_arena, WUI_TK_LIT("scene invalid or unbalanced"));
     }
 
+    wui_tk_font_system *fonts = wui_tk_font_shared_system_peek();
     for (uint32_t i = 0u; i < scene->op_count; i++) {
         const wui_tk_scene_op *op = &scene->ops[i];
         if (op->kind != WUI_TK_OP_TEXT_RUN) {

@@ -105,8 +105,7 @@ WUI_TK_EXPORT void wui_tk_dialog_begin_windows_frame(
     uint32_t now_ms,
     wui_tk_motion_preset motion_preset,
     const wui_tk_palette *palette,
-    const wui_tk_metrics *metrics,
-    wui_tk_font_system *fonts);
+    const wui_tk_metrics *metrics);
 
 /* Completes live dialog frames and writes built secondary window scenes sorted front-to-back.
  * Returned array pointer remains valid until the next frame call or shutdown. */

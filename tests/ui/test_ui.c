@@ -6,11 +6,14 @@
 #include "wui_tk/host_yasl.h"
 #include "wui_tk/icons.h"
 
+#include "font/internal/shared.h"
+
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <threads.h>
 
 static const char *resolve_system_ttf(bool bold) {
     static const char *const k_reg[] = {
@@ -47,6 +50,29 @@ static const char *resolve_system_ttf(bool bold) {
         }
     }
     return NULL;
+}
+
+/* Clearing the shared font system also disables its system fallback, which leaves it in the state
+ * of a font system created with WUI_TK_FONT_SYS_DISABLE_SYSTEM_FONTS and without faces. */
+static wui_tk_font_system *empty_shared_fonts(void) {
+    wui_tk_font_shared_system_destroy();
+    wui_tk_font_system *fonts = wui_tk_font_shared_system();
+    assert(fonts != NULL);
+    wui_tk_font_system_clear(fonts);
+    return fonts;
+}
+
+/* Waits for the shared font system's system-font scan and lets the next frame poll apply its
+ * result. Finishing the scan discards cached fallback placeholders and advances the font epoch,
+ * which invalidates cached slices, so tests that assert slice caching settle the scan first. */
+static void settle_shared_font_scan(void) {
+    wui_tk_font_system *fonts = wui_tk_font_shared_system();
+    assert(fonts != NULL);
+    for (int i = 0; i < 1000 && !wui_tk_font_system_scan_is_ready(fonts); i++) {
+        thrd_sleep(&(struct timespec){ .tv_nsec = 10 * 1000 * 1000 }, NULL);
+    }
+    assert(wui_tk_font_system_scan_is_ready(fonts));
+    wui_tk_font_shared_begin_frame(0.0f);
 }
 
 static const char *inter_regular_path(void) {
@@ -279,7 +305,7 @@ static void run_4scale_audits(wui_tk_font_system *fonts, bool with_ttf) {
     wui_tk_palette pal = wui_tk_palette_preset(WUI_TK_THEME_DARK);
     wui_tk_imm_ctx imm = {0};
     wui_tk_scene scene = {0};
-    assert(wui_tk_imm_init(&imm, &pal, NULL, fonts) == WUI_TK_OK);
+    assert(wui_tk_imm_init(&imm, &pal, NULL) == WUI_TK_OK);
 
     for (size_t si = 0u; si < WUI_TK_AUDIT_SCALE_COUNT; si++) {
         float sc = scales[si];
@@ -329,7 +355,7 @@ static void run_4scale_audits(wui_tk_font_system *fonts, bool with_ttf) {
         assert(wui_tk_imm_end_frame(&imm) == WUI_TK_OK);
 
         wui_tk_centering_audit ca = {0};
-        assert(wui_tk_audit_centering(&scene, fonts, sc, NULL, &ca) == WUI_TK_OK);
+        assert(wui_tk_audit_centering(&scene, sc, NULL, &ca) == WUI_TK_OK);
         if (ca.off_center_count != 0u) {
             wui_tk_str js = wui_tk_audit_centering_to_json(&ca, wui_tk_imm_frame_arena(&imm));
             fprintf(stderr, "Centering failure (with_ttf=%d scale=%.2f):\n%.*s\n",
@@ -350,7 +376,7 @@ static void run_4scale_audits(wui_tk_font_system *fonts, bool with_ttf) {
         wui_tk_button_size_audit_destroy(&ba);
 
         wui_tk_scene_lint_report lint = {0};
-        assert(wui_tk_audit_scene_lint(&scene, fonts, NULL, &lint) == WUI_TK_OK);
+        assert(wui_tk_audit_scene_lint(&scene, NULL, &lint) == WUI_TK_OK);
         assert(lint.item_count == 0u);
         wui_tk_scene_lint_report_destroy(&lint);
     }
@@ -360,9 +386,7 @@ static void run_4scale_audits(wui_tk_font_system *fonts, bool with_ttf) {
 }
 
 static void test_fallback_icon_centering(const char *reg_path) {
-    wui_tk_font_system_desc desc = { .flags = WUI_TK_FONT_SYS_DISABLE_SYSTEM_FONTS };
-    wui_tk_font_system *fonts = wui_tk_font_system_create(&desc);
-    assert(fonts != NULL);
+    wui_tk_font_system *fonts = empty_shared_fonts();
     const wui_tk_codepoint_range excluded = { WUI_TK_ICON_FIRST_CP, WUI_TK_ICON_LAST_CP };
     /* Shift the text cap center away from the built-in fallback baseline. */
     const wui_tk_font_source_desc source = {
@@ -384,12 +408,12 @@ static void test_fallback_icon_centering(const char *reg_path) {
         float max_error = 0.5f / dpr + 1e-4f;
         wui_tk_slice slice = {0};
         assert(wui_tk_slice_reset(&slice, viewport) == WUI_TK_OK);
-        assert(wui_tk_paint_button(&slice, NULL, &metrics, fonts, frame,
+        assert(wui_tk_paint_button(&slice, NULL, &metrics, frame,
             WUI_TK_LIT(WUI_TK_ICON_PLAY " Play"), WUI_TK_STATE_NONE) == WUI_TK_OK);
 
         const wui_tk_slice *slices[] = { &slice };
         wui_tk_centering_audit painted = {0};
-        assert(wui_tk_audit_centering_slices(slices, 1u, fonts, 2.0f, NULL, &painted) == WUI_TK_OK);
+        assert(wui_tk_audit_centering_slices(slices, 1u, 2.0f, NULL, &painted) == WUI_TK_OK);
         assert(painted.item_count == 1u);
         assert(!wui_tk_rect2f_is_empty(painted.items[0].measurement.icon_visual));
         assert(fabsf(painted.items[0].measurement.icon_offset_y) <= max_error);
@@ -399,7 +423,7 @@ static void test_fallback_icon_centering(const char *reg_path) {
         assert(wui_tk_scene_reset(&scene, viewport) == WUI_TK_OK);
         assert(wui_tk_slice_commit(&scene, &slice) == WUI_TK_OK);
         wui_tk_centering_audit reshaped = {0};
-        assert(wui_tk_audit_centering(&scene, fonts, 2.0f, NULL, &reshaped) == WUI_TK_OK);
+        assert(wui_tk_audit_centering(&scene, 2.0f, NULL, &reshaped) == WUI_TK_OK);
         assert(reshaped.item_count == 1u);
         assert(!wui_tk_rect2f_is_empty(reshaped.items[0].measurement.icon_visual));
         assert(fabsf(reshaped.items[0].measurement.icon_offset_y) <= max_error);
@@ -407,17 +431,14 @@ static void test_fallback_icon_centering(const char *reg_path) {
         wui_tk_scene_destroy(&scene);
         wui_tk_slice_destroy(&slice);
     }
-    wui_tk_font_system_destroy(fonts);
+    wui_tk_font_shared_system_destroy();
 }
 
 static void test_4scale_audits_font5x7_and_ttf(void) {
     /* 1. Built-in 5x7 fallback (no external TTF loaded). */
-    wui_tk_font_system_desc desc = {0};
-    desc.flags = WUI_TK_FONT_SYS_DISABLE_SYSTEM_FONTS;
-    wui_tk_font_system *fallback_fonts = wui_tk_font_system_create(&desc);
-    assert(fallback_fonts != NULL);
+    wui_tk_font_system *fallback_fonts = empty_shared_fonts();
     run_4scale_audits(fallback_fonts, false);
-    wui_tk_font_system_destroy(fallback_fonts);
+    wui_tk_font_shared_system_destroy();
 
     /* 2. Real regular/bold TTF (+ optional Lucide.ttf when WUI_TK_TEST_LUCIDE_TTF is set). */
     const char *reg_path = inter_regular_path();
@@ -427,8 +448,7 @@ static void test_4scale_audits_font5x7_and_ttf(void) {
         test_fallback_icon_centering(reg_path);
     }
     if (reg_path != NULL && bold_path != NULL) {
-        wui_tk_font_system *ttf_fonts = wui_tk_font_system_create(&desc);
-        assert(ttf_fonts != NULL);
+        wui_tk_font_system *ttf_fonts = empty_shared_fonts();
         assert(wui_tk_font_add_file(
             ttf_fonts, WUI_TK_FONT_REGULAR, wui_tk_cstr(reg_path), NULL, NULL) == WUI_TK_OK);
         assert(wui_tk_font_add_file(
@@ -442,7 +462,7 @@ static void test_4scale_audits_font5x7_and_ttf(void) {
         }
 
         run_4scale_audits(ttf_fonts, true);
-        wui_tk_font_system_destroy(ttf_fonts);
+        wui_tk_font_shared_system_destroy();
     }
 }
 
@@ -509,7 +529,7 @@ static void test_retained_view_css_look_and_slice_node(void) {
 
     /* Build declarative flex-box view with WUI_TK_NODE_SLICE embedding wui_tk_imm. */
     wui_tk_imm_ctx imm = {0};
-    assert(wui_tk_imm_init(&imm, wui_tk_look_palette(&look), &m, NULL) == WUI_TK_OK);
+    assert(wui_tk_imm_init(&imm, wui_tk_look_palette(&look), &m) == WUI_TK_OK);
 
     slice_embed_state state = {0};
     wui_tk_node_desc children[3];
@@ -547,7 +567,7 @@ static void test_retained_view_css_look_and_slice_node(void) {
     struct wui_tk_surface *surface = wui_tk_surface_create(NULL);
     assert(surface != NULL);
     wui_tk_surface_set_sheet(surface, sheet);
-    wui_tk_surface_set_theme(surface, wui_tk_look_palette(&look), &m, NULL);
+    wui_tk_surface_set_theme(surface, wui_tk_look_palette(&look), &m);
     wui_tk_surface_resize(surface, wui_tk_vec2i_make(640, 480));
     assert(wui_tk_surface_set_root(surface, wui_tk_view_root(view)));
 
@@ -590,6 +610,8 @@ static void test_retained_view_css_look_and_slice_node(void) {
     wui_tk_view_destroy(view);
     wui_tk_imm_destroy(&imm);
     wui_tk_look_destroy(&look);
+    /* wui_tk_imm_init() created the shared font system; later tests start without it. */
+    wui_tk_font_shared_system_destroy();
 }
 
 static void test_input_script_parsing_and_timing(void) {
@@ -862,7 +884,7 @@ static void test_imm_v002_widgets_popups_dragdrop_zoom_and_dialog(void) {
     wui_tk_palette pal = wui_tk_palette_preset(WUI_TK_THEME_DARK);
     wui_tk_metrics metrics = wui_tk_metrics_default(1.0f);
     wui_tk_imm_ctx imm = {0};
-    assert(wui_tk_imm_init(&imm, &pal, &metrics, NULL) == WUI_TK_OK);
+    assert(wui_tk_imm_init(&imm, &pal, &metrics) == WUI_TK_OK);
     wui_tk_imm_set_display_size(&imm, wui_tk_vec2f_make(900.0f, 600.0f), 1.0f);
     wui_tk_imm_set_motion_preset(&imm, WUI_TK_MOTION_OFF);
     wui_tk_imm_set_current(&imm);
@@ -984,6 +1006,8 @@ static void test_imm_v002_widgets_popups_dragdrop_zoom_and_dialog(void) {
     wui_tk_scene_destroy(&scene);
     wui_tk_imm_set_current(NULL);
     wui_tk_imm_destroy(&imm);
+    /* wui_tk_imm_init() created the shared font system; later tests start without it. */
+    wui_tk_font_shared_system_destroy();
 }
 
 static void test_host_sdl3_pacer_and_yasl_stub(void) {
@@ -1060,7 +1084,8 @@ static void test_v002_css_fkeys_scroll_text_and_slice_meta(void) {
     wui_tk_palette pal = wui_tk_palette_preset(WUI_TK_THEME_DARK);
     wui_tk_metrics metrics = wui_tk_metrics_default(1.0f);
     wui_tk_imm_ctx imm = {0};
-    assert(wui_tk_imm_init(&imm, &pal, &metrics, NULL) == WUI_TK_OK);
+    assert(wui_tk_imm_init(&imm, &pal, &metrics) == WUI_TK_OK);
+    settle_shared_font_scan();
     wui_tk_imm_set_display_size(&imm, wui_tk_vec2f_make(800.0f, 600.0f), 1.0f);
     wui_tk_imm_set_motion_preset(&imm, WUI_TK_MOTION_SNAPPY);
 
@@ -1172,13 +1197,15 @@ static void test_v002_css_fkeys_scroll_text_and_slice_meta(void) {
 
     wui_tk_scene_destroy(&scene);
     wui_tk_imm_destroy(&imm);
+    /* wui_tk_imm_init() created the shared font system; later tests start without it. */
+    wui_tk_font_shared_system_destroy();
 }
 
 static void test_popup_opening_click_persistence(void) {
     wui_tk_palette pal = wui_tk_palette_preset(WUI_TK_THEME_DARK);
     wui_tk_metrics metrics = wui_tk_metrics_default(1.0f);
     wui_tk_imm_ctx imm = {0};
-    assert(wui_tk_imm_init(&imm, &pal, &metrics, NULL) == WUI_TK_OK);
+    assert(wui_tk_imm_init(&imm, &pal, &metrics) == WUI_TK_OK);
     wui_tk_imm_set_display_size(&imm, wui_tk_vec2f_make(800.0f, 600.0f), 1.0f);
 
     wui_tk_scene scene = {0};
@@ -1274,13 +1301,15 @@ static void test_popup_opening_click_persistence(void) {
 
     wui_tk_scene_destroy(&scene);
     wui_tk_imm_destroy(&imm);
+    /* wui_tk_imm_init() created the shared font system; later tests start without it. */
+    wui_tk_font_shared_system_destroy();
 }
 
 static void test_text_field_focus_and_deactivation_lifecycle(void) {
     wui_tk_palette pal = wui_tk_palette_preset(WUI_TK_THEME_DARK);
     wui_tk_imm_ctx imm = {0};
     wui_tk_scene scene = {0};
-    assert(wui_tk_imm_init(&imm, &pal, NULL, NULL) == WUI_TK_OK);
+    assert(wui_tk_imm_init(&imm, &pal, NULL) == WUI_TK_OK);
     wui_tk_rect2f vp = wui_tk_rect2f_make(0.0f, 0.0f, 640.0f, 360.0f);
 
     char storage[64] = "Title";
@@ -1451,6 +1480,8 @@ static void test_text_field_focus_and_deactivation_lifecycle(void) {
 
     wui_tk_scene_destroy(&scene);
     wui_tk_imm_destroy(&imm);
+    /* wui_tk_imm_init() created the shared font system; later tests start without it. */
+    wui_tk_font_shared_system_destroy();
 }
 
 int main(void) {

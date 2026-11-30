@@ -44,34 +44,32 @@ typedef struct wui_tk_parsed_label {
  * Never reads raw.data when raw.len == 0. */
 WUI_TK_EXPORT wui_tk_parsed_label wui_tk_split_label(wui_tk_str raw);
 
-/* Returns cap-center distance from line top in logical pixels using fonts or 5x7 fallback when NULL. */
+/* Returns cap-center distance from line top in logical pixels using the shared font system, or the 5x7 bitmap font when no shared font system exists. */
 WUI_TK_EXPORT float wui_tk_ui_cap_center(
-    wui_tk_font_system *fonts,
     wui_tk_font_role role,
     float font_size_px);
 
-/* Measures utf8 width and height in logical pixels using fonts or 5x7 fallback when NULL. */
+/* Measures utf8 width and height in logical pixels using the shared font system, or the 5x7 bitmap font when no shared font system exists. */
 WUI_TK_EXPORT wui_tk_vec2f wui_tk_ui_measure_text(
-    wui_tk_font_system *fonts,
     wui_tk_font_role role,
     float font_size_px,
     wui_tk_str utf8,
     float wrap_width_px);
 
 /* Measures the standard width and frame height of a button with label.
- * Uses default 1.0 metrics when metrics is NULL and 5x7 fallback when fonts is NULL. */
+ * Uses default 1.0 metrics when metrics is NULL, and measures the label with
+ * the shared font system, or the 5x7 bitmap font when no shared font system exists. */
 WUI_TK_EXPORT wui_tk_vec2f wui_tk_measure_button(
     const wui_tk_metrics *metrics,
-    wui_tk_font_system *fonts,
     wui_tk_str label,
     bool primary);
 
-/* Paints single-line text centered vertically at frame.y + frame.height * 0.5f using wui_tk_font_cap_center.
+/* Paints single-line text centered vertically at frame.y + frame.height * 0.5f on the cap height
+ * of the shared font system, or the 5x7 bitmap font when no shared font system exists.
  * Centers horizontally using shaped glyph ink bounds when center_x is true. */
 WUI_TK_EXPORT wui_tk_status wui_tk_paint_aligned_text(
     wui_tk_slice *slice,
     const wui_tk_metrics *metrics,
-    wui_tk_font_system *fonts,
     wui_tk_rect2f frame,
     wui_tk_str text,
     wui_tk_font_role role,
@@ -85,7 +83,6 @@ WUI_TK_EXPORT wui_tk_status wui_tk_paint_button(
     wui_tk_slice *slice,
     const wui_tk_palette *palette,
     const wui_tk_metrics *metrics,
-    wui_tk_font_system *fonts,
     wui_tk_rect2f rect,
     wui_tk_str label,
     uint32_t state_flags);
@@ -95,7 +92,6 @@ WUI_TK_EXPORT wui_tk_status wui_tk_paint_icon_button(
     wui_tk_slice *slice,
     const wui_tk_palette *palette,
     const wui_tk_metrics *metrics,
-    wui_tk_font_system *fonts,
     wui_tk_rect2f rect,
     wui_tk_str icon_utf8,
     uint32_t state_flags);
@@ -105,7 +101,6 @@ WUI_TK_EXPORT wui_tk_status wui_tk_paint_checkbox(
     wui_tk_slice *slice,
     const wui_tk_palette *palette,
     const wui_tk_metrics *metrics,
-    wui_tk_font_system *fonts,
     wui_tk_rect2f rect,
     wui_tk_str label,
     uint32_t state_flags);
@@ -115,7 +110,6 @@ WUI_TK_EXPORT wui_tk_status wui_tk_paint_input(
     wui_tk_slice *slice,
     const wui_tk_palette *palette,
     const wui_tk_metrics *metrics,
-    wui_tk_font_system *fonts,
     wui_tk_rect2f rect,
     wui_tk_str text,
     wui_tk_str placeholder,
@@ -129,7 +123,6 @@ WUI_TK_EXPORT wui_tk_status wui_tk_paint_tab(
     wui_tk_slice *slice,
     const wui_tk_palette *palette,
     const wui_tk_metrics *metrics,
-    wui_tk_font_system *fonts,
     wui_tk_rect2f rect,
     wui_tk_str label,
     uint32_t state_flags);
@@ -139,7 +132,6 @@ WUI_TK_EXPORT wui_tk_status wui_tk_paint_menu_item(
     wui_tk_slice *slice,
     const wui_tk_palette *palette,
     const wui_tk_metrics *metrics,
-    wui_tk_font_system *fonts,
     wui_tk_rect2f rect,
     wui_tk_str label,
     wui_tk_str shortcut,
@@ -161,7 +153,6 @@ WUI_TK_EXPORT wui_tk_status wui_tk_paint_scrub_box(
     wui_tk_slice *slice,
     const wui_tk_palette *palette,
     const wui_tk_metrics *metrics,
-    wui_tk_font_system *fonts,
     wui_tk_rect2f rect,
     wui_tk_str display_text,
     char axis_letter,
@@ -172,7 +163,6 @@ WUI_TK_EXPORT wui_tk_status wui_tk_paint_tree_row(
     wui_tk_slice *slice,
     const wui_tk_palette *palette,
     const wui_tk_metrics *metrics,
-    wui_tk_font_system *fonts,
     wui_tk_rect2f rect,
     wui_tk_str label,
     wui_tk_str folder_icon_utf8,
@@ -183,7 +173,6 @@ WUI_TK_EXPORT wui_tk_status wui_tk_paint_tooltip(
     wui_tk_slice *slice,
     const wui_tk_palette *palette,
     const wui_tk_metrics *metrics,
-    wui_tk_font_system *fonts,
     wui_tk_rect2f rect,
     wui_tk_str text);
 

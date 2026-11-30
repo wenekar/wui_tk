@@ -679,9 +679,8 @@ inline void begin_windows_frame(
     uint32_t now_ms,
     wui_tk_motion_preset motion_preset,
     const wui_tk_palette &palette,
-    const wui_tk_metrics &metrics,
-    wui_tk_font_system *fonts) noexcept {
-    wui_tk_dialog_begin_windows_frame(dt_seconds, now_ms, motion_preset, &palette, &metrics, fonts);
+    const wui_tk_metrics &metrics) noexcept {
+    wui_tk_dialog_begin_windows_frame(dt_seconds, now_ms, motion_preset, &palette, &metrics);
 }
 
 [[nodiscard]] inline std::span<const wui_tk_dialog_scene_view> end_windows_frame() noexcept {

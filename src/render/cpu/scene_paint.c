@@ -510,7 +510,6 @@ static void paint_cpu_gradient_op(
 wui_tk_status wui_tk_render_scene_cpu(
     const wui_tk_scene *scene,
     const wui_tk_glyph_atlas_view *atlas,
-    struct wui_tk_font_system *fonts,
     uint32_t *out_xrgb,
     int32_t width,
     int32_t height,
@@ -519,7 +518,6 @@ wui_tk_status wui_tk_render_scene_cpu(
     wui_tk_color clear,
     float dpr,
     uint32_t frame_time_ms) {
-    (void)fonts;
     if (!scene || !out_xrgb || width <= 0 || height <= 0 || stride_pixels < width) {
         return WUI_TK_ERR_INVALID_ARG;
     }
@@ -562,7 +560,7 @@ wui_tk_status wui_tk_render_scene_cpu(
     }
     if (has_px_ops) {
         wui_tk_render_scene_cpu_clipped(
-            scene, NULL, fonts, out_xrgb, width, height, stride_pixels, target);
+            scene, NULL, out_xrgb, width, height, stride_pixels, target);
     }
 
     return WUI_TK_OK;
@@ -1323,13 +1321,11 @@ static bool px_op_outside_clip(
 void wui_tk_render_scene_cpu_clipped(
     const wui_tk_scene *scene,
     struct wui_tk_font_instance *ui_font,
-    struct wui_tk_font_system *fonts,
     uint32_t *out_xrgb,
     int32_t width,
     int32_t height,
     int32_t stride_pixels,
     wui_tk_rect2i clip) {
-    (void)fonts;
     if (!out_xrgb || !wui_tk_scene_is_valid(scene) ||
         width <= 0 || height <= 0 || stride_pixels < width) {
         return;
@@ -1439,7 +1435,6 @@ void wui_tk_render_scene_cpu_clipped(
 wui_tk_status wui_tk_render_scene_cpu_rgba8(
     const wui_tk_scene *scene,
     const wui_tk_glyph_atlas_view *atlas,
-    struct wui_tk_font_system *fonts,
     uint8_t *out_rgba8,
     int32_t width,
     int32_t height,
@@ -1460,7 +1455,7 @@ wui_tk_status wui_tk_render_scene_cpu_rgba8(
         return WUI_TK_ERR_OUT_OF_MEMORY;
     }
     wui_tk_status st = wui_tk_render_scene_cpu(
-        scene, atlas, fonts, tmp, width, height, width, paint_clip, clear, dpr, frame_time_ms);
+        scene, atlas, tmp, width, height, width, paint_clip, clear, dpr, frame_time_ms);
     if (st == WUI_TK_OK) {
         for (int32_t y = 0; y < height; y++) {
             uint8_t *dst = out_rgba8 + (size_t)y * (size_t)stride_bytes;

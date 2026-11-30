@@ -222,12 +222,6 @@ wui_tk_widget *wui_tk_yasl_ui_root(wui_tk_yasl_window *w)
     return ui ? &ui->root : NULL;
 }
 
-wui_tk_font_instance *wui_tk_yasl_ui_font(const wui_tk_yasl_window *w)
-{
-    const struct wui_tk_yasl_ui *ui = wui_tk_yasl_ui_of(w);
-    return ui ? ui->ui_font : NULL;
-}
-
 void *wui_tk_yasl_ui_content(const wui_tk_yasl_window *w)
 {
     const struct wui_tk_yasl_ui *ui = wui_tk_yasl_ui_of(w);

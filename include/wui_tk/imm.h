@@ -266,22 +266,24 @@ WUI_TK_EXPORT void wui_tk_imm_set_current(wui_tk_imm_ctx *ctx);
 
 /* ---- Context Lifecycle, Display, Theme & Frame Flow ---- */
 
+/* Initializes ctx with palette and metrics and creates the shared font system, which renders the
+ * text of every immediate-mode context, when it does not exist. */
 WUI_TK_EXPORT wui_tk_status wui_tk_imm_init(
     wui_tk_imm_ctx *ctx,
     const wui_tk_palette *palette,
-    const wui_tk_metrics *metrics,
-    wui_tk_font_system *fonts);
+    const wui_tk_metrics *metrics);
 
 WUI_TK_EXPORT void wui_tk_imm_destroy(wui_tk_imm_ctx *ctx);
 WUI_TK_EXPORT void wui_tk_imm_set_palette(wui_tk_imm_ctx *ctx, const wui_tk_palette *palette);
 WUI_TK_EXPORT wui_tk_palette wui_tk_imm_palette(const wui_tk_imm_ctx *ctx);
 WUI_TK_EXPORT void wui_tk_imm_set_metrics(wui_tk_imm_ctx *ctx, const wui_tk_metrics *metrics);
 WUI_TK_EXPORT wui_tk_metrics wui_tk_imm_metrics(const wui_tk_imm_ctx *ctx);
-WUI_TK_EXPORT void wui_tk_imm_set_fonts(wui_tk_imm_ctx *ctx, wui_tk_font_system *fonts);
-WUI_TK_EXPORT wui_tk_font_system *wui_tk_imm_fonts(const wui_tk_imm_ctx *ctx);
 WUI_TK_EXPORT void wui_tk_imm_set_clipboard(wui_tk_imm_ctx *ctx, const wui_tk_imm_clipboard_hooks *hooks);
 
 WUI_TK_EXPORT void wui_tk_imm_set_viewport_id(wui_tk_imm_ctx *ctx, uint32_t viewport_id);
+/* Sets the logical display size and device pixel ratio of ctx, and applies dpr (clamped to
+ * [0.5, 8.0]) to the shared font system. Every context shares that font system, so contexts on
+ * displays with different ratios rasterize glyphs at the ratio applied last. */
 WUI_TK_EXPORT void wui_tk_imm_set_display_size(wui_tk_imm_ctx *ctx, wui_tk_vec2f logical_size, float dpr);
 WUI_TK_EXPORT wui_tk_vec2f wui_tk_imm_display_size(const wui_tk_imm_ctx *ctx);
 WUI_TK_EXPORT float wui_tk_imm_device_pixel_ratio(const wui_tk_imm_ctx *ctx);

@@ -316,7 +316,6 @@ typedef struct wui_tk_grid_cursor {
 
 /* Frame composition payload passed to wui_tk_renderer_draw_grid(). */
 typedef struct wui_tk_grid_frame {
-    struct wui_tk_font_system *fonts;
     const wui_tk_grid_view *grid;
     const wui_tk_scene *graphics;
     const wui_tk_scene *behind_text;

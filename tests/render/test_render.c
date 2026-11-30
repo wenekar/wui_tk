@@ -9,6 +9,7 @@
 #include "wui_tk/scene.h"
 
 #include "base/png.h"
+#include "font/internal/shared.h"
 
 #include <assert.h>
 #include <math.h>
@@ -497,6 +498,16 @@ static const char *resolve_render_ttf(const char *env_name, bool bold, bool *out
     return NULL;
 }
 
+/* Clearing the shared font system also disables its system fallback, which leaves it in the state
+ * of a newly created font system without faces. */
+static wui_tk_font_system *empty_shared_fonts(void) {
+    wui_tk_font_shared_system_destroy();
+    wui_tk_font_system *fonts = wui_tk_font_shared_system();
+    assert(fonts != NULL);
+    wui_tk_font_system_clear(fonts);
+    return fonts;
+}
+
 static void test_sequence1_12px_bold_gpu_crispness_and_capture(wui_tk_gpu_context *ctx) {
     bool bold_is_inter = false;
     const char *bold_path = resolve_render_ttf("WUI_TK_TEST_INTER_BOLD_TTF", true, &bold_is_inter);
@@ -504,12 +515,9 @@ static void test_sequence1_12px_bold_gpu_crispness_and_capture(wui_tk_gpu_contex
         return;
     }
 
-    wui_tk_font_system_desc fdesc = {
-        .device_pixel_ratio = 1.0f,
-        .aa_mode = WUI_TK_FONT_AA_AUTO
-    };
-    wui_tk_font_system *fonts = wui_tk_font_system_create(&fdesc);
-    assert(fonts != NULL);
+    wui_tk_font_system *fonts = empty_shared_fonts();
+    wui_tk_font_set_hint_style(fonts, WUI_TK_FONT_HINT_AUTO);
+    wui_tk_font_set_aa_mode(fonts, WUI_TK_FONT_AA_AUTO);
     assert(wui_tk_font_add_file(
         fonts, WUI_TK_FONT_BOLD, wui_tk_cstr(bold_path), NULL, NULL) == WUI_TK_OK);
 
@@ -534,7 +542,7 @@ static void test_sequence1_12px_bold_gpu_crispness_and_capture(wui_tk_gpu_contex
         &scene_frac, glyphs, count, wui_tk_rgb(230, 232, 236)) == WUI_TK_OK);
     assert(wui_tk_scene_pop_xform(&scene_frac) == WUI_TK_OK);
 
-    assert(wui_tk_gpu_sync_font_atlas(ctx, fonts) == WUI_TK_OK);
+    assert(wui_tk_gpu_sync_font_atlas(ctx) == WUI_TK_OK);
 
     const uint32_t W = 128u, H = 32u;
     size_t bytes = (size_t)W * (size_t)H * 4u;
@@ -580,7 +588,7 @@ static void test_sequence1_12px_bold_gpu_crispness_and_capture(wui_tk_gpu_contex
     wui_tk_scene_destroy(&scene_id);
     wui_tk_scene_destroy(&scene_frac);
     wui_tk_arena_destroy(&arena);
-    wui_tk_font_system_destroy(fonts);
+    wui_tk_font_shared_system_destroy();
 }
 
 static void test_no_stem_darkening_srgb_symmetry_and_subpx(wui_tk_gpu_context *ctx) {
@@ -589,13 +597,9 @@ static void test_no_stem_darkening_srgb_symmetry_and_subpx(wui_tk_gpu_context *c
         return;
     }
 
-    wui_tk_font_system_desc fdesc = {
-        .device_pixel_ratio = 1.0f,
-        .hint_style = WUI_TK_FONT_HINT_NONE,
-        .aa_mode = WUI_TK_FONT_AA_RGB,
-    };
-    wui_tk_font_system *fonts = wui_tk_font_system_create(&fdesc);
-    assert(fonts != NULL);
+    wui_tk_font_system *fonts = empty_shared_fonts();
+    wui_tk_font_set_hint_style(fonts, WUI_TK_FONT_HINT_NONE);
+    wui_tk_font_set_aa_mode(fonts, WUI_TK_FONT_AA_RGB);
     assert(wui_tk_font_add_file(
         fonts, WUI_TK_FONT_REGULAR, wui_tk_cstr(reg_path), NULL, NULL) == WUI_TK_OK);
 
@@ -631,7 +635,7 @@ static void test_no_stem_darkening_srgb_symmetry_and_subpx(wui_tk_gpu_context *c
     assert(wui_tk_scene_reset(&light_scene, wui_tk_rect2f_make(0.0f, 0.0f, (float)W, (float)H)) == WUI_TK_OK);
     assert(wui_tk_scene_add_shaped_glyphs(&light_scene, glyphs, count, light_fg) == WUI_TK_OK);
 
-    assert(wui_tk_gpu_sync_font_atlas(ctx, fonts) == WUI_TK_OK);
+    assert(wui_tk_gpu_sync_font_atlas(ctx) == WUI_TK_OK);
     assert(wui_tk_gpu_render_offscreen_at(ctx, &dark_scene, W, H, 1.0f, dark_bg, 0u, dark_px, bytes) == WUI_TK_OK);
     assert(wui_tk_gpu_render_offscreen_at(ctx, &light_scene, W, H, 1.0f, light_bg, 0u, light_px, bytes) == WUI_TK_OK);
 
@@ -686,7 +690,7 @@ static void test_no_stem_darkening_srgb_symmetry_and_subpx(wui_tk_gpu_context *c
     wui_tk_scene_destroy(&dark_scene);
     wui_tk_scene_destroy(&light_scene);
     wui_tk_arena_destroy(&arena);
-    wui_tk_font_system_destroy(fonts);
+    wui_tk_font_shared_system_destroy();
 }
 
 typedef struct frame_wait_thread_args {

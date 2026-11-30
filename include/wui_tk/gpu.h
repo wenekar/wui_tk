@@ -22,7 +22,6 @@ typedef struct wui_tk_gpu_target wui_tk_gpu_target;
 /* Forward declarations for font atlas and cell-grid helpers. */
 struct wui_tk_damage;
 struct wui_tk_font_instance;
-struct wui_tk_font_system;
 struct wui_tk_framebuffer;
 struct wui_tk_grid_surface;
 struct wui_tk_grid_view;
@@ -231,9 +230,10 @@ WUI_TK_EXPORT bool wui_tk_gpu_is_image_valid(
 WUI_TK_EXPORT wui_tk_status wui_tk_gpu_sync_glyph_atlas(
     wui_tk_gpu_context *ctx, const wui_tk_glyph_atlas_view *atlas);
 
-/* Synchronizes both R8 and RGBA8 glyph atlases from fonts into ctx and marks upload_serial uploaded. */
-WUI_TK_EXPORT wui_tk_status wui_tk_gpu_sync_font_atlas(
-    wui_tk_gpu_context *ctx, struct wui_tk_font_system *fonts);
+/* Synchronizes both R8 and RGBA8 glyph atlases of the shared font system into ctx and marks
+ * upload_serial uploaded. Returns WUI_TK_OK without work when no shared font system exists.
+ * Errors: WUI_TK_ERR_INVALID_ARG when ctx is NULL. */
+WUI_TK_EXPORT wui_tk_status wui_tk_gpu_sync_font_atlas(wui_tk_gpu_context *ctx);
 
 /* Copies peak_count 16-bit waveform samples into ctx for GPU SSBO binding during scene draws. */
 WUI_TK_EXPORT wui_tk_status wui_tk_gpu_upload_waveform_peaks(
@@ -310,7 +310,6 @@ typedef enum wui_tk_gpu_grid_status {
 
 /* Borrowed cell-grid and pixel-space UI frame payload passed to wui_tk_gpu_draw_grid_frame(). */
 typedef struct wui_tk_gpu_grid_frame {
-    struct wui_tk_font_system *fonts;
     const struct wui_tk_grid_view *grid;
     const wui_tk_scene *graphics;
     const wui_tk_scene *behind_text;

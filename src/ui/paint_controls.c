@@ -3,6 +3,7 @@
 #include "wui_tk/ui.h"
 
 #include "base/unicode.h"
+#include "font/internal/shared.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -126,8 +127,9 @@ wui_tk_parsed_label wui_tk_split_label(wui_tk_str raw) {
     return out;
 }
 
-float wui_tk_ui_cap_center(wui_tk_font_system *fonts, wui_tk_font_role role, float font_size_px) {
+float wui_tk_ui_cap_center(wui_tk_font_role role, float font_size_px) {
     float sz = font_size_px > 0.0f ? font_size_px : WUI_TK_FONT_DEFAULT_SIZE_PX;
+    wui_tk_font_system *fonts = wui_tk_font_shared_system_peek();
     if (fonts) {
         return wui_tk_font_cap_center(fonts, (uint32_t)role, sz);
     }
@@ -135,7 +137,6 @@ float wui_tk_ui_cap_center(wui_tk_font_system *fonts, wui_tk_font_role role, flo
 }
 
 wui_tk_vec2f wui_tk_ui_measure_text(
-    wui_tk_font_system *fonts,
     wui_tk_font_role role,
     float font_size_px,
     wui_tk_str utf8,
@@ -144,6 +145,7 @@ wui_tk_vec2f wui_tk_ui_measure_text(
     if (wui_tk_str_is_empty(utf8)) {
         return wui_tk_vec2f_make(0.0f, sz);
     }
+    wui_tk_font_system *fonts = wui_tk_font_shared_system_peek();
     if (fonts) {
         wui_tk_text_bounds bounds;
         memset(&bounds, 0, sizeof(bounds));
@@ -156,7 +158,6 @@ wui_tk_vec2f wui_tk_ui_measure_text(
 
 wui_tk_vec2f wui_tk_measure_button(
     const wui_tk_metrics *metrics,
-    wui_tk_font_system *fonts,
     wui_tk_str label,
     bool primary) {
     wui_tk_metrics m = ui_effective_metrics(metrics);
@@ -164,7 +165,7 @@ wui_tk_vec2f wui_tk_measure_button(
     wui_tk_font_role role = primary ? WUI_TK_FONT_BOLD : WUI_TK_FONT_REGULAR;
     float scaled_size = ui_roundf(ui_px(&m, m.body_size));
     float pad_x = primary ? ui_roundf(ui_px(&m, 16.0f)) : ui_roundf(ui_px(&m, m.frame_padding_x));
-    wui_tk_vec2f text_sz = wui_tk_ui_measure_text(fonts, role, scaled_size, parsed.display, 0.0f);
+    wui_tk_vec2f text_sz = wui_tk_ui_measure_text(role, scaled_size, parsed.display, 0.0f);
     float width = ceilf(text_sz.x) + pad_x * 2.0f;
     float height = wui_tk_metrics_frame_height(&m);
     return wui_tk_vec2f_make(width, height);
@@ -173,7 +174,6 @@ wui_tk_vec2f wui_tk_measure_button(
 wui_tk_status wui_tk_paint_aligned_text(
     wui_tk_slice *slice,
     const wui_tk_metrics *metrics,
-    wui_tk_font_system *fonts,
     wui_tk_rect2f frame,
     wui_tk_str text,
     wui_tk_font_role role,
@@ -189,8 +189,8 @@ wui_tk_status wui_tk_paint_aligned_text(
 
     wui_tk_metrics m = ui_effective_metrics(metrics);
     float sz = font_size_px > 0.0f ? font_size_px : ui_roundf(ui_px(&m, m.body_size));
-    float cap_center = wui_tk_ui_cap_center(fonts, role, sz);
-    wui_tk_vec2f measured = wui_tk_ui_measure_text(fonts, role, sz, text, 0.0f);
+    float cap_center = wui_tk_ui_cap_center(role, sz);
+    wui_tk_vec2f measured = wui_tk_ui_measure_text(role, sz, text, 0.0f);
 
     float min_ink_x = 1e9f;
     float max_ink_x = -1e9f;
@@ -203,6 +203,7 @@ wui_tk_status wui_tk_paint_aligned_text(
     wui_tk_shaped_glyph *glyphs = NULL;
     uint32_t total = 0u;
 
+    wui_tk_font_system *fonts = wui_tk_font_shared_system_peek();
     if (fonts) {
         glyphs = stack_glyphs;
         uint32_t cap = (uint32_t)(sizeof(stack_glyphs) / sizeof(stack_glyphs[0]));
@@ -322,7 +323,6 @@ wui_tk_status wui_tk_paint_button(
     wui_tk_slice *slice,
     const wui_tk_palette *palette,
     const wui_tk_metrics *metrics,
-    wui_tk_font_system *fonts,
     wui_tk_rect2f rect,
     wui_tk_str label,
     uint32_t state_flags) {
@@ -369,14 +369,13 @@ wui_tk_status wui_tk_paint_button(
     wui_tk_font_role role = primary ? WUI_TK_FONT_BOLD : WUI_TK_FONT_REGULAR;
     float font_px = ui_roundf(ui_px(&m, m.body_size));
     return wui_tk_paint_aligned_text(
-        slice, &m, fonts, rect, parsed.display, role, font_px, text_color, true);
+        slice, &m, rect, parsed.display, role, font_px, text_color, true);
 }
 
 wui_tk_status wui_tk_paint_icon_button(
     wui_tk_slice *slice,
     const wui_tk_palette *palette,
     const wui_tk_metrics *metrics,
-    wui_tk_font_system *fonts,
     wui_tk_rect2f rect,
     wui_tk_str icon_utf8,
     uint32_t state_flags) {
@@ -420,14 +419,13 @@ wui_tk_status wui_tk_paint_icon_button(
     }
 
     return wui_tk_paint_aligned_text(
-        slice, &m, fonts, rect, icon_utf8, WUI_TK_FONT_REGULAR, icon_px, icon_color, true);
+        slice, &m, rect, icon_utf8, WUI_TK_FONT_REGULAR, icon_px, icon_color, true);
 }
 
 wui_tk_status wui_tk_paint_checkbox(
     wui_tk_slice *slice,
     const wui_tk_palette *palette,
     const wui_tk_metrics *metrics,
-    wui_tk_font_system *fonts,
     wui_tk_rect2f rect,
     wui_tk_str label,
     uint32_t state_flags) {
@@ -465,7 +463,7 @@ wui_tk_status wui_tk_paint_checkbox(
         float icon_px = ui_roundf(ui_px(&m, m.small_size));
         wui_tk_color check_col = ui_dim_if_disabled(wui_tk_rgb(255u, 255u, 255u), state_flags);
         st = wui_tk_paint_aligned_text(
-            slice, &m, fonts, box_rect, WUI_TK_LIT(WUI_TK_ICON_CHECK),
+            slice, &m, box_rect, WUI_TK_LIT(WUI_TK_ICON_CHECK),
             WUI_TK_FONT_REGULAR, icon_px, check_col, true);
         if (st != WUI_TK_OK) {
             return st;
@@ -482,7 +480,7 @@ wui_tk_status wui_tk_paint_checkbox(
         wui_tk_color text_col = disabled ? pal.text_muted : pal.text_primary;
         float font_px = ui_roundf(ui_px(&m, m.body_size));
         st = wui_tk_paint_aligned_text(
-            slice, &m, fonts, label_frame, parsed.display,
+            slice, &m, label_frame, parsed.display,
             WUI_TK_FONT_REGULAR, font_px, text_col, false);
     }
     return st;
@@ -492,7 +490,6 @@ wui_tk_status wui_tk_paint_input(
     wui_tk_slice *slice,
     const wui_tk_palette *palette,
     const wui_tk_metrics *metrics,
-    wui_tk_font_system *fonts,
     wui_tk_rect2f rect,
     wui_tk_str text,
     wui_tk_str placeholder,
@@ -533,7 +530,7 @@ wui_tk_status wui_tk_paint_input(
     }
 
     float font_px = ui_roundf(ui_px(&m, m.body_size));
-    float cap_center = wui_tk_ui_cap_center(fonts, WUI_TK_FONT_REGULAR, font_px);
+    float cap_center = wui_tk_ui_cap_center(WUI_TK_FONT_REGULAR, font_px);
     float origin_x = text_clip.x - scroll_x;
     float line_top = (rect.y + rect.height * 0.5f) - cap_center;
 
@@ -543,9 +540,9 @@ wui_tk_status wui_tk_paint_input(
         if (s0 > text.len) s0 = text.len;
         if (s1 > text.len) s1 = text.len;
         float x0 = origin_x + wui_tk_ui_measure_text(
-            fonts, WUI_TK_FONT_REGULAR, font_px, wui_tk_str_slice(text, 0u, s0), 0.0f).x;
+            WUI_TK_FONT_REGULAR, font_px, wui_tk_str_slice(text, 0u, s0), 0.0f).x;
         float x1 = origin_x + wui_tk_ui_measure_text(
-            fonts, WUI_TK_FONT_REGULAR, font_px, wui_tk_str_slice(text, 0u, s1), 0.0f).x;
+            WUI_TK_FONT_REGULAR, font_px, wui_tk_str_slice(text, 0u, s1), 0.0f).x;
         if (x1 > x0) {
             wui_tk_rect2f sel_rect = wui_tk_rect2f_make(
                 x0, rect.y + ui_px(&m, 3.0f), x1 - x0, wui_tk_max_f(1.0f, rect.height - ui_px(&m, 6.0f)));
@@ -557,13 +554,13 @@ wui_tk_status wui_tk_paint_input(
 
     if (wui_tk_str_is_empty(text)) {
         if (!wui_tk_str_is_empty(placeholder)) {
-            wui_tk_vec2f psz = wui_tk_ui_measure_text(fonts, WUI_TK_FONT_REGULAR, font_px, placeholder, 0.0f);
+            wui_tk_vec2f psz = wui_tk_ui_measure_text(WUI_TK_FONT_REGULAR, font_px, placeholder, 0.0f);
             (void)wui_tk_slice_add_text_run(
                 slice, wui_tk_rect2f_make(origin_x, line_top, psz.x, psz.y),
                 placeholder, WUI_TK_FONT_REGULAR, font_px, 0.0f, pal.text_muted);
         }
     } else {
-        wui_tk_vec2f tsz = wui_tk_ui_measure_text(fonts, WUI_TK_FONT_REGULAR, font_px, text, 0.0f);
+        wui_tk_vec2f tsz = wui_tk_ui_measure_text(WUI_TK_FONT_REGULAR, font_px, text, 0.0f);
         wui_tk_color tcol = disabled ? pal.text_muted : pal.text_primary;
         (void)wui_tk_slice_add_text_run(
             slice, wui_tk_rect2f_make(origin_x, line_top, tsz.x, tsz.y),
@@ -573,7 +570,7 @@ wui_tk_status wui_tk_paint_input(
     if (focused && !disabled) {
         size_t clamped = cursor_byte <= text.len ? cursor_byte : text.len;
         float cx = origin_x + (clamped > 0u
-            ? wui_tk_ui_measure_text(fonts, WUI_TK_FONT_REGULAR, font_px, wui_tk_str_slice(text, 0u, clamped), 0.0f).x
+            ? wui_tk_ui_measure_text(WUI_TK_FONT_REGULAR, font_px, wui_tk_str_slice(text, 0u, clamped), 0.0f).x
             : 0.0f);
         float caret_w = wui_tk_max_f(1.0f, ui_roundf(m.scale));
         float caret_top = rect.y + ui_px(&m, 4.0f);
@@ -590,7 +587,6 @@ wui_tk_status wui_tk_paint_tab(
     wui_tk_slice *slice,
     const wui_tk_palette *palette,
     const wui_tk_metrics *metrics,
-    wui_tk_font_system *fonts,
     wui_tk_rect2f rect,
     wui_tk_str label,
     uint32_t state_flags) {
@@ -632,14 +628,13 @@ wui_tk_status wui_tk_paint_tab(
         : (selected ? pal.text_primary : pal.text_secondary);
     float font_px = ui_roundf(ui_px(&m, m.body_size));
     return wui_tk_paint_aligned_text(
-        slice, &m, fonts, rect, parsed.display, WUI_TK_FONT_REGULAR, font_px, text_col, true);
+        slice, &m, rect, parsed.display, WUI_TK_FONT_REGULAR, font_px, text_col, true);
 }
 
 wui_tk_status wui_tk_paint_menu_item(
     wui_tk_slice *slice,
     const wui_tk_palette *palette,
     const wui_tk_metrics *metrics,
-    wui_tk_font_system *fonts,
     wui_tk_rect2f rect,
     wui_tk_str label,
     wui_tk_str shortcut,
@@ -666,7 +661,7 @@ wui_tk_status wui_tk_paint_menu_item(
     if (checked) {
         wui_tk_rect2f check_frame = wui_tk_rect2f_make(rect.x, rect.y, check_gutter, rect.height);
         st = wui_tk_paint_aligned_text(
-            slice, &m, fonts, check_frame, WUI_TK_LIT(WUI_TK_ICON_CHECK),
+            slice, &m, check_frame, WUI_TK_LIT(WUI_TK_ICON_CHECK),
             WUI_TK_FONT_REGULAR, ui_roundf(ui_px(&m, m.small_size)), pal.accent, true);
         if (st != WUI_TK_OK) {
             return st;
@@ -682,20 +677,20 @@ wui_tk_status wui_tk_paint_menu_item(
         wui_tk_max_f(0.0f, rect.width - check_gutter - right_pad),
         rect.height);
     st = wui_tk_paint_aligned_text(
-        slice, &m, fonts, label_frame, parsed.display, WUI_TK_FONT_REGULAR, font_px, text_col, false);
+        slice, &m, label_frame, parsed.display, WUI_TK_FONT_REGULAR, font_px, text_col, false);
     if (st != WUI_TK_OK) {
         return st;
     }
 
     if (!wui_tk_str_is_empty(shortcut)) {
-        wui_tk_vec2f sc_sz = wui_tk_ui_measure_text(fonts, WUI_TK_FONT_REGULAR, font_px, shortcut, 0.0f);
+        wui_tk_vec2f sc_sz = wui_tk_ui_measure_text(WUI_TK_FONT_REGULAR, font_px, shortcut, 0.0f);
         wui_tk_rect2f sc_frame = wui_tk_rect2f_make(
             rect.x + rect.width - right_pad - sc_sz.x,
             rect.y,
             sc_sz.x,
             rect.height);
         st = wui_tk_paint_aligned_text(
-            slice, &m, fonts, sc_frame, shortcut, WUI_TK_FONT_REGULAR, font_px, pal.text_muted, false);
+            slice, &m, sc_frame, shortcut, WUI_TK_FONT_REGULAR, font_px, pal.text_muted, false);
     }
     return st;
 }
@@ -764,7 +759,6 @@ wui_tk_status wui_tk_paint_scrub_box(
     wui_tk_slice *slice,
     const wui_tk_palette *palette,
     const wui_tk_metrics *metrics,
-    wui_tk_font_system *fonts,
     wui_tk_rect2f rect,
     wui_tk_str display_text,
     char axis_letter,
@@ -797,7 +791,7 @@ wui_tk_status wui_tk_paint_scrub_box(
     float font_px = ui_roundf(ui_px(&m, m.body_size));
     wui_tk_color text_col = disabled ? pal.text_muted : (active ? pal.accent_hover : pal.text_primary);
     st = wui_tk_paint_aligned_text(
-        slice, &m, fonts, rect, display_text, WUI_TK_FONT_REGULAR, font_px, text_col, true);
+        slice, &m, rect, display_text, WUI_TK_FONT_REGULAR, font_px, text_col, true);
     if (st != WUI_TK_OK) {
         return st;
     }
@@ -807,13 +801,13 @@ wui_tk_status wui_tk_paint_scrub_box(
         buf[0] = axis_letter;
         buf[1] = '\0';
         wui_tk_str axis_str = wui_tk_str_from(buf, 1u);
-        float letter_w = wui_tk_ui_measure_text(fonts, WUI_TK_FONT_REGULAR, font_px, axis_str, 0.0f).x;
+        float letter_w = wui_tk_ui_measure_text(WUI_TK_FONT_REGULAR, font_px, axis_str, 0.0f).x;
         if (rect.width * 0.5f >= letter_w * 3.0f) {
             float pad = ui_px(&m, 5.0f);
             wui_tk_rect2f axis_frame = wui_tk_rect2f_make(
                 rect.x + pad, rect.y, wui_tk_max_f(0.0f, rect.width - pad), rect.height);
             st = wui_tk_paint_aligned_text(
-                slice, &m, fonts, axis_frame, axis_str, WUI_TK_FONT_REGULAR, font_px, pal.text_muted, false);
+                slice, &m, axis_frame, axis_str, WUI_TK_FONT_REGULAR, font_px, pal.text_muted, false);
             if (st != WUI_TK_OK) {
                 return st;
             }
@@ -838,7 +832,6 @@ wui_tk_status wui_tk_paint_tree_row(
     wui_tk_slice *slice,
     const wui_tk_palette *palette,
     const wui_tk_metrics *metrics,
-    wui_tk_font_system *fonts,
     wui_tk_rect2f rect,
     wui_tk_str label,
     wui_tk_str folder_icon_utf8,
@@ -880,7 +873,7 @@ wui_tk_status wui_tk_paint_tree_row(
     float icon_x = rect.x + ui_px(&m, 16.0f);
     float icon_w = ui_px(&m, 16.0f);
     st = wui_tk_paint_aligned_text(
-        slice, &m, fonts,
+        slice, &m,
         wui_tk_rect2f_make(icon_x, rect.y, icon_w, rect.height),
         icon, WUI_TK_FONT_REGULAR, font_px, pal.text_secondary, true);
     if (st != WUI_TK_OK) {
@@ -892,14 +885,13 @@ wui_tk_status wui_tk_paint_tree_row(
         rect.x + text_off, rect.y, wui_tk_max_f(0.0f, rect.width - text_off), rect.height);
     wui_tk_color text_col = disabled ? pal.text_muted : pal.text_primary;
     return wui_tk_paint_aligned_text(
-        slice, &m, fonts, label_frame, parsed.display, WUI_TK_FONT_REGULAR, font_px, text_col, false);
+        slice, &m, label_frame, parsed.display, WUI_TK_FONT_REGULAR, font_px, text_col, false);
 }
 
 wui_tk_status wui_tk_paint_tooltip(
     wui_tk_slice *slice,
     const wui_tk_palette *palette,
     const wui_tk_metrics *metrics,
-    wui_tk_font_system *fonts,
     wui_tk_rect2f rect,
     wui_tk_str text) {
     if (!slice) {
@@ -929,7 +921,7 @@ wui_tk_status wui_tk_paint_tooltip(
     float pad_y = ui_px(&m, 5.0f);
     float font_px = ui_roundf(ui_px(&m, m.small_size));
     float wrap_w = wui_tk_max_f(1.0f, rect.width - pad_x * 2.0f);
-    wui_tk_vec2f sz = wui_tk_ui_measure_text(fonts, WUI_TK_FONT_REGULAR, font_px, text, wrap_w);
+    wui_tk_vec2f sz = wui_tk_ui_measure_text(WUI_TK_FONT_REGULAR, font_px, text, wrap_w);
     return wui_tk_slice_add_text_run(
         slice,
         wui_tk_rect2f_make(rect.x + pad_x, rect.y + pad_y, sz.x, sz.y),

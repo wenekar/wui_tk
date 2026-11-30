@@ -237,8 +237,10 @@ static void test_imm_dsl_full_ergonomics(void) {
     Theme::Apply(1.25f);
     assert(Theme::GetScale() == 1.25f);
     assert(Theme::GetFrameHeight() > 23.0f);
-    Theme::LoadFonts();
+    ImmContext font_owner;
+    assert(font_owner.init() == WUI_TK_OK);
     assert(Theme::GetCapCenter(UiFontRole::Regular, 14.0f) > 0.0f);
+    assert(GetCapCenter(UiFontRole::Regular, 14.0f) == Theme::GetCapCenter(UiFontRole::Regular, 14.0f));
     Theme::Set(def_pal);
     Theme::Apply(1.0f);
 
@@ -452,17 +454,20 @@ static void test_imm_dsl_full_ergonomics(void) {
 static void test_v002_autoedit_parity(void) {
     using namespace wui_tk;
 
-    Theme::LoadFonts();
-    Theme::SetDevicePixelRatio(2.0f);
-    assert(std::abs(Theme::GetDevicePixelRatio() - 2.0f) < 1e-4f);
-    const Vec2 measured = Theme::MeasureText(UiFontRole::Regular, 13.0f, "Hello");
-    assert(measured.X >= 0.0f && measured.Y >= 0.0f);
-    const auto g = Theme::FindGlyph(UiFontRole::Regular, 13.0f, U'H', true);
-    assert(g.has_value());
-    Theme::SetDevicePixelRatio(1.0f);
-
     UiContext *prev_ctx = GetCurrentUiContext();
     UiContext ui;
+    ui.SetDisplaySize({ 1280.0f, 800.0f }, 1.0f);
+    const uint64_t font_epoch = GetFontFallbackEpoch();
+    ui.SetDisplaySize({ 1280.0f, 800.0f }, 2.0f);
+    assert(std::abs(ui.GetDevicePixelRatio() - 2.0f) < 1e-4f);
+    assert(Theme::GetFontFallbackEpoch() > font_epoch);
+    const Vec2 measured = Theme::MeasureText(UiFontRole::Regular, 13.0f, "Hello");
+    assert(measured.X > 0.0f && measured.Y > 0.0f);
+    assert(MeasureText(UiFontRole::Regular, 13.0f, "Hello").X == measured.X);
+    /* Empty bytes fail attachment, which leaves the roles unchanged. */
+    assert(AddEngineFont(UiFontRole::Bold, {}, 13.0f) == Theme::GetBoldFont());
+    assert(AddEngineFont(UiFontRole::Icon, {}, 13.0f, UiFontSourceSettings{ true, true, {}, {} }) ==
+           Theme::GetRegularFont());
     ui.SetDisplaySize({ 1280.0f, 800.0f }, 1.0f);
     ui.SetMotionPreset(UiMotionPreset::Snappy);
     SetCurrentUiContext(&ui);
@@ -760,5 +765,8 @@ int main(void) {
     test_imm_dsl_full_ergonomics();
     test_v002_autoedit_parity();
     test_v002_popup_keys_and_double_click_regressions();
+    /* Immediate-mode contexts create the shared font system; shutdown releases it and its
+     * fontconfig reference before exit. */
+    wui_tk_cell_font_shutdown();
     return 0;
 }

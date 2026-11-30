@@ -1289,7 +1289,6 @@ typedef struct wui_tk_surface_impl {
     wui_tk_style_context style;
     wui_tk_palette palette;
     wui_tk_metrics metrics;
-    wui_tk_font_system *fonts;
     uint64_t deadline;
     uint64_t anim_deadline;
     uint64_t now_ms;
@@ -1348,8 +1347,7 @@ WUI_TK_EXPORT void wui_tk_surface_set_overlay_sheet(struct wui_tk_surface *surfa
 WUI_TK_EXPORT void wui_tk_surface_set_theme(
     struct wui_tk_surface *surface,
     const wui_tk_palette *palette,
-    const wui_tk_metrics *metrics,
-    wui_tk_font_system *fonts);
+    const wui_tk_metrics *metrics);
 WUI_TK_EXPORT void wui_tk_surface_set_scale(struct wui_tk_surface *surface, wui_tk_css_scale_ctx scale);
 WUI_TK_EXPORT wui_tk_css_scale_ctx wui_tk_surface_scale(const struct wui_tk_surface *surface);
 WUI_TK_EXPORT void wui_tk_surface_resize(struct wui_tk_surface *surface, wui_tk_vec2i viewport);

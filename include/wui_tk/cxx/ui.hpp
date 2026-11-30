@@ -336,11 +336,8 @@ public:
     void set_overlay_sheet(const wui_tk_css_sheet *sheet) noexcept {
         wui_tk_surface_set_overlay_sheet(m_surface, sheet);
     }
-    void set_theme(
-        const wui_tk_palette *palette,
-        const wui_tk_metrics *metrics,
-        wui_tk_font_system *fonts) noexcept {
-        wui_tk_surface_set_theme(m_surface, palette, metrics, fonts);
+    void set_theme(const wui_tk_palette *palette, const wui_tk_metrics *metrics) noexcept {
+        wui_tk_surface_set_theme(m_surface, palette, metrics);
     }
     void set_scale(wui_tk_css_scale_ctx scale) noexcept { wui_tk_surface_set_scale(m_surface, scale); }
     void resize(wui_tk_vec2i viewport) noexcept { wui_tk_surface_resize(m_surface, viewport); }
@@ -386,9 +383,8 @@ public:
 
     [[nodiscard]] wui_tk_status init(
         const wui_tk_palette *palette = nullptr,
-        const wui_tk_metrics *metrics = nullptr,
-        wui_tk_font_system *fonts = nullptr) noexcept {
-        return wui_tk_imm_init(&m_ctx, palette, metrics, fonts);
+        const wui_tk_metrics *metrics = nullptr) noexcept {
+        return wui_tk_imm_init(&m_ctx, palette, metrics);
     }
 
     void destroy() noexcept { wui_tk_imm_destroy(&m_ctx); }
@@ -397,8 +393,6 @@ public:
     [[nodiscard]] wui_tk_palette palette() const noexcept { return wui_tk_imm_palette(&m_ctx); }
     void set_metrics(const wui_tk_metrics &metrics) noexcept { wui_tk_imm_set_metrics(&m_ctx, &metrics); }
     [[nodiscard]] wui_tk_metrics metrics() const noexcept { return wui_tk_imm_metrics(&m_ctx); }
-    void set_fonts(wui_tk_font_system *fonts) noexcept { wui_tk_imm_set_fonts(&m_ctx, fonts); }
-    [[nodiscard]] wui_tk_font_system *fonts() const noexcept { return wui_tk_imm_fonts(&m_ctx); }
     void set_clipboard(const wui_tk_imm_clipboard_hooks &hooks) noexcept {
         wui_tk_imm_set_clipboard(&m_ctx, &hooks);
     }
@@ -798,17 +792,14 @@ namespace audit {
     return wui_tk_centering_tolerance_for_scale(scale);
 }
 
-inline void prepare(wui_tk_font_system *fonts, float scale) noexcept {
-    wui_tk_audit_prepare(fonts, scale);
-}
+inline void prepare(float scale) noexcept { wui_tk_audit_prepare(scale); }
 
 [[nodiscard]] inline wui_tk_status centering(
     const wui_tk_scene *scene,
-    wui_tk_font_system *fonts,
     float scale,
     CenteringAudit &out_audit,
     wui_tk_arena *arena = nullptr) noexcept {
-    return wui_tk_audit_centering(scene, fonts, scale, arena, out_audit.raw());
+    return wui_tk_audit_centering(scene, scale, arena, out_audit.raw());
 }
 
 [[nodiscard]] inline wui_tk_status centering_imm(
@@ -829,10 +820,9 @@ inline void prepare(wui_tk_font_system *fonts, float scale) noexcept {
 
 [[nodiscard]] inline wui_tk_status scene_lint(
     const wui_tk_scene *scene,
-    wui_tk_font_system *fonts,
     SceneLintReport &out_report,
     wui_tk_arena *arena = nullptr) noexcept {
-    return wui_tk_audit_scene_lint(scene, fonts, arena, out_report.raw());
+    return wui_tk_audit_scene_lint(scene, arena, out_report.raw());
 }
 
 } /* namespace audit */

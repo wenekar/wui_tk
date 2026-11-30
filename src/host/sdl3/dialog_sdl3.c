@@ -88,7 +88,6 @@ static struct {
     wui_tk_motion_preset last_motion;
     wui_tk_palette last_palette;
     wui_tk_metrics last_metrics;
-    wui_tk_font_system *last_fonts;
 } g_dlg = { 0 };
 
 static float dlgsdl3_px(const wui_tk_imm_ctx *ctx, float v) {
@@ -297,7 +296,7 @@ static bool dlgsdl3_create_secondary_window(
     wui_tk_palette fallback_pal = wui_tk_theme_get();
     wui_tk_metrics fallback_met = wui_tk_theme_metrics();
     (void)wui_tk_imm_init(
-        &st->ctx, pal ? pal : &fallback_pal, met ? met : &fallback_met, g_dlg.last_fonts);
+        &st->ctx, pal ? pal : &fallback_pal, met ? met : &fallback_met);
     wui_tk_imm_set_viewport_id(&st->ctx, st->viewport_id);
     wui_tk_imm_set_clipboard(&st->ctx, &(wui_tk_imm_clipboard_hooks){0});
     wui_tk_imm_clipboard_hooks clip = wui_tk_host_sdl3_clipboard_hooks();
@@ -543,7 +542,7 @@ bool wui_tk_dialog_begin(
         wui_tk_slice *msl = wui_tk_imm_active_slice(caller);
         if (msl) {
             (void)wui_tk_paint_aligned_text(
-                msl, &met, wui_tk_imm_fonts(caller),
+                msl, &met,
                 wui_tk_rect2f_make(bar.x + pad_x, bar.y, wui_tk_max_f(1.0f, bar.width - pad_x * 2.0f), bar.height),
                 title, WUI_TK_FONT_BOLD, fsz, pal.text_primary, false);
         }
@@ -789,8 +788,7 @@ void wui_tk_dialog_begin_windows_frame(
     uint32_t now_ms,
     wui_tk_motion_preset motion_preset,
     const wui_tk_palette *palette,
-    const wui_tk_metrics *metrics,
-    wui_tk_font_system *fonts) {
+    const wui_tk_metrics *metrics) {
     g_dlg.window_frame_index++;
     g_dlg.last_dt_s = dt_seconds;
     g_dlg.last_now_ms = now_ms;
@@ -799,7 +797,6 @@ void wui_tk_dialog_begin_windows_frame(
     else g_dlg.last_palette = wui_tk_theme_get();
     if (metrics && metrics->scale > 0.0f && metrics->body_size > 0.0f) g_dlg.last_metrics = *metrics;
     else g_dlg.last_metrics = wui_tk_theme_metrics();
-    g_dlg.last_fonts = fonts;
 
     if (!g_dlg.enabled) {
         return;
@@ -821,7 +818,6 @@ void wui_tk_dialog_begin_windows_frame(
             st->last_dpr = dpr;
             wui_tk_imm_set_palette(&st->ctx, &g_dlg.last_palette);
             wui_tk_imm_set_metrics(&st->ctx, &g_dlg.last_metrics);
-            wui_tk_imm_set_fonts(&st->ctx, fonts);
             wui_tk_imm_set_motion_preset(&st->ctx, motion_preset);
 
             wui_tk_imm_input inp = {0};

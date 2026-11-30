@@ -44,7 +44,7 @@ static void test_blend_modes_and_blend_rect(void) {
                    &s, wui_tk_rect2f_make(0.0f, 0.0f, (float)W, (float)H), &st) == WUI_TK_OK);
         uint32_t out[W * H];
         fill_px(out, W * H, 0xFF0000FFu);
-        wui_tk_render_scene_cpu_clipped(&s, fi, NULL, out, W, H, W, wui_tk_rect2i_make(0, 0, W, H));
+        wui_tk_render_scene_cpu_clipped(&s, fi, out, W, H, W, wui_tk_rect2i_make(0, 0, W, H));
         wui_tk_scene_destroy(&s);
         for (int p = 0; p < W * H; p++) {
             assert(out[p] == cases[i].want);
@@ -74,7 +74,7 @@ static void test_blend_modes_and_blend_rect(void) {
             uint32_t out[W * H];
             fill_px(out, W * H, 0xFF0000FFu);
             wui_tk_render_scene_cpu_clipped(
-                &s, fi, NULL, out, W, H, W, wui_tk_rect2i_make(0, 0, W, H));
+                &s, fi, out, W, H, W, wui_tk_rect2i_make(0, 0, W, H));
             wui_tk_scene_destroy(&s);
             for (int p = 0; p < W * H; p++) {
                 int x = p % W, y = p / W;
@@ -115,7 +115,7 @@ static void test_image_shapes_text_and_gradients(void) {
 
     uint32_t out[40 * 40];
     fill_px(out, 40 * 40, 0xFF000000u);
-    wui_tk_render_scene_cpu_clipped(&s, fi, NULL, out, 40, 40, 40, wui_tk_rect2i_make(0, 0, 40, 40));
+    wui_tk_render_scene_cpu_clipped(&s, fi, out, 40, 40, 40, wui_tk_rect2i_make(0, 0, 40, 40));
     assert(out[0 * 40 + 0] == 0xFF000000u);
     assert(out[1 * 40 + 1] == 0xFFA0B0C0u);
     assert((out[6 * 40 + 18] & 0x00FF00u) > 0u);
@@ -137,7 +137,7 @@ static void test_image_shapes_text_and_gradients(void) {
                from_argb(0xFFFF0000u), from_argb(0xFF0000FFu), NULL) == WUI_TK_OK);
     uint32_t gpx[16];
     fill_px(gpx, 16, 0u);
-    wui_tk_render_scene_cpu_clipped(&s, fi, NULL, gpx, 4, 4, 4, wui_tk_rect2i_make(0, 0, 4, 4));
+    wui_tk_render_scene_cpu_clipped(&s, fi, gpx, 4, 4, 4, wui_tk_rect2i_make(0, 0, 4, 4));
     assert(gpx[0] == 0xFFDF0020u);
     assert(gpx[3] == 0xFF2000DFu);
     wui_tk_scene_destroy(&s);
@@ -148,7 +148,7 @@ static void test_image_shapes_text_and_gradients(void) {
                wui_tk_vec2f_make(0.5f, 0.5f), 0.25f,
                from_argb(0xFFFF0000u), from_argb(0xFF0000FFu), NULL) == WUI_TK_OK);
     fill_px(gpx, 16, 0u);
-    wui_tk_render_scene_cpu_clipped(&s, fi, NULL, gpx, 4, 4, 4, wui_tk_rect2i_make(0, 0, 4, 4));
+    wui_tk_render_scene_cpu_clipped(&s, fi, gpx, 4, 4, 4, wui_tk_rect2i_make(0, 0, 4, 4));
     assert(gpx[0] == 0xFFFF0000u);
     for (int i = 1; i < 16; i++) {
         assert(gpx[i] == 0xFF0000FFu);

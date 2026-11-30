@@ -1128,7 +1128,7 @@ bool wui_tk_menu_popup_begin_title(wui_tk_menu_popup *menu, wui_tk_imm_ctx *imm,
         if (sl) {
             float fsz = floorf(m.body_size * s + 0.5f);
             (void)wui_tk_paint_aligned_text(
-                sl, &m, wui_tk_imm_fonts(imm),
+                sl, &m,
                 wui_tk_rect2f_make(rect.x + pad_x, rect.y, wui_tk_max_f(1.0f, rect.width - pad_x * 2.0f), rect.height),
                 parsed.display, wui_tk_imm_font_role(imm), fsz, pal.text_primary, false);
         }
@@ -1145,7 +1145,7 @@ bool wui_tk_menu_popup_begin_title(wui_tk_menu_popup *menu, wui_tk_imm_ctx *imm,
     if (sl) {
         float fsz = floorf(m.body_size * s + 0.5f);
         (void)wui_tk_paint_aligned_text(
-            sl, &m, NULL,
+            sl, &m,
             wui_tk_rect2f_make(rect.x + pad_x, rect.y, wui_tk_max_f(1.0f, rect.width - pad_x * 2.0f), rect.height),
             parsed.display, wui_tk_imm_font_role(imm), fsz, pal.text_primary, false);
     }
@@ -1270,7 +1270,7 @@ void wui_tk_menu_popup_submenu(
         if (sl) {
             float fsz = floorf(m.body_size * s + 0.5f);
             (void)wui_tk_paint_aligned_text(
-                sl, &m, wui_tk_imm_fonts(imm),
+                sl, &m,
                 wui_tk_rect2f_make(rect.x + 8.0f * s, rect.y, wui_tk_max_f(1.0f, rect.width - 28.0f * s), rect.height),
                 parsed.display, wui_tk_imm_font_role(imm), fsz,
                 enabled ? pal.text_primary : pal.text_muted, false);

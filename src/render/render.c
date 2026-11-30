@@ -2,6 +2,7 @@
 
 #include "wui_tk/render.h"
 #include "wui_tk/font.h"
+#include "font/internal/shared.h"
 #ifdef WUI_TK_ENABLE_CPU_RENDER
 #include "render/cpu/isa.h"
 #endif
@@ -139,10 +140,13 @@ static wui_tk_glyph_atlas_view glyph_atlas_view_from_font(const wui_tk_glyph_atl
     return view;
 }
 
-wui_tk_status wui_tk_gpu_sync_font_atlas(
-    wui_tk_gpu_context *ctx, struct wui_tk_font_system *fonts) {
-    if (!ctx || !fonts) {
+wui_tk_status wui_tk_gpu_sync_font_atlas(wui_tk_gpu_context *ctx) {
+    if (!ctx) {
         return WUI_TK_ERR_INVALID_ARG;
+    }
+    wui_tk_font_system *fonts = wui_tk_font_shared_system_peek();
+    if (!fonts) {
+        return WUI_TK_OK;
     }
     wui_tk_glyph_atlas atlas;
     memset(&atlas, 0, sizeof(atlas));
@@ -176,10 +180,13 @@ wui_tk_status wui_tk_renderer_sync_glyph_atlas(
     return WUI_TK_OK;
 }
 
-wui_tk_status wui_tk_renderer_sync_font_atlas(
-    wui_tk_renderer *r, struct wui_tk_font_system *fonts) {
-    if (!r || !fonts) {
+wui_tk_status wui_tk_renderer_sync_font_atlas(wui_tk_renderer *r) {
+    if (!r) {
         return WUI_TK_ERR_INVALID_ARG;
+    }
+    wui_tk_font_system *fonts = wui_tk_font_shared_system_peek();
+    if (!fonts) {
+        return WUI_TK_OK;
     }
     wui_tk_glyph_atlas atlas;
     memset(&atlas, 0, sizeof(atlas));
@@ -214,7 +221,7 @@ wui_tk_status wui_tk_renderer_render_offscreen(
         return WUI_TK_ERR_INVALID_ARG;
     }
     return wui_tk_render_scene_cpu_rgba8(
-        scene, r->has_atlas ? &r->last_atlas : NULL, NULL,
+        scene, r->has_atlas ? &r->last_atlas : NULL,
         out_rgba8, (int32_t)width, (int32_t)height, (int32_t)width * 4,
         wui_tk_rect2i_make(0, 0, 0, 0), clear, dpr, frame_time_ms);
 #else

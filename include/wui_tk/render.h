@@ -17,8 +17,8 @@ extern "C" {
 /* Opaque unified renderer coordinating GPU context and optional CPU rasterization. */
 typedef struct wui_tk_renderer wui_tk_renderer;
 
-/* Optional forward declaration for font rasterization fallback. */
-struct wui_tk_font_system;
+/* Opaque cell-font instance that wui_tk_render_scene_cpu_clipped() draws cell text with. */
+struct wui_tk_font_instance;
 
 /* Runtime CPU SIMD dispatch level selectors. Zero selects the best supported ISA. */
 typedef enum wui_tk_render_isa {
@@ -79,9 +79,10 @@ WUI_TK_EXPORT int wui_tk_renderer_isa(const wui_tk_renderer *r);
 WUI_TK_EXPORT wui_tk_status wui_tk_renderer_sync_glyph_atlas(
     wui_tk_renderer *r, const wui_tk_glyph_atlas_view *atlas);
 
-/* Synchronizes both R8 and RGBA8 glyph atlases from fonts into r and marks upload_serial uploaded. */
-WUI_TK_EXPORT wui_tk_status wui_tk_renderer_sync_font_atlas(
-    wui_tk_renderer *r, struct wui_tk_font_system *fonts);
+/* Synchronizes both R8 and RGBA8 glyph atlases of the shared font system into r and marks
+ * upload_serial uploaded. Returns WUI_TK_OK without work when no shared font system exists.
+ * Errors: WUI_TK_ERR_INVALID_ARG when r is NULL. */
+WUI_TK_EXPORT wui_tk_status wui_tk_renderer_sync_font_atlas(wui_tk_renderer *r);
 
 /* Renders scene offscreen to straight-alpha sRGB RGBA8 bytes using GPU when available,
  * or CPU scene rasterization when compiled with WUI_TK_ENABLE_CPU_RENDER. */
@@ -114,11 +115,10 @@ WUI_TK_EXPORT wui_tk_str wui_tk_render_isa_name(int isa);
 
 /* Rasterizes scene on the CPU into a packed 0xAARRGGBB XRGB pixel buffer of width x height
  * pixels with row stride stride_pixels. Clamps drawing to paint_clip when non-empty.
- * Optional atlas and fonts may be NULL when no text or glyph instances appear. */
+ * Optional atlas may be NULL when no glyph instances appear. */
 WUI_TK_EXPORT wui_tk_status wui_tk_render_scene_cpu(
     const wui_tk_scene *scene,
     const wui_tk_glyph_atlas_view *atlas,
-    struct wui_tk_font_system *fonts,
     uint32_t *out_xrgb,
     int32_t width,
     int32_t height,
@@ -133,7 +133,6 @@ WUI_TK_EXPORT wui_tk_status wui_tk_render_scene_cpu(
 WUI_TK_EXPORT wui_tk_status wui_tk_render_scene_cpu_rgba8(
     const wui_tk_scene *scene,
     const wui_tk_glyph_atlas_view *atlas,
-    struct wui_tk_font_system *fonts,
     uint8_t *out_rgba8,
     int32_t width,
     int32_t height,
@@ -144,11 +143,11 @@ WUI_TK_EXPORT wui_tk_status wui_tk_render_scene_cpu_rgba8(
     uint32_t frame_time_ms);
 
 /* Paints pixel-space scene ops onto an existing 0xAARRGGBB pixel buffer without clearing,
- * clipped to clip (intersected with buffer bounds). Uses ui_font (or fonts default font). */
+ * clipped to clip (intersected with buffer bounds). Draws cell text with ui_font, or with the
+ * default cell-font instance when ui_font is NULL. */
 WUI_TK_EXPORT void wui_tk_render_scene_cpu_clipped(
     const wui_tk_scene *scene,
     struct wui_tk_font_instance *ui_font,
-    struct wui_tk_font_system *fonts,
     uint32_t *out_xrgb,
     int32_t width,
     int32_t height,

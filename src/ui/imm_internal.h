@@ -8,6 +8,7 @@
 #include "base/grow.h"
 #include "base/hash.h"
 #include "base/unicode.h"
+#include "font/internal/shared.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -219,7 +220,6 @@ typedef struct imm_ellipsize_slot {
 struct wui_tk_imm_impl {
     wui_tk_palette palette;
     wui_tk_metrics metrics;
-    wui_tk_font_system *fonts;
     wui_tk_imm_clipboard_hooks clipboard;
 
     wui_tk_vec2f display_size;

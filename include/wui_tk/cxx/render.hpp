@@ -1,4 +1,4 @@
-/* Header-only C++20 bindings for fonts, PresentedFrameWait, UI texture registry, and GPU/CPU render. */
+/* Header-only C++20 bindings for PresentedFrameWait, UI texture registry, and GPU/CPU render. */
 
 #ifndef WUI_TK_CXX_RENDER_HPP
 #define WUI_TK_CXX_RENDER_HPP
@@ -9,100 +9,10 @@
 #include "wui_tk/gpu.h"
 #include "wui_tk/render.h"
 
-#include <memory>
 #include <span>
 #include <string_view>
 
 namespace wui_tk {
-
-/* Owning RAII wrapper around wui_tk_font_system. */
-class FontSystem {
-public:
-    FontSystem() noexcept = default;
-    explicit FontSystem(const wui_tk_font_system_desc *desc) noexcept
-        : m_sys(wui_tk_font_system_create(desc)) {}
-    ~FontSystem() noexcept { wui_tk_font_system_destroy(m_sys); }
-
-    FontSystem(const FontSystem&) = delete;
-    FontSystem& operator=(const FontSystem&) = delete;
-
-    FontSystem(FontSystem&& other) noexcept : m_sys(other.m_sys) { other.m_sys = nullptr; }
-    FontSystem& operator=(FontSystem&& other) noexcept {
-        if (this != &other) {
-            wui_tk_font_system_destroy(m_sys);
-            m_sys = other.m_sys;
-            other.m_sys = nullptr;
-        }
-        return *this;
-    }
-
-    bool create(const wui_tk_font_system_desc *desc = nullptr) noexcept {
-        wui_tk_font_system_destroy(m_sys);
-        m_sys = wui_tk_font_system_create(desc);
-        return m_sys != nullptr;
-    }
-
-    explicit operator bool() const noexcept { return m_sys != nullptr; }
-
-    wui_tk_status add_file(
-        uint32_t role, std::string_view path,
-        const wui_tk_font_source_desc *desc = nullptr, wui_tk_font_face *out_face = nullptr) noexcept {
-        return wui_tk_font_add_file(m_sys, role, to_str(path), desc, out_face);
-    }
-
-    wui_tk_status enable_system_fallback(uint32_t role, uint32_t weight = 400u) noexcept {
-        return wui_tk_font_enable_system_fallback(m_sys, role, weight);
-    }
-
-    template <typename Fn>
-    void start_system_scan(Fn&& on_ready) {
-        auto *holder = new std::decay_t<Fn>(std::forward<Fn>(on_ready));
-        wui_tk_font_start_system_scan(
-            m_sys,
-            +[](void *ud) {
-                std::unique_ptr<std::decay_t<Fn>> fn(static_cast<std::decay_t<Fn> *>(ud));
-                (*fn)();
-            },
-            holder);
-    }
-
-    void start_system_scan(wui_tk_font_scan_wake_fn on_ready = nullptr, void *userdata = nullptr) noexcept {
-        wui_tk_font_start_system_scan(m_sys, on_ready, userdata);
-    }
-
-    bool poll_system_scan() noexcept { return wui_tk_font_poll_system_scan(m_sys); }
-    bool system_scan_is_ready() const noexcept { return wui_tk_font_system_scan_is_ready(m_sys); }
-    uint64_t fallback_epoch() const noexcept { return wui_tk_font_fallback_epoch(m_sys); }
-
-    void prepare_cap_metrics(float scale) noexcept { wui_tk_font_prepare_cap_metrics(m_sys, scale); }
-    bool discard_missing_glyphs() noexcept { return wui_tk_font_discard_missing_glyphs(m_sys); }
-
-    wui_tk_status find_glyph(
-        uint32_t role, float size_px, uint32_t cp, bool allow_fallback,
-        wui_tk_shaped_glyph &out_glyph) noexcept {
-        return wui_tk_font_find_glyph(m_sys, role, size_px, cp, allow_fallback, &out_glyph);
-    }
-
-    wui_tk_status measure_text(
-        uint32_t role, float size_px, std::string_view utf8,
-        wui_tk_text_bounds &out_bounds, float wrap_width_px = 0.0f) noexcept {
-        return wui_tk_font_measure_text(m_sys, role, size_px, to_str(utf8), wrap_width_px, &out_bounds);
-    }
-
-    float cap_center(uint32_t role, float size_px) noexcept {
-        return wui_tk_font_cap_center(m_sys, role, size_px);
-    }
-
-    float baseline(uint32_t role, float size_px) noexcept {
-        return wui_tk_font_baseline(m_sys, role, size_px);
-    }
-
-    wui_tk_font_system *raw() noexcept { return m_sys; }
-    const wui_tk_font_system *raw() const noexcept { return m_sys; }
-
-private:
-    wui_tk_font_system *m_sys = nullptr;
-};
 
 /* Thread-safe monotonically increasing presented-frame waiter (PresentedFrameWait). */
 class FrameWait {
@@ -268,9 +178,7 @@ public:
     void unbind_external_slot(uint8_t slot) noexcept { wui_tk_gpu_unbind_external_slot(m_ctx, slot); }
     void clear_external_slots() noexcept { wui_tk_gpu_clear_external_slots(m_ctx); }
 
-    wui_tk_status sync_font_atlas(FontSystem &fonts) noexcept {
-        return wui_tk_gpu_sync_font_atlas(m_ctx, fonts.raw());
-    }
+    wui_tk_status sync_font_atlas() noexcept { return wui_tk_gpu_sync_font_atlas(m_ctx); }
     wui_tk_status sync_ui_textures() noexcept { return wui_tk_gpu_sync_ui_textures(m_ctx); }
     wui_tk_image_handle lookup_ui_texture(uint64_t ui_texture_id) const noexcept {
         return wui_tk_gpu_lookup_ui_texture(m_ctx, ui_texture_id);
@@ -317,9 +225,7 @@ public:
     wui_tk_gpu_context *gpu() noexcept { return wui_tk_renderer_gpu(m_renderer); }
     int isa() const noexcept { return wui_tk_renderer_isa(m_renderer); }
 
-    wui_tk_status sync_font_atlas(FontSystem &fonts) noexcept {
-        return wui_tk_renderer_sync_font_atlas(m_renderer, fonts.raw());
-    }
+    wui_tk_status sync_font_atlas() noexcept { return wui_tk_renderer_sync_font_atlas(m_renderer); }
     wui_tk_status present_target(
         GpuTarget &target, const Scene &scene, float dpr, wui_tk_color clear, uint32_t ms) noexcept {
         return wui_tk_renderer_present_target(m_renderer, target.raw(), scene.raw(), dpr, clear, ms);

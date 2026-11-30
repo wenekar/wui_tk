@@ -1190,17 +1190,7 @@ private:
 
 namespace detail {
 
-struct FontSysDeleter {
-    void operator()(wui_tk_font_system *sys) const noexcept {
-        if (sys) {
-            wui_tk_font_system_destroy(sys);
-        }
-    }
-};
-
 struct SharedFontHolder {
-    std::unique_ptr<wui_tk_font_system, FontSysDeleter> owned;
-    wui_tk_font_system *external = nullptr;
     UiFont regular{ UiFontRole::Regular, "Regular", 400 };
     UiFont bold{ UiFontRole::Bold, "Bold", 700 };
 };
@@ -1288,33 +1278,6 @@ inline constexpr float FramePaddingX = 10.0f;
 inline constexpr float FramePaddingY = 5.0f;
 inline constexpr float FrameRounding = 5.0f;
 
-inline void SetSharedFonts(wui_tk_font_system *fonts) noexcept {
-    detail::shared_font_state().external = fonts;
-    if (wui_tk_imm_ctx *cur = wui_tk_imm_current()) {
-        wui_tk_imm_set_fonts(cur, fonts ? fonts : detail::shared_font_state().owned.get());
-    }
-}
-
-[[nodiscard]] inline wui_tk_font_system *GetSharedFonts() noexcept {
-    auto &st = detail::shared_font_state();
-    if (st.external) {
-        return st.external;
-    }
-    if (!st.owned) {
-        wui_tk_font_system_desc desc{};
-        desc.device_pixel_ratio = 1.0f;
-        st.owned.reset(wui_tk_font_system_create(&desc));
-    }
-    return st.owned.get();
-}
-
-inline void LoadFonts() noexcept {
-    wui_tk_font_system *sys = GetSharedFonts();
-    if (wui_tk_imm_ctx *cur = wui_tk_imm_current()) {
-        wui_tk_imm_set_fonts(cur, sys);
-    }
-}
-
 [[nodiscard]] inline const UiFont *GetRegularFont() noexcept {
     return &detail::shared_font_state().regular;
 }
@@ -1351,60 +1314,46 @@ inline void Apply(float scale) noexcept {
     return FromWuiColor(wui_tk_color_lerp(ToWuiColor(color), ToWuiColor(ColorWhite), amount));
 }
 
+/* Returns the cap-center distance from the line top in logical pixels for role at scaledSizePx,
+ * using the shared font system, or the 5x7 bitmap font when no shared font system exists. */
 [[nodiscard]] inline float GetCapCenter(UiFontRole role, float scaledSizePx) noexcept {
-    return wui_tk_font_cap_center(
-        GetSharedFonts(), static_cast<wui_tk_font_role>(role), scaledSizePx);
+    return wui_tk_ui_cap_center(static_cast<wui_tk_font_role>(role), scaledSizePx);
 }
 
+/* Returns a counter that increases whenever a change can alter text measurement or rendering:
+ * a settings change, an attached font, a system fallback face that becomes available, or a
+ * display scale change. Compare a stored value against the current one to detect stale cached
+ * text layout. */
 [[nodiscard]] inline uint64_t GetFontFallbackEpoch() noexcept {
-    return wui_tk_font_fallback_epoch(GetSharedFonts());
+    uint64_t epoch = 0;
+    (void)wui_tk_font_get_epoch(&epoch);
+    return epoch;
 }
 
-inline void StartInstalledFontScan() noexcept {
-    wui_tk_font_start_system_scan(GetSharedFonts(), nullptr, nullptr);
-}
-
-inline void UpdateInstalledFontFallback() noexcept {
-    (void)wui_tk_font_poll_system_scan(GetSharedFonts());
-}
-
-inline void SetDevicePixelRatio(float dpr) noexcept {
-    wui_tk_font_system_set_dpr(GetSharedFonts(), dpr);
-}
-
-[[nodiscard]] inline float GetDevicePixelRatio() noexcept {
-    return wui_tk_font_system_get_dpr(GetSharedFonts());
-}
-
+/* Measures utf8 in logical pixels for role at scaledSizePx, wrapping at wrapWidth when it is
+ * positive, using the shared font system, or the 5x7 bitmap font when no shared font system
+ * exists. */
 [[nodiscard]] inline Vec2 MeasureText(
     UiFontRole role,
     float scaledSizePx,
     std::string_view utf8,
     float wrapWidth = 0.0f) noexcept {
     return Vec2(wui_tk_ui_measure_text(
-        GetSharedFonts(), static_cast<wui_tk_font_role>(role), scaledSizePx, to_str(utf8), wrapWidth));
-}
-
-[[nodiscard]] inline std::optional<wui_tk_shaped_glyph> FindGlyph(
-    UiFontRole role,
-    float scaledSizePx,
-    char32_t codepoint,
-    bool allowFallback = true) noexcept {
-    wui_tk_shaped_glyph out{};
-    if (wui_tk_font_find_glyph(
-            GetSharedFonts(), static_cast<uint32_t>(role), scaledSizePx,
-            static_cast<uint32_t>(codepoint), allowFallback, &out) != WUI_TK_OK) {
-        return std::nullopt;
-    }
-    return out;
+        static_cast<wui_tk_font_role>(role), scaledSizePx, to_str(utf8), wrapWidth));
 }
 
 } /* namespace Theme */
 
+/* Attaches the in-memory OpenType or TrueType font in data to role through
+ * wui_tk_font_attach_memory(). sizePx is the pixel size at which the face's glyphs match the
+ * role's primary face. Without settings.MergeMode, the face replaces every face previously
+ * attached to role. Borrows data without copying: keep the bytes valid and unchanged until
+ * wui_tk_cell_font_shutdown(). Copies settings.ExcludeRanges during the call. Ignores attach
+ * failures, which leave role unchanged. Returns the bold font descriptor for UiFontRole::Bold
+ * and the regular font descriptor for every other role. */
 inline const UiFont *AddEngineFont(
     UiFontRole role,
     std::span<const unsigned char> data,
-    const char *name,
     float sizePx,
     const UiFontSourceSettings &settings = {}) {
     std::vector<wui_tk_codepoint_range> ex;
@@ -1412,54 +1361,40 @@ inline const UiFont *AddEngineFont(
     for (const UiCodepointRange &r : settings.ExcludeRanges) {
         ex.push_back(wui_tk_codepoint_range{ static_cast<uint32_t>(r.First), static_cast<uint32_t>(r.Last) });
     }
-    wui_tk_font_source_desc desc{};
-    desc.name = detail::StrArg(name).c_str();
-    desc.base_size_px = sizePx;
-    desc.glyph_offset = settings.GlyphOffset;
-    desc.exclude_ranges = ex.empty() ? nullptr : ex.data();
-    desc.exclude_range_count = static_cast<uint32_t>(ex.size());
-    desc.flags = WUI_TK_FONT_SOURCE_BORROW_BYTES;
+    wui_tk_font_attach_args args{};
+    args.role = static_cast<wui_tk_font_role>(role);
+    args.base_size_px = sizePx;
+    args.glyph_offset = settings.GlyphOffset;
+    args.exclude_ranges = ex.empty() ? nullptr : ex.data();
+    args.exclude_range_count = static_cast<uint32_t>(ex.size());
     if (settings.MergeMode) {
-        desc.flags |= WUI_TK_FONT_SOURCE_MERGE;
+        args.flags |= WUI_TK_FONT_ATTACH_MERGE;
     }
     if (settings.CenterOnLine) {
-        desc.flags |= WUI_TK_FONT_SOURCE_CENTER_ON_LINE;
+        args.flags |= WUI_TK_FONT_ATTACH_CENTER_ON_LINE;
     }
-    wui_tk_font_face out = wui_tk_font_face_nil();
-    (void)wui_tk_font_add_bytes(
-        Theme::GetSharedFonts(), static_cast<uint32_t>(role),
-        wui_tk_bytes_from(data.data(), data.size()), &desc, &out);
+    (void)wui_tk_font_attach_memory(data.data(), data.size(), &args);
     if (role == UiFontRole::Bold) {
         return Theme::GetBoldFont();
     }
     return Theme::GetRegularFont();
 }
 
+/* Forwards to Theme::GetCapCenter(). */
 [[nodiscard]] inline float GetCapCenter(UiFontRole role, float scaledSizePx) noexcept {
     return Theme::GetCapCenter(role, scaledSizePx);
 }
 
-inline void AddInstalledFontFallback(UiFontRole role, int weight) noexcept {
-    (void)wui_tk_font_enable_system_fallback(
-        Theme::GetSharedFonts(), static_cast<uint32_t>(role), static_cast<uint32_t>(weight > 0 ? weight : 400));
-}
-
-inline void StartInstalledFontScan() noexcept { Theme::StartInstalledFontScan(); }
-inline void UpdateInstalledFontFallback() noexcept { Theme::UpdateInstalledFontFallback(); }
+/* Forwards to Theme::GetFontFallbackEpoch(). */
 [[nodiscard]] inline uint64_t GetFontFallbackEpoch() noexcept { return Theme::GetFontFallbackEpoch(); }
+
+/* Forwards to Theme::MeasureText(). */
 [[nodiscard]] inline Vec2 MeasureText(
     UiFontRole role,
     float scaledSizePx,
     std::string_view utf8,
     float wrapWidth = 0.0f) noexcept {
     return Theme::MeasureText(role, scaledSizePx, utf8, wrapWidth);
-}
-[[nodiscard]] inline std::optional<wui_tk_shaped_glyph> FindGlyph(
-    UiFontRole role,
-    float scaledSizePx,
-    char32_t codepoint,
-    bool allowFallback = true) noexcept {
-    return Theme::FindGlyph(role, scaledSizePx, codepoint, allowFallback);
 }
 
 /* ============================================================================
@@ -2224,10 +2159,7 @@ public:
     UiContext() : m_owning(true) {
         const wui_tk_palette pal = ToWuiPalette(Theme::Get());
         const wui_tk_metrics met = wui_tk_theme_metrics();
-        wui_tk_font_system *sys = detail::shared_font_state().external
-            ? detail::shared_font_state().external
-            : detail::shared_font_state().owned.get();
-        (void)wui_tk_imm_init(&m_owned_imm, &pal, &met, sys);
+        (void)wui_tk_imm_init(&m_owned_imm, &pal, &met);
         m_anims.RebindBorrowed(wui_tk_imm_anims(&m_owned_imm));
 #if WUI_TK_DSL_HAS_SDL3
         wui_tk_imm_clipboard_hooks clip = wui_tk_host_sdl3_clipboard_hooks();
@@ -3827,7 +3759,7 @@ inline void StartButtonSizeAudit() noexcept { wui_tk_button_audit_start(); }
 }
 
 inline void PrepareCenteringAudit(float scale = Theme::GetScale()) noexcept {
-    wui_tk_audit_prepare(Theme::GetSharedFonts(), scale);
+    wui_tk_audit_prepare(scale);
 }
 
 [[nodiscard]] inline CenteringAudit AuditUiScene(
@@ -3839,10 +3771,10 @@ inline void PrepareCenteringAudit(float scale = Theme::GetScale()) noexcept {
     const wui_tk_slice *const *ordered = wui_tk_imm_ordered_slices(context.GetRawContext(), &slice_n);
     if (ordered && slice_n > 0u) {
         (void)wui_tk_audit_centering_slices(
-            ordered, slice_n, wui_tk_imm_fonts(context.GetRawContext()), scale, nullptr, out.raw());
+            ordered, slice_n, scale, nullptr, out.raw());
     } else {
         (void)wui_tk_audit_centering(
-            &context.GetFrameScene(), wui_tk_imm_fonts(context.GetRawContext()), scale, nullptr, out.raw());
+            &context.GetFrameScene(), scale, nullptr, out.raw());
     }
     return out;
 }
@@ -4141,7 +4073,7 @@ inline void BeginDialogWindowsFrame(
     const wui_tk_metrics met = wui_tk_theme_metrics();
     wui_tk_dialog_begin_windows_frame(
         dtSeconds, nowMs, static_cast<wui_tk_motion_preset>(motionPreset),
-        &pal, &met, Theme::GetSharedFonts());
+        &pal, &met);
 }
 
 inline void EndDialogWindowsFrame(

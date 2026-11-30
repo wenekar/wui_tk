@@ -240,7 +240,7 @@ endif
 test_ui = executable(
     'wui_tk_test_ui',
     files('ui/test_ui.c'),
-    include_directories: src_inc,
+    include_directories: [src_inc, threads_compat_inc],
     dependencies: ui_test_deps,
 )
 test('wui_tk_ui', test_ui)

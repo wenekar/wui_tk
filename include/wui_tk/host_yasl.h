@@ -513,7 +513,6 @@ WUI_TK_EXPORT void wui_tk_yasl_menu_close(wui_tk_yasl_window *w);
 WUI_TK_EXPORT void wui_tk_yasl_menu_sync(wui_tk_yasl_window *w);
 WUI_TK_EXPORT struct wui_tk_surface *wui_tk_yasl_ui_surface(wui_tk_yasl_window *w);
 WUI_TK_EXPORT struct wui_tk_widget *wui_tk_yasl_ui_root(wui_tk_yasl_window *w);
-WUI_TK_EXPORT wui_tk_font_instance *wui_tk_yasl_ui_font(const wui_tk_yasl_window *w);
 WUI_TK_EXPORT void *wui_tk_yasl_ui_content(const wui_tk_yasl_window *w);
 
 /* Frame statistics & present watch */
