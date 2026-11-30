@@ -117,7 +117,7 @@ int wui_tk_desktop_run(const wui_tk_desktop_spec *spec)
     wui_tk_renderer_destroy(ctx.renderer);
     wui_tk_shadow_release_thread_cache();
     wui_tk_grid_thread_scratch_release();
-    wui_tk_cell_font_shutdown();
+    wui_tk_font_done();
     return result;
 }
 

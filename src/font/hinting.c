@@ -208,84 +208,104 @@ bool wui_tk_font_hinting_has_auto_axis(void) {
 }
 #endif /* !WUI_TK_USE_CORETEXT && !WUI_TK_USE_DIRECTWRITE */
 
-enum { NAME_STYLE = 1, NAME_AA = 2, NAME_CT = 4 };
-
+/* Canonical raster mode names: the first entry of each enum value is its canonical
+ * name and later entries with the same value are accepted aliases, which
+ * WUI_TK_OPT_TYPE_ENUM requires when it picks one UI choice per value. Each table
+ * ends with a NULL name. */
 #if defined(WUI_TK_USE_CORETEXT)
-#  define NAME_BACKEND NAME_CT
+static const wui_tk_enum_name hint_style_names[] = {
+    { "auto", WUI_TK_FONT_HINT_AUTO },
+    { "none", WUI_TK_FONT_HINT_NONE },
+    { "off", WUI_TK_FONT_HINT_NONE },
+    { NULL, 0 }
+};
+static const wui_tk_enum_name aa_mode_names[] = {
+    { "auto", WUI_TK_FONT_AA_AUTO },
+    { "grayscale", WUI_TK_FONT_AA_GRAYSCALE },
+    { "mono", WUI_TK_FONT_AA_MONO },
+    { NULL, 0 }
+};
 #else
-#  define NAME_BACKEND 0
+static const wui_tk_enum_name hint_style_names[] = {
+    { "auto", WUI_TK_FONT_HINT_AUTO },
+    { "none", WUI_TK_FONT_HINT_NONE },
+    { "off", WUI_TK_FONT_HINT_NONE },
+    { "false", WUI_TK_FONT_HINT_NONE },
+    { "0", WUI_TK_FONT_HINT_NONE },
+    { "no", WUI_TK_FONT_HINT_NONE },
+    { "none hinting", WUI_TK_FONT_HINT_NONE },
+    { "slight", WUI_TK_FONT_HINT_SLIGHT },
+    { "light", WUI_TK_FONT_HINT_SLIGHT },
+    { "slight hinting", WUI_TK_FONT_HINT_SLIGHT },
+    { "medium", WUI_TK_FONT_HINT_MEDIUM },
+    { "medium hinting", WUI_TK_FONT_HINT_MEDIUM },
+    { "full", WUI_TK_FONT_HINT_FULL },
+    { "normal", WUI_TK_FONT_HINT_FULL },
+    { "full hinting", WUI_TK_FONT_HINT_FULL },
+    { NULL, 0 }
+};
+static const wui_tk_enum_name aa_mode_names[] = {
+    { "auto", WUI_TK_FONT_AA_AUTO },
+    { "grayscale", WUI_TK_FONT_AA_GRAYSCALE },
+    { "gray", WUI_TK_FONT_AA_GRAYSCALE },
+    { "greyscale", WUI_TK_FONT_AA_GRAYSCALE },
+    { "grey", WUI_TK_FONT_AA_GRAYSCALE },
+    { "rgb", WUI_TK_FONT_AA_RGB },
+    { "subpixel", WUI_TK_FONT_AA_RGB },
+    { "lcd", WUI_TK_FONT_AA_RGB },
+    { "lcd-rgb", WUI_TK_FONT_AA_RGB },
+    { "bgr", WUI_TK_FONT_AA_BGR },
+    { "lcd-bgr", WUI_TK_FONT_AA_BGR },
+    { "vrgb", WUI_TK_FONT_AA_VRGB },
+    { "vertical-rgb", WUI_TK_FONT_AA_VRGB },
+    { "lcd-vrgb", WUI_TK_FONT_AA_VRGB },
+    { "vbgr", WUI_TK_FONT_AA_VBGR },
+    { "vertical-bgr", WUI_TK_FONT_AA_VBGR },
+    { "lcd-vbgr", WUI_TK_FONT_AA_VBGR },
+    { "mono", WUI_TK_FONT_AA_MONO },
+    { "monochrome", WUI_TK_FONT_AA_MONO },
+    { "aliased", WUI_TK_FONT_AA_MONO },
+    { "1bit", WUI_TK_FONT_AA_MONO },
+    { NULL, 0 }
+};
 #endif
 
-_Static_assert(WUI_TK_FONT_HINT_AUTO == 0 && WUI_TK_FONT_AA_AUTO == 0,
-               "the auto names serve both axes");
-
-static const struct hint_name {
-    const char *name;
-    uint8_t value;
-    uint8_t flags;
-} hint_names[] = {
-    { "auto", 0, NAME_STYLE | NAME_AA | NAME_CT },
-    { "system", 0, NAME_STYLE | NAME_AA | NAME_CT },
-    { "default", 0, NAME_STYLE | NAME_AA | NAME_CT },
-    { "none", WUI_TK_FONT_HINT_NONE, NAME_STYLE | NAME_CT },
-    { "off", WUI_TK_FONT_HINT_NONE, NAME_STYLE | NAME_CT },
-    { "false", WUI_TK_FONT_HINT_NONE, NAME_STYLE }, { "0", WUI_TK_FONT_HINT_NONE, NAME_STYLE },
-    { "no", WUI_TK_FONT_HINT_NONE, NAME_STYLE },
-    { "none hinting", WUI_TK_FONT_HINT_NONE, NAME_STYLE },
-    { "slight", WUI_TK_FONT_HINT_SLIGHT, NAME_STYLE },
-    { "light", WUI_TK_FONT_HINT_SLIGHT, NAME_STYLE },
-    { "slight hinting", WUI_TK_FONT_HINT_SLIGHT, NAME_STYLE },
-    { "medium", WUI_TK_FONT_HINT_MEDIUM, NAME_STYLE },
-    { "medium hinting", WUI_TK_FONT_HINT_MEDIUM, NAME_STYLE },
-    { "full", WUI_TK_FONT_HINT_FULL, NAME_STYLE }, { "normal", WUI_TK_FONT_HINT_FULL, NAME_STYLE },
-    { "full hinting", WUI_TK_FONT_HINT_FULL, NAME_STYLE },
-    { "grayscale", WUI_TK_FONT_AA_GRAYSCALE, NAME_AA | NAME_CT },
-    { "gray", WUI_TK_FONT_AA_GRAYSCALE, NAME_AA },
-    { "greyscale", WUI_TK_FONT_AA_GRAYSCALE, NAME_AA },
-    { "grey", WUI_TK_FONT_AA_GRAYSCALE, NAME_AA },
-    { "rgb", WUI_TK_FONT_AA_RGB, NAME_AA }, { "subpixel", WUI_TK_FONT_AA_RGB, NAME_AA },
-    { "lcd", WUI_TK_FONT_AA_RGB, NAME_AA }, { "lcd-rgb", WUI_TK_FONT_AA_RGB, NAME_AA },
-    { "bgr", WUI_TK_FONT_AA_BGR, NAME_AA }, { "lcd-bgr", WUI_TK_FONT_AA_BGR, NAME_AA },
-    { "vrgb", WUI_TK_FONT_AA_VRGB, NAME_AA }, { "vertical-rgb", WUI_TK_FONT_AA_VRGB, NAME_AA },
-    { "lcd-vrgb", WUI_TK_FONT_AA_VRGB, NAME_AA },
-    { "vbgr", WUI_TK_FONT_AA_VBGR, NAME_AA }, { "vertical-bgr", WUI_TK_FONT_AA_VBGR, NAME_AA },
-    { "lcd-vbgr", WUI_TK_FONT_AA_VBGR, NAME_AA },
-    { "mono", WUI_TK_FONT_AA_MONO, NAME_AA | NAME_CT },
-    { "monochrome", WUI_TK_FONT_AA_MONO, NAME_AA },
-    { "aliased", WUI_TK_FONT_AA_MONO, NAME_AA }, { "1bit", WUI_TK_FONT_AA_MONO, NAME_AA }
-};
-
-#define HINT_NAMES (sizeof(hint_names) / sizeof(hint_names[0]))
-
-static bool name_offered(const struct hint_name *n, unsigned axis) {
-    unsigned need = axis | NAME_BACKEND;
-    return (n->flags & need) == need;
-}
-
-static const struct hint_name *name_parse(const char *str, unsigned axis) {
+static const wui_tk_enum_name *name_parse(const char *str, const wui_tk_enum_name *names) {
     if (!str) {
         return NULL;
     }
-    for (size_t i = 0; i < HINT_NAMES; i++) {
-        if (name_offered(&hint_names[i], axis) &&
-            wui_tk_strcasecmp(str, hint_names[i].name) == 0) {
-            return &hint_names[i];
+    for (; names->name; names++) {
+        if (wui_tk_strcasecmp(str, names->name) == 0) {
+            return names;
         }
     }
     return NULL;
 }
 
-static const char *name_of(unsigned value, unsigned axis) {
-    for (size_t i = 0; i < HINT_NAMES; i++) {
-        if (name_offered(&hint_names[i], axis) && hint_names[i].value == value) {
-            return hint_names[i].name;
+static const char *name_of(int value, const wui_tk_enum_name *names) {
+    /* Out-of-range values fall back to the canonical auto name that heads both tables. */
+    const char *auto_name = names[0].name;
+    for (; names->name; names++) {
+        if (names->value == value) {
+            return names->name;
         }
     }
-    return "auto";
+    return auto_name;
+}
+
+wui_tk_status wui_tk_font_get_raster_modes(wui_tk_font_raster_modes *amodes) {
+    if (!amodes) {
+        return WUI_TK_ERR_INVALID_ARG;
+    }
+    *amodes = (wui_tk_font_raster_modes){
+        .hinting = hint_style_names,
+        .antialias = aa_mode_names,
+    };
+    return WUI_TK_OK;
 }
 
 bool wui_tk_font_parse_hint_style(const char *str, wui_tk_font_hint_style *out) {
-    const struct hint_name *n = out ? name_parse(str, NAME_STYLE) : NULL;
+    const wui_tk_enum_name *n = out ? name_parse(str, hint_style_names) : NULL;
     if (n) {
         *out = (wui_tk_font_hint_style)n->value;
     }
@@ -293,7 +313,7 @@ bool wui_tk_font_parse_hint_style(const char *str, wui_tk_font_hint_style *out) 
 }
 
 bool wui_tk_font_parse_aa_mode(const char *str, wui_tk_font_aa_mode *out) {
-    const struct hint_name *n = out ? name_parse(str, NAME_AA) : NULL;
+    const wui_tk_enum_name *n = out ? name_parse(str, aa_mode_names) : NULL;
     if (n) {
         *out = (wui_tk_font_aa_mode)n->value;
     }
@@ -301,9 +321,9 @@ bool wui_tk_font_parse_aa_mode(const char *str, wui_tk_font_aa_mode *out) {
 }
 
 const char *wui_tk_font_hint_style_name(wui_tk_font_hint_style style) {
-    return name_of((unsigned)style, NAME_STYLE);
+    return name_of((int)style, hint_style_names);
 }
 
 const char *wui_tk_font_aa_mode_name(wui_tk_font_aa_mode aa) {
-    return name_of((unsigned)aa, NAME_AA);
+    return name_of((int)aa, aa_mode_names);
 }

@@ -765,8 +765,8 @@ int main(void) {
     test_imm_dsl_full_ergonomics();
     test_v002_autoedit_parity();
     test_v002_popup_keys_and_double_click_regressions();
-    /* Immediate-mode contexts create the shared font system; shutdown releases it and its
-     * fontconfig reference before exit. */
-    wui_tk_cell_font_shutdown();
+    /* Immediate-mode contexts create the shared font system; the font session ends
+     * here and releases it and its fontconfig reference before exit. */
+    wui_tk_font_done();
     return 0;
 }

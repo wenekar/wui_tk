@@ -93,12 +93,24 @@ typedef enum wui_tk_blend {
     WUI_TK_BLEND_NONE = 4
 } wui_tk_blend;
 
-/* Font face role selectors for scene text runs. */
+/* Font face role selectors for scene text runs. WUI_TK_FONT_ROLE_COUNT bounds
+ * every role array; attach calls reject roles at or above it. */
 typedef enum wui_tk_font_role {
     WUI_TK_FONT_REGULAR = 0,
     WUI_TK_FONT_BOLD = 1,
-    WUI_TK_FONT_MONO = 2
+    WUI_TK_FONT_MONO = 2,
+    WUI_TK_FONT_MONO_BOLD = 3,
+    WUI_TK_FONT_ICON = 4,
+    WUI_TK_FONT_ROLE_COUNT = 5
 } wui_tk_font_role;
+
+/* One accepted name of an enum value. Option tables and the raster mode tables
+ * list the canonical name of each value first; later entries with the same
+ * value are accepted aliases. */
+typedef struct wui_tk_enum_name {
+    const char *name;
+    int value;
+} wui_tk_enum_name;
 
 /* Forward declarations for core scene and memory types. */
 struct wui_tk_arena;

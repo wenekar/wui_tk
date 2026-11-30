@@ -1,5 +1,7 @@
 /* Multi-codepoint grapheme cluster interning table with epoch invalidation. */
 
+#include "font/internal/cell_font.h"
+
 #include "wui_tk/font.h"
 #include "wui_tk/str.h"
 #include "wui_tk/unicode.h"
@@ -234,4 +236,21 @@ int wui_tk_glyph_intern_expand(uint32_t c, uint32_t *out, size_t out_cap) {
 
 uint32_t wui_tk_glyph_intern_epoch(void) {
     return atomic_load_explicit(&intern_epoch, memory_order_acquire);
+}
+
+void wui_tk_glyph_intern_reset(void) {
+    intern_lock(&grapheme_mu);
+    free(arena);
+    arena = NULL;
+    arena_len = 0u;
+    arena_cap = 0u;
+    free(entries);
+    entries = NULL;
+    num_entries = 0u;
+    entries_cap = 0u;
+    free(index_table);
+    index_table = NULL;
+    index_size = 0u;
+    atomic_fetch_add_explicit(&intern_epoch, 1u, memory_order_release);
+    intern_unlock(&grapheme_mu);
 }

@@ -566,6 +566,7 @@ void wui_tk_cell_font_shutdown(void) {
         instance_free(instances);
     }
     default_instance = NULL;
+    wui_tk_glyph_intern_reset();
     wui_tk_glyph_cache_thread_detach();
     wui_tk_glyph_cache_flush_frame();
     wui_tk_font_shared_system_destroy();

@@ -24,6 +24,21 @@
 
 static bool register_bundled_fonts(bool include_extras);
 
+/* Font URLs that this session registered through wui_tk_font_attach_dir(). The
+ * teardown of the cell-font backend unregisters them again. Guarded by
+ * attached_lock. */
+static CFMutableArrayRef attached_urls;
+static pthread_mutex_t attached_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static bool attached_urls_contain(CFMutableArrayRef list, CFURLRef url) {
+    for (CFIndex i = 0; i < CFArrayGetCount(list); i++) {
+        if (CFEqual((CFURLRef)CFArrayGetValueAtIndex(list, i), url)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 char **wui_tk_font_list_families(size_t *count) {
     if (!count) {
         return NULL;
@@ -1549,6 +1564,21 @@ static void ct_destroy(void) {
         NULL,
         kCTFontManagerRegisteredFontsChangedNotification,
         NULL);
+    pthread_mutex_lock(&attached_lock);
+    if (attached_urls) {
+        for (CFIndex i = 0; i < CFArrayGetCount(attached_urls); i++) {
+            CFErrorRef error = NULL;
+            CTFontManagerUnregisterFontsForURL(
+                (CFURLRef)CFArrayGetValueAtIndex(attached_urls, i),
+                kCTFontManagerScopeProcess, &error);
+            if (error) {
+                CFRelease(error);
+            }
+        }
+        CFRelease(attached_urls);
+        attached_urls = NULL;
+    }
+    pthread_mutex_unlock(&attached_lock);
     ct_worker_destroy();
 }
 
@@ -1575,6 +1605,63 @@ static bool ct_register_file(const char *path) {
     return ok;
 }
 
+/* Registers every supported font file of the directory at path at process scope and
+ * records the URLs this call registered, so teardown can unregister them. Files
+ * registered before an error stay registered, and the error propagates. */
+static wui_tk_status ct_register_dir(const char *path, bool *changed) {
+    if (changed) {
+        *changed = false;
+    }
+    if (!path || path[0] == '\0') {
+        return WUI_TK_ERR_INVALID_ARG;
+    }
+    @autoreleasepool {
+        NSString *dir = [NSString stringWithUTF8String:path];
+        NSError *list_error = nil;
+        NSArray<NSString *> *files =
+            [[NSFileManager defaultManager] contentsOfDirectoryAtPath:dir error:&list_error];
+        if (!files) {
+            return WUI_TK_ERR_IO;
+        }
+        wui_tk_status status = WUI_TK_OK;
+        pthread_mutex_lock(&attached_lock);
+        for (NSString *f in files) {
+            NSString *ext = f.pathExtension.lowercaseString;
+            if (![ext isEqualToString:@"ttf"] && ![ext isEqualToString:@"otf"] &&
+                ![ext isEqualToString:@"ttc"] && ![ext isEqualToString:@"dfont"]) {
+                continue;
+            }
+            NSURL *url = [NSURL fileURLWithPath:[dir stringByAppendingPathComponent:f]];
+            CFErrorRef error = NULL;
+            bool ok = CTFontManagerRegisterFontsForURL(
+                (__bridge CFURLRef)url, kCTFontManagerScopeProcess, &error);
+            if (!ok && error &&
+                CFErrorGetCode(error) == kCTFontManagerErrorAlreadyRegistered) {
+                ok = true;
+            }
+            if (ok) {
+                if (!attached_urls) {
+                    attached_urls = CFArrayCreateMutable(kCFAllocatorDefault, 0,
+                                                         &kCFTypeArrayCallBacks);
+                }
+                if (attached_urls && !attached_urls_contain(attached_urls, (__bridge CFURLRef)url)) {
+                    CFArrayAppendValue(attached_urls, (__bridge CFURLRef)url);
+                    if (changed) {
+                        *changed = true;
+                    }
+                }
+            } else {
+                status = WUI_TK_ERR_IO;
+            }
+            if (error) {
+                CFRelease(error);
+            }
+        }
+        pthread_mutex_unlock(&attached_lock);
+        return status;
+    }
+}
+
 const wui_tk_cell_font_backend wui_tk_cell_backend_coretext = {
     .name = "coretext",
     .init = ct_init,
@@ -1588,7 +1675,8 @@ const wui_tk_cell_font_backend wui_tk_cell_backend_coretext = {
     .scan_run = ct_scan_run,
     .shape_run = ct_shape_run,
     .layout_face = ct_layout_face,
-    .register_file = ct_register_file
+    .register_file = ct_register_file,
+    .register_dir = ct_register_dir
 };
 
 #endif /* __APPLE__ && WUI_TK_USE_CORETEXT */

@@ -204,7 +204,8 @@ void wui_tk_ft_reload_family(const char *family_list) {
 static void ft_destroy(void) {
     if (!wui_tk_ft_lib && !wui_tk_ft_shape_buffer_live() && !wui_tk_ft_num_faces &&
         !wui_tk_ft_fallback_ready() &&
-        !atomic_load_explicit(&wui_tk_ft_fc_ready, memory_order_relaxed)) {
+        !atomic_load_explicit(&wui_tk_ft_fc_ready, memory_order_relaxed) &&
+        !wui_tk_ft_app_fonts_retained()) {
         return;
     }
     wui_tk_ft_shape_thread_reset();
@@ -471,5 +472,6 @@ const wui_tk_cell_font_backend wui_tk_cell_backend_freetype = {
     .scan_run = ft_backend_scan_run,
     .shape_run = ft_shape_run,
     .layout_face = ft_layout_face,
-    .register_file = wui_tk_ft_app_font_add
+    .register_file = wui_tk_ft_app_font_add,
+    .register_dir = wui_tk_ft_app_dir_add
 };

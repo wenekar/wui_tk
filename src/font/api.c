@@ -98,11 +98,19 @@ wui_tk_status wui_tk_font_set_settings(const wui_tk_font_settings *settings) {
     if (!hint_style_valid(s->hinting) || !aa_mode_valid(s->antialias)) {
         return WUI_TK_ERR_INVALID_ARG;
     }
-    const char *family = (s->family && s->family[0]) ? s->family : WUI_TK_FONT_DEFAULT_FAMILY;
+    const char *family = (s->cell_family && s->cell_family[0]) ? s->cell_family
+                                                               : WUI_TK_FONT_DEFAULT_FAMILY;
+    /* Stage the owned family copy before any configuration changes: every later
+     * step is infallible, so a failure here preserves the previous settings and
+     * epoch. */
     if (strcmp(family, wui_tk_font_get_family()) != 0) {
-        wui_tk_font_set_family(family);
+        char *owned = wui_tk_font_stage_family(family);
+        if (!owned) {
+            return WUI_TK_ERR_OUT_OF_MEMORY;
+        }
+        wui_tk_font_set_family_owned(owned);
     }
-    int size_pt = s->size_pt > 0 ? s->size_pt : WUI_TK_FONT_DEFAULT_SIZE_PT;
+    int size_pt = s->cell_size_pt > 0 ? s->cell_size_pt : WUI_TK_FONT_DEFAULT_SIZE_PT;
     if (size_pt != wui_tk_font_configured_size()) {
         /* The configured size does not invalidate anything by itself, but instances and
          * cached layout that use the default size measure differently afterward. */
@@ -135,8 +143,8 @@ wui_tk_status wui_tk_font_get_settings(wui_tk_font_settings *asettings) {
         return WUI_TK_ERR_INVALID_ARG;
     }
     *asettings = (wui_tk_font_settings){
-        .family = wui_tk_font_get_family(),
-        .size_pt = wui_tk_font_configured_size(),
+        .cell_family = wui_tk_font_get_family(),
+        .cell_size_pt = wui_tk_font_configured_size(),
         .hinting = applied_hinting,
         .antialias = applied_antialias,
         .smoothing = applied_smoothing,
@@ -252,6 +260,19 @@ wui_tk_status wui_tk_font_attach_memory(const void *base, size_t size,
     desc.flags |= WUI_TK_FONT_SOURCE_BORROW_BYTES;
     return wui_tk_font_add_bytes(sys, role, wui_tk_bytes_from((const uint8_t *)base, size),
                                  &desc, NULL);
+}
+
+wui_tk_status wui_tk_font_attach_dir(const char *path) {
+    if (!path || path[0] == '\0') {
+        return WUI_TK_ERR_INVALID_ARG;
+    }
+    /* Directory registration serves cell-font family resolution only, so it never
+     * creates the shared role-based font system. */
+    return wui_tk_cell_font_register_dir(path);
+}
+
+void wui_tk_font_done(void) {
+    wui_tk_cell_font_shutdown();
 }
 
 wui_tk_status wui_tk_font_get_epoch(uint64_t *aepoch) {

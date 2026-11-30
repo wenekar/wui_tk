@@ -131,11 +131,6 @@ typedef struct wui_tk_opt_type {
     wui_tk_opt_kind kind;
 } wui_tk_opt_type;
 
-typedef struct wui_tk_enum_name {
-    const char *name;
-    int value;
-} wui_tk_enum_name;
-
 typedef struct wui_tk_opt {
     const char *key;
     const char *doc;

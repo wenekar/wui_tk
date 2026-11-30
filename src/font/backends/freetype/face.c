@@ -106,12 +106,16 @@ _Atomic unsigned wui_tk_ft_sync_epoch;
 static pthread_mutex_t fc_mu = PTHREAD_MUTEX_INITIALIZER;
 static int fc_pins;
 
-/* Font files attached by the application. fontconfig drops application fonts
- * when its last reference is released, so fc_ensure_locked() re-adds these
- * files every time it initializes fontconfig again. Guarded by fc_mu. */
+/* Font files and directories attached by the application. fontconfig drops
+ * application fonts when its last reference is released, so fc_ensure_locked()
+ * re-adds these files and directories every time it initializes fontconfig
+ * again. Guarded by fc_mu. */
 static char **app_font_files;
 static size_t app_font_count;
 static size_t app_font_cap;
+static char **app_font_dirs;
+static size_t app_font_dir_count;
+static size_t app_font_dir_cap;
 
 #ifdef WUI_TK_HAVE_FC_DLOPEN
 /* Adds path to fontconfig's application font set unless the set already contains it. The set
@@ -128,6 +132,42 @@ static bool app_font_add_once(const wui_tk_fc_api *fc, const char *path) {
         }
     }
     return fc->FcConfigAppFontAddFile(NULL, (const FcChar8 *)path) != WUI_TK_FC_FALSE;
+}
+
+/* Returns how many application font patterns come from files under dir. Requires
+ * the fontconfig query lock. */
+static int app_font_count_under(const wui_tk_fc_api *fc, const char *dir) {
+    FcFontSet *set = fc->FcConfigGetFonts(NULL, WUI_TK_FC_SET_APPLICATION);
+    size_t len = strlen(dir);
+    int count = 0;
+    for (int i = 0; set && i < set->nfont; i++) {
+        FcChar8 *file = NULL;
+        if (fc->FcPatternGetString(set->fonts[i], "file", 0, &file) == WUI_TK_FC_RESULT_MATCH &&
+            file && strncmp((const char *)file, dir, len) == 0 &&
+            ((const char *)file)[len] == '/') {
+            count++;
+        }
+    }
+    return count;
+}
+
+/* Adds dir to fontconfig's application font set unless the set already contains a
+ * font file from that directory. The set survives an unpin while another fontconfig
+ * reference, such as a role-based font system, keeps fontconfig initialized, and
+ * scanning the directory again would duplicate its patterns. Returns false when
+ * fontconfig rejects the directory. Requires the fontconfig query lock. */
+static bool app_font_add_dir_once(const wui_tk_fc_api *fc, const char *dir) {
+    FcFontSet *set = fc->FcConfigGetFonts(NULL, WUI_TK_FC_SET_APPLICATION);
+    size_t len = strlen(dir);
+    for (int i = 0; set && i < set->nfont; i++) {
+        FcChar8 *file = NULL;
+        if (fc->FcPatternGetString(set->fonts[i], "file", 0, &file) == WUI_TK_FC_RESULT_MATCH &&
+            file && strncmp((const char *)file, dir, len) == 0 &&
+            ((const char *)file)[len] == '/') {
+            return true;
+        }
+    }
+    return fc->FcConfigAppFontAddDir(NULL, (const FcChar8 *)dir) != WUI_TK_FC_FALSE;
 }
 #endif
 
@@ -317,6 +357,9 @@ static bool fc_ensure_locked(void) {
                                           sizeof(app_fonts), "fonts")) {
             fc->FcConfigAppFontAddDir(NULL, (const FcChar8 *)app_fonts);
         }
+        for (size_t i = 0u; i < app_font_dir_count; i++) {
+            (void)app_font_add_dir_once(fc, app_font_dirs[i]);
+        }
         for (size_t i = 0u; i < app_font_count; i++) {
             (void)app_font_add_once(fc, app_font_files[i]);
         }
@@ -398,6 +441,86 @@ bool wui_tk_ft_app_font_add(const char *path) {
 #endif
 }
 
+wui_tk_status wui_tk_ft_app_dir_add(const char *path, bool *changed) {
+#ifdef WUI_TK_HAVE_FC_DLOPEN
+    if (changed) {
+        *changed = false;
+    }
+    if (!path || path[0] == '\0') {
+        return WUI_TK_ERR_INVALID_ARG;
+    }
+    /* Resolve now, so the retained registration keeps working when the caller
+     * frees the path or the process changes directory. */
+    char resolved[PATH_MAX];
+    if (realpath(path, resolved) == NULL) {
+        return WUI_TK_ERR_IO;
+    }
+    struct stat st;
+    if (stat(resolved, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        return WUI_TK_ERR_IO;
+    }
+    pthread_mutex_lock(&fc_mu);
+    for (size_t i = 0u; i < app_font_dir_count; i++) {
+        if (strcmp(app_font_dirs[i], resolved) == 0) {
+            /* A repeated attachment changes nothing, so it also bumps no epoch. */
+            pthread_mutex_unlock(&fc_mu);
+            return WUI_TK_OK;
+        }
+    }
+    if (!fc_ensure_locked()) {
+        pthread_mutex_unlock(&fc_mu);
+        return WUI_TK_ERR_IO;
+    }
+    const wui_tk_fc_api *fc = wui_tk_fc_get();
+    wui_tk_fc_query_lock();
+    bool ok = fc && app_font_add_dir_once(fc, resolved);
+    /* Only faces change text resolution, so a directory that adds no pattern is a
+     * successful no-op and bumps no epoch. */
+    int added = ok ? app_font_count_under(fc, resolved) : 0;
+    wui_tk_fc_query_unlock();
+    if (!ok) {
+        pthread_mutex_unlock(&fc_mu);
+        return WUI_TK_ERR_IO;
+    }
+    if (added == 0) {
+        pthread_mutex_unlock(&fc_mu);
+        return WUI_TK_OK;
+    }
+    if (app_font_dir_count == app_font_dir_cap) {
+        size_t cap = app_font_dir_cap ? app_font_dir_cap * 2u : 4u;
+        char **grown = (char **)realloc(app_font_dirs, cap * sizeof(*grown));
+        if (!grown) {
+            pthread_mutex_unlock(&fc_mu);
+            return WUI_TK_ERR_OUT_OF_MEMORY;
+        }
+        app_font_dirs = grown;
+        app_font_dir_cap = cap;
+    }
+    char *copy = strdup(resolved);
+    if (!copy) {
+        pthread_mutex_unlock(&fc_mu);
+        return WUI_TK_ERR_OUT_OF_MEMORY;
+    }
+    app_font_dirs[app_font_dir_count++] = copy;
+    if (changed) {
+        *changed = true;
+    }
+    pthread_mutex_unlock(&fc_mu);
+    return WUI_TK_OK;
+#else
+    (void)path;
+    (void)changed;
+    return WUI_TK_ERR_UNSUPPORTED;
+#endif
+}
+
+bool wui_tk_ft_app_fonts_retained(void) {
+    pthread_mutex_lock(&fc_mu);
+    bool retained = app_font_count > 0u || app_font_dir_count > 0u;
+    pthread_mutex_unlock(&fc_mu);
+    return retained;
+}
+
 void wui_tk_ft_fc_fini(void) {
     pthread_mutex_lock(&fc_mu);
     for (size_t i = 0u; i < app_font_count; i++) {
@@ -407,6 +530,13 @@ void wui_tk_ft_fc_fini(void) {
     app_font_files = NULL;
     app_font_count = 0u;
     app_font_cap = 0u;
+    for (size_t i = 0u; i < app_font_dir_count; i++) {
+        free(app_font_dirs[i]);
+    }
+    free(app_font_dirs);
+    app_font_dirs = NULL;
+    app_font_dir_count = 0u;
+    app_font_dir_cap = 0u;
     fc_pins = 0;
 #ifdef WUI_TK_HAVE_FC_DLOPEN
     if (atomic_load_explicit(&wui_tk_ft_fc_ready, memory_order_relaxed)) {

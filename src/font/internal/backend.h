@@ -50,6 +50,13 @@ typedef struct wui_tk_cell_font_backend {
     /* Makes the families of the font file at path resolvable by family name for the rest of
      * the process. NULL when the platform resolver cannot register a single file. */
     bool (*register_file)(const char *path);
+
+    /* Registers the supported font files of the directory at path and reports in changed
+     * whether the registration added faces. Returns WUI_TK_ERR_INVALID_ARG for a null or
+     * empty path, WUI_TK_ERR_IO when the directory cannot be read or registration fails,
+     * and WUI_TK_ERR_OUT_OF_MEMORY when allocation fails. Faces registered before an
+     * error stay registered. NULL when the platform resolver cannot register a directory. */
+    wui_tk_status (*register_dir)(const char *path, bool *changed);
 } wui_tk_cell_font_backend;
 
 #if defined(__APPLE__) && defined(WUI_TK_USE_CORETEXT)

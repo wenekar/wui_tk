@@ -748,8 +748,8 @@ static void test_cell_font_settings_and_size(void) {
     wui_tk_font_set_configured_size(WUI_TK_FONT_DEFAULT_SIZE_PT);
 
     wui_tk_font_settings next = {
-        .family = "monospace",
-        .size_pt = 11,
+        .cell_family = "monospace",
+        .cell_size_pt = 11,
         .hinting = WUI_TK_FONT_HINT_SLIGHT,
         .antialias = WUI_TK_FONT_AA_GRAYSCALE,
         .smoothing = true
