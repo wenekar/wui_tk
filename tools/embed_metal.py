@@ -2,14 +2,17 @@
 
 Usage: embed_metal.py SOURCE OUTPUT [INCLUDE_DIR ...]
 
-The output defines `kMetalShaderSource`, an NSString. A line that reads
+The output defines `kMetalShaderSource`, a static char array that holds the
+expanded source and ends with a NUL byte. It is a byte array and not a string
+literal: the source is longer than the 4,095 characters that ISO C requires
+compilers to accept in one literal, and -Wpedantic reports a longer literal.
+Pass it to Metal as `@(kMetalShaderSource)`. A line that reads
 `#include "path"` is replaced by the file. The script looks for the file in
 the directory of the including file and then in each INCLUDE_DIR. A file
 that was included once is not included again. Angle bracket includes stay
 as they are, because the Metal compiler resolves them.
 """
 
-import json
 import re
 import sys
 from pathlib import Path
@@ -47,10 +50,16 @@ def main():
     source = Path(sys.argv[1]).resolve()
     include_dirs = [Path(arg) for arg in sys.argv[3:]]
     text = expand(source, include_dirs, {source})
-    lines = ['static NSString *const kMetalShaderSource =']
-    lines += [('    @' if i == 0 else '    ') + json.dumps(line)
-              for i, line in enumerate(text.splitlines(keepends=True))]
-    Path(sys.argv[2]).write_text('\n'.join(lines) + ';\n')
+    lines = [
+        '/* Generated from %s by embed_metal.py. Do not edit. */' % source.name,
+        'static const char kMetalShaderSource[] = {',
+    ]
+    data = list(text.encode('utf-8')) + [0]
+    for start in range(0, len(data), 12):
+        row = ', '.join('0x%02x' % byte for byte in data[start:start + 12])
+        lines.append('    ' + row + ',')
+    lines.append('};')
+    Path(sys.argv[2]).write_text('\n'.join(lines) + '\n')
 
 
 main()

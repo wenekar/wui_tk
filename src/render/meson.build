@@ -33,19 +33,7 @@ if has_cell_grid
 endif
 
 if has_metal
-    metal_shaders = custom_target(
-        'metal-shader-source',
-        input: files('gpu/metal/shaders.metal'),
-        output: 'metal_shader_source.h',
-        command: [
-            python,
-            files('../../tools/embed_metal.py'),
-            '@INPUT@',
-            '@OUTPUT@',
-            meson.project_source_root() / 'src',
-        ],
-    )
-    render_sources += [metal_shaders] + files('gpu/metal/render.m')
+    subdir('gpu/metal')
     render_deps += [
         dependency('appleframeworks', modules: ['Metal', 'QuartzCore', 'Foundation', 'CoreGraphics']),
     ]

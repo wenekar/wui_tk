@@ -21,6 +21,19 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Compiles the embedded shader source into a library that the caller owns.
+ * This file uses manual reference counting and its callers hold no
+ * autorelease pool, so the source string is owned and released here. */
+static id<MTLLibrary> mtl_new_shader_library(id<MTLDevice> device, NSError **err) {
+    NSString *source = [[NSString alloc] initWithUTF8String:kMetalShaderSource];
+    if (!source) {
+        return nil;
+    }
+    id<MTLLibrary> lib = [device newLibraryWithSource:source options:nil error:err];
+    [source release];
+    return lib;
+}
+
 #define WUI_TK_MTL_FRAME_SLOTS 3u
 #define WUI_TK_MTL_TEXTURE_ARRAY_COUNT 32u
 
@@ -218,7 +231,7 @@ wui_tk_gpu_context *wui_tk_gpu_create(const wui_tk_gpu_desc *desc) {
     }
 
     NSError *err = nil;
-    id<MTLLibrary> lib = [ctx->device newLibraryWithSource:kMetalShaderSource options:nil error:&err];
+    id<MTLLibrary> lib = mtl_new_shader_library(ctx->device, &err);
     if (!lib) {
         if (err) {
             [err release];
@@ -1097,7 +1110,7 @@ static struct wui_tk_mtl_grid_state *mtl_grid_ensure(wui_tk_gpu_context *ctx) {
         return NULL;
     }
     NSError *err = nil;
-    id<MTLLibrary> lib = [ctx->device newLibraryWithSource:kMetalShaderSource options:nil error:&err];
+    id<MTLLibrary> lib = mtl_new_shader_library(ctx->device, &err);
     if (!lib) {
         wui_tk_gpu_build_release(&g->build);
         free(g);
