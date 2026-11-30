@@ -20,6 +20,9 @@ if system == 'darwin'
     add_languages('objc', native: false)
     project_languages += ['objc']
     add_project_arguments('-fblocks', language: 'objc')
+    # Sources that define _POSIX_C_SOURCE would otherwise lose every Darwin
+    # extension, such as ESHUTDOWN and struct stat's st_mtimespec.
+    add_project_arguments('-D_DARWIN_C_SOURCE', language: project_languages)
 endif
 
 strict_c_args = cc.get_supported_arguments(

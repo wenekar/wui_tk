@@ -5,11 +5,6 @@
 #    define _POSIX_C_SOURCE 200809L
 #  endif
 #endif
-/* With _POSIX_C_SOURCE alone, Darwin's struct stat has st_mtime and
- * st_mtimensec instead of the st_mtimespec that get_file_stamp() reads. */
-#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
-#  define _DARWIN_C_SOURCE
-#endif
 
 #include "wui_tk/look.h"
 

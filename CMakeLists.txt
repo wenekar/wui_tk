@@ -24,6 +24,9 @@ include(GNUInstallDirs)
 
 if(APPLE)
     enable_language(OBJC)
+    # Sources that define _POSIX_C_SOURCE would otherwise lose every Darwin
+    # extension, such as ESHUTDOWN and struct stat's st_mtimespec.
+    add_compile_definitions(_DARWIN_C_SOURCE)
     set(WUI_TK_DEFAULT_VULKAN OFF)
     set(WUI_TK_DEFAULT_FONT_BACKEND "coretext")
 elseif(WIN32)
