@@ -10,6 +10,8 @@ host_yasl_sources = files(
 )
 if system == 'linux'
     host_yasl_sources += files('watch_inotify.c')
+elif system == 'darwin'
+    host_yasl_sources += files('watch_kqueue.c')
 else
     host_yasl_sources += files('watch_stub.c')
 endif

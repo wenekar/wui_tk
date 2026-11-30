@@ -607,6 +607,11 @@ static void test_no_stem_darkening_srgb_symmetry_and_subpx(wui_tk_gpu_context *c
         WUI_TK_LIT("Flip"), 0.0f, &arena, &glyphs, &count, NULL) == WUI_TK_OK);
     assert(count == 4u);
 
+    bool has_subpx_glyph = false;
+    for (uint32_t i = 0u; i < count; i++) {
+        has_subpx_glyph |= (glyphs[i].flags & WUI_TK_GLYPH_SUBPX) != 0u;
+    }
+
     const uint32_t W = 64u, H = 28u;
     size_t bytes = (size_t)W * (size_t)H * 4u;
     uint8_t *dark_px = (uint8_t *)calloc(1u, bytes);
@@ -661,8 +666,9 @@ static void test_no_stem_darkening_srgb_symmetry_and_subpx(wui_tk_gpu_context *c
     }
     assert(active_px >= 20u);
     assert(max_diff <= 0.02);
-    if (!wui_tk_gpu_is_software(ctx)) {
-        assert(has_subpx_color);
+    /* Software GPUs may also fall back to grayscale for LCD glyphs. */
+    if (!has_subpx_glyph || !wui_tk_gpu_is_software(ctx)) {
+        assert(has_subpx_color == has_subpx_glyph);
     }
 
     wui_tk_gpu_desc flag_check = {
@@ -836,6 +842,7 @@ int main(void) {
     test_srgb_and_pair_luts();
 #endif
 
+#ifdef WUI_TK_ENABLE_VULKAN
     /* Test software Vulkan fallback path explicitly first. */
     wui_tk_gpu_desc sw_desc = {
         .preferred_device_name = WUI_TK_LIT("llvmpipe"),
@@ -853,6 +860,7 @@ int main(void) {
         wui_tk_gpu_destroy(sw_ctx);
         printf("test_render: software Vulkan (llvmpipe) assertions passed\n");
     }
+#endif
 
     /* Test default GPU context creation (hardware or software fallback). */
     wui_tk_gpu_desc def_desc = { .allow_software_vulkan = true };

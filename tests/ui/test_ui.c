@@ -182,9 +182,14 @@ static void test_imm_widgets_and_ping_pong_frames(void) {
             inp.keys_pressed = &ke;
             inp.keys_pressed_count = 1u;
         } else if (frame == 8u) {
-            /* Ctrl+Z undoes backspace. */
+            /* Ctrl+Z (Cmd+Z on macOS) undoes backspace. */
             ke.keycode = WUI_TK_KEY_Z;
-            inp.mods = WUI_TK_MOD_CTRL;
+            inp.mods =
+#ifdef __APPLE__
+                WUI_TK_MOD_SUPER;
+#else
+                WUI_TK_MOD_CTRL;
+#endif
             inp.keys_pressed = &ke;
             inp.keys_pressed_count = 1u;
         } else if (frame == 9u) {
@@ -354,6 +359,57 @@ static void run_4scale_audits(wui_tk_font_system *fonts, bool with_ttf) {
     wui_tk_scene_destroy(&scene);
 }
 
+static void test_fallback_icon_centering(const char *reg_path) {
+    wui_tk_font_system_desc desc = { .flags = WUI_TK_FONT_SYS_DISABLE_SYSTEM_FONTS };
+    wui_tk_font_system *fonts = wui_tk_font_system_create(&desc);
+    assert(fonts != NULL);
+    const wui_tk_codepoint_range excluded = { WUI_TK_ICON_FIRST_CP, WUI_TK_ICON_LAST_CP };
+    /* Shift the text cap center away from the built-in fallback baseline. */
+    const wui_tk_font_source_desc source = {
+        .base_size_px = 26.0f,
+        .glyph_offset = { .y = 2.0f },
+        .exclude_ranges = &excluded,
+        .exclude_range_count = 1u,
+    };
+    assert(wui_tk_font_add_file(
+        fonts, WUI_TK_FONT_REGULAR, wui_tk_cstr(reg_path), &source, NULL) == WUI_TK_OK);
+
+    wui_tk_rect2f frame = wui_tk_rect2f_make(10.0f, 10.0f, 116.0f, 46.0f);
+    wui_tk_rect2f viewport = wui_tk_rect2f_make(0.0f, 0.0f, 160.0f, 80.0f);
+    wui_tk_metrics metrics = wui_tk_metrics_default(2.0f);
+    const float dprs[] = { 1.0f, 1.25f, 2.0f };
+    for (size_t i = 0u; i < sizeof(dprs) / sizeof(dprs[0]); i++) {
+        float dpr = dprs[i];
+        wui_tk_font_system_set_dpr(fonts, dpr);
+        float max_error = 0.5f / dpr + 1e-4f;
+        wui_tk_slice slice = {0};
+        assert(wui_tk_slice_reset(&slice, viewport) == WUI_TK_OK);
+        assert(wui_tk_paint_button(&slice, NULL, &metrics, fonts, frame,
+            WUI_TK_LIT(WUI_TK_ICON_PLAY " Play"), WUI_TK_STATE_NONE) == WUI_TK_OK);
+
+        const wui_tk_slice *slices[] = { &slice };
+        wui_tk_centering_audit painted = {0};
+        assert(wui_tk_audit_centering_slices(slices, 1u, fonts, 2.0f, NULL, &painted) == WUI_TK_OK);
+        assert(painted.item_count == 1u);
+        assert(!wui_tk_rect2f_is_empty(painted.items[0].measurement.icon_visual));
+        assert(fabsf(painted.items[0].measurement.icon_offset_y) <= max_error);
+        wui_tk_centering_audit_destroy(&painted);
+
+        wui_tk_scene scene = {0};
+        assert(wui_tk_scene_reset(&scene, viewport) == WUI_TK_OK);
+        assert(wui_tk_slice_commit(&scene, &slice) == WUI_TK_OK);
+        wui_tk_centering_audit reshaped = {0};
+        assert(wui_tk_audit_centering(&scene, fonts, 2.0f, NULL, &reshaped) == WUI_TK_OK);
+        assert(reshaped.item_count == 1u);
+        assert(!wui_tk_rect2f_is_empty(reshaped.items[0].measurement.icon_visual));
+        assert(fabsf(reshaped.items[0].measurement.icon_offset_y) <= max_error);
+        wui_tk_centering_audit_destroy(&reshaped);
+        wui_tk_scene_destroy(&scene);
+        wui_tk_slice_destroy(&slice);
+    }
+    wui_tk_font_system_destroy(fonts);
+}
+
 static void test_4scale_audits_font5x7_and_ttf(void) {
     /* 1. Built-in 5x7 fallback (no external TTF loaded). */
     wui_tk_font_system_desc desc = {0};
@@ -367,6 +423,9 @@ static void test_4scale_audits_font5x7_and_ttf(void) {
     const char *reg_path = inter_regular_path();
     const char *bold_path = inter_bold_path();
     const char *icon_path = lucide_path();
+    if (reg_path != NULL) {
+        test_fallback_icon_centering(reg_path);
+    }
     if (reg_path != NULL && bold_path != NULL) {
         wui_tk_font_system *ttf_fonts = wui_tk_font_system_create(&desc);
         assert(ttf_fonts != NULL);

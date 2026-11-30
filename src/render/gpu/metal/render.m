@@ -500,8 +500,46 @@ wui_tk_status wui_tk_gpu_update_image(
     if (idx == 0u || idx >= ctx->image_slots_cap || !ctx->image_slots[idx].live) {
         return WUI_TK_ERR_INVALID_ARG;
     }
-    wui_tk_gpu_retire_image(ctx, handle);
-    return WUI_TK_ERR_UNSUPPORTED;
+    uint32_t bpp = 0u;
+    MTLPixelFormat fmt = map_mtl_format(desc->format, &bpp);
+    if (fmt == MTLPixelFormatInvalid) {
+        return WUI_TK_ERR_INVALID_ARG;
+    }
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
+                                                                                  width:desc->width
+                                                                                 height:desc->height
+                                                                              mipmapped:NO];
+    td.usage = MTLTextureUsageShaderRead;
+    id<MTLTexture> tex = [ctx->device newTextureWithDescriptor:td];
+    if (!tex) {
+        return WUI_TK_ERR_OUT_OF_MEMORY;
+    }
+    if (desc->pixels.len > 0u && desc->pixels.data != NULL) {
+        size_t row_bytes = (size_t)desc->width * (size_t)bpp;
+        size_t stride = desc->stride_bytes >= row_bytes ? (size_t)desc->stride_bytes : row_bytes;
+        [tex replaceRegion:MTLRegionMake2D(0u, 0u, desc->width, desc->height)
+               mipmapLevel:0u
+                 withBytes:desc->pixels.data
+               bytesPerRow:stride];
+    }
+    id<MTLTexture> old = ctx->image_slots[idx].texture;
+    if (old) {
+        if (WUI_TK_GROW(ctx->retiring, ctx->retiring_cap, ctx->retiring_count + 1u)) {
+            ctx->retiring[ctx->retiring_count++] = (wui_tk_mtl_retired_image){
+                .retire_after_serial = ctx->submitted_serial,
+                .texture = old,
+            };
+        } else {
+            [old release];
+        }
+    }
+    ctx->image_slots[idx] = (wui_tk_mtl_image_slot){
+        .texture = tex,
+        .width = desc->width,
+        .height = desc->height,
+        .live = true,
+    };
+    return WUI_TK_OK;
 }
 
 wui_tk_image_handle wui_tk_gpu_register_external_vk(

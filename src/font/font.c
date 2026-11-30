@@ -335,16 +335,18 @@ const wui_tk_baked_glyph *wui_tk_font_bake_glyph_locked(
             if (wui_tk_atlas_pack(sys, bm, &ax, &ay)) {
                 float lw = (float)bm->width / sys->dpr;
                 float lh = (float)bm->height / sys->dpr;
+                entry.shaped.local_ink = wui_tk_atlas_measure_local_ink(bm, lw, lh);
                 entry.shaped.flags |= WUI_TK_GLYPH_VISIBLE;
                 entry.shaped.offset_x = (float)bm->left / sys->dpr;
-                entry.shaped.offset_y = off_y;
+                entry.shaped.offset_y = center_on_line
+                    ? bucket->cap_center - wui_tk_rect2f_center(entry.shaped.local_ink).y
+                    : off_y;
                 entry.shaped.quad = wui_tk_rect2f_make(entry.shaped.offset_x, entry.shaped.offset_y, lw, lh);
                 entry.shaped.atlas_x = ax;
                 entry.shaped.atlas_y = ay;
                 entry.shaped.atlas_width = (uint16_t)bm->width;
                 entry.shaped.atlas_height = (uint16_t)bm->height;
                 wui_tk_atlas_fill_uv(&sys->atlas, ax, ay, (uint16_t)bm->width, (uint16_t)bm->height, &entry.shaped);
-                entry.shaped.local_ink = wui_tk_atlas_measure_local_ink(bm, lw, lh);
             }
         }
         return bucket_insert_glyph(bucket, &entry);
@@ -1341,8 +1343,9 @@ static bool shape_word_range_locked(
         }
         for (uint32_t k = run_start; k < run_end; k++) {
             uint32_t cp = sys->scratch_cps[k];
+            bool center_on_line = wui_tk_icon_is_pua(cp);
             const wui_tk_baked_glyph *baked = wui_tk_font_bake_glyph_locked(
-                sys, role, bucket, 0u, cp, cp, 0u, 0u, false);
+                sys, role, bucket, 0u, cp, cp, 0u, 0u, center_on_line);
             if (!baked) {
                 return false;
             }
@@ -1355,7 +1358,7 @@ static bool shape_word_range_locked(
             wt->advance_x = baked->shaped.advance_x;
             wt->x_offset = 0.0f;
             wt->y_offset = 0.0f;
-            wt->center_on_line = false;
+            wt->center_on_line = center_on_line;
             wt->shaped = baked->shaped;
         }
         run_start = run_end;

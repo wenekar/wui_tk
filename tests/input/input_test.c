@@ -395,21 +395,31 @@ static void config_reload_style_test(void) {
 
     wui_tk_keymap km;
     wui_tk_keymap_init(&km);
-    wui_tk_input_key_event ctrl_c = { .codepoint = 'c', .mods = WUI_TK_INPUT_MOD_CTRL };
+    /* macOS binds copy to Cmd+C for every style: the style only switches the
+     * Linux chord between Ctrl+C and Ctrl+Shift+C, the platform preset wins. */
+#ifdef __APPLE__
+    wui_tk_input_key_event copy_chord = { .codepoint = 'c', .mods = WUI_TK_INPUT_MOD_SUPER };
+#else
+    wui_tk_input_key_event copy_chord = { .codepoint = 'c', .mods = WUI_TK_INPUT_MOD_CTRL };
+#endif
     wui_tk_input_config_load(&km);
-    assert(wui_tk_keymap_lookup(&km, &ctrl_c) == WUI_TK_COMMAND_COPY);
+    assert(wui_tk_keymap_lookup(&km, &copy_chord) == WUI_TK_COMMAND_COPY);
 
     write_input_config(path, "style = legacy\n");
     wui_tk_input_config_load(&km);
-    assert(wui_tk_keymap_lookup(&km, &ctrl_c) == WUI_TK_COMMAND_NONE);
+#ifdef __APPLE__
+    assert(wui_tk_keymap_lookup(&km, &copy_chord) == WUI_TK_COMMAND_COPY);
+#else
+    assert(wui_tk_keymap_lookup(&km, &copy_chord) == WUI_TK_COMMAND_NONE);
+#endif
 
     write_input_config(path, "clear\nstyle = modern\n");
     wui_tk_input_config_load(&km);
-    assert(wui_tk_keymap_lookup(&km, &ctrl_c) == WUI_TK_COMMAND_NONE);
+    assert(wui_tk_keymap_lookup(&km, &copy_chord) == WUI_TK_COMMAND_NONE);
 
     write_input_config(path, "style = legacy\nclear\n");
     wui_tk_input_config_load(&km);
-    assert(wui_tk_keymap_lookup(&km, &ctrl_c) == WUI_TK_COMMAND_NONE);
+    assert(wui_tk_keymap_lookup(&km, &copy_chord) == WUI_TK_COMMAND_NONE);
 
     wui_tk_keymap_free(&km);
     unlink(path);

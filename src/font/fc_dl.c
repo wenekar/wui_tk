@@ -1,4 +1,4 @@
-/* Shared dlopen("libfontconfig.so.1") loader for wui_tk FreeType font modules. */
+/* Shared dynamic Fontconfig loader for wui_tk FreeType font modules. */
 
 #include "font/internal/fc_dl.h"
 
@@ -32,10 +32,24 @@ static bool fc_load_locked(void) {
     }
     g_fc_load_tried = true;
 
+#ifdef __APPLE__
+    static const char *const dylibs[] = {
+        "libfontconfig.1.dylib",
+        "libfontconfig.dylib",
+        "/opt/homebrew/lib/libfontconfig.1.dylib",
+        "/usr/local/lib/libfontconfig.1.dylib",
+        "/opt/local/lib/libfontconfig.1.dylib",
+    };
+    void *lib = NULL;
+    for (size_t i = 0u; i < sizeof(dylibs) / sizeof(dylibs[0]) && !lib; i++) {
+        lib = dlopen(dylibs[i], RTLD_LAZY | RTLD_LOCAL);
+    }
+#else
     void *lib = dlopen("libfontconfig.so.1", RTLD_LAZY | RTLD_LOCAL);
     if (!lib) {
         lib = dlopen("libfontconfig.so", RTLD_LAZY | RTLD_LOCAL);
     }
+#endif
     if (!lib) {
         return false;
     }

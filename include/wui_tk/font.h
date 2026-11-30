@@ -52,7 +52,8 @@ typedef enum wui_tk_font_hint_style {
     WUI_TK_FONT_HINT_FULL = 4
 } wui_tk_font_hint_style;
 
-/* Antialiasing mode applied during glyph rasterization. */
+/* Requested antialiasing mode. The Core Text atlas uses grayscale coverage
+ * for non-color glyphs, including when an LCD mode is requested. */
 typedef enum wui_tk_font_aa_mode {
     WUI_TK_FONT_AA_AUTO = 0,
     WUI_TK_FONT_AA_GRAYSCALE = 1,

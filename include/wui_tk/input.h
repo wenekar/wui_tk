@@ -371,36 +371,53 @@ typedef struct wui_tk_input_data {
     bool dropped;
 } wui_tk_input_data;
 
+/* Payload structs for the input_event union. They live outside the union on
+ * purpose: clang calls unnamed struct types inside an anonymous union an
+ * extension (-Wnested-anon-types breaks -Werror builds in C), while C++
+ * forbids declaring any type inside an anonymous union. Named member
+ * declarations are valid in both. */
+typedef struct wui_tk_input_focus_event {
+    bool focused;
+} wui_tk_input_focus_event;
+
+typedef struct wui_tk_input_text_event {
+    char utf8[48];
+    uint8_t len;
+    uint8_t source; /* wui_tk_input_text_source */
+} wui_tk_input_text_event;
+
+typedef struct wui_tk_input_drop_type_event {
+    char *mime;
+    char *data;
+    size_t len;
+    wui_tk_vec2i pos;
+    bool leave;
+} wui_tk_input_drop_type_event;
+
+typedef struct wui_tk_input_ime_event {
+    char *data;
+    size_t len;
+    int begin;
+    int end;
+    uint64_t revision;
+    bool edit;
+} wui_tk_input_ime_event;
+
+typedef struct wui_tk_input_shortcut_event {
+    wui_tk_command_id action;
+} wui_tk_input_shortcut_event;
+
 typedef struct wui_tk_input_event {
     union {
         wui_tk_input_key_event key;
         wui_tk_input_mouse_event mouse;
-        struct { bool focused; } focus;
-
-        struct {
-            char utf8[48];
-            uint8_t len;
-            uint8_t source; /* wui_tk_input_text_source */
-        } text;
-
+        wui_tk_input_focus_event focus;
+        wui_tk_input_text_event text;
         wui_tk_input_data paste;
         wui_tk_input_data drop;
-        struct {
-            char *mime;
-            char *data;
-            size_t len;
-            wui_tk_vec2i pos;
-            bool leave;
-        } drop_type;
-        struct {
-            char *data;
-            size_t len;
-            int begin;
-            int end;
-            uint64_t revision;
-            bool edit;
-        } ime;
-        struct { wui_tk_command_id action; } shortcut;
+        wui_tk_input_drop_type_event drop_type;
+        wui_tk_input_ime_event ime;
+        wui_tk_input_shortcut_event shortcut;
     };
     wui_tk_input_kind kind;
 } wui_tk_input_event;

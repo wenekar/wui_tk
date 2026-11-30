@@ -609,6 +609,8 @@ set(WUI_TK_HOST_YASL_SOURCES
 )
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     list(APPEND WUI_TK_HOST_YASL_SOURCES src/host/yasl/watch_inotify.c)
+elseif(APPLE)
+    list(APPEND WUI_TK_HOST_YASL_SOURCES src/host/yasl/watch_kqueue.c)
 else()
     list(APPEND WUI_TK_HOST_YASL_SOURCES src/host/yasl/watch_stub.c)
 endif()
@@ -647,6 +649,7 @@ add_library(wui_tk::host_yasl ALIAS wui_tk_host_yasl)
 set_source_files_properties(
     src/host/yasl/watch.c
     src/host/yasl/watch_inotify.c
+    src/host/yasl/watch_kqueue.c
     src/host/yasl/worker.c
     PROPERTIES SKIP_UNITY_BUILD_INCLUSION TRUE
 )
@@ -837,12 +840,17 @@ if(WUI_TK_BUILD_TESTS)
 
     add_executable(wui_tk_test_font tests/font/test_font.c)
     target_include_directories(wui_tk_test_font PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_compile_definitions(wui_tk_test_font PRIVATE ${WUI_TK_FONT_DEFINES})
     target_link_libraries(wui_tk_test_font PRIVATE wui_tk::font)
     wui_tk_apply_strict_flags(wui_tk_test_font)
     add_test(NAME wui_tk_font COMMAND wui_tk_test_font)
 
     add_executable(wui_tk_test_render tests/render/test_render.c)
     target_include_directories(wui_tk_test_render PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    if(APPLE)
+        target_include_directories(wui_tk_test_font PRIVATE tests/compat)
+        target_include_directories(wui_tk_test_render PRIVATE tests/compat)
+    endif()
     target_link_libraries(wui_tk_test_render PRIVATE wui_tk::render)
     wui_tk_apply_strict_flags(wui_tk_test_render)
     add_test(NAME wui_tk_render COMMAND wui_tk_test_render)

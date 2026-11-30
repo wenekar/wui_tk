@@ -525,7 +525,12 @@ static void test_sequence1_bold_12px_crispness_and_subpx(void) {
     assert(wui_tk_unpack_primitive_kind(scene.instances[0].kind_and_corners) == WUI_TK_PRIM_GLYPH);
     wui_tk_scene_destroy(&scene);
 
-    /* Explicit WUI_TK_FONT_AA_RGB at 1x produces WUI_TK_GLYPH_SUBPX with distinct subpixel channels. */
+    /* FreeType supplies LCD coverage at 1x. Core Text supplies grayscale coverage. */
+#ifdef WUI_TK_USE_CORETEXT
+    const bool expect_subpx = false;
+#else
+    const bool expect_subpx = true;
+#endif
     wui_tk_font_set_aa_mode(sys, WUI_TK_FONT_AA_RGB);
     wui_tk_shaped_glyph *rgb_glyphs = NULL;
     uint32_t rgb_count = 0u;
@@ -534,18 +539,22 @@ static void test_sequence1_bold_12px_crispness_and_subpx(void) {
         sys, WUI_TK_FONT_BOLD, 12.0f, wui_tk_vec2f_make(0.0f, 0.0f),
         WUI_TK_LIT("Sequence 1"), 0.0f, &arena, &rgb_glyphs, &rgb_count, NULL) == WUI_TK_OK);
     assert(rgb_count == 10u);
-    assert((rgb_glyphs[0].flags & WUI_TK_GLYPH_SUBPX) != 0u);
+    assert((rgb_glyphs[0].flags & WUI_TK_GLYPH_VISIBLE) != 0u);
+    assert(((rgb_glyphs[0].flags & WUI_TK_GLYPH_SUBPX) != 0u) == expect_subpx);
     bool has_subpx_fringe = false;
+    bool has_ink = false;
     for (uint16_t py = 0u; py < rgb_glyphs[0].atlas_height; py++) {
         for (uint16_t px = 0u; px < rgb_glyphs[0].atlas_width; px++) {
             wui_tk_color c = wui_tk_font_atlas_sample_rgba(
                 sys, rgb_glyphs[0].atlas_x + (int32_t)px, rgb_glyphs[0].atlas_y + (int32_t)py);
+            has_ink |= c.a != 0u;
             if (c.r != c.g || c.g != c.b) {
                 has_subpx_fringe = true;
             }
         }
     }
-    assert(has_subpx_fringe);
+    assert(has_ink);
+    assert(has_subpx_fringe == expect_subpx);
 
     /* HiDPI DPR 2.0 under WUI_TK_FONT_AA_AUTO automatically falls back to grayscale. */
     wui_tk_font_set_aa_mode(sys, WUI_TK_FONT_AA_AUTO);
@@ -714,14 +723,20 @@ static void test_glyph_intern_expand_and_epoch(void) {
 
 static void test_cell_font_settings_and_size(void) {
     wui_tk_font_hint_style hs = WUI_TK_FONT_HINT_NONE;
+    wui_tk_font_aa_mode aa = WUI_TK_FONT_AA_AUTO;
+#ifdef WUI_TK_USE_CORETEXT
+    assert(wui_tk_font_parse_hint_style("OFF", &hs) && hs == WUI_TK_FONT_HINT_NONE);
+    assert(!wui_tk_font_parse_hint_style("full", &hs));
+    assert(wui_tk_font_parse_aa_mode("grayscale", &aa) && aa == WUI_TK_FONT_AA_GRAYSCALE);
+    assert(!wui_tk_font_parse_aa_mode("subpixel", &aa));
+#else
     assert(wui_tk_font_parse_hint_style("full", &hs) && hs == WUI_TK_FONT_HINT_FULL);
     assert(wui_tk_font_parse_hint_style("SLIGHT", &hs) && hs == WUI_TK_FONT_HINT_SLIGHT);
     assert(strcmp(wui_tk_font_hint_style_name(WUI_TK_FONT_HINT_MEDIUM), "medium") == 0);
-    assert(!wui_tk_font_parse_hint_style("bogus", &hs));
-
-    wui_tk_font_aa_mode aa = WUI_TK_FONT_AA_AUTO;
     assert(wui_tk_font_parse_aa_mode("subpixel", &aa) && aa == WUI_TK_FONT_AA_RGB);
     assert(wui_tk_font_parse_aa_mode("gray", &aa) && aa == WUI_TK_FONT_AA_GRAYSCALE);
+#endif
+    assert(!wui_tk_font_parse_hint_style("bogus", &hs));
     assert(strcmp(wui_tk_font_aa_mode_name(WUI_TK_FONT_AA_MONO), "mono") == 0);
     assert(!wui_tk_font_parse_aa_mode("bogus", &aa));
 
@@ -760,7 +775,12 @@ static void accum_span(void *ctx, const wui_tk_glyph_span *span) {
 }
 
 static void test_cell_font_instance_cache_and_draw(void) {
+#if defined(__APPLE__) && !defined(WUI_TK_USE_CORETEXT)
+    /* Use a bundled face so this fixture also works without Fontconfig. */
+    wui_tk_font_set_family("/System/Library/Fonts/Menlo.ttc");
+#else
     wui_tk_font_set_family("DejaVu Sans Mono,Liberation Mono,monospace");
+#endif
     assert(wui_tk_cell_font_init());
 
     wui_tk_font_instance *def = wui_tk_font_instance_default();
@@ -825,7 +845,11 @@ static void test_cell_font_instance_cache_and_draw(void) {
 
     /* Secondary font instance acquisition & ref/unref. */
     wui_tk_font_instance_desc prop_desc = {
+#if defined(__APPLE__) && !defined(WUI_TK_USE_CORETEXT)
+        .family_list = resolve_system_ttf(false),
+#else
         .family_list = "DejaVu Sans,sans-serif",
+#endif
         .size = { .pt = 12, .scale_120 = 120u },
         .weight = WUI_TK_FONT_WEIGHT_BOLD_MIN,
         .slant = WUI_TK_FONT_SLANT_ITALIC,

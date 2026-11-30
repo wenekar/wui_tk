@@ -306,6 +306,8 @@ struct fb_builder {
     uint16_t nonempty_pages;
 };
 
+/* Everything in this span is only used by the fontconfig scan below. */
+#ifdef WUI_TK_HAVE_FC_DLOPEN
 static uint64_t bytes_hash(const void *data, size_t len) {
     const uint8_t *p = (const uint8_t *)data;
     uint64_t h = WUI_TK_HASH64_BASIS;
@@ -672,6 +674,7 @@ static void shrink_allocation(void **ptr, size_t used_bytes) {
         *ptr = shrunk;
     }
 }
+#endif /* WUI_TK_HAVE_FC_DLOPEN */
 
 static bool fallback_init_locked(void) {
 #ifdef WUI_TK_HAVE_FC_DLOPEN

@@ -68,13 +68,48 @@ static void ct_read_table_metrics(CTFontRef ct_font, hb_face_t *hb_face, wui_tk_
         meta->is_italic = (fs_sel & 1u) != 0u;
     }
     hb_blob_destroy(os2_blob);
+    meta->cap_height_units = 0.0f;
+}
 
-    CGFloat cap_pt = CTFontGetCapHeight(ct_font);
-    if (cap_pt > 0.0) {
-        meta->cap_height_units = (float)(cap_pt * (double)upem / (double)WUI_TK_FONT_REF_SIZE_PX);
-    } else {
-        meta->cap_height_units = (float)meta->hhea_ascender * 0.72f;
+/* Cap height must match the FreeType derivation (backend_ft.c) so both
+ * backends report identical metrics for the same font: measure the ink top of
+ * 'H', fall back to OS/2 sCapHeight, then to 0.72x the hhea ascender.
+ * CTFontGetCapHeight is deliberately not used; CoreText derives it from a
+ * different source than FreeType and the mismatch shifts baselines enough to
+ * fail the centering audits. */
+static void ct_refine_cap_height(wui_tk_ct_face *bf, wui_tk_font_source *meta) {
+    if (!bf || !bf->hb_font || !bf->ct_font || !meta || meta->units_per_em <= 0) {
+        return;
     }
+    float cap_units = 0.0f;
+    hb_codepoint_t gid = 0u;
+    if (hb_font_get_nominal_glyph(bf->hb_font, (hb_codepoint_t)'H', &gid) && gid != 0u) {
+        /* Exact ink top of 'H' in points at the reference size, mirroring
+         * FreeType's outline measure. */
+        CGGlyph cg = (CGGlyph)gid;
+        CGRect bb = CTFontGetBoundingRectsForGlyphs(bf->ct_font, kCTFontOrientationHorizontal,
+                                                    &cg, NULL, 1);
+        if (!CGRectIsNull(bb) && !CGRectIsEmpty(bb) && bb.origin.y + bb.size.height > 0.0) {
+            cap_units = (float)((bb.origin.y + bb.size.height) * (double)meta->units_per_em /
+                                (double)WUI_TK_FONT_REF_SIZE_PX);
+        }
+    }
+    if (!(cap_units > 0.0f)) {
+        hb_blob_t *os2_blob = hb_face_reference_table(bf->hb_face, HB_TAG('O', 'S', '/', '2'));
+        unsigned int os2_len = 0u;
+        const uint8_t *os2_data = (const uint8_t *)hb_blob_get_data(os2_blob, &os2_len);
+        if (os2_data && os2_len >= 90u) {
+            int16_t s_cap = ct_read_s16(os2_data + 88u);
+            if (s_cap > 0) {
+                cap_units = (float)s_cap;
+            }
+        }
+        hb_blob_destroy(os2_blob);
+    }
+    if (!(cap_units > 0.0f)) {
+        cap_units = (float)meta->hhea_ascender * 0.72f;
+    }
+    meta->cap_height_units = cap_units;
 }
 
 static bool ct_be_init(wui_tk_font_system *sys) {
@@ -161,6 +196,9 @@ static void *ct_be_open_memory_face(wui_tk_font_system *sys, const uint8_t *byte
     bf->hb_face = hb_face;
     bf->hb_font = hb_font;
     bf->ref_size_px = WUI_TK_FONT_REF_SIZE_PX;
+    if (out_meta) {
+        ct_refine_cap_height(bf, out_meta);
+    }
     return bf;
 }
 

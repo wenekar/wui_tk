@@ -6,6 +6,14 @@ test_core = executable(
 )
 test('wui_tk_core', test_core)
 
+# Apple's libc does not ship <threads.h>; tests/compat provides a small
+# pthreads-backed shim for targets that include it. Other platforms use
+# their system header (the compat dir is only added on darwin).
+threads_compat_inc = []
+if host_machine.system() == 'darwin'
+    threads_compat_inc = include_directories('compat')
+endif
+
 test_text_break = executable(
     'wui_tk_test_text_break',
     files('core/text_break_test.c'),
@@ -131,7 +139,7 @@ test('wui_tk_scene_px', test_scene_px)
 test_font = executable(
     'wui_tk_test_font',
     files('font/test_font.c'),
-    include_directories: src_inc,
+    include_directories: [src_inc, threads_compat_inc],
     dependencies: [wui_tk_font_dep],
 )
 test('wui_tk_font', test_font)
@@ -160,7 +168,7 @@ endif
 test_render = executable(
     'wui_tk_test_render',
     files('render/test_render.c'),
-    include_directories: src_inc,
+    include_directories: [src_inc, threads_compat_inc],
     dependencies: [wui_tk_render_dep],
 )
 test('wui_tk_render', test_render, env: render_test_env)

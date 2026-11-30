@@ -591,6 +591,10 @@ static FT_Face probe_slot_style_face(const wui_tk_ft_face_slot *f, FT_Face regul
                                      wui_tk_font_variant variant, int slant, int weight,
                                      struct wui_tk_ft_font_blob **out_blob,
                                      char **out_path, int *out_index) {
+#ifndef WUI_TK_HAVE_FC_DLOPEN
+    (void)f;
+    (void)variant;
+#endif
     struct style_probe_id id;
     style_probe_id_init(&id, weight);
 #ifdef WUI_TK_HAVE_FC_DLOPEN

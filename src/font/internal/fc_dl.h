@@ -7,7 +7,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#if !defined(_WIN32) && !defined(__APPLE__) && !defined(WUI_TK_USE_CORETEXT) && !defined(WUI_TK_USE_DIRECTWRITE)
+#if !defined(_WIN32) && !defined(WUI_TK_USE_CORETEXT) && !defined(WUI_TK_USE_DIRECTWRITE)
 #  define WUI_TK_HAVE_FC_DLOPEN 1
 #endif
 

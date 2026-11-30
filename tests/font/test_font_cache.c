@@ -38,6 +38,17 @@ static double cache_ink(wui_tk_font_instance *fi, uint32_t cp) {
 }
 
 static void test_parallel_window_drain(void) {
+#if defined(__APPLE__) && defined(WUI_TK_USE_CORETEXT)
+    const char *initial_family = "CourierNewPS-BoldMT";
+    const char *lighter_family = "CourierNewPSMT";
+#elif defined(__APPLE__)
+    const char *initial_family = "/System/Library/Fonts/Supplemental/Courier New Bold.ttf";
+    const char *lighter_family = "/System/Library/Fonts/Supplemental/Courier New.ttf";
+#else
+    const char *initial_family = "JetBrains Mono";
+    const char *lighter_family = "JetBrains Mono Thin";
+#endif
+    wui_tk_font_set_family(initial_family);
     assert(wui_tk_cell_font_init());
 
     wui_tk_font_instance_desc desc = { .size = { .pt = 20, .scale_120 = 120u } };
@@ -49,7 +60,7 @@ static void test_parallel_window_drain(void) {
     assert(ink_before > 0.0);
 
     /* Open a parallel window and populate the instance's glyph slots with the
-     * current (regular) face. */
+     * current face. */
     wui_tk_glyph_cache_set_parallel(true);
     const double ink_cached_before = cache_ink(fi, 'H');
     assert(ink_cached_before == ink_before);
@@ -57,7 +68,7 @@ static void test_parallel_window_drain(void) {
     /* Family change while the window is active: serial rebuild entry points
      * skip the instance mid-window, so subsequent fetches may return the
      * previous face. The contract does not pin this step; do not assert. */
-    wui_tk_font_set_family("JetBrains Mono Thin");
+    wui_tk_font_set_family(lighter_family);
     (void)cache_ink(fi, 'H');
 
     /* Ending the parallel window must drain: every instance whose built_gen
@@ -66,22 +77,20 @@ static void test_parallel_window_drain(void) {
     wui_tk_glyph_cache_set_parallel(false);
     wui_tk_glyph_cache_flush_deferred();
 
-    const double ink_thin = render_ink(fi, 'H');
-    assert(ink_thin != ink_before);
-    /* Thin is much lighter than regular. */
-    assert(ink_thin < ink_before);
-    assert(render_ink(fi, 'H') == ink_thin);
+    const double lighter_ink = render_ink(fi, 'H');
+    assert(lighter_ink > 0.0 && lighter_ink < ink_before);
+    assert(render_ink(fi, 'H') == lighter_ink);
 
     /* The drained cache must serve the new face: a fetch after the drain
      * re-renders into a cleared slot, so it matches the fresh raster. Without
-     * the drain the slot still holds the regular-face glyph from above. */
-    assert(cache_ink(fi, 'H') == ink_thin);
-    assert(cache_ink(fi, 'H') == ink_thin);
+     * the drain the slot still holds the glyph from the initial face. */
+    assert(cache_ink(fi, 'H') == lighter_ink);
+    assert(cache_ink(fi, 'H') == lighter_ink);
 
     /* Control: a family change in serial mode is covered by the documented
-     * serial refresh entry point and returns the instance to the regular face
+     * serial refresh entry point and returns the instance to the initial face
      * it was acquired with. */
-    wui_tk_font_set_family("JetBrains Mono");
+    wui_tk_font_set_family(initial_family);
     wui_tk_glyph_cache_refresh(fi);
     const double ink_control = render_ink(fi, 'H');
     assert(fabs(ink_control - ink_before) <= 0.10 * ink_before);

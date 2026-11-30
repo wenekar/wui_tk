@@ -178,6 +178,9 @@ void wui_tk_ft_reload_family(const char *family_list) {
     wui_tk_ft_load_named_face(want);
     if (!wui_tk_ft_num_faces) wui_tk_ft_load_named_face(FT_LAST_RESORT_FAMILY);
     if (!wui_tk_ft_num_faces) wui_tk_ft_load_named_face("monospace");
+#ifdef __APPLE__
+    if (!wui_tk_ft_num_faces) wui_tk_ft_load_named_face("/System/Library/Fonts/Menlo.ttc");
+#endif
     if (wui_tk_ft_num_faces) {
         int px = wui_tk_font_size_px((wui_tk_font_size){0});
         wui_tk_ft_size_face(wui_tk_ft_faces[0].styles[0], px);
