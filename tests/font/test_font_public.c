@@ -8,10 +8,18 @@
 #include "wui_tk/font.h"
 
 #include <assert.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <threads.h>
+
+static atomic_int wake_calls;
+
+static void count_wake(void) {
+    atomic_fetch_add(&wake_calls, 1);
+}
 
 static const char *system_ttf(void) {
     static const char *const paths[] = {
@@ -225,13 +233,35 @@ static void test_attach_registers_family(void) {
     wui_tk_font_done_family_list(after);
 }
 
+static void test_shared_begin_frame(void) {
+    wui_tk_font_shared_begin_frame(2.0f);
+    wui_tk_font_system *sys = wui_tk_font_shared_system();
+    assert(sys);
+    assert(wui_tk_font_system_get_dpr(sys) == 2.0f);
+    wui_tk_font_shared_begin_frame(0.0f);
+    assert(wui_tk_font_system_get_dpr(sys) == 2.0f);
+
+    /* The scan worker calls the registered wake function once the scan finishes. */
+    for (int i = 0; i < 1000 && atomic_load(&wake_calls) == 0; i++) {
+        thrd_sleep(&(struct timespec){ .tv_nsec = 10 * 1000 * 1000 }, NULL);
+    }
+    assert(atomic_load(&wake_calls) == 1);
+    assert(wui_tk_font_system_scan_is_ready(sys));
+    wui_tk_font_shared_begin_frame(1.0f);
+    assert(wui_tk_font_system_get_dpr(sys) == 1.0f);
+}
+
 int main(void) {
+    /* Registered before anything creates the shared font system, whose creation starts the
+     * system-font scan. */
+    wui_tk_font_shared_set_wake(count_wake);
     assert(wui_tk_cell_font_init());
     test_settings_round_trip();
     test_family_list();
     test_attach_validation();
     unsigned char *memory_font = test_attach_file_and_memory();
     test_attach_registers_family();
+    test_shared_begin_frame();
 
     /* The epoch never decreases, even though shutdown destroys the shared font system. */
     uint64_t before_shutdown = epoch_now();

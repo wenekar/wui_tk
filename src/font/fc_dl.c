@@ -63,6 +63,7 @@ static bool fc_load_locked(void) {
               fc_sym(lib, "FcConfigDestroy", &api.FcConfigDestroy) &&
               fc_sym(lib, "FcConfigAppFontAddDir", &api.FcConfigAppFontAddDir) &&
               fc_sym(lib, "FcConfigAppFontAddFile", &api.FcConfigAppFontAddFile) &&
+              fc_sym(lib, "FcConfigGetFonts", &api.FcConfigGetFonts) &&
               fc_sym(lib, "FcPatternCreate", &api.FcPatternCreate) &&
               fc_sym(lib, "FcPatternDestroy", &api.FcPatternDestroy) &&
               fc_sym(lib, "FcNameParse", &api.FcNameParse) &&

@@ -3,6 +3,7 @@
 #include "wui_tk/host_sdl3.h"
 
 #include "base/grow.h"
+#include "font/internal/shared.h"
 #include "wui_tk/icons.h"
 #include "wui_tk/unicode.h"
 
@@ -367,6 +368,8 @@ void wui_tk_host_sdl3_begin_frame(
     if (window) {
         g_hs3_menu.default_window = window;
     }
+    /* The host has no init call, so it registers on every frame; the store is idempotent. */
+    wui_tk_font_shared_set_wake(wui_tk_host_sdl3_wake_main_loop);
     if (!state || !out_input) {
         return;
     }

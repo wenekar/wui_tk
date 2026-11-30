@@ -147,7 +147,7 @@ test('wui_tk_font', test_font)
 test_font_public = executable(
     'wui_tk_test_font_public',
     files('font/test_font_public.c'),
-    include_directories: src_inc,
+    include_directories: [src_inc, threads_compat_inc],
     dependencies: [wui_tk_font_dep],
     override_options: ['werror=true'],
 )

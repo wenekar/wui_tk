@@ -8,12 +8,14 @@
 #include "wui_tk/font.h"
 #include "wui_tk/str.h"
 
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 
 static wui_tk_font_system *shared_system;
+static _Atomic(wui_tk_font_wake_fn) shared_wake;
 
 /* Epoch of shared systems destroyed earlier, so that wui_tk_font_get_epoch() never decreases
  * when a new shared system starts counting from zero. */
@@ -25,6 +27,14 @@ static uint64_t retired_epoch;
 static wui_tk_font_hint_style applied_hinting = WUI_TK_FONT_HINT_AUTO;
 static wui_tk_font_aa_mode applied_antialias = WUI_TK_FONT_AA_AUTO;
 static bool applied_smoothing;
+
+static void shared_scan_finished(void *userdata) {
+    (void)userdata;
+    wui_tk_font_wake_fn wake = atomic_load_explicit(&shared_wake, memory_order_acquire);
+    if (wake) {
+        wake();
+    }
+}
 
 wui_tk_font_system *wui_tk_font_shared_system(void) {
     if (shared_system) {
@@ -40,8 +50,24 @@ wui_tk_font_system *wui_tk_font_shared_system(void) {
         (void)wui_tk_font_enable_system_fallback(shared_system, WUI_TK_FONT_REGULAR, 400u);
         (void)wui_tk_font_enable_system_fallback(shared_system, WUI_TK_FONT_BOLD, 700u);
         (void)wui_tk_font_enable_system_fallback(shared_system, WUI_TK_FONT_MONO, 400u);
+        wui_tk_font_start_system_scan(shared_system, shared_scan_finished, NULL);
     }
     return shared_system;
+}
+
+void wui_tk_font_shared_set_wake(wui_tk_font_wake_fn wake) {
+    atomic_store_explicit(&shared_wake, wake, memory_order_release);
+}
+
+void wui_tk_font_shared_begin_frame(float dpr) {
+    wui_tk_font_system *sys = wui_tk_font_shared_system();
+    if (!sys) {
+        return;
+    }
+    if (dpr > 0.0f) {
+        wui_tk_font_system_set_dpr(sys, dpr);
+    }
+    (void)wui_tk_font_poll_system_scan(sys);
 }
 
 void wui_tk_font_shared_system_destroy(void) {

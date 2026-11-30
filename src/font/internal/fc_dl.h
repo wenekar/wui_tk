@@ -54,7 +54,8 @@ enum {
     WUI_TK_FC_LCD_NONE = 0,
     WUI_TK_FC_LCD_DEFAULT = 1,
     WUI_TK_FC_LCD_LIGHT = 2,
-    WUI_TK_FC_LCD_LEGACY = 3
+    WUI_TK_FC_LCD_LEGACY = 3,
+    WUI_TK_FC_SET_APPLICATION = 1
 };
 
 #define WUI_TK_FC_CHARSET_MAP_SIZE 8u
@@ -68,6 +69,7 @@ typedef struct wui_tk_fc_api {
     void (*FcConfigDestroy)(FcConfig *);
     FcBool (*FcConfigAppFontAddDir)(FcConfig *, const FcChar8 *);
     FcBool (*FcConfigAppFontAddFile)(FcConfig *, const FcChar8 *);
+    FcFontSet *(*FcConfigGetFonts)(FcConfig *, int);
     FcPattern *(*FcPatternCreate)(void);
     void (*FcPatternDestroy)(FcPattern *);
     FcPattern *(*FcNameParse)(const FcChar8 *);

@@ -113,6 +113,24 @@ static char **app_font_files;
 static size_t app_font_count;
 static size_t app_font_cap;
 
+#ifdef WUI_TK_HAVE_FC_DLOPEN
+/* Adds path to fontconfig's application font set unless the set already contains it. The set
+ * survives an unpin while another fontconfig reference, such as a role-based font system,
+ * keeps fontconfig initialized, and adding the file again would duplicate its patterns.
+ * Requires the fontconfig query lock. */
+static bool app_font_add_once(const wui_tk_fc_api *fc, const char *path) {
+    FcFontSet *set = fc->FcConfigGetFonts(NULL, WUI_TK_FC_SET_APPLICATION);
+    for (int i = 0; set && i < set->nfont; i++) {
+        FcChar8 *file = NULL;
+        if (fc->FcPatternGetString(set->fonts[i], "file", 0, &file) == WUI_TK_FC_RESULT_MATCH &&
+            file && strcmp((const char *)file, path) == 0) {
+            return true;
+        }
+    }
+    return fc->FcConfigAppFontAddFile(NULL, (const FcChar8 *)path) != WUI_TK_FC_FALSE;
+}
+#endif
+
 static pthread_mutex_t cfg_style_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t style_probe_mu = PTHREAD_MUTEX_INITIALIZER;
 
@@ -300,7 +318,7 @@ static bool fc_ensure_locked(void) {
             fc->FcConfigAppFontAddDir(NULL, (const FcChar8 *)app_fonts);
         }
         for (size_t i = 0u; i < app_font_count; i++) {
-            fc->FcConfigAppFontAddFile(NULL, (const FcChar8 *)app_font_files[i]);
+            (void)app_font_add_once(fc, app_font_files[i]);
         }
         wui_tk_fc_query_unlock();
     }
@@ -364,7 +382,7 @@ bool wui_tk_ft_app_font_add(const char *path) {
     if (ok && atomic_load_explicit(&wui_tk_ft_fc_ready, memory_order_relaxed)) {
         const wui_tk_fc_api *fc = wui_tk_fc_get();
         wui_tk_fc_query_lock();
-        ok = fc && fc->FcConfigAppFontAddFile(NULL, (const FcChar8 *)copy);
+        ok = fc && app_font_add_once(fc, copy);
         wui_tk_fc_query_unlock();
     }
     if (ok) {

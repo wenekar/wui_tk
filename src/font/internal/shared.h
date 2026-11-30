@@ -5,11 +5,25 @@
 
 #include "wui_tk/font.h"
 
+/* Thread-safe function that wakes the host's main loop. */
+typedef void (*wui_tk_font_wake_fn)(void);
+
 /* Returns the role-based font system that serves scene text for the process and creates it on
  * the first call, with system fallback enabled for the regular, bold, and monospace roles and
- * the current hinting and antialiasing settings. Returns NULL when creation fails. Main thread
- * only. */
+ * the current hinting and antialiasing settings. Creation starts the background system-font
+ * scan, which warms the platform font resolver so that the first fallback lookup does not
+ * stall a frame. Returns NULL when creation fails. Main thread only. */
 wui_tk_font_system *wui_tk_font_shared_system(void);
+
+/* Sets the function that the scan worker thread calls when the system-font scan of the shared
+ * font system finishes. NULL disables the wake-up; the next frame then observes the finished
+ * scan. */
+void wui_tk_font_shared_set_wake(wui_tk_font_wake_fn wake);
+
+/* Prepares the shared font system for a frame: creates it if needed, applies dpr (ignored
+ * when not positive), and discards fallback placeholders once the system-font scan has
+ * finished. Main thread only, before any text of the frame is measured. */
+void wui_tk_font_shared_begin_frame(float dpr);
 
 /* Destroys the shared font system and every face attached to it. The next
  * wui_tk_font_shared_system() call creates a new one. */
