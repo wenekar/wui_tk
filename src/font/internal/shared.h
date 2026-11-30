@@ -3,7 +3,7 @@
 #ifndef WUI_TK_FONT_INTERNAL_SHARED_H
 #define WUI_TK_FONT_INTERNAL_SHARED_H
 
-#include "wui_tk/font.h"
+#include "font/internal/font_system.h"
 
 /* Returns the shared font system without creating it, or NULL when it does not exist. Code that
  * only renders or measures text uses this function, so an application that never creates the

@@ -17,9 +17,6 @@
 /* Static semantic version string literal. */
 #define WUI_TK_VERSION_STRING "0.0.3"
 
-/* Public C ABI and API revision counter. */
-#define WUI_TK_API_VERSION 1u
-
 #ifdef __cplusplus
 extern "C" {
 #endif

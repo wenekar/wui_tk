@@ -2,7 +2,7 @@
 #include "render/cpu/cell_cache.h"
 #include "render/cpu/decor.h"
 #include "render/cpu/pool.h"
-#include "wui_tk/font.h"
+#include "font/internal/cell_font.h"
 #include "wui_tk/render.h"
 
 #include <assert.h>

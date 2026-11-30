@@ -239,7 +239,6 @@ set(WUI_TK_FONT_SOURCES
     src/font/glyph/tile.c
     src/font/grid_cache.c
     src/font/hinting.c
-    src/font/settings.c
 )
 set(WUI_TK_FONT_DEPS Threads::Threads ${WUI_TK_MATH_LIB})
 set(WUI_TK_FONT_DEFINES "")

@@ -182,7 +182,6 @@ static const wui_tk_widget_ops POPUP_SHADOW_OPS = {
  * coordinate spaces correct without a display server or a native window. */
 static void popup_shadow_press_test(void)
 {
-    assert(wui_tk_cell_font_init());
     wui_tk_input in;
     wui_tk_yasl_window *w = make_window(&in, "");
     wui_tk_yasl_window_test_apply_geometry(w, &(wui_tk_yasl_geometry_info){ .scale = 2.0 });
@@ -216,7 +215,7 @@ static void popup_shadow_press_test(void)
     wui_tk_yasl_window_test_close_fake_popup(w);
     wui_tk_widget_destroy(&root);
     destroy_window(w, &in);
-    wui_tk_cell_font_shutdown();
+    wui_tk_font_done();
 }
 
 int main(void)

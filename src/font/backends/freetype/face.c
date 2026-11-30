@@ -348,10 +348,6 @@ static bool fc_ensure_locked(void) {
     const wui_tk_fc_api *fc = wui_tk_fc_get();
     if (fc && fc->FcConfigAppFontAddDir) {
         wui_tk_fc_query_lock();
-        const char *dev_dir = wui_tk_font_dev_fonts_dir();
-        if (dev_dir && dev_dir[0] != '\0') {
-            fc->FcConfigAppFontAddDir(NULL, (const FcChar8 *)dev_dir);
-        }
         char app_fonts[WUI_TK_APP_IDENTITY_PATH_MAX];
         if (wui_tk_app_identity_data_path(wui_tk_app_identity_current(), app_fonts,
                                           sizeof(app_fonts), "fonts")) {

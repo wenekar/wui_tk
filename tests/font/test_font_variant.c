@@ -2,7 +2,7 @@
  * aliases ("JetBrains Mono Thin") must resolve to their own italic face, not
  * to the base family's italic file. */
 
-#include "wui_tk/font.h"
+#include "font/internal/cell_font.h"
 
 #include <assert.h>
 #include <stdio.h>

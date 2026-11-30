@@ -1348,7 +1348,7 @@ inline void Apply(float scale) noexcept {
  * wui_tk_font_attach_memory(). sizePx is the pixel size at which the face's glyphs match the
  * role's primary face. Without settings.MergeMode, the face replaces every face previously
  * attached to role. Borrows data without copying: keep the bytes valid and unchanged until
- * wui_tk_cell_font_shutdown(). Copies settings.ExcludeRanges during the call. Ignores attach
+ * wui_tk_font_done(). Copies settings.ExcludeRanges during the call. Ignores attach
  * failures, which leave role unchanged. Returns the bold font descriptor for UiFontRole::Bold
  * and the regular font descriptor for every other role. */
 inline const UiFont *AddEngineFont(

@@ -530,7 +530,7 @@ uint32_t wui_tk_font_instance_scale_120(const wui_tk_font_instance *fi) {
     return fi ? fi->scale_120 : 120u;
 }
 
-uint64_t wui_tk_font_instance_version(const wui_tk_font_instance *fi) {
+uint64_t wui_tk_font_instance_cache_key(const wui_tk_font_instance *fi) {
     return fi ? (((uint64_t)fi->id << 32) | (uint32_t)wui_tk_font_generation()) : 0u;
 }
 

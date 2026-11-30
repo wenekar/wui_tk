@@ -65,8 +65,9 @@ static inline wui_tk_grid_underline wui_tk_grid_cell_underline(uint16_t flags) {
                                    WUI_TK_CELL_UNDERLINE_SHIFT);
 }
 
-/* Style bit flags carried in wui_tk_grid_cell.style. The bit layout matches the
- * WUI_TK_FONT_STYLE_* flags so one style value serves both stacks. */
+/* Style bit flags carried in wui_tk_grid_cell.style. Bold and italic select the
+ * face variant, emoji and text request emoji or text presentation, and wide rasterizes
+ * the glyph two cells wide. */
 typedef enum wui_tk_grid_cell_style {
     WUI_TK_CELL_STYLE_PLAIN = 0,
     WUI_TK_CELL_STYLE_BOLD = 1 << 0,

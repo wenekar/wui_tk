@@ -3,7 +3,7 @@
 #ifndef WUI_TK_FONT_INTERNAL_CELL_RESOLVER_H
 #define WUI_TK_FONT_INTERNAL_CELL_RESOLVER_H
 
-#include "wui_tk/font.h"
+#include "font/internal/cell_font.h"
 
 #ifdef __cplusplus
 extern "C" {

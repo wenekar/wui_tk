@@ -301,14 +301,14 @@ static void raster_row_once(
     int stride, int row, int x0, int x1, int cw, int ch, int cols, uint32_t l0_fg,
     uint32_t l0_bg, int reach) {
     struct wui_tk_cell_class *cls = wui_tk_cell_cache_begin(
-        cc, wui_tk_vec2i_make(cw, ch), wui_tk_font_instance_version(fi), l0_fg, l0_bg,
+        cc, wui_tk_vec2i_make(cw, ch), wui_tk_font_instance_cache_key(fi), l0_fg, l0_bg,
         cols, &rw->cache, 1);
     struct wui_tk_raster_frame rf = {
         .font = fi,
         .grid = view,
         .decor = ds,
         .cache = cls,
-        .font_version = wui_tk_font_instance_version(fi),
+        .font_version = wui_tk_font_instance_cache_key(fi),
         .origin = dst,
         .stride = stride,
         .cw = cw,
@@ -648,14 +648,14 @@ static void test_draw_grid_cpu_and_cold_warm_raster(void) {
     uint32_t *cold = (uint32_t *)calloc((size_t)w * (size_t)ch, sizeof(uint32_t));
     uint32_t *warm = (uint32_t *)calloc((size_t)w * (size_t)ch, sizeof(uint32_t));
     struct wui_tk_cell_class *cls = wui_tk_cell_cache_begin(
-        cc, wui_tk_vec2i_make(cw, ch), wui_tk_font_instance_version(fi),
+        cc, wui_tk_vec2i_make(cw, ch), wui_tk_font_instance_cache_key(fi),
         gd.default_fg, gd.default_bg, gd.cols, &rw.cache, 1);
     struct wui_tk_raster_frame rf_cold = {
         .font = fi,
         .grid = &view,
         .decor = ds,
         .cache = cls,
-        .font_version = wui_tk_font_instance_version(fi),
+        .font_version = wui_tk_font_instance_cache_key(fi),
         .origin = cold,
         .stride = w,
         .cw = cw,
@@ -678,7 +678,7 @@ static void test_draw_grid_cpu_and_cold_warm_raster(void) {
     for (int pass = 0; pass < 2; pass++) {
         memset(warm, 0, (size_t)w * (size_t)ch * sizeof(uint32_t));
         cls = wui_tk_cell_cache_begin(
-            cc, wui_tk_vec2i_make(cw, ch), wui_tk_font_instance_version(fi),
+            cc, wui_tk_vec2i_make(cw, ch), wui_tk_font_instance_cache_key(fi),
             gd.default_fg, gd.default_bg, gd.cols, &rw.cache, 1);
         struct wui_tk_raster_frame rf_warm = rf_cold;
         rf_warm.cache = cls;

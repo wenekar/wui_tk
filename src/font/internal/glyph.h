@@ -4,7 +4,7 @@
 #define WUI_TK_FONT_INTERNAL_GLYPH_H
 
 #include "font/internal/backend.h"
-#include "wui_tk/font.h"
+#include "font/internal/cell_font.h"
 
 #include <stdatomic.h>
 #include <stdbool.h>

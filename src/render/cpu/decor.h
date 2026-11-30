@@ -3,7 +3,7 @@
 #ifndef WUI_TK_RENDER_CPU_DECOR_H
 #define WUI_TK_RENDER_CPU_DECOR_H
 
-#include "wui_tk/font.h"
+#include "font/internal/cell_font.h"
 #include "wui_tk/grid.h"
 
 #include <stdbool.h>

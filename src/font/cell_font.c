@@ -21,9 +21,8 @@ _Thread_local wui_tk_cell_metrics wui_tk_font_thread_metrics = {
     .ink_rows = 0
 };
 
-/* Owned copy of the configured family list and optional dev fonts dir. */
+/* Owned copy of the configured family list. */
 static char *configured_family;
-static char *dev_fonts_dir;
 static int configured_size_pt = WUI_TK_FONT_DEFAULT_SIZE_PT;
 static _Atomic uint64_t font_generation_counter = 1;
 
@@ -37,20 +36,6 @@ wui_tk_cell_metrics wui_tk_font_thread_cell_metrics(void) {
 
 const char *wui_tk_font_get_family(void) {
     return configured_family ? configured_family : WUI_TK_FONT_DEFAULT_FAMILY;
-}
-
-void wui_tk_font_set_dev_fonts_dir(const char *dir) {
-    char *next = (dir && dir[0] != '\0') ? strdup(dir) : NULL;
-    if (dir && dir[0] != '\0' && !next) {
-        return;
-    }
-    char *prev = dev_fonts_dir;
-    dev_fonts_dir = next;
-    free(prev);
-}
-
-const char *wui_tk_font_dev_fonts_dir(void) {
-    return dev_fonts_dir;
 }
 
 /* Resets g to the cell size of metrics m; a wide style doubles the width. */

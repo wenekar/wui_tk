@@ -3,7 +3,8 @@
 #ifndef WUI_TK_FONT_INTERNAL_H
 #define WUI_TK_FONT_INTERNAL_H
 
-#include "wui_tk/font.h"
+#include "font/internal/cell_font.h"
+#include "font/internal/font_system.h"
 #include "wui_tk/icons.h"
 #include "wui_tk/scene.h"
 

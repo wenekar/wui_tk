@@ -1,7 +1,7 @@
 /* Unit tests for wui_tk font, icon, shaping, grid cache, and atlas layers under ASan/UBSan. */
 
 #include "wui_tk/arena.h"
-#include "wui_tk/font.h"
+#include "font/internal/cell_font.h"
 #include "wui_tk/icons.h"
 #include "wui_tk/unicode.h"
 
@@ -783,24 +783,6 @@ static void test_glyph_intern_expand_and_epoch(void) {
 }
 
 static void test_cell_font_settings_and_size(void) {
-    wui_tk_font_hint_style hs = WUI_TK_FONT_HINT_NONE;
-    wui_tk_font_aa_mode aa = WUI_TK_FONT_AA_AUTO;
-#ifdef WUI_TK_USE_CORETEXT
-    assert(wui_tk_font_parse_hint_style("OFF", &hs) && hs == WUI_TK_FONT_HINT_NONE);
-    assert(!wui_tk_font_parse_hint_style("full", &hs));
-    assert(wui_tk_font_parse_aa_mode("grayscale", &aa) && aa == WUI_TK_FONT_AA_GRAYSCALE);
-    assert(!wui_tk_font_parse_aa_mode("subpixel", &aa));
-#else
-    assert(wui_tk_font_parse_hint_style("full", &hs) && hs == WUI_TK_FONT_HINT_FULL);
-    assert(wui_tk_font_parse_hint_style("SLIGHT", &hs) && hs == WUI_TK_FONT_HINT_SLIGHT);
-    assert(strcmp(wui_tk_font_hint_style_name(WUI_TK_FONT_HINT_MEDIUM), "medium") == 0);
-    assert(wui_tk_font_parse_aa_mode("subpixel", &aa) && aa == WUI_TK_FONT_AA_RGB);
-    assert(wui_tk_font_parse_aa_mode("gray", &aa) && aa == WUI_TK_FONT_AA_GRAYSCALE);
-#endif
-    assert(!wui_tk_font_parse_hint_style("bogus", &hs));
-    assert(strcmp(wui_tk_font_aa_mode_name(WUI_TK_FONT_AA_MONO), "mono") == 0);
-    assert(!wui_tk_font_parse_aa_mode("bogus", &aa));
-
     wui_tk_font_set_configured_size(12);
     assert(wui_tk_font_configured_size() == 12);
     wui_tk_font_size resolved = wui_tk_font_size_resolve((wui_tk_font_size){0});
@@ -815,12 +797,20 @@ static void test_cell_font_settings_and_size(void) {
         .antialias = WUI_TK_FONT_AA_GRAYSCALE,
         .smoothing = true
     };
-    wui_tk_font_apply_settings(NULL, &next);
+    assert(wui_tk_font_set_settings(&next) == WUI_TK_OK);
     assert(strcmp(wui_tk_font_get_family(), "monospace") == 0);
     assert(wui_tk_font_configured_size() == 11);
+    wui_tk_font_settings applied = {0};
+    assert(wui_tk_font_get_settings(&applied) == WUI_TK_OK);
+    assert(strcmp(applied.cell_family, "monospace") == 0);
+    assert(applied.cell_size_pt == 11);
+    assert(applied.hinting == WUI_TK_FONT_HINT_SLIGHT);
+    assert(applied.antialias == WUI_TK_FONT_AA_GRAYSCALE);
+    assert(applied.smoothing);
 
-    wui_tk_font_set_family(WUI_TK_FONT_DEFAULT_FAMILY);
-    wui_tk_font_set_configured_size(WUI_TK_FONT_DEFAULT_SIZE_PT);
+    assert(wui_tk_font_set_settings(NULL) == WUI_TK_OK);
+    assert(strcmp(wui_tk_font_get_family(), WUI_TK_FONT_DEFAULT_FAMILY) == 0);
+    assert(wui_tk_font_configured_size() == WUI_TK_FONT_DEFAULT_SIZE_PT);
 }
 
 typedef struct {
@@ -836,6 +826,8 @@ static void accum_span(void *ctx, const wui_tk_glyph_span *span) {
 }
 
 static void test_cell_font_instance_cache_and_draw(void) {
+    /* Tiles need grayscale cell glyphs; subpixel coverage can widen a glyph past its cell. */
+    wui_tk_font_global_set_aa_mode(WUI_TK_FONT_AA_GRAYSCALE);
 #if defined(__APPLE__) && !defined(WUI_TK_USE_CORETEXT)
     /* Use a bundled face so this fixture also works without Fontconfig. */
     wui_tk_font_set_family("/System/Library/Fonts/Menlo.ttc");
@@ -942,6 +934,7 @@ static void test_cell_font_instance_cache_and_draw(void) {
     wui_tk_glyph_cache_flush_deferred();
     wui_tk_cell_font_shutdown();
     wui_tk_font_set_family(WUI_TK_FONT_DEFAULT_FAMILY);
+    wui_tk_font_global_set_aa_mode(WUI_TK_FONT_AA_AUTO);
 }
 
 int main(void) {

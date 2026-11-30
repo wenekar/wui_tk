@@ -7,7 +7,7 @@
 #include "render/cpu/decor.h"
 #include "font/internal/cell_resolver.h"
 #include "render/internal/grid_walk.h"
-#include "wui_tk/font.h"
+#include "font/internal/cell_font.h"
 #include "wui_tk/str.h"
 #include "wui_tk/scene.h"
 #include "wui_tk/unicode.h"
@@ -677,7 +677,7 @@ static bool build_grid(struct wui_tk_gpu_build *b, const struct grid_geometry *g
         .b = b,
         .geo = geo,
         .decor = wui_tk_decor_get(b->decor, metrics),
-        .font_version = wui_tk_font_instance_version(geo->font),
+        .font_version = wui_tk_font_instance_cache_key(geo->font),
         .default_bg = grid->default_bg | 0xFF000000u,
         .cursor_color = grid->cursor_color,
     };
@@ -859,10 +859,8 @@ static void scene_text(
     }
     const int max_rows = wui_tk_min_i32(
         op->grid_text.cell_h, (int)wui_tk_font_instance_metrics(fi)->cell_h);
-    const uint16_t flags = (uint16_t)(
-        ((op->grid_text.flags & WUI_TK_GRID_TEXT_BOLD) ? WUI_TK_FONT_STYLE_BOLD : 0u) |
-        ((op->grid_text.flags & WUI_TK_GRID_TEXT_ITALIC) ? WUI_TK_FONT_STYLE_ITALIC : 0u));
-    const uint64_t version = wui_tk_font_instance_version(fi);
+    const uint16_t flags = wui_tk_font_style_of_grid_text(op->grid_text.flags);
+    const uint64_t version = wui_tk_font_instance_cache_key(fi);
     float color[4];
     wui_tk_gpu_color(wui_tk_color_to_argb32(op->color0), 1.0f, color);
     int64_t tx = op->bounds_px.x;

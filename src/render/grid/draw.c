@@ -576,7 +576,7 @@ wui_tk_grid_result wui_tk_grid_draw_exec(
         key.grid = grid;
         key.cells = grid_view->cells;
         key.cell = wui_tk_vec2i_make(cw, ch);
-        key.font_version = wui_tk_font_instance_version(gfont);
+        key.font_version = wui_tk_font_instance_cache_key(gfont);
         key.palette_gen = grid_view->palette_gen;
         key.default_fg = grid_view->default_fg;
         key.default_bg = grid_view->default_bg;
@@ -598,7 +598,7 @@ wui_tk_grid_result wui_tk_grid_draw_exec(
     }
     wui_tk_grid_plan_ui_ink(scene_ok ? scene : NULL, grid, ch, rows, gr->ui);
 
-    uint64_t ufont_version = ufont ? wui_tk_font_instance_version(ufont) : 0u;
+    uint64_t ufont_version = ufont ? wui_tk_font_instance_cache_key(ufont) : 0u;
     const wui_tk_damage *ui_damage = frame->ui_damage;
     if ((scene && !scene_ok) || ufont_version != s->ui_font_version) {
         ui_damage = NULL;
@@ -886,7 +886,7 @@ bool wui_tk_grid_cursor_band_exec(
         .font = gfont,
         .grid = grid,
         .decor = wui_tk_decor_get(gr->decor, m),
-        .font_version = wui_tk_font_instance_version(gfont),
+        .font_version = wui_tk_font_instance_cache_key(gfont),
         .origin = gr->cursor_band,
         .stride = width,
         .cw = cw,

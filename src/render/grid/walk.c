@@ -21,13 +21,6 @@ bool wui_tk_grid_walk_reserve(int32_t cols) {
            wui_tk_glyph_cache_reserve_segment(cols);
 }
 
-WUI_TK_STATIC_ASSERT((unsigned)WUI_TK_CELL_STYLE_BOLD == (unsigned)WUI_TK_FONT_STYLE_BOLD &&
-                     (unsigned)WUI_TK_CELL_STYLE_ITALIC == (unsigned)WUI_TK_FONT_STYLE_ITALIC &&
-                     (unsigned)WUI_TK_CELL_STYLE_EMOJI == (unsigned)WUI_TK_FONT_STYLE_EMOJI &&
-                     (unsigned)WUI_TK_CELL_STYLE_TEXT == (unsigned)WUI_TK_FONT_STYLE_TEXT &&
-                     (unsigned)WUI_TK_CELL_STYLE_WIDE == (unsigned)WUI_TK_FONT_STYLE_WIDE,
-                     "cell style flags must match the font style bit layout");
-
 /* The glyph half of a resolved cell: everything except the colors. */
 struct look {
     uint64_t id;

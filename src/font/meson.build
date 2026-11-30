@@ -14,7 +14,6 @@ font_sources = files(
     'glyph/tile.c',
     'grid_cache.c',
     'hinting.c',
-    'settings.c',
 )
 
 if font_backend == 'coretext'

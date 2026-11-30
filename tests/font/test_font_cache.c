@@ -3,7 +3,7 @@
  * leave an instance serving stale cached glyphs (or rendering with the previous
  * face on backends that bind faces to instances) across frames. */
 
-#include "wui_tk/font.h"
+#include "font/internal/cell_font.h"
 
 #include <assert.h>
 #include <math.h>

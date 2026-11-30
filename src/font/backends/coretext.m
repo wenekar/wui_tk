@@ -351,10 +351,6 @@ static bool register_bundled_fonts(bool include_extras) {
             register_font_dir([[NSString stringWithUTF8String:resources]
                                stringByAppendingPathComponent:@"fonts"], include_extras);
         } else {
-            const char *dev_dir = wui_tk_font_dev_fonts_dir();
-            if (dev_dir && dev_dir[0] != '\0') {
-                register_font_dir([NSString stringWithUTF8String:dev_dir], include_extras);
-            }
             char app_fonts[WUI_TK_APP_IDENTITY_PATH_MAX];
             if (wui_tk_app_identity_data_path(wui_tk_app_identity_current(), app_fonts,
                                               sizeof(app_fonts), "fonts")) {

@@ -270,29 +270,6 @@ static const wui_tk_enum_name aa_mode_names[] = {
 };
 #endif
 
-static const wui_tk_enum_name *name_parse(const char *str, const wui_tk_enum_name *names) {
-    if (!str) {
-        return NULL;
-    }
-    for (; names->name; names++) {
-        if (wui_tk_strcasecmp(str, names->name) == 0) {
-            return names;
-        }
-    }
-    return NULL;
-}
-
-static const char *name_of(int value, const wui_tk_enum_name *names) {
-    /* Out-of-range values fall back to the canonical auto name that heads both tables. */
-    const char *auto_name = names[0].name;
-    for (; names->name; names++) {
-        if (names->value == value) {
-            return names->name;
-        }
-    }
-    return auto_name;
-}
-
 wui_tk_status wui_tk_font_get_raster_modes(wui_tk_font_raster_modes *amodes) {
     if (!amodes) {
         return WUI_TK_ERR_INVALID_ARG;
@@ -302,28 +279,4 @@ wui_tk_status wui_tk_font_get_raster_modes(wui_tk_font_raster_modes *amodes) {
         .antialias = aa_mode_names,
     };
     return WUI_TK_OK;
-}
-
-bool wui_tk_font_parse_hint_style(const char *str, wui_tk_font_hint_style *out) {
-    const wui_tk_enum_name *n = out ? name_parse(str, hint_style_names) : NULL;
-    if (n) {
-        *out = (wui_tk_font_hint_style)n->value;
-    }
-    return n != NULL;
-}
-
-bool wui_tk_font_parse_aa_mode(const char *str, wui_tk_font_aa_mode *out) {
-    const wui_tk_enum_name *n = out ? name_parse(str, aa_mode_names) : NULL;
-    if (n) {
-        *out = (wui_tk_font_aa_mode)n->value;
-    }
-    return n != NULL;
-}
-
-const char *wui_tk_font_hint_style_name(wui_tk_font_hint_style style) {
-    return name_of((int)style, hint_style_names);
-}
-
-const char *wui_tk_font_aa_mode_name(wui_tk_font_aa_mode aa) {
-    return name_of((int)aa, aa_mode_names);
 }

@@ -1151,9 +1151,7 @@ static void px_paint_text(
         return;
     }
     int32_t glyph_rows = (int32_t)wui_tk_font_instance_metrics(fi)->cell_h;
-    uint16_t flags = (uint16_t)(
-        ((op->grid_text.flags & WUI_TK_GRID_TEXT_BOLD) ? WUI_TK_FONT_STYLE_BOLD : 0u) |
-        ((op->grid_text.flags & WUI_TK_GRID_TEXT_ITALIC) ? WUI_TK_FONT_STYLE_ITALIC : 0u));
+    uint16_t flags = wui_tk_font_style_of_grid_text(op->grid_text.flags);
     uint32_t fg = wui_tk_color_to_argb32(op->color0);
     int64_t tx = op->bounds_px.x;
     for (size_t i = 0u; i < text.len;) {

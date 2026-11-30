@@ -5,7 +5,7 @@
 #include <string.h>
 
 #include "host/yasl/debug_internal.h"
-#include "wui_tk/font.h"
+#include "font/internal/cell_font.h"
 #include "wui_tk/unicode.h"
 
 enum dbg_status {

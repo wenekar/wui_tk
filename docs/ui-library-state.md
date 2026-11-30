@@ -458,6 +458,6 @@ Measurement changes can request a subsequent frame.
 
 The flex layout manages layout geometry.
 The UI library manages focus, input, actions, clipping, and scene construction.
-The text painter uses cell metrics from the UI font.
+The text painter measures and draws text with the cell metrics of the UI font, the `wui_tk_grid_font` descriptor in `wui_tk_grid_frame.ui_font`; see [Font API](font-api.md).
 Layout sizes can use pixels without cell units.
 Proportional text rendering is a separate planned change.

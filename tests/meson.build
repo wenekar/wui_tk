@@ -310,6 +310,14 @@ if has_cpu_render
     test('wui_tk_ui_css_clipping', test_ui_css_clipping)
 endif
 
+test_public_c = executable(
+    'wui_tk_test_public_c',
+    files('ffi/test_public_c.c'),
+    override_options: ['c_std=c11', 'werror=true'],
+    dependencies: [wui_tk_dep],
+)
+test('wui_tk_ffi_public_c', test_public_c)
+
 if add_languages('cpp', native: false, required: false)
     test_cxx = executable(
         'wui_tk_test_cxx',

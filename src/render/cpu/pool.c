@@ -5,7 +5,7 @@
 
 #ifdef WUI_TK_ENABLE_CELL_GRID
 
-#include "wui_tk/font.h"
+#include "font/internal/cell_font.h"
 #include "wui_tk/grid.h"
 
 #include <errno.h>

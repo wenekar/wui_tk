@@ -5,9 +5,9 @@
  * system; the tests then check that attaching the file's directory adds the family to
  * the family list and that a configured family resolves to the file after the
  * attachment. The Lucide.ttf fixture declares the family "lucide". */
-#include "font/internal/cell_font.h"
-#include "font/internal/shared.h"
 #include "wui_tk/font.h"
+#include "font/internal/shared.h"
+#include "font/internal/cell_font.h"
 #include "wui_tk/unicode.h"
 
 #include <assert.h>
@@ -215,8 +215,6 @@ static void test_raster_modes(void) {
     assert(strcmp(modes.antialias[1].name, "grayscale") == 0);
     assert(strcmp(modes.antialias[2].name, "mono") == 0);
     assert(modes.antialias[3].name == NULL);
-    assert(!wui_tk_font_parse_hint_style("full", &(wui_tk_font_hint_style){0}));
-    assert(!wui_tk_font_parse_aa_mode("subpixel", &(wui_tk_font_aa_mode){0}));
 #else
     expect_alias_after(modes.hinting, "none", "off");
     expect_alias_after(modes.hinting, "slight", "light");
@@ -231,37 +229,20 @@ static void test_raster_modes(void) {
     expect_alias_after(modes.antialias, "mono", "aliased");
 #endif
 
-    /* Every table name parses back to its value, and the *_name helpers report the
-     * first entry of each value: the tables and the legacy helpers share one source. */
+    /* Every entry names a declared enum value, and no name repeats in a table even with
+     * different letter case, so a case-insensitive lookup has one answer. */
     for (const wui_tk_enum_name *n = modes.hinting; n->name; n++) {
-        wui_tk_font_hint_style style = (wui_tk_font_hint_style)-1;
-        assert(wui_tk_font_parse_hint_style(n->name, &style));
-        assert((int)style == n->value);
-    }
-    for (const wui_tk_enum_name *n = modes.antialias; n->name; n++) {
-        wui_tk_font_aa_mode aa = (wui_tk_font_aa_mode)-1;
-        assert(wui_tk_font_parse_aa_mode(n->name, &aa));
-        assert((int)aa == n->value);
-    }
-    int last = -1;
-    for (const wui_tk_enum_name *n = modes.hinting; n->name; n++) {
-        if (n->value != last) {
-            last = n->value;
-            assert(strcmp(wui_tk_font_hint_style_name((wui_tk_font_hint_style)n->value),
-                          n->name) == 0);
+        assert(n->value >= WUI_TK_FONT_HINT_AUTO && n->value <= WUI_TK_FONT_HINT_FULL);
+        for (const wui_tk_enum_name *m = n + 1; m->name; m++) {
+            assert(strcasecmp(n->name, m->name) != 0);
         }
     }
-    last = -1;
     for (const wui_tk_enum_name *n = modes.antialias; n->name; n++) {
-        if (n->value != last) {
-            last = n->value;
-            assert(strcmp(wui_tk_font_aa_mode_name((wui_tk_font_aa_mode)n->value), n->name) == 0);
+        assert(n->value >= WUI_TK_FONT_AA_AUTO && n->value <= WUI_TK_FONT_AA_MONO);
+        for (const wui_tk_enum_name *m = n + 1; m->name; m++) {
+            assert(strcasecmp(n->name, m->name) != 0);
         }
     }
-    assert(strcmp(wui_tk_font_hint_style_name((wui_tk_font_hint_style)42), "auto") == 0);
-    assert(strcmp(wui_tk_font_aa_mode_name((wui_tk_font_aa_mode)42), "auto") == 0);
-    assert(!wui_tk_font_parse_hint_style("bogus", &(wui_tk_font_hint_style){0}));
-    assert(!wui_tk_font_parse_aa_mode("bogus", &(wui_tk_font_aa_mode){0}));
 }
 
 /* Creates an empty directory beside the test executable for the attachment that

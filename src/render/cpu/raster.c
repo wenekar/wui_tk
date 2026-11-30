@@ -10,7 +10,7 @@
 #include "render/cpu/kernels.h"
 #include "render/cpu/pair_lut.h"
 #include "render/internal/grid_walk.h"
-#include "wui_tk/font.h"
+#include "font/internal/cell_font.h"
 #include "wui_tk/geom.h"
 #include <limits.h>
 #include <stddef.h>

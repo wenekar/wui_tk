@@ -3,7 +3,7 @@
 #ifndef WUI_TK_FONT_INTERNAL_SHAPING_H
 #define WUI_TK_FONT_INTERNAL_SHAPING_H
 
-#include "wui_tk/font.h"
+#include "font/internal/cell_font.h"
 
 #if !defined(WUI_TK_USE_DIRECTWRITE)
 #include <hb.h>
