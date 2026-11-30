@@ -204,24 +204,11 @@ int wui_tk_font_size_px(wui_tk_font_size size) {
     return (int)px;
 }
 
-/*
- * The FreeType backend holds one family set for the process. A descriptor
- * that names another list therefore sets the configured family list, as
- * wui_tk_font_set_family() does.
- */
-void wui_tk_cell_font_apply_desc_family(const wui_tk_font_instance_desc *desc) {
-    if (desc && desc->family_list && desc->family_list[0] &&
-        strcmp(desc->family_list, wui_tk_font_get_family()) != 0) {
-        wui_tk_font_set_family(desc->family_list);
-    }
-}
-
 bool wui_tk_cell_font_measure_desc(const wui_tk_font_instance_desc *desc,
                                    wui_tk_cell_metrics *out) {
     if (!desc) {
         return false;
     }
-    wui_tk_cell_font_apply_desc_family(desc);
     const wui_tk_cell_font_backend *be = WUI_TK_CELL_BACKEND;
     wui_tk_cell_font_handle *face = be->open ? be->open(desc) : NULL;
     if (!face) {

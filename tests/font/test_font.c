@@ -844,17 +844,31 @@ static void test_cell_font_instance_cache_and_draw(void) {
     assert(acc_comb.total_cells >= 0 && acc_comb.total_cells <= 4);
 
     /* Secondary font instance acquisition & ref/unref. */
-    wui_tk_font_instance_desc prop_desc = {
 #if defined(__APPLE__) && !defined(WUI_TK_USE_CORETEXT)
-        .family_list = resolve_system_ttf(false),
+    const char *prop_family = resolve_system_ttf(false);
 #else
-        .family_list = "DejaVu Sans,sans-serif",
+    const char *prop_family = "DejaVu Sans,sans-serif";
 #endif
+    wui_tk_font_instance_desc prop_desc = {
         .size = { .pt = 12, .scale_120 = 120u },
         .weight = WUI_TK_FONT_WEIGHT_BOLD_MIN,
         .slant = WUI_TK_FONT_SLANT_ITALIC,
         .proportional = true
     };
+
+    /* Acquiring must not switch the process-wide family, even when the descriptor names
+     * another family list. */
+    char family_before[256];
+    snprintf(family_before, sizeof family_before, "%s", wui_tk_font_get_family());
+    wui_tk_font_instance_desc foreign_desc = prop_desc;
+    foreign_desc.family_list = "DejaVu Sans,sans-serif";
+    assert(strcmp(family_before, foreign_desc.family_list) != 0);
+    wui_tk_font_instance *foreign = wui_tk_font_instance_acquire(&foreign_desc);
+    assert(foreign != NULL);
+    assert(strcmp(wui_tk_font_get_family(), family_before) == 0);
+    wui_tk_font_instance_unref(foreign);
+
+    wui_tk_font_set_family(prop_family);
     wui_tk_font_instance *prop = wui_tk_font_instance_acquire(&prop_desc);
     assert(prop != NULL);
     assert(wui_tk_font_instance_weight(prop) == WUI_TK_FONT_WEIGHT_BOLD_MIN);

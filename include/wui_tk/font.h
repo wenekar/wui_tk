@@ -590,8 +590,11 @@ WUI_TK_EXPORT int wui_tk_font_size_px(wui_tk_font_size size);
 
 /* Descriptor for acquiring a cached cell-font or proportional font instance.
  * Zero-initialized {0} uses configured family list, configured point size, 120 scale,
- * regular weight (400), normal slant, and monospace cell metrics. */
+ * regular weight (400), normal slant, and monospace cell metrics. Every instance renders
+ * with the configured family list, which wui_tk_font_set_family() changes for all instances. */
 typedef struct wui_tk_font_instance_desc {
+    /* Reserved for per-instance family selection. wui_tk_font_instance_acquire() ignores
+     * the value; pass NULL. */
     const char *family_list;
     wui_tk_font_size size;
     uint16_t weight;
@@ -716,7 +719,12 @@ WUI_TK_EXPORT bool wui_tk_glyph_prepare(wui_tk_glyph *g, unsigned width, unsigne
 /* Frees the raster, color, and subpixel buffers of glyph g and resets it to {0}. */
 WUI_TK_EXPORT void wui_tk_glyph_release(wui_tk_glyph *g);
 
-/* Acquires a reference to the font instance matching desc (NULL returns NULL). */
+/* Acquires a reference to the font instance matching desc and creates the instance when no
+ * match exists. Returns NULL if desc is NULL or the backend cannot open and measure a face.
+ * Never changes process-wide font configuration: the instance renders with the configured
+ * family list regardless of desc->family_list. Call wui_tk_font_set_family() to switch the
+ * family of every instance. Release the reference with wui_tk_font_instance_unref(). Call
+ * from the main thread only. */
 WUI_TK_EXPORT wui_tk_font_instance *wui_tk_font_instance_acquire(const wui_tk_font_instance_desc *desc);
 
 /* Increments the reference count of fi and returns fi. */

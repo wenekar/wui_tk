@@ -70,7 +70,7 @@ A cell glyph covers its cell, so both offsets are relative to the corner of the 
 
 | Field | Meaning | Default |
 |---|---|---|
-| `family_list` | Comma-separated family names. | The configured family list. |
+| `family_list` | Reserved for per-instance family selection. `font_instance_acquire()` ignores the value; pass NULL. | NULL. The instance uses the configured family list. |
 | `size.pt` | Point size. | `font_configured_size()`. |
 | `size.scale_120` | Display scale in 1/120 units. | 120. |
 | `weight` | CSS weight from 100 to 900. | `FONT_WEIGHT_REGULAR`. |
@@ -83,7 +83,9 @@ A weight of `FONT_WEIGHT_BOLD_MIN` or more adds `FONT_STYLE_BOLD` to every glyph
 
 ### One family set for the process
 
-The FreeType backend holds one family set for the process. The configured family list selects that set. A descriptor that names another family list sets the configured family list, as `font_set_family()` does. That call increments `font_generation()`, so every instance rebuilds at the next frame start.
+Every cell-font instance renders with one family set for the process. The configured family list selects that set. `font_set_family()` changes the configured family list, directly or through `font_apply_settings()`. That call increments `font_generation()`, so every instance rebuilds at the next frame start. `font_instance_acquire()` never changes the configured family list, regardless of the descriptor `family_list`. An application that previews another family switches the configured family list with `font_set_family()` and restores it afterward.
+
+**Status (as of 2026-11-30):** Instances do not store a family, so the descriptor `family_list` is reserved. Per-instance families require a family-keyed face table in the FreeType backend. The CoreText backend already builds its `CTFontRef`s for each handle it opens.
 
 FreeType selects the family set process-wide. Each attached thread refreshes its face table when it observes the new FreeType face epoch. CoreText stores a `CTFontRef` for each variant in its own handle.
 

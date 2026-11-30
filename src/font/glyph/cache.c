@@ -434,7 +434,6 @@ wui_tk_font_instance *wui_tk_font_instance_acquire(const wui_tk_font_instance_de
     }
     int size_pt = clamp_size(wui_tk_font_size_resolve(desc->size).pt);
     uint32_t scale_120 = desc->size.scale_120 ? desc->size.scale_120 : 120u;
-    wui_tk_cell_font_apply_desc_family(desc);
     for (wui_tk_font_instance *fi = instances; fi; fi = fi->next) {
         if (instance_matches(fi, desc, size_pt, scale_120)) {
             instance_refresh(fi);

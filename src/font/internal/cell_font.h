@@ -25,7 +25,6 @@ bool wui_tk_glyph_reset(wui_tk_glyph *g, unsigned width, unsigned rows);
 void wui_tk_font_thread_metrics_set(const wui_tk_cell_metrics *m);
 void wui_tk_cell_face_activate(const wui_tk_cell_metrics *m);
 bool wui_tk_cell_font_measure_desc(const wui_tk_font_instance_desc *desc, wui_tk_cell_metrics *out);
-void wui_tk_cell_font_apply_desc_family(const wui_tk_font_instance_desc *desc);
 const char *wui_tk_font_dev_fonts_dir(void);
 
 #endif /* WUI_TK_FONT_INTERNAL_CELL_FONT_H */
