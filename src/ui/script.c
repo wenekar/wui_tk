@@ -45,7 +45,6 @@ static script_target_entry *g_tgt_items = NULL;
 static uint32_t g_tgt_count = 0u;
 static uint32_t g_tgt_cap = 0u;
 static char *g_tgt_wanted = NULL;
-static size_t g_tgt_wanted_len = 0u;
 static size_t g_tgt_wanted_cap = 0u;
 
 static char **g_log_lines = NULL;
@@ -253,7 +252,6 @@ void wui_tk_script_targets_mark_suffix(
 void wui_tk_script_targets_request(wui_tk_str name) {
     script_lock();
     if (wui_tk_str_is_empty(name)) {
-        g_tgt_wanted_len = 0u;
         if (g_tgt_wanted) g_tgt_wanted[0] = '\0';
         script_unlock();
         return;
@@ -270,7 +268,6 @@ void wui_tk_script_targets_request(wui_tk_str name) {
     }
     memcpy(g_tgt_wanted, name.data, name.len);
     g_tgt_wanted[name.len] = '\0';
-    g_tgt_wanted_len = name.len;
     script_unlock();
 }
 
@@ -403,7 +400,6 @@ void wui_tk_script_targets_clear(void) {
     g_tgt_last_prune_gen = 0u;
     free(g_tgt_wanted);
     g_tgt_wanted = NULL;
-    g_tgt_wanted_len = 0u;
     g_tgt_wanted_cap = 0u;
     script_unlock();
 }
