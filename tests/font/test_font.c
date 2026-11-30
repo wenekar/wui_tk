@@ -693,6 +693,67 @@ static void test_find_glyph_prepare_and_async_scan(void) {
     wui_tk_font_system_destroy(async_sys);
 }
 
+/* Loads text_path as the primary REGULAR face without the code point excluded,
+ * merges merge_path into the same role, and checks through source_index that
+ * the text face serves kept while the merged face serves excluded. */
+static void check_merged_face_serves_excluded_range(
+    const char *text_path,
+    const char *merge_path,
+    uint32_t kept,
+    uint32_t excluded) {
+    wui_tk_font_system_desc sys_desc = { .flags = WUI_TK_FONT_SYS_DISABLE_SYSTEM_FONTS };
+    wui_tk_font_system *sys = wui_tk_font_system_create(&sys_desc);
+    assert(sys != NULL);
+
+    const wui_tk_codepoint_range range = { excluded, excluded };
+    wui_tk_font_source_desc text_desc = {0};
+    text_desc.base_size_px = 14.0f;
+    text_desc.exclude_ranges = &range;
+    text_desc.exclude_range_count = 1u;
+    wui_tk_font_face text_face = wui_tk_font_face_nil();
+    assert(wui_tk_font_add_file(
+        sys, WUI_TK_FONT_REGULAR, wui_tk_cstr(text_path), &text_desc, &text_face) == WUI_TK_OK);
+
+    wui_tk_font_source_desc merge_desc = {0};
+    merge_desc.base_size_px = 14.0f;
+    merge_desc.flags = WUI_TK_FONT_SOURCE_MERGE;
+    wui_tk_font_face merge_face = wui_tk_font_face_nil();
+    assert(wui_tk_font_add_file(
+        sys, WUI_TK_FONT_REGULAR, wui_tk_cstr(merge_path), &merge_desc, &merge_face) == WUI_TK_OK);
+    assert(text_face.index != merge_face.index);
+
+    const uint32_t points[2] = { kept, excluded };
+    for (size_t i = 0u; i < 2u; i++) {
+        wui_tk_shaped_glyph g = {0};
+        assert(wui_tk_font_find_glyph(sys, WUI_TK_FONT_REGULAR, 14.0f, points[i], false, &g) == WUI_TK_OK);
+        assert((g.flags & (WUI_TK_GLYPH_MISSING | WUI_TK_GLYPH_FALLBACK_5X7)) == 0u);
+        assert(g.codepoint == points[i]);
+        assert(g.source_index == (points[i] == excluded ? merge_face.index : text_face.index));
+        assert(g.advance_x > 0.0f);
+    }
+    wui_tk_font_system_destroy(sys);
+}
+
+/* A primary face's exclude_ranges hand those code points to a face merged into
+ * the same role. The system-font case always runs; the Lucide case reproduces
+ * the autoedit desktop atlas (text face excludes U+E13C, merged Lucide serves
+ * it) when WUI_TK_TEST_LUCIDE_TTF names the font. */
+static void test_merged_face_serves_excluded_range(void) {
+    const char *reg_path = resolve_system_ttf(false);
+    const char *bold_path = resolve_system_ttf(true);
+    if (reg_path == NULL || bold_path == NULL) {
+        printf("test_font: skipping merged-face source test (no system TTF found)\n");
+        return;
+    }
+    /* Both faces map 'B', so only the exclusion routes it to the merged face. */
+    check_merged_face_serves_excluded_range(reg_path, bold_path, (uint32_t)'A', (uint32_t)'B');
+
+    const char *icon_path = lucide_path();
+    if (icon_path != NULL) {
+        check_merged_face_serves_excluded_range(inter_regular_path(NULL), icon_path, (uint32_t)'A', 0xE13Cu);
+    }
+}
+
 static void test_glyph_intern_expand_and_epoch(void) {
     uint32_t out[4] = { 0xdeadbeefu, 0, 0, 0 };
     assert(wui_tk_glyph_intern_expand('a', out, 0) == 0);
@@ -891,6 +952,7 @@ int main(void) {
     test_atlas_growth_and_system_fallback();
     test_sequence1_bold_12px_crispness_and_subpx();
     test_find_glyph_prepare_and_async_scan();
+    test_merged_face_serves_excluded_range();
     test_glyph_intern_expand_and_epoch();
     test_cell_font_settings_and_size();
     test_cell_font_instance_cache_and_draw();
