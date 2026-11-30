@@ -1,5 +1,7 @@
+#include "font/internal/cell_resolver.h"
 #include "render/gpu/grid_build.h"
 #include "wui_tk/font.h"
+#include "wui_tk/grid.h"
 #include "wui_tk/render.h"
 #include "wui_tk/scene.h"
 
@@ -20,8 +22,9 @@ static const struct wui_tk_gpu_glyph_inst *ui_glyph(
 }
 
 static void text_scene(wui_tk_scene *s, wui_tk_rect2i box, const char *text) {
-    const wui_tk_cell_metrics *m =
-        wui_tk_font_instance_metrics(wui_tk_font_instance_default());
+    wui_tk_font_instance *fi = wui_tk_grid_font_resolve(NULL);
+    assert(fi);
+    const wui_tk_cell_metrics *m = wui_tk_font_instance_metrics(fi);
     *s = (wui_tk_scene){0};
     assert(wui_tk_scene_add_grid_text_px(
                s, box,
@@ -50,7 +53,7 @@ static void test_scene_kinds_build(void) {
     assert(wui_tk_gpu_build_init(&b));
     wui_tk_gpu_grid_frame frame = {
         .ui = &scene,
-        .ui_font = wui_tk_font_instance_default(),
+        .ui_font = {0},
     };
     assert(wui_tk_gpu_build_frame(&b, &frame, wui_tk_vec2i_make(CANVAS_W, CANVAS_H)));
 
@@ -73,7 +76,7 @@ static void test_float_rect_still_fails(void) {
     assert(wui_tk_gpu_build_init(&b));
     wui_tk_gpu_grid_frame frame = {
         .ui = &scene,
-        .ui_font = wui_tk_font_instance_default(),
+        .ui_font = {0},
     };
     assert(!wui_tk_gpu_build_frame(&b, &frame, wui_tk_vec2i_make(CANVAS_W, CANVAS_H)));
     wui_tk_gpu_build_release(&b);
@@ -85,8 +88,9 @@ static void test_text_rows(void) {
     const wui_tk_rect2i box = wui_tk_rect2i_make(4, 9, 40, 16);
     wui_tk_scene scene = {0};
     text_scene(&scene, box, "H");
-    const wui_tk_glyph *g =
-        wui_tk_glyph_cache_fetch(wui_tk_font_instance_default(), 'H', 0u);
+    wui_tk_font_instance *fi = wui_tk_grid_font_resolve(NULL);
+    assert(fi);
+    const wui_tk_glyph *g = wui_tk_glyph_cache_fetch(fi, 'H', 0u);
     assert(g != NULL);
     const bool row_offset = g->y_offset > 0;
 
@@ -94,7 +98,7 @@ static void test_text_rows(void) {
     assert(wui_tk_gpu_build_init(&b));
     wui_tk_gpu_grid_frame frame = {
         .ui = &scene,
-        .ui_font = wui_tk_font_instance_default(),
+        .ui_font = {0},
     };
     assert(wui_tk_gpu_build_frame(&b, &frame, wui_tk_vec2i_make(CANVAS_W, CANVAS_H)));
     const struct wui_tk_gpu_glyph_inst *in = ui_glyph(&b, 0u);

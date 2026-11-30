@@ -224,9 +224,11 @@ wui_tk_apply_strict_flags(wui_tk_scene)
 # 3. font module
 # ---------------------------------------------------------------------------
 set(WUI_TK_FONT_SOURCES
+    src/font/api.c
     src/font/atlas.c
     src/font/cell_draw.c
     src/font/cell_font.c
+    src/font/cell_resolver.c
     src/font/fc_dl.c
     src/font/font.c
     src/font/glyph/cache.c
@@ -350,6 +352,7 @@ if(WUI_TK_ENABLE_CELL_GRID)
         src/render/grid/plan.c
         src/render/grid/scratch.c
         src/render/grid/surface.c
+        src/render/grid/walk.c
     )
     if(WUI_TK_ENABLE_CPU_RENDER)
         list(APPEND WUI_TK_RENDER_SOURCES
@@ -869,6 +872,12 @@ if(WUI_TK_BUILD_TESTS)
         target_link_libraries(wui_tk_test_render_gpu_build PRIVATE wui_tk::render)
         wui_tk_apply_strict_flags(wui_tk_test_render_gpu_build)
         add_test(NAME wui_tk_render_gpu_build COMMAND wui_tk_test_render_gpu_build)
+
+        add_executable(wui_tk_test_grid_api tests/render/grid_api_test.c)
+        target_include_directories(wui_tk_test_grid_api PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+        target_link_libraries(wui_tk_test_grid_api PRIVATE wui_tk::font Threads::Threads)
+        wui_tk_apply_strict_flags(wui_tk_test_grid_api)
+        add_test(NAME wui_tk_grid_api COMMAND wui_tk_test_grid_api)
 
         add_executable(wui_tk_test_render_plan_ink tests/render/plan_ink_test.c)
         target_link_libraries(wui_tk_test_render_plan_ink PRIVATE wui_tk::render)

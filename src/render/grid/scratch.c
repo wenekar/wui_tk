@@ -1,18 +1,31 @@
-/* Per-thread word scratch buffer for cell-grid row walks. */
+/* Per-thread scratch buffers for cell-grid row walks: a word scratch for shaped
+ * code points and a resolved-cell row buffer for the row walks. */
 
 #include "wui_tk/grid.h"
 
 #ifdef WUI_TK_ENABLE_CELL_GRID
 
+#include "render/internal/grid_walk.h"
+
+#include <stdatomic.h>
 #include <stdlib.h>
+#include <string.h>
 
 static _Thread_local uint32_t *g_scratch_words = NULL;
 static _Thread_local int32_t g_scratch_cap = 0;
+static _Thread_local wui_tk_grid_cell *g_row_cells = NULL;
+static _Thread_local int32_t g_row_cap = 0;
+
+/* Test hook: how many more row-buffer growths fail. Zero or less disables it. */
+static _Atomic int row_test_alloc_fail;
 
 void wui_tk_grid_thread_scratch_release(void) {
     free(g_scratch_words);
     g_scratch_words = NULL;
     g_scratch_cap = 0;
+    free(g_row_cells);
+    g_row_cells = NULL;
+    g_row_cap = 0;
 }
 
 uint32_t *wui_tk_grid_thread_scratch(int32_t words) {
@@ -38,6 +51,51 @@ uint32_t *wui_tk_grid_thread_scratch(int32_t words) {
 
 bool wui_tk_grid_thread_scratch_reserve(int32_t words) {
     return words <= g_scratch_cap || wui_tk_grid_thread_scratch(words) != NULL;
+}
+
+/* Returns the thread row buffer with room for cols resolved cells, or NULL when
+ * allocation fails or the test hook forces a failure. */
+static wui_tk_grid_cell *thread_row_cells(int32_t cols) {
+    if (cols <= g_row_cap) {
+        return g_row_cells;
+    }
+    int32_t cap = g_row_cap > 0 ? g_row_cap : 256;
+    while (cap < cols) {
+        if (cap > INT32_MAX / 2) {
+            cap = cols;
+            break;
+        }
+        cap *= 2;
+    }
+    wui_tk_grid_cell *p =
+        (wui_tk_grid_cell *)realloc(g_row_cells, (size_t)cap * sizeof(*p));
+    if (!p) {
+        return NULL;
+    }
+    g_row_cells = p;
+    g_row_cap = cap;
+    return p;
+}
+
+void wui_tk_grid_thread_row_test_fail(int count) {
+    atomic_store_explicit(&row_test_alloc_fail, count, memory_order_relaxed);
+}
+
+wui_tk_grid_cell *wui_tk_grid_thread_row_cells(int32_t cols) {
+    if (cols <= 0) {
+        return NULL;
+    }
+    /* The hook fires on every request, so a test can fail a walk even when the
+     * buffer already fits. */
+    if (atomic_load_explicit(&row_test_alloc_fail, memory_order_relaxed) > 0) {
+        atomic_fetch_sub_explicit(&row_test_alloc_fail, 1u, memory_order_relaxed);
+        return NULL;
+    }
+    return thread_row_cells(cols);
+}
+
+bool wui_tk_grid_thread_row_reserve(int32_t cols) {
+    return wui_tk_grid_thread_row_cells(cols) != NULL;
 }
 
 #endif /* WUI_TK_ENABLE_CELL_GRID */

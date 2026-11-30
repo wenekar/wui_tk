@@ -3,6 +3,7 @@ font_sources = files(
     'atlas.c',
     'cell_draw.c',
     'cell_font.c',
+    'cell_resolver.c',
     'fc_dl.c',
     'font.c',
     'glyph/cache.c',

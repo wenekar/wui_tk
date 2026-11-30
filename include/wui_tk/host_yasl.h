@@ -323,7 +323,9 @@ typedef struct wui_tk_yasl_frame_stats {
 typedef struct wui_tk_yasl_ui_frame {
     wui_tk_scene *scene;
     wui_tk_damage damage;
-    wui_tk_font_instance *font;
+    /* Font descriptor for the frame's UI scene text; {0} selects the
+     * configured default. */
+    wui_tk_grid_font font;
     uint32_t background;
     bool repaint;
     bool gpu_off;

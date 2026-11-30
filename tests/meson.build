@@ -203,6 +203,15 @@ if has_cell_grid
     )
     test('wui_tk_render_gpu_build', test_render_gpu_build)
 
+    test_grid_api = executable(
+        'wui_tk_test_grid_api',
+        files('render/grid_api_test.c'),
+        include_directories: [src_inc, threads_compat_inc],
+        dependencies: [wui_tk_font_dep],
+        override_options: ['werror=true'],
+    )
+    test('wui_tk_grid_api', test_grid_api)
+
     test_render_plan_ink = executable(
         'wui_tk_test_render_plan_ink',
         files('render/plan_ink_test.c'),

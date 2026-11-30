@@ -78,7 +78,10 @@ struct wui_tk_yasl_ui {
     wui_tk_yasl_ui_spec spec;
     const wui_tk_css_sheet *sheet;
     const wui_tk_css_sheet *theme_sheet;
-    wui_tk_font_instance *ui_font;
+    /* Font descriptor for the UI's layout metrics and scene text. A size_pt at
+     * or below 0 keeps the configured-size sentinel, so a process default
+     * change reaches the next metrics query without a restyle. */
+    wui_tk_grid_font ui_font;
     /* The scale that ui_font and the UI style were built for. */
     uint32_t styled_scale_120;
     struct wui_tk_yasl_debug *debug;

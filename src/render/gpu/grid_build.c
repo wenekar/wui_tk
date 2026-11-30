@@ -5,6 +5,8 @@
 #ifdef WUI_TK_ENABLE_CELL_GRID
 
 #include "render/cpu/decor.h"
+#include "font/internal/cell_resolver.h"
+#include "render/internal/grid_walk.h"
 #include "wui_tk/font.h"
 #include "wui_tk/str.h"
 #include "wui_tk/scene.h"
@@ -405,7 +407,9 @@ static bool grid_geometry_of(
     if (!grid || !grid->ops) {
         return false;
     }
-    wui_tk_font_instance *font = grid->font ? grid->font : wui_tk_font_instance_default();
+    /* The resolver retains the instance until the frame ends, so the geometry
+     * and every later paint of this build can keep using it. */
+    wui_tk_font_instance *font = wui_tk_grid_font_resolve(&grid->font);
     wui_tk_rect2i rect = grid->rect;
     if (!font || rect.x < 0 || rect.y < 0 || !wui_tk_rect2i_clip(&rect, canvas)) {
         return false;
@@ -695,22 +699,29 @@ static bool build_grid(struct wui_tk_gpu_build *b, const struct grid_geometry *g
         .run = grid_run,
         .ctx = &w,
     };
-    if (grid->ops->reserve_walk) {
-        (void)grid->ops->reserve_walk(grid->cells.x);
+    if (wui_tk_grid_walk_reserve(grid->cells.x)) {
+        wui_tk_glyph_cache_set_parallel(true);
+        for (int row = 0; row < geo->rows && !b->failed && !b->atlas.full; row++) {
+            w.row = row;
+            w.line_size = grid->ops->line_size
+                ? grid->ops->line_size(grid->source, row)
+                : WUI_TK_LINE_SINGLE;
+            int cols = (w.line_size != WUI_TK_LINE_SINGLE)
+                ? (geo->cols / 2 > 0 ? geo->cols / 2 : 1)
+                : geo->cols;
+            if (!wui_tk_grid_walk_row(geo->font, grid, row, 0, cols,
+                                      WUI_TK_GRID_WALK_PEEK, &sink)) {
+                /* The build aborts, so the frame retries with a fresh plan
+                 * instead of committing an incomplete atlas. */
+                b->failed = true;
+                break;
+            }
+            bg_flush(&w);
+        }
+        wui_tk_glyph_cache_set_parallel(false);
+    } else {
+        b->failed = true;
     }
-    wui_tk_glyph_cache_set_parallel(true);
-    for (int row = 0; row < geo->rows && !b->failed && !b->atlas.full; row++) {
-        w.row = row;
-        w.line_size = grid->ops->line_size
-            ? grid->ops->line_size(grid->source, row)
-            : WUI_TK_LINE_SINGLE;
-        int cols = (w.line_size != WUI_TK_LINE_SINGLE)
-            ? (geo->cols / 2 > 0 ? geo->cols / 2 : 1)
-            : geo->cols;
-        grid->ops->walk(geo->font, grid->source, row, 0, cols, WUI_TK_GRID_WALK_PEEK, &sink);
-        bg_flush(&w);
-    }
-    wui_tk_glyph_cache_set_parallel(false);
     return !b->failed && !b->atlas.full;
 }
 
@@ -1123,8 +1134,7 @@ static bool build_frame(
     }
     const wui_tk_scene *scene = frame->ui;
     if (scene && wui_tk_scene_is_valid(scene)) {
-        wui_tk_font_instance *ufont =
-            frame->ui_font ? frame->ui_font : wui_tk_font_instance_default();
+        wui_tk_font_instance *ufont = wui_tk_grid_font_resolve(&frame->ui_font);
         if (!build_scene(b, ufont, scene, canvas_rect, canvas_rect)) {
             return false;
         }

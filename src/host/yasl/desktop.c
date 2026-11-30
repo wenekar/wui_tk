@@ -74,7 +74,6 @@ int wui_tk_desktop_run(const wui_tk_desktop_spec *spec)
         return EXIT_FAILURE;
     }
     wui_tk_srgb_build_luts();
-    wui_tk_cell_font_init();
 
     int result = EXIT_FAILURE;
     struct desktop_ctx ctx = { .renderer = wui_tk_renderer_create(NULL) };

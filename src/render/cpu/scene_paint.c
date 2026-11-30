@@ -1,6 +1,7 @@
 /* SIMD-accelerated CPU scene rasterizer for wui_tk_scene. */
 
 #include "wui_tk/anim.h"
+#include "font/internal/cell_resolver.h"
 #include "wui_tk/font.h"
 #include "wui_tk/render.h"
 #include "wui_tk/unicode.h"
@@ -1320,7 +1321,7 @@ static bool px_op_outside_clip(
 
 void wui_tk_render_scene_cpu_clipped(
     const wui_tk_scene *scene,
-    struct wui_tk_font_instance *ui_font,
+    const wui_tk_grid_font *ui_font,
     uint32_t *out_xrgb,
     int32_t width,
     int32_t height,
@@ -1338,10 +1339,8 @@ void wui_tk_render_scene_cpu_clipped(
         return;
     }
 
-    wui_tk_font_instance *fi = ui_font ? ui_font : wui_tk_font_instance_default();
-    if (fi) {
-        wui_tk_glyph_cache_refresh(fi);
-    }
+    wui_tk_grid_font desc = ui_font ? *ui_font : (wui_tk_grid_font){0};
+    wui_tk_font_instance *fi = wui_tk_grid_font_resolve(&desc);
     const struct wui_tk_render_kernels *k = px_scene_kernels();
     wui_tk_srgb_ensure_luts();
 

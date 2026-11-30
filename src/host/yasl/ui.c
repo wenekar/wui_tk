@@ -1,5 +1,6 @@
 #include <stdlib.h>
 
+#include "font/internal/cell_resolver.h"
 #include "host/yasl/internal.h"
 #include "wui_tk/font.h"
 #include "wui_tk/host_yasl_inspector.h"
@@ -18,18 +19,12 @@ static void update_ui_font(wui_tk_yasl_window *w)
     int font_size = ui->spec.ui_font_size > 0
         ? ui->spec.ui_font_size
         : (host && host->config ? host->config->font_size : 0);
-    const wui_tk_font_instance_desc desc = {
-        .size = {
-            .pt = font_size,
-            .scale_120 = wui_tk_yasl_window_scale_120(w),
-        },
+    /* A size at or below the sentinel keeps the configured-size sentinel, so a
+     * process default change reaches the next metrics query and frame. */
+    ui->ui_font = (wui_tk_grid_font){
+        .size_pt = font_size,
+        .scale_120 = wui_tk_yasl_window_scale_120(w),
     };
-    wui_tk_font_instance *fi = wui_tk_font_instance_acquire(&desc);
-    if (!fi) {
-        return;
-    }
-    wui_tk_font_instance_unref(ui->ui_font);
-    ui->ui_font = fi;
 }
 
 wui_tk_css_scale_ctx wui_tk_yasl_ui_scale(const wui_tk_yasl_window *w)
@@ -38,12 +33,16 @@ wui_tk_css_scale_ctx wui_tk_yasl_ui_scale(const wui_tk_yasl_window *w)
     if (!ui) {
         return (wui_tk_css_scale_ctx){0};
     }
-    const wui_tk_cell_metrics *m = wui_tk_font_instance_metrics(ui->ui_font);
-    return (wui_tk_css_scale_ctx){
+    /* The same resolver that paint uses resolves the descriptor, so layout
+     * metrics and frame text share one instance. */
+    wui_tk_font_instance *fi = wui_tk_grid_font_resolve(&ui->ui_font);
+    const wui_tk_cell_metrics *m = fi ? wui_tk_font_instance_metrics(fi) : NULL;
+    wui_tk_css_scale_ctx scale = {
         .dpi_scale = (float)wui_tk_yasl_window_scale(w),
-        .cell_w = (float)m->cell_w,
-        .cell_h = (float)m->cell_h,
+        .cell_w = m && m->cell_w > 0 ? (float)m->cell_w : 8.0f,
+        .cell_h = m && m->cell_h > 0 ? (float)m->cell_h : 16.0f,
     };
+    return scale;
 }
 
 bool wui_tk_yasl_ui_mount(
@@ -56,7 +55,12 @@ bool wui_tk_yasl_ui_mount(
     struct wui_tk_yasl_ui *ui = wui_tk_yasl_ui_ptr(w);
     ui->mounted = true;
     ui->spec = *spec;
-    ui->ui_font = wui_tk_font_instance_ref(wui_tk_font_instance_default());
+    /* Mount initializes the cell-font backend on demand. A failure leaves the
+     * window mounted with the built-in fallback metrics. */
+    if (!wui_tk_cell_font_init()) {
+        fprintf(stderr, "wui_tk_yasl_ui: cell font init failed; using fallback metrics\n");
+    }
+    update_ui_font(w);
     wui_tk_yasl_ui_root_init(w);
     struct yasl_surface *surface = wui_tk_yasl_window_surface(w);
     if (surface) {
@@ -204,7 +208,6 @@ void wui_tk_yasl_ui_destroy(wui_tk_yasl_window *w)
     if (ui->spec.destroy) {
         ui->spec.destroy(w);
     }
-    wui_tk_font_instance_unref(ui->ui_font);
     wui_tk_scene_destroy(ui->scene_scratch);
     free(ui->scene_scratch);
     wui_tk_damage_tracker_destroy(&ui->ui_damage);

@@ -9,9 +9,9 @@
 #include "render/cpu/isa.h"
 #include "render/cpu/kernels.h"
 #include "render/cpu/pair_lut.h"
+#include "render/internal/grid_walk.h"
 #include "wui_tk/font.h"
 #include "wui_tk/geom.h"
-
 #include <limits.h>
 #include <stddef.h>
 #include <stdlib.h>
@@ -896,7 +896,11 @@ static inline WUI_TK_ALWAYS_INLINE int row_body(
     if (c0 < c1) {
         wui_tk_grid_walk_sink k = *sink;
         k.ctx = &c;
-        grid->ops->walk(f->font, grid->source, job->row, c0, c1, WUI_TK_GRID_WALK_PEEK, &k);
+        if (!wui_tk_grid_walk_row(f->font, grid, job->row, c0, c1, WUI_TK_GRID_WALK_PEEK, &k)) {
+            /* The row buffer failed to grow, so the row painted nothing and
+             * stays eligible for repaint. */
+            return -1;
+        }
     }
 
     if (c.width > c.area) {

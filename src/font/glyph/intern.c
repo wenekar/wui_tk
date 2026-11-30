@@ -101,6 +101,22 @@ static bool grow_buf(void **buf, size_t *cap, size_t need, size_t item) {
     return true;
 }
 
+static uint32_t lookup_locked(const uint32_t *cps, int len, uint64_t h) {
+    if (!index_table) {
+        return 0u;
+    }
+    size_t mask = index_size - 1u;
+    size_t slot = (size_t)(h & mask);
+    uint32_t idx;
+    while ((idx = index_table[slot]) != 0u) {
+        if (entry_matches(&entries[idx - 1u], cps, len, h)) {
+            return WUI_TK_GRAPHEME_HANDLE_BASE + (idx - 1u);
+        }
+        slot = (slot + 1u) & mask;
+    }
+    return 0u;
+}
+
 static uint32_t glyph_intern_locked(const uint32_t *cps, int len) {
     if (!cps || len <= 0) {
         return 0u;
@@ -112,10 +128,6 @@ static uint32_t glyph_intern_locked(const uint32_t *cps, int len) {
         len = WUI_TK_GRAPHEME_MAX_LEN;
     }
 
-    if (num_entries >= MAX_CLUSTERS) {
-        grapheme_reset();
-    }
-
     if (!index_table) {
         index_size = INDEX_INIT_SIZE;
         index_table = (uint32_t *)calloc(index_size, sizeof(*index_table));
@@ -125,6 +137,15 @@ static uint32_t glyph_intern_locked(const uint32_t *cps, int len) {
     }
 
     uint64_t h = hash_cps(cps, len);
+    /* Existing sequences keep their ID even when the table is full. */
+    uint32_t found = lookup_locked(cps, len, h);
+    if (found) {
+        return found;
+    }
+
+    if (num_entries >= MAX_CLUSTERS) {
+        grapheme_reset();
+    }
     size_t slot;
     for (;;) {
         slot = (size_t)(h & (index_size - 1u));

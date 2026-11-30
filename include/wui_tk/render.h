@@ -17,9 +17,6 @@ extern "C" {
 /* Opaque unified renderer coordinating GPU context and optional CPU rasterization. */
 typedef struct wui_tk_renderer wui_tk_renderer;
 
-/* Opaque cell-font instance that wui_tk_render_scene_cpu_clipped() draws cell text with. */
-struct wui_tk_font_instance;
-
 /* Runtime CPU SIMD dispatch level selectors. Zero selects the best supported ISA. */
 typedef enum wui_tk_render_isa {
     WUI_TK_ISA_AUTO = 0,
@@ -143,11 +140,11 @@ WUI_TK_EXPORT wui_tk_status wui_tk_render_scene_cpu_rgba8(
     uint32_t frame_time_ms);
 
 /* Paints pixel-space scene ops onto an existing 0xAARRGGBB pixel buffer without clearing,
- * clipped to clip (intersected with buffer bounds). Draws cell text with ui_font, or with the
- * default cell-font instance when ui_font is NULL. */
+ * clipped to clip (intersected with buffer bounds). Draws cell text with ui_font, or with
+ * the default cell font when ui_font is NULL. */
 WUI_TK_EXPORT void wui_tk_render_scene_cpu_clipped(
     const wui_tk_scene *scene,
-    struct wui_tk_font_instance *ui_font,
+    const wui_tk_grid_font *ui_font,
     uint32_t *out_xrgb,
     int32_t width,
     int32_t height,

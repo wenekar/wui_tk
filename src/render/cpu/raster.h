@@ -3,6 +3,7 @@
 #ifndef WUI_TK_RENDER_CPU_RASTER_H
 #define WUI_TK_RENDER_CPU_RASTER_H
 
+#include "wui_tk/font.h"
 #include "wui_tk/grid.h"
 #include "wui_tk/render.h"
 
@@ -79,6 +80,8 @@ struct wui_tk_raster_job {
 typedef int (*wui_tk_raster_row_fn)(
     const struct wui_tk_raster_frame *f, struct wui_tk_raster_worker *w,
     const struct wui_tk_raster_job *job);
+/* A row function returns the row's ink reach in pixels, or -1 when the row walk
+ * could not allocate its row buffer and painted nothing. */
 
 wui_tk_raster_row_fn wui_tk_raster_row_for(int isa);
 

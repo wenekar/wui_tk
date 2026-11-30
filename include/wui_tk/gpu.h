@@ -21,7 +21,6 @@ typedef struct wui_tk_gpu_target wui_tk_gpu_target;
 
 /* Forward declarations for font atlas and cell-grid helpers. */
 struct wui_tk_damage;
-struct wui_tk_font_instance;
 struct wui_tk_framebuffer;
 struct wui_tk_grid_surface;
 struct wui_tk_grid_view;
@@ -315,7 +314,8 @@ typedef struct wui_tk_gpu_grid_frame {
     const wui_tk_scene *behind_text;
     const wui_tk_scene *behind_cells;
     const wui_tk_scene *ui;
-    struct wui_tk_font_instance *ui_font;
+    /* Font descriptor for UI scene text; {0} selects the configured default. */
+    wui_tk_grid_font ui_font;
     const struct wui_tk_damage *ui_damage;
     uint32_t base;
     bool repaint;

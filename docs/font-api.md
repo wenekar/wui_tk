@@ -42,6 +42,44 @@ An attached file also becomes resolvable by family name in the cell-font stack w
 
 **Status (as of 2026-11-30):** The functions that the application API supersedes, such as `wui_tk_font_apply_settings()`, `wui_tk_font_set_family()`, and `wui_tk_font_list_families()`, remain exported until their callers move to the application API; they then become internal.
 
+## Cell-grid font API
+
+The cell grid and the pixel-space scene painter describe text with `wui_tk_grid_font`, a plain descriptor of two numbers in `include/wui_tk/types.h`, instead of a font instance handle.
+
+| Field | Meaning |
+|---|---|
+| `size_pt` | Point size. At or below 0 selects the current configured default, and the resolved size clamps to the supported point-size range |
+| `scale_120` | Display scale in 1/120 units. 0 selects 120 (1.0x) |
+
+wui_tk resolves a descriptor to a retained cell-font instance in one internal resolver that cell-metrics queries, grid painting, and scene painting share. The resolver initializes the cell-font backend on demand, normalizes the descriptor before each lookup, refreshes a stale instance, and keys a small LRU of retained instances by the normalized point size and scale. Eviction releases the retained reference, and teardown releases every retained reference before the instance list frees, so a caller holds the descriptor for as long as it draws and never manages instance lifetimes.
+
+`wui_tk_grid_get_cell_metrics()` writes the cell dimensions, baseline, and raster pixel size of the resolved font, and `wui_tk_grid_intern_grapheme()` interns a 2-to-20-scalar grapheme into an ID for a grid cell. Both are in `include/wui_tk/grid.h` under `WUI_TK_ENABLE_CELL_GRID`.
+
+| Function | Contract |
+|---|---|
+| `wui_tk_grid_get_cell_metrics(font, ametrics)` | Writes the resolved metrics. `WUI_TK_ERR_INVALID_ARG` for a NULL `ametrics`, `WUI_TK_ERR_OUT_OF_MEMORY` on allocation failure, `WUI_TK_ERR_UNSUPPORTED` when metrics are unavailable. Call on the main thread between frames |
+| `wui_tk_grid_intern_grapheme(cps, len)` | Returns the nonzero grapheme ID, valid until `wui_tk_font_done()`. Identical sequences return the same ID within a session. Returns 0 for invalid input, allocation failure, or exhausted capacity. Runs concurrently, including inside `read_row` |
+
+Interning keeps existing IDs stable when the table fills: a lookup runs before the capacity check, and only a new sequence triggers the single reset that retires every previous ID. A grapheme handle keeps the intern epoch in its cell-cache glyph ID, so tiles of a retired handle cannot serve a recycled one.
+
+### Row adapters
+
+The renderer no longer calls into the terminal: the adapter fills resolved cells and the renderer owns row walking, shaping, and glyph fetching.
+
+| Callback | Contract |
+|---|---|
+| `read_row(source, row, c0, c1, out_cells)` | Fills `out_cells[i]` with the resolved cell of column `c0 + i`. Required. Independent calls run concurrently, including for the same row |
+| `line_size(source, row)` | Row scaling mode. NULL selects `WUI_TK_LINE_SINGLE` |
+| `row_key(source, row)` | Key for the row's contents, line size, and row-local paint state. Required. 0 forces a repaint |
+
+A single-width row has `cells.x` columns and a double-width or double-height row has `max(1, cells.x / 2)`. The adapter resolves policy into the cells: selection, reverse video, and cursor colors and marks. A wide glyph occupies a `WUI_TK_CELL_WIDE` head followed by a `WUI_TK_CELL_WIDE_TAIL` cell that carries the head's text and style and its own colors. A cell hidden by conceal or blink policy carries `WUI_TK_CELL_BLANK` and keeps its underlying code point and style, so shaping keeps its context while the renderer suppresses the glyph.
+
+`WUI_TK_CELL_SHAPE_BREAK` starts a new shaping segment before the marked cell. The adapter sets it when the source foreground or background changes between adjacent columns, before applying selection, reverse video, or cursor colors, so the renderer shapes each source-colored run as a whole.
+
+The internal row walk materializes the logical row once per walk, shapes every segment that intersects the paint range as a whole, restricts output to the requested range, and resolves a wide head from the full row when the range starts on a tail. It batches background-only cells into run emissions, eligible unshaped ASCII runs into text emissions, and eligible uniform-color shaped spans into span emissions, with a per-cell fallback whenever a batch cannot continue. Paint workers reserve the thread row buffer and shaping scratch with the internal reserve call, and a failed row-buffer growth reports back to the renderer, which leaves the history incomplete so the next frame repaints the affected rows.
+
+**Status (as of 2026-11-30):** The instance API (`wui_tk_font_instance_acquire()` and the related exports) remains available for callers that have not moved to descriptors; Step 6 removes those exports.
+
 ## Vocabulary
 
 | Word | Meaning |

@@ -2,6 +2,7 @@
 
 #define _GNU_SOURCE
 #include "font/internal/cell_font.h"
+#include "font/internal/cell_resolver.h"
 #include "font/internal/glyph.h"
 #include "font/internal/shared.h"
 
@@ -562,6 +563,8 @@ void wui_tk_glyph_cache_thread_detach(void) {
 }
 
 void wui_tk_cell_font_shutdown(void) {
+    /* The resolver's retained references go before the instance list frees. */
+    wui_tk_grid_font_release_all();
     while (instances) {
         instance_free(instances);
     }

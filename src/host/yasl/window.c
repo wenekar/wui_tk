@@ -9,6 +9,7 @@
 #include <string.h>
 
 #include <yasl/yasl.h>
+#include "font/internal/cell_resolver.h"
 #include "host/yasl/gpu_surface_internal.h"
 #include "host/yasl/internal.h"
 #include "host/yasl/native_input_internal.h"
@@ -75,12 +76,16 @@ static struct yasl_surface *window_surface_create(const struct yasl_surface_opti
 
 wui_tk_vec2i wui_tk_yasl_default_size(const wui_tk_yasl_config *config)
 {
-    const wui_tk_cell_metrics *m =
-        wui_tk_font_instance_metrics(wui_tk_font_instance_default());
+    /* The resolver initializes the cell-font backend on demand, so the default
+     * window size works before any UI mounts. */
+    wui_tk_font_instance *fi = wui_tk_grid_font_resolve(NULL);
+    const wui_tk_cell_metrics *m = fi ? wui_tk_font_instance_metrics(fi) : NULL;
+    int cw = m && m->cell_w > 0 ? m->cell_w : 8;
+    int ch = m && m->cell_h > 0 ? m->cell_h : 16;
     wui_tk_vec2i cfg_size = config ? config->size : (wui_tk_vec2i){0};
     return (wui_tk_vec2i){
-        .x = cfg_size.x ? cfg_size.x : WUI_TK_YASL_DEFAULT_COLS * m->cell_w,
-        .y = cfg_size.y ? cfg_size.y : WUI_TK_YASL_DEFAULT_ROWS * m->cell_h,
+        .x = cfg_size.x ? cfg_size.x : WUI_TK_YASL_DEFAULT_COLS * cw,
+        .y = cfg_size.y ? cfg_size.y : WUI_TK_YASL_DEFAULT_ROWS * ch,
     };
 }
 

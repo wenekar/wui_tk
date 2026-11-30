@@ -22,6 +22,7 @@ if has_cell_grid
         'grid/plan.c',
         'grid/scratch.c',
         'grid/surface.c',
+        'grid/walk.c',
     )
     if has_cpu_render
         render_sources += files(

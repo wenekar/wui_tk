@@ -112,6 +112,15 @@ typedef struct wui_tk_enum_name {
     int value;
 } wui_tk_enum_name;
 
+/* Font descriptor for cell-grid and pixel-space scene text. */
+typedef struct wui_tk_grid_font {
+    /* Point size. Values at or below 0 select the current configured default.
+     * The resolved size is clamped to the supported point-size range. */
+    int32_t size_pt;
+    /* Display scale in 1/120 units (120 = 1.0x). 0 selects 120. */
+    uint32_t scale_120;
+} wui_tk_grid_font;
+
 /* Forward declarations for core scene and memory types. */
 struct wui_tk_arena;
 struct wui_tk_damage;

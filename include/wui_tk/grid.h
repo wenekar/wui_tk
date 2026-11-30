@@ -8,11 +8,6 @@
 #include "wui_tk/scene.h"
 #include "wui_tk/types.h"
 
-#ifdef WUI_TK_ENABLE_CELL_GRID
-#include "wui_tk/font.h"
-#include "wui_tk/str.h"
-#endif
-
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -40,7 +35,11 @@ typedef enum wui_tk_grid_cell_flag {
     WUI_TK_CELL_CURSOR_UNDERLINE = 1 << 9,
     WUI_TK_CELL_WIDE = 1 << 10,
     WUI_TK_CELL_WIDE_TAIL = 1 << 11,
-    WUI_TK_CELL_UL_COLOR = 1 << 12
+    WUI_TK_CELL_UL_COLOR = 1 << 12,
+    /* Starts a new shaping segment before the marked cell. The adapter sets it
+     * when the source foreground or background changes between adjacent columns,
+     * before applying selection, reverse video, or cursor colors. */
+    WUI_TK_CELL_SHAPE_BREAK = 1 << 13
 } wui_tk_grid_cell_flag;
 
 #define WUI_TK_CELL_DECOR_MASK \
@@ -66,21 +65,18 @@ static inline wui_tk_grid_underline wui_tk_grid_cell_underline(uint16_t flags) {
                                    WUI_TK_CELL_UNDERLINE_SHIFT);
 }
 
-#define WUI_TK_GLYPH_ID_SHAPED (UINT64_C(1) << 63)
-#define WUI_TK_GLYPH_ID_BLANK ((uint64_t)' ')
-#define WUI_TK_GLYPH_EPOCH_MASK 0x7FFFu
+/* Style bit flags carried in wui_tk_grid_cell.style. The bit layout matches the
+ * WUI_TK_FONT_STYLE_* flags so one style value serves both stacks. */
+typedef enum wui_tk_grid_cell_style {
+    WUI_TK_CELL_STYLE_PLAIN = 0,
+    WUI_TK_CELL_STYLE_BOLD = 1 << 0,
+    WUI_TK_CELL_STYLE_ITALIC = 1 << 1,
+    WUI_TK_CELL_STYLE_EMOJI = 1 << 6,
+    WUI_TK_CELL_STYLE_TEXT = 1 << 7,
+    WUI_TK_CELL_STYLE_WIDE = 1 << 8
+} wui_tk_grid_cell_style;
 
-/* Computes a stable cell-cache glyph identifier for an unshaped cell. */
-static inline uint64_t wui_tk_grid_glyph_id_unshaped(
-    uint32_t text, uint16_t style, uint32_t epoch) {
-    uint64_t e = text > 0x10FFFFu ? (uint64_t)(epoch & WUI_TK_GLYPH_EPOCH_MASK) : 0u;
-    return (uint64_t)text | ((uint64_t)style << 32) | (e << 48);
-}
-
-/* Computes a stable cell-cache glyph identifier for a glyph inside a shaped span. */
-static inline uint64_t wui_tk_grid_glyph_id_shaped(uint64_t span_id, int index) {
-    return wui_tk_hash64_finish(span_id ^ (uint64_t)(uint32_t)index) | WUI_TK_GLYPH_ID_SHAPED;
-}
+#define WUI_TK_CELL_STYLE_VARIANT_MASK (WUI_TK_CELL_STYLE_BOLD | WUI_TK_CELL_STYLE_ITALIC)
 
 /* Row scaling modes for terminal double-width and double-height lines. */
 typedef enum wui_tk_grid_line_size {
@@ -203,65 +199,39 @@ typedef struct wui_tk_grid_surface {
     uint8_t reserved[3];
 } wui_tk_grid_surface;
 
-/* Lazy glyph reference passed to walk cell callbacks. */
-typedef struct wui_tk_grid_glyph_ref {
-    const wui_tk_glyph *g;
-    uint64_t id;
-    wui_tk_font_instance *font_;
-    uint32_t text_;
-    uint16_t style_;
-    bool blank_;
-    uint8_t reserved;
-} wui_tk_grid_glyph_ref;
-
-/* Resolves the rasterized glyph for ref, fetching unshaped glyphs on cache miss. */
-static inline const wui_tk_glyph *wui_tk_grid_glyph_ref_get(const wui_tk_grid_glyph_ref *ref) {
-    if (!ref || ref->g || ref->blank_) {
-        return ref ? ref->g : NULL;
-    }
-    return wui_tk_glyph_cache_fetch(ref->font_, ref->text_, ref->style_);
-}
-
-typedef void (*wui_tk_grid_cell_fn)(
-    void *ctx, int32_t col, const wui_tk_grid_cell *cell,
-    const wui_tk_grid_glyph_ref *glyph);
-typedef void (*wui_tk_grid_run_fn)(void *ctx, int32_t c0, int32_t c1, uint32_t bg);
-typedef int32_t (*wui_tk_grid_text_fn)(
-    void *ctx, int32_t c0, int32_t c1, uint32_t fg, uint32_t bg,
-    uint16_t style, const uint32_t *text, int32_t stride);
-typedef int32_t (*wui_tk_grid_span_fn)(
-    void *ctx, int32_t c0, int32_t c1, uint32_t fg, uint32_t bg,
-    const uint64_t *ids);
-
-/* Structured row-walk consumer callbacks; cell is required, run/text/span are optional. */
-typedef struct wui_tk_grid_walk_sink {
-    wui_tk_grid_cell_fn cell;
-    wui_tk_grid_run_fn run;
-    wui_tk_grid_text_fn text;
-    wui_tk_grid_span_fn span;
-    void *ctx;
-} wui_tk_grid_walk_sink;
-
-/* Flags passed to wui_tk_grid_ops.walk. */
-typedef enum wui_tk_grid_walk_flag {
-    WUI_TK_GRID_WALK_PEEK = 1u << 0
-} wui_tk_grid_walk_flag;
-
-/* Callback table resolving grid rows from caller-owned terminal buffers. */
+/* Row access callbacks for a borrowed, immutable grid snapshot.
+ *
+ * For read_row, row ranges from zero through cells.y - 1, and [c0, c1) lies
+ * within the logical row: a single-width row has cells.x columns, and a
+ * double-width or double-height row has max(1, cells.x / 2) columns when the
+ * grid has at least one column. */
 typedef struct wui_tk_grid_ops {
-    void (*walk)(wui_tk_font_instance *font, const void *source, int32_t row,
-                 int32_t c0, int32_t c1, uint32_t flags,
-                 const wui_tk_grid_walk_sink *sink);
+    /* Fills every entry of out_cells with the resolved cells in columns [c0, c1),
+     * so out_cells[i] holds the cell of column c0 + i. Required. Independent calls
+     * can run concurrently, including for the same row. Keep source immutable and
+     * valid until the render call returns. Borrow out_cells for the duration of
+     * the callback. A wide glyph cell carries WUI_TK_CELL_WIDE and the following
+     * WUI_TK_CELL_WIDE_TAIL cell carries the head's text and style and its own
+     * resolved colors. A cell hidden by conceal or blink policy carries
+     * WUI_TK_CELL_BLANK and may keep its underlying code point and style so
+     * shaping keeps its context. */
+    void (*read_row)(const void *source, int32_t row, int32_t c0, int32_t c1,
+                     wui_tk_grid_cell *out_cells);
+    /* Returns the row scaling mode. NULL selects WUI_TK_LINE_SINGLE.
+     * The renderer can query multiple rows concurrently with each other and with read_row. */
     wui_tk_grid_line_size (*line_size)(const void *source, int32_t row);
+    /* Returns a key for the row's contents, line size, and row-local paint state.
+     * Required. Return 0 when the renderer must repaint the row. */
     uint64_t (*row_key)(const void *source, int32_t row);
-    bool (*reserve_walk)(int32_t cols);
 } wui_tk_grid_ops;
 
 /* Borrowed cell grid view descriptor for one rendered frame. */
 typedef struct wui_tk_grid_view {
     const wui_tk_grid_ops *ops;
     const void *source;
-    wui_tk_font_instance *font;
+    /* Font descriptor for cell text. Zero-initialized {0} selects the configured
+     * default family, size, and scale. */
+    wui_tk_grid_font font;
     wui_tk_rect2i rect;
     wui_tk_vec2i cells;
     uint64_t palette_gen;
@@ -274,6 +244,28 @@ typedef struct wui_tk_grid_view {
     bool blink_on;
     uint8_t reserved[2];
 } wui_tk_grid_view;
+
+/* Cell dimensions and raster size in pixels. */
+typedef struct wui_tk_grid_cell_metrics {
+    int32_t cell_w;
+    int32_t cell_h;
+    /* Baseline offset from the top of the cell. */
+    int32_t baseline;
+    int32_t pixel_size;
+} wui_tk_grid_cell_metrics;
+
+/* Writes metrics for the current resolved font. Call on the main thread between frames.
+ * Returns WUI_TK_ERR_INVALID_ARG when ametrics is NULL, WUI_TK_ERR_OUT_OF_MEMORY
+ * when allocation fails, or WUI_TK_ERR_UNSUPPORTED when cell metrics are unavailable.
+ * On failure, leaves the output unchanged. */
+WUI_TK_EXPORT wui_tk_status wui_tk_grid_get_cell_metrics(
+    wui_tk_grid_font font, wui_tk_grid_cell_metrics *ametrics);
+
+/* Copies a grapheme of 2 to WUI_TK_GRAPHEME_MAX_LEN Unicode scalar values and returns
+ * its nonzero ID for use in a grid cell until wui_tk_font_done(). Identical sequences
+ * return the same ID within a font session. Returns 0 for invalid input, allocation
+ * failure, or exhausted capacity. Can run concurrently, including inside read_row. */
+WUI_TK_EXPORT uint32_t wui_tk_grid_intern_grapheme(const uint32_t *cps, int len);
 
 /* Opaque per-surface retained grid history state owned by the renderer. */
 typedef struct wui_tk_framebuffer_history {
@@ -321,7 +313,9 @@ typedef struct wui_tk_grid_frame {
     const wui_tk_scene *behind_text;
     const wui_tk_scene *behind_cells;
     const wui_tk_scene *ui;
-    wui_tk_font_instance *ui_font;
+    /* Font descriptor for UI scene text. Zero-initialized {0} selects the
+     * configured default family, size, and scale. */
+    wui_tk_grid_font ui_font;
     const wui_tk_damage *ui_damage;
     uint32_t base;
     bool repaint;
