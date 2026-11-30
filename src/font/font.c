@@ -735,11 +735,12 @@ wui_tk_font_system *wui_tk_font_system_create(const wui_tk_font_system_desc *des
     }
     wui_tk_font_mutex_init(&sys->mutex);
 
-    const wui_tk_font_backend *be = wui_tk_font_freetype_backend();
 #if defined(__APPLE__) && defined(WUI_TK_USE_CORETEXT)
-    be = wui_tk_font_coretext_backend();
+    const wui_tk_font_backend *be = wui_tk_font_coretext_backend();
 #elif defined(_WIN32) && defined(WUI_TK_USE_DIRECTWRITE)
-    be = wui_tk_font_dwrite_backend();
+    const wui_tk_font_backend *be = wui_tk_font_dwrite_backend();
+#else
+    const wui_tk_font_backend *be = wui_tk_font_freetype_backend();
 #endif
     if (!be || !be->init || !be->init(sys)) {
         wui_tk_font_mutex_destroy(&sys->mutex);
