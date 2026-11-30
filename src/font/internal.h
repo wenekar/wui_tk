@@ -202,6 +202,7 @@ struct wui_tk_font_system {
     void *scan_wake_user;
     _Atomic bool scan_started;
     _Atomic bool scan_ready;
+    bool scan_applied;
     _Atomic bool scan_cancel;
 #ifdef _WIN32
     HANDLE scan_thread;

@@ -491,8 +491,9 @@ WUI_TK_EXPORT void wui_tk_font_start_system_scan(
     wui_tk_font_scan_wake_fn on_ready,
     void *userdata);
 
-/* Polls background system-font discovery status and discards cached missing placeholders
- * once ready, incrementing wui_tk_font_fallback_epoch(). Returns true if placeholders cleared. */
+/* Discards the cached missing-glyph placeholders on the first poll after background system-font
+ * discovery finishes, incrementing wui_tk_font_fallback_epoch() when any were cleared. Later polls
+ * do nothing. Returns true if placeholders cleared. Main thread only. */
 WUI_TK_EXPORT bool wui_tk_font_poll_system_scan(wui_tk_font_system *sys);
 
 /* Returns true when the system-font discovery scan has completed. */

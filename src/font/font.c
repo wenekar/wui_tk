@@ -2223,9 +2223,13 @@ void wui_tk_font_start_system_scan(
 }
 
 bool wui_tk_font_poll_system_scan(wui_tk_font_system *sys) {
-    if (!sys || !atomic_load_explicit(&sys->scan_ready, memory_order_acquire)) {
+    if (!sys || sys->scan_applied ||
+        !atomic_load_explicit(&sys->scan_ready, memory_order_acquire)) {
         return false;
     }
+    /* Placeholders cached after the scan finished record glyphs that no face covers, and
+     * discarding them on every poll would advance the epoch each frame such a glyph is shown. */
+    sys->scan_applied = true;
     if (wui_tk_font_discard_missing_glyphs(sys)) {
         atomic_fetch_add_explicit(&sys->fallback_epoch, 1u, memory_order_release);
         return true;
