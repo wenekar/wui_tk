@@ -1396,14 +1396,7 @@ wui_tk_gpu_grid_status wui_tk_gpu_draw_grid_frame(
         }
     }
     [enc endEncoding];
-    if (fb->transaction) {
-        [cb commit];
-        [cb waitUntilScheduled];
-        [drawable present];
-    } else {
-        [cb presentDrawable:drawable];
-        [cb commit];
-    }
+    /* Metal accepts completion handlers only before commit. */
     dispatch_semaphore_t ready_sem = slot->ready;
     [cb addCompletedHandler:^(id<MTLCommandBuffer> buf) {
         (void)buf;
@@ -1414,6 +1407,14 @@ wui_tk_gpu_grid_status wui_tk_gpu_draw_grid_frame(
         }
         dispatch_semaphore_signal(ready_sem);
     }];
+    if (fb->transaction) {
+        [cb commit];
+        [cb waitUntilScheduled];
+        [drawable present];
+    } else {
+        [cb presentDrawable:drawable];
+        [cb commit];
+    }
     slot->submitted_serial = serial;
     ctx->submitted_serial = serial;
     wui_tk_gpu_build_commit(&g->build);
@@ -1511,14 +1512,7 @@ wui_tk_gpu_grid_status wui_tk_gpu_present_pixels(
     [enc setFragmentTexture:gs->pixels atIndex:0u];
     [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0u vertexCount:6u instanceCount:1u];
     [enc endEncoding];
-    if (fb->transaction) {
-        [cb commit];
-        [cb waitUntilScheduled];
-        [drawable present];
-    } else {
-        [cb presentDrawable:drawable];
-        [cb commit];
-    }
+    /* Metal accepts completion handlers only before commit. */
     dispatch_semaphore_t ready_sem = slot->ready;
     [cb addCompletedHandler:^(id<MTLCommandBuffer> buf) {
         (void)buf;
@@ -1529,6 +1523,14 @@ wui_tk_gpu_grid_status wui_tk_gpu_present_pixels(
         }
         dispatch_semaphore_signal(ready_sem);
     }];
+    if (fb->transaction) {
+        [cb commit];
+        [cb waitUntilScheduled];
+        [drawable present];
+    } else {
+        [cb presentDrawable:drawable];
+        [cb commit];
+    }
     slot->submitted_serial = serial;
     ctx->submitted_serial = serial;
     return WUI_TK_GPU_GRID_PRESENTED;
