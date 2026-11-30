@@ -53,3 +53,9 @@ option(
     value: false,
     description: 'Build and register unit and FFI tests.',
 )
+option(
+    'benchmarks',
+    type: 'boolean',
+    value: false,
+    description: 'Build and register benchmarks.',
+)

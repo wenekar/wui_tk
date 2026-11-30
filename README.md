@@ -39,6 +39,7 @@ Every source file belongs to one layer in an acyclic dependency graph verified b
 | `json` | feature | `auto` | Enables `yyjson` look-pack loading and JSON scene descriptions |
 | `accessibility` | feature | `auto` | Enables AccessKit C bindings via `accesskit-c` |
 | `tests` | boolean | `false` | Builds and registers unit and FFI tests |
+| `benchmarks` | boolean | `false` | Builds and registers benchmarks; [font fallback benchmark](benchmarks/font-fallback-bench.md) (FreeType only) |
 
 ### CMake options
 
@@ -53,6 +54,14 @@ Every source file belongs to one layer in an acyclic dependency graph verified b
 | `WUI_TK_ENABLE_ACCESSIBILITY` | `OFF` | Enables AccessKit support |
 | `WUI_TK_FONT_BACKEND` | `auto` | Selects `auto`, `freetype`, `coretext`, or `directwrite` |
 | `WUI_TK_BUILD_TESTS` | `OFF` | Builds CTest unit and FFI executables |
+
+## Documentation
+
+| Document | Topic |
+|---|---|
+| [UI library](docs/ui-library-state.md) | Widgets, actions, layout, and ownership |
+| [Build a window screen](docs/ui-screen-guide.md) | Screen creation, mounting, styling, and debugging |
+| [Font API](docs/font-api.md) | Glyph ownership, caches, and thread rules |
 
 ## Language usage
 
