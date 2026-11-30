@@ -952,6 +952,12 @@ if(WUI_TK_BUILD_TESTS)
         add_test(NAME wui_tk_ui_css_clipping COMMAND wui_tk_ui_css_clipping)
     endif()
 
+    add_executable(wui_tk_test_public_c tests/ffi/test_public_c.c)
+    target_link_libraries(wui_tk_test_public_c PRIVATE wui_tk::wui_tk)
+    set_target_properties(wui_tk_test_public_c PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
+    wui_tk_apply_strict_flags(wui_tk_test_public_c)
+    add_test(NAME wui_tk_ffi_public_c COMMAND wui_tk_test_public_c)
+
     add_executable(wui_tk_test_cxx tests/ffi/test_cxx.cpp)
     target_link_libraries(wui_tk_test_cxx PRIVATE wui_tk::wui_tk)
     wui_tk_apply_strict_flags(wui_tk_test_cxx)
