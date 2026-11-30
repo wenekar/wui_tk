@@ -1552,6 +1552,29 @@ static void ct_destroy(void) {
     ct_worker_destroy();
 }
 
+static bool ct_register_file(const char *path) {
+    if (!path || path[0] == '\0') {
+        return false;
+    }
+    CFURLRef url = CFURLCreateFromFileSystemRepresentation(
+        NULL, (const UInt8 *)path, (CFIndex)strlen(path), false);
+    if (!url) {
+        return false;
+    }
+    CFErrorRef error = NULL;
+    bool ok = CTFontManagerRegisterFontsForURL(url, kCTFontManagerScopeProcess, &error);
+    if (!ok && error) {
+        /* A file that this process already registered stays resolvable, so a
+         * repeated attach is not a failure. */
+        ok = CFErrorGetCode(error) == kCTFontManagerErrorAlreadyRegistered;
+    }
+    if (error) {
+        CFRelease(error);
+    }
+    CFRelease(url);
+    return ok;
+}
+
 const wui_tk_cell_font_backend wui_tk_cell_backend_coretext = {
     .name = "coretext",
     .init = ct_init,
@@ -1564,7 +1587,8 @@ const wui_tk_cell_font_backend wui_tk_cell_backend_coretext = {
     .rasterize_glyph = ct_rasterize_glyph,
     .scan_run = ct_scan_run,
     .shape_run = ct_shape_run,
-    .layout_face = ct_layout_face
+    .layout_face = ct_layout_face,
+    .register_file = ct_register_file
 };
 
 #endif /* __APPLE__ && WUI_TK_USE_CORETEXT */

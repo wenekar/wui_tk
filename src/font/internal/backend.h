@@ -46,6 +46,10 @@ typedef struct wui_tk_cell_font_backend {
                                         const wui_tk_cell_metrics *m, wui_tk_glyph *cells);
 
     hb_face_t *(*layout_face)(wui_tk_cell_font_handle *face, uint16_t style);
+
+    /* Makes the families of the font file at path resolvable by family name for the rest of
+     * the process. NULL when the platform resolver cannot register a single file. */
+    bool (*register_file)(const char *path);
 } wui_tk_cell_font_backend;
 
 #if defined(__APPLE__) && defined(WUI_TK_USE_CORETEXT)

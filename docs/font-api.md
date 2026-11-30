@@ -4,6 +4,30 @@ The font API is in `src/font/font.h` and `src/font/glyph_cache.h`.
 
 **Note (2026-11-30):** This document moved here from `wsap_term`. Many identifiers in it predate the `wui_tk_` prefix and the current file layout, and need to be checked against the headers in `include/wui_tk/`.
 
+## Application font API
+
+Applications configure fonts through seven functions in `include/wui_tk/font.h`. The names follow FreeType's conventions: a verb before its noun, `new` and `done` for an allocation and its release, `attach` for a registration without a handle, and a `memory` variant that borrows its buffer. Every function returns `wui_tk_status` except `wui_tk_font_done_family_list()`, and output parameters come last with an `a` prefix.
+
+| Function | Effect |
+|---|---|
+| `wui_tk_font_set_settings()` | Applies the family list, point size, hinting, antialiasing, and smoothing |
+| `wui_tk_font_get_settings()` | Writes the current settings; the family string is borrowed until the next `wui_tk_font_set_settings()` call |
+| `wui_tk_font_new_family_list()` | Allocates a sorted snapshot of the installed families |
+| `wui_tk_font_done_family_list()` | Releases a family list |
+| `wui_tk_font_attach_file()` | Registers a font file for scene text and, where the platform allows, for family resolution |
+| `wui_tk_font_attach_memory()` | Registers an in-memory font for scene text |
+| `wui_tk_font_get_epoch()` | Writes a counter that increases whenever text measurement can change |
+
+`wui_tk_font_set_settings()` copies the family string, so the caller can overwrite or free its settings as soon as the call returns. It compares each field against the current settings and applies only the fields that differ. A family change reloads the cell-font family set and increments `font_generation()`; a size change also increments `font_generation()`, because instances and cached layout that use the default size measure differently afterward. A hinting or antialiasing change reaches both the cell-font stack and the shared role-based font system, which renders scene text.
+
+wui_tk owns one role-based font system for the process and creates it on first use, with system fallback enabled for the regular (weight 400), bold (700), and monospace (400) roles. `wui_tk_font_attach_file()` and `wui_tk_font_attach_memory()` add faces to that system. A face attached without `WUI_TK_FONT_ATTACH_MERGE` becomes the primary face of its role and replaces every face attached to that role before it; a merged face extends the role's chain. Attached faces remain registered until `wui_tk_cell_font_shutdown()`, which destroys the shared system. A memory font is borrowed, so its bytes must remain valid until that shutdown.
+
+An attached file also becomes resolvable by family name in the cell-font stack where the platform resolver supports single-file registration. The FreeType backend calls `FcConfigAppFontAddFile()` and re-adds every attached file whenever it initializes fontconfig again, because fontconfig discards application fonts when its last reference is released. The Core Text backend registers the file at process scope with `CTFontManagerRegisterFontsForURL()`. The DirectWrite backend does not register files. Cell-font text cannot use memory fonts, because fontconfig and Core Text resolve families from files.
+
+`wui_tk_font_get_epoch()` sums `font_generation()`, the shared system epoch (faces, display scale, and raster settings), and the shared system fallback epoch (system fallback faces that become available). The sum increases whenever any part does. When shutdown destroys the shared system, its last epoch carries into the sum, so the counter never decreases.
+
+**Status (as of 2026-11-30):** The functions that the application API supersedes, such as `wui_tk_font_apply_settings()`, `wui_tk_font_set_family()`, and `wui_tk_font_list_families()`, remain exported until their callers move to the application API; they then become internal.
+
 ## Vocabulary
 
 | Word | Meaning |

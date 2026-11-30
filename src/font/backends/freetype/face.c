@@ -106,6 +106,13 @@ _Atomic unsigned wui_tk_ft_sync_epoch;
 static pthread_mutex_t fc_mu = PTHREAD_MUTEX_INITIALIZER;
 static int fc_pins;
 
+/* Font files attached by the application. fontconfig drops application fonts
+ * when its last reference is released, so fc_ensure_locked() re-adds these
+ * files every time it initializes fontconfig again. Guarded by fc_mu. */
+static char **app_font_files;
+static size_t app_font_count;
+static size_t app_font_cap;
+
 static pthread_mutex_t cfg_style_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t style_probe_mu = PTHREAD_MUTEX_INITIALIZER;
 
@@ -292,6 +299,9 @@ static bool fc_ensure_locked(void) {
                                           sizeof(app_fonts), "fonts")) {
             fc->FcConfigAppFontAddDir(NULL, (const FcChar8 *)app_fonts);
         }
+        for (size_t i = 0u; i < app_font_count; i++) {
+            fc->FcConfigAppFontAddFile(NULL, (const FcChar8 *)app_font_files[i]);
+        }
         wui_tk_fc_query_unlock();
     }
     atomic_store_explicit(&wui_tk_ft_fc_ready, true, memory_order_release);
@@ -333,8 +343,52 @@ void wui_tk_ft_fc_unpin(void) {
     pthread_mutex_unlock(&fc_mu);
 }
 
+bool wui_tk_ft_app_font_add(const char *path) {
+#ifdef WUI_TK_HAVE_FC_DLOPEN
+    if (!path || path[0] == '\0') {
+        return false;
+    }
+    pthread_mutex_lock(&fc_mu);
+    if (app_font_count == app_font_cap) {
+        size_t cap = app_font_cap ? app_font_cap * 2u : 4u;
+        char **grown = (char **)realloc(app_font_files, cap * sizeof(*grown));
+        if (!grown) {
+            pthread_mutex_unlock(&fc_mu);
+            return false;
+        }
+        app_font_files = grown;
+        app_font_cap = cap;
+    }
+    char *copy = strdup(path);
+    bool ok = copy != NULL;
+    if (ok && atomic_load_explicit(&wui_tk_ft_fc_ready, memory_order_relaxed)) {
+        const wui_tk_fc_api *fc = wui_tk_fc_get();
+        wui_tk_fc_query_lock();
+        ok = fc && fc->FcConfigAppFontAddFile(NULL, (const FcChar8 *)copy);
+        wui_tk_fc_query_unlock();
+    }
+    if (ok) {
+        app_font_files[app_font_count++] = copy;
+    } else {
+        free(copy);
+    }
+    pthread_mutex_unlock(&fc_mu);
+    return ok;
+#else
+    (void)path;
+    return false;
+#endif
+}
+
 void wui_tk_ft_fc_fini(void) {
     pthread_mutex_lock(&fc_mu);
+    for (size_t i = 0u; i < app_font_count; i++) {
+        free(app_font_files[i]);
+    }
+    free(app_font_files);
+    app_font_files = NULL;
+    app_font_count = 0u;
+    app_font_cap = 0u;
     fc_pins = 0;
 #ifdef WUI_TK_HAVE_FC_DLOPEN
     if (atomic_load_explicit(&wui_tk_ft_fc_ready, memory_order_relaxed)) {

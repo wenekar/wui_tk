@@ -176,6 +176,20 @@ void wui_tk_font_set_family(const char *name) {
     atomic_fetch_add_explicit(&font_generation_counter, 1u, memory_order_relaxed);
 }
 
+bool wui_tk_cell_font_register_file(const char *path) {
+    const wui_tk_cell_font_backend *be = WUI_TK_CELL_BACKEND;
+    if (!be->register_file || !be->register_file(path)) {
+        return false;
+    }
+    /* The configured family list can now resolve to the registered file, so
+     * the family set reloads and every instance rebuilds at the next frame. */
+#if !defined(WUI_TK_USE_CORETEXT) && !defined(WUI_TK_USE_DIRECTWRITE)
+    wui_tk_ft_reload_family(wui_tk_font_get_family());
+#endif
+    atomic_fetch_add_explicit(&font_generation_counter, 1u, memory_order_relaxed);
+    return true;
+}
+
 void wui_tk_font_set_configured_size(int size_pt) {
     configured_size_pt = size_pt;
 }

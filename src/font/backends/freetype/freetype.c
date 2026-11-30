@@ -470,5 +470,6 @@ const wui_tk_cell_font_backend wui_tk_cell_backend_freetype = {
     .rasterize_glyph = ft_rasterize_glyph,
     .scan_run = ft_backend_scan_run,
     .shape_run = ft_shape_run,
-    .layout_face = ft_layout_face
+    .layout_face = ft_layout_face,
+    .register_file = wui_tk_ft_app_font_add
 };

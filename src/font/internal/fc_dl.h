@@ -67,6 +67,7 @@ typedef struct wui_tk_fc_api {
     FcConfig *(*FcInitLoadConfigAndFonts)(void);
     void (*FcConfigDestroy)(FcConfig *);
     FcBool (*FcConfigAppFontAddDir)(FcConfig *, const FcChar8 *);
+    FcBool (*FcConfigAppFontAddFile)(FcConfig *, const FcChar8 *);
     FcPattern *(*FcPatternCreate)(void);
     void (*FcPatternDestroy)(FcPattern *);
     FcPattern *(*FcNameParse)(const FcChar8 *);

@@ -144,6 +144,15 @@ test_font = executable(
 )
 test('wui_tk_font', test_font)
 
+test_font_public = executable(
+    'wui_tk_test_font_public',
+    files('font/test_font_public.c'),
+    include_directories: src_inc,
+    dependencies: [wui_tk_font_dep],
+    override_options: ['werror=true'],
+)
+test('wui_tk_font_public', test_font_public)
+
 test_font_variant = executable(
     'wui_tk_test_font_variant',
     files('font/test_font_variant.c'),

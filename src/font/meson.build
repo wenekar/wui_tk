@@ -1,4 +1,5 @@
 font_sources = files(
+    'api.c',
     'atlas.c',
     'cell_draw.c',
     'cell_font.c',

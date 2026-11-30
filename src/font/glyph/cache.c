@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 #include "font/internal/cell_font.h"
 #include "font/internal/glyph.h"
+#include "font/internal/shared.h"
 
 #include <wui_tk/str.h>
 
@@ -567,5 +568,6 @@ void wui_tk_cell_font_shutdown(void) {
     default_instance = NULL;
     wui_tk_glyph_cache_thread_detach();
     wui_tk_glyph_cache_flush_frame();
+    wui_tk_font_shared_system_destroy();
     wui_tk_font_backend_shutdown();
 }

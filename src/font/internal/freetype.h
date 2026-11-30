@@ -125,6 +125,7 @@ void wui_tk_ft_fc_unpin(void);
 void wui_tk_ft_fc_fini(void);
 void wui_tk_ft_fc_query_lock(void);
 void wui_tk_ft_fc_query_unlock(void);
+bool wui_tk_ft_app_font_add(const char *path);
 void wui_tk_ft_release_all_faces(void);
 void wui_tk_ft_faces_release_table(void);
 void wui_tk_ft_face_cfg_specs_destroy(void);
