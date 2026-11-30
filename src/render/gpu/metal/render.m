@@ -1438,10 +1438,12 @@ wui_tk_gpu_grid_status wui_tk_gpu_present_pixels(
         surface->gpu = gs;
     }
     bool whole = !gs->pixels || !wui_tk_vec2i_eq(gs->pixels_size, fb->size);
-    if (whole && !mtl_ensure_texture(ctx->device, &gs->pixels, fb->size)) {
-        return WUI_TK_GPU_GRID_DROPPED;
+    if (whole) {
+        gs->pixels_size = (wui_tk_vec2i){0};
+        if (!mtl_ensure_texture(ctx->device, &gs->pixels, fb->size)) {
+            return WUI_TK_GPU_GRID_DROPPED;
+        }
     }
-    gs->pixels_size = fb->size;
     uint64_t serial = ctx->next_serial++;
     wui_tk_mtl_frame_slot *slot = &ctx->slots[serial % WUI_TK_MTL_FRAME_SLOTS];
     uint32_t slot_idx = (uint32_t)(serial % WUI_TK_MTL_FRAME_SLOTS);
@@ -1531,6 +1533,7 @@ wui_tk_gpu_grid_status wui_tk_gpu_present_pixels(
         [cb presentDrawable:drawable];
         [cb commit];
     }
+    gs->pixels_size = fb->size;
     slot->submitted_serial = serial;
     ctx->submitted_serial = serial;
     return WUI_TK_GPU_GRID_PRESENTED;
