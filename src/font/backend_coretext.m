@@ -131,7 +131,10 @@ static void *ct_be_open_memory_face(wui_tk_font_system *sys, const uint8_t *byte
 
     hb_blob_t *blob = hb_blob_create((const char *)bytes, (unsigned int)len, HB_MEMORY_MODE_READONLY, NULL, NULL);
     hb_face_t *hb_face = blob ? hb_face_create(blob, (unsigned int)face_index) : NULL;
-    hb_font_t *hb_font = hb_face ? hb_ot_font_create(hb_face) : NULL;
+    hb_font_t *hb_font = hb_face ? hb_font_create(hb_face) : NULL;
+    if (hb_font) {
+        hb_ot_font_set_funcs(hb_font);
+    }
     if (!blob || !hb_face || !hb_font) {
         if (hb_font) hb_font_destroy(hb_font);
         if (hb_face) hb_face_destroy(hb_face);
@@ -275,7 +278,7 @@ static bool ct_be_rasterize_glyph(wui_tk_font_system *sys, void *be_face, uint32
     out_bm->advance_x_px = (float)adv.width * (scale_x / scale_y);
 
     CGColorSpaceRef cs = CGColorSpaceCreateDeviceGray();
-    CGContextRef ctx = CGBitmapContextCreate(out_bm->alpha, w, h, 8, w, cs, kCGImageAlphaOnly);
+    CGContextRef ctx = CGBitmapContextCreate(out_bm->alpha, w, h, 8, w, cs, (CGBitmapInfo)kCGImageAlphaOnly);
     CGColorSpaceRelease(cs);
     if (!ctx) {
         CFRelease(scaled_font);
@@ -318,7 +321,9 @@ static const wui_tk_font_backend g_wui_tk_ct_backend = {
     ct_be_shape_run,
     ct_be_rasterize_glyph,
     ct_be_find_system_font,
-    ct_be_free_system_font_bytes
+    ct_be_free_system_font_bytes,
+    NULL, /* detect_aa_mode */
+    NULL  /* warmup_system_fonts */
 };
 
 const wui_tk_font_backend *wui_tk_font_coretext_backend(void) {

@@ -352,7 +352,7 @@ bool wui_tk_yasl_gpu_set_cursor(
                     ? CGImageCreate(
                           (size_t)rect.width, (size_t)rect.height, 8, 32,
                           (size_t)rect.width * 4, srgb,
-                          kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst,
+                          kCGBitmapByteOrder32Little | (CGBitmapInfo)kCGImageAlphaPremultipliedFirst,
                           prov, NULL, false, kCGRenderingIntentDefault)
                     : NULL;
                 ov.layer.backgroundColor = NULL;

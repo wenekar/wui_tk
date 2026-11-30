@@ -734,7 +734,7 @@ static CGContextRef ct_scratch_get(struct ct_scratch *scratch, bool color,
         CGColorSpaceRef space = color ? CGColorSpaceCreateWithName(kCGColorSpaceSRGB) : NULL;
         scratch->context = CGBitmapContextCreate(scratch->pixels, (size_t)capacity, (size_t)height, 8,
             scratch->row_bytes, space,
-            color ? (CGBitmapInfo)(kCGBitmapByteOrder32Host | kCGImageAlphaPremultipliedFirst)
+            color ? (kCGBitmapByteOrder32Host | (CGBitmapInfo)kCGImageAlphaPremultipliedFirst)
                   : (CGBitmapInfo)kCGImageAlphaOnly);
         if (space) CGColorSpaceRelease(space);
         if (!scratch->context) {

@@ -130,7 +130,8 @@ static const wui_tk_font_backend g_wui_tk_dw_backend = {
     dw_be_rasterize_glyph,
     dw_be_find_system_font,
     dw_be_free_system_font_bytes,
-    NULL
+    NULL, /* detect_aa_mode */
+    NULL  /* warmup_system_fonts */
 };
 
 const wui_tk_font_backend *wui_tk_font_dwrite_backend(void) {
