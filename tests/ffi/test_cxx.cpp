@@ -791,6 +791,111 @@ static void test_open_slice_survives_slice_cache_growth(void) {
     SetCurrentUiContext(prev_ctx);
 }
 
+/* Mirrors the autoedit contract "Popup slices draw above workspace slices in
+ * submenu order": the window scene places workspace slice instances first,
+ * then popup instances in open order, so painter's-algorithm rendering shows a
+ * menu above the workspace and a submenu above the menu. */
+static void test_popup_slices_draw_above_workspace_slices_in_submenu_order(void) {
+    using namespace wui_tk;
+    UiContext *prev_ctx = GetCurrentUiContext();
+    UiContext ui;
+    ui.SetDisplaySize({400.0f, 300.0f}, 1.0f);
+    SetCurrentUiContext(&ui);
+
+    const RectF bounds{0.0f, 0.0f, 400.0f, 300.0f};
+    const RectF marker{100.0f, 100.0f, 120.0f, 120.0f};
+    const ColorRgba8 workspace_color = PackRgba(50, 90, 150);
+    const ColorRgba8 menu_color = PackRgba(110, 40, 30);
+    const ColorRgba8 submenu_color = PackRgba(70, 180, 90);
+
+    ui.BeginFrame(1.0f / 60.0f, 100u);
+    for (int panel = 0; panel < 7; panel++) {
+        ui.BeginSlice("panel-" + std::to_string(panel), bounds);
+        ui.EndSlice();
+    }
+    ui.BeginSlice("toolbar", bounds);
+    ui.OpenPopup("menu", Vec2{60.0f, 60.0f});
+    assert(ui.BeginPopup("menu"));
+    RequireActiveBuilder().AddSolidRect(marker, menu_color);
+    ui.OpenPopup("submenu", Vec2{80.0f, 80.0f});
+    assert(ui.BeginPopup("submenu"));
+    RequireActiveBuilder().AddSolidRect(marker, submenu_color);
+    ui.EndPopup();
+    ui.EndPopup();
+    ui.EndSlice();
+    ui.BeginSlice("workspace", bounds).AddSolidRect(bounds, workspace_color);
+    ui.EndSlice();
+    ui.EndFrame();
+
+    const UiWindowSceneView scene = ui.BuildWindowSceneView(Theme::Background());
+    std::vector<ColorRgba8> colors;
+    for (const UiInstance &instance : scene.Instances) {
+        if (instance.FillTo == workspace_color || instance.FillTo == menu_color ||
+            instance.FillTo == submenu_color) {
+            colors.push_back(instance.FillTo);
+        }
+    }
+    const std::vector<ColorRgba8> expected{workspace_color, menu_color, submenu_color};
+    assert(colors == expected);
+
+    /* A frame tooltip commits after the popup overlays and stays on top. */
+    ui.BeginFrame(1.0f / 60.0f, 116u);
+    ui.BeginSlice("workspace", bounds).AddSolidRect(bounds, workspace_color);
+    ui.EndSlice();
+    ui.OpenPopup("menu", Vec2{60.0f, 60.0f});
+    assert(ui.BeginPopup("menu"));
+    RequireActiveBuilder().AddSolidRect(marker, menu_color);
+    ui.EndPopup();
+    ui.SetTooltip("tip");
+    ui.EndFrame();
+    const UiWindowSceneView with_tip = ui.BuildWindowSceneView(Theme::Background());
+    size_t last_menu = 0u;
+    for (size_t i = 0u; i < with_tip.Instances.size(); i++) {
+        if (with_tip.Instances[i].FillTo == menu_color) {
+            last_menu = i;
+        }
+    }
+    assert(last_menu != 0u);
+    assert(with_tip.Instances.size() > last_menu + 1u);
+    SetCurrentUiContext(prev_ctx);
+}
+
+/* Mirrors the autoedit contract "Dragging from empty workspace space leaves
+ * button hover clear until release": after a press that lands on empty space
+ * keeps the active id clear, moving the pointer over a button does not hover
+ * it while the button is held, and releasing restores hover. */
+static void
+    test_dragging_from_empty_workspace_space_leaves_button_hover_clear_until_release(void) {
+    using namespace wui_tk;
+    UiContext *prev_ctx = GetCurrentUiContext();
+    UiContext ui;
+    ui.SetDisplaySize({400.0f, 300.0f}, 1.0f);
+    SetCurrentUiContext(&ui);
+    uint32_t now_ms = 100u;
+    auto draw = [&]() {
+        ui.BeginFrame(1.0f / 60.0f, now_ms);
+        now_ms += 16u;
+        auto &builder = ui.BeginSlice("workspace", {0.0f, 0.0f, 400.0f, 300.0f});
+        builder.SetCursorScreenPos({80.0f, 80.0f});
+        Button("Button", {100.0f, 28.0f});
+        ui.EndSlice();
+        ui.EndFrame();
+    };
+
+    ui.AddMousePosEvent(20.0f, 20.0f);
+    draw();
+    ui.AddMouseButtonEvent(UiMouseButton::Left, true);
+    draw();
+    assert(ui.GetActiveId() == 0);
+    ui.AddMousePosEvent(100.0f, 90.0f);
+    draw();
+    assert(ui.GetHoveredId() == 0);
+    ui.AddMouseButtonEvent(UiMouseButton::Left, false);
+    draw();
+    assert(ui.GetHoveredId() != 0);
+    SetCurrentUiContext(prev_ctx);
+}
+
 int main(void) {
     test_slice_conversions();
     test_raii_arena_and_pool();
@@ -800,6 +905,8 @@ int main(void) {
     test_v002_autoedit_parity();
     test_v002_popup_keys_and_double_click_regressions();
     test_open_slice_survives_slice_cache_growth();
+    test_popup_slices_draw_above_workspace_slices_in_submenu_order();
+    test_dragging_from_empty_workspace_space_leaves_button_hover_clear_until_release();
     /* Immediate-mode contexts create the shared font system; the font session ends
      * here and releases it and its fontconfig reference before exit. */
     wui_tk_font_done();

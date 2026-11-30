@@ -298,6 +298,10 @@ WUI_TK_EXPORT wui_tk_status wui_tk_imm_begin_frame(
     wui_tk_rect2f viewport,
     const wui_tk_imm_input *input);
 
+/* Ends the frame: closes outstanding builders, commits the scene in paint
+ * order — base slices first, then popup and modal overlay slices by nesting
+ * depth, then the combo dropdown, tooltip, and drag preview — resolves hover,
+ * and runs deferred actions. */
 WUI_TK_EXPORT wui_tk_status wui_tk_imm_end_frame(wui_tk_imm_ctx *ctx);
 
 /* Begins recording widgets into an explicit or anonymous slice (legacy v0.0.1 entry). */
@@ -387,6 +391,11 @@ WUI_TK_EXPORT void wui_tk_imm_open_popup(
     wui_tk_str id,
     wui_tk_vec2f anchor,
     bool has_anchor);
+/* Begins the slice of the open popup id and returns false when the popup is
+ * not open. The popup's slice paints after every base slice of the frame, and
+ * a popup opened inside another paints above it, so painter's-algorithm
+ * rendering shows the menu above the workspace and the submenu above the
+ * menu. End the slice with wui_tk_imm_end_popup(). */
 WUI_TK_EXPORT bool wui_tk_imm_begin_popup(wui_tk_imm_ctx *ctx, wui_tk_str id, wui_tk_vec2f min_size);
 WUI_TK_EXPORT void wui_tk_imm_end_popup(wui_tk_imm_ctx *ctx);
 WUI_TK_EXPORT void wui_tk_imm_close_current_popup(wui_tk_imm_ctx *ctx);
@@ -410,6 +419,10 @@ WUI_TK_EXPORT double wui_tk_imm_time_seconds(const wui_tk_imm_ctx *ctx);
 WUI_TK_EXPORT const wui_tk_imm_input *wui_tk_imm_input_state(const wui_tk_imm_ctx *ctx);
 
 WUI_TK_EXPORT wui_tk_id wui_tk_imm_hovered_id(const wui_tk_imm_ctx *ctx);
+/* Returns the widget the pointer rests on, resolved from the previous frame's
+ * hit entries with overlays above base slices. While a left press that did not
+ * land on a widget is held down, returns 0: moving the pointer over controls
+ * does not hover them until the button is released. */
 WUI_TK_EXPORT wui_tk_id wui_tk_imm_prev_hovered_id(const wui_tk_imm_ctx *ctx);
 WUI_TK_EXPORT wui_tk_id wui_tk_imm_active_id(const wui_tk_imm_ctx *ctx);
 WUI_TK_EXPORT wui_tk_id wui_tk_imm_prev_active_id(const wui_tk_imm_ctx *ctx);

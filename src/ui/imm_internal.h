@@ -87,6 +87,10 @@ typedef struct imm_builder_frame {
     uint8_t last_item_disabled;
     uint8_t owns_slice;
     uint8_t is_overlay;
+    /* Nesting depth of overlay slices: 0 for popups opened at the frame's top
+     * level, one more for each popup opened inside another. EndFrame commits
+     * deferred overlay slices ordered by this depth. */
+    uint8_t overlay_depth;
 
     wui_tk_id id_stack[IMM_MAX_ID_DEPTH];
     uint32_t id_depth;
@@ -108,6 +112,16 @@ typedef struct imm_child_scope {
     bool scrollable;
     bool padded;
 } imm_child_scope;
+
+/* One overlay slice EndSlice deferred from the scene commit. EndFrame commits
+ * them after every base slice, ordered by nesting depth then EndSlice order,
+ * so a popup paints above the workspace and a submenu above the popup. */
+typedef struct imm_deferred_overlay {
+    imm_slice_cache_entry *entry;
+    uint32_t meta_index;
+    uint8_t overlay_depth;
+    uint64_t seq;
+} imm_deferred_overlay;
 
 typedef struct imm_popup_entry {
     wui_tk_id id;
@@ -262,6 +276,13 @@ struct wui_tk_imm_impl {
     uint32_t ordered_slice_count;
     uint32_t ordered_slice_cap;
     uint32_t ordered_meta_cap;
+
+    /* Overlay slices EndSlice deferred from the scene commit; see
+     * imm_deferred_overlay. */
+    imm_deferred_overlay *deferred_overlays;
+    uint32_t deferred_overlay_count;
+    uint32_t deferred_overlay_cap;
+    uint64_t overlay_seq;
 
     imm_child_scope child_stack[IMM_MAX_CHILD_DEPTH];
     uint32_t child_depth;

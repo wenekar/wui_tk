@@ -206,28 +206,94 @@ static void imm_ctx_append_prev_hit(struct wui_tk_imm_impl *im, const imm_hit_en
     im->prev_hits[im->prev_hit_count++] = copy;
 }
 
+/* Records an overlay slice for the EndFrame commit. Returns false when the
+ * deferral list cannot grow, so the caller commits the slice immediately. */
+static bool imm_ctx_defer_overlay(
+    struct wui_tk_imm_impl *im,
+    imm_slice_cache_entry *ce,
+    uint8_t overlay_depth) {
+    if (!WUI_TK_GROW(im->deferred_overlays, im->deferred_overlay_cap,
+                     im->deferred_overlay_count + 1u)) {
+        return false;
+    }
+    uint32_t meta_index = im->ordered_slice_count > 0u ? im->ordered_slice_count - 1u : 0u;
+    im->deferred_overlays[im->deferred_overlay_count++] = (imm_deferred_overlay){
+        .entry = ce,
+        .meta_index = meta_index,
+        .overlay_depth = overlay_depth,
+        .seq = im->overlay_seq++,
+    };
+    return true;
+}
+
+/* Commits the overlay slices that EndSlice deferred, after every base slice:
+ * nesting depth first, then EndSlice order, so a popup paints above the
+ * workspace slices and a submenu above its menu. The combo, tooltip, and drag
+ * preview commit after this and stay on top. Rebases the slice's global clip
+ * and transform bases, which EndSlice could only estimate. */
+static void imm_ctx_commit_deferred_overlays(struct wui_tk_imm_impl *im) {
+    if (!im->scene) {
+        im->deferred_overlay_count = 0u;
+        return;
+    }
+    for (uint32_t i = 1u; i < im->deferred_overlay_count; i++) {
+        imm_deferred_overlay v = im->deferred_overlays[i];
+        uint32_t j = i;
+        while (j > 0u &&
+               (im->deferred_overlays[j - 1u].overlay_depth > v.overlay_depth ||
+                (im->deferred_overlays[j - 1u].overlay_depth == v.overlay_depth &&
+                 im->deferred_overlays[j - 1u].seq > v.seq))) {
+            im->deferred_overlays[j] = im->deferred_overlays[j - 1u];
+            j--;
+        }
+        im->deferred_overlays[j] = v;
+    }
+    for (uint32_t i = 0u; i < im->deferred_overlay_count; i++) {
+        imm_deferred_overlay *d = &im->deferred_overlays[i];
+        imm_slice_cache_entry *ce = d->entry;
+        if (d->meta_index < im->ordered_slice_count) {
+            imm_ordered_slice_meta *m = &im->ordered_meta[d->meta_index];
+            m->global_clip_base = (im->scene->clip_count > 0u) ? im->scene->clip_count : 1u;
+            m->global_xform_base = (im->scene->xform_count > 0u) ? im->scene->xform_count : 1u;
+            ce->global_clip_base = m->global_clip_base;
+            ce->global_xform_base = m->global_xform_base;
+        }
+        (void)wui_tk_slice_commit(im->scene, &ce->slice);
+    }
+    im->deferred_overlay_count = 0u;
+}
+
 static void imm_ctx_resolve_hit_test(struct wui_tk_imm_impl *im) {
     wui_tk_id next_hover = 0u;
     wui_tk_cursor next_cursor = WUI_TK_CURSOR_ARROW;
+    /* A press that did not land on a widget keeps hover clear while the button
+     * is held, so moving the pointer over controls does not hover them until
+     * release. The press frame itself resolves hover, because that is when the
+     * press claims the widget under the pointer as active. */
+    bool hold_suppresses_hover = im->input.mouse_down[WUI_TK_MOUSE_LEFT] != 0u &&
+                                 im->input.mouse_clicked[WUI_TK_MOUSE_LEFT] == 0u &&
+                                 im->active_id == 0u;
 
-    for (int pass = 0; pass < 2 && next_hover == 0u; pass++) {
-        uint8_t want_overlay = (pass == 0) ? 1u : 0u;
-        for (uint32_t i = im->prev_hit_count; i > 0u; i--) {
-            const imm_hit_entry *e = &im->prev_hits[i - 1u];
-            if (e->is_overlay != want_overlay) {
-                continue;
-            }
-            wui_tk_rect2f clip = wui_tk_clip_rect_to_rect2f(e->clip);
-            if (!wui_tk_rect2f_contains(clip, im->input.mouse_pos)) {
-                continue;
-            }
-            wui_tk_vec2f local_pt = wui_tk_xform_inverse_apply(e->xform, im->input.mouse_pos);
-            if (wui_tk_rect2f_contains(e->rect, local_pt)) {
-                next_hover = e->id;
-                if (!e->disabled) {
-                    next_cursor = e->cursor;
+    if (!hold_suppresses_hover) {
+        for (int pass = 0; pass < 2 && next_hover == 0u; pass++) {
+            uint8_t want_overlay = (pass == 0) ? 1u : 0u;
+            for (uint32_t i = im->prev_hit_count; i > 0u; i--) {
+                const imm_hit_entry *e = &im->prev_hits[i - 1u];
+                if (e->is_overlay != want_overlay) {
+                    continue;
                 }
-                break;
+                wui_tk_rect2f clip = wui_tk_clip_rect_to_rect2f(e->clip);
+                if (!wui_tk_rect2f_contains(clip, im->input.mouse_pos)) {
+                    continue;
+                }
+                wui_tk_vec2f local_pt = wui_tk_xform_inverse_apply(e->xform, im->input.mouse_pos);
+                if (wui_tk_rect2f_contains(e->rect, local_pt)) {
+                    next_hover = e->id;
+                    if (!e->disabled) {
+                        next_cursor = e->cursor;
+                    }
+                    break;
+                }
             }
         }
     }
@@ -269,6 +335,9 @@ static void imm_ctx_init_builder_frame(
     bf->unscaled_font_size = im->metrics.body_size > 0.0f ? im->metrics.body_size : 13.0f;
     bf->owns_slice = owns_slice ? 1u : 0u;
     bf->is_overlay = is_overlay ? 1u : 0u;
+    bf->overlay_depth = is_overlay && im->popup_build_depth > 0u
+        ? (uint8_t)(im->popup_build_depth - 1u)
+        : 0u;
 }
 
 wui_tk_status wui_tk_imm_init(
@@ -326,6 +395,7 @@ void wui_tk_imm_destroy(wui_tk_imm_ctx *ctx) {
     free(im->ordered_meta);
     free(im->prev_hits);
     free(im->deferred);
+    free(im->deferred_overlays);
     free(im->waveform_peaks);
     free(im->waveform_cache);
     for (uint32_t i = 0u; i < im->text_field_count; i++) {
@@ -527,6 +597,7 @@ wui_tk_status wui_tk_imm_begin_frame(
     im->combo_opened_this_frame = 0u;
     im->wheel_consumed_this_frame = 0u;
     im->popup_build_depth = 0u;
+    im->deferred_overlay_count = 0u;
     im->had_popup_at_frame_start = im->popup_count > 0u ? 1u : 0u;
     for (uint32_t p = 0u; p < im->popup_count; p++) {
         im->popups[p].drawn_this_frame = false;
@@ -689,6 +760,11 @@ wui_tk_status wui_tk_imm_end_slice(wui_tk_imm_ctx *ctx) {
             wui_tk_str_from(bf.cache_entry->name, bf.cache_entry->name_len),
             clip_base, xform_base);
         if (im->scene) {
+            /* Overlay slices defer to EndFrame, so every base slice paints
+             * first and popups stack above them by nesting depth. */
+            if (bf.is_overlay && imm_ctx_defer_overlay(im, bf.cache_entry, bf.overlay_depth)) {
+                return WUI_TK_OK;
+            }
             return wui_tk_slice_commit(im->scene, sl);
         }
         return WUI_TK_OK;
@@ -800,6 +876,8 @@ wui_tk_status wui_tk_imm_end_frame(wui_tk_imm_ctx *ctx) {
             (void)wui_tk_imm_end_slice(ctx);
         }
     }
+
+    imm_ctx_commit_deferred_overlays(im);
 
     if (im->open_combo_id != 0u && im->scene && im->combo_slice.op_count > 0u) {
         (void)wui_tk_slice_commit(im->scene, &im->combo_slice);
