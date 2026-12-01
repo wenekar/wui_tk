@@ -612,13 +612,6 @@ wui_tk_status wui_tk_gpu_update_image(
     return WUI_TK_OK;
 }
 
-wui_tk_image_handle wui_tk_gpu_register_external_vk(
-    wui_tk_gpu_context *ctx, const wui_tk_external_vk_image_desc *desc) {
-    (void)ctx;
-    (void)desc;
-    return wui_tk_image_handle_nil();
-}
-
 /* Returns true when a texture of fmt samples as texture2d<float>, which the scene shader needs;
  * depth, stencil, and integer formats do not. The switch only compares values, so enumerators
  * that are newer than the deployment target or deprecated are listed without availability
@@ -671,14 +664,16 @@ static bool mtl_format_samples_as_float(MTLPixelFormat fmt) {
 #pragma clang diagnostic pop
 }
 
-wui_tk_image_handle wui_tk_gpu_register_external_metal(
-    wui_tk_gpu_context *ctx, const wui_tk_external_metal_image_desc *desc) {
-    if (!ctx || !desc || !desc->metal_texture || desc->width == 0u || desc->height == 0u ||
-        desc->flags != 0u || desc->reserved != 0u) {
+/* The texture comes in image; view, layout, and format belong to Vulkan and must be empty, so a
+ * Vulkan descriptor is refused before its VkImage is messaged as an object. */
+wui_tk_image_handle wui_tk_gpu_register_external(
+    wui_tk_gpu_context *ctx, const wui_tk_external_image_desc *desc) {
+    if (!ctx || !desc || !desc->image || desc->view || desc->layout != 0u || desc->format != 0u ||
+        desc->width == 0u || desc->height == 0u || desc->flags != 0u || desc->reserved != 0u) {
         return wui_tk_image_handle_nil();
     }
-    id<MTLTexture> tex = (id<MTLTexture>)desc->metal_texture;
-    id<MTLEvent> event = (id<MTLEvent>)desc->wait_event;
+    id<MTLTexture> tex = (id<MTLTexture>)desc->image;
+    id<MTLEvent> event = (id<MTLEvent>)desc->wait;
     @autoreleasepool {
         /* MTLSharedEvent reports no device, so only an event naming another device is refused. */
         id<MTLDevice> event_device = event ? event.device : nil;
@@ -698,7 +693,7 @@ wui_tk_image_handle wui_tk_gpu_register_external_metal(
     ctx->image_slots[sh.index] = (wui_tk_mtl_image_slot){
         .texture = [tex retain],
         .wait_event = [event retain],
-        .wait_event_value = desc->wait_event_value,
+        .wait_event_value = desc->wait_value,
         .width = desc->width,
         .height = desc->height,
         .live = true,

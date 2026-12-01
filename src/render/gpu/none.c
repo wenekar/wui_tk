@@ -74,15 +74,8 @@ wui_tk_status wui_tk_gpu_update_image(
     return WUI_TK_ERR_UNSUPPORTED;
 }
 
-wui_tk_image_handle wui_tk_gpu_register_external_vk(
-    wui_tk_gpu_context *ctx, const wui_tk_external_vk_image_desc *desc) {
-    (void)ctx;
-    (void)desc;
-    return wui_tk_image_handle_nil();
-}
-
-wui_tk_image_handle wui_tk_gpu_register_external_metal(
-    wui_tk_gpu_context *ctx, const wui_tk_external_metal_image_desc *desc) {
+wui_tk_image_handle wui_tk_gpu_register_external(
+    wui_tk_gpu_context *ctx, const wui_tk_external_image_desc *desc) {
     (void)ctx;
     (void)desc;
     return wui_tk_image_handle_nil();

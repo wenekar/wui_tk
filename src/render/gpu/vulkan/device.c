@@ -1572,9 +1572,9 @@ wui_tk_status wui_tk_gpu_update_image(
     return WUI_TK_OK;
 }
 
-wui_tk_image_handle wui_tk_gpu_register_external_vk(
-    wui_tk_gpu_context *ctx, const wui_tk_external_vk_image_desc *desc) {
-    if (!ctx || !desc || !desc->vk_image_view) {
+wui_tk_image_handle wui_tk_gpu_register_external(
+    wui_tk_gpu_context *ctx, const wui_tk_external_image_desc *desc) {
+    if (!ctx || !desc || !desc->view || desc->flags != 0u || desc->reserved != 0u) {
         return wui_tk_image_handle_nil();
     }
     wui_tk_slot_handle sh = wui_tk_slot_pool_alloc(&ctx->image_pool);
@@ -1593,25 +1593,18 @@ wui_tk_image_handle wui_tk_gpu_register_external_vk(
 
     wui_tk_vk_image_slot *slot = &ctx->image_slots[sh.index];
     memset(slot, 0, sizeof(*slot));
-    slot->image = (VkImage)desc->vk_image;
-    slot->view = (VkImageView)desc->vk_image_view;
-    slot->format = (VkFormat)desc->vk_format;
-    slot->layout = (VkImageLayout)desc->vk_image_layout;
+    slot->image = (VkImage)desc->image;
+    slot->view = (VkImageView)desc->view;
+    slot->format = (VkFormat)desc->format;
+    slot->layout = (VkImageLayout)desc->layout;
     slot->width = desc->width;
     slot->height = desc->height;
     slot->external = true;
     slot->live = true;
-    slot->wait_semaphore = (VkSemaphore)desc->wait_semaphore;
-    slot->wait_semaphore_value = desc->wait_semaphore_value;
-    slot->wait_pending = desc->wait_semaphore != NULL;
+    slot->wait_semaphore = (VkSemaphore)desc->wait;
+    slot->wait_semaphore_value = desc->wait_value;
+    slot->wait_pending = desc->wait != NULL;
     return wui_tk_image_handle_from_slot(sh);
-}
-
-wui_tk_image_handle wui_tk_gpu_register_external_metal(
-    wui_tk_gpu_context *ctx, const wui_tk_external_metal_image_desc *desc) {
-    (void)ctx;
-    (void)desc;
-    return wui_tk_image_handle_nil();
 }
 
 wui_tk_status wui_tk_gpu_bind_external_vk_slot(

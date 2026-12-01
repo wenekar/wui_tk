@@ -140,6 +140,26 @@ static wui_tk_glyph_atlas_view glyph_atlas_view_from_font(const wui_tk_glyph_atl
     return view;
 }
 
+wui_tk_image_handle wui_tk_gpu_register_external_vk(
+    wui_tk_gpu_context *ctx, const wui_tk_external_vk_image_desc *desc) {
+    /* Without a view no backend accepts the descriptor, and the check keeps a Metal context from
+     * reading vk_image as a texture. */
+    if (!desc || !desc->vk_image_view) {
+        return wui_tk_image_handle_nil();
+    }
+    wui_tk_external_image_desc ext = {
+        .image = desc->vk_image,
+        .view = desc->vk_image_view,
+        .layout = desc->vk_image_layout,
+        .format = desc->vk_format,
+        .width = desc->width,
+        .height = desc->height,
+        .wait = desc->wait_semaphore,
+        .wait_value = desc->wait_semaphore_value,
+    };
+    return wui_tk_gpu_register_external(ctx, &ext);
+}
+
 wui_tk_status wui_tk_gpu_sync_font_atlas(wui_tk_gpu_context *ctx) {
     if (!ctx) {
         return WUI_TK_ERR_INVALID_ARG;

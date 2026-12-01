@@ -1,4 +1,4 @@
-/* Offscreen tests for external Metal textures registered with wui_tk_gpu_register_external_metal().
+/* Offscreen tests for external Metal textures registered with wui_tk_gpu_register_external().
  * Built without ARC: every +1 object created here is released explicitly. */
 
 /* The checks are asserts, so keep them in release builds. */
@@ -177,14 +177,14 @@ static id<MTLTexture> new_solid_texture(id<MTLDevice> dev, uint8_t r, uint8_t g,
 
 static wui_tk_image_handle register_texture(
     wui_tk_gpu_context *ctx, id<MTLTexture> tex, id<MTLEvent> event, uint64_t value) {
-    wui_tk_external_metal_image_desc desc = {
-        .metal_texture = (void *)tex,
+    wui_tk_external_image_desc desc = {
+        .image = (void *)tex,
         .width = (uint32_t)tex.width,
         .height = (uint32_t)tex.height,
-        .wait_event = (void *)event,
-        .wait_event_value = value,
+        .wait = (void *)event,
+        .wait_value = value,
     };
-    return wui_tk_gpu_register_external_metal(ctx, &desc);
+    return wui_tk_gpu_register_external(ctx, &desc);
 }
 
 /* Adds handle as a textured quad covering 32 px column `column` of the view. */
@@ -616,27 +616,57 @@ static void test_explicit_slot_draws_white(wui_tk_gpu_context *ctx) {
     drain_retirements(ctx);
 }
 
-static void expect_rejected(wui_tk_gpu_context *ctx, const wui_tk_external_metal_image_desc *desc) {
+static void expect_rejected(wui_tk_gpu_context *ctx, const wui_tk_external_image_desc *desc) {
     @autoreleasepool {
-        assert(wui_tk_image_handle_is_nil(wui_tk_gpu_register_external_metal(ctx, desc)));
+        assert(wui_tk_image_handle_is_nil(wui_tk_gpu_register_external(ctx, desc)));
     }
 }
 
 static void test_external_rejects_invalid(wui_tk_gpu_context *ctx, id<MTLDevice> dev) {
     @autoreleasepool {
         id<MTLTexture> tex = new_solid_texture(dev, 1u, 2u, 3u);
-        wui_tk_external_metal_image_desc good = {
-            .metal_texture = (void *)tex,
+        wui_tk_external_image_desc good = {
+            .image = (void *)tex,
             .width = TEX_SIZE,
             .height = TEX_SIZE,
         };
-        wui_tk_external_metal_image_desc d;
+        wui_tk_external_image_desc d;
 
-        assert(wui_tk_image_handle_is_nil(wui_tk_gpu_register_external_metal(NULL, &good)));
+        assert(wui_tk_image_handle_is_nil(wui_tk_gpu_register_external(NULL, &good)));
         expect_rejected(ctx, NULL);
         d = good;
-        d.metal_texture = NULL;
+        d.image = NULL;
         expect_rejected(ctx, &d);
+
+        /* A Vulkan-shaped descriptor: Metal takes the texture in image and nothing else. */
+        static char fake_vk_view;
+        d = good;
+        d.view = (void *)&fake_vk_view;
+        expect_rejected(ctx, &d);
+        d = (wui_tk_external_image_desc){
+            .view = (void *)&fake_vk_view,
+            .layout = 5u,
+            .format = 37u,
+            .width = TEX_SIZE,
+            .height = TEX_SIZE,
+        };
+        expect_rejected(ctx, &d);
+        d = good;
+        d.layout = 5u;
+        expect_rejected(ctx, &d);
+        d = good;
+        d.format = 37u;
+        expect_rejected(ctx, &d);
+        wui_tk_external_vk_image_desc vk = {
+            .vk_image_view = (void *)&fake_vk_view,
+            .vk_image = (void *)tex,
+            .width = TEX_SIZE,
+            .height = TEX_SIZE,
+        };
+        assert(wui_tk_image_handle_is_nil(wui_tk_gpu_register_external_vk(ctx, &vk)));
+        vk.vk_image_view = NULL;
+        assert(wui_tk_image_handle_is_nil(wui_tk_gpu_register_external_vk(ctx, &vk)));
+        assert(wui_tk_image_handle_is_nil(wui_tk_gpu_register_external_vk(ctx, NULL)));
         d = good;
         d.width = 0u;
         expect_rejected(ctx, &d);
@@ -653,11 +683,11 @@ static void test_external_rejects_invalid(wui_tk_gpu_context *ctx, id<MTLDevice>
         /* A texture or event whose device is not the context's device. */
         WuiTkForeignResource *foreign = [[WuiTkForeignResource alloc] init];
         d = good;
-        d.metal_texture = (void *)foreign;
+        d.image = (void *)foreign;
         expect_rejected(ctx, &d);
         d = good;
-        d.wait_event = (void *)foreign;
-        d.wait_event_value = 1u;
+        d.wait = (void *)foreign;
+        d.wait_value = 1u;
         expect_rejected(ctx, &d);
         [foreign release];
 
@@ -668,12 +698,12 @@ static void test_external_rejects_invalid(wui_tk_gpu_context *ctx, id<MTLDevice>
             }
             id<MTLTexture> other_tex = new_solid_texture(other, 1u, 2u, 3u);
             d = good;
-            d.metal_texture = (void *)other_tex;
+            d.image = (void *)other_tex;
             expect_rejected(ctx, &d);
             [other_tex release];
             id<MTLEvent> other_event = [other newEvent];
             d = good;
-            d.wait_event = (void *)other_event;
+            d.wait = (void *)other_event;
             expect_rejected(ctx, &d);
             [other_event release];
             printf("test_metal_external: checked foreign device %s\n", other.name.UTF8String);
@@ -691,7 +721,7 @@ static void test_external_rejects_invalid(wui_tk_gpu_context *ctx, id<MTLDevice>
         id<MTLTexture> rt_only = [dev newTextureWithDescriptor:td];
         assert(rt_only != nil);
         d = good;
-        d.metal_texture = (void *)rt_only;
+        d.image = (void *)rt_only;
         expect_rejected(ctx, &d);
         [rt_only release];
 
@@ -703,7 +733,7 @@ static void test_external_rejects_invalid(wui_tk_gpu_context *ctx, id<MTLDevice>
             id<MTLTexture> bad_format = [dev newTextureWithDescriptor:td];
             assert(bad_format != nil);
             d = good;
-            d.metal_texture = (void *)bad_format;
+            d.image = (void *)bad_format;
             expect_rejected(ctx, &d);
             [bad_format release];
         }
@@ -714,19 +744,19 @@ static void test_external_rejects_invalid(wui_tk_gpu_context *ctx, id<MTLDevice>
         id<MTLTexture> array_tex = [dev newTextureWithDescriptor:td];
         assert(array_tex != nil);
         d = good;
-        d.metal_texture = (void *)array_tex;
+        d.image = (void *)array_tex;
         expect_rejected(ctx, &d);
         [array_tex release];
 
         /* The valid descriptor registers, also with a plain MTLEvent of the context's device
          * that no frame ever waits on, and no rejected attempt leaked a retirement. */
-        wui_tk_image_handle h = wui_tk_gpu_register_external_metal(ctx, &good);
+        wui_tk_image_handle h = wui_tk_gpu_register_external(ctx, &good);
         assert(!wui_tk_image_handle_is_nil(h));
         id<MTLEvent> event = [dev newEvent];
         d = good;
-        d.wait_event = (void *)event;
-        d.wait_event_value = 1u;
-        wui_tk_image_handle with_event = wui_tk_gpu_register_external_metal(ctx, &d);
+        d.wait = (void *)event;
+        d.wait_value = 1u;
+        wui_tk_image_handle with_event = wui_tk_gpu_register_external(ctx, &d);
         assert(!wui_tk_image_handle_is_nil(with_event));
         [event release];
         wui_tk_gpu_retire_image(ctx, h);
