@@ -439,7 +439,7 @@ struct phase {
 };
 
 static void phase_run(void *ctx, int worker, int begin, int end) {
-    const struct phase *p = (const struct phase *)ctx;
+    struct phase *p = (struct phase *)ctx;
     struct wui_tk_raster_worker *w = &p->gr->workers[worker];
     for (int i = begin; i < end; i++) {
         int reach = p->gr->row(p->rf, w, &p->jobs[i]);

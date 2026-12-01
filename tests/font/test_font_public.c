@@ -177,6 +177,7 @@ static void test_settings_round_trip(void) {
     assert(got.hinting == WUI_TK_FONT_HINT_AUTO);
 }
 
+#ifndef WUI_TK_USE_CORETEXT
 /* Asserts that canonical appears in the table and that alias appears later with the
  * same enum value, so one-choice-per-value iteration reports the canonical name. */
 static void expect_alias_after(const wui_tk_enum_name *table, const char *canonical,
@@ -195,6 +196,7 @@ static void expect_alias_after(const wui_tk_enum_name *table, const char *canoni
     assert(alias_at > canonical_at);
     assert(table[canonical_at].value == table[alias_at].value);
 }
+#endif
 
 static void test_raster_modes(void) {
     assert(wui_tk_font_get_raster_modes(NULL) == WUI_TK_ERR_INVALID_ARG);
