@@ -130,8 +130,6 @@ struct cocoa_surface {
     unsigned popup_order;
     struct yasl_private_vector2i content_offset;
 
-    const struct yasl_private_window_cbs *cbs;
-    void *ud;
     uint64_t frames_skipped;
     uint64_t move_trace_ns, place_trace_ns;
 
@@ -1916,11 +1914,11 @@ static bool text_utf8_to_utf16(const char *text, size_t byte_offset, NSUInteger 
     return true;
 }
 
-static bool text_edit_range(struct cocoa_surface *w, NSRange range, bool use_marked,
+static bool text_edit_range(struct cocoa_surface *w, NSRange range,
                             size_t *begin, size_t *end)
 {
     if (range.location == NSNotFound) {
-        if (use_marked && w->preedit) {
+        if (w->preedit) {
             if (w->preedit_revision != w->base.text_revision ||
                 w->preedit_generation != w->base.text_generation)
                 return false;
@@ -1975,6 +1973,17 @@ static void push_composition(struct cocoa_surface *w, const char *text, int begi
     input_queue_push(w->interpreting_key ? &w->text_events : &w->input, &event);
 }
 
+static void end_preedit(struct cocoa_surface *w)
+{
+    bool was_active = w->preedit != NULL;
+    free(w->preedit);
+    w->preedit = NULL;
+    w->preedit_begin = w->preedit_end = 0;
+    w->preedit_cursor_begin = w->preedit_cursor_end = -1;
+    if (was_active)
+        push_composition(w, NULL, -1, -1);
+}
+
 - (void)insertText:(id)string replacementRange:(NSRange)replacementRange
 {
     struct cocoa_surface *w = self.surface;
@@ -1987,7 +1996,6 @@ static void push_composition(struct cocoa_surface *w, const char *text, int begi
                 w->key_composing = true;
             return;
         }
-        bool had_preedit = w->preedit != NULL;
         if (w->interpreting_key)
             w->key_insertions++;
         struct yasl_private_event text_ev = {
@@ -2000,31 +2008,21 @@ static void push_composition(struct cocoa_surface *w, const char *text, int begi
         darwin_ctx.depth++;
         input_queue_push(w->interpreting_key ? &w->text_events : &w->input, &text_ev);
         /* The commit ends the preedit of a dead key. */
-        free(w->preedit);
-        w->preedit = NULL;
-        w->preedit_cursor_begin = w->preedit_cursor_end = -1;
-        if (had_preedit)
-            push_composition(w, NULL, -1, -1);
+        end_preedit(w);
         if (!w->interpreting_key && !w->destroyed && !w->closed)
             cocoa_surface_schedule_redraw(w);
         darwin_ctx.depth--;
         return;
     }
     size_t begin, end;
-    if (!text_edit_range(w, replacementRange, true, &begin, &end)) return;
-    bool had_preedit = w->preedit != NULL;
+    if (!text_edit_range(w, replacementRange, &begin, &end)) return;
     if (w->interpreting_key) {
         if (len) w->key_insertions++;
         else w->key_composing = true;
     }
     darwin_ctx.depth++;
     push_text_edit(w, utf8, len, begin, end, true);
-    free(w->preedit);
-    w->preedit = NULL;
-    w->preedit_begin = w->preedit_end = 0;
-    w->preedit_cursor_begin = w->preedit_cursor_end = -1;
-    if (had_preedit)
-        push_composition(w, NULL, -1, -1);
+    end_preedit(w);
     if (!w->destroyed && !w->closed)
         cocoa_surface_schedule_redraw(w);
     darwin_ctx.depth--;
@@ -2074,7 +2072,7 @@ static void push_composition(struct cocoa_surface *w, const char *text, int begi
      * the only part that needs the text field. */
     if (w->base.text_input_active) {
         size_t range_begin, range_end;
-        if (!text_edit_range(w, replacementRange, true, &range_begin, &range_end)) return;
+        if (!text_edit_range(w, replacementRange, &range_begin, &range_end)) return;
         w->preedit_begin = range_begin;
         w->preedit_end = range_end;
         w->preedit_revision = w->base.text_revision;
@@ -2111,11 +2109,8 @@ static void push_composition(struct cocoa_surface *w, const char *text, int begi
 {
     struct cocoa_surface *w = self.surface;
     if (!w || w->destroyed || w->closed || !w->preedit) return;
-    free(w->preedit);
-    w->preedit = NULL;
-    w->preedit_cursor_begin = w->preedit_cursor_end = -1;
     darwin_ctx.depth++;
-    push_composition(w, NULL, -1, -1);
+    end_preedit(w);
     if (!w->destroyed && !w->closed)
         cocoa_surface_schedule_redraw(w);
     darwin_ctx.depth--;
@@ -2458,7 +2453,7 @@ bool cocoa_surface_present(struct cocoa_surface *w, const struct yasl_private_fr
 static bool draw_possible(const struct cocoa_surface *w)
 {
     return w->base.presenter == YASL_PRIVATE_PRESENTER_CPU && !w->destroyed && !w->closed &&
-           w->cbs->draw && !w->rendering && w->size.x > 0 && w->size.y > 0 &&
+           w->base.callbacks.draw && !w->rendering && w->size.x > 0 && w->size.y > 0 &&
            !(w->base.state & YASL_PRIVATE_STATE_SUSPENDED);
 }
 
@@ -2548,7 +2543,7 @@ static void render_and_commit(struct cocoa_surface *w)
 
 static void pump_window(struct cocoa_surface *w)
 {
-    if (!w || w->destroyed || w->closed || !w->want_draw || !w->cbs->draw)
+    if (!w || w->destroyed || w->closed || !w->want_draw || !w->base.callbacks.draw)
         return;
     if (w->link && !w->frame_due && !w->unpaced)
         return;
@@ -3083,6 +3078,52 @@ uint32_t cocoa_display_caps(const struct cocoa_display *d)
     return caps;
 }
 
+static struct cocoa_surface *alloc_surface(void)
+{
+    if (darwin_ctx.count >= darwin_ctx.capacity) {
+        if (darwin_ctx.capacity > INT_MAX / 2) {
+            errno = ENOMEM;
+            return NULL;
+        }
+        int cap = darwin_ctx.capacity ? darwin_ctx.capacity * 2 : 16;
+        struct cocoa_surface **wins = realloc(darwin_ctx.windows, (size_t)cap * sizeof(*wins));
+        if (!wins) return NULL;
+        darwin_ctx.windows = wins;
+        darwin_ctx.capacity = cap;
+    }
+
+    return calloc(1, sizeof(struct cocoa_surface));
+}
+
+static void create_native_window(struct cocoa_surface *w, NSRect frame, NSWindowStyleMask style)
+{
+    w->window = [[YaslWindow alloc] initWithContentRect:frame
+                                              styleMask:style
+                                                backing:NSBackingStoreBuffered
+                                                  defer:NO];
+    w->window.releasedWhenClosed = NO;
+    w->base.native_handle = (__bridge void *)w->window;
+    w->base.size = w->size;
+    w->base.scale_120 = w->scale_120;
+    w->delegate = [[YaslWindowDelegate alloc] init];
+    w->delegate.window = w->window;
+    w->delegate.surface = w;
+    w->window.delegate = w->delegate;
+    w->window.acceptsMouseMovedEvents = YES;
+    w->window.colorSpace = [NSColorSpace sRGBColorSpace];
+}
+
+static void register_surface(struct cocoa_surface *w)
+{
+    w->link = [[w->view displayLinkWithTarget:w->view
+                                     selector:@selector(displayLinkFired:)] retain];
+    [w->link addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+
+    w->window.surface = w;
+    w->view.surface = w;
+    darwin_ctx.windows[darwin_ctx.count++] = w;
+}
+
 struct cocoa_surface *cocoa_surface_create_toplevel(struct cocoa_display *d,
                                                   const struct yasl_private_window_spec *spec, void *graphics_device)
 {
@@ -3095,15 +3136,7 @@ struct cocoa_surface *cocoa_surface_create_toplevel(struct cocoa_display *d,
     @autoreleasepool {
         if (darwin_ctx.count == 0)
             trace_move_screens();
-        if (darwin_ctx.count >= darwin_ctx.capacity) {
-            int cap = darwin_ctx.capacity ? darwin_ctx.capacity * 2 : 16;
-            struct cocoa_surface **wins = realloc(darwin_ctx.windows, (size_t)cap * sizeof(*wins));
-            if (!wins) return NULL;
-            darwin_ctx.windows = wins;
-            darwin_ctx.capacity = cap;
-        }
-
-        struct cocoa_surface *w = calloc(1, sizeof(*w));
+        struct cocoa_surface *w = alloc_surface();
         if (!w) return NULL;
         w->base.display = &d->base;
         w->base.creation_flags = spec->flags;
@@ -3113,7 +3146,6 @@ struct cocoa_surface *cocoa_surface_create_toplevel(struct cocoa_display *d,
          * presenter is still NONE. */
         w->base.presenter = external_gpu ? YASL_PRIVATE_PRESENTER_NONE : YASL_PRIVATE_PRESENTER_CPU;
         w->use_iosurface = (spec->flags & YASL_PRIVATE_SURFACE_CPU) && !external_gpu;
-        cocoa_surface_set_callbacks(w, NULL, NULL);
         w->clock.refresh_ns = YASL_PRIVATE_REFRESH_DEFAULT_NS;
         const char *t = spec->title ? spec->title : "YASL";
 
@@ -3133,23 +3165,10 @@ struct cocoa_surface *cocoa_surface_create_toplevel(struct cocoa_display *d,
          * requested size includes it. */
         if (overlay)
             style |= NSWindowStyleMaskFullSizeContentView;
-        w->window = [[YaslWindow alloc] initWithContentRect:NSMakeRect(0, 0, win_w, win_h)
-                                                  styleMask:style
-                                                    backing:NSBackingStoreBuffered
-                                                      defer:NO];
-        w->window.releasedWhenClosed = NO;
-        w->base.native_handle = (__bridge void *)w->window;
-        w->base.size = w->size;
-        w->base.scale_120 = w->scale_120;
-        w->delegate = [[YaslWindowDelegate alloc] init];
-        w->delegate.window = w->window;
-        w->delegate.surface = w;
-        w->window.delegate = w->delegate;
-        w->window.acceptsMouseMovedEvents = YES;
+        create_native_window(w, NSMakeRect(0, 0, win_w, win_h), style);
         w->window.collectionBehavior = NSWindowCollectionBehaviorFullScreenPrimary;
         /* The full title: a byte-limited copy could split a UTF-8 sequence. */
         w->window.title = [NSString stringWithUTF8String:t] ?: @"YASL";
-        w->window.colorSpace = [NSColorSpace sRGBColorSpace];
         /* The title bar of an overlay window stays opaque until the
          * application makes it transparent. */
         w->titlebar_overlay = overlay;
@@ -3181,14 +3200,8 @@ struct cocoa_surface *cocoa_surface_create_toplevel(struct cocoa_display *d,
             }
         }
 
-        w->link = [[w->view displayLinkWithTarget:w->view
-                                         selector:@selector(displayLinkFired:)] retain];
-        [w->link addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
-
         place_window(w->window);
-        w->window.surface = w;
-        w->view.surface = w;
-        darwin_ctx.windows[darwin_ctx.count++] = w;
+        register_surface(w);
 
         if (!(spec->flags & YASL_PRIVATE_SURFACE_HIDDEN)) {
             [w->window makeKeyAndOrderFront:nil];
@@ -3267,11 +3280,10 @@ void cocoa_surface_destroy(struct cocoa_surface *w)
     }
     darwin_ctx.depth++;
     bool native_closed = w->closed;
-    static const struct yasl_private_window_cbs no_callbacks = {0};
     w->destroyed = true;
     w->closed = true;
-    w->cbs = &no_callbacks;
-    w->ud = NULL;
+    w->base.callbacks = (struct yasl_private_window_cbs){0};
+    w->base.ud = NULL;
     [w->link invalidate];
     /* The delegate is removed before the window can end its live resize, so the
      * modal flag would never be cleared there. */
@@ -3679,22 +3691,13 @@ struct cocoa_surface *cocoa_surface_create_popup(struct cocoa_surface *parent,
         return NULL;
 
     @autoreleasepool {
-        if (darwin_ctx.count >= darwin_ctx.capacity) {
-            int cap = darwin_ctx.capacity ? darwin_ctx.capacity * 2 : 16;
-            struct cocoa_surface **wins = realloc(darwin_ctx.windows, (size_t)cap * sizeof(*wins));
-            if (!wins) return NULL;
-            darwin_ctx.windows = wins;
-            darwin_ctx.capacity = cap;
-        }
-
-        struct cocoa_surface *w = calloc(1, sizeof(*w));
+        struct cocoa_surface *w = alloc_surface();
         if (!w) return NULL;
         /* Popups are always CPU surfaces, whatever the parent draws with. */
         w->base.display = parent->base.display;
         w->base.presenter = YASL_PRIVATE_PRESENTER_CPU;
         w->base.creation_flags = parent->base.creation_flags | YASL_PRIVATE_SURFACE_CPU;
         w->use_iosurface = true;
-        cocoa_surface_set_callbacks(w, NULL, NULL);
         w->clock.refresh_ns = parent->clock.refresh_ns ? parent->clock.refresh_ns : YASL_PRIVATE_REFRESH_DEFAULT_NS;
         w->parent = parent;
         w->is_popup = true;
@@ -3705,36 +3708,17 @@ struct cocoa_surface *cocoa_surface_create_popup(struct cocoa_surface *parent,
 
         NSRect frame = popup_calc_frame(parent, spec);
         NSWindowStyleMask style = NSWindowStyleMaskBorderless;
-        w->window = [[YaslWindow alloc] initWithContentRect:frame
-                                                  styleMask:style
-                                                    backing:NSBackingStoreBuffered
-                                                      defer:NO];
-        w->window.releasedWhenClosed = NO;
-        w->base.native_handle = (__bridge void *)w->window;
-        w->base.size = w->size;
-        w->base.scale_120 = w->scale_120;
+        create_native_window(w, frame, style);
         w->window.opaque = NO;
         w->window.backgroundColor = [NSColor clearColor];
         w->window.hasShadow = NO;
-        w->delegate = [[YaslWindowDelegate alloc] init];
-        w->delegate.window = w->window;
-        w->delegate.surface = w;
-        w->window.delegate = w->delegate;
-        w->window.acceptsMouseMovedEvents = YES;
-        w->window.colorSpace = [NSColorSpace sRGBColorSpace];
 
         w->view = [[YaslView alloc] initWithFrame:w->window.contentView.bounds cpuLayer:YES];
         w->window.contentView = w->view;
         w->layer = w->view.layer;
         w->layer.opaque = NO;
 
-        w->link = [[w->view displayLinkWithTarget:w->view
-                                         selector:@selector(displayLinkFired:)] retain];
-        [w->link addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
-
-        w->window.surface = w;
-        w->view.surface = w;
-        darwin_ctx.windows[darwin_ctx.count++] = w;
+        register_surface(w);
 
         [parent->window addChildWindow:w->window ordered:NSWindowAbove];
         [w->window orderFront:nil];
@@ -3902,16 +3886,6 @@ bool cocoa_surface_show_window_menu(struct cocoa_surface *s, struct yasl_private
     return false;
 }
 
-void cocoa_surface_set_callbacks(struct cocoa_surface *w,
-        const struct yasl_private_window_cbs *cbs, void *ud)
-{
-    if (!w || w->closed) return;
-    w->base.callbacks = cbs ? *cbs : (struct yasl_private_window_cbs){0};
-    w->base.ud = ud;
-    w->cbs = &w->base.callbacks;
-    w->ud = ud;
-}
-
 struct yasl_private_timing cocoa_surface_timing(const struct cocoa_surface *w)
 {
     struct yasl_private_timing timing = {0};
@@ -4027,11 +4001,6 @@ static struct input_queue *impl_surface_input_queue(struct yasl_surface *s)
 static struct yasl_private_display *impl_surface_display(const struct yasl_surface *s)
 {
     return s ? &darwin_ctx.base : NULL;
-}
-
-static void impl_surface_set_callbacks(struct yasl_surface *s, const struct yasl_private_window_cbs *cbs, void *ud)
-{
-    cocoa_surface_set_callbacks((struct cocoa_surface *)s, cbs, ud);
 }
 
 static void impl_surface_set_title(struct yasl_surface *s, const char *title)
@@ -4373,7 +4342,6 @@ const struct yasl_private_backend_ops yasl_private_cocoa_backend = {
     .surface_set_maximized = impl_surface_set_maximized,
     .surface_minimize = impl_surface_minimize,
     .surface_display = impl_surface_display,
-    .surface_set_callbacks = impl_surface_set_callbacks,
     .surface_set_title = impl_surface_set_title,
     .surface_schedule_redraw = impl_surface_schedule_redraw,
     .surface_wake_frame_request = impl_surface_wake_frame_request,
