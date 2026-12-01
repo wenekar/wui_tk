@@ -749,6 +749,13 @@ install(FILES
 if(WUI_TK_BUILD_TESTS)
     enable_testing()
 
+    # Apple's libc does not ship <threads.h>; tests/compat provides a small
+    # pthreads-backed shim for the tests that include it, as in the meson build.
+    set(WUI_TK_TEST_THREADS_COMPAT_INC "")
+    if(APPLE)
+        set(WUI_TK_TEST_THREADS_COMPAT_INC ${CMAKE_CURRENT_SOURCE_DIR}/tests/compat)
+    endif()
+
     add_executable(wui_tk_test_core tests/core/test_core.c)
     target_include_directories(wui_tk_test_core PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(wui_tk_test_core PRIVATE wui_tk::base)
@@ -841,18 +848,16 @@ if(WUI_TK_BUILD_TESTS)
     add_test(NAME wui_tk_scene_px COMMAND wui_tk_test_scene_px)
 
     add_executable(wui_tk_test_font tests/font/test_font.c)
-    target_include_directories(wui_tk_test_font PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_include_directories(wui_tk_test_font PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src ${WUI_TK_TEST_THREADS_COMPAT_INC})
     target_compile_definitions(wui_tk_test_font PRIVATE ${WUI_TK_FONT_DEFINES})
     target_link_libraries(wui_tk_test_font PRIVATE wui_tk::font)
     wui_tk_apply_strict_flags(wui_tk_test_font)
     add_test(NAME wui_tk_font COMMAND wui_tk_test_font)
 
     add_executable(wui_tk_test_render tests/render/test_render.c)
-    target_include_directories(wui_tk_test_render PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-    if(APPLE)
-        target_include_directories(wui_tk_test_font PRIVATE tests/compat)
-        target_include_directories(wui_tk_test_render PRIVATE tests/compat)
-    endif()
+    target_include_directories(wui_tk_test_render PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src ${WUI_TK_TEST_THREADS_COMPAT_INC})
     target_link_libraries(wui_tk_test_render PRIVATE wui_tk::render)
     wui_tk_apply_strict_flags(wui_tk_test_render)
     add_test(NAME wui_tk_render COMMAND wui_tk_test_render)
@@ -880,7 +885,8 @@ if(WUI_TK_BUILD_TESTS)
         add_test(NAME wui_tk_render_gpu_build COMMAND wui_tk_test_render_gpu_build)
 
         add_executable(wui_tk_test_grid_api tests/render/grid_api_test.c)
-        target_include_directories(wui_tk_test_grid_api PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+        target_include_directories(wui_tk_test_grid_api PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/src ${WUI_TK_TEST_THREADS_COMPAT_INC})
         target_link_libraries(wui_tk_test_grid_api PRIVATE wui_tk::font Threads::Threads)
         wui_tk_apply_strict_flags(wui_tk_test_grid_api)
         add_test(NAME wui_tk_grid_api COMMAND wui_tk_test_grid_api)
@@ -906,7 +912,8 @@ if(WUI_TK_BUILD_TESTS)
     endif()
 
     add_executable(wui_tk_test_ui tests/ui/test_ui.c)
-    target_include_directories(wui_tk_test_ui PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_include_directories(wui_tk_test_ui PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src ${WUI_TK_TEST_THREADS_COMPAT_INC})
     target_link_libraries(wui_tk_test_ui PRIVATE wui_tk::wui_tk)
     wui_tk_apply_strict_flags(wui_tk_test_ui)
     add_test(NAME wui_tk_ui COMMAND wui_tk_test_ui)
