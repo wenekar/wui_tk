@@ -32,8 +32,8 @@ static uint32_t read_be32(const uint8_t *p) {
 static void test_version_and_status(void) {
     assert(WUI_TK_VERSION_MAJOR == 0);
     assert(WUI_TK_VERSION_MINOR == 1);
-    assert(WUI_TK_VERSION_PATCH == 0);
-    assert(strcmp(wui_tk_version_string(), "0.1.0") == 0);
+    assert(WUI_TK_VERSION_PATCH == 1);
+    assert(strcmp(wui_tk_version_string(), "0.1.1") == 0);
     assert(strcmp(wui_tk_status_string(WUI_TK_OK), "ok") == 0);
     assert(strcmp(wui_tk_status_string(WUI_TK_ERR_VALIDATION), "validation failed") == 0);
 }

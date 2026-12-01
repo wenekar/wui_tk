@@ -12,10 +12,10 @@
 #define WUI_TK_VERSION_MINOR 1
 
 /* Patch semantic version number. */
-#define WUI_TK_VERSION_PATCH 0
+#define WUI_TK_VERSION_PATCH 1
 
 /* Static semantic version string literal. */
-#define WUI_TK_VERSION_STRING "0.1.0"
+#define WUI_TK_VERSION_STRING "0.1.1"
 
 #ifdef __cplusplus
 extern "C" {
