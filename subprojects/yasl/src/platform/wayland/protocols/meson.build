@@ -18,6 +18,7 @@ wl_protocols = [
     ['primary-selection-unstable-v1', 'primary-selection-unstable-v1.xml'],
     ['relative-pointer-unstable-v1', 'relative-pointer-unstable-v1.xml'],
     ['pointer-constraints-unstable-v1', 'pointer-constraints-unstable-v1.xml'],
+    ['xdg-output-unstable-v1', 'xdg-output-unstable-v1.xml'],
 ]
 
 wl_protocol_src = []

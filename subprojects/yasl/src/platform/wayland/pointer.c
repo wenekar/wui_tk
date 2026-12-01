@@ -348,7 +348,8 @@ static const struct zwp_locked_pointer_v1_listener locked_pointer_listener = {
 static void surface_lock_pointer(struct wayland_surface *w, struct seat *s)
 {
     struct wayland_display *c = w->conn;
-    if (!w->relative || w->pointer_lock || w->destroyed || !w->surface || !s->pointer) return;
+    if (!w->relative || w->pointer_lock || w->destroyed || !w->surface ||
+        !s->pointer || !c->pointer_constraints) return;
     w->pointer_lock = zwp_pointer_constraints_v1_lock_pointer(
         c->pointer_constraints, w->surface, s->pointer, NULL,
         ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT);

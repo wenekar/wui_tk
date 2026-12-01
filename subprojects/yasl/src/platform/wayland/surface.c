@@ -66,8 +66,9 @@ static void xdg_surface_configure(void *data, struct xdg_surface *xdg_surface, u
 {
     struct wayland_surface *w = data;
     if (w->popup_repositioned) { w->popup_repositioned = false; w->popup_spec_ready = true; }
-    /* External presenters commit through EGL or Vulkan, so acknowledge before the
-     * renderer can submit its first native buffer. */
+    /* xdg-shell.xml (xdg_surface.ack_configure): CPU surfaces defer geometry and
+     * acknowledgement until buffer commit; GL surfaces defer acknowledgement until
+     * swap in surface_apply_configure; native Vulkan surfaces acknowledge immediately. */
     if (w->base.presenter != YASL_PRIVATE_PRESENTER_CPU) {
         if (surface_apply_configure(w, xdg_surface, serial) < 0) { surface_fail(w); return; }
     } else {
@@ -144,6 +145,23 @@ int surface_build_toplevel(struct wayland_surface *w, bool fullscreen)
     else xdg_toplevel_set_min_size(w->toplevel, YASL_PRIVATE_MIN_LOGICAL_PX, YASL_PRIVATE_MIN_LOGICAL_PX);
     if (fullscreen) xdg_toplevel_set_fullscreen(w->toplevel, NULL);
     else if (w->base.state & YASL_PRIVATE_STATE_MAXIMIZED) xdg_toplevel_set_maximized(w->toplevel);
+    /* tearing-control-v1.xml (set_presentation_hint): attach async tearing hint for
+     * every presenter (CPU, GL, and native/Vulkan) before the initial commit. */
+    if (w->tearing && c->tearing_mgr && !w->tearing_control) {
+        w->tearing_control = wp_tearing_control_manager_v1_get_tearing_control(c->tearing_mgr, w->surface);
+        if (w->tearing_control)
+            wp_tearing_control_v1_set_presentation_hint(w->tearing_control,
+                    WP_TEARING_CONTROL_V1_PRESENTATION_HINT_ASYNC);
+    }
+    /* fifo-v1.xml and commit-timing-v1.xml: attach per-surface pacing for yasl-driven
+     * CPU and GL commits; native Vulkan surfaces present outside yasl. */
+    if (!w->tearing && (w->base.presenter == YASL_PRIVATE_PRESENTER_CPU ||
+                        w->base.presenter == YASL_PRIVATE_PRESENTER_GL)) {
+        if (c->fifo_mgr && !w->fifo)
+            w->fifo = wp_fifo_manager_v1_get_fifo(c->fifo_mgr, w->surface);
+        if (c->commit_timing_mgr && !w->commit_timer)
+            w->commit_timer = wp_commit_timing_manager_v1_get_timer(c->commit_timing_mgr, w->surface);
+    }
     w->size_pending = true;
     wl_surface_commit(w->surface);
     bool was_reading = c->reading;
@@ -188,15 +206,13 @@ void surface_release_native(struct wayland_surface *w)
     if (gl) pthread_mutex_unlock(&w->conn->native_mutex);
 }
 
-struct yasl_surface *wayland_surface_create_toplevel(struct yasl_private_display *d,
-        const struct yasl_private_window_spec *spec, void *graphics_device)
+static struct yasl_surface *create_toplevel_for_presenter(struct wayland_display *c,
+        const struct yasl_private_window_spec *spec, enum yasl_private_presenter presenter)
 {
-    (void)graphics_device;
-    struct wayland_display *c = (struct wayland_display *)d;
     if (c && c->lost) { errno = ENOTCONN; return NULL; }
     size_t bytes;
     if (!c || !spec || spec->size.x <= 0 || spec->size.y <= 0 ||
-        ((spec->external_gpu && !(spec->flags & YASL_PRIVATE_SURFACE_CPU))
+        (presenter != YASL_PRIVATE_PRESENTER_CPU
             ? (spec->size.x > INT32_MAX || spec->size.y > INT32_MAX)
             : !buffer_size(spec->size.x, spec->size.y, &bytes)))
         return NULL;
@@ -211,8 +227,7 @@ struct yasl_surface *wayland_surface_create_toplevel(struct yasl_private_display
     w->conn = c; w->conn_next = c->surfaces; c->surfaces = w;
     w->base.state = YASL_PRIVATE_STATE_CSD;
     w->base.creation_flags = spec->flags;
-    w->base.presenter = (spec->external_gpu && !(spec->flags & YASL_PRIVATE_SURFACE_CPU))
-        ? YASL_PRIVATE_PRESENTER_NONE : YASL_PRIVATE_PRESENTER_CPU;
+    w->base.presenter = presenter;
     wayland_surface_set_title(&w->base, spec->title ? spec->title : "YASL");
     w->cursor = YASL_PRIVATE_CURSOR_ARROW;
     w->floating_width = w->logical_width = spec->size.x;
@@ -232,6 +247,16 @@ struct yasl_surface *wayland_surface_create_toplevel(struct yasl_private_display
     if (was_reading && !c->lost) display_arm(c);
     display_leave(c);
     return w ? &w->base : NULL;
+}
+
+struct yasl_surface *wayland_surface_create_toplevel(struct yasl_private_display *d,
+        const struct yasl_private_window_spec *spec, void *graphics_device)
+{
+    (void)graphics_device;
+    enum yasl_private_presenter presenter =
+        (spec && spec->external_gpu && !(spec->flags & YASL_PRIVATE_SURFACE_CPU))
+            ? YASL_PRIVATE_PRESENTER_NONE : YASL_PRIVATE_PRESENTER_CPU;
+    return create_toplevel_for_presenter((struct wayland_display *)d, spec, presenter);
 }
 
 void wayland_surface_destroy(struct yasl_surface *s)
@@ -385,12 +410,11 @@ struct yasl_surface *wayland_surface_create_gl(struct yasl_private_display *d,
     if (share && (share->display != d || !((struct wayland_surface *)share)->egl_context)) { errno = EINVAL; return NULL; }
     struct yasl_private_window_spec gl_spec = *spec;
     gl_spec.external_gpu = true; gl_spec.flags &= ~YASL_PRIVATE_SURFACE_CPU;
-    struct yasl_surface *s = wayland_surface_create_toplevel(d, &gl_spec, NULL);
+    struct yasl_surface *s = create_toplevel_for_presenter(c, &gl_spec, YASL_PRIVATE_PRESENTER_GL);
     if (!s) return NULL;
     struct wayland_surface *w = (struct wayland_surface *)s;
     w->gl_options = o; w->gl_share = (struct wayland_surface *)share;
     if (!surface_build_gl(w)) { wayland_surface_destroy(s); return NULL; }
-    w->base.presenter = YASL_PRIVATE_PRESENTER_GL;
     return s;
 }
 #endif

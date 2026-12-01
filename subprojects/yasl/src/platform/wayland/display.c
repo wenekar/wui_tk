@@ -5,50 +5,106 @@
 
 static uint64_t display_reconnect(void *ud, yasl_private_timer_id id, uint64_t interval_ns);
 
+static void *bind_global(struct wl_registry *reg, uint32_t name,
+        const struct wl_interface *iface, uint32_t ver, uint32_t max_ver)
+{ return wl_registry_bind(reg, name, iface, ver < max_ver ? ver : max_ver); }
+
 static void registry_global(void *data, struct wl_registry *registry,
         uint32_t name, const char *interface, uint32_t version)
 {
     struct wayland_display *c = data;
-#define BIND(iface, field, max_ver) \
+#define BIND_CORE(iface, field, max_ver) \
     if (strcmp(interface, (iface).name) == 0) { \
-        c->field = wl_registry_bind(registry, name, &(iface), \
-                version < (uint32_t)(max_ver) ? version : (uint32_t)(max_ver)); return; }
-    BIND(wl_compositor_interface, compositor, 6) BIND(wl_shm_interface, shm, 2)
-    BIND(wl_data_device_manager_interface, data_manager, 3) BIND(wp_viewporter_interface, viewporter, 1)
-    BIND(zxdg_decoration_manager_v1_interface, decor_mgr, 1) BIND(wp_cursor_shape_manager_v1_interface, cursor_shape_mgr, 1)
-    BIND(zwp_relative_pointer_manager_v1_interface, relative_pointer_mgr, 1) BIND(zwp_pointer_constraints_v1_interface, pointer_constraints, 1)
-    BIND(wp_fractional_scale_manager_v1_interface, scale_mgr, 1) BIND(zwp_tablet_manager_v2_interface, tablet_mgr, 1)
-    BIND(wp_tearing_control_manager_v1_interface, tearing_mgr, 1) BIND(wp_fifo_manager_v1_interface, fifo_mgr, 1)
-    BIND(wp_commit_timing_manager_v1_interface, commit_timing_mgr, 1) BIND(xdg_toplevel_drag_manager_v1_interface, toplevel_drag_mgr, 1)
-#undef BIND
+        if (!c->field) c->field = bind_global(registry, name, &(iface), version, (max_ver)); \
+        return; }
+#define BIND_OPT(iface, field, gname, max_ver) \
+    if (strcmp(interface, (iface).name) == 0) { \
+        if (!c->field) { \
+            c->field = bind_global(registry, name, &(iface), version, (max_ver)); \
+            if (c->field) c->global_names.gname = name; \
+        } \
+        return; }
+    BIND_CORE(wl_compositor_interface, compositor, 6) BIND_CORE(wl_shm_interface, shm, 2)
+    BIND_OPT(wp_viewporter_interface, viewporter, viewporter, 1) BIND_OPT(zxdg_decoration_manager_v1_interface, decor_mgr, decor, 1)
+    BIND_OPT(wp_cursor_shape_manager_v1_interface, cursor_shape_mgr, cursor_shape, 1) BIND_OPT(zwp_relative_pointer_manager_v1_interface, relative_pointer_mgr, rel_ptr, 1)
+    BIND_OPT(zwp_pointer_constraints_v1_interface, pointer_constraints, ptr_constraints, 1) BIND_OPT(wp_fractional_scale_manager_v1_interface, scale_mgr, scale, 1)
+    BIND_OPT(zwp_tablet_manager_v2_interface, tablet_mgr, tablet, 1) BIND_OPT(wp_tearing_control_manager_v1_interface, tearing_mgr, tearing, 1)
+    BIND_OPT(wp_fifo_manager_v1_interface, fifo_mgr, fifo, 1) BIND_OPT(wp_commit_timing_manager_v1_interface, commit_timing_mgr, commit_timing, 1)
+    BIND_OPT(xdg_toplevel_drag_manager_v1_interface, toplevel_drag_mgr, toplevel_drag, 1)
+#undef BIND_CORE
+#undef BIND_OPT
     if (strcmp(interface, wl_output_interface.name) == 0) {
         output_bind(c, registry, name, version);
     } else if (strcmp(interface, wl_seat_interface.name) == 0) {
         seat_bind(c, registry, name, version);
-    } else if (strcmp(interface, xdg_wm_base_interface.name) == 0) {
-        c->wm_base = wl_registry_bind(registry, name, &xdg_wm_base_interface, version < 7 ? version : 7);
-        if (c->wm_base) xdg_wm_base_add_listener(c->wm_base, &wm_base_listener, c);
-    } else if (strcmp(interface, zwp_primary_selection_device_manager_v1_interface.name) == 0) {
-        c->primary_selection_mgr = wl_registry_bind(registry, name,
-                &zwp_primary_selection_device_manager_v1_interface, 1);
-        for (struct seat *s = c->seats; s; s = s->next)
-            if (s->clipboard) clipboard_set_primary_manager(s->clipboard, c->primary_selection_mgr);
-    } else if (strcmp(interface, zwp_text_input_manager_v3_interface.name) == 0) {
-        c->text_input_mgr = wl_registry_bind(registry, name, &zwp_text_input_manager_v3_interface, 1);
-        for (struct seat *s = c->seats; s; s = s->next) seat_ensure_text_input(s);
-    } else if (strcmp(interface, wp_presentation_interface.name) == 0) {
-        c->presentation = wl_registry_bind(registry, name, &wp_presentation_interface, 1);
-        if (c->presentation) wp_presentation_add_listener(c->presentation, &presentation_listener, c);
+    } else if (strcmp(interface, xdg_wm_base_interface.name) == 0 && !c->wm_base) {
+        if ((c->wm_base = bind_global(registry, name, &xdg_wm_base_interface, version, 7)))
+            xdg_wm_base_add_listener(c->wm_base, &wm_base_listener, c);
+    } else if (strcmp(interface, wl_data_device_manager_interface.name) == 0 && !c->data_manager) {
+        if ((c->data_manager = bind_global(registry, name, &wl_data_device_manager_interface, version, 3))) {
+            c->global_names.data = name;
+            for (struct seat *s = c->seats; s; s = s->next) seat_clipboard_ensure(s);
+        }
+    } else if (strcmp(interface, zwp_primary_selection_device_manager_v1_interface.name) == 0 && !c->primary_selection_mgr) {
+        if ((c->primary_selection_mgr = bind_global(registry, name, &zwp_primary_selection_device_manager_v1_interface, version, 1))) {
+            c->global_names.primary = name;
+            for (struct seat *s = c->seats; s; s = s->next)
+                if (s->clipboard) clipboard_set_primary_manager(s->clipboard, c->primary_selection_mgr);
+        }
+    } else if (strcmp(interface, zwp_text_input_manager_v3_interface.name) == 0 && !c->text_input_mgr) {
+        if ((c->text_input_mgr = bind_global(registry, name, &zwp_text_input_manager_v3_interface, version, 1))) {
+            c->global_names.text_input = name;
+            for (struct seat *s = c->seats; s; s = s->next) seat_ensure_text_input(s);
+        }
+    } else if (strcmp(interface, wp_presentation_interface.name) == 0 && !c->presentation) {
+        if ((c->presentation = bind_global(registry, name, &wp_presentation_interface, version, 1))) {
+            c->global_names.presentation = name;
+            wp_presentation_add_listener(c->presentation, &presentation_listener, c);
+        }
+    } else if (strcmp(interface, zxdg_output_manager_v1_interface.name) == 0 && !c->xdg_output_mgr) {
+        if ((c->xdg_output_mgr = bind_global(registry, name, &zxdg_output_manager_v1_interface, version, 3))) {
+            c->global_names.xdg_output = name;
+            for (struct wl_conn_output *o = c->outputs; o; o = o->next) output_bind_xdg(c, o);
+        }
     } else if (strcmp(interface, "zwp_linux_dmabuf_v1") == 0 || strcmp(interface, "wl_drm") == 0) {
         c->has_dmabuf = true;
     }
 }
 
+/* wayland.xml (wl_registry.global_remove): destroy withdrawn optional singleton globals
+ * so future requests avoid inert proxies and capabilities reflect live extensions. */
 static void registry_global_remove(void *data, struct wl_registry *registry, uint32_t name)
 {
     (void)registry;
     struct wayland_display *c = data;
-    if (c && !output_remove(c, name)) seat_remove(c, name);
+    if (!c || output_remove(c, name) || seat_remove(c, name)) return;
+    if (c->xdg_output_mgr && c->global_names.xdg_output == name) {
+        output_release_xdg_all(c);
+        zxdg_output_manager_v1_destroy(c->xdg_output_mgr);
+        c->xdg_output_mgr = NULL; c->global_names.xdg_output = 0; return;
+    }
+    if (c->primary_selection_mgr && c->global_names.primary == name) {
+        for (struct seat *s = c->seats; s; s = s->next)
+            if (s->clipboard) clipboard_set_primary_manager(s->clipboard, NULL);
+        zwp_primary_selection_device_manager_v1_destroy(c->primary_selection_mgr);
+        c->primary_selection_mgr = NULL; c->global_names.primary = 0; return;
+    }
+    if (c->data_manager && c->global_names.data == name) {
+        conn_drag_end(c);
+        for (struct seat *s = c->seats; s; s = s->next) { clipboard_destroy(s->clipboard); s->clipboard = NULL; }
+        wl_data_device_manager_destroy(c->data_manager);
+        c->data_manager = NULL; c->global_names.data = 0; return;
+    }
+#define DROP_OPT(field, gname, d) \
+    if (c->field && c->global_names.gname == name) { d(c->field); c->field = NULL; c->global_names.gname = 0; return; }
+    DROP_OPT(decor_mgr, decor, zxdg_decoration_manager_v1_destroy) DROP_OPT(scale_mgr, scale, wp_fractional_scale_manager_v1_destroy)
+    DROP_OPT(viewporter, viewporter, wp_viewporter_destroy) DROP_OPT(cursor_shape_mgr, cursor_shape, wp_cursor_shape_manager_v1_destroy)
+    DROP_OPT(relative_pointer_mgr, rel_ptr, zwp_relative_pointer_manager_v1_destroy) DROP_OPT(pointer_constraints, ptr_constraints, zwp_pointer_constraints_v1_destroy)
+    DROP_OPT(tablet_mgr, tablet, zwp_tablet_manager_v2_destroy) DROP_OPT(text_input_mgr, text_input, zwp_text_input_manager_v3_destroy)
+    DROP_OPT(tearing_mgr, tearing, wp_tearing_control_manager_v1_destroy) DROP_OPT(presentation, presentation, wp_presentation_destroy)
+    DROP_OPT(fifo_mgr, fifo, wp_fifo_manager_v1_destroy) DROP_OPT(commit_timing_mgr, commit_timing, wp_commit_timing_manager_v1_destroy)
+    DROP_OPT(toplevel_drag_mgr, toplevel_drag, xdg_toplevel_drag_manager_v1_destroy)
+#undef DROP_OPT
 }
 
 static const struct wl_registry_listener registry_listener = { .global = registry_global, .global_remove = registry_global_remove };
@@ -117,7 +173,7 @@ void display_flush_surfaces(struct wayland_display *c)
         /* Defer CPU REFRESH until configured and an SHM slot is free so acquire succeeds. */
         if (w->want_draw && w->configured && !w->closed && !w->destroyed &&
             w->base.presenter == YASL_PRIVATE_PRESENTER_CPU &&
-            buffer_pick_free_index(w->buffers, w->cur) >= 0) {
+            buffer_pick_free_index(w->buffers, w->has_shown ? w->shown : -1) >= 0) {
             w->want_draw = false;
             yasl_private_surface_notify_refresh(&w->base);
         }
@@ -176,6 +232,7 @@ static void connection_release(struct wayland_display *c)
     REL(scale_mgr, wp_fractional_scale_manager_v1_destroy); REL(viewporter, wp_viewporter_destroy);
     REL(decor_mgr, zxdg_decoration_manager_v1_destroy);
     conn_destroy_outputs(c);
+    REL(xdg_output_mgr, zxdg_output_manager_v1_destroy);
     REL(wm_base, xdg_wm_base_destroy); REL(shm, wl_shm_destroy);
     REL(compositor, wl_compositor_destroy); REL(registry, wl_registry_destroy);
 #if YASL_HAS_WAYLAND_EGL
@@ -183,6 +240,7 @@ static void connection_release(struct wayland_display *c)
 #endif
     REL(wl, wl_display_disconnect);
 #undef REL
+    memset(&c->global_names, 0, sizeof(c->global_names));
     c->base.native_handle = NULL;
     c->active_seat = NULL;
     c->cursor_theme_scale = 0;
@@ -429,6 +487,31 @@ bool wayland_gl_swap_buffers(struct yasl_private_display *d, struct yasl_surface
     struct latency_feedback *prev_fb = w->latency_feedbacks;
     if (!wayland_surface_arm_frame(w)) {
         pthread_mutex_unlock(&c->native_mutex); errno = ENOMEM; return false;
+    }
+    /* xdg-shell.xml (xdg_surface.ack_configure): resize, publish scale, and ack right
+     * before eglSwapBuffers so the compositor latches the configured size atomically. */
+    if (w->has_pending_serial && w->xdg_surface) {
+        wayland_egl_window_resize(w, w->width, w->height);
+        surface_publish_scale(w);
+        xdg_surface_ack_configure(w->xdg_surface, w->pending_serial);
+        w->has_pending_serial = false;
+    }
+    /* fifo-v1.xml (set_barrier/wait_barrier) and commit-timing-v1.xml (set_timestamp):
+     * apply pacing constraints to the pending surface commit executed by eglSwapBuffers. */
+    if (!w->tearing) {
+        if (w->fifo) { wp_fifo_v1_wait_barrier(w->fifo); wp_fifo_v1_set_barrier(w->fifo); }
+        if (w->commit_timer && c->pres_clock_known) {
+            uint64_t now = yasl_private_loop_now_ns();
+            uint64_t next = yasl_private_clock_next_present_ns(&w->clock);
+            if (next > now && next - now < (uint64_t)(w->clock.refresh_ns * 1.5)) {
+                uint64_t target = conn_mono_to_pres(c, next);
+                if (target) {
+                    uint64_t sec = target / 1000000000ull;
+                    wp_commit_timer_v1_set_timestamp(w->commit_timer,
+                            (uint32_t)(sec >> 32), (uint32_t)sec, (uint32_t)(target % 1000000000ull));
+                }
+            }
+        }
     }
     surface_request_presentation_feedback(w);
     bool swapped = yasl_linux_egl_swap_buffers(&c->egl, w->egl_surface);

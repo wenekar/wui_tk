@@ -202,7 +202,11 @@ void seat_forget_surface(struct seat *s, struct wayland_surface *w)
     if (s->ime_snapshots) {
         for (size_t i = 0; i < IME_SNAPSHOT_COUNT; i++)
             if (s->ime_snapshots[i].surface == w) {
+                free(s->ime_snapshots[i].text);
+                s->ime_snapshots[i].text = NULL;
                 s->ime_snapshots[i].valid = false;
+                s->ime_snapshots[i].surrounding = false;
+                s->ime_snapshots[i].length = 0;
                 s->ime_snapshots[i].surface = NULL;
             }
     }
@@ -212,8 +216,11 @@ void seat_forget_surface(struct seat *s, struct wayland_surface *w)
             zwp_text_input_v3_commit(s->text_input);
             uint32_t serial = ++s->ime_serial;
             s->ime_history_count++;
-            if (s->ime_snapshots)
-                s->ime_snapshots[serial % IME_SNAPSHOT_COUNT] = (struct ime_snapshot){.serial = serial};
+            if (s->ime_snapshots) {
+                struct ime_snapshot *snap = &s->ime_snapshots[serial % IME_SNAPSHOT_COUNT];
+                free(snap->text);
+                *snap = (struct ime_snapshot){.serial = serial};
+            }
         }
         if (w->ime_seat == s) w->ime_seat = NULL;
         s->ime_enabled = s->ime_no_surrounding = s->ime_wait_matching = s->ime_deferred = false;
@@ -264,7 +271,7 @@ void seat_destroy(struct seat *s)
     }
     seat_drop_touch(s);
     if (s->ime_barrier) wl_callback_destroy(s->ime_barrier);
-    free(s->ime_snapshots);
+    ime_snapshots_clear(s);
     press_queue_clear(&s->ptr_presses);
     press_queue_clear(&s->tool_presses);
     clipboard_destroy(s->clipboard);

@@ -27,7 +27,14 @@ void buffer_destroy(struct buffer *b)
 
 int buffer_pick_free_index(const struct buffer *bufs, int cur)
 {
-    (void)cur;
+    /* wayland.xml (wl_buffer.release): rotate across allocated free slots after cur so
+     * the shown buffer stays intact while another allocated slot is free; fall back to
+     * lazy allocation so a 2-buffer steady state avoids mapping slot 2. */
+    int start = (cur >= 0 && cur < NBUF) ? cur : NBUF - 1;
+    for (int step = 1; step <= NBUF; step++) {
+        int i = (start + step) % NBUF;
+        if (!bufs[i].busy && bufs[i].pixels) return i;
+    }
     for (int i = 0; i < NBUF; i++)
         if (!bufs[i].busy) return i;
     return -1;
@@ -227,9 +234,9 @@ static void commit_buffer(struct wayland_surface *w, int idx)
 
     if (!w->parent) {
         surface_request_presentation_feedback(w);
-        if (w->conn->fifo_mgr && !w->fifo && !w->tearing)
+        if (!w->tearing && w->conn->fifo_mgr && !w->fifo)
             w->fifo = wp_fifo_manager_v1_get_fifo(w->conn->fifo_mgr, w->surface);
-        if (w->conn->commit_timing_mgr && !w->commit_timer)
+        if (!w->tearing && w->conn->commit_timing_mgr && !w->commit_timer)
             w->commit_timer = wp_commit_timing_manager_v1_get_timer(w->conn->commit_timing_mgr, w->surface);
         if (w->tearing && w->conn->tearing_mgr && !w->tearing_control) {
             w->tearing_control = wp_tearing_control_manager_v1_get_tearing_control(w->conn->tearing_mgr, w->surface);
@@ -238,8 +245,10 @@ static void commit_buffer(struct wayland_surface *w, int idx)
                         WP_TEARING_CONTROL_V1_PRESENTATION_HINT_ASYNC);
         }
     }
-    if (w->fifo && !w->tearing) { wp_fifo_v1_wait_barrier(w->fifo); wp_fifo_v1_set_barrier(w->fifo); }
-    if (w->commit_timer && w->conn->pres_clock_known && w->base.presenter == YASL_PRIVATE_PRESENTER_CPU) {
+    /* fifo-v1.xml (set_barrier/wait_barrier) and commit-timing-v1.xml (set_timestamp):
+     * pace non-tearing commits to display refresh deadlines. */
+    if (!w->tearing && w->fifo) { wp_fifo_v1_wait_barrier(w->fifo); wp_fifo_v1_set_barrier(w->fifo); }
+    if (!w->tearing && w->commit_timer && w->conn->pres_clock_known) {
         uint64_t now = yasl_private_loop_now_ns();
         uint64_t next = yasl_private_clock_next_present_ns(&w->clock);
         if (next > now && next - now < (uint64_t)(w->clock.refresh_ns * 1.5)) {
@@ -283,7 +292,7 @@ bool wayland_surface_cpu_acquire(struct yasl_surface *s, struct yasl_private_fra
     if (!w->configured || !w->surface) { errno = EAGAIN; return false; }
     if (apply_pending_geometry(w) < 0) { surface_fail(w); errno = EIO; return false; }
     if (w->closed) { errno = EPIPE; return false; }
-    int idx = buffer_pick_free_index(w->buffers, w->cur);
+    int idx = buffer_pick_free_index(w->buffers, w->has_shown ? w->shown : -1);
     if (idx < 0) { w->frames_skipped++; errno = EAGAIN; return false; }
     struct buffer *b = &w->buffers[idx];
     uint32_t *prev_pixels = b->pixels;

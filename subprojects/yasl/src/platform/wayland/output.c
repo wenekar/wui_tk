@@ -151,6 +151,69 @@ static const struct wl_output_listener output_listener = {
     .scale = output_scale, .name = output_name, .description = output_description,
 };
 
+static void xdg_output_logical_position(void *data, struct zxdg_output_v1 *xdg_output,
+        int32_t x, int32_t y)
+{
+    (void)xdg_output;
+    struct wl_conn_output *o = data;
+    if (!o->has_logical_pos || o->logical_x != x || o->logical_y != y) o->geometry_changed = true;
+    o->logical_x = x; o->logical_y = y; o->has_logical_pos = true;
+}
+
+static void xdg_output_logical_size(void *data, struct zxdg_output_v1 *xdg_output,
+        int32_t width, int32_t height)
+{
+    (void)xdg_output;
+    struct wl_conn_output *o = data;
+    if (!o->has_logical_size || o->logical_width != width || o->logical_height != height)
+        o->geometry_changed = true;
+    o->logical_width = width; o->logical_height = height; o->has_logical_size = true;
+}
+
+/* xdg-output-unstable-v1.xml (zxdg_output_v1.done): version 3 deprecates this
+ * event and commits xdg_output updates through wl_output.done instead. */
+static void xdg_output_done(void *data, struct zxdg_output_v1 *xdg_output)
+{
+    struct wl_conn_output *o = data;
+    if (zxdg_output_v1_get_version(xdg_output) >= 3 || !o->ready || !o->geometry_changed) return;
+    o->geometry_changed = false;
+    yasl_private_display_notify_event(&o->conn->base, YASL_PRIVATE_EVENT_MONITORS);
+}
+
+static void xdg_output_name(void *data, struct zxdg_output_v1 *xdg_output, const char *name)
+{
+    (void)xdg_output;
+    struct wl_conn_output *o = data;
+    if (!name || !name[0] || o->label[0] != '\0') return;
+    snprintf(o->label, sizeof(o->label), "%s", name);
+    o->geometry_changed = true;
+}
+
+static void xdg_output_description(void *data, struct zxdg_output_v1 *xdg_output,
+        const char *description)
+{ (void)data; (void)xdg_output; (void)description; }
+
+static const struct zxdg_output_v1_listener xdg_output_listener = {
+    .logical_position = xdg_output_logical_position, .logical_size = xdg_output_logical_size,
+    .done = xdg_output_done, .name = xdg_output_name, .description = xdg_output_description,
+};
+
+void output_bind_xdg(struct wayland_display *c, struct wl_conn_output *o)
+{
+    if (!c || !c->xdg_output_mgr || !o || !o->proxy || o->xdg_output) return;
+    o->xdg_output = zxdg_output_manager_v1_get_xdg_output(c->xdg_output_mgr, o->proxy);
+    if (o->xdg_output) zxdg_output_v1_add_listener(o->xdg_output, &xdg_output_listener, o);
+}
+
+void output_release_xdg_all(struct wayland_display *c)
+{
+    if (!c) return;
+    for (struct wl_conn_output *o = c->outputs; o; o = o->next) {
+        if (o->xdg_output) { zxdg_output_v1_destroy(o->xdg_output); o->xdg_output = NULL; }
+        o->has_logical_pos = o->has_logical_size = false;
+    }
+}
+
 void output_bind(struct wayland_display *c, struct wl_registry *registry, uint32_t name, uint32_t version)
 {
     struct wl_conn_output *o = calloc(1, sizeof(*o));
@@ -164,10 +227,12 @@ void output_bind(struct wayland_display *c, struct wl_registry *registry, uint32
     while (*tail) tail = &(*tail)->next;
     *tail = o;
     wl_output_add_listener(o->proxy, &output_listener, o);
+    output_bind_xdg(c, o);
 }
 
 static void output_destroy(struct wl_conn_output *o)
 {
+    if (o->xdg_output) { zxdg_output_v1_destroy(o->xdg_output); o->xdg_output = NULL; }
     if (wl_output_get_version(o->proxy) >= WL_OUTPUT_RELEASE_SINCE_VERSION) wl_output_release(o->proxy);
     else wl_output_destroy(o->proxy);
     o->conn->output_masks &= ~o->mask;
@@ -213,17 +278,30 @@ int conn_display_monitors(struct yasl_private_display *base, struct yasl_monitor
     for (struct wl_conn_output *o = c->outputs; o; o = o->next) {
         if (!o->ready) continue;
         if (!out || count >= capacity) { count++; continue; }
-        int32_t scale = o->scale > 0 ? o->scale : 1;
-        int32_t w = o->width / scale, h = o->height / scale;
         enum yasl_orientation orient = (o->transform >= 0 && o->transform <= WL_OUTPUT_TRANSFORM_FLIPPED_270)
             ? (enum yasl_orientation)(o->transform & 3) : YASL_ORIENTATION_0;
-        if (orient == YASL_ORIENTATION_90 || orient == YASL_ORIENTATION_270) { int32_t t = w; w = h; h = t; }
+        bool rotated = orient == YASL_ORIENTATION_90 || orient == YASL_ORIENTATION_270;
+        int32_t phys_w = rotated ? o->height : o->width;
+        int32_t phys_h = rotated ? o->width : o->height;
+        int32_t int_scale = o->scale > 0 ? o->scale : 1;
+        int32_t x = o->has_logical_pos ? o->logical_x : o->x;
+        int32_t y = o->has_logical_pos ? o->logical_y : o->y;
+        int32_t w, h;
+        double scale = (double)int_scale;
+        /* xdg-output-unstable-v1.xml (zxdg_output_v1.logical_position, logical_size):
+         * prefer compositor logical bounds, which include rotation and fractional scale. */
+        if (o->has_logical_size && o->logical_width > 0 && o->logical_height > 0) {
+            w = o->logical_width; h = o->logical_height;
+            if (phys_w > 0) scale = (double)phys_w / (double)o->logical_width;
+        } else {
+            w = phys_w / int_scale; h = phys_h / int_scale;
+        }
         struct yasl_monitor_info *m = &out[count++];
         *m = (struct yasl_monitor_info){
-            .x = o->x, .y = o->y, .width = w, .height = h,
-            .work_x = o->x, .work_y = o->y, .work_width = w, .work_height = h,
+            .x = x, .y = y, .width = w, .height = h,
+            .work_x = x, .work_y = y, .work_width = w, .work_height = h,
             .physical_width_mm = o->physical_width_mm, .physical_height_mm = o->physical_height_mm,
-            .scale = (double)scale,
+            .scale = scale,
             .dpi = (o->physical_width_mm > 0 && o->width > 0)
                 ? (double)o->width * 25.4 / (double)o->physical_width_mm : 0.0,
             .refresh_hz = o->refresh_ns > 0 ? 1e9 / (double)o->refresh_ns : 0.0,
@@ -268,11 +346,19 @@ void surface_update_opaque_region(struct wayland_surface *w)
     wl_region_destroy(region);
 }
 
-static void publish_surface_scale(struct wayland_surface *w)
+static int64_t round_buffer_axis(int64_t px, int scale)
 {
+    px -= px % scale;
+    return px < scale ? scale : px;
+}
+
+void surface_publish_scale(struct wayland_surface *w)
+{
+    if (!w || !w->surface) return;
     if (w->viewport) {
-        wp_viewport_set_destination(w->viewport, w->logical_width, w->logical_height);
-    } else if (w->surface && w->scale_120 % YASL_PRIVATE_SCALE_UNIT == 0 &&
+        if (w->logical_width > 0 && w->logical_height > 0)
+            wp_viewport_set_destination(w->viewport, w->logical_width, w->logical_height);
+    } else if (w->scale_120 > 0 && w->scale_120 % YASL_PRIVATE_SCALE_UNIT == 0 &&
                wl_proxy_get_version((struct wl_proxy *)w->surface) >=
                WL_SURFACE_SET_BUFFER_SCALE_SINCE_VERSION) {
         wl_surface_set_buffer_scale(w->surface, (int32_t)(w->scale_120 / YASL_PRIVATE_SCALE_UNIT));
@@ -338,11 +424,27 @@ static int apply_pending_geometry_locked(struct wayland_surface *w)
     }
     int64_t dw = device_extent(lw, new_scale), dh = device_extent(lh, new_scale);
     if (dw <= 0 || dh <= 0) return -1;
-    if (dw > DEVICE_SIDE_MAX || dh > DEVICE_SIDE_MAX || (double)dw * (double)dh > DEVICE_AREA_MAX) {
-        device_size_fit(&dw, &dh);
+    int buf_scale = !w->viewport ? yasl_scale_ceil_int(new_scale) : 1;
+    bool clamped = dw > DEVICE_SIDE_MAX || dh > DEVICE_SIDE_MAX ||
+                   (double)dw * (double)dh > DEVICE_AREA_MAX;
+    if (clamped) device_size_fit(&dw, &dh);
+    if (buf_scale > 1) {
+        /* wayland.xml (wl_surface.set_buffer_scale, wl_surface.commit): without
+         * wp_viewport, buffer pixel dimensions must be exact multiples of
+         * buffer_scale or the compositor raises wl_surface.error.invalid_size. */
+        if (clamped || dw % buf_scale != 0) {
+            dw = round_buffer_axis(dw, buf_scale);
+            lw = (int)(dw / buf_scale);
+        }
+        if (clamped || dh % buf_scale != 0) {
+            dh = round_buffer_axis(dh, buf_scale);
+            lh = (int)(dh / buf_scale);
+        }
+    } else if (clamped) {
         lw = yasl_scale_logical_px((int)dw, new_scale);
         lh = yasl_scale_logical_px((int)dh, new_scale);
     }
+    if (dw > DEVICE_SIDE_MAX || dh > DEVICE_SIDE_MAX) return -1;
     int width = popup_w ? popup_w : (int)dw, height = popup_h ? popup_h : (int)dh;
     size_t bytes;
     if (w->base.presenter == YASL_PRIVATE_PRESENTER_CPU && !buffer_size(width, height, &bytes)) return -1;
@@ -358,12 +460,14 @@ static int apply_pending_geometry_locked(struct wayland_surface *w)
     w->base.size = (struct yasl_private_vector2i){ width, height };
     w->base.scale_120 = w->scale_120;
     w->logical_width = lw; w->logical_height = lh;
+    bool defer_gl = w->base.presenter == YASL_PRIVATE_PRESENTER_GL && w->has_pending_serial;
 #if YASL_HAS_WAYLAND_EGL
-    if (w->egl_window && (resized || rescaled)) wayland_egl_window_resize(w, width, height);
+    if (w->egl_window && (resized || rescaled) && !defer_gl)
+        wayland_egl_window_resize(w, width, height);
 #endif
     surface_update_opaque_region(w);
     if (resized || rescaled) for (int i = 0; i < NBUF; i++) w->buffers[i].presented = false;
-    publish_surface_scale(w);
+    if (!defer_gl) surface_publish_scale(w);
     if (rescaled) surface_propagate_scale(w, old_scale, w->scale_120);
     if (resized || rescaled) {
         yasl_private_surface_notify_configure(&w->base, (struct yasl_private_geometry){
@@ -386,13 +490,27 @@ int apply_pending_geometry(struct wayland_surface *w)
 int surface_apply_configure(struct wayland_surface *w, struct xdg_surface *xdg_surface, uint32_t serial)
 {
     bool gl = w->base.presenter == YASL_PRIVATE_PRESENTER_GL;
+    bool defer = w->base.presenter == YASL_PRIVATE_PRESENTER_CPU || gl;
     if (gl) pthread_mutex_lock(&w->conn->native_mutex);
+    bool first_configure = !w->configured;
+    int old_w = w->width, old_h = w->height;
+    uint32_t old_scale = w->scale_120;
     w->pending_serial = serial; w->size_pending = w->configured = true;
-    xdg_surface_ack_configure(xdg_surface, serial);
-    w->has_pending_serial = false;
+    if (defer) {
+        /* xdg-shell.xml (xdg_surface.ack_configure): defer acknowledgment until
+         * the next committed buffer at the configured size; native presenters
+         * commit outside yasl. */
+        w->has_pending_serial = true;
+    } else {
+        xdg_surface_ack_configure(xdg_surface, serial);
+        w->has_pending_serial = false;
+    }
     int rc = apply_pending_geometry_locked(w);
-    if (rc < 0) w->configured = false;
+    if (rc < 0) { w->configured = false; w->has_pending_serial = false; }
+    bool notify_refresh = gl && rc == 0 && !w->closed && !w->destroyed &&
+        (first_configure || w->width != old_w || w->height != old_h || w->scale_120 != old_scale);
     if (gl) pthread_mutex_unlock(&w->conn->native_mutex);
+    if (notify_refresh) yasl_private_surface_notify_refresh(&w->base);
     return rc;
 }
 

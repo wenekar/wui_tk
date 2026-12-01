@@ -113,31 +113,52 @@ static void keyboard_keymap(void *data, struct wl_keyboard *keyboard,
     keyboard_repeat_stop(s);
     keyboard_text_reset(s);
     s->input_mods_ready = false;
+    if (fd < 0) return;
     struct stat st;
     if (format != WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1 || size == 0 || size > KEYMAP_MAX_BYTES ||
-        fstat(fd, &st) < 0 || st.st_size < 0 || (uint64_t)st.st_size < size) {
+        fstat(fd, &st) < 0) {
         close(fd);
         return;
     }
-    /* Append a NUL byte because xkbcommon parses the keymap buffer as a C string. */
-    char *map_str = malloc((size_t)size + 1);
-    if (!map_str) { close(fd); return; }
-    size_t off = 0;
-    while (off < size) {
-        ssize_t n = pread(fd, map_str + off, size - off, (off_t)off);
-        if (n > 0) off += (size_t)n;
-        else if (n == 0 || errno != EINTR) break;
+    /* Guard regular files against a truncated mapping that would raise SIGBUS on read. */
+    if (S_ISREG(st.st_mode) && (st.st_size < 0 || (uint64_t)st.st_size < size)) {
+        close(fd);
+        return;
     }
-    close(fd);
-    if (off < size) { free(map_str); return; }
-    map_str[size] = '\0';
+    /* wayland.xml (wl_keyboard.keymap): version 7+ requires MAP_PRIVATE because MAP_SHARED can fail. */
+    void *mapped = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
+    char *buf = NULL;
+    const char *src = NULL;
+    if (mapped != MAP_FAILED) {
+        /* Linux keeps the mapping active after closing the descriptor. */
+        close(fd);
+        src = mapped;
+    } else {
+        buf = malloc(size);
+        if (!buf) { close(fd); return; }
+        size_t off = 0;
+        while (off < size) {
+            ssize_t n = S_ISREG(st.st_mode)
+                ? pread(fd, buf + off, size - off, (off_t)off)
+                : read(fd, buf + off, size - off);
+            if (n > 0) off += (size_t)n;
+            else if (n == 0 || errno != EINTR) break;
+        }
+        close(fd);
+        if (off < size) { free(buf); return; }
+        src = buf;
+    }
+
+    size_t len = strnlen(src, size);
+    struct xkb_keymap *keymap = xkb_keymap_new_from_buffer(
+        s->conn->xkb_ctx, src, len, XKB_KEYMAP_FORMAT_TEXT_V1, XKB_KEYMAP_COMPILE_NO_FLAGS);
+    if (mapped != MAP_FAILED) munmap(mapped, size);
+    else free(buf);
 
     if (s->xkb_keymap) xkb_keymap_unref(s->xkb_keymap);
     if (s->xkb_state) xkb_state_unref(s->xkb_state);
+    s->xkb_keymap = keymap;
     s->xkb_state = NULL;
-    s->xkb_keymap = xkb_keymap_new_from_buffer(s->conn->xkb_ctx, map_str, size,
-            XKB_KEYMAP_FORMAT_TEXT_V1, XKB_KEYMAP_COMPILE_NO_FLAGS);
-    free(map_str);
     if (!s->xkb_keymap) return;
     s->xkb_state = xkb_state_new(s->xkb_keymap);
     s->mod_alt = xkb_keymap_mod_get_index(s->xkb_keymap, XKB_MOD_NAME_ALT);

@@ -29,6 +29,7 @@
 #include "protocols/primary-selection-unstable-v1-client-protocol.h"
 #include "protocols/relative-pointer-unstable-v1-client-protocol.h"
 #include "protocols/pointer-constraints-unstable-v1-client-protocol.h"
+#include "protocols/xdg-output-unstable-v1-client-protocol.h"
 
 #include <fcntl.h>
 #include <limits.h>
@@ -45,7 +46,7 @@
 #include <sys/timerfd.h>
 #include <unistd.h>
 
-#define NBUF 2
+#define NBUF 3
 
 struct wayland_surface;
 struct tablet_tool;
@@ -66,6 +67,7 @@ struct buffer {
 struct wl_conn_output {
     struct wayland_display *conn;
     struct wl_output *proxy;
+    struct zxdg_output_v1 *xdg_output;
     struct wl_conn_output *next;
     uint64_t mask;
     uint32_t name;
@@ -74,6 +76,9 @@ struct wl_conn_output {
     /* Geometry and mode of the output, for the monitor queries. */
     int32_t x, y, physical_width_mm, physical_height_mm;
     int32_t width, height, transform;
+    /* Fractional logical bounds from zxdg_output_v1, when advertised. */
+    int32_t logical_x, logical_y, logical_width, logical_height;
+    bool has_logical_pos, has_logical_size;
     /* A done event commits the fields above; this marks them as changed. */
     bool geometry_changed;
     /* The compositor sent the state of the output, so the queries list it. */
@@ -170,12 +175,12 @@ struct touch_point {
 #define IME_SNAPSHOT_COUNT 64
 struct ime_snapshot {
     struct wayland_surface *surface;
+    char *text;
     uint64_t revision, generation;
     uint32_t serial;
     uint32_t offset, begin, end;
     uint16_t length, cursor;
     bool valid, surrounding;
-    char text[4000];
 };
 
 struct seat {
@@ -308,6 +313,13 @@ struct wayland_display {
     struct yasl_loop *loop;
     char *app_id;
     struct xdg_toplevel_drag_manager_v1 *toplevel_drag_mgr;
+    struct zxdg_output_manager_v1 *xdg_output_mgr;
+    /* Registry names for optional singleton globals so global_remove destroys them cleanly. */
+    struct {
+        uint32_t decor, scale, viewporter, data, primary, cursor_shape;
+        uint32_t rel_ptr, ptr_constraints, tablet, text_input, tearing;
+        uint32_t presentation, fifo, commit_timing, toplevel_drag, xdg_output;
+    } global_names;
     struct conn_drag drag;
     struct wayland_surface *surfaces;
     struct wayland_surface *dead;
@@ -515,10 +527,13 @@ struct wayland_surface *display_find_surface(struct wayland_display *c, struct w
 
 /* Output and presentation clock helpers (output.c). */
 void output_bind(struct wayland_display *c, struct wl_registry *registry, uint32_t name, uint32_t version);
+void output_bind_xdg(struct wayland_display *c, struct wl_conn_output *o);
+void output_release_xdg_all(struct wayland_display *c);
 bool output_remove(struct wayland_display *c, uint32_t name);
 uint64_t conn_output_mask(const struct wayland_display *c, const struct wl_output *proxy);
 void conn_destroy_outputs(struct wayland_display *c);
 void surface_follow_outputs(struct wayland_surface *w);
+void surface_publish_scale(struct wayland_surface *w);
 uint64_t conn_pres_to_mono(const struct wayland_display *c, uint64_t ns);
 uint64_t conn_mono_to_pres(const struct wayland_display *c, uint64_t ns);
 extern const struct wp_presentation_listener presentation_listener;
@@ -636,5 +651,6 @@ void keyboard_text_reset(struct seat *s);
 
 extern const struct zwp_text_input_v3_listener text_input_listener;
 void ime_reset(struct wayland_surface *w);
+void ime_snapshots_clear(struct seat *s);
 
 #endif

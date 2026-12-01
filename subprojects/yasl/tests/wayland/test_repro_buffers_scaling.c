@@ -217,11 +217,10 @@ static int test_finding_1(void)
     uint32_t buf_a = si.last_buffer_id;
     assert(buf_a != 0);
 
-    /* F1a (non-failing Stage 6 note): frame 2 uses buffer B while buffer A stays busy. */
+    /* F1a: 3-buffer SHM rotation succeeds on frame 3 while buffers A and B stay busy. */
     struct yasl_cpu_frame f2 = {0};
     assert(yasl_cpu_acquire(s, &f2) == 0);
     assert(f2.pixels != f1.pixels);
-    bool f2_has_f1 = f2.pixels[0] == 0x11223344u;
     fill_cpu_frame(&f2, 0x55667788u);
     seq = mc_req_seq(mc);
     assert(yasl_cpu_commit(s, NULL, 0) == 0);
@@ -229,42 +228,38 @@ static int test_finding_1(void)
     assert(mc_get_surface(mc, surf_id, &si));
     uint32_t buf_b = si.last_buffer_id;
     assert(buf_b != 0 && buf_b != buf_a);
-    printf("[F1a] NOTE: frame 2 committed buffer %u while buffer %u stayed busy "
-           "(buffer B carries frame 1 pixels=%d; Stage 6 tracks 3-buffer rotation)\n",
-           buf_b, buf_a, (int)f2_has_f1);
-
-    /* Both SHM slots are busy, so a third acquire must return -EAGAIN. */
-    struct yasl_cpu_frame f_busy = {0};
-    int busy_rc = yasl_cpu_acquire(s, &f_busy);
-    if (busy_rc != -EAGAIN) {
-        fprintf(stderr, "FAIL [F1b-exhausted]: expected -EAGAIN with all buffers busy, got %d\n",
-                busy_rc);
-        failures++;
-    }
-
-    /* Release both buffers and commit frame 3 cleanly into buffer A. */
-    assert(mc_send_buffer_release(mc, buf_b));
-    assert(mc_send_buffer_release(mc, buf_a));
-    assert(mc_display_roundtrip(s) == 0);
 
     struct yasl_cpu_frame f3 = {0};
     assert(yasl_cpu_acquire(s, &f3) == 0);
-    assert(f3.pixels == f1.pixels);
+    assert(f3.pixels != f1.pixels && f3.pixels != f2.pixels);
     fill_cpu_frame(&f3, 0xaabbccddu);
     seq = mc_req_seq(mc);
     assert(yasl_cpu_commit(s, NULL, 0) == 0);
     assert(mc_wait_obj_request(mc, surf_id, MC_OP_SURFACE_COMMIT, seq, 0, NULL));
     assert(mc_get_surface(mc, surf_id, &si));
-    assert(si.last_buffer_id == buf_a);
+    uint32_t buf_c = si.last_buffer_id;
+    assert(buf_c != 0 && buf_c != buf_a && buf_c != buf_b);
 
+    /* All three SHM slots are busy, so a fourth acquire must return -EAGAIN. */
+    struct yasl_cpu_frame f_busy = {0};
+    int busy_rc = yasl_cpu_acquire(s, &f_busy);
+    if (busy_rc != -EAGAIN) {
+        fprintf(stderr, "FAIL [F1b-exhausted]: expected -EAGAIN with all 3 buffers busy, got %d\n",
+                busy_rc);
+        failures++;
+    }
+
+    /* Release all three buffers; buffer C is the last shown slot so rotation picks buffer A next. */
+    assert(mc_send_buffer_release(mc, buf_c));
+    assert(mc_send_buffer_release(mc, buf_b));
     assert(mc_send_buffer_release(mc, buf_a));
     assert(mc_display_roundtrip(s) == 0);
 
-    /* F1b-discard: acquire + discard must not commit or lose buffer A's committed pixels. */
+    /* F1b-discard: acquire + discard must not commit or lose existing committed buffer contents. */
     uint32_t commits_before_discard = si.commit_count;
     struct yasl_cpu_frame f4 = {0};
     assert(yasl_cpu_acquire(s, &f4) == 0);
-    assert(f4.pixels == f1.pixels && f4.pixels[0] == 0xaabbccddu);
+    assert(f4.pixels == f1.pixels && f4.pixels[0] == 0x11223344u);
     assert(yasl_cpu_acquire(s, &f_busy) == -EBUSY);
     yasl_cpu_discard(s);
     if (yasl_cpu_commit(s, NULL, 0) != -EINVAL) {
@@ -280,7 +275,7 @@ static int test_finding_1(void)
 
     struct yasl_cpu_frame f5 = {0};
     assert(yasl_cpu_acquire(s, &f5) == 0);
-    if (f5.pixels != f4.pixels || f5.pixels[0] != 0xaabbccddu) {
+    if (f5.pixels != f4.pixels || f5.pixels[0] != 0x11223344u) {
         fprintf(stderr, "FAIL [F1b-discard]: post-discard acquire did not reuse intact buffer A "
                 "(pixel=0x%08x)\n", f5.pixels[0]);
         failures++;
@@ -295,7 +290,7 @@ static int test_finding_1(void)
     assert(mc_display_roundtrip(s) == 0);
 
     /* F1b-prepare-fail: fail memfd_create on growth so buffer_prepare fails, then
-     * confirm the previously committed 100x100 slot remains intact and reusable. */
+     * confirm the previously committed 100x100 slots remain intact and reusable. */
     assert(yasl_surface_request_size(s, 200, 200) == 0);
     atomic_store(&g_fail_memfd_hits, 0);
     atomic_store(&g_fail_memfd, true);
@@ -310,7 +305,7 @@ static int test_finding_1(void)
     struct yasl_cpu_frame f_recover = {0};
     int rec_rc = yasl_cpu_acquire(s, &f_recover);
     atomic_store(&g_fail_memfd, false);
-    if (rec_rc != 0 || f_recover.pixels != f1.pixels || f_recover.pixels[0] != 0xdeadbeefu) {
+    if (rec_rc != 0 || f_recover.pixels != f2.pixels || f_recover.pixels[0] != 0x55667788u) {
         fprintf(stderr, "FAIL [F1b-prepare-fail]: failed prepare corrupted existing slot "
                 "(rc=%d pixel=0x%08x)\n", rec_rc,
                 rec_rc == 0 && f_recover.pixels ? f_recover.pixels[0] : 0u);
@@ -320,8 +315,8 @@ static int test_finding_1(void)
         assert(yasl_cpu_commit(s, NULL, 0) == 0);
         assert(mc_wait_obj_request(mc, surf_id, MC_OP_SURFACE_COMMIT, seq, 0, NULL));
         assert(mc_get_surface(mc, surf_id, &si));
-        assert(si.last_buffer_id == buf_a);
-        assert(mc_send_buffer_release(mc, buf_a));
+        assert(si.last_buffer_id == buf_b);
+        assert(mc_send_buffer_release(mc, buf_b));
         assert(mc_display_roundtrip(s) == 0);
     }
 

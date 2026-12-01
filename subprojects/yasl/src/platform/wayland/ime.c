@@ -47,6 +47,15 @@ static uint32_t content_purpose(unsigned purpose)
     }
 }
 
+void ime_snapshots_clear(struct seat *s)
+{
+    if (!s || !s->ime_snapshots) return;
+    for (size_t i = 0; i < IME_SNAPSHOT_COUNT; i++)
+        free(s->ime_snapshots[i].text);
+    free(s->ime_snapshots);
+    s->ime_snapshots = NULL;
+}
+
 static void ime_barrier_done(void *data, struct wl_callback *callback, uint32_t serial)
 {
     (void)serial;
@@ -54,10 +63,17 @@ static void ime_barrier_done(void *data, struct wl_callback *callback, uint32_t 
     wl_callback_destroy(callback);
     seat->ime_barrier = NULL;
     uint32_t retained = seat->ime_serial - seat->ime_barrier_serial;
-    for (size_t i = 0; i < IME_SNAPSHOT_COUNT; i++) {
-        struct ime_snapshot *snap = &seat->ime_snapshots[i];
-        if (snap->valid && snap->serial - seat->ime_barrier_serial > retained)
-            snap->valid = false;
+    if (seat->ime_snapshots) {
+        for (size_t i = 0; i < IME_SNAPSHOT_COUNT; i++) {
+            struct ime_snapshot *snap = &seat->ime_snapshots[i];
+            if (snap->valid && snap->serial - seat->ime_barrier_serial > retained) {
+                free(snap->text);
+                snap->text = NULL;
+                snap->valid = false;
+                snap->surrounding = false;
+                snap->length = 0;
+            }
+        }
     }
     seat->ime_history_count = retained + 1;
     if (seat->ime_deferred && !seat->ime_wait_matching && seat->ime_focus) {
@@ -75,18 +91,31 @@ static void ime_record_commit(struct seat *seat, struct wayland_surface *w,
     seat->ime_history_count++;
     if (!seat->ime_snapshots) return;
     struct ime_snapshot *snap = &seat->ime_snapshots[serial % IME_SNAPSHOT_COUNT];
-    snap->serial = serial;
-    snap->valid = snap->surrounding = false;
+    free(snap->text);
+    *snap = (struct ime_snapshot){.serial = serial};
     if (!w || !w->base.text_surrounding) return;
     snap->valid = true;
     snap->surface = w;
-    snap->revision = w->base.text_revision; snap->generation = w->base.text_generation;
-    snap->begin = (uint32_t)w->base.text_begin; snap->end = (uint32_t)w->base.text_end;
+    snap->revision = w->base.text_revision;
+    snap->generation = w->base.text_generation;
+    snap->begin = (uint32_t)w->base.text_begin;
+    snap->end = (uint32_t)w->base.text_end;
     if (!text) return;
+    if (length > 0) {
+        snap->text = malloc(length + 1);
+        if (!snap->text) {
+            snap->valid = false;
+            snap->surrounding = false;
+            snap->length = 0;
+            return;
+        }
+        memcpy(snap->text, text, length);
+        snap->text[length] = '\0';
+    }
     snap->surrounding = true;
-    snap->offset = (uint32_t)start; snap->length = (uint16_t)length;
+    snap->offset = (uint32_t)start;
+    snap->length = (uint16_t)length;
     snap->cursor = (uint16_t)(w->base.text_end - start);
-    memcpy(snap->text, text, length);
 }
 
 static void ime_disable(struct seat *seat, struct zwp_text_input_v3 *ti)
@@ -138,7 +167,7 @@ bool wayland_surface_update_text_input(struct yasl_surface *s)
 
     size_t window_start = 0, window_length = 0;
     char window[IME_SURROUNDING_MAX + 1];
-    /* zwp_text_input_v3 limits surrounding text to 4000 UTF-8 bytes. */
+    /* text-input-unstable-v3.xml (set_surrounding_text): surrounding text cannot exceed 4000 UTF-8 bytes. */
     if (send_surrounding) {
         const char *text = w->base.text_surrounding;
         size_t len = text ? w->base.text_length : 0;
@@ -269,7 +298,7 @@ static void ime_delete_range(const char *text, size_t length, size_t cursor, siz
 {
     size_t begin = before > cursor ? 0 : cursor - before;
     size_t end = after > length - cursor ? length : cursor + after;
-    /* Snapshot text is not NUL-terminated and cursor can equal length, so bound both scans. */
+    /* Bound both scans by length because cursor can equal length. */
     while (begin && begin < length && is_utf8_cont(text[begin])) begin--;
     while (end < length && is_utf8_cont(text[end])) end++;
     *out_begin = begin + offset;
@@ -296,8 +325,12 @@ static void text_input_done(void *data, struct zwp_text_input_v3 *ti, uint32_t s
     if (edit) {
         size_t begin = snap ? snap->begin : 0, end = snap ? snap->end : 0;
         if (snap && w->ime_delete_pending && snap->surrounding) {
-            ime_delete_range(snap->text, snap->length, snap->cursor, snap->offset,
-                             w->ime_delete_before, w->ime_delete_after, &begin, &end);
+            if (snap->text) {
+                ime_delete_range(snap->text, snap->length, snap->cursor, snap->offset,
+                                 w->ime_delete_before, w->ime_delete_after, &begin, &end);
+            } else {
+                begin = end = snap->offset;
+            }
         } else if (!snap && w->base.text_surrounding) {
             size_t len = w->base.text_length;
             size_t cur = w->base.text_end > len ? len : w->base.text_end;

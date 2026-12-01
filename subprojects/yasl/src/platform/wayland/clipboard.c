@@ -383,6 +383,17 @@ static void slot_bind_device(struct clipboard *c, enum sel_kind kind)
     }
 }
 
+/* ISO-8859-1 (U+0000..U+00FF) encodes in UTF-8 as 0x00..0x7F or 0xC2..0xC3 followed by 0x80..0xBF. */
+static bool utf8_is_latin1(const char *s)
+{
+    for (const unsigned char *p = (const unsigned char *)s; *p; ) {
+        if (*p < 0x80) p++;
+        else if ((*p == 0xc2 || *p == 0xc3) && (p[1] & 0xc0) == 0x80) p += 2;
+        else return false;
+    }
+    return true;
+}
+
 static bool slot_copy(struct clipboard *c, enum sel_kind kind, const char *text, uint32_t serial)
 {
     bool primary = kind == SEL_PRIMARY;
@@ -400,8 +411,7 @@ static bool slot_copy(struct clipboard *c, enum sel_kind kind, const char *text,
     if (!src) { errno = ENOMEM; return false; }
     slot->source = src;
     static const char *const mimes[] = {"text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "STRING", "TEXT"};
-    size_t len = 0; char *latin1 = yasl_private_utf8_to_latin1(copy, &len);
-    size_t n = latin1 ? 5 : 3; free(latin1);
+    size_t n = utf8_is_latin1(copy) ? 5 : 3;
     if (primary) {
         zwp_primary_selection_source_v1_add_listener(src, &primary_source_listener, c);
         for (size_t i = 0; i < n; i++) zwp_primary_selection_source_v1_offer(src, mimes[i]);

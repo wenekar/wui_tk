@@ -237,7 +237,26 @@ enum mc_request_opcode {
     MC_OP_TEARING_SET_HINT = 0,
     MC_OP_TEARING_DESTROY = 1,
 
+    MC_OP_PRESENTATION_DESTROY = 0,
     MC_OP_PRESENTATION_FEEDBACK = 1,
+
+    MC_OP_DECOR_MGR_DESTROY = 0,
+    MC_OP_FRAC_SCALE_MGR_DESTROY = 0,
+    MC_OP_VIEWPORTER_DESTROY = 0,
+    MC_OP_CURSOR_SHAPE_MGR_DESTROY = 0,
+    MC_OP_TEARING_MGR_DESTROY = 0,
+    MC_OP_FIFO_MGR_DESTROY = 0,
+    MC_OP_COMMIT_TIMING_MGR_DESTROY = 0,
+    MC_OP_TOPLEVEL_DRAG_MGR_DESTROY = 0,
+    MC_OP_PRIMARY_MGR_DESTROY = 2,
+    MC_OP_TABLET_MGR_DESTROY = 1,
+    MC_OP_TEXT_INPUT_MGR_DESTROY = 0,
+    MC_OP_REL_PTR_MGR_DESTROY = 0,
+    MC_OP_PTR_CONSTRAINTS_DESTROY = 0,
+
+    MC_OP_XDG_OUTPUT_MGR_DESTROY = 0,
+    MC_OP_XDG_OUTPUT_MGR_GET_XDG_OUTPUT = 1,
+    MC_OP_XDG_OUTPUT_DESTROY = 0,
 };
 
 /* Protocol object kinds tracked by the mock compositor. */
@@ -300,6 +319,8 @@ enum mc_obj_kind {
     MC_OBJ_COMMIT_TIMER,
     MC_OBJ_TEARING_MGR,
     MC_OBJ_TEARING_CONTROL,
+    MC_OBJ_XDG_OUTPUT_MGR,
+    MC_OBJ_XDG_OUTPUT,
     MC_OBJ_SYSTEM_BELL,
     MC_OBJ_UNKNOWN_GLOBAL,
 };
@@ -377,6 +398,8 @@ struct mc_config {
 
     bool advertise_dmabuf;
     bool advertise_wl_drm;
+    bool advertise_xdg_output;
+    uint32_t xdg_output_version;
     size_t extra_global_count;
     struct mc_extra_global extra_globals[MC_MAX_EXTRA_GLOBALS];
 
@@ -638,6 +661,11 @@ bool mc_popup_get_reposition(struct mc *mc, uint32_t popup_id, size_t index,
  * surface_id, or 0 if out of range or no buffer was attached. */
 uint32_t mc_surface_buffer_at(struct mc *mc, uint32_t surface_id, size_t commit_index);
 
+/* Copies the width and height recorded from wl_shm_pool.create_buffer for buffer_id
+ * into width_out and height_out when non-NULL. Returns false if buffer_id is unknown. */
+bool mc_get_buffer_size(struct mc *mc, uint32_t buffer_id,
+                        int32_t *width_out, int32_t *height_out);
+
 /* Copies the snapshot of seat_idx into out. Returns false if seat_idx is out of range. */
 bool mc_get_seat(struct mc *mc, size_t seat_idx, struct mc_seat_info *out);
 
@@ -679,11 +707,26 @@ uint32_t mc_last_pong_serial(struct mc *mc);
 /* Returns the client-bound wl_output object ID for output_idx, or 0 if unbound. */
 uint32_t mc_output_id(struct mc *mc, size_t output_idx);
 
+/* Returns the client-bound zxdg_output_v1 object ID for output_idx, or 0 if unbound. */
+uint32_t mc_xdg_output_id(struct mc *mc, size_t output_idx);
+
+/* Waits up to timeout_ms (defaulting to MC_DEFAULT_TIMEOUT_MS when <= 0) until the
+ * client binds a zxdg_output_v1 object for output_idx. Returns false on timeout. */
+bool mc_wait_xdg_output(struct mc *mc, size_t output_idx, int timeout_ms);
+
 /* Returns the wl_registry global name for output_idx, or 0 if out of range. */
 uint32_t mc_output_global_name(struct mc *mc, size_t output_idx);
 
 /* Returns the wl_registry global name for seat_idx, or 0 if out of range. */
 uint32_t mc_seat_global_name(struct mc *mc, size_t seat_idx);
+
+/* Returns the wl_registry global name advertised for the first global matching kind,
+ * or 0 if no global of that kind was advertised. */
+uint32_t mc_global_name(struct mc *mc, enum mc_obj_kind kind);
+
+/* Returns the number of client destructor requests received on objects bound to
+ * global_name, or 0 if global_name is unknown or was not destroyed. */
+uint32_t mc_global_destroy_count(struct mc *mc, uint32_t global_name);
 
 /* Announces a new custom global over wl_registry.global and returns its global name. */
 uint32_t mc_add_global(struct mc *mc, const char *interface, uint32_t version);
@@ -722,6 +765,23 @@ bool mc_send_output_description(struct mc *mc, size_t output_idx, const char *de
 
 /* Sends wl_output.done on output_idx. */
 bool mc_send_output_done(struct mc *mc, size_t output_idx);
+
+/* Sends zxdg_output_v1.logical_position(x, y) on output_idx. */
+bool mc_send_xdg_output_logical_position(struct mc *mc, size_t output_idx,
+                                         int32_t x, int32_t y);
+
+/* Sends zxdg_output_v1.logical_size(width, height) on output_idx. */
+bool mc_send_xdg_output_logical_size(struct mc *mc, size_t output_idx,
+                                     int32_t width, int32_t height);
+
+/* Sends zxdg_output_v1.done on output_idx. */
+bool mc_send_xdg_output_done(struct mc *mc, size_t output_idx);
+
+/* Sends zxdg_output_v1.name(name) on output_idx. */
+bool mc_send_xdg_output_name(struct mc *mc, size_t output_idx, const char *name);
+
+/* Sends zxdg_output_v1.description(desc) on output_idx. */
+bool mc_send_xdg_output_description(struct mc *mc, size_t output_idx, const char *desc);
 
 /* Sends xdg_surface.configure(serial). */
 bool mc_send_xdg_surface_configure(struct mc *mc, uint32_t xdg_surface_id, uint32_t serial);
@@ -902,6 +962,11 @@ bool mc_send_tablet_frame(struct mc *mc, uint32_t tool_id, uint32_t time_ms);
 /* Sends wl_keyboard.keymap on seat_idx using a memfd containing keymap_str, and caches
  * the compiled keymap for mc_seat_mod_mask(). */
 bool mc_send_keyboard_keymap_str(struct mc *mc, size_t seat_idx, const char *keymap_str);
+
+/* Sends wl_keyboard.keymap on seat_idx using a read-only memfd sealed with
+ * F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL, and caches the compiled
+ * keymap for mc_seat_mod_mask(). */
+bool mc_send_keyboard_keymap_sealed(struct mc *mc, size_t seat_idx, const char *keymap_str);
 
 /* Compiles an XKB keymap from RMLVO names and sends it via wl_keyboard.keymap on seat_idx. */
 bool mc_send_keyboard_keymap_rmlvo(struct mc *mc, size_t seat_idx,

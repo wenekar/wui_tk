@@ -100,6 +100,7 @@ if has_wayland
         'state', 'clipboard', 'drop', 'keyboard', 'modifiers', 'input',
         'tablet', 'cursor', 'relative_pointer', 'app_input',
         'popup_positioner', 'surface_lifetime', 'timestamp', 'monitors',
+        'stage6_protocols',
     ] + repro_wayland
     foreach unit : wayland_units
         exe = executable('yasl-' + unit + '-wayland-test', 'wayland/test_' + unit + '.c',

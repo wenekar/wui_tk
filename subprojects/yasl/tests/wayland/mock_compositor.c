@@ -144,6 +144,12 @@ enum {
     EV_PRESENTATION_FB_SYNC_OUTPUT = 0,
     EV_PRESENTATION_FB_PRESENTED = 1,
     EV_PRESENTATION_FB_DISCARDED = 2,
+
+    EV_XDG_OUTPUT_LOGICAL_POSITION = 0,
+    EV_XDG_OUTPUT_LOGICAL_SIZE = 1,
+    EV_XDG_OUTPUT_DONE = 2,
+    EV_XDG_OUTPUT_NAME = 3,
+    EV_XDG_OUTPUT_DESCRIPTION = 4,
 };
 
 struct mc_live_obj {
@@ -161,6 +167,7 @@ struct mc_global {
     enum mc_obj_kind kind;
     size_t aux_idx;
     uint32_t bound_id;
+    uint32_t destroy_count;
     bool removed;
 };
 
@@ -168,6 +175,7 @@ struct mc_output {
     uint32_t global_name;
     uint32_t bound_id;
     uint32_t bound_version;
+    uint32_t xdg_output_id;
     int32_t x, y;
     int32_t width, height;
     int32_t refresh_mhz;
@@ -209,6 +217,12 @@ struct mc_surface {
 struct mc_positioner_rec {
     uint32_t obj_id;
     struct mc_positioner_state state;
+};
+
+struct mc_buffer_rec {
+    uint32_t buffer_id;
+    int32_t width;
+    int32_t height;
 };
 
 struct mc_offer {
@@ -283,6 +297,9 @@ struct mc {
 
     struct mc_positioner_rec *positioners;
     size_t npositioners, cap_positioners;
+
+    struct mc_buffer_rec *buffers;
+    size_t nbuffers, cap_buffers;
 
     struct mc_offer *offers;
     size_t noffers, cap_offers;
@@ -428,6 +445,15 @@ static struct mc_live_obj *mc_obj_get_locked(struct mc *mc, uint32_t id)
 
 static void mc_obj_destroy_locked(struct mc *mc, uint32_t id)
 {
+    if (id != 0) {
+        for (size_t i = 0; i < mc->nglobals; i++) {
+            if (mc->globals[i].bound_id == id) {
+                mc->globals[i].destroy_count++;
+                mc->globals[i].bound_id = 0;
+                break;
+            }
+        }
+    }
     struct mc_live_obj *slot = mc_obj_slot_locked(mc, id, false);
     if (slot) {
         if (slot->fd >= 0)
@@ -575,6 +601,25 @@ static size_t mc_add_positioner_locked(struct mc *mc, uint32_t pos_id)
     }
     size_t idx = mc->npositioners++;
     mc->positioners[idx] = (struct mc_positioner_rec){.obj_id = pos_id};
+    return idx;
+}
+
+static size_t mc_add_buffer_locked(struct mc *mc, uint32_t buffer_id,
+                                   int32_t width, int32_t height)
+{
+    if (mc->nbuffers == mc->cap_buffers) {
+        size_t cap = mc->cap_buffers ? mc->cap_buffers * 2 : 16;
+        struct mc_buffer_rec *arr = realloc(mc->buffers, cap * sizeof(*arr));
+        assert(arr);
+        mc->buffers = arr;
+        mc->cap_buffers = cap;
+    }
+    size_t idx = mc->nbuffers++;
+    mc->buffers[idx] = (struct mc_buffer_rec){
+        .buffer_id = buffer_id,
+        .width = width,
+        .height = height,
+    };
     return idx;
 }
 
@@ -729,6 +774,10 @@ static void mc_populate_globals_locked(struct mc *mc)
         mc_append_global_locked(mc, "zwp_linux_dmabuf_v1", 4, MC_OBJ_UNKNOWN_GLOBAL, 0);
     if (c->advertise_wl_drm)
         mc_append_global_locked(mc, "wl_drm", 2, MC_OBJ_UNKNOWN_GLOBAL, 0);
+    if (c->advertise_xdg_output) {
+        uint32_t xo_ver = c->xdg_output_version ? c->xdg_output_version : 3;
+        mc_append_global_locked(mc, "zxdg_output_manager_v1", xo_ver, MC_OBJ_XDG_OUTPUT_MGR, 0);
+    }
     for (size_t i = 0; i < c->extra_global_count && i < MC_MAX_EXTRA_GLOBALS; i++) {
         if (c->extra_globals[i].interface) {
             mc_append_global_locked(mc, c->extra_globals[i].interface,
@@ -964,8 +1013,11 @@ static void mc_handle_message_locked(struct mc *mc, uint32_t obj_id, uint16_t op
 
     case MC_OBJ_SHM_POOL:
         if (opcode == 0 && args_len >= 24) { /* create_buffer */
-            uint32_t buf_id = wire_u32(args);
-            mc_obj_set_locked(mc, buf_id, MC_OBJ_BUFFER, 1, obj_id, 0, -1);
+            uint32_t buf_id = wire_u32(args + 0);
+            int32_t bw = wire_i32(args + 8);
+            int32_t bh = wire_i32(args + 12);
+            size_t bidx = mc_add_buffer_locked(mc, buf_id, bw, bh);
+            mc_obj_set_locked(mc, buf_id, MC_OBJ_BUFFER, 1, obj_id, bidx, -1);
         } else if (opcode == 1) { /* destroy */
             mc_obj_destroy_locked(mc, obj_id);
         }
@@ -1904,6 +1956,28 @@ static void mc_handle_message_locked(struct mc *mc, uint32_t obj_id, uint16_t op
         }
         break;
 
+    case MC_OBJ_XDG_OUTPUT_MGR:
+        if (opcode == MC_OP_XDG_OUTPUT_MGR_DESTROY) {
+            mc_obj_destroy_locked(mc, obj_id);
+        } else if (opcode == MC_OP_XDG_OUTPUT_MGR_GET_XDG_OUTPUT && args_len >= 8) {
+            uint32_t xo_id = wire_u32(args + 0);
+            uint32_t out_id = wire_u32(args + 4);
+            struct mc_live_obj *oobj = mc_obj_get_locked(mc, out_id);
+            size_t oidx = (oobj && oobj->kind == MC_OBJ_OUTPUT) ? oobj->aux_idx : SIZE_MAX;
+            mc_obj_set_locked(mc, xo_id, MC_OBJ_XDG_OUTPUT, obj->version, out_id, oidx, -1);
+            if (oidx < mc->noutputs)
+                mc->outputs[oidx].xdg_output_id = xo_id;
+        }
+        break;
+
+    case MC_OBJ_XDG_OUTPUT:
+        if (opcode == MC_OP_XDG_OUTPUT_DESTROY) {
+            if (aux_idx < mc->noutputs && mc->outputs[aux_idx].xdg_output_id == obj_id)
+                mc->outputs[aux_idx].xdg_output_id = 0;
+            mc_obj_destroy_locked(mc, obj_id);
+        }
+        break;
+
     case MC_OBJ_SYSTEM_BELL:
         if (opcode == 0)
             mc_obj_destroy_locked(mc, obj_id);
@@ -2289,6 +2363,7 @@ void mc_stop(struct mc *mc)
     free(mc->outputs);
     free(mc->globals);
     free(mc->positioners);
+    free(mc->buffers);
     free(mc->tools);
     free(mc->reqs);
 
@@ -2367,12 +2442,16 @@ int mc_prepare_reconnect(struct mc *mc)
     mc->registry_id = 0;
     mc->wm_base_id = 0;
     mc->presentation_id = 0;
-    for (size_t i = 0; i < mc->nglobals; i++)
+    for (size_t i = 0; i < mc->nglobals; i++) {
         mc->globals[i].bound_id = 0;
+        mc->globals[i].destroy_count = 0;
+    }
     for (size_t i = 0; i < mc->noutputs; i++) {
         mc->outputs[i].bound_id = 0;
         mc->outputs[i].bound_version = 0;
+        mc->outputs[i].xdg_output_id = 0;
     }
+    mc->nbuffers = 0;
     for (size_t i = 0; i < mc->nseats; i++) {
         uint32_t gname = mc->seats[i].info.global_name;
         mc->seats[i].info = (struct mc_seat_info){.global_name = gname};
@@ -2647,6 +2726,27 @@ uint32_t mc_surface_buffer_at(struct mc *mc, uint32_t surface_id, size_t commit_
     return buf;
 }
 
+bool mc_get_buffer_size(struct mc *mc, uint32_t buffer_id,
+                        int32_t *width_out, int32_t *height_out)
+{
+    if (!mc || !buffer_id)
+        return false;
+    pthread_mutex_lock(&mc->mu);
+    bool found = false;
+    for (size_t i = mc->nbuffers; i > 0; i--) {
+        if (mc->buffers[i - 1].buffer_id == buffer_id) {
+            if (width_out)
+                *width_out = mc->buffers[i - 1].width;
+            if (height_out)
+                *height_out = mc->buffers[i - 1].height;
+            found = true;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&mc->mu);
+    return found;
+}
+
 bool mc_get_seat(struct mc *mc, size_t seat_idx, struct mc_seat_info *out)
 {
     if (!mc || !out)
@@ -2849,6 +2949,34 @@ uint32_t mc_output_id(struct mc *mc, size_t output_idx)
     return id;
 }
 
+uint32_t mc_xdg_output_id(struct mc *mc, size_t output_idx)
+{
+    if (!mc)
+        return 0;
+    pthread_mutex_lock(&mc->mu);
+    uint32_t id = output_idx < mc->noutputs ? mc->outputs[output_idx].xdg_output_id : 0;
+    pthread_mutex_unlock(&mc->mu);
+    return id;
+}
+
+bool mc_wait_xdg_output(struct mc *mc, size_t output_idx, int timeout_ms)
+{
+    if (!mc)
+        return false;
+    struct timespec dl = mc_deadline_ts(timeout_ms);
+    pthread_mutex_lock(&mc->mu);
+    for (;;) {
+        if (output_idx < mc->noutputs && mc->outputs[output_idx].xdg_output_id != 0) {
+            pthread_mutex_unlock(&mc->mu);
+            return true;
+        }
+        if (mc->stopping || pthread_cond_timedwait(&mc->cv, &mc->mu, &dl) == ETIMEDOUT) {
+            pthread_mutex_unlock(&mc->mu);
+            return false;
+        }
+    }
+}
+
 uint32_t mc_output_global_name(struct mc *mc, size_t output_idx)
 {
     if (!mc)
@@ -2867,6 +2995,38 @@ uint32_t mc_seat_global_name(struct mc *mc, size_t seat_idx)
     uint32_t name = seat_idx < mc->nseats ? mc->seats[seat_idx].info.global_name : 0;
     pthread_mutex_unlock(&mc->mu);
     return name;
+}
+
+uint32_t mc_global_name(struct mc *mc, enum mc_obj_kind kind)
+{
+    if (!mc || kind == MC_OBJ_NONE)
+        return 0;
+    pthread_mutex_lock(&mc->mu);
+    uint32_t name = 0;
+    for (size_t i = 0; i < mc->nglobals; i++) {
+        if (mc->globals[i].kind == kind) {
+            name = mc->globals[i].name;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&mc->mu);
+    return name;
+}
+
+uint32_t mc_global_destroy_count(struct mc *mc, uint32_t global_name)
+{
+    if (!mc || !global_name)
+        return 0;
+    pthread_mutex_lock(&mc->mu);
+    uint32_t count = 0;
+    for (size_t i = 0; i < mc->nglobals; i++) {
+        if (mc->globals[i].name == global_name) {
+            count = mc->globals[i].destroy_count;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&mc->mu);
+    return count;
 }
 
 uint32_t mc_add_global(struct mc *mc, const char *interface, uint32_t version)
@@ -3061,6 +3221,95 @@ bool mc_send_output_done(struct mc *mc, size_t output_idx)
     if (output_idx < mc->noutputs && mc->outputs[output_idx].bound_id)
         ok = mc_send_raw_locked(mc, mc->outputs[output_idx].bound_id, EV_OUTPUT_DONE, NULL, 0, -1);
     pthread_mutex_unlock(&mc->mu);
+    return ok;
+}
+
+bool mc_send_xdg_output_logical_position(struct mc *mc, size_t output_idx,
+                                         int32_t x, int32_t y)
+{
+    if (!mc)
+        return false;
+    uint8_t args[8];
+    wire_write_i32(args + 0, x);
+    wire_write_i32(args + 4, y);
+    pthread_mutex_lock(&mc->mu);
+    bool ok = false;
+    if (output_idx < mc->noutputs && mc->outputs[output_idx].xdg_output_id)
+        ok = mc_send_raw_locked(mc, mc->outputs[output_idx].xdg_output_id,
+                                EV_XDG_OUTPUT_LOGICAL_POSITION, args, sizeof(args), -1);
+    pthread_mutex_unlock(&mc->mu);
+    return ok;
+}
+
+bool mc_send_xdg_output_logical_size(struct mc *mc, size_t output_idx,
+                                     int32_t width, int32_t height)
+{
+    if (!mc)
+        return false;
+    uint8_t args[8];
+    wire_write_i32(args + 0, width);
+    wire_write_i32(args + 4, height);
+    pthread_mutex_lock(&mc->mu);
+    bool ok = false;
+    if (output_idx < mc->noutputs && mc->outputs[output_idx].xdg_output_id)
+        ok = mc_send_raw_locked(mc, mc->outputs[output_idx].xdg_output_id,
+                                EV_XDG_OUTPUT_LOGICAL_SIZE, args, sizeof(args), -1);
+    pthread_mutex_unlock(&mc->mu);
+    return ok;
+}
+
+bool mc_send_xdg_output_done(struct mc *mc, size_t output_idx)
+{
+    if (!mc)
+        return false;
+    pthread_mutex_lock(&mc->mu);
+    bool ok = false;
+    if (output_idx < mc->noutputs && mc->outputs[output_idx].xdg_output_id)
+        ok = mc_send_raw_locked(mc, mc->outputs[output_idx].xdg_output_id,
+                                EV_XDG_OUTPUT_DONE, NULL, 0, -1);
+    pthread_mutex_unlock(&mc->mu);
+    return ok;
+}
+
+bool mc_send_xdg_output_name(struct mc *mc, size_t output_idx, const char *name)
+{
+    if (!mc || !name)
+        return false;
+    size_t need = 4 + wire_pad4(strlen(name) + 1);
+    uint8_t stack[128];
+    uint8_t *buf = need <= sizeof(stack) ? stack : malloc(need);
+    if (!buf)
+        return false;
+    size_t len = wire_put_string(buf, name);
+    pthread_mutex_lock(&mc->mu);
+    bool ok = false;
+    if (output_idx < mc->noutputs && mc->outputs[output_idx].xdg_output_id)
+        ok = mc_send_raw_locked(mc, mc->outputs[output_idx].xdg_output_id,
+                                EV_XDG_OUTPUT_NAME, buf, len, -1);
+    pthread_mutex_unlock(&mc->mu);
+    if (buf != stack)
+        free(buf);
+    return ok;
+}
+
+bool mc_send_xdg_output_description(struct mc *mc, size_t output_idx, const char *desc)
+{
+    if (!mc || !desc)
+        return false;
+    size_t need = 4 + wire_pad4(strlen(desc) + 1);
+    uint8_t stack[128];
+    uint8_t *buf = need <= sizeof(stack) ? stack : malloc(need);
+    if (!buf)
+        return false;
+    size_t len = wire_put_string(buf, desc);
+    pthread_mutex_lock(&mc->mu);
+    bool ok = false;
+    if (output_idx < mc->noutputs && mc->outputs[output_idx].xdg_output_id)
+        ok = mc_send_raw_locked(mc, mc->outputs[output_idx].xdg_output_id,
+                                EV_XDG_OUTPUT_DESCRIPTION, buf, len, -1);
+    pthread_mutex_unlock(&mc->mu);
+    if (buf != stack)
+        free(buf);
     return ok;
 }
 
@@ -3855,10 +4104,11 @@ bool mc_send_tablet_frame(struct mc *mc, uint32_t tool_id, uint32_t time_ms)
 }
 
 static bool mc_send_keymap_fd(struct mc *mc, size_t seat_idx, const char *str,
-                              struct xkb_keymap *compiled)
+                              struct xkb_keymap *compiled, bool sealed)
 {
     size_t size = strlen(str) + 1;
-    int fd = memfd_create("mc-keymap", MFD_CLOEXEC);
+    int fd = memfd_create(sealed ? "keymap" : "mc-keymap",
+                          sealed ? (MFD_CLOEXEC | MFD_ALLOW_SEALING) : MFD_CLOEXEC);
     if (fd < 0)
         return false;
     size_t off = 0;
@@ -3871,6 +4121,25 @@ static bool mc_send_keymap_fd(struct mc *mc, size_t seat_idx, const char *str,
             return false;
         }
         off += (size_t)n;
+    }
+
+    int send_fd = fd;
+    if (sealed) {
+        if (lseek(fd, 0, SEEK_SET) != 0 ||
+            fcntl(fd, F_ADD_SEALS,
+                  F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL) < 0) {
+            close(fd);
+            return false;
+        }
+        /* Reopen through /proc/self/fd as read-only so the descriptor matches
+         * sealed read-only keymaps sent by compositors under wl_keyboard v7+. */
+        char proc_path[64];
+        snprintf(proc_path, sizeof(proc_path), "/proc/self/fd/%d", fd);
+        int ro_fd = open(proc_path, O_RDONLY | O_CLOEXEC);
+        if (ro_fd >= 0) {
+            close(fd);
+            send_fd = ro_fd;
+        }
     }
 
     uint8_t args[8];
@@ -3886,10 +4155,10 @@ static bool mc_send_keymap_fd(struct mc *mc, size_t seat_idx, const char *str,
             mc->seats[seat_idx].last_keymap = xkb_keymap_ref(compiled);
         }
         ok = mc_send_raw_locked(mc, mc->seats[seat_idx].info.keyboard_id,
-                                EV_KEYBOARD_KEYMAP, args, sizeof(args), fd);
+                                EV_KEYBOARD_KEYMAP, args, sizeof(args), send_fd);
     }
     pthread_mutex_unlock(&mc->mu);
-    close(fd);
+    close(send_fd);
     return ok;
 }
 
@@ -3899,7 +4168,19 @@ bool mc_send_keyboard_keymap_str(struct mc *mc, size_t seat_idx, const char *key
         return false;
     struct xkb_keymap *km = xkb_keymap_new_from_string(
         mc->xkb_ctx, keymap_str, XKB_KEYMAP_FORMAT_TEXT_V1, XKB_KEYMAP_COMPILE_NO_FLAGS);
-    bool ok = mc_send_keymap_fd(mc, seat_idx, keymap_str, km);
+    bool ok = mc_send_keymap_fd(mc, seat_idx, keymap_str, km, false);
+    if (km)
+        xkb_keymap_unref(km);
+    return ok;
+}
+
+bool mc_send_keyboard_keymap_sealed(struct mc *mc, size_t seat_idx, const char *keymap_str)
+{
+    if (!mc || !keymap_str)
+        return false;
+    struct xkb_keymap *km = xkb_keymap_new_from_string(
+        mc->xkb_ctx, keymap_str, XKB_KEYMAP_FORMAT_TEXT_V1, XKB_KEYMAP_COMPILE_NO_FLAGS);
+    bool ok = mc_send_keymap_fd(mc, seat_idx, keymap_str, km, true);
     if (km)
         xkb_keymap_unref(km);
     return ok;
@@ -3928,7 +4209,7 @@ bool mc_send_keyboard_keymap_rmlvo(struct mc *mc, size_t seat_idx,
         xkb_keymap_unref(km);
         return false;
     }
-    bool ok = mc_send_keymap_fd(mc, seat_idx, str, km);
+    bool ok = mc_send_keymap_fd(mc, seat_idx, str, km, false);
     free(str);
     xkb_keymap_unref(km);
     return ok;
