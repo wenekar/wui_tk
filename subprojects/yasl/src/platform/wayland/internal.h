@@ -3,7 +3,6 @@
 
 #define _GNU_SOURCE
 
-#include "api.h"
 #include "common/backend.h"
 #include "common/scale.h"
 #include "common/timing.h"
@@ -33,6 +32,7 @@
 
 #include <fcntl.h>
 #include <limits.h>
+#include <math.h>
 #include <poll.h>
 #include <pthread.h>
 #include <time.h>
@@ -122,6 +122,37 @@ struct conn_drag {
     uint32_t scale_120;
     bool dropped;
     bool carrying;
+};
+
+struct tablet_tool {
+    struct tablet_tool *next;
+    struct seat *seat;
+    struct zwp_tablet_tool_v2 *proxy;
+    struct wp_cursor_shape_device_v1 *shape_dev;
+    uint64_t device_id, tool_id;
+    double x, y;
+    double pressure, tilt_x, tilt_y, rotation, distance, tangential, wheel_degrees;
+    uint32_t proximity_serial;
+    uint32_t axes_valid, axes_changed, capability_mask;
+    unsigned changed_button;
+    uint8_t pending_actions[8], pending_buttons[8];
+    bool pending_contacts[8];
+    uint8_t pending_action_count;
+    uint8_t kind;
+    bool in_contact, pen_in_proximity;
+    bool eraser;
+    bool awaiting_motion;
+};
+
+struct tablet_device {
+    struct tablet_device *next;
+    struct zwp_tablet_v2 *proxy;
+    uint64_t id;
+};
+
+struct tablet_pad {
+    struct tablet_pad *next;
+    struct zwp_tablet_pad_v2 *proxy;
 };
 
 #define SEAT_TOUCH_POINTS 10
@@ -406,15 +437,113 @@ struct wayland_surface {
 };
 
 
-bool buffer_size(int width, int height, size_t *bytes);
-int  buffer_reserve(struct wayland_surface *w, struct buffer *b, size_t needed);
-void buffer_destroy(struct buffer *b);
-int  buffer_pick_free_index(const struct buffer *bufs, int cur);
-int  buffer_prepare(struct wayland_surface *w, struct buffer *b, int width, int height,
-                    const struct wl_buffer_listener *listener);
-int  apply_pending_geometry(struct wayland_surface *w);
-int  surface_apply_configure(struct wayland_surface *w, struct xdg_surface *xdg_surface, uint32_t serial);
+/* Vtable entry points implemented across Wayland modules and wired in display.c. */
+struct yasl_private_display *wayland_display_open(struct yasl_loop *loop,
+                                                  const struct yasl_private_display_spec *spec);
+void wayland_display_close(struct yasl_private_display *d);
+uint32_t wayland_display_caps(const struct yasl_private_display *d);
+bool wayland_display_prepare(struct yasl_private_display *d);
+void wayland_display_check(struct yasl_private_display *d);
+int wayland_display_double_click_ms(const struct yasl_private_display *d);
+void *wayland_display_get_native_handle(struct yasl_private_display *d);
+int conn_display_monitors(struct yasl_private_display *base, struct yasl_monitor_info *out, int capacity);
+bool wayland_display_copy_text(struct yasl_private_display *d, enum yasl_private_selection sel, const char *text);
+bool wayland_display_request_paste(struct yasl_private_display *d, enum yasl_private_selection sel,
+                                   struct yasl_surface *target, uint64_t request_id);
+bool wayland_display_drag_start(struct yasl_private_display *d, struct yasl_surface *origin,
+                                const struct yasl_private_drag_image *image,
+                                const struct yasl_private_drag_listener *l, void *ud);
+void wayland_display_drag_cancel(struct yasl_private_display *d);
+
+struct yasl_surface *wayland_surface_create_toplevel(struct yasl_private_display *d,
+                                                     const struct yasl_private_window_spec *spec,
+                                                     void *graphics_device);
+struct yasl_surface *wayland_surface_create_popup(struct yasl_surface *parent,
+                                                  const struct yasl_private_popup_spec *spec);
+bool wayland_surface_popup_reposition(struct yasl_surface *popup,
+                                      const struct yasl_private_popup_spec *spec);
+void wayland_surface_destroy(struct yasl_surface *s);
+struct input_queue *wayland_surface_input_queue(struct yasl_surface *s);
+bool wayland_surface_set_size(struct yasl_surface *s, struct yasl_private_vector2i size);
+bool wayland_surface_set_fullscreen(struct yasl_surface *s, bool enabled);
+bool wayland_surface_set_maximized(struct yasl_surface *s, bool enabled);
+bool wayland_surface_minimize(struct yasl_surface *s);
+void wayland_surface_set_title(struct yasl_surface *s, const char *title);
+void wayland_surface_schedule_redraw(struct yasl_surface *s);
+bool wayland_surface_frame_in_flight(const struct yasl_surface *s);
+bool wayland_surface_cpu_acquire(struct yasl_surface *s, struct yasl_private_framebuffer *out);
+bool wayland_surface_cpu_commit(struct yasl_surface *s, const struct yasl_private_framebuffer *fb,
+                                const struct yasl_private_damage_list *damage);
+void wayland_surface_cpu_discard(struct yasl_surface *s);
+bool wayland_surface_set_pointer_mode(struct yasl_surface *s, enum yasl_private_pointer_mode mode);
+struct yasl_private_geometry wayland_surface_geometry(const struct yasl_surface *s);
+struct yasl_private_timing wayland_surface_timing(const struct yasl_surface *s);
+void wayland_surface_set_cursor(struct yasl_surface *s, enum yasl_private_cursor cursor);
+void wayland_surface_set_background_color(struct yasl_surface *s, uint32_t bg);
+const char *wayland_surface_ime_preedit(const struct yasl_surface *s);
+bool wayland_surface_ime_preedit_cursor(const struct yasl_surface *s, int *begin, int *end);
+void wayland_surface_set_ime_caret(struct yasl_surface *s, struct yasl_private_rect2i caret);
+bool wayland_surface_update_text_input(struct yasl_surface *s);
+bool wayland_surface_drag_carry(struct yasl_surface *s, struct yasl_private_vector2i offset);
+bool wayland_surface_place_under_pointer(struct yasl_surface *s, struct yasl_private_vector2i at);
+bool wayland_surface_read_pixels(struct yasl_surface *s, uint32_t *out, size_t cap,
+                                 struct yasl_private_vector2i *size);
+void *wayland_surface_get_native_handle(struct yasl_surface *s);
+
+#if YASL_HAS_WAYLAND_EGL
+struct yasl_surface *wayland_surface_create_gl(struct yasl_private_display *d,
+                                               const struct yasl_private_window_spec *spec,
+                                               const int *attribs, struct yasl_surface *share);
+bool wayland_gl_make_current(struct yasl_private_display *d, struct yasl_surface *s);
+yasl_private_gl_proc wayland_gl_get_proc_address(struct yasl_private_display *d, const char *name);
+bool wayland_gl_swap_interval(struct yasl_private_display *d, struct yasl_surface *s, int interval);
+bool wayland_gl_swap_buffers(struct yasl_private_display *d, struct yasl_surface *s);
+bool wayland_egl_ensure(struct wayland_display *d);
+void wayland_egl_display_release(struct wayland_display *d);
+void wayland_egl_surface_release(struct wayland_surface *w);
+void wayland_egl_window_resize(struct wayland_surface *w, int width, int height);
+bool surface_build_gl(struct wayland_surface *w);
+#endif
+
+/* Display and connection helpers (display.c). */
+void wayland_conn_flush(struct wayland_display *c);
+void display_arm(struct wayland_display *c);
+void display_cancel_read(struct wayland_display *c);
+void display_leave(struct wayland_display *c);
+void display_flush_surfaces(struct wayland_display *c);
+struct wayland_surface *display_find_surface(struct wayland_display *c, struct wl_surface *wl);
+
+/* Output and presentation clock helpers (output.c). */
+void output_bind(struct wayland_display *c, struct wl_registry *registry, uint32_t name, uint32_t version);
+bool output_remove(struct wayland_display *c, uint32_t name);
+uint64_t conn_output_mask(const struct wayland_display *c, const struct wl_output *proxy);
+void conn_destroy_outputs(struct wayland_display *c);
+void surface_follow_outputs(struct wayland_surface *w);
+uint64_t conn_pres_to_mono(const struct wayland_display *c, uint64_t ns);
+uint64_t conn_mono_to_pres(const struct wayland_display *c, uint64_t ns);
+extern const struct wp_presentation_listener presentation_listener;
+
+/* Surface, shell, and popup helpers (surface.c, popup.c). */
+int surface_build_toplevel(struct wayland_surface *w, bool fullscreen);
+void surface_release_native(struct wayland_surface *w);
+void surface_fail(struct wayland_surface *w);
+void surface_apply_size_limits(struct wayland_surface *w);
+int surface_init_scaling(struct wayland_surface *w);
+void surface_update_opaque_region(struct wayland_surface *w);
+int apply_pending_geometry(struct wayland_surface *w);
+int surface_apply_configure(struct wayland_surface *w, struct xdg_surface *xdg_surface, uint32_t serial);
 bool popup_apply_pending_spec(struct wayland_surface *w);
+extern const struct xdg_surface_listener shell_surface_listener;
+extern const struct xdg_wm_base_listener wm_base_listener;
+
+/* SHM buffer, frame callback, and presentation feedback helpers (buffer.c). */
+bool buffer_size(int width, int height, size_t *bytes);
+void buffer_destroy(struct buffer *b);
+int buffer_pick_free_index(const struct buffer *bufs, int cur);
+bool wayland_surface_arm_frame(struct wayland_surface *w);
+void surface_feedback_destroy(struct wayland_surface *w);
+void surface_feedback_rollback(struct wayland_surface *w, struct latency_feedback *previous);
+void surface_request_presentation_feedback(struct wayland_surface *w);
 
 static inline void wl_damage_list(struct wl_surface *s, const struct yasl_private_damage_list *d)
 {
@@ -428,31 +557,6 @@ static inline void wl_damage_list(struct wl_surface *s, const struct yasl_privat
                                  d->rects[i].width, d->rects[i].height);
 }
 
-void surface_update_opaque_region(struct wayland_surface *w);
-int  surface_init_scaling(struct wayland_surface *w);
-
-uint64_t conn_output_mask(const struct wayland_display *c, const struct wl_output *proxy);
-/* Fills the monitors of the display from its outputs. Returns the count. */
-int conn_display_monitors(struct yasl_private_display *base, struct yasl_monitor_info *out, int capacity);
-void     conn_destroy_outputs(struct wayland_display *c);
-void     surface_follow_outputs(struct wayland_surface *w);
-uint64_t conn_pres_to_mono(const struct wayland_display *c, uint64_t ns);
-uint64_t conn_mono_to_pres(const struct wayland_display *c, uint64_t ns);
-void wayland_conn_flush(struct wayland_display *c);
-bool wayland_surface_arm_frame(struct wayland_surface *w);
-void surface_fail(struct wayland_surface *w);
-void display_leave(struct wayland_display *c);
-/* Native objects of a toplevel: built at creation and again after a reconnect. */
-int  surface_build_toplevel(struct wayland_surface *w, bool fullscreen);
-void surface_release_native(struct wayland_surface *w);
-#if YASL_HAS_WAYLAND_EGL
-bool wayland_egl_ensure(struct wayland_display *d);
-void wayland_egl_display_release(struct wayland_display *d);
-void wayland_egl_surface_release(struct wayland_surface *w);
-void wayland_egl_window_resize(struct wayland_surface *w, int width, int height);
-bool surface_build_gl(struct wayland_surface *w);
-#endif
-
 static inline struct wayland_surface *surface_root(struct wayland_surface *w)
 {
     while (w && w->parent)
@@ -460,56 +564,77 @@ static inline struct wayland_surface *surface_root(struct wayland_surface *w)
     return w;
 }
 
+static inline struct yasl_private_vector2d device_precise(const struct wayland_surface *w,
+                                                          wl_fixed_t x, wl_fixed_t y)
+{
+    return (struct yasl_private_vector2d){
+        .x = wl_fixed_to_double(x) * w->scale_factor,
+        .y = wl_fixed_to_double(y) * w->scale_factor,
+    };
+}
+
+static inline struct yasl_private_vector2i device_round(struct yasl_private_vector2d p)
+{
+    return (struct yasl_private_vector2i){.x = (int)lrint(p.x), .y = (int)lrint(p.y)};
+}
+
+/* Drag and clipboard callbacks (drag.c, clipboard.c). */
 void conn_drag_end(struct wayland_display *c);
-/* Reports a drop hover on `on`. `mime` is the picked drop type, or NULL. */
 void conn_drop_target(struct wayland_display *c, enum yasl_private_drop_event ev,
                       struct wl_surface *on, double x, double y, const char *mime);
 void conn_drag_target(struct wayland_display *c, enum yasl_private_drag_event ev,
                       struct wl_surface *on, double x, double y);
 
+/* Seat, pointer, cursor, touch, and tablet helpers (seat.c, pointer.c, cursor.c, touch.c, tablet.c). */
 void seat_bind(struct wayland_display *c, struct wl_registry *registry,
                uint32_t name, uint32_t version);
 bool seat_remove(struct wayland_display *c, uint32_t name);
 void seat_destroy(struct seat *s);
 void seat_note_input(struct seat *s, uint32_t serial);
-/* Serial of the latest press while a pointer button, tablet tip, or touch
- * contact is down, else 0. */
 uint32_t seat_held_press_serial(const struct seat *s);
-/* Locks the pointer through the seat that last delivered input, or any seat with a pointer. */
-void surface_lock_preferred(struct wayland_surface *w);
+void seat_clear_press_if_idle(struct seat *s);
 void seat_ensure_text_input(struct seat *s);
 void seat_forget_surface(struct seat *s, struct wayland_surface *w);
 void seat_clipboard_ensure(struct seat *s);
-int  display_input_init(struct wayland_display *c);
-extern const struct wl_seat_listener seat_listener;
+int display_input_init(struct wayland_display *c);
+void push_pointer_at(struct seat *s, struct wayland_surface *w,
+                     enum yasl_private_event_type type,
+                     struct yasl_private_pointer_event ev, uint64_t time_ns);
+void push_pointer(struct seat *s, struct wayland_surface *w,
+                  enum yasl_private_event_type type, struct yasl_private_pointer_event ev);
 
+void press_queue_push(struct press_queue *q, struct pending_press ev);
+void press_queue_forget(struct press_queue *q, struct wayland_surface *w);
+void press_queue_clear(struct press_queue *q);
+void seat_pointer_reset(struct seat *s);
+void seat_lock_surfaces(struct seat *s);
+void surface_lock_preferred(struct wayland_surface *w);
+void surface_unlock_pointer(struct wayland_surface *w);
+extern const struct wl_pointer_listener pointer_listener;
+extern const struct zwp_relative_pointer_v1_listener relative_pointer_listener;
+
+void surface_init_cursor(struct wayland_display *c);
+void seat_set_cursor(struct seat *s, struct wayland_surface *w);
+void tool_set_cursor(struct tablet_tool *t, enum yasl_private_cursor shape);
+void wayland_surface_refresh_cursor(struct wayland_surface *w);
+
+extern const struct wl_touch_listener touch_listener;
+
+void seat_destroy_tablet(struct seat *s);
+extern const struct zwp_tablet_seat_v2_listener tablet_seat_listener;
+
+/* Keyboard and IME helpers (keyboard.c, ime.c). */
 void keyboard_repeat_stop(struct seat *s);
 void keyboard_repeat_sync(struct seat *s);
-int  keyboard_repeat_init(struct seat *s);
+int keyboard_repeat_init(struct seat *s);
 void keyboard_settle_focus(struct wayland_display *c);
 bool conn_keyboard_on(const struct wayland_display *c, const struct wayland_surface *w,
                       const struct seat *except);
 extern const struct wl_keyboard_listener keyboard_listener;
-int  seat_modifiers(struct seat *s);
-
-void surface_init_cursor(struct wayland_display *c);
-void seat_destroy_tablet(struct seat *s);
-void seat_pointer_reset(struct seat *s);
-void surface_unlock_pointer(struct wayland_surface *w);
+int seat_modifiers(struct seat *s);
+void keyboard_text_reset(struct seat *s);
 
 extern const struct zwp_text_input_v3_listener text_input_listener;
 void ime_reset(struct wayland_surface *w);
-void keyboard_text_reset(struct seat *s);
-bool wayland_surface_update_text_input(struct wayland_surface *w);
-
-int  surface_init_shell(struct wayland_surface *w, const char *title);
-extern const struct xdg_surface_listener shell_surface_listener;
-extern const struct wl_registry_listener registry_listener;
-
-void surface_feedback_destroy(struct wayland_surface *w);
-void surface_feedback_rollback(struct wayland_surface *w, struct latency_feedback *previous);
-void surface_request_presentation_feedback(struct wayland_surface *w);
-
-void wayland_surface_refresh_cursor(struct wayland_surface *w);
 
 #endif

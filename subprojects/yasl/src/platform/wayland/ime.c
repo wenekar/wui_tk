@@ -4,6 +4,14 @@
 #include <errno.h>
 
 #define IME_TEXT_MAX (256u * 1024)
+#define IME_SURROUNDING_MAX 4000u
+
+static bool is_utf8_cont(char c) { return ((unsigned char)c & 0xc0) == 0x80; }
+
+static struct wayland_surface *ime_active_surface(struct seat *s)
+{
+    return s->ime_focus && s->ime_focus->base.text_input_active ? s->ime_focus : NULL;
+}
 
 static void show_preedit(struct wayland_surface *w, char *text, int begin, int end,
                          uint64_t revision, uint64_t generation)
@@ -14,29 +22,21 @@ static void show_preedit(struct wayland_surface *w, char *text, int begin, int e
                     revision != w->ime_shown_revision || generation != w->ime_shown_generation);
     free(w->ime_shown);
     w->ime_shown = text;
-    w->ime_shown_begin = begin;
-    w->ime_shown_end = end;
-    w->ime_shown_revision = revision;
-    w->ime_shown_generation = generation;
-    if (changed) {
-        yasl_private_surface_notify_composition_at(&w->base, w->ime_shown,
-                w->ime_shown_begin, w->ime_shown_end, revision, generation);
-        wayland_surface_schedule_redraw(w);
-    }
+    w->ime_shown_begin = begin; w->ime_shown_end = end;
+    w->ime_shown_revision = revision; w->ime_shown_generation = generation;
+    if (!changed) return;
+    yasl_private_surface_notify_composition_at(&w->base, text, begin, end, revision, generation);
+    wayland_surface_schedule_redraw(&w->base);
 }
 
 void ime_reset(struct wayland_surface *w)
 {
-    free(w->ime_preedit);
-    w->ime_preedit = NULL;
-    free(w->ime_commit);
-    w->ime_commit = NULL;
+    free(w->ime_preedit); free(w->ime_commit);
+    w->ime_preedit = w->ime_commit = NULL;
     w->ime_delete_pending = false;
     show_preedit(w, NULL, -1, -1, w->base.text_revision, w->base.text_generation);
 }
 
-/* YASL text purposes use their own values, so each maps to a protocol content
- * purpose. An unknown purpose maps to normal text. */
 static uint32_t content_purpose(unsigned purpose)
 {
     switch (purpose) {
@@ -55,20 +55,18 @@ static void ime_barrier_done(void *data, struct wl_callback *callback, uint32_t 
     seat->ime_barrier = NULL;
     uint32_t retained = seat->ime_serial - seat->ime_barrier_serial;
     for (size_t i = 0; i < IME_SNAPSHOT_COUNT; i++) {
-        struct ime_snapshot *snapshot = &seat->ime_snapshots[i];
-        if (snapshot->valid && snapshot->serial - seat->ime_barrier_serial > retained)
-            snapshot->valid = false;
+        struct ime_snapshot *snap = &seat->ime_snapshots[i];
+        if (snap->valid && snap->serial - seat->ime_barrier_serial > retained)
+            snap->valid = false;
     }
     seat->ime_history_count = retained + 1;
     if (seat->ime_deferred && !seat->ime_wait_matching && seat->ime_focus) {
         seat->ime_deferred = false;
-        wayland_surface_update_text_input(seat->ime_focus);
+        wayland_surface_update_text_input(&seat->ime_focus->base);
     }
 }
 
-static const struct wl_callback_listener ime_barrier_listener = {
-    .done = ime_barrier_done,
-};
+static const struct wl_callback_listener ime_barrier_listener = {.done = ime_barrier_done};
 
 static void ime_record_commit(struct seat *seat, struct wayland_surface *w,
                               const char *text, size_t start, size_t length)
@@ -76,178 +74,148 @@ static void ime_record_commit(struct seat *seat, struct wayland_surface *w,
     uint32_t serial = ++seat->ime_serial;
     seat->ime_history_count++;
     if (!seat->ime_snapshots) return;
-    struct ime_snapshot *snapshot = &seat->ime_snapshots[serial % IME_SNAPSHOT_COUNT];
-    *snapshot = (struct ime_snapshot){.serial = serial};
+    struct ime_snapshot *snap = &seat->ime_snapshots[serial % IME_SNAPSHOT_COUNT];
+    snap->serial = serial;
+    snap->valid = snap->surrounding = false;
     if (!w || !w->base.text_surrounding) return;
-    snapshot->valid = true;
-    snapshot->surface = w;
-    snapshot->revision = w->base.text_revision;
-    snapshot->generation = w->base.text_generation;
-    snapshot->begin = (uint32_t)w->base.text_begin;
-    snapshot->end = (uint32_t)w->base.text_end;
-    if (text) {
-        snapshot->surrounding = true;
-        snapshot->offset = (uint32_t)start;
-        snapshot->length = (uint16_t)length;
-        snapshot->cursor = (uint16_t)(w->base.text_end - start);
-        memcpy(snapshot->text, text, length);
-    }
+    snap->valid = true;
+    snap->surface = w;
+    snap->revision = w->base.text_revision; snap->generation = w->base.text_generation;
+    snap->begin = (uint32_t)w->base.text_begin; snap->end = (uint32_t)w->base.text_end;
+    if (!text) return;
+    snap->surrounding = true;
+    snap->offset = (uint32_t)start; snap->length = (uint16_t)length;
+    snap->cursor = (uint16_t)(w->base.text_end - start);
+    memcpy(snap->text, text, length);
 }
 
-bool wayland_surface_update_text_input(struct wayland_surface *w)
+static void ime_disable(struct seat *seat, struct zwp_text_input_v3 *ti)
 {
-    if (!w || !w->conn) {
-        errno = EINVAL;
-        return false;
-    }
-    if (!w->conn->text_input_mgr) {
-        errno = ENOTSUP;
-        return false;
-    }
+    if (!seat->ime_enabled) return;
+    zwp_text_input_v3_disable(ti);
+    zwp_text_input_v3_commit(ti);
+    ime_record_commit(seat, NULL, NULL, 0, 0);
+    seat->ime_enabled = false;
+}
+
+bool wayland_surface_update_text_input(struct yasl_surface *s)
+{
+    struct wayland_surface *w = (struct wayland_surface *)s;
+    if (!w || !w->conn) { errno = EINVAL; return false; }
+    if (!w->conn->text_input_mgr) { errno = ENOTSUP; return false; }
     struct seat *seat = w->ime_seat;
-    if (!seat || !seat->text_input || seat->ime_focus != w)
-        return true;
+    if (!seat || !seat->text_input || seat->ime_focus != w) return true;
     if (!seat->ime_snapshots) {
         seat->ime_snapshots = calloc(IME_SNAPSHOT_COUNT, sizeof(*seat->ime_snapshots));
         if (!seat->ime_snapshots) { errno = ENOMEM; return false; }
     }
     if (!w->base.text_input_active) {
-        seat->ime_wait_matching = false;
-        seat->ime_deferred = false;
-        if (seat->ime_enabled) {
-            zwp_text_input_v3_disable(seat->text_input);
-            zwp_text_input_v3_commit(seat->text_input);
-            ime_record_commit(seat, NULL, NULL, 0, 0);
-            seat->ime_enabled = false;
-        }
+        seat->ime_wait_matching = seat->ime_deferred = false;
+        ime_disable(seat, seat->text_input);
         ime_reset(w);
         return true;
     }
     if (!seat->ime_barrier && seat->ime_history_count >= IME_SNAPSHOT_COUNT - 4) {
-        seat->ime_barrier = wl_display_sync(seat->conn->wl);
-        if (!seat->ime_barrier) { errno = ENOMEM; return false; }
-        seat->ime_barrier_serial = seat->ime_serial;
-        if (wl_callback_add_listener(seat->ime_barrier, &ime_barrier_listener, seat) < 0) {
-            wl_callback_destroy(seat->ime_barrier);
-            seat->ime_barrier = NULL;
+        struct wl_callback *cb = wl_display_sync(seat->conn->wl);
+        if (!cb || wl_callback_add_listener(cb, &ime_barrier_listener, seat) < 0) {
+            if (cb) wl_callback_destroy(cb);
             errno = ENOMEM;
             return false;
         }
+        seat->ime_barrier = cb;
+        seat->ime_barrier_serial = seat->ime_serial;
     }
-    /* The sync barrier holds state until old snapshots can be pruned. */
-    if (seat->ime_barrier || seat->ime_wait_matching) {
-        seat->ime_deferred = true;
-        return true;
-    }
+    /* Hold updates until the sync barrier prunes snapshots older than the ring. */
+    if (seat->ime_barrier || seat->ime_wait_matching) { seat->ime_deferred = true; return true; }
 
     size_t selection = w->base.text_end - w->base.text_begin;
-    if (selection > 4000 && seat->ime_enabled && !seat->ime_no_surrounding) {
-        zwp_text_input_v3_disable(seat->text_input);
-        zwp_text_input_v3_commit(seat->text_input);
-        ime_record_commit(seat, NULL, NULL, 0, 0);
-        seat->ime_enabled = false;
-    }
-    seat->ime_no_surrounding = selection > 4000;
-    if (!seat->ime_enabled) {
-        zwp_text_input_v3_enable(seat->text_input);
-        seat->ime_enabled = true;
-    }
+    bool send_surrounding = selection <= IME_SURROUNDING_MAX;
+    if (!send_surrounding && !seat->ime_no_surrounding) ime_disable(seat, seat->text_input);
+    seat->ime_no_surrounding = !send_surrounding;
+    if (!seat->ime_enabled) { zwp_text_input_v3_enable(seat->text_input); seat->ime_enabled = true; }
     zwp_text_input_v3_set_content_type(seat->text_input,
             ZWP_TEXT_INPUT_V3_CONTENT_HINT_NONE, content_purpose(w->base.text_purpose));
-    const char *surrounding = w->base.text_surrounding ? w->base.text_surrounding : "";
-    size_t length = w->base.text_surrounding ? w->base.text_length : 0;
-    size_t cursor = w->base.text_surrounding ? w->base.text_end : 0;
-    size_t anchor = w->base.text_surrounding ? w->base.text_begin : 0;
-    if (cursor > length) cursor = length;
-    if (anchor > length) anchor = length;
+
     size_t window_start = 0, window_length = 0;
-    char window[4001];
-    /* The protocol limits surrounding text to 4000 bytes. */
-    if (selection <= 4000) {
-        size_t first = cursor < anchor ? cursor : anchor;
-        size_t last = cursor > anchor ? cursor : anchor;
-        size_t extra = (4000 - (last - first)) / 2;
+    char window[IME_SURROUNDING_MAX + 1];
+    /* zwp_text_input_v3 limits surrounding text to 4000 UTF-8 bytes. */
+    if (send_surrounding) {
+        const char *text = w->base.text_surrounding;
+        size_t len = text ? w->base.text_length : 0;
+        size_t cursor = text && w->base.text_end < len ? w->base.text_end : len;
+        size_t anchor = text && w->base.text_begin < len ? w->base.text_begin : len;
+        size_t first = cursor < anchor ? cursor : anchor, last = cursor > anchor ? cursor : anchor;
+        size_t extra = (IME_SURROUNDING_MAX - (last - first)) / 2;
         size_t start = first > extra ? first - extra : 0;
-        while (start < first && ((unsigned char)surrounding[start] & 0xc0) == 0x80)
-            start++;
-        size_t end = length - start > 4000 ? start + 4000 : length;
-        while (end > last && end < length &&
-               ((unsigned char)surrounding[end] & 0xc0) == 0x80)
-            end--;
+        while (start < first && is_utf8_cont(text[start])) start++;
+        size_t end = len - start > IME_SURROUNDING_MAX ? start + IME_SURROUNDING_MAX : len;
+        while (end > last && end < len && is_utf8_cont(text[end])) end--;
         window_start = start;
         window_length = end - start;
-        memcpy(window, surrounding + start, end - start);
-        window[end - start] = '\0';
+        if (window_length) memcpy(window, text + start, window_length);
+        window[window_length] = '\0';
         zwp_text_input_v3_set_surrounding_text(seat->text_input, window,
                 (int32_t)(cursor - start), (int32_t)(anchor - start));
     }
-    uint32_t scale = w->scale_120 ? w->scale_120 : YASL_PRIVATE_SCALE_UNIT;
+    struct yasl_private_rect2i c = w->ime_caret;
     zwp_text_input_v3_set_cursor_rectangle(seat->text_input,
-            yasl_private_scale_to_logical(w->ime_caret.x, scale),
-            yasl_private_scale_to_logical(w->ime_caret.y, scale),
-            yasl_private_scale_to_logical(w->ime_caret.width, scale),
-            yasl_private_scale_to_logical(w->ime_caret.height, scale));
+            yasl_scale_logical_px(c.x, w->scale_120), yasl_scale_logical_px(c.y, w->scale_120),
+            yasl_scale_logical_px(c.width, w->scale_120), yasl_scale_logical_px(c.height, w->scale_120));
     zwp_text_input_v3_commit(seat->text_input);
-    ime_record_commit(seat, w, selection <= 4000 ? window : NULL,
-                      window_start, window_length);
+    ime_record_commit(seat, w, send_surrounding ? window : NULL, window_start, window_length);
     return true;
 }
 
-bool wayland_surface_ime_preedit_cursor(const struct wayland_surface *w, int *begin, int *end)
+const char *wayland_surface_ime_preedit(const struct yasl_surface *s)
 {
-    if (!w || !w->ime_shown || w->ime_shown_begin < 0)
-        return false;
-    *begin = w->ime_shown_begin;
-    *end = w->ime_shown_end;
+    const struct wayland_surface *w = (const struct wayland_surface *)s;
+    return w ? w->ime_shown : NULL;
+}
+
+bool wayland_surface_ime_preedit_cursor(const struct yasl_surface *s, int *begin, int *end)
+{
+    const struct wayland_surface *w = (const struct wayland_surface *)s;
+    if (!w || !w->ime_shown || w->ime_shown_begin < 0) return false;
+    *begin = w->ime_shown_begin; *end = w->ime_shown_end;
     return true;
 }
 
-void wayland_surface_set_ime_caret(struct wayland_surface *w, struct yasl_private_rect2i caret)
+void wayland_surface_set_ime_caret(struct yasl_surface *s, struct yasl_private_rect2i caret)
 {
+    struct wayland_surface *w = (struct wayland_surface *)s;
     if (!w || (w->ime_caret.x == caret.x && w->ime_caret.y == caret.y &&
                w->ime_caret.width == caret.width && w->ime_caret.height == caret.height))
         return;
     w->ime_caret = caret;
-    wayland_surface_update_text_input(w);
+    wayland_surface_update_text_input(s);
 }
 
-static void text_input_enter(void *data, struct zwp_text_input_v3 *text_input,
-                             struct wl_surface *surface)
+static void text_input_enter(void *data, struct zwp_text_input_v3 *ti, struct wl_surface *surface)
 {
-    (void)text_input;
+    (void)ti;
     struct seat *s = data;
-    struct wayland_surface *w = surface_root(surface ?
-        (struct wayland_surface *)wl_surface_get_user_data(surface) : NULL);
+    struct wayland_surface *w = surface_root(surface ? wl_surface_get_user_data(surface) : NULL);
     s->ime_focus = w;
     if (!w) return;
     w->ime_seat = s;
-    wayland_surface_update_text_input(w);
+    wayland_surface_update_text_input(&w->base);
 }
 
-static void text_input_leave(void *data, struct zwp_text_input_v3 *text_input,
-                             struct wl_surface *surface)
+static void text_input_leave(void *data, struct zwp_text_input_v3 *ti, struct wl_surface *surface)
 {
     (void)surface;
     struct seat *s = data;
     struct wayland_surface *w = s->ime_focus;
     s->ime_focus = NULL;
-    s->ime_wait_matching = false;
-    s->ime_deferred = false;
+    s->ime_wait_matching = s->ime_deferred = false;
     if (!w) return;
-    if (s->ime_enabled) {
-        zwp_text_input_v3_disable(text_input);
-        zwp_text_input_v3_commit(text_input);
-        ime_record_commit(s, NULL, NULL, 0, 0);
-        s->ime_enabled = false;
-    }
-    if (w->ime_seat == s)
-        w->ime_seat = NULL;
+    ime_disable(s, ti);
+    if (w->ime_seat == s) w->ime_seat = NULL;
     ime_reset(w);
 }
 
-/* Copy protocol text, which libwayland always NUL-terminates, up to
- * IME_TEXT_MAX bytes. Measuring with strlen keeps GCC from flagging a
- * bounded read past a short caller buffer. */
+/* Measure with strlen because libwayland always NUL-terminates protocol strings;
+ * strnlen triggers false GCC out-of-bounds warnings on short buffers. */
 static char *copy_text(const char *text)
 {
     size_t len = strlen(text);
@@ -259,165 +227,123 @@ static char *copy_text(const char *text)
     return copy;
 }
 
-static void text_input_preedit_string(void *data,
-        struct zwp_text_input_v3 *text_input, const char *text,
-        int32_t cursor_begin, int32_t cursor_end)
+static void text_input_preedit_string(void *data, struct zwp_text_input_v3 *ti,
+                                      const char *text, int32_t begin, int32_t end)
 {
-    (void)text_input;
-    struct wayland_surface *w = ((struct seat *)data)->ime_focus;
-    if (!w || !w->base.text_input_active) return;
-    keyboard_text_reset((struct seat *)data);
+    (void)ti;
+    struct wayland_surface *w = ime_active_surface(data);
+    if (!w) return;
+    keyboard_text_reset(data);
     free(w->ime_preedit);
     w->ime_preedit = text ? copy_text(text) : NULL;
     int len = w->ime_preedit ? (int)strlen(w->ime_preedit) : 0;
-    bool shown = cursor_begin >= 0 && cursor_end >= 0 &&
-                 cursor_begin <= len && cursor_end <= len;
-    if (shown && cursor_end < cursor_begin) {
-        int32_t tmp = cursor_begin;
-        cursor_begin = cursor_end;
-        cursor_end = tmp;
-    }
-    w->ime_cursor_begin = shown ? cursor_begin : -1;
-    w->ime_cursor_end = shown ? cursor_end : -1;
+    bool shown = begin >= 0 && end >= 0 && begin <= len && end <= len;
+    if (shown && end < begin) { int32_t tmp = begin; begin = end; end = tmp; }
+    w->ime_cursor_begin = shown ? begin : -1;
+    w->ime_cursor_end = shown ? end : -1;
 }
 
-static void text_input_commit_string(void *data,
-        struct zwp_text_input_v3 *text_input, const char *text)
+static void text_input_commit_string(void *data, struct zwp_text_input_v3 *ti, const char *text)
 {
-    (void)text_input;
-    struct wayland_surface *w = ((struct seat *)data)->ime_focus;
-    if (!w || !w->base.text_input_active) return;
-    keyboard_text_reset((struct seat *)data);
+    (void)ti;
+    struct wayland_surface *w = ime_active_surface(data);
+    if (!w) return;
+    keyboard_text_reset(data);
     free(w->ime_commit);
     w->ime_commit = (text && text[0]) ? copy_text(text) : NULL;
 }
 
-static void text_input_delete_surrounding_text(void *data,
-        struct zwp_text_input_v3 *text_input, uint32_t before_length,
-        uint32_t after_length)
+static void text_input_delete_surrounding_text(void *data, struct zwp_text_input_v3 *ti,
+                                               uint32_t before, uint32_t after)
 {
-    (void)text_input;
-    struct seat *seat = data;
-    struct wayland_surface *w = seat->ime_focus;
-    if (!w || !w->base.text_input_active)
-        return;
+    (void)ti;
+    struct wayland_surface *w = ime_active_surface(data);
+    if (!w) return;
     w->ime_delete_pending = true;
-    w->ime_delete_before = before_length;
-    w->ime_delete_after = after_length;
+    w->ime_delete_before = before;
+    w->ime_delete_after = after;
 }
 
-static void ime_delete_range(const char *text, size_t length, size_t cursor,
-                             size_t offset, uint32_t before, uint32_t after,
-                             size_t *out_begin, size_t *out_end)
+static void ime_delete_range(const char *text, size_t length, size_t cursor, size_t offset,
+                             uint32_t before, uint32_t after, size_t *out_begin, size_t *out_end)
 {
     size_t begin = before > cursor ? 0 : cursor - before;
     size_t end = after > length - cursor ? length : cursor + after;
-    /* The cursor can equal the window length, and the snapshot text has no
-     * terminator, so the scan must stop at the length. */
-    while (begin && begin < length &&
-           ((unsigned char)text[begin] & 0xc0) == 0x80)
-        begin--;
-    while (end < length && ((unsigned char)text[end] & 0xc0) == 0x80)
-        end++;
+    /* Snapshot text is not NUL-terminated and cursor can equal length, so bound both scans. */
+    while (begin && begin < length && is_utf8_cont(text[begin])) begin--;
+    while (end < length && is_utf8_cont(text[end])) end++;
     *out_begin = begin + offset;
     *out_end = end + offset;
 }
 
-static void text_input_done(void *data, struct zwp_text_input_v3 *text_input,
-                            uint32_t serial)
+static void text_input_done(void *data, struct zwp_text_input_v3 *ti, uint32_t serial)
 {
-    (void)text_input;
+    (void)ti;
     struct seat *seat = data;
-    struct wayland_surface *w = seat->ime_focus;
-    if (!w || !w->base.text_input_active) return;
-    /* Compositors do not send done for every commit, such as cursor-only
-     * updates, so a mismatched serial must not stall later commits. */
+    struct wayland_surface *w = ime_active_surface(seat);
+    if (!w) return;
+    /* Compositors can omit done for cursor-only commits, so a mismatched serial must not stall later commits. */
     seat->ime_wait_matching = false;
-    struct ime_snapshot *snapshot = NULL;
+    struct ime_snapshot *snap = NULL;
     if (seat->ime_snapshots) {
-        struct ime_snapshot *candidate = &seat->ime_snapshots[serial % IME_SNAPSHOT_COUNT];
-        if (candidate->serial == serial && candidate->valid && candidate->surface == w)
-            snapshot = candidate;
+        struct ime_snapshot *cand = &seat->ime_snapshots[serial % IME_SNAPSHOT_COUNT];
+        if (cand->serial == serial && cand->valid && cand->surface == w) snap = cand;
     }
-
+    uint64_t rev = snap ? snap->revision : w->base.text_revision;
+    uint64_t gen = snap ? snap->generation : w->base.text_generation;
     bool has_commit = w->ime_commit && w->ime_commit[0];
-    bool edit = w->ime_delete_pending || (snapshot && has_commit);
+    bool edit = w->ime_delete_pending || (snap && has_commit);
     if (edit) {
-        size_t begin = 0, end = 0;
-        if (snapshot) {
-            begin = snapshot->begin;
-            end = snapshot->end;
-            if (w->ime_delete_pending && snapshot->surrounding) {
-                ime_delete_range(snapshot->text, snapshot->length, snapshot->cursor,
-                                 snapshot->offset, w->ime_delete_before, w->ime_delete_after,
-                                 &begin, &end);
-            }
-        } else if (w->base.text_surrounding) {
-            size_t length = w->base.text_length;
-            size_t cursor = w->base.text_end > length ? length : w->base.text_end;
-            ime_delete_range(w->base.text_surrounding, length, cursor, 0,
+        size_t begin = snap ? snap->begin : 0, end = snap ? snap->end : 0;
+        if (snap && w->ime_delete_pending && snap->surrounding) {
+            ime_delete_range(snap->text, snap->length, snap->cursor, snap->offset,
+                             w->ime_delete_before, w->ime_delete_after, &begin, &end);
+        } else if (!snap && w->base.text_surrounding) {
+            size_t len = w->base.text_length;
+            size_t cur = w->base.text_end > len ? len : w->base.text_end;
+            ime_delete_range(w->base.text_surrounding, len, cur, 0,
                              w->ime_delete_before, w->ime_delete_after, &begin, &end);
         }
         struct yasl_private_event ev = {
-            .type = YASL_PRIVATE_EVENT_TEXT_EDIT,
-            .surface = &w->base,
+            .type = YASL_PRIVATE_EVENT_TEXT_EDIT, .surface = &w->base,
             .text_edit = {
                 .data = has_commit ? w->ime_commit : "",
                 .len = has_commit ? strlen(w->ime_commit) : 0,
-                .revision = snapshot ? snapshot->revision : w->base.text_revision,
-                .generation = snapshot ? snapshot->generation : w->base.text_generation,
-                .begin = begin,
-                .end = end,
+                .revision = rev, .generation = gen, .begin = begin, .end = end,
             },
+        };
+        input_queue_push(&w->input, &ev);
+    } else if (w->ime_commit) {
+        struct yasl_private_event ev = {
+            .type = YASL_PRIVATE_EVENT_TEXT, .surface = &w->base,
+            .text = {.data = w->ime_commit, .len = strlen(w->ime_commit)},
         };
         input_queue_push(&w->input, &ev);
     }
     w->ime_delete_pending = false;
-    if (w->ime_commit && !edit) {
-        struct yasl_private_event ev = {
-            .type = YASL_PRIVATE_EVENT_TEXT,
-            .surface = &w->base,
-            .text = { .data = w->ime_commit, .len = strlen(w->ime_commit) },
-        };
-        input_queue_push(&w->input, &ev);
-    }
-    free(w->ime_commit);
-    w->ime_commit = NULL;
+    free(w->ime_commit); w->ime_commit = NULL;
     char *preedit = w->ime_preedit && w->ime_preedit[0] ? w->ime_preedit : NULL;
-    if (!preedit)
-        free(w->ime_preedit);
+    if (!preedit) free(w->ime_preedit);
     w->ime_preedit = NULL;
     show_preedit(w, preedit, preedit ? w->ime_cursor_begin : -1,
-                 preedit ? w->ime_cursor_end : -1,
-                 snapshot ? snapshot->revision : w->base.text_revision,
-                 snapshot ? snapshot->generation : w->base.text_generation);
+                 preedit ? w->ime_cursor_end : -1, rev, gen);
     w->ime_cursor_begin = w->ime_cursor_end = -1;
-    if (!seat->ime_wait_matching && !seat->ime_barrier && seat->ime_deferred) {
+    if (!seat->ime_barrier && seat->ime_deferred) {
         seat->ime_deferred = false;
-        wayland_surface_update_text_input(w);
+        wayland_surface_update_text_input(&w->base);
     }
 }
 
-static void text_input_action(void *data, struct zwp_text_input_v3 *text_input,
-        uint32_t action, uint32_t serial)
-{ (void)data; (void)text_input; (void)action; (void)serial; }
-
-static void text_input_language(void *data, struct zwp_text_input_v3 *text_input,
-        const char *language)
-{ (void)data; (void)text_input; (void)language; }
-
-static void text_input_preedit_hint(void *data, struct zwp_text_input_v3 *text_input,
-        uint32_t start, uint32_t end, uint32_t hint)
-{ (void)data; (void)text_input; (void)start; (void)end; (void)hint; }
+static void text_input_noop_action(void *d, struct zwp_text_input_v3 *ti, uint32_t a, uint32_t s)
+{ (void)d; (void)ti; (void)a; (void)s; }
+static void text_input_noop_lang(void *d, struct zwp_text_input_v3 *ti, const char *lang)
+{ (void)d; (void)ti; (void)lang; }
+static void text_input_noop_hint(void *d, struct zwp_text_input_v3 *ti, uint32_t s, uint32_t e, uint32_t h)
+{ (void)d; (void)ti; (void)s; (void)e; (void)h; }
 
 const struct zwp_text_input_v3_listener text_input_listener = {
-    .action = text_input_action,
-    .language = text_input_language,
-    .preedit_hint = text_input_preedit_hint,
-    .enter = text_input_enter,
-    .leave = text_input_leave,
-    .preedit_string = text_input_preedit_string,
-    .commit_string = text_input_commit_string,
-    .delete_surrounding_text = text_input_delete_surrounding_text,
-    .done = text_input_done,
+    .action = text_input_noop_action, .language = text_input_noop_lang,
+    .preedit_hint = text_input_noop_hint, .enter = text_input_enter, .leave = text_input_leave,
+    .preedit_string = text_input_preedit_string, .commit_string = text_input_commit_string,
+    .delete_surrounding_text = text_input_delete_surrounding_text, .done = text_input_done,
 };

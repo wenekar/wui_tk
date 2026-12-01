@@ -1,4 +1,5 @@
 #include "internal.h"
+#include <errno.h>
 
 static void popup_configure(void *data, struct xdg_popup *popup,
         int32_t x, int32_t y, int32_t width, int32_t height)
@@ -10,10 +11,7 @@ static void popup_configure(void *data, struct xdg_popup *popup,
 }
 
 static void popup_done(void *data, struct xdg_popup *popup)
-{
-    (void)popup;
-    surface_fail(data);
-}
+{ (void)popup; surface_fail(data); }
 
 static void popup_repositioned(void *data, struct xdg_popup *popup, uint32_t token)
 {
@@ -33,14 +31,13 @@ static bool popup_spec_valid(const struct wayland_surface *parent,
                              const struct yasl_private_popup_spec *spec)
 {
     if (!parent || !spec) return false;
+    unsigned valid_constraints =
+        XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_X | XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_Y |
+        XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_X | XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_Y |
+        XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_RESIZE_X | XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_RESIZE_Y;
     if (spec->anchor_edges > XDG_POSITIONER_ANCHOR_BOTTOM_RIGHT ||
-         spec->gravity > XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT ||
-         (spec->constraints & ~(unsigned)(XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_X |
-             XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_Y |
-             XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_X |
-             XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_Y |
-             XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_RESIZE_X |
-             XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_RESIZE_Y)))
+        spec->gravity > XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT ||
+        (spec->constraints & ~valid_constraints))
         return false;
     int64_t x = (int64_t)spec->anchor.x - parent->content.x;
     int64_t y = (int64_t)spec->anchor.y - parent->content.y;
@@ -68,25 +65,25 @@ static bool popup_apply_spec(struct wayland_surface *w, const struct yasl_privat
     size_t bytes;
     if (logical.x <= 0 || logical.y <= 0 || !buffer_size(width, height, &bytes))
         return false;
-    struct yasl_private_vector2i content = spec->content_size;
-    if (!content.x) content.x = spec->size.x - spec->content_offset.x;
-    if (!content.y) content.y = spec->size.y - spec->content_offset.y;
+    struct yasl_private_vector2i content = {
+        .x = spec->content_size.x ? spec->content_size.x : spec->size.x - spec->content_offset.x,
+        .y = spec->content_size.y ? spec->content_size.y : spec->size.y - spec->content_offset.y,
+    };
     bool rescaled = scale != w->scale_120;
     w->scale_120 = w->pending_scale_120 = scale;
     if (rescaled) wayland_surface_refresh_cursor(w);
     w->scale_factor = yasl_scale_to_double(scale);
     w->width = width;
     w->height = height;
-    w->base.size = (struct yasl_private_vector2i){spec->size.x, spec->size.y};
+    w->base.size = (struct yasl_private_vector2i){ spec->size.x, spec->size.y };
     w->base.scale_120 = scale;
     w->logical_width = logical.x;
     w->logical_height = logical.y;
     w->content = (struct yasl_private_rect2i){
         .x = spec->content_offset.x, .y = spec->content_offset.y,
-        .width = content.x, .height = content.y
+        .width = content.x, .height = content.y,
     };
-    for (int i = 0; i < NBUF; i++)
-        w->buffers[i].presented = false;
+    for (int i = 0; i < NBUF; i++) w->buffers[i].presented = false;
     if (w->viewport)
         wp_viewport_set_destination(w->viewport, logical.x, logical.y);
     else if ((rescaled || !w->configured) && scale % YASL_PRIVATE_SCALE_UNIT == 0 &&
@@ -105,10 +102,8 @@ static void popup_set_geometry(struct wayland_surface *w)
     int gh = yasl_scale_logical_px(w->content.height, scale);
     if (gw < 1) gw = 1;
     if (gh < 1) gh = 1;
-    if (gx + gw > w->logical_width)
-        gx = w->logical_width - gw > 0 ? w->logical_width - gw : 0;
-    if (gy + gh > w->logical_height)
-        gy = w->logical_height - gh > 0 ? w->logical_height - gh : 0;
+    if (gx + gw > w->logical_width) gx = w->logical_width - gw > 0 ? w->logical_width - gw : 0;
+    if (gy + gh > w->logical_height) gy = w->logical_height - gh > 0 ? w->logical_height - gh : 0;
     xdg_surface_set_window_geometry(w->xdg_surface, gx, gy, gw, gh);
 }
 
@@ -117,56 +112,42 @@ static struct xdg_positioner *popup_positioner(struct wayland_surface *w,
 {
     struct wayland_surface *parent = w->parent;
     struct xdg_positioner *pos = xdg_wm_base_create_positioner(w->conn->wm_base);
-    if (!pos)
-        return NULL;
+    if (!pos) return NULL;
     uint32_t scale = parent->scale_120;
     int cw = spec->content_size.x ? spec->content_size.x : spec->size.x - spec->content_offset.x;
     int ch = spec->content_size.y ? spec->content_size.y : spec->size.y - spec->content_offset.y;
     int gw = yasl_scale_logical_px(cw, scale);
     int gh = yasl_scale_logical_px(ch, scale);
     xdg_positioner_set_size(pos, gw > 0 ? gw : 1, gh > 0 ? gh : 1);
-    struct yasl_private_vector2i at = {
-        .x = spec->anchor.x - parent->content.x,
-        .y = spec->anchor.y - parent->content.y,
-    };
     int aw = yasl_scale_logical_px(spec->anchor.width, scale);
     int ah = yasl_scale_logical_px(spec->anchor.height, scale);
     xdg_positioner_set_anchor_rect(pos,
-        yasl_scale_logical_px(at.x, scale),
-        yasl_scale_logical_px(at.y, scale),
-        aw > 0 ? aw : 1, ah > 0 ? ah : 1);
-    uint32_t anchor = spec->anchor_edges;
-    uint32_t gravity = spec->gravity;
-    uint32_t constraints = spec->constraints;
-    xdg_positioner_set_anchor(pos, anchor);
-    xdg_positioner_set_gravity(pos, gravity);
-    xdg_positioner_set_constraint_adjustment(pos, constraints);
+            yasl_scale_logical_px(spec->anchor.x - parent->content.x, scale),
+            yasl_scale_logical_px(spec->anchor.y - parent->content.y, scale),
+            aw > 0 ? aw : 1, ah > 0 ? ah : 1);
+    xdg_positioner_set_anchor(pos, spec->anchor_edges);
+    xdg_positioner_set_gravity(pos, spec->gravity);
+    xdg_positioner_set_constraint_adjustment(pos, spec->constraints);
     if (xdg_positioner_get_version(pos) >= XDG_POSITIONER_SET_REACTIVE_SINCE_VERSION)
         xdg_positioner_set_reactive(pos);
     return pos;
 }
 
-struct wayland_surface *wayland_surface_create_popup(struct wayland_surface *parent,
+struct yasl_surface *wayland_surface_create_popup(struct yasl_surface *parent_s,
         const struct yasl_private_popup_spec *spec)
 {
+    struct wayland_surface *parent = (struct wayland_surface *)parent_s;
     struct wayland_display *c = parent ? parent->conn : NULL;
     struct seat *seat = c ? (c->active_seat ? c->active_seat : c->seats) : NULL;
     if (!c || !parent->xdg_surface || parent->closed || !popup_spec_valid(parent, spec)) {
         errno = EINVAL;
         return NULL;
     }
-    if (c->lost) {
-        errno = ENOTCONN;
-        return NULL;
-    }
-    if (!seat || !seat->input_serial) {
-        errno = ESTALE;
-        return NULL;
-    }
+    if (c->lost) { errno = ENOTCONN; return NULL; }
+    if (!seat || !seat->input_serial) { errno = ESTALE; return NULL; }
 
     struct wayland_surface *w = calloc(1, sizeof(*w));
-    if (!w)
-        return NULL;
+    if (!w) return NULL;
     w->base.display = &c->base;
     w->base.state = YASL_PRIVATE_STATE_CSD;
     w->base.presenter = YASL_PRIVATE_PRESENTER_CPU;
@@ -178,82 +159,60 @@ struct wayland_surface *wayland_surface_create_popup(struct wayland_surface *par
     w->clock.refresh_ns = parent->clock.refresh_ns;
 
     w->surface = wl_compositor_create_surface(c->compositor);
-    if (!w->surface)
-        goto err;
+    if (!w->surface) goto err;
     w->base.native_handle = w->surface;
-    w->base.size = (struct yasl_private_vector2i){spec->size.x, spec->size.y};
+    w->base.size = (struct yasl_private_vector2i){ spec->size.x, spec->size.y };
     w->base.scale_120 = parent->scale_120;
     wl_surface_set_user_data(w->surface, w);
-    if (surface_init_scaling(w) < 0)
-        goto err;
+    if (surface_init_scaling(w) < 0) goto err;
     w->xdg_surface = xdg_wm_base_get_xdg_surface(c->wm_base, w->surface);
-    if (!w->xdg_surface)
-        goto err;
+    if (!w->xdg_surface) goto err;
     xdg_surface_add_listener(w->xdg_surface, &shell_surface_listener, w);
-    if (!popup_apply_spec(w, spec))
-        goto err;
+    if (!popup_apply_spec(w, spec)) goto err;
     struct xdg_positioner *pos = popup_positioner(w, spec);
-    if (!pos)
-        goto err;
+    if (!pos) goto err;
     w->popup = xdg_surface_get_popup(w->xdg_surface, parent->xdg_surface, pos);
     xdg_positioner_destroy(pos);
-    if (!w->popup)
-        goto err;
+    if (!w->popup) goto err;
     xdg_popup_add_listener(w->popup, &popup_listener, w);
     popup_set_geometry(w);
     xdg_popup_grab(w->popup, seat->proxy, seat->input_serial);
     w->want_draw = true;
     wl_surface_commit(w->surface);
-    return w;
-
+    return &w->base;
 err:
-    wayland_surface_destroy(w);
+    wayland_surface_destroy(&w->base);
     return NULL;
 }
 
-bool wayland_surface_popup_reposition(struct wayland_surface *w, const struct yasl_private_popup_spec *spec)
+bool wayland_surface_popup_reposition(struct yasl_surface *popup_s,
+        const struct yasl_private_popup_spec *spec)
 {
-    if (!w || !w->popup || w->closed || !w->conn) {
-        errno = EINVAL;
-        return false;
-    }
-    if (w->conn->lost) {
-        errno = ENOTCONN;
-        return false;
-    }
-    if (!popup_spec_valid(w->parent, spec)) {
-        errno = EINVAL;
-        return false;
-    }
+    struct wayland_surface *w = (struct wayland_surface *)popup_s;
+    if (!w || !w->popup || w->closed || !w->conn) { errno = EINVAL; return false; }
+    if (w->conn->lost) { errno = ENOTCONN; return false; }
+    if (!popup_spec_valid(w->parent, spec)) { errno = EINVAL; return false; }
     if (xdg_popup_get_version(w->popup) < XDG_POPUP_REPOSITION_SINCE_VERSION) {
         errno = ENOTSUP;
         return false;
     }
     struct xdg_positioner *pos = popup_positioner(w, spec);
-    if (!pos)
-        return false;
+    if (!pos) return false;
     static uint32_t token;
     w->popup_pending_spec = *spec;
     w->popup_pending_token = ++token;
     w->popup_spec_pending = true;
-    w->popup_spec_ready = false;
-    w->popup_repositioned = false;
+    w->popup_spec_ready = w->popup_repositioned = false;
     xdg_popup_reposition(w->popup, pos, w->popup_pending_token);
     xdg_positioner_destroy(pos);
     return true;
 }
 
-/* Applies the pending spec once the matching repositioned event and the
- * configure that follows it have arrived. Returns true when no spec is pending
- * or the spec applies, and false when it fails. */
 bool popup_apply_pending_spec(struct wayland_surface *w)
 {
-    if (!w->popup_spec_ready)
-        return true;
-    w->popup_spec_ready = false;
-    w->popup_spec_pending = false;
-    if (!popup_apply_spec(w, &w->popup_pending_spec))
-        return false;
+    if (!w->popup_spec_ready) return true;
+    w->popup_spec_ready = w->popup_spec_pending = false;
+    if (!popup_apply_spec(w, &w->popup_pending_spec)) return false;
     popup_set_geometry(w);
     return true;
 }

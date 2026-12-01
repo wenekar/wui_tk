@@ -1,80 +1,54 @@
-#define _GNU_SOURCE
 #include "internal.h"
-#include "clipboard.h"
 #include "common/utf8.h"
 #include <errno.h>
 #include <signal.h>
 
-/* A large code paste is common. Match the X11 text limit. */
+/* Match the X11 paste limit; drops allow more bytes for image payloads. */
 #define CLIPBOARD_TEXT_MAX (16u * 1024 * 1024)
-/* Drops can carry images, so they allow more bytes than a paste. */
 #define CLIPBOARD_DROP_MAX (64u * 1024 * 1024)
 #define CLIPBOARD_TRANSFER_TIMEOUT_NS (30ull * 1000000000ull)
 
+enum sel_kind { SEL_CLIPBOARD = 0, SEL_PRIMARY = 1 };
+
 struct offer {
     struct offer *next;
-    struct wl_data_offer *proxy;
-    /* Text type that a paste from the selection receives. */
-    char *mime;
-    /* Drag type that the enter accepted, or NULL if refused. */
+    void *proxy;
+    char *mime, **mimes;
     const char *picked;
-    /* Every type that the offer lists, in offer order. */
-    char **mimes;
-    size_t mime_count;
-    size_t mime_capacity;
-    bool tab;
+    size_t mime_count, mime_capacity;
+    bool primary, tab;
 };
-struct primary_offer {
-    struct primary_offer *next;
-    struct zwp_primary_selection_offer_v1 *proxy;
-    char *mime;
+
+struct sel_slot {
+    struct offer *selection, *pending;
+    void *device, *source;
+    char *text;
 };
+
 struct transfer {
-    struct transfer *next;
-    struct clipboard *owner;
-    struct offer *drop;
-    struct wl_surface *drop_surface;
+    struct transfer *next; struct clipboard *owner;
+    struct offer *drop; struct wl_surface *drop_surface;
     int fd, id;
     yasl_private_timer_id timeout;
     char *text;
-    size_t len, offset, capacity;
-    /* Most bytes that a receiving transfer accepts. A transfer that gets more fails. */
-    size_t limit;
+    size_t len, offset, capacity, limit;
     uint64_t request_id;
-    /* Drop position in logical surface pixels. Zero for a paste. */
     struct yasl_private_vector2d drop_pos;
-    /* Drop type that this transfer receives. Empty for a paste. */
     char drop_mime[YASL_PRIVATE_DROP_MIME_MAX];
-    bool sending;
-    /* The bytes are not text, so they skip the UTF-8 check. */
-    bool raw;
-    bool paste;
-    bool cancelled;
+    bool sending, raw, paste, cancelled;
 };
+
 struct clipboard {
     struct wl_display *display;
     struct wl_data_device_manager *manager;
-    struct wl_data_device *device;
     struct zwp_primary_selection_device_manager_v1 *primary_manager;
-    struct zwp_primary_selection_device_v1 *primary_device;
-    struct zwp_primary_selection_source_v1 *primary_source;
     struct wl_seat *seat;
-    struct wl_data_source *source;
-    struct offer *selection;
-    struct offer *pending_offers;
-    struct offer *drag_offer;
-    struct primary_offer *primary_selection;
-    struct primary_offer *primary_pending_offers;
     struct yasl_loop *loop;
+    struct sel_slot slot[2];
+    struct offer *drag_offer;
     struct transfer *transfers;
-    char *text;
-    char *primary_text;
-    clipboard_receive_fn receive;
-    void *ud;
-    clipboard_drag_fn drag;
-    void *drag_ud;
-    clipboard_drop_fn drop;
-    void *drop_ud;
+    clipboard_receive_fn receive; clipboard_drag_fn drag; clipboard_drop_fn drop;
+    void *ud, *drag_ud, *drop_ud;
     wl_fixed_t drag_x, drag_y;
     struct wl_surface *drag_surface;
 };
@@ -82,101 +56,71 @@ struct clipboard {
 const char *clipboard_drag_mime(void)
 {
     static char mime[64];
-    if (!mime[0])
-        snprintf(mime, sizeof(mime), "application/x-yasl-tab;pid=%ld", (long)getpid());
+    if (!mime[0]) snprintf(mime, sizeof(mime), "application/x-yasl-tab;pid=%ld", (long)getpid());
     return mime;
 }
 
-static void drag_event(struct clipboard *c, enum yasl_private_drag_event ev,
-                       wl_fixed_t x, wl_fixed_t y)
+static void offer_free(struct offer *o)
 {
-    if (c->drag)
-        c->drag(ev, c->drag_surface, wl_fixed_to_double(x), wl_fixed_to_double(y),
-                c->drag_ud);
+    if (!o) return;
+    if (o->primary) zwp_primary_selection_offer_v1_destroy(o->proxy);
+    else wl_data_offer_destroy(o->proxy);
+    for (size_t i = 0; i < o->mime_count; i++) free(o->mimes[i]);
+    free(o->mimes); free(o->mime); free(o);
 }
 
-/* Reports a hover of the drag that entered the drag surface. `mime` is the
- * picked type, or NULL for a leave. */
-static void drop_event(struct clipboard *c, enum yasl_private_drop_event ev, const char *mime)
+static void notify_hover(struct clipboard *c, struct offer *o, bool leaving)
 {
-    if (c->drop && c->drag_surface)
-        c->drop(ev, c->drag_surface, wl_fixed_to_double(c->drag_x),
-                wl_fixed_to_double(c->drag_y), mime, c->drop_ud);
-}
-
-static void free_offer(struct offer *o);
-
-static void transfer_end(struct transfer *t, bool complete);
-
-static uint64_t transfer_timeout(void *ud, yasl_private_timer_id id, uint64_t interval)
-{
-    (void)interval;
-    struct transfer *t = ud;
-    if (t->timeout != id)
-        return 0;
-    t->timeout = 0;
-    transfer_end(t, false);
-    return 0;
+    if (!o || !o->picked) return;
+    double x = wl_fixed_to_double(c->drag_x), y = wl_fixed_to_double(c->drag_y);
+    if (o->tab && c->drag)
+        c->drag(leaving ? YASL_PRIVATE_DRAG_LEAVE : YASL_PRIVATE_DRAG_OVER, c->drag_surface, x, y, c->drag_ud);
+    else if (!o->tab && c->drop && c->drag_surface)
+        c->drop(leaving ? YASL_PRIVATE_DROP_LEAVE : YASL_PRIVATE_DROP_OVER,
+                c->drag_surface, x, y, leaving ? NULL : o->picked, c->drop_ud);
 }
 
 static void transfer_end(struct transfer *t, bool complete)
 {
+    /* Unlink and tear down before notifying so re-entrant surface destruction cannot double-free the transfer. */
     struct clipboard *owner = t->owner;
     struct transfer **p = &owner->transfers;
     while (*p && *p != t) p = &(*p)->next;
     if (*p) *p = t->next;
     yasl_loop_del_fd(owner->loop, t->id);
-    if (t->timeout)
-        yasl_loop_del_timer(owner->loop, t->timeout);
+    if (t->timeout) yasl_loop_del_timer(owner->loop, t->timeout);
     close(t->fd);
     if (t->drop) {
-        if (complete && wl_data_offer_get_version(t->drop->proxy) >=
-                WL_DATA_OFFER_FINISH_SINCE_VERSION)
+        if (complete && wl_data_offer_get_version(t->drop->proxy) >= WL_DATA_OFFER_FINISH_SINCE_VERSION)
             wl_data_offer_finish(t->drop->proxy);
-        free_offer(t->drop);
+        offer_free(t->drop);
         wl_display_flush(owner->display);
     }
-    bool notify = owner->receive && !t->cancelled &&
-            ((!t->sending && complete) || (t->paste && !complete));
-    clipboard_receive_fn receive = owner->receive;
-    void *receive_ud = owner->ud;
-    struct wl_surface *surface = t->drop_surface;
-    struct yasl_private_vector2d drop_pos = t->drop_pos;
-    uint64_t request_id = t->request_id;
-    /* The offer is freed, but t still holds the type until the callback returns. */
-    const char *drop_mime = t->drop_mime[0] ? t->drop_mime : NULL;
-    enum yasl_private_transfer_status status = complete ? YASL_PRIVATE_TRANSFER_OK : YASL_PRIVATE_TRANSFER_FAILED;
-    const char *text = complete ? (t->text ? t->text : "") : NULL;
-    size_t len = complete ? t->len : 0;
-    if (notify)
-        receive(text, len, drop_mime, surface, drop_pos, request_id, status, receive_ud);
-    free(t->text);
-    free(t);
+    if (owner->receive && !t->cancelled && ((!t->sending && complete) || (t->paste && !complete)))
+        owner->receive(complete ? (t->text ? t->text : "") : NULL, complete ? t->len : 0,
+                       t->drop_mime[0] ? t->drop_mime : NULL, t->drop_surface, t->drop_pos,
+                       t->request_id, complete ? YASL_PRIVATE_TRANSFER_OK : YASL_PRIVATE_TRANSFER_FAILED,
+                       owner->ud);
+    free(t->text); free(t);
 }
+static uint64_t transfer_timeout(void *ud, yasl_private_timer_id id, uint64_t interval)
+{ (void)interval; struct transfer *t = ud; if (t->timeout == id) { t->timeout = 0; transfer_end(t, false); } return 0; }
 
-/* A receiver can close the pipe after poll reports it writable. */
+/* Block and drain SIGPIPE per write because a peer can close the pipe after poll reports writable. */
 static ssize_t write_without_sigpipe(int fd, const void *data, size_t len)
 {
     sigset_t blocked, old, pending;
-    sigemptyset(&blocked);
-    sigaddset(&blocked, SIGPIPE);
-    int error = pthread_sigmask(SIG_BLOCK, &blocked, &old);
-    if (error) { errno = error; return -1; }
-    if (sigpending(&pending) < 0) {
-        error = errno;
-        pthread_sigmask(SIG_SETMASK, &old, NULL);
-        errno = error;
-        return -1;
-    }
-    bool already_pending = sigismember(&pending, SIGPIPE) == 1;
-    ssize_t n = write(fd, data, len);
-    error = errno;
-    if (n < 0 && error == EPIPE && !already_pending) {
-        struct timespec timeout = {0};
-        while (sigtimedwait(&blocked, NULL, &timeout) < 0 && errno == EINTR) {}
-    }
-    pthread_sigmask(SIG_SETMASK, &old, NULL);
-    errno = error;
+    sigemptyset(&blocked); sigaddset(&blocked, SIGPIPE);
+    int err = pthread_sigmask(SIG_BLOCK, &blocked, &old);
+    if (err) { errno = err; return -1; }
+    ssize_t n = -1;
+    if (sigpending(&pending) == 0) {
+        bool had = sigismember(&pending, SIGPIPE) == 1;
+        n = write(fd, data, len); err = errno;
+        if (n < 0 && err == EPIPE && !had)
+            while (sigtimedwait(&blocked, NULL, &(struct timespec){0}) < 0 && errno == EINTR) {}
+    } else { err = errno; }
+    pthread_sigmask(SIG_SETMASK, &old, NULL); errno = err;
     return n;
 }
 
@@ -187,514 +131,305 @@ static void transfer_io(void *ud, int fd, short events)
     if (t->sending) {
         ssize_t n = write_without_sigpipe(fd, t->text + t->offset, t->len - t->offset);
         if (n > 0) t->offset += (size_t)n;
-        if (t->offset == t->len || n == 0 ||
-            (n < 0 && errno != EAGAIN && errno != EINTR)) transfer_end(t, false);
-    } else {
-        if (t->capacity - t->len < 4096) {
-            size_t capacity = t->capacity ? t->capacity * 2 : 8192;
-            /* Keep one byte for the read that detects an oversized transfer. */
-            if (capacity > t->limit + 1) capacity = t->limit + 1;
-            if (capacity <= t->len) { transfer_end(t, false); return; }
-            char *text = realloc(t->text, capacity);
-            if (!text) { transfer_end(t, false); return; }
-            t->text = text;
-            t->capacity = capacity;
-        }
-        ssize_t n = read(fd, t->text + t->len, t->capacity - t->len);
-        if (n > 0) {
-            t->len += (size_t)n;
-            if (t->len > t->limit) transfer_end(t, false);
-        } else if (n == 0) {
-            bool valid = t->raw || yasl_private_utf8_validate(t->text, t->len);
-            transfer_end(t, valid);
-        } else if (errno != EAGAIN && errno != EINTR) transfer_end(t, false);
+        if (t->offset == t->len || n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR))
+            transfer_end(t, false);
+        return;
     }
+    if (t->capacity - t->len < 4096) {
+        /* Reserve one extra byte so an oversized transfer reads past limit. */
+        size_t cap = t->capacity ? t->capacity * 2 : 8192;
+        if (cap > t->limit + 1) cap = t->limit + 1;
+        char *text = cap > t->len ? realloc(t->text, cap) : NULL;
+        if (!text) { transfer_end(t, false); return; }
+        t->text = text; t->capacity = cap;
+    }
+    ssize_t n = read(fd, t->text + t->len, t->capacity - t->len);
+    if (n > 0) { t->len += (size_t)n; if (t->len > t->limit) transfer_end(t, false); }
+    else if (n == 0) transfer_end(t, t->raw || yasl_private_utf8_validate(t->text, t->len));
+    else if (errno != EAGAIN && errno != EINTR) transfer_end(t, false);
 }
 
-/* Starts a transfer on `fd`. A sending transfer writes `send_text`. A receiving
- * transfer accepts up to CLIPBOARD_TEXT_MAX bytes. A drop raises that limit
- * after the call. Returns NULL and closes `fd` on failure. */
-static struct transfer *start_transfer_text(struct clipboard *c, int fd, bool sending,
-                                            const char *send_text)
+static struct transfer *start_transfer(struct clipboard *c, int fd, bool sending, const char *send_text)
 {
     struct transfer *t = calloc(1, sizeof(*t));
     if (!t) { close(fd); return NULL; }
-    t->owner = c; t->fd = fd; t->sending = sending; t->limit = CLIPBOARD_TEXT_MAX;
+    *t = (struct transfer){.owner = c, .fd = fd, .sending = sending, .limit = CLIPBOARD_TEXT_MAX};
     int flags = fcntl(fd, F_GETFL);
-    if (flags < 0 || fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 ||
-        fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
-        close(fd);
-        free(t);
-        return NULL;
-    }
+    if (flags < 0 || fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) goto fail;
     if (sending) {
-        t->text = strdup(send_text ? send_text : "");
-        if (!t->text) { close(fd); free(t); return NULL; }
+        if (!(t->text = strdup(send_text ? send_text : ""))) goto fail;
         t->len = strlen(t->text);
     }
-    t->id = yasl_loop_add_fd(c->loop, fd, sending ? POLLOUT : POLLIN, transfer_io, t);
-    if (t->id <= 0) { close(fd); free(t->text); free(t); return NULL; }
-    t->timeout = yasl_loop_add_timer(c->loop, CLIPBOARD_TRANSFER_TIMEOUT_NS,
-                                     transfer_timeout, t);
-    if (!t->timeout) {
-        yasl_loop_del_fd(c->loop, t->id);
-        close(fd);
-        free(t->text);
-        free(t);
-        return NULL;
+    if ((t->id = yasl_loop_add_fd(c->loop, fd, sending ? POLLOUT : POLLIN, transfer_io, t)) <= 0) goto fail;
+    if (!(t->timeout = yasl_loop_add_timer(c->loop, CLIPBOARD_TRANSFER_TIMEOUT_NS, transfer_timeout, t))) {
+        yasl_loop_del_fd(c->loop, t->id); goto fail;
     }
     t->next = c->transfers; c->transfers = t;
     return t;
+fail:
+    close(fd); free(t->text); free(t); return NULL;
 }
 
-static struct transfer *start_transfer_paste(struct clipboard *c, int fd,
-        struct wl_surface *target, uint64_t request_id)
+static struct transfer *offer_receive(struct clipboard *c, struct offer *o, const char *mime)
 {
-    struct transfer *t = start_transfer_text(c, fd, false, NULL);
-    if (t) {
-        t->drop_surface = target;
-        t->request_id = request_id;
-        t->paste = true;
-    }
-    return t;
+    int fds[2];
+    if (pipe2(fds, O_CLOEXEC) < 0) return NULL;
+    if (o->primary) zwp_primary_selection_offer_v1_receive(o->proxy, mime, fds[1]);
+    else wl_data_offer_receive(o->proxy, mime, fds[1]);
+    close(fds[1]);
+    return start_transfer(c, fds[0], false, NULL);
 }
 
-static const char *match_text_mime(const char *mime)
+/* STRING and TEXT require Latin-1 bytes; omit them if UTF-8 cannot convert. */
+static void send_text_for_target(struct clipboard *c, int fd, const char *mime, const char *text)
 {
-    if (unlikely(!mime)) return NULL;
-    if (likely(!strncasecmp(mime, "text/plain", 10))) {
-        if (!strcasecmp(mime, "text/plain;charset=utf-8")) return "text/plain;charset=utf-8";
-        if (!strcasecmp(mime, "text/plain;charset=utf8")) return "text/plain;charset=utf8";
-        if (!strcasecmp(mime, "text/plain")) return "text/plain";
-    }
-    if (!strcasecmp(mime, "UTF8_STRING")) return "UTF8_STRING";
-    if (!strcasecmp(mime, "STRING")) return "STRING";
-    if (!strcasecmp(mime, "TEXT")) return "TEXT";
-    return NULL;
+    if (!text) text = "";
+    if (!mime || (strcasecmp(mime, "STRING") && strcasecmp(mime, "TEXT"))) { start_transfer(c, fd, true, text); return; }
+    size_t len = 0;
+    char *latin1 = yasl_private_utf8_to_latin1(text, &len);
+    if (!latin1) { close(fd); return; }
+    start_transfer(c, fd, true, latin1); free(latin1);
 }
 
-static void offer_keep_mime(char **slot, const char *mime)
+static void offer_record_text_mime(struct offer *o, const char *mime)
 {
-    char *copy = strdup(mime);
-    if (!copy) return;
-    free(*slot);
-    *slot = copy;
-}
-
-static void offer_add_mime(struct offer *o, const char *mime)
-{
-    if (o->mime_count == o->mime_capacity) {
-        if (o->mime_capacity > SIZE_MAX / (2 * sizeof(*o->mimes)))
+    static const char *const mimes[] = {
+        "text/plain;charset=utf-8", "text/plain;charset=utf8", "text/plain", "UTF8_STRING", "STRING", "TEXT",
+    };
+    if (!mime || (o->mime && strcasecmp(mime, mimes[0]) != 0)) return;
+    for (size_t i = 0; i < sizeof(mimes) / sizeof(mimes[0]); i++)
+        if (!strcasecmp(mime, mimes[i])) {
+            char *copy = strdup(mime);
+            if (copy) { free(o->mime); o->mime = copy; }
             return;
-        size_t next = o->mime_capacity ? o->mime_capacity * 2 : 16;
-        char **grown = realloc(o->mimes, next * sizeof(*o->mimes));
-        if (!grown) return;
-        o->mimes = grown;
-        o->mime_capacity = next;
+        }
+}
+static void pending_prune(struct sel_slot *slot, struct offer *keep)
+{
+    while (slot->pending) {
+        struct offer *o = slot->pending;
+        slot->pending = o->next; o->next = NULL;
+        if (o != keep) offer_free(o);
     }
-    char *copy = strdup(mime);
-    if (copy) o->mimes[o->mime_count++] = copy;
+}
+static void slot_set_selection(struct clipboard *c, enum sel_kind kind, struct offer *o)
+{
+    struct sel_slot *slot = &c->slot[kind];
+    pending_prune(slot, o);
+    if (kind == SEL_CLIPBOARD && o && c->drag_offer == o) c->drag_offer = NULL;
+    if (slot->selection != o) offer_free(slot->selection);
+    slot->selection = o;
+}
+static void slot_source_cancelled(struct clipboard *c, enum sel_kind kind, void *s)
+{
+    if (c->slot[kind].source == s) c->slot[kind].source = NULL;
+    if (kind == SEL_PRIMARY) zwp_primary_selection_source_v1_destroy(s); else wl_data_source_destroy(s);
+}
+static void slot_destroy_device(struct sel_slot *slot, enum sel_kind kind)
+{
+    if (!slot->device) return;
+    if (kind == SEL_PRIMARY) zwp_primary_selection_device_v1_destroy(slot->device); else wl_data_device_destroy(slot->device);
+    slot->device = NULL;
+}
+static void slot_reset(struct clipboard *c, enum sel_kind kind, bool free_text)
+{
+    struct sel_slot *slot = &c->slot[kind];
+    offer_free(slot->selection); slot->selection = NULL;
+    pending_prune(slot, NULL);
+    if (slot->source) slot_source_cancelled(c, kind, slot->source);
+    slot_destroy_device(slot, kind);
+    if (free_text) { free(slot->text); slot->text = NULL; }
 }
 
-static void offer_mime(void *ud, struct wl_data_offer *proxy, const char *mime)
+static void offer_mime(void *ud, struct wl_data_offer *p, const char *mime)
 {
-    (void)proxy;
+    (void)p;
     struct offer *o = ud;
     if (!strcmp(mime, clipboard_drag_mime())) o->tab = true;
-    offer_add_mime(o, mime);
-    const char *match = match_text_mime(mime);
-    if (match) {
-        if (!o->mime || !strcasecmp(match, "text/plain;charset=utf-8"))
-            offer_keep_mime(&o->mime, mime);
+    if (o->mime_count == o->mime_capacity && o->mime_capacity <= SIZE_MAX / (2 * sizeof(*o->mimes))) {
+        size_t next = o->mime_capacity ? o->mime_capacity * 2 : 16;
+        char **grown = realloc(o->mimes, next * sizeof(*o->mimes));
+        if (grown) { o->mimes = grown; o->mime_capacity = next; }
     }
+    char *copy = o->mime_count < o->mime_capacity ? strdup(mime) : NULL;
+    if (copy) o->mimes[o->mime_count++] = copy;
+    offer_record_text_mime(o, mime);
 }
-static void offer_source_actions(void *ud, struct wl_data_offer *proxy, uint32_t actions)
-{ (void)ud; (void)proxy; (void)actions; }
-static void offer_action(void *ud, struct wl_data_offer *proxy, uint32_t action)
-{ (void)ud; (void)proxy; (void)action; }
+static void offer_source_actions(void *ud, struct wl_data_offer *p, uint32_t a) { (void)ud; (void)p; (void)a; }
+static void offer_action(void *ud, struct wl_data_offer *p, uint32_t a) { (void)ud; (void)p; (void)a; }
 static const struct wl_data_offer_listener offer_listener = {
-    .offer = offer_mime,
-    .source_actions = offer_source_actions,
-    .action = offer_action,
+    .offer = offer_mime, .source_actions = offer_source_actions, .action = offer_action,
 };
-static void free_offer(struct offer *o)
+static void primary_offer_mime(void *ud, struct zwp_primary_selection_offer_v1 *p, const char *mime) { (void)p; offer_record_text_mime(ud, mime); }
+static const struct zwp_primary_selection_offer_v1_listener primary_offer_listener = {.offer = primary_offer_mime};
+
+static void slot_add_offer(struct clipboard *c, enum sel_kind kind, void *proxy)
 {
-    if (!o) return;
-    wl_data_offer_destroy(o->proxy);
-    free(o->mime);
-    for (size_t i = 0; i < o->mime_count; i++)
-        free(o->mimes[i]);
-    free(o->mimes);
-    free(o);
-}
-static void take_pending_offer(struct clipboard *c, struct offer *o)
-{
-    if (!o) return;
-    struct offer **p = &c->pending_offers;
-    while (*p && *p != o) p = &(*p)->next;
-    if (*p) *p = o->next;
-    o->next = NULL;
-}
-static void clear_pending_offers(struct clipboard *c)
-{
-    while (c->pending_offers) {
-        struct offer *o = c->pending_offers;
-        c->pending_offers = o->next;
-        free_offer(o);
-    }
-}
-static void data_offer(void *ud, struct wl_data_device *device, struct wl_data_offer *proxy)
-{
-    (void)device;
-    struct clipboard *c = ud;
+    bool primary = kind == SEL_PRIMARY;
     struct offer *o = calloc(1, sizeof(*o));
-    if (!o) { wl_data_offer_destroy(proxy); return; }
-    o->proxy = proxy;
-    wl_data_offer_add_listener(proxy, &offer_listener, o);
-    o->next = c->pending_offers;
-    c->pending_offers = o;
+    if (!o) { if (primary) zwp_primary_selection_offer_v1_destroy(proxy); else wl_data_offer_destroy(proxy); return; }
+    *o = (struct offer){.next = c->slot[kind].pending, .proxy = proxy, .primary = primary};
+    c->slot[kind].pending = o;
+    if (primary) zwp_primary_selection_offer_v1_add_listener(proxy, &primary_offer_listener, o);
+    else wl_data_offer_add_listener(proxy, &offer_listener, o);
 }
-static void selection(void *ud, struct wl_data_device *device, struct wl_data_offer *proxy)
+
+static void drag_offer_clear(void *ud, struct wl_data_device *dev)
 {
-    (void)device;
+    (void)dev;
     struct clipboard *c = ud;
-    struct offer *o = proxy ? wl_data_offer_get_user_data(proxy) : NULL;
-    take_pending_offer(c, o);
-    clear_pending_offers(c);
-    if (c->drag_offer == o) c->drag_offer = NULL;
-    if (c->selection != o) free_offer(c->selection);
-    c->selection = o;
+    notify_hover(c, c->drag_offer, true);
+    offer_free(c->drag_offer);
+    c->drag_offer = NULL; c->drag_surface = NULL;
 }
-/* True for a type whose bytes are UTF-8 text, so a drop checks them. Other
- * types, such as image/png, reach the application unchanged. */
-static bool drop_type_is_text(const char *mime)
-{
-    return !strncasecmp(mime, "text/", 5) || !strcasecmp(mime, "UTF8_STRING");
-}
+static void drag_motion(void *ud, struct wl_data_device *dev, uint32_t time, wl_fixed_t x, wl_fixed_t y)
+{ (void)dev; (void)time; struct clipboard *c = ud; c->drag_x = x; c->drag_y = y; notify_hover(c, c->drag_offer, false); }
 
-/* Popups and closed surfaces cannot accept drags or drops; only a live
- * toplevel root accepts them. */
-static struct wayland_surface *drag_target_surface(struct wl_surface *surface)
-{
-    struct wayland_surface *w = surface ? wl_surface_get_user_data(surface) : NULL;
-    if (!w || w->parent || w->popup || w->closed || w->destroyed)
-        return NULL;
-    return w;
-}
-
-static const char *drop_pick(struct wl_surface *surface, const struct offer *o)
-{
-    struct wayland_surface *root = drag_target_surface(surface);
-    if (!root) return NULL;
-    return yasl_private_surface_pick_drop_type(&root->base,
-            (const char *const *)o->mimes, o->mime_count);
-}
-
-static void drag_offer_clear(void *ud, struct wl_data_device *device)
-{
-    (void)device;
-    struct clipboard *c = ud;
-    if (c->drag_offer && c->drag_offer->picked) {
-        if (c->drag_offer->tab)
-            drag_event(c, YASL_PRIVATE_DRAG_LEAVE, c->drag_x, c->drag_y);
-        else
-            drop_event(c, YASL_PRIVATE_DROP_LEAVE, NULL);
-    }
-    free_offer(c->drag_offer);
-    c->drag_offer = NULL;
-    c->drag_surface = NULL;
-}
-
-static void drag_offer_enter(void *ud, struct wl_data_device *device, uint32_t serial,
-                       struct wl_surface *surface, wl_fixed_t x, wl_fixed_t y, struct wl_data_offer *proxy)
+static void drag_offer_enter(void *ud, struct wl_data_device *dev, uint32_t serial,
+                             struct wl_surface *surface, wl_fixed_t x, wl_fixed_t y,
+                             struct wl_data_offer *proxy)
 {
     struct clipboard *c = ud;
-    if (!proxy) {
-        clear_pending_offers(c);
-        drag_offer_clear(c, device);
-        return;
-    }
+    struct sel_slot *slot = &c->slot[SEL_CLIPBOARD];
+    if (!proxy) { pending_prune(slot, NULL); drag_offer_clear(c, dev); return; }
     struct offer *o = wl_data_offer_get_user_data(proxy);
-    take_pending_offer(c, o);
-    clear_pending_offers(c);
-    if (c->selection == o) c->selection = NULL;
-    if (c->drag_offer && c->drag_offer != o) free_offer(c->drag_offer);
+    pending_prune(slot, o);
+    if (slot->selection == o) slot->selection = NULL;
+    if (c->drag_offer && c->drag_offer != o) offer_free(c->drag_offer);
     c->drag_offer = o;
     const char *mime = NULL;
     if (o) {
-        if (o->tab)
-            o->picked = drag_target_surface(surface) ? clipboard_drag_mime() : NULL;
-        else
-            o->picked = drop_pick(surface, o);
+        /* Popups and closed surfaces cannot accept drags or drops; only a live toplevel root accepts them. */
+        struct wayland_surface *w = surface ? wl_surface_get_user_data(surface) : NULL;
+        struct wayland_surface *root = (!w || w->parent || w->popup || w->closed || w->destroyed) ? NULL : w;
+        o->picked = !root ? NULL : o->tab ? clipboard_drag_mime()
+            : yasl_private_surface_pick_drop_type(&root->base, (const char *const *)o->mimes, o->mime_count);
         mime = o->picked;
     }
     wl_data_offer_accept(proxy, serial, mime);
     if (o && mime && wl_data_offer_get_version(proxy) >= 3) {
-        uint32_t action = o->tab ? WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE
-                                 : WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY;
-        wl_data_offer_set_actions(proxy, action, action);
+        uint32_t act = o->tab ? WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE : WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY;
+        wl_data_offer_set_actions(proxy, act, act);
     }
-    c->drag_x = x;
-    c->drag_y = y;
-    c->drag_surface = surface;
-    if (o && o->picked) {
-        if (o->tab)
-            drag_event(c, YASL_PRIVATE_DRAG_OVER, x, y);
-        else
-            drop_event(c, YASL_PRIVATE_DROP_OVER, o->picked);
-    }
+    c->drag_x = x; c->drag_y = y; c->drag_surface = surface;
+    notify_hover(c, o, false);
 }
 
-static void drag_motion(void *ud, struct wl_data_device *device, uint32_t time, wl_fixed_t x, wl_fixed_t y)
+static void drag_drop(void *ud, struct wl_data_device *dev)
 {
-    (void)device; (void)time;
-    struct clipboard *c = ud;
-    c->drag_x = x;
-    c->drag_y = y;
-    if (c->drag_offer && c->drag_offer->picked) {
-        if (c->drag_offer->tab)
-            drag_event(c, YASL_PRIVATE_DRAG_OVER, x, y);
-        else
-            drop_event(c, YASL_PRIVATE_DROP_OVER, c->drag_offer->picked);
-    }
-}
-
-static void drag_drop(void *ud, struct wl_data_device *device)
-{
-    (void)device;
+    (void)dev;
     struct clipboard *c = ud;
     struct offer *o = c->drag_offer;
     if (!o) return;
     c->drag_offer = NULL;
-    bool v3 = wl_data_offer_get_version(o->proxy) >= 3;
     if (o->picked) {
+        double x = wl_fixed_to_double(c->drag_x), y = wl_fixed_to_double(c->drag_y);
         if (o->tab) {
-            drag_event(c, YASL_PRIVATE_DRAG_DROP, c->drag_x, c->drag_y);
-            if (v3)
+            if (c->drag) c->drag(YASL_PRIVATE_DRAG_DROP, c->drag_surface, x, y, c->drag_ud);
+            if (wl_data_offer_get_version(o->proxy) >= WL_DATA_OFFER_FINISH_SINCE_VERSION)
                 wl_data_offer_finish(o->proxy);
         } else {
-            drop_event(c, YASL_PRIVATE_DROP_LEAVE, NULL);
-            int fds[2];
-            if (pipe2(fds, O_CLOEXEC) == 0) {
-                wl_data_offer_receive(o->proxy, o->picked, fds[1]);
-                close(fds[1]);
-                struct transfer *t = start_transfer_text(c, fds[0], false, NULL);
-                if (t) {
-                    t->limit = CLIPBOARD_DROP_MAX;
-                    t->raw = !drop_type_is_text(o->picked);
-                    snprintf(t->drop_mime, sizeof(t->drop_mime), "%s", o->picked);
-                    t->drop = o;
-                    t->drop_surface = c->drag_surface;
-                    t->drop_pos = (struct yasl_private_vector2d){
-                        .x = wl_fixed_to_double(c->drag_x),
-                        .y = wl_fixed_to_double(c->drag_y),
-                    };
-                    o = NULL;
-                }
-                wl_display_flush(c->display);
+            notify_hover(c, o, true);
+            struct transfer *t = offer_receive(c, o, o->picked);
+            if (t) {
+                t->limit = CLIPBOARD_DROP_MAX;
+                t->raw = strncasecmp(o->picked, "text/", 5) && strcasecmp(o->picked, "UTF8_STRING");
+                snprintf(t->drop_mime, sizeof(t->drop_mime), "%s", o->picked);
+                t->drop = o; o = NULL;
+                t->drop_surface = c->drag_surface;
+                t->drop_pos = (struct yasl_private_vector2d){.x = x, .y = y};
             }
+            wl_display_flush(c->display);
         }
     }
     c->drag_surface = NULL;
-    free_offer(o);
+    offer_free(o);
 }
+
+static void data_offer(void *ud, struct wl_data_device *d, struct wl_data_offer *p) { (void)d; slot_add_offer(ud, SEL_CLIPBOARD, p); }
+static void selection(void *ud, struct wl_data_device *d, struct wl_data_offer *p) { (void)d; slot_set_selection(ud, SEL_CLIPBOARD, p ? wl_data_offer_get_user_data(p) : NULL); }
 static const struct wl_data_device_listener device_listener = {
     .data_offer = data_offer, .selection = selection, .enter = drag_offer_enter,
-    .leave = drag_offer_clear, .motion = drag_motion, .drop = drag_drop
+    .leave = drag_offer_clear, .motion = drag_motion, .drop = drag_drop,
 };
-static void source_target(void *ud, struct wl_data_source *s, const char *mime) { (void)ud; (void)s; (void)mime; }
-/* STRING and TEXT carry Latin-1 bytes. The other text targets carry UTF-8. */
-static bool target_is_latin1(const char *mime)
-{
-    return mime && (!strcasecmp(mime, "STRING") || !strcasecmp(mime, "TEXT"));
-}
-
-/* Call before offering STRING or TEXT. Latin-1 cannot hold every UTF-8 text. */
-static bool text_has_latin1(const char *text)
-{
-    size_t len = 0;
-    char *latin1 = yasl_private_utf8_to_latin1(text, &len);
-    free(latin1);
-    return latin1 != NULL;
-}
-
-/* Starts sending text in the encoding that the requested target expects. The
- * fd is closed without bytes if the text cannot be converted to Latin-1. */
-static void send_text_for_target(struct clipboard *c, int fd, const char *mime, const char *text)
-{
-    if (!text) text = "";
-    if (!target_is_latin1(mime)) {
-        start_transfer_text(c, fd, true, text);
-        return;
-    }
-    size_t len = 0;
-    char *latin1 = yasl_private_utf8_to_latin1(text, &len);
-    if (!latin1) {
-        close(fd);
-        return;
-    }
-    start_transfer_text(c, fd, true, latin1);
-    free(latin1);
-}
-
-static void source_send(void *ud, struct wl_data_source *s, const char *mime, int32_t fd)
-{
-    struct clipboard *c = ud;
-    (void)s;
-    send_text_for_target(c, fd, mime, c->text);
-}
-static void source_cancelled(void *ud, struct wl_data_source *s)
-{
-    struct clipboard *c = ud;
-    if (c->source == s) c->source = NULL;
-    wl_data_source_destroy(s);
-}
-static void source_dnd_drop_performed(void *ud, struct wl_data_source *s) { (void)ud; (void)s; }
+static void source_target(void *ud, struct wl_data_source *s, const char *m) { (void)ud; (void)s; (void)m; }
+static void source_dnd_drop(void *ud, struct wl_data_source *s) { (void)ud; (void)s; }
 static void source_dnd_finished(void *ud, struct wl_data_source *s) { (void)ud; (void)s; }
-static void source_action(void *ud, struct wl_data_source *s, uint32_t action) { (void)ud; (void)s; (void)action; }
+static void source_action(void *ud, struct wl_data_source *s, uint32_t a) { (void)ud; (void)s; (void)a; }
+static void source_send(void *ud, struct wl_data_source *s, const char *m, int32_t fd) { (void)s; send_text_for_target(ud, fd, m, ((struct clipboard *)ud)->slot[SEL_CLIPBOARD].text); }
+static void source_cancelled(void *ud, struct wl_data_source *s) { slot_source_cancelled(ud, SEL_CLIPBOARD, s); }
 static const struct wl_data_source_listener source_listener = {
     .target = source_target, .send = source_send, .cancelled = source_cancelled,
-    .dnd_drop_performed = source_dnd_drop_performed,
-    .dnd_finished = source_dnd_finished, .action = source_action,
+    .dnd_drop_performed = source_dnd_drop, .dnd_finished = source_dnd_finished, .action = source_action,
 };
+static void primary_data_offer(void *ud, struct zwp_primary_selection_device_v1 *d, struct zwp_primary_selection_offer_v1 *p) { (void)d; slot_add_offer(ud, SEL_PRIMARY, p); }
+static void primary_selection(void *ud, struct zwp_primary_selection_device_v1 *d, struct zwp_primary_selection_offer_v1 *p) { (void)d; slot_set_selection(ud, SEL_PRIMARY, p ? zwp_primary_selection_offer_v1_get_user_data(p) : NULL); }
+static const struct zwp_primary_selection_device_v1_listener primary_device_listener = { .data_offer = primary_data_offer, .selection = primary_selection };
+static void primary_source_send(void *ud, struct zwp_primary_selection_source_v1 *s, const char *m, int32_t fd) { (void)s; send_text_for_target(ud, fd, m, ((struct clipboard *)ud)->slot[SEL_PRIMARY].text); }
+static void primary_source_cancelled(void *ud, struct zwp_primary_selection_source_v1 *s) { slot_source_cancelled(ud, SEL_PRIMARY, s); }
+static const struct zwp_primary_selection_source_v1_listener primary_source_listener = { .send = primary_source_send, .cancelled = primary_source_cancelled };
 
-static void free_primary_offer(struct primary_offer *o)
+static void slot_bind_device(struct clipboard *c, enum sel_kind kind)
 {
-    if (o) { zwp_primary_selection_offer_v1_destroy(o->proxy); free(o->mime); free(o); }
-}
-
-static void take_pending_primary_offer(struct clipboard *c, struct primary_offer *o)
-{
-    if (!o) return;
-    struct primary_offer **p = &c->primary_pending_offers;
-    while (*p && *p != o) p = &(*p)->next;
-    if (*p) *p = o->next;
-    o->next = NULL;
-}
-
-static void clear_pending_primary_offers(struct clipboard *c)
-{
-    while (c->primary_pending_offers) {
-        struct primary_offer *o = c->primary_pending_offers;
-        c->primary_pending_offers = o->next;
-        free_primary_offer(o);
+    struct sel_slot *slot = &c->slot[kind];
+    slot_destroy_device(slot, kind);
+    if (!c->seat) return;
+    if (kind == SEL_PRIMARY && c->primary_manager) {
+        slot->device = zwp_primary_selection_device_manager_v1_get_device(c->primary_manager, c->seat);
+        if (slot->device) zwp_primary_selection_device_v1_add_listener(slot->device, &primary_device_listener, c);
+    } else if (kind == SEL_CLIPBOARD && c->manager) {
+        slot->device = wl_data_device_manager_get_data_device(c->manager, c->seat);
+        if (slot->device) wl_data_device_add_listener(slot->device, &device_listener, c);
     }
 }
 
-static void primary_offer_mime(void *ud, struct zwp_primary_selection_offer_v1 *proxy, const char *mime)
+static bool slot_copy(struct clipboard *c, enum sel_kind kind, const char *text, uint32_t serial)
 {
-    (void)proxy;
-    struct primary_offer *o = ud;
-    const char *match = match_text_mime(mime);
-    if (match) {
-        if (!o->mime || !strcasecmp(match, "text/plain;charset=utf-8"))
-            offer_keep_mime(&o->mime, mime);
+    bool primary = kind == SEL_PRIMARY;
+    if (!c || !c->slot[kind].device || (primary ? !c->primary_manager : !c->manager)) { errno = ENOTSUP; return false; }
+    if (!text) { errno = EINVAL; return false; }
+    if (!serial) { errno = EAGAIN; return false; }
+    char *copy = strdup(text);
+    if (!copy) { errno = ENOMEM; return false; }
+    struct sel_slot *slot = &c->slot[kind];
+    if (slot->source) slot_source_cancelled(c, kind, slot->source);
+    free(slot->text); slot->text = copy;
+    void *src = primary
+        ? (void *)zwp_primary_selection_device_manager_v1_create_source(c->primary_manager)
+        : (void *)wl_data_device_manager_create_data_source(c->manager);
+    if (!src) { errno = ENOMEM; return false; }
+    slot->source = src;
+    static const char *const mimes[] = {"text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "STRING", "TEXT"};
+    size_t len = 0; char *latin1 = yasl_private_utf8_to_latin1(copy, &len);
+    size_t n = latin1 ? 5 : 3; free(latin1);
+    if (primary) {
+        zwp_primary_selection_source_v1_add_listener(src, &primary_source_listener, c);
+        for (size_t i = 0; i < n; i++) zwp_primary_selection_source_v1_offer(src, mimes[i]);
+        zwp_primary_selection_device_v1_set_selection(slot->device, src, serial);
+    } else {
+        wl_data_source_add_listener(src, &source_listener, c);
+        for (size_t i = 0; i < n; i++) wl_data_source_offer(src, mimes[i]);
+        wl_data_device_set_selection(slot->device, src, serial);
     }
+    return true;
 }
 
-static const struct zwp_primary_selection_offer_v1_listener primary_offer_listener = {
-    .offer = primary_offer_mime,
-};
-
-static void primary_data_offer(void *ud, struct zwp_primary_selection_device_v1 *device,
-                               struct zwp_primary_selection_offer_v1 *proxy)
-{
-    (void)device;
-    struct clipboard *c = ud;
-    struct primary_offer *o = calloc(1, sizeof(*o));
-    if (!o) { zwp_primary_selection_offer_v1_destroy(proxy); return; }
-    o->proxy = proxy;
-    zwp_primary_selection_offer_v1_add_listener(proxy, &primary_offer_listener, o);
-    o->next = c->primary_pending_offers;
-    c->primary_pending_offers = o;
-}
-
-static void primary_selection(void *ud, struct zwp_primary_selection_device_v1 *device,
-                              struct zwp_primary_selection_offer_v1 *proxy)
-{
-    (void)device;
-    struct clipboard *c = ud;
-    struct primary_offer *o = proxy ? zwp_primary_selection_offer_v1_get_user_data(proxy) : NULL;
-    take_pending_primary_offer(c, o);
-    clear_pending_primary_offers(c);
-    if (c->primary_selection != o) free_primary_offer(c->primary_selection);
-    c->primary_selection = o;
-}
-
-static const struct zwp_primary_selection_device_v1_listener primary_device_listener = {
-    .data_offer = primary_data_offer,
-    .selection = primary_selection,
-};
-
-static void primary_source_send(void *ud, struct zwp_primary_selection_source_v1 *s,
-                                const char *mime, int32_t fd)
-{
-    (void)s;
-    struct clipboard *c = ud;
-    send_text_for_target(c, fd, mime, c->primary_text);
-}
-
-static void primary_source_cancelled(void *ud, struct zwp_primary_selection_source_v1 *s)
-{
-    struct clipboard *c = ud;
-    if (c->primary_source == s) c->primary_source = NULL;
-    zwp_primary_selection_source_v1_destroy(s);
-}
-
-static const struct zwp_primary_selection_source_v1_listener primary_source_listener = {
-    .send = primary_source_send,
-    .cancelled = primary_source_cancelled,
-};
-
-void clipboard_set_primary_manager(struct clipboard *c,
-                                   struct zwp_primary_selection_device_manager_v1 *mgr)
-{
-    if (!c) return;
-    c->primary_manager = mgr;
-    if (c->primary_device) {
-        zwp_primary_selection_device_v1_destroy(c->primary_device);
-        c->primary_device = NULL;
-    }
-    if (c->primary_manager && c->seat) {
-        c->primary_device =
-            zwp_primary_selection_device_manager_v1_get_device(c->primary_manager, c->seat);
-        if (c->primary_device)
-            zwp_primary_selection_device_v1_add_listener(c->primary_device,
-                                                         &primary_device_listener, c);
-    }
-}
-
-void clipboard_set_drag_handler(struct clipboard *c, clipboard_drag_fn fn, void *ud)
-{
-    if (!c) return;
-    c->drag = fn;
-    c->drag_ud = ud;
-}
-
-void clipboard_set_drop_handler(struct clipboard *c, clipboard_drop_fn fn, void *ud)
-{
-    if (!c) return;
-    c->drop = fn;
-    c->drop_ud = ud;
-}
-
-struct wl_data_device *clipboard_data_device(const struct clipboard *c)
-{
-    return c ? c->device : NULL;
-}
+void clipboard_set_primary_manager(struct clipboard *c, struct zwp_primary_selection_device_manager_v1 *mgr) { if (c) { c->primary_manager = mgr; slot_bind_device(c, SEL_PRIMARY); } }
+void clipboard_set_drag_handler(struct clipboard *c, clipboard_drag_fn fn, void *ud) { if (c) { c->drag = fn; c->drag_ud = ud; } }
+void clipboard_set_drop_handler(struct clipboard *c, clipboard_drop_fn fn, void *ud) { if (c) { c->drop = fn; c->drop_ud = ud; } }
+struct wl_data_device *clipboard_data_device(const struct clipboard *c) { return c ? c->slot[SEL_CLIPBOARD].device : NULL; }
+bool clipboard_copy(struct clipboard *c, const char *text, uint32_t serial) { return slot_copy(c, SEL_CLIPBOARD, text, serial); }
+bool clipboard_copy_primary(struct clipboard *c, const char *text, uint32_t serial) { return slot_copy(c, SEL_PRIMARY, text, serial); }
 
 struct clipboard *clipboard_create(struct wl_display *display, struct wl_data_device_manager *manager,
-                                  struct wl_seat *seat, struct yasl_loop *loop,
-                                  clipboard_receive_fn receive, void *ud)
+                                   struct wl_seat *seat, struct yasl_loop *loop, clipboard_receive_fn receive, void *ud)
 {
     if (!manager || !seat) return NULL;
     struct clipboard *c = calloc(1, sizeof(*c));
     if (!c) return NULL;
-    c->display = display; c->manager = manager; c->loop = loop; c->receive = receive; c->ud = ud;
-    c->device = wl_data_device_manager_get_data_device(manager, seat);
-    if (!c->device) { free(c); return NULL; }
-    c->seat = seat;
-    wl_data_device_add_listener(c->device, &device_listener, c);
+    *c = (struct clipboard){.display = display, .manager = manager, .seat = seat, .loop = loop, .receive = receive, .ud = ud};
+    slot_bind_device(c, SEL_CLIPBOARD);
+    if (!c->slot[SEL_CLIPBOARD].device) { free(c); return NULL; }
     return c;
 }
 
@@ -702,133 +437,26 @@ bool clipboard_set_seat(struct clipboard *c, struct wl_seat *seat)
 {
     if (!c || c->seat == seat) return false;
     c->seat = seat;
-    drag_offer_clear(c, c->device);
-    if (c->device) {
-        wl_data_device_destroy(c->device);
-        c->device = NULL;
-    }
-    free_offer(c->selection);
-    c->selection = NULL;
-    clear_pending_offers(c);
-    if (c->source) {
-        wl_data_source_destroy(c->source);
-        c->source = NULL;
-    }
-    if (c->primary_device) {
-        zwp_primary_selection_device_v1_destroy(c->primary_device);
-        c->primary_device = NULL;
-    }
-    free_primary_offer(c->primary_selection);
-    c->primary_selection = NULL;
-    clear_pending_primary_offers(c);
-    if (c->primary_source) {
-        zwp_primary_selection_source_v1_destroy(c->primary_source);
-        c->primary_source = NULL;
-    }
-    if (!seat) return true;
-    if (c->manager) {
-        c->device = wl_data_device_manager_get_data_device(c->manager, seat);
-        if (c->device)
-            wl_data_device_add_listener(c->device, &device_listener, c);
-    }
-    if (c->primary_manager) {
-        c->primary_device =
-            zwp_primary_selection_device_manager_v1_get_device(c->primary_manager, seat);
-        if (c->primary_device)
-            zwp_primary_selection_device_v1_add_listener(c->primary_device,
-                                                         &primary_device_listener, c);
-    }
-    return true;
-}
-
-bool clipboard_copy(struct clipboard *c, const char *text, uint32_t serial)
-{
-    if (!c || !c->device) { errno = ENOTSUP; return false; }
-    if (!text) { errno = EINVAL; return false; }
-    if (!serial) { errno = EAGAIN; return false; }
-    char *copy = strdup(text);
-    if (!copy) { errno = ENOMEM; return false; }
-    if (c->source) wl_data_source_destroy(c->source);
-    free(c->text); c->text = copy;
-    c->source = wl_data_device_manager_create_data_source(c->manager);
-    if (!c->source) { errno = ENOMEM; return false; }
-    wl_data_source_add_listener(c->source, &source_listener, c);
-    wl_data_source_offer(c->source, "text/plain;charset=utf-8");
-    wl_data_source_offer(c->source, "text/plain");
-    wl_data_source_offer(c->source, "UTF8_STRING");
-    if (text_has_latin1(copy)) {
-        wl_data_source_offer(c->source, "STRING");
-        wl_data_source_offer(c->source, "TEXT");
-    }
-    wl_data_device_set_selection(c->device, c->source, serial);
-    return true;
-}
-
-bool clipboard_copy_primary(struct clipboard *c, const char *text, uint32_t serial)
-{
-    if (!c || !c->primary_device || !c->primary_manager) { errno = ENOTSUP; return false; }
-    if (!text) { errno = EINVAL; return false; }
-    if (!serial) { errno = EAGAIN; return false; }
-    char *copy = strdup(text);
-    if (!copy) { errno = ENOMEM; return false; }
-    if (c->primary_source) zwp_primary_selection_source_v1_destroy(c->primary_source);
-    free(c->primary_text); c->primary_text = copy;
-    c->primary_source = zwp_primary_selection_device_manager_v1_create_source(c->primary_manager);
-    if (!c->primary_source) { errno = ENOMEM; return false; }
-    zwp_primary_selection_source_v1_add_listener(c->primary_source, &primary_source_listener, c);
-    zwp_primary_selection_source_v1_offer(c->primary_source, "text/plain;charset=utf-8");
-    zwp_primary_selection_source_v1_offer(c->primary_source, "text/plain");
-    zwp_primary_selection_source_v1_offer(c->primary_source, "UTF8_STRING");
-    if (text_has_latin1(copy)) {
-        zwp_primary_selection_source_v1_offer(c->primary_source, "STRING");
-        zwp_primary_selection_source_v1_offer(c->primary_source, "TEXT");
-    }
-    zwp_primary_selection_device_v1_set_selection(c->primary_device, c->primary_source, serial);
+    drag_offer_clear(c, c->slot[SEL_CLIPBOARD].device);
+    for (enum sel_kind i = SEL_CLIPBOARD; i <= SEL_PRIMARY; i++) { slot_reset(c, i, false); if (seat) slot_bind_device(c, i); }
     return true;
 }
 
 bool clipboard_request_paste(struct clipboard *c, enum yasl_private_selection selection,
                              struct wl_surface *target, uint64_t request_id)
 {
-    if (!c || !target || !c->receive)
-        return false;
-    int fds[2];
-    if (selection == YASL_PRIVATE_PRIMARY) {
-        if (!c->primary_device || !c->primary_selection || !c->primary_selection->mime) {
-            c->receive(NULL, 0, NULL, target, (struct yasl_private_vector2d){0},
-                       request_id, YASL_PRIVATE_TRANSFER_UNAVAILABLE, c->ud);
-            return true;
-        }
-        if (pipe2(fds, O_CLOEXEC) < 0) {
-            c->receive(NULL, 0, NULL, target, (struct yasl_private_vector2d){0},
-                       request_id, YASL_PRIVATE_TRANSFER_FAILED, c->ud);
-            return true;
-        }
-        zwp_primary_selection_offer_v1_receive(c->primary_selection->proxy,
-                                               c->primary_selection->mime, fds[1]);
-        close(fds[1]);
-    } else {
-        if (!c->device || !c->selection || !c->selection->mime) {
-            c->receive(NULL, 0, NULL, target, (struct yasl_private_vector2d){0},
-                       request_id, YASL_PRIVATE_TRANSFER_UNAVAILABLE, c->ud);
-            return true;
-        }
-        if (pipe2(fds, O_CLOEXEC) < 0) {
-            c->receive(NULL, 0, NULL, target, (struct yasl_private_vector2d){0},
-                       request_id, YASL_PRIVATE_TRANSFER_FAILED, c->ud);
-            return true;
-        }
-        wl_data_offer_receive(c->selection->proxy, c->selection->mime, fds[1]);
-        close(fds[1]);
-    }
-    struct transfer *transfer = start_transfer_paste(c, fds[0], target, request_id);
-    if (!transfer) {
-        c->receive(NULL, 0, NULL, target, (struct yasl_private_vector2d){0},
-                   request_id, YASL_PRIVATE_TRANSFER_FAILED, c->ud);
+    if (!c || !target || !c->receive) return false;
+    struct sel_slot *slot = &c->slot[selection == YASL_PRIVATE_PRIMARY ? SEL_PRIMARY : SEL_CLIPBOARD];
+    struct offer *offer = slot->selection;
+    bool avail = slot->device && offer && offer->mime;
+    struct transfer *t = avail ? offer_receive(c, offer, offer->mime) : NULL;
+    if (!t) {
+        c->receive(NULL, 0, NULL, target, (struct yasl_private_vector2d){0}, request_id,
+                   avail ? YASL_PRIVATE_TRANSFER_FAILED : YASL_PRIVATE_TRANSFER_UNAVAILABLE, c->ud);
         return true;
     }
-    if (wl_display_flush(c->display) < 0 && errno != EAGAIN)
-        transfer_end(transfer, false);
+    t->drop_surface = target; t->request_id = request_id; t->paste = true;
+    if (wl_display_flush(c->display) < 0 && errno != EAGAIN) transfer_end(t, false);
     return true;
 }
 
@@ -837,10 +465,7 @@ void clipboard_forget_surface(struct clipboard *c, struct wl_surface *surface)
     if (!c || !surface) return;
     for (struct transfer *t = c->transfers, *next; t; t = next) {
         next = t->next;
-        if (t->drop_surface == surface) {
-            t->cancelled = true;
-            transfer_end(t, false);
-        }
+        if (t->drop_surface == surface) { t->cancelled = true; transfer_end(t, false); }
     }
     if (c->drag_surface == surface) c->drag_surface = NULL;
 }
@@ -848,17 +473,35 @@ void clipboard_forget_surface(struct clipboard *c, struct wl_surface *surface)
 void clipboard_destroy(struct clipboard *c)
 {
     if (!c) return;
-    while (c->transfers)
-        transfer_end(c->transfers, false);
-    free_offer(c->selection);
-    clear_pending_offers(c);
-    free_offer(c->drag_offer);
-    free_primary_offer(c->primary_selection);
-    clear_pending_primary_offers(c);
-    if (c->primary_source) zwp_primary_selection_source_v1_destroy(c->primary_source);
-    if (c->primary_device) zwp_primary_selection_device_v1_destroy(c->primary_device);
-    free(c->primary_text);
-    if (c->source) wl_data_source_destroy(c->source);
-    if (c->device) wl_data_device_destroy(c->device);
-    free(c->text); free(c);
+    while (c->transfers) transfer_end(c->transfers, false);
+    offer_free(c->drag_offer);
+    for (enum sel_kind i = SEL_CLIPBOARD; i <= SEL_PRIMARY; i++) slot_reset(c, i, true);
+    free(c);
+}
+
+static struct seat *display_seat(struct yasl_private_display *d)
+{ struct wayland_display *c = (struct wayland_display *)d; return c ? (c->active_seat ? c->active_seat : c->seats) : NULL; }
+
+bool wayland_display_copy_text(struct yasl_private_display *d, enum yasl_private_selection sel, const char *text)
+{
+    struct seat *s = display_seat(d);
+    if (!text) { errno = EINVAL; return false; }
+    if (!s || !s->keyboard_focus || !s->input_serial) { errno = ESTALE; return false; }
+    if (!s->clipboard) { errno = ENOTSUP; return false; }
+    errno = 0;
+    bool ok = slot_copy(s->clipboard, sel == YASL_PRIVATE_PRIMARY ? SEL_PRIMARY : SEL_CLIPBOARD, text, s->input_serial);
+    if (!ok && !errno) errno = ENOTSUP;
+    return ok;
+}
+
+bool wayland_display_request_paste(struct yasl_private_display *d, enum yasl_private_selection sel,
+                                   struct yasl_surface *target, uint64_t request_id)
+{
+    struct wayland_surface *w = (struct wayland_surface *)target;
+    struct seat *s = display_seat(d);
+    if (!w || w->closed || w->destroyed || !request_id) { errno = EINVAL; return false; }
+    if (!s || !s->clipboard) { errno = ENOTSUP; return false; }
+    errno = 0;
+    if (!clipboard_request_paste(s->clipboard, sel, w->surface, request_id)) { errno = ENOMEM; return false; }
+    return true;
 }
