@@ -257,27 +257,29 @@ static void test_external_draw_and_retire(wui_tk_gpu_context *ctx, id<MTLDevice>
     wui_tk_scene_destroy(&scene);
 }
 
-/* The first frame sampling the texture waits on the event: a second queue writes green only after
- * a CPU-signaled gate opens, so a frame that skipped the wait would read the initial magenta. */
-static void test_external_wait_event(wui_tk_gpu_context *ctx, id<MTLDevice> dev) {
-    static atomic_bool tex_gone;
-    static atomic_bool event_gone;
-    uint8_t buf[VIEW_W * VIEW_H * 4];
+/* A texture registered with a wait on `ready` at value 1, and the work on a second queue that
+ * writes green into it and signals `ready` only after the CPU opens `gate`. Until then the
+ * texture holds magenta, so a frame that sampled it without waiting would read magenta. */
+typedef struct gated_producer {
     wui_tk_image_handle handle;
-    id<MTLCommandQueue> producer_queue = nil;
-    id<MTLCommandBuffer> producer = nil;
-    wui_tk_scene scene = {0};
+    id<MTLCommandQueue> queue;
+    id<MTLCommandBuffer> work;
+    id<MTLSharedEvent> gate;
+} gated_producer;
 
+static gated_producer start_gated_producer(
+    wui_tk_gpu_context *ctx, id<MTLDevice> dev, atomic_bool *tex_gone, atomic_bool *event_gone) {
+    gated_producer p = {0};
     @autoreleasepool {
         id<MTLTexture> tex = new_solid_texture(dev, 255u, 0u, 255u);
         id<MTLSharedEvent> ready = [dev newSharedEvent];
-        id<MTLSharedEvent> gate = [dev newSharedEvent];
-        assert(ready != nil && gate != nil);
-        watch_dealloc(tex, &tex_gone);
-        watch_dealloc(ready, &event_gone);
+        p.gate = [dev newSharedEvent];
+        assert(ready != nil && p.gate != nil);
+        watch_dealloc(tex, tex_gone);
+        watch_dealloc(ready, event_gone);
 
-        handle = register_texture(ctx, tex, ready, 1u);
-        assert(!wui_tk_image_handle_is_nil(handle));
+        p.handle = register_texture(ctx, tex, ready, 1u);
+        assert(!wui_tk_image_handle_is_nil(p.handle));
 
         uint8_t green[TEX_SIZE * TEX_SIZE * 4];
         for (size_t i = 0u; i < (size_t)TEX_SIZE * TEX_SIZE; i++) {
@@ -288,12 +290,12 @@ static void test_external_wait_event(wui_tk_gpu_context *ctx, id<MTLDevice> dev)
         }
         id<MTLBuffer> src = [dev newBufferWithBytes:green length:sizeof(green)
                                             options:MTLResourceStorageModeShared];
-        producer_queue = [dev newCommandQueue];
-        assert(src != nil && producer_queue != nil);
+        p.queue = [dev newCommandQueue];
+        assert(src != nil && p.queue != nil);
 
-        producer = [[producer_queue commandBuffer] retain];
-        [producer encodeWaitForEvent:gate value:1u];
-        id<MTLBlitCommandEncoder> blit = [producer blitCommandEncoder];
+        p.work = [[p.queue commandBuffer] retain];
+        [p.work encodeWaitForEvent:p.gate value:1u];
+        id<MTLBlitCommandEncoder> blit = [p.work blitCommandEncoder];
         [blit copyFromBuffer:src
                 sourceOffset:0u
            sourceBytesPerRow:TEX_SIZE * 4u
@@ -304,42 +306,106 @@ static void test_external_wait_event(wui_tk_gpu_context *ctx, id<MTLDevice> dev)
             destinationLevel:0u
            destinationOrigin:MTLOriginMake(0u, 0u, 0u)];
         [blit endEncoding];
-        [producer encodeSignalEvent:ready value:1u];
-        [producer commit];
-
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 150 * (int64_t)NSEC_PER_MSEC),
-                       dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-                           gate.signaledValue = 1u;
-                       });
+        [p.work encodeSignalEvent:ready value:1u];
+        [p.work commit];
 
         [src release];
-        [gate release];
         [ready release];
         [tex release];
     }
+    return p;
+}
+
+/* Opens the gate 150 ms from now, after the frame about to be rendered has been submitted. */
+static void open_gate_soon(const gated_producer *p) {
+    id<MTLSharedEvent> gate = p->gate;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 150 * (int64_t)NSEC_PER_MSEC),
+                   dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                       gate.signaledValue = 1u;
+                   });
+}
+
+static void finish_gated_producer(gated_producer *p) {
+    [p->work waitUntilCompleted];
+    assert(p->work.status == MTLCommandBufferStatusCompleted);
+    [p->work release];
+    [p->queue release];
+    [p->gate release];
+}
+
+/* The first frame sampling the texture waits on the event. */
+static void test_external_wait_event(wui_tk_gpu_context *ctx, id<MTLDevice> dev) {
+    static atomic_bool tex_gone;
+    static atomic_bool event_gone;
+    uint8_t buf[VIEW_W * VIEW_H * 4];
+    gated_producer p = start_gated_producer(ctx, dev, &tex_gone, &event_gone);
 
     /* Two quads sample the same handle; the frame encodes its wait once. */
+    wui_tk_scene scene = {0};
     assert(wui_tk_scene_reset(&scene, wui_tk_rect2f_make(0.0f, 0.0f, VIEW_W, VIEW_H)) == WUI_TK_OK);
-    add_quad(&scene, 0u, handle);
-    add_quad(&scene, 2u, handle);
+    add_quad(&scene, 0u, p.handle);
+    add_quad(&scene, 2u, p.handle);
+    open_gate_soon(&p);
     render(ctx, &scene, buf);
     assert_pixel_near(buf, VIEW_W, 16u, 16u, 20, 200, 60, 255, 1);
     assert_pixel_near(buf, VIEW_W, 80u, 16u, 20, 200, 60, 255, 1);
     assert_pixel_near(buf, VIEW_W, 48u, 16u, 0, 0, 0, 255, 1);
+    finish_gated_producer(&p);
 
-    [producer waitUntilCompleted];
-    assert(producer.status == MTLCommandBufferStatusCompleted);
-    [producer release];
-    [producer_queue release];
-
-    /* Later frames do not wait again and keep sampling the texture. */
+    /* A later frame keeps sampling the texture. */
     render(ctx, &scene, buf);
     assert_pixel_near(buf, VIEW_W, 16u, 16u, 20, 200, 60, 255, 1);
 
-    wui_tk_gpu_retire_image(ctx, handle);
+    wui_tk_gpu_retire_image(ctx, p.handle);
     drain_retirements(ctx);
     assert(wait_for_dealloc(&tex_gone));
     assert(wait_for_dealloc(&event_gone));
+    wui_tk_scene_destroy(&scene);
+}
+
+/* Frames that do not sample the texture leave its wait pending: the wait belongs to the first
+ * frame that draws the image, even after frames that drew only other images. */
+static void test_external_wait_survives_frames_without_image(
+    wui_tk_gpu_context *ctx, id<MTLDevice> dev) {
+    static atomic_bool tex_gone;
+    static atomic_bool event_gone;
+    uint8_t buf[VIEW_W * VIEW_H * 4];
+    gated_producer p = start_gated_producer(ctx, dev, &tex_gone, &event_gone);
+
+    uint8_t blue_px[4] = { 30u, 60u, 210u, 255u };
+    wui_tk_image_desc blue_desc = {
+        .width = 1u,
+        .height = 1u,
+        .format = WUI_TK_IMAGE_FORMAT_RGBA8,
+        .pixels = wui_tk_bytes_from(blue_px, sizeof(blue_px)),
+    };
+    wui_tk_image_handle blue = wui_tk_gpu_create_image(ctx, &blue_desc);
+    assert(!wui_tk_image_handle_is_nil(blue));
+
+    wui_tk_scene other = {0};
+    assert(wui_tk_scene_reset(&other, wui_tk_rect2f_make(0.0f, 0.0f, VIEW_W, VIEW_H)) == WUI_TK_OK);
+    add_quad(&other, 1u, blue);
+    render(ctx, &other, buf);
+    assert_pixel_near(buf, VIEW_W, 48u, 16u, 30, 60, 210, 255, 1);
+    assert(wui_tk_scene_reset(&other, wui_tk_rect2f_make(0.0f, 0.0f, VIEW_W, VIEW_H)) == WUI_TK_OK);
+    render(ctx, &other, buf);
+
+    wui_tk_scene scene = {0};
+    assert(wui_tk_scene_reset(&scene, wui_tk_rect2f_make(0.0f, 0.0f, VIEW_W, VIEW_H)) == WUI_TK_OK);
+    add_quad(&scene, 0u, p.handle);
+    add_quad(&scene, 1u, blue);
+    open_gate_soon(&p);
+    render(ctx, &scene, buf);
+    assert_pixel_near(buf, VIEW_W, 16u, 16u, 20, 200, 60, 255, 1);
+    assert_pixel_near(buf, VIEW_W, 48u, 16u, 30, 60, 210, 255, 1);
+    finish_gated_producer(&p);
+
+    wui_tk_gpu_retire_image(ctx, p.handle);
+    wui_tk_gpu_retire_image(ctx, blue);
+    drain_retirements(ctx);
+    assert(wait_for_dealloc(&tex_gone));
+    assert(wait_for_dealloc(&event_gone));
+    wui_tk_scene_destroy(&other);
     wui_tk_scene_destroy(&scene);
 }
 
@@ -669,6 +735,7 @@ int main(void) {
 
         test_external_draw_and_retire(ctx, dev);
         test_external_wait_event(ctx, dev);
+        test_external_wait_survives_frames_without_image(ctx, dev);
         test_external_slot_collision(ctx, dev);
         test_more_images_than_slots(ctx, dev);
         test_external_rejects_invalid(ctx, dev);
