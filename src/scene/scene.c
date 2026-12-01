@@ -974,7 +974,9 @@ static wui_tk_status stream_add_image_common(
     inst.fill_to = tint;
     inst.border_from = wui_tk_color_from_rgba32_le(array_layer);
     inst.border_to = inst.border_from;
-    inst.anim_start_ms = external ? texture_slot : image.index;
+    /* An external draw names only its slot, in easing_and_texture below; anim_start_ms 0 sends
+     * it down the renderers' explicit-slot path instead of the image-index one. */
+    inst.anim_start_ms = external ? 0u : image.index;
     inst.radius_q4 = wui_tk_to_fixed_q4(op->corner_radii[0]);
     inst.transform_slot = clamp_slot_u8(*s.current_xform_slot);
     inst.clip_slot = clamp_slot_u8(*s.current_clip_slot);

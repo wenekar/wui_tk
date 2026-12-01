@@ -177,6 +177,12 @@ static void test_scene_and_slice_commit_translated(void) {
     assert(wui_tk_slice_add_external_image(
         &slice, wui_tk_rect2f_make(32, 0, 32, 32), WUI_TK_TEX_SLOT_PROGRAM_MONITOR, 0u,
         wui_tk_rect2f_make(0, 0, 1, 1), wui_tk_rgb(255, 255, 255), 0.0f, false) == WUI_TK_OK);
+    /* An image draw names its image index; an external draw names only its slot. */
+    const wui_tk_instance *img_inst = &slice.instances[slice.instance_count - 2u];
+    const wui_tk_instance *ext_inst = &slice.instances[slice.instance_count - 1u];
+    assert(img_inst->anim_start_ms == img_h.index);
+    assert(ext_inst->anim_start_ms == 0u);
+    assert(wui_tk_unpack_texture_slot(ext_inst->easing_and_texture) == WUI_TK_TEX_SLOT_PROGRAM_MONITOR);
 
     assert(wui_tk_slice_pop_xform(&slice) == WUI_TK_OK);
     assert(wui_tk_slice_pop_clip(&slice) == WUI_TK_OK);

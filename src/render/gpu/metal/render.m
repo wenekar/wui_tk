@@ -909,7 +909,10 @@ static uint8_t find_texture_slot(
  * every slot of the batch holds another texture, the batch ends before the instance and a new
  * one starts there, so draw order is kept and a scene may sample any number of images. External
  * images with a pending event wait are listed once each in scratch_waits. An index that is not
- * live draws the white fallback in slot 0. Returns false when scratch storage cannot grow. */
+ * live draws the white fallback in slot 0, and so does an instance that names only an explicit
+ * slot (anim_start_ms 0): Metal binds nothing to fixed slots, and moving it to slot 0 keeps it
+ * from sampling a dynamic image that took the same slot. Returns false when scratch storage
+ * cannot grow. */
 static bool resolve_scene_textures(
     wui_tk_gpu_context *ctx, uint32_t inst_count, uint64_t serial,
     uint32_t *out_batch_count, uint32_t *out_wait_count) {
@@ -923,12 +926,12 @@ static bool resolve_scene_textures(
     for (uint32_t i = 0u; i < inst_count; i++) {
         wui_tk_instance *inst = &ctx->scratch_instances[i];
         if (wui_tk_unpack_primitive_kind(inst->kind_and_corners) != WUI_TK_PRIM_TEXTURED ||
-            inst->anim_duration_ms != 0u || inst->anim_start_ms == 0u) {
+            inst->anim_duration_ms != 0u) {
             continue;
         }
         uint32_t idx = inst->anim_start_ms;
         uint8_t resolved = 0u;
-        if (idx < ctx->image_slots_cap && ctx->image_slots[idx].live &&
+        if (idx != 0u && idx < ctx->image_slots_cap && ctx->image_slots[idx].live &&
             ctx->image_slots[idx].texture != nil) {
             wui_tk_mtl_image_slot *img = &ctx->image_slots[idx];
             uint8_t pref = (uint8_t)(WUI_TK_TEX_SLOT_FIRST_DYNAMIC +

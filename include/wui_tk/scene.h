@@ -622,7 +622,11 @@ WUI_TK_EXPORT wui_tk_status wui_tk_scene_add_image(
     wui_tk_scene *scene, wui_tk_rect2f rect, wui_tk_image_handle image,
     wui_tk_rect2f uv, wui_tk_color tint, float radius_px, bool linear_filter);
 
-/* Appends an external texture slot/array layer draw to scene. */
+/* Appends a draw of the external texture bound to texture_slot (array layer array_layer) to scene.
+ * The instance carries texture_slot in the texture slot field of easing_and_texture and 0 in
+ * anim_start_ms, so renderers sample what is bound to that slot (wui_tk_gpu_bind_external_vk_slot
+ * on Vulkan; Metal binds no fixed slots and draws the white fallback). A caller may set the
+ * instance's anim_start_ms to an image handle index before rendering to draw that image instead. */
 WUI_TK_EXPORT wui_tk_status wui_tk_scene_add_external_image(
     wui_tk_scene *scene, wui_tk_rect2f rect, uint16_t texture_slot, uint32_t array_layer,
     wui_tk_rect2f uv, wui_tk_color tint, float radius_px, bool linear_filter);
@@ -692,7 +696,11 @@ WUI_TK_EXPORT wui_tk_status wui_tk_slice_add_image(
     wui_tk_slice *slice, wui_tk_rect2f rect, wui_tk_image_handle image,
     wui_tk_rect2f uv, wui_tk_color tint, float radius_px, bool linear_filter);
 
-/* Appends an external texture slot/array layer draw to slice. */
+/* Appends a draw of the external texture bound to texture_slot (array layer array_layer) to slice.
+ * The instance carries texture_slot in the texture slot field of easing_and_texture and 0 in
+ * anim_start_ms, so renderers sample what is bound to that slot (wui_tk_gpu_bind_external_vk_slot
+ * on Vulkan; Metal binds no fixed slots and draws the white fallback). A caller may set the
+ * instance's anim_start_ms to an image handle index before rendering to draw that image instead. */
 WUI_TK_EXPORT wui_tk_status wui_tk_slice_add_external_image(
     wui_tk_slice *slice, wui_tk_rect2f rect, uint16_t texture_slot, uint32_t array_layer,
     wui_tk_rect2f uv, wui_tk_color tint, float radius_px, bool linear_filter);

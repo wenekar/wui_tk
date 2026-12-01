@@ -272,6 +272,67 @@ static void test_gpu_texture_slot_collision(wui_tk_gpu_context *ctx) {
     assert(wui_tk_gpu_pending_retirement_count(ctx) == 0u);
 }
 
+/* An external slot draw names only its slot, so it must not sample the owned image whose pool
+ * index equals the slot number; with no texture bound to the slot it draws white. A caller that
+ * reads the slot back and sets anim_start_ms to an image index, as a host does for its monitor
+ * slots, draws that image. */
+static void test_gpu_external_slot_draw(wui_tk_gpu_context *ctx) {
+    const uint32_t slot = WUI_TK_TEX_SLOT_PROGRAM_MONITOR;
+    uint8_t green_px[4] = { 20u, 200u, 60u, 255u };
+    wui_tk_image_desc desc = {
+        .width = 1u,
+        .height = 1u,
+        .format = WUI_TK_IMAGE_FORMAT_RGBA8,
+        .pixels = wui_tk_bytes_from(green_px, sizeof(green_px)),
+    };
+    enum { MAX_FILLERS = 256 };
+    wui_tk_image_handle fillers[MAX_FILLERS];
+    uint32_t filler_count = 0u;
+    wui_tk_image_handle at_slot = wui_tk_image_handle_nil();
+    while (filler_count < MAX_FILLERS) {
+        wui_tk_image_handle h = wui_tk_gpu_create_image(ctx, &desc);
+        assert(!wui_tk_image_handle_is_nil(h));
+        if (h.index == slot) {
+            at_slot = h;
+            break;
+        }
+        fillers[filler_count++] = h;
+    }
+    assert(!wui_tk_image_handle_is_nil(at_slot));
+
+    wui_tk_scene scene = {0};
+    assert(wui_tk_scene_reset(&scene, wui_tk_rect2f_make(0.0f, 0.0f, 64.0f, 32.0f)) == WUI_TK_OK);
+    for (uint32_t i = 0u; i < 2u; i++) {
+        assert(wui_tk_scene_add_external_image(
+            &scene, wui_tk_rect2f_make((float)i * 32.0f, 0.0f, 32.0f, 32.0f), (uint16_t)slot, 0u,
+            wui_tk_rect2f_make(0.0f, 0.0f, 1.0f, 1.0f), wui_tk_rgb(255, 255, 255), 0.0f, false) == WUI_TK_OK);
+    }
+    uint8_t buf[64 * 32 * 4];
+    memset(buf, 0, sizeof(buf));
+    assert(wui_tk_gpu_render_offscreen(
+        ctx, &scene, 64u, 32u, 1.0f, wui_tk_rgb(0, 0, 0), buf, sizeof(buf)) == WUI_TK_OK);
+    assert_pixel_near(buf, 64u, 16u, 16u, 255, 255, 255, 255, 1);
+    assert_pixel_near(buf, 64u, 48u, 16u, 255, 255, 255, 255, 1);
+
+    wui_tk_instance *host = &scene.instances[scene.instance_count - 1u];
+    assert(host->anim_start_ms == 0u);
+    assert(wui_tk_unpack_texture_slot(host->easing_and_texture) == slot);
+    host->anim_start_ms = at_slot.index;
+    assert(wui_tk_gpu_render_offscreen(
+        ctx, &scene, 64u, 32u, 1.0f, wui_tk_rgb(0, 0, 0), buf, sizeof(buf)) == WUI_TK_OK);
+    assert_pixel_near(buf, 64u, 16u, 16u, 255, 255, 255, 255, 1);
+    assert_pixel_near(buf, 64u, 48u, 16u, 20, 200, 60, 255, 1);
+
+    wui_tk_scene_destroy(&scene);
+    wui_tk_gpu_retire_image(ctx, at_slot);
+    for (uint32_t i = 0u; i < filler_count; i++) {
+        wui_tk_gpu_retire_image(ctx, fillers[i]);
+    }
+    assert(wui_tk_gpu_wait_serial(ctx, wui_tk_gpu_submitted_serial(ctx), UINT64_MAX));
+    wui_tk_gpu_collect_retirements(ctx);
+    assert(wui_tk_gpu_pending_retirement_count(ctx) == 0u);
+}
+
 static void test_gpu_offscreen_smoke_and_stability(wui_tk_gpu_context *ctx) {
     const uint32_t W = 320u;
     const uint32_t H = 180u;
@@ -926,6 +987,7 @@ int main(void) {
         assert(wui_tk_gpu_is_software(sw_ctx));
         test_gpu_fallback_texture_and_retirement(sw_ctx);
         test_gpu_texture_slot_collision(sw_ctx);
+        test_gpu_external_slot_draw(sw_ctx);
         test_ui_texture_lifecycle_and_gpu_sync(sw_ctx);
         test_gpu_offscreen_smoke_and_stability(sw_ctx);
         test_sequence1_12px_bold_gpu_crispness_and_capture(sw_ctx);
@@ -942,6 +1004,7 @@ int main(void) {
     assert(!wui_tk_str_is_empty(wui_tk_gpu_description(ctx)));
     test_gpu_fallback_texture_and_retirement(ctx);
     test_gpu_texture_slot_collision(ctx);
+    test_gpu_external_slot_draw(ctx);
     test_ui_texture_lifecycle_and_gpu_sync(ctx);
     test_gpu_offscreen_smoke_and_stability(ctx);
     test_sequence1_12px_bold_gpu_crispness_and_capture(ctx);

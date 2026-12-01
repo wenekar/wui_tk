@@ -546,6 +546,73 @@ static void test_more_images_than_slots(wui_tk_gpu_context *ctx, id<MTLDevice> d
     drain_retirements(ctx);
 }
 
+/* Metal binds nothing to fixed slots, so a draw that names only slot 29 shows white, even when
+ * one image for each of the 28 preferred slots and then one more fill the slots up to 29. */
+static void test_explicit_slot_draws_white(wui_tk_gpu_context *ctx) {
+    enum { SPAN = 28, MAX_IMAGES = 512, COLS = 10, CELL = 8, GRID_W = COLS * CELL, GRID_H = 4 * CELL };
+    static uint8_t buf[GRID_W * GRID_H * 4];
+    static wui_tk_image_handle all[MAX_IMAGES];
+    uint32_t all_count = 0u;
+    wui_tk_image_handle drawn[SPAN + 1];
+    uint32_t drawn_count = 0u;
+    bool covered[SPAN] = { false };
+    bool have_extra = false;
+    while (drawn_count < SPAN || !have_extra) {
+        assert(all_count < MAX_IMAGES);
+        uint32_t i = drawn_count;
+        uint8_t px[4] = { many_color(i, 0u), many_color(i, 1u), many_color(i, 2u), 255u };
+        wui_tk_image_desc d = {
+            .width = 1u,
+            .height = 1u,
+            .format = WUI_TK_IMAGE_FORMAT_RGBA8,
+            .pixels = wui_tk_bytes_from(px, sizeof(px)),
+        };
+        wui_tk_image_handle h = wui_tk_gpu_create_image(ctx, &d);
+        assert(!wui_tk_image_handle_is_nil(h));
+        all[all_count++] = h;
+        uint32_t pref = (h.index - 1u) % SPAN;
+        if (!covered[pref]) {
+            covered[pref] = true;
+            drawn[drawn_count++] = h;
+        } else if (!have_extra && drawn_count == SPAN) {
+            /* Every preferred slot is taken, so this one spills into slot 29. */
+            have_extra = true;
+            drawn[drawn_count++] = h;
+        }
+    }
+
+    wui_tk_scene scene = {0};
+    assert(wui_tk_scene_reset(&scene, wui_tk_rect2f_make(0.0f, 0.0f, GRID_W, GRID_H)) == WUI_TK_OK);
+    for (uint32_t i = 0u; i <= SPAN; i++) {
+        assert(wui_tk_scene_add_image(
+            &scene, wui_tk_rect2f_make((float)((i % COLS) * CELL), (float)((i / COLS) * CELL), CELL, CELL),
+            drawn[i], wui_tk_rect2f_make(0.0f, 0.0f, 1.0f, 1.0f),
+            wui_tk_rgb(255, 255, 255), 0.0f, false) == WUI_TK_OK);
+    }
+    const uint32_t ext_cell = SPAN + 1u;
+    assert(wui_tk_scene_add_external_image(
+        &scene, wui_tk_rect2f_make((float)((ext_cell % COLS) * CELL), (float)((ext_cell / COLS) * CELL), CELL, CELL),
+        WUI_TK_TEX_SLOT_PROGRAM_MONITOR, 0u, wui_tk_rect2f_make(0.0f, 0.0f, 1.0f, 1.0f),
+        wui_tk_rgb(255, 255, 255), 0.0f, false) == WUI_TK_OK);
+
+    @autoreleasepool {
+        assert(wui_tk_gpu_render_offscreen(
+            ctx, &scene, GRID_W, GRID_H, 1.0f, wui_tk_rgb(0, 0, 0), buf, sizeof(buf)) == WUI_TK_OK);
+    }
+    for (uint32_t i = 0u; i <= SPAN; i++) {
+        assert_pixel_near(buf, GRID_W, (i % COLS) * CELL + CELL / 2, (i / COLS) * CELL + CELL / 2,
+                          many_color(i, 0u), many_color(i, 1u), many_color(i, 2u), 255, 1);
+    }
+    assert_pixel_near(buf, GRID_W, (ext_cell % COLS) * CELL + CELL / 2, (ext_cell / COLS) * CELL + CELL / 2,
+                      255, 255, 255, 255, 1);
+
+    wui_tk_scene_destroy(&scene);
+    for (uint32_t i = 0u; i < all_count; i++) {
+        wui_tk_gpu_retire_image(ctx, all[i]);
+    }
+    drain_retirements(ctx);
+}
+
 static void expect_rejected(wui_tk_gpu_context *ctx, const wui_tk_external_metal_image_desc *desc) {
     @autoreleasepool {
         assert(wui_tk_image_handle_is_nil(wui_tk_gpu_register_external_metal(ctx, desc)));
@@ -738,6 +805,7 @@ int main(void) {
         test_external_wait_survives_frames_without_image(ctx, dev);
         test_external_slot_collision(ctx, dev);
         test_more_images_than_slots(ctx, dev);
+        test_explicit_slot_draws_white(ctx);
         test_external_rejects_invalid(ctx, dev);
         test_entry_points_drain_their_pools(ctx, dev);
 
