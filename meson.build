@@ -1,7 +1,7 @@
 project(
     'wui_tk',
     'c',
-    version: '0.1.1',
+    version: files('VERSION'),
     license: 'MIT',
     license_files: 'LICENSE',
     meson_version: '>=1.1.0',
@@ -160,6 +160,7 @@ add_project_arguments(public_defines + private_defines + font_defines, language:
 pub_inc = include_directories('include')
 src_inc = include_directories('include', 'src')
 
+subdir('include/wui_tk')
 subdir('src')
 
 all_objects = [

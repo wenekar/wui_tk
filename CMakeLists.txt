@@ -1,6 +1,28 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(wui_tk VERSION 0.1.1 LANGUAGES C CXX)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/VERSION")
+file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/VERSION" WUI_TK_VERSION_LINES LIMIT_COUNT 1)
+list(LENGTH WUI_TK_VERSION_LINES WUI_TK_VERSION_LINE_COUNT)
+if(NOT WUI_TK_VERSION_LINE_COUNT EQUAL 1)
+    message(FATAL_ERROR "VERSION must contain a single semantic version line (MAJOR.MINOR.PATCH)")
+endif()
+list(GET WUI_TK_VERSION_LINES 0 WUI_TK_VERSION_STRING)
+string(STRIP "${WUI_TK_VERSION_STRING}" WUI_TK_VERSION_STRING)
+if(NOT WUI_TK_VERSION_STRING MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+$")
+    message(FATAL_ERROR "VERSION must have the form MAJOR.MINOR.PATCH, got '${WUI_TK_VERSION_STRING}'")
+endif()
+
+project(wui_tk VERSION ${WUI_TK_VERSION_STRING} LANGUAGES C CXX)
+
+set(WUI_TK_VERSION_MAJOR "${PROJECT_VERSION_MAJOR}")
+set(WUI_TK_VERSION_MINOR "${PROJECT_VERSION_MINOR}")
+set(WUI_TK_VERSION_PATCH "${PROJECT_VERSION_PATCH}")
+set(WUI_TK_VERSION_STRING "${PROJECT_VERSION}")
+configure_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/include/wui_tk/version.h.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/include/wui_tk/version.h"
+    @ONLY
+)
 
 set(CMAKE_C_STANDARD 17)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -187,6 +209,7 @@ set_source_files_properties(
 target_include_directories(wui_tk_base
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/include>
         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -209,6 +232,7 @@ add_library(wui_tk::scene ALIAS wui_tk_scene)
 target_include_directories(wui_tk_scene
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/include>
         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -314,6 +338,7 @@ add_library(wui_tk::font ALIAS wui_tk_font)
 target_include_directories(wui_tk_font
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/include>
         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -474,6 +499,7 @@ add_library(wui_tk::render ALIAS wui_tk_render)
 target_include_directories(wui_tk_render
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/include>
         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
     PRIVATE
         ${WUI_TK_RENDER_PRIVATE_INCLUDES}
@@ -548,6 +574,7 @@ set_source_files_properties(src/ui/script.c PROPERTIES SKIP_UNITY_BUILD_INCLUSIO
 target_include_directories(wui_tk_ui
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/include>
         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
     PRIVATE
         "${CMAKE_CURRENT_BINARY_DIR}/generated/ui"
@@ -587,6 +614,7 @@ if(WUI_TK_ENABLE_HOST_SDL3)
     target_include_directories(wui_tk_host_sdl3
         PUBLIC
             $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+            $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/include>
             $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
         PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -658,6 +686,7 @@ set_source_files_properties(
 target_include_directories(wui_tk_host_yasl
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/include>
         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -706,7 +735,14 @@ target_link_libraries(wui_tk INTERFACE ${WUI_TK_UMBRELLA_DEPS})
 # ---------------------------------------------------------------------------
 # 8. Install & CMake package config
 # ---------------------------------------------------------------------------
-install(DIRECTORY include/wui_tk DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
+install(DIRECTORY include/wui_tk
+    DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
+    PATTERN "meson.build" EXCLUDE
+    PATTERN "*.in" EXCLUDE
+)
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/include/wui_tk/version.h"
+    DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/wui_tk"
+)
 
 set(WUI_TK_EXPORT_TARGETS wui_tk wui_tk_base wui_tk_scene wui_tk_font wui_tk_render wui_tk_ui wui_tk_host_yasl)
 if(TARGET wui_tk_host_sdl3)
@@ -751,6 +787,9 @@ if(WUI_TK_BUILD_TESTS)
 
     add_executable(wui_tk_test_core tests/core/test_core.c)
     target_include_directories(wui_tk_test_core PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_compile_definitions(wui_tk_test_core PRIVATE
+        "WUI_TK_TEST_VERSION=\"${WUI_TK_VERSION_STRING}\""
+    )
     target_link_libraries(wui_tk_test_core PRIVATE wui_tk::base)
     wui_tk_apply_strict_flags(wui_tk_test_core)
     add_test(NAME wui_tk_core COMMAND wui_tk_test_core)

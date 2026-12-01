@@ -107,7 +107,7 @@ int main() {
 ### Zig (`zig translate-c`)
 
 ```sh
-zig translate-c -I include include/wui_tk/wui_tk.h > wui_tk_c.zig
+zig translate-c -I include -I build-cmake-unity/include include/wui_tk/wui_tk.h > wui_tk_c.zig
 zig test -lc -lm build-cmake-unity/libwui_tk_scene.a build-cmake-unity/libwui_tk_base.a \
   --dep wui_tk_c -Mroot=tests/ffi/test_zig.zig -Mwui_tk_c=wui_tk_c.zig
 ```
@@ -116,6 +116,7 @@ zig test -lc -lm build-cmake-unity/libwui_tk_scene.a build-cmake-unity/libwui_tk
 
 ```rust
 // In build.rs: run bindgen::Builder::default().header("include/wui_tk/wui_tk.h")
+// with clang_arg("-I<build-dir>/include") for the generated version.h,
 // and link the static archives produced by CMake or Meson.
 let mut scene = wui_tk_scene::default(); // Zero-initialized valid scene
 unsafe {
