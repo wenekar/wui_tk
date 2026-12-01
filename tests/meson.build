@@ -23,6 +23,24 @@ test_text_break = executable(
 )
 test('wui_tk_text_break', test_text_break)
 
+test_file_dialog = executable(
+    'wui_tk_test_file_dialog',
+    files('core/file_dialog_test.c'),
+    dependencies: [wui_tk_base_dep, thread_dep],
+    override_options: ['werror=true'],
+)
+test('wui_tk_file_dialog', test_file_dialog)
+if system == 'linux'
+    dbus_run_session = find_program('dbus-run-session', required: false)
+    if dbus_run_session.found()
+        test(
+            'wui_tk_file_dialog_portal',
+            dbus_run_session,
+            args: ['--', test_file_dialog, '--portal-mock'],
+        )
+    endif
+endif
+
 test_app_identity = executable(
     'wui_tk_test_app_identity',
     files('util/app_identity_test.c'),

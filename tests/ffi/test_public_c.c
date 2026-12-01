@@ -3,6 +3,7 @@
  * own; the build gives this test only include/ (wui_tk_dep), never src/. */
 #include "wui_tk/font.h"
 
+#include "wui_tk/file_dialog.h"
 #include "wui_tk/grid.h"
 #include "wui_tk/host_yasl.h"
 #include "wui_tk/wui_tk.h"
@@ -32,6 +33,8 @@ int main(void) {
         wui_tk_font_attach_memory;
     wui_tk_status (*attach_dir)(const char *) = wui_tk_font_attach_dir;
     assert(new_family_list && done_family_list && attach_file && attach_memory && attach_dir);
+
+    assert(wui_tk_file_dialog_show(NULL) == WUI_TK_ERR_INVALID_ARG);
 
     wui_tk_font_done();
     printf("test_public_c: ok\n");

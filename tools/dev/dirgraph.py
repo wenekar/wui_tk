@@ -42,6 +42,7 @@ PUBLIC_HEADER_MODULES = {
     "wui_tk/png.h": "base",
     "wui_tk/unicode.h": "base",
     "wui_tk/platform.h": "base",
+    "wui_tk/file_dialog.h": "base",
     "wui_tk/input.h": "base",
     "wui_tk/palette.h": "scene",
     "wui_tk/anim.h": "scene",

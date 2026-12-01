@@ -153,6 +153,7 @@ set(WUI_TK_BASE_SOURCES
     src/base/config.c
     src/base/damage.c
     src/base/file.c
+    src/base/file_dialog.c
     src/base/fs.c
     src/base/grow.c
     src/base/handle.c
@@ -181,14 +182,25 @@ if(WUI_TK_HAVE_JSON)
 endif()
 if(APPLE)
     list(APPEND WUI_TK_BASE_SOURCES
-        src/base/platform/darwin/platform.c
+        src/base/platform/darwin/file_dialog.m
         src/base/platform/darwin/notify.m
+        src/base/platform/darwin/platform.c
     )
-    list(APPEND WUI_TK_BASE_DEPS "-framework AppKit" "-framework CoreFoundation" "-framework Foundation" "-framework UserNotifications")
+    list(APPEND WUI_TK_BASE_DEPS "-framework AppKit" "-framework CoreFoundation" "-framework Foundation" "-framework UniformTypeIdentifiers" "-framework UserNotifications")
 elseif(WIN32)
-    list(APPEND WUI_TK_BASE_SOURCES src/base/platform/win32/platform.c)
+    list(APPEND WUI_TK_BASE_SOURCES
+        src/base/platform/win32/file_dialog.c
+        src/base/platform/win32/platform.c
+    )
+    list(APPEND WUI_TK_BASE_DEPS ole32 shell32 uuid)
 else()
-    list(APPEND WUI_TK_BASE_SOURCES src/base/platform/linux/platform.c)
+    list(APPEND WUI_TK_BASE_SOURCES
+        src/base/platform/linux/file_dialog.c
+        src/base/platform/linux/platform.c
+    )
+    if(WUI_TK_DL_LIB)
+        list(APPEND WUI_TK_BASE_DEPS ${WUI_TK_DL_LIB})
+    endif()
 endif()
 
 add_library(wui_tk_base STATIC ${WUI_TK_BASE_SOURCES})
@@ -798,6 +810,20 @@ if(WUI_TK_BUILD_TESTS)
     target_link_libraries(wui_tk_test_text_break PRIVATE wui_tk::base)
     wui_tk_apply_strict_flags(wui_tk_test_text_break)
     add_test(NAME wui_tk_text_break COMMAND wui_tk_test_text_break)
+
+    add_executable(wui_tk_test_file_dialog tests/core/file_dialog_test.c)
+    target_link_libraries(wui_tk_test_file_dialog PRIVATE wui_tk::base Threads::Threads)
+    wui_tk_apply_strict_flags(wui_tk_test_file_dialog)
+    add_test(NAME wui_tk_file_dialog COMMAND wui_tk_test_file_dialog)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        find_program(WUI_TK_DBUS_RUN_SESSION dbus-run-session)
+        if(WUI_TK_DBUS_RUN_SESSION)
+            add_test(
+                NAME wui_tk_file_dialog_portal
+                COMMAND ${WUI_TK_DBUS_RUN_SESSION} -- $<TARGET_FILE:wui_tk_test_file_dialog> --portal-mock
+            )
+        endif()
+    endif()
 
     if(NOT WIN32)
         add_executable(wui_tk_test_app_identity tests/util/app_identity_test.c)

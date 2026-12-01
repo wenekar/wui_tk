@@ -62,6 +62,7 @@ static void test_raii_arena_and_pool(void) {
 
 static void test_scene_slice_and_c_umbrella(void) {
     assert(std::strcmp(wui_tk_version_string(), WUI_TK_VERSION_STRING) == 0);
+    assert(wui_tk_file_dialog_show(nullptr) == WUI_TK_ERR_INVALID_ARG);
 
     const wui_tk_palette pal = wui_tk_palette_preset(WUI_TK_THEME_DARK);
     assert(pal.background.a == 255u);

@@ -5,6 +5,7 @@ base_sources = files(
     'config.c',
     'damage.c',
     'file.c',
+    'file_dialog.c',
     'fs.c',
     'grow.c',
     'handle.c',
@@ -29,11 +30,21 @@ base_sources = files(
 )
 
 if system == 'darwin'
-    base_sources += files('platform/darwin/platform.c', 'platform/darwin/notify.m')
+    base_sources += files(
+        'platform/darwin/file_dialog.m',
+        'platform/darwin/notify.m',
+        'platform/darwin/platform.c',
+    )
 elif system == 'windows'
-    base_sources += files('platform/win32/platform.c')
+    base_sources += files(
+        'platform/win32/file_dialog.c',
+        'platform/win32/platform.c',
+    )
 else
-    base_sources += files('platform/linux/platform.c')
+    base_sources += files(
+        'platform/linux/file_dialog.c',
+        'platform/linux/platform.c',
+    )
 endif
 
 base_deps = [m_dep, thread_dep]
@@ -41,7 +52,15 @@ if has_json
     base_deps += [yyjson_dep]
 endif
 if system == 'darwin'
-    base_deps += [dependency('appleframeworks', modules: ['AppKit', 'CoreFoundation', 'Foundation', 'UserNotifications'])]
+    base_deps += [dependency('appleframeworks', modules: ['AppKit', 'CoreFoundation', 'Foundation', 'UniformTypeIdentifiers', 'UserNotifications'])]
+elif system == 'windows'
+    base_deps += [
+        cc.find_library('ole32'),
+        cc.find_library('shell32'),
+        cc.find_library('uuid'),
+    ]
+elif system == 'linux'
+    base_deps += [dl_dep]
 endif
 
 wui_tk_base_lib = static_library(
