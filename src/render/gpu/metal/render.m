@@ -171,6 +171,20 @@ static MTLPixelFormat map_mtl_format(uint32_t format, uint32_t *out_bpp) {
     }
 }
 
+/* Returns a +1 shader-readable 2D texture. The descriptor is autoreleased and callers may hold no
+ * autorelease pool, so it is drained here. */
+static id<MTLTexture> new_sampled_texture(
+    id<MTLDevice> dev, MTLPixelFormat fmt, uint32_t width, uint32_t height) {
+    @autoreleasepool {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
+                                                                                      width:width
+                                                                                     height:height
+                                                                                  mipmapped:NO];
+        td.usage = MTLTextureUsageShaderRead;
+        return [dev newTextureWithDescriptor:td];
+    }
+}
+
 static id<MTLRenderPipelineState> make_pipeline(id<MTLDevice> dev, id<MTLLibrary> lib,
                                                   MTLPixelFormat fmt) {
     id<MTLFunction> vert = [lib newFunctionWithName:@"scene_vertex"];
@@ -204,7 +218,10 @@ static id<MTLRenderPipelineState> make_pipeline(id<MTLDevice> dev, id<MTLLibrary
     return state;
 }
 
-wui_tk_gpu_context *wui_tk_gpu_create(const wui_tk_gpu_desc *desc) {
+/* The public entry points that create autoreleased objects (descriptors, command buffers,
+ * encoders, drawables) wrap a static implementation in their own autorelease pool, so a caller
+ * without a pool leaks nothing and a caller with one gets the objects released every frame. */
+static wui_tk_gpu_context *mtl_gpu_create(const wui_tk_gpu_desc *desc) {
     wui_tk_gpu_desc cfg = {0};
     if (desc) {
         cfg = *desc;
@@ -307,14 +324,17 @@ wui_tk_gpu_context *wui_tk_gpu_create(const wui_tk_gpu_desc *desc) {
     return ctx;
 }
 
+wui_tk_gpu_context *wui_tk_gpu_create(const wui_tk_gpu_desc *desc) {
+    @autoreleasepool {
+        return mtl_gpu_create(desc);
+    }
+}
+
 #ifdef WUI_TK_ENABLE_CELL_GRID
 static void mtl_grid_destroy(wui_tk_gpu_context *ctx);
 #endif
 
-void wui_tk_gpu_destroy(wui_tk_gpu_context *ctx) {
-    if (!ctx) {
-        return;
-    }
+static void mtl_gpu_destroy(wui_tk_gpu_context *ctx) {
     if (ctx->submitted_serial > 0u) {
         (void)wui_tk_gpu_wait_serial(ctx, ctx->submitted_serial, UINT64_MAX);
     }
@@ -362,6 +382,16 @@ void wui_tk_gpu_destroy(wui_tk_gpu_context *ctx) {
     free(ctx->scratch_transforms);
     free(ctx->scratch_xforms);
     free(ctx);
+}
+
+void wui_tk_gpu_destroy(wui_tk_gpu_context *ctx) {
+    if (!ctx) {
+        return;
+    }
+    /* Metal autoreleases objects while textures and buffers deallocate. */
+    @autoreleasepool {
+        mtl_gpu_destroy(ctx);
+    }
 }
 
 wui_tk_gpu_backend_kind wui_tk_gpu_backend(const wui_tk_gpu_context *ctx) {
@@ -434,12 +464,15 @@ void wui_tk_gpu_collect_retirements(wui_tk_gpu_context *ctx) {
     }
     uint64_t completed = wui_tk_gpu_completed_serial(ctx);
     uint32_t w = 0u;
-    for (uint32_t i = 0u; i < ctx->retiring_count; i++) {
-        if (ctx->retiring[i].retire_after_serial <= completed) {
-            [ctx->retiring[i].texture release];
-            [ctx->retiring[i].event release];
-        } else {
-            ctx->retiring[w++] = ctx->retiring[i];
+    /* Metal autoreleases objects while a texture deallocates. */
+    @autoreleasepool {
+        for (uint32_t i = 0u; i < ctx->retiring_count; i++) {
+            if (ctx->retiring[i].retire_after_serial <= completed) {
+                [ctx->retiring[i].texture release];
+                [ctx->retiring[i].event release];
+            } else {
+                ctx->retiring[w++] = ctx->retiring[i];
+            }
         }
     }
     ctx->retiring_count = w;
@@ -464,8 +497,10 @@ static void retire_mtl_objects(wui_tk_gpu_context *ctx, id<MTLTexture> texture, 
         };
     } else {
         (void)wui_tk_gpu_wait_serial(ctx, ctx->submitted_serial, UINT64_MAX);
-        [texture release];
-        [event release];
+        @autoreleasepool {
+            [texture release];
+            [event release];
+        }
     }
 }
 
@@ -502,12 +537,7 @@ wui_tk_image_handle wui_tk_gpu_create_image(
         return wui_tk_image_handle_nil();
     }
 
-    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
-                                                                                  width:desc->width
-                                                                                 height:desc->height
-                                                                              mipmapped:NO];
-    td.usage = MTLTextureUsageShaderRead;
-    id<MTLTexture> tex = [ctx->device newTextureWithDescriptor:td];
+    id<MTLTexture> tex = new_sampled_texture(ctx->device, fmt, desc->width, desc->height);
     if (!tex) {
         wui_tk_slot_pool_free(&ctx->image_pool, sh);
         return wui_tk_image_handle_nil();
@@ -545,12 +575,7 @@ wui_tk_status wui_tk_gpu_update_image(
     if (fmt == MTLPixelFormatInvalid) {
         return WUI_TK_ERR_INVALID_ARG;
     }
-    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
-                                                                                  width:desc->width
-                                                                                 height:desc->height
-                                                                              mipmapped:NO];
-    td.usage = MTLTextureUsageShaderRead;
-    id<MTLTexture> tex = [ctx->device newTextureWithDescriptor:td];
+    id<MTLTexture> tex = new_sampled_texture(ctx->device, fmt, desc->width, desc->height);
     if (!tex) {
         return WUI_TK_ERR_OUT_OF_MEMORY;
     }
@@ -655,12 +680,7 @@ static wui_tk_status sync_mtl_atlas_plane(
         fmt = MTLPixelFormatBGRA8Unorm;
         bpp = 4u;
     }
-    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
-                                                                                  width:width
-                                                                                 height:height
-                                                                              mipmapped:NO];
-    td.usage = MTLTextureUsageShaderRead;
-    id<MTLTexture> tex = [ctx->device newTextureWithDescriptor:td];
+    id<MTLTexture> tex = new_sampled_texture(ctx->device, fmt, width, height);
     if (!tex) {
         return WUI_TK_ERR_OUT_OF_MEMORY;
     }
@@ -668,7 +688,7 @@ static wui_tk_status sync_mtl_atlas_plane(
     size_t stride = stride_bytes >= row_bytes ? (size_t)stride_bytes : row_bytes;
     [tex replaceRegion:MTLRegionMake2D(0u, 0u, width, height)
            mipmapLevel:0u withBytes:pixels.data bytesPerRow:stride];
-    if (*io_tex) {
+    @autoreleasepool {
         [*io_tex release];
     }
     *io_tex = tex;
@@ -753,9 +773,11 @@ wui_tk_gpu_target *wui_tk_gpu_target_create(
     target->width = desc->width;
     target->height = desc->height;
     target->allow_tearing = desc->allow_tearing;
-    target->layer.device = ctx->device;
-    target->layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
-    target->layer.framebufferOnly = NO;
+    @autoreleasepool {
+        target->layer.device = ctx->device;
+        target->layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+        target->layer.framebufferOnly = NO;
+    }
     return target;
 }
 
@@ -774,7 +796,9 @@ wui_tk_status wui_tk_gpu_target_resize(
     }
     target->width = width;
     target->height = height;
-    target->layer.drawableSize = CGSizeMake((CGFloat)width, (CGFloat)height);
+    @autoreleasepool {
+        target->layer.drawableSize = CGSizeMake((CGFloat)width, (CGFloat)height);
+    }
     return WUI_TK_OK;
 }
 
@@ -999,7 +1023,7 @@ static wui_tk_status render_into_texture(
     return WUI_TK_OK;
 }
 
-wui_tk_status wui_tk_gpu_target_present(
+static wui_tk_status mtl_target_present(
     wui_tk_gpu_target *target, const wui_tk_scene *scene,
     float dpr, wui_tk_color clear, uint32_t frame_time_ms) {
     if (!target || !target->ctx || !scene || !wui_tk_scene_is_valid(scene)) {
@@ -1016,7 +1040,15 @@ wui_tk_status wui_tk_gpu_target_present(
         w, h, dpr, clear, frame_time_ms, drawable, false);
 }
 
-wui_tk_status wui_tk_gpu_target_capture(
+wui_tk_status wui_tk_gpu_target_present(
+    wui_tk_gpu_target *target, const wui_tk_scene *scene,
+    float dpr, wui_tk_color clear, uint32_t frame_time_ms) {
+    @autoreleasepool {
+        return mtl_target_present(target, scene, dpr, clear, frame_time_ms);
+    }
+}
+
+static wui_tk_status mtl_target_capture(
     wui_tk_gpu_target *target, const wui_tk_scene *scene,
     float dpr, wui_tk_color clear, uint32_t frame_time_ms,
     uint8_t *out_rgba8, size_t out_bytes,
@@ -1057,7 +1089,18 @@ wui_tk_status wui_tk_gpu_target_capture(
     return WUI_TK_OK;
 }
 
-wui_tk_status wui_tk_gpu_render_offscreen_at(
+wui_tk_status wui_tk_gpu_target_capture(
+    wui_tk_gpu_target *target, const wui_tk_scene *scene,
+    float dpr, wui_tk_color clear, uint32_t frame_time_ms,
+    uint8_t *out_rgba8, size_t out_bytes,
+    uint32_t *out_width, uint32_t *out_height) {
+    @autoreleasepool {
+        return mtl_target_capture(
+            target, scene, dpr, clear, frame_time_ms, out_rgba8, out_bytes, out_width, out_height);
+    }
+}
+
+static wui_tk_status mtl_render_offscreen_at(
     wui_tk_gpu_context *ctx, const wui_tk_scene *scene,
     uint32_t width, uint32_t height, float dpr, wui_tk_color clear,
     uint32_t frame_time_ms, uint8_t *out_rgba8, size_t out_bytes) {
@@ -1098,6 +1141,16 @@ wui_tk_status wui_tk_gpu_render_offscreen_at(
                       fromRegion:MTLRegionMake2D(0u, 0u, width, height)
                      mipmapLevel:0u];
     return WUI_TK_OK;
+}
+
+wui_tk_status wui_tk_gpu_render_offscreen_at(
+    wui_tk_gpu_context *ctx, const wui_tk_scene *scene,
+    uint32_t width, uint32_t height, float dpr, wui_tk_color clear,
+    uint32_t frame_time_ms, uint8_t *out_rgba8, size_t out_bytes) {
+    @autoreleasepool {
+        return mtl_render_offscreen_at(
+            ctx, scene, width, height, dpr, clear, frame_time_ms, out_rgba8, out_bytes);
+    }
 }
 
 wui_tk_status wui_tk_gpu_render_offscreen(
@@ -1338,7 +1391,7 @@ static id<CAMetalDrawable> mtl_acquire_drawable(const wui_tk_framebuffer *fb) {
     return [layer nextDrawable];
 }
 
-wui_tk_gpu_grid_status wui_tk_gpu_draw_grid_frame(
+static wui_tk_gpu_grid_status mtl_draw_grid_frame(
     wui_tk_gpu_context *ctx, struct wui_tk_framebuffer *fb,
     struct wui_tk_grid_surface *surface, const wui_tk_gpu_grid_frame *frame) {
     (void)surface;
@@ -1552,7 +1605,15 @@ wui_tk_gpu_grid_status wui_tk_gpu_draw_grid_frame(
     return WUI_TK_GPU_GRID_PRESENTED;
 }
 
-wui_tk_gpu_grid_status wui_tk_gpu_present_pixels(
+wui_tk_gpu_grid_status wui_tk_gpu_draw_grid_frame(
+    wui_tk_gpu_context *ctx, struct wui_tk_framebuffer *fb,
+    struct wui_tk_grid_surface *surface, const wui_tk_gpu_grid_frame *frame) {
+    @autoreleasepool {
+        return mtl_draw_grid_frame(ctx, fb, surface, frame);
+    }
+}
+
+static wui_tk_gpu_grid_status mtl_present_pixels(
     wui_tk_gpu_context *ctx, struct wui_tk_grid_surface *surface,
     const struct wui_tk_framebuffer *fb, const struct wui_tk_damage *damage) {
     struct wui_tk_mtl_grid_state *g = mtl_grid_ensure(ctx);
@@ -1668,6 +1729,14 @@ wui_tk_gpu_grid_status wui_tk_gpu_present_pixels(
     slot->submitted_serial = serial;
     ctx->submitted_serial = serial;
     return WUI_TK_GPU_GRID_PRESENTED;
+}
+
+wui_tk_gpu_grid_status wui_tk_gpu_present_pixels(
+    wui_tk_gpu_context *ctx, struct wui_tk_grid_surface *surface,
+    const struct wui_tk_framebuffer *fb, const struct wui_tk_damage *damage) {
+    @autoreleasepool {
+        return mtl_present_pixels(ctx, surface, fb, damage);
+    }
 }
 
 #endif /* WUI_TK_ENABLE_CELL_GRID */

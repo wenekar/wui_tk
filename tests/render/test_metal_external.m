@@ -8,6 +8,7 @@
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <QuartzCore/CAMetalLayer.h>
 #import <dispatch/dispatch.h>
 #import <objc/runtime.h>
 
@@ -50,6 +51,69 @@ enum { TEX_SIZE = 4, VIEW_W = 96, VIEW_H = 32 };
 @end
 
 static char k_probe_key;
+
+/* Decrements *count when the object it is attached to deallocates. */
+@interface WuiTkCountProbe : NSObject {
+@public
+    atomic_int *count;
+}
+@end
+
+@implementation WuiTkCountProbe
+- (void)dealloc {
+    atomic_fetch_sub(count, 1);
+    [super dealloc];
+}
+@end
+
+static void count_while_alive(id obj, atomic_int *count) {
+    WuiTkCountProbe *probe = [[WuiTkCountProbe alloc] init];
+    probe->count = count;
+    atomic_fetch_add(count, 1);
+    objc_setAssociatedObject(obj, &k_probe_key, probe, OBJC_ASSOCIATION_RETAIN);
+    [probe release];
+}
+
+static atomic_int g_drawables_alive;
+static atomic_int g_pass_descriptors_alive;
+static IMP g_render_pass_descriptor_imp;
+
+/* Counts the drawables it hands out that are still alive. */
+@interface WuiTkCountingLayer : CAMetalLayer
+@end
+
+@implementation WuiTkCountingLayer
+- (id<CAMetalDrawable>)nextDrawable {
+    id<CAMetalDrawable> drawable = [super nextDrawable];
+    if (drawable) {
+        count_while_alive(drawable, &g_drawables_alive);
+    }
+    return drawable;
+}
+@end
+
+/* Makes +[MTLRenderPassDescriptor renderPassDescriptor], which returns an autoreleased object
+ * for every frame wui_tk renders, count the descriptors that are still alive. */
+static void count_render_pass_descriptors(void) {
+    Method m = class_getClassMethod([MTLRenderPassDescriptor class], @selector(renderPassDescriptor));
+    assert(m != NULL);
+    g_render_pass_descriptor_imp = method_getImplementation(m);
+    IMP counting = imp_implementationWithBlock(^id(id cls) {
+        id desc = ((id (*)(id, SEL))g_render_pass_descriptor_imp)(cls, @selector(renderPassDescriptor));
+        if (desc) {
+            count_while_alive(desc, &g_pass_descriptors_alive);
+        }
+        return desc;
+    });
+    method_setImplementation(m, counting);
+}
+
+static bool wait_for_zero(atomic_int *count) {
+    for (int i = 0; i < 300 && atomic_load(count) > 0; i++) {
+        usleep(10000);
+    }
+    return atomic_load(count) == 0;
+}
 
 static void watch_dealloc(id obj, atomic_bool *flag) {
     atomic_store(flag, false);
@@ -452,6 +516,64 @@ static void test_external_rejects_invalid(wui_tk_gpu_context *ctx, id<MTLDevice>
     }
 }
 
+/* The entry points drain their own autorelease pools. This runs inside main's pool, which never
+ * drains while the test runs, and calls them without a pool of its own, so a render pass
+ * descriptor or drawable autoreleased into main's pool would stay alive. */
+static void test_entry_points_drain_their_pools(wui_tk_gpu_context *ctx, id<MTLDevice> dev) {
+    static atomic_bool tex_gone;
+    uint8_t buf[VIEW_W * VIEW_H * 4];
+    wui_tk_image_handle handle;
+
+    count_render_pass_descriptors();
+    @autoreleasepool {
+        id<MTLTexture> tex = new_solid_texture(dev, 220u, 30u, 40u);
+        watch_dealloc(tex, &tex_gone);
+        handle = register_texture(ctx, tex, nil, 0u);
+        assert(!wui_tk_image_handle_is_nil(handle));
+        [tex release];
+    }
+    wui_tk_scene scene = {0};
+    assert(wui_tk_scene_reset(&scene, wui_tk_rect2f_make(0.0f, 0.0f, VIEW_W, VIEW_H)) == WUI_TK_OK);
+    add_quad(&scene, 0u, handle);
+
+    assert(wui_tk_gpu_render_offscreen(
+        ctx, &scene, VIEW_W, VIEW_H, 1.0f, wui_tk_rgb(0, 0, 0), buf, sizeof(buf)) == WUI_TK_OK);
+    assert_pixel_near(buf, VIEW_W, 16u, 16u, 220, 30, 40, 255, 1);
+    assert(wait_for_zero(&g_pass_descriptors_alive));
+
+    WuiTkCountingLayer *layer = [[WuiTkCountingLayer alloc] init];
+    wui_tk_gpu_target_desc tdesc = {
+        .metal_layer = (void *)layer,
+        .width = VIEW_W,
+        .height = VIEW_H,
+    };
+    wui_tk_gpu_target *target = wui_tk_gpu_target_create(ctx, &tdesc);
+    assert(target != NULL);
+    assert(wui_tk_gpu_target_resize(target, VIEW_W, VIEW_H) == WUI_TK_OK);
+    for (int frame = 0; frame < 8; frame++) {
+        assert(wui_tk_gpu_target_present(target, &scene, 1.0f, wui_tk_rgb(0, 0, 0), 0u) == WUI_TK_OK);
+    }
+    uint32_t cw = 0u;
+    uint32_t ch = 0u;
+    memset(buf, 0, sizeof(buf));
+    assert(wui_tk_gpu_target_capture(
+        target, &scene, 1.0f, wui_tk_rgb(0, 0, 0), 0u, buf, sizeof(buf), &cw, &ch) == WUI_TK_OK);
+    assert(cw == VIEW_W && ch == VIEW_H);
+    assert_pixel_near(buf, VIEW_W, 16u, 16u, 220, 30, 40, 255, 1);
+    assert_pixel_near(buf, VIEW_W, 48u, 16u, 0, 0, 0, 255, 1);
+
+    assert(wui_tk_gpu_wait_serial(ctx, wui_tk_gpu_submitted_serial(ctx), UINT64_MAX));
+    assert(wait_for_zero(&g_pass_descriptors_alive));
+    assert(wait_for_zero(&g_drawables_alive));
+
+    wui_tk_gpu_retire_image(ctx, handle);
+    drain_retirements(ctx);
+    assert(wait_for_dealloc(&tex_gone));
+    wui_tk_gpu_target_destroy(target);
+    [layer release];
+    wui_tk_scene_destroy(&scene);
+}
+
 int main(void) {
     @autoreleasepool {
         wui_tk_gpu_context *ctx = wui_tk_gpu_create(NULL);
@@ -464,6 +586,7 @@ int main(void) {
         test_external_wait_event(ctx, dev);
         test_external_slot_collision(ctx, dev);
         test_external_rejects_invalid(ctx, dev);
+        test_entry_points_drain_their_pools(ctx, dev);
 
         wui_tk_gpu_destroy(ctx);
     }
