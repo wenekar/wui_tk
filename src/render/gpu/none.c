@@ -1,6 +1,7 @@
 /* No-GPU stub implementing wui_tk_gpu_* when Vulkan and Metal are disabled. */
 
 #include "wui_tk/gpu.h"
+#include "render/internal/gpu_external.h"
 
 #include <stddef.h>
 
@@ -74,7 +75,7 @@ wui_tk_status wui_tk_gpu_update_image(
     return WUI_TK_ERR_UNSUPPORTED;
 }
 
-wui_tk_image_handle wui_tk_gpu_register_external(
+wui_tk_image_handle wui_tk_gpu_backend_register_external(
     wui_tk_gpu_context *ctx, const wui_tk_external_image_desc *desc) {
     (void)ctx;
     (void)desc;

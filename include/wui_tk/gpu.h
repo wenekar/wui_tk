@@ -232,14 +232,15 @@ WUI_TK_EXPORT wui_tk_status wui_tk_gpu_update_image(
  * safe there, but portable callers follow the general rule. Retaining a texture from
  * CVMetalTextureCache does not keep its backing store alive: keep the CVMetalTextureRef or
  * CVPixelBuffer until the retire has completed.
- * Returns {0, 0} when ctx or desc is NULL, when flags or reserved is not zero, when desc does not
- * meet the requirements of the context's backend, or when ctx has no GPU backend. */
+ * Returns {0, 0} when ctx or desc is NULL, when width or height is zero, when flags or reserved is
+ * not zero, when desc does not meet the requirements of the context's backend, or when ctx has no
+ * GPU backend. */
 WUI_TK_EXPORT wui_tk_image_handle wui_tk_gpu_register_external(
     wui_tk_gpu_context *ctx, const wui_tk_external_image_desc *desc);
 
-/* Superseded by wui_tk_gpu_register_external(), which it calls with the same fields (flags and
- * reserved are ignored, as they always were). Returns {0, 0} when desc or its vk_image_view is
- * NULL or ctx is not using Vulkan. */
+/* Superseded by wui_tk_gpu_register_external(): registers the same fields, but flags and reserved
+ * are ignored and a zero width or height is accepted, as they always were. Returns {0, 0} when
+ * ctx, desc, or its vk_image_view is NULL or ctx is not using Vulkan. */
 WUI_TK_EXPORT wui_tk_image_handle wui_tk_gpu_register_external_vk(
     wui_tk_gpu_context *ctx, const wui_tk_external_vk_image_desc *desc);
 

@@ -2,6 +2,7 @@
 
 #include "render/gpu/vulkan/internal.h"
 #include "render/gpu/vulkan/vulkan_shaders_spv.h"
+#include "render/internal/gpu_external.h"
 #include "base/grow.h"
 
 #include <ctype.h>
@@ -1572,7 +1573,7 @@ wui_tk_status wui_tk_gpu_update_image(
     return WUI_TK_OK;
 }
 
-wui_tk_image_handle wui_tk_gpu_register_external(
+wui_tk_image_handle wui_tk_gpu_backend_register_external(
     wui_tk_gpu_context *ctx, const wui_tk_external_image_desc *desc) {
     if (!ctx || !desc || !desc->view || desc->flags != 0u || desc->reserved != 0u) {
         return wui_tk_image_handle_nil();

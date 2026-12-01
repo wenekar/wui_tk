@@ -150,6 +150,38 @@ static bool flush_pending_uploads(wui_tk_gpu_context *ctx, wui_tk_vk_frame_slot 
     return true;
 }
 
+/* Adds image idx's one-shot timeline wait to this submit when one is pending. */
+static void queue_image_wait(wui_tk_gpu_context *ctx, uint32_t idx,
+                             VkSemaphoreSubmitInfo *extra_waits, uint32_t *extra_wait_count,
+                             uint32_t max_extra_waits) {
+    wui_tk_vk_image_slot *img = &ctx->image_slots[idx];
+    if (!img->wait_pending || img->wait_semaphore == VK_NULL_HANDLE ||
+        *extra_wait_count >= max_extra_waits) {
+        return;
+    }
+    extra_waits[(*extra_wait_count)++] = (VkSemaphoreSubmitInfo){
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+        .semaphore = img->wait_semaphore,
+        .value = img->wait_semaphore_value,
+        .stageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+    };
+    img->wait_pending = false;
+}
+
+/* Returns the pool index of the live image bound to explicit slot, or 0 when none is bound. */
+static uint32_t bound_slot_image(const wui_tk_gpu_context *ctx, uint8_t slot) {
+    if (slot >= WUI_TK_VK_TEXTURE_ARRAY_COUNT || wui_tk_image_handle_is_nil(ctx->bound_slots[slot])) {
+        return 0u;
+    }
+    uint32_t idx = wui_tk_slot_pool_lookup(
+        &ctx->image_pool, wui_tk_slot_handle_from_image(ctx->bound_slots[slot]));
+    if (idx == 0u || idx >= ctx->image_slots_cap || !ctx->image_slots[idx].live ||
+        ctx->image_slots[idx].view == VK_NULL_HANDLE) {
+        return 0u;
+    }
+    return idx;
+}
+
 static bool prepare_scene_buffers(wui_tk_gpu_context *ctx, wui_tk_vk_frame_slot *slot,
                                   const wui_tk_scene *scene, uint32_t frame_time_ms,
                                   uint32_t *out_instance_count,
@@ -194,74 +226,69 @@ static bool prepare_scene_buffers(wui_tk_gpu_context *ctx, wui_tk_vk_frame_slot 
     }
     slot_locked[0] = true;
 
+    /* Explicit-slot draws (anim_start_ms 0) sample the image bound to their slot with
+     * wui_tk_gpu_bind_external_vk_slot. They claim their slots before any image index is
+     * resolved, so a dynamic image can never spill into a bound slot whichever is drawn first. An
+     * explicit draw whose slot has nothing bound moves to the white fallback in slot 0, as on
+     * Metal, instead of sampling whatever dynamic image takes that slot. */
+    for (uint32_t i = 0u; i < inst_count; i++) {
+        wui_tk_instance *inst = &ctx->scratch_instances[i];
+        if (wui_tk_unpack_primitive_kind(inst->kind_and_corners) != WUI_TK_PRIM_TEXTURED ||
+            inst->anim_duration_ms != 0u || inst->anim_start_ms != 0u) {
+            continue;
+        }
+        uint8_t explicit_slot = wui_tk_unpack_texture_slot(inst->easing_and_texture);
+        if (explicit_slot == 0u) {
+            continue;
+        }
+        uint32_t idx = bound_slot_image(ctx, explicit_slot);
+        if (idx == 0u) {
+            inst->easing_and_texture = wui_tk_pack_easing_and_texture(
+                wui_tk_unpack_easing(inst->easing_and_texture), 0u);
+            continue;
+        }
+        if (!slot_locked[explicit_slot]) {
+            slot_locked[explicit_slot] = true;
+            slot_views[explicit_slot] = ctx->image_slots[idx].view;
+            queue_image_wait(ctx, idx, extra_waits, extra_wait_count, max_extra_waits);
+        }
+    }
+
     /* One frame binds at most 31 textures: an image that finds every slot taken falls back to the
      * white texture in slot 0. The Metal backend splits the draw into batches with their own
      * bindings instead (resolve_scene_textures in metal/render.m); port that here once it can be
      * tested on Vulkan. */
     for (uint32_t i = 0u; i < inst_count; i++) {
         wui_tk_instance *inst = &ctx->scratch_instances[i];
-        if (wui_tk_unpack_primitive_kind(inst->kind_and_corners) != WUI_TK_PRIM_TEXTURED) {
+        if (wui_tk_unpack_primitive_kind(inst->kind_and_corners) != WUI_TK_PRIM_TEXTURED ||
+            inst->anim_duration_ms != 0u || inst->anim_start_ms == 0u) {
             continue;
         }
-        if (inst->anim_duration_ms == 0u && inst->anim_start_ms != 0u) {
-            uint32_t idx = inst->anim_start_ms;
-            uint8_t resolved_slot = 0u;
-            if (idx < ctx->image_slots_cap && ctx->image_slots[idx].live &&
-                ctx->image_slots[idx].view != VK_NULL_HANDLE) {
-                uint8_t pref = (uint8_t)(WUI_TK_TEX_SLOT_FIRST_DYNAMIC +
-                                         ((idx - 1u) % (WUI_TK_TEX_SLOT_PROGRAM_MONITOR - WUI_TK_TEX_SLOT_FIRST_DYNAMIC)));
-                if (!slot_locked[pref] || slot_views[pref] == ctx->image_slots[idx].view) {
-                    resolved_slot = pref;
-                } else {
-                    for (uint8_t s = 1u; s < WUI_TK_VK_TEXTURE_ARRAY_COUNT; s++) {
-                        if (!slot_locked[s] || slot_views[s] == ctx->image_slots[idx].view) {
-                            resolved_slot = s;
-                            break;
-                        }
-                    }
-                }
-                if (resolved_slot != 0u) {
-                    slot_locked[resolved_slot] = true;
-                    slot_views[resolved_slot] = ctx->image_slots[idx].view;
-                    if (ctx->image_slots[idx].wait_pending &&
-                        ctx->image_slots[idx].wait_semaphore != VK_NULL_HANDLE &&
-                        *extra_wait_count < max_extra_waits) {
-                        extra_waits[(*extra_wait_count)++] = (VkSemaphoreSubmitInfo){
-                            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
-                            .semaphore = ctx->image_slots[idx].wait_semaphore,
-                            .value = ctx->image_slots[idx].wait_semaphore_value,
-                            .stageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-                        };
-                        ctx->image_slots[idx].wait_pending = false;
+        uint32_t idx = inst->anim_start_ms;
+        uint8_t resolved_slot = 0u;
+        if (idx < ctx->image_slots_cap && ctx->image_slots[idx].live &&
+            ctx->image_slots[idx].view != VK_NULL_HANDLE) {
+            VkImageView view = ctx->image_slots[idx].view;
+            uint8_t pref = (uint8_t)(WUI_TK_TEX_SLOT_FIRST_DYNAMIC +
+                                     ((idx - 1u) % (WUI_TK_TEX_SLOT_PROGRAM_MONITOR - WUI_TK_TEX_SLOT_FIRST_DYNAMIC)));
+            if (!slot_locked[pref] || slot_views[pref] == view) {
+                resolved_slot = pref;
+            } else {
+                for (uint8_t s = 1u; s < WUI_TK_VK_TEXTURE_ARRAY_COUNT; s++) {
+                    if (!slot_locked[s] || slot_views[s] == view) {
+                        resolved_slot = s;
+                        break;
                     }
                 }
             }
-            inst->easing_and_texture = wui_tk_pack_easing_and_texture(
-                wui_tk_unpack_easing(inst->easing_and_texture), resolved_slot);
-        } else if (inst->anim_duration_ms == 0u && inst->anim_start_ms == 0u) {
-            uint8_t explicit_slot = wui_tk_unpack_texture_slot(inst->easing_and_texture);
-            if (explicit_slot > 0u && explicit_slot < WUI_TK_VK_TEXTURE_ARRAY_COUNT &&
-                !wui_tk_image_handle_is_nil(ctx->bound_slots[explicit_slot])) {
-                uint32_t idx = wui_tk_slot_pool_lookup(
-                    &ctx->image_pool, wui_tk_slot_handle_from_image(ctx->bound_slots[explicit_slot]));
-                if (idx > 0u && idx < ctx->image_slots_cap && ctx->image_slots[idx].live &&
-                    ctx->image_slots[idx].view != VK_NULL_HANDLE) {
-                    slot_locked[explicit_slot] = true;
-                    slot_views[explicit_slot] = ctx->image_slots[idx].view;
-                    if (ctx->image_slots[idx].wait_pending &&
-                        ctx->image_slots[idx].wait_semaphore != VK_NULL_HANDLE &&
-                        *extra_wait_count < max_extra_waits) {
-                        extra_waits[(*extra_wait_count)++] = (VkSemaphoreSubmitInfo){
-                            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
-                            .semaphore = ctx->image_slots[idx].wait_semaphore,
-                            .value = ctx->image_slots[idx].wait_semaphore_value,
-                            .stageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-                        };
-                        ctx->image_slots[idx].wait_pending = false;
-                    }
-                }
+            if (resolved_slot != 0u) {
+                slot_locked[resolved_slot] = true;
+                slot_views[resolved_slot] = view;
+                queue_image_wait(ctx, idx, extra_waits, extra_wait_count, max_extra_waits);
             }
         }
+        inst->easing_and_texture = wui_tk_pack_easing_and_texture(
+            wui_tk_unpack_easing(inst->easing_and_texture), resolved_slot);
     }
 
     /* Upload instance SSBO. */

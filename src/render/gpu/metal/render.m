@@ -11,6 +11,7 @@
 #include "render/gpu/metal/metal_shader_source.h"
 #ifdef WUI_TK_ENABLE_CELL_GRID
 #include "render/gpu/grid_build.h"
+#include "render/internal/gpu_external.h"
 #include "wui_tk/damage.h"
 #include "wui_tk/geom.h"
 #include "wui_tk/grid.h"
@@ -666,7 +667,7 @@ static bool mtl_format_samples_as_float(MTLPixelFormat fmt) {
 
 /* The texture comes in image; view, layout, and format belong to Vulkan and must be empty, so a
  * Vulkan descriptor is refused before its VkImage is messaged as an object. */
-wui_tk_image_handle wui_tk_gpu_register_external(
+wui_tk_image_handle wui_tk_gpu_backend_register_external(
     wui_tk_gpu_context *ctx, const wui_tk_external_image_desc *desc) {
     if (!ctx || !desc || !desc->image || desc->view || desc->layout != 0u || desc->format != 0u ||
         desc->width == 0u || desc->height == 0u || desc->flags != 0u || desc->reserved != 0u) {
@@ -675,6 +676,11 @@ wui_tk_image_handle wui_tk_gpu_register_external(
     id<MTLTexture> tex = (id<MTLTexture>)desc->image;
     id<MTLEvent> event = (id<MTLEvent>)desc->wait;
     @autoreleasepool {
+        /* Any other object (an MTLBuffer, say) would raise on the first texture property. */
+        if (![(id)tex conformsToProtocol:@protocol(MTLTexture)] ||
+            (event && ![(id)event conformsToProtocol:@protocol(MTLEvent)])) {
+            return wui_tk_image_handle_nil();
+        }
         /* MTLSharedEvent reports no device, so only an event naming another device is refused. */
         id<MTLDevice> event_device = event ? event.device : nil;
         if (tex.device != ctx->device || (event_device && event_device != ctx->device)) {

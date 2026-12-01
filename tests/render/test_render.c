@@ -333,6 +333,148 @@ static void test_gpu_external_slot_draw(wui_tk_gpu_context *ctx) {
     assert(wui_tk_gpu_pending_retirement_count(ctx) == 0u);
 }
 
+static uint8_t spill_color(uint32_t i, uint32_t channel) {
+    return channel == 0u ? (uint8_t)(10u + 6u * i)
+         : channel == 1u ? (uint8_t)(250u - 5u * i)
+                         : (uint8_t)((37u * i + 11u) % 256u);
+}
+
+/* One image for each of the 28 preferred dynamic slots plus three more fill every slot through
+ * 31, so the extras spill into slots 29, 30, and 31. Draws that name only those slots, with
+ * nothing bound to them, must show white whether they come before or after the images, and
+ * every image must keep its own color. */
+static void test_gpu_explicit_slots_after_spill(wui_tk_gpu_context *ctx) {
+    enum { SPAN = 28, EXTRA = 3, DRAWN = SPAN + EXTRA, MAX_IMAGES = 512, COLS = 10, CELL = 8,
+           GRID_W = COLS * CELL, GRID_H = 4 * CELL };
+    static uint8_t buf[GRID_W * GRID_H * 4];
+    static wui_tk_image_handle all[MAX_IMAGES];
+    uint32_t all_count = 0u;
+    wui_tk_image_handle drawn[DRAWN];
+    uint32_t drawn_count = 0u;
+    uint32_t extra_count = 0u;
+    bool covered[SPAN] = { false };
+    while (drawn_count < DRAWN) {
+        assert(all_count < MAX_IMAGES);
+        uint32_t i = drawn_count;
+        uint8_t px[4] = { spill_color(i, 0u), spill_color(i, 1u), spill_color(i, 2u), 255u };
+        wui_tk_image_desc d = {
+            .width = 1u,
+            .height = 1u,
+            .format = WUI_TK_IMAGE_FORMAT_RGBA8,
+            .pixels = wui_tk_bytes_from(px, sizeof(px)),
+        };
+        wui_tk_image_handle h = wui_tk_gpu_create_image(ctx, &d);
+        assert(!wui_tk_image_handle_is_nil(h));
+        all[all_count++] = h;
+        uint32_t pref = (h.index - 1u) % SPAN;
+        if (!covered[pref]) {
+            covered[pref] = true;
+            drawn[drawn_count++] = h;
+        } else if (extra_count < EXTRA) {
+            extra_count++;
+            drawn[drawn_count++] = h;
+        }
+    }
+
+    const uint8_t slots[3] = { WUI_TK_TEX_SLOT_PROGRAM_MONITOR, WUI_TK_TEX_SLOT_SOURCE_MONITOR,
+                               WUI_TK_TEX_SLOT_THUMBNAIL_ARRAY };
+    for (uint32_t explicit_first = 0u; explicit_first < 2u; explicit_first++) {
+        wui_tk_scene scene = {0};
+        assert(wui_tk_scene_reset(&scene, wui_tk_rect2f_make(0.0f, 0.0f, GRID_W, GRID_H)) == WUI_TK_OK);
+        for (uint32_t pass = 0u; pass < 2u; pass++) {
+            if ((pass == 0u) == (explicit_first == 1u)) {
+                for (uint32_t e = 0u; e < 3u; e++) {
+                    uint32_t cell = DRAWN + e;
+                    assert(wui_tk_scene_add_external_image(
+                        &scene, wui_tk_rect2f_make((float)((cell % COLS) * CELL), (float)((cell / COLS) * CELL), CELL, CELL),
+                        slots[e], 0u, wui_tk_rect2f_make(0.0f, 0.0f, 1.0f, 1.0f),
+                        wui_tk_rgb(255, 255, 255), 0.0f, false) == WUI_TK_OK);
+                }
+            } else {
+                for (uint32_t i = 0u; i < DRAWN; i++) {
+                    assert(wui_tk_scene_add_image(
+                        &scene, wui_tk_rect2f_make((float)((i % COLS) * CELL), (float)((i / COLS) * CELL), CELL, CELL),
+                        drawn[i], wui_tk_rect2f_make(0.0f, 0.0f, 1.0f, 1.0f),
+                        wui_tk_rgb(255, 255, 255), 0.0f, false) == WUI_TK_OK);
+                }
+            }
+        }
+        memset(buf, 0, sizeof(buf));
+        assert(wui_tk_gpu_render_offscreen(
+            ctx, &scene, GRID_W, GRID_H, 1.0f, wui_tk_rgb(0, 0, 0), buf, sizeof(buf)) == WUI_TK_OK);
+        for (uint32_t i = 0u; i < DRAWN; i++) {
+            assert_pixel_near(buf, GRID_W, (i % COLS) * CELL + CELL / 2, (i / COLS) * CELL + CELL / 2,
+                              spill_color(i, 0u), spill_color(i, 1u), spill_color(i, 2u), 255, 1);
+        }
+        for (uint32_t e = 0u; e < 3u; e++) {
+            uint32_t cell = DRAWN + e;
+            assert_pixel_near(buf, GRID_W, (cell % COLS) * CELL + CELL / 2, (cell / COLS) * CELL + CELL / 2,
+                              255, 255, 255, 255, 1);
+        }
+        wui_tk_scene_destroy(&scene);
+    }
+
+    for (uint32_t i = 0u; i < all_count; i++) {
+        wui_tk_gpu_retire_image(ctx, all[i]);
+    }
+    assert(wui_tk_gpu_wait_serial(ctx, wui_tk_gpu_submitted_serial(ctx), UINT64_MAX));
+    wui_tk_gpu_collect_retirements(ctx);
+    assert(wui_tk_gpu_pending_retirement_count(ctx) == 0u);
+}
+
+/* wui_tk_gpu_register_external checks the fields every backend shares the same way: context,
+ * size, flags, and reserved. A descriptor shaped for the other backend is refused. The
+ * superseded Vulkan call still accepts a zero size on Vulkan, as it always has. Nothing here is
+ * drawn, so the non-null placeholder handles are never dereferenced. */
+static void test_gpu_register_external_rejects(wui_tk_gpu_context *ctx) {
+    void *placeholder = (void *)(uintptr_t)0x1000u;
+    wui_tk_external_image_desc zero = {0};
+    assert(wui_tk_image_handle_is_nil(wui_tk_gpu_register_external(NULL, &zero)));
+    assert(wui_tk_image_handle_is_nil(wui_tk_gpu_register_external(ctx, NULL)));
+    assert(wui_tk_image_handle_is_nil(wui_tk_gpu_register_external(ctx, &zero)));
+
+    wui_tk_external_image_desc vk_shaped = {
+        .view = placeholder,
+        .layout = 5u, /* VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL */
+        .width = 4u,
+        .height = 4u,
+    };
+    wui_tk_external_image_desc d = vk_shaped;
+    d.width = 0u;
+    assert(wui_tk_image_handle_is_nil(wui_tk_gpu_register_external(ctx, &d)));
+    d = vk_shaped;
+    d.height = 0u;
+    assert(wui_tk_image_handle_is_nil(wui_tk_gpu_register_external(ctx, &d)));
+    d = vk_shaped;
+    d.flags = 1u;
+    assert(wui_tk_image_handle_is_nil(wui_tk_gpu_register_external(ctx, &d)));
+    d = vk_shaped;
+    d.reserved = 1u;
+    assert(wui_tk_image_handle_is_nil(wui_tk_gpu_register_external(ctx, &d)));
+
+    if (wui_tk_gpu_backend(ctx) == WUI_TK_GPU_BACKEND_VULKAN) {
+        /* Metal-shaped: an image and no view. */
+        wui_tk_external_image_desc mtl_shaped = { .image = placeholder, .width = 4u, .height = 4u };
+        assert(wui_tk_image_handle_is_nil(wui_tk_gpu_register_external(ctx, &mtl_shaped)));
+
+        wui_tk_external_vk_image_desc legacy = { .vk_image_view = placeholder, .vk_image_layout = 5u };
+        wui_tk_image_handle h = wui_tk_gpu_register_external_vk(ctx, &legacy);
+        assert(!wui_tk_image_handle_is_nil(h));
+        wui_tk_gpu_retire_image(ctx, h);
+        assert(wui_tk_gpu_wait_serial(ctx, wui_tk_gpu_submitted_serial(ctx), UINT64_MAX));
+        wui_tk_gpu_collect_retirements(ctx);
+        assert(wui_tk_gpu_pending_retirement_count(ctx) == 0u);
+    } else {
+        /* A view is never valid on Metal, so the Vulkan-shaped descriptor and the superseded
+         * Vulkan call are refused before anything is messaged. */
+        assert(wui_tk_image_handle_is_nil(wui_tk_gpu_register_external(ctx, &vk_shaped)));
+        wui_tk_external_vk_image_desc legacy = {
+            .vk_image_view = placeholder, .vk_image_layout = 5u, .width = 4u, .height = 4u,
+        };
+        assert(wui_tk_image_handle_is_nil(wui_tk_gpu_register_external_vk(ctx, &legacy)));
+    }
+}
+
 static void test_gpu_offscreen_smoke_and_stability(wui_tk_gpu_context *ctx) {
     const uint32_t W = 320u;
     const uint32_t H = 180u;
@@ -988,6 +1130,8 @@ int main(void) {
         test_gpu_fallback_texture_and_retirement(sw_ctx);
         test_gpu_texture_slot_collision(sw_ctx);
         test_gpu_external_slot_draw(sw_ctx);
+        test_gpu_explicit_slots_after_spill(sw_ctx);
+        test_gpu_register_external_rejects(sw_ctx);
         test_ui_texture_lifecycle_and_gpu_sync(sw_ctx);
         test_gpu_offscreen_smoke_and_stability(sw_ctx);
         test_sequence1_12px_bold_gpu_crispness_and_capture(sw_ctx);
@@ -1005,6 +1149,8 @@ int main(void) {
     test_gpu_fallback_texture_and_retirement(ctx);
     test_gpu_texture_slot_collision(ctx);
     test_gpu_external_slot_draw(ctx);
+    test_gpu_explicit_slots_after_spill(ctx);
+    test_gpu_register_external_rejects(ctx);
     test_ui_texture_lifecycle_and_gpu_sync(ctx);
     test_gpu_offscreen_smoke_and_stability(ctx);
     test_sequence1_12px_bold_gpu_crispness_and_capture(ctx);
