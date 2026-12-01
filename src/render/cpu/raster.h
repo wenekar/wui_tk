@@ -17,6 +17,7 @@ struct wui_tk_cell_cache;
 struct wui_tk_cell_cache_worker;
 struct wui_tk_cell_class;
 struct wui_tk_decor_set;
+struct wui_tk_subpx_ch_cache;
 
 enum wui_tk_raster_spill_kind {
     WUI_TK_RASTER_SPILL_ALPHA = 0,
@@ -43,6 +44,7 @@ struct wui_tk_raster_spill_list {
 struct wui_tk_raster_worker {
     _Alignas(64) wui_tk_pair_lut lut;
     struct wui_tk_cell_cache_worker *cache;
+    struct wui_tk_subpx_ch_cache *subpx_ch;
     struct wui_tk_raster_spill_list spill;
     uint32_t *scratch;
     size_t scratch_px;
