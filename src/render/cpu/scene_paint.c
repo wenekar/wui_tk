@@ -1,6 +1,7 @@
 /* SIMD-accelerated CPU scene rasterizer for wui_tk_scene. */
 
 #include "wui_tk/anim.h"
+#include "base/compiler.h"
 #include "font/internal/cell_resolver.h"
 #include "wui_tk/font.h"
 #include "wui_tk/render.h"
@@ -1368,9 +1369,9 @@ static inline bool px_glyph_row_bounds_wide(
             continue;
         }
         if (lo < 0) {
-            lo = base + __builtin_ctzll(m);
+            lo = base + wui_tk_trailing_zeros64(m);
         }
-        hi = base + (64 - __builtin_clzll(m));
+        hi = base + (64 - wui_tk_leading_zeros64(m));
     }
     if (lo < 0) {
         return false;
@@ -1435,8 +1436,8 @@ static void px_paint_glyph(
                 if (!m) {
                     continue;
                 }
-                lo = __builtin_ctzll(m);
-                hi = 64 - __builtin_clzll(m);
+                lo = wui_tk_trailing_zeros64(m);
+                hi = 64 - wui_tk_leading_zeros64(m);
             } else if (has_wide_mask) {
                 if (!px_glyph_row_bounds_wide(g, y, off, n, &lo, &hi)) {
                     continue;
@@ -1461,8 +1462,8 @@ static void px_paint_glyph(
             if (!m) {
                 continue;
             }
-            lo = __builtin_ctzll(m);
-            hi = 64 - __builtin_clzll(m);
+            lo = wui_tk_trailing_zeros64(m);
+            hi = 64 - wui_tk_leading_zeros64(m);
         } else if (has_wide_mask) {
             if (!px_glyph_row_bounds_wide(g, y, off, n, &lo, &hi)) {
                 continue;

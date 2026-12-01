@@ -6,6 +6,8 @@
 
 #ifdef WUI_TK_ENABLE_CELL_GRID
 
+#include "base/compiler.h"
+
 #include "wui_tk/unicode.h"
 
 #include <limits.h>
@@ -166,7 +168,7 @@ static inline struct look cell_look(struct walk *w, const wui_tk_grid_cell *c) {
      * cannot reuse a cached tile of a retired handle. When the epoch changed
      * during the read, handles in this row stay out of the caches. */
     uint64_t id;
-    if (__builtin_expect(c->text > 0x10FFFFu, 0)) {
+    if (WUI_TK_EXPECT(c->text > 0x10FFFFu, 0)) {
         if (!w->epoch_checked) {
             w->epoch_valid = (wui_tk_glyph_intern_epoch() == w->epoch);
             w->epoch_checked = true;
@@ -204,7 +206,7 @@ static void walk_cell(struct walk *w, int col) {
     const wui_tk_grid_cell *rc = c;
     wui_tk_grid_cell tail;
     struct look l;
-    if (__builtin_expect((c->flags & WUI_TK_CELL_WIDE_TAIL) != 0, 0) && col > 0 &&
+    if (WUI_TK_EXPECT((c->flags & WUI_TK_CELL_WIDE_TAIL) != 0, 0) && col > 0 &&
         (w->cells[col - 1].flags & WUI_TK_CELL_WIDE)) {
         /* The tail renders the head's glyph half, so its look comes from the
          * head cell while the colors and cursor/underline-color flags stay the

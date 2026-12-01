@@ -274,7 +274,6 @@ float wui_tk_font_unit_scale(const wui_tk_font_system *sys, uint32_t role,
 
 /* Platform backends. */
 const wui_tk_font_backend *wui_tk_font_freetype_backend(void);
-const wui_tk_font_backend *wui_tk_font_dwrite_backend(void);
 #ifdef __APPLE__
 const wui_tk_font_backend *wui_tk_font_coretext_backend(void);
 #endif

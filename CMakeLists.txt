@@ -80,10 +80,16 @@ find_package(Threads REQUIRED)
 find_package(PkgConfig QUIET)
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 
+if(MSVC)
+    add_compile_definitions(_CRT_SECURE_NO_WARNINGS _CRT_NONSTDC_NO_WARNINGS)
+    add_compile_options($<$<COMPILE_LANG_AND_ID:C,MSVC>:/experimental:c11atomics>)
+endif()
+
 # Strict warning flags helper (build-local only).
 function(wui_tk_apply_strict_flags target)
     if(MSVC)
-        target_compile_options(${target} PRIVATE /W4 /WX /utf-8)
+        # Cache-line alignment deliberately pads several internal structures.
+        target_compile_options(${target} PRIVATE /W4 /WX /utf-8 /wd4324)
     else()
         target_compile_options(${target} PRIVATE
             -Wall -Wextra -Wpedantic -Werror
@@ -296,22 +302,23 @@ if(WUI_TK_FONT_BACKEND_RESOLVED STREQUAL "coretext")
         list(APPEND WUI_TK_FONT_DEPS PkgConfig::WUI_TK_HB)
     endif()
     list(APPEND WUI_TK_FONT_DEPS "-framework CoreText" "-framework CoreGraphics" "-framework CoreFoundation" "-framework Foundation")
-elseif(WUI_TK_FONT_BACKEND_RESOLVED STREQUAL "directwrite")
-    if(NOT WIN32)
-        message(FATAL_ERROR "DirectWrite font backend requires Windows")
-    endif()
-    list(APPEND WUI_TK_FONT_SOURCES src/font/backend_dwrite.c)
-    list(APPEND WUI_TK_FONT_DEFINES WUI_TK_USE_DIRECTWRITE=1)
-    list(APPEND WUI_TK_FONT_DEPS dwrite)
 else()
-    list(APPEND WUI_TK_FONT_SOURCES
-        src/font/backend_ft.c
-        src/font/backends/freetype/blit.c
-        src/font/backends/freetype/face.c
-        src/font/backends/freetype/fallback.c
-        src/font/backends/freetype/freetype.c
-        src/font/backends/freetype/shape.c
-    )
+    list(APPEND WUI_TK_FONT_SOURCES src/font/backend_ft.c)
+    if(WUI_TK_FONT_BACKEND_RESOLVED STREQUAL "directwrite")
+        if(NOT WIN32)
+            message(FATAL_ERROR "DirectWrite font backend requires Windows")
+        endif()
+        list(APPEND WUI_TK_FONT_SOURCES src/font/backend_dwrite.c)
+        list(APPEND WUI_TK_FONT_DEFINES WUI_TK_USE_DIRECTWRITE=1)
+    else()
+        list(APPEND WUI_TK_FONT_SOURCES
+            src/font/backends/freetype/blit.c
+            src/font/backends/freetype/face.c
+            src/font/backends/freetype/fallback.c
+            src/font/backends/freetype/freetype.c
+            src/font/backends/freetype/shape.c
+        )
+    endif()
     set_source_files_properties(
         src/font/backend_ft.c
         src/font/backends/freetype/face.c

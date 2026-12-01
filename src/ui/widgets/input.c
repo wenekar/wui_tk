@@ -49,7 +49,6 @@ struct wui_tk_input_history {
     size_t len;
     size_t caret;
     size_t anchor;
-    char text[];
 };
 
 static void history_free(struct wui_tk_input_history **stack) {
@@ -71,7 +70,7 @@ static struct wui_tk_input_history *history_snapshot(const wui_tk_input *in) {
         .caret = in->state.select.caret,
         .anchor = in->state.select.anchor
     };
-    memcpy(entry->text, wui_tk_input_text(in), in->state.len + 1u);
+    memcpy(entry + 1, wui_tk_input_text(in), in->state.len + 1u);
     return entry;
 }
 
@@ -348,17 +347,7 @@ static const input_parts_ids_s *input_parts(void) {
     return &input_parts_cache;
 }
 
-static const wui_tk_widget_ops INPUT_OPS;
-
-static void input_ensure_init(wui_tk_input *in) {
-    if (!in || in->widget.ops) {
-        return;
-    }
-    in->state.blink_on = true;
-    wui_tk_widget_init(&in->widget, &INPUT_OPS, NULL);
-    wui_tk_widget_set_style_identity(&in->widget, "text-input", NULL, "input");
-    wui_tk_widget_set_focusable(&in->widget, true);
-}
+static void input_ensure_init(wui_tk_input *in);
 
 bool wui_tk_input_set_text(wui_tk_input *in, const char *utf8) {
     if (!in) {
@@ -576,7 +565,7 @@ static bool history_restore(wui_tk_input *in, bool redo) {
     in->state.len = entry->len;
     in->state.select.caret = entry->caret;
     in->state.select.anchor = entry->anchor;
-    memcpy(in->state.buf, entry->text, entry->len + 1u);
+    memcpy(in->state.buf, entry + 1, entry->len + 1u);
     free(entry);
     in->state.undo_count += redo ? 1 : -1;
     in->state.edit_group = 0;
@@ -1162,6 +1151,16 @@ static const wui_tk_widget_ops INPUT_OPS = {
     .accessibility = input_accessibility,
     .accessibility_action = input_accessibility_action
 };
+
+static void input_ensure_init(wui_tk_input *in) {
+    if (!in || in->widget.ops) {
+        return;
+    }
+    in->state.blink_on = true;
+    wui_tk_widget_init(&in->widget, &INPUT_OPS, NULL);
+    wui_tk_widget_set_style_identity(&in->widget, "text-input", NULL, "input");
+    wui_tk_widget_set_focusable(&in->widget, true);
+}
 
 void wui_tk_input_init(wui_tk_input *in) {
     if (!in) {

@@ -4,12 +4,10 @@ include(CMakeFindDependencyMacro)
 
 find_dependency(Threads REQUIRED)
 
-if(@WUI_TK_FONT_BACKEND_RESOLVED@ STREQUAL "freetype")
+if(NOT @WUI_TK_FONT_BACKEND_RESOLVED@ STREQUAL "coretext")
     find_dependency(Freetype REQUIRED)
-    find_dependency(harfbuzz QUIET)
-elseif(@WUI_TK_FONT_BACKEND_RESOLVED@ STREQUAL "coretext")
-    find_dependency(harfbuzz QUIET)
 endif()
+find_dependency(harfbuzz QUIET)
 
 if(@WUI_TK_HAVE_JSON@)
     find_dependency(yyjson QUIET)

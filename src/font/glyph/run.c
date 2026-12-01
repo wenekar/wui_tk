@@ -265,7 +265,7 @@ static inline const wui_tk_font_layout *instance_layout(wui_tk_font_instance *fi
     wui_tk_font_variant variant = wui_tk_font_variant_of(style);
     const wui_tk_font_layout *l =
         atomic_load_explicit(&fi->layouts[variant], memory_order_acquire);
-    return __builtin_expect(l != NULL, 1) ? l : instance_layout_slow(fi, style, variant);
+    return WUI_TK_EXPECT(l != NULL, 1) ? l : instance_layout_slow(fi, style, variant);
 }
 
 void wui_tk_instance_drop_layouts(wui_tk_font_instance *fi) {
@@ -591,7 +591,7 @@ static inline void shape_segment_impl(wui_tk_font_instance *fi, const uint32_t *
         return;
     }
 
-    if (__builtin_expect(!l->opaque, 1)) {
+    if (WUI_TK_EXPECT(!l->opaque, 1)) {
         /* Scan pure-ASCII neutral and context runs without touching thread
          * scratch buffers or setting up segment state. */
         const uint32_t *ascii = l->ascii;
@@ -599,7 +599,7 @@ static inline void shape_segment_impl(wui_tk_font_instance *fi, const uint32_t *
             (uint32_t)WUI_TK_LAYOUT_INPUT << WUI_TK_LAYOUT_ROLE_SHIFT;
         for (int i = 0; i < count; i++) {
             uint32_t cp = cps[i];
-            if (__builtin_expect(cp >= 128u || ascii[cp] >= input_thresh, 0)) {
+            if (WUI_TK_EXPECT(cp >= 128u || ascii[cp] >= input_thresh, 0)) {
                 shape_segment_slow(fi, l, cps, count, style, emit, ctx, want_tiles, i);
                 return;
             }

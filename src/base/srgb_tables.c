@@ -3,9 +3,15 @@
 #include "wui_tk/color.h"
 
 #include <math.h>
-#include <pthread.h>
 #include <stdalign.h>
 #include <stdatomic.h>
+
+#ifdef _WIN32
+#  define WIN32_LEAN_AND_MEAN
+#  include <windows.h>
+#else
+#  include <pthread.h>
+#endif
 
 uint16_t wui_tk_srgb_to_linear[258];
 alignas(64) uint8_t wui_tk_srgb_from_linear[65540];
@@ -18,11 +24,16 @@ static inline void srgb_ensure_luts(void) {
 }
 
 void wui_tk_srgb_build_luts(void) {
-    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     if (atomic_load_explicit(&wui_tk_srgb_luts_ready, memory_order_acquire)) {
         return;
     }
+#ifdef _WIN32
+    static SRWLOCK mu = SRWLOCK_INIT;
+    AcquireSRWLockExclusive(&mu);
+#else
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     pthread_mutex_lock(&mu);
+#endif
     if (!atomic_load_explicit(&wui_tk_srgb_luts_ready, memory_order_relaxed)) {
         for (int i = 0; i < 256; i++) {
             double c = (double)i / 255.0;
@@ -36,7 +47,11 @@ void wui_tk_srgb_build_luts(void) {
         }
         atomic_store_explicit(&wui_tk_srgb_luts_ready, true, memory_order_release);
     }
+#ifdef _WIN32
+    ReleaseSRWLockExclusive(&mu);
+#else
     pthread_mutex_unlock(&mu);
+#endif
 }
 
 static uint8_t srgb_coverage_raw(int32_t fg_s, int32_t bg_s, uint8_t a) {

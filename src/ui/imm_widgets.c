@@ -2884,8 +2884,8 @@ bool wui_tk_imm_segmented_control(
         pill.fill_from = pcol;
         pill.fill_to = pcol;
         pill.radius_q4 = wui_tk_to_fixed_q4(wui_tk_max_f(0.0f, rounding - wui_tk_imm_i_px(im, 1.0f)));
-        pill.transform_slot = bf->slice->current_xform_slot;
-        pill.clip_slot = bf->slice->current_clip_slot;
+        pill.transform_slot = (uint8_t)bf->slice->current_xform_slot;
+        pill.clip_slot = (uint8_t)bf->slice->current_clip_slot;
         pill.kind_and_corners = wui_tk_pack_kind_and_corners(WUI_TK_PRIM_SOLID_RECT, WUI_TK_CORNER_ALL);
         pill.easing_and_texture = wui_tk_pack_easing_and_texture(WUI_TK_EASING_LINEAR, 0u);
         wui_tk_anim_table_apply_spatial_glide(

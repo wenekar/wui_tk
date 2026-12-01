@@ -4,6 +4,8 @@
 
 #ifdef WUI_TK_ENABLE_CELL_GRID
 
+#include "base/compiler.h"
+
 #include "render/cpu/cell_cache.h"
 #include "render/cpu/decor.h"
 #include "render/cpu/isa.h"
@@ -302,8 +304,8 @@ static inline WUI_TK_ALWAYS_INLINE struct ink glyph_ink(const wui_tk_glyph *g, i
             any |= m;
         }
         if (any) {
-            k.lo = __builtin_ctzll(any);
-            k.hi = 64 - __builtin_clzll(any);
+            k.lo = wui_tk_trailing_zeros64(any);
+            k.hi = 64 - wui_tk_leading_zeros64(any);
         }
     } else {
         for (int y = 0; y < rows; y++) {
@@ -314,8 +316,8 @@ static inline WUI_TK_ALWAYS_INLINE struct ink glyph_ink(const wui_tk_glyph *g, i
                     continue;
                 }
                 inked = true;
-                int lo = i * 64 + __builtin_ctzll(m[i]);
-                int hi = i * 64 + 64 - __builtin_clzll(m[i]);
+                int lo = i * 64 + wui_tk_trailing_zeros64(m[i]);
+                int hi = i * 64 + 64 - wui_tk_leading_zeros64(m[i]);
                 if (lo < k.lo) {
                     k.lo = lo;
                 }
@@ -1369,7 +1371,7 @@ static inline WUI_TK_ALWAYS_INLINE int32_t text_body_batch(
                 break;
             }
             ptrs[k++] = (const uint32_t *)(raw & ~WUI_TK_CELL_L0_SPILL);
-            if (__builtin_expect((raw & WUI_TK_CELL_L0_SPILL) != 0u, 0)) {
+            if (WUI_TK_EXPECT((raw & WUI_TK_CELL_L0_SPILL) != 0u, 0)) {
                 text_queue_spill(c, col * cw, fg, cp, style);
             }
             col++;

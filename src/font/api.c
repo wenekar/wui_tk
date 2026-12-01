@@ -12,7 +12,9 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
+#ifndef _WIN32
+#  include <strings.h>
+#endif
 
 static wui_tk_font_system *shared_system;
 static _Atomic(wui_tk_font_wake_fn) shared_wake;
@@ -153,7 +155,11 @@ wui_tk_status wui_tk_font_get_settings(wui_tk_font_settings *asettings) {
 }
 
 static int family_name_order(const void *a, const void *b) {
+#ifdef _WIN32
+    return _stricmp(*(const char *const *)a, *(const char *const *)b);
+#else
     return strcasecmp(*(const char *const *)a, *(const char *const *)b);
+#endif
 }
 
 wui_tk_status wui_tk_font_new_family_list(wui_tk_font_family_list **alist) {

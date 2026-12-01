@@ -116,7 +116,7 @@ struct wui_tk_cell_cache_worker {
     bool hit_overflow;
 };
 
-static const struct wui_tk_cell_l0 empty_l0;
+static const struct wui_tk_cell_l0 empty_l0 = {0};
 
 static inline uint32_t *tile_at(const struct wui_tk_cell_class *k, uint32_t slot) {
     uint32_t mask = (1u << k->slab_shift) - 1u;

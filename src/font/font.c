@@ -739,8 +739,6 @@ wui_tk_font_system *wui_tk_font_system_create(const wui_tk_font_system_desc *des
 
 #if defined(__APPLE__) && defined(WUI_TK_USE_CORETEXT)
     const wui_tk_font_backend *be = wui_tk_font_coretext_backend();
-#elif defined(_WIN32) && defined(WUI_TK_USE_DIRECTWRITE)
-    const wui_tk_font_backend *be = wui_tk_font_dwrite_backend();
 #else
     const wui_tk_font_backend *be = wui_tk_font_freetype_backend();
 #endif

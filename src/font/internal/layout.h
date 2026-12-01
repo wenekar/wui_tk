@@ -3,16 +3,16 @@
 #ifndef WUI_TK_FONT_INTERNAL_LAYOUT_H
 #define WUI_TK_FONT_INTERNAL_LAYOUT_H
 
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
 #if !defined(WUI_TK_USE_DIRECTWRITE)
 #  include <hb.h>
 #else
 typedef struct hb_face_t hb_face_t;
 typedef uint32_t hb_script_t;
 #endif
-
-#include <stdbool.h>
-#include <stddef.h>
-#include <stdint.h>
 
 enum wui_tk_layout_role {
     WUI_TK_LAYOUT_NEUTRAL = 0,

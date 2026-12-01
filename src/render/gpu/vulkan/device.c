@@ -12,6 +12,8 @@
 
 #ifdef _WIN32
 #include <windows.h>
+/* Win32 aliases this name, which the Vulkan function table also uses. */
+#undef CreateSemaphore
 #else
 #include <dlfcn.h>
 #endif

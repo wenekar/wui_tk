@@ -10,7 +10,7 @@ Every source file belongs to one layer in an acyclic dependency graph verified b
 |---|---|---|---|
 | `base` | `version.h`, `types.h`, `str.h`, `color.h`, `geom.h`, `arena.h`, `handle.h`, `damage.h` | — | Length-delimited slices, sRGB color math, chunked and ping-pong arenas, generational slot pools, and damage tracking |
 | `scene` | `palette.h`, `anim.h`, `scene.h` | `base` | Theme palettes, animation easing, analytical Gaussian shadows, retained slices, and 64-byte GPU primitive instances |
-| `font` | `font.h`, `icons.h` | `scene`, `base` | FreeType/HarfBuzz/CoreText/DirectWrite shaping, `5x7` fallback bitmap glyphs, monospace phase caching, and R8/RGBA8 glyph atlases |
+| `font` | `font.h`, `icons.h` | `scene`, `base` | FreeType, HarfBuzz, and Core Text shaping, `5x7` fallback bitmap glyphs, monospace phase caching, and R8/RGBA8 glyph atlases |
 | `render` | `gpu.h`, `render.h`, `grid.h` | `font`, `scene`, `base` | Dynamic Vulkan 1.3 and Metal GPU compositors, runtime-dispatched SIMD CPU rasterizers, and cell-grid damage planners |
 | `ui` | `ui.h`, `imm.h`, `css.h`, `look.h`, `view.h`, `audit.h`, `script.h` | `font`, `scene`, `base` | Retained widget trees, immediate-mode widgets, CSS stylesheets, JSON look packs, accessibility, UI audits, and input scripts |
 | `host/sdl3` | `host_sdl3.h` | `ui`, `render`, `font`, `scene`, `base` | SDL3 event translation, wake latches, resize pacing, clipboard, IME, Vulkan surface creation, and menu hooks |
@@ -167,6 +167,8 @@ target_link_libraries(my_app PRIVATE wui_tk::wui_tk)
 ```
 
 When pairing CMake with vcpkg, declare `freetype`, `harfbuzz`, `sdl3`, `yyjson`, and `vulkan-headers` in `vcpkg.json` and pass the vcpkg toolchain file during configure; CMake resolves each dependency via `find_package` or `pkg-config`.
+
+On Windows, the `directwrite` setting uses FreeType and HarfBuzz for role fonts. The Windows cell-font adapter is a stub.
 
 ## Verification commands
 

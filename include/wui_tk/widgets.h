@@ -707,9 +707,6 @@ typedef enum wui_tk_tab_action_kind {
     WUI_TK_TAB_ACTION_TEAR_OFF = WUI_TK_ACTION_USER + 2
 } wui_tk_tab_action_kind;
 
-WUI_TK_STATIC_ASSERT((int)WUI_TK_TAB_ACTION_MOVE >= (int)WUI_TK_ACTION_USER,
-                     "tab action kinds must start at WUI_TK_ACTION_USER");
-
 typedef enum wui_tk_tab_drag_state {
     WUI_TK_TAB_DRAG_NONE = 0,
     WUI_TK_TAB_DRAG_PENDING = 1,

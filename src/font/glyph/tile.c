@@ -201,7 +201,7 @@ const uint32_t *wui_tk_glyph_cache_fetch_tile(wui_tk_font_instance *fi, uint32_t
         return NULL;
     }
     style = wui_tk_instance_style(fi, style);
-    if (__builtin_expect(cp > WUI_TK_GLYPH_KEY_CP_MAX, 0)) {
+    if (WUI_TK_EXPECT(cp > WUI_TK_GLYPH_KEY_CP_MAX, 0)) {
         return NULL;
     }
 
@@ -215,7 +215,7 @@ const uint32_t *wui_tk_glyph_cache_fetch_tile(wui_tk_font_instance *fi, uint32_t
         ? cp
         : (key * WUI_TK_KNUTH_HASH_MULT) >> (32u - WUI_TK_TILE_CACHE_BITS);
     void *p = wui_tk_cache_slot_lookup(&tiles[idx], key);
-    if (__builtin_expect(p != NULL, 1)) {
+    if (WUI_TK_EXPECT(p != NULL, 1)) {
         return (const uint32_t *)p;
     }
 

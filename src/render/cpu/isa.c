@@ -2,8 +2,14 @@
 
 #include "render/cpu/isa.h"
 
-#include <pthread.h>
-#include <string.h>
+#if defined(WUI_TK_KERNEL_X86)
+#  ifdef _WIN32
+#    define WIN32_LEAN_AND_MEAN
+#    include <windows.h>
+#  else
+#    include <pthread.h>
+#  endif
+#endif
 
 static const char *const g_isa_names[] = {
     [WUI_TK_ISA_AUTO] = "auto",
@@ -13,29 +19,44 @@ static const char *const g_isa_names[] = {
     [WUI_TK_ISA_NEON] = "neon",
 };
 
-static pthread_once_t g_best_once = PTHREAD_ONCE_INIT;
+#if defined(WUI_TK_KERNEL_X86)
 static int g_best_level = WUI_TK_ISA_SCALAR;
 
 static void detect_best(void) {
-#if defined(WUI_TK_KERNEL_X86)
     __builtin_cpu_init();
     if (__builtin_cpu_supports("x86-64-v4")) {
         g_best_level = WUI_TK_ISA_AVX512;
     } else if (__builtin_cpu_supports("x86-64-v3")) {
         g_best_level = WUI_TK_ISA_AVX2;
-    } else {
-        g_best_level = WUI_TK_ISA_SCALAR;
     }
-#elif defined(WUI_TK_KERNEL_NEON)
-    g_best_level = WUI_TK_ISA_NEON;
-#else
-    g_best_level = WUI_TK_ISA_SCALAR;
-#endif
 }
 
+#ifdef _WIN32
+static BOOL CALLBACK detect_best_once(PINIT_ONCE once, PVOID param, PVOID *context) {
+    (void)once;
+    (void)param;
+    (void)context;
+    detect_best();
+    return TRUE;
+}
+#endif
+#endif
+
 int wui_tk_render_isa_best(void) {
-    pthread_once(&g_best_once, detect_best);
+#if defined(WUI_TK_KERNEL_X86)
+#  ifdef _WIN32
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    InitOnceExecuteOnce(&once, detect_best_once, NULL, NULL);
+#  else
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, detect_best);
+#  endif
     return g_best_level;
+#elif defined(WUI_TK_KERNEL_NEON)
+    return WUI_TK_ISA_NEON;
+#else
+    return WUI_TK_ISA_SCALAR;
+#endif
 }
 
 static int isa_rank(int isa) {

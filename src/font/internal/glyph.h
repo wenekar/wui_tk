@@ -3,6 +3,8 @@
 #ifndef WUI_TK_FONT_INTERNAL_GLYPH_H
 #define WUI_TK_FONT_INTERNAL_GLYPH_H
 
+#include "base/compiler.h"
+
 #include "font/internal/backend.h"
 #include "font/internal/cell_font.h"
 
@@ -47,7 +49,7 @@ static inline uint16_t wui_tk_glyph_style(uint16_t style) {
 }
 
 typedef struct wui_tk_bufhead {
-    _Alignas(max_align_t) struct wui_tk_bufhead *next;
+    _Alignas(16) struct wui_tk_bufhead *next;
     uint32_t key;
     uint32_t cap : 29;
     uint32_t kind : 3;
@@ -74,7 +76,7 @@ typedef struct wui_tk_cache_slot {
 
 static inline void *wui_tk_cache_slot_lookup(wui_tk_cache_slot *slot, uint32_t key) {
     void *p = atomic_load_explicit(&slot->payload, memory_order_acquire);
-    if (__builtin_expect(p && ((const wui_tk_bufhead *)p - 1)->key == key, 1)) {
+    if (WUI_TK_EXPECT(p && ((const wui_tk_bufhead *)p - 1)->key == key, 1)) {
         return p;
     }
     return NULL;

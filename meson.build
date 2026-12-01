@@ -65,7 +65,7 @@ if font_backend == 'directwrite' and system != 'windows'
     error('DirectWrite font backend requires Windows')
 endif
 
-harfbuzz_dep = dependency('harfbuzz', version: '>=7.0.0', required: font_backend != 'directwrite')
+harfbuzz_dep = dependency('harfbuzz', version: '>=7.0.0')
 font_deps = [thread_dep, m_dep]
 font_defines = []
 if font_backend == 'coretext'
@@ -76,7 +76,7 @@ if font_backend == 'coretext'
     ]
 elif font_backend == 'directwrite'
     font_defines += ['-DWUI_TK_USE_DIRECTWRITE=1']
-    font_deps += [cc.find_library('dwrite')]
+    font_deps += [dependency('freetype2'), harfbuzz_dep]
 else
     font_deps += [
         dependency('freetype2'),

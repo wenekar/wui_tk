@@ -90,7 +90,7 @@ static void tls_pool_push(wui_tk_bufhead *h) {
 }
 
 static void global_pool_push_locked(wui_tk_bufhead *h, wui_tk_bufhead **overflow) {
-    uint8_t k = h->kind;
+    uint32_t k = h->kind;
     if (k >= BUF_KIND_COUNT || global_pool_count[k] >= GLOBAL_POOL_MAX) {
         h->next = *overflow;
         *overflow = h;
@@ -323,7 +323,7 @@ static inline const wui_tk_glyph *slot_fill(wui_tk_font_instance *fi, wui_tk_cac
                                             uint32_t cp, uint16_t flags, uint8_t phase) {
     uint32_t key = wui_tk_glyph_key_at(cp, flags, phase);
     void *p = wui_tk_cache_slot_lookup(slot, key);
-    if (__builtin_expect(p != NULL, 1)) {
+    if (WUI_TK_EXPECT(p != NULL, 1)) {
         return (const wui_tk_glyph *)p;
     }
 
@@ -356,16 +356,16 @@ const wui_tk_glyph *wui_tk_glyph_cache_fetch_at(wui_tk_font_instance *fi, uint32
         return NULL;
     }
     style = wui_tk_instance_style(fi, style);
-    if (__builtin_expect(cp > WUI_TK_GLYPH_KEY_CP_MAX, 0)) {
+    if (WUI_TK_EXPECT(cp > WUI_TK_GLYPH_KEY_CP_MAX, 0)) {
         return wui_tk_glyph_scratch_fill(fi, cp, style);
     }
 
     wui_tk_cache_slot *slot;
-    if (__builtin_expect(phase == 0u && cp < 128u && !style, 1)) {
+    if (WUI_TK_EXPECT(phase == 0u && cp < 128u && !style, 1)) {
         slot = &fi->ascii[cp];
     } else if (phase == 0u && cp < 128u && style == WUI_TK_FONT_STYLE_ITALIC) {
         slot = &fi->ascii_italic[cp];
-    } else if (__builtin_expect(phase == 0u && cp < WUI_TK_LATIN_CACHE_SIZE && !style, 1)) {
+    } else if (WUI_TK_EXPECT(phase == 0u && cp < WUI_TK_LATIN_CACHE_SIZE && !style, 1)) {
         wui_tk_cache_slot *latin = wui_tk_slot_cache_ensure(&fi->latin, WUI_TK_LATIN_CACHE_SIZE);
         if (!latin) {
             return wui_tk_glyph_scratch_fill(fi, cp, style);

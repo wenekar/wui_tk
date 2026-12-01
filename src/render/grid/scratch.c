@@ -5,6 +5,8 @@
 
 #ifdef WUI_TK_ENABLE_CELL_GRID
 
+#include "base/compiler.h"
+
 #include "render/internal/grid_walk.h"
 
 #include <stdatomic.h>
@@ -91,7 +93,7 @@ wui_tk_grid_cell *wui_tk_grid_thread_row_cells(int32_t cols) {
     }
     /* The hook fires on every request, so a test can fail a walk even when the
      * buffer already fits. */
-    if (__builtin_expect(atomic_load_explicit(&row_test_alloc_fail, memory_order_relaxed) > 0, 0)) {
+    if (WUI_TK_EXPECT(atomic_load_explicit(&row_test_alloc_fail, memory_order_relaxed) > 0, 0)) {
         atomic_fetch_sub_explicit(&row_test_alloc_fail, 1, memory_order_relaxed);
         return NULL;
     }

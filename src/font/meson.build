@@ -19,7 +19,7 @@ font_sources = files(
 if font_backend == 'coretext'
     font_sources += files('backend_coretext.m', 'backends/coretext.m')
 elif font_backend == 'directwrite'
-    font_sources += files('backend_dwrite.c')
+    font_sources += files('backend_dwrite.c', 'backend_ft.c')
 else
     font_sources += files(
         'backend_ft.c',

@@ -26,7 +26,9 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
+#if defined(_WIN32) && defined(WUI_TK_ENABLE_CPU_RENDER)
+#  include <malloc.h>
+#endif
 
 #define MOVE_PS_PER_BYTE_PRIOR 18
 #define MOVE_SAMPLE_BYTES 65536
@@ -127,6 +129,23 @@ static bool pixels_ensure(wui_tk_framebuffer *fb) {
 
 #ifdef WUI_TK_ENABLE_CPU_RENDER
 
+static void *worker_alloc(size_t bytes) {
+    size_t size = (bytes + 63u) & ~(size_t)63u;
+#ifdef _WIN32
+    return _aligned_malloc(size, 64);
+#else
+    return aligned_alloc(64, size);
+#endif
+}
+
+static void worker_free(void *worker) {
+#ifdef _WIN32
+    _aligned_free(worker);
+#else
+    free(worker);
+#endif
+}
+
 static void cpu_release(struct wui_tk_grid_renderer *gr) {
     wui_tk_pool_destroy(gr->pool);
     gr->pool = NULL;
@@ -134,7 +153,7 @@ static void cpu_release(struct wui_tk_grid_renderer *gr) {
         for (int i = 0; i < gr->n_workers; i++) {
             wui_tk_raster_worker_release(&gr->workers[i]);
         }
-        free(gr->workers);
+        worker_free(gr->workers);
         gr->workers = NULL;
     }
     for (int i = 0; i < gr->n_workers; i++) {
@@ -158,8 +177,7 @@ static bool cpu_ensure(struct wui_tk_grid_renderer *gr) {
     }
     int max_workers = 1 + (gr->threads > 0 ? gr->threads : 0);
     size_t workers_bytes = (size_t)max_workers * sizeof(*gr->workers);
-    gr->workers = (struct wui_tk_raster_worker *)aligned_alloc(
-        64, (workers_bytes + 63u) & ~(size_t)63u);
+    gr->workers = worker_alloc(workers_bytes);
     if (gr->workers) {
         memset(gr->workers, 0, workers_bytes);
     }
@@ -253,7 +271,7 @@ void wui_tk_grid_renderer_destroy(struct wui_tk_grid_renderer *gr) {
     cpu_release(gr);
     if (gr->cursor_worker) {
         wui_tk_raster_worker_release(gr->cursor_worker);
-        free(gr->cursor_worker);
+        worker_free(gr->cursor_worker);
     }
     free(gr->cursor_band);
     free(gr->jobs);
@@ -299,10 +317,8 @@ static bool frame_reserve(struct wui_tk_grid_renderer *gr, int rows) {
 
 #ifdef WUI_TK_ENABLE_CPU_RENDER
 
-static int64_t clock_ps(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return ((int64_t)t.tv_sec * 1000000000 + t.tv_nsec) * 1000;
+static int64_t elapsed_ps(uint64_t start_ns) {
+    return (int64_t)(wui_tk_time_now_ns() - start_ns) * 1000;
 }
 
 static void fill_rect(
@@ -745,10 +761,10 @@ wui_tk_grid_result wui_tk_grid_draw_exec(
         int64_t moved_bytes = moved_rows * (int64_t)ch * (int64_t)grid.width *
                               (int64_t)sizeof(uint32_t);
         bool sample_move = moved_bytes >= MOVE_SAMPLE_BYTES;
-        int64_t mt0 = sample_move ? clock_ps() : 0;
+        uint64_t mt0 = sample_move ? wui_tk_time_now_ns() : 0;
         run_moves(px, stride, grid, ch, out.moves, out.n_moves);
         if (sample_move) {
-            int64_t dt = clock_ps() - mt0;
+            int64_t dt = elapsed_ps(mt0);
             int64_t sample = dt > 0 ? dt / moved_bytes : MOVE_PS_PER_BYTE_PRIOR;
             if (sample < 1) {
                 sample = 1;
@@ -852,7 +868,7 @@ wui_tk_grid_result wui_tk_grid_draw_exec(
          * parallel full-row throughput accurately. */
         bool sample_paint = !cold && !serial && cells >= PAINT_SAMPLE_CELLS &&
                             (n_jobs == n_full || (painted_moves && gr->paint_samples < 2));
-        int64_t t0 = sample_paint ? clock_ps() : 0;
+        uint64_t t0 = sample_paint ? wui_tk_time_now_ns() : 0;
         if (!serial) {
             wui_tk_glyph_cache_set_parallel(true);
         }
@@ -869,7 +885,7 @@ wui_tk_grid_result wui_tk_grid_draw_exec(
         }
         if (sample_paint) {
             int active_workers = n_jobs < gr->n_workers ? n_jobs : gr->n_workers;
-            int64_t dt = clock_ps() - t0;
+            int64_t dt = elapsed_ps(t0);
             if (dt > 0) {
                 int64_t sample = dt * active_workers / cells;
                 if (sample < 1) {
@@ -976,7 +992,7 @@ bool wui_tk_grid_cursor_band_exec(
     }
     if (!gr->cursor_worker) {
         size_t bytes = (sizeof(*gr->cursor_worker) + 63u) & ~(size_t)63u;
-        gr->cursor_worker = (struct wui_tk_raster_worker *)aligned_alloc(64, bytes);
+        gr->cursor_worker = worker_alloc(bytes);
         if (gr->cursor_worker) {
             memset(gr->cursor_worker, 0, bytes);
         }
