@@ -854,7 +854,9 @@ void wui_tk_gpu_target_destroy(wui_tk_gpu_target *target) {
     if (!target) {
         return;
     }
-    [target->layer release];
+    @autoreleasepool {
+        [target->layer release];
+    }
     free(target);
 }
 
@@ -1489,7 +1491,9 @@ void wui_tk_gpu_grid_surface_free(void *gpu_state) {
     if (!gs) {
         return;
     }
-    [gs->pixels release];
+    @autoreleasepool {
+        [gs->pixels release];
+    }
     free(gs);
 }
 

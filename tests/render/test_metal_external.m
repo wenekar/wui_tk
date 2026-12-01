@@ -13,9 +13,12 @@
 #import <objc/runtime.h>
 
 #include "wui_tk/gpu.h"
+#include "wui_tk/grid.h"
+#include "wui_tk/render.h"
 #include "wui_tk/scene.h"
 
 #include <assert.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -792,12 +795,226 @@ static void test_entry_points_drain_their_pools(wui_tk_gpu_context *ctx, id<MTLD
     wui_tk_scene_destroy(&scene);
 }
 
-int main(void) {
+/* Redirects stderr into a temporary file so the Objective-C runtime's reports can be read back. */
+typedef struct stderr_capture {
+    int saved;
+    int fd;
+    char path[1024];
+} stderr_capture;
+
+static void capture_stderr_begin(stderr_capture *c) {
+    const char *tmp = getenv("TMPDIR");
+    snprintf(c->path, sizeof(c->path), "%s/wui_tk_pools_XXXXXX", (tmp && *tmp) ? tmp : "/tmp");
+    fflush(stderr);
+    c->fd = mkstemp(c->path);
+    assert(c->fd >= 0);
+    c->saved = dup(STDERR_FILENO);
+    assert(c->saved >= 0);
+    assert(dup2(c->fd, STDERR_FILENO) >= 0);
+}
+
+/* Restores stderr and returns how many objects this thread reported autoreleased with no pool in
+ * place, echoing the captured text when there are any. The runtime tags each report with the
+ * reporting thread; Core Animation and Metal threads that present drawables report their own
+ * objects, which no wui_tk call controls. */
+static int capture_stderr_end(stderr_capture *c) {
+    fflush(stderr);
+    assert(dup2(c->saved, STDERR_FILENO) >= 0);
+    close(c->saved);
+    off_t size = lseek(c->fd, 0, SEEK_END);
+    assert(size >= 0);
+    char *text = (char *)calloc((size_t)size + 1u, 1u);
+    assert(text != NULL);
+    assert(lseek(c->fd, 0, SEEK_SET) == 0);
+    assert(read(c->fd, text, (size_t)size) == (ssize_t)size);
+    close(c->fd);
+    unlink(c->path);
+    char needle[64];
+    snprintf(needle, sizeof(needle), "MISSING POOLS: (%p)", (void *)pthread_self());
+    int count = 0;
+    for (const char *p = text; (p = strstr(p, needle)) != NULL; p++) {
+        count++;
+    }
+    if (count > 0) {
+        fputs(text, stderr);
+    }
+    free(text);
+    return count;
+}
+
+enum { HOST_FRAMES = 4 };
+
+typedef struct host_loop {
+    wui_tk_gpu_context *ctx;
+    CAMetalLayer *layer;
+    wui_tk_gpu_target *target;
+    wui_tk_ui_texture ui_tex;
+    uint8_t atlas_px[64 * 64];
+    uint16_t peaks[64];
+    id<MTLTexture> previews[HOST_FRAMES];
+    wui_tk_image_handle preview;
+#ifdef WUI_TK_ENABLE_CELL_GRID
+    CAMetalLayer *grid_layer;
+    wui_tk_gpu_target_desc grid_drawable;
+    uint32_t grid_px[VIEW_W * VIEW_H];
+    wui_tk_framebuffer fb;
+    wui_tk_grid_surface surface;
+#endif
+} host_loop;
+
+/* One frame as a host renders it: UI texture and thumbnail uploads, a glyph atlas upload,
+ * waveform peaks, the next external preview in place of the last, then an offscreen render, a
+ * present, a capture, a cell-grid pixel present, and retirement collection. */
+static void host_frame(host_loop *h, uint32_t frame) {
+    uint8_t buf[VIEW_W * VIEW_H * 4];
+    uint8_t ui_px[2 * 2 * 4];
+    for (size_t i = 0u; i < sizeof(ui_px); i++) {
+        ui_px[i] = (i % 4u == 3u) ? 255u : (uint8_t)(100u + frame);
+    }
+    assert(wui_tk_ui_texture_update_rgba(&h->ui_tex, ui_px, 2, 2, (uint64_t)frame + 1u));
+    assert(wui_tk_gpu_sync_ui_textures(h->ctx) == WUI_TK_OK);
+    wui_tk_image_handle ui_image = wui_tk_gpu_lookup_ui_texture(h->ctx, h->ui_tex.data->id);
+    assert(!wui_tk_image_handle_is_nil(ui_image));
+
+    uint8_t thumb_px[4] = { 30u, 60u, (uint8_t)(200u + frame), 255u };
+    wui_tk_image_desc thumb_desc = {
+        .width = 1u,
+        .height = 1u,
+        .format = WUI_TK_IMAGE_FORMAT_RGBA8,
+        .pixels = wui_tk_bytes_from(thumb_px, sizeof(thumb_px)),
+    };
+    wui_tk_image_handle thumb = wui_tk_gpu_create_image(h->ctx, &thumb_desc);
+    assert(!wui_tk_image_handle_is_nil(thumb));
+    assert(wui_tk_gpu_update_image(h->ctx, thumb, &thumb_desc) == WUI_TK_OK);
+
+    wui_tk_glyph_atlas_view atlas = {
+        .width = 64u,
+        .height = 64u,
+        .format = WUI_TK_GLYPH_ATLAS_R8,
+        .stride_bytes = 64u,
+        .pixels = wui_tk_bytes_from(h->atlas_px, sizeof(h->atlas_px)),
+        .upload_serial = (uint64_t)frame + 1u,
+    };
+    assert(wui_tk_gpu_sync_glyph_atlas(h->ctx, &atlas) == WUI_TK_OK);
+    assert(wui_tk_gpu_upload_waveform_peaks(h->ctx, h->peaks, 64u) == WUI_TK_OK);
+
+    wui_tk_gpu_retire_image(h->ctx, h->preview);
+    h->preview = register_texture(h->ctx, h->previews[frame], nil, 0u);
+    assert(!wui_tk_image_handle_is_nil(h->preview));
+
+    wui_tk_scene scene = {0};
+    assert(wui_tk_scene_reset(&scene, wui_tk_rect2f_make(0.0f, 0.0f, VIEW_W, VIEW_H)) == WUI_TK_OK);
+    add_quad(&scene, 0u, thumb);
+    add_quad(&scene, 1u, h->preview);
+    add_quad(&scene, 2u, ui_image);
+    assert(wui_tk_gpu_render_offscreen(
+        h->ctx, &scene, VIEW_W, VIEW_H, 1.0f, wui_tk_rgb(0, 0, 0), buf, sizeof(buf)) == WUI_TK_OK);
+    assert_pixel_near(buf, VIEW_W, 16u, 16u, 30, 60, (uint8_t)(200u + frame), 255, 1);
+    assert_pixel_near(buf, VIEW_W, 48u, 16u, 220, (uint8_t)(30u + frame), 40, 255, 1);
+    assert_pixel_near(buf, VIEW_W, 80u, 16u, (uint8_t)(100u + frame), (uint8_t)(100u + frame),
+                      (uint8_t)(100u + frame), 255, 1);
+    assert(wui_tk_gpu_target_present(h->target, &scene, 1.0f, wui_tk_rgb(0, 0, 0), 0u) == WUI_TK_OK);
+    uint32_t cw = 0u;
+    uint32_t ch = 0u;
+    assert(wui_tk_gpu_target_capture(
+        h->target, &scene, 1.0f, wui_tk_rgb(0, 0, 0), 0u, buf, sizeof(buf), &cw, &ch) == WUI_TK_OK);
+    assert_pixel_near(buf, VIEW_W, 48u, 16u, 220, (uint8_t)(30u + frame), 40, 255, 1);
+#ifdef WUI_TK_ENABLE_CELL_GRID
+    assert(wui_tk_gpu_present_pixels(h->ctx, &h->surface, &h->fb, NULL) == WUI_TK_GPU_GRID_PRESENTED);
+#endif
+    wui_tk_scene_destroy(&scene);
+    wui_tk_gpu_retire_image(h->ctx, thumb);
+    wui_tk_gpu_collect_retirements(h->ctx);
+}
+
+/* Runs host frames with no autorelease pool anywhere on the stack. With
+ * OBJC_DEBUG_MISSING_POOLS=YES, which the test registrations set, the runtime reports every object
+ * autoreleased without a pool, and the frames must cause none. A first frame inside a pool lets
+ * one-time setup inside Metal and the system libraries happen outside the check. */
+static void test_host_frames_without_pool(wui_tk_gpu_context *ctx, id<MTLDevice> dev) {
+    static host_loop h;
+    bool prev_active = wui_tk_ui_texture_is_renderer_active();
     @autoreleasepool {
-        wui_tk_gpu_context *ctx = wui_tk_gpu_create(NULL);
+        memset(&h, 0, sizeof(h));
+        h.ctx = ctx;
+        h.layer = [[CAMetalLayer alloc] init];
+        wui_tk_gpu_target_desc tdesc = {
+            .metal_layer = (void *)h.layer,
+            .width = VIEW_W,
+            .height = VIEW_H,
+        };
+        h.target = wui_tk_gpu_target_create(ctx, &tdesc);
+        assert(h.target != NULL);
+        assert(wui_tk_gpu_target_resize(h.target, VIEW_W, VIEW_H) == WUI_TK_OK);
+        for (uint32_t i = 0u; i < HOST_FRAMES; i++) {
+            h.previews[i] = new_solid_texture(dev, 220u, (uint8_t)(30u + i), 40u);
+        }
+        for (uint32_t i = 0u; i < 64u; i++) {
+            h.peaks[i] = (uint16_t)(i * 512u);
+        }
+        wui_tk_ui_texture_set_renderer_active(true);
+        wui_tk_ui_texture_init(&h.ui_tex);
+#ifdef WUI_TK_ENABLE_CELL_GRID
+        h.grid_layer = [[CAMetalLayer alloc] init];
+        h.grid_layer.device = dev;
+        h.grid_layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+        h.grid_layer.drawableSize = CGSizeMake(VIEW_W, VIEW_H);
+        h.grid_drawable = (wui_tk_gpu_target_desc){
+            .metal_layer = (void *)h.grid_layer,
+            .width = VIEW_W,
+            .height = VIEW_H,
+        };
+        h.fb = (wui_tk_framebuffer){
+            .pixels = h.grid_px,
+            .drawable = &h.grid_drawable,
+            .size = { VIEW_W, VIEW_H },
+        };
+#endif
+        host_frame(&h, 0u);
+    }
+
+    const char *debug = getenv("OBJC_DEBUG_MISSING_POOLS");
+    bool checking = debug && strcmp(debug, "YES") == 0;
+    stderr_capture capture;
+    if (checking) {
+        capture_stderr_begin(&capture);
+    }
+    for (uint32_t frame = 1u; frame < HOST_FRAMES; frame++) {
+        host_frame(&h, frame);
+    }
+    if (checking) {
+        assert(capture_stderr_end(&capture) == 0);
+    } else {
+        printf("test_metal_external: set OBJC_DEBUG_MISSING_POOLS=YES to check the pool-less frames\n");
+    }
+
+    @autoreleasepool {
+        wui_tk_gpu_retire_image(ctx, h.preview);
+        wui_tk_ui_texture_retire(&h.ui_tex);
+        assert(wui_tk_gpu_sync_ui_textures(ctx) == WUI_TK_OK);
+        wui_tk_ui_texture_acknowledge_destroyed();
+        wui_tk_ui_texture_set_renderer_active(prev_active);
+#ifdef WUI_TK_ENABLE_CELL_GRID
+        wui_tk_gpu_grid_surface_free(h.surface.gpu);
+        [h.grid_layer release];
+#endif
+        wui_tk_gpu_target_destroy(h.target);
+        [h.layer release];
+        for (uint32_t i = 0u; i < HOST_FRAMES; i++) {
+            [h.previews[i] release];
+        }
+        drain_retirements(ctx);
+    }
+}
+
+int main(void) {
+    wui_tk_gpu_context *ctx = NULL;
+    id<MTLDevice> dev = nil;
+    @autoreleasepool {
+        ctx = wui_tk_gpu_create(NULL);
         assert(ctx != NULL);
         assert(wui_tk_gpu_backend(ctx) == WUI_TK_GPU_BACKEND_METAL);
-        id<MTLDevice> dev = (id<MTLDevice>)wui_tk_gpu_native_device(ctx);
+        dev = (id<MTLDevice>)wui_tk_gpu_native_device(ctx);
         assert(dev != nil);
 
         test_external_draw_and_retire(ctx, dev);
@@ -808,9 +1025,10 @@ int main(void) {
         test_explicit_slot_draws_white(ctx);
         test_external_rejects_invalid(ctx, dev);
         test_entry_points_drain_their_pools(ctx, dev);
-
-        wui_tk_gpu_destroy(ctx);
     }
+    /* Outside every pool on purpose. */
+    test_host_frames_without_pool(ctx, dev);
+    wui_tk_gpu_destroy(ctx);
     printf("test_metal_external: all assertions passed\n");
     return 0;
 }

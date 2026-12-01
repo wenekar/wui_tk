@@ -189,7 +189,13 @@ if host_machine.system() == 'darwin'
         dependencies: [wui_tk_render_dep],
         override_options: ['werror=true'],
     )
-    test('wui_tk_metal_external', test_metal_external, env: render_test_env)
+    # The runtime then reports objects autoreleased with no pool in place, which
+    # the test's frame loop without a pool checks for.
+    metal_external_env = environment({'OBJC_DEBUG_MISSING_POOLS': 'YES'})
+    if get_option('b_sanitize').contains('address')
+        metal_external_env.set('LSAN_OPTIONS', 'suppressions=' + (meson.project_source_root() / 'tests' / 'sanitizers' / 'lsan.supp'))
+    endif
+    test('wui_tk_metal_external', test_metal_external, env: metal_external_env)
 endif
 
 if has_cpu_render

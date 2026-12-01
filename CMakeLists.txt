@@ -867,6 +867,10 @@ if(WUI_TK_BUILD_TESTS)
         target_link_libraries(wui_tk_test_metal_external PRIVATE wui_tk::render)
         wui_tk_apply_strict_flags(wui_tk_test_metal_external)
         add_test(NAME wui_tk_metal_external COMMAND wui_tk_test_metal_external)
+        # Makes the runtime report objects autoreleased with no pool in place,
+        # which the test's frame loop without a pool checks for.
+        set_tests_properties(wui_tk_metal_external PROPERTIES
+            ENVIRONMENT "OBJC_DEBUG_MISSING_POOLS=YES")
     endif()
 
     if(WUI_TK_ENABLE_CPU_RENDER)
