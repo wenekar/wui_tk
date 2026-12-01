@@ -1,612 +1,619 @@
-/* Regression test for Wayland SHM buffering, scaling, and size limits. */
-#include "platform/wayland/internal.h"
-#include "wire.h"
+/* Public-API wire regression tests for Wayland SHM buffering, scaling, pacing,
+ * and fixed-size limits. */
+#define _GNU_SOURCE
+
+#include "mock_compositor.h"
+#include "yasl/yasl.h"
+
 #include <assert.h>
+#include <dlfcn.h>
 #include <errno.h>
-#include <poll.h>
-#include <pthread.h>
+#include <linux/input-event-codes.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
+#include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
 
-#define MOCK_MAX_SURFACES 16
+#if defined(__clang__) && defined(__has_attribute)
+#if __has_attribute(disable_sanitizer_instrumentation)
+#define NO_SAN __attribute__((disable_sanitizer_instrumentation))
+#else
+#define NO_SAN __attribute__((no_sanitize("address", "undefined", "thread")))
+#endif
+#else
+#define NO_SAN __attribute__((no_sanitize_address, no_sanitize_undefined, no_sanitize("thread")))
+#endif
 
-struct mock_xdg_surface {
-    uint32_t surface_id;
-    uint32_t xdg_surface_id;
-    uint32_t role_id;
-    bool is_popup;
-    bool configured;
-};
+static _Atomic bool g_fail_pres_clock;
+static _Atomic int g_fail_pres_clk_id = CLOCK_BOOTTIME;
+static _Atomic int g_fail_pres_hits;
+static _Atomic uintptr_t g_real_clock_gettime;
 
-struct mock_compositor {
-    int sock;
-    int stop_pipe[2];
-    pthread_t thread;
-    pthread_mutex_t mu;
-    bool running;
+static _Atomic bool g_fail_memfd;
+static _Atomic int g_fail_memfd_hits;
+static _Atomic uintptr_t g_real_memfd_create;
 
-    uint32_t registry_id;
-    uint32_t compositor_id;
-    uint32_t shm_id;
-    uint32_t wm_base_id;
-    uint32_t viewporter_id;
-    uint32_t scale_mgr_id;
-    uint32_t seat_id;
-    uint32_t serial;
-
-    struct mock_xdg_surface xdg[MOCK_MAX_SURFACES];
-    size_t n_xdg;
-
-    uint8_t *log;
-    size_t log_len;
-    size_t log_cap;
-};
-
-static void mock_log_append(struct mock_compositor *m, const uint8_t *data, size_t len)
+/* Keep interposers hidden so sanitizer runtimes and shared libraries do not
+ * resolve through them while static libyasl calls bind here. */
+__attribute__((visibility("hidden"))) NO_SAN
+int clock_gettime(clockid_t clk, struct timespec *ts)
 {
-    pthread_mutex_lock(&m->mu);
-    if (m->log_len + len > m->log_cap) {
-        size_t cap = m->log_cap ? m->log_cap * 2 : 16384;
-        while (cap < m->log_len + len)
-            cap *= 2;
-        uint8_t *nb = realloc(m->log, cap);
-        assert(nb);
-        m->log = nb;
-        m->log_cap = cap;
+    if (atomic_load(&g_fail_pres_clock) &&
+        clk == (clockid_t)atomic_load(&g_fail_pres_clk_id)) {
+        atomic_fetch_add(&g_fail_pres_hits, 1);
+        errno = EINVAL;
+        return -1;
     }
-    memcpy(m->log + m->log_len, data, len);
-    m->log_len += len;
-    pthread_mutex_unlock(&m->mu);
+    uintptr_t addr = atomic_load(&g_real_clock_gettime);
+    if (!addr) {
+        void *sym = dlsym(RTLD_NEXT, "clock_gettime");
+        assert(sym != NULL);
+        addr = (uintptr_t)sym;
+        atomic_store(&g_real_clock_gettime, addr);
+    }
+    union {
+        uintptr_t u;
+        int (*fn)(clockid_t, struct timespec *);
+    } real_fn = {.u = addr};
+    return real_fn.fn(clk, ts);
 }
 
-static struct mock_xdg_surface *mock_find_by_surface(struct mock_compositor *m, uint32_t surface_id)
+__attribute__((visibility("hidden"))) NO_SAN
+int memfd_create(const char *name, unsigned int flags)
 {
-    for (size_t i = 0; i < m->n_xdg; i++) {
-        if (m->xdg[i].surface_id == surface_id)
-            return &m->xdg[i];
+    if (atomic_load(&g_fail_memfd)) {
+        atomic_fetch_add(&g_fail_memfd_hits, 1);
+        errno = ENOMEM;
+        return -1;
     }
-    return NULL;
+    uintptr_t addr = atomic_load(&g_real_memfd_create);
+    if (!addr) {
+        void *sym = dlsym(RTLD_NEXT, "memfd_create");
+        assert(sym != NULL);
+        addr = (uintptr_t)sym;
+        atomic_store(&g_real_memfd_create, addr);
+    }
+    union {
+        uintptr_t u;
+        int (*fn)(const char *, unsigned int);
+    } real_fn = {.u = addr};
+    return real_fn.fn(name, flags);
 }
 
-static struct mock_xdg_surface *mock_find_by_xdg(struct mock_compositor *m, uint32_t xdg_id)
+static void fill_cpu_frame(const struct yasl_cpu_frame *frame, uint32_t pixel)
 {
-    for (size_t i = 0; i < m->n_xdg; i++) {
-        if (m->xdg[i].xdg_surface_id == xdg_id)
-            return &m->xdg[i];
-    }
-    return NULL;
-}
-
-static void mock_send_global(int sock, uint32_t registry_id, uint32_t name,
-                             const char *iface, uint32_t version)
-{
-    uint8_t args[128];
-    size_t off = 0;
-    wire_put_u32(args + off, name);
-    off += 4;
-    off += wire_put_string(args + off, iface);
-    wire_put_u32(args + off, version);
-    off += 4;
-    wire_event(sock, registry_id, 0 /* WL_REGISTRY_GLOBAL */, args, off, -1);
-}
-
-static void mock_send_configure(struct mock_compositor *m, struct mock_xdg_surface *xs)
-{
-    if (xs->is_popup) {
-        uint8_t args[16];
-        wire_put_u32(args + 0, 0);
-        wire_put_u32(args + 4, 0);
-        wire_put_u32(args + 8, 100);
-        wire_put_u32(args + 12, 100);
-        wire_event(m->sock, xs->role_id, 0 /* xdg_popup.configure */, args, sizeof(args), -1);
-    } else {
-        uint8_t args[12];
-        wire_put_u32(args + 0, 0);
-        wire_put_u32(args + 4, 0);
-        wire_put_u32(args + 8, 0); /* empty wl_array states */
-        wire_event(m->sock, xs->role_id, 0 /* xdg_toplevel.configure */, args, sizeof(args), -1);
-    }
-    uint8_t sargs[4];
-    wire_put_u32(sargs, ++m->serial);
-    wire_event(m->sock, xs->xdg_surface_id, 0 /* xdg_surface.configure */, sargs, sizeof(sargs), -1);
-    xs->configured = true;
-}
-
-static void mock_handle_message(struct mock_compositor *m, const struct wire_message *msg)
-{
-    if (msg->object == 1 && msg->opcode == WL_DISPLAY_SYNC) {
-        uint32_t cb_id = wire_u32(msg->args);
-        uint8_t done_args[4];
-        wire_put_u32(done_args, 0);
-        wire_event(m->sock, cb_id, 0 /* wl_callback.done */, done_args, sizeof(done_args), -1);
-        uint8_t del_args[4];
-        wire_put_u32(del_args, cb_id);
-        wire_event(m->sock, 1, 1 /* wl_display.delete_id */, del_args, sizeof(del_args), -1);
-        return;
-    }
-    if (msg->object == 1 && msg->opcode == WL_DISPLAY_GET_REGISTRY) {
-        m->registry_id = wire_u32(msg->args);
-        mock_send_global(m->sock, m->registry_id, 1, wl_compositor_interface.name, 6);
-        mock_send_global(m->sock, m->registry_id, 2, wl_shm_interface.name, 1);
-        mock_send_global(m->sock, m->registry_id, 3, xdg_wm_base_interface.name, 3);
-        mock_send_global(m->sock, m->registry_id, 4, wp_viewporter_interface.name, 1);
-        mock_send_global(m->sock, m->registry_id, 5, wp_fractional_scale_manager_v1_interface.name, 1);
-        mock_send_global(m->sock, m->registry_id, 6, wl_seat_interface.name, 5);
-        return;
-    }
-    if (msg->object == m->registry_id && msg->opcode == WL_REGISTRY_BIND) {
-        uint32_t name = wire_u32(msg->args);
-        size_t off = 4;
-        (void)wire_get_string(msg->args, &off);
-        (void)wire_u32(msg->args + off);
-        uint32_t new_id = wire_u32(msg->args + off + 4);
-        switch (name) {
-        case 1: m->compositor_id = new_id; break;
-        case 2: m->shm_id = new_id; break;
-        case 3: m->wm_base_id = new_id; break;
-        case 4: m->viewporter_id = new_id; break;
-        case 5: m->scale_mgr_id = new_id; break;
-        case 6: m->seat_id = new_id; break;
-        default: break;
-        }
-        return;
-    }
-    if (m->wm_base_id && msg->object == m->wm_base_id && msg->opcode == XDG_WM_BASE_GET_XDG_SURFACE) {
-        if (m->n_xdg < MOCK_MAX_SURFACES) {
-            uint32_t xdg_id = wire_u32(msg->args);
-            uint32_t surf_id = wire_u32(msg->args + 4);
-            m->xdg[m->n_xdg++] = (struct mock_xdg_surface){
-                .surface_id = surf_id,
-                .xdg_surface_id = xdg_id,
-            };
-        }
-        return;
-    }
-    struct mock_xdg_surface *xs = mock_find_by_xdg(m, msg->object);
-    if (xs && (msg->opcode == XDG_SURFACE_GET_TOPLEVEL || msg->opcode == XDG_SURFACE_GET_POPUP)) {
-        xs->role_id = wire_u32(msg->args);
-        xs->is_popup = (msg->opcode == XDG_SURFACE_GET_POPUP);
-        return;
-    }
-    /* wl_surface.commit is opcode 6 on wl_surface. */
-    struct mock_xdg_surface *cs = mock_find_by_surface(m, msg->object);
-    if (cs && msg->opcode == 6 && cs->role_id && !cs->configured) {
-        mock_send_configure(m, cs);
-        return;
-    }
-}
-
-static void *mock_thread(void *arg)
-{
-    struct mock_compositor *m = arg;
-    uint8_t buf[8192];
-    size_t have = 0;
-
-    for (;;) {
-        struct pollfd fds[2] = {
-            {.fd = m->sock, .events = POLLIN},
-            {.fd = m->stop_pipe[0], .events = POLLIN},
-        };
-        int pr = poll(fds, 2, -1);
-        if (pr < 0) {
-            if (errno == EINTR)
-                continue;
-            break;
-        }
-        if (fds[1].revents & POLLIN)
-            break;
-        if (!(fds[0].revents & (POLLIN | POLLHUP | POLLERR)))
-            continue;
-
-        for (;;) {
-            char control[CMSG_SPACE(sizeof(int) * 16)];
-            struct iovec iov = {.iov_base = buf + have, .iov_len = sizeof(buf) - have};
-            struct msghdr msg = {.msg_iov = &iov, .msg_iovlen = 1,
-                                 .msg_control = control, .msg_controllen = sizeof(control)};
-            ssize_t n = recvmsg(m->sock, &msg, MSG_DONTWAIT | MSG_CMSG_CLOEXEC);
-            if (n < 0) {
-                if (errno == EAGAIN || errno == EWOULDBLOCK)
-                    break;
-                return NULL;
-            }
-            for (struct cmsghdr *cm = CMSG_FIRSTHDR(&msg); cm; cm = CMSG_NXTHDR(&msg, cm)) {
-                if (cm->cmsg_level != SOL_SOCKET || cm->cmsg_type != SCM_RIGHTS)
-                    continue;
-                size_t count = (cm->cmsg_len - CMSG_LEN(0)) / sizeof(int);
-                for (size_t i = 0; i < count; i++) {
-                    int fd = -1;
-                    memcpy(&fd, (char *)CMSG_DATA(cm) + i * sizeof(int), sizeof(int));
-                    if (fd >= 0)
-                        close(fd);
-                }
-            }
-            if (n == 0)
-                return NULL;
-            have += (size_t)n;
-            size_t pos = 0;
-            while (have - pos >= 8) {
-                uint32_t hdr[2];
-                memcpy(hdr, buf + pos, sizeof(hdr));
-                size_t size = hdr[1] >> 16;
-                if (size < 8 || pos + size > have)
-                    break;
-                mock_log_append(m, buf + pos, size);
-                struct wire_message wm = {
-                    .object = hdr[0],
-                    .opcode = (uint16_t)(hdr[1] & 0xffff),
-                    .args = buf + pos + 8,
-                    .args_len = size - 8,
-                };
-                mock_handle_message(m, &wm);
-                pos += size;
-            }
-            if (pos > 0) {
-                memmove(buf, buf + pos, have - pos);
-                have -= pos;
-            }
-        }
-    }
-    return NULL;
-}
-
-static struct wayland_display *mock_display_open(struct mock_compositor *m)
-{
-    int sockets[2];
-    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
-    memset(m, 0, sizeof(*m));
-    m->sock = sockets[1];
-    assert(pipe(m->stop_pipe) == 0);
-    assert(pthread_mutex_init(&m->mu, NULL) == 0);
-    m->running = true;
-    assert(pthread_create(&m->thread, NULL, mock_thread, m) == 0);
-
-    struct wayland_display *c = calloc(1, sizeof(*c));
-    assert(c);
-    assert(pthread_mutex_init(&c->native_mutex, NULL) == 0);
-    c->base.ops = &yasl_private_wayland_backend;
-    c->base.reconnects = true;
-    c->loop = yasl_loop_create();
-    assert(c->loop);
-    c->owns_loop = true;
-    c->base.loop = c->loop;
-    c->wl = wl_display_connect_to_fd(sockets[0]);
-    assert(c->wl);
-    c->base.native_handle = c->wl;
-    c->registry = wl_display_get_registry(c->wl);
-    assert(c->registry);
-    wl_registry_add_listener(c->registry, &registry_listener, c);
-    assert(wl_display_roundtrip(c->wl) >= 0);
-    assert(c->compositor && c->shm && c->wm_base && c->viewporter && c->scale_mgr && c->seats);
-    return c;
-}
-
-static void mock_display_close(struct mock_compositor *m, struct wayland_display *c)
-{
-    wayland_display_close(c);
-    if (m->running) {
-        char b = 1;
-        ssize_t wr = write(m->stop_pipe[1], &b, 1);
-        (void)wr;
-        pthread_join(m->thread, NULL);
-        m->running = false;
-    }
-    close(m->stop_pipe[0]);
-    close(m->stop_pipe[1]);
-    close(m->sock);
-    pthread_mutex_destroy(&m->mu);
-    free(m->log);
-}
-
-static size_t mock_log_mark(struct mock_compositor *m)
-{
-    pthread_mutex_lock(&m->mu);
-    size_t pos = m->log_len;
-    pthread_mutex_unlock(&m->mu);
-    return pos;
-}
-
-static bool mock_find_request_since(struct mock_compositor *m, size_t start,
-                                    uint32_t obj, uint16_t opcode,
-                                    int32_t *arg0_out, int32_t *arg1_out)
-{
-    bool found = false;
-    pthread_mutex_lock(&m->mu);
-    size_t pos = start;
-    while (m->log_len - pos >= 8) {
-        uint32_t hdr[2];
-        memcpy(hdr, m->log + pos, sizeof(hdr));
-        size_t size = hdr[1] >> 16;
-        if (size < 8 || pos + size > m->log_len)
-            break;
-        if (hdr[0] == obj && (uint16_t)(hdr[1] & 0xffff) == opcode && size >= 16) {
-            int32_t a0, a1;
-            memcpy(&a0, m->log + pos + 8, sizeof(a0));
-            memcpy(&a1, m->log + pos + 12, sizeof(a1));
-            *arg0_out = a0;
-            *arg1_out = a1;
-            found = true;
-        }
-        pos += size;
-    }
-    pthread_mutex_unlock(&m->mu);
-    return found;
-}
-
-static void fill_frame(const struct yasl_private_framebuffer *fb, uint32_t pixel)
-{
-    assert(fb->pixels && fb->size.x > 0 && fb->size.y > 0);
-    int stride_bytes = fb->stride_bytes ? fb->stride_bytes : fb->size.x * (int)sizeof(uint32_t);
-    assert(stride_bytes >= fb->size.x * (int)sizeof(uint32_t));
-    assert(stride_bytes % (int)sizeof(uint32_t) == 0);
-    size_t stride = (size_t)stride_bytes / sizeof(uint32_t);
-    for (int y = 0; y < fb->size.y; y++) {
-        uint32_t *row = fb->pixels + (size_t)y * stride;
-        for (int x = 0; x < fb->size.x; x++)
+    assert(frame->pixels && frame->pixel_width > 0 && frame->pixel_height > 0);
+    assert(frame->stride_bytes >= frame->pixel_width * (int)sizeof(uint32_t));
+    assert(frame->stride_bytes % (int)sizeof(uint32_t) == 0);
+    size_t stride = (size_t)frame->stride_bytes / sizeof(uint32_t);
+    for (int y = 0; y < frame->pixel_height; y++) {
+        uint32_t *row = frame->pixels + (size_t)y * stride;
+        for (int x = 0; x < frame->pixel_width; x++)
             row[x] = pixel;
     }
 }
 
-/* Finding 1:
- * 1a) wayland_surface_cpu_acquire/commit with NBUF = 2 when compositor holds buffer 0 busy.
- * 1b) wayland_surface_cpu_acquire clearing w->has_shown before buffer_prepare
- *     succeeds or commit happens (cpu_discard / buffer_prepare failure). */
+struct scale_match {
+    yasl_surface *surface;
+    double scale;
+};
+
+static bool match_window_scale(const yasl_event *ev, void *ud)
+{
+    const struct scale_match *m = ud;
+    return ev->type == YASL_EVENT_WINDOW &&
+           ev->surface == m->surface &&
+           ev->window.scale > m->scale - 1e-6 &&
+           ev->window.scale < m->scale + 1e-6;
+}
+
+static bool wait_window_scale(yasl_surface *surface, double scale)
+{
+    struct scale_match m = {.surface = surface, .scale = scale};
+    yasl_event ev;
+    return mc_wait_event_matching(&ev, match_window_scale, &m, 0);
+}
+
+struct ptr_match {
+    yasl_surface *surface;
+    unsigned action;
+};
+
+static bool match_pointer_action(const yasl_event *ev, void *ud)
+{
+    const struct ptr_match *m = ud;
+    return ev->type == YASL_EVENT_POINTER &&
+           ev->surface == m->surface &&
+           ev->action == m->action;
+}
+
+static bool wait_pointer_action(yasl_surface *surface, unsigned action)
+{
+    struct ptr_match m = {.surface = surface, .action = action};
+    yasl_event ev;
+    return mc_wait_event_matching(&ev, match_pointer_action, &m, 0);
+}
+
+static yasl_surface *open_popup_on(struct mc *mc, yasl_surface *parent, uint32_t parent_id,
+                                   int width, int height, struct mc_surface_info *popup_si_out)
+{
+    assert(mc_wait_seat(mc, 0, MC_SEAT_HAS_POINTER, 0, NULL));
+    assert(mc_send_pointer_enter(mc, 0, mc_next_serial(mc), parent_id, 20.0, 20.0));
+    assert(mc_send_pointer_button(mc, 0, mc_next_serial(mc), 100, BTN_LEFT,
+                                  WL_POINTER_BUTTON_STATE_PRESSED));
+    assert(mc_send_pointer_frame(mc, 0));
+    assert(wait_pointer_action(parent, YASL_POINTER_DOWN));
+
+    struct yasl_popup_options popts = {
+        .width = width,
+        .height = height,
+        .x = 10.0,
+        .y = 10.0,
+        .anchor_width = 20.0,
+        .anchor_height = 20.0,
+        .anchor = YASL_EDGE_BOTTOM | YASL_EDGE_LEFT,
+        .gravity = YASL_EDGE_BOTTOM | YASL_EDGE_RIGHT,
+    };
+    yasl_surface *popup = yasl_popup_create(parent, &popts);
+    assert(popup != NULL);
+    mc_display_flush(popup);
+
+    struct mc_surface_info psi = {0};
+    assert(mc_wait_popup(mc, 0, 0, &psi));
+    assert(mc_display_roundtrip(popup) == 0);
+    mc_drain_events(NULL, 0, 0);
+
+    assert(mc_send_pointer_button(mc, 0, mc_next_serial(mc), 110, BTN_LEFT,
+                                  WL_POINTER_BUTTON_STATE_RELEASED));
+    assert(mc_send_pointer_frame(mc, 0));
+    assert(wait_pointer_action(parent, YASL_POINTER_UP));
+    mc_drain_events(NULL, 0, 0);
+
+    if (popup_si_out)
+        *popup_si_out = psi;
+    return popup;
+}
+
+/* Finding 1: double-buffer rotation note (F1a), discard recovery (F1b-discard),
+ * buffer exhaustion (-EAGAIN) and buffer_prepare failure recovery (F1b-prepare-fail). */
 static int test_finding_1(void)
 {
     int failures = 0;
-    struct mock_compositor mock;
-    struct wayland_display *c = mock_display_open(&mock);
-
-    struct yasl_private_window_spec spec = {
-        .size = {100, 100},
-        .flags = YASL_PRIVATE_SURFACE_CPU,
-        .title = "f1",
+    struct mc_config cfg = {
+        .manual_buffer_release = true,
     };
-    struct wayland_surface *w = wayland_surface_create_toplevel(c, &spec, NULL);
-    assert(w && w->configured);
+    struct mc *mc = mc_start(&cfg);
+    assert(mc != NULL);
+    assert(mc_init_yasl(mc, NULL) == 0);
 
-    struct yasl_private_framebuffer fb = {0};
-    struct yasl_private_damage_list full = {.n = -1};
+    struct yasl_surface_options opts = {
+        .title = "f1",
+        .width = 100,
+        .height = 100,
+        .type = YASL_SURFACE_CPU,
+    };
+    yasl_surface *s = yasl_surface_create(&opts);
+    assert(s != NULL);
+    uint32_t surf_id = mc_surface_id(s);
+    assert(surf_id != 0);
+    mc_drain_events(NULL, 0, 0);
 
-    /* Precondition: frame 1 commits into buffer 0. */
-    assert(wayland_surface_cpu_acquire(w, &fb));
-    assert(!fb.preserved);
-    fill_frame(&fb, 0x11223344u);
-    assert(wayland_surface_cpu_commit(w, &fb, &full));
-    assert(wl_display_roundtrip(c->wl) >= 0);
-    assert(w->has_shown && w->shown == 0);
-    assert(w->buffers[0].busy && w->buffers[0].presented);
-    assert(w->buffers[0].width == 100 && w->buffers[0].height == 100);
+    /* Frame 1 commits into buffer A, which stays busy under manual_buffer_release. */
+    struct yasl_cpu_frame f1 = {0};
+    assert(yasl_cpu_acquire(s, &f1) == 0);
+    assert(f1.pixel_width == 100 && f1.pixel_height == 100);
+    fill_cpu_frame(&f1, 0x11223344u);
+    uint64_t seq = mc_req_seq(mc);
+    assert(yasl_cpu_commit(s, NULL, 0) == 0);
+    assert(mc_wait_obj_request(mc, surf_id, MC_OP_SURFACE_COMMIT, seq, 0, NULL));
 
-    uint32_t px_buf[100 * 100];
-    struct yasl_private_vector2i rb_size = {0};
-    assert(wayland_surface_read_pixels(w, px_buf, sizeof(px_buf) / sizeof(px_buf[0]), &rb_size));
-    assert(rb_size.x == 100 && rb_size.y == 100 && px_buf[0] == 0x11223344u);
+    struct mc_surface_info si = {0};
+    assert(mc_get_surface(mc, surf_id, &si));
+    uint32_t buf_a = si.last_buffer_id;
+    assert(buf_a != 0);
 
-    /* Sub-case 1a (non-failing note): Compositor holds buffer 0 busy; frame 2 picks
-     * buffer 1. Under NBUF = 2, buffer 1 lacks frame 1 pixels so preserved is false;
-     * 3-buffer rotation is tracked separately as a Stage 6 improvement. */
-    int shown_before = w->shown;
-    assert(wayland_surface_cpu_acquire(w, &fb));
-    int cur_at_draw = w->cur;
-    bool last_preserved = fb.preserved;
-    fill_frame(&fb, 0x55667788u);
-    assert(wayland_surface_cpu_commit(w, &fb, &full));
-    assert(w->cur == 1);
-    printf("[F1a] frame 2 drew with buffer 0 busy: cur=%d shown_before=%d preserved=%d (size unchanged 100x100)\n",
-           cur_at_draw, shown_before, (int)last_preserved);
-    if (!last_preserved) {
-        printf("[F1a] NOTE: fb.preserved is false on idx=1 != shown=0 (buffer 1 lacks frame 1 pixels)\n");
-    }
+    /* F1a (non-failing Stage 6 note): frame 2 uses buffer B while buffer A stays busy. */
+    struct yasl_cpu_frame f2 = {0};
+    assert(yasl_cpu_acquire(s, &f2) == 0);
+    assert(f2.pixels != f1.pixels);
+    bool f2_has_f1 = f2.pixels[0] == 0x11223344u;
+    fill_cpu_frame(&f2, 0x55667788u);
+    seq = mc_req_seq(mc);
+    assert(yasl_cpu_commit(s, NULL, 0) == 0);
+    assert(mc_wait_obj_request(mc, surf_id, MC_OP_SURFACE_COMMIT, seq, 0, NULL));
+    assert(mc_get_surface(mc, surf_id, &si));
+    uint32_t buf_b = si.last_buffer_id;
+    assert(buf_b != 0 && buf_b != buf_a);
+    printf("[F1a] NOTE: frame 2 committed buffer %u while buffer %u stayed busy "
+           "(buffer B carries frame 1 pixels=%d; Stage 6 tracks 3-buffer rotation)\n",
+           buf_b, buf_a, (int)f2_has_f1);
 
-    /* Release buffer 1 so buffer 1 is free and w->shown == 1. */
-    uint32_t buf1_id = wl_proxy_get_id((struct wl_proxy *)w->buffers[1].proxy);
-    wire_event(mock.sock, buf1_id, 0 /* wl_buffer.release */, NULL, 0, -1);
-    assert(wl_display_roundtrip(c->wl) >= 0);
-    assert(!w->buffers[1].busy);
-    /* Also release buffer 0 so both buffers are free, then re-present into buffer 0
-     * so w->shown == 0 and buffers[0].busy == false. */
-    uint32_t buf0_id = wl_proxy_get_id((struct wl_proxy *)w->buffers[0].proxy);
-    wire_event(mock.sock, buf0_id, 0 /* wl_buffer.release */, NULL, 0, -1);
-    assert(wl_display_roundtrip(c->wl) >= 0);
-    assert(!w->buffers[0].busy);
-
-    /* Draw frame 3 into buffer 0, then release buffer 0. */
-    assert(wayland_surface_cpu_acquire(w, &fb));
-    fill_frame(&fb, 0xaabbccddu);
-    assert(wayland_surface_cpu_commit(w, &fb, &full));
-    assert(w->shown == 0 && w->has_shown);
-    buf0_id = wl_proxy_get_id((struct wl_proxy *)w->buffers[0].proxy);
-    wire_event(mock.sock, buf0_id, 0 /* wl_buffer.release */, NULL, 0, -1);
-    assert(wl_display_roundtrip(c->wl) >= 0);
-    assert(!w->buffers[0].busy);
-
-    /* Precondition before cpu_acquire + cpu_discard: read_pixels works. */
-    assert(wayland_surface_read_pixels(w, px_buf, sizeof(px_buf) / sizeof(px_buf[0]), &rb_size));
-    assert(px_buf[0] == 0xaabbccddu);
-
-    /* Sub-case 1b-i: cpu_acquire followed by cpu_discard must preserve last shown frame. */
-    fb = (struct yasl_private_framebuffer){0};
-    assert(wayland_surface_cpu_acquire(w, &fb));
-    wayland_surface_cpu_discard(w);
-    bool rb_after_discard = wayland_surface_read_pixels(w, px_buf, sizeof(px_buf) / sizeof(px_buf[0]), &rb_size);
-    if (!rb_after_discard) {
-        fprintf(stderr, "FAIL [F1b-discard]: wayland_surface_read_pixels returned false after cpu_acquire + cpu_discard (w->has_shown=%d)\n",
-                (int)w->has_shown);
+    /* Both SHM slots are busy, so a third acquire must return -EAGAIN. */
+    struct yasl_cpu_frame f_busy = {0};
+    int busy_rc = yasl_cpu_acquire(s, &f_busy);
+    if (busy_rc != -EAGAIN) {
+        fprintf(stderr, "FAIL [F1b-exhausted]: expected -EAGAIN with all buffers busy, got %d\n",
+                busy_rc);
         failures++;
     }
 
-    /* Sub-case 1b-ii: cpu_acquire when buffer_prepare fails must preserve w->has_shown. */
-    assert(wayland_surface_cpu_acquire(w, &fb));
-    assert(wayland_surface_cpu_commit(w, &fb, &full));
-    buf0_id = wl_proxy_get_id((struct wl_proxy *)w->buffers[0].proxy);
-    wire_event(mock.sock, buf0_id, 0 /* wl_buffer.release */, NULL, 0, -1);
-    assert(wl_display_roundtrip(c->wl) >= 0);
-    assert(w->has_shown && w->shown == 0 && !w->buffers[0].busy);
+    /* Release both buffers and commit frame 3 cleanly into buffer A. */
+    assert(mc_send_buffer_release(mc, buf_b));
+    assert(mc_send_buffer_release(mc, buf_a));
+    assert(mc_display_roundtrip(s) == 0);
 
-    /* Force buffer_prepare to fail inside buffer_size() without touching buffers[0]. */
-    int saved_w = w->width, saved_h = w->height;
-    w->width = 100000;
-    w->height = 100000;
-    assert(!wayland_surface_cpu_acquire(w, &fb));
-    w->width = saved_w;
-    w->height = saved_h;
-    bool rb_after_fail = wayland_surface_read_pixels(w, px_buf, sizeof(px_buf) / sizeof(px_buf[0]), &rb_size);
-    if (!w->has_shown || !rb_after_fail) {
-        fprintf(stderr, "FAIL [F1b-prepare-fail]: w->has_shown=%d read_pixels=%d after failed buffer_prepare\n",
-                (int)w->has_shown, (int)rb_after_fail);
+    struct yasl_cpu_frame f3 = {0};
+    assert(yasl_cpu_acquire(s, &f3) == 0);
+    assert(f3.pixels == f1.pixels);
+    fill_cpu_frame(&f3, 0xaabbccddu);
+    seq = mc_req_seq(mc);
+    assert(yasl_cpu_commit(s, NULL, 0) == 0);
+    assert(mc_wait_obj_request(mc, surf_id, MC_OP_SURFACE_COMMIT, seq, 0, NULL));
+    assert(mc_get_surface(mc, surf_id, &si));
+    assert(si.last_buffer_id == buf_a);
+
+    assert(mc_send_buffer_release(mc, buf_a));
+    assert(mc_display_roundtrip(s) == 0);
+
+    /* F1b-discard: acquire + discard must not commit or lose buffer A's committed pixels. */
+    uint32_t commits_before_discard = si.commit_count;
+    struct yasl_cpu_frame f4 = {0};
+    assert(yasl_cpu_acquire(s, &f4) == 0);
+    assert(f4.pixels == f1.pixels && f4.pixels[0] == 0xaabbccddu);
+    assert(yasl_cpu_acquire(s, &f_busy) == -EBUSY);
+    yasl_cpu_discard(s);
+    if (yasl_cpu_commit(s, NULL, 0) != -EINVAL) {
+        fprintf(stderr, "FAIL [F1b-discard]: commit after discard did not return -EINVAL\n");
+        failures++;
+    }
+    assert(mc_display_roundtrip(s) == 0);
+    assert(mc_get_surface(mc, surf_id, &si));
+    if (si.commit_count != commits_before_discard) {
+        fprintf(stderr, "FAIL [F1b-discard]: discard emitted unexpected surface commit\n");
         failures++;
     }
 
-    wayland_surface_destroy(w);
-    mock_display_close(&mock, c);
+    struct yasl_cpu_frame f5 = {0};
+    assert(yasl_cpu_acquire(s, &f5) == 0);
+    if (f5.pixels != f4.pixels || f5.pixels[0] != 0xaabbccddu) {
+        fprintf(stderr, "FAIL [F1b-discard]: post-discard acquire did not reuse intact buffer A "
+                "(pixel=0x%08x)\n", f5.pixels[0]);
+        failures++;
+    }
+    fill_cpu_frame(&f5, 0xdeadbeefu);
+    seq = mc_req_seq(mc);
+    assert(yasl_cpu_commit(s, NULL, 0) == 0);
+    assert(mc_wait_obj_request(mc, surf_id, MC_OP_SURFACE_COMMIT, seq, 0, NULL));
+    assert(mc_get_surface(mc, surf_id, &si));
+    assert(si.commit_count == commits_before_discard + 1 && si.last_buffer_id == buf_a);
+    assert(mc_send_buffer_release(mc, buf_a));
+    assert(mc_display_roundtrip(s) == 0);
+
+    /* F1b-prepare-fail: fail memfd_create on growth so buffer_prepare fails, then
+     * confirm the previously committed 100x100 slot remains intact and reusable. */
+    assert(yasl_surface_request_size(s, 200, 200) == 0);
+    atomic_store(&g_fail_memfd_hits, 0);
+    atomic_store(&g_fail_memfd, true);
+    struct yasl_cpu_frame f_fail = {0};
+    int prep_rc = yasl_cpu_acquire(s, &f_fail);
+    if (prep_rc != -ENOMEM || atomic_load(&g_fail_memfd_hits) <= 0) {
+        fprintf(stderr, "FAIL [F1b-prepare-fail]: expected -ENOMEM from memfd fault, got %d (hits=%d)\n",
+                prep_rc, atomic_load(&g_fail_memfd_hits));
+        failures++;
+    }
+    assert(yasl_surface_request_size(s, 100, 100) == 0);
+    struct yasl_cpu_frame f_recover = {0};
+    int rec_rc = yasl_cpu_acquire(s, &f_recover);
+    atomic_store(&g_fail_memfd, false);
+    if (rec_rc != 0 || f_recover.pixels != f1.pixels || f_recover.pixels[0] != 0xdeadbeefu) {
+        fprintf(stderr, "FAIL [F1b-prepare-fail]: failed prepare corrupted existing slot "
+                "(rc=%d pixel=0x%08x)\n", rec_rc,
+                rec_rc == 0 && f_recover.pixels ? f_recover.pixels[0] : 0u);
+        failures++;
+    } else {
+        seq = mc_req_seq(mc);
+        assert(yasl_cpu_commit(s, NULL, 0) == 0);
+        assert(mc_wait_obj_request(mc, surf_id, MC_OP_SURFACE_COMMIT, seq, 0, NULL));
+        assert(mc_get_surface(mc, surf_id, &si));
+        assert(si.last_buffer_id == buf_a);
+        assert(mc_send_buffer_release(mc, buf_a));
+        assert(mc_display_roundtrip(s) == 0);
+    }
+
+    /* Confirm allocation succeeds once memfd fault injection is disabled. */
+    assert(yasl_surface_request_size(s, 200, 200) == 0);
+    struct yasl_cpu_frame f_big = {0};
+    assert(yasl_cpu_acquire(s, &f_big) == 0);
+    assert(f_big.pixel_width == 200 && f_big.pixel_height == 200);
+    fill_cpu_frame(&f_big, 0x22334455u);
+    seq = mc_req_seq(mc);
+    assert(yasl_cpu_commit(s, NULL, 0) == 0);
+    assert(mc_wait_obj_request(mc, surf_id, MC_OP_SURFACE_COMMIT, seq, 0, NULL));
+
+    assert(yasl_surface_destroy(s) == 0);
+    assert(yasl_shutdown() == 0);
+    mc_stop(mc);
     return failures;
 }
 
-/* Finding 3a: apply_size_limits uses w->base.size (device pixels) for FIXED_SIZE
- * instead of logical dimensions. */
+/* Finding 3a: fixed_size at 2x scale must send logical 400x300 min/max limits,
+ * not 800x600 device pixels. */
 static int test_finding_3(void)
 {
     int failures = 0;
-    struct mock_compositor mock;
-    struct wayland_display *c = mock_display_open(&mock);
+    struct mc *mc = mc_start(NULL);
+    assert(mc != NULL);
+    assert(mc_init_yasl(mc, NULL) == 0);
 
-    /* 3a: FIXED_SIZE at 2x scale (logical 400x300, device 800x600). */
-    struct yasl_private_window_spec fixed_spec = {
-        .size = {400, 300},
-        .flags = YASL_PRIVATE_SURFACE_CPU | YASL_PRIVATE_SURFACE_FIXED_SIZE,
+    struct yasl_surface_options opts = {
         .title = "f3a",
+        .width = 400,
+        .height = 300,
+        .type = YASL_SURFACE_CPU,
+        .fixed_size = true,
     };
-    struct wayland_surface *wf = wayland_surface_create_toplevel(c, &fixed_spec, NULL);
-    assert(wf && wf->configured && wf->frac_scale && wf->toplevel);
+    yasl_surface *s = yasl_surface_create(&opts);
+    assert(s != NULL);
+    uint32_t surf_id = mc_surface_id(s);
+    assert(surf_id != 0);
 
-    uint32_t frac_id = wl_proxy_get_id((struct wl_proxy *)wf->frac_scale);
-    uint8_t sargs[4];
-    wire_put_u32(sargs, 240); /* 2.0x scale */
-    wire_event(mock.sock, frac_id, 0 /* wp_fractional_scale_v1.preferred_scale */, sargs, sizeof(sargs), -1);
-    assert(wl_display_roundtrip(c->wl) >= 0);
-    assert(apply_pending_geometry(wf) == 0);
+    struct mc_surface_info si = {0};
+    assert(mc_get_surface(mc, surf_id, &si));
+    assert(si.toplevel_id != 0 && si.frac_scale_id != 0);
+    mc_drain_events(NULL, 0, 0);
 
-    /* Preconditions: logical 400x300, device 800x600, base.size 800x600. */
-    assert(wf->scale_120 == 240);
-    assert(wf->logical_width == 400 && wf->logical_height == 300);
-    assert(wf->width == 800 && wf->height == 600);
-    assert(wf->base.size.x == 800 && wf->base.size.y == 600);
+    assert(mc_send_fractional_scale(mc, si.frac_scale_id, 240));
+    assert(wait_window_scale(s, 2.0));
 
-    size_t mark = mock_log_mark(&mock);
-    assert(yasl_private_wayland_backend.surface_set_size(&wf->base,
-            (struct yasl_private_vector2i){400, 300}));
-    assert(wl_display_roundtrip(c->wl) >= 0);
+    struct yasl_surface_info info = yasl_surface_get_info(s);
+    assert(info.width == 400 && info.height == 300);
+    assert(info.pixel_width == 800 && info.pixel_height == 600);
+    assert(info.scale > 1.999 && info.scale < 2.001);
 
-    uint32_t toplevel_id = wl_proxy_get_id((struct wl_proxy *)wf->toplevel);
-    int32_t min_x = -1, min_y = -1, max_x = -1, max_y = -1;
-    assert(mock_find_request_since(&mock, mark, toplevel_id, XDG_TOPLEVEL_SET_MIN_SIZE, &min_x, &min_y));
-    assert(mock_find_request_since(&mock, mark, toplevel_id, XDG_TOPLEVEL_SET_MAX_SIZE, &max_x, &max_y));
-    if (min_x != 400 || min_y != 300 || max_x != 400 || max_y != 300) {
-        fprintf(stderr, "FAIL [F3a]: FIXED_SIZE at 2x sent min=(%d,%d) max=(%d,%d) over wire, expected logical (400,300)\n",
-                min_x, min_y, max_x, max_y);
+    uint64_t seq = mc_req_seq(mc);
+    assert(yasl_surface_request_size(s, 400, 300) == 0);
+    mc_display_flush(s);
+    assert(mc_wait_obj_request(mc, si.toplevel_id, MC_OP_XDG_TOPLEVEL_SET_MIN_SIZE, seq, 0, NULL));
+    assert(mc_wait_obj_request(mc, si.toplevel_id, MC_OP_XDG_TOPLEVEL_SET_MAX_SIZE, seq, 0, NULL));
+
+    assert(mc_get_surface(mc, surf_id, &si));
+    if (si.min_w != 400 || si.min_h != 300 || si.max_w != 400 || si.max_h != 300) {
+        fprintf(stderr,
+                "FAIL [F3a]: fixed_size at 2x sent min=(%d,%d) max=(%d,%d), expected (400,300)\n",
+                si.min_w, si.min_h, si.max_w, si.max_h);
         failures++;
     }
 
-    wayland_surface_destroy(wf);
-    mock_display_close(&mock, c);
+    assert(yasl_surface_destroy(s) == 0);
+    assert(yasl_shutdown() == 0);
+    mc_stop(mc);
     return failures;
 }
 
-/* Finding 4: conn_mono_to_pres underflows when clock_gettime(c->pres_clock) fails (pres == 0). */
+/* Finding 4: clock_gettime failure on a non-monotonic presentation clock must
+ * suppress wp_commit_timer_v1.set_timestamp rather than emitting an underflowed
+ * or bogus timestamp. */
 static int test_finding_4(void)
 {
-    struct timespec ts;
-    assert(clock_gettime(CLOCK_MONOTONIC, &ts) == 0);
-    clockid_t bad_clock = (clockid_t)999;
-    assert(clock_gettime(bad_clock, &ts) != 0);
+    int failures = 0;
+    struct timespec probe_ts = {0};
+    clockid_t pres_clock = CLOCK_BOOTTIME;
+    if (clock_gettime(pres_clock, &probe_ts) != 0)
+        pres_clock = CLOCK_REALTIME;
+    assert(clock_gettime(pres_clock, &probe_ts) == 0);
 
-    struct wayland_display d = {
-        .pres_clock = bad_clock,
-        .pres_clock_known = true,
+    struct mc_config cfg = {
+        .has_pres_clock = true,
+        .pres_clock = (uint32_t)pres_clock,
     };
-    /* Pick a valid monotonic timestamp slightly before current CLOCK_MONOTONIC so ns < mono. */
-    uint64_t now_ns = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
-    uint64_t ns = now_ns > 1000000ull ? now_ns - 1000000ull : 1000000ull;
+    struct mc *mc = mc_start(&cfg);
+    assert(mc != NULL);
+    assert(mc_init_yasl(mc, NULL) == 0);
 
-    uint64_t pres = conn_mono_to_pres(&d, ns);
-    if (pres >= (1ull << 62)) {
-        fprintf(stderr, "FAIL [F4]: conn_mono_to_pres(&d, %llu) underflowed to %llu\n",
-                (unsigned long long)ns, (unsigned long long)pres);
-        return 1;
+    struct yasl_surface_options opts = {
+        .title = "f4",
+        .width = 100,
+        .height = 100,
+        .type = YASL_SURFACE_CPU,
+    };
+    yasl_surface *s = yasl_surface_create(&opts);
+    assert(s != NULL);
+    uint32_t surf_id = mc_surface_id(s);
+    assert(surf_id != 0);
+    mc_drain_events(NULL, 0, 0);
+
+    /* Commit frame 1 to create presentation feedback and commit timer objects. */
+    struct yasl_cpu_frame frame = {0};
+    assert(yasl_cpu_acquire(s, &frame) == 0);
+    fill_cpu_frame(&frame, 0x01020304u);
+    uint64_t seq = mc_req_seq(mc);
+    assert(yasl_cpu_commit(s, NULL, 0) == 0);
+    assert(mc_wait_obj_request(mc, surf_id, MC_OP_SURFACE_COMMIT, seq, 0, NULL));
+
+    struct mc_surface_info si = {0};
+    assert(mc_get_surface(mc, surf_id, &si));
+    assert(si.last_pres_fb_id != 0 && si.commit_timer_id != 0);
+
+    /* Use a 100 ms refresh interval so next_present stays comfortably in the
+     * pacing window even under sanitizer overhead. */
+    const uint32_t refresh_ns = 100000000u;
+    struct timespec now_pres = {0};
+    assert(clock_gettime(pres_clock, &now_pres) == 0);
+    assert(mc_send_presentation_presented(mc, si.last_pres_fb_id,
+                                          (uint64_t)now_pres.tv_sec,
+                                          (uint32_t)now_pres.tv_nsec,
+                                          refresh_ns, 1, MC_PRES_KIND_VSYNC));
+    assert(mc_display_roundtrip(s) == 0);
+
+    /* Baseline frame 2 confirms wp_commit_timer_v1 pacing is active. */
+    assert(yasl_cpu_acquire(s, &frame) == 0);
+    fill_cpu_frame(&frame, 0x05060708u);
+    seq = mc_req_seq(mc);
+    assert(yasl_cpu_commit(s, NULL, 0) == 0);
+    assert(mc_wait_obj_request(mc, surf_id, MC_OP_SURFACE_COMMIT, seq, 0, NULL));
+    assert(mc_get_surface(mc, surf_id, &si));
+    assert(si.commit_timer_set_count == 1);
+    assert(si.last_commit_timer_ns > 0 && si.last_commit_timer_ns < (1ull << 62));
+
+    assert(clock_gettime(pres_clock, &now_pres) == 0);
+    assert(mc_send_presentation_presented(mc, si.last_pres_fb_id,
+                                          (uint64_t)now_pres.tv_sec,
+                                          (uint32_t)now_pres.tv_nsec,
+                                          refresh_ns, 2, MC_PRES_KIND_VSYNC));
+    assert(mc_display_roundtrip(s) == 0);
+
+    /* Frame 3 commits while clock_gettime(pres_clock) fails with EINVAL. */
+    assert(yasl_cpu_acquire(s, &frame) == 0);
+    fill_cpu_frame(&frame, 0x090a0b0cu);
+    uint32_t timer_sets_before = si.commit_timer_set_count;
+    seq = mc_req_seq(mc);
+
+    atomic_store(&g_fail_pres_clk_id, (int)pres_clock);
+    atomic_store(&g_fail_pres_hits, 0);
+    atomic_store(&g_fail_pres_clock, true);
+    int commit_rc = yasl_cpu_commit(s, NULL, 0);
+    atomic_store(&g_fail_pres_clock, false);
+
+    assert(commit_rc == 0);
+    assert(mc_wait_obj_request(mc, surf_id, MC_OP_SURFACE_COMMIT, seq, 0, NULL));
+    assert(mc_get_surface(mc, surf_id, &si));
+
+    if (atomic_load(&g_fail_pres_hits) <= 0) {
+        fprintf(stderr, "FAIL [F4]: commit did not query presentation clock %d\n", (int)pres_clock);
+        failures++;
     }
-    return 0;
+    if (si.commit_timer_set_count != timer_sets_before || si.last_commit_timer_ns >= (1ull << 62)) {
+        fprintf(stderr,
+                "FAIL [F4]: commit timer sent bogus timestamp %llu (count %u -> %u) on clock failure\n",
+                (unsigned long long)si.last_commit_timer_ns,
+                timer_sets_before, si.commit_timer_set_count);
+        failures++;
+    }
+
+    assert(yasl_surface_destroy(s) == 0);
+    assert(yasl_shutdown() == 0);
+    mc_stop(mc);
+    return failures;
 }
 
-/* Finding 5: Popups disable fractional scaling and preferred_buffer_scale tracking, and
- * do not follow parent scale changes. */
+/* Finding 5: popups bind wp_fractional_scale_v1 (F5a), track wl_surface
+ * preferred_buffer_scale (F5b), and follow parent scale changes (F5c). */
 static int test_finding_5(void)
 {
     int failures = 0;
-    struct mock_compositor mock;
-    struct wayland_display *c = mock_display_open(&mock);
 
-    struct yasl_private_window_spec parent_spec = {
-        .size = {400, 300},
-        .flags = YASL_PRIVATE_SURFACE_CPU,
-        .title = "f5-parent",
-    };
-    struct wayland_surface *parent = wayland_surface_create_toplevel(c, &parent_spec, NULL);
-    assert(parent && parent->configured && parent->frac_scale);
-    assert(parent->scale_120 == 120);
+    /* F5a and F5c with wp_fractional_scale_v1 and wp_viewporter enabled. */
+    {
+        struct mc *mc = mc_start(NULL);
+        assert(mc != NULL);
+        assert(mc_init_yasl(mc, NULL) == 0);
 
-    c->seats->input_serial = 1;
-    struct yasl_private_popup_spec pspec = {
-        .size = {120, 80},
-        .anchor = {10, 10, 20, 20},
-        .anchor_edges = XDG_POSITIONER_ANCHOR_BOTTOM_LEFT,
-        .gravity = XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT,
-    };
-    struct wayland_surface *popup = wayland_surface_create_popup(parent, &pspec);
-    assert(popup);
-    assert(wl_display_roundtrip(c->wl) >= 0);
-    assert(popup->configured && popup->parent == parent && popup->viewport);
-    assert(popup->scale_120 == 120);
+        struct yasl_surface_options popts = {
+            .title = "f5-parent",
+            .width = 400,
+            .height = 300,
+            .type = YASL_SURFACE_CPU,
+        };
+        yasl_surface *parent = yasl_surface_create(&popts);
+        assert(parent != NULL);
+        uint32_t parent_id = mc_surface_id(parent);
+        struct mc_surface_info parent_si = {0};
+        assert(mc_get_surface(mc, parent_id, &parent_si));
+        assert(parent_si.frac_scale_id != 0);
+        mc_drain_events(NULL, 0, 0);
 
-    /* 5a: surface_init_scaling skipped wp_fractional_scale_v1 because w->parent != NULL. */
-    if (!popup->frac_scale) {
-        fprintf(stderr, "FAIL [F5a]: popup->frac_scale is NULL despite scale_mgr and viewport\n");
-        failures++;
+        struct mc_surface_info popup_si = {0};
+        yasl_surface *popup = open_popup_on(mc, parent, parent_id, 120, 80, &popup_si);
+        assert(popup_si.viewport_id != 0);
+
+        if (popup_si.frac_scale_id == 0) {
+            fprintf(stderr, "FAIL [F5a]: popup did not bind wp_fractional_scale_v1\n");
+            failures++;
+        }
+
+        struct yasl_surface_info pinfo = yasl_surface_get_info(popup);
+        assert(pinfo.scale > 0.999 && pinfo.scale < 1.001);
+        assert(pinfo.pixel_width == 120 && pinfo.pixel_height == 80);
+
+        assert(mc_send_fractional_scale(mc, parent_si.frac_scale_id, 240));
+        if (!wait_window_scale(popup, 2.0)) {
+            fprintf(stderr, "FAIL [F5c]: popup did not receive scale 2.0 WINDOW event from parent\n");
+            failures++;
+        } else {
+            struct yasl_surface_info parent_info = yasl_surface_get_info(parent);
+            pinfo = yasl_surface_get_info(popup);
+            assert(parent_info.scale > 1.999 && parent_info.scale < 2.001);
+            if (!(pinfo.scale > 1.999 && pinfo.scale < 2.001) ||
+                pinfo.pixel_width != 240 || pinfo.pixel_height != 160) {
+                fprintf(stderr,
+                        "FAIL [F5c]: popup info scale=%.2f px=%dx%d after parent 2x, expected 2.0 240x160\n",
+                        pinfo.scale, pinfo.pixel_width, pinfo.pixel_height);
+                failures++;
+            }
+        }
+
+        assert(yasl_surface_destroy(popup) == 0);
+        assert(yasl_surface_destroy(parent) == 0);
+        assert(yasl_shutdown() == 0);
+        mc_stop(mc);
     }
 
-    /* 5b: wl_surface.preferred_buffer_scale(2) sent on popup->surface is ignored. */
-    uint32_t popup_surf_id = wl_proxy_get_id((struct wl_proxy *)popup->surface);
-    uint8_t scale_args[4];
-    wire_put_u32(scale_args, 2);
-    wire_event(mock.sock, popup_surf_id, 2 /* wl_surface.preferred_buffer_scale */, scale_args, sizeof(scale_args), -1);
-    assert(wl_display_roundtrip(c->wl) >= 0);
-    assert(apply_pending_geometry(popup) == 0);
-    if (popup->scale_120 != 240) {
-        fprintf(stderr, "FAIL [F5b]: popup->scale_120=%u after wl_surface.preferred_buffer_scale(2), expected 240\n",
-                popup->scale_120);
-        failures++;
+    /* F5b: wl_surface.preferred_buffer_scale(2) on a popup without fractional scale. */
+    {
+        struct mc_config cfg = {
+            .no_fractional_scale = true,
+            .compositor_version = 6,
+        };
+        struct mc *mc = mc_start(&cfg);
+        assert(mc != NULL);
+        assert(mc_init_yasl(mc, NULL) == 0);
+
+        struct yasl_surface_options popts = {
+            .title = "f5b-parent",
+            .width = 400,
+            .height = 300,
+            .type = YASL_SURFACE_CPU,
+        };
+        yasl_surface *parent = yasl_surface_create(&popts);
+        assert(parent != NULL);
+        uint32_t parent_id = mc_surface_id(parent);
+        mc_drain_events(NULL, 0, 0);
+
+        struct mc_surface_info popup_si = {0};
+        yasl_surface *popup = open_popup_on(mc, parent, parent_id, 120, 80, &popup_si);
+        assert(popup_si.frac_scale_id == 0);
+
+        struct yasl_surface_info pinfo = yasl_surface_get_info(popup);
+        assert(pinfo.scale > 0.999 && pinfo.scale < 1.001);
+        assert(pinfo.pixel_width == 120 && pinfo.pixel_height == 80);
+
+        assert(mc_send_surface_preferred_scale(mc, popup_si.surface_id, 2));
+        if (!wait_window_scale(popup, 2.0)) {
+            fprintf(stderr, "FAIL [F5b]: popup ignored wl_surface.preferred_buffer_scale(2)\n");
+            failures++;
+        } else {
+            pinfo = yasl_surface_get_info(popup);
+            if (!(pinfo.scale > 1.999 && pinfo.scale < 2.001) ||
+                pinfo.pixel_width != 240 || pinfo.pixel_height != 160) {
+                fprintf(stderr,
+                        "FAIL [F5b]: popup info scale=%.2f px=%dx%d after preferred_buffer_scale(2), "
+                        "expected 2.0 240x160\n",
+                        pinfo.scale, pinfo.pixel_width, pinfo.pixel_height);
+                failures++;
+            }
+        }
+
+        assert(yasl_surface_destroy(popup) == 0);
+        assert(yasl_surface_destroy(parent) == 0);
+        assert(yasl_shutdown() == 0);
+        mc_stop(mc);
     }
 
-    /* 5c: parent scale changes to 240 via fractional scale, popup scale stays 120. */
-    uint32_t parent_frac_id = wl_proxy_get_id((struct wl_proxy *)parent->frac_scale);
-    wire_put_u32(scale_args, 240);
-    wire_event(mock.sock, parent_frac_id, 0 /* wp_fractional_scale_v1.preferred_scale */, scale_args, sizeof(scale_args), -1);
-    assert(wl_display_roundtrip(c->wl) >= 0);
-    assert(apply_pending_geometry(parent) == 0);
-    assert(parent->scale_120 == 240); /* Precondition: parent updated to 2x. */
-    assert(apply_pending_geometry(popup) == 0);
-    if (popup->scale_120 != 240) {
-        fprintf(stderr, "FAIL [F5c]: popup->scale_120=%u after parent scale changed to 240, expected 240\n",
-                popup->scale_120);
-        failures++;
-    }
-
-    wayland_surface_destroy(popup);
-    wayland_surface_destroy(parent);
-    mock_display_close(&mock, c);
     return failures;
 }
 

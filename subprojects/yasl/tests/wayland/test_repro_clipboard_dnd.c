@@ -1,322 +1,116 @@
-/* Regression tests for clipboard and drag-and-drop bugs in the Wayland
- * backend. Each sub-case verifies its preconditions before asserting the
- * expected behavior so failures isolate the bug under test. */
-#include "platform/wayland/internal.h"
-#include "wire.h"
+#define _GNU_SOURCE
+#include "mock_compositor.h"
+#include "yasl/yasl.h"
+
 #include <errno.h>
 #include <linux/input-event-codes.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
-/* Core Wayland protocol and xdg_toplevel_drag_v1 wire opcodes. */
-#define DISPLAY_GET_REGISTRY 1
-#define REGISTRY_GLOBAL 0
-#define SEAT_CAPABILITIES 0
-#define POINTER_ENTER 0
-#define POINTER_BUTTON 3
-#define POINTER_FRAME 5
-#define DEVICE_DATA_OFFER 0
-#define DEVICE_ENTER 1
-#define DEVICE_LEAVE 2
-#define DEVICE_SELECTION 5
-#define OFFER_OFFER 0
-#define OFFER_ACCEPT 0
-#define OFFER_DESTROY 2
-#define SOURCE_CANCELLED 2
-#define SOURCE_DESTROY 1
-#define TOPLEVEL_DRAG_DESTROY 0
-
-#define OFFER_ID 0xff000000u
-
-#define PRECONDITION(cond, fmt, ...)                                           \
-    do {                                                                       \
-        if (!(cond)) {                                                         \
-            fprintf(stderr, "PRECONDITION FAILED (%s:%d): " fmt "\n",          \
-                    __func__, __LINE__, ##__VA_ARGS__);                        \
-            _exit(2);                                                          \
-        }                                                                      \
+#define PRECONDITION(cond, ...)                                                   \
+    do {                                                                          \
+        if (!(cond)) {                                                            \
+            fprintf(stderr, "PRECONDITION FAILED (%s:%d): ", __func__, __LINE__); \
+            fprintf(stderr, __VA_ARGS__);                                         \
+            fputc('\n', stderr);                                                  \
+            _exit(2);                                                             \
+        }                                                                         \
     } while (0)
 
-#define EXPECT(cond, fmt, ...)                                                 \
-    do {                                                                       \
-        if (!(cond)) {                                                         \
-            fprintf(stderr, "FAIL (%s:%d): " fmt "\n",                         \
-                    __func__, __LINE__, ##__VA_ARGS__);                        \
-            _exit(1);                                                          \
-        }                                                                      \
+#define EXPECT(cond, ...)                                                         \
+    do {                                                                          \
+        if (!(cond)) {                                                            \
+            fprintf(stderr, "FAIL (%s:%d): ", __func__, __LINE__);                \
+            fprintf(stderr, __VA_ARGS__);                                         \
+            fputc('\n', stderr);                                                  \
+            _exit(1);                                                             \
+        }                                                                         \
     } while (0)
 
-struct simple_harness {
-    int server;
-    struct wl_display *display;
-    struct yasl_loop *loop;
-    struct wayland_display d;
-    struct seat seat;
-    struct wayland_surface w;
-    uint32_t device;
-    uint32_t surface;
-    struct wire_inbox in;
-};
-
-static void simple_setup(struct simple_harness *t)
+static void sync_wire(const yasl_surface *surface)
 {
-    *t = (struct simple_harness){0};
-    int sockets[2];
-    PRECONDITION(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0,
-                 "socketpair failed");
-    t->server = sockets[1];
-    t->display = wl_display_connect_to_fd(sockets[0]);
-    PRECONDITION(t->display != NULL, "wl_display_connect_to_fd failed");
-    struct wl_data_device_manager *manager = (struct wl_data_device_manager *)
-        wl_proxy_create((struct wl_proxy *)t->display, &wl_data_device_manager_interface);
-    struct wl_seat *seat = (struct wl_seat *)
-        wl_proxy_create((struct wl_proxy *)t->display, &wl_seat_interface);
-    struct wl_surface *surface = (struct wl_surface *)
-        wl_proxy_create((struct wl_proxy *)t->display, &wl_surface_interface);
-    t->loop = yasl_loop_create();
-    PRECONDITION(manager && seat && surface && t->loop, "object setup failed");
-    t->d = (struct wayland_display){
-        .base.ops = &yasl_private_wayland_backend,
-        .wl = t->display,
-        .data_manager = manager,
-        .loop = t->loop,
+    PRECONDITION(mc_display_roundtrip(surface) == 0, "first roundtrip failed");
+    PRECONDITION(mc_display_roundtrip(surface) == 0, "second roundtrip failed");
+}
+
+static yasl_surface *create_toplevel(struct mc *mc, const char *title)
+{
+    struct yasl_surface_options opts = {
+        .title = title,
+        .width = 320,
+        .height = 240,
     };
-    t->seat = (struct seat){.conn = &t->d, .proxy = seat};
-    t->w = (struct wayland_surface){
-        .base.display = &t->d.base,
-        .conn = &t->d,
-        .scale_factor = 1,
-        .surface = surface,
-    };
-    wl_surface_set_user_data(surface, &t->w);
-    seat_clipboard_ensure(&t->seat);
-    PRECONDITION(t->seat.clipboard != NULL, "seat_clipboard_ensure failed");
-    PRECONDITION(yasl_private_events_open(&t->d.base), "events_open failed");
-    PRECONDITION(yasl_private_events_register(&t->w.base), "events_register failed");
-    t->device = wl_proxy_get_id((struct wl_proxy *)clipboard_data_device(t->seat.clipboard));
-    t->surface = wl_proxy_get_id((struct wl_proxy *)surface);
+    yasl_surface *s = yasl_surface_create(&opts);
+    PRECONDITION(s != NULL, "yasl_surface_create(%s) failed", title);
+    PRECONDITION(mc_wait_seat(mc, 0, MC_SEAT_HAS_POINTER | MC_SEAT_HAS_DATA_DEVICE |
+                                     MC_SEAT_HAS_PRIMARY_DEVICE, 0, NULL),
+                 "seat devices not bound");
+    mc_drain_events(NULL, 0, 0);
+    return s;
 }
 
-static void simple_teardown(struct simple_harness *t)
+static uint32_t send_offer_mimes(struct mc *mc, const char *const *mimes, size_t count)
 {
-    yasl_private_surface_set_drop_types(&t->w.base, NULL, 0);
-    yasl_private_events_unregister(&t->w.base);
-    yasl_private_events_close(&t->d.base);
-    clipboard_destroy(t->seat.clipboard);
-    wl_proxy_destroy((struct wl_proxy *)t->w.surface);
-    wl_proxy_destroy((struct wl_proxy *)t->seat.proxy);
-    wl_proxy_destroy((struct wl_proxy *)t->d.data_manager);
-    wl_display_disconnect(t->display);
-    close(t->server);
-    input_queue_clear(&t->w.input);
-    yasl_loop_destroy(t->loop);
+    uint32_t offer = mc_send_data_offer_new(mc, 0);
+    PRECONDITION(offer != 0, "mc_send_data_offer_new failed");
+    for (size_t i = 0; i < count; i++)
+        PRECONDITION(mc_send_data_offer_offer(mc, offer, mimes[i]),
+                     "mc_send_data_offer_offer(%s) failed", mimes[i]);
+    return offer;
 }
 
-static void send_offer(int server, uint32_t device, uint32_t offer_id,
-                       const char *const *mimes, size_t count)
+static void press_pointer(struct mc *mc, const yasl_surface *surface, bool send_enter)
 {
-    uint8_t args[128];
-    wire_put_u32(args, offer_id);
-    wire_event(server, device, DEVICE_DATA_OFFER, args, 4, -1);
-    for (size_t i = 0; i < count; i++) {
-        size_t n = wire_put_string(args, mimes[i]);
-        wire_event(server, offer_id, OFFER_OFFER, args, n, -1);
+    uint32_t sid = mc_surface_id(surface);
+    PRECONDITION(sid != 0, "surface id missing");
+    if (send_enter)
+        PRECONDITION(mc_send_pointer_enter(mc, 0, mc_next_serial(mc), sid, 10.0, 10.0),
+                     "mc_send_pointer_enter failed");
+    PRECONDITION(mc_send_pointer_button(mc, 0, mc_next_serial(mc), 100,
+                                        BTN_LEFT, WL_POINTER_BUTTON_STATE_PRESSED),
+                 "mc_send_pointer_button press failed");
+    PRECONDITION(mc_send_pointer_frame(mc, 0), "mc_send_pointer_frame failed");
+
+    yasl_event ev;
+    for (;;) {
+        PRECONDITION(mc_wait_event(&ev, YASL_EVENT_POINTER, 0), "missing POINTER_DOWN");
+        if (ev.surface == surface && ev.action == YASL_POINTER_DOWN)
+            break;
     }
 }
 
-static void send_enter(int server, uint32_t device, uint32_t serial,
-                       uint32_t surface_id, uint32_t offer_id)
+static void release_pointer(struct mc *mc, const yasl_surface *surface)
 {
-    uint8_t args[20];
-    wire_put_u32(args, serial);
-    wire_put_u32(args + 4, surface_id);
-    wire_put_u32(args + 8, (uint32_t)wl_fixed_from_int(5));
-    wire_put_u32(args + 12, (uint32_t)wl_fixed_from_int(6));
-    wire_put_u32(args + 16, offer_id);
-    wire_event(server, device, DEVICE_ENTER, args, sizeof(args), -1);
-}
+    PRECONDITION(mc_send_pointer_button(mc, 0, mc_next_serial(mc), 110,
+                                        BTN_LEFT, WL_POINTER_BUTTON_STATE_RELEASED),
+                 "mc_send_pointer_button release failed");
+    PRECONDITION(mc_send_pointer_frame(mc, 0), "mc_send_pointer_frame failed");
 
-static void send_selection(int server, uint32_t device, uint32_t offer_id)
-{
-    uint8_t args[4];
-    wire_put_u32(args, offer_id);
-    wire_event(server, device, DEVICE_SELECTION, args, sizeof(args), -1);
-}
-
-static void pump_and_read(struct wl_display *display, int server, struct wire_inbox *in)
-{
-    wire_pump(display);
-    wire_flush(display);
-    wire_read(server, in);
-}
-
-static bool accepted_by(const struct wire_inbox *in, size_t start_pos,
-                        uint32_t offer_id, const char **mime)
-{
-    struct wire_message m;
-    size_t pos = start_pos;
-    bool found = false;
-    while (wire_next(in, &pos, &m)) {
-        if (m.object != offer_id || m.opcode != OFFER_ACCEPT)
-            continue;
-        size_t offset = 4;
-        found = true;
-        *mime = wire_u32(m.args + 4) ? wire_get_string(m.args, &offset) : NULL;
+    yasl_event ev;
+    for (;;) {
+        PRECONDITION(mc_wait_event(&ev, YASL_EVENT_POINTER, 0), "missing POINTER_UP");
+        if (ev.surface == surface && ev.action == YASL_POINTER_UP)
+            break;
     }
-    return found;
 }
 
-static bool has_request(const struct wire_inbox *in, size_t start_pos,
-                        uint32_t object, uint16_t opcode)
-{
-    struct wire_message m;
-    size_t pos = start_pos;
-    while (wire_next(in, &pos, &m)) {
-        if (m.object == object && m.opcode == opcode)
-            return true;
-    }
-    return false;
-}
-
-/* Registry-backed harness so libwayland objects carry real protocol versions. */
-struct registry_harness {
-    int server;
-    struct yasl_loop *loop;
-    struct wayland_display d;
-    struct wayland_surface w;
-    uint32_t surface_id;
-    uint32_t pointer_id;
-    struct wire_inbox in;
-};
-
-static void send_global(int server, uint32_t registry_id, uint32_t name,
-                        const char *iface, uint32_t version)
-{
-    uint8_t args[128];
-    wire_put_u32(args, name);
-    size_t n = 4 + wire_put_string(args + 4, iface);
-    wire_put_u32(args + n, version);
-    wire_event(server, registry_id, REGISTRY_GLOBAL, args, n + 4, -1);
-}
-
-static void send_pointer_click(int server, uint32_t pointer_id, uint32_t serial,
-                               uint32_t surface_id, bool send_enter_ev)
-{
-    if (send_enter_ev) {
-        uint8_t enter_args[16];
-        wire_put_u32(enter_args, serial - 1);
-        wire_put_u32(enter_args + 4, surface_id);
-        wire_put_u32(enter_args + 8, (uint32_t)wl_fixed_from_int(10));
-        wire_put_u32(enter_args + 12, (uint32_t)wl_fixed_from_int(10));
-        wire_event(server, pointer_id, POINTER_ENTER, enter_args, sizeof(enter_args), -1);
-    }
-    uint8_t btn_args[16];
-    wire_put_u32(btn_args, serial);
-    wire_put_u32(btn_args + 4, 100);
-    wire_put_u32(btn_args + 8, BTN_LEFT);
-    wire_put_u32(btn_args + 12, WL_POINTER_BUTTON_STATE_PRESSED);
-    wire_event(server, pointer_id, POINTER_BUTTON, btn_args, sizeof(btn_args), -1);
-    wire_event(server, pointer_id, POINTER_FRAME, NULL, 0, -1);
-}
-
-static void registry_setup(struct registry_harness *t)
-{
-    *t = (struct registry_harness){0};
-    int sockets[2];
-    PRECONDITION(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0,
-                 "socketpair failed");
-    t->server = sockets[1];
-    t->loop = yasl_loop_create();
-    PRECONDITION(t->loop != NULL, "yasl_loop_create failed");
-    t->d.base.ops = &yasl_private_wayland_backend;
-    t->d.loop = t->loop;
-    t->d.wl = wl_display_connect_to_fd(sockets[0]);
-    PRECONDITION(t->d.wl != NULL, "wl_display_connect_to_fd failed");
-    t->d.registry = wl_display_get_registry(t->d.wl);
-    PRECONDITION(t->d.registry != NULL, "wl_display_get_registry failed");
-    wl_registry_add_listener(t->d.registry, &registry_listener, &t->d);
-    wire_flush(t->d.wl);
-    wire_read(t->server, &t->in);
-
-    uint32_t registry_id = wl_proxy_get_id((struct wl_proxy *)t->d.registry);
-    PRECONDITION(has_request(&t->in, 0, 1, DISPLAY_GET_REGISTRY),
-                 "wl_display.get_registry missing");
-
-    send_global(t->server, registry_id, 1, wl_compositor_interface.name, 4);
-    send_global(t->server, registry_id, 2, wl_data_device_manager_interface.name, 3);
-    send_global(t->server, registry_id, 3, wl_seat_interface.name, 5);
-    send_global(t->server, registry_id, 4, xdg_toplevel_drag_manager_v1_interface.name, 1);
-    wire_pump(t->d.wl);
-    wire_flush(t->d.wl);
-    wire_read(t->server, &t->in);
-
-    PRECONDITION(t->d.compositor && t->d.data_manager && t->d.seats,
-                 "registry failed to bind globals");
-    PRECONDITION(t->d.toplevel_drag_mgr != NULL,
-                 "registry failed to bind xdg_toplevel_drag_manager_v1");
-
-    uint32_t seat_id = wl_proxy_get_id((struct wl_proxy *)t->d.seats->proxy);
-    uint8_t cap_args[4];
-    wire_put_u32(cap_args, WL_SEAT_CAPABILITY_POINTER);
-    wire_event(t->server, seat_id, SEAT_CAPABILITIES, cap_args, sizeof(cap_args), -1);
-    wire_pump(t->d.wl);
-    wire_flush(t->d.wl);
-    wire_read(t->server, &t->in);
-
-    PRECONDITION(t->d.seats->pointer && t->d.seats->clipboard,
-                 "seat capabilities did not create pointer and clipboard");
-    t->pointer_id = wl_proxy_get_id((struct wl_proxy *)t->d.seats->pointer);
-    PRECONDITION(wl_data_device_get_version(clipboard_data_device(t->d.seats->clipboard)) >= 3,
-                 "data_device version < 3");
-
-    struct wl_surface *surface = wl_compositor_create_surface(t->d.compositor);
-    PRECONDITION(surface != NULL, "wl_compositor_create_surface failed");
-    t->w = (struct wayland_surface){
-        .base.display = &t->d.base,
-        .conn = &t->d,
-        .scale_factor = 1,
-        .surface = surface,
-    };
-    wl_surface_set_user_data(surface, &t->w);
-    t->surface_id = wl_proxy_get_id((struct wl_proxy *)surface);
-    PRECONDITION(yasl_private_events_open(&t->d.base), "events_open failed");
-    PRECONDITION(yasl_private_events_register(&t->w.base), "events_register failed");
-}
-
-static void registry_teardown(struct registry_harness *t)
-{
-    yasl_private_events_unregister(&t->w.base);
-    yasl_private_events_close(&t->d.base);
-    while (t->d.seats)
-        seat_destroy(t->d.seats);
-    if (t->w.surface)
-        wl_surface_destroy(t->w.surface);
-    input_queue_clear(&t->w.input);
-    if (t->d.toplevel_drag_mgr)
-        xdg_toplevel_drag_manager_v1_destroy(t->d.toplevel_drag_mgr);
-    if (t->d.data_manager)
-        wl_data_device_manager_destroy(t->d.data_manager);
-    if (t->d.compositor)
-        wl_compositor_destroy(t->d.compositor);
-    if (t->d.registry)
-        wl_registry_destroy(t->d.registry);
-    wl_display_disconnect(t->d.wl);
-    close(t->server);
-    yasl_loop_destroy(t->loop);
-}
-
-/* Finding 1: OFFER_MIME_MAX = 32 drops the 33rd MIME type ("text/uri-list"). */
+/* Verifies that a wl_data_offer carrying more than 32 MIME types retains and
+ * accepts text/uri-list past index 31 and delivers its drop payload intact. */
 static void case_offer_mime_limit(void)
 {
-    struct simple_harness t;
-    simple_setup(&t);
+    struct mc *mc = mc_start(NULL);
+    PRECONDITION(mc != NULL, "mc_start failed");
+    PRECONDITION(mc_init_yasl(mc, NULL) == 0, "mc_init_yasl failed");
 
-    char dummy[32][32];
+    yasl_surface *surface = create_toplevel(mc, "repro-mime-limit");
+    uint32_t sid = mc_surface_id(surface);
+
+    char dummy[34][32];
     const char *mimes_32[32];
     for (size_t i = 0; i < 31; i++) {
         snprintf(dummy[i], sizeof(dummy[i]), "application/x-dummy-%zu", i);
@@ -325,247 +119,350 @@ static void case_offer_mime_limit(void)
     mimes_32[31] = "text/uri-list";
 
     /* Precondition: 31 dummy types + text/uri-list (32 total) is accepted. */
-    send_offer(t.server, t.device, OFFER_ID, mimes_32, 32);
-    send_enter(t.server, t.device, 1, t.surface, OFFER_ID);
-    pump_and_read(t.display, t.server, &t.in);
-    const char *mime = NULL;
-    PRECONDITION(accepted_by(&t.in, 0, OFFER_ID, &mime) && mime &&
-                 strcmp(mime, "text/uri-list") == 0,
-                 "32nd MIME type was not accepted");
-    struct yasl_private_event ev;
-    PRECONDITION(yasl_private_display_poll_event(&t.d.base, &ev) &&
-                 ev.type == YASL_PRIVATE_EVENT_DROP_HOVER &&
-                 ev.drop.action == YASL_PRIVATE_DROP_OVER &&
+    uint32_t offer1 = send_offer_mimes(mc, mimes_32, 32);
+    PRECONDITION(mc_send_data_device_enter(mc, 0, mc_next_serial(mc), sid, 5.0, 6.0, offer1),
+                 "enter offer1 failed");
+    yasl_event ev;
+    PRECONDITION(mc_wait_event(&ev, YASL_EVENT_DROP, 0) &&
+                 ev.surface == surface && ev.action == YASL_DROP_OVER &&
                  strcmp(ev.drop.mime, "text/uri-list") == 0,
-                 "32nd MIME type did not emit DROP_HOVER");
+                 "32nd MIME type did not emit DROP OVER");
+    sync_wire(surface);
+    struct mc_offer_info oi = {0};
+    PRECONDITION(mc_get_offer(mc, offer1, &oi) && oi.accepted &&
+                 strcmp(oi.accept_mime, "text/uri-list") == 0,
+                 "32nd MIME type was not accepted on wire");
 
-    wire_event(t.server, t.device, DEVICE_LEAVE, NULL, 0, -1);
-    wire_pump(t.display);
-    PRECONDITION(yasl_private_display_poll_event(&t.d.base, &ev) &&
-                 ev.type == YASL_PRIVATE_EVENT_DROP_HOVER &&
-                 ev.drop.action == YASL_PRIVATE_DROP_LEAVE,
-                 "leave did not emit DROP_LEAVE");
+    PRECONDITION(mc_send_data_device_leave(mc, 0), "leave offer1 failed");
+    PRECONDITION(mc_wait_event(&ev, YASL_EVENT_DROP, 0) &&
+                 ev.surface == surface && ev.action == YASL_DROP_LEAVE,
+                 "leave did not emit DROP LEAVE");
 
-    /* Bug check: 32 dummy types + text/uri-list as the 33rd MIME type. */
-    const char *mimes_33[33];
+    /* Regression check: 32 dummy types + text/uri-list as the 33rd MIME type. */
+    const char *mimes_34[34];
     for (size_t i = 0; i < 32; i++) {
         snprintf(dummy[i], sizeof(dummy[i]), "application/x-dummy-%zu", i);
-        mimes_33[i] = dummy[i];
+        mimes_34[i] = dummy[i];
     }
-    mimes_33[32] = "text/uri-list";
+    mimes_34[32] = "text/uri-list";
+    snprintf(dummy[33], sizeof(dummy[33]), "application/x-dummy-tail");
+    mimes_34[33] = dummy[33];
 
-    size_t pos = t.in.len;
-    uint32_t offer2 = OFFER_ID + 1;
-    send_offer(t.server, t.device, offer2, mimes_33, 33);
-    send_enter(t.server, t.device, 2, t.surface, offer2);
-    pump_and_read(t.display, t.server, &t.in);
+    uint32_t offer2 = send_offer_mimes(mc, mimes_34, 34);
+    PRECONDITION(mc_send_data_device_enter(mc, 0, mc_next_serial(mc), sid, 5.0, 6.0, offer2),
+                 "enter offer2 failed");
+    sync_wire(surface);
 
-    mime = "unset";
-    bool saw_accept = accepted_by(&t.in, pos, offer2, &mime);
-    EXPECT(saw_accept && mime != NULL && strcmp(mime, "text/uri-list") == 0,
-           "33rd MIME type 'text/uri-list' dropped (accepted mime=%s)",
-           mime ? mime : "NULL");
-    EXPECT(yasl_private_display_poll_event(&t.d.base, &ev) &&
-           ev.type == YASL_PRIVATE_EVENT_DROP_HOVER &&
+    oi = (struct mc_offer_info){0};
+    PRECONDITION(mc_get_offer(mc, offer2, &oi), "mc_get_offer(offer2) failed");
+    EXPECT(oi.accept_called && oi.accepted && strcmp(oi.accept_mime, "text/uri-list") == 0,
+           "33rd MIME type 'text/uri-list' dropped (accepted=%d mime='%s')",
+           oi.accepted, oi.accept_mime);
+
+    EXPECT(mc_wait_event(&ev, YASL_EVENT_DROP, 0) &&
+           ev.surface == surface && ev.action == YASL_DROP_OVER &&
            strcmp(ev.drop.mime, "text/uri-list") == 0,
-           "missing DROP_HOVER for 33rd MIME type");
+           "missing DROP OVER for 33rd MIME type");
 
-    simple_teardown(&t);
+    static const char payload[] = "file:///tmp/repro33.txt\r\n";
+    PRECONDITION(mc_offer_feed(mc, offer2, payload, sizeof(payload) - 1), "mc_offer_feed failed");
+    PRECONDITION(mc_send_data_device_drop(mc, 0), "drop offer2 failed");
+
+    EXPECT(mc_wait_event(&ev, YASL_EVENT_DROP, 0) &&
+           ev.surface == surface && ev.action == YASL_DROP_LEAVE,
+           "missing DROP LEAVE before payload delivery");
+    EXPECT(mc_wait_event(&ev, YASL_EVENT_DROP, 0) &&
+           ev.surface == surface && ev.action == YASL_DROP_RELEASE &&
+           strcmp(ev.drop.mime, "text/uri-list") == 0 &&
+           ev.length == sizeof(payload) - 1 &&
+           ev.text && memcmp(ev.text, payload, ev.length) == 0,
+           "DROP RELEASE payload mismatch for 33rd MIME type");
+
+    PRECONDITION(yasl_surface_destroy(surface) == 0, "surface destroy failed");
+    PRECONDITION(yasl_shutdown() == 0, "yasl_shutdown failed");
+    mc_stop(mc);
 }
 
-struct drag_state {
-    int ended;
-    enum yasl_private_drag_end how;
-};
-
-static void on_drag_end(void *ud, enum yasl_private_drag_end how)
-{
-    struct drag_state *st = ud;
-    st->ended++;
-    st->how = how;
-}
-
-/* Finding 3: wayland_display_drag_cancel uses wl_proxy_destroy instead of
- * xdg_toplevel_drag_v1_destroy, sending no destroy request on the wire. */
+/* Verifies that client-side yasl_drag_cancel() sends xdg_toplevel_drag_v1.destroy
+ * on the wire rather than only destroying the local proxy. */
 static void case_drag_cancel_wire_destroy(void)
 {
-    struct registry_harness t;
-    registry_setup(&t);
+    struct mc *mc = mc_start(NULL);
+    PRECONDITION(mc != NULL, "mc_start failed");
+    PRECONDITION(mc_init_yasl(mc, NULL) == 0, "mc_init_yasl failed");
+    PRECONDITION(yasl_has_feature(YASL_FEATURE_DRAG), "YASL_FEATURE_DRAG missing");
+    PRECONDITION(yasl_has_feature(YASL_FEATURE_DRAG_CARRY), "YASL_FEATURE_DRAG_CARRY missing");
 
-    send_pointer_click(t.server, t.pointer_id, 50, t.surface_id, true);
-    wire_pump(t.d.wl);
-    PRECONDITION(seat_held_press_serial(t.d.seats) == 50, "held press serial missing");
+    yasl_surface *origin = create_toplevel(mc, "repro-drag-origin");
+    yasl_surface *carried = create_toplevel(mc, "repro-drag-carried");
 
-    struct drag_state st = {0};
-    struct yasl_private_drag_listener listener = {.end = on_drag_end};
+    /* Precondition: compositor-side cancel sends xdg_toplevel_drag_v1.destroy. */
+    press_pointer(mc, origin, true);
+    uint64_t seq = mc_req_seq(mc);
+    PRECONDITION(yasl_drag_start(origin, NULL) == 0, "first yasl_drag_start failed");
+    PRECONDITION(mc_wait_request(mc, MC_OBJ_DATA_DEVICE, MC_OP_DATA_DEVICE_START_DRAG,
+                                 seq, 0, NULL),
+                 "first start_drag missing");
 
-    /* Precondition: compositor-side cancel calls ended=true and sends xdg_toplevel_drag_v1.destroy. */
-    PRECONDITION(wayland_display_drag_start(&t.d, &t.w, NULL, &listener, &st),
-                 "first drag_start failed (errno=%d)", errno);
-    PRECONDITION(t.d.drag.source && t.d.drag.toplevel, "drag objects missing");
-    uint32_t source1 = wl_proxy_get_id((struct wl_proxy *)t.d.drag.source);
-    uint32_t toplevel_drag1 = wl_proxy_get_id((struct wl_proxy *)t.d.drag.toplevel);
+    struct mc_seat_info seat = {0};
+    PRECONDITION(mc_get_seat(mc, 0, &seat) && seat.drag_source_id && seat.toplevel_drag_id,
+                 "first drag wire objects missing");
+    uint32_t src1 = seat.drag_source_id;
+    uint32_t td1 = seat.toplevel_drag_id;
+    uint32_t before_destroy = seat.toplevel_drag_destroy_count;
 
-    size_t pos = t.in.len;
-    wire_event(t.server, source1, SOURCE_CANCELLED, NULL, 0, -1);
-    wire_pump(t.d.wl);
-    wire_flush(t.d.wl);
-    wire_read(t.server, &t.in);
-    PRECONDITION(st.ended == 1 && st.how == YASL_PRIVATE_DRAG_CANCELLED,
-                 "drag end callback not invoked on source.cancelled");
-    PRECONDITION(has_request(&t.in, pos, toplevel_drag1, TOPLEVEL_DRAG_DESTROY),
+    seq = mc_req_seq(mc);
+    PRECONDITION(mc_send_data_source_cancelled(mc, src1), "send source cancelled failed");
+    yasl_event ev;
+    PRECONDITION(mc_wait_event(&ev, YASL_EVENT_DRAG, 0) &&
+                 ev.surface == origin && ev.action == YASL_DROP_CANCEL,
+                 "missing DRAG CANCEL on compositor cancel");
+    mc_display_flush(origin);
+    PRECONDITION(mc_wait_obj_request(mc, td1, MC_OP_TOPLEVEL_DRAG_DESTROY, seq, 0, NULL),
                  "xdg_toplevel_drag_v1.destroy missing on compositor cancel");
+    PRECONDITION(mc_get_seat(mc, 0, &seat) &&
+                 seat.toplevel_drag_destroy_count == before_destroy + 1,
+                 "toplevel_drag_destroy_count did not increment on compositor cancel");
+    release_pointer(mc, origin);
 
-    /* Bug check: client-side wayland_display_drag_cancel. */
-    st = (struct drag_state){0};
-    send_pointer_click(t.server, t.pointer_id, 51, t.surface_id, false);
-    wire_pump(t.d.wl);
-    PRECONDITION(wayland_display_drag_start(&t.d, &t.w, NULL, &listener, &st),
-                 "second drag_start failed (errno=%d)", errno);
-    PRECONDITION(t.d.drag.source && t.d.drag.toplevel, "second drag objects missing");
-    uint32_t source2 = wl_proxy_get_id((struct wl_proxy *)t.d.drag.source);
-    uint32_t toplevel_drag2 = wl_proxy_get_id((struct wl_proxy *)t.d.drag.toplevel);
+    /* Regression check: yasl_drag_start + yasl_drag_carry + yasl_drag_cancel. */
+    press_pointer(mc, origin, false);
+    seq = mc_req_seq(mc);
+    PRECONDITION(yasl_drag_start(origin, NULL) == 0, "second yasl_drag_start failed");
+    PRECONDITION(mc_wait_request(mc, MC_OBJ_DATA_DEVICE, MC_OP_DATA_DEVICE_START_DRAG,
+                                 seq, 0, NULL),
+                 "second start_drag missing");
+    PRECONDITION(mc_get_seat(mc, 0, &seat) && seat.drag_source_id && seat.toplevel_drag_id,
+                 "second drag wire objects missing");
+    uint32_t src2 = seat.drag_source_id;
+    uint32_t td2 = seat.toplevel_drag_id;
 
-    pos = t.in.len;
-    wayland_display_drag_cancel(&t.d);
-    wire_flush(t.d.wl);
-    wire_read(t.server, &t.in);
+    uint64_t attach_seq = mc_req_seq(mc);
+    PRECONDITION(yasl_drag_carry(carried, 12.0, 16.0) == 0, "yasl_drag_carry failed");
+    mc_display_flush(origin);
+    PRECONDITION(mc_wait_obj_request(mc, td2, MC_OP_TOPLEVEL_DRAG_ATTACH, attach_seq, 0, NULL),
+                 "xdg_toplevel_drag_v1.attach missing");
+    PRECONDITION(mc_get_seat(mc, 0, &seat) && seat.toplevel_drag_attach_count >= 1,
+                 "toplevel_drag_attach_count not incremented");
 
-    PRECONDITION(st.ended == 1 && st.how == YASL_PRIVATE_DRAG_CANCELLED,
-                 "drag end callback not invoked on drag_cancel");
-    PRECONDITION(has_request(&t.in, pos, source2, SOURCE_DESTROY),
-                 "wl_data_source.destroy missing on drag_cancel");
+    uint64_t cancel_seq = mc_req_seq(mc);
+    before_destroy = seat.toplevel_drag_destroy_count;
+    PRECONDITION(yasl_drag_cancel() == 0, "yasl_drag_cancel failed");
+    mc_display_flush(origin);
 
-    EXPECT(has_request(&t.in, pos, toplevel_drag2, TOPLEVEL_DRAG_DESTROY),
-           "xdg_toplevel_drag_v1.destroy (opcode 0) not sent on wire by wayland_display_drag_cancel");
+    PRECONDITION(mc_wait_event(&ev, YASL_EVENT_DRAG, 0) &&
+                 ev.surface == origin && ev.action == YASL_DROP_CANCEL,
+                 "missing DRAG CANCEL on yasl_drag_cancel");
+    PRECONDITION(mc_wait_obj_request(mc, src2, MC_OP_DATA_SOURCE_DESTROY, cancel_seq, 0, NULL),
+                 "wl_data_source.destroy missing on yasl_drag_cancel");
 
-    registry_teardown(&t);
+    EXPECT(mc_wait_obj_request(mc, td2, MC_OP_TOPLEVEL_DRAG_DESTROY, cancel_seq, 0, NULL),
+           "xdg_toplevel_drag_v1.destroy (opcode 0) not sent on wire by yasl_drag_cancel");
+    PRECONDITION(mc_get_seat(mc, 0, &seat), "mc_get_seat failed");
+    EXPECT(seat.toplevel_drag_destroy_count >= before_destroy + 1,
+           "toplevel_drag_destroy_count=%u expected >= %u",
+           seat.toplevel_drag_destroy_count, before_destroy + 1);
+
+    PRECONDITION(yasl_surface_destroy(carried) == 0, "carried destroy failed");
+    PRECONDITION(yasl_surface_destroy(origin) == 0, "origin destroy failed");
+    PRECONDITION(yasl_shutdown() == 0, "yasl_shutdown failed");
+    mc_stop(mc);
 }
 
-/* Finding 4: tab drag entering a popup sends accept(clipboard_drag_mime()) on
- * the wire while conn_drag_target silently drops YASL_PRIVATE_DRAG_OVER. */
+/* Verifies that an internal tab drag entering a popup surface is refused on the
+ * wire with wl_data_offer.accept(serial, NULL) and emits no DRAG OVER event. */
 static void case_tab_drag_on_popup(void)
 {
-    struct simple_harness t;
-    simple_setup(&t);
+    struct mc *mc = mc_start(NULL);
+    PRECONDITION(mc != NULL, "mc_start failed");
+    PRECONDITION(mc_init_yasl(mc, NULL) == 0, "mc_init_yasl failed");
 
-    struct wl_surface *popup_proxy = (struct wl_surface *)
-        wl_proxy_create((struct wl_proxy *)t.display, &wl_surface_interface);
-    PRECONDITION(popup_proxy != NULL, "popup wl_surface create failed");
-    struct wayland_surface popup = {
-        .base.display = &t.d.base,
-        .conn = &t.d,
-        .scale_factor = 1,
-        .surface = popup_proxy,
-        .parent = &t.w,
+    yasl_surface *parent = create_toplevel(mc, "repro-popup-parent");
+    uint32_t parent_sid = mc_surface_id(parent);
+
+    press_pointer(mc, parent, true);
+    struct yasl_popup_options popts = {
+        .width = 120,
+        .height = 80,
+        .x = 10.0,
+        .y = 10.0,
+        .anchor_width = 20.0,
+        .anchor_height = 20.0,
     };
-    wl_surface_set_user_data(popup_proxy, &popup);
-    uint32_t popup_id = wl_proxy_get_id((struct wl_proxy *)popup_proxy);
+    yasl_surface *popup = yasl_popup_create(parent, &popts);
+    PRECONDITION(popup != NULL, "yasl_popup_create failed");
+    sync_wire(parent);
+    PRECONDITION(mc_wait_popup(mc, 0, 0, NULL), "popup not created on wire");
+    uint32_t popup_sid = mc_surface_id(popup);
+    PRECONDITION(popup_sid != 0, "popup surface id missing");
+    mc_drain_events(NULL, 0, 0);
 
-    const char *tab_mime = clipboard_drag_mime();
-    const char *mimes[] = {tab_mime};
+    uint64_t seq = mc_req_seq(mc);
+    PRECONDITION(yasl_drag_start(parent, NULL) == 0, "yasl_drag_start failed");
+    PRECONDITION(mc_wait_request(mc, MC_OBJ_DATA_DEVICE, MC_OP_DATA_DEVICE_START_DRAG,
+                                 seq, 0, NULL),
+                 "start_drag missing");
+    struct mc_seat_info seat = {0};
+    PRECONDITION(mc_get_seat(mc, 0, &seat) && seat.drag_source_id != 0,
+                 "drag source missing");
 
-    /* Precondition: tab drag entering root window accepts tab_mime and emits DRAG_OVER. */
-    send_offer(t.server, t.device, OFFER_ID, mimes, 1);
-    send_enter(t.server, t.device, 10, t.surface, OFFER_ID);
-    pump_and_read(t.display, t.server, &t.in);
-    const char *mime = NULL;
-    PRECONDITION(accepted_by(&t.in, 0, OFFER_ID, &mime) && mime &&
-                 strcmp(mime, tab_mime) == 0,
-                 "root window did not accept tab drag");
-    struct yasl_private_event ev;
-    PRECONDITION(yasl_private_display_poll_event(&t.d.base, &ev) &&
-                 ev.type == YASL_PRIVATE_EVENT_DRAG &&
-                 ev.drag.action == YASL_PRIVATE_DRAG_OVER &&
-                 ev.surface == &t.w.base,
-                 "root window did not emit DRAG_OVER");
+    struct mc_req_view offer_req = {0};
+    PRECONDITION(mc_wait_obj_request(mc, seat.drag_source_id, MC_OP_DATA_SOURCE_OFFER,
+                                     seq, 0, &offer_req),
+                 "drag source offered no MIME");
+    size_t off = 0;
+    const char *offered = wire_get_nullable_string(offer_req.args, offer_req.args_len, &off);
+    PRECONDITION(offered && offered[0] != '\0', "empty drag MIME");
+    char tab_mime[128];
+    snprintf(tab_mime, sizeof(tab_mime), "%s", offered);
+    const char *const mimes[] = {tab_mime};
 
-    wire_event(t.server, t.device, DEVICE_LEAVE, NULL, 0, -1);
-    wire_pump(t.display);
-    PRECONDITION(yasl_private_display_poll_event(&t.d.base, &ev) &&
-                 ev.type == YASL_PRIVATE_EVENT_DRAG &&
-                 ev.drag.action == YASL_PRIVATE_DRAG_LEAVE,
-                 "root window did not emit DRAG_LEAVE");
+    /* Precondition: tab drag entering the parent toplevel accepts tab_mime and emits DRAG OVER. */
+    uint32_t offer1 = send_offer_mimes(mc, mimes, 1);
+    PRECONDITION(mc_send_data_device_enter(mc, 0, mc_next_serial(mc), parent_sid, 5.0, 6.0, offer1),
+                 "enter parent failed");
+    yasl_event ev;
+    PRECONDITION(mc_wait_event(&ev, YASL_EVENT_DRAG, 0) &&
+                 ev.surface == parent && ev.action == YASL_DROP_OVER,
+                 "parent did not emit DRAG OVER");
+    sync_wire(parent);
+    struct mc_offer_info oi = {0};
+    PRECONDITION(mc_get_offer(mc, offer1, &oi) && oi.accepted &&
+                 strcmp(oi.accept_mime, tab_mime) == 0,
+                 "parent did not accept tab drag on wire");
 
-    /* Bug check: tab drag enters popup surface. */
-    size_t pos = t.in.len;
-    uint32_t offer2 = OFFER_ID + 1;
-    send_offer(t.server, t.device, offer2, mimes, 1);
-    send_enter(t.server, t.device, 11, popup_id, offer2);
-    pump_and_read(t.display, t.server, &t.in);
+    PRECONDITION(mc_send_data_device_leave(mc, 0), "leave parent failed");
+    PRECONDITION(mc_wait_event(&ev, YASL_EVENT_DRAG, 0) &&
+                 ev.surface == parent && ev.action == YASL_DROP_LEAVE,
+                 "parent did not emit DRAG LEAVE");
 
-    bool got_drag_over = yasl_private_display_poll_event(&t.d.base, &ev) &&
-                         ev.type == YASL_PRIVATE_EVENT_DRAG &&
-                         ev.drag.action == YASL_PRIVATE_DRAG_OVER;
-    PRECONDITION(!got_drag_over, "conn_drag_target unexpectedly emitted DRAG_OVER on popup");
+    /* Regression check: tab drag enters popup surface and must be refused on wire. */
+    uint32_t offer2 = send_offer_mimes(mc, mimes, 1);
+    PRECONDITION(mc_send_data_device_enter(mc, 0, mc_next_serial(mc), popup_sid, 5.0, 6.0, offer2),
+                 "enter popup failed");
+    sync_wire(parent);
 
-    mime = "unset";
-    bool saw_accept = accepted_by(&t.in, pos, offer2, &mime);
-    EXPECT(saw_accept && mime == NULL,
-           "popup accepted tab drag on wire (%s) while conn_drag_target dropped DRAG_OVER",
-           mime ? mime : "NULL");
+    while (yasl_wait_event(&ev, 0) > 0) {
+        PRECONDITION(!(ev.type == YASL_EVENT_DRAG && ev.action == YASL_DROP_OVER),
+                     "unexpected DRAG OVER on popup");
+    }
 
-    wl_proxy_destroy((struct wl_proxy *)popup_proxy);
-    simple_teardown(&t);
+    oi = (struct mc_offer_info){0};
+    PRECONDITION(mc_get_offer(mc, offer2, &oi), "mc_get_offer(offer2) failed");
+    EXPECT(oi.accept_called && !oi.accepted && oi.accept_mime[0] == '\0',
+           "popup accepted tab drag on wire (accepted=%d mime='%s')",
+           oi.accepted, oi.accept_mime);
+
+    PRECONDITION(mc_send_data_device_leave(mc, 0), "leave popup failed");
+    PRECONDITION(yasl_drag_cancel() == 0, "yasl_drag_cancel failed");
+    sync_wire(parent);
+
+    PRECONDITION(yasl_surface_destroy(popup) == 0, "popup destroy failed");
+    PRECONDITION(yasl_surface_destroy(parent) == 0, "parent destroy failed");
+    PRECONDITION(yasl_shutdown() == 0, "yasl_shutdown failed");
+    mc_stop(mc);
 }
 
-/* Finding 5: pending offers orphaned by selection(NULL) or a superseded
- * data_offer are never destroyed. */
+static bool check_offer_destroyed(struct mc *mc, uint32_t offer_id, const char *label)
+{
+    struct mc_offer_info oi = {0};
+    if (!mc_get_offer(mc, offer_id, &oi) || oi.destroy_count < 1 || !oi.destroyed) {
+        fprintf(stderr, "FAIL (%s): offer %u not destroyed on wire (destroy_count=%u)\n",
+                label, offer_id, oi.destroy_count);
+        return false;
+    }
+    return true;
+}
+
+/* Verifies that pending data and primary offers orphaned by selection(NULL),
+ * selection(newer), enter(newer), or enter(NULL) are destroyed on the wire. */
 static void case_orphaned_pending_offers(void)
 {
-    struct simple_harness t;
-    simple_setup(&t);
+    struct mc *mc = mc_start(NULL);
+    PRECONDITION(mc != NULL, "mc_start failed");
+    PRECONDITION(mc_init_yasl(mc, NULL) == 0, "mc_init_yasl failed");
 
-    const char *mimes[] = {"text/plain"};
-    uint32_t o1 = OFFER_ID;
-    uint32_t o2 = OFFER_ID + 1;
-    uint32_t o3 = OFFER_ID + 2;
-    uint32_t o4 = OFFER_ID + 3;
-    uint32_t o5 = OFFER_ID + 4;
+    yasl_surface *surface = create_toplevel(mc, "repro-orphan-offers");
+    uint32_t sid = mc_surface_id(surface);
+    const char *const text_mimes[] = {"text/plain"};
+    const char *const uri_mimes[] = {"text/uri-list"};
 
-    /* Precondition: a referenced selection offer is destroyed when replaced or cleared. */
-    send_offer(t.server, t.device, o1, mimes, 1);
-    send_selection(t.server, t.device, o1);
-    wire_pump(t.display);
+    /* Precondition: active selection offers are destroyed when replaced or cleared. */
+    uint32_t o1 = send_offer_mimes(mc, text_mimes, 1);
+    PRECONDITION(mc_send_data_device_selection(mc, 0, o1), "selection(o1) failed");
+    sync_wire(surface);
 
-    size_t pos = t.in.len;
-    send_offer(t.server, t.device, o2, mimes, 1);
-    send_selection(t.server, t.device, o2);
-    pump_and_read(t.display, t.server, &t.in);
-    PRECONDITION(has_request(&t.in, pos, o1, OFFER_DESTROY),
+    uint32_t o2 = send_offer_mimes(mc, text_mimes, 1);
+    PRECONDITION(mc_send_data_device_selection(mc, 0, o2), "selection(o2) failed");
+    sync_wire(surface);
+    struct mc_offer_info oi = {0};
+    PRECONDITION(mc_get_offer(mc, o1, &oi) && oi.destroy_count >= 1,
                  "replaced selection offer o1 was not destroyed");
 
-    pos = t.in.len;
-    send_selection(t.server, t.device, 0);
-    pump_and_read(t.display, t.server, &t.in);
-    PRECONDITION(has_request(&t.in, pos, o2, OFFER_DESTROY),
-                 "selection(NULL) did not destroy previous selection o2");
+    PRECONDITION(mc_send_data_device_selection(mc, 0, 0), "selection(NULL) failed");
+    sync_wire(surface);
+    PRECONDITION(mc_get_offer(mc, o2, &oi) && oi.destroy_count >= 1,
+                 "cleared selection offer o2 was not destroyed");
 
-    /* Bug check 5a: data_offer(o3) followed by selection(NULL). */
     bool ok = true;
-    pos = t.in.len;
-    send_offer(t.server, t.device, o3, mimes, 1);
-    send_selection(t.server, t.device, 0);
-    pump_and_read(t.display, t.server, &t.in);
-    if (!has_request(&t.in, pos, o3, OFFER_DESTROY)) {
-        fprintf(stderr, "FAIL (%s:%d): pending offer o3 orphaned by selection(NULL); wl_data_offer.destroy not sent\n",
-                __func__, __LINE__);
-        ok = false;
-    }
 
-    /* Bug check 5b: data_offer(o4) superseded by data_offer(o5) + selection(o5). */
-    pos = t.in.len;
-    send_offer(t.server, t.device, o4, mimes, 1);
-    send_offer(t.server, t.device, o5, mimes, 1);
-    send_selection(t.server, t.device, o5);
-    pump_and_read(t.display, t.server, &t.in);
-    if (!has_request(&t.in, pos, o4, OFFER_DESTROY)) {
-        fprintf(stderr, "FAIL (%s:%d): pending offer o4 orphaned by selection(o5); wl_data_offer.destroy not sent\n",
-                __func__, __LINE__);
+    /* 5a: data_offer(o3) followed by selection(NULL). */
+    uint32_t o3 = send_offer_mimes(mc, text_mimes, 1);
+    PRECONDITION(mc_send_data_device_selection(mc, 0, 0), "selection(NULL) after o3 failed");
+    sync_wire(surface);
+    if (!check_offer_destroyed(mc, o3, "5a:selection(NULL)"))
         ok = false;
-    }
 
-    simple_teardown(&t);
+    /* 5b: data_offer(o4) superseded by data_offer(o5) + selection(o5). */
+    uint32_t o4 = send_offer_mimes(mc, text_mimes, 1);
+    uint32_t o5 = send_offer_mimes(mc, text_mimes, 1);
+    PRECONDITION(mc_send_data_device_selection(mc, 0, o5), "selection(o5) failed");
+    sync_wire(surface);
+    if (!check_offer_destroyed(mc, o4, "5b:selection(o5)"))
+        ok = false;
+    PRECONDITION(mc_send_data_device_selection(mc, 0, 0), "clear o5 failed");
+    sync_wire(surface);
+
+    /* 5c: data_offer(o6) superseded by data_offer(o7) + enter(o7), and o8 before enter(NULL). */
+    uint32_t o6 = send_offer_mimes(mc, uri_mimes, 1);
+    uint32_t o7 = send_offer_mimes(mc, uri_mimes, 1);
+    PRECONDITION(mc_send_data_device_enter(mc, 0, mc_next_serial(mc), sid, 5.0, 6.0, o7),
+                 "enter(o7) failed");
+    sync_wire(surface);
+    if (!check_offer_destroyed(mc, o6, "5c:enter(o7)"))
+        ok = false;
+    PRECONDITION(mc_send_data_device_leave(mc, 0), "leave(o7) failed");
+    sync_wire(surface);
+
+    uint32_t o8 = send_offer_mimes(mc, uri_mimes, 1);
+    PRECONDITION(mc_send_data_device_enter(mc, 0, mc_next_serial(mc), sid, 5.0, 6.0, 0),
+                 "enter(NULL) failed");
+    sync_wire(surface);
+    if (!check_offer_destroyed(mc, o8, "5c:enter(NULL)"))
+        ok = false;
+
+    /* 5d: primary selection offers orphaned by primary_selection(NULL) and primary_selection(newer). */
+    uint32_t p1 = mc_send_primary_offer_new(mc, 0);
+    PRECONDITION(p1 != 0 && mc_send_primary_offer_offer(mc, p1, "text/plain"), "p1 failed");
+    PRECONDITION(mc_send_primary_selection(mc, 0, 0), "primary_selection(NULL) failed");
+    sync_wire(surface);
+    if (!check_offer_destroyed(mc, p1, "5d:primary_selection(NULL)"))
+        ok = false;
+
+    uint32_t p2 = mc_send_primary_offer_new(mc, 0);
+    uint32_t p3 = mc_send_primary_offer_new(mc, 0);
+    PRECONDITION(p2 != 0 && mc_send_primary_offer_offer(mc, p2, "text/plain"), "p2 failed");
+    PRECONDITION(p3 != 0 && mc_send_primary_offer_offer(mc, p3, "text/plain"), "p3 failed");
+    PRECONDITION(mc_send_primary_selection(mc, 0, p3), "primary_selection(p3) failed");
+    sync_wire(surface);
+    if (!check_offer_destroyed(mc, p2, "5d:primary_selection(p3)"))
+        ok = false;
+    PRECONDITION(mc_send_primary_selection(mc, 0, 0), "clear p3 failed");
+    sync_wire(surface);
+
+    PRECONDITION(yasl_surface_destroy(surface) == 0, "surface destroy failed");
+    PRECONDITION(yasl_shutdown() == 0, "yasl_shutdown failed");
+    mc_stop(mc);
     if (!ok)
         _exit(1);
 }
@@ -585,9 +482,9 @@ static int run_subcase(const struct subcase *sc)
         return 2;
     }
     if (pid == 0) {
-        alarm(2);
+        alarm(10);
         sc->fn();
-        _exit(0);
+        exit(0);
     }
     int status = 0;
     if (waitpid(pid, &status, 0) < 0) {

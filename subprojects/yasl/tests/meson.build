@@ -1,10 +1,6 @@
 python = find_program('python3', native: true)
-# The extlib suite holds the tests that call uninstrumented system libraries:
-# libwayland, xkbcommon, libdbus, and libX11. The msan setup skips it, because
-# MSan reports false positives in uninstrumented code.
-extlib_wayland = ['clipboard', 'drop', 'keyboard', 'modifiers', 'input', 'surface_lifetime']
-# The repro suite contains the Wayland defect regression tests. They also call
-# uninstrumented system libraries, so they belong to both extlib and repro.
+# All Wayland wire tests call uninstrumented libwayland and xkbcommon, so they
+# belong to extlib (skipped under MSan). The repro tests also carry the repro suite.
 repro_wayland = [
     'repro_concurrency_egl', 'repro_lifecycle', 'repro_buffers_scaling',
     'repro_input_pointer', 'repro_keyboard_ime', 'repro_clipboard_dnd',
@@ -89,6 +85,17 @@ if system == 'linux'
     endif
 endif
 if has_wayland
+    mock_compositor_lib = static_library(
+        'yasl-mock-compositor',
+        'wayland/mock_compositor.c',
+        include_directories: include_directories('../include'),
+        dependencies: [yasl_dep, dependency('threads')],
+    )
+    mock_compositor_dep = declare_dependency(
+        link_with: mock_compositor_lib,
+        include_directories: include_directories('wayland'),
+        dependencies: [yasl_dep, dependency('threads')],
+    )
     wayland_units = [
         'state', 'clipboard', 'drop', 'keyboard', 'modifiers', 'input',
         'tablet', 'cursor', 'relative_pointer', 'app_input',
@@ -96,14 +103,8 @@ if has_wayland
     ] + repro_wayland
     foreach unit : wayland_units
         exe = executable('yasl-' + unit + '-wayland-test', 'wayland/test_' + unit + '.c',
-            include_directories: inc, dependencies: yasl_dep)
-        if unit in repro_wayland
-            suites = ['extlib', 'repro']
-        elif unit in extlib_wayland
-            suites = ['extlib']
-        else
-            suites = []
-        endif
+            dependencies: [yasl_dep, mock_compositor_dep])
+        suites = unit in repro_wayland ? ['extlib', 'repro'] : ['extlib']
         test(unit + '-wayland', exe, suite: suites)
     endforeach
 endif

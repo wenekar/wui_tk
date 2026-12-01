@@ -1,177 +1,284 @@
-#include "platform/wayland/internal.h"
+#define _GNU_SOURCE
+#include "mock_compositor.h"
+#include "yasl/yasl.h"
+
 #include <assert.h>
+#include <linux/input-event-codes.h>
+#include <math.h>
 
-/* Record lock, relative-pointer and cursor requests without a compositor. */
-static char lock_objects[4];
-static int locks, unlocks, pointer_hides, pointer_shapes;
-static struct wl_surface *locked_surface;
-static struct wl_pointer *locked_wl_pointer;
-static uint32_t lock_lifetime;
-
-static struct zwp_locked_pointer_v1 *lock_pointer(struct zwp_pointer_constraints_v1 *mgr,
-        struct wl_surface *surface, struct wl_pointer *pointer,
-        struct wl_region *region, uint32_t lifetime)
+static yasl_surface *create_window(void)
 {
-    assert(mgr && surface && pointer && !region);
-    locked_surface = surface;
-    locked_wl_pointer = pointer;
-    lock_lifetime = lifetime;
-    return (struct zwp_locked_pointer_v1 *)&lock_objects[locks++ % 4];
+    yasl_surface *surf = yasl_surface_create(&(struct yasl_surface_options){
+        .title = "relative-pointer-test",
+        .width = 200,
+        .height = 150,
+        .type = YASL_SURFACE_CPU,
+    });
+    assert(surf != NULL);
+    mc_drain_events(NULL, 0, 0);
+    return surf;
 }
 
-static int lock_add_listener(struct zwp_locked_pointer_v1 *lock,
-                             const struct zwp_locked_pointer_v1_listener *listener, void *data)
+static void sync_client_and_server(const yasl_surface *surf)
 {
-    assert(lock && listener && data);
-    return 0;
+    assert(mc_display_roundtrip(surf) == 0);
+    assert(mc_display_roundtrip(surf) == 0);
 }
 
-static void lock_destroy(struct zwp_locked_pointer_v1 *lock)
+static void test_missing_protocols(void)
 {
-    assert(lock);
-    unlocks++;
+    struct mc_config configs[2] = {
+        {.no_relative_pointer = true},
+        {.no_pointer_constraints = true},
+    };
+    for (size_t i = 0; i < 2; i++) {
+        struct mc *mc = mc_start(&configs[i]);
+        assert(mc != NULL);
+        assert(mc_init_yasl(mc, NULL) == 0);
+        assert(!yasl_has_feature(YASL_FEATURE_LOCKED_CURSOR));
+
+        yasl_surface *surf = create_window();
+        struct mc_seat_info si;
+        assert(mc_wait_seat(mc, 0, MC_SEAT_HAS_POINTER, 0, &si));
+        assert(yasl_surface_set_cursor(surf, YASL_CURSOR_LOCKED) < 0);
+        mc_display_flush(surf);
+        assert(mc_display_roundtrip(surf) == 0);
+
+        assert(mc_get_seat(mc, 0, &si));
+        assert(si.lock_create_count == 0 && si.active_lock_id == 0);
+
+        assert(yasl_surface_destroy(surf) == 0);
+        assert(yasl_shutdown() == 0);
+        mc_stop(mc);
+    }
 }
 
-static void pointer_cursor(struct wl_pointer *pointer, uint32_t serial,
-                           struct wl_surface *surface, int32_t x, int32_t y)
+static void test_relative_lock_lifecycle(void)
 {
-    assert(pointer && serial && !surface && !x && !y);
-    pointer_hides++;
+    struct mc *mc = mc_start(NULL);
+    assert(mc != NULL);
+    assert(mc_init_yasl(mc, NULL) == 0);
+    assert(yasl_has_feature(YASL_FEATURE_LOCKED_CURSOR));
+
+    yasl_surface *surf = create_window();
+    struct mc_seat_info si;
+    assert(mc_wait_seat(mc, 0, MC_SEAT_HAS_POINTER | MC_SEAT_HAS_REL_POINTER |
+                               MC_SEAT_HAS_CURSOR_SHAPE, 0, &si));
+    uint32_t surf_id = mc_surface_id(surf);
+    assert(surf_id != 0);
+
+    /* Apply 2x fractional scale so logical/device scaling is exercised. */
+    struct mc_surface_info sinfo;
+    assert(mc_get_surface(mc, surf_id, &sinfo));
+    assert(sinfo.frac_scale_id != 0);
+    assert(mc_send_fractional_scale(mc, sinfo.frac_scale_id, 240));
+    yasl_event ev;
+    do {
+        assert(mc_wait_event(&ev, YASL_EVENT_WINDOW, 0));
+    } while (fabs(ev.window.scale - 2.0) > 1e-6);
+    assert(fabs(yasl_surface_get_info(surf).scale - 2.0) < 1e-6);
+    mc_drain_events(NULL, 0, 0);
+
+    assert(yasl_surface_set_cursor(surf, YASL_CURSOR_TEXT) == 0);
+    assert(mc_send_pointer_enter(mc, 0, 10, surf_id, 5.0, 5.0));
+    assert(mc_send_pointer_frame(mc, 0));
+    assert(mc_wait_event(&ev, YASL_EVENT_POINTER, 0));
+    assert(ev.action == YASL_POINTER_MOVE && ev.x == 5.0 && ev.y == 5.0);
+
+    assert(mc_display_roundtrip(surf) == 0);
+    assert(mc_get_seat(mc, 0, &si));
+    assert(si.cursor_shape_count == 1 && si.last_cursor_shape == MC_CURSOR_SHAPE_TEXT);
+
+    /* Locking creates a persistent lock on the seat's pointer and hides the cursor. */
+    uint64_t seq = mc_req_seq(mc);
+    assert(yasl_surface_set_cursor(surf, YASL_CURSOR_LOCKED) == 0);
+    mc_display_flush(surf);
+    assert(mc_wait_request(mc, MC_OBJ_PTR_CONSTRAINTS, MC_OP_PTR_CONSTRAINTS_LOCK_POINTER,
+                           seq, 0, NULL));
+    assert(mc_display_roundtrip(surf) == 0);
+
+    assert(mc_get_seat(mc, 0, &si));
+    assert(si.lock_create_count == 1 && si.active_lock_id != 0);
+    assert(si.last_lock_surface_id == surf_id);
+    assert(si.last_lock_lifetime == MC_LOCK_LIFETIME_PERSISTENT);
+    assert(si.cursor_hide_count == 1 && si.last_cursor_surface_id == 0);
+    uint32_t lock1 = si.active_lock_id;
+
+    /* Before locked arrives, relative samples are ignored and motion stays absolute. */
+    assert(mc_send_relative_motion(mc, 0, 1000, 3.0, 3.0, 3.0, 3.0));
+    assert(mc_send_pointer_motion(mc, 0, 20, 7.0, 5.0));
+    assert(mc_send_pointer_frame(mc, 0));
+    assert(mc_wait_event(&ev, YASL_EVENT_POINTER, 0));
+    assert(ev.action == YASL_POINTER_MOVE);
+    assert(ev.x == 7.0 && ev.y == 5.0);
+    assert(ev.pointer.dx == 2.0 && ev.pointer.dy == 0.0);
+    assert(mc_display_roundtrip(surf) == 0);
+    assert(yasl_wait_event(&ev, 0) == 0);
+
+    /* Once locked, relative motion uses unaccelerated deltas with frozen position. */
+    assert(mc_send_locked_pointer_locked(mc, lock1));
+    assert(mc_send_relative_motion(mc, 0, 2000, 3.5, -2.0, 3.5, -2.0));
+    assert(mc_send_relative_motion(mc, 0, 3000, 1000.0, 0.0, 1000.0, 0.0));
+    assert(mc_send_relative_motion(mc, 0, 4000, 9.0, 4.0, 1.5, -2.5));
+
+    assert(mc_wait_event(&ev, YASL_EVENT_POINTER, 0));
+    assert(ev.action == YASL_POINTER_MOVE);
+    assert(ev.x == 7.0 && ev.y == 5.0);
+    assert(fabs(ev.pointer.dx - 3.5) < 1e-3 && fabs(ev.pointer.dy - (-2.0)) < 1e-3);
+    assert(ev.time_ns == 2000000ull);
+
+    assert(mc_wait_event(&ev, YASL_EVENT_POINTER, 0));
+    assert(ev.action == YASL_POINTER_MOVE);
+    assert(ev.x == 7.0 && ev.y == 5.0);
+    assert(fabs(ev.pointer.dx - 1000.0) < 1e-3 && fabs(ev.pointer.dy) < 1e-3);
+
+    assert(mc_wait_event(&ev, YASL_EVENT_POINTER, 0));
+    assert(ev.action == YASL_POINTER_MOVE);
+    assert(ev.x == 7.0 && ev.y == 5.0);
+    assert(fabs(ev.pointer.dx - 1.5) < 1e-3 && fabs(ev.pointer.dy - (-2.5)) < 1e-3);
+
+    /* Deactivation returns to absolute motion without destroying the lock object. */
+    assert(mc_send_locked_pointer_unlocked(mc, lock1));
+    assert(mc_send_relative_motion(mc, 0, 5000, 5.0, 5.0, 5.0, 5.0));
+    assert(mc_send_pointer_motion(mc, 0, 30, 8.0, 5.0));
+    assert(mc_send_pointer_frame(mc, 0));
+
+    assert(mc_wait_event(&ev, YASL_EVENT_POINTER, 0));
+    assert(ev.action == YASL_POINTER_MOVE);
+    assert(ev.x == 8.0 && ev.y == 5.0);
+    assert(ev.pointer.dx == 1.0 && ev.pointer.dy == 0.0);
+    assert(mc_display_roundtrip(surf) == 0);
+    assert(yasl_wait_event(&ev, 0) == 0);
+
+    assert(mc_get_seat(mc, 0, &si));
+    assert(si.lock_destroy_count == 0 && si.active_lock_id == lock1);
+
+    assert(mc_send_locked_pointer_locked(mc, lock1));
+    assert(mc_display_roundtrip(surf) == 0);
+
+    /* Unlocking destroys the lock and restores the chosen cursor shape. */
+    seq = mc_req_seq(mc);
+    assert(yasl_surface_set_cursor(surf, YASL_CURSOR_TEXT) == 0);
+    mc_display_flush(surf);
+    assert(mc_wait_request(mc, MC_OBJ_LOCKED_PTR, MC_OP_LOCKED_POINTER_DESTROY, seq, 0, NULL));
+    assert(mc_display_roundtrip(surf) == 0);
+
+    assert(mc_get_seat(mc, 0, &si));
+    assert(si.lock_destroy_count == 1 && si.active_lock_id == 0);
+    assert(si.cursor_shape_count == 2 && si.last_cursor_shape == MC_CURSOR_SHAPE_TEXT);
+
+    assert(yasl_surface_set_cursor(surf, YASL_CURSOR_TEXT) == 0);
+    mc_display_flush(surf);
+    assert(mc_display_roundtrip(surf) == 0);
+    assert(mc_get_seat(mc, 0, &si));
+    assert(si.lock_destroy_count == 1 && si.cursor_shape_count == 2);
+
+    /* Re-locking and unlocking with YASL_CURSOR_ARROW restores default shape. */
+    assert(yasl_surface_set_cursor(surf, YASL_CURSOR_LOCKED) == 0);
+    mc_display_flush(surf);
+    assert(mc_display_roundtrip(surf) == 0);
+    assert(mc_get_seat(mc, 0, &si));
+    assert(si.lock_create_count == 2 && si.active_lock_id != 0 && si.cursor_hide_count == 2);
+
+    assert(yasl_surface_set_cursor(surf, YASL_CURSOR_ARROW) == 0);
+    mc_display_flush(surf);
+    assert(mc_display_roundtrip(surf) == 0);
+    assert(mc_get_seat(mc, 0, &si));
+    assert(si.lock_destroy_count == 2 && si.active_lock_id == 0);
+    assert(si.last_cursor_shape == MC_CURSOR_SHAPE_DEFAULT);
+
+    assert(yasl_surface_destroy(surf) == 0);
+    assert(yasl_shutdown() == 0);
+    mc_stop(mc);
 }
 
-static void cursor_shape(struct wp_cursor_shape_device_v1 *device,
-                         uint32_t serial, uint32_t shape)
+static void test_two_seat_lock_transfer(void)
 {
-    assert(device && serial && shape == WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_TEXT);
-    pointer_shapes++;
-}
+    struct mc_config cfg = {.seat_count = 2};
+    struct mc *mc = mc_start(&cfg);
+    assert(mc != NULL);
+    assert(mc_init_yasl(mc, NULL) == 0);
 
-static uint32_t pointer_version(struct wl_pointer *pointer)
-{
-    assert(pointer);
-    return WL_POINTER_FRAME_SINCE_VERSION;
-}
+    yasl_surface *surf = create_window();
+    struct mc_seat_info s0, s1;
+    assert(mc_wait_seat(mc, 0, MC_SEAT_HAS_POINTER | MC_SEAT_HAS_REL_POINTER, 0, &s0));
+    assert(mc_wait_seat(mc, 1, MC_SEAT_HAS_POINTER | MC_SEAT_HAS_REL_POINTER, 0, &s1));
+    uint32_t surf_id = mc_surface_id(surf);
+    assert(surf_id != 0);
 
-static void pointer_release(struct wl_pointer *pointer) { assert(pointer); }
-static void shape_device_destroy(struct wp_cursor_shape_device_v1 *device) { assert(device); }
+    /* Send a button press on seat 0 so seat 0 becomes the active seat before locking. */
+    assert(mc_send_pointer_enter(mc, 0, mc_next_serial(mc), surf_id, 20.0, 20.0));
+    assert(mc_send_pointer_button(mc, 0, mc_next_serial(mc), 100, BTN_LEFT,
+                                  WL_POINTER_BUTTON_STATE_PRESSED));
+    assert(mc_send_pointer_button(mc, 0, mc_next_serial(mc), 110, BTN_LEFT,
+                                  WL_POINTER_BUTTON_STATE_RELEASED));
+    assert(mc_send_pointer_frame(mc, 0));
 
-#define zwp_pointer_constraints_v1_lock_pointer lock_pointer
-#define zwp_locked_pointer_v1_add_listener lock_add_listener
-#define zwp_locked_pointer_v1_destroy lock_destroy
-#define wl_pointer_set_cursor pointer_cursor
-#define wp_cursor_shape_device_v1_set_shape cursor_shape
-#define wp_cursor_shape_device_v1_destroy shape_device_destroy
-#define wl_pointer_get_version pointer_version
-#define wl_pointer_release pointer_release
-#include "../../src/platform/wayland/pointer.c"
+    yasl_event ev;
+    assert(mc_wait_event(&ev, YASL_EVENT_POINTER, 0) && ev.action == YASL_POINTER_MOVE);
+    assert(mc_wait_event(&ev, YASL_EVENT_POINTER, 0) && ev.action == YASL_POINTER_DOWN);
+    assert(mc_wait_event(&ev, YASL_EVENT_POINTER, 0) && ev.action == YASL_POINTER_UP);
 
-static struct yasl_private_event next_event(struct wayland_surface *w)
-{
-    struct yasl_private_event event;
-    assert(input_queue_pop(&w->input, &event));
-    return event;
-}
+    assert(yasl_surface_set_cursor(surf, YASL_CURSOR_LOCKED) == 0);
+    mc_display_flush(surf);
+    assert(mc_display_roundtrip(surf) == 0);
 
-static void move_to(struct seat *s, int x, int y)
-{
-    pointer_motion(s, s->pointer, 0, wl_fixed_from_int(x), wl_fixed_from_int(y));
-    pointer_frame(s, s->pointer);
-}
+    assert(mc_get_seat(mc, 0, &s0) && mc_get_seat(mc, 1, &s1));
+    assert(s0.lock_create_count == 1 && s0.active_lock_id != 0);
+    assert(s0.last_lock_surface_id == surf_id);
+    assert(s1.lock_create_count == 0 && s1.active_lock_id == 0);
 
-static void relative_move(struct seat *s, double dx, double dy, double ux, double uy)
-{
-    relative_motion(s, NULL, 0, 0, wl_fixed_from_double(dx), wl_fixed_from_double(dy),
-                    wl_fixed_from_double(ux), wl_fixed_from_double(uy));
+    assert(mc_send_locked_pointer_locked(mc, s0.active_lock_id));
+    assert(mc_send_relative_motion(mc, 1, 1000, 99.0, 99.0, 99.0, 99.0));
+    assert(mc_send_relative_motion(mc, 0, 2000, 2.5, -1.5, 2.5, -1.5));
+    assert(mc_wait_event(&ev, YASL_EVENT_POINTER, 0));
+    assert(fabs(ev.pointer.dx - 2.5) < 1e-3 && fabs(ev.pointer.dy - (-1.5)) < 1e-3);
+
+    /* Removing seat 0's pointer destroys its lock and transfers locking to seat 1. */
+    assert(mc_send_seat_capabilities(mc, 0, WL_SEAT_CAPABILITY_KEYBOARD));
+    sync_client_and_server(surf);
+
+    assert(mc_get_seat(mc, 0, &s0) && mc_get_seat(mc, 1, &s1));
+    assert(s0.pointer_id == 0 && s0.lock_destroy_count == 1 && s0.active_lock_id == 0);
+    assert(s1.lock_create_count == 1 && s1.active_lock_id != 0);
+    assert(s1.last_lock_surface_id == surf_id);
+
+    /* The transferred lock starts inactive until the compositor sends locked on seat 1. */
+    assert(mc_send_pointer_enter(mc, 1, mc_next_serial(mc), surf_id, 10.0, 10.0));
+    assert(mc_send_pointer_frame(mc, 1));
+    assert(mc_wait_event(&ev, YASL_EVENT_POINTER, 0));
+    assert(ev.action == YASL_POINTER_MOVE && ev.x == 10.0 && ev.y == 10.0);
+
+    assert(mc_send_relative_motion(mc, 1, 3000, 8.0, 8.0, 8.0, 8.0));
+    assert(mc_send_pointer_motion(mc, 1, 200, 12.0, 10.0));
+    assert(mc_send_pointer_frame(mc, 1));
+    assert(mc_wait_event(&ev, YASL_EVENT_POINTER, 0));
+    assert(ev.action == YASL_POINTER_MOVE && ev.x == 12.0 && ev.y == 10.0);
+    assert(ev.pointer.dx == 2.0 && ev.pointer.dy == 0.0);
+
+    assert(mc_send_locked_pointer_locked(mc, s1.active_lock_id));
+    assert(mc_send_relative_motion(mc, 1, 4000, 4.0, -3.0, 4.0, -3.0));
+    assert(mc_wait_event(&ev, YASL_EVENT_POINTER, 0));
+    assert(ev.action == YASL_POINTER_MOVE && ev.x == 12.0 && ev.y == 10.0);
+    assert(fabs(ev.pointer.dx - 4.0) < 1e-3 && fabs(ev.pointer.dy - (-3.0)) < 1e-3);
+
+    /* Unlocking releases seat 1's lock cleanly. */
+    assert(yasl_surface_set_cursor(surf, YASL_CURSOR_ARROW) == 0);
+    mc_display_flush(surf);
+    assert(mc_display_roundtrip(surf) == 0);
+
+    assert(mc_get_seat(mc, 1, &s1));
+    assert(s1.lock_destroy_count == 1 && s1.active_lock_id == 0);
+
+    assert(yasl_surface_destroy(surf) == 0);
+    assert(yasl_shutdown() == 0);
+    mc_stop(mc);
 }
 
 int main(void)
 {
-    struct wayland_display display = {.base.ops = &yasl_private_wayland_backend};
-    struct wayland_surface surface = {.base.display = &display.base, .conn = &display,
-        .scale_factor = 2, .cursor = YASL_PRIVATE_CURSOR_TEXT};
-    surface.surface = (struct wl_surface *)&surface;
-    wl_surface_set_user_data(surface.surface, &surface);
-    display.surfaces = &surface;
-    struct seat seat = {.conn = &display, .cursor_shape = -1};
-    seat.pointer = (struct wl_pointer *)&seat;
-    seat.cursor_shape_dev = (struct wp_cursor_shape_device_v1 *)&seat;
-    display.seats = &seat;
-    struct yasl_private_event event;
-
-    /* Without both protocols the surface stays in absolute mode. */
-    assert(!yasl_private_surface_set_pointer_mode(&surface.base, YASL_PRIVATE_POINTER_RELATIVE));
-    assert(!surface.relative && !locks);
-    display.relative_pointer_mgr = (struct zwp_relative_pointer_manager_v1 *)&display;
-    display.pointer_constraints = (struct zwp_pointer_constraints_v1 *)&display;
-
-    pointer_enter(&seat, seat.pointer, 10, surface.surface, wl_fixed_from_int(5), wl_fixed_from_int(5));
-    pointer_frame(&seat, seat.pointer);
-    assert(pointer_shapes == 1);
-    event = next_event(&surface);
-    assert(event.type == YASL_PRIVATE_EVENT_POINTER_MOTION && event.pointer.pos.x == 10);
-
-    /* Relative mode locks persistently on the pointer's seat and hides the cursor. */
-    assert(yasl_private_surface_set_pointer_mode(&surface.base, YASL_PRIVATE_POINTER_RELATIVE));
-    assert(locks == 1 && locked_surface == surface.surface && locked_wl_pointer == seat.pointer);
-    assert(lock_lifetime == ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT);
-    assert(pointer_hides == 1 && surface.lock_seat == &seat);
-
-    /* Until the compositor activates the lock, motion is absolute with a queue delta. */
-    relative_move(&seat, 3, 3, 3, 3);
-    move_to(&seat, 7, 5);
-    event = next_event(&surface);
-    assert(event.pointer.pos.x == 14 && event.pointer.pos.y == 10);
-    assert(event.pointer.delta.x == 4 && event.pointer.delta.y == 0);
-    assert(!input_queue_pop(&surface.input, &event));
-
-    /* Locked: relative samples in device pixels, position frozen at the lock. */
-    pointer_locked(&surface, surface.pointer_lock);
-    relative_move(&seat, 3.5, -2, 3.5, -2);
-    relative_move(&seat, 1000, 0, 1000, 0);
-    event = next_event(&surface);
-    assert(event.type == YASL_PRIVATE_EVENT_POINTER_MOTION);
-    assert(event.pointer.pos.x == 14 && event.pointer.pos.y == 10);
-    assert(event.pointer.delta.x == 7 && event.pointer.delta.y == -4);
-    event = next_event(&surface);
-    assert(event.pointer.delta.x == 2000 && event.pointer.pos.x == 14);
-
-    /* The delta comes from the unaccelerated sample: the frozen absolute
-     * position cannot carry compositor acceleration. */
-    relative_move(&seat, 9, 4, 1.5, -2.5);
-    event = next_event(&surface);
-    assert(event.pointer.delta.x == 3 && event.pointer.delta.y == -5);
-
-    /* Deactivation (e.g. focus loss) returns to absolute motion without unlocking. */
-    pointer_unlocked(&surface, surface.pointer_lock);
-    relative_move(&seat, 5, 5, 5, 5);
-    assert(!input_queue_pop(&surface.input, &event));
-    move_to(&seat, 8, 5);
-    event = next_event(&surface);
-    assert(event.pointer.delta.x == 2 && event.pointer.delta.y == 0);
-    assert(unlocks == 0 && surface.pointer_lock);
-    pointer_locked(&surface, surface.pointer_lock);
-
-    /* Returning to normal destroys the lock and restores the chosen cursor. */
-    assert(yasl_private_surface_set_pointer_mode(&surface.base, YASL_PRIVATE_POINTER_NORMAL));
-    assert(unlocks == 1 && !surface.pointer_lock && !surface.input.relative);
-    assert(pointer_shapes == 2);
-    assert(yasl_private_surface_set_pointer_mode(&surface.base, YASL_PRIVATE_POINTER_NORMAL));
-    assert(unlocks == 1);
-    assert(yasl_private_surface_set_pointer_mode(&surface.base, YASL_PRIVATE_POINTER_RELATIVE));
-    assert(locks == 2 && pointer_hides == 2);
-    pointer_locked(&surface, surface.pointer_lock);
-
-    /* Losing the seat's pointer hands the lock to another seat with a pointer. */
-    struct seat other = {.conn = &display, .cursor_shape = -1};
-    other.pointer = (struct wl_pointer *)&other;
-    seat.next = &other;
-    seat_drop_pointer(&seat);
-    assert(unlocks == 2 && locks == 3 && locked_wl_pointer == other.pointer);
-    assert(surface.lock_seat == &other && !surface.input.relative);
-
-    /* Unlocking releases the lock and clears its seat. */
-    surface_unlock_pointer(&surface);
-    assert(unlocks == 3 && !surface.lock_seat && !surface.pointer_lock);
-    input_queue_clear(&surface.input);
+    test_missing_protocols();
+    test_relative_lock_lifecycle();
+    test_two_seat_lock_transfer();
     return 0;
 }

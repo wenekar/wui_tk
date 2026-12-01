@@ -261,7 +261,11 @@ static bool connection_open(struct wayland_display *c)
         c->watch = yasl_loop_add_fd(c->loop, wl_display_get_fd(c->wl), POLLIN, display_ready, c);
         if (c->watch <= 0) { c->watch = 0; return false; }
     }
-    return display_input_init(c) == 0;
+    if (display_input_init(c) != 0)
+        return false;
+    /* Flush device binds queued by initial seat capability and input setup. */
+    wl_display_flush(c->wl);
+    return true;
 }
 
 /* Recreates every window on a new connection; one that cannot be rebuilt is closed. */

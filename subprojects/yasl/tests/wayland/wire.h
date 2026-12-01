@@ -43,7 +43,24 @@ static inline uint32_t wire_u32(const uint8_t *p)
     return v;
 }
 
+static inline int32_t wire_i32(const uint8_t *p)
+{
+    int32_t v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
 static inline void wire_put_u32(uint8_t *out, uint32_t v)
+{
+    memcpy(out, &v, sizeof(v));
+}
+
+static inline void wire_write_i32(uint8_t *out, int32_t v)
+{
+    memcpy(out, &v, sizeof(v));
+}
+
+static inline void wire_write_fixed(uint8_t *out, wl_fixed_t v)
 {
     memcpy(out, &v, sizeof(v));
 }
@@ -59,6 +76,28 @@ static inline size_t wire_put_string(uint8_t *out, const char *s)
     return total;
 }
 
+/* Writes a nullable string argument; NULL encodes as a zero length prefix. */
+static inline size_t wire_put_nullable_string(uint8_t *out, const char *s)
+{
+    if (!s) {
+        wire_put_u32(out, 0);
+        return 4;
+    }
+    return wire_put_string(out, s);
+}
+
+/* Writes a wl_array argument: byte length, payload bytes, and 4-byte padding. */
+static inline size_t wire_put_array(uint8_t *out, const void *data, size_t bytes)
+{
+    uint32_t n = (uint32_t)bytes;
+    size_t total = 4 + wire_pad4(bytes);
+    memset(out, 0, total);
+    memcpy(out, &n, sizeof(n));
+    if (bytes > 0 && data)
+        memcpy(out + 4, data, bytes);
+    return total;
+}
+
 /* Reads the string argument at args[*offset] and moves offset past it. */
 static inline const char *wire_get_string(const uint8_t *args, size_t *offset)
 {
@@ -66,6 +105,58 @@ static inline const char *wire_get_string(const uint8_t *args, size_t *offset)
     const char *s = (const char *)args + *offset + 4;
     *offset += 4 + wire_pad4(n);
     return s;
+}
+
+/* Reads a nullable string argument with bounds checking, returning NULL for a
+ * zero length prefix or a truncated payload. */
+static inline const char *wire_get_nullable_string(const uint8_t *args, size_t args_len,
+                                                   size_t *offset)
+{
+    if (*offset + 4 > args_len)
+        return NULL;
+    uint32_t n = wire_u32(args + *offset);
+    if (n == 0) {
+        *offset += 4;
+        return NULL;
+    }
+    size_t padded = wire_pad4(n);
+    if (padded > args_len - *offset - 4)
+        return NULL;
+    const char *s = (const char *)args + *offset + 4;
+    *offset += 4 + padded;
+    return s;
+}
+
+/* Sends one event to the client without aborting on disconnect. Returns false
+ * if sending fails after retrying EINTR. */
+static inline bool wire_event_try(int sock, uint32_t object, uint16_t opcode,
+                                  const uint8_t *args, size_t args_len, int fd)
+{
+    if (sock < 0)
+        return false;
+    uint32_t header[2] = {object, ((uint32_t)(8 + args_len) << 16) | opcode};
+    struct iovec iov[2] = {
+        {.iov_base = header, .iov_len = sizeof(header)},
+        {.iov_base = (void *)args, .iov_len = args_len},
+    };
+    char control[CMSG_SPACE(sizeof(int))];
+    struct msghdr msg = {.msg_iov = iov, .msg_iovlen = args_len ? 2 : 1};
+    if (fd >= 0) {
+        memset(control, 0, sizeof(control));
+        msg.msg_control = control;
+        msg.msg_controllen = sizeof(control);
+        struct cmsghdr *cm = CMSG_FIRSTHDR(&msg);
+        cm->cmsg_level = SOL_SOCKET;
+        cm->cmsg_type = SCM_RIGHTS;
+        cm->cmsg_len = CMSG_LEN(sizeof(int));
+        memcpy(CMSG_DATA(cm), &fd, sizeof(int));
+    }
+    ssize_t expected = (ssize_t)(sizeof(header) + args_len);
+    ssize_t sent;
+    do {
+        sent = sendmsg(sock, &msg, MSG_NOSIGNAL);
+    } while (sent < 0 && errno == EINTR);
+    return sent == expected;
 }
 
 /* Sends one event to the client. When fd is not negative, it travels with the event. */

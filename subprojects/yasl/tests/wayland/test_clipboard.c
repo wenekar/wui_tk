@@ -1,90 +1,120 @@
-#include "../../src/platform/wayland/clipboard.c"
-#include "common/loop.h"
-#include "wire.h"
+#define _GNU_SOURCE
+#include "mock_compositor.h"
+#include "yasl/yasl.h"
+
 #include <assert.h>
-#include <fcntl.h>
-#include <sys/socket.h>
+#include <errno.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 #include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
 
-struct received {
-    int count;
-    size_t len;
-    uint64_t request_id;
-    enum yasl_private_transfer_status status;
-    struct clipboard *clipboard;
-    bool forget_on_receive;
-    char text[32];
-};
-
-static void receive(const char *text, size_t len, const char *drop_mime,
-                    struct wl_surface *surface, struct yasl_private_vector2d pos,
-                    uint64_t request_id,
-                    enum yasl_private_transfer_status status, void *ud)
+static void sync_wire(const yasl_surface *surface)
 {
-    (void)surface; (void)pos;
-    struct received *r = ud;
-    assert(!drop_mime && len < sizeof(r->text));
-    if (status == YASL_PRIVATE_TRANSFER_OK) {
-        assert(text);
-        memcpy(r->text, text, len);
-        r->text[len] = '\0';
-    } else {
-        assert(!text && len == 0);
-    }
-    r->len = len;
-    r->request_id = request_id;
-    r->status = status;
-    r->count++;
-    if (r->forget_on_receive) {
-        r->forget_on_receive = false;
-        clipboard_forget_surface(r->clipboard, surface);
-    }
+    assert(mc_display_roundtrip(surface) == 0);
+    assert(mc_display_roundtrip(surface) == 0);
 }
 
-/* Records a payload without a copy, so the test can send more than one buffer. */
-struct large_received {
-    size_t len;
-    uint64_t request_id;
-    char first, last;
-    enum yasl_private_transfer_status status;
-    int count;
-};
-
-static void receive_large(const char *text, size_t len, const char *drop_mime,
-                          struct wl_surface *surface, struct yasl_private_vector2d pos,
-                          uint64_t request_id,
-                          enum yasl_private_transfer_status status, void *ud)
+static yasl_surface *create_test_surface(struct mc *mc)
 {
-    (void)surface; (void)pos;
-    struct large_received *r = ud;
-    assert(!drop_mime && status == YASL_PRIVATE_TRANSFER_OK && text && len);
-    r->len = len;
-    r->request_id = request_id;
-    r->first = text[0];
-    r->last = text[len - 1];
-    r->status = status;
-    r->count++;
+    struct yasl_surface_options opts = {
+        .title = "clipboard-test",
+        .width = 320,
+        .height = 240,
+    };
+    yasl_surface *surface = yasl_surface_create(&opts);
+    assert(surface);
+    assert(mc_wait_seat(mc, 0, MC_SEAT_HAS_KEYBOARD | MC_SEAT_HAS_DATA_DEVICE, 0, NULL));
+    mc_drain_events(NULL, 0, 0);
+    return surface;
+}
+
+static void focus_surface(struct mc *mc, const yasl_surface *surface)
+{
+    uint32_t sid = mc_surface_id(surface);
+    assert(sid != 0);
+    assert(mc_send_keyboard_enter(mc, 0, mc_next_serial(mc), sid, NULL, 0));
+    sync_wire(surface);
+    mc_drain_events(NULL, 0, 0);
 }
 
 struct closing_receiver {
-    struct yasl_loop *loop;
-    int fd, watch;
+    yasl_loop *loop;
+    int fd;
+    int watch;
+    bool fired;
 };
+
+static void noop_event(void *ud, const yasl_event *ev)
+{
+    (void)ud;
+    (void)ev;
+}
 
 static void close_receiver(void *ud, int fd, short events)
 {
     (void)fd;
     struct closing_receiver *receiver = ud;
     assert(events & POLLOUT);
-    close(receiver->fd);
+    assert(close(receiver->fd) == 0);
+    receiver->fd = -1;
+    receiver->fired = true;
     assert(yasl_loop_del_fd(receiver->loop, receiver->watch) == 0);
 }
 
+/* Registers a POLLOUT watch ahead of the clipboard transfer watch so both report
+ * writable in the same poll cycle and the transfer writes into a closed pipe. */
 static void test_closed_receiver(bool pending_signal)
 {
     pid_t child = fork();
     assert(child >= 0);
     if (!child) {
+        struct mc *mc = mc_start(NULL);
+        assert(mc);
+        yasl_loop *loop = yasl_loop_create();
+        assert(loop);
+        struct yasl_options yopts = {
+            .loop = loop,
+            .on_event = noop_event,
+        };
+        assert(mc_init_yasl(mc, &yopts) == 0);
+
+        struct yasl_surface_options sopts = {
+            .title = "sigpipe-test",
+            .width = 200,
+            .height = 150,
+        };
+        yasl_surface *surface = yasl_surface_create(&sopts);
+        assert(surface);
+        assert(mc_wait_seat(mc, 0, MC_SEAT_HAS_KEYBOARD | MC_SEAT_HAS_DATA_DEVICE, 0, NULL));
+
+        uint32_t sid = mc_surface_id(surface);
+        assert(sid != 0);
+        assert(mc_send_keyboard_enter(mc, 0, mc_next_serial(mc), sid, NULL, 0));
+        sync_wire(surface);
+
+        uint64_t seq = mc_req_seq(mc);
+        assert(yasl_clipboard_set(YASL_CLIPBOARD, "copy") == 0);
+        mc_display_flush(surface);
+        assert(mc_wait_request(mc, MC_OBJ_DATA_DEVICE, MC_OP_DATA_DEVICE_SET_SELECTION,
+                               seq, 0, NULL));
+        struct mc_seat_info seat = {0};
+        assert(mc_get_seat(mc, 0, &seat) && seat.selection_source_id != 0);
+
+        int pipe_fds[2];
+        assert(pipe(pipe_fds) == 0);
+        struct closing_receiver receiver = {.loop = loop, .fd = pipe_fds[0]};
+        receiver.watch = yasl_loop_add_fd(loop, pipe_fds[1], POLLOUT, close_receiver, &receiver);
+        assert(receiver.watch > 0);
+
+        assert(mc_send_data_source_send(mc, seat.selection_source_id, "text/plain", pipe_fds[1]));
+        assert(mc_display_roundtrip(surface) == 0);
+
         struct sigaction action = {.sa_handler = SIG_DFL};
         sigemptyset(&action.sa_mask);
         assert(sigaction(SIGPIPE, &action, NULL) == 0);
@@ -93,26 +123,11 @@ static void test_closed_receiver(bool pending_signal)
         sigaddset(&pipe_signal, SIGPIPE);
         assert(pthread_sigmask(pending_signal ? SIG_BLOCK : SIG_UNBLOCK,
                                &pipe_signal, &old_mask) == 0);
-        if (pending_signal) assert(raise(SIGPIPE) == 0);
+        if (pending_signal)
+            assert(raise(SIGPIPE) == 0);
 
-        int sockets[2], pipe_fds[2];
-        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
-        struct wl_display *display = wl_display_connect_to_fd(sockets[0]);
-        assert(display);
-        struct wl_data_device_manager *manager = (struct wl_data_device_manager *)
-            wl_proxy_create((struct wl_proxy *)display, &wl_data_device_manager_interface);
-        struct wl_seat *seat = (struct wl_seat *)
-            wl_proxy_create((struct wl_proxy *)display, &wl_seat_interface);
-        struct yasl_loop *loop = yasl_loop_create();
-        assert(manager && seat && loop && pipe(pipe_fds) == 0);
-        struct clipboard *clipboard = clipboard_create(display, manager, seat, loop, NULL, NULL);
-        assert(clipboard && clipboard_copy(clipboard, "copy", 1));
-        struct closing_receiver receiver = {.loop = loop, .fd = pipe_fds[0]};
-        receiver.watch = yasl_loop_add_fd(loop, pipe_fds[1], POLLOUT, close_receiver, &receiver);
-        assert(receiver.watch > 0);
-        source_listener.send(clipboard, NULL, "text/plain", pipe_fds[1]);
-        /* Both watches see a writable pipe. The first closes its receiver. */
         assert(yasl_loop_step(loop, 0) >= 0);
+        assert(receiver.fired);
         assert(sigpending(&pending) == 0);
         assert((sigismember(&pending, SIGPIPE) == 1) == pending_signal);
         if (pending_signal) {
@@ -120,261 +135,420 @@ static void test_closed_receiver(bool pending_signal)
             assert(sigtimedwait(&pipe_signal, NULL, &timeout) == SIGPIPE);
         }
         assert(pthread_sigmask(SIG_SETMASK, &old_mask, NULL) == 0);
-        clipboard_destroy(clipboard);
-        wl_proxy_destroy((struct wl_proxy *)seat);
-        wl_proxy_destroy((struct wl_proxy *)manager);
-        yasl_loop_destroy(loop);
-        wl_display_disconnect(display);
-        close(sockets[1]);
-        _exit(0);
+
+        close(pipe_fds[1]);
+        assert(yasl_surface_destroy(surface) == 0);
+        assert(yasl_shutdown() == 0);
+        assert(yasl_loop_destroy(loop) == 0);
+        mc_stop(mc);
+        exit(0);
     }
-    int status;
+
+    int status = 0;
     assert(waitpid(child, &status, 0) == child);
     assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
-/* True when the client offered mime for source. */
-static bool offers_mime(const struct wire_inbox *in, uint32_t source, const char *mime)
+static size_t read_source_target(struct mc *mc, uint32_t source_id, bool is_primary,
+                                 const char *mime, char *out, size_t cap)
 {
-    struct wire_message m;
-    size_t pos = 0;
-    bool found = false;
-    while (wire_next(in, &pos, &m)) {
-        if (m.object != source || m.opcode != 0)
-            continue;
-        size_t offset = 0;
-        if (strcmp(wire_get_string(m.args, &offset), mime) == 0)
-            found = true;
-    }
-    return found;
-}
-
-/* First argument of the last request with opcode sent to object. */
-static uint32_t last_argument(const struct wire_inbox *in, uint32_t object, uint16_t opcode)
-{
-    struct wire_message m;
-    size_t pos = 0;
-    uint32_t value = 0;
-    while (wire_next(in, &pos, &m))
-        if (m.object == object && m.opcode == opcode)
-            value = wire_u32(m.args);
-    assert(value);
-    return value;
-}
-
-/* Plays one paste: the compositor asks source for mime and reads the bytes back. */
-static size_t request_target(struct wl_display *display, int server, struct yasl_loop *loop,
-                             uint32_t source, uint16_t send_opcode, const char *mime,
-                             char *out, size_t cap)
-{
-    int fds[2];
-    assert(pipe2(fds, O_CLOEXEC) == 0);
-    assert(fcntl(fds[0], F_SETFL, O_NONBLOCK) == 0);
-    uint8_t args[128];
-    size_t n = wire_put_string(args, mime);
-    wire_event(server, source, send_opcode, args, n, fds[1]);
-    close(fds[1]);
-    wire_pump(display);
+    int fd = mc_request_source_data(mc, source_id, is_primary, mime);
+    assert(fd >= 0);
     size_t len = 0;
-    for (int spins = 0; ; spins++) {
-        assert(spins < 100 && len < cap);
-        assert(yasl_loop_step(loop, 0) >= 0);
-        ssize_t got = read(fds[0], out + len, cap - len);
-        if (got == 0)
-            break;
-        if (got > 0)
-            len += (size_t)got;
-        else
-            assert(errno == EAGAIN);
-    }
-    close(fds[0]);
+    assert(mc_read_fd_pumping(fd, NULL, out, cap, &len, 0));
+    close(fd);
     return len;
 }
 
-/* The text targets: STRING and TEXT carry Latin-1, the UTF-8 targets carry UTF-8. */
-static void test_text_targets(void)
+static void test_copy_text_targets(void)
 {
-    int sockets[2];
-    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
-    struct wl_display *display = wl_display_connect_to_fd(sockets[0]);
-    assert(display);
-    struct wl_data_device_manager *manager = (struct wl_data_device_manager *)
-        wl_proxy_create((struct wl_proxy *)display, &wl_data_device_manager_interface);
-    struct wl_seat *seat = (struct wl_seat *)
-        wl_proxy_create((struct wl_proxy *)display, &wl_seat_interface);
-    struct yasl_loop *loop = yasl_loop_create();
-    assert(manager && seat && loop);
-    struct clipboard *c = clipboard_create(display, manager, seat, loop, NULL, NULL);
-    assert(c);
-    uint32_t device = wl_proxy_get_id((struct wl_proxy *)clipboard_data_device(c));
-    struct wire_inbox in = {0};
+    struct mc *mc = mc_start(NULL);
+    assert(mc);
+    assert(mc_init_yasl(mc, NULL) == 0);
+    assert(yasl_has_feature(YASL_FEATURE_PRIMARY_SELECTION));
+
+    yasl_surface *surface = create_test_surface(mc);
+    assert(mc_wait_seat(mc, 0, MC_SEAT_HAS_PRIMARY_DEVICE, 0, NULL));
+
+    assert(yasl_clipboard_set(YASL_CLIPBOARD, NULL) == -EINVAL);
+    assert(yasl_clipboard_set(YASL_CLIPBOARD, "\xff") == -EILSEQ);
+    assert(yasl_clipboard_set(YASL_CLIPBOARD, "before focus") == -ESTALE);
+
+    focus_surface(mc, surface);
+
+    static const char utf8[] = "caf\xc3\xa9 \xc2\xa3";
+    static const char latin1[] = "caf\xe9 \xa3";
     char out[64];
 
-    static const char utf8[] = "caf\xc3\xa9 \xc2\xa3"; /* café £ */
-    static const char latin1[] = "caf\xe9 \xa3";
-    assert(clipboard_copy(c, utf8, 1));
-    wire_flush(display);
-    wire_read(sockets[1], &in);
-    uint32_t source = last_argument(&in, device, 1 /* data device set_selection */);
-    assert(offers_mime(&in, source, "STRING") && offers_mime(&in, source, "TEXT"));
+    uint64_t seq = mc_req_seq(mc);
+    assert(yasl_clipboard_set(YASL_CLIPBOARD, utf8) == 0);
+    mc_display_flush(surface);
+    assert(mc_wait_request(mc, MC_OBJ_DATA_DEVICE, MC_OP_DATA_DEVICE_SET_SELECTION, seq, 0, NULL));
+
+    struct mc_seat_info seat = {0};
+    assert(mc_get_seat(mc, 0, &seat) && seat.selection_source_id != 0);
+    uint32_t source = seat.selection_source_id;
+    assert(mc_source_has_mime(mc, source, "text/plain;charset=utf-8"));
+    assert(mc_source_has_mime(mc, source, "text/plain"));
+    assert(mc_source_has_mime(mc, source, "UTF8_STRING"));
+    assert(mc_source_has_mime(mc, source, "STRING"));
+    assert(mc_source_has_mime(mc, source, "TEXT"));
+
     const char *utf8_targets[] = {"UTF8_STRING", "text/plain;charset=utf-8", "text/plain"};
     for (size_t i = 0; i < sizeof(utf8_targets) / sizeof(utf8_targets[0]); i++) {
-        size_t n = request_target(display, sockets[1], loop, source, 1 /* send */,
-                                  utf8_targets[i], out, sizeof(out));
+        size_t n = read_source_target(mc, source, false, utf8_targets[i], out, sizeof(out));
         assert(n == sizeof(utf8) - 1 && memcmp(out, utf8, n) == 0);
     }
+
     const char *latin1_targets[] = {"STRING", "TEXT"};
     for (size_t i = 0; i < sizeof(latin1_targets) / sizeof(latin1_targets[0]); i++) {
-        size_t n = request_target(display, sockets[1], loop, source, 1 /* send */,
-                                  latin1_targets[i], out, sizeof(out));
+        size_t n = read_source_target(mc, source, false, latin1_targets[i], out, sizeof(out));
         assert(n == sizeof(latin1) - 1 && memcmp(out, latin1, n) == 0);
     }
 
-    /* Text that Latin-1 cannot hold offers no Latin-1 target. */
-    assert(clipboard_copy(c, "\xe5\xad\x97", 2)); /* 字 */
-    wire_flush(display);
-    wire_read(sockets[1], &in);
-    source = last_argument(&in, device, 1);
-    assert(offers_mime(&in, source, "UTF8_STRING"));
-    assert(!offers_mime(&in, source, "STRING") && !offers_mime(&in, source, "TEXT"));
+    /* Text with characters outside Latin-1 omits STRING and TEXT targets because Latin-1 cannot represent them. */
+    static const char cjk[] = "\xe5\xad\x97";
+    seq = mc_req_seq(mc);
+    assert(yasl_clipboard_set(YASL_CLIPBOARD, cjk) == 0);
+    mc_display_flush(surface);
+    assert(mc_wait_request(mc, MC_OBJ_DATA_DEVICE, MC_OP_DATA_DEVICE_SET_SELECTION, seq, 0, NULL));
+    assert(mc_get_seat(mc, 0, &seat) && seat.selection_source_id != 0);
+    source = seat.selection_source_id;
+    assert(mc_source_has_mime(mc, source, "UTF8_STRING"));
+    assert(!mc_source_has_mime(mc, source, "STRING"));
+    assert(!mc_source_has_mime(mc, source, "TEXT"));
+    size_t n = read_source_target(mc, source, false, "UTF8_STRING", out, sizeof(out));
+    assert(n == sizeof(cjk) - 1 && memcmp(out, cjk, n) == 0);
+    n = read_source_target(mc, source, false, "STRING", out, sizeof(out));
+    assert(n == 0);
 
-    /* The primary selection follows the same rules. */
-    struct zwp_primary_selection_device_manager_v1 *primary = (struct zwp_primary_selection_device_manager_v1 *)
-        wl_proxy_create((struct wl_proxy *)display, &zwp_primary_selection_device_manager_v1_interface);
-    assert(primary);
-    clipboard_set_primary_manager(c, primary);
-    assert(clipboard_copy_primary(c, utf8, 3));
-    wire_flush(display);
-    wire_read(sockets[1], &in);
-    uint32_t primary_device = last_argument(&in, wl_proxy_get_id((struct wl_proxy *)primary),
-                                            1 /* get_device */);
-    uint32_t primary_source = last_argument(&in, primary_device, 0 /* set_selection */);
-    assert(offers_mime(&in, primary_source, "STRING") && offers_mime(&in, primary_source, "TEXT"));
-    size_t n = request_target(display, sockets[1], loop, primary_source, 0 /* send */,
-                              "STRING", out, sizeof(out));
+    seq = mc_req_seq(mc);
+    assert(yasl_clipboard_set(YASL_CLIPBOARD, "") == 0);
+    mc_display_flush(surface);
+    assert(mc_wait_request(mc, MC_OBJ_DATA_DEVICE, MC_OP_DATA_DEVICE_SET_SELECTION, seq, 0, NULL));
+    assert(mc_get_seat(mc, 0, &seat) && seat.selection_source_id != 0);
+    source = seat.selection_source_id;
+    assert(mc_source_has_mime(mc, source, "STRING"));
+    n = read_source_target(mc, source, false, "text/plain;charset=utf-8", out, sizeof(out));
+    assert(n == 0);
+
+    seq = mc_req_seq(mc);
+    assert(mc_send_data_source_cancelled(mc, source));
+    sync_wire(surface);
+    assert(mc_wait_obj_request(mc, source, MC_OP_DATA_SOURCE_DESTROY, seq, 0, NULL));
+
+    /* Primary selection enforces the same UTF-8 and Latin-1 rules. */
+    seq = mc_req_seq(mc);
+    assert(yasl_clipboard_set(YASL_PRIMARY, utf8) == 0);
+    mc_display_flush(surface);
+    assert(mc_wait_request(mc, MC_OBJ_PRIMARY_DEVICE, MC_OP_PRIMARY_DEVICE_SET_SELECTION,
+                           seq, 0, NULL));
+    assert(mc_get_seat(mc, 0, &seat) && seat.primary_source_id != 0);
+    uint32_t psource = seat.primary_source_id;
+    assert(mc_source_has_mime(mc, psource, "STRING"));
+    assert(mc_source_has_mime(mc, psource, "TEXT"));
+    assert(mc_source_has_mime(mc, psource, "UTF8_STRING"));
+    n = read_source_target(mc, psource, true, "STRING", out, sizeof(out));
     assert(n == sizeof(latin1) - 1 && memcmp(out, latin1, n) == 0);
-    n = request_target(display, sockets[1], loop, primary_source, 0 /* send */,
-                       "UTF8_STRING", out, sizeof(out));
+    n = read_source_target(mc, psource, true, "UTF8_STRING", out, sizeof(out));
     assert(n == sizeof(utf8) - 1 && memcmp(out, utf8, n) == 0);
 
-    clipboard_destroy(c);
-    wl_proxy_destroy((struct wl_proxy *)primary);
-    wl_proxy_destroy((struct wl_proxy *)seat);
-    wl_proxy_destroy((struct wl_proxy *)manager);
-    yasl_loop_destroy(loop);
-    wl_display_disconnect(display);
-    close(sockets[1]);
+    seq = mc_req_seq(mc);
+    assert(yasl_clipboard_set(YASL_PRIMARY, cjk) == 0);
+    mc_display_flush(surface);
+    assert(mc_wait_request(mc, MC_OBJ_PRIMARY_DEVICE, MC_OP_PRIMARY_DEVICE_SET_SELECTION,
+                           seq, 0, NULL));
+    assert(mc_get_seat(mc, 0, &seat) && seat.primary_source_id != 0);
+    psource = seat.primary_source_id;
+    assert(mc_source_has_mime(mc, psource, "UTF8_STRING"));
+    assert(!mc_source_has_mime(mc, psource, "STRING"));
+    assert(!mc_source_has_mime(mc, psource, "TEXT"));
+
+    seq = mc_req_seq(mc);
+    assert(yasl_clipboard_set(YASL_PRIMARY, "") == 0);
+    mc_display_flush(surface);
+    assert(mc_wait_request(mc, MC_OBJ_PRIMARY_DEVICE, MC_OP_PRIMARY_DEVICE_SET_SELECTION,
+                           seq, 0, NULL));
+    assert(mc_get_seat(mc, 0, &seat) && seat.primary_source_id != 0);
+    psource = seat.primary_source_id;
+    n = read_source_target(mc, psource, true, "UTF8_STRING", out, sizeof(out));
+    assert(n == 0);
+
+    seq = mc_req_seq(mc);
+    assert(mc_send_primary_source_cancelled(mc, psource));
+    sync_wire(surface);
+    assert(mc_wait_obj_request(mc, psource, MC_OP_PRIMARY_SOURCE_DESTROY, seq, 0, NULL));
+
+    assert(yasl_surface_destroy(surface) == 0);
+    assert(yasl_shutdown() == 0);
+    mc_stop(mc);
 }
 
-/* A paste larger than 256 KiB reaches the application whole. */
+static void test_no_primary_selection(void)
+{
+    struct mc_config cfg = {.no_primary_selection = true};
+    struct mc *mc = mc_start(&cfg);
+    assert(mc);
+    assert(mc_init_yasl(mc, NULL) == 0);
+    assert(!yasl_has_feature(YASL_FEATURE_PRIMARY_SELECTION));
+
+    yasl_surface *surface = create_test_surface(mc);
+    focus_surface(mc, surface);
+    assert(yasl_clipboard_set(YASL_PRIMARY, "hello") == -ENOTSUP);
+    assert(yasl_clipboard_request(surface, YASL_PRIMARY) == -ENOTSUP);
+
+    assert(yasl_surface_destroy(surface) == 0);
+    assert(yasl_shutdown() == 0);
+    mc_stop(mc);
+}
+
+static uint32_t set_clipboard_offer(struct mc *mc, const yasl_surface *surface,
+                                    const char *const *mimes, size_t count)
+{
+    uint32_t offer = mc_send_data_offer_new(mc, 0);
+    assert(offer != 0);
+    for (size_t i = 0; i < count; i++)
+        assert(mc_send_data_offer_offer(mc, offer, mimes[i]));
+    assert(mc_send_data_device_selection(mc, 0, offer));
+    sync_wire(surface);
+    return offer;
+}
+
+static uint32_t set_primary_offer(struct mc *mc, const yasl_surface *surface,
+                                  const char *const *mimes, size_t count)
+{
+    uint32_t offer = mc_send_primary_offer_new(mc, 0);
+    assert(offer != 0);
+    for (size_t i = 0; i < count; i++)
+        assert(mc_send_primary_offer_offer(mc, offer, mimes[i]));
+    assert(mc_send_primary_selection(mc, 0, offer));
+    sync_wire(surface);
+    return offer;
+}
+
+static void test_paste_validation_and_ordering(void)
+{
+    struct mc *mc = mc_start(NULL);
+    assert(mc);
+    assert(mc_init_yasl(mc, NULL) == 0);
+
+    yasl_surface *surface = create_test_surface(mc);
+    assert(mc_wait_seat(mc, 0, MC_SEAT_HAS_PRIMARY_DEVICE, 0, NULL));
+
+    yasl_event ev;
+    assert(yasl_clipboard_request(surface, YASL_CLIPBOARD) == 0);
+    assert(mc_wait_event(&ev, YASL_EVENT_CLIPBOARD, 0));
+    assert(ev.surface == surface && ev.action == YASL_TRANSFER_UNAVAILABLE && ev.length == 0);
+
+    assert(yasl_clipboard_request(surface, YASL_PRIMARY) == 0);
+    assert(mc_wait_event(&ev, YASL_EVENT_CLIPBOARD, 0));
+    assert(ev.surface == surface && ev.action == YASL_TRANSFER_UNAVAILABLE && ev.length == 0);
+
+    const char *non_text[] = {"image/png"};
+    (void)set_clipboard_offer(mc, surface, non_text, 1);
+    assert(yasl_clipboard_request(surface, YASL_CLIPBOARD) == 0);
+    assert(mc_wait_event(&ev, YASL_EVENT_CLIPBOARD, 0));
+    assert(ev.surface == surface && ev.action == YASL_TRANSFER_UNAVAILABLE && ev.length == 0);
+
+    const char *multi_mimes[] = {"STRING", "text/plain", "text/plain;charset=utf-8"};
+    uint32_t offer = set_clipboard_offer(mc, surface, multi_mimes, 3);
+    assert(mc_offer_feed(mc, offer, "preferred", 9));
+    assert(yasl_clipboard_request(surface, YASL_CLIPBOARD) == 0);
+    assert(mc_wait_event(&ev, YASL_EVENT_CLIPBOARD, 0));
+    assert(ev.surface == surface && ev.action == YASL_TRANSFER_OK);
+    assert(ev.length == 9 && ev.text && memcmp(ev.text, "preferred", 9) == 0);
+    struct mc_offer_info oi = {0};
+    assert(mc_get_offer(mc, offer, &oi) && oi.receive_called);
+    assert(strcmp(oi.receive_mime, "text/plain;charset=utf-8") == 0);
+
+    const struct {
+        const char *bytes;
+        size_t len;
+        bool valid;
+    } cases[] = {
+        {"\xc3\xa9\xe5\xad\x97\xf0\x9f\x98\x80", 9, true},
+        {"", 0, true},
+        {"\xff", 1, false},
+        {"\xf0\x9f\x98", 3, false},
+    };
+    const char *utf8_mime[] = {"text/plain;charset=utf-8"};
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uint32_t o = set_clipboard_offer(mc, surface, utf8_mime, 1);
+        assert(mc_offer_feed(mc, o, cases[i].bytes, cases[i].len));
+        assert(yasl_clipboard_request(surface, YASL_CLIPBOARD) == 0);
+        assert(mc_wait_event(&ev, YASL_EVENT_CLIPBOARD, 0));
+        assert(ev.surface == surface);
+        assert(ev.action == (cases[i].valid ? YASL_TRANSFER_OK : YASL_TRANSFER_FAILED));
+        if (cases[i].valid) {
+            assert(ev.length == cases[i].len);
+            assert(ev.text && memcmp(ev.text, cases[i].bytes, ev.length) == 0);
+            assert(ev.text[ev.length] == '\0');
+        } else {
+            assert(ev.length == 0);
+        }
+    }
+
+    const char *string_mime[] = {"STRING"};
+    offer = set_clipboard_offer(mc, surface, string_mime, 1);
+    assert(mc_offer_feed(mc, offer, "ascii-string", 12));
+    assert(yasl_clipboard_request(surface, YASL_CLIPBOARD) == 0);
+    assert(mc_wait_event(&ev, YASL_EVENT_CLIPBOARD, 0));
+    assert(ev.surface == surface && ev.action == YASL_TRANSFER_OK);
+    assert(ev.length == 12 && ev.text && memcmp(ev.text, "ascii-string", 12) == 0);
+    assert(mc_get_offer(mc, offer, &oi) && strcmp(oi.receive_mime, "STRING") == 0);
+
+    offer = set_clipboard_offer(mc, surface, string_mime, 1);
+    assert(mc_offer_feed(mc, offer, "caf\xe9", 4));
+    assert(yasl_clipboard_request(surface, YASL_CLIPBOARD) == 0);
+    assert(mc_wait_event(&ev, YASL_EVENT_CLIPBOARD, 0));
+    assert(ev.surface == surface && ev.action == YASL_TRANSFER_FAILED && ev.length == 0);
+
+    uint32_t poffer = set_primary_offer(mc, surface, utf8_mime, 1);
+    assert(mc_offer_feed(mc, poffer, "primary-data", 12));
+    assert(yasl_clipboard_request(surface, YASL_PRIMARY) == 0);
+    assert(mc_wait_event(&ev, YASL_EVENT_CLIPBOARD, 0));
+    assert(ev.surface == surface && ev.action == YASL_TRANSFER_OK);
+    assert(ev.length == 12 && ev.text && memcmp(ev.text, "primary-data", 12) == 0);
+
+    uint32_t o1 = set_clipboard_offer(mc, surface, utf8_mime, 1);
+    uint32_t p1 = set_primary_offer(mc, surface, utf8_mime, 1);
+    assert(yasl_clipboard_request(surface, YASL_CLIPBOARD) == 0);
+    assert(yasl_clipboard_request(surface, YASL_PRIMARY) == 0);
+    assert(mc_wait_offer_receive(mc, o1, 0, NULL));
+    assert(mc_wait_offer_receive(mc, p1, 0, NULL));
+    int fd1 = mc_take_offer_receive_fd(mc, o1);
+    int fd2 = mc_take_offer_receive_fd(mc, p1);
+    assert(fd1 >= 0 && fd2 >= 0);
+
+    assert(mc_feed_fd(mc, fd1, "first", 5));
+    assert(mc_wait_event(&ev, YASL_EVENT_CLIPBOARD, 0));
+    assert(ev.surface == surface && ev.action == YASL_TRANSFER_OK);
+    assert(ev.length == 5 && ev.text && memcmp(ev.text, "first", 5) == 0);
+
+    assert(mc_feed_fd(mc, fd2, "second", 6));
+    assert(mc_wait_event(&ev, YASL_EVENT_CLIPBOARD, 0));
+    assert(ev.surface == surface && ev.action == YASL_TRANSFER_OK);
+    assert(ev.length == 6 && ev.text && memcmp(ev.text, "second", 6) == 0);
+
+    assert(mc_send_primary_selection(mc, 0, 0));
+    sync_wire(surface);
+    uint32_t o2 = set_clipboard_offer(mc, surface, utf8_mime, 1);
+    assert(mc_offer_feed(mc, o2, "after-empty", 11));
+    assert(yasl_clipboard_request(surface, YASL_PRIMARY) == 0);
+    assert(yasl_clipboard_request(surface, YASL_CLIPBOARD) == 0);
+    assert(mc_wait_event(&ev, YASL_EVENT_CLIPBOARD, 0));
+    assert(ev.surface == surface && ev.action == YASL_TRANSFER_UNAVAILABLE);
+    assert(mc_wait_event(&ev, YASL_EVENT_CLIPBOARD, 0));
+    assert(ev.surface == surface && ev.action == YASL_TRANSFER_OK);
+    assert(ev.length == 11 && ev.text && memcmp(ev.text, "after-empty", 11) == 0);
+
+    assert(yasl_surface_destroy(surface) == 0);
+    assert(yasl_shutdown() == 0);
+    mc_stop(mc);
+}
+
+/* Destroying the target surface from inside a failed clipboard callback must not
+ * trigger use-after-free or double-free while the transfer cleans up. */
+struct destroy_on_paste {
+    yasl_surface *surface;
+    int clipboard_events;
+    unsigned last_action;
+};
+
+static void on_event_destroy_surface(void *ud, const yasl_event *ev)
+{
+    struct destroy_on_paste *st = ud;
+    if (ev->type == YASL_EVENT_CLIPBOARD && ev->surface == st->surface) {
+        st->clipboard_events++;
+        st->last_action = ev->action;
+        yasl_surface *target = st->surface;
+        st->surface = NULL;
+        assert(yasl_surface_destroy(target) == 0);
+    }
+}
+
+static void test_destroy_in_failed_paste_callback(void)
+{
+    struct mc *mc = mc_start(NULL);
+    assert(mc);
+    yasl_loop *loop = yasl_loop_create();
+    assert(loop);
+    struct destroy_on_paste st = {0};
+    struct yasl_options yopts = {
+        .loop = loop,
+        .on_event = on_event_destroy_surface,
+        .userdata = &st,
+    };
+    assert(mc_init_yasl(mc, &yopts) == 0);
+
+    struct yasl_surface_options sopts = {
+        .title = "reentrant-paste",
+        .width = 200,
+        .height = 150,
+    };
+    st.surface = yasl_surface_create(&sopts);
+    assert(st.surface);
+    assert(mc_wait_seat(mc, 0, MC_SEAT_HAS_DATA_DEVICE, 0, NULL));
+
+    const char *mimes[] = {"text/plain;charset=utf-8"};
+    uint32_t offer = set_clipboard_offer(mc, st.surface, mimes, 1);
+    assert(mc_offer_feed(mc, offer, "\xff", 1));
+    assert(yasl_clipboard_request(st.surface, YASL_CLIPBOARD) == 0);
+
+    for (int i = 0; i < 200 && st.clipboard_events == 0; i++)
+        assert(yasl_loop_step(loop, 10) >= 0);
+
+    assert(st.clipboard_events == 1);
+    assert(st.last_action == YASL_TRANSFER_FAILED);
+    assert(st.surface == NULL);
+
+    assert(yasl_shutdown() == 0);
+    assert(yasl_loop_destroy(loop) == 0);
+    mc_stop(mc);
+}
+
+/* A paste larger than 256 KiB reaches the application intact. */
 static void test_large_paste(void)
 {
-    struct large_received got = {0};
-    struct clipboard c = {.loop = yasl_loop_create(), .receive = receive_large, .ud = &got};
-    assert(c.loop);
-    int fds[2];
-    assert(pipe(fds) == 0);
-    int flags = fcntl(fds[1], F_GETFL);
-    assert(flags >= 0 && fcntl(fds[1], F_SETFL, flags | O_NONBLOCK) == 0);
-    struct transfer *transfer = start_transfer_text(&c, fds[0], false, NULL);
-    assert(transfer);
-    transfer->paste = true;
-    transfer->request_id = 77;
-    static char chunk[4096];
-    memset(chunk, 'x', sizeof(chunk));
-    size_t total = 1024 * 1024, sent = 0;
-    for (int spins = 0; sent < total; spins++) {
-        assert(spins < 10000);
-        ssize_t n = write(fds[1], chunk, sizeof(chunk));
-        if (n > 0) {
-            sent += (size_t)n;
-            continue;
-        }
-        assert(n < 0 && (errno == EAGAIN || errno == EINTR));
-        assert(yasl_loop_step(c.loop, 0) >= 0);
-    }
-    close(fds[1]);
-    for (int steps = 0; c.transfers && steps < 10000; steps++)
-        assert(yasl_loop_step(c.loop, 0) >= 0);
-    assert(!c.transfers);
-    assert(got.count == 1 && got.len == total && got.request_id == 77);
-    assert(got.first == 'x' && got.last == 'x');
-    yasl_loop_destroy(c.loop);
+    struct mc *mc = mc_start(NULL);
+    assert(mc);
+    assert(mc_init_yasl(mc, NULL) == 0);
+
+    yasl_surface *surface = create_test_surface(mc);
+    const char *mimes[] = {"text/plain;charset=utf-8"};
+    uint32_t offer = set_clipboard_offer(mc, surface, mimes, 1);
+
+    size_t total = 1024u * 1024u;
+    char *payload = malloc(total);
+    assert(payload);
+    memset(payload, 'x', total);
+    payload[0] = 'A';
+    payload[total - 1] = 'Z';
+
+    assert(mc_offer_feed(mc, offer, payload, total));
+    assert(yasl_clipboard_request(surface, YASL_CLIPBOARD) == 0);
+
+    yasl_event ev;
+    assert(mc_wait_event(&ev, YASL_EVENT_CLIPBOARD, 5000));
+    assert(ev.surface == surface && ev.action == YASL_TRANSFER_OK);
+    assert(ev.length == total && ev.text != NULL);
+    assert(ev.text[0] == 'A' && ev.text[total - 1] == 'Z');
+    assert(memcmp(ev.text, payload, total) == 0);
+
+    free(payload);
+    assert(yasl_surface_destroy(surface) == 0);
+    assert(yasl_shutdown() == 0);
+    mc_stop(mc);
 }
 
 int main(void)
 {
     test_closed_receiver(false);
     test_closed_receiver(true);
-    test_text_targets();
+    test_copy_text_targets();
+    test_no_primary_selection();
+    test_paste_validation_and_ordering();
+    test_destroy_in_failed_paste_callback();
     test_large_paste();
-    struct received received = {0};
-    struct clipboard c = {.loop = yasl_loop_create(), .receive = receive, .ud = &received};
-    received.clipboard = &c;
-    assert(c.loop);
-    const struct { const char *bytes; size_t len; bool valid; } cases[] = {
-        {"é字😀", sizeof("é字😀") - 1, true},
-        {"", 0, true},
-        {"\xff", 1, false},
-        {"\xf0\x9f\x98", 3, false}, /* Incomplete non-BMP character. */
-    };
-    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
-        received = (struct received){0};
-        received.clipboard = &c;
-        int fds[2];
-        assert(pipe(fds) == 0);
-        struct transfer *transfer = start_transfer_text(&c, fds[0], false, c.text);
-        assert(transfer);
-        yasl_private_timer_id timeout_id = transfer->timeout;
-        assert(timeout_id && yasl_private_loop_timer_armed(c.loop, timeout_id));
-        transfer->paste = true;
-        transfer->request_id = 42;
-        assert(write(fds[1], cases[i].bytes, cases[i].len) == (ssize_t)cases[i].len);
-        close(fds[1]);
-        for (int steps = 0; c.transfers && steps < 10; steps++)
-            assert(yasl_loop_step(c.loop, 0) >= 0);
-        assert(!c.transfers);
-        assert(!yasl_private_loop_timer_armed(c.loop, timeout_id));
-        assert(received.count == 1);
-        assert(received.request_id == 42);
-        assert(received.status == (cases[i].valid ? YASL_PRIVATE_TRANSFER_OK : YASL_PRIVATE_TRANSFER_FAILED));
-        if (cases[i].valid) {
-            assert(received.len == cases[i].len);
-            assert(memcmp(received.text, cases[i].bytes, received.len) == 0);
-        }
-    }
-    received = (struct received){0};
-    received.clipboard = &c;
-    int cancel_fds[2];
-    assert(pipe(cancel_fds) == 0);
-    struct transfer *pending = start_transfer_text(&c, cancel_fds[0], false, NULL);
-    assert(pending);
-    yasl_private_timer_id cancel_timeout_id = pending->timeout;
-    assert(cancel_timeout_id && yasl_private_loop_timer_armed(c.loop, cancel_timeout_id));
-    pending->paste = true;
-    pending->request_id = 99;
-    struct wl_surface *target = (struct wl_surface *)(uintptr_t)1;
-    pending->drop_surface = target;
-    clipboard_forget_surface(&c, target);
-    close(cancel_fds[1]);
-    assert(!c.transfers && received.count == 0);
-    assert(!yasl_private_loop_timer_armed(c.loop, cancel_timeout_id));
-
-    received.forget_on_receive = true;
-    int timeout_fds[2];
-    assert(pipe(timeout_fds) == 0);
-    struct transfer *timed = start_transfer_text(&c, timeout_fds[0], false, NULL);
-    assert(timed && timed->timeout);
-    timed->paste = true;
-    timed->request_id = 100;
-    struct wl_surface *timeout_target = (struct wl_surface *)(uintptr_t)2;
-    timed->drop_surface = timeout_target;
-    yasl_private_timer_id timeout_id = timed->timeout;
-    assert(yasl_loop_del_timer(c.loop, timeout_id));
-    (void)transfer_timeout(timed, timeout_id, CLIPBOARD_TRANSFER_TIMEOUT_NS);
-    close(timeout_fds[1]);
-    assert(!c.transfers && received.count == 1);
-    assert(received.request_id == 100 && received.status == YASL_PRIVATE_TRANSFER_FAILED);
-    yasl_loop_destroy(c.loop);
     return 0;
 }

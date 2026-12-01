@@ -1,74 +1,127 @@
-/* The public event queue must retain FIFO order and discard events targeted
- * at a surface when that surface is destroyed. Native input is injected
- * through the backend queue, without requiring a compositor. */
+/* Verify that the public event queue preserves FIFO order across interleaved
+ * key and text events and discards queued events for destroyed surfaces. */
+#include "mock_compositor.h"
 #include "yasl/yasl.h"
-#include "common/backend.h"
 
 #include <assert.h>
+#include <linux/input-event-codes.h>
 #include <string.h>
 
-static struct input_queue *surface_queue(struct yasl_surface *s)
-{
-    return &s->input;
-}
+static uint32_t g_time_ms = 10;
 
-static const struct yasl_private_backend_ops test_ops = {
-    .surface_input_queue = surface_queue,
-};
-
-static void setup(struct yasl_private_display *display, struct yasl_surface *surface)
+static void send_key(struct mc *mc, uint32_t code, bool down)
 {
-    *display = (struct yasl_private_display){.ops = &test_ops};
-    *surface = (struct yasl_surface){.display = display, .scale_120 = 120};
-    assert(yasl_private_events_open(display));
-    assert(yasl_private_events_register(surface));
-}
-
-static void destroy_surface(struct yasl_surface *surface)
-{
-    yasl_private_events_unregister(surface);
-    input_queue_clear(&surface->input);
+    g_time_ms += 10;
+    assert(mc_send_keyboard_key(
+        mc, 0, mc_next_serial(mc), g_time_ms, code,
+        down ? WL_KEYBOARD_KEY_STATE_PRESSED : WL_KEYBOARD_KEY_STATE_RELEASED));
 }
 
 static void test_fifo_and_destroy(void)
 {
-    struct yasl_private_display display;
-    struct yasl_surface surface;
-    setup(&display, &surface);
+    struct mc *mc = mc_start(NULL);
+    assert(mc != NULL);
+    assert(mc_init_yasl(mc, NULL) == 0);
 
-    assert(input_queue_push(&surface.input, &(struct yasl_private_event){
-        .type = YASL_PRIVATE_EVENT_KEY,
-        .surface = &surface,
-        .key = {.key = YASL_KEY_A, .action = YASL_KEY_PRESS},
-    }));
-    assert(input_queue_push(&surface.input, &(struct yasl_private_event){
-        .type = YASL_PRIVATE_EVENT_TEXT,
-        .surface = &surface,
-        .text = {.data = "hello", .len = 5},
-    }));
+    yasl_surface *surf1 = yasl_surface_create(&(struct yasl_surface_options){
+        .title = "app-input-1",
+        .width = 320,
+        .height = 240,
+        .type = YASL_SURFACE_CPU,
+    });
+    yasl_surface *surf2 = yasl_surface_create(&(struct yasl_surface_options){
+        .title = "app-input-2",
+        .width = 320,
+        .height = 240,
+        .type = YASL_SURFACE_CPU,
+    });
+    assert(surf1 != NULL && surf2 != NULL);
 
-    struct yasl_private_event event;
-    assert(yasl_private_display_poll_event(&display, &event));
-    assert(event.type == YASL_PRIVATE_EVENT_KEY && event.key.key == YASL_KEY_A);
-    assert(yasl_private_display_poll_event(&display, &event));
-    assert(event.type == YASL_PRIVATE_EVENT_TEXT && event.text.len == 5);
-    assert(!strcmp(event.text.data, "hello"));
+    assert(mc_wait_seat(mc, 0, MC_SEAT_HAS_KEYBOARD | MC_SEAT_HAS_POINTER,
+                        MC_DEFAULT_TIMEOUT_MS, NULL));
+    uint32_t surf1_id = mc_surface_id(surf1);
+    uint32_t surf2_id = mc_surface_id(surf2);
+    assert(surf1_id != 0 && surf2_id != 0);
+    mc_drain_events(NULL, 0, 0);
 
-    /* Queue multiple events, then destroy the target before consumption. */
-    assert(input_queue_push(&surface.input, &(struct yasl_private_event){
-        .type = YASL_PRIVATE_EVENT_KEY, .surface = &surface,
-        .key = {.key = YASL_KEY_B, .action = YASL_KEY_PRESS},
-    }));
-    assert(input_queue_push(&surface.input, &(struct yasl_private_event){
-        .type = YASL_PRIVATE_EVENT_TEXT, .surface = &surface,
-        .text = {.data = "discard", .len = 7},
-    }));
-    destroy_surface(&surface);
-    assert(!yasl_private_display_poll_event(&display, &event));
-    yasl_private_events_close(&display);
+    assert(mc_send_keyboard_keymap_rmlvo(mc, 0, NULL, NULL, "us", NULL, NULL));
+    assert(mc_send_keyboard_enter(mc, 0, mc_next_serial(mc), surf1_id, NULL, 0));
 
-    /* The public event names stay distinct, so applications can tell the
-     * events apart. */
+    send_key(mc, KEY_A, true);
+    send_key(mc, KEY_A, false);
+    send_key(mc, KEY_B, true);
+    send_key(mc, KEY_B, false);
+    assert(mc_display_roundtrip(surf1) == 0);
+
+    yasl_event ev;
+    assert(yasl_wait_event(&ev, 0) == 1);
+    assert(ev.surface == surf1 && ev.type == YASL_EVENT_KEY &&
+           ev.action == YASL_KEY_PRESS && ev.key.key == YASL_KEY_A);
+    uint64_t id_a = ev.key.text_id;
+    assert(id_a != 0);
+
+    assert(yasl_wait_event(&ev, 0) == 1);
+    assert(ev.surface == surf1 && ev.type == YASL_EVENT_TEXT &&
+           ev.ime.key_id == id_a && ev.length == 1 && strcmp(ev.text, "a") == 0);
+
+    assert(yasl_wait_event(&ev, 0) == 1);
+    assert(ev.surface == surf1 && ev.type == YASL_EVENT_KEY &&
+           ev.action == YASL_KEY_RELEASE && ev.key.key == YASL_KEY_A);
+
+    assert(yasl_wait_event(&ev, 0) == 1);
+    assert(ev.surface == surf1 && ev.type == YASL_EVENT_KEY &&
+           ev.action == YASL_KEY_PRESS && ev.key.key == YASL_KEY_B);
+    uint64_t id_b = ev.key.text_id;
+    assert(id_b != 0 && id_b != id_a);
+
+    assert(yasl_wait_event(&ev, 0) == 1);
+    assert(ev.surface == surf1 && ev.type == YASL_EVENT_TEXT &&
+           ev.ime.key_id == id_b && ev.length == 1 && strcmp(ev.text, "b") == 0);
+
+    assert(yasl_wait_event(&ev, 0) == 1);
+    assert(ev.surface == surf1 && ev.type == YASL_EVENT_KEY &&
+           ev.action == YASL_KEY_RELEASE && ev.key.key == YASL_KEY_B);
+    assert(yasl_wait_event(&ev, 0) == 0);
+
+    /* Dispatch events for both surfaces into the queue before destroying surf1;
+     * events queued for surf1 must be discarded while events queued for surf2
+     * remain in FIFO order. */
+    send_key(mc, KEY_C, true);
+    send_key(mc, KEY_D, true);
+    assert(mc_send_pointer_enter(mc, 0, mc_next_serial(mc), surf2_id, 15.0, 25.0));
+    g_time_ms += 10;
+    assert(mc_send_pointer_button(mc, 0, mc_next_serial(mc), g_time_ms, BTN_LEFT,
+                                  WL_POINTER_BUTTON_STATE_PRESSED));
+    assert(mc_send_pointer_frame(mc, 0));
+    assert(mc_display_roundtrip(surf1) == 0);
+
+    assert(yasl_surface_destroy(surf1) == 0);
+    surf1 = NULL;
+
+    assert(yasl_wait_event(&ev, 0) == 1);
+    assert(ev.surface == surf2 && ev.type == YASL_EVENT_POINTER &&
+           ev.action == YASL_POINTER_MOVE && ev.x == 15.0 && ev.y == 25.0);
+
+    assert(yasl_wait_event(&ev, 0) == 1);
+    assert(ev.surface == surf2 && ev.type == YASL_EVENT_POINTER &&
+           ev.action == YASL_POINTER_DOWN && ev.pointer.button == YASL_BUTTON_PRIMARY);
+    assert(yasl_wait_event(&ev, 0) == 0);
+
+    /* Queue key and text events on the remaining surface and destroy it before
+     * consumption; no stale events can be delivered afterward. */
+    assert(mc_send_keyboard_enter(mc, 0, mc_next_serial(mc), surf2_id, NULL, 0));
+    send_key(mc, KEY_E, true);
+    send_key(mc, KEY_F, true);
+    assert(mc_display_roundtrip(surf2) == 0);
+
+    assert(yasl_surface_destroy(surf2) == 0);
+    surf2 = NULL;
+
+    assert(yasl_wait_event(&ev, 0) == 0);
+
+    assert(yasl_shutdown() == 0);
+    mc_stop(mc);
+
     assert(YASL_EVENT_KEY != YASL_EVENT_TEXT);
 }
 

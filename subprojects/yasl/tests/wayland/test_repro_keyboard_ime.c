@@ -1,360 +1,322 @@
-/* Regression tests for Wayland keyboard, XKB modifier, and IME (text-input-v3)
- * findings. Each sub-case runs in a forked child with an alarm timeout so a
- * deadlock never hangs the runner and all sub-cases report independently. */
-#include "platform/wayland/internal.h"
-#include "common/loop.h"
-#include "wire.h"
+/* Regression tests for Wayland keyboard, XKB modifier, and text-input-v3
+ * defects exercised through the public YASL API and mock wire compositor. */
+#define _GNU_SOURCE
+#include "mock_compositor.h"
+#include "yasl/yasl.h"
 
-#include <assert.h>
-#include <errno.h>
-#include <signal.h>
+#include <linux/input-event-codes.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
-#include <sys/socket.h>
-#include <sys/wait.h>
 #include <unistd.h>
 
-static void check_cond(bool cond, const char *expr, const char *file, int line)
+#define CHECK(cond)                                                               \
+    do {                                                                          \
+        if (!(cond)) {                                                            \
+            fprintf(stderr, "  ASSERT FAILED at %s:%d: %s\n", __FILE__, __LINE__, \
+                    #cond);                                                       \
+            ok = false;                                                           \
+            goto cleanup;                                                         \
+        }                                                                         \
+    } while (0)
+
+struct test_ctx {
+    struct mc *mc;
+    yasl_surface *surf;
+    uint32_t surf_id;
+};
+
+static bool ctx_setup(struct test_ctx *ctx, unsigned seat_mask)
 {
-    if (!cond) {
-        fprintf(stderr, "  ASSERT FAILED at %s:%d: %s\n", file, line, expr);
-        fflush(stderr);
-        _exit(2);
+    *ctx = (struct test_ctx){0};
+    ctx->mc = mc_start(NULL);
+    if (!ctx->mc)
+        return false;
+    if (mc_init_yasl(ctx->mc, NULL) != 0)
+        return false;
+    ctx->surf = yasl_surface_create(&(struct yasl_surface_options){
+        .title = "repro-keyboard-ime",
+        .width = 320,
+        .height = 240,
+        .type = YASL_SURFACE_CPU,
+    });
+    if (!ctx->surf)
+        return false;
+    if (!mc_wait_seat(ctx->mc, 0, seat_mask, MC_DEFAULT_TIMEOUT_MS, NULL))
+        return false;
+    ctx->surf_id = mc_surface_id(ctx->surf);
+    if (!ctx->surf_id)
+        return false;
+    mc_drain_events(NULL, 0, 0);
+    return true;
+}
+
+static void ctx_teardown(struct test_ctx *ctx)
+{
+    if (ctx->surf) {
+        (void)yasl_surface_destroy(ctx->surf);
+        ctx->surf = NULL;
+    }
+    (void)yasl_shutdown();
+    if (ctx->mc) {
+        mc_stop(ctx->mc);
+        ctx->mc = NULL;
     }
 }
 
-#define CHECK(cond) check_cond((cond), #cond, __FILE__, __LINE__)
+struct commit_wait_target {
+    uint32_t count;
+};
 
-static size_t count_ti_requests(const struct wire_inbox *in, uint32_t ti_id, uint16_t opcode)
+static bool seat_ime_commits_reached(struct mc *mc, void *ud)
 {
-    size_t pos = 0, count = 0;
-    struct wire_message m;
-    while (wire_next(in, &pos, &m)) {
-        if (m.object == ti_id && m.opcode == opcode)
-            count++;
+    const struct commit_wait_target *target = ud;
+    struct mc_seat_info seat;
+    return mc_get_seat(mc, 0, &seat) && seat.ime_commit_count >= target->count;
+}
+
+static bool wait_ime_commits(struct mc *mc, yasl_surface *surf, uint32_t count)
+{
+    if (mc_display_roundtrip(surf) != 0)
+        return false;
+    mc_display_flush(surf);
+    struct commit_wait_target target = {.count = count};
+    return mc_wait_until(mc, seat_ime_commits_reached, &target, MC_DEFAULT_TIMEOUT_MS);
+}
+
+static bool wait_non_refresh(yasl_event *out)
+{
+    uint64_t deadline = yasl_time_ns() + (uint64_t)MC_DEFAULT_TIMEOUT_MS * 1000000ull;
+    for (;;) {
+        uint64_t now = yasl_time_ns();
+        int rem = now >= deadline ? 0 : (int)((deadline - now + 999999ull) / 1000000ull);
+        int rc = yasl_wait_event(out, rem);
+        if (rc <= 0)
+            return false;
+        if (out->type != YASL_EVENT_REFRESH)
+            return true;
     }
-    return count;
 }
 
-static void send_ti_done(int sock, uint32_t ti_id, uint32_t serial)
+/* Case 1: An older zwp_text_input_v3.done serial must not stall later commits. */
+static bool test_ime_wait_matching_deadlock(void)
 {
-    uint8_t args[4];
-    wire_put_u32(args, serial);
-    wire_event(sock, ti_id, 5 /* done */, args, sizeof(args), -1);
+    bool ok = true;
+    struct test_ctx ctx = {0};
+    CHECK(ctx_setup(&ctx, MC_SEAT_HAS_KEYBOARD | MC_SEAT_HAS_TEXT_INPUT));
+
+    struct yasl_text_input ti1 = {
+        .purpose = YASL_TEXT_NORMAL,
+        .text = "abc",
+        .length = 3,
+        .selection_begin = 3,
+        .selection_end = 3,
+        .revision = 1,
+        .caret_x = 10.0,
+        .caret_y = 20.0,
+        .caret_width = 1.0,
+        .caret_height = 16.0,
+    };
+    CHECK(yasl_surface_set_text_input(ctx.surf, &ti1) == 0);
+    CHECK(mc_send_text_input_enter(ctx.mc, 0, ctx.surf_id));
+    CHECK(wait_ime_commits(ctx.mc, ctx.surf, 1));
+
+    struct yasl_text_input ti2 = ti1;
+    ti2.caret_x = 20.0;
+    CHECK(yasl_surface_set_text_input(ctx.surf, &ti2) == 0);
+    mc_display_flush(ctx.surf);
+    /* Updating both text input state and caret rectangle emits two commits,
+     * advancing the client serial past 1 to 3. */
+    CHECK(wait_ime_commits(ctx.mc, ctx.surf, 3));
+
+    /* Compositor acknowledges only serial 1 and omits later serials. */
+    CHECK(mc_send_text_input_done(ctx.mc, 0, 1));
+    CHECK(mc_display_roundtrip(ctx.surf) == 0);
+
+    uint64_t seq = mc_req_seq(ctx.mc);
+    struct yasl_text_input ti3 = ti2;
+    ti3.text = "abcd";
+    ti3.length = 4;
+    ti3.selection_begin = 4;
+    ti3.selection_end = 4;
+    ti3.revision = 2;
+    CHECK(yasl_surface_set_text_input(ctx.surf, &ti3) == 0);
+    mc_display_flush(ctx.surf);
+
+    CHECK(mc_wait_request(ctx.mc, MC_OBJ_TEXT_INPUT, MC_OP_TEXT_INPUT_COMMIT,
+                          seq, MC_DEFAULT_TIMEOUT_MS, NULL));
+    CHECK(mc_count_kind_requests(ctx.mc, MC_OBJ_TEXT_INPUT, MC_OP_TEXT_INPUT_COMMIT, seq) == 1);
+
+    struct mc_seat_info seat;
+    CHECK(mc_get_seat(ctx.mc, 0, &seat));
+    CHECK(strcmp(seat.ime_surrounding, "abcd") == 0);
+    CHECK(seat.ime_cursor == 4 && seat.ime_anchor == 4);
+
+cleanup:
+    ctx_teardown(&ctx);
+    return ok;
 }
 
-static void send_ti_enter(int sock, uint32_t ti_id, uint32_t surf_id)
+/* Case 2a: delete_surrounding_text + commit_string with a mismatched done serial
+ * must still emit YASL_EVENT_TEXT_EDIT rather than plain YASL_EVENT_TEXT. */
+static bool test_ime_delete_surrounding_dropped(void)
 {
-    uint8_t args[4];
-    wire_put_u32(args, surf_id);
-    wire_event(sock, ti_id, 0 /* enter */, args, sizeof(args), -1);
+    bool ok = true;
+    struct test_ctx ctx = {0};
+    CHECK(ctx_setup(&ctx, MC_SEAT_HAS_TEXT_INPUT));
+
+    struct yasl_text_input ti = {
+        .purpose = YASL_TEXT_NORMAL,
+        .text = "hello",
+        .length = 5,
+        .selection_begin = 5,
+        .selection_end = 5,
+        .revision = 1,
+    };
+    CHECK(yasl_surface_set_text_input(ctx.surf, &ti) == 0);
+    CHECK(mc_send_text_input_enter(ctx.mc, 0, ctx.surf_id));
+    CHECK(wait_ime_commits(ctx.mc, ctx.surf, 1));
+
+    CHECK(mc_send_text_input_delete_surrounding(ctx.mc, 0, 2, 0));
+    CHECK(mc_send_text_input_commit_string(ctx.mc, 0, "!"));
+    CHECK(mc_send_text_input_done(ctx.mc, 0, 0));
+
+    yasl_event ev;
+    CHECK(wait_non_refresh(&ev));
+    CHECK(ev.surface == ctx.surf);
+    CHECK(ev.type == YASL_EVENT_TEXT_EDIT);
+    CHECK(ev.ime.begin == 3 && ev.ime.end == 5);
+    CHECK(ev.ime.revision == 1);
+    CHECK(ev.length == 1 && strcmp(ev.text, "!") == 0);
+
+cleanup:
+    ctx_teardown(&ctx);
+    return ok;
 }
 
-static void send_ti_commit_string(int sock, uint32_t ti_id, const char *text)
+/* Case 2b: delete_surrounding_text + commit_string after passing text = NULL to
+ * yasl_surface_set_text_input must emit YASL_EVENT_TEXT_EDIT cleanly. */
+static bool test_ime_delete_surrounding_null_text(void)
 {
-    uint8_t args[128];
-    size_t len = wire_put_string(args, text);
-    wire_event(sock, ti_id, 3 /* commit_string */, args, len, -1);
+    bool ok = true;
+    struct test_ctx ctx = {0};
+    CHECK(ctx_setup(&ctx, MC_SEAT_HAS_TEXT_INPUT));
+
+    struct yasl_text_input ti = {
+        .purpose = YASL_TEXT_NORMAL,
+        .text = NULL,
+        .length = 0,
+        .selection_begin = 0,
+        .selection_end = 0,
+        .revision = 1,
+    };
+    CHECK(yasl_surface_set_text_input(ctx.surf, &ti) == 0);
+    CHECK(mc_send_text_input_enter(ctx.mc, 0, ctx.surf_id));
+    CHECK(wait_ime_commits(ctx.mc, ctx.surf, 1));
+
+    CHECK(mc_send_text_input_delete_surrounding(ctx.mc, 0, 2, 0));
+    CHECK(mc_send_text_input_commit_string(ctx.mc, 0, "!"));
+    CHECK(mc_send_text_input_done(ctx.mc, 0, 1));
+
+    yasl_event ev;
+    CHECK(wait_non_refresh(&ev));
+    CHECK(ev.surface == ctx.surf);
+    CHECK(ev.type == YASL_EVENT_TEXT_EDIT);
+    CHECK(ev.ime.begin == 0 && ev.ime.end == 0);
+    CHECK(ev.ime.revision == 1);
+    CHECK(ev.length == 1 && strcmp(ev.text, "!") == 0);
+
+cleanup:
+    ctx_teardown(&ctx);
+    return ok;
 }
 
-static void send_ti_delete_surrounding(int sock, uint32_t ti_id, uint32_t before, uint32_t after)
+/* Case 3: Destroying the IME-focused surface must send disable + commit on the wire. */
+static bool test_seat_forget_surface_disables_ime(void)
 {
-    uint8_t args[8];
-    wire_put_u32(args, before);
-    wire_put_u32(args + 4, after);
-    wire_event(sock, ti_id, 4 /* delete_surrounding_text */, args, sizeof(args), -1);
-}
+    bool ok = true;
+    struct test_ctx ctx = {0};
+    CHECK(ctx_setup(&ctx, MC_SEAT_HAS_TEXT_INPUT));
 
-/* Finding 1: ime_wait_matching permanently blocks updates when a compositor
- * sends done(1) without sending done(2) for a subsequent commit. */
-static void test_ime_wait_matching_deadlock(void)
-{
-    int sockets[2];
-    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
-    struct wl_display *wl = wl_display_connect_to_fd(sockets[0]);
-    CHECK(wl != NULL);
+    struct yasl_text_input ti = {
+        .purpose = YASL_TEXT_NORMAL,
+        .text = "hi",
+        .length = 2,
+        .selection_begin = 2,
+        .selection_end = 2,
+        .revision = 1,
+    };
+    CHECK(yasl_surface_set_text_input(ctx.surf, &ti) == 0);
+    CHECK(mc_send_text_input_enter(ctx.mc, 0, ctx.surf_id));
+    CHECK(wait_ime_commits(ctx.mc, ctx.surf, 1));
 
-    struct wayland_display display = {.wl = wl};
-    display.text_input_mgr = (struct zwp_text_input_manager_v3 *)&display;
-    struct seat seat = {.conn = &display};
-    seat.text_input = (struct zwp_text_input_v3 *)wl_proxy_create(
-        (struct wl_proxy *)wl, &zwp_text_input_v3_interface);
-    CHECK(seat.text_input != NULL);
-    CHECK(zwp_text_input_v3_add_listener(seat.text_input, &text_input_listener, &seat) == 0);
-    uint32_t ti_id = wl_proxy_get_id((struct wl_proxy *)seat.text_input);
-
-    struct wayland_surface w = {.conn = &display, .ime_seat = &seat};
-    w.base.text_input_active = true;
-    w.base.text_surrounding = "abc";
-    w.base.text_length = 3;
-    w.base.text_begin = 3;
-    w.base.text_end = 3;
-    w.base.text_revision = 1;
-    w.base.text_generation = 1;
-    seat.ime_focus = &w;
-
-    /* Precondition: two commits send serial 1 and serial 2 over the wire. */
-    CHECK(wayland_surface_update_text_input(&w));
-    CHECK(seat.ime_serial == 1);
-    wayland_surface_set_ime_caret(&w, (struct yasl_private_rect2i){10, 20, 1, 16});
-    CHECK(seat.ime_serial == 2);
-
-    wire_flush(wl);
-    struct wire_inbox inbox = {0};
-    wire_read(sockets[1], &inbox);
-    CHECK(count_ti_requests(&inbox, ti_id, ZWP_TEXT_INPUT_V3_COMMIT) == 2);
-
-    /* Compositor sends done(1) and omits done(2) (e.g. cursor-only commit). */
-    send_ti_done(sockets[1], ti_id, 1);
-    wire_pump(wl);
-
-    /* Expected: future state updates must still commit over the wire instead of
-     * remaining permanently blocked in ime_wait_matching. */
-    inbox.len = 0;
-    w.base.text_surrounding = "abcd";
-    w.base.text_length = 4;
-    w.base.text_begin = 4;
-    w.base.text_end = 4;
-    w.base.text_revision = 2;
-    CHECK(wayland_surface_update_text_input(&w));
-    wire_flush(wl);
-    wire_read(sockets[1], &inbox);
-
-    size_t commits_after = count_ti_requests(&inbox, ti_id, ZWP_TEXT_INPUT_V3_COMMIT);
-    fprintf(stderr, "  ime_wait_matching=%d ime_deferred=%d commits_after=%zu\n",
-            seat.ime_wait_matching, seat.ime_deferred, commits_after);
-    CHECK(!seat.ime_wait_matching);
-    CHECK(commits_after == 1);
-
-    free(seat.ime_snapshots);
-    wl_proxy_destroy((struct wl_proxy *)seat.text_input);
-    wl_display_disconnect(wl);
-    close(sockets[1]);
-}
-
-/* Finding 2: text_input_done drops delete_surrounding_text when snapshot is
- * NULL (serial mismatch or NULL text_surrounding). */
-static void test_ime_delete_surrounding_dropped(void)
-{
-    int sockets[2];
-    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
-    struct wl_display *wl = wl_display_connect_to_fd(sockets[0]);
-    CHECK(wl != NULL);
-
-    struct wayland_display display = {.wl = wl};
-    display.text_input_mgr = (struct zwp_text_input_manager_v3 *)&display;
-    struct seat seat = {.conn = &display};
-    seat.text_input = (struct zwp_text_input_v3 *)wl_proxy_create(
-        (struct wl_proxy *)wl, &zwp_text_input_v3_interface);
-    CHECK(seat.text_input != NULL);
-    CHECK(zwp_text_input_v3_add_listener(seat.text_input, &text_input_listener, &seat) == 0);
-    uint32_t ti_id = wl_proxy_get_id((struct wl_proxy *)seat.text_input);
-
-    struct wayland_surface w = {.conn = &display, .ime_seat = &seat};
-    w.base.text_input_active = true;
-    w.base.text_surrounding = "hello";
-    w.base.text_length = 5;
-    w.base.text_begin = 5;
-    w.base.text_end = 5;
-    w.base.text_revision = 1;
-    w.base.text_generation = 1;
-    seat.ime_focus = &w;
-
-    /* Commit serial 1 records snapshot slot 1; serial 0 has no snapshot. */
-    CHECK(wayland_surface_update_text_input(&w));
-    CHECK(seat.ime_serial == 1);
-
-    send_ti_delete_surrounding(sockets[1], ti_id, 2, 0);
-    send_ti_commit_string(sockets[1], ti_id, "!");
-    send_ti_done(sockets[1], ti_id, 0);
-    wire_pump(wl);
-
-    struct yasl_private_event ev = {0};
-    CHECK(input_queue_pop(&w.input, &ev));
-    fprintf(stderr, "  event_type=%d (TEXT=%d TEXT_EDIT=%d)\n",
-            ev.type, YASL_PRIVATE_EVENT_TEXT, YASL_PRIVATE_EVENT_TEXT_EDIT);
-    CHECK(ev.type == YASL_PRIVATE_EVENT_TEXT_EDIT);
-    CHECK(ev.text_edit.begin == 3 && ev.text_edit.end == 5);
-    CHECK(strcmp(ev.text_edit.data, "!") == 0);
-
-    input_queue_clear(&w.input);
-    free(seat.ime_snapshots);
-    wl_proxy_destroy((struct wl_proxy *)seat.text_input);
-    wl_display_disconnect(wl);
-    close(sockets[1]);
-}
-
-/* Finding 2b: text_input_done drops delete_surrounding_text when
- * w->base.text_surrounding == NULL even on a matching serial. */
-static void test_ime_delete_surrounding_null_text(void)
-{
-    int sockets[2];
-    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
-    struct wl_display *wl = wl_display_connect_to_fd(sockets[0]);
-    CHECK(wl != NULL);
-
-    struct wayland_display display = {.wl = wl};
-    display.text_input_mgr = (struct zwp_text_input_manager_v3 *)&display;
-    struct seat seat = {.conn = &display};
-    seat.text_input = (struct zwp_text_input_v3 *)wl_proxy_create(
-        (struct wl_proxy *)wl, &zwp_text_input_v3_interface);
-    CHECK(seat.text_input != NULL);
-    CHECK(zwp_text_input_v3_add_listener(seat.text_input, &text_input_listener, &seat) == 0);
-    uint32_t ti_id = wl_proxy_get_id((struct wl_proxy *)seat.text_input);
-
-    struct wayland_surface w = {.conn = &display, .ime_seat = &seat};
-    w.base.text_input_active = true;
-    w.base.text_surrounding = NULL;
-    w.base.text_revision = 1;
-    w.base.text_generation = 1;
-    seat.ime_focus = &w;
-
-    CHECK(wayland_surface_update_text_input(&w));
-    CHECK(seat.ime_serial == 1);
-
-    send_ti_delete_surrounding(sockets[1], ti_id, 2, 0);
-    send_ti_commit_string(sockets[1], ti_id, "!");
-    send_ti_done(sockets[1], ti_id, 1);
-    wire_pump(wl);
-
-    struct yasl_private_event ev = {0};
-    CHECK(input_queue_pop(&w.input, &ev));
-    fprintf(stderr, "  null text_surrounding: event_type=%d (TEXT=%d TEXT_EDIT=%d)\n",
-            ev.type, YASL_PRIVATE_EVENT_TEXT, YASL_PRIVATE_EVENT_TEXT_EDIT);
-    CHECK(ev.type == YASL_PRIVATE_EVENT_TEXT_EDIT);
-
-    input_queue_clear(&w.input);
-    free(seat.ime_snapshots);
-    wl_proxy_destroy((struct wl_proxy *)seat.text_input);
-    wl_display_disconnect(wl);
-    close(sockets[1]);
-}
-
-/* Finding 3: seat_forget_surface clears s->ime_enabled without sending
- * zwp_text_input_v3.disable + commit over the wire. */
-static void test_seat_forget_surface_disables_ime(void)
-{
-    int sockets[2];
-    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
-    struct wl_display *wl = wl_display_connect_to_fd(sockets[0]);
-    CHECK(wl != NULL);
-
-    struct wayland_display display = {.wl = wl};
-    display.text_input_mgr = (struct zwp_text_input_manager_v3 *)&display;
-    struct seat seat = {.conn = &display};
-    seat.text_input = (struct zwp_text_input_v3 *)wl_proxy_create(
-        (struct wl_proxy *)wl, &zwp_text_input_v3_interface);
-    CHECK(seat.text_input != NULL);
-    CHECK(zwp_text_input_v3_add_listener(seat.text_input, &text_input_listener, &seat) == 0);
-    uint32_t ti_id = wl_proxy_get_id((struct wl_proxy *)seat.text_input);
-
-    struct wayland_surface w = {.conn = &display};
-    w.surface = (struct wl_surface *)wl_proxy_create(
-        (struct wl_proxy *)wl, &wl_surface_interface);
-    CHECK(w.surface != NULL);
-    wl_surface_set_user_data(w.surface, &w);
-    uint32_t surf_id = wl_proxy_get_id((struct wl_proxy *)w.surface);
-
-    w.base.text_input_active = true;
-    w.base.text_surrounding = "hi";
-    w.base.text_length = 2;
-    w.base.text_begin = 2;
-    w.base.text_end = 2;
-
-    /* Precondition: enter enables text_input on the wire. */
-    send_ti_enter(sockets[1], ti_id, surf_id);
-    wire_pump(wl);
-    wire_flush(wl);
-    CHECK(seat.ime_focus == &w);
+    struct mc_seat_info seat;
+    CHECK(mc_get_seat(ctx.mc, 0, &seat));
     CHECK(seat.ime_enabled);
+    CHECK(seat.ime_enable_count == 1);
+    CHECK(seat.ime_disable_count == 0);
+    CHECK(seat.ime_commit_count == 1);
 
-    struct wire_inbox inbox = {0};
-    wire_read(sockets[1], &inbox);
-    CHECK(count_ti_requests(&inbox, ti_id, ZWP_TEXT_INPUT_V3_ENABLE) == 1);
-    CHECK(count_ti_requests(&inbox, ti_id, ZWP_TEXT_INPUT_V3_COMMIT) == 1);
+    uint64_t seq = mc_req_seq(ctx.mc);
+    CHECK(yasl_surface_destroy(ctx.surf) == 0);
+    ctx.surf = NULL;
 
-    /* Forget surface while IME is enabled on this seat. */
-    inbox.len = 0;
-    seat_forget_surface(&seat, &w);
-    wire_flush(wl);
-    wire_read(sockets[1], &inbox);
+    /* Pump once with a zero timeout so libwayland flushes the queued disable and
+     * commit requests after the destroyed surface handle is no longer valid. */
+    yasl_event ev;
+    (void)yasl_wait_event(&ev, 0);
 
-    CHECK(seat.ime_focus == NULL);
+    CHECK(mc_wait_request(ctx.mc, MC_OBJ_TEXT_INPUT, MC_OP_TEXT_INPUT_COMMIT,
+                          seq, MC_DEFAULT_TIMEOUT_MS, NULL));
+    CHECK(mc_count_kind_requests(ctx.mc, MC_OBJ_TEXT_INPUT, MC_OP_TEXT_INPUT_DISABLE, seq) == 1);
+    CHECK(mc_count_kind_requests(ctx.mc, MC_OBJ_TEXT_INPUT, MC_OP_TEXT_INPUT_COMMIT, seq) == 1);
+
+    CHECK(mc_get_seat(ctx.mc, 0, &seat));
     CHECK(!seat.ime_enabled);
-    size_t disables = count_ti_requests(&inbox, ti_id, ZWP_TEXT_INPUT_V3_DISABLE);
-    size_t commits = count_ti_requests(&inbox, ti_id, ZWP_TEXT_INPUT_V3_COMMIT);
-    fprintf(stderr, "  after seat_forget_surface: disables=%zu commits=%zu\n",
-            disables, commits);
-    CHECK(disables == 1);
-    CHECK(commits == 1);
+    CHECK(seat.ime_disable_count == 1);
+    CHECK(seat.ime_commit_count == 2);
 
-    free(seat.ime_snapshots);
-    wl_proxy_destroy((struct wl_proxy *)w.surface);
-    wl_proxy_destroy((struct wl_proxy *)seat.text_input);
-    wl_display_disconnect(wl);
-    close(sockets[1]);
+cleanup:
+    ctx_teardown(&ctx);
+    return ok;
 }
 
-static void load_xkb_keymap_from_string(struct seat *s, const char *str)
+/* Case 4a: Hyper and ScrollLock at modifier indices >= 8 in the standard "us" keymap. */
+static bool test_xkb_virtual_modifiers(void)
 {
-    size_t len = strlen(str);
-    int fd = memfd_create("repro-keymap", MFD_CLOEXEC);
-    CHECK(fd >= 0);
-    CHECK(write(fd, str, len) == (ssize_t)len);
-    keyboard_listener.keymap(s, NULL, WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1, fd, (uint32_t)len);
-    CHECK(s->xkb_keymap != NULL && s->xkb_state != NULL);
-}
+    bool ok = true;
+    struct test_ctx ctx = {0};
+    CHECK(ctx_setup(&ctx, MC_SEAT_HAS_KEYBOARD));
 
-/* Finding 4a: resolve_input_mod_masks only probes real modifiers 0..7, dropping
- * modifiers at index >= 8 (Hyper and ScrollLock in the standard "us" keymap). */
-static void test_xkb_virtual_modifiers(void)
-{
-    struct wayland_display d = {.base.ops = &yasl_private_wayland_backend};
-    d.xkb_ctx = xkb_context_new(0);
-    CHECK(d.xkb_ctx != NULL);
+    CHECK(mc_send_keyboard_keymap_rmlvo(ctx.mc, 0, NULL, NULL, "us", NULL, NULL));
+    CHECK(mc_send_keyboard_enter(ctx.mc, 0, mc_next_serial(ctx.mc), ctx.surf_id, NULL, 0));
 
-    struct wayland_surface w = {.base.display = &d.base, .conn = &d};
-    struct seat s = {.conn = &d, .keyboard_focus = &w, .repeat_fd = -1,
-                     .compose_attempted = true};
-
-    struct xkb_rule_names names = {.layout = "us"};
-    struct xkb_keymap *km = xkb_keymap_new_from_names(d.xkb_ctx, &names, 0);
-    CHECK(km != NULL);
-    char *km_str = xkb_keymap_get_as_string(km, XKB_KEYMAP_FORMAT_TEXT_V1);
-    CHECK(km_str != NULL);
-    load_xkb_keymap_from_string(&s, km_str);
-    free(km_str);
-    xkb_keymap_unref(km);
-
-    xkb_mod_index_t hyper_idx = xkb_keymap_mod_get_index(s.xkb_keymap, "Hyper");
-    xkb_mod_index_t scroll_idx = xkb_keymap_mod_get_index(s.xkb_keymap, "ScrollLock");
-    CHECK(hyper_idx != XKB_MOD_INVALID && hyper_idx >= 8);
-    CHECK(scroll_idx != XKB_MOD_INVALID && scroll_idx >= 8);
-
-    /* Case 4a: Hyper and ScrollLock at index >= 8 in the standard "us" keymap. */
-    xkb_mod_mask_t hyper_mask = xkb_keymap_mod_get_mask(s.xkb_keymap, "Hyper");
-    xkb_mod_mask_t scroll_mask = xkb_keymap_mod_get_mask(s.xkb_keymap, "ScrollLock");
+    uint32_t hyper_mask = mc_seat_mod_mask(ctx.mc, 0, "Hyper");
+    uint32_t scroll_mask = mc_seat_mod_mask(ctx.mc, 0, "ScrollLock");
     CHECK(hyper_mask != 0 && scroll_mask != 0);
-    keyboard_listener.modifiers(&s, NULL, 1, hyper_mask, 0, scroll_mask, 0);
-    CHECK(xkb_state_mod_name_is_active(s.xkb_state, "Hyper", XKB_STATE_MODS_EFFECTIVE) > 0);
-    CHECK(xkb_state_mod_name_is_active(s.xkb_state, "ScrollLock", XKB_STATE_MODS_EFFECTIVE) > 0);
-    int mods_hyper = seat_modifiers(&s);
-    fprintf(stderr, "  Hyper (idx=%u mask=0x%x) + ScrollLock (idx=%u mask=0x%x) -> seat_modifiers=0x%x (expected 0x%x)\n",
-            hyper_idx, hyper_mask, scroll_idx, scroll_mask, mods_hyper,
-            YASL_PRIVATE_MOD_HYPER | YASL_PRIVATE_MOD_SCROLL_LOCK);
-    CHECK((mods_hyper & YASL_PRIVATE_MOD_HYPER) != 0);
-    CHECK((mods_hyper & YASL_PRIVATE_MOD_SCROLL_LOCK) != 0);
 
-    xkb_state_unref(s.xkb_state);
-    xkb_keymap_unref(s.xkb_keymap);
-    xkb_context_unref(d.xkb_ctx);
+    CHECK(mc_send_keyboard_modifiers(ctx.mc, 0, mc_next_serial(ctx.mc),
+                                     hyper_mask, 0, scroll_mask, 0));
+    CHECK(mc_send_keyboard_key(ctx.mc, 0, mc_next_serial(ctx.mc), 10,
+                               KEY_A, WL_KEYBOARD_KEY_STATE_PRESSED));
+
+    yasl_event ev;
+    CHECK(mc_wait_event(&ev, YASL_EVENT_KEY, MC_DEFAULT_TIMEOUT_MS));
+    CHECK((ev.mods & YASL_MOD_HYPER) != 0);
+    CHECK((ev.mods & YASL_MOD_SCROLL_LOCK) != 0);
+
+    CHECK(mc_send_keyboard_key(ctx.mc, 0, mc_next_serial(ctx.mc), 20,
+                               KEY_A, WL_KEYBOARD_KEY_STATE_RELEASED));
+
+cleanup:
+    ctx_teardown(&ctx);
+    return ok;
 }
 
-/* Finding 4b: A keymap string with virtual_modifiers Meta, Hyper at indices
- * >= 8 is ignored by resolve_input_mod_masks (real < 8). */
-static void test_xkb_custom_vmod_keymap(void)
+/* Case 4b: Custom XKB keymap with virtual_modifiers Meta=0x100, Hyper=0x200. */
+static bool test_xkb_custom_vmod_keymap(void)
 {
     static const char custom_keymap[] =
         "xkb_keymap {\n"
@@ -379,150 +341,155 @@ static void test_xkb_custom_vmod_keymap(void)
         "  };\n"
         "};\n";
 
-    struct wayland_display d = {.base.ops = &yasl_private_wayland_backend};
-    d.xkb_ctx = xkb_context_new(0);
-    CHECK(d.xkb_ctx != NULL);
+    bool ok = true;
+    struct test_ctx ctx = {0};
+    CHECK(ctx_setup(&ctx, MC_SEAT_HAS_KEYBOARD));
 
-    struct wayland_surface w = {.base.display = &d.base, .conn = &d};
-    struct seat s = {.conn = &d, .keyboard_focus = &w, .repeat_fd = -1,
-                     .compose_attempted = true};
+    CHECK(mc_send_keyboard_keymap_str(ctx.mc, 0, custom_keymap));
+    CHECK(mc_send_keyboard_enter(ctx.mc, 0, mc_next_serial(ctx.mc), ctx.surf_id, NULL, 0));
 
-    load_xkb_keymap_from_string(&s, custom_keymap);
-    xkb_mod_index_t meta_idx = xkb_keymap_mod_get_index(s.xkb_keymap, "Meta");
-    xkb_mod_index_t hyper_idx = xkb_keymap_mod_get_index(s.xkb_keymap, "Hyper");
-    CHECK(meta_idx != XKB_MOD_INVALID && meta_idx >= 8);
-    CHECK(hyper_idx != XKB_MOD_INVALID && hyper_idx >= 8);
+    uint32_t meta_mask = mc_seat_mod_mask(ctx.mc, 0, "Meta");
+    uint32_t hyper_mask = mc_seat_mod_mask(ctx.mc, 0, "Hyper");
+    CHECK(meta_mask == 0x100u && hyper_mask == 0x200u);
 
-    xkb_mod_mask_t mask = xkb_keymap_mod_get_mask(s.xkb_keymap, "Meta") |
-                          xkb_keymap_mod_get_mask(s.xkb_keymap, "Hyper");
-    CHECK(mask != 0);
-    keyboard_listener.modifiers(&s, NULL, 1, mask, 0, 0, 0);
-    CHECK(xkb_state_mod_name_is_active(s.xkb_state, "Meta", XKB_STATE_MODS_EFFECTIVE) > 0);
-    CHECK(xkb_state_mod_name_is_active(s.xkb_state, "Hyper", XKB_STATE_MODS_EFFECTIVE) > 0);
+    CHECK(mc_send_keyboard_modifiers(ctx.mc, 0, mc_next_serial(ctx.mc),
+                                     meta_mask | hyper_mask, 0, 0, 0));
+    CHECK(mc_send_keyboard_key(ctx.mc, 0, mc_next_serial(ctx.mc), 10,
+                               KEY_Q, WL_KEYBOARD_KEY_STATE_PRESSED));
 
-    int mods = seat_modifiers(&s);
-    fprintf(stderr, "  custom vmod (Meta idx=%u Hyper idx=%u mask=0x%x) -> seat_modifiers=0x%x (expected 0x%x)\n",
-            meta_idx, hyper_idx, mask, mods, YASL_PRIVATE_MOD_META | YASL_PRIVATE_MOD_HYPER);
-    CHECK(mods == (YASL_PRIVATE_MOD_META | YASL_PRIVATE_MOD_HYPER));
+    yasl_event ev;
+    CHECK(mc_wait_event(&ev, YASL_EVENT_KEY, MC_DEFAULT_TIMEOUT_MS));
+    CHECK(ev.mods == (YASL_MOD_META | YASL_MOD_HYPER));
 
-    xkb_state_unref(s.xkb_state);
-    xkb_keymap_unref(s.xkb_keymap);
-    xkb_context_unref(d.xkb_ctx);
+    CHECK(mc_send_keyboard_key(ctx.mc, 0, mc_next_serial(ctx.mc), 20,
+                               KEY_Q, WL_KEYBOARD_KEY_STATE_RELEASED));
+
+cleanup:
+    ctx_teardown(&ctx);
+    return ok;
 }
 
-/* Finding 5: YASL_KEY_REPEAT on a composing dead key feeds s->compose again,
- * cancelling or prematurely ending the dead-key composition. */
-static void test_dead_key_repeat_compose(void)
+/* Case 5: Key repeat on a held dead key must preserve the active compose sequence. */
+static bool test_dead_key_repeat_compose(void)
 {
-    struct wayland_display d = {.base.ops = &yasl_private_wayland_backend};
-    d.loop = yasl_loop_create();
-    CHECK(d.loop != NULL);
-    d.xkb_ctx = xkb_context_new(0);
-    CHECK(d.xkb_ctx != NULL);
+    static const char compose_table[] = "<dead_acute> <e> : \"\xc3\xa9\" U00E9\n";
+    bool ok = true;
+    struct test_ctx ctx = {0};
+    int compose_fd = -1;
+    const char *orig_xc = getenv("XCOMPOSEFILE");
+    const char *orig_lc = getenv("LC_ALL");
+    char *saved_xc = orig_xc ? strdup(orig_xc) : NULL;
+    char *saved_lc = orig_lc ? strdup(orig_lc) : NULL;
 
-    struct wayland_surface w = {.base.display = &d.base, .conn = &d};
-    struct seat s = {.conn = &d, .keyboard_focus = &w, .repeat_fd = -1,
-                     .compose_attempted = true};
-    CHECK(keyboard_repeat_init(&s) == 0);
+    compose_fd = memfd_create("yasl-repro-compose", MFD_CLOEXEC);
+    CHECK(compose_fd >= 0);
+    size_t table_len = sizeof(compose_table) - 1;
+    CHECK(write(compose_fd, compose_table, table_len) == (ssize_t)table_len);
+    CHECK(lseek(compose_fd, 0, SEEK_SET) == 0);
 
-    const char compose[] = "<dead_acute> <e> : \"\xc3\xa9\" U00E9\n";
-    struct xkb_compose_table *table = xkb_compose_table_new_from_buffer(
-        d.xkb_ctx, compose, sizeof(compose) - 1, "C.UTF-8",
-        XKB_COMPOSE_FORMAT_TEXT_V1, 0);
-    CHECK(table != NULL);
-    s.compose = xkb_compose_state_new(table, 0);
-    CHECK(s.compose != NULL);
-    xkb_compose_table_unref(table);
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/self/fd/%d", compose_fd);
+    CHECK(setenv("XCOMPOSEFILE", path, 1) == 0);
+    CHECK(setenv("LC_ALL", "C.UTF-8", 1) == 0);
 
-    struct xkb_rule_names names = {.layout = "us", .variant = "intl"};
-    struct xkb_keymap *km = xkb_keymap_new_from_names(d.xkb_ctx, &names, 0);
-    CHECK(km != NULL);
-    char *km_str = xkb_keymap_get_as_string(km, XKB_KEYMAP_FORMAT_TEXT_V1);
-    CHECK(km_str != NULL);
-    load_xkb_keymap_from_string(&s, km_str);
-    free(km_str);
-    xkb_keymap_unref(km);
+    CHECK(ctx_setup(&ctx, MC_SEAT_HAS_KEYBOARD));
+    CHECK(mc_send_keyboard_keymap_rmlvo(ctx.mc, 0, NULL, NULL, "us", "intl", NULL));
+    CHECK(mc_send_keyboard_repeat_info(ctx.mc, 0, 50, 20));
+    CHECK(mc_send_keyboard_enter(ctx.mc, 0, mc_next_serial(ctx.mc), ctx.surf_id, NULL, 0));
 
-    keyboard_listener.repeat_info(&s, NULL, 100, 1);
+    CHECK(mc_send_keyboard_key(ctx.mc, 0, mc_next_serial(ctx.mc), 10,
+                               KEY_APOSTROPHE, WL_KEYBOARD_KEY_STATE_PRESSED));
 
-    /* Press dead_acute (KEY_APOSTROPHE in us(intl)). */
-    keyboard_listener.key(&s, NULL, 1, 0, KEY_APOSTROPHE, WL_KEYBOARD_KEY_STATE_PRESSED);
-    struct yasl_private_event ev;
-    CHECK(input_queue_pop(&w.input, &ev));
-    CHECK(ev.type == YASL_PRIVATE_EVENT_KEY && ev.key.action == YASL_KEY_PRESS);
-    CHECK(ev.key.text_input == YASL_KEY_TEXT_COMPOSITION);
-    CHECK(input_queue_pop(&w.input, &ev));
-    CHECK(ev.type == YASL_PRIVATE_EVENT_COMPOSITION && ev.composition.active);
-    CHECK(xkb_compose_state_get_status(s.compose) == XKB_COMPOSE_COMPOSING);
+    yasl_event ev;
+    CHECK(wait_non_refresh(&ev));
+    CHECK(ev.type == YASL_EVENT_KEY && ev.action == YASL_KEY_PRESS);
+    CHECK(ev.key.key == YASL_KEY_APOSTROPHE && ev.key.text_input == YASL_KEY_TEXT_COMPOSITION);
 
-    /* Let timerfd deliver at least one YASL_KEY_REPEAT for KEY_APOSTROPHE. */
-    bool saw_repeat = false;
-    for (int i = 0; i < 20 && !saw_repeat; i++) {
-        CHECK(yasl_loop_step(d.loop, 20) >= 0);
-        while (input_queue_pop(&w.input, &ev)) {
-            if (ev.type == YASL_PRIVATE_EVENT_KEY && ev.key.action == YASL_KEY_REPEAT)
-                saw_repeat = true;
+    CHECK(wait_non_refresh(&ev));
+    CHECK(ev.type == YASL_EVENT_COMPOSITION && ev.length > 0);
+    CHECK(strcmp(ev.text, "\xc2\xb4") == 0);
+
+    CHECK(wait_non_refresh(&ev));
+    CHECK(ev.type == YASL_EVENT_KEY && ev.action == YASL_KEY_REPEAT);
+    CHECK(ev.key.key == YASL_KEY_APOSTROPHE && ev.key.text_input == YASL_KEY_TEXT_COMPOSITION);
+
+    CHECK(mc_send_keyboard_repeat_info(ctx.mc, 0, 0, 0));
+    CHECK(mc_send_keyboard_key(ctx.mc, 0, mc_next_serial(ctx.mc), 100,
+                               KEY_APOSTROPHE, WL_KEYBOARD_KEY_STATE_RELEASED));
+    for (;;) {
+        CHECK(wait_non_refresh(&ev));
+        if (ev.type == YASL_EVENT_KEY && ev.action == YASL_KEY_RELEASE) {
+            CHECK(ev.key.key == YASL_KEY_APOSTROPHE);
+            break;
         }
+        /* Additional repeats might already be queued before the release arrives,
+         * but dead-key repeat must never clear the composition preedit. */
+        CHECK(ev.type == YASL_EVENT_KEY && ev.action == YASL_KEY_REPEAT &&
+              ev.key.key == YASL_KEY_APOSTROPHE &&
+              ev.key.text_input == YASL_KEY_TEXT_COMPOSITION);
     }
-    CHECK(saw_repeat);
-    keyboard_listener.key(&s, NULL, 2, 10, KEY_APOSTROPHE, WL_KEYBOARD_KEY_STATE_RELEASED);
-    input_queue_clear(&w.input);
 
-    /* Expected: repeating the held dead key must preserve the composing state
-     * so pressing 'e' next still commits "é". */
-    enum xkb_compose_status status_after_repeat = xkb_compose_state_get_status(s.compose);
-    fprintf(stderr, "  compose status after dead-key repeat=%d (COMPOSING=%d CANCELLED=%d)\n",
-            status_after_repeat, XKB_COMPOSE_COMPOSING, XKB_COMPOSE_CANCELLED);
-    CHECK(status_after_repeat == XKB_COMPOSE_COMPOSING);
+    CHECK(mc_send_keyboard_key(ctx.mc, 0, mc_next_serial(ctx.mc), 120,
+                               KEY_E, WL_KEYBOARD_KEY_STATE_PRESSED));
+    CHECK(wait_non_refresh(&ev));
+    CHECK(ev.type == YASL_EVENT_KEY && ev.action == YASL_KEY_PRESS);
+    CHECK(ev.key.key == YASL_KEY_E && ev.key.text_input == YASL_KEY_TEXT_COMMIT);
+    uint64_t key_id = ev.key.text_id;
+    CHECK(key_id != 0);
 
-    keyboard_listener.key(&s, NULL, 3, 20, KEY_E, WL_KEYBOARD_KEY_STATE_PRESSED);
-    CHECK(input_queue_pop(&w.input, &ev) && ev.type == YASL_PRIVATE_EVENT_KEY);
-    CHECK(input_queue_pop(&w.input, &ev) && ev.type == YASL_PRIVATE_EVENT_TEXT);
-    CHECK(strcmp(ev.text.data, "\xc3\xa9") == 0);
+    CHECK(wait_non_refresh(&ev));
+    CHECK(ev.type == YASL_EVENT_TEXT && ev.ime.key_id == key_id);
+    CHECK(strcmp(ev.text, "\xc3\xa9") == 0);
 
-    keyboard_repeat_stop(&s);
-    yasl_loop_del_fd(d.loop, s.repeat_watch);
-    close(s.repeat_fd);
-    input_queue_clear(&w.input);
-    xkb_compose_state_unref(s.compose);
-    xkb_state_unref(s.xkb_state);
-    xkb_keymap_unref(s.xkb_keymap);
-    xkb_context_unref(d.xkb_ctx);
-    yasl_loop_destroy(d.loop);
+    CHECK(wait_non_refresh(&ev));
+    CHECK(ev.type == YASL_EVENT_COMPOSITION && ev.length == 0);
+
+    CHECK(mc_send_keyboard_key(ctx.mc, 0, mc_next_serial(ctx.mc), 130,
+                               KEY_E, WL_KEYBOARD_KEY_STATE_RELEASED));
+
+cleanup:
+    ctx_teardown(&ctx);
+    if (saved_xc) {
+        setenv("XCOMPOSEFILE", saved_xc, 1);
+        free(saved_xc);
+    } else {
+        unsetenv("XCOMPOSEFILE");
+    }
+    if (saved_lc) {
+        setenv("LC_ALL", saved_lc, 1);
+        free(saved_lc);
+    } else {
+        unsetenv("LC_ALL");
+    }
+    if (compose_fd >= 0)
+        close(compose_fd);
+    return ok;
 }
 
-static int run_subcase(const char *name, void (*fn)(void))
+static int run_subcase(const char *name, bool (*fn)(void))
 {
     printf("RUN  %s\n", name);
     fflush(stdout);
-    pid_t pid = fork();
-    assert(pid >= 0);
-    if (pid == 0) {
-        alarm(2);
-        fn();
-        _exit(0);
-    }
-    int status = 0;
-    assert(waitpid(pid, &status, 0) == pid);
-    if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+    if (fn()) {
         printf("PASS %s\n", name);
         return 0;
     }
-    if (WIFSIGNALED(status)) {
-        printf("FAIL %s (signal %d)\n", name, WTERMSIG(status));
-        return 1;
-    }
-    printf("FAIL %s (exit %d)\n", name, WEXITSTATUS(status));
+    printf("FAIL %s\n", name);
     return 1;
 }
 
 int main(void)
 {
+    alarm(15);
+
     int failures = 0;
     failures += run_subcase("1_ime_wait_matching_deadlock", test_ime_wait_matching_deadlock);
-    failures += run_subcase("2a_ime_delete_surrounding_serial_mismatch", test_ime_delete_surrounding_dropped);
-    failures += run_subcase("2b_ime_delete_surrounding_null_text", test_ime_delete_surrounding_null_text);
-    failures += run_subcase("3_seat_forget_surface_disables_ime", test_seat_forget_surface_disables_ime);
+    failures += run_subcase("2a_ime_delete_surrounding_serial_mismatch",
+                            test_ime_delete_surrounding_dropped);
+    failures += run_subcase("2b_ime_delete_surrounding_null_text",
+                            test_ime_delete_surrounding_null_text);
+    failures += run_subcase("3_seat_forget_surface_disables_ime",
+                            test_seat_forget_surface_disables_ime);
     failures += run_subcase("4a_xkb_hyper_idx_ge_8", test_xkb_virtual_modifiers);
     failures += run_subcase("4b_xkb_custom_vmod_keymap", test_xkb_custom_vmod_keymap);
     failures += run_subcase("5_dead_key_repeat_compose", test_dead_key_repeat_compose);

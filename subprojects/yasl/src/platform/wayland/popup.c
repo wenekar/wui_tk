@@ -213,10 +213,22 @@ err:
 
 bool wayland_surface_popup_reposition(struct wayland_surface *w, const struct yasl_private_popup_spec *spec)
 {
-    if (!w || !w->popup || w->closed || !w->conn || w->conn->lost ||
-        !popup_spec_valid(w->parent, spec) ||
-        xdg_popup_get_version(w->popup) < XDG_POPUP_REPOSITION_SINCE_VERSION)
+    if (!w || !w->popup || w->closed || !w->conn) {
+        errno = EINVAL;
         return false;
+    }
+    if (w->conn->lost) {
+        errno = ENOTCONN;
+        return false;
+    }
+    if (!popup_spec_valid(w->parent, spec)) {
+        errno = EINVAL;
+        return false;
+    }
+    if (xdg_popup_get_version(w->popup) < XDG_POPUP_REPOSITION_SINCE_VERSION) {
+        errno = ENOTSUP;
+        return false;
+    }
     struct xdg_positioner *pos = popup_positioner(w, spec);
     if (!pos)
         return false;

@@ -1,100 +1,266 @@
-/* Tests of the Wayland monitor queries: the wl_output state and the event that
- * reports a change. They call the protocol callbacks with no compositor. */
-#define _GNU_SOURCE
-#include "platform/wayland/internal.h"
+/* Wayland monitor enumeration, transform/scale geometry, and dynamic hotplug tests. */
+#include "mock_compositor.h"
+#include "yasl/yasl.h"
+
 #include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <string.h>
 
-#include "../../src/platform/wayland/shell.c"
-
-static struct wl_conn_output *add_output(struct wayland_display *c, uint32_t name, int32_t scale)
+static int sync_count_monitor_events(yasl_surface *sync_surface)
 {
-    struct wl_conn_output *o = calloc(1, sizeof(*o));
-    assert(o);
-    o->conn = c;
-    o->name = name;
-    o->scale = o->pending_scale = scale;
-    struct wl_conn_output **tail = &c->outputs;
-    while (*tail) tail = &(*tail)->next;
-    *tail = o;
-    return o;
-}
-
-static int poll_monitors(struct yasl_private_display *display)
-{
+    assert(mc_display_roundtrip(sync_surface) == 0);
     int count = 0;
-    struct yasl_private_event event;
-    while (yasl_private_display_poll_event(display, &event)) {
-        assert(event.type == YASL_PRIVATE_EVENT_MONITORS);
-        count++;
+    yasl_event ev;
+    while (yasl_wait_event(&ev, 0) > 0) {
+        if (ev.type == YASL_EVENT_MONITORS_CHANGED)
+            count++;
     }
     return count;
 }
 
+static void test_dynamic_outputs_and_transforms(void)
+{
+    struct yasl_monitor_info m = {0};
+
+    /* Monitor queries fail cleanly before yasl_init(). */
+    assert(yasl_get_monitor_count() == 0);
+    assert(yasl_get_monitor(0, &m) == -ENOTSUP);
+    assert(yasl_get_primary_monitor(&m) == -ENOTSUP);
+
+    /* Start with no initial outputs and verify empty monitor state. */
+    struct mc_config cfg = {
+        .no_initial_output = true,
+    };
+    struct mc *mc = mc_start(&cfg);
+    assert(mc != NULL);
+    assert(mc_init_yasl(mc, NULL) == 0);
+
+    assert(yasl_get_monitor_count() == 0);
+    assert(yasl_get_monitor(0, &m) == -EINVAL);
+    assert(yasl_get_monitor(-1, &m) == -EINVAL);
+    assert(yasl_get_monitor(0, NULL) == -EINVAL);
+    assert(yasl_get_primary_monitor(&m) == -ENOENT);
+    assert(yasl_get_primary_monitor(NULL) == -EINVAL);
+
+    /* Add a rotated HiDPI output dynamically and verify logical bounds, DPI, and refresh. */
+    struct mc_output_config o0 = {
+        .x = 1920,
+        .y = 100,
+        .width = 3840,
+        .height = 2160,
+        .refresh_mhz = 60000,
+        .physical_w_mm = 600,
+        .physical_h_mm = 340,
+        .scale = 2,
+        .transform = WL_OUTPUT_TRANSFORM_90,
+        .name = "DP-1",
+    };
+    size_t idx0 = 0;
+    assert(mc_add_output(mc, &o0, &idx0) != 0);
+
+    yasl_event ev = {0};
+    assert(mc_wait_event(&ev, YASL_EVENT_MONITORS_CHANGED, 0));
+    assert(yasl_wait_event(&ev, 0) == 0);
+
+    assert(yasl_get_monitor_count() == 1);
+    assert(yasl_get_monitor(0, &m) == 0);
+    assert(strcmp(m.name, "DP-1") == 0);
+    assert(m.x == 1920 && m.y == 100);
+    assert(m.width == 1080 && m.height == 1920);
+    assert(m.work_x == m.x && m.work_y == m.y);
+    assert(m.work_width == m.width && m.work_height == m.height);
+    assert(m.physical_width_mm == 600 && m.physical_height_mm == 340);
+    assert(m.scale == 2.0);
+    assert(m.dpi > 160.0 && m.dpi < 164.0);
+    assert(m.refresh_hz > 59.9 && m.refresh_hz < 60.1);
+    assert(m.orientation == YASL_ORIENTATION_90);
+    assert(!m.primary);
+
+    /* Wayland reports no primary flag, so yasl_get_primary_monitor falls back to a lone output. */
+    struct yasl_monitor_info primary = {0};
+    assert(yasl_get_primary_monitor(&primary) == 0);
+    assert(strcmp(primary.name, "DP-1") == 0);
+    assert(primary.width == 1080 && primary.height == 1920);
+
+    /* Create an un-entered surface purely for deterministic wl_display_roundtrip synchronization. */
+    struct yasl_surface_options sopt = {
+        .title = "monitors-sync",
+        .width = 160,
+        .height = 120,
+        .type = YASL_SURFACE_CPU,
+    };
+    yasl_surface *sync_surf = yasl_surface_create(&sopt);
+    assert(sync_surf != NULL);
+    (void)sync_count_monitor_events(sync_surf);
+
+    /* Add a second output dynamically; primary fallback disappears when multiple outputs exist. */
+    struct mc_output_config o1 = {
+        .x = 0,
+        .y = 0,
+        .width = 1280,
+        .height = 1024,
+        .refresh_mhz = 75000,
+        .physical_w_mm = 300,
+        .physical_h_mm = 200,
+        .scale = 1,
+        .transform = WL_OUTPUT_TRANSFORM_NORMAL,
+        .name = "HDMI-A-1",
+    };
+    size_t idx1 = 0;
+    assert(mc_add_output(mc, &o1, &idx1) != 0);
+    assert(mc_wait_event(&ev, YASL_EVENT_MONITORS_CHANGED, 0));
+    assert(sync_count_monitor_events(sync_surf) == 0);
+
+    assert(yasl_get_monitor_count() == 2);
+    assert(yasl_get_monitor(0, &m) == 0);
+    assert(strcmp(m.name, "DP-1") == 0 && m.width == 1080 && m.height == 1920);
+    assert(yasl_get_monitor(1, &m) == 0);
+    assert(strcmp(m.name, "HDMI-A-1") == 0);
+    assert(m.x == 0 && m.y == 0 && m.width == 1280 && m.height == 1024);
+    assert(m.scale == 1.0);
+    assert(m.dpi > 108.0 && m.dpi < 109.0);
+    assert(m.refresh_hz > 74.9 && m.refresh_hz < 75.1);
+    assert(m.orientation == YASL_ORIENTATION_0);
+    assert(yasl_get_monitor(2, &m) == -EINVAL);
+    assert(yasl_get_primary_monitor(&primary) == -ENOENT);
+
+    /* A done event without state changes and non-current modes emit no notification. */
+    assert(mc_send_output_done(mc, idx0));
+    assert(sync_count_monitor_events(sync_surf) == 0);
+
+    assert(mc_send_output_mode(mc, idx0, 0, 800, 600, 50000));
+    assert(mc_send_output_description(mc, idx0, "Mock Panel"));
+    assert(mc_send_output_done(mc, idx0));
+    assert(sync_count_monitor_events(sync_surf) == 0);
+
+    /* Exercise all four orientations and verify quarter-turn dimension swapping. */
+    assert(mc_send_output_geometry(mc, idx0, 1920, 100, 600, 340,
+                                   WL_OUTPUT_SUBPIXEL_UNKNOWN, "Mock", "Display",
+                                   WL_OUTPUT_TRANSFORM_180));
+    assert(mc_send_output_done(mc, idx0));
+    assert(sync_count_monitor_events(sync_surf) == 1);
+    assert(yasl_get_monitor(0, &m) == 0);
+    assert(m.orientation == YASL_ORIENTATION_180);
+    assert(m.width == 1920 && m.height == 1080);
+
+    assert(mc_send_output_geometry(mc, idx0, 1920, 100, 600, 340,
+                                   WL_OUTPUT_SUBPIXEL_UNKNOWN, "Mock", "Display",
+                                   WL_OUTPUT_TRANSFORM_270));
+    assert(mc_send_output_done(mc, idx0));
+    assert(sync_count_monitor_events(sync_surf) == 1);
+    assert(yasl_get_monitor(0, &m) == 0);
+    assert(m.orientation == YASL_ORIENTATION_270);
+    assert(m.width == 1080 && m.height == 1920);
+
+    assert(mc_send_output_geometry(mc, idx0, 1920, 100, 600, 340,
+                                   WL_OUTPUT_SUBPIXEL_UNKNOWN, "Mock", "Display",
+                                   WL_OUTPUT_TRANSFORM_NORMAL));
+    assert(mc_send_output_done(mc, idx0));
+    assert(sync_count_monitor_events(sync_surf) == 1);
+    assert(yasl_get_monitor(0, &m) == 0);
+    assert(m.orientation == YASL_ORIENTATION_0);
+    assert(m.width == 1920 && m.height == 1080);
+
+    /* Modify scale, mode, position, physical mm (0 -> unknown DPI), and name atomically. */
+    assert(mc_send_output_scale(mc, idx1, 2));
+    assert(mc_send_output_mode(mc, idx1, WL_OUTPUT_MODE_CURRENT, 2560, 1440, 144000));
+    assert(mc_send_output_geometry(mc, idx1, 100, 200, 0, 0,
+                                   WL_OUTPUT_SUBPIXEL_UNKNOWN, "Mock", "Display",
+                                   WL_OUTPUT_TRANSFORM_FLIPPED_90));
+    assert(mc_send_output_name(mc, idx1, "eDP-1"));
+    assert(mc_send_output_done(mc, idx1));
+    assert(sync_count_monitor_events(sync_surf) == 1);
+
+    assert(yasl_get_monitor(1, &m) == 0);
+    assert(strcmp(m.name, "eDP-1") == 0);
+    assert(m.x == 100 && m.y == 200);
+    assert(m.width == 720 && m.height == 1280);
+    assert(m.scale == 2.0);
+    assert(m.physical_width_mm == 0 && m.physical_height_mm == 0);
+    assert(m.dpi == 0.0);
+    assert(m.refresh_hz > 143.9 && m.refresh_hz < 144.1);
+    assert(m.orientation == YASL_ORIENTATION_90);
+
+    /* Remove the first output; count drops to 1 and primary fallback resumes. */
+    assert(mc_remove_output(mc, idx0));
+    assert(sync_count_monitor_events(sync_surf) == 1);
+    assert(yasl_get_monitor_count() == 1);
+    assert(yasl_get_monitor(0, &m) == 0);
+    assert(strcmp(m.name, "eDP-1") == 0);
+    assert(yasl_get_primary_monitor(&primary) == 0);
+    assert(strcmp(primary.name, "eDP-1") == 0);
+
+    /* Remove the remaining output; count returns to 0. */
+    assert(mc_remove_output(mc, idx1));
+    assert(sync_count_monitor_events(sync_surf) == 1);
+    assert(yasl_get_monitor_count() == 0);
+    assert(yasl_get_primary_monitor(&primary) == -ENOENT);
+
+    assert(yasl_surface_destroy(sync_surf) == 0);
+    assert(yasl_shutdown() == 0);
+    assert(yasl_get_monitor_count() == 0);
+    assert(yasl_get_monitor(0, &m) == -ENOTSUP);
+    mc_stop(mc);
+}
+
+static void test_initial_multi_outputs(void)
+{
+    struct mc_config cfg = {
+        .output_count = 2,
+        .outputs = {
+            {
+                .x = 0,
+                .y = 0,
+                .width = 1920,
+                .height = 1080,
+                .refresh_mhz = 60000,
+                .physical_w_mm = 530,
+                .physical_h_mm = 300,
+                .scale = 1,
+                .transform = WL_OUTPUT_TRANSFORM_NORMAL,
+                .name = "DP-2",
+            },
+            {
+                .x = 1920,
+                .y = 0,
+                .width = 2560,
+                .height = 1440,
+                .refresh_mhz = -1,
+                .physical_w_mm = 597,
+                .physical_h_mm = 336,
+                .scale = 2,
+                .transform = WL_OUTPUT_TRANSFORM_NORMAL,
+                .name = "HDMI-A-2",
+            },
+        },
+    };
+    struct mc *mc = mc_start(&cfg);
+    assert(mc != NULL);
+    assert(mc_init_yasl(mc, NULL) == 0);
+
+    assert(yasl_get_monitor_count() == 2);
+
+    struct yasl_monitor_info m = {0};
+    assert(yasl_get_monitor(0, &m) == 0);
+    assert(strcmp(m.name, "DP-2") == 0);
+    assert(m.x == 0 && m.y == 0 && m.width == 1920 && m.height == 1080);
+    assert(m.refresh_hz > 59.9 && m.refresh_hz < 60.1);
+
+    assert(yasl_get_monitor(1, &m) == 0);
+    assert(strcmp(m.name, "HDMI-A-2") == 0);
+    assert(m.x == 1920 && m.y == 0 && m.width == 1280 && m.height == 720);
+    assert(m.scale == 2.0);
+    assert(m.refresh_hz == 0.0);
+    assert(yasl_get_primary_monitor(&m) == -ENOENT);
+
+    assert(yasl_shutdown() == 0);
+    mc_stop(mc);
+}
+
 int main(void)
 {
-    struct yasl_private_backend_ops ops = {0};
-    struct wayland_display display = {.base = {.ops = &ops}};
-    assert(yasl_private_events_open(&display.base));
-
-    /* No output is a clean answer: a compositor with no monitor reports none. */
-    struct yasl_monitor_info info[4];
-    memset(info, 0, sizeof(info));
-    assert(conn_display_monitors(&display.base, info, 4) == 0);
-
-    struct wl_conn_output *o = add_output(&display, 1, 2);
-    output_geometry(o, NULL, 1920, 100, 600, 340, WL_OUTPUT_SUBPIXEL_UNKNOWN,
-                    "make", "model", WL_OUTPUT_TRANSFORM_90);
-    output_mode(o, NULL, WL_OUTPUT_MODE_CURRENT, 3840, 2160, 0);
-    output_name(o, NULL, "DP-1");
-    o->pending_refresh_ns = 1000000000000ull / 60000ull;
-    output_done(o, NULL);
-
-    /* One output changed, so the display reports the change once. */
-    assert(poll_monitors(&display.base) == 1);
-
-    assert(conn_display_monitors(&display.base, info, 4) == 1);
-    struct yasl_monitor_info *m = &info[0];
-    assert(strcmp(m->name, "DP-1") == 0);
-    /* The bounds are logical: they divide the mode size by the scale and
-     * follow the transform, so a monitor at 90 degrees is taller than wide. */
-    assert(m->x == 1920 && m->y == 100);
-    assert(m->width == 1080 && m->height == 1920);
-    assert(m->work_x == m->x && m->work_width == m->width);
-    assert(m->work_height == m->height);
-    assert(m->physical_width_mm == 600 && m->physical_height_mm == 340);
-    assert(m->scale == 2.0);
-    assert(m->dpi > 160.0 && m->dpi < 164.0);
-    assert(m->refresh_hz > 59.9 && m->refresh_hz < 60.1);
-    assert(m->orientation == YASL_ORIENTATION_90);
-    assert(!m->primary);
-
-    /* A capacity of one reports both monitors but writes one entry. */
-    struct wl_conn_output *second = add_output(&display, 2, 1);
-    output_geometry(second, NULL, 0, 0, 300, 200, WL_OUTPUT_SUBPIXEL_UNKNOWN,
-                    "make", "model", WL_OUTPUT_TRANSFORM_NORMAL);
-    output_mode(second, NULL, WL_OUTPUT_MODE_CURRENT, 1280, 1024, 0);
-    second->pending_refresh_ns = 1000000000000ull / 75000ull;
-    output_done(second, NULL);
-    assert(poll_monitors(&display.base) == 1);
-    struct yasl_monitor_info one[1];
-    assert(conn_display_monitors(&display.base, one, 1) == 2);
-    assert(one[0].width == 1080 && one[0].height == 1920);
-    assert(conn_display_monitors(&display.base, NULL, 0) == 2);
-
-    /* A done event without a change sends nothing. */
-    output_done(o, NULL);
-    assert(poll_monitors(&display.base) == 0);
-
-    /* A rotation is a change, and the event reports it once. */
-    output_geometry(o, NULL, 1920, 100, 600, 340, WL_OUTPUT_SUBPIXEL_UNKNOWN,
-                    "make", "model", WL_OUTPUT_TRANSFORM_NORMAL);
-    output_done(o, NULL);
-    assert(poll_monitors(&display.base) == 1);
-    assert(conn_display_monitors(&display.base, info, 4) == 2);
-    assert(info[0].orientation == YASL_ORIENTATION_0);
-    /* An upright monitor keeps the mode size in its natural order. */
-    assert(info[0].width == 1920 && info[0].height == 1080);
-
-    yasl_private_events_close(&display.base);
+    test_dynamic_outputs_and_transforms();
+    test_initial_multi_outputs();
     return 0;
 }
