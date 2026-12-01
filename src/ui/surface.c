@@ -317,9 +317,9 @@ static void measure_and_layout(wui_tk_surface *surface) {
     measure_overlays(surface);
 }
 
-static void sync_state_pseudo(wui_tk_surface *surface, wui_tk_widget *widget) {
+static bool sync_state_pseudo(wui_tk_surface *surface, wui_tk_widget *widget) {
     if (!widget || widget->impl.destroyed) {
-        return;
+        return false;
     }
     unsigned current = wui_tk_widget_style_pseudo(widget);
     unsigned own = current & ~(unsigned)widget->impl.style_pseudo_auto;
@@ -339,20 +339,39 @@ static void sync_state_pseudo(wui_tk_surface *surface, wui_tk_widget *widget) {
     }
     unsigned next = own | bits;
     widget->impl.style_pseudo_auto = (uint16_t)bits;
+    bool changed = false;
     if (next != current) {
         wui_tk_widget_set_style_pseudo(widget, next);
+        changed = true;
     }
     for (wui_tk_widget *c = widget->first_child; c; c = c->next_sibling) {
-        sync_state_pseudo(surface, c);
+        if (sync_state_pseudo(surface, c)) {
+            changed = true;
+        }
     }
+    return changed;
+}
+
+static bool subtree_needs_style_apply(
+    const wui_tk_style_context *ctx,
+    const wui_tk_widget *root) {
+    if (!root) {
+        return false;
+    }
+    uint64_t generation = ctx ? ctx->generation : 0u;
+    return !root->impl.style_valid ||
+           root->impl.style_generation != generation ||
+           (root->impl.invalidation & WUI_TK_WIDGET_INVALIDATE_SUBTREE_STYLE) != 0u;
 }
 
 static void animate_styles(wui_tk_surface *surface) {
     uint64_t previous = surface->impl.anim_deadline;
     uint64_t next = 0u;
     if (surface->impl.root) {
-        sync_state_pseudo(surface, surface->impl.root);
-        wui_tk_style_context_apply(&surface->impl.style, surface->impl.root);
+        bool dirty = sync_state_pseudo(surface, surface->impl.root);
+        if (dirty || subtree_needs_style_apply(&surface->impl.style, surface->impl.root)) {
+            wui_tk_style_context_apply(&surface->impl.style, surface->impl.root);
+        }
         next = wui_tk_widget_animate_style(surface->impl.root, surface->impl.now_ms);
     }
     for (size_t i = 0u; i < surface->impl.overlay_count; i++) {
@@ -360,8 +379,10 @@ static void animate_styles(wui_tk_surface *surface) {
         if (!overlay || overlay->impl.destroyed) {
             continue;
         }
-        sync_state_pseudo(surface, overlay);
-        wui_tk_style_context_apply(&surface->impl.style, overlay);
+        bool dirty = sync_state_pseudo(surface, overlay);
+        if (dirty || subtree_needs_style_apply(&surface->impl.style, overlay)) {
+            wui_tk_style_context_apply(&surface->impl.style, overlay);
+        }
         uint64_t child = wui_tk_widget_animate_style(overlay, surface->impl.now_ms);
         if (child && (!next || child < next)) {
             next = child;

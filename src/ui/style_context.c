@@ -179,10 +179,23 @@ static void apply_widget_subtree(
     }
 
     uint64_t generation = context ? context->generation : 0u;
+    wui_tk_css_scale_ctx target_scale = context ? context->scale : (wui_tk_css_scale_ctx){ 0 };
     bool same_sheet = widget->impl.style_generation == generation;
+    bool same_scale =
+        widget->style_scale.dpi_scale == target_scale.dpi_scale &&
+        widget->style_scale.cell_w == target_scale.cell_w &&
+        widget->style_scale.cell_h == target_scale.cell_h;
     bool changed = parent_changed || !widget->impl.style_valid || !same_sheet;
-    wui_tk_css_style before = widget->style;
+    if (!changed && same_scale &&
+        (widget->impl.invalidation & WUI_TK_WIDGET_INVALIDATE_SUBTREE_STYLE) == 0u) {
+        return;
+    }
+    /* Clear before style_changed and child recursion so a restyle triggered by a
+     * callback re-sets the bit for the next pass. */
+    widget->impl.invalidation &= (uint8_t)~WUI_TK_WIDGET_INVALIDATE_SUBTREE_STYLE;
+
     if (changed) {
+        wui_tk_css_style before = widget->style;
         wui_tk_css_element element;
         element_from_widget(widget, &element);
         const wui_tk_css_element *ancestors = NULL;
@@ -215,9 +228,8 @@ static void apply_widget_subtree(
         }
         widget->impl.style_generation = generation;
         widget->impl.style_valid = true;
-    }
-    widget->style_scale = context ? context->scale : (wui_tk_css_scale_ctx){ 0 };
-    if (changed) {
+        widget->style_scale = target_scale;
+
         bool layout = !same_sheet || !wui_tk_css_style_layout_eq(&before, &widget->style);
         wui_tk_widget_invalidate_flags(
             widget,
@@ -225,8 +237,13 @@ static void apply_widget_subtree(
         if (widget->ops && widget->ops->style_changed) {
             widget->ops->style_changed(widget);
         }
+    } else if (!same_scale) {
+        widget->style_scale = target_scale;
     }
 
+    if (!widget->first_child) {
+        return;
+    }
     if (context && reserve_path(context, depth + 1u)) {
         element_from_widget(widget, &context->path[depth]);
         context->path_count = depth + 1u;
@@ -451,14 +468,15 @@ static uint64_t part_context_generation(const wui_tk_widget *widget) {
     return surface ? wui_tk_style_context_generation(&surface->impl.style) : 0u;
 }
 
-wui_tk_css_style wui_tk_widget_part(
+static const wui_tk_css_style g_empty_part_style = { 0 };
+
+const wui_tk_css_style *wui_tk_widget_part_ptr(
     const wui_tk_widget *widget,
     wui_tk_part_id part,
     unsigned pseudo_flags) {
     const char *name = wui_tk_part_name(part);
-    wui_tk_css_style out = { 0 };
     if (!widget) {
-        return out;
+        return &g_empty_part_style;
     }
     uint64_t context = part_context_generation(widget);
     uint64_t style = widget->impl.style_generation;
@@ -466,8 +484,7 @@ wui_tk_css_style wui_tk_widget_part(
     if (!slot) {
         slot = (wui_tk_part_slot *)calloc(1u, sizeof(*slot));
         if (!slot) {
-            resolve_part_style(widget, name, pseudo_flags, &out);
-            return out;
+            return NULL;
         }
         wui_tk_widget *owner = (wui_tk_widget *)widget;
         slot->part = part;
@@ -482,7 +499,22 @@ wui_tk_css_style wui_tk_widget_part(
         slot->style_generation = style;
         slot->valid = true;
     }
-    return slot->style;
+    return &slot->style;
+}
+
+wui_tk_css_style wui_tk_widget_part(
+    const wui_tk_widget *widget,
+    wui_tk_part_id part,
+    unsigned pseudo_flags) {
+    const wui_tk_css_style *cached = wui_tk_widget_part_ptr(widget, part, pseudo_flags);
+    if (cached) {
+        return *cached;
+    }
+    wui_tk_css_style out = { 0 };
+    if (widget) {
+        resolve_part_style(widget, wui_tk_part_name(part), pseudo_flags, &out);
+    }
+    return out;
 }
 
 void wui_tk_widget_part_cache_stale(wui_tk_widget *widget) {

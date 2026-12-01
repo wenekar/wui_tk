@@ -28,7 +28,15 @@ float tb_tab_offset(const wui_tk_tabbar *tb, int32_t index) {
     return tb->state.tabs[index].slide.value;
 }
 
-tb_layout tb_layout_for(const wui_tk_tabbar *tb, int32_t n_tabs, wui_tk_vec2i size) {
+tb_layout tb_layout_for_styles(
+    const wui_tk_tabbar *tb,
+    int32_t n_tabs,
+    wui_tk_vec2i size,
+    tb_base_styles *out_styles,
+    wui_tk_css_style fallbacks[7]) {
+    if (out_styles) {
+        *out_styles = (tb_base_styles){0};
+    }
     if (!tb || n_tabs < 1 || size.x <= 0) {
         return (tb_layout){0};
     }
@@ -36,29 +44,42 @@ tb_layout tb_layout_for(const wui_tk_tabbar *tb, int32_t n_tabs, wui_tk_vec2i si
     const wui_tk_css_scale_ctx *ctx = tb_ctx(tb);
     const tb_parts *p = tb_part();
     wui_tk_grid_text_style text = wui_tk_widget_text_style(ctx);
-    wui_tk_css_style bar = tb_style(tb, p->bar, WUI_TK_CSS_PSEUDO_NONE);
-    wui_tk_css_style idle = tb_style(tb, p->tab, WUI_TK_CSS_PSEUDO_NONE);
-    wui_tk_css_style close = tb_style(tb, p->tab_close, WUI_TK_CSS_PSEUDO_NONE);
-    wui_tk_css_style fresh = tb_style(tb, p->tab_new, WUI_TK_CSS_PSEUDO_NONE);
-    wui_tk_css_style card = tb_style(tb, p->tab_preview, WUI_TK_CSS_PSEUDO_NONE);
-    wui_tk_css_style focus = tb_style(tb, p->tab,
-        WUI_TK_CSS_PSEUDO_FOCUS | WUI_TK_CSS_PSEUDO_FOCUS_VISIBLE);
-    wui_tk_css_style drop = tb_style(tb, p->tab_drop, WUI_TK_CSS_PSEUDO_NONE);
+    const wui_tk_css_style *bar = tb_style_ptr(tb, p->bar, WUI_TK_CSS_PSEUDO_NONE, &fallbacks[0]);
+    const wui_tk_css_style *idle = tb_style_ptr(tb, p->tab, WUI_TK_CSS_PSEUDO_NONE, &fallbacks[1]);
+    const wui_tk_css_style *close =
+        tb_style_ptr(tb, p->tab_close, WUI_TK_CSS_PSEUDO_NONE, &fallbacks[2]);
+    const wui_tk_css_style *fresh =
+        tb_style_ptr(tb, p->tab_new, WUI_TK_CSS_PSEUDO_NONE, &fallbacks[3]);
+    const wui_tk_css_style *card =
+        tb_style_ptr(tb, p->tab_preview, WUI_TK_CSS_PSEUDO_NONE, &fallbacks[4]);
+    const wui_tk_css_style *focus = tb_style_ptr(
+        tb, p->tab, WUI_TK_CSS_PSEUDO_FOCUS | WUI_TK_CSS_PSEUDO_FOCUS_VISIBLE, &fallbacks[5]);
+    const wui_tk_css_style *drop =
+        tb_style_ptr(tb, p->tab_drop, WUI_TK_CSS_PSEUDO_NONE, &fallbacks[6]);
+    if (out_styles) {
+        out_styles->bar = bar;
+        out_styles->idle = idle;
+        out_styles->close = close;
+        out_styles->fresh = fresh;
+        out_styles->card = card;
+        out_styles->focus = focus;
+        out_styles->drop = drop;
+    }
 
-    int32_t css_height = wui_tk_css_ctx_size(ctx, bar.height, 0.0f);
+    int32_t css_height = wui_tk_css_ctx_size(ctx, bar->height, 0.0f);
     tb_layout l = {
         .height = tb_bar_height(tb, css_height, n_tabs),
-        .pad = wui_tk_css_ctx_insets(ctx, bar.padding, 0),
-        .gap = wui_tk_css_ctx_inset(ctx, bar.gap, 0),
-        .radius = wui_tk_css_ctx_size(ctx, idle.border_radius, 0.0f),
-        .preview_radius = wui_tk_css_ctx_size(ctx, card.border_radius, 0.0f),
-        .tab_pad = wui_tk_css_ctx_inset(ctx, idle.padding.edges[3], 0),
-        .close_w = wui_tk_css_ctx_size(ctx, close.width, 0.0f),
-        .close_h = wui_tk_css_ctx_size(ctx, close.height, 0.0f),
-        .close_pad = wui_tk_css_ctx_inset(ctx, close.padding.edges[1], 0),
-        .close_gap = wui_tk_css_ctx_inset(ctx, close.margin.edges[3], 0),
-        .focus_w = wui_tk_css_border_width(&focus, ctx),
-        .stroke_w = wui_tk_css_ctx_size(ctx, drop.border_width, 0.0f),
+        .pad = wui_tk_css_ctx_insets(ctx, bar->padding, 0),
+        .gap = wui_tk_css_ctx_inset(ctx, bar->gap, 0),
+        .radius = wui_tk_css_ctx_size(ctx, idle->border_radius, 0.0f),
+        .preview_radius = wui_tk_css_ctx_size(ctx, card->border_radius, 0.0f),
+        .tab_pad = wui_tk_css_ctx_inset(ctx, idle->padding.edges[3], 0),
+        .close_w = wui_tk_css_ctx_size(ctx, close->width, 0.0f),
+        .close_h = wui_tk_css_ctx_size(ctx, close->height, 0.0f),
+        .close_pad = wui_tk_css_ctx_inset(ctx, close->padding.edges[1], 0),
+        .close_gap = wui_tk_css_ctx_inset(ctx, close->margin.edges[3], 0),
+        .focus_w = wui_tk_css_border_width(focus, ctx),
+        .stroke_w = wui_tk_css_ctx_size(ctx, drop->border_width, 0.0f),
         .fade_w = wui_tk_ctx_px(ctx, WUI_TK_TABBAR_FADE_DP),
         .n_tabs = n_tabs
     };
@@ -75,16 +96,16 @@ tb_layout tb_layout_for(const wui_tk_tabbar *tb, int32_t n_tabs, wui_tk_vec2i si
         inner_h = css_height;
     }
 
-    int32_t tab_height = wui_tk_css_ctx_size(ctx, idle.height, (float)inner_h);
+    int32_t tab_height = wui_tk_css_ctx_size(ctx, idle->height, (float)inner_h);
     if (tab_height > inner_h || tab_height < 1) {
         tab_height = inner_h;
     }
     l.tab_height = tab_height;
 
-    int32_t new_pad_l = wui_tk_css_ctx_inset(ctx, fresh.padding.edges[3], 0);
-    int32_t new_pad_r = wui_tk_css_ctx_inset(ctx, fresh.padding.edges[1], 0);
+    int32_t new_pad_l = wui_tk_css_ctx_inset(ctx, fresh->padding.edges[3], 0);
+    int32_t new_pad_r = wui_tk_css_ctx_inset(ctx, fresh->padding.edges[1], 0);
     l.new_tab_width = text.advance + new_pad_l + new_pad_r;
-    int32_t new_tab_height = wui_tk_css_ctx_size(ctx, fresh.height, (float)tab_height);
+    int32_t new_tab_height = wui_tk_css_ctx_size(ctx, fresh->height, (float)tab_height);
     if (new_tab_height > inner_h || new_tab_height < 1) {
         new_tab_height = tab_height;
     }
@@ -115,6 +136,11 @@ tb_layout tb_layout_for(const wui_tk_tabbar *tb, int32_t n_tabs, wui_tk_vec2i si
     return l;
 }
 
+tb_layout tb_layout_for(const wui_tk_tabbar *tb, int32_t n_tabs, wui_tk_vec2i size) {
+    wui_tk_css_style fallbacks[7];
+    return tb_layout_for_styles(tb, n_tabs, size, NULL, fallbacks);
+}
+
 float tb_tab_width_f(const wui_tk_tabbar *tb, const tb_layout *l, int32_t index) {
     return l->share * tb_open_progress(tb, index);
 }
@@ -128,7 +154,7 @@ static int32_t tb_tab_x(const wui_tk_tabbar *tb, const tb_layout *l, int32_t ind
     float x = (float)l->pad.left;
     for (int32_t i = 0; i < index; i++) {
         float open = tb_open_progress(tb, i);
-        x += tb_tab_width_f(tb, l, i);
+        x += l->share * open;
         x += (float)l->gap * open;
     }
     return (int32_t)roundf(x);
@@ -317,11 +343,16 @@ bool tb_close_rect_at(
     if (!tb || !out || n_tabs < 1 || index < 0 || index >= n_tabs || size.x <= 0) {
         return false;
     }
-    wui_tk_rect2i tab_r = {0};
-    if (!tb_tab_rect_at(tb, n_tabs, size, index, &tab_r)) {
+    tb_layout l = tb_layout_for(tb, n_tabs, size);
+    if (l.height <= 0) {
         return false;
     }
-    tb_layout l = tb_layout_for(tb, n_tabs, size);
+    int32_t x = 0, w = 0;
+    if (!tb_tab_span(tb, &l, n_tabs, size.x, index, &x, &w)) {
+        return false;
+    }
+    int32_t tab_y = l.pad.top + (l.height - l.pad.top - l.pad.bottom - l.tab_height) / 2;
+    wui_tk_rect2i tab_r = wui_tk_rect2i_make(x, tab_y, w, l.tab_height);
     if (tab_r.width < l.close_w + l.close_pad * 2) {
         return false;
     }
@@ -365,9 +396,11 @@ tb_hit tb_hit_at(
 
     for (int32_t i = 0; i < n_tabs; i++) {
         float open = tb_open_progress(tb, i);
-        int32_t tw = tb_tab_width_at(tb, &l, i);
+        float tw_f = l.share * open;
+        int32_t tw = (int32_t)roundf(tw_f);
+        if (tw < 0) tw = 0;
         int32_t cur_x = (int32_t)roundf(base_x);
-        base_x += tb_tab_width_f(tb, &l, i) + (float)l.gap * open;
+        base_x += tw_f + (float)l.gap * open;
 
         int32_t tx = cur_x + (int32_t)roundf(tb_tab_offset(tb, i));
         if (tx >= size.x) {

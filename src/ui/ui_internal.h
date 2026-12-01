@@ -21,17 +21,42 @@ typedef struct wui_tk_box_params {
     uint8_t wrap;
 } wui_tk_box_params;
 
+/* Internal invalidation bit tracking whether a widget or any descendant needs CSS style
+ * resolution. Stored in the unused high bit of wui_tk_widget_impl.invalidation. */
+#define WUI_TK_WIDGET_INVALIDATE_SUBTREE_STYLE ((uint8_t)(1u << 7))
+
 /* Style & part-cache internal helpers (src/ui/style_context.c). */
 const wui_tk_css_sheet *wui_tk_widget_sheet(const struct wui_tk_widget *widget);
+const wui_tk_css_style *wui_tk_widget_part_ptr(
+    const struct wui_tk_widget *widget,
+    wui_tk_part_id part,
+    unsigned pseudo_flags);
+static inline const wui_tk_css_style *wui_tk_widget_part_ref(
+    const struct wui_tk_widget *widget,
+    wui_tk_part_id part,
+    unsigned pseudo_flags,
+    wui_tk_css_style *fallback) {
+    const wui_tk_css_style *p = wui_tk_widget_part_ptr(widget, part, pseudo_flags);
+    if (p) {
+        return p;
+    }
+    *fallback = wui_tk_widget_part(widget, part, pseudo_flags);
+    return fallback;
+}
 void wui_tk_widget_part_cache_stale(struct wui_tk_widget *widget);
 void wui_tk_widget_part_cache_stale_subtree(struct wui_tk_widget *widget);
 void wui_tk_widget_part_cache_free(struct wui_tk_widget *widget);
+
+/* Internal Unicode cell fitting helper returning both byte length and fitted cell count
+ * (src/base/unicode/uax29.c). */
+size_t wui_tk_utf8_fit_cells_ex(wui_tk_str s, int cap_cells, int32_t *out_cells);
 
 struct wui_tk_button;
 /* Sets the checked style state while preserving other button states. */
 void wui_tk_button_set_checked_internal(struct wui_tk_button *button, bool checked);
 
 /* Widget tree internal lifecycle & dispatch helpers (src/ui/widget.c). */
+void wui_tk_widget_mark_style_dirty(struct wui_tk_widget *widget);
 void wui_tk_widget_prepare(struct wui_tk_widget *widget);
 void wui_tk_widget_attach(struct wui_tk_widget *widget, struct wui_tk_surface *surface);
 void wui_tk_widget_detach(struct wui_tk_widget *widget);

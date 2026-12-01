@@ -70,6 +70,14 @@ bool wui_tk_widget_visible(const wui_tk_widget *widget) {
     return widget != NULL;
 }
 
+void wui_tk_widget_mark_style_dirty(wui_tk_widget *widget) {
+    /* Walk all the way to the root because a newly inserted or unhidden child may
+     * already carry the bit while its ancestors cleared theirs in an earlier pass. */
+    for (wui_tk_widget *p = widget; p; p = p->parent) {
+        p->impl.invalidation |= WUI_TK_WIDGET_INVALIDATE_SUBTREE_STYLE;
+    }
+}
+
 void wui_tk_widget_init(
     wui_tk_widget *widget,
     const wui_tk_widget_ops *ops,
@@ -80,7 +88,9 @@ void wui_tk_widget_init(
     memset(widget, 0, sizeof(*widget));
     widget->ops = ops;
     widget->userdata = userdata;
-    widget->impl.invalidation = WUI_TK_WIDGET_INVALIDATE_MEASURE | WUI_TK_WIDGET_INVALIDATE_LAYOUT;
+    widget->impl.invalidation = WUI_TK_WIDGET_INVALIDATE_MEASURE |
+                                WUI_TK_WIDGET_INVALIDATE_LAYOUT |
+                                WUI_TK_WIDGET_INVALIDATE_SUBTREE_STYLE;
     widget->impl.accessibility_id = wui_tk_widget_accessibility_id_allocate();
 }
 
@@ -174,6 +184,7 @@ void wui_tk_widget_set_style_identity(
     else if (old_t == tag_name) widget->impl.owned_tag = old_t;
 
     widget->impl.style_valid = false;
+    wui_tk_widget_mark_style_dirty(widget);
     wui_tk_widget_part_cache_stale_subtree(widget);
     wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_MEASURE);
 }
@@ -205,6 +216,7 @@ wui_tk_status wui_tk_widget_set_identity(
     widget->impl.style_id = id;
     widget->impl.style_tag = tag;
     widget->impl.style_valid = false;
+    wui_tk_widget_mark_style_dirty(widget);
     wui_tk_widget_part_cache_stale_subtree(widget);
     wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_MEASURE);
     return WUI_TK_OK;
@@ -222,6 +234,7 @@ void wui_tk_widget_set_style_pseudo(wui_tk_widget *widget, unsigned pseudo_flags
     }
     widget->impl.style_pseudo = (uint16_t)pseudo_flags;
     widget->impl.style_valid = false;
+    wui_tk_widget_mark_style_dirty(widget);
     wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
 }
 
@@ -232,6 +245,7 @@ unsigned wui_tk_widget_style_pseudo(const wui_tk_widget *widget) {
 void wui_tk_widget_restyle(wui_tk_widget *widget) {
     if (widget) {
         widget->impl.style_valid = false;
+        wui_tk_widget_mark_style_dirty(widget);
     }
 }
 
@@ -332,6 +346,7 @@ void wui_tk_widget_set_hidden(wui_tk_widget *widget, bool hidden) {
     }
     widget->impl.hidden = hidden;
     widget->impl.style_valid = false;
+    wui_tk_widget_mark_style_dirty(widget);
     wui_tk_surface *surface = widget->impl.surface;
     if (hidden && surface) {
         wui_tk_surface_forget(surface, widget);
@@ -520,6 +535,7 @@ bool wui_tk_widget_insert_child(
     child->parent = parent;
     link_child(parent, child, before);
     parent->impl.child_count++;
+    wui_tk_widget_mark_style_dirty(child);
     wui_tk_widget_part_cache_stale_subtree(child);
 
     wui_tk_widget_attach(child, parent->impl.surface);
@@ -623,6 +639,7 @@ static void clear_surface(wui_tk_widget *widget, wui_tk_surface *origin) {
         widget->impl.surface = NULL;
     }
     widget->impl.style_valid = false;
+    widget->impl.invalidation |= WUI_TK_WIDGET_INVALIDATE_SUBTREE_STYLE;
     wui_tk_widget_part_cache_stale(widget);
     for (wui_tk_widget *c = widget->first_child; c; c = c->next_sibling) {
         if (!c->impl.surface || c->impl.surface == origin) {

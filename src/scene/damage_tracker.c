@@ -96,6 +96,31 @@ void wui_tk_damage_track(
         damage_remember(tracker, scene);
         return;
     }
+    if (scene->scope_count == (uint32_t)tracker->count) {
+        int32_t n = tracker->count;
+        bool same_order = true;
+        for (int32_t i = 0; i < n; i++) {
+            if (tracker->records[i].key != scene->scopes[i].key) {
+                same_order = false;
+                break;
+            }
+        }
+        if (same_order) {
+            /* Keys and indices are unchanged, so tracker->slots stays valid and records
+             * update in place without clearing or rebuilding the hash table. */
+            for (int32_t i = 0; i < n; i++) {
+                const wui_tk_scene_scope *sc = &scene->scopes[i];
+                wui_tk_damage_record *rec = &tracker->records[i];
+                if (rec->hash != sc->hash) {
+                    wui_tk_damage_add(out, rec->ink);
+                    wui_tk_damage_add(out, sc->ink);
+                    rec->hash = sc->hash;
+                    rec->ink = sc->ink;
+                }
+            }
+            return;
+        }
+    }
     for (uint32_t i = 0u; i < scene->scope_count; i++) {
         const wui_tk_scene_scope *sc = &scene->scopes[i];
         int32_t j = damage_find_record(tracker, sc->key, (int32_t)i);

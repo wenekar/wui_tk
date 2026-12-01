@@ -143,19 +143,21 @@ static wui_tk_list_metrics compute_metrics(const wui_tk_list *l) {
     const wui_tk_widget *w = &l->widget;
     const wui_tk_css_scale_ctx *scale = &w->style_scale;
     wui_tk_grid_text_style text = wui_tk_widget_text_style(scale);
-    wui_tk_css_style item = wui_tk_widget_part(w, list_parts()->item[0], 0u);
-    wui_tk_css_style sep = wui_tk_widget_part(w, list_parts()->separator, 0u);
+    const list_parts_ids_s *parts = list_parts();
+    wui_tk_css_style item_fb, sep_fb;
+    const wui_tk_css_style *item = wui_tk_widget_part_ref(w, parts->item[0], 0u, &item_fb);
+    const wui_tk_css_style *sep = wui_tk_widget_part_ref(w, parts->separator, 0u, &sep_fb);
     int32_t radius = wui_tk_css_resolve_int(w->style.border_radius, 0.0f, 0.0f, scale, true);
     int32_t min_pad = wui_tk_ctx_px(scale, 4);
-    int32_t thickness = edge_or(sep.height, wui_tk_ctx_px(scale, 1), scale);
+    int32_t thickness = edge_or(sep->height, wui_tk_ctx_px(scale, 1), scale);
     wui_tk_list_metrics m = {
         .scale = *scale,
-        .item_pad = insets_or(item.padding, 3, 8, scale),
-        .sep_margin = insets_or(sep.margin, 4, 6, scale),
+        .item_pad = insets_or(item->padding, 3, 8, scale),
+        .sep_margin = insets_or(sep->margin, 4, 6, scale),
         .cell_w = text.advance,
         .cell_h = text.cell_h,
-        .min_h = edge_or(item.min_height, 0, scale),
-        .gap = edge_or(item.gap, 2 * text.advance, scale),
+        .min_h = edge_or(item->min_height, 0, scale),
+        .gap = edge_or(item->gap, 2 * text.advance, scale),
         .sep_thickness = thickness > 0 ? thickness : 1,
         .edge_pad = radius > min_pad ? radius : min_pad,
         .valid = true
@@ -178,8 +180,41 @@ static bool same_scale(wui_tk_css_scale_ctx a, wui_tk_css_scale_ctx b) {
     return a.dpi_scale == b.dpi_scale && a.cell_w == b.cell_w && a.cell_h == b.cell_h;
 }
 
+typedef struct list_paint_cache {
+    const wui_tk_list *list;
+    uint64_t a11y_id;
+    uint64_t style_gen;
+    uint64_t ctx_gen;
+    uint32_t part_epoch;
+    wui_tk_css_scale_ctx scale;
+    const wui_tk_css_style *item0;
+    const wui_tk_css_style *label0;
+    const wui_tk_css_style *shortcut0;
+    wui_tk_paint_box_style item0_box;
+} list_paint_cache;
+
+static _Thread_local list_paint_cache g_list_paint_cache;
+
+static inline bool list_slot_valid(const wui_tk_css_style *style) {
+    return style != NULL &&
+           ((const wui_tk_part_slot *)((const char *)style -
+                                       offsetof(wui_tk_part_slot, style)))->valid;
+}
+
+static inline uint64_t list_ctx_gen(const wui_tk_widget *w) {
+    const wui_tk_surface *surface = wui_tk_widget_surface(w);
+    return surface ? wui_tk_style_context_generation(&surface->impl.style) : 0u;
+}
+
+static void list_paint_cache_clear(const wui_tk_list *l) {
+    if (g_list_paint_cache.list == l) {
+        g_list_paint_cache.list = NULL;
+    }
+}
+
 static void list_style_changed(wui_tk_widget *widget) {
     wui_tk_list *l = list_of(widget);
+    list_paint_cache_clear(l);
     if (l->state.pinned && l->state.metrics.valid &&
         same_scale(l->state.metrics.scale, widget->style_scale)) {
         return;
@@ -248,6 +283,26 @@ static void list_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint)
         wui_tk_paint_box_shadow(paint, bounds, &box);
     }
     wui_tk_paint_box(paint, bounds, &box, NULL);
+
+    /* Prime default-state row part pointers once per list paint pass so normal rows
+     * skip repeated part-slot list walks and box-style resolution. */
+    const list_parts_ids_s *parts = list_parts();
+    const wui_tk_css_style *item0 = wui_tk_widget_part_ptr(widget, parts->item[0], 0u);
+    const wui_tk_css_style *label0 = wui_tk_widget_part_ptr(widget, parts->label, 0u);
+    if (item0 && label0) {
+        g_list_paint_cache.list = l;
+        g_list_paint_cache.a11y_id = widget->impl.accessibility_id;
+        g_list_paint_cache.style_gen = widget->impl.style_generation;
+        g_list_paint_cache.ctx_gen = list_ctx_gen(widget);
+        g_list_paint_cache.part_epoch = parts->epoch;
+        g_list_paint_cache.scale = *scale;
+        g_list_paint_cache.item0 = item0;
+        g_list_paint_cache.label0 = label0;
+        g_list_paint_cache.shortcut0 = NULL;
+        g_list_paint_cache.item0_box = wui_tk_paint_box_style_of(item0, scale);
+    } else {
+        list_paint_cache_clear(l);
+    }
 }
 
 static const wui_tk_list_row *row_of(const wui_tk_widget *widget) {
@@ -267,15 +322,18 @@ static void row_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint) 
     const wui_tk_list_item *it = &l->state.items[row->index];
     const wui_tk_list_metrics *m = &l->state.metrics;
     const wui_tk_css_scale_ctx *scale = &l->widget.style_scale;
+    const list_parts_ids_s *parts = list_parts();
     wui_tk_rect2i box = wui_tk_paint_bounds(paint);
     if ((it->flags & WUI_TK_LIST_ITEM_SEPARATOR) != 0u) {
-        wui_tk_css_style sep = wui_tk_widget_part(&l->widget, list_parts()->separator, 0u);
+        wui_tk_css_style sep_fb;
+        const wui_tk_css_style *sep =
+            wui_tk_widget_part_ref(&l->widget, parts->separator, 0u, &sep_fb);
         wui_tk_rect2i line = wui_tk_rect2i_apply_insets(box, m->sep_margin);
         line.height = m->sep_thickness;
-        if ((sep.has_flags & WUI_TK_CSS_HAS_BG_COLOR) != 0u && !wui_tk_rect2i_is_empty(line)) {
+        if ((sep->has_flags & WUI_TK_CSS_HAS_BG_COLOR) != 0u && !wui_tk_rect2i_is_empty(line)) {
             wui_tk_paint_rect(
                 paint, line,
-                wui_tk_color_opacity(sep.bg_color, wui_tk_css_effective_opacity(&sep)));
+                wui_tk_color_opacity(sep->bg_color, wui_tk_css_effective_opacity(sep)));
         }
         return;
     }
@@ -287,38 +345,68 @@ static void row_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint) 
     if (l->state.selected == row->index) pseudo |= WUI_TK_CSS_PSEUDO_FOCUS;
     if ((it->flags & WUI_TK_LIST_ITEM_DISABLED) != 0u) pseudo |= WUI_TK_CSS_PSEUDO_DISABLED;
     if ((it->flags & WUI_TK_LIST_ITEM_CHECKED) != 0u) pseudo |= WUI_TK_CSS_PSEUDO_CHECKED;
-    wui_tk_css_style item = wui_tk_widget_part(&l->widget, item_part(it), pseudo);
-    wui_tk_paint_box_style box_style = wui_tk_paint_box_style_of(&item, scale);
-    wui_tk_paint_box(paint, box, &box_style, NULL);
+
+    bool cache_hit = pseudo == 0u &&
+        g_list_paint_cache.list == l &&
+        g_list_paint_cache.a11y_id == l->widget.impl.accessibility_id &&
+        g_list_paint_cache.part_epoch == parts->epoch &&
+        g_list_paint_cache.style_gen == l->widget.impl.style_generation &&
+        g_list_paint_cache.ctx_gen == list_ctx_gen(&l->widget) &&
+        same_scale(g_list_paint_cache.scale, *scale) &&
+        list_slot_valid(g_list_paint_cache.item0) &&
+        list_slot_valid(g_list_paint_cache.label0);
+
+    wui_tk_css_style item_fb;
+    const wui_tk_css_style *item;
+    if (cache_hit && (it->flags & (WUI_TK_LIST_ITEM_SUBMENU | WUI_TK_LIST_ITEM_DISABLED)) == 0u) {
+        item = g_list_paint_cache.item0;
+        wui_tk_paint_box(paint, box, &g_list_paint_cache.item0_box, NULL);
+    } else {
+        item = wui_tk_widget_part_ref(&l->widget, item_part(it), pseudo, &item_fb);
+        wui_tk_paint_box_style box_style = wui_tk_paint_box_style_of(item, scale);
+        wui_tk_paint_box(paint, box, &box_style, NULL);
+    }
     if (l->state.drop_into == row->index &&
         wui_tk_drop_indicator_active(&l->state.drop)) {
-        wui_tk_css_style into = wui_tk_widget_part(&l->widget, list_parts()->drop_into, 0u);
-        wui_tk_paint_box_style into_style = wui_tk_paint_box_style_of(&into, scale);
+        wui_tk_css_style into_fb;
+        const wui_tk_css_style *into =
+            wui_tk_widget_part_ref(&l->widget, parts->drop_into, 0u, &into_fb);
+        wui_tk_paint_box_style into_style = wui_tk_paint_box_style_of(into, scale);
         wui_tk_rect2i vis = wui_tk_rect2i_intersect(drop_local(l, row), box);
         wui_tk_paint_box(paint, vis, &into_style, NULL);
     }
 
     wui_tk_grid_text_style text = { .advance = m->cell_w, .cell_h = m->cell_h };
     int32_t text_y = box.y + (box.height - m->cell_h) / 2;
-    wui_tk_css_style label = wui_tk_widget_part(&l->widget, list_parts()->label, pseudo);
-    wui_tk_color fg = (label.has_flags & WUI_TK_CSS_HAS_TEXT_COLOR) != 0u
-        ? label.text_color
-        : ((item.has_flags & WUI_TK_CSS_HAS_TEXT_COLOR) != 0u
-               ? item.text_color
+    wui_tk_css_style label_fb;
+    const wui_tk_css_style *label = cache_hit
+        ? g_list_paint_cache.label0
+        : wui_tk_widget_part_ref(&l->widget, parts->label, pseudo, &label_fb);
+    wui_tk_color fg = (label->has_flags & WUI_TK_CSS_HAS_TEXT_COLOR) != 0u
+        ? label->text_color
+        : ((item->has_flags & WUI_TK_CSS_HAS_TEXT_COLOR) != 0u
+               ? item->text_color
                : wui_tk_rgba(255u, 255u, 255u, 255u));
-    int32_t shortcut_w = (it->shortcut && it->shortcut[0])
-        ? m->gap + wui_tk_utf8_run_cells(wui_tk_cstr(it->shortcut)) * m->cell_w
-        : 0;
+    bool has_shortcut = it->shortcut != NULL && it->shortcut[0] != '\0';
+    wui_tk_str shortcut_s = has_shortcut ? wui_tk_cstr(it->shortcut) : wui_tk_str_from(NULL, 0u);
+    int32_t shortcut_text_w = has_shortcut ? wui_tk_utf8_run_cells(shortcut_s) * m->cell_w : 0;
+    int32_t shortcut_w = has_shortcut ? m->gap + shortcut_text_w : 0;
     int32_t avail = box.width - m->item_pad.left - m->item_pad.right - shortcut_w;
     int32_t cap = (m->cell_w > 0 && avail > 0) ? (avail / m->cell_w) : 0;
     size_t total = strlen(it->label);
     wui_tk_str label_s = wui_tk_str_from(it->label, total);
-    size_t label_len = cap > 0 ? wui_tk_utf8_fit_cells(label_s, cap) : 0u;
+    int32_t label_cells = 0;
+    size_t label_len = cap > 0 ? wui_tk_utf8_fit_cells_ex(label_s, cap, &label_cells) : 0u;
     bool ellipsis = label_len < total && cap > 0;
     if (ellipsis) {
-        label_len = cap > 1 ? wui_tk_utf8_fit_cells(label_s, cap - 1) : 0u;
+        if (cap > 1) {
+            label_len = wui_tk_utf8_fit_cells_ex(label_s, cap - 1, &label_cells);
+        } else {
+            label_len = 0u;
+            label_cells = 0;
+        }
     }
-    int32_t label_w = wui_tk_utf8_run_cells(wui_tk_str_from(it->label, label_len)) * m->cell_w;
+    int32_t label_w = label_cells * m->cell_w;
     wui_tk_rect2i label_box = wui_tk_rect2i_make(
         box.x + m->item_pad.left, text_y, label_w, m->cell_h);
     if (label_len > 0u) {
@@ -332,24 +420,38 @@ static void row_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint) 
     if (wui_tk_drop_indicator_active(&l->state.drop) && l->state.drop_into < 0) {
         wui_tk_rect2i vis = wui_tk_rect2i_intersect(drop_local(l, row), box);
         if (!wui_tk_rect2i_is_empty(vis)) {
-            wui_tk_css_style line = wui_tk_widget_part(&l->widget, list_parts()->drop, 0u);
-            wui_tk_color color = (line.has_flags & WUI_TK_CSS_HAS_BG_COLOR) != 0u
-                ? line.bg_color : wui_tk_rgba(0x89u, 0xB4u, 0xFAu, 0xFFu);
-            color = wui_tk_color_opacity(color, wui_tk_css_effective_opacity(&line));
+            wui_tk_css_style line_fb;
+            const wui_tk_css_style *line =
+                wui_tk_widget_part_ref(&l->widget, parts->drop, 0u, &line_fb);
+            wui_tk_color color = (line->has_flags & WUI_TK_CSS_HAS_BG_COLOR) != 0u
+                ? line->bg_color : wui_tk_rgba(0x89u, 0xB4u, 0xFAu, 0xFFu);
+            color = wui_tk_color_opacity(color, wui_tk_css_effective_opacity(line));
             wui_tk_paint_rect(paint, vis, color);
         }
     }
-    if (!it->shortcut || !it->shortcut[0]) {
+    if (!has_shortcut) {
         return;
     }
-    wui_tk_css_style sc = wui_tk_widget_part(&l->widget, list_parts()->shortcut, pseudo);
-    int32_t width = wui_tk_utf8_run_cells(wui_tk_cstr(it->shortcut)) * m->cell_w;
+    wui_tk_css_style sc_fb;
+    const wui_tk_css_style *sc;
+    if (cache_hit) {
+        if (!list_slot_valid(g_list_paint_cache.shortcut0)) {
+            g_list_paint_cache.shortcut0 = wui_tk_widget_part_ptr(&l->widget, parts->shortcut, 0u);
+        }
+        sc = g_list_paint_cache.shortcut0
+            ? g_list_paint_cache.shortcut0
+            : wui_tk_widget_part_ref(&l->widget, parts->shortcut, 0u, &sc_fb);
+    } else {
+        sc = wui_tk_widget_part_ref(&l->widget, parts->shortcut, pseudo, &sc_fb);
+    }
     wui_tk_paint_text(
         paint,
-        wui_tk_rect2i_make(box.x + box.width - m->item_pad.right - width, text_y, width, m->cell_h),
+        wui_tk_rect2i_make(
+            box.x + box.width - m->item_pad.right - shortcut_text_w,
+            text_y, shortcut_text_w, m->cell_h),
         text,
-        (sc.has_flags & WUI_TK_CSS_HAS_TEXT_COLOR) != 0u ? sc.text_color : fg,
-        wui_tk_cstr(it->shortcut));
+        (sc->has_flags & WUI_TK_CSS_HAS_TEXT_COLOR) != 0u ? sc->text_color : fg,
+        shortcut_s);
 }
 
 static void row_debug_parts(const wui_tk_widget *widget, wui_tk_debug_parts *out) {
@@ -496,9 +598,11 @@ static void drop_at(wui_tk_list *l, wui_tk_vec2i pos) {
         return;
     }
     const wui_tk_css_scale_ctx *scale = &l->widget.style_scale;
-    wui_tk_css_style mark = wui_tk_widget_part(&l->widget, list_parts()->drop, 0u);
+    wui_tk_css_style mark_fb;
+    const wui_tk_css_style *mark =
+        wui_tk_widget_part_ref(&l->widget, list_parts()->drop, 0u, &mark_fb);
     int32_t thickness = wui_tk_css_ctx_size(
-        scale, mark.height, (float)wui_tk_ctx_px(scale, 2));
+        scale, mark->height, (float)wui_tk_ctx_px(scale, 2));
     wui_tk_drop_indicator next = {0};
     int32_t slot = -1;
     int32_t into = -1;
@@ -685,14 +789,16 @@ static wui_tk_cursor list_cursor(const wui_tk_widget *widget, wui_tk_vec2i pos) 
     if (index < 0 || index >= l->state.n) {
         return WUI_TK_CURSOR_AUTO;
     }
-    wui_tk_css_style style = wui_tk_widget_part(
-        widget, list_parts()->item[0], WUI_TK_CSS_PSEUDO_HOVER);
-    return (style.has_flags & WUI_TK_CSS_HAS_CURSOR) != 0u
-        ? (wui_tk_cursor)style.cursor : WUI_TK_CURSOR_HAND;
+    wui_tk_css_style style_fb;
+    const wui_tk_css_style *style = wui_tk_widget_part_ref(
+        widget, list_parts()->item[0], WUI_TK_CSS_PSEUDO_HOVER, &style_fb);
+    return (style->has_flags & WUI_TK_CSS_HAS_CURSOR) != 0u
+        ? (wui_tk_cursor)style->cursor : WUI_TK_CURSOR_HAND;
 }
 
 static void list_destroy(wui_tk_widget *widget) {
     wui_tk_list *l = list_of(widget);
+    list_paint_cache_clear(l);
     free_rows(l);
     free_items(l);
     l->state.n = 0;
