@@ -75,6 +75,18 @@ int main(void)
         struct yasl_private_event event;
         while (yasl_private_display_poll_event(yasl_private_surface_display(surface), &event)) {}
 
+        /* AppKit queries surrounding text in UTF-16 units. A query inside
+         * the emoji returns the entire character and its document range. */
+        NSRange actual;
+        NSAttributedString *part = [view attributedSubstringForProposedRange:NSMakeRange(2, 1)
+                                                                  actualRange:&actual];
+        assert([part.string isEqualToString:@"😀"] && NSEqualRanges(actual, NSMakeRange(1, 2)));
+        part = [view attributedSubstringForProposedRange:NSMakeRange(3, NSUIntegerMax)
+                                             actualRange:&actual];
+        assert([part.string isEqualToString:@"B"] && NSEqualRanges(actual, NSMakeRange(3, 1)));
+        assert(![view attributedSubstringForProposedRange:NSMakeRange(NSNotFound, 1)
+                                              actualRange:&actual] && actual.location == NSNotFound);
+
         InputSample *sample = [InputSample new];
         NSEvent *native = (NSEvent *)sample;
         sample.type = NSEventTypeKeyUp;
