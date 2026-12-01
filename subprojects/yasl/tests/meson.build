@@ -139,6 +139,11 @@ if get_option('integration_tests')
             test('reconnect-wayland', python, args: [files('helpers/run_reconnect.py'), weston, reconnect], timeout: 60)
         endif
     elif has_cocoa
+        if get_option('cocoa_picker_test')
+            picker = executable('yasl-picker-cocoa-test', 'cocoa/test_picker.m',
+                include_directories: inc, dependencies: yasl_dep)
+            test('picker-cocoa', picker, timeout: 30, is_parallel: false)
+        endif
         test('surface-cocoa', integration, args: ['cocoa'], timeout: 30, is_parallel: false)
         foreach unit : ['native', 'ownership', 'keyboard', 'tablet', 'cursor', 'pacing', 'software-stage', 'drop', 'mixed_scale']
             extension = unit == 'native' ? '.c' : '.m'

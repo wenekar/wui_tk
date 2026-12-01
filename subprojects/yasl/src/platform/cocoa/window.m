@@ -2143,16 +2143,14 @@ static void push_composition(struct cocoa_surface *w, const char *text, int begi
                                                          actualRange:(nullable NSRangePointer)actualRange
 {
     struct cocoa_surface *w = self.surface;
-    if (!w || !w->base.text_input_active || range.location == NSNotFound) return nil;
-    NSString *surrounding = [NSString stringWithUTF8String:w->base.text_surrounding ?: ""];
-    if (!surrounding || range.location >= surrounding.length) return nil;
-    NSUInteger avail = surrounding.length - range.location;
-    NSUInteger len = range.length < avail ? range.length : avail;
-    if (len == 0) return nil;
-    NSRange clamped = NSMakeRange(range.location, len);
-    if (actualRange) *actualRange = clamped;
-    return [[[NSAttributedString alloc]
-        initWithString:[surrounding substringWithRange:clamped]] autorelease];
+    if (actualRange) *actualRange = NSMakeRange(NSNotFound, 0);
+    if (!w || !w->base.text_input_active) return nil;
+    NSString *text = [NSString stringWithUTF8String:w->base.text_surrounding ?: ""];
+    if (range.location >= text.length || !range.length) return nil;
+    range.length = MIN(range.length, text.length - range.location);
+    range = [text rangeOfComposedCharacterSequencesForRange:range];
+    if (actualRange) *actualRange = range;
+    return [[[NSAttributedString alloc] initWithString:[text substringWithRange:range]] autorelease];
 }
 - (NSArray<NSAttributedStringKey> *)validAttributesForMarkedText { return @[]; }
 - (NSRect)firstRectForCharacterRange:(NSRange)range actualRange:(nullable NSRangePointer)actualRange
