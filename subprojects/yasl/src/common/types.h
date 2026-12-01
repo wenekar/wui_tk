@@ -403,7 +403,9 @@ struct yasl_private_pointer_event {
     /** MOTION: device-pixel movement since the previous sample on this surface.
      * Unbounded under YASL_PRIVATE_POINTER_RELATIVE; zero after enter, leave, or reset. */
     struct yasl_private_vector2d delta;
-    /** MOTION: unaccelerated movement when the device reports it; zero otherwise. */
+    /** MOTION: scale-independent unaccelerated device movement when the device
+     * reports raw motion; zero otherwise. YASL delivers unaccel without dividing
+     * by the surface scale. */
     struct yasl_private_vector2d unaccel;
     double precise_x, precise_y;
     /** Surface-relative device-pixel position. Frozen while YASL_PRIVATE_POINTER_RELATIVE is locked. */

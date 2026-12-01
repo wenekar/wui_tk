@@ -117,25 +117,29 @@ static void test_relative_lock_lifecycle(void)
 
     /* Once locked, relative motion uses unaccelerated deltas with frozen position. */
     assert(mc_send_locked_pointer_locked(mc, lock1));
+    uint64_t t_before = yasl_time_ns();
     assert(mc_send_relative_motion(mc, 0, 2000, 3.5, -2.0, 3.5, -2.0));
     assert(mc_send_relative_motion(mc, 0, 3000, 1000.0, 0.0, 1000.0, 0.0));
     assert(mc_send_relative_motion(mc, 0, 4000, 9.0, 4.0, 1.5, -2.5));
 
-    assert(mc_wait_event(&ev, YASL_EVENT_POINTER, 0));
-    assert(ev.action == YASL_POINTER_MOVE);
-    assert(ev.x == 7.0 && ev.y == 5.0);
-    assert(fabs(ev.pointer.dx - 3.5) < 1e-3 && fabs(ev.pointer.dy - (-2.0)) < 1e-3);
-    assert(ev.time_ns == 2000000ull);
+    yasl_event ev1, ev2, ev3;
+    assert(mc_wait_event(&ev1, YASL_EVENT_POINTER, 0));
+    assert(ev1.action == YASL_POINTER_MOVE);
+    assert(ev1.x == 7.0 && ev1.y == 5.0);
+    assert(ev1.pointer.dx == 3.5 && ev1.pointer.dy == -2.0);
+    assert(ev1.time_ns >= t_before && ev1.time_ns <= yasl_time_ns());
 
-    assert(mc_wait_event(&ev, YASL_EVENT_POINTER, 0));
-    assert(ev.action == YASL_POINTER_MOVE);
-    assert(ev.x == 7.0 && ev.y == 5.0);
-    assert(fabs(ev.pointer.dx - 1000.0) < 1e-3 && fabs(ev.pointer.dy) < 1e-3);
+    assert(mc_wait_event(&ev2, YASL_EVENT_POINTER, 0));
+    assert(ev2.action == YASL_POINTER_MOVE);
+    assert(ev2.x == 7.0 && ev2.y == 5.0);
+    assert(ev2.pointer.dx == 1000.0 && ev2.pointer.dy == 0.0);
+    assert(ev2.time_ns - ev1.time_ns == 1000000ull);
 
-    assert(mc_wait_event(&ev, YASL_EVENT_POINTER, 0));
-    assert(ev.action == YASL_POINTER_MOVE);
-    assert(ev.x == 7.0 && ev.y == 5.0);
-    assert(fabs(ev.pointer.dx - 1.5) < 1e-3 && fabs(ev.pointer.dy - (-2.5)) < 1e-3);
+    assert(mc_wait_event(&ev3, YASL_EVENT_POINTER, 0));
+    assert(ev3.action == YASL_POINTER_MOVE);
+    assert(ev3.x == 7.0 && ev3.y == 5.0);
+    assert(ev3.pointer.dx == 1.5 && ev3.pointer.dy == -2.5);
+    assert(ev3.time_ns - ev2.time_ns == 1000000ull);
 
     /* Deactivation returns to absolute motion without destroying the lock object. */
     assert(mc_send_locked_pointer_unlocked(mc, lock1));
@@ -275,10 +279,69 @@ static void test_two_seat_lock_transfer(void)
     mc_stop(mc);
 }
 
+static void test_fractional_scale_unaccel_exact(void)
+{
+    struct mc *mc = mc_start(NULL);
+    assert(mc != NULL);
+    assert(mc_init_yasl(mc, NULL) == 0);
+
+    yasl_surface *surf = create_window();
+    struct mc_seat_info si;
+    assert(mc_wait_seat(mc, 0, MC_SEAT_HAS_POINTER | MC_SEAT_HAS_REL_POINTER, 0, &si));
+    uint32_t surf_id = mc_surface_id(surf);
+    assert(surf_id != 0);
+
+    /* Apply a non-power-of-two fractional scale (4/3) to verify that YASL
+     * preserves exact unaccelerated deltas without scaling and ignores
+     * accelerated dx/dy values. */
+    struct mc_surface_info sinfo;
+    assert(mc_get_surface(mc, surf_id, &sinfo));
+    assert(sinfo.frac_scale_id != 0);
+    assert(mc_send_fractional_scale(mc, sinfo.frac_scale_id, 160));
+    yasl_event ev;
+    double expected_scale = 160.0 / 120.0;
+    do {
+        assert(mc_wait_event(&ev, YASL_EVENT_WINDOW, 0));
+    } while (fabs(ev.window.scale - expected_scale) > 1e-6);
+    assert(fabs(yasl_surface_get_info(surf).scale - expected_scale) < 1e-6);
+    mc_drain_events(NULL, 0, 0);
+
+    assert(mc_send_pointer_enter(mc, 0, mc_next_serial(mc), surf_id, 9.0, 12.0));
+    assert(mc_send_pointer_frame(mc, 0));
+    assert(mc_wait_event(&ev, YASL_EVENT_POINTER, 0));
+    assert(ev.action == YASL_POINTER_MOVE);
+
+    uint64_t seq = mc_req_seq(mc);
+    assert(yasl_surface_set_cursor(surf, YASL_CURSOR_LOCKED) == 0);
+    mc_display_flush(surf);
+    assert(mc_wait_request(mc, MC_OBJ_PTR_CONSTRAINTS, MC_OP_PTR_CONSTRAINTS_LOCK_POINTER,
+                           seq, 0, NULL));
+    assert(mc_display_roundtrip(surf) == 0);
+
+    assert(mc_get_seat(mc, 0, &si));
+    assert(si.active_lock_id != 0);
+    assert(mc_send_locked_pointer_locked(mc, si.active_lock_id));
+
+    assert(mc_send_relative_motion(mc, 0, 10000, 11.5, -6.25, 3.25, -1.75));
+    assert(mc_wait_event(&ev, YASL_EVENT_POINTER, 0));
+    assert(ev.action == YASL_POINTER_MOVE);
+    assert(ev.pointer.dx == 3.25 && ev.pointer.dy == -1.75);
+
+    assert(mc_send_relative_motion(mc, 0, 11000, 0.0, 0.0, 0.0, 0.0));
+    assert(mc_wait_event(&ev, YASL_EVENT_POINTER, 0));
+    assert(ev.action == YASL_POINTER_MOVE);
+    assert(ev.pointer.dx == 0.0 && ev.pointer.dy == 0.0);
+
+    assert(yasl_surface_destroy(surf) == 0);
+    assert(yasl_shutdown() == 0);
+    mc_stop(mc);
+}
+
 int main(void)
 {
     test_missing_protocols();
     test_relative_lock_lifecycle();
     test_two_seat_lock_transfer();
+    test_fractional_scale_unaccel_exact();
     return 0;
 }

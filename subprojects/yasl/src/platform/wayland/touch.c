@@ -33,7 +33,7 @@ static void touch_down(void *data, struct wl_touch *touch, uint32_t serial, uint
 {
     (void)touch;
     struct seat *s = data;
-    s->event_time_ns = YASL_PRIVATE_MS_TO_NS(time);
+    s->event_time_ns = seat_time_ms_to_ns(s, time);
     struct wayland_surface *w = surface ?
         (struct wayland_surface *)wl_surface_get_user_data(surface) : NULL;
     if (!w || touch_find(s, id)) return;
@@ -55,7 +55,7 @@ static void touch_up(void *data, struct wl_touch *touch, uint32_t serial, uint32
 {
     (void)touch; (void)serial;
     struct seat *s = data;
-    s->event_time_ns = YASL_PRIVATE_MS_TO_NS(time);
+    s->event_time_ns = seat_time_ms_to_ns(s, time);
     struct touch_point *p = touch_find(s, id);
     if (p) p->up = true;
 }
@@ -65,7 +65,7 @@ static void touch_motion(void *data, struct wl_touch *touch, uint32_t time, int3
 {
     (void)touch;
     struct seat *s = data;
-    s->event_time_ns = YASL_PRIVATE_MS_TO_NS(time);
+    s->event_time_ns = seat_time_ms_to_ns(s, time);
     struct touch_point *p = touch_find(s, id);
     if (!p) return;
     p->x = wl_fixed_to_double(x);

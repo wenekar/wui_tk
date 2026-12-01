@@ -395,7 +395,7 @@ static void keyboard_key(void *data, struct wl_keyboard *keyboard,
     struct seat *s = data;
     struct wayland_surface *w = s->keyboard_focus;
     if (!w) return;
-    uint64_t time_ns = YASL_PRIVATE_MS_TO_NS(time);
+    uint64_t time_ns = seat_time_ms_to_ns(s, time);
     seat_note_input(s, serial);
     if (state == WL_KEYBOARD_KEY_STATE_RELEASED) {
         if (s->repeat_held && key == s->repeat_key) keyboard_repeat_stop(s);

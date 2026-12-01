@@ -10,6 +10,65 @@ void seat_note_input(struct seat *s, uint32_t serial)
     s->conn->active_seat = s;
 }
 
+/* wayland.xml defines 32-bit millisecond timestamps with an unspecified base
+ * that wraps every 2^32 ms, and relative-pointer-unstable-v1.xml defines
+ * 64-bit microsecond timestamps with an unspecified base. YASL anchors each
+ * seat stream to CLOCK_MONOTONIC to preserve compositor inter-event deltas
+ * across 32-bit wraparound and re-anchors on large clock discontinuities. */
+#define SEAT_TIME_MAX_DRIFT_NS 60000000000ull
+
+static uint64_t seat_time_advance(uint64_t last_mono_ns, int64_t dns, uint64_t now)
+{
+    uint64_t candidate;
+    if (dns < 0) {
+        uint64_t mag = (uint64_t)(-(dns + 1)) + 1ull;
+        if (mag >= last_mono_ns) return now;
+        candidate = last_mono_ns - mag;
+    } else {
+        if ((uint64_t)dns > UINT64_MAX - last_mono_ns) return now;
+        candidate = last_mono_ns + (uint64_t)dns;
+    }
+    uint64_t diff = candidate >= now ? candidate - now : now - candidate;
+    return diff > SEAT_TIME_MAX_DRIFT_NS ? now : candidate;
+}
+
+uint64_t seat_time_ms_to_ns(struct seat *s, uint32_t time_ms)
+{
+    if (!s || time_ms == 0) return 0;
+    uint64_t now = yasl_private_loop_now_ns();
+    if (!s->has_ms_epoch) {
+        s->has_ms_epoch = true;
+        s->last_ms = time_ms;
+        s->last_ms_mono_ns = now;
+        return now;
+    }
+    int32_t dms = (int32_t)(time_ms - s->last_ms);
+    int64_t dns = (int64_t)dms * 1000000ll;
+    s->last_ms = time_ms;
+    s->last_ms_mono_ns = seat_time_advance(s->last_ms_mono_ns, dns, now);
+    return s->last_ms_mono_ns;
+}
+
+uint64_t seat_time_us_to_ns(struct seat *s, uint64_t time_us)
+{
+    if (!s || time_us == 0) return 0;
+    uint64_t now = yasl_private_loop_now_ns();
+    if (!s->has_us_epoch) {
+        s->has_us_epoch = true;
+        s->last_us = time_us;
+        s->last_us_mono_ns = now;
+        return now;
+    }
+    int64_t dus = (int64_t)(time_us - s->last_us);
+    s->last_us = time_us;
+    if (dus > INT64_MAX / 1000 || dus < INT64_MIN / 1000) {
+        s->last_us_mono_ns = now;
+        return now;
+    }
+    s->last_us_mono_ns = seat_time_advance(s->last_us_mono_ns, dus * 1000ll, now);
+    return s->last_us_mono_ns;
+}
+
 static bool seat_has_held_press(const struct seat *s)
 {
     if (!s) return false;

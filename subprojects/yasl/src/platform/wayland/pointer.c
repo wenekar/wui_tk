@@ -130,7 +130,7 @@ static void pointer_motion(void *data, struct wl_pointer *pointer, uint32_t time
     struct seat *s = data;
     struct wayland_surface *w = s->pointer_focus;
     if (!w) return;
-    s->event_time_ns = YASL_PRIVATE_MS_TO_NS(time);
+    s->event_time_ns = seat_time_ms_to_ns(s, time);
     s->pointer_precise = device_precise(w, surface_x, surface_y);
     s->pointer_pos = device_round(s->pointer_precise);
     s->motion_pending = true;
@@ -144,7 +144,7 @@ static void pointer_button(void *data, struct wl_pointer *pointer, uint32_t seri
     struct seat *s = data;
     struct wayland_surface *w = s->pointer_focus;
     if (unlikely(!w)) return;
-    s->event_time_ns = YASL_PRIVATE_MS_TO_NS(time);
+    s->event_time_ns = seat_time_ms_to_ns(s, time);
 
     /* Keep BTN_FORWARD and BTN_BACK distinct from BTN_EXTRA and BTN_SIDE so
      * releasing one physical button does not clear another held button bit. */
@@ -178,7 +178,7 @@ static void pointer_axis(void *data, struct wl_pointer *pointer, uint32_t time,
     (void)pointer;
     struct seat *s = data;
     if (unlikely(!s->pointer_focus)) return;
-    s->event_time_ns = YASL_PRIVATE_MS_TO_NS(time);
+    s->event_time_ns = seat_time_ms_to_ns(s, time);
     double v = wl_fixed_to_double(value);
     if (likely(axis < 2)) {
         s->axis[axis] += v;
@@ -201,7 +201,7 @@ static void pointer_axis_stop(void *d, struct wl_pointer *p, uint32_t time, uint
     /* A stop ends a gesture, not the offsets already received in this frame. */
     (void)p; (void)axis;
     struct seat *s = d;
-    s->event_time_ns = YASL_PRIVATE_MS_TO_NS(time);
+    s->event_time_ns = seat_time_ms_to_ns(s, time);
     s->axis_stop_pending = true;
 }
 
@@ -318,15 +318,15 @@ static void relative_motion(void *data, struct zwp_relative_pointer_v1 *pointer,
     struct wayland_surface *w = s->pointer_focus;
     /* Unlocked movement arrives as wl_pointer.motion; the queue derives its delta. */
     if (!w || !w->pointer_locked || w->lock_seat != s) return;
-    s->event_time_ns = (((uint64_t)utime_hi << 32) | utime_lo) * 1000;
+    s->event_time_ns = seat_time_us_to_ns(s, ((uint64_t)utime_hi << 32) | utime_lo);
     flush_pending_motion(s, w);
-    /* A locked cursor reports raw input, as X11 and Cocoa do. Compositor
-     * pointer acceleration applies to the absolute position, which stays fixed. */
+    /* A locked cursor reports unaccelerated device deltas instead of accelerated
+     * surface motion; populating unaccel preserves exact values regardless of
+     * surface scale. */
     push_pointer(s, w, YASL_PRIVATE_EVENT_POINTER_MOTION, (struct yasl_private_pointer_event){
         .pos = s->pointer_pos, .precise_x = s->pointer_precise.x,
         .precise_y = s->pointer_precise.y, .precise_position = true,
-        .delta = {wl_fixed_to_double(dx_unaccel) * w->scale_factor,
-                  wl_fixed_to_double(dy_unaccel) * w->scale_factor},
+        .unaccel = {wl_fixed_to_double(dx_unaccel), wl_fixed_to_double(dy_unaccel)},
     });
 }
 

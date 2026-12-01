@@ -209,6 +209,9 @@ struct seat {
     uint64_t repeat_started_ns;
     /* Time of the last compositor input event. Zero means no source time. */
     uint64_t event_time_ns;
+    uint64_t last_ms_mono_ns;
+    uint64_t last_us;
+    uint64_t last_us_mono_ns;
     struct wayland_surface *pointer_focus;
     struct wayland_surface *keyboard_focus;
     struct wayland_surface *tablet_focus;
@@ -252,6 +255,7 @@ struct seat {
     uint32_t key_consumed_mods[KEY_CNT];
     uint32_t press_serial;
     uint32_t pointer_serial;
+    uint32_t last_ms;
     int cursor_shape;
     struct yasl_private_pointer_pen pen;
     int tool_wheel;
@@ -272,6 +276,8 @@ struct seat {
     bool tool_motion;
     bool touch_pressed;
     bool touch_scrolling;
+    bool has_ms_epoch;
+    bool has_us_epoch;
 };
 
 #include "common/input.h"
@@ -608,6 +614,8 @@ void seat_bind(struct wayland_display *c, struct wl_registry *registry,
 bool seat_remove(struct wayland_display *c, uint32_t name);
 void seat_destroy(struct seat *s);
 void seat_note_input(struct seat *s, uint32_t serial);
+uint64_t seat_time_ms_to_ns(struct seat *s, uint32_t time_ms);
+uint64_t seat_time_us_to_ns(struct seat *s, uint64_t time_us);
 uint32_t seat_held_press_serial(const struct seat *s);
 void seat_clear_press_if_idle(struct seat *s);
 void seat_ensure_text_input(struct seat *s);

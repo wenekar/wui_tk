@@ -38,14 +38,17 @@ int main(void)
     assert(mc_wait_event(&ev, YASL_EVENT_POINTER, 0));
     assert(ev.action == YASL_POINTER_MOVE);
 
-    /* Pointer motion preserves the compositor millisecond timestamp in nanoseconds. */
+    /* The first millisecond timestamp anchors the seat stream to CLOCK_MONOTONIC. */
+    uint64_t before = yasl_time_ns();
     assert(mc_send_pointer_motion(mc, 0, 1234, 3.0, 4.0));
     assert(mc_send_pointer_frame(mc, 0));
     assert(mc_wait_event(&ev, YASL_EVENT_POINTER, 0));
+    uint64_t after = yasl_time_ns();
     assert(ev.surface == surf && ev.action == YASL_POINTER_MOVE);
-    assert(ev.time_ns == 1234000000ull);
+    assert(ev.time_ns >= before && ev.time_ns <= after);
+    const uint64_t base_ns = ev.time_ns;
 
-    /* A press and release in the same frame keep their individual timestamps. */
+    /* A press and release in the same frame preserve their individual deltas. */
     assert(mc_send_pointer_button(mc, 0, mc_next_serial(mc), 2000, BTN_LEFT,
                                   WL_POINTER_BUTTON_STATE_PRESSED));
     assert(mc_send_pointer_button(mc, 0, mc_next_serial(mc), 3000, BTN_LEFT,
@@ -53,31 +56,20 @@ int main(void)
     assert(mc_send_pointer_frame(mc, 0));
 
     assert(mc_wait_event(&ev, YASL_EVENT_POINTER, 0));
-    assert(ev.action == YASL_POINTER_DOWN && ev.time_ns == 2000000000ull);
+    assert(ev.action == YASL_POINTER_DOWN);
+    assert(ev.time_ns - base_ns == (2000ull - 1234ull) * 1000000ull);
     assert(mc_wait_event(&ev, YASL_EVENT_POINTER, 0));
-    assert(ev.action == YASL_POINTER_UP && ev.time_ns == 3000000000ull);
+    assert(ev.action == YASL_POINTER_UP);
+    assert(ev.time_ns - base_ns == (3000ull - 1234ull) * 1000000ull);
 
-    /* Scroll offsets keep the timestamp of the axis event in their frame. */
+    /* Scroll offsets preserve the compositor axis timestamp delta. */
     assert(mc_send_pointer_axis(mc, 0, 4000, WL_POINTER_AXIS_VERTICAL_SCROLL, 10.0));
     assert(mc_send_pointer_frame(mc, 0));
     assert(mc_wait_event(&ev, YASL_EVENT_SCROLL, 0));
-    assert(ev.surface == surf && ev.time_ns == 4000000000ull);
+    assert(ev.surface == surf);
+    assert(ev.time_ns - base_ns == (4000ull - 1234ull) * 1000000ull);
 
-    /* High 32-bit compositor millisecond timestamps widen to 64-bit nanoseconds
-     * without 32-bit multiplication overflow. */
-    const uint32_t high_ms = 0xfffffff0u;
-    assert(mc_send_pointer_motion(mc, 0, high_ms, 5.0, 6.0));
-    assert(mc_send_pointer_frame(mc, 0));
-    assert(mc_wait_event(&ev, YASL_EVENT_POINTER, 0));
-    assert(ev.action == YASL_POINTER_MOVE);
-    assert(ev.time_ns == (uint64_t)high_ms * 1000000ull);
-
-    assert(mc_send_pointer_motion(mc, 0, 15u, 6.0, 7.0));
-    assert(mc_send_pointer_frame(mc, 0));
-    assert(mc_wait_event(&ev, YASL_EVENT_POINTER, 0));
-    assert(ev.action == YASL_POINTER_MOVE && ev.time_ns == 15000000ull);
-
-    /* Keyboard key and text events keep their compositor millisecond timestamps. */
+    /* Keyboard key and text events preserve compositor inter-event deltas. */
     assert(mc_send_keyboard_keymap_rmlvo(mc, 0, NULL, NULL, "us", NULL, NULL));
     assert(mc_send_keyboard_enter(mc, 0, mc_next_serial(mc), surf_id, NULL, 0));
     assert(mc_send_keyboard_key(mc, 0, mc_next_serial(mc), 5500, KEY_A,
@@ -87,33 +79,36 @@ int main(void)
 
     assert(mc_wait_event(&ev, YASL_EVENT_KEY, 0));
     assert(ev.surface == surf && ev.action == YASL_KEY_PRESS);
-    assert(ev.time_ns == 5500000000ull);
+    assert(ev.time_ns - base_ns == (5500ull - 1234ull) * 1000000ull);
 
     assert(mc_wait_event(&ev, YASL_EVENT_TEXT, 0));
     assert(ev.surface == surf && ev.text != NULL && strcmp(ev.text, "a") == 0);
-    assert(ev.time_ns == 5500000000ull);
+    assert(ev.time_ns - base_ns == (5500ull - 1234ull) * 1000000ull);
 
     assert(mc_wait_event(&ev, YASL_EVENT_KEY, 0));
     assert(ev.surface == surf && ev.action == YASL_KEY_RELEASE);
-    assert(ev.time_ns == 5600000000ull);
+    assert(ev.time_ns - base_ns == (5600ull - 1234ull) * 1000000ull);
 
-    /* Touch down, motion, and up preserve compositor millisecond timestamps. */
+    /* Touch down, motion, and up preserve compositor inter-event deltas. */
     assert(mc_send_touch_down(mc, 0, mc_next_serial(mc), 6100, surf_id, 0, 10.0, 20.0));
     assert(mc_send_touch_frame(mc, 0));
     assert(mc_wait_event(&ev, YASL_EVENT_POINTER, 0));
-    assert(ev.action == YASL_POINTER_DOWN && ev.time_ns == 6100000000ull);
+    assert(ev.action == YASL_POINTER_DOWN);
+    assert(ev.time_ns - base_ns == (6100ull - 1234ull) * 1000000ull);
 
     assert(mc_send_touch_motion(mc, 0, 6200, 0, 12.0, 22.0));
     assert(mc_send_touch_frame(mc, 0));
     assert(mc_wait_event(&ev, YASL_EVENT_POINTER, 0));
-    assert(ev.action == YASL_POINTER_MOVE && ev.time_ns == 6200000000ull);
+    assert(ev.action == YASL_POINTER_MOVE);
+    assert(ev.time_ns - base_ns == (6200ull - 1234ull) * 1000000ull);
 
     assert(mc_send_touch_up(mc, 0, mc_next_serial(mc), 6300, 0));
     assert(mc_send_touch_frame(mc, 0));
     assert(mc_wait_event(&ev, YASL_EVENT_POINTER, 0));
-    assert(ev.action == YASL_POINTER_UP && ev.time_ns == 6300000000ull);
+    assert(ev.action == YASL_POINTER_UP);
+    assert(ev.time_ns - base_ns == (6300ull - 1234ull) * 1000000ull);
 
-    /* Tablet frames apply their millisecond timestamp to pen and pointer samples. */
+    /* Tablet frames apply their normalized timestamp to pen and pointer samples. */
     uint32_t tab_id = mc_send_tablet_added(mc, 0, "Timestamp Tablet", 0, 0, "/dev/input/event0");
     uint32_t tool_id = mc_send_tablet_tool_added(mc, 0, MC_TABLET_TOOL_PEN, 1, 0, NULL, 0);
     assert(tab_id != 0 && tool_id != 0);
@@ -124,15 +119,45 @@ int main(void)
     assert(mc_send_tablet_frame(mc, tool_id, 7400));
 
     assert(mc_wait_event(&ev, YASL_EVENT_PEN, 0));
-    assert(ev.action == YASL_PEN_ENTER && ev.time_ns == 7400000000ull);
+    assert(ev.action == YASL_PEN_ENTER);
+    assert(ev.time_ns - base_ns == (7400ull - 1234ull) * 1000000ull);
     assert(mc_wait_event(&ev, YASL_EVENT_POINTER, 0));
-    assert(ev.action == YASL_POINTER_MOVE && ev.time_ns == 7400000000ull);
+    assert(ev.action == YASL_POINTER_MOVE);
+    assert(ev.time_ns - base_ns == (7400ull - 1234ull) * 1000000ull);
 
     assert(mc_send_tablet_proximity_out(mc, tool_id));
     assert(mc_wait_event(&ev, YASL_EVENT_PEN, 0) && ev.action == YASL_PEN_LEAVE);
     assert(mc_wait_event(&ev, YASL_EVENT_POINTER, 0) && ev.action == YASL_POINTER_LEAVE);
 
-    /* Relative pointer motion converts 64-bit microsecond timestamps to nanoseconds. */
+    /* Clock discontinuities re-anchor near CLOCK_MONOTONIC; wraparound across
+     * 2^32 ms preserves the exact +31 ms delta. */
+    uint64_t before_jump = yasl_time_ns();
+    assert(mc_send_pointer_motion(mc, 0, 0x80000000u, 4.0, 5.0));
+    assert(mc_send_pointer_frame(mc, 0));
+    assert(mc_wait_event(&ev, YASL_EVENT_POINTER, 0));
+    uint64_t after_jump = yasl_time_ns();
+    assert(ev.action == YASL_POINTER_MOVE);
+    assert(ev.time_ns >= before_jump && ev.time_ns <= after_jump);
+
+    const uint32_t high_ms = 0xfffffff0u;
+    uint64_t before_wrap = yasl_time_ns();
+    assert(mc_send_pointer_motion(mc, 0, high_ms, 5.0, 6.0));
+    assert(mc_send_pointer_frame(mc, 0));
+    assert(mc_wait_event(&ev, YASL_EVENT_POINTER, 0));
+    uint64_t after_wrap = yasl_time_ns();
+    assert(ev.action == YASL_POINTER_MOVE);
+    assert(ev.time_ns >= before_wrap && ev.time_ns <= after_wrap);
+    const uint64_t t_before_wrap = ev.time_ns;
+
+    assert(mc_send_pointer_motion(mc, 0, 15u, 6.0, 7.0));
+    assert(mc_send_pointer_frame(mc, 0));
+    assert(mc_wait_event(&ev, YASL_EVENT_POINTER, 0));
+    assert(ev.action == YASL_POINTER_MOVE);
+    const uint64_t t_after_wrap = ev.time_ns;
+    assert(t_after_wrap - t_before_wrap == 31000000ull);
+
+    /* Relative pointer motion anchors 64-bit microsecond timestamps to
+     * CLOCK_MONOTONIC and preserves exact inter-event microsecond deltas. */
     assert(yasl_surface_set_cursor(surf, YASL_CURSOR_LOCKED) == 0);
     mc_display_flush(surf);
     assert(mc_display_roundtrip(surf) == 0);
@@ -140,16 +165,25 @@ int main(void)
 
     const uint64_t rel_us = 0x100000001ull;
     assert(mc_send_locked_pointer_locked(mc, si.active_lock_id));
+    uint64_t before_rel = yasl_time_ns();
     assert(mc_send_relative_motion(mc, 0, rel_us, 1.0, 2.0, 1.0, 2.0));
     assert(mc_wait_event(&ev, YASL_EVENT_POINTER, 0));
-    assert(ev.action == YASL_POINTER_MOVE && ev.time_ns == rel_us * 1000ull);
+    uint64_t after_rel = yasl_time_ns();
+    assert(ev.action == YASL_POINTER_MOVE);
+    assert(ev.time_ns >= before_rel && ev.time_ns <= after_rel);
+    const uint64_t rel_base_ns = ev.time_ns;
+
+    assert(mc_send_relative_motion(mc, 0, rel_us + 2500ull, 2.0, 3.0, 2.0, 3.0));
+    assert(mc_wait_event(&ev, YASL_EVENT_POINTER, 0));
+    assert(ev.action == YASL_POINTER_MOVE);
+    assert(ev.time_ns - rel_base_ns == 2500000ull);
 
     assert(yasl_surface_set_cursor(surf, YASL_CURSOR_ARROW) == 0);
     mc_display_flush(surf);
     assert(mc_display_roundtrip(surf) == 0);
 
     /* Events without a compositor source time receive the monotonic queue clock. */
-    uint64_t before = yasl_time_ns();
+    before = yasl_time_ns();
     assert(mc_send_keyboard_leave(mc, 0, mc_next_serial(mc), surf_id));
     assert(mc_wait_event(&ev, YASL_EVENT_INPUT_RESET, 0));
     assert(ev.surface == surf);

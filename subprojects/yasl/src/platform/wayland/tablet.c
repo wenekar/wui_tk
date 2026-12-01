@@ -236,7 +236,7 @@ static void tool_frame(void *d, struct zwp_tablet_tool_v2 *t, uint32_t time)
     struct tablet_tool *owned = d;
     struct seat *s = owned->seat;
     struct wayland_surface *w = s->tablet_focus;
-    s->event_time_ns = YASL_PRIVATE_MS_TO_NS(time);
+    s->event_time_ns = seat_time_ms_to_ns(s, time);
     if (!w) { s->tool_presses.n = 0; s->tool_wheel = 0; return; }
     struct yasl_private_pointer_event like = tool_event(s);
     if (owned->pending_action_count) {
