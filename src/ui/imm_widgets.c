@@ -17,11 +17,11 @@
 #include <stdatomic.h>
 #endif
 
-static const char *const IMM_ELLIPSIS = "\xE2\x80\xA6";
-static const char *const IMM_ICON_INFO = WUI_TK_ICON_INFO;
-static const char *const IMM_ICON_WARNING = WUI_TK_ICON_TRIANGLE_ALERT;
-static const char *const IMM_ICON_ERROR = WUI_TK_ICON_CIRCLE_ALERT;
-static const char *const IMM_ICON_ROTATE_CCW = WUI_TK_ICON_ROTATE_CCW;
+static const char IMM_ELLIPSIS[] = "\xE2\x80\xA6";
+static const char IMM_ICON_INFO[] = WUI_TK_ICON_INFO;
+static const char IMM_ICON_WARNING[] = WUI_TK_ICON_TRIANGLE_ALERT;
+static const char IMM_ICON_ERROR[] = WUI_TK_ICON_CIRCLE_ALERT;
+static const char IMM_ICON_ROTATE_CCW[] = WUI_TK_ICON_ROTATE_CCW;
 
 #if !defined(__STDC_NO_ATOMICS__)
 static atomic_bool g_imm_redraw_requested = false;
@@ -358,18 +358,60 @@ static size_t imm_w_move_vertical_line(
     return next_start + imm_w_hit_test_line_x(role, font_px, 0.0f, next_line, cur_x);
 }
 
+/* Selects the UAX#29 word segment covering hit on the clicked line so
+ * double-clicking at a line end selects the last word instead of '\n'. */
+static void imm_w_select_word_at(
+    wui_tk_str text,
+    size_t hit,
+    bool multiline,
+    size_t *out_start,
+    size_t *out_end) {
+    if (wui_tk_str_is_empty(text)) {
+        *out_start = 0u;
+        *out_end = 0u;
+        return;
+    }
+    if (hit > text.len) {
+        hit = text.len;
+    }
+    size_t line_start = 0u;
+    size_t line_end = text.len;
+    if (multiline) {
+        line_start = hit;
+        while (line_start > 0u && text.data[line_start - 1u] != '\n') {
+            line_start--;
+        }
+        line_end = hit;
+        while (line_end < text.len && text.data[line_end] != '\n') {
+            line_end++;
+        }
+    }
+    wui_tk_str line = wui_tk_str_slice(text, line_start, line_end);
+    if (line.len == 0u) {
+        *out_start = line_start;
+        *out_end = line_start;
+        return;
+    }
+    size_t ws = 0u;
+    size_t we = 0u;
+    wui_tk_utf8_word_range(line, hit - line_start, &ws, &we);
+    *out_start = line_start + ws;
+    *out_end = line_start + we;
+}
+
 static wui_tk_color imm_w_dim_if_disabled(const imm_builder_frame *bf, wui_tk_color c) {
     return wui_tk_imm_i_is_disabled(bf) ? wui_tk_color_with_alpha(c, 0.5f) : c;
 }
 
 static void imm_w_draw_multiline_text(
+    wui_tk_imm_ctx *ctx,
     struct wui_tk_imm_impl *im,
     imm_builder_frame *bf,
     wui_tk_vec2f origin,
     wui_tk_str text,
     wui_tk_color color,
     float wrap_w) {
-    if (!bf || !bf->slice || wui_tk_str_is_empty(text) || color.a == 0u) {
+    if (!ctx || !bf || !bf->slice || wui_tk_str_is_empty(text) || color.a == 0u) {
         return;
     }
     float font_px = wui_tk_imm_i_roundf(wui_tk_imm_i_px(im, bf->unscaled_font_size));
@@ -379,14 +421,9 @@ static void imm_w_draw_multiline_text(
     for (size_t i = 0u; i <= text.len; i++) {
         if (i == text.len || (text.data && text.data[i] == '\n')) {
             if (i > ls) {
-                (void)wui_tk_slice_add_text_run(
-                    bf->slice,
-                    wui_tk_rect2f_make(origin.x, y, wrap_w > 0.0f ? wrap_w : 10000.0f, step),
-                    wui_tk_str_slice(text, ls, i),
-                    bf->font_role,
-                    font_px,
-                    wrap_w,
-                    color);
+                (void)wui_tk_imm_add_text(
+                    ctx, wui_tk_vec2f_make(origin.x, y),
+                    wui_tk_str_slice(text, ls, i), color, wrap_w);
             }
             ls = i + 1u;
             y += step;
@@ -1089,16 +1126,19 @@ bool wui_tk_imm_input_text(
             st->cursor_byte = io_buf->len;
         } else {
             size_t hit = imm_w_hit_test_caret(bf->font_role, font_px, text_origin, cur_str, mouse, multiline);
-            st->cursor_byte = hit;
-            st->sel_anchor_byte = hit;
+            if (im->input.mouse_double_clicked[WUI_TK_MOUSE_LEFT] != 0u) {
+                imm_w_select_word_at(cur_str, hit, multiline, &st->sel_anchor_byte, &st->cursor_byte);
+            } else {
+                st->cursor_byte = hit;
+                st->sel_anchor_byte = hit;
+            }
         }
     } else if (clicked_box && was_focused) {
         st->last_blink_ms = im->input.now_ms;
+        size_t hit = imm_w_hit_test_caret(bf->font_role, font_px, text_origin, cur_str, mouse, multiline);
         if (im->input.mouse_double_clicked[WUI_TK_MOUSE_LEFT] != 0u) {
-            st->sel_anchor_byte = 0u;
-            st->cursor_byte = io_buf->len;
+            imm_w_select_word_at(cur_str, hit, multiline, &st->sel_anchor_byte, &st->cursor_byte);
         } else {
-            size_t hit = imm_w_hit_test_caret(bf->font_role, font_px, text_origin, cur_str, mouse, multiline);
             st->cursor_byte = hit;
             if ((im->input.mods & WUI_TK_MOD_SHIFT) == 0u) {
                 st->sel_anchor_byte = hit;
@@ -1389,25 +1429,61 @@ bool wui_tk_imm_input_text(
         if (focused && st->cursor_byte != st->sel_anchor_byte) {
             size_t s0 = st->cursor_byte < st->sel_anchor_byte ? st->cursor_byte : st->sel_anchor_byte;
             size_t s1 = st->cursor_byte > st->sel_anchor_byte ? st->cursor_byte : st->sel_anchor_byte;
-            wui_tk_vec2f o0 = imm_w_measure_caret_offset(bf->font_role, font_px, cur_str, s0, multiline);
-            wui_tk_vec2f o1 = imm_w_measure_caret_offset(bf->font_role, font_px, cur_str, s1, multiline);
-            if (!multiline || fabsf(o0.y - o1.y) < 0.5f) {
-                float top = multiline ? (text_origin.y + o0.y) : (box_rect.y + wui_tk_imm_i_px(im, 3.0f));
-                float bot = multiline ? (top + font_px) : (box_rect.y + box_rect.height - wui_tk_imm_i_px(im, 3.0f));
+            wui_tk_color sel_col = wui_tk_color_with_alpha(im->palette.accent, 0.38f);
+            float sel_rad = wui_tk_imm_i_px(im, 2.0f);
+            if (!multiline) {
+                wui_tk_vec2f o0 = imm_w_measure_caret_offset(bf->font_role, font_px, cur_str, s0, false);
+                wui_tk_vec2f o1 = imm_w_measure_caret_offset(bf->font_role, font_px, cur_str, s1, false);
+                float top = box_rect.y + wui_tk_imm_i_px(im, 3.0f);
+                float bot = box_rect.y + box_rect.height - wui_tk_imm_i_px(im, 3.0f);
                 (void)wui_tk_slice_add_rect(
                     bf->slice,
                     wui_tk_rect2f_make(text_origin.x + o0.x, top, wui_tk_max_f(1.0f, o1.x - o0.x), bot - top),
-                    wui_tk_color_with_alpha(im->palette.accent, 0.38f),
-                    wui_tk_imm_i_px(im, 2.0f), wui_tk_rgba(0u, 0u, 0u, 0u), 0.0f, WUI_TK_CORNER_ALL);
+                    sel_col, sel_rad, wui_tk_rgba(0u, 0u, 0u, 0u), 0.0f, WUI_TK_CORNER_ALL);
+            } else {
+                float step = imm_w_line_step(bf->font_role, font_px);
+                size_t line_start = 0u;
+                size_t line_idx = 0u;
+                for (size_t i = 0u; i <= cur_str.len; i++) {
+                    bool at_end = (i == cur_str.len);
+                    bool at_nl = (!at_end && cur_str.data && cur_str.data[i] == '\n');
+                    if (!at_end && !at_nl) {
+                        continue;
+                    }
+                    size_t line_end = i;
+                    if (s1 > line_start &&
+                        (s0 < line_end || (at_nl && s0 <= line_end && s1 > line_end))) {
+                        size_t seg0 = s0 > line_start ? s0 : line_start;
+                        size_t seg1 = s1 < line_end ? s1 : line_end;
+                        float x0 = seg0 > line_start
+                            ? wui_tk_ui_measure_text(
+                                  bf->font_role, font_px, wui_tk_str_slice(cur_str, line_start, seg0), 0.0f).x
+                            : 0.0f;
+                        float x1 = seg1 > line_start
+                            ? wui_tk_ui_measure_text(
+                                  bf->font_role, font_px, wui_tk_str_slice(cur_str, line_start, seg1), 0.0f).x
+                            : 0.0f;
+                        if (at_nl && s1 > line_end) {
+                            x1 += font_px * 0.35f;
+                        }
+                        float top = text_origin.y + (float)line_idx * step;
+                        (void)wui_tk_slice_add_rect(
+                            bf->slice,
+                            wui_tk_rect2f_make(text_origin.x + x0, top, wui_tk_max_f(1.0f, x1 - x0), font_px),
+                            sel_col, sel_rad, wui_tk_rgba(0u, 0u, 0u, 0u), 0.0f, WUI_TK_CORNER_ALL);
+                    }
+                    line_start = i + 1u;
+                    line_idx++;
+                }
             }
         }
 
         if (io_buf->len == 0u && !wui_tk_str_is_empty(d.hint) &&
             (!focused || wui_tk_str_is_empty(im->input.ime_composition))) {
-            imm_w_draw_multiline_text(im, bf, text_origin, d.hint, im->palette.text_muted, 0.0f);
+            imm_w_draw_multiline_text(ctx, im, bf, text_origin, d.hint, im->palette.text_muted, 0.0f);
         } else if (io_buf->len > 0u) {
             wui_tk_color tc = disabled ? im->palette.text_muted : im->palette.text_primary;
-            imm_w_draw_multiline_text(im, bf, text_origin, cur_str, tc, 0.0f);
+            imm_w_draw_multiline_text(ctx, im, bf, text_origin, cur_str, tc, 0.0f);
         }
 
         if (focused && !wui_tk_str_is_empty(im->input.ime_composition)) {
@@ -2813,11 +2889,11 @@ bool wui_tk_imm_segmented_control(
         disabled ? 0.0f : 1.0f,
         WUI_TK_CORNER_ALL);
 
-    /* Reserve slot for sliding active pill underneath segment labels. */
+    /* Reserve an explicit instance slot for the sliding active pill underneath
+     * segment labels; wui_tk_slice_add_rect skips zero-area transparent rects. */
     size_t pill_inst_idx = bf->slice->instance_count;
-    (void)wui_tk_slice_add_rect(
-        bf->slice, wui_tk_rect2f_make(origin.x, origin.y, 0.0f, 0.0f),
-        wui_tk_rgba(0u, 0u, 0u, 0u), 0.0f, wui_tk_rgba(0u, 0u, 0u, 0u), 0.0f, WUI_TK_CORNER_NONE);
+    wui_tk_instance pill_placeholder = {0};
+    (void)wui_tk_slice_add_instance(bf->slice, pill_placeholder);
 
     bool changed = false;
     float x = origin.x;

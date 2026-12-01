@@ -171,6 +171,93 @@ wui_tk_vec2f wui_tk_measure_button(
     return wui_tk_vec2f_make(width, height);
 }
 
+/* Emits a logical WUI_TK_OP_TEXT_RUN together with shaped WUI_TK_PRIM_GLYPH
+ * instances and glyph audit entries for text anchored at origin. */
+static wui_tk_status ui_emit_text_run_with_glyphs(
+    wui_tk_slice *slice,
+    wui_tk_vec2f origin,
+    wui_tk_str text,
+    wui_tk_font_role role,
+    float font_px,
+    float wrap_width_px,
+    wui_tk_color color) {
+    if (!slice) {
+        return WUI_TK_ERR_INVALID_ARG;
+    }
+    if (wui_tk_str_is_empty(text) || color.a == 0u) {
+        return WUI_TK_OK;
+    }
+
+    wui_tk_vec2f measured = wui_tk_ui_measure_text(role, font_px, text, wrap_width_px);
+    wui_tk_rect2f text_bounds = wui_tk_rect2f_make(origin.x, origin.y, measured.x, measured.y);
+    wui_tk_status out_st = wui_tk_slice_add_text_run(
+        slice, text_bounds, text, role, font_px, wrap_width_px, color);
+    if (out_st != WUI_TK_OK) {
+        return out_st;
+    }
+
+    wui_tk_font_system *fonts = wui_tk_font_shared_system_peek();
+    if (!fonts) {
+        return out_st;
+    }
+
+    wui_tk_shaped_glyph stack_glyphs[128];
+    wui_tk_shaped_glyph *glyphs = stack_glyphs;
+    uint32_t cap = (uint32_t)(sizeof(stack_glyphs) / sizeof(stack_glyphs[0]));
+    uint32_t total = 0u;
+    wui_tk_text_bounds tb;
+    memset(&tb, 0, sizeof(tb));
+    wui_tk_status st = wui_tk_font_shape_run(
+        fonts, (uint32_t)role, font_px, origin, text, wrap_width_px, glyphs, cap, &total, &tb);
+    if (st == WUI_TK_ERR_OVERFLOW && total > cap) {
+        glyphs = (wui_tk_shaped_glyph *)malloc((size_t)total * sizeof(wui_tk_shaped_glyph));
+        if (glyphs) {
+            st = wui_tk_font_shape_run(
+                fonts, (uint32_t)role, font_px, origin, text, wrap_width_px, glyphs, total, &total, &tb);
+        } else {
+            st = WUI_TK_ERR_OUT_OF_MEMORY;
+        }
+    }
+    if (st == WUI_TK_OK && glyphs && total > 0u) {
+        for (uint32_t i = 0u; i < total; i++) {
+            const wui_tk_shaped_glyph *sg = &glyphs[i];
+            if ((sg->flags & WUI_TK_GLYPH_VISIBLE) != 0u &&
+                sg->quad.width > 0.0f && sg->quad.height > 0.0f) {
+                uint32_t inst_idx = slice->instance_count;
+                if (wui_tk_slice_add_shaped_glyphs(slice, sg, 1u, color) == WUI_TK_OK &&
+                    !wui_tk_rect2f_is_empty(sg->local_ink)) {
+                    bool is_ic = (sg->codepoint >= WUI_TK_ICON_FIRST_CP &&
+                                  sg->codepoint <= WUI_TK_ICON_LAST_CP);
+                    wui_tk_rect2f ink = wui_tk_rect2f_make(
+                        sg->quad.x + sg->local_ink.x,
+                        sg->quad.y + sg->local_ink.y,
+                        sg->local_ink.width,
+                        sg->local_ink.height);
+                    wui_tk_rect2f vis = ink;
+                    float ltop = sg->quad.y - sg->offset_y;
+                    if (!is_ic && sg->cap_bottom_offset > sg->cap_top_offset) {
+                        vis.y = ltop + sg->cap_top_offset;
+                        vis.height = sg->cap_bottom_offset - sg->cap_top_offset;
+                    }
+                    wui_tk_slice_glyph_audit aud = {0};
+                    aud.instance_index = inst_idx;
+                    aud.codepoint = sg->codepoint;
+                    aud.font_role = (uint32_t)role;
+                    aud.font_size = font_px;
+                    aud.ink_rect = ink;
+                    aud.visual_rect = vis;
+                    aud.is_icon = is_ic ? 1u : 0u;
+                    (void)wui_tk_slice_add_glyph_audit(slice, aud);
+                }
+            }
+        }
+    }
+    if (glyphs && glyphs != stack_glyphs) {
+        free(glyphs);
+    }
+    return out_st;
+}
+
 wui_tk_status wui_tk_paint_aligned_text(
     wui_tk_slice *slice,
     const wui_tk_metrics *metrics,
@@ -567,16 +654,14 @@ wui_tk_status wui_tk_paint_input(
 
     if (wui_tk_str_is_empty(text)) {
         if (!wui_tk_str_is_empty(placeholder)) {
-            wui_tk_vec2f psz = wui_tk_ui_measure_text(WUI_TK_FONT_REGULAR, font_px, placeholder, 0.0f);
-            (void)wui_tk_slice_add_text_run(
-                slice, wui_tk_rect2f_make(origin_x, line_top, psz.x, psz.y),
+            (void)ui_emit_text_run_with_glyphs(
+                slice, wui_tk_vec2f_make(origin_x, line_top),
                 placeholder, WUI_TK_FONT_REGULAR, font_px, 0.0f, pal.text_muted);
         }
     } else {
-        wui_tk_vec2f tsz = wui_tk_ui_measure_text(WUI_TK_FONT_REGULAR, font_px, text, 0.0f);
         wui_tk_color tcol = disabled ? pal.text_muted : pal.text_primary;
-        (void)wui_tk_slice_add_text_run(
-            slice, wui_tk_rect2f_make(origin_x, line_top, tsz.x, tsz.y),
+        (void)ui_emit_text_run_with_glyphs(
+            slice, wui_tk_vec2f_make(origin_x, line_top),
             text, WUI_TK_FONT_REGULAR, font_px, 0.0f, tcol);
     }
 
@@ -943,10 +1028,10 @@ wui_tk_status wui_tk_paint_tooltip(
     float pad_x = ui_px(&m, 8.0f);
     float pad_y = ui_px(&m, 5.0f);
     float font_px = ui_roundf(ui_px(&m, m.small_size));
-    float wrap_w = wui_tk_max_f(1.0f, rect.width - pad_x * 2.0f);
-    wui_tk_vec2f sz = wui_tk_ui_measure_text(WUI_TK_FONT_REGULAR, font_px, text, wrap_w);
-    return wui_tk_slice_add_text_run(
-        slice,
-        wui_tk_rect2f_make(rect.x + pad_x, rect.y + pad_y, sz.x, sz.y),
+    /* Add a 0.5 px tolerance so float rounding in rect.width never triggers an
+     * extra wrap on a tooltip sized directly from wui_tk_ui_measure_text(). */
+    float wrap_w = wui_tk_max_f(1.0f, rect.width - pad_x * 2.0f + 0.5f);
+    return ui_emit_text_run_with_glyphs(
+        slice, wui_tk_vec2f_make(rect.x + pad_x, rect.y + pad_y),
         text, WUI_TK_FONT_REGULAR, font_px, wrap_w, pal.text_primary);
 }

@@ -1484,6 +1484,423 @@ static void test_text_field_focus_and_deactivation_lifecycle(void) {
     wui_tk_font_shared_system_destroy();
 }
 
+static void test_collapsible_reset_icon_and_segmented_pill_regressions(void) {
+    const char *ttf = inter_regular_path();
+    assert(ttf != NULL);
+
+    wui_tk_font_system *fonts = empty_shared_fonts();
+    assert(wui_tk_font_add_file(fonts, WUI_TK_FONT_REGULAR, wui_tk_cstr(ttf), NULL, NULL) == WUI_TK_OK);
+    const char *bold_ttf = inter_bold_path();
+    if (bold_ttf != NULL) {
+        assert(wui_tk_font_add_file(fonts, WUI_TK_FONT_BOLD, wui_tk_cstr(bold_ttf), NULL, NULL) == WUI_TK_OK);
+    }
+
+    wui_tk_imm_ctx imm = {0};
+    wui_tk_scene scene = {0};
+    wui_tk_rect2f vp = wui_tk_rect2f_make(0.0f, 0.0f, 400.0f, 300.0f);
+    wui_tk_imm_input in = {0};
+    in.now_ms = 100u;
+
+    /* 1. Collapsible section reset button must emit only the 3-byte rotate-ccw icon. */
+    wui_tk_slice sec_slice = {0};
+    bool open = true;
+    bool reset_clicked = false;
+    assert(wui_tk_imm_begin_frame(&imm, &scene, vp, &in) == WUI_TK_OK);
+    assert(wui_tk_imm_begin_slice(&imm, &sec_slice, vp) == WUI_TK_OK);
+    (void)wui_tk_imm_collapsible_section(
+        &imm, WUI_TK_LIT("##Opacity"), WUI_TK_LIT("Opacity"),
+        &open, &reset_clicked, WUI_TK_LIT("Reset opacity"));
+    assert(wui_tk_imm_commit_slice(&imm) == WUI_TK_OK);
+    assert(wui_tk_imm_end_frame(&imm) == WUI_TK_OK);
+
+    bool saw_title = false;
+    bool saw_reset_icon = false;
+    const size_t expected_icon_len = strlen(WUI_TK_ICON_ROTATE_CCW);
+    for (uint32_t i = 0u; i < sec_slice.op_count; i++) {
+        const wui_tk_scene_op *op = &sec_slice.ops[i];
+        if (op->kind != WUI_TK_OP_TEXT_RUN) {
+            continue;
+        }
+        assert(op->data_offset + op->data_count <= sec_slice.text_len);
+        const char *txt = sec_slice.text_buf + op->data_offset;
+        if (op->data_count == 7u && memcmp(txt, "Opacity", 7u) == 0) {
+            saw_title = true;
+            continue;
+        }
+        assert(op->data_count == expected_icon_len);
+        assert(memcmp(txt, WUI_TK_ICON_ROTATE_CCW, expected_icon_len) == 0);
+        saw_reset_icon = true;
+    }
+    assert(saw_title);
+    assert(saw_reset_icon);
+
+    /* 2. Segmented control active pill must reserve its own slot and preserve segment 0 glyphs. */
+    wui_tk_slice seg_slice = {0};
+    const wui_tk_str labels[3] = { WUI_TK_LIT("A"), WUI_TK_LIT("B"), WUI_TK_LIT("C") };
+    int32_t selected = 0;
+    in.now_ms = 116u;
+    assert(wui_tk_imm_begin_frame(&imm, &scene, vp, &in) == WUI_TK_OK);
+    assert(wui_tk_imm_begin_slice(&imm, &seg_slice, vp) == WUI_TK_OK);
+    (void)wui_tk_imm_segmented_control(
+        &imm, WUI_TK_LIT("##SplitRegion"), labels, 3u, &selected, 240.0f, NULL);
+    assert(wui_tk_imm_commit_slice(&imm) == WUI_TK_OK);
+    assert(wui_tk_imm_end_frame(&imm) == WUI_TK_OK);
+
+    assert(seg_slice.glyph_audit_count == 3u);
+    uint32_t first_glyph_idx = seg_slice.instance_count;
+    for (uint32_t i = 0u; i < seg_slice.glyph_audit_count; i++) {
+        uint32_t idx = seg_slice.glyph_audits[i].instance_index;
+        assert(idx < seg_slice.instance_count);
+        assert(wui_tk_unpack_primitive_kind(seg_slice.instances[idx].kind_and_corners) == WUI_TK_PRIM_GLYPH);
+        if (idx < first_glyph_idx) {
+            first_glyph_idx = idx;
+        }
+    }
+    uint32_t rects_before_glyphs = 0u;
+    for (uint32_t i = 0u; i < first_glyph_idx; i++) {
+        if (wui_tk_unpack_primitive_kind(seg_slice.instances[i].kind_and_corners) == WUI_TK_PRIM_SOLID_RECT &&
+            seg_slice.instances[i].width > 0.0f && seg_slice.instances[i].height > 0.0f &&
+            seg_slice.instances[i].fill_to.a > 0u) {
+            rects_before_glyphs++;
+        }
+    }
+    /* Both the outer track and the active pill must sit underneath the segment labels. */
+    assert(rects_before_glyphs >= 2u);
+
+    wui_tk_slice_destroy(&sec_slice);
+    wui_tk_slice_destroy(&seg_slice);
+    wui_tk_scene_destroy(&scene);
+    wui_tk_imm_destroy(&imm);
+    wui_tk_font_shared_system_destroy();
+}
+
+static uint32_t count_glyph_instances(const wui_tk_instance *instances, uint32_t count) {
+    uint32_t glyphs = 0u;
+    for (uint32_t i = 0u; i < count; i++) {
+        if (wui_tk_unpack_primitive_kind(instances[i].kind_and_corners) == WUI_TK_PRIM_GLYPH &&
+            instances[i].width > 0.0f && instances[i].height > 0.0f) {
+            glyphs++;
+        }
+    }
+    return glyphs;
+}
+
+static uint32_t count_text_run_ops(const wui_tk_scene_op *ops, uint32_t count) {
+    uint32_t runs = 0u;
+    for (uint32_t i = 0u; i < count; i++) {
+        if (ops[i].kind == WUI_TK_OP_TEXT_RUN) {
+            runs++;
+        }
+    }
+    return runs;
+}
+
+static bool glyph_instances_span_y(const wui_tk_instance *instances, uint32_t count, float min_span) {
+    float min_y = 1e9f;
+    float max_y = -1e9f;
+    uint32_t seen = 0u;
+    for (uint32_t i = 0u; i < count; i++) {
+        if (wui_tk_unpack_primitive_kind(instances[i].kind_and_corners) != WUI_TK_PRIM_GLYPH ||
+            instances[i].width <= 0.0f || instances[i].height <= 0.0f) {
+            continue;
+        }
+        if (instances[i].y < min_y) {
+            min_y = instances[i].y;
+        }
+        if (instances[i].y > max_y) {
+            max_y = instances[i].y;
+        }
+        seen++;
+    }
+    return seen >= 2u && (max_y - min_y) >= min_span;
+}
+
+static void test_tooltip_and_input_text_emit_glyph_instances(void) {
+    const char *ttf = inter_regular_path();
+    assert(ttf != NULL);
+
+    wui_tk_font_system *fonts = empty_shared_fonts();
+    assert(wui_tk_font_add_file(fonts, WUI_TK_FONT_REGULAR, wui_tk_cstr(ttf), NULL, NULL) == WUI_TK_OK);
+    const char *bold_ttf = inter_bold_path();
+    if (bold_ttf != NULL) {
+        assert(wui_tk_font_add_file(fonts, WUI_TK_FONT_BOLD, wui_tk_cstr(bold_ttf), NULL, NULL) == WUI_TK_OK);
+    }
+
+    wui_tk_palette pal = wui_tk_palette_preset(WUI_TK_THEME_DARK);
+    wui_tk_metrics metrics = wui_tk_metrics_default(1.0f);
+    wui_tk_rect2f vp = wui_tk_rect2f_make(0.0f, 0.0f, 400.0f, 300.0f);
+
+    wui_tk_slice tip_slice = {0};
+    assert(wui_tk_slice_reset(&tip_slice, vp) == WUI_TK_OK);
+    assert(wui_tk_paint_tooltip(
+        &tip_slice, &pal, &metrics,
+        wui_tk_rect2f_make(12.0f, 12.0f, 200.0f, 32.0f),
+        WUI_TK_LIT("Reset opacity")) == WUI_TK_OK);
+    assert(count_text_run_ops(tip_slice.ops, tip_slice.op_count) >= 1u);
+    assert(count_glyph_instances(tip_slice.instances, tip_slice.instance_count) > 0u);
+
+    assert(wui_tk_slice_reset(&tip_slice, vp) == WUI_TK_OK);
+    assert(wui_tk_paint_tooltip(
+        &tip_slice, &pal, &metrics,
+        wui_tk_rect2f_make(12.0f, 12.0f, 110.0f, 80.0f),
+        WUI_TK_LIT("Toggle snap alignment across timeline tracks")) == WUI_TK_OK);
+    assert(count_text_run_ops(tip_slice.ops, tip_slice.op_count) >= 1u);
+    assert(count_glyph_instances(tip_slice.instances, tip_slice.instance_count) > 0u);
+    assert(glyph_instances_span_y(
+        tip_slice.instances, tip_slice.instance_count, metrics.small_size * 0.75f));
+
+    wui_tk_imm_ctx imm = {0};
+    wui_tk_scene scene = {0};
+    assert(wui_tk_imm_init(&imm, &pal, &metrics) == WUI_TK_OK);
+
+    wui_tk_rect2f btn_rect = {0};
+    wui_tk_imm_input in = {0};
+    in.now_ms = 100u;
+    in.mouse_pos = wui_tk_vec2f_make(-1000.0f, -1000.0f);
+    assert(wui_tk_imm_begin_frame(&imm, &scene, vp, &in) == WUI_TK_OK);
+    assert(wui_tk_imm_begin_slice(&imm, NULL, vp) == WUI_TK_OK);
+    (void)wui_tk_imm_button(&imm, WUI_TK_LIT("Go"), wui_tk_vec2f_make(0.0f, 0.0f));
+    btn_rect = wui_tk_imm_last_item_rect(&imm);
+    wui_tk_imm_item_tooltip(&imm, WUI_TK_LIT("Run export job"));
+    assert(wui_tk_imm_commit_slice(&imm) == WUI_TK_OK);
+    assert(wui_tk_imm_end_frame(&imm) == WUI_TK_OK);
+    uint32_t baseline_glyphs = count_glyph_instances(scene.instances, scene.instance_count);
+    assert(baseline_glyphs > 0u);
+
+    /* Hovering starts the 400 ms tooltip delay timer, so advance now_ms past the delay to commit the tooltip. */
+    in = (wui_tk_imm_input){0};
+    in.now_ms = 200u;
+    in.mouse_pos = wui_tk_rect2f_center(btn_rect);
+    assert(wui_tk_imm_begin_frame(&imm, &scene, vp, &in) == WUI_TK_OK);
+    assert(wui_tk_imm_begin_slice(&imm, NULL, vp) == WUI_TK_OK);
+    (void)wui_tk_imm_button(&imm, WUI_TK_LIT("Go"), wui_tk_vec2f_make(0.0f, 0.0f));
+    wui_tk_imm_item_tooltip(&imm, WUI_TK_LIT("Run export job"));
+    assert(wui_tk_imm_commit_slice(&imm) == WUI_TK_OK);
+    assert(wui_tk_imm_end_frame(&imm) == WUI_TK_OK);
+    assert(wui_tk_imm_has_pending_hover_delay(&imm));
+    assert(count_glyph_instances(scene.instances, scene.instance_count) == baseline_glyphs);
+
+    in.now_ms = 700u;
+    assert(wui_tk_imm_begin_frame(&imm, &scene, vp, &in) == WUI_TK_OK);
+    assert(wui_tk_imm_begin_slice(&imm, NULL, vp) == WUI_TK_OK);
+    (void)wui_tk_imm_button(&imm, WUI_TK_LIT("Go"), wui_tk_vec2f_make(0.0f, 0.0f));
+    wui_tk_imm_item_tooltip(&imm, WUI_TK_LIT("Run export job"));
+    assert(wui_tk_imm_commit_slice(&imm) == WUI_TK_OK);
+    assert(wui_tk_imm_end_frame(&imm) == WUI_TK_OK);
+    assert(!wui_tk_imm_has_pending_hover_delay(&imm));
+    assert(count_text_run_ops(scene.ops, scene.op_count) >= 2u);
+    assert(count_glyph_instances(scene.instances, scene.instance_count) > baseline_glyphs);
+
+    /* Hidden ## labels omit external widget labels so every glyph instance in the slice originates from the field contents. */
+    wui_tk_slice input_slice = {0};
+    char single_text[32] = "Hello";
+    wui_tk_imm_text_buf single_buf = { single_text, strlen(single_text), sizeof(single_text), NULL, NULL };
+    wui_tk_imm_input_desc single_desc = {0};
+    in = (wui_tk_imm_input){0};
+    in.now_ms = 800u;
+    in.mouse_pos = wui_tk_vec2f_make(-1000.0f, -1000.0f);
+    assert(wui_tk_imm_begin_frame(&imm, &scene, vp, &in) == WUI_TK_OK);
+    assert(wui_tk_imm_begin_slice(&imm, &input_slice, vp) == WUI_TK_OK);
+    (void)wui_tk_imm_input_text(&imm, WUI_TK_LIT("##SingleValue"), &single_desc, &single_buf);
+    assert(wui_tk_imm_commit_slice(&imm) == WUI_TK_OK);
+    assert(wui_tk_imm_end_frame(&imm) == WUI_TK_OK);
+    assert(count_text_run_ops(input_slice.ops, input_slice.op_count) >= 1u);
+    assert(count_glyph_instances(input_slice.instances, input_slice.instance_count) > 0u);
+    assert(count_glyph_instances(scene.instances, scene.instance_count) > 0u);
+
+    char empty_single[32] = "";
+    wui_tk_imm_text_buf empty_single_buf = { empty_single, 0u, sizeof(empty_single), NULL, NULL };
+    wui_tk_imm_input_desc hint_desc = {0};
+    hint_desc.hint = WUI_TK_LIT("Search...");
+    in.now_ms = 816u;
+    assert(wui_tk_imm_begin_frame(&imm, &scene, vp, &in) == WUI_TK_OK);
+    assert(wui_tk_imm_begin_slice(&imm, &input_slice, vp) == WUI_TK_OK);
+    (void)wui_tk_imm_input_text(&imm, WUI_TK_LIT("##SingleHint"), &hint_desc, &empty_single_buf);
+    assert(wui_tk_imm_commit_slice(&imm) == WUI_TK_OK);
+    assert(wui_tk_imm_end_frame(&imm) == WUI_TK_OK);
+    assert(count_text_run_ops(input_slice.ops, input_slice.op_count) >= 1u);
+    assert(count_glyph_instances(input_slice.instances, input_slice.instance_count) > 0u);
+    assert(count_glyph_instances(scene.instances, scene.instance_count) > 0u);
+
+    wui_tk_slice multi_slice = {0};
+    char multi_text[64] = "Line 1\nLine 2";
+    wui_tk_imm_text_buf multi_buf = { multi_text, strlen(multi_text), sizeof(multi_text), NULL, NULL };
+    in.now_ms = 832u;
+    assert(wui_tk_imm_begin_frame(&imm, &scene, vp, &in) == WUI_TK_OK);
+    assert(wui_tk_imm_begin_slice(&imm, &multi_slice, vp) == WUI_TK_OK);
+    (void)wui_tk_imm_input_text_multiline(
+        &imm, WUI_TK_LIT("##MultiValue"), wui_tk_vec2f_make(240.0f, 80.0f), WUI_TK_INPUT_NONE, &multi_buf);
+    assert(wui_tk_imm_commit_slice(&imm) == WUI_TK_OK);
+    assert(wui_tk_imm_end_frame(&imm) == WUI_TK_OK);
+    assert(count_text_run_ops(multi_slice.ops, multi_slice.op_count) >= 1u);
+    assert(count_glyph_instances(multi_slice.instances, multi_slice.instance_count) >= 2u);
+    assert(glyph_instances_span_y(
+        multi_slice.instances, multi_slice.instance_count, metrics.body_size * 0.75f));
+
+    /* wui_tk_imm_input_text_multiline() does not accept a hint parameter, so exercise the multiline
+     * placeholder path through wui_tk_imm_input_text() with WUI_TK_INPUT_MULTILINE. */
+    char empty_multi[64] = "";
+    wui_tk_imm_text_buf empty_multi_buf = { empty_multi, 0u, sizeof(empty_multi), NULL, NULL };
+    wui_tk_imm_input_desc multi_hint_desc = {0};
+    multi_hint_desc.hint = WUI_TK_LIT("Enter notes");
+    multi_hint_desc.size = wui_tk_vec2f_make(240.0f, 80.0f);
+    multi_hint_desc.flags = WUI_TK_INPUT_MULTILINE;
+    in.now_ms = 848u;
+    assert(wui_tk_imm_begin_frame(&imm, &scene, vp, &in) == WUI_TK_OK);
+    assert(wui_tk_imm_begin_slice(&imm, &multi_slice, vp) == WUI_TK_OK);
+    (void)wui_tk_imm_input_text(&imm, WUI_TK_LIT("##MultiHint"), &multi_hint_desc, &empty_multi_buf);
+    assert(wui_tk_imm_commit_slice(&imm) == WUI_TK_OK);
+    assert(wui_tk_imm_end_frame(&imm) == WUI_TK_OK);
+    assert(count_text_run_ops(multi_slice.ops, multi_slice.op_count) >= 1u);
+    assert(count_glyph_instances(multi_slice.instances, multi_slice.instance_count) > 0u);
+    assert(count_glyph_instances(scene.instances, scene.instance_count) > 0u);
+
+    wui_tk_slice_destroy(&tip_slice);
+    wui_tk_slice_destroy(&input_slice);
+    wui_tk_slice_destroy(&multi_slice);
+    wui_tk_scene_destroy(&scene);
+    wui_tk_imm_destroy(&imm);
+    wui_tk_font_shared_system_destroy();
+}
+
+/* Double-clicking inside a multiline text field must select the clicked word
+ * rather than snapping the caret to the end of the buffer, and selections
+ * spanning multiple lines must paint one highlight rectangle per selected line. */
+static void test_multiline_double_click_and_multiline_selection(void) {
+    const char *ttf = inter_regular_path();
+    assert(ttf != NULL);
+
+    wui_tk_font_system *fonts = empty_shared_fonts();
+    assert(wui_tk_font_add_file(fonts, WUI_TK_FONT_REGULAR, wui_tk_cstr(ttf), NULL, NULL) == WUI_TK_OK);
+
+    wui_tk_palette pal = wui_tk_palette_preset(WUI_TK_THEME_DARK);
+    wui_tk_metrics metrics = wui_tk_metrics_default(1.0f);
+    wui_tk_rect2f vp = wui_tk_rect2f_make(0.0f, 0.0f, 400.0f, 300.0f);
+    wui_tk_imm_ctx imm = {0};
+    wui_tk_scene scene = {0};
+    wui_tk_slice sl = {0};
+    assert(wui_tk_imm_init(&imm, &pal, &metrics) == WUI_TK_OK);
+
+    char text[64] = "First caption line\nSecond caption line";
+    wui_tk_imm_text_buf buf = { text, strlen(text), sizeof(text), NULL, NULL };
+    wui_tk_rect2f box = {0};
+    wui_tk_id field_id = 0u;
+
+    /* Frame 1: establish the hit box. */
+    wui_tk_imm_input in = {0};
+    in.now_ms = 100u;
+    in.mouse_pos = wui_tk_vec2f_make(-1000.0f, -1000.0f);
+    assert(wui_tk_imm_begin_frame(&imm, &scene, vp, &in) == WUI_TK_OK);
+    assert(wui_tk_imm_begin_slice(&imm, &sl, vp) == WUI_TK_OK);
+    (void)wui_tk_imm_input_text_multiline(
+        &imm, WUI_TK_LIT("##Notes"), wui_tk_vec2f_make(260.0f, 80.0f), WUI_TK_INPUT_NONE, &buf);
+    box = wui_tk_imm_last_item_rect(&imm);
+    field_id = wui_tk_imm_last_item_id(&imm);
+    assert(wui_tk_imm_commit_slice(&imm) == WUI_TK_OK);
+    assert(wui_tk_imm_end_frame(&imm) == WUI_TK_OK);
+
+    float font_px = roundf(metrics.body_size * metrics.scale);
+    float pad_x = roundf(8.0f * metrics.scale);
+    float pad_y = roundf(metrics.frame_padding_y * metrics.scale);
+    wui_tk_vec2f line1_prefix = wui_tk_ui_measure_text(WUI_TK_FONT_REGULAR, font_px, WUI_TK_LIT("First cap"), 0.0f);
+    wui_tk_vec2f caption_click = wui_tk_vec2f_make(box.x + pad_x + line1_prefix.x, box.y + pad_y + font_px * 0.4f);
+
+    /* Click 1 focuses the multiline box on "caption"; click 2 double-clicks to select "caption". */
+    in = (wui_tk_imm_input){0};
+    in.now_ms = 116u;
+    in.mouse_pos = caption_click;
+    in.mouse_down[WUI_TK_MOUSE_LEFT] = 1u;
+    in.mouse_clicked[WUI_TK_MOUSE_LEFT] = 1u;
+    assert(wui_tk_imm_begin_frame(&imm, &scene, vp, &in) == WUI_TK_OK);
+    assert(wui_tk_imm_begin_slice(&imm, &sl, vp) == WUI_TK_OK);
+    (void)wui_tk_imm_input_text_multiline(
+        &imm, WUI_TK_LIT("##Notes"), wui_tk_vec2f_make(260.0f, 80.0f), WUI_TK_INPUT_NONE, &buf);
+    assert(wui_tk_imm_commit_slice(&imm) == WUI_TK_OK);
+    assert(wui_tk_imm_end_frame(&imm) == WUI_TK_OK);
+
+    in = (wui_tk_imm_input){0};
+    in.now_ms = 140u;
+    in.mouse_pos = caption_click;
+    in.mouse_down[WUI_TK_MOUSE_LEFT] = 1u;
+    in.mouse_clicked[WUI_TK_MOUSE_LEFT] = 1u;
+    in.mouse_double_clicked[WUI_TK_MOUSE_LEFT] = 1u;
+    assert(wui_tk_imm_begin_frame(&imm, &scene, vp, &in) == WUI_TK_OK);
+    assert(wui_tk_imm_begin_slice(&imm, &sl, vp) == WUI_TK_OK);
+    (void)wui_tk_imm_input_text_multiline(
+        &imm, WUI_TK_LIT("##Notes"), wui_tk_vec2f_make(260.0f, 80.0f), WUI_TK_INPUT_NONE, &buf);
+    assert(wui_tk_imm_commit_slice(&imm) == WUI_TK_OK);
+    assert(wui_tk_imm_end_frame(&imm) == WUI_TK_OK);
+
+    wui_tk_imm_text_field_info tinfo = {0};
+    assert(wui_tk_imm_get_text_field_state(&imm, field_id, &tinfo));
+    assert(tinfo.selection_anchor_byte == 6u);
+    assert(tinfo.cursor_byte == 13u);
+
+    /* Double-clicking beyond the end of line 1 selects "line", not '\n'. */
+    wui_tk_vec2f line1_end_click = wui_tk_vec2f_make(box.x + box.width - 6.0f, box.y + pad_y + font_px * 0.4f);
+    in = (wui_tk_imm_input){0};
+    in.now_ms = 200u;
+    in.mouse_pos = line1_end_click;
+    in.mouse_down[WUI_TK_MOUSE_LEFT] = 1u;
+    in.mouse_clicked[WUI_TK_MOUSE_LEFT] = 1u;
+    in.mouse_double_clicked[WUI_TK_MOUSE_LEFT] = 1u;
+    assert(wui_tk_imm_begin_frame(&imm, &scene, vp, &in) == WUI_TK_OK);
+    assert(wui_tk_imm_begin_slice(&imm, &sl, vp) == WUI_TK_OK);
+    (void)wui_tk_imm_input_text_multiline(
+        &imm, WUI_TK_LIT("##Notes"), wui_tk_vec2f_make(260.0f, 80.0f), WUI_TK_INPUT_NONE, &buf);
+    assert(wui_tk_imm_commit_slice(&imm) == WUI_TK_OK);
+    assert(wui_tk_imm_end_frame(&imm) == WUI_TK_OK);
+    assert(wui_tk_imm_get_text_field_state(&imm, field_id, &tinfo));
+    assert(tinfo.selection_anchor_byte == 14u);
+    assert(tinfo.cursor_byte == 18u);
+
+    /* Select all across both lines and confirm two selection highlight rects at distinct Y positions. */
+    wui_tk_imm_key_event sel_all_key = { WUI_TK_KEY_A, 0u, { 0u, 0u, 0u } };
+    in = (wui_tk_imm_input){0};
+    in.now_ms = 240u;
+    in.mouse_pos = line1_end_click;
+    in.mods =
+#ifdef __APPLE__
+        WUI_TK_MOD_SUPER;
+#else
+        WUI_TK_MOD_CTRL;
+#endif
+    in.keys_pressed = &sel_all_key;
+    in.keys_pressed_count = 1u;
+    assert(wui_tk_imm_begin_frame(&imm, &scene, vp, &in) == WUI_TK_OK);
+    assert(wui_tk_imm_begin_slice(&imm, &sl, vp) == WUI_TK_OK);
+    (void)wui_tk_imm_input_text_multiline(
+        &imm, WUI_TK_LIT("##Notes"), wui_tk_vec2f_make(260.0f, 80.0f), WUI_TK_INPUT_NONE, &buf);
+    assert(wui_tk_imm_commit_slice(&imm) == WUI_TK_OK);
+    assert(wui_tk_imm_end_frame(&imm) == WUI_TK_OK);
+
+    assert(wui_tk_imm_get_text_field_state(&imm, field_id, &tinfo));
+    assert(tinfo.selection_anchor_byte == 0u);
+    assert(tinfo.cursor_byte == strlen(text));
+
+    wui_tk_color sel_col = wui_tk_color_with_alpha(pal.accent, 0.38f);
+    uint32_t sel_rects = 0u;
+    float sel_min_y = 1e9f;
+    float sel_max_y = -1e9f;
+    for (uint32_t i = 0u; i < sl.instance_count; i++) {
+        const wui_tk_instance *inst = &sl.instances[i];
+        if (wui_tk_unpack_primitive_kind(inst->kind_and_corners) == WUI_TK_PRIM_SOLID_RECT &&
+            inst->fill_from.r == sel_col.r && inst->fill_from.g == sel_col.g &&
+            inst->fill_from.b == sel_col.b && inst->fill_from.a == sel_col.a) {
+            sel_rects++;
+            if (inst->y < sel_min_y) sel_min_y = inst->y;
+            if (inst->y > sel_max_y) sel_max_y = inst->y;
+        }
+    }
+    assert(sel_rects == 2u);
+    assert((sel_max_y - sel_min_y) >= font_px * 0.75f);
+
+    wui_tk_slice_destroy(&sl);
+    wui_tk_scene_destroy(&scene);
+    wui_tk_imm_destroy(&imm);
+    wui_tk_font_shared_system_destroy();
+}
+
 int main(void) {
     test_poisoned_empty_slices();
     test_imm_widgets_and_ping_pong_frames();
@@ -1498,6 +1915,9 @@ int main(void) {
     test_v002_css_fkeys_scroll_text_and_slice_meta();
     test_popup_opening_click_persistence();
     test_text_field_focus_and_deactivation_lifecycle();
+    test_collapsible_reset_icon_and_segmented_pill_regressions();
+    test_tooltip_and_input_text_emit_glyph_instances();
+    test_multiline_double_click_and_multiline_selection();
     printf("test_ui: all tests passed!\n");
     return 0;
 }

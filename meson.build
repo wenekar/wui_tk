@@ -239,3 +239,7 @@ endif
 if get_option('benchmarks')
     subdir('benchmarks')
 endif
+
+if get_option('examples')
+    subdir('examples')
+endif

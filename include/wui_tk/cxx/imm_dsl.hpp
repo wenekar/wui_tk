@@ -2301,7 +2301,7 @@ public:
         }
         wui_tk_imm_input c_inp{};
 #if WUI_TK_DSL_HAS_SDL3
-        if (m_has_sdl_events && m_window) {
+        if (m_has_sdl_events) {
             wui_tk_host_sdl3_begin_frame(&m_sdl_state, m_window, nowMs, &c_inp);
         }
 #endif
@@ -2397,8 +2397,9 @@ public:
         (void)wui_tk_imm_end_frame(raw());
 #if WUI_TK_DSL_HAS_SDL3
         if (m_has_sdl_events) {
+            /* Keep m_has_sdl_events active after the first SDL event so frames with
+             * zero new events preserve pointer coordinates and held button state. */
             wui_tk_host_sdl3_end_frame(&m_sdl_state);
-            m_has_sdl_events = false;
         }
 #endif
         m_deferred_storage.clear();

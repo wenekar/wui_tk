@@ -7,6 +7,16 @@
 #include "wui_tk/icons.h"
 #include "wui_tk/wui_tk.h"
 
+#if WUI_TK_DSL_HAS_SDL3 && defined(__has_include)
+#  if __has_include(<SDL3/SDL.h>)
+#    include <SDL3/SDL.h>
+#    define WUI_TK_TEST_CXX_SDL3 1
+#  endif
+#endif
+#ifndef WUI_TK_TEST_CXX_SDL3
+#  define WUI_TK_TEST_CXX_SDL3 0
+#endif
+
 #include <array>
 #include <cassert>
 #include <cmath>
@@ -897,6 +907,115 @@ static void
     SetCurrentUiContext(prev_ctx);
 }
 
+#if WUI_TK_TEST_CXX_SDL3
+/* SDL3 events must retain pointer position and held buttons on frames where no
+ * new SDL event arrives, such as hover-animation or active-item redraw frames. */
+static void test_sdl3_events_persist_hover_and_drag_across_idle_frames(void) {
+    using namespace wui_tk;
+    SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "dummy");
+    if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) {
+        return;
+    }
+    SDL_Window *window = SDL_CreateWindow("wui_tk_sdl3_test", 400, 300, SDL_WINDOW_HIDDEN);
+    assert(window != nullptr);
+
+    UiContext *prev_ctx = GetCurrentUiContext();
+    {
+        UiContext ui;
+        ui.SetWindow(window, 1u);
+        ui.SetDisplaySize({400.0f, 300.0f}, 1.0f);
+        SetCurrentUiContext(&ui);
+
+        float scrub_val = 10.0f;
+        RectF btn_rect{};
+        RectF scrub_rect{};
+        uint32_t now_ms = 100u;
+
+        auto draw = [&]() {
+            ui.BeginFrame(1.0f / 60.0f, now_ms);
+            now_ms += 16u;
+            auto &builder = ui.BeginSlice("workspace", {0.0f, 0.0f, 400.0f, 300.0f});
+            builder.SetCursorScreenPos({80.0f, 40.0f});
+            (void)Button("Action", {100.0f, 28.0f});
+            btn_rect = builder.GetLastItemRect();
+
+            builder.SetCursorScreenPos({80.0f, 100.0f});
+            builder.SetNextItemWidth(120.0f);
+            (void)ScrubFloat("##Value", "", scrub_val, 1.0f, 0.0f, 200.0f, "%.1f");
+            scrub_rect = builder.GetLastItemRect();
+            ui.EndSlice();
+            ui.EndFrame();
+        };
+
+        auto push_motion = [&](float x, float y) {
+            SDL_Event ev{};
+            ev.type = SDL_EVENT_MOUSE_MOTION;
+            ev.motion.x = x;
+            ev.motion.y = y;
+            ui.ProcessSdlEvent(ev);
+        };
+        auto push_button = [&](bool down, float x, float y) {
+            SDL_Event ev{};
+            ev.type = down ? SDL_EVENT_MOUSE_BUTTON_DOWN : SDL_EVENT_MOUSE_BUTTON_UP;
+            ev.button.button = SDL_BUTTON_LEFT;
+            ev.button.clicks = 1u;
+            ev.button.x = x;
+            ev.button.y = y;
+            ui.ProcessSdlEvent(ev);
+        };
+
+        /* Populate hit boxes. */
+        draw();
+
+        /* Hover the button, then render an idle frame with zero new SDL events. */
+        const float bx = (btn_rect.MinX + btn_rect.MaxX) * 0.5f;
+        const float by = (btn_rect.MinY + btn_rect.MaxY) * 0.5f;
+        push_motion(bx, by);
+        draw();
+        const UiId btn_hover_id = ui.GetHoveredId();
+        assert(btn_hover_id != 0u);
+        assert(std::fabs(ui.GetInput().MousePos.X - bx) < 0.5f);
+        assert(std::fabs(ui.GetInput().MousePos.Y - by) < 0.5f);
+
+        draw();
+        assert(std::fabs(ui.GetInput().MousePos.X - bx) < 0.5f);
+        assert(std::fabs(ui.GetInput().MousePos.Y - by) < 0.5f);
+        assert(ui.GetHoveredId() == btn_hover_id);
+
+        /* Press the scrub box, render an idle redraw frame, then drag right. */
+        const float sx = (scrub_rect.MinX + scrub_rect.MaxX) * 0.5f;
+        const float sy = (scrub_rect.MinY + scrub_rect.MaxY) * 0.5f;
+        push_motion(sx, sy);
+        draw();
+        push_button(true, sx, sy);
+        draw();
+        const UiId scrub_active_id = ui.GetActiveId();
+        assert(scrub_active_id != 0u);
+        assert(ui.IsMouseDown(UiMouseButton::Left));
+
+        draw();
+        assert(ui.IsMouseDown(UiMouseButton::Left));
+        assert(ui.GetActiveId() == scrub_active_id);
+
+        push_motion(sx + 40.0f, sy);
+        draw();
+        assert(ui.IsMouseDown(UiMouseButton::Left));
+        assert(ui.IsMouseDragging(UiMouseButton::Left, 2.0f));
+        assert(ui.GetActiveId() == scrub_active_id);
+        assert(scrub_val > 10.0f);
+
+        /* Release ends the drag cleanly. */
+        push_button(false, sx + 40.0f, sy);
+        draw();
+        assert(!ui.IsMouseDown(UiMouseButton::Left));
+        assert(ui.GetActiveId() == 0u);
+    }
+    SetCurrentUiContext(prev_ctx);
+    SDL_DestroyWindow(window);
+    SDL_QuitSubSystem(SDL_INIT_VIDEO);
+}
+#endif
+
 int main(void) {
     test_slice_conversions();
     test_raii_arena_and_pool();
@@ -908,6 +1027,9 @@ int main(void) {
     test_open_slice_survives_slice_cache_growth();
     test_popup_slices_draw_above_workspace_slices_in_submenu_order();
     test_dragging_from_empty_workspace_space_leaves_button_hover_clear_until_release();
+#if WUI_TK_TEST_CXX_SDL3
+    test_sdl3_events_persist_hover_and_drag_across_idle_frames();
+#endif
     /* Immediate-mode contexts create the shared font system; the font session ends
      * here and releases it and its fontconfig reference before exit. */
     wui_tk_font_done();
