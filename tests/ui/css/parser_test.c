@@ -850,6 +850,109 @@ static void test_appended_sheet_holds_app_rules(void) {
     wui_tk_css_sheet_clear(&sheet);
 }
 
+static void nest_color_mix(char *buf, size_t cap, int depth) {
+    size_t len = 0u;
+    for (int i = 0; i < depth; i++) {
+        len += (size_t)snprintf(buf + len, cap - len, "color-mix(in srgb, ");
+    }
+    len += (size_t)snprintf(buf + len, cap - len, "#000000");
+    for (int i = 0; i < depth; i++) {
+        len += (size_t)snprintf(buf + len, cap - len, ", #ffffff)");
+    }
+    assert(len < cap);
+}
+
+static void test_color_mix(void) {
+    static const struct {
+        const char *text;
+        uint32_t argb;
+    } valid[] = {
+        { "color-mix(in srgb, #45475a, #cdd6f4 14%)", 0xFF585B70u },
+        { "color-mix(in srgb, 86% #45475a, #cdd6f4)", 0xFF585B70u },
+        { "color-mix( in  srgb , black , white )", 0xFF808080u },
+        { "color-mix(in srgb, rgb(0, 0, 0) 25%, rgb(255, 255, 255))", 0xFFBFBFBFu },
+        /* Percentages that sum to 60 mix half and half at 60% alpha. */
+        { "color-mix(in srgb, black 30%, white 30%)", 0x99808080u },
+        /* Premultiplied interpolation keeps the hue of the opaque color. */
+        { "color-mix(in srgb, transparent, #ff0000)", 0x80FF0000u },
+        { "color-mix(in srgb, color-mix(in srgb, #45475a, #cdd6f4 14%), #cdd6f4 17%)", 0xFF6C7086u },
+    };
+    for (size_t i = 0u; i < sizeof(valid) / sizeof(valid[0]); i++) {
+        wui_tk_color c = {0};
+        assert(wui_tk_css_parse_color(wui_tk_cstr(valid[i].text), &c));
+        assert(wui_tk_color_to_argb32(c) == valid[i].argb);
+    }
+    static const char *const invalid[] = {
+        "color-mix(#000000, #ffffff)",
+        "color-mix(in hsl, #000000, #ffffff)",
+        "color-mix(in srgb, #000000)",
+        "color-mix(in srgb, #000000, #ffffff, #808080)",
+        "color-mix(in srgb, #000000 120%, #ffffff)",
+        "color-mix(in srgb, #000000 0%, #ffffff 0%)",
+        "color-mix(in srgb, #000000 10% 20%, #ffffff)",
+        "color-mix(in srgb, #000000, #ffffff) x",
+        "color-mix(in srgb, #000000, #ffffff",
+    };
+    for (size_t i = 0u; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+        wui_tk_color c = {0};
+        assert(!wui_tk_css_parse_color(wui_tk_cstr(invalid[i]), &c));
+    }
+    char nested[512];
+    wui_tk_color c = {0};
+    nest_color_mix(nested, sizeof(nested), 8);
+    assert(wui_tk_css_parse_color(wui_tk_cstr(nested), &c));
+    nest_color_mix(nested, sizeof(nested), 9);
+    assert(!wui_tk_css_parse_color(wui_tk_cstr(nested), &c));
+}
+
+static void test_function_colors_in_shorthands(void) {
+    wui_tk_css_sheet sheet = {0};
+    assert(wui_tk_css_parse(&sheet, WUI_TK_LIT(
+        ".a { border: 2px solid rgb(1, 2, 3); }"
+        ".b { box-shadow: 0 2px 4px color-mix(in srgb, black 50%, transparent); }"
+        ".c { border-width: 3px; border: hidden; }")) == WUI_TK_OK);
+    wui_tk_css_style a, b, c;
+    wui_tk_css_style_resolve(&sheet, WUI_TK_LIT("a"), ((wui_tk_str){0}), ((wui_tk_str){0}), WUI_TK_CSS_PSEUDO_NONE, &a);
+    assert(a.border_width.unit == WUI_TK_CSS_UNIT_PX && a.border_width.val == 2.0f);
+    assert(wui_tk_color_to_argb32(a.border_color) == 0xFF010203u);
+    wui_tk_css_style_resolve(&sheet, WUI_TK_LIT("b"), ((wui_tk_str){0}), ((wui_tk_str){0}), WUI_TK_CSS_PSEUDO_NONE, &b);
+    assert((b.has_flags & WUI_TK_CSS_HAS_SHADOW) != 0u);
+    assert(b.shadow_blur.val == 4.0f);
+    assert(wui_tk_color_to_argb32(b.shadow_color) == 0x80000000u);
+    wui_tk_css_style_resolve(&sheet, WUI_TK_LIT("c"), ((wui_tk_str){0}), ((wui_tk_str){0}), WUI_TK_CSS_PSEUDO_NONE, &c);
+    assert(c.border_width.unit == WUI_TK_CSS_UNIT_PX && c.border_width.val == 0.0f);
+    wui_tk_css_sheet_clear(&sheet);
+}
+
+static void test_core_state_colors_follow_theme(void) {
+    wui_tk_css_sheet sheet = {0};
+    wui_tk_css_init_default(&sheet);
+    const uint32_t pressed = WUI_TK_CSS_PSEUDO_HOVER | WUI_TK_CSS_PSEUDO_ACTIVE;
+    wui_tk_css_style button;
+    wui_tk_css_style_resolve(&sheet, WUI_TK_LIT("button"), ((wui_tk_str){0}), WUI_TK_LIT("button"), pressed, &button);
+    assert(wui_tk_color_to_argb32(button.bg_color) == 0xFF585B70u);
+    wui_tk_css_style_resolve(&sheet, WUI_TK_LIT("button"), ((wui_tk_str){0}), WUI_TK_LIT("button"),
+        WUI_TK_CSS_PSEUDO_FOCUS, &button);
+    assert(wui_tk_color_to_argb32(button.border_color) == 0xFF45475Au);
+    wui_tk_css_style_resolve(&sheet, WUI_TK_LIT("button"), ((wui_tk_str){0}), WUI_TK_LIT("button"),
+        WUI_TK_CSS_PSEUDO_FOCUS | WUI_TK_CSS_PSEUDO_FOCUS_VISIBLE, &button);
+    assert(wui_tk_color_to_argb32(button.border_color) == 0xFF89B4FAu);
+    wui_tk_css_style tab;
+    wui_tk_css_style_resolve(&sheet, WUI_TK_LIT("tab"), ((wui_tk_str){0}), ((wui_tk_str){0}),
+        WUI_TK_CSS_PSEUDO_ACTIVE, &tab);
+    assert(wui_tk_color_to_argb32(tab.bg_color) == 0xFF6C7086u);
+
+    /* A theme that sets only base colors gets pressed colors derived from them. */
+    assert(wui_tk_css_parse(&sheet, WUI_TK_LIT(
+        ":root { --control-hover-bg: #000000; --fg: #ffffff; }")) == WUI_TK_OK);
+    wui_tk_css_style_resolve(&sheet, WUI_TK_LIT("button"), ((wui_tk_str){0}), WUI_TK_LIT("button"), pressed, &button);
+    assert(wui_tk_color_to_argb32(button.bg_color) == 0xFF242424u);
+    wui_tk_css_style_resolve(&sheet, WUI_TK_LIT("tab"), ((wui_tk_str){0}), ((wui_tk_str){0}),
+        WUI_TK_CSS_PSEUDO_ACTIVE, &tab);
+    assert(wui_tk_color_to_argb32(tab.bg_color) != 0xFF6C7086u);
+    wui_tk_css_sheet_clear(&sheet);
+}
+
 static void extended_properties_test(void) {
     wui_tk_css_sheet sheet = {0};
     assert(wui_tk_css_parse(&sheet, WUI_TK_LIT(
@@ -944,8 +1047,11 @@ int main(void) {
     test_cyclic_variable_diagnostic();
     test_variable_defined_after_its_use();
     test_border_shorthand();
+    test_color_mix();
+    test_function_colors_in_shorthands();
     extended_properties_test();
     test_appended_sheet_holds_app_rules();
+    test_core_state_colors_follow_theme();
     wui_tk_css_shutdown();
     printf("PASS: CSS parser tests\n");
     return 0;

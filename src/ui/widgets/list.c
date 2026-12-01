@@ -280,7 +280,10 @@ static void row_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint) 
         return;
     }
     unsigned pseudo = 0u;
-    if (l->state.hovered == row->index) pseudo |= WUI_TK_CSS_PSEUDO_HOVER;
+    if (l->state.hovered == row->index) {
+        pseudo |= WUI_TK_CSS_PSEUDO_HOVER;
+        if (l->state.pressed && selectable(it)) pseudo |= WUI_TK_CSS_PSEUDO_ACTIVE;
+    }
     if (l->state.selected == row->index) pseudo |= WUI_TK_CSS_PSEUDO_FOCUS;
     if ((it->flags & WUI_TK_LIST_ITEM_DISABLED) != 0u) pseudo |= WUI_TK_CSS_PSEUDO_DISABLED;
     if ((it->flags & WUI_TK_LIST_ITEM_CHECKED) != 0u) pseudo |= WUI_TK_CSS_PSEUDO_CHECKED;
@@ -444,6 +447,13 @@ static int32_t row_at(const wui_tk_list *l, wui_tk_vec2i pos) {
         }
     }
     return -1;
+}
+
+static void set_pressed(wui_tk_list *l, bool pressed) {
+    if (l->state.pressed != pressed) {
+        l->state.pressed = pressed;
+        wui_tk_widget_invalidate_flags(&l->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+    }
 }
 
 static void set_hovered(wui_tk_list *l, int32_t index) {
@@ -616,6 +626,7 @@ static bool list_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
         return list_key(l, &event->data.key);
     }
     if (event->kind == WUI_TK_EVENT_CAPTURE_LOST) {
+        set_pressed(l, false);
         drop_clear(l);
         return true;
     }
@@ -638,6 +649,7 @@ static bool list_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
         set_hovered(l, row_at(l, p->pos));
         return false;
     case WUI_TK_POINTER_LEAVE:
+        set_pressed(l, false);
         set_hovered(l, -1);
         return true;
     case WUI_TK_POINTER_PRESS:
@@ -646,6 +658,7 @@ static bool list_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
         }
         set_hovered(l, row_at(l, p->pos));
         if (l->state.hovered >= 0 && selectable(&l->state.items[l->state.hovered])) {
+            set_pressed(l, true);
             if (l->state.allow_focus) {
                 wui_tk_widget_focus(widget);
             }
@@ -657,7 +670,9 @@ static bool list_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
         }
         return l->state.hovered >= 0;
     case WUI_TK_POINTER_RELEASE:
-        return p->button == 0u && activate(l, l->state.hovered);
+        if (p->button != 0u) return false;
+        set_pressed(l, false);
+        return activate(l, l->state.hovered);
     default:
         return false;
     }
@@ -710,6 +725,7 @@ void wui_tk_list_init(wui_tk_list *l) {
     }
     *l = (wui_tk_list){0};
     l->state.hovered = -1;
+    l->state.pressed = false;
     l->state.selected = -1;
     l->state.drop_slot = -1;
     l->state.drop_into = -1;
@@ -754,6 +770,7 @@ bool wui_tk_list_set_items(
     free_items(l);
     l->state.n = 0;
     l->state.hovered = -1;
+    l->state.pressed = false;
     l->state.selected = -1;
     drop_clear(l);
     wui_tk_widget_invalidate(&l->widget);

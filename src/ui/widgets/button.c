@@ -14,7 +14,10 @@ enum {
     BUTTON_DISABLED = 1u << 0,
     BUTTON_PRESSED  = 1u << 1,
     BUTTON_HOVERED  = 1u << 2,
-    BUTTON_FOCUSED  = 1u << 3
+    BUTTON_FOCUSED  = 1u << 3,
+    BUTTON_ENTER_PRESSED = 1u << 4,
+    BUTTON_SPACE_PRESSED = 1u << 5,
+    BUTTON_CHECKED = 1u << 6
 };
 
 static wui_tk_grid_text_style button_style(const wui_tk_button *button) {
@@ -64,8 +67,8 @@ static void button_paint(const wui_tk_widget *widget, wui_tk_paint_context *pain
         return;
     }
     bool bordered = box.border_width > 0 && box.border_color.a > 0u;
-    if (!bordered && (button->state.flags & BUTTON_FOCUSED) != 0u) {
-        wui_tk_paint_rect_stroke(paint, bounds, 1, fg);
+    if (!bordered && wui_tk_widget_focus_visible(widget)) {
+        wui_tk_paint_rect_stroke(paint, bounds, wui_tk_widget_hairline_width(widget), fg);
     }
 
     const char *text = wui_tk_button_text(button);
@@ -98,12 +101,18 @@ static bool button_set_state(wui_tk_button *button, unsigned state) {
     button->state.flags = state;
     unsigned pseudo = 0u;
     if ((state & BUTTON_HOVERED) != 0u) pseudo |= WUI_TK_CSS_PSEUDO_HOVER;
-    if ((state & BUTTON_PRESSED) != 0u) pseudo |= WUI_TK_CSS_PSEUDO_ACTIVE;
+    if ((state & (BUTTON_PRESSED | BUTTON_ENTER_PRESSED | BUTTON_SPACE_PRESSED)) != 0u) pseudo |= WUI_TK_CSS_PSEUDO_ACTIVE;
     if ((state & BUTTON_FOCUSED) != 0u) pseudo |= WUI_TK_CSS_PSEUDO_FOCUS;
     if ((state & BUTTON_DISABLED) != 0u) pseudo |= WUI_TK_CSS_PSEUDO_DISABLED;
+    if ((state & BUTTON_CHECKED) != 0u) pseudo |= WUI_TK_CSS_PSEUDO_CHECKED;
     wui_tk_widget_set_style_pseudo(&button->widget, pseudo);
     wui_tk_widget_invalidate_flags(&button->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
     return true;
+}
+
+void wui_tk_button_set_checked_internal(wui_tk_button *button, bool checked) {
+    unsigned state = button->state.flags;
+    button_set_state(button, checked ? state | BUTTON_CHECKED : state & ~BUTTON_CHECKED);
 }
 
 static void button_clicked(wui_tk_button *button) {
@@ -125,6 +134,14 @@ static bool button_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
         button_set_state(button, button->state.flags & ~BUTTON_PRESSED);
         return true;
     }
+    if (event->kind == WUI_TK_EVENT_WINDOW_FOCUS) {
+        /* A key held while the window deactivates releases in another
+           window, so its press must not keep the button pressed. */
+        if (!event->data.window_focused) {
+            button_set_state(button, button->state.flags & ~(BUTTON_ENTER_PRESSED | BUTTON_SPACE_PRESSED));
+        }
+        return false;
+    }
     if ((button->state.flags & BUTTON_DISABLED) != 0u) {
         return false;
     }
@@ -133,7 +150,7 @@ static bool button_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
         return true;
     }
     if (event->kind == WUI_TK_EVENT_FOCUS_OUT) {
-        button_set_state(button, button->state.flags & ~(BUTTON_FOCUSED | BUTTON_PRESSED));
+        button_set_state(button, button->state.flags & ~(BUTTON_FOCUSED | BUTTON_PRESSED | BUTTON_ENTER_PRESSED | BUTTON_SPACE_PRESSED));
         return true;
     }
     if (event->kind == WUI_TK_EVENT_KEY) {
@@ -142,8 +159,13 @@ static bool button_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
             !(key->key == WUI_TK_UI_KEY_CHAR && key->text == ' ')) {
             return false;
         }
+        unsigned key_flag = key->key == WUI_TK_UI_KEY_ENTER
+            ? BUTTON_ENTER_PRESSED : BUTTON_SPACE_PRESSED;
         if (key->action == WUI_TK_UI_KEY_PRESS) {
+            button_set_state(button, button->state.flags | key_flag);
             button_clicked(button);
+        } else if (key->action == WUI_TK_UI_KEY_RELEASE) {
+            button_set_state(button, button->state.flags & ~key_flag);
         }
         return true;
     }
@@ -228,6 +250,7 @@ static const wui_tk_widget_ops BUTTON_OPS = {
     .name = "button",
     .measure = button_measure,
     .event = button_event,
+    .key_release = true,
     .paint = button_paint,
     .destroy = button_destroy,
     .accessibility = button_accessibility,
@@ -302,7 +325,7 @@ void wui_tk_button_set_disabled(wui_tk_button *button, bool disabled) {
     }
     unsigned state = button->state.flags;
     if (disabled) {
-        state = (state | BUTTON_DISABLED) & ~(BUTTON_PRESSED | BUTTON_HOVERED | BUTTON_FOCUSED);
+        state = (state | BUTTON_DISABLED) & ~(BUTTON_PRESSED | BUTTON_ENTER_PRESSED | BUTTON_SPACE_PRESSED | BUTTON_HOVERED | BUTTON_FOCUSED);
     } else {
         state &= ~BUTTON_DISABLED;
     }

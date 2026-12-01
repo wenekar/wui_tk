@@ -41,7 +41,8 @@ tb_layout tb_layout_for(const wui_tk_tabbar *tb, int32_t n_tabs, wui_tk_vec2i si
     wui_tk_css_style close = tb_style(tb, p->tab_close, WUI_TK_CSS_PSEUDO_NONE);
     wui_tk_css_style fresh = tb_style(tb, p->tab_new, WUI_TK_CSS_PSEUDO_NONE);
     wui_tk_css_style card = tb_style(tb, p->tab_preview, WUI_TK_CSS_PSEUDO_NONE);
-    wui_tk_css_style focus = tb_style(tb, p->tab, WUI_TK_CSS_PSEUDO_FOCUS);
+    wui_tk_css_style focus = tb_style(tb, p->tab,
+        WUI_TK_CSS_PSEUDO_FOCUS | WUI_TK_CSS_PSEUDO_FOCUS_VISIBLE);
     wui_tk_css_style drop = tb_style(tb, p->tab_drop, WUI_TK_CSS_PSEUDO_NONE);
 
     int32_t css_height = wui_tk_css_ctx_size(ctx, bar.height, 0.0f);

@@ -1,7 +1,9 @@
 /* The UI core stylesheet. The UI library embeds this file in a generated
    header, so an edit here needs no code change. The :root block holds the
    variables of the default theme. A theme file can redefine any of them. The
-   sheet holds the default rules of the core widgets. */
+   sheet holds the default rules of the core widgets. Variables resolve after
+   a theme loads, so a variable defined with color-mix(), such as
+   --control-active-bg, follows the base colors of the theme. */
 
 :root {
     --surface: #1e1e2e;
@@ -18,6 +20,7 @@
     --section-fg: var(--accent);
     --control-bg: #313244;
     --control-hover-bg: #45475a;
+    --control-active-bg: color-mix(in srgb, var(--control-hover-bg), var(--fg) 14%);
     --control-hover-fg: var(--fg);
     --control-disabled-bg: var(--control-bg);
     --control-disabled-fg: var(--disabled-fg);
@@ -40,6 +43,8 @@
     --tab-hover-bg: #313244;
     --tab-hover-fg: var(--fg);
     --tab-active-bg: #45475a;
+    --tab-active-hover-bg: color-mix(in srgb, var(--tab-active-bg), var(--fg) 14%);
+    --tab-pressed-bg: color-mix(in srgb, var(--tab-active-hover-bg), var(--fg) 17%);
     --tab-active-fg: #ffffff;
     --tab-close-fg: #a6adc8;
     --tab-radius: 4px;
@@ -48,7 +53,7 @@
 
 .label-selection { background: var(--selection-bg); color: var(--selection-fg); }
 .label-link { color: var(--accent); border-width: 1px; }
-.label-link:hover, .label-link:focus { color: var(--accent-hover); }
+.label-link:hover, .label-link:focus-visible { color: var(--accent-hover); }
 .label-link:disabled { color: var(--disabled-fg); }
 .label-focus { border-color: var(--accent); border-width: 1px; }
 .scrollbar { width: 8px; padding: 0 1px; }
@@ -71,6 +76,7 @@
 .menu-list { flex-direction: column; padding: 4px; }
 .menu-list .menu-item { min-height: 1.25em; padding: 0.15em 0.8em; gap: 2ch; border-radius: 4px; cursor: pointer; }
 .menu-list .menu-item:focus { background: var(--menu-hover-bg); color: var(--control-hover-fg); }
+.menu-list .menu-item:active { background: var(--control-active-bg); color: var(--control-hover-fg); }
 .menu-list .menu-item:disabled { color: var(--disabled-fg); cursor: default; }
 .menu-list .menu-shortcut { color: var(--muted); }
 .menu-list .menu-separator { height: 1px; margin: 4px 6px; background: var(--border); }
@@ -80,9 +86,14 @@
 .text-input-text.empty { color: var(--dim-fg); }
 .text-input-selection { background: var(--selection-bg); }
 .text-input-caret { background: var(--caret-color); }
-.button:focus { background: var(--control-hover-bg); color: var(--button-focus-fg); }
-.dropdown-button { padding: 0.4em 1ch; background: var(--control-bg); color: var(--fg); border-radius: 4px; cursor: pointer; }
-.dropdown-button:hover, .dropdown-button:focus { background: var(--control-hover-bg); color: var(--control-hover-fg); }
+.button { background: var(--control-bg); color: var(--fg); border-color: var(--border); border-width: 1px; border-radius: 4px; padding: 0.4em 1ch; cursor: pointer; }
+.button:focus-visible { border-color: var(--accent); }
+.button:hover { background: var(--control-hover-bg); color: var(--control-hover-fg); }
+.button:active { background: var(--control-active-bg); color: var(--control-hover-fg); }
+.button:disabled { background: var(--control-disabled-bg); color: var(--control-disabled-fg); cursor: default; }
+/* A dropdown button also has the button class; :checked marks an open popup. */
+.dropdown-button:checked { border-color: var(--accent); }
+.dropdown-button:checked:hover { border-color: var(--accent-hover); }
 .dropdown-popup { width: 46ch; height: 17em; padding: 0.6em 1ch; gap: 0.5em; align-items: stretch; background: var(--surface); color: var(--fg); border-radius: 6px; }
 .dropdown-scroll { height: grow; }
 .tab-bar { height: 2.2em; flex-direction: row; align-items: center; padding: 0.25em 0.5em; gap: 0.4em; }
@@ -92,7 +103,9 @@
    colors of a new state in one frame. */
 .tab { height: 1.6em; background: var(--tab-bg); color: var(--tab-fg); border-radius: var(--tab-radius); padding: 0 0.8em; flex-direction: row; align-items: center; gap: 0.5em; cursor: pointer; ripple: #ffffff30; ripple-duration: 300ms; transition-duration: 300ms; }
 .tab:hover { background: var(--tab-hover-bg); color: var(--tab-hover-fg); }
-.tab:focus { border-color: var(--accent); border-width: 2px; }
+.tab:focus-visible { border-color: var(--accent); border-width: 2px; }
+.tab:checked:hover { background: var(--tab-active-hover-bg); }
+.tab:active { background: var(--tab-pressed-bg); }
 .tab.active { background: var(--tab-active-bg); color: var(--tab-active-fg); }
 .tab.drop-preview { background: var(--accent); opacity: 0.45; border-width: 1px; box-shadow: 0 2px 5px #00000066; }
 .tab-title { cursor: pointer; }
@@ -100,8 +113,10 @@
    left margin as the gap to the title. It reads no other edge. */
 .tab-close { width: 1em; height: 1em; color: var(--tab-close-fg); border-radius: var(--tab-close-radius); padding: 0 4px; margin: 0 0 0 4px; cursor: pointer; }
 .tab-close:hover { background: var(--danger); color: var(--danger-fg); }
+.tab-close:active { background: var(--accent-hover); color: var(--accent-fg); }
 .tab-new { color: var(--tab-fg); border-radius: var(--tab-radius); padding: 0 0.4em; cursor: pointer; }
 .tab-new:hover { background: var(--tab-hover-bg); color: var(--tab-hover-fg); }
+.tab-new:active { background: var(--control-active-bg); color: var(--control-hover-fg); }
 .command-palette { background: var(--surface); border-color: var(--border); border-width: 1px; border-radius: 6px; }
 .command-palette .text-input { background: transparent; border-width: 0; border-radius: 0; min-width: 0; padding: 6px 0; }
 .palette-empty { color: var(--dim-fg); }
@@ -113,10 +128,15 @@
    stylesheet leaves unset. */
 .checkbox, .radio, .switch { padding: 0.15em 0; }
 .checkbox:disabled, .radio:disabled, .switch:disabled { color: var(--control-disabled-fg); }
-.checkbox:focus, .radio:focus, .switch:focus { color: var(--button-focus-fg); }
 .checkbox:checked, .radio:checked, .switch:checked { border-color: var(--accent); }
+.checkbox:hover, .radio:hover, .switch:hover { background: var(--control-hover-bg); color: var(--control-hover-fg); }
+.checkbox:checked:hover, .radio:checked:hover, .switch:checked:hover { border-color: var(--accent-hover); }
+.checkbox:active, .radio:active, .switch:active { background: var(--control-active-bg); color: var(--control-hover-fg); }
 .slider { border-color: var(--accent); min-width: 8ch; }
 .slider:disabled { border-color: var(--control-disabled-bg); color: var(--control-disabled-fg); }
 .progress { background: var(--control-bg); border-color: var(--accent); }
 .spinner { color: var(--section-fg); }
 .icon { color: var(--fg); }
+.icon:focus-visible { border-color: var(--accent); }
+.icon:hover { background: var(--control-hover-bg); color: var(--control-hover-fg); border-radius: 4px; cursor: pointer; }
+.icon:active { background: var(--control-active-bg); color: var(--control-hover-fg); border-radius: 4px; }

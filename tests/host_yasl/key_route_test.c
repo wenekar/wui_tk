@@ -11,6 +11,7 @@
 #include "wui_tk/host_yasl_testing.h"
 #include "wui_tk/input.h"
 #include "wui_tk/view.h"
+#include "wui_tk/widgets.h"
 
 /*
  * The key route reads the command scope of the focus chain.
@@ -656,8 +657,69 @@ static void release_scope_test(void)
     teardown(&f);
 }
 
+static bool count_window_focus(wui_tk_widget *widget, const wui_tk_ui_event *event, void *userdata)
+{
+    (void)widget;
+    if (event->kind == WUI_TK_EVENT_WINDOW_FOCUS) {
+        (*(int *)userdata)++;
+    }
+    return false;
+}
+
+static void route_window_focus(wui_tk_yasl_window *window, bool focused)
+{
+    wui_tk_input_event ev = {
+        .kind = WUI_TK_INPUT_KIND_FOCUS,
+        .focus = { .focused = focused },
+    };
+    wui_tk_yasl_ui_test_route(window, &ev);
+}
+
+/* yasl reports a deactivation instead of releasing held keys. The route
+ * sends the change to the focused control, so a held Space key does not
+ * leave the button pressed, and the root still receives it once. */
+static void window_focus_reaches_focused_control_test(void)
+{
+    static const wui_tk_yasl_config config = { .size = { .x = 320, .y = 200 } };
+    wui_tk_yasl_host_init(&host, NULL, &config, NULL);
+    wui_tk_yasl_window *window = wui_tk_yasl_window_create(&host, &(wui_tk_yasl_open_spec){0});
+    assert(window);
+    wui_tk_widget root;
+    wui_tk_button button;
+    int root_events = 0;
+    wui_tk_widget_init(&root, NULL, NULL);
+    wui_tk_widget_set_event_handler(&root, count_window_focus, &root_events);
+    wui_tk_button_init(&button);
+    wui_tk_button_set_text(&button, "OK");
+    assert(wui_tk_widget_add_child(&root, &button.widget));
+    assert(wui_tk_yasl_ui_mount(window, &(wui_tk_yasl_ui_spec){ .root = &root }));
+    wui_tk_surface *surface = wui_tk_yasl_ui_key_surface(window);
+    wui_tk_surface_resize(surface, (wui_tk_vec2i){ .x = 320, .y = 200 });
+    wui_tk_surface_focus(surface, &button.widget);
+
+    wui_tk_input_event space = {
+        .kind = WUI_TK_INPUT_KIND_KEY,
+        .key = { .codepoint = ' ', .base = ' ', .action = WUI_TK_INPUT_PRESS },
+    };
+    wui_tk_yasl_ui_test_route(window, &space);
+    assert((wui_tk_widget_style_pseudo(&button.widget) & WUI_TK_CSS_PSEUDO_ACTIVE) != 0u);
+    route_window_focus(window, false);
+    assert((wui_tk_widget_style_pseudo(&button.widget) & WUI_TK_CSS_PSEUDO_ACTIVE) == 0u);
+    assert(root_events == 1);
+
+    wui_tk_widget_set_focusable(&root, true);
+    wui_tk_surface_focus(surface, &root);
+    route_window_focus(window, true);
+    assert(root_events == 2);
+
+    wui_tk_yasl_window_destroy(window);
+    wui_tk_yasl_host_test_cleanup(&host);
+    wui_tk_widget_destroy(&root);
+}
+
 int main(void)
 {
+    window_focus_reaches_focused_control_test();
     two_scopes_test();
     zero_scope_app_binding_test();
     focus_chain_scope_test();

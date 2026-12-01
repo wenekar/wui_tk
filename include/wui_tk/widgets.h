@@ -258,6 +258,7 @@ typedef struct wui_tk_list_state {
     int32_t drop_into;
     char style_class[64];
     wui_tk_list_metrics metrics;
+    bool pressed;
     bool pinned;
     bool stop_at_edges;
     bool allow_focus;
@@ -752,10 +753,12 @@ typedef struct wui_tk_tabbar_state {
     int32_t drag_slot;
     int32_t drag_grab_x;
     int32_t pressed_tab;
+    int32_t pressed_close;
     int32_t n_tabs;
     int32_t labels_cap;
     uint8_t drag_state;
     bool hover_new;
+    bool pressed_new;
     bool external_drag;
 } wui_tk_tabbar_state;
 

@@ -10,6 +10,7 @@
 
 #include "host/yasl/internal.h"
 #include "host/yasl/ui_input_internal.h"
+#include "ui/ui_internal.h"
 #include "wui_tk/host_yasl_inspector.h"
 #include "wui_tk/input.h"
 
@@ -268,6 +269,36 @@ static enum wui_tk_yasl_input_result menu_input(
         : result;
 }
 
+/* Returns true when widget is on the path that a window focus event takes
+ * from the application root: the open modal or the root, then its
+ * ancestors. */
+static bool on_root_path(wui_tk_widget *root, const wui_tk_widget *widget)
+{
+    wui_tk_widget *modal = root ? wui_tk_widget_modal(root) : NULL;
+    for (const wui_tk_widget *p = modal ? modal : root; p; p = p->parent) {
+        if (p == widget) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Sends a window focus change to the application root and, when the path
+ * from the root does not reach it, to the focused control. yasl reports a
+ * deactivation instead of releasing the held keys, so a control that tracks
+ * a held key learns about the deactivation this way. */
+static void deliver_window_focus(struct wui_tk_yasl_ui *ui, const wui_tk_ui_event *focus)
+{
+    wui_tk_widget *root = ui->spec.root;
+    wui_tk_widget *focused = wui_tk_surface_focused(&ui->screen);
+    if (focused && !on_root_path(root, focused)) {
+        wui_tk_widget_deliver(focused, focus);
+    }
+    if (root) {
+        wui_tk_widget_event(root, focus);
+    }
+}
+
 void wui_tk_yasl_ui_route(wui_tk_yasl_window *w, wui_tk_input_event *ev)
 {
     if (ev->kind == WUI_TK_INPUT_KIND_KEY && ev->key.action != WUI_TK_INPUT_RELEASE) {
@@ -287,20 +318,19 @@ void wui_tk_yasl_ui_route(wui_tk_yasl_window *w, wui_tk_input_event *ev)
             wui_tk_yasl_ui_ptr(w)->replace_key_text = false;
         }
         break;
-    case WUI_TK_INPUT_KIND_FOCUS:
+    case WUI_TK_INPUT_KIND_FOCUS: {
         if (!ev->focus.focused) {
             wui_tk_yasl_ui_ptr(w)->replace_key_text = false;
             wui_tk_yasl_ui_ptr(w)->key_to_keymap = false;
             wui_tk_surface_cancel_capture(&wui_tk_yasl_ui_ptr(w)->screen);
         }
-        if (wui_tk_yasl_ui_ptr(w)->spec.root) {
-            wui_tk_ui_event focus = wui_tk_ui_event_window_focus(
-                ev->focus.focused,
-                wui_tk_yasl_window_frame_time_ms(w));
-            wui_tk_widget_event(wui_tk_yasl_ui_ptr(w)->spec.root, &focus);
-        }
+        wui_tk_ui_event focus = wui_tk_ui_event_window_focus(
+            ev->focus.focused,
+            wui_tk_yasl_window_frame_time_ms(w));
+        deliver_window_focus(wui_tk_yasl_ui_ptr(w), &focus);
         wui_tk_yasl_menu_sync(w);
         return;
+    }
     case WUI_TK_INPUT_KIND_SHORTCUT:
         if (ev->shortcut.action == WUI_TK_COMMAND_DEBUG_OVERLAY) {
             wui_tk_yasl_debug_toggle_overlay(w);

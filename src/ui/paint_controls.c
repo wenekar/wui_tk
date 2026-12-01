@@ -359,6 +359,10 @@ wui_tk_status wui_tk_paint_button(
         text_color = disabled ? pal.text_muted : pal.text_primary;
     }
 
+    if (!disabled && (state_flags & WUI_TK_STATE_FOCUSED) != 0u) {
+        border = pal.accent_hover;
+        border_w = wui_tk_max_f(1.0f, ui_roundf(m.scale));
+    }
     float rounding = ui_px(&m, 3.0f);
     wui_tk_status st = wui_tk_slice_add_rect(
         slice, rect, fill, rounding, border, border_w, WUI_TK_CORNER_ALL);
@@ -392,15 +396,21 @@ wui_tk_status wui_tk_paint_icon_button(
     bool solid_selected = (state_flags & WUI_TK_STATE_SOLID_SELECTED) != 0u;
 
     wui_tk_color fill = wui_tk_rgba(0u, 0u, 0u, 0u);
-    if (selected) {
-        fill = solid_selected ? (hovered ? pal.action_hover : pal.action) : pal.accent_soft;
+    if (selected && solid_selected) {
+        fill = held ? pal.action_active : (hovered ? pal.action_hover : pal.action);
+    } else if (selected) {
+        fill = held ? wui_tk_color_lighten(pal.accent_soft, 0.14f)
+            : (hovered ? wui_tk_color_lighten(pal.accent_soft, 0.07f) : pal.accent_soft);
     } else if (hovered || held) {
         fill = held ? wui_tk_color_lighten(pal.surface_hover, 0.06f) : pal.surface_hover;
     }
     fill = ui_dim_if_disabled(fill, state_flags);
 
+    bool focused = !disabled && (state_flags & WUI_TK_STATE_FOCUSED) != 0u;
+    wui_tk_color border = focused ? pal.accent_hover : wui_tk_rgba(0u, 0u, 0u, 0u);
+    float border_w = focused ? wui_tk_max_f(1.0f, ui_roundf(m.scale)) : 0.0f;
     wui_tk_status st = wui_tk_slice_add_rect(
-        slice, rect, fill, ui_px(&m, 3.0f), wui_tk_rgba(0u, 0u, 0u, 0u), 0.0f, WUI_TK_CORNER_ALL);
+        slice, rect, fill, ui_px(&m, 3.0f), border, border_w, WUI_TK_CORNER_ALL);
     if (st != WUI_TK_OK) {
         return st;
     }
@@ -437,6 +447,8 @@ wui_tk_status wui_tk_paint_checkbox(
     wui_tk_parsed_label parsed = wui_tk_split_label(label);
 
     bool hovered = (state_flags & WUI_TK_STATE_HOVERED) != 0u;
+    bool held = (state_flags & WUI_TK_STATE_ACTIVE) != 0u;
+    bool focused = (state_flags & WUI_TK_STATE_FOCUSED) != 0u;
     bool checked = (state_flags & WUI_TK_STATE_CHECKED) != 0u;
     bool disabled = (state_flags & WUI_TK_STATE_DISABLED) != 0u;
 
@@ -445,12 +457,13 @@ wui_tk_status wui_tk_paint_checkbox(
     wui_tk_rect2f box_rect = wui_tk_rect2f_make(rect.x, box_top, box_side, box_side);
 
     wui_tk_color fill = checked
-        ? (hovered ? pal.action_hover : pal.action)
-        : (hovered ? wui_tk_color_lighten(pal.field, 0.05f) : pal.field);
+        ? (held ? pal.action_active : (hovered ? pal.action_hover : pal.action))
+        : (held ? wui_tk_color_lighten(pal.field, 0.12f)
+                : (hovered ? wui_tk_color_lighten(pal.field, 0.05f) : pal.field));
     fill = ui_dim_if_disabled(fill, state_flags);
     wui_tk_color border = disabled
         ? wui_tk_rgba(0u, 0u, 0u, 0u)
-        : (checked ? pal.accent : pal.border_strong);
+        : (focused ? pal.accent_hover : (checked ? pal.accent : pal.border_strong));
     float border_w = disabled ? 0.0f : wui_tk_max_f(1.0f, ui_roundf(m.scale));
 
     wui_tk_status st = wui_tk_slice_add_rect(
@@ -601,14 +614,18 @@ wui_tk_status wui_tk_paint_tab(
     bool hovered = (state_flags & WUI_TK_STATE_HOVERED) != 0u;
     bool disabled = (state_flags & WUI_TK_STATE_DISABLED) != 0u;
 
+    bool held = (state_flags & WUI_TK_STATE_ACTIVE) != 0u;
+    bool focused = !disabled && (state_flags & WUI_TK_STATE_FOCUSED) != 0u;
     wui_tk_color fill = selected
-        ? wui_tk_color_with_alpha(pal.accent, 0.24f)
-        : (hovered ? pal.surface_hover : pal.surface_raised);
+        ? wui_tk_color_with_alpha(pal.accent, held ? 0.46f : (hovered ? 0.34f : 0.24f))
+        : (held ? wui_tk_color_lighten(pal.surface_hover, 0.10f)
+                : (hovered ? pal.surface_hover : pal.surface_raised));
     fill = ui_dim_if_disabled(fill, state_flags);
-
+    wui_tk_color border = focused ? pal.accent_hover : wui_tk_rgba(0u, 0u, 0u, 0u);
+    float border_width = focused ? wui_tk_max_f(1.0f, ui_roundf(m.scale)) : 0.0f;
     uint8_t top_corners = WUI_TK_CORNER_TOP_LEFT | WUI_TK_CORNER_TOP_RIGHT;
     wui_tk_status st = wui_tk_slice_add_rect(
-        slice, rect, fill, ui_px(&m, 3.0f), wui_tk_rgba(0u, 0u, 0u, 0u), 0.0f, top_corners);
+        slice, rect, fill, ui_px(&m, 3.0f), border, border_width, top_corners);
     if (st != WUI_TK_OK) {
         return st;
     }
@@ -650,9 +667,15 @@ wui_tk_status wui_tk_paint_menu_item(
     bool checked = (state_flags & WUI_TK_STATE_CHECKED) != 0u;
     bool disabled = (state_flags & WUI_TK_STATE_DISABLED) != 0u;
 
-    wui_tk_color fill = (!disabled && hovered) ? pal.surface_hover : wui_tk_rgba(0u, 0u, 0u, 0u);
+    bool held = !disabled && (state_flags & WUI_TK_STATE_ACTIVE) != 0u;
+    bool focused = !disabled && (state_flags & WUI_TK_STATE_FOCUSED) != 0u;
+    wui_tk_color clear = wui_tk_rgba(0u, 0u, 0u, 0u);
+    wui_tk_color fill = held ? wui_tk_color_lighten(pal.surface_hover, 0.12f)
+        : (!disabled && hovered ? pal.surface_hover : clear);
+    wui_tk_color border = focused ? pal.accent_hover : clear;
+    float border_width = focused ? wui_tk_max_f(1.0f, ui_roundf(m.scale)) : 0.0f;
     wui_tk_status st = wui_tk_slice_add_rect(
-        slice, rect, fill, ui_px(&m, 4.0f), wui_tk_rgba(0u, 0u, 0u, 0u), 0.0f, WUI_TK_CORNER_ALL);
+        slice, rect, fill, ui_px(&m, 4.0f), border, border_width, WUI_TK_CORNER_ALL);
     if (st != WUI_TK_OK) {
         return st;
     }

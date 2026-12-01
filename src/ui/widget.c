@@ -413,6 +413,16 @@ bool wui_tk_widget_has_focus(const wui_tk_widget *widget) {
     return widget && widget->impl.surface && widget->impl.surface->impl.focused == widget;
 }
 
+bool wui_tk_widget_focus_visible(const wui_tk_widget *widget) {
+    return wui_tk_widget_has_focus(widget) && !widget->impl.surface->impl.pointer_modality;
+}
+
+int32_t wui_tk_widget_hairline_width(const wui_tk_widget *widget) {
+    int32_t width = widget ? wui_tk_css_resolve_int(
+        wui_tk_css_val(1.0f, WUI_TK_CSS_UNIT_PX), 0.0f, 1.0f, &widget->style_scale, true) : 1;
+    return width > 0 ? width : 1;
+}
+
 void wui_tk_widget_capture_pointer(wui_tk_widget *widget) {
     if (widget && widget->impl.surface && wui_tk_widget_visible(widget)) {
         widget->impl.surface->impl.captured = widget;

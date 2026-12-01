@@ -82,6 +82,19 @@ static wui_tk_color tb_text_color(const wui_tk_tabbar *tb, const wui_tk_css_styl
         : (wui_tk_color){0};
 }
 
+/* Returns true when a state style sets a background that differs from the
+   background without that state. The cascade orders rules by source position
+   and class count, not by pseudo-classes, so a later .tab rule that sets a
+   background also wins every state lookup; that background must not paint
+   over the selected tab on hover or press. */
+static bool sets_state_bg(const wui_tk_css_style *state, const wui_tk_css_style *base) {
+    if ((state->has_flags & WUI_TK_CSS_HAS_BG_COLOR) == 0u) {
+        return false;
+    }
+    return (base->has_flags & WUI_TK_CSS_HAS_BG_COLOR) == 0u ||
+           wui_tk_color_to_argb32(state->bg_color) != wui_tk_color_to_argb32(base->bg_color);
+}
+
 bool wui_tk_tabbar_build_drag_scene(
     wui_tk_tabbar *tb,
     int32_t index,
@@ -234,12 +247,18 @@ bool tb_scene_emit(
     wui_tk_css_style idle = tb_style(tb, p->tab, WUI_TK_CSS_PSEUDO_NONE);
     wui_tk_css_style hover = tb_style(tb, p->tab, WUI_TK_CSS_PSEUDO_HOVER);
     wui_tk_css_style active = tb_style(tb, p->tab_active, WUI_TK_CSS_PSEUDO_NONE);
-    wui_tk_css_style focus = tb_style(tb, p->tab, WUI_TK_CSS_PSEUDO_FOCUS);
+    wui_tk_css_style active_hover = tb_style(tb, p->tab,
+        WUI_TK_CSS_PSEUDO_CHECKED | WUI_TK_CSS_PSEUDO_HOVER);
+    wui_tk_css_style pressed = tb_style(tb, p->tab, WUI_TK_CSS_PSEUDO_ACTIVE);
+    wui_tk_css_style focus = tb_style(tb, p->tab,
+        WUI_TK_CSS_PSEUDO_FOCUS | WUI_TK_CSS_PSEUDO_FOCUS_VISIBLE);
     wui_tk_css_style drop = tb_style(tb, p->tab_drop, WUI_TK_CSS_PSEUDO_NONE);
     wui_tk_css_style close = tb_style(tb, p->tab_close, WUI_TK_CSS_PSEUDO_NONE);
     wui_tk_css_style close_h = tb_style(tb, p->tab_close, WUI_TK_CSS_PSEUDO_HOVER);
+    wui_tk_css_style close_a = tb_style(tb, p->tab_close, WUI_TK_CSS_PSEUDO_ACTIVE);
     wui_tk_css_style fresh = tb_style(tb, p->tab_new, WUI_TK_CSS_PSEUDO_NONE);
     wui_tk_css_style fresh_h = tb_style(tb, p->tab_new, WUI_TK_CSS_PSEUDO_HOVER);
+    wui_tk_css_style fresh_a = tb_style(tb, p->tab_new, WUI_TK_CSS_PSEUDO_ACTIVE);
     wui_tk_css_style sep = tb_style(tb, p->tab_sep, WUI_TK_CSS_PSEUDO_NONE);
     wui_tk_css_style card = tb_style(tb, p->tab_preview, WUI_TK_CSS_PSEUDO_NONE);
 
@@ -369,6 +388,12 @@ bool tb_scene_emit(
             wui_tk_color bg_hot = (tb->state.hover_tab == i || hover_mix > 0.0f)
                 ? tab_hover_bg : bg_idle;
             bg_c = wui_tk_color_lerp(bg_idle, bg_hot, hover_mix);
+        } else if (sets_state_bg(&active_hover, &hover)) {
+            bg_c = wui_tk_color_lerp(tab_active_bg, active_hover.bg_color, hover_mix);
+        }
+        bool pressed_bg = tb->state.pressed_tab == i && sets_state_bg(&pressed, &idle);
+        if (pressed_bg) {
+            bg_c = pressed.bg_color;
         }
 
         if (wui_tk_scene_add_rounded_rect_px(scene, r, l.radius, bg_c) != WUI_TK_OK) {
@@ -401,6 +426,14 @@ bool tb_scene_emit(
         wui_tk_color txt_c = tabs[i].active
             ? active_text
             : wui_tk_color_lerp(text_color, hover_text, hover_mix);
+        if (pressed_bg) {
+            /* The pressed background is a shade of the selected-tab
+               background, so the title takes the selected-tab text color
+               unless a :active rule sets its own. */
+            bool own_text = (pressed.has_flags & WUI_TK_CSS_HAS_TEXT_COLOR) != 0u &&
+                wui_tk_color_to_argb32(pressed.text_color) != wui_tk_color_to_argb32(text_color);
+            txt_c = own_text ? pressed.text_color : active_text;
+        }
         txt_c = wui_tk_color_opacity(txt_c, fade);
         int32_t pad_t = (r.height - text_h) / 2;
         if (pad_t < 0) pad_t = 0;
@@ -420,9 +453,12 @@ bool tb_scene_emit(
             wui_tk_vec2i cc = wui_tk_vec2i_make(
                 close_box.x + close_box.width / 2,
                 close_box.y + close_box.height / 2);
-            float close_h_opacity = wui_tk_css_effective_opacity(&close_h);
-            if (progress > 0.0f && (close_h.has_flags & WUI_TK_CSS_HAS_BG_COLOR) != 0u) {
-                wui_tk_color c = wui_tk_color_opacity(close_h.bg_color, close_h_opacity * progress * fade);
+            bool close_pressed = tb->state.pressed_close == i;
+            const wui_tk_css_style *hot = close_pressed ? &close_a : &close_h;
+            if (close_pressed) progress = 1.0f;
+            float hot_opacity = wui_tk_css_effective_opacity(hot);
+            if (progress > 0.0f && (hot->has_flags & WUI_TK_CSS_HAS_BG_COLOR) != 0u) {
+                wui_tk_color c = wui_tk_color_opacity(hot->bg_color, hot_opacity * progress * fade);
                 if (wui_tk_scene_add_circle_px(scene, cc, crad, c, c.a) != WUI_TK_OK) {
                     return false;
                 }
@@ -469,7 +505,7 @@ bool tb_scene_emit(
             float close_alpha = progress * fade;
             if (close_alpha > 0.001f) {
                 wui_tk_color mark_c = wui_tk_color_opacity(
-                    tb_text_color(tb, &close_h), close_alpha);
+                    tb_text_color(tb, hot), close_alpha);
                 wui_tk_grid_text_style m_style = {
                     .advance = advance,
                     .cell_h = text_h,
@@ -491,7 +527,7 @@ bool tb_scene_emit(
         if (content_clip && wui_tk_scene_pop_clip_px(scene) != WUI_TK_OK) {
             return false;
         }
-        if (wui_tk_widget_has_focus(&tb->widget) &&
+        if (wui_tk_widget_focus_visible(&tb->widget) &&
             i == tb->state.keyboard_index &&
             wui_tk_scene_add_rect_stroke_px(
                 scene, r, l.focus_w,
@@ -551,11 +587,13 @@ bool tb_scene_emit(
         if (wui_tk_scene_begin_part(scene, TB_PART_NEW) != WUI_TK_OK) {
             return false;
         }
-        float progress = wui_tk_hover_anim_value(&tb->state.new_hover);
+        bool new_pressed = tb->state.pressed_new;
+        const wui_tk_css_style *hot = new_pressed ? &fresh_a : &fresh_h;
+        float progress = new_pressed ? 1.0f : wui_tk_hover_anim_value(&tb->state.new_hover);
         if (progress > 0.001f) {
-            wui_tk_color hover_bg = (fresh_h.has_flags & WUI_TK_CSS_HAS_BG_COLOR) != 0u
-                ? fresh_h.bg_color : tab_hover_bg;
-            float alpha = wui_tk_css_effective_opacity(&fresh_h) * progress;
+            wui_tk_color hover_bg = (hot->has_flags & WUI_TK_CSS_HAS_BG_COLOR) != 0u
+                ? hot->bg_color : tab_hover_bg;
+            float alpha = wui_tk_css_effective_opacity(hot) * progress;
             wui_tk_color hbg = wui_tk_color_opacity(hover_bg, alpha);
             int32_t crad = nr.height < nr.width ? nr.height / 2 : nr.width / 2;
             wui_tk_vec2i cc = wui_tk_vec2i_make(nr.x + nr.width / 2, nr.y + nr.height / 2);
@@ -574,14 +612,14 @@ bool tb_scene_emit(
             advance,
             text_h);
         wui_tk_color n_color = progress > 0.001f
-            ? ((fresh_h.has_flags & WUI_TK_CSS_HAS_TEXT_COLOR) != 0u ? fresh_h.text_color : active_text)
+            ? ((hot->has_flags & WUI_TK_CSS_HAS_TEXT_COLOR) != 0u ? hot->text_color : active_text)
             : ((fresh.has_flags & WUI_TK_CSS_HAS_TEXT_COLOR) != 0u ? fresh.text_color : text_color);
         if (wui_tk_scene_add_grid_text_px(
                 scene, n_text_r, n_style, n_color,
                 wui_tk_str_from(TB_NEW_MARK, sizeof(TB_NEW_MARK) - 1u)) != WUI_TK_OK) {
             return false;
         }
-        if (wui_tk_widget_has_focus(&tb->widget) &&
+        if (wui_tk_widget_focus_visible(&tb->widget) &&
             tb->state.keyboard_index == n_tabs &&
             wui_tk_scene_add_rect_stroke_px(
                 scene, nr, l.focus_w,

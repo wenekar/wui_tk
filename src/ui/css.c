@@ -211,11 +211,232 @@ static bool css_parse_rgb_color(const char *s, wui_tk_color *out) {
     return true;
 }
 
+/* A NUL-terminated copy of a token, on the stack when it is short. */
+typedef struct css_token {
+    char inline_buf[128];
+    char *text;
+} css_token;
+
+static bool css_token_take(css_token *tok, const char *s, size_t len) {
+    tok->text = len < sizeof(tok->inline_buf) ? tok->inline_buf : (char *)malloc(len + 1u);
+    if (!tok->text) {
+        return false;
+    }
+    memcpy(tok->text, s, len);
+    tok->text[len] = '\0';
+    return true;
+}
+
+static void css_token_release(css_token *tok) {
+    if (tok->text != tok->inline_buf) {
+        free(tok->text);
+    }
+    tok->text = NULL;
+}
+
+/* Returns the length of the token at s. Whitespace and semicolons inside
+   parentheses do not end it, so rgb(1, 2, 3) and color-mix() stay whole. */
+static size_t css_token_len(const char *s) {
+    size_t n = 0u;
+    int level = 0;
+    for (; s[n]; n++) {
+        char c = s[n];
+        if (c == '(') {
+            level++;
+        } else if (c == ')' && level > 0) {
+            level--;
+        } else if (level == 0 && (isspace((unsigned char)c) || c == ';')) {
+            break;
+        }
+    }
+    return n;
+}
+
+/* Bounds the nesting of color-mix() calls, which parse recursively. */
+#define CSS_COLOR_MIX_MAX_DEPTH 8
+
+static bool parse_color_depth(const char *s, wui_tk_color *out, int depth);
+
+static void css_trim_range(const char **s, size_t *n) {
+    while (*n > 0u && isspace((unsigned char)**s)) {
+        (*s)++;
+        (*n)--;
+    }
+    while (*n > 0u && isspace((unsigned char)(*s)[*n - 1u])) {
+        (*n)--;
+    }
+}
+
+static bool parse_color_range(const char *s, size_t n, wui_tk_color *out, int depth) {
+    css_trim_range(&s, &n);
+    css_token tok;
+    if (n == 0u || !css_token_take(&tok, s, n)) {
+        return false;
+    }
+    bool ok = parse_color_depth(tok.text, out, depth);
+    css_token_release(&tok);
+    return ok;
+}
+
+static bool parse_percentage_range(const char *s, size_t n, float *out) {
+    css_trim_range(&s, &n);
+    if (n < 2u || s[n - 1u] != '%') {
+        return false;
+    }
+    css_token tok;
+    if (!css_token_take(&tok, s, n - 1u)) {
+        return false;
+    }
+    char *end = NULL;
+    float v = strtof(tok.text, &end);
+    bool ok = end && end != tok.text && *end == '\0' && isfinite(v) && v >= 0.0f && v <= 100.0f;
+    css_token_release(&tok);
+    if (ok) {
+        *out = v;
+    }
+    return ok;
+}
+
+typedef struct css_mix_stop {
+    wui_tk_color color;
+    float percent;
+    bool has_percent;
+} css_mix_stop;
+
+/* Parses a color-mix() color argument: a color with an optional percentage
+   before or after it. */
+static bool parse_mix_stop(const char *s, size_t n, css_mix_stop *out, int depth) {
+    css_trim_range(&s, &n);
+    size_t first_space = n;
+    size_t last_space = n;
+    int level = 0;
+    for (size_t i = 0u; i < n; i++) {
+        if (s[i] == '(') {
+            level++;
+        } else if (s[i] == ')' && level > 0) {
+            level--;
+        } else if (level == 0 && isspace((unsigned char)s[i])) {
+            if (first_space == n) {
+                first_space = i;
+            }
+            last_space = i;
+        }
+    }
+    out->has_percent = false;
+    if (last_space < n && parse_percentage_range(s + last_space, n - last_space, &out->percent)) {
+        out->has_percent = true;
+        return parse_color_range(s, last_space, &out->color, depth);
+    }
+    if (first_space < n && parse_percentage_range(s, first_space, &out->percent)) {
+        out->has_percent = true;
+        return parse_color_range(s + first_space, n - first_space, &out->color, depth);
+    }
+    return parse_color_range(s, n, &out->color, depth);
+}
+
+static bool is_srgb_interpolation(const char *s, const char *end) {
+    while (s < end && isspace((unsigned char)*s)) s++;
+    if (end - s < 2 || memcmp(s, "in", 2) != 0) {
+        return false;
+    }
+    s += 2;
+    if (s >= end || !isspace((unsigned char)*s)) {
+        return false;
+    }
+    while (s < end && isspace((unsigned char)*s)) s++;
+    if (end - s < 4 || memcmp(s, "srgb", 4) != 0) {
+        return false;
+    }
+    s += 4;
+    while (s < end && isspace((unsigned char)*s)) s++;
+    return s == end;
+}
+
+static uint8_t css_channel_u8(float v) {
+    return (uint8_t)wui_tk_clamp_f(floorf(v + 0.5f), 0.0f, 255.0f);
+}
+
+/* Parses color-mix(in srgb, <color> [<percentage>], <color> [<percentage>])
+   from CSS Color 5. The mix interpolates premultiplied sRGB, normalizes
+   percentages that do not sum to 100, and scales alpha by a sum under 100. */
+static bool css_parse_color_mix(const char *s, wui_tk_color *out, int depth) {
+    static const char prefix[] = "color-mix(";
+    const size_t prefix_len = sizeof(prefix) - 1u;
+    if (strncmp(s, prefix, prefix_len) != 0 || depth >= CSS_COLOR_MIX_MAX_DEPTH) {
+        return false;
+    }
+    const char *args = s + prefix_len;
+    const char *commas[2] = { NULL, NULL };
+    int comma_count = 0;
+    int level = 0;
+    const char *p = args;
+    for (; *p; p++) {
+        if (*p == '(') {
+            level++;
+        } else if (*p == ')') {
+            if (level == 0) {
+                break;
+            }
+            level--;
+        } else if (*p == ',' && level == 0) {
+            if (comma_count == 2) {
+                return false;
+            }
+            commas[comma_count++] = p;
+        }
+    }
+    if (*p != ')' || comma_count != 2) {
+        return false;
+    }
+    const char *close = p;
+    for (p++; *p; p++) {
+        if (!isspace((unsigned char)*p)) {
+            return false;
+        }
+    }
+    css_mix_stop a;
+    css_mix_stop b;
+    if (!is_srgb_interpolation(args, commas[0]) ||
+        !parse_mix_stop(commas[0] + 1, (size_t)(commas[1] - commas[0] - 1), &a, depth + 1) ||
+        !parse_mix_stop(commas[1] + 1, (size_t)(close - commas[1] - 1), &b, depth + 1)) {
+        return false;
+    }
+    float pa = a.has_percent ? a.percent : (b.has_percent ? 100.0f - b.percent : 50.0f);
+    float pb = b.has_percent ? b.percent : 100.0f - pa;
+    float sum = pa + pb;
+    if (!(sum > 0.0f)) {
+        return false;
+    }
+    float alpha_scale = sum < 100.0f ? sum / 100.0f : 1.0f;
+    float wa = pa / sum;
+    float wb = pb / sum;
+    float aa = (float)a.color.a / 255.0f;
+    float ab = (float)b.color.a / 255.0f;
+    float alpha = aa * wa + ab * wb;
+    float r = 0.0f;
+    float g = 0.0f;
+    float bl = 0.0f;
+    if (alpha > 0.0f) {
+        r = ((float)a.color.r * aa * wa + (float)b.color.r * ab * wb) / alpha;
+        g = ((float)a.color.g * aa * wa + (float)b.color.g * ab * wb) / alpha;
+        bl = ((float)a.color.b * aa * wa + (float)b.color.b * ab * wb) / alpha;
+    }
+    *out = wui_tk_rgba(
+        css_channel_u8(r), css_channel_u8(g), css_channel_u8(bl),
+        css_channel_u8(alpha * alpha_scale * 255.0f));
+    return true;
+}
+
 static bool parse_color(const char *s, wui_tk_color *out) {
+    return parse_color_depth(s, out, 0);
+}
+
+static bool parse_color_depth(const char *s, wui_tk_color *out, int depth) {
     if (!s || !s[0] || !out) {
         return false;
     }
-    if (css_parse_hex_color(s, out) || css_parse_rgb_color(s, out)) {
+    if (css_parse_hex_color(s, out) || css_parse_rgb_color(s, out) ||
+        css_parse_color_mix(s, out, depth)) {
         return true;
     }
     static const struct {
@@ -371,25 +592,27 @@ static bool parse_box_shadow(const char *s, wui_tk_css_style *out) {
     while (*s) {
         s = skip_ws_and_comments(s);
         if (!*s || *s == ';') break;
-        const char *start = s;
-        while (*s && !isspace((unsigned char)*s) && *s != ';') s++;
-        char tok[32];
-        size_t len = (size_t)(s - start);
-        if (len >= sizeof(tok)) {
+        size_t len = css_token_len(s);
+        css_token tok;
+        if (!css_token_take(&tok, s, len)) {
             return false;
         }
-        memcpy(tok, start, len);
-        tok[len] = '\0';
+        s += len;
         wui_tk_color c;
-        if (parse_color(tok, &c)) {
+        bool ok = true;
+        if (parse_color(tok.text, &c)) {
             color = c;
         } else if (n_len < 3) {
-            wui_tk_css_value v = parse_value_token(tok);
-            if (v.unit == WUI_TK_CSS_UNIT_NONE) {
-                return false;
+            wui_tk_css_value v = parse_value_token(tok.text);
+            ok = v.unit != WUI_TK_CSS_UNIT_NONE;
+            if (ok) {
+                lengths[n_len++] = v;
             }
-            lengths[n_len++] = v;
         } else {
+            ok = false;
+        }
+        css_token_release(&tok);
+        if (!ok) {
             return false;
         }
     }
@@ -407,7 +630,7 @@ static bool parse_box_shadow(const char *s, wui_tk_css_style *out) {
 static bool is_border_style_keyword(const char *tok) {
     static const char *const keywords[] = {
         "solid", "dashed", "dotted", "double",
-        "groove", "ridge", "inset", "outset", "hidden"
+        "groove", "ridge", "inset", "outset"
     };
     for (size_t i = 0u; i < sizeof(keywords) / sizeof(keywords[0]); i++) {
         if (!strcmp(tok, keywords[i])) {
@@ -422,40 +645,38 @@ static bool parse_border(const char *s, wui_tk_css_style *out, bool *out_has_wid
     bool color_set = false;
     while (*s) {
         s = skip_ws_and_comments(s);
-        if (!*s) break;
-        const char *start = s;
-        while (*s && !isspace((unsigned char)*s)) s++;
-        char tok[32];
-        size_t len = (size_t)(s - start);
-        if (len >= sizeof(tok)) {
+        if (!*s || *s == ';') break;
+        size_t len = css_token_len(s);
+        css_token tok;
+        if (!css_token_take(&tok, s, len)) {
             return false;
         }
-        memcpy(tok, start, len);
-        tok[len] = '\0';
-        if (!strcmp(tok, "none")) {
+        s += len;
+        bool ok = true;
+        wui_tk_color color;
+        if (!strcmp(tok.text, "none") || !strcmp(tok.text, "hidden")) {
             out->border_width = wui_tk_css_val(0.0f, WUI_TK_CSS_UNIT_PX);
             width_set = true;
-            continue;
-        }
-        if (is_border_style_keyword(tok)) {
-            continue;
-        }
-        wui_tk_color color;
-        if (!color_set && parse_color(tok, &color)) {
+        } else if (is_border_style_keyword(tok.text)) {
+            /* Borders always paint solid, so a line style does not change the result. */
+        } else if (!color_set && parse_color(tok.text, &color)) {
             out->border_color = color;
             out->has_flags |= WUI_TK_CSS_HAS_BORDER_COLOR;
             color_set = true;
-            continue;
+        } else if (width_set) {
+            ok = false;
+        } else {
+            wui_tk_css_value v = parse_value_token(tok.text);
+            ok = v.unit != WUI_TK_CSS_UNIT_NONE;
+            if (ok) {
+                out->border_width = v;
+                width_set = true;
+            }
         }
-        if (width_set) {
+        css_token_release(&tok);
+        if (!ok) {
             return false;
         }
-        wui_tk_css_value v = parse_value_token(tok);
-        if (v.unit == WUI_TK_CSS_UNIT_NONE) {
-            return false;
-        }
-        out->border_width = v;
-        width_set = true;
     }
     *out_has_width = width_set;
     return width_set || color_set;
@@ -977,6 +1198,7 @@ static bool parse_pseudo_name(const char *s, wui_tk_css_pseudo *out) {
     if (!strcmp(s, "hover")) *out = WUI_TK_CSS_PSEUDO_HOVER;
     else if (!strcmp(s, "active")) *out = WUI_TK_CSS_PSEUDO_ACTIVE;
     else if (!strcmp(s, "focus")) *out = WUI_TK_CSS_PSEUDO_FOCUS;
+    else if (!strcmp(s, "focus-visible")) *out = WUI_TK_CSS_PSEUDO_FOCUS_VISIBLE;
     else if (!strcmp(s, "disabled")) *out = WUI_TK_CSS_PSEUDO_DISABLED;
     else if (!strcmp(s, "checked")) *out = WUI_TK_CSS_PSEUDO_CHECKED;
     else return false;
@@ -1064,32 +1286,26 @@ static bool rule_compile_selector(css_rule *r, bool *supported) {
             part->length = (uint16_t)(colon - text);
             continue;
         }
-        wui_tk_css_pseudo pseudo = WUI_TK_CSS_PSEUDO_NONE;
+        const char *end = text + part->length;
         part->length = (uint16_t)(colon - text);
-        size_t tail_len = (size_t)(text + part->length - colon);
-        (void)tail_len;
-        /* colon + 1 runs to end of selector token if last part has no trailing whitespace */
-        const char *p_end = text;
-        size_t rem_len = strlen(colon + 1);
-        (void)p_end;
-        (void)rem_len;
-        /* Copy pseudo suffix up to part token end */
-        const char *pseudo_start = colon + 1;
-        size_t p_tok_len = 0u;
-        while (pseudo_start[p_tok_len] && !isspace((unsigned char)pseudo_start[p_tok_len])) {
-            p_tok_len++;
-        }
-        char pbuf[32];
-        if (p_tok_len < sizeof(pbuf)) {
-            memcpy(pbuf, pseudo_start, p_tok_len);
-            pbuf[p_tok_len] = '\0';
-            if (parse_pseudo_name(pbuf, &pseudo)) {
-                r->pseudo = (uint32_t)pseudo;
-            } else {
+        while (colon < end) {
+            const char *start = colon + 1;
+            const char *next = memchr(start, ':', (size_t)(end - start));
+            colon = next ? next : end;
+            size_t length = (size_t)(colon - start);
+            char name[32];
+            if (length >= sizeof(name)) {
                 *supported = false;
+                break;
             }
-        } else {
-            *supported = false;
+            memcpy(name, start, length);
+            name[length] = '\0';
+            wui_tk_css_pseudo pseudo;
+            if (!parse_pseudo_name(name, &pseudo)) {
+                *supported = false;
+                break;
+            }
+            r->pseudo |= (uint32_t)pseudo;
         }
     }
     for (uint16_t p = 0u; p < r->part_count; p++) {
@@ -2246,6 +2462,8 @@ wui_tk_status wui_tk_css_from_palette(
     float gap = m.panel_gap > 0.0f ? m.panel_gap : 6.0f;
 
     char buf[4096];
+    wui_tk_color button_hover = wui_tk_color_lighten(pal.surface_hover, 0.07f);
+    wui_tk_color button_active = wui_tk_color_lighten(pal.surface_hover, 0.12f);
     int n = snprintf(
         buf, sizeof(buf),
         ":root {\n"
@@ -2253,6 +2471,8 @@ wui_tk_status wui_tk_css_from_palette(
         "  --surface: #%02X%02X%02X;\n"
         "  --surface-raised: #%02X%02X%02X;\n"
         "  --surface-hover: #%02X%02X%02X;\n"
+        "  --button-hover: #%02X%02X%02X;\n"
+        "  --button-active: #%02X%02X%02X;\n"
         "  --border: #%02X%02X%02X;\n"
         "  --border-strong: #%02X%02X%02X;\n"
         "  --field: #%02X%02X%02X;\n"
@@ -2277,11 +2497,14 @@ wui_tk_status wui_tk_css_from_palette(
         "label { color: var(--text); font-size: %.1fpx; }\n"
         "label.muted { color: var(--text-muted); }\n"
         "button { background: var(--surface-hover); color: var(--text); border-color: var(--border-strong); border-width: 1px; border-radius: var(--frame-radius); padding: var(--pad-y) var(--pad-x); min-height: var(--frame-height); cursor: pointer; }\n"
-        "button:hover { border-color: var(--accent-hover); }\n"
+        "button:hover { background: var(--button-hover); }\n"
+        "button:active { background: var(--button-active); }\n"
+        "button:focus-visible { border-color: var(--accent-hover); }\n"
         "button:disabled { color: var(--text-muted); opacity: 0.5; }\n"
-        "button.primary { background: var(--action); color: #FFFFFF; border-width: 0px; font-weight: 700; }\n"
+        "button.primary { background: var(--action); color: #FFFFFF; border-color: transparent; border-width: 1px; font-weight: 700; }\n"
         "button.primary:hover { background: var(--action-hover); }\n"
         "button.primary:active { background: var(--action-active); }\n"
+        "button.primary:focus-visible { border-color: var(--accent-hover); }\n"
         "checkbox { color: var(--text); min-height: var(--frame-height); cursor: pointer; }\n"
         "input { background: var(--field); color: var(--text); border-color: var(--border-strong); border-width: 1px; border-radius: var(--frame-radius); padding: var(--pad-y) var(--pad-x); min-height: var(--frame-height); cursor: text; }\n"
         "input:focus { border-color: var(--accent); }\n"
@@ -2292,6 +2515,8 @@ wui_tk_status wui_tk_css_from_palette(
         pal.surface.r, pal.surface.g, pal.surface.b,
         pal.surface_raised.r, pal.surface_raised.g, pal.surface_raised.b,
         pal.surface_hover.r, pal.surface_hover.g, pal.surface_hover.b,
+        button_hover.r, button_hover.g, button_hover.b,
+        button_active.r, button_active.g, button_active.b,
         pal.border.r, pal.border.g, pal.border.b,
         pal.border_strong.r, pal.border_strong.g, pal.border_strong.b,
         pal.field.r, pal.field.g, pal.field.b,
@@ -2386,7 +2611,7 @@ static bool rule_matches(
     uint32_t pseudo_flags,
     const wui_tk_css_element *ancestors,
     size_t ancestor_count) {
-    if (r->pseudo != WUI_TK_CSS_PSEUDO_NONE && (pseudo_flags & r->pseudo) == 0u) {
+    if ((pseudo_flags & r->pseudo) != r->pseudo) {
         return false;
     }
     if (r->part_count == 0u) {

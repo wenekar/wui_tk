@@ -347,7 +347,8 @@ static void button_paint_and_focus_test(void) {
     button_in_surface(
         &sheet,
         ".button { background: #112233; color: #aabbcc; "
-        "padding: 2px 4px; }",
+        "padding: 2px 4px; border-width: 0; border-radius: 0; } "
+        ".button:focus { color: #aabbcc; }",
         &surface,
         &box,
         &button);
@@ -463,7 +464,7 @@ static void button_scale_resolves_padding_test(void) {
     wui_tk_surface surface = {0};
     wui_tk_box box = {0};
     wui_tk_button button = {0};
-    button_in_surface(&sheet, ".button { padding: 10px; }", &surface, &box, &button);
+    button_in_surface(&sheet, ".button { padding: 10px; border-width: 0; }", &surface, &box, &button);
     size_200x60(&surface);
     wui_tk_scene scene = {0};
     assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
@@ -491,7 +492,7 @@ static void button_text_padded_inset_test(void) {
     wui_tk_box box = {0};
     wui_tk_button button = {0};
     button_in_surface(
-        &sheet, ".button { padding: 2px 0px 2px 20px; }", &surface, &box, &button);
+        &sheet, ".button { padding: 2px 0px 2px 20px; border-width: 0; }", &surface, &box, &button);
     size_200x60(&surface);
     assert(button.widget.bounds.width == 36 && button.widget.bounds.height == 20);
 

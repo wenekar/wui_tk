@@ -495,8 +495,68 @@ static void invalid_targets_rejected_test(void) {
     wui_tk_surface_destroy(&a);
 }
 
+static void dispatch_key(wui_tk_surface *surface, wui_tk_ui_key key, uint32_t mods) {
+    wui_tk_ui_event event = wui_tk_ui_event_key(
+        (wui_tk_key_event){ .key = key, .mods = mods, .action = WUI_TK_UI_KEY_PRESS }, 0);
+    (void)wui_tk_surface_dispatch(surface, &event);
+}
+
+static bool focus_visible(wui_tk_surface *surface, const wui_tk_widget *widget) {
+    wui_tk_surface_prepare(surface);
+    return (wui_tk_widget_style_pseudo(widget) & WUI_TK_CSS_PSEUDO_FOCUS_VISIBLE) != 0u;
+}
+
+static void focus_visible_follows_input_test(void) {
+    focus_probe a = {0}, b = {0};
+    wui_tk_widget parent = {0}, wa = {0}, wb = {0};
+    wui_tk_widget_init(&parent, NULL, NULL);
+    wui_tk_widget_init(&wa, &OPS, &a);
+    wui_tk_widget_init(&wb, &OPS, &b);
+    wui_tk_widget_set_focusable(&wa, true);
+    wui_tk_widget_set_focusable(&wb, true);
+    wui_tk_widget_set_fixed_size(&wa, wui_tk_vec2i_make(40, 20));
+    wui_tk_widget_set_fixed_size(&wb, wui_tk_vec2i_make(40, 20));
+    wui_tk_widget_set_placement(&wb, (wui_tk_placement){
+        .kind = WUI_TK_PLACE_AT, .anchor = wui_tk_rect2i_make(0, 40, 0, 0) });
+    assert(wui_tk_widget_add_child(&parent, &wa));
+    assert(wui_tk_widget_add_child(&parent, &wb));
+    wui_tk_surface context = {0};
+    assert(wui_tk_surface_set_root(&context, &parent));
+    wui_tk_surface_resize(&context, wui_tk_vec2i_make(200, 100));
+    wui_tk_surface_prepare(&context);
+
+    dispatch_key(&context, WUI_TK_UI_KEY_TAB, 0u);
+    assert(wui_tk_surface_focused(&context) == &wa);
+    assert(focus_visible(&context, &wa));
+
+    wui_tk_ui_event press = wui_tk_ui_event_pointer((wui_tk_pointer_event){
+        .kind = WUI_TK_POINTER_PRESS, .pos = wui_tk_rect2i_center(wa.bounds) }, 0);
+    (void)wui_tk_surface_dispatch(&context, &press);
+    assert(wui_tk_surface_focused(&context) == &wa);
+    assert(!focus_visible(&context, &wa));
+    assert((wui_tk_widget_style_pseudo(&wa) & WUI_TK_CSS_PSEUDO_FOCUS) != 0u);
+
+    dispatch_key(&context, WUI_TK_UI_KEY_CHAR, WUI_TK_UI_MOD_CTRL);
+    assert(!focus_visible(&context, &wa));
+    dispatch_key(&context, WUI_TK_UI_KEY_LSHIFT, WUI_TK_UI_MOD_SHIFT);
+    assert(!focus_visible(&context, &wa));
+
+    (void)wui_tk_surface_take_frame_request(&context);
+    dispatch_key(&context, WUI_TK_UI_KEY_DOWN, 0u);
+    assert(wui_tk_surface_frame_pending(&context));
+    assert(focus_visible(&context, &wa));
+
+    wui_tk_surface_focus(&context, &wb);
+    assert(focus_visible(&context, &wb));
+    assert((wui_tk_widget_style_pseudo(&wa) & WUI_TK_CSS_PSEUDO_FOCUS_VISIBLE) == 0u);
+
+    wui_tk_widget_destroy(&parent);
+    wui_tk_surface_destroy(&context);
+}
+
 int main(void) {
     targeted_focus_test();
+    focus_visible_follows_input_test();
     focus_cycle_test();
     tab_focus_requests_frame_test();
     focus_cycle_none_focusable_test();

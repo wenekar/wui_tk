@@ -91,6 +91,13 @@ Set the surface theme with `ui_surface_set_sheet()`.
 Use CSS for gaps, padding, alignment, colors, and control sizes.
 A row, a column, and a stack take `flex-direction`, `align-items`,
 `justify-content`, `gap`, and `padding` from CSS.
+A selector can combine pseudo-classes, such as `.tab:checked:hover`, and matches when every one of them applies.
+The cascade orders rules by class count and source position; pseudo-classes do not raise a rule above a later rule.
+A disabled control does not match `:hover`, because selectors cannot use `:not()`.
+`color-mix(in srgb, <color> [<percentage>], <color> [<percentage>])` mixes two colors.
+The core stylesheet derives its pressed colors with `color-mix()` from variables that themes set, such as `--control-hover-bg` and `--fg`.
+A theme that sets only base colors therefore gets matching pressed colors.
+Set `--control-active-bg`, `--tab-active-hover-bg`, or `--tab-pressed-bg` in a theme to choose those colors directly.
 
 Send keys and pointer input through `ui_surface_dispatch()`.
 The host sets `ui_key_event.edit_unit` for editing keys.
@@ -116,6 +123,11 @@ Both policies preserve raw modifiers and the native key event.
 Send a UTF-8 commit or paste with `ui_event_text()`.
 An unhandled Tab key moves focus forward.
 Shift+Tab moves focus backward.
+A pointer press hides focus rings until the next navigation or typing key.
+A shortcut with Ctrl, Alt, or Super does not show focus rings, and neither does a modifier, lock, or media key.
+`:focus` matches the focused control and its ancestors after any input.
+`:focus-visible` matches the focused control while focus rings show.
+The core stylesheet styles text inputs with `:focus` and other controls with `:focus-visible`.
 
 Call `ui_surface_tick()` to advance animations.
 Build the frame with `ui_surface_build_scene()`.
@@ -159,6 +171,9 @@ This provider remains separate from action delivery.
 ## Buttons
 
 A button copies its text.
+The core stylesheet gives a button 0.4em vertical and 1ch horizontal padding and a 1 px border.
+A button without a fixed size measures its text, that padding, and that border.
+Set `padding` and `border-width` in a later `.button` rule to change the size.
 `ui_button_set_text()` returns false if memory allocation fails.
 The call also returns false if text exceeds `INT_MAX` bytes.
 A failed call keeps the previous text.
@@ -238,17 +253,24 @@ Style these label parts with CSS:
 ```css
 .label-selection { background: #45475a; color: #ffffff; }
 .label-link { color: #89b4fa; border-width: 1px; }
-.label-link:hover, .label-link:focus { color: #b4befe; }
+.label-link:hover, .label-link:focus-visible { color: #b4befe; }
 .label-link:disabled { color: #585b70; }
 .label-focus { border-color: #89b4fa; border-width: 1px; }
 ```
 
 The border width of `.label-link` sets underline thickness.
-The border properties of `.label-focus` set the keyboard focus outline.
+The border properties of `.label-focus` set the focus outline, which the label draws while focus rings show.
 The CSS `cursor` property overrides the default cursor of the label.
 A selectable label uses a text cursor.
 A link uses a pointer cursor over its painted text.
 The inspector reports content bounds and each visible text line.
+
+## Toggles
+
+A checkbox, radio button, or switch paints its CSS `background` behind the whole row and inside its box, dot, or off track.
+Its `border-color` colors the box edge, or the track of a switch that is on.
+Its text `color` paints the label, the check mark or dot, and the switch knob.
+When the background is set, a switch that is off outlines its track in the text color so the track stays visible against the row.
 
 ## Composition
 
@@ -280,6 +302,7 @@ Clicks inside a modal window retain focus within that modal.
 
 The UI context tracks the hover target.
 It sends a leave event when the hover target changes.
+An icon without an action ID or an event handler leaves the hover state and the pointer cursor to the widget behind it.
 A modal subtree blocks pointer input to other controls.
 Focus traversal remains inside the active modal subtree.
 The context restores the previous focus when the modal closes.
@@ -394,6 +417,9 @@ The visual bell flashes the terminal view when the bell triggers.
 High contrast mode applies a high-contrast color palette.
 Tab bars move focus across tabs and the New Tab button using Left and Right.
 Enter or Space activates the focused item.
+`.tab:active` colors a pressed tab, and `.tab:checked:hover` colors the hovered selected tab.
+Each rule applies only when it sets a background that differs from `.tab` or `.tab:hover`.
+A pressed tab draws its title in the selected-tab text color unless `.tab:active` sets a text color.
 Menus scroll by one visible page with Page Up and Page Down.
 
 ## Scope

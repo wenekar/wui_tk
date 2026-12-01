@@ -242,6 +242,16 @@ static void closing_submenu_reports_parent_highlight_test(void) {
     }
 }
 
+static bool scene_has_color(const wui_tk_scene *s, uint32_t argb) {
+    for (uint32_t i = 0; i < s->op_count; i++) {
+        if (s->ops[i].kind != WUI_TK_OP_GRID_TEXT &&
+            wui_tk_color_to_argb32(s->ops[i].color0) == argb) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static void pointer_test(void) {
     struct fixture f;
     setup(&f, NULL);
@@ -249,9 +259,16 @@ static void pointer_test(void) {
     wui_tk_vec2i p = center(item_rect(&f, 0, 0));
     pointer(&f, WUI_TK_POINTER_MOTION, p, 1);
     assert(f.highlight == 1);
+    assert(wui_tk_surface_build_scene(&f.surface, &f.scene) == WUI_TK_OK);
+    assert(scene_has_color(&f.scene, 0xFF313244u));
+    assert(!scene_has_color(&f.scene, 0xFF585B70u));
     pointer(&f, WUI_TK_POINTER_PRESS, p, 2);
+    assert(wui_tk_surface_build_scene(&f.surface, &f.scene) == WUI_TK_OK);
+    assert(scene_has_color(&f.scene, 0xFF585B70u));
     pointer(&f, WUI_TK_POINTER_RELEASE, p, 3);
     assert(f.activated == 1 && f.closes == 1);
+    assert(wui_tk_surface_build_scene(&f.surface, &f.scene) == WUI_TK_OK);
+    assert(!scene_has_color(&f.scene, 0xFF585B70u));
 
     open_menu(&f, ITEMS, N_ITEMS);
     wui_tk_vec2i off = center(item_rect(&f, 0, 2));
@@ -326,16 +343,6 @@ static void sibling_submenu_replaces_the_level_test(void) {
     wui_tk_rect2i first = item_rect(&f, 1, 0);
     assert(first.y == item_rect(&f, 0, 1).y);
     teardown(&f);
-}
-
-static bool scene_has_color(const wui_tk_scene *s, uint32_t argb) {
-    for (uint32_t i = 0; i < s->op_count; i++) {
-        if (s->ops[i].kind != WUI_TK_OP_GRID_TEXT &&
-            wui_tk_color_to_argb32(s->ops[i].color0) == argb) {
-            return true;
-        }
-    }
-    return false;
 }
 
 static void open_menu_keeps_its_geometry_test(void) {

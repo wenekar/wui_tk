@@ -375,7 +375,7 @@ static void label_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint
         paint_line(label, paint, rect, &line, color);
     }
     wui_tk_paint_pop_clip(paint);
-    if (wui_tk_widget_has_focus(widget) && !label->state.disabled) {
+    if (!label->state.disabled && wui_tk_widget_focus_visible(widget)) {
         wui_tk_css_style fs = label_part(label, label_parts_ids()->focus);
         wui_tk_color focus = wui_tk_color_opacity(
             (fs.has_flags & WUI_TK_CSS_HAS_BORDER_COLOR) != 0u ? fs.border_color : (wui_tk_color){0},

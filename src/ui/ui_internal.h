@@ -27,6 +27,10 @@ void wui_tk_widget_part_cache_stale(struct wui_tk_widget *widget);
 void wui_tk_widget_part_cache_stale_subtree(struct wui_tk_widget *widget);
 void wui_tk_widget_part_cache_free(struct wui_tk_widget *widget);
 
+struct wui_tk_button;
+/* Sets the checked style state while preserving other button states. */
+void wui_tk_button_set_checked_internal(struct wui_tk_button *button, bool checked);
+
 /* Widget tree internal lifecycle & dispatch helpers (src/ui/widget.c). */
 void wui_tk_widget_prepare(struct wui_tk_widget *widget);
 void wui_tk_widget_attach(struct wui_tk_widget *widget, struct wui_tk_surface *surface);
@@ -40,6 +44,13 @@ bool wui_tk_widget_visible(const struct wui_tk_widget *widget);
 bool wui_tk_widget_is_ancestor(const struct wui_tk_widget *ancestor, const struct wui_tk_widget *widget);
 uint64_t wui_tk_widget_tick(struct wui_tk_widget *widget, uint64_t now_ms);
 uint64_t wui_tk_widget_animate_style(struct wui_tk_widget *widget, uint64_t now_ms);
+/* Returns true when widget has focus and the surface shows focus rings, the
+   state that the :focus-visible pseudo-class matches. */
+bool wui_tk_widget_focus_visible(const struct wui_tk_widget *widget);
+/* Returns the width of a line that a widget paints without a CSS border
+   width, such as a focus ring: one CSS pixel at the widget's DPI scale, and
+   at least one device pixel. */
+int32_t wui_tk_widget_hairline_width(const struct wui_tk_widget *widget);
 
 /* Scene painting internal entry point (src/ui/paint.c). */
 bool wui_tk_widget_append_scene(const struct wui_tk_widget *root, wui_tk_scene *scene);

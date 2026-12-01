@@ -821,6 +821,9 @@ static bool imm_w_button_impl(wui_tk_imm_ctx *ctx, wui_tk_str label, wui_tk_vec2
     uint32_t flags = WUI_TK_STATE_NONE;
     if (hovered) flags |= WUI_TK_STATE_HOVERED;
     if (held) flags |= WUI_TK_STATE_ACTIVE;
+    if (id == im->focused_field_id) {
+        flags |= WUI_TK_STATE_FOCUSED;
+    }
     if (primary) flags |= WUI_TK_STATE_PRIMARY;
     if (disabled) flags |= WUI_TK_STATE_DISABLED;
 
@@ -875,6 +878,9 @@ bool wui_tk_imm_icon_button(
     uint32_t flags = WUI_TK_STATE_NONE;
     if (hovered) flags |= WUI_TK_STATE_HOVERED;
     if (held) flags |= WUI_TK_STATE_ACTIVE;
+    if (id == im->focused_field_id) {
+        flags |= WUI_TK_STATE_FOCUSED;
+    }
     if (selected) flags |= WUI_TK_STATE_SELECTED;
     if (solid_selected) flags |= WUI_TK_STATE_SOLID_SELECTED;
     if (wui_tk_imm_i_is_disabled(bf)) flags |= WUI_TK_STATE_DISABLED;
@@ -919,6 +925,10 @@ bool wui_tk_imm_checkbox(wui_tk_imm_ctx *ctx, wui_tk_str label, bool *io_checked
     uint32_t flags = WUI_TK_STATE_NONE;
     if (*io_checked) flags |= WUI_TK_STATE_CHECKED;
     if (wui_tk_imm_i_item_hovered(im, bf, id, false)) flags |= WUI_TK_STATE_HOVERED;
+    if (wui_tk_imm_i_item_active(im, bf, id)) flags |= WUI_TK_STATE_ACTIVE;
+    if (id == im->focused_field_id) {
+        flags |= WUI_TK_STATE_FOCUSED;
+    }
     if (wui_tk_imm_i_is_disabled(bf)) flags |= WUI_TK_STATE_DISABLED;
 
     uint32_t op_first = bf->slice->op_count;
@@ -952,15 +962,24 @@ bool wui_tk_imm_selectable(wui_tk_imm_ctx *ctx, wui_tk_str label, bool selected,
     bool disabled = wui_tk_imm_i_is_disabled(bf);
 
     wui_tk_color fill = wui_tk_rgba(0u, 0u, 0u, 0u);
-    if (held) fill = wui_tk_color_lighten(im->palette.surface_hover, 0.06f);
-    else if (hovered) fill = im->palette.surface_hover;
-    else if (selected) fill = im->palette.surface_raised;
+    if (selected) {
+        fill = im->palette.surface_raised;
+        if (held) fill = wui_tk_color_lighten(fill, 0.14f);
+        else if (hovered) fill = wui_tk_color_lighten(fill, 0.07f);
+    } else if (held) {
+        fill = wui_tk_color_lighten(im->palette.surface_hover, 0.06f);
+    } else if (hovered) {
+        fill = im->palette.surface_hover;
+    }
     if (disabled) fill = wui_tk_color_with_alpha(fill, 0.5f);
 
+    bool focused = !disabled && id == im->focused_field_id;
+    wui_tk_color border = focused ? im->palette.accent_hover : wui_tk_rgba(0u, 0u, 0u, 0u);
+    float border_width = focused ? wui_tk_max_f(1.0f, wui_tk_imm_i_roundf(im->metrics.scale)) : 0.0f;
     uint32_t op_first = bf->slice->op_count;
     (void)wui_tk_imm_add_animated_box(
-        ctx, id, rect, fill, wui_tk_rgba(0u, 0u, 0u, 0u),
-        wui_tk_imm_i_px(im, 3.0f), 0.0f, 80u, 140u, WUI_TK_EASING_EASE_OUT_CUBIC, WUI_TK_CORNER_ALL);
+        ctx, id, rect, fill, border, wui_tk_imm_i_px(im, 3.0f), border_width,
+        80u, 140u, WUI_TK_EASING_EASE_OUT_CUBIC, WUI_TK_CORNER_ALL);
 
     wui_tk_parsed_label parsed = wui_tk_split_label(label);
     float pad_x = wui_tk_imm_i_px(im, 8.0f);
@@ -1992,13 +2011,21 @@ bool wui_tk_imm_begin_combo(wui_tk_imm_ctx *ctx, wui_tk_str id_str, wui_tk_str p
     }
     bool is_open = (im->open_combo_id == id);
     bool hovered = wui_tk_imm_i_item_hovered(im, bf, id, false);
+    bool held = wui_tk_imm_i_item_active(im, bf, id);
+    bool focused = id == im->focused_field_id;
 
-    wui_tk_color fill = disabled
-        ? wui_tk_color_with_alpha(im->palette.field, 0.5f)
-        : ((hovered || is_open) ? wui_tk_color_lighten(im->palette.field, 0.04f) : im->palette.field);
-    wui_tk_color border = disabled
-        ? wui_tk_rgba(0u, 0u, 0u, 0u)
-        : (is_open ? im->palette.accent : im->palette.border_strong);
+    wui_tk_color fill = im->palette.field;
+    if (disabled) {
+        fill = wui_tk_color_with_alpha(fill, 0.5f);
+    } else {
+        if (is_open) fill = wui_tk_color_lighten(fill, 0.04f);
+        if (held) fill = wui_tk_color_lighten(fill, 0.12f);
+        else if (hovered) fill = wui_tk_color_lighten(fill, 0.06f);
+    }
+    wui_tk_color border = im->palette.border_strong;
+    if (disabled) border = wui_tk_rgba(0u, 0u, 0u, 0u);
+    else if (focused) border = im->palette.accent_hover;
+    else if (is_open) border = im->palette.accent;
     float border_w = disabled ? 0.0f : wui_tk_max_f(1.0f, wui_tk_imm_i_roundf(im->metrics.scale));
 
     uint32_t op_first = bf->slice->op_count;
@@ -2182,6 +2209,10 @@ bool wui_tk_imm_begin_tab_item(wui_tk_imm_ctx *ctx, wui_tk_str label) {
     uint32_t flags = WUI_TK_STATE_NONE;
     if (selected) flags |= WUI_TK_STATE_SELECTED;
     if (wui_tk_imm_i_item_hovered(im, bf, tab_id, false)) flags |= WUI_TK_STATE_HOVERED;
+    if (wui_tk_imm_i_item_active(im, bf, tab_id)) flags |= WUI_TK_STATE_ACTIVE;
+    if (tab_id == im->focused_field_id) {
+        flags |= WUI_TK_STATE_FOCUSED;
+    }
     if (wui_tk_imm_i_is_disabled(bf)) flags |= WUI_TK_STATE_DISABLED;
 
     uint32_t op_first = bf->slice->op_count;
@@ -2459,6 +2490,10 @@ bool wui_tk_imm_menu_item(
 
     uint32_t flags = WUI_TK_STATE_NONE;
     if (hovered) flags |= WUI_TK_STATE_HOVERED;
+    if (wui_tk_imm_i_item_active(im, bf, id)) flags |= WUI_TK_STATE_ACTIVE;
+    if (id == im->focused_field_id) {
+        flags |= WUI_TK_STATE_FOCUSED;
+    }
     if (checked) flags |= WUI_TK_STATE_CHECKED;
     if (!enabled || wui_tk_imm_i_is_disabled(bf)) flags |= WUI_TK_STATE_DISABLED;
 
@@ -2561,7 +2596,7 @@ bool wui_tk_imm_header_with_icon_action(
     return wui_tk_imm_icon_button(ctx, button_id, icon_utf8, tooltip, 0.0f, false, false);
 }
 
-bool wui_tk_imm_link_button(wui_tk_imm_ctx *ctx, wui_tk_str label) {
+static bool imm_w_link_button(wui_tk_imm_ctx *ctx, wui_tk_str label, bool selected) {
     imm_builder_frame *bf = wui_tk_imm_i_active_builder(ctx);
     if (!bf || !bf->slice) {
         return false;
@@ -2578,16 +2613,29 @@ bool wui_tk_imm_link_button(wui_tk_imm_ctx *ctx, wui_tk_str label) {
     bool clicked = wui_tk_imm_i_item_clicked(im, bf, id, WUI_TK_MOUSE_LEFT);
     bool hovered = wui_tk_imm_i_item_hovered(im, bf, id, false);
     bool disabled = wui_tk_imm_i_is_disabled(bf);
-    wui_tk_color col = disabled ? im->palette.text_muted : (hovered ? im->palette.accent_hover : im->palette.accent);
+    bool held = wui_tk_imm_i_item_active(im, bf, id);
+    wui_tk_color col = im->palette.accent;
+    if (disabled) {
+        col = im->palette.text_muted;
+    } else if (held) {
+        col = im->palette.action_active;
+    } else if (hovered) {
+        col = im->palette.accent_hover;
+    }
     (void)wui_tk_imm_add_text(ctx, pos, parsed.display, col, 0.0f);
-    if (hovered && !disabled) {
+    bool focused = id == im->focused_field_id;
+    if ((hovered || held || selected || focused) && !disabled) {
         (void)wui_tk_imm_add_line(
             ctx,
             wui_tk_vec2f_make(rect.x, rect.y + rect.height),
             wui_tk_vec2f_make(rect.x + rect.width, rect.y + rect.height),
-            col, 1.0f);
+            col, selected ? 2.0f : 1.0f);
     }
     return clicked;
+}
+
+bool wui_tk_imm_link_button(wui_tk_imm_ctx *ctx, wui_tk_str label) {
+    return imm_w_link_button(ctx, label, false);
 }
 
 bool wui_tk_imm_show_advanced_toggle(
@@ -2614,7 +2662,7 @@ bool wui_tk_imm_show_advanced_toggle(
             label = wui_tk_str_from(buf, total);
         }
     }
-    if (wui_tk_imm_link_button(ctx, label)) {
+    if (imm_w_link_button(ctx, label, *io_open)) {
         *io_open = !(*io_open);
     }
     return *io_open;

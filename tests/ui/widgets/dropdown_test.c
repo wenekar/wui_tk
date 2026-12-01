@@ -134,6 +134,25 @@ static void view_dropdown_outside_scroll_test(wui_tk_node_kind root_kind) {
     wui_tk_surface_focus(&surface, wui_tk_button_widget(&dropdown->button));
     key(&surface, WUI_TK_UI_KEY_ENTER);
     assert(wui_tk_dropdown_is_open(dropdown));
+    assert((wui_tk_widget_style_pseudo(&dropdown->button.widget) & WUI_TK_CSS_PSEUDO_CHECKED) != 0u);
+    wui_tk_widget *trigger = &dropdown->button.widget;
+    wui_tk_ui_event motion = wui_tk_ui_event_pointer((wui_tk_pointer_event){
+        .kind = WUI_TK_POINTER_MOTION, .pos = wui_tk_rect2i_center(trigger->bounds)}, 0);
+    (void)wui_tk_surface_dispatch(&surface, &motion);
+    wui_tk_surface_prepare(&surface);
+    assert((wui_tk_widget_style_pseudo(trigger) & WUI_TK_CSS_PSEUDO_HOVER) != 0u);
+    assert(wui_tk_color_to_argb32(trigger->style.border_color) == 0xffb4befeu);
+    motion.data.pointer.kind = WUI_TK_POINTER_LEAVE;
+    (void)wui_tk_surface_dispatch(&surface, &motion);
+    wui_tk_surface_prepare(&surface);
+    assert((wui_tk_widget_style_pseudo(trigger) & WUI_TK_CSS_PSEUDO_HOVER) == 0u);
+    assert(wui_tk_color_to_argb32(trigger->style.border_color) == 0xff89b4fau);
+    motion.data.pointer.kind = WUI_TK_POINTER_MOTION;
+    (void)wui_tk_surface_dispatch(&surface, &motion);
+    wui_tk_dropdown_close(dropdown);
+    assert((wui_tk_widget_style_pseudo(trigger) &
+        (WUI_TK_CSS_PSEUDO_CHECKED | WUI_TK_CSS_PSEUDO_HOVER)) == 0u);
+    assert(wui_tk_dropdown_open(dropdown));
     assert(wui_tk_surface_has_modal(&surface));
     wui_tk_surface_prepare(&surface);
     if (root_kind == WUI_TK_NODE_COLUMN) {
@@ -162,6 +181,7 @@ static void view_dropdown_outside_scroll_test(wui_tk_node_kind root_kind) {
     wui_tk_widget_set_hidden(wui_tk_scrollview_widget(scroll), true);
     wui_tk_surface_prepare(&surface);
     assert(!wui_tk_dropdown_is_open(dropdown));
+    assert((wui_tk_widget_style_pseudo(&dropdown->button.widget) & WUI_TK_CSS_PSEUDO_CHECKED) == 0u);
     assert(!wui_tk_surface_has_modal(&surface));
     wui_tk_widget_set_hidden(wui_tk_scrollview_widget(scroll), false);
     wui_tk_surface_prepare(&surface);

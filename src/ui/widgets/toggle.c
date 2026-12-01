@@ -13,7 +13,9 @@
 enum {
     TOGGLE_HOVERED = 1u << 0,
     TOGGLE_FOCUSED = 1u << 1,
-    TOGGLE_PRESSED = 1u << 2
+    TOGGLE_PRESSED = 1u << 2,
+    TOGGLE_ENTER_PRESSED = 1u << 3,
+    TOGGLE_SPACE_PRESSED = 1u << 4
 };
 
 #define TOGGLE_GAP_CELLS 1
@@ -86,7 +88,7 @@ static void toggle_paint_checkbox(
         radius = 3;
     }
     wui_tk_paint_rounded_rect(paint, box, radius, fill);
-    wui_tk_paint_rect_stroke(paint, box, border > 0 ? border : 1, edge);
+    wui_tk_paint_rect_stroke(paint, box, border > 0 ? border : wui_tk_widget_hairline_width(widget), edge);
     if (!toggle->state.checked) {
         return;
     }
@@ -112,7 +114,7 @@ static void toggle_paint_radio(
         ? widget->style.border_color : fg;
     int32_t radius = box.height / 2;
     wui_tk_paint_rounded_rect(paint, box, radius, fill);
-    wui_tk_paint_rect_stroke(paint, box, border > 0 ? border : 1, edge);
+    wui_tk_paint_rect_stroke(paint, box, border > 0 ? border : wui_tk_widget_hairline_width(widget), edge);
     if (!toggle->state.checked) {
         return;
     }
@@ -137,7 +139,16 @@ static void toggle_paint_switch(
     wui_tk_color accent = (widget->style.has_flags & WUI_TK_CSS_HAS_BORDER_COLOR) != 0u
         ? widget->style.border_color : wui_tk_rgba(76u, 141u, 255u, 255u);
     int32_t radius = track.height / 2;
-    wui_tk_paint_rounded_rect(paint, track, radius, on ? accent : off);
+    if (!on && (widget->style.has_flags & WUI_TK_CSS_HAS_BG_COLOR) != 0u) {
+        /* The CSS background also fills the row behind the label, so an
+           outline keeps the off track visible against it. */
+        int32_t edge = wui_tk_widget_hairline_width(widget);
+        wui_tk_paint_rounded_rect(paint, track, radius, fg);
+        wui_tk_paint_rounded_rect(
+            paint, wui_tk_rect2i_inset(track, edge), radius > edge ? radius - edge : 0, off);
+    } else {
+        wui_tk_paint_rounded_rect(paint, track, radius, on ? accent : off);
+    }
     if (track.height <= 0) {
         return;
     }
@@ -169,8 +180,8 @@ static void toggle_paint(const wui_tk_widget *widget, wui_tk_paint_context *pain
     wui_tk_color base_fg = (widget->style.has_flags & WUI_TK_CSS_HAS_TEXT_COLOR) != 0u
         ? widget->style.text_color : wui_tk_rgba(255u, 255u, 255u, 255u);
     wui_tk_color fg = wui_tk_color_opacity(base_fg, wui_tk_css_effective_opacity(&widget->style));
-    if (toggle->state.focused && !toggle->state.disabled) {
-        wui_tk_paint_rect_stroke(paint, content, 1, fg);
+    if (!toggle->state.disabled && wui_tk_widget_focus_visible(widget)) {
+        wui_tk_paint_rect_stroke(paint, content, wui_tk_widget_hairline_width(widget), fg);
     }
 
     wui_tk_insets2i pad = wui_tk_css_ctx_insets(&widget->style_scale, widget->style.padding, 0);
@@ -229,7 +240,7 @@ static void toggle_paint(const wui_tk_widget *widget, wui_tk_paint_context *pain
 static void toggle_sync(wui_tk_toggle *toggle) {
     unsigned pseudo = 0u;
     if ((toggle->state.flags & TOGGLE_HOVERED) != 0u) pseudo |= WUI_TK_CSS_PSEUDO_HOVER;
-    if ((toggle->state.flags & TOGGLE_PRESSED) != 0u) pseudo |= WUI_TK_CSS_PSEUDO_ACTIVE;
+    if ((toggle->state.flags & (TOGGLE_PRESSED | TOGGLE_ENTER_PRESSED | TOGGLE_SPACE_PRESSED)) != 0u) pseudo |= WUI_TK_CSS_PSEUDO_ACTIVE;
     if (toggle->state.focused) pseudo |= WUI_TK_CSS_PSEUDO_FOCUS;
     if (toggle->state.disabled) pseudo |= WUI_TK_CSS_PSEUDO_DISABLED;
     if (toggle->state.checked) pseudo |= WUI_TK_CSS_PSEUDO_CHECKED;
@@ -261,6 +272,16 @@ static bool toggle_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
         toggle_sync(toggle);
         return true;
     }
+    if (event->kind == WUI_TK_EVENT_WINDOW_FOCUS) {
+        /* A key held while the window deactivates releases in another
+           window, so its press must not keep the toggle pressed. */
+        if (!event->data.window_focused &&
+            (toggle->state.flags & (TOGGLE_ENTER_PRESSED | TOGGLE_SPACE_PRESSED)) != 0u) {
+            toggle->state.flags &= ~(TOGGLE_ENTER_PRESSED | TOGGLE_SPACE_PRESSED);
+            toggle_sync(toggle);
+        }
+        return false;
+    }
     if (toggle->state.disabled) {
         return false;
     }
@@ -271,7 +292,7 @@ static bool toggle_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
     }
     if (event->kind == WUI_TK_EVENT_FOCUS_OUT) {
         toggle->state.focused = false;
-        toggle->state.flags &= ~TOGGLE_PRESSED;
+        toggle->state.flags &= ~(TOGGLE_PRESSED | TOGGLE_ENTER_PRESSED | TOGGLE_SPACE_PRESSED);
         toggle_sync(toggle);
         return true;
     }
@@ -281,8 +302,15 @@ static bool toggle_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
             !(key->key == WUI_TK_UI_KEY_CHAR && key->text == ' ')) {
             return false;
         }
+        unsigned key_flag = key->key == WUI_TK_UI_KEY_ENTER
+            ? TOGGLE_ENTER_PRESSED : TOGGLE_SPACE_PRESSED;
         if (key->action == WUI_TK_UI_KEY_PRESS) {
+            toggle->state.flags |= key_flag;
+            toggle_sync(toggle);
             toggle_flip(toggle);
+        } else if (key->action == WUI_TK_UI_KEY_RELEASE) {
+            toggle->state.flags &= ~key_flag;
+            toggle_sync(toggle);
         }
         return true;
     }
@@ -378,6 +406,7 @@ static const wui_tk_widget_ops TOGGLE_OPS = {
     .name = "toggle",
     .measure = toggle_measure,
     .event = toggle_event,
+    .key_release = true,
     .paint = toggle_paint,
     .destroy = toggle_destroy,
     .accessibility = toggle_accessibility,
@@ -472,7 +501,7 @@ void wui_tk_toggle_set_disabled(wui_tk_toggle *toggle, bool disabled) {
     toggle->state.disabled = disabled;
     wui_tk_widget_set_focusable(&toggle->widget, !disabled);
     if (disabled) {
-        toggle->state.flags &= ~(TOGGLE_HOVERED | TOGGLE_PRESSED);
+        toggle->state.flags &= ~(TOGGLE_HOVERED | TOGGLE_PRESSED | TOGGLE_ENTER_PRESSED | TOGGLE_SPACE_PRESSED);
         toggle->state.focused = false;
         wui_tk_widget_release_pointer(&toggle->widget);
     }

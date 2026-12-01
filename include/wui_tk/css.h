@@ -82,14 +82,20 @@ typedef enum wui_tk_css_unit {
     WUI_TK_CSS_UNIT_GROW = 7
 } wui_tk_css_unit;
 
-/* Pseudo-class bit flags tested during CSS selector matching. */
+/* Pseudo-class bit flags tested during CSS selector matching. A selector
+ * with several pseudo-classes matches when every one of its flags is set.
+ * The surface sets WUI_TK_CSS_PSEUDO_FOCUS_VISIBLE on the focused widget
+ * unless the latest input was a pointer press. A key press that is neither
+ * a shortcut (Ctrl, Alt, or Super held) nor a modifier, lock, or media key
+ * sets it again. */
 typedef enum wui_tk_css_pseudo {
     WUI_TK_CSS_PSEUDO_NONE = 0,
     WUI_TK_CSS_PSEUDO_HOVER = 1 << 0,
     WUI_TK_CSS_PSEUDO_ACTIVE = 1 << 1,
     WUI_TK_CSS_PSEUDO_FOCUS = 1 << 2,
     WUI_TK_CSS_PSEUDO_DISABLED = 1 << 3,
-    WUI_TK_CSS_PSEUDO_CHECKED = 1 << 4
+    WUI_TK_CSS_PSEUDO_CHECKED = 1 << 4,
+    WUI_TK_CSS_PSEUDO_FOCUS_VISIBLE = 1 << 5
 } wui_tk_css_pseudo;
 
 /* Presence bits stored in wui_tk_css_style.has_flags. */
@@ -331,7 +337,10 @@ WUI_TK_EXPORT bool wui_tk_css_style_layout_eq(
 /* Returns a static ASCII description for a CSS diagnostic kind. */
 WUI_TK_EXPORT wui_tk_str wui_tk_css_diagnostic_message(wui_tk_css_diagnostic_kind kind);
 
-/* Parses a CSS color token (#rgb/#rgba/#rrggbb/#rrggbbaa, rgb(), rgba(), or named). */
+/* Parses a CSS color token: #rgb, #rgba, #rrggbb, #rrggbbaa, rgb(), rgba(),
+ * a named color, or color-mix(in srgb, <color> [<percentage>], <color>
+ * [<percentage>]) nested at most 8 calls deep. Returns false if text is not
+ * exactly one color. */
 WUI_TK_EXPORT bool wui_tk_css_parse_color(wui_tk_str text, wui_tk_color *out_color);
 
 /* Parses a single CSS length or keyword value (auto, fit, grow, px, %, em, rem, ch). */

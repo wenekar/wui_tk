@@ -736,6 +736,14 @@ static bool drag_released(wui_tk_tabbar *tb) {
     return true;
 }
 
+static void clear_auxiliary_press(wui_tk_tabbar *tb) {
+    if (tb->state.pressed_close >= 0 || tb->state.pressed_new) {
+        tb->state.pressed_close = -1;
+        tb->state.pressed_new = false;
+        wui_tk_widget_invalidate_flags(&tb->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+    }
+}
+
 static bool pressed(
     wui_tk_tabbar *tb,
     const wui_tk_pointer_event *pe,
@@ -746,6 +754,8 @@ static bool pressed(
     tb_hit hit = tb_hit_at(tb, n, size, local);
     if (hit.on_new) {
         if (pe->button == 0u) {
+            tb->state.pressed_new = true;
+            wui_tk_widget_invalidate_flags(&tb->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
             notify(tb, WUI_TK_ACTION_ACTIVATE, WUI_TK_TABBAR_NEW_TAB, -1, 0,
                    wui_tk_vec2i_make(0, 0));
         }
@@ -755,6 +765,10 @@ static bool pressed(
         return false;
     }
     if (pe->button == 1u || (pe->button == 0u && hit.on_close)) {
+        if (pe->button == 0u) {
+            tb->state.pressed_close = hit.index;
+            wui_tk_widget_invalidate_flags(&tb->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+        }
         notify(tb, WUI_TK_ACTION_CLOSE, 0, hit.index, 0, wui_tk_vec2i_make(0, 0));
         return true;
     }
@@ -762,6 +776,7 @@ static bool pressed(
         return true;
     }
     tb->state.pressed_tab = hit.index;
+    wui_tk_widget_invalidate_flags(&tb->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
     wui_tk_rect2i tab_r = {0};
     if (tb_tab_rect_at(tb, n, size, hit.index, &tab_r)) {
         drag_start(tb, hit.index, local, tab_r);
@@ -819,7 +834,11 @@ static bool tb_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
         clear_drop(tb);
     }
     if (event->kind == WUI_TK_EVENT_CAPTURE_LOST) {
-        tb->state.pressed_tab = -1;
+        clear_auxiliary_press(tb);
+        if (tb->state.pressed_tab >= 0) {
+            tb->state.pressed_tab = -1;
+            wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+        }
         cancel_drag(tb);
         clear_drop(tb);
         return true;
@@ -828,6 +847,10 @@ static bool tb_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
         return false;
     }
     const wui_tk_pointer_event *pe = &event->data.pointer;
+    if (pe->kind == WUI_TK_POINTER_LEAVE ||
+        (pe->kind == WUI_TK_POINTER_RELEASE && pe->button == 0u)) {
+        clear_auxiliary_press(tb);
+    }
     if (pe->kind == WUI_TK_POINTER_RELEASE && tb->state.pressed_tab >= 0) {
         tb->state.pressed_tab = -1;
         wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
@@ -1123,6 +1146,7 @@ void wui_tk_tabbar_init(wui_tk_tabbar *tb) {
         .state.drag_target_slot = -1,
         .state.drag_slot = -1,
         .state.pressed_tab = -1,
+        .state.pressed_close = -1,
         .state.external_slot = -1
     };
     wui_tk_widget_init(&tb->widget, &TABBAR_OPS, NULL);
@@ -1197,6 +1221,9 @@ void wui_tk_tabbar_set_tabs(
     }
     if (!reserve_labels(tb, n)) {
         return;
+    }
+    if (tb->state.pressed_close >= 0) {
+        clear_auxiliary_press(tb);
     }
     wui_tk_tab_label *labels = tb->state.labels;
     for (int32_t i = 0; i < n && labels; i++) {

@@ -214,9 +214,80 @@ static void test_truncation_and_overflow_warn_but_survive(void) {
     wui_tk_css_sheet_clear(&s);
 }
 
+static void test_combined_radio_states(void) {
+    wui_tk_css_sheet sheet = {0};
+    assert(wui_tk_css_parse(&sheet, WUI_TK_LIT(
+        ".radio { width: 1px; } .radio:hover { width: 2px; } "
+        ".radio:checked { width: 3px; } .radio:checked:hover { width: 4px; } "
+        ".radio:active { width: 5px; }")) == WUI_TK_OK);
+    const unsigned states[] = {
+        WUI_TK_CSS_PSEUDO_NONE,
+        WUI_TK_CSS_PSEUDO_HOVER,
+        WUI_TK_CSS_PSEUDO_CHECKED,
+        WUI_TK_CSS_PSEUDO_CHECKED | WUI_TK_CSS_PSEUDO_HOVER,
+        WUI_TK_CSS_PSEUDO_CHECKED | WUI_TK_CSS_PSEUDO_HOVER | WUI_TK_CSS_PSEUDO_ACTIVE,
+    };
+    for (size_t i = 0; i < sizeof(states) / sizeof(states[0]); ++i) {
+        wui_tk_css_style style;
+        wui_tk_css_style_resolve(&sheet, WUI_TK_LIT("radio"), (wui_tk_str){0},
+            (wui_tk_str){0}, states[i], &style);
+        assert(style.width.val == (float)(i + 1));
+    }
+    wui_tk_css_sheet_clear(&sheet);
+}
+
+static void test_focus_visible_pseudo(void) {
+    wui_tk_css_sheet sheet = {0};
+    assert(wui_tk_css_parse(&sheet, WUI_TK_LIT(
+        ".x { width: 1px; } .x:focus { width: 2px; } .x:focus-visible { width: 3px; }")) == WUI_TK_OK);
+    const unsigned states[] = {
+        WUI_TK_CSS_PSEUDO_NONE,
+        WUI_TK_CSS_PSEUDO_FOCUS,
+        WUI_TK_CSS_PSEUDO_FOCUS | WUI_TK_CSS_PSEUDO_FOCUS_VISIBLE,
+    };
+    for (size_t i = 0; i < sizeof(states) / sizeof(states[0]); ++i) {
+        wui_tk_css_style style;
+        wui_tk_css_style_resolve(&sheet, WUI_TK_LIT("x"), (wui_tk_str){0},
+            (wui_tk_str){0}, states[i], &style);
+        assert(style.width.val == (float)(i + 1));
+    }
+    wui_tk_css_sheet_clear(&sheet);
+}
+
+static void test_palette_button_states(void) {
+    wui_tk_css_sheet sheet = {0};
+    assert(wui_tk_css_from_palette(&sheet, NULL, NULL) == WUI_TK_OK);
+    const wui_tk_str variants[] = {{0}, WUI_TK_LIT("primary")};
+    const uint32_t states[] = {
+        WUI_TK_CSS_PSEUDO_NONE, WUI_TK_CSS_PSEUDO_HOVER,
+        WUI_TK_CSS_PSEUDO_HOVER | WUI_TK_CSS_PSEUDO_ACTIVE,
+    };
+    for (size_t i = 0; i < sizeof(variants) / sizeof(variants[0]); ++i) {
+        wui_tk_css_style style;
+        uint32_t backgrounds[3];
+        for (size_t j = 0; j < sizeof(states) / sizeof(states[0]); ++j) {
+            wui_tk_css_style_resolve(&sheet, variants[i], (wui_tk_str){0},
+                WUI_TK_LIT("button"), states[j], &style);
+            backgrounds[j] = wui_tk_color_to_argb32(style.bg_color);
+        }
+        assert(backgrounds[0] != backgrounds[1] && backgrounds[1] != backgrounds[2]);
+        wui_tk_css_style_resolve(&sheet, variants[i], (wui_tk_str){0},
+            WUI_TK_LIT("button"), WUI_TK_CSS_PSEUDO_FOCUS | WUI_TK_CSS_PSEUDO_FOCUS_VISIBLE, &style);
+        assert(style.border_color.a == 255u && style.border_width.val > 0.0f);
+        uint32_t ring = wui_tk_color_to_argb32(style.border_color);
+        wui_tk_css_style_resolve(&sheet, variants[i], (wui_tk_str){0},
+            WUI_TK_LIT("button"), WUI_TK_CSS_PSEUDO_FOCUS, &style);
+        assert(wui_tk_color_to_argb32(style.border_color) != ring);
+    }
+    wui_tk_css_sheet_clear(&sheet);
+}
+
 int main(void) {
     test_compound_beats_single_both_orders();
     test_disabled_checked_pseudo();
+    test_combined_radio_states();
+    test_focus_visible_pseudo();
+    test_palette_button_states();
     test_descendant_selectors();
     test_ancestor_id_and_tag_match();
     test_deep_tree_matches_root_selector();

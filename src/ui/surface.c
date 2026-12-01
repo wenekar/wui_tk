@@ -321,15 +321,23 @@ static void sync_state_pseudo(wui_tk_surface *surface, wui_tk_widget *widget) {
     if (!widget || widget->impl.destroyed) {
         return;
     }
+    unsigned current = wui_tk_widget_style_pseudo(widget);
+    unsigned own = current & ~(unsigned)widget->impl.style_pseudo_auto;
     unsigned bits = 0u;
-    if (surface->impl.hovered && wui_tk_widget_is_ancestor(widget, surface->impl.hovered)) {
+    /* The stylesheet syntax has no :not(), so a :hover rule cannot exclude
+       disabled controls; a disabled widget therefore never takes the hover
+       state from the pointer. */
+    if (surface->impl.hovered && (own & WUI_TK_CSS_PSEUDO_DISABLED) == 0u &&
+        wui_tk_widget_is_ancestor(widget, surface->impl.hovered)) {
         bits |= WUI_TK_CSS_PSEUDO_HOVER;
     }
     if (surface->impl.focused && wui_tk_widget_is_ancestor(widget, surface->impl.focused)) {
         bits |= WUI_TK_CSS_PSEUDO_FOCUS;
     }
-    unsigned current = wui_tk_widget_style_pseudo(widget);
-    unsigned next = (current & ~(unsigned)widget->impl.style_pseudo_auto) | bits;
+    if (wui_tk_widget_focus_visible(widget)) {
+        bits |= WUI_TK_CSS_PSEUDO_FOCUS_VISIBLE;
+    }
+    unsigned next = own | bits;
     widget->impl.style_pseudo_auto = (uint16_t)bits;
     if (next != current) {
         wui_tk_widget_set_style_pseudo(widget, next);
@@ -927,10 +935,43 @@ static wui_tk_ui_event normalize_event(const wui_tk_ui_event *event) {
     return ev;
 }
 
+/* A pointer press hides focus rings and a navigation or typing key shows
+   them again, so a control focused by a click shows no ring until the user
+   switches to the keyboard. */
+static void set_pointer_modality(wui_tk_surface *surface, bool pointer) {
+    if (surface->impl.pointer_modality == pointer) {
+        return;
+    }
+    surface->impl.pointer_modality = pointer;
+    if (surface->impl.focused) {
+        wui_tk_widget_invalidate_flags(surface->impl.focused, WUI_TK_WIDGET_INVALIDATE_PAINT);
+        wui_tk_surface_request_frame(surface);
+    }
+}
+
+static bool key_shows_focus(const wui_tk_ui_event *event) {
+    if (event->kind != WUI_TK_EVENT_KEY) {
+        return false;
+    }
+    const wui_tk_key_event *key = &event->data.key;
+    if (key->action == WUI_TK_UI_KEY_RELEASE ||
+        (key->mods & (WUI_TK_UI_MOD_ALT | WUI_TK_UI_MOD_CTRL | WUI_TK_UI_MOD_SUPER)) != 0u) {
+        return false;
+    }
+    /* A shortcut or a modifier, lock, or media key is not keyboard
+       navigation, so it leaves focus rings as they are. */
+    return key->key != WUI_TK_UI_KEY_NONE &&
+           (key->key < WUI_TK_UI_KEY_CAPS_LOCK || key->key > WUI_TK_UI_KEY_ISO_LEVEL5_SHIFT ||
+            key->key == WUI_TK_UI_KEY_MENU);
+}
+
 static bool dispatch_pointer(wui_tk_surface *surface, const wui_tk_ui_event *event) {
     const wui_tk_pointer_event *pe = &event->data.pointer;
     if (pe->kind != WUI_TK_POINTER_LEAVE) {
         surface->impl.pointer = pe->pos;
+    }
+    if (pe->kind == WUI_TK_POINTER_PRESS) {
+        set_pointer_modality(surface, true);
     }
     wui_tk_widget *target = surface->impl.captured
         ? surface->impl.captured
@@ -1032,6 +1073,9 @@ static bool capture_keyboard(
 }
 
 static bool dispatch_keyboard(wui_tk_surface *surface, const wui_tk_ui_event *event) {
+    if (key_shows_focus(event)) {
+        set_pointer_modality(surface, false);
+    }
     wui_tk_widget *target = wui_tk_surface_key_target(surface);
     if (capture_keyboard(surface, target, event) || wui_tk_widget_bubble(target, event)) {
         return true;

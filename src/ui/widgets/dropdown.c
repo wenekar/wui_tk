@@ -226,6 +226,11 @@ static bool popup_action(
 static bool layer_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
     wui_tk_dropdown *d = (wui_tk_dropdown *)widget->userdata;
     if (event->kind == WUI_TK_EVENT_POINTER &&
+        (event->data.pointer.kind == WUI_TK_POINTER_MOTION ||
+         event->data.pointer.kind == WUI_TK_POINTER_LEAVE)) {
+        wui_tk_widget_deliver(&d->button.widget, event);
+    }
+    if (event->kind == WUI_TK_EVENT_POINTER &&
         wui_tk_pointer_is_button_press(&event->data.pointer) &&
         !wui_tk_rect2i_contains(d->panel.widget.bounds, event->data.pointer.pos)) {
         wui_tk_dropdown_close(d);
@@ -548,6 +553,7 @@ bool wui_tk_dropdown_open(wui_tk_dropdown *d) {
         return false;
     }
     d->state.open = true;
+    wui_tk_button_set_checked_internal(&d->button, true);
     wui_tk_surface_prepare(surface);
     wui_tk_widget_focus(wui_tk_input_widget(&d->search));
     reveal_selection(d);
@@ -559,6 +565,7 @@ void wui_tk_dropdown_close(wui_tk_dropdown *d) {
         return;
     }
     d->state.open = false;
+    wui_tk_button_set_checked_internal(&d->button, false);
     wui_tk_widget_set_hidden(&d->layer, true);
     struct wui_tk_surface *surface = wui_tk_widget_surface(&d->layer);
     if (surface) {

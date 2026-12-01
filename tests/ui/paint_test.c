@@ -4,6 +4,8 @@
 
 #include "wui_tk/color.h"
 #include "wui_tk/damage.h"
+#include "wui_tk/font.h"
+#include "wui_tk/imm.h"
 #include "wui_tk/scene.h"
 #include "wui_tk/ui.h"
 #include "wui_tk/view.h"
@@ -315,12 +317,298 @@ static void paint_box_and_stroke_test(void) {
     wui_tk_widget_destroy(&widget);
 }
 
+static void selected_icon_button_paint_test(void) {
+    wui_tk_slice slice = {0};
+    wui_tk_rect2f frame = wui_tk_rect2f_make(0, 0, 32, 24);
+    const uint32_t selection[] = {
+        WUI_TK_STATE_SELECTED,
+        WUI_TK_STATE_SELECTED | WUI_TK_STATE_SOLID_SELECTED,
+    };
+    for (size_t i = 0; i < sizeof(selection) / sizeof(selection[0]); ++i) {
+        const uint32_t states[] = {
+            selection[i],
+            selection[i] | WUI_TK_STATE_HOVERED,
+            selection[i] | WUI_TK_STATE_HOVERED | WUI_TK_STATE_ACTIVE,
+        };
+        uint32_t colors[3];
+        for (size_t j = 0; j < sizeof(states) / sizeof(states[0]); ++j) {
+            assert(wui_tk_slice_reset(&slice, frame) == WUI_TK_OK);
+            assert(wui_tk_paint_icon_button(&slice, NULL, NULL, frame, WUI_TK_LIT("x"),
+                states[j]) == WUI_TK_OK);
+            assert(slice.op_count > 0 && slice.ops[0].kind == WUI_TK_OP_RECT);
+            colors[j] = wui_tk_color_to_argb32(slice.ops[0].color0);
+        }
+        assert(colors[0] != colors[1] && colors[0] != colors[2] && colors[1] != colors[2]);
+    }
+    wui_tk_slice_destroy(&slice);
+}
+
+static void checked_checkbox_paint_test(void) {
+    wui_tk_slice slice = {0};
+    wui_tk_rect2f frame = wui_tk_rect2f_make(0, 0, 80, 24);
+    wui_tk_palette palette = wui_tk_palette_preset(WUI_TK_THEME_DARK);
+    const uint32_t states[] = {
+        WUI_TK_STATE_CHECKED,
+        WUI_TK_STATE_CHECKED | WUI_TK_STATE_HOVERED,
+        WUI_TK_STATE_CHECKED | WUI_TK_STATE_HOVERED |
+            WUI_TK_STATE_ACTIVE | WUI_TK_STATE_FOCUSED,
+    };
+    const wui_tk_color fills[] = {palette.action, palette.action_hover, palette.action_active};
+    for (size_t i = 0; i < sizeof(states) / sizeof(states[0]); ++i) {
+        assert(wui_tk_slice_reset(&slice, frame) == WUI_TK_OK);
+        assert(wui_tk_paint_checkbox(&slice, &palette, NULL, frame, WUI_TK_LIT(""),
+            states[i]) == WUI_TK_OK);
+        assert(slice.op_count > 1 && slice.ops[0].kind == WUI_TK_OP_RECT);
+        assert(wui_tk_color_to_argb32(slice.ops[0].color0) == wui_tk_color_to_argb32(fills[i]));
+        wui_tk_color border = i == 2 ? palette.accent_hover : palette.accent;
+        assert(wui_tk_color_to_argb32(slice.ops[0].border_color0) == wui_tk_color_to_argb32(border));
+    }
+    wui_tk_slice_destroy(&slice);
+}
+
+static void immediate_button_focus_test(void) {
+    wui_tk_imm_ctx imm = {0};
+    wui_tk_scene scene = {0};
+    wui_tk_rect2f viewport = wui_tk_rect2f_make(0, 0, 320, 200);
+    wui_tk_rect2f button = {0};
+    wui_tk_id button_id = 0u;
+    /* Frames 1 and 2 click the button, which draws no focus border. Frame 3
+       focuses the button as a field, and the click outside it in frame 4
+       clears that focus. */
+    const bool focused[] = {false, false, false, true, false};
+    for (size_t i = 0; i < sizeof(focused) / sizeof(focused[0]); ++i) {
+        wui_tk_imm_input input = {.now_ms = i * 16u};
+        input.mouse_pos = i == 1 || i == 2
+            ? wui_tk_rect2f_center(button) : wui_tk_vec2f_make(300, 180);
+        input.mouse_clicked[WUI_TK_MOUSE_LEFT] = i == 1 || i == 4;
+        input.mouse_down[WUI_TK_MOUSE_LEFT] = input.mouse_clicked[WUI_TK_MOUSE_LEFT];
+        input.mouse_released[WUI_TK_MOUSE_LEFT] = i == 2;
+        if (i == 3) {
+            wui_tk_imm_set_focused_field_id(&imm, button_id);
+        }
+        assert(wui_tk_imm_begin_frame(&imm, &scene, viewport, &input) == WUI_TK_OK);
+        assert(wui_tk_imm_begin_slice(&imm, NULL, viewport) == WUI_TK_OK);
+        (void)wui_tk_imm_primary_button(&imm, WUI_TK_LIT("Apply"), wui_tk_vec2f_make(80, 24));
+        button = wui_tk_imm_last_item_rect(&imm);
+        button_id = wui_tk_imm_last_item_id(&imm);
+        assert(wui_tk_imm_end_frame(&imm) == WUI_TK_OK);
+        bool has_border = false;
+        for (uint32_t j = 0; j < scene.op_count; ++j) {
+            if (scene.ops[j].kind == WUI_TK_OP_RECT && scene.ops[j].border_color0.a > 0) {
+                has_border = true;
+            }
+        }
+        assert(has_border == focused[i]);
+    }
+    wui_tk_imm_destroy(&imm);
+    wui_tk_scene_destroy(&scene);
+}
+
+static void immediate_advanced_toggle_paint_test(void) {
+    wui_tk_imm_ctx imm = {0};
+    wui_tk_scene scene = {0};
+    wui_tk_rect2f viewport = wui_tk_rect2f_make(0, 0, 320, 200);
+    wui_tk_rect2f link = {0};
+    bool open = true;
+    wui_tk_palette palette = wui_tk_palette_preset(WUI_TK_THEME_DARK);
+    const wui_tk_color underline[] = {palette.accent, palette.accent_hover, palette.action_active};
+    for (size_t i = 0; i < sizeof(underline) / sizeof(underline[0]); ++i) {
+        wui_tk_imm_input input = {.now_ms = i * 16u};
+        input.mouse_pos = i ? wui_tk_rect2f_center(link) : wui_tk_vec2f_make(300, 180);
+        input.mouse_down[WUI_TK_MOUSE_LEFT] = i == 2;
+        input.mouse_clicked[WUI_TK_MOUSE_LEFT] = i == 2;
+        assert(wui_tk_imm_begin_frame(&imm, &scene, viewport, &input) == WUI_TK_OK);
+        assert(wui_tk_imm_begin_slice(&imm, NULL, viewport) == WUI_TK_OK);
+        assert(wui_tk_imm_show_advanced_toggle(&imm, WUI_TK_LIT("advanced"),
+            WUI_TK_LIT("Show advanced"), WUI_TK_LIT("Hide advanced"), &open) == (i != 2));
+        link = wui_tk_imm_last_item_rect(&imm);
+        assert(wui_tk_imm_end_frame(&imm) == WUI_TK_OK);
+        bool found = false;
+        for (uint32_t j = 0; j < scene.op_count; ++j) {
+            const wui_tk_scene_op *op = &scene.ops[j];
+            if (op->kind == WUI_TK_OP_RECT && op->bounds.height == 2.0f &&
+                wui_tk_color_to_argb32(op->color0) == wui_tk_color_to_argb32(underline[i])) {
+                found = true;
+                break;
+            }
+        }
+        assert(found);
+    }
+    wui_tk_imm_destroy(&imm);
+    wui_tk_scene_destroy(&scene);
+}
+
+static void selected_tab_paint_test(void) {
+    wui_tk_slice slice = {0};
+    wui_tk_rect2f frame = wui_tk_rect2f_make(0, 0, 80, 24);
+    wui_tk_palette palette = wui_tk_palette_preset(WUI_TK_THEME_DARK);
+    const uint32_t states[] = {
+        WUI_TK_STATE_SELECTED,
+        WUI_TK_STATE_SELECTED | WUI_TK_STATE_HOVERED,
+        WUI_TK_STATE_SELECTED | WUI_TK_STATE_HOVERED |
+            WUI_TK_STATE_ACTIVE | WUI_TK_STATE_FOCUSED,
+    };
+    uint8_t previous_alpha = 0;
+    for (size_t i = 0; i < sizeof(states) / sizeof(states[0]); ++i) {
+        assert(wui_tk_slice_reset(&slice, frame) == WUI_TK_OK);
+        assert(wui_tk_paint_tab(&slice, &palette, NULL, frame, WUI_TK_LIT("Tab"),
+            states[i]) == WUI_TK_OK);
+        assert(slice.op_count >= 2 && slice.ops[0].kind == WUI_TK_OP_RECT);
+        assert(slice.ops[0].color0.a > previous_alpha);
+        previous_alpha = slice.ops[0].color0.a;
+        assert(slice.ops[1].kind == WUI_TK_OP_RECT);
+        assert(wui_tk_color_to_argb32(slice.ops[1].color0) == wui_tk_color_to_argb32(palette.accent));
+        assert((slice.ops[0].border_color0.a != 0u) == (i == 2));
+    }
+    wui_tk_slice_destroy(&slice);
+}
+
+static void immediate_combo_paint_test(void) {
+    wui_tk_imm_ctx imm = {0};
+    wui_tk_scene scene = {0};
+    wui_tk_rect2f viewport = wui_tk_rect2f_make(0, 0, 320, 240);
+    wui_tk_rect2f trigger = {0};
+    wui_tk_palette palette = wui_tk_palette_preset(WUI_TK_THEME_DARK);
+    wui_tk_color expanded = wui_tk_color_lighten(palette.field, 0.04f);
+    const wui_tk_color fills[] = {
+        palette.field, wui_tk_color_lighten(palette.field, 0.06f),
+        wui_tk_color_lighten(expanded, 0.12f), wui_tk_color_lighten(expanded, 0.06f), expanded,
+    };
+    for (size_t i = 0; i < sizeof(fills) / sizeof(fills[0]); ++i) {
+        wui_tk_imm_input input = {.now_ms = i * 16u};
+        input.mouse_pos = i > 0 && i < 4
+            ? wui_tk_rect2f_center(trigger) : wui_tk_vec2f_make(310, 0);
+        input.mouse_clicked[WUI_TK_MOUSE_LEFT] = i == 2;
+        input.mouse_down[WUI_TK_MOUSE_LEFT] = i == 2;
+        input.mouse_released[WUI_TK_MOUSE_LEFT] = i == 3;
+        assert(wui_tk_imm_begin_frame(&imm, &scene, viewport, &input) == WUI_TK_OK);
+        assert(wui_tk_imm_begin_slice(&imm, NULL, viewport) == WUI_TK_OK);
+        bool open = wui_tk_imm_begin_combo(&imm, WUI_TK_LIT("##choice"), WUI_TK_LIT("Choice"));
+        assert(open == (i >= 2));
+        if (open) wui_tk_imm_end_combo(&imm);
+        trigger = wui_tk_imm_last_item_rect(&imm);
+        assert(wui_tk_imm_end_frame(&imm) == WUI_TK_OK);
+        const wui_tk_scene_op *paint = NULL;
+        for (uint32_t j = 0; j < scene.op_count; ++j) {
+            if (scene.ops[j].kind == WUI_TK_OP_RECT) {
+                paint = &scene.ops[j];
+                break;
+            }
+        }
+        assert(paint && wui_tk_color_to_argb32(paint->color0) == wui_tk_color_to_argb32(fills[i]));
+        wui_tk_color border = i >= 2 ? palette.accent : palette.border_strong;
+        assert(wui_tk_color_to_argb32(paint->border_color0) == wui_tk_color_to_argb32(border));
+    }
+    wui_tk_imm_destroy(&imm);
+    wui_tk_scene_destroy(&scene);
+}
+
+static void immediate_selectable_paint_test(void) {
+    wui_tk_imm_ctx imm = {0};
+    wui_tk_scene scene = {0};
+    wui_tk_rect2f viewport = wui_tk_rect2f_make(0, 0, 320, 200);
+    wui_tk_rect2f row = {0};
+    wui_tk_palette palette = wui_tk_palette_preset(WUI_TK_THEME_DARK);
+    const wui_tk_color fills[] = {
+        palette.surface_raised, wui_tk_color_lighten(palette.surface_raised, 0.07f),
+        wui_tk_color_lighten(palette.surface_raised, 0.14f),
+    };
+    for (size_t i = 0; i < sizeof(fills) / sizeof(fills[0]); ++i) {
+        wui_tk_imm_input input = {.now_ms = i * 16u};
+        input.mouse_pos = i ? wui_tk_rect2f_center(row) : wui_tk_vec2f_make(300, 180);
+        input.mouse_clicked[WUI_TK_MOUSE_LEFT] = i == 2;
+        input.mouse_down[WUI_TK_MOUSE_LEFT] = i == 2;
+        assert(wui_tk_imm_begin_frame(&imm, &scene, viewport, &input) == WUI_TK_OK);
+        wui_tk_imm_set_motion_preset(&imm, WUI_TK_MOTION_OFF);
+        assert(wui_tk_imm_begin_slice(&imm, NULL, viewport) == WUI_TK_OK);
+        (void)wui_tk_imm_selectable(&imm, WUI_TK_LIT("Selected"), true, wui_tk_vec2f_make(80, 24));
+        row = wui_tk_imm_last_item_rect(&imm);
+        assert(wui_tk_imm_end_frame(&imm) == WUI_TK_OK);
+        bool found = false;
+        for (uint32_t j = 0; j < scene.instance_count; ++j) {
+            const wui_tk_instance *instance = &scene.instances[j];
+            if (wui_tk_color_to_argb32(instance->fill_to) == wui_tk_color_to_argb32(fills[i])) {
+                assert(instance->border_width_q4 == 0u);
+                found = true;
+                break;
+            }
+        }
+        assert(found);
+    }
+    wui_tk_imm_destroy(&imm);
+    wui_tk_scene_destroy(&scene);
+}
+
+static void immediate_selectable_focus_border_test(void) {
+    wui_tk_imm_ctx imm = {0};
+    wui_tk_scene scene = {0};
+    wui_tk_rect2f viewport = wui_tk_rect2f_make(0, 0, 320, 200);
+    wui_tk_metrics metrics = wui_tk_metrics_default(1.25f);
+    wui_tk_id row_id = 0u;
+    for (size_t i = 0; i < 2; ++i) {
+        wui_tk_imm_input input = {.now_ms = i * 16u, .mouse_pos = wui_tk_vec2f_make(300, 180)};
+        if (i == 1) {
+            wui_tk_imm_set_focused_field_id(&imm, row_id);
+        }
+        assert(wui_tk_imm_begin_frame(&imm, &scene, viewport, &input) == WUI_TK_OK);
+        wui_tk_imm_set_metrics(&imm, &metrics);
+        wui_tk_imm_set_motion_preset(&imm, WUI_TK_MOTION_OFF);
+        assert(wui_tk_imm_begin_slice(&imm, NULL, viewport) == WUI_TK_OK);
+        (void)wui_tk_imm_selectable(&imm, WUI_TK_LIT("Row"), false, wui_tk_vec2f_make(80, 24));
+        row_id = wui_tk_imm_last_item_id(&imm);
+        assert(wui_tk_imm_end_frame(&imm) == WUI_TK_OK);
+    }
+    /* At 125% scale the focus border is one whole device pixel, not 1.25. */
+    bool found = false;
+    for (uint32_t j = 0; j < scene.instance_count; ++j) {
+        if (scene.instances[j].border_width_q4 != 0u) {
+            assert(scene.instances[j].border_width_q4 == wui_tk_to_fixed_q4(1.0f));
+            found = true;
+        }
+    }
+    assert(found);
+    wui_tk_imm_destroy(&imm);
+    wui_tk_scene_destroy(&scene);
+}
+
+static void checked_menu_item_paint_test(void) {
+    wui_tk_slice slice = {0};
+    wui_tk_rect2f frame = wui_tk_rect2f_make(0, 0, 120, 24);
+    wui_tk_palette palette = wui_tk_palette_preset(WUI_TK_THEME_DARK);
+    const uint32_t states[] = {
+        WUI_TK_STATE_CHECKED | WUI_TK_STATE_HOVERED,
+        WUI_TK_STATE_CHECKED | WUI_TK_STATE_HOVERED | WUI_TK_STATE_ACTIVE | WUI_TK_STATE_FOCUSED,
+    };
+    const wui_tk_color fills[] = {palette.surface_hover, wui_tk_color_lighten(palette.surface_hover, 0.12f)};
+    for (size_t i = 0; i < sizeof(states) / sizeof(states[0]); ++i) {
+        assert(wui_tk_slice_reset(&slice, frame) == WUI_TK_OK);
+        assert(wui_tk_paint_menu_item(&slice, &palette, NULL, frame, WUI_TK_LIT("Wrap"),
+            WUI_TK_LIT(""), states[i]) == WUI_TK_OK);
+        assert(slice.op_count >= 3 && slice.ops[0].kind == WUI_TK_OP_RECT);
+        assert(wui_tk_color_to_argb32(slice.ops[0].color0) == wui_tk_color_to_argb32(fills[i]));
+        assert((slice.ops[0].border_color0.a != 0u) == (i == 1));
+        assert(slice.ops[1].kind == WUI_TK_OP_TEXT_RUN);
+        assert(wui_tk_color_to_argb32(slice.ops[1].color0) == wui_tk_color_to_argb32(palette.accent));
+    }
+    wui_tk_slice_destroy(&slice);
+}
+
 int main(void) {
+    selected_icon_button_paint_test();
+    immediate_button_focus_test();
+    checked_checkbox_paint_test();
+    immediate_advanced_toggle_paint_test();
+    selected_tab_paint_test();
+    immediate_combo_paint_test();
+    immediate_selectable_paint_test();
+    immediate_selectable_focus_border_test();
+    checked_menu_item_paint_test();
     paint_order_translation_test();
     clipping_and_zero_test();
     label_text_damage_test();
     moved_widget_damage_test();
     paint_box_and_stroke_test();
+    wui_tk_font_done();
     wui_tk_ui_shutdown();
     return 0;
 }

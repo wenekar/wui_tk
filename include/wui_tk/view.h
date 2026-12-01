@@ -1300,6 +1300,7 @@ typedef struct wui_tk_surface_impl {
     bool frame_requested;
     bool busy;
     bool owns_storage;
+    bool pointer_modality;
 } wui_tk_surface_impl;
 
 /* Value-embeddable or heap-allocated retained UI surface. Zero-initialized {0} is valid. */

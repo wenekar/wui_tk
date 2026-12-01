@@ -55,6 +55,9 @@ static void icon_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint)
     if (wui_tk_paint_box(paint, bounds, &box, &fill)) {
         content = fill;
     }
+    if (box.border_width == 0 && box.border_color.a > 0u && wui_tk_widget_focus_visible(widget)) {
+        wui_tk_paint_rect_stroke(paint, bounds, wui_tk_widget_hairline_width(widget), box.border_color);
+    }
     wui_tk_insets2i pad = wui_tk_css_ctx_insets(&widget->style_scale, widget->style.padding, 0);
     content = wui_tk_rect2i_apply_insets(content, pad);
     if (wui_tk_rect2i_is_empty(content)) {
@@ -92,21 +95,36 @@ static void icon_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint)
     wui_tk_paint_text(paint, trect, style, fg, wui_tk_str_from(label, len));
 }
 
+/* The surface sets the hover and focus pseudo-classes, so the icon manages
+   only the active state of its press. */
+static void icon_set_pressed(wui_tk_icon *icon, bool pressed) {
+    icon->state.pressed = pressed;
+    unsigned pseudo = wui_tk_widget_style_pseudo(&icon->widget);
+    wui_tk_widget_set_style_pseudo(&icon->widget, pressed
+        ? pseudo | WUI_TK_CSS_PSEUDO_ACTIVE : pseudo & ~WUI_TK_CSS_PSEUDO_ACTIVE);
+}
+
+static bool icon_hit_test(const wui_tk_widget *widget, wui_tk_vec2i pos) {
+    const wui_tk_icon *icon = WUI_TK_CONTAINER_OF(widget, const wui_tk_icon, widget);
+    /* An icon without an action or an event handler is decoration, so the
+       widget behind it takes the hover state and the pointer cursor. */
+    return (icon->state.action_id != 0 || widget->impl.event_fn != NULL) &&
+           wui_tk_rect2i_contains(widget->bounds, pos);
+}
+
 static bool icon_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
     wui_tk_icon *icon = widget
         ? WUI_TK_CONTAINER_OF(widget, wui_tk_icon, widget) : NULL;
-    if (!icon || !event || !icon->state.action_id) {
+    if (!icon || !event) {
         return false;
     }
-    if (event->kind == WUI_TK_EVENT_CAPTURE_LOST) {
-        icon->state.pressed = false;
-        return true;
+    if (event->kind == WUI_TK_EVENT_CAPTURE_LOST || event->kind == WUI_TK_EVENT_FOCUS_OUT) {
+        if (icon->state.pressed) {
+            icon_set_pressed(icon, false);
+        }
+        return event->kind == WUI_TK_EVENT_CAPTURE_LOST && icon->state.action_id != 0;
     }
-    if (event->kind == WUI_TK_EVENT_FOCUS_OUT) {
-        icon->state.pressed = false;
-        return false;
-    }
-    if (event->kind != WUI_TK_EVENT_POINTER) {
+    if (!icon->state.action_id || event->kind != WUI_TK_EVENT_POINTER) {
         return false;
     }
     const wui_tk_pointer_event *pointer = &event->data.pointer;
@@ -116,7 +134,7 @@ static bool icon_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
         if (!inside || pointer->button != 0u) {
             return false;
         }
-        icon->state.pressed = true;
+        icon_set_pressed(icon, true);
         wui_tk_widget_capture_pointer(widget);
         return true;
     case WUI_TK_POINTER_RELEASE: {
@@ -125,7 +143,7 @@ static bool icon_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
         }
         wui_tk_widget_release_pointer(widget);
         bool activate = inside && icon->state.pressed;
-        icon->state.pressed = false;
+        icon_set_pressed(icon, false);
         if (!activate) {
             return false;
         }
@@ -165,6 +183,7 @@ static const wui_tk_widget_ops ICON_OPS = {
     .name = "icon",
     .measure = icon_measure,
     .event = icon_event,
+    .hit_test = icon_hit_test,
     .paint = icon_paint,
     .destroy = icon_destroy,
     .accessibility = icon_accessibility
@@ -236,4 +255,8 @@ void wui_tk_icon_set_action_id(wui_tk_icon *icon, int32_t id) {
     }
     wui_tk_icon_widget(icon);
     icon->state.action_id = id;
+    if (!id && icon->state.pressed) {
+        wui_tk_widget_release_pointer(&icon->widget);
+        icon_set_pressed(icon, false);
+    }
 }

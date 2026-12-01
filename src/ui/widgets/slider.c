@@ -131,8 +131,8 @@ static void slider_paint(const wui_tk_widget *widget, wui_tk_paint_context *pain
     wui_tk_paint_rounded_rect(
         paint, thumb, knob / 2,
         (slider->state.flags & SLIDER_PRESSED) != 0u ? accent : fg);
-    if (slider->state.focused && !slider->state.disabled) {
-        wui_tk_paint_rect_stroke(paint, bounds, 1, fg);
+    if (!slider->state.disabled && wui_tk_widget_focus_visible(widget)) {
+        wui_tk_paint_rect_stroke(paint, bounds, wui_tk_widget_hairline_width(widget), fg);
     }
 }
 
