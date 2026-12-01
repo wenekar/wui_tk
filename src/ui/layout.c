@@ -7,8 +7,10 @@
 #include <limits.h>
 #include <math.h>
 #include <stdlib.h>
+#include <string.h>
 
 #define LAYOUT_EPSILON 0.01f
+#define LAYOUT_INLINE_CAP 64u
 
 typedef enum flex_kind {
     FLEX_FIXED = 0,
@@ -52,7 +54,22 @@ typedef struct layout_pass {
     bool measuring;
     bool applying;
     bool failed;
+    layout_node inline_nodes[LAYOUT_INLINE_CAP];
+    size_t inline_scratch[LAYOUT_INLINE_CAP];
 } layout_pass;
+
+static void pass_init(layout_pass *pass, bool measuring, bool applying) {
+    pass->nodes = pass->inline_nodes;
+    pass->count = 0u;
+    pass->capacity = LAYOUT_INLINE_CAP;
+    pass->scratch = pass->inline_scratch;
+    pass->scratch_capacity = LAYOUT_INLINE_CAP;
+    pass->flex_items = NULL;
+    pass->flex_capacity = 0u;
+    pass->measuring = measuring;
+    pass->applying = applying;
+    pass->failed = false;
+}
 
 static int32_t round_edge(float value) {
     return wui_tk_css_float_to_int(value, false);
@@ -71,17 +88,30 @@ static wui_tk_rect2i raster_rect(const float pos[2], const float size[2]) {
 }
 
 static bool pass_reserve(layout_pass *pass, size_t count) {
-    if (pass->count + count <= pass->capacity) {
+    if (count <= pass->capacity - pass->count) {
         return true;
     }
-    size_t capacity = pass->capacity ? pass->capacity : 32u;
-    while (capacity < pass->count + count) {
+    size_t needed = pass->count + count;
+    size_t capacity = pass->capacity ? pass->capacity : LAYOUT_INLINE_CAP;
+    while (capacity < needed) {
         capacity *= 2u;
     }
-    layout_node *nodes = (layout_node *)realloc(pass->nodes, capacity * sizeof(*pass->nodes));
-    if (!nodes) {
-        pass->failed = true;
-        return false;
+    layout_node *nodes;
+    if (pass->nodes == pass->inline_nodes) {
+        nodes = (layout_node *)malloc(capacity * sizeof(*nodes));
+        if (!nodes) {
+            pass->failed = true;
+            return false;
+        }
+        if (pass->count > 0u) {
+            memcpy(nodes, pass->inline_nodes, pass->count * sizeof(*nodes));
+        }
+    } else {
+        nodes = (layout_node *)realloc(pass->nodes, capacity * sizeof(*nodes));
+        if (!nodes) {
+            pass->failed = true;
+            return false;
+        }
     }
     pass->nodes = nodes;
     pass->capacity = capacity;
@@ -92,11 +122,16 @@ static bool pass_reserve_scratch(layout_pass *pass, size_t count) {
     if (count <= pass->scratch_capacity) {
         return true;
     }
-    size_t capacity = pass->scratch_capacity ? pass->scratch_capacity : 32u;
+    size_t capacity = pass->scratch_capacity ? pass->scratch_capacity : LAYOUT_INLINE_CAP;
     while (capacity < count) {
         capacity *= 2u;
     }
-    size_t *scratch = (size_t *)realloc(pass->scratch, capacity * sizeof(*scratch));
+    size_t *scratch;
+    if (pass->scratch == pass->inline_scratch) {
+        scratch = (size_t *)malloc(capacity * sizeof(*scratch));
+    } else {
+        scratch = (size_t *)realloc(pass->scratch, capacity * sizeof(*scratch));
+    }
     if (!scratch) {
         pass->failed = true;
         return false;
@@ -125,8 +160,12 @@ static bool pass_reserve_flex(layout_pass *pass, size_t count) {
 }
 
 static void pass_destroy(layout_pass *pass) {
-    free(pass->nodes);
-    free(pass->scratch);
+    if (pass->nodes != pass->inline_nodes) {
+        free(pass->nodes);
+    }
+    if (pass->scratch != pass->inline_scratch) {
+        free(pass->scratch);
+    }
     free(pass->flex_items);
 }
 
@@ -789,8 +828,8 @@ wui_tk_vec2i wui_tk_layout_measure(wui_tk_widget *root, wui_tk_constraints const
     if (!root) {
         return wui_tk_vec2i_make(0, 0);
     }
-    layout_pass pass = { 0 };
-    pass.measuring = true;
+    layout_pass pass;
+    pass_init(&pass, true, false);
     float available[2] = { (float)constraints.max.x, (float)constraints.max.y };
     float size[2] = { 0.0f, 0.0f };
     if (!pass_start(&pass)) {
@@ -799,7 +838,9 @@ wui_tk_vec2i wui_tk_layout_measure(wui_tk_widget *root, wui_tk_constraints const
     }
     collect_node(&pass, 0u, root, available, is_layout_container(root, true));
     for (int attempt = 0; !pass.failed && attempt < 4; attempt++) {
-        compute_naturals(&pass);
+        if (attempt > 0) {
+            compute_naturals(&pass);
+        }
         for (int axis = 0; axis < 2; axis++) {
             size[axis] = fminf(fmaxf(pass.nodes[0].natural[axis], 0.0f), available[axis]);
         }
@@ -832,8 +873,8 @@ void wui_tk_layout_place(wui_tk_widget *root, wui_tk_rect2i bounds) {
     if (!root) {
         return;
     }
-    layout_pass pass = { 0 };
-    pass.applying = true;
+    layout_pass pass;
+    pass_init(&pass, false, true);
     float size[2] = { (float)bounds.width, (float)bounds.height };
     float pos[2] = { (float)bounds.x, (float)bounds.y };
     if (!pass_start(&pass)) {
@@ -842,7 +883,9 @@ void wui_tk_layout_place(wui_tk_widget *root, wui_tk_rect2i bounds) {
     }
     collect_node(&pass, 0u, root, size, is_layout_container(root, true));
     for (int attempt = 0; !pass.failed && attempt < 4; attempt++) {
-        compute_naturals(&pass);
+        if (attempt > 0) {
+            compute_naturals(&pass);
+        }
         place_node(&pass, 0u, pos, size);
         if (!remeasure_width_sensitive(&pass)) {
             break;

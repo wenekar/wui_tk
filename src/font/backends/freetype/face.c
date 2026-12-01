@@ -29,6 +29,18 @@ static _Thread_local int faces_cap = 0;
 _Thread_local int wui_tk_ft_num_faces = 0;
 _Atomic int wui_tk_ft_configured_faces;
 _Thread_local uint64_t wui_tk_ft_face_stamp;
+_Thread_local wui_tk_ft_ascii_gid_entry
+    wui_tk_ft_ascii_gid_cache[WUI_TK_FT_ASCII_GID_ENTRIES];
+
+void wui_tk_ft_ascii_gid_fill(wui_tk_ft_ascii_gid_entry *e, int slot,
+                              unsigned slot_reuse, FT_Face ft) {
+    for (unsigned cp = 0u; cp < 128u; cp++) {
+        e->gid[cp] = (uint32_t)FT_Get_Char_Index(ft, cp);
+    }
+    e->face = ft;
+    e->slot = slot;
+    e->slot_reuse = slot_reuse;
+}
 
 static pthread_key_t faces_tls_key;
 static pthread_once_t faces_tls_once = PTHREAD_ONCE_INIT;
@@ -68,6 +80,7 @@ static bool faces_ensure(int need) {
 }
 
 void wui_tk_ft_faces_release_table(void) {
+    memset(wui_tk_ft_ascii_gid_cache, 0, sizeof(wui_tk_ft_ascii_gid_cache));
     free(wui_tk_ft_faces);
     wui_tk_ft_faces = NULL;
     faces_cap = 0;
@@ -967,8 +980,19 @@ static bool style_covers(int i, const uint32_t *cps, int len, wui_tk_font_varian
     if (!ft) {
         return false;
     }
+    const uint32_t *ascii_gid = NULL;
     for (int k = 0; k < len; k++) {
-        if (!FT_Get_Char_Index(ft, cps[k])) {
+        uint32_t cp = cps[k];
+        uint32_t gid;
+        if (__builtin_expect(cp < 128u, 1)) {
+            if (__builtin_expect(!ascii_gid, 0)) {
+                ascii_gid = wui_tk_ft_ascii_gids(i, variant, ft);
+            }
+            gid = ascii_gid[cp];
+        } else {
+            gid = (uint32_t)FT_Get_Char_Index(ft, cp);
+        }
+        if (!gid) {
             return false;
         }
     }
@@ -1090,6 +1114,12 @@ static void release_face_hb(int i) {
 
 static void release_face(int i) {
     unsigned gen = wui_tk_ft_faces[i].slot_reuse + 1u;
+    for (unsigned v = 0u; v < WUI_TK_FONT_VARIANT_COUNT; v++) {
+        unsigned idx = (((unsigned)i << 2) | v) & (WUI_TK_FT_ASCII_GID_ENTRIES - 1u);
+        if (wui_tk_ft_ascii_gid_cache[idx].slot == i) {
+            wui_tk_ft_ascii_gid_cache[idx].face = NULL;
+        }
+    }
     release_face_hb(i);
     for (int s = 0; s < WUI_TK_FONT_VARIANT_COUNT; s++) {
         if (wui_tk_ft_faces[i].styles[s]) {
@@ -1229,6 +1259,7 @@ void wui_tk_ft_release_all_faces(void) {
     for (int i = 0; i < wui_tk_ft_num_faces; i++) {
         release_face(i);
     }
+    memset(wui_tk_ft_ascii_gid_cache, 0, sizeof(wui_tk_ft_ascii_gid_cache));
     wui_tk_ft_num_faces = 0;
 }
 

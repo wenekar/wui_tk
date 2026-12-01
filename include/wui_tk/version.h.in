@@ -6,16 +6,16 @@
 #include "wui_tk/types.h"
 
 /* Major semantic version number. */
-#define WUI_TK_VERSION_MAJOR 0
+#define WUI_TK_VERSION_MAJOR @WUI_TK_VERSION_MAJOR@
 
 /* Minor semantic version number. */
-#define WUI_TK_VERSION_MINOR 1
+#define WUI_TK_VERSION_MINOR @WUI_TK_VERSION_MINOR@
 
 /* Patch semantic version number. */
-#define WUI_TK_VERSION_PATCH 1
+#define WUI_TK_VERSION_PATCH @WUI_TK_VERSION_PATCH@
 
 /* Static semantic version string literal. */
-#define WUI_TK_VERSION_STRING "0.1.1"
+#define WUI_TK_VERSION_STRING "@WUI_TK_VERSION_STRING@"
 
 #ifdef __cplusplus
 extern "C" {

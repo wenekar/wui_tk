@@ -1681,8 +1681,32 @@ static wui_tk_rect2i px_rect2f_to_rect2i_enclosing(wui_tk_rect2f r) {
     return wui_tk_rect2i_make(x0, y0, wui_tk_sat_i32((int64_t)x1 - x0), wui_tk_sat_i32((int64_t)y1 - y0));
 }
 
-static uint64_t px_hash_bytes(uint64_t h, const void *p, size_t n) {
-    return wui_tk_fnv1a64_bytes((const uint8_t *)p, n, h);
+static inline uint64_t px_hash_u64(uint64_t h, uint64_t v) {
+    h = (h ^ v) * WUI_TK_FNV1A64_PRIME;
+    return h ^ (h >> 33);
+}
+
+static inline uint64_t px_hash_bytes(uint64_t h, const void *p, size_t n) {
+    const uint8_t *b = (const uint8_t *)p;
+    while (n >= 8u) {
+        uint64_t v;
+        memcpy(&v, b, sizeof(v));
+        h = px_hash_u64(h, v);
+        b += 8u;
+        n -= 8u;
+    }
+    if (n >= 4u) {
+        uint32_t v;
+        memcpy(&v, b, sizeof(v));
+        h = px_hash_u64(h, (uint64_t)v);
+        b += 4u;
+        n -= 4u;
+    }
+    while (n > 0u) {
+        h = (h ^ (uint64_t)*b++) * WUI_TK_FNV1A64_PRIME;
+        n--;
+    }
+    return h;
 }
 
 static int32_t px_scope_innermost(const wui_tk_scene *s) {
@@ -1817,12 +1841,11 @@ static wui_tk_rect2i px_op_ink(const wui_tk_scene *s, const wui_tk_scene_op *op)
 }
 
 static uint64_t px_hash_op(uint64_t h, const wui_tk_scene *s, const wui_tk_scene_op *op) {
-    h = px_hash_bytes(h, &op->kind, sizeof(op->kind));
-    h = px_hash_bytes(h, &op->opacity, sizeof(op->opacity));
-    if (op->blend != (uint8_t)WUI_TK_BLEND_PREMUL) {
-        h = px_hash_bytes(h, &op->blend, sizeof(op->blend));
-    }
-    h = px_hash_bytes(h, &op->flags, sizeof(op->flags));
+    uint64_t hdr = (uint64_t)op->kind |
+                   ((uint64_t)op->opacity << 8) |
+                   ((uint64_t)op->blend << 16) |
+                   ((uint64_t)op->flags << 24);
+    h = px_hash_u64(h, hdr);
     h = px_hash_bytes(h, &op->bounds_px, sizeof(op->bounds_px));
     h = px_hash_bytes(h, &op->color0, sizeof(op->color0));
     h = px_hash_bytes(h, op->corner_radii, sizeof(op->corner_radii));
@@ -1833,9 +1856,9 @@ static uint64_t px_hash_op(uint64_t h, const wui_tk_scene *s, const wui_tk_scene
         const wui_tk_image_ref *img = wui_tk_scene_op_cpu_image(s, op);
         h = px_hash_bytes(h, &op->uv_px, sizeof(op->uv_px));
         if (img) {
-            h = px_hash_bytes(h, &img->pixels, sizeof(img->pixels));
+            h = px_hash_u64(h, (uint64_t)(uintptr_t)img->pixels);
             h = px_hash_bytes(h, &img->size, sizeof(img->size));
-            h = px_hash_bytes(h, &img->gen, sizeof(img->gen));
+            h = px_hash_u64(h, img->gen);
         }
     }
     if ((op->flags & WUI_TK_OP_FLAG_RECT_F) ||
@@ -1844,12 +1867,8 @@ static uint64_t px_hash_op(uint64_t h, const wui_tk_scene *s, const wui_tk_scene
         op->kind == WUI_TK_OP_RADIAL_GRADIENT) {
         h = px_hash_bytes(h, &op->bounds, sizeof(op->bounds));
         h = px_hash_bytes(h, &op->color1, sizeof(op->color1));
-        h = px_hash_bytes(h, &op->stroke_width, sizeof(op->stroke_width));
-        h = px_hash_bytes(h, &op->param0, sizeof(op->param0));
-        h = px_hash_bytes(h, &op->param1, sizeof(op->param1));
-        h = px_hash_bytes(h, &op->param2, sizeof(op->param2));
-        h = px_hash_bytes(h, &op->param3, sizeof(op->param3));
-        h = px_hash_bytes(h, &op->data_count, sizeof(op->data_count));
+        h = px_hash_bytes(h, &op->stroke_width, 5u * sizeof(float));
+        h = px_hash_u64(h, (uint64_t)op->data_count);
         if (op->xform_slot > 0u && op->xform_slot < s->xform_count) {
             h = px_hash_bytes(h, &s->xforms[op->xform_slot], sizeof(s->xforms[op->xform_slot]));
         }
@@ -1861,10 +1880,12 @@ static uint64_t px_hash_op(uint64_t h, const wui_tk_scene *s, const wui_tk_scene
         }
     }
     if (op->kind == WUI_TK_OP_GRID_TEXT) {
-        h = px_hash_bytes(h, &op->grid_text.advance, sizeof(op->grid_text.advance));
-        h = px_hash_bytes(h, &op->grid_text.cell_h, sizeof(op->grid_text.cell_h));
-        h = px_hash_bytes(h, &op->grid_text.flags, sizeof(op->grid_text.flags));
-        h = px_hash_bytes(h, &op->data_count, sizeof(op->data_count));
+        uint64_t gt0 = (uint64_t)(uint32_t)op->grid_text.advance |
+                       ((uint64_t)(uint32_t)op->grid_text.cell_h << 32);
+        uint64_t gt1 = (uint64_t)op->grid_text.flags |
+                       ((uint64_t)op->data_count << 16);
+        h = px_hash_u64(h, gt0);
+        h = px_hash_u64(h, gt1);
         if (op->data_offset <= s->text_len && op->data_count <= s->text_len - op->data_offset) {
             h = px_hash_bytes(h, s->text_buf + op->data_offset, op->data_count);
         }

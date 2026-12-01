@@ -29,11 +29,21 @@ static uint32_t read_be32(const uint8_t *p) {
            (uint32_t)p[3];
 }
 
+#ifndef WUI_TK_TEST_VERSION
+#error "WUI_TK_TEST_VERSION must be defined by the build system"
+#endif
+
 static void test_version_and_status(void) {
-    assert(WUI_TK_VERSION_MAJOR == 0);
-    assert(WUI_TK_VERSION_MINOR == 1);
-    assert(WUI_TK_VERSION_PATCH == 1);
-    assert(strcmp(wui_tk_version_string(), "0.1.1") == 0);
+    char formatted[32];
+    int n = snprintf(formatted, sizeof(formatted), "%d.%d.%d",
+                     WUI_TK_VERSION_MAJOR,
+                     WUI_TK_VERSION_MINOR,
+                     WUI_TK_VERSION_PATCH);
+    (void)n;
+    assert(n > 0 && (size_t)n < sizeof(formatted));
+    assert(strcmp(formatted, WUI_TK_TEST_VERSION) == 0);
+    assert(strcmp(WUI_TK_VERSION_STRING, WUI_TK_TEST_VERSION) == 0);
+    assert(strcmp(wui_tk_version_string(), WUI_TK_TEST_VERSION) == 0);
     assert(strcmp(wui_tk_status_string(WUI_TK_OK), "ok") == 0);
     assert(strcmp(wui_tk_status_string(WUI_TK_ERR_VALIDATION), "validation failed") == 0);
 }

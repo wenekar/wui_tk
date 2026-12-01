@@ -326,6 +326,13 @@ void wui_tk_glyph_cache_shape_segment(
     uint16_t style,
     wui_tk_glyph_span_fn emit,
     void *ctx);
+void wui_tk_glyph_cache_shape_segment_notiles(
+    wui_tk_font_instance *fi,
+    const uint32_t *cps,
+    int count,
+    uint16_t style,
+    wui_tk_glyph_span_fn emit,
+    void *ctx);
 bool wui_tk_glyph_cache_reserve_segment(int count);
 
 /* Multi-codepoint grapheme cluster interning table. */

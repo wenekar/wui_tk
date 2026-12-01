@@ -1766,12 +1766,43 @@ size_t wui_tk_utf8_cluster_next(wui_tk_str s, size_t pos, int *out_cells) {
     return end;
 }
 
-size_t wui_tk_utf8_fit_cells(wui_tk_str s, int cap_cells) {
+size_t wui_tk_utf8_fit_cells_ex(wui_tk_str s, int cap_cells, int32_t *out_cells);
+
+size_t wui_tk_utf8_fit_cells_ex(wui_tk_str s, int cap_cells, int32_t *out_cells) {
     if (wui_tk_str_is_empty(s) || cap_cells <= 0) {
+        if (out_cells) {
+            *out_cells = 0;
+        }
         return 0u;
+    }
+    size_t span = wui_tk_utf8_printable_span(s, 0x7Fu);
+    if (span == s.len) {
+        size_t fit = (size_t)cap_cells < s.len ? (size_t)cap_cells : s.len;
+        if (out_cells) {
+            *out_cells = (int32_t)fit;
+        }
+        return fit;
     }
     size_t off = 0u;
     int used = 0;
+    if (span > 0u) {
+        /* When the byte at span is non-ASCII (>= 0x80), the preceding ASCII byte may
+         * start a multi-codepoint grapheme cluster (e.g. 'a' + combining mark), so
+         * leave it for UAX #29 clustering. */
+        size_t safe = ((unsigned char)s.data[span] < 0x80u) ? span : (span - 1u);
+        if (safe > 0u) {
+            size_t take = safe < (size_t)cap_cells ? safe : (size_t)cap_cells;
+            off = take;
+            used = (int)take;
+            if (off < span && used == cap_cells) {
+                /* Next byte is printable ASCII (width >= 1), so no more clusters can fit. */
+                if (out_cells) {
+                    *out_cells = (int32_t)used;
+                }
+                return off;
+            }
+        }
+    }
     while (off < s.len) {
         int cells = 0;
         size_t next = wui_tk_utf8_cluster_next(s, off, &cells);
@@ -1781,7 +1812,14 @@ size_t wui_tk_utf8_fit_cells(wui_tk_str s, int cap_cells) {
         used += cells;
         off = next;
     }
+    if (out_cells) {
+        *out_cells = (int32_t)used;
+    }
     return off;
+}
+
+size_t wui_tk_utf8_fit_cells(wui_tk_str s, int cap_cells) {
+    return wui_tk_utf8_fit_cells_ex(s, cap_cells, NULL);
 }
 
 size_t wui_tk_utf8_offset_at_x(wui_tk_str s, int32_t rel_x, int32_t cell_advance) {

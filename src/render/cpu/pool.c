@@ -66,6 +66,9 @@ void wui_tk_pool_each(struct wui_tk_pool *p, wui_tk_pool_each_fn fn, void *ctx) 
 #else
 
 #include <pthread.h>
+#ifdef __linux__
+#include <sched.h>
+#endif
 #include <signal.h>
 #include <time.h>
 #include <unistd.h>
@@ -76,7 +79,7 @@ void wui_tk_pool_each(struct wui_tk_pool *p, wui_tk_pool_each_fn fn, void *ctx) 
 #include <sys/syscall.h>
 #endif
 
-#define WUI_TK_POOL_JOIN_SPINS 256
+#define WUI_TK_POOL_JOIN_SPINS 2048
 #define WUI_TK_POOL_IDLE_NS 20000
 
 struct wui_tk_pool_thread {
@@ -90,19 +93,21 @@ struct wui_tk_pool {
     _Alignas(64) _Atomic int done;
     _Alignas(64) _Atomic uint32_t wake;
     _Atomic int sleepers;
-    _Atomic bool main_sleeps;
     _Atomic bool stop;
-    _Atomic int grain;
     _Atomic int ready;
     _Atomic uint64_t each;
-    wui_tk_pool_each_fn each_fn;
-    void *each_ctx;
-    wui_tk_pool_fn fn;
+    _Alignas(64) _Atomic bool main_sleeps;
+    /* Read-mostly job dispatch fields sit on their own cache line so workers
+     * reading them do not share a line with wake, sleepers, or main_sleeps. */
+    _Alignas(64) wui_tk_pool_fn fn;
     void *ctx;
     int n;
     int job_grain;
+    _Atomic int grain;
     uint64_t job;
     int workers;
+    wui_tk_pool_each_fn each_fn;
+    void *each_ctx;
 #ifndef WUI_TK_POOL_FUTEX
     pthread_mutex_t mu;
     pthread_cond_t wake_cv;
@@ -229,30 +234,39 @@ static void wait_done(struct wui_tk_pool *p, int n) {
 }
 
 static int drain(struct wui_tk_pool *p, int id, uint64_t *job, int *n) {
+    int grain = atomic_load_explicit(&p->grain, memory_order_relaxed);
+    if (grain < 1) {
+        grain = 1;
+    }
+    int64_t left = atomic_fetch_sub_explicit(&p->left, grain, memory_order_acquire);
+    if (left <= 0) {
+        return 0;
+    }
+    if (job && *job != p->job) {
+        *job = p->job;
+        wui_tk_glyph_cache_flush_deferred();
+        (void)wui_tk_font_thread_attach();
+    }
+    const int total = p->n;
+    const int job_grain = p->job_grain;
+    const wui_tk_pool_fn fn = p->fn;
+    void *const ctx = p->ctx;
+    *n = total;
     int ran = 0;
     tls_worker = id + 1;
     for (;;) {
-        int grain = atomic_load_explicit(&p->grain, memory_order_relaxed);
-        if (grain < 1) {
-            grain = 1;
-        }
-        int64_t left = atomic_fetch_sub_explicit(&p->left, grain, memory_order_acquire);
-        if (left <= 0) {
-            break;
-        }
-        if (job && *job != p->job) {
-            *job = p->job;
-            wui_tk_glyph_cache_flush_deferred();
-            (void)wui_tk_font_thread_attach();
-        }
-        int begin = p->n - (int)left;
+        int begin = total - (int)left;
         int end = begin + (left < grain ? (int)left : grain);
         ran += end - begin;
-        *n = p->n;
         while (begin < end) {
-            int stop = end - begin > p->job_grain ? begin + p->job_grain : end;
-            p->fn(p->ctx, id, begin, stop);
+            int stop = end - begin > job_grain ? begin + job_grain : end;
+            fn(ctx, id, begin, stop);
             begin = stop;
+        }
+        grain = job_grain;
+        left = atomic_fetch_sub_explicit(&p->left, grain, memory_order_relaxed);
+        if (left <= 0) {
+            break;
         }
     }
     tls_worker = 0;
@@ -461,7 +475,18 @@ int wui_tk_pool_default_workers(void) {
             fprintf(stderr, "ignoring invalid WSAP_RENDER_THREADS value: %s\n", env);
         }
     }
-    long n = sysconf(_SC_NPROCESSORS_ONLN) - 1;
+    long cpus = 0;
+#ifdef __linux__
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (sched_getaffinity(0, sizeof(set), &set) == 0) {
+        cpus = CPU_COUNT(&set);
+    }
+#endif
+    if (cpus <= 0) {
+        cpus = sysconf(_SC_NPROCESSORS_ONLN);
+    }
+    long n = cpus - 1;
     if (n > 3) {
         n = 3;
     }

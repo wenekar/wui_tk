@@ -63,8 +63,8 @@ bool wui_tk_glyph_subpx_plane(wui_tk_glyph *g) {
         g->subpx = (uint8_t **)p;
         g->subpx_capacity = (uint32_t)needed;
     }
-    memset(g->subpx, 0, needed);
     uint8_t *pixels = (uint8_t *)(g->subpx + rows);
+    memset(pixels, 0, data_bytes);
     for (size_t y = 0u; y < rows; y++) {
         g->subpx[y] = pixels + y * (size_t)g->width * 3u;
     }
@@ -102,11 +102,9 @@ bool wui_tk_glyph_prepare(wui_tk_glyph *g, unsigned width, unsigned rows) {
     for (size_t y = 0u; y < nrows; y++) {
         g->alpha[y] = pixels + y * (size_t)g->width;
     }
-    g->has_subpx_ink = 0u;
-    if (g->subpx && !wui_tk_glyph_subpx_plane(g)) {
-        g->width = 0u;
-        return false;
-    }
+    /* Leave any retained subpixel allocation uninitialized until an LCD blit
+     * calls wui_tk_glyph_subpx_plane(); every reader gates access on
+     * has_subpx_ink. */
     g->has_subpx_ink = 0u;
     if (g->color && !wui_tk_glyph_color_plane(g)) {
         g->width = 0u;

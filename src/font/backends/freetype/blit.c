@@ -150,6 +150,158 @@ bool wui_tk_ft_blank_overhang(const wui_tk_glyph *g, int cols, wui_tk_font_box *
     return left > g->x_offset || right < g->x_offset + (int)g->width;
 }
 
+static void blit_direct_lcd(wui_tk_glyph *g, const FT_Bitmap *bm,
+                            int dst_x, int dst_y, int r0, int r1, int c0, int c1) {
+    int x0 = dst_x + c0;
+    int n = c1 - c0;
+    if (__builtin_expect(g->mask_words == 1u, 1)) {
+        uint64_t bit0 = UINT64_C(1) << x0;
+        for (int r = r0; r < r1; r++) {
+            int y = dst_y + r;
+            const uint8_t *p = bitmap_row(bm, r) + (size_t)c0 * 3u;
+            uint8_t *alpha = g->alpha[y] + x0;
+            uint8_t *sp = g->subpx[y] + (size_t)x0 * 3u;
+            uint64_t row_mask = g->row_masks[y];
+            uint64_t bit = bit0;
+            if (__builtin_expect(row_mask == 0u, 1)) {
+                /* A zero row mask guarantees that both alpha and subpixel
+                 * planes on this row are zero, so a direct store matches the
+                 * componentwise maximum. */
+                for (int i = 0; i < n; i++) {
+                    unsigned sr = p[(size_t)i * 3u + 0u];
+                    unsigned sg = p[(size_t)i * 3u + 1u];
+                    unsigned sb = p[(size_t)i * 3u + 2u];
+                    sp[(size_t)i * 3u + 0u] = (uint8_t)sr;
+                    sp[(size_t)i * 3u + 1u] = (uint8_t)sg;
+                    sp[(size_t)i * 3u + 2u] = (uint8_t)sb;
+                    unsigned any = (sr | sg | sb) != 0u;
+                    unsigned luma = subpx_luma(sr, sg, sb);
+                    alpha[i] = (uint8_t)(luma | ((luma == 0u) & any));
+                    row_mask |= (UINT64_C(0) - (uint64_t)any) & bit;
+                    bit <<= 1;
+                }
+            } else {
+                for (int i = 0; i < n; i++) {
+                    uint8_t sr = p[(size_t)i * 3u + 0u];
+                    uint8_t sg = p[(size_t)i * 3u + 1u];
+                    uint8_t sb = p[(size_t)i * 3u + 2u];
+                    uint8_t dr = sp[(size_t)i * 3u + 0u];
+                    uint8_t dg = sp[(size_t)i * 3u + 1u];
+                    uint8_t db = sp[(size_t)i * 3u + 2u];
+                    sp[(size_t)i * 3u + 0u] = sr > dr ? sr : dr;
+                    sp[(size_t)i * 3u + 1u] = sg > dg ? sg : dg;
+                    sp[(size_t)i * 3u + 2u] = sb > db ? sb : db;
+                    unsigned any = (sr | sg | sb) != 0u;
+                    unsigned luma = subpx_luma(sr, sg, sb);
+                    uint8_t a = (uint8_t)(luma | ((luma == 0u) & any));
+                    uint8_t da = alpha[i];
+                    uint8_t na = a > da ? a : da;
+                    alpha[i] = na;
+                    row_mask |= (UINT64_C(0) - (uint64_t)(na != 0u)) & bit;
+                    bit <<= 1;
+                }
+            }
+            g->row_masks[y] = row_mask;
+        }
+        return;
+    }
+
+    for (int r = r0; r < r1; r++) {
+        int y = dst_y + r;
+        const uint8_t *p = bitmap_row(bm, r) + (size_t)c0 * 3u;
+        uint8_t *alpha = g->alpha[y] + x0;
+        uint8_t *sp = g->subpx[y] + (size_t)x0 * 3u;
+        uint64_t *masks = wui_tk_glyph_mask(g, y);
+        int cur_w = x0 >> 6;
+        uint64_t word_mask = masks[cur_w];
+        for (int i = 0; i < n; i++) {
+            int x = x0 + i;
+            int w = x >> 6;
+            if (w != cur_w) {
+                masks[cur_w] = word_mask;
+                cur_w = w;
+                word_mask = masks[cur_w];
+            }
+            uint8_t sr = p[(size_t)i * 3u + 0u];
+            uint8_t sg = p[(size_t)i * 3u + 1u];
+            uint8_t sb = p[(size_t)i * 3u + 2u];
+            uint8_t dr = sp[(size_t)i * 3u + 0u];
+            uint8_t dg = sp[(size_t)i * 3u + 1u];
+            uint8_t db = sp[(size_t)i * 3u + 2u];
+            sp[(size_t)i * 3u + 0u] = sr > dr ? sr : dr;
+            sp[(size_t)i * 3u + 1u] = sg > dg ? sg : dg;
+            sp[(size_t)i * 3u + 2u] = sb > db ? sb : db;
+            unsigned any = (sr | sg | sb) != 0u;
+            unsigned luma = subpx_luma(sr, sg, sb);
+            uint8_t a = (uint8_t)(luma | ((luma == 0u) & any));
+            uint8_t da = alpha[i];
+            uint8_t na = a > da ? a : da;
+            alpha[i] = na;
+            word_mask |= (uint64_t)(na != 0u) << (x & 63);
+        }
+        masks[cur_w] = word_mask;
+    }
+}
+
+static void blit_direct_gray(wui_tk_glyph *g, const FT_Bitmap *bm,
+                             int dst_x, int dst_y, int r0, int r1, int c0, int c1) {
+    int x0 = dst_x + c0;
+    int n = c1 - c0;
+    if (__builtin_expect(g->mask_words == 1u, 1)) {
+        uint64_t bit0 = UINT64_C(1) << x0;
+        for (int r = r0; r < r1; r++) {
+            int y = dst_y + r;
+            const uint8_t *p = bitmap_row(bm, r) + c0;
+            uint8_t *alpha = g->alpha[y] + x0;
+            uint64_t row_mask = g->row_masks[y];
+            uint64_t bit = bit0;
+            if (__builtin_expect(row_mask == 0u, 1)) {
+                for (int i = 0; i < n; i++) {
+                    uint8_t a = p[i];
+                    alpha[i] = a;
+                    row_mask |= (UINT64_C(0) - (uint64_t)(a != 0u)) & bit;
+                    bit <<= 1;
+                }
+            } else {
+                for (int i = 0; i < n; i++) {
+                    uint8_t a = p[i];
+                    uint8_t da = alpha[i];
+                    uint8_t na = a > da ? a : da;
+                    alpha[i] = na;
+                    row_mask |= (UINT64_C(0) - (uint64_t)(na != 0u)) & bit;
+                    bit <<= 1;
+                }
+            }
+            g->row_masks[y] = row_mask;
+        }
+        return;
+    }
+
+    for (int r = r0; r < r1; r++) {
+        int y = dst_y + r;
+        const uint8_t *p = bitmap_row(bm, r) + c0;
+        uint8_t *alpha = g->alpha[y] + x0;
+        uint64_t *masks = wui_tk_glyph_mask(g, y);
+        int cur_w = x0 >> 6;
+        uint64_t word_mask = masks[cur_w];
+        for (int i = 0; i < n; i++) {
+            int x = x0 + i;
+            int w = x >> 6;
+            if (w != cur_w) {
+                masks[cur_w] = word_mask;
+                cur_w = w;
+                word_mask = masks[cur_w];
+            }
+            uint8_t a = p[i];
+            uint8_t da = alpha[i];
+            uint8_t na = a > da ? a : da;
+            alpha[i] = na;
+            word_mask |= (uint64_t)(na != 0u) << (x & 63);
+        }
+        masks[cur_w] = word_mask;
+    }
+}
+
 static void blit_direct(wui_tk_glyph *g, const FT_Bitmap *bm, const wui_tk_font_box *dst) {
     int src_w = wui_tk_ft_bitmap_width(bm);
     int src_h = wui_tk_ft_bitmap_height(bm);
@@ -163,70 +315,82 @@ static void blit_direct(wui_tk_glyph *g, const FT_Bitmap *bm, const wui_tk_font_
         return;
     }
 
-    bool color = bm->pixel_mode == FT_PIXEL_MODE_BGRA;
-    bool is_lcd_v = bm->pixel_mode == FT_PIXEL_MODE_LCD_V;
-    bool is_lcd = bm->pixel_mode == FT_PIXEL_MODE_LCD;
-
-    if (is_lcd && !g->has_subpx_ink) {
-        wui_tk_glyph_subpx_plane(g);
+    if (bm->pixel_mode == FT_PIXEL_MODE_LCD) {
+        if (!g->has_subpx_ink) {
+            wui_tk_glyph_subpx_plane(g);
+        }
+        if (g->has_subpx_ink && g->subpx) {
+            blit_direct_lcd(g, bm, dst->x, dst->y, r0, r1, c0, c1);
+            return;
+        }
     }
 
-    for (int r = r0; r < r1; r++) {
-        int y = dst->y + r;
-        const uint8_t *src_row = bitmap_row(bm, is_lcd_v ? r * 3 + 1 : r);
+    if (bm->pixel_mode == FT_PIXEL_MODE_GRAY &&
+        (bm->num_grays == 256 || bm->num_grays <= 1)) {
+        blit_direct_gray(g, bm, dst->x, dst->y, r0, r1, c0, c1);
+        return;
+    }
 
-        if (color) {
+    if (bm->pixel_mode == FT_PIXEL_MODE_BGRA) {
+        for (int r = r0; r < r1; r++) {
+            int y = dst->y + r;
+            const uint8_t *src_row = bitmap_row(bm, r);
+            uint32_t *dst_row = wui_tk_glyph_color_at(g, y, 0);
+            uint64_t *masks = wui_tk_glyph_mask(g, y);
+            int cur_w = (dst->x + c0) >> 6;
+            uint64_t word_mask = masks[cur_w];
             for (int c = c0; c < c1; c++) {
+                int x = dst->x + c;
+                int w = x >> 6;
+                if (w != cur_w) {
+                    masks[cur_w] = word_mask;
+                    cur_w = w;
+                    word_mask = masks[cur_w];
+                }
                 uint32_t px;
                 memcpy(&px, src_row + (size_t)c * 4u, sizeof(px));
                 if (px >> 24) {
-                    *wui_tk_glyph_color_at(g, y, dst->x + c) = px;
-                    wui_tk_glyph_mark(g, y, dst->x + c);
+                    dst_row[x] = px;
+                    word_mask |= UINT64_C(1) << (x & 63);
                 }
             }
-            continue;
+            masks[cur_w] = word_mask;
         }
+        return;
+    }
 
-        if (is_lcd && g->has_subpx_ink && g->subpx) {
-            uint8_t *alpha = g->alpha[y];
-            uint8_t *subpx_row = g->subpx[y];
-            for (int c = c0; c < c1; c++) {
-                const uint8_t *p = src_row + (size_t)c * 3u;
-                uint8_t sr = p[0], sg = p[1], sb = p[2];
-                int x = dst->x + c;
-                if (sr > subpx_row[x * 3 + 0]) subpx_row[x * 3 + 0] = sr;
-                if (sg > subpx_row[x * 3 + 1]) subpx_row[x * 3 + 1] = sg;
-                if (sb > subpx_row[x * 3 + 2]) subpx_row[x * 3 + 2] = sb;
-                uint8_t a = subpx_luma(sr, sg, sb);
-                if (a == 0u && (sr || sg || sb)) {
-                    a = 1u;
-                }
-                if (a > alpha[x]) {
-                    alpha[x] = a;
-                }
-                if (alpha[x]) {
-                    wui_tk_glyph_mark(g, y, x);
-                }
-            }
-            continue;
-        }
-
+    bool is_lcd_v = bm->pixel_mode == FT_PIXEL_MODE_LCD_V;
+    for (int r = r0; r < r1; r++) {
+        int y = dst->y + r;
+        const uint8_t *src_row = bitmap_row(bm, is_lcd_v ? r * 3 + 1 : r);
         uint8_t *alpha = g->alpha[y];
+        uint64_t *masks = wui_tk_glyph_mask(g, y);
+        int cur_w = (dst->x + c0) >> 6;
+        uint64_t word_mask = masks[cur_w];
         for (int c = c0; c < c1; c++) {
+            int x = dst->x + c;
+            int w = x >> 6;
+            if (w != cur_w) {
+                masks[cur_w] = word_mask;
+                cur_w = w;
+                word_mask = masks[cur_w];
+            }
             uint8_t a = is_lcd_v ? lcdv_luma(bm, r, (unsigned int)c)
                                  : bitmap_alpha(bm, src_row, (unsigned int)c);
-            int x = dst->x + c;
-            if (a > alpha[x]) {
-                alpha[x] = a;
-            }
-            if (alpha[x]) {
-                wui_tk_glyph_mark(g, y, x);
-            }
+            uint8_t da = alpha[x];
+            uint8_t na = a > da ? a : da;
+            alpha[x] = na;
+            word_mask |= (uint64_t)(na != 0u) << (x & 63);
         }
+        masks[cur_w] = word_mask;
     }
 }
 
-static void blit_scaled(wui_tk_glyph *g, const FT_Bitmap *bm, const wui_tk_font_box *dst) {
+static void
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+blit_scaled(wui_tk_glyph *g, const FT_Bitmap *bm, const wui_tk_font_box *dst) {
     int sw = wui_tk_ft_bitmap_width(bm), sh = wui_tk_ft_bitmap_height(bm);
     bool color = bm->pixel_mode == FT_PIXEL_MODE_BGRA;
     bool is_lcd_v = bm->pixel_mode == FT_PIXEL_MODE_LCD_V;
@@ -341,7 +505,7 @@ void wui_tk_ft_blit_bitmap(wui_tk_glyph *g, const FT_Bitmap *bm, const wui_tk_fo
     if (dst->w <= 0 || dst->h <= 0 || w == 0 || h == 0) {
         return;
     }
-    if (dst->w == w && dst->h == h) {
+    if (__builtin_expect(dst->w == w && dst->h == h, 1)) {
         blit_direct(g, bm, dst);
     } else {
         blit_scaled(g, bm, dst);

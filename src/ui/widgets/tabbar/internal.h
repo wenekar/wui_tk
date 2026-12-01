@@ -46,6 +46,16 @@ typedef struct tb_layout {
     int32_t n_tabs;
 } tb_layout;
 
+typedef struct tb_base_styles {
+    const wui_tk_css_style *bar;
+    const wui_tk_css_style *idle;
+    const wui_tk_css_style *close;
+    const wui_tk_css_style *fresh;
+    const wui_tk_css_style *card;
+    const wui_tk_css_style *focus;
+    const wui_tk_css_style *drop;
+} tb_base_styles;
+
 typedef struct tb_hit {
     int32_t index;
     bool on_close;
@@ -59,11 +69,22 @@ static inline const wui_tk_css_scale_ctx *tb_ctx(const wui_tk_tabbar *tb) {
 /* style.c */
 const tb_parts *tb_part(void);
 wui_tk_css_style tb_style(const wui_tk_tabbar *tb, wui_tk_part_id part, unsigned pseudo);
+const wui_tk_css_style *tb_style_ptr(
+    const wui_tk_tabbar *tb,
+    wui_tk_part_id part,
+    unsigned pseudo,
+    wui_tk_css_style *fallback);
 int32_t tb_css_height(const wui_tk_tabbar *tb);
 
 /* geometry.c */
 float tb_open_progress(const wui_tk_tabbar *tb, int32_t index);
 float tb_tab_offset(const wui_tk_tabbar *tb, int32_t index);
+tb_layout tb_layout_for_styles(
+    const wui_tk_tabbar *tb,
+    int32_t n_tabs,
+    wui_tk_vec2i size,
+    tb_base_styles *out_styles,
+    wui_tk_css_style fallbacks[7]);
 tb_layout tb_layout_for(const wui_tk_tabbar *tb, int32_t n_tabs, wui_tk_vec2i size);
 float tb_tab_width_f(const wui_tk_tabbar *tb, const tb_layout *l, int32_t index);
 int32_t tb_tab_width_at(const wui_tk_tabbar *tb, const tb_layout *l, int32_t index);

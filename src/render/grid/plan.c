@@ -8,6 +8,7 @@
 
 #include <math.h>
 #include <stddef.h>
+#include <string.h>
 
 #define WUI_TK_PLAN_CLIP_DEPTH 32
 
@@ -160,16 +161,45 @@ static int32_t vote_shift(int32_t rows, const uint64_t *old_keys, const uint64_t
 static void plan_rows(const wui_tk_plan_input *in, int32_t rows, wui_tk_plan_output *out) {
     const uint64_t *old_keys = in->old_keys;
     const uint64_t *new_keys = in->new_keys;
-    bool changed = false;
+    int32_t n_changed = 0;
+    int32_t changed_row = 0;
+    int32_t up1 = 0;
     for (int32_t r = 0; r < rows; r++) {
         uint64_t k = new_keys[r];
         bool keep = k && old_keys[r] == k;
         out->rows[r] = (wui_tk_plan_row){ .op = keep ? WUI_TK_PLAN_KEEP : WUI_TK_PLAN_PAINT };
-        changed |= !keep && (k != 0u);
+        if (!keep && k != 0u) {
+            n_changed++;
+            changed_row = r;
+            if (r + 1 < rows && old_keys[r + 1] == k) {
+                up1++;
+            }
+        }
     }
-    int32_t shift = changed && rows > 1
-        ? vote_shift(rows, old_keys, new_keys, out->rows, out->windows)
-        : 0;
+    int32_t shift = 0;
+    if (n_changed > 0 && rows > 1) {
+        if (n_changed == 1) {
+            /* With one changed row, every shift gets at most one vote, so the
+             * first match in vote_shift()'s (-d, +d) tie-breaking order wins. */
+            uint64_t k = new_keys[changed_row];
+            for (int32_t d = 1; d < rows; d++) {
+                if (changed_row + d < rows && old_keys[changed_row + d] == k) {
+                    shift = -d;
+                    break;
+                }
+                if (changed_row - d >= 0 && old_keys[changed_row - d] == k) {
+                    shift = d;
+                    break;
+                }
+            }
+        } else if (up1 > 0 && (up1 >= n_changed || up1 >= rows - 1)) {
+            /* Shift -1 is checked first in vote_shift() and no shift can exceed
+             * min(n_changed, rows - 1) votes. */
+            shift = -1;
+        } else {
+            shift = vote_shift(rows, old_keys, new_keys, out->rows, out->windows);
+        }
+    }
     if (!shift) {
         return;
     }
@@ -353,12 +383,17 @@ void wui_tk_grid_plan_ui_ink(
     if (!out || rows < 0) {
         return;
     }
-    for (int32_t r = 0; r <= rows; r++) {
-        out[r] = (wui_tk_plan_span){ 0, 0 };
+    memset(out, 0, ((size_t)rows + 1u) * sizeof(*out));
+    if (!scene || scene->op_count == 0u) {
+        return;
     }
     struct grid_geom g = {0};
     geom_init(&g, grid, rows, ch);
     if (!wui_tk_scene_is_valid(scene) || wui_tk_rect2i_is_empty(g.grid)) {
+        return;
+    }
+    if (scene->scope_count > 0u &&
+        wui_tk_rect2i_is_empty(wui_tk_rect2i_intersect(wui_tk_scene_bounds_px(scene), g.grid))) {
         return;
     }
 
@@ -368,10 +403,12 @@ void wui_tk_grid_plan_ui_ink(
     for (uint32_t i = 0u; i < scene->op_count; i++) {
         const wui_tk_scene_op *op = &scene->ops[i];
         if (op->kind == WUI_TK_OP_PUSH_CLIP) {
-            wui_tk_rect2i cr = op_ink_rect(scene, op);
             if (depth < WUI_TK_PLAN_CLIP_DEPTH) {
                 stack[depth] = clip;
-                clip = wui_tk_rect2i_intersect(clip, cr);
+                if (!wui_tk_rect2i_is_empty(clip)) {
+                    wui_tk_rect2i cr = op_ink_rect(scene, op);
+                    clip = wui_tk_rect2i_intersect(clip, cr);
+                }
             }
             depth++;
             continue;
@@ -382,7 +419,7 @@ void wui_tk_grid_plan_ui_ink(
             }
             continue;
         }
-        if (!wui_tk_scene_op_draws(op)) {
+        if (wui_tk_rect2i_is_empty(clip) || !wui_tk_scene_op_draws(op)) {
             continue;
         }
         wui_tk_rect2i ink = op_ink_rect(scene, op);

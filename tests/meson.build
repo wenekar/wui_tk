@@ -1,6 +1,7 @@
 test_core = executable(
     'wui_tk_test_core',
     files('core/test_core.c'),
+    c_args: ['-DWUI_TK_TEST_VERSION="' + meson.project_version() + '"'],
     include_directories: src_inc,
     dependencies: [wui_tk_base_dep],
 )

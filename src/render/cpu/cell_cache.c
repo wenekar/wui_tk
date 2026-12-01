@@ -4,6 +4,7 @@
 
 #ifdef WUI_TK_ENABLE_CELL_GRID
 
+#include "render/internal/grid_walk.h"
 #include "wui_tk/str.h"
 
 #include <stdatomic.h>
@@ -38,7 +39,11 @@ enum {
     SLOT_SPILL = 1u << 2,
 };
 
+#define INDEX_SPILL_BIT (UINT32_C(1) << 31)
+#define INDEX_SLOT_MASK (INDEX_SPILL_BIT - 1u)
+
 struct index_entry {
+    /* Bit 31 caches SLOT_SPILL so L1 index hits avoid touching k->flags[]. */
     uint32_t slot1;
     uint32_t tag;
 };
@@ -95,6 +100,7 @@ struct pending {
     uint32_t slot;
     uint32_t tag;
     uint16_t pos;
+    uint8_t spill;
 };
 
 struct wui_tk_cell_cache_worker {
@@ -112,14 +118,6 @@ struct wui_tk_cell_cache_worker {
 
 static const struct wui_tk_cell_l0 empty_l0;
 
-static inline uint64_t key_hash(const struct wui_tk_cell_key *key) {
-    uint64_t w[4];
-    memcpy(w, key, sizeof(w));
-    uint64_t h = w[0] * UINT64_C(0x9E3779B97F4A7C15) ^ w[1] * UINT64_C(0xC2B2AE3D27D4EB4F) ^
-                 w[2] * UINT64_C(0x165667B19E3779F9) ^ w[3] * UINT64_C(0xD6E8FEB86659FD93);
-    return wui_tk_hash64_finish(h);
-}
-
 static inline uint32_t *tile_at(const struct wui_tk_cell_class *k, uint32_t slot) {
     uint32_t mask = (1u << k->slab_shift) - 1u;
     return k->slabs[slot >> k->slab_shift] + (size_t)(slot & mask) * k->tile_px;
@@ -129,34 +127,39 @@ static inline size_t slot_cost(const struct wui_tk_cell_class *k) {
     return k->tile_px * sizeof(uint32_t) + SLOT_META;
 }
 
-static int index_find(
+static inline uint32_t index_find_raw(
     const struct wui_tk_cell_class *k, uint32_t tag, const struct wui_tk_cell_key *key) {
     if (!k->index) {
-        return -1;
+        return 0u;
     }
     for (uint32_t i = tag & k->index_mask;; i = (i + 1u) & k->index_mask) {
         const struct index_entry *e = &k->index[i];
-        if (!e->slot1) {
-            return -1;
+        uint32_t s1 = e->slot1;
+        if (!s1) {
+            return 0u;
         }
-        if (e->tag == tag && wui_tk_cell_key_eq(&k->keys[e->slot1 - 1u], key)) {
-            return (int)(e->slot1 - 1u);
+        uint32_t slot = (s1 & INDEX_SLOT_MASK) - 1u;
+        if (e->tag == tag && wui_tk_cell_key_eq(&k->keys[slot], key)) {
+            return s1;
         }
     }
 }
 
-static void index_insert(struct wui_tk_cell_class *k, uint32_t slot, uint32_t tag) {
+static void index_insert(struct wui_tk_cell_class *k, uint32_t slot, uint32_t tag, bool spill) {
     uint32_t i = tag & k->index_mask;
     while (k->index[i].slot1) {
         i = (i + 1u) & k->index_mask;
     }
-    k->index[i] = (struct index_entry){ .slot1 = slot + 1u, .tag = tag };
+    k->index[i] = (struct index_entry){
+        .slot1 = (slot + 1u) | (spill ? INDEX_SPILL_BIT : 0u),
+        .tag = tag,
+    };
 }
 
 static void index_remove(struct wui_tk_cell_class *k, uint32_t slot) {
     uint32_t mask = k->index_mask;
     uint32_t i = k->tags[slot] & mask;
-    while (k->index[i].slot1 != slot + 1u) {
+    while ((k->index[i].slot1 & INDEX_SLOT_MASK) != slot + 1u) {
         i = (i + 1u) & mask;
     }
     for (uint32_t j = (i + 1u) & mask; k->index[j].slot1; j = (j + 1u) & mask) {
@@ -172,27 +175,29 @@ static void index_remove(struct wui_tk_cell_class *k, uint32_t slot) {
 static inline bool l0_domain(
     const struct wui_tk_cell_class *k, const struct wui_tk_cell_key *key) {
     const struct class_l0 *z = k->l0;
-    return z->valid && key->glyph && key->font_version == z->font && key->fg == z->fg &&
-           key->bg == z->bg && !key->cursor && !key->flags && !key->half;
+    if (!z->valid || !key->glyph || key->font_version != z->font ||
+        key->fg != z->fg || key->bg != z->bg || key->cursor || key->flags) {
+        return false;
+    }
+    if (key->half) {
+        /* Wide-tail L0 entries fold half into bit 47, which is unused on unshaped IDs. */
+        return (key->glyph & (WUI_TK_GLYPH_ID_SHAPED | WUI_TK_CELL_L0_HALF_BIT)) == 0u;
+    }
+    return true;
+}
+
+static inline uint64_t l0_id_of(const struct wui_tk_cell_key *key) {
+    return key->half ? (key->glyph | WUI_TK_CELL_L0_HALF_BIT) : key->glyph;
 }
 
 static inline bool l0_ascii(const struct wui_tk_cell_key *key) {
-    return !(key->glyph & ~L0_ASCII_BITS);
+    return !key->half && !(key->glyph & ~L0_ASCII_BITS);
 }
 
 static inline unsigned l0_ascii_entry(const struct wui_tk_cell_key *key) {
     unsigned cp = (unsigned)(key->glyph & (WUI_TK_CELL_CACHE_L0_CPS - 1u));
     unsigned v = (unsigned)(key->glyph >> 32) & WUI_TK_FONT_STYLE_VARIANT_MASK;
     return v * WUI_TK_CELL_CACHE_L0_CPS + cp;
-}
-
-static inline void spill_set(uint64_t *words, unsigned i, bool spill) {
-    uint64_t bit = UINT64_C(1) << (i & 63u);
-    words[i >> 6] = spill ? (words[i >> 6] | bit) : (words[i >> 6] & ~bit);
-}
-
-static inline bool spill_get(const uint64_t *words, unsigned i) {
-    return ((words[i >> 6] >> (i & 63u)) & 1u) != 0u;
 }
 
 static void l0_list(struct class_l0 *z, unsigned e, uint32_t slot) {
@@ -207,37 +212,37 @@ static void l0_list(struct class_l0 *z, unsigned e, uint32_t slot) {
 static void l0_fill(struct wui_tk_cell_class *k, uint32_t slot) {
     struct class_l0 *z = k->l0;
     const struct wui_tk_cell_key *key = &k->keys[slot];
-    const uint32_t *px = tile_at(k, slot);
-    bool spill = (k->flags[slot] & SLOT_SPILL) != 0u;
+    uintptr_t packed = wui_tk_cell_l0_pack(tile_at(k, slot), (k->flags[slot] & SLOT_SPILL) != 0u);
     if (l0_ascii(key)) {
         unsigned e = l0_ascii_entry(key);
-        const uint32_t **p = &z->t.px[e / WUI_TK_CELL_CACHE_L0_CPS][e % WUI_TK_CELL_CACHE_L0_CPS];
+        uintptr_t *p = &z->t.px[e / WUI_TK_CELL_CACHE_L0_CPS][e % WUI_TK_CELL_CACHE_L0_CPS];
         if (*p) {
             return;
         }
-        *p = px;
-        spill_set(z->t.spill[e / WUI_TK_CELL_CACHE_L0_CPS], e % WUI_TK_CELL_CACHE_L0_CPS, spill);
+        *p = packed;
         l0_list(z, e, slot);
         return;
     }
-    unsigned i = wui_tk_cell_l0_index(key->glyph);
-    struct wui_tk_cell_l0_id *set = &z->t.ids[i];
-    for (int j = 0; j < WUI_TK_CELL_CACHE_L0_WAYS; j++) {
-        if (set[j].id == key->glyph) {
+    uint64_t id = l0_id_of(key);
+    unsigned s = wui_tk_cell_l0_set_index(id);
+    struct wui_tk_cell_l0_set *set = &z->t.id_sets[s];
+    for (unsigned w = 0; w < WUI_TK_CELL_CACHE_L0_WAYS; w++) {
+        if (set->id[w] == id) {
             return;
         }
     }
-    for (unsigned j = i + WUI_TK_CELL_CACHE_L0_WAYS - 1u; j > i; j--) {
-        if (!z->t.ids[j - 1u].id) {
+    unsigned base = s * WUI_TK_CELL_CACHE_L0_WAYS;
+    for (unsigned w = WUI_TK_CELL_CACHE_L0_WAYS - 1u; w > 0u; w--) {
+        if (!set->id[w - 1u]) {
             continue;
         }
-        z->t.ids[j] = z->t.ids[j - 1u];
-        spill_set(z->t.id_spill, j, spill_get(z->t.id_spill, j - 1u));
-        l0_list(z, L0_ID0 + j, z->slot[L0_ID0 + j - 1u]);
+        set->id[w] = set->id[w - 1u];
+        set->px[w] = set->px[w - 1u];
+        l0_list(z, L0_ID0 + base + w, z->slot[L0_ID0 + base + w - 1u]);
     }
-    set[0] = (struct wui_tk_cell_l0_id){ .id = key->glyph, .px = px };
-    spill_set(z->t.id_spill, i, spill);
-    l0_list(z, L0_ID0 + i, slot);
+    set->id[0] = id;
+    set->px[0] = packed;
+    l0_list(z, L0_ID0 + base, slot);
 }
 
 static void l0_forget(struct wui_tk_cell_class *k, uint32_t slot) {
@@ -248,16 +253,20 @@ static void l0_forget(struct wui_tk_cell_class *k, uint32_t slot) {
     }
     if (l0_ascii(key)) {
         unsigned e = l0_ascii_entry(key);
-        const uint32_t **p = &z->t.px[e / WUI_TK_CELL_CACHE_L0_CPS][e % WUI_TK_CELL_CACHE_L0_CPS];
+        uintptr_t *p = &z->t.px[e / WUI_TK_CELL_CACHE_L0_CPS][e % WUI_TK_CELL_CACHE_L0_CPS];
         if (*p && z->slot[e] == slot) {
-            *p = NULL;
+            *p = 0u;
         }
         return;
     }
-    unsigned i = wui_tk_cell_l0_index(key->glyph);
-    for (unsigned j = i; j < i + WUI_TK_CELL_CACHE_L0_WAYS; j++) {
-        if (z->t.ids[j].id == key->glyph && z->slot[L0_ID0 + j] == slot) {
-            z->t.ids[j] = (struct wui_tk_cell_l0_id){0};
+    uint64_t id = l0_id_of(key);
+    unsigned s = wui_tk_cell_l0_set_index(id);
+    struct wui_tk_cell_l0_set *set = &z->t.id_sets[s];
+    unsigned base = s * WUI_TK_CELL_CACHE_L0_WAYS;
+    for (unsigned w = 0; w < WUI_TK_CELL_CACHE_L0_WAYS; w++) {
+        if (set->id[w] == id && z->slot[L0_ID0 + base + w] == slot) {
+            set->id[w] = 0u;
+            set->px[w] = 0u;
         }
     }
 }
@@ -266,15 +275,17 @@ static void l0_clear(struct class_l0 *z) {
     for (int i = 0; i < z->n_used; i++) {
         unsigned e = z->used[i];
         if (e < L0_ID0) {
-            z->t.px[e / WUI_TK_CELL_CACHE_L0_CPS][e % WUI_TK_CELL_CACHE_L0_CPS] = NULL;
+            z->t.px[e / WUI_TK_CELL_CACHE_L0_CPS][e % WUI_TK_CELL_CACHE_L0_CPS] = 0u;
         } else {
-            z->t.ids[e - L0_ID0] = (struct wui_tk_cell_l0_id){0};
+            unsigned idx = e - L0_ID0;
+            struct wui_tk_cell_l0_set *set = &z->t.id_sets[idx / WUI_TK_CELL_CACHE_L0_WAYS];
+            unsigned w = idx % WUI_TK_CELL_CACHE_L0_WAYS;
+            set->id[w] = 0u;
+            set->px[w] = 0u;
         }
     }
     z->n_used = 0;
     memset(z->listed, 0, sizeof(z->listed));
-    memset(z->t.spill, 0, sizeof(z->t.spill));
-    memset(z->t.id_spill, 0, sizeof(z->t.id_spill));
 }
 
 static void l0_domain_set(struct class_l0 *z, uint64_t font, uint32_t fg, uint32_t bg) {
@@ -385,7 +396,9 @@ static bool index_resize(struct wui_tk_cell_class *k, uint32_t size) {
     k->index_mask = size - 1u;
     for (uint32_t i = 0; i < old_size; i++) {
         if (old[i].slot1) {
-            index_insert(k, old[i].slot1 - 1u, old[i].tag);
+            uint32_t slot = (old[i].slot1 & INDEX_SLOT_MASK) - 1u;
+            bool spill = (old[i].slot1 & INDEX_SPILL_BIT) != 0u;
+            index_insert(k, slot, old[i].tag, spill);
         }
     }
     free(old);
@@ -614,8 +627,12 @@ static void worker_reset(struct wui_tk_cell_cache_worker *w, const struct wui_tk
         w->pending_index[w->pending[i].pos] = 0;
     }
     w->n_pending = 0;
-    if (w->n_hits || w->hit_overflow) {
+    if (w->hit_overflow || w->n_hits >= 64) {
         memset(w->hit_filter, 0, sizeof(w->hit_filter));
+    } else {
+        for (int i = 0; i < w->n_hits; i++) {
+            w->hit_filter[w->hits[i] & (HIT_FILTER - 1u)] = 0u;
+        }
     }
     w->n_hits = 0;
     w->hit_overflow = false;
@@ -694,25 +711,31 @@ struct wui_tk_cell_class *wui_tk_cell_cache_begin(
     return k;
 }
 
-struct wui_tk_cell_tile wui_tk_cell_cache_find(
+struct wui_tk_cell_tile wui_tk_cell_cache_find_hashed(
     const struct wui_tk_cell_class *k, struct wui_tk_cell_cache_worker *w,
-    const struct wui_tk_cell_key *key) {
+    const struct wui_tk_cell_key *key, uint64_t hash) {
     if (!k || !w || !key->glyph || !k->phase || w->phase != k->phase) {
         return (struct wui_tk_cell_tile){0};
     }
-    uint32_t tag = (uint32_t)key_hash(key);
-    int slot = index_find(k, tag, key);
-    if (slot >= 0) {
-        uint32_t *f = &w->hit_filter[(uint32_t)slot & (HIT_FILTER - 1u)];
-        if (*f != (uint32_t)slot + 1u) {
-            *f = (uint32_t)slot + 1u;
+    uint32_t tag = (uint32_t)hash;
+    uint32_t s1 = index_find_raw(k, tag, key);
+    if (s1) {
+        uint32_t slot = (s1 & INDEX_SLOT_MASK) - 1u;
+        uint32_t *f = &w->hit_filter[slot & (HIT_FILTER - 1u)];
+        if (*f != slot + 1u) {
+            *f = slot + 1u;
             if (w->n_hits < WUI_TK_CELL_CACHE_HIT_LOG) {
-                w->hits[w->n_hits++] = (uint32_t)slot;
+                w->hits[w->n_hits++] = slot;
             } else {
                 w->hit_overflow = true;
             }
         }
-    } else if (w->n_pending) {
+        return (struct wui_tk_cell_tile){
+            .px = tile_at(k, slot),
+            .spill = (s1 & INDEX_SPILL_BIT) != 0u,
+        };
+    }
+    if (w->n_pending) {
         for (uint32_t i = tag & (PENDING_INDEX - 1u);; i = (i + 1u) & (PENDING_INDEX - 1u)) {
             uint16_t e = w->pending_index[i];
             if (!e) {
@@ -720,29 +743,33 @@ struct wui_tk_cell_tile wui_tk_cell_cache_find(
             }
             const struct pending *p = &w->pending[e - 1u];
             if (p->tag == tag && wui_tk_cell_key_eq(&k->keys[p->slot], key)) {
-                slot = (int)p->slot;
-                break;
+                return (struct wui_tk_cell_tile){
+                    .px = tile_at(k, p->slot),
+                    .spill = p->spill != 0u,
+                };
             }
         }
     }
-    if (slot < 0) {
-        return (struct wui_tk_cell_tile){0};
-    }
-    return (struct wui_tk_cell_tile){
-        .px = tile_at(k, (uint32_t)slot),
-        .spill = (k->flags[slot] & SLOT_SPILL) != 0u,
-    };
+    return (struct wui_tk_cell_tile){0};
 }
 
-uint32_t *wui_tk_cell_cache_claim(
+struct wui_tk_cell_tile wui_tk_cell_cache_find(
+    const struct wui_tk_cell_class *k, struct wui_tk_cell_cache_worker *w,
+    const struct wui_tk_cell_key *key) {
+    if (!k || !w || !key->glyph || !k->phase || w->phase != k->phase) {
+        return (struct wui_tk_cell_tile){0};
+    }
+    return wui_tk_cell_cache_find_hashed(k, w, key, wui_tk_cell_key_hash(key));
+}
+
+uint32_t *wui_tk_cell_cache_claim_hashed(
     struct wui_tk_cell_class *k, struct wui_tk_cell_cache_worker *w,
-    const struct wui_tk_cell_key *key, bool spill) {
+    const struct wui_tk_cell_key *key, uint64_t hash, bool spill) {
     if (!k || !w || !key->glyph || !k->phase || w->phase != k->phase) {
         return NULL;
     }
-    uint64_t h = key_hash(key);
-    uint32_t *set = w->seen[(h >> 32) & (WUI_TK_CELL_CACHE_SEEN / SEEN_WAYS - 1u)];
-    uint32_t mark = (uint32_t)(h >> 32) | 1u;
+    uint32_t *set = w->seen[(hash >> 32) & (WUI_TK_CELL_CACHE_SEEN / SEEN_WAYS - 1u)];
+    uint32_t mark = (uint32_t)(hash >> 32) | 1u;
     bool seen = false;
     for (int i = 0; i < SEEN_WAYS; i++) {
         seen |= (set[i] == mark);
@@ -762,17 +789,31 @@ uint32_t *wui_tk_cell_cache_claim(
     }
 
     uint32_t slot = k->free[k->n_free - 1 - i];
-    uint32_t tag = (uint32_t)h;
+    uint32_t tag = (uint32_t)hash;
     k->keys[slot] = *key;
     k->flags[slot] = spill ? SLOT_SPILL : 0u;
     uint32_t pos = tag & (PENDING_INDEX - 1u);
     while (w->pending_index[pos]) {
         pos = (pos + 1u) & (PENDING_INDEX - 1u);
     }
-    w->pending[w->n_pending] = (struct pending){ .slot = slot, .tag = tag, .pos = (uint16_t)pos };
+    w->pending[w->n_pending] = (struct pending){
+        .slot = slot,
+        .tag = tag,
+        .pos = (uint16_t)pos,
+        .spill = spill ? 1u : 0u,
+    };
     w->pending_index[pos] = (uint16_t)++w->n_pending;
 
     return tile_at(k, slot);
+}
+
+uint32_t *wui_tk_cell_cache_claim(
+    struct wui_tk_cell_class *k, struct wui_tk_cell_cache_worker *w,
+    const struct wui_tk_cell_key *key, bool spill) {
+    if (!k || !w || !key->glyph || !k->phase || w->phase != k->phase) {
+        return NULL;
+    }
+    return wui_tk_cell_cache_claim_hashed(k, w, key, wui_tk_cell_key_hash(key), spill);
 }
 
 void wui_tk_cell_cache_publish(
@@ -794,12 +835,12 @@ void wui_tk_cell_cache_publish(
         overflow |= w->hit_overflow;
         for (int j = 0; j < w->n_pending; j++) {
             uint32_t s = w->pending[j].slot, tag = w->pending[j].tag;
-            if (index_find(k, tag, &k->keys[s]) >= 0) {
+            if (index_find_raw(k, tag, &k->keys[s])) {
                 k->flags[s] = 0;
                 k->free[k->n_free++] = s;
                 continue;
             }
-            index_insert(k, s, tag);
+            index_insert(k, s, tag, w->pending[j].spill != 0u);
             k->tags[s] = tag;
             k->flags[s] |= SLOT_LIVE;
             stamp(k, s, now);
