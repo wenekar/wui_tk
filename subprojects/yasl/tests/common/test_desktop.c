@@ -24,7 +24,7 @@ static int get_mock_double_click_ms(const struct yasl_private_display *d)
 
 static void test_appearance_fallback(void)
 {
-    const struct yasl_private_backend_ops ops = {
+    const struct yasl_backend_ops ops = {
         .display_double_click_ms = get_mock_double_click_ms,
     };
     struct yasl_private_display display = {.ops = &ops};

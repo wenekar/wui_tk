@@ -10,7 +10,7 @@ uint32_t yasl_private_display_appearance(struct yasl_private_display *d)
 
 unsigned yasl_get_appearance(void)
 {
-    return yasl_public_owner() ? yasl_private_display_appearance(yasl_public_display()) : 0;
+    return yasl_public_owner() ? desktop_appearance() : 0;
 }
 
 int yasl_get_double_click_ms(void)

@@ -5,15 +5,15 @@
 
 #include "api.h"
 #include "common/backend.h"
+#include "common/scale.h"
 #include "common/timing.h"
 #include "clipboard.h"
+#include "platform/linux/xkb_compose.h"
 
 #include <wayland-client.h>
 #include <wayland-cursor.h>
 #if YASL_HAS_WAYLAND_EGL
-#include <EGL/egl.h>
-#include <EGL/eglext.h>
-#include <wayland-egl.h>
+#include "platform/linux/egl.h"
 #endif
 #include "protocols/xdg-shell-client-protocol.h"
 #include "protocols/xdg-decoration-client-protocol.h"
@@ -44,9 +44,6 @@
 #include <sys/stat.h>
 #include <sys/timerfd.h>
 #include <unistd.h>
-#include <xkbcommon/xkbcommon.h>
-#include <xkbcommon/xkbcommon-keysyms.h>
-#include <xkbcommon/xkbcommon-compose.h>
 
 #define NBUF 2
 
@@ -172,7 +169,7 @@ struct seat {
     struct clipboard *clipboard;
     struct xkb_keymap *xkb_keymap;
     struct xkb_state *xkb_state;
-    struct xkb_compose_state *compose;
+    struct yasl_linux_xkb_compose compose;
     uint64_t repeat_started_ns;
     /* Time of the last compositor input event. Zero means no source time. */
     uint64_t event_time_ns;
@@ -250,7 +247,7 @@ struct wayland_display {
     /* Serialize EGL swaps and native surface changes. Dispatch events without this lock. */
     pthread_mutex_t native_mutex;
 #if YASL_HAS_WAYLAND_EGL
-    EGLDisplay egl_display;
+    struct yasl_linux_egl_display egl;
 #endif
     struct wl_registry *registry;
     struct wl_compositor *compositor;
@@ -290,9 +287,6 @@ struct wayland_display {
     uint64_t next_tool_id;
 
     /* 4-byte integers */
-#if YASL_HAS_WAYLAND_EGL
-    EGLint egl_api;
-#endif
     int cursor_size;
     int cursor_theme_scale;
     clockid_t pres_clock;
@@ -300,9 +294,6 @@ struct wayland_display {
     int depth;
 
     /* 1-byte booleans */
-#if YASL_HAS_WAYLAND_EGL
-    bool egl_initialized;
-#endif
     bool stale;
     bool owns_loop;
     bool pres_clock_known;
@@ -415,7 +406,6 @@ struct wayland_surface {
 };
 
 
-int  device_px(int logical, uint32_t scale_120);
 bool buffer_size(int width, int height, size_t *bytes);
 int  buffer_reserve(struct wayland_surface *w, struct buffer *b, size_t needed);
 void buffer_destroy(struct buffer *b);
@@ -442,7 +432,6 @@ void surface_update_opaque_region(struct wayland_surface *w);
 int  surface_init_scaling(struct wayland_surface *w);
 
 uint64_t conn_output_mask(const struct wayland_display *c, const struct wl_output *proxy);
-uint32_t conn_output_scale_120(const struct wayland_display *c, uint64_t outputs);
 /* Fills the monitors of the display from its outputs. Returns the count. */
 int conn_display_monitors(struct yasl_private_display *base, struct yasl_monitor_info *out, int capacity);
 void     conn_destroy_outputs(struct wayland_display *c);

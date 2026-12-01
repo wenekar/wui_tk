@@ -63,8 +63,8 @@ static bool popup_apply_spec(struct wayland_surface *w, const struct yasl_privat
     if (logical_w <= 0 || logical_h <= 0 || logical_w > INT_MAX || logical_h > INT_MAX)
         return false;
     struct yasl_private_vector2i logical = { .x = (int)logical_w, .y = (int)logical_h };
-    int width = w->viewport ? spec->size.x : device_px(logical.x, scale);
-    int height = w->viewport ? spec->size.y : device_px(logical.y, scale);
+    int width = w->viewport ? spec->size.x : yasl_scale_device_px(logical.x, scale);
+    int height = w->viewport ? spec->size.y : yasl_scale_device_px(logical.y, scale);
     size_t bytes;
     if (logical.x <= 0 || logical.y <= 0 || !buffer_size(width, height, &bytes))
         return false;
@@ -74,7 +74,7 @@ static bool popup_apply_spec(struct wayland_surface *w, const struct yasl_privat
     bool rescaled = scale != w->scale_120;
     w->scale_120 = w->pending_scale_120 = scale;
     if (rescaled) wayland_surface_refresh_cursor(w);
-    w->scale_factor = (double)scale / YASL_PRIVATE_SCALE_UNIT;
+    w->scale_factor = yasl_scale_to_double(scale);
     w->width = width;
     w->height = height;
     w->base.size = (struct yasl_private_vector2i){spec->size.x, spec->size.y};
@@ -99,10 +99,10 @@ static bool popup_apply_spec(struct wayland_surface *w, const struct yasl_privat
 static void popup_set_geometry(struct wayland_surface *w)
 {
     uint32_t scale = w->scale_120;
-    int gx = yasl_private_scale_to_logical(w->content.x, scale);
-    int gy = yasl_private_scale_to_logical(w->content.y, scale);
-    int gw = yasl_private_scale_to_logical(w->content.width, scale);
-    int gh = yasl_private_scale_to_logical(w->content.height, scale);
+    int gx = yasl_scale_logical_px(w->content.x, scale);
+    int gy = yasl_scale_logical_px(w->content.y, scale);
+    int gw = yasl_scale_logical_px(w->content.width, scale);
+    int gh = yasl_scale_logical_px(w->content.height, scale);
     if (gw < 1) gw = 1;
     if (gh < 1) gh = 1;
     if (gx + gw > w->logical_width)
@@ -122,18 +122,18 @@ static struct xdg_positioner *popup_positioner(struct wayland_surface *w,
     uint32_t scale = parent->scale_120;
     int cw = spec->content_size.x ? spec->content_size.x : spec->size.x - spec->content_offset.x;
     int ch = spec->content_size.y ? spec->content_size.y : spec->size.y - spec->content_offset.y;
-    int gw = yasl_private_scale_to_logical(cw, scale);
-    int gh = yasl_private_scale_to_logical(ch, scale);
+    int gw = yasl_scale_logical_px(cw, scale);
+    int gh = yasl_scale_logical_px(ch, scale);
     xdg_positioner_set_size(pos, gw > 0 ? gw : 1, gh > 0 ? gh : 1);
     struct yasl_private_vector2i at = {
         .x = spec->anchor.x - parent->content.x,
         .y = spec->anchor.y - parent->content.y,
     };
-    int aw = yasl_private_scale_to_logical(spec->anchor.width, scale);
-    int ah = yasl_private_scale_to_logical(spec->anchor.height, scale);
+    int aw = yasl_scale_logical_px(spec->anchor.width, scale);
+    int ah = yasl_scale_logical_px(spec->anchor.height, scale);
     xdg_positioner_set_anchor_rect(pos,
-        yasl_private_scale_to_logical(at.x, scale),
-        yasl_private_scale_to_logical(at.y, scale),
+        yasl_scale_logical_px(at.x, scale),
+        yasl_scale_logical_px(at.y, scale),
         aw > 0 ? aw : 1, ah > 0 ? ah : 1);
     uint32_t anchor = spec->anchor_edges;
     uint32_t gravity = spec->gravity;

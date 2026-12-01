@@ -1,6 +1,7 @@
 #import <AppKit/AppKit.h>
 #include <common/private_native.h>
 #include <common/private_native_cocoa.h>
+#include <common/backend.h>
 #include <assert.h>
 #include <math.h>
 

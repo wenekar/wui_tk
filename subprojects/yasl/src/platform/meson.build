@@ -2,9 +2,10 @@
 if system == 'linux' or system == 'darwin'
     subdir('posix')
 endif
-# Desktop services shared by the Linux backends.
+# Desktop services and helpers shared by the Linux backends.
 if system == 'linux'
     subdir('freedesktop')
+    subdir('linux')
 endif
 
 if has_wayland

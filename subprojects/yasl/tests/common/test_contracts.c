@@ -224,7 +224,7 @@ static void test_drop_paths(void)
 
 static void test_native(void)
 {
-    const struct yasl_private_backend_ops ops = {.display_caps = native_caps,
+    const struct yasl_backend_ops ops = {.display_caps = native_caps,
         .surface_create_toplevel = native_create, .surface_get_native_frame = native_frame};
     struct yasl_private_display d = {.ops = &ops};
     struct yasl_private_window_spec spec = {.size = {100, 80}};
@@ -250,7 +250,7 @@ static void test_native(void)
 
 static void test_validation(void)
 {
-    const struct yasl_private_backend_ops ops = {
+    const struct yasl_backend_ops ops = {
         .display_caps = caps, .display_copy_text = copy, .display_request_paste = paste,
         .surface_create_toplevel = create};
     struct yasl_private_display d = {.ops = &ops};
@@ -349,7 +349,7 @@ static bool drag_without_listener(struct yasl_private_display *d, struct yasl_su
 
 static void test_errors(void)
 {
-    const struct yasl_private_backend_ops ops = {.display_caps = popup_caps,
+    const struct yasl_backend_ops ops = {.display_caps = popup_caps,
         .surface_create_toplevel = create_failure,
         .surface_create_popup = popup_create,
         .surface_popup_reposition = popup_reposition,
@@ -375,7 +375,7 @@ static void test_errors(void)
     assert(!yasl_private_surface_create_popup(&s, &spec) && errno == ENODEV);
     assert(!yasl_private_surface_popup_reposition(&s, &spec) && errno == EBUSY);
     assert(popup_calls == 2);
-    const struct yasl_private_backend_ops unsupported = {0};
+    const struct yasl_backend_ops unsupported = {0};
     d.ops = &unsupported;
     assert(!yasl_private_surface_create_popup(&s, &spec) && errno == ENOTSUP);
     assert(!yasl_private_surface_popup_reposition(&s, &spec) && errno == ENOTSUP);

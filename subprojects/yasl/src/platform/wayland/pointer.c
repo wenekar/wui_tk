@@ -145,8 +145,7 @@ static void set_cursor_theme_fallback(struct seat *s, struct wayland_surface *w,
                                       enum yasl_private_cursor shape)
 {
     struct wayland_display *c = s->conn;
-    int scale = (int)((w->scale_120 + YASL_PRIVATE_SCALE_UNIT - 1) / YASL_PRIVATE_SCALE_UNIT);
-    if (scale < 1) scale = 1;
+    int scale = yasl_scale_ceil_int(w->scale_120);
     if (!seat_cursor_surface(s)) return;
     uint32_t version = wl_surface_get_version(s->cursor_surface);
     if (!s->cursor_viewport && version < WL_SURFACE_SET_BUFFER_SCALE_SINCE_VERSION)
@@ -1706,7 +1705,7 @@ void seat_destroy(struct seat *s)
     if (s->cursor_viewport) wp_viewport_destroy(s->cursor_viewport);
     if (s->cursor_surface) wl_surface_destroy(s->cursor_surface);
     if (s->xkb_state) xkb_state_unref(s->xkb_state);
-    if (s->compose) xkb_compose_state_unref(s->compose);
+    yasl_linux_xkb_compose_destroy(&s->compose);
     if (s->xkb_keymap) xkb_keymap_unref(s->xkb_keymap);
     if (s->proxy) {
         if (wl_seat_get_version(s->proxy) >= WL_SEAT_RELEASE_SINCE_VERSION)

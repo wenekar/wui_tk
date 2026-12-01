@@ -3,6 +3,7 @@
 #include <errno.h>
 
 static void display_free(struct wayland_display *c);
+static void wayland_display_flush(struct wayland_display *c);
 static uint64_t reconnect_tick(void *ud, yasl_private_timer_id id, uint64_t interval_ns);
 
 static void display_cancel_read(struct wayland_display *c)
@@ -185,7 +186,7 @@ void wayland_conn_flush(struct wayland_display *c)
         display_lose(c);
 }
 
-void wayland_display_flush(struct wayland_display *c)
+static void wayland_display_flush(struct wayland_display *c)
 {
     if (!c || c->lost)
         return;
@@ -343,7 +344,7 @@ struct wayland_display *wayland_display_open(struct yasl_loop *loop, const struc
     if (!c) return NULL;
     int error = pthread_mutex_init(&c->native_mutex, NULL);
     if (error) { free(c); errno = error; return NULL; }
-    c->base.ops = &yasl_private_wayland_backend;
+    c->base.ops = &yasl_wayland_backend;
     c->base.reconnects = true;
     if (!loop) {
         c->loop = yasl_loop_create();
@@ -357,7 +358,7 @@ struct wayland_display *wayland_display_open(struct yasl_loop *loop, const struc
         if (spec->app_id) c->app_id = strdup(spec->app_id);
         c->base.app_id = c->app_id;
     }
-    c->xkb_ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+    c->xkb_ctx = yasl_linux_xkb_context_new();
     if (!c->xkb_ctx || !connection_open(c))
         goto err;
     return c;
@@ -537,7 +538,7 @@ struct wayland_surface *wayland_surface_create_toplevel(struct wayland_display *
     w->logical_height = height;
     w->scale_120 = YASL_PRIVATE_SCALE_UNIT;
     w->pending_scale_120 = YASL_PRIVATE_SCALE_UNIT;
-    w->scale_factor = 1.0;
+    w->scale_factor = yasl_scale_to_double(w->scale_120);
     w->tearing = spec->tearing;
     w->opaque = spec->fullscreen;
     w->clock.refresh_ns = c->outputs && c->outputs->refresh_ns

@@ -32,12 +32,12 @@ static void count_redraw(struct yasl_surface *s)
     g->raw_redraws++;
 }
 
-static const struct yasl_private_backend_ops gated = {
+static const struct yasl_backend_ops gated = {
     .surface_wake_frame_request = count_wake,
     .surface_schedule_redraw = count_redraw,
 };
 
-static const struct yasl_private_backend_ops ungated = {
+static const struct yasl_backend_ops ungated = {
     .surface_schedule_redraw = count_redraw,
 };
 
@@ -49,7 +49,7 @@ struct fixture {
 
 /* A surface of `presenter` on a display of `ops`. The loop is absent, so a
  * wake is a no-op. */
-static void fixture_init(struct fixture *f, const struct yasl_private_backend_ops *ops,
+static void fixture_init(struct fixture *f, const struct yasl_backend_ops *ops,
                          enum yasl_private_presenter presenter)
 {
     *f = (struct fixture){

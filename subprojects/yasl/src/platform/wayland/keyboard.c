@@ -24,47 +24,12 @@ static void keyboard_compose_clear(struct seat *s)
     input_queue_push(&w->input, &ev);
 }
 
-/* A dead key has no text of its own. Show its spacing mark as the preedit,
- * as the X11 input method and Cocoa do. */
-static const char *dead_key_mark(xkb_keysym_t keysym)
-{
-    static const struct dead_key {
-        xkb_keysym_t keysym;
-        const char *mark;
-    } marks[] = {
-        {XKB_KEY_dead_grave, "`"}, {XKB_KEY_dead_acute, "\xc2\xb4"},
-        {XKB_KEY_dead_circumflex, "^"}, {XKB_KEY_dead_tilde, "~"},
-        {XKB_KEY_dead_perispomeni, "~"}, {XKB_KEY_dead_macron, "\xc2\xaf"},
-        {XKB_KEY_dead_breve, "\xcb\x98"}, {XKB_KEY_dead_abovedot, "\xcb\x99"},
-        {XKB_KEY_dead_diaeresis, "\xc2\xa8"}, {XKB_KEY_dead_abovering, "\xcb\x9a"},
-        {XKB_KEY_dead_doubleacute, "\xcb\x9d"}, {XKB_KEY_dead_caron, "\xcb\x87"},
-        {XKB_KEY_dead_cedilla, "\xc2\xb8"}, {XKB_KEY_dead_ogonek, "\xcb\x9b"},
-        {XKB_KEY_dead_iota, "\xcd\x85"}, {XKB_KEY_dead_belowdot, "\xcc\xa3"},
-        {XKB_KEY_dead_hook, "\xcc\x89"}, {XKB_KEY_dead_horn, "\xcc\x9b"},
-        {XKB_KEY_dead_stroke, "/"}, {XKB_KEY_dead_abovecomma, "\xcc\x93"},
-        {XKB_KEY_dead_abovereversedcomma, "\xcc\x94"}, {XKB_KEY_dead_doublegrave, "\xcc\x8f"},
-        {XKB_KEY_dead_belowring, "\xcc\xa5"}, {XKB_KEY_dead_belowmacron, "\xcc\xb1"},
-        {XKB_KEY_dead_belowcircumflex, "\xcc\xad"}, {XKB_KEY_dead_belowtilde, "\xcc\xb0"},
-        {XKB_KEY_dead_belowbreve, "\xcc\xae"}, {XKB_KEY_dead_belowdiaeresis, "\xcc\xa4"},
-        {XKB_KEY_dead_invertedbreve, "\xcc\xaf"}, {XKB_KEY_dead_belowcomma, "\xcc\xa6"},
-        {XKB_KEY_dead_currency, "\xc2\xa4"}, {XKB_KEY_dead_lowline, "_"},
-        {XKB_KEY_dead_aboveverticalline, "\xcc\x8d"}, {XKB_KEY_dead_belowverticalline, "\xcc\xa9"},
-        {XKB_KEY_dead_longsolidusoverlay, "\xcc\xb8"}, {XKB_KEY_dead_psili, "\xcc\x93"},
-        {XKB_KEY_dead_dasia, "\xcc\x94"}, {XKB_KEY_dead_voiced_sound, "\xe3\x82\x9b"},
-        {XKB_KEY_dead_semivoiced_sound, "\xe3\x82\x9c"},
-    };
-    for (size_t i = 0; i < sizeof(marks) / sizeof(marks[0]); i++)
-        if (marks[i].keysym == keysym)
-            return marks[i].mark;
-    return NULL;
-}
-
 /* Shows the pending dead-key sequence, such as the acute accent of a
  * dead_acute key, as a preedit at the caret. */
 static void keyboard_compose_show(struct seat *s, struct wayland_surface *w, uint32_t key)
 {
     xkb_keysym_t keysym = xkb_state_key_get_one_sym(s->xkb_state, key + XKB_EVDEV_OFFSET);
-    const char *text = dead_key_mark(keysym);
+    const char *text = yasl_linux_dead_key_mark(keysym);
     if (!text) return;
     struct yasl_private_event ev = {
         .type = YASL_PRIVATE_EVENT_COMPOSITION,
@@ -83,7 +48,7 @@ static void keyboard_compose_show(struct seat *s, struct wayland_surface *w, uin
 void keyboard_text_reset(struct seat *s)
 {
     keyboard_compose_clear(s);
-    if (s->compose) xkb_compose_state_reset(s->compose);
+    yasl_linux_xkb_compose_reset(&s->compose);
 }
 
 void keyboard_repeat_stop(struct seat *s)
@@ -315,7 +280,7 @@ struct keyboard_text {
     uint64_t key_id;
     bool text_reset;
     bool input_reset;
-    int len;
+    size_t len;
     char *heap;
     char local[128];
 };
@@ -324,13 +289,6 @@ static void keyboard_text_free(struct keyboard_text *t)
 {
     free(t->heap);
     t->heap = NULL;
-}
-
-static int key_text_utf8(struct seat *s, uint32_t key, bool composed, char *out, size_t cap)
-{
-    uint32_t code = key + XKB_EVDEV_OFFSET;
-    return composed ? xkb_compose_state_get_utf8(s->compose, out, cap)
-                    : xkb_state_key_get_utf8(s->xkb_state, code, out, cap);
 }
 
 /* Classifies one key press or repeat before its KEY event goes out. */
@@ -348,36 +306,29 @@ static void keyboard_text_begin(struct seat *s, struct wayland_surface *w, uint3
     }
     if (!s->compose_attempted) {
         s->compose_attempted = true;
-        const char *locale = getenv("LC_ALL");
-        if (!locale || !*locale) locale = getenv("LC_CTYPE");
-        if (!locale || !*locale) locale = getenv("LANG");
-        if (!locale || !*locale) locale = "C.UTF-8";
-        struct xkb_compose_table *table = xkb_compose_table_new_from_locale(
-            s->conn->xkb_ctx, locale, XKB_COMPOSE_COMPILE_NO_FLAGS);
-        if (table) {
-            s->compose = xkb_compose_state_new(table, XKB_COMPOSE_STATE_NO_FLAGS);
-            xkb_compose_table_unref(table);
-        }
+        yasl_linux_xkb_compose_init(&s->compose, s->conn->xkb_ctx);
     }
+    xkb_keysym_t sym = xkb_state_key_get_one_sym(s->xkb_state, code);
     bool composed = false;
-    if (s->compose) {
+    size_t len = 0;
+    if (s->compose.state) {
         if (action == YASL_KEY_REPEAT) {
             /* Holding a dead key must not feed it back into the compose state
              * and cancel an active sequence. */
-            if (xkb_compose_state_get_status(s->compose) == XKB_COMPOSE_COMPOSING) {
+            if (yasl_linux_xkb_compose_status(&s->compose) == YASL_LINUX_COMPOSE_COMPOSING) {
                 t->input = YASL_KEY_TEXT_COMPOSITION;
                 return;
             }
         } else {
-            xkb_compose_state_feed(s->compose, xkb_state_key_get_one_sym(s->xkb_state, code));
-            switch (xkb_compose_state_get_status(s->compose)) {
-            case XKB_COMPOSE_COMPOSING:
+            switch (yasl_linux_xkb_compose_feed(&s->compose, sym, t->local,
+                                                sizeof(t->local), &len, NULL)) {
+            case YASL_LINUX_COMPOSE_COMPOSING:
                 t->input = YASL_KEY_TEXT_COMPOSITION;
                 return;
-            case XKB_COMPOSE_CANCELLED:
+            case YASL_LINUX_COMPOSE_CANCELLED:
                 t->text_reset = true;
                 return;
-            case XKB_COMPOSE_COMPOSED:
+            case YASL_LINUX_COMPOSE_COMPOSED:
                 composed = true;
                 t->text_reset = true;
                 break;
@@ -386,19 +337,42 @@ static void keyboard_text_begin(struct seat *s, struct wayland_surface *w, uint3
             }
         }
     }
-    int len = key_text_utf8(s, key, composed, NULL, 0);
-    if (len <= 0) return;
-    char *text = (size_t)len < sizeof(t->local) ? t->local : malloc((size_t)len + 1);
-    if (!text) {
-        t->input_reset = true;
-        return;
+    char *text = t->local;
+    if (composed) {
+        if (len == 0) return;
+        if (len >= sizeof(t->local)) {
+            text = malloc(len + 1);
+            if (!text) {
+                t->input_reset = true;
+                return;
+            }
+            t->heap = text;
+            if (yasl_linux_xkb_compose_utf8(&s->compose, text, len + 1) != len)
+                return;
+        }
+        /* Editing commands belong to key events, not text insertion. */
+        if ((unsigned char)text[0] < 0x20 || text[0] == 0x7f)
+            return;
+    } else if (sym != XKB_KEY_NoSymbol) {
+        len = yasl_linux_keysym_to_utf8(sym, t->local, sizeof(t->local));
+        if (len == 0) return;
+    } else {
+        int multi_len = xkb_state_key_get_utf8(s->xkb_state, code, NULL, 0);
+        if (multi_len <= 0) return;
+        len = (size_t)multi_len;
+        if (len >= sizeof(t->local)) {
+            text = malloc(len + 1);
+            if (!text) {
+                t->input_reset = true;
+                return;
+            }
+            t->heap = text;
+        }
+        if (xkb_state_key_get_utf8(s->xkb_state, code, text, len + 1) < 0)
+            return;
+        if ((unsigned char)text[0] < 0x20 || text[0] == 0x7f)
+            return;
     }
-    if (text != t->local) t->heap = text;
-    if (key_text_utf8(s, key, composed, text, (size_t)len + 1) < 0)
-        return;
-    /* Editing commands belong to key events, not text insertion. */
-    if ((unsigned char)text[0] < 0x20 || text[0] == 0x7f)
-        return;
     t->input = YASL_KEY_TEXT_COMMIT;
     t->len = len;
     t->consumed_mods = mods & (YASL_PRIVATE_MOD_ALT | YASL_PRIVATE_MOD_CTRL |
@@ -428,7 +402,7 @@ static void keyboard_text_emit(struct seat *s, struct wayland_surface *w,
         struct yasl_private_event ev = {
             .type = YASL_PRIVATE_EVENT_TEXT,
             .surface = &w->base,
-            .text = {.data = text, .len = (size_t)t->len, .text_key_id = t->key_id},
+            .text = {.data = text, .len = t->len, .text_key_id = t->key_id},
             .time_ns = time_ns,
         };
         input_queue_push(&w->input, &ev);
@@ -590,11 +564,6 @@ int seat_modifiers(struct seat *s)
         }
     }
     return (int)mods;
-}
-
-int wayland_display_modifiers(const struct wayland_display *c)
-{
-    return c ? seat_modifiers(c->active_seat ? c->active_seat : c->seats) : 0;
 }
 
 bool wayland_display_copy_text(struct wayland_display *c, enum yasl_private_selection sel,

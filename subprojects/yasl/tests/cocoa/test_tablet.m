@@ -1,5 +1,6 @@
 #import <AppKit/AppKit.h>
 #include <common/private_native_cocoa.h>
+#include <common/backend.h>
 #include <assert.h>
 
 /* A strict event double catches querying tablet-only properties on ordinary

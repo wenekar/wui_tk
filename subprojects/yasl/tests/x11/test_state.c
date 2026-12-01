@@ -110,7 +110,7 @@ int main(void)
 {
     test_refresh();
     test_xsettings();
-    struct x11_display display = {.base.ops = &yasl_private_x11_backend,
+    struct x11_display display = {.base.ops = &yasl_x11_backend,
         .net_state = 10, .fullscreen = 20, .maximized_h = 21, .maximized_v = 22,
         .hidden = 23};
     display.native = (Display *)&display;

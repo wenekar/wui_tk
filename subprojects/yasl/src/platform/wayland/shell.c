@@ -220,15 +220,6 @@ uint64_t conn_output_mask(const struct wayland_display *c, const struct wl_outpu
     return 0;
 }
 
-uint32_t conn_output_scale_120(const struct wayland_display *c, uint64_t outputs)
-{
-    int32_t scale = 0;
-    for (const struct wl_conn_output *o = c->outputs; o; o = o->next)
-        if ((o->mask & outputs) && o->scale > scale)
-            scale = o->scale;
-    return (uint32_t)scale * YASL_PRIVATE_SCALE_UNIT;
-}
-
 /* A compositor reports no workarea, so the workarea equals the bounds. It marks
  * no output as primary, so the common layer falls back to a lone monitor. */
 int conn_display_monitors(struct yasl_private_display *base, struct yasl_monitor_info *out, int capacity)

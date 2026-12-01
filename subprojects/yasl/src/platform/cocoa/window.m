@@ -2748,7 +2748,7 @@ struct cocoa_display *cocoa_display_open(struct yasl_loop *loop, const struct ya
     if (darwin_ctx.open) return NULL;
     const char *name = spec && spec->app_id ? spec->app_id : "YASL";
     @autoreleasepool { app_init(name); }
-    darwin_ctx.base.ops = &yasl_private_cocoa_backend;
+    darwin_ctx.base.ops = &yasl_cocoa_backend;
     darwin_ctx.base.native_handle = (__bridge void *)[NSApplication sharedApplication];
     darwin_ctx.open = true;
     if (!loop) {
@@ -3252,12 +3252,6 @@ static bool cocoa_display_request_paste(struct cocoa_display *d, enum yasl_priva
     return true;
 }
 
-int cocoa_display_modifiers(const struct cocoa_display *d)
-{
-    (void)d;
-    return (int)cocoa_mods(NSEvent.modifierFlags);
-}
-
 struct yasl_private_geometry cocoa_surface_geometry(const struct cocoa_surface *w)
 {
     return (struct yasl_private_geometry){
@@ -3684,20 +3678,10 @@ static void impl_display_check(struct yasl_private_display *d)
     (void)d;
 }
 
-static void impl_display_flush(struct yasl_private_display *d)
-{
-    cocoa_display_flush((struct cocoa_display *)d);
-}
-
 static int impl_display_double_click_ms(const struct yasl_private_display *d)
 {
     (void)d;
     return (int)lround([NSEvent doubleClickInterval] * 1000.0);
-}
-
-static int impl_display_modifiers(const struct yasl_private_display *d)
-{
-    return cocoa_display_modifiers((const struct cocoa_display *)d);
 }
 
 static bool impl_display_copy_text(struct yasl_private_display *d, enum yasl_private_selection sel, const char *text)
@@ -3751,11 +3735,6 @@ static struct input_queue *impl_surface_input_queue(struct yasl_surface *s)
     return w ? &w->input : NULL;
 }
 
-static struct yasl_private_display *impl_surface_display(const struct yasl_surface *s)
-{
-    return s ? &darwin_ctx.base : NULL;
-}
-
 static void impl_surface_set_title(struct yasl_surface *s, const char *title)
 {
     cocoa_surface_set_title((struct cocoa_surface *)s, title);
@@ -3790,12 +3769,6 @@ static struct yasl_private_geometry impl_surface_geometry(const struct yasl_surf
 static struct yasl_private_timing impl_surface_timing(const struct yasl_surface *s)
 {
     return cocoa_surface_timing((const struct cocoa_surface *)s);
-}
-
-static uint64_t impl_surface_frame_time_ns(struct yasl_surface *s, uint64_t now)
-{
-    struct cocoa_surface *w = (struct cocoa_surface *)s;
-    return w ? yasl_private_clock_frame_timestamp_ns(&w->clock, now) : now;
 }
 
 static void impl_surface_set_cursor(struct yasl_surface *s, enum yasl_private_cursor cursor)
@@ -4178,7 +4151,7 @@ static bool impl_surface_get_native_frame(struct yasl_surface *s,
  * so yasl_surface_create returns -ENOTSUP for that type. OpenGL would need a
  * second context path through ANGLE over the Metal layer, and a third-party
  * dependency. Metal and Vulkan cover application-managed drawing on macOS. */
-const struct yasl_private_backend_ops yasl_private_cocoa_backend = {
+const struct yasl_backend_ops yasl_cocoa_backend = {
     .type = YASL_PRIVATE_BACKEND_COCOA,
     .surface_get_metal_layer = impl_surface_get_metal_layer,
     .surface_update_text_input = impl_surface_update_text_input,
@@ -4188,8 +4161,6 @@ const struct yasl_private_backend_ops yasl_private_cocoa_backend = {
     .display_prepare = impl_display_prepare,
     .display_wait = impl_display_wait,
     .display_check = impl_display_check,
-    .display_flush = impl_display_flush,
-    .display_modifiers = impl_display_modifiers,
     .display_double_click_ms = impl_display_double_click_ms,
     .display_copy_text = impl_display_copy_text,
     .display_request_paste = impl_display_request_paste,
@@ -4204,7 +4175,6 @@ const struct yasl_private_backend_ops yasl_private_cocoa_backend = {
     .surface_set_fullscreen = impl_surface_set_fullscreen,
     .surface_set_maximized = impl_surface_set_maximized,
     .surface_minimize = impl_surface_minimize,
-    .surface_display = impl_surface_display,
     .surface_set_title = impl_surface_set_title,
     .surface_schedule_redraw = impl_surface_schedule_redraw,
     .surface_wake_frame_request = impl_surface_wake_frame_request,
@@ -4215,7 +4185,6 @@ const struct yasl_private_backend_ops yasl_private_cocoa_backend = {
     .surface_geometry = impl_surface_geometry,
     .surface_get_position = impl_surface_get_position,
     .surface_timing = impl_surface_timing,
-    .surface_frame_time_ns = impl_surface_frame_time_ns,
     .surface_set_cursor = impl_surface_set_cursor,
     .surface_set_pointer_mode = impl_surface_set_pointer_mode,
     .surface_set_background_color = impl_surface_set_background_color,

@@ -5,7 +5,7 @@
 #include <string.h>
 
 static struct input_queue *queue(struct yasl_surface *s) { return &s->input; }
-static const struct yasl_private_backend_ops ops = {.surface_input_queue = queue};
+static const struct yasl_backend_ops ops = {.surface_input_queue = queue};
 
 static void setup(struct yasl_private_display *d, struct yasl_surface *a, struct yasl_surface *b)
 {

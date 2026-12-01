@@ -74,7 +74,7 @@ static void test_cpu_commit(struct state *state, bool tearing)
 {
     struct yasl_surface *surface = make_cpu_window(state, tearing ? "cpu-unpaced" : "cpu-paced",
                                                    tearing);
-    const struct yasl_private_backend_ops *ops = surface->display->ops;
+    const struct yasl_backend_ops *ops = surface->display->ops;
     assert(ops->surface_cpu_acquire && ops->surface_cpu_commit && ops->surface_cpu_discard);
 
     struct yasl_private_framebuffer fb = {0};

@@ -334,12 +334,12 @@ static void check_key_events(struct yasl_private_display *display, struct x11_su
     struct xkb_compose_state *state = table
         ? xkb_compose_state_new(table, XKB_COMPOSE_STATE_NO_FLAGS) : NULL;
     if (state) {
-        if (d->compose_state) xkb_compose_state_unref(d->compose_state);
-        if (d->compose_table) xkb_compose_table_unref(d->compose_table);
+        if (d->compose.state) xkb_compose_state_unref(d->compose.state);
+        if (d->compose.table) xkb_compose_table_unref(d->compose.table);
         if (d->xkb_context) xkb_context_unref(d->xkb_context);
         d->xkb_context = context;
-        d->compose_table = table;
-        d->compose_state = state;
+        d->compose.table = table;
+        d->compose.state = state;
         int width = 0;
         KeySym *saved = XGetKeyboardMapping(d->native, a, 1, &width);
         assert(saved && width >= 2);

@@ -28,12 +28,6 @@ void surface_update_opaque_region(struct wayland_surface *w)
 
 static const struct wl_buffer_listener buffer_listener;
 
-int device_px(int logical, uint32_t scale_120)
-{
-    int64_t px = ((int64_t)logical * scale_120 + YASL_PRIVATE_SCALE_UNIT / 2) / YASL_PRIVATE_SCALE_UNIT;
-    return px > 0 && px <= INT_MAX ? (int)px : -1;
-}
-
 /* Unclamped device pixels of a logical extent; zero when it is not positive. */
 static int64_t device_extent(int logical, uint32_t scale_120)
 {
@@ -188,24 +182,24 @@ static int apply_pending_geometry_locked(struct wayland_surface *w)
     if (w->popup && !popup_apply_pending_spec(w))
         return -1;
     if (w->parent && !new_popup_spec && old_scale != w->pending_scale_120) {
-        int x = yasl_private_scale_to_logical(w->content.x, old_scale);
-        int y = yasl_private_scale_to_logical(w->content.y, old_scale);
-        int cw = yasl_private_scale_to_logical(w->content.width, old_scale);
-        int ch = yasl_private_scale_to_logical(w->content.height, old_scale);
+        int x = yasl_scale_logical_px(w->content.x, old_scale);
+        int y = yasl_scale_logical_px(w->content.y, old_scale);
+        int cw = yasl_scale_logical_px(w->content.width, old_scale);
+        int ch = yasl_scale_logical_px(w->content.height, old_scale);
         if (cw < 1) cw = 1;
         if (ch < 1) ch = 1;
-        w->content.x = x ? device_px(x, w->pending_scale_120) : 0;
-        w->content.y = y ? device_px(y, w->pending_scale_120) : 0;
-        w->content.width = device_px(cw, w->pending_scale_120);
-        w->content.height = device_px(ch, w->pending_scale_120);
+        w->content.x = yasl_scale_device_px(x, w->pending_scale_120);
+        w->content.y = yasl_scale_device_px(y, w->pending_scale_120);
+        w->content.width = yasl_scale_device_px(cw, w->pending_scale_120);
+        w->content.height = yasl_scale_device_px(ch, w->pending_scale_120);
         if (w->content.x < 0 || w->content.y < 0 ||
             w->content.width <= 0 || w->content.height <= 0)
             return -1;
     }
     if (w->parent && w->req_width > 0 && w->req_height > 0) {
         uint32_t content_scale = new_popup_spec ? w->scale_120 : w->pending_scale_120;
-        int old_content_w = yasl_private_scale_to_logical(w->content.width, content_scale);
-        int old_content_h = yasl_private_scale_to_logical(w->content.height, content_scale);
+        int old_content_w = yasl_scale_logical_px(w->content.width, content_scale);
+        int old_content_h = yasl_scale_logical_px(w->content.height, content_scale);
         if (old_content_w < 1) old_content_w = 1;
         if (old_content_h < 1) old_content_h = 1;
         int64_t logical_w = (int64_t)w->logical_width - old_content_w + w->req_width;
@@ -213,9 +207,9 @@ static int apply_pending_geometry_locked(struct wayland_surface *w)
         if (logical_w <= 0 || logical_h <= 0 || logical_w > INT_MAX || logical_h > INT_MAX)
             return -1;
         int content_w = w->req_width == old_content_w ? w->content.width :
-            device_px(w->req_width, w->pending_scale_120);
+            yasl_scale_device_px(w->req_width, w->pending_scale_120);
         int content_h = w->req_height == old_content_h ? w->content.height :
-            device_px(w->req_height, w->pending_scale_120);
+            yasl_scale_device_px(w->req_height, w->pending_scale_120);
         int64_t device_w = device_extent((int)logical_w, w->pending_scale_120);
         int64_t device_h = device_extent((int)logical_h, w->pending_scale_120);
         if (w->viewport) {
@@ -238,8 +232,8 @@ static int apply_pending_geometry_locked(struct wayland_surface *w)
         w->logical_height = (int)logical_h;
         w->content.width = content_w;
         w->content.height = content_h;
-        int gx = yasl_private_scale_to_logical(w->content.x, content_scale);
-        int gy = yasl_private_scale_to_logical(w->content.y, content_scale);
+        int gx = yasl_scale_logical_px(w->content.x, content_scale);
+        int gy = yasl_scale_logical_px(w->content.y, content_scale);
         xdg_surface_set_window_geometry(w->xdg_surface, gx, gy, w->req_width, w->req_height);
         w->req_width = w->req_height = 0;
     }
@@ -269,8 +263,8 @@ static int apply_pending_geometry_locked(struct wayland_surface *w)
     if (device_w > DEVICE_SIDE_MAX || device_h > DEVICE_SIDE_MAX ||
         (double)device_w * (double)device_h > DEVICE_AREA_MAX) {
         device_size_fit(&device_w, &device_h);
-        logical_w = yasl_private_scale_to_logical((int)device_w, w->pending_scale_120);
-        logical_h = yasl_private_scale_to_logical((int)device_h, w->pending_scale_120);
+        logical_w = yasl_scale_logical_px((int)device_w, w->pending_scale_120);
+        logical_h = yasl_scale_logical_px((int)device_h, w->pending_scale_120);
     }
     int width = popup_width ? popup_width : (int)device_w;
     int height = popup_height ? popup_height : (int)device_h;
@@ -289,7 +283,7 @@ static int apply_pending_geometry_locked(struct wayland_surface *w)
 
     w->scale_120 = w->pending_scale_120;
     if (rescaled) wayland_surface_refresh_cursor(w);
-    w->scale_factor = (double)w->scale_120 / YASL_PRIVATE_SCALE_UNIT;
+    w->scale_factor = yasl_scale_to_double(w->scale_120);
     w->width = width;
     w->height = height;
     w->base.size = (struct yasl_private_vector2i){width, height};
@@ -410,7 +404,7 @@ static void surface_preferred_scale(void *data, struct wl_surface *surface, int3
      * ignore an integer event that equals the ceiling of an active fractional scale. */
     uint32_t cur = w->pending_scale_120 ? w->pending_scale_120 : w->scale_120;
     if (w->frac_scale && cur % YASL_PRIVATE_SCALE_UNIT != 0 &&
-        (cur + YASL_PRIVATE_SCALE_UNIT - 1) / YASL_PRIVATE_SCALE_UNIT == (uint32_t)factor)
+        yasl_scale_ceil_int(cur) == factor)
         return;
     surface_request_scale(w, (uint32_t)factor * YASL_PRIVATE_SCALE_UNIT);
 }

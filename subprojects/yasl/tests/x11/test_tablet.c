@@ -252,7 +252,7 @@ int main(void)
     assert(external.size.x == 640 && external.size.y == 480 && !external.image && !external.pixels);
 
     struct x11_display display = {
-        .base.ops = &yasl_private_x11_backend, .abs_pressure = 10, .abs_tilt_x = 11, .abs_tilt_y = 12,
+        .base.ops = &yasl_x11_backend, .abs_pressure = 10, .abs_tilt_x = 11, .abs_tilt_y = 12,
     };
     struct x11_surface surface = {.base = {.display = &display.base,
         .creation_flags = YASL_PRIVATE_SURFACE_CPU,

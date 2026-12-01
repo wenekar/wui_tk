@@ -12,7 +12,6 @@ uint32_t cocoa_display_caps(const struct cocoa_display *d);
 bool cocoa_display_prepare(struct cocoa_display *d);
 int cocoa_display_wait(struct cocoa_display *d, int timeout_ms);
 void cocoa_display_flush(struct cocoa_display *d);
-int cocoa_display_modifiers(const struct cocoa_display *d);
 bool cocoa_display_drag_start(struct cocoa_display *d, struct cocoa_surface *origin, const struct yasl_private_drag_image *image, const struct yasl_private_drag_listener *l, void *ud);
 struct cocoa_surface *cocoa_surface_create_toplevel(struct cocoa_display *d,
         const struct yasl_private_window_spec *spec, void *graphics_device);

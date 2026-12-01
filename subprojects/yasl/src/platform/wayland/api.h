@@ -11,8 +11,6 @@ void wayland_display_close(struct wayland_display *d);
 uint32_t wayland_display_caps(const struct wayland_display *d);
 bool wayland_display_prepare(struct wayland_display *d);
 void wayland_display_check(struct wayland_display *d);
-void wayland_display_flush(struct wayland_display *d);
-int wayland_display_modifiers(const struct wayland_display *d);
 bool wayland_display_copy_text(struct wayland_display *d, enum yasl_private_selection sel, const char *text);
 bool wayland_display_request_paste(struct wayland_display *d, enum yasl_private_selection sel,
                                    struct wayland_surface *target, uint64_t request_id);

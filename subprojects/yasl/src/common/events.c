@@ -288,10 +288,6 @@ uint64_t yasl_private_events_request_id(struct yasl_private_display *d)
     return ++d->events->request;
 }
 
-uint64_t yasl_private_surface_id(const struct yasl_surface *s) { return s ? s->id : 0; }
-void yasl_private_surface_set_userdata(struct yasl_surface *s, void *ud) { if (s) s->userdata = ud; }
-void *yasl_private_surface_userdata(const struct yasl_surface *s) { return s ? s->userdata : NULL; }
-
 void yasl_private_surface_notify_configure(struct yasl_surface *s, struct yasl_private_geometry geometry)
 {
     uint32_t previous_scale = s->reported_scale;

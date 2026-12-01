@@ -7,6 +7,7 @@
 #include <time.h>
 #include <limits.h>
 
+#include "common/backend.h"
 #include "common/types.h"
 #include "common/private_loop.h"
 #include "common/private_timing.h"

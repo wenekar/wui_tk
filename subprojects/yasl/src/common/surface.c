@@ -381,7 +381,7 @@ yasl_surface *yasl_surface_create(const struct yasl_surface_options *o)
         .tearing = o->tearing,
     };
     yasl_surface *s = o->type == YASL_SURFACE_GL ? create_gl(&spec, attrs, share)
-                                                 : yasl_private_surface_create_toplevel(display, &spec);
+                                                 : yasl_private_create_toplevel(display, &spec, NULL);
     if (!s) {
         int error = errno;
         if (fresh)
@@ -534,21 +534,38 @@ int yasl_surface_request(yasl_surface *s, enum yasl_request request)
 {
     if (!yasl_public_connected(s))
         return -errno;
+    if (s->popup)
+        return yasl_public_error(EINVAL);
+    const struct yasl_backend_ops *ops = s->display->ops;
     switch (request) {
     case YASL_REQUEST_RESTORE: {
         uint32_t state = s->state;
-        errno = 0;
-        bool ok = !(state & YASL_PRIVATE_STATE_FULLSCREEN) || yasl_private_surface_set_fullscreen(s, false);
-        if (ok && (state & YASL_PRIVATE_STATE_MAXIMIZED || !(state & YASL_PRIVATE_STATE_FULLSCREEN)))
-            ok = yasl_private_surface_set_maximized(s, false);
-        return yasl_public_status(ok || yasl_public_fail(errno));
+        if (state & YASL_PRIVATE_STATE_FULLSCREEN) {
+            if (!ops->surface_set_fullscreen)
+                return yasl_public_error(ENOTSUP);
+            int err = STATUS(ops->surface_set_fullscreen(s, false));
+            if (err < 0)
+                return err;
+        }
+        if (state & YASL_PRIVATE_STATE_MAXIMIZED || !(state & YASL_PRIVATE_STATE_FULLSCREEN)) {
+            if (!ops->surface_set_maximized)
+                return yasl_public_error(ENOTSUP);
+            return STATUS(ops->surface_set_maximized(s, false));
+        }
+        return 0;
     }
     case YASL_REQUEST_FULLSCREEN:
-        return STATUS(yasl_private_surface_set_fullscreen(s, true));
+        if (!ops->surface_set_fullscreen)
+            return yasl_public_error(ENOTSUP);
+        return STATUS(ops->surface_set_fullscreen(s, true));
     case YASL_REQUEST_MAXIMIZE:
-        return STATUS(yasl_private_surface_set_maximized(s, true));
+        if (!ops->surface_set_maximized)
+            return yasl_public_error(ENOTSUP);
+        return STATUS(ops->surface_set_maximized(s, true));
     case YASL_REQUEST_MINIMIZE:
-        return STATUS(yasl_private_surface_minimize(s));
+        if (!ops->surface_minimize)
+            return yasl_public_error(ENOTSUP);
+        return STATUS(ops->surface_minimize(s));
     }
     return yasl_public_error(EINVAL);
 }
@@ -557,9 +574,11 @@ int yasl_surface_request_size(yasl_surface *s, int w, int h)
     if (!yasl_public_connected(s))
         return -errno;
     double scale = scale_of(s);
-    if (!size_valid(w, h) || !size_valid((int)ceil(w * scale), (int)ceil(h * scale)))
+    if (s->popup || !size_valid(w, h) || !size_valid((int)ceil(w * scale), (int)ceil(h * scale)))
         return yasl_public_error(EINVAL);
-    return STATUS(yasl_private_surface_set_size(s, (struct yasl_private_vector2i){w, h}));
+    if (!s->display->ops->surface_set_size)
+        return yasl_public_error(ENOTSUP);
+    return STATUS(s->display->ops->surface_set_size(s, (struct yasl_private_vector2i){w, h}));
 }
 int yasl_surface_request_frame(yasl_surface *s)
 {
@@ -567,7 +586,7 @@ int yasl_surface_request_frame(yasl_surface *s)
         return -errno;
     /* Record the request first, so the platform sees it when it decides how to
      * answer the redraw. */
-    yasl_private_surface_request_shown_frame(s);
+    s->frame_requested = true;
     yasl_private_surface_request_frame(s);
     return 0;
 }
@@ -593,7 +612,7 @@ int yasl_surface_set_cursor(yasl_surface *s, enum yasl_cursor cursor)
         return 0;
     if (!s->display->ops->surface_set_cursor)
         return yasl_public_error(ENOTSUP);
-    yasl_private_surface_set_cursor(s, (enum yasl_private_cursor)cursor);
+    s->display->ops->surface_set_cursor(s, (enum yasl_private_cursor)cursor);
     return 0;
 }
 
@@ -601,7 +620,9 @@ int yasl_surface_set_background_color(yasl_surface *s, uint32_t bg)
 {
     if (!yasl_public_surface(s, false))
         return -errno;
-    yasl_private_surface_set_background_color(s, bg);
+    s->bg_color = bg;
+    if (s->display->ops->surface_set_background_color)
+        s->display->ops->surface_set_background_color(s, bg);
     return 0;
 }
 /* Calls the refresh callback of `s`. Returns false when `s` has none or a
@@ -732,7 +753,7 @@ int yasl_surface_set_text_input(yasl_surface *s, const struct yasl_text_input *i
     }
     free(old.surrounding);
     if (active && s->display->ops->surface_set_ime_caret)
-        yasl_private_surface_set_ime_caret(s, caret);
+        s->display->ops->surface_set_ime_caret(s, caret);
     return 0;
 }
 
@@ -888,7 +909,8 @@ int yasl_drag_cancel(void)
 {
     if (!yasl_public_owner())
         return -errno;
-    yasl_private_display_drag_cancel(display);
+    if (display->ops->display_drag_cancel)
+        display->ops->display_drag_cancel(display);
     return 0;
 }
 int yasl_drag_carry(yasl_surface *s, double x, double y)
@@ -896,14 +918,21 @@ int yasl_drag_carry(yasl_surface *s, double x, double y)
     struct yasl_private_rect2i r;
     if (!yasl_public_connected(s) || !logical_rect(s, x, y, 0, 0, &r))
         return -errno;
-    return STATUS(yasl_private_surface_drag_carry(s, (struct yasl_private_vector2i){r.x, r.y}));
+    yasl_private_move_trace(s->display, s, "carry-request", "grab_px=(%d,%d)", r.x, r.y);
+    if (!s->display->ops->surface_drag_carry)
+        return yasl_public_error(ENOTSUP);
+    return STATUS(s->display->ops->surface_drag_carry(s, (struct yasl_private_vector2i){r.x, r.y}));
 }
 int yasl_surface_place_under_pointer(yasl_surface *s, double x, double y)
 {
     struct yasl_private_rect2i r;
     if (!yasl_public_connected(s) || !logical_rect(s, x, y, 0, 0, &r))
         return -errno;
-    return STATUS(yasl_private_surface_place_under_pointer(s, (struct yasl_private_vector2i){r.x, r.y}));
+    yasl_private_move_trace(s->display, s, "place-request", "grab_px=(%d,%d)", r.x, r.y);
+    if (!s->display->ops->surface_place_under_pointer)
+        return yasl_public_error(ENOTSUP);
+    return STATUS(
+        s->display->ops->surface_place_under_pointer(s, (struct yasl_private_vector2i){r.x, r.y}));
 }
 size_t yasl_drop_next_path(const char **cursor, char *out, size_t cap)
 {

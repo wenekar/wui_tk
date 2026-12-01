@@ -7,23 +7,24 @@
 #include <stdlib.h>
 #include <string.h>
 
-static const struct yasl_private_backend_ops *backend_ops(enum yasl_private_backend backend)
+static const struct yasl_backend_ops *backend_ops(enum yasl_private_backend backend)
 {
     switch (backend) {
 #if YASL_HAS_WAYLAND
-    case YASL_PRIVATE_BACKEND_WAYLAND: return &yasl_private_wayland_backend;
+    case YASL_PRIVATE_BACKEND_WAYLAND: return &yasl_wayland_backend;
 #endif
 #if YASL_HAS_X11
-    case YASL_PRIVATE_BACKEND_X11: return &yasl_private_x11_backend;
+    case YASL_PRIVATE_BACKEND_X11: return &yasl_x11_backend;
 #endif
 #if YASL_HAS_COCOA
-    case YASL_PRIVATE_BACKEND_COCOA: return &yasl_private_cocoa_backend;
+    case YASL_PRIVATE_BACKEND_COCOA: return &yasl_cocoa_backend;
 #endif
     default: return NULL;
     }
 }
 
 static void resolve_frame_requests(struct yasl_private_display *d);
+static void surface_clear_timers(struct yasl_surface *s);
 
 /* The display drives the loop it runs on; see struct yasl_private_loop_driver. */
 static bool driver_prepare(void *ud)
@@ -59,7 +60,7 @@ static void driver_deliver(void *ud)
 static struct yasl_private_display *open_backend(enum yasl_private_backend backend,
         struct yasl_loop *loop, const struct yasl_private_display_spec *spec)
 {
-    const struct yasl_private_backend_ops *ops = backend_ops(backend);
+    const struct yasl_backend_ops *ops = backend_ops(backend);
     if (!ops) {
         errno = ENOSYS;
         return NULL;
@@ -114,11 +115,6 @@ struct yasl_private_display *yasl_private_display_open(struct yasl_loop *loop,
 #endif
 }
 
-enum yasl_private_backend yasl_private_display_backend(const struct yasl_private_display *d)
-{
-    return d ? d->ops->type : YASL_PRIVATE_BACKEND_AUTO;
-}
-
 void yasl_private_display_close(struct yasl_private_display *d)
 {
     if (!d || !d->ops->display_close)
@@ -126,34 +122,6 @@ void yasl_private_display_close(struct yasl_private_display *d)
     yasl_private_loop_set_driver(d->loop, NULL);
     yasl_private_events_close(d);
     d->ops->display_close(d);
-}
-
-uint32_t yasl_private_display_caps(const struct yasl_private_display *d)
-{
-    if (!d || !d->ops->display_caps)
-        return 0;
-    return d->ops->display_caps(d);
-}
-
-void yasl_private_display_flush(struct yasl_private_display *d)
-{
-    if (!d || !d->ops->display_flush)
-        return;
-    d->ops->display_flush(d);
-}
-
-int yasl_private_display_modifiers(const struct yasl_private_display *d)
-{
-    if (!d || !d->ops->display_modifiers)
-        return 0;
-    return d->ops->display_modifiers(d);
-}
-
-int yasl_private_display_double_click_ms(const struct yasl_private_display *d)
-{
-    int ms = d && d->ops->display_double_click_ms ? d->ops->display_double_click_ms(d) : 0;
-    /* Reject nonsense from misconfigured settings as well as no answer. */
-    return ms > 0 && ms <= 10000 ? ms : YASL_PRIVATE_DOUBLE_CLICK_MS_DEFAULT;
 }
 
 bool yasl_private_display_drag_start(struct yasl_private_display *d, struct yasl_surface *origin, const struct yasl_private_drag_image *image, const struct yasl_private_drag_listener *l, void *ud)
@@ -173,13 +141,6 @@ bool yasl_private_display_drag_start(struct yasl_private_display *d, struct yasl
     bool ok = d->ops->display_drag_start(d, origin, image, l ? l : &empty, ud);
     if (!ok && !errno) errno = EIO;
     return ok;
-}
-
-void yasl_private_display_drag_cancel(struct yasl_private_display *d)
-{
-    if (!d || !d->ops->display_drag_cancel)
-        return;
-    d->ops->display_drag_cancel(d);
 }
 
 struct yasl_surface *yasl_private_create_toplevel(struct yasl_private_display *d,
@@ -208,12 +169,6 @@ struct yasl_surface *yasl_private_create_toplevel(struct yasl_private_display *d
     if (s)
         s->userdata = spec->userdata;
     return s;
-}
-
-struct yasl_surface *yasl_private_surface_create_toplevel(struct yasl_private_display *d,
-        const struct yasl_private_window_spec *spec)
-{
-    return yasl_private_create_toplevel(d, spec, NULL);
 }
 
 static bool popup_spec_valid(const struct yasl_private_popup_spec *spec)
@@ -279,7 +234,7 @@ void yasl_private_surface_destroy(struct yasl_surface *s)
     s->titlebar_areas = NULL;
     s->titlebar_area_count = 0;
     yasl_private_events_unregister(s);
-    yasl_private_surface_clear_timers(s);
+    surface_clear_timers(s);
     input_queue_clear(&s->input);
     s->display->ops->surface_destroy(s);
 }
@@ -292,25 +247,6 @@ bool yasl_private_surface_in_titlebar_area(const struct yasl_surface *s, double 
             return true;
     }
     return false;
-}
-
-struct yasl_private_display *yasl_private_surface_display(const struct yasl_surface *s)
-{
-    return s ? s->display : NULL;
-}
-
-void yasl_private_surface_set_title(struct yasl_surface *s, const char *title)
-{
-    if (!s || !s->display->ops->surface_set_title)
-        return;
-    s->display->ops->surface_set_title(s, title);
-}
-
-void yasl_private_surface_schedule_redraw(struct yasl_surface *s)
-{
-    if (!s || !s->display->ops->surface_schedule_redraw)
-        return;
-    s->display->ops->surface_schedule_redraw(s);
 }
 
 /* Union of two rects. Both rects lie in [0, INT_MAX], so the result fits in int. */
@@ -381,15 +317,6 @@ bool yasl_private_damage_clip(const struct yasl_private_damage_list *damage,
     return true;
 }
 
-bool yasl_private_surface_read_pixels(struct yasl_surface *s, uint32_t *out, size_t cap,
-                              struct yasl_private_vector2i *size)
-{
-    if (!size) return false;
-    *size = (struct yasl_private_vector2i){0};
-    if (!s || (!out && cap) || !s->display->ops->surface_read_pixels) return false;
-    return s->display->ops->surface_read_pixels(s, out, cap, size);
-}
-
 bool yasl_private_surface_set_pointer_mode(struct yasl_surface *s, enum yasl_private_pointer_mode mode)
 {
     if (!s || (mode != YASL_PRIVATE_POINTER_NORMAL && mode != YASL_PRIVATE_POINTER_RELATIVE)) {
@@ -398,7 +325,7 @@ bool yasl_private_surface_set_pointer_mode(struct yasl_surface *s, enum yasl_pri
     }
     if (mode == s->pointer_mode)
         return true;
-    const struct yasl_private_backend_ops *ops = s->display ? s->display->ops : NULL;
+    const struct yasl_backend_ops *ops = s->display ? s->display->ops : NULL;
     if (!ops || !ops->surface_set_pointer_mode) {
         if (mode == YASL_PRIVATE_POINTER_NORMAL) return true;
         errno = ENOTSUP;
@@ -408,22 +335,6 @@ bool yasl_private_surface_set_pointer_mode(struct yasl_surface *s, enum yasl_pri
         return false;
     s->pointer_mode = mode;
     return true;
-}
-
-struct yasl_private_geometry yasl_private_surface_geometry(const struct yasl_surface *s)
-{
-    if (!s)
-        return (struct yasl_private_geometry){.scale_120 = YASL_PRIVATE_SCALE_UNIT};
-    if (s->scale_120)
-        return (struct yasl_private_geometry){s->size, s->scale_120};
-    if (s->display && s->display->ops && s->display->ops->surface_geometry)
-        return s->display->ops->surface_geometry(s);
-    return (struct yasl_private_geometry){s->size, YASL_PRIVATE_SCALE_UNIT};
-}
-
-uint32_t yasl_private_surface_state(const struct yasl_surface *s)
-{
-    return s ? s->state : 0;
 }
 
 struct yasl_private_timing yasl_private_surface_timing(const struct yasl_surface *s)
@@ -443,80 +354,7 @@ struct yasl_private_timing yasl_private_surface_timing(const struct yasl_surface
     return t;
 }
 
-uint64_t yasl_private_surface_frame_time_ns(struct yasl_surface *s, uint64_t now)
-{
-    if (!s)
-        return 0;
-    if (s->display && s->display->ops && s->display->ops->surface_frame_time_ns)
-        return s->display->ops->surface_frame_time_ns(s, now);
-    return yasl_private_clock_frame_timestamp_ns(&s->clock, now);
-}
-
-void yasl_private_surface_set_cursor(struct yasl_surface *s, enum yasl_private_cursor cursor)
-{
-    if (!s || !s->display->ops->surface_set_cursor)
-        return;
-    s->display->ops->surface_set_cursor(s, cursor);
-}
-
-void yasl_private_surface_set_background_color(struct yasl_surface *s, uint32_t bg)
-{
-    if (!s)
-        return;
-    s->bg_color = bg;
-    if (s->display && s->display->ops->surface_set_background_color)
-        s->display->ops->surface_set_background_color(s, bg);
-}
-
-const char *yasl_private_surface_ime_preedit(const struct yasl_surface *s)
-{
-    if (!s || !s->display->ops->surface_ime_preedit)
-        return 0;
-    return s->display->ops->surface_ime_preedit(s);
-}
-
-bool yasl_private_surface_ime_preedit_cursor(const struct yasl_surface *s, int *begin, int *end)
-{
-    if (!s || !begin || !end || !s->display->ops->surface_ime_preedit_cursor)
-        return 0;
-    return s->display->ops->surface_ime_preedit_cursor(s, begin, end);
-}
-
-void yasl_private_surface_set_ime_caret(struct yasl_surface *s, struct yasl_private_rect2i caret)
-{
-    if (!s || !s->display->ops->surface_set_ime_caret)
-        return;
-    s->display->ops->surface_set_ime_caret(s, caret);
-}
-
-/* Backend operations that may be missing: ENOTSUP when absent, EIO when a backend
- * fails without saying why. */
-#define OPTIONAL_OP(s, op, ...)                                                          \
-    do {                                                                                 \
-        if (!(s)) { errno = EINVAL; return false; }                                      \
-        if (!(s)->display->ops->op) { errno = ENOTSUP; return false; }                   \
-        errno = 0;                                                                       \
-        bool ok_ = (s)->display->ops->op(__VA_ARGS__);                                   \
-        if (!ok_ && !errno) errno = EIO;                                                 \
-        return ok_;                                                                      \
-    } while (0)
-
-bool yasl_private_surface_drag_carry(struct yasl_surface *s, struct yasl_private_vector2i offset)
-{
-    if (s)
-        yasl_private_move_trace(s->display, s, "carry-request", "grab_px=(%d,%d)",
-                                offset.x, offset.y);
-    OPTIONAL_OP(s, surface_drag_carry, s, offset);
-}
-
-bool yasl_private_surface_place_under_pointer(struct yasl_surface *s, struct yasl_private_vector2i at)
-{
-    if (s)
-        yasl_private_move_trace(s->display, s, "place-request", "grab_px=(%d,%d)", at.x, at.y);
-    OPTIONAL_OP(s, surface_place_under_pointer, s, at);
-}
-
-void yasl_private_surface_clear_timers(struct yasl_surface *s)
+static void surface_clear_timers(struct yasl_surface *s)
 {
     if (!s || !s->timers) return;
     struct yasl_loop *loop = s->display ? s->display->loop : NULL;
@@ -583,7 +421,7 @@ struct yasl_loop *yasl_private_display_loop(struct yasl_private_display *d)
 void yasl_private_surface_request_frame(struct yasl_surface *s)
 {
     if (!s || !s->display) return;
-    const struct yasl_private_backend_ops *ops = s->display->ops;
+    const struct yasl_backend_ops *ops = s->display->ops;
     if (ops && ops->surface_wake_frame_request) {
         /* The backend answers the request at its next display callback. Wake
          * that gate only: a raw redraw would answer the request at once. */
@@ -636,7 +474,7 @@ static void resolve_frame_request(struct yasl_surface *s)
     /* The backend answers the request itself while its frame waits, for example
      * at the next display callback. Do not arm the interval fallback then, so
      * one answer serves one request. */
-    const struct yasl_private_backend_ops *ops = s->display->ops;
+    const struct yasl_backend_ops *ops = s->display->ops;
     if (ops->surface_frame_in_flight && ops->surface_frame_in_flight(s))
         return;
     /* Otherwise one frame per refresh interval, counted from the last
@@ -655,11 +493,6 @@ static void resolve_frame_request(struct yasl_surface *s)
     /* Without a timer, an early frame is better than none. */
     if (!s->frame_timer)
         yasl_private_surface_notify_frame_shown(s);
-}
-
-void yasl_private_surface_request_shown_frame(struct yasl_surface *s)
-{
-    s->frame_requested = true;
 }
 
 static void resolve_frame_requests(struct yasl_private_display *d)

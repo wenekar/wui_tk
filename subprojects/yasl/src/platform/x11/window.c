@@ -3,10 +3,13 @@
 #include "common/backend.h"
 #include "common/input.h"
 #include "common/keyboard.h"
+#include "common/scale.h"
 #include "keymap.h"
 #include "common/utf8.h"
 #include "common/timing.h"
 #include "platform/freedesktop/dbus.h"
+#include "platform/linux/egl.h"
+#include "platform/linux/xkb_compose.h"
 
 #include <X11/Xatom.h>
 #include <X11/XKBlib.h>
@@ -16,10 +19,6 @@
 #include <X11/keysym.h>
 #include <X11/extensions/XInput2.h>
 #include <X11/extensions/XShm.h>
-#if YASL_HAS_EGL
-#include <EGL/egl.h>
-#include <EGL/eglext.h>
-#endif
 #if YASL_HAS_VULKAN
 #include <vulkan/vulkan.h>
 #endif
@@ -28,9 +27,7 @@
 #if YASL_HAS_XRANDR
 #include <X11/extensions/Xrandr.h>
 #endif
-#include <locale.h>
 #include <xkbcommon/xkbcommon.h>
-#include <xkbcommon/xkbcommon-compose.h>
 
 #include <assert.h>
 #include <dlfcn.h>
@@ -578,76 +575,6 @@ static inline const struct x11_dl_table *x11_syms(void)
 #endif
 #endif
 
-#if YASL_HAS_EGL
-#define X11_EGL_LIB_SYMS(X) \
-    X(eglBindAPI) \
-    X(eglChooseConfig) \
-    X(eglCreateContext) \
-    X(eglCreateWindowSurface) \
-    X(eglDestroyContext) \
-    X(eglDestroySurface) \
-    X(eglGetConfigAttrib) \
-    X(eglGetCurrentSurface) \
-    X(eglGetDisplay) \
-    X(eglGetProcAddress) \
-    X(eglInitialize) \
-    X(eglMakeCurrent) \
-    X(eglQueryString) \
-    X(eglSwapBuffers) \
-    X(eglSwapInterval) \
-    X(eglTerminate)
-
-struct x11_egl_dl_table {
-    bool ready;
-#define X11_EGL_FIELD(sym) __typeof__(sym) *fn_##sym;
-    X11_EGL_LIB_SYMS(X11_EGL_FIELD)
-#undef X11_EGL_FIELD
-};
-
-static struct x11_egl_dl_table x11_egl_dl;
-static pthread_mutex_t x11_egl_dl_mutex = PTHREAD_MUTEX_INITIALIZER;
-
-static bool x11_egl_load(void)
-{
-    if (__atomic_load_n(&x11_egl_dl.ready, __ATOMIC_ACQUIRE))
-        return true;
-    pthread_mutex_lock(&x11_egl_dl_mutex);
-    if (x11_egl_dl.ready) {
-        pthread_mutex_unlock(&x11_egl_dl_mutex);
-        return true;
-    }
-#define X11_EGL_ENTRY(sym) { #sym, offsetof(struct x11_egl_dl_table, fn_##sym) },
-    static const struct x11_dl_entry entries[] = { X11_EGL_LIB_SYMS(X11_EGL_ENTRY) };
-#undef X11_EGL_ENTRY
-    void *handle = NULL;
-    bool ok = dl_load_table("libEGL.so.1", &handle, &x11_egl_dl,
-                            entries, sizeof(entries) / sizeof(entries[0]));
-    if (!ok)
-        memset(&x11_egl_dl, 0, sizeof(x11_egl_dl));
-    else
-        __atomic_store_n(&x11_egl_dl.ready, true, __ATOMIC_RELEASE);
-    pthread_mutex_unlock(&x11_egl_dl_mutex);
-    return ok;
-}
-
-#define eglBindAPI (x11_egl_dl.fn_eglBindAPI)
-#define eglChooseConfig (x11_egl_dl.fn_eglChooseConfig)
-#define eglCreateContext (x11_egl_dl.fn_eglCreateContext)
-#define eglCreateWindowSurface (x11_egl_dl.fn_eglCreateWindowSurface)
-#define eglDestroyContext (x11_egl_dl.fn_eglDestroyContext)
-#define eglDestroySurface (x11_egl_dl.fn_eglDestroySurface)
-#define eglGetConfigAttrib (x11_egl_dl.fn_eglGetConfigAttrib)
-#define eglGetCurrentSurface (x11_egl_dl.fn_eglGetCurrentSurface)
-#define eglGetDisplay (x11_egl_dl.fn_eglGetDisplay)
-#define eglGetProcAddress (x11_egl_dl.fn_eglGetProcAddress)
-#define eglInitialize (x11_egl_dl.fn_eglInitialize)
-#define eglMakeCurrent (x11_egl_dl.fn_eglMakeCurrent)
-#define eglQueryString (x11_egl_dl.fn_eglQueryString)
-#define eglSwapBuffers (x11_egl_dl.fn_eglSwapBuffers)
-#define eglSwapInterval (x11_egl_dl.fn_eglSwapInterval)
-#define eglTerminate (x11_egl_dl.fn_eglTerminate)
-#endif
-
 #define TEXT_LIMIT (16 * 1024 * 1024)
 /* Largest drop payload, of any type. */
 #define DROP_LIMIT (64 * 1024 * 1024)
@@ -668,8 +595,7 @@ struct x11_surface {
 #if YASL_HAS_EGL
     EGLContext gl_context;
     EGLSurface gl_surface;
-    EGLConfig gl_config;
-    EGLint gl_api;
+    struct yasl_private_gl_options gl_options;
 #endif
     XImage *image;
     uint32_t *pixels;
@@ -786,13 +712,11 @@ struct x11_display {
     Atom brush, airbrush, pencil;
     struct x11_pointer *pointers;
 #if YASL_HAS_EGL
-    EGLDisplay egl;
-    /* The client API of the display's EGL contexts; zero before the first one. */
-    EGLint egl_api;
-#endif
+    struct yasl_linux_egl_display egl;
     /* Serializes EGL use: a render thread swaps while the display thread
      * resizes, destroys a surface, or closes the display. */
     pthread_mutex_t egl_mutex;
+#endif
     Cursor cursors[16];
     struct {
         struct x11_surface *origin;
@@ -824,8 +748,7 @@ struct x11_display {
     uint32_t key_consumed[256];
     uint64_t text_key_id;
     struct xkb_context *xkb_context;
-    struct xkb_compose_table *compose_table;
-    struct xkb_compose_state *compose_state;
+    struct yasl_linux_xkb_compose compose;
     struct x11_surface *compose_surface;
     char compose_preedit[64];
     size_t compose_len;
@@ -850,7 +773,6 @@ struct x11_display {
     bool has_xkb;
     bool lost;
     bool popup_grab; /* The pointer is grabbed for the topmost popup. */
-    bool egl_ready;
     bool vulkan_probed, vulkan_ready;
     /* Latest unaccelerated pointer delta, attached to the next motion. */
     struct yasl_private_vector2d raw_delta;
@@ -858,18 +780,29 @@ struct x11_display {
 };
 
 /* EGL calls on one display are not safe from two threads at once. A render
- * thread may swap buffers while the display thread resizes or destroys a
+ * thread might swap buffers while the display thread resizes or destroys a
  * surface. Returns true when the caller holds the lock. */
 static bool egl_enter(struct x11_display *d, const struct yasl_surface *s)
 {
-    if (!d->egl_ready || !s || s->presenter != YASL_PRIVATE_PRESENTER_GL) return false;
+#if YASL_HAS_EGL
+    if (!d->egl.initialized || !s || s->presenter != YASL_PRIVATE_PRESENTER_GL) return false;
     pthread_mutex_lock(&d->egl_mutex);
     return true;
+#else
+    (void)d;
+    (void)s;
+    return false;
+#endif
 }
 
 static void egl_leave(struct x11_display *d, bool entered)
 {
+#if YASL_HAS_EGL
     if (entered) pthread_mutex_unlock(&d->egl_mutex);
+#else
+    (void)d;
+    (void)entered;
+#endif
 }
 
 static bool place(struct yasl_surface *base, struct yasl_private_vector2i at);
@@ -913,10 +846,9 @@ static uint32_t scale_from_xft_dpi(Display *native)
     char *end = NULL;
     double dpi = value ? strtod(value, &end) : 0;
     if (!value || end == value || !isfinite(dpi) || dpi <= 0) return YASL_PRIVATE_SCALE_UNIT;
-    double scale = dpi / 96.0 * YASL_PRIVATE_SCALE_UNIT;
-    if (scale < YASL_PRIVATE_SCALE_UNIT) scale = YASL_PRIVATE_SCALE_UNIT;
-    if (scale > 4 * YASL_PRIVATE_SCALE_UNIT) scale = 4 * YASL_PRIVATE_SCALE_UNIT;
-    return (uint32_t)lround(scale);
+    double factor = dpi / 96.0;
+    if (factor > 4.0) factor = 4.0;
+    return yasl_scale_from_double(factor);
 }
 
 static unsigned long component(uint32_t color, unsigned long mask)
@@ -1870,14 +1802,10 @@ static void surface_destroy(struct yasl_surface *base)
     s->ime_preedit = NULL;
     if (s->ic) XDestroyIC(s->ic);
 #if YASL_HAS_EGL
-    if (s->gl_context || s->gl_surface) {
+    if (s->gl_context != EGL_NO_CONTEXT || s->gl_surface != EGL_NO_SURFACE) {
         pthread_mutex_lock(&d->egl_mutex);
-        if (d->egl_ready) {
-            if (s->gl_context) eglDestroyContext(d->egl, s->gl_context);
-            if (s->gl_surface) eglDestroySurface(d->egl, s->gl_surface);
-        }
-        s->gl_context = EGL_NO_CONTEXT;
-        s->gl_surface = EGL_NO_SURFACE;
+        yasl_linux_egl_destroy_surface_context(&d->egl, &s->gl_surface, &s->gl_context,
+                                               &s->gl_options);
         pthread_mutex_unlock(&d->egl_mutex);
     }
 #endif
@@ -1943,8 +1871,8 @@ static bool surface_set_size(struct yasl_surface *base, struct yasl_private_vect
     struct x11_surface *s = (struct x11_surface *)base;
     struct x11_display *d = (struct x11_display *)base->display;
     /* The request is logical; the window is sized in device pixels. */
-    struct yasl_private_vector2i px = {yasl_private_scale_to_device(size.x, s->base.scale_120),
-                                       yasl_private_scale_to_device(size.y, s->base.scale_120)};
+    struct yasl_private_vector2i px = {yasl_scale_device_px(size.x, s->base.scale_120),
+                                       yasl_scale_device_px(size.y, s->base.scale_120)};
     if (s->destroyed || s->is_popup || px.x <= 0 || px.y <= 0 ||
         px.x > 32767 || px.y > 32767) {
         errno = EINVAL;
@@ -2026,8 +1954,8 @@ static bool surface_get_position(const struct yasl_surface *base, struct yasl_pr
         errno = ENOTSUP;
         return false;
     }
-    out->x = yasl_private_scale_to_logical(x, s->base.scale_120);
-    out->y = yasl_private_scale_to_logical(y, s->base.scale_120);
+    out->x = yasl_scale_logical_px(x, s->base.scale_120);
+    out->y = yasl_scale_logical_px(y, s->base.scale_120);
     return true;
 }
 
@@ -2229,8 +2157,8 @@ static struct yasl_surface *create_toplevel_visual(struct yasl_private_display *
     s->base.state = (spec->flags & YASL_PRIVATE_SURFACE_UNDECORATED) ? YASL_PRIVATE_STATE_CSD : 0;
     if (spec->flags & YASL_PRIVATE_SURFACE_HIDDEN) s->base.state |= YASL_PRIVATE_STATE_SUSPENDED;
     /* Logical creation sizes become device pixels. */
-    struct yasl_private_vector2i px = {yasl_private_scale_to_device(spec->size.x, d->scale_120),
-                                       yasl_private_scale_to_device(spec->size.y, d->scale_120)};
+    struct yasl_private_vector2i px = {yasl_scale_device_px(spec->size.x, d->scale_120),
+                                       yasl_scale_device_px(spec->size.y, d->scale_120)};
     if (!visual) visual = DefaultVisual(d->native, d->screen);
     if (!depth) depth = DefaultDepth(d->native, d->screen);
     s->visual = visual;
@@ -2316,39 +2244,20 @@ static struct yasl_surface *create_toplevel(struct yasl_private_display *base,
 static bool egl_open(struct x11_display *d)
 {
     pthread_mutex_lock(&d->egl_mutex);
-    bool ok = true;
-    if (!d->egl_ready) {
-        if (!x11_egl_load()) {
-            errno = ENOTSUP;
-            ok = false;
-        } else {
-            d->egl = eglGetDisplay((EGLNativeDisplayType)d->native);
-            EGLint major = 0, minor = 0;
-            if (d->egl == EGL_NO_DISPLAY || !eglInitialize(d->egl, &major, &minor)) {
-                errno = ENOTSUP;
-                ok = false;
-            } else {
-                d->egl_ready = true;
-            }
-        }
+    bool ok = d->egl.initialized;
+    if (!ok) {
+#ifdef EGL_PLATFORM_X11_KHR
+        EGLenum platform = EGL_PLATFORM_X11_KHR;
+#elif defined(EGL_PLATFORM_X11_EXT)
+        EGLenum platform = EGL_PLATFORM_X11_EXT;
+#else
+        EGLenum platform = 0;
+#endif
+        ok = yasl_linux_egl_display_open(&d->egl, platform, d->native);
+        if (!ok) errno = ENOTSUP;
     }
     pthread_mutex_unlock(&d->egl_mutex);
     return ok;
-}
-
-/* ES 1 needs EGL_OPENGL_ES_BIT, ES 2 EGL_OPENGL_ES2_BIT, and ES 3 or later
- * EGL_OPENGL_ES3_BIT_KHR. Desktop GL keeps EGL_OPENGL_BIT. */
-static EGLint renderable_bit(const struct yasl_private_gl_options *options)
-{
-    if (options->api != YASL_PRIVATE_GL_OPENGL_ES) return EGL_OPENGL_BIT;
-    EGLint bit = EGL_OPENGL_ES2_BIT;
-#ifdef EGL_OPENGL_ES_BIT
-    if (options->major < 2) bit = EGL_OPENGL_ES_BIT;
-#endif
-#ifdef EGL_OPENGL_ES3_BIT_KHR
-    if (options->major >= 3) bit = EGL_OPENGL_ES3_BIT_KHR;
-#endif
-    return bit;
 }
 
 /* The caller holds d->egl_mutex, so no other thread can use EGL until the
@@ -2361,79 +2270,8 @@ static struct yasl_surface *create_gl_surface_locked(struct yasl_private_display
     struct yasl_private_gl_options options;
     struct yasl_surface *base_surface = NULL;
     if (!yasl_private_gl_parse_options(attrs, &options)) { errno = EINVAL; goto fail; }
-    const char *extensions = eglQueryString(d->egl, EGL_EXTENSIONS);
-    bool colorspace = extensions && strstr(extensions, "EGL_KHR_gl_colorspace");
-    if (options.srgb && !colorspace) {
+    if (options.srgb && !yasl_linux_egl_has_extension(&d->egl, "EGL_KHR_gl_colorspace")) {
         errno = ENOTSUP;
-        goto fail;
-    }
-    /* One display cannot mix a desktop GL context with a GLES context. */
-    EGLint api = options.api == YASL_PRIVATE_GL_OPENGL_ES ? EGL_OPENGL_ES_API : EGL_OPENGL_API;
-    if (d->egl_api && d->egl_api != api) { errno = ENOTSUP; goto fail; }
-
-    EGLint config_attrs[] = {
-        EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
-        EGL_RENDERABLE_TYPE, renderable_bit(&options),
-        EGL_RED_SIZE, options.red_bits,
-        EGL_GREEN_SIZE, options.green_bits,
-        EGL_BLUE_SIZE, options.blue_bits,
-        EGL_ALPHA_SIZE, options.alpha_bits,
-        EGL_DEPTH_SIZE, options.depth_bits,
-        EGL_STENCIL_SIZE, options.stencil_bits,
-        EGL_SAMPLE_BUFFERS, options.samples > 0 ? 1 : 0,
-        EGL_SAMPLES, options.samples,
-        EGL_NONE,
-    };
-    EGLConfig config = NULL;
-    EGLint count = 0;
-    if (!eglChooseConfig(d->egl, config_attrs, &config, 1, &count) || !count) {
-        errno = ENOTSUP;
-        goto fail;
-    }
-    if (!eglBindAPI(api)) { errno = ENOTSUP; goto fail; }
-    EGLint visual_id = 0, depth = 0;
-    if (!eglGetConfigAttrib(d->egl, config, EGL_NATIVE_VISUAL_ID, &visual_id) ||
-        !eglGetConfigAttrib(d->egl, config, EGL_BUFFER_SIZE, &depth)) {
-        errno = ENODEV;
-        goto fail;
-    }
-    XVisualInfo visual_query = {.visualid = (VisualID)visual_id};
-    int visual_count = 0;
-    XVisualInfo *visual_info = XGetVisualInfo(d->native, VisualIDMask, &visual_query, &visual_count);
-    if (!visual_info || !visual_count) {
-        if (visual_info) XFree(visual_info);
-        errno = ENODEV;
-        goto fail;
-    }
-    Visual *visual = visual_info[0].visual;
-    depth = visual_info[0].depth;
-    struct yasl_private_window_spec gl_spec = *spec;
-    gl_spec.external_gpu = true;
-    gl_spec.flags &= ~YASL_PRIVATE_SURFACE_CPU;
-    base_surface = create_toplevel_visual(base, &gl_spec, visual, depth,
-                                          YASL_PRIVATE_PRESENTER_GL);
-    XFree(visual_info);
-    if (!base_surface) {
-        errno = ENODEV;
-        goto fail;
-    }
-    struct x11_surface *s = (struct x11_surface *)base_surface;
-    s->gl_config = config;
-    s->gl_api = api;
-    /* Tearing bypasses the refresh, so it asks EGL for immediate swaps. */
-    s->swap_interval = spec->tearing ? 0 : 1;
-    EGLint surface_attrs[3] = {EGL_GL_COLORSPACE_KHR,
-        options.srgb ? EGL_GL_COLORSPACE_SRGB_KHR : EGL_GL_COLORSPACE_LINEAR_KHR, EGL_NONE};
-    s->gl_surface = eglCreateWindowSurface(d->egl, config,
-                    (EGLNativeWindowType)s->window, colorspace ? surface_attrs : NULL);
-    if (s->gl_surface == EGL_NO_SURFACE && options.srgb && colorspace) {
-        /* Some drivers refuse an sRGB window surface; linear is the fallback. */
-        surface_attrs[1] = EGL_GL_COLORSPACE_LINEAR_KHR;
-        s->gl_surface = eglCreateWindowSurface(d->egl, config,
-                        (EGLNativeWindowType)s->window, surface_attrs);
-    }
-    if (s->gl_surface == EGL_NO_SURFACE) {
-        errno = ENODEV;
         goto fail;
     }
     EGLContext share_context = EGL_NO_CONTEXT;
@@ -2446,35 +2284,48 @@ static struct yasl_surface *create_gl_surface_locked(struct yasl_private_display
         }
         share_context = shared->gl_context;
     }
-    EGLint context_attrs[12];
-    EGLint n = 0;
-    if (options.api == YASL_PRIVATE_GL_OPENGL_ES) {
-        context_attrs[n++] = EGL_CONTEXT_CLIENT_VERSION;
-        context_attrs[n++] = options.major;
-    } else {
-        context_attrs[n++] = EGL_CONTEXT_MAJOR_VERSION;
-        context_attrs[n++] = options.major;
-        context_attrs[n++] = EGL_CONTEXT_MINOR_VERSION;
-        context_attrs[n++] = options.minor;
-        if (options.profile != YASL_PRIVATE_GL_ANY) {
-            context_attrs[n++] = EGL_CONTEXT_OPENGL_PROFILE_MASK_KHR;
-            context_attrs[n++] = options.profile == YASL_PRIVATE_GL_CORE ?
-                EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT_KHR : EGL_CONTEXT_OPENGL_COMPATIBILITY_PROFILE_BIT_KHR;
-        }
-        EGLint context_flags = (options.debug ? EGL_CONTEXT_OPENGL_DEBUG_BIT_KHR : 0) |
-            (options.forward_compat ? EGL_CONTEXT_OPENGL_FORWARD_COMPATIBLE_BIT_KHR : 0);
-        if (context_flags) {
-            context_attrs[n++] = EGL_CONTEXT_FLAGS_KHR;
-            context_attrs[n++] = context_flags;
-        }
+    EGLConfig config = NULL;
+    EGLint visual_id = 0;
+    if (!yasl_linux_egl_choose_config(&d->egl, &options, &config, &visual_id)) {
+        errno = ENOTSUP;
+        goto fail;
     }
-    context_attrs[n] = EGL_NONE;
-    s->gl_context = eglCreateContext(d->egl, config, share_context, context_attrs);
+    XVisualInfo visual_query = {.visualid = (VisualID)visual_id};
+    int visual_count = 0;
+    XVisualInfo *visual_info = XGetVisualInfo(d->native, VisualIDMask, &visual_query, &visual_count);
+    if (!visual_info || !visual_count) {
+        if (visual_info) XFree(visual_info);
+        errno = ENODEV;
+        goto fail;
+    }
+    Visual *visual = visual_info[0].visual;
+    int depth = visual_info[0].depth;
+    struct yasl_private_window_spec gl_spec = *spec;
+    gl_spec.external_gpu = true;
+    gl_spec.flags &= ~YASL_PRIVATE_SURFACE_CPU;
+    base_surface = create_toplevel_visual(base, &gl_spec, visual, depth,
+                                          YASL_PRIVATE_PRESENTER_GL);
+    XFree(visual_info);
+    if (!base_surface) {
+        errno = ENODEV;
+        goto fail;
+    }
+    struct x11_surface *s = (struct x11_surface *)base_surface;
+    s->gl_options = options;
+    /* Tearing bypasses the refresh, so it asks EGL for immediate swaps. */
+    s->swap_interval = spec->tearing ? 0 : 1;
+    errno = 0;
+    s->gl_surface = yasl_linux_egl_create_window_surface(
+        &d->egl, config, &options, (void *)(uintptr_t)s->window);
+    if (s->gl_surface == EGL_NO_SURFACE) {
+        if (!errno) errno = ENODEV;
+        goto fail;
+    }
+    s->gl_context = yasl_linux_egl_create_context(&d->egl, config, &options, share_context);
     if (s->gl_context == EGL_NO_CONTEXT) {
         errno = ENOTSUP;
         goto fail;
     }
-    d->egl_api = api;
     pthread_mutex_unlock(&d->egl_mutex);
     return base_surface;
 
@@ -2492,7 +2343,7 @@ static struct yasl_surface *create_gl_surface(struct yasl_private_display *base,
     struct x11_display *d = (struct x11_display *)base;
     if (!egl_open(d)) return NULL;
     pthread_mutex_lock(&d->egl_mutex);
-    if (!d->egl_ready) {
+    if (!d->egl.initialized) {
         pthread_mutex_unlock(&d->egl_mutex);
         errno = ENOTSUP;
         return NULL;
@@ -2507,17 +2358,17 @@ static bool gl_make_current(struct yasl_private_display *base, struct yasl_surfa
     bool ok = false;
     if (!surface) {
         /* Without EGL there is no context to detach. */
-        ok = !d->egl_ready || eglMakeCurrent(d->egl, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT) == EGL_TRUE;
+        ok = yasl_linux_egl_make_current(&d->egl, EGL_NO_SURFACE, EGL_NO_CONTEXT, NULL);
     } else {
         struct x11_surface *s = (struct x11_surface *)surface;
-        if (!d->egl_ready) {
+        if (!d->egl.initialized) {
             errno = ENOTSUP;
         } else if (surface->display != base || s->base.presenter != YASL_PRIVATE_PRESENTER_GL ||
-                   !s->gl_context) {
+                   s->gl_context == EGL_NO_CONTEXT) {
             errno = EINVAL;
-        } else if (eglBindAPI(s->gl_api) &&
-                   eglMakeCurrent(d->egl, s->gl_surface, s->gl_surface, s->gl_context) == EGL_TRUE) {
-            eglSwapInterval(d->egl, s->swap_interval);
+        } else if (yasl_linux_egl_make_current(&d->egl, s->gl_surface, s->gl_context,
+                                               &s->gl_options)) {
+            yasl_linux_egl_swap_interval(&d->egl, s->swap_interval);
             ok = true;
         }
     }
@@ -2530,10 +2381,10 @@ static yasl_private_gl_proc gl_get_proc_address(struct yasl_private_display *bas
     struct x11_display *d = (struct x11_display *)base;
     if (!name || !d) return NULL;
     pthread_mutex_lock(&d->egl_mutex);
-    bool ready = d->egl_ready;
+    bool ready = d->egl.initialized;
     pthread_mutex_unlock(&d->egl_mutex);
-    if (!ready || !__atomic_load_n(&x11_egl_dl.ready, __ATOMIC_ACQUIRE)) return NULL;
-    return (yasl_private_gl_proc)eglGetProcAddress(name);
+    if (!ready) return NULL;
+    return yasl_linux_egl_get_proc_address(name);
 }
 
 static bool gl_swap_interval(struct yasl_private_display *base, struct yasl_surface *surface, int interval)
@@ -2544,16 +2395,17 @@ static bool gl_swap_interval(struct yasl_private_display *base, struct yasl_surf
         errno = EINVAL;
         return false;
     }
-    if (!d->egl_ready) {
+    pthread_mutex_lock(&d->egl_mutex);
+    if (!d->egl.initialized) {
+        pthread_mutex_unlock(&d->egl_mutex);
         errno = ENOTSUP;
         return false;
     }
-    pthread_mutex_lock(&d->egl_mutex);
     s->swap_interval = interval;
     /* EGL applies the interval to the calling thread's draw surface, so apply it now
      * only when this surface is current here; otherwise gl_make_current applies it. */
-    bool ok = eglGetCurrentSurface(EGL_DRAW) != s->gl_surface ||
-              eglSwapInterval(d->egl, interval) == EGL_TRUE;
+    bool ok = !yasl_linux_egl_is_current_surface(s->gl_surface) ||
+              yasl_linux_egl_swap_interval(&d->egl, interval);
     pthread_mutex_unlock(&d->egl_mutex);
     return ok;
 }
@@ -2567,10 +2419,11 @@ static bool gl_swap_buffers(struct yasl_private_display *base, struct yasl_surfa
         return false;
     }
     pthread_mutex_lock(&d->egl_mutex);
-    bool ok = d->egl_ready && eglSwapBuffers(d->egl, s->gl_surface);
+    bool ready = d->egl.initialized;
+    bool ok = ready && yasl_linux_egl_swap_buffers(&d->egl, s->gl_surface);
     pthread_mutex_unlock(&d->egl_mutex);
     if (!ok) {
-        if (!d->egl_ready) errno = ENOTSUP;
+        if (!ready) errno = ENOTSUP;
         return false;
     }
     s->presented = true;
@@ -3303,32 +3156,9 @@ static void refresh_keyboard(struct x11_display *d)
     XkbFreeKeyboard(keyboard, XkbAllComponentsMask, True);
 }
 
-/* The mark that a dead key adds to a composition. A dead key has no Unicode
- * value, so the preedit shows the mark instead of a character. */
-static const char *dead_key_text(xkb_keysym_t sym)
-{
-    switch (sym) {
-    case XKB_KEY_dead_grave: return "`";
-    case XKB_KEY_dead_acute: return "´";
-    case XKB_KEY_dead_circumflex: return "^";
-    case XKB_KEY_dead_tilde: return "~";
-    case XKB_KEY_dead_macron: return "¯";
-    case XKB_KEY_dead_breve: return "˘";
-    case XKB_KEY_dead_abovedot: return "˙";
-    case XKB_KEY_dead_diaeresis: return "¨";
-    case XKB_KEY_dead_abovering: return "˚";
-    case XKB_KEY_dead_doubleacute: return "˝";
-    case XKB_KEY_dead_caron: return "ˇ";
-    case XKB_KEY_dead_cedilla: return "¸";
-    case XKB_KEY_dead_ogonek: return "˛";
-    case XKB_KEY_dead_belowdot: return "̣";
-    default: return NULL;
-    }
-}
-
 static void compose_reset(struct x11_display *d, bool notify)
 {
-    if (d->compose_state) xkb_compose_state_reset(d->compose_state);
+    yasl_linux_xkb_compose_reset(&d->compose);
     if (notify && d->composing && d->compose_surface && !d->compose_surface->destroyed)
         yasl_private_surface_notify_composition(&d->compose_surface->base, NULL, -1, -1);
     d->composing = false;
@@ -3346,44 +3176,67 @@ static void compose_append(struct x11_display *d, const char *text)
     d->compose_preedit[d->compose_len] = '\0';
 }
 
-/* The effect of feeding one key to the compose state. */
-enum compose_result { COMPOSE_NONE, COMPOSE_STARTED, COMPOSE_COMMITTED, COMPOSE_CANCELLED };
-
-/* The key releases no text while a compose sequence runs. Returns the compose
- * status that the caller must report. */
-static enum compose_result compose_key(struct x11_surface *s, xkb_keysym_t sym,
-                                       xkb_keysym_t *composed)
+/* Allocates a heap buffer into *text_out only when a composed UTF-8 string
+ * exceeds local_cap; the caller frees *text_out when it differs from local. */
+static enum yasl_linux_compose_status compose_key(struct x11_surface *s, xkb_keysym_t sym,
+                                                  char *local, size_t local_cap,
+                                                  char **text_out, size_t *len_out,
+                                                  xkb_keysym_t *composed)
 {
     struct x11_display *d = (struct x11_display *)s->base.display;
-    if (!d->compose_state || sym == NoSymbol) return COMPOSE_NONE;
-    if (xkb_compose_state_feed(d->compose_state, sym) != XKB_COMPOSE_FEED_ACCEPTED)
-        return COMPOSE_NONE;
-    switch (xkb_compose_state_get_status(d->compose_state)) {
-    case XKB_COMPOSE_COMPOSING: {
-        const char *text = dead_key_text(sym);
+    size_t composed_len = 0;
+    xkb_keysym_t composed_sym = XKB_KEY_NoSymbol;
+    enum yasl_linux_compose_status status = yasl_linux_xkb_compose_feed(
+        &d->compose, sym, local, local_cap, &composed_len, &composed_sym);
+    switch (status) {
+    case YASL_LINUX_COMPOSE_COMPOSING: {
+        const char *text = yasl_linux_dead_key_mark(sym);
         char utf8[8] = {0};
         if (!text) {
-            int len = xkb_keysym_to_utf8(sym, utf8, sizeof(utf8));
-            text = len > 1 ? utf8 : NULL;
+            size_t n = yasl_linux_keysym_to_utf8(sym, utf8, sizeof(utf8));
+            text = n > 0 ? utf8 : NULL;
         }
         compose_append(d, text);
         d->composing = true;
         d->compose_surface = s;
         yasl_private_surface_notify_composition(&s->base, d->compose_preedit, -1, -1);
-        return COMPOSE_STARTED;
+        return YASL_LINUX_COMPOSE_COMPOSING;
     }
-    case XKB_COMPOSE_COMPOSED:
-        *composed = xkb_compose_state_get_one_sym(d->compose_state);
+    case YASL_LINUX_COMPOSE_COMPOSED:
+        if (composed_len >= local_cap && composed_len < TEXT_LIMIT) {
+            char *heap = malloc(composed_len + 1);
+            if (heap) {
+                size_t got = yasl_linux_xkb_compose_utf8(&d->compose, heap, composed_len + 1);
+                if (got > 0 && got <= composed_len) {
+                    *text_out = heap;
+                    *len_out = got;
+                } else {
+                    free(heap);
+                    *len_out = 0;
+                }
+            } else {
+                *len_out = 0;
+            }
+        } else if (composed_len > 0 && composed_len < local_cap) {
+            *len_out = composed_len;
+        } else {
+            *len_out = 0;
+        }
+        if (*len_out == 0 && composed_sym != XKB_KEY_NoSymbol)
+            *len_out = yasl_linux_keysym_to_utf8(composed_sym, local, local_cap);
+        *composed = composed_sym;
         compose_reset(d, false);
         yasl_private_surface_notify_composition(&s->base, NULL, -1, -1);
-        return COMPOSE_COMMITTED;
-    case XKB_COMPOSE_CANCELLED:
+        return YASL_LINUX_COMPOSE_COMPOSED;
+    case YASL_LINUX_COMPOSE_CANCELLED:
         compose_reset(d, false);
         yasl_private_surface_notify_composition(&s->base, NULL, -1, -1);
-        return COMPOSE_CANCELLED;
+        return YASL_LINUX_COMPOSE_CANCELLED;
     default:
-        compose_reset(d, false);
-        return COMPOSE_NONE;
+        /* Ignored modifiers return NOTHING while keeping the active sequence alive. */
+        if (d->composing && yasl_linux_xkb_compose_status(&d->compose) == YASL_LINUX_COMPOSE_NOTHING)
+            compose_reset(d, false);
+        return YASL_LINUX_COMPOSE_NOTHING;
     }
 }
 
@@ -3411,48 +3264,47 @@ static void key_event(struct x11_surface *s, XKeyEvent *key, bool repeat)
     enum yasl_key_text text_input = YASL_KEY_TEXT_NONE;
     uint32_t consumed_mods = 0;
     bool composing = false, composed = false;
+    char local[128];
+    char *text = local;
+    size_t len = 0;
     if (key->type == KeyPress) {
         if (++d->text_key_id == 0) ++d->text_key_id;
         key_id = d->text_key_id;
         if (!repeat) {
             xkb_keysym_t composed_sym = XKB_KEY_NoSymbol;
-            enum compose_result result = compose_key(s, (xkb_keysym_t)sym, &composed_sym);
-            if (result == COMPOSE_STARTED) {
+            enum yasl_linux_compose_status result = compose_key(
+                s, (xkb_keysym_t)sym, local, sizeof(local), &text, &len, &composed_sym);
+            if (result == YASL_LINUX_COMPOSE_COMPOSING) {
                 composing = true;
                 text_input = YASL_KEY_TEXT_COMPOSITION;
-            } else if (result == COMPOSE_COMMITTED) {
+            } else if (result == YASL_LINUX_COMPOSE_COMPOSED) {
                 composed = true;
-                sym = (KeySym)composed_sym;
+                if (composed_sym != XKB_KEY_NoSymbol)
+                    sym = (KeySym)composed_sym;
                 /* The key that completes a composition owns it, like Cocoa. */
                 text_input = YASL_KEY_TEXT_COMPOSITION;
-            } else if (result == COMPOSE_CANCELLED) {
+            } else if (result == YASL_LINUX_COMPOSE_CANCELLED) {
                 composing = true;
                 text_input = YASL_KEY_TEXT_COMPOSITION;
             }
         }
     }
-    char local[128];
-    char *text = local;
-    int len = 0;
-    if (key->type == KeyPress && !composing) {
-        if (composed) {
-            int written = xkb_keysym_to_utf8((xkb_keysym_t)sym, local, sizeof(local));
-            len = written > 0 ? written - 1 : 0;
-        } else if (s->ic) {
+    if (key->type == KeyPress && !composing && !composed) {
+        if (s->ic) {
             Status status;
-            len = Xutf8LookupString(s->ic, key, local, sizeof(local), &sym, &status);
-            if (status == XBufferOverflow && len > 0 && len < TEXT_LIMIT) {
-                text = malloc((size_t)len + 1);
-                if (text) len = Xutf8LookupString(s->ic, key, text, len + 1, &sym, &status);
-                else len = 0;
+            int got = Xutf8LookupString(s->ic, key, local, sizeof(local), &sym, &status);
+            if (status == XBufferOverflow && got > 0 && got < TEXT_LIMIT) {
+                text = malloc((size_t)got + 1);
+                if (text) got = Xutf8LookupString(s->ic, key, text, got + 1, &sym, &status);
+                else got = 0;
             }
-            if (status != XLookupChars && status != XLookupBoth) len = 0;
+            if (status != XLookupChars && status != XLookupBoth) got = 0;
+            len = got > 0 ? (size_t)got : 0;
         } else {
             /* XLookupString's bytes are Latin-1. Use its modifier-aware keysym
              * and encode UTF-8 even when no input method is available. */
             XLookupString(key, local, sizeof(local), &sym, NULL);
-            len = xkb_keysym_to_utf8((xkb_keysym_t)sym, local, sizeof(local));
-            len = len > 0 ? len - 1 : 0; /* xkb includes the terminating NUL. */
+            len = yasl_linux_keysym_to_utf8((xkb_keysym_t)sym, local, sizeof(local));
         }
     }
     /* An Alt that did not change the produced character is a shortcut
@@ -3501,7 +3353,7 @@ static void key_event(struct x11_surface *s, XKeyEvent *key, bool repeat)
     if (typing || (text_char && !ctrl_like && text_input == YASL_KEY_TEXT_COMPOSITION)) {
         struct yasl_private_event event = {.type = YASL_PRIVATE_EVENT_TEXT};
         event.text.text_key_id = key_id;
-        push(s, event, text, (size_t)len);
+        push(s, event, text, len);
     }
     if (text != local) free(text);
 }
@@ -4114,11 +3966,10 @@ static bool net_workarea(struct x11_display *d, struct yasl_monitor_screen_area 
 static void monitor_extent(struct yasl_monitor_info *m, const XRRMonitorInfo *mi,
                            uint32_t scale_120)
 {
-    if (!scale_120) scale_120 = YASL_PRIVATE_SCALE_UNIT;
-    m->x = yasl_private_scale_to_logical(mi->x, scale_120);
-    m->y = yasl_private_scale_to_logical(mi->y, scale_120);
-    m->width = yasl_private_scale_to_logical(mi->width, scale_120);
-    m->height = yasl_private_scale_to_logical(mi->height, scale_120);
+    m->x = yasl_scale_logical_px(mi->x, scale_120);
+    m->y = yasl_scale_logical_px(mi->y, scale_120);
+    m->width = yasl_scale_logical_px(mi->width, scale_120);
+    m->height = yasl_scale_logical_px(mi->height, scale_120);
     m->work_x = m->x;
     m->work_y = m->y;
     m->work_width = m->width;
@@ -4149,16 +4000,16 @@ static int display_monitors(struct yasl_private_display *base,
         m->physical_width_mm = mi->mwidth;
         m->physical_height_mm = mi->mheight;
         m->primary = mi->primary != 0;
-        m->scale = (double)d->scale_120 / (double)YASL_PRIVATE_SCALE_UNIT;
+        m->scale = yasl_scale_to_double(d->scale_120);
         if (mi->mwidth > 0)
             m->dpi = (double)mi->width * 25.4 / (double)mi->mwidth;
         if (has_area) {
-            int left = m->x > yasl_private_scale_to_logical(area.x, d->scale_120) ?
-                       m->x : yasl_private_scale_to_logical(area.x, d->scale_120);
-            int top = m->y > yasl_private_scale_to_logical(area.y, d->scale_120) ?
-                      m->y : yasl_private_scale_to_logical(area.y, d->scale_120);
-            int area_right = yasl_private_scale_to_logical(area.x + area.width, d->scale_120);
-            int area_bottom = yasl_private_scale_to_logical(area.y + area.height, d->scale_120);
+            int area_left = yasl_scale_logical_px(area.x, d->scale_120);
+            int area_top = yasl_scale_logical_px(area.y, d->scale_120);
+            int left = m->x > area_left ? m->x : area_left;
+            int top = m->y > area_top ? m->y : area_top;
+            int area_right = yasl_scale_logical_px(area.x + area.width, d->scale_120);
+            int area_bottom = yasl_scale_logical_px(area.y + area.height, d->scale_120);
             int right = (m->x + m->width < area_right) ? m->x + m->width : area_right;
             int bottom = (m->y + m->height < area_bottom) ? m->y + m->height : area_bottom;
             if (right > left && bottom > top) {
@@ -4219,7 +4070,7 @@ static struct yasl_private_display *display_open(struct yasl_loop *loop,
     struct x11_display *d = calloc(1, sizeof(*d));
     if (!d) return NULL;
     if (!x11_load_syms()) { free(d); errno = ENODEV; return NULL; }
-    d->base.ops = &yasl_private_x11_backend;
+    d->base.ops = &yasl_x11_backend;
     /* GL rendering threads call Xlib, so it must be thread-safe before the first connection. */
     static bool threads_ready;
     if (!threads_ready) {
@@ -4305,13 +4156,9 @@ static struct yasl_private_display *display_open(struct yasl_loop *loop,
         return NULL;
     }
     d->im = XOpenIM(d->native, NULL, NULL, NULL);
-    d->xkb_context = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
-    const char *locale = setlocale(LC_CTYPE, NULL);
-    if (d->xkb_context && locale)
-        d->compose_table = xkb_compose_table_new_from_locale(d->xkb_context, locale,
-                                                             XKB_COMPOSE_COMPILE_NO_FLAGS);
-    if (d->compose_table)
-        d->compose_state = xkb_compose_state_new(d->compose_table, XKB_COMPOSE_STATE_NO_FLAGS);
+    d->xkb_context = yasl_linux_xkb_context_new();
+    if (d->xkb_context)
+        yasl_linux_xkb_compose_init(&d->compose, d->xkb_context);
     d->selection_window = XCreateSimpleWindow(d->native,
             RootWindow(d->native, d->screen), 0, 0, 1, 1, 0, 0, 0);
 #define ATOM(field, name) d->field = XInternAtom(d->native, name, False)
@@ -4344,39 +4191,36 @@ static struct yasl_private_display *display_open(struct yasl_loop *loop,
     ATOM(xdnd_action_copy, "XdndActionCopy");
     ATOM(xdnd_type_list, "XdndTypeList");
 #undef ATOM
+    int fail_errno = 0;
     if (d->loop) {
         d->watch = yasl_loop_add_fd(d->loop, ConnectionNumber(d->native), POLLIN, ready, &d->base);
         if (d->watch < 0) {
-            if (d->im) XCloseIM(d->im);
-            if (d->compose_state) xkb_compose_state_unref(d->compose_state);
-            if (d->compose_table) xkb_compose_table_unref(d->compose_table);
-            if (d->xkb_context) xkb_context_unref(d->xkb_context);
-            XDestroyWindow(d->native, d->selection_window);
-            XCloseDisplay(d->native);
-            display_unregister(d);
-            free(d->app_id);
-            if (d->owns_loop) yasl_loop_destroy(d->loop);
-            free(d);
-            return NULL;
+            fail_errno = errno;
+            goto fail;
         }
     }
+#if YASL_HAS_EGL
     int mutex_error = pthread_mutex_init(&d->egl_mutex, NULL);
     if (mutex_error) {
-        if (d->watch > 0) yasl_loop_del_fd(d->loop, d->watch);
-        if (d->im) XCloseIM(d->im);
-        if (d->compose_state) xkb_compose_state_unref(d->compose_state);
-        if (d->compose_table) xkb_compose_table_unref(d->compose_table);
-        if (d->xkb_context) xkb_context_unref(d->xkb_context);
-        XDestroyWindow(d->native, d->selection_window);
-        XCloseDisplay(d->native);
-        display_unregister(d);
-        free(d->app_id);
-        if (d->owns_loop) yasl_loop_destroy(d->loop);
-        free(d);
-        errno = mutex_error;
-        return NULL;
+        fail_errno = mutex_error;
+        goto fail;
     }
+#endif
     return &d->base;
+
+fail:
+    if (d->watch > 0) yasl_loop_del_fd(d->loop, d->watch);
+    if (d->im) XCloseIM(d->im);
+    yasl_linux_xkb_compose_destroy(&d->compose);
+    if (d->xkb_context) xkb_context_unref(d->xkb_context);
+    XDestroyWindow(d->native, d->selection_window);
+    XCloseDisplay(d->native);
+    display_unregister(d);
+    free(d->app_id);
+    if (d->owns_loop) yasl_loop_destroy(d->loop);
+    free(d);
+    if (fail_errno) errno = fail_errno;
+    return NULL;
 }
 
 static void display_close(struct yasl_private_display *base)
@@ -4393,19 +4237,15 @@ static void display_close(struct yasl_private_display *base)
         d->base.loop = NULL;
     }
     if (d->im) XCloseIM(d->im);
-    if (d->compose_state) xkb_compose_state_unref(d->compose_state);
-    if (d->compose_table) xkb_compose_table_unref(d->compose_table);
+    yasl_linux_xkb_compose_destroy(&d->compose);
     if (d->xkb_context) xkb_context_unref(d->xkb_context);
     clear_pointers(d);
 #if YASL_HAS_EGL
-    if (d->egl_ready) {
-        pthread_mutex_lock(&d->egl_mutex);
-        eglTerminate(d->egl);
-        d->egl_ready = false;
-        pthread_mutex_unlock(&d->egl_mutex);
-    }
-#endif
+    pthread_mutex_lock(&d->egl_mutex);
+    yasl_linux_egl_display_close(&d->egl);
+    pthread_mutex_unlock(&d->egl_mutex);
     pthread_mutex_destroy(&d->egl_mutex);
+#endif
     for (size_t i = 0; i < sizeof(d->cursors) / sizeof(d->cursors[0]); i++) {
         if (d->cursors[i]) {
             if (!d->lost) XFreeCursor(d->native, d->cursors[i]);
@@ -4548,13 +4388,11 @@ static void schedule_redraw(struct yasl_surface *base)
     }
 }
 
-static struct yasl_private_display *surface_display(const struct yasl_surface *s) { return s->display; }
 static struct yasl_private_geometry geometry(const struct yasl_surface *s)
 {
     const struct x11_surface *x = (const struct x11_surface *)s;
     return (struct yasl_private_geometry){x->size, x->base.scale_120};
 }
-static int mods(const struct yasl_private_display *d) { return (int)((const struct x11_display *)d)->mods; }
 static void *native_display(struct yasl_private_display *d) { return ((struct x11_display *)d)->native; }
 static void *native_surface(struct yasl_surface *s) { return (void *)(uintptr_t)((struct x11_surface *)s)->window; }
 
@@ -4567,11 +4405,6 @@ static struct yasl_private_timing timing(const struct yasl_surface *base)
         .source = s->clock.source};
     yasl_private_clock_resize_stats(&s->clock, &t.resize);
     return t;
-}
-
-static uint64_t frame_time(struct yasl_surface *s, uint64_t now)
-{
-    return yasl_private_clock_frame_timestamp_ns(&((struct x11_surface *)s)->clock, now);
 }
 
 static void cursor(struct yasl_surface *base, enum yasl_private_cursor cursor)
@@ -4927,7 +4760,7 @@ static bool ime_preedit_cursor(const struct yasl_surface *base, int *begin, int 
     return true;
 }
 
-const struct yasl_private_backend_ops yasl_private_x11_backend = {
+const struct yasl_backend_ops yasl_x11_backend = {
 #if YASL_HAS_EGL
     .surface_create_gl = create_gl_surface,
     .gl_make_current = gl_make_current,
@@ -4941,8 +4774,6 @@ const struct yasl_private_backend_ops yasl_private_x11_backend = {
     .display_caps = caps,
     .display_prepare = prepare,
     .display_check = check,
-    .display_flush = flush,
-    .display_modifiers = mods,
     .display_copy_text = copy_text,
     .display_request_paste = request_paste,
     .display_drag_start = drag_start,
@@ -4956,7 +4787,6 @@ const struct yasl_private_backend_ops yasl_private_x11_backend = {
     .surface_set_fullscreen = surface_set_fullscreen,
     .surface_set_maximized = surface_set_maximized,
     .surface_minimize = surface_minimize,
-    .surface_display = surface_display,
     .surface_set_title = set_title,
     .surface_schedule_redraw = schedule_redraw,
     .surface_cpu_acquire = cpu_acquire,
@@ -4964,7 +4794,6 @@ const struct yasl_private_backend_ops yasl_private_x11_backend = {
     .surface_cpu_discard = cpu_discard,
     .surface_geometry = geometry,
     .surface_timing = timing,
-    .surface_frame_time_ns = frame_time,
     .surface_set_cursor = cursor,
     .surface_set_pointer_mode = surface_set_pointer_mode,
     .surface_drag_carry = drag_carry,
