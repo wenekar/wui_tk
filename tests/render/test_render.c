@@ -204,6 +204,69 @@ static void test_gpu_fallback_texture_and_retirement(wui_tk_gpu_context *ctx) {
     wui_tk_scene_destroy(&scene);
 }
 
+/* Two images whose pool indices differ by the dynamic slot span prefer the same texture slot.
+ * The resolver must move the later image to a free slot so both quads sample their own image. */
+static void test_gpu_texture_slot_collision(wui_tk_gpu_context *ctx) {
+    const uint32_t span = WUI_TK_TEX_SLOT_PROGRAM_MONITOR - WUI_TK_TEX_SLOT_FIRST_DYNAMIC;
+    uint8_t red_px[4] = { 220u, 30u, 40u, 255u };
+    uint8_t blue_px[4] = { 30u, 60u, 210u, 255u };
+    wui_tk_image_desc red_desc = {
+        .width = 1u,
+        .height = 1u,
+        .format = WUI_TK_IMAGE_FORMAT_RGBA8,
+        .pixels = wui_tk_bytes_from(red_px, sizeof(red_px)),
+    };
+    wui_tk_image_desc blue_desc = red_desc;
+    blue_desc.pixels = wui_tk_bytes_from(blue_px, sizeof(blue_px));
+
+    wui_tk_image_handle red = wui_tk_gpu_create_image(ctx, &red_desc);
+    assert(!wui_tk_image_handle_is_nil(red));
+
+    /* Allocate until an image lands span indices after red; free-list holes come first. */
+    enum { MAX_FILLERS = 256 };
+    wui_tk_image_handle fillers[MAX_FILLERS];
+    uint32_t filler_count = 0u;
+    wui_tk_image_handle blue = wui_tk_image_handle_nil();
+    while (filler_count < MAX_FILLERS) {
+        wui_tk_image_handle h = wui_tk_gpu_create_image(ctx, &blue_desc);
+        assert(!wui_tk_image_handle_is_nil(h));
+        if (h.index == red.index + span) {
+            blue = h;
+            break;
+        }
+        fillers[filler_count++] = h;
+    }
+    assert(!wui_tk_image_handle_is_nil(blue));
+
+    wui_tk_scene scene = {0};
+    assert(wui_tk_scene_reset(&scene, wui_tk_rect2f_make(0.0f, 0.0f, 64.0f, 32.0f)) == WUI_TK_OK);
+    assert(wui_tk_scene_add_image(
+        &scene, wui_tk_rect2f_make(0.0f, 0.0f, 32.0f, 32.0f),
+        red, wui_tk_rect2f_make(0.0f, 0.0f, 1.0f, 1.0f),
+        wui_tk_rgb(255, 255, 255), 0.0f, false) == WUI_TK_OK);
+    assert(wui_tk_scene_add_image(
+        &scene, wui_tk_rect2f_make(32.0f, 0.0f, 32.0f, 32.0f),
+        blue, wui_tk_rect2f_make(0.0f, 0.0f, 1.0f, 1.0f),
+        wui_tk_rgb(255, 255, 255), 0.0f, false) == WUI_TK_OK);
+
+    uint8_t buf[64 * 32 * 4];
+    memset(buf, 0, sizeof(buf));
+    wui_tk_color clear = wui_tk_rgb(0, 0, 0);
+    assert(wui_tk_gpu_render_offscreen(ctx, &scene, 64u, 32u, 1.0f, clear, buf, sizeof(buf)) == WUI_TK_OK);
+    assert_pixel_near(buf, 64u, 16u, 16u, 220, 30, 40, 255, 1);
+    assert_pixel_near(buf, 64u, 48u, 16u, 30, 60, 210, 255, 1);
+
+    wui_tk_scene_destroy(&scene);
+    wui_tk_gpu_retire_image(ctx, red);
+    wui_tk_gpu_retire_image(ctx, blue);
+    for (uint32_t i = 0u; i < filler_count; i++) {
+        wui_tk_gpu_retire_image(ctx, fillers[i]);
+    }
+    assert(wui_tk_gpu_wait_serial(ctx, wui_tk_gpu_submitted_serial(ctx), UINT64_MAX));
+    wui_tk_gpu_collect_retirements(ctx);
+    assert(wui_tk_gpu_pending_retirement_count(ctx) == 0u);
+}
+
 static void test_gpu_offscreen_smoke_and_stability(wui_tk_gpu_context *ctx) {
     const uint32_t W = 320u;
     const uint32_t H = 180u;
@@ -857,6 +920,7 @@ int main(void) {
         assert(wui_tk_gpu_backend(sw_ctx) == WUI_TK_GPU_BACKEND_VULKAN);
         assert(wui_tk_gpu_is_software(sw_ctx));
         test_gpu_fallback_texture_and_retirement(sw_ctx);
+        test_gpu_texture_slot_collision(sw_ctx);
         test_ui_texture_lifecycle_and_gpu_sync(sw_ctx);
         test_gpu_offscreen_smoke_and_stability(sw_ctx);
         test_sequence1_12px_bold_gpu_crispness_and_capture(sw_ctx);
@@ -872,6 +936,7 @@ int main(void) {
     assert(ctx != NULL);
     assert(!wui_tk_str_is_empty(wui_tk_gpu_description(ctx)));
     test_gpu_fallback_texture_and_retirement(ctx);
+    test_gpu_texture_slot_collision(ctx);
     test_ui_texture_lifecycle_and_gpu_sync(ctx);
     test_gpu_offscreen_smoke_and_stability(ctx);
     test_sequence1_12px_bold_gpu_crispness_and_capture(ctx);

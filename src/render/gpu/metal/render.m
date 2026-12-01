@@ -760,10 +760,16 @@ static wui_tk_status render_into_texture(
         ctx->late_latch_fn(ctx->late_latch_user, &mut, frame_time_ms);
     }
 
+    /* Every slot defaults to the 1x1 white fallback. An image takes its preferred dynamic slot
+     * unless another image already holds it, and then the first free slot in [1, 31], as the
+     * Vulkan resolver does; slot 0 stays reserved. */
     id<MTLTexture> tex_array[WUI_TK_MTL_TEXTURE_ARRAY_COUNT];
+    bool slot_locked[WUI_TK_MTL_TEXTURE_ARRAY_COUNT];
     for (uint32_t i = 0u; i < WUI_TK_MTL_TEXTURE_ARRAY_COUNT; i++) {
         tex_array[i] = ctx->fallback_white;
+        slot_locked[i] = false;
     }
+    slot_locked[0] = true;
     for (uint32_t i = 0u; i < inst_count; i++) {
         wui_tk_instance *inst = &ctx->scratch_instances[i];
         if (wui_tk_unpack_primitive_kind(inst->kind_and_corners) != WUI_TK_PRIM_TEXTURED) {
@@ -774,9 +780,23 @@ static wui_tk_status render_into_texture(
             uint8_t resolved = 0u;
             if (idx < ctx->image_slots_cap && ctx->image_slots[idx].live &&
                 ctx->image_slots[idx].texture != nil) {
-                resolved = (uint8_t)(WUI_TK_TEX_SLOT_FIRST_DYNAMIC +
-                                     ((idx - 1u) % (WUI_TK_TEX_SLOT_PROGRAM_MONITOR - WUI_TK_TEX_SLOT_FIRST_DYNAMIC)));
-                tex_array[resolved] = ctx->image_slots[idx].texture;
+                id<MTLTexture> tex = ctx->image_slots[idx].texture;
+                uint8_t pref = (uint8_t)(WUI_TK_TEX_SLOT_FIRST_DYNAMIC +
+                                         ((idx - 1u) % (WUI_TK_TEX_SLOT_PROGRAM_MONITOR - WUI_TK_TEX_SLOT_FIRST_DYNAMIC)));
+                if (!slot_locked[pref] || tex_array[pref] == tex) {
+                    resolved = pref;
+                } else {
+                    for (uint8_t s = 1u; s < WUI_TK_MTL_TEXTURE_ARRAY_COUNT; s++) {
+                        if (!slot_locked[s] || tex_array[s] == tex) {
+                            resolved = s;
+                            break;
+                        }
+                    }
+                }
+                if (resolved != 0u) {
+                    slot_locked[resolved] = true;
+                    tex_array[resolved] = tex;
+                }
             }
             inst->easing_and_texture = wui_tk_pack_easing_and_texture(
                 wui_tk_unpack_easing(inst->easing_and_texture), resolved);
