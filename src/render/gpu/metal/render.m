@@ -60,10 +60,19 @@ typedef struct wui_tk_mtl_image_slot {
     uint64_t wait_event_value;
     uint32_t width;
     uint32_t height;
+    uint64_t wait_queued_serial;
     bool live;
     bool external;
     bool wait_pending;
 } wui_tk_mtl_image_slot;
+
+/* Scene instances [first_instance, first_instance + instance_count) draw with one set of
+ * texture bindings; a scene that samples more distinct images than the slots hold takes several. */
+typedef struct wui_tk_mtl_draw_batch {
+    uint32_t first_instance;
+    uint32_t instance_count;
+    id<MTLTexture> textures[WUI_TK_MTL_TEXTURE_ARRAY_COUNT];
+} wui_tk_mtl_draw_batch;
 
 typedef struct wui_tk_mtl_retired_image {
     uint64_t retire_after_serial;
@@ -126,6 +135,10 @@ struct wui_tk_gpu_context {
     uint32_t scratch_transforms_cap;
     wui_tk_xform *scratch_xforms;
     uint32_t scratch_xforms_cap;
+    wui_tk_mtl_draw_batch *scratch_batches;
+    uint32_t scratch_batches_cap;
+    uint32_t *scratch_waits;
+    uint32_t scratch_waits_cap;
 
 #ifdef WUI_TK_ENABLE_CELL_GRID
     struct wui_tk_mtl_grid_state *grid;
@@ -381,6 +394,8 @@ static void mtl_gpu_destroy(wui_tk_gpu_context *ctx) {
     free(ctx->scratch_instances);
     free(ctx->scratch_transforms);
     free(ctx->scratch_xforms);
+    free(ctx->scratch_batches);
+    free(ctx->scratch_waits);
     free(ctx);
 }
 
@@ -802,6 +817,96 @@ wui_tk_status wui_tk_gpu_target_resize(
     return WUI_TK_OK;
 }
 
+/* Starts draw batch *count at first_instance with every slot on the white fallback and only slot 0
+ * reserved. Returns NULL when the batch list cannot grow. */
+static wui_tk_mtl_draw_batch *begin_draw_batch(
+    wui_tk_gpu_context *ctx, uint32_t *count, uint32_t first_instance, bool *slot_locked) {
+    if (!WUI_TK_GROW(ctx->scratch_batches, ctx->scratch_batches_cap, *count + 1u)) {
+        return NULL;
+    }
+    wui_tk_mtl_draw_batch *batch = &ctx->scratch_batches[(*count)++];
+    batch->first_instance = first_instance;
+    batch->instance_count = 0u;
+    for (uint32_t i = 0u; i < WUI_TK_MTL_TEXTURE_ARRAY_COUNT; i++) {
+        batch->textures[i] = ctx->fallback_white;
+        slot_locked[i] = false;
+    }
+    slot_locked[0] = true;
+    return batch;
+}
+
+/* Returns the slot of batch that tex can take: pref when it is free or already holds tex, as the
+ * Vulkan resolver does, otherwise the first such slot in [1, 31], or 0 when every slot holds
+ * another texture. */
+static uint8_t find_texture_slot(
+    const wui_tk_mtl_draw_batch *batch, const bool *slot_locked, uint8_t pref, id<MTLTexture> tex) {
+    if (!slot_locked[pref] || batch->textures[pref] == tex) {
+        return pref;
+    }
+    for (uint8_t s = 1u; s < WUI_TK_MTL_TEXTURE_ARRAY_COUNT; s++) {
+        if (!slot_locked[s] || batch->textures[s] == tex) {
+            return s;
+        }
+    }
+    return 0u;
+}
+
+/* Points every textured instance that names an image index at a slot of its draw batch. When
+ * every slot of the batch holds another texture, the batch ends before the instance and a new
+ * one starts there, so draw order is kept and a scene may sample any number of images. External
+ * images with a pending event wait are listed once each in scratch_waits. An index that is not
+ * live draws the white fallback in slot 0. Returns false when scratch storage cannot grow. */
+static bool resolve_scene_textures(
+    wui_tk_gpu_context *ctx, uint32_t inst_count, uint64_t serial,
+    uint32_t *out_batch_count, uint32_t *out_wait_count) {
+    bool slot_locked[WUI_TK_MTL_TEXTURE_ARRAY_COUNT];
+    uint32_t batch_count = 0u;
+    uint32_t wait_count = 0u;
+    wui_tk_mtl_draw_batch *batch = begin_draw_batch(ctx, &batch_count, 0u, slot_locked);
+    if (!batch) {
+        return false;
+    }
+    for (uint32_t i = 0u; i < inst_count; i++) {
+        wui_tk_instance *inst = &ctx->scratch_instances[i];
+        if (wui_tk_unpack_primitive_kind(inst->kind_and_corners) != WUI_TK_PRIM_TEXTURED ||
+            inst->anim_duration_ms != 0u || inst->anim_start_ms == 0u) {
+            continue;
+        }
+        uint32_t idx = inst->anim_start_ms;
+        uint8_t resolved = 0u;
+        if (idx < ctx->image_slots_cap && ctx->image_slots[idx].live &&
+            ctx->image_slots[idx].texture != nil) {
+            wui_tk_mtl_image_slot *img = &ctx->image_slots[idx];
+            uint8_t pref = (uint8_t)(WUI_TK_TEX_SLOT_FIRST_DYNAMIC +
+                                     ((idx - 1u) % (WUI_TK_TEX_SLOT_PROGRAM_MONITOR - WUI_TK_TEX_SLOT_FIRST_DYNAMIC)));
+            resolved = find_texture_slot(batch, slot_locked, pref, img->texture);
+            if (resolved == 0u) {
+                batch->instance_count = i - batch->first_instance;
+                batch = begin_draw_batch(ctx, &batch_count, i, slot_locked);
+                if (!batch) {
+                    return false;
+                }
+                resolved = pref;
+            }
+            slot_locked[resolved] = true;
+            batch->textures[resolved] = img->texture;
+            if (img->wait_pending && img->wait_queued_serial != serial) {
+                if (!WUI_TK_GROW(ctx->scratch_waits, ctx->scratch_waits_cap, wait_count + 1u)) {
+                    return false;
+                }
+                ctx->scratch_waits[wait_count++] = idx;
+                img->wait_queued_serial = serial;
+            }
+        }
+        inst->easing_and_texture = wui_tk_pack_easing_and_texture(
+            wui_tk_unpack_easing(inst->easing_and_texture), resolved);
+    }
+    batch->instance_count = inst_count - batch->first_instance;
+    *out_batch_count = batch_count;
+    *out_wait_count = wait_count;
+    return true;
+}
+
 static wui_tk_status render_into_texture(
     wui_tk_gpu_context *ctx, const wui_tk_scene *scene, id<MTLTexture> target_tex,
     id<MTLRenderPipelineState> pipe, uint32_t width, uint32_t height,
@@ -840,59 +945,11 @@ static wui_tk_status render_into_texture(
         ctx->late_latch_fn(ctx->late_latch_user, &mut, frame_time_ms);
     }
 
-    /* Every slot defaults to the 1x1 white fallback. An image takes its preferred dynamic slot
-     * unless another image already holds it, and then the first free slot in [1, 31], as the
-     * Vulkan resolver does; slot 0 stays reserved. External images this frame samples whose
-     * event wait is still pending are collected for one wait each before the render pass. */
-    id<MTLTexture> tex_array[WUI_TK_MTL_TEXTURE_ARRAY_COUNT];
-    bool slot_locked[WUI_TK_MTL_TEXTURE_ARRAY_COUNT];
-    uint32_t wait_images[WUI_TK_MTL_TEXTURE_ARRAY_COUNT];
+    uint32_t batch_count = 0u;
     uint32_t wait_count = 0u;
-    for (uint32_t i = 0u; i < WUI_TK_MTL_TEXTURE_ARRAY_COUNT; i++) {
-        tex_array[i] = ctx->fallback_white;
-        slot_locked[i] = false;
-    }
-    slot_locked[0] = true;
-    for (uint32_t i = 0u; i < inst_count; i++) {
-        wui_tk_instance *inst = &ctx->scratch_instances[i];
-        if (wui_tk_unpack_primitive_kind(inst->kind_and_corners) != WUI_TK_PRIM_TEXTURED) {
-            continue;
-        }
-        if (inst->anim_duration_ms == 0u && inst->anim_start_ms != 0u) {
-            uint32_t idx = inst->anim_start_ms;
-            uint8_t resolved = 0u;
-            if (idx < ctx->image_slots_cap && ctx->image_slots[idx].live &&
-                ctx->image_slots[idx].texture != nil) {
-                id<MTLTexture> tex = ctx->image_slots[idx].texture;
-                uint8_t pref = (uint8_t)(WUI_TK_TEX_SLOT_FIRST_DYNAMIC +
-                                         ((idx - 1u) % (WUI_TK_TEX_SLOT_PROGRAM_MONITOR - WUI_TK_TEX_SLOT_FIRST_DYNAMIC)));
-                if (!slot_locked[pref] || tex_array[pref] == tex) {
-                    resolved = pref;
-                } else {
-                    for (uint8_t s = 1u; s < WUI_TK_MTL_TEXTURE_ARRAY_COUNT; s++) {
-                        if (!slot_locked[s] || tex_array[s] == tex) {
-                            resolved = s;
-                            break;
-                        }
-                    }
-                }
-                if (resolved != 0u) {
-                    slot_locked[resolved] = true;
-                    tex_array[resolved] = tex;
-                    if (ctx->image_slots[idx].wait_pending) {
-                        uint32_t w = 0u;
-                        while (w < wait_count && wait_images[w] != idx) {
-                            w++;
-                        }
-                        if (w == wait_count && wait_count < WUI_TK_MTL_TEXTURE_ARRAY_COUNT) {
-                            wait_images[wait_count++] = idx;
-                        }
-                    }
-                }
-            }
-            inst->easing_and_texture = wui_tk_pack_easing_and_texture(
-                wui_tk_unpack_easing(inst->easing_and_texture), resolved);
-        }
+    if (!resolve_scene_textures(ctx, inst_count, serial, &batch_count, &wait_count)) {
+        dispatch_semaphore_signal(slot->ready);
+        return WUI_TK_ERR_OUT_OF_MEMORY;
     }
 
     size_t inst_bytes = (inst_count > 0u ? (size_t)inst_count : 1u) * sizeof(wui_tk_instance);
@@ -970,7 +1027,7 @@ static wui_tk_status render_into_texture(
 
     id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
     for (uint32_t w = 0u; w < wait_count; w++) {
-        wui_tk_mtl_image_slot *img = &ctx->image_slots[wait_images[w]];
+        wui_tk_mtl_image_slot *img = &ctx->image_slots[ctx->scratch_waits[w]];
         [cb encodeWaitForEvent:img->wait_event value:img->wait_event_value];
         img->wait_pending = false;
     }
@@ -995,11 +1052,19 @@ static wui_tk_status render_into_texture(
         [enc setFragmentBuffer:peak_buf offset:0u atIndex:2u];
         [enc setFragmentBytes:&push length:sizeof(push) atIndex:3u];
         [enc setFragmentTexture:(ctx->glyph_atlas ? ctx->glyph_atlas : ctx->fallback_r8) atIndex:0u];
-        [enc setFragmentTextures:tex_array withRange:NSMakeRange(1u, WUI_TK_MTL_TEXTURE_ARRAY_COUNT)];
         [enc setFragmentTexture:(ctx->glyph_atlas_rgba ? ctx->glyph_atlas_rgba : ctx->fallback_rgba_zero) atIndex:33u];
         [enc setFragmentSamplerState:ctx->linear_sampler atIndex:0u];
-        [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0u vertexCount:4u
-              instanceCount:inst_count];
+        /* [[instance_id]] includes the base instance, so each batch reads its own instances. */
+        for (uint32_t b = 0u; b < batch_count; b++) {
+            const wui_tk_mtl_draw_batch *batch = &ctx->scratch_batches[b];
+            if (batch->instance_count == 0u) {
+                continue;
+            }
+            [enc setFragmentTextures:batch->textures
+                           withRange:NSMakeRange(1u, WUI_TK_MTL_TEXTURE_ARRAY_COUNT)];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0u vertexCount:4u
+                  instanceCount:batch->instance_count baseInstance:batch->first_instance];
+        }
     }
     [enc endEncoding];
 

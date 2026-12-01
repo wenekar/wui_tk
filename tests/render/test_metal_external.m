@@ -414,6 +414,72 @@ static void test_external_slot_collision(wui_tk_gpu_context *ctx, id<MTLDevice> 
     drain_retirements(ctx);
 }
 
+static uint8_t many_color(uint32_t i, uint32_t channel) {
+    return channel == 0u ? (uint8_t)(10u + 6u * i)
+         : channel == 1u ? (uint8_t)(250u - 5u * i)
+                         : (uint8_t)((37u * i + 11u) % 256u);
+}
+
+/* More distinct images than the 31 dynamic texture slots in one scene, the last one an external
+ * preview, as a host draws many thumbnails before the monitor. Each must keep its own color, and
+ * a quad drawn after the slots ran out must still land on top of the earlier ones. */
+static void test_more_images_than_slots(wui_tk_gpu_context *ctx, id<MTLDevice> dev) {
+    enum { OWNED = 40, COLS = 10, CELL = 8, GRID_W = COLS * CELL, GRID_H = 6 * CELL };
+    static uint8_t buf[GRID_W * GRID_H * 4];
+    wui_tk_image_handle owned[OWNED];
+    for (uint32_t i = 0u; i < OWNED; i++) {
+        uint8_t px[4] = { many_color(i, 0u), many_color(i, 1u), many_color(i, 2u), 255u };
+        wui_tk_image_desc d = {
+            .width = 1u,
+            .height = 1u,
+            .format = WUI_TK_IMAGE_FORMAT_RGBA8,
+            .pixels = wui_tk_bytes_from(px, sizeof(px)),
+        };
+        owned[i] = wui_tk_gpu_create_image(ctx, &d);
+        assert(!wui_tk_image_handle_is_nil(owned[i]));
+    }
+    wui_tk_image_handle preview;
+    @autoreleasepool {
+        id<MTLTexture> tex = new_solid_texture(dev, 3u, 128u, 255u);
+        preview = register_texture(ctx, tex, nil, 0u);
+        assert(!wui_tk_image_handle_is_nil(preview));
+        [tex release];
+    }
+
+    wui_tk_scene scene = {0};
+    assert(wui_tk_scene_reset(&scene, wui_tk_rect2f_make(0.0f, 0.0f, GRID_W, GRID_H)) == WUI_TK_OK);
+    for (uint32_t i = 0u; i <= OWNED; i++) {
+        wui_tk_image_handle h = i < OWNED ? owned[i] : preview;
+        assert(wui_tk_scene_add_image(
+            &scene, wui_tk_rect2f_make((float)((i % COLS) * CELL), (float)((i / COLS) * CELL), CELL, CELL),
+            h, wui_tk_rect2f_make(0.0f, 0.0f, 1.0f, 1.0f),
+            wui_tk_rgb(255, 255, 255), 0.0f, false) == WUI_TK_OK);
+    }
+    assert(wui_tk_scene_add_image(
+        &scene, wui_tk_rect2f_make(0.0f, 0.0f, CELL / 2, CELL), owned[5],
+        wui_tk_rect2f_make(0.0f, 0.0f, 1.0f, 1.0f), wui_tk_rgb(255, 255, 255), 0.0f, false) == WUI_TK_OK);
+
+    @autoreleasepool {
+        assert(wui_tk_gpu_render_offscreen(
+            ctx, &scene, GRID_W, GRID_H, 1.0f, wui_tk_rgb(0, 0, 0), buf, sizeof(buf)) == WUI_TK_OK);
+    }
+    for (uint32_t i = 1u; i < OWNED; i++) {
+        assert_pixel_near(buf, GRID_W, (i % COLS) * CELL + CELL / 2, (i / COLS) * CELL + CELL / 2,
+                          many_color(i, 0u), many_color(i, 1u), many_color(i, 2u), 255, 1);
+    }
+    assert_pixel_near(buf, GRID_W, (OWNED % COLS) * CELL + CELL / 2, (OWNED / COLS) * CELL + CELL / 2,
+                      3, 128, 255, 255, 1);
+    assert_pixel_near(buf, GRID_W, 2u, CELL / 2, many_color(5u, 0u), many_color(5u, 1u), many_color(5u, 2u), 255, 1);
+    assert_pixel_near(buf, GRID_W, 6u, CELL / 2, many_color(0u, 0u), many_color(0u, 1u), many_color(0u, 2u), 255, 1);
+
+    wui_tk_scene_destroy(&scene);
+    for (uint32_t i = 0u; i < OWNED; i++) {
+        wui_tk_gpu_retire_image(ctx, owned[i]);
+    }
+    wui_tk_gpu_retire_image(ctx, preview);
+    drain_retirements(ctx);
+}
+
 static void expect_rejected(wui_tk_gpu_context *ctx, const wui_tk_external_metal_image_desc *desc) {
     @autoreleasepool {
         assert(wui_tk_image_handle_is_nil(wui_tk_gpu_register_external_metal(ctx, desc)));
@@ -585,6 +651,7 @@ int main(void) {
         test_external_draw_and_retire(ctx, dev);
         test_external_wait_event(ctx, dev);
         test_external_slot_collision(ctx, dev);
+        test_more_images_than_slots(ctx, dev);
         test_external_rejects_invalid(ctx, dev);
         test_entry_points_drain_their_pools(ctx, dev);
 

@@ -194,6 +194,10 @@ static bool prepare_scene_buffers(wui_tk_gpu_context *ctx, wui_tk_vk_frame_slot 
     }
     slot_locked[0] = true;
 
+    /* One frame binds at most 31 textures: an image that finds every slot taken falls back to the
+     * white texture in slot 0. The Metal backend splits the draw into batches with their own
+     * bindings instead (resolve_scene_textures in metal/render.m); port that here once it can be
+     * tested on Vulkan. */
     for (uint32_t i = 0u; i < inst_count; i++) {
         wui_tk_instance *inst = &ctx->scratch_instances[i];
         if (wui_tk_unpack_primitive_kind(inst->kind_and_corners) != WUI_TK_PRIM_TEXTURED) {
