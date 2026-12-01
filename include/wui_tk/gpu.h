@@ -113,13 +113,19 @@ typedef struct wui_tk_external_vk_image_desc {
 
 /* Borrowed external Metal texture descriptor for zero-copy preview sampling.
  * metal_texture is a 2D id<MTLTexture> created on the context's MTLDevice with
- * MTLTextureUsageShaderRead. Only single-plane formats that sample as texture2d<float> work, and
- * an sRGB pixel format is linearised on sampling, so pass a non-sRGB texture such as
- * MTLPixelFormatBGRA8Unorm holding sRGB-encoded values. wait_event is an optional
- * id<MTLSharedEvent> (any id<MTLEvent> of the same device) that the first frame sampling the
- * texture waits on until it reaches wait_event_value; NULL means the contents are ready.
+ * MTLTextureUsageShaderRead. Only single-plane formats that sample as texture2d<float> work:
+ * depth, stencil, and integer (Uint/Sint) formats are rejected. An sRGB pixel format is
+ * linearised on sampling, so pass a non-sRGB texture such as MTLPixelFormatBGRA8Unorm holding
+ * sRGB-encoded values. wait_event is an optional id<MTLSharedEvent> (any id<MTLEvent> of the same
+ * device) that the first frame sampling the texture waits on until it reaches wait_event_value;
+ * NULL means the contents are ready. flags and reserved must be zero.
  * wui_tk retains metal_texture and wait_event, so the caller may release its own references at
- * any time. flags and reserved must be zero. */
+ * any time. Retaining the texture does not keep its backing store alive for textures from
+ * CVMetalTextureCache: keep the CVMetalTextureRef or CVPixelBuffer alive until the handle is
+ * retired and the frames submitted before the retire have completed. Before a producer writes
+ * into the texture again after retiring its handle, wait until wui_tk_gpu_completed_serial()
+ * reaches the wui_tk_gpu_submitted_serial() value read at the retire, for example with
+ * wui_tk_gpu_wait_serial(). */
 typedef struct wui_tk_external_metal_image_desc {
     void *metal_texture;
     uint32_t width;
@@ -229,8 +235,9 @@ WUI_TK_EXPORT wui_tk_image_handle wui_tk_gpu_register_external_vk(
  * texture and wait event after wui_tk_gpu_retire_image() once the GPU has finished the frames
  * submitted before the retire. A frame that waits on an event never signaled stalls the context.
  * Returns {0, 0} when ctx is not using Metal, when desc, metal_texture, width, or height is NULL
- * or zero, when the texture is not a shader-readable 2D texture of the context's device, or when
- * wait_event reports another device. */
+ * or zero, when flags or reserved is not zero, when the texture is not a shader-readable 2D
+ * texture of the context's device or has a depth, stencil, or integer format, or when wait_event
+ * reports another device. */
 WUI_TK_EXPORT wui_tk_image_handle wui_tk_gpu_register_external_metal(
     wui_tk_gpu_context *ctx, const wui_tk_external_metal_image_desc *desc);
 

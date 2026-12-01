@@ -619,9 +619,62 @@ wui_tk_image_handle wui_tk_gpu_register_external_vk(
     return wui_tk_image_handle_nil();
 }
 
+/* Returns true when a texture of fmt samples as texture2d<float>, which the scene shader needs;
+ * depth, stencil, and integer formats do not. The switch only compares values, so enumerators
+ * that are newer than the deployment target or deprecated are listed without availability
+ * checks. */
+static bool mtl_format_samples_as_float(MTLPixelFormat fmt) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#pragma clang diagnostic ignored "-Wunguarded-availability"
+#pragma clang diagnostic ignored "-Wunguarded-availability-new"
+    switch (fmt) {
+    case MTLPixelFormatInvalid:
+    case MTLPixelFormatR8Uint:
+    case MTLPixelFormatR8Sint:
+    case MTLPixelFormatR16Uint:
+    case MTLPixelFormatR16Sint:
+    case MTLPixelFormatRG8Uint:
+    case MTLPixelFormatRG8Sint:
+    case MTLPixelFormatR32Uint:
+    case MTLPixelFormatR32Sint:
+    case MTLPixelFormatRG16Uint:
+    case MTLPixelFormatRG16Sint:
+    case MTLPixelFormatRGBA8Uint:
+    case MTLPixelFormatRGBA8Sint:
+    case MTLPixelFormatRGB10A2Uint:
+    case MTLPixelFormatRG32Uint:
+    case MTLPixelFormatRG32Sint:
+    case MTLPixelFormatRGBA16Uint:
+    case MTLPixelFormatRGBA16Sint:
+    case MTLPixelFormatRGBA32Uint:
+    case MTLPixelFormatRGBA32Sint:
+#if defined(__MAC_27_0) && __MAC_OS_X_VERSION_MAX_ALLOWED >= __MAC_27_0
+    case MTLPixelFormatRGB8Uint:
+    case MTLPixelFormatRGB8Sint:
+    case MTLPixelFormatRGB16Uint:
+    case MTLPixelFormatRGB16Sint:
+    case MTLPixelFormatRGB32Uint:
+    case MTLPixelFormatRGB32Sint:
+#endif
+    case MTLPixelFormatDepth16Unorm:
+    case MTLPixelFormatDepth32Float:
+    case MTLPixelFormatStencil8:
+    case MTLPixelFormatDepth24Unorm_Stencil8:
+    case MTLPixelFormatDepth32Float_Stencil8:
+    case MTLPixelFormatX32_Stencil8:
+    case MTLPixelFormatX24_Stencil8:
+        return false;
+    default:
+        return true;
+    }
+#pragma clang diagnostic pop
+}
+
 wui_tk_image_handle wui_tk_gpu_register_external_metal(
     wui_tk_gpu_context *ctx, const wui_tk_external_metal_image_desc *desc) {
-    if (!ctx || !desc || !desc->metal_texture || desc->width == 0u || desc->height == 0u) {
+    if (!ctx || !desc || !desc->metal_texture || desc->width == 0u || desc->height == 0u ||
+        desc->flags != 0u || desc->reserved != 0u) {
         return wui_tk_image_handle_nil();
     }
     id<MTLTexture> tex = (id<MTLTexture>)desc->metal_texture;
@@ -633,7 +686,8 @@ wui_tk_image_handle wui_tk_gpu_register_external_metal(
             return wui_tk_image_handle_nil();
         }
         if (tex.textureType != MTLTextureType2D ||
-            (tex.usage != MTLTextureUsageUnknown && (tex.usage & MTLTextureUsageShaderRead) == 0u)) {
+            (tex.usage != MTLTextureUsageUnknown && (tex.usage & MTLTextureUsageShaderRead) == 0u) ||
+            !mtl_format_samples_as_float(tex.pixelFormat)) {
             return wui_tk_image_handle_nil();
         }
     }

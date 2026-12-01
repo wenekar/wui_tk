@@ -507,6 +507,12 @@ static void test_external_rejects_invalid(wui_tk_gpu_context *ctx, id<MTLDevice>
         d = good;
         d.height = 0u;
         expect_rejected(ctx, &d);
+        d = good;
+        d.flags = 1u;
+        expect_rejected(ctx, &d);
+        d = good;
+        d.reserved = 1u;
+        expect_rejected(ctx, &d);
 
         /* A texture or event whose device is not the context's device. */
         WuiTkForeignResource *foreign = [[WuiTkForeignResource alloc] init];
@@ -553,7 +559,20 @@ static void test_external_rejects_invalid(wui_tk_gpu_context *ctx, id<MTLDevice>
         expect_rejected(ctx, &d);
         [rt_only release];
 
+        /* Integer and depth formats do not sample as texture2d<float>. */
         td.usage = MTLTextureUsageShaderRead;
+        const MTLPixelFormat unsampled[] = { MTLPixelFormatRGBA8Uint, MTLPixelFormatDepth32Float };
+        for (size_t i = 0u; i < sizeof(unsampled) / sizeof(unsampled[0]); i++) {
+            td.pixelFormat = unsampled[i];
+            id<MTLTexture> bad_format = [dev newTextureWithDescriptor:td];
+            assert(bad_format != nil);
+            d = good;
+            d.metal_texture = (void *)bad_format;
+            expect_rejected(ctx, &d);
+            [bad_format release];
+        }
+        td.pixelFormat = MTLPixelFormatRGBA8Unorm;
+
         td.textureType = MTLTextureType2DArray;
         td.arrayLength = 2u;
         id<MTLTexture> array_tex = [dev newTextureWithDescriptor:td];
