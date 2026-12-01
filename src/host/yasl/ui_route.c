@@ -182,7 +182,14 @@ static enum wui_tk_yasl_input_result ui_input_dispatch(
         event = ev->ime.edit
             ? wui_tk_ui_event_text_edit(&ime, now_ms)
             : wui_tk_ui_event_composition(&ime, now_ms);
-        wui_tk_surface_dispatch(keys, &event);
+        bool handled = wui_tk_surface_dispatch(keys, &event);
+        /* Widgets that ignore WUI_TK_EVENT_TEXT_EDIT (or reject a stale
+         * revision) still receive the committed bytes as plain text. */
+        if (ev->ime.edit && !handled && ev->ime.len > 0u) {
+            wui_tk_ui_event fallback = wui_tk_ui_event_text(
+                ev->ime.data, ev->ime.len, now_ms);
+            wui_tk_surface_dispatch(keys, &fallback);
+        }
         return WUI_TK_YASL_INPUT_HANDLED;
     }
     case WUI_TK_INPUT_KIND_MOUSE:
@@ -346,8 +353,11 @@ void wui_tk_yasl_ui_route(wui_tk_yasl_window *w, wui_tk_input_event *ev)
     /* The route of a key decides its text. The text is dropped when the
      * key ran a command, or when the widget that took the key replaces its
      * text. A widget that took the key gets its text. */
-    if (ev->kind == WUI_TK_INPUT_KIND_TEXT &&
-        ev->text.source == WUI_TK_INPUT_TEXT_KEY &&
+    if (((ev->kind == WUI_TK_INPUT_KIND_TEXT &&
+          ev->text.source == WUI_TK_INPUT_TEXT_KEY) ||
+         (ev->kind == WUI_TK_INPUT_KIND_IME &&
+          ev->ime.edit &&
+          ev->ime.source == WUI_TK_INPUT_TEXT_KEY)) &&
         (wui_tk_yasl_ui_ptr(w)->key_to_keymap ||
          wui_tk_yasl_ui_ptr(w)->replace_key_text)) {
         return;

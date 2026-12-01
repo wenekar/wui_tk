@@ -444,7 +444,8 @@ static void composition_keeps_revision_test(void)
     assert(out.ime.revision == 7);
     wui_tk_input_event_release(&out);
 
-    /* A text edit reports the range of the text that it replaces. */
+    /* A text edit with a nonzero revision queues only the range-bearing IME
+     * edit (no duplicate TEXT event); a zero revision falls back to TEXT. */
     struct yasl_event edit = {
         .type = YASL_EVENT_TEXT_EDIT,
         .text = "\xe6\xbc\xa2\xe5\xad\x97",
@@ -452,16 +453,26 @@ static void composition_keeps_revision_test(void)
         .ime = { .begin = 0, .end = 3, .revision = 9 },
     };
     wui_tk_yasl_window_native_input(w, &edit);
-    bool seen_edit = false;
+    int ime_count = 0;
+    int text_count = 0;
     while (wui_tk_input_queue_take(wui_tk_yasl_window_input_queue(w), &out)) {
         if (out.kind == WUI_TK_INPUT_KIND_IME) {
-            seen_edit = true;
+            ime_count++;
             assert(out.ime.edit);
             assert(out.ime.end == 3 && out.ime.revision == 9);
+        } else if (out.kind == WUI_TK_INPUT_KIND_TEXT) {
+            text_count++;
         }
         wui_tk_input_event_release(&out);
     }
-    assert(seen_edit);
+    assert(ime_count == 1 && text_count == 0);
+
+    edit.ime.revision = 0;
+    wui_tk_yasl_window_native_input(w, &edit);
+    assert(wui_tk_input_queue_take(wui_tk_yasl_window_input_queue(w), &out));
+    assert(out.kind == WUI_TK_INPUT_KIND_TEXT && out.text.len == 6);
+    wui_tk_input_event_release(&out);
+    assert(!wui_tk_input_queue_take(wui_tk_yasl_window_input_queue(w), &out));
 }
 
 int main(void)

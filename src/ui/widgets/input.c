@@ -135,10 +135,63 @@ static void update_scroll(wui_tk_input *in) {
     }
 }
 
+static void clear_preedit(wui_tk_input *in) {
+    free(in->state.preedit);
+    in->state.preedit = NULL;
+    in->state.preedit_len = 0u;
+    in->state.preedit_begin = -1;
+    in->state.preedit_end = -1;
+}
+
+static void sync_text_input(wui_tk_input *in, bool bump_revision) {
+    wui_tk_surface *surface = wui_tk_widget_surface(&in->widget);
+    if (!surface || !wui_tk_widget_has_focus(&in->widget)) {
+        return;
+    }
+    if (bump_revision || in->state.ime_revision == 0u) {
+        if (++in->state.ime_revision == 0u) {
+            in->state.ime_revision = 1u;
+        }
+    }
+    wui_tk_rect2i content = content_rect(in);
+    int32_t cw = wui_tk_widget_cell_w(&in->widget);
+    int32_t ch = wui_tk_widget_cell_h(&in->widget);
+    int32_t text_y = content.y + (content.height - ch) / 2;
+    int32_t local_x = wui_tk_sat_i32(
+        (int64_t)content.x +
+        ((int64_t)cells_to(in, in->state.select.caret) - in->state.scroll_cells) * cw);
+    if (local_x < content.x) {
+        local_x = content.x;
+    } else if (local_x > content.x + content.width) {
+        local_x = content.x + content.width;
+    }
+    int32_t caret_w = wui_tk_ctx_px(input_scale(in), 2);
+    if (caret_w <= 0) {
+        caret_w = 1;
+    }
+    float scale = input_scale(in)->dpi_scale > 0.0f ? input_scale(in)->dpi_scale : 1.0f;
+    size_t lo = 0u, hi = 0u;
+    sel_range(in, &lo, &hi);
+    wui_tk_text_input ti = {
+        .purpose = WUI_TK_TEXT_NORMAL,
+        .text = wui_tk_input_text(in),
+        .length = in->state.len,
+        .selection_begin = lo,
+        .selection_end = hi,
+        .revision = in->state.ime_revision,
+        .caret_x = (float)(in->widget.bounds.x + local_x) / scale,
+        .caret_y = (float)(in->widget.bounds.y + text_y) / scale,
+        .caret_width = (float)caret_w / scale,
+        .caret_height = (float)(ch > 0 ? ch : 1) / scale,
+    };
+    wui_tk_surface_set_text_input(surface, &ti);
+}
+
 static void caret_moved(wui_tk_input *in) {
     in->state.blink_on = true;
     in->state.blink_at = 0u;
     update_scroll(in);
+    sync_text_input(in, true);
     wui_tk_widget_invalidate_flags(&in->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
 }
 
@@ -812,6 +865,10 @@ static bool input_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
         wui_tk_text_select_end(&in->state.select);
         wui_tk_widget_set_style_pseudo(
             widget, event->kind == WUI_TK_EVENT_FOCUS_IN ? WUI_TK_CSS_PSEUDO_FOCUS : 0u);
+        if (event->kind == WUI_TK_EVENT_FOCUS_OUT) {
+            clear_preedit(in);
+            wui_tk_surface_set_text_input(wui_tk_widget_surface(widget), NULL);
+        }
         caret_moved(in);
         return true;
     case WUI_TK_EVENT_CAPTURE_LOST:
@@ -823,9 +880,41 @@ static bool input_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
         if (!event->data.text.data || len == 0u) {
             return false;
         }
+        clear_preedit(in);
         return input_insert_text(
             in, event->data.text.data, len,
             event->kind == WUI_TK_EVENT_TEXT ? 1 : 0);
+    }
+    case WUI_TK_EVENT_TEXT_EDIT: {
+        const wui_tk_ime_text_event *ime = &event->data.ime;
+        if (ime->revision == 0u || ime->revision != in->state.ime_revision ||
+            ime->begin < 0 || ime->end < ime->begin || (size_t)ime->end > in->state.len) {
+            return false;
+        }
+        clear_preedit(in);
+        in->state.select.anchor = (size_t)ime->begin;
+        in->state.select.caret = (size_t)ime->end;
+        if (ime->len == 0u || !ime->data) {
+            delete_range(in, (size_t)ime->begin, (size_t)ime->end);
+            return true;
+        }
+        return input_insert_text(in, ime->data, ime->len, 1);
+    }
+    case WUI_TK_EVENT_COMPOSITION: {
+        const wui_tk_ime_text_event *ime = &event->data.ime;
+        clear_preedit(in);
+        if (ime->data && ime->len > 0u) {
+            char *copy = NULL;
+            size_t len = 0u;
+            if (copy_text(ime->data, ime->len, true, &copy, &len)) {
+                in->state.preedit = copy;
+                in->state.preedit_len = len;
+                in->state.preedit_begin = ime->begin;
+                in->state.preedit_end = ime->end;
+            }
+        }
+        wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+        return true;
     }
     case WUI_TK_EVENT_KEY:
         switch (event->data.key.key) {
@@ -930,7 +1019,11 @@ static wui_tk_vec2i input_measure(
 
 static void input_layout(wui_tk_widget *widget, wui_tk_rect2i bounds) {
     (void)bounds;
-    update_scroll(input_of(widget));
+    wui_tk_input *in = input_of(widget);
+    update_scroll(in);
+    /* Refresh the caret rect without bumping ime_revision so an active IME
+     * composition or press-and-hold popup stays synchronized. */
+    sync_text_input(in, false);
 }
 
 static wui_tk_color part_color(
@@ -1004,7 +1097,28 @@ static void input_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint
             ts, fg, wui_tk_str_from(text, len));
     }
 
-    if (in->state.blink_on && wui_tk_widget_has_focus(widget)) {
+    if (wui_tk_widget_has_focus(widget) && in->state.preedit_len > 0u) {
+        int32_t pre_x = wui_tk_sat_i32(
+            (int64_t)content.x +
+            ((int64_t)cells_to(in, in->state.select.caret) - in->state.scroll_cells) * cw);
+        int32_t pre_w = wui_tk_sat_i32(
+            (int64_t)wui_tk_utf8_run_cells(wui_tk_str_from(in->state.preedit, in->state.preedit_len)) * cw);
+        wui_tk_color sel_bg = part_color(widget, input_parts()->selection, true, (wui_tk_color){0});
+        wui_tk_paint_rect(paint, wui_tk_rect2i_make(pre_x, text_y, pre_w, ch), sel_bg);
+        wui_tk_grid_text_style ts = { .advance = cw, .cell_h = ch };
+        wui_tk_paint_text(
+            paint,
+            wui_tk_rect2i_make(pre_x, text_y, pre_w, ch),
+            ts, fg, wui_tk_str_from(in->state.preedit, in->state.preedit_len));
+        int32_t ul_h = wui_tk_ctx_px(scale, 1);
+        if (ul_h <= 0) {
+            ul_h = 1;
+        }
+        wui_tk_paint_rect(
+            paint,
+            wui_tk_rect2i_make(pre_x, text_y + ch - ul_h, pre_w, ul_h),
+            fg);
+    } else if (in->state.blink_on && wui_tk_widget_has_focus(widget)) {
         int32_t caret_w = wui_tk_ctx_px(scale, 2);
         wui_tk_color color = part_color(widget, input_parts()->caret, true, (wui_tk_color){0});
         wui_tk_paint_rect(
@@ -1022,11 +1136,15 @@ static void input_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint
 
 static void input_destroy(wui_tk_widget *widget) {
     wui_tk_input *in = input_of(widget);
+    if (wui_tk_widget_has_focus(widget)) {
+        wui_tk_surface_set_text_input(wui_tk_widget_surface(widget), NULL);
+    }
     history_free(&in->state.undo);
     history_free(&in->state.redo);
     free(in->state.buf);
     free(in->state.placeholder);
     free(in->state.kill);
+    clear_preedit(in);
     in->state.buf = NULL;
     in->state.placeholder = NULL;
     in->state.kill = NULL;

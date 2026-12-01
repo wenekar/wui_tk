@@ -1982,23 +1982,32 @@ static void push_composition(struct cocoa_surface *w, const char *text, int begi
     const char *utf8 = plain_string(string).UTF8String;
     size_t len = utf8 ? strlen(utf8) : 0;
     if (!w->base.text_input_active) {
-        if (!w->interpreting_key) return;
         if (!len) {
-            w->key_composing = true;
+            if (w->interpreting_key)
+                w->key_composing = true;
             return;
         }
         bool had_preedit = w->preedit != NULL;
-        w->key_insertions++;
-        input_queue_push(&w->text_events, &(struct yasl_private_event){
+        if (w->interpreting_key)
+            w->key_insertions++;
+        struct yasl_private_event text_ev = {
             .type = YASL_PRIVATE_EVENT_TEXT, .surface = &w->base,
-            .text = { .data = utf8, .len = len, .text_key_id = w->text_key_id },
-        });
+            .text = {
+                .data = utf8, .len = len,
+                .text_key_id = w->interpreting_key ? w->text_key_id : 0,
+            },
+        };
+        darwin_ctx.depth++;
+        input_queue_push(w->interpreting_key ? &w->text_events : &w->input, &text_ev);
         /* The commit ends the preedit of a dead key. */
         free(w->preedit);
         w->preedit = NULL;
         w->preedit_cursor_begin = w->preedit_cursor_end = -1;
         if (had_preedit)
             push_composition(w, NULL, -1, -1);
+        if (!w->interpreting_key && !w->destroyed && !w->closed)
+            cocoa_surface_schedule_redraw(w);
+        darwin_ctx.depth--;
         return;
     }
     size_t begin, end;
@@ -2024,17 +2033,24 @@ static void push_composition(struct cocoa_surface *w, const char *text, int begi
 - (void)doCommandBySelector:(SEL)selector
 {
     struct cocoa_surface *w = self.surface;
-    if (!w || w->destroyed || w->closed || !w->base.text_input_active) return;
+    /* Physical Backspace and Delete keys already emit YASL_PRIVATE_EVENT_KEY
+     * during keyDown:; translating AppKit's synchronous selector here would
+     * delete twice. Only asynchronous IME commands need a synthetic text edit. */
+    if (!w || w->destroyed || w->closed || !w->base.text_input_active ||
+        w->interpreting_key) return;
+    bool backward = sel_isEqual(selector, @selector(deleteBackward:)) ||
+                    sel_isEqual(selector, @selector(deleteBackward));
+    bool forward = sel_isEqual(selector, @selector(deleteForward:)) ||
+                   sel_isEqual(selector, @selector(deleteForward));
+    if (!backward && !forward) return;
     NSString *surrounding = [NSString stringWithUTF8String:w->base.text_surrounding ?: ""];
     NSUInteger begin, end;
-    if (!sel_isEqual(selector, @selector(deleteBackward)) &&
-        !sel_isEqual(selector, @selector(deleteForward))) return;
     if (!text_utf8_to_utf16(w->base.text_surrounding ?: "", w->base.text_begin, &begin) ||
         !text_utf8_to_utf16(w->base.text_surrounding ?: "", w->base.text_end, &end)) return;
-    if (begin == end && sel_isEqual(selector, @selector(deleteBackward)) && begin > 0) {
+    if (begin == end && backward && begin > 0) {
         NSRange composed = [surrounding rangeOfComposedCharacterSequenceAtIndex:begin - 1];
         begin = composed.location;
-    } else if (begin == end && sel_isEqual(selector, @selector(deleteForward)) && end < surrounding.length) {
+    } else if (begin == end && forward && end < surrounding.length) {
         NSRange composed = [surrounding rangeOfComposedCharacterSequenceAtIndex:end];
         end = NSMaxRange(composed);
     }
@@ -2126,13 +2142,22 @@ static void push_composition(struct cocoa_surface *w, const char *text, int begi
 - (nullable NSAttributedString *)attributedSubstringForProposedRange:(NSRange)range
                                                          actualRange:(nullable NSRangePointer)actualRange
 {
-    (void)range; (void)actualRange;
-    return nil;
+    struct cocoa_surface *w = self.surface;
+    if (!w || !w->base.text_input_active || range.location == NSNotFound) return nil;
+    NSString *surrounding = [NSString stringWithUTF8String:w->base.text_surrounding ?: ""];
+    if (!surrounding || range.location >= surrounding.length) return nil;
+    NSUInteger avail = surrounding.length - range.location;
+    NSUInteger len = range.length < avail ? range.length : avail;
+    if (len == 0) return nil;
+    NSRange clamped = NSMakeRange(range.location, len);
+    if (actualRange) *actualRange = clamped;
+    return [[[NSAttributedString alloc]
+        initWithString:[surrounding substringWithRange:clamped]] autorelease];
 }
 - (NSArray<NSAttributedStringKey> *)validAttributesForMarkedText { return @[]; }
 - (NSRect)firstRectForCharacterRange:(NSRange)range actualRange:(nullable NSRangePointer)actualRange
 {
-    (void)range; (void)actualRange;
+    if (actualRange) *actualRange = range;
     struct cocoa_surface *w = self.surface;
     if (!w || !w->window) return NSZeroRect;
     CGFloat scale = surface_scale(w);

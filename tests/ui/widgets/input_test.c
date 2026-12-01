@@ -1018,6 +1018,83 @@ static void fallback_part_colors_test(void) {
     wui_tk_css_sheet_clear(&half_opacity);
 }
 
+struct ime_host_probe {
+    int active_calls;
+    int clear_calls;
+    uint64_t revision;
+    size_t sel_begin;
+    size_t sel_end;
+    char text[64];
+};
+
+static void ime_host_set_text_input(void *userdata, const wui_tk_text_input *input) {
+    struct ime_host_probe *p = (struct ime_host_probe *)userdata;
+    if (!input) {
+        p->clear_calls++;
+        return;
+    }
+    p->active_calls++;
+    p->revision = input->revision;
+    p->sel_begin = input->selection_begin;
+    p->sel_end = input->selection_end;
+    size_t n = input->length < sizeof(p->text) - 1u ? input->length : sizeof(p->text) - 1u;
+    if (n > 0u && input->text) {
+        memcpy(p->text, input->text, n);
+    }
+    p->text[n] = '\0';
+}
+
+static void ime_text_edit_and_composition_test(void) {
+    struct ime_host_probe probe = {0};
+    wui_tk_surface_host host = { .set_text_input = ime_host_set_text_input };
+    wui_tk_surface surface = {0};
+    wui_tk_surface_init(&surface, &host, &probe);
+    wui_tk_input in = {0};
+    wui_tk_input_init(&in);
+    assert(wui_tk_surface_set_root(&surface, wui_tk_input_widget(&in)));
+    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(240, 32));
+    wui_tk_surface_prepare(&surface);
+    wui_tk_surface_focus(&surface, wui_tk_input_widget(&in));
+    assert(probe.active_calls > 0 && probe.revision != 0u);
+
+    wui_tk_ui_event ev = wui_tk_ui_event_text("\xc4\x9f", 2u, 0u);
+    assert(wui_tk_surface_dispatch(&surface, &ev));
+    assert(strcmp(wui_tk_input_text(&in), "\xc4\x9f") == 0);
+    assert(strcmp(probe.text, "\xc4\x9f") == 0);
+    assert(probe.sel_begin == 2u && probe.sel_end == 2u);
+
+    /* Press-and-Hold replaces "ğ" (bytes 0..2) with "g" using the matching revision. */
+    wui_tk_ime_text_event edit = {
+        .data = "g", .len = 1u, .begin = 0, .end = 2, .revision = probe.revision,
+    };
+    ev = wui_tk_ui_event_text_edit(&edit, 0u);
+    assert(wui_tk_surface_dispatch(&surface, &ev));
+    assert(strcmp(wui_tk_input_text(&in), "g") == 0);
+
+    /* A stale revision is rejected so the host can fall back cleanly. */
+    edit.revision = probe.revision - 1u;
+    ev = wui_tk_ui_event_text_edit(&edit, 0u);
+    assert(!wui_tk_surface_dispatch(&surface, &ev));
+
+    /* Composition preedit updates and renders without mutating the committed text. */
+    wui_tk_ime_text_event comp = {
+        .data = "\xc2\xb4", .len = 2u, .begin = 2, .end = 2, .revision = probe.revision,
+    };
+    ev = wui_tk_ui_event_composition(&comp, 0u);
+    assert(wui_tk_surface_dispatch(&surface, &ev));
+    wui_tk_scene scene = {0};
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(scene_has_text(&scene, "\xc2\xb4"));
+    wui_tk_scene_destroy(&scene);
+
+    wui_tk_surface_focus(&surface, NULL);
+    assert(probe.clear_calls >= 1);
+
+    wui_tk_surface_set_root(&surface, NULL);
+    wui_tk_widget_destroy(wui_tk_input_widget(&in));
+    wui_tk_surface_destroy(&surface);
+}
+
 int main(void) {
     programmatic_text_without_action_test();
     edit_requests_frame_test();
@@ -1056,6 +1133,7 @@ int main(void) {
     wide_cluster_click_test();
     keys_for_the_parent_pass_through_test();
     attached_layout_is_stable_test();
+    ime_text_edit_and_composition_test();
     wui_tk_ui_shutdown();
     puts("PASS: input tests");
     return 0;
