@@ -1,6 +1,11 @@
 /* Offscreen tests for external Metal textures registered with wui_tk_gpu_register_external_metal().
  * Built without ARC: every +1 object created here is released explicitly. */
 
+/* The checks are asserts, so keep them in release builds. */
+#ifdef NDEBUG
+#  undef NDEBUG
+#endif
+
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <dispatch/dispatch.h>

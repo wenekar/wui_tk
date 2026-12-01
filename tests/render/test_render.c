@@ -1,5 +1,10 @@
 /* Unit and offscreen rendering tests for wui_tk GPU, CPU SIMD, and cell-grid renderers. */
 
+/* The checks are asserts, so keep them in release builds. */
+#ifdef NDEBUG
+#  undef NDEBUG
+#endif
+
 #include "wui_tk/arena.h"
 #include "wui_tk/font.h"
 #include "wui_tk/gpu.h"
