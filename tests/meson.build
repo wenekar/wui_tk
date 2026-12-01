@@ -182,6 +182,16 @@ test_render = executable(
 )
 test('wui_tk_render', test_render, env: render_test_env)
 
+if host_machine.system() == 'darwin'
+    test_metal_external = executable(
+        'wui_tk_test_metal_external',
+        files('render/test_metal_external.m'),
+        dependencies: [wui_tk_render_dep],
+        override_options: ['werror=true'],
+    )
+    test('wui_tk_metal_external', test_metal_external, env: render_test_env)
+endif
+
 if has_cpu_render
     test_render_kernels = executable(
         'wui_tk_test_render_kernels',

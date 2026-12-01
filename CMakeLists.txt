@@ -857,6 +857,13 @@ if(WUI_TK_BUILD_TESTS)
     wui_tk_apply_strict_flags(wui_tk_test_render)
     add_test(NAME wui_tk_render COMMAND wui_tk_test_render)
 
+    if(APPLE)
+        add_executable(wui_tk_test_metal_external tests/render/test_metal_external.m)
+        target_link_libraries(wui_tk_test_metal_external PRIVATE wui_tk::render)
+        wui_tk_apply_strict_flags(wui_tk_test_metal_external)
+        add_test(NAME wui_tk_metal_external COMMAND wui_tk_test_metal_external)
+    endif()
+
     if(WUI_TK_ENABLE_CPU_RENDER)
         add_executable(wui_tk_test_render_kernels tests/render/kernels_test.c)
         target_include_directories(wui_tk_test_render_kernels PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)

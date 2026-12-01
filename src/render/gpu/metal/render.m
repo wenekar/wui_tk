@@ -52,16 +52,23 @@ typedef struct wui_tk_mtl_frame_slot {
     id<MTLBuffer> waveform_peaks;
 } wui_tk_mtl_frame_slot;
 
+/* An external slot holds the caller's texture and optional wait event, both retained here.
+ * wait_pending stays set until a frame that samples the texture encodes the event wait. */
 typedef struct wui_tk_mtl_image_slot {
     id<MTLTexture> texture;
+    id<MTLEvent> wait_event;
+    uint64_t wait_event_value;
     uint32_t width;
     uint32_t height;
     bool live;
+    bool external;
+    bool wait_pending;
 } wui_tk_mtl_image_slot;
 
 typedef struct wui_tk_mtl_retired_image {
     uint64_t retire_after_serial;
     id<MTLTexture> texture;
+    id<MTLEvent> event;
 } wui_tk_mtl_retired_image;
 
 struct wui_tk_gpu_target {
@@ -313,11 +320,13 @@ void wui_tk_gpu_destroy(wui_tk_gpu_context *ctx) {
     }
     for (uint32_t i = 0u; i < ctx->retiring_count; i++) {
         [ctx->retiring[i].texture release];
+        [ctx->retiring[i].event release];
     }
     free(ctx->retiring);
 
     for (uint32_t i = 0u; i < ctx->image_slots_cap; i++) {
         [ctx->image_slots[i].texture release];
+        [ctx->image_slots[i].wait_event release];
     }
     free(ctx->image_slots);
     wui_tk_slot_pool_destroy(&ctx->image_pool);
@@ -428,6 +437,7 @@ void wui_tk_gpu_collect_retirements(wui_tk_gpu_context *ctx) {
     for (uint32_t i = 0u; i < ctx->retiring_count; i++) {
         if (ctx->retiring[i].retire_after_serial <= completed) {
             [ctx->retiring[i].texture release];
+            [ctx->retiring[i].event release];
         } else {
             ctx->retiring[w++] = ctx->retiring[i];
         }
@@ -437,6 +447,44 @@ void wui_tk_gpu_collect_retirements(wui_tk_gpu_context *ctx) {
 
 size_t wui_tk_gpu_pending_retirement_count(const wui_tk_gpu_context *ctx) {
     return ctx ? (size_t)ctx->retiring_count : 0u;
+}
+
+/* Takes over one reference each to texture and event (either may be nil) and releases them once
+ * the frames submitted so far complete. When the retirement queue cannot grow, waits for those
+ * frames and releases them at once, as the Vulkan backend does. */
+static void retire_mtl_objects(wui_tk_gpu_context *ctx, id<MTLTexture> texture, id<MTLEvent> event) {
+    if (!texture && !event) {
+        return;
+    }
+    if (WUI_TK_GROW(ctx->retiring, ctx->retiring_cap, ctx->retiring_count + 1u)) {
+        ctx->retiring[ctx->retiring_count++] = (wui_tk_mtl_retired_image){
+            .retire_after_serial = ctx->submitted_serial,
+            .texture = texture,
+            .event = event,
+        };
+    } else {
+        (void)wui_tk_gpu_wait_serial(ctx, ctx->submitted_serial, UINT64_MAX);
+        [texture release];
+        [event release];
+    }
+}
+
+/* Allocates an image pool slot and grows image_slots to cover it. Returns nil on failure. */
+static wui_tk_slot_handle alloc_mtl_image_slot(wui_tk_gpu_context *ctx) {
+    wui_tk_slot_handle sh = wui_tk_slot_pool_alloc(&ctx->image_pool);
+    if (wui_tk_slot_handle_is_nil(sh)) {
+        return sh;
+    }
+    if (sh.index >= ctx->image_slots_cap) {
+        uint32_t old_cap = ctx->image_slots_cap;
+        if (!WUI_TK_GROW(ctx->image_slots, ctx->image_slots_cap, sh.index + 1u)) {
+            wui_tk_slot_pool_free(&ctx->image_pool, sh);
+            return wui_tk_slot_handle_nil();
+        }
+        memset(ctx->image_slots + old_cap, 0,
+               (size_t)(ctx->image_slots_cap - old_cap) * sizeof(*ctx->image_slots));
+    }
+    return sh;
 }
 
 wui_tk_image_handle wui_tk_gpu_create_image(
@@ -449,18 +497,9 @@ wui_tk_image_handle wui_tk_gpu_create_image(
     if (fmt == MTLPixelFormatInvalid) {
         return wui_tk_image_handle_nil();
     }
-    wui_tk_slot_handle sh = wui_tk_slot_pool_alloc(&ctx->image_pool);
+    wui_tk_slot_handle sh = alloc_mtl_image_slot(ctx);
     if (wui_tk_slot_handle_is_nil(sh)) {
         return wui_tk_image_handle_nil();
-    }
-    if (sh.index >= ctx->image_slots_cap) {
-        uint32_t old_cap = ctx->image_slots_cap;
-        if (!WUI_TK_GROW(ctx->image_slots, ctx->image_slots_cap, sh.index + 1u)) {
-            wui_tk_slot_pool_free(&ctx->image_pool, sh);
-            return wui_tk_image_handle_nil();
-        }
-        memset(ctx->image_slots + old_cap, 0,
-               (size_t)(ctx->image_slots_cap - old_cap) * sizeof(*ctx->image_slots));
     }
 
     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
@@ -497,7 +536,8 @@ wui_tk_status wui_tk_gpu_update_image(
         return WUI_TK_ERR_INVALID_ARG;
     }
     uint32_t idx = wui_tk_slot_pool_lookup(&ctx->image_pool, wui_tk_slot_handle_from_image(handle));
-    if (idx == 0u || idx >= ctx->image_slots_cap || !ctx->image_slots[idx].live) {
+    if (idx == 0u || idx >= ctx->image_slots_cap || !ctx->image_slots[idx].live ||
+        ctx->image_slots[idx].external) {
         return WUI_TK_ERR_INVALID_ARG;
     }
     uint32_t bpp = 0u;
@@ -522,17 +562,7 @@ wui_tk_status wui_tk_gpu_update_image(
                  withBytes:desc->pixels.data
                bytesPerRow:stride];
     }
-    id<MTLTexture> old = ctx->image_slots[idx].texture;
-    if (old) {
-        if (WUI_TK_GROW(ctx->retiring, ctx->retiring_cap, ctx->retiring_count + 1u)) {
-            ctx->retiring[ctx->retiring_count++] = (wui_tk_mtl_retired_image){
-                .retire_after_serial = ctx->submitted_serial,
-                .texture = old,
-            };
-        } else {
-            [old release];
-        }
-    }
+    retire_mtl_objects(ctx, ctx->image_slots[idx].texture, nil);
     ctx->image_slots[idx] = (wui_tk_mtl_image_slot){
         .texture = tex,
         .width = desc->width,
@@ -549,6 +579,41 @@ wui_tk_image_handle wui_tk_gpu_register_external_vk(
     return wui_tk_image_handle_nil();
 }
 
+wui_tk_image_handle wui_tk_gpu_register_external_metal(
+    wui_tk_gpu_context *ctx, const wui_tk_external_metal_image_desc *desc) {
+    if (!ctx || !desc || !desc->metal_texture || desc->width == 0u || desc->height == 0u) {
+        return wui_tk_image_handle_nil();
+    }
+    id<MTLTexture> tex = (id<MTLTexture>)desc->metal_texture;
+    id<MTLEvent> event = (id<MTLEvent>)desc->wait_event;
+    @autoreleasepool {
+        /* MTLSharedEvent reports no device, so only an event naming another device is refused. */
+        id<MTLDevice> event_device = event ? event.device : nil;
+        if (tex.device != ctx->device || (event_device && event_device != ctx->device)) {
+            return wui_tk_image_handle_nil();
+        }
+        if (tex.textureType != MTLTextureType2D ||
+            (tex.usage != MTLTextureUsageUnknown && (tex.usage & MTLTextureUsageShaderRead) == 0u)) {
+            return wui_tk_image_handle_nil();
+        }
+    }
+    wui_tk_slot_handle sh = alloc_mtl_image_slot(ctx);
+    if (wui_tk_slot_handle_is_nil(sh)) {
+        return wui_tk_image_handle_nil();
+    }
+    ctx->image_slots[sh.index] = (wui_tk_mtl_image_slot){
+        .texture = [tex retain],
+        .wait_event = [event retain],
+        .wait_event_value = desc->wait_event_value,
+        .width = desc->width,
+        .height = desc->height,
+        .live = true,
+        .external = true,
+        .wait_pending = event != nil,
+    };
+    return wui_tk_image_handle_from_slot(sh);
+}
+
 void wui_tk_gpu_retire_image(wui_tk_gpu_context *ctx, wui_tk_image_handle handle) {
     if (!ctx || wui_tk_image_handle_is_nil(handle)) {
         return;
@@ -556,16 +621,7 @@ void wui_tk_gpu_retire_image(wui_tk_gpu_context *ctx, wui_tk_image_handle handle
     wui_tk_slot_handle sh = wui_tk_slot_handle_from_image(handle);
     uint32_t idx = wui_tk_slot_pool_lookup(&ctx->image_pool, sh);
     if (idx > 0u && idx < ctx->image_slots_cap && ctx->image_slots[idx].live) {
-        if (ctx->image_slots[idx].texture) {
-            if (WUI_TK_GROW(ctx->retiring, ctx->retiring_cap, ctx->retiring_count + 1u)) {
-                ctx->retiring[ctx->retiring_count++] = (wui_tk_mtl_retired_image){
-                    .retire_after_serial = ctx->submitted_serial,
-                    .texture = ctx->image_slots[idx].texture,
-                };
-            } else {
-                [ctx->image_slots[idx].texture release];
-            }
-        }
+        retire_mtl_objects(ctx, ctx->image_slots[idx].texture, ctx->image_slots[idx].wait_event);
         memset(&ctx->image_slots[idx], 0, sizeof(ctx->image_slots[idx]));
     }
     (void)wui_tk_slot_pool_free(&ctx->image_pool, sh);
@@ -762,9 +818,12 @@ static wui_tk_status render_into_texture(
 
     /* Every slot defaults to the 1x1 white fallback. An image takes its preferred dynamic slot
      * unless another image already holds it, and then the first free slot in [1, 31], as the
-     * Vulkan resolver does; slot 0 stays reserved. */
+     * Vulkan resolver does; slot 0 stays reserved. External images this frame samples whose
+     * event wait is still pending are collected for one wait each before the render pass. */
     id<MTLTexture> tex_array[WUI_TK_MTL_TEXTURE_ARRAY_COUNT];
     bool slot_locked[WUI_TK_MTL_TEXTURE_ARRAY_COUNT];
+    uint32_t wait_images[WUI_TK_MTL_TEXTURE_ARRAY_COUNT];
+    uint32_t wait_count = 0u;
     for (uint32_t i = 0u; i < WUI_TK_MTL_TEXTURE_ARRAY_COUNT; i++) {
         tex_array[i] = ctx->fallback_white;
         slot_locked[i] = false;
@@ -796,6 +855,15 @@ static wui_tk_status render_into_texture(
                 if (resolved != 0u) {
                     slot_locked[resolved] = true;
                     tex_array[resolved] = tex;
+                    if (ctx->image_slots[idx].wait_pending) {
+                        uint32_t w = 0u;
+                        while (w < wait_count && wait_images[w] != idx) {
+                            w++;
+                        }
+                        if (w == wait_count && wait_count < WUI_TK_MTL_TEXTURE_ARRAY_COUNT) {
+                            wait_images[wait_count++] = idx;
+                        }
+                    }
                 }
             }
             inst->easing_and_texture = wui_tk_pack_easing_and_texture(
@@ -877,6 +945,11 @@ static wui_tk_status render_into_texture(
         (double)clear.b / 255.0, (double)clear.a / 255.0);
 
     id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
+    for (uint32_t w = 0u; w < wait_count; w++) {
+        wui_tk_mtl_image_slot *img = &ctx->image_slots[wait_images[w]];
+        [cb encodeWaitForEvent:img->wait_event value:img->wait_event_value];
+        img->wait_pending = false;
+    }
     id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
     if (inst_count > 0u) {
         float safe_dpr = dpr > 0.0f ? dpr : 1.0f;

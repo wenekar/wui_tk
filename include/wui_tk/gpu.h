@@ -111,6 +111,25 @@ typedef struct wui_tk_external_vk_image_desc {
     uint32_t reserved;
 } wui_tk_external_vk_image_desc;
 
+/* Borrowed external Metal texture descriptor for zero-copy preview sampling.
+ * metal_texture is a 2D id<MTLTexture> created on the context's MTLDevice with
+ * MTLTextureUsageShaderRead. Only single-plane formats that sample as texture2d<float> work, and
+ * an sRGB pixel format is linearised on sampling, so pass a non-sRGB texture such as
+ * MTLPixelFormatBGRA8Unorm holding sRGB-encoded values. wait_event is an optional
+ * id<MTLSharedEvent> (any id<MTLEvent> of the same device) that the first frame sampling the
+ * texture waits on until it reaches wait_event_value; NULL means the contents are ready.
+ * wui_tk retains metal_texture and wait_event, so the caller may release its own references at
+ * any time. flags and reserved must be zero. */
+typedef struct wui_tk_external_metal_image_desc {
+    void *metal_texture;
+    uint32_t width;
+    uint32_t height;
+    void *wait_event;
+    uint64_t wait_event_value;
+    uint32_t flags;
+    uint32_t reserved;
+} wui_tk_external_metal_image_desc;
+
 /* Borrowed glyph atlas pixel view uploaded when upload_serial or dimensions change.
  * Zero-initialized {0} represents an empty atlas. Optional rgba8_pixels holds straight-alpha
  * RGBA8 color/subpixel glyphs alongside R8 grayscale coverage in pixels. */
@@ -203,6 +222,17 @@ WUI_TK_EXPORT wui_tk_status wui_tk_gpu_update_image(
  * Returns {0, 0} when desc is invalid or ctx is not using Vulkan. */
 WUI_TK_EXPORT wui_tk_image_handle wui_tk_gpu_register_external_vk(
     wui_tk_gpu_context *ctx, const wui_tk_external_vk_image_desc *desc);
+
+/* Registers an external Metal texture for sampling without copying it. The handle draws through
+ * the same image index as wui_tk_gpu_create_image() handles, for example with
+ * wui_tk_scene_add_image(), and wui_tk_gpu_update_image() rejects it. wui_tk releases the
+ * texture and wait event after wui_tk_gpu_retire_image() once the GPU has finished the frames
+ * submitted before the retire. A frame that waits on an event never signaled stalls the context.
+ * Returns {0, 0} when ctx is not using Metal, when desc, metal_texture, width, or height is NULL
+ * or zero, when the texture is not a shader-readable 2D texture of the context's device, or when
+ * wait_event reports another device. */
+WUI_TK_EXPORT wui_tk_image_handle wui_tk_gpu_register_external_metal(
+    wui_tk_gpu_context *ctx, const wui_tk_external_metal_image_desc *desc);
 
 /* Binds an external Vulkan image view directly to fixed texture descriptor slot [1, 31]
  * (for example WUI_TK_TEX_SLOT_PROGRAM_MONITOR or WUI_TK_TEX_SLOT_SOURCE_MONITOR).

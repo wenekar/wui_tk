@@ -1,0 +1,467 @@
+/* Offscreen tests for external Metal textures registered with wui_tk_gpu_register_external_metal().
+ * Built without ARC: every +1 object created here is released explicitly. */
+
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#import <dispatch/dispatch.h>
+#import <objc/runtime.h>
+
+#include "wui_tk/gpu.h"
+#include "wui_tk/scene.h"
+
+#include <assert.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+enum { TEX_SIZE = 4, VIEW_W = 96, VIEW_H = 32 };
+
+/* Sets *flag when the object it is attached to deallocates, which may happen on a Metal thread. */
+@interface WuiTkDeallocProbe : NSObject {
+@public
+    atomic_bool *flag;
+}
+@end
+
+@implementation WuiTkDeallocProbe
+- (void)dealloc {
+    if (flag) {
+        atomic_store(flag, true);
+    }
+    [super dealloc];
+}
+@end
+
+/* Stands in for a texture or event of another MTLDevice: it reports itself as its device. */
+@interface WuiTkForeignResource : NSObject
+@end
+
+@implementation WuiTkForeignResource
+- (id)device {
+    return self;
+}
+@end
+
+static char k_probe_key;
+
+static void watch_dealloc(id obj, atomic_bool *flag) {
+    atomic_store(flag, false);
+    WuiTkDeallocProbe *probe = [[WuiTkDeallocProbe alloc] init];
+    probe->flag = flag;
+    objc_setAssociatedObject(obj, &k_probe_key, probe, OBJC_ASSOCIATION_RETAIN);
+    [probe release];
+}
+
+/* Metal drops its command buffer references shortly after completion, so poll. */
+static bool wait_for_dealloc(atomic_bool *flag) {
+    for (int i = 0; i < 300 && !atomic_load(flag); i++) {
+        @autoreleasepool {
+        }
+        usleep(10000);
+    }
+    return atomic_load(flag);
+}
+
+static void assert_pixel_near(const uint8_t *rgba, uint32_t w, uint32_t x, uint32_t y,
+                              uint8_t er, uint8_t eg, uint8_t eb, uint8_t ea, int tol) {
+    const uint8_t *p = rgba + ((size_t)y * (size_t)w + (size_t)x) * 4u;
+    int dr = abs((int)p[0] - (int)er);
+    int dg = abs((int)p[1] - (int)eg);
+    int db = abs((int)p[2] - (int)eb);
+    int da = abs((int)p[3] - (int)ea);
+    if (!(dr <= tol && dg <= tol && db <= tol && da <= tol)) {
+        fprintf(stderr, "pixel mismatch at (%u, %u): got (%u, %u, %u, %u), expected (%u, %u, %u, %u)\n",
+                x, y, p[0], p[1], p[2], p[3], er, eg, eb, ea);
+    }
+    assert(dr <= tol && dg <= tol && db <= tol && da <= tol);
+}
+
+/* Returns a +1 TEX_SIZE x TEX_SIZE RGBA8Unorm texture filled with one color through replaceRegion. */
+static id<MTLTexture> new_solid_texture(id<MTLDevice> dev, uint8_t r, uint8_t g, uint8_t b) {
+    MTLTextureDescriptor *td =
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                           width:TEX_SIZE
+                                                          height:TEX_SIZE
+                                                       mipmapped:NO];
+    td.usage = MTLTextureUsageShaderRead;
+    td.storageMode = MTLStorageModeShared;
+    id<MTLTexture> tex = [dev newTextureWithDescriptor:td];
+    assert(tex != nil);
+    uint8_t px[TEX_SIZE * TEX_SIZE * 4];
+    for (size_t i = 0u; i < (size_t)TEX_SIZE * TEX_SIZE; i++) {
+        px[i * 4u + 0u] = r;
+        px[i * 4u + 1u] = g;
+        px[i * 4u + 2u] = b;
+        px[i * 4u + 3u] = 255u;
+    }
+    [tex replaceRegion:MTLRegionMake2D(0u, 0u, TEX_SIZE, TEX_SIZE)
+           mipmapLevel:0u
+             withBytes:px
+           bytesPerRow:TEX_SIZE * 4u];
+    return tex;
+}
+
+static wui_tk_image_handle register_texture(
+    wui_tk_gpu_context *ctx, id<MTLTexture> tex, id<MTLEvent> event, uint64_t value) {
+    wui_tk_external_metal_image_desc desc = {
+        .metal_texture = (void *)tex,
+        .width = (uint32_t)tex.width,
+        .height = (uint32_t)tex.height,
+        .wait_event = (void *)event,
+        .wait_event_value = value,
+    };
+    return wui_tk_gpu_register_external_metal(ctx, &desc);
+}
+
+/* Adds handle as a textured quad covering 32 px column `column` of the view. */
+static void add_quad(wui_tk_scene *scene, uint32_t column, wui_tk_image_handle handle) {
+    assert(wui_tk_scene_add_image(
+        scene, wui_tk_rect2f_make((float)column * 32.0f, 0.0f, 32.0f, 32.0f),
+        handle, wui_tk_rect2f_make(0.0f, 0.0f, 1.0f, 1.0f),
+        wui_tk_rgb(255, 255, 255), 0.0f, false) == WUI_TK_OK);
+}
+
+static void render(wui_tk_gpu_context *ctx, const wui_tk_scene *scene, uint8_t *buf) {
+    @autoreleasepool {
+        assert(wui_tk_gpu_render_offscreen(
+            ctx, scene, VIEW_W, VIEW_H, 1.0f, wui_tk_rgb(0, 0, 0),
+            buf, (size_t)VIEW_W * VIEW_H * 4u) == WUI_TK_OK);
+    }
+}
+
+static void drain_retirements(wui_tk_gpu_context *ctx) {
+    assert(wui_tk_gpu_wait_serial(ctx, wui_tk_gpu_submitted_serial(ctx), UINT64_MAX));
+    wui_tk_gpu_collect_retirements(ctx);
+    assert(wui_tk_gpu_pending_retirement_count(ctx) == 0u);
+}
+
+/* A registered texture draws through the image-index path, survives the caller's release,
+ * rejects updates, and is released after retirement; the stale handle draws white. */
+static void test_external_draw_and_retire(wui_tk_gpu_context *ctx, id<MTLDevice> dev) {
+    static atomic_bool tex_gone;
+    uint8_t buf[VIEW_W * VIEW_H * 4];
+    wui_tk_image_handle handle;
+    wui_tk_scene scene = {0};
+
+    @autoreleasepool {
+        id<MTLTexture> tex = new_solid_texture(dev, 220u, 30u, 40u);
+        watch_dealloc(tex, &tex_gone);
+        handle = register_texture(ctx, tex, nil, 0u);
+        assert(!wui_tk_image_handle_is_nil(handle));
+        assert(wui_tk_gpu_is_image_valid(ctx, handle));
+        [tex release];
+    }
+    assert(!atomic_load(&tex_gone));
+
+    assert(wui_tk_scene_reset(&scene, wui_tk_rect2f_make(0.0f, 0.0f, VIEW_W, VIEW_H)) == WUI_TK_OK);
+    add_quad(&scene, 1u, handle);
+    render(ctx, &scene, buf);
+    assert_pixel_near(buf, VIEW_W, 48u, 16u, 220, 30, 40, 255, 1);
+    assert_pixel_near(buf, VIEW_W, 8u, 16u, 0, 0, 0, 255, 1);
+
+    uint8_t px[4] = { 1u, 2u, 3u, 255u };
+    wui_tk_image_desc upd = {
+        .width = 1u,
+        .height = 1u,
+        .format = WUI_TK_IMAGE_FORMAT_RGBA8,
+        .pixels = wui_tk_bytes_from(px, sizeof(px)),
+    };
+    assert(wui_tk_gpu_update_image(ctx, handle, &upd) == WUI_TK_ERR_INVALID_ARG);
+    render(ctx, &scene, buf);
+    assert_pixel_near(buf, VIEW_W, 48u, 16u, 220, 30, 40, 255, 1);
+
+    wui_tk_gpu_retire_image(ctx, handle);
+    assert(!wui_tk_gpu_is_image_valid(ctx, handle));
+    assert(wui_tk_gpu_pending_retirement_count(ctx) == 1u);
+    drain_retirements(ctx);
+    assert(wui_tk_gpu_update_image(ctx, handle, &upd) == WUI_TK_ERR_INVALID_ARG);
+    assert(wait_for_dealloc(&tex_gone));
+
+    render(ctx, &scene, buf);
+    assert_pixel_near(buf, VIEW_W, 48u, 16u, 255, 255, 255, 255, 1);
+
+    /* Retiring an already-retired handle is ignored. */
+    wui_tk_gpu_retire_image(ctx, handle);
+    assert(wui_tk_gpu_pending_retirement_count(ctx) == 0u);
+    wui_tk_scene_destroy(&scene);
+}
+
+/* The first frame sampling the texture waits on the event: a second queue writes green only after
+ * a CPU-signaled gate opens, so a frame that skipped the wait would read the initial magenta. */
+static void test_external_wait_event(wui_tk_gpu_context *ctx, id<MTLDevice> dev) {
+    static atomic_bool tex_gone;
+    static atomic_bool event_gone;
+    uint8_t buf[VIEW_W * VIEW_H * 4];
+    wui_tk_image_handle handle;
+    id<MTLCommandQueue> producer_queue = nil;
+    id<MTLCommandBuffer> producer = nil;
+    wui_tk_scene scene = {0};
+
+    @autoreleasepool {
+        id<MTLTexture> tex = new_solid_texture(dev, 255u, 0u, 255u);
+        id<MTLSharedEvent> ready = [dev newSharedEvent];
+        id<MTLSharedEvent> gate = [dev newSharedEvent];
+        assert(ready != nil && gate != nil);
+        watch_dealloc(tex, &tex_gone);
+        watch_dealloc(ready, &event_gone);
+
+        handle = register_texture(ctx, tex, ready, 1u);
+        assert(!wui_tk_image_handle_is_nil(handle));
+
+        uint8_t green[TEX_SIZE * TEX_SIZE * 4];
+        for (size_t i = 0u; i < (size_t)TEX_SIZE * TEX_SIZE; i++) {
+            green[i * 4u + 0u] = 20u;
+            green[i * 4u + 1u] = 200u;
+            green[i * 4u + 2u] = 60u;
+            green[i * 4u + 3u] = 255u;
+        }
+        id<MTLBuffer> src = [dev newBufferWithBytes:green length:sizeof(green)
+                                            options:MTLResourceStorageModeShared];
+        producer_queue = [dev newCommandQueue];
+        assert(src != nil && producer_queue != nil);
+
+        producer = [[producer_queue commandBuffer] retain];
+        [producer encodeWaitForEvent:gate value:1u];
+        id<MTLBlitCommandEncoder> blit = [producer blitCommandEncoder];
+        [blit copyFromBuffer:src
+                sourceOffset:0u
+           sourceBytesPerRow:TEX_SIZE * 4u
+         sourceBytesPerImage:sizeof(green)
+                  sourceSize:MTLSizeMake(TEX_SIZE, TEX_SIZE, 1u)
+                   toTexture:tex
+            destinationSlice:0u
+            destinationLevel:0u
+           destinationOrigin:MTLOriginMake(0u, 0u, 0u)];
+        [blit endEncoding];
+        [producer encodeSignalEvent:ready value:1u];
+        [producer commit];
+
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 150 * (int64_t)NSEC_PER_MSEC),
+                       dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                           gate.signaledValue = 1u;
+                       });
+
+        [src release];
+        [gate release];
+        [ready release];
+        [tex release];
+    }
+
+    /* Two quads sample the same handle; the frame encodes its wait once. */
+    assert(wui_tk_scene_reset(&scene, wui_tk_rect2f_make(0.0f, 0.0f, VIEW_W, VIEW_H)) == WUI_TK_OK);
+    add_quad(&scene, 0u, handle);
+    add_quad(&scene, 2u, handle);
+    render(ctx, &scene, buf);
+    assert_pixel_near(buf, VIEW_W, 16u, 16u, 20, 200, 60, 255, 1);
+    assert_pixel_near(buf, VIEW_W, 80u, 16u, 20, 200, 60, 255, 1);
+    assert_pixel_near(buf, VIEW_W, 48u, 16u, 0, 0, 0, 255, 1);
+
+    [producer waitUntilCompleted];
+    assert(producer.status == MTLCommandBufferStatusCompleted);
+    [producer release];
+    [producer_queue release];
+
+    /* Later frames do not wait again and keep sampling the texture. */
+    render(ctx, &scene, buf);
+    assert_pixel_near(buf, VIEW_W, 16u, 16u, 20, 200, 60, 255, 1);
+
+    wui_tk_gpu_retire_image(ctx, handle);
+    drain_retirements(ctx);
+    assert(wait_for_dealloc(&tex_gone));
+    assert(wait_for_dealloc(&event_gone));
+    wui_tk_scene_destroy(&scene);
+}
+
+/* Images whose pool indices differ by the 28 dynamic slots prefer the same texture slot; each
+ * must still draw its own texture, whether external or owned. */
+static void test_external_slot_collision(wui_tk_gpu_context *ctx, id<MTLDevice> dev) {
+    const uint32_t span = WUI_TK_TEX_SLOT_PROGRAM_MONITOR - WUI_TK_TEX_SLOT_FIRST_DYNAMIC;
+    uint8_t buf[VIEW_W * VIEW_H * 4];
+    enum { MAX_FILLERS = 512 };
+    wui_tk_image_handle fillers[MAX_FILLERS];
+    uint32_t filler_count = 0u;
+    wui_tk_image_handle red;
+    wui_tk_image_handle blue = wui_tk_image_handle_nil();
+    wui_tk_image_handle green = wui_tk_image_handle_nil();
+
+    uint8_t blue_px[4] = { 30u, 60u, 210u, 255u };
+    wui_tk_image_desc blue_desc = {
+        .width = 1u,
+        .height = 1u,
+        .format = WUI_TK_IMAGE_FORMAT_RGBA8,
+        .pixels = wui_tk_bytes_from(blue_px, sizeof(blue_px)),
+    };
+    uint8_t filler_px[4] = { 255u, 255u, 0u, 255u };
+    wui_tk_image_desc filler_desc = blue_desc;
+    filler_desc.pixels = wui_tk_bytes_from(filler_px, sizeof(filler_px));
+
+    @autoreleasepool {
+        id<MTLTexture> red_tex = new_solid_texture(dev, 220u, 30u, 40u);
+        id<MTLTexture> green_tex = new_solid_texture(dev, 20u, 200u, 60u);
+        red = register_texture(ctx, red_tex, nil, 0u);
+        assert(!wui_tk_image_handle_is_nil(red));
+
+        /* Owned blue lands span indices after red and external green twice span after it. */
+        while (filler_count < MAX_FILLERS &&
+               (wui_tk_image_handle_is_nil(blue) || wui_tk_image_handle_is_nil(green))) {
+            wui_tk_image_handle h = wui_tk_gpu_create_image(ctx, &filler_desc);
+            assert(!wui_tk_image_handle_is_nil(h));
+            if (h.index == red.index + span) {
+                wui_tk_gpu_retire_image(ctx, h);
+                blue = wui_tk_gpu_create_image(ctx, &blue_desc);
+                assert(blue.index == red.index + span);
+            } else if (h.index == red.index + 2u * span) {
+                wui_tk_gpu_retire_image(ctx, h);
+                green = register_texture(ctx, green_tex, nil, 0u);
+                assert(green.index == red.index + 2u * span);
+            } else {
+                fillers[filler_count++] = h;
+            }
+        }
+        assert(!wui_tk_image_handle_is_nil(blue) && !wui_tk_image_handle_is_nil(green));
+        [red_tex release];
+        [green_tex release];
+    }
+
+    wui_tk_scene scene = {0};
+    assert(wui_tk_scene_reset(&scene, wui_tk_rect2f_make(0.0f, 0.0f, VIEW_W, VIEW_H)) == WUI_TK_OK);
+    add_quad(&scene, 0u, red);
+    add_quad(&scene, 1u, blue);
+    add_quad(&scene, 2u, green);
+    render(ctx, &scene, buf);
+    assert_pixel_near(buf, VIEW_W, 16u, 16u, 220, 30, 40, 255, 1);
+    assert_pixel_near(buf, VIEW_W, 48u, 16u, 30, 60, 210, 255, 1);
+    assert_pixel_near(buf, VIEW_W, 80u, 16u, 20, 200, 60, 255, 1);
+
+    wui_tk_scene_destroy(&scene);
+    wui_tk_gpu_retire_image(ctx, red);
+    wui_tk_gpu_retire_image(ctx, blue);
+    wui_tk_gpu_retire_image(ctx, green);
+    for (uint32_t i = 0u; i < filler_count; i++) {
+        wui_tk_gpu_retire_image(ctx, fillers[i]);
+    }
+    drain_retirements(ctx);
+}
+
+static void expect_rejected(wui_tk_gpu_context *ctx, const wui_tk_external_metal_image_desc *desc) {
+    @autoreleasepool {
+        assert(wui_tk_image_handle_is_nil(wui_tk_gpu_register_external_metal(ctx, desc)));
+    }
+}
+
+static void test_external_rejects_invalid(wui_tk_gpu_context *ctx, id<MTLDevice> dev) {
+    @autoreleasepool {
+        id<MTLTexture> tex = new_solid_texture(dev, 1u, 2u, 3u);
+        wui_tk_external_metal_image_desc good = {
+            .metal_texture = (void *)tex,
+            .width = TEX_SIZE,
+            .height = TEX_SIZE,
+        };
+        wui_tk_external_metal_image_desc d;
+
+        assert(wui_tk_image_handle_is_nil(wui_tk_gpu_register_external_metal(NULL, &good)));
+        expect_rejected(ctx, NULL);
+        d = good;
+        d.metal_texture = NULL;
+        expect_rejected(ctx, &d);
+        d = good;
+        d.width = 0u;
+        expect_rejected(ctx, &d);
+        d = good;
+        d.height = 0u;
+        expect_rejected(ctx, &d);
+
+        /* A texture or event whose device is not the context's device. */
+        WuiTkForeignResource *foreign = [[WuiTkForeignResource alloc] init];
+        d = good;
+        d.metal_texture = (void *)foreign;
+        expect_rejected(ctx, &d);
+        d = good;
+        d.wait_event = (void *)foreign;
+        d.wait_event_value = 1u;
+        expect_rejected(ctx, &d);
+        [foreign release];
+
+        NSArray<id<MTLDevice>> *devices = MTLCopyAllDevices();
+        for (id<MTLDevice> other in devices) {
+            if (other == dev) {
+                continue;
+            }
+            id<MTLTexture> other_tex = new_solid_texture(other, 1u, 2u, 3u);
+            d = good;
+            d.metal_texture = (void *)other_tex;
+            expect_rejected(ctx, &d);
+            [other_tex release];
+            id<MTLEvent> other_event = [other newEvent];
+            d = good;
+            d.wait_event = (void *)other_event;
+            expect_rejected(ctx, &d);
+            [other_event release];
+            printf("test_metal_external: checked foreign device %s\n", other.name.UTF8String);
+        }
+        [devices release];
+
+        /* Only shader-readable 2D textures are sampled. */
+        MTLTextureDescriptor *td =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                               width:TEX_SIZE
+                                                              height:TEX_SIZE
+                                                           mipmapped:NO];
+        td.storageMode = MTLStorageModePrivate;
+        td.usage = MTLTextureUsageRenderTarget;
+        id<MTLTexture> rt_only = [dev newTextureWithDescriptor:td];
+        assert(rt_only != nil);
+        d = good;
+        d.metal_texture = (void *)rt_only;
+        expect_rejected(ctx, &d);
+        [rt_only release];
+
+        td.usage = MTLTextureUsageShaderRead;
+        td.textureType = MTLTextureType2DArray;
+        td.arrayLength = 2u;
+        id<MTLTexture> array_tex = [dev newTextureWithDescriptor:td];
+        assert(array_tex != nil);
+        d = good;
+        d.metal_texture = (void *)array_tex;
+        expect_rejected(ctx, &d);
+        [array_tex release];
+
+        /* The valid descriptor registers, also with a plain MTLEvent of the context's device
+         * that no frame ever waits on, and no rejected attempt leaked a retirement. */
+        wui_tk_image_handle h = wui_tk_gpu_register_external_metal(ctx, &good);
+        assert(!wui_tk_image_handle_is_nil(h));
+        id<MTLEvent> event = [dev newEvent];
+        d = good;
+        d.wait_event = (void *)event;
+        d.wait_event_value = 1u;
+        wui_tk_image_handle with_event = wui_tk_gpu_register_external_metal(ctx, &d);
+        assert(!wui_tk_image_handle_is_nil(with_event));
+        [event release];
+        wui_tk_gpu_retire_image(ctx, h);
+        wui_tk_gpu_retire_image(ctx, with_event);
+        assert(wui_tk_gpu_pending_retirement_count(ctx) == 2u);
+        drain_retirements(ctx);
+        [tex release];
+    }
+}
+
+int main(void) {
+    @autoreleasepool {
+        wui_tk_gpu_context *ctx = wui_tk_gpu_create(NULL);
+        assert(ctx != NULL);
+        assert(wui_tk_gpu_backend(ctx) == WUI_TK_GPU_BACKEND_METAL);
+        id<MTLDevice> dev = (id<MTLDevice>)wui_tk_gpu_native_device(ctx);
+        assert(dev != nil);
+
+        test_external_draw_and_retire(ctx, dev);
+        test_external_wait_event(ctx, dev);
+        test_external_slot_collision(ctx, dev);
+        test_external_rejects_invalid(ctx, dev);
+
+        wui_tk_gpu_destroy(ctx);
+    }
+    printf("test_metal_external: all assertions passed\n");
+    return 0;
+}

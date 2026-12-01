@@ -81,6 +81,13 @@ wui_tk_image_handle wui_tk_gpu_register_external_vk(
     return wui_tk_image_handle_nil();
 }
 
+wui_tk_image_handle wui_tk_gpu_register_external_metal(
+    wui_tk_gpu_context *ctx, const wui_tk_external_metal_image_desc *desc) {
+    (void)ctx;
+    (void)desc;
+    return wui_tk_image_handle_nil();
+}
+
 void wui_tk_gpu_retire_image(wui_tk_gpu_context *ctx, wui_tk_image_handle handle) {
     (void)ctx;
     (void)handle;
