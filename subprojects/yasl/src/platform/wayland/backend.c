@@ -224,24 +224,32 @@ void wayland_egl_display_release(struct wayland_display *d)
     pthread_mutex_unlock(&d->native_mutex);
 }
 
+static EGLenum egl_api_for(const struct yasl_private_gl_options *o)
+{
+    return o->api == YASL_PRIVATE_GL_OPENGL_ES ? EGL_OPENGL_ES_API : EGL_OPENGL_API;
+}
+
 void wayland_egl_surface_release(struct wayland_surface *w)
 {
     struct wayland_display *c = w->conn;
     if (w->egl_context) {
-        if (c->egl_initialized && wayland_egl_sym.eglGetCurrentContext &&
+        if (c && c->egl_initialized && wayland_egl_sym.eglBindAPI)
+            wayland_egl_sym.eglBindAPI(egl_api_for(&w->gl_options));
+        if (c && c->egl_initialized && wayland_egl_sym.eglGetCurrentContext &&
             wayland_egl_sym.eglGetCurrentContext() == w->egl_context)
             wayland_egl_sym.eglMakeCurrent(c->egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
-        if (c->egl_initialized && wayland_egl_sym.eglDestroyContext)
+        if (c && c->egl_initialized && wayland_egl_sym.eglDestroyContext)
             wayland_egl_sym.eglDestroyContext(c->egl_display, w->egl_context);
         w->egl_context = 0;
     }
-    if (w->egl_surface && c->egl_initialized && wayland_egl_sym.eglDestroySurface)
+    if (w->egl_surface && c && c->egl_initialized && wayland_egl_sym.eglDestroySurface)
         wayland_egl_sym.eglDestroySurface(c->egl_display, w->egl_surface);
     w->egl_surface = 0;
     if (w->egl_window && wayland_egl_sym.wl_egl_window_destroy) {
         wayland_egl_sym.wl_egl_window_destroy(w->egl_window);
         w->egl_window = NULL;
     }
+    w->egl_config = 0;
     w->gl_built = false;
 }
 
@@ -254,6 +262,9 @@ void wayland_egl_window_resize(struct wayland_surface *w, int width, int height)
 static bool egl_configure(struct wayland_display *d, const struct yasl_private_gl_options *o, EGLConfig *config)
 {
     if (!d->egl_initialized || !__atomic_load_n(&wayland_egl_sym.ready, __ATOMIC_ACQUIRE))
+        return false;
+    EGLenum api = egl_api_for(o);
+    if (wayland_egl_sym.eglBindAPI(api) != EGL_TRUE)
         return false;
     EGLint renderable = o->api == YASL_PRIVATE_GL_OPENGL_ES
         ? EGL_OPENGL_ES2_BIT : EGL_OPENGL_BIT;
@@ -278,27 +289,26 @@ static bool egl_configure(struct wayland_display *d, const struct yasl_private_g
         EGL_SAMPLES, o->samples,
         EGL_NONE,
     };
-    EGLint api = o->api == YASL_PRIVATE_GL_OPENGL_ES ? EGL_OPENGL_ES_API : EGL_OPENGL_API;
-    if (d->egl_api && d->egl_api != api) return false;
     EGLint count = 0;
-    if (!wayland_egl_sym.eglChooseConfig(d->egl_display, attrs, config, 1, &count) || count < 1)
-        return false;
-    d->egl_api = api;
-    return wayland_egl_sym.eglBindAPI(api) == EGL_TRUE;
+    return wayland_egl_sym.eglChooseConfig(d->egl_display, attrs, config, 1, &count) == EGL_TRUE &&
+           count >= 1;
 }
 
 bool surface_build_gl(struct wayland_surface *w)
 {
     struct wayland_display *d = w->conn;
     const struct yasl_private_gl_options *o = &w->gl_options;
-    if (!egl_configure(d, o, &w->egl_config)) return false;
     EGLContext share_context = EGL_NO_CONTEXT;
     if (w->gl_share) {
-        if (!w->gl_share->gl_built && !surface_build_gl(w->gl_share)) return false;
+        if (!w->gl_share->gl_built && !surface_build_gl(w->gl_share))
+            return false;
         share_context = w->gl_share->egl_context;
     }
+    if (!egl_configure(d, o, &w->egl_config))
+        return false;
     w->egl_window = wayland_egl_sym.wl_egl_window_create(w->surface, w->width, w->height);
-    if (!w->egl_window) return false;
+    if (!w->egl_window)
+        goto err;
     EGLint context_attrs[12];
     int n = 0;
     if (o->api == YASL_PRIVATE_GL_OPENGL_ES) {
@@ -323,8 +333,13 @@ bool surface_build_gl(struct wayland_surface *w)
         }
     }
     context_attrs[n] = EGL_NONE;
+    if (wayland_egl_sym.eglBindAPI(egl_api_for(o)) != EGL_TRUE)
+        goto err;
     w->egl_context = wayland_egl_sym.eglCreateContext(d->egl_display, w->egl_config, share_context, context_attrs);
-    if (w->egl_context == EGL_NO_CONTEXT) { w->egl_context = 0; return false; }
+    if (w->egl_context == EGL_NO_CONTEXT) {
+        w->egl_context = 0;
+        goto err;
+    }
     EGLint surface_attrs[] = {
 #ifdef EGL_GL_COLORSPACE_KHR
         EGL_GL_COLORSPACE_KHR, o->srgb ? EGL_GL_COLORSPACE_SRGB_KHR : EGL_GL_COLORSPACE_LINEAR_KHR,
@@ -333,9 +348,16 @@ bool surface_build_gl(struct wayland_surface *w)
     };
     w->egl_surface = wayland_egl_sym.eglCreateWindowSurface(d->egl_display, w->egl_config,
             (EGLNativeWindowType)w->egl_window, surface_attrs);
-    if (w->egl_surface == EGL_NO_SURFACE) { w->egl_surface = 0; return false; }
+    if (w->egl_surface == EGL_NO_SURFACE) {
+        w->egl_surface = 0;
+        goto err;
+    }
     w->gl_built = true;
     return true;
+
+err:
+    wayland_egl_surface_release(w);
+    return false;
 }
 
 static struct yasl_surface *impl_surface_create_gl(struct yasl_private_display *display,
@@ -388,12 +410,19 @@ static bool gl_make_current_locked(struct yasl_private_display *display, struct 
     if (!w) {
         /* Nothing to detach when EGL is unloaded, uninitialized, or no context is current. */
         if (!d->egl_initialized || d->egl_display == EGL_NO_DISPLAY ||
-            !wayland_egl_sym.eglGetCurrentContext ||
-            wayland_egl_sym.eglGetCurrentContext() == EGL_NO_CONTEXT)
+            !wayland_egl_sym.eglGetCurrentContext)
             return true;
-        if (wayland_egl_sym.eglMakeCurrent(d->egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT) != EGL_TRUE) {
-            errno = egl_failure_errno();
-            return false;
+        static const EGLenum apis[] = { EGL_OPENGL_API, EGL_OPENGL_ES_API };
+        size_t count = wayland_egl_sym.eglBindAPI ? sizeof(apis) / sizeof(apis[0]) : 1;
+        for (size_t i = 0; i < count; i++) {
+            if (wayland_egl_sym.eglBindAPI && wayland_egl_sym.eglBindAPI(apis[i]) != EGL_TRUE)
+                continue;
+            if (wayland_egl_sym.eglGetCurrentContext() == EGL_NO_CONTEXT)
+                continue;
+            if (wayland_egl_sym.eglMakeCurrent(d->egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT) != EGL_TRUE) {
+                errno = egl_failure_errno();
+                return false;
+            }
         }
         return true;
     }
@@ -402,8 +431,12 @@ static bool gl_make_current_locked(struct yasl_private_display *display, struct 
         return false;
     }
     /* A window whose rebuild failed or whose display lacks EGL binds nothing. */
-    if (!d->egl_initialized || !w->egl_context) {
+    if (!d->egl_initialized || !w->gl_built || !w->egl_context || !w->egl_surface) {
         errno = ENOTCONN;
+        return false;
+    }
+    if (wayland_egl_sym.eglBindAPI(egl_api_for(&w->gl_options)) != EGL_TRUE) {
+        errno = egl_failure_errno();
         return false;
     }
     if (wayland_egl_sym.eglMakeCurrent(d->egl_display, w->egl_surface, w->egl_surface, w->egl_context) != EGL_TRUE) {
@@ -507,19 +540,21 @@ static struct input_queue *impl_surface_input_queue(struct yasl_surface *s)
     return w ? &w->input : NULL;
 }
 
-/* xdg-shell limits are logical and a zero axis means no limit. A window keeps
- * the compositor floor, and a fixed-size window pins its own size. */
+/* xdg-shell limits are logical and a zero axis means no limit. A resizable
+ * window keeps the compositor floor, and a fixed-size window pins its logical size. */
 static void apply_size_limits(struct wayland_surface *w)
 {
     if (!w->toplevel || w->conn->lost) return;
-    int32_t min_x = w->min_size.x, min_y = w->min_size.y;
-    int32_t max_x = w->max_size.x, max_y = w->max_size.y;
+    int32_t min_x = YASL_PRIVATE_MIN_LOGICAL_PX, min_y = YASL_PRIVATE_MIN_LOGICAL_PX;
+    int32_t max_x = 0, max_y = 0;
     if (w->base.creation_flags & YASL_PRIVATE_SURFACE_FIXED_SIZE) {
-        min_x = max_x = w->base.size.x;
-        min_y = max_y = w->base.size.y;
+        int32_t logical_w = w->floating_width > 0 ? w->floating_width : w->logical_width;
+        int32_t logical_h = w->floating_height > 0 ? w->floating_height : w->logical_height;
+        if (logical_w > 0 && logical_h > 0) {
+            min_x = max_x = logical_w;
+            min_y = max_y = logical_h;
+        }
     }
-    if (min_x < YASL_PRIVATE_MIN_LOGICAL_PX) min_x = YASL_PRIVATE_MIN_LOGICAL_PX;
-    if (min_y < YASL_PRIVATE_MIN_LOGICAL_PX) min_y = YASL_PRIVATE_MIN_LOGICAL_PX;
     xdg_toplevel_set_min_size(w->toplevel, min_x, min_y);
     xdg_toplevel_set_max_size(w->toplevel, max_x, max_y);
 }
@@ -574,20 +609,6 @@ static bool impl_surface_set_maximized(struct yasl_surface *s, bool enabled)
     return true;
 }
 
-static bool impl_surface_set_size_limits(struct yasl_surface *s,
-        struct yasl_private_vector2i min, struct yasl_private_vector2i max)
-{
-    struct wayland_surface *w = (struct wayland_surface *)s;
-    if (!w || w->closed || w->destroyed || (!w->toplevel && !w->conn->lost)) {
-        errno = EINVAL;
-        return false;
-    }
-    w->min_size = min;
-    w->max_size = max;
-    apply_size_limits(w);
-    return true;
-}
-
 static bool impl_surface_minimize(struct yasl_surface *s){
     struct wayland_surface *w = (struct wayland_surface *)s;
     if (!w || w->closed || w->destroyed || !w->toplevel) {
@@ -605,11 +626,6 @@ static struct yasl_private_display *impl_surface_display(const struct yasl_surfa
     return result ? &result->base : NULL;
 }
 
-static void impl_surface_set_callbacks(struct yasl_surface *s, const struct yasl_private_window_cbs *cbs, void *ud)
-{
-    wayland_surface_set_callbacks((struct wayland_surface *)s, cbs, ud);
-}
-
 static void impl_surface_set_title(struct yasl_surface *s, const char *title)
 {
     wayland_surface_set_title((struct wayland_surface *)s, title);
@@ -618,11 +634,6 @@ static void impl_surface_set_title(struct yasl_surface *s, const char *title)
 static void impl_surface_schedule_redraw(struct yasl_surface *s)
 {
     wayland_surface_schedule_redraw((struct wayland_surface *)s);
-}
-
-static bool impl_surface_present(struct yasl_surface *s, const struct yasl_private_framebuffer *fb, const struct yasl_private_damage_list *damage)
-{
-    return wayland_surface_present((struct wayland_surface *)s, fb, damage);
 }
 
 static bool impl_surface_cpu_acquire(struct yasl_surface *s, struct yasl_private_framebuffer *out)
@@ -686,21 +697,6 @@ static void impl_surface_set_ime_caret(struct yasl_surface *s, struct yasl_priva
     wayland_surface_set_ime_caret((struct wayland_surface *)s, caret);
 }
 
-static bool impl_surface_start_interactive_move(struct yasl_surface *s)
-{
-    return wayland_surface_start_interactive_move((struct wayland_surface *)s);
-}
-
-static bool impl_surface_start_interactive_resize(struct yasl_surface *s, enum yasl_private_resize_edge edge)
-{
-    return wayland_surface_start_interactive_resize((struct wayland_surface *)s, edge);
-}
-
-static bool impl_surface_show_window_menu(struct yasl_surface *s, struct yasl_private_vector2i pos)
-{
-    return wayland_surface_show_window_menu((struct wayland_surface *)s, pos);
-}
-
 static bool impl_surface_drag_carry(struct yasl_surface *s, struct yasl_private_vector2i offset)
 {
     return wayland_surface_drag_carry((struct wayland_surface *)s, offset);
@@ -715,11 +711,6 @@ static bool impl_surface_read_pixels(struct yasl_surface *s, uint32_t *out, size
                                      struct yasl_private_vector2i *size)
 {
     return wayland_surface_read_pixels((struct wayland_surface *)s, out, cap, size);
-}
-
-static bool impl_surface_bell(struct yasl_surface *s)
-{
-    return wayland_surface_bell((struct wayland_surface *)s);
 }
 
 static void *impl_display_get_native_handle(struct yasl_private_display *d)
@@ -767,10 +758,8 @@ const struct yasl_private_backend_ops yasl_private_wayland_backend = {
     .surface_set_maximized = impl_surface_set_maximized,
     .surface_minimize = impl_surface_minimize,
     .surface_display = impl_surface_display,
-    .surface_set_callbacks = impl_surface_set_callbacks,
     .surface_set_title = impl_surface_set_title,
     .surface_schedule_redraw = impl_surface_schedule_redraw,
-    .surface_present = impl_surface_present,
     .surface_cpu_acquire = impl_surface_cpu_acquire,
     .surface_cpu_commit = impl_surface_cpu_commit,
     .surface_cpu_discard = impl_surface_cpu_discard,
@@ -783,17 +772,10 @@ const struct yasl_private_backend_ops yasl_private_wayland_backend = {
     .surface_ime_preedit = impl_surface_ime_preedit,
     .surface_ime_preedit_cursor = impl_surface_ime_preedit_cursor,
     .surface_set_ime_caret = impl_surface_set_ime_caret,
-    .surface_start_interactive_move = impl_surface_start_interactive_move,
-    .surface_start_interactive_resize = impl_surface_start_interactive_resize,
-    .surface_show_window_menu = impl_surface_show_window_menu,
     .surface_drag_carry = impl_surface_drag_carry,
     .surface_place_under_pointer = impl_surface_place_under_pointer,
-    .surface_bell = impl_surface_bell,
     .surface_read_pixels = impl_surface_read_pixels,
     .display_get_native_handle = impl_display_get_native_handle,
     .surface_get_native_handle = impl_surface_get_native_handle,
-    /* Wayland lets the compositor place windows and stack them, so it has no
-     * hook for a position, an opacity, a stack layer, or a taskbar filter. */
-    .surface_set_size_limits = impl_surface_set_size_limits,
     .display_monitors = conn_display_monitors,
 };

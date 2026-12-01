@@ -142,19 +142,38 @@ static void publish_surface_scale(struct wayland_surface *w)
 {
     if (w->viewport) {
         wp_viewport_set_destination(w->viewport, w->logical_width, w->logical_height);
-    } else if (w->scale_120 % YASL_PRIVATE_SCALE_UNIT == 0 &&
+    } else if (w->surface && w->scale_120 % YASL_PRIVATE_SCALE_UNIT == 0 &&
                wl_proxy_get_version((struct wl_proxy *)w->surface) >=
                WL_SURFACE_SET_BUFFER_SCALE_SINCE_VERSION) {
         wl_surface_set_buffer_scale(w->surface, (int32_t)(w->scale_120 / YASL_PRIVATE_SCALE_UNIT));
     }
 }
 
+static void surface_request_scale(struct wayland_surface *w, uint32_t scale_120);
+
+/* Propagate parent scale changes to child popups that still track the previous
+ * parent scale, preserving any scale the compositor assigned directly to a popup. */
+static void surface_propagate_scale(struct wayland_surface *w, uint32_t old_scale, uint32_t new_scale)
+{
+    if (!w->conn || !old_scale || !new_scale || old_scale == new_scale)
+        return;
+    for (struct wayland_surface *child = w->conn->surfaces; child; child = child->conn_next) {
+        if (child->parent != w || child->closed || child->destroyed)
+            continue;
+        uint32_t child_scale = child->pending_scale_120 ? child->pending_scale_120 : child->scale_120;
+        if (child_scale == old_scale)
+            surface_request_scale(child, new_scale);
+    }
+}
+
 static void surface_request_scale(struct wayland_surface *w, uint32_t scale_120)
 {
     if (!scale_120 || scale_120 == w->pending_scale_120) return;
+    uint32_t old_scale = w->pending_scale_120 ? w->pending_scale_120 : w->scale_120;
     w->pending_scale_120 = scale_120;
     w->size_pending = true;
     wayland_surface_schedule_redraw(w);
+    surface_propagate_scale(w, old_scale, scale_120);
 }
 
 static int apply_pending_geometry_locked(struct wayland_surface *w)
@@ -287,6 +306,8 @@ static int apply_pending_geometry_locked(struct wayland_surface *w)
             w->buffers[i].presented = false;
     }
     publish_surface_scale(w);
+    if (rescaled)
+        surface_propagate_scale(w, old_scale, w->scale_120);
     if (resized || rescaled) {
         yasl_private_surface_notify_configure(&w->base, (struct yasl_private_geometry){
             .size = { .x = width, .y = height }, .scale_120 = w->scale_120,
@@ -358,7 +379,8 @@ void surface_follow_outputs(struct wayland_surface *w)
         w->clock.refresh_ns = refresh;
     if (gl) pthread_mutex_unlock(&w->conn->native_mutex);
 
-    if (need_scale)
+    if (need_scale && max_scale > 0 &&
+        (uint32_t)max_scale <= UINT32_MAX / YASL_PRIVATE_SCALE_UNIT)
         surface_request_scale(w, (uint32_t)max_scale * YASL_PRIVATE_SCALE_UNIT);
 }
 
@@ -382,7 +404,13 @@ static void surface_preferred_scale(void *data, struct wl_surface *surface, int3
 {
     (void)surface;
     struct wayland_surface *w = data;
-    if (w->frac_scale || w->parent || factor <= 0)
+    if (factor <= 0 || (uint32_t)factor > UINT32_MAX / YASL_PRIVATE_SCALE_UNIT)
+        return;
+    /* Fractional scale is more precise than the wl_surface integer scale;
+     * ignore an integer event that equals the ceiling of an active fractional scale. */
+    uint32_t cur = w->pending_scale_120 ? w->pending_scale_120 : w->scale_120;
+    if (w->frac_scale && cur % YASL_PRIVATE_SCALE_UNIT != 0 &&
+        (cur + YASL_PRIVATE_SCALE_UNIT - 1) / YASL_PRIVATE_SCALE_UNIT == (uint32_t)factor)
         return;
     surface_request_scale(w, (uint32_t)factor * YASL_PRIVATE_SCALE_UNIT);
 }
@@ -508,8 +536,10 @@ static void presented(void *data, struct wp_presentation_feedback *fb,
         uint64_t ns = conn_pres_to_mono(w->conn,
             (((uint64_t)tv_sec_hi << 32) | tv_sec_lo) * 1000000000ull + tv_nsec);
         if (refresh) w->clock.refresh_ns = refresh;
-        w->clock.last_present_ns = ns;
-        w->clock.source = YASL_PRIVATE_TIMING_PRESENTATION;
+        if (ns) {
+            w->clock.last_present_ns = ns;
+            w->clock.source = YASL_PRIVATE_TIMING_PRESENTATION;
+        }
     }
     (void)fb;
     feedback_destroy(feedback);
@@ -600,14 +630,16 @@ static void commit_buffer(struct wayland_surface *w, int idx)
         uint64_t now = yasl_private_loop_now_ns();
         uint64_t next = yasl_private_clock_next_present_ns(&w->clock);
         bool soon = next > now && next - now < (uint64_t)(w->clock.refresh_ns * 1.5);
-        next = conn_mono_to_pres(w->conn, next);
         if (soon) {
-            uint64_t sec = next / 1000000000ull;
-            uint32_t nsec = (uint32_t)(next % 1000000000ull);
-            wp_commit_timer_v1_set_timestamp(w->commit_timer,
-                (uint32_t)(sec >> 32),
-                (uint32_t)sec,
-                nsec);
+            uint64_t target = conn_mono_to_pres(w->conn, next);
+            if (target) {
+                uint64_t sec = target / 1000000000ull;
+                uint32_t nsec = (uint32_t)(target % 1000000000ull);
+                wp_commit_timer_v1_set_timestamp(w->commit_timer,
+                    (uint32_t)(sec >> 32),
+                    (uint32_t)sec,
+                    nsec);
+            }
         }
     }
 
@@ -636,21 +668,6 @@ static bool submit_current_buffer(struct wayland_surface *w, const struct yasl_p
     return true;
 }
 
-bool wayland_surface_present(struct wayland_surface *w, const struct yasl_private_framebuffer *fb,
-                          const struct yasl_private_damage_list *damage)
-{
-    if (!w || w->base.presenter != YASL_PRIVATE_PRESENTER_CPU ||
-        w->closed || !w->frame_active || w->frame_presented || !fb ||
-        !damage || fb->pixels != w->frame.target.pixels ||
-        fb->size.x != w->width || fb->size.y != w->height)
-        return false;
-
-    if (!submit_current_buffer(w, damage))
-        return false;
-    w->frame_presented = true;
-    return true;
-}
-
 bool wayland_surface_cpu_acquire(struct wayland_surface *w, struct yasl_private_framebuffer *out)
 {
     if (!w || !out || w->destroyed || w->closed ||
@@ -662,7 +679,7 @@ bool wayland_surface_cpu_acquire(struct wayland_surface *w, struct yasl_private_
         errno = ENOTCONN;
         return false;
     }
-    if (w->frame_active || w->direct_acquired) {
+    if (w->direct_acquired) {
         errno = EBUSY;
         return false;
     }
@@ -685,22 +702,34 @@ bool wayland_surface_cpu_acquire(struct wayland_surface *w, struct yasl_private_
         errno = EAGAIN;
         return false;
     }
-    if (w->has_shown && idx == w->shown)
-        w->has_shown = false;
-    if (buffer_prepare(w, &w->buffers[idx], w->width, w->height, &buffer_listener) < 0) {
+    struct buffer *b = &w->buffers[idx];
+    uint32_t *prev_pixels = b->pixels;
+    int prev_width = b->width, prev_height = b->height;
+    /* Preserve w->has_shown unless the shown slot is reallocated, resized, or
+     * cleared, so a failed preparation or a call to wayland_surface_cpu_discard
+     * keeps the last presented frame readable. */
+    errno = 0;
+    if (buffer_prepare(w, b, w->width, w->height, &buffer_listener) < 0) {
+        if (w->has_shown && idx == w->shown &&
+            (b->pixels != prev_pixels || b->width != prev_width || b->height != prev_height))
+            w->has_shown = false;
         w->frames_skipped++;
         if (!errno) errno = ENOMEM;
         return false;
     }
+    if (w->has_shown && idx == w->shown &&
+        (w->parent || b->pixels != prev_pixels ||
+         b->width != prev_width || b->height != prev_height))
+        w->has_shown = false;
     w->cur = idx;
     w->want_draw = false;
     if (w->parent)
-        memset(w->buffers[idx].pixels, 0, (size_t)w->width * (size_t)w->height * sizeof(uint32_t));
+        memset(b->pixels, 0, (size_t)w->width * (size_t)w->height * sizeof(uint32_t));
     w->damage = (struct yasl_private_damage_list){0};
     w->direct_acquired = true;
     *out = (struct yasl_private_framebuffer){
         .generation = yasl_private_frame_begin(&w->base),
-        .pixels = w->buffers[idx].pixels,
+        .pixels = b->pixels,
         .size = { .x = w->width, .y = w->height },
         .stride_bytes = w->width * (int)sizeof(uint32_t),
     };
@@ -747,71 +776,10 @@ void wayland_surface_cpu_discard(struct wayland_surface *w)
 bool wayland_surface_read_pixels(struct wayland_surface *w, uint32_t *out, size_t cap,
                                  struct yasl_private_vector2i *size)
 {
-    if (!w || w->closed || w->frame_active || w->direct_acquired || !w->has_shown) return false;
+    if (!w || w->closed || w->direct_acquired || !w->has_shown) return false;
     const struct buffer *b = &w->buffers[w->shown];
     if (!b->pixels) return false;
     return yasl_private_copy_frame(b->pixels, (struct yasl_private_vector2i){b->width, b->height}, out, cap, size);
-}
-
-bool surface_draw_ready(const struct wayland_surface *w)
-{
-    return w->want_draw && w->configured && !w->closed &&
-           w->cbs && w->cbs->draw &&
-           w->base.presenter == YASL_PRIVATE_PRESENTER_CPU &&
-           buffer_pick_free_index(w->buffers, w->cur) >= 0;
-}
-
-void surface_draw_frame(struct wayland_surface *w)
-{
-    if (w->closed || !w->configured || w->base.presenter != YASL_PRIVATE_PRESENTER_CPU)
-        return;
-    if (apply_pending_geometry(w) < 0) {
-        surface_fail(w);
-        return;
-    }
-    if (w->closed || !w->cbs->draw || !w->want_draw) {
-        if (!w->cbs->draw) w->want_draw = false;
-        return;
-    }
-
-    int idx = buffer_pick_free_index(w->buffers, w->cur);
-    if (idx < 0) {
-        w->frames_skipped++;
-        return;
-    }
-    bool preserved = w->has_shown && idx == w->shown && w->buffers[idx].presented &&
-        !w->parent && w->buffers[idx].proxy && !w->buffers[idx].busy &&
-        w->buffers[idx].width == w->width && w->buffers[idx].height == w->height;
-    /* Drawing reuses the presented buffer only after the compositor released it. */
-    if (w->has_shown && idx == w->shown)
-        w->has_shown = false;
-    if (buffer_prepare(w, &w->buffers[idx], w->width, w->height, &buffer_listener) < 0) {
-        w->frames_skipped++;
-        return;
-    }
-    w->cur = idx;
-    w->want_draw = false;
-
-    if (w->parent)
-        memset(w->buffers[idx].pixels, 0, (size_t)w->width * (size_t)w->height * sizeof(uint32_t));
-    w->damage = (struct yasl_private_damage_list){0};
-    w->frame = (struct yasl_private_frame){
-        .surface = &w->base,
-        .target = {
-            .generation = yasl_private_frame_begin(&w->base),
-            .pixels = w->buffers[idx].pixels,
-            .size = { .x = w->width, .y = w->height },
-            .preserved = preserved,
-        },
-    };
-    w->frame_active = true;
-    w->frame_presented = false;
-    yasl_private_surface_draw(&w->base, &w->frame);
-    if (w->closed || w->destroyed)
-        return;
-    w->frame_active = false;
-    if (!w->frame_presented)
-        w->frames_skipped++;
 }
 
 int surface_init_scaling(struct wayland_surface *w)
@@ -821,7 +789,7 @@ int surface_init_scaling(struct wayland_surface *w)
         w->viewport = wp_viewporter_get_viewport(w->conn->viewporter, w->surface);
         if (!w->viewport) return -1;
     }
-    if (w->conn->scale_mgr && w->viewport && !w->parent) {
+    if (w->conn->scale_mgr && w->viewport) {
         w->frac_scale = wp_fractional_scale_manager_v1_get_fractional_scale(
                 w->conn->scale_mgr, w->surface);
         if (!w->frac_scale) return -1;

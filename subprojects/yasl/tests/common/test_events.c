@@ -2,27 +2,10 @@
 
 #include <assert.h>
 #include <errno.h>
-#include <pthread.h>
-#include <stdlib.h>
 #include <string.h>
-#include <time.h>
-
-static void sleep_ms(int ms)
-{
-    struct timespec ts = {.tv_sec = ms / 1000, .tv_nsec = (long)(ms % 1000) * 1000000L};
-    nanosleep(&ts, NULL);
-}
 
 static struct input_queue *queue(struct yasl_surface *s) { return &s->input; }
 static const struct yasl_private_backend_ops ops = {.surface_input_queue = queue};
-static int released;
-static pthread_t owner;
-static void release(void *payload)
-{
-    assert(pthread_equal(owner, pthread_self()));
-    assert(payload == &released);
-    released++;
-}
 
 static void setup(struct yasl_private_display *d, struct yasl_surface *a, struct yasl_surface *b)
 {
@@ -89,116 +72,9 @@ static void test_order_and_lifetimes(void)
     /* Reusing object memory must never reuse the identity. */
     assert(yasl_private_events_register(&a));
     assert(a.id != aid);
-    errno = 0;
-    assert(!yasl_private_display_post(&d, &(struct yasl_private_message){.target_id = aid}));
-    assert(errno == ENOENT);
+    assert(!yasl_private_events_find(&d, aid));
+    assert(yasl_private_events_find(&d, a.id) == &a);
     teardown(&d, &a, &b);
-}
-
-struct producer { struct yasl_private_display *display; uint64_t target; };
-static void *post_worker(void *ud)
-{
-    struct producer *producer = ud;
-    for (uint32_t i = 0; i < 32; i++)
-        assert(yasl_private_display_post(producer->display, &(struct yasl_private_message){
-            .target_id = producer->target, .code = i, .payload = &released, .release = release}));
-    return NULL;
-}
-
-static void test_post_cleanup(void)
-{
-    struct yasl_private_display d;
-    struct yasl_surface a, b;
-    setup(&d, &a, &b);
-    owner = pthread_self();
-    released = 0;
-    pthread_t worker;
-    struct producer producer = {&d, a.id};
-    assert(!pthread_create(&worker, NULL, post_worker, &producer));
-    assert(!pthread_join(worker, NULL));
-    struct yasl_private_event ev;
-    for (uint32_t i = 0; i < 8; i++) {
-        assert(yasl_private_display_poll_event(&d, &ev));
-        assert(ev.user.code == i && ev.surface == &a);
-    }
-    assert(released == 7); /* Last event remains borrowed. */
-    yasl_private_events_unregister(&a);
-    assert(released == 31); /* Undelivered target messages canceled. */
-    assert(!yasl_private_display_poll_event(&d, &ev));
-    assert(yasl_private_display_post(&d, &(struct yasl_private_message){.payload = &released, .release = release}));
-    yasl_private_events_close(&d);
-    assert(released == 33); /* Pending message and last consumed message. */
-    errno = 0;
-    assert(!yasl_private_display_post(&d, &(struct yasl_private_message){.payload = &released, .release = release}));
-    assert(errno == EINVAL && released == 33);
-}
-
-/* A producer wakes a loop that waits, and the event is there when it returns. */
-struct loop_producer {
-    struct yasl_private_display *display;
-    uint64_t target;
-    uint32_t code;
-};
-
-static void *post_to_waiting_loop(void *ud)
-{
-    struct loop_producer *producer = ud;
-    sleep_ms(20);
-    assert(yasl_private_display_post(producer->display, &(struct yasl_private_message){
-        .target_id = producer->target, .code = producer->code}));
-    return NULL;
-}
-
-static void test_post_wakes_loop(void)
-{
-    struct yasl_private_display d;
-    struct yasl_surface a, b;
-    setup(&d, &a, &b);
-    owner = pthread_self();
-    d.loop = yasl_loop_create();
-    assert(d.loop);
-    struct loop_producer producer = {&d, a.id, 77};
-    pthread_t worker;
-    assert(!pthread_create(&worker, NULL, post_to_waiting_loop, &producer));
-    /* The loop waits until the producer posts; the wake pipe ends the wait. */
-    assert(yasl_loop_step(d.loop, -1) >= 1);
-    assert(!pthread_join(worker, NULL));
-    struct yasl_private_event ev;
-    assert(yasl_private_display_poll_event(&d, &ev));
-    assert(ev.type == YASL_PRIVATE_EVENT_USER && ev.user.code == 77 && ev.surface == &a);
-    teardown(&d, &a, &b);
-    assert(yasl_loop_destroy(d.loop) == 0);
-}
-
-static int damage_count;
-static bool present(struct yasl_surface *s, const struct yasl_private_framebuffer *target,
-                    const struct yasl_private_damage_list *damage)
-{
-    (void)s; (void)target;
-    damage_count = damage->n;
-    return true;
-}
-static void test_damage(void)
-{
-    struct yasl_private_backend_ops present_ops = {.surface_present = present};
-    struct yasl_private_display d = {.ops = &present_ops};
-    struct yasl_surface s = {.display = &d, .frame_generation = 1, .drawing = true};
-    struct yasl_private_frame frame = {.surface = &s, .target = {.generation = 1, .size = {8, 8}}};
-    s.active_frame = &frame;
-    struct yasl_private_rect2i rects[YASL_PRIVATE_DAMAGE_MAX + 1] = {{0}};
-    assert(yasl_private_frame_present(&frame, NULL, 0) && damage_count == -1);
-    assert(!yasl_private_frame_present(&frame, NULL, 0) && errno == EALREADY);
-    s.frame_presented = false;
-    assert(yasl_private_frame_present(&frame, rects, 0) && damage_count == 0);
-    s.frame_presented = false;
-    assert(yasl_private_frame_present(&frame, rects, YASL_PRIVATE_DAMAGE_MAX + 1) && damage_count == -1);
-    s.frame_presented = false;
-    rects[YASL_PRIVATE_DAMAGE_MAX].width = -1;
-    errno = 0;
-    assert(!yasl_private_frame_present(&frame, rects, YASL_PRIVATE_DAMAGE_MAX + 1) && errno == EINVAL);
-    assert(!yasl_private_frame_present(&frame, NULL, 1));
-    s.drawing = false;
-    assert(!yasl_private_frame_present(&frame, NULL, 0));
 }
 
 static void test_failures(void)
@@ -221,7 +97,6 @@ static void test_failures(void)
     assert(yasl_private_events_error(&d) == ENOMEM);
     teardown(&d, &a, &b);
 }
-
 
 static void test_fifo_preserves_notifications(void)
 {
@@ -276,42 +151,9 @@ static void test_drop_and_edit_text_owned(void)
     teardown(&d, &a, &b);
 }
 
-/* A reused node must not run the release callback of its previous message. */
-static void test_reuse_clears_release(void)
-{
-    struct yasl_private_display d;
-    struct yasl_surface a, b;
-    setup(&d, &a, &b);
-    owner = pthread_self();
-    released = 0;
-    struct yasl_private_event ev;
-    assert(yasl_private_display_post(&d, &(struct yasl_private_message){
-        .target_id = a.id, .payload = &released, .release = release}));
-    assert(yasl_private_display_poll_event(&d, &ev) && ev.type == YASL_PRIVATE_EVENT_USER);
-    assert(released == 0); /* The borrowed node stays until the next poll. */
-    /* The next event frees the borrowed node, so a later push reuses it. */
-    yasl_private_surface_notify_state(&a, YASL_PRIVATE_STATE_ACTIVATED);
-    assert(yasl_private_display_poll_event(&d, &ev) && ev.type == YASL_PRIVATE_EVENT_WINDOW_STATE);
-    assert(released == 1); /* The message is released once, not twice. */
-    yasl_private_surface_notify_close(&a);
-    assert(yasl_private_display_poll_event(&d, &ev) && ev.type == YASL_PRIVATE_EVENT_WINDOW_CLOSE);
-    assert(released == 1);
-    char text[] = "kept";
-    assert(input_queue_push(&a.input, &(struct yasl_private_event){
-        .type = YASL_PRIVATE_EVENT_TEXT, .surface = &a, .text = {text, 4}}));
-    assert(yasl_private_display_poll_event(&d, &ev) && ev.type == YASL_PRIVATE_EVENT_TEXT);
-    assert(!strcmp(ev.text.data, "kept") && released == 1);
-    teardown(&d, &a, &b);
-    assert(released == 1);
-}
-
 int main(void)
 {
     test_order_and_lifetimes();
-    test_post_cleanup();
-    test_post_wakes_loop();
-    test_reuse_clears_release();
-    test_damage();
     test_failures();
     test_fifo_preserves_notifications();
     test_drop_and_edit_text_owned();

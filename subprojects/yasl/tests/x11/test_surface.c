@@ -1,38 +1,6 @@
-/* Raw motion and size-limit hints without an X server. The window-manager
- * calls are stubs, and the raw motion event needs only its own record.
+/* Raw motion and monitor-unit conversion without an X server.
  * window.c comes first, so its feature-test macros reach the system headers. */
-#define XGetWMNormalHints test_get_normal_hints
-#define XSetWMNormalHints test_set_normal_hints
-#define XFlush test_flush
 #include "../../src/platform/x11/window.c"
-#undef XGetWMNormalHints
-#undef XSetWMNormalHints
-#undef XFlush
-
-static XSizeHints hints;
-static long hints_supplied;
-static int hints_sets;
-
-int test_get_normal_hints(Display *display, Window window, XSizeHints *out, long *supplied)
-{
-    assert(display && window == 42 && out && supplied);
-    *out = hints;
-    *supplied = hints_supplied;
-    return 1;
-}
-
-void test_set_normal_hints(Display *display, Window window, XSizeHints *value)
-{
-    assert(display && window == 42 && value);
-    hints = *value;
-    hints_sets++;
-}
-
-int test_flush(Display *display)
-{
-    assert(display);
-    return 1;
-}
 
 /* A single axis alone is a real delta. raw_values holds only the set bits, so
  * the second motion axis must not read the first value. */
@@ -80,39 +48,6 @@ static void test_raw_motion(void)
     assert(display.raw_delta.x == 4 && display.raw_delta.y == 5);
 }
 
-/* A zero maximum removes the limit of that axis, and the other axis keeps its
- * own limit. XSizeHints has one flag for both, so a free axis gets the largest
- * value instead of zero. */
-static void test_size_limits(void)
-{
-    struct x11_display display = {0};
-    display.native = (Display *)&display;
-    struct x11_surface surface = {.base = {.display = &display.base, .scale_120 = 240},
-                                  .window = 42};
-
-    hints = (XSizeHints){0};
-    hints_supplied = 0;
-    hints_sets = 0;
-    assert(surface_set_size_limits(&surface.base,
-            (struct yasl_private_vector2i){10, 20},
-            (struct yasl_private_vector2i){100, 0}));
-    assert(hints_sets == 1);
-    assert((hints.flags & (PMinSize | PMaxSize)) == (PMinSize | PMaxSize));
-    assert(hints.min_width == 20 && hints.min_height == 40);
-    assert(hints.max_width == 200 && hints.max_height == X11_SIZE_LIMIT_MAX);
-
-    assert(surface_set_size_limits(&surface.base,
-            (struct yasl_private_vector2i){0, 0},
-            (struct yasl_private_vector2i){0, 50}));
-    assert(hints.max_width == X11_SIZE_LIMIT_MAX && hints.max_height == 100);
-
-    /* No maximum clears the maximum flag. */
-    assert(surface_set_size_limits(&surface.base,
-            (struct yasl_private_vector2i){0, 0},
-            (struct yasl_private_vector2i){0, 0}));
-    assert(!(hints.flags & PMaxSize));
-}
-
 /* RandR reports device pixels; the monitor API reports logical units. */
 static void test_monitor_units(void)
 {
@@ -136,7 +71,6 @@ static void test_monitor_units(void)
 int main(void)
 {
     test_raw_motion();
-    test_size_limits();
     test_monitor_units();
     return 0;
 }

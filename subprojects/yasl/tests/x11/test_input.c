@@ -528,19 +528,13 @@ int main(void)
     check_request_completion(d, s);
     check_xim_callbacks(base, s);
 
-    /* Test CSD interactive actions, window menu, and IME caret */
+    /* Test CSD capability, text input capability, and IME caret */
     assert(yasl_private_display_caps(base) & YASL_PRIVATE_CAP_CSD);
     assert(yasl_private_display_caps(base) & YASL_PRIVATE_CAP_TEXT_INPUT);
     yasl_private_surface_set_ime_caret(surface, (struct yasl_private_rect2i){10, 20, 2, 16});
     assert(yasl_private_surface_ime_preedit(surface) == NULL);
     int begin = -1, end = -1;
     assert(!yasl_private_surface_ime_preedit_cursor(surface, &begin, &end));
-    /* The window menu, move and resize need a button held; nothing presses one here. */
-    errno = 0;
-    assert(!yasl_private_surface_show_window_menu(surface, (struct yasl_private_vector2i){50, 50}) &&
-           errno == ESTALE);
-    errno = 0;
-    assert(!yasl_private_surface_start_interactive_move(surface) && errno == ESTALE);
 
     /* A decorated window uses system decorations; an undecorated one is CSD. */
     assert(!(surface->state & YASL_PRIVATE_STATE_CSD));

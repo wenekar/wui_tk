@@ -175,7 +175,6 @@ struct wayland_surface *wayland_surface_create_popup(struct wayland_surface *par
     w->conn_next = c->surfaces;
     c->surfaces = w;
     w->parent = parent;
-    wayland_surface_set_callbacks(w, NULL, NULL);
     w->clock.refresh_ns = parent->clock.refresh_ns;
 
     w->surface = wl_compositor_create_surface(c->compositor);

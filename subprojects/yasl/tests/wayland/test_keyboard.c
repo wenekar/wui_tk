@@ -47,7 +47,6 @@ int main(void)
     d.xkb_ctx = xkb_context_new(0);
     assert(d.xkb_ctx);
     struct wayland_surface w = {.base.display = &d.base, .conn = &d};
-    wayland_surface_set_callbacks(&w, NULL, NULL);
     struct seat s = {.conn = &d, .keyboard_focus = &w, .repeat_fd = -1,
         .compose_attempted = true};
     const char compose[] = "<dead_acute> <e> : \"é\" U00E9\n";

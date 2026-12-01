@@ -23,6 +23,7 @@ struct tablet_tool {
     uint8_t kind;
     bool in_contact, pen_in_proximity;
     bool eraser;
+    bool awaiting_motion;
 };
 
 struct tablet_device {
@@ -56,14 +57,29 @@ void seat_note_input(struct seat *s, uint32_t serial)
     s->conn->active_seat = s;
 }
 
+static bool seat_has_held_press(const struct seat *s)
+{
+    if (!s) return false;
+    if (s->pointer_buttons != 0 || (s->tool && s->tool->in_contact))
+        return true;
+    /* A touch contact is a press too; touch_down records its serial. */
+    for (int i = 0; i < SEAT_TOUCH_POINTS; i++)
+        if (s->touch_points[i].active)
+            return true;
+    return false;
+}
+
 uint32_t seat_held_press_serial(const struct seat *s)
 {
-    if (!s) return 0;
-    bool held = s->pointer_buttons != 0 || (s->tool && s->tool->in_contact);
-    /* A touch contact is a press too; touch_down records its serial. */
-    for (int i = 0; !held && i < SEAT_TOUCH_POINTS; i++)
-        held = s->touch_points[i].active;
-    return held ? s->press_serial : 0;
+    return seat_has_held_press(s) ? s->press_serial : 0;
+}
+
+static void seat_clear_press_if_idle(struct seat *s)
+{
+    if (!seat_has_held_press(s)) {
+        s->press_surface = NULL;
+        s->press_serial = 0;
+    }
 }
 
 static void push_pointer_at(struct seat *s, struct wayland_surface *w,
@@ -309,11 +325,8 @@ static void press_queue_forget(struct press_queue *q, struct wayland_surface *w)
     }
 }
 
-void seat_pointer_reset(struct seat *s)
+static void seat_axis_reset(struct seat *s)
 {
-    s->pointer_buttons = 0;
-    s->pointer_serial = 0;
-    s->motion_pending = false;
     memset(s->axis, 0, sizeof(s->axis));
     memset(s->axis_pixels, 0, sizeof(s->axis_pixels));
     memset(s->axis_value120, 0, sizeof(s->axis_value120));
@@ -324,7 +337,16 @@ void seat_pointer_reset(struct seat *s)
     s->scroll_gesture = false;
     s->axis_phase = 0;
     s->axis_source = WL_POINTER_AXIS_SOURCE_WHEEL;
+}
+
+void seat_pointer_reset(struct seat *s)
+{
+    s->pointer_buttons = 0;
+    s->pointer_serial = 0;
+    s->motion_pending = false;
+    seat_axis_reset(s);
     s->cursor_shape = -1;
+    seat_clear_press_if_idle(s);
 }
 
 static void pointer_frame(void *data, struct wl_pointer *pointer);
@@ -372,15 +394,16 @@ static void pointer_leave(void *data, struct wl_pointer *pointer,
     (void)pointer; (void)serial; (void)surface;
     struct seat *s = data;
     struct wayland_surface *w = s->pointer_focus;
-    s->pointer_focus = NULL;
     if (!w) return;
     if (s->ptr_left)
         pointer_frame(s, s->pointer);
+    s->pointer_focus = NULL;
     s->ptr_left = w;
     s->ptr_left_pos = s->pointer_pos;
     s->ptr_left_precise = s->pointer_precise;
     s->ptr_left_motion = s->motion_pending;
     s->motion_pending = false;
+    seat_axis_reset(s);
     pointer_event_done(s);
 }
 
@@ -407,14 +430,16 @@ static void pointer_button(void *data, struct wl_pointer *pointer,
     if (unlikely(!w)) return;
     s->event_time_ns = YASL_PRIVATE_MS_TO_NS(time);
 
+    /* Keep BTN_FORWARD and BTN_BACK distinct from BTN_EXTRA and BTN_SIDE so
+     * releasing one physical button does not clear another held button bit. */
     static const int8_t btn_map[8] = {
-        [0] = 0, /* BTN_LEFT (0x110) */
-        [1] = 2, /* BTN_RIGHT (0x111) */
-        [2] = 1, /* BTN_MIDDLE (0x112) */
-        [3] = 3, /* BTN_SIDE (0x113) */
-        [4] = 4, /* BTN_EXTRA (0x114) */
-        [5] = 4, /* BTN_FORWARD (0x115) */
-        [6] = 3, /* BTN_BACK (0x116) */
+        [0] = YASL_PRIVATE_BUTTON_PRIMARY,   /* BTN_LEFT (0x110) */
+        [1] = YASL_PRIVATE_BUTTON_SECONDARY, /* BTN_RIGHT (0x111) */
+        [2] = YASL_PRIVATE_BUTTON_MIDDLE,    /* BTN_MIDDLE (0x112) */
+        [3] = YASL_PRIVATE_BUTTON_BACK,      /* BTN_SIDE (0x113) */
+        [4] = YASL_PRIVATE_BUTTON_FORWARD,   /* BTN_EXTRA (0x114) */
+        [5] = 5,                             /* BTN_FORWARD (0x115) */
+        [6] = 6,                             /* BTN_BACK (0x116) */
         [7] = -1,
     };
     unsigned idx = button - 0x110;
@@ -540,24 +565,24 @@ static void pointer_frame(void *data, struct wl_pointer *pointer)
                 .precise_position = true,
             });
         press_queue_flush(s, &s->ptr_presses, left, &s->pointer_buttons, (struct yasl_private_pointer_event){0});
+        struct wayland_surface *root = surface_root(left);
+        /* A popup and its ancestor share one root input queue, so a same-frame
+         * transition between them keeps held buttons active. */
+        bool same_root = s->pointer_focus && surface_root(s->pointer_focus) == root;
+        bool saved_leave_ends_press = root->input.leave_ends_press;
+        if (same_root)
+            root->input.leave_ends_press = false;
         push_pointer(s, left, YASL_PRIVATE_EVENT_POINTER_LEAVE, (struct yasl_private_pointer_event){
             .pos = s->ptr_left_pos,
         });
-        struct yasl_private_vector2i pos = s->pointer_pos;
-        struct yasl_private_vector2d precise = s->pointer_precise;
-        bool motion = s->motion_pending;
-        uint32_t serial = s->pointer_focus ? s->pointer_serial : 0;
-        int shape = s->pointer_focus ? s->cursor_shape : -1;
-        seat_pointer_reset(s);
-        s->pointer_pos = pos;
-        s->pointer_precise = precise;
-        s->motion_pending = motion;
-        s->pointer_serial = serial;
-        s->cursor_shape = shape;
+        root->input.leave_ends_press = saved_leave_ends_press;
+        if (!s->pointer_focus)
+            seat_pointer_reset(s);
     }
     struct wayland_surface *w = s->pointer_focus;
     if (!w) {
         s->ptr_presses.n = 0;
+        seat_clear_press_if_idle(s);
         return;
     }
 
@@ -565,6 +590,7 @@ static void pointer_frame(void *data, struct wl_pointer *pointer)
     press_queue_flush(s, &s->ptr_presses, NULL, &s->pointer_buttons, (struct yasl_private_pointer_event){0});
 
     pointer_frame_scroll(s, w);
+    seat_clear_press_if_idle(s);
 }
 
 #ifdef WL_POINTER_AXIS_RELATIVE_DIRECTION_SINCE_VERSION
@@ -783,9 +809,6 @@ static void touch_frame(void *data, struct wl_touch *touch)
 {
     (void)touch;
     struct seat *s = data;
-    int active_n = 0;
-    double centroid_sum = 0;
-    int centroid_n = 0;
     for (int i = 0; i < SEAT_TOUCH_POINTS; i++) {
         struct touch_point *p = &s->touch_points[i];
         if (!p->active) continue;
@@ -793,24 +816,29 @@ static void touch_frame(void *data, struct wl_touch *touch)
             s->touch_primary = p;
             s->touch_pressed = true;
             touch_report(s, p, 0, YASL_PRIVATE_EVENT_POINTER_DOWN);
-        }
-        if (!p->up) {
-            active_n++;
-            if (s->touch_primary && p->surface == s->touch_primary->surface) {
-                centroid_sum += p->y;
-                centroid_n++;
-            }
+            break;
         }
     }
     struct touch_point *primary = s->touch_primary;
-    if (primary && !s->touch_scrolling && active_n >= 2) {
+    struct wayland_surface *primary_surface = primary ? primary->surface : NULL;
+    int surface_active_n = 0;
+    double centroid_sum = 0;
+    for (int i = 0; i < SEAT_TOUCH_POINTS; i++) {
+        struct touch_point *p = &s->touch_points[i];
+        if (!p->active || p->up) continue;
+        if (primary_surface && p->surface == primary_surface) {
+            centroid_sum += p->y;
+            surface_active_n++;
+        }
+    }
+    if (primary && !s->touch_scrolling && surface_active_n >= 2) {
         if (s->touch_pressed)
             touch_report(s, primary, 0, YASL_PRIVATE_EVENT_POINTER_UP);
         s->touch_pressed = false;
         s->touch_scrolling = true;
-        s->touch_scroll_y = centroid_n ? centroid_sum / centroid_n : 0;
-    } else if (s->touch_scrolling && primary && active_n >= 2) {
-        double y = centroid_n ? centroid_sum / centroid_n : 0;
+        s->touch_scroll_y = centroid_sum / surface_active_n;
+    } else if (s->touch_scrolling && primary && surface_active_n >= 2) {
+        double y = centroid_sum / surface_active_n;
         double dy = y - s->touch_scroll_y;
         s->touch_scroll_y = y;
         if (dy != 0.0) {
@@ -824,11 +852,11 @@ static void touch_frame(void *data, struct wl_touch *touch)
     } else if (primary && primary->moved && s->touch_pressed) {
         touch_report(s, primary, 0, YASL_PRIVATE_EVENT_POINTER_MOTION);
     }
+    int remaining_n = 0;
     for (int i = 0; i < SEAT_TOUCH_POINTS; i++) {
         struct touch_point *p = &s->touch_points[i];
         if (!p->active) continue;
         if (p->up) {
-            active_n--;
             if (p == s->touch_primary) {
                 if (s->touch_pressed)
                     touch_report(s, p, 0, YASL_PRIVATE_EVENT_POINTER_UP);
@@ -838,10 +866,12 @@ static void touch_frame(void *data, struct wl_touch *touch)
             *p = (struct touch_point){0};
         } else {
             p->down = p->moved = false;
+            remaining_n++;
         }
     }
-    if (active_n <= 0)
+    if (remaining_n == 0 || (primary_surface && surface_active_n == 0))
         s->touch_scrolling = false;
+    seat_clear_press_if_idle(s);
 }
 
 static void touch_cancel(void *data, struct wl_touch *touch)
@@ -854,6 +884,7 @@ static void touch_cancel(void *data, struct wl_touch *touch)
     s->touch_primary = NULL;
     s->touch_pressed = false;
     s->touch_scrolling = false;
+    seat_clear_press_if_idle(s);
 }
 
 static void touch_shape(void *data, struct wl_touch *touch, int32_t id, wl_fixed_t major, wl_fixed_t minor)
@@ -951,23 +982,25 @@ static void tablet_tool_proximity_in(void *data,
         if (device->proxy == tablet) { t->device_id = device->id; break; }
     t->pen_in_proximity = true;
     t->in_contact = false;
+    t->awaiting_motion = true;
     t->pending_action_count = 0;
     pen_action_push(t, YASL_PRIVATE_PEN_ENTER, 0);
     t->axes_changed = 0;
     t->pressure = t->tilt_x = t->tilt_y = t->rotation = t->distance = 0;
     t->tangential = t->wheel_degrees = 0;
+    t->x = 0;
+    t->y = 0;
     s->tool_buttons = 0;
+    s->tool_motion = false;
+    s->tool_pos = (struct yasl_private_vector2i){0};
+    s->tool_precise = (struct yasl_private_vector2d){0};
     s->pen = (struct yasl_private_pointer_pen){0};
     t->proximity_serial = serial;
     if (!w) return;
-    t->x = s->tool_pos.x;
-    t->y = s->tool_pos.y;
-    s->tool_precise = (struct yasl_private_vector2d){ s->tool_pos.x, s->tool_pos.y };
     if (s->conn->cursor_shape_mgr && !t->shape_dev)
         t->shape_dev = wp_cursor_shape_manager_v1_get_tablet_tool_v2(
                 s->conn->cursor_shape_mgr, t->proxy);
     tool_set_cursor(t, w->cursor);
-    s->tool_motion = true;
 }
 
 static void tablet_tool_proximity_out(void *data, struct zwp_tablet_tool_v2 *tool)
@@ -995,6 +1028,8 @@ static void tablet_tool_proximity_out(void *data, struct zwp_tablet_tool_v2 *too
     t->proximity_serial = 0;
     t->pen_in_proximity = false;
     t->in_contact = false;
+    t->awaiting_motion = false;
+    seat_clear_press_if_idle(s);
 }
 
 static void tablet_tool_down(void *data, struct zwp_tablet_tool_v2 *tool, uint32_t serial)
@@ -1025,6 +1060,7 @@ static void tablet_tool_up(void *data, struct zwp_tablet_tool_v2 *tool)
     t->in_contact = false;
     pen_action_push(t, YASL_PRIVATE_PEN_UP, 0);
     t->axes_changed |= YASL_PRIVATE_PEN_PRESSURE;
+    seat_clear_press_if_idle(s);
 }
 
 static void tablet_tool_motion(void *data, struct zwp_tablet_tool_v2 *tool, wl_fixed_t x, wl_fixed_t y)
@@ -1038,6 +1074,7 @@ static void tablet_tool_motion(void *data, struct zwp_tablet_tool_v2 *tool, wl_f
     struct tablet_tool *owned = data;
     owned->x = s->tool_precise.x;
     owned->y = s->tool_precise.y;
+    owned->awaiting_motion = false;
     s->tool_motion = true;
 }
 
@@ -1071,7 +1108,8 @@ static void tool_pressure(void *d, struct zwp_tablet_tool_v2 *t, uint32_t v)
     owned->pressure = (double)(v > 65535 ? 65535 : v) / 65535.0;
     owned->axes_valid |= YASL_PRIVATE_PEN_PRESSURE;
     owned->axes_changed |= YASL_PRIVATE_PEN_PRESSURE;
-    s->tool_motion = true;
+    if (!owned->awaiting_motion)
+        s->tool_motion = true;
 }
 
 static int8_t tilt_degrees(wl_fixed_t v)
@@ -1091,7 +1129,8 @@ static void tool_tilt(void *d, struct zwp_tablet_tool_v2 *t, wl_fixed_t x, wl_fi
     owned->tilt_y = wl_fixed_to_double(y);
     owned->axes_valid |= YASL_PRIVATE_PEN_TILT;
     owned->axes_changed |= YASL_PRIVATE_PEN_TILT;
-    s->tool_motion = true;
+    if (!owned->awaiting_motion)
+        s->tool_motion = true;
 }
 
 static void tool_wheel(void *d, struct zwp_tablet_tool_v2 *t, wl_fixed_t deg, int32_t clicks)
@@ -1579,6 +1618,17 @@ void seat_forget_surface(struct seat *s, struct wayland_surface *w)
         }
     }
     if (s->ime_focus == w) {
+        if (s->ime_enabled && s->text_input) {
+            zwp_text_input_v3_disable(s->text_input);
+            zwp_text_input_v3_commit(s->text_input);
+            uint32_t serial = ++s->ime_serial;
+            s->ime_history_count++;
+            if (s->ime_snapshots)
+                s->ime_snapshots[serial % IME_SNAPSHOT_COUNT] =
+                    (struct ime_snapshot){.serial = serial};
+        }
+        if (w->ime_seat == s)
+            w->ime_seat = NULL;
         s->ime_enabled = false;
         s->ime_no_surrounding = false;
         s->ime_wait_matching = false;
@@ -1594,15 +1644,22 @@ void seat_forget_surface(struct seat *s, struct wayland_surface *w)
             *refs[i] = NULL;
     press_queue_forget(&s->ptr_presses, w);
     press_queue_forget(&s->tool_presses, w);
+    bool any_touch = false;
     for (int i = 0; i < SEAT_TOUCH_POINTS; i++) {
         if (s->touch_points[i].active && s->touch_points[i].surface == w) {
             if (s->touch_primary == &s->touch_points[i]) {
                 s->touch_primary = NULL;
                 s->touch_pressed = false;
+                s->touch_scrolling = false;
             }
             s->touch_points[i] = (struct touch_point){0};
+        } else if (s->touch_points[i].active) {
+            any_touch = true;
         }
     }
+    if (!any_touch)
+        s->touch_scrolling = false;
+    seat_clear_press_if_idle(s);
 }
 
 void seat_destroy(struct seat *s)
@@ -1686,7 +1743,11 @@ void surface_init_cursor(struct wayland_display *c)
         return;
     const char *env_size = getenv("XCURSOR_SIZE");
     int size = env_size ? atoi(env_size) : 0;
-    c->cursor_theme_name = getenv("XCURSOR_THEME");
+    free(c->cursor_theme_name);
+    c->cursor_theme_name = NULL;
+    const char *theme = getenv("XCURSOR_THEME");
+    if (theme && theme[0])
+        c->cursor_theme_name = strdup(theme);
     c->cursor_size = size > 0 && size <= 512 ? size : 24;
     cursor_theme_for(c, 1);
 }

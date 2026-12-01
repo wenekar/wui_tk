@@ -13,7 +13,6 @@ struct event_node {
     uint64_t queue_id;
     struct yasl_private_event event;
     char *text;
-    void (*release)(void *);
 };
 
 enum { event_pool_capacity = 32 };
@@ -49,7 +48,6 @@ static void node_return(struct yasl_private_event_state *state, struct event_nod
 {
     free(node->text);
     node->text = NULL;
-    node->release = NULL;
     yasl_private_mutex_lock(&state->mutex);
     if (state->pool_count < event_pool_capacity) {
         node->next = state->pool;
@@ -77,7 +75,6 @@ static void pool_clear(struct yasl_private_event_state *state)
 static void dispose(struct yasl_private_event_state *state, struct event_node *node)
 {
     if (!node) return;
-    if (node->release) node->release(node->event.user.payload);
     node_return(state, node);
 }
 
@@ -104,8 +101,6 @@ void yasl_private_events_close(struct yasl_private_display *d)
 {
     struct yasl_private_event_state *state = d->events;
     if (!state) return;
-    /* Producers must already have stopped. Detach before callbacks so cleanup
-     * can make harmless failed posts without touching a dying queue. */
     d->events = NULL;
     dispose_list(state, state->head);
     dispose(state, state->last);
@@ -262,27 +257,6 @@ failed:
     yasl_private_loop_wake(d->loop);
     errno = ENOMEM;
     return false;
-}
-
-bool yasl_private_display_post(struct yasl_private_display *d, const struct yasl_private_message *message)
-{
-    if (!d || !d->events || !message) { errno = EINVAL; return false; }
-    struct event_node *node = node_alloc(d->events);
-    if (!node) { errno = ENOMEM; return false; }
-    node->event = (struct yasl_private_event){
-        .type = YASL_PRIVATE_EVENT_USER, .surface_id = message->target_id,
-        .user = {.code = message->code, .payload = message->payload, .size = message->size},
-    };
-    node->queue_id = message->target_id;
-    node->release = message->release;
-    yasl_private_mutex_lock(&d->events->mutex);
-    bool ok = !message->target_id || yasl_private_events_find(d, message->target_id);
-    if (!ok) errno = ENOENT;
-    else ok = append(d, node);
-    yasl_private_mutex_unlock(&d->events->mutex);
-    if (!ok) { node_return(d->events, node); return false; }
-    if (d->loop) yasl_private_loop_kick(d->loop);
-    return true;
 }
 
 bool yasl_private_display_poll_event(struct yasl_private_display *d, struct yasl_private_event *event)

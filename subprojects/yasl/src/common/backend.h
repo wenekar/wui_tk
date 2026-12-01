@@ -63,18 +63,11 @@ struct yasl_surface {
      * step resolves it after the callbacks that present; see backend.c. */
     bool frame_requested;
     bool popup;
-    bool drawing;
-    bool frame_presented;
     bool text_input_active;
-    bool cpu_direct;
     bool cpu_acquired;
 
-    /* Cache line 1: draw callbacks and frame pacing state. */
-    struct yasl_private_window_cbs callbacks;
-    void *ud;
-    struct yasl_private_frame *active_frame;
+    /* Cache line 1: frame pacing state. */
     uint64_t frame_generation;
-    uint64_t draw_index;
     uint64_t frames_skipped;
     /* Written by GL presents on a rendering thread. */
     _Atomic uint64_t presented_ns;
@@ -83,7 +76,6 @@ struct yasl_surface {
 
     /* Cache line 2 and later: handles, queues, and cold state. */
     yasl_private_timer_id frame_timer;
-    yasl_private_timer_id pacing_timer;
     void (*refresh)(struct yasl_surface *);
     void *native_handle;
     void *userdata;
@@ -91,9 +83,6 @@ struct yasl_surface {
     struct input_queue input;
     struct yasl_private_frame_clock clock;
     struct yasl_private_framebuffer cpu_frame;
-    /* CPU canvas returned by yasl_cpu_pixels and copied into each drawn frame. */
-    uint32_t *canvas;
-    size_t canvas_capacity; /* In pixels. It can be more than the canvas uses. */
     char *text_surrounding;
     size_t text_length, text_begin, text_end;
     uint64_t text_revision, text_generation;
@@ -117,12 +106,9 @@ struct yasl_surface {
     uint32_t bg_color;
     unsigned creation_flags;
     enum yasl_private_pointer_mode pointer_mode;
-    yasl_private_pacing_mode pacing;
     unsigned text_purpose;
     int timer_count;
     int timer_capacity;
-    int canvas_width, canvas_height;
-    struct yasl_private_damage_list cpu_damage;
 };
 
 /* Returns the entry of `offered` that the drop types of `s` take first, or NULL
@@ -174,7 +160,6 @@ void yasl_private_surface_notify_drop(struct yasl_surface *s, enum yasl_private_
 void yasl_private_surface_notify_drop_mime(struct yasl_surface *s, enum yasl_private_drop_event ev, struct yasl_private_vector2i pos, const char *mime);
 void yasl_private_surface_notify_composition(struct yasl_surface *s, const char *text, int begin, int end);
 void yasl_private_surface_notify_composition_at(struct yasl_surface *s, const char *text, int begin, int end, uint64_t revision, uint64_t generation);
-void yasl_private_surface_draw(struct yasl_surface *s, struct yasl_private_frame *frame);
 void yasl_private_display_notify_event(struct yasl_private_display *d, enum yasl_private_event_type type);
 void yasl_private_surface_complete_paste(struct yasl_surface *s, uint64_t request_id,
         enum yasl_private_transfer_status status, const char *text, size_t len);
@@ -232,7 +217,6 @@ struct yasl_private_backend_ops {
                                   struct yasl_surface *target, uint64_t request_id);
     bool (*display_drag_start)(struct yasl_private_display *d, struct yasl_surface *origin, const struct yasl_private_drag_image *image, const struct yasl_private_drag_listener *l, void *ud);
     void (*display_drag_cancel)(struct yasl_private_display *d);
-    /* Create with callbacks disabled; common code installs them after return. */
     struct yasl_surface *(*surface_create_toplevel)(struct yasl_private_display *d,
             const struct yasl_private_window_spec *spec, void *graphics_device);
     struct yasl_surface *(*surface_create_popup)(struct yasl_surface *parent, const struct yasl_private_popup_spec *spec);
@@ -244,20 +228,18 @@ struct yasl_private_backend_ops {
     bool (*surface_set_maximized)(struct yasl_surface *s, bool enabled);
     bool (*surface_minimize)(struct yasl_surface *s);
     struct yasl_private_display *(*surface_display)(const struct yasl_surface *s);
-    /* Copy only; must not invoke application callbacks. */
-    void (*surface_set_callbacks)(struct yasl_surface *s, const struct yasl_private_window_cbs *cbs, void *ud);
     void (*surface_set_title)(struct yasl_surface *s, const char *title);
     void (*surface_schedule_redraw)(struct yasl_surface *s);
     /* Optional; wakes the gate that answers a frame request, for a backend that
      * answers the request at its next display callback. It must not schedule a
      * raw redraw: that would answer the request at once and bypass the pacing.
-     * Without it, a request is paced by the interval and the CPU presenter. */
+     * Without it, a request is paced by surface_frame_in_flight() and the
+     * refresh interval. */
     void (*surface_wake_frame_request)(struct yasl_surface *s);
     /* Optional; true while the backend answers the frame request itself, for
      * example at its next display callback. Without it, frame requests are
      * paced by the refresh interval. */
     bool (*surface_frame_in_flight)(const struct yasl_surface *s);
-    bool (*surface_present)(struct yasl_surface *s, const struct yasl_private_framebuffer *fb, const struct yasl_private_damage_list *damage);
     bool (*surface_cpu_acquire)(struct yasl_surface *s, struct yasl_private_framebuffer *out);
     bool (*surface_cpu_commit)(struct yasl_surface *s, const struct yasl_private_framebuffer *fb, const struct yasl_private_damage_list *damage);
     void (*surface_cpu_discard)(struct yasl_surface *s);
@@ -275,13 +257,8 @@ struct yasl_private_backend_ops {
     const char *(*surface_ime_preedit)(const struct yasl_surface *s);
     bool (*surface_ime_preedit_cursor)(const struct yasl_surface *s, int *begin, int *end);
     void (*surface_set_ime_caret)(struct yasl_surface *s, struct yasl_private_rect2i caret);
-    bool (*surface_start_interactive_move)(struct yasl_surface *s);
-    bool (*surface_start_interactive_resize)(struct yasl_surface *s, enum yasl_private_resize_edge edge);
-    bool (*surface_show_window_menu)(struct yasl_surface *s, struct yasl_private_vector2i pos);
     bool (*surface_drag_carry)(struct yasl_surface *s, struct yasl_private_vector2i offset);
     bool (*surface_place_under_pointer)(struct yasl_surface *s, struct yasl_private_vector2i at);
-    /* Optional; NULL means the bell is unsupported. */
-    bool (*surface_bell)(struct yasl_surface *s);
     /* Optional; NULL means no readback. Fills size only for an available frame. */
     bool (*surface_read_pixels)(struct yasl_surface *s, uint32_t *out, size_t cap,
             struct yasl_private_vector2i *size);
@@ -289,17 +266,8 @@ struct yasl_private_backend_ops {
     void *(*surface_get_native_handle)(struct yasl_surface *s);
     bool (*surface_get_native_frame)(struct yasl_surface *s,
             const struct yasl_private_framebuffer *target, struct yasl_private_native_frame *out);
-    /* Optional window controls; NULL means ENOTSUP. Positions and sizes are
-     * logical units. A monitor count of 0 means that the platform lists none. */
-    bool (*surface_set_position)(struct yasl_surface *s, struct yasl_private_vector2i pos);
+    /* Optional; NULL means ENOTSUP. Position is in logical units. */
     bool (*surface_get_position)(const struct yasl_surface *s, struct yasl_private_vector2i *out);
-    bool (*surface_set_size_limits)(struct yasl_surface *s,
-            struct yasl_private_vector2i min, struct yasl_private_vector2i max);
-    bool (*surface_set_aspect)(struct yasl_surface *s, struct yasl_private_vector2i ratio);
-    bool (*surface_set_opacity)(struct yasl_surface *s, double opacity);
-    bool (*surface_set_visible)(struct yasl_surface *s, bool visible);
-    bool (*surface_set_always_on_top)(struct yasl_surface *s, bool enabled);
-    bool (*surface_set_skip_taskbar)(struct yasl_surface *s, bool enabled);
     /* Fills up to capacity monitors and returns how many the display has. */
     int (*display_monitors)(struct yasl_private_display *d,
             struct yasl_monitor_info *out, int capacity);

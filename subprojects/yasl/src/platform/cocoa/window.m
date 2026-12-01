@@ -118,10 +118,8 @@ struct cocoa_surface {
     bool use_iosurface;
     bool has_shown;
     bool direct_acquired;
-    bool present_acquired;
     int shown_slot;
     int direct_slot;
-    int present_slot;
     CADisplayLink *link;
 
     struct cocoa_surface *parent;
@@ -130,8 +128,6 @@ struct cocoa_surface {
     unsigned popup_order;
     struct yasl_private_vector2i content_offset;
 
-    const struct yasl_private_window_cbs *cbs;
-    void *ud;
     uint64_t frames_skipped;
     uint64_t move_trace_ns, place_trace_ns;
 
@@ -151,22 +147,17 @@ struct cocoa_surface {
 
     id<CAMetalDrawable> drawable;
     bool transaction;
-    struct yasl_private_frame frame;
-    struct yasl_private_damage_list damage;
-    bool did_present;
-    /* Extent of the frame in pixels, valid while did_present is set. */
+    /* Extent of the last presented CPU frame in pixels, valid while has_shown is set. */
     struct yasl_private_vector2i shown_size;
     unsigned idle_frames;
-    /* One coalesced frame intent of an application-drawn surface waits for the
-     * next display tick. A fallback timer answers it when no tick comes. */
+    /* One coalesced frame intent or redraw waits for the next display tick.
+     * A fallback timer answers it when no tick comes. */
     bool want_draw;
     yasl_private_timer_id tick_timer;
     yasl_private_timer_id trim_timer;
     /* The loop time of the last IOSurface commit. */
     uint64_t cpu_commit_ns;
-    bool frame_due;
     bool unpaced;
-    bool rendering;
     bool closed;
     bool destroyed;
     struct cocoa_surface *dead_next;
@@ -192,8 +183,6 @@ struct cocoa_surface {
     uint64_t pen_device_id, pen_tool_id;
     uint32_t pen_buttons;
 
-    /* Retained mouse-down of the press in progress, for interactive moves. */
-    NSEvent *mouse_down;
     /* The primary press in progress fell in a title bar area: YASL moves the
      * window, and the press reaches the application as no event. */
     bool titlebar_press;
@@ -318,18 +307,25 @@ static void cancel_tick_timer(struct cocoa_surface *w)
     w->tick_timer = 0;
 }
 
-/* Answers the frame intent when no display tick arrived, so a request never
- * waits for a tick that cannot come. */
+/* Answers a pending frame intent or redraw when no display tick arrived, so a
+ * request never waits for a tick that cannot come. */
 static uint64_t tick_fallback(void *ud, yasl_private_timer_id id, uint64_t interval_ns)
 {
     (void)id;
     (void)interval_ns;
     struct cocoa_surface *w = ud;
+    if (!w)
+        return 0;
     w->tick_timer = 0;
-    if (!w->want_draw)
+    if (w->closed || !w->want_draw)
         return 0;
     w->want_draw = false;
-    yasl_private_surface_notify_frame_shown(&w->base);
+    darwin_ctx.depth++;
+    if (w->base.frame_requested)
+        yasl_private_surface_notify_frame_shown(&w->base);
+    else
+        yasl_private_surface_notify_refresh(&w->base);
+    darwin_ctx.depth--;
     if (darwin_ctx.loop)
         yasl_private_loop_kick(darwin_ctx.loop);
     return 0;
@@ -370,8 +366,6 @@ static void drag_end(struct cocoa_display *d, enum yasl_private_drag_end how)
     if (l.end)
         l.end(ud, how);
 }
-
-static void render_and_commit(struct cocoa_surface *w);
 
 /* Grows by half, so a live resize that moves one pixel at a time does not
  * reallocate each step. */
@@ -467,7 +461,6 @@ static void cpu_release_all_slots(struct cocoa_surface *w)
         cpu_release_slot(&w->cpu_slots[i]);
     w->has_shown = false;
     w->direct_acquired = false;
-    w->present_acquired = false;
 }
 
 static bool cpu_trim_idle_slots(struct cocoa_surface *w)
@@ -478,8 +471,7 @@ static bool cpu_trim_idle_slots(struct cocoa_surface *w)
     for (int i = 0; i < COCOA_CPU_SLOTS; i++) {
         struct cocoa_cpu_slot *slot = &w->cpu_slots[i];
         if ((w->has_shown && i == w->shown_slot) ||
-            (w->direct_acquired && i == w->direct_slot) ||
-            (w->present_acquired && i == w->present_slot))
+            (w->direct_acquired && i == w->direct_slot))
             continue;
         if (slot->surface) {
             if (!IOSurfaceIsInUse(slot->surface))
@@ -538,8 +530,7 @@ static void cpu_trim_stale_slots(struct cocoa_surface *w)
     for (int i = 0; i < COCOA_CPU_SLOTS; i++) {
         struct cocoa_cpu_slot *slot = &w->cpu_slots[i];
         if ((w->has_shown && i == w->shown_slot) ||
-            (w->direct_acquired && i == w->direct_slot) ||
-            (w->present_acquired && i == w->present_slot))
+            (w->direct_acquired && i == w->direct_slot))
             continue;
         if (slot->surface &&
             (slot->size.x != w->size.x || slot->size.y != w->size.y) &&
@@ -575,8 +566,7 @@ static int cpu_acquire_slot(struct cocoa_surface *w, uint32_t **out_pixels, int 
     int idx = -1;
     for (int i = 0; i < COCOA_CPU_SLOTS; i++) {
         if ((w->has_shown && i == w->shown_slot) ||
-            (w->direct_acquired && i == w->direct_slot) ||
-            (w->present_acquired && i == w->present_slot))
+            (w->direct_acquired && i == w->direct_slot))
             continue;
         struct cocoa_cpu_slot *slot = &w->cpu_slots[i];
         if (slot->surface && !IOSurfaceIsInUse(slot->surface)) {
@@ -587,8 +577,7 @@ static int cpu_acquire_slot(struct cocoa_surface *w, uint32_t **out_pixels, int 
     if (idx < 0) {
         for (int i = 0; i < COCOA_CPU_SLOTS; i++) {
             if ((w->has_shown && i == w->shown_slot) ||
-                (w->direct_acquired && i == w->direct_slot) ||
-                (w->present_acquired && i == w->present_slot))
+                (w->direct_acquired && i == w->direct_slot))
                 continue;
             if (!w->cpu_slots[i].surface) {
                 idx = i;
@@ -738,7 +727,7 @@ static void sync_size(struct cocoa_surface *w, bool force)
      * too. */
     if (new_scale && darwin_ctx.pumping)
         yasl_private_surface_draw_now(&w->base);
-    else if (w->base.presenter != YASL_PRIVATE_PRESENTER_CPU || w->view.inLiveResize)
+    else
         yasl_private_surface_notify_refresh(&w->base);
     darwin_ctx.depth--;
 }
@@ -1586,7 +1575,7 @@ static bool push_drop(struct cocoa_surface *w, NSPasteboard *pb, NSString *type,
 - (void)updateLayer
 {
     struct cocoa_surface *w = self.surface;
-    if (w && !w->closed && w->base.presenter != YASL_PRIVATE_PRESENTER_CPU)
+    if (w && !w->closed)
         yasl_private_surface_notify_refresh(&w->base);
 }
 
@@ -1633,23 +1622,8 @@ static bool push_drop(struct cocoa_surface *w, NSPasteboard *pb, NSString *type,
                          : 0.0;
     if (period > 0.0)
         w->clock.refresh_ns = period * 1e9;
-    w->frame_due = true;
-    if (w->base.presenter != YASL_PRIVATE_PRESENTER_CPU) {
-        /* The application draws this surface. One tick answers one coalesced
-         * frame intent, so a sustained draw follows the display. */
-        if (!w->want_draw || (w->base.state & YASL_PRIVATE_STATE_SUSPENDED)) {
-            if (++w->idle_frames >= LINK_IDLE_FRAMES)
-                link.paused = YES;
-            return;
-        }
-        w->idle_frames = 0;
-        w->want_draw = false;
-        cancel_tick_timer(w);
-        yasl_private_surface_notify_frame_shown(&w->base);
-        if (darwin_ctx.loop)
-            yasl_private_loop_kick(darwin_ctx.loop);
-        return;
-    }
+    /* One display tick answers one coalesced frame intent or scheduled redraw,
+     * keeping sustained drawing aligned to display cadence. */
     if (!w->want_draw || (w->base.state & YASL_PRIVATE_STATE_SUSPENDED)) {
         if (++w->idle_frames >= LINK_IDLE_FRAMES) {
             link.paused = YES;
@@ -1658,6 +1632,14 @@ static bool push_drop(struct cocoa_surface *w, NSPasteboard *pb, NSString *type,
         return;
     }
     w->idle_frames = 0;
+    w->want_draw = false;
+    cancel_tick_timer(w);
+    darwin_ctx.depth++;
+    if (w->base.frame_requested)
+        yasl_private_surface_notify_frame_shown(&w->base);
+    else
+        yasl_private_surface_notify_refresh(&w->base);
+    darwin_ctx.depth--;
     if (darwin_ctx.loop)
         yasl_private_loop_kick(darwin_ctx.loop);
 }
@@ -1767,7 +1749,6 @@ static bool push_drop(struct cocoa_surface *w, NSPasteboard *pb, NSString *type,
 - (void)mouseDown:(NSEvent *)event
 {
     [self.window makeFirstResponder:self];
-    /* Right and other buttons also arrive here. Keep the press for interactive moves. */
     struct cocoa_surface *w = self.surface;
     if (w && event.type == NSEventTypeLeftMouseDown)
         w->titlebar_press = is_titlebar_press(w, event);
@@ -1782,11 +1763,6 @@ static bool push_drop(struct cocoa_surface *w, NSPasteboard *pb, NSString *type,
         }
         return;
     }
-    if (w) {
-        [event retain];
-        [w->mouse_down release];
-        w->mouse_down = event;
-    }
     push_pointer(self.surface, event, YASL_PRIVATE_EVENT_POINTER_DOWN, cocoa_button(event.buttonNumber));
 }
 - (void)rightMouseDown:(NSEvent *)event { [self mouseDown:event]; }
@@ -1798,10 +1774,6 @@ static bool push_drop(struct cocoa_surface *w, NSPasteboard *pb, NSString *type,
     if (w && w->titlebar_press && event.type == NSEventTypeLeftMouseUp) {
         w->titlebar_press = false;
         return;
-    }
-    if (w) {
-        [w->mouse_down release];
-        w->mouse_down = nil;
     }
     push_pointer(self.surface, event, YASL_PRIVATE_EVENT_POINTER_UP, cocoa_button(event.buttonNumber));
 }
@@ -2382,181 +2354,6 @@ static void push_composition(struct cocoa_surface *w, const char *text, int begi
 
 @end
 
-bool cocoa_surface_present(struct cocoa_surface *w, const struct yasl_private_framebuffer *fb,
-                          const struct yasl_private_damage_list *damage)
-{
-    if (!w || w->base.presenter != YASL_PRIVATE_PRESENTER_CPU || w->closed || !w->rendering || w->did_present || !fb || !damage ||
-        fb->pixels != w->frame.target.pixels || fb->size.x != w->size.x || fb->size.y != w->size.y)
-        return false;
-    if (w->use_iosurface) {
-        if (!w->present_acquired)
-            return false;
-        cpu_commit_slot(w, w->present_slot);
-        w->present_acquired = false;
-        w->did_present = true;
-        return true;
-    }
-    if (!w->drawable)
-        return false;
-    if (w->software_queue) {
-        if (fb->pixels != w->pixels || fb->size.x != w->size.x || fb->size.y != w->size.y)
-            return false;
-        id<MTLTexture> texture = w->drawable.texture;
-        /* During a resize, the layer can still return a drawable of the old
-         * size. Drop the frame rather than blitting into a mismatched texture. */
-        if (texture.width != (NSUInteger)fb->size.x || texture.height != (NSUInteger)fb->size.y)
-            return false;
-        NSUInteger row_bytes = ((NSUInteger)w->size.x * 4 + 255) & ~(NSUInteger)255;
-        NSUInteger length = row_bytes * (NSUInteger)w->size.y;
-        if (!w->software_stages)
-            w->software_stages = software_stages_new(w->metal_layer.device);
-        /* The blit of the last frame can still read its buffer, so the frame
-         * takes a buffer that no started command reads. Every buffer is in use:
-         * the frame draws nothing and comes back at the next display frame. */
-        struct software_stage *stage = software_stage_acquire(w->software_stages, length);
-        if (!stage) return false;
-        id<MTLBuffer> buffer = (id<MTLBuffer>)software_stage_buffer(stage);
-        if (!buffer) {
-            software_stage_cancel(w->software_stages, stage);
-            return false;
-        }
-        for (int y = 0; y < w->size.y; y++)
-            memcpy((char *)buffer.contents + (NSUInteger)y * row_bytes,
-                   w->pixels + (size_t)y * w->size.x, (size_t)w->size.x * 4);
-        id<MTLCommandBuffer> command = [w->software_queue commandBuffer];
-        id<MTLBlitCommandEncoder> blit = [command blitCommandEncoder];
-        if (!command || !blit) {
-            software_stage_cancel(w->software_stages, stage);
-            return false;
-        }
-        id<CAMetalDrawable> drawable = w->drawable;
-        [blit copyFromBuffer:buffer sourceOffset:0 sourceBytesPerRow:row_bytes
-           sourceBytesPerImage:length sourceSize:MTLSizeMake(w->size.x, w->size.y, 1)
-                    toTexture:texture destinationSlice:0 destinationLevel:0
-            destinationOrigin:MTLOriginMake(0, 0, 0)];
-        [blit endEncoding];
-        /* The command reads the buffer from the commit on and returns it when it
-         * completes. */
-        software_stage_finish(w->software_stages, stage, command);
-        if (w->transaction) {
-            /* The layer presents with the Core Animation transaction of the live
-             * resize. The drawable must go out after the command is scheduled. */
-            [command commit];
-            [command waitUntilScheduled];
-            [drawable present];
-        } else {
-            [command presentDrawable:drawable];
-            [command commit];
-        }
-    }
-    yasl_private_clock_presented(&w->clock, yasl_private_loop_now_ns(), false);
-    w->did_present = true;
-    w->shown_size = w->size;
-    return true;
-}
-
-/* render_and_commit draws only when this holds; readiness uses it too, so a
- * window that cannot draw never keeps the loop from waiting. */
-static bool draw_possible(const struct cocoa_surface *w)
-{
-    return w->base.presenter == YASL_PRIVATE_PRESENTER_CPU && !w->destroyed && !w->closed &&
-           w->cbs->draw && !w->rendering && w->size.x > 0 && w->size.y > 0 &&
-           !(w->base.state & YASL_PRIVATE_STATE_SUSPENDED);
-}
-
-static void render_and_commit(struct cocoa_surface *w)
-{
-    if (!draw_possible(w))
-        return;
-
-    if (w->use_iosurface) {
-        uint32_t *px = NULL;
-        int stride = 0;
-        int slot = cpu_acquire_slot(w, &px, &stride);
-        if (slot < 0) {
-            w->want_draw = true;
-            w->frames_skipped++;
-            return;
-        }
-        darwin_ctx.depth++;
-        w->rendering = true;
-        w->want_draw = false;
-        w->frame_due = false;
-        w->did_present = false;
-        w->present_slot = slot;
-        w->present_acquired = true;
-        w->transaction = w->view.inLiveResize;
-        w->damage = (struct yasl_private_damage_list){0};
-        w->frame = (struct yasl_private_frame){
-            .surface = &w->base,
-            .target = {
-                .generation = yasl_private_frame_begin(&w->base),
-                .pixels = px,
-                .size = w->size,
-                .stride_bytes = stride,
-            },
-        };
-        yasl_private_surface_draw(&w->base, &w->frame);
-        if (w->present_acquired) {
-            cpu_unlock_slot(&w->cpu_slots[w->present_slot]);
-            w->present_acquired = false;
-        }
-        if (!w->destroyed && !w->closed && !w->did_present) {
-            w->want_draw = true;
-            w->frames_skipped++;
-        }
-        w->rendering = false;
-        darwin_ctx.depth--;
-        return;
-    }
-
-    size_t count = (size_t)w->size.x * (size_t)w->size.y;
-    if (w->software_queue && count > w->pixel_capacity) {
-        size_t capacity = grown_capacity(w->pixel_capacity, count);
-        uint32_t *pixels = realloc(w->pixels, capacity * sizeof(*pixels));
-        if (!pixels) return;
-        w->pixels = pixels;
-        w->pixel_capacity = capacity;
-    }
-    darwin_ctx.depth++;
-    w->rendering = true;
-    w->want_draw = false;
-    w->frame_due = false;
-    w->did_present = false;
-    id<CAMetalDrawable> drawable = w->metal_layer ? [w->metal_layer nextDrawable] : nil;
-    w->drawable = drawable;
-    w->transaction = w->metal_layer ? w->metal_layer.presentsWithTransaction : false;
-    w->damage = (struct yasl_private_damage_list){0};
-    w->frame = (struct yasl_private_frame){
-        .surface = &w->base,
-        .target = {
-            .generation = yasl_private_frame_begin(&w->base),
-            .pixels = w->software_queue ? w->pixels : NULL,
-            .size = w->size,
-        },
-    };
-    if (drawable)
-        yasl_private_surface_draw(&w->base, &w->frame);
-    if (!w->destroyed && !w->closed && !w->did_present) {
-        w->want_draw = true;
-        w->frames_skipped++;
-    }
-    w->drawable = nil;
-    w->rendering = false;
-    if (w->transaction)
-        [CATransaction flush];
-    darwin_ctx.depth--;
-}
-
-static void pump_window(struct cocoa_surface *w)
-{
-    if (!w || w->destroyed || w->closed || !w->want_draw || !w->cbs->draw)
-        return;
-    if (w->link && !w->frame_due && !w->unpaced)
-        return;
-    @autoreleasepool { render_and_commit(w); }
-}
-
 static void loop_ready(CFFileDescriptorRef fd, CFOptionFlags flags, void *info)
 {
     (void)fd;
@@ -2605,16 +2402,10 @@ static bool is_loop_wake(NSEvent *ev)
     return ev.type == NSEventTypeApplicationDefined && ev.subtype == LOOP_WAKE_SUBTYPE;
 }
 
-/* Before the wait: draw due windows. True when a window can draw now. */
 bool cocoa_display_prepare(struct cocoa_display *d)
 {
     assert([NSThread isMainThread]);
     cocoa_display_flush(d);
-    for (int i = 0; i < d->count; i++) {
-        struct cocoa_surface *w = d->windows[i];
-        if (w->want_draw && (!w->link || w->frame_due || w->unpaced) && draw_possible(w))
-            return true;
-    }
     return false;
 }
 
@@ -2698,10 +2489,6 @@ void cocoa_display_flush(struct cocoa_display *d)
     assert([NSThread isMainThread]);
     if (!d) return;
     d->depth++;
-    for (int i = d->count - 1; i >= 0; i--) {
-        if (i < d->count)
-            pump_window(d->windows[i]);
-    }
     @autoreleasepool {
         [NSApp updateWindows];
     }
@@ -2713,49 +2500,29 @@ void cocoa_surface_schedule_redraw(struct cocoa_surface *w)
 {
     if (!w || w->closed) return;
     w->idle_frames = 0;
-    if (w->base.presenter != YASL_PRIVATE_PRESENTER_CPU) {
-        /* The application draws this surface itself. The next display tick
-         * answers the intent, so a sustained draw follows the display. A
-         * fallback timer answers it when the window is off screen, so a
-         * request never waits for a tick that cannot come. The tick is the
-         * usual answer, so a stale interval cannot hold the draw back. */
-        /* A paused link means that the window drew nothing for a while, so
-         * there is no display cadence in flight. Answer at once, and the wake
-         * draws without a wait. From the next frame on, the link runs again
-         * and its ticks pace the draws. A link that still runs, or that cannot
-         * run here, keeps the answer on the tick or on the fallback. */
-        uint64_t now = yasl_private_loop_now_ns();
-        uint64_t interval = yasl_private_clock_refresh_ns(w->clock.refresh_ns);
-        if (w->link.paused && !w->unpaced && w->base.frame_requested && !w->want_draw &&
-            (!w->base.frame_answered_ns || now - w->base.frame_answered_ns >= interval)) {
-            w->idle_frames = 0;
-            cancel_tick_timer(w);
-            /* Answer this intent at once, then let the link run again: its ticks
-             * pace the draws that follow. A link that stayed paused would keep
-             * the answer of every later request here, with no display cadence.
-             * A link that occlusion paused stays paused. */
-            if (!(w->base.state & YASL_PRIVATE_STATE_SUSPENDED))
-                w->link.paused = NO;
-            yasl_private_surface_notify_frame_shown(&w->base);
-            yasl_private_loop_wake(darwin_ctx.loop);
-            return;
-        }
-        w->want_draw = true;
-        if (w->base.frame_requested && !w->tick_timer)
-            w->tick_timer = yasl_private_surface_add_timer(&w->base, tick_wait_ns(w),
-                                                          tick_fallback, w);
-        /* Occlusion pauses the link. The exposure handler asks for a frame
-         * again, which unpauses it here. */
-        if (!(w->base.state & YASL_PRIVATE_STATE_SUSPENDED) && w->link.paused)
+    /* The next display tick answers a pending frame intent or redraw so
+     * sustained drawing follows the display. A paused link means no cadence is
+     * in flight, so answer an eligible frame request immediately and restart
+     * the link for subsequent frames. */
+    uint64_t now = yasl_private_loop_now_ns();
+    uint64_t interval = yasl_private_clock_refresh_ns(w->clock.refresh_ns);
+    if (w->link.paused && !w->unpaced && w->base.frame_requested && !w->want_draw &&
+        (!w->base.frame_answered_ns || now - w->base.frame_answered_ns >= interval)) {
+        cancel_tick_timer(w);
+        if (!(w->base.state & YASL_PRIVATE_STATE_SUSPENDED))
             w->link.paused = NO;
+        yasl_private_surface_notify_frame_shown(&w->base);
         yasl_private_loop_wake(darwin_ctx.loop);
         return;
     }
     w->want_draw = true;
-    if (w->link.paused) {
-        w->frame_due = true;
+    if ((w->base.frame_requested || !(w->base.state & YASL_PRIVATE_STATE_SUSPENDED)) &&
+        !w->tick_timer)
+        w->tick_timer = yasl_private_surface_add_timer(&w->base, tick_wait_ns(w),
+                                                      tick_fallback, w);
+    /* Occlusion pauses the link; unpause when visible so ticks resume. */
+    if (!(w->base.state & YASL_PRIVATE_STATE_SUSPENDED) && w->link.paused)
         w->link.paused = NO;
-    }
     yasl_private_loop_wake(darwin_ctx.loop);
 }
 
@@ -3077,7 +2844,7 @@ uint32_t cocoa_display_caps(const struct cocoa_display *d)
     uint32_t caps = YASL_PRIVATE_CAP_POPUPS | YASL_PRIVATE_CAP_DRAG |
                     YASL_PRIVATE_CAP_DRAG_CARRY | YASL_PRIVATE_CAP_PLACE_WINDOW |
                     YASL_PRIVATE_CAP_CSD | YASL_PRIVATE_CAP_NATIVE_GRAPHICS |
-                    YASL_PRIVATE_CAP_FRAME_PACING | YASL_PRIVATE_CAP_TABLET |
+                    YASL_PRIVATE_CAP_TABLET |
                     YASL_PRIVATE_CAP_RELATIVE_POINTER | YASL_PRIVATE_CAP_TEXT_INPUT |
                     YASL_PRIVATE_CAP_TITLEBAR_OVERLAY;
     if (cocoa_vulkan_available())
@@ -3115,7 +2882,6 @@ struct cocoa_surface *cocoa_surface_create_toplevel(struct cocoa_display *d,
          * presenter is still NONE. */
         w->base.presenter = external_gpu ? YASL_PRIVATE_PRESENTER_NONE : YASL_PRIVATE_PRESENTER_CPU;
         w->use_iosurface = (spec->flags & YASL_PRIVATE_SURFACE_CPU) && !external_gpu;
-        cocoa_surface_set_callbacks(w, NULL, NULL);
         w->clock.refresh_ns = YASL_PRIVATE_REFRESH_DEFAULT_NS;
         const char *t = spec->title ? spec->title : "YASL";
 
@@ -3214,8 +2980,9 @@ static void surface_free(struct cocoa_surface *w)
 {
     cancel_tick_timer(w);
     cancel_trim_timer(w);
+    [w->drawable release];
+    w->drawable = nil;
     cpu_release_all_slots(w);
-    [w->mouse_down release];
     [w->link release];
     software_stages_free(w->software_stages);
     [w->software_queue release];
@@ -3269,11 +3036,8 @@ void cocoa_surface_destroy(struct cocoa_surface *w)
     }
     darwin_ctx.depth++;
     bool native_closed = w->closed;
-    static const struct yasl_private_window_cbs no_callbacks = {0};
     w->destroyed = true;
     w->closed = true;
-    w->cbs = &no_callbacks;
-    w->ud = NULL;
     [w->link invalidate];
     /* The delegate is removed before the window can end its live resize, so the
      * modal flag would never be cleared there. */
@@ -3288,6 +3052,9 @@ void cocoa_surface_destroy(struct cocoa_surface *w)
         [w->window close];
     if (w->layer)
         w->layer.contents = nil;
+    [w->drawable release];
+    w->drawable = nil;
+    w->transaction = false;
     cpu_release_all_slots(w);
     input_queue_clear(&w->input);
     input_queue_clear(&w->text_events);
@@ -3696,7 +3463,6 @@ struct cocoa_surface *cocoa_surface_create_popup(struct cocoa_surface *parent,
         w->base.presenter = YASL_PRIVATE_PRESENTER_CPU;
         w->base.creation_flags = parent->base.creation_flags | YASL_PRIVATE_SURFACE_CPU;
         w->use_iosurface = true;
-        cocoa_surface_set_callbacks(w, NULL, NULL);
         w->clock.refresh_ns = parent->clock.refresh_ns ? parent->clock.refresh_ns : YASL_PRIVATE_REFRESH_DEFAULT_NS;
         w->parent = parent;
         w->is_popup = true;
@@ -3761,23 +3527,6 @@ bool cocoa_surface_popup_reposition(struct cocoa_surface *popup,
         sync_size(popup, false);
         return true;
     }
-}
-
-bool cocoa_surface_start_interactive_move(struct cocoa_surface *s)
-{
-    if (!s || !s->window || s->closed) {
-        errno = EINVAL;
-        return false;
-    }
-    /* The drag must start from a press still in progress. NSApp's current event
-     * need not be that press, so use the mouse-down recorded for this window. */
-    if (!s->mouse_down || [NSEvent pressedMouseButtons] == 0) {
-        errno = ESTALE;
-        return false;
-    }
-    trace_window_move(s, "interactive-move", NULL);
-    [s->window performWindowDragWithEvent:s->mouse_down];
-    return true;
 }
 
 static NSImage *image_from_pixels(const uint32_t *pixels, int width, int height)
@@ -3888,30 +3637,6 @@ bool cocoa_surface_drag_carry(struct cocoa_surface *w, struct yasl_private_vecto
     darwin_ctx.drag.carry_offset = NSMakePoint(offset.x / scale, offset.y / scale);
     trace_window_move(w, "carry-start", NULL);
     return place_under_pointer(w, darwin_ctx.drag.carry_offset);
-}
-
-bool cocoa_surface_start_interactive_resize(struct cocoa_surface *s, enum yasl_private_resize_edge edge)
-{
-    (void)s; (void)edge;
-    errno = ENOTSUP;
-    return false;
-}
-
-bool cocoa_surface_show_window_menu(struct cocoa_surface *s, struct yasl_private_vector2i pos)
-{
-    (void)s; (void)pos;
-    errno = ENOTSUP;
-    return false;
-}
-
-void cocoa_surface_set_callbacks(struct cocoa_surface *w,
-        const struct yasl_private_window_cbs *cbs, void *ud)
-{
-    if (!w || w->closed) return;
-    w->base.callbacks = cbs ? *cbs : (struct yasl_private_window_cbs){0};
-    w->base.ud = ud;
-    w->cbs = &w->base.callbacks;
-    w->ud = ud;
 }
 
 struct yasl_private_timing cocoa_surface_timing(const struct cocoa_surface *w)
@@ -4031,11 +3756,6 @@ static struct yasl_private_display *impl_surface_display(const struct yasl_surfa
     return s ? &darwin_ctx.base : NULL;
 }
 
-static void impl_surface_set_callbacks(struct yasl_surface *s, const struct yasl_private_window_cbs *cbs, void *ud)
-{
-    cocoa_surface_set_callbacks((struct cocoa_surface *)s, cbs, ud);
-}
-
 static void impl_surface_set_title(struct yasl_surface *s, const char *title)
 {
     cocoa_surface_set_title((struct cocoa_surface *)s, title);
@@ -4046,26 +3766,20 @@ static void impl_surface_schedule_redraw(struct yasl_surface *s)
     cocoa_surface_schedule_redraw((struct cocoa_surface *)s);
 }
 
-/* A frame request wakes the tick gate of the window, and the next display tick
- * answers it. For the CPU presenter the gate is the display flush. No frame
- * here draws at once, so a request waits for the display at every rate. */
+/* A frame request wakes the display-link gate so the next display tick answers
+ * it, keeping sustained drawing paced to the display. */
 static void impl_surface_wake_frame_request(struct yasl_surface *s)
 {
     cocoa_surface_schedule_redraw((struct cocoa_surface *)s);
 }
 
-/* An application-drawn surface waits for the display tick that answers its
- * frame intent. The fallback timer answers it when no tick comes. The CPU
- * presenter presents in the display flush, so it waits for no frame. */
+/* A surface with a pending display-link tick answers its frame request in
+ * displayLinkFired: or tick_fallback, so the loop does not arm a duplicate
+ * interval timer. */
 static bool impl_surface_frame_in_flight(const struct yasl_surface *s)
 {
     const struct cocoa_surface *w = (const struct cocoa_surface *)s;
-    return w && w->base.presenter != YASL_PRIVATE_PRESENTER_CPU && w->want_draw;
-}
-
-static bool impl_surface_present(struct yasl_surface *s, const struct yasl_private_framebuffer *fb, const struct yasl_private_damage_list *damage)
-{
-    return cocoa_surface_present((struct cocoa_surface *)s, fb, damage);
+    return w && w->want_draw;
 }
 
 static struct yasl_private_geometry impl_surface_geometry(const struct yasl_surface *s)
@@ -4138,21 +3852,6 @@ static void impl_surface_set_ime_caret(struct yasl_surface *s, struct yasl_priva
     cocoa_surface_set_ime_caret((struct cocoa_surface *)s, caret);
 }
 
-static bool impl_surface_start_interactive_move(struct yasl_surface *s)
-{
-    return cocoa_surface_start_interactive_move((struct cocoa_surface *)s);
-}
-
-static bool impl_surface_start_interactive_resize(struct yasl_surface *s, enum yasl_private_resize_edge edge)
-{
-    return cocoa_surface_start_interactive_resize((struct cocoa_surface *)s, edge);
-}
-
-static bool impl_surface_show_window_menu(struct yasl_surface *s, struct yasl_private_vector2i pos)
-{
-    return cocoa_surface_show_window_menu((struct cocoa_surface *)s, pos);
-}
-
 static bool impl_surface_drag_carry(struct yasl_surface *s, struct yasl_private_vector2i offset)
 {
     return cocoa_surface_drag_carry((struct cocoa_surface *)s, offset);
@@ -4173,13 +3872,16 @@ static void *impl_surface_get_metal_layer(struct yasl_surface *surface)
 static bool impl_surface_cpu_acquire(struct yasl_surface *s, struct yasl_private_framebuffer *out)
 {
     struct cocoa_surface *w = (struct cocoa_surface *)s;
-    if (!w || !out || w->destroyed || w->closed || !w->use_iosurface ||
+    if (!w || !out || w->destroyed || w->closed ||
         w->base.presenter != YASL_PRIVATE_PRESENTER_CPU) {
-        errno = (!w || !out || w->destroyed || w->closed ||
-                 w->base.presenter != YASL_PRIVATE_PRESENTER_CPU) ? EINVAL : ENOTSUP;
+        errno = EINVAL;
         return false;
     }
-    if (w->rendering || w->direct_acquired) {
+    if (!w->use_iosurface && (!w->metal_layer || !w->software_queue)) {
+        errno = ENOTSUP;
+        return false;
+    }
+    if (w->direct_acquired) {
         errno = EBUSY;
         return false;
     }
@@ -4187,20 +3889,67 @@ static bool impl_surface_cpu_acquire(struct yasl_surface *s, struct yasl_private
         errno = EAGAIN;
         return false;
     }
+    if ((size_t)w->size.x > (size_t)INT_MAX / sizeof(uint32_t) ||
+        (size_t)w->size.y > SIZE_MAX / ((size_t)w->size.x * sizeof(uint32_t))) {
+        errno = EINVAL;
+        return false;
+    }
     @autoreleasepool {
-        uint32_t *px = NULL;
-        int stride = 0;
-        int idx = cpu_acquire_slot(w, &px, &stride);
-        if (idx < 0)
+        if (w->use_iosurface) {
+            uint32_t *px = NULL;
+            int stride = 0;
+            int idx = cpu_acquire_slot(w, &px, &stride);
+            if (idx < 0) {
+                if (errno == EAGAIN)
+                    w->frames_skipped++;
+                return false;
+            }
+            w->direct_slot = idx;
+            w->direct_acquired = true;
+            if (!w->base.frame_requested) {
+                w->want_draw = false;
+                cancel_tick_timer(w);
+            }
+            *out = (struct yasl_private_framebuffer){
+                .generation = yasl_private_frame_begin(&w->base),
+                .pixels = px,
+                .size = w->size,
+                .stride_bytes = stride,
+            };
+            return true;
+        }
+        size_t count = (size_t)w->size.x * (size_t)w->size.y;
+        if (count > w->pixel_capacity) {
+            size_t capacity = grown_capacity(w->pixel_capacity, count);
+            if (capacity > SIZE_MAX / sizeof(*w->pixels))
+                capacity = count;
+            uint32_t *pixels = realloc(w->pixels, capacity * sizeof(*pixels));
+            if (!pixels) {
+                errno = ENOMEM;
+                return false;
+            }
+            w->pixels = pixels;
+            w->pixel_capacity = capacity;
+        }
+        id<CAMetalDrawable> drawable = [w->metal_layer nextDrawable];
+        if (!drawable) {
+            w->frames_skipped++;
+            errno = EAGAIN;
             return false;
-        w->direct_slot = idx;
+        }
+        w->drawable = [drawable retain];
+        w->transaction = w->metal_layer.presentsWithTransaction;
         w->direct_acquired = true;
-        w->want_draw = false;
+        w->has_shown = false;
+        if (!w->base.frame_requested) {
+            w->want_draw = false;
+            cancel_tick_timer(w);
+        }
         *out = (struct yasl_private_framebuffer){
             .generation = yasl_private_frame_begin(&w->base),
-            .pixels = px,
+            .pixels = w->pixels,
             .size = w->size,
-            .stride_bytes = stride,
+            .stride_bytes = (int)((size_t)w->size.x * sizeof(uint32_t)),
         };
         return true;
     }
@@ -4216,28 +3965,108 @@ static bool impl_surface_cpu_commit(struct yasl_surface *s, const struct yasl_pr
     }
     bool was_acquired = w->direct_acquired;
     int idx = w->direct_slot;
+    id<CAMetalDrawable> drawable = w->drawable;
+    bool transaction = w->transaction;
     w->direct_acquired = false;
-    if (!was_acquired || w->destroyed || w->closed || !w->use_iosurface ||
+    w->drawable = nil;
+    w->transaction = false;
+    if (!was_acquired || w->destroyed || w->closed ||
         w->base.presenter != YASL_PRIVATE_PRESENTER_CPU) {
-        if (was_acquired)
+        if (was_acquired && w->use_iosurface)
             cpu_unlock_slot(&w->cpu_slots[idx]);
+        [drawable release];
         errno = EINVAL;
         return false;
     }
-    struct cocoa_cpu_slot *slot = &w->cpu_slots[idx];
-    void *addr = slot->packed_pixels;
-    if (!addr && slot->surface)
-        addr = IOSurfaceGetBaseAddress(slot->surface);
-    if (!fb || !damage || fb->pixels != addr ||
-        fb->size.x != w->size.x || fb->size.y != w->size.y ||
-        slot->size.x != w->size.x || slot->size.y != w->size.y) {
-        cpu_unlock_slot(slot);
+    if (w->use_iosurface) {
+        [drawable release];
+        struct cocoa_cpu_slot *slot = &w->cpu_slots[idx];
+        void *addr = slot->packed_pixels;
+        if (!addr && slot->surface)
+            addr = IOSurfaceGetBaseAddress(slot->surface);
+        if (!fb || !damage || fb->pixels != addr ||
+            fb->size.x != w->size.x || fb->size.y != w->size.y ||
+            slot->size.x != w->size.x || slot->size.y != w->size.y) {
+            cpu_unlock_slot(slot);
+            errno = EINVAL;
+            return false;
+        }
+        @autoreleasepool {
+            cpu_commit_slot(w, idx);
+        }
+        return true;
+    }
+    if (!drawable || !w->software_queue || !w->metal_layer || !fb || !damage ||
+        fb->pixels != w->pixels || fb->size.x != w->size.x || fb->size.y != w->size.y ||
+        w->size.x <= 0 || w->size.y <= 0) {
+        [drawable release];
         errno = EINVAL;
         return false;
     }
     @autoreleasepool {
-        cpu_commit_slot(w, idx);
+        id<MTLTexture> texture = drawable.texture;
+        /* During a resize, the layer can still return a drawable of the old
+         * size. Drop the frame rather than blitting into a mismatched texture. */
+        if (!texture || texture.width != (NSUInteger)fb->size.x ||
+            texture.height != (NSUInteger)fb->size.y) {
+            w->frames_skipped++;
+            [drawable release];
+            errno = EAGAIN;
+            return false;
+        }
+        NSUInteger row_bytes = ((NSUInteger)w->size.x * 4 + 255) & ~(NSUInteger)255;
+        NSUInteger length = row_bytes * (NSUInteger)w->size.y;
+        if (!w->software_stages)
+            w->software_stages = software_stages_new(w->metal_layer.device);
+        /* Every staging buffer is in use by a started GPU blit; drop this frame
+         * rather than stalling the CPU on GPU completion. */
+        struct software_stage *stage = software_stage_acquire(w->software_stages, length);
+        if (!stage) {
+            w->frames_skipped++;
+            [drawable release];
+            errno = EAGAIN;
+            return false;
+        }
+        id<MTLBuffer> buffer = (id<MTLBuffer>)software_stage_buffer(stage);
+        if (!buffer || !buffer.contents) {
+            software_stage_cancel(w->software_stages, stage);
+            [drawable release];
+            errno = EIO;
+            return false;
+        }
+        for (int y = 0; y < w->size.y; y++)
+            memcpy((char *)buffer.contents + (NSUInteger)y * row_bytes,
+                   w->pixels + (size_t)y * (size_t)w->size.x, (size_t)w->size.x * 4);
+        id<MTLCommandBuffer> command = [w->software_queue commandBuffer];
+        id<MTLBlitCommandEncoder> blit = command ? [command blitCommandEncoder] : nil;
+        if (!command || !blit) {
+            software_stage_cancel(w->software_stages, stage);
+            [drawable release];
+            errno = EIO;
+            return false;
+        }
+        [blit copyFromBuffer:buffer sourceOffset:0 sourceBytesPerRow:row_bytes
+           sourceBytesPerImage:length sourceSize:MTLSizeMake((NSUInteger)w->size.x, (NSUInteger)w->size.y, 1)
+                    toTexture:texture destinationSlice:0 destinationLevel:0
+            destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [blit endEncoding];
+        software_stage_finish(w->software_stages, stage, command);
+        if (transaction) {
+            /* The layer presents with the Core Animation transaction of the live
+             * resize. The drawable must go out after the command is scheduled. */
+            [command commit];
+            [command waitUntilScheduled];
+            [drawable present];
+            [CATransaction flush];
+        } else {
+            [command presentDrawable:drawable];
+            [command commit];
+        }
+        [drawable release];
     }
+    yasl_private_clock_presented(&w->clock, yasl_private_loop_now_ns(), false);
+    w->has_shown = true;
+    w->shown_size = w->size;
     return true;
 }
 
@@ -4246,7 +4075,13 @@ static void impl_surface_cpu_discard(struct yasl_surface *s)
     struct cocoa_surface *w = (struct cocoa_surface *)s;
     if (!w || !w->direct_acquired)
         return;
-    cpu_unlock_slot(&w->cpu_slots[w->direct_slot]);
+    if (w->use_iosurface) {
+        cpu_unlock_slot(&w->cpu_slots[w->direct_slot]);
+    } else {
+        [w->drawable release];
+        w->drawable = nil;
+        w->transaction = false;
+    }
     w->direct_acquired = false;
 }
 
@@ -4267,8 +4102,10 @@ static bool impl_surface_read_pixels(struct yasl_surface *s, uint32_t *out, size
                                      struct yasl_private_vector2i *size)
 {
     struct cocoa_surface *w = (struct cocoa_surface *)s;
+    if (!w)
+        return false;
     if (w->use_iosurface) {
-        if (w->closed || w->destroyed || w->rendering || w->direct_acquired || !w->has_shown)
+        if (w->closed || w->destroyed || w->direct_acquired || !w->has_shown)
             return false;
         struct cocoa_cpu_slot *slot = &w->cpu_slots[w->shown_slot];
         if (!slot->surface ||
@@ -4288,19 +4125,12 @@ static bool impl_surface_read_pixels(struct yasl_surface *s, uint32_t *out, size
         IOSurfaceUnlock(slot->surface, kIOSurfaceLockReadOnly, NULL);
         return ok;
     }
-    /* did_present stays set from the last draw until the next one starts, and
-     * pixels are reallocated only when a draw starts. */
-    if (w->closed || w->rendering || !w->did_present || !w->software_queue || !w->pixels)
+    /* has_shown stays set from the last commit until the next acquisition, and
+     * pixels are reallocated only on acquire. */
+    if (w->closed || w->destroyed || w->direct_acquired || !w->has_shown ||
+        !w->software_queue || !w->pixels)
         return false;
     return yasl_private_copy_frame(w->pixels, w->shown_size, out, cap, size);
-}
-
-static bool impl_surface_bell(struct yasl_surface *s)
-{
-    assert([NSThread isMainThread]);
-    (void)s;
-    NSBeep();
-    return true;
 }
 
 static void *impl_display_get_native_handle(struct yasl_private_display *d)
@@ -4336,8 +4166,8 @@ static bool impl_surface_get_native_frame(struct yasl_surface *s,
         const struct yasl_private_framebuffer *target, struct yasl_private_native_frame *out)
 {
     struct cocoa_surface *w = (struct cocoa_surface *)s;
-    if (w->closed || !w->rendering || w->did_present || !w->drawable ||
-        target->pixels != w->frame.target.pixels ||
+    if (!w || !target || !out || w->closed || w->destroyed || !w->direct_acquired ||
+        !w->drawable || target->pixels != w->pixels ||
         target->size.x != w->size.x || target->size.y != w->size.y)
         return false;
     *out = (struct yasl_private_native_frame){(void *)w->drawable, w->transaction};
@@ -4375,12 +4205,10 @@ const struct yasl_private_backend_ops yasl_private_cocoa_backend = {
     .surface_set_maximized = impl_surface_set_maximized,
     .surface_minimize = impl_surface_minimize,
     .surface_display = impl_surface_display,
-    .surface_set_callbacks = impl_surface_set_callbacks,
     .surface_set_title = impl_surface_set_title,
     .surface_schedule_redraw = impl_surface_schedule_redraw,
     .surface_wake_frame_request = impl_surface_wake_frame_request,
     .surface_frame_in_flight = impl_surface_frame_in_flight,
-    .surface_present = impl_surface_present,
     .surface_cpu_acquire = impl_surface_cpu_acquire,
     .surface_cpu_commit = impl_surface_cpu_commit,
     .surface_cpu_discard = impl_surface_cpu_discard,
@@ -4395,12 +4223,8 @@ const struct yasl_private_backend_ops yasl_private_cocoa_backend = {
     .surface_ime_preedit = impl_surface_ime_preedit,
     .surface_ime_preedit_cursor = impl_surface_ime_preedit_cursor,
     .surface_set_ime_caret = impl_surface_set_ime_caret,
-    .surface_start_interactive_move = impl_surface_start_interactive_move,
-    .surface_start_interactive_resize = impl_surface_start_interactive_resize,
-    .surface_show_window_menu = impl_surface_show_window_menu,
     .surface_drag_carry = impl_surface_drag_carry,
     .surface_place_under_pointer = impl_surface_place_under_pointer,
-    .surface_bell = impl_surface_bell,
     .surface_read_pixels = impl_surface_read_pixels,
     .display_get_native_handle = impl_display_get_native_handle,
     .surface_get_native_handle = impl_surface_get_native_handle,

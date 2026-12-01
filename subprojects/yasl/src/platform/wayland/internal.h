@@ -30,7 +30,6 @@
 #include "protocols/primary-selection-unstable-v1-client-protocol.h"
 #include "protocols/relative-pointer-unstable-v1-client-protocol.h"
 #include "protocols/pointer-constraints-unstable-v1-client-protocol.h"
-#include "protocols/xdg-system-bell-v1-client-protocol.h"
 
 #include <fcntl.h>
 #include <limits.h>
@@ -269,9 +268,8 @@ struct wayland_display {
     struct wp_cursor_shape_manager_v1 *cursor_shape_mgr;
     struct zwp_relative_pointer_manager_v1 *relative_pointer_mgr;
     struct zwp_pointer_constraints_v1 *pointer_constraints;
-    struct xdg_system_bell_v1 *system_bell;
     struct wl_cursor_theme *cursor_theme;
-    const char *cursor_theme_name;
+    char *cursor_theme_name;
     struct zwp_tablet_manager_v2 *tablet_mgr;
     struct zwp_text_input_manager_v3 *text_input_mgr;
     struct wp_tearing_control_manager_v1 *tearing_mgr;
@@ -355,8 +353,6 @@ struct wayland_surface {
     /* Persistent lock held while relative; lock_seat owns the locked wl_pointer. */
     struct zwp_locked_pointer_v1 *pointer_lock;
     struct seat *lock_seat;
-    const struct yasl_private_window_cbs *cbs;
-    void *ud;
     uint64_t frames_skipped;
     uint64_t outputs;
     uint64_t text_key_id;
@@ -364,7 +360,6 @@ struct wayland_surface {
 
     /* 8-byte aligned sub-structures */
     struct input_queue input;
-    struct yasl_private_frame frame;
     struct yasl_private_frame_clock clock;
     struct buffer buffers[NBUF];
     struct latency_feedback latency_pool[8];
@@ -376,8 +371,6 @@ struct wayland_surface {
     struct yasl_private_rect2i content;
     struct yasl_private_rect2i ime_caret;
     struct yasl_private_popup_spec popup_pending_spec;
-    /* Size limits set by the application, in logical units; a zero axis is no limit. */
-    struct yasl_private_vector2i min_size, max_size;
     uint32_t ime_delete_before, ime_delete_after;
     int ime_cursor_begin;
     enum yasl_private_cursor cursor;
@@ -403,8 +396,6 @@ struct wayland_surface {
     bool gl_built;
 #endif
     bool tearing;
-    bool frame_active;
-    bool frame_presented;
     bool has_shown;
     bool size_pending;
     bool popup_spec_pending;
@@ -458,9 +449,6 @@ void     conn_destroy_outputs(struct wayland_display *c);
 void     surface_follow_outputs(struct wayland_surface *w);
 uint64_t conn_pres_to_mono(const struct wayland_display *c, uint64_t ns);
 uint64_t conn_mono_to_pres(const struct wayland_display *c, uint64_t ns);
-/* True when surface_draw_frame would draw now. */
-bool surface_draw_ready(const struct wayland_surface *w);
-void surface_draw_frame(struct wayland_surface *w);
 void wayland_conn_flush(struct wayland_display *c);
 bool wayland_surface_arm_frame(struct wayland_surface *w);
 void surface_fail(struct wayland_surface *w);

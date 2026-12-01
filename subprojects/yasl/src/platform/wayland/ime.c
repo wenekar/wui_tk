@@ -134,9 +134,7 @@ bool wayland_surface_update_text_input(struct wayland_surface *w)
             return false;
         }
     }
-    /* The protocol asks for pending state to follow a done event with a
-     * matching serial. The sync barrier also holds state until old snapshots
-     * can be pruned. */
+    /* The sync barrier holds state until old snapshots can be pruned. */
     if (seat->ime_barrier || seat->ime_wait_matching) {
         seat->ime_deferred = true;
         return true;
@@ -308,6 +306,23 @@ static void text_input_delete_surrounding_text(void *data,
     w->ime_delete_after = after_length;
 }
 
+static void ime_delete_range(const char *text, size_t length, size_t cursor,
+                             size_t offset, uint32_t before, uint32_t after,
+                             size_t *out_begin, size_t *out_end)
+{
+    size_t begin = before > cursor ? 0 : cursor - before;
+    size_t end = after > length - cursor ? length : cursor + after;
+    /* The cursor can equal the window length, and the snapshot text has no
+     * terminator, so the scan must stop at the length. */
+    while (begin && begin < length &&
+           ((unsigned char)text[begin] & 0xc0) == 0x80)
+        begin--;
+    while (end < length && ((unsigned char)text[end] & 0xc0) == 0x80)
+        end++;
+    *out_begin = begin + offset;
+    *out_end = end + offset;
+}
+
 static void text_input_done(void *data, struct zwp_text_input_v3 *text_input,
                             uint32_t serial)
 {
@@ -315,7 +330,9 @@ static void text_input_done(void *data, struct zwp_text_input_v3 *text_input,
     struct seat *seat = data;
     struct wayland_surface *w = seat->ime_focus;
     if (!w || !w->base.text_input_active) return;
-    if (seat->text_input) seat->ime_wait_matching = serial != seat->ime_serial;
+    /* Compositors do not send done for every commit, such as cursor-only
+     * updates, so a mismatched serial must not stall later commits. */
+    seat->ime_wait_matching = false;
     struct ime_snapshot *snapshot = NULL;
     if (seat->ime_snapshots) {
         struct ime_snapshot *candidate = &seat->ime_snapshots[serial % IME_SNAPSHOT_COUNT];
@@ -324,21 +341,22 @@ static void text_input_done(void *data, struct zwp_text_input_v3 *text_input,
     }
 
     bool has_commit = w->ime_commit && w->ime_commit[0];
-    bool edit = snapshot && (w->ime_delete_pending || has_commit);
+    bool edit = w->ime_delete_pending || (snapshot && has_commit);
     if (edit) {
-        size_t begin = snapshot->begin, end = snapshot->end;
-        if (w->ime_delete_pending && snapshot->surrounding) {
-            size_t cursor = snapshot->cursor, length = snapshot->length;
-            begin = w->ime_delete_before > cursor ? 0 : cursor - w->ime_delete_before;
-            end = w->ime_delete_after > length - cursor ? length : cursor + w->ime_delete_after;
-            /* The cursor can equal the window length, and the snapshot text
-             * has no terminator, so the scan must stop at the length. */
-            while (begin && begin < length &&
-                   ((unsigned char)snapshot->text[begin] & 0xc0) == 0x80)
-                begin--;
-            while (end < length && ((unsigned char)snapshot->text[end] & 0xc0) == 0x80) end++;
-            begin += snapshot->offset;
-            end += snapshot->offset;
+        size_t begin = 0, end = 0;
+        if (snapshot) {
+            begin = snapshot->begin;
+            end = snapshot->end;
+            if (w->ime_delete_pending && snapshot->surrounding) {
+                ime_delete_range(snapshot->text, snapshot->length, snapshot->cursor,
+                                 snapshot->offset, w->ime_delete_before, w->ime_delete_after,
+                                 &begin, &end);
+            }
+        } else if (w->base.text_surrounding) {
+            size_t length = w->base.text_length;
+            size_t cursor = w->base.text_end > length ? length : w->base.text_end;
+            ime_delete_range(w->base.text_surrounding, length, cursor, 0,
+                             w->ime_delete_before, w->ime_delete_after, &begin, &end);
         }
         struct yasl_private_event ev = {
             .type = YASL_PRIVATE_EVENT_TEXT_EDIT,
@@ -346,8 +364,8 @@ static void text_input_done(void *data, struct zwp_text_input_v3 *text_input,
             .text_edit = {
                 .data = has_commit ? w->ime_commit : "",
                 .len = has_commit ? strlen(w->ime_commit) : 0,
-                .revision = snapshot->revision,
-                .generation = snapshot->generation,
+                .revision = snapshot ? snapshot->revision : w->base.text_revision,
+                .generation = snapshot ? snapshot->generation : w->base.text_generation,
                 .begin = begin,
                 .end = end,
             },

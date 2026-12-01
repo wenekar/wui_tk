@@ -112,7 +112,6 @@ int main(void)
     popup.configured = true;
     popup.base.presenter = YASL_PRIVATE_PRESENTER_CPU;
     display.surfaces = &popup;
-    wayland_surface_set_callbacks(&popup, NULL, NULL);
     popup.pending_scale_120 = 120;
     popup.width = popup.logical_width = 64;
     popup.height = popup.logical_height = 48;

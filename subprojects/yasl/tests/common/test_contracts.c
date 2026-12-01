@@ -106,16 +106,7 @@ static void test_queue(void)
     assert(!q.events && !q.last_text && !q.count && !q.reset_pending);
 }
 
-static int presents, copies, pastes, creates;
-static struct yasl_private_damage_list received;
-static bool present(struct yasl_surface *s, const struct yasl_private_framebuffer *fb,
-                    const struct yasl_private_damage_list *damage)
-{
-    (void)s; (void)fb;
-    presents++;
-    received = *damage;
-    return true;
-}
+static int copies, pastes, creates;
 static uint32_t caps(const struct yasl_private_display *d) { (void)d; return 0; }
 static bool copy(struct yasl_private_display *d, enum yasl_private_selection sel, const char *text)
 { (void)d; (void)sel; (void)text; copies++; return true; }
@@ -259,40 +250,33 @@ static void test_native(void)
 
 static void test_validation(void)
 {
-    const struct yasl_private_backend_ops ops = {.surface_present = present,
+    const struct yasl_private_backend_ops ops = {
         .display_caps = caps, .display_copy_text = copy, .display_request_paste = paste,
         .surface_create_toplevel = create};
     struct yasl_private_display d = {.ops = &ops};
     struct yasl_surface s = {.display = &d, .frame_generation = 1};
-    struct yasl_private_framebuffer fb = {.generation = 1, .size = {100, 80}};
-    struct yasl_private_damage_list damage = {.n = -2};
-    assert(!yasl_private_surface_present(&s, &fb, &damage));
+    struct yasl_private_vector2i size = {100, 80};
+    struct yasl_private_damage_list damage = {.n = -2}, clipped = {0};
+    assert(!yasl_private_damage_clip(&damage, size, &clipped));
     damage.n = YASL_PRIVATE_DAMAGE_MAX + 1;
-    assert(!yasl_private_surface_present(&s, &fb, &damage));
+    assert(!yasl_private_damage_clip(&damage, size, &clipped));
     damage.n = 1;
     damage.rects[0] = (struct yasl_private_rect2i){0, 0, -1, 1};
-    assert(!yasl_private_surface_present(&s, &fb, &damage));
-    assert(!yasl_private_surface_present(&s, &fb, NULL));
-    assert(!presents);
-    damage.n = -1;
-    fb.generation = 0;
-    assert(!yasl_private_surface_present(&s, &fb, &damage));
-    fb.generation = 2;
-    assert(!yasl_private_surface_present(&s, &fb, &damage));
-    fb.generation = 1;
+    assert(!yasl_private_damage_clip(&damage, size, &clipped));
+    assert(!yasl_private_damage_clip(NULL, size, &clipped));
     damage.n = 4;
     damage.rects[0] = (struct yasl_private_rect2i){-10, -10, 30, 30};
     damage.rects[1] = (struct yasl_private_rect2i){90, 70, INT_MAX, INT_MAX};
     damage.rects[2] = (struct yasl_private_rect2i){INT_MAX, INT_MAX, INT_MAX, INT_MAX};
     damage.rects[3] = (struct yasl_private_rect2i){INT_MIN, INT_MIN, INT_MAX, INT_MAX};
-    assert(yasl_private_surface_present(&s, &fb, &damage));
-    assert(received.n == 2 && received.rects[0].x == 0 && received.rects[0].width == 20);
-    assert(received.rects[1].width == 10 && received.rects[1].height == 10);
+    assert(yasl_private_damage_clip(&damage, size, &clipped));
+    assert(clipped.n == 2 && clipped.rects[0].x == 0 && clipped.rects[0].width == 20);
+    assert(clipped.rects[1].width == 10 && clipped.rects[1].height == 10);
     assert(damage.n == 4 && damage.rects[0].x == -10);
     damage.n = -1;
-    assert(yasl_private_surface_present(&s, &fb, &damage) && received.n == -1);
+    assert(yasl_private_damage_clip(&damage, size, &clipped) && clipped.n == -1);
     damage.n = 0;
-    assert(yasl_private_surface_present(&s, &fb, &damage) && received.n == 0);
+    assert(yasl_private_damage_clip(&damage, size, &clipped) && clipped.n == 0);
     assert(yasl_private_events_open(&d));
     yasl_private_clipboard_set(&d, YASL_PRIVATE_PRIMARY, "no alias");
     yasl_private_clipboard_set(&d, (enum yasl_private_selection)255, "invalid");

@@ -125,13 +125,21 @@ static void resolve_input_mod_masks(struct seat *s)
     if (!s->xkb_keymap) return;
     struct xkb_state *probe = xkb_state_new(s->xkb_keymap);
     if (!probe) return;
-    for (unsigned real = 0; real < 8; real++) {
-        xkb_state_update_mask(probe, 1u << real, 0, 0, 0, 0, 0);
+    xkb_mod_index_t num_mods = xkb_keymap_num_mods(s->xkb_keymap);
+    if (num_mods > 32) num_mods = 32;
+    for (xkb_mod_index_t mod = 0; mod < num_mods; mod++) {
+        xkb_state_update_mask(probe, (xkb_mod_mask_t)1u << mod, 0, 0, 0, 0, 0);
         for (unsigned i = 0; i < INPUT_MOD_COUNT; i++) {
             if (xkb_state_mod_name_is_active(probe, input_mod_names[i],
                     XKB_STATE_MODS_EFFECTIVE) > 0)
-                s->input_mod_masks[i] |= 1u << real;
+                s->input_mod_masks[i] |= (xkb_mod_mask_t)1u << mod;
         }
+    }
+    /* Retain only real modifier bits (0..7) when a modifier maps to a real bit
+     * so virtual aliases sharing Mod1 or Mod4 stay deduplicated in seat_modifiers. */
+    for (unsigned i = 0; i < INPUT_MOD_COUNT; i++) {
+        if (s->input_mod_masks[i] & 0xffu)
+            s->input_mod_masks[i] &= 0xffu;
     }
     xkb_state_unref(probe);
     s->input_mods_ready = true;
@@ -325,9 +333,9 @@ static int key_text_utf8(struct seat *s, uint32_t key, bool composed, char *out,
                     : xkb_state_key_get_utf8(s->xkb_state, code, out, cap);
 }
 
-/* Classifies one key press before its KEY event goes out. */
+/* Classifies one key press or repeat before its KEY event goes out. */
 static void keyboard_text_begin(struct seat *s, struct wayland_surface *w, uint32_t key,
-                                struct keyboard_text *t)
+                                enum yasl_key_action action, struct keyboard_text *t)
 {
     *t = (struct keyboard_text){.input = YASL_KEY_TEXT_NONE};
     uint32_t code = key + XKB_EVDEV_OFFSET;
@@ -353,20 +361,29 @@ static void keyboard_text_begin(struct seat *s, struct wayland_surface *w, uint3
     }
     bool composed = false;
     if (s->compose) {
-        xkb_compose_state_feed(s->compose, xkb_state_key_get_one_sym(s->xkb_state, code));
-        switch (xkb_compose_state_get_status(s->compose)) {
-        case XKB_COMPOSE_COMPOSING:
-            t->input = YASL_KEY_TEXT_COMPOSITION;
-            return;
-        case XKB_COMPOSE_CANCELLED:
-            t->text_reset = true;
-            return;
-        case XKB_COMPOSE_COMPOSED:
-            composed = true;
-            t->text_reset = true;
-            break;
-        default:
-            break;
+        if (action == YASL_KEY_REPEAT) {
+            /* Holding a dead key must not feed it back into the compose state
+             * and cancel an active sequence. */
+            if (xkb_compose_state_get_status(s->compose) == XKB_COMPOSE_COMPOSING) {
+                t->input = YASL_KEY_TEXT_COMPOSITION;
+                return;
+            }
+        } else {
+            xkb_compose_state_feed(s->compose, xkb_state_key_get_one_sym(s->xkb_state, code));
+            switch (xkb_compose_state_get_status(s->compose)) {
+            case XKB_COMPOSE_COMPOSING:
+                t->input = YASL_KEY_TEXT_COMPOSITION;
+                return;
+            case XKB_COMPOSE_CANCELLED:
+                t->text_reset = true;
+                return;
+            case XKB_COMPOSE_COMPOSED:
+                composed = true;
+                t->text_reset = true;
+                break;
+            default:
+                break;
+            }
         }
     }
     int len = key_text_utf8(s, key, composed, NULL, 0);
@@ -390,9 +407,10 @@ static void keyboard_text_begin(struct seat *s, struct wayland_surface *w, uint3
     t->key_id = w->text_key_id;
 }
 
-/* Emits the text or preedit of a classified key press, after its KEY event. */
+/* Emits the text or preedit of a classified key press or repeat, after its KEY event. */
 static void keyboard_text_emit(struct seat *s, struct wayland_surface *w,
-                               uint32_t key, struct keyboard_text *t, uint64_t time_ns)
+                               uint32_t key, enum yasl_key_action action,
+                               struct keyboard_text *t, uint64_t time_ns)
 {
     if (t->input_reset) {
         struct yasl_private_event ev = {.type = YASL_PRIVATE_EVENT_INPUT_RESET,
@@ -401,7 +419,8 @@ static void keyboard_text_emit(struct seat *s, struct wayland_surface *w,
         return;
     }
     if (t->input == YASL_KEY_TEXT_COMPOSITION) {
-        keyboard_compose_show(s, w, key);
+        if (action != YASL_KEY_REPEAT)
+            keyboard_compose_show(s, w, key);
         return;
     }
     if (t->input == YASL_KEY_TEXT_COMMIT) {
@@ -420,7 +439,7 @@ static void keyboard_text_emit(struct seat *s, struct wayland_surface *w,
 static bool keyboard_dispatch_key(struct seat *s, struct wayland_surface *w, uint32_t key,
                                   enum yasl_key_action action, uint64_t time_ns)
 {
-    if (!s->xkb_state || !w->cbs) return false;
+    if (!s->xkb_state) return false;
 
     struct yasl_private_key_event k = xkb_key_event(s, key, action);
     struct keyboard_text text = {0};
@@ -432,7 +451,7 @@ static bool keyboard_dispatch_key(struct seat *s, struct wayland_surface *w, uin
             s->key_text_input[key] = YASL_KEY_TEXT_UNSPECIFIED;
             s->key_consumed_mods[key] = 0;
         } else {
-            keyboard_text_begin(s, w, key, &text);
+            keyboard_text_begin(s, w, key, action, &text);
             k.text_input = text.input;
             k.consumed_mods = text.consumed_mods;
             k.text_id = text.key_id;
@@ -451,7 +470,7 @@ static bool keyboard_dispatch_key(struct seat *s, struct wayland_surface *w, uin
         keyboard_text_reset(s);
         return false;
     }
-    if (action != YASL_KEY_RELEASE) keyboard_text_emit(s, w, key, &text, time_ns);
+    if (action != YASL_KEY_RELEASE) keyboard_text_emit(s, w, key, action, &text, time_ns);
     keyboard_text_free(&text);
     return action != YASL_KEY_RELEASE;
 }

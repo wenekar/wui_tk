@@ -44,15 +44,12 @@ void *yasl_private_surface_get_native_handle(struct yasl_surface *s);
 /**
  * Create a toplevel for application-managed native rendering.
  * @param d Display with YASL_PRIVATE_CAP_NATIVE_GRAPHICS.
- * @param spec Copied window options, with logical-pixel size and optional callbacks.
+ * @param spec Copied window options with logical-pixel size.
  * @param graphics_device Required native graphics device; currently id<MTLDevice> on Cocoa.
  * @return Owned surface, or NULL with errno set: EINVAL for invalid arguments,
  * ENOTSUP for an unsupported backend, or a backend error.
- * Cocoa retains the device. Query the drawable during draw, submit/present it,
- * then call yasl_private_surface_present() to record submission.
- * Callback ownership and timing follow yasl_private_surface_create_toplevel().
- * CPU rendering uses the ordinary yasl_private_surface_create_toplevel() and
- * requires no native device.
+ * Cocoa retains the device. CPU rendering uses yasl_private_surface_create_toplevel()
+ * and requires no native device.
  */
 struct yasl_surface *yasl_private_surface_create_native(struct yasl_private_display *d,
         const struct yasl_private_window_spec *spec, void *graphics_device);

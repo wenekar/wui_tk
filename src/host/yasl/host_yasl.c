@@ -185,22 +185,27 @@ wui_tk_status wui_tk_host_yasl_run_window(const wui_tk_yasl_window_spec *spec) {
 
         struct yasl_surface_info info = yasl_surface_get_info(ys);
         if (wui_tk_surface_build_scene(ui_surf, &scene) == WUI_TK_OK) {
-            int pw = 0;
-            int ph = 0;
-            uint32_t *pixels = yasl_cpu_pixels(ys, &pw, &ph);
-            if (pixels && pw > 0 && ph > 0) {
-                wui_tk_palette pal = spec->palette ? *spec->palette : wui_tk_palette_preset(WUI_TK_THEME_DARK);
+            struct yasl_cpu_frame cf = {0};
+            if (yasl_cpu_acquire(ys, &cf) == 0) {
+                if (cf.pixels && cf.pixel_width > 0 && cf.pixel_height > 0) {
+                    wui_tk_palette pal = spec->palette ? *spec->palette : wui_tk_palette_preset(WUI_TK_THEME_DARK);
 #ifdef WUI_TK_ENABLE_CPU_RENDER
-                (void)wui_tk_render_scene_cpu(
-                    &scene, NULL, pixels,
-                    pw, ph, pw,
-                    wui_tk_rect2i_make(0, 0, pw, ph),
-                    pal.background, (float)info.scale, (uint32_t)wui_tk_time_now_ms());
+                    int stride_px = cf.stride_bytes > 0
+                        ? cf.stride_bytes / (int)sizeof(uint32_t)
+                        : cf.pixel_width;
+                    (void)wui_tk_render_scene_cpu(
+                        &scene, NULL, cf.pixels,
+                        cf.pixel_width, cf.pixel_height, stride_px,
+                        wui_tk_rect2i_make(0, 0, cf.pixel_width, cf.pixel_height),
+                        pal.background, (float)info.scale, (uint32_t)wui_tk_time_now_ms());
 #else
-                (void)pal;
-                (void)info;
+                    (void)pal;
+                    (void)info;
 #endif
-                (void)yasl_cpu_present(ys);
+                    (void)yasl_cpu_commit(ys, NULL, 0);
+                } else {
+                    yasl_cpu_discard(ys);
+                }
             }
         }
     }

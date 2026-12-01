@@ -15,8 +15,6 @@ int main()
     assert(!yasl_surface_create(&options) && errno == EINVAL);
     yasl_gl_options gl{};
     assert(gl.major == 0 && gl.share == nullptr);
-    int w = 0, h = 0;
-    assert(!yasl_cpu_pixels(nullptr, &w, &h) && errno == ENODEV);
     yasl_cpu_frame frame{};
     assert(yasl_cpu_acquire(nullptr, &frame) == -ENODEV);
     assert(yasl_cpu_commit(nullptr, nullptr, 0) == -ENODEV);

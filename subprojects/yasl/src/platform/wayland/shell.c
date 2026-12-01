@@ -1,7 +1,5 @@
 #include "internal.h"
 
-#include <errno.h>
-
 static void wm_base_ping(void *data, struct xdg_wm_base *wm_base, uint32_t serial);
 static const struct xdg_wm_base_listener wm_base_listener;
 
@@ -15,30 +13,50 @@ static void presentation_clock_id(void *data, struct wp_presentation *presentati
     c->pres_clock_known = clock_gettime(c->pres_clock, &ts) == 0;
 }
 
-static uint64_t clock_ns(clockid_t clock)
+static bool clock_ns(clockid_t clock, uint64_t *out)
 {
     struct timespec ts;
-    if (clock_gettime(clock, &ts) != 0)
-        return 0;
-    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+    if (clock_gettime(clock, &ts) != 0 || ts.tv_sec < 0 || ts.tv_nsec < 0 ||
+        (uint64_t)ts.tv_nsec >= 1000000000ull ||
+        (uint64_t)ts.tv_sec > (UINT64_MAX - (uint64_t)ts.tv_nsec) / 1000000000ull)
+        return false;
+    *out = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+    return true;
+}
+
+/* Return 0 when clock conversion would underflow or overflow unsigned nanoseconds. */
+static uint64_t shift_clock_ns(uint64_t ns, uint64_t from_now, uint64_t to_now)
+{
+    if (ns >= from_now) {
+        uint64_t delta = ns - from_now;
+        return delta <= UINT64_MAX - to_now ? to_now + delta : 0;
+    }
+    uint64_t delta = from_now - ns;
+    return delta <= to_now ? to_now - delta : 0;
 }
 
 uint64_t conn_pres_to_mono(const struct wayland_display *c, uint64_t ns)
 {
+    if (!c || !c->pres_clock_known)
+        return 0;
     if (c->pres_clock == CLOCK_MONOTONIC)
         return ns;
-    uint64_t mono = clock_ns(CLOCK_MONOTONIC);
-    uint64_t pres = clock_ns(c->pres_clock);
-    return ns + mono - pres;
+    uint64_t mono = 0, pres = 0;
+    if (!clock_ns(CLOCK_MONOTONIC, &mono) || !clock_ns(c->pres_clock, &pres))
+        return 0;
+    return shift_clock_ns(ns, pres, mono);
 }
 
 uint64_t conn_mono_to_pres(const struct wayland_display *c, uint64_t ns)
 {
+    if (!c || !c->pres_clock_known)
+        return 0;
     if (c->pres_clock == CLOCK_MONOTONIC)
         return ns;
-    uint64_t mono = clock_ns(CLOCK_MONOTONIC);
-    uint64_t pres = clock_ns(c->pres_clock);
-    return ns + pres - mono;
+    uint64_t mono = 0, pres = 0;
+    if (!clock_ns(CLOCK_MONOTONIC, &mono) || !clock_ns(c->pres_clock, &pres))
+        return 0;
+    return shift_clock_ns(ns, mono, pres);
 }
 
 static const struct wp_presentation_listener presentation_listener = {
@@ -300,8 +318,6 @@ static void registry_global(void *data, struct wl_registry *registry,
     } else if (strcmp(interface, zwp_pointer_constraints_v1_interface.name) == 0) {
         c->pointer_constraints = wl_registry_bind(registry, name,
                 &zwp_pointer_constraints_v1_interface, 1);
-    } else if (strcmp(interface, xdg_system_bell_v1_interface.name) == 0) {
-        c->system_bell = wl_registry_bind(registry, name, &xdg_system_bell_v1_interface, 1);
     } else if (strcmp(interface, wp_fractional_scale_manager_v1_interface.name) == 0) {
         c->scale_mgr = wl_registry_bind(registry, name,
                 &wp_fractional_scale_manager_v1_interface, 1);
@@ -509,15 +525,4 @@ int surface_init_shell(struct wayland_surface *w, const char *title)
                     : ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
     }
     return 0;
-}
-
-bool wayland_surface_bell(struct wayland_surface *w)
-{
-    if (!w || w->closed || !w->conn || !w->surface) return false;
-    if (!w->conn->system_bell) {
-        errno = ENOTSUP; /* The compositor lacks xdg-system-bell. */
-        return false;
-    }
-    xdg_system_bell_v1_ring(w->conn->system_bell, w->surface);
-    return true;
 }

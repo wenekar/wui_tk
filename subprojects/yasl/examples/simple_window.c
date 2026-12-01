@@ -33,20 +33,27 @@ int main(int argc, char **argv)
         if (e.type == YASL_EVENT_REFRESH)
             dirty = true;
         if (dirty) {
-            int w, h;
-            uint32_t *pixels = yasl_cpu_pixels(s, &w, &h);
-            if (!pixels)
+            struct yasl_cpu_frame cf;
+            int rc = yasl_cpu_acquire(s, &cf);
+            if (rc == -EAGAIN) {
+                yasl_surface_request_frame(s);
+            } else if (rc < 0) {
                 break;
-            double scale = yasl_surface_get_info(s).scale, radius = (8 + pressure * 48) * scale;
-            for (int y = 0; y < h; y++)
-                for (int x = 0; x < w; x++) {
-                    double dx = x - px * scale, dy = y - py * scale;
-                    pixels[(size_t)y * w + x] = dx * dx + dy * dy < radius * radius ? 0xffffc060u : 0xff203040u;
-                }
-            if (yasl_cpu_present(s) < 0)
-                break;
-            dirty = false;
-            frames++;
+            } else {
+                int w = cf.pixel_width, h = cf.pixel_height;
+                int stride = cf.stride_bytes / (int)sizeof(uint32_t);
+                double scale = yasl_surface_get_info(s).scale, radius = (8 + pressure * 48) * scale;
+                for (int y = 0; y < h; y++)
+                    for (int x = 0; x < w; x++) {
+                        double dx = x - px * scale, dy = y - py * scale;
+                        cf.pixels[(size_t)y * (size_t)stride + (size_t)x] =
+                            dx * dx + dy * dy < radius * radius ? 0xffffc060u : 0xff203040u;
+                    }
+                if (yasl_cpu_commit(s, NULL, 0) < 0)
+                    break;
+                dirty = false;
+                frames++;
+            }
         }
         if (smoke && frames && n == 0) {
             result = 0;

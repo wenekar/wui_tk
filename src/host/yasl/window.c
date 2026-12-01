@@ -450,38 +450,40 @@ void wui_tk_yasl_window_native_draw(
         struct yasl_cpu_frame cf = {0};
         int acquired = yasl_cpu_acquire(s, &cf);
         if (acquired == -EAGAIN) {
-            /* Waiting for initial configure or a released Wayland buffer. */
+            /* The surface is waiting for initial configure or a released
+             * buffer, so mark the frame drawable to schedule a retry. */
             n->frame_drawable = true;
             attempted = false;
-        } else if (acquired == -ENOTSUP) {
-            /* Fall back to YASL canvas when direct acquire is unavailable. */
-            wui_tk_vec2i size = {0};
-            uint32_t *pixels = yasl_cpu_pixels(s, &size.x, &size.y);
-            native_report(n, pixels != NULL, "yasl_cpu_pixels", errno);
-            /* The canvas of yasl keeps the pixels of the last frame. */
-            wui_tk_yasl_window_native_compose_ptr(w, n, (wui_tk_framebuffer){
-                .pixels = pixels,
-                .size = size,
-            });
         } else if (acquired != 0) {
             native_report(n, false, "yasl_cpu_acquire", -acquired);
+            attempted = false;
+        } else if (!cf.pixels || cf.pixel_width <= 0 || cf.pixel_height <= 0 ||
+                   (cf.stride_bytes != 0 &&
+                    (cf.stride_bytes < 0 ||
+                     (size_t)cf.stride_bytes != (size_t)cf.pixel_width * sizeof(uint32_t)))) {
+            /* wui_tk_framebuffer assumes tightly packed 32-bit rows without a
+             * separate stride field, so discard buffers with a mismatched row
+             * stride or invalid dimensions. */
+            yasl_cpu_discard(s);
+            native_report(n, false, "yasl_cpu_acquire", ENOTSUP);
             attempted = false;
         } else {
             n->cpu_direct = true;
             n->cpu_committed = false;
-            /* The buffer of the display holds no pixels of ours, so every
-             * frame that draws into it starts fresh. */
+            /* The acquired display buffer does not retain prior frame pixels,
+             * so every frame starts fresh. */
             wui_tk_yasl_window_native_compose_ptr(w, n, (wui_tk_framebuffer){
                 .pixels = cf.pixels,
                 .size = wui_tk_vec2i_make(cf.pixel_width, cf.pixel_height),
                 .fresh = true,
             });
-            if (native_find(w, s) == n) {
-                if (n->cpu_direct && !n->cpu_committed) {
+            struct wui_tk_yasl_native *cur = native_find(w, s);
+            if (cur) {
+                if (cur->cpu_direct && !cur->cpu_committed) {
                     yasl_cpu_discard(s);
                 }
-                n->cpu_direct = false;
-                n->cpu_committed = false;
+                cur->cpu_direct = false;
+                cur->cpu_committed = false;
             }
         }
     }
@@ -967,7 +969,6 @@ bool wui_tk_yasl_window_present(
         }
         return presented;
     }
-    int status;
     const struct yasl_damage *yd_ptr = NULL;
     int yd_count = 0;
     struct yasl_damage yd[WUI_TK_DAMAGE_MAX_RECTS];
@@ -978,23 +979,14 @@ bool wui_tk_yasl_window_present(
         yd_ptr = yd;
         yd_count = damage->count;
     }
-    if (n && n->cpu_direct) {
-        status = yasl_cpu_commit(frame->surface, yd_ptr, yd_count);
+    int status = yasl_cpu_commit(frame->surface, yd_ptr, yd_count);
+    if (n) {
         n->cpu_committed = true;
         n->cpu_direct = false;
         n->frame_submitted = (status == 0);
-        return native_report(n, status == 0, "yasl_cpu_commit", -status);
-    }
-    status = yd_ptr
-        ? yasl_cpu_present_damage(frame->surface, yd_ptr, yd_count)
-        : yasl_cpu_present(frame->surface);
-    if (n) {
-        n->frame_submitted = (status == 0);
-        /* The display did not take the canvas. Its damage is gone, so the
-         * next frame must present every pixel again. */
         n->repaint = (status != 0);
     }
-    return native_report(n, status == 0, "yasl_cpu_present", -status);
+    return native_report(n, status == 0, "yasl_cpu_commit", -status);
 }
 
 wui_tk_yasl_host *wui_tk_yasl_window_host(const wui_tk_yasl_window *w)

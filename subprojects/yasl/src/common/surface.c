@@ -25,8 +25,6 @@ static void drop_types_clear(yasl_surface *s)
 
 static struct yasl_private_display *display;
 static pthread_t owner;
-static pthread_mutex_t lifecycle_mutex = PTHREAD_MUTEX_INITIALIZER;
-static atomic_bool wake_requested;
 static unsigned refresh_depth;
 static char *delivered_text; /* Text of the last returned event; freed by the next wait. */
 /* The options of the open display; on_event set means callback mode. */
@@ -148,10 +146,8 @@ int yasl_init(const struct yasl_options *options)
     active.app_id = NULL;
     active_app_id = app_id;
     queue_failure_reported = false;
-    pthread_mutex_lock(&lifecycle_mutex);
     owner = pthread_self();
     display = d;
-    pthread_mutex_unlock(&lifecycle_mutex);
     return 0;
 }
 bool yasl_public_initialize(void)
@@ -160,10 +156,8 @@ bool yasl_public_initialize(void)
 }
 static void close_display(void)
 {
-    pthread_mutex_lock(&lifecycle_mutex);
     struct yasl_private_display *d = display;
     display = NULL;
-    pthread_mutex_unlock(&lifecycle_mutex);
     yasl_private_display_close(d);
 }
 int yasl_shutdown(void)
@@ -185,7 +179,6 @@ int yasl_shutdown(void)
     free(active_app_id);
     active_app_id = NULL;
     active = (struct yasl_options){0};
-    atomic_store(&wake_requested, false);
 #if YASL_HAS_VULKAN
     extern void yasl_private_vulkan_reset(void);
     yasl_private_vulkan_reset();
@@ -302,89 +295,6 @@ static bool size_valid(int width, int height)
     return width > 0 && height > 0 && width <= 32767 && height <= 32767 &&
            (unsigned long long)width * (unsigned)height <= INT32_MAX / 4;
 }
-/* Keeps the overlap of the old canvas and zeroes the rest. The rows move in
- * place while the allocation has room. A new allocation costs a page fault for
- * each page, and a resize drag changes the size on each step. */
-static bool canvas_fit(yasl_surface *s, int w, int h)
-{
-    if (s->canvas && s->canvas_width == w && s->canvas_height == h)
-        return true;
-    if (w <= 0 || h <= 0)
-        return yasl_public_fail(EAGAIN);
-    size_t need = (size_t)w * (size_t)h;
-    size_t old_w = s->canvas ? (size_t)s->canvas_width : 0;
-    size_t keep_w = (size_t)w < old_w ? (size_t)w : old_w;
-    size_t old_h = s->canvas ? (size_t)s->canvas_height : 0;
-    size_t keep_h = (size_t)h < old_h ? (size_t)h : old_h;
-    uint32_t *from = s->canvas, *to = s->canvas;
-    /* Half as much again is room for growth. The pages of the room stay
-     * untouched until the canvas grows into them. A canvas that uses less than
-     * a quarter of its allocation gets a smaller one. */
-    if (need > s->canvas_capacity || need < s->canvas_capacity / 4) {
-        size_t capacity = !s->canvas ? need : need + need / 2;
-        to = malloc(capacity * sizeof(*to));
-        if (!to)
-            return yasl_public_fail(ENOMEM);
-        s->canvas_capacity = capacity;
-    }
-    if (to != from || (size_t)w < old_w) {
-        /* A narrower row ends before the next old row starts. Move upward. */
-        for (size_t y = to == from; y < keep_h; y++)
-            memmove(to + y * (size_t)w, from + y * old_w, keep_w * sizeof(*to));
-    } else if ((size_t)w > old_w) {
-        /* A wider row starts after the old row before it ends. Move downward. */
-        for (size_t y = keep_h; y-- > 1;)
-            memmove(to + y * (size_t)w, from + y * old_w, keep_w * sizeof(*to));
-    }
-    if (keep_w < (size_t)w)
-        for (size_t y = 0; y < keep_h; y++)
-            memset(to + y * (size_t)w + keep_w, 0, ((size_t)w - keep_w) * sizeof(*to));
-    memset(to + keep_h * (size_t)w, 0, ((size_t)h - keep_h) * (size_t)w * sizeof(*to));
-    if (to != from)
-        free(from);
-    s->canvas = to;
-    s->canvas_width = w;
-    s->canvas_height = h;
-    return true;
-}
-static void copy_damage_rects(uint32_t *dst, const uint32_t *src, int w, int h,
-                              const struct yasl_private_damage_list *damage)
-{
-    for (int i = 0; i < damage->n; i++) {
-        struct yasl_private_rect2i r = damage->rects[i];
-        int x0 = r.x < 0 ? 0 : r.x;
-        int y0 = r.y < 0 ? 0 : r.y;
-        int64_t r_x1 = (int64_t)r.x + r.width;
-        int64_t r_y1 = (int64_t)r.y + r.height;
-        int x1 = r_x1 > w ? w : (int)r_x1;
-        int y1 = r_y1 > h ? h : (int)r_y1;
-        if (x1 <= x0 || y1 <= y0)
-            continue;
-        size_t row_bytes = (size_t)(x1 - x0) * sizeof(uint32_t);
-        for (int y = y0; y < y1; y++) {
-            size_t off = (size_t)y * (size_t)w + (size_t)x0;
-            memcpy(dst + off, src + off, row_bytes);
-        }
-    }
-}
-/* CPU presenter: every drawn frame shows the canvas; before the first present there is none. */
-static void draw_canvas(yasl_surface *s, struct yasl_private_frame *frame, void *ud)
-{
-    (void)ud;
-    if (s->presenter != YASL_PRIVATE_PRESENTER_CPU || !frame->target.pixels || !s->canvas)
-        return;
-    int w = frame->target.size.x, h = frame->target.size.y;
-    bool same_size = s->canvas_width == w && s->canvas_height == h;
-    if (!canvas_fit(s, w, h))
-        return;
-    if (frame->target.preserved && same_size && s->cpu_damage.n > 0)
-        copy_damage_rects(frame->target.pixels, s->canvas, w, h, &s->cpu_damage);
-    else
-        memcpy(frame->target.pixels, s->canvas, (size_t)w * (size_t)h * sizeof(uint32_t));
-    struct yasl_private_damage_list damage = s->cpu_damage.n != 0 ? s->cpu_damage : (struct yasl_private_damage_list){.n = -1};
-    yasl_private_surface_present(s, &frame->target, &damage);
-    s->cpu_damage = (struct yasl_private_damage_list){0};
-}
 static void register_surface(yasl_surface *s, unsigned flags, yasl_surface *parent, void *userdata)
 {
     s->creation_flags = flags;
@@ -392,8 +302,6 @@ static void register_surface(yasl_surface *s, unsigned flags, yasl_surface *pare
     s->userdata = userdata;
     if (flags & YASL_PRIVATE_SURFACE_CPU)
         s->presenter = YASL_PRIVATE_PRESENTER_CPU;
-    struct yasl_private_window_cbs cb = {.draw = draw_canvas};
-    yasl_private_surface_set_callbacks(s, &cb, NULL);
     s->reported_state = s->state;
     yasl_private_surface_notify_configure(s, yasl_private_surface_geometry(s));
 }
@@ -504,9 +412,6 @@ int yasl_surface_destroy(yasl_surface *s)
         yasl_surface_destroy(child);
     }
     cpu_discard_locked(s);
-    free(s->canvas);
-    s->canvas = NULL;
-    s->canvas_capacity = 0;
     free(s->text_surrounding);
     s->text_surrounding = NULL;
     drop_types_clear(s);
@@ -673,19 +578,6 @@ uint64_t yasl_surface_frame_interval_ns(const yasl_surface *s)
         return 0;
     return yasl_private_clock_refresh_ns(yasl_private_surface_timing(s).refresh_ns);
 }
-int yasl_surface_set_pacing(yasl_surface *s, enum yasl_pacing pacing)
-{
-    if (!yasl_public_surface(s, false))
-        return -errno;
-    enum yasl_private_pacing_mode mode;
-    switch (pacing) {
-    case YASL_PACING_ON_DEMAND: mode = YASL_PRIVATE_PACING_ON_DEMAND; break;
-    case YASL_PACING_CONTINUOUS: mode = YASL_PRIVATE_PACING_CONTINUOUS; break;
-    default: return yasl_public_error(EINVAL);
-    }
-    errno = 0;
-    return yasl_private_surface_set_pacing(s, mode) ? 0 : yasl_public_error(errno);
-}
 int yasl_surface_set_cursor(yasl_surface *s, enum yasl_cursor cursor)
 {
     if (!yasl_public_surface(s, false))
@@ -845,16 +737,6 @@ int yasl_surface_set_text_input(yasl_surface *s, const struct yasl_text_input *i
 }
 
 /* Window management */
-int yasl_surface_begin_move_resize(yasl_surface *s, unsigned edges)
-{
-    if (!yasl_public_connected(s))
-        return -errno;
-    if ((edges & ~15u) || (edges & 3u) == 3u || (edges & 12u) == 12u)
-        return yasl_public_error(EINVAL);
-    if (!edges)
-        return STATUS(yasl_private_surface_start_interactive_move(s));
-    return STATUS(yasl_private_surface_start_interactive_resize(s, (enum yasl_private_resize_edge)edges));
-}
 int yasl_surface_set_titlebar_style(yasl_surface *s, enum yasl_titlebar_style style)
 {
     if (!yasl_public_surface(s, false))
@@ -896,13 +778,6 @@ int yasl_surface_set_titlebar_areas(yasl_surface *s, const struct yasl_rect *are
     s->titlebar_areas = copy;
     s->titlebar_area_count = count;
     return 0;
-}
-int yasl_surface_show_window_menu(yasl_surface *s, double x, double y)
-{
-    struct yasl_private_rect2i r;
-    if (!yasl_public_connected(s) || !logical_rect(s, x, y, 0, 0, &r))
-        return -errno;
-    return STATUS(yasl_private_surface_show_window_menu(s, (struct yasl_private_vector2i){r.x, r.y}));
 }
 
 /* Popups */
@@ -1126,11 +1001,6 @@ static bool convert_event(const struct yasl_private_event *p, yasl_event *e)
     case YASL_PRIVATE_EVENT_INPUT_RESET:
         e->type = YASL_EVENT_INPUT_RESET;
         return true;
-    case YASL_PRIVATE_EVENT_USER:
-        e->type = YASL_EVENT_USER;
-        e->user = (struct yasl_user_event){
-            .code = p->user.code, .payload = p->user.payload, .size = p->user.size};
-        return true;
     case YASL_PRIVATE_EVENT_FOCUS:
         /* Activation comes from the window state; losing focus releases held input. */
         if (p->focus.focused)
@@ -1298,8 +1168,7 @@ static int take_event(yasl_event *out)
         }
     return 0;
 }
-/* Internal wakeups, such as a redraw request, keep waiting; only an event, the deadline or
- * yasl_wake end the wait. */
+/* Internal wakeups keep waiting; only an event or the deadline ends the wait. */
 static int pump(yasl_event *out, int timeout)
 {
     uint64_t deadline = timeout > 0 ? yasl_time_ns() + (uint64_t)timeout * 1000000u : 0;
@@ -1310,8 +1179,6 @@ static int pump(yasl_event *out, int timeout)
         int error = yasl_private_events_error(display);
         if (error)
             return yasl_public_error(error);
-        if (atomic_exchange(&wake_requested, false))
-            return 0;
         /* A loss that does not reconnect ends the waits once its event is out. */
         if (atomic_load(&display->offline) && !display->reconnects)
             return yasl_public_error(ENOTCONN);
@@ -1345,40 +1212,6 @@ int yasl_wait_event(yasl_event *out, int timeout)
         *out = (yasl_event){.type = YASL_EVENT_NONE};
     return n;
 }
-void yasl_wake(void)
-{
-    atomic_store(&wake_requested, true);
-    pthread_mutex_lock(&lifecycle_mutex);
-    if (display && display->loop)
-        yasl_private_loop_kick(display->loop);
-    pthread_mutex_unlock(&lifecycle_mutex);
-}
-int yasl_post_user_event(yasl_surface *surface, uint32_t code, void *payload, size_t size,
-                         void (*release)(void *payload))
-{
-    pthread_mutex_lock(&lifecycle_mutex);
-    struct yasl_private_display *d = display;
-    if (!d) {
-        pthread_mutex_unlock(&lifecycle_mutex);
-        return yasl_public_error(ENODEV);
-    }
-    if (surface && (surface->display != d || !surface->id)) {
-        pthread_mutex_unlock(&lifecycle_mutex);
-        return yasl_public_error(EINVAL);
-    }
-    struct yasl_private_message message = {
-        .target_id = surface ? surface->id : 0,
-        .code = code,
-        .payload = payload,
-        .size = size,
-        .release = release,
-    };
-    errno = 0;
-    bool ok = yasl_private_display_post(d, &message);
-    int error = errno;
-    pthread_mutex_unlock(&lifecycle_mutex);
-    return ok ? 0 : yasl_public_error(error ? error : EIO);
-}
 uint64_t yasl_time_ns(void)
 {
     return yasl_private_loop_now_ns();
@@ -1394,25 +1227,14 @@ static void cpu_discard_locked(yasl_surface *s)
     s->cpu_acquired = false;
     s->cpu_frame = (struct yasl_private_framebuffer){0};
 }
-static bool cpu_restore_canvas(yasl_surface *s)
-{
-    if (s->cpu_acquired)
-        return yasl_public_fail(EBUSY);
-    if (s->cpu_direct) {
-        struct yasl_private_window_cbs cb = {.draw = draw_canvas};
-        yasl_private_surface_set_callbacks(s, &cb, NULL);
-        s->cpu_direct = false;
-    }
-    return true;
-}
 static bool add_public_damage(struct yasl_private_damage_list *out, const struct yasl_damage *damage,
-                              int count, bool strict)
+                              int count)
 {
-    if (strict && (count < 0 || (count > 0 && !damage)))
+    if (count < 0 || (count > 0 && !damage))
         return yasl_public_fail(EINVAL);
     if (damage && count > 0) {
         for (int i = 0; i < count; i++) {
-            if (strict && (damage[i].width < 0 || damage[i].height < 0))
+            if (damage[i].width < 0 || damage[i].height < 0)
                 return yasl_public_fail(EINVAL);
             struct yasl_private_rect2i r = {
                 .x = damage[i].x, .y = damage[i].y,
@@ -1424,41 +1246,6 @@ static bool add_public_damage(struct yasl_private_damage_list *out, const struct
         yasl_private_damage_union(out, NULL, 0);
     }
     return true;
-}
-uint32_t *yasl_cpu_pixels(yasl_surface *s, int *pw, int *ph)
-{
-    if (pw)
-        *pw = 0;
-    if (ph)
-        *ph = 0;
-    if (!yasl_public_surface(s, false))
-        return NULL;
-    if (s->presenter != YASL_PRIVATE_PRESENTER_CPU)
-        return yasl_public_fail(ENOTSUP), NULL;
-    if (!cpu_restore_canvas(s) || !canvas_fit(s, s->size.x, s->size.y))
-        return NULL;
-    if (pw)
-        *pw = s->canvas_width;
-    if (ph)
-        *ph = s->canvas_height;
-    return s->canvas;
-}
-int yasl_cpu_present_damage(yasl_surface *s, const struct yasl_damage *damage, int count)
-{
-    if (!yasl_public_connected(s))
-        return -errno;
-    if (s->presenter != YASL_PRIVATE_PRESENTER_CPU)
-        return yasl_public_error(ENOTSUP);
-    if (!cpu_restore_canvas(s) || !canvas_fit(s, s->size.x, s->size.y))
-        return -errno;
-    add_public_damage(&s->cpu_damage, damage, count, false);
-    yasl_private_surface_request_frame(s);
-    yasl_private_display_flush(s->display);
-    return 0;
-}
-int yasl_cpu_present(yasl_surface *s)
-{
-    return yasl_cpu_present_damage(s, NULL, 0);
 }
 int yasl_cpu_acquire(yasl_surface *s, struct yasl_cpu_frame *out)
 {
@@ -1475,16 +1262,6 @@ int yasl_cpu_acquire(yasl_surface *s, struct yasl_cpu_frame *out)
         return yasl_public_error(ENOTSUP);
     if (s->cpu_acquired)
         return yasl_public_error(EBUSY);
-    if (!s->cpu_direct) {
-        free(s->canvas);
-        s->canvas = NULL;
-        s->canvas_capacity = 0;
-        s->canvas_width = 0;
-        s->canvas_height = 0;
-        s->cpu_damage = (struct yasl_private_damage_list){0};
-        yasl_private_surface_set_callbacks(s, NULL, NULL);
-        s->cpu_direct = true;
-    }
     struct yasl_private_framebuffer fb = {0};
     errno = 0;
     if (!s->display->ops->surface_cpu_acquire(s, &fb))
@@ -1510,10 +1287,11 @@ int yasl_cpu_commit(yasl_surface *s, const struct yasl_damage *damage, int count
         return yasl_public_error(ENOTCONN);
     }
     struct yasl_private_damage_list raw = {0}, clipped;
-    if (!add_public_damage(&raw, damage, count, true) ||
+    if (!add_public_damage(&raw, damage, count) ||
         !yasl_private_damage_clip(&raw, s->cpu_frame.size, &clipped)) {
+        int error = errno ? errno : EINVAL;
         cpu_discard_locked(s);
-        return yasl_public_error(errno ? errno : EINVAL);
+        return yasl_public_error(error);
     }
     struct yasl_private_framebuffer fb = s->cpu_frame;
     s->cpu_acquired = false;

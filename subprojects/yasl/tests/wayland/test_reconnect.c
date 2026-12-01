@@ -1,6 +1,6 @@
 /* Compositor restart: run by helpers/run_reconnect.py, which kills the compositor
- * after "ready" and starts a new one after "lost". Windows must survive, keep
- * their pixels, and accept new GL and Vulkan objects after DISPLAY_RESTORED. */
+ * after "ready" and starts a new one after "lost". Windows must survive, retain
+ * their size, and accept new CPU, GL, and Vulkan frames after DISPLAY_RESTORED. */
 #include <yasl/yasl.h>
 #if TEST_VULKAN
 #include <yasl/vulkan.h>
@@ -28,6 +28,19 @@ static yasl_event expect(enum yasl_event_type type, yasl_surface *surface, int t
     }
     fprintf(stderr, "reconnect: timed out waiting for event %d\n", type);
     exit(1);
+}
+
+static void fill_cpu_frame(const struct yasl_cpu_frame *frame, uint32_t pixel)
+{
+    CHECK(frame->pixel_width > 0 && frame->pixel_height > 0, "positive CPU frame size");
+    CHECK(frame->stride_bytes >= frame->pixel_width * (int)sizeof(uint32_t) &&
+          frame->stride_bytes % (int)sizeof(uint32_t) == 0, "valid CPU frame stride");
+    size_t stride = (size_t)frame->stride_bytes / sizeof(uint32_t);
+    for (int y = 0; y < frame->pixel_height; y++) {
+        uint32_t *row = frame->pixels + (size_t)y * stride;
+        for (int x = 0; x < frame->pixel_width; x++)
+            row[x] = pixel;
+    }
 }
 
 static void draw_gl(float red)
@@ -62,11 +75,13 @@ int main(void)
     CHECK(gl, "creating GL window");
 
     expect(YASL_EVENT_REFRESH, cpu, 5000);
-    int w, h;
-    uint32_t *pixels = yasl_cpu_pixels(cpu, &w, &h);
-    CHECK(pixels, "getting pixels");
-    for (size_t i = 0; i < (size_t)w * h; i++) pixels[i] = 0xff336699u;
-    CHECK(yasl_cpu_present(cpu) == 0, "presenting");
+    struct yasl_cpu_frame frame = {0};
+    CHECK(yasl_cpu_acquire(cpu, &frame) == 0 && frame.pixels, "acquiring CPU frame");
+    yasl_cpu_discard(cpu);
+    CHECK(yasl_cpu_acquire(cpu, &frame) == 0 && frame.pixels, "re-acquiring CPU frame");
+    int w = frame.pixel_width, h = frame.pixel_height;
+    fill_cpu_frame(&frame, 0xff336699u);
+    CHECK(yasl_cpu_commit(cpu, NULL, 0) == 0, "committing CPU frame");
     draw_gl(0.8f);
 
 #if TEST_VULKAN
@@ -89,7 +104,7 @@ int main(void)
     struct yasl_native native;
     CHECK(yasl_surface_get_native(cpu, &native) == -ENOTCONN && !native.wl_display && !native.wl_surface,
         "rejecting native handles while offline");
-    CHECK(yasl_cpu_present(cpu) == -ENOTCONN, "rejecting CPU presentation while offline");
+    CHECK(yasl_cpu_acquire(cpu, &frame) == -ENOTCONN, "rejecting CPU acquisition while offline");
     CHECK(yasl_gl_make_current(gl) == -ENOTCONN, "rejecting GL binding while offline");
     CHECK(yasl_gl_make_current(NULL) == 0, "detaching GL while offline");
     /* The Vulkan window stays live across the loss. YASL releases its
@@ -104,11 +119,10 @@ int main(void)
     CHECK(yasl_surface_get_native(cpu, &native) == 0 && native.wl_display && native.wl_surface,
         "querying restored native handles");
     expect(YASL_EVENT_REFRESH, cpu, 5000);
-    int rw, rh;
-    pixels = yasl_cpu_pixels(cpu, &rw, &rh);
-    CHECK(pixels && rw == w && rh == h, "keeping the window size");
-    CHECK(pixels[0] == 0xff336699u && pixels[(size_t)w * h - 1] == 0xff336699u, "keeping the pixels");
-    CHECK(yasl_cpu_present(cpu) == 0, "presenting after reconnect");
+    CHECK(yasl_cpu_acquire(cpu, &frame) == 0 && frame.pixels, "acquiring CPU frame after reconnect");
+    CHECK(frame.pixel_width == w && frame.pixel_height == h, "keeping the window size");
+    fill_cpu_frame(&frame, 0xff336699u);
+    CHECK(yasl_cpu_commit(cpu, NULL, 0) == 0, "committing CPU frame after reconnect");
     draw_gl(0.1f);
 #if TEST_VULKAN
     CHECK(vulkan_surface() != VK_NULL_HANDLE, "restored Vulkan handle");

@@ -205,12 +205,8 @@ struct yasl_surface *yasl_private_create_toplevel(struct yasl_private_display *d
         errno = error;
         return NULL;
     }
-    if (s) {
+    if (s)
         s->userdata = spec->userdata;
-        /* Native creation may dispatch events. Attach this window's callbacks
-         * only after it finishes, so callers can store the returned surface. */
-        yasl_private_surface_set_callbacks(s, spec->cbs, spec->ud);
-    }
     return s;
 }
 
@@ -303,16 +299,6 @@ struct yasl_private_display *yasl_private_surface_display(const struct yasl_surf
     return s ? s->display : NULL;
 }
 
-bool yasl_private_surface_set_callbacks(struct yasl_surface *s, const struct yasl_private_window_cbs *cbs, void *ud)
-{
-    if (!s) { errno = EINVAL; return false; }
-    s->callbacks = cbs ? *cbs : (struct yasl_private_window_cbs){0};
-    s->ud = ud;
-    if (s->display && s->display->ops && s->display->ops->surface_set_callbacks)
-        s->display->ops->surface_set_callbacks(s, cbs, ud);
-    return true;
-}
-
 void yasl_private_surface_set_title(struct yasl_surface *s, const char *title)
 {
     if (!s || !s->display->ops->surface_set_title)
@@ -345,7 +331,7 @@ void yasl_private_damage_union(struct yasl_private_damage_list *list,
     for (int i = 0; i < count && list->n >= 0; i++) {
         struct yasl_private_rect2i r = rects[i];
         if (r.width <= 0 || r.height <= 0) continue;
-        /* Damage above or left of the canvas never shows. Clip it so the union cannot overflow. */
+        /* Damage above or left of the framebuffer never shows. Clip it so the union cannot overflow. */
         int64_t x0 = r.x < 0 ? 0 : r.x, y0 = r.y < 0 ? 0 : r.y;
         int64_t x1 = (int64_t)r.x + r.width, y1 = (int64_t)r.y + r.height;
         if (x1 > INT_MAX) x1 = INT_MAX;
@@ -392,20 +378,6 @@ bool yasl_private_damage_clip(const struct yasl_private_damage_list *damage,
                 (int)x, (int)y, (int)(right - x), (int)(bottom - y),
             };
     }
-    return true;
-}
-
-bool yasl_private_surface_present(struct yasl_surface *s, const struct yasl_private_framebuffer *fb, const struct yasl_private_damage_list *damage)
-{
-    if (!s || !s->display->ops->surface_present || !fb || !damage ||
-        !fb->generation || fb->generation != s->frame_generation)
-        return false;
-    struct yasl_private_damage_list clipped;
-    if (!yasl_private_damage_clip(damage, fb->size, &clipped))
-        return false;
-    if (!s->display->ops->surface_present(s, fb, &clipped))
-        return false;
-    atomic_store(&s->presented_ns, yasl_private_loop_now_ns());
     return true;
 }
 
@@ -529,32 +501,6 @@ void yasl_private_surface_set_ime_caret(struct yasl_surface *s, struct yasl_priv
         return ok_;                                                                      \
     } while (0)
 
-bool yasl_private_surface_start_interactive_move(struct yasl_surface *s)
-{
-    if (s)
-        yasl_private_move_trace(s->display, s, "move-request", "interactive");
-    OPTIONAL_OP(s, surface_start_interactive_move, s);
-}
-
-bool yasl_private_surface_start_interactive_resize(struct yasl_surface *s, enum yasl_private_resize_edge edge)
-{
-    if (edge != YASL_PRIVATE_EDGE_TOP && edge != YASL_PRIVATE_EDGE_BOTTOM &&
-        edge != YASL_PRIVATE_EDGE_LEFT && edge != YASL_PRIVATE_EDGE_RIGHT &&
-        edge != YASL_PRIVATE_EDGE_TOP_LEFT && edge != YASL_PRIVATE_EDGE_TOP_RIGHT &&
-        edge != YASL_PRIVATE_EDGE_BOTTOM_LEFT && edge != YASL_PRIVATE_EDGE_BOTTOM_RIGHT) {
-        errno = EINVAL;
-        return false;
-    }
-    if (s)
-        yasl_private_move_trace(s->display, s, "resize-request", "edge=%u", (unsigned)edge);
-    OPTIONAL_OP(s, surface_start_interactive_resize, s, edge);
-}
-
-bool yasl_private_surface_show_window_menu(struct yasl_surface *s, struct yasl_private_vector2i pos)
-{
-    OPTIONAL_OP(s, surface_show_window_menu, s, pos);
-}
-
 bool yasl_private_surface_drag_carry(struct yasl_surface *s, struct yasl_private_vector2i offset)
 {
     if (s)
@@ -634,44 +580,18 @@ struct yasl_loop *yasl_private_display_loop(struct yasl_private_display *d)
     return d ? d->loop : NULL;
 }
 
-bool yasl_private_frame_present(struct yasl_private_frame *frame, const struct yasl_private_rect2i *rects, size_t count)
-{
-    if (!frame || !frame->surface || (!rects && count)) { errno = EINVAL; return false; }
-    struct yasl_surface *s = frame->surface;
-    if (!s->drawing || s->active_frame != frame) { errno = EINVAL; return false; }
-    if (s->frame_presented) { errno = EALREADY; return false; }
-    for (size_t i = 0; i < count; i++) {
-        if (rects[i].width < 0 || rects[i].height < 0) { errno = EINVAL; return false; }
-    }
-    struct yasl_private_damage_list damage = {0};
-    if (!rects || count > YASL_PRIVATE_DAMAGE_MAX) damage.n = -1;
-    else {
-        damage.n = (int16_t)count;
-        for (size_t i = 0; i < count; i++) damage.rects[i] = rects[i];
-    }
-    errno = 0;
-    bool ok = yasl_private_surface_present(s, &frame->target, &damage);
-    if (ok) s->frame_presented = true;
-    if (!ok && !errno) errno = EIO;
-    return ok;
-}
-
 void yasl_private_surface_request_frame(struct yasl_surface *s)
 {
-    if (!s) return;
+    if (!s || !s->display) return;
     const struct yasl_private_backend_ops *ops = s->display->ops;
-    if (ops->surface_wake_frame_request) {
+    if (ops && ops->surface_wake_frame_request) {
         /* The backend answers the request at its next display callback. Wake
          * that gate only: a raw redraw would answer the request at once. */
         ops->surface_wake_frame_request(s);
-    } else if (s->presenter == YASL_PRIVATE_PRESENTER_CPU) {
-        /* The CPU presenter draws in the display flush, which the display
-         * paces, so a redraw here cannot outrun it. */
-        yasl_private_surface_schedule_redraw(s);
     }
-    /* A native request without a gate is answered by the interval timer in
-     * resolve_frame_request(), at the start of a loop step. End the wait so
-     * that step runs. */
+    /* A request without a backend gate is answered by surface_frame_in_flight()
+     * or the interval timer in resolve_frame_request() at the start of a loop
+     * step. End the wait so that step runs. */
     yasl_private_loop_wake(s->display->loop);
 }
 
@@ -725,7 +645,8 @@ static void resolve_frame_request(struct yasl_surface *s)
     if (s->frame_answered_ns > last)
         last = s->frame_answered_ns;
     uint64_t interval = refresh_interval_ns(s);
-    uint64_t since = yasl_private_loop_now_ns() - last;
+    uint64_t now = yasl_private_loop_now_ns();
+    uint64_t since = now >= last ? now - last : 0;
     if (!last || since >= interval) {
         yasl_private_surface_notify_frame_shown(s);
         return;
@@ -745,62 +666,6 @@ static void resolve_frame_requests(struct yasl_private_display *d)
 {
     for (struct yasl_surface *s = d->surfaces; s; s = s->event_next)
         resolve_frame_request(s);
-}
-
-static uint64_t pacing_tick(void *ud, yasl_private_timer_id id, uint64_t interval)
-{
-    (void)id; (void)interval;
-    struct yasl_surface *s = ud;
-    yasl_private_surface_request_frame(s);
-    return refresh_interval_ns(s);
-}
-
-bool yasl_private_surface_set_pacing(struct yasl_surface *s, yasl_private_pacing_mode mode)
-{
-    if (!s || (mode != YASL_PRIVATE_PACING_ON_DEMAND && mode != YASL_PRIVATE_PACING_CONTINUOUS)) {
-        errno = EINVAL;
-        return false;
-    }
-    if (s->pacing_timer) {
-        yasl_private_surface_del_timer(s, s->pacing_timer);
-        s->pacing_timer = 0;
-    }
-    if (mode == YASL_PRIVATE_PACING_CONTINUOUS && !(yasl_private_display_caps(s->display) & YASL_PRIVATE_CAP_FRAME_PACING)) {
-        s->pacing_timer = yasl_private_surface_add_timer(s, 16666667, pacing_tick, s);
-        if (!s->pacing_timer) {
-            s->pacing = YASL_PRIVATE_PACING_ON_DEMAND;
-            errno = ENOMEM;
-            return false;
-        }
-    }
-    s->pacing = mode;
-    if (mode == YASL_PRIVATE_PACING_CONTINUOUS) yasl_private_surface_request_frame(s);
-    return true;
-}
-
-void yasl_private_surface_draw(struct yasl_surface *s, struct yasl_private_frame *frame)
-{
-    if (!s || !frame || !s->callbacks.draw) return;
-    struct yasl_private_display *d = s->display;
-    uint64_t id = s->id;
-    frame->surface = s;
-    frame->target.stride_bytes = frame->target.size.x * (int)sizeof(uint32_t);
-    frame->scale_120 = s->scale_120;
-    frame->frame_index = s->draw_index++;
-    frame->target_time_ns = yasl_private_surface_frame_time_ns(s, yasl_private_loop_now_ns());
-    s->drawing = true;
-    s->frame_presented = false;
-    s->active_frame = frame;
-    s->callbacks.draw(s, frame, s->ud);
-    /* The callback may destroy s. Lookup by identity before accessing it. */
-    struct yasl_surface *live = id ? yasl_private_events_find(d, id) : NULL;
-    if (live) {
-        live->drawing = false;
-        live->active_frame = NULL;
-        if (live->pacing == YASL_PRIVATE_PACING_CONTINUOUS &&
-            (yasl_private_display_caps(d) & YASL_PRIVATE_CAP_FRAME_PACING))
-            yasl_private_surface_schedule_redraw(live);
-    }
 }
 
 static bool window_valid(struct yasl_surface *s)

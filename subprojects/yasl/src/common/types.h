@@ -122,7 +122,6 @@ enum yasl_private_display_cap : uint32_t {
     YASL_PRIVATE_CAP_PRIMARY_SELECTION = 1 << 4, /**< Separate primary selection. */
     YASL_PRIVATE_CAP_CSD               = 1 << 5, /**< Backend advertises client decoration support; check each action result. */
     YASL_PRIVATE_CAP_NATIVE_GRAPHICS   = 1 << 6, /**< Application-managed native rendering. */
-    YASL_PRIVATE_CAP_FRAME_PACING      = 1 << 7, /**< Compositor/display-driven draws. */
     /* Backend/protocol supports tablet axes, independent of attached hardware. */
     YASL_PRIVATE_CAP_TABLET            = 1 << 8,
     YASL_PRIVATE_CAP_RELATIVE_POINTER  = 1 << 9, /**< YASL_PRIVATE_POINTER_RELATIVE is available. */
@@ -163,19 +162,6 @@ enum yasl_private_cursor {
     YASL_PRIVATE_CURSOR_HIDDEN, /**< Hidden system cursor; pointer input continues. */
 };
 
-/** Valid interactive resize edges; combinations are restricted to the named values. */
-enum yasl_private_resize_edge : uint32_t {
-    YASL_PRIVATE_EDGE_NONE         = 0, /**< No resize edge; rejected by interactive resize. */
-    YASL_PRIVATE_EDGE_TOP          = 1, /**< Top edge. */
-    YASL_PRIVATE_EDGE_BOTTOM       = 2, /**< Bottom edge. */
-    YASL_PRIVATE_EDGE_LEFT         = 4, /**< Left edge. */
-    YASL_PRIVATE_EDGE_TOP_LEFT     = 5, /**< Top-left corner. */
-    YASL_PRIVATE_EDGE_BOTTOM_LEFT  = 6, /**< Bottom-left corner. */
-    YASL_PRIVATE_EDGE_RIGHT        = 8, /**< Right edge. */
-    YASL_PRIVATE_EDGE_TOP_RIGHT    = 9, /**< Top-right corner. */
-    YASL_PRIVATE_EDGE_BOTTOM_RIGHT = 10, /**< Bottom-right corner. */
-};
-
 /* Damage & Framebuffer
  * CPU pixels are tightly packed premultiplied ARGB8888 (0xAARRGGBB).
  * Size, pointer positions, IME caret and damage use device pixels; surface
@@ -207,39 +193,19 @@ struct yasl_private_damage_list {
 void yasl_private_damage_union(struct yasl_private_damage_list *list,
                                const struct yasl_private_rect2i *rects, int count);
 
-/** Borrowed draw target, valid only for the current draw callback. Never free pixels. */
+/** Borrowed CPU draw target acquired from a backend. Never free pixels. */
 struct yasl_private_framebuffer {
     /** Opaque draw identity. Preserve it and all target fields when copying. */
     uint64_t generation;
-    /** Writable premultiplied ARGB8888, row stride size.x * sizeof(uint32_t); may be NULL for native rendering. */
+    /** Writable premultiplied ARGB8888 pixels. */
     uint32_t *pixels;
     /** Target extent in device pixels. */
     struct yasl_private_vector2i size;
-    /** Row stride in bytes, populated for the active draw callback. */
+    /** Row stride in bytes. */
     int stride_bytes;
     /** True when pixels still hold the immediately preceding presented frame at this size. */
     bool preserved;
 };
-
-/** One draw invocation. Do not retain its pointer after the callback returns. */
-struct yasl_private_frame {
-    /** Surface being drawn. */
-    struct yasl_surface *surface;
-    /** Target to initialize and present before returning. */
-    struct yasl_private_framebuffer target;
-    /** Zero-based index of this surface draw. */
-    uint64_t frame_index;
-    /** Estimated animation time; not confirmed presentation. */
-    uint64_t target_time_ns;
-    /** Device scale numerator, with 120 representing 1x. */
-    uint32_t scale_120;
-};
-
-/** Coalesced redraw policy, valid with either loop style. */
-typedef enum yasl_private_pacing_mode {
-    YASL_PRIVATE_PACING_ON_DEMAND = 0, /**< Draw only when invalidated or exposed. */
-    YASL_PRIVATE_PACING_CONTINUOUS, /**< Draw continuously using native pacing or a timer. */
-} yasl_private_pacing_mode;
 
 /* Drag and Drop */
 /** Target notifications for YASL surface drags, separate from external file drops. */
@@ -388,7 +354,6 @@ enum yasl_private_event_type {
     /* Window and application notifications in the display FIFO. */
     YASL_PRIVATE_EVENT_WINDOW_RESIZE, /**< .resize — size and/or scale changed; reallocate and redraw. */
     YASL_PRIVATE_EVENT_WINDOW_CLOSE, /**< No payload. User asked to close the window. */
-    YASL_PRIVATE_EVENT_USER, /**< .user — posted application message. */
     YASL_PRIVATE_EVENT_WINDOW_STATE, /**< .state — reported state changed. */
     YASL_PRIVATE_EVENT_DRAG, /**< .drag — surface-drag target notification. */
     YASL_PRIVATE_EVENT_DROP_HOVER, /**< .drop — external drag hover/leave. */
@@ -538,16 +503,6 @@ struct yasl_private_resize_event {
     bool scale_changed;
 };
 
-/** Application message posted with yasl_private_post_event(). */
-struct yasl_private_user_event {
-    /** Application-defined message code. */
-    uint32_t code;
-    /** Pointer passed through unchanged; ownership stays with the application. */
-    void *payload;
-    /** Optional payload size, passed through unchanged. */
-    size_t size;
-};
-
 /** One tagged event; read only the union member selected by type. */
 enum yasl_private_surface_flags { YASL_PRIVATE_SURFACE_CPU = 1u, YASL_PRIVATE_SURFACE_HIDDEN = 2u, YASL_PRIVATE_SURFACE_UNDECORATED = 4u, YASL_PRIVATE_SURFACE_FIXED_SIZE = 8u, YASL_PRIVATE_SURFACE_TITLEBAR_OVERLAY = 16u };
 enum yasl_private_pen_action { YASL_PRIVATE_PEN_ENTER, YASL_PRIVATE_PEN_LEAVE, YASL_PRIVATE_PEN_MOVE, YASL_PRIVATE_PEN_DOWN, YASL_PRIVATE_PEN_UP, YASL_PRIVATE_PEN_BUTTON, YASL_PRIVATE_PEN_CANCEL };
@@ -586,14 +541,7 @@ struct yasl_private_event {
         struct yasl_private_drop_hover_event drop; /**< DROP_HOVER */
         struct yasl_private_focus_event focus; /**< FOCUS */
         struct yasl_private_resize_event resize; /**< WINDOW_RESIZE */
-        struct yasl_private_user_event user; /**< USER */
     };
-};
-
-/* Callbacks */
-/** Internal CPU presenter callback, copied on installation. */
-struct yasl_private_window_cbs {
-    void (*draw)(struct yasl_surface *s, struct yasl_private_frame *frame, void *ud);
 };
 
 /* Display Lifecycle */
@@ -702,11 +650,7 @@ void yasl_private_display_drag_cancel(struct yasl_private_display *d);
 struct yasl_private_window_spec {
     /** Copied UTF-8 title; NULL uses backend defaults. */
     const char *title;
-    /** Copied optional window callbacks; NULL disables them. */
-    const struct yasl_private_window_cbs *cbs;
-    /** Borrowed CPU presenter userdata. */
-    void *ud;
-    /** Borrowed application data, independent of the CPU presenter. */
+    /** Borrowed application data. */
     void *userdata;
     /** Requested logical-pixel width and height; both must be positive. */
     struct yasl_private_vector2i size;
@@ -739,17 +683,14 @@ struct yasl_private_popup_spec {
 };
 
 /**
- * Create a resizable desktop window with CPU drawing targets.
+ * Create a resizable desktop window.
  * @param d Owning display.
  * @param spec Required copied options; size is in logical pixels.
  * @return An owned surface, or NULL with errno set. EINVAL means invalid options,
  * including a nonpositive dimension, a dimension above 32767, or a buffer above
  * INT32_MAX bytes. ENODEV is the fallback backend failure. Actual configured
- * size may differ from the request. The callback table in spec->cbs is copied;
- * spec->ud stays borrowed until callbacks are replaced or the surface is destroyed.
- * This window's callbacks cannot run before creation returns. Use
- * yasl_private_surface_geometry() for initial geometry. Schedule an initial redraw
- * after setting up the CPU presenter. Lifecycle notifications arrive in the display FIFO.
+ * size may differ from the request. Use yasl_private_surface_geometry() for
+ * initial geometry. Lifecycle notifications arrive in the display FIFO.
  */
 struct yasl_surface *yasl_private_surface_create_toplevel(struct yasl_private_display *d,
                                                           const struct yasl_private_window_spec *spec);
@@ -790,18 +731,6 @@ void yasl_private_surface_destroy(struct yasl_surface *s);
 struct yasl_private_display *yasl_private_surface_display(const struct yasl_surface *s);
 
 /**
- * Replace the surface's callback table and userdata.
- * @param s Surface.
- * @param cbs Table copied by value; NULL removes all callbacks. NULL members are ignored.
- * @param ud Borrowed userdata passed to the installed callbacks.
- * @return true if replaced; false with EINVAL for NULL.
- * This call only replaces callbacks; it does not invoke them.
- * Use yasl_private_surface_geometry() to read current geometry; do not rely on receiving
- * an initial configure callback when registering.
- */
-bool yasl_private_surface_set_callbacks(struct yasl_surface *s,
-                                        const struct yasl_private_window_cbs *cbs, void *ud);
-/**
  * Replace the window title with copied UTF-8 text.
  * @param s Surface.
  * @param title NUL-terminated UTF-8 title. Pass an empty string to clear it.
@@ -809,26 +738,10 @@ bool yasl_private_surface_set_callbacks(struct yasl_surface *s,
  */
 void yasl_private_surface_set_title(struct yasl_surface *s, const char *title);
 /**
- * Request a future draw callback, coalescing repeated requests.
+ * Request a future redraw notification, coalescing repeated requests.
  * @param s Surface, or NULL for no action.
- * Call yasl_private_display_flush() to service the request. Schedule again from draw to
- * animate. Without YASL_PRIVATE_CAP_FRAME_PACING, throttle animation with a timer.
  */
 void yasl_private_surface_schedule_redraw(struct yasl_surface *s);
-/**
- * Submit the current draw target at most once.
- * @param s Surface currently being drawn.
- * @param fb Exact target from the current draw callback, including its generation.
- * @param damage Required damage hint: n is -1 for all pixels or 0..YASL_PRIVATE_DAMAGE_MAX.
- * @return true if accepted; false for invalid, stale, already presented, or failed targets.
- * Rectangles must have nonnegative extents and are clipped to the target. Invalid
- * input does not consume the frame. All pixels must be initialized even with
- * partial damage. The backend may upload all pixels. Success records submission,
- * not confirmed scanout. The target expires when draw returns or s is destroyed.
- * See yasl/yasl.h for native rendering.
- */
-bool yasl_private_surface_present(struct yasl_surface *s, const struct yasl_private_framebuffer *fb,
-                                  const struct yasl_private_damage_list *damage);
 /**
  * Decode the next local file path from a YASL_PRIVATE_EVENT_DROP payload.
  * @param cursor Required in/out position in the NUL-terminated list. Start it
@@ -856,12 +769,10 @@ size_t yasl_private_drop_next_path(const char **cursor, char *out, size_t cap);
  * no frame is available.
  * @return true if copied. false leaves out unchanged; when *size is nonzero,
  * out was too small, so allocate size->x * size->y pixels and call again.
- * A frame is available from a successful yasl_private_surface_present() until the
- * next draw callback starts, and again once that draw presents. After a draw
- * that does not present or a resize that replaces the target, no frame may be
- * available; native rendering never has one. Call outside draw callbacks. This copies YASL's frame, not
- * the composited screen: decorations, other windows, and color conversion are
- * not included.
+ * A frame is available from a successful yasl_cpu_commit() until the next
+ * acquisition or resize that replaces the target; native rendering never has
+ * one. This copies YASL's frame, not the composited screen: decorations, other
+ * windows, and color conversion are not included.
  */
 bool yasl_private_surface_read_pixels(struct yasl_surface *s, uint32_t *out, size_t cap,
                                       struct yasl_private_vector2i *size);
@@ -894,40 +805,11 @@ void yasl_private_surface_set_userdata(struct yasl_surface *s, void *userdata);
 /** Read borrowed application data, or NULL for NULL; use on the display thread. */
 void *yasl_private_surface_userdata(const struct yasl_surface *s);
 
-/** Thread-safe message descriptor. Zero target_id means display-wide. */
-struct yasl_private_message {
-    uint64_t target_id; /**< Surface identity, or zero for the display. */
-    uint32_t code; /**< Application-defined message code. */
-    void *payload; /**< Borrowed until release; passed through unchanged. */
-    size_t size; /**< Application-defined payload length. */
-    /** Optional cleanup on display thread after delivery/cancellation, exactly once.
-     * May post messages, but must not dispatch, poll, or destroy YASL objects. */
-    void (*release)(void *payload);
-};
-/**
- * Copy and enqueue a message from any thread; the display must stay alive.
- * Stop producer threads before closing the display. On success release runs
- * once after consumption or cancellation. On failure ownership stays with the
- * caller; errno is EINVAL, ENOENT (retired identity), ENOMEM, or EOVERFLOW.
- */
-bool yasl_private_display_post(struct yasl_private_display *d, const struct yasl_private_message *message);
-
-/**
- * Present the active frame once. NULL/0 means full damage; non-NULL/0 means none.
- * Validate all rectangles; excess rectangles fall back to full damage.
- * Returns false with EINVAL for invalid/stale targets, EALREADY for a consumed
- * frame, or errno from the backend (EIO if unspecified).
- * Frame and pixels expire at callback return; use the display thread.
- */
-bool yasl_private_frame_present(struct yasl_private_frame *frame,
-                                const struct yasl_private_rect2i *rects, size_t count);
-/** Coalesce a redraw request; use on the display thread. NULL is ignored. */
+/** Wake the display frame gate or loop for a requested frame; NULL is ignored. */
 void yasl_private_surface_request_frame(struct yasl_surface *s);
 /** Owe s a REFRESH after the next frame shown. The next loop step decides
- * which frame that is, so a present after the request counts. */
+ * which frame that is, so a commit or present after the request counts. */
 void yasl_private_surface_request_shown_frame(struct yasl_surface *s);
-/** Set drawing policy for either loop style. Returns false with errno on failure. */
-bool yasl_private_surface_set_pacing(struct yasl_surface *s, yasl_private_pacing_mode mode);
 
 /** Request a positive logical-pixel size. Success means issued, not configured. */
 bool yasl_private_surface_set_size(struct yasl_surface *s, struct yasl_private_vector2i size);
@@ -969,8 +851,6 @@ uint32_t yasl_private_surface_state(const struct yasl_surface *s);
  * @return Current timing, or a zero-initialized result for NULL.
  * Timestamps use monotonic nanoseconds. Inspect source before treating a timestamp
  * as confirmation of presentation. Refresh and next-present values are estimates.
- * Without YASL_PRIVATE_CAP_FRAME_PACING, redraws run on flush without display
- * synchronization. Tearing may bypass pacing even when the capability is present.
  */
 struct yasl_private_timing yasl_private_surface_timing(const struct yasl_surface *s);
 /**
@@ -1021,29 +901,6 @@ bool yasl_private_surface_ime_preedit_cursor(const struct yasl_surface *s, int *
  * Update after caret motion or scale changes. Unsupported backends ignore it.
  */
 void yasl_private_surface_set_ime_caret(struct yasl_surface *s, struct yasl_private_rect2i caret);
-
-/* Client-Side Decorations (CSD) Actions */
-/**
- * Ask the window system to begin an interactive move.
- * @param s Toplevel surface, normally during handling of a pointer press.
- * @return true if the request was issued; false if unsupported or not permitted.
- * A recent input serial may be required. Success does not confirm a final position.
- */
-bool yasl_private_surface_start_interactive_move(struct yasl_surface *s);
-/**
- * Ask the window system to begin an interactive resize.
- * @param s Toplevel surface, normally during handling of a pointer press.
- * @param edge One nonzero yasl_private_resize_edge enumerator.
- * @return true if issued; false for an invalid edge, missing support, or rejected request.
- */
-bool yasl_private_surface_start_interactive_resize(struct yasl_surface *s, enum yasl_private_resize_edge edge);
-/**
- * Ask the window system to display its window management menu.
- * @param s Toplevel surface.
- * @param pos Surface-relative position in device pixels.
- * @return true if issued; false if unsupported or not currently permitted.
- */
-bool yasl_private_surface_show_window_menu(struct yasl_surface *s, struct yasl_private_vector2i pos);
 
 /* Drag Support */
 /**

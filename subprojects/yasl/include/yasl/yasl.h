@@ -38,11 +38,11 @@ enum yasl_feature {
     YASL_FEATURE_VULKAN = 512,
     YASL_FEATURE_TITLEBAR_OVERLAY = 1024 /**< Support for titlebar_overlay and title bar areas. */
 };
-/** Zero is the default: AUTO, no app ID, and yasl_wait_event delivers events.
- * app_id is a reverse-DNS name for window grouping and notifications. Set loop
- * and on_event together to run the display on an application loop: each
- * yasl_loop_step then delivers events to on_event, and yasl_wait_event fails
- * with EBUSY. */
+/** Default display options: YASL_BACKEND_AUTO, no app ID, and event delivery through
+ * yasl_wait_event(). app_id is a reverse-DNS name used for window grouping. Set loop
+ * and on_event together to drive the display from an application loop: each
+ * yasl_loop_step() then delivers events to on_event, and yasl_wait_event() fails with
+ * -EBUSY. */
 struct yasl_options {
     enum yasl_backend backend;
     const char *app_id;
@@ -70,9 +70,9 @@ YASL_API bool yasl_has_feature(enum yasl_feature feature);
 
 /* Surfaces */
 enum yasl_surface_type {
-    YASL_SURFACE_CPU,   /**< Draw into yasl_cpu_pixels. */
+    YASL_SURFACE_CPU,   /**< Software surface drawn with yasl_cpu_acquire() and yasl_cpu_commit(). */
     YASL_SURFACE_GL,    /**< OpenGL through EGL; Linux only. */
-    YASL_SURFACE_NATIVE /**< Draw with Vulkan, Metal or the native handles. */
+    YASL_SURFACE_NATIVE /**< Draw with Vulkan, Metal, or the native handles. */
 };
 /** Zero selects OpenGL 3.2 core (ES 3.0 with es), RGBA8, 24-bit depth, 8-bit stencil. */
 struct yasl_gl_options {
@@ -143,58 +143,26 @@ YASL_API int yasl_surface_set_title(yasl_surface *surface, const char *title);
 enum yasl_request { YASL_REQUEST_RESTORE, YASL_REQUEST_FULLSCREEN, YASL_REQUEST_MAXIMIZE, YASL_REQUEST_MINIMIZE };
 YASL_API int yasl_surface_request(yasl_surface *surface, enum yasl_request request);
 YASL_API int yasl_surface_request_size(yasl_surface *surface, int width, int height);
-/** Puts the window so that its upper left corner is at (x, y) in logical
- * screen units. ENOTSUP where the platform places windows itself. */
-YASL_API int yasl_surface_set_position(yasl_surface *surface, int x, int y);
 /** Writes the logical screen position of the window and returns 0, or returns a
- * negative errno and changes nothing. ENOTSUP when the position is unknown. */
+ * negative errno and leaves the outputs unchanged. Returns -ENOTSUP when the
+ * position is unavailable. */
 YASL_API int yasl_surface_get_position(const yasl_surface *surface, int *x, int *y);
-/** Limits the size that the user can resize the window to, in logical units. A
- * zero minimum or maximum means no limit on that axis. A maximum below the
- * minimum is an EINVAL error. */
-YASL_API int yasl_surface_set_size_limits(yasl_surface *surface, int min_width,
-                                          int min_height, int max_width, int max_height);
-/** Locks the width to height ratio of the user's resize to numerator : denominator.
- * Zero for both restores free resizing. */
-YASL_API int yasl_surface_set_aspect_ratio(yasl_surface *surface, int numerator,
-                                           int denominator);
-/** Maps a point in the window, in logical units, to logical screen units. It
- * returns 0, or a negative errno with the outputs unchanged. ENOTSUP when the
- * platform does not report window placement. */
+/** Maps a point in the window, in logical units, to logical screen units.
+ * Returns 0 on success, or a negative errno with the outputs unchanged. Returns
+ * -ENOTSUP when the platform does not report window placement. */
 YASL_API int yasl_surface_client_to_screen(const yasl_surface *surface, double x, double y,
                                            double *screen_x, double *screen_y);
-/** Sets how opaque the window is, from 0.0 to 1.0; 1.0 is the default. The
- * platform may refuse the value, and the window then stays at its last value. */
-YASL_API int yasl_surface_set_opacity(yasl_surface *surface, double opacity);
-/** Shows or hides the window without destroying it. A hidden window gets no
- * REFRESH events. */
-YASL_API int yasl_surface_set_visible(yasl_surface *surface, bool visible);
-/** Keeps the window above other windows, or stops it, where the platform has a
- * stacking layer for it. */
-YASL_API int yasl_surface_set_always_on_top(yasl_surface *surface, bool enabled);
-/** Keeps the window out of the taskbar and window list, or stops it. */
-YASL_API int yasl_surface_set_skip_taskbar(yasl_surface *surface, bool enabled);
-/** Asks for a REFRESH after the next frame is shown. A frame presented after
- * the request, in the same callback, is that frame, so an animation can ask
- * before it draws. The platform answers at its next display callback, or one
- * refresh interval after the last present or REFRESH when it has none. A
- * request never draws at once, so it cannot outrun the display. Requests
- * coalesce. A draw that follows a request waits for the display, so ask for one
- * frame per change. */
+/** Requests a REFRESH event after the next frame is shown. A frame committed or
+ * presented after the request, in the same callback, counts as that frame, so an
+ * animation can request the next frame before drawing. The platform answers at
+ * its next display callback, or one refresh interval after the last commit,
+ * present, or REFRESH when it lacks a display callback. A request never draws
+ * immediately, so it cannot outrun the display. Requests coalesce. */
 YASL_API int yasl_surface_request_frame(yasl_surface *surface);
-/** The display frame interval of the surface, in nanoseconds. It follows the
- * display that the window is on. It is the interval of a 60 Hz display when the
- * platform has no estimate. Zero for a surface that is not valid. */
+/** Returns the display frame interval of the surface in nanoseconds. Follows the
+ * display that the window is on, falling back to a 60 Hz interval when the
+ * platform reports no estimate. Returns 0 for an invalid surface. */
 YASL_API uint64_t yasl_surface_frame_interval_ns(const yasl_surface *surface);
-
-enum yasl_pacing {
-    YASL_PACING_ON_DEMAND,  /**< Draw after an invalidation or an exposure. The default. */
-    YASL_PACING_CONTINUOUS, /**< Draw at the display interval without a request. */
-};
-/** Sets how often the surface draws. YASL_PACING_CONTINUOUS asks for a frame
- * each display interval, for a continuous render loop. YASL_PACING_ON_DEMAND
- * restores the default. */
-YASL_API int yasl_surface_set_pacing(yasl_surface *surface, enum yasl_pacing pacing);
 
 enum yasl_cursor {
     YASL_CURSOR_ARROW, YASL_CURSOR_TEXT, YASL_CURSOR_LINK, YASL_CURSOR_CROSSHAIR, YASL_CURSOR_MOVE,
@@ -221,9 +189,6 @@ struct yasl_text_input {
 YASL_API int yasl_surface_set_text_input(yasl_surface *surface, const struct yasl_text_input *input);
 
 enum yasl_edge { YASL_EDGE_TOP = 1, YASL_EDGE_BOTTOM = 2, YASL_EDGE_LEFT = 4, YASL_EDGE_RIGHT = 8 };
-/** Requires a held pointer or pen button: lets the user move the window (edges
- * 0) or resize it from one edge or a corner (two adjacent edges). */
-YASL_API int yasl_surface_begin_move_resize(yasl_surface *surface, unsigned edges);
 /** A rectangle in logical units from the top left of the content. */
 struct yasl_rect {
     double x, y, width, height;
@@ -257,8 +222,6 @@ YASL_API int yasl_surface_set_titlebar_style(yasl_surface *surface, enum yasl_ti
  * non-finite value. */
 YASL_API int yasl_surface_set_titlebar_areas(yasl_surface *surface,
                                              const struct yasl_rect *areas, size_t count);
-YASL_API int yasl_surface_show_window_menu(yasl_surface *surface, double x, double y);
-YASL_API int yasl_surface_bell(yasl_surface *surface);
 /** Sets the surface background color. The bg value uses 0xAARRGGBB or
  * 0x00RRGGBB format. On macOS, this sets the window background color and
  * updates the titlebar. */
@@ -351,9 +314,8 @@ enum yasl_event_type {
      * fails with ENOTCONN once no event is left. */
     YASL_EVENT_DISPLAY_LOST,
     YASL_EVENT_DISPLAY_RESTORED,
-    YASL_EVENT_MONITORS_CHANGED, /**< A monitor was added, removed, or changed. It
+    YASL_EVENT_MONITORS_CHANGED  /**< A monitor was added, removed, or changed. It
                                   * has no payload, so query the monitors again. */
-    YASL_EVENT_USER        /**< user: a message from yasl_post_user_event. */
 };
 enum yasl_key_action { YASL_KEY_PRESS, YASL_KEY_RELEASE, YASL_KEY_REPEAT };
 enum yasl_mod {
@@ -427,13 +389,6 @@ struct yasl_drop_event {
      * Empty on LEAVE and CANCEL. A type that does not fit is never picked. */
     char mime[YASL_DROP_MIME_MAX];
 };
-/** A posted message. code, payload and size pass through unchanged. payload is
- * borrowed until its release callback runs. */
-struct yasl_user_event {
-    uint32_t code;
-    void *payload;
-    size_t size;
-};
 struct yasl_event {
     enum yasl_event_type type;
     yasl_surface *surface;
@@ -453,23 +408,13 @@ struct yasl_event {
         struct yasl_pen_event pen;
         struct yasl_ime_event ime;
         struct yasl_drop_event drop;
-        struct yasl_user_event user;
     };
 };
-/** 1 with an event, 0 once timeout_ms passes or after yasl_wake. 0 polls and -1
- * waits forever. On failure out->type is NONE. EBUSY when on_event is set. */
+/** Waits up to timeout_ms milliseconds for an event and writes it to out.
+ * Returns 1 when an event is delivered, 0 on timeout, or a negative errno.
+ * Pass 0 to poll and -1 to wait indefinitely. Sets out->type to YASL_EVENT_NONE
+ * on failure. Returns -EBUSY when on_event is set. */
 YASL_API int yasl_wait_event(yasl_event *out, int timeout_ms);
-/** Makes a waiting yasl_wait_event return 0, or the next call when none waits,
- * once no event is pending. With on_event, wakes the loop. Thread-safe. */
-YASL_API void yasl_wake(void);
-/** Queues YASL_EVENT_USER for the next wait or on_event, from any thread. A
- * NULL surface sends it to the display. payload is borrowed until release
- * runs, after delivery or cancellation, exactly once and on the loop's thread;
- * release is optional. 0 on success; ENODEV before yasl_init, EINVAL for a
- * surface of another display, ENOENT for a destroyed surface, ENOMEM when the
- * queue cannot grow. Stop producer threads before yasl_shutdown. */
-YASL_API int yasl_post_user_event(yasl_surface *surface, uint32_t code, void *payload,
-                                  size_t size, void (*release)(void *payload));
 /** Monotonic nanoseconds, the clock of event times. Thread-safe. */
 YASL_API uint64_t yasl_time_ns(void);
 
@@ -525,33 +470,34 @@ YASL_API int yasl_loop_watch_signals(yasl_loop *loop, const int *signals, int co
 YASL_API void yasl_loop_unwatch_signals(yasl_loop *loop);
 
 /* Rendering */
-/** One rectangle of a CPU surface to redraw, in pixels. */
+/** Pixel rectangle describing damaged content on a CPU surface. */
 struct yasl_damage {
     int x, y, width, height;
 };
-/** Returns the window's pixel_width * pixel_height premultiplied 0xAARRGGBB
- * pixels, rows tightly packed. They persist, and a resize keeps the overlap and
- * zeroes the rest. Valid until the next wait, the return of the callback that
- * got them, or the next yasl_cpu_ call. Present to show them; the system may
- * also show them when it redraws the window. */
-YASL_API uint32_t *yasl_cpu_pixels(yasl_surface *surface, int *pixel_width, int *pixel_height);
-YASL_API int yasl_cpu_present(yasl_surface *surface);
-/** Presents the canvas with partial damage. Damage adds up across presents
- * until the surface draws; a NULL list or count 0 marks the whole surface. */
-YASL_API int yasl_cpu_present_damage(yasl_surface *surface, const struct yasl_damage *damage, int count);
-
+/** Borrowed premultiplied 0xAARRGGBB CPU framebuffer returned by yasl_cpu_acquire(). */
 struct yasl_cpu_frame {
     uint32_t *pixels;
     int pixel_width, pixel_height;
     int stride_bytes;
 };
-/** Acquires the backend CPU buffer directly without an intermediate canvas.
- * The caller must fill every pixel before yasl_cpu_commit(). Valid until
- * yasl_cpu_commit(), yasl_cpu_discard(), or the next wait. Returns 0 on success,
- * -EAGAIN when waiting for configure or a free buffer, -ENOTSUP when direct
- * access is unavailable, or -EBUSY when a frame is already acquired. */
+/** Acquires a writable CPU framebuffer for surface and writes its descriptor to out.
+ * The caller must write every pixel before calling yasl_cpu_commit(). The borrowed
+ * buffer remains valid until yasl_cpu_commit(), yasl_cpu_discard(), surface
+ * destruction, or the next event wait; commit or discard the frame before waiting.
+ * Returns 0 on success, -EAGAIN when waiting for configure or a free buffer,
+ * -ENOTSUP for a non-CPU surface or unsupported backend, -EBUSY when a frame is
+ * already acquired, -ENOTCONN when the display is offline, or -EINVAL for invalid
+ * arguments. */
 YASL_API int yasl_cpu_acquire(yasl_surface *surface, struct yasl_cpu_frame *out);
+/** Submits the frame acquired with yasl_cpu_acquire() and releases the acquisition.
+ * damage lists count pixel rectangles with nonnegative extents; pass NULL or
+ * count 0 for full-surface damage. Returns 0 on success, -EINVAL when no frame is
+ * acquired or damage fails validation (discarding the acquired frame), -ENOTCONN
+ * when the display is offline, -ESTALE if the surface resized while acquired, or
+ * another negative errno on backend failure. */
 YASL_API int yasl_cpu_commit(yasl_surface *surface, const struct yasl_damage *damage, int count);
+/** Cancels an active yasl_cpu_acquire() frame without presenting it. No-op when no
+ * frame is acquired or surface is invalid. */
 YASL_API void yasl_cpu_discard(yasl_surface *surface);
 
 typedef void (*yasl_gl_proc)(void);
@@ -609,62 +555,12 @@ YASL_API int yasl_get_monitor(int index, struct yasl_monitor_info *out);
  * the platform cannot list monitors, ENOENT when it reports no primary one. */
 YASL_API int yasl_get_primary_monitor(struct yasl_monitor_info *out);
 
-/* Files */
-/** Standard folders of the user. PREFERENCE, DATA and CACHE belong to the app
- * and use its app ID. The others belong to the user. */
-enum yasl_user_dir {
-    YASL_DIR_PREFERENCE, YASL_DIR_DATA, YASL_DIR_CACHE,
-    YASL_DIR_HOME, YASL_DIR_DOCUMENTS, YASL_DIR_DOWNLOADS, YASL_DIR_DESKTOP
-};
-/** Returns the folder path length, or 0 with errno. Writes it with a NUL only
- * if capacity exceeds the length. Creates none of the folders. Thread-safe. */
-YASL_API size_t yasl_get_user_dir(enum yasl_user_dir which, char *out, size_t capacity);
-/** Size in bytes and modification time in nanoseconds since the epoch. */
-struct yasl_file_info {
-    uint64_t size;
-    int64_t modified_ns;
-    bool is_file, is_dir, is_symlink; /**< is_symlink describes the link itself. */
-};
-/** Reads the state of path, which may be relative to the working directory. It
- * follows symbolic links. It returns 0, or a negative errno such as ENOENT. */
-YASL_API int yasl_file_stat(const char *path, struct yasl_file_info *out);
-typedef struct yasl_dir yasl_dir;
-#define YASL_DIR_NAME_MAX 256
-struct yasl_dir_entry {
-    char name[YASL_DIR_NAME_MAX];
-    struct yasl_file_info info;
-};
-/** Opens a directory for listing; NULL with errno. The dot entries are skipped.
- * One listing can be open more than once. Destroy it with yasl_dir_close. */
-YASL_API yasl_dir *yasl_dir_open(const char *path);
-/** Reads the next entry into out. It returns 1 for an entry, 0 at the end, or a
- * negative errno. A name that does not fit is skipped. */
-YASL_API int yasl_dir_next(yasl_dir *dir, struct yasl_dir_entry *out);
-/** Also valid for NULL. */
-YASL_API void yasl_dir_close(yasl_dir *dir);
-/** Loads the file name of an app asset into memory, with a NUL after the data.
- * It looks in the app bundle's resource directory, then next to the executable,
- * then in the working directory. On success returns 0, sets *data to a buffer
- * of *size bytes that free() releases, and *size to the length. Returns ENOENT
- * when no such asset exists, or another negative errno. Thread-safe. */
-YASL_API int yasl_load_asset(const char *name, void **data, size_t *size);
-
 /* Desktop */
 enum yasl_appearance { YASL_APPEARANCE_DARK = 1, YASL_APPEARANCE_LIGHT = 2, YASL_APPEARANCE_HIGH_CONTRAST = 4 };
-/** Opens uri with its default application. May block briefly on the session
- * bus. Thread-safe. */
-YASL_API int yasl_open_uri(const char *uri);
-/** May block briefly on the session bus. */
-YASL_API int yasl_notify(const char *title, const char *body);
-/** Returns 0 for no preference. */
+/** Returns the user's appearance preference flags, or 0 for no preference. */
 YASL_API unsigned yasl_get_appearance(void);
-/** Milliseconds; 400 when unknown. */
+/** Returns the system double-click interval in milliseconds, or 400 when unknown. */
 YASL_API int yasl_get_double_click_ms(void);
-/** LOCALE is a POSIX name such as en_US; RESOURCE_DIR is macOS only. */
-enum yasl_system_string { YASL_EXECUTABLE_PATH, YASL_RESOURCE_DIR, YASL_LOCALE };
-/** Returns the length, or 0 with errno. Writes it with a NUL only if capacity
- * exceeds the length. Thread-safe. */
-YASL_API size_t yasl_get_system_string(enum yasl_system_string which, char *out, size_t capacity);
 #ifdef __cplusplus
 }
 #endif

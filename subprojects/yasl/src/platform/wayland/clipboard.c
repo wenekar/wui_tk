@@ -10,19 +10,18 @@
 /* Drops can carry images, so they allow more bytes than a paste. */
 #define CLIPBOARD_DROP_MAX (64u * 1024 * 1024)
 #define CLIPBOARD_TRANSFER_TIMEOUT_NS (30ull * 1000000000ull)
-/* Most types that one offer keeps; types past this count are ignored. */
-#define OFFER_MIME_MAX 32
 
 struct offer {
     struct offer *next;
     struct wl_data_offer *proxy;
     /* Text type that a paste from the selection receives. */
     char *mime;
-    /* Drag type that the enter accepted. NULL refuses the drag. Points into mimes. */
+    /* Drag type that the enter accepted, or NULL if refused. */
     const char *picked;
     /* Every type that the offer lists, in offer order. */
-    char *mimes[OFFER_MIME_MAX];
-    uint8_t mime_count;
+    char **mimes;
+    size_t mime_count;
+    size_t mime_capacity;
     bool tab;
 };
 struct primary_offer {
@@ -284,7 +283,15 @@ static void offer_keep_mime(char **slot, const char *mime)
 
 static void offer_add_mime(struct offer *o, const char *mime)
 {
-    if (o->mime_count == OFFER_MIME_MAX) return;
+    if (o->mime_count == o->mime_capacity) {
+        if (o->mime_capacity > SIZE_MAX / (2 * sizeof(*o->mimes)))
+            return;
+        size_t next = o->mime_capacity ? o->mime_capacity * 2 : 16;
+        char **grown = realloc(o->mimes, next * sizeof(*o->mimes));
+        if (!grown) return;
+        o->mimes = grown;
+        o->mime_capacity = next;
+    }
     char *copy = strdup(mime);
     if (copy) o->mimes[o->mime_count++] = copy;
 }
@@ -317,6 +324,7 @@ static void free_offer(struct offer *o)
     free(o->mime);
     for (size_t i = 0; i < o->mime_count; i++)
         free(o->mimes[i]);
+    free(o->mimes);
     free(o);
 }
 static void take_pending_offer(struct clipboard *c, struct offer *o)
@@ -352,6 +360,7 @@ static void selection(void *ud, struct wl_data_device *device, struct wl_data_of
     struct clipboard *c = ud;
     struct offer *o = proxy ? wl_data_offer_get_user_data(proxy) : NULL;
     take_pending_offer(c, o);
+    clear_pending_offers(c);
     if (c->drag_offer == o) c->drag_offer = NULL;
     if (c->selection != o) free_offer(c->selection);
     c->selection = o;
@@ -363,78 +372,93 @@ static bool drop_type_is_text(const char *mime)
     return !strncasecmp(mime, "text/", 5) || !strcasecmp(mime, "UTF8_STRING");
 }
 
-/* Returns the type that a drag entering `surface` takes from `o`, or NULL to
- * refuse the drag. The drop types of the root surface decide, because a drop
- * goes to the root. A popup takes no drop, so a drag on a popup is refused:
- * the root gets no hover and no drop with popup coordinates. Call it once,
- * when the drag enters. */
-static const char *drop_pick(struct wl_surface *surface, const struct offer *o)
+/* Popups and closed surfaces cannot accept drags or drops; only a live
+ * toplevel root accepts them. */
+static struct wayland_surface *drag_target_surface(struct wl_surface *surface)
 {
     struct wayland_surface *w = surface ? wl_surface_get_user_data(surface) : NULL;
-    if (w && w->parent) return NULL;
-    struct wayland_surface *root = surface_root(w);
-    if (!root || root->closed || root->destroyed) return NULL;
+    if (!w || w->parent || w->popup || w->closed || w->destroyed)
+        return NULL;
+    return w;
+}
+
+static const char *drop_pick(struct wl_surface *surface, const struct offer *o)
+{
+    struct wayland_surface *root = drag_target_surface(surface);
+    if (!root) return NULL;
     return yasl_private_surface_pick_drop_type(&root->base,
             (const char *const *)o->mimes, o->mime_count);
+}
+
+static void drag_offer_clear(void *ud, struct wl_data_device *device)
+{
+    (void)device;
+    struct clipboard *c = ud;
+    if (c->drag_offer && c->drag_offer->picked) {
+        if (c->drag_offer->tab)
+            drag_event(c, YASL_PRIVATE_DRAG_LEAVE, c->drag_x, c->drag_y);
+        else
+            drop_event(c, YASL_PRIVATE_DROP_LEAVE, NULL);
+    }
+    free_offer(c->drag_offer);
+    c->drag_offer = NULL;
+    c->drag_surface = NULL;
 }
 
 static void drag_offer_enter(void *ud, struct wl_data_device *device, uint32_t serial,
                        struct wl_surface *surface, wl_fixed_t x, wl_fixed_t y, struct wl_data_offer *proxy)
 {
-    (void)device;
-    if (proxy) {
-        struct clipboard *c = ud;
-        struct offer *o = wl_data_offer_get_user_data(proxy);
-        take_pending_offer(c, o);
-        if (c->selection == o) c->selection = NULL;
-        if (c->drag_offer && c->drag_offer != o) free_offer(c->drag_offer);
-        c->drag_offer = o;
-        /* The internal tab drag keeps its own type. Every other drag takes a drop type. */
-        const char *mime = NULL;
-        if (o && o->tab)
-            mime = clipboard_drag_mime();
-        else if (o) {
+    struct clipboard *c = ud;
+    if (!proxy) {
+        clear_pending_offers(c);
+        drag_offer_clear(c, device);
+        return;
+    }
+    struct offer *o = wl_data_offer_get_user_data(proxy);
+    take_pending_offer(c, o);
+    clear_pending_offers(c);
+    if (c->selection == o) c->selection = NULL;
+    if (c->drag_offer && c->drag_offer != o) free_offer(c->drag_offer);
+    c->drag_offer = o;
+    const char *mime = NULL;
+    if (o) {
+        if (o->tab)
+            o->picked = drag_target_surface(surface) ? clipboard_drag_mime() : NULL;
+        else
             o->picked = drop_pick(surface, o);
-            mime = o->picked;
-        }
-        wl_data_offer_accept(proxy, serial, mime);
-        if (mime && wl_data_offer_get_version(proxy) >= 3) {
-            uint32_t action = o->tab ? WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE
-                                     : WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY;
-            wl_data_offer_set_actions(proxy, action, action);
-        }
-        c->drag_x = x;
-        c->drag_y = y;
-        c->drag_surface = surface;
-        if (o && o->tab)
+        mime = o->picked;
+    }
+    wl_data_offer_accept(proxy, serial, mime);
+    if (o && mime && wl_data_offer_get_version(proxy) >= 3) {
+        uint32_t action = o->tab ? WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE
+                                 : WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY;
+        wl_data_offer_set_actions(proxy, action, action);
+    }
+    c->drag_x = x;
+    c->drag_y = y;
+    c->drag_surface = surface;
+    if (o && o->picked) {
+        if (o->tab)
             drag_event(c, YASL_PRIVATE_DRAG_OVER, x, y);
-        else if (o && o->picked)
+        else
             drop_event(c, YASL_PRIVATE_DROP_OVER, o->picked);
     }
 }
-static void drag_offer_clear(void *ud, struct wl_data_device *device)
-{
-    (void)device;
-    struct clipboard *c = ud;
-    if (c->drag_offer && c->drag_offer->tab)
-        drag_event(c, YASL_PRIVATE_DRAG_LEAVE, c->drag_x, c->drag_y);
-    else if (c->drag_offer && c->drag_offer->picked)
-        drop_event(c, YASL_PRIVATE_DROP_LEAVE, NULL);
-    free_offer(c->drag_offer);
-    c->drag_offer = NULL;
-    c->drag_surface = NULL;
-}
+
 static void drag_motion(void *ud, struct wl_data_device *device, uint32_t time, wl_fixed_t x, wl_fixed_t y)
 {
     (void)device; (void)time;
     struct clipboard *c = ud;
     c->drag_x = x;
     c->drag_y = y;
-    if (c->drag_offer && c->drag_offer->tab)
-        drag_event(c, YASL_PRIVATE_DRAG_OVER, x, y);
-    else if (c->drag_offer && c->drag_offer->picked)
-        drop_event(c, YASL_PRIVATE_DROP_OVER, c->drag_offer->picked);
+    if (c->drag_offer && c->drag_offer->picked) {
+        if (c->drag_offer->tab)
+            drag_event(c, YASL_PRIVATE_DRAG_OVER, x, y);
+        else
+            drop_event(c, YASL_PRIVATE_DROP_OVER, c->drag_offer->picked);
+    }
 }
+
 static void drag_drop(void *ud, struct wl_data_device *device)
 {
     (void)device;
@@ -443,30 +467,32 @@ static void drag_drop(void *ud, struct wl_data_device *device)
     if (!o) return;
     c->drag_offer = NULL;
     bool v3 = wl_data_offer_get_version(o->proxy) >= 3;
-    if (o->tab) {
-        drag_event(c, YASL_PRIVATE_DRAG_DROP, c->drag_x, c->drag_y);
-        if (v3)
-            wl_data_offer_finish(o->proxy);
-    } else if (o->picked) {
-        drop_event(c, YASL_PRIVATE_DROP_LEAVE, NULL);
-        int fds[2];
-        if (pipe2(fds, O_CLOEXEC) == 0) {
-            wl_data_offer_receive(o->proxy, o->picked, fds[1]);
-            close(fds[1]);
-            struct transfer *t = start_transfer_text(c, fds[0], false, NULL);
-            if (t) {
-                t->limit = CLIPBOARD_DROP_MAX;
-                t->raw = !drop_type_is_text(o->picked);
-                snprintf(t->drop_mime, sizeof(t->drop_mime), "%s", o->picked);
-                t->drop = o;
-                t->drop_surface = c->drag_surface;
-                t->drop_pos = (struct yasl_private_vector2d){
-                    .x = wl_fixed_to_double(c->drag_x),
-                    .y = wl_fixed_to_double(c->drag_y),
-                };
-                o = NULL;
+    if (o->picked) {
+        if (o->tab) {
+            drag_event(c, YASL_PRIVATE_DRAG_DROP, c->drag_x, c->drag_y);
+            if (v3)
+                wl_data_offer_finish(o->proxy);
+        } else {
+            drop_event(c, YASL_PRIVATE_DROP_LEAVE, NULL);
+            int fds[2];
+            if (pipe2(fds, O_CLOEXEC) == 0) {
+                wl_data_offer_receive(o->proxy, o->picked, fds[1]);
+                close(fds[1]);
+                struct transfer *t = start_transfer_text(c, fds[0], false, NULL);
+                if (t) {
+                    t->limit = CLIPBOARD_DROP_MAX;
+                    t->raw = !drop_type_is_text(o->picked);
+                    snprintf(t->drop_mime, sizeof(t->drop_mime), "%s", o->picked);
+                    t->drop = o;
+                    t->drop_surface = c->drag_surface;
+                    t->drop_pos = (struct yasl_private_vector2d){
+                        .x = wl_fixed_to_double(c->drag_x),
+                        .y = wl_fixed_to_double(c->drag_y),
+                    };
+                    o = NULL;
+                }
+                wl_display_flush(c->display);
             }
-            wl_display_flush(c->display);
         }
     }
     c->drag_surface = NULL;
@@ -590,6 +616,7 @@ static void primary_selection(void *ud, struct zwp_primary_selection_device_v1 *
     struct clipboard *c = ud;
     struct primary_offer *o = proxy ? zwp_primary_selection_offer_v1_get_user_data(proxy) : NULL;
     take_pending_primary_offer(c, o);
+    clear_pending_primary_offers(c);
     if (c->primary_selection != o) free_primary_offer(c->primary_selection);
     c->primary_selection = o;
 }

@@ -70,7 +70,6 @@ static bool dl_load_table(const char *soname, void **handle_out, void *base,
 }
 
 #define X11_LIB_SYMS(X) \
-    X(XBell) \
     X(XChangeProperty) \
     X(XCloseDisplay) \
     X(XCloseIM) \
@@ -103,7 +102,6 @@ static bool dl_load_table(const char *soname, void **handle_out, void *base,
     X(XGetEventData) \
     X(XGetSelectionOwner) \
     X(XGetVisualInfo) \
-    X(XGetWMNormalHints) \
     X(XGetWindowProperty) \
     X(XGrabPointer) \
     X(XIconifyWindow) \
@@ -137,7 +135,6 @@ static bool dl_load_table(const char *soname, void **handle_out, void *base,
     X(XSetIOErrorHandler) \
     X(XSetSelectionOwner) \
     X(XSetWMNormalHints) \
-    X(XUnmapWindow) \
     X(XSetWMProtocols) \
     X(XSetWindowBackgroundPixmap) \
     X(XStoreName) \
@@ -146,7 +143,6 @@ static bool dl_load_table(const char *soname, void **handle_out, void *base,
     X(XUngrabPointer) \
     X(XUnsetICFocus) \
     X(XVaCreateNestedList) \
-    X(XkbBell) \
     X(XkbFreeKeyboard) \
     X(XkbGetKeyboard) \
     X(XkbKeycodeToKeysym) \
@@ -261,9 +257,6 @@ static inline const struct x11_dl_table *x11_syms(void)
     return &x11_dl;
 }
 
-#ifndef XBell
-#define XBell (x11_syms()->fn_XBell)
-#endif
 #ifndef XChangeProperty
 #define XChangeProperty (x11_syms()->fn_XChangeProperty)
 #endif
@@ -483,9 +476,6 @@ static inline const struct x11_dl_table *x11_syms(void)
 #ifndef XVaCreateNestedList
 #define XVaCreateNestedList (x11_syms()->fn_XVaCreateNestedList)
 #endif
-#ifndef XkbBell
-#define XkbBell (x11_syms()->fn_XkbBell)
-#endif
 #ifndef XkbFreeKeyboard
 #define XkbFreeKeyboard (x11_syms()->fn_XkbFreeKeyboard)
 #endif
@@ -547,13 +537,6 @@ static inline const struct x11_dl_table *x11_syms(void)
 #endif
 #ifndef XShmQueryExtension
 #define XShmQueryExtension (x11_syms()->fn_XShmQueryExtension)
-#endif
-
-#ifndef XGetWMNormalHints
-#define XGetWMNormalHints (x11_syms()->fn_XGetWMNormalHints)
-#endif
-#ifndef XUnmapWindow
-#define XUnmapWindow (x11_syms()->fn_XUnmapWindow)
 #endif
 
 #if YASL_HAS_XRANDR
@@ -690,11 +673,8 @@ struct x11_surface {
 #endif
     XImage *image;
     uint32_t *pixels;
-    const struct yasl_private_window_cbs *cbs;
-    void *ud;
     char *ime_preedit;
     struct input_queue input;
-    struct yasl_private_frame frame;
     struct yasl_private_frame_clock clock;
     XShmSegmentInfo shm_info;
     struct yasl_private_vector2i size;
@@ -706,13 +686,12 @@ struct x11_surface {
 #endif
     int ime_cursor_begin;
     int ime_cursor_end;
-    struct yasl_private_damage_list damage;
     /* Cursor shape selected by the app, so leaving relative mode restores it. */
     enum yasl_private_cursor cursor_shape;
     /* Frozen surface position during YASL_PRIVATE_POINTER_RELATIVE. */
     struct yasl_private_vector2i relative_pos;
     bool shm_active;
-    bool want_draw, drawing, presented, destroyed;
+    bool want_draw, presented, destroyed;
     bool direct_acquired, direct_stale;
     bool focused;
     bool is_popup;
@@ -796,7 +775,7 @@ struct x11_display {
     Atom protocols, delete_window, utf8, clipboard, targets, paste_property, incr;
     Atom timestamp, multiple, pair;
     Atom net_name, net_state, fullscreen, maximized_h, maximized_v, motif_hints, hidden;
-    Atom net_above, net_skip_taskbar, net_opacity, net_workarea;
+    Atom net_workarea;
     Atom xdnd_aware, xdnd_enter, xdnd_position, xdnd_status, xdnd_leave, xdnd_drop, xdnd_finished;
     Atom xdnd_selection, xdnd_action_copy, xdnd_type_list;
     char *selection[2];
@@ -1148,34 +1127,6 @@ static unsigned held_button(struct x11_display *d, Window window, int *root_x, i
     for (unsigned b = 1; b <= 5; b++)
         if (mask & (Button1Mask << (b - 1))) return b;
     return 0;
-}
-
-/* Whether the window manager lists an EWMH atom in _NET_SUPPORTED on the root. */
-static bool wm_supports(struct x11_display *d, const char *name)
-{
-    Atom want = XInternAtom(d->native, name, False);
-    Atom list = XInternAtom(d->native, "_NET_SUPPORTED", True);
-    if (!list) return false;
-    Window root = RootWindow(d->native, d->screen);
-    for (long offset = 0;;) {
-        Atom actual;
-        int format;
-        unsigned long count, left;
-        unsigned char *data = NULL;
-        if (XGetWindowProperty(d->native, root, list, offset, 1024, False, XA_ATOM,
-                &actual, &format, &count, &left, &data) != Success || actual != XA_ATOM || format != 32) {
-            if (data) XFree(data);
-            return false;
-        }
-        Atom *atoms = (Atom *)data;
-        bool found = false;
-        for (unsigned long i = 0; data && i < count && !found; i++)
-            found = atoms[i] == want;
-        if (data) XFree(data);
-        if (found) return true;
-        if (!left) return false;
-        offset += (long)count;
-    }
 }
 
 static uint32_t modifiers(unsigned state)
@@ -1639,7 +1590,6 @@ static bool resize(struct x11_surface *s, struct yasl_private_vector2i size)
     struct x11_display *d = (struct x11_display *)s->base.display;
     if (!d->native) {
         s->size = size;
-        s->want_draw = true;
         return true;
     }
     uint64_t start = yasl_private_loop_now_ns();
@@ -1648,7 +1598,6 @@ static bool resize(struct x11_surface *s, struct yasl_private_vector2i size)
     if (s->direct_acquired) {
         s->direct_stale = true;
         s->direct_acquired = false;
-        s->drawing = false;
     }
 
     if (s->shm_active) {
@@ -1726,7 +1675,6 @@ static bool resize(struct x11_surface *s, struct yasl_private_vector2i size)
     s->size = size;
     s->base.size = size;
     s->base.scale_120 = d->scale_120;
-    s->want_draw = true;
     yasl_private_clock_note_resize(&s->clock, yasl_private_loop_now_ns() - start);
     return true;
 }
@@ -1958,17 +1906,6 @@ static void surface_destroy(struct yasl_surface *base)
     } else free(s);
 }
 
-static void set_callbacks(struct yasl_surface *base,
-        const struct yasl_private_window_cbs *cbs, void *ud)
-{
-    struct x11_surface *s = (struct x11_surface *)base;
-    if (s->destroyed) return;
-    s->base.callbacks = cbs ? *cbs : (struct yasl_private_window_cbs){0};
-    s->cbs = &s->base.callbacks;
-    s->base.ud = ud;
-    s->ud = ud;
-}
-
 static void set_title(struct yasl_surface *base, const char *title)
 {
     struct x11_surface *s = (struct x11_surface *)base;
@@ -2065,8 +2002,6 @@ static bool surface_minimize(struct yasl_surface *base)
     return true;
 }
 
-/* The window controls below take logical units and use device pixels. */
-
 static bool movable_toplevel(struct yasl_surface *base, struct x11_surface **out,
                              struct x11_display **display)
 {
@@ -2076,18 +2011,6 @@ static bool movable_toplevel(struct yasl_surface *base, struct x11_surface **out
     if (!d->native || !s->window) { errno = ENODEV; return false; }
     *out = s;
     *display = d;
-    return true;
-}
-
-static bool surface_set_position(struct yasl_surface *base, struct yasl_private_vector2i pos)
-{
-    struct x11_surface *s;
-    struct x11_display *d;
-    if (!movable_toplevel(base, &s, &d)) return false;
-    XMoveWindow(d->native, s->window,
-                yasl_private_scale_to_device(pos.x, s->base.scale_120),
-                yasl_private_scale_to_device(pos.y, s->base.scale_120));
-    XFlush(d->native);
     return true;
 }
 
@@ -2106,125 +2029,6 @@ static bool surface_get_position(const struct yasl_surface *base, struct yasl_pr
     out->x = yasl_private_scale_to_logical(x, s->base.scale_120);
     out->y = yasl_private_scale_to_logical(y, s->base.scale_120);
     return true;
-}
-
-/* A zero limit on an axis removes the limit of that axis. XSizeHints has one
- * flag for both axes, so a free axis gets the largest usable value instead of
- * zero, which some window managers read as a hard zero limit. */
-#define X11_SIZE_LIMIT_MAX 32767
-static bool surface_set_size_limits(struct yasl_surface *base,
-        struct yasl_private_vector2i min, struct yasl_private_vector2i max)
-{
-    struct x11_surface *s;
-    struct x11_display *d;
-    if (!movable_toplevel(base, &s, &d)) return false;
-    XSizeHints hints = {0};
-    long supplied = 0;
-    XGetWMNormalHints(d->native, s->window, &hints, &supplied);
-    hints.flags &= ~(PMinSize | PMaxSize);
-    if (min.x > 0 || min.y > 0) {
-        hints.flags |= PMinSize;
-        hints.min_width = yasl_private_scale_to_device(min.x, s->base.scale_120);
-        hints.min_height = yasl_private_scale_to_device(min.y, s->base.scale_120);
-    } else {
-        hints.min_width = hints.min_height = 0;
-    }
-    if (max.x > 0 || max.y > 0) {
-        hints.flags |= PMaxSize;
-        hints.max_width = max.x > 0 ? yasl_private_scale_to_device(max.x, s->base.scale_120)
-                                    : X11_SIZE_LIMIT_MAX;
-        hints.max_height = max.y > 0 ? yasl_private_scale_to_device(max.y, s->base.scale_120)
-                                     : X11_SIZE_LIMIT_MAX;
-    } else {
-        hints.max_width = hints.max_height = 0;
-    }
-    XSetWMNormalHints(d->native, s->window, &hints);
-    XFlush(d->native);
-    return true;
-}
-
-/* The window manager locks the resize to one ratio, so the minimum and the
- * maximum aspect are the same. A zero ratio removes the lock. */
-static bool surface_set_aspect(struct yasl_surface *base, struct yasl_private_vector2i ratio)
-{
-    struct x11_surface *s;
-    struct x11_display *d;
-    if (!movable_toplevel(base, &s, &d)) return false;
-    XSizeHints hints = {0};
-    long supplied = 0;
-    XGetWMNormalHints(d->native, s->window, &hints, &supplied);
-    hints.flags &= ~PAspect;
-    if (ratio.x > 0 && ratio.y > 0) {
-        hints.flags |= PAspect;
-        hints.min_aspect.x = hints.max_aspect.x = ratio.x;
-        hints.min_aspect.y = hints.max_aspect.y = ratio.y;
-    } else {
-        hints.min_aspect.x = hints.min_aspect.y = 0;
-        hints.max_aspect.x = hints.max_aspect.y = 0;
-    }
-    XSetWMNormalHints(d->native, s->window, &hints);
-    XFlush(d->native);
-    return true;
-}
-
-static bool surface_set_opacity(struct yasl_surface *base, double opacity)
-{
-    struct x11_surface *s;
-    struct x11_display *d;
-    if (!movable_toplevel(base, &s, &d)) return false;
-    unsigned long value = (unsigned long)(opacity * (double)0xffffffffu + 0.5);
-    XChangeProperty(d->native, s->window, d->net_opacity, XA_CARDINAL, 32,
-                    PropModeReplace, (unsigned char *)&value, 1);
-    XFlush(d->native);
-    return true;
-}
-
-static bool surface_set_visible(struct yasl_surface *base, bool visible)
-{
-    struct x11_surface *s;
-    struct x11_display *d;
-    if (!movable_toplevel(base, &s, &d)) return false;
-    uint32_t state = visible ? s->base.state & ~YASL_PRIVATE_STATE_SUSPENDED
-                             : s->base.state | YASL_PRIVATE_STATE_SUSPENDED;
-    if (visible) {
-        XMapWindow(d->native, s->window);
-    } else {
-        XUnmapWindow(d->native, s->window);
-    }
-    XFlush(d->native);
-    if (state != s->base.state) {
-        s->base.state = state;
-        yasl_private_surface_notify_state(&s->base, state);
-    }
-    return true;
-}
-
-/* EWMH adds or removes a window state through a client message. A window
- * manager without the state ignores the message and the window keeps its
- * place. */
-static bool net_state_request(struct yasl_surface *base, Atom atom, bool enabled)
-{
-    struct x11_surface *s;
-    struct x11_display *d;
-    if (!movable_toplevel(base, &s, &d)) return false;
-    if (!net_message(s, d->net_state, enabled ? 1 : 0, (long)atom, 0, 1, 0)) {
-        errno = ENOTSUP;
-        return false;
-    }
-    XFlush(d->native);
-    return true;
-}
-
-static bool surface_set_always_on_top(struct yasl_surface *base, bool enabled)
-{
-    struct x11_display *d = (struct x11_display *)base->display;
-    return net_state_request(base, d->net_above, enabled);
-}
-
-static bool surface_set_skip_taskbar(struct yasl_surface *base, bool enabled)
-{
-    struct x11_display *d = (struct x11_display *)base->display;
-    return net_state_request(base, d->net_skip_taskbar, enabled);
 }
 
 static size_t utf8_offset_for_chars(const char *text, size_t len, int chars)
@@ -2438,8 +2242,7 @@ static struct yasl_surface *create_toplevel_visual(struct yasl_private_display *
             (unsigned)px.x, (unsigned)px.y, 0, depth, InputOutput,
             visual, CWBorderPixel | CWBackPixel | CWColormap, &attrs);
     if (!s->window) {
-        XFreeColormap(d->native, s->colormap);
-        free(s);
+        surface_destroy(&s->base);
         errno = ENODEV;
         return NULL;
     }
@@ -2588,7 +2391,6 @@ static struct yasl_surface *create_gl_surface_locked(struct yasl_private_display
         goto fail;
     }
     if (!eglBindAPI(api)) { errno = ENOTSUP; goto fail; }
-    d->egl_api = api;
     EGLint visual_id = 0, depth = 0;
     if (!eglGetConfigAttrib(d->egl, config, EGL_NATIVE_VISUAL_ID, &visual_id) ||
         !eglGetConfigAttrib(d->egl, config, EGL_BUFFER_SIZE, &depth)) {
@@ -2672,6 +2474,7 @@ static struct yasl_surface *create_gl_surface_locked(struct yasl_private_display
         errno = ENOTSUP;
         goto fail;
     }
+    d->egl_api = api;
     pthread_mutex_unlock(&d->egl_mutex);
     return base_surface;
 
@@ -3913,10 +3716,10 @@ static void dispatch(struct yasl_private_display *base)
         if (!s) continue;
         switch (event.type) {
         case Expose:
-            if (s->base.cpu_direct)
+            if (event.xexpose.count == 0) {
+                s->want_draw = false;
                 yasl_private_surface_notify_refresh(&s->base);
-            else
-                s->want_draw = true;
+            }
             break;
         case ConfigureNotify: {
             XConfigureEvent *configure = &event.xconfigure;
@@ -4068,10 +3871,12 @@ static bool present_damage(struct x11_surface *s, const struct yasl_private_dama
         x_start = s->size.x; x_end = 0;
         for (int i = 0; i < damage->n; i++) {
             struct yasl_private_rect2i r = damage->rects[i];
+            int64_t right = (int64_t)r.x + r.width, bottom = (int64_t)r.y + r.height;
             int y0 = r.y > 0 ? r.y : 0;
-            int y1 = (r.y + r.height < s->size.y) ? r.y + r.height : s->size.y;
+            int y1 = (int)(bottom < s->size.y ? bottom : s->size.y);
             int x0 = r.x > 0 ? r.x : 0;
-            int x1 = (r.x + r.width < s->size.x) ? r.x + r.width : s->size.x;
+            int x1 = (int)(right < s->size.x ? right : s->size.x);
+            if (x1 <= x0 || y1 <= y0) continue;
             if (y0 < y_start) y_start = y0;
             if (y1 > y_end) y_end = y1;
             if (x0 < x_start) x_start = x0;
@@ -4109,16 +3914,6 @@ static bool present_damage(struct x11_surface *s, const struct yasl_private_dama
     return true;
 }
 
-static bool present(struct yasl_surface *base, const struct yasl_private_framebuffer *fb,
-                    const struct yasl_private_damage_list *damage)
-{
-    struct x11_surface *s = (struct x11_surface *)base;
-    if (s->destroyed || !s->drawing || s->direct_acquired || s->presented || !fb || !damage ||
-        fb->pixels != s->pixels || fb->size.x != s->size.x || fb->size.y != s->size.y ||
-        damage->n < -1 || damage->n > YASL_PRIVATE_DAMAGE_MAX) return false;
-    return present_damage(s, damage);
-}
-
 static bool cpu_acquire(struct yasl_surface *base, struct yasl_private_framebuffer *out)
 {
     struct x11_surface *s = (struct x11_surface *)base;
@@ -4128,14 +3923,12 @@ static bool cpu_acquire(struct yasl_surface *base, struct yasl_private_framebuff
     }
     struct x11_display *d = (struct x11_display *)base->display;
     if (!d || d->lost) { errno = ENOTCONN; return false; }
-    if (s->drawing || s->direct_acquired) { errno = EBUSY; return false; }
+    if (s->direct_acquired) { errno = EBUSY; return false; }
     if (!s->pixels || s->size.x <= 0 || s->size.y <= 0) { errno = EAGAIN; return false; }
     s->want_draw = false;
-    s->drawing = true;
     s->presented = false;
     s->direct_acquired = true;
     s->direct_stale = false;
-    s->damage = (struct yasl_private_damage_list){0};
     *out = (struct yasl_private_framebuffer){
         .generation = yasl_private_frame_begin(base),
         .pixels = s->pixels,
@@ -4154,7 +3947,6 @@ static bool cpu_commit(struct yasl_surface *base, const struct yasl_private_fram
     bool stale = s->direct_stale;
     s->direct_acquired = false;
     s->direct_stale = false;
-    s->drawing = false;
     if (stale) { errno = ESTALE; return false; }
     if (!was_acquired || s->destroyed || base->presenter != YASL_PRIVATE_PRESENTER_CPU) {
         errno = EINVAL;
@@ -4180,7 +3972,6 @@ static void cpu_discard(struct yasl_surface *base)
     if (!s) return;
     s->direct_acquired = false;
     s->direct_stale = false;
-    s->drawing = false;
 }
 
 static void flush(struct yasl_private_display *base)
@@ -4190,29 +3981,11 @@ static void flush(struct yasl_private_display *base)
     d->depth++;
     for (struct x11_surface *s = d->surfaces, *next; s; s = next) {
         next = s->next;
-        if (s->destroyed || !s->want_draw || s->drawing) continue;
-        if (s->base.presenter != YASL_PRIVATE_PRESENTER_CPU) {
-            s->want_draw = false;
-            yasl_private_surface_notify_refresh(&s->base);
-            continue;
-        }
-        if (!s->cbs || !s->cbs->draw) {
-            if (s->base.cpu_direct) s->want_draw = false;
-            continue;
-        }
+        if (s->destroyed || !s->want_draw || s->direct_acquired) continue;
         s->want_draw = false;
-        s->drawing = true;
-        s->presented = false;
-        s->damage = (struct yasl_private_damage_list){0};
-        s->frame = (struct yasl_private_frame){
-            .surface = &s->base,
-            .target = {.generation = yasl_private_frame_begin(&s->base),
-                       .pixels = s->pixels, .size = s->size},
-        };
-        yasl_private_surface_draw(&s->base, &s->frame);
-        if (!s->destroyed) s->drawing = false;
+        yasl_private_surface_notify_refresh(&s->base);
     }
-    if (!d->lost) XFlush(d->native);
+    if (!d->lost && d->native) XFlush(d->native);
     leave(d);
 }
 
@@ -4229,8 +4002,8 @@ static void drop_watch(struct x11_display *d)
     d->watch = 0;
 }
 
-/* Before the wait: dispatch what Xlib already holds, draw due surfaces, and send
- * requests. Loss is final, so a lost display only drops its watch. */
+/* Before the wait: dispatch what Xlib already holds, deliver pending redraws,
+ * and send queued requests. Loss is final, so a lost display only drops its watch. */
 static bool prepare(struct yasl_private_display *base)
 {
     struct x11_display *d = (struct x11_display *)base;
@@ -4242,7 +4015,7 @@ static bool prepare(struct yasl_private_display *base)
         drop_watch(d);
         return false;
     }
-    /* Replies awaited while drawing can read events into Xlib's queue. */
+    /* Synchronous X replies during refresh can leave events queued in Xlib. */
     return XEventsQueued(d->native, QueuedAlready) > 0;
 }
 
@@ -4434,6 +4207,8 @@ static double display_refresh_ns(struct x11_display *d)
 #if YASL_HAS_XRANDR
     double ns = randr_refresh_ns(d);
     if (ns > 0) return ns;
+#else
+    (void)d;
 #endif
     return YASL_PRIVATE_REFRESH_DEFAULT_NS;
 }
@@ -4557,9 +4332,6 @@ static struct yasl_private_display *display_open(struct yasl_loop *loop,
     ATOM(maximized_h, "_NET_WM_STATE_MAXIMIZED_HORZ");
     ATOM(maximized_v, "_NET_WM_STATE_MAXIMIZED_VERT");
     ATOM(hidden, "_NET_WM_STATE_HIDDEN");
-    ATOM(net_above, "_NET_WM_STATE_ABOVE");
-    ATOM(net_skip_taskbar, "_NET_WM_STATE_SKIP_TASKBAR");
-    ATOM(net_opacity, "_NET_WM_WINDOW_OPACITY");
     ATOM(net_workarea, "_NET_WORKAREA");
     ATOM(xdnd_aware, "XdndAware");
     ATOM(xdnd_enter, "XdndEnter");
@@ -4576,6 +4348,9 @@ static struct yasl_private_display *display_open(struct yasl_loop *loop,
         d->watch = yasl_loop_add_fd(d->loop, ConnectionNumber(d->native), POLLIN, ready, &d->base);
         if (d->watch < 0) {
             if (d->im) XCloseIM(d->im);
+            if (d->compose_state) xkb_compose_state_unref(d->compose_state);
+            if (d->compose_table) xkb_compose_table_unref(d->compose_table);
+            if (d->xkb_context) xkb_context_unref(d->xkb_context);
             XDestroyWindow(d->native, d->selection_window);
             XCloseDisplay(d->native);
             display_unregister(d);
@@ -4589,6 +4364,9 @@ static struct yasl_private_display *display_open(struct yasl_loop *loop,
     if (mutex_error) {
         if (d->watch > 0) yasl_loop_del_fd(d->loop, d->watch);
         if (d->im) XCloseIM(d->im);
+        if (d->compose_state) xkb_compose_state_unref(d->compose_state);
+        if (d->compose_table) xkb_compose_table_unref(d->compose_table);
+        if (d->xkb_context) xkb_context_unref(d->xkb_context);
         XDestroyWindow(d->native, d->selection_window);
         XCloseDisplay(d->native);
         display_unregister(d);
@@ -4765,7 +4543,7 @@ static void schedule_redraw(struct yasl_surface *base)
     if (!s->destroyed) {
         s->want_draw = true;
         struct x11_display *d = (struct x11_display *)base->display;
-        if (d)
+        if (d && d->loop)
             yasl_private_loop_wake(d->loop);
     }
 }
@@ -4836,11 +4614,14 @@ static bool surface_set_pointer_mode(struct yasl_surface *base,
     if (!d->native) { errno = ENODEV; return false; }
     if (relative) {
         if (!d->xi2) { errno = ENOTSUP; return false; }
+        enum yasl_private_cursor saved = s->cursor_shape;
         cursor(base, YASL_PRIVATE_CURSOR_HIDDEN);
+        s->cursor_shape = saved;
         if (XGrabPointer(d->native, s->window, False,
                 PointerMotionMask | ButtonPressMask | ButtonReleaseMask,
                 GrabModeAsync, GrabModeAsync, s->window,
                 d->cursors[YASL_PRIVATE_CURSOR_HIDDEN], CurrentTime) != GrabSuccess) {
+            cursor(base, saved);
             errno = EBUSY;
             return false;
         }
@@ -4849,9 +4630,7 @@ static bool surface_set_pointer_mode(struct yasl_surface *base,
         unsigned buttons = 0;
         if (XQueryPointer(d->native, s->window, &root, &child, &root_x, &root_y,
                 &win_x, &win_y, &buttons))
-            s->relative_pos = (struct yasl_private_vector2i){
-                yasl_private_scale_to_device(win_x, s->base.scale_120),
-                yasl_private_scale_to_device(win_y, s->base.scale_120)};
+            s->relative_pos = (struct yasl_private_vector2i){win_x, win_y};
         else
             s->relative_pos = (struct yasl_private_vector2i){s->size.x / 2, s->size.y / 2};
         s->relative = true;
@@ -4960,21 +4739,9 @@ static bool read_pixels(struct yasl_surface *base, uint32_t *out, size_t cap,
                         struct yasl_private_vector2i *size)
 {
     struct x11_surface *s = (struct x11_surface *)base;
-    /* presented stays set from the last draw until the next one starts. */
-    if (s->destroyed || s->drawing || !s->presented || !s->pixels) return false;
+    /* presented stays set from the last commit until the next acquisition or resize. */
+    if (s->destroyed || s->direct_acquired || !s->presented || !s->pixels) return false;
     return yasl_private_copy_frame(s->pixels, s->size, out, cap, size);
-}
-
-static bool bell(struct yasl_surface *base)
-{
-    struct x11_surface *s = (struct x11_surface *)base;
-    struct x11_display *d = (struct x11_display *)base->display;
-    if (s->destroyed || !d->native) return false;
-    /* The XKB bell names the window, so the window manager can flash it. */
-    if (!XkbBell(d->native, s->window, 0, None))
-        XBell(d->native, 0);
-    XFlush(d->native);
-    return true;
 }
 
 static void drag_end(struct x11_display *d, enum yasl_private_drag_end how)
@@ -5112,76 +4879,6 @@ static bool drag_carry(struct yasl_surface *base, struct yasl_private_vector2i o
     return d->native ? place(base, offset) : true;
 }
 
-/* Shared checks for _NET_WM_MOVERESIZE: a held button, and a window manager that
- * supports the request. Returns the held button, or 0 with errno set. */
-static unsigned moveresize_button(struct x11_display *d, struct x11_surface *s, int *rx, int *ry)
-{
-    unsigned button = held_button(d, s->window, rx, ry);
-    if (!button) errno = ESTALE;
-    else if (!wm_supports(d, "_NET_WM_MOVERESIZE")) { errno = ENOTSUP; button = 0; }
-    return button;
-}
-
-static bool interactive_move(struct yasl_surface *base)
-{
-    struct x11_surface *s = (struct x11_surface *)base;
-    struct x11_display *d = (struct x11_display *)base->display;
-    if (s->destroyed || !d->native) { errno = s->destroyed ? EINVAL : ENODEV; return false; }
-    int rx, ry;
-    unsigned button = moveresize_button(d, s, &rx, &ry);
-    if (!button) return false;
-    XUngrabPointer(d->native, CurrentTime);
-    net_message(s, XInternAtom(d->native, "_NET_WM_MOVERESIZE", False), rx, ry, 8, button, 1);
-    return true;
-}
-
-static bool interactive_resize(struct yasl_surface *base, enum yasl_private_resize_edge edge)
-{
-    struct x11_surface *s = (struct x11_surface *)base;
-    struct x11_display *d = (struct x11_display *)base->display;
-    if (s->destroyed || !d->native) { errno = s->destroyed ? EINVAL : ENODEV; return false; }
-
-    int dir;
-    switch (edge) {
-    case YASL_PRIVATE_EDGE_TOP_LEFT:     dir = 0; break;
-    case YASL_PRIVATE_EDGE_TOP:          dir = 1; break;
-    case YASL_PRIVATE_EDGE_TOP_RIGHT:    dir = 2; break;
-    case YASL_PRIVATE_EDGE_RIGHT:        dir = 3; break;
-    case YASL_PRIVATE_EDGE_BOTTOM_RIGHT: dir = 4; break;
-    case YASL_PRIVATE_EDGE_BOTTOM:       dir = 5; break;
-    case YASL_PRIVATE_EDGE_BOTTOM_LEFT:  dir = 6; break;
-    case YASL_PRIVATE_EDGE_LEFT:         dir = 7; break;
-    default: errno = EINVAL; return false;
-    }
-
-    int rx, ry;
-    unsigned button = moveresize_button(d, s, &rx, &ry);
-    if (!button) return false;
-    XUngrabPointer(d->native, CurrentTime);
-    net_message(s, XInternAtom(d->native, "_NET_WM_MOVERESIZE", False), rx, ry, dir, button, 1);
-    return true;
-}
-
-static bool show_window_menu(struct yasl_surface *base, struct yasl_private_vector2i pos)
-{
-    struct x11_surface *s = (struct x11_surface *)base;
-    struct x11_display *d = (struct x11_display *)base->display;
-    if (s->destroyed || !d->native) { errno = s->destroyed ? EINVAL : ENODEV; return false; }
-    int rx, ry;
-    if (!held_button(d, s->window, &rx, &ry)) { errno = ESTALE; return false; }
-    int device = 0;
-    if (!d->xi2 || !XIGetClientPointer(d->native, s->window, &device)) { errno = ENOTSUP; return false; }
-    /* The menu position is relative to the window; the message wants root coordinates. */
-    Window child;
-    int root_x, root_y;
-    XTranslateCoordinates(d->native, s->window, RootWindow(d->native, d->screen),
-                          pos.x, pos.y, &root_x, &root_y, &child);
-    XUngrabPointer(d->native, CurrentTime);
-    Atom atom = XInternAtom(d->native, "_GTK_SHOW_WINDOW_MENU", False);
-    net_message(s, atom, device, root_x, root_y, 0, 0);
-    return true;
-}
-
 /* Intended for a press-driven move; it does not check that a button is held. */
 static bool place_under_pointer(struct yasl_surface *base, struct yasl_private_vector2i at)
 {
@@ -5260,10 +4957,8 @@ const struct yasl_private_backend_ops yasl_private_x11_backend = {
     .surface_set_maximized = surface_set_maximized,
     .surface_minimize = surface_minimize,
     .surface_display = surface_display,
-    .surface_set_callbacks = set_callbacks,
     .surface_set_title = set_title,
     .surface_schedule_redraw = schedule_redraw,
-    .surface_present = present,
     .surface_cpu_acquire = cpu_acquire,
     .surface_cpu_commit = cpu_commit,
     .surface_cpu_discard = cpu_discard,
@@ -5274,25 +4969,14 @@ const struct yasl_private_backend_ops yasl_private_x11_backend = {
     .surface_set_pointer_mode = surface_set_pointer_mode,
     .surface_drag_carry = drag_carry,
     .surface_place_under_pointer = place_under_pointer,
-    .surface_bell = bell,
     .surface_read_pixels = read_pixels,
     .display_double_click_ms = double_click_ms,
-    .surface_start_interactive_move = interactive_move,
-    .surface_start_interactive_resize = interactive_resize,
-    .surface_show_window_menu = show_window_menu,
     .surface_update_text_input = surface_update_text_input,
     .surface_set_ime_caret = set_ime_caret,
     .surface_ime_preedit = ime_preedit,
     .surface_ime_preedit_cursor = ime_preedit_cursor,
     .display_get_native_handle = native_display,
     .surface_get_native_handle = native_surface,
-    .surface_set_position = surface_set_position,
     .surface_get_position = surface_get_position,
-    .surface_set_size_limits = surface_set_size_limits,
-    .surface_set_aspect = surface_set_aspect,
-    .surface_set_opacity = surface_set_opacity,
-    .surface_set_visible = surface_set_visible,
-    .surface_set_always_on_top = surface_set_always_on_top,
-    .surface_set_skip_taskbar = surface_set_skip_taskbar,
     .display_monitors = display_monitors,
 };

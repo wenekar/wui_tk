@@ -6,23 +6,37 @@
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 #include <stdio.h>
 #if YASL_HAS_COCOA
 void yasl_test_live_resize(yasl_surface *surface, int width, int height);
 #endif
-static int user_released;
-static void release_user(void *payload)
-{
-    (void)payload;
-    user_released++;
-}
 static void drain(void)
 {
     yasl_event e;
     int n = 0;
     while (yasl_wait_event(&e, 0) > 0)
         assert(++n < 1000);
+}
+static void acquire_cpu(yasl_surface *s, struct yasl_cpu_frame *out)
+{
+    int rc = yasl_cpu_acquire(s, out);
+    for (int tries = 0; tries < 50 && rc == -EAGAIN; tries++) {
+        yasl_event e;
+        assert(yasl_wait_event(&e, 10) >= 0);
+        rc = yasl_cpu_acquire(s, out);
+    }
+    assert(rc == 0);
+    assert(out->pixels && out->pixel_width > 0 && out->pixel_height > 0 &&
+           out->stride_bytes >= out->pixel_width * (int)sizeof(uint32_t));
+}
+static void fill_cpu(const struct yasl_cpu_frame *cf, uint32_t color)
+{
+    int stride = cf->stride_bytes / (int)sizeof(uint32_t);
+    for (int y = 0; y < cf->pixel_height; y++) {
+        uint32_t *row = cf->pixels + (size_t)y * (size_t)stride;
+        for (int x = 0; x < cf->pixel_width; x++)
+            row[x] = color;
+    }
 }
 /* Waits up to 2 s for the window to enter or leave fullscreen; a system that
  * ignores the request leaves it as it is. */
@@ -35,20 +49,14 @@ static void wait_fullscreen(yasl_surface *s, bool want)
         assert(yasl_wait_event(&e, 20) >= 0);
     }
 }
-static void *wake_thread(void *unused)
-{
-    (void)unused;
-    struct timespec delay = {0, 20000000};
-    nanosleep(&delay, NULL);
-    yasl_wake();
-    return NULL;
-}
 static void *wrong_thread(void *data)
 {
     assert(yasl_surface_set_title(data, "wrong") == -EPERM);
     assert(yasl_surface_set_background_color(data, 0) == -EPERM);
-    int w = 1, h = 1;
-    assert(!yasl_cpu_pixels(data, &w, &h) && errno == EPERM && !w && !h);
+    struct yasl_cpu_frame cf = {.pixel_width = 1, .pixel_height = 1};
+    assert(yasl_cpu_acquire(data, &cf) == -EPERM && !cf.pixel_width && !cf.pixel_height);
+    assert(yasl_cpu_commit(data, NULL, 0) == -EPERM);
+    yasl_cpu_discard(data);
     struct yasl_native native;
     assert(yasl_surface_get_native(data, &native) == -EPERM && !native.wl_display && !native.x11_display);
     return NULL;
@@ -74,14 +82,18 @@ static void on_event(void *userdata, const yasl_event *e)
     }
     if (e->type == YASL_EVENT_REFRESH && e->surface == st->window) {
         st->refreshes++;
-        /* An animation asks for its next frame before it presents this one. */
+        /* An animation asks for its next frame before it commits this one. */
         if (st->animating)
             assert(yasl_surface_request_frame(e->surface) == 0);
-        int w = 0, h = 0;
-        uint32_t *pixels = yasl_cpu_pixels(e->surface, &w, &h);
-        assert(pixels && w > 0 && h > 0);
-        pixels[0] = 0xff336699u;
-        assert(yasl_cpu_present(e->surface) == 0);
+        struct yasl_cpu_frame cf;
+        int rc = yasl_cpu_acquire(e->surface, &cf);
+        assert(rc == 0 || rc == -EAGAIN);
+        if (rc == 0) {
+            assert(cf.pixels && cf.pixel_width > 0 && cf.pixel_height > 0 &&
+                   cf.stride_bytes >= cf.pixel_width * (int)sizeof(uint32_t));
+            fill_cpu(&cf, 0xff336699u);
+            assert(yasl_cpu_commit(e->surface, NULL, 0) == 0);
+        }
     }
     yasl_event inner;
     st->wait_result = yasl_wait_event(&inner, 0);
@@ -252,9 +264,11 @@ static void refresh(yasl_surface *s)
     assert(!yasl_surface_create(&options) && errno == EBUSY);
     /* The geometry being drawn is already current; its WINDOW event comes later. */
     struct yasl_surface_info info = yasl_surface_get_info(s);
-    int w, h;
-    assert(yasl_cpu_pixels(s, &w, &h) && yasl_cpu_present(s) == 0);
-    assert(w == info.pixel_width && h == info.pixel_height);
+    struct yasl_cpu_frame cf;
+    assert(yasl_cpu_acquire(s, &cf) == 0);
+    assert(cf.pixel_width == info.pixel_width && cf.pixel_height == info.pixel_height);
+    fill_cpu(&cf, 0);
+    assert(yasl_cpu_commit(s, NULL, 0) == 0);
 }
 int main(int argc, char **argv)
 {
@@ -310,67 +324,60 @@ int main(int argc, char **argv)
     }
     assert(e.type == YASL_EVENT_REFRESH);
 
-    /* A posted user event reaches the wait and releases its payload once. */
-    int marker = 7;
-    assert(yasl_post_user_event(s, 42, &marker, sizeof(marker), release_user) == 0);
-    bool got_user = false;
-    for (int i = 0; i < 100 && !got_user; i++) {
-        assert(yasl_wait_event(&e, 20) >= 0);
-        if (e.type == YASL_EVENT_USER) {
-            assert(e.surface == s && e.user.code == 42);
-            assert(e.user.payload == &marker && e.user.size == sizeof(marker));
-            got_user = true;
-        }
-    }
-    assert(got_user);
-    /* A display-wide post has no surface. The next delivery releases the
-     * previous message payload. */
-    assert(yasl_post_user_event(NULL, 43, NULL, 0, NULL) == 0);
-    for (int i = 0; i < 100; i++) {
-        assert(yasl_wait_event(&e, 20) >= 0);
-        if (e.type == YASL_EVENT_USER && e.user.code == 43)
-            break;
-    }
-    assert(e.type == YASL_EVENT_USER && e.user.code == 43 && e.surface == NULL);
-    assert(user_released == 1);
-
     struct yasl_surface_info info = yasl_surface_get_info(s);
     assert(info.pixel_width == fw && info.pixel_height == fh && info.scale > 0);
 
-    /* CPU pixels persist between frames and are the window's own buffer. */
-    int w, h;
-    uint32_t *pixels = yasl_cpu_pixels(s, &w, &h);
-    assert(pixels && w == fw && h == fh);
-    assert(pixels[0] == 0 && pixels[(size_t)w * h - 1] == 0);
-    for (size_t i = 0; i < (size_t)w * h; i++)
-        pixels[i] = 0xff102030u;
-    pixels[(size_t)3 * w + 2] = 0xffaabbccu;
-    assert(yasl_cpu_present(s) == 0);
-    drain();
-    pixels = yasl_cpu_pixels(s, &w, &h);
-    assert(pixels[0] == 0xff102030u && pixels[(size_t)3 * w + 2] == 0xffaabbccu);
+    /* Direct CPU acquire/commit/discard and readback. */
+    struct yasl_cpu_frame cf = {0};
+    acquire_cpu(s, &cf);
+    assert(cf.pixel_width == fw && cf.pixel_height == fh);
+    struct yasl_cpu_frame dup = {0};
+    assert(yasl_cpu_acquire(s, &dup) == -EBUSY);
+    fill_cpu(&cf, 0xff102030u);
+    int stride = cf.stride_bytes / (int)sizeof(uint32_t);
+    cf.pixels[(size_t)3 * (size_t)stride + 2] = 0xffaabbccu;
+    struct yasl_damage full_rect = {0, 0, cf.pixel_width, cf.pixel_height};
+    assert(yasl_cpu_commit(s, &full_rect, 1) == 0);
+    size_t total_px = (size_t)fw * (size_t)fh;
+    uint32_t *rb = malloc(total_px * sizeof(*rb));
+    struct yasl_private_vector2i rb_size = {0};
+    assert(rb && yasl_private_surface_read_pixels(s, rb, total_px, &rb_size));
+    assert(rb_size.x == fw && rb_size.y == fh && rb[0] == 0xff102030u &&
+           rb[(size_t)3 * (size_t)fw + 2] == 0xffaabbccu);
+    free(rb);
 
-    /* Partial damage updates the damaged region while preserving untouched pixels. */
-    pixels[(size_t)4 * w + 5] = 0xff556677u;
+    /* Partial damage commit and readback. */
+    acquire_cpu(s, &cf);
+    fill_cpu(&cf, 0xff102030u);
+    stride = cf.stride_bytes / (int)sizeof(uint32_t);
+    cf.pixels[(size_t)4 * (size_t)stride + 5] = 0xff556677u;
     struct yasl_damage patch = {.x = 5, .y = 4, .width = 1, .height = 1};
-    assert(yasl_cpu_present_damage(s, &patch, 1) == 0);
-    drain();
-    pixels = yasl_cpu_pixels(s, &w, &h);
-    assert(pixels[0] == 0xff102030u && pixels[(size_t)3 * w + 2] == 0xffaabbccu &&
-           pixels[(size_t)4 * w + 5] == 0xff556677u);
+    assert(yasl_cpu_commit(s, &patch, 1) == 0);
+    rb = malloc(total_px * sizeof(*rb));
+    rb_size = (struct yasl_private_vector2i){0};
+    assert(rb && yasl_private_surface_read_pixels(s, rb, total_px, &rb_size));
+    assert(rb_size.x == fw && rb_size.y == fh && rb[(size_t)4 * (size_t)fw + 5] == 0xff556677u);
+    free(rb);
 
-    /* Waiting ends only on an event, the timeout or yasl_wake, never early. */
+    /* Invalid damage discards the acquired frame; explicit discard behaves the same. */
+    acquire_cpu(s, &cf);
+    struct yasl_damage bad = {.x = 0, .y = 0, .width = -1, .height = 1};
+    assert(yasl_cpu_commit(s, &bad, 1) == -EINVAL);
+    assert(yasl_cpu_commit(s, NULL, 0) == -EINVAL);
+    acquire_cpu(s, &cf);
+    yasl_cpu_discard(s);
+    assert(yasl_cpu_commit(s, NULL, 0) == -EINVAL);
+    acquire_cpu(s, &cf);
+    fill_cpu(&cf, 0xff113355u);
+    assert(yasl_cpu_commit(s, NULL, 0) == 0);
+
+    /* Waiting ends on an event or the timeout, never early. */
     drain();
     uint64_t start = yasl_time_ns();
     int n = yasl_wait_event(&e, 200);
     assert(n == 1 || yasl_time_ns() - start >= 190000000ull);
     drain();
     pthread_t thread;
-    assert(!pthread_create(&thread, NULL, wake_thread, NULL));
-    start = yasl_time_ns();
-    n = yasl_wait_event(&e, 5000);
-    pthread_join(thread, NULL);
-    assert(n == 1 || (n == 0 && yasl_time_ns() - start < 4000000000ull));
     assert(!pthread_create(&thread, NULL, wrong_thread, s));
     pthread_join(thread, NULL);
 
@@ -407,8 +414,6 @@ int main(int argc, char **argv)
     assert(style == ((features & YASL_FEATURE_TITLEBAR_OVERLAY) ? -EINVAL : -ENOTSUP));
 
     /* Arguments are checked before the backend sees them. */
-    assert(yasl_surface_begin_move_resize(s, YASL_EDGE_TOP | YASL_EDGE_BOTTOM) == -EINVAL);
-    assert(yasl_surface_begin_move_resize(s, 16) == -EINVAL);
     assert(yasl_surface_request(s, (enum yasl_request)9) == -EINVAL);
     assert(yasl_surface_request_size(s, 0, 10) == -EINVAL);
     assert(yasl_surface_set_cursor(s, (enum yasl_cursor)99) == -EINVAL);
@@ -474,40 +479,39 @@ int main(int argc, char **argv)
                                         .drop = {.action = YASL_PRIVATE_DROP_LEAVE}});
     assert(yasl_wait_event(&e, 0) == 1 && e.type == YASL_EVENT_DROP && e.action == YASL_DROP_LEAVE);
 
-    /* A resize keeps the overlap of the pixels and zeroes the rest. */
-    assert(yasl_surface_request_size(s, 112, 96) == 0);
-    uint64_t resize_deadline = yasl_time_ns() + 3000000000ull;
-    do {
-        assert(yasl_wait_event(&e, 20) >= 0);
-        info = yasl_surface_get_info(s);
-    } while ((info.width != 112 || info.height != 96) && yasl_time_ns() < resize_deadline);
-    assert(info.width == 112 && info.height == 96);
-    pixels = yasl_cpu_pixels(s, &w, &h);
-    assert(pixels && w == info.pixel_width && h == info.pixel_height);
-    assert(pixels[0] == 0xff102030u && pixels[(size_t)3 * w + 2] == 0xffaabbccu);
-    assert(pixels[(size_t)w * h - 1] == 0);
-    assert(yasl_cpu_present(s) == 0);
-    /* The same holds for a narrower size, a much larger size, and a much
-     * smaller size. Each size is not smaller than the first, so the first
-     * frame stays whole. */
-    static const int sizes[][2] = {{104, 88}, {240, 200}, {112, 96}};
+    /* Resizing updates the acquired CPU framebuffer dimensions. */
+    static const int sizes[][2] = {{112, 96}, {104, 88}, {240, 200}, {112, 96}};
     for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
         assert(yasl_surface_request_size(s, sizes[i][0], sizes[i][1]) == 0);
-        resize_deadline = yasl_time_ns() + 3000000000ull;
+        uint64_t resize_deadline = yasl_time_ns() + 3000000000ull;
         do {
             assert(yasl_wait_event(&e, 20) >= 0);
             info = yasl_surface_get_info(s);
         } while ((info.width != sizes[i][0] || info.height != sizes[i][1]) &&
                  yasl_time_ns() < resize_deadline);
         assert(info.width == sizes[i][0] && info.height == sizes[i][1]);
-        pixels = yasl_cpu_pixels(s, &w, &h);
-        assert(pixels && w == info.pixel_width && h == info.pixel_height && w > fw && h > fh);
-        assert(pixels[0] == 0xff102030u && pixels[(size_t)3 * w + 2] == 0xffaabbccu);
-        assert(pixels[(size_t)(fh - 1) * w + fw - 1] == 0xff102030u);
-        assert(pixels[(size_t)(fh - 1) * w + fw] == 0 && pixels[(size_t)fh * w] == 0);
-        assert(pixels[(size_t)w * h - 1] == 0);
-        assert(yasl_cpu_present(s) == 0);
+        acquire_cpu(s, &cf);
+        assert(cf.pixel_width == info.pixel_width && cf.pixel_height == info.pixel_height &&
+               cf.pixel_width > fw && cf.pixel_height > fh);
+        fill_cpu(&cf, 0xff224466u);
+        assert(yasl_cpu_commit(s, NULL, 0) == 0);
+        size_t sz_px = (size_t)cf.pixel_width * (size_t)cf.pixel_height;
+        rb = malloc(sz_px * sizeof(*rb));
+        rb_size = (struct yasl_private_vector2i){0};
+        assert(rb && yasl_private_surface_read_pixels(s, rb, sz_px, &rb_size));
+        assert(rb_size.x == cf.pixel_width && rb_size.y == cf.pixel_height && rb[0] == 0xff224466u);
+        free(rb);
     }
+
+    int pos_x = 0, pos_y = 0;
+    int pos = yasl_surface_get_position(s, &pos_x, &pos_y);
+    assert(pos == 0 || pos == -ENOTSUP);
+    double scr_x = 0, scr_y = 0;
+    assert(yasl_surface_client_to_screen(s, 10.0, 20.0, &scr_x, &scr_y) == pos);
+    if (pos == 0)
+        assert(scr_x == (double)pos_x + 10.0 && scr_y == (double)pos_y + 20.0);
+    assert(yasl_surface_get_position(s, NULL, &pos_y) == -EINVAL);
+    assert(yasl_surface_client_to_screen(s, 0, 0, NULL, &scr_y) == -EINVAL);
 
     /* A frame request outside a modal loop delivers a REFRESH event. */
     drain();
@@ -533,60 +537,6 @@ int main(int argc, char **argv)
     } while (!resized && yasl_time_ns() < deadline);
     assert(resized && refreshes == callbacks);
 #endif
-
-    /* Direct CPU acquire/commit/discard and restoring canvas mode via yasl_cpu_pixels. */
-    struct yasl_cpu_frame direct = {0};
-    int acq = yasl_cpu_acquire(s, &direct);
-    for (int tries = 0; tries < 50 && acq == -EAGAIN; tries++) {
-        assert(yasl_wait_event(&e, 10) >= 0);
-        acq = yasl_cpu_acquire(s, &direct);
-    }
-    if (acq == 0) {
-        assert(direct.pixels && direct.pixel_width > 0 && direct.pixel_height > 0 &&
-               direct.stride_bytes >= direct.pixel_width * (int)sizeof(uint32_t));
-        struct yasl_cpu_frame dup = {0};
-        assert(yasl_cpu_acquire(s, &dup) == -EBUSY);
-        int bw = 0, bh = 0;
-        assert(!yasl_cpu_pixels(s, &bw, &bh) && errno == EBUSY);
-        assert(yasl_cpu_present(s) == -EBUSY);
-        size_t total_px = (size_t)direct.pixel_width * (size_t)direct.pixel_height;
-        for (size_t i = 0; i < total_px; i++)
-            direct.pixels[i] = 0xff224466u;
-        struct yasl_damage full_rect = {0, 0, direct.pixel_width, direct.pixel_height};
-        assert(yasl_cpu_commit(s, &full_rect, 1) == 0);
-        uint32_t *rb = malloc(total_px * sizeof(*rb));
-        struct yasl_private_vector2i rb_size = {0};
-        assert(rb && yasl_private_surface_read_pixels(s, rb, total_px, &rb_size));
-        assert(rb_size.x == direct.pixel_width && rb_size.y == direct.pixel_height &&
-               rb[0] == 0xff224466u);
-        free(rb);
-
-        /* Discard returns -EINVAL on subsequent commit, then acquire + commit succeeds. */
-        acq = yasl_cpu_acquire(s, &direct);
-        for (int tries = 0; tries < 50 && acq == -EAGAIN; tries++) {
-            assert(yasl_wait_event(&e, 10) >= 0);
-            acq = yasl_cpu_acquire(s, &direct);
-        }
-        assert(acq == 0);
-        yasl_cpu_discard(s);
-        assert(yasl_cpu_commit(s, NULL, 0) == -EINVAL);
-        acq = yasl_cpu_acquire(s, &direct);
-        for (int tries = 0; tries < 50 && acq == -EAGAIN; tries++) {
-            assert(yasl_wait_event(&e, 10) >= 0);
-            acq = yasl_cpu_acquire(s, &direct);
-        }
-        assert(acq == 0);
-        for (size_t i = 0; i < (size_t)direct.pixel_width * (size_t)direct.pixel_height; i++)
-            direct.pixels[i] = 0xff113355u;
-        assert(yasl_cpu_commit(s, NULL, 0) == 0);
-
-        /* Restoring canvas mode after direct mode keeps yasl_cpu_pixels working. */
-        int rw = 0, rh = 0;
-        assert(yasl_cpu_pixels(s, &rw, &rh) && rw > 0 && rh > 0);
-        assert(yasl_cpu_present(s) == 0);
-    } else {
-        assert(acq == -ENOTSUP);
-    }
 
     /* WINDOW events report the current geometry: resizes queued while the
      * application was away fold into one, and a size it already has reports
@@ -625,8 +575,6 @@ int main(int argc, char **argv)
     int restored = yasl_surface_request(s, YASL_REQUEST_RESTORE);
     assert(restored == 0 || restored == -ENOTSUP);
     drain();
-    int bell = yasl_surface_bell(s);
-    assert(bell == 0 || bell == -ENOTSUP);
 
     /* Desktop queries and the drag cancel, which is a no-op without a drag. */
     assert(yasl_get_appearance() <= 7);
@@ -634,12 +582,9 @@ int main(int argc, char **argv)
     assert(double_click >= 1 && double_click <= 10000);
     assert(yasl_drag_cancel() == 0);
 
-    /* Nothing presses a button here, so calls that need a press report ESTALE. */
-    int no_press[] = {yasl_surface_begin_move_resize(s, 0),
-                      yasl_surface_begin_move_resize(s, YASL_EDGE_BOTTOM | YASL_EDGE_RIGHT),
-                      yasl_surface_show_window_menu(s, 1, 1), yasl_drag_start(s, NULL)};
-    for (size_t i = 0; i < sizeof(no_press) / sizeof(no_press[0]); i++)
-        assert(no_press[i] == -ESTALE || no_press[i] == -ENOTSUP);
+    /* No button is pressed, so starting a drag returns -ESTALE or -ENOTSUP. */
+    int drag = yasl_drag_start(s, NULL);
+    assert(drag == -ESTALE || drag == -ENOTSUP);
     drain();
 
     /* A popup needs an input grab to open; if it opens, its parent owns it. */
@@ -654,8 +599,13 @@ int main(int argc, char **argv)
     } else {
         assert(listed(display, popup_id));
         assert(yasl_popup_reposition(popup, &popup_options) <= 0);
-        int pw = 0, ph = 0;
-        assert(yasl_cpu_pixels(popup, &pw, &ph) && pw > 0 && ph > 0);
+        struct yasl_cpu_frame pf = {0};
+        int prc = yasl_cpu_acquire(popup, &pf);
+        assert(prc == 0 || prc == -EAGAIN);
+        if (prc == 0) {
+            assert(pf.pixels && pf.pixel_width > 0 && pf.pixel_height > 0);
+            yasl_cpu_discard(popup);
+        }
     }
 
     /* Clipboard: offering text may be refused without input; if accepted, it comes back. */
@@ -692,6 +642,6 @@ int main(int argc, char **argv)
     assert(s);
     yasl_shutdown();
     test_callback_mode(backend);
-    puts("public surface lifecycle, pixels, ownership, input, wake, refresh and callback mode passed");
+    puts("public surface lifecycle, cpu frames, ownership, input, refresh, and callback mode passed");
     return 0;
 }

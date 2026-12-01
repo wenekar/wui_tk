@@ -61,7 +61,7 @@ struct canvas_state {
     struct yasl_pen_event pen;
     double x, y;
     uint32_t *pixels;
-    int width, height, painted_width, painted_height;
+    int width, height;
     bool down;
 };
 
@@ -73,21 +73,41 @@ static void render_event(yasl_surface *surface, struct canvas_state *state, cons
         state->y = event->y;
         state->down = event->pen.in_contact;
     }
-    free(state->pixels);
-    uint32_t *pixels = canvas(surface, &state->width, &state->height,
-        &state->painted_width, &state->painted_height, false);
-    assert(pixels);
+    struct yasl_cpu_frame frame = {0};
+    assert(yasl_cpu_acquire(surface, &frame) == 0 && frame.pixels);
+    int w = frame.pixel_width, h = frame.pixel_height;
+    assert(w > 0 && h > 0 && frame.stride_bytes >= w * (int)sizeof(uint32_t) &&
+           frame.stride_bytes % (int)sizeof(uint32_t) == 0);
+    if (!state->pixels || state->width != w || state->height != h) {
+        uint32_t *resized = malloc((size_t)w * (size_t)h * sizeof(*resized));
+        assert(resized);
+        for (size_t i = 0; i < (size_t)w * (size_t)h; i++)
+            resized[i] = PAPER;
+        if (state->pixels) {
+            int copy_w = state->width < w ? state->width : w;
+            int copy_h = state->height < h ? state->height : h;
+            for (int y = 0; y < copy_h; y++)
+                memcpy(resized + (size_t)y * (size_t)w,
+                       state->pixels + (size_t)y * (size_t)state->width,
+                       (size_t)copy_w * sizeof(*resized));
+            free(state->pixels);
+        }
+        state->pixels = resized;
+        state->width = w;
+        state->height = h;
+    }
     if (event->type == YASL_EVENT_PEN && state->down &&
         (event->action == YASL_PEN_DOWN || event->action == YASL_PEN_MOVE)) {
         double scale = yasl_surface_get_info(surface).scale;
-        stamp(pixels, state->width, state->height, event->x * scale, event->y * scale,
+        stamp(state->pixels, state->width, state->height, event->x * scale, event->y * scale,
             (1.5 + 12 * event->pen.pressure) * scale, event->pen.tool == YASL_PEN_ERASER);
     }
-    uint32_t *snapshot = malloc((size_t)state->width * state->height * sizeof(*snapshot));
-    assert(snapshot);
-    memcpy(snapshot, pixels, (size_t)state->width * state->height * sizeof(*snapshot));
-    assert(yasl_cpu_present(surface) == 0);
-    state->pixels = snapshot;
+    size_t stride = (size_t)frame.stride_bytes / sizeof(uint32_t);
+    for (int y = 0; y < h; y++)
+        memcpy(frame.pixels + (size_t)y * stride,
+               state->pixels + (size_t)y * (size_t)w,
+               (size_t)w * sizeof(uint32_t));
+    assert(yasl_cpu_commit(surface, NULL, 0) == 0);
 }
 
 static void drain(yasl_surface *surface, struct canvas_state *state)
@@ -151,6 +171,9 @@ int main(int argc, char **argv)
     XSetInputFocus(x, window, RevertToParent, CurrentTime);
     XSync(x, False);
     drain(surface, &app);
+    struct yasl_cpu_frame probe = {0};
+    assert(yasl_cpu_acquire(surface, &probe) == 0 && probe.pixels);
+    yasl_cpu_discard(surface);
     set_eraser_property(x);
     int pen_fd = connect_tool(argv[1]), eraser_fd = connect_tool(argv[2]);
     xf86ITEventMotion motion = {.header = {sizeof(motion), XF86IT_EVENT_MOTION}, .is_absolute = 1};

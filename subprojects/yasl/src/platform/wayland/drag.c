@@ -83,14 +83,24 @@ static void icon_show(struct wayland_display *c, const struct yasl_private_drag_
 static void drag_clear(struct wayland_display *c, bool ended)
 {
     struct conn_drag *d = &c->drag;
-    if (d->toplevel) {
-        if (ended)
+    if (ended) {
+        if (d->toplevel)
             xdg_toplevel_drag_v1_destroy(d->toplevel);
-        else
-            wl_proxy_destroy((struct wl_proxy *)d->toplevel);
+        if (d->source)
+            wl_data_source_destroy(d->source);
+    } else {
+        /* Destroy the data source first to end the drag before destroying the
+         * toplevel drag, avoiding an ongoing_drag protocol error. Skip wire
+         * requests on a lost display. */
+        if (d->source)
+            wl_data_source_destroy(d->source);
+        if (d->toplevel) {
+            if (!c->lost)
+                xdg_toplevel_drag_v1_destroy(d->toplevel);
+            else
+                wl_proxy_destroy((struct wl_proxy *)d->toplevel);
+        }
     }
-    if (d->source)
-        wl_data_source_destroy(d->source);
     icon_clear(&d->icon);
     *d = (struct conn_drag){0};
 }

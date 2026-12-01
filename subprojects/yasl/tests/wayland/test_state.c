@@ -118,7 +118,8 @@ int main(void)
     /* CPU presentation keeps its existing deferred ack with the SHM commit. */
     struct wayland_surface cpu = {.base.presenter = YASL_PRIVATE_PRESENTER_CPU};
     xdg_surface_configure(&cpu, (struct xdg_surface *)&cpu, 5678);
-    assert(cpu.has_pending_serial && cpu.want_draw);
+    assert(cpu.has_pending_serial && cpu.pending_serial == 5678 &&
+           cpu.size_pending && cpu.configured && cpu.want_draw);
 
     /* Version 1 sends mode changes without a following done event. */
     struct wl_output *output = (struct wl_output *)

@@ -1,219 +1,73 @@
 #define _GNU_SOURCE
 #include "common/backend.h"
+#include "common/desktop.h"
 #include "platform/freedesktop/dbus.h"
 #include "common/private_desktop.h"
 
 #include <assert.h>
-#include <fcntl.h>
-#include <limits.h>
-#include <pthread.h>
-#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <time.h>
-#include <unistd.h>
 
 #if YASL_HAS_DBUS
 #include <dbus/dbus.h>
+#include <pthread.h>
 #endif
 
-static void sleep_ms(int ms)
+static int mock_double_click_ms;
+
+static int get_mock_double_click_ms(const struct yasl_private_display *d)
 {
-    struct timespec ts = {.tv_sec = ms / 1000, .tv_nsec = (long)(ms % 1000) * 1000000L};
-    nanosleep(&ts, NULL);
-}
-
-static char *read_file(const char *path)
-{
-    FILE *f = fopen(path, "r");
-    if (!f) return NULL;
-    static char buf[16384];
-    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
-    fclose(f);
-    buf[n] = '\0';
-    return buf;
-}
-
-static void test_buffers(void)
-{
-    char exe[PATH_MAX], real[PATH_MAX];
-    size_t len = yasl_private_executable_path(NULL, 0);
-    assert(len > 0);
-    assert(yasl_private_executable_path(exe, len) == len);
-    assert(yasl_private_executable_path(exe, sizeof(exe)) == len && exe[len] == '\0');
-    assert(realpath("/proc/self/exe", real) && strcmp(exe, real) == 0);
-    /* A short buffer stays untouched. */
-    char small[4] = "abc";
-    assert(yasl_private_executable_path(small, sizeof(small)) == len);
-    assert(strcmp(small, "abc") == 0);
-    assert(yasl_private_executable_path(NULL, 8) == 0);
-
-    assert(yasl_private_resource_dir(exe, sizeof(exe)) == 0);
-
-    char locale[64];
-    setenv("LC_ALL", "", 1);
-    setenv("LC_CTYPE", "de_DE.UTF-8", 1);
-    setenv("LANG", "fr_FR.UTF-8", 1);
-    assert(yasl_private_default_locale(locale, sizeof(locale)) == 11);
-    assert(strcmp(locale, "de_DE.UTF-8") == 0);
-    unsetenv("LC_CTYPE");
-    assert(yasl_private_default_locale(locale, sizeof(locale)) == 11);
-    assert(strcmp(locale, "fr_FR.UTF-8") == 0);
-    unsetenv("LANG");
-    unsetenv("LC_ALL");
-    assert(yasl_private_default_locale(locale, sizeof(locale)) == 7);
-    assert(strcmp(locale, "C.UTF-8") == 0);
-}
-
-/* A fake xdg-open records its argument, signal state, and descriptors. */
-static void test_open_uri(const char *dir)
-{
-    char script[PATH_MAX], out[PATH_MAX];
-    snprintf(script, sizeof(script), "%s/xdg-open", dir);
-    snprintf(out, sizeof(out), "%s/opened", dir);
-    FILE *f = fopen(script, "w");
-    assert(f);
-    fprintf(f, "#!/bin/sh\n"
-               "{ printf '%%s\\n' \"$1\"; grep -E '^Sig(Blk|Ign)' /proc/self/status;\n"
-               "  ls /proc/$$/fd; } > '%s.tmp'\n"
-               "mv '%s.tmp' '%s'\n", out, out, out);
-    fclose(f);
-    assert(chmod(script, 0755) == 0);
-    const char *old_path = getenv("PATH");
-    char path[8192];
-    snprintf(path, sizeof(path), "%s:%s", dir, old_path ? old_path : "/usr/bin:/bin");
-    setenv("PATH", path, 1);
-
-    struct yasl_private_display display = {0};
-    assert(!yasl_private_display_open_uri(NULL, "https://example.com"));
-    assert(!yasl_private_display_open_uri(&display, NULL));
-    assert(!yasl_private_display_open_uri(&display, ""));
-    assert(!yasl_private_display_open_uri(&display, "example.com"));
-    assert(!yasl_private_display_open_uri(&display, "-x:option"));
-    assert(!yasl_private_display_open_uri(&display, "1http://example.com"));
-    assert(!yasl_private_display_open_uri(&display, "http://example.com/\n"));
-    assert(access(out, F_OK) != 0);
-
-    /* The opener must not inherit blocked or ignored signals or descriptors. */
-    sigset_t block, old_mask;
-    sigemptyset(&block);
-    sigaddset(&block, SIGUSR1);
-    pthread_sigmask(SIG_BLOCK, &block, &old_mask);
-    struct sigaction ignore = {.sa_handler = SIG_IGN}, old_pipe;
-    sigemptyset(&ignore.sa_mask);
-    sigaction(SIGPIPE, &ignore, &old_pipe);
-    int null = open("/dev/null", O_RDONLY);
-    int leaked = fcntl(null, F_DUPFD, 200);
-    assert(null >= 0 && leaked >= 200);
-    close(null);
-
-    const char *uri = "https://example.com/a b?c='d'&e=\"f\"";
-    assert(yasl_private_display_open_uri(&display, uri));
-    char *text = NULL;
-    for (int i = 0; i < 500 && !(text = read_file(out)); i++) sleep_ms(10);
-    assert(text);
-    char *line = strtok(text, "\n");
-    assert(line && strcmp(line, uri) == 0);
-    int fds = 0;
-    while ((line = strtok(NULL, "\n"))) {
-        if (strncmp(line, "Sig", 3) == 0) {
-            const char *mask = strchr(line, ':') + 1;
-            while (*mask == '\t' || *mask == ' ') mask++;
-            assert(strspn(mask, "0") == strlen(mask));
-        } else {
-            assert(atoi(line) != leaked);
-            fds++;
-        }
-    }
-    assert(fds >= 3);
-
-    close(leaked);
-    sigaction(SIGPIPE, &old_pipe, NULL);
-    pthread_sigmask(SIG_SETMASK, &old_mask, NULL);
-    unlink(out);
-    unlink(script);
-
-    /* Without xdg-open in PATH, nothing launches. */
-    setenv("PATH", dir, 1);
-    assert(!yasl_private_display_open_uri(&display, "https://example.com"));
-    if (old_path) setenv("PATH", old_path, 1);
-}
-
-/* The call starts the opener and returns. It must not wait for the opener to
- * finish, and the opener must still run. */
-static void test_open_uri_nonblocking(const char *root)
-{
-    char dir[PATH_MAX * 2], script[PATH_MAX * 2 + 32], out[PATH_MAX * 2 + 32];
-    snprintf(dir, sizeof(dir), "%s/slow", root);
-    assert(mkdir(dir, 0700) == 0);
-    snprintf(script, sizeof(script), "%s/xdg-open", dir);
-    snprintf(out, sizeof(out), "%s/opened", dir);
-    FILE *f = fopen(script, "w");
-    assert(f);
-    fprintf(f, "#!/bin/sh\nsleep 1\nprintf '%%s\\n' \"$1\" > '%s'\n", out);
-    fclose(f);
-    assert(chmod(script, 0755) == 0);
-    const char *old_path = getenv("PATH");
-    char saved[8192];
-    snprintf(saved, sizeof(saved), "%s", old_path ? old_path : "");
-    char path[sizeof(dir) + 16];
-    snprintf(path, sizeof(path), "%s:/usr/bin:/bin", dir);
-    setenv("PATH", path, 1);
-
-    struct yasl_private_display display = {0};
-    struct timespec start, end;
-    assert(clock_gettime(CLOCK_MONOTONIC, &start) == 0);
-    assert(yasl_private_display_open_uri(&display, "https://example.com/slow"));
-    assert(clock_gettime(CLOCK_MONOTONIC, &end) == 0);
-    long elapsed_ms = (end.tv_sec - start.tv_sec) * 1000L +
-                      (end.tv_nsec - start.tv_nsec) / 1000000L;
-    assert(elapsed_ms < 500);
-
-    char *text = NULL;
-    for (int i = 0; i < 500 && !(text = read_file(out)); i++) sleep_ms(10);
-    assert(text && strstr(text, "https://example.com/slow"));
-
-    if (saved[0]) setenv("PATH", saved, 1);
-    else unsetenv("PATH");
-    unlink(out);
-    unlink(script);
-    rmdir(dir);
+    (void)d;
+    return mock_double_click_ms;
 }
 
 static void test_appearance_fallback(void)
 {
+    const struct yasl_private_backend_ops ops = {
+        .display_double_click_ms = get_mock_double_click_ms,
+    };
+    struct yasl_private_display display = {.ops = &ops};
+
+    assert(yasl_get_appearance() == 0);
+    assert(yasl_get_double_click_ms() == YASL_PRIVATE_DOUBLE_CLICK_MS_DEFAULT);
     assert(yasl_private_display_double_click_ms(NULL) == YASL_PRIVATE_DOUBLE_CLICK_MS_DEFAULT);
+    mock_double_click_ms = 325;
+    assert(yasl_private_display_double_click_ms(&display) == 325);
+    mock_double_click_ms = 0;
+    assert(yasl_private_display_double_click_ms(&display) == YASL_PRIVATE_DOUBLE_CLICK_MS_DEFAULT);
+    mock_double_click_ms = -10;
+    assert(yasl_private_display_double_click_ms(&display) == YASL_PRIVATE_DOUBLE_CLICK_MS_DEFAULT);
+    mock_double_click_ms = 10001;
+    assert(yasl_private_display_double_click_ms(&display) == YASL_PRIVATE_DOUBLE_CLICK_MS_DEFAULT);
     assert(portal_double_click_ms() == 0);
-    struct yasl_private_display display = {0};
+
     assert(yasl_private_display_appearance(NULL) == 0);
     unsetenv("GTK_THEME");
+    assert(desktop_appearance() == 0);
     assert(yasl_private_display_appearance(&display) == 0);
     setenv("GTK_THEME", "Adwaita:dark", 1);
+    assert(desktop_appearance() == YASL_PRIVATE_APPEARANCE_DARK);
     assert(yasl_private_display_appearance(&display) == YASL_PRIVATE_APPEARANCE_DARK);
     setenv("GTK_THEME", "HighContrast", 1);
+    assert(desktop_appearance() == YASL_PRIVATE_APPEARANCE_HIGH_CONTRAST);
     assert(yasl_private_display_appearance(&display) == YASL_PRIVATE_APPEARANCE_HIGH_CONTRAST);
     setenv("GTK_THEME", "HighContrastInverse", 1);
+    assert(desktop_appearance() ==
+           (YASL_PRIVATE_APPEARANCE_HIGH_CONTRAST | YASL_PRIVATE_APPEARANCE_DARK));
     assert(yasl_private_display_appearance(&display) ==
            (YASL_PRIVATE_APPEARANCE_HIGH_CONTRAST | YASL_PRIVATE_APPEARANCE_DARK));
     unsetenv("GTK_THEME");
-    assert(!yasl_private_display_notify(NULL, "title", "body"));
-    assert(!yasl_private_display_notify(&display, NULL, "body"));
-    assert(!yasl_private_display_notify(&display, "title", "body"));
 }
 
 #if YASL_HAS_DBUS
 static dbus_int32_t fake_slot = -1;
 
-/* A fake notification server and Settings portal on a private bus. */
+/* Fake Settings portal on a private session bus. */
 struct fake_bus {
     DBusConnection *conn;
-    pthread_mutex_t lock;
-    char app[64], title[64], body[64], entry[64];
-    int notifications;
-    bool read_one;
-    bool kde;
+    _Atomic bool read_one;
+    _Atomic bool kde;
     _Atomic bool stop;
 };
 
@@ -269,55 +123,13 @@ static void reply_setting(DBusConnection *c, DBusMessage *msg, bool nested)
     dbus_message_unref(reply);
 }
 
-static void record_notify(struct fake_bus *fb, DBusMessage *msg)
-{
-    DBusMessageIter it, sub, entry, value;
-    const char *app, *icon, *title, *body, *hint;
-    dbus_uint32_t replaces;
-    dbus_int32_t expire;
-    assert(dbus_message_has_signature(msg, "susssasa{sv}i"));
-    dbus_message_iter_init(msg, &it);
-    dbus_message_iter_get_basic(&it, &app);
-    dbus_message_iter_next(&it);
-    dbus_message_iter_get_basic(&it, &replaces);
-    dbus_message_iter_next(&it);
-    dbus_message_iter_get_basic(&it, &icon);
-    dbus_message_iter_next(&it);
-    dbus_message_iter_get_basic(&it, &title);
-    dbus_message_iter_next(&it);
-    dbus_message_iter_get_basic(&it, &body);
-    dbus_message_iter_next(&it);
-    dbus_message_iter_next(&it);
-    dbus_message_iter_recurse(&it, &sub);
-    dbus_message_iter_recurse(&sub, &entry);
-    dbus_message_iter_get_basic(&entry, &hint);
-    assert(strcmp(hint, "desktop-entry") == 0);
-    dbus_message_iter_next(&entry);
-    dbus_message_iter_recurse(&entry, &value);
-    const char *desktop_entry;
-    dbus_message_iter_get_basic(&value, &desktop_entry);
-    dbus_message_iter_next(&it);
-    dbus_message_iter_get_basic(&it, &expire);
-    assert(replaces == 0 && expire == -1 && icon[0] == '\0');
-
-    pthread_mutex_lock(&fb->lock);
-    snprintf(fb->app, sizeof(fb->app), "%s", app);
-    snprintf(fb->title, sizeof(fb->title), "%s", title);
-    snprintf(fb->body, sizeof(fb->body), "%s", body);
-    snprintf(fb->entry, sizeof(fb->entry), "%s", desktop_entry);
-    fb->notifications++;
-    pthread_mutex_unlock(&fb->lock);
-}
-
 static void *serve(void *ud)
 {
     struct fake_bus *fb = ud;
     while (!fb->stop && dbus_connection_read_write(fb->conn, 50)) {
         DBusMessage *msg;
         while ((msg = dbus_connection_pop_message(fb->conn))) {
-            if (dbus_message_is_method_call(msg, "org.freedesktop.Notifications", "Notify")) {
-                record_notify(fb, msg);
-            } else if (dbus_message_is_method_call(msg, "org.freedesktop.portal.Settings", "ReadOne")) {
+            if (dbus_message_is_method_call(msg, "org.freedesktop.portal.Settings", "ReadOne")) {
                 if (fb->read_one) {
                     reply_setting(fb->conn, msg, false);
                 } else {
@@ -350,43 +162,28 @@ static void test_bus(const char *address)
     DBusError err;
     dbus_error_init(&err);
     struct fake_bus fb = {.read_one = true};
-    pthread_mutex_init(&fb.lock, NULL);
     fb.conn = dbus_connection_open_private(address, &err);
     assert(fb.conn && dbus_bus_register(fb.conn, &err));
     assert(dbus_connection_allocate_data_slot(&fake_slot));
     assert(dbus_connection_set_data(fb.conn, fake_slot, &fb, NULL));
-    assert(dbus_bus_request_name(fb.conn, "org.freedesktop.Notifications", 0, &err) ==
-           DBUS_REQUEST_NAME_REPLY_PRIMARY_OWNER);
     assert(dbus_bus_request_name(fb.conn, "org.freedesktop.portal.Desktop", 0, &err) ==
            DBUS_REQUEST_NAME_REPLY_PRIMARY_OWNER);
     pthread_t thread;
     assert(pthread_create(&thread, NULL, serve, &fb) == 0);
 
-    struct yasl_private_display display = {.app_id = "org.example.Test"};
-    assert(yasl_private_display_notify(&display, "Build done", NULL));
-    for (int i = 0; i < 500; i++) {
-        pthread_mutex_lock(&fb.lock);
-        int n = fb.notifications;
-        pthread_mutex_unlock(&fb.lock);
-        if (n) break;
-        sleep_ms(10);
-    }
-    pthread_mutex_lock(&fb.lock);
-    assert(fb.notifications == 1);
-    assert(strcmp(fb.app, "org.example.Test") == 0);
-    assert(strcmp(fb.entry, "org.example.Test") == 0);
-    assert(strcmp(fb.title, "Build done") == 0 && fb.body[0] == '\0');
-    pthread_mutex_unlock(&fb.lock);
+    struct yasl_private_display display = {0};
 
-    /* Portal settings win over GTK_THEME, through ReadOne or the older Read. */
+    /* Portal settings override GTK_THEME through ReadOne or the older Read method. */
     setenv("GTK_THEME", "Adwaita", 1);
     uint32_t want = YASL_PRIVATE_APPEARANCE_DARK | YASL_PRIVATE_APPEARANCE_HIGH_CONTRAST;
+    assert(desktop_appearance() == want);
     assert(yasl_private_display_appearance(&display) == want);
     fb.read_one = false;
+    assert(desktop_appearance() == want);
     assert(yasl_private_display_appearance(&display) == want);
     unsetenv("GTK_THEME");
 
-    /* Concurrent callers share one connection and one result. */
+    /* Concurrent callers share one connection and receive the same result. */
     struct read_worker workers[3] = {{.ok = true}, {.ok = true}, {.ok = true}};
     pthread_t threads[3];
     for (int i = 0; i < 3; i++)
@@ -396,7 +193,7 @@ static void test_bus(const char *address)
         assert(workers[i].ok);
     }
 
-    /* A KDE value, sent as a string, wins over the GNOME key. */
+    /* A KDE string value overrides the GNOME integer key. */
     assert(portal_double_click_ms() == 333);
     fb.kde = true;
     assert(portal_double_click_ms() == 250);
@@ -408,23 +205,16 @@ static void test_bus(const char *address)
     dbus_connection_close(fb.conn);
     dbus_connection_unref(fb.conn);
     dbus_connection_free_data_slot(&fake_slot);
-    pthread_mutex_destroy(&fb.lock);
 }
 #endif
 
 int main(void)
 {
-    char dir[] = "/tmp/yasl-desktop-XXXXXX";
-    assert(mkdtemp(dir));
-    test_buffers();
-    test_open_uri(dir);
-    test_open_uri_nonblocking(dir);
-
-    /* Hide the session bus so that desktop services fall back. */
+    /* Hide the session bus so desktop appearance and double-click queries use fallbacks. */
     char *address = getenv("DBUS_SESSION_BUS_ADDRESS");
     address = address ? strdup(address) : NULL;
     unsetenv("DBUS_SESSION_BUS_ADDRESS");
-    setenv("XDG_RUNTIME_DIR", dir, 1);
+    unsetenv("XDG_RUNTIME_DIR");
     test_appearance_fallback();
 #if YASL_HAS_DBUS
     if (address) {
@@ -435,7 +225,6 @@ int main(void)
     }
 #endif
     free(address);
-    rmdir(dir);
     printf("Desktop tests passed.\n");
     return 0;
 }

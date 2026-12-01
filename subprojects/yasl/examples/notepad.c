@@ -14,7 +14,7 @@
  * - Zoom In / Out / Reset (Ctrl+=, Ctrl+-, Ctrl+0)
  * - Mouse selection with click, drag, double-click (word), triple-click (line)
  * - Quit (Ctrl+Q) without a prompt to save changes
- * - Real-time asynchronous background stats via a worker and yasl_wake()
+ * - Real-time asynchronous background stats via a worker thread
  */
 
 #define _DEFAULT_SOURCE
@@ -385,7 +385,6 @@ static void *worker_thread(void *arg)
         ed->stats.chars = char_count;
         ed->stats_generation++;
         pthread_mutex_unlock(&ed->worker_mutex);
-        yasl_wake();
     }
     return NULL;
 }
@@ -685,22 +684,24 @@ static int find_word_next(const char *line, int col)
 }
 
 /* Drawing primitives */
-static void fill_rect(uint32_t *pixels, int w, int h, int rx, int ry, int rw, int rh, uint32_t col)
+static void fill_rect(const struct yasl_cpu_frame *cf, int rx, int ry, int rw, int rh, uint32_t col)
 {
+    int w = cf->pixel_width, h = cf->pixel_height;
+    int stride = cf->stride_bytes / (int)sizeof(uint32_t);
     int x0 = rx < 0 ? 0 : rx;
     int y0 = ry < 0 ? 0 : ry;
     int x1 = rx + rw > w ? w : rx + rw;
     int y1 = ry + rh > h ? h : ry + rh;
 
     for (int y = y0; y < y1; y++) {
-        uint32_t *row = pixels + (size_t)y * w;
+        uint32_t *row = cf->pixels + (size_t)y * (size_t)stride;
         for (int x = x0; x < x1; x++) {
             row[x] = col;
         }
     }
 }
 
-static void draw_char(uint32_t *pixels, int w, int h, int px, int py, char c, uint32_t col, int scale)
+static void draw_char(const struct yasl_cpu_frame *cf, int px, int py, char c, uint32_t col, int scale)
 {
     if (c < 32 || c > 126) c = ' ';
     const uint8_t *glyph = font8x8[c - 32];
@@ -709,16 +710,16 @@ static void draw_char(uint32_t *pixels, int w, int h, int px, int py, char c, ui
         uint8_t row = glyph[y];
         for (int x = 0; x < 8; x++) {
             if (row & (0x80 >> x)) {
-                fill_rect(pixels, w, h, px + x * scale, py + y * scale, scale, scale, col);
+                fill_rect(cf, px + x * scale, py + y * scale, scale, scale, col);
             }
         }
     }
 }
 
-static void draw_string(uint32_t *pixels, int w, int h, int px, int py, const char *str, uint32_t col, int scale)
+static void draw_string(const struct yasl_cpu_frame *cf, int px, int py, const char *str, uint32_t col, int scale)
 {
     while (*str) {
-        draw_char(pixels, w, h, px, py, *str, col, scale);
+        draw_char(cf, px, py, *str, col, scale);
         px += 8 * scale;
         str++;
     }
@@ -1471,9 +1472,19 @@ static void on_event(struct editor *ed, const yasl_event *ev)
 
 static void editor_render(struct editor *ed)
 {
-    int w, h;
-    uint32_t *pix = yasl_cpu_pixels(ed->surface, &w, &h);
-    if (!pix) return;
+    struct yasl_cpu_frame cf;
+    int rc = yasl_cpu_acquire(ed->surface, &cf);
+    if (rc == -EAGAIN) {
+        yasl_surface_request_frame(ed->surface);
+        return;
+    }
+    if (rc < 0) {
+        fprintf(stderr, "Could not acquire CPU frame\n");
+        ed->failed = true;
+        ed->running = false;
+        return;
+    }
+    int w = cf.pixel_width, h = cf.pixel_height;
 
     double display_scale = yasl_surface_get_info(ed->surface).scale;
     int scale = (display_scale >= 2.0 ? 2 : 1) + ed->zoom_offset;
@@ -1499,15 +1510,15 @@ static void editor_render(struct editor *ed)
     uint32_t caret_col = 0xfff38ba8;
     uint32_t status_accent = 0xffa6e3a1;
 
-    fill_rect(pix, w, h, 0, 0, w, h, bg_main);
+    fill_rect(&cf, 0, 0, w, h, bg_main);
 
-    fill_rect(pix, w, h, 0, 0, w, header_h, bg_header);
+    fill_rect(&cf, 0, 0, w, header_h, bg_header);
     char header_str[256];
     snprintf(header_str, sizeof(header_str),
              "^N New  ^O Open  ^S Save  ^F Find  ^H Repl  ^G Goto  ^Z Undo  F5 Time  ^W Wrap");
-    draw_string(pix, w, h, 12 * scale, 6 * scale, header_str, text_header, scale);
+    draw_string(&cf, 12 * scale, 6 * scale, header_str, text_header, scale);
 
-    fill_rect(pix, w, h, 0, header_h, gutter_w, h - header_h - status_h, bg_gutter);
+    fill_rect(&cf, 0, header_h, gutter_w, h - header_h - status_h, bg_gutter);
 
     /* Clamp the scroll so the caret stays visible. */
     int visible_lines = (h - header_h - status_h) / line_h;
@@ -1531,7 +1542,7 @@ static void editor_render(struct editor *ed)
 
     int active_line_y = header_h + (ed->cursor_row - ed->scroll_y) * line_h;
     if (active_line_y >= header_h && active_line_y < h - status_h) {
-        fill_rect(pix, w, h, gutter_w, active_line_y, w - gutter_w, line_h, bg_active_line);
+        fill_rect(&cf, gutter_w, active_line_y, w - gutter_w, line_h, bg_active_line);
     }
 
     for (int i = 0; i < visible_lines; i++) {
@@ -1542,7 +1553,7 @@ static void editor_render(struct editor *ed)
 
         char num_buf[16];
         snprintf(num_buf, sizeof(num_buf), "%3d", line_idx + 1);
-        draw_string(pix, w, h, 8 * scale, y, num_buf, text_gutter, scale);
+        draw_string(&cf, 8 * scale, y, num_buf, text_gutter, scale);
 
         const char *line_text = ed->lines[line_idx];
         int text_x = gutter_w + 8 * scale;
@@ -1551,9 +1562,9 @@ static void editor_render(struct editor *ed)
         while (line_text[col] && col - ed->scroll_x < visible_cols + 1) {
             int char_x = text_x + (col - ed->scroll_x) * char_w;
             if (is_char_selected(ed, line_idx, col)) {
-                fill_rect(pix, w, h, char_x, header_h + i * line_h, char_w, line_h, bg_selection);
+                fill_rect(&cf, char_x, header_h + i * line_h, char_w, line_h, bg_selection);
             }
-            draw_char(pix, w, h, char_x, y, line_text[col], text_fg, scale);
+            draw_char(&cf, char_x, y, line_text[col], text_fg, scale);
             col++;
         }
     }
@@ -1562,13 +1573,13 @@ static void editor_render(struct editor *ed)
         int caret_x = gutter_w + 8 * scale + (ed->cursor_col - ed->scroll_x) * char_w;
         if (caret_x >= gutter_w && caret_x < w) {
             int caret_y = active_line_y + 3 * scale;
-            fill_rect(pix, w, h, caret_x, caret_y, 2 * scale, 10 * scale, caret_col);
+            fill_rect(&cf, caret_x, caret_y, 2 * scale, 10 * scale, caret_col);
         }
     }
 
     int status_y = h - status_h;
     if (ed->prompt != PROMPT_NONE) {
-        fill_rect(pix, w, h, 0, status_y, w, status_h, bg_prompt);
+        fill_rect(&cf, 0, status_y, w, status_h, bg_prompt);
         const char *prompt_label = ed->prompt == PROMPT_OPEN ? "Open File: " :
                                    ed->prompt == PROMPT_SAVE ? "Save As: " :
                                    ed->prompt == PROMPT_FIND ? "Find: " :
@@ -1578,9 +1589,9 @@ static void editor_render(struct editor *ed)
                                    "Save changes before exit? (y/n/esc): ";
         char prompt_disp[350];
         snprintf(prompt_disp, sizeof(prompt_disp), "%s%s_", prompt_label, ed->prompt_buf);
-        draw_string(pix, w, h, 12 * scale, status_y + 6 * scale, prompt_disp, 0xfffab387, scale);
+        draw_string(&cf, 12 * scale, status_y + 6 * scale, prompt_disp, 0xfffab387, scale);
     } else {
-        fill_rect(pix, w, h, 0, status_y, w, status_h, bg_status);
+        fill_rect(&cf, 0, status_y, w, status_h, bg_status);
 
         char status_left[160];
         if (ed->status_msg[0] && (yasl_time_ns() - ed->status_msg_time < 3000000000ull)) {
@@ -1592,19 +1603,19 @@ static void editor_render(struct editor *ed)
             snprintf(status_left, sizeof(status_left), "Ln %d, Col %d   Lines: %d   Words: %d   Chars: %d",
                      ed->cursor_row + 1, ed->cursor_col + 1, ed->line_count, stats.words, stats.chars);
         }
-        draw_string(pix, w, h, 12 * scale, status_y + 6 * scale, status_left, text_status, scale);
+        draw_string(&cf, 12 * scale, status_y + 6 * scale, status_left, text_status, scale);
 
         char status_right[96];
         snprintf(status_right, sizeof(status_right), "%s  [Wrap:%s]  [0%% CPU]",
                  ed->is_modified ? "[Modified]" : "[Saved]",
                  ed->word_wrap ? "ON" : "OFF");
         int right_w = (int)strlen(status_right) * char_w;
-        draw_string(pix, w, h, w - right_w - 12 * scale, status_y + 6 * scale, status_right,
+        draw_string(&cf, w - right_w - 12 * scale, status_y + 6 * scale, status_right,
                     ed->is_modified ? 0xfffab387 : status_accent, scale);
     }
 
-    if (yasl_cpu_present(ed->surface) < 0) {
-        fprintf(stderr, "Could not present CPU image\n");
+    if (yasl_cpu_commit(ed->surface, NULL, 0) < 0) {
+        fprintf(stderr, "Could not commit CPU frame\n");
         ed->failed = true;
         ed->running = false;
         return;
@@ -1686,6 +1697,21 @@ int main(int argc, char **argv)
     editor_update_ime(&ed);
     editor_render(&ed);
     if (smoke_test) {
+        uint64_t deadline = yasl_time_ns() + 5000000000ull;
+        while (ed.dirty && ed.running && !ed.failed && yasl_time_ns() < deadline) {
+            yasl_event ev;
+            int result = yasl_wait_event(&ev, 20);
+            if (result < 0) {
+                ed.failed = true;
+                break;
+            }
+            if (result > 0)
+                on_event(&ed, &ev);
+            if (ed.dirty)
+                editor_render(&ed);
+        }
+        if (ed.dirty)
+            ed.failed = true;
         editor_shutdown(&ed);
         yasl_surface_destroy(ed.surface);
         yasl_shutdown();

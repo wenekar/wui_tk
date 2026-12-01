@@ -15,5 +15,4 @@ bool yasl_public_connected(yasl_surface *);
 bool yasl_public_fail(int error);
 int yasl_public_status(bool success);
 int yasl_public_error(int error);
-void yasl_private_surface_notify_refresh(struct yasl_surface *);
 #endif

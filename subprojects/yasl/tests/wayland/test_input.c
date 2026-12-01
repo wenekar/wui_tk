@@ -117,7 +117,6 @@ int main(void)
     struct wayland_surface w = {0};
     struct seat seat = {.ime_focus = &w};
     w.base.text_input_active = true;
-    wayland_surface_set_callbacks(&w, NULL, NULL);
     for (int i = 0; i < 600; i++) {
         char text[32];
         snprintf(text, sizeof(text), "commit-%d", i);

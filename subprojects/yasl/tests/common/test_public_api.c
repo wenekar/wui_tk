@@ -33,30 +33,35 @@ int main(void)
     assert(yasl_surface_request(NULL, YASL_REQUEST_MAXIMIZE) == -ENODEV);
     assert(yasl_surface_request(fake, (enum yasl_request)9) == -ENODEV);
     assert(yasl_surface_request_size(NULL, 10, 10) == -ENODEV);
+    assert(yasl_surface_request_frame(NULL) == -ENODEV);
     assert(yasl_surface_set_cursor(NULL, YASL_CURSOR_ARROW) == -ENODEV);
-    assert(yasl_surface_set_pacing(NULL, YASL_PACING_CONTINUOUS) == -ENODEV);
     assert(yasl_surface_set_text_input(NULL, NULL) == -ENODEV);
-    assert(yasl_surface_begin_move_resize(NULL, 0) == -ENODEV);
     assert(yasl_surface_set_titlebar_areas(NULL, NULL, 0) == -ENODEV);
     assert(yasl_surface_set_titlebar_style(NULL, YASL_TITLEBAR_TRANSPARENT) == -ENODEV);
-    assert(yasl_surface_show_window_menu(NULL, 1, 1) == -ENODEV);
-    assert(yasl_surface_bell(NULL) == -ENODEV);
     assert(yasl_surface_set_background_color(NULL, 0) == -ENODEV);
     assert(yasl_surface_set_background_color(fake, 0) == -ENODEV);
+    assert(yasl_surface_set_drop_types(NULL, NULL, 0) == -ENODEV);
     assert(yasl_surface_place_under_pointer(NULL, 1, 1) == -ENODEV);
+    int px = 0, py = 0;
+    double sx = 0, sy = 0;
+    assert(yasl_surface_get_position(NULL, &px, &py) == -ENODEV);
+    assert(yasl_surface_get_position(fake, &px, &py) == -ENODEV);
+    assert(yasl_surface_client_to_screen(NULL, 1, 2, &sx, &sy) == -ENODEV);
+    assert(yasl_surface_client_to_screen(fake, 1, 2, &sx, &sy) == -ENODEV);
     assert(yasl_drag_carry(NULL, 1, 1) == -ENODEV);
     assert(yasl_drag_start(NULL, NULL) == -ENODEV);
     assert(yasl_drag_cancel() == -ENODEV);
     assert(yasl_clipboard_set(YASL_CLIPBOARD, "x") == -ENODEV);
     assert(yasl_clipboard_set(YASL_PRIMARY, NULL) == -ENODEV);
     assert(yasl_clipboard_request(NULL, YASL_CLIPBOARD) == -ENODEV);
-    assert(yasl_notify("title", NULL) == -ENODEV);
-    assert(yasl_cpu_present(NULL) == -ENODEV);
     struct yasl_cpu_frame cpu_frame = {.pixel_width = 7};
     assert(yasl_cpu_acquire(NULL, NULL) == -ENODEV);
     assert(yasl_cpu_acquire(NULL, &cpu_frame) == -ENODEV && cpu_frame.pixel_width == 0);
+    assert(yasl_cpu_acquire(fake, &cpu_frame) == -ENODEV && cpu_frame.pixel_width == 0);
     assert(yasl_cpu_commit(NULL, NULL, 0) == -ENODEV);
+    assert(yasl_cpu_commit(fake, NULL, 0) == -ENODEV);
     yasl_cpu_discard(NULL);
+    yasl_cpu_discard(fake);
     assert(yasl_gl_set_swap_interval(NULL, 1) == -ENODEV);
     assert(yasl_gl_present(NULL) == -ENODEV);
     assert(yasl_gl_make_current(fake) == -ENODEV);
@@ -69,25 +74,24 @@ int main(void)
 
     /* Queries name their fallbacks. */
     assert(yasl_surface_get_userdata(NULL) == NULL && yasl_surface_get_userdata(fake) == NULL);
+    assert(yasl_surface_frame_interval_ns(NULL) == 0 && yasl_surface_frame_interval_ns(fake) == 0);
     struct yasl_surface_info info = yasl_surface_get_info(NULL);
     assert(info.width == 0 && info.height == 0 && info.pixel_width == 0 && info.pixel_height == 0 &&
            info.scale == 1.0 && info.state == 0);
     info = yasl_surface_get_info(fake);
     assert(info.width == 0 && info.pixel_height == 0 && info.scale == 1.0);
-    int w = 7, h = 7;
-    assert(!yasl_cpu_pixels(NULL, &w, &h) && errno == ENODEV && w == 0 && h == 0);
-    assert(!yasl_cpu_pixels(NULL, NULL, NULL) && errno == ENODEV);
     struct yasl_native native = {.x11_window = 7};
     assert(yasl_surface_get_native(NULL, NULL) == -EINVAL);
     assert(yasl_surface_get_native(NULL, &native) == -ENODEV && native.x11_window == 0);
+    struct yasl_monitor_info monitor;
+    assert(yasl_get_monitor_count() == 0);
+    assert(yasl_get_monitor(0, &monitor) == -ENOTSUP);
+    assert(yasl_get_primary_monitor(NULL) == -EINVAL);
+    assert(yasl_get_primary_monitor(&monitor) == -ENOTSUP);
 
-    assert(yasl_post_user_event(NULL, 1, NULL, 0, NULL) == -ENODEV);
-
-    /* Waiting needs a display; yasl_wake with no display does nothing and does not crash. */
+    /* Waiting requires a display. */
     yasl_event e = {.type = YASL_EVENT_QUIT};
     assert(yasl_wait_event(&e, 0) == -ENODEV && e.type == YASL_EVENT_NONE);
-    yasl_wake();
-    yasl_wake();
     assert(yasl_shutdown() == 0);
 
     /* The event clock never runs backwards. */
@@ -98,13 +102,6 @@ int main(void)
         assert(now >= last);
         last = now;
     }
-
-    /* yasl_open_uri rejects bad URIs without opening anything. */
-    assert(yasl_open_uri(NULL) == -EINVAL);
-    assert(yasl_open_uri("") == -EINVAL);
-    assert(yasl_open_uri("no-colon") == -EINVAL);
-    assert(yasl_open_uri("1http://x") == -EINVAL);
-    assert(yasl_open_uri("http://x\n") == -EINVAL);
 
     /* yasl_drop_next_path walks a text/uri-list: local file lines only, comments skipped. */
     static const char uris[] =
@@ -119,27 +116,5 @@ int main(void)
     assert(yasl_drop_next_path(NULL, out, sizeof out) == 0);
     const char *fresh = uris;
     assert(yasl_drop_next_path(&fresh, NULL, 1) == 0 && fresh == uris);
-
-    /* yasl_get_system_string: length first, the NUL only when the capacity exceeds it. */
-    char path[4096], full[4096], locale[64];
-    size_t n = yasl_get_system_string(YASL_EXECUTABLE_PATH, NULL, 0);
-    assert(n > 0 && n < sizeof full);
-    assert(yasl_get_system_string(YASL_EXECUTABLE_PATH, full, sizeof full) == n && strlen(full) == n);
-    memset(path, 'x', sizeof path);
-    assert(yasl_get_system_string(YASL_EXECUTABLE_PATH, path, n) == n && path[n - 1] == 'x' &&
-           path[n] == 'x');
-    assert(yasl_get_system_string(YASL_EXECUTABLE_PATH, path, n - 1) == n && path[n - 2] == 'x' &&
-           path[n] == 'x');
-    assert(yasl_get_system_string(YASL_EXECUTABLE_PATH, path, n + 1) == n && path[n] == '\0' &&
-           !strcmp(path, full));
-    size_t ln = yasl_get_system_string(YASL_LOCALE, locale, sizeof locale);
-    assert(ln > 0 && ln < sizeof locale && strlen(locale) == ln && !strpbrk(locale, ".@"));
-    assert(yasl_get_system_string(YASL_LOCALE, NULL, 16) == 0 && errno == EINVAL);
-    assert(yasl_get_system_string((enum yasl_system_string)9, locale, sizeof locale) == 0 &&
-           errno == EINVAL);
-#if defined(__linux__)
-    errno = 0;
-    assert(yasl_get_system_string(YASL_RESOURCE_DIR, path, sizeof path) == 0 && errno == ENOTSUP);
-#endif
     return 0;
 }

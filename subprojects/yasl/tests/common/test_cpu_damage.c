@@ -129,6 +129,40 @@ static void test_rect_fully_negative_is_skipped(void)
     assert(l.n == 0);
 }
 
+static void test_damage_clip(void)
+{
+    struct yasl_private_vector2i size = {100, 80};
+    list in = {0}, out = {0};
+
+    assert(!yasl_private_damage_clip(NULL, size, &out));
+    assert(!yasl_private_damage_clip(&in, size, NULL));
+    assert(!yasl_private_damage_clip(&in, (struct yasl_private_vector2i){0, 80}, &out));
+    in.n = -2;
+    assert(!yasl_private_damage_clip(&in, size, &out));
+    in.n = YASL_PRIVATE_DAMAGE_MAX + 1;
+    assert(!yasl_private_damage_clip(&in, size, &out));
+    in.n = 1;
+    in.rects[0] = (rect){0, 0, -1, 1};
+    assert(!yasl_private_damage_clip(&in, size, &out));
+
+    in.n = 4;
+    in.rects[0] = (rect){-10, -10, 30, 30};
+    in.rects[1] = (rect){90, 70, INT_MAX, INT_MAX};
+    in.rects[2] = (rect){INT_MAX, INT_MAX, INT_MAX, INT_MAX};
+    in.rects[3] = (rect){INT_MIN, INT_MIN, INT_MAX, INT_MAX};
+    assert(yasl_private_damage_clip(&in, size, &out));
+    assert(out.n == 2 && out.rects[0].x == 0 && out.rects[0].y == 0 &&
+           out.rects[0].width == 20 && out.rects[0].height == 20);
+    assert(out.rects[1].x == 90 && out.rects[1].y == 70 &&
+           out.rects[1].width == 10 && out.rects[1].height == 10);
+    assert(in.n == 4 && in.rects[0].x == -10);
+
+    in.n = -1;
+    assert(yasl_private_damage_clip(&in, size, &out) && out.n == -1);
+    in.n = 0;
+    assert(yasl_private_damage_clip(&in, size, &out) && out.n == 0);
+}
+
 int main(void)
 {
     test_two_presents_keep_both();
@@ -140,5 +174,6 @@ int main(void)
     test_rect_straddling_origin_is_clipped();
     test_rect_past_int_max_is_clipped();
     test_rect_fully_negative_is_skipped();
+    test_damage_clip();
     return 0;
 }

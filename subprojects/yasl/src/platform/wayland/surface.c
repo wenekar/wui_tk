@@ -81,14 +81,42 @@ static void display_ready(void *ud, int fd, short revents)
     (void)ud; (void)fd; (void)revents;
 }
 
+static void display_flush_surfaces(struct wayland_display *c)
+{
+    for (struct wayland_surface *w = c->surfaces, *next; w; w = next) {
+        next = w->conn_next;
+        if (w->closed || w->destroyed || w->direct_acquired)
+            continue;
+        if (w->configured && w->size_pending &&
+            w->base.presenter == YASL_PRIVATE_PRESENTER_CPU) {
+            if (apply_pending_geometry(w) < 0) {
+                surface_fail(w);
+                continue;
+            }
+        }
+        /* Defer CPU REFRESH until the surface is configured and has a free SHM
+         * buffer so yasl_cpu_acquire succeeds immediately. */
+        if (w->want_draw && w->configured && !w->closed && !w->destroyed &&
+            w->base.presenter == YASL_PRIVATE_PRESENTER_CPU &&
+            buffer_pick_free_index(w->buffers, w->cur) >= 0) {
+            w->want_draw = false;
+            yasl_private_surface_notify_refresh(&w->base);
+        }
+    }
+}
+
 static void display_arm(struct wayland_display *c)
 {
-    while (!c->reading && wl_display_prepare_read(c->wl) != 0) {
+    while (!c->lost && !c->reading && wl_display_prepare_read(c->wl) != 0) {
         if (wl_display_dispatch_pending(c->wl) < 0) {
             display_lose(c);
             return;
         }
+        if (!c->lost)
+            display_flush_surfaces(c);
     }
+    if (c->lost)
+        return;
     c->reading = true;
     short events = POLLIN;
     if (wl_display_flush(c->wl) < 0) {
@@ -99,21 +127,13 @@ static void display_arm(struct wayland_display *c)
         }
         events |= POLLOUT;
     }
-    yasl_loop_set_fd_events(c->loop, c->watch, events);
+    if (c->loop && c->watch > 0)
+        yasl_loop_set_fd_events(c->loop, c->watch, events);
 }
 
-/* A draw that cannot proceed now, for want of a buffer or a configure, is not
- * work: the release or configure that unblocks it schedules it again. */
-static bool display_has_immediate_work(const struct wayland_display *c)
-{
-    for (const struct wayland_surface *w = c->surfaces; w; w = w->conn_next)
-        if (surface_draw_ready(w))
-            return true;
-    return false;
-}
-
-/* Before the wait: dispatch what libwayland already holds, draw due surfaces,
- * and arm the read. While lost, only the reconnect timer runs. */
+/* Before the wait: dispatch what libwayland already holds, flush pending
+ * geometry and redraw notifications, and arm the read. While lost, only the
+ * reconnect timer runs. */
 bool wayland_display_prepare(struct wayland_display *c)
 {
     if (c->lost)
@@ -126,13 +146,12 @@ bool wayland_display_prepare(struct wayland_display *c)
         wayland_display_flush(c);
     if (!c->lost)
         display_arm(c);
-    bool ready = !c->lost && display_has_immediate_work(c);
     display_leave(c);
-    return ready;
+    return false;
 }
 
 /* After the wait, before any callback: finish the read prepare armed, so
- * callbacks may do roundtrips, and dispatch what it brought. */
+ * callbacks can run roundtrips, and dispatch what it brought. */
 void wayland_display_check(struct wayland_display *c)
 {
     if (!c->reading)
@@ -153,6 +172,8 @@ void wayland_display_check(struct wayland_display *c)
     if (!c->lost && (wl_display_dispatch_pending(c->wl) < 0 ||
                      (revents & (POLLERR | POLLHUP | POLLNVAL))))
         display_lose(c);
+    if (!c->lost)
+        display_flush_surfaces(c);
     display_leave(c);
 }
 
@@ -169,10 +190,7 @@ void wayland_display_flush(struct wayland_display *c)
     if (!c || c->lost)
         return;
     c->depth++;
-    for (struct wayland_surface *w = c->surfaces, *next; w; w = next) {
-        next = w->conn_next;
-        surface_draw_frame(w);
-    }
+    display_flush_surfaces(c);
     wayland_conn_flush(c);
     display_leave(c);
 }
@@ -198,8 +216,8 @@ static void connection_release(struct wayland_display *c)
     RELEASE(cursor_shape_mgr, wp_cursor_shape_manager_v1_destroy);
     RELEASE(relative_pointer_mgr, zwp_relative_pointer_manager_v1_destroy);
     RELEASE(pointer_constraints, zwp_pointer_constraints_v1_destroy);
-    RELEASE(system_bell, xdg_system_bell_v1_destroy);
     RELEASE(cursor_theme, wl_cursor_theme_destroy);
+    RELEASE(cursor_theme_name, free);
     RELEASE(tablet_mgr, zwp_tablet_manager_v2_destroy);
     RELEASE(text_input_mgr, zwp_text_input_manager_v3_destroy);
     RELEASE(tearing_mgr, wp_tearing_control_manager_v1_destroy);
@@ -235,6 +253,9 @@ static bool connection_open(struct wayland_display *c)
     wl_registry_add_listener(c->registry, &registry_listener, c);
     if (wl_display_roundtrip(c->wl) < 0 || !c->compositor || !c->shm || !c->wm_base)
         return false;
+    /* Collect initial output modes and seat capabilities emitted after binding globals. */
+    if (wl_display_roundtrip(c->wl) < 0)
+        return false;
     surface_init_cursor(c);
     if (c->loop) {
         c->watch = yasl_loop_add_fd(c->loop, wl_display_get_fd(c->wl), POLLIN, display_ready, c);
@@ -262,8 +283,12 @@ static void display_rebuild(struct wayland_display *c)
     for (struct wayland_surface *w = c->surfaces; w && !c->lost; w = w->conn_next)
         if (!w->closed && w->base.pointer_mode == YASL_PRIVATE_POINTER_RELATIVE)
             surface_lock_preferred(w);
-    for (struct wayland_surface *w = c->surfaces; w && !c->lost; w = w->conn_next)
-        if (!w->closed) yasl_private_surface_notify_refresh(&w->base);
+    for (struct wayland_surface *w = c->surfaces; w && !c->lost; w = w->conn_next) {
+        if (!w->closed) {
+            w->want_draw = false;
+            yasl_private_surface_notify_refresh(&w->base);
+        }
+    }
 }
 
 static uint64_t reconnect_tick(void *ud, yasl_private_timer_id id, uint64_t interval_ns)
@@ -349,7 +374,7 @@ uint32_t wayland_display_caps(const struct wayland_display *c)
 {
     if (!c) return 0;
     uint32_t caps = YASL_PRIVATE_CAP_POPUPS | YASL_PRIVATE_CAP_CSD |
-        YASL_PRIVATE_CAP_FRAME_PACING | YASL_PRIVATE_CAP_NATIVE_GRAPHICS;
+        YASL_PRIVATE_CAP_NATIVE_GRAPHICS;
     if (c->tablet_mgr) caps |= YASL_PRIVATE_CAP_TABLET;
     if (c->text_input_mgr) caps |= YASL_PRIVATE_CAP_TEXT_INPUT;
     struct seat *s = c->active_seat ? c->active_seat : c->seats;
@@ -411,8 +436,10 @@ int surface_build_toplevel(struct wayland_surface *w, bool fullscreen)
     if (surface_init_scaling(w) < 0) return -1;
     if (surface_init_shell(w, w->title) < 0) return -1;
     if (w->base.creation_flags & YASL_PRIVATE_SURFACE_FIXED_SIZE) {
-        xdg_toplevel_set_min_size(w->toplevel, w->logical_width, w->logical_height);
-        xdg_toplevel_set_max_size(w->toplevel, w->logical_width, w->logical_height);
+        int32_t logical_w = w->floating_width > 0 ? w->floating_width : w->logical_width;
+        int32_t logical_h = w->floating_height > 0 ? w->floating_height : w->logical_height;
+        xdg_toplevel_set_min_size(w->toplevel, logical_w, logical_h);
+        xdg_toplevel_set_max_size(w->toplevel, logical_w, logical_h);
     }
     if (fullscreen)
         xdg_toplevel_set_fullscreen(w->toplevel, NULL);
@@ -420,11 +447,20 @@ int surface_build_toplevel(struct wayland_surface *w, bool fullscreen)
         xdg_toplevel_set_maximized(w->toplevel);
     w->size_pending = true;
     wl_surface_commit(w->surface);
+    bool was_reading = c->reading;
+    display_cancel_read(c);
     if (wl_display_roundtrip(c->wl) < 0) {
         display_lose(c);
         return -1;
     }
-    if (apply_pending_geometry(w) < 0 || w->closed) return -1;
+    if (apply_pending_geometry(w) < 0 || w->closed) {
+        if (was_reading && !c->lost)
+            display_arm(c);
+        return -1;
+    }
+    w->want_draw = false;
+    if (was_reading && !c->lost)
+        display_arm(c);
     return 0;
 }
 
@@ -466,7 +502,7 @@ void surface_release_native(struct wayland_surface *w)
 #undef DROP
     w->base.native_handle = NULL;
     w->configured = w->has_pending_serial = w->has_shown = false;
-    w->frame_active = w->want_draw = w->direct_acquired = false;
+    w->want_draw = w->direct_acquired = false;
     w->outputs = 0;
     if (gl) pthread_mutex_unlock(&w->conn->native_mutex);
 }
@@ -479,16 +515,16 @@ struct wayland_surface *wayland_surface_create_toplevel(struct wayland_display *
     if (!c || !spec_valid(spec))
         return NULL;
     int width = spec->size.x, height = spec->size.y;
-    display_cancel_read(c);
     struct wayland_surface *w = calloc(1, sizeof(*w));
     if (!w) return NULL;
+    bool was_reading = c->reading;
+    display_cancel_read(c);
     c->depth++;
     conn_link(c, w);
     w->base.state = YASL_PRIVATE_STATE_CSD;
     w->base.creation_flags = spec->flags;
     w->base.presenter = (spec->external_gpu && !(spec->flags & YASL_PRIVATE_SURFACE_CPU))
         ? YASL_PRIVATE_PRESENTER_NONE : YASL_PRIVATE_PRESENTER_CPU;
-    wayland_surface_set_callbacks(w, NULL, NULL);
     wayland_surface_set_title(w, spec->title ? spec->title : "YASL");
     w->cursor = YASL_PRIVATE_CURSOR_ARROW;
     w->floating_width = width;
@@ -507,23 +543,17 @@ struct wayland_surface *wayland_surface_create_toplevel(struct wayland_display *
     if (surface_build_toplevel(w, spec->fullscreen) < 0) goto err;
     /* The compositor applies the request and reports the state in a configure. */
     if (spec->maximized && !spec->fullscreen) xdg_toplevel_set_maximized(w->toplevel);
+    if (was_reading && !c->lost)
+        display_arm(c);
     display_leave(c);
     return w;
 
 err:
     wayland_surface_destroy(w);
+    if (was_reading && !c->lost)
+        display_arm(c);
     display_leave(c);
     return NULL;
-}
-
-void wayland_surface_set_callbacks(struct wayland_surface *w, const struct yasl_private_window_cbs *cbs, void *ud)
-{
-    if (w && !w->closed) {
-        w->base.callbacks = cbs ? *cbs : (struct yasl_private_window_cbs){0};
-        w->base.ud = ud;
-        w->cbs = &w->base.callbacks;
-        w->ud = ud;
-    }
 }
 
 void wayland_surface_destroy(struct wayland_surface *w)
@@ -543,11 +573,9 @@ void wayland_surface_destroy(struct wayland_surface *w)
         if (o->gl_share == w) o->gl_share = NULL;
 #endif
     conn_unlink(w);
-    static const struct yasl_private_window_cbs no_callbacks = {0};
     *w = (struct wayland_surface){
         .base = w->base,
         .conn_next = w->conn_next,
-        .cbs = &no_callbacks,
         .closed = true,
         .destroyed = true,
     };
@@ -582,58 +610,4 @@ struct yasl_private_geometry wayland_surface_geometry(const struct wayland_surfa
 void wayland_surface_set_background_color(struct wayland_surface *w, uint32_t bg)
 {
     (void)w; (void)bg;
-}
-
-/* The serial of the press a window request cites; it must still be held. */
-static uint32_t held_press_serial(struct wayland_surface *s, struct seat **seat)
-{
-    *seat = s->conn->active_seat ? s->conn->active_seat : s->conn->seats;
-    uint32_t serial = seat_held_press_serial(*seat);
-    if (!serial || !(*seat)->proxy) {
-        errno = ESTALE;
-        return 0;
-    }
-    return serial;
-}
-
-bool wayland_surface_start_interactive_move(struct wayland_surface *s)
-{
-    if (!s || !s->toplevel || !s->conn) {
-        errno = EINVAL;
-        return false;
-    }
-    struct seat *seat;
-    uint32_t serial = held_press_serial(s, &seat);
-    if (!serial) return false;
-    xdg_toplevel_move(s->toplevel, seat->proxy, serial);
-    return true;
-}
-
-bool wayland_surface_start_interactive_resize(struct wayland_surface *s, enum yasl_private_resize_edge edge)
-{
-    if (!s || !s->toplevel || !s->conn || edge == YASL_PRIVATE_EDGE_NONE) {
-        errno = EINVAL;
-        return false;
-    }
-    struct seat *seat;
-    uint32_t serial = held_press_serial(s, &seat);
-    if (!serial) return false;
-    xdg_toplevel_resize(s->toplevel, seat->proxy, serial, (uint32_t)edge);
-    return true;
-}
-
-bool wayland_surface_show_window_menu(struct wayland_surface *s, struct yasl_private_vector2i pos)
-{
-    if (!s || !s->toplevel || !s->conn) {
-        errno = EINVAL;
-        return false;
-    }
-    struct seat *seat;
-    uint32_t serial = held_press_serial(s, &seat);
-    if (!serial) return false;
-    uint32_t scale = s->scale_120 ? s->scale_120 : YASL_PRIVATE_SCALE_UNIT;
-    xdg_toplevel_show_window_menu(s->toplevel, seat->proxy, serial,
-                                  yasl_private_scale_to_logical(pos.x, scale),
-                                  yasl_private_scale_to_logical(pos.y, scale));
-    return true;
 }

@@ -37,7 +37,6 @@ static void setup(struct fixture *f, const char *options)
     f->d.xkb_ctx = xkb_context_new(0);
     assert(f->d.xkb_ctx);
     f->w = (struct wayland_surface){.base.display = &f->d.base, .conn = &f->d};
-    wayland_surface_set_callbacks(&f->w, NULL, NULL);
     f->s = (struct seat){.conn = &f->d, .keyboard_focus = &f->w, .pointer_focus = &f->w,
         .repeat_fd = -1, .compose_attempted = true};
     load_keymap(f, options);

@@ -1,78 +1,77 @@
-#define _POSIX_C_SOURCE 200809L
-#include "common/private_native.h"
-#include "common/private_loop.h"
-#include "common/types.h"
+#include <yasl/yasl.h>
 
 #include <assert.h>
-#include <time.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
 
-struct state {
-    struct yasl_private_display *display;
-    struct yasl_surface *surface;
-    unsigned draws;
-};
-
-static void draw(struct yasl_surface *surface, struct yasl_private_frame *frame, void *ud)
+static void fill_frame(const struct yasl_cpu_frame *frame, uint32_t pixel)
 {
-    struct state *state = ud;
-    assert(surface == state->surface && frame->surface == surface);
-    assert(yasl_private_surface_display(surface) == state->display);
-    assert(frame->target.pixels);
-    struct yasl_private_native_frame native;
-    assert(yasl_private_surface_get_native_frame(surface, &frame->target, &native));
-    assert(native.drawable);
-    struct yasl_private_vector2i size = yasl_private_surface_geometry(surface).size;
-    assert(size.x == frame->target.size.x && size.y == frame->target.size.y);
-    for (int i = 0; i < size.x * size.y; i++) frame->target.pixels[i] = 0xff4080c0;
-    struct yasl_private_damage_list damage = {.n = YASL_PRIVATE_DAMAGE_MAX + 1};
-    assert(!yasl_private_surface_present(surface, &frame->target, &damage));
-    damage.n = -1;
-    struct yasl_private_framebuffer invalid = frame->target;
-    invalid.size.x++;
-    assert(!yasl_private_surface_present(surface, &invalid, &damage));
-    invalid = frame->target;
-    invalid.generation--;
-    assert(!yasl_private_surface_present(surface, &invalid, &damage));
-    assert(!yasl_private_surface_present(surface, &frame->target, NULL));
-    assert(yasl_private_surface_present(surface, &frame->target, &damage));
-    assert(!yasl_private_surface_get_native_frame(surface, &frame->target, &native));
-    assert(!yasl_private_surface_present(surface, &frame->target, &damage));
-    state->draws++;
-    yasl_private_surface_destroy(surface);
-    state->surface = NULL;
+    assert(frame->stride_bytes >= frame->pixel_width * (int)sizeof(uint32_t));
+    assert(frame->stride_bytes % (int)sizeof(uint32_t) == 0);
+    size_t stride = (size_t)frame->stride_bytes / sizeof(uint32_t);
+    for (int y = 0; y < frame->pixel_height; y++) {
+        uint32_t *row = frame->pixels + (size_t)y * stride;
+        for (int x = 0; x < frame->pixel_width; x++)
+            row[x] = pixel;
+    }
 }
 
-static void test_window(enum yasl_private_backend request, bool null_spec)
+static void test_window(enum yasl_backend request, bool null_spec)
 {
-    struct yasl_private_display_spec spec = {.backend = request};
-    struct state state = {.display = yasl_private_display_open(NULL, null_spec ? NULL : &spec)};
-    assert(state.display);
-    assert(yasl_private_display_backend(state.display) == YASL_PRIVATE_BACKEND_COCOA);
-    struct yasl_private_window_cbs callbacks = {.draw = draw};
-    /* Check real Metal draw/ownership without waiting for a display-link tick. */
-    struct yasl_private_window_spec surface = {
-        .title = "Native backend test", .size = {160, 100}, .tearing = true,
-        .cbs = &callbacks, .ud = &state,
+    struct yasl_options options = {.backend = request};
+    assert(yasl_init(null_spec ? NULL : &options) == 0);
+    assert(yasl_get_backend() == YASL_BACKEND_COCOA);
+
+    struct yasl_surface_options spec = {
+        .title = "Native backend test",
+        .width = 160,
+        .height = 100,
+        .type = YASL_SURFACE_CPU,
+        .tearing = true,
     };
-    state.surface = yasl_private_surface_create_toplevel(state.display, &surface);
-    assert(state.surface);
-    assert(!state.draws);
-    callbacks.draw = NULL;
-    yasl_private_surface_schedule_redraw(state.surface);
-    uint64_t deadline = yasl_private_loop_now_ns() + 3000000000ull;
-    while (!state.draws && yasl_private_loop_now_ns() < deadline) {
-        yasl_loop_step(yasl_private_display_loop(state.display), 0);
-        yasl_private_display_flush(state.display);
-        nanosleep(&(struct timespec){.tv_nsec = 1000000}, NULL);
-    }
-    assert(state.draws == 1 && !state.surface);
-    yasl_private_display_close(state.display);
+    yasl_surface *surface = yasl_surface_create(&spec);
+    assert(surface);
+
+    struct yasl_native native = {0};
+    assert(yasl_surface_get_native(surface, &native) == 0);
+    assert(native.ns_window && native.ns_view);
+
+    struct yasl_surface_info info = yasl_surface_get_info(surface);
+    assert(info.pixel_width > 0 && info.pixel_height > 0);
+
+    struct yasl_cpu_frame frame = {0};
+    assert(yasl_cpu_acquire(surface, &frame) == 0);
+    assert(frame.pixels);
+    assert(frame.pixel_width == info.pixel_width && frame.pixel_height == info.pixel_height);
+    assert(frame.stride_bytes >= frame.pixel_width * (int)sizeof(uint32_t));
+
+    struct yasl_cpu_frame busy = {0};
+    assert(yasl_cpu_acquire(surface, &busy) == -EBUSY);
+
+    yasl_cpu_discard(surface);
+    assert(yasl_cpu_commit(surface, NULL, 0) == -EINVAL);
+
+    /* Invalid damage fails validation and discards the acquired frame. */
+    assert(yasl_cpu_acquire(surface, &frame) == 0 && frame.pixels);
+    fill_frame(&frame, 0xff4080c0u);
+    struct yasl_damage invalid = {.x = 0, .y = 0, .width = -1, .height = 1};
+    assert(yasl_cpu_commit(surface, &invalid, 1) == -EINVAL);
+    assert(yasl_cpu_commit(surface, NULL, 0) == -EINVAL);
+
+    assert(yasl_cpu_acquire(surface, &frame) == 0 && frame.pixels);
+    fill_frame(&frame, 0xff4080c0u);
+    assert(yasl_cpu_commit(surface, NULL, 0) == 0);
+    assert(yasl_cpu_commit(surface, NULL, 0) == -EINVAL);
+
+    assert(yasl_surface_destroy(surface) == 0);
+    assert(yasl_shutdown() == 0);
 }
 
 int main(void)
 {
-    test_window(YASL_PRIVATE_BACKEND_AUTO, true);
-    test_window(YASL_PRIVATE_BACKEND_AUTO, false);
-    test_window(YASL_PRIVATE_BACKEND_COCOA, false);
+    test_window(YASL_BACKEND_AUTO, true);
+    test_window(YASL_BACKEND_AUTO, false);
+    test_window(YASL_BACKEND_COCOA, false);
     return 0;
 }

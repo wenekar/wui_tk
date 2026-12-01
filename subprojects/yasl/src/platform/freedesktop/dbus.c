@@ -76,56 +76,6 @@ static DBusConnection *session_bus_locked(void)
     return bus;
 }
 
-bool bus_notify(const char *app, const char *title, const char *body)
-{
-    pthread_mutex_lock(&bus_mutex);
-    DBusConnection *c = session_bus_locked();
-    if (!c) {
-        pthread_mutex_unlock(&bus_mutex);
-        return false;
-    }
-    DBusMessage *msg = dbus_message_new_method_call("org.freedesktop.Notifications",
-            "/org/freedesktop/Notifications", "org.freedesktop.Notifications", "Notify");
-    if (!msg) {
-        pthread_mutex_unlock(&bus_mutex);
-        return false;
-    }
-
-    const char *icon = "";
-    dbus_uint32_t replaces = 0;
-    dbus_int32_t expire = -1;
-    DBusMessageIter it, sub, entry, value;
-    dbus_message_iter_init_append(msg, &it);
-    bool ok = dbus_message_iter_append_basic(&it, DBUS_TYPE_STRING, &app) &&
-        dbus_message_iter_append_basic(&it, DBUS_TYPE_UINT32, &replaces) &&
-        dbus_message_iter_append_basic(&it, DBUS_TYPE_STRING, &icon) &&
-        dbus_message_iter_append_basic(&it, DBUS_TYPE_STRING, &title) &&
-        dbus_message_iter_append_basic(&it, DBUS_TYPE_STRING, &body);
-    /* No actions. */
-    ok = ok && dbus_message_iter_open_container(&it, DBUS_TYPE_ARRAY, "s", &sub) &&
-        dbus_message_iter_close_container(&it, &sub);
-    /* Hints: desktop-entry names the application's .desktop file. */
-    const char *hint = "desktop-entry";
-    ok = ok && dbus_message_iter_open_container(&it, DBUS_TYPE_ARRAY, "{sv}", &sub) &&
-        dbus_message_iter_open_container(&sub, DBUS_TYPE_DICT_ENTRY, NULL, &entry) &&
-        dbus_message_iter_append_basic(&entry, DBUS_TYPE_STRING, &hint) &&
-        dbus_message_iter_open_container(&entry, DBUS_TYPE_VARIANT, "s", &value) &&
-        dbus_message_iter_append_basic(&value, DBUS_TYPE_STRING, &app) &&
-        dbus_message_iter_close_container(&entry, &value) &&
-        dbus_message_iter_close_container(&sub, &entry) &&
-        dbus_message_iter_close_container(&it, &sub);
-    ok = ok && dbus_message_iter_append_basic(&it, DBUS_TYPE_INT32, &expire);
-
-    if (ok) {
-        dbus_message_set_no_reply(msg, TRUE);
-        ok = dbus_connection_send(c, msg, NULL);
-        if (ok) dbus_connection_flush(c);
-    }
-    dbus_message_unref(msg);
-    pthread_mutex_unlock(&bus_mutex);
-    return ok;
-}
-
 /* Reads an integer through the iterator, unwrapping nested variants: a
  * Settings.Read reply nests one more variant than ReadOne. */
 static bool iter_int(DBusMessageIter *it, int64_t *out)
@@ -217,14 +167,6 @@ void yasl_private_dbus_shutdown(void)
 
 void yasl_private_dbus_shutdown(void)
 {
-}
-
-bool bus_notify(const char *app, const char *title, const char *body)
-{
-    (void)app;
-    (void)title;
-    (void)body;
-    return false;
 }
 
 bool portal_read_int(const char *ns, const char *key, int64_t *out)

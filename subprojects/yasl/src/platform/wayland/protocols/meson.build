@@ -14,5 +14,4 @@ wl_protocol_src = files(
     'primary-selection-unstable-v1-protocol.c',
     'relative-pointer-unstable-v1-protocol.c',
     'pointer-constraints-unstable-v1-protocol.c',
-    'xdg-system-bell-v1-protocol.c',
 )

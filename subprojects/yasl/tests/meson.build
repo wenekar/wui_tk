@@ -3,6 +3,12 @@ python = find_program('python3', native: true)
 # libwayland, xkbcommon, libdbus, and libX11. The msan setup skips it, because
 # MSan reports false positives in uninstrumented code.
 extlib_wayland = ['clipboard', 'drop', 'keyboard', 'modifiers', 'input', 'surface_lifetime']
+# The repro suite contains the Wayland defect regression tests. They also call
+# uninstrumented system libraries, so they belong to both extlib and repro.
+repro_wayland = [
+    'repro_concurrency_egl', 'repro_lifecycle', 'repro_buffers_scaling',
+    'repro_input_pointer', 'repro_keyboard_ime', 'repro_clipboard_dnd',
+]
 # yasl/vulkan.h includes <vulkan/vulkan.h>, so the header path must come with the library.
 vulkan_headers = has_vulkan ? [vulkan_dep.partial_dependency(compile_args: true, includes: true)] : []
 shared_dep = declare_dependency(link_with: yasl_lib.get_shared_lib(),
@@ -43,7 +49,7 @@ endif
 test('public-exports', python, args: [files('helpers/check_exports.py')] + export_args +
     [nm, yasl_lib.get_shared_lib(), headers])
 
-foreach unit : ['contracts', 'timing', 'frame_request', 'utf8', 'timers', 'loop', 'selection', 'events', 'gl_options', 'cpu_damage', 'files', 'monitors']
+foreach unit : ['contracts', 'timing', 'frame_request', 'utf8', 'timers', 'loop', 'selection', 'events', 'gl_options', 'cpu_damage', 'monitors']
     exe = executable('yasl-' + unit + '-test', 'common/test_' + unit + '.c',
         include_directories: inc, dependencies: yasl_dep)
     test(unit, exe, is_parallel: not has_cocoa or unit != 'timers')
@@ -83,10 +89,22 @@ if system == 'linux'
     endif
 endif
 if has_wayland
-    foreach unit : ['state', 'clipboard', 'drop', 'keyboard', 'modifiers', 'input', 'tablet', 'cursor', 'relative_pointer', 'app_input', 'popup_positioner', 'surface_lifetime', 'timestamp', 'monitors']
+    wayland_units = [
+        'state', 'clipboard', 'drop', 'keyboard', 'modifiers', 'input',
+        'tablet', 'cursor', 'relative_pointer', 'app_input',
+        'popup_positioner', 'surface_lifetime', 'timestamp', 'monitors',
+    ] + repro_wayland
+    foreach unit : wayland_units
         exe = executable('yasl-' + unit + '-wayland-test', 'wayland/test_' + unit + '.c',
             include_directories: inc, dependencies: yasl_dep)
-        test(unit + '-wayland', exe, suite: unit in extlib_wayland ? ['extlib'] : [])
+        if unit in repro_wayland
+            suites = ['extlib', 'repro']
+        elif unit in extlib_wayland
+            suites = ['extlib']
+        else
+            suites = []
+        endif
+        test(unit + '-wayland', exe, suite: suites)
     endforeach
 endif
 if has_x11
