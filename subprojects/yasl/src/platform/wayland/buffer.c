@@ -101,6 +101,7 @@ static void frame_done(void *data, struct wl_callback *cb, uint32_t ms)
     if (gl) pthread_mutex_lock(&w->conn->native_mutex);
     wl_callback_destroy(cb);
     w->frame_cb = NULL;
+    atomic_store(&w->frame_in_flight, false);
     if (!w->conn->pres_clock_known) {
         uint64_t now = yasl_private_loop_now_ns();
         yasl_private_clock_presented(&w->clock, yasl_private_clock_extend_ms(ms, now), w->sample_refresh);
@@ -124,18 +125,17 @@ bool wayland_surface_arm_frame(struct wayland_surface *w)
     if (wl_callback_add_listener(w->frame_cb, &frame_listener, w) < 0) {
         wl_callback_destroy(w->frame_cb); w->frame_cb = NULL; return false;
     }
+    atomic_store(&w->frame_in_flight, true);
     return true;
 }
 
 bool wayland_surface_frame_in_flight(const struct yasl_surface *s)
 {
     const struct wayland_surface *w = (const struct wayland_surface *)s;
-    if (!w) return false;
-    bool gl = w->base.presenter == YASL_PRIVATE_PRESENTER_GL;
-    if (gl) pthread_mutex_lock(&w->conn->native_mutex);
-    bool in_flight = w->frame_cb != NULL;
-    if (gl) pthread_mutex_unlock(&w->conn->native_mutex);
-    return in_flight;
+    /* Read atomically without locking native_mutex: driver_prepare calls this after
+     * wl_display_prepare_read, so blocking on a render thread inside eglSwapBuffers
+     * would invert lock order with libwayland's reader_cond. */
+    return w && atomic_load(&w->frame_in_flight);
 }
 
 struct yasl_private_timing wayland_surface_timing(const struct yasl_surface *s)

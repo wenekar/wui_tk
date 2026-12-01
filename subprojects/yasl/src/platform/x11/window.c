@@ -3568,7 +3568,29 @@ static void dispatch(struct yasl_private_display *base)
         if (!s) continue;
         switch (event.type) {
         case Expose:
-            if (event.xexpose.count == 0) {
+            if (s->base.presenter == YASL_PRIVATE_PRESENTER_CPU &&
+                s->presented && !s->direct_acquired && s->image && s->gc) {
+                /* Repaint exposed regions directly from the last committed image
+                 * without emitting a spurious REFRESH to the application. */
+                int x = event.xexpose.x > 0 ? event.xexpose.x : 0;
+                int y = event.xexpose.y > 0 ? event.xexpose.y : 0;
+                int64_t right = (int64_t)event.xexpose.x + event.xexpose.width;
+                int64_t bottom = (int64_t)event.xexpose.y + event.xexpose.height;
+                int w = (int)(right < s->size.x ? right : s->size.x) - x;
+                int h = (int)(bottom < s->size.y ? bottom : s->size.y) - y;
+                if (w > 0 && h > 0) {
+                    if (s->shm_active)
+                        XShmPutImage(d->native, s->window, s->gc, s->image,
+                                     x, y, x, y, (unsigned)w, (unsigned)h, False);
+                    else
+                        XPutImage(d->native, s->window, s->gc, s->image,
+                                  x, y, x, y, (unsigned)w, (unsigned)h);
+                }
+                if (event.xexpose.count == 0) {
+                    s->want_draw = false;
+                    XFlush(d->native);
+                }
+            } else if (event.xexpose.count == 0) {
                 s->want_draw = false;
                 yasl_private_surface_notify_refresh(&s->base);
             }

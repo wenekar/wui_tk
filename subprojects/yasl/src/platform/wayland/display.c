@@ -470,6 +470,7 @@ bool wayland_gl_swap_interval(struct yasl_private_display *d, struct yasl_surfac
     if (!c || !w || w->conn != c || w->base.presenter != YASL_PRIVATE_PRESENTER_GL) return false;
     pthread_mutex_lock(&c->native_mutex);
     bool ok = gl_make_current_locked(d, s) && yasl_linux_egl_swap_interval(&c->egl, interval);
+    if (ok) w->gl_swap_interval = interval;
     pthread_mutex_unlock(&c->native_mutex);
     return ok;
 }
@@ -497,8 +498,8 @@ bool wayland_gl_swap_buffers(struct yasl_private_display *d, struct yasl_surface
         w->has_pending_serial = false;
     }
     /* fifo-v1.xml (set_barrier/wait_barrier) and commit-timing-v1.xml (set_timestamp):
-     * apply pacing constraints to the pending surface commit executed by eglSwapBuffers. */
-    if (!w->tearing) {
+     * apply pacing constraints when vsync is active; skip when eglSwapInterval is 0. */
+    if (!w->tearing && w->gl_swap_interval > 0) {
         if (w->fifo) { wp_fifo_v1_wait_barrier(w->fifo); wp_fifo_v1_set_barrier(w->fifo); }
         if (w->commit_timer && c->pres_clock_known) {
             uint64_t now = yasl_private_loop_now_ns();
@@ -517,7 +518,10 @@ bool wayland_gl_swap_buffers(struct yasl_private_display *d, struct yasl_surface
     bool swapped = yasl_linux_egl_swap_buffers(&c->egl, w->egl_surface);
     int err = swapped ? 0 : errno;
     if (!swapped) {
-        if (!prev_frame && w->frame_cb) { wl_callback_destroy(w->frame_cb); w->frame_cb = NULL; }
+        if (!prev_frame && w->frame_cb) {
+            wl_callback_destroy(w->frame_cb); w->frame_cb = NULL;
+            atomic_store(&w->frame_in_flight, false);
+        }
         surface_feedback_rollback(w, prev_fb);
     }
     pthread_mutex_unlock(&c->native_mutex);

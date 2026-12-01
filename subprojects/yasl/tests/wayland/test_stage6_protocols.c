@@ -646,6 +646,18 @@ static void test_deferred_gl_ack_and_pacing(void)
 
         assert(mc_get_surface(mc, surf_id, &si));
         assert(si.commit_timer_set_count > 0 && si.last_commit_timer_ns > 0);
+        uint32_t fifo_before_zero = si.fifo_set_barrier_count;
+        uint32_t timer_before_zero = si.commit_timer_set_count;
+
+        /* Setting swap interval to 0 disables FIFO barriers and commit-timing pacing. */
+        assert(yasl_gl_set_swap_interval(gl_surf, 0) == 0);
+        assert(yasl_gl_present(gl_surf) == 0);
+        assert(g_swap_calls == 3);
+        mc_display_flush(gl_surf);
+        assert(mc_display_roundtrip(gl_surf) == 0);
+        assert(mc_get_surface(mc, surf_id, &si));
+        assert(si.fifo_set_barrier_count == fifo_before_zero);
+        assert(si.commit_timer_set_count == timer_before_zero);
 
         assert(yasl_gl_make_current(NULL) == 0);
         assert(yasl_surface_destroy(gl_surf) == 0);

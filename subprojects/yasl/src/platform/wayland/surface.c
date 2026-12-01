@@ -193,6 +193,7 @@ void surface_release_native(struct wayland_surface *w)
     DROP(fifo, wp_fifo_v1_destroy); DROP(commit_timer, wp_commit_timer_v1_destroy);
     surface_feedback_destroy(w);
     DROP(frame_cb, wl_callback_destroy);
+    atomic_store(&w->frame_in_flight, false);
     for (int i = 0; i < NBUF; i++) buffer_destroy(&w->buffers[i]);
     DROP(frac_scale, wp_fractional_scale_v1_destroy); DROP(viewport, wp_viewport_destroy);
     DROP(toplevel_decor, zxdg_toplevel_decoration_v1_destroy);
@@ -414,6 +415,7 @@ struct yasl_surface *wayland_surface_create_gl(struct yasl_private_display *d,
     if (!s) return NULL;
     struct wayland_surface *w = (struct wayland_surface *)s;
     w->gl_options = o; w->gl_share = (struct wayland_surface *)share;
+    w->gl_swap_interval = 1;
     if (!surface_build_gl(w)) { wayland_surface_destroy(s); return NULL; }
     return s;
 }

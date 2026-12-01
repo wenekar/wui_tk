@@ -401,6 +401,7 @@ struct wayland_surface {
     /* 4-byte aligned sub-structures and integers */
 #if YASL_HAS_WAYLAND_EGL
     struct yasl_private_gl_options gl_options;
+    int gl_swap_interval;
 #endif
     struct yasl_private_rect2i content;
     struct yasl_private_rect2i ime_caret;
@@ -446,6 +447,7 @@ struct wayland_surface {
     bool pointer_locked;
     bool ime_delete_pending;
     bool direct_acquired;
+    atomic_bool frame_in_flight;
 };
 
 
