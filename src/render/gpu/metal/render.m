@@ -18,6 +18,8 @@
 #endif
 
 #include <math.h>
+#include <pthread.h>
+#include <time.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -101,6 +103,10 @@ struct wui_tk_gpu_context {
     uint64_t next_serial;
     uint64_t submitted_serial;
     uint64_t completed_serial;
+    /* Completion handlers raise completed_serial under completion_mutex and broadcast
+     * completion_cond, which wui_tk_gpu_wait_serial sleeps on. */
+    pthread_mutex_t completion_mutex;
+    pthread_cond_t completion_cond;
 
     wui_tk_mtl_frame_slot slots[WUI_TK_MTL_FRAME_SLOTS];
 
@@ -249,6 +255,8 @@ static wui_tk_gpu_context *mtl_gpu_create(const wui_tk_gpu_desc *desc) {
         return NULL;
     }
     ctx->next_serial = 1u;
+    pthread_mutex_init(&ctx->completion_mutex, NULL);
+    pthread_cond_init(&ctx->completion_cond, NULL);
 
     if (cfg.metal_device) {
         ctx->device = [(id<MTLDevice>)cfg.metal_device retain];
@@ -258,6 +266,8 @@ static wui_tk_gpu_context *mtl_gpu_create(const wui_tk_gpu_desc *desc) {
         ctx->owns_device = true;
     }
     if (!ctx->device) {
+        pthread_cond_destroy(&ctx->completion_cond);
+        pthread_mutex_destroy(&ctx->completion_mutex);
         free(ctx);
         return NULL;
     }
@@ -397,6 +407,8 @@ static void mtl_gpu_destroy(wui_tk_gpu_context *ctx) {
     free(ctx->scratch_xforms);
     free(ctx->scratch_batches);
     free(ctx->scratch_waits);
+    pthread_cond_destroy(&ctx->completion_cond);
+    pthread_mutex_destroy(&ctx->completion_mutex);
     free(ctx);
 }
 
@@ -456,6 +468,20 @@ uint64_t wui_tk_gpu_completed_serial(const wui_tk_gpu_context *ctx) {
     return ctx ? __atomic_load_n(&ctx->completed_serial, __ATOMIC_ACQUIRE) : 0u;
 }
 
+/* Called from command-buffer completion handlers: raises completed_serial to serial and wakes
+ * every wui_tk_gpu_wait_serial caller. */
+static void mtl_publish_completed(wui_tk_gpu_context *ctx, uint64_t serial) {
+    pthread_mutex_lock(&ctx->completion_mutex);
+    if (serial > __atomic_load_n(&ctx->completed_serial, __ATOMIC_RELAXED)) {
+        __atomic_store_n(&ctx->completed_serial, serial, __ATOMIC_RELEASE);
+    }
+    pthread_cond_broadcast(&ctx->completion_cond);
+    pthread_mutex_unlock(&ctx->completion_mutex);
+}
+
+/* Sleeps until a completion reaches serial or timeout_ns passes, like a Vulkan timeline wait:
+ * a serial that has not been submitted yet waits for the frame that will carry it instead of
+ * returning at once, so a caller polling in a loop does not spin. */
 bool wui_tk_gpu_wait_serial(wui_tk_gpu_context *ctx, uint64_t serial, uint64_t timeout_ns) {
     if (!ctx) {
         return false;
@@ -463,15 +489,30 @@ bool wui_tk_gpu_wait_serial(wui_tk_gpu_context *ctx, uint64_t serial, uint64_t t
     if (serial == 0u || wui_tk_gpu_completed_serial(ctx) >= serial) {
         return true;
     }
-    uint32_t slot_idx = (uint32_t)(serial % WUI_TK_MTL_FRAME_SLOTS);
-    dispatch_time_t dt = (timeout_ns == UINT64_MAX)
-        ? DISPATCH_TIME_FOREVER
-        : dispatch_time(DISPATCH_TIME_NOW, (int64_t)timeout_ns);
-    if (dispatch_semaphore_wait(ctx->slots[slot_idx].ready, dt) != 0) {
+    if (timeout_ns == 0u) {
         return false;
     }
-    dispatch_semaphore_signal(ctx->slots[slot_idx].ready);
-    return wui_tk_gpu_completed_serial(ctx) >= serial;
+    uint64_t start_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    pthread_mutex_lock(&ctx->completion_mutex);
+    while (__atomic_load_n(&ctx->completed_serial, __ATOMIC_ACQUIRE) < serial) {
+        if (timeout_ns == UINT64_MAX) {
+            pthread_cond_wait(&ctx->completion_cond, &ctx->completion_mutex);
+            continue;
+        }
+        uint64_t elapsed_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start_ns;
+        if (elapsed_ns >= timeout_ns) {
+            break;
+        }
+        uint64_t left_ns = timeout_ns - elapsed_ns;
+        struct timespec left = {
+            .tv_sec = (time_t)(left_ns / 1000000000u),
+            .tv_nsec = (long)(left_ns % 1000000000u),
+        };
+        (void)pthread_cond_timedwait_relative_np(&ctx->completion_cond, &ctx->completion_mutex, &left);
+    }
+    bool done = __atomic_load_n(&ctx->completed_serial, __ATOMIC_ACQUIRE) >= serial;
+    pthread_mutex_unlock(&ctx->completion_mutex);
+    return done;
 }
 
 void wui_tk_gpu_collect_retirements(wui_tk_gpu_context *ctx) {
@@ -1130,10 +1171,7 @@ static wui_tk_status render_into_texture(
 
     [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
         (void)done;
-        uint64_t cur = __atomic_load_n(&ctx->completed_serial, __ATOMIC_RELAXED);
-        if (serial > cur) {
-            __atomic_store_n(&ctx->completed_serial, serial, __ATOMIC_RELEASE);
-        }
+        mtl_publish_completed(ctx, serial);
         dispatch_semaphore_signal(slot->ready);
     }];
 
@@ -1711,11 +1749,7 @@ static wui_tk_gpu_grid_status mtl_draw_grid_frame(
     dispatch_semaphore_t ready_sem = slot->ready;
     [cb addCompletedHandler:^(id<MTLCommandBuffer> buf) {
         (void)buf;
-        uint64_t prev = __atomic_load_n(&ctx->completed_serial, __ATOMIC_RELAXED);
-        while (prev < serial &&
-               !__atomic_compare_exchange_n(&ctx->completed_serial, &prev, serial,
-                                            true, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
-        }
+        mtl_publish_completed(ctx, serial);
         dispatch_semaphore_signal(ready_sem);
     }];
     if (fb->transaction) {
@@ -1837,11 +1871,7 @@ static wui_tk_gpu_grid_status mtl_present_pixels(
     dispatch_semaphore_t ready_sem = slot->ready;
     [cb addCompletedHandler:^(id<MTLCommandBuffer> buf) {
         (void)buf;
-        uint64_t prev = __atomic_load_n(&ctx->completed_serial, __ATOMIC_RELAXED);
-        while (prev < serial &&
-               !__atomic_compare_exchange_n(&ctx->completed_serial, &prev, serial,
-                                            true, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
-        }
+        mtl_publish_completed(ctx, serial);
         dispatch_semaphore_signal(ready_sem);
     }];
     if (fb->transaction) {

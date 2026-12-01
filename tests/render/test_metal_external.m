@@ -23,6 +23,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 enum { TEX_SIZE = 4, VIEW_W = 96, VIEW_H = 32 };
@@ -1037,6 +1038,55 @@ static void test_host_frames_without_pool(wui_tk_gpu_context *ctx, id<MTLDevice>
     }
 }
 
+typedef struct serial_waiter {
+    wui_tk_gpu_context *ctx;
+    uint64_t serial;
+    atomic_bool started;
+    bool done;
+    uint64_t elapsed_ns;
+} serial_waiter;
+
+static void *serial_waiter_main(void *arg) {
+    serial_waiter *w = (serial_waiter *)arg;
+    atomic_store(&w->started, true);
+    uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    w->done = wui_tk_gpu_wait_serial(w->ctx, w->serial, 5000000000ull);
+    w->elapsed_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0;
+    return NULL;
+}
+
+/* A serial that has not been submitted yet waits for its frame, as a Vulkan timeline wait does,
+ * instead of returning false at once: a caller that polls in a loop sleeps rather than spinning.
+ * It times out when no frame comes, and wakes as soon as the frame that carries it completes. */
+static void test_wait_serial_for_unsubmitted_frame(wui_tk_gpu_context *ctx) {
+    static uint8_t buf[VIEW_W * VIEW_H * 4];
+    wui_tk_scene scene = {0};
+    assert(wui_tk_scene_reset(&scene, wui_tk_rect2f_make(0.0f, 0.0f, VIEW_W, VIEW_H)) == WUI_TK_OK);
+    render(ctx, &scene, buf);
+    uint64_t next = wui_tk_gpu_submitted_serial(ctx) + 1u;
+
+    assert(!wui_tk_gpu_wait_serial(ctx, next, 0u));
+    uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    assert(!wui_tk_gpu_wait_serial(ctx, next, 50000000u));
+    uint64_t waited_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0;
+    assert(waited_ns >= 45000000u);
+
+    serial_waiter w = { .ctx = ctx, .serial = next };
+    pthread_t thread;
+    assert(pthread_create(&thread, NULL, serial_waiter_main, &w) == 0);
+    while (!atomic_load(&w.started)) {
+        usleep(1000);
+    }
+    usleep(30000);
+    render(ctx, &scene, buf);
+    assert(pthread_join(thread, NULL) == 0);
+    assert(w.done);
+    assert(w.elapsed_ns < 4000000000ull);
+    assert(wui_tk_gpu_completed_serial(ctx) >= next);
+
+    wui_tk_scene_destroy(&scene);
+}
+
 int main(void) {
     wui_tk_gpu_context *ctx = NULL;
     id<MTLDevice> dev = nil;
@@ -1055,6 +1105,7 @@ int main(void) {
         test_explicit_slot_draws_white(ctx);
         test_external_rejects_invalid(ctx, dev);
         test_entry_points_drain_their_pools(ctx, dev);
+        test_wait_serial_for_unsubmitted_frame(ctx);
     }
     /* Outside every pool on purpose. */
     test_host_frames_without_pool(ctx, dev);

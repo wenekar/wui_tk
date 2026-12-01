@@ -201,7 +201,8 @@ WUI_TK_EXPORT uint64_t wui_tk_gpu_submitted_serial(const wui_tk_gpu_context *ctx
 /* Queries the GPU timeline semaphore and returns the highest completed serial. */
 WUI_TK_EXPORT uint64_t wui_tk_gpu_completed_serial(const wui_tk_gpu_context *ctx);
 
-/* Blocks up to timeout_ns nanoseconds until completed serial reaches serial.
+/* Blocks up to timeout_ns nanoseconds until completed serial reaches serial, on every backend
+ * also when serial has not been submitted yet (it then waits for the frame that carries it).
  * Returns true when serial has completed, false on timeout or invalid context. */
 WUI_TK_EXPORT bool wui_tk_gpu_wait_serial(wui_tk_gpu_context *ctx, uint64_t serial, uint64_t timeout_ns);
 
