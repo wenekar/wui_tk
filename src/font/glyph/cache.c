@@ -44,19 +44,111 @@ void wui_tk_glyph_cache_set_parallel(bool on) {
     }
 }
 
+#define BUF_KIND_COUNT 3
+#define TLS_POOL_MAX 128u
+#define GLOBAL_POOL_MAX 64u
+
+_Static_assert(WUI_TK_BK_RUN_DATA + 1 == BUF_KIND_COUNT,
+               "BUF_KIND_COUNT must match the highest buffer kind");
+
 static _Thread_local wui_tk_bufhead *tls_pool;
+static _Thread_local uint32_t tls_pool_count;
 static _Thread_local wui_tk_bufhead *tls_defer;
 
+static wui_tk_cache_mutex pool_mu = WUI_TK_CACHE_MUTEX_INIT;
+static wui_tk_bufhead *global_pool[BUF_KIND_COUNT];
+static uint32_t global_pool_count[BUF_KIND_COUNT];
+static _Atomic bool global_pool_nonempty[BUF_KIND_COUNT];
+
+static inline bool buf_cap_matches(uint8_t kind, uint32_t have, uint32_t want) {
+    /* Single-glyph slots require exact capacity so they do not occupy
+     * multi-cell run arrays that retain glyph buffers. */
+    if (kind == WUI_TK_BK_GLYPH_ARR && want == 1u) {
+        return have == 1u;
+    }
+    return have >= want;
+}
+
+static void bufhead_free(wui_tk_bufhead *h) {
+    if (h->kind == WUI_TK_BK_GLYPH_ARR) {
+        wui_tk_glyph *gs = (wui_tk_glyph *)(h + 1);
+        for (uint32_t i = 0u; i < h->cap; i++) {
+            wui_tk_glyph_release(&gs[i]);
+        }
+    }
+    free(h);
+}
+
+static void tls_pool_push(wui_tk_bufhead *h) {
+    if (tls_pool_count >= TLS_POOL_MAX) {
+        bufhead_free(h);
+        return;
+    }
+    h->next = tls_pool;
+    tls_pool = h;
+    tls_pool_count++;
+}
+
+static void global_pool_push_locked(wui_tk_bufhead *h, wui_tk_bufhead **overflow) {
+    uint8_t k = h->kind;
+    if (k >= BUF_KIND_COUNT || global_pool_count[k] >= GLOBAL_POOL_MAX) {
+        h->next = *overflow;
+        *overflow = h;
+        return;
+    }
+    h->next = global_pool[k];
+    global_pool[k] = h;
+    global_pool_count[k]++;
+    atomic_store_explicit(&global_pool_nonempty[k], true, memory_order_release);
+}
+
+static void global_pool_clear(void) {
+    wui_tk_bufhead *lists[BUF_KIND_COUNT];
+    cache_lock(&pool_mu);
+    for (int k = 0; k < BUF_KIND_COUNT; k++) {
+        lists[k] = global_pool[k];
+        global_pool[k] = NULL;
+        global_pool_count[k] = 0u;
+        atomic_store_explicit(&global_pool_nonempty[k], false, memory_order_relaxed);
+    }
+    cache_unlock(&pool_mu);
+    for (int k = 0; k < BUF_KIND_COUNT; k++) {
+        while (lists[k]) {
+            wui_tk_bufhead *h = lists[k];
+            lists[k] = h->next;
+            bufhead_free(h);
+        }
+    }
+}
+
 void *wui_tk_buf_new(uint8_t kind, uint32_t cap, size_t size) {
-    if (kind > 7u || cap > ((1u << 29) - 1u)) {
+    if (kind >= BUF_KIND_COUNT || cap > ((1u << 29) - 1u)) {
         return NULL;
     }
     for (wui_tk_bufhead **pp = &tls_pool; *pp; pp = &(*pp)->next) {
-        if ((*pp)->kind == kind && (*pp)->cap >= cap) {
+        if ((*pp)->kind == kind && buf_cap_matches(kind, (*pp)->cap, cap)) {
             wui_tk_bufhead *h = *pp;
             *pp = h->next;
+            tls_pool_count--;
             return h + 1;
         }
+    }
+    if (atomic_load_explicit(&global_pool_nonempty[kind], memory_order_acquire)) {
+        cache_lock(&pool_mu);
+        for (wui_tk_bufhead **pp = &global_pool[kind]; *pp; pp = &(*pp)->next) {
+            if (buf_cap_matches(kind, (*pp)->cap, cap)) {
+                wui_tk_bufhead *h = *pp;
+                *pp = h->next;
+                global_pool_count[kind]--;
+                if (!global_pool[kind]) {
+                    atomic_store_explicit(&global_pool_nonempty[kind], false,
+                                          memory_order_relaxed);
+                }
+                cache_unlock(&pool_mu);
+                return h + 1;
+            }
+        }
+        cache_unlock(&pool_mu);
     }
     wui_tk_bufhead *h = (wui_tk_bufhead *)malloc(sizeof(*h) + size);
     if (!h) {
@@ -64,15 +156,14 @@ void *wui_tk_buf_new(uint8_t kind, uint32_t cap, size_t size) {
     }
     h->kind = kind & 7u;
     h->cap = cap & ((1u << 29) - 1u);
+    if (kind == WUI_TK_BK_GLYPH_ARR) {
+        memset(h + 1, 0, size);
+    }
     return h + 1;
 }
 
 static void bufhead_teardown(wui_tk_bufhead *h) {
-    if (h->kind == WUI_TK_BK_GLYPH_ARR) {
-        for (uint32_t i = 0u; i < h->cap; i++) {
-            wui_tk_glyph_release(&((wui_tk_glyph *)(h + 1))[i]);
-        }
-    } else if (h->kind == WUI_TK_BK_RUN_DATA) {
+    if (h->kind == WUI_TK_BK_RUN_DATA) {
         wui_tk_run_data *rd = (wui_tk_run_data *)(h + 1);
         wui_tk_buf_retire(rd->cells);
         wui_tk_buf_retire(rd->tiles);
@@ -92,8 +183,7 @@ void wui_tk_buf_retire(void *p) {
         return;
     }
     bufhead_teardown(h);
-    h->next = tls_pool;
-    tls_pool = h;
+    tls_pool_push(h);
 }
 
 void wui_tk_glyph_cache_flush_deferred(void) {
@@ -101,13 +191,12 @@ void wui_tk_glyph_cache_flush_deferred(void) {
         wui_tk_bufhead *h = tls_defer;
         tls_defer = h->next;
         bufhead_teardown(h);
-        h->next = tls_pool;
-        tls_pool = h;
+        tls_pool_push(h);
     }
 }
 
 static wui_tk_cache_mutex retire_mu = WUI_TK_CACHE_MUTEX_INIT;
-static wui_tk_bufhead *retire_pending;
+static _Atomic(wui_tk_bufhead *) retire_pending;
 
 void wui_tk_buf_retire_run(void *p) {
     if (!p) {
@@ -115,24 +204,47 @@ void wui_tk_buf_retire_run(void *p) {
     }
     wui_tk_bufhead *h = (wui_tk_bufhead *)p - 1;
     cache_lock(&retire_mu);
-    h->next = retire_pending;
-    retire_pending = h;
+    h->next = atomic_load_explicit(&retire_pending, memory_order_relaxed);
+    atomic_store_explicit(&retire_pending, h, memory_order_release);
     cache_unlock(&retire_mu);
 }
 
 void wui_tk_glyph_cache_flush_frame(void) {
-    cache_lock(&retire_mu);
-    wui_tk_bufhead *list = retire_pending;
-    retire_pending = NULL;
-    cache_unlock(&retire_mu);
-    while (list) {
-        wui_tk_bufhead *h = list;
-        list = h->next;
-        bufhead_teardown(h);
-        h->next = tls_pool;
-        tls_pool = h;
+    if (atomic_load_explicit(&retire_pending, memory_order_acquire)) {
+        cache_lock(&retire_mu);
+        wui_tk_bufhead *list = atomic_exchange_explicit(
+            &retire_pending, NULL, memory_order_relaxed);
+        cache_unlock(&retire_mu);
+        wui_tk_bufhead *overflow = NULL;
+        if (list) {
+            cache_lock(&pool_mu);
+            while (list) {
+                wui_tk_bufhead *h = list;
+                list = h->next;
+                if (h->kind == WUI_TK_BK_RUN_DATA) {
+                    wui_tk_run_data *rd = (wui_tk_run_data *)(h + 1);
+                    if (rd->cells) {
+                        global_pool_push_locked((wui_tk_bufhead *)rd->cells - 1, &overflow);
+                        rd->cells = NULL;
+                    }
+                    if (rd->tiles) {
+                        global_pool_push_locked((wui_tk_bufhead *)rd->tiles - 1, &overflow);
+                        rd->tiles = NULL;
+                    }
+                }
+                global_pool_push_locked(h, &overflow);
+            }
+            cache_unlock(&pool_mu);
+        }
+        while (overflow) {
+            wui_tk_bufhead *h = overflow;
+            overflow = h->next;
+            bufhead_free(h);
+        }
     }
-    wui_tk_glyph_cache_flush_deferred();
+    if (tls_defer) {
+        wui_tk_glyph_cache_flush_deferred();
+    }
 }
 
 void wui_tk_release_glyphs(wui_tk_glyph *gs, int n) {
@@ -190,7 +302,6 @@ static void *glyph_slot_produce(uint32_t cp, uint16_t flags, void *old, void *ct
         if (!g) {
             return NULL;
         }
-        *g = (wui_tk_glyph){0};
     }
     wui_tk_font_instance_render_glyph_at(fi, cp, flags, phase, g);
     return g;
@@ -278,6 +389,7 @@ const wui_tk_glyph *wui_tk_glyph_cache_fetch(wui_tk_font_instance *fi, uint32_t 
 static wui_tk_font_instance *instances;
 static wui_tk_font_instance *default_instance;
 static uint32_t next_instance_id = 1u;
+static uint64_t last_clean_gen;
 
 _Static_assert(offsetof(struct wui_tk_font_instance, m) == 0,
                "wui_tk_font_instance_metrics() reads the metrics at the start");
@@ -384,14 +496,19 @@ void wui_tk_glyph_cache_rebuild(wui_tk_font_instance *fi) {
 /* Rebuilds every registered instance whose built_gen lags the current font
  * generation. Called when parallel mode ends: the flag is already cleared and
  * workers are idle, so this is a serial context where rebuild() is safe per the
- * documented contract. The sweep is cheap when nothing is stale (one atomic
- * load per instance) and no-ops before init while the instance list is empty. */
+ * documented contract. */
 static void glyph_cache_drain_stale(void) {
+    uint64_t gen = wui_tk_font_generation();
+    if (gen == last_clean_gen) {
+        return;
+    }
     for (wui_tk_font_instance *fi = instances; fi; fi = fi->next) {
-        if (atomic_load_explicit(&fi->built_gen, memory_order_acquire) !=
-            wui_tk_font_generation()) {
+        if (atomic_load_explicit(&fi->built_gen, memory_order_acquire) != gen) {
             wui_tk_glyph_cache_rebuild(fi);
         }
+    }
+    if (wui_tk_font_generation() == gen) {
+        last_clean_gen = gen;
     }
 }
 
@@ -473,6 +590,7 @@ wui_tk_font_instance *wui_tk_font_instance_acquire(const wui_tk_font_instance_de
     fi->refs = 1;
     fi->next = instances;
     instances = fi;
+    last_clean_gen = 0u;
     wui_tk_glyph_cache_rebuild(fi);
     return fi;
 fail:
@@ -555,8 +673,9 @@ void wui_tk_glyph_cache_thread_detach(void) {
     while (tls_pool) {
         wui_tk_bufhead *h = tls_pool;
         tls_pool = h->next;
-        free(h);
+        bufhead_free(h);
     }
+    tls_pool_count = 0u;
     wui_tk_release_glyphs(&glyph_scratch, 1);
     wui_tk_run_worker_cleanup();
     wui_tk_tile_worker_cleanup();
@@ -565,13 +684,16 @@ void wui_tk_glyph_cache_thread_detach(void) {
 void wui_tk_cell_font_shutdown(void) {
     /* The resolver's retained references go before the instance list frees. */
     wui_tk_grid_font_release_all();
+    atomic_store_explicit(&wui_tk_cache_parallel, false, memory_order_release);
     while (instances) {
         instance_free(instances);
     }
     default_instance = NULL;
+    last_clean_gen = 0u;
     wui_tk_glyph_intern_reset();
-    wui_tk_glyph_cache_thread_detach();
     wui_tk_glyph_cache_flush_frame();
+    wui_tk_glyph_cache_thread_detach();
+    global_pool_clear();
     wui_tk_font_shared_system_destroy();
     wui_tk_font_backend_shutdown();
 }

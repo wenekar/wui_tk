@@ -85,6 +85,15 @@ char **wui_tk_font_list_families(size_t *count) {
 }
 
 static _Thread_local unsigned synced_epoch = 0u;
+/* Carries the coverage mask from ft_backend_scan_run() to ft_shape_run() on a
+ * run cache miss so wui_tk_ft_scan_run() runs once per window. */
+static _Thread_local struct {
+    const uint32_t *cps;
+    uint64_t cfg_and;
+    int len;
+    uint16_t style;
+    unsigned epoch;
+} last_scan;
 
 static const char *env_first(const char *a, const char *b) {
     const char *v = getenv(a);
@@ -171,6 +180,7 @@ void wui_tk_ft_reload_family(const char *family_list) {
     free(active_family);
     active_family = next;
     bool pinned = wui_tk_ft_fc_pin();
+    last_scan.cps = NULL;
     wui_tk_ft_shape_thread_reset();
     wui_tk_ft_fallback_destroy();
     wui_tk_ft_release_all_faces();
@@ -208,6 +218,7 @@ static void ft_destroy(void) {
         !wui_tk_ft_app_fonts_retained()) {
         return;
     }
+    last_scan.cps = NULL;
     wui_tk_ft_shape_thread_reset();
     wui_tk_ft_face_stamp = 0u;
     wui_tk_ft_fallback_destroy();
@@ -232,6 +243,7 @@ static bool ft_thread_attach(void) {
     if (wui_tk_ft_lib && synced_epoch == e) {
         return true;
     }
+    last_scan.cps = NULL;
     wui_tk_ft_release_all_faces();
     wui_tk_ft_shape_thread_reset();
     wui_tk_ft_fallback_thread_reset();
@@ -255,6 +267,7 @@ static bool ft_thread_attach(void) {
 }
 
 static void ft_thread_detach(void) {
+    last_scan.cps = NULL;
     wui_tk_ft_release_all_faces();
     wui_tk_ft_faces_release_table();
     wui_tk_ft_shape_thread_reset();
@@ -342,6 +355,10 @@ static bool ft_rasterize_glyph(wui_tk_cell_font_handle *face, uint32_t codepoint
 
 static bool core_unchanged(const wui_tk_ft_shaped_run *run, const wui_tk_font_window *w) {
     FT_Face ft = wui_tk_ft_faces[run->slot].styles[run->variant];
+    if (!ft) {
+        return false;
+    }
+    const uint32_t *ascii_gid = NULL;
     int seen = 0;
     for (int k = 0; k < run->count; k++) {
         const wui_tk_ft_shaped_glyph *g = &run->glyphs[k];
@@ -349,8 +366,21 @@ static bool core_unchanged(const wui_tk_ft_shaped_run *run, const wui_tk_font_wi
         if (c < 0 || c >= w->core_len) {
             continue;
         }
-        if (g->x_off || g->y_off || !ft ||
-            g->gid != FT_Get_Char_Index(ft, w->cps[g->cluster])) {
+        if (g->x_off || g->y_off) {
+            return false;
+        }
+        uint32_t cp = w->cps[g->cluster];
+        uint32_t gid;
+        if (__builtin_expect(cp < 128u, 1)) {
+            if (__builtin_expect(!ascii_gid, 0)) {
+                ascii_gid = wui_tk_ft_ascii_gids(
+                    run->slot, (wui_tk_font_variant)run->variant, ft);
+            }
+            gid = ascii_gid[cp];
+        } else {
+            gid = (uint32_t)FT_Get_Char_Index(ft, cp);
+        }
+        if (g->gid != gid) {
             return false;
         }
         seen++;
@@ -385,11 +415,19 @@ static wui_tk_font_run_result ft_shape_run(wui_tk_cell_font_handle *face,
     int len = w->len;
     uint16_t style = w->style;
 
-    int dead_at = -1;
-    uint64_t cfg_and = wui_tk_ft_scan_run(cps, len, style & WUI_TK_FONT_STYLE_VARIANT_MASK,
-                                          NULL, &dead_at);
-    if (dead_at >= 0) {
-        return WUI_TK_FONT_RUN_UNAVAILABLE;
+    uint16_t vstyle = style & WUI_TK_FONT_STYLE_VARIANT_MASK;
+    uint64_t cfg_and;
+    if (last_scan.cps == cps && last_scan.len == len &&
+        last_scan.style == vstyle && last_scan.epoch == synced_epoch) {
+        cfg_and = last_scan.cfg_and;
+        last_scan.cps = NULL;
+    } else {
+        last_scan.cps = NULL;
+        int dead_at = -1;
+        cfg_and = wui_tk_ft_scan_run(cps, len, vstyle, NULL, &dead_at);
+        if (dead_at >= 0) {
+            return WUI_TK_FONT_RUN_UNAVAILABLE;
+        }
     }
 
     wui_tk_font_face_query q = WUI_TK_FONT_FACE_QUERY(cps[0], false);
@@ -427,8 +465,21 @@ static wui_tk_font_run_result ft_shape_run(wui_tk_cell_font_handle *face,
 
 static uint64_t ft_backend_scan_run(const uint32_t *cps, int len, uint16_t style,
                                     uint64_t *hash, int *dead_at) {
+    last_scan.cps = NULL;
     if (ft_thread_ready()) {
-        return wui_tk_ft_scan_run(cps, len, style, hash, dead_at);
+        int dead = -1;
+        uint64_t cfg_and = wui_tk_ft_scan_run(cps, len, style, hash, &dead);
+        if (dead_at) {
+            *dead_at = dead;
+        }
+        if (dead < 0) {
+            last_scan.cps = cps;
+            last_scan.cfg_and = cfg_and;
+            last_scan.len = len;
+            last_scan.style = style;
+            last_scan.epoch = synced_epoch;
+        }
+        return cfg_and;
     }
     uint64_t h = wui_tk_hash64_step(WUI_TK_HASH64_BASIS, style);
     for (int k = 0; cps && k < len; k++) {

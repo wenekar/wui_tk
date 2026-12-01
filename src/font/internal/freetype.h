@@ -47,6 +47,34 @@ extern _Atomic unsigned wui_tk_ft_sync_epoch;
 extern _Atomic bool wui_tk_ft_fc_ready;
 extern _Thread_local bool wui_tk_ft_cell_aligned;
 
+#define WUI_TK_FT_ASCII_GID_ENTRIES 8u
+
+typedef struct wui_tk_ft_ascii_gid_entry {
+    FT_Face face;
+    int slot;
+    unsigned slot_reuse;
+    uint32_t gid[128];
+} wui_tk_ft_ascii_gid_entry;
+
+extern _Thread_local wui_tk_ft_ascii_gid_entry
+    wui_tk_ft_ascii_gid_cache[WUI_TK_FT_ASCII_GID_ENTRIES];
+
+void wui_tk_ft_ascii_gid_fill(wui_tk_ft_ascii_gid_entry *e, int slot,
+                              unsigned slot_reuse, FT_Face ft);
+
+static inline const uint32_t *wui_tk_ft_ascii_gids(int slot, wui_tk_font_variant variant,
+                                                   FT_Face ft) {
+    unsigned idx = (((unsigned)slot << 2) | (unsigned)variant) &
+                   (WUI_TK_FT_ASCII_GID_ENTRIES - 1u);
+    wui_tk_ft_ascii_gid_entry *e = &wui_tk_ft_ascii_gid_cache[idx];
+    unsigned reuse = wui_tk_ft_faces[slot].slot_reuse;
+    if (__builtin_expect(e->face != ft || e->slot != slot ||
+                         e->slot_reuse != reuse, 0)) {
+        wui_tk_ft_ascii_gid_fill(e, slot, reuse, ft);
+    }
+    return e->gid;
+}
+
 static inline int wui_tk_ft_configured_faces_count(void) {
     return atomic_load_explicit(&wui_tk_ft_configured_faces, memory_order_acquire);
 }

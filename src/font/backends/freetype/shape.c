@@ -302,9 +302,23 @@ wui_tk_font_shape_result wui_tk_ft_shape(int slot, const uint32_t *cps, int len,
     }
 
     bool substituted = (count != (unsigned)len);
-    for (unsigned k = 0u; !substituted && k < count; k++) {
-        if (info[k].codepoint != FT_Get_Char_Index(ft, cps[k])) {
-            substituted = true;
+    if (!substituted) {
+        const uint32_t *ascii_gid = NULL;
+        for (unsigned k = 0u; k < count; k++) {
+            uint32_t cp = cps[k];
+            uint32_t gid;
+            if (__builtin_expect(cp < 128u, 1)) {
+                if (__builtin_expect(!ascii_gid, 0)) {
+                    ascii_gid = wui_tk_ft_ascii_gids(slot, variant, ft);
+                }
+                gid = ascii_gid[cp];
+            } else {
+                gid = (uint32_t)FT_Get_Char_Index(ft, cp);
+            }
+            if (info[k].codepoint != gid) {
+                substituted = true;
+                break;
+            }
         }
     }
 
