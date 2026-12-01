@@ -14,6 +14,7 @@
 #include "wui_tk/png.h"
 #include "wui_tk/unicode.h"
 #include "wui_tk/platform.h"
+#include "wui_tk/file_dialog.h"
 #include "wui_tk/input.h"
 #include "wui_tk/palette.h"
 #include "wui_tk/anim.h"

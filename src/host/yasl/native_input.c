@@ -495,14 +495,37 @@ void wui_tk_yasl_window_native_input(
             source = WUI_TK_INPUT_TEXT_KEY;
             w->native_key = (struct yasl_event){0};
         }
-        wui_tk_input_queue_push_text(&w->input, in->text, in->length, source);
-        /* A host that sent surrounding text gets the range and the revision
-         * of the replaced text too. */
         if (in->type == YASL_EVENT_TEXT_EDIT && in->ime.revision) {
-            wui_tk_input_queue_push_ime(
-                &w->input, in->text, in->length,
-                (int)in->ime.begin, (int)in->ime.end,
-                in->ime.revision, true);
+            /* Queue only the range-bearing IME edit so widgets handling
+             * WUI_TK_EVENT_TEXT_EDIT do not receive the same text twice; the
+             * UI router falls back to WUI_TK_EVENT_TEXT when unhandled. */
+            if ((!in->text && in->length) ||
+                in->length > WUI_TK_TEXT_LIMIT_INPUT - w->input.text_bytes) {
+                break;
+            }
+            wui_tk_input_event ev = {
+                .kind = WUI_TK_INPUT_KIND_IME,
+                .ime = {
+                    .begin = (int)in->ime.begin,
+                    .end = (int)in->ime.end,
+                    .revision = in->ime.revision,
+                    .edit = true,
+                    .source = (uint8_t)source,
+                },
+            };
+            if (in->length) {
+                ev.ime.data = malloc(in->length);
+                if (!ev.ime.data) {
+                    break;
+                }
+                memcpy(ev.ime.data, in->text, in->length);
+                ev.ime.len = in->length;
+            }
+            if (wui_tk_input_queue_add(&w->input, &ev) == WUI_TK_INPUT_PUSH_DROPPED) {
+                free(ev.ime.data);
+            }
+        } else {
+            wui_tk_input_queue_push_text(&w->input, in->text, in->length, source);
         }
         break;
     }

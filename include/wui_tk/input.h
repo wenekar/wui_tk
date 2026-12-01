@@ -401,6 +401,7 @@ typedef struct wui_tk_input_ime_event {
     int end;
     uint64_t revision;
     bool edit;
+    uint8_t source; /* wui_tk_input_text_source */
 } wui_tk_input_ime_event;
 
 typedef struct wui_tk_input_shortcut_event {

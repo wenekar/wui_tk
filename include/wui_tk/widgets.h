@@ -122,12 +122,17 @@ typedef struct wui_tk_input_state {
     char *buf;
     char *placeholder;
     char *kill;
+    char *preedit;
     size_t capacity;
     struct wui_tk_input_history *undo;
     struct wui_tk_input_history *redo;
     wui_tk_text_select select;
     uint64_t blink_at;
+    uint64_t ime_revision;
     size_t len;
+    size_t preedit_len;
+    int32_t preedit_begin;
+    int32_t preedit_end;
     int32_t scroll_cells;
     int32_t undo_count;
     int32_t edit_group;
