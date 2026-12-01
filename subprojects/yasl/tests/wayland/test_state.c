@@ -459,6 +459,47 @@ static void test_vulkan_feature_globals(void)
     mc_stop(mc);
 }
 
+static void test_state_only_configure_no_spurious_refresh(void)
+{
+    struct mc *mc = mc_start(NULL);
+    assert(mc != NULL);
+    assert(mc_init_yasl(mc, NULL) == 0);
+
+    yasl_surface *s = yasl_surface_create(&(struct yasl_surface_options){
+        .title = "state-only-configure",
+        .width = 320,
+        .height = 240,
+        .type = YASL_SURFACE_CPU,
+    });
+    assert(s != NULL);
+
+    struct mc_surface_info si = {0};
+    assert(mc_wait_toplevel(mc, 0, 0, &si));
+    assert(si.toplevel_id != 0);
+    (void)sync_and_drain(s);
+
+    /* Activation configure with unchanged size emits WINDOW state without a spurious REFRESH. */
+    uint32_t activated[] = {MC_XDG_TOPLEVEL_STATE_ACTIVATED};
+    assert(mc_send_toplevel_configure(mc, si.toplevel_id, 320, 240,
+                                      activated, 1, mc_next_serial(mc)));
+    struct drained_events evs = sync_and_drain(s);
+    assert(evs.window_count == 1);
+    assert((evs.last_window.state & YASL_STATE_ACTIVATED) != 0);
+    assert(evs.refresh_count == 0);
+
+    /* A real resize configure still emits both WINDOW and REFRESH. */
+    assert(mc_send_toplevel_configure(mc, si.toplevel_id, 400, 300,
+                                      activated, 1, mc_next_serial(mc)));
+    evs = sync_and_drain(s);
+    assert(evs.window_count == 1);
+    assert(evs.last_window.width == 400 && evs.last_window.height == 300);
+    assert(evs.refresh_count == 1);
+
+    assert(yasl_surface_destroy(s) == 0);
+    assert(yasl_shutdown() == 0);
+    mc_stop(mc);
+}
+
 int main(void)
 {
     test_toplevel_states_decor_and_close();
@@ -466,5 +507,6 @@ int main(void)
     test_ack_configure_cpu_vs_native();
     test_output_v1_mode_timing();
     test_vulkan_feature_globals();
+    test_state_only_configure_no_spurious_refresh();
     return 0;
 }

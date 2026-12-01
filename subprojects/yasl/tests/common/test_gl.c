@@ -219,8 +219,13 @@ int main(int argc, char **argv)
         clear(GL_COLOR_BUFFER_BIT_);
         REQUIRE(yasl_gl_present(primary) == 0, "present an animation frame");
     }
-    fprintf(stderr, "%d REFRESH events in 1 s of GL animation\n", frames);
-    REQUIRE(frames >= 20 && frames <= 75, "one REFRESH per frame shown");
+    uint64_t interval = yasl_surface_frame_interval_ns(primary);
+    int expected = interval ? (int)(1000000000ull / interval) : 60;
+    if (expected < 30) expected = 60;
+    fprintf(stderr, "%d REFRESH events in 1 s of GL animation (%d expected of %llu ns)\n",
+            frames, expected, (unsigned long long)interval);
+    REQUIRE(frames >= expected / 2 && frames <= expected + expected / 2 + 2,
+            "one REFRESH per frame shown");
 
     test_render_thread(clear);
 

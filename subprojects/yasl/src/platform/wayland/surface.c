@@ -65,17 +65,28 @@ static const struct xdg_toplevel_listener toplevel_listener = {
 static void xdg_surface_configure(void *data, struct xdg_surface *xdg_surface, uint32_t serial)
 {
     struct wayland_surface *w = data;
+    bool first_configure = !w->configured;
     if (w->popup_repositioned) { w->popup_repositioned = false; w->popup_spec_ready = true; }
     /* xdg-shell.xml (xdg_surface.ack_configure): CPU surfaces defer geometry and
      * acknowledgement until buffer commit; GL surfaces defer acknowledgement until
      * swap in surface_apply_configure; native Vulkan surfaces acknowledge immediately. */
     if (w->base.presenter != YASL_PRIVATE_PRESENTER_CPU) {
         if (surface_apply_configure(w, xdg_surface, serial) < 0) { surface_fail(w); return; }
-    } else {
-        w->pending_serial = serial;
-        w->has_pending_serial = w->size_pending = w->configured = true;
+        /* surface_apply_configure notifies GL surfaces on initial configure, resize, or
+         * rescale; native presenters only require an initial redraw notification. */
+        if (w->base.presenter == YASL_PRIVATE_PRESENTER_NONE && first_configure)
+            wayland_surface_schedule_redraw(&w->base);
+        return;
     }
-    wayland_surface_schedule_redraw(&w->base);
+    w->pending_serial = serial;
+    w->has_pending_serial = w->size_pending = w->configured = true;
+    /* Schedule a redraw on initial configure or popup reposition; subsequent resizes
+     * and scale changes set refresh_owed through apply_pending_geometry, avoiding
+     * spurious REFRESH events on state-only configures such as activation. */
+    if (first_configure || w->popup_spec_ready)
+        wayland_surface_schedule_redraw(&w->base);
+    else if (w->conn)
+        yasl_private_loop_wake(w->conn->loop);
 }
 
 const struct xdg_surface_listener shell_surface_listener = { .configure = xdg_surface_configure };

@@ -541,6 +541,47 @@ static void test_large_paste(void)
     mc_stop(mc);
 }
 
+/* Copying over a stale external offer and pasting immediately returns the local text. */
+static void test_immediate_self_paste_over_stale_offer(void)
+{
+    struct mc *mc = mc_start(NULL);
+    assert(mc);
+    assert(mc_init_yasl(mc, NULL) == 0);
+
+    yasl_surface *surface = create_test_surface(mc);
+    focus_surface(mc, surface);
+
+    const char *mimes[] = {"text/plain;charset=utf-8"};
+    uint32_t stale = set_clipboard_offer(mc, surface, mimes, 1);
+    assert(mc_offer_feed(mc, stale, "stale-external", 14));
+
+    assert(yasl_clipboard_set(YASL_CLIPBOARD, "fresh-local") == 0);
+    assert(yasl_clipboard_request(surface, YASL_CLIPBOARD) == 0);
+
+    yasl_event ev;
+    assert(mc_wait_event(&ev, YASL_EVENT_CLIPBOARD, 0));
+    assert(ev.surface == surface && ev.action == YASL_TRANSFER_OK);
+    assert(ev.length == 11 && ev.text && memcmp(ev.text, "fresh-local", 11) == 0);
+
+    /* Once the compositor cancels our source, pasting falls back to the external offer. */
+    mc_display_flush(surface);
+    struct mc_seat_info seat = {0};
+    assert(mc_wait_request(mc, MC_OBJ_DATA_DEVICE, MC_OP_DATA_DEVICE_SET_SELECTION, 0, 0, NULL));
+    assert(mc_get_seat(mc, 0, &seat) && seat.selection_source_id != 0);
+    assert(mc_send_data_source_cancelled(mc, seat.selection_source_id));
+    uint32_t next = set_clipboard_offer(mc, surface, mimes, 1);
+    assert(mc_offer_feed(mc, next, "other-client", 12));
+
+    assert(yasl_clipboard_request(surface, YASL_CLIPBOARD) == 0);
+    assert(mc_wait_event(&ev, YASL_EVENT_CLIPBOARD, 0));
+    assert(ev.surface == surface && ev.action == YASL_TRANSFER_OK);
+    assert(ev.length == 12 && ev.text && memcmp(ev.text, "other-client", 12) == 0);
+
+    assert(yasl_surface_destroy(surface) == 0);
+    assert(yasl_shutdown() == 0);
+    mc_stop(mc);
+}
+
 int main(void)
 {
     test_closed_receiver(false);
@@ -550,5 +591,6 @@ int main(void)
     test_paste_validation_and_ordering();
     test_destroy_in_failed_paste_callback();
     test_large_paste();
+    test_immediate_self_paste_over_stale_offer();
     return 0;
 }

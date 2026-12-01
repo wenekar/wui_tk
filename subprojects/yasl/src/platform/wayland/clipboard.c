@@ -457,6 +457,14 @@ bool clipboard_request_paste(struct clipboard *c, enum yasl_private_selection se
 {
     if (!c || !target || !c->receive) return false;
     struct sel_slot *slot = &c->slot[selection == YASL_PRIVATE_PRIMARY ? SEL_PRIMARY : SEL_CLIPBOARD];
+    if (slot->source && slot->text) {
+        /* Deliver the active local selection directly so an immediate self-paste
+         * returns the new text instead of reading a stale pre-copy offer. */
+        c->receive(slot->text, strlen(slot->text), NULL, target,
+                   (struct yasl_private_vector2d){0}, request_id,
+                   YASL_PRIVATE_TRANSFER_OK, c->ud);
+        return true;
+    }
     struct offer *offer = slot->selection;
     bool avail = slot->device && offer && offer->mime;
     struct transfer *t = avail ? offer_receive(c, offer, offer->mime) : NULL;
