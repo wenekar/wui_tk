@@ -700,17 +700,20 @@ static bool build_grid(struct wui_tk_gpu_build *b, const struct grid_geometry *g
         .ctx = &w,
     };
     if (wui_tk_grid_walk_reserve(grid->cells.x)) {
-        wui_tk_glyph_cache_set_parallel(true);
+        int32_t total = grid->cells.x;
         for (int row = 0; row < geo->rows && !b->failed && !b->atlas.full; row++) {
             w.row = row;
             w.line_size = grid->ops->line_size
                 ? grid->ops->line_size(grid->source, row)
                 : WUI_TK_LINE_SINGLE;
+            int32_t logical_cols = (w.line_size != WUI_TK_LINE_SINGLE)
+                ? (total / 2 > 0 ? total / 2 : (total > 0 ? 1 : 0))
+                : total;
             int cols = (w.line_size != WUI_TK_LINE_SINGLE)
                 ? (geo->cols / 2 > 0 ? geo->cols / 2 : 1)
                 : geo->cols;
-            if (!wui_tk_grid_walk_row(geo->font, grid, row, 0, cols,
-                                      WUI_TK_GRID_WALK_PEEK, &sink)) {
+            if (!wui_tk_grid_walk_row_cols(geo->font, grid, row, logical_cols, 0, cols,
+                                           WUI_TK_GRID_WALK_PEEK, &sink)) {
                 /* The build aborts, so the frame retries with a fresh plan
                  * instead of committing an incomplete atlas. */
                 b->failed = true;
@@ -718,7 +721,6 @@ static bool build_grid(struct wui_tk_gpu_build *b, const struct grid_geometry *g
             }
             bg_flush(&w);
         }
-        wui_tk_glyph_cache_set_parallel(false);
     } else {
         b->failed = true;
     }

@@ -8,16 +8,21 @@
 
 #include "wui_tk/unicode.h"
 
+#include <limits.h>
+#include <stddef.h>
 #include <string.h>
 
-/* The walk takes scratch only for a segment of two or more columns, so a
- * narrower row needs no reservation. */
 bool wui_tk_grid_walk_reserve(int32_t cols) {
+    if (cols < 1) {
+        return true;
+    }
+    if (!wui_tk_grid_thread_row_reserve(cols)) {
+        return false;
+    }
     if (cols < 2) {
         return true;
     }
-    return wui_tk_grid_thread_row_reserve(cols) &&
-           wui_tk_grid_thread_scratch_reserve(cols) &&
+    return wui_tk_grid_thread_scratch_reserve(cols) &&
            wui_tk_glyph_cache_reserve_segment(cols);
 }
 
@@ -38,11 +43,17 @@ struct walk {
     wui_tk_grid_span_fn span;
     void *ctx;
     int cols, c0, c1;
-    /* The shaped segment [base, seg_end); columns before next are done. */
+    /* The shaped segment [base, seg_end); columns before next are emitted. */
     int base, next, seg_end;
-    /* Intern epoch captured around read_row. A reset during the read leaves the
-     * row's handles unverifiable, so 0 keeps their glyphs out of the caches. */
+    uint32_t l0_fg;
+    uint32_t l0_bg;
+    /* Intern epoch captured before read_row. Verified lazily on the first
+     * grapheme handle so handles from a reset table stay out of the caches
+     * while session epoch 0 remains cacheable. */
     uint32_t epoch;
+    bool epoch_checked;
+    bool epoch_valid;
+    bool l0_only;
     bool peek;
 };
 
@@ -70,22 +81,66 @@ static inline bool same_segment(const wui_tk_grid_cell *a, const wui_tk_grid_cel
     return !((a->style ^ b->style) & WUI_TK_FONT_STYLE_VARIANT_MASK);
 }
 
-/*
- * The start of the segment that holds column c. A cell that is not shapeable is
- * a segment of its own. Each column is in exactly one segment, so the segment
- * of a column does not depend on where the walk starts.
- */
-static int segment_start(const wui_tk_grid_cell *cells, int c) {
-    const wui_tk_grid_cell *first = &cells[c];
-    if (!shapeable(first) || (first->flags & WUI_TK_CELL_SHAPE_BREAK)) {
-        return c;
+static inline bool l0_match(const struct walk *w, uint32_t fg, uint32_t bg) {
+    return !w->l0_only || (fg == w->l0_fg && bg == w->l0_bg);
+}
+
+static inline void read_slice(const wui_tk_grid_view *grid, int32_t row,
+                              int32_t a, int32_t b, wui_tk_grid_cell *cells) {
+    /* A conforming adapter fills [a, b); zeroing only the requested slice keeps
+     * a short row harmless without touching unread columns. */
+    memset(cells + a, 0, (size_t)(b - a) * sizeof(*cells));
+    grid->ops->read_row(grid->source, row, a, b, cells + a);
+}
+
+/* Expands leftward from c0 in doubling chunks to find the first column of the
+ * shaping segment containing c0, including a leading SHAPE_BREAK cell. */
+static int find_segment_start(const wui_tk_grid_view *grid, int32_t row,
+                              int c0, wui_tk_grid_cell *cells) {
+    const wui_tk_grid_cell *first = &cells[c0];
+    int lo = c0;
+    int chunk = 16;
+    while (lo > 0) {
+        int next_lo = lo > chunk ? lo - chunk : 0;
+        read_slice(grid, row, next_lo, lo, cells);
+        for (int k = lo - 1; k >= next_lo; k--) {
+            if (!shapeable(&cells[k]) || !same_segment(&cells[k], first)) {
+                return k + 1;
+            }
+            if (cells[k].flags & WUI_TK_CELL_SHAPE_BREAK) {
+                return k;
+            }
+        }
+        lo = next_lo;
+        if (chunk < lo && chunk <= INT32_MAX / 2) {
+            chunk *= 2;
+        }
     }
-    while (c > 0 && shapeable(&cells[c - 1]) &&
-           !(cells[c - 1].flags & WUI_TK_CELL_SHAPE_BREAK) &&
-           same_segment(&cells[c - 1], first)) {
-        c--;
+    return 0;
+}
+
+/* Expands rightward from c1 in doubling chunks until the shaping segment
+ * containing c1 - 1 terminates, returning the exclusive end column. */
+static int find_segment_limit(const wui_tk_grid_view *grid, int32_t row, int32_t cols,
+                              int c1, wui_tk_grid_cell *cells) {
+    const wui_tk_grid_cell *last = &cells[c1 - 1];
+    int hi = c1;
+    int chunk = 16;
+    while (hi < cols) {
+        int next_hi = cols - hi > chunk ? hi + chunk : cols;
+        read_slice(grid, row, hi, next_hi, cells);
+        for (int k = hi; k < next_hi; k++) {
+            if (!shapeable(&cells[k]) || (cells[k].flags & WUI_TK_CELL_SHAPE_BREAK) ||
+                !same_segment(&cells[k], last)) {
+                return k;
+            }
+        }
+        hi = next_hi;
+        if (chunk < cols - hi && chunk <= INT32_MAX / 2) {
+            chunk *= 2;
+        }
     }
-    return c;
+    return cols;
 }
 
 static int segment_end(const wui_tk_grid_cell *cells, int c, int cols) {
@@ -103,17 +158,24 @@ static int segment_end(const wui_tk_grid_cell *cells, int c, int cols) {
 }
 
 /* The look of a resolved cell: id, text, and style for the glyph cache. */
-static inline struct look cell_look(uint32_t epoch, const wui_tk_grid_cell *c) {
+static inline struct look cell_look(struct walk *w, const wui_tk_grid_cell *c) {
     if (c->flags & WUI_TK_CELL_BLANK) {
         return blank_look(c->flags);
     }
-    /* A grapheme handle keeps the intern epoch in its id, so a table reset
+    /* A grapheme handle keeps the intern epoch in its id so a table reset
      * cannot reuse a cached tile of a retired handle. When the epoch changed
-     * during the read, the row's handles are unverifiable and stay out of the
-     * caches entirely. */
-    uint64_t id = wui_tk_grid_glyph_id_unshaped(c->text, c->style, epoch);
-    if (c->text > 0x10FFFFu && !epoch) {
-        id = 0u;
+     * during the read, handles in this row stay out of the caches. */
+    uint64_t id;
+    if (__builtin_expect(c->text > 0x10FFFFu, 0)) {
+        if (!w->epoch_checked) {
+            w->epoch_valid = (wui_tk_glyph_intern_epoch() == w->epoch);
+            w->epoch_checked = true;
+        }
+        id = w->epoch_valid
+            ? wui_tk_grid_glyph_id_unshaped(c->text, c->style, w->epoch)
+            : 0u;
+    } else {
+        id = wui_tk_grid_glyph_id_unshaped(c->text, c->style, 0u);
     }
     return (struct look){
         .id = id,
@@ -139,35 +201,39 @@ static void emit(const struct walk *w, int col, const wui_tk_grid_cell *rc,
 /* One cell outside a shaped span. The glyph fetch comes right before cell. */
 static void walk_cell(struct walk *w, int col) {
     const wui_tk_grid_cell *c = &w->cells[col];
-    wui_tk_grid_cell rc = *c;
+    const wui_tk_grid_cell *rc = c;
+    wui_tk_grid_cell tail;
     struct look l;
-    if ((c->flags & WUI_TK_CELL_WIDE_TAIL) && col > 0 &&
+    if (__builtin_expect((c->flags & WUI_TK_CELL_WIDE_TAIL) != 0, 0) && col > 0 &&
         (w->cells[col - 1].flags & WUI_TK_CELL_WIDE)) {
         /* The tail renders the head's glyph half, so its look comes from the
-         * head cell of the full row while the colors and the underline color
-         * stay the tail's own. */
-        l = cell_look(w->epoch, &w->cells[col - 1]);
+         * head cell while the colors and cursor/underline-color flags stay the
+         * tail's own. */
+        tail = *c;
+        l = cell_look(w, &w->cells[col - 1]);
         l.flags = (uint16_t)((l.flags & ~WUI_TK_CELL_WIDE) | WUI_TK_CELL_WIDE_TAIL);
-        rc.text = l.text;
-        rc.style = l.style;
-        rc.flags = (uint16_t)((l.flags & ~(WUI_TK_CELL_CURSOR_MASK | WUI_TK_CELL_UL_COLOR)) |
-                              (rc.flags & (WUI_TK_CELL_CURSOR_MASK | WUI_TK_CELL_UL_COLOR)));
+        tail.text = l.text;
+        tail.style = l.style;
+        tail.flags = (uint16_t)((l.flags & ~(WUI_TK_CELL_CURSOR_MASK | WUI_TK_CELL_UL_COLOR)) |
+                                (tail.flags & (WUI_TK_CELL_CURSOR_MASK | WUI_TK_CELL_UL_COLOR)));
+        rc = &tail;
     } else {
-        l = cell_look(w->epoch, c);
+        l = cell_look(w, c);
     }
     const wui_tk_glyph *g = NULL;
     if (!w->peek && !(l.flags & WUI_TK_CELL_BLANK)) {
         g = wui_tk_glyph_cache_fetch(w->fi, l.text, l.style);
     }
-    emit(w, col, &rc, &l, g);
+    emit(w, col, rc, &l, g);
 }
 
 /*
  * A cell that a text run can hold: printable ASCII, one column, and no cell
- * flag or style bit beyond the variant.
+ * flag other than SHAPE_BREAK or style bit beyond the variant.
  */
 static inline bool text_cell(const wui_tk_grid_cell *c) {
-    return c->text - 0x21u < 0x5Eu && c->flags == 0u &&
+    return c->text - 0x21u < 0x5Eu &&
+           (c->flags & ~(uint16_t)WUI_TK_CELL_SHAPE_BREAK) == 0u &&
            (c->style & ~(uint16_t)WUI_TK_FONT_STYLE_VARIANT_MASK) == 0u;
 }
 
@@ -176,17 +242,40 @@ static inline bool same_text_run(const wui_tk_grid_cell *a, const wui_tk_grid_ce
            !((a->style ^ b->style) & WUI_TK_FONT_STYLE_VARIANT_MASK);
 }
 
+static void emit_text_run(struct walk *w, int col, int end, uint32_t fg, uint32_t bg,
+                          uint16_t style, const uint32_t *text, int stride) {
+    const int base = col;
+    while (col < end) {
+        int done = w->text(w->ctx, col, end, fg, bg, style,
+                           text + (ptrdiff_t)(col - base) * (ptrdiff_t)stride, stride);
+        if (done < 0) {
+            for (; col < end; col++) {
+                walk_cell(w, col);
+            }
+            return;
+        }
+        if (done < col) {
+            done = col;
+        }
+        if (done >= end) {
+            return;
+        }
+        walk_cell(w, done);
+        col = done + 1;
+    }
+}
+
 /*
  * Sends the cells [from, to) of the row. Runs of text cells go to the text
  * function. A column that it does not draw goes to the cell function, and the
- * run goes on after it.
+ * run goes on after it unless the callback returns a negative abort value.
  */
 static void walk_text(struct walk *w, int from, int to) {
     const wui_tk_grid_cell *cells = w->cells;
     const int stride = (int)(sizeof(*cells) / sizeof(cells->text));
     for (int col = from; col < to;) {
         const wui_tk_grid_cell *c = &cells[col];
-        if (!text_cell(c)) {
+        if (!text_cell(c) || !l0_match(w, c->fg, c->bg)) {
             walk_cell(w, col);
             col++;
             continue;
@@ -195,20 +284,7 @@ static void walk_text(struct walk *w, int from, int to) {
         while (end < to && same_text_run(&cells[end], c)) {
             end++;
         }
-        uint32_t fg = c->fg;
-        uint32_t bg = c->bg;
-        uint16_t style = c->style;
-        while (col < end) {
-            int done = w->text(w->ctx, col, end, fg, bg, style, &cells[col].text, stride);
-            if (done < col) {
-                done = col;
-            }
-            if (done >= end) {
-                break;
-            }
-            walk_cell(w, done);
-            col = done + 1;
-        }
+        emit_text_run(w, col, end, c->fg, c->bg, c->style, &cells[col].text, stride);
         col = end;
     }
 }
@@ -236,20 +312,19 @@ static void walk_cells(struct walk *w, int from, int to) {
 static void walk_span_cell(const struct walk *w, const wui_tk_glyph_span *span,
                            int first, int col) {
     const wui_tk_grid_cell *c = &w->cells[col];
-    wui_tk_grid_cell rc = *c;
-    bool blank = (rc.flags & WUI_TK_CELL_BLANK) != 0;
+    bool blank = (c->flags & WUI_TK_CELL_BLANK) != 0;
     struct look l;
     if (blank) {
-        l = blank_look(rc.flags);
+        l = blank_look(c->flags);
     } else {
         l = (struct look){
             .id = wui_tk_grid_glyph_id_shaped(span->id, col - first),
             .text = c->text,
             .style = c->style,
-            .flags = rc.flags,
+            .flags = c->flags,
         };
     }
-    emit(w, col, &rc, &l, blank ? NULL : &span->cells[col - first]);
+    emit(w, col, c, &l, blank ? NULL : &span->cells[col - first]);
 }
 
 /* A run of shaped cells holds at most this many columns. */
@@ -267,7 +342,8 @@ static void walk_span_runs(struct walk *w, const wui_tk_glyph_span *span,
     uint64_t ids[SPAN_RUN_MAX];
     for (int col = from; col < end;) {
         const wui_tk_grid_cell *c = &cells[col];
-        if ((c->flags & (WUI_TK_CELL_BLANK | WUI_TK_CELL_PIXEL_MASK)) != 0) {
+        if ((c->flags & (WUI_TK_CELL_BLANK | WUI_TK_CELL_PIXEL_MASK)) != 0 ||
+            !l0_match(w, c->fg, c->bg)) {
             walk_span_cell(w, span, first, col);
             col++;
             continue;
@@ -286,6 +362,12 @@ static void walk_span_runs(struct walk *w, const wui_tk_glyph_span *span,
         uint32_t bg = c->bg;
         while (col < e) {
             int done = w->span(w->ctx, col, e, fg, bg, ids + (col - base));
+            if (done < 0) {
+                for (; col < e; col++) {
+                    walk_span_cell(w, span, first, col);
+                }
+                break;
+            }
             if (done < col) {
                 done = col;
             }
@@ -321,6 +403,9 @@ static void walk_span(struct walk *w, const wui_tk_glyph_span *span) {
     }
     if (end > w->c1) {
         end = w->c1;
+    }
+    if (from >= end) {
+        return;
     }
     if (w->span) {
         walk_span_runs(w, span, first, from, end);
@@ -376,50 +461,96 @@ static void walk_run(struct walk *w, int a, int b, uint32_t bg) {
     }
 }
 
-static void walk_row(struct walk *w) {
-    for (int c = segment_start(w->cells, w->c0); c < w->c1;) {
+static void walk_row(struct walk *w, int seg0, uint32_t *cps) {
+    const wui_tk_grid_cell *cells = w->cells;
+    for (int c = seg0; c < w->c1;) {
+        const wui_tk_grid_cell *first = &cells[c];
         uint32_t bg;
-        if (w->run && blank_only(&w->cells[c], &bg)) {
-            int end = blank_run_end(w->cells, c, w->c1, bg);
+        if (w->run && blank_only(first, &bg)) {
+            int end = blank_run_end(cells, c, w->c1, bg);
             walk_run(w, c, end, bg);
             c = end;
             continue;
         }
-        int end = segment_end(w->cells, c, w->cols);
-        uint32_t *cps = end - c > 1 ? wui_tk_grid_thread_scratch(end - c) : NULL;
-        if (cps) {
-            for (int i = c; i < end; i++) {
-                cps[i - c] = w->cells[i].text;
+        if (!shapeable(first)) {
+            if (c >= w->c0) {
+                walk_cell(w, c);
             }
-            w->base = w->next = c;
-            w->seg_end = end;
-            wui_tk_glyph_cache_shape_segment(
-                w->fi, cps, end - c,
-                (uint16_t)(w->cells[c].style & WUI_TK_FONT_STYLE_VARIANT_MASK),
-                walk_span_emit, w);
-            walk_cells(w, w->next, end);
-        } else {
-            walk_cells(w, c, end);
+            c++;
+            continue;
         }
+        if (cps) {
+            uint32_t fg0 = first->fg;
+            uint32_t bg0 = first->bg;
+            bool all_text = text_cell(first);
+            cps[0] = first->text;
+            int end = c + 1;
+            while (end < w->cols) {
+                const wui_tk_grid_cell *cell = &cells[end];
+                if (!shapeable(cell) || (cell->flags & WUI_TK_CELL_SHAPE_BREAK) ||
+                    !same_segment(cell, first)) {
+                    break;
+                }
+                cps[end - c] = cell->text;
+                if (all_text) {
+                    all_text = text_cell(cell) && cell->fg == fg0 && cell->bg == bg0;
+                }
+                end++;
+            }
+            if (end - c > 1) {
+                w->base = w->next = c;
+                w->seg_end = end;
+                wui_tk_glyph_cache_shape_segment_notiles(
+                    w->fi, cps, end - c,
+                    (uint16_t)(first->style & WUI_TK_FONT_STYLE_VARIANT_MASK),
+                    walk_span_emit, w);
+                if (w->next == c) {
+                    int from = c < w->c0 ? w->c0 : c;
+                    int to = end > w->c1 ? w->c1 : end;
+                    if (from < to) {
+                        if (all_text) {
+                            if (w->text && l0_match(w, fg0, bg0)) {
+                                /* Feed the dense code-point buffer with stride 1
+                                 * to avoid a 20-byte strided rescan of cells[]. */
+                                emit_text_run(w, from, to, fg0, bg0, first->style,
+                                              cps + (from - c), 1);
+                            } else {
+                                for (int col = from; col < to; col++) {
+                                    walk_cell(w, col);
+                                }
+                            }
+                        } else {
+                            walk_cells(w, from, to);
+                        }
+                    }
+                } else {
+                    walk_cells(w, w->next, end);
+                }
+            } else {
+                int from = c < w->c0 ? w->c0 : c;
+                int to = end > w->c1 ? w->c1 : end;
+                if (from < to) {
+                    if (all_text && w->text && l0_match(w, fg0, bg0)) {
+                        emit_text_run(w, from, to, fg0, bg0, first->style, cps, 1);
+                    } else {
+                        walk_cell(w, from);
+                    }
+                }
+            }
+            c = end;
+            continue;
+        }
+        int end = segment_end(cells, c, w->cols);
+        walk_cells(w, c, end);
         c = end;
     }
 }
 
-bool wui_tk_grid_walk_row(wui_tk_font_instance *font, const wui_tk_grid_view *grid,
-                          int32_t row, int32_t c0, int32_t c1, uint32_t flags,
-                          const wui_tk_grid_walk_sink *sink) {
+bool wui_tk_grid_walk_row_cols(wui_tk_font_instance *font, const wui_tk_grid_view *grid,
+                               int32_t row, int32_t cols, int32_t c0, int32_t c1,
+                               uint32_t flags, const wui_tk_grid_walk_sink *sink) {
     if (!font || !grid || !grid->ops || !grid->ops->read_row || !sink || !sink->cell ||
-        row < 0 || row >= grid->cells.y) {
-        return true;
-    }
-    wui_tk_grid_line_size line = grid->ops->line_size
-        ? grid->ops->line_size(grid->source, row)
-        : WUI_TK_LINE_SINGLE;
-    int32_t total = grid->cells.x;
-    int cols = (line != WUI_TK_LINE_SINGLE)
-        ? (total / 2 > 0 ? total / 2 : (total > 0 ? 1 : 0))
-        : total;
-    if (cols <= 0) {
+        row < 0 || row >= grid->cells.y || cols <= 0) {
         return true;
     }
     if (c0 < 0) {
@@ -435,12 +566,26 @@ bool wui_tk_grid_walk_row(wui_tk_font_instance *font, const wui_tk_grid_view *gr
     if (!cells) {
         return false;
     }
-    /* A conforming adapter fills the whole range; zeroed cells keep a short row
-     * harmless. */
-    memset(cells, 0, (size_t)cols * sizeof(*cells));
+    const bool no_shape = (flags & WUI_TK_GRID_WALK_NO_SHAPE) != 0;
     uint32_t before = wui_tk_glyph_intern_epoch();
-    grid->ops->read_row(grid->source, row, 0, cols, cells);
-    uint32_t after = wui_tk_glyph_intern_epoch();
+    int lo = c0;
+    int hi = c1;
+    read_slice(grid, row, lo, hi, cells);
+    int seg0 = c0;
+    if (lo > 0) {
+        if (cells[c0].flags & WUI_TK_CELL_WIDE_TAIL) {
+            read_slice(grid, row, c0 - 1, c0, cells);
+        } else if (!no_shape && shapeable(&cells[c0]) &&
+                   !(cells[c0].flags & WUI_TK_CELL_SHAPE_BREAK)) {
+            seg0 = find_segment_start(grid, row, c0, cells);
+        }
+    }
+    if (!no_shape && hi < cols && shapeable(&cells[c1 - 1])) {
+        hi = find_segment_limit(grid, row, cols, c1, cells);
+    }
+    uint32_t *cps = (hi - seg0 > 1 && !no_shape)
+        ? wui_tk_grid_thread_scratch(hi - seg0)
+        : NULL;
     struct walk w = {
         .fi = font,
         .cells = cells,
@@ -449,14 +594,34 @@ bool wui_tk_grid_walk_row(wui_tk_font_instance *font, const wui_tk_grid_view *gr
         .text = sink->text,
         .span = sink->span,
         .ctx = sink->ctx,
-        .cols = cols,
+        .cols = hi,
         .c0 = c0,
         .c1 = c1,
-        .epoch = before == after ? after : 0u,
+        .l0_fg = sink->l0_fg,
+        .l0_bg = sink->l0_bg,
+        .epoch = before,
+        .l0_only = sink->l0_only,
         .peek = (flags & WUI_TK_GRID_WALK_PEEK) != 0,
     };
-    walk_row(&w);
+    walk_row(&w, seg0, cps);
     return true;
+}
+
+bool wui_tk_grid_walk_row(wui_tk_font_instance *font, const wui_tk_grid_view *grid,
+                          int32_t row, int32_t c0, int32_t c1, uint32_t flags,
+                          const wui_tk_grid_walk_sink *sink) {
+    if (!font || !grid || !grid->ops || !grid->ops->read_row || !sink || !sink->cell ||
+        row < 0 || row >= grid->cells.y) {
+        return true;
+    }
+    wui_tk_grid_line_size line = grid->ops->line_size
+        ? grid->ops->line_size(grid->source, row)
+        : WUI_TK_LINE_SINGLE;
+    int32_t total = grid->cells.x;
+    int32_t cols = (line != WUI_TK_LINE_SINGLE)
+        ? (total / 2 > 0 ? total / 2 : (total > 0 ? 1 : 0))
+        : total;
+    return wui_tk_grid_walk_row_cols(font, grid, row, cols, c0, c1, flags, sink);
 }
 
 #endif /* WUI_TK_ENABLE_CELL_GRID */

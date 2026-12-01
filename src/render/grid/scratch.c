@@ -40,10 +40,13 @@ uint32_t *wui_tk_grid_thread_scratch(int32_t words) {
         }
         cap *= 2;
     }
-    uint32_t *p = (uint32_t *)realloc(g_scratch_words, (size_t)cap * sizeof(*p));
+    /* Contents are overwritten on every walk, so allocate fresh memory instead
+     * of copying stale data through realloc. */
+    uint32_t *p = (uint32_t *)malloc((size_t)cap * sizeof(*p));
     if (!p) {
         return NULL;
     }
+    free(g_scratch_words);
     g_scratch_words = p;
     g_scratch_cap = cap;
     return p;
@@ -68,10 +71,11 @@ static wui_tk_grid_cell *thread_row_cells(int32_t cols) {
         cap *= 2;
     }
     wui_tk_grid_cell *p =
-        (wui_tk_grid_cell *)realloc(g_row_cells, (size_t)cap * sizeof(*p));
+        (wui_tk_grid_cell *)malloc((size_t)cap * sizeof(*p));
     if (!p) {
         return NULL;
     }
+    free(g_row_cells);
     g_row_cells = p;
     g_row_cap = cap;
     return p;
@@ -87,8 +91,8 @@ wui_tk_grid_cell *wui_tk_grid_thread_row_cells(int32_t cols) {
     }
     /* The hook fires on every request, so a test can fail a walk even when the
      * buffer already fits. */
-    if (atomic_load_explicit(&row_test_alloc_fail, memory_order_relaxed) > 0) {
-        atomic_fetch_sub_explicit(&row_test_alloc_fail, 1u, memory_order_relaxed);
+    if (__builtin_expect(atomic_load_explicit(&row_test_alloc_fail, memory_order_relaxed) > 0, 0)) {
+        atomic_fetch_sub_explicit(&row_test_alloc_fail, 1, memory_order_relaxed);
         return NULL;
     }
     return thread_row_cells(cols);

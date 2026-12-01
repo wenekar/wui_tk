@@ -28,7 +28,8 @@
 #include <string.h>
 #include <time.h>
 
-#define MOVE_PS_PER_BYTE 12
+#define MOVE_PS_PER_BYTE_PRIOR 18
+#define MOVE_SAMPLE_BYTES 65536
 #define PAINT_SAMPLE_CELLS 64
 
 enum grid_scroll_mode {
@@ -52,6 +53,8 @@ struct wui_tk_grid_renderer {
     size_t cursor_band_px;
 #endif
     int64_t paint_ps;
+    int64_t move_ps;
+    int paint_samples;
     uint64_t *keys;
     wui_tk_plan_span *ui;
     uint16_t *reach;
@@ -345,6 +348,9 @@ static void run_moves(
     const wui_tk_plan_move *moves, int n) {
     for (int i = 0; i < n; i++) {
         const wui_tk_plan_move *m = &moves[i];
+        if (m->dst == m->src) {
+            continue;
+        }
         size_t lines = (size_t)m->count * (size_t)ch;
         uint32_t *dst = px + ((size_t)grid.y + (size_t)m->dst * (size_t)ch) * (size_t)stride + grid.x;
         uint32_t *src = px + ((size_t)grid.y + (size_t)m->src * (size_t)ch) * (size_t)stride + grid.x;
@@ -353,41 +359,85 @@ static void run_moves(
             continue;
         }
         size_t row_bytes = (size_t)grid.width * sizeof(*px);
+        /* Distinct source and destination rows cannot overlap on one scanline,
+         * so memcpy is safe in the direction-ordered scanline loop. */
         if (m->dst < m->src) {
             for (size_t l = 0; l < lines; l++) {
-                memmove(dst + l * (size_t)stride, src + l * (size_t)stride, row_bytes);
+                memcpy(dst + l * (size_t)stride, src + l * (size_t)stride, row_bytes);
             }
         } else {
             for (size_t l = lines; l-- > 0;) {
-                memmove(dst + l * (size_t)stride, src + l * (size_t)stride, row_bytes);
+                memcpy(dst + l * (size_t)stride, src + l * (size_t)stride, row_bytes);
             }
         }
     }
 }
 
-static void paint_moves(
+static bool paint_moves(
     const struct wui_tk_grid_renderer *gr, wui_tk_plan_output *out,
-    int rows, int cols, int ch, int width) {
+    const uint16_t *reach, int rows, int cols, int cw, int ch, int width) {
     if (!out->n_moves || gr->scroll_mode == GRID_SCROLL_MOVE) {
-        return;
+        return false;
     }
-    if (gr->scroll_mode == GRID_SCROLL_AUTO && (!gr->pool || !gr->paint_ps)) {
-        return;
-    }
-    int64_t moved = 0, painted = 0;
-    for (int i = 0; i < out->n_moves; i++) {
-        moved += out->moves[i].count;
-    }
-    for (int i = 0; i < rows; i++) {
-        painted += (out->rows[i].op == WUI_TK_PLAN_PAINT) ? 1 : 0;
-    }
-    int64_t cells = (moved + painted) * (int64_t)cols;
-    int64_t threads = cells < WUI_TK_POOL_SERIAL_CELLS ? 1 : gr->n_workers;
-    int64_t move_ps = moved * (int64_t)ch * (int64_t)width *
-                      (int64_t)sizeof(uint32_t) * MOVE_PS_PER_BYTE;
-    int64_t paint_ps = moved * (int64_t)cols * gr->paint_ps / threads;
-    if (gr->scroll_mode == GRID_SCROLL_AUTO && 4 * paint_ps >= 3 * move_ps) {
-        return;
+    if (gr->scroll_mode == GRID_SCROLL_AUTO) {
+        if (gr->threads <= 0 || gr->pool_failed) {
+            return false;
+        }
+        int64_t moved = 0;
+        for (int i = 0; i < out->n_moves; i++) {
+            moved += out->moves[i].count;
+        }
+        if (moved * (int64_t)cols < WUI_TK_POOL_SERIAL_CELLS) {
+            return false;
+        }
+        /* Measure real move bandwidth first, then run warm parallel scroll
+         * probes past the 2-hit cell-cache promotion frame so paint_ps reflects
+         * steady-state L0-hit throughput. */
+        if (!gr->move_ps) {
+            return false;
+        }
+        if (gr->paint_samples >= 2 && gr->paint_ps) {
+            int64_t painted = 0;
+            for (int i = 0; i < rows; i++) {
+                painted += (out->rows[i].op == WUI_TK_PLAN_PAINT) ? 1 : 0;
+            }
+            int64_t win_cells = 0, keep_win_cells = 0;
+            int64_t win_jobs = 0, keep_win_jobs = 0;
+            for (int i = 0; i < out->n_windows; i++) {
+                const wui_tk_plan_window *w = &out->windows[i];
+                if (w->row >= rows) {
+                    continue;
+                }
+                bool is_move = (out->rows[w->row].op == WUI_TK_PLAN_MOVE);
+                int src = is_move ? out->rows[w->row].src : w->row;
+                int64_t wc = (w->x.x1 - w->x.x0 + 2 * (int)reach[src]) / cw + 2;
+                win_cells += wc;
+                win_jobs++;
+                if (!is_move) {
+                    keep_win_cells += wc;
+                    keep_win_jobs++;
+                }
+            }
+            int64_t pool_workers = gr->pool ? gr->n_workers : (1 + gr->threads);
+            int64_t move_jobs = painted + win_jobs;
+            int64_t move_cells = painted * (int64_t)cols + win_cells;
+            int64_t threads_move = (move_jobs <= 1 || move_cells < WUI_TK_POOL_SERIAL_CELLS)
+                ? 1
+                : (move_jobs < pool_workers ? move_jobs : pool_workers);
+            int64_t paint_jobs = moved + painted + keep_win_jobs;
+            int64_t paint_cells = (moved + painted) * (int64_t)cols + keep_win_cells;
+            int64_t threads_paint = (paint_jobs <= 1 || paint_cells < WUI_TK_POOL_SERIAL_CELLS)
+                ? 1
+                : (paint_jobs < pool_workers ? paint_jobs : pool_workers);
+            int64_t moved_bytes = moved * (int64_t)ch * (int64_t)width *
+                                  (int64_t)sizeof(uint32_t);
+            int64_t move_est = moved_bytes * gr->move_ps +
+                               move_cells * gr->paint_ps / threads_move;
+            int64_t paint_est = paint_cells * gr->paint_ps / threads_paint;
+            if (10 * paint_est >= 9 * move_est) {
+                return false;
+            }
+        }
     }
     for (int i = 0; i < rows; i++) {
         if (out->rows[i].op == WUI_TK_PLAN_MOVE) {
@@ -403,6 +453,7 @@ static void paint_moves(
         }
     }
     out->n_windows = n;
+    return true;
 }
 
 struct walk_reserve {
@@ -511,19 +562,29 @@ static void paint_cell_backgrounds(
         .ctx = w,
     };
     int cw = w->cell.x;
+    int32_t total = grid->cells.x;
     for (int y = 0; y < rows; y++, w->origin.y += w->cell.y) {
         bool wide = grid->ops->line_size &&
                     grid->ops->line_size(grid->source, y) != WUI_TK_LINE_SINGLE;
         w->cell.x = wide ? 2 * cw : cw;
+        int32_t row_cols = wide ? (total / 2 > 0 ? total / 2 : (total > 0 ? 1 : 0)) : total;
+        int32_t c1 = wide ? wui_tk_max_i32(1, cols / 2) : cols;
         /* Background painting is best effort, so a failed row-buffer growth
          * skips the row instead of failing the frame. */
-        (void)wui_tk_grid_walk_row(font, grid, y, 0,
-                                   wide ? wui_tk_max_i32(1, cols / 2) : cols,
-                                   WUI_TK_GRID_WALK_PEEK, &sink);
+        (void)wui_tk_grid_walk_row_cols(
+            font, grid, y, row_cols, 0, c1,
+            WUI_TK_GRID_WALK_PEEK | WUI_TK_GRID_WALK_NO_SHAPE, &sink);
     }
 }
 
 #endif /* WUI_TK_ENABLE_CPU_RENDER */
+
+static inline bool grid_font_eq(wui_tk_grid_font a, wui_tk_grid_font b) {
+    bool same_pt = (a.size_pt == b.size_pt) || (a.size_pt <= 0 && b.size_pt <= 0);
+    uint32_t sa = a.scale_120 ? a.scale_120 : 120u;
+    uint32_t sb = b.scale_120 ? b.scale_120 : 120u;
+    return same_pt && sa == sb;
+}
 
 wui_tk_grid_result wui_tk_grid_draw_exec(
     wui_tk_renderer *r, struct wui_tk_grid_renderer *gr,
@@ -546,11 +607,15 @@ wui_tk_grid_result wui_tk_grid_draw_exec(
     const int stride = canvas.x;
 
     const wui_tk_grid_view *grid_view = frame->grid;
-    /* One descriptor each for the grid font and the UI font: the resolver
-     * refreshes a stale instance and retains both until the frame ends. */
+    /* Resolve the UI font separately only when a UI scene is present with a
+     * different normalized font descriptor than the grid. */
+    wui_tk_grid_font gdesc = grid_view ? grid_view->font : (wui_tk_grid_font){0};
     wui_tk_font_instance *gfont = wui_tk_grid_font_resolve(
         grid_view ? &grid_view->font : NULL);
-    wui_tk_font_instance *ufont = wui_tk_grid_font_resolve(&frame->ui_font);
+    bool same_ui_font = !frame->ui || grid_font_eq(frame->ui_font, gdesc);
+    wui_tk_font_instance *ufont = same_ui_font
+        ? gfont
+        : wui_tk_grid_font_resolve(&frame->ui_font);
 
     wui_tk_rect2i grid = grid_view ? grid_view->rect : (wui_tk_rect2i){0};
     int cw = 0, ch = 0, cols = 0, rows = 0;
@@ -593,12 +658,15 @@ wui_tk_grid_result wui_tk_grid_draw_exec(
     }
     const wui_tk_scene *scene = frame->ui;
     bool scene_ok = scene && wui_tk_scene_is_valid(scene);
+    bool scene_draws = scene_ok && scene->op_count > 0u;
     for (int i = 0; i < rows; i++) {
         gr->keys[i] = grid_view->ops->row_key(grid_view->source, i);
     }
-    wui_tk_grid_plan_ui_ink(scene_ok ? scene : NULL, grid, ch, rows, gr->ui);
+    wui_tk_grid_plan_ui_ink(scene_draws ? scene : NULL, grid, ch, rows, gr->ui);
 
-    uint64_t ufont_version = ufont ? wui_tk_font_instance_cache_key(ufont) : 0u;
+    uint64_t ufont_version = (same_ui_font && has_grid)
+        ? key.font_version
+        : (ufont ? wui_tk_font_instance_cache_key(ufont) : 0u);
     const wui_tk_damage *ui_damage = frame->ui_damage;
     if ((scene && !scene_ok) || ufont_version != s->ui_font_version) {
         ui_damage = NULL;
@@ -666,9 +734,28 @@ wui_tk_grid_result wui_tk_grid_draw_exec(
         return result_all(canvas);
     }
     uint32_t *px = fb->pixels;
+    const bool cold = !s->valid || fb->fresh;
 
-    paint_moves(gr, &out, rows, cols, ch, grid.width);
-    run_moves(px, stride, grid, ch, out.moves, out.n_moves);
+    bool painted_moves = paint_moves(gr, &out, s->reach, rows, cols, cw, ch, grid.width);
+    if (out.n_moves) {
+        int64_t moved_rows = 0;
+        for (int i = 0; i < out.n_moves; i++) {
+            moved_rows += out.moves[i].count;
+        }
+        int64_t moved_bytes = moved_rows * (int64_t)ch * (int64_t)grid.width *
+                              (int64_t)sizeof(uint32_t);
+        bool sample_move = moved_bytes >= MOVE_SAMPLE_BYTES;
+        int64_t mt0 = sample_move ? clock_ps() : 0;
+        run_moves(px, stride, grid, ch, out.moves, out.n_moves);
+        if (sample_move) {
+            int64_t dt = clock_ps() - mt0;
+            int64_t sample = dt > 0 ? dt / moved_bytes : MOVE_PS_PER_BYTE_PRIOR;
+            if (sample < 1) {
+                sample = 1;
+            }
+            gr->move_ps = gr->move_ps ? (3 * gr->move_ps + sample) / 4 : sample;
+        }
+    }
 
     int n_jobs = 0, n_full = 0;
     long cells = 0;
@@ -729,14 +816,14 @@ wui_tk_grid_result wui_tk_grid_draw_exec(
         cells += (win->x.x1 - win->x.x0 + 2 * (int)s->reach[src]) / cw + 2;
     }
     if (n_jobs) {
-        if (cells >= WUI_TK_POOL_SERIAL_CELLS) {
+        if (n_jobs > 1 && cells >= WUI_TK_POOL_SERIAL_CELLS) {
             cpu_pool_ensure(gr);
         }
         const struct wui_tk_decor_set *decor =
             wui_tk_decor_get(gr->decor, wui_tk_font_instance_metrics(gfont));
         uint32_t l0_fg = grid_view->reverse_video ? grid_view->default_bg : grid_view->default_fg;
         uint32_t l0_bg = grid_view->reverse_video ? grid_view->default_fg : grid_view->default_bg;
-        bool serial = cells < WUI_TK_POOL_SERIAL_CELLS || !gr->pool;
+        bool serial = n_jobs <= 1 || cells < WUI_TK_POOL_SERIAL_CELLS || !gr->pool;
         int n_cache = serial ? 1 : gr->n_workers;
         struct wui_tk_cell_class *klass = underlay ? NULL :
             wui_tk_cell_cache_begin(
@@ -761,21 +848,44 @@ wui_tk_grid_result wui_tk_grid_draw_exec(
             .gr = gr, .rf = &rf, .jobs = gr->jobs, .n_full = n_full, .reach = gr->reach,
         };
         reserve_walk(gr, grid_view->cells.x);
-        int64_t t0 = clock_ps();
-        wui_tk_glyph_cache_set_parallel(true);
-        wui_tk_pool_run(gr->pool, n_jobs, serial ? n_jobs : 1, phase_run, &ph);
-        wui_tk_glyph_cache_set_parallel(false);
+        /* Exclude cold, serial, and window-mixed frames so paint_ps tracks warm
+         * parallel full-row throughput accurately. */
+        bool sample_paint = !cold && !serial && cells >= PAINT_SAMPLE_CELLS &&
+                            (n_jobs == n_full || (painted_moves && gr->paint_samples < 2));
+        int64_t t0 = sample_paint ? clock_ps() : 0;
+        if (!serial) {
+            wui_tk_glyph_cache_set_parallel(true);
+        }
+        int grain = serial ? n_jobs : (n_jobs >= 4 * gr->n_workers ? 2 : 1);
+        wui_tk_pool_run(gr->pool, n_jobs, grain, phase_run, &ph);
+        if (!serial) {
+            wui_tk_glyph_cache_set_parallel(false);
+        }
         if (atomic_load_explicit(&ph.failed, memory_order_relaxed)) {
             /* A failed row buffer left rows unpainted; keep the history
              * incomplete so the next frame repaints them. */
             wui_tk_grid_surface_invalidate(s);
             return result_all(canvas);
         }
-        if (cells >= PAINT_SAMPLE_CELLS) {
-            int64_t sample = (clock_ps() - t0) * (serial ? 1 : gr->n_workers) / cells;
-            gr->paint_ps = gr->paint_ps ? (3 * gr->paint_ps + sample) / 4 : sample;
+        if (sample_paint) {
+            int active_workers = n_jobs < gr->n_workers ? n_jobs : gr->n_workers;
+            int64_t dt = clock_ps() - t0;
+            if (dt > 0) {
+                int64_t sample = dt * active_workers / cells;
+                if (sample < 1) {
+                    sample = 1;
+                }
+                if (gr->paint_samples < 2) {
+                    gr->paint_ps = sample;
+                    gr->paint_samples++;
+                } else {
+                    gr->paint_ps = (3 * gr->paint_ps + sample) / 4;
+                }
+            }
         }
-        wui_tk_raster_workers_balance(gr->workers, gr->n_workers);
+        if (!serial) {
+            wui_tk_raster_workers_balance(gr->workers, gr->n_workers);
+        }
         wui_tk_cell_cache_publish(gr->cache, klass, gr->cache_workers, n_cache);
     }
 
@@ -784,7 +894,7 @@ wui_tk_grid_result wui_tk_grid_draw_exec(
             graphics, &frame->ui_font, px, canvas.x, canvas.y, stride, grid);
     }
     wui_tk_rect2i bounds = wui_tk_rect2i_from_pos_size(wui_tk_vec2i_splat(0), canvas);
-    if (scene_ok && scene->scope_count > 0u) {
+    if (scene_draws && scene->scope_count > 0u) {
         bounds = wui_tk_scene_bounds_px(scene);
     }
     if (wui_tk_damage_is_all(&out.ui)) {
@@ -800,13 +910,15 @@ wui_tk_grid_result wui_tk_grid_draw_exec(
         }
         fill_outside(gr, px, stride, q, grid, frame->base);
         wui_tk_rect2i p = wui_tk_rect2i_intersect(q, bounds);
-        if (scene_ok && !wui_tk_rect2i_is_empty(p)) {
+        if (scene_draws && !wui_tk_rect2i_is_empty(p)) {
             wui_tk_render_scene_cpu_clipped(
                 scene, &frame->ui_font, px, canvas.x, canvas.y, stride, p);
         }
     }
 
-    wui_tk_glyph_cache_flush_frame();
+    if (n_jobs || graphics_ok || underlay || (out.ui.count > 0 && scene_draws)) {
+        wui_tk_glyph_cache_flush_frame();
+    }
     if (keep && !graphics_ok && !underlay) {
         wui_tk_grid_surface_commit(s, &key, rows, gr->keys, gr->ui, gr->reach);
         s->ui_font_version = ufont_version;
@@ -848,7 +960,6 @@ bool wui_tk_grid_cursor_band_exec(
     if (!gfont) {
         return false;
     }
-    wui_tk_glyph_cache_refresh(gfont);
     const wui_tk_cell_metrics *m = wui_tk_font_instance_metrics(gfont);
     if (!m || m->cell_w <= 0 || m->cell_h <= 0) {
         return false;
@@ -902,9 +1013,7 @@ bool wui_tk_grid_cursor_band_exec(
         .reach = rf.width,
     };
     (void)wui_tk_grid_walk_reserve(grid->cells.x);
-    wui_tk_glyph_cache_set_parallel(true);
     int reach = gr->row(&rf, gr->cursor_worker, &job);
-    wui_tk_glyph_cache_set_parallel(false);
     wui_tk_glyph_cache_flush_frame();
     if (reach < 0) {
         return false;

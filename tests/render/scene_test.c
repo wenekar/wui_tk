@@ -323,11 +323,12 @@ static void raster_row_once(
     wui_tk_cell_cache_publish(cc, cls, &rw->cache, 1);
 }
 
-/* Compares a clipped row paint against the full row paint inside the clip. */
-static void compare_row_clip(
+/* Compares a clipped row paint with spill budget reach against the full row
+ * paint inside [x0, x1). */
+static void compare_row_clip_reach(
     const wui_tk_grid_view *view, wui_tk_font_instance *fi, const struct wui_tk_decor_set *ds,
     struct wui_tk_cell_cache *cc, struct wui_tk_raster_worker *rw, int row, int x0, int x1,
-    int cw, int ch, int cols, uint32_t l0_fg, uint32_t l0_bg) {
+    int cw, int ch, int cols, uint32_t l0_fg, uint32_t l0_bg, int reach) {
     int width = cols * cw;
     size_t px = (size_t)width * (size_t)ch;
     uint32_t *full = (uint32_t *)calloc(px, sizeof(uint32_t));
@@ -336,14 +337,14 @@ static void compare_row_clip(
     raster_row_once(view, fi, ds, cc, rw, full, width, row, 0, width, cw, ch, cols,
                     l0_fg, l0_bg, 0);
     raster_row_once(view, fi, ds, cc, rw, clip, width, row, x0, x1, cw, ch, cols,
-                    l0_fg, l0_bg, width);
+                    l0_fg, l0_bg, reach);
     for (int y = 0; y < ch; y++) {
         for (int x = x0; x < x1; x++) {
             if (clip[(size_t)y * (size_t)width + (size_t)x] !=
                 full[(size_t)y * (size_t)width + (size_t)x]) {
                 fprintf(stderr,
-                        "clip mismatch row %d at (%d,%d): clip %08x full %08x\n",
-                        row, x, y, clip[(size_t)y * (size_t)width + (size_t)x],
+                        "clip mismatch row %d reach %d at (%d,%d): clip %08x full %08x\n",
+                        row, reach, x, y, clip[(size_t)y * (size_t)width + (size_t)x],
                         full[(size_t)y * (size_t)width + (size_t)x]);
             }
             assert(clip[(size_t)y * (size_t)width + (size_t)x] ==
@@ -352,6 +353,15 @@ static void compare_row_clip(
     }
     free(full);
     free(clip);
+}
+
+/* Compares a clipped row paint against the full row paint inside the clip. */
+static void compare_row_clip(
+    const wui_tk_grid_view *view, wui_tk_font_instance *fi, const struct wui_tk_decor_set *ds,
+    struct wui_tk_cell_cache *cc, struct wui_tk_raster_worker *rw, int row, int x0, int x1,
+    int cw, int ch, int cols, uint32_t l0_fg, uint32_t l0_bg) {
+    compare_row_clip_reach(view, fi, ds, cc, rw, row, x0, x1, cw, ch, cols, l0_fg, l0_bg,
+                           cols * cw);
 }
 
 /* Builds a grid with one content case per row and compares clipped paints
@@ -955,6 +965,357 @@ static void test_row_buffer_failure_repaints(void) {
     wui_tk_renderer_destroy(r);
 }
 
+struct spy_grid {
+    struct test_grid base;
+    int calls;
+    int total_cells;
+    int min_c0;
+    int max_c1;
+    bool reset_intern_on_read;
+};
+
+static void spy_grid_reset_counts(struct spy_grid *s) {
+    s->calls = 0;
+    s->total_cells = 0;
+    s->min_c0 = TEST_GRID_MAX_COLS;
+    s->max_c1 = 0;
+}
+
+static void spy_read_row(const void *source, int32_t row, int32_t c0, int32_t c1,
+                         wui_tk_grid_cell *out) {
+    struct spy_grid *s = (struct spy_grid *)(uintptr_t)source;
+    s->calls++;
+    s->total_cells += (int)(c1 - c0);
+    if (c0 < s->min_c0) {
+        s->min_c0 = (int)c0;
+    }
+    if (c1 > s->max_c1) {
+        s->max_c1 = (int)c1;
+    }
+    if (s->reset_intern_on_read) {
+        wui_tk_glyph_intern_reset();
+    }
+    test_read_row(&s->base, row, c0, c1, out);
+}
+
+static wui_tk_grid_line_size spy_line_size(const void *source, int32_t row) {
+    const struct spy_grid *s = (const struct spy_grid *)source;
+    return test_line_size(&s->base, row);
+}
+
+static uint64_t spy_row_key(const void *source, int32_t row) {
+    const struct spy_grid *s = (const struct spy_grid *)source;
+    return test_row_key(&s->base, row);
+}
+
+static const wui_tk_grid_ops spy_ops = {
+    .read_row = spy_read_row,
+    .line_size = spy_line_size,
+    .row_key = spy_row_key,
+};
+
+struct walk_record {
+    int32_t target_col;
+    uint64_t target_id;
+    int cell_calls;
+    int text_calls;
+    int run_calls;
+    bool abort_text;
+};
+
+static void record_cell(void *ctx, int32_t col, const wui_tk_grid_cell *cell,
+                        const wui_tk_grid_glyph_ref *ref) {
+    struct walk_record *rec = (struct walk_record *)ctx;
+    (void)cell;
+    rec->cell_calls++;
+    if (col == rec->target_col) {
+        rec->target_id = ref->id;
+    }
+}
+
+static void record_run(void *ctx, int32_t c0, int32_t c1, uint32_t bg) {
+    struct walk_record *rec = (struct walk_record *)ctx;
+    (void)c0; (void)c1; (void)bg;
+    rec->run_calls++;
+}
+
+static int32_t record_text(void *ctx, int32_t c0, int32_t c1, uint32_t fg, uint32_t bg,
+                           uint16_t style, const uint32_t *text, int32_t stride) {
+    struct walk_record *rec = (struct walk_record *)ctx;
+    (void)c0; (void)fg; (void)bg; (void)style; (void)text; (void)stride;
+    rec->text_calls++;
+    return rec->abort_text ? -1 : c1;
+}
+
+/* Verifies reach = 0 clipped-paint equivalence when starting on a wide tail or
+ * inside a ligature immediately after a SHAPE_BREAK cell, and checks bounded
+ * read_row ranges on narrow windows. */
+static void test_zero_reach_clip_and_bounded_reads(void) {
+    enum { ROWS = 4, COLS = TEST_GRID_MAX_COLS };
+    wui_tk_font_instance *fi = default_fi();
+    const wui_tk_cell_metrics *m = wui_tk_font_instance_metrics(fi);
+    int cw = m->cell_w;
+    int ch = m->cell_h;
+
+    struct spy_grid sg;
+    memset(&sg, 0, sizeof(sg));
+    test_grid_init(&sg.base, ROWS, COLS, 0xFFE8EEF5u, 0xFF101820u);
+
+    /* Row 0: wide glyph at col 2 with WIDE_TAIL at col 3. */
+    test_put_wide(&sg.base, 0, 2, 0x4E00u, 0xFFE8EEF5u);
+
+    /* Row 1: SHAPE_BREAK at col 2 starting "->" and "fi" ligature candidates. */
+    test_fill_text(&sg.base, 1, 0, "ab->fix", 0xFFE8EEF5u);
+    sg.base.cells[1][2].flags |= WUI_TK_CELL_SHAPE_BREAK;
+    for (int c = 2; c <= 6; c++) {
+        sg.base.cells[1][c].fg = 0xFFFFAA44u;
+    }
+
+    /* Row 2: SHAPE_BREAK at col 20 ("->x") surrounded by blank edges for
+     * bounded-read inspection, plus text far away at both ends. */
+    test_fill_text(&sg.base, 2, 0, "left", 0xFFE8EEF5u);
+    test_fill_text(&sg.base, 2, 20, "->x", 0xFFE8EEF5u);
+    sg.base.cells[2][20].flags |= WUI_TK_CELL_SHAPE_BREAK;
+    test_fill_text(&sg.base, 2, 42, "right", 0xFFE8EEF5u);
+
+    /* Row 3: wide pair at 19..20 and blank window at 24..28. */
+    test_fill_text(&sg.base, 3, 0, "head", 0xFFE8EEF5u);
+    test_put_wide(&sg.base, 3, 19, 0x4E00u, 0xFFE8EEF5u);
+    test_fill_text(&sg.base, 3, 42, "tail", 0xFFE8EEF5u);
+
+    const wui_tk_grid_view view = {
+        .font = {0},
+        .source = &sg,
+        .ops = &spy_ops,
+        .rect = wui_tk_rect2i_make(0, 0, COLS * cw, ROWS * ch),
+        .cells = { COLS, ROWS },
+        .default_fg = sg.base.default_fg,
+        .default_bg = sg.base.default_bg,
+        .cursor_color = sg.base.cursor_color,
+    };
+
+    struct wui_tk_cell_cache *cc = wui_tk_cell_cache_create((size_t)(256u * 1024u));
+    struct wui_tk_decor_cache *dc = wui_tk_decor_cache_create();
+    const struct wui_tk_decor_set *ds = wui_tk_decor_get(dc, m);
+    struct wui_tk_raster_worker rw = {0};
+    assert(wui_tk_raster_worker_init(&rw, cc));
+
+    /* (a) reach = 0 starting directly on WUI_TK_CELL_WIDE_TAIL (col 3). */
+    compare_row_clip_reach(&view, fi, ds, cc, &rw, 0, 3 * cw, 4 * cw, cw, ch, COLS,
+                           sg.base.default_fg, sg.base.default_bg, 0);
+    compare_row_clip_reach(&view, fi, ds, cc, &rw, 0, 3 * cw, COLS * cw, cw, ch, COLS,
+                           sg.base.default_fg, sg.base.default_bg, 0);
+
+    /* (b) reach = 0 starting at c0 = 3 inside "->fix" right after SHAPE_BREAK
+     * at col 2, plus ending at c1 = 3 to exercise rightward segment expansion. */
+    compare_row_clip_reach(&view, fi, ds, cc, &rw, 1, 3 * cw, 5 * cw, cw, ch, COLS,
+                           sg.base.default_fg, sg.base.default_bg, 0);
+    compare_row_clip_reach(&view, fi, ds, cc, &rw, 1, 3 * cw, COLS * cw, cw, ch, COLS,
+                           sg.base.default_fg, sg.base.default_bg, 0);
+    compare_row_clip_reach(&view, fi, ds, cc, &rw, 1, 2 * cw, 3 * cw, cw, ch, COLS,
+                           sg.base.default_fg, sg.base.default_bg, 0);
+
+    /* (c) Bounded read_row on a narrow blank-edge window does not read the full row. */
+    uint32_t *px = (uint32_t *)calloc((size_t)(COLS * cw) * (size_t)ch, sizeof(uint32_t));
+    assert(px);
+    spy_grid_reset_counts(&sg);
+    raster_row_once(&view, fi, ds, cc, &rw, px, COLS * cw, 3, 24 * cw, 28 * cw, cw, ch, COLS,
+                    sg.base.default_fg, sg.base.default_bg, 0);
+    assert(sg.calls == 1);
+    assert(sg.total_cells == 4);
+    assert(sg.min_c0 == 24 && sg.max_c1 == 28);
+    free(px);
+
+    /* Starting on WIDE_TAIL at col 20 reads [20, 22) and only [19, 20) for the head. */
+    struct walk_record rec = { .target_col = 20 };
+    wui_tk_grid_walk_sink sink = {
+        .cell = record_cell,
+        .run = record_run,
+        .text = record_text,
+        .ctx = &rec,
+    };
+    spy_grid_reset_counts(&sg);
+    assert(wui_tk_grid_walk_row(fi, &view, 3, 20, 22, WUI_TK_GRID_WALK_PEEK, &sink));
+    assert(sg.calls == 2);
+    assert(sg.total_cells == 3);
+    assert(sg.min_c0 == 19 && sg.max_c1 == 22);
+
+    /* Starting at col 21 right after SHAPE_BREAK at col 20 reads col 20 in one
+     * bounded left chunk and never reads the far ends of the 48-column row. */
+    spy_grid_reset_counts(&sg);
+    assert(wui_tk_grid_walk_row(fi, &view, 2, 21, 24, WUI_TK_GRID_WALK_PEEK, &sink));
+    assert(sg.min_c0 <= 20 && sg.min_c0 > 0);
+    assert(sg.max_c1 == 24);
+    assert(sg.total_cells < COLS);
+
+    /* WUI_TK_CELL_SHAPE_BREAK at c0 = 20 and blank at c1 - 1 = 23 needs zero
+     * outward expansion, and text_cell() accepts the leading SHAPE_BREAK cell. */
+    rec = (struct walk_record){ .target_col = -1 };
+    spy_grid_reset_counts(&sg);
+    assert(wui_tk_grid_walk_row(fi, &view, 2, 20, 24, WUI_TK_GRID_WALK_PEEK, &sink));
+    assert(sg.calls == 1);
+    assert(sg.total_cells == 4);
+    assert(sg.min_c0 == 20 && sg.max_c1 == 24);
+
+    /* WUI_TK_GRID_WALK_NO_SHAPE suppresses expansion even across shapeable edges. */
+    spy_grid_reset_counts(&sg);
+    assert(wui_tk_grid_walk_row(fi, &view, 2, 21, 22,
+                                WUI_TK_GRID_WALK_PEEK | WUI_TK_GRID_WALK_NO_SHAPE, &sink));
+    assert(sg.calls == 1);
+    assert(sg.total_cells == 1);
+    assert(sg.min_c0 == 21 && sg.max_c1 == 22);
+
+    /* Negative abort from text callback stops batch retries for that run, and
+     * l0_only skips text callbacks on non-L0 colors. */
+    rec = (struct walk_record){ .target_col = -1, .abort_text = true };
+    assert(wui_tk_grid_walk_row(fi, &view, 2, 0, 4,
+                                WUI_TK_GRID_WALK_PEEK | WUI_TK_GRID_WALK_NO_SHAPE, &sink));
+    assert(rec.text_calls == 1 && rec.cell_calls == 4);
+
+    rec = (struct walk_record){ .target_col = -1 };
+    sink.l0_only = true;
+    sink.l0_fg = 0xFF112233u;
+    sink.l0_bg = 0xFF445566u;
+    assert(wui_tk_grid_walk_row(fi, &view, 2, 0, 4,
+                                WUI_TK_GRID_WALK_PEEK | WUI_TK_GRID_WALK_NO_SHAPE, &sink));
+    assert(rec.text_calls == 0 && rec.cell_calls == 4);
+
+    wui_tk_raster_worker_release(&rw);
+    wui_tk_decor_cache_destroy(dc);
+    wui_tk_cell_cache_destroy(cc);
+}
+
+/* Verifies that grapheme clusters receive a nonzero cache ID and hit the cell
+ * cache on the first session when intern_epoch is 0, while a reset during
+ * read_row keeps affected handles out of the cache. */
+static void test_grapheme_cache_epoch_zero(void) {
+    assert(wui_tk_glyph_intern_epoch() == 0u);
+    enum { ROWS = 1, COLS = 8 };
+    wui_tk_font_instance *fi = default_fi();
+    const wui_tk_cell_metrics *m = wui_tk_font_instance_metrics(fi);
+    int cw = m->cell_w;
+    int ch = m->cell_h;
+
+    struct spy_grid sg;
+    memset(&sg, 0, sizeof(sg));
+    test_grid_init(&sg.base, ROWS, COLS, 0xFFE8EEF5u, 0xFF101820u);
+    const uint32_t seq[2] = { 'e', 0x0301u };
+    uint32_t handle = wui_tk_grid_intern_grapheme(seq, 2);
+    assert(wui_tk_grapheme_is_handle(handle));
+    sg.base.cells[0][1] = (wui_tk_grid_cell){
+        .fg = sg.base.default_fg,
+        .bg = sg.base.default_bg,
+        .text = handle,
+    };
+
+    const wui_tk_grid_view view = {
+        .font = {0},
+        .source = &sg,
+        .ops = &spy_ops,
+        .rect = wui_tk_rect2i_make(0, 0, COLS * cw, ROWS * ch),
+        .cells = { COLS, ROWS },
+        .default_fg = sg.base.default_fg,
+        .default_bg = sg.base.default_bg,
+        .cursor_color = sg.base.cursor_color,
+    };
+
+    struct walk_record rec = { .target_col = 1 };
+    const wui_tk_grid_walk_sink sink = {
+        .cell = record_cell,
+        .ctx = &rec,
+    };
+    assert(wui_tk_grid_walk_row(fi, &view, 0, 0, COLS, WUI_TK_GRID_WALK_PEEK, &sink));
+    uint64_t expected_id = wui_tk_grid_glyph_id_unshaped(handle, 0u, 0u);
+    assert(expected_id != 0u);
+    assert(rec.target_id == expected_id);
+
+    struct wui_tk_cell_cache *cc = wui_tk_cell_cache_create((size_t)(256u * 1024u));
+    struct wui_tk_decor_cache *dc = wui_tk_decor_cache_create();
+    const struct wui_tk_decor_set *ds = wui_tk_decor_get(dc, m);
+    struct wui_tk_raster_worker rw = {0};
+    assert(wui_tk_raster_worker_init(&rw, cc));
+
+    size_t px_n = (size_t)(COLS * cw) * (size_t)ch;
+    uint32_t *pass1 = (uint32_t *)calloc(px_n, sizeof(uint32_t));
+    uint32_t *pass3 = (uint32_t *)calloc(px_n, sizeof(uint32_t));
+    assert(pass1 && pass3);
+    /* Two raster passes warm the 2-hit filter and promote the cluster tile. */
+    raster_row_once(&view, fi, ds, cc, &rw, pass1, COLS * cw, 0, 0, COLS * cw, cw, ch, COLS,
+                    sg.base.default_fg, sg.base.default_bg, 0);
+    raster_row_once(&view, fi, ds, cc, &rw, pass3, COLS * cw, 0, 0, COLS * cw, cw, ch, COLS,
+                    sg.base.default_fg, sg.base.default_bg, 0);
+    assert(memcmp(pass1, pass3, px_n * sizeof(uint32_t)) == 0);
+
+    struct wui_tk_cell_class *cls = wui_tk_cell_cache_begin(
+        cc, wui_tk_vec2i_make(cw, ch), wui_tk_font_instance_cache_key(fi),
+        sg.base.default_fg, sg.base.default_bg, COLS, &rw.cache, 1);
+    assert(cls != NULL);
+    struct wui_tk_cell_key key = {
+        .glyph = expected_id,
+        .font_version = wui_tk_font_instance_cache_key(fi),
+        .fg = sg.base.default_fg,
+        .bg = sg.base.default_bg,
+    };
+    struct wui_tk_cell_tile hit = wui_tk_cell_cache_find(cls, rw.cache, &key);
+    assert(hit.px != NULL);
+    wui_tk_cell_cache_publish(cc, cls, &rw.cache, 1);
+
+    memset(pass3, 0, px_n * sizeof(uint32_t));
+    raster_row_once(&view, fi, ds, cc, &rw, pass3, COLS * cw, 0, 0, COLS * cw, cw, ch, COLS,
+                    sg.base.default_fg, sg.base.default_bg, 0);
+    assert(memcmp(pass1, pass3, px_n * sizeof(uint32_t)) == 0);
+
+    /* A table reset during read_row leaves handles in that row uncacheable. */
+    sg.reset_intern_on_read = true;
+    rec = (struct walk_record){ .target_col = 1, .target_id = 1u };
+    assert(wui_tk_grid_walk_row(fi, &view, 0, 0, COLS, WUI_TK_GRID_WALK_PEEK, &sink));
+    assert(rec.target_id == 0u);
+
+    free(pass1);
+    free(pass3);
+    wui_tk_raster_worker_release(&rw);
+    wui_tk_decor_cache_destroy(dc);
+    wui_tk_cell_cache_destroy(cc);
+}
+
+/* Verifies that plan_rows() shift-vote fast paths match tie-breaking on
+ * single-row edits and dominant -1 scrolls. */
+static void test_plan_shift_fast_paths(void) {
+    enum { ROWS = 8 };
+    uint64_t old_keys[ROWS] = { 10, 20, 30, 40, 50, 60, 70, 80 };
+    wui_tk_plan_span ui[ROWS + 1] = {0};
+    wui_tk_plan_row ops[ROWS];
+    wui_tk_plan_move moves[ROWS];
+    wui_tk_plan_window windows[WUI_TK_GRID_PLAN_WINDOWS_MAX(ROWS)];
+    wui_tk_damage no_ui = {0};
+
+    /* Single changed row matching both d = -2 (row 4) and d = +2 (row 0) must
+     * break ties toward -2. */
+    uint64_t old_tie[ROWS] = { 99, 20, 30, 40, 99, 60, 70, 80 };
+    uint64_t new_tie[ROWS] = { 99, 20, 99, 40, 99, 60, 70, 80 };
+    wui_tk_plan_input in = {
+        .canvas = { 80, 80 },
+        .grid = wui_tk_rect2i_make(0, 0, 80, 80),
+        .old_keys = old_tie,
+        .new_keys = new_tie,
+        .old_ui = ui,
+        .ui_damage = &no_ui,
+        .rows = ROWS,
+        .ch = 10,
+    };
+    wui_tk_plan_output out = { .rows = ops, .moves = moves, .windows = windows };
+    wui_tk_grid_plan_frame(&in, &out);
+    assert(out.shift == -2);
+
+    /* Dominant -1 scroll (rows 0..6 shifted from 1..7, new line at row 7). */
+    uint64_t new_scroll[ROWS] = { 20, 30, 40, 50, 60, 70, 80, 90 };
+    in.old_keys = old_keys;
+    in.new_keys = new_scroll;
+    wui_tk_grid_plan_frame(&in, &out);
+    assert(out.shift == -1);
+    assert(out.n_moves == 1 && moves[0].dst == 0 && moves[0].src == 1 && moves[0].count == 7);
+}
+
 int main(void) {
     wui_tk_srgb_build_luts();
     assert(wui_tk_cell_font_init());
@@ -968,6 +1329,9 @@ int main(void) {
     test_overlay_only_color_change();
     test_zero_row_keys_repaint();
     test_row_buffer_failure_repaints();
+    test_zero_reach_clip_and_bounded_reads();
+    test_plan_shift_fast_paths();
+    test_grapheme_cache_epoch_zero();
     wui_tk_cell_font_shutdown();
     puts("PASS: scene pixel painter and cell-grid CPU draw");
     return 0;
