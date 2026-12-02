@@ -41,7 +41,7 @@ The header also defines the cell point-size bounds that settings use.
 
 ### Shared font system
 
-wui_tk owns a single role-based font system for the process, the shared font system, which renders scene text. `wui_tk_imm_init()`, `wui_tk_font_attach_file()`, and `wui_tk_font_attach_memory()` create it on first use, with system fallback enabled for the regular (weight 400), bold (700), and monospace (400) roles. Creation does not start a background system-font scan automatically; fallback glyphs resolve lazily on the calling thread on first miss, avoiding platform font-resolver startup and extra thread memory when attached fonts cover all rendered glyphs. Callers that want asynchronous warmup can start a scan explicitly with `wui_tk_font_start_system_scan()`: when that scan finishes, the scan worker calls the wake function that the host registered (the SDL3 host registers `wui_tk_host_sdl3_wake_main_loop()`), and the next `wui_tk_imm_begin_frame()` discards cached fallback placeholders. `wui_tk_imm_set_display_size()` applies its device pixel ratio to the shared font system, so contexts on displays with different ratios rasterize glyphs at the ratio applied last.
+wui_tk owns a single role-based font system for the process, the shared font system, which renders scene text. `wui_tk_imm_init()`, `wui_tk_font_attach_file()`, `wui_tk_font_attach_memory()`, and `wui_tk_font_shared_begin_frame()` (called by `wui_tk_imm_begin_frame()` and the retained path of `wui_tk_app_run()`) create the shared font system on first use, with system fallback enabled for the regular (weight 400), bold (700), and monospace (400) roles. Creation does not start a background system-font scan automatically; fallback glyphs resolve lazily on the calling thread on first miss, avoiding platform font-resolver startup and extra thread memory when attached fonts cover all rendered glyphs. Callers that want asynchronous warmup can start a scan explicitly with `wui_tk_font_start_system_scan()`: when that scan finishes, the scan worker calls the wake function that the host registered (the SDL3 host registers `wui_tk_host_sdl3_wake_main_loop()`), and the next `wui_tk_imm_begin_frame()` discards cached fallback placeholders. `wui_tk_imm_set_display_size()` applies its device pixel ratio to the shared font system, so contexts on displays with different ratios rasterize glyphs at the ratio applied last.
 
 Renderers, hosts, audits, and the painting functions in `include/wui_tk/ui.h` use the shared font system only when it exists and never create it. Without it they measure and draw text with the 5x7 bitmap font, so an application that renders only cell-font text, such as one built on the yasl host, never pays for the role-based font system.
 
@@ -50,7 +50,7 @@ Renderers, hosts, audits, and the painting functions in `include/wui_tk/ui.h` us
 | Memory-mapped font files | `wui_tk_font_attach_file()` and system fallback lookups map regular font files read-only via `mmap()` on POSIX or `MapViewOfFile()` on Windows, falling back to a bounded heap read for non-regular files or failed mappings; mapped blobs deduplicate by file identity and share reference-counted backend face handles across roles |
 | Glyph atlas | `wui_tk_atlas_init()` allocates a `512x512` R8 coverage atlas (growing up to `4096x4096`) and defers allocating the RGBA8 plane until a color or subpixel glyph requires it; atlas growth rescales cached glyph UVs in place and increments the shared system epoch, and per-plane dirty rectangles drive sub-region GPU uploads |
 | Dynamic Fontconfig (`src/font/fc_dl.c`) | On FreeType builds, `wui_tk_fc_acquire_config()` loads `libfontconfig.so.1` (`libfontconfig.1.dylib` on macOS) via `dlopen()` and reuses the `FcInit()` configuration via `FcConfigReference(NULL)` instead of parsing configuration XML twice; OS raster preference probes release their temporary configuration immediately, and `wui_tk_fc_release_ref()` calls `FcFini()` and `dlclose()` (plus `malloc_trim(0)` on glibc) when the reference count returns to zero |
-| Word-shaping cache | A lazily allocated `20.8 KiB` two-way set-associative cache gated by a two-hit admission filter and invalidated on `shape_epoch` changes caches shaped short words so repeated UI labels bypass HarfBuzz shaping |
+| Word-shaping cache | A lazily allocated `20.4 KiB` (20,848-byte) two-way set-associative cache gated by a two-hit admission filter and invalidated on `shape_epoch` changes caches shaped short words so repeated UI labels bypass HarfBuzz shaping |
 
 `wui_tk_font_attach_file()` and `wui_tk_font_attach_memory()` add faces to the shared font system. A face attached without `WUI_TK_FONT_ATTACH_MERGE` becomes the primary face of its role and replaces every face attached to that role before it; a merged face extends the role's chain. A code point in a face's `exclude_ranges` falls through to the next face of the chain, which is how an icon font merged after a text face serves the icon code points. Attached faces remain registered until `wui_tk_font_done()`. A memory font is borrowed, so its bytes must remain valid until that call.
 
@@ -98,10 +98,11 @@ The internal row walk in `src/render/grid/walk.c` reads the requested column ran
 
 ## Internal Font Subsystem
 
-The internal font declarations live in headers under `src/font/internal/`. None of them is installed, and none of their functions carries `WUI_TK_EXPORT`. Code in `src/` and `tests/` includes the header it needs directly.
+The internal font declarations live in headers under `src/font/internal/`, alongside `src/font/frame.h` for the cross-module frame hook. None of these headers is installed, and none of their functions carries `WUI_TK_EXPORT`. Code in `src/` and `tests/` includes the header it requires directly.
 
 | Header | Contents |
 |---|---|
+| `src/font/frame.h` | Cross-module frame hook (`wui_tk_font_shared_begin_frame()`) that prepares the shared font system for `src/app/app.c` and `src/ui/imm_context.c` |
 | `src/font/internal/font_system.h` | Role-based font system: `wui_tk_font_system`, face handles, source descriptors, metrics, shaped glyphs, the glyph atlas, shaping, measurement, and grid glyph fetches |
 | `src/font/internal/cell_font.h` | Cell-font stack: `wui_tk_font_instance`, `wui_tk_glyph`, `wui_tk_cell_metrics`, the glyph cache, grapheme interning, cell-aligned symbol drawing, backend and thread control, and the family and size configuration |
 | `src/font/internal/style.h` | `wui_tk_font_style_flag`, `wui_tk_font_variant`, and the compile-time checks that tie them to the public style bits |
@@ -110,6 +111,9 @@ The internal font declarations live in headers under `src/font/internal/`. None 
 | `src/font/internal/glyph.h` | Glyph, tile, and run cache structures of an instance |
 | `src/font/internal/backend.h` | Platform backend interface for cell-font rendering and run shaping |
 | `src/font/internal/fc_dl.h` | Reference-counted dynamic Fontconfig loader (`dlopen()` / `dlclose()`) shared by FreeType font modules |
+| `src/font/internal/freetype.h` | FreeType cell-font backend internals: face slots (`wui_tk_ft_face_slot`), thread-local FreeType library and ASCII glyph-ID cache, Fontconfig queries, fallback scanning, and HarfBuzz run shaping |
+| `src/font/internal/layout.h` | OpenType GSUB/GPOS layout reach analysis (`wui_tk_font_layout`) for fast shaping bypass in cell runs |
+| `src/font/internal/shaping.h` | Shared HarfBuzz shaping helper (`wui_tk_cell_shape_text()`) suppressing ligatures across long `=` runs |
 
 ### Style and variant bits
 

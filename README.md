@@ -8,14 +8,16 @@
 
 | Module | Public headers | Depends on | Responsibility |
 |---|---|---|---|
-| `base` | `version.h`, `types.h`, `str.h`, `color.h`, `geom.h`, `arena.h`, `handle.h`, `damage.h`, `platform.h`, `file_dialog.h` | — | Length-delimited slices, sRGB color math, chunked and ping-pong arenas, generational slot pools, damage tracking, built-in RFC 8259 JSON serialization, and native file dialogs |
+| `base` | `version.h`, `types.h`, `str.h`, `color.h`, `geom.h`, `arena.h`, `handle.h`, `damage.h`, `png.h`, `unicode.h`, `platform.h`, `file_dialog.h`, `input.h` | — | Length-delimited slices, sRGB color math, chunked and ping-pong arenas, generational slot pools, damage tracking, PNG encoding, UTF-8 and UAX #29 segmentation, built-in RFC 8259 JSON serialization, input queues and keybindings, and native file dialogs |
 | `scene` | `palette.h`, `anim.h`, `scene.h` | `base` | Theme palettes, animation easing, analytical Gaussian shadows, retained slices, textured-instance tracking (`WUI_TK_SCENE_FLAG_TEX_COUNT_VALID`), and 64-byte GPU primitive instances |
 | `font` | `font.h`, `icons.h` | `scene`, `base` | FreeType, HarfBuzz, and Core Text shaping, `5x7` fallback bitmap glyphs, monospace phase caching, `512x512` R8 and lazy RGBA8 glyph atlases, and read-only memory-mapped font files |
 | `render` | `gpu.h`, `render.h`, `grid.h` | `font`, `scene`, `base` | Dynamic Vulkan 1.3 and Metal GPU compositors, runtime-dispatched SIMD CPU rasterizers (including direct XRGB output via `wui_tk_renderer_render_xrgb()`), and cell-grid damage planners |
-| `ui` | `ui.h`, `imm.h`, `css.h`, `look.h`, `view.h`, `audit.h`, `script.h` | `font`, `scene`, `base` | Retained widget trees, immediate-mode widgets, CSS stylesheets, theme catalogs with JSON export, accessibility, UI audits, and input scripts |
-| `host/sdl3` | `host_sdl3.h` | `ui`, `render`, `font`, `scene`, `base` | SDL3 event translation, wake latches, resize pacing, clipboard, IME, Vulkan surface creation, and menu hooks |
-| `host/yasl` | `host_yasl.h` | `ui`, `render`, `font`, `scene`, `base` | YASL multi-window host, input adapter, and AccessKit accessibility provider |
+| `ui` | `ui.h`, `imm.h`, `css.h`, `look.h`, `view.h`, `widgets.h`, `accessibility.h`, `chrome.h`, `audit.h`, `script.h` | `font`, `scene`, `base` | Stateless control painters, retained widget trees and built-in controls, immediate-mode widgets, CSS stylesheets, theme catalogs with JSON export, accessibility trees, window chrome layout detection, UI audits, and input scripts |
+| `host/sdl3` | `host_sdl3.h`, `dialog.h` | `ui`, `render`, `font`, `scene`, `base` | SDL3 event translation, wake latches, resize pacing, clipboard, IME, Vulkan surface creation, modal dialog windows, and menu hooks |
+| `host/yasl` | `host_yasl.h`, `host_yasl_inspector.h`, `host_yasl_testing.h` | `ui`, `render`, `font`, `scene`, `base` | YASL multi-window host, input adapter, AccessKit accessibility provider, UI inspector server, and headless test hooks |
 | `app` | `app.h` | Enabled host adapters and toolkit modules | Single-window runner for a retained widget root or an immediate-mode frame callback |
+
+Include `wui_tk/wui_tk.h` for the umbrella C header covering `base`, `scene`, `ui`, and (when present) `font` and `render`. Include `wui_tk/cxx.hpp` for the optional C++20 header facade, which wraps `cxx/base.hpp`, `cxx/scene.hpp`, `cxx/render.hpp`, `cxx/ui.hpp`, `cxx/imm_dsl.hpp`, and (when SDL3 headers are present) `cxx/sdl3.hpp`.
 
 ## Memory, handle, and GPU lifetime guarantees
 
@@ -52,7 +54,7 @@
 | `WUI_TK_ENABLE_CPU_RENDER` | `ON` | Builds the SIMD CPU scene rasterizer |
 | `WUI_TK_ENABLE_CELL_GRID` | `ON` | Builds the incremental cell-grid planner |
 | `WUI_TK_ENABLE_HOST_SDL3` | `ON` | Builds `wui_tk::host_sdl3` |
-| `WUI_TK_ENABLE_HOST_YASL` | `OFF` | Builds the full YASL adapter (`OFF` builds the `WUI_TK_ERR_UNSUPPORTED` stub) |
+| `WUI_TK_ENABLE_HOST_YASL` | `OFF` | Builds the full YASL adapter (`OFF` builds `ENOSYS` stubs for loop workers and file watches without defining `WUI_TK_ENABLE_YASL`) |
 | `WUI_TK_ENABLE_JSON` | `ON` | Enables the built-in RFC 8259 JSON writer (`WUI_TK_ENABLE_JSON=1`, without an external dependency) |
 | `WUI_TK_ENABLE_ACCESSIBILITY` | `OFF` | Enables AccessKit accessibility tree integration (uses lazy `dlopen()` on Linux unless `WUI_TK_ACCESSIBILITY_STATIC=ON`) |
 | `WUI_TK_ACCESSIBILITY_STATIC` | `OFF` | Links AccessKit statically on Linux instead of loading `libaccesskit-c-0.23.so.0` lazily via `dlopen()` |
@@ -90,7 +92,7 @@ Include `wui_tk/app.h` and link `dependency('wui_tk-app', fallback: ['wui_tk', '
 | Launch variable | Values | Default |
 |---|---|---|
 | `WUI_TK_SURFACE` | `auto`, `yasl`, `sdl3` | Try YASL, then SDL3, when built |
-| `WUI_TK_RENDERER` | `auto`, `cpu`, `vulkan`, `metal` | Try the platform's GPU backend, then CPU, when built |
+| `WUI_TK_RENDERER` | `auto`, `cpu`, `vulkan`, `metal` (`opengl`, `d3d12`, and `dx12` are recognized as unavailable and return `WUI_TK_ERR_UNSUPPORTED`) | Try the platform's GPU backend, then CPU, when built |
 
 The runner reads the overrides at launch and tries compatible combinations. An explicit renderer selection requires that backend to initialize and present on the selected host. A retained node constructor appends the node to its parent and transfers ownership to that parent. Pass `NULL` for a detached node, then pass the root to the runner to transfer ownership. To quit from a retained callback, call `wui_tk_app_request_quit(NULL)` on the UI thread.
 
@@ -146,8 +148,8 @@ int main() {
 ### Zig (`zig translate-c`)
 
 ```sh
-zig translate-c -I include -I build-cmake-unity/include include/wui_tk/wui_tk.h > wui_tk_c.zig
-zig test -lc -lm build-cmake-unity/libwui_tk_scene.a build-cmake-unity/libwui_tk_base.a \
+zig translate-c -I include -I build-cmake/include include/wui_tk/wui_tk.h > wui_tk_c.zig
+zig test -lc -lm build-cmake/libwui_tk_ui.a build-cmake/libwui_tk_scene.a build-cmake/libwui_tk_base.a \
   --dep wui_tk_c -Mroot=tests/ffi/test_zig.zig -Mwui_tk_c=wui_tk_c.zig
 ```
 
@@ -178,10 +180,10 @@ revision = main
 depth = 1
 
 [provide]
-wui_tk = wui_tk_dep
+dependency_names = wui_tk, wui_tk-base, wui_tk-scene, wui_tk-font, wui_tk-render, wui_tk-ui, wui_tk-host-yasl, wui_tk-host-sdl3, wui_tk-app
 ```
 
-Reference `dependency('wui_tk')` in the parent `meson.build`:
+`wui_tk/meson.build` registers those names through `meson.override_dependency()` (`wui_tk-host-sdl3` is registered when `host_sdl3` is enabled, and `wui_tk-app` is registered when `host_yasl` or `host_sdl3` is enabled). Reference `dependency('wui_tk')` for the umbrella library, or request individual module dependencies such as `dependency('wui_tk-ui')` or `dependency('wui_tk-app')`, in the parent `meson.build`:
 
 ```meson
 wui_tk_dep = dependency('wui_tk', default_options: ['tests=false', 'host_yasl=disabled'])
@@ -216,7 +218,7 @@ python3 -I tools/dev/dirgraph.py
 meson setup build-meson -Dtests=true -Db_sanitize=address,undefined
 meson compile -C build-meson
 meson test -C build-meson --print-errorlogs
-cmake -S . -B build-cmake-unity -G Ninja -DCMAKE_UNITY_BUILD=ON -DWUI_TK_BUILD_TESTS=ON
-cmake --build build-cmake-unity
-ctest --test-dir build-cmake-unity --output-on-failure
+cmake -S . -B build-cmake -G Ninja -DWUI_TK_BUILD_TESTS=ON
+cmake --build build-cmake
+ctest --test-dir build-cmake --output-on-failure
 ```

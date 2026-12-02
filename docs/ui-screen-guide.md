@@ -1,98 +1,102 @@
 # Build a window screen
 
-Use this guide to add a small screen to an app window.
-It uses the framework screen API (`ui/ui.h`) and the window binding (`ui/yasl/client.h`).
-The UI core does not use yasl headers.
-Only app code opens windows and mounts window content.
-
-**Note (2026-11-30):** This document moved here from `wsap_term`. Many identifiers in it predate the `wui_tk_` prefix and the current file layout, and need to be checked against the headers in `include/wui_tk/`.
+Use this guide to build and mount a retained screen inside a YASL host window using the declarative view API (`wui_tk/view.h`, `wui_tk/widgets.h`) and the YASL multi-window host (`wui_tk/host_yasl.h`). The `ui` module never includes `yasl` headers; only host and application code opens windows and mounts window content. For a single-window application that does not require a multi-window YASL host, use `wui_tk_app_run()` (`wui_tk/app.h`) with constructor-owned widgets (as in `examples/counter.c`) or an immediate-mode frame callback (as in `examples/imm_demo.c`).
 
 ## Create and mount the screen
 
-This example expects an app window that is already open.
-The app supplies the window frame composer when it opens the window.
-The existing app composer is `app_compose_frame()` in `src/app/app.c`.
-It builds the UI scene and sends it to the renderer.
-Screen code does not render a frame or dispatch native input.
+This example mounts a declarative view into an open `wui_tk_yasl_window`. When the application opens the window with `wui_tk_yasl_window_open()`, it supplies a `wui_tk_yasl_frame_composer` callback in `wui_tk_yasl_open_spec.compose`. That composer calls `wui_tk_yasl_ui_build_frame()` to build the UI scene, submits the scene to the renderer, and finishes the frame with `wui_tk_yasl_ui_frame_done()`. Screen code neither renders frames nor dispatches native input directly.
 
 ```c
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 
-#include "ui/ui.h"
-#include "ui/yasl/client.h"
+#include "wui_tk/host_yasl.h"
+#include "wui_tk/view.h"
+#include "wui_tk/widgets.h"
 
 enum example_action {
     EXAMPLE_APPLY = 1,
 };
 
 struct example_screen {
-    struct ui_view *view;
-    struct ui_input *name;
-    struct ui_label *result;
+    struct wui_tk_view *view;
+    wui_tk_input *name;
+    wui_tk_label *result;
 };
 
-static bool example_action(struct ui_widget *source,
-                           const struct ui_action *action, void *userdata)
+static bool example_action(wui_tk_widget *source,
+                           const wui_tk_action *action, void *userdata)
 {
     (void)source;
     struct example_screen *screen = userdata;
-    if (action->kind != UI_ACTION_ACTIVATE || action->id != EXAMPLE_APPLY)
+    if (action->kind != WUI_TK_ACTION_ACTIVATE || action->id != EXAMPLE_APPLY) {
         return false;
-    if (!ui_label_set_text(screen->result, ui_input_text(screen->name)))
+    }
+    if (!wui_tk_label_set_text(screen->result, wui_tk_input_text(screen->name))) {
         fprintf(stderr, "example: cannot update the result\n");
+    }
     return true;
 }
 
-static void example_destroy(struct window *window)
+static void example_destroy(wui_tk_yasl_window *window)
 {
-    struct example_screen *screen = window_ui_content(window);
-    ui_view_destroy(screen->view);
+    struct example_screen *screen = wui_tk_yasl_ui_content(window);
+    wui_tk_view_destroy(screen->view);
     free(screen);
 }
 
-bool example_mount(struct window *window)
+bool example_mount(wui_tk_yasl_window *window)
 {
-    struct example_screen *screen = calloc(1, sizeof(*screen));
-    if (!screen)
+    struct example_screen *screen = calloc(1u, sizeof(*screen));
+    if (!screen) {
         return false;
+    }
 
-    const struct ui_node_desc root = {
-        .kind = UI_NODE_COLUMN,
-        .class_name = "example",
-        UI_CHILDREN(
-            { .kind = UI_NODE_INPUT, .key = "name",
-              .bind.input = &screen->name,
-              .props.input = { .accessible_name = "Name" } },
-            { .kind = UI_NODE_BUTTON, .action_id = EXAMPLE_APPLY,
-              .props.button = { .text = "Apply" } },
-            { .kind = UI_NODE_LABEL, .key = "result", .id_name = "result",
-              .bind.label = &screen->result }
-        ),
+    const wui_tk_node_desc children[] = {
+        { .kind = WUI_TK_NODE_INPUT,
+          .key = WUI_TK_LIT("name"),
+          .bind.input = &screen->name,
+          .props.input = { .accessible_name = WUI_TK_LIT("Name") } },
+        { .kind = WUI_TK_NODE_BUTTON,
+          .action_id = EXAMPLE_APPLY,
+          .props.button = { .text = WUI_TK_LIT("Apply") } },
+        { .kind = WUI_TK_NODE_LABEL,
+          .key = WUI_TK_LIT("result"),
+          .id_name = WUI_TK_LIT("result"),
+          .bind.label = &screen->result },
+    };
+    const wui_tk_node_desc root = {
+        .kind = WUI_TK_NODE_COLUMN,
+        .class_name = WUI_TK_LIT("example"),
+        .children = children,
+        .child_count = sizeof(children) / sizeof(children[0]),
         .on_action = example_action,
         .action_userdata = screen,
     };
-    struct ui_view_diagnostic diagnostic;
-    screen->view = ui_view_mount_ex(&root, &diagnostic);
+    wui_tk_view_diagnostic diagnostic = {0};
+    screen->view = wui_tk_view_mount(&root, &diagnostic);
     if (!screen->view) {
-        const char *key = diagnostic.node ? diagnostic.node->key : NULL;
-        fprintf(stderr, "example: %s: %s (node: %s)\n",
-                ui_view_error_message(diagnostic.error),
-                diagnostic.detail ? diagnostic.detail : "No details",
-                key ? key : "unknown");
+        wui_tk_str key = (diagnostic.node && diagnostic.node->key.len > 0u)
+            ? diagnostic.node->key : WUI_TK_LIT("unknown");
+        wui_tk_str detail = diagnostic.detail.len > 0u
+            ? diagnostic.detail : WUI_TK_LIT("No details");
+        fprintf(stderr, "example: %s: %.*s (node: %.*s)\n",
+                wui_tk_view_error_message((wui_tk_view_error)diagnostic.error),
+                (int)detail.len, detail.data,
+                (int)key.len, key.data);
         free(screen);
         return false;
     }
 
-    const struct window_ui_spec spec = {
+    const wui_tk_yasl_ui_spec spec = {
         .name = "example",
-        .root = ui_view_root(screen->view),
+        .root = wui_tk_view_root(screen->view),
         .content = screen,
         .destroy = example_destroy,
     };
-    if (!window_ui_mount(window, &spec)) {
-        ui_view_destroy(screen->view);
+    if (!wui_tk_yasl_ui_mount(window, &spec)) {
+        wui_tk_view_destroy(screen->view);
         free(screen);
         return false;
     }
@@ -100,164 +104,75 @@ bool example_mount(struct window *window)
 }
 ```
 
-The app calls `example_mount()` after `window_open()` succeeds.
-If mounting fails, the app closes the window.
-The app sets the window theme after mounting.
-See `open_settings()` and `style_window()` in `src/app/app.c` for the complete app path.
+The application calls `example_mount()` after `wui_tk_yasl_window_open()` succeeds, closes the window with `wui_tk_yasl_window_close()` if mounting fails, and applies base and theme stylesheets with `wui_tk_yasl_ui_set_style()` once mounted.
 
-The view copies the descriptor strings during `ui_view_mount_ex()`.
-The local descriptor and its child array can then go away.
-`UI_CHILDREN()` sets the child array and its count together.
-Define nested descriptors that use `UI_CHILDREN()` in separate variables.
-The C preprocessor cannot expand a macro inside another call to itself.
-The view owns the widget storage.
-The screen owns the view and the action userdata.
-After a successful window mount, the window calls `example_destroy()` during teardown.
-The window detaches the content root before that callback.
-If mounting fails, the caller still owns the screen and destroys it.
-Keep callback userdata alive until dispatch returns.
-Do not destroy the view during an action callback.
+`wui_tk_view_mount()` copies all descriptor string slices during mounting, so local descriptor structs and child arrays can leave scope immediately afterward. Pass child descriptors through `.children` and `.child_count`, defining nested child arrays in separate `const wui_tk_node_desc` variables. The view owns its widget storage, while the screen struct owns the view and action userdata. After a successful `wui_tk_yasl_ui_mount()`, window teardown detaches `spec.root` from the window root and then invokes `example_destroy()`. If mounting fails, the caller retains ownership of the screen and releases both the view and the screen struct. Keep callback userdata alive until dispatch returns, and never destroy the view from inside an action callback.
 
-The `bind` fields write typed widget handles when the mount succeeds.
-The slots are unchanged if the mount fails.
-The handles stay valid until the view is destroyed.
-The binding field must match the descriptor kind.
-Keys also identify widgets for typed lookup within a view.
-They are not CSS IDs.
-Use `id_name` for a CSS ID and an inspector selector.
-The inspector also accepts `@key` to select a widget by its view key.
-Each view key must be unique.
-The typed lookup returns `NULL` if the key or widget type does not match.
-Use stable handles and setters to update the mounted screen.
-This preserves widget focus and edit state between updates.
+The `bind` slots in `wui_tk_node_desc` receive typed widget handles only when mounting or updating succeeds; a failed call leaves those slots unchanged. Each binding field must match its node kind, and handles remain valid until the view is destroyed or the node is removed. View keys (`key`) identify widgets for typed lookups such as `wui_tk_view_input()` and `wui_tk_view_label()`, and must be unique within a view. View keys are distinct from CSS IDs: use `id_name` for CSS `#id` rules and `#id` inspector selectors, and use `@key` in the inspector to select a widget by view key. A typed lookup returns `NULL` if the key does not exist or has a different widget kind. Update mounted controls through their typed handles and setters so controls retain focus and editing state.
 
-`ui_view_update()` re-describes a mounted view from a new descriptor tree.
-A node with a key takes over the mounted node with the same key.
-A node without a key takes over the mounted node at the same child index.
-The node kind must be the same.
-A node that takes over a widget keeps its focus, its hover, and its edit state.
-The view applies the new text, the new disabled state, and the new style identity.
-A node without a match gets a new widget.
-A mounted node without a match loses its widget, and the view clears its handle.
-The children follow the descriptor order.
-A supplied widget node keeps its widget only when the new descriptor supplies the same widget.
-A different widget replaces the whole node.
-An action handler can call `ui_view_update()`.
-The view then frees the storage of a removed node after the dispatch ends.
-`ui_view_update_ex()` reports the descriptor that caused a failure.
-A failed update keeps the mounted nodes.
-A matched widget can hold the properties that the update applied before it failed.
+`wui_tk_view_update()` reconciles a mounted view against a new descriptor tree. A descriptor with a key matches the mounted sibling node carrying the same key; a descriptor without a key matches the mounted node at the same child index. Matched nodes must share the same `wui_tk_node_kind`. A matched widget keeps its focus, hover state, and edit state while receiving the updated text, disabled state, and style identity. Unmatched descriptors allocate new widgets, removed nodes destroy their widgets and clear their bound handle slots, and children adopt the new descriptor order. A `WUI_TK_NODE_WIDGET` node reuses its widget only when the updated descriptor supplies the identical widget pointer; a different pointer replaces the node. An action handler can call `wui_tk_view_update()`, and the view defers freeing removed node storage via `wui_tk_surface_post()` until dispatch ends. Pass a `wui_tk_view_diagnostic` pointer to `wui_tk_view_update()` to inspect failure details; a failed update preserves the mounted tree, though matched widgets can keep property changes applied before the failing node.
 
-A list node holds a `ui_list`, and its class name is the list style class.
-Use `ui_view_list()` to get the list handle.
-A menu node holds a `ui_menu` and its layer.
-The menu opens when the descriptor sets items, and it closes when they are empty.
-The menu layer is the node widget.
-Add the layer to the surface overlay layer to show the menu above the content.
-Use `ui_view_menu()` to get the menu handle.
+A `WUI_TK_NODE_LIST` node owns a `wui_tk_list` whose CSS style class comes from `class_name`; retrieve the list handle with `wui_tk_view_list()`. A `WUI_TK_NODE_MENU` node owns a `wui_tk_menu` and its `wui_tk_menu_layer`. The menu opens when `props.menu.count > 0` and closes when `props.menu.count == 0`. The menu layer is the node's widget, so attach it to the surface overlay layer (`wui_tk_surface_add_overlay()`) to display the menu over screen content, and retrieve the menu handle with `wui_tk_view_menu()`.
 
-The view observes each widget that it owns.
-When another owner destroys one of these widgets, the view clears its reference.
-The typed handle becomes `NULL`.
-An update can then create the node again.
+The view registers a destroy observer on every widget it owns. If external code destroys a view-owned widget, the view clears its internal pointer and sets any bound handle slot to `NULL`, allowing a subsequent `wui_tk_view_update()` to recreate the node.
 
-The diagnostic gives an error, a detail message, and, when applicable, the descriptor that caused it.
-The descriptor pointer is borrowed from the input tree.
-Read it before the descriptor tree goes out of scope.
-Use `ui_view_error_message()` to get a description of the error.
-A dropdown descriptor adds its popup to the surface overlay layer.
-The layer lets a popup extend outside a scrollview.
-`ui_view_root()` returns the widget of the described root.
+When `wui_tk_view_mount()` or `wui_tk_view_update()` fails with a non-NULL `out_diag`, the diagnostic records an error code (`wui_tk_view_error`), a detail slice (`detail`), and, when applicable, a borrowed `node` pointer into the input descriptor tree. Read `diagnostic.node` before the descriptor tree leaves scope, and call `wui_tk_view_error_message()` for a static description of the error code. A `WUI_TK_NODE_DROPDOWN` opens its popup on the surface overlay layer so the popup can extend outside scrollviews. `wui_tk_view_root()` returns the root `wui_tk_widget` of the mounted view.
 
 ## Actions and state
 
-An action starts at its source widget and bubbles to its parents.
-Return `true` to stop the action.
-An action has a kind, an integer ID, and fields for item or position data.
-The control determines which fields apply.
-See [UI library](ui-library-state.md#actions) for the action kinds.
+An action originates at its source widget and bubbles up through ancestor widgets until a handler returns `true`. Each `wui_tk_action` carries a kind, an integer `id`, an item `index`, an extra `arg`, and a `pos` coordinate, with each widget populating the fields relevant to its action; see [Actions](ui-library-state.md#actions) for the action kinds.
 
-An input emits `UI_ACTION_CHANGE` for user edits.
-`ui_input_set_text()` loads a value without a change action.
-It replaces the input text, clears undo history, and moves the caret to the end.
-Do not set the text on each paint or frame.
-The screen owns the application state and decides when to update the control.
+A `wui_tk_input` emits `WUI_TK_ACTION_CHANGE` for user and accessibility edits. `wui_tk_input_set_text()` loads a value without emitting a change action, replacing the text, clearing undo history, and moving the caret to the end. Never set input text on every paint or frame; the screen owns application state and updates controls only when that state changes.
 
-Use `window_close()` to request that the app close a window.
-Do not free the screen from its input or action callback.
-Keep the callback data and widgets valid until the callback returns.
+Call `wui_tk_yasl_host_request_close()` to trigger the host's close hook, or `wui_tk_yasl_window_close()` to close the window directly. Never free the screen struct or its view from inside an input or action callback; keep callback userdata and widgets valid until the callback returns.
 
 ## Style and inspect
 
-Use CSS for screen appearance.
-The app owns the theme sheet and calls `window_ui_set_style()` after mounting.
-It calls that function again when the theme changes.
-Keep the sheet valid while the window uses it.
-The UI resolves CSS values over the C layout defaults.
-For example:
+Style screens with CSS. The application owns the `wui_tk_css_sheet` instances and passes them to `wui_tk_yasl_ui_set_style(window, sheet, theme_sheet, background)` after mounting and whenever the theme changes, keeping both sheets alive while the window uses them. Resolved CSS properties override C widget defaults:
 
 ```css
 .example { flex-direction: column; align-items: stretch; padding: 12px; gap: 8px; }
 #result { color: #ffffff; }
 ```
 
-The CSS implementation is a subset of browser CSS.
-Sheets support `:root` variables and `var()` calls with fallback values.
-A theme can set `:root` variables to change default chrome styles.
+The stylesheet parser supports a subset of CSS including `:root` custom properties, `var()` references with fallback values, and `color-mix(in srgb, ...)`. A theme sheet can override `:root` variables to recolor default widget rules from `assets/ui/core.css`:
 
 ```css
 :root { --accent: #3daee9; --surface: #141618; }
 .panel { background: var(--surface, #1e1e2e); border-color: var(--accent); }
 ```
 
-See [Flex layout](ui-library-state.md#flex-layout) for sizing and layout rules.
-Unknown properties produce a diagnostic on standard error.
-The inspector shows the resolved style.
+See [Flex layout](ui-library-state.md#flex-layout) for sizing, wrapping, alignment, and spacing rules. Parse stylesheets with `wui_tk_css_parse_with_diagnostics()` to receive diagnostics for unknown properties, invalid values, syntax errors, and unsupported selectors via `wui_tk_css_diagnostic_fn`; `wui_tk_css_parse()` ignores non-fatal diagnostics while still returning `WUI_TK_ERR_VALIDATION` when validation errors occur.
 
-Start the app with the inspector socket and open the screen:
+To inspect a live YASL host application, start the inspector server in host code with `wui_tk_yasl_debug_server_start(loop, host, socket_path)` (`wui_tk/host_yasl_inspector.h`), or evaluate inspector commands in-process with `wui_tk_yasl_debug_eval()`. Consumer applications such as `wsap_term` expose this socket via a CLI flag and helper script:
 
 ```sh
-build/bin/wsap_term --debug-socket /tmp/wsap.sock &
-export WSAP_DEBUG_SOCKET=/tmp/wsap.sock
-scripts/wsap-debug windows
+./my_app --debug-socket ./debug.sock &
+export WSAP_DEBUG_SOCKET=./debug.sock
+wsap-debug windows
 ```
 
-Select the screen window number from `windows`.
-Replace `N` with that number in these commands:
+Select the target window index `N` from the `windows` response and send inspection commands over the socket:
 
 ```sh
-scripts/wsap-debug tree -w N --depth 4
-scripts/wsap-debug widget -w N '@name'
-scripts/wsap-debug lint -w N
-scripts/wsap-debug screenshot -w N /tmp/example.png
+wsap-debug tree -w N --depth 4
+wsap-debug widget -w N '@name'
+wsap-debug lint -w N
+wsap-debug screenshot -w N ./example.png
 ```
 
-The tree shows widget bounds, flags, and pending work.
-The widget command shows resolved style and reported parts.
-Run `lint` for each screen that you change.
-It must report no findings.
-See [UI debugging](https://github.com/wenekar/wsap_term/blob/main/docs/ui-debugging.md) for headless runs, input injection, and scene inspection.
+`tree` reports widget bounds, flags, and pending invalidation. `widget` reports resolved CSS styles and `debug_parts` sub-regions. Run `lint` on every modified screen and confirm zero findings before finishing. Consumers such as `wsap_term` also document headless inspection, input injection, and scene capture workflows built on `wui_tk/host_yasl_inspector.h`.
 
-## When you need a custom widget
+## Custom widgets in a view
 
-Use `UI_NODE_WIDGET` for a custom widget or a control that the descriptor does not cover.
-Initialize the widget first and keep it detached until the view mounts.
-For example:
+Use `WUI_TK_NODE_WIDGET` to embed a custom widget or a widget configured outside descriptor properties. Initialize the widget first and keep it detached until `wui_tk_view_mount()` succeeds:
 
 ```c
-struct ui_node_desc control = {
-    .kind = UI_NODE_WIDGET,
-    .key = "custom",
+const wui_tk_node_desc control = {
+    .kind = WUI_TK_NODE_WIDGET,
+    .key = WUI_TK_LIT("custom"),
     .props.widget = &custom->widget,
 };
 ```
 
-The caller owns the widget storage and keeps it alive until view destruction.
-On success, the view destroys the widget and its descendants.
-It does not free their enclosing storage.
-On failure, the caller keeps the detached widget and destroys it.
-Use `ui_view_widget(view, "custom")` to find the widget by key.
-Do not copy a widget after initialization.
-Keep strings passed to `ui_widget_set_style_identity()` valid while the widget uses them.
-These rules differ from the copied descriptor strings of a view.
-See [custom widgets and lifetime](ui-library-state.md#custom-widgets) for layout, paint, invalidation, and debug parts.
+The caller owns the custom widget's backing storage and must keep that storage alive until `wui_tk_view_destroy()` completes. After a successful mount, `wui_tk_view_destroy()` destroys the widget and its descendants without freeing the caller's enclosing struct. If mounting fails, the widget remains detached and the caller destroys it. Look up the widget by key with `wui_tk_view_find_key(view, WUI_TK_LIT("custom"))`. Never copy a `wui_tk_widget` after initialization. Keep strings passed to `wui_tk_widget_set_style_identity()` alive while the widget uses them (or call `wui_tk_widget_set_identity()` to store owned copies of `wui_tk_str` slices). For custom `wui_tk_widget_ops` callbacks covering layout, painting, invalidation, and `debug_parts`, see [Custom widgets](ui-library-state.md#custom-widgets) and [Lifetime](ui-library-state.md#lifetime).
