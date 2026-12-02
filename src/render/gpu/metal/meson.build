@@ -15,4 +15,4 @@ metal_shaders = custom_target(
     ],
 )
 
-render_sources += [metal_shaders] + files('render.m')
+render_sources += [metal_shaders] + files('frame_log.m', 'render.m')

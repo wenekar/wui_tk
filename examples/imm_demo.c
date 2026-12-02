@@ -391,7 +391,9 @@ static void print_usage(const char *argv0) {
            "  --font PATH         Attach a TrueType/OpenType regular UI font\n"
            "  --bold-font PATH    Attach a TrueType/OpenType bold UI font\n"
            "  --icon-font PATH    Attach a Lucide icon font (enables PUA icons)\n"
-           "  --help              Show this help text\n",
+           "  --help              Show this help text\n"
+           "\nSet WUI_TK_FRAME_LOG=PATH to write a Cocoa/Metal frame trace.\n"
+           "Set WUI_TK_METAL_PRESENT=immediate for lower latency with VSync off.\n",
            argv0);
 }
 

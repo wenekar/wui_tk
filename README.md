@@ -93,8 +93,27 @@ Include `wui_tk/app.h` and link `dependency('wui_tk-app', fallback: ['wui_tk', '
 |---|---|---|
 | `WUI_TK_SURFACE` | `auto`, `yasl`, `sdl3` | Try YASL, then SDL3, when built |
 | `WUI_TK_RENDERER` | `auto`, `cpu`, `vulkan`, `metal` (`opengl`, `d3d12`, and `dx12` are recognized as unavailable and return `WUI_TK_ERR_UNSUPPORTED`) | Try the platform's GPU backend, then CPU, when built |
+| `WUI_TK_METAL_PRESENT` | `sync`, `immediate` | `sync` |
 
 The runner reads the overrides at launch and tries compatible combinations. An explicit renderer selection requires that backend to initialize and present on the selected host. A retained node constructor appends the node to its parent and transfers ownership to that parent. Pass `NULL` for a detached node, then pass the root to the runner to transfer ownership. To quit from a retained callback, call `wui_tk_app_request_quit(NULL)` on the UI thread.
+
+#### Frame timing on macOS
+
+Set `WUI_TK_FRAME_LOG` to capture timing from the immediate-mode Cocoa/Metal runner. The trace replaces the specified file. Close the demo window to flush it.
+
+```sh
+WUI_TK_SURFACE=yasl WUI_TK_RENDERER=metal WUI_TK_FRAME_LOG=/tmp/imm-frames.jsonl \
+  build/examples/wui_tk_example_imm
+```
+
+Add `WUI_TK_METAL_PRESENT=immediate` to turn off Metal's display synchronization. This can reduce drag latency at the cost of less even presentation and possible tearing. The trace records the layer's actual setting in `display_sync`.
+
+Each line is a JSON record. Join `frame`, `gpu`, and `present` records by their numeric `frame` field. All times use the same monotonic clock in nanoseconds. A zero timestamp is unavailable. GPU and presentation feedback arrive asynchronously, so a frame can have missing feedback when the window closes.
+
+- `frame` records the latest pointer move queued by Cocoa and delivered to the app, how many moves the frame consumed, whether the left button was held, and the timing of drawable acquisition, UI building, and CPU submission. `refresh_hint_ns` is YASL's display interval estimate.
+- `drawable_wait_ns` measures the Metal worker's acquisition time. The UI thread continues processing events during that interval and samples the latest input after the drawable arrives.
+- `gpu` records the command buffer's GPU start, end, and completion callback. Compare `gpu_start_ns` with `commit_ns` to see queue time.
+- `present` records Metal's actual `presented_ns` timestamp. Compare consecutive nonzero timestamps to see presentation gaps. Subtract `pointer_queued_ns` from `presented_ns` on frames with pointer moves to measure Cocoa queue to presentation time.
 
 ## Documentation
 

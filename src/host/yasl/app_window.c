@@ -305,7 +305,8 @@ static void yasl_app_on_event(void *userdata, const yasl_event *event) {
     if (event->surface && event->surface != state->surface) {
         return;
     }
-    uint64_t now = wui_tk_time_now_ns() / UINT64_C(1000000);
+    uint64_t now_ns = wui_tk_time_now_ns();
+    uint64_t now = now_ns / UINT64_C(1000000);
     switch (event->type) {
         case YASL_EVENT_CLOSE:
         case YASL_EVENT_QUIT:
@@ -327,6 +328,14 @@ static void yasl_app_on_event(void *userdata, const yasl_event *event) {
             if (window->ui) {
                 yasl_app_dispatch(window->ui, event, now);
             } else {
+#ifdef __APPLE__
+                if (window->frame_log_enabled && event->type == YASL_EVENT_POINTER &&
+                    event->action == YASL_POINTER_MOVE) {
+                    window->pointer_queued_ns = event->time_ns;
+                    window->pointer_delivered_ns = now_ns;
+                    ++window->pointer_moves;
+                }
+#endif
                 yasl_app_input_push_event(&state->input, event, &state->double_click_ms);
                 window->changed = true;
             }
@@ -496,11 +505,23 @@ static void yasl_app_wake(wui_tk_app_window *window) {
 static void yasl_app_begin_input(wui_tk_app_window *window, uint32_t now_ms, wui_tk_imm_input *input) {
     yasl_app_window *state = window->state;
     yasl_app_input_snapshot(&state->input, now_ms, input);
+#ifdef __APPLE__
+    if (window->frame_log_enabled) {
+        window->refresh_hint_ns = yasl_surface_frame_interval_ns(state->surface);
+    }
+#endif
 }
 
 static void yasl_app_end_input(wui_tk_app_window *window) {
     yasl_app_window *state = window->state;
     yasl_app_input_end_frame(&state->input);
+#ifdef __APPLE__
+    if (window->frame_log_enabled) {
+        window->pointer_queued_ns = 0u;
+        window->pointer_delivered_ns = 0u;
+        window->pointer_moves = 0u;
+    }
+#endif
 }
 
 static void yasl_app_cursor(wui_tk_app_window *window, wui_tk_cursor cursor) {

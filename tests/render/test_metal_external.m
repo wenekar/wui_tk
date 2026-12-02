@@ -12,6 +12,7 @@
 #import <dispatch/dispatch.h>
 #import <objc/runtime.h>
 
+#include "render/internal/metal_target.h"
 #include "wui_tk/gpu.h"
 #include "wui_tk/grid.h"
 #include "wui_tk/render.h"
@@ -96,6 +97,28 @@ static IMP g_render_pass_descriptor_imp;
 }
 @end
 
+@interface WuiTkBlockingLayer : CAMetalLayer {
+@public
+    dispatch_semaphore_t entered;
+    dispatch_semaphore_t resume;
+    atomic_bool *worker_done;
+}
+@end
+
+@implementation WuiTkBlockingLayer
+- (id<CAMetalDrawable>)nextDrawable {
+    assert(!NSThread.isMainThread);
+    dispatch_semaphore_signal(entered);
+    assert(dispatch_semaphore_wait(resume, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) == 0);
+    if (worker_done) {
+        /* The worker drains this pool after publishing or discarding the result. */
+        WuiTkDeallocProbe *probe = [[[WuiTkDeallocProbe alloc] init] autorelease];
+        probe->flag = worker_done;
+    }
+    return nil;
+}
+@end
+
 /* Makes +[MTLRenderPassDescriptor renderPassDescriptor], which returns an autoreleased object
  * for every frame wui_tk renders, count the descriptors that are still alive. */
 static void count_render_pass_descriptors(void) {
@@ -135,6 +158,46 @@ static bool wait_for_dealloc(atomic_bool *flag) {
         usleep(10000);
     }
     return atomic_load(flag);
+}
+
+static void signal_drawable_ready(void *userdata) {
+    dispatch_semaphore_signal((dispatch_semaphore_t)userdata);
+}
+
+/* A pending acquisition leaves the caller free to process input or close the
+ * target. A late result after close must never wake the destroyed app. */
+static void test_async_drawable_acquisition(wui_tk_gpu_context *ctx) {
+    WuiTkBlockingLayer *layer = [[WuiTkBlockingLayer alloc] init];
+    layer->entered = dispatch_semaphore_create(0);
+    layer->resume = dispatch_semaphore_create(0);
+    dispatch_semaphore_t entered = layer->entered;
+    dispatch_semaphore_t resume = layer->resume;
+    dispatch_semaphore_t wake = dispatch_semaphore_create(0);
+    wui_tk_gpu_target *target = wui_tk_gpu_target_create(ctx, &(wui_tk_gpu_target_desc){
+        .metal_layer = layer,
+    });
+    assert(target);
+    wui_tk_metal_drawable_result result;
+    assert(!wui_tk_metal_target_prepare(target, signal_drawable_ready, wake, &result));
+    assert(dispatch_semaphore_wait(entered, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) == 0);
+    assert(!wui_tk_metal_target_prepare(target, signal_drawable_ready, wake, &result));
+    dispatch_semaphore_signal(resume);
+    assert(dispatch_semaphore_wait(wake, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) == 0);
+    assert(wui_tk_metal_target_prepare(target, signal_drawable_ready, wake, &result));
+    assert(result.status == WUI_TK_ERR_IO && result.end_ns >= result.start_ns);
+
+    atomic_bool worker_done = false;
+    layer->worker_done = &worker_done;
+    assert(!wui_tk_metal_target_prepare(target, signal_drawable_ready, wake, &result));
+    assert(dispatch_semaphore_wait(entered, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) == 0);
+    wui_tk_gpu_target_destroy(target);
+    [layer release];
+    dispatch_semaphore_signal(resume);
+    assert(wait_for_dealloc(&worker_done));
+    assert(dispatch_semaphore_wait(wake, DISPATCH_TIME_NOW) != 0);
+    dispatch_release(wake);
+    dispatch_release(resume);
+    dispatch_release(entered);
 }
 
 static void assert_pixel_near(const uint8_t *rgba, uint32_t w, uint32_t x, uint32_t y,
@@ -1106,6 +1169,7 @@ int main(void) {
         test_external_rejects_invalid(ctx, dev);
         test_entry_points_drain_their_pools(ctx, dev);
         test_wait_serial_for_unsubmitted_frame(ctx);
+        test_async_drawable_acquisition(ctx);
     }
     /* Outside every pool on purpose. */
     test_host_frames_without_pool(ctx, dev);

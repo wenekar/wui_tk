@@ -16,6 +16,13 @@ typedef struct wui_tk_app_window {
     bool changed;
     bool closed;
     bool retry_frame;
+#ifdef __APPLE__
+    bool frame_log_enabled;
+    uint64_t pointer_queued_ns;
+    uint64_t pointer_delivered_ns;
+    uint64_t refresh_hint_ns;
+    uint32_t pointer_moves;
+#endif
 } wui_tk_app_window;
 
 typedef struct wui_tk_app_geometry {

@@ -428,7 +428,8 @@ if(APPLE)
         COMMENT "Embedding Metal shader source"
         VERBATIM
     )
-    list(APPEND WUI_TK_RENDER_SOURCES "${WUI_TK_METAL_HDR}" src/render/gpu/metal/render.m)
+    list(APPEND WUI_TK_RENDER_SOURCES
+        "${WUI_TK_METAL_HDR}" src/render/gpu/metal/frame_log.m src/render/gpu/metal/render.m)
     list(APPEND WUI_TK_RENDER_PRIVATE_INCLUDES "${CMAKE_CURRENT_BINARY_DIR}/generated")
     list(APPEND WUI_TK_RENDER_DEPS "-framework Metal" "-framework QuartzCore" "-framework Foundation" "-framework CoreGraphics")
 elseif(WUI_TK_ENABLE_VULKAN)
@@ -985,6 +986,7 @@ if(WUI_TK_BUILD_TESTS)
 
     if(APPLE)
         add_executable(wui_tk_test_metal_external tests/render/test_metal_external.m)
+        target_include_directories(wui_tk_test_metal_external PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
         target_link_libraries(wui_tk_test_metal_external PRIVATE wui_tk::render)
         wui_tk_apply_strict_flags(wui_tk_test_metal_external)
         add_test(NAME wui_tk_metal_external COMMAND wui_tk_test_metal_external)

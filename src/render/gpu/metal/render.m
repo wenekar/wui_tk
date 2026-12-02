@@ -3,11 +3,14 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <dispatch/dispatch.h>
+#import <os/lock.h>
 #import <simd/simd.h>
 
 #include "wui_tk/gpu.h"
 #include "wui_tk/handle.h"
+#include "base/clock.h"
 #include "base/grow.h"
+#include "render/gpu/metal/frame_log.h"
 #include "render/gpu/metal/metal_shader_source.h"
 #include "render/internal/gpu_atlas.h"
 #ifdef WUI_TK_ENABLE_CELL_GRID
@@ -99,12 +102,37 @@ typedef struct wui_tk_mtl_retired_image {
     id<MTLEvent> event;
 } wui_tk_mtl_retired_image;
 
+/* The worker holds this object and the layer independently of the target.
+ * The lock protects the result and disconnects the wake before teardown. */
+@interface WuiTkMetalDrawableRequest : NSObject {
+@public
+    os_unfair_lock lock;
+    void (*wake)(void *);
+    void *userdata;
+    bool pending;
+    bool ready;
+    id<CAMetalDrawable> drawable;
+    uint64_t start_ns;
+    uint64_t end_ns;
+}
+@end
+
+@implementation WuiTkMetalDrawableRequest
+- (void)dealloc {
+    [drawable release];
+    [super dealloc];
+}
+@end
+
 struct wui_tk_gpu_target {
     wui_tk_gpu_context *ctx;
     CAMetalLayer *layer;
+    id<CAMetalDrawable> prepared_drawable;
+    WuiTkMetalDrawableRequest *drawable_request;
+    WuiTkMetalFrameLog *frame_log;
     uint32_t width;
     uint32_t height;
-    bool allow_tearing;
+    bool restore_display_sync;
 };
 
 struct wui_tk_gpu_context {
@@ -1040,13 +1068,102 @@ wui_tk_gpu_target *wui_tk_gpu_target_create(
     target->layer = [(CAMetalLayer *)desc->metal_layer retain];
     target->width = desc->width;
     target->height = desc->height;
-    target->allow_tearing = desc->allow_tearing;
     @autoreleasepool {
         target->layer.device = ctx->device;
         target->layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
         target->layer.framebufferOnly = NO;
+        if (desc->allow_tearing && target->layer.displaySyncEnabled) {
+            target->layer.displaySyncEnabled = NO;
+            target->restore_display_sync = true;
+        }
     }
     return target;
+}
+
+bool wui_tk_metal_target_prepare(
+    wui_tk_gpu_target *target, void (*wake)(void *), void *userdata,
+    wui_tk_metal_drawable_result *result) {
+    WuiTkMetalDrawableRequest *request = target->drawable_request;
+    if (!request) {
+        request = [[WuiTkMetalDrawableRequest alloc] init];
+        if (!request) {
+            *result = (wui_tk_metal_drawable_result){ .status = WUI_TK_ERR_OUT_OF_MEMORY };
+            return true;
+        }
+        request->lock = OS_UNFAIR_LOCK_INIT;
+        request->wake = wake;
+        request->userdata = userdata;
+        target->drawable_request = request;
+    }
+
+    os_unfair_lock_lock(&request->lock);
+    if (request->ready) {
+        id<CAMetalDrawable> drawable = request->drawable;
+        target->prepared_drawable = drawable;
+        request->drawable = nil;
+        request->ready = false;
+        request->pending = false;
+        *result = (wui_tk_metal_drawable_result){
+            .start_ns = request->start_ns,
+            .end_ns = request->end_ns,
+        };
+        os_unfair_lock_unlock(&request->lock);
+        @autoreleasepool {
+            id<MTLTexture> texture = drawable.texture;
+            result->status = texture ? WUI_TK_OK : WUI_TK_ERR_IO;
+            result->width = (uint32_t)texture.width;
+            result->height = (uint32_t)texture.height;
+        }
+        return true;
+    }
+    bool start = !request->pending;
+    request->pending = true;
+    os_unfair_lock_unlock(&request->lock);
+
+    if (start) {
+        CAMetalLayer *layer = target->layer;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+            @autoreleasepool {
+                uint64_t begin = wui_tk_time_now_ns();
+                id<CAMetalDrawable> drawable = [[layer nextDrawable] retain];
+                uint64_t end = wui_tk_time_now_ns();
+
+                os_unfair_lock_lock(&request->lock);
+                if (request->wake) {
+                    request->drawable = drawable;
+                    request->start_ns = begin;
+                    request->end_ns = end;
+                    request->ready = true;
+                    request->wake(request->userdata);
+                    drawable = nil;
+                }
+                os_unfair_lock_unlock(&request->lock);
+                [drawable release];
+            }
+        });
+    }
+    return false;
+}
+
+void wui_tk_metal_target_cancel(wui_tk_gpu_target *target) {
+    [target->prepared_drawable release];
+    target->prepared_drawable = nil;
+}
+
+bool wui_tk_metal_target_open_frame_log(wui_tk_gpu_target *target, const char *path) {
+    @autoreleasepool {
+        if (!target->frame_log) {
+            target->frame_log = [[WuiTkMetalFrameLog alloc] initWithPath:path];
+        }
+        return target->frame_log != nil;
+    }
+}
+
+void wui_tk_metal_target_log_frame(
+    wui_tk_gpu_target *target, wui_tk_metal_frame_timing timing,
+    const char *result, wui_tk_status status) {
+    timing.display_sync = target->layer.displaySyncEnabled;
+    [target->frame_log recordFrame:timing result:result status:status];
 }
 
 void wui_tk_gpu_target_destroy(wui_tk_gpu_target *target) {
@@ -1054,6 +1171,20 @@ void wui_tk_gpu_target_destroy(wui_tk_gpu_target *target) {
         return;
     }
     @autoreleasepool {
+        wui_tk_metal_target_cancel(target);
+        WuiTkMetalDrawableRequest *request = target->drawable_request;
+        if (request) {
+            os_unfair_lock_lock(&request->lock);
+            request->wake = NULL;
+            request->userdata = NULL;
+            os_unfair_lock_unlock(&request->lock);
+            [request release];
+        }
+        [target->frame_log close];
+        [target->frame_log release];
+        if (target->restore_display_sync) {
+            target->layer.displaySyncEnabled = YES;
+        }
         [target->layer release];
     }
     free(target);
@@ -1277,14 +1408,23 @@ static void encode_mtl_atlas_uploads(
     [blit endEncoding];
 }
 
+struct frame_log_submission {
+    WuiTkMetalFrameLog *log;
+    wui_tk_metal_frame_timing *timing;
+};
+
 static wui_tk_status render_into_texture(
     wui_tk_gpu_context *ctx, const wui_tk_scene *scene, id<MTLTexture> target_tex,
     id<MTLRenderPipelineState> pipe, uint32_t width, uint32_t height,
     float dpr, wui_tk_color clear, uint32_t frame_time_ms,
-    id<CAMetalDrawable> drawable, bool wait_completion) {
+    id<CAMetalDrawable> drawable, bool wait_completion, const struct frame_log_submission *trace) {
     uint64_t serial = ctx->next_serial++;
     wui_tk_mtl_frame_slot *slot = &ctx->slots[serial % WUI_TK_MTL_FRAME_SLOTS];
+    uint64_t wait_start = trace ? wui_tk_time_now_ns() : 0u;
     dispatch_semaphore_wait(slot->ready, DISPATCH_TIME_FOREVER);
+    if (trace) {
+        trace->timing->slot_wait_ns = wui_tk_time_now_ns() - wait_start;
+    }
     if (slot->atlas_upload && slot->atlas_upload.length > 65536u) {
         [slot->atlas_upload release];
         slot->atlas_upload = nil;
@@ -1491,8 +1631,14 @@ static wui_tk_status render_into_texture(
         dispatch_semaphore_signal(slot->ready);
     }];
 
+    if (trace) {
+        [trace->log watchFrame:trace->timing->frame command:cb drawable:drawable];
+    }
     if (drawable) {
         [cb presentDrawable:drawable];
+    }
+    if (trace) {
+        trace->timing->commit_ns = wui_tk_time_now_ns();
     }
     [cb commit];
     ctx->submitted_serial = serial;
@@ -1504,26 +1650,39 @@ static wui_tk_status render_into_texture(
 
 static wui_tk_status mtl_target_present(
     wui_tk_gpu_target *target, const wui_tk_scene *scene,
-    float dpr, wui_tk_color clear, uint32_t frame_time_ms) {
+    float dpr, wui_tk_color clear, uint32_t frame_time_ms, wui_tk_metal_frame_timing *timing) {
     if (!target || !target->ctx || !scene || !wui_tk_scene_is_valid(scene)) {
         return WUI_TK_ERR_INVALID_ARG;
     }
-    id<CAMetalDrawable> drawable = [target->layer nextDrawable];
+    id<CAMetalDrawable> drawable = target->prepared_drawable;
+    if (drawable) {
+        [drawable autorelease];
+        target->prepared_drawable = nil;
+    } else {
+        drawable = [target->layer nextDrawable];
+    }
     if (!drawable || !drawable.texture) {
         return WUI_TK_ERR_IO;
     }
     uint32_t w = (uint32_t)drawable.texture.width;
     uint32_t h = (uint32_t)drawable.texture.height;
+    struct frame_log_submission trace = { target->frame_log, timing };
     return render_into_texture(
         target->ctx, scene, drawable.texture, target->ctx->pipeline_bgra8,
-        w, h, dpr, clear, frame_time_ms, drawable, false);
+        w, h, dpr, clear, frame_time_ms, drawable, false, timing ? &trace : NULL);
 }
 
 wui_tk_status wui_tk_gpu_target_present(
     wui_tk_gpu_target *target, const wui_tk_scene *scene,
     float dpr, wui_tk_color clear, uint32_t frame_time_ms) {
+    return wui_tk_metal_target_present_frame(target, scene, dpr, clear, frame_time_ms, NULL);
+}
+
+wui_tk_status wui_tk_metal_target_present_frame(
+    wui_tk_gpu_target *target, const wui_tk_scene *scene, float dpr,
+    wui_tk_color clear, uint32_t frame_time_ms, wui_tk_metal_frame_timing *timing) {
     @autoreleasepool {
-        return mtl_target_present(target, scene, dpr, clear, frame_time_ms);
+        return mtl_target_present(target, scene, dpr, clear, frame_time_ms, timing);
     }
 }
 
@@ -1549,7 +1708,7 @@ static wui_tk_status mtl_target_capture(
     }
     wui_tk_status st = render_into_texture(
         target->ctx, scene, drawable.texture, target->ctx->pipeline_bgra8,
-        w, h, dpr, clear, frame_time_ms, drawable, true);
+        w, h, dpr, clear, frame_time_ms, drawable, true, NULL);
     if (st != WUI_TK_OK) {
         return st;
     }
@@ -1611,7 +1770,7 @@ static wui_tk_status mtl_render_offscreen_at(
 
     wui_tk_status st = render_into_texture(
         ctx, scene, ctx->offscreen_tex, ctx->pipeline_rgba8,
-        width, height, dpr, clear, frame_time_ms, nil, true);
+        width, height, dpr, clear, frame_time_ms, nil, true, NULL);
     if (st != WUI_TK_OK) {
         return st;
     }

@@ -269,6 +269,7 @@ if host_machine.system() == 'darwin'
     test_metal_external = executable(
         'wui_tk_test_metal_external',
         files('render/test_metal_external.m'),
+        include_directories: src_inc,
         dependencies: [wui_tk_render_dep],
         override_options: ['werror=true'],
     )

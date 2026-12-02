@@ -7,6 +7,7 @@
 
 #include <yasl/yasl.h>
 
+#include "base/platform/darwin/host_time.h"
 #include "host/yasl/gpu_surface_internal.h"
 #include "wui_tk/gpu.h"
 #include "wui_tk/platform.h"
@@ -92,22 +93,6 @@ struct present_report {
 };
 
 /*
- * presentedTime is in the time base of CACurrentMediaTime(), in seconds, and it
- * excludes the time that the machine slept. The probe counts nanoseconds of the
- * loop clock, which includes that time, so the two clocks differ. The offset
- * between them now maps one value to the other.
- */
-static uint64_t presented_time_ns(CFTimeInterval presented, uint64_t received_ns)
-{
-    if (presented <= 0.0) {
-        return 0;
-    }
-    double offset = (double)received_ns - CACurrentMediaTime() * 1e9;
-    double ns = presented * 1e9 + offset;
-    return ns > 0.0 ? (uint64_t)(ns + 0.5) : 0;
-}
-
-/*
  * Runs on the display thread when the drawable is presented or discarded. It
  * reads the copied report and the shared probe fields only, so a window that
  * closed after the frame still costs nothing and no main-thread API runs here.
@@ -118,7 +103,8 @@ static void report_presented(
     id<MTLDrawable> drawable)
 {
     uint64_t received_ns = yasl_time_ns();
-    uint64_t presented_ns = presented_time_ns(drawable.presentedTime, received_ns);
+    uint64_t presented_ns = wui_tk_darwin_host_time_ns(
+        drawable.presentedTime, wui_tk_darwin_host_time_offset_ns(received_ns));
     /* A discarded frame reached no display, so it is not a presentation. */
     if (presented_ns) {
         wui_tk_yasl_present_watch_note_presented(presents);
