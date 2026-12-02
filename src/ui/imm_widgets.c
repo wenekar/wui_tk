@@ -858,7 +858,13 @@ static bool imm_w_button_impl(wui_tk_imm_ctx *ctx, wui_tk_str label, wui_tk_vec2
         ? wui_tk_imm_i_roundf(wui_tk_imm_i_px(im, 16.0f))
         : wui_tk_imm_i_roundf(wui_tk_imm_i_px(im, im->metrics.frame_padding_x));
     wui_tk_vec2f text_sz = wui_tk_ui_measure_text(role, font_px, parsed.display, 0.0f);
-    float w = size.x > 0.0f ? size.x : (ceilf(text_sz.x) + pad_x * 2.0f);
+    /* A negative width fills the available width less its magnitude, as in
+     * wui_tk_imm_begin_child(); zero fits the label. */
+    float w = size.x > 0.0f
+        ? size.x
+        : (size.x < 0.0f
+              ? wui_tk_max_f(1.0f, wui_tk_imm_content_region_avail(ctx).x + size.x)
+              : (ceilf(text_sz.x) + pad_x * 2.0f));
     float h = size.y > 0.0f ? size.y : standard_h;
 
     wui_tk_rect2f rect = wui_tk_rect2f_make(bf->cursor.x, bf->cursor.y, w, h);

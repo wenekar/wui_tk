@@ -544,6 +544,10 @@ WUI_TK_EXPORT wui_tk_vec2f wui_tk_imm_measure_text(
 /* ---- Widgets (Full Widgets.h/cpp Parity) ---- */
 
 WUI_TK_EXPORT float wui_tk_imm_measure_button_width(wui_tk_imm_ctx *ctx, wui_tk_str label, bool primary);
+/* Buttons take size.x as their width when it is positive, fit the label when it
+ * is zero, and fill the available width less -size.x when it is negative, such
+ * as -1 for a button across the row. A size.y of zero or less gives the
+ * standard frame height. */
 WUI_TK_EXPORT bool wui_tk_imm_button(wui_tk_imm_ctx *ctx, wui_tk_str label, wui_tk_vec2f size);
 WUI_TK_EXPORT bool wui_tk_imm_primary_button(wui_tk_imm_ctx *ctx, wui_tk_str label, wui_tk_vec2f size);
 WUI_TK_EXPORT bool wui_tk_imm_icon_button(
