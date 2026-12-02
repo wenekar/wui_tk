@@ -46,6 +46,7 @@ include(GNUInstallDirs)
 
 if(APPLE)
     enable_language(OBJC)
+    add_compile_options($<$<COMPILE_LANGUAGE:OBJC>:-fblocks>)
     # Sources that define _POSIX_C_SOURCE would otherwise lose every Darwin
     # extension, such as ESHUTDOWN and struct stat's st_mtimespec.
     add_compile_definitions(_DARWIN_C_SOURCE)
@@ -425,6 +426,7 @@ if(APPLE)
         DEPENDS
             "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_metal.py"
             "${CMAKE_CURRENT_SOURCE_DIR}/src/render/gpu/metal/shaders.metal"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/scene/shape_math.h"
         COMMENT "Embedding Metal shader source"
         VERBATIM
     )
@@ -1103,6 +1105,53 @@ if(WUI_TK_BUILD_TESTS)
     target_link_libraries(wui_tk_test_cxx PRIVATE wui_tk::wui_tk)
     wui_tk_apply_strict_flags(wui_tk_test_cxx)
     add_test(NAME wui_tk_ffi_cxx COMMAND wui_tk_test_cxx)
+
+    if(TARGET wui_tk_app)
+        add_executable(wui_tk_test_app_nodes tests/app/nodes_test.c)
+        target_link_libraries(wui_tk_test_app_nodes PRIVATE wui_tk::app)
+        wui_tk_apply_strict_flags(wui_tk_test_app_nodes)
+        add_test(NAME wui_tk_app_nodes COMMAND wui_tk_test_app_nodes)
+
+        if(NOT WIN32)
+            add_executable(wui_tk_test_app_run tests/app/run_test.c)
+            target_include_directories(wui_tk_test_app_run PRIVATE ${WUI_TK_TEST_THREADS_COMPAT_INC})
+            target_link_libraries(wui_tk_test_app_run PRIVATE wui_tk::app Threads::Threads)
+            if(WUI_TK_ENABLE_HOST_SDL3)
+                target_compile_definitions(wui_tk_test_app_run PRIVATE WUI_TK_TEST_HAS_SDL3=1)
+                target_link_libraries(wui_tk_test_app_run PRIVATE wui_tk::host_sdl3)
+            endif()
+            wui_tk_apply_strict_flags(wui_tk_test_app_run)
+
+            set(WUI_TK_APP_SURFACES "")
+            if(WUI_TK_ENABLE_HOST_YASL)
+                list(APPEND WUI_TK_APP_SURFACES yasl)
+            endif()
+            if(WUI_TK_ENABLE_HOST_SDL3)
+                list(APPEND WUI_TK_APP_SURFACES sdl3)
+            endif()
+            set(WUI_TK_APP_RENDERERS "")
+            if(WUI_TK_ENABLE_CPU_RENDER)
+                list(APPEND WUI_TK_APP_RENDERERS cpu)
+            endif()
+            if(APPLE)
+                list(APPEND WUI_TK_APP_RENDERERS metal)
+            elseif(WUI_TK_ENABLE_VULKAN)
+                list(APPEND WUI_TK_APP_RENDERERS vulkan)
+            endif()
+            foreach(WUI_TK_APP_SURFACE IN LISTS WUI_TK_APP_SURFACES)
+                foreach(WUI_TK_APP_RENDERER IN LISTS WUI_TK_APP_RENDERERS)
+                    set(WUI_TK_APP_TEST_NAME "wui_tk_app_${WUI_TK_APP_SURFACE}_${WUI_TK_APP_RENDERER}")
+                    add_test(NAME "${WUI_TK_APP_TEST_NAME}" COMMAND wui_tk_test_app_run)
+                    set_tests_properties("${WUI_TK_APP_TEST_NAME}" PROPERTIES
+                        ENVIRONMENT "WUI_TK_SURFACE=${WUI_TK_APP_SURFACE};WUI_TK_RENDERER=${WUI_TK_APP_RENDERER}"
+                        RUN_SERIAL TRUE
+                        SKIP_RETURN_CODE 77
+                        TIMEOUT 15
+                    )
+                endforeach()
+            endforeach()
+        endif()
+    endif()
 endif()
 
 if(WUI_TK_BUILD_EXAMPLES AND TARGET wui_tk_app)

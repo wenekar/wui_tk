@@ -1,0 +1,19 @@
+--- a/meson.build
++++ b/meson.build
+@@ -421,6 +421,7 @@ elif host_machine.subsystem() == 'macos'
+   cdata.set('SDL_GPU_METAL', 1)
+   cdata.set('SDL_VIDEO_VULKAN', 1)
+   cdata.set('SDL_VIDEO_METAL', 1)
++  cdata.set('SDL_VIDEO_RENDER_METAL', 1)
+   cdata.set('SDL_VIDEO_RENDER_VULKAN', 1)
+   cdata.set('SDL_TIMER_UNIX', 1)
+   sdl_deps += dependency(
+@@ -479,7 +480,7 @@ sdl_lib = library(
+   include_directories: ['include', 'src'],
+   c_args: extra_args,
+   dependencies: sdl_deps,
+-  install: true,
++  install: not meson.is_subproject(),
+ )
+ 
+ sdl3_dep = declare_dependency(

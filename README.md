@@ -36,7 +36,7 @@ Include `wui_tk/wui_tk.h` for the umbrella C header covering `base`, `scene`, `u
 | `vulkan_render` | feature | `auto` | Enables the dynamic Vulkan 1.3 backend and compiles GLSL shaders with `glslc` |
 | `cpu_render` | feature | `auto` | Enables runtime-dispatched Scalar/AVX2/AVX-512/NEON CPU rasterization |
 | `cell_grid` | feature | `auto` | Enables incremental row-diff planning and persistent grid surface tracking |
-| `host_sdl3` | feature | `auto` | Builds `wui_tk_host_sdl3` using SDL3 |
+| `host_sdl3` | feature | `auto` | Builds `wui_tk_host_sdl3` using system SDL3 (`sdl3`/`SDL3`) or the `subprojects/sdl3.wrap` fallback |
 | `host_yasl` | feature | `auto` | Builds `wui_tk_host_yasl` using the bundled `yasl` subproject |
 | `font_backend` | combo | `auto` | Selects `freetype`, `coretext`, or `directwrite` |
 | `json` | feature | `auto` | Enables the built-in RFC 8259 JSON writer for debug output, look export, and view inspection without an external dependency |

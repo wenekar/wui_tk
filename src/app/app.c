@@ -96,6 +96,16 @@ static wui_tk_status resolve_options(
 }
 
 static void close_window(wui_tk_app *app) {
+    /* Wait for submitted GPU frames before destroying swapchains or window
+     * surfaces so in-flight Metal or Vulkan commands cannot reference a
+     * torn-down drawable or CAMetalLayer. */
+    wui_tk_gpu_context *gpu = app->window.renderer ? wui_tk_renderer_gpu(app->window.renderer) : NULL;
+    if (gpu) {
+        uint64_t submitted = wui_tk_gpu_submitted_serial(gpu);
+        if (submitted > 0u) {
+            (void)wui_tk_gpu_wait_serial(gpu, submitted, UINT64_MAX);
+        }
+    }
 #ifdef WUI_TK_ENABLE_CELL_GRID
     wui_tk_framebuffer_history_release(&app->grid_history);
     app->use_grid_gpu = false;
@@ -203,11 +213,13 @@ static wui_tk_status open_window(wui_tk_app *app, const wui_tk_app_desc *desc, w
         count = 1u;
     }
     wui_tk_status result = WUI_TK_ERR_UNSUPPORTED;
+    bool matched_surface = false;
     for (size_t i = 0u; i < sizeof(window_candidates) / sizeof(*window_candidates); ++i) {
         const window_candidate *candidate = &window_candidates[i];
         if (surface != WUI_TK_APP_SURFACE_AUTO && surface != candidate->surface) {
             continue;
         }
+        matched_surface = true;
         for (size_t j = 0u; j < count; ++j) {
             status = try_window(app, candidate, choices[j], desc, ui, metal_immediate);
             if (status == WUI_TK_OK || status == WUI_TK_ERR_OUT_OF_MEMORY) {
@@ -218,7 +230,17 @@ static wui_tk_status open_window(wui_tk_app *app, const wui_tk_app_desc *desc, w
             }
         }
     }
-    fputs("wui_tk_app: cannot open the requested window and renderer\n", stderr);
+    if (!matched_surface) {
+        if (surface == WUI_TK_APP_SURFACE_YASL) {
+            fputs("wui_tk_app: surface yasl is not enabled in this build\n", stderr);
+        } else if (surface == WUI_TK_APP_SURFACE_SDL3) {
+            fputs("wui_tk_app: surface sdl3 is not enabled in this build\n", stderr);
+        } else {
+            fputs("wui_tk_app: no window host is enabled in this build\n", stderr);
+        }
+    } else {
+        fputs("wui_tk_app: cannot open the requested window and renderer\n", stderr);
+    }
     return result;
 }
 

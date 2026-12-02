@@ -12,3 +12,4 @@ __pycache__/
 .DS_Store
 subprojects/packagecache/
 subprojects/accesskit-c-*/
+subprojects/SDL3-*/

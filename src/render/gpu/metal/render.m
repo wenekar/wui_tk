@@ -272,9 +272,7 @@ static id<MTLRenderPipelineState> make_pipeline(id<MTLDevice> dev, id<MTLLibrary
     [desc release];
     [vert release];
     [frag release];
-    if (err) {
-        [err release];
-    }
+    (void)err;
     return state;
 }
 
@@ -321,9 +319,7 @@ static wui_tk_gpu_context *mtl_gpu_create(const wui_tk_gpu_desc *desc) {
     NSError *err = nil;
     id<MTLLibrary> lib = mtl_new_shader_library(ctx->device, &err);
     if (!lib) {
-        if (err) {
-            [err release];
-        }
+        (void)err;
         wui_tk_gpu_destroy(ctx);
         return NULL;
     }
@@ -1072,6 +1068,12 @@ wui_tk_gpu_target *wui_tk_gpu_target_create(
         target->layer.device = ctx->device;
         target->layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
         target->layer.framebufferOnly = NO;
+        if (desc->width > 0u && desc->height > 0u) {
+            CGSize want = CGSizeMake((CGFloat)desc->width, (CGFloat)desc->height);
+            if (!CGSizeEqualToSize(target->layer.drawableSize, want)) {
+                target->layer.drawableSize = want;
+            }
+        }
         if (desc->allow_tearing && target->layer.displaySyncEnabled) {
             target->layer.displaySyncEnabled = NO;
             target->restore_display_sync = true;
@@ -2028,11 +2030,14 @@ static id<CAMetalDrawable> mtl_acquire_drawable(
         return nil;
     }
     CAMetalLayer *layer = (__bridge CAMetalLayer *)td->metal_layer;
-    if (!layer.device && ctx && ctx->device) {
+    if (ctx && ctx->device && layer.device != ctx->device) {
         layer.device = ctx->device;
     }
     if (layer.pixelFormat != MTLPixelFormatBGRA8Unorm) {
         layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+    }
+    if (td->allow_tearing && layer.displaySyncEnabled) {
+        layer.displaySyncEnabled = NO;
     }
     if (fb->size.x > 0 && fb->size.y > 0) {
         CGSize want = CGSizeMake((CGFloat)fb->size.x, (CGFloat)fb->size.y);

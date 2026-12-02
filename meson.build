@@ -174,7 +174,13 @@ if a11y_opt.allowed()
 endif
 
 sdl3_opt = get_option('host_sdl3')
-sdl3_dep = dependency('sdl3', required: sdl3_opt)
+sdl3_dep = dependency(
+    'sdl3',
+    'SDL3',
+    fallback: ['sdl3', 'sdl3_dep'],
+    default_options: ['default_library=static', 'warning_level=0', 'werror=false'],
+    required: sdl3_opt,
+)
 has_sdl3 = sdl3_dep.found()
 
 yasl_opt = get_option('host_yasl')
@@ -290,4 +296,21 @@ endif
 
 if get_option('examples')
     subdir('examples')
+endif
+
+if not meson.is_subproject()
+    summary(
+        {
+            'Font backend': font_backend,
+            'CPU render': has_cpu_render,
+            'Cell grid': has_cell_grid,
+            'Vulkan': has_vulkan,
+            'Metal': has_metal,
+            'YASL host': has_yasl,
+            'SDL3 host': has_sdl3,
+            'Accessibility': has_accessibility,
+        },
+        section: 'Features',
+        bool_yn: true,
+    )
 endif

@@ -135,6 +135,9 @@ static wui_tk_status sdl3_app_open(
             return WUI_TK_ERR_UNSUPPORTED;
         }
         window->drawable.metal_layer = SDL_Metal_GetLayer(state->metal_view);
+        if (!window->drawable.metal_layer) {
+            return WUI_TK_ERR_UNSUPPORTED;
+        }
     }
 #endif
     window->platform = SDL_GetCurrentVideoDriver();
@@ -372,10 +375,17 @@ static wui_tk_status sdl3_app_present_cpu(
         return WUI_TK_ERR_IO;
     }
     if (surface->w != geometry->pixels.x || surface->h != geometry->pixels.y) {
-        window->retry_frame = true;
-        return WUI_TK_ERR_IO;
+        /* Force SDL to recreate a cached window surface whose pixel size lags
+         * behind a Retina backing scale or resize event. */
+        (void)SDL_DestroyWindowSurface(state->window);
+        surface = SDL_GetWindowSurface(state->window);
+        if (!surface || surface->w != geometry->pixels.x || surface->h != geometry->pixels.y) {
+            window->retry_frame = true;
+            return WUI_TK_ERR_IO;
+        }
     }
-    bool convert = surface->format != SDL_PIXELFORMAT_XRGB8888;
+    bool convert = surface->format != SDL_PIXELFORMAT_XRGB8888 ||
+                   (surface->pitch % (int)sizeof(uint32_t)) != 0;
     if (convert) {
         if (surface->w > INT_MAX / (int)sizeof(uint32_t) ||
             (size_t)surface->h > SIZE_MAX / sizeof(uint32_t) / (size_t)surface->w) {
