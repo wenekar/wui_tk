@@ -406,6 +406,11 @@ bool wui_tk_dialog_begin(
         st->close_requested = false;
         st->open = true;
         st->open_order = ++g_dlg.open_counter;
+        /* Clear the frame stamps of the previous opening. A stale stamp reads
+         * as a dialog that stopped drawing frames ago, so the checks below
+         * would close the dialog again in the frame that reopens it. */
+        st->last_window_frame = 0u;
+        st->last_popup_frame = 0u;
         double now_s = caller ? wui_tk_imm_time_seconds(caller) : (double)g_dlg.last_now_ms * 0.001;
         st->open_time_s = now_s;
         st->height_change_s = now_s;

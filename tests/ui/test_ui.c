@@ -880,6 +880,65 @@ static void test_input_script_all_29_commands_and_errors(void) {
     wui_tk_script_clear_captured_logs();
 }
 
+/* Draws one card-mode frame of dialog "Reopen" and returns whether it began. */
+static bool test_dialog_reopen_frame(wui_tk_imm_ctx *imm, wui_tk_scene *scene, int frame, bool open_request, bool *open_flag) {
+    wui_tk_imm_input inp = {0};
+    inp.dt_seconds = 1.0f / 60.0f;
+    inp.now_ms = (uint32_t)(1000 + frame * 16);
+    if (open_request) {
+        wui_tk_dialog_open(WUI_TK_LIT("Reopen"));
+    }
+    assert(wui_tk_imm_begin_frame(
+        imm, scene, wui_tk_rect2f_make(0.0f, 0.0f, 900.0f, 600.0f), &inp) == WUI_TK_OK);
+    assert(wui_tk_imm_begin_named_slice(
+        imm, WUI_TK_LIT("##ReopenSlice"), wui_tk_rect2f_make(0.0f, 0.0f, 900.0f, 600.0f), true) != NULL);
+    wui_tk_dialog_options dopt = wui_tk_dialog_options_default();
+    bool began = wui_tk_dialog_begin(imm, WUI_TK_LIT("Reopen"), WUI_TK_LIT("Reopen"), &dopt, open_flag);
+    if (began) {
+        wui_tk_imm_text_unformatted(imm, WUI_TK_LIT("Body"));
+        wui_tk_dialog_end(imm);
+    }
+    assert(wui_tk_imm_end_slice(imm) == WUI_TK_OK);
+    assert(wui_tk_imm_end_frame(imm) == WUI_TK_OK);
+    return began;
+}
+
+/* A dialog opens again after it closed and the application drew other frames. */
+static void test_dialog_reopens_after_close(void) {
+    wui_tk_palette pal = wui_tk_palette_preset(WUI_TK_THEME_DARK);
+    wui_tk_metrics metrics = wui_tk_metrics_default(1.0f);
+    wui_tk_imm_ctx imm = {0};
+    assert(wui_tk_imm_init(&imm, &pal, &metrics) == WUI_TK_OK);
+    wui_tk_imm_set_display_size(&imm, wui_tk_vec2f_make(900.0f, 600.0f), 1.0f);
+    wui_tk_imm_set_motion_preset(&imm, WUI_TK_MOTION_OFF);
+    wui_tk_imm_set_current(&imm);
+    wui_tk_scene scene = {0};
+
+    int frame = 0;
+    for (int opening = 0; opening < 3; opening++) {
+        bool open_flag = true;
+        assert(test_dialog_reopen_frame(&imm, &scene, frame++, true, &open_flag));
+        assert(test_dialog_reopen_frame(&imm, &scene, frame++, false, &open_flag));
+        assert(wui_tk_dialog_is_open(WUI_TK_LIT("Reopen")));
+        /* The caller closes the dialog, as a close button does. */
+        open_flag = false;
+        assert(!test_dialog_reopen_frame(&imm, &scene, frame++, false, &open_flag));
+        assert(!wui_tk_dialog_is_open(WUI_TK_LIT("Reopen")));
+        /* Frames without the dialog make the previous opening's stamps stale. */
+        for (int idle = 0; idle < 3; idle++) {
+            bool closed_flag = true;
+            assert(!test_dialog_reopen_frame(&imm, &scene, frame++, false, &closed_flag));
+        }
+    }
+
+    wui_tk_dialog_shutdown();
+    wui_tk_scene_destroy(&scene);
+    wui_tk_imm_set_current(NULL);
+    wui_tk_imm_destroy(&imm);
+    /* wui_tk_imm_init() created the shared font system; later tests start without it. */
+    wui_tk_font_shared_system_destroy();
+}
+
 static void test_imm_v002_widgets_popups_dragdrop_zoom_and_dialog(void) {
     wui_tk_palette pal = wui_tk_palette_preset(WUI_TK_THEME_DARK);
     wui_tk_metrics metrics = wui_tk_metrics_default(1.0f);
@@ -2148,6 +2207,7 @@ int main(void) {
     test_flex_distributor_and_inline_audit();
     test_input_script_all_29_commands_and_errors();
     test_imm_v002_widgets_popups_dragdrop_zoom_and_dialog();
+    test_dialog_reopens_after_close();
     test_host_sdl3_pacer_and_yasl_stub();
     test_v002_css_fkeys_scroll_text_and_slice_meta();
     test_popup_opening_click_persistence();
