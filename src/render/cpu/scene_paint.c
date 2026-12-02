@@ -1980,8 +1980,10 @@ wui_tk_status wui_tk_render_scene_cpu(
         }
     }
     if (has_px_ops) {
+        long scaled = lroundf(safe_dpr * 120.0f);
+        wui_tk_grid_font ui_font = { .scale_120 = scaled > 0L ? (uint32_t)scaled : 120u };
         wui_tk_render_scene_cpu_clipped(
-            scene, NULL, out_xrgb, width, height, stride_pixels, target);
+            scene, &ui_font, out_xrgb, width, height, stride_pixels, target);
     }
 
     return WUI_TK_OK;

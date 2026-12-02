@@ -6,6 +6,7 @@
 #include <yasl/yasl.h>
 
 #include <errno.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -259,7 +260,57 @@ static wui_tk_app_geometry yasl_app_geometry(wui_tk_app_window *window) {
     };
 }
 
-static void yasl_app_dispatch(wui_tk_surface *ui, const yasl_event *event, uint64_t now) {
+static double yasl_app_scale(const yasl_app_window *state) {
+    struct yasl_surface_info info = yasl_surface_get_info(state->surface);
+    if (info.scale > 0.0) {
+        return info.scale;
+    }
+    if (info.width > 0 && info.pixel_width > 0) {
+        return (double)info.pixel_width / (double)info.width;
+    }
+    return 1.0;
+}
+
+static wui_tk_vec2i yasl_app_ui_size(wui_tk_app_window *window) {
+    wui_tk_app_geometry g = yasl_app_geometry(window);
+    return (g.pixels.x > 0 && g.pixels.y > 0) ? g.pixels : g.size;
+}
+
+static uint32_t yasl_app_ui_mods(unsigned mods) {
+    uint32_t out = 0u;
+    if ((mods & YASL_MOD_SHIFT) != 0u) out |= WUI_TK_UI_MOD_SHIFT;
+    if ((mods & YASL_MOD_ALT) != 0u) out |= WUI_TK_UI_MOD_ALT;
+    if ((mods & YASL_MOD_CTRL) != 0u) out |= WUI_TK_UI_MOD_CTRL;
+    if ((mods & YASL_MOD_SUPER) != 0u) out |= WUI_TK_UI_MOD_SUPER;
+    return out;
+}
+
+static bool ascii_ieq(const char *a, const char *b) {
+    while (*a && *b) {
+        unsigned char ca = (unsigned char)*a++;
+        unsigned char cb = (unsigned char)*b++;
+        if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca + ('a' - 'A'));
+        if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb + ('a' - 'A'));
+        if (ca != cb) {
+            return false;
+        }
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+static float clamp_scroll_lines(double value) {
+    if (value > WUI_TK_INPUT_SCROLL_MAX_LINES) {
+        return WUI_TK_INPUT_SCROLL_MAX_LINES;
+    }
+    if (value < -WUI_TK_INPUT_SCROLL_MAX_LINES) {
+        return -WUI_TK_INPUT_SCROLL_MAX_LINES;
+    }
+    return (float)value;
+}
+
+static void yasl_app_dispatch(wui_tk_app_window *window, const yasl_event *event, uint64_t now) {
+    yasl_app_window *state = window->state;
+    wui_tk_surface *ui = window->ui;
     wui_tk_ui_event converted;
     switch (event->type) {
         case YASL_EVENT_CLIPBOARD:
@@ -283,12 +334,93 @@ static void yasl_app_dispatch(wui_tk_surface *ui, const yasl_event *event, uint6
         case YASL_EVENT_INPUT_RESET:
             converted = wui_tk_ui_event_window_focus(false, now);
             break;
+        case YASL_EVENT_SCROLL: {
+            double lines_x = event->scroll.lines_x;
+            double lines_y = event->scroll.lines_y;
+            if (lines_y == 0.0 && lines_x == 0.0) {
+                lines_x = event->scroll.pixels_x / 20.0;
+                lines_y = event->scroll.pixels_y / 20.0;
+            }
+            double up = -lines_y;
+            double right = lines_x;
+            double scale = yasl_app_scale(state);
+            wui_tk_vec2i pos = wui_tk_vec2i_make(
+                (int32_t)lround(event->x * scale), (int32_t)lround(event->y * scale));
+            uint32_t mods = yasl_app_ui_mods(event->mods);
+            if (up != 0.0) {
+                wui_tk_ui_event ev = {
+                    .kind = WUI_TK_EVENT_POINTER,
+                    .time_ms = now,
+                    .data.pointer = {
+                        .kind = WUI_TK_POINTER_SCROLL,
+                        .button = up > 0.0
+                            ? (uint32_t)WUI_TK_POINTER_WHEEL_UP
+                            : (uint32_t)WUI_TK_POINTER_WHEEL_DOWN,
+                        .pos = pos,
+                        .scroll_delta = clamp_scroll_lines(up),
+                        .scroll_lines = up > 0.0 ? 1 : -1,
+                        .mods = mods,
+                    },
+                };
+                (void)wui_tk_surface_dispatch(ui, &ev);
+            }
+            if (right != 0.0) {
+                wui_tk_ui_event ev = {
+                    .kind = WUI_TK_EVENT_POINTER,
+                    .time_ms = now,
+                    .data.pointer = {
+                        .kind = WUI_TK_POINTER_SCROLL,
+                        .button = right > 0.0
+                            ? (uint32_t)WUI_TK_POINTER_WHEEL_RIGHT
+                            : (uint32_t)WUI_TK_POINTER_WHEEL_LEFT,
+                        .pos = pos,
+                        .scroll_delta = clamp_scroll_lines(right),
+                        .scroll_lines = right > 0.0 ? 1 : -1,
+                        .mods = mods,
+                    },
+                };
+                (void)wui_tk_surface_dispatch(ui, &ev);
+            }
+            return;
+        }
+        case YASL_EVENT_DROP:
+            if (event->action == YASL_DROP_RELEASE && event->text && event->length > 0u &&
+                (!event->drop.mime[0] || ascii_ieq(event->drop.mime, "text/uri-list"))) {
+                double scale = yasl_app_scale(state);
+                wui_tk_vec2i pos = wui_tk_vec2i_make(
+                    (int32_t)lround(event->x * scale), (int32_t)lround(event->y * scale));
+                wui_tk_ui_event drop = wui_tk_ui_event_drop_files(event->text, event->length, now);
+                wui_tk_surface_prepare(ui);
+                wui_tk_widget *target = wui_tk_surface_drop_target(ui, pos);
+                if (target) {
+                    (void)wui_tk_surface_drop_event(ui, target, &drop);
+                }
+            }
+            return;
         default:
             if (!wui_tk_host_yasl_translate_event(event, now, &converted)) {
                 return;
             }
-            if (event->type == YASL_EVENT_KEY) {
+            if (event->type == YASL_EVENT_POINTER) {
+                if (event->action != YASL_POINTER_LEAVE) {
+                    double scale = yasl_app_scale(state);
+                    converted.data.pointer.pos = wui_tk_vec2i_make(
+                        (int32_t)lround(event->x * scale), (int32_t)lround(event->y * scale));
+                }
+                converted.data.pointer.mods = yasl_app_ui_mods(event->mods);
+            } else if (event->type == YASL_EVENT_KEY) {
+                switch (event->key.key) {
+                    case YASL_KEY_KP_ENTER: converted.data.key.keycode = WUI_TK_KEY_RETURN; break;
+                    case YASL_KEY_KP_ADD: converted.data.key.keycode = '+'; break;
+                    case YASL_KEY_KP_SUBTRACT: converted.data.key.keycode = '-'; break;
+                    case YASL_KEY_KP_0: converted.data.key.keycode = '0'; break;
+                    default: break;
+                }
                 converted.data.key.text = event->key.codepoint;
+                if (event->key.text_input == YASL_KEY_TEXT_COMMIT ||
+                    event->key.text_input == YASL_KEY_TEXT_COMPOSITION) {
+                    converted.data.key.text_deferred = 1u;
+                }
             }
             break;
     }
@@ -310,11 +442,11 @@ static void yasl_app_on_event(void *userdata, const yasl_event *event) {
     switch (event->type) {
         case YASL_EVENT_CLOSE:
         case YASL_EVENT_QUIT:
-            window->closed = true;
+            window->close_requested = true;
             break;
         case YASL_EVENT_WINDOW:
             if (window->ui) {
-                wui_tk_surface_resize(window->ui, yasl_app_geometry(window).size);
+                wui_tk_surface_resize(window->ui, yasl_app_ui_size(window));
                 wui_tk_ui_event focus = wui_tk_ui_event_window_focus(
                     (event->window.state & YASL_STATE_ACTIVATED) != 0, now);
                 (void)wui_tk_surface_dispatch(window->ui, &focus);
@@ -326,7 +458,7 @@ static void yasl_app_on_event(void *userdata, const yasl_event *event) {
             break;
         default:
             if (window->ui) {
-                yasl_app_dispatch(window->ui, event, now);
+                yasl_app_dispatch(window, event, now);
             } else {
 #ifdef __APPLE__
                 if (window->frame_log_enabled && event->type == YASL_EVENT_POINTER &&
@@ -385,6 +517,7 @@ static void yasl_app_text_input(void *userdata, const wui_tk_text_input *input) 
         (void)yasl_surface_set_text_input(state->surface, NULL);
         return;
     }
+    double scale = yasl_app_scale(state);
     struct yasl_text_input native = {
         .purpose = (enum yasl_text_purpose)input->purpose,
         .text = input->text,
@@ -392,10 +525,10 @@ static void yasl_app_text_input(void *userdata, const wui_tk_text_input *input) 
         .selection_begin = input->selection_begin,
         .selection_end = input->selection_end,
         .revision = input->revision,
-        .caret_x = input->caret_x,
-        .caret_y = input->caret_y,
-        .caret_width = input->caret_width,
-        .caret_height = input->caret_height,
+        .caret_x = input->caret_x / scale,
+        .caret_y = input->caret_y / scale,
+        .caret_width = input->caret_width / scale,
+        .caret_height = input->caret_height / scale,
     };
     (void)yasl_surface_set_text_input(state->surface, &native);
 }
@@ -533,6 +666,30 @@ static void yasl_app_cursor(wui_tk_app_window *window, wui_tk_cursor cursor) {
     }
 }
 
+static void yasl_app_set_title(wui_tk_app_window *window, const char *title) {
+    yasl_app_window *state = window->state;
+    if (state && state->surface && title) {
+        (void)yasl_surface_set_title(state->surface, title);
+    }
+}
+
+static wui_tk_native_window yasl_app_native_window(const wui_tk_app_window *window) {
+    const yasl_app_window *state = window->state;
+    wui_tk_native_window out = {0};
+    struct yasl_native native = {0};
+    if (!state || !state->surface || yasl_surface_get_native(state->surface, &native) != 0) {
+        return out;
+    }
+    if (native.ns_window) {
+        out.kind = WUI_TK_NATIVE_WINDOW_NSWINDOW;
+        out.ptr = native.ns_window;
+    } else if (native.x11_window) {
+        out.kind = WUI_TK_NATIVE_WINDOW_X11;
+        out.handle = (uint64_t)native.x11_window;
+    }
+    return out;
+}
+
 static wui_tk_status yasl_app_present_cpu(
     wui_tk_app_window *window, const wui_tk_scene *scene, const wui_tk_app_geometry *geometry,
     float dpr, wui_tk_color clear, uint32_t now_ms) {
@@ -575,5 +732,7 @@ const wui_tk_app_window_ops wui_tk_yasl_app_window_ops = {
     .begin_input = yasl_app_begin_input,
     .end_input = yasl_app_end_input,
     .cursor = yasl_app_cursor,
+    .set_title = yasl_app_set_title,
+    .native_window = yasl_app_native_window,
     .present_cpu = yasl_app_present_cpu,
 };

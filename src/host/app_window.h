@@ -1,6 +1,7 @@
 #ifndef WUI_TK_APP_WINDOW_H
 #define WUI_TK_APP_WINDOW_H
 
+#include "wui_tk/file_dialog.h"
 #include "wui_tk/imm.h"
 #include "wui_tk/render.h"
 #include "wui_tk/view.h"
@@ -14,6 +15,7 @@ typedef struct wui_tk_app_window {
     wui_tk_gpu_target_desc drawable;
     const char *platform;
     bool changed;
+    bool close_requested;
     bool closed;
     bool retry_frame;
 #ifdef __APPLE__
@@ -41,6 +43,8 @@ typedef struct wui_tk_app_window_ops {
     void (*begin_input)(wui_tk_app_window *window, uint32_t now_ms, wui_tk_imm_input *input);
     void (*end_input)(wui_tk_app_window *window);
     void (*cursor)(wui_tk_app_window *window, wui_tk_cursor cursor);
+    void (*set_title)(wui_tk_app_window *window, const char *title);
+    wui_tk_native_window (*native_window)(const wui_tk_app_window *window);
     wui_tk_status (*present_cpu)(wui_tk_app_window *window, const wui_tk_scene *scene,
                                  const wui_tk_app_geometry *geometry, float dpr,
                                  wui_tk_color clear, uint32_t now_ms);

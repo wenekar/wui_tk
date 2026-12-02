@@ -5,8 +5,10 @@
 #include "host/app_window.h"
 #include "render/internal/metal_target.h"
 #include "wui_tk/font.h"
+#include "wui_tk/grid.h"
 
 #include <limits.h>
+#include <math.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -17,6 +19,12 @@ struct wui_tk_app {
     const wui_tk_app_window_ops *ops;
     wui_tk_gpu_target *target;
     wui_tk_vec2i target_size;
+#ifdef WUI_TK_ENABLE_CELL_GRID
+    wui_tk_framebuffer_history grid_history;
+    bool use_grid_gpu;
+#endif
+    uint32_t scale_120;
+    uint64_t font_epoch;
     wui_tk_app_info info;
     atomic_bool redraw;
     atomic_bool quit;
@@ -88,6 +96,10 @@ static wui_tk_status resolve_options(
 }
 
 static void close_window(wui_tk_app *app) {
+#ifdef WUI_TK_ENABLE_CELL_GRID
+    wui_tk_framebuffer_history_release(&app->grid_history);
+    app->use_grid_gpu = false;
+#endif
     wui_tk_gpu_target_destroy(app->target);
     app->target = NULL;
     if (app->window.state) {
@@ -104,6 +116,11 @@ static wui_tk_status try_window(
     bool cpu = backend == WUI_TK_APP_RENDERER_CPU;
 #ifndef WUI_TK_ENABLE_CPU_RENDER
     if (cpu) {
+        return WUI_TK_ERR_UNSUPPORTED;
+    }
+#endif
+#ifndef WUI_TK_ENABLE_CELL_GRID
+    if (!cpu && ui) {
         return WUI_TK_ERR_UNSUPPORTED;
     }
 #endif
@@ -135,10 +152,20 @@ static wui_tk_status try_window(
             app->window.drawable.width = (uint32_t)geometry.pixels.x;
             app->window.drawable.height = (uint32_t)geometry.pixels.y;
         }
-        app->target = wui_tk_gpu_target_create(gpu, &app->window.drawable);
-        if (!app->target) {
+        wui_tk_gpu_target *target = wui_tk_gpu_target_create(gpu, &app->window.drawable);
+        if (!target) {
             status = WUI_TK_ERR_UNSUPPORTED;
+        } else if (ui) {
+            /* Retained scenes use pixel-space ops presented through wui_tk_renderer_draw_grid(),
+             * which owns its swapchain inside grid_history. Keep only the compatibility probe. */
+            wui_tk_gpu_target_destroy(target);
+#ifdef WUI_TK_ENABLE_CELL_GRID
+            app->use_grid_gpu = true;
+#else
+            status = WUI_TK_ERR_UNSUPPORTED;
+#endif
         } else {
+            app->target = target;
             app->target_size = wui_tk_vec2i_make((int32_t)app->window.drawable.width,
                                                 (int32_t)app->window.drawable.height);
         }
@@ -196,9 +223,25 @@ static wui_tk_status open_window(wui_tk_app *app, const wui_tk_app_desc *desc, w
 }
 
 void wui_tk_app_get_info(const wui_tk_app *app, wui_tk_app_info *ainfo) {
+    app = app ? app : g_current_app;
     if (ainfo) {
         *ainfo = app ? app->info : (wui_tk_app_info){0};
     }
+}
+
+void wui_tk_app_set_title(wui_tk_app *app, const char *title) {
+    app = app ? app : g_current_app;
+    if (app && title && app->ops && app->ops->set_title) {
+        app->ops->set_title(&app->window, title);
+    }
+}
+
+wui_tk_native_window wui_tk_app_native_window(const wui_tk_app *app) {
+    app = app ? app : g_current_app;
+    if (!app || !app->ops || !app->ops->native_window) {
+        return (wui_tk_native_window){0};
+    }
+    return app->ops->native_window(&app->window);
 }
 
 void wui_tk_app_request_frame(wui_tk_app *app) {
@@ -213,6 +256,42 @@ void wui_tk_app_request_quit(wui_tk_app *app) {
         atomic_store_explicit(&app->quit, true, memory_order_release);
         app->ops->wake(&app->window);
     }
+}
+
+static void sync_retained_scale(wui_tk_app *app, wui_tk_surface *ui, float dpr) {
+    float safe_dpr = dpr > 0.0f ? dpr : 1.0f;
+    long scaled = lroundf(safe_dpr * 120.0f);
+    uint32_t scale_120 = scaled > 0L ? (uint32_t)scaled : 120u;
+    uint64_t epoch = 0u;
+    (void)wui_tk_font_get_epoch(&epoch);
+    if (app->scale_120 == scale_120 && app->font_epoch == epoch) {
+        return;
+    }
+    int32_t cell_w = (int32_t)lroundf((float)WUI_TK_DEFAULT_CELL_W * safe_dpr);
+    int32_t cell_h = (int32_t)lroundf((float)WUI_TK_DEFAULT_CELL_H * safe_dpr);
+#ifdef WUI_TK_ENABLE_CELL_GRID
+    wui_tk_grid_cell_metrics metrics = {0};
+    if (wui_tk_grid_get_cell_metrics((wui_tk_grid_font){ .scale_120 = scale_120 }, &metrics) == WUI_TK_OK &&
+        metrics.cell_w > 0 && metrics.cell_h > 0) {
+        cell_w = metrics.cell_w;
+        cell_h = metrics.cell_h;
+    }
+#endif
+    if (cell_w <= 0) cell_w = 1;
+    if (cell_h <= 0) cell_h = 1;
+    bool font_changed = app->font_epoch != epoch;
+    wui_tk_surface_set_scale(ui, (wui_tk_css_scale_ctx){
+        .dpi_scale = safe_dpr,
+        .cell_w = (float)cell_w,
+        .cell_h = (float)cell_h,
+    });
+    if (font_changed && wui_tk_surface_root(ui)) {
+        wui_tk_widget_invalidate_flags(
+            wui_tk_surface_root(ui),
+            WUI_TK_WIDGET_INVALIDATE_MEASURE | WUI_TK_WIDGET_INVALIDATE_PAINT);
+    }
+    app->scale_120 = scale_120;
+    app->font_epoch = epoch;
 }
 
 static wui_tk_status build_immediate(
@@ -266,6 +345,31 @@ static wui_tk_status present(
     wui_tk_app *app, const wui_tk_scene *scene, const wui_tk_app_geometry *geometry,
     wui_tk_color clear, uint32_t now_ms, wui_tk_metal_frame_timing *timing) {
     wui_tk_renderer *renderer = app->window.renderer;
+#ifdef WUI_TK_ENABLE_CELL_GRID
+    if (app->use_grid_gpu) {
+        wui_tk_gpu_target_desc drawable = app->window.drawable;
+        drawable.width = (uint32_t)geometry->pixels.x;
+        drawable.height = (uint32_t)geometry->pixels.y;
+        wui_tk_framebuffer fb = {
+            .history = &app->grid_history,
+            .drawable = &drawable,
+            .size = geometry->pixels,
+        };
+        wui_tk_grid_frame frame = {
+            .ui = scene,
+            .ui_font = { .scale_120 = app->scale_120 },
+            .base = wui_tk_color_to_argb32(clear) | 0xFF000000u,
+            .repaint = true,
+        };
+        app->window.retry_frame = false;
+        wui_tk_grid_result res = wui_tk_renderer_draw_grid(renderer, &fb, &frame);
+        if (res.presented) {
+            return WUI_TK_OK;
+        }
+        app->window.retry_frame = true;
+        return WUI_TK_ERR_IO;
+    }
+#endif
     wui_tk_status status = wui_tk_renderer_sync_font_atlas(renderer);
     if (status != WUI_TK_OK) {
         return status;
@@ -330,6 +434,14 @@ static wui_tk_status run_loop(wui_tk_app *app, const wui_tk_app_desc *desc, wui_
         }
     }
     while (!app->window.closed && !atomic_load_explicit(&app->quit, memory_order_acquire)) {
+        if (app->window.close_requested) {
+            app->window.close_requested = false;
+            if (!desc->close || desc->close(desc->userdata)) {
+                app->window.closed = true;
+                break;
+            }
+            app->window.changed = true;
+        }
         wui_tk_app_geometry geometry = app->ops->geometry(&app->window);
         bool drawable = !geometry.suspended && geometry.size.x > 0 && geometry.size.y > 0 &&
                         geometry.pixels.x > 0 && geometry.pixels.y > 0;
@@ -372,9 +484,15 @@ static wui_tk_status run_loop(wui_tk_app *app, const wui_tk_app_desc *desc, wui_
                     /* Drain events already queued when the worker woke us. */
                     status = app->ops->pump(&app->window, 0);
                     if (status != WUI_TK_OK || app->window.closed ||
+                        app->window.close_requested ||
                         atomic_load_explicit(&app->quit, memory_order_acquire)) {
                         wui_tk_metal_target_cancel(app->target);
                         log_frame(app, timing, "cancelled", status);
+                        if (app->window.close_requested && status == WUI_TK_OK &&
+                            !app->window.closed &&
+                            !atomic_load_explicit(&app->quit, memory_order_acquire)) {
+                            continue;
+                        }
                         break;
                     }
                     wui_tk_app_geometry current = app->ops->geometry(&app->window);
@@ -400,7 +518,8 @@ static wui_tk_status run_loop(wui_tk_app *app, const wui_tk_app_desc *desc, wui_
             wui_tk_color clear = palette.background;
             if (ui) {
                 wui_tk_font_shared_begin_frame(app->info.dpr);
-                wui_tk_surface_resize(ui, geometry.size);
+                sync_retained_scale(app, ui, app->info.dpr);
+                wui_tk_surface_resize(ui, geometry.pixels);
                 (void)wui_tk_surface_tick(ui, now);
                 status = wui_tk_surface_build_scene(ui, &scene);
                 app->ops->cursor(&app->window, wui_tk_surface_cursor(ui));
@@ -494,13 +613,20 @@ wui_tk_status wui_tk_app_run(const wui_tk_app_desc *desc) {
     bool mounted = false;
     if (status == WUI_TK_OK) {
         g_current_app = &app;
+        wui_tk_app_geometry geometry = app.ops->geometry(&app.window);
+        app.info.size = geometry.size;
+        app.info.pixel_size = geometry.pixels;
+        app.info.dpr = (geometry.size.x > 0 && geometry.pixels.x > 0)
+            ? (float)geometry.pixels.x / (float)geometry.size.x : 1.0f;
         if (desc->root) {
             wui_tk_surface_init(&retained, &app.window.ui_host, NULL);
             wui_tk_surface_set_theme(&retained, &palette, &metrics);
             wui_tk_surface_set_sheet(&retained, desc->sheet);
-            wui_tk_font_shared_begin_frame(1.0f);
-            wui_tk_app_geometry geometry = app.ops->geometry(&app.window);
-            wui_tk_surface_resize(&retained, geometry.size);
+            wui_tk_vec2i ui_size = (geometry.pixels.x > 0 && geometry.pixels.y > 0)
+                ? geometry.pixels : geometry.size;
+            wui_tk_font_shared_begin_frame(app.info.dpr);
+            sync_retained_scale(&app, &retained, app.info.dpr);
+            wui_tk_surface_resize(&retained, ui_size);
             mounted = wui_tk_surface_set_root(&retained, desc->root);
             status = mounted ? WUI_TK_OK : WUI_TK_ERR_INVALID_ARG;
         } else {
@@ -511,7 +637,12 @@ wui_tk_status wui_tk_app_run(const wui_tk_app_desc *desc) {
             }
         }
         if (status == WUI_TK_OK) {
-            status = run_loop(&app, desc, &imm, palette);
+            if (desc->start) {
+                desc->start(&app, desc->userdata);
+            }
+            if (!atomic_load_explicit(&app.quit, memory_order_acquire)) {
+                status = run_loop(&app, desc, &imm, palette);
+            }
             if (desc->stop) {
                 desc->stop(desc->userdata);
             }
@@ -527,6 +658,9 @@ wui_tk_status wui_tk_app_run(const wui_tk_app_desc *desc) {
         wui_tk_imm_set_current(previous_imm);
     }
     close_window(&app);
+#ifdef WUI_TK_ENABLE_CELL_GRID
+    wui_tk_grid_thread_scratch_release();
+#endif
     wui_tk_shadow_release_thread_cache();
     wui_tk_font_done();
     atomic_flag_clear_explicit(&g_app_active, memory_order_release);

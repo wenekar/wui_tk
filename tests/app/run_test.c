@@ -56,8 +56,29 @@ typedef struct retained_test {
     wui_tk_button *button;
     uint64_t deadline;
     unsigned clicks;
+    unsigned starts;
+    unsigned closes;
     wui_tk_app_surface surface;
 } retained_test;
+
+static void retained_start(wui_tk_app *app, void *userdata) {
+    retained_test *test = userdata;
+    assert(app != NULL);
+    ++test->starts;
+    wui_tk_app_info info = {0};
+    wui_tk_app_get_info(NULL, &info);
+    assert(info.surface != WUI_TK_APP_SURFACE_AUTO && info.renderer != WUI_TK_APP_RENDERER_AUTO);
+    wui_tk_app_set_title(app, "Retained runner (started)");
+    wui_tk_app_set_title(NULL, "Retained runner (active)");
+    wui_tk_native_window native = wui_tk_app_native_window(NULL);
+    assert((unsigned)native.kind <= (unsigned)WUI_TK_NATIVE_WINDOW_HWND);
+}
+
+static bool retained_close(void *userdata) {
+    retained_test *test = userdata;
+    ++test->closes;
+    return test->closes >= 2u;
+}
 
 static void activated(wui_tk_button *button, void *userdata) {
     retained_test *test = userdata;
@@ -70,6 +91,8 @@ static void dispatch_enter(wui_tk_surface *surface, void *userdata) {
     retained_test *test = userdata;
 #ifdef WUI_TK_TEST_HAS_SDL3
     if (test->surface == WUI_TK_APP_SURFACE_SDL3) {
+        SDL_Event close_ev = { .window = { .type = SDL_EVENT_WINDOW_CLOSE_REQUESTED } };
+        assert(SDL_PushEvent(&close_ev));
         SDL_Event key = { .key = { .type = SDL_EVENT_KEY_DOWN, .key = SDLK_TAB, .down = true } };
         assert(SDL_PushEvent(&key));
         key.key.key = SDLK_RETURN;
@@ -105,8 +128,19 @@ static wui_tk_status run_retained(wui_tk_app_surface surface) {
     test.button = wui_tk_button_new(&root, "Retained runner");
     assert(test.button);
     wui_tk_button_on_click(test.button, activated, &test);
-    wui_tk_status status = wui_tk_app_run(&(wui_tk_app_desc){ .root = &root });
+    wui_tk_status status = wui_tk_app_run(&(wui_tk_app_desc){
+        .root = &root,
+        .userdata = &test,
+        .start = retained_start,
+        .close = retained_close,
+    });
+    assert(test.starts == (status == WUI_TK_OK ? 1u : 0u));
     assert(test.clicks == (status == WUI_TK_OK ? 1u : 0u));
+#ifdef WUI_TK_TEST_HAS_SDL3
+    if (status == WUI_TK_OK && surface == WUI_TK_APP_SURFACE_SDL3) {
+        assert(test.closes == 1u);
+    }
+#endif
     return status;
 }
 

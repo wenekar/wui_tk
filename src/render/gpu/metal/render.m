@@ -2011,7 +2011,8 @@ void wui_tk_gpu_grid_surface_free(void *gpu_state) {
     free(gs);
 }
 
-static id<CAMetalDrawable> mtl_acquire_drawable(const wui_tk_framebuffer *fb) {
+static id<CAMetalDrawable> mtl_acquire_drawable(
+    wui_tk_gpu_context *ctx, const wui_tk_framebuffer *fb) {
     wui_tk_framebuffer *mfb = (wui_tk_framebuffer *)(void *)fb;
     if (!mfb->drawable && mfb->acquire) {
         mfb->drawable = mfb->acquire(mfb->acquire_ud);
@@ -2027,6 +2028,18 @@ static id<CAMetalDrawable> mtl_acquire_drawable(const wui_tk_framebuffer *fb) {
         return nil;
     }
     CAMetalLayer *layer = (__bridge CAMetalLayer *)td->metal_layer;
+    if (!layer.device && ctx && ctx->device) {
+        layer.device = ctx->device;
+    }
+    if (layer.pixelFormat != MTLPixelFormatBGRA8Unorm) {
+        layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+    }
+    if (fb->size.x > 0 && fb->size.y > 0) {
+        CGSize want = CGSizeMake((CGFloat)fb->size.x, (CGFloat)fb->size.y);
+        if (!CGSizeEqualToSize(layer.drawableSize, want)) {
+            layer.drawableSize = want;
+        }
+    }
     layer.presentsWithTransaction = fb->transaction;
     return [layer nextDrawable];
 }
@@ -2124,7 +2137,7 @@ static wui_tk_gpu_grid_status mtl_draw_grid_frame(
         }
     }
 
-    id<CAMetalDrawable> drawable = mtl_acquire_drawable(fb);
+    id<CAMetalDrawable> drawable = mtl_acquire_drawable(ctx, fb);
     if (!drawable || !drawable.texture ||
         drawable.texture.width != (NSUInteger)fb->size.x ||
         drawable.texture.height != (NSUInteger)fb->size.y) {
@@ -2299,7 +2312,7 @@ static wui_tk_gpu_grid_status mtl_present_pixels(
         wui_tk_gpu_pixels_pack(fb, rects, n, g->grid_upload[slot_idx].contents);
     }
 
-    id<CAMetalDrawable> drawable = mtl_acquire_drawable(fb);
+    id<CAMetalDrawable> drawable = mtl_acquire_drawable(ctx, fb);
     if (!drawable || !drawable.texture) {
         dispatch_semaphore_signal(slot->ready);
         return WUI_TK_GPU_GRID_DROPPED;

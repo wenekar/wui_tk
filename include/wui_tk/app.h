@@ -3,6 +3,7 @@
 #ifndef WUI_TK_APP_H
 #define WUI_TK_APP_H
 
+#include "wui_tk/file_dialog.h"
 #include "wui_tk/imm.h"
 #include "wui_tk/widgets.h"
 
@@ -48,6 +49,12 @@ typedef struct wui_tk_app_desc {
     wui_tk_widget *root;
     const wui_tk_css_sheet *sheet;
     void *userdata;
+    /* Runs on the UI thread once the window and UI are ready, before the first frame. */
+    void (*start)(wui_tk_app *app, void *userdata);
+    /* Runs on the UI thread when the window receives a close or quit request.
+     * Return true to allow the loop to exit, or false to keep the window open.
+     * NULL allows the close immediately. */
+    bool (*close)(void *userdata);
     /* Runs on the UI thread when a started loop finishes, before the runner releases resources. */
     void (*stop)(void *userdata);
 } wui_tk_app_desc;
@@ -72,8 +79,19 @@ typedef struct wui_tk_app_info {
  * WUI_TK_ERR_OUT_OF_MEMORY on allocation failure, or WUI_TK_ERR_IO on a host failure. */
 WUI_TK_EXPORT wui_tk_status wui_tk_app_run(const wui_tk_app_desc *desc);
 
-/* Copies the current frame information into ainfo. Call on the UI thread. */
+/* Copies the current frame information into ainfo. Call on the UI thread. Pass NULL
+ * for app to query the active run from a retained widget callback. */
 WUI_TK_EXPORT void wui_tk_app_get_info(const wui_tk_app *app, wui_tk_app_info *ainfo);
+
+/* Updates the window title text. Call on the UI thread. Pass NULL for app to update
+ * the active run from a retained widget callback. Ignores a NULL title. */
+WUI_TK_EXPORT void wui_tk_app_set_title(wui_tk_app *app, const char *title);
+
+/* Returns a borrowed native window handle for attaching modal dialogs such as
+ * wui_tk_file_dialog_show(). Call on the UI thread. Pass NULL for app to query the
+ * active run from a retained widget callback. Returns a zeroed handle when no native
+ * handle is available or no run is active. The handle expires when wui_tk_app_run() returns. */
+WUI_TK_EXPORT wui_tk_native_window wui_tk_app_native_window(const wui_tk_app *app);
 
 /* Requests that the runner exit after the current callback. Pass NULL on the UI thread
  * to quit the active run from a retained widget callback. */
