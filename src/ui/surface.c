@@ -911,13 +911,13 @@ static wui_tk_ui_event normalize_event(const wui_tk_ui_event *event) {
                 ev.data.pointer.button = ev.data.pointer.scroll_y > 0.0f
                     ? (uint32_t)WUI_TK_POINTER_WHEEL_UP
                     : (uint32_t)WUI_TK_POINTER_WHEEL_DOWN;
-                ev.data.pointer.scroll_delta = fabsf(ev.data.pointer.scroll_y);
+                ev.data.pointer.scroll_delta = ev.data.pointer.scroll_y;
                 ev.data.pointer.scroll_lines = ev.data.pointer.scroll_y > 0.0f ? 1 : -1;
             } else {
                 ev.data.pointer.button = ev.data.pointer.scroll_x > 0.0f
-                    ? (uint32_t)(WUI_TK_POINTER_WHEEL_UP + 2)
-                    : (uint32_t)(WUI_TK_POINTER_WHEEL_UP + 3);
-                ev.data.pointer.scroll_delta = fabsf(ev.data.pointer.scroll_x);
+                    ? (uint32_t)WUI_TK_POINTER_WHEEL_RIGHT
+                    : (uint32_t)WUI_TK_POINTER_WHEEL_LEFT;
+                ev.data.pointer.scroll_delta = ev.data.pointer.scroll_x;
                 ev.data.pointer.scroll_lines = ev.data.pointer.scroll_x > 0.0f ? 1 : -1;
             }
         }

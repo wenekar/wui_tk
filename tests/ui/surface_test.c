@@ -1068,6 +1068,68 @@ static void hover_leave_skips_a_destroyed_subtree_test(void) {
     }
 }
 
+struct scroll_probe {
+    float last_delta;
+    uint32_t last_button;
+    int32_t last_lines;
+    int count;
+};
+
+static bool scroll_probe_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
+    struct scroll_probe *p = widget->userdata;
+    if (event->kind == WUI_TK_EVENT_POINTER &&
+        event->data.pointer.kind == WUI_TK_POINTER_SCROLL) {
+        p->last_delta = event->data.pointer.scroll_delta;
+        p->last_button = event->data.pointer.button;
+        p->last_lines = event->data.pointer.scroll_lines;
+        p->count++;
+        return true;
+    }
+    return false;
+}
+
+static const wui_tk_widget_ops SCROLL_PROBE_OPS = { .event = scroll_probe_event };
+
+static void scroll_delta_preserves_sign_test(void) {
+    wui_tk_surface surface = {0};
+    wui_tk_widget root = {0};
+    struct scroll_probe probe = {0};
+    wui_tk_widget_init(&root, &SCROLL_PROBE_OPS, &probe);
+    wui_tk_surface_init(&surface, NULL, NULL);
+    assert(wui_tk_surface_set_root(&surface, &root));
+    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(100, 100));
+    wui_tk_surface_prepare(&surface);
+
+    wui_tk_ui_event ev = wui_tk_ui_event_pointer(
+        (wui_tk_pointer_event){
+            .kind = WUI_TK_POINTER_SCROLL,
+            .pos = { .x = 20, .y = 20 },
+            .scroll_y = 2.0f,
+        }, 0u);
+    assert(wui_tk_surface_dispatch(&surface, &ev));
+    assert(probe.count == 1 && probe.last_delta > 1.5f && probe.last_lines == 1 &&
+           probe.last_button == (uint32_t)WUI_TK_POINTER_WHEEL_UP);
+
+    ev.data.pointer.scroll_y = -3.0f;
+    assert(wui_tk_surface_dispatch(&surface, &ev));
+    assert(probe.count == 2 && probe.last_delta < -2.5f && probe.last_lines == -1 &&
+           probe.last_button == (uint32_t)WUI_TK_POINTER_WHEEL_DOWN);
+
+    ev.data.pointer.scroll_y = 0.0f;
+    ev.data.pointer.scroll_x = 1.5f;
+    assert(wui_tk_surface_dispatch(&surface, &ev));
+    assert(probe.count == 3 && probe.last_delta > 1.0f && probe.last_lines == 1 &&
+           probe.last_button == (uint32_t)WUI_TK_POINTER_WHEEL_RIGHT);
+
+    ev.data.pointer.scroll_x = -2.5f;
+    assert(wui_tk_surface_dispatch(&surface, &ev));
+    assert(probe.count == 4 && probe.last_delta < -2.0f && probe.last_lines == -1 &&
+           probe.last_button == (uint32_t)WUI_TK_POINTER_WHEEL_LEFT);
+
+    wui_tk_surface_destroy(&surface);
+    wui_tk_widget_destroy(&root);
+}
+
 int main(void) {
     surface_post_runs_after_dispatch_test();
     overlay_layer_test();
@@ -1089,6 +1151,7 @@ int main(void) {
     drag_hover_leave_once_test();
     drop_target_clears_on_leave_test();
     hover_leave_skips_a_destroyed_subtree_test();
+    scroll_delta_preserves_sign_test();
     wui_tk_ui_shutdown();
     return 0;
 }
