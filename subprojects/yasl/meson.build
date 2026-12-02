@@ -55,7 +55,7 @@ if system == 'linux'
     dbus = dependency('dbus-1', required: get_option('dbus'))
     has_dbus = dbus.found()
     if has_dbus
-        deps += [dbus]
+        deps += [dbus.partial_dependency(compile_args: true, includes: true)]
     endif
     egl_dep = dependency('egl', required: false)
     wayland_egl_dep = dependency('wayland-egl', required: false)
@@ -77,7 +77,11 @@ if system == 'linux'
     dl_dep = cc.find_library('dl', required: false)
     deps += [m_dep, rt_dep, dl_dep]
     if has_wayland
-        deps += [wl_client, wl_cursor, xkbcommon]
+        deps += [
+            wl_client,
+            wl_cursor.partial_dependency(compile_args: true, includes: true),
+            xkbcommon,
+        ]
     endif
 elif system == 'darwin'
     add_languages('objc', native: false)

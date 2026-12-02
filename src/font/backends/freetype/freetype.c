@@ -28,8 +28,12 @@ char **wui_tk_font_list_families(size_t *count) {
     }
     *count = 0u;
 #ifdef WUI_TK_HAVE_FC_DLOPEN
+    if (!wui_tk_ft_fc_pin()) {
+        return NULL;
+    }
     const wui_tk_fc_api *fc = wui_tk_fc_get();
-    if (!fc || !wui_tk_ft_fc_pin()) {
+    if (!fc) {
+        wui_tk_ft_fc_unpin();
         return NULL;
     }
     wui_tk_ft_fc_query_lock();

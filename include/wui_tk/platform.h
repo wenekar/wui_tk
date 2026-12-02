@@ -236,16 +236,19 @@ WUI_TK_EXPORT const char *wui_tk_options_choice_at(
     size_t index);
 
 /* ---------------------------------------------------------------------------
- * Incremental JSON writer (yyjson-backed when WUI_TK_ENABLE_JSON is enabled)
+ * Incremental RFC 8259 JSON writer (built-in when WUI_TK_ENABLE_JSON is enabled)
  * --------------------------------------------------------------------------- */
 
 /* Incremental JSON document writer. Zero-initialized {0} is valid. */
 typedef struct wui_tk_json_writer {
-    void *doc;
-    void **stack;
-    void *key;
+    char *buf;
+    size_t len;
+    size_t cap;
+    uint8_t *stack;
     int depth;
     int depth_cap;
+    bool has_root;
+    bool expect_val;
     bool failed;
 } wui_tk_json_writer;
 

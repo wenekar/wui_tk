@@ -1510,6 +1510,29 @@ int main(void) {
 #endif
 
 #ifdef WUI_TK_ENABLE_VULKAN
+    /* Failed Vulkan init must close libvulkan cleanly so CPU fallback carries zero loader RSS. */
+    {
+        wui_tk_gpu_desc bad_desc = {
+            .preferred_device_name = WUI_TK_LIT("__wui_tk_no_such_vk_device__"),
+            .allow_software_vulkan = false,
+        };
+        assert(wui_tk_gpu_create(&bad_desc) == NULL);
+#if defined(__linux__) && !defined(__SANITIZE_ADDRESS__)
+        FILE *fp = fopen("/proc/self/maps", "r");
+        assert(fp != NULL);
+        char line[1024];
+        bool vk_mapped = false;
+        while (fgets(line, sizeof(line), fp)) {
+            if (strstr(line, "libvulkan.so") != NULL) {
+                vk_mapped = true;
+                break;
+            }
+        }
+        fclose(fp);
+        assert(!vk_mapped);
+#endif
+    }
+
     /* Test software Vulkan fallback path explicitly first. */
     wui_tk_gpu_desc sw_desc = {
         .preferred_device_name = WUI_TK_LIT("llvmpipe"),

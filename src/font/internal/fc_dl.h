@@ -99,13 +99,13 @@ typedef struct wui_tk_fc_api {
     FcPattern *(*FcFreeTypeQuery)(const FcChar8 *, unsigned int, FcBlanks *, int *);
 } wui_tk_fc_api;
 
-/* Returns the loaded Fontconfig dispatch table (or NULL if libfontconfig is unavailable). */
+/* Returns the loaded Fontconfig dispatch table while a reference is retained, or NULL. */
 const wui_tk_fc_api *wui_tk_fc_get(void);
 
 /* Increments the Fontconfig active reference count and calls FcInit() on 0->1. */
 bool wui_tk_fc_retain(void);
 
-/* Decrements the Fontconfig active reference count and calls FcFini() on 1->0. */
+/* Decrements the Fontconfig active reference count and calls FcFini() and dlclose() on 1->0. */
 void wui_tk_fc_release_ref(void);
 
 /* Acquires a reference to the current FcConfig via FcConfigReference(NULL) while retaining a ref. */

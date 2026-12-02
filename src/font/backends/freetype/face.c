@@ -614,8 +614,12 @@ static bool fc_weight_matches(int file_weight, int wanted) {
 /* Checks the weight a font file registers against the requested probe weight.
  * Returns true when no weight info is available (no fontconfig, query failure). */
 static bool fc_file_weight_matches(const char *path, int index, int wanted) {
+    if (!path || !wui_tk_ft_fc_pin()) {
+        return true;
+    }
     const wui_tk_fc_api *fc = wui_tk_fc_get();
-    if (!fc || !fc->FcFreeTypeQuery || !path || !wui_tk_ft_fc_pin()) {
+    if (!fc || !fc->FcFreeTypeQuery) {
+        wui_tk_ft_fc_unpin();
         return true;
     }
     bool ok = true;
@@ -703,8 +707,12 @@ static void style_probe_id_clear(struct style_probe_id *id) {
  * adopts the file's real FC_WEIGHT as the probe weight for non-bold variants. */
 static void style_probe_id_add_file(struct style_probe_id *id, const char *path, int index,
                                     bool take_weight) {
+    if (!path || !wui_tk_ft_fc_pin()) {
+        return;
+    }
     const wui_tk_fc_api *fc = wui_tk_fc_get();
-    if (!fc || !fc->FcFreeTypeQuery || !path || !wui_tk_ft_fc_pin()) {
+    if (!fc || !fc->FcFreeTypeQuery) {
+        wui_tk_ft_fc_unpin();
         return;
     }
     wui_tk_ft_fc_query_lock();
@@ -740,8 +748,12 @@ static FT_Face probe_style_face(const struct style_probe_id *id, int slant,
     *out_path = NULL;
     *out_index = 0;
 #ifdef WUI_TK_HAVE_FC_DLOPEN
+    if (!id || id->n_family == 0 || !wui_tk_ft_fc_pin()) {
+        return NULL;
+    }
     const wui_tk_fc_api *fc = wui_tk_fc_get();
-    if (!fc || !wui_tk_ft_fc_pin() || !id || id->n_family == 0) {
+    if (!fc) {
+        wui_tk_ft_fc_unpin();
         return NULL;
     }
     wui_tk_ft_fc_query_lock();
@@ -1056,17 +1068,19 @@ static char *resolve_font_path(const char *name_or_pattern, int *index, bool *is
     }
     if (access(name_or_pattern, R_OK) == 0) {
 #ifdef WUI_TK_HAVE_FC_DLOPEN
-        const wui_tk_fc_api *fc = wui_tk_fc_get();
-        if (fc && fc->FcFreeTypeQuery && wui_tk_ft_fc_pin()) {
-            wui_tk_ft_fc_query_lock();
-            int count = 0;
-            FcPattern *query = fc->FcFreeTypeQuery((const FcChar8 *)name_or_pattern,
-                                                   0u, NULL, &count);
-            if (query) {
-                pattern_face_attrs(query, index, is_emoji);
-                fc->FcPatternDestroy(query);
+        if (wui_tk_ft_fc_pin()) {
+            const wui_tk_fc_api *fc = wui_tk_fc_get();
+            if (fc && fc->FcFreeTypeQuery) {
+                wui_tk_ft_fc_query_lock();
+                int count = 0;
+                FcPattern *query = fc->FcFreeTypeQuery((const FcChar8 *)name_or_pattern,
+                                                       0u, NULL, &count);
+                if (query) {
+                    pattern_face_attrs(query, index, is_emoji);
+                    fc->FcPatternDestroy(query);
+                }
+                wui_tk_ft_fc_query_unlock();
             }
-            wui_tk_ft_fc_query_unlock();
             wui_tk_ft_fc_unpin();
         }
 #endif
@@ -1074,8 +1088,12 @@ static char *resolve_font_path(const char *name_or_pattern, int *index, bool *is
     }
 
 #ifdef WUI_TK_HAVE_FC_DLOPEN
+    if (!wui_tk_ft_fc_pin()) {
+        return NULL;
+    }
     const wui_tk_fc_api *fc = wui_tk_fc_get();
-    if (!fc || !wui_tk_ft_fc_pin()) {
+    if (!fc) {
+        wui_tk_ft_fc_unpin();
         return NULL;
     }
     wui_tk_ft_fc_query_lock();

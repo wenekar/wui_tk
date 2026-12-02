@@ -64,8 +64,9 @@ option(WUI_TK_ENABLE_CPU_RENDER "Build the SIMD CPU scene rasterizer" ON)
 option(WUI_TK_ENABLE_CELL_GRID "Build the incremental cell-grid damage planner" ON)
 option(WUI_TK_ENABLE_HOST_SDL3 "Build the SDL3 host adapter" ON)
 option(WUI_TK_ENABLE_HOST_YASL "Build the YASL host adapter" OFF)
-option(WUI_TK_ENABLE_JSON "Enable yyjson look-pack and view JSON support" ON)
+option(WUI_TK_ENABLE_JSON "Enable built-in JSON serialization support" ON)
 option(WUI_TK_ENABLE_ACCESSIBILITY "Enable AccessKit accessibility integration" OFF)
+option(WUI_TK_ACCESSIBILITY_STATIC "Link AccessKit statically on Linux instead of loading via dlopen" OFF)
 option(WUI_TK_BUILD_TESTS "Build and register unit and FFI tests" OFF)
 option(WUI_TK_BUILD_EXAMPLES "Build example desktop applications" OFF)
 set(WUI_TK_FONT_BACKEND "auto" CACHE STRING "Font backend: auto, freetype, coretext, or directwrite")
@@ -137,22 +138,8 @@ if(WUI_TK_ENABLE_HOST_YASL)
 endif()
 
 set(WUI_TK_HAVE_JSON FALSE)
-set(WUI_TK_JSON_TARGET "")
 if(WUI_TK_ENABLE_JSON)
-    find_package(yyjson QUIET)
-    if(TARGET yyjson::yyjson)
-        set(WUI_TK_HAVE_JSON TRUE)
-        set(WUI_TK_JSON_TARGET yyjson::yyjson)
-    elseif(PkgConfig_FOUND)
-        pkg_check_modules(WUI_TK_YYJSON QUIET IMPORTED_TARGET yyjson>=0.12.0)
-        if(TARGET PkgConfig::WUI_TK_YYJSON)
-            set(WUI_TK_HAVE_JSON TRUE)
-            set(WUI_TK_JSON_TARGET PkgConfig::WUI_TK_YYJSON)
-        endif()
-    endif()
-    if(NOT WUI_TK_HAVE_JSON)
-        message(FATAL_ERROR "WUI_TK_ENABLE_JSON is ON but yyjson was not found")
-    endif()
+    set(WUI_TK_HAVE_JSON TRUE)
     list(APPEND WUI_TK_PUBLIC_DEFINES WUI_TK_ENABLE_JSON=1)
 endif()
 
@@ -205,9 +192,6 @@ set(WUI_TK_BASE_SOURCES
     src/base/version.c
 )
 set(WUI_TK_BASE_DEPS Threads::Threads ${WUI_TK_MATH_LIB})
-if(WUI_TK_HAVE_JSON)
-    list(APPEND WUI_TK_BASE_DEPS ${WUI_TK_JSON_TARGET})
-endif()
 if(APPLE)
     list(APPEND WUI_TK_BASE_SOURCES
         src/base/platform/darwin/file_dialog.m
@@ -220,7 +204,7 @@ elseif(WIN32)
         src/base/platform/win32/file_dialog.c
         src/base/platform/win32/platform.c
     )
-    list(APPEND WUI_TK_BASE_DEPS ole32 shell32 uuid)
+    list(APPEND WUI_TK_BASE_DEPS uuid)
 else()
     list(APPEND WUI_TK_BASE_SOURCES
         src/base/platform/linux/file_dialog.c
@@ -623,9 +607,6 @@ target_include_directories(wui_tk_ui
         ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 set(WUI_TK_UI_DEPS ${WUI_TK_MATH_LIB})
-if(WUI_TK_HAVE_JSON)
-    list(APPEND WUI_TK_UI_DEPS ${WUI_TK_JSON_TARGET})
-endif()
 target_link_libraries(wui_tk_ui PUBLIC wui_tk::font wui_tk::scene wui_tk::base ${WUI_TK_UI_DEPS})
 wui_tk_apply_strict_flags(wui_tk_ui)
 
@@ -749,13 +730,39 @@ if(WUI_TK_ENABLE_HOST_YASL)
     endif()
     if(WUI_TK_ENABLE_ACCESSIBILITY)
         target_compile_definitions(wui_tk_host_yasl PRIVATE WUI_TK_ENABLE_ACCESSIBILITY=1)
+        set(WUI_TK_ACCESSKIT_USE_DLOPEN OFF)
+        if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT WUI_TK_ACCESSIBILITY_STATIC)
+            set(WUI_TK_ACCESSKIT_USE_DLOPEN ON)
+        endif()
         if(TARGET accesskit_c)
-            list(APPEND WUI_TK_HOST_YASL_DEPS accesskit_c)
+            get_target_property(WUI_TK_AK_TYPE accesskit_c TYPE)
+            if(WUI_TK_ACCESSKIT_USE_DLOPEN AND WUI_TK_AK_TYPE STREQUAL "SHARED_LIBRARY")
+                target_include_directories(wui_tk_host_yasl PRIVATE
+                    $<TARGET_PROPERTY:accesskit_c,INTERFACE_INCLUDE_DIRECTORIES>
+                )
+                target_compile_definitions(wui_tk_host_yasl PRIVATE
+                    WUI_TK_ACCESSKIT_DLOPEN=1
+                    WUI_TK_ACCESSKIT_SONAME="libaccesskit-c-0.23.so.0"
+                    WUI_TK_ACCESSKIT_BUILD_PATH="$<TARGET_FILE:accesskit_c>"
+                )
+            else()
+                list(APPEND WUI_TK_HOST_YASL_DEPS accesskit_c)
+            endif()
         elseif(PkgConfig_FOUND)
             pkg_check_modules(WUI_TK_ACCESSKIT REQUIRED IMPORTED_TARGET accesskit-c-0.23)
-            list(APPEND WUI_TK_HOST_YASL_DEPS PkgConfig::WUI_TK_ACCESSKIT)
+            if(WUI_TK_ACCESSKIT_USE_DLOPEN)
+                target_include_directories(wui_tk_host_yasl PRIVATE
+                    $<TARGET_PROPERTY:PkgConfig::WUI_TK_ACCESSKIT,INTERFACE_INCLUDE_DIRECTORIES>
+                )
+                target_compile_definitions(wui_tk_host_yasl PRIVATE
+                    WUI_TK_ACCESSKIT_DLOPEN=1
+                    WUI_TK_ACCESSKIT_SONAME="libaccesskit-c-0.23.so.0"
+                )
+            else()
+                list(APPEND WUI_TK_HOST_YASL_DEPS PkgConfig::WUI_TK_ACCESSKIT)
+            endif()
         endif()
-        if(WUI_TK_DL_LIB)
+        if(WUI_TK_ACCESSKIT_USE_DLOPEN AND WUI_TK_DL_LIB)
             list(APPEND WUI_TK_HOST_YASL_DEPS ${WUI_TK_DL_LIB})
         endif()
     endif()
@@ -869,7 +876,7 @@ if(WUI_TK_BUILD_TESTS)
 
         if(WUI_TK_HAVE_JSON)
             add_executable(wui_tk_test_json tests/util/json_test.c)
-            target_link_libraries(wui_tk_test_json PRIVATE wui_tk::base ${WUI_TK_JSON_TARGET})
+            target_link_libraries(wui_tk_test_json PRIVATE wui_tk::base)
             wui_tk_apply_strict_flags(wui_tk_test_json)
             add_test(NAME wui_tk_json COMMAND wui_tk_test_json)
         endif()

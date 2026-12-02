@@ -7,12 +7,9 @@
 #endif
 
 #include "wui_tk/look.h"
+#include "wui_tk/platform.h"
 
 #include "base/grow.h"
-
-#ifdef WUI_TK_ENABLE_JSON
-#  include <yyjson.h>
-#endif
 
 #ifndef _WIN32
 #  include <dirent.h>
@@ -1238,31 +1235,36 @@ wui_tk_str wui_tk_look_export_json(const wui_tk_look *look, wui_tk_arena *scratc
         return wui_tk_str_from(NULL, 0u);
     }
     const wui_tk_palette *pal = wui_tk_look_palette(look);
-    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
-    if (!doc) {
-        return wui_tk_str_from(NULL, 0u);
-    }
-    yyjson_mut_val *root = yyjson_mut_obj(doc);
-    yyjson_mut_doc_set_root(doc, root);
+    wui_tk_json_writer j = {0};
+    wui_tk_json_obj_begin(&j);
 
     wui_tk_str cname = wui_tk_look_committed_name(look);
-    yyjson_mut_obj_add_strn(doc, root, "committed", cname.data ? cname.data : "", cname.len);
-    yyjson_mut_obj_add_int(doc, root, "preview_index", look->impl->preview_index);
-    yyjson_mut_obj_add_uint(doc, root, "epoch", look->impl->epoch);
+    wui_tk_json_key(&j, "committed");
+    wui_tk_json_strn(&j, cname.data ? cname.data : "", cname.len);
+    wui_tk_json_key(&j, "preview_index");
+    wui_tk_json_int(&j, look->impl->preview_index);
+    wui_tk_json_key(&j, "epoch");
+    wui_tk_json_uint(&j, look->impl->epoch);
 
     if (pal) {
-        yyjson_mut_val *pobj = yyjson_mut_obj(doc);
-        yyjson_mut_obj_add_uint(doc, pobj, "background", wui_tk_color_to_argb32(pal->background));
-        yyjson_mut_obj_add_uint(doc, pobj, "surface", wui_tk_color_to_argb32(pal->surface));
-        yyjson_mut_obj_add_uint(doc, pobj, "text_primary", wui_tk_color_to_argb32(pal->text_primary));
-        yyjson_mut_obj_add_uint(doc, pobj, "accent", wui_tk_color_to_argb32(pal->accent));
-        yyjson_mut_obj_add_uint(doc, pobj, "action", wui_tk_color_to_argb32(pal->action));
-        yyjson_mut_obj_add_val(doc, root, "palette", pobj);
+        wui_tk_json_key(&j, "palette");
+        wui_tk_json_obj_begin(&j);
+        wui_tk_json_key(&j, "background");
+        wui_tk_json_uint(&j, wui_tk_color_to_argb32(pal->background));
+        wui_tk_json_key(&j, "surface");
+        wui_tk_json_uint(&j, wui_tk_color_to_argb32(pal->surface));
+        wui_tk_json_key(&j, "text_primary");
+        wui_tk_json_uint(&j, wui_tk_color_to_argb32(pal->text_primary));
+        wui_tk_json_key(&j, "accent");
+        wui_tk_json_uint(&j, wui_tk_color_to_argb32(pal->accent));
+        wui_tk_json_key(&j, "action");
+        wui_tk_json_uint(&j, wui_tk_color_to_argb32(pal->action));
+        wui_tk_json_obj_end(&j);
     }
 
+    wui_tk_json_obj_end(&j);
     size_t len = 0u;
-    char *written = yyjson_mut_write(doc, YYJSON_WRITE_PRETTY, &len);
-    yyjson_mut_doc_free(doc);
+    char *written = wui_tk_json_take(&j, &len);
     if (!written) {
         return wui_tk_str_from(NULL, 0u);
     }

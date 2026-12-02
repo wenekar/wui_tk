@@ -76,7 +76,8 @@ alloc = executable('yasl-input-alloc-test', ['common/test_input_alloc.c', '../sr
     include_directories: inc, c_args: ['-Dmalloc=yasl_private_test_malloc'])
 test('input-allocation-failure', alloc)
 if system == 'linux'
-    desktop = executable('yasl-desktop-test', 'common/test_desktop.c', include_directories: inc, dependencies: yasl_dep)
+    desktop = executable('yasl-desktop-test', 'common/test_desktop.c',
+        include_directories: inc, dependencies: has_dbus ? [yasl_dep, dbus] : [yasl_dep])
     dbus_run = find_program('dbus-run-session', required: false)
     if has_dbus and dbus_run.found()
         test('desktop', dbus_run, args: ['--', desktop], suite: ['extlib'])

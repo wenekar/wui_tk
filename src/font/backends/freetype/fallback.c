@@ -678,8 +678,12 @@ static void shrink_allocation(void **ptr, size_t used_bytes) {
 
 static bool fallback_init_locked(void) {
 #ifdef WUI_TK_HAVE_FC_DLOPEN
+    if (!wui_tk_ft_fc_pin()) {
+        return false;
+    }
     const wui_tk_fc_api *fc = wui_tk_fc_get();
-    if (!fc || !wui_tk_ft_fc_pin()) {
+    if (!fc) {
+        wui_tk_ft_fc_unpin();
         return false;
     }
     wui_tk_ft_fc_query_lock();

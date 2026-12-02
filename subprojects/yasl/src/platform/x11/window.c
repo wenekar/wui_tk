@@ -753,6 +753,7 @@ struct x11_display {
     char compose_preedit[64];
     size_t compose_len;
     bool composing;
+    bool compose_attempted;
     int screen;
     int watch;
     int depth;
@@ -3184,6 +3185,13 @@ static enum yasl_linux_compose_status compose_key(struct x11_surface *s, xkb_key
                                                   xkb_keysym_t *composed)
 {
     struct x11_display *d = (struct x11_display *)s->base.display;
+    if (!d->compose_attempted) {
+        d->compose_attempted = true;
+        if (d->xkb_context)
+            yasl_linux_xkb_compose_init(&d->compose, d->xkb_context);
+    }
+    if (!d->compose.state)
+        return YASL_LINUX_COMPOSE_NOTHING;
     size_t composed_len = 0;
     xkb_keysym_t composed_sym = XKB_KEY_NoSymbol;
     enum yasl_linux_compose_status status = yasl_linux_xkb_compose_feed(
@@ -4179,8 +4187,6 @@ static struct yasl_private_display *display_open(struct yasl_loop *loop,
     }
     d->im = XOpenIM(d->native, NULL, NULL, NULL);
     d->xkb_context = yasl_linux_xkb_context_new();
-    if (d->xkb_context)
-        yasl_linux_xkb_compose_init(&d->compose, d->xkb_context);
     d->selection_window = XCreateSimpleWindow(d->native,
             RootWindow(d->native, d->screen), 0, 0, 1, 1, 0, 0, 0);
 #define ATOM(field, name) d->field = XInternAtom(d->native, name, False)

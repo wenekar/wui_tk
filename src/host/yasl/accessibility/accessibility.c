@@ -14,13 +14,252 @@
 #include <stdlib.h>
 #include <string.h>
 #if defined(__linux__)
+#ifdef WUI_TK_ACCESSKIT_DLOPEN
 #include <dlfcn.h>
+#endif
+#include <errno.h>
 #include <poll.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
-#include <sys/stat.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
+#endif
+
+#ifdef WUI_TK_ACCESSKIT_DLOPEN
+#ifndef WUI_TK_ACCESSKIT_SONAME
+#define WUI_TK_ACCESSKIT_SONAME "libaccesskit-c-0.23.so.0"
+#endif
+
+struct accesskit_api {
+    void (*action_request_free)(accesskit_action_request *);
+    void (*node_add_action)(accesskit_node *, accesskit_action);
+    void (*node_free)(accesskit_node *);
+    accesskit_node *(*node_new)(accesskit_role);
+    void (*node_push_child)(accesskit_node *, accesskit_node_id);
+    void (*node_set_bounds)(accesskit_node *, accesskit_rect);
+    void (*node_set_busy)(accesskit_node *);
+    void (*node_set_character_lengths)(accesskit_node *, size_t, const uint8_t *);
+    void (*node_set_description)(accesskit_node *, const char *);
+    void (*node_set_disabled)(accesskit_node *);
+    void (*node_set_expanded)(accesskit_node *, bool);
+    void (*node_set_hidden)(accesskit_node *);
+    void (*node_set_invalid)(accesskit_node *, accesskit_invalid);
+    void (*node_set_label)(accesskit_node *, const char *);
+    void (*node_set_read_only)(accesskit_node *);
+    void (*node_set_required)(accesskit_node *);
+    void (*node_set_selected)(accesskit_node *, bool);
+    void (*node_set_text_direction)(accesskit_node *, accesskit_text_direction);
+    void (*node_set_text_selection)(accesskit_node *, accesskit_text_selection);
+    void (*node_set_toggled)(accesskit_node *, accesskit_toggled);
+    void (*node_set_value)(accesskit_node *, const char *);
+    void (*node_set_value_with_length)(accesskit_node *, const char *, size_t);
+    void (*node_set_word_starts)(accesskit_node *, size_t, const uint8_t *);
+    accesskit_tree_info *(*tree_info_new)(accesskit_node_id);
+    void (*tree_info_set_toolkit_name)(accesskit_tree_info *, const char *);
+    void (*tree_update_free)(accesskit_tree_update *);
+    void (*tree_update_push_node)(accesskit_tree_update *, accesskit_node_id,
+                                  accesskit_node *);
+    void (*tree_update_set_tree_info)(accesskit_tree_update *,
+                                      accesskit_tree_info *);
+    accesskit_tree_update *(*tree_update_with_capacity_and_focus)(
+        size_t, accesskit_node_id);
+    void (*unix_adapter_free)(accesskit_unix_adapter *);
+    accesskit_unix_adapter *(*unix_adapter_new)(
+        accesskit_activation_handler_callback, void *,
+        accesskit_action_handler_callback, void *,
+        accesskit_deactivation_handler_callback, void *);
+    void (*unix_adapter_update_if_active)(
+        accesskit_unix_adapter *, accesskit_tree_update_factory, void *);
+    void (*unix_adapter_update_window_focus_state)(
+        accesskit_unix_adapter *, bool);
+};
+
+/* Guarded by accesskit_load_mutex until loaded; immutable once loaded because
+ * the sidecar library stays mapped for the lifetime of the process. */
+static pthread_mutex_t accesskit_load_mutex = PTHREAD_MUTEX_INITIALIZER;
+static struct accesskit_api ak_api;
+static void *ak_lib;
+
+static void *accesskit_open_relative(const char *dir, const char *rel,
+                                     const char *name)
+{
+    size_t need = strlen(dir) + strlen(rel) + strlen(name) + 1;
+    char *path = malloc(need);
+    if (!path)
+        return NULL;
+    snprintf(path, need, "%s%s%s", dir, rel, name);
+    void *lib = dlopen(path, RTLD_LAZY | RTLD_LOCAL);
+    free(path);
+    return lib;
+}
+
+static void *accesskit_open_library(void)
+{
+    const char *override = getenv("WUI_TK_ACCESSKIT_LIB");
+    if (override && override[0])
+        return dlopen(override, RTLD_LAZY | RTLD_LOCAL);
+
+    static const char *const names[] = {
+        WUI_TK_ACCESSKIT_SONAME,
+        "libaccesskit-c-0.23.so",
+    };
+
+    char exe[4096];
+    ssize_t len = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+    if (len > 0) {
+        exe[len] = '\0';
+        char *slash = strrchr(exe, '/');
+        if (slash) {
+            *slash = '\0';
+            const char *dir = exe[0] ? exe : "";
+            for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+                if (i > 0 && strcmp(names[i], names[0]) == 0)
+                    continue;
+                void *lib = accesskit_open_relative(dir, "/", names[i]);
+                if (lib)
+                    return lib;
+            }
+            for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+                if (i > 0 && strcmp(names[i], names[0]) == 0)
+                    continue;
+                void *lib = accesskit_open_relative(dir, "/../lib/", names[i]);
+                if (lib)
+                    return lib;
+            }
+        }
+    }
+
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        if (i > 0 && strcmp(names[i], names[0]) == 0)
+            continue;
+        void *lib = dlopen(names[i], RTLD_LAZY | RTLD_LOCAL);
+        if (lib)
+            return lib;
+    }
+
+#ifdef WUI_TK_ACCESSKIT_BUILD_PATH
+    {
+        void *lib = dlopen(WUI_TK_ACCESSKIT_BUILD_PATH, RTLD_LAZY | RTLD_LOCAL);
+        if (lib)
+            return lib;
+    }
+#endif
+    return NULL;
+}
+
+static bool accesskit_ensure_loaded(void)
+{
+    pthread_mutex_lock(&accesskit_load_mutex);
+    if (ak_lib) {
+        pthread_mutex_unlock(&accesskit_load_mutex);
+        return true;
+    }
+
+#define AK_SYM(field) \
+    { .name = "accesskit_" #field, .offset = offsetof(struct accesskit_api, field) }
+    static const struct {
+        const char *name;
+        size_t offset;
+    } syms[] = {
+        AK_SYM(action_request_free),
+        AK_SYM(node_add_action),
+        AK_SYM(node_free),
+        AK_SYM(node_new),
+        AK_SYM(node_push_child),
+        AK_SYM(node_set_bounds),
+        AK_SYM(node_set_busy),
+        AK_SYM(node_set_character_lengths),
+        AK_SYM(node_set_description),
+        AK_SYM(node_set_disabled),
+        AK_SYM(node_set_expanded),
+        AK_SYM(node_set_hidden),
+        AK_SYM(node_set_invalid),
+        AK_SYM(node_set_label),
+        AK_SYM(node_set_read_only),
+        AK_SYM(node_set_required),
+        AK_SYM(node_set_selected),
+        AK_SYM(node_set_text_direction),
+        AK_SYM(node_set_text_selection),
+        AK_SYM(node_set_toggled),
+        AK_SYM(node_set_value),
+        AK_SYM(node_set_value_with_length),
+        AK_SYM(node_set_word_starts),
+        AK_SYM(tree_info_new),
+        AK_SYM(tree_info_set_toolkit_name),
+        AK_SYM(tree_update_free),
+        AK_SYM(tree_update_push_node),
+        AK_SYM(tree_update_set_tree_info),
+        AK_SYM(tree_update_with_capacity_and_focus),
+        AK_SYM(unix_adapter_free),
+        AK_SYM(unix_adapter_new),
+        AK_SYM(unix_adapter_update_if_active),
+        AK_SYM(unix_adapter_update_window_focus_state),
+    };
+#undef AK_SYM
+
+    void *lib = accesskit_open_library();
+    if (!lib) {
+        pthread_mutex_unlock(&accesskit_load_mutex);
+        return false;
+    }
+
+    struct accesskit_api tmp = {0};
+    for (size_t i = 0; i < sizeof(syms) / sizeof(syms[0]); i++) {
+        void *fn = dlsym(lib, syms[i].name);
+        if (!fn) {
+            dlclose(lib);
+            pthread_mutex_unlock(&accesskit_load_mutex);
+            return false;
+        }
+        memcpy((char *)&tmp + syms[i].offset, &fn, sizeof(fn));
+    }
+
+    ak_api = tmp;
+    ak_lib = lib;
+    pthread_mutex_unlock(&accesskit_load_mutex);
+    return true;
+}
+
+#define accesskit_action_request_free ak_api.action_request_free
+#define accesskit_node_add_action ak_api.node_add_action
+#define accesskit_node_free ak_api.node_free
+#define accesskit_node_new ak_api.node_new
+#define accesskit_node_push_child ak_api.node_push_child
+#define accesskit_node_set_bounds ak_api.node_set_bounds
+#define accesskit_node_set_busy ak_api.node_set_busy
+#define accesskit_node_set_character_lengths ak_api.node_set_character_lengths
+#define accesskit_node_set_description ak_api.node_set_description
+#define accesskit_node_set_disabled ak_api.node_set_disabled
+#define accesskit_node_set_expanded ak_api.node_set_expanded
+#define accesskit_node_set_hidden ak_api.node_set_hidden
+#define accesskit_node_set_invalid ak_api.node_set_invalid
+#define accesskit_node_set_label ak_api.node_set_label
+#define accesskit_node_set_read_only ak_api.node_set_read_only
+#define accesskit_node_set_required ak_api.node_set_required
+#define accesskit_node_set_selected ak_api.node_set_selected
+#define accesskit_node_set_text_direction ak_api.node_set_text_direction
+#define accesskit_node_set_text_selection ak_api.node_set_text_selection
+#define accesskit_node_set_toggled ak_api.node_set_toggled
+#define accesskit_node_set_value ak_api.node_set_value
+#define accesskit_node_set_value_with_length ak_api.node_set_value_with_length
+#define accesskit_node_set_word_starts ak_api.node_set_word_starts
+#define accesskit_tree_info_new ak_api.tree_info_new
+#define accesskit_tree_info_set_toolkit_name ak_api.tree_info_set_toolkit_name
+#define accesskit_tree_update_free ak_api.tree_update_free
+#define accesskit_tree_update_push_node ak_api.tree_update_push_node
+#define accesskit_tree_update_set_tree_info ak_api.tree_update_set_tree_info
+#define accesskit_tree_update_with_capacity_and_focus ak_api.tree_update_with_capacity_and_focus
+#define accesskit_unix_adapter_free ak_api.unix_adapter_free
+#define accesskit_unix_adapter_new ak_api.unix_adapter_new
+#define accesskit_unix_adapter_update_if_active ak_api.unix_adapter_update_if_active
+#define accesskit_unix_adapter_update_window_focus_state ak_api.unix_adapter_update_window_focus_state
+#elif defined(__linux__)
+static bool accesskit_ensure_loaded(void)
+{
+    return true;
+}
 #endif
 
 #define RUN_CHARACTERS 255
@@ -52,7 +291,7 @@ struct provider_window {
 #else
     accesskit_unix_adapter *adapter;
 #endif
-    bool active, eager, popup, focus_known, window_focused;
+    bool active, eager, disabled, popup, focus_known, window_focused;
 };
 
 /* Unix adapter removal is asynchronous. Late callbacks use a token, not a
@@ -601,330 +840,77 @@ done:
 static void update_focus(struct provider_window *window);
 
 #if defined(__linux__)
-typedef uint32_t dbus_bool_t;
-typedef struct dbus_connection dbus_connection;
-typedef struct dbus_message dbus_message;
-typedef struct dbus_watch dbus_watch;
-typedef struct dbus_timeout dbus_timeout;
-typedef struct dbus_pending_call dbus_pending_call;
-
-typedef struct dbus_error {
-    const char *name;
-    const char *message;
-    unsigned int dummy1 : 1;
-    unsigned int dummy2 : 1;
-    unsigned int dummy3 : 1;
-    unsigned int dummy4 : 1;
-    unsigned int dummy5 : 1;
-    void *padding1;
-} dbus_error;
-
-typedef struct dbus_message_iter {
-#if defined(__SIZEOF_POINTER__) && __SIZEOF_POINTER__ > 8
-    void *dummy[16];
-#else
-    void *dummy1;
-    void *dummy2;
-    uint32_t dummy3;
-    int dummy4;
-    int dummy5;
-    int dummy6;
-    int dummy7;
-    int dummy8;
-    int dummy9;
-    int dummy10;
-    int dummy11;
-    int pad1;
-    void *pad2;
-    void *pad3;
-#endif
-} dbus_message_iter;
-
 enum {
-    DBUS_WATCH_READABLE = 1 << 0,
-    DBUS_WATCH_WRITABLE = 1 << 1,
-    DBUS_WATCH_ERROR = 1 << 2,
-    DBUS_WATCH_HANGUP = 1 << 3,
-    DBUS_DISPATCH_DATA_REMAINS = 0,
-    DBUS_TYPE_INVALID = '\0',
-    DBUS_TYPE_BOOLEAN = 'b',
-    DBUS_TYPE_STRING = 's',
-    DBUS_TYPE_ARRAY = 'a',
-    DBUS_TYPE_VARIANT = 'v',
-    DBUS_TYPE_DICT_ENTRY = 'e',
-    DBUS_MESSAGE_TYPE_METHOD_RETURN = 2,
-    DBUS_MESSAGE_TYPE_ERROR = 3,
-    DBUS_HANDLER_RESULT_HANDLED = 0,
-    DBUS_HANDLER_RESULT_NOT_YET_HANDLED = 1,
-    DBUS_TIMEOUT_USE_DEFAULT = -1,
+    DBUS_MAX_MSG_SIZE = 256u * 1024u,
+    DBUS_MAX_RX_BUF = 512u * 1024u,
+    DBUS_MAX_TX_BUF = 64u * 1024u,
+    DBUS_MAX_SASL_LINE = 1024u,
+    DBUS_MAX_DEPTH = 32,
+    DBUS_MSG_METHOD_CALL = 1,
+    DBUS_MSG_METHOD_RETURN = 2,
+    DBUS_MSG_ERROR = 3,
+    DBUS_MSG_SIGNAL = 4,
+    DBUS_FLAG_NO_AUTO_START = 0x02,
+    DBUS_HDR_PATH = 1,
+    DBUS_HDR_INTERFACE = 2,
+    DBUS_HDR_MEMBER = 3,
+    DBUS_HDR_REPLY_SERIAL = 5,
+    DBUS_HDR_DESTINATION = 6,
+    DBUS_HDR_SIGNATURE = 8,
 };
 
-typedef void (*dbus_free_fn)(void *memory);
-typedef dbus_bool_t (*dbus_add_watch_fn)(dbus_watch *watch, void *data);
-typedef void (*dbus_remove_watch_fn)(dbus_watch *watch, void *data);
-typedef void (*dbus_watch_toggled_fn)(dbus_watch *watch, void *data);
-typedef dbus_bool_t (*dbus_add_timeout_fn)(dbus_timeout *timeout, void *data);
-typedef void (*dbus_remove_timeout_fn)(dbus_timeout *timeout, void *data);
-typedef void (*dbus_timeout_toggled_fn)(dbus_timeout *timeout, void *data);
-typedef int (*dbus_filter_fn)(dbus_connection *conn, dbus_message *msg,
-                              void *data);
-typedef void (*dbus_pending_notify_fn)(dbus_pending_call *pending, void *data);
-
-struct dbus_api {
-    void (*error_init)(dbus_error *);
-    void (*error_free)(dbus_error *);
-    dbus_bool_t (*error_is_set)(const dbus_error *);
-    dbus_connection *(*connection_open_private)(const char *, dbus_error *);
-    void (*connection_close)(dbus_connection *);
-    void (*connection_unref)(dbus_connection *);
-    void (*connection_set_exit_on_disconnect)(dbus_connection *, dbus_bool_t);
-    dbus_bool_t (*connection_set_watch_functions)(
-        dbus_connection *, dbus_add_watch_fn, dbus_remove_watch_fn,
-        dbus_watch_toggled_fn, void *, dbus_free_fn);
-    dbus_bool_t (*connection_set_timeout_functions)(
-        dbus_connection *, dbus_add_timeout_fn, dbus_remove_timeout_fn,
-        dbus_timeout_toggled_fn, void *, dbus_free_fn);
-    dbus_bool_t (*connection_add_filter)(dbus_connection *, dbus_filter_fn,
-                                         void *, dbus_free_fn);
-    void (*connection_remove_filter)(dbus_connection *, dbus_filter_fn,
-                                     void *);
-    int (*connection_get_dispatch_status)(dbus_connection *);
-    int (*connection_dispatch)(dbus_connection *);
-    dbus_bool_t (*connection_send_with_reply)(
-        dbus_connection *, dbus_message *, dbus_pending_call **, int);
-    void (*connection_flush)(dbus_connection *);
-    int (*watch_get_unix_fd)(dbus_watch *);
-    unsigned int (*watch_get_flags)(dbus_watch *);
-    dbus_bool_t (*watch_get_enabled)(dbus_watch *);
-    void *(*watch_get_data)(dbus_watch *);
-    void (*watch_set_data)(dbus_watch *, void *, dbus_free_fn);
-    dbus_bool_t (*watch_handle)(dbus_watch *, unsigned int);
-    int (*timeout_get_interval)(dbus_timeout *);
-    dbus_bool_t (*timeout_get_enabled)(dbus_timeout *);
-    void *(*timeout_get_data)(dbus_timeout *);
-    void (*timeout_set_data)(dbus_timeout *, void *, dbus_free_fn);
-    dbus_bool_t (*timeout_handle)(dbus_timeout *);
-    dbus_message *(*message_new_method_call)(const char *, const char *,
-                                             const char *, const char *);
-    void (*message_unref)(dbus_message *);
-    void (*message_set_auto_start)(dbus_message *, dbus_bool_t);
-    dbus_bool_t (*message_append_args)(dbus_message *, int, ...);
-    int (*message_get_type)(dbus_message *);
-    dbus_bool_t (*message_is_signal)(dbus_message *, const char *,
-                                     const char *);
-    const char *(*message_get_path)(dbus_message *);
-    const char *(*message_get_error_name)(dbus_message *);
-    dbus_bool_t (*message_iter_init)(dbus_message *, dbus_message_iter *);
-    dbus_bool_t (*message_iter_next)(dbus_message_iter *);
-    int (*message_iter_get_arg_type)(dbus_message_iter *);
-    void (*message_iter_recurse)(dbus_message_iter *, dbus_message_iter *);
-    void (*message_iter_get_basic)(dbus_message_iter *, void *);
-    dbus_bool_t (*pending_call_set_notify)(
-        dbus_pending_call *, dbus_pending_notify_fn, void *, dbus_free_fn);
-    dbus_message *(*pending_call_steal_reply)(dbus_pending_call *);
-    void (*pending_call_cancel)(dbus_pending_call *);
-    void (*pending_call_unref)(dbus_pending_call *);
-    dbus_bool_t (*bus_set_unique_name)(dbus_connection *, const char *);
-    void (*bus_add_match)(dbus_connection *, const char *, dbus_error *);
-};
-
-enum status_prop {
-    PROP_IS_ENABLED = 0,
-    PROP_SCREEN_READER = 1,
-};
-
-struct dbus_watch_item {
-    struct dbus_watch_item *next;
-    struct a11y_dbus_monitor *m;
-    dbus_watch *watch;
-    int fd_id;
-    short events;
-    int refcount;
-    bool removed;
-};
-
-struct dbus_timeout_item {
-    struct dbus_timeout_item *next;
-    struct a11y_dbus_monitor *m;
-    dbus_timeout *timeout;
-    uint64_t timer_id;
-    int refcount;
-    bool removed;
+enum monitor_state {
+    MONITOR_STATE_SASL = 0,
+    MONITOR_STATE_ACTIVE = 1,
 };
 
 struct a11y_dbus_monitor {
     struct yasl_loop *loop;
-    void *lib;
-    struct dbus_api api;
-    dbus_connection *conn;
-    dbus_pending_call *hello_call;
-    dbus_pending_call *status_call;
-    struct dbus_watch_item *watches;
-    struct dbus_timeout_item *timeouts;
-    enum status_prop pending_prop;
+    int fd;
+    int fd_id;
+    short fd_events;
+    enum monitor_state state;
+    uint8_t *tx_buf;
+    size_t tx_len, tx_off, tx_cap;
+    uint8_t *rx_buf;
+    size_t rx_len, rx_cap;
+    uint32_t next_serial;
+    uint32_t hello_serial;
+    uint32_t is_enabled_serial;
+    uint32_t screen_reader_serial;
     bool started;
-    bool registered;
-    bool filter_added;
+    bool connecting;
+    bool is_enabled;
+    bool screen_reader_enabled;
     bool enabled;
-    bool dispatching;
-    bool disconnected;
 };
 
-static struct a11y_dbus_monitor a11y_monitor;
+static struct a11y_dbus_monitor a11y_monitor = { .fd = -1 };
 
 static void monitor_stop(void);
-static void monitor_query_status(struct a11y_dbus_monitor *m,
-                                 enum status_prop prop);
-
-static bool is_dbus_path_byte(unsigned char c)
-{
-    return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
-           (c >= 'a' && c <= 'z') || c == '-' || c == '_' || c == '/' ||
-           c == '.';
-}
-
-static char *escape_dbus_path(const char *path)
-{
-    static const char hex[] = "0123456789abcdef";
-    size_t len = 0;
-    for (const char *p = path; *p; p++)
-        len += is_dbus_path_byte((unsigned char)*p) ? 1 : 3;
-    char *out = malloc(sizeof("unix:path=") + len);
-    if (!out)
-        return NULL;
-    memcpy(out, "unix:path=", sizeof("unix:path=") - 1);
-    char *dst = out + sizeof("unix:path=") - 1;
-    for (const char *p = path; *p; p++) {
-        unsigned char c = (unsigned char)*p;
-        if (is_dbus_path_byte(c)) {
-            *dst++ = (char)c;
-        } else {
-            *dst++ = '%';
-            *dst++ = hex[c >> 4];
-            *dst++ = hex[c & 0x0f];
-        }
-    }
-    *dst = '\0';
-    return out;
-}
-
-static char *resolve_bus_address(void)
-{
-    const char *env = getenv("DBUS_SESSION_BUS_ADDRESS");
-    if (env)
-        return env[0] ? strdup(env) : NULL;
-    const char *runtime = getenv("XDG_RUNTIME_DIR");
-    if (!runtime || runtime[0] != '/')
-        return NULL;
-    size_t len = strlen(runtime) + sizeof("/bus");
-    char *sock = malloc(len);
-    if (!sock)
-        return NULL;
-    snprintf(sock, len, "%s/bus", runtime);
-    struct stat st;
-    bool ok = stat(sock, &st) == 0 && S_ISSOCK(st.st_mode);
-    char *addr = ok ? escape_dbus_path(sock) : NULL;
-    free(sock);
-    return addr;
-}
-
-static bool load_dbus_api(struct a11y_dbus_monitor *m)
-{
-#define DBUS_SYM(field) \
-    { .name = "dbus_" #field, .offset = offsetof(struct dbus_api, field) }
-    static const struct {
-        const char *name;
-        size_t offset;
-    } syms[] = {
-        DBUS_SYM(error_init),
-        DBUS_SYM(error_free),
-        DBUS_SYM(error_is_set),
-        DBUS_SYM(connection_open_private),
-        DBUS_SYM(connection_close),
-        DBUS_SYM(connection_unref),
-        DBUS_SYM(connection_set_exit_on_disconnect),
-        DBUS_SYM(connection_set_watch_functions),
-        DBUS_SYM(connection_set_timeout_functions),
-        DBUS_SYM(connection_add_filter),
-        DBUS_SYM(connection_remove_filter),
-        DBUS_SYM(connection_get_dispatch_status),
-        DBUS_SYM(connection_dispatch),
-        DBUS_SYM(connection_send_with_reply),
-        DBUS_SYM(connection_flush),
-        DBUS_SYM(watch_get_unix_fd),
-        DBUS_SYM(watch_get_flags),
-        DBUS_SYM(watch_get_enabled),
-        DBUS_SYM(watch_get_data),
-        DBUS_SYM(watch_set_data),
-        DBUS_SYM(watch_handle),
-        DBUS_SYM(timeout_get_interval),
-        DBUS_SYM(timeout_get_enabled),
-        DBUS_SYM(timeout_get_data),
-        DBUS_SYM(timeout_set_data),
-        DBUS_SYM(timeout_handle),
-        DBUS_SYM(message_new_method_call),
-        DBUS_SYM(message_unref),
-        DBUS_SYM(message_set_auto_start),
-        DBUS_SYM(message_append_args),
-        DBUS_SYM(message_get_type),
-        DBUS_SYM(message_is_signal),
-        DBUS_SYM(message_get_path),
-        DBUS_SYM(message_get_error_name),
-        DBUS_SYM(message_iter_init),
-        DBUS_SYM(message_iter_next),
-        DBUS_SYM(message_iter_get_arg_type),
-        DBUS_SYM(message_iter_recurse),
-        DBUS_SYM(message_iter_get_basic),
-        DBUS_SYM(pending_call_set_notify),
-        DBUS_SYM(pending_call_steal_reply),
-        DBUS_SYM(pending_call_cancel),
-        DBUS_SYM(pending_call_unref),
-        DBUS_SYM(bus_set_unique_name),
-        DBUS_SYM(bus_add_match),
-    };
-#undef DBUS_SYM
-
-    void *lib = dlopen("libdbus-1.so.3", RTLD_LAZY | RTLD_LOCAL);
-    if (!lib)
-        return false;
-    for (size_t i = 0; i < sizeof(syms) / sizeof(syms[0]); i++) {
-        void *fn = dlsym(lib, syms[i].name);
-        if (!fn) {
-            dlclose(lib);
-            return false;
-        }
-        memcpy((char *)&m->api + syms[i].offset, &fn, sizeof(fn));
-    }
-    m->lib = lib;
-    return true;
-}
-
-static void cancel_pending(struct a11y_dbus_monitor *m,
-                           dbus_pending_call **slot)
-{
-    if (!*slot)
-        return;
-    dbus_pending_call *call = *slot;
-    *slot = NULL;
-    m->api.pending_call_cancel(call);
-    m->api.pending_call_unref(call);
-}
 
 static void activate_live_providers(void)
 {
     pthread_mutex_lock(&providers_mutex);
     size_t count = 0;
     for (struct provider_window *w = providers; w; w = w->next)
-        count++;
+        if (!w->disabled)
+            count++;
     uintptr_t *tokens = count ? calloc(count, sizeof(*tokens)) : NULL;
     if (tokens) {
         size_t i = 0;
         for (struct provider_window *w = providers; w; w = w->next)
-            tokens[i++] = w->token;
+            if (!w->disabled)
+                tokens[i++] = w->token;
     }
     pthread_mutex_unlock(&providers_mutex);
     if (!tokens)
         return;
+
+    if (!accesskit_ensure_loaded()) {
+        free(tokens);
+        return;
+    }
 
     for (size_t i = 0; i < count; i++) {
         void *token = (void *)tokens[i];
@@ -975,574 +961,1113 @@ static void activate_live_providers(void)
     free(tokens);
 }
 
+static void deactivate_live_providers(void)
+{
+    pthread_mutex_lock(&providers_mutex);
+    for (struct provider_window *w = providers; w; w = w->next) {
+        if (!w->eager)
+            w->active = false;
+    }
+    pthread_mutex_unlock(&providers_mutex);
+}
+
 static void monitor_set_enabled(struct a11y_dbus_monitor *m, bool enabled)
 {
     bool was_enabled = m->enabled;
     m->enabled = enabled;
-    if (enabled)
-        cancel_pending(m, &m->status_call);
     if (enabled && !was_enabled)
         activate_live_providers();
+    else if (!enabled && was_enabled)
+        deactivate_live_providers();
 }
 
-static void monitor_pump(struct a11y_dbus_monitor *m)
+static int hex_nibble(char c)
 {
-    if (m->dispatching || !m->conn)
-        return;
-    m->dispatching = true;
-    while (m->conn && !m->disconnected &&
-           m->api.connection_get_dispatch_status(m->conn) ==
-               DBUS_DISPATCH_DATA_REMAINS)
-        m->api.connection_dispatch(m->conn);
-    if (m->conn && !m->disconnected)
-        m->api.connection_flush(m->conn);
-    m->dispatching = false;
-    /* Stop only after dispatch unwinds. */
-    if (m->disconnected)
-        monitor_stop();
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if (c >= 'a' && c <= 'f')
+        return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F')
+        return 10 + (c - 'A');
+    return -1;
 }
 
-static void watch_item_unref(struct dbus_watch_item *item)
+static bool unescape_dbus_addr_value(const char *src, size_t src_len,
+                                     char *dst, size_t dst_cap,
+                                     bool allow_nul, size_t *out_len)
 {
-    if (item && --item->refcount == 0)
-        free(item);
-}
-
-static void watch_free_data(void *data)
-{
-    watch_item_unref(data);
-}
-
-static void watch_ready(void *userdata, int fd, short revents)
-{
-    (void)fd;
-    struct dbus_watch_item *item = userdata;
-    if (!item || item->removed || !item->m || !item->watch)
-        return;
-    struct a11y_dbus_monitor *m = item->m;
-    unsigned int flags = 0;
-    if (revents & POLLIN)
-        flags |= DBUS_WATCH_READABLE;
-    if (revents & POLLOUT)
-        flags |= DBUS_WATCH_WRITABLE;
-    if (revents & POLLERR)
-        flags |= DBUS_WATCH_ERROR;
-    if (revents & POLLHUP)
-        flags |= DBUS_WATCH_HANGUP;
-    item->refcount++;
-    m->api.watch_handle(item->watch, flags);
-    watch_item_unref(item);
-    monitor_pump(m);
-}
-
-static bool watch_update(struct dbus_watch_item *item)
-{
-    struct a11y_dbus_monitor *m = item->m;
-    if (!m || !m->loop || item->removed || !item->watch)
-        return true;
-    short events = 0;
-    if (m->api.watch_get_enabled(item->watch)) {
-        unsigned int flags = m->api.watch_get_flags(item->watch);
-        if (flags & DBUS_WATCH_READABLE)
-            events |= POLLIN;
-        if (flags & DBUS_WATCH_WRITABLE)
-            events |= POLLOUT;
-    }
-    if (!events) {
-        if (item->fd_id > 0) {
-            yasl_loop_del_fd(m->loop, item->fd_id);
-            item->fd_id = 0;
-            item->events = 0;
+    size_t out = 0;
+    for (size_t i = 0; i < src_len; i++) {
+        unsigned char b;
+        if (src[i] == '%') {
+            if (i + 2 >= src_len)
+                return false;
+            int hi = hex_nibble(src[i + 1]);
+            int lo = hex_nibble(src[i + 2]);
+            if (hi < 0 || lo < 0)
+                return false;
+            b = (unsigned char)((hi << 4) | lo);
+            i += 2;
+        } else {
+            b = (unsigned char)src[i];
         }
-        return true;
-    }
-    if (item->fd_id <= 0) {
-        int fd = m->api.watch_get_unix_fd(item->watch);
-        if (fd < 0)
+        if (!allow_nul && b == 0)
             return false;
-        int id = yasl_loop_add_fd(m->loop, fd, events, watch_ready, item);
-        if (id <= 0)
+        if (out >= dst_cap)
             return false;
-        item->fd_id = id;
-        item->events = events;
-        return true;
+        dst[out++] = (char)b;
     }
-    if (item->events != events) {
-        yasl_loop_set_fd_events(m->loop, item->fd_id, events);
-        item->events = events;
+    *out_len = out;
+    return out > 0;
+}
+
+static int try_connect_unix(const char *val, size_t val_len,
+                            bool abstract, bool *out_connecting)
+{
+    struct sockaddr_un sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sun_family = AF_UNIX;
+    socklen_t addrlen;
+    if (abstract) {
+        if (val_len == 0 || val_len + 1 > sizeof(sa.sun_path))
+            return -1;
+        sa.sun_path[0] = '\0';
+        memcpy(sa.sun_path + 1, val, val_len);
+        addrlen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + val_len);
+    } else {
+        if (val_len == 0 || val_len >= sizeof(sa.sun_path))
+            return -1;
+        memcpy(sa.sun_path, val, val_len);
+        sa.sun_path[val_len] = '\0';
+        addrlen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + val_len + 1);
     }
-    return true;
-}
 
-static dbus_bool_t watch_add(dbus_watch *watch, void *data)
-{
-    struct a11y_dbus_monitor *m = data;
-    struct dbus_watch_item *item = calloc(1, sizeof(*item));
-    if (!item)
-        return 0;
-    item->m = m;
-    item->watch = watch;
-    item->refcount = 1;
-    item->next = m->watches;
-    m->watches = item;
-    m->api.watch_set_data(watch, item, watch_free_data);
-    if (!watch_update(item)) {
-        m->watches = item->next;
-        item->removed = true;
-        item->m = NULL;
-        item->watch = NULL;
-        m->api.watch_set_data(watch, NULL, NULL);
-        return 0;
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (fd < 0)
+        return -1;
+    int rc;
+    do {
+        rc = connect(fd, (const struct sockaddr *)&sa, addrlen);
+    } while (rc < 0 && errno == EINTR);
+    if (rc == 0) {
+        *out_connecting = false;
+        return fd;
     }
-    return 1;
-}
-
-static void watch_remove(dbus_watch *watch, void *data)
-{
-    struct a11y_dbus_monitor *m = data;
-    struct dbus_watch_item *item = m->api.watch_get_data(watch);
-    if (!item)
-        return;
-    item->removed = true;
-    if (item->fd_id > 0 && m->loop) {
-        yasl_loop_del_fd(m->loop, item->fd_id);
-        item->fd_id = 0;
-        item->events = 0;
+    if (errno == EINPROGRESS) {
+        *out_connecting = true;
+        return fd;
     }
-    struct dbus_watch_item **link = &m->watches;
-    while (*link && *link != item)
-        link = &(*link)->next;
-    if (*link)
-        *link = item->next;
-    item->m = NULL;
-    item->watch = NULL;
+    close(fd);
+    return -1;
 }
 
-static void watch_toggled(dbus_watch *watch, void *data)
+static int dbus_connect_session(bool *out_connecting)
 {
-    struct a11y_dbus_monitor *m = data;
-    struct dbus_watch_item *item = m->api.watch_get_data(watch);
-    if (item)
-        watch_update(item);
-}
-
-static void timeout_item_unref(struct dbus_timeout_item *item)
-{
-    if (item && --item->refcount == 0)
-        free(item);
-}
-
-static void timeout_free_data(void *data)
-{
-    timeout_item_unref(data);
-}
-
-static bool timeout_update(struct dbus_timeout_item *item);
-
-static uint64_t timeout_ready(void *userdata, uint64_t id, uint64_t delay_ns)
-{
-    (void)delay_ns;
-    struct dbus_timeout_item *item = userdata;
-    if (!item || item->removed || item->timer_id != id || !item->m ||
-        !item->timeout)
-        return 0;
-    struct a11y_dbus_monitor *m = item->m;
-    item->timer_id = 0;
-    item->refcount++;
-    m->api.timeout_handle(item->timeout);
-    if (!item->removed && item->m == m && item->timeout)
-        timeout_update(item);
-    timeout_item_unref(item);
-    monitor_pump(m);
-    return 0;
-}
-
-static bool timeout_update(struct dbus_timeout_item *item)
-{
-    struct a11y_dbus_monitor *m = item->m;
-    if (!m || !m->loop || item->removed || !item->timeout)
-        return true;
-    if (!m->api.timeout_get_enabled(item->timeout)) {
-        if (item->timer_id) {
-            yasl_loop_del_timer(m->loop, item->timer_id);
-            item->timer_id = 0;
-        }
-        return true;
-    }
-    int ms = m->api.timeout_get_interval(item->timeout);
-    uint64_t delay_ns = (uint64_t)(ms > 0 ? ms : 1) * 1000000ULL;
-    if (item->timer_id)
-        yasl_loop_del_timer(m->loop, item->timer_id);
-    item->timer_id =
-        yasl_loop_add_timer(m->loop, delay_ns, timeout_ready, item);
-    return item->timer_id != 0;
-}
-
-static dbus_bool_t timeout_add(dbus_timeout *timeout, void *data)
-{
-    struct a11y_dbus_monitor *m = data;
-    struct dbus_timeout_item *item = calloc(1, sizeof(*item));
-    if (!item)
-        return 0;
-    item->m = m;
-    item->timeout = timeout;
-    item->refcount = 1;
-    item->next = m->timeouts;
-    m->timeouts = item;
-    m->api.timeout_set_data(timeout, item, timeout_free_data);
-    if (!timeout_update(item)) {
-        m->timeouts = item->next;
-        item->removed = true;
-        item->m = NULL;
-        item->timeout = NULL;
-        m->api.timeout_set_data(timeout, NULL, NULL);
-        return 0;
-    }
-    return 1;
-}
-
-static void timeout_remove(dbus_timeout *timeout, void *data)
-{
-    struct a11y_dbus_monitor *m = data;
-    struct dbus_timeout_item *item = m->api.timeout_get_data(timeout);
-    if (!item)
-        return;
-    item->removed = true;
-    if (item->timer_id && m->loop) {
-        yasl_loop_del_timer(m->loop, item->timer_id);
-        item->timer_id = 0;
-    }
-    struct dbus_timeout_item **link = &m->timeouts;
-    while (*link && *link != item)
-        link = &(*link)->next;
-    if (*link)
-        *link = item->next;
-    item->m = NULL;
-    item->timeout = NULL;
-}
-
-static void timeout_toggled(dbus_timeout *timeout, void *data)
-{
-    struct a11y_dbus_monitor *m = data;
-    struct dbus_timeout_item *item = m->api.timeout_get_data(timeout);
-    if (item)
-        timeout_update(item);
-}
-
-static bool iter_read_string(const struct dbus_api *api, dbus_message_iter *iter,
-                             const char **out)
-{
-    if (api->message_iter_get_arg_type(iter) != DBUS_TYPE_STRING)
-        return false;
-    api->message_iter_get_basic(iter, out);
-    return *out != NULL;
-}
-
-static bool iter_read_variant_bool(const struct dbus_api *api,
-                                   dbus_message_iter *iter, bool *out)
-{
-    if (api->message_iter_get_arg_type(iter) != DBUS_TYPE_VARIANT)
-        return false;
-    dbus_message_iter sub;
-    api->message_iter_recurse(iter, &sub);
-    if (api->message_iter_get_arg_type(&sub) != DBUS_TYPE_BOOLEAN)
-        return false;
-    dbus_bool_t value = 0;
-    api->message_iter_get_basic(&sub, &value);
-    *out = value != 0;
-    return true;
-}
-
-static bool is_a11y_prop_name(const char *key)
-{
-    return key && (strcmp(key, "IsEnabled") == 0 ||
-                   strcmp(key, "ScreenReaderEnabled") == 0);
-}
-
-static bool is_missing_owner_error(const char *name)
-{
-    return name &&
-           (strcmp(name, "org.freedesktop.DBus.Error.NameHasNoOwner") == 0 ||
-            strcmp(name, "org.freedesktop.DBus.Error.ServiceUnknown") == 0);
-}
-
-static void status_notify(dbus_pending_call *call, void *userdata)
-{
-    struct a11y_dbus_monitor *m = userdata;
-    if (m->status_call != call)
-        return;
-    dbus_message *reply = m->api.pending_call_steal_reply(call);
-    enum status_prop prop = m->pending_prop;
-    m->status_call = NULL;
-    m->api.pending_call_unref(call);
-    if (!reply)
-        return;
-
-    int type = m->api.message_get_type(reply);
-    bool enabled = false;
-    bool got_value = false;
-    bool missing_owner = false;
-    if (type == DBUS_MESSAGE_TYPE_METHOD_RETURN) {
-        dbus_message_iter iter;
-        if (m->api.message_iter_init(reply, &iter))
-            got_value = iter_read_variant_bool(&m->api, &iter, &enabled);
-    } else if (type == DBUS_MESSAGE_TYPE_ERROR) {
-        missing_owner =
-            is_missing_owner_error(m->api.message_get_error_name(reply));
-    }
-    m->api.message_unref(reply);
-
-    if (got_value && enabled) {
-        monitor_set_enabled(m, true);
-        return;
-    }
-    if (!missing_owner && prop == PROP_IS_ENABLED) {
-        monitor_query_status(m, PROP_SCREEN_READER);
-        return;
-    }
-    monitor_set_enabled(m, false);
-}
-
-static void monitor_query_status(struct a11y_dbus_monitor *m,
-                                 enum status_prop prop)
-{
-    if (!m->conn || m->disconnected || !m->registered)
-        return;
-    cancel_pending(m, &m->status_call);
-    static const char *const props[] = { "IsEnabled", "ScreenReaderEnabled" };
-    const char *iface = "org.a11y.Status";
-    const char *prop_name = props[prop];
-    dbus_message *msg = m->api.message_new_method_call(
-        "org.a11y.Bus", "/org/a11y/bus",
-        "org.freedesktop.DBus.Properties", "Get");
-    if (!msg)
-        return;
-    /* Do not launch at-spi-bus-launcher when idle. */
-    m->api.message_set_auto_start(msg, 0);
-    if (!m->api.message_append_args(msg, DBUS_TYPE_STRING, &iface,
-                                    DBUS_TYPE_STRING, &prop_name,
-                                    DBUS_TYPE_INVALID)) {
-        m->api.message_unref(msg);
-        return;
-    }
-    dbus_pending_call *call = NULL;
-    dbus_bool_t sent = m->api.connection_send_with_reply(
-        m->conn, msg, &call, DBUS_TIMEOUT_USE_DEFAULT);
-    m->api.message_unref(msg);
-    if (!sent || !call)
-        return;
-    m->pending_prop = prop;
-    m->status_call = call;
-    if (!m->api.pending_call_set_notify(call, status_notify, m, NULL)) {
-        cancel_pending(m, &m->status_call);
-        return;
-    }
-    m->api.connection_flush(m->conn);
-}
-
-static void hello_notify(dbus_pending_call *call, void *userdata)
-{
-    struct a11y_dbus_monitor *m = userdata;
-    if (m->hello_call != call)
-        return;
-    dbus_message *reply = m->api.pending_call_steal_reply(call);
-    m->hello_call = NULL;
-    m->api.pending_call_unref(call);
-    if (!reply ||
-        m->api.message_get_type(reply) != DBUS_MESSAGE_TYPE_METHOD_RETURN) {
-        if (reply)
-            m->api.message_unref(reply);
-        m->disconnected = true;
-        return;
-    }
-    dbus_message_iter iter;
-    const char *unique = NULL;
-    if (m->api.message_iter_init(reply, &iter) &&
-        iter_read_string(&m->api, &iter, &unique))
-        m->api.bus_set_unique_name(m->conn, unique);
-    m->api.message_unref(reply);
-    if (!unique) {
-        m->disconnected = true;
-        return;
-    }
-    m->registered = true;
-
-    static const char *const rules[] = {
-        "type='signal',interface='org.freedesktop.DBus.Properties',"
-        "member='PropertiesChanged',path='/org/a11y/bus',arg0='org.a11y.Status'",
-        "type='signal',sender='org.freedesktop.DBus',"
-        "interface='org.freedesktop.DBus',member='NameOwnerChanged',"
-        "path='/org/freedesktop/DBus',arg0='org.a11y.Bus'",
-    };
-    for (size_t i = 0; i < sizeof(rules) / sizeof(rules[0]); i++)
-        m->api.bus_add_match(m->conn, rules[i], NULL);
-    monitor_query_status(m, PROP_IS_ENABLED);
-}
-
-static void handle_properties_changed(struct a11y_dbus_monitor *m,
-                                      dbus_message *msg)
-{
-    const char *path = m->api.message_get_path(msg);
-    if (!path || strcmp(path, "/org/a11y/bus") != 0)
-        return;
-    dbus_message_iter iter;
-    const char *iface = NULL;
-    if (!m->api.message_iter_init(msg, &iter) ||
-        !iter_read_string(&m->api, &iter, &iface) ||
-        strcmp(iface, "org.a11y.Status") != 0)
-        return;
-
-    bool saw_true = false;
-    bool saw_false = false;
-    if (m->api.message_iter_next(&iter) &&
-        m->api.message_iter_get_arg_type(&iter) == DBUS_TYPE_ARRAY) {
-        dbus_message_iter dict;
-        m->api.message_iter_recurse(&iter, &dict);
-        while (m->api.message_iter_get_arg_type(&dict) == DBUS_TYPE_DICT_ENTRY) {
-            dbus_message_iter entry;
-            const char *key = NULL;
-            m->api.message_iter_recurse(&dict, &entry);
-            if (iter_read_string(&m->api, &entry, &key) &&
-                is_a11y_prop_name(key) && m->api.message_iter_next(&entry)) {
-                bool val = false;
-                if (iter_read_variant_bool(&m->api, &entry, &val)) {
-                    if (val)
-                        saw_true = true;
-                    else
-                        saw_false = true;
+    const char *env = getenv("DBUS_SESSION_BUS_ADDRESS");
+    if (env && env[0]) {
+        const char *p = env;
+        while (*p) {
+            const char *semi = strchr(p, ';');
+            const char *entry_end = semi ? semi : p + strlen(p);
+            size_t entry_len = (size_t)(entry_end - p);
+            if (entry_len > 5 && memcmp(p, "unix:", 5) == 0) {
+                const char *kv = p + 5;
+                while (kv < entry_end) {
+                    const char *comma = memchr(kv, ',', (size_t)(entry_end - kv));
+                    const char *kv_end = comma ? comma : entry_end;
+                    const char *eq = memchr(kv, '=', (size_t)(kv_end - kv));
+                    if (eq) {
+                        size_t klen = (size_t)(eq - kv);
+                        bool is_path = (klen == 4 && memcmp(kv, "path", 4) == 0);
+                        bool is_abstract = (klen == 8 && memcmp(kv, "abstract", 8) == 0);
+                        if (is_path || is_abstract) {
+                            char addr[sizeof(((struct sockaddr_un *)0)->sun_path)];
+                            size_t alen = 0;
+                            if (unescape_dbus_addr_value(
+                                    eq + 1, (size_t)(kv_end - (eq + 1)),
+                                    addr, sizeof(addr), is_abstract, &alen)) {
+                                int fd = try_connect_unix(addr, alen, is_abstract,
+                                                          out_connecting);
+                                if (fd >= 0)
+                                    return fd;
+                            }
+                            break;
+                        }
+                    }
+                    kv = comma ? comma + 1 : entry_end;
                 }
             }
-            m->api.message_iter_next(&dict);
+            p = semi ? semi + 1 : entry_end;
+        }
+        return -1;
+    }
+
+    const char *runtime = getenv("XDG_RUNTIME_DIR");
+    if (!runtime || runtime[0] != '/')
+        return -1;
+    char path[sizeof(((struct sockaddr_un *)0)->sun_path)];
+    int n = snprintf(path, sizeof(path), "%s/bus", runtime);
+    if (n <= 0 || (size_t)n >= sizeof(path))
+        return -1;
+    return try_connect_unix(path, (size_t)n, false, out_connecting);
+}
+
+static bool monitor_tx_append(struct a11y_dbus_monitor *m,
+                              const void *data, size_t len)
+{
+    if (len == 0)
+        return true;
+    size_t pending = m->tx_len - m->tx_off;
+    if (len > DBUS_MAX_TX_BUF || pending > DBUS_MAX_TX_BUF - len)
+        return false;
+    if (m->tx_off > 0) {
+        if (pending > 0)
+            memmove(m->tx_buf, m->tx_buf + m->tx_off, pending);
+        m->tx_len = pending;
+        m->tx_off = 0;
+    }
+    if (m->tx_len + len > m->tx_cap) {
+        size_t next_cap = m->tx_cap ? m->tx_cap : 512u;
+        while (next_cap < m->tx_len + len) {
+            if (next_cap >= DBUS_MAX_TX_BUF) {
+                next_cap = DBUS_MAX_TX_BUF;
+                break;
+            }
+            next_cap *= 2u;
+        }
+        if (next_cap < m->tx_len + len)
+            next_cap = m->tx_len + len;
+        uint8_t *grown = realloc(m->tx_buf, next_cap);
+        if (!grown)
+            return false;
+        m->tx_buf = grown;
+        m->tx_cap = next_cap;
+    }
+    memcpy(m->tx_buf + m->tx_len, data, len);
+    m->tx_len += len;
+    return true;
+}
+
+static bool monitor_rx_append(struct a11y_dbus_monitor *m,
+                              const void *data, size_t len)
+{
+    if (len == 0)
+        return true;
+    if (len > DBUS_MAX_RX_BUF || m->rx_len > DBUS_MAX_RX_BUF - len)
+        return false;
+    if (m->rx_len + len > m->rx_cap) {
+        size_t next_cap = m->rx_cap ? m->rx_cap : 4096u;
+        while (next_cap < m->rx_len + len) {
+            if (next_cap >= DBUS_MAX_RX_BUF) {
+                next_cap = DBUS_MAX_RX_BUF;
+                break;
+            }
+            next_cap *= 2u;
+        }
+        if (next_cap < m->rx_len + len)
+            next_cap = m->rx_len + len;
+        uint8_t *grown = realloc(m->rx_buf, next_cap);
+        if (!grown)
+            return false;
+        m->rx_buf = grown;
+        m->rx_cap = next_cap;
+    }
+    memcpy(m->rx_buf + m->rx_len, data, len);
+    m->rx_len += len;
+    return true;
+}
+
+static void write_u32_le_at(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v & 0xffu);
+    p[1] = (uint8_t)((v >> 8) & 0xffu);
+    p[2] = (uint8_t)((v >> 16) & 0xffu);
+    p[3] = (uint8_t)((v >> 24) & 0xffu);
+}
+
+static uint32_t read_u32_raw(const uint8_t *p, bool big_endian)
+{
+    if (big_endian)
+        return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+               ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+struct dbus_writer {
+    uint8_t *data;
+    size_t len, cap;
+    bool oom;
+};
+
+static bool dbus_w_reserve(struct dbus_writer *w, size_t extra)
+{
+    if (w->oom)
+        return false;
+    if (extra > SIZE_MAX - w->len) {
+        w->oom = true;
+        return false;
+    }
+    size_t need = w->len + extra;
+    if (need <= w->cap)
+        return true;
+    size_t next_cap = w->cap ? w->cap : 256u;
+    while (next_cap < need) {
+        if (next_cap > SIZE_MAX / 2u) {
+            next_cap = need;
+            break;
+        }
+        next_cap *= 2u;
+    }
+    uint8_t *grown = realloc(w->data, next_cap);
+    if (!grown) {
+        w->oom = true;
+        return false;
+    }
+    w->data = grown;
+    w->cap = next_cap;
+    return true;
+}
+
+static void dbus_w_bytes(struct dbus_writer *w, const void *src, size_t len)
+{
+    if (!len || !dbus_w_reserve(w, len))
+        return;
+    memcpy(w->data + w->len, src, len);
+    w->len += len;
+}
+
+static void dbus_w_align(struct dbus_writer *w, size_t align)
+{
+    size_t rem = w->len & (align - 1u);
+    if (!rem)
+        return;
+    static const uint8_t zeros[8] = {0};
+    dbus_w_bytes(w, zeros, align - rem);
+}
+
+static void dbus_w_u32_le(struct dbus_writer *w, uint32_t v)
+{
+    dbus_w_align(w, 4u);
+    uint8_t b[4];
+    write_u32_le_at(b, v);
+    dbus_w_bytes(w, b, 4u);
+}
+
+static void dbus_w_string(struct dbus_writer *w, const char *s)
+{
+    size_t len = strlen(s);
+    if (len > UINT32_MAX) {
+        w->oom = true;
+        return;
+    }
+    dbus_w_u32_le(w, (uint32_t)len);
+    dbus_w_bytes(w, s, len + 1u);
+}
+
+static void dbus_w_hdr_str(struct dbus_writer *w, uint8_t code,
+                           char sig_char, const char *val)
+{
+    dbus_w_align(w, 8u);
+    uint8_t hdr[4] = { code, 1u, (uint8_t)sig_char, 0u };
+    dbus_w_bytes(w, hdr, sizeof(hdr));
+    dbus_w_string(w, val);
+}
+
+static void dbus_w_hdr_sig(struct dbus_writer *w, const char *sig)
+{
+    size_t len = strlen(sig);
+    if (len > 255u) {
+        w->oom = true;
+        return;
+    }
+    dbus_w_align(w, 8u);
+    uint8_t hdr[5] = { DBUS_HDR_SIGNATURE, 1u, (uint8_t)'g', 0u, (uint8_t)len };
+    dbus_w_bytes(w, hdr, sizeof(hdr));
+    dbus_w_bytes(w, sig, len + 1u);
+}
+
+static bool dbus_queue_method_call(struct a11y_dbus_monitor *m,
+                                   uint32_t serial, uint8_t flags,
+                                   const char *dest, const char *path,
+                                   const char *iface, const char *member,
+                                   const char *sig, const char *arg0,
+                                   const char *arg1)
+{
+    struct dbus_writer w = {0};
+    uint8_t fixed[16] = {
+        (uint8_t)'l', DBUS_MSG_METHOD_CALL, flags, 1u,
+        0, 0, 0, 0,
+        0, 0, 0, 0,
+        0, 0, 0, 0,
+    };
+    write_u32_le_at(fixed + 8, serial);
+    dbus_w_bytes(&w, fixed, sizeof(fixed));
+
+    dbus_w_hdr_str(&w, DBUS_HDR_PATH, 'o', path);
+    if (iface)
+        dbus_w_hdr_str(&w, DBUS_HDR_INTERFACE, 's', iface);
+    dbus_w_hdr_str(&w, DBUS_HDR_MEMBER, 's', member);
+    if (dest)
+        dbus_w_hdr_str(&w, DBUS_HDR_DESTINATION, 's', dest);
+    if (sig && sig[0])
+        dbus_w_hdr_sig(&w, sig);
+
+    if (!w.oom) {
+        uint32_t fields_len = (uint32_t)(w.len - 16u);
+        write_u32_le_at(w.data + 12, fields_len);
+    }
+    dbus_w_align(&w, 8u);
+    size_t body_start = w.len;
+
+    if (arg0)
+        dbus_w_string(&w, arg0);
+    if (arg1)
+        dbus_w_string(&w, arg1);
+
+    bool ok = false;
+    if (!w.oom) {
+        uint32_t body_len = (uint32_t)(w.len - body_start);
+        write_u32_le_at(w.data + 4, body_len);
+        ok = monitor_tx_append(m, w.data, w.len);
+    }
+    free(w.data);
+    return ok;
+}
+
+static bool monitor_queue_sasl_auth(struct a11y_dbus_monitor *m)
+{
+    static const char hex[] = "0123456789abcdef";
+    char uid_dec[32];
+    int uid_len = snprintf(uid_dec, sizeof(uid_dec), "%lu",
+                           (unsigned long)geteuid());
+    if (uid_len <= 0 || (size_t)uid_len >= sizeof(uid_dec))
+        return false;
+    uint8_t msg[1 + 14 + 64 + 2];
+    size_t n = 0;
+    msg[n++] = '\0';
+    memcpy(msg + n, "AUTH EXTERNAL ", 14);
+    n += 14;
+    for (int i = 0; i < uid_len; i++) {
+        unsigned char c = (unsigned char)uid_dec[i];
+        msg[n++] = (uint8_t)hex[c >> 4];
+        msg[n++] = (uint8_t)hex[c & 0x0f];
+    }
+    msg[n++] = '\r';
+    msg[n++] = '\n';
+    return monitor_tx_append(m, msg, n);
+}
+
+static bool monitor_queue_get_prop(struct a11y_dbus_monitor *m,
+                                   const char *prop, uint32_t *serial_out)
+{
+    uint32_t serial = m->next_serial++;
+    if (serial == 0)
+        serial = m->next_serial++;
+    *serial_out = serial;
+    /* Do not auto-launch at-spi-bus-launcher when idle. */
+    return dbus_queue_method_call(
+        m, serial, DBUS_FLAG_NO_AUTO_START,
+        "org.a11y.Bus", "/org/a11y/bus",
+        "org.freedesktop.DBus.Properties", "Get",
+        "ss", "org.a11y.Status", prop);
+}
+
+static bool monitor_queue_initial_calls(struct a11y_dbus_monitor *m)
+{
+    if (!monitor_tx_append(m, "BEGIN\r\n", 7u))
+        return false;
+    m->hello_serial = m->next_serial++;
+    if (!dbus_queue_method_call(
+            m, m->hello_serial, 0u,
+            "org.freedesktop.DBus", "/org/freedesktop/DBus",
+            "org.freedesktop.DBus", "Hello",
+            NULL, NULL, NULL))
+        return false;
+    uint32_t match_serial = m->next_serial++;
+    if (!dbus_queue_method_call(
+            m, match_serial, 0u,
+            "org.freedesktop.DBus", "/org/freedesktop/DBus",
+            "org.freedesktop.DBus", "AddMatch",
+            "s",
+            "type='signal',interface='org.freedesktop.DBus.Properties',"
+            "member='PropertiesChanged',path='/org/a11y/bus',arg0='org.a11y.Status'",
+            NULL))
+        return false;
+    if (!monitor_queue_get_prop(m, "IsEnabled", &m->is_enabled_serial))
+        return false;
+    if (!monitor_queue_get_prop(m, "ScreenReaderEnabled", &m->screen_reader_serial))
+        return false;
+    uint32_t owner_match_serial = m->next_serial++;
+    if (!dbus_queue_method_call(
+            m, owner_match_serial, 0u,
+            "org.freedesktop.DBus", "/org/freedesktop/DBus",
+            "org.freedesktop.DBus", "AddMatch",
+            "s",
+            "type='signal',sender='org.freedesktop.DBus',"
+            "interface='org.freedesktop.DBus',member='NameOwnerChanged',"
+            "path='/org/freedesktop/DBus',arg0='org.a11y.Bus'",
+            NULL))
+        return false;
+    return true;
+}
+
+struct dbus_reader {
+    const uint8_t *buf;
+    size_t pos, end;
+    bool big_endian;
+};
+
+static bool dbus_r_align(struct dbus_reader *r, size_t align)
+{
+    size_t rem = r->pos & (align - 1u);
+    if (!rem)
+        return true;
+    size_t pad = align - rem;
+    if (pad > r->end - r->pos)
+        return false;
+    r->pos += pad;
+    return true;
+}
+
+static bool dbus_r_u8(struct dbus_reader *r, uint8_t *out)
+{
+    if (r->pos >= r->end)
+        return false;
+    *out = r->buf[r->pos++];
+    return true;
+}
+
+static bool dbus_r_u32(struct dbus_reader *r, uint32_t *out)
+{
+    if (!dbus_r_align(r, 4u) || r->end - r->pos < 4u)
+        return false;
+    *out = read_u32_raw(r->buf + r->pos, r->big_endian);
+    r->pos += 4u;
+    return true;
+}
+
+static bool dbus_r_bool(struct dbus_reader *r, bool *out)
+{
+    uint32_t v = 0;
+    if (!dbus_r_u32(r, &v))
+        return false;
+    *out = v != 0u;
+    return true;
+}
+
+static bool dbus_r_string(struct dbus_reader *r,
+                          const char **out_ptr, size_t *out_len)
+{
+    uint32_t len = 0;
+    if (!dbus_r_u32(r, &len))
+        return false;
+    if (r->pos >= r->end || len >= r->end - r->pos)
+        return false;
+    if (r->buf[r->pos + len] != '\0')
+        return false;
+    *out_ptr = (const char *)(r->buf + r->pos);
+    *out_len = len;
+    r->pos += (size_t)len + 1u;
+    return true;
+}
+
+static bool dbus_r_signature(struct dbus_reader *r,
+                             const char **out_ptr, size_t *out_len)
+{
+    uint8_t len = 0;
+    if (!dbus_r_u8(r, &len))
+        return false;
+    if (r->pos >= r->end || len >= r->end - r->pos)
+        return false;
+    if (r->buf[r->pos + len] != '\0')
+        return false;
+    *out_ptr = (const char *)(r->buf + r->pos);
+    *out_len = len;
+    r->pos += (size_t)len + 1u;
+    return true;
+}
+
+static bool dbus_is_basic_type(char c)
+{
+    switch (c) {
+    case 'y': case 'b': case 'n': case 'q':
+    case 'i': case 'u': case 'x': case 't':
+    case 'd': case 'h': case 's': case 'o':
+    case 'g':
+        return true;
+    default:
+        return false;
+    }
+}
+
+static size_t dbus_type_align(char c)
+{
+    switch (c) {
+    case 'y': case 'g': case 'v':
+        return 1u;
+    case 'n': case 'q':
+        return 2u;
+    case 'b': case 'i': case 'u': case 'h':
+    case 's': case 'o': case 'a':
+        return 4u;
+    case 'x': case 't': case 'd': case '(': case '{':
+        return 8u;
+    default:
+        return 0u;
+    }
+}
+
+static const char *dbus_sig_next_complete(const char *p, const char *end,
+                                          int depth)
+{
+    if (depth > DBUS_MAX_DEPTH || p >= end)
+        return NULL;
+    char c = *p;
+    if (dbus_is_basic_type(c) || c == 'v')
+        return p + 1;
+    if (c == 'a')
+        return dbus_sig_next_complete(p + 1, end, depth + 1);
+    if (c == '(') {
+        const char *q = p + 1;
+        if (q >= end || *q == ')')
+            return NULL;
+        while (q < end && *q != ')') {
+            q = dbus_sig_next_complete(q, end, depth + 1);
+            if (!q)
+                return NULL;
+        }
+        return (q < end && *q == ')') ? q + 1 : NULL;
+    }
+    if (c == '{') {
+        const char *q = p + 1;
+        if (q >= end || !dbus_is_basic_type(*q))
+            return NULL;
+        q = dbus_sig_next_complete(q + 1, end, depth + 1);
+        return (q && q < end && *q == '}') ? q + 1 : NULL;
+    }
+    return NULL;
+}
+
+static bool dbus_r_skip_value(struct dbus_reader *r,
+                              const char **sig, const char *sig_end,
+                              int depth)
+{
+    if (depth > DBUS_MAX_DEPTH || *sig >= sig_end)
+        return false;
+    char c = **sig;
+    switch (c) {
+    case 'y':
+        if (r->end - r->pos < 1u)
+            return false;
+        r->pos += 1u;
+        *sig += 1;
+        return true;
+    case 'n':
+    case 'q':
+        if (!dbus_r_align(r, 2u) || r->end - r->pos < 2u)
+            return false;
+        r->pos += 2u;
+        *sig += 1;
+        return true;
+    case 'b':
+    case 'i':
+    case 'u':
+    case 'h':
+        if (!dbus_r_align(r, 4u) || r->end - r->pos < 4u)
+            return false;
+        r->pos += 4u;
+        *sig += 1;
+        return true;
+    case 'x':
+    case 't':
+    case 'd':
+        if (!dbus_r_align(r, 8u) || r->end - r->pos < 8u)
+            return false;
+        r->pos += 8u;
+        *sig += 1;
+        return true;
+    case 's':
+    case 'o': {
+        const char *s = NULL;
+        size_t len = 0;
+        if (!dbus_r_string(r, &s, &len))
+            return false;
+        *sig += 1;
+        return true;
+    }
+    case 'g': {
+        const char *g = NULL;
+        size_t len = 0;
+        if (!dbus_r_signature(r, &g, &len))
+            return false;
+        *sig += 1;
+        return true;
+    }
+    case 'v': {
+        const char *vsig = NULL;
+        size_t vlen = 0;
+        if (!dbus_r_signature(r, &vsig, &vlen) || vlen == 0)
+            return false;
+        const char *vp = vsig;
+        const char *vend = vsig + vlen;
+        if (dbus_sig_next_complete(vp, vend, depth + 1) != vend)
+            return false;
+        if (!dbus_r_skip_value(r, &vp, vend, depth + 1) || vp != vend)
+            return false;
+        *sig += 1;
+        return true;
+    }
+    case 'a': {
+        const char *elem = *sig + 1;
+        if (elem >= sig_end)
+            return false;
+        const char *after = dbus_sig_next_complete(elem, sig_end, depth + 1);
+        if (!after)
+            return false;
+        size_t elem_align = dbus_type_align(*elem);
+        if (!elem_align)
+            return false;
+        uint32_t array_len = 0;
+        if (!dbus_r_u32(r, &array_len))
+            return false;
+        /* D-Bus requires element alignment padding even for empty arrays. */
+        if (!dbus_r_align(r, elem_align) || array_len > r->end - r->pos)
+            return false;
+        r->pos += array_len;
+        *sig = after;
+        return true;
+    }
+    case '(':
+    case '{': {
+        const char *after = dbus_sig_next_complete(*sig, sig_end, depth);
+        if (!after)
+            return false;
+        if (!dbus_r_align(r, 8u))
+            return false;
+        const char *fp = *sig + 1;
+        const char *fend = after - 1;
+        while (fp < fend) {
+            if (!dbus_r_skip_value(r, &fp, fend, depth + 1))
+                return false;
+        }
+        *sig = after;
+        return true;
+    }
+    default:
+        return false;
+    }
+}
+
+static bool dbus_r_skip_variant(struct dbus_reader *r,
+                                const char *vsig, size_t vlen)
+{
+    if (vlen == 0)
+        return false;
+    const char *vp = vsig;
+    const char *vend = vsig + vlen;
+    if (dbus_sig_next_complete(vp, vend, 0) != vend)
+        return false;
+    return dbus_r_skip_value(r, &vp, vend, 0) && vp == vend;
+}
+
+static bool dbus_str_eq(const char *s, size_t len, const char *lit)
+{
+    size_t lit_len = strlen(lit);
+    return s && len == lit_len && memcmp(s, lit, lit_len) == 0;
+}
+
+struct dbus_msg_effect {
+    int is_enabled;    /* -1 unchanged, 0 false, 1 true */
+    int screen_reader; /* -1 unchanged, 0 false, 1 true */
+    bool requery_is_enabled;
+    bool requery_screen_reader;
+    bool fatal;
+};
+
+static void monitor_parse_message(const struct a11y_dbus_monitor *m,
+                                  const uint8_t *msg, size_t total,
+                                  size_t fields_len, size_t body_off,
+                                  bool big_endian,
+                                  struct dbus_msg_effect *effect)
+{
+    *effect = (struct dbus_msg_effect){
+        .is_enabled = -1,
+        .screen_reader = -1,
+    };
+    uint8_t msg_type = msg[1];
+
+    struct dbus_reader hr = {
+        .buf = msg,
+        .pos = 16u,
+        .end = 16u + fields_len,
+        .big_endian = big_endian,
+    };
+    const char *path = NULL;
+    size_t path_len = 0;
+    const char *iface = NULL;
+    size_t iface_len = 0;
+    const char *member = NULL;
+    size_t member_len = 0;
+    uint32_t reply_serial = 0;
+    bool has_reply_serial = false;
+
+    while (hr.pos < hr.end) {
+        uint8_t code = 0;
+        const char *vsig = NULL;
+        size_t vlen = 0;
+        if (!dbus_r_align(&hr, 8u) || !dbus_r_u8(&hr, &code) ||
+            !dbus_r_signature(&hr, &vsig, &vlen))
+            return;
+        if (code == DBUS_HDR_PATH && vlen == 1 && vsig[0] == 'o') {
+            if (!dbus_r_string(&hr, &path, &path_len))
+                return;
+        } else if (code == DBUS_HDR_INTERFACE && vlen == 1 && vsig[0] == 's') {
+            if (!dbus_r_string(&hr, &iface, &iface_len))
+                return;
+        } else if (code == DBUS_HDR_MEMBER && vlen == 1 && vsig[0] == 's') {
+            if (!dbus_r_string(&hr, &member, &member_len))
+                return;
+        } else if (code == DBUS_HDR_REPLY_SERIAL && vlen == 1 && vsig[0] == 'u') {
+            if (!dbus_r_u32(&hr, &reply_serial))
+                return;
+            has_reply_serial = true;
+        } else if (code == DBUS_HDR_SIGNATURE && vlen == 1 && vsig[0] == 'g') {
+            const char *sig = NULL;
+            size_t sig_len = 0;
+            if (!dbus_r_signature(&hr, &sig, &sig_len))
+                return;
+        } else {
+            if (!dbus_r_skip_variant(&hr, vsig, vlen))
+                return;
         }
     }
 
-    bool invalidated = false;
-    if (m->api.message_iter_next(&iter) &&
-        m->api.message_iter_get_arg_type(&iter) == DBUS_TYPE_ARRAY) {
-        dbus_message_iter arr;
-        m->api.message_iter_recurse(&iter, &arr);
-        while (m->api.message_iter_get_arg_type(&arr) == DBUS_TYPE_STRING) {
+    struct dbus_reader br = {
+        .buf = msg,
+        .pos = body_off,
+        .end = total,
+        .big_endian = big_endian,
+    };
+
+    if (msg_type == DBUS_MSG_METHOD_RETURN && has_reply_serial) {
+        if ((m->is_enabled_serial && reply_serial == m->is_enabled_serial) ||
+            (m->screen_reader_serial && reply_serial == m->screen_reader_serial)) {
+            const char *vsig = NULL;
+            size_t vlen = 0;
+            bool val = false;
+            if (dbus_r_signature(&br, &vsig, &vlen) &&
+                vlen == 1 && vsig[0] == 'b' && dbus_r_bool(&br, &val)) {
+                if (reply_serial == m->is_enabled_serial)
+                    effect->is_enabled = val ? 1 : 0;
+                else
+                    effect->screen_reader = val ? 1 : 0;
+            }
+        }
+        return;
+    }
+
+    if (msg_type == DBUS_MSG_ERROR && has_reply_serial) {
+        if (m->hello_serial && reply_serial == m->hello_serial)
+            effect->fatal = true;
+        else if (m->is_enabled_serial && reply_serial == m->is_enabled_serial)
+            effect->is_enabled = 0;
+        else if (m->screen_reader_serial && reply_serial == m->screen_reader_serial)
+            effect->screen_reader = 0;
+        return;
+    }
+
+    if (msg_type != DBUS_MSG_SIGNAL)
+        return;
+
+    if (dbus_str_eq(iface, iface_len, "org.freedesktop.DBus.Properties") &&
+        dbus_str_eq(member, member_len, "PropertiesChanged") &&
+        dbus_str_eq(path, path_len, "/org/a11y/bus")) {
+        const char *prop_iface = NULL;
+        size_t prop_iface_len = 0;
+        if (!dbus_r_string(&br, &prop_iface, &prop_iface_len) ||
+            !dbus_str_eq(prop_iface, prop_iface_len, "org.a11y.Status"))
+            return;
+
+        uint32_t dict_len = 0;
+        if (!dbus_r_u32(&br, &dict_len) || !dbus_r_align(&br, 8u) ||
+            dict_len > br.end - br.pos)
+            return;
+        struct dbus_reader dr = {
+            .buf = br.buf,
+            .pos = br.pos,
+            .end = br.pos + dict_len,
+            .big_endian = big_endian,
+        };
+        while (dr.pos < dr.end) {
             const char *key = NULL;
-            if (iter_read_string(&m->api, &arr, &key) &&
-                is_a11y_prop_name(key))
-                invalidated = true;
-            m->api.message_iter_next(&arr);
+            size_t key_len = 0;
+            const char *vsig = NULL;
+            size_t vlen = 0;
+            if (!dbus_r_align(&dr, 8u) ||
+                !dbus_r_string(&dr, &key, &key_len) ||
+                !dbus_r_signature(&dr, &vsig, &vlen))
+                return;
+            if (dbus_str_eq(key, key_len, "IsEnabled") &&
+                vlen == 1 && vsig[0] == 'b') {
+                bool val = false;
+                if (!dbus_r_bool(&dr, &val))
+                    return;
+                effect->is_enabled = val ? 1 : 0;
+            } else if (dbus_str_eq(key, key_len, "ScreenReaderEnabled") &&
+                       vlen == 1 && vsig[0] == 'b') {
+                bool val = false;
+                if (!dbus_r_bool(&dr, &val))
+                    return;
+                effect->screen_reader = val ? 1 : 0;
+            } else {
+                if (!dbus_r_skip_variant(&dr, vsig, vlen))
+                    return;
+            }
+        }
+        br.pos += dict_len;
+
+        if (br.pos < br.end) {
+            uint32_t inv_len = 0;
+            if (!dbus_r_u32(&br, &inv_len) || !dbus_r_align(&br, 4u) ||
+                inv_len > br.end - br.pos)
+                return;
+            struct dbus_reader ir = {
+                .buf = br.buf,
+                .pos = br.pos,
+                .end = br.pos + inv_len,
+                .big_endian = big_endian,
+            };
+            while (ir.pos < ir.end) {
+                const char *key = NULL;
+                size_t key_len = 0;
+                if (!dbus_r_string(&ir, &key, &key_len))
+                    return;
+                if (dbus_str_eq(key, key_len, "IsEnabled"))
+                    effect->requery_is_enabled = true;
+                else if (dbus_str_eq(key, key_len, "ScreenReaderEnabled"))
+                    effect->requery_screen_reader = true;
+            }
+        }
+        return;
+    }
+
+    if (dbus_str_eq(iface, iface_len, "org.freedesktop.DBus") &&
+        dbus_str_eq(member, member_len, "NameOwnerChanged")) {
+        const char *name = NULL, *old_owner = NULL, *new_owner = NULL;
+        size_t name_len = 0, old_len = 0, new_len = 0;
+        if (!dbus_r_string(&br, &name, &name_len) ||
+            !dbus_r_string(&br, &old_owner, &old_len) ||
+            !dbus_r_string(&br, &new_owner, &new_len))
+            return;
+        if (!dbus_str_eq(name, name_len, "org.a11y.Bus"))
+            return;
+        if (new_len > 0) {
+            effect->requery_is_enabled = true;
+            effect->requery_screen_reader = true;
+        } else {
+            effect->is_enabled = 0;
+            effect->screen_reader = 0;
+        }
+    }
+}
+
+static bool monitor_flush_tx(struct a11y_dbus_monitor *m)
+{
+    while (m->tx_off < m->tx_len) {
+        ssize_t sent = send(m->fd, m->tx_buf + m->tx_off,
+                            m->tx_len - m->tx_off, MSG_NOSIGNAL);
+        if (sent > 0) {
+            m->tx_off += (size_t)sent;
+            continue;
+        }
+        if (sent < 0 && errno == EINTR)
+            continue;
+        if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+            return true;
+        return false;
+    }
+    m->tx_off = 0;
+    m->tx_len = 0;
+    return true;
+}
+
+static void monitor_update_events(struct a11y_dbus_monitor *m)
+{
+    if (!m->loop || m->fd_id <= 0)
+        return;
+    short events = POLLIN;
+    if (m->connecting || m->tx_off < m->tx_len)
+        events |= POLLOUT;
+    if (m->fd_events != events) {
+        yasl_loop_set_fd_events(m->loop, m->fd_id, events);
+        m->fd_events = events;
+    }
+}
+
+static void monitor_consume_rx(struct a11y_dbus_monitor *m, size_t n)
+{
+    if (n >= m->rx_len) {
+        m->rx_len = 0;
+        return;
+    }
+    memmove(m->rx_buf, m->rx_buf + n, m->rx_len - n);
+    m->rx_len -= n;
+}
+
+static bool monitor_process_rx(struct a11y_dbus_monitor *m)
+{
+    while (m->started && m->fd >= 0) {
+        if (m->state == MONITOR_STATE_SASL) {
+            size_t crlf = SIZE_MAX;
+            for (size_t i = 0; i + 1 < m->rx_len; i++) {
+                if (m->rx_buf[i] == '\r' && m->rx_buf[i + 1] == '\n') {
+                    crlf = i;
+                    break;
+                }
+            }
+            if (crlf == SIZE_MAX)
+                return m->rx_len <= DBUS_MAX_SASL_LINE;
+            bool ok = (crlf >= 2u && memcmp(m->rx_buf, "OK", 2u) == 0 &&
+                       (crlf == 2u || m->rx_buf[2] == ' '));
+            monitor_consume_rx(m, crlf + 2u);
+            if (!ok)
+                return false;
+            m->state = MONITOR_STATE_ACTIVE;
+            if (!monitor_queue_initial_calls(m))
+                return false;
+            continue;
+        }
+
+        if (m->rx_len < 16u)
+            break;
+        uint8_t endian = m->rx_buf[0];
+        if ((endian != (uint8_t)'l' && endian != (uint8_t)'B') ||
+            m->rx_buf[3] != 1u)
+            return false;
+        bool big_endian = (endian == (uint8_t)'B');
+        uint32_t body_len = read_u32_raw(m->rx_buf + 4, big_endian);
+        uint32_t serial = read_u32_raw(m->rx_buf + 8, big_endian);
+        uint32_t fields_len = read_u32_raw(m->rx_buf + 12, big_endian);
+        if (serial == 0 || fields_len > DBUS_MAX_MSG_SIZE ||
+            body_len > DBUS_MAX_MSG_SIZE)
+            return false;
+        size_t header_end = 16u + (size_t)fields_len;
+        size_t body_off = (header_end + 7u) & ~(size_t)7u;
+        size_t total = body_off + (size_t)body_len;
+        if (total > DBUS_MAX_MSG_SIZE)
+            return false;
+        if (m->rx_len < total)
+            break;
+
+        struct dbus_msg_effect effect;
+        monitor_parse_message(m, m->rx_buf, total, fields_len, body_off,
+                              big_endian, &effect);
+        monitor_consume_rx(m, total);
+
+        if (effect.fatal)
+            return false;
+        if (effect.is_enabled >= 0)
+            m->is_enabled = effect.is_enabled != 0;
+        if (effect.screen_reader >= 0)
+            m->screen_reader_enabled = effect.screen_reader != 0;
+        if (effect.requery_is_enabled &&
+            !monitor_queue_get_prop(m, "IsEnabled", &m->is_enabled_serial))
+            return false;
+        if (effect.requery_screen_reader &&
+            !monitor_queue_get_prop(m, "ScreenReaderEnabled",
+                                    &m->screen_reader_serial))
+            return false;
+        if (effect.is_enabled >= 0 || effect.screen_reader >= 0) {
+            monitor_set_enabled(m, m->is_enabled || m->screen_reader_enabled);
+            if (!m->started || m->fd < 0)
+                return true;
+        }
+    }
+    return true;
+}
+
+static void monitor_fd_ready(void *userdata, int fd, short revents)
+{
+    struct a11y_dbus_monitor *m = userdata;
+    if (!m || !m->started || m->fd != fd)
+        return;
+
+    if (m->connecting && (revents & (POLLOUT | POLLERR | POLLHUP))) {
+        int so_err = 0;
+        socklen_t len = sizeof(so_err);
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &len) < 0 ||
+            so_err != 0) {
+            monitor_stop();
+            return;
+        }
+        m->connecting = false;
+    }
+
+    if (!m->connecting && (revents & POLLOUT) && m->tx_off < m->tx_len) {
+        if (!monitor_flush_tx(m)) {
+            monitor_stop();
+            return;
         }
     }
 
-    if (saw_true)
-        monitor_set_enabled(m, true);
-    else if (saw_false || invalidated)
-        monitor_query_status(m, PROP_IS_ENABLED);
-}
+    if (revents & (POLLIN | POLLHUP)) {
+        for (;;) {
+            uint8_t tmp[4096];
+            ssize_t n = recv(fd, tmp, sizeof(tmp), 0);
+            if (n > 0) {
+                if (!monitor_rx_append(m, tmp, (size_t)n) ||
+                    !monitor_process_rx(m)) {
+                    monitor_stop();
+                    return;
+                }
+                if (!m->started || m->fd < 0)
+                    return;
+                continue;
+            }
+            if (n == 0) {
+                monitor_stop();
+                return;
+            }
+            if (errno == EINTR)
+                continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK)
+                break;
+            monitor_stop();
+            return;
+        }
+    }
 
-static void handle_name_owner_changed(struct a11y_dbus_monitor *m,
-                                      dbus_message *msg)
-{
-    dbus_message_iter iter;
-    const char *name = NULL;
-    const char *old_owner = NULL;
-    const char *new_owner = NULL;
-    if (!m->api.message_iter_init(msg, &iter) ||
-        !iter_read_string(&m->api, &iter, &name) ||
-        !m->api.message_iter_next(&iter) ||
-        !iter_read_string(&m->api, &iter, &old_owner) ||
-        !m->api.message_iter_next(&iter) ||
-        !iter_read_string(&m->api, &iter, &new_owner))
+    if (revents & POLLERR) {
+        monitor_stop();
         return;
-    if (strcmp(name, "org.a11y.Bus") != 0)
-        return;
-    if (new_owner[0])
-        monitor_query_status(m, PROP_IS_ENABLED);
-    else
-        monitor_set_enabled(m, false);
-}
+    }
 
-static int dbus_filter(dbus_connection *conn, dbus_message *msg, void *data)
-{
-    (void)conn;
-    struct a11y_dbus_monitor *m = data;
-    if (m->api.message_is_signal(msg, "org.freedesktop.DBus.Local",
-                                 "Disconnected")) {
-        m->disconnected = true;
-        return DBUS_HANDLER_RESULT_HANDLED;
+    if (!m->connecting && m->tx_off < m->tx_len) {
+        if (!monitor_flush_tx(m)) {
+            monitor_stop();
+            return;
+        }
     }
-    if (m->api.message_is_signal(msg, "org.freedesktop.DBus.Properties",
-                                 "PropertiesChanged")) {
-        handle_properties_changed(m, msg);
-        return DBUS_HANDLER_RESULT_HANDLED;
-    }
-    if (m->api.message_is_signal(msg, "org.freedesktop.DBus",
-                                 "NameOwnerChanged")) {
-        handle_name_owner_changed(m, msg);
-        return DBUS_HANDLER_RESULT_HANDLED;
-    }
-    return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
+
+    monitor_update_events(m);
 }
 
 static void monitor_stop(void)
 {
     struct a11y_dbus_monitor *m = &a11y_monitor;
     struct yasl_loop *loop = m->loop;
-    cancel_pending(m, &m->hello_call);
-    cancel_pending(m, &m->status_call);
-    if (m->conn) {
-        if (m->filter_added) {
-            m->api.connection_remove_filter(m->conn, dbus_filter, m);
-            m->filter_added = false;
-        }
-        m->api.connection_close(m->conn);
-        m->api.connection_unref(m->conn);
-        m->conn = NULL;
+    if (m->fd_id > 0 && loop) {
+        yasl_loop_del_fd(loop, m->fd_id);
+        m->fd_id = 0;
     }
-    while (m->watches) {
-        struct dbus_watch_item *item = m->watches;
-        m->watches = item->next;
-        item->removed = true;
-        item->m = NULL;
-        item->watch = NULL;
-        if (item->fd_id > 0 && loop) {
-            yasl_loop_del_fd(loop, item->fd_id);
-            item->fd_id = 0;
-        }
+    if (m->fd >= 0) {
+        close(m->fd);
+        m->fd = -1;
     }
-    while (m->timeouts) {
-        struct dbus_timeout_item *item = m->timeouts;
-        m->timeouts = item->next;
-        item->removed = true;
-        item->m = NULL;
-        item->timeout = NULL;
-        if (item->timer_id && loop) {
-            yasl_loop_del_timer(loop, item->timer_id);
-            item->timer_id = 0;
-        }
-    }
-    if (m->lib) {
-        dlclose(m->lib);
-        m->lib = NULL;
-    }
-    *m = (struct a11y_dbus_monitor){ .loop = loop };
-}
-
-static bool monitor_send_hello(struct a11y_dbus_monitor *m)
-{
-    dbus_message *msg = m->api.message_new_method_call(
-        "org.freedesktop.DBus", "/org/freedesktop/DBus",
-        "org.freedesktop.DBus", "Hello");
-    if (!msg)
-        return false;
-    dbus_pending_call *call = NULL;
-    dbus_bool_t sent = m->api.connection_send_with_reply(
-        m->conn, msg, &call, DBUS_TIMEOUT_USE_DEFAULT);
-    m->api.message_unref(msg);
-    if (!sent || !call)
-        return false;
-    m->hello_call = call;
-    if (!m->api.pending_call_set_notify(call, hello_notify, m, NULL)) {
-        cancel_pending(m, &m->hello_call);
-        return false;
-    }
-    return true;
+    free(m->tx_buf);
+    free(m->rx_buf);
+    *m = (struct a11y_dbus_monitor){ .loop = loop, .fd = -1 };
 }
 
 static void monitor_start(void)
@@ -1552,42 +2077,35 @@ static void monitor_start(void)
         return;
     m->started = true;
 
-    char *addr = resolve_bus_address();
-    if (!addr)
+    bool connecting = false;
+    int fd = dbus_connect_session(&connecting);
+    if (fd < 0)
         return;
-    if (!load_dbus_api(m)) {
-        free(addr);
-        return;
-    }
 
-    dbus_error err;
-    m->api.error_init(&err);
-    m->conn = m->api.connection_open_private(addr, &err);
-    free(addr);
-    if (!m->conn || m->api.error_is_set(&err)) {
-        m->api.error_free(&err);
+    m->fd = fd;
+    m->connecting = connecting;
+    m->state = MONITOR_STATE_SASL;
+    m->next_serial = 1u;
+
+    if (!monitor_queue_sasl_auth(m)) {
         monitor_stop();
         return;
     }
-    m->api.error_free(&err);
-    m->api.connection_set_exit_on_disconnect(m->conn, 0);
-
-    if (!m->api.connection_add_filter(m->conn, dbus_filter, m, NULL)) {
+    if (!m->connecting && !monitor_flush_tx(m)) {
         monitor_stop();
         return;
     }
-    m->filter_added = true;
 
-    if (!m->api.connection_set_watch_functions(m->conn, watch_add, watch_remove,
-                                               watch_toggled, m, NULL) ||
-        !m->api.connection_set_timeout_functions(
-            m->conn, timeout_add, timeout_remove, timeout_toggled, m, NULL) ||
-        !monitor_send_hello(m)) {
+    short events = POLLIN;
+    if (m->connecting || m->tx_off < m->tx_len)
+        events |= POLLOUT;
+    int id = yasl_loop_add_fd(m->loop, m->fd, events, monitor_fd_ready, m);
+    if (id <= 0) {
         monitor_stop();
         return;
     }
-    m->api.connection_flush(m->conn);
-    monitor_pump(m);
+    m->fd_id = id;
+    m->fd_events = events;
 }
 #endif
 
@@ -1602,8 +2120,9 @@ static void *provider_attach(void *native_handle,
     window->surface = native_handle;
     window->action_sink = sink;
     window->action_userdata = userdata;
-    const char *eager = getenv("WSAP_ACCESSIBILITY");
-    window->eager = eager && strcmp(eager, "1") == 0;
+    const char *env = getenv("WSAP_ACCESSIBILITY");
+    window->disabled = env && strcmp(env, "0") == 0;
+    window->eager = env && strcmp(env, "1") == 0;
     pthread_mutex_lock(&providers_mutex);
     do { window->token = ++next_token; } while (!window->token);
     window->next = providers;
@@ -1618,10 +2137,14 @@ static void *provider_attach(void *native_handle,
     if (!window->adapter)
         goto fail;
 #elif defined(__linux__)
+    if (window->disabled)
+        return window;
     if (!window->eager && !a11y_monitor.enabled) {
         monitor_start();
         return window;
     }
+    if (!accesskit_ensure_loaded())
+        goto fail;
     window->adapter = accesskit_unix_adapter_new(
         activate, (void *)window->token, perform_action, (void *)window->token,
         deactivate, (void *)window->token);

@@ -1,5 +1,9 @@
 /* Dynamic Vulkan 1.3 device loader, pipeline cache, and timeline retirement ring. */
 
+#if !defined(_WIN32) && !defined(__APPLE__) && !defined(_GNU_SOURCE)
+#  define _GNU_SOURCE
+#endif
+
 #include "render/gpu/vulkan/internal.h"
 #include "render/gpu/vulkan/vulkan_shaders_spv.h"
 #include "render/internal/gpu_atlas.h"
@@ -11,7 +15,15 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__)
+#if defined(__SANITIZE_ADDRESS__)
+#  define WUI_TK_VK_ASAN_ACTIVE 1
+#elif defined(__has_feature)
+#  if __has_feature(address_sanitizer)
+#    define WUI_TK_VK_ASAN_ACTIVE 1
+#  endif
+#endif
+
+#if defined(__GLIBC__) && !defined(WUI_TK_VK_ASAN_ACTIVE)
 #include <malloc.h>
 #endif
 
@@ -23,27 +35,56 @@
 #include <dlfcn.h>
 #endif
 
-static void *vk_dlopen(void) {
+static void *vk_dlopen(const char **out_soname) {
+    if (out_soname) {
+        *out_soname = NULL;
+    }
 #ifdef _WIN32
     return (void *)LoadLibraryA("vulkan-1.dll");
 #else
     int flags = RTLD_LAZY | RTLD_LOCAL;
-#ifdef RTLD_NODELETE
+#if defined(WUI_TK_VK_ASAN_ACTIVE) && defined(RTLD_NODELETE)
+    /* Keep the Vulkan loader mapped under ASan/LSan so leak reports symbolize stacks. */
     flags |= RTLD_NODELETE;
 #endif
 #if defined(__APPLE__)
-    void *lib = dlopen("libvulkan.1.dylib", flags);
-    if (!lib) {
-        lib = dlopen("libMoltenVK.dylib", flags);
-    }
-    return lib;
+    static const char *const names[] = {
+        "libvulkan.1.dylib",
+        "libMoltenVK.dylib",
+    };
 #else
-    void *lib = dlopen("libvulkan.so.1", flags);
-    if (!lib) {
-        lib = dlopen("libvulkan.so", flags);
-    }
-    return lib;
+    static const char *const names[] = {
+        "libvulkan.so.1",
+        "libvulkan.so",
+    };
 #endif
+    for (size_t i = 0u; i < sizeof(names) / sizeof(names[0]); i++) {
+        void *lib = dlopen(names[i], flags);
+        if (lib) {
+            if (out_soname) {
+                *out_soname = names[i];
+            }
+            return lib;
+        }
+    }
+    return NULL;
+#endif
+}
+
+/* Pins the loaded Vulkan loader once a real VkDevice exists so ICDs that register
+ * atexit handlers cannot crash on a later dlclose(). Failed init skips this so
+ * CPU fallback unmaps libvulkan cleanly. */
+static void vk_pin_loaded(const char *soname) {
+#if !defined(_WIN32) && defined(RTLD_NOLOAD) && defined(RTLD_NODELETE)
+    if (!soname) {
+        return;
+    }
+    void *pinned = dlopen(soname, RTLD_LAZY | RTLD_LOCAL | RTLD_NOLOAD | RTLD_NODELETE);
+    if (pinned) {
+        dlclose(pinned);
+    }
+#else
+    (void)soname;
 #endif
 }
 
@@ -1171,7 +1212,7 @@ VkPipeline wui_tk_vk_get_pipeline(wui_tk_gpu_context *ctx, VkFormat format) {
         .format = format,
         .pipeline = pipeline,
     };
-#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__)
+#if defined(__GLIBC__) && !defined(WUI_TK_VK_ASAN_ACTIVE)
     /* Shader compiler scratch allocations can leave tens of MiB in glibc arenas once compiled. */
     (void)malloc_trim(0);
 #endif
@@ -1328,11 +1369,12 @@ wui_tk_gpu_context *wui_tk_gpu_create(const wui_tk_gpu_desc *desc) {
     }
     ctx->next_serial = 1u;
 
+    const char *vk_soname = NULL;
     if (cfg.vk_get_instance_proc_addr) {
         memcpy(&ctx->get_instance_proc_addr, &cfg.vk_get_instance_proc_addr,
                sizeof(ctx->get_instance_proc_addr));
     } else {
-        ctx->vk_lib = vk_dlopen();
+        ctx->vk_lib = vk_dlopen(&vk_soname);
         if (!ctx->vk_lib) {
             wui_tk_gpu_destroy(ctx);
             return NULL;
@@ -1370,6 +1412,10 @@ wui_tk_gpu_context *wui_tk_gpu_create(const wui_tk_gpu_desc *desc) {
             wui_tk_gpu_destroy(ctx);
             return NULL;
         }
+    }
+
+    if (ctx->vk_lib) {
+        vk_pin_loaded(vk_soname);
     }
 
     ctx->copy_offset_align = 16u;
@@ -1570,7 +1616,7 @@ bool wui_tk_gpu_idle(wui_tk_gpu_context *ctx) {
 #ifdef WUI_TK_ENABLE_CELL_GRID
     wui_tk_vk_grid_idle(ctx);
 #endif
-#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__)
+#if defined(__GLIBC__) && !defined(WUI_TK_VK_ASAN_ACTIVE)
     (void)malloc_trim(0);
 #endif
     return true;

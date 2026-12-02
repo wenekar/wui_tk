@@ -470,7 +470,7 @@ static void ft_ensure_os_prefs(wui_tk_ft_state *st) {
         cfg = wui_tk_fc_acquire_config();
         own_tmp_cfg = (cfg != NULL);
     }
-    const wui_tk_fc_api *fc = wui_tk_fc_get();
+    const wui_tk_fc_api *fc = cfg ? wui_tk_fc_get() : NULL;
     if (cfg && fc) {
         wui_tk_fc_query_lock();
         FcPattern *pat = fc->FcPatternCreate();
@@ -853,7 +853,7 @@ static bool ft_be_find_system_font(wui_tk_font_system *sys, uint32_t cp, uint32_
 #ifdef WUI_TK_HAVE_FC_DLOPEN
     wui_tk_ft_state *st = (wui_tk_ft_state *)sys->backend_state;
     FcConfig *cfg = ft_fc_ensure_state(st);
-    const wui_tk_fc_api *fc = wui_tk_fc_get();
+    const wui_tk_fc_api *fc = cfg ? wui_tk_fc_get() : NULL;
     if (!cfg || !fc) {
         return false;
     }

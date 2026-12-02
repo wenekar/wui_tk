@@ -309,6 +309,13 @@ struct wayland_display {
     struct zwp_pointer_constraints_v1 *pointer_constraints;
     struct wl_cursor_theme *cursor_theme;
     char *cursor_theme_name;
+    void *cursor_lib;
+    struct {
+        struct wl_cursor_theme *(*theme_load)(const char *name, int size, struct wl_shm *shm);
+        void (*theme_destroy)(struct wl_cursor_theme *theme);
+        struct wl_cursor *(*theme_get_cursor)(struct wl_cursor_theme *theme, const char *name);
+        struct wl_buffer *(*image_get_buffer)(struct wl_cursor_image *image);
+    } cursor_api;
     struct zwp_tablet_manager_v2 *tablet_mgr;
     struct zwp_text_input_manager_v3 *text_input_mgr;
     struct wp_tearing_control_manager_v1 *tearing_mgr;
@@ -349,6 +356,7 @@ struct wayland_display {
     bool has_dmabuf;
     bool reading;
     bool lost;
+    bool cursor_lib_tried;
 };
 
 struct latency_feedback {
@@ -639,6 +647,7 @@ extern const struct wl_pointer_listener pointer_listener;
 extern const struct zwp_relative_pointer_v1_listener relative_pointer_listener;
 
 void surface_init_cursor(struct wayland_display *c);
+void cursor_theme_release(struct wayland_display *c);
 void seat_set_cursor(struct seat *s, struct wayland_surface *w);
 void tool_set_cursor(struct tablet_tool *t, enum yasl_private_cursor shape);
 void wayland_surface_refresh_cursor(struct wayland_surface *w);

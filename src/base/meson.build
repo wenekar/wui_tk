@@ -48,15 +48,10 @@ else
 endif
 
 base_deps = [m_dep, thread_dep]
-if has_json
-    base_deps += [yyjson_dep]
-endif
 if system == 'darwin'
     base_deps += [dependency('appleframeworks', modules: ['AppKit', 'CoreFoundation', 'Foundation', 'UniformTypeIdentifiers', 'UserNotifications'])]
 elif system == 'windows'
     base_deps += [
-        cc.find_library('ole32'),
-        cc.find_library('shell32'),
         cc.find_library('uuid'),
     ]
 elif system == 'linux'

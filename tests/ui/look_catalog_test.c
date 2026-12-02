@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 
+#include "wui_tk/arena.h"
 #include "wui_tk/css.h"
 #include "wui_tk/look.h"
 #include "wui_tk/str.h"
@@ -125,6 +126,16 @@ static void catalog_load_preview_commit_and_rescan_test(void) {
     wui_tk_look_commit(&look);
     assert(wui_tk_look_previewed(&look) == -1);
     assert(wui_tk_look_is_committed(&look, sand_idx));
+
+#ifdef WUI_TK_ENABLE_JSON
+    wui_tk_arena scratch = {0};
+    wui_tk_str exported = wui_tk_look_export_json(&look, &scratch);
+    assert(exported.data != NULL && exported.len > 0u);
+    assert(strstr(exported.data, "\"committed\":\"sand\"") != NULL);
+    assert(strstr(exported.data, "\"preview_index\":-1") != NULL);
+    assert(strstr(exported.data, "\"palette\":{") != NULL);
+    wui_tk_arena_destroy(&scratch);
+#endif
 
     wui_tk_look_destroy(&look);
     wui_tk_css_shutdown();

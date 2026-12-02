@@ -122,22 +122,55 @@ grid_opt = get_option('cell_grid')
 has_cell_grid = not grid_opt.disabled()
 
 json_opt = get_option('json')
-yyjson_dep = dependency('yyjson', version: '>=0.12.0', required: json_opt)
-has_json = yyjson_dep.found()
+has_json = not json_opt.disabled()
 
 a11y_opt = get_option('accessibility')
 has_accessibility = false
+accesskit_dlopen = false
 accesskit_dep = disabler()
+accesskit_headers_dep = disabler()
+accesskit_shared_targets = []
+accesskit_defines = []
 if a11y_opt.allowed()
-    accesskit_dep = dependency(
-        'accesskit-c-0.23',
-        version: ['>=0.23.2', '<0.24.0'],
-        static: true,
-        fallback: ['accesskit-c', 'accesskit_c_dep'],
-        default_options: ['default_library=static'],
-        required: a11y_opt,
-    )
-    has_accessibility = accesskit_dep.found()
+    if system == 'linux' and not get_option('accessibility_static')
+        accesskit_dep = dependency(
+            'accesskit-c-0.23',
+            version: ['>=0.23.2', '<0.24.0'],
+            fallback: ['accesskit-c', 'accesskit_c_dep'],
+            default_options: ['default_library=shared'],
+            required: a11y_opt,
+        )
+        has_accessibility = accesskit_dep.found()
+        if has_accessibility
+            accesskit_dlopen = true
+            accesskit_headers_dep = accesskit_dep.partial_dependency(
+                compile_args: true,
+                includes: true,
+            )
+            accesskit_defines += [
+                '-DWUI_TK_ACCESSKIT_DLOPEN=1',
+                '-DWUI_TK_ACCESSKIT_SONAME="libaccesskit-c-0.23.so.0"',
+            ]
+            if accesskit_dep.type_name() == 'internal'
+                accesskit_sub = subproject('accesskit-c')
+                accesskit_shared_lib = accesskit_sub.get_variable('accesskit_c_shared_lib')
+                accesskit_shared_targets += [accesskit_shared_lib]
+                accesskit_defines += [
+                    '-DWUI_TK_ACCESSKIT_BUILD_PATH="' + accesskit_shared_lib.full_path() + '"',
+                ]
+            endif
+        endif
+    else
+        accesskit_dep = dependency(
+            'accesskit-c-0.23',
+            version: ['>=0.23.2', '<0.24.0'],
+            static: true,
+            fallback: ['accesskit-c', 'accesskit_c_dep'],
+            default_options: ['default_library=static'],
+            required: a11y_opt,
+        )
+        has_accessibility = accesskit_dep.found()
+    endif
 endif
 
 sdl3_opt = get_option('host_sdl3')

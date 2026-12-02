@@ -6,6 +6,7 @@
 #include "yasl/yasl.h"
 
 #include <assert.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <linux/input-event-codes.h>
 #include <stdbool.h>
@@ -16,6 +17,12 @@
 #include <unistd.h>
 #include <wayland-cursor.h>
 
+#if defined(__clang__) || defined(__GNUC__)
+#define NO_SAN __attribute__((no_sanitize("address", "undefined")))
+#else
+#define NO_SAN
+#endif
+
 static int g_failures;
 
 static char g_last_loaded_theme[256];
@@ -23,10 +30,9 @@ static int g_load_theme_calls;
 static int g_first_loaded_size;
 static int g_last_loaded_size;
 static int g_dummy_cursor_theme;
+static int g_mock_wl_cursor_handle;
 
-/* Keep cursor-theme interposers hidden so only static libyasl binds here. */
-__attribute__((visibility("hidden")))
-struct wl_cursor_theme *wl_cursor_theme_load(const char *name, int size, struct wl_shm *shm)
+static struct wl_cursor_theme *mock_wl_cursor_theme_load(const char *name, int size, struct wl_shm *shm)
 {
     (void)shm;
     g_load_theme_calls++;
@@ -40,18 +46,95 @@ struct wl_cursor_theme *wl_cursor_theme_load(const char *name, int size, struct 
     return (struct wl_cursor_theme *)&g_dummy_cursor_theme;
 }
 
-__attribute__((visibility("hidden")))
-void wl_cursor_theme_destroy(struct wl_cursor_theme *theme)
+static void mock_wl_cursor_theme_destroy(struct wl_cursor_theme *theme)
 {
     (void)theme;
 }
 
-__attribute__((visibility("hidden")))
-struct wl_cursor *wl_cursor_theme_get_cursor(struct wl_cursor_theme *theme, const char *name)
+static struct wl_cursor *mock_wl_cursor_theme_get_cursor(struct wl_cursor_theme *theme, const char *name)
 {
     (void)theme;
     (void)name;
     return NULL;
+}
+
+static struct wl_buffer *mock_wl_cursor_image_get_buffer(struct wl_cursor_image *image)
+{
+    (void)image;
+    return NULL;
+}
+
+NO_SAN
+static bool raw_streq(const char *a, const char *b)
+{
+    if (!a || !b)
+        return false;
+    while (*a && *a == *b) {
+        a++;
+        b++;
+    }
+    return *a == *b;
+}
+
+NO_SAN
+static void *resolve_next_dl(const char *name)
+{
+    static const char *const versions[] = {
+        "GLIBC_2.34", "GLIBC_2.2.5", "GLIBC_2.17", "GLIBC_2.4", "GLIBC_2.0",
+    };
+    for (size_t i = 0; i < sizeof(versions) / sizeof(versions[0]); i++) {
+        void *sym = dlvsym(RTLD_NEXT, name, versions[i]);
+        if (sym)
+            return sym;
+    }
+    return NULL;
+}
+
+/* Keep dlopen/dlsym/dlclose hidden and uninstrumented so sanitizer runtimes
+ * resolve glibc normally while static libyasl cursor loading binds our stubs. */
+__attribute__((visibility("hidden"))) NO_SAN
+void *dlopen(const char *filename, int flags)
+{
+    if (raw_streq(filename, "libwayland-cursor.so.0"))
+        return &g_mock_wl_cursor_handle;
+    union {
+        void *p;
+        void *(*fn)(const char *, int);
+    } real_fn = {.p = resolve_next_dl("dlopen")};
+    return real_fn.fn(filename, flags);
+}
+
+__attribute__((visibility("hidden"))) NO_SAN
+void *dlsym(void *handle, const char *symbol)
+{
+    if (handle == &g_mock_wl_cursor_handle) {
+        if (raw_streq(symbol, "wl_cursor_theme_load"))
+            return (void *)(uintptr_t)mock_wl_cursor_theme_load;
+        if (raw_streq(symbol, "wl_cursor_theme_destroy"))
+            return (void *)(uintptr_t)mock_wl_cursor_theme_destroy;
+        if (raw_streq(symbol, "wl_cursor_theme_get_cursor"))
+            return (void *)(uintptr_t)mock_wl_cursor_theme_get_cursor;
+        if (raw_streq(symbol, "wl_cursor_image_get_buffer"))
+            return (void *)(uintptr_t)mock_wl_cursor_image_get_buffer;
+        return NULL;
+    }
+    union {
+        void *p;
+        void *(*fn)(void *, const char *);
+    } real_fn = {.p = resolve_next_dl("dlsym")};
+    return real_fn.fn(handle, symbol);
+}
+
+__attribute__((visibility("hidden"))) NO_SAN
+int dlclose(void *handle)
+{
+    if (handle == &g_mock_wl_cursor_handle)
+        return 0;
+    union {
+        void *p;
+        int (*fn)(void *);
+    } real_fn = {.p = resolve_next_dl("dlclose")};
+    return real_fn.fn(handle);
 }
 
 #define PRECOND(cond)                                                          \
@@ -577,9 +660,7 @@ static void test_finding6_xcursor_theme_getenv_not_duped(void)
     struct mc *mc = mc_start(&cfg);
     PRECOND(mc != NULL);
     PRECOND(mc_init_yasl(mc, NULL) == 0);
-
-    PRECOND(g_load_theme_calls == 1);
-    PRECOND(strcmp(g_last_loaded_theme, "initial_custom_cursor_theme") == 0);
+    PRECOND(g_load_theme_calls == 0);
 
     yasl_surface *surface = create_cpu_surface("cursor-theme", 200, 200);
     uint32_t surf_id = mc_surface_id(surface);
@@ -594,6 +675,8 @@ static void test_finding6_xcursor_theme_getenv_not_duped(void)
     yasl_event ev;
     PRECOND(wait_event_on(surface, YASL_EVENT_POINTER, true, YASL_POINTER_MOVE, &ev));
     PRECOND(yasl_surface_set_cursor(surface, YASL_CURSOR_TEXT) == 0);
+    PRECOND(g_load_theme_calls == 1);
+    PRECOND(strcmp(g_last_loaded_theme, "initial_custom_cursor_theme") == 0);
 
     /* Mutate the putenv buffer before rescaling to 2x forces a theme reload. */
     snprintf(env_buf, sizeof(env_buf), "XCURSOR_THEME=mutated_cursor_theme");

@@ -9,10 +9,6 @@ if(NOT @WUI_TK_FONT_BACKEND_RESOLVED@ STREQUAL "coretext")
 endif()
 find_dependency(harfbuzz QUIET)
 
-if(@WUI_TK_HAVE_JSON@)
-    find_dependency(yyjson QUIET)
-endif()
-
 if(@WUI_TK_ENABLE_VULKAN@)
     find_dependency(VulkanHeaders CONFIG QUIET)
     if(NOT TARGET Vulkan::Headers)

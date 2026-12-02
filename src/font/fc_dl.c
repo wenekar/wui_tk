@@ -9,7 +9,15 @@
 #ifdef WUI_TK_HAVE_FC_DLOPEN
 
 #include <dlfcn.h>
-#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__)
+#if defined(__SANITIZE_ADDRESS__)
+#  define WUI_TK_FC_ASAN_ACTIVE 1
+#elif defined(__has_feature)
+#  if __has_feature(address_sanitizer)
+#    define WUI_TK_FC_ASAN_ACTIVE 1
+#  endif
+#endif
+
+#if defined(__GLIBC__) && !defined(WUI_TK_FC_ASAN_ACTIVE)
 #  include <malloc.h>
 #endif
 #include <pthread.h>
@@ -108,9 +116,9 @@ static bool fc_load_locked(void) {
 
 const wui_tk_fc_api *wui_tk_fc_get(void) {
     pthread_mutex_lock(&g_fc_ref_mu);
-    bool ok = fc_load_locked();
+    const wui_tk_fc_api *api = (g_fc_refs > 0u && g_fc_api.lib) ? &g_fc_api : NULL;
     pthread_mutex_unlock(&g_fc_ref_mu);
-    return ok ? &g_fc_api : NULL;
+    return api;
 }
 
 bool wui_tk_fc_retain(void) {
@@ -125,6 +133,11 @@ bool wui_tk_fc_retain(void) {
     bool ok = g_fc_refs > 0u || g_fc_api.FcInit() != WUI_TK_FC_FALSE;
     if (ok) {
         g_fc_refs++;
+    } else if (g_fc_refs == 0u && g_fc_api.lib) {
+        void *lib = g_fc_api.lib;
+        memset(&g_fc_api, 0, sizeof(g_fc_api));
+        g_fc_load_tried = false;
+        dlclose(lib);
     }
     pthread_mutex_unlock(&g_fc_ref_mu);
     return ok;
@@ -134,10 +147,16 @@ void wui_tk_fc_release_ref(void) {
     pthread_mutex_lock(&g_fc_ref_mu);
     if (g_fc_api.lib && g_fc_refs > 0u) {
         g_fc_refs--;
-        if (g_fc_refs == 0u && g_fc_api.FcFini) {
-            g_fc_api.FcFini();
-#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__)
-            malloc_trim(0);
+        if (g_fc_refs == 0u) {
+            if (g_fc_api.FcFini) {
+                g_fc_api.FcFini();
+            }
+            void *lib = g_fc_api.lib;
+            memset(&g_fc_api, 0, sizeof(g_fc_api));
+            g_fc_load_tried = false;
+            dlclose(lib);
+#if defined(__GLIBC__) && !defined(WUI_TK_FC_ASAN_ACTIVE)
+            (void)malloc_trim(0);
 #endif
         }
     }

@@ -53,7 +53,7 @@ if has_json
     test_json = executable(
         'wui_tk_test_json',
         files('util/json_test.c'),
-        dependencies: [wui_tk_base_dep, yyjson_dep],
+        dependencies: [wui_tk_base_dep],
         override_options: ['werror=true'],
     )
     test('wui_tk_json', test_json)
@@ -129,6 +129,22 @@ if has_yasl
         )
         test('wui_tk_yasl_' + name, t)
     endforeach
+
+    if has_accessibility and system == 'linux'
+        test_yasl_accessibility = executable(
+            'wui_tk_test_yasl_accessibility',
+            files('host_yasl/accessibility_test.c'),
+            c_args: accesskit_dlopen ? ['-DWUI_TK_TEST_ACCESSKIT_DLOPEN=1'] : [],
+            include_directories: src_inc,
+            dependencies: [wui_tk_host_yasl_dep, yasl_dep, dl_dep, thread_dep],
+            override_options: ['werror=true'],
+        )
+        test(
+            'wui_tk_yasl_accessibility',
+            test_yasl_accessibility,
+            depends: accesskit_shared_targets,
+        )
+    endif
 endif
 
 test_scene = executable(

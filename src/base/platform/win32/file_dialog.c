@@ -19,6 +19,75 @@ typedef struct win32_filter_copy {
     wchar_t *spec;
 } win32_filter_copy;
 
+typedef HRESULT (WINAPI *pfn_co_initialize_ex)(LPVOID pvReserved, DWORD dwCoInit);
+typedef HRESULT (WINAPI *pfn_co_create_instance)(
+    REFCLSID rclsid, LPUNKNOWN pUnkOuter, DWORD dwClsContext, REFIID riid, LPVOID *ppv);
+typedef void (WINAPI *pfn_co_task_mem_free)(LPVOID pv);
+typedef void (WINAPI *pfn_co_uninitialize)(void);
+typedef HRESULT (WINAPI *pfn_sh_create_item_from_parsing_name)(
+    PCWSTR pszPath, IBindCtx *pbc, REFIID riid, void **ppv);
+
+typedef struct win32_com_api {
+    HMODULE ole32;
+    HMODULE shell32;
+    pfn_co_initialize_ex co_initialize_ex;
+    pfn_co_create_instance co_create_instance;
+    pfn_co_task_mem_free co_task_mem_free;
+    pfn_co_uninitialize co_uninitialize;
+    pfn_sh_create_item_from_parsing_name sh_create_item_from_parsing_name;
+    bool ready;
+} win32_com_api;
+
+static INIT_ONCE g_com_once = INIT_ONCE_STATIC_INIT;
+static win32_com_api g_com_api;
+
+static bool win32_load_proc(HMODULE mod, const char *name, void *out_fn) {
+    FARPROC proc = GetProcAddress(mod, name);
+    if (!proc) {
+        return false;
+    }
+    memcpy(out_fn, &proc, sizeof(proc));
+    return true;
+}
+
+static BOOL CALLBACK win32_com_init_once(PINIT_ONCE once, PVOID param, PVOID *context) {
+    (void)once;
+    (void)param;
+    (void)context;
+    /* Load ole32.dll and shell32.dll lazily on first dialog request so processes
+     * that never open a file chooser do not map COM or Shell DLLs at startup. */
+    HMODULE ole32 = LoadLibraryW(L"ole32.dll");
+    if (!ole32) {
+        return TRUE;
+    }
+    bool ok = win32_load_proc(ole32, "CoInitializeEx", &g_com_api.co_initialize_ex) &&
+              win32_load_proc(ole32, "CoCreateInstance", &g_com_api.co_create_instance) &&
+              win32_load_proc(ole32, "CoTaskMemFree", &g_com_api.co_task_mem_free) &&
+              win32_load_proc(ole32, "CoUninitialize", &g_com_api.co_uninitialize);
+    if (!ok) {
+        FreeLibrary(ole32);
+        memset(&g_com_api, 0, sizeof(g_com_api));
+        return TRUE;
+    }
+    g_com_api.ole32 = ole32;
+    HMODULE shell32 = LoadLibraryW(L"shell32.dll");
+    if (shell32) {
+        if (win32_load_proc(shell32, "SHCreateItemFromParsingName",
+                            &g_com_api.sh_create_item_from_parsing_name)) {
+            g_com_api.shell32 = shell32;
+        } else {
+            FreeLibrary(shell32);
+        }
+    }
+    g_com_api.ready = true;
+    return TRUE;
+}
+
+static const win32_com_api *win32_com_get(void) {
+    InitOnceExecuteOnce(&g_com_once, win32_com_init_once, NULL, NULL);
+    return g_com_api.ready ? &g_com_api : NULL;
+}
+
 typedef struct win32_dialog_ctx {
     wui_tk_file_dialog_kind kind;
     uint32_t flags;
@@ -173,16 +242,19 @@ static void free_paths(char **paths, size_t count) {
     free(paths);
 }
 
-static void apply_common_options(IFileDialog *dlg, const win32_dialog_ctx *ctx) {
+static void apply_common_options(
+    IFileDialog *dlg,
+    const win32_dialog_ctx *ctx,
+    const win32_com_api *com) {
     if (ctx->title) {
         IFileDialog_SetTitle(dlg, ctx->title);
     }
     if (ctx->accept_label) {
         IFileDialog_SetOkButtonLabel(dlg, ctx->accept_label);
     }
-    if (ctx->default_dir) {
+    if (ctx->default_dir && com->sh_create_item_from_parsing_name) {
         IShellItem *folder = NULL;
-        if (SUCCEEDED(SHCreateItemFromParsingName(
+        if (SUCCEEDED(com->sh_create_item_from_parsing_name(
                 ctx->default_dir, NULL, &IID_IShellItem, (void **)&folder)) &&
             folder) {
             IFileDialog_SetFolder(dlg, folder);
@@ -212,17 +284,20 @@ static void apply_common_options(IFileDialog *dlg, const win32_dialog_ctx *ctx) 
 
 static unsigned __stdcall dialog_thread(void *arg) {
     win32_dialog_ctx *ctx = (win32_dialog_ctx *)arg;
-    HRESULT co_hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-    bool should_uninit = SUCCEEDED(co_hr);
+    const win32_com_api *com = win32_com_get();
+    HRESULT co_hr = com
+        ? com->co_initialize_ex(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
+        : E_FAIL;
+    bool should_uninit = com != NULL && SUCCEEDED(co_hr);
 
     wui_tk_status status = WUI_TK_ERR_IO;
     char **paths = NULL;
     size_t count = 0u;
 
-    if (SUCCEEDED(co_hr) || co_hr == RPC_E_CHANGED_MODE) {
+    if (com && (SUCCEEDED(co_hr) || co_hr == RPC_E_CHANGED_MODE)) {
         if (ctx->kind == WUI_TK_FILE_DIALOG_SAVE) {
             IFileSaveDialog *dlg = NULL;
-            HRESULT hr = CoCreateInstance(
+            HRESULT hr = com->co_create_instance(
                 &CLSID_FileSaveDialog, NULL, CLSCTX_INPROC_SERVER,
                 &IID_IFileSaveDialog, (void **)&dlg);
             if (SUCCEEDED(hr) && dlg) {
@@ -231,7 +306,7 @@ static unsigned __stdcall dialog_thread(void *arg) {
                 opts |= FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR |
                         FOS_OVERWRITEPROMPT | FOS_PATHMUSTEXIST;
                 IFileSaveDialog_SetOptions(dlg, opts);
-                apply_common_options((IFileDialog *)dlg, ctx);
+                apply_common_options((IFileDialog *)dlg, ctx, com);
                 if (ctx->default_name) {
                     IFileSaveDialog_SetFileName(dlg, ctx->default_name);
                 }
@@ -248,7 +323,7 @@ static unsigned __stdcall dialog_thread(void *arg) {
                         if (SUCCEEDED(IShellItem_GetDisplayName(
                                 item, SIGDN_FILESYSPATH, &wpath)) && wpath) {
                             char *utf8 = wide_to_utf8(wpath);
-                            CoTaskMemFree(wpath);
+                            com->co_task_mem_free(wpath);
                             if (utf8) {
                                 paths = (char **)malloc(sizeof(*paths));
                                 if (paths) {
@@ -268,7 +343,7 @@ static unsigned __stdcall dialog_thread(void *arg) {
             }
         } else {
             IFileOpenDialog *dlg = NULL;
-            HRESULT hr = CoCreateInstance(
+            HRESULT hr = com->co_create_instance(
                 &CLSID_FileOpenDialog, NULL, CLSCTX_INPROC_SERVER,
                 &IID_IFileOpenDialog, (void **)&dlg);
             if (SUCCEEDED(hr) && dlg) {
@@ -284,7 +359,7 @@ static unsigned __stdcall dialog_thread(void *arg) {
                     opts |= FOS_ALLOWMULTISELECT;
                 }
                 IFileOpenDialog_SetOptions(dlg, opts);
-                apply_common_options((IFileDialog *)dlg, ctx);
+                apply_common_options((IFileDialog *)dlg, ctx, com);
                 hr = IFileOpenDialog_Show(dlg, ctx->owner);
                 if (hr == HRESULT_FROM_WIN32(ERROR_CANCELLED)) {
                     status = WUI_TK_ERR_NOT_FOUND;
@@ -305,7 +380,7 @@ static unsigned __stdcall dialog_thread(void *arg) {
                                         if (SUCCEEDED(IShellItem_GetDisplayName(
                                                 item, SIGDN_FILESYSPATH, &wpath)) && wpath) {
                                             char *utf8 = wide_to_utf8(wpath);
-                                            CoTaskMemFree(wpath);
+                                            com->co_task_mem_free(wpath);
                                             if (utf8) {
                                                 paths[count++] = utf8;
                                             }
@@ -327,7 +402,7 @@ static unsigned __stdcall dialog_thread(void *arg) {
     }
 
     if (should_uninit) {
-        CoUninitialize();
+        com->co_uninitialize();
     }
 
     wui_tk_file_dialog_result res = {

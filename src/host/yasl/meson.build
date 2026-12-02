@@ -48,20 +48,26 @@ if has_yasl
         host_yasl_sources += files('gpu_none.c')
     endif
 
+    host_yasl_private_deps = []
     if has_accessibility
         host_yasl_sources += files('accessibility/accessibility.c')
-        host_yasl_deps += [accesskit_dep]
-        if system == 'linux'
+        if accesskit_dlopen
+            host_yasl_private_deps += [accesskit_headers_dep]
             host_yasl_deps += [dl_dep]
+        else
+            host_yasl_deps += [accesskit_dep]
         endif
     endif
+else
+    host_yasl_private_deps = []
 endif
 
 wui_tk_host_yasl_lib = static_library(
     'wui_tk_host_yasl',
     host_yasl_sources,
+    c_args: accesskit_defines,
     include_directories: src_inc,
-    dependencies: [wui_tk_ui_dep, wui_tk_render_dep, wui_tk_font_dep, wui_tk_scene_dep, wui_tk_base_dep] + host_yasl_deps,
+    dependencies: [wui_tk_ui_dep, wui_tk_render_dep, wui_tk_font_dep, wui_tk_scene_dep, wui_tk_base_dep] + host_yasl_deps + host_yasl_private_deps,
     override_options: ['werror=true'],
     pic: true,
 )

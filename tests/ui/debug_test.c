@@ -286,6 +286,21 @@ static void json_describes_the_tree_test(void) {
     char *hit = wui_tk_json_take(&j, NULL);
     assert(hit && strstr(hit, "\"target\":{\"type\":\"probe\",\"path\":\"/0\""));
     free(hit);
+
+    wui_tk_surface surface = {0};
+    wui_tk_surface_init(&surface, NULL, NULL);
+    wui_tk_surface_set_root(&surface, &root.widget);
+    wui_tk_arena scratch = {0};
+    wui_tk_str inspected = wui_tk_view_inspect_json(&surface, &scratch);
+    assert(inspected.data != NULL && inspected.len > 0u);
+    assert(strstr(inspected.data, "\"type\":\"probe\"") != NULL);
+    assert(strstr(inspected.data, "\"key\":\"save\"") != NULL);
+    assert(strstr(inspected.data, "\"class\":\"chip\"") != NULL);
+    assert(strstr(inspected.data, "\"bounds\":[10,10,20,20]") != NULL);
+    wui_tk_arena_destroy(&scratch);
+    wui_tk_surface_set_root(&surface, NULL);
+    assert(wui_tk_surface_finish(&surface));
+
     wui_tk_scene_destroy(&t.scene);
     wui_tk_widget_destroy(&root.widget);
 }

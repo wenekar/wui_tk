@@ -572,6 +572,50 @@ static void test_repeated_sessions(void) {
     assert(epoch_now() >= epoch);
 }
 
+#if defined(__linux__) && !defined(WUI_TK_USE_CORETEXT) && !defined(WUI_TK_USE_DIRECTWRITE) && \
+    !defined(__SANITIZE_ADDRESS__)
+static bool proc_maps_contains(const char *needle) {
+    FILE *fp = fopen("/proc/self/maps", "r");
+    if (!fp) {
+        return false;
+    }
+    char line[1024];
+    bool found = false;
+    while (fgets(line, sizeof(line), fp)) {
+        if (strstr(line, needle) != NULL) {
+            found = true;
+            break;
+        }
+    }
+    fclose(fp);
+    return found;
+}
+#endif
+
+/* Verifies two full Fontconfig sessions reopen cleanly after wui_tk_font_done()
+ * and unmap libfontconfig.so on Linux once all Fontconfig references drop to zero. */
+static void test_fc_dlclose_and_reopen(void) {
+    size_t first_count = 0u;
+    for (int cycle = 0; cycle < 2; cycle++) {
+        assert(wui_tk_cell_font_init());
+        wui_tk_font_family_list *list = NULL;
+        assert(wui_tk_font_new_family_list(&list) == WUI_TK_OK);
+        assert(list != NULL);
+        if (cycle == 0) {
+            first_count = list->count;
+        } else {
+            assert(list->count == first_count);
+        }
+        wui_tk_font_done_family_list(list);
+
+        wui_tk_font_done();
+#if defined(__linux__) && !defined(WUI_TK_USE_CORETEXT) && !defined(WUI_TK_USE_DIRECTWRITE) && \
+    !defined(__SANITIZE_ADDRESS__)
+        assert(!proc_maps_contains("libfontconfig.so"));
+#endif
+    }
+}
+
 int main(int argc, char **argv) {
     (void)argc;
     test_argv0 = argv && argv[0] ? argv[0] : NULL;
@@ -589,6 +633,7 @@ int main(int argc, char **argv) {
     test_attach_registers_family();
     test_shared_begin_frame();
     test_repeated_sessions();
+    test_fc_dlclose_and_reopen();
 
     /* The epoch never decreases, even though the final teardown destroys the shared
      * font system. */

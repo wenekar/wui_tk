@@ -227,7 +227,7 @@ static void keys_down_remove(demo_input_state *st, uint32_t kc) {
     }
 }
 
-static void demo_input_push_event(demo_input_state *st, const yasl_event *ev, int double_click_ms) {
+static void demo_input_push_event(demo_input_state *st, const yasl_event *ev, int *double_click_ms) {
     switch (ev->type) {
         case YASL_EVENT_POINTER: {
             st->mods = translate_yasl_mods(ev->mods);
@@ -249,6 +249,9 @@ static void demo_input_push_event(demo_input_state *st, const yasl_event *ev, in
             st->mouse_pos = pos;
 
             if (ev->action == YASL_POINTER_DOWN) {
+                if (*double_click_ms < 0) {
+                    *double_click_ms = yasl_get_double_click_ms();
+                }
                 int b = translate_yasl_button(ev->pointer.button);
                 if (b >= 0 && b < WUI_TK_MOUSE_COUNT) {
                     st->mouse_down[b] = 1u;
@@ -260,7 +263,7 @@ static void demo_input_push_event(demo_input_state *st, const yasl_event *ev, in
                     float dx = pos.x - st->last_click_pos[b].x;
                     float dy = pos.y - st->last_click_pos[b].y;
                     if (st->last_click_ns[b] > 0u &&
-                        dt_ns <= (uint64_t)double_click_ms * UINT64_C(1000000) &&
+                        dt_ns <= (uint64_t)(*double_click_ms) * UINT64_C(1000000) &&
                         (dx * dx + dy * dy) <= 16.0f) {
                         st->mouse_double_clicked[b] = 1u;
                         st->last_click_ns[b] = 0u;
@@ -921,7 +924,7 @@ int main(int argc, char **argv) {
     enum yasl_cursor applied_cursor = YASL_CURSOR_ARROW;
     uint64_t frame_num = 0u;
     int next_wait_ms = 16;
-    int double_click_ms = yasl_get_double_click_ms();
+    int double_click_ms = -1;
     bool running = true;
 
     while (running) {
@@ -935,7 +938,7 @@ int main(int argc, char **argv) {
                 break;
             }
             if (ev.type != YASL_EVENT_WINDOW && ev.type != YASL_EVENT_REFRESH) {
-                demo_input_push_event(&input_state, &ev, double_click_ms);
+                demo_input_push_event(&input_state, &ev, &double_click_ms);
             }
             memset(&ev, 0, sizeof(ev));
             wait_rc = yasl_wait_event(&ev, 0);

@@ -76,8 +76,12 @@ static void fontconfig_query_hinting(wui_tk_font_hint_style *style, wui_tk_font_
     *style = WUI_TK_FONT_HINT_SLIGHT;
     *aa = WUI_TK_FONT_AA_GRAYSCALE;
 #ifdef WUI_TK_HAVE_FC_DLOPEN
+    if (!wui_tk_ft_fc_pin()) {
+        return;
+    }
     const wui_tk_fc_api *fc = wui_tk_fc_get();
-    if (!fc || !wui_tk_ft_fc_pin()) {
+    if (!fc) {
+        wui_tk_ft_fc_unpin();
         return;
     }
     wui_tk_ft_fc_query_lock();

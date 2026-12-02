@@ -6,10 +6,6 @@
 #include "wui_tk/platform.h"
 #include "wui_tk/widgets.h"
 
-#ifdef WUI_TK_ENABLE_JSON
-#  include <yyjson.h>
-#endif
-
 #include <limits.h>
 #include <math.h>
 #include <stdint.h>
@@ -1887,26 +1883,33 @@ wui_tk_str wui_tk_widget_text(const struct wui_tk_widget *widget) {
 }
 
 #ifdef WUI_TK_ENABLE_JSON
-static yyjson_mut_val *view_inspect_node(yyjson_mut_doc *doc, const struct wui_tk_widget *w) {
-    yyjson_mut_val *obj = yyjson_mut_obj(doc);
-    yyjson_mut_obj_add_str(doc, obj, "type", (w->ops && w->ops->name) ? w->ops->name : "widget");
-    if (w->impl.debug_key) yyjson_mut_obj_add_str(doc, obj, "key", w->impl.debug_key);
-    if (w->impl.style_class) yyjson_mut_obj_add_str(doc, obj, "class", w->impl.style_class);
-    if (w->impl.style_id) yyjson_mut_obj_add_str(doc, obj, "id", w->impl.style_id);
-    yyjson_mut_val *b = yyjson_mut_arr(doc);
-    yyjson_mut_arr_add_int(doc, b, w->bounds.x);
-    yyjson_mut_arr_add_int(doc, b, w->bounds.y);
-    yyjson_mut_arr_add_int(doc, b, w->bounds.width);
-    yyjson_mut_arr_add_int(doc, b, w->bounds.height);
-    yyjson_mut_obj_add_val(doc, obj, "bounds", b);
-    if (w->first_child) {
-        yyjson_mut_val *arr = yyjson_mut_arr(doc);
-        for (const struct wui_tk_widget *c = w->first_child; c; c = c->next_sibling) {
-            yyjson_mut_arr_add_val(arr, view_inspect_node(doc, c));
-        }
-        yyjson_mut_obj_add_val(doc, obj, "children", arr);
+static void view_inspect_node(wui_tk_json_writer *j, const struct wui_tk_widget *w) {
+    wui_tk_json_obj_begin(j);
+    wui_tk_json_key(j, "type");
+    wui_tk_json_str(j, (w->ops && w->ops->name) ? w->ops->name : "widget");
+    if (w->impl.debug_key) {
+        wui_tk_json_key(j, "key");
+        wui_tk_json_str(j, w->impl.debug_key);
     }
-    return obj;
+    if (w->impl.style_class) {
+        wui_tk_json_key(j, "class");
+        wui_tk_json_str(j, w->impl.style_class);
+    }
+    if (w->impl.style_id) {
+        wui_tk_json_key(j, "id");
+        wui_tk_json_str(j, w->impl.style_id);
+    }
+    wui_tk_json_key(j, "bounds");
+    wui_tk_json_rect(j, w->bounds);
+    if (w->first_child) {
+        wui_tk_json_key(j, "children");
+        wui_tk_json_arr_begin(j);
+        for (const struct wui_tk_widget *c = w->first_child; c; c = c->next_sibling) {
+            view_inspect_node(j, c);
+        }
+        wui_tk_json_arr_end(j);
+    }
+    wui_tk_json_obj_end(j);
 }
 
 wui_tk_str wui_tk_view_inspect_json(
@@ -1915,14 +1918,10 @@ wui_tk_str wui_tk_view_inspect_json(
     if (!surface || !surface->impl.root || !scratch_arena) {
         return wui_tk_str_from(NULL, 0u);
     }
-    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
-    if (!doc) {
-        return wui_tk_str_from(NULL, 0u);
-    }
-    yyjson_mut_doc_set_root(doc, view_inspect_node(doc, surface->impl.root));
+    wui_tk_json_writer j = {0};
+    view_inspect_node(&j, surface->impl.root);
     size_t len = 0u;
-    char *written = yyjson_mut_write(doc, YYJSON_WRITE_PRETTY, &len);
-    yyjson_mut_doc_free(doc);
+    char *written = wui_tk_json_take(&j, &len);
     if (!written) {
         return wui_tk_str_from(NULL, 0u);
     }

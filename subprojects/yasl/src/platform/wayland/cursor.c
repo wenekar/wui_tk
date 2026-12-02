@@ -1,15 +1,63 @@
 #include "internal.h"
+#include <dlfcn.h>
+
+static bool cursor_lib_ensure(struct wayland_display *c)
+{
+    if (c->cursor_lib)
+        return true;
+    if (c->cursor_lib_tried)
+        return false;
+    c->cursor_lib_tried = true;
+    void *lib = dlopen("libwayland-cursor.so.0", RTLD_LAZY | RTLD_LOCAL);
+    if (!lib)
+        return false;
+    void *s_load = dlsym(lib, "wl_cursor_theme_load");
+    void *s_destroy = dlsym(lib, "wl_cursor_theme_destroy");
+    void *s_get = dlsym(lib, "wl_cursor_theme_get_cursor");
+    void *s_buf = dlsym(lib, "wl_cursor_image_get_buffer");
+    if (!s_load || !s_destroy || !s_get || !s_buf) {
+        dlclose(lib);
+        return false;
+    }
+    memcpy(&c->cursor_api.theme_load, &s_load, sizeof(s_load));
+    memcpy(&c->cursor_api.theme_destroy, &s_destroy, sizeof(s_destroy));
+    memcpy(&c->cursor_api.theme_get_cursor, &s_get, sizeof(s_get));
+    memcpy(&c->cursor_api.image_get_buffer, &s_buf, sizeof(s_buf));
+    c->cursor_lib = lib;
+    return true;
+}
+
+void cursor_theme_release(struct wayland_display *c)
+{
+    if (c->cursor_theme) {
+        if (c->cursor_api.theme_destroy)
+            c->cursor_api.theme_destroy(c->cursor_theme);
+        c->cursor_theme = NULL;
+    }
+    free(c->cursor_theme_name);
+    c->cursor_theme_name = NULL;
+    c->cursor_theme_scale = 0;
+    if (c->cursor_lib) {
+        dlclose(c->cursor_lib);
+        c->cursor_lib = NULL;
+    }
+    memset(&c->cursor_api, 0, sizeof(c->cursor_api));
+    c->cursor_lib_tried = false;
+}
 
 static bool cursor_theme_for(struct wayland_display *c, int scale)
 {
     if (c->cursor_theme && c->cursor_theme_scale == scale)
         return true;
-    struct wl_cursor_theme *theme = wl_cursor_theme_load(
-        c->cursor_theme_name, c->cursor_size * scale, c->shm);
+    if (!cursor_lib_ensure(c))
+        return false;
+    int size = c->cursor_size > 0 ? c->cursor_size : 24;
+    struct wl_cursor_theme *theme = c->cursor_api.theme_load(
+        c->cursor_theme_name, size * scale, c->shm);
     if (!theme)
         return c->cursor_theme != NULL;
     if (c->cursor_theme)
-        wl_cursor_theme_destroy(c->cursor_theme);
+        c->cursor_api.theme_destroy(c->cursor_theme);
     c->cursor_theme = theme;
     c->cursor_theme_scale = scale;
     return true;
@@ -50,11 +98,11 @@ static void set_cursor_theme_fallback(struct seat *s, struct wayland_surface *w,
         {"ns-resize", "ns-resize"},
     };
     int idx = (unsigned)shape < YASL_PRIVATE_CURSOR_HIDDEN ? (int)shape : 0;
-    struct wl_cursor *cursor = wl_cursor_theme_get_cursor(c->cursor_theme, names[idx][0]);
-    if (!cursor) cursor = wl_cursor_theme_get_cursor(c->cursor_theme, names[idx][1]);
+    struct wl_cursor *cursor = c->cursor_api.theme_get_cursor(c->cursor_theme, names[idx][0]);
+    if (!cursor) cursor = c->cursor_api.theme_get_cursor(c->cursor_theme, names[idx][1]);
     if (!cursor || !cursor->image_count) return;
     struct wl_cursor_image *img = cursor->images[0];
-    struct wl_buffer *buffer = wl_cursor_image_get_buffer(img);
+    struct wl_buffer *buffer = c->cursor_api.image_get_buffer(img);
     if (!buffer) return;
 
     int theme_scale = c->cursor_theme_scale;
@@ -155,5 +203,4 @@ void surface_init_cursor(struct wayland_display *c)
     if (theme && theme[0])
         c->cursor_theme_name = strdup(theme);
     c->cursor_size = size > 0 && size <= 512 ? size : 24;
-    cursor_theme_for(c, 1);
 }

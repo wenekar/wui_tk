@@ -55,9 +55,6 @@ ui_sources = files(
 ) + ui_css_headers
 
 ui_deps = [m_dep]
-if has_json
-    ui_deps += [yyjson_dep]
-endif
 
 wui_tk_ui_lib = static_library(
     'wui_tk_ui',

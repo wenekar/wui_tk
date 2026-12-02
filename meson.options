@@ -39,13 +39,19 @@ option(
     'json',
     type: 'feature',
     value: 'auto',
-    description: 'Enable yyjson look-pack loading and view description JSON output.',
+    description: 'Enable built-in JSON serialization for debug, look export, and view inspection.',
 )
 option(
     'accessibility',
     type: 'feature',
     value: 'auto',
     description: 'Enable AccessKit accessibility tree integration.',
+)
+option(
+    'accessibility_static',
+    type: 'boolean',
+    value: false,
+    description: 'Link AccessKit statically on Linux instead of loading the shared library lazily via dlopen.',
 )
 option(
     'tests',

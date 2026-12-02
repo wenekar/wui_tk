@@ -225,7 +225,7 @@ static void connection_release(struct wayland_display *c)
     REL(toplevel_drag_mgr, xdg_toplevel_drag_manager_v1_destroy); REL(primary_selection_mgr, zwp_primary_selection_device_manager_v1_destroy);
     REL(data_manager, wl_data_device_manager_destroy); REL(cursor_shape_mgr, wp_cursor_shape_manager_v1_destroy);
     REL(relative_pointer_mgr, zwp_relative_pointer_manager_v1_destroy); REL(pointer_constraints, zwp_pointer_constraints_v1_destroy);
-    REL(cursor_theme, wl_cursor_theme_destroy); REL(cursor_theme_name, free);
+    cursor_theme_release(c);
     REL(tablet_mgr, zwp_tablet_manager_v2_destroy); REL(text_input_mgr, zwp_text_input_manager_v3_destroy);
     REL(tearing_mgr, wp_tearing_control_manager_v1_destroy); REL(fifo_mgr, wp_fifo_manager_v1_destroy);
     REL(commit_timing_mgr, wp_commit_timing_manager_v1_destroy); REL(presentation, wp_presentation_destroy);
