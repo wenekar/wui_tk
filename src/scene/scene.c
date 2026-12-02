@@ -340,29 +340,38 @@ static void stream_destroy(wui_tk_stream_ref s) {
 }
 
 static void stream_record_damage(wui_tk_stream_ref s, wui_tk_rect2f local_rect) {
-    if (wui_tk_rect2f_is_empty(local_rect)) {
+    if ((s.damage->flags & WUI_TK_DAMAGE_ALL) != 0u || wui_tk_rect2f_is_empty(local_rect)) {
         return;
     }
     wui_tk_xform xf = (*s.current_xform_slot < *s.xform_count)
         ? (*s.xforms)[*s.current_xform_slot]
         : wui_tk_xform_identity();
-    wui_tk_vec2f corners[4] = {
-        wui_tk_xform_apply(xf, wui_tk_vec2f_make(local_rect.x, local_rect.y)),
-        wui_tk_xform_apply(xf, wui_tk_vec2f_make(local_rect.x + local_rect.width, local_rect.y)),
-        wui_tk_xform_apply(xf, wui_tk_vec2f_make(local_rect.x + local_rect.width, local_rect.y + local_rect.height)),
-        wui_tk_xform_apply(xf, wui_tk_vec2f_make(local_rect.x, local_rect.y + local_rect.height))
-    };
-    float min_x = corners[0].x;
-    float max_x = corners[0].x;
-    float min_y = corners[0].y;
-    float max_y = corners[0].y;
-    for (int i = 1; i < 4; i++) {
-        if (corners[i].x < min_x) min_x = corners[i].x;
-        if (corners[i].x > max_x) max_x = corners[i].x;
-        if (corners[i].y < min_y) min_y = corners[i].y;
-        if (corners[i].y > max_y) max_y = corners[i].y;
+    wui_tk_rect2f world;
+    if (xf.xx == 0.0f && xf.xy == 0.0f && xf.yx == 0.0f && xf.yy == 0.0f) {
+        world = wui_tk_rect2f_from_minmax(
+            local_rect.x + xf.dx,
+            local_rect.y + xf.dy,
+            (local_rect.x + local_rect.width) + xf.dx,
+            (local_rect.y + local_rect.height) + xf.dy);
+    } else {
+        wui_tk_vec2f corners[4] = {
+            wui_tk_xform_apply(xf, wui_tk_vec2f_make(local_rect.x, local_rect.y)),
+            wui_tk_xform_apply(xf, wui_tk_vec2f_make(local_rect.x + local_rect.width, local_rect.y)),
+            wui_tk_xform_apply(xf, wui_tk_vec2f_make(local_rect.x + local_rect.width, local_rect.y + local_rect.height)),
+            wui_tk_xform_apply(xf, wui_tk_vec2f_make(local_rect.x, local_rect.y + local_rect.height))
+        };
+        float min_x = corners[0].x;
+        float max_x = corners[0].x;
+        float min_y = corners[0].y;
+        float max_y = corners[0].y;
+        for (int i = 1; i < 4; i++) {
+            if (corners[i].x < min_x) min_x = corners[i].x;
+            if (corners[i].x > max_x) max_x = corners[i].x;
+            if (corners[i].y < min_y) min_y = corners[i].y;
+            if (corners[i].y > max_y) max_y = corners[i].y;
+        }
+        world = wui_tk_rect2f_from_minmax(min_x, min_y, max_x, max_y);
     }
-    wui_tk_rect2f world = wui_tk_rect2f_from_minmax(min_x, min_y, max_x, max_y);
     if (*s.current_clip_slot < *s.clip_count) {
         wui_tk_rect2f clip = wui_tk_clip_rect_to_rect2f((*s.clips)[*s.current_clip_slot]);
         world = wui_tk_rect2f_intersect(world, clip);

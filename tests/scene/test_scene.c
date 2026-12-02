@@ -463,6 +463,74 @@ static void test_textured_tracking_fast_commit_and_batch_instances(void) {
     wui_tk_scene_destroy(&scene);
 }
 
+static void test_damage_containment_fast_path(void) {
+    wui_tk_damage dmg;
+    wui_tk_damage_reset(&dmg);
+
+    wui_tk_rect2i r0 = wui_tk_rect2i_make(10, 10, 100, 100);
+    wui_tk_rect2i r1 = wui_tk_rect2i_make(200, 10, 100, 100);
+    wui_tk_damage_add(&dmg, r0);
+    wui_tk_damage_add(&dmg, r1);
+    assert(dmg.count == 2);
+
+    /* Enclosed, duplicate, and edge-aligned sub-rectangles leave damage unchanged. */
+    wui_tk_damage_add(&dmg, wui_tk_rect2i_make(20, 20, 30, 30));
+    wui_tk_damage_add(&dmg, r0);
+    wui_tk_damage_add(&dmg, wui_tk_rect2i_make(10, 10, 100, 1));
+    wui_tk_damage_add(&dmg, wui_tk_rect2i_make(250, 50, 50, 60));
+    assert(dmg.count == 2);
+    assert(wui_tk_rect2i_eq(dmg.rects[0], r0));
+    assert(wui_tk_rect2i_eq(dmg.rects[1], r1));
+
+    /* A bridging rectangle still merges both disjoint entries cleanly. */
+    wui_tk_damage_add(&dmg, wui_tk_rect2i_make(110, 50, 90, 10));
+    assert(dmg.count == 1);
+    assert(wui_tk_rect2i_eq(dmg.rects[0], wui_tk_rect2i_make(10, 10, 290, 100)));
+
+    /* Large coordinates near INT32_MAX must not overflow during containment checks. */
+    wui_tk_damage_reset(&dmg);
+    wui_tk_rect2i hi = wui_tk_rect2i_make(INT32_MAX - 20, 0, 20, 20);
+    wui_tk_damage_add(&dmg, hi);
+    wui_tk_damage_add(&dmg, wui_tk_rect2i_make(INT32_MAX - 10, 5, 5, 5));
+    assert(dmg.count == 1);
+    assert(wui_tk_rect2i_eq(dmg.rects[0], hi));
+
+    /* WUI_TK_DAMAGE_ALL short-circuits stream_record_damage while preserving instances. */
+    wui_tk_scene scene = {0};
+    assert(wui_tk_scene_reset(&scene, wui_tk_rect2f_make(0.0f, 0.0f, 400.0f, 300.0f)) == WUI_TK_OK);
+    wui_tk_damage_add_all(&scene.damage);
+    assert(wui_tk_scene_add_rect(
+               &scene, wui_tk_rect2f_make(12.0f, 16.0f, 40.0f, 20.0f),
+               wui_tk_rgb(255, 255, 255), 0.0f, wui_tk_rgba(0, 0, 0, 0), 0.0f,
+               WUI_TK_CORNER_NONE) == WUI_TK_OK);
+    assert(scene.instance_count == 1u);
+    assert(wui_tk_damage_is_all(&scene.damage));
+    assert(scene.damage.count == 0);
+
+    /* Translate-only fast path and scaled general path in stream_record_damage. */
+    assert(wui_tk_scene_reset(&scene, wui_tk_rect2f_make(0.0f, 0.0f, 400.0f, 300.0f)) == WUI_TK_OK);
+    assert(wui_tk_scene_push_xform(&scene, wui_tk_xform_translate(25.0f, 15.0f), true) == WUI_TK_OK);
+    assert(wui_tk_scene_add_rect(
+               &scene, wui_tk_rect2f_make(5.0f, 10.0f, 20.0f, 30.0f),
+               wui_tk_rgb(255, 255, 255), 0.0f, wui_tk_rgba(0, 0, 0, 0), 0.0f,
+               WUI_TK_CORNER_NONE) == WUI_TK_OK);
+    assert(wui_tk_scene_pop_xform(&scene) == WUI_TK_OK);
+    assert(scene.damage.count == 1);
+    assert(wui_tk_rect2i_eq(scene.damage.rects[0], wui_tk_rect2i_make(30, 25, 20, 30)));
+
+    assert(wui_tk_scene_reset(&scene, wui_tk_rect2f_make(0.0f, 0.0f, 400.0f, 300.0f)) == WUI_TK_OK);
+    assert(wui_tk_scene_push_xform(&scene, wui_tk_xform_scale(2.0f, 2.0f), true) == WUI_TK_OK);
+    assert(wui_tk_scene_add_rect(
+               &scene, wui_tk_rect2f_make(10.0f, 10.0f, 20.0f, 15.0f),
+               wui_tk_rgb(255, 255, 255), 0.0f, wui_tk_rgba(0, 0, 0, 0), 0.0f,
+               WUI_TK_CORNER_NONE) == WUI_TK_OK);
+    assert(wui_tk_scene_pop_xform(&scene) == WUI_TK_OK);
+    assert(scene.damage.count == 1);
+    assert(wui_tk_rect2i_eq(scene.damage.rects[0], wui_tk_rect2i_make(20, 20, 40, 30)));
+
+    wui_tk_scene_destroy(&scene);
+}
+
 int main(void) {
     test_xform_zero_init();
     test_palette_presets_and_validation();
@@ -471,6 +539,7 @@ int main(void) {
     test_anim_table_and_meter_ballistics();
     test_scene_and_slice_commit_translated();
     test_textured_tracking_fast_commit_and_batch_instances();
+    test_damage_containment_fast_path();
     printf("test_scene: all assertions passed\n");
     return 0;
 }

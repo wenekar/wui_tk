@@ -1308,6 +1308,201 @@ static void test_measure_text_does_not_pack_atlas(void) {
     wui_tk_font_system_destroy(sys);
 }
 
+static void test_word_shape_cache_hit_invalidation_and_filter(void) {
+    wui_tk_font_system_desc desc = {
+        .flags = WUI_TK_FONT_SYS_DISABLE_SYSTEM_FONTS,
+        .aa_mode = WUI_TK_FONT_AA_GRAYSCALE,
+    };
+    wui_tk_font_system *sys = wui_tk_font_system_create(&desc);
+    assert(sys != NULL);
+    assert(sys->word_cache == NULL);
+
+    /* Fallback 5x7 shaping (no TTF attached) must never populate the word cache. */
+    wui_tk_shaped_glyph fb[32];
+    uint32_t fb_n = 0u;
+    for (int i = 0; i < 4; i++) {
+        assert(wui_tk_font_shape_run(
+            sys, WUI_TK_FONT_REGULAR, 16.0f, wui_tk_vec2f_make(0.0f, 0.0f),
+            WUI_TK_LIT("Fallback5x7"), 0.0f, fb, 32u, &fb_n, NULL) == WUI_TK_OK);
+        assert(fb_n == 11u);
+    }
+    assert(sys->word_cache != NULL);
+    assert(sys->word_cache->glyph_used == 0u);
+    assert(sys->word_cache->key_used == 0u);
+    assert(sys->word_cache->hit_count == 0u);
+
+    const char *reg_path = inter_regular_path(NULL);
+    if (reg_path == NULL) {
+        wui_tk_font_system_destroy(sys);
+        return;
+    }
+
+    uint64_t se_before_add = sys->shape_epoch;
+    assert(wui_tk_font_add_file(
+        sys, WUI_TK_FONT_REGULAR, wui_tk_cstr(reg_path), NULL, NULL) == WUI_TK_OK);
+    assert(sys->shape_epoch == se_before_add + 1u);
+
+    /* (a) 2-hit promotion filter + bit-exact ASCII/kerning/UTF-8 shaping hits. */
+    wui_tk_str sample = WUI_TK_LIT("AVATAR To Wave caf\xC3\xA9 na\xC3\xAFve");
+    wui_tk_shaped_glyph g1[64], g2[64], g3[64];
+    uint32_t n1 = 0u, n2 = 0u, n3 = 0u;
+    wui_tk_text_bounds b1 = {0}, b2 = {0}, b3 = {0};
+
+    /* 1st encounter: records seen tags only; does not pollute pools. */
+    assert(wui_tk_font_shape_run(
+        sys, WUI_TK_FONT_REGULAR, 16.0f, wui_tk_vec2f_make(0.0f, 0.0f),
+        sample, 0.0f, g1, 64u, &n1, &b1) == WUI_TK_OK);
+    assert(n1 > 0u);
+    assert(sys->word_cache->hit_count == 0u);
+    assert(sys->word_cache->glyph_used == 0u);
+    assert(sys->word_cache->key_used == 0u);
+
+    /* Transient 1-shot words ("101", "102", "103") never enter key_pool, while repeated "Frame" does. */
+    const char *frames[3] = { "Frame 101", "Frame 102", "Frame 103" };
+    for (int f = 0; f < 3; f++) {
+        wui_tk_shaped_glyph fg[16];
+        uint32_t fn = 0u;
+        assert(wui_tk_font_shape_run(
+            sys, WUI_TK_FONT_REGULAR, 16.0f, wui_tk_vec2f_make(0.0f, 0.0f),
+            wui_tk_cstr(frames[f]), 0.0f, fg, 16u, &fn, NULL) == WUI_TK_OK);
+        assert(fn == 9u);
+    }
+    assert(sys->word_cache->hit_count == 1u);
+    assert(sys->word_cache->key_used == 5u);
+
+    /* 2nd encounter of sample: promotes all 5 words without hitting yet. */
+    assert(wui_tk_font_shape_run(
+        sys, WUI_TK_FONT_REGULAR, 16.0f, wui_tk_vec2f_make(0.0f, 0.0f),
+        sample, 0.0f, g2, 64u, &n2, &b2) == WUI_TK_OK);
+    assert(n2 == n1);
+    assert(memcmp(g2, g1, (size_t)n1 * sizeof(g1[0])) == 0);
+    assert(memcmp(&b2, &b1, sizeof(b1)) == 0);
+    assert(sys->word_cache->hit_count == 1u);
+    assert(sys->word_cache->glyph_used > 5u);
+    assert(sys->word_cache->key_used > 5u);
+
+    /* 3rd encounter of sample: hits all 5 cached words bit-for-bit identically. */
+    assert(wui_tk_font_shape_run(
+        sys, WUI_TK_FONT_REGULAR, 16.0f, wui_tk_vec2f_make(0.0f, 0.0f),
+        sample, 0.0f, g3, 64u, &n3, &b3) == WUI_TK_OK);
+    assert(n3 == n1);
+    assert(memcmp(g3, g1, (size_t)n1 * sizeof(g1[0])) == 0);
+    assert(memcmp(&b3, &b1, sizeof(b1)) == 0);
+    assert(sys->word_cache->hit_count == 6u);
+
+    /* Size invariance: shaping sample at 20px hits the same reference-size entries bit-identically. */
+    wui_tk_shaped_glyph g20[64], g20_ref[64];
+    uint32_t n20 = 0u, n20_ref = 0u;
+    wui_tk_text_bounds b20 = {0}, b20_ref = {0};
+    assert(wui_tk_font_shape_run(
+        sys, WUI_TK_FONT_REGULAR, 20.0f, wui_tk_vec2f_make(0.0f, 0.0f),
+        sample, 0.0f, g20, 64u, &n20, &b20) == WUI_TK_OK);
+    assert(sys->word_cache->hit_count == 11u);
+
+    wui_tk_font_system *ref_sys = wui_tk_font_system_create(&desc);
+    assert(ref_sys != NULL);
+    assert(wui_tk_font_add_file(
+        ref_sys, WUI_TK_FONT_REGULAR, wui_tk_cstr(reg_path), NULL, NULL) == WUI_TK_OK);
+    assert(wui_tk_font_shape_run(
+        ref_sys, WUI_TK_FONT_REGULAR, 20.0f, wui_tk_vec2f_make(0.0f, 0.0f),
+        sample, 0.0f, g20_ref, 64u, &n20_ref, &b20_ref) == WUI_TK_OK);
+    assert(n20 == n20_ref);
+    assert(memcmp(&b20, &b20_ref, sizeof(b20)) == 0);
+    for (uint32_t i = 0u; i < n20; i++) {
+        assert(g20[i].glyph_index == g20_ref[i].glyph_index);
+        assert(g20[i].codepoint == g20_ref[i].codepoint);
+        assert(g20[i].byte_offset == g20_ref[i].byte_offset);
+        assert(g20[i].cluster == g20_ref[i].cluster);
+        assert(g20[i].advance_x == g20_ref[i].advance_x);
+        assert(g20[i].offset_x == g20_ref[i].offset_x);
+        assert(g20[i].offset_y == g20_ref[i].offset_y);
+        assert(g20[i].quad.x == g20_ref[i].quad.x);
+        assert(g20[i].quad.y == g20_ref[i].quad.y);
+        assert(g20[i].quad.width == g20_ref[i].quad.width);
+        assert(g20[i].quad.height == g20_ref[i].quad.height);
+    }
+    wui_tk_font_system_destroy(ref_sys);
+
+    /* CRLF handling: words adjacent to '\r' skip cache cleanly without corruption. */
+    wui_tk_shaped_glyph cr_g[32];
+    uint32_t cr_n = 0u;
+    for (int i = 0; i < 3; i++) {
+        assert(wui_tk_font_shape_run(
+            sys, WUI_TK_FONT_REGULAR, 16.0f, wui_tk_vec2f_make(0.0f, 0.0f),
+            WUI_TK_LIT("AVATAR\r\nWave"), 0.0f, cr_g, 32u, &cr_n, NULL) == WUI_TK_OK);
+        assert(cr_n == 10u);
+    }
+
+    /* (c) DPR, hinting, and AA mode changes must not invalidate shape_epoch or cached words. */
+    uint64_t se_stable = sys->shape_epoch;
+    uint32_t hits_before_cfg = sys->word_cache->hit_count;
+    wui_tk_font_system_set_dpr(sys, 2.0f);
+    wui_tk_font_set_hint_style(sys, WUI_TK_FONT_HINT_SLIGHT);
+    wui_tk_font_set_aa_mode(sys, WUI_TK_FONT_AA_RGB);
+    assert(sys->shape_epoch == se_stable);
+    assert(wui_tk_font_shape_run(
+        sys, WUI_TK_FONT_REGULAR, 16.0f, wui_tk_vec2f_make(0.0f, 0.0f),
+        sample, 0.0f, g3, 64u, &n3, &b3) == WUI_TK_OK);
+    assert(sys->word_cache->hit_count == hits_before_cfg + 5u);
+    wui_tk_font_system_set_dpr(sys, 1.0f);
+    wui_tk_font_set_aa_mode(sys, WUI_TK_FONT_AA_GRAYSCALE);
+
+    /* (b) Invalidation on enable_system_fallback, add_file, and clear. */
+    uint64_t se = sys->shape_epoch;
+    uint32_t hits = sys->word_cache->hit_count;
+    assert(wui_tk_font_enable_system_fallback(sys, WUI_TK_FONT_REGULAR, 400u) == WUI_TK_OK);
+    assert(sys->shape_epoch == se + 1u);
+    assert(wui_tk_font_shape_run(
+        sys, WUI_TK_FONT_REGULAR, 16.0f, wui_tk_vec2f_make(0.0f, 0.0f),
+        sample, 0.0f, g3, 64u, &n3, &b3) == WUI_TK_OK);
+    assert(sys->word_cache->shape_epoch == sys->shape_epoch);
+    assert(sys->word_cache->hit_count == hits);
+    assert(sys->word_cache->glyph_used == 0u);
+    assert(wui_tk_font_shape_run(
+        sys, WUI_TK_FONT_REGULAR, 16.0f, wui_tk_vec2f_make(0.0f, 0.0f),
+        sample, 0.0f, g3, 64u, &n3, &b3) == WUI_TK_OK);
+    assert(wui_tk_font_shape_run(
+        sys, WUI_TK_FONT_REGULAR, 16.0f, wui_tk_vec2f_make(0.0f, 0.0f),
+        sample, 0.0f, g3, 64u, &n3, &b3) == WUI_TK_OK);
+    assert(sys->word_cache->hit_count == hits + 5u);
+
+    se = sys->shape_epoch;
+    hits = sys->word_cache->hit_count;
+    assert(wui_tk_font_add_file(
+        sys, WUI_TK_FONT_REGULAR, wui_tk_cstr(reg_path), NULL, NULL) == WUI_TK_OK);
+    assert(sys->shape_epoch == se + 1u);
+    assert(wui_tk_font_shape_run(
+        sys, WUI_TK_FONT_REGULAR, 16.0f, wui_tk_vec2f_make(0.0f, 0.0f),
+        sample, 0.0f, g3, 64u, &n3, &b3) == WUI_TK_OK);
+    assert(sys->word_cache->hit_count == hits);
+    assert(sys->word_cache->glyph_used == 0u);
+
+    se = sys->shape_epoch;
+    wui_tk_font_system_clear(sys);
+    assert(sys->shape_epoch == se + 1u);
+
+    /* (d) Missing / unmapped glyphs in a TTF-backed role must never enter the cache,
+     * and discarding missing glyphs advances shape_epoch. */
+    assert(wui_tk_font_add_file(
+        sys, WUI_TK_FONT_REGULAR, wui_tk_cstr(reg_path), NULL, NULL) == WUI_TK_OK);
+    for (int i = 0; i < 4; i++) {
+        wui_tk_shaped_glyph mg[16];
+        uint32_t mn = 0u;
+        assert(wui_tk_font_shape_run(
+            sys, WUI_TK_FONT_REGULAR, 16.0f, wui_tk_vec2f_make(0.0f, 0.0f),
+            WUI_TK_LIT("Hi\xF3\xBF\xBF\xBD"), 0.0f, mg, 16u, &mn, NULL) == WUI_TK_OK);
+        assert(mn == 3u);
+    }
+    assert(sys->word_cache->glyph_used == 0u);
+    assert(sys->word_cache->key_used == 0u);
+
+    se = sys->shape_epoch;
+    assert(wui_tk_font_discard_missing_glyphs(sys));
+    assert(sys->shape_epoch == se + 1u);
+
+    wui_tk_font_system_destroy(sys);
+}
+
 int main(void) {
     test_font5x7_zero_ttf_fallback();
     test_poisoned_empty_slices();
@@ -1321,6 +1516,7 @@ int main(void) {
     test_atlas_grow_epoch_and_uv_rescale();
     test_mmap_and_face_deduplication();
     test_measure_text_does_not_pack_atlas();
+    test_word_shape_cache_hit_invalidation_and_filter();
     test_glyph_intern_expand_and_epoch();
     test_cell_font_settings_and_size();
     test_cell_font_instance_cache_and_draw();

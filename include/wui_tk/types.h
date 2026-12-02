@@ -150,11 +150,28 @@ WUI_TK_EXPORT bool wui_tk_grow(void *buf, uint32_t *cap, uint32_t need, size_t e
  * Returns false when need is negative, allocation fails, or capacity overflows int / size_t. */
 WUI_TK_EXPORT bool wui_tk_grow_i32(void *buf, int *cap, int need, size_t elem);
 
+/* Returns true immediately when *cap is at least need; otherwise calls wui_tk_grow(). */
+static inline bool wui_tk_grow_fast(void *buf, uint32_t *cap, uint32_t need, size_t elem) {
+    if (buf && cap && need <= *cap) {
+        return true;
+    }
+    return wui_tk_grow(buf, cap, need, elem);
+}
+
+/* Returns true immediately when need is non-negative and at most *cap;
+ * otherwise calls wui_tk_grow_i32(). */
+static inline bool wui_tk_grow_i32_fast(void *buf, int *cap, int need, size_t elem) {
+    if (buf && cap && need >= 0 && need <= *cap) {
+        return true;
+    }
+    return wui_tk_grow_i32(buf, cap, need, elem);
+}
+
 #define WUI_TK_GROW(arr, cap, need) \
-    wui_tk_grow(&(arr), &(cap), (need), sizeof(*(arr)))
+    wui_tk_grow_fast(&(arr), &(cap), (need), sizeof(*(arr)))
 
 #define WUI_TK_GROW_I32(arr, cap, need) \
-    wui_tk_grow_i32(&(arr), &(cap), (need), sizeof(*(arr)))
+    wui_tk_grow_i32_fast(&(arr), &(cap), (need), sizeof(*(arr)))
 
 #ifdef __cplusplus
 }

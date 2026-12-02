@@ -1215,6 +1215,7 @@ static uint32_t open_system_fallback_source_locked(wui_tk_font_system *sys, uint
         return 0u;
     }
     sys->source_count++;
+    sys->shape_epoch++;
     return slot_idx;
 }
 
@@ -1362,6 +1363,7 @@ wui_tk_font_system *wui_tk_font_system_create(const wui_tk_font_system_desc *des
     sys->hint_style = desc ? desc->hint_style : (uint32_t)WUI_TK_FONT_HINT_AUTO;
     sys->aa_mode = desc ? desc->aa_mode : (uint32_t)WUI_TK_FONT_AA_AUTO;
     sys->epoch = 1u;
+    sys->shape_epoch = 1u;
     sys->next_generation = 1u;
     atomic_init(&sys->grid_slots, NULL);
     atomic_init(&sys->parallel_mode, false);
@@ -1424,6 +1426,8 @@ void wui_tk_font_system_destroy(wui_tk_font_system *sys) {
     free(sys->scratch_faces);
     free(sys->scratch_word);
     free(sys->scratch_glyphs);
+    free(sys->word_cache);
+    sys->word_cache = NULL;
     wui_tk_raster_bitmap_destroy(&sys->scratch_bm);
     wui_tk_atlas_destroy(&sys->atlas);
 
@@ -1443,6 +1447,7 @@ void wui_tk_font_system_clear(wui_tk_font_system *sys) {
     clear_all_sources_locked(sys);
     wui_tk_atlas_reset(&sys->atlas);
     sys->epoch++;
+    sys->shape_epoch++;
     wui_tk_font_mutex_unlock(&sys->mutex);
 }
 
@@ -1602,6 +1607,7 @@ static wui_tk_status font_register_blob_locked(
     role_chain_clear_buckets(chain);
     wui_tk_grid_cache_clear(sys);
     sys->epoch++;
+    sys->shape_epoch++;
 
     if (out_face) {
         out_face->index = src->slot_index;
@@ -1685,6 +1691,7 @@ wui_tk_status wui_tk_font_enable_system_fallback(wui_tk_font_system *sys, uint32
     sys->roles[role].system_fallback_enabled = true;
     sys->roles[role].system_fallback_weight = weight > 0u ? weight : 400u;
     sys->epoch++;
+    sys->shape_epoch++;
     wui_tk_font_mutex_unlock(&sys->mutex);
     return WUI_TK_OK;
 }
@@ -1758,31 +1765,63 @@ float wui_tk_font_baseline(wui_tk_font_system *sys, uint32_t role, float size_px
     return base;
 }
 
-static uint32_t decode_utf8_stream_locked(wui_tk_font_system *sys, wui_tk_str utf8) {
+static uint32_t decode_utf8_stream_locked(
+    wui_tk_font_system *sys, wui_tk_str utf8, bool *out_has_cr) {
+    if (out_has_cr) {
+        *out_has_cr = false;
+    }
     if (wui_tk_str_is_empty(utf8)) {
         return 0u;
     }
+    if (utf8.len >= (size_t)UINT32_MAX) {
+        return UINT32_MAX;
+    }
+    uint32_t max_cps = (uint32_t)utf8.len;
+    if (!WUI_TK_GROW(sys->scratch_cps, sys->scratch_cps_cap, max_cps) ||
+        !WUI_TK_GROW(sys->scratch_bytes, sys->scratch_bytes_cap, max_cps) ||
+        !WUI_TK_GROW(sys->scratch_faces, sys->scratch_faces_cap, max_cps)) {
+        return UINT32_MAX;
+    }
+    uint32_t *cps = sys->scratch_cps;
+    uint32_t *bytes = sys->scratch_bytes;
+    uint32_t *faces = sys->scratch_faces;
+    const uint8_t *data = (const uint8_t *)utf8.data;
+    size_t len = utf8.len;
+    bool has_cr = false;
     uint32_t count = 0u;
     size_t pos = 0u;
-    while (pos < utf8.len) {
-        if (!WUI_TK_GROW(sys->scratch_cps, sys->scratch_cps_cap, count + 1u) ||
-            !WUI_TK_GROW(sys->scratch_bytes, sys->scratch_bytes_cap, count + 1u) ||
-            !WUI_TK_GROW(sys->scratch_faces, sys->scratch_faces_cap, count + 1u)) {
-            return UINT32_MAX;
+    while (pos < len) {
+        uint8_t b = data[pos];
+        if (b < 0x80u) {
+            if (b != (uint8_t)'\r') {
+                cps[count] = (uint32_t)b;
+                bytes[count] = (uint32_t)pos;
+                faces[count] = 0u;
+                count++;
+            } else {
+                has_cr = true;
+            }
+            pos++;
+            continue;
         }
         uint32_t cp = 0u;
-        int n = wui_tk_utf8_decode_one(wui_tk_str_slice(utf8, pos, utf8.len), &cp);
+        int n = wui_tk_utf8_decode_one(wui_tk_str_slice(utf8, pos, len), &cp);
         if (n <= 0) {
             cp = 0xFFFDu;
             n = 1;
         }
         if (cp != (uint32_t)'\r') {
-            sys->scratch_cps[count] = cp;
-            sys->scratch_bytes[count] = (uint32_t)pos;
-            sys->scratch_faces[count] = 0u;
+            cps[count] = cp;
+            bytes[count] = (uint32_t)pos;
+            faces[count] = 0u;
             count++;
+        } else {
+            has_cr = true;
         }
         pos += (size_t)n;
+    }
+    if (out_has_cr) {
+        *out_has_cr = has_cr;
     }
     return count;
 }
@@ -1895,11 +1934,120 @@ static void bucket_ensure_space_locked(
     bucket->space_advance_ready = true;
 }
 
+static uint64_t word_cache_hash(uint32_t role, const uint8_t *bytes, uint32_t len) {
+    uint64_t h = WUI_TK_FNV1A64_BASIS ^ (uint64_t)role;
+    h *= WUI_TK_FNV1A64_PRIME;
+    for (uint32_t i = 0u; i < len; i++) {
+        h ^= (uint64_t)bytes[i];
+        h *= WUI_TK_FNV1A64_PRIME;
+    }
+    h ^= h >> 33;
+    h *= UINT64_C(0xFF51AFD7ED558CCD);
+    h ^= h >> 33;
+    return h;
+}
+
+static void word_cache_reset(wui_tk_word_shape_cache *cache, uint64_t shape_epoch, bool clear_seen) {
+    cache->shape_epoch = shape_epoch;
+    cache->key_used = 0u;
+    cache->glyph_used = 0u;
+    memset(cache->slots, 0, sizeof(cache->slots));
+    memset(cache->lru_bits, 0, sizeof(cache->lru_bits));
+    if (clear_seen) {
+        memset(cache->seen_tag, 0, sizeof(cache->seen_tag));
+    }
+}
+
 static bool shape_word_range_locked(
     wui_tk_font_system *sys, uint32_t role, wui_tk_size_bucket *bucket,
+    wui_tk_str utf8, uint32_t total_cp_count, bool has_cr,
     uint32_t start, uint32_t end, uint32_t *out_tmp_count) {
     uint32_t tmp_count = 0u;
     *out_tmp_count = 0u;
+
+    uint32_t cp_count = end - start;
+    uint32_t byte_start = sys->scratch_bytes[start];
+    uint32_t byte_end = (end < total_cp_count) ? sys->scratch_bytes[end] : (uint32_t)utf8.len;
+    uint32_t key_len = byte_end > byte_start ? (byte_end - byte_start) : 0u;
+    const uint8_t *word_bytes = (const uint8_t *)utf8.data + byte_start;
+    bool cache_eligible = cp_count > 0u && cp_count <= WUI_TK_WORD_CACHE_MAX_CPS &&
+                          key_len > 0u && key_len <= WUI_TK_WORD_CACHE_MAX_KEY_LEN &&
+                          role < WUI_TK_FONT_ROLE_COUNT;
+    if (cache_eligible && has_cr && memchr(word_bytes, '\r', key_len) != NULL) {
+        cache_eligible = false;
+    }
+
+    wui_tk_word_shape_cache *cache = NULL;
+    uint64_t hash = 0u;
+    uint32_t set_idx = 0u;
+    uint32_t slot_base = 0u;
+
+    if (cache_eligible) {
+        cache = sys->word_cache;
+        if (!cache) {
+            cache = (wui_tk_word_shape_cache *)calloc(1u, sizeof(*cache));
+            if (cache) {
+                cache->shape_epoch = sys->shape_epoch;
+                sys->word_cache = cache;
+            }
+        }
+        if (cache) {
+            if (cache->shape_epoch != sys->shape_epoch) {
+                word_cache_reset(cache, sys->shape_epoch, true);
+            }
+            hash = word_cache_hash(role, word_bytes, key_len);
+            set_idx = (uint32_t)(hash & (WUI_TK_WORD_CACHE_SETS - 1u));
+            slot_base = set_idx * WUI_TK_WORD_CACHE_WAYS;
+            for (uint32_t way = 0u; way < WUI_TK_WORD_CACHE_WAYS; way++) {
+                const wui_tk_word_cache_slot *sl = &cache->slots[slot_base + way];
+                if (sl->glyph_count > 0u &&
+                    sl->hash == hash &&
+                    sl->role == (uint8_t)role &&
+                    sl->key_len == (uint8_t)key_len &&
+                    sl->cp_count == (uint8_t)cp_count &&
+                    memcmp(cache->key_pool + sl->key_off, word_bytes, key_len) == 0) {
+                    uint32_t gn = (uint32_t)sl->glyph_count;
+                    if (!WUI_TK_GROW(sys->scratch_word, sys->scratch_word_cap, gn)) {
+                        return false;
+                    }
+                    cache->lru_bits[set_idx] = (uint8_t)(way ^ 1u);
+                    cache->hit_count++;
+                    const wui_tk_word_cache_glyph *cg = cache->glyph_pool + sl->glyph_off;
+                    wui_tk_word_glyph_tmp *dst = sys->scratch_word;
+                    uint32_t last_src_idx = 0u;
+                    float layout_scale = 0.0f;
+                    for (uint32_t k = 0u; k < gn; k++) {
+                        uint32_t src_idx = (uint32_t)cg[k].source_idx;
+                        if (src_idx != last_src_idx) {
+                            const wui_tk_font_source *src = &sys->sources[src_idx - 1u];
+                            float unit_scale = wui_tk_font_unit_scale(
+                                sys, role, src, bucket->scaled_size_px);
+                            layout_scale = unit_scale * (float)src->units_per_em /
+                                           (float)WUI_TK_FONT_REF_SIZE_PX;
+                            last_src_idx = src_idx;
+                        }
+                        uint32_t cp_rel = (uint32_t)(cg[k].rel_and_flags & 0x7Fu);
+                        uint32_t cp_idx = start + (cp_rel < cp_count ? cp_rel : 0u);
+                        wui_tk_word_glyph_tmp *wt = &dst[k];
+                        wt->source_idx = src_idx;
+                        wt->glyph_index = (uint32_t)cg[k].glyph_index;
+                        wt->codepoint = sys->scratch_cps[cp_idx];
+                        wt->byte_offset = sys->scratch_bytes[cp_idx];
+                        wt->cluster = cp_idx;
+                        wt->advance_x = ((float)cg[k].x_advance_26 / 64.0f) * layout_scale;
+                        wt->x_offset = ((float)cg[k].x_offset_26 / 64.0f) * layout_scale;
+                        wt->y_offset = ((float)cg[k].y_offset_26 / 64.0f) * layout_scale;
+                        wt->center_on_line = (cg[k].rel_and_flags & 0x80u) != 0u;
+                    }
+                    *out_tmp_count = gn;
+                    return true;
+                }
+            }
+        }
+    }
+
+    wui_tk_word_cache_glyph stage[WUI_TK_WORD_CACHE_MAX_GLYPHS];
+    bool can_cache_result = cache != NULL;
 
     for (uint32_t i = start; i < end; i++) {
         uint32_t cp = sys->scratch_cps[i];
@@ -1958,6 +2106,27 @@ static bool shape_word_range_locked(
                     uint32_t cp = sys->scratch_cps[cp_idx];
                     bool col = center_on_line || wui_tk_icon_is_pua(cp);
 
+                    if (can_cache_result) {
+                        uint32_t cp_rel = cp_idx - start;
+                        if (tmp_count < WUI_TK_WORD_CACHE_MAX_GLYPHS &&
+                            src_idx <= 255u &&
+                            sg->glyph_index > 0u && sg->glyph_index <= 65535u &&
+                            cp_rel < 128u &&
+                            sg->x_advance_26 >= INT16_MIN && sg->x_advance_26 <= INT16_MAX &&
+                            sg->x_offset_26 >= INT16_MIN && sg->x_offset_26 <= INT16_MAX &&
+                            sg->y_offset_26 >= INT16_MIN && sg->y_offset_26 <= INT16_MAX) {
+                            wui_tk_word_cache_glyph *cg = &stage[tmp_count];
+                            cg->glyph_index = (uint16_t)sg->glyph_index;
+                            cg->source_idx = (uint8_t)src_idx;
+                            cg->rel_and_flags = (uint8_t)(cp_rel | (col ? 0x80u : 0u));
+                            cg->x_advance_26 = (int16_t)sg->x_advance_26;
+                            cg->x_offset_26 = (int16_t)sg->x_offset_26;
+                            cg->y_offset_26 = (int16_t)sg->y_offset_26;
+                        } else {
+                            can_cache_result = false;
+                        }
+                    }
+
                     wui_tk_word_glyph_tmp *wt = &sys->scratch_word[tmp_count++];
                     wt->source_idx = src_idx;
                     wt->glyph_index = sg->glyph_index;
@@ -1974,7 +2143,8 @@ static bool shape_word_range_locked(
             }
         }
 
-        /* Emergency 5x7 fallback path (source_idx == 0). */
+        /* Emergency 5x7 fallback path (source_idx == 0); never cached so fallback re-probes. */
+        can_cache_result = false;
         if (!WUI_TK_GROW(sys->scratch_word, sys->scratch_word_cap, tmp_count + run_len)) {
             return false;
         }
@@ -1994,6 +2164,52 @@ static bool shape_word_range_locked(
             wt->center_on_line = wui_tk_icon_is_pua(cp);
         }
         run_start = run_end;
+    }
+
+    if (can_cache_result && tmp_count > 0u) {
+        /* Resolving a system fallback source during the miss loop advances shape_epoch,
+         * so purge stale entries before applying the 2-hit promotion filter. */
+        if (cache->shape_epoch != sys->shape_epoch) {
+            word_cache_reset(cache, sys->shape_epoch, true);
+        }
+        uint32_t seen_idx = (uint32_t)((hash >> 16) & (WUI_TK_WORD_CACHE_SEEN_SLOTS - 1u));
+        uint16_t tag = (uint16_t)(hash >> 32);
+        if (tag == 0u) {
+            tag = 1u;
+        }
+        if (cache->seen_tag[seen_idx] != tag) {
+            cache->seen_tag[seen_idx] = tag;
+        } else {
+            if ((uint32_t)cache->key_used + key_len > WUI_TK_WORD_CACHE_KEY_POOL ||
+                (uint32_t)cache->glyph_used + tmp_count > WUI_TK_WORD_CACHE_GLYPH_POOL) {
+                word_cache_reset(cache, sys->shape_epoch, false);
+            }
+            uint32_t way = 0u;
+            if (cache->slots[slot_base].glyph_count == 0u) {
+                way = 0u;
+            } else if (cache->slots[slot_base + 1u].glyph_count == 0u) {
+                way = 1u;
+            } else {
+                way = (uint32_t)(cache->lru_bits[set_idx] & 1u);
+            }
+            uint16_t key_off = cache->key_used;
+            uint16_t glyph_off = cache->glyph_used;
+            memcpy(cache->key_pool + key_off, word_bytes, key_len);
+            memcpy(cache->glyph_pool + glyph_off, stage,
+                   (size_t)tmp_count * sizeof(wui_tk_word_cache_glyph));
+            cache->key_used = (uint16_t)(key_off + key_len);
+            cache->glyph_used = (uint16_t)(glyph_off + tmp_count);
+
+            wui_tk_word_cache_slot *sl = &cache->slots[slot_base + way];
+            sl->hash = hash;
+            sl->key_off = key_off;
+            sl->glyph_off = glyph_off;
+            sl->role = (uint8_t)role;
+            sl->key_len = (uint8_t)key_len;
+            sl->glyph_count = (uint8_t)tmp_count;
+            sl->cp_count = (uint8_t)cp_count;
+            cache->lru_bits[set_idx] = (uint8_t)(way ^ 1u);
+        }
     }
 
     *out_tmp_count = tmp_count;
@@ -2036,7 +2252,8 @@ static wui_tk_status font_layout_locked(
         return WUI_TK_OK;
     }
 
-    uint32_t cp_count = decode_utf8_stream_locked(sys, utf8);
+    bool has_cr = false;
+    uint32_t cp_count = decode_utf8_stream_locked(sys, utf8, &has_cr);
     if (cp_count == UINT32_MAX) {
         return WUI_TK_ERR_OUT_OF_MEMORY;
     }
@@ -2150,7 +2367,8 @@ static wui_tk_status font_layout_locked(
         }
 
         uint32_t word_glyph_count = 0u;
-        if (!shape_word_range_locked(sys, role, bucket, i, word_end, &word_glyph_count)) {
+        if (!shape_word_range_locked(sys, role, bucket, utf8, cp_count, has_cr,
+                                     i, word_end, &word_glyph_count)) {
             return WUI_TK_ERR_OUT_OF_MEMORY;
         }
 
@@ -2207,7 +2425,10 @@ static wui_tk_status font_layout_locked(
             float raw_line_y = origin.y + (float)line_idx * line_h - wt->y_offset;
             float line_top = snap_device_px(raw_line_y, sys->dpr);
             double dev_x = (double)pen_x * (double)sys->dpr;
-            int64_t q_step = (int64_t)llround(dev_x * 4.0);
+            double q_scaled = dev_x * 4.0;
+            int64_t q_step = q_scaled >= 0.0
+                ? (int64_t)(q_scaled + 0.5)
+                : -(int64_t)(-q_scaled + 0.5);
             int64_t dev_int = (q_step >= 0) ? (q_step / 4) : -((-q_step + 3) / 4);
             uint8_t phase = (uint8_t)(q_step - dev_int * 4);
             float aligned_pen_x = (float)dev_int / sys->dpr;
@@ -2564,29 +2785,197 @@ wui_tk_status wui_tk_font_word_break(
     return WUI_TK_OK;
 }
 
-static wui_tk_instance instance_from_shaped_glyph(const wui_tk_shaped_glyph *g, wui_tk_color color) {
-    wui_tk_instance inst;
-    memset(&inst, 0, sizeof(inst));
-    uint8_t corner_mode = 0u;
-    if ((g->flags & WUI_TK_GLYPH_COLOR) != 0u) {
-        corner_mode = 1u;
-    } else if ((g->flags & WUI_TK_GLYPH_SUBPX) != 0u) {
-        corner_mode = 2u;
+static int32_t font_floor_i32(float v) {
+    int32_t i = (int32_t)v;
+    return v < (float)i ? (i - 1) : i;
+}
+
+static int32_t font_ceil_i32(float v) {
+    int32_t i = (int32_t)v;
+    return v > (float)i ? (i + 1) : i;
+}
+
+static void font_record_glyph_damage(
+    wui_tk_damage *damage,
+    const wui_tk_xform *xforms, uint32_t xform_count, uint32_t current_xform_slot,
+    const wui_tk_clip_rect *clips, uint32_t clip_count, uint32_t current_clip_slot,
+    wui_tk_rect2f local_rect) {
+    if ((damage->flags & WUI_TK_DAMAGE_ALL) != 0u || wui_tk_rect2f_is_empty(local_rect)) {
+        return;
     }
-    inst.x = g->quad.x;
-    inst.y = g->quad.y;
-    inst.width = g->quad.width;
-    inst.height = g->quad.height;
-    inst.uv_min_x = g->uv_min_x;
-    inst.uv_min_y = g->uv_min_y;
-    inst.uv_max_x = g->uv_max_x;
-    inst.uv_max_y = g->uv_max_y;
-    inst.fill_from = color;
-    inst.fill_to = color;
-    inst.kind_and_corners = wui_tk_pack_kind_and_corners(WUI_TK_PRIM_GLYPH, corner_mode);
-    inst.easing_and_texture = wui_tk_pack_easing_and_texture(
+    wui_tk_xform xf = (current_xform_slot < xform_count)
+        ? xforms[current_xform_slot]
+        : wui_tk_xform_identity();
+    wui_tk_rect2f world;
+    if (xf.xx == 0.0f && xf.xy == 0.0f && xf.yx == 0.0f && xf.yy == 0.0f) {
+        world = wui_tk_rect2f_from_minmax(
+            local_rect.x + xf.dx,
+            local_rect.y + xf.dy,
+            (local_rect.x + local_rect.width) + xf.dx,
+            (local_rect.y + local_rect.height) + xf.dy);
+    } else {
+        wui_tk_vec2f corners[4] = {
+            wui_tk_xform_apply(xf, wui_tk_vec2f_make(local_rect.x, local_rect.y)),
+            wui_tk_xform_apply(xf, wui_tk_vec2f_make(local_rect.x + local_rect.width, local_rect.y)),
+            wui_tk_xform_apply(xf, wui_tk_vec2f_make(local_rect.x + local_rect.width, local_rect.y + local_rect.height)),
+            wui_tk_xform_apply(xf, wui_tk_vec2f_make(local_rect.x, local_rect.y + local_rect.height))
+        };
+        float min_x = corners[0].x;
+        float max_x = corners[0].x;
+        float min_y = corners[0].y;
+        float max_y = corners[0].y;
+        for (int i = 1; i < 4; i++) {
+            if (corners[i].x < min_x) min_x = corners[i].x;
+            if (corners[i].x > max_x) max_x = corners[i].x;
+            if (corners[i].y < min_y) min_y = corners[i].y;
+            if (corners[i].y > max_y) max_y = corners[i].y;
+        }
+        world = wui_tk_rect2f_from_minmax(min_x, min_y, max_x, max_y);
+    }
+    if (current_clip_slot < clip_count) {
+        wui_tk_rect2f clip = wui_tk_clip_rect_to_rect2f(clips[current_clip_slot]);
+        world = wui_tk_rect2f_intersect(world, clip);
+    }
+    if (wui_tk_rect2f_is_empty(world)) {
+        return;
+    }
+    int32_t x0 = font_floor_i32(world.x);
+    int32_t y0 = font_floor_i32(world.y);
+    int32_t x1 = font_ceil_i32(world.x + world.width);
+    int32_t y1 = font_ceil_i32(world.y + world.height);
+    wui_tk_damage_add(damage, wui_tk_rect2i_make(x0, y0, x1 - x0, y1 - y0));
+}
+
+static wui_tk_status font_emit_shaped_glyphs_direct(
+    wui_tk_rect2f default_bounds,
+    wui_tk_instance **instances, uint32_t *instance_count, uint32_t *instance_cap,
+    wui_tk_clip_rect **clips, uint32_t *clip_count, uint32_t *clip_cap, uint32_t current_clip_slot,
+    wui_tk_xform **xforms, uint32_t *xform_count, uint32_t *xform_cap, uint32_t current_xform_slot,
+    wui_tk_damage *damage, uint32_t *textured_instance_count, uint32_t *scene_flags, uint8_t *overflow,
+    const wui_tk_shaped_glyph *glyphs, uint32_t count, wui_tk_color color) {
+    uint32_t vis_count = 0u;
+    for (uint32_t i = 0u; i < count; i++) {
+        const wui_tk_shaped_glyph *g = &glyphs[i];
+        if ((g->flags & WUI_TK_GLYPH_VISIBLE) != 0u &&
+            g->quad.width > 0.0f && g->quad.height > 0.0f) {
+            vis_count++;
+        }
+    }
+    if (vis_count == 0u) {
+        return WUI_TK_OK;
+    }
+    if (*overflow) {
+        return WUI_TK_ERR_OUT_OF_MEMORY;
+    }
+    /* Glyphs are never WUI_TK_PRIM_TEXTURED, so adding them preserves TEX_COUNT_VALID. */
+    if ((*scene_flags & WUI_TK_SCENE_FLAG_TEX_COUNT_VALID) == 0u && *instance_count == 0u) {
+        *textured_instance_count = 0u;
+        *scene_flags |= WUI_TK_SCENE_FLAG_TEX_COUNT_VALID;
+    }
+    if (*clip_count == 0u) {
+        if (!WUI_TK_GROW(*clips, *clip_cap, 1u)) {
+            *overflow = 1u;
+            return WUI_TK_ERR_OUT_OF_MEMORY;
+        }
+        wui_tk_rect2f root_bounds = wui_tk_rect2f_is_empty(default_bounds)
+            ? wui_tk_rect2f_make(0.0f, 0.0f, 32768.0f, 32768.0f)
+            : default_bounds;
+        (*clips)[0] = wui_tk_clip_rect_from_rect2f(root_bounds);
+        *clip_count = 1u;
+    }
+    if (*xform_count == 0u) {
+        if (!WUI_TK_GROW(*xforms, *xform_cap, 1u)) {
+            *overflow = 1u;
+            return WUI_TK_ERR_OUT_OF_MEMORY;
+        }
+        (*xforms)[0] = wui_tk_xform_identity();
+        *xform_count = 1u;
+    }
+    if (vis_count > UINT32_MAX - *instance_count ||
+        !WUI_TK_GROW(*instances, *instance_cap, *instance_count + vis_count)) {
+        *overflow = 1u;
+        return WUI_TK_ERR_OUT_OF_MEMORY;
+    }
+
+    uint8_t cur_clip = current_clip_slot > 255u ? 255u : (uint8_t)current_clip_slot;
+    uint8_t cur_xform = current_xform_slot > 255u ? 255u : (uint8_t)current_xform_slot;
+    uint8_t easing_tex = wui_tk_pack_easing_and_texture(
         WUI_TK_EASING_LINEAR, (uint8_t)WUI_TK_TEX_SLOT_GLYPH_ATLAS);
-    return inst;
+    wui_tk_color zero_color = wui_tk_rgba(0u, 0u, 0u, 0u);
+    bool track_damage = (damage->flags & WUI_TK_DAMAGE_ALL) == 0u;
+
+    wui_tk_instance *dst = *instances + *instance_count;
+    uint32_t written = 0u;
+    float min_x = 0.0f;
+    float min_y = 0.0f;
+    float max_x = 0.0f;
+    float max_y = 0.0f;
+
+    for (uint32_t i = 0u; i < count; i++) {
+        const wui_tk_shaped_glyph *g = &glyphs[i];
+        if ((g->flags & WUI_TK_GLYPH_VISIBLE) == 0u ||
+            g->quad.width <= 0.0f || g->quad.height <= 0.0f) {
+            continue;
+        }
+        uint8_t corner_mode = 0u;
+        if ((g->flags & WUI_TK_GLYPH_COLOR) != 0u) {
+            corner_mode = 1u;
+        } else if ((g->flags & WUI_TK_GLYPH_SUBPX) != 0u) {
+            corner_mode = 2u;
+        }
+        wui_tk_instance *inst = &dst[written++];
+        inst->x = g->quad.x;
+        inst->y = g->quad.y;
+        inst->width = g->quad.width;
+        inst->height = g->quad.height;
+        inst->delta_x = 0.0f;
+        inst->delta_y = 0.0f;
+        inst->uv_min_x = g->uv_min_x;
+        inst->uv_min_y = g->uv_min_y;
+        inst->uv_max_x = g->uv_max_x;
+        inst->uv_max_y = g->uv_max_y;
+        inst->fill_from = color;
+        inst->fill_to = color;
+        inst->border_from = zero_color;
+        inst->border_to = zero_color;
+        inst->anim_start_ms = 0u;
+        inst->anim_duration_ms = 0u;
+        inst->radius_q4 = 0u;
+        inst->border_width_q4 = 0u;
+        inst->angle_from_deg2 = 0;
+        inst->angle_to_deg2 = 0;
+        inst->transform_slot = cur_xform;
+        inst->clip_slot = cur_clip;
+        inst->kind_and_corners = wui_tk_pack_kind_and_corners(WUI_TK_PRIM_GLYPH, corner_mode);
+        inst->easing_and_texture = easing_tex;
+
+        if (track_damage) {
+            float x0 = g->quad.x;
+            float y0 = g->quad.y;
+            float x1 = x0 + g->quad.width;
+            float y1 = y0 + g->quad.height;
+            if (written == 1u) {
+                min_x = x0;
+                min_y = y0;
+                max_x = x1;
+                max_y = y1;
+            } else {
+                if (x0 < min_x) min_x = x0;
+                if (y0 < min_y) min_y = y0;
+                if (x1 > max_x) max_x = x1;
+                if (y1 > max_y) max_y = y1;
+            }
+        }
+    }
+
+    *instance_count += written;
+    if (track_damage && written > 0u) {
+        font_record_glyph_damage(
+            damage, *xforms, *xform_count, current_xform_slot,
+            *clips, *clip_count, current_clip_slot,
+            wui_tk_rect2f_from_minmax(min_x, min_y, max_x, max_y));
+    }
+    return WUI_TK_OK;
 }
 
 wui_tk_status wui_tk_scene_add_shaped_glyphs(
@@ -2597,27 +2986,13 @@ wui_tk_status wui_tk_scene_add_shaped_glyphs(
     if (!scene || (count > 0u && !glyphs)) {
         return WUI_TK_ERR_INVALID_ARG;
     }
-    wui_tk_instance batch[64];
-    uint32_t batch_count = 0u;
-    for (uint32_t i = 0u; i < count; i++) {
-        const wui_tk_shaped_glyph *g = &glyphs[i];
-        if ((g->flags & WUI_TK_GLYPH_VISIBLE) == 0u ||
-            g->quad.width <= 0.0f || g->quad.height <= 0.0f) {
-            continue;
-        }
-        batch[batch_count++] = instance_from_shaped_glyph(g, color);
-        if (batch_count == 64u) {
-            wui_tk_status st = wui_tk_scene_add_instances(scene, batch, batch_count);
-            if (st != WUI_TK_OK) {
-                return st;
-            }
-            batch_count = 0u;
-        }
-    }
-    if (batch_count > 0u) {
-        return wui_tk_scene_add_instances(scene, batch, batch_count);
-    }
-    return WUI_TK_OK;
+    return font_emit_shaped_glyphs_direct(
+        scene->viewport,
+        &scene->instances, &scene->instance_count, &scene->instance_cap,
+        &scene->clips, &scene->clip_count, &scene->clip_cap, scene->current_clip_slot,
+        &scene->xforms, &scene->xform_count, &scene->xform_cap, scene->current_xform_slot,
+        &scene->damage, &scene->textured_instance_count, &scene->scene_flags, &scene->overflow,
+        glyphs, count, color);
 }
 
 wui_tk_status wui_tk_slice_add_shaped_glyphs(
@@ -2628,27 +3003,13 @@ wui_tk_status wui_tk_slice_add_shaped_glyphs(
     if (!slice || (count > 0u && !glyphs)) {
         return WUI_TK_ERR_INVALID_ARG;
     }
-    wui_tk_instance batch[64];
-    uint32_t batch_count = 0u;
-    for (uint32_t i = 0u; i < count; i++) {
-        const wui_tk_shaped_glyph *g = &glyphs[i];
-        if ((g->flags & WUI_TK_GLYPH_VISIBLE) == 0u ||
-            g->quad.width <= 0.0f || g->quad.height <= 0.0f) {
-            continue;
-        }
-        batch[batch_count++] = instance_from_shaped_glyph(g, color);
-        if (batch_count == 64u) {
-            wui_tk_status st = wui_tk_slice_add_instances(slice, batch, batch_count);
-            if (st != WUI_TK_OK) {
-                return st;
-            }
-            batch_count = 0u;
-        }
-    }
-    if (batch_count > 0u) {
-        return wui_tk_slice_add_instances(slice, batch, batch_count);
-    }
-    return WUI_TK_OK;
+    return font_emit_shaped_glyphs_direct(
+        slice->bounds,
+        &slice->instances, &slice->instance_count, &slice->instance_cap,
+        &slice->clips, &slice->clip_count, &slice->clip_cap, slice->current_clip_slot,
+        &slice->xforms, &slice->xform_count, &slice->xform_cap, slice->current_xform_slot,
+        &slice->damage, &slice->textured_instance_count, &slice->scene_flags, &slice->overflow,
+        glyphs, count, color);
 }
 
 static bool font_glyph_is_explicit_source_locked(
@@ -2802,6 +3163,7 @@ bool wui_tk_font_discard_missing_glyphs(wui_tk_font_system *sys) {
     }
     if (discarded) {
         sys->epoch++;
+        sys->shape_epoch++;
     }
     wui_tk_font_mutex_unlock(&sys->mutex);
     return discarded;

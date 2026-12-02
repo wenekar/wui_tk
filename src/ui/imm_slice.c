@@ -824,39 +824,53 @@ wui_tk_vec2f wui_tk_imm_add_text(
         (void)wui_tk_slice_add_text_run(bf->slice, tbox, utf8, bf->font_role, font_px, wrap_width_px, color);
 
         if (st == WUI_TK_OK && glyphs && gcount > 0u) {
-            uint32_t first_inst = bf->slice->instance_count;
-            if (wui_tk_slice_add_shaped_glyphs(bf->slice, glyphs, gcount, color) == WUI_TK_OK) {
-                uint32_t inst_idx = first_inst;
-                for (uint32_t i = 0u; i < gcount; i++) {
-                    const wui_tk_shaped_glyph *g = &glyphs[i];
-                    if ((g->flags & WUI_TK_GLYPH_VISIBLE) == 0u ||
-                        g->quad.width <= 0.0f || g->quad.height <= 0.0f) {
-                        continue;
-                    }
-                    if (!wui_tk_rect2f_is_empty(g->local_ink)) {
-                        bool is_ic = (g->codepoint >= WUI_TK_ICON_FIRST_CP && g->codepoint <= WUI_TK_ICON_LAST_CP);
-                        wui_tk_rect2f ink = wui_tk_rect2f_make(
-                            g->quad.x + g->local_ink.x,
-                            g->quad.y + g->local_ink.y,
-                            g->local_ink.width,
-                            g->local_ink.height);
-                        wui_tk_rect2f vis = ink;
-                        float ltop = g->quad.y - g->offset_y;
-                        if (!is_ic && g->cap_bottom_offset > g->cap_top_offset) {
-                            vis.y = ltop + g->cap_top_offset;
-                            vis.height = g->cap_bottom_offset - g->cap_top_offset;
+            wui_tk_slice *sl = bf->slice;
+            uint32_t first_inst = sl->instance_count;
+            if (wui_tk_slice_add_shaped_glyphs(sl, glyphs, gcount, color) == WUI_TK_OK) {
+                uint32_t added_insts = sl->instance_count - first_inst;
+                if (added_insts > 0u &&
+                    added_insts <= UINT32_MAX - sl->glyph_audit_count &&
+                    WUI_TK_GROW(sl->glyph_audits, sl->glyph_audit_cap,
+                                sl->glyph_audit_count + added_insts)) {
+                    wui_tk_slice_glyph_audit *aud_dst = sl->glyph_audits + sl->glyph_audit_count;
+                    uint32_t aud_written = 0u;
+                    uint32_t inst_idx = first_inst;
+                    uint32_t role_u32 = (uint32_t)bf->font_role;
+                    for (uint32_t i = 0u; i < gcount; i++) {
+                        const wui_tk_shaped_glyph *g = &glyphs[i];
+                        if ((g->flags & WUI_TK_GLYPH_VISIBLE) == 0u ||
+                            g->quad.width <= 0.0f || g->quad.height <= 0.0f) {
+                            continue;
                         }
-                        wui_tk_slice_glyph_audit aud = {0};
-                        aud.instance_index = inst_idx;
-                        aud.codepoint = g->codepoint;
-                        aud.font_role = (uint32_t)bf->font_role;
-                        aud.font_size = font_px;
-                        aud.ink_rect = ink;
-                        aud.visual_rect = vis;
-                        aud.is_icon = is_ic ? 1u : 0u;
-                        (void)wui_tk_slice_add_glyph_audit(bf->slice, aud);
+                        if (!wui_tk_rect2f_is_empty(g->local_ink)) {
+                            bool is_ic = (g->codepoint >= WUI_TK_ICON_FIRST_CP &&
+                                          g->codepoint <= WUI_TK_ICON_LAST_CP);
+                            wui_tk_rect2f ink = wui_tk_rect2f_make(
+                                g->quad.x + g->local_ink.x,
+                                g->quad.y + g->local_ink.y,
+                                g->local_ink.width,
+                                g->local_ink.height);
+                            wui_tk_rect2f vis = ink;
+                            float ltop = g->quad.y - g->offset_y;
+                            if (!is_ic && g->cap_bottom_offset > g->cap_top_offset) {
+                                vis.y = ltop + g->cap_top_offset;
+                                vis.height = g->cap_bottom_offset - g->cap_top_offset;
+                            }
+                            wui_tk_slice_glyph_audit *aud = &aud_dst[aud_written++];
+                            aud->instance_index = inst_idx;
+                            aud->codepoint = g->codepoint;
+                            aud->font_role = role_u32;
+                            aud->font_size = font_px;
+                            aud->ink_rect = ink;
+                            aud->visual_rect = vis;
+                            aud->is_icon = is_ic ? 1u : 0u;
+                            aud->reserved[0] = 0u;
+                            aud->reserved[1] = 0u;
+                            aud->reserved[2] = 0u;
+                        }
+                        inst_idx++;
                     }
-                    inst_idx++;
+                    sl->glyph_audit_count += aud_written;
                 }
             }
         }

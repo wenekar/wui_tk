@@ -26,6 +26,19 @@ void wui_tk_damage_add(wui_tk_damage *damage, wui_tk_rect2i rect) {
         damage->count = WUI_TK_DAMAGE_MAX_RECTS;
     }
 
+    /* Existing damage rectangles are pairwise non-touching, so a rectangle enclosed
+     * by one entry cannot touch any other entry and leaves the damage set unchanged. */
+    int64_t rx1 = (int64_t)rect.x + (int64_t)rect.width;
+    int64_t ry1 = (int64_t)rect.y + (int64_t)rect.height;
+    for (int32_t i = 0; i < damage->count; i++) {
+        wui_tk_rect2i r = damage->rects[i];
+        if (r.x <= rect.x && r.y <= rect.y &&
+            (int64_t)r.x + (int64_t)r.width >= rx1 &&
+            (int64_t)r.y + (int64_t)r.height >= ry1) {
+            return;
+        }
+    }
+
     for (;;) {
         bool merged;
         do {

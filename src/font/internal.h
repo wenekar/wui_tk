@@ -41,6 +41,16 @@ static inline void wui_tk_font_mutex_unlock(wui_tk_font_mutex *m) { pthread_mute
 #define WUI_TK_FONT_ATLAS_DEFAULT_MAX 4096u
 #define WUI_TK_FONT_GRID_SLOTS 4096u
 
+#define WUI_TK_WORD_CACHE_SETS 128u
+#define WUI_TK_WORD_CACHE_WAYS 2u
+#define WUI_TK_WORD_CACHE_SLOTS (WUI_TK_WORD_CACHE_SETS * WUI_TK_WORD_CACHE_WAYS)
+#define WUI_TK_WORD_CACHE_KEY_POOL 4096u
+#define WUI_TK_WORD_CACHE_GLYPH_POOL 1200u
+#define WUI_TK_WORD_CACHE_MAX_KEY_LEN 64u
+#define WUI_TK_WORD_CACHE_MAX_CPS 32u
+#define WUI_TK_WORD_CACHE_MAX_GLYPHS 32u
+#define WUI_TK_WORD_CACHE_SEEN_SLOTS 256u
+
 /* Rasterized bitmap returned by a font backend before atlas packing. */
 typedef struct wui_tk_raster_bitmap {
     uint8_t *alpha;
@@ -209,6 +219,47 @@ typedef struct wui_tk_word_glyph_tmp {
     bool center_on_line;
 } wui_tk_word_glyph_tmp;
 
+/* One 16-byte set-associative descriptor inside wui_tk_word_shape_cache. */
+typedef struct wui_tk_word_cache_slot {
+    uint64_t hash;
+    uint16_t key_off;
+    uint16_t glyph_off;
+    uint8_t role;
+    uint8_t key_len;
+    uint8_t glyph_count;
+    uint8_t cp_count;
+} wui_tk_word_cache_slot;
+
+WUI_TK_STATIC_ASSERT(sizeof(wui_tk_word_cache_slot) == 16,
+                     "wui_tk_word_cache_slot must be 16 bytes");
+
+/* Compact 10-byte reference-size shaped glyph payload stored in the word cache pool.
+ * rel_and_flags packs the relative codepoint index in bits 0..6 and center_on_line in bit 7. */
+typedef struct wui_tk_word_cache_glyph {
+    uint16_t glyph_index;
+    uint8_t source_idx;
+    uint8_t rel_and_flags;
+    int16_t x_advance_26;
+    int16_t x_offset_26;
+    int16_t y_offset_26;
+} wui_tk_word_cache_glyph;
+
+WUI_TK_STATIC_ASSERT(sizeof(wui_tk_word_cache_glyph) == 10,
+                     "wui_tk_word_cache_glyph must be 10 bytes");
+
+/* Single-allocation lazily allocated proportional word shaping cache (~20.4 KiB). */
+typedef struct wui_tk_word_shape_cache {
+    uint64_t shape_epoch;
+    uint16_t key_used;
+    uint16_t glyph_used;
+    uint32_t hit_count;
+    wui_tk_word_cache_slot slots[WUI_TK_WORD_CACHE_SLOTS];
+    uint16_t seen_tag[WUI_TK_WORD_CACHE_SEEN_SLOTS];
+    uint8_t lru_bits[WUI_TK_WORD_CACHE_SETS];
+    uint8_t key_pool[WUI_TK_WORD_CACHE_KEY_POOL];
+    wui_tk_word_cache_glyph glyph_pool[WUI_TK_WORD_CACHE_GLYPH_POOL];
+} wui_tk_word_shape_cache;
+
 /* Shelf-packed R8 + lazy RGBA8 glyph atlas backing storage. */
 typedef struct wui_tk_atlas_storage {
     uint8_t *r8_pixels;
@@ -265,8 +316,10 @@ struct wui_tk_font_system {
     uint32_t hint_style;
     uint32_t aa_mode;
     uint64_t epoch;
+    uint64_t shape_epoch;
     _Atomic uint64_t fallback_epoch;
     bool has_missing_glyphs;
+    struct wui_tk_word_shape_cache *word_cache;
 
     wui_tk_font_scan_wake_fn scan_wake_fn;
     void *scan_wake_user;

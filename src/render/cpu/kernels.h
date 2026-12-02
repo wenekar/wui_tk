@@ -165,10 +165,18 @@ static inline void wui_tk_blend_any_scalar(uint32_t *dst, const uint8_t *cov, in
         return;
     }
     wui_tk_srgb_ensure_luts();
-    int fg_l = (int)wui_tk_blend_lum16_raw(fg);
+    int fg_l = 0;
+    int fg_s = 0;
+    uint32_t lfg_r = 0u, lfg_g = 0u, lfg_b = 0u;
+    bool have_fg = false;
+
     uint32_t last_bg = 0u;
-    int last_bg_l = 0;
+    int bg_s = 0, s_bg_l = 0, s_diff = 0;
+    uint64_t inv = 0u;
+    uint32_t lbg_r = 0u, lbg_g = 0u, lbg_b = 0u, bg_a = 0u;
     bool have_bg = false;
+    bool far = false;
+
     for (int i = 0; i < n; i++) {
         uint8_t a = cov[i];
         if (!a) {
@@ -180,11 +188,50 @@ static inline void wui_tk_blend_any_scalar(uint32_t *dst, const uint8_t *cov, in
         }
         uint32_t bg = dst[i];
         if (!have_bg || bg != last_bg) {
+            if (!have_fg) {
+                fg_l = (int)wui_tk_blend_lum16_raw(fg);
+                fg_s = wui_tk_srgb_from_linear[fg_l];
+                lfg_r = wui_tk_srgb_to_linear[(fg >> 16) & 0xFFu];
+                lfg_g = wui_tk_srgb_to_linear[(fg >> 8) & 0xFFu];
+                lfg_b = wui_tk_srgb_to_linear[fg & 0xFFu];
+                have_fg = true;
+            }
             last_bg = bg;
-            last_bg_l = (int)wui_tk_blend_lum16_raw(bg);
             have_bg = true;
+            int bg_l = (int)wui_tk_blend_lum16_raw(bg);
+            int diff_l = fg_l - bg_l;
+            far = diff_l <= -66 || diff_l >= 66;
+            if (far) {
+                bg_s = wui_tk_srgb_from_linear[bg_l];
+                s_bg_l = wui_tk_srgb_to_linear[bg_s];
+                s_diff = (int)wui_tk_srgb_to_linear[fg_s] - s_bg_l;
+                if (s_diff) {
+                    uint32_t adiff = (uint32_t)(s_diff > 0 ? s_diff : -s_diff);
+                    inv = wui_tk_blend_inv_u40(adiff);
+                } else {
+                    far = false;
+                }
+            }
+            lbg_r = wui_tk_srgb_to_linear[(bg >> 16) & 0xFFu];
+            lbg_g = wui_tk_srgb_to_linear[(bg >> 8) & 0xFFu];
+            lbg_b = wui_tk_srgb_to_linear[bg & 0xFFu];
+            bg_a = bg >> 24;
         }
-        dst[i] = wui_tk_blend_px_lum_raw(fg, bg, fg_l, last_bg_l, a);
+        uint8_t ca = far
+            ? wui_tk_srgb_coverage_inv(fg_s, bg_s, s_bg_l, s_diff, inv, a)
+            : a;
+        if (!ca) {
+            continue;
+        }
+        if (ca == 255u) {
+            dst[i] = fg;
+            continue;
+        }
+        uint32_t r = wui_tk_blend_channel_lin_raw(lfg_r, lbg_r, ca);
+        uint32_t g = wui_tk_blend_channel_lin_raw(lfg_g, lbg_g, ca);
+        uint32_t b = wui_tk_blend_channel_lin_raw(lfg_b, lbg_b, ca);
+        uint32_t oa = wui_tk_blend_out_alpha(bg_a, ca);
+        dst[i] = (oa << 24) | (r << 16) | (g << 8) | b;
     }
 }
 
@@ -1540,7 +1587,6 @@ static inline WUI_TK_ALWAYS_INLINE __m512i wui_tk_avx512_coverage(
 }
 
 struct wui_tk_avx512_blend {
-    struct wui_tk_avx512_lin lin;
     __m512i fg, lfg_r, lfg_g, lfg_b, fg_l, fg_s, lfg_s;
     __m512i lr, lg, lb, bg_s, lbg_s;
     uint32_t bg;
@@ -1552,7 +1598,6 @@ WUI_TK_TARGET_AVX512
 static inline WUI_TK_ALWAYS_INLINE void wui_tk_avx512_blend_init(
     struct wui_tk_avx512_blend *b, uint32_t fg, int fg_l) {
     int fg_s = wui_tk_srgb_from_linear[fg_l];
-    wui_tk_avx512_lin_load(&b->lin);
     b->fg = WUI_TK_V16(fg);
     b->lfg_r = WUI_TK_V16(wui_tk_srgb_to_linear[(fg >> 16) & 255u]);
     b->lfg_g = WUI_TK_V16(wui_tk_srgb_to_linear[(fg >> 8) & 255u]);
@@ -1582,7 +1627,8 @@ static inline WUI_TK_ALWAYS_INLINE void wui_tk_avx512_blend_set_bg(
 
 WUI_TK_TARGET_AVX512
 static inline WUI_TK_ALWAYS_INLINE __m512i wui_tk_avx512_blend_lanes(
-    struct wui_tk_avx512_blend *b, __m512i p, __m512i a, int w) {
+    struct wui_tk_avx512_blend *b, const struct wui_tk_avx512_lin *lin,
+    __m512i p, __m512i a, int w) {
     const __m512i c255 = WUI_TK_V16(255);
     const __m512i zero = _mm512_setzero_si512();
     __mmask16 front = wui_tk_avx512_mask(w);
@@ -1606,23 +1652,35 @@ static inline WUI_TK_ALWAYS_INLINE __m512i wui_tk_avx512_blend_lanes(
         lbg_s = b->lbg_s;
         need = b->bg_far ? mid : 0;
     } else {
-        __m512i rg = wui_tk_avx512_lin16(&b->lin, _mm512_or_si512(
-            _mm512_and_si512(_mm512_srli_epi32(p, 16), c255),
-            _mm512_and_si512(_mm512_slli_epi32(p, 8), WUI_TK_V16(0xFF0000))));
-        lr = _mm512_and_si512(rg, WUI_TK_V16(0xFFFF));
-        lg = _mm512_srli_epi32(rg, 16);
-        lb = wui_tk_avx512_lin(&b->lin, _mm512_and_si512(p, c255));
+        if (lin) {
+            __m512i rg = wui_tk_avx512_lin16(lin, _mm512_or_si512(
+                _mm512_and_si512(_mm512_srli_epi32(p, 16), c255),
+                _mm512_and_si512(_mm512_slli_epi32(p, 8), WUI_TK_V16(0xFF0000))));
+            lr = _mm512_and_si512(rg, WUI_TK_V16(0xFFFF));
+            lg = _mm512_srli_epi32(rg, 16);
+            lb = wui_tk_avx512_lin(lin, _mm512_and_si512(p, c255));
+        } else {
+            const __m512i lo16 = WUI_TK_V16(0xFFFF);
+            __m512i br = _mm512_and_si512(_mm512_srli_epi32(p, 16), c255);
+            __m512i bgg = _mm512_and_si512(_mm512_srli_epi32(p, 8), c255);
+            __m512i bb = _mm512_and_si512(p, c255);
+            lr = _mm512_and_si512(wui_tk_avx512_lin_pair_gather(br, w), lo16);
+            lg = _mm512_and_si512(wui_tk_avx512_lin_pair_gather(bgg, w), lo16);
+            lb = _mm512_and_si512(wui_tk_avx512_lin_pair_gather(bb, w), lo16);
+        }
         __m512i bg_l = wui_tk_avx512_lum16(lr, lg, lb);
         need = (__mmask16)(mid & _mm512_cmpgt_epi32_mask(
             _mm512_abs_epi32(_mm512_sub_epi32(b->fg_l, bg_l)), WUI_TK_V16(65)));
         if (need) {
             bg_s = wui_tk_avx512_enc(bg_l, w);
-            lbg_s = wui_tk_avx512_lin(&b->lin, bg_s);
+            lbg_s = lin
+                ? wui_tk_avx512_lin(lin, bg_s)
+                : _mm512_and_si512(wui_tk_avx512_lin_pair_gather(bg_s, w), WUI_TK_V16(0xFFFF));
         }
     }
     if (need) {
         a = _mm512_mask_mov_epi32(a, need, wui_tk_avx512_coverage(
-            &b->lin, b->fg_s, b->lfg_s, bg_s, lbg_s, a, w));
+            lin, b->fg_s, b->lfg_s, bg_s, lbg_s, a, w));
     }
     __mmask16 m0 = _mm512_testn_epi32_mask(a, a);
     __mmask16 m255 = _mm512_cmpeq_epi32_mask(a, c255);
@@ -1851,12 +1909,44 @@ static inline void wui_tk_blend_any_avx512(uint32_t *dst, const uint8_t *cov, in
     }
     wui_tk_srgb_ensure_luts();
     int fg_l = (int)wui_tk_blend_lum16_raw(fg);
-    struct wui_tk_avx512_blend b;
-    b.have_bg = false;
-    bool ready = false;
     struct wui_tk_bg_lum lum = {0};
     const __m512i c255 = WUI_TK_V16(255);
     const __m512i fgv = WUI_TK_V16(fg);
+    if (n <= 16) {
+        __mmask16 act = wui_tk_avx512_mask(n);
+        __m128i c = _mm_maskz_loadu_epi8(act, cov);
+        if (_mm_testz_si128(c, c)) {
+            return;
+        }
+        __m512i a = _mm512_cvtepu8_epi32(c);
+        __mmask16 full = _mm512_cmpeq_epi32_mask(a, c255);
+        unsigned mid = (unsigned)(_mm512_test_epi32_mask(a, a) & ~full);
+        int w = __builtin_popcount(mid);
+        if (w <= WUI_TK_SCALAR_LANES) {
+            for (; mid; mid &= mid - 1u) {
+                int j = __builtin_ctz(mid);
+                dst[j] = wui_tk_blend_px_cached(fg, fg_l, dst[j], cov[j], &lum);
+            }
+            if (full) {
+                _mm512_mask_storeu_epi32(dst, full, fgv);
+            }
+            return;
+        }
+        struct wui_tk_avx512_blend b;
+        wui_tk_avx512_blend_init(&b, fg, fg_l);
+        __m512i p = _mm512_maskz_loadu_epi32(act, dst);
+        __m512i rc = wui_tk_avx512_blend_lanes(
+            &b, NULL, _mm512_maskz_compress_epi32((__mmask16)mid, p),
+            _mm512_maskz_compress_epi32((__mmask16)mid, a), w);
+        __m512i res = _mm512_mask_expand_epi32(
+            _mm512_mask_mov_epi32(p, full, fgv), (__mmask16)mid, rc);
+        _mm512_mask_storeu_epi32(dst, act, res);
+        return;
+    }
+    struct wui_tk_avx512_blend b;
+    struct wui_tk_avx512_lin lin;
+    b.have_bg = false;
+    bool ready = false;
     for (int i = 0; i < n; i += 16) {
         __mmask16 act = wui_tk_avx512_mask(n - i < 16 ? n - i : 16);
         __m128i c = _mm_maskz_loadu_epi8(act, cov + i);
@@ -1878,12 +1968,14 @@ static inline void wui_tk_blend_any_avx512(uint32_t *dst, const uint8_t *cov, in
             continue;
         }
         if (!ready) {
+            wui_tk_avx512_lin_load(&lin);
             wui_tk_avx512_blend_init(&b, fg, fg_l);
             ready = true;
         }
         __m512i p = _mm512_maskz_loadu_epi32(act, dst + i);
-        __m512i rc = wui_tk_avx512_blend_lanes(&b, _mm512_maskz_compress_epi32((__mmask16)mid, p),
-                                               _mm512_maskz_compress_epi32((__mmask16)mid, a), w);
+        __m512i rc = wui_tk_avx512_blend_lanes(
+            &b, &lin, _mm512_maskz_compress_epi32((__mmask16)mid, p),
+            _mm512_maskz_compress_epi32((__mmask16)mid, a), w);
         __m512i res = _mm512_mask_expand_epi32(
             _mm512_mask_mov_epi32(p, full, fgv), (__mmask16)mid, rc);
         _mm512_mask_storeu_epi32(dst + i, act, res);
@@ -1969,6 +2061,8 @@ static inline void wui_tk_blend_rect_avx512(uint32_t *dst, int n, uint32_t color
     wui_tk_srgb_ensure_luts();
     int fg_l = (int)wui_tk_blend_lum16_raw(color);
     struct wui_tk_avx512_blend b;
+    struct wui_tk_avx512_lin lin;
+    const struct wui_tk_avx512_lin *lin_ptr = NULL;
     b.have_bg = false;
     bool ready = false;
     uint32_t last_bg = 0, last = 0;
@@ -1989,10 +2083,15 @@ static inline void wui_tk_blend_rect_avx512(uint32_t *dst, int n, uint32_t color
             res = WUI_TK_V16(last);
         } else {
             if (!ready) {
+                if (n > 16) {
+                    wui_tk_avx512_lin_load(&lin);
+                    lin_ptr = &lin;
+                }
                 wui_tk_avx512_blend_init(&b, color, fg_l);
                 ready = true;
             }
-            res = wui_tk_avx512_blend_lanes(&b, p, _mm512_maskz_mov_epi32(act, WUI_TK_V16(a)), r);
+            res = wui_tk_avx512_blend_lanes(
+                &b, lin_ptr, p, _mm512_maskz_mov_epi32(act, WUI_TK_V16(a)), r);
         }
         _mm512_mask_storeu_epi32(dst + i, act, res);
     }

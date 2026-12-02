@@ -741,9 +741,9 @@ void wui_tk_imm_text_colored(wui_tk_imm_ctx *ctx, wui_tk_color color, wui_tk_str
         im->aligned_frame_h = 0.0f;
     }
     wui_tk_vec2f pos = bf->cursor;
-    float font_px = wui_tk_imm_i_roundf(wui_tk_imm_i_px(im, bf->unscaled_font_size));
-    wui_tk_vec2f sz = wui_tk_ui_measure_text(bf->font_role, font_px, text, 0.0f);
     if (aligned_h > 0.0f) {
+        float font_px = wui_tk_imm_i_roundf(wui_tk_imm_i_px(im, bf->unscaled_font_size));
+        wui_tk_vec2f sz = wui_tk_ui_measure_text(bf->font_role, font_px, text, 0.0f);
         wui_tk_rect2f frame = wui_tk_rect2f_make(pos.x, pos.y, sz.x, aligned_h);
         wui_tk_imm_i_draw_aligned_text(im, bf, frame, text, color, false);
         wui_tk_imm_i_submit_item_raw(im, bf, frame, 0u, WUI_TK_CURSOR_ARROW, true);

@@ -1530,6 +1530,458 @@ static void test_solid_rect_9patch_pixel_exact_vs_full_sdf(void) {
         free(got);
         free(ref);
     }
+
+    /* Exercise fractional offsets and sizes, narrow 1D-only bars and pills, asymmetric
+     * corners, fractional DPR 1.5, and non-uniform striped backgrounds. */
+    static const wui_tk_rect2f extra_rects[4] = {
+        { 9.3f, 7.25f, 73.7f, 51.4f },
+        { 12.0f, 6.0f, 2.0f, 48.0f },
+        { 8.0f, 20.0f, 68.0f, 8.0f },
+        { 14.5f, 11.25f, 54.5f, 36.75f },
+    };
+    static const float extra_radii[3] = { 0.0f, 3.5f, 10.0f };
+    static const float extra_borders[2] = { 0.0f, 1.5f };
+    static const uint8_t extra_masks[3] = {
+        WUI_TK_CORNER_ALL,
+        WUI_TK_CORNER_TOP_LEFT,
+        WUI_TK_CORNER_TOP_LEFT | WUI_TK_CORNER_BOTTOM_RIGHT,
+    };
+    static const float extra_dprs[2] = { 1.0f, 1.5f };
+    static const wui_tk_color stripe_cols[3] = {
+        { 22u, 36u, 54u, 255u },
+        { 60u, 32u, 48u, 255u },
+        { 28u, 58u, 44u, 255u },
+    };
+
+    for (size_t di = 0u; di < 2u; di++) {
+        float dpr = extra_dprs[di];
+        int32_t w = (int32_t)(96.0f * dpr);
+        int32_t h = (int32_t)(72.0f * dpr);
+        size_t n = (size_t)w * (size_t)h;
+        uint32_t *got = (uint32_t *)malloc(n * sizeof(uint32_t));
+        uint32_t *ref = (uint32_t *)malloc(n * sizeof(uint32_t));
+        assert(got && ref);
+        wui_tk_rect2i full_clip = wui_tk_rect2i_make(0, 0, w, h);
+        wui_tk_color clear_col = wui_tk_rgba(0x18u, 0x26u, 0x38u, 0xFFu);
+
+        for (size_t xi = 0u; xi < 4u; xi++) {
+            for (size_t ri = 0u; ri < 3u; ri++) {
+                for (size_t bi = 0u; bi < 2u; bi++) {
+                    for (size_t mi = 0u; mi < 3u; mi++) {
+                        wui_tk_color fill = (xi & 1u) ? fills[1] : fills[0];
+                        wui_tk_rect2f vp = wui_tk_rect2f_make(0.0f, 0.0f, 96.0f, 72.0f);
+                        wui_tk_vec2f offset = (xi == 3u)
+                            ? wui_tk_vec2f_make(2.25f, -1.75f)
+                            : wui_tk_vec2f_make(0.0f, 0.0f);
+                        wui_tk_clip_rect sc_clip = wui_tk_clip_rect_from_rect2f(vp);
+                        bool sub_clip = (mi == 1u);
+                        wui_tk_rect2f sub = wui_tk_rect2f_make(11.25f, 8.5f, 64.5f, 44.25f);
+                        if (sub_clip) {
+                            sc_clip = wui_tk_clip_rect_from_rect2f(sub);
+                        }
+
+                        wui_tk_rect2f r = extra_rects[xi];
+                        bool inside_clip =
+                            (r.x + offset.x >= sc_clip.min_x &&
+                             r.y + offset.y >= sc_clip.min_y &&
+                             r.x + r.width + offset.x <= sc_clip.max_x &&
+                             r.y + r.height + offset.y <= sc_clip.max_y);
+                        if (extra_radii[ri] == 0.0f && extra_borders[bi] == 0.0f && inside_clip) {
+                            /* Unclipped r == 0, bw == 0 rects take the integer-snapping fast path. */
+                            continue;
+                        }
+
+                        wui_tk_scene bg_scene = {0};
+                        assert(wui_tk_scene_reset(&bg_scene, vp) == WUI_TK_OK);
+                        for (int st = 0; st < 3; st++) {
+                            assert(wui_tk_scene_add_rect(
+                                       &bg_scene,
+                                       wui_tk_rect2f_make((float)(st * 32), 0.0f, 32.0f, 72.0f),
+                                       stripe_cols[st], 0.0f, wui_tk_rgba(0, 0, 0, 0),
+                                       0.0f, WUI_TK_CORNER_NONE) == WUI_TK_OK);
+                        }
+                        assert(wui_tk_render_scene_cpu(
+                                   &bg_scene, NULL, ref, w, h, w, full_clip,
+                                   clear_col, dpr, 0u) == WUI_TK_OK);
+                        ref_paint_solid_rect_full_sdf(
+                            ref, w, h, full_clip, extra_rects[xi], offset, sc_clip,
+                            fill, extra_borders[bi] > 0.0f ? border_col : wui_tk_rgba(0, 0, 0, 0),
+                            extra_radii[ri], extra_borders[bi], extra_masks[mi], dpr);
+
+                        if (offset.x != 0.0f || offset.y != 0.0f) {
+                            assert(wui_tk_scene_push_xform(
+                                       &bg_scene, wui_tk_xform_translate(offset.x, offset.y),
+                                       false) == WUI_TK_OK);
+                        }
+                        if (sub_clip) {
+                            assert(wui_tk_scene_push_clip(&bg_scene, sub, true) == WUI_TK_OK);
+                        }
+                        assert(wui_tk_scene_add_rect(
+                                   &bg_scene, extra_rects[xi], fill, extra_radii[ri],
+                                   border_col, extra_borders[bi], extra_masks[mi]) == WUI_TK_OK);
+                        if (sub_clip) {
+                            assert(wui_tk_scene_pop_clip(&bg_scene) == WUI_TK_OK);
+                        }
+                        if (offset.x != 0.0f || offset.y != 0.0f) {
+                            assert(wui_tk_scene_pop_xform(&bg_scene) == WUI_TK_OK);
+                        }
+                        assert(wui_tk_render_scene_cpu(
+                                   &bg_scene, NULL, got, w, h, w, full_clip,
+                                   clear_col, dpr, 0u) == WUI_TK_OK);
+                        assert(memcmp(got, ref, n * sizeof(uint32_t)) == 0);
+                        wui_tk_scene_destroy(&bg_scene);
+                    }
+                }
+            }
+        }
+        free(got);
+        free(ref);
+    }
+}
+
+static int32_t ref_floor_i32(float v) {
+    int32_t i = (int32_t)v;
+    return v < (float)i ? (i - 1) : i;
+}
+
+static uint8_t ref_sample_atlas_cov(
+    const wui_tk_glyph_atlas_view *atlas, uint8_t corner_mask, float u, float v) {
+    if (!atlas || atlas->width == 0u || atlas->height == 0u) {
+        return 0u;
+    }
+    int32_t ax = ref_floor_i32(u * (float)atlas->width);
+    int32_t ay = ref_floor_i32(v * (float)atlas->height);
+    if (ax < 0) ax = 0;
+    if (ay < 0) ay = 0;
+    if (ax >= (int32_t)atlas->width) ax = (int32_t)atlas->width - 1;
+    if (ay >= (int32_t)atlas->height) ay = (int32_t)atlas->height - 1;
+
+    if ((corner_mask == 1u || corner_mask == 2u) &&
+        atlas->rgba8_pixels.data && atlas->rgba8_pixels.len > 0u) {
+        size_t row_bytes = (size_t)atlas->width * 4u;
+        size_t stride = atlas->rgba8_stride_bytes >= row_bytes
+            ? (size_t)atlas->rgba8_stride_bytes
+            : row_bytes;
+        size_t off = (size_t)ay * stride + (size_t)ax * 4u;
+        if (off + 4u <= atlas->rgba8_pixels.len) {
+            if (corner_mask == 2u) {
+                const uint8_t *p = atlas->rgba8_pixels.data + off;
+                return (uint8_t)(((unsigned)p[0] * 77u + (unsigned)p[1] * 150u +
+                                  (unsigned)p[2] * 29u) >> 8);
+            }
+            return atlas->rgba8_pixels.data[off + 3u];
+        }
+    }
+    if (!atlas->pixels.data || atlas->pixels.len == 0u) {
+        return 0u;
+    }
+    uint32_t bpp = atlas->format == WUI_TK_GLYPH_ATLAS_R8 ? 1u : 4u;
+    size_t row_bytes = (size_t)atlas->width * (size_t)bpp;
+    size_t stride = atlas->stride_bytes >= row_bytes ? (size_t)atlas->stride_bytes : row_bytes;
+    size_t off = (size_t)ay * stride + (size_t)ax * (size_t)bpp;
+    if (off + bpp > atlas->pixels.len) {
+        return 0u;
+    }
+    return bpp == 1u ? atlas->pixels.data[off] : atlas->pixels.data[off + 3u];
+}
+
+static void ref_paint_glyph_generic(
+    uint32_t *px,
+    int32_t w,
+    int32_t h,
+    wui_tk_rect2i paint_clip,
+    const wui_tk_glyph_atlas_view *atlas,
+    const wui_tk_instance *inst,
+    wui_tk_vec2f offset,
+    wui_tk_clip_rect scene_clip,
+    float dpr) {
+    const struct wui_tk_render_kernels *k =
+        wui_tk_render_kernels_for(wui_tk_render_isa_resolve(WUI_TK_ISA_AUTO));
+    wui_tk_rect2i target = wui_tk_rect2i_intersect(wui_tk_rect2i_make(0, 0, w, h), paint_clip);
+    uint8_t corner_mask = wui_tk_unpack_corner_mask(inst->kind_and_corners);
+    wui_tk_color fill = inst->fill_to;
+    if (fill.a == 0u) {
+        return;
+    }
+    float box_w = inst->width > 0.0f ? inst->width : 0.0f;
+    float box_h = inst->height > 0.0f ? inst->height : 0.0f;
+    float hx = box_w * 0.5f;
+    float hy = box_h * 0.5f;
+    float cx = inst->x + hx;
+    float cy = inst->y + hy;
+    float clip_dpr = dpr > 0.5f ? dpr : 0.5f;
+    float fill_a_f = (float)fill.a / 255.0f;
+    uint32_t fill_opaque = wui_tk_color_to_argb32(fill) | 0xFF000000u;
+    float uv_min_x = wui_tk_from_unorm16(inst->uv_min_x);
+    float uv_min_y = wui_tk_from_unorm16(inst->uv_min_y);
+    float uv_max_x = wui_tk_from_unorm16(inst->uv_max_x);
+    float uv_max_y = wui_tk_from_unorm16(inst->uv_max_y);
+
+    for (int32_t py = target.y; py < target.y + target.height; py++) {
+        float wy = ((float)py + 0.5f) / dpr;
+        if (wy < scene_clip.min_y || wy > scene_clip.max_y) {
+            continue;
+        }
+        float dy0 = wy - scene_clip.min_y;
+        float dy1 = scene_clip.max_y - wy;
+        float min_cd_y = dy0 < dy1 ? dy0 : dy1;
+        float ly = (wy - offset.y) - cy;
+        if (ly < -hy || ly > hy) {
+            continue;
+        }
+        uint32_t *row = px + (size_t)py * (size_t)w;
+        for (int32_t p = target.x; p < target.x + target.width; p++) {
+            float wx = ((float)p + 0.5f) / dpr;
+            if (wx < scene_clip.min_x || wx > scene_clip.max_x) {
+                continue;
+            }
+            float dx0 = wx - scene_clip.min_x;
+            float dx1 = scene_clip.max_x - wx;
+            float min_cd = dx0 < dx1 ? dx0 : dx1;
+            if (min_cd_y < min_cd) min_cd = min_cd_y;
+            float clip_alpha = ref_clampf01(min_cd * clip_dpr + 0.5f);
+            if (clip_alpha <= 0.001f) {
+                continue;
+            }
+            float lx = (wx - offset.x) - cx;
+            if (lx < -hx || lx > hx) {
+                continue;
+            }
+            float nx = box_w > 1e-5f ? ((lx + hx) / box_w) : 0.0f;
+            float ny = box_h > 1e-5f ? ((ly + hy) / box_h) : 0.0f;
+            float u = uv_min_x + (uv_max_x - uv_min_x) * nx;
+            float v = uv_min_y + (uv_max_y - uv_min_y) * ny;
+            uint8_t gcov = ref_sample_atlas_cov(atlas, corner_mask, u, v);
+            uint8_t cov = ref_quantize_cov_f(fill_a_f * ((float)gcov / 255.0f) * clip_alpha);
+            if (cov > 0u) {
+                k->blend_any(row + p, &cov, 1, fill_opaque);
+            }
+        }
+    }
+}
+
+/* Verifies that the direct 1:1 glyph fast path and pair-LUT integration match the generic
+ * atlas-sampling loop bit-for-bit across R8, RGBA8 alpha, RGBA8 LCD luma, alphas, DPRs,
+ * fractional positions, overlapping kerning, uniform and non-uniform backgrounds, and clips. */
+static void test_glyph_fast_path_pixel_exact_vs_generic(void) {
+    enum { AW = 320, AH = 64 };
+    uint8_t *r8_buf = (uint8_t *)calloc((size_t)AW * (size_t)AH, 1u);
+    uint8_t *rgba_buf = (uint8_t *)calloc((size_t)AW * (size_t)AH * 4u, 1u);
+    assert(r8_buf && rgba_buf);
+
+    for (int32_t y = 0; y < AH; y++) {
+        for (int32_t x = 0; x < AW; x++) {
+            uint32_t h = (uint32_t)(x * 73 + y * 137 + x * y * 11);
+            uint8_t v = ((x + y) % 5 == 0) ? 0u : (uint8_t)(h & 0xFFu);
+            r8_buf[(size_t)y * AW + (size_t)x] = v;
+            uint8_t *p = rgba_buf + ((size_t)y * AW + (size_t)x) * 4u;
+            if ((x % 7) == 0 && (y % 3) == 0) {
+                p[0] = 0u; p[1] = 0u; p[2] = 0u; p[3] = 255u;
+            } else if ((x % 11) == 0) {
+                p[0] = 1u; p[1] = 0u; p[2] = 0u; p[3] = 128u;
+            } else if ((x % 13) == 0) {
+                p[0] = 255u; p[1] = 255u; p[2] = 255u; p[3] = 0u;
+            } else {
+                p[0] = (uint8_t)((h * 3u) & 0xFFu);
+                p[1] = (uint8_t)((h * 5u + 17u) & 0xFFu);
+                p[2] = (uint8_t)((h * 7u + 41u) & 0xFFu);
+                p[3] = v;
+            }
+        }
+    }
+
+    wui_tk_glyph_atlas_view atlases[2] = {
+        {
+            .pixels = { .data = r8_buf, .len = (size_t)AW * (size_t)AH },
+            .width = AW,
+            .height = AH,
+            .stride_bytes = AW,
+            .format = WUI_TK_GLYPH_ATLAS_R8,
+            .rgba8_pixels = { .data = rgba_buf, .len = (size_t)AW * (size_t)AH * 4u },
+            .rgba8_stride_bytes = AW * 4u,
+        },
+        {
+            .pixels = { .data = rgba_buf, .len = (size_t)AW * (size_t)AH * 4u },
+            .width = AW,
+            .height = AH,
+            .stride_bytes = AW * 4u,
+            .format = WUI_TK_GLYPH_ATLAS_RGBA8,
+        },
+    };
+
+    static const struct {
+        int atlas_idx;
+        uint8_t corner_mask;
+    } modes[4] = {
+        { 0, 0u },
+        { 0, 1u },
+        { 0, 2u },
+        { 1, 0u },
+    };
+    static const wui_tk_color colors[3] = {
+        { 232u, 238u, 246u, 255u },
+        { 245u, 190u, 80u, 180u },
+        { 120u, 210u, 255u, 64u },
+    };
+    static const float dprs[3] = { 1.0f, 1.5f, 2.0f };
+    static const float x_pos[4] = { 6.0f, 12.2f, 21.5f, 28.0f };
+    static const float y_pos[4] = { 6.0f, 7.25f, 8.5f, 10.0f };
+
+    for (size_t di = 0u; di < 3u; di++) {
+        float dpr = dprs[di];
+        int32_t w = (int32_t)(96.0f * dpr);
+        int32_t h = (int32_t)(48.0f * dpr);
+        size_t n = (size_t)w * (size_t)h;
+        uint32_t *got = (uint32_t *)malloc(n * sizeof(uint32_t));
+        uint32_t *ref = (uint32_t *)malloc(n * sizeof(uint32_t));
+        assert(got && ref);
+
+        wui_tk_rect2i pclips[2] = {
+            wui_tk_rect2i_make(0, 0, w, h),
+            wui_tk_rect2i_make((int32_t)(9.0f * dpr), (int32_t)(8.0f * dpr),
+                               (int32_t)(30.0f * dpr), (int32_t)(18.0f * dpr)),
+        };
+
+        for (size_t mi = 0u; mi < 4u; mi++) {
+            const wui_tk_glyph_atlas_view *atlas = &atlases[modes[mi].atlas_idx];
+            for (size_t ci = 0u; ci < 3u; ci++) {
+                for (int non_uniform = 0; non_uniform < 2; non_uniform++) {
+                    for (int clip_case = 0; clip_case < 3; clip_case++) {
+                        wui_tk_rect2f vp = wui_tk_rect2f_make(0.0f, 0.0f, 96.0f, 48.0f);
+                        wui_tk_color clear_col = wui_tk_rgba(0x18u, 0x22u, 0x2Eu, 0xFFu);
+                        wui_tk_rect2i pclip = clip_case == 2 ? pclips[1] : pclips[0];
+                        wui_tk_vec2f offset = clip_case == 1
+                            ? wui_tk_vec2f_make(1.25f, -0.5f)
+                            : wui_tk_vec2f_make(0.0f, 0.0f);
+                        wui_tk_clip_rect sc_clip = wui_tk_clip_rect_from_rect2f(vp);
+                        wui_tk_rect2f sub = wui_tk_rect2f_make(10.0f, 7.5f, 28.5f, 17.5f);
+                        if (clip_case == 1) {
+                            sc_clip = wui_tk_clip_rect_from_rect2f(sub);
+                        }
+
+                        wui_tk_scene s = {0};
+                        assert(wui_tk_scene_reset(&s, vp) == WUI_TK_OK);
+                        if (non_uniform) {
+                            assert(wui_tk_scene_add_rect(
+                                       &s, wui_tk_rect2f_make(14.0f, 0.0f, 12.0f, 48.0f),
+                                       wui_tk_rgba(45u, 72u, 110u, 255u), 0.0f,
+                                       wui_tk_rgba(0, 0, 0, 0), 0.0f,
+                                       WUI_TK_CORNER_NONE) == WUI_TK_OK);
+                            assert(wui_tk_scene_add_rect(
+                                       &s, wui_tk_rect2f_make(26.0f, 0.0f, 14.0f, 48.0f),
+                                       wui_tk_rgba(84u, 42u, 62u, 255u), 0.0f,
+                                       wui_tk_rgba(0, 0, 0, 0), 0.0f,
+                                       WUI_TK_CORNER_NONE) == WUI_TK_OK);
+                        }
+
+                        fill_px(ref, n, 0xFF554433u);
+                        fill_px(got, n, 0xFF554433u);
+                        assert(wui_tk_render_scene_cpu(
+                                   &s, atlas, ref, w, h, w, pclip, clear_col, dpr, 0u) == WUI_TK_OK);
+
+                        if (offset.x != 0.0f || offset.y != 0.0f) {
+                            assert(wui_tk_scene_push_xform(
+                                       &s, wui_tk_xform_translate(offset.x, offset.y),
+                                       false) == WUI_TK_OK);
+                        }
+                        if (clip_case == 1) {
+                            assert(wui_tk_scene_push_clip(&s, sub, true) == WUI_TK_OK);
+                        }
+
+                        /* Emit four glyphs (including overlapping adjacent glyphs) so the
+                         * pair LUT warms on the first glyph and hits on subsequent glyphs. */
+                        int32_t gw_px = (int32_t)(10.0f * dpr);
+                        int32_t gh_px = (int32_t)(14.0f * dpr);
+                        for (size_t gi = 0u; gi < 4u; gi++) {
+                            int32_t ax = (int32_t)(gi * 18u + 4u);
+                            int32_t ay = 4;
+                            wui_tk_instance g = {0};
+                            g.x = x_pos[gi];
+                            g.y = y_pos[gi];
+                            g.width = (float)gw_px / dpr;
+                            g.height = (float)gh_px / dpr;
+                            g.uv_min_x = wui_tk_to_unorm16((float)ax / (float)AW);
+                            g.uv_min_y = wui_tk_to_unorm16((float)ay / (float)AH);
+                            g.uv_max_x = wui_tk_to_unorm16((float)(ax + gw_px) / (float)AW);
+                            g.uv_max_y = wui_tk_to_unorm16((float)(ay + gh_px) / (float)AH);
+                            g.fill_from = colors[ci];
+                            g.fill_to = colors[ci];
+                            g.kind_and_corners = wui_tk_pack_kind_and_corners(
+                                WUI_TK_PRIM_GLYPH, modes[mi].corner_mask);
+                            assert(wui_tk_scene_add_instance(&s, g) == WUI_TK_OK);
+                            ref_paint_glyph_generic(
+                                ref, w, h, pclip, atlas, &g, offset, sc_clip, dpr);
+                        }
+
+                        if (clip_case == 1) {
+                            assert(wui_tk_scene_pop_clip(&s) == WUI_TK_OK);
+                        }
+                        if (offset.x != 0.0f || offset.y != 0.0f) {
+                            assert(wui_tk_scene_pop_xform(&s) == WUI_TK_OK);
+                        }
+
+                        assert(wui_tk_render_scene_cpu(
+                                   &s, atlas, got, w, h, w, pclip, clear_col, dpr, 0u) == WUI_TK_OK);
+                        assert(memcmp(got, ref, n * sizeof(uint32_t)) == 0);
+                        wui_tk_scene_destroy(&s);
+                    }
+                }
+            }
+        }
+        free(got);
+        free(ref);
+    }
+
+    /* Wide glyph (> WUI_TK_CPU_CHUNK) on a non-uniform background exercises multi-chunk fallback. */
+    {
+        enum { WW = 300, WH = 24 };
+        uint32_t *got = (uint32_t *)malloc((size_t)WW * WH * sizeof(uint32_t));
+        uint32_t *ref = (uint32_t *)malloc((size_t)WW * WH * sizeof(uint32_t));
+        assert(got && ref);
+        wui_tk_rect2f vp = wui_tk_rect2f_make(0.0f, 0.0f, (float)WW, (float)WH);
+        wui_tk_rect2i full = wui_tk_rect2i_make(0, 0, WW, WH);
+        wui_tk_color clear_col = wui_tk_rgba(0x10u, 0x18u, 0x20u, 0xFFu);
+
+        for (size_t mi = 0u; mi < 4u; mi++) {
+            const wui_tk_glyph_atlas_view *atlas = &atlases[modes[mi].atlas_idx];
+            wui_tk_scene s = {0};
+            assert(wui_tk_scene_reset(&s, vp) == WUI_TK_OK);
+            assert(wui_tk_scene_add_rect(
+                       &s, wui_tk_rect2f_make(120.0f, 0.0f, 80.0f, (float)WH),
+                       wui_tk_rgba(60u, 40u, 90u, 255u), 0.0f,
+                       wui_tk_rgba(0, 0, 0, 0), 0.0f, WUI_TK_CORNER_NONE) == WUI_TK_OK);
+            assert(wui_tk_render_scene_cpu(
+                       &s, atlas, ref, WW, WH, WW, full, clear_col, 1.0f, 0u) == WUI_TK_OK);
+
+            wui_tk_instance g = {0};
+            g.x = 6.0f;
+            g.y = 4.0f;
+            g.width = 280.0f;
+            g.height = 16.0f;
+            g.uv_min_x = wui_tk_to_unorm16(8.0f / (float)AW);
+            g.uv_min_y = wui_tk_to_unorm16(8.0f / (float)AH);
+            g.uv_max_x = wui_tk_to_unorm16(288.0f / (float)AW);
+            g.uv_max_y = wui_tk_to_unorm16(24.0f / (float)AH);
+            g.fill_from = colors[1];
+            g.fill_to = colors[1];
+            g.kind_and_corners = wui_tk_pack_kind_and_corners(
+                WUI_TK_PRIM_GLYPH, modes[mi].corner_mask);
+            assert(wui_tk_scene_add_instance(&s, g) == WUI_TK_OK);
+            ref_paint_glyph_generic(
+                ref, WW, WH, full, atlas, &g, wui_tk_vec2f_make(0.0f, 0.0f),
+                wui_tk_clip_rect_from_rect2f(vp), 1.0f);
+
+            assert(wui_tk_render_scene_cpu(
+                       &s, atlas, got, WW, WH, WW, full, clear_col, 1.0f, 0u) == WUI_TK_OK);
+            assert(memcmp(got, ref, (size_t)WW * WH * sizeof(uint32_t)) == 0);
+            wui_tk_scene_destroy(&s);
+        }
+        free(got);
+        free(ref);
+    }
+
+    free(r8_buf);
+    free(rgba_buf);
 }
 
 /* Verifies that wui_tk_render_scene_cpu_rgba8() preserves pixels outside paint_clip
@@ -1654,6 +2106,7 @@ int main(void) {
     test_blend_modes_and_blend_rect();
     test_image_shapes_text_and_gradients();
     test_solid_rect_9patch_pixel_exact_vs_full_sdf();
+    test_glyph_fast_path_pixel_exact_vs_generic();
     test_render_scene_cpu_rgba8_clipped_and_alignment();
     test_px_float_op_wide_span_heap_fallback();
     test_row_clip_equivalence();

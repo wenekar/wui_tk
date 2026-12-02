@@ -172,26 +172,188 @@ static uint8_t sample_atlas_cov(const wui_tk_glyph_atlas_view *atlas, uint8_t co
     return atlas->pixels.data[off + 3u];
 }
 
+static inline uint32_t color_to_argb32(wui_tk_color c) {
+    return ((uint32_t)c.a << 24) |
+           ((uint32_t)c.r << 16) |
+           ((uint32_t)c.g << 8) |
+           (uint32_t)c.b;
+}
+
+static _Atomic(const struct wui_tk_render_kernels *) g_px_kernels_cache;
+
+static const struct wui_tk_render_kernels *px_scene_kernels(void) {
+    const struct wui_tk_render_kernels *k =
+        atomic_load_explicit(&g_px_kernels_cache, memory_order_acquire);
+    if (!k) {
+        k = wui_tk_render_kernels_for(wui_tk_render_isa_resolve(WUI_TK_ISA_AUTO));
+        atomic_store_explicit(&g_px_kernels_cache, k, memory_order_release);
+    }
+    return k;
+}
+
+#ifndef _WIN32
+static _Thread_local wui_tk_pair_lut *g_px_luts_tls;
+static pthread_key_t g_px_luts_key;
+static pthread_once_t g_px_luts_once = PTHREAD_ONCE_INIT;
+static bool g_px_luts_key_ok;
+
+static void px_luts_destroy(void *p) {
+    wui_tk_pair_lut_destroy((wui_tk_pair_lut *)p);
+    free(p);
+}
+
+static void px_luts_key_init(void) {
+    g_px_luts_key_ok = pthread_key_create(&g_px_luts_key, px_luts_destroy) == 0;
+}
+
+static wui_tk_pair_lut *px_luts_get(void) {
+    if (g_px_luts_tls) {
+        return g_px_luts_tls;
+    }
+    pthread_once(&g_px_luts_once, px_luts_key_init);
+    if (!g_px_luts_key_ok) {
+        return NULL;
+    }
+    size_t sz = (sizeof(wui_tk_pair_lut) + 63u) & ~(size_t)63u;
+    wui_tk_pair_lut *luts = (wui_tk_pair_lut *)aligned_alloc(64, sz);
+    if (!luts) {
+        return NULL;
+    }
+    memset(luts, 0, sizeof(*luts));
+    if (pthread_setspecific(g_px_luts_key, luts) != 0) {
+        free(luts);
+        return NULL;
+    }
+    g_px_luts_tls = luts;
+    return luts;
+}
+#else
+static wui_tk_pair_lut *px_luts_get(void) {
+    return NULL;
+}
+#endif
+
+struct px_text_lut_cache {
+    wui_tk_pair_lut *luts;
+    uint32_t alpha_fg;
+    uint32_t alpha_bg;
+    const uint32_t *alpha_lut;
+    uint32_t subpx_fg;
+    uint32_t subpx_bg;
+    const wui_tk_subpx_lut *subpx_lut;
+    bool luts_failed;
+};
+
+static inline bool px_uniform(const uint32_t *dst, int32_t n) {
+    uint32_t c = dst[0];
+    for (int32_t i = 1; i < n; i++) {
+        if (dst[i] != c) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static inline const uint32_t *px_lut_lookup_alpha(
+    struct px_text_lut_cache *cache, uint32_t fg, uint32_t bg) {
+    if (cache->alpha_lut && cache->alpha_fg == fg && cache->alpha_bg == bg) {
+        return cache->alpha_lut;
+    }
+    if (!cache->luts) {
+        if (cache->luts_failed) {
+            return NULL;
+        }
+        cache->luts = px_luts_get();
+        if (!cache->luts) {
+            cache->luts_failed = true;
+            return NULL;
+        }
+    }
+    const uint32_t *lut = wui_tk_pair_lut_alpha(cache->luts, fg, bg, false);
+    if (lut) {
+        cache->alpha_fg = fg;
+        cache->alpha_bg = bg;
+        cache->alpha_lut = lut;
+    }
+    return lut;
+}
+
+static inline void px_blend_alpha_span(
+    const struct wui_tk_render_kernels *k, struct px_text_lut_cache *cache,
+    uint32_t *dst, const uint8_t *cov, int32_t n, uint32_t fg) {
+    if (n <= 0) {
+        return;
+    }
+    if (px_uniform(dst, n)) {
+        const uint32_t *lut = px_lut_lookup_alpha(cache, fg, dst[0]);
+        if (lut) {
+            k->compose_alpha_lut(dst, cov, n, lut);
+            return;
+        }
+    }
+    k->blend_any(dst, cov, n, fg);
+}
+
+static inline void px_blend_subpx_span(
+    const struct wui_tk_render_kernels *k, struct px_text_lut_cache *cache,
+    uint32_t *dst, const uint8_t *cov, int32_t n, uint32_t fg) {
+    if (px_uniform(dst, n)) {
+        uint32_t bg = dst[0];
+        const wui_tk_subpx_lut *lut = NULL;
+        if (cache->subpx_lut && cache->subpx_fg == fg && cache->subpx_bg == bg) {
+            lut = cache->subpx_lut;
+        } else {
+            if (!cache->luts && !cache->luts_failed) {
+                cache->luts = px_luts_get();
+                if (!cache->luts) {
+                    cache->luts_failed = true;
+                }
+            }
+            if (cache->luts) {
+                lut = wui_tk_pair_lut_subpx(cache->luts, fg, bg, false);
+                if (lut) {
+                    cache->subpx_fg = fg;
+                    cache->subpx_bg = bg;
+                    cache->subpx_lut = lut;
+                }
+            }
+        }
+        if (lut) {
+            k->compose_subpx_lut(dst, cov, n, lut, bg);
+            return;
+        }
+    }
+    k->blend_any_subpx(dst, cov, n, fg);
+}
+
 static wui_tk_rect2i compute_instance_bounds_px(
-    wui_tk_rect2f local_box, float pad, wui_tk_xform xf,
+    wui_tk_rect2f local_box, float pad, wui_tk_xform xf, bool xf_trans_only,
     wui_tk_clip_rect clip, float dpr, wui_tk_rect2i target_clip) {
     float x0 = local_box.x - pad;
     float y0 = local_box.y - pad;
     float x1 = local_box.x + local_box.width + pad;
     float y1 = local_box.y + local_box.height + pad;
-    wui_tk_vec2f pts[4] = {
-        wui_tk_xform_apply(xf, wui_tk_vec2f_make(x0, y0)),
-        wui_tk_xform_apply(xf, wui_tk_vec2f_make(x1, y0)),
-        wui_tk_xform_apply(xf, wui_tk_vec2f_make(x1, y1)),
-        wui_tk_xform_apply(xf, wui_tk_vec2f_make(x0, y1)),
-    };
-    float min_x = pts[0].x, max_x = pts[0].x;
-    float min_y = pts[0].y, max_y = pts[0].y;
-    for (int i = 1; i < 4; i++) {
-        if (pts[i].x < min_x) min_x = pts[i].x;
-        if (pts[i].x > max_x) max_x = pts[i].x;
-        if (pts[i].y < min_y) min_y = pts[i].y;
-        if (pts[i].y > max_y) max_y = pts[i].y;
+    float min_x, max_x, min_y, max_y;
+    if (xf_trans_only && x0 <= x1 && y0 <= y1) {
+        min_x = x0 + xf.dx;
+        max_x = x1 + xf.dx;
+        min_y = y0 + xf.dy;
+        max_y = y1 + xf.dy;
+    } else {
+        wui_tk_vec2f pts[4] = {
+            wui_tk_xform_apply(xf, wui_tk_vec2f_make(x0, y0)),
+            wui_tk_xform_apply(xf, wui_tk_vec2f_make(x1, y0)),
+            wui_tk_xform_apply(xf, wui_tk_vec2f_make(x1, y1)),
+            wui_tk_xform_apply(xf, wui_tk_vec2f_make(x0, y1)),
+        };
+        min_x = pts[0].x; max_x = pts[0].x;
+        min_y = pts[0].y; max_y = pts[0].y;
+        for (int i = 1; i < 4; i++) {
+            if (pts[i].x < min_x) min_x = pts[i].x;
+            if (pts[i].x > max_x) max_x = pts[i].x;
+            if (pts[i].y < min_y) min_y = pts[i].y;
+            if (pts[i].y > max_y) max_y = pts[i].y;
+        }
     }
     if (min_x < clip.min_x) min_x = clip.min_x;
     if (min_y < clip.min_y) min_y = clip.min_y;
@@ -250,8 +412,232 @@ static inline wui_tk_vec2f px_xform_inv_apply(
         (-inv->c * tx + inv->a * ty) * inv->inv_det);
 }
 
+static inline void fill_or_blend_const(
+    const struct wui_tk_render_kernels *k,
+    struct px_text_lut_cache *lut_cache,
+    uint32_t *dst,
+    int32_t n,
+    uint32_t color_opaque,
+    uint8_t cov) {
+    if (n <= 0 || cov == 0u) {
+        return;
+    }
+    if (cov == 255u) {
+        k->fill(dst, n, color_opaque);
+        return;
+    }
+    if (px_uniform(dst, n)) {
+        uint32_t bg = dst[0];
+        uint32_t blended = (lut_cache->alpha_lut &&
+                            lut_cache->alpha_fg == color_opaque &&
+                            lut_cache->alpha_bg == bg)
+            ? lut_cache->alpha_lut[cov]
+            : wui_tk_blend_px(color_opaque, bg, cov);
+        k->fill(dst, n, blended);
+        return;
+    }
+    k->blend_rect(dst, n, color_opaque, cov);
+}
+
+static inline void safe_span_px(
+    float safe0, float safe1, int32_t vis0, int32_t vis1, float dpr,
+    int32_t *out0, int32_t *out1) {
+    *out0 = vis1;
+    *out1 = vis0;
+    if (!(safe0 < safe1) || vis0 >= vis1) {
+        return;
+    }
+    float v0 = ((float)vis0 + 0.5f) / dpr;
+    float v1 = ((float)(vis1 - 1) + 0.5f) / dpr;
+    int32_t p0 = vis1;
+    int32_t p1 = vis0;
+    if (safe0 <= v0) {
+        p0 = vis0;
+    } else if (safe0 <= v1) {
+        p0 = ceil_i32(safe0 * dpr - 0.5f + 1e-4f);
+        if (p0 < vis0) p0 = vis0;
+        if (p0 > vis1) p0 = vis1;
+    }
+    if (safe1 >= v1) {
+        p1 = vis1;
+    } else if (safe1 >= v0) {
+        p1 = floor_i32(safe1 * dpr - 0.5f - 1e-4f) + 1;
+        if (p1 < vis0) p1 = vis0;
+        if (p1 > vis1) p1 = vis1;
+    }
+    *out0 = p0;
+    *out1 = p1;
+}
+
+static inline void eval_1d_rect_cov(
+    float d, float eff_dpr, float clip_alpha, float border_px,
+    bool has_border, uint8_t fill_alpha, float fill_a_f, float border_a_f,
+    uint8_t *out_fc, uint8_t *out_bc) {
+    float outer_cov = clampf01(0.5f - d * eff_dpr) * clip_alpha;
+    if (outer_cov <= 0.0f) {
+        *out_fc = 0u;
+        *out_bc = 0u;
+        return;
+    }
+    if (has_border) {
+        float stroke_mix = clampf01(0.5f + (d + border_px) * eff_dpr);
+        *out_fc = fill_alpha > 0u
+            ? quantize_cov_f(fill_a_f * (1.0f - stroke_mix) * outer_cov)
+            : 0u;
+        *out_bc = quantize_cov_f(border_a_f * stroke_mix * outer_cov);
+    } else {
+        *out_fc = fill_alpha > 0u ? quantize_cov_f(fill_a_f * outer_cov) : 0u;
+        *out_bc = 0u;
+    }
+}
+
+struct rect_vstrip {
+    uint8_t fc[WUI_TK_CPU_CHUNK];
+    uint8_t bc[WUI_TK_CPU_CHUNK];
+    uint32_t opaque_px[WUI_TK_CPU_CHUNK];
+    uint8_t opaque_mask[WUI_TK_CPU_CHUNK];
+    int32_t x0;
+    int32_t w;
+    int32_t f_lo;
+    int32_t f_hi;
+    int32_t b_lo;
+    int32_t b_hi;
+    bool ready;
+    bool all_binary;
+};
+
+static bool build_rect_vstrip(
+    struct rect_vstrip *s,
+    int32_t x0,
+    int32_t x1,
+    wui_tk_clip_rect clip,
+    float clip_dpr,
+    float eff_dpr,
+    float dpr,
+    float xf_dx,
+    float cx,
+    float hx,
+    float r_top_l,
+    float r_bot_l,
+    float r_top_r,
+    float r_bot_r,
+    float border_px,
+    bool has_border,
+    uint8_t fill_alpha,
+    float fill_a_f,
+    float border_a_f,
+    uint32_t fill_opaque,
+    uint32_t border_opaque) {
+    int32_t w = x1 - x0;
+    s->ready = false;
+    if (w <= 0 || w > WUI_TK_CPU_CHUNK) {
+        return false;
+    }
+    s->x0 = x0;
+    s->w = w;
+    s->f_lo = w;
+    s->f_hi = 0;
+    s->b_lo = w;
+    s->b_hi = 0;
+    s->all_binary = true;
+
+    for (int32_t j = 0; j < w; j++) {
+        float wx = ((float)(x0 + j) + 0.5f) / dpr;
+        if (wx < clip.min_x || wx > clip.max_x) {
+            s->fc[j] = 0u;
+            s->bc[j] = 0u;
+            s->opaque_mask[j] = 0u;
+            continue;
+        }
+        float dx0 = wx - clip.min_x;
+        float dx1 = clip.max_x - wx;
+        float min_cd_x = dx0 < dx1 ? dx0 : dx1;
+        float clip_alpha = clampf01(min_cd_x * clip_dpr + 0.5f);
+        if (clip_alpha <= 0.001f) {
+            s->fc[j] = 0u;
+            s->bc[j] = 0u;
+            s->opaque_mask[j] = 0u;
+            continue;
+        }
+        float lx = (wx - xf_dx) - cx;
+        float abs_lx_m_hx = fabsf(lx) - hx;
+        float r_a = lx < 0.0f ? r_top_l : r_top_r;
+        float r_b = lx < 0.0f ? r_bot_l : r_bot_r;
+        uint8_t fc = 0u;
+        uint8_t bc = 0u;
+        eval_1d_rect_cov((abs_lx_m_hx + r_a) - r_a, eff_dpr, clip_alpha, border_px,
+                         has_border, fill_alpha, fill_a_f, border_a_f, &fc, &bc);
+        if (r_a != r_b) {
+            uint8_t fc2 = 0u;
+            uint8_t bc2 = 0u;
+            eval_1d_rect_cov((abs_lx_m_hx + r_b) - r_b, eff_dpr, clip_alpha, border_px,
+                             has_border, fill_alpha, fill_a_f, border_a_f, &fc2, &bc2);
+            if (fc != fc2 || bc != bc2) {
+                /* Asymmetric top and bottom radii differed by one ULP across a quantization
+                 * boundary, so defer this strip to per-row SDF evaluation. */
+                return false;
+            }
+        }
+        s->fc[j] = fc;
+        s->bc[j] = bc;
+        if (fc != 0u) {
+            if (j < s->f_lo) s->f_lo = j;
+            s->f_hi = j + 1;
+        }
+        if (bc != 0u) {
+            if (j < s->b_lo) s->b_lo = j;
+            s->b_hi = j + 1;
+        }
+        if ((fc != 0u && fc != 255u) || (bc != 0u && bc != 255u)) {
+            s->all_binary = false;
+        } else if (bc == 255u) {
+            s->opaque_px[j] = border_opaque;
+            s->opaque_mask[j] = 1u;
+        } else if (fc == 255u) {
+            s->opaque_px[j] = fill_opaque;
+            s->opaque_mask[j] = 1u;
+        } else {
+            s->opaque_mask[j] = 0u;
+        }
+    }
+    s->ready = true;
+    return true;
+}
+
+static inline void apply_rect_vstrip(
+    const struct wui_tk_render_kernels *k,
+    struct px_text_lut_cache *lut_cache,
+    uint32_t *row,
+    const struct rect_vstrip *s,
+    uint32_t fill_opaque,
+    uint32_t border_opaque) {
+    if (s->all_binary) {
+        if (s->f_lo >= s->f_hi && s->b_lo >= s->b_hi) {
+            return;
+        }
+        int32_t lo = s->f_lo < s->b_lo ? s->f_lo : s->b_lo;
+        int32_t hi = s->f_hi > s->b_hi ? s->f_hi : s->b_hi;
+        uint32_t *dst = row + s->x0;
+        for (int32_t j = lo; j < hi; j++) {
+            if (s->opaque_mask[j]) {
+                dst[j] = s->opaque_px[j];
+            }
+        }
+        return;
+    }
+    if (s->f_lo < s->f_hi) {
+        px_blend_alpha_span(k, lut_cache, row + s->x0 + s->f_lo,
+                            s->fc + s->f_lo, s->f_hi - s->f_lo, fill_opaque);
+    }
+    if (s->b_lo < s->b_hi) {
+        px_blend_alpha_span(k, lut_cache, row + s->x0 + s->b_lo,
+                            s->bc + s->b_lo, s->b_hi - s->b_lo, border_opaque);
+    }
+}
+
 static void paint_cpu_solid_rect_sdf_span(
     const struct wui_tk_render_kernels *k,
+    struct px_text_lut_cache *lut_cache,
     uint32_t *row,
     int32_t span_x0,
     int32_t span_x1,
@@ -259,6 +645,7 @@ static void paint_cpu_solid_rect_sdf_span(
     float min_cd_y,
     wui_tk_clip_rect clip,
     float clip_dpr,
+    float clip_margin,
     float eff_dpr,
     float dpr,
     float xf_dx,
@@ -276,65 +663,693 @@ static void paint_cpu_solid_rect_sdf_span(
     float border_a_f,
     uint32_t fill_opaque,
     uint32_t border_opaque) {
+    if (span_x0 >= span_x1) {
+        return;
+    }
     uint8_t cov_buf[WUI_TK_CPU_CHUNK];
     uint8_t border_cov_buf[WUI_TK_CPU_CHUNK];
     float ly = (wy - xf_dy) - cy;
+    float wx_first = ((float)span_x0 + 0.5f) / dpr;
+    float wx_last = ((float)(span_x1 - 1) + 0.5f) / dpr;
+    bool span_unclipped = (min_cd_y >= clip_margin &&
+                           wx_first >= clip.min_x + clip_margin &&
+                           wx_last <= clip.max_x - clip_margin);
 
     for (int32_t px0 = span_x0; px0 < span_x1; px0 += WUI_TK_CPU_CHUNK) {
         int32_t n = span_x1 - px0;
         if (n > WUI_TK_CPU_CHUNK) {
             n = WUI_TK_CPU_CHUNK;
         }
-        bool any_border = false;
+        int32_t f_lo = n;
+        int32_t f_hi = 0;
+        int32_t b_lo = n;
+        int32_t b_hi = 0;
 
-        for (int32_t j = 0; j < n; j++) {
-            float wx = ((float)(px0 + j) + 0.5f) / dpr;
-            cov_buf[j] = 0u;
-            border_cov_buf[j] = 0u;
-
-            if (wx < clip.min_x || wx > clip.max_x) {
-                continue;
-            }
-            float dx0 = wx - clip.min_x;
-            float dx1 = clip.max_x - wx;
-            float min_cd = dx0 < dx1 ? dx0 : dx1;
-            if (min_cd_y < min_cd) min_cd = min_cd_y;
-            float clip_alpha = clampf01(min_cd * clip_dpr + 0.5f);
-            if (clip_alpha <= 0.001f) {
-                continue;
-            }
-
-            float lx = (wx - xf_dx) - cx;
-            float d = sd_rounded_box(lx, ly, hx, hy, corner_mask, radius_px);
-            float outer_cov = clampf01(0.5f - d * eff_dpr) * clip_alpha;
-            if (outer_cov <= 0.0f) {
-                continue;
-            }
-            if (has_border) {
-                float stroke_mix = clampf01(0.5f + (d + border_px) * eff_dpr);
-                float fill_a = fill_a_f * (1.0f - stroke_mix) * outer_cov;
-                float bord_a = border_a_f * stroke_mix * outer_cov;
-                cov_buf[j] = quantize_cov_f(fill_a);
-                border_cov_buf[j] = quantize_cov_f(bord_a);
-                if (border_cov_buf[j] > 0u) {
-                    any_border = true;
+        if (span_unclipped) {
+            for (int32_t j = 0; j < n; j++) {
+                float wx = ((float)(px0 + j) + 0.5f) / dpr;
+                float lx = (wx - xf_dx) - cx;
+                float d = sd_rounded_box(lx, ly, hx, hy, corner_mask, radius_px);
+                float outer_cov = clampf01(0.5f - d * eff_dpr);
+                if (outer_cov <= 0.0f) {
+                    cov_buf[j] = 0u;
+                    border_cov_buf[j] = 0u;
+                    continue;
                 }
-            } else {
-                cov_buf[j] = quantize_cov_f(fill_a_f * outer_cov);
+                if (has_border) {
+                    float stroke_mix = clampf01(0.5f + (d + border_px) * eff_dpr);
+                    uint8_t fc = fill_alpha > 0u
+                        ? quantize_cov_f(fill_a_f * (1.0f - stroke_mix) * outer_cov)
+                        : 0u;
+                    uint8_t bc = quantize_cov_f(border_a_f * stroke_mix * outer_cov);
+                    cov_buf[j] = fc;
+                    border_cov_buf[j] = bc;
+                    if (fc > 0u) {
+                        if (j < f_lo) f_lo = j;
+                        f_hi = j + 1;
+                    }
+                    if (bc > 0u) {
+                        if (j < b_lo) b_lo = j;
+                        b_hi = j + 1;
+                    }
+                } else {
+                    uint8_t fc = fill_alpha > 0u ? quantize_cov_f(fill_a_f * outer_cov) : 0u;
+                    cov_buf[j] = fc;
+                    if (fc > 0u) {
+                        if (j < f_lo) f_lo = j;
+                        f_hi = j + 1;
+                    }
+                }
+            }
+        } else {
+            for (int32_t j = 0; j < n; j++) {
+                float wx = ((float)(px0 + j) + 0.5f) / dpr;
+                cov_buf[j] = 0u;
+                border_cov_buf[j] = 0u;
+
+                if (wx < clip.min_x || wx > clip.max_x) {
+                    continue;
+                }
+                float dx0 = wx - clip.min_x;
+                float dx1 = clip.max_x - wx;
+                float min_cd = dx0 < dx1 ? dx0 : dx1;
+                if (min_cd_y < min_cd) min_cd = min_cd_y;
+                float clip_alpha = clampf01(min_cd * clip_dpr + 0.5f);
+                if (clip_alpha <= 0.001f) {
+                    continue;
+                }
+
+                float lx = (wx - xf_dx) - cx;
+                float d = sd_rounded_box(lx, ly, hx, hy, corner_mask, radius_px);
+                float outer_cov = clampf01(0.5f - d * eff_dpr) * clip_alpha;
+                if (outer_cov <= 0.0f) {
+                    continue;
+                }
+                if (has_border) {
+                    float stroke_mix = clampf01(0.5f + (d + border_px) * eff_dpr);
+                    uint8_t fc = fill_alpha > 0u
+                        ? quantize_cov_f(fill_a_f * (1.0f - stroke_mix) * outer_cov)
+                        : 0u;
+                    uint8_t bc = quantize_cov_f(border_a_f * stroke_mix * outer_cov);
+                    cov_buf[j] = fc;
+                    border_cov_buf[j] = bc;
+                    if (fc > 0u) {
+                        if (j < f_lo) f_lo = j;
+                        f_hi = j + 1;
+                    }
+                    if (bc > 0u) {
+                        if (j < b_lo) b_lo = j;
+                        b_hi = j + 1;
+                    }
+                } else {
+                    uint8_t fc = fill_alpha > 0u ? quantize_cov_f(fill_a_f * outer_cov) : 0u;
+                    cov_buf[j] = fc;
+                    if (fc > 0u) {
+                        if (j < f_lo) f_lo = j;
+                        f_hi = j + 1;
+                    }
+                }
             }
         }
 
-        if (fill_alpha > 0u) {
-            k->blend_any(row + px0, cov_buf, n, fill_opaque);
+        if (f_lo < f_hi) {
+            int32_t fn = f_hi - f_lo;
+            if (fn <= 16) {
+                k->blend_any(row + px0 + f_lo, cov_buf + f_lo, fn, fill_opaque);
+            } else {
+                px_blend_alpha_span(k, lut_cache, row + px0 + f_lo,
+                                    cov_buf + f_lo, fn, fill_opaque);
+            }
         }
-        if (any_border) {
-            k->blend_any(row + px0, border_cov_buf, n, border_opaque);
+        if (b_lo < b_hi) {
+            int32_t bn = b_hi - b_lo;
+            if (bn <= 16) {
+                k->blend_any(row + px0 + b_lo, border_cov_buf + b_lo, bn, border_opaque);
+            } else {
+                px_blend_alpha_span(k, lut_cache, row + px0 + b_lo,
+                                    border_cov_buf + b_lo, bn, border_opaque);
+            }
         }
     }
 }
 
+static void paint_cpu_solid_rect_cap_row(
+    const struct wui_tk_render_kernels *k,
+    struct px_text_lut_cache *lut_cache,
+    uint32_t *row,
+    int32_t vis_x,
+    int32_t x_end,
+    int32_t sx0,
+    int32_t sx1,
+    float wy,
+    float ly,
+    float min_cd_y,
+    float clip_alpha_y,
+    wui_tk_clip_rect clip,
+    float clip_dpr,
+    float clip_margin,
+    float eff_dpr,
+    float dpr,
+    float xf_dx,
+    float xf_dy,
+    float cx,
+    float cy,
+    float hx,
+    float hy,
+    uint8_t corner_mask,
+    float radius_px,
+    float r_l,
+    float r_r,
+    float border_px,
+    bool has_border,
+    uint8_t fill_alpha,
+    float fill_a_f,
+    float border_a_f,
+    uint32_t fill_opaque,
+    uint32_t border_opaque) {
+    if (sx0 >= sx1) {
+        paint_cpu_solid_rect_sdf_span(
+            k, lut_cache, row, vis_x, x_end, wy, min_cd_y, clip, clip_dpr, clip_margin,
+            eff_dpr, dpr, xf_dx, xf_dy, cx, cy, hx, hy, corner_mask, radius_px, border_px,
+            has_border, fill_alpha, fill_a_f, border_a_f, fill_opaque, border_opaque);
+        return;
+    }
+
+    if (vis_x < sx0) {
+        paint_cpu_solid_rect_sdf_span(
+            k, lut_cache, row, vis_x, sx0, wy, min_cd_y, clip, clip_dpr, clip_margin,
+            eff_dpr, dpr, xf_dx, xf_dy, cx, cy, hx, hy, corner_mask, radius_px, border_px,
+            has_border, fill_alpha, fill_a_f, border_a_f, fill_opaque, border_opaque);
+    }
+
+    float abs_ly_m_hy = fabsf(ly) - hy;
+    uint8_t fc_l = 0u;
+    uint8_t bc_l = 0u;
+    eval_1d_rect_cov((abs_ly_m_hy + r_l) - r_l, eff_dpr, clip_alpha_y, border_px,
+                     has_border, fill_alpha, fill_a_f, border_a_f, &fc_l, &bc_l);
+    bool split_center = false;
+    uint8_t fc_r = fc_l;
+    uint8_t bc_r = bc_l;
+    if (r_l != r_r) {
+        eval_1d_rect_cov((abs_ly_m_hy + r_r) - r_r, eff_dpr, clip_alpha_y, border_px,
+                         has_border, fill_alpha, fill_a_f, border_a_f, &fc_r, &bc_r);
+        split_center = (fc_l != fc_r || bc_l != bc_r);
+    }
+    if (!split_center) {
+        if (fc_l > 0u) {
+            fill_or_blend_const(k, lut_cache, row + sx0, sx1 - sx0, fill_opaque, fc_l);
+        }
+        if (bc_l > 0u) {
+            fill_or_blend_const(k, lut_cache, row + sx0, sx1 - sx0, border_opaque, bc_l);
+        }
+    } else {
+        int32_t split = sx0;
+        while (split < sx1 && (((float)split + 0.5f) / dpr - xf_dx) - cx < 0.0f) {
+            split++;
+        }
+        if (sx0 < split) {
+            if (fc_l > 0u) {
+                fill_or_blend_const(k, lut_cache, row + sx0, split - sx0, fill_opaque, fc_l);
+            }
+            if (bc_l > 0u) {
+                fill_or_blend_const(k, lut_cache, row + sx0, split - sx0, border_opaque, bc_l);
+            }
+        }
+        if (split < sx1) {
+            if (fc_r > 0u) {
+                fill_or_blend_const(k, lut_cache, row + split, sx1 - split, fill_opaque, fc_r);
+            }
+            if (bc_r > 0u) {
+                fill_or_blend_const(k, lut_cache, row + split, sx1 - split, border_opaque, bc_r);
+            }
+        }
+    }
+
+    if (sx1 < x_end) {
+        paint_cpu_solid_rect_sdf_span(
+            k, lut_cache, row, sx1, x_end, wy, min_cd_y, clip, clip_dpr, clip_margin,
+            eff_dpr, dpr, xf_dx, xf_dy, cx, cy, hx, hy, corner_mask, radius_px, border_px,
+            has_border, fill_alpha, fill_a_f, border_a_f, fill_opaque, border_opaque);
+    }
+}
+
+static bool paint_cpu_glyph_fast(
+    const struct wui_tk_render_kernels *k,
+    struct px_text_lut_cache *lut_cache,
+    const wui_tk_glyph_atlas_view *atlas,
+    uint32_t *px,
+    int32_t stride_px,
+    wui_tk_rect2i target_clip,
+    float dpr,
+    float clip_dpr,
+    const wui_tk_instance *inst,
+    uint8_t corner_mask,
+    wui_tk_xform xf,
+    wui_tk_clip_rect clip,
+    wui_tk_color fill,
+    float box_x,
+    float box_y,
+    float box_w,
+    float box_h,
+    float hx,
+    float hy,
+    float cx,
+    float cy) {
+    if (atlas->width > 65536u || atlas->height > 65536u) {
+        return false;
+    }
+    float gx0 = box_x + xf.dx;
+    float gx1 = box_x + box_w + xf.dx;
+    float gy0 = box_y + xf.dy;
+    float gy1 = box_y + box_h + xf.dy;
+
+    float min_x = gx0 > clip.min_x ? gx0 : clip.min_x;
+    float max_x = gx1 < clip.max_x ? gx1 : clip.max_x;
+    float min_y = gy0 > clip.min_y ? gy0 : clip.min_y;
+    float max_y = gy1 < clip.max_y ? gy1 : clip.max_y;
+    if (!(max_x > min_x && max_y > min_y)) {
+        return true;
+    }
+
+    int32_t tc_x1 = target_clip.x + target_clip.width;
+    int32_t tc_y1 = target_clip.y + target_clip.height;
+    float sx0 = min_x * dpr;
+    float sx1 = max_x * dpr;
+    float sy0 = min_y * dpr;
+    float sy1 = max_y * dpr;
+    int32_t px_x0 = (sx0 <= (float)target_clip.x) ? target_clip.x
+        : (sx0 >= (float)tc_x1 ? tc_x1 : floor_i32(sx0));
+    int32_t px_x1 = (sx1 >= (float)tc_x1) ? tc_x1
+        : (sx1 <= (float)target_clip.x ? target_clip.x : ceil_i32(sx1));
+    int32_t px_y0 = (sy0 <= (float)target_clip.y) ? target_clip.y
+        : (sy0 >= (float)tc_y1 ? tc_y1 : floor_i32(sy0));
+    int32_t px_y1 = (sy1 >= (float)tc_y1) ? tc_y1
+        : (sy1 <= (float)target_clip.y ? target_clip.y : ceil_i32(sy1));
+
+    while (px_x0 < px_x1) {
+        float wx = ((float)px_x0 + 0.5f) / dpr;
+        float lx = (wx - xf.dx) - cx;
+        if (wx >= clip.min_x && wx <= clip.max_x && lx >= -hx && lx <= hx) {
+            break;
+        }
+        px_x0++;
+    }
+    while (px_x1 > px_x0) {
+        float wx = ((float)(px_x1 - 1) + 0.5f) / dpr;
+        float lx = (wx - xf.dx) - cx;
+        if (wx >= clip.min_x && wx <= clip.max_x && lx >= -hx && lx <= hx) {
+            break;
+        }
+        px_x1--;
+    }
+    while (px_y0 < px_y1) {
+        float wy = ((float)px_y0 + 0.5f) / dpr;
+        float ly = (wy - xf.dy) - cy;
+        if (wy >= clip.min_y && wy <= clip.max_y && ly >= -hy && ly <= hy) {
+            break;
+        }
+        px_y0++;
+    }
+    while (px_y1 > px_y0) {
+        float wy = ((float)(px_y1 - 1) + 0.5f) / dpr;
+        float ly = (wy - xf.dy) - cy;
+        if (wy >= clip.min_y && wy <= clip.max_y && ly >= -hy && ly <= hy) {
+            break;
+        }
+        px_y1--;
+    }
+
+    int32_t span_w = px_x1 - px_x0;
+    int32_t span_h = px_y1 - px_y0;
+    if (span_w <= 0 || span_h <= 0) {
+        return true;
+    }
+
+    float wx0 = ((float)px_x0 + 0.5f) / dpr;
+    float wx1 = ((float)(px_x1 - 1) + 0.5f) / dpr;
+    float wy0 = ((float)px_y0 + 0.5f) / dpr;
+    float wy1 = ((float)(px_y1 - 1) + 0.5f) / dpr;
+
+    float min_cd = wx0 - clip.min_x;
+    float cd = clip.max_x - wx1;
+    if (cd < min_cd) min_cd = cd;
+    cd = wy0 - clip.min_y;
+    if (cd < min_cd) min_cd = cd;
+    cd = clip.max_y - wy1;
+    if (cd < min_cd) min_cd = cd;
+    if (min_cd * clip_dpr + 0.5f < 1.0f) {
+        return false;
+    }
+
+    float uv_min_x = wui_tk_from_unorm16(inst->uv_min_x);
+    float uv_min_y = wui_tk_from_unorm16(inst->uv_min_y);
+    float uv_max_x = wui_tk_from_unorm16(inst->uv_max_x);
+    float uv_max_y = wui_tk_from_unorm16(inst->uv_max_y);
+    float atlas_wf = (float)atlas->width;
+    float atlas_hf = (float)atlas->height;
+
+    /* Guard band around integer texel edges absorbs IEEE 754 rounding so 1:1 stepping
+     * matches per-pixel floor_i32(u * width) bit-for-bit across atlases up to 4096 px. */
+    const float eps = 2e-3f;
+    float nx0 = (((wx0 - xf.dx) - cx) + hx) / box_w;
+    float u0 = (uv_min_x + (uv_max_x - uv_min_x) * nx0) * atlas_wf;
+    if (!(u0 >= 0.0f && u0 < atlas_wf)) {
+        return false;
+    }
+    int32_t ax0 = floor_i32(u0);
+    if (ax0 < 0 || ax0 + span_w > (int32_t)atlas->width) {
+        return false;
+    }
+    if (span_w > 1) {
+        float fx0 = u0 - (float)ax0;
+        float nx1 = (((wx1 - xf.dx) - cx) + hx) / box_w;
+        float u1 = (uv_min_x + (uv_max_x - uv_min_x) * nx1) * atlas_wf;
+        float fx1 = u1 - (float)(ax0 + (span_w - 1));
+        if (!(fx0 > eps && fx0 < 1.0f - eps && fx1 > eps && fx1 < 1.0f - eps)) {
+            return false;
+        }
+    }
+
+    float ny0 = (((wy0 - xf.dy) - cy) + hy) / box_h;
+    float v0 = (uv_min_y + (uv_max_y - uv_min_y) * ny0) * atlas_hf;
+    if (!(v0 >= 0.0f && v0 < atlas_hf)) {
+        return false;
+    }
+    int32_t ay0 = floor_i32(v0);
+    if (ay0 < 0 || ay0 + span_h > (int32_t)atlas->height) {
+        return false;
+    }
+    if (span_h > 1) {
+        float fy0 = v0 - (float)ay0;
+        float ny1 = (((wy1 - xf.dy) - cy) + hy) / box_h;
+        float v1 = (uv_min_y + (uv_max_y - uv_min_y) * ny1) * atlas_hf;
+        float fy1 = v1 - (float)(ay0 + (span_h - 1));
+        if (!(fy0 > eps && fy0 < 1.0f - eps && fy1 > eps && fy1 < 1.0f - eps)) {
+            return false;
+        }
+    }
+
+    uint32_t fill_opaque = color_to_argb32(fill) | 0xFF000000u;
+    uint8_t cov_buf[WUI_TK_CPU_CHUNK];
+
+    bool use_rgba8 = (corner_mask == 1u || corner_mask == 2u) &&
+                     atlas->rgba8_pixels.data && atlas->rgba8_pixels.len > 0u;
+    const uint8_t *rgba_base = NULL;
+    size_t rgba_stride = 0u;
+
+    if (use_rgba8) {
+        size_t row_bytes = (size_t)atlas->width * 4u;
+        size_t stride = atlas->rgba8_stride_bytes >= row_bytes
+            ? (size_t)atlas->rgba8_stride_bytes
+            : row_bytes;
+        size_t last_end = (size_t)(ay0 + span_h - 1) * stride + (size_t)(ax0 + span_w) * 4u;
+        if (last_end > atlas->rgba8_pixels.len) {
+            return false;
+        }
+        const uint8_t *base = atlas->rgba8_pixels.data +
+            (size_t)ay0 * stride + (size_t)ax0 * 4u;
+
+        if (corner_mask == 2u) {
+            const uint32_t *lut = (lut_cache->alpha_lut && lut_cache->alpha_fg == fill_opaque)
+                ? lut_cache->alpha_lut
+                : NULL;
+            uint32_t lut_bg = lut ? lut_cache->alpha_bg : 0u;
+            for (int32_t ry = 0; ry < span_h; ry++) {
+                uint32_t *dst = px + (size_t)(px_y0 + ry) * (size_t)stride_px + px_x0;
+                const uint8_t *src = base + (size_t)ry * stride;
+                if (!lut || (dst[0] != lut_bg && dst[span_w - 1] != lut_bg)) {
+                    if (px_uniform(dst, span_w)) {
+                        const uint32_t *nlut = px_lut_lookup_alpha(lut_cache, fill_opaque, dst[0]);
+                        if (nlut) {
+                            lut = nlut;
+                            lut_bg = dst[0];
+                        }
+                    }
+                }
+                if (lut) {
+                    const uint8_t *p = src;
+                    if (fill.a == 255u) {
+                        for (int32_t j = 0; j < span_w; j++, p += 4) {
+                            unsigned r = p[0], g = p[1], b = p[2];
+                            if ((r | g | b) == 0u) {
+                                continue;
+                            }
+                            unsigned gcov = (r * 77u + g * 150u + b * 29u) >> 8;
+                            if (gcov != 0u) {
+                                uint32_t d = dst[j];
+                                if (d == lut_bg) {
+                                    dst[j] = lut[gcov];
+                                } else if (gcov == 255u) {
+                                    dst[j] = fill_opaque;
+                                } else {
+                                    dst[j] = wui_tk_blend_px(fill_opaque, d, (uint8_t)gcov);
+                                }
+                            }
+                        }
+                    } else {
+                        unsigned fa = fill.a;
+                        for (int32_t j = 0; j < span_w; j++, p += 4) {
+                            unsigned r = p[0], g = p[1], b = p[2];
+                            if ((r | g | b) == 0u) {
+                                continue;
+                            }
+                            unsigned gcov = (r * 77u + g * 150u + b * 29u) >> 8;
+                            unsigned c = (fa * gcov + 127u) / 255u;
+                            if (c != 0u) {
+                                uint32_t d = dst[j];
+                                if (d == lut_bg) {
+                                    dst[j] = lut[c];
+                                } else if (c == 255u) {
+                                    dst[j] = fill_opaque;
+                                } else {
+                                    dst[j] = wui_tk_blend_px(fill_opaque, d, (uint8_t)c);
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                for (int32_t s = 0; s < span_w; s += WUI_TK_CPU_CHUNK) {
+                    int32_t n = span_w - s;
+                    if (n > WUI_TK_CPU_CHUNK) {
+                        n = WUI_TK_CPU_CHUNK;
+                    }
+                    int32_t lo = n;
+                    int32_t hi = 0;
+                    const uint8_t *p = src + (size_t)s * 4u;
+                    if (fill.a == 255u) {
+                        for (int32_t j = 0; j < n; j++, p += 4) {
+                            uint8_t c = (uint8_t)(((unsigned)p[0] * 77u +
+                                                   (unsigned)p[1] * 150u +
+                                                   (unsigned)p[2] * 29u) >> 8);
+                            cov_buf[j] = c;
+                            if (c != 0u) {
+                                if (j < lo) lo = j;
+                                hi = j + 1;
+                            }
+                        }
+                    } else {
+                        unsigned fa = fill.a;
+                        for (int32_t j = 0; j < n; j++, p += 4) {
+                            unsigned gcov = ((unsigned)p[0] * 77u +
+                                             (unsigned)p[1] * 150u +
+                                             (unsigned)p[2] * 29u) >> 8;
+                            uint8_t c = (uint8_t)((fa * gcov + 127u) / 255u);
+                            cov_buf[j] = c;
+                            if (c != 0u) {
+                                if (j < lo) lo = j;
+                                hi = j + 1;
+                            }
+                        }
+                    }
+                    if (lo < hi) {
+                        k->blend_any(dst + s + lo, cov_buf + lo, hi - lo, fill_opaque);
+                    }
+                }
+            }
+            return true;
+        }
+
+        rgba_base = base;
+        rgba_stride = stride;
+    } else {
+        if (!atlas->pixels.data || atlas->pixels.len == 0u) {
+            return true;
+        }
+        uint32_t bpp = atlas->format == WUI_TK_GLYPH_ATLAS_R8 ? 1u : 4u;
+        size_t row_bytes = (size_t)atlas->width * (size_t)bpp;
+        size_t stride = atlas->stride_bytes >= row_bytes
+            ? (size_t)atlas->stride_bytes
+            : row_bytes;
+        size_t last_end = (size_t)(ay0 + span_h - 1) * stride +
+            (size_t)(ax0 + span_w) * (size_t)bpp;
+        if (last_end > atlas->pixels.len) {
+            return false;
+        }
+        const uint8_t *base = atlas->pixels.data +
+            (size_t)ay0 * stride + (size_t)ax0 * (size_t)bpp;
+
+        if (bpp == 1u) {
+            const uint32_t *lut = (lut_cache->alpha_lut && lut_cache->alpha_fg == fill_opaque)
+                ? lut_cache->alpha_lut
+                : NULL;
+            uint32_t lut_bg = lut ? lut_cache->alpha_bg : 0u;
+            for (int32_t ry = 0; ry < span_h; ry++) {
+                uint32_t *dst = px + (size_t)(px_y0 + ry) * (size_t)stride_px + px_x0;
+                const uint8_t *src = base + (size_t)ry * stride;
+                if (fill.a == 255u) {
+                    px_blend_alpha_span(k, lut_cache, dst, src, span_w, fill_opaque);
+                    continue;
+                }
+                if (!lut || (dst[0] != lut_bg && dst[span_w - 1] != lut_bg)) {
+                    if (px_uniform(dst, span_w)) {
+                        const uint32_t *nlut = px_lut_lookup_alpha(lut_cache, fill_opaque, dst[0]);
+                        if (nlut) {
+                            lut = nlut;
+                            lut_bg = dst[0];
+                        }
+                    }
+                }
+                if (lut) {
+                    unsigned fa = fill.a;
+                    for (int32_t j = 0; j < span_w; j++) {
+                        unsigned gcov = src[j];
+                        if (gcov != 0u) {
+                            unsigned c = (fa * gcov + 127u) / 255u;
+                            if (c != 0u) {
+                                uint32_t d = dst[j];
+                                if (d == lut_bg) {
+                                    dst[j] = lut[c];
+                                } else if (c == 255u) {
+                                    dst[j] = fill_opaque;
+                                } else {
+                                    dst[j] = wui_tk_blend_px(fill_opaque, d, (uint8_t)c);
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                for (int32_t s = 0; s < span_w; s += WUI_TK_CPU_CHUNK) {
+                    int32_t n = span_w - s;
+                    if (n > WUI_TK_CPU_CHUNK) {
+                        n = WUI_TK_CPU_CHUNK;
+                    }
+                    int32_t lo = n;
+                    int32_t hi = 0;
+                    unsigned fa = fill.a;
+                    for (int32_t j = 0; j < n; j++) {
+                        uint8_t c = (uint8_t)((fa * (unsigned)src[s + j] + 127u) / 255u);
+                        cov_buf[j] = c;
+                        if (c != 0u) {
+                            if (j < lo) lo = j;
+                            hi = j + 1;
+                        }
+                    }
+                    if (lo < hi) {
+                        k->blend_any(dst + s + lo, cov_buf + lo, hi - lo, fill_opaque);
+                    }
+                }
+            }
+            return true;
+        }
+
+        rgba_base = base;
+        rgba_stride = stride;
+    }
+
+    const uint32_t *lut = (lut_cache->alpha_lut && lut_cache->alpha_fg == fill_opaque)
+        ? lut_cache->alpha_lut
+        : NULL;
+    uint32_t lut_bg = lut ? lut_cache->alpha_bg : 0u;
+    for (int32_t ry = 0; ry < span_h; ry++) {
+        uint32_t *dst = px + (size_t)(px_y0 + ry) * (size_t)stride_px + px_x0;
+        const uint8_t *src = rgba_base + (size_t)ry * rgba_stride;
+        if (!lut || (dst[0] != lut_bg && dst[span_w - 1] != lut_bg)) {
+            if (px_uniform(dst, span_w)) {
+                const uint32_t *nlut = px_lut_lookup_alpha(lut_cache, fill_opaque, dst[0]);
+                if (nlut) {
+                    lut = nlut;
+                    lut_bg = dst[0];
+                }
+            }
+        }
+        if (lut) {
+            const uint8_t *p = src + 3;
+            if (fill.a == 255u) {
+                for (int32_t j = 0; j < span_w; j++, p += 4) {
+                    unsigned gcov = *p;
+                    if (gcov != 0u) {
+                        uint32_t d = dst[j];
+                        if (d == lut_bg) {
+                            dst[j] = lut[gcov];
+                        } else if (gcov == 255u) {
+                            dst[j] = fill_opaque;
+                        } else {
+                            dst[j] = wui_tk_blend_px(fill_opaque, d, (uint8_t)gcov);
+                        }
+                    }
+                }
+            } else {
+                unsigned fa = fill.a;
+                for (int32_t j = 0; j < span_w; j++, p += 4) {
+                    unsigned gcov = *p;
+                    if (gcov != 0u) {
+                        unsigned c = (fa * gcov + 127u) / 255u;
+                        if (c != 0u) {
+                            uint32_t d = dst[j];
+                            if (d == lut_bg) {
+                                dst[j] = lut[c];
+                            } else if (c == 255u) {
+                                dst[j] = fill_opaque;
+                            } else {
+                                dst[j] = wui_tk_blend_px(fill_opaque, d, (uint8_t)c);
+                            }
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        for (int32_t s = 0; s < span_w; s += WUI_TK_CPU_CHUNK) {
+            int32_t n = span_w - s;
+            if (n > WUI_TK_CPU_CHUNK) {
+                n = WUI_TK_CPU_CHUNK;
+            }
+            int32_t lo = n;
+            int32_t hi = 0;
+            const uint8_t *p = src + (size_t)s * 4u + 3u;
+            if (fill.a == 255u) {
+                for (int32_t j = 0; j < n; j++, p += 4) {
+                    uint8_t c = *p;
+                    cov_buf[j] = c;
+                    if (c != 0u) {
+                        if (j < lo) lo = j;
+                        hi = j + 1;
+                    }
+                }
+            } else {
+                unsigned fa = fill.a;
+                for (int32_t j = 0; j < n; j++, p += 4) {
+                    uint8_t c = (uint8_t)((fa * (unsigned)(*p) + 127u) / 255u);
+                    cov_buf[j] = c;
+                    if (c != 0u) {
+                        if (j < lo) lo = j;
+                        hi = j + 1;
+                    }
+                }
+            }
+            if (lo < hi) {
+                k->blend_any(dst + s + lo, cov_buf + lo, hi - lo, fill_opaque);
+            }
+        }
+    }
+    return true;
+}
+
 static void paint_cpu_instance(
     const struct wui_tk_render_kernels *k,
+    struct px_text_lut_cache *lut_cache,
     const wui_tk_scene *scene,
     const wui_tk_glyph_atlas_view *atlas,
     uint32_t *px,
@@ -345,47 +1360,79 @@ static void paint_cpu_instance(
     const wui_tk_instance *inst) {
     uint8_t kind = (uint8_t)wui_tk_unpack_primitive_kind(inst->kind_and_corners);
     uint8_t corner_mask = wui_tk_unpack_corner_mask(inst->kind_and_corners);
-    wui_tk_easing easing = wui_tk_unpack_easing(inst->easing_and_texture);
 
-    float t = 1.0f;
-    if (inst->anim_duration_ms > 0u) {
+    wui_tk_color fill;
+    wui_tk_color border;
+    float eased = 1.0f;
+    float box_x = inst->x;
+    float box_y = inst->y;
+    if (inst->anim_duration_ms == 0u) {
+        fill = inst->fill_to;
+        border = inst->border_to;
+    } else {
         int32_t elapsed = (int32_t)(frame_time_ms - inst->anim_start_ms);
         if (elapsed < 0) elapsed = 0;
-        t = clampf01((float)elapsed / (float)inst->anim_duration_ms);
+        if (elapsed >= (int32_t)inst->anim_duration_ms) {
+            fill = inst->fill_to;
+            border = inst->border_to;
+        } else {
+            wui_tk_easing easing = wui_tk_unpack_easing(inst->easing_and_texture);
+            float t = clampf01((float)elapsed / (float)inst->anim_duration_ms);
+            eased = wui_tk_easing_eval(easing, t);
+            float color_t = clampf01(eased);
+            fill = wui_tk_color_lerp(inst->fill_from, inst->fill_to, color_t);
+            border = wui_tk_color_lerp(inst->border_from, inst->border_to, color_t);
+            box_x += inst->delta_x * (1.0f - eased);
+            box_y += inst->delta_y * (1.0f - eased);
+        }
     }
-    float eased = wui_tk_easing_eval(easing, t);
-    float color_t = clampf01(eased);
-
-    wui_tk_color fill = wui_tk_color_lerp(inst->fill_from, inst->fill_to, color_t);
-    wui_tk_color border = wui_tk_color_lerp(inst->border_from, inst->border_to, color_t);
 
     wui_tk_xform xf = inst->transform_slot < scene->xform_count
         ? scene->xforms[inst->transform_slot]
-        : wui_tk_xform_identity();
+        : (wui_tk_xform){0};
     wui_tk_clip_rect clip = inst->clip_slot < scene->clip_count
         ? scene->clips[inst->clip_slot]
         : (wui_tk_clip_rect){ 0.0f, 0.0f, 32768.0f, 32768.0f };
 
-    float opacity = wui_tk_xform_opacity(xf);
-    fill = wui_tk_color_with_alpha(fill, opacity);
-    border = wui_tk_color_with_alpha(border, opacity);
+    if (!(xf.fade <= 0.0f)) {
+        float opacity = wui_tk_xform_opacity(xf);
+        fill = wui_tk_color_with_alpha(fill, opacity);
+        border = wui_tk_color_with_alpha(border, opacity);
+    }
     if (fill.a == 0u && border.a == 0u) {
         return;
     }
 
-    float radius_px = wui_tk_from_fixed_q4(inst->radius_q4);
-    float border_px = wui_tk_from_fixed_q4(inst->border_width_q4);
-    float angle_deg = (float)inst->angle_from_deg2 * 2.0f +
-                      ((float)inst->angle_to_deg2 * 2.0f - (float)inst->angle_from_deg2 * 2.0f) * eased;
-
-    float box_x = inst->x + inst->delta_x * (1.0f - eased);
-    float box_y = inst->y + inst->delta_y * (1.0f - eased);
     float box_w = inst->width > 0.0f ? inst->width : 0.0f;
     float box_h = inst->height > 0.0f ? inst->height : 0.0f;
     float hx = box_w * 0.5f;
     float hy = box_h * 0.5f;
     float cx = box_x + hx;
     float cy = box_y + hy;
+
+    bool xf_trans_only = (xf.xx == 0.0f && xf.xy == 0.0f && xf.yx == 0.0f && xf.yy == 0.0f);
+    float clip_dpr = dpr > 0.5f ? dpr : 0.5f;
+
+    if (kind == WUI_TK_PRIM_GLYPH) {
+        if (fill.a == 0u) {
+            return;
+        }
+        if (xf_trans_only && atlas && atlas->width > 0u && atlas->height > 0u &&
+            box_w > 1e-5f && box_h > 1e-5f &&
+            paint_cpu_glyph_fast(
+                k, lut_cache, atlas, px, stride_px, target_clip, dpr, clip_dpr,
+                inst, corner_mask, xf, clip, fill, box_x, box_y, box_w, box_h,
+                hx, hy, cx, cy)) {
+            return;
+        }
+    }
+
+    float radius_px = wui_tk_from_fixed_q4(inst->radius_q4);
+    float border_px = wui_tk_from_fixed_q4(inst->border_width_q4);
+    float angle_deg = (eased == 1.0f)
+        ? ((float)inst->angle_to_deg2 * 2.0f)
+        : ((float)inst->angle_from_deg2 * 2.0f +
+           ((float)inst->angle_to_deg2 * 2.0f - (float)inst->angle_from_deg2 * 2.0f) * eased);
 
     float pad = 0.0f;
     if (kind == WUI_TK_PRIM_SHADOW) {
@@ -396,27 +1443,34 @@ static void paint_cpu_instance(
     }
 
     wui_tk_rect2i vis = compute_instance_bounds_px(
-        wui_tk_rect2f_make(box_x, box_y, box_w, box_h), pad, xf, clip, dpr, target_clip);
+        wui_tk_rect2f_make(box_x, box_y, box_w, box_h), pad, xf, xf_trans_only,
+        clip, dpr, target_clip);
     if (wui_tk_rect2i_is_empty(vis)) {
         return;
     }
 
-    float a00 = 1.0f + xf.xx;
-    float a01 = xf.xy;
-    float a10 = xf.yx;
-    float a11 = 1.0f + xf.yy;
-    float sx = sqrtf(a00 * a00 + a10 * a10);
-    float sy = sqrtf(a01 * a01 + a11 * a11);
-    float min_scale = sx < sy ? sx : sy;
-    if (min_scale < 0.001f) min_scale = 0.001f;
-    float clip_dpr = dpr > 0.5f ? dpr : 0.5f;
+    float min_scale = 1.0f;
+    if (!xf_trans_only) {
+        float a00 = 1.0f + xf.xx;
+        float a01 = xf.xy;
+        float a10 = xf.yx;
+        float a11 = 1.0f + xf.yy;
+        float sx = sqrtf(a00 * a00 + a10 * a10);
+        float sy = sqrtf(a01 * a01 + a11 * a11);
+        min_scale = sx < sy ? sx : sy;
+        if (min_scale < 0.001f) min_scale = 0.001f;
+    }
     float eff_dpr = clip_dpr * min_scale;
 
     /* Fast path: unrotated axis-aligned opaque/translucent rect with no border or radius. */
     if (kind == WUI_TK_PRIM_SOLID_RECT && radius_px <= 0.0f && border_px <= 0.0f &&
         fabsf(angle_deg) <= 0.01f && xf.xy == 0.0f && xf.yx == 0.0f) {
-        wui_tk_vec2f p0 = wui_tk_xform_apply(xf, wui_tk_vec2f_make(box_x, box_y));
-        wui_tk_vec2f p1 = wui_tk_xform_apply(xf, wui_tk_vec2f_make(box_x + box_w, box_y + box_h));
+        wui_tk_vec2f p0 = xf_trans_only
+            ? wui_tk_vec2f_make(box_x + xf.dx, box_y + xf.dy)
+            : wui_tk_xform_apply(xf, wui_tk_vec2f_make(box_x, box_y));
+        wui_tk_vec2f p1 = xf_trans_only
+            ? wui_tk_vec2f_make(box_x + box_w + xf.dx, box_y + box_h + xf.dy)
+            : wui_tk_xform_apply(xf, wui_tk_vec2f_make(box_x + box_w, box_y + box_h));
         if (p0.x >= clip.min_x && p0.y >= clip.min_y && p1.x <= clip.max_x && p1.y <= clip.max_y) {
             int32_t rx0 = (int32_t)floorf(p0.x * dpr + 0.5f);
             int32_t ry0 = (int32_t)floorf(p0.y * dpr + 0.5f);
@@ -425,8 +1479,7 @@ static void paint_cpu_instance(
             wui_tk_rect2i r = wui_tk_rect2i_intersect(
                 wui_tk_rect2i_make(rx0, ry0, rx1 - rx0, ry1 - ry0), target_clip);
             if (!wui_tk_rect2i_is_empty(r)) {
-                uint32_t fill_argb = wui_tk_color_to_argb32(fill);
-                uint32_t opaque_argb = fill_argb | 0xFF000000u;
+                uint32_t opaque_argb = color_to_argb32(fill) | 0xFF000000u;
                 for (int32_t y = r.y; y < r.y + r.height; y++) {
                     k->blend_rect(px + (size_t)y * (size_t)stride_px + r.x,
                                   r.width, opaque_argb, fill.a);
@@ -436,10 +1489,210 @@ static void paint_cpu_instance(
         }
     }
 
-    struct px_xform_inv xf_inv = px_xform_inv_make(xf);
     float fill_a_f = (float)fill.a / 255.0f;
     float border_a_f = (float)border.a / 255.0f;
     bool rect_rotated = (kind == WUI_TK_PRIM_SOLID_RECT && fabsf(angle_deg) > 0.01f);
+    uint32_t fill_opaque = color_to_argb32(fill) | 0xFF000000u;
+    uint32_t border_opaque = color_to_argb32(border) | 0xFF000000u;
+    int32_t y_end = vis.y + vis.height;
+    int32_t x_end = vis.x + vis.width;
+
+    /* Axis-aligned translation-only solid rects decompose into four small corner tiles,
+     * 1D constant top and bottom strips, precomputed 1D left and right strips, and a flat
+     * interior band so 2D SDF evaluation runs only on corner pixels. */
+    if (kind == WUI_TK_PRIM_SOLID_RECT && !rect_rotated && xf_trans_only) {
+        bool has_border = border_px > 0.0f && border.a > 0u;
+        float eff_border = has_border ? border_px : 0.0f;
+        float aa_margin = 0.5f / eff_dpr + 0.02f;
+        float clip_margin = 0.5f / clip_dpr + 0.02f;
+        float edge_margin = eff_border + aa_margin;
+
+        float min_h = hx < hy ? hx : hy;
+        float r_clamped = radius_px < min_h ? radius_px : min_h;
+        if (r_clamped < 0.0f) {
+            r_clamped = 0.0f;
+        }
+        float r_tl = (corner_mask & WUI_TK_CORNER_TOP_LEFT) ? r_clamped : 0.0f;
+        float r_tr = (corner_mask & WUI_TK_CORNER_TOP_RIGHT) ? r_clamped : 0.0f;
+        float r_br = (corner_mask & WUI_TK_CORNER_BOTTOM_RIGHT) ? r_clamped : 0.0f;
+        float r_bl = (corner_mask & WUI_TK_CORNER_BOTTOM_LEFT) ? r_clamped : 0.0f;
+
+        float lt_m = r_tl > 0.0f ? fmaxf(r_tl + 0.02f, edge_margin) : edge_margin;
+        float rt_m = r_tr > 0.0f ? fmaxf(r_tr + 0.02f, edge_margin) : edge_margin;
+        float lb_m = r_bl > 0.0f ? fmaxf(r_bl + 0.02f, edge_margin) : edge_margin;
+        float rb_m = r_br > 0.0f ? fmaxf(r_br + 0.02f, edge_margin) : edge_margin;
+        float top_margin = fmaxf(lt_m, rt_m);
+        float bot_margin = fmaxf(lb_m, rb_m);
+
+        float w_x0 = box_x + xf.dx;
+        float w_x1 = box_x + box_w + xf.dx;
+        float w_y0 = box_y + xf.dy;
+        float w_y1 = box_y + box_h + xf.dy;
+
+        int32_t iy0, iy1, ix0, ix1, tx0, tx1, bx0, bx1;
+        safe_span_px(fmaxf(w_y0 + top_margin, clip.min_y + clip_margin),
+                     fminf(w_y1 - bot_margin, clip.max_y - clip_margin),
+                     vis.y, y_end, dpr, &iy0, &iy1);
+        safe_span_px(fmaxf(w_x0 + edge_margin, clip.min_x + clip_margin),
+                     fminf(w_x1 - edge_margin, clip.max_x - clip_margin),
+                     vis.x, x_end, dpr, &ix0, &ix1);
+        safe_span_px(fmaxf(w_x0 + lt_m, clip.min_x + clip_margin),
+                     fminf(w_x1 - rt_m, clip.max_x - clip_margin),
+                     vis.x, x_end, dpr, &tx0, &tx1);
+        safe_span_px(fmaxf(w_x0 + lb_m, clip.min_x + clip_margin),
+                     fminf(w_x1 - rb_m, clip.max_x - clip_margin),
+                     vis.x, x_end, dpr, &bx0, &bx1);
+
+        if (iy0 >= iy1) {
+            iy0 = y_end;
+            iy1 = y_end;
+        }
+
+        for (int32_t py = vis.y; py < iy0; py++) {
+            float wy = ((float)py + 0.5f) / dpr;
+            if (wy < clip.min_y || wy > clip.max_y) {
+                continue;
+            }
+            float dy0 = wy - clip.min_y;
+            float dy1 = clip.max_y - wy;
+            float min_cd_y = dy0 < dy1 ? dy0 : dy1;
+            float clip_alpha_y = clampf01(min_cd_y * clip_dpr + 0.5f);
+            if (clip_alpha_y <= 0.001f) {
+                continue;
+            }
+            uint32_t *row = px + (size_t)py * (size_t)stride_px;
+            float ly = (wy - xf.dy) - cy;
+            if (ly < 0.0f) {
+                paint_cpu_solid_rect_cap_row(
+                    k, lut_cache, row, vis.x, x_end, tx0, tx1, wy, ly, min_cd_y, clip_alpha_y,
+                    clip, clip_dpr, clip_margin, eff_dpr, dpr, xf.dx, xf.dy, cx, cy, hx, hy,
+                    corner_mask, radius_px, r_tl, r_tr, border_px, has_border, fill.a,
+                    fill_a_f, border_a_f, fill_opaque, border_opaque);
+            } else {
+                paint_cpu_solid_rect_cap_row(
+                    k, lut_cache, row, vis.x, x_end, bx0, bx1, wy, ly, min_cd_y, clip_alpha_y,
+                    clip, clip_dpr, clip_margin, eff_dpr, dpr, xf.dx, xf.dy, cx, cy, hx, hy,
+                    corner_mask, radius_px, r_bl, r_br, border_px, has_border, fill.a,
+                    fill_a_f, border_a_f, fill_opaque, border_opaque);
+            }
+        }
+
+        if (iy0 < iy1) {
+            if (ix0 < ix1) {
+                struct rect_vstrip left_strip;
+                struct rect_vstrip right_strip;
+                left_strip.ready = false;
+                right_strip.ready = false;
+                if (vis.x < ix0) {
+                    (void)build_rect_vstrip(
+                        &left_strip, vis.x, ix0, clip, clip_dpr, eff_dpr, dpr,
+                        xf.dx, cx, hx, r_tl, r_bl, r_tr, r_br, border_px, has_border,
+                        fill.a, fill_a_f, border_a_f, fill_opaque, border_opaque);
+                }
+                if (ix1 < x_end) {
+                    (void)build_rect_vstrip(
+                        &right_strip, ix1, x_end, clip, clip_dpr, eff_dpr, dpr,
+                        xf.dx, cx, hx, r_tl, r_bl, r_tr, r_br, border_px, has_border,
+                        fill.a, fill_a_f, border_a_f, fill_opaque, border_opaque);
+                }
+                int32_t mid_w = ix1 - ix0;
+                for (int32_t py = iy0; py < iy1; py++) {
+                    uint32_t *row = px + (size_t)py * (size_t)stride_px;
+                    if (vis.x < ix0) {
+                        if (left_strip.ready) {
+                            apply_rect_vstrip(k, lut_cache, row, &left_strip,
+                                              fill_opaque, border_opaque);
+                        } else {
+                            float wy = ((float)py + 0.5f) / dpr;
+                            float dy0 = wy - clip.min_y;
+                            float dy1 = clip.max_y - wy;
+                            float min_cd_y = dy0 < dy1 ? dy0 : dy1;
+                            paint_cpu_solid_rect_sdf_span(
+                                k, lut_cache, row, vis.x, ix0, wy, min_cd_y, clip, clip_dpr,
+                                clip_margin, eff_dpr, dpr, xf.dx, xf.dy, cx, cy, hx, hy,
+                                corner_mask, radius_px, border_px, has_border, fill.a,
+                                fill_a_f, border_a_f, fill_opaque, border_opaque);
+                        }
+                    }
+                    if (fill.a > 0u) {
+                        fill_or_blend_const(k, lut_cache, row + ix0, mid_w, fill_opaque, fill.a);
+                    }
+                    if (ix1 < x_end) {
+                        if (right_strip.ready) {
+                            apply_rect_vstrip(k, lut_cache, row, &right_strip,
+                                              fill_opaque, border_opaque);
+                        } else {
+                            float wy = ((float)py + 0.5f) / dpr;
+                            float dy0 = wy - clip.min_y;
+                            float dy1 = clip.max_y - wy;
+                            float min_cd_y = dy0 < dy1 ? dy0 : dy1;
+                            paint_cpu_solid_rect_sdf_span(
+                                k, lut_cache, row, ix1, x_end, wy, min_cd_y, clip, clip_dpr,
+                                clip_margin, eff_dpr, dpr, xf.dx, xf.dy, cx, cy, hx, hy,
+                                corner_mask, radius_px, border_px, has_border, fill.a,
+                                fill_a_f, border_a_f, fill_opaque, border_opaque);
+                        }
+                    }
+                }
+            } else {
+                struct rect_vstrip mid_strip;
+                mid_strip.ready = false;
+                (void)build_rect_vstrip(
+                    &mid_strip, vis.x, x_end, clip, clip_dpr, eff_dpr, dpr,
+                    xf.dx, cx, hx, r_tl, r_bl, r_tr, r_br, border_px, has_border,
+                    fill.a, fill_a_f, border_a_f, fill_opaque, border_opaque);
+                for (int32_t py = iy0; py < iy1; py++) {
+                    uint32_t *row = px + (size_t)py * (size_t)stride_px;
+                    if (mid_strip.ready) {
+                        apply_rect_vstrip(k, lut_cache, row, &mid_strip,
+                                          fill_opaque, border_opaque);
+                    } else {
+                        float wy = ((float)py + 0.5f) / dpr;
+                        float dy0 = wy - clip.min_y;
+                        float dy1 = clip.max_y - wy;
+                        float min_cd_y = dy0 < dy1 ? dy0 : dy1;
+                        paint_cpu_solid_rect_sdf_span(
+                            k, lut_cache, row, vis.x, x_end, wy, min_cd_y, clip, clip_dpr,
+                            clip_margin, eff_dpr, dpr, xf.dx, xf.dy, cx, cy, hx, hy,
+                            corner_mask, radius_px, border_px, has_border, fill.a,
+                            fill_a_f, border_a_f, fill_opaque, border_opaque);
+                    }
+                }
+            }
+        }
+
+        for (int32_t py = iy1; py < y_end; py++) {
+            float wy = ((float)py + 0.5f) / dpr;
+            if (wy < clip.min_y || wy > clip.max_y) {
+                continue;
+            }
+            float dy0 = wy - clip.min_y;
+            float dy1 = clip.max_y - wy;
+            float min_cd_y = dy0 < dy1 ? dy0 : dy1;
+            float clip_alpha_y = clampf01(min_cd_y * clip_dpr + 0.5f);
+            if (clip_alpha_y <= 0.001f) {
+                continue;
+            }
+            uint32_t *row = px + (size_t)py * (size_t)stride_px;
+            float ly = (wy - xf.dy) - cy;
+            if (ly >= 0.0f) {
+                paint_cpu_solid_rect_cap_row(
+                    k, lut_cache, row, vis.x, x_end, bx0, bx1, wy, ly, min_cd_y, clip_alpha_y,
+                    clip, clip_dpr, clip_margin, eff_dpr, dpr, xf.dx, xf.dy, cx, cy, hx, hy,
+                    corner_mask, radius_px, r_bl, r_br, border_px, has_border, fill.a,
+                    fill_a_f, border_a_f, fill_opaque, border_opaque);
+            } else {
+                paint_cpu_solid_rect_cap_row(
+                    k, lut_cache, row, vis.x, x_end, tx0, tx1, wy, ly, min_cd_y, clip_alpha_y,
+                    clip, clip_dpr, clip_margin, eff_dpr, dpr, xf.dx, xf.dy, cx, cy, hx, hy,
+                    corner_mask, radius_px, r_tl, r_tr, border_px, has_border, fill.a,
+                    fill_a_f, border_a_f, fill_opaque, border_opaque);
+            }
+        }
+        return;
+    }
+
+    struct px_xform_inv xf_inv = px_xform_inv_make(xf);
     float rot_cs = 1.0f;
     float rot_sn = 0.0f;
     if (rect_rotated || kind == WUI_TK_PRIM_CHEVRON) {
@@ -468,143 +1721,8 @@ static void paint_cpu_instance(
     float uv_max_x = wui_tk_from_unorm16(inst->uv_max_x);
     float uv_max_y = wui_tk_from_unorm16(inst->uv_max_y);
 
-    uint32_t fill_opaque = wui_tk_color_to_argb32(fill) | 0xFF000000u;
-    uint32_t border_opaque = wui_tk_color_to_argb32(border) | 0xFF000000u;
     uint8_t cov_buf[WUI_TK_CPU_CHUNK];
     uint8_t border_cov_buf[WUI_TK_CPU_CHUNK];
-
-    int32_t y_end = vis.y + vis.height;
-    int32_t x_end = vis.x + vis.width;
-
-    /* Axis-aligned identity/translation-only solid rects split into a safe interior
-     * fill/blend band plus thin SDF borders, avoiding per-pixel sqrtf on flat pixels. */
-    if (kind == WUI_TK_PRIM_SOLID_RECT && !rect_rotated &&
-        xf.xx == 0.0f && xf.xy == 0.0f && xf.yx == 0.0f && xf.yy == 0.0f) {
-        bool has_border = border_px > 0.0f && border.a > 0u;
-        float eff_border = has_border ? border_px : 0.0f;
-        float aa_margin = 0.5f / eff_dpr + 0.02f;
-        float clip_margin = 0.5f / clip_dpr + 0.02f;
-        float edge_margin = eff_border + aa_margin;
-
-        float min_h = hx < hy ? hx : hy;
-        float r_clamped = radius_px < min_h ? radius_px : min_h;
-        float r_top = ((corner_mask & (WUI_TK_CORNER_TOP_LEFT | WUI_TK_CORNER_TOP_RIGHT)) != 0u)
-            ? r_clamped
-            : 0.0f;
-        float r_bot = ((corner_mask & (WUI_TK_CORNER_BOTTOM_LEFT | WUI_TK_CORNER_BOTTOM_RIGHT)) != 0u)
-            ? r_clamped
-            : 0.0f;
-        float top_margin = r_top > 0.0f ? fmaxf(r_top + 0.02f, edge_margin) : edge_margin;
-        float bot_margin = r_bot > 0.0f ? fmaxf(r_bot + 0.02f, edge_margin) : edge_margin;
-
-        float w_x0 = box_x + xf.dx;
-        float w_x1 = box_x + box_w + xf.dx;
-        float w_y0 = box_y + xf.dy;
-        float w_y1 = box_y + box_h + xf.dy;
-
-        float safe_wx0 = fmaxf(w_x0 + edge_margin, clip.min_x + clip_margin);
-        float safe_wx1 = fminf(w_x1 - edge_margin, clip.max_x - clip_margin);
-        float safe_wy0 = fmaxf(w_y0 + top_margin, clip.min_y + clip_margin);
-        float safe_wy1 = fminf(w_y1 - bot_margin, clip.max_y - clip_margin);
-
-        int32_t ix0 = x_end;
-        int32_t ix1 = vis.x;
-        int32_t iy0 = y_end;
-        int32_t iy1 = vis.y;
-
-        if (safe_wx0 < safe_wx1 && safe_wy0 < safe_wy1) {
-            float vis_wx0 = ((float)vis.x + 0.5f) / dpr;
-            float vis_wx1 = ((float)(x_end - 1) + 0.5f) / dpr;
-            float vis_wy0 = ((float)vis.y + 0.5f) / dpr;
-            float vis_wy1 = ((float)(y_end - 1) + 0.5f) / dpr;
-
-            if (safe_wx0 <= vis_wx0) {
-                ix0 = vis.x;
-            } else if (safe_wx0 <= vis_wx1) {
-                ix0 = ceil_i32(safe_wx0 * dpr - 0.5f + 1e-4f);
-                if (ix0 < vis.x) ix0 = vis.x;
-            }
-            if (safe_wx1 >= vis_wx1) {
-                ix1 = x_end;
-            } else if (safe_wx1 >= vis_wx0) {
-                ix1 = floor_i32(safe_wx1 * dpr - 0.5f - 1e-4f) + 1;
-                if (ix1 > x_end) ix1 = x_end;
-            }
-
-            if (safe_wy0 <= vis_wy0) {
-                iy0 = vis.y;
-            } else if (safe_wy0 <= vis_wy1) {
-                iy0 = ceil_i32(safe_wy0 * dpr - 0.5f + 1e-4f);
-                if (iy0 < vis.y) iy0 = vis.y;
-            }
-            if (safe_wy1 >= vis_wy1) {
-                iy1 = y_end;
-            } else if (safe_wy1 >= vis_wy0) {
-                iy1 = floor_i32(safe_wy1 * dpr - 0.5f - 1e-4f) + 1;
-                if (iy1 > y_end) iy1 = y_end;
-            }
-        }
-
-        if (ix0 < ix1 && iy0 < iy1) {
-            for (int32_t py = vis.y; py < iy0; py++) {
-                float wy = ((float)py + 0.5f) / dpr;
-                if (wy < clip.min_y || wy > clip.max_y) {
-                    continue;
-                }
-                uint32_t *row = px + (size_t)py * (size_t)stride_px;
-                float dy0 = wy - clip.min_y;
-                float dy1 = clip.max_y - wy;
-                float min_cd_y = dy0 < dy1 ? dy0 : dy1;
-                paint_cpu_solid_rect_sdf_span(
-                    k, row, vis.x, x_end, wy, min_cd_y, clip, clip_dpr, eff_dpr, dpr,
-                    xf.dx, xf.dy, cx, cy, hx, hy, corner_mask, radius_px, border_px,
-                    has_border, fill.a, fill_a_f, border_a_f, fill_opaque, border_opaque);
-            }
-
-            int32_t mid_w = ix1 - ix0;
-            for (int32_t py = iy0; py < iy1; py++) {
-                float wy = ((float)py + 0.5f) / dpr;
-                uint32_t *row = px + (size_t)py * (size_t)stride_px;
-                float dy0 = wy - clip.min_y;
-                float dy1 = clip.max_y - wy;
-                float min_cd_y = dy0 < dy1 ? dy0 : dy1;
-
-                if (vis.x < ix0) {
-                    paint_cpu_solid_rect_sdf_span(
-                        k, row, vis.x, ix0, wy, min_cd_y, clip, clip_dpr, eff_dpr, dpr,
-                        xf.dx, xf.dy, cx, cy, hx, hy, corner_mask, radius_px, border_px,
-                        has_border, fill.a, fill_a_f, border_a_f, fill_opaque, border_opaque);
-                }
-                if (fill.a == 255u) {
-                    k->fill(row + ix0, mid_w, fill_opaque);
-                } else if (fill.a > 0u) {
-                    k->blend_rect(row + ix0, mid_w, fill_opaque, fill.a);
-                }
-                if (ix1 < x_end) {
-                    paint_cpu_solid_rect_sdf_span(
-                        k, row, ix1, x_end, wy, min_cd_y, clip, clip_dpr, eff_dpr, dpr,
-                        xf.dx, xf.dy, cx, cy, hx, hy, corner_mask, radius_px, border_px,
-                        has_border, fill.a, fill_a_f, border_a_f, fill_opaque, border_opaque);
-                }
-            }
-
-            for (int32_t py = iy1; py < y_end; py++) {
-                float wy = ((float)py + 0.5f) / dpr;
-                if (wy < clip.min_y || wy > clip.max_y) {
-                    continue;
-                }
-                uint32_t *row = px + (size_t)py * (size_t)stride_px;
-                float dy0 = wy - clip.min_y;
-                float dy1 = clip.max_y - wy;
-                float min_cd_y = dy0 < dy1 ? dy0 : dy1;
-                paint_cpu_solid_rect_sdf_span(
-                    k, row, vis.x, x_end, wy, min_cd_y, clip, clip_dpr, eff_dpr, dpr,
-                    xf.dx, xf.dy, cx, cy, hx, hy, corner_mask, radius_px, border_px,
-                    has_border, fill.a, fill_a_f, border_a_f, fill_opaque, border_opaque);
-            }
-            return;
-        }
-    }
 
     for (int32_t py = vis.y; py < y_end; py++) {
         float wy = ((float)py + 0.5f) / dpr;
@@ -621,6 +1739,7 @@ static void paint_cpu_instance(
             if (n > WUI_TK_CPU_CHUNK) {
                 n = WUI_TK_CPU_CHUNK;
             }
+            bool any_fill = false;
             bool any_border = false;
 
             for (int32_t j = 0; j < n; j++) {
@@ -661,11 +1780,17 @@ static void paint_cpu_instance(
                         float bord_a = border_a_f * stroke_mix * outer_cov;
                         cov_buf[j] = quantize_cov_f(fill_a);
                         border_cov_buf[j] = quantize_cov_f(bord_a);
+                        if (cov_buf[j] > 0u) {
+                            any_fill = true;
+                        }
                         if (border_cov_buf[j] > 0u) {
                             any_border = true;
                         }
                     } else {
                         cov_buf[j] = quantize_cov_f(fill_a_f * outer_cov);
+                        if (cov_buf[j] > 0u) {
+                            any_fill = true;
+                        }
                     }
                 } else if (kind == WUI_TK_PRIM_GLYPH) {
                     if (lx < -hx || lx > hx || ly < -hy || ly > hy) {
@@ -678,10 +1803,16 @@ static void paint_cpu_instance(
                     uint8_t gcov = sample_atlas_cov(atlas, corner_mask, u, v);
                     cov_buf[j] = quantize_cov_f(
                         fill_a_f * ((float)gcov / 255.0f) * clip_alpha);
+                    if (cov_buf[j] > 0u) {
+                        any_fill = true;
+                    }
                 } else if (kind == WUI_TK_PRIM_SHADOW) {
                     float d = sd_rounded_box(lx, ly, hx, hy, corner_mask, radius_px);
                     float falloff = clampf01(0.5f * (1.0f - shadow_erf(d / shadow_denom)));
                     cov_buf[j] = quantize_cov_f(fill_a_f * falloff * clip_alpha);
+                    if (cov_buf[j] > 0u) {
+                        any_fill = true;
+                    }
                 } else if (kind == WUI_TK_PRIM_CHEVRON) {
                     float rx = rot_cs * lx + rot_sn * ly;
                     float ry = -rot_sn * lx + rot_cs * ly;
@@ -692,6 +1823,9 @@ static void paint_cpu_instance(
                     float d = (d0 < d1 ? d0 : d1) - chevron_stroke_half;
                     float cov = clampf01(0.5f - d * eff_dpr) * clip_alpha;
                     cov_buf[j] = quantize_cov_f(fill_a_f * cov);
+                    if (cov_buf[j] > 0u) {
+                        any_fill = true;
+                    }
                 } else if (kind == WUI_TK_PRIM_SPINNER) {
                     float rx = fabsf(rot_cs * lx + rot_sn * ly);
                     float ry = -rot_sn * lx + rot_cs * ly;
@@ -708,16 +1842,24 @@ static void paint_cpu_instance(
                     float d = d_ring - spinner_sw * 0.5f;
                     float cov = clampf01(0.5f - d * eff_dpr) * clip_alpha;
                     cov_buf[j] = quantize_cov_f(fill_a_f * cov);
+                    if (cov_buf[j] > 0u) {
+                        any_fill = true;
+                    }
                 } else if (kind == WUI_TK_PRIM_PLAYHEAD_CAP) {
                     float d = sd_playhead_cap(lx, ly, hx, hy);
                     float cov = clampf01(0.5f - d * eff_dpr) * clip_alpha;
                     cov_buf[j] = quantize_cov_f(fill_a_f * cov);
+                    if (cov_buf[j] > 0u) {
+                        any_fill = true;
+                    }
                 }
             }
 
-            k->blend_any(row + px0, cov_buf, n, fill_opaque);
+            if (any_fill) {
+                px_blend_alpha_span(k, lut_cache, row + px0, cov_buf, n, fill_opaque);
+            }
             if (any_border) {
-                k->blend_any(row + px0, border_cov_buf, n, border_opaque);
+                px_blend_alpha_span(k, lut_cache, row + px0, border_cov_buf, n, border_opaque);
             }
         }
     }
@@ -732,11 +1874,13 @@ static void paint_cpu_gradient_op(
     const wui_tk_scene_op *op) {
     wui_tk_xform xf = op->xform_slot < scene->xform_count
         ? scene->xforms[op->xform_slot]
-        : wui_tk_xform_identity();
+        : (wui_tk_xform){0};
     wui_tk_clip_rect clip = op->clip_slot < scene->clip_count
         ? scene->clips[op->clip_slot]
         : (wui_tk_clip_rect){ 0.0f, 0.0f, 32768.0f, 32768.0f };
-    wui_tk_rect2i vis = compute_instance_bounds_px(op->bounds, 0.0f, xf, clip, dpr, target_clip);
+    bool xf_trans_only = (xf.xx == 0.0f && xf.xy == 0.0f && xf.yx == 0.0f && xf.yy == 0.0f);
+    wui_tk_rect2i vis = compute_instance_bounds_px(
+        op->bounds, 0.0f, xf, xf_trans_only, clip, dpr, target_clip);
     if (wui_tk_rect2i_is_empty(vis)) {
         return;
     }
@@ -811,17 +1955,17 @@ wui_tk_status wui_tk_render_scene_cpu(
     }
 
     float safe_dpr = dpr > 0.0f ? dpr : 1.0f;
-    int isa = wui_tk_render_isa_resolve(WUI_TK_ISA_AUTO);
-    const struct wui_tk_render_kernels *k = wui_tk_render_kernels_for(isa);
+    const struct wui_tk_render_kernels *k = px_scene_kernels();
     wui_tk_srgb_ensure_luts();
+    struct px_text_lut_cache lut_cache = {0};
 
-    uint32_t clear_word = wui_tk_color_to_argb32(clear);
+    uint32_t clear_word = color_to_argb32(clear);
     for (int32_t y = target.y; y < target.y + target.height; y++) {
         k->fill(out_xrgb + (size_t)y * (size_t)stride_pixels + target.x, target.width, clear_word);
     }
 
     for (uint32_t i = 0u; i < scene->instance_count; i++) {
-        paint_cpu_instance(k, scene, atlas, out_xrgb, stride_pixels, target,
+        paint_cpu_instance(k, &lut_cache, scene, atlas, out_xrgb, stride_pixels, target,
                            safe_dpr, frame_time_ms, &scene->instances[i]);
     }
 
@@ -844,60 +1988,6 @@ wui_tk_status wui_tk_render_scene_cpu(
 }
 
 /* ---- Pixel-space scene painting (wsap-framework parity) ---- */
-
-static _Atomic(const struct wui_tk_render_kernels *) g_px_kernels_cache;
-
-static const struct wui_tk_render_kernels *px_scene_kernels(void) {
-    const struct wui_tk_render_kernels *k =
-        atomic_load_explicit(&g_px_kernels_cache, memory_order_acquire);
-    if (!k) {
-        k = wui_tk_render_kernels_for(wui_tk_render_isa_resolve(WUI_TK_ISA_AUTO));
-        atomic_store_explicit(&g_px_kernels_cache, k, memory_order_release);
-    }
-    return k;
-}
-
-#ifndef _WIN32
-static _Thread_local wui_tk_pair_lut *g_px_luts_tls;
-static pthread_key_t g_px_luts_key;
-static pthread_once_t g_px_luts_once = PTHREAD_ONCE_INIT;
-static bool g_px_luts_key_ok;
-
-static void px_luts_destroy(void *p) {
-    wui_tk_pair_lut_destroy((wui_tk_pair_lut *)p);
-    free(p);
-}
-
-static void px_luts_key_init(void) {
-    g_px_luts_key_ok = pthread_key_create(&g_px_luts_key, px_luts_destroy) == 0;
-}
-
-static wui_tk_pair_lut *px_luts_get(void) {
-    if (g_px_luts_tls) {
-        return g_px_luts_tls;
-    }
-    pthread_once(&g_px_luts_once, px_luts_key_init);
-    if (!g_px_luts_key_ok) {
-        return NULL;
-    }
-    size_t sz = (sizeof(wui_tk_pair_lut) + 63u) & ~(size_t)63u;
-    wui_tk_pair_lut *luts = (wui_tk_pair_lut *)aligned_alloc(64, sz);
-    if (!luts) {
-        return NULL;
-    }
-    memset(luts, 0, sizeof(*luts));
-    if (pthread_setspecific(g_px_luts_key, luts) != 0) {
-        free(luts);
-        return NULL;
-    }
-    g_px_luts_tls = luts;
-    return luts;
-}
-#else
-static wui_tk_pair_lut *px_luts_get(void) {
-    return NULL;
-}
-#endif
 
 struct px_rect_cache {
     int fg_l;
@@ -1483,74 +2573,6 @@ static void px_paint_float_op(
     if (heap) {
         free(p);
     }
-}
-
-struct px_text_lut_cache {
-    wui_tk_pair_lut *luts;
-    uint32_t alpha_fg;
-    uint32_t alpha_bg;
-    const uint32_t *alpha_lut;
-    uint32_t subpx_fg;
-    uint32_t subpx_bg;
-    const wui_tk_subpx_lut *subpx_lut;
-};
-
-static inline bool px_uniform(const uint32_t *dst, int32_t n) {
-    uint32_t c = dst[0];
-    for (int32_t i = 1; i < n; i++) {
-        if (dst[i] != c) {
-            return false;
-        }
-    }
-    return true;
-}
-
-static inline void px_blend_alpha_span(
-    const struct wui_tk_render_kernels *k, struct px_text_lut_cache *cache,
-    uint32_t *dst, const uint8_t *cov, int32_t n, uint32_t fg) {
-    if (px_uniform(dst, n)) {
-        uint32_t bg = dst[0];
-        const uint32_t *lut = NULL;
-        if (cache->alpha_lut && cache->alpha_fg == fg && cache->alpha_bg == bg) {
-            lut = cache->alpha_lut;
-        } else if (cache->luts) {
-            lut = wui_tk_pair_lut_alpha(cache->luts, fg, bg, false);
-            if (lut) {
-                cache->alpha_fg = fg;
-                cache->alpha_bg = bg;
-                cache->alpha_lut = lut;
-            }
-        }
-        if (lut) {
-            k->compose_alpha_lut(dst, cov, n, lut);
-            return;
-        }
-    }
-    k->blend_any(dst, cov, n, fg);
-}
-
-static inline void px_blend_subpx_span(
-    const struct wui_tk_render_kernels *k, struct px_text_lut_cache *cache,
-    uint32_t *dst, const uint8_t *cov, int32_t n, uint32_t fg) {
-    if (px_uniform(dst, n)) {
-        uint32_t bg = dst[0];
-        const wui_tk_subpx_lut *lut = NULL;
-        if (cache->subpx_lut && cache->subpx_fg == fg && cache->subpx_bg == bg) {
-            lut = cache->subpx_lut;
-        } else if (cache->luts) {
-            lut = wui_tk_pair_lut_subpx(cache->luts, fg, bg, false);
-            if (lut) {
-                cache->subpx_fg = fg;
-                cache->subpx_bg = bg;
-                cache->subpx_lut = lut;
-            }
-        }
-        if (lut) {
-            k->compose_subpx_lut(dst, cov, n, lut, bg);
-            return;
-        }
-    }
-    k->blend_any_subpx(dst, cov, n, fg);
 }
 
 static inline uint8_t px_scale_opacity(uint8_t c, unsigned opacity) {
