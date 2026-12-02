@@ -33,6 +33,7 @@ if has_cell_grid
     endif
 endif
 
+render_private_deps = []
 if has_metal
     subdir('gpu/metal')
     render_deps += [
@@ -40,7 +41,8 @@ if has_metal
     ]
 elif has_vulkan
     subdir('gpu/vulkan')
-    render_deps += vulkan_headers + [dl_dep]
+    render_private_deps += vulkan_headers
+    render_deps += [dl_dep]
 else
     render_sources += files('gpu/none.c')
 endif
@@ -49,9 +51,9 @@ wui_tk_render_lib = static_library(
     'wui_tk_render',
     render_sources,
     include_directories: src_inc,
-    dependencies: [wui_tk_font_dep, wui_tk_scene_dep, wui_tk_base_dep] + render_deps,
+    dependencies: [wui_tk_font_dep, wui_tk_scene_dep, wui_tk_base_dep] + render_deps + render_private_deps,
     c_args: cc.get_supported_arguments('-ffp-contract=off'),
-    override_options: ['werror=true'],
+    override_options: wui_tk_lib_override_options,
     pic: true,
 )
 

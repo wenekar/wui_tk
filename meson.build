@@ -4,7 +4,7 @@ project(
     version: files('VERSION'),
     license: 'MIT',
     license_files: 'LICENSE',
-    meson_version: '>=1.1.0',
+    meson_version: '>=1.6.0',
     default_options: [
         'c_std=c17',
         'warning_level=3',
@@ -14,6 +14,8 @@ project(
 cc = meson.get_compiler('c')
 python = find_program('python3', native: true, version: '>=3.10')
 system = host_machine.system()
+wui_tk_license = files('LICENSE')
+prefer_static = get_option('prefer_static')
 
 project_languages = ['c']
 if system == 'darwin'
@@ -23,6 +25,18 @@ if system == 'darwin'
     # Sources that define _POSIX_C_SOURCE would otherwise lose every Darwin
     # extension, such as ESHUTDOWN and struct stat's st_mtimespec.
     add_project_arguments('-D_DARWIN_C_SOURCE', language: project_languages)
+endif
+is_msvc_syntax = cc.get_argument_syntax() == 'msvc'
+wui_tk_lib_override_options = meson.is_subproject() ? ['unity=off'] : ['unity=off', 'werror=true']
+
+if is_msvc_syntax
+    msvc_args = ['/utf-8', '/wd4324', '-D_CRT_SECURE_NO_WARNINGS', '-D_CRT_NONSTDC_NO_WARNINGS']
+    if cc.get_id() == 'msvc'
+        # MSVC requires opt-in for C11 atomics and warns about intentional cache-line padding.
+        add_project_arguments(['/experimental:c11atomics'] + msvc_args, language: 'c')
+    else
+        add_project_arguments(msvc_args, language: 'c')
+    endif
 endif
 
 strict_c_args = cc.get_supported_arguments(
@@ -40,7 +54,7 @@ add_project_arguments(section_c_args, language: project_languages)
 
 if system == 'darwin'
     section_link_args = cc.get_supported_link_arguments('-Wl,-dead_strip')
-elif cc.get_id() != 'msvc'
+elif not is_msvc_syntax
     section_link_args = cc.get_supported_link_arguments('-Wl,--gc-sections')
 else
     section_link_args = []
@@ -80,7 +94,7 @@ if font_backend == 'directwrite' and system != 'windows'
     error('DirectWrite font backend requires Windows')
 endif
 
-harfbuzz_dep = dependency('harfbuzz', version: '>=7.0.0')
+harfbuzz_dep = dependency('harfbuzz', version: '>=7.0.0', static: prefer_static)
 font_deps = [thread_dep, m_dep]
 font_defines = []
 if font_backend == 'coretext'
@@ -91,13 +105,20 @@ if font_backend == 'coretext'
     ]
 elif font_backend == 'directwrite'
     font_defines += ['-DWUI_TK_USE_DIRECTWRITE=1']
-    font_deps += [dependency('freetype2'), harfbuzz_dep]
+    font_deps += [
+        dependency('freetype2', 'Freetype', static: prefer_static),
+        harfbuzz_dep,
+        cc.find_library('user32'),
+    ]
 else
     font_deps += [
-        dependency('freetype2'),
+        dependency('freetype2', 'Freetype', static: prefer_static),
         harfbuzz_dep,
         dl_dep,
     ]
+    if system == 'windows'
+        font_deps += [cc.find_library('user32')]
+    endif
 endif
 
 # Resolve optional feature toggles and dependencies
@@ -106,8 +127,13 @@ has_vulkan = false
 vulkan_headers = []
 glslc = disabler()
 if vulkan_opt.allowed() and system != 'darwin'
-    vulkan_dep = dependency('vulkan', version: '>=1.3.0', required: vulkan_opt)
-    glslc = find_program('glslc', native: true, required: vulkan_opt)
+    vulkan_dep = dependency('VulkanHeaders', version: '>=1.3.0', method: 'cmake', modules: 'Vulkan::Headers', required: false)
+    if not vulkan_dep.found()
+        vulkan_dep = dependency('vulkan', version: '>=1.3.0', required: vulkan_opt)
+    endif
+    vulkan_sdk = run_command(python, '-c', 'import os; print(os.getenv("VULKAN_SDK", ""))', check: true).stdout().strip()
+    glslc_dirs = vulkan_sdk == '' ? [] : [vulkan_sdk / 'bin', vulkan_sdk / 'Bin']
+    glslc = find_program('glslc', native: true, dirs: glslc_dirs, required: vulkan_opt)
     if vulkan_dep.found() and glslc.found()
         has_vulkan = true
         vulkan_headers += [vulkan_dep.partial_dependency(compile_args: true, includes: true)]
@@ -124,6 +150,32 @@ has_cell_grid = not grid_opt.disabled()
 json_opt = get_option('json')
 has_json = not json_opt.disabled()
 
+sdl3_opt = get_option('host_sdl3')
+sdl3_dep = dependency(
+    'sdl3',
+    'SDL3',
+    static: prefer_static,
+    fallback: ['sdl3', 'sdl3_dep'],
+    default_options: ['default_library=static', 'warning_level=0', 'werror=false'],
+    required: sdl3_opt,
+)
+has_sdl3 = sdl3_dep.found()
+
+yasl_opt = get_option('host_yasl')
+has_yasl = false
+yasl_dep = disabler()
+if yasl_opt.allowed() and (system == 'linux' or system == 'darwin')
+    yasl_dep = dependency(
+        'yasl',
+        fallback: ['yasl', 'yasl_dep'],
+        default_options: ['default_library=static', 'install=false', 'tests=false', 'examples=false'],
+        required: yasl_opt,
+    )
+    has_yasl = yasl_dep.found()
+elif yasl_opt.enabled()
+    error('YASL host adapter is supported on Linux and macOS')
+endif
+
 a11y_opt = get_option('accessibility')
 has_accessibility = false
 accesskit_dlopen = false
@@ -131,7 +183,9 @@ accesskit_dep = disabler()
 accesskit_headers_dep = disabler()
 accesskit_shared_targets = []
 accesskit_defines = []
-if a11y_opt.allowed()
+if a11y_opt.enabled() and not has_yasl
+    error('AccessKit accessibility integration requires host_yasl')
+elif a11y_opt.allowed() and has_yasl
     if system == 'linux' and not get_option('accessibility_static')
         accesskit_dep = dependency(
             'accesskit-c-0.23',
@@ -143,6 +197,16 @@ if a11y_opt.allowed()
         has_accessibility = accesskit_dep.found()
         if has_accessibility
             accesskit_dlopen = true
+            if accesskit_dep.type_name() == 'internal'
+                accesskit_sub = subproject('accesskit-c', required: false)
+                if accesskit_sub.found()
+                    accesskit_shared_targets += accesskit_sub.get_variable('accesskit_c_shared_lib', [])
+                endif
+                # A parent can configure the AccessKit subproject for static linkage.
+                accesskit_dlopen = accesskit_shared_targets.length() > 0
+            endif
+        endif
+        if accesskit_dlopen
             accesskit_headers_dep = accesskit_dep.partial_dependency(
                 compile_args: true,
                 includes: true,
@@ -151,12 +215,9 @@ if a11y_opt.allowed()
                 '-DWUI_TK_ACCESSKIT_DLOPEN=1',
                 '-DWUI_TK_ACCESSKIT_SONAME="libaccesskit-c-0.23.so.0"',
             ]
-            if accesskit_dep.type_name() == 'internal'
-                accesskit_sub = subproject('accesskit-c')
-                accesskit_shared_lib = accesskit_sub.get_variable('accesskit_c_shared_lib')
-                accesskit_shared_targets += [accesskit_shared_lib]
+            if accesskit_shared_targets.length() > 0
                 accesskit_defines += [
-                    '-DWUI_TK_ACCESSKIT_BUILD_PATH="' + accesskit_shared_lib.full_path() + '"',
+                    '-DWUI_TK_ACCESSKIT_BUILD_PATH="' + accesskit_shared_targets[0].full_path() + '"',
                 ]
             endif
         endif
@@ -171,31 +232,6 @@ if a11y_opt.allowed()
         )
         has_accessibility = accesskit_dep.found()
     endif
-endif
-
-sdl3_opt = get_option('host_sdl3')
-sdl3_dep = dependency(
-    'sdl3',
-    'SDL3',
-    fallback: ['sdl3', 'sdl3_dep'],
-    default_options: ['default_library=static', 'warning_level=0', 'werror=false'],
-    required: sdl3_opt,
-)
-has_sdl3 = sdl3_dep.found()
-
-yasl_opt = get_option('host_yasl')
-has_yasl = false
-yasl_dep = disabler()
-if yasl_opt.allowed() and (system == 'linux' or system == 'darwin')
-    yasl_dep = dependency(
-        'yasl',
-        fallback: ['yasl', 'yasl_dep'],
-        default_options: ['default_library=static', 'install=false', 'tests=false'],
-        required: yasl_opt,
-    )
-    has_yasl = yasl_dep.found()
-elif yasl_opt.enabled()
-    error('YASL host adapter is supported on Linux and macOS')
 endif
 
 public_defines = []
@@ -214,6 +250,9 @@ if has_json
 endif
 if has_yasl
     public_defines += ['-DWUI_TK_ENABLE_YASL=1']
+endif
+if has_sdl3
+    public_defines += ['-DWUI_TK_ENABLE_SDL3=1']
 endif
 if has_accessibility
     private_defines += ['-DWUI_TK_ENABLE_ACCESSIBILITY=1']

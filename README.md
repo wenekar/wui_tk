@@ -17,7 +17,7 @@
 | `host/yasl` | `host_yasl.h`, `host_yasl_inspector.h`, `host_yasl_testing.h` | `ui`, `render`, `font`, `scene`, `base` | YASL multi-window host, input adapter, AccessKit accessibility provider, UI inspector server, and headless test hooks |
 | `app` | `app.h` | Enabled host adapters and toolkit modules | Single-window runner for a retained widget root or an immediate-mode frame callback |
 
-Include `wui_tk/wui_tk.h` for the umbrella C header covering `base`, `scene`, `ui`, and (when present) `font` and `render`. Include `wui_tk/cxx.hpp` for the optional C++20 header facade, which wraps `cxx/base.hpp`, `cxx/scene.hpp`, `cxx/render.hpp`, `cxx/ui.hpp`, `cxx/imm_dsl.hpp`, and (when SDL3 headers are present) `cxx/sdl3.hpp`.
+Include `wui_tk/wui_tk.h` for the umbrella C header covering `base`, `scene`, `ui`, and (when present) `font` and `render`. Include `wui_tk/cxx.hpp` for the optional C++20 header facade, which wraps `cxx/base.hpp`, `cxx/scene.hpp`, `cxx/render.hpp`, `cxx/ui.hpp`, `cxx/imm_dsl.hpp`, and (when `host_sdl3` is enabled) `cxx/sdl3.hpp`.
 
 ## Memory, handle, and GPU lifetime guarantees
 
@@ -28,6 +28,8 @@ Include `wui_tk/wui_tk.h` for the umbrella C header covering `base`, `scene`, `u
 5. **Timeline-semaphore GPU retirement:** `wui_tk_gpu_retire_image()` queues replaced GPU images against the current submission serial and frees Vulkan/Metal allocations only after `completed_serial >= retire_after_serial`.
 
 ## Build options
+
+Use Meson to develop and test `wui_tk`. The CMake project exposes library targets to CMake consumers and can install a CMake package.
 
 ### Meson options
 
@@ -40,7 +42,7 @@ Include `wui_tk/wui_tk.h` for the umbrella C header covering `base`, `scene`, `u
 | `host_yasl` | feature | `auto` | Builds `wui_tk_host_yasl` using the bundled `yasl` subproject |
 | `font_backend` | combo | `auto` | Selects `freetype`, `coretext`, or `directwrite` |
 | `json` | feature | `auto` | Enables the built-in RFC 8259 JSON writer for debug output, look export, and view inspection without an external dependency |
-| `accessibility` | feature | `auto` | Enables AccessKit accessibility tree integration; on Linux, loads `libaccesskit-c-0.23.so.0` lazily via `dlopen()` by default |
+| `accessibility` | feature | `auto` | Enables AccessKit accessibility tree integration when `host_yasl` is enabled; on Linux, loads `libaccesskit-c-0.23.so.0` lazily via `dlopen()` by default |
 | `accessibility_static` | boolean | `false` | Links AccessKit statically on Linux instead of loading `libaccesskit-c-0.23.so.0` lazily via `dlopen()` |
 | `tests` | boolean | `false` | Builds and registers unit and FFI tests |
 | `benchmarks` | boolean | `false` | Builds and registers benchmarks; [font fallback benchmark](benchmarks/font-fallback-bench.md) (FreeType only) |
@@ -54,13 +56,15 @@ Include `wui_tk/wui_tk.h` for the umbrella C header covering `base`, `scene`, `u
 | `WUI_TK_ENABLE_CPU_RENDER` | `ON` | Builds the SIMD CPU scene rasterizer |
 | `WUI_TK_ENABLE_CELL_GRID` | `ON` | Builds the incremental cell-grid planner |
 | `WUI_TK_ENABLE_HOST_SDL3` | `ON` | Builds `wui_tk::host_sdl3` |
-| `WUI_TK_ENABLE_HOST_YASL` | `OFF` | Builds the full YASL adapter (`OFF` builds `ENOSYS` stubs for loop workers and file watches without defining `WUI_TK_ENABLE_YASL`) |
+| `WUI_TK_ENABLE_HOST_YASL` | `OFF` | Builds the full YASL adapter against an installed `yasl` package (`OFF` builds `ENOSYS` stubs for loop workers and file watches without defining `WUI_TK_ENABLE_YASL`) |
 | `WUI_TK_ENABLE_JSON` | `ON` | Enables the built-in RFC 8259 JSON writer (`WUI_TK_ENABLE_JSON=1`, without an external dependency) |
-| `WUI_TK_ENABLE_ACCESSIBILITY` | `OFF` | Enables AccessKit accessibility tree integration (uses lazy `dlopen()` on Linux unless `WUI_TK_ACCESSIBILITY_STATIC=ON`) |
+| `WUI_TK_ENABLE_ACCESSIBILITY` | `OFF` | Enables AccessKit accessibility tree integration when `WUI_TK_ENABLE_HOST_YASL=ON` against an installed `accesskit-c-0.23` package or existing target (uses lazy `dlopen()` on Linux unless `WUI_TK_ACCESSIBILITY_STATIC=ON`) |
 | `WUI_TK_ACCESSIBILITY_STATIC` | `OFF` | Links AccessKit statically on Linux instead of loading `libaccesskit-c-0.23.so.0` lazily via `dlopen()` |
 | `WUI_TK_FONT_BACKEND` | `auto` | Selects `auto`, `freetype`, `coretext`, or `directwrite` |
 | `WUI_TK_BUILD_TESTS` | `OFF` | Builds CTest unit and FFI executables |
 | `WUI_TK_BUILD_EXAMPLES` | `OFF` | Builds the retained counter and immediate-mode demo when a host adapter is enabled |
+| `WUI_TK_INSTALL` | `ON` when top-level | Installs headers, static libraries, and the CMake package configuration |
+| `WUI_TK_WERROR` | `ON` when top-level | Treats compiler warnings as errors |
 
 ## Runtime dynamic dependencies
 
@@ -168,7 +172,7 @@ int main() {
 
 ```sh
 zig translate-c -I include -I build-cmake/include include/wui_tk/wui_tk.h > wui_tk_c.zig
-zig test -lc -lm build-cmake/libwui_tk_ui.a build-cmake/libwui_tk_scene.a build-cmake/libwui_tk_base.a \
+zig test -lc -lm build-cmake/libwui_tk_ui.a build-cmake/libwui_tk_font.a build-cmake/libwui_tk_scene.a build-cmake/libwui_tk_base.a \
   --dep wui_tk_c -Mroot=tests/ffi/test_zig.zig -Mwui_tk_c=wui_tk_c.zig
 ```
 
@@ -227,6 +231,17 @@ target_link_libraries(my_app PRIVATE wui_tk::wui_tk)
 ```
 
 When pairing CMake with vcpkg, declare `freetype`, `harfbuzz`, `sdl3`, and `vulkan-headers` in `vcpkg.json` and pass the vcpkg toolchain file during configure; CMake resolves each dependency via `find_package` or `pkg-config`. JSON serialization is built in and does not require an external package.
+
+### Installed CMake package
+
+Install the library through the CMake project with `cmake --install build-cmake --prefix /path/to/sdk`. Set `CMAKE_PREFIX_PATH` to that prefix in the consuming project.
+
+```cmake
+find_package(wui_tk CONFIG REQUIRED)
+target_link_libraries(my_app PRIVATE wui_tk::wui_tk)
+```
+
+The installed package also provides the individual targets `wui_tk::base`, `wui_tk::scene`, `wui_tk::font`, `wui_tk::render`, `wui_tk::ui`, and `wui_tk::host_yasl`, plus `wui_tk::host_sdl3` and `wui_tk::app` when the build enables those targets.
 
 On Windows, the `directwrite` setting uses FreeType and HarfBuzz for role fonts. The Windows cell-font adapter is a stub.
 

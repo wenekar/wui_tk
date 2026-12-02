@@ -12,7 +12,7 @@ if(NOT WUI_TK_VERSION_STRING MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+$")
     message(FATAL_ERROR "VERSION must have the form MAJOR.MINOR.PATCH, got '${WUI_TK_VERSION_STRING}'")
 endif()
 
-project(wui_tk VERSION ${WUI_TK_VERSION_STRING} LANGUAGES C CXX)
+project(wui_tk VERSION ${WUI_TK_VERSION_STRING} LANGUAGES C)
 
 set(WUI_TK_VERSION_MAJOR "${PROJECT_VERSION_MAJOR}")
 set(WUI_TK_VERSION_MINOR "${PROJECT_VERSION_MINOR}")
@@ -40,6 +40,8 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_UNITY_BUILD OFF)
 
 include(CheckCCompilerFlag)
+include(CheckLanguage)
+include(CheckLibraryExists)
 include(CMakeDependentOption)
 include(CMakePackageConfigHelpers)
 include(GNUInstallDirs)
@@ -70,9 +72,15 @@ option(WUI_TK_ENABLE_ACCESSIBILITY "Enable AccessKit accessibility integration" 
 option(WUI_TK_ACCESSIBILITY_STATIC "Link AccessKit statically on Linux instead of loading via dlopen" OFF)
 option(WUI_TK_BUILD_TESTS "Build and register unit and FFI tests" OFF)
 option(WUI_TK_BUILD_EXAMPLES "Build example desktop applications" OFF)
+option(WUI_TK_INSTALL "Install headers, libraries, and CMake package files" ${PROJECT_IS_TOP_LEVEL})
+option(WUI_TK_WERROR "Treat compiler warnings as errors" ${PROJECT_IS_TOP_LEVEL})
 set(WUI_TK_FONT_BACKEND "auto" CACHE STRING "Font backend: auto, freetype, coretext, or directwrite")
 set_property(CACHE WUI_TK_FONT_BACKEND PROPERTY STRINGS auto freetype coretext directwrite)
 
+set(WUI_TK_VALID_FONT_BACKENDS auto freetype coretext directwrite)
+if(NOT WUI_TK_FONT_BACKEND IN_LIST WUI_TK_VALID_FONT_BACKENDS)
+    message(FATAL_ERROR "WUI_TK_FONT_BACKEND must be auto, freetype, coretext, or directwrite, got '${WUI_TK_FONT_BACKEND}'")
+endif()
 if(WUI_TK_FONT_BACKEND STREQUAL "auto")
     set(WUI_TK_FONT_BACKEND_RESOLVED "${WUI_TK_DEFAULT_FONT_BACKEND}")
 else()
@@ -101,6 +109,10 @@ else()
         if(WUI_TK_HAVE_DEAD_STRIP)
             add_link_options(-Wl,-dead_strip)
         endif()
+        check_linker_flag(C "-Wl,-no_warn_duplicate_libraries" WUI_TK_HAVE_NO_WARN_DUP_LIBS)
+        if(WUI_TK_HAVE_NO_WARN_DUP_LIBS)
+            add_link_options(-Wl,-no_warn_duplicate_libraries)
+        endif()
     else()
         check_linker_flag(C "-Wl,--gc-sections" WUI_TK_HAVE_GC_SECTIONS)
         if(WUI_TK_HAVE_GC_SECTIONS)
@@ -113,13 +125,19 @@ endif()
 function(wui_tk_apply_strict_flags target)
     if(MSVC)
         # Cache-line alignment deliberately pads several internal structures.
-        target_compile_options(${target} PRIVATE /W4 /WX /utf-8 /wd4324)
+        target_compile_options(${target} PRIVATE /W4 /utf-8 /wd4324)
+        if(WUI_TK_WERROR)
+            target_compile_options(${target} PRIVATE /WX)
+        endif()
     else()
         target_compile_options(${target} PRIVATE
-            -Wall -Wextra -Wpedantic -Werror
+            -Wall -Wextra -Wpedantic
             $<$<COMPILE_LANGUAGE:C>:-Werror=implicit-function-declaration>
             -Werror=return-type
         )
+        if(WUI_TK_WERROR)
+            target_compile_options(${target} PRIVATE -Werror)
+        endif()
     endif()
 endfunction()
 
@@ -137,6 +155,9 @@ endif()
 if(WUI_TK_ENABLE_HOST_YASL)
     list(APPEND WUI_TK_PUBLIC_DEFINES WUI_TK_ENABLE_YASL=1)
 endif()
+if(WUI_TK_ENABLE_HOST_SDL3)
+    list(APPEND WUI_TK_PUBLIC_DEFINES WUI_TK_ENABLE_SDL3=1)
+endif()
 
 set(WUI_TK_HAVE_JSON FALSE)
 if(WUI_TK_ENABLE_JSON)
@@ -144,12 +165,12 @@ if(WUI_TK_ENABLE_JSON)
     list(APPEND WUI_TK_PUBLIC_DEFINES WUI_TK_ENABLE_JSON=1)
 endif()
 
-# Math library on Unix.
+# Math library on Unix. Use a non-path library name so exported targets stay relocatable.
 set(WUI_TK_MATH_LIB "")
 if(UNIX)
-    find_library(WUI_TK_M_LIBRARY m)
-    if(WUI_TK_M_LIBRARY)
-        set(WUI_TK_MATH_LIB "${WUI_TK_M_LIBRARY}")
+    check_library_exists(m sin "" WUI_TK_HAVE_LIBM)
+    if(WUI_TK_HAVE_LIBM)
+        set(WUI_TK_MATH_LIB m)
     endif()
 endif()
 
@@ -218,6 +239,7 @@ endif()
 
 add_library(wui_tk_base STATIC ${WUI_TK_BASE_SOURCES})
 add_library(wui_tk::base ALIAS wui_tk_base)
+set_target_properties(wui_tk_base PROPERTIES EXPORT_NAME base POSITION_INDEPENDENT_CODE ON)
 set_source_files_properties(
     src/base/app_identity.c
     src/base/config.c
@@ -254,6 +276,7 @@ add_library(wui_tk_scene STATIC
     src/scene/shadow.c
 )
 add_library(wui_tk::scene ALIAS wui_tk_scene)
+set_target_properties(wui_tk_scene PROPERTIES EXPORT_NAME scene POSITION_INDEPENDENT_CODE ON)
 target_include_directories(wui_tk_scene
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -292,6 +315,16 @@ set(WUI_TK_FONT_SOURCES
 set(WUI_TK_FONT_DEPS Threads::Threads ${WUI_TK_MATH_LIB})
 set(WUI_TK_FONT_DEFINES "")
 
+find_package(harfbuzz 7.0.0 CONFIG QUIET)
+if(TARGET harfbuzz::harfbuzz)
+    list(APPEND WUI_TK_FONT_DEPS harfbuzz::harfbuzz)
+elseif(PkgConfig_FOUND)
+    pkg_check_modules(WUI_TK_HB REQUIRED IMPORTED_TARGET GLOBAL harfbuzz>=7.0.0)
+    list(APPEND WUI_TK_FONT_DEPS PkgConfig::WUI_TK_HB)
+else()
+    message(FATAL_ERROR "HarfBuzz 7.0.0 or newer is required")
+endif()
+
 if(WUI_TK_FONT_BACKEND_RESOLVED STREQUAL "coretext")
     if(NOT APPLE)
         message(FATAL_ERROR "CoreText font backend requires macOS")
@@ -301,13 +334,6 @@ if(WUI_TK_FONT_BACKEND_RESOLVED STREQUAL "coretext")
         src/font/backends/coretext.m
     )
     list(APPEND WUI_TK_FONT_DEFINES WUI_TK_USE_CORETEXT=1)
-    find_package(harfbuzz QUIET)
-    if(TARGET harfbuzz::harfbuzz)
-        list(APPEND WUI_TK_FONT_DEPS harfbuzz::harfbuzz)
-    elseif(PkgConfig_FOUND)
-        pkg_check_modules(WUI_TK_HB REQUIRED IMPORTED_TARGET harfbuzz>=7.0.0)
-        list(APPEND WUI_TK_FONT_DEPS PkgConfig::WUI_TK_HB)
-    endif()
     list(APPEND WUI_TK_FONT_DEPS "-framework CoreText" "-framework CoreGraphics" "-framework CoreFoundation" "-framework Foundation")
 else()
     list(APPEND WUI_TK_FONT_SOURCES src/font/backend_ft.c)
@@ -338,22 +364,15 @@ else()
     if(TARGET Freetype::Freetype)
         list(APPEND WUI_TK_FONT_DEPS Freetype::Freetype)
     elseif(PkgConfig_FOUND)
-        pkg_check_modules(WUI_TK_FT REQUIRED IMPORTED_TARGET freetype2)
+        pkg_check_modules(WUI_TK_FT REQUIRED IMPORTED_TARGET GLOBAL freetype2)
         list(APPEND WUI_TK_FONT_DEPS PkgConfig::WUI_TK_FT)
     else()
         message(FATAL_ERROR "Freetype was not found")
     endif()
 
-    find_package(harfbuzz QUIET)
-    if(TARGET harfbuzz::harfbuzz)
-        list(APPEND WUI_TK_FONT_DEPS harfbuzz::harfbuzz)
-    elseif(PkgConfig_FOUND)
-        pkg_check_modules(WUI_TK_HB REQUIRED IMPORTED_TARGET harfbuzz>=7.0.0)
-        list(APPEND WUI_TK_FONT_DEPS PkgConfig::WUI_TK_HB)
-    else()
-        message(FATAL_ERROR "HarfBuzz was not found")
+    if(WIN32)
+        list(APPEND WUI_TK_FONT_DEPS user32)
     endif()
-
     if(WUI_TK_DL_LIB)
         list(APPEND WUI_TK_FONT_DEPS ${WUI_TK_DL_LIB})
     endif()
@@ -361,6 +380,7 @@ endif()
 
 add_library(wui_tk_font STATIC ${WUI_TK_FONT_SOURCES})
 add_library(wui_tk::font ALIAS wui_tk_font)
+set_target_properties(wui_tk_font PROPERTIES EXPORT_NAME font POSITION_INDEPENDENT_CODE ON)
 target_include_directories(wui_tk_font
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -435,24 +455,24 @@ if(APPLE)
     list(APPEND WUI_TK_RENDER_PRIVATE_INCLUDES "${CMAKE_CURRENT_BINARY_DIR}/generated")
     list(APPEND WUI_TK_RENDER_DEPS "-framework Metal" "-framework QuartzCore" "-framework Foundation" "-framework CoreGraphics")
 elseif(WUI_TK_ENABLE_VULKAN)
-    find_package(VulkanHeaders CONFIG QUIET)
+    find_package(VulkanHeaders 1.3.0 CONFIG QUIET)
     if(TARGET Vulkan::Headers)
         set(WUI_TK_VK_TARGET Vulkan::Headers)
     else()
-        find_package(Vulkan QUIET)
+        find_package(Vulkan 1.3.0 QUIET)
         if(TARGET Vulkan::Headers)
             set(WUI_TK_VK_TARGET Vulkan::Headers)
         elseif(TARGET Vulkan::Vulkan)
             set(WUI_TK_VK_TARGET Vulkan::Vulkan)
         elseif(PkgConfig_FOUND)
-            pkg_check_modules(WUI_TK_VK REQUIRED IMPORTED_TARGET vulkan>=1.3.0)
+            pkg_check_modules(WUI_TK_VK REQUIRED IMPORTED_TARGET GLOBAL vulkan>=1.3.0)
             set(WUI_TK_VK_TARGET PkgConfig::WUI_TK_VK)
         else()
-            message(FATAL_ERROR "WUI_TK_ENABLE_VULKAN is ON but Vulkan headers were not found")
+            message(FATAL_ERROR "WUI_TK_ENABLE_VULKAN is ON but Vulkan 1.3.0 or newer headers were not found")
         endif()
     endif()
 
-    find_program(WUI_TK_GLSLC_EXECUTABLE NAMES glslc HINTS "$ENV{VULKAN_SDK}/bin" REQUIRED)
+    find_program(WUI_TK_GLSLC_EXECUTABLE NAMES glslc HINTS "$ENV{VULKAN_SDK}/bin" "$ENV{VULKAN_SDK}/Bin" REQUIRED)
 
     set(WUI_TK_SPV_HDR "${CMAKE_CURRENT_BINARY_DIR}/generated/render/gpu/vulkan/vulkan_shaders_spv.h")
     set(WUI_TK_SPV_WORKDIR "${CMAKE_CURRENT_BINARY_DIR}/spv")
@@ -517,13 +537,14 @@ elseif(WUI_TK_ENABLE_VULKAN)
     target_include_directories(wui_tk_vk_headers INTERFACE
         $<TARGET_PROPERTY:${WUI_TK_VK_TARGET},INTERFACE_INCLUDE_DIRECTORIES>
     )
-    list(APPEND WUI_TK_RENDER_DEPS wui_tk_vk_headers ${WUI_TK_DL_LIB})
+    list(APPEND WUI_TK_RENDER_DEPS ${WUI_TK_DL_LIB})
 else()
     list(APPEND WUI_TK_RENDER_SOURCES src/render/gpu/none.c)
 endif()
 
 add_library(wui_tk_render STATIC ${WUI_TK_RENDER_SOURCES})
 add_library(wui_tk::render ALIAS wui_tk_render)
+set_target_properties(wui_tk_render PROPERTIES EXPORT_NAME render POSITION_INDEPENDENT_CODE ON)
 target_include_directories(wui_tk_render
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -534,6 +555,9 @@ target_include_directories(wui_tk_render
         ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 target_link_libraries(wui_tk_render PUBLIC wui_tk::font wui_tk::scene wui_tk::base ${WUI_TK_RENDER_DEPS})
+if(TARGET wui_tk_vk_headers)
+    target_link_libraries(wui_tk_render PRIVATE $<BUILD_INTERFACE:wui_tk_vk_headers>)
+endif()
 target_compile_options(wui_tk_render PRIVATE $<$<C_COMPILER_ID:GNU,Clang,AppleClang>:-ffp-contract=off>)
 wui_tk_apply_strict_flags(wui_tk_render)
 
@@ -598,6 +622,7 @@ add_library(wui_tk_ui STATIC
     src/ui/widgets/tabbar/tabbar.c
 )
 add_library(wui_tk::ui ALIAS wui_tk_ui)
+set_target_properties(wui_tk_ui PROPERTIES EXPORT_NAME ui POSITION_INDEPENDENT_CODE ON)
 set_source_files_properties(src/ui/script.c PROPERTIES SKIP_UNITY_BUILD_INCLUSION TRUE)
 target_include_directories(wui_tk_ui
     PUBLIC
@@ -624,7 +649,7 @@ if(WUI_TK_ENABLE_HOST_SDL3)
     if(TARGET SDL3::SDL3)
         set(WUI_TK_SDL3_TARGET SDL3::SDL3)
     elseif(PkgConfig_FOUND)
-        pkg_check_modules(WUI_TK_SDL3 REQUIRED IMPORTED_TARGET sdl3)
+        pkg_check_modules(WUI_TK_SDL3 REQUIRED IMPORTED_TARGET GLOBAL sdl3)
         set(WUI_TK_SDL3_TARGET PkgConfig::WUI_TK_SDL3)
     else()
         message(FATAL_ERROR "WUI_TK_ENABLE_HOST_SDL3 is ON but SDL3 was not found")
@@ -637,6 +662,7 @@ if(WUI_TK_ENABLE_HOST_SDL3)
         src/host/sdl3/wayland_resize.c
     )
     add_library(wui_tk::host_sdl3 ALIAS wui_tk_host_sdl3)
+    set_target_properties(wui_tk_host_sdl3 PROPERTIES EXPORT_NAME host_sdl3 POSITION_INDEPENDENT_CODE ON)
     target_include_directories(wui_tk_host_sdl3
         PUBLIC
             $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -645,15 +671,21 @@ if(WUI_TK_ENABLE_HOST_SDL3)
         PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/src
     )
-    set(WUI_TK_HOST_SDL3_EXTRA "")
-    if(TARGET wui_tk_vk_headers)
-        list(APPEND WUI_TK_HOST_SDL3_EXTRA wui_tk_vk_headers)
-    endif()
     target_link_libraries(wui_tk_host_sdl3
-        PUBLIC ${WUI_TK_CORE_DEPS} ${WUI_TK_SDL3_TARGET} ${WUI_TK_HOST_SDL3_EXTRA}
+        PUBLIC ${WUI_TK_CORE_DEPS} ${WUI_TK_SDL3_TARGET}
     )
+    if(TARGET wui_tk_vk_headers)
+        target_link_libraries(wui_tk_host_sdl3 PRIVATE $<BUILD_INTERFACE:wui_tk_vk_headers>)
+    endif()
     wui_tk_apply_strict_flags(wui_tk_host_sdl3)
     list(APPEND WUI_TK_UMBRELLA_DEPS wui_tk::host_sdl3)
+endif()
+
+if(WUI_TK_ENABLE_HOST_YASL AND WIN32)
+    message(FATAL_ERROR "YASL host adapter is supported on Linux and macOS")
+endif()
+if(WUI_TK_ENABLE_ACCESSIBILITY AND NOT WUI_TK_ENABLE_HOST_YASL)
+    message(FATAL_ERROR "WUI_TK_ENABLE_ACCESSIBILITY requires WUI_TK_ENABLE_HOST_YASL")
 endif()
 
 set(WUI_TK_HOST_YASL_SOURCES
@@ -699,6 +731,7 @@ if(WUI_TK_ENABLE_HOST_YASL)
 endif()
 add_library(wui_tk_host_yasl STATIC ${WUI_TK_HOST_YASL_SOURCES})
 add_library(wui_tk::host_yasl ALIAS wui_tk_host_yasl)
+set_target_properties(wui_tk_host_yasl PROPERTIES EXPORT_NAME host_yasl POSITION_INDEPENDENT_CODE ON)
 set_source_files_properties(
     src/host/yasl/watch.c
     src/host/yasl/watch_inotify.c
@@ -715,42 +748,52 @@ target_include_directories(wui_tk_host_yasl
         ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 set(WUI_TK_HOST_YASL_DEPS Threads::Threads)
+set(WUI_TK_ACCESSKIT_USE_DLOPEN OFF)
 if(WUI_TK_ENABLE_HOST_YASL)
     list(APPEND WUI_TK_HOST_YASL_DEPS ${WUI_TK_MATH_LIB})
-    if(PkgConfig_FOUND)
-        pkg_check_modules(WUI_TK_YASL REQUIRED IMPORTED_TARGET yasl)
+    find_package(yasl CONFIG QUIET)
+    if(TARGET yasl::yasl)
+        list(APPEND WUI_TK_HOST_YASL_DEPS yasl::yasl)
+    elseif(PkgConfig_FOUND)
+        pkg_check_modules(WUI_TK_YASL REQUIRED IMPORTED_TARGET GLOBAL yasl)
         list(APPEND WUI_TK_HOST_YASL_DEPS PkgConfig::WUI_TK_YASL)
     else()
-        find_package(yasl REQUIRED)
-        list(APPEND WUI_TK_HOST_YASL_DEPS yasl::yasl)
+        message(FATAL_ERROR "WUI_TK_ENABLE_HOST_YASL is ON but yasl was not found")
     endif()
     if(APPLE)
         list(APPEND WUI_TK_HOST_YASL_DEPS "-framework AppKit" "-framework Metal" "-framework QuartzCore" "-framework CoreGraphics" "-framework Foundation")
     elseif(TARGET wui_tk_vk_headers)
-        list(APPEND WUI_TK_HOST_YASL_DEPS wui_tk_vk_headers)
+        target_link_libraries(wui_tk_host_yasl PRIVATE $<BUILD_INTERFACE:wui_tk_vk_headers>)
     endif()
     if(WUI_TK_ENABLE_ACCESSIBILITY)
         target_compile_definitions(wui_tk_host_yasl PRIVATE WUI_TK_ENABLE_ACCESSIBILITY=1)
-        set(WUI_TK_ACCESSKIT_USE_DLOPEN OFF)
         if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT WUI_TK_ACCESSIBILITY_STATIC)
             set(WUI_TK_ACCESSKIT_USE_DLOPEN ON)
         endif()
-        if(TARGET accesskit_c)
-            get_target_property(WUI_TK_AK_TYPE accesskit_c TYPE)
+        set(WUI_TK_AK_TARGET "")
+        foreach(candidate IN ITEMS accesskit_c accesskit-shared accesskit-static)
+            if(TARGET "${candidate}")
+                set(WUI_TK_AK_TARGET "${candidate}")
+                break()
+            endif()
+        endforeach()
+        if(WUI_TK_AK_TARGET)
+            get_target_property(WUI_TK_AK_TYPE "${WUI_TK_AK_TARGET}" TYPE)
             if(WUI_TK_ACCESSKIT_USE_DLOPEN AND WUI_TK_AK_TYPE STREQUAL "SHARED_LIBRARY")
                 target_include_directories(wui_tk_host_yasl PRIVATE
-                    $<TARGET_PROPERTY:accesskit_c,INTERFACE_INCLUDE_DIRECTORIES>
+                    $<TARGET_PROPERTY:${WUI_TK_AK_TARGET},INTERFACE_INCLUDE_DIRECTORIES>
                 )
                 target_compile_definitions(wui_tk_host_yasl PRIVATE
                     WUI_TK_ACCESSKIT_DLOPEN=1
                     WUI_TK_ACCESSKIT_SONAME="libaccesskit-c-0.23.so.0"
-                    WUI_TK_ACCESSKIT_BUILD_PATH="$<TARGET_FILE:accesskit_c>"
+                    WUI_TK_ACCESSKIT_BUILD_PATH="$<TARGET_FILE:${WUI_TK_AK_TARGET}>"
                 )
             else()
-                list(APPEND WUI_TK_HOST_YASL_DEPS accesskit_c)
+                set(WUI_TK_ACCESSKIT_USE_DLOPEN OFF)
+                list(APPEND WUI_TK_HOST_YASL_DEPS "${WUI_TK_AK_TARGET}")
             endif()
         elseif(PkgConfig_FOUND)
-            pkg_check_modules(WUI_TK_ACCESSKIT REQUIRED IMPORTED_TARGET accesskit-c-0.23)
+            pkg_check_modules(WUI_TK_ACCESSKIT REQUIRED IMPORTED_TARGET GLOBAL accesskit-c-0.23)
             if(WUI_TK_ACCESSKIT_USE_DLOPEN)
                 target_include_directories(wui_tk_host_yasl PRIVATE
                     $<TARGET_PROPERTY:PkgConfig::WUI_TK_ACCESSKIT,INTERFACE_INCLUDE_DIRECTORIES>
@@ -762,6 +805,8 @@ if(WUI_TK_ENABLE_HOST_YASL)
             else()
                 list(APPEND WUI_TK_HOST_YASL_DEPS PkgConfig::WUI_TK_ACCESSKIT)
             endif()
+        else()
+            message(FATAL_ERROR "WUI_TK_ENABLE_ACCESSIBILITY is ON but accesskit-c-0.23 was not found")
         endif()
         if(WUI_TK_ACCESSKIT_USE_DLOPEN AND WUI_TK_DL_LIB)
             list(APPEND WUI_TK_HOST_YASL_DEPS ${WUI_TK_DL_LIB})
@@ -777,7 +822,7 @@ list(APPEND WUI_TK_UMBRELLA_DEPS wui_tk::host_yasl)
 if(WUI_TK_ENABLE_HOST_YASL OR WUI_TK_ENABLE_HOST_SDL3)
     add_library(wui_tk_app STATIC src/app/app.c)
     add_library(wui_tk::app ALIAS wui_tk_app)
-    set_target_properties(wui_tk_app PROPERTIES EXPORT_NAME app)
+    set_target_properties(wui_tk_app PROPERTIES EXPORT_NAME app POSITION_INDEPENDENT_CODE ON)
     target_include_directories(wui_tk_app PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(wui_tk_app PUBLIC ${WUI_TK_CORE_DEPS})
     if(WUI_TK_ENABLE_HOST_YASL)
@@ -803,58 +848,74 @@ target_link_libraries(wui_tk INTERFACE ${WUI_TK_UMBRELLA_DEPS})
 # ---------------------------------------------------------------------------
 # 8. Install & CMake package config
 # ---------------------------------------------------------------------------
-install(DIRECTORY include/wui_tk
-    DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
-    PATTERN "meson.build" EXCLUDE
-    PATTERN "*.in" EXCLUDE
-)
-install(FILES "${CMAKE_CURRENT_BINARY_DIR}/include/wui_tk/version.h"
-    DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/wui_tk"
-)
+if(WUI_TK_INSTALL)
+    install(DIRECTORY include/wui_tk
+        DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
+        PATTERN "meson.build" EXCLUDE
+        PATTERN "*.in" EXCLUDE
+    )
+    install(FILES "${CMAKE_CURRENT_BINARY_DIR}/include/wui_tk/version.h"
+        DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/wui_tk"
+    )
 
-set(WUI_TK_EXPORT_TARGETS wui_tk wui_tk_base wui_tk_scene wui_tk_font wui_tk_render wui_tk_ui wui_tk_host_yasl)
-if(TARGET wui_tk_app)
-    list(APPEND WUI_TK_EXPORT_TARGETS wui_tk_app)
-endif()
-if(TARGET wui_tk_host_sdl3)
-    list(APPEND WUI_TK_EXPORT_TARGETS wui_tk_host_sdl3)
-endif()
-if(TARGET wui_tk_vk_headers)
-    list(APPEND WUI_TK_EXPORT_TARGETS wui_tk_vk_headers)
-endif()
+    set(WUI_TK_EXPORT_TARGETS wui_tk wui_tk_base wui_tk_scene wui_tk_font wui_tk_render wui_tk_ui wui_tk_host_yasl)
+    if(TARGET wui_tk_app)
+        list(APPEND WUI_TK_EXPORT_TARGETS wui_tk_app)
+    endif()
+    if(TARGET wui_tk_host_sdl3)
+        list(APPEND WUI_TK_EXPORT_TARGETS wui_tk_host_sdl3)
+    endif()
 
-install(TARGETS ${WUI_TK_EXPORT_TARGETS} EXPORT wui_tkTargets
-    ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
-    LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
-    RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
-)
-install(EXPORT wui_tkTargets
-    FILE wui_tkTargets.cmake
-    NAMESPACE wui_tk::
-    DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/wui_tk"
-)
+    install(TARGETS ${WUI_TK_EXPORT_TARGETS} EXPORT wui_tkTargets
+        ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+        LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+        RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
+    )
+    install(EXPORT wui_tkTargets
+        FILE wui_tkTargets.cmake
+        NAMESPACE wui_tk::
+        DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/wui_tk"
+    )
 
-configure_package_config_file(
-    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/wui_tkConfig.cmake.in"
-    "${CMAKE_CURRENT_BINARY_DIR}/wui_tkConfig.cmake"
-    INSTALL_DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/wui_tk"
-)
-write_basic_package_version_file(
-    "${CMAKE_CURRENT_BINARY_DIR}/wui_tkConfigVersion.cmake"
-    VERSION "${PROJECT_VERSION}"
-    COMPATIBILITY SameMajorVersion
-)
-install(FILES
-    "${CMAKE_CURRENT_BINARY_DIR}/wui_tkConfig.cmake"
-    "${CMAKE_CURRENT_BINARY_DIR}/wui_tkConfigVersion.cmake"
-    DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/wui_tk"
-)
+    set(WUI_TK_CONFIG_PKG_MODULES "")
+    set(wui_tk_export_deps ${WUI_TK_FONT_DEPS} ${WUI_TK_HOST_YASL_DEPS} ${WUI_TK_SDL3_TARGET})
+    foreach(module IN ITEMS HB FT YASL ACCESSKIT SDL3)
+        if("PkgConfig::WUI_TK_${module}" IN_LIST wui_tk_export_deps)
+            list(APPEND WUI_TK_CONFIG_PKG_MODULES "${module}")
+        endif()
+    endforeach()
+    configure_package_config_file(
+        "${CMAKE_CURRENT_SOURCE_DIR}/cmake/wui_tkConfig.cmake.in"
+        "${CMAKE_CURRENT_BINARY_DIR}/wui_tkConfig.cmake"
+        INSTALL_DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/wui_tk"
+    )
+    write_basic_package_version_file(
+        "${CMAKE_CURRENT_BINARY_DIR}/wui_tkConfigVersion.cmake"
+        VERSION "${PROJECT_VERSION}"
+        COMPATIBILITY SameMajorVersion
+    )
+    install(FILES
+        "${CMAKE_CURRENT_BINARY_DIR}/wui_tkConfig.cmake"
+        "${CMAKE_CURRENT_BINARY_DIR}/wui_tkConfigVersion.cmake"
+        DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/wui_tk"
+    )
+endif()
 
 # ---------------------------------------------------------------------------
 # 9. Tests
 # ---------------------------------------------------------------------------
 if(WUI_TK_BUILD_TESTS)
     enable_testing()
+
+    function(wui_tk_apply_test_flags target)
+        wui_tk_apply_strict_flags(${target})
+        # The tests use assert() for checks and for calls under test.
+        if(MSVC)
+            target_compile_options(${target} PRIVATE /UNDEBUG)
+        else()
+            target_compile_options(${target} PRIVATE -UNDEBUG)
+        endif()
+    endfunction()
 
     # Apple's libc does not ship <threads.h>; tests/compat provides a small
     # pthreads-backed shim for the tests that include it, as in the meson build.
@@ -869,17 +930,17 @@ if(WUI_TK_BUILD_TESTS)
         "WUI_TK_TEST_VERSION=\"${WUI_TK_VERSION_STRING}\""
     )
     target_link_libraries(wui_tk_test_core PRIVATE wui_tk::base)
-    wui_tk_apply_strict_flags(wui_tk_test_core)
+    wui_tk_apply_test_flags(wui_tk_test_core)
     add_test(NAME wui_tk_core COMMAND wui_tk_test_core)
 
     add_executable(wui_tk_test_text_break tests/core/text_break_test.c)
     target_link_libraries(wui_tk_test_text_break PRIVATE wui_tk::base)
-    wui_tk_apply_strict_flags(wui_tk_test_text_break)
+    wui_tk_apply_test_flags(wui_tk_test_text_break)
     add_test(NAME wui_tk_text_break COMMAND wui_tk_test_text_break)
 
     add_executable(wui_tk_test_file_dialog tests/core/file_dialog_test.c)
     target_link_libraries(wui_tk_test_file_dialog PRIVATE wui_tk::base Threads::Threads)
-    wui_tk_apply_strict_flags(wui_tk_test_file_dialog)
+    wui_tk_apply_test_flags(wui_tk_test_file_dialog)
     add_test(NAME wui_tk_file_dialog COMMAND wui_tk_test_file_dialog)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         find_program(WUI_TK_DBUS_RUN_SESSION dbus-run-session)
@@ -894,45 +955,45 @@ if(WUI_TK_BUILD_TESTS)
     if(NOT WIN32)
         add_executable(wui_tk_test_app_identity tests/util/app_identity_test.c)
         target_link_libraries(wui_tk_test_app_identity PRIVATE wui_tk::base)
-        wui_tk_apply_strict_flags(wui_tk_test_app_identity)
+        wui_tk_apply_test_flags(wui_tk_test_app_identity)
         add_test(NAME wui_tk_app_identity COMMAND wui_tk_test_app_identity)
 
         if(WUI_TK_HAVE_JSON)
             add_executable(wui_tk_test_json tests/util/json_test.c)
             target_link_libraries(wui_tk_test_json PRIVATE wui_tk::base)
-            wui_tk_apply_strict_flags(wui_tk_test_json)
+            wui_tk_apply_test_flags(wui_tk_test_json)
             add_test(NAME wui_tk_json COMMAND wui_tk_test_json)
         endif()
 
         add_executable(wui_tk_test_options tests/util/options_test.c)
         target_link_libraries(wui_tk_test_options PRIVATE wui_tk::base)
-        wui_tk_apply_strict_flags(wui_tk_test_options)
+        wui_tk_apply_test_flags(wui_tk_test_options)
         add_test(NAME wui_tk_options COMMAND wui_tk_test_options)
 
         add_executable(wui_tk_test_proc tests/util/proc_test.c)
         target_link_libraries(wui_tk_test_proc PRIVATE wui_tk::base)
-        wui_tk_apply_strict_flags(wui_tk_test_proc)
+        wui_tk_apply_test_flags(wui_tk_test_proc)
         add_test(NAME wui_tk_proc COMMAND wui_tk_test_proc)
 
         add_executable(wui_tk_test_latency_probe tests/loop/latency_probe_test.c)
         target_link_libraries(wui_tk_test_latency_probe PRIVATE wui_tk::base Threads::Threads)
-        wui_tk_apply_strict_flags(wui_tk_test_latency_probe)
+        wui_tk_apply_test_flags(wui_tk_test_latency_probe)
         add_test(NAME wui_tk_latency_probe COMMAND wui_tk_test_latency_probe)
 
         add_executable(wui_tk_test_input tests/input/input_test.c)
         target_link_libraries(wui_tk_test_input PRIVATE wui_tk::base)
-        wui_tk_apply_strict_flags(wui_tk_test_input)
+        wui_tk_apply_test_flags(wui_tk_test_input)
         add_test(NAME wui_tk_input COMMAND wui_tk_test_input)
 
         if(WUI_TK_ENABLE_HOST_YASL)
             add_executable(wui_tk_test_watch tests/loop/watch_test.c)
             target_link_libraries(wui_tk_test_watch PRIVATE wui_tk::host_yasl ${WUI_TK_HOST_YASL_DEPS})
-            wui_tk_apply_strict_flags(wui_tk_test_watch)
+            wui_tk_apply_test_flags(wui_tk_test_watch)
             add_test(NAME wui_tk_watch COMMAND wui_tk_test_watch)
 
             add_executable(wui_tk_test_worker tests/loop/worker_test.c)
             target_link_libraries(wui_tk_test_worker PRIVATE wui_tk::host_yasl ${WUI_TK_HOST_YASL_DEPS} Threads::Threads)
-            wui_tk_apply_strict_flags(wui_tk_test_worker)
+            wui_tk_apply_test_flags(wui_tk_test_worker)
             add_test(NAME wui_tk_worker COMMAND wui_tk_test_worker)
 
             foreach(WUI_TK_YASL_TEST IN ITEMS
@@ -949,26 +1010,37 @@ if(WUI_TK_BUILD_TESTS)
             )
                 add_executable(wui_tk_test_yasl_${WUI_TK_YASL_TEST} tests/host_yasl/${WUI_TK_YASL_TEST}_test.c)
                 target_link_libraries(wui_tk_test_yasl_${WUI_TK_YASL_TEST} PRIVATE wui_tk::host_yasl ${WUI_TK_HOST_YASL_DEPS})
-                wui_tk_apply_strict_flags(wui_tk_test_yasl_${WUI_TK_YASL_TEST})
+                wui_tk_apply_test_flags(wui_tk_test_yasl_${WUI_TK_YASL_TEST})
                 add_test(NAME wui_tk_yasl_${WUI_TK_YASL_TEST} COMMAND wui_tk_test_yasl_${WUI_TK_YASL_TEST})
             endforeach()
+
+            if(WUI_TK_ENABLE_ACCESSIBILITY AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+                add_executable(wui_tk_test_yasl_accessibility tests/host_yasl/accessibility_test.c)
+                target_include_directories(wui_tk_test_yasl_accessibility PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+                if(WUI_TK_ACCESSKIT_USE_DLOPEN)
+                    target_compile_definitions(wui_tk_test_yasl_accessibility PRIVATE WUI_TK_TEST_ACCESSKIT_DLOPEN=1)
+                endif()
+                target_link_libraries(wui_tk_test_yasl_accessibility PRIVATE wui_tk::host_yasl ${WUI_TK_HOST_YASL_DEPS} ${WUI_TK_DL_LIB} Threads::Threads)
+                wui_tk_apply_test_flags(wui_tk_test_yasl_accessibility)
+                add_test(NAME wui_tk_yasl_accessibility COMMAND wui_tk_test_yasl_accessibility)
+            endif()
         endif()
     endif()
 
     add_executable(wui_tk_test_scene tests/scene/test_scene.c)
     target_include_directories(wui_tk_test_scene PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(wui_tk_test_scene PRIVATE wui_tk::scene)
-    wui_tk_apply_strict_flags(wui_tk_test_scene)
+    wui_tk_apply_test_flags(wui_tk_test_scene)
     add_test(NAME wui_tk_scene COMMAND wui_tk_test_scene)
 
     add_executable(wui_tk_test_anim tests/scene/anim_test.c)
     target_link_libraries(wui_tk_test_anim PRIVATE wui_tk::scene ${WUI_TK_MATH_LIB})
-    wui_tk_apply_strict_flags(wui_tk_test_anim)
+    wui_tk_apply_test_flags(wui_tk_test_anim)
     add_test(NAME wui_tk_anim COMMAND wui_tk_test_anim)
 
     add_executable(wui_tk_test_scene_px tests/scene/scene_px_test.c)
     target_link_libraries(wui_tk_test_scene_px PRIVATE wui_tk::scene)
-    wui_tk_apply_strict_flags(wui_tk_test_scene_px)
+    wui_tk_apply_test_flags(wui_tk_test_scene_px)
     add_test(NAME wui_tk_scene_px COMMAND wui_tk_test_scene_px)
 
     add_executable(wui_tk_test_font tests/font/test_font.c)
@@ -976,21 +1048,45 @@ if(WUI_TK_BUILD_TESTS)
         ${CMAKE_CURRENT_SOURCE_DIR}/src ${WUI_TK_TEST_THREADS_COMPAT_INC})
     target_compile_definitions(wui_tk_test_font PRIVATE ${WUI_TK_FONT_DEFINES})
     target_link_libraries(wui_tk_test_font PRIVATE wui_tk::font)
-    wui_tk_apply_strict_flags(wui_tk_test_font)
+    wui_tk_apply_test_flags(wui_tk_test_font)
     add_test(NAME wui_tk_font COMMAND wui_tk_test_font)
+
+    if(NOT WIN32)
+        add_executable(wui_tk_test_font_public tests/font/test_font_public.c)
+        target_include_directories(wui_tk_test_font_public PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/src ${WUI_TK_TEST_THREADS_COMPAT_INC})
+        target_compile_definitions(wui_tk_test_font_public PRIVATE ${WUI_TK_FONT_DEFINES})
+        target_link_libraries(wui_tk_test_font_public PRIVATE wui_tk::font)
+        wui_tk_apply_test_flags(wui_tk_test_font_public)
+        add_test(NAME wui_tk_font_public COMMAND wui_tk_test_font_public)
+    endif()
+
+    add_executable(wui_tk_test_font_variant tests/font/test_font_variant.c)
+    target_include_directories(wui_tk_test_font_variant PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_compile_definitions(wui_tk_test_font_variant PRIVATE ${WUI_TK_FONT_DEFINES})
+    target_link_libraries(wui_tk_test_font_variant PRIVATE wui_tk::font)
+    wui_tk_apply_test_flags(wui_tk_test_font_variant)
+    add_test(NAME wui_tk_font_variant COMMAND wui_tk_test_font_variant)
+
+    add_executable(wui_tk_test_font_cache tests/font/test_font_cache.c)
+    target_include_directories(wui_tk_test_font_cache PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_compile_definitions(wui_tk_test_font_cache PRIVATE ${WUI_TK_FONT_DEFINES})
+    target_link_libraries(wui_tk_test_font_cache PRIVATE wui_tk::font)
+    wui_tk_apply_test_flags(wui_tk_test_font_cache)
+    add_test(NAME wui_tk_font_cache COMMAND wui_tk_test_font_cache)
 
     add_executable(wui_tk_test_render tests/render/test_render.c)
     target_include_directories(wui_tk_test_render PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src ${WUI_TK_TEST_THREADS_COMPAT_INC})
     target_link_libraries(wui_tk_test_render PRIVATE wui_tk::render)
-    wui_tk_apply_strict_flags(wui_tk_test_render)
+    wui_tk_apply_test_flags(wui_tk_test_render)
     add_test(NAME wui_tk_render COMMAND wui_tk_test_render)
 
     if(APPLE)
         add_executable(wui_tk_test_metal_external tests/render/test_metal_external.m)
         target_include_directories(wui_tk_test_metal_external PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
         target_link_libraries(wui_tk_test_metal_external PRIVATE wui_tk::render)
-        wui_tk_apply_strict_flags(wui_tk_test_metal_external)
+        wui_tk_apply_test_flags(wui_tk_test_metal_external)
         add_test(NAME wui_tk_metal_external COMMAND wui_tk_test_metal_external)
         # Makes the runtime report objects autoreleased with no pool in place,
         # which the test's frame loop without a pool checks for.
@@ -998,11 +1094,11 @@ if(WUI_TK_BUILD_TESTS)
             ENVIRONMENT "OBJC_DEBUG_MISSING_POOLS=YES")
     endif()
 
-    if(WUI_TK_ENABLE_CPU_RENDER)
+    if(WUI_TK_ENABLE_CPU_RENDER AND NOT WIN32)
         add_executable(wui_tk_test_render_kernels tests/render/kernels_test.c)
         target_include_directories(wui_tk_test_render_kernels PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
         target_link_libraries(wui_tk_test_render_kernels PRIVATE wui_tk::render)
-        wui_tk_apply_strict_flags(wui_tk_test_render_kernels)
+        wui_tk_apply_test_flags(wui_tk_test_render_kernels)
         add_test(NAME wui_tk_render_kernels COMMAND wui_tk_test_render_kernels)
     endif()
 
@@ -1010,47 +1106,51 @@ if(WUI_TK_BUILD_TESTS)
         add_executable(wui_tk_test_render_gpu_build tests/render/gpu_build_test.c)
         target_include_directories(wui_tk_test_render_gpu_build PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
         target_link_libraries(wui_tk_test_render_gpu_build PRIVATE wui_tk::render)
-        wui_tk_apply_strict_flags(wui_tk_test_render_gpu_build)
+        wui_tk_apply_test_flags(wui_tk_test_render_gpu_build)
         add_test(NAME wui_tk_render_gpu_build COMMAND wui_tk_test_render_gpu_build)
 
         add_executable(wui_tk_test_grid_api tests/render/grid_api_test.c)
         target_include_directories(wui_tk_test_grid_api PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/src ${WUI_TK_TEST_THREADS_COMPAT_INC})
         target_link_libraries(wui_tk_test_grid_api PRIVATE wui_tk::font Threads::Threads)
-        wui_tk_apply_strict_flags(wui_tk_test_grid_api)
+        wui_tk_apply_test_flags(wui_tk_test_grid_api)
         add_test(NAME wui_tk_grid_api COMMAND wui_tk_test_grid_api)
 
         add_executable(wui_tk_test_render_plan_ink tests/render/plan_ink_test.c)
         target_link_libraries(wui_tk_test_render_plan_ink PRIVATE wui_tk::render)
-        wui_tk_apply_strict_flags(wui_tk_test_render_plan_ink)
+        wui_tk_apply_test_flags(wui_tk_test_render_plan_ink)
         add_test(NAME wui_tk_render_plan_ink COMMAND wui_tk_test_render_plan_ink)
     endif()
 
     if(WUI_TK_ENABLE_CELL_GRID AND WUI_TK_ENABLE_CPU_RENDER)
-        add_executable(wui_tk_test_render_pool tests/render/pool_test.c)
-        target_include_directories(wui_tk_test_render_pool PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-        target_link_libraries(wui_tk_test_render_pool PRIVATE wui_tk::render Threads::Threads)
-        wui_tk_apply_strict_flags(wui_tk_test_render_pool)
-        add_test(NAME wui_tk_render_pool COMMAND wui_tk_test_render_pool)
+        if(NOT WIN32)
+            add_executable(wui_tk_test_render_pool tests/render/pool_test.c)
+            target_include_directories(wui_tk_test_render_pool PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+            target_link_libraries(wui_tk_test_render_pool PRIVATE wui_tk::render Threads::Threads)
+            wui_tk_apply_test_flags(wui_tk_test_render_pool)
+            add_test(NAME wui_tk_render_pool COMMAND wui_tk_test_render_pool)
+        endif()
 
         add_executable(wui_tk_test_render_scene tests/render/scene_test.c)
         target_include_directories(wui_tk_test_render_scene PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
         target_link_libraries(wui_tk_test_render_scene PRIVATE wui_tk::render)
-        wui_tk_apply_strict_flags(wui_tk_test_render_scene)
+        wui_tk_apply_test_flags(wui_tk_test_render_scene)
         add_test(NAME wui_tk_render_scene COMMAND wui_tk_test_render_scene)
     endif()
 
-    add_executable(wui_tk_test_ui tests/ui/test_ui.c)
-    target_include_directories(wui_tk_test_ui PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/src ${WUI_TK_TEST_THREADS_COMPAT_INC})
-    target_link_libraries(wui_tk_test_ui PRIVATE wui_tk::wui_tk)
-    wui_tk_apply_strict_flags(wui_tk_test_ui)
-    add_test(NAME wui_tk_ui COMMAND wui_tk_test_ui)
+    if(WUI_TK_ENABLE_HOST_SDL3)
+        add_executable(wui_tk_test_ui tests/ui/test_ui.c)
+        target_include_directories(wui_tk_test_ui PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/src ${WUI_TK_TEST_THREADS_COMPAT_INC})
+        target_link_libraries(wui_tk_test_ui PRIVATE wui_tk::wui_tk)
+        wui_tk_apply_test_flags(wui_tk_test_ui)
+        add_test(NAME wui_tk_ui COMMAND wui_tk_test_ui)
+    endif()
 
     function(wui_tk_add_ui_test name src)
         add_executable(${name} ${src})
         target_link_libraries(${name} PRIVATE wui_tk::ui ${WUI_TK_MATH_LIB} ${CMAKE_DL_LIBS})
-        wui_tk_apply_strict_flags(${name})
+        wui_tk_apply_test_flags(${name})
         add_test(NAME ${name} COMMAND ${name})
     endfunction()
 
@@ -1066,7 +1166,6 @@ if(WUI_TK_BUILD_TESTS)
     wui_tk_add_ui_test(wui_tk_ui_dispatch tests/ui/dispatch_test.c)
     wui_tk_add_ui_test(wui_tk_ui_surface tests/ui/surface_test.c)
     wui_tk_add_ui_test(wui_tk_ui_style_context tests/ui/style_context_test.c)
-    wui_tk_add_ui_test(wui_tk_ui_part_handle tests/ui/part_handle_test.c)
     wui_tk_add_ui_test(wui_tk_ui_paint tests/ui/paint_test.c)
     wui_tk_add_ui_test(wui_tk_ui_transition tests/ui/transition_test.c)
     wui_tk_add_ui_test(wui_tk_ui_typed_widgets tests/ui/typed_widgets_test.c)
@@ -1075,12 +1174,9 @@ if(WUI_TK_BUILD_TESTS)
     wui_tk_add_ui_test(wui_tk_ui_acceptance tests/ui/acceptance_test.c)
     wui_tk_add_ui_test(wui_tk_ui_accessibility tests/ui/accessibility_test.c)
     wui_tk_add_ui_test(wui_tk_ui_debug tests/ui/debug_test.c)
-    wui_tk_add_ui_test(wui_tk_ui_view_oom tests/ui/view_oom_test.c)
-    wui_tk_add_ui_test(wui_tk_ui_look_catalog tests/ui/look_catalog_test.c)
     wui_tk_add_ui_test(wui_tk_ui_widgets_controls tests/ui/widgets/controls_test.c)
     wui_tk_add_ui_test(wui_tk_ui_widgets_dropdown tests/ui/widgets/dropdown_test.c)
     wui_tk_add_ui_test(wui_tk_ui_widgets_input tests/ui/widgets/input_test.c)
-    wui_tk_add_ui_test(wui_tk_ui_widgets_input_oom tests/ui/widgets/input_oom_test.c)
     wui_tk_add_ui_test(wui_tk_ui_widgets_label tests/ui/widgets/label_test.c)
     wui_tk_add_ui_test(wui_tk_ui_widgets_list tests/ui/widgets/list_test.c)
     wui_tk_add_ui_test(wui_tk_ui_widgets_menu tests/ui/widgets/menu_test.c)
@@ -1088,28 +1184,41 @@ if(WUI_TK_BUILD_TESTS)
     wui_tk_add_ui_test(wui_tk_ui_widgets_scrollview tests/ui/widgets/scrollview_test.c)
     wui_tk_add_ui_test(wui_tk_ui_widgets_toggle tests/ui/widgets/toggle_test.c)
 
+    if(UNIX)
+        wui_tk_add_ui_test(wui_tk_ui_part_handle tests/ui/part_handle_test.c)
+        wui_tk_add_ui_test(wui_tk_ui_look_catalog tests/ui/look_catalog_test.c)
+        wui_tk_add_ui_test(wui_tk_ui_view_oom tests/ui/view_oom_test.c)
+        # The allocator interposer must not fold its malloc and memset calls into itself.
+        target_compile_options(wui_tk_ui_view_oom PRIVATE -fno-builtin-malloc)
+        wui_tk_add_ui_test(wui_tk_ui_widgets_input_oom tests/ui/widgets/input_oom_test.c)
+    endif()
+
     if(WUI_TK_ENABLE_CPU_RENDER)
         add_executable(wui_tk_ui_css_clipping tests/ui/css/clipping_test.c)
         target_link_libraries(wui_tk_ui_css_clipping PRIVATE wui_tk::ui wui_tk::render ${WUI_TK_MATH_LIB})
-        wui_tk_apply_strict_flags(wui_tk_ui_css_clipping)
+        wui_tk_apply_test_flags(wui_tk_ui_css_clipping)
         add_test(NAME wui_tk_ui_css_clipping COMMAND wui_tk_ui_css_clipping)
     endif()
 
     add_executable(wui_tk_test_public_c tests/ffi/test_public_c.c)
     target_link_libraries(wui_tk_test_public_c PRIVATE wui_tk::wui_tk)
     set_target_properties(wui_tk_test_public_c PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
-    wui_tk_apply_strict_flags(wui_tk_test_public_c)
+    wui_tk_apply_test_flags(wui_tk_test_public_c)
     add_test(NAME wui_tk_ffi_public_c COMMAND wui_tk_test_public_c)
 
-    add_executable(wui_tk_test_cxx tests/ffi/test_cxx.cpp)
-    target_link_libraries(wui_tk_test_cxx PRIVATE wui_tk::wui_tk)
-    wui_tk_apply_strict_flags(wui_tk_test_cxx)
-    add_test(NAME wui_tk_ffi_cxx COMMAND wui_tk_test_cxx)
+    check_language(CXX)
+    if(CMAKE_CXX_COMPILER)
+        enable_language(CXX)
+        add_executable(wui_tk_test_cxx tests/ffi/test_cxx.cpp)
+        target_link_libraries(wui_tk_test_cxx PRIVATE wui_tk::wui_tk)
+        wui_tk_apply_test_flags(wui_tk_test_cxx)
+        add_test(NAME wui_tk_ffi_cxx COMMAND wui_tk_test_cxx)
+    endif()
 
     if(TARGET wui_tk_app)
         add_executable(wui_tk_test_app_nodes tests/app/nodes_test.c)
         target_link_libraries(wui_tk_test_app_nodes PRIVATE wui_tk::app)
-        wui_tk_apply_strict_flags(wui_tk_test_app_nodes)
+        wui_tk_apply_test_flags(wui_tk_test_app_nodes)
         add_test(NAME wui_tk_app_nodes COMMAND wui_tk_test_app_nodes)
 
         if(NOT WIN32)
@@ -1120,7 +1229,7 @@ if(WUI_TK_BUILD_TESTS)
                 target_compile_definitions(wui_tk_test_app_run PRIVATE WUI_TK_TEST_HAS_SDL3=1)
                 target_link_libraries(wui_tk_test_app_run PRIVATE wui_tk::host_sdl3)
             endif()
-            wui_tk_apply_strict_flags(wui_tk_test_app_run)
+            wui_tk_apply_test_flags(wui_tk_test_app_run)
 
             set(WUI_TK_APP_SURFACES "")
             if(WUI_TK_ENABLE_HOST_YASL)

@@ -185,16 +185,20 @@ static void test_v002_cxx_bindings(void) {
     inp.dt_seconds = 1.0f / 60.0f;
     inp.text_input = wui_tk::to_str("LongerThanSixteenCharactersString");
     wui_tk_imm_set_current(imm.raw());
+#if WUI_TK_DSL_HAS_SDL3
     wui_tk::dialog::open("CxxModal");
+#endif
     std::string field_text = "abc";
 
     assert(imm.begin_frame(ui_scene, wui_tk_rect2f_make(0.0f, 0.0f, 640.0f, 480.0f), &inp) == WUI_TK_OK);
     assert(imm.begin_named_slice("##cxx", wui_tk_rect2f_make(0.0f, 0.0f, 640.0f, 480.0f), true) != nullptr);
     (void)imm.primary_button("Apply");
     (void)imm.input_text("##fld", field_text);
+#if WUI_TK_DSL_HAS_SDL3
     if (wui_tk::DialogScope dlg{ imm, "CxxModal", "Modal Title" }) {
         imm.text("Hello Cxx Modal");
     }
+#endif
     assert(imm.end_slice() == WUI_TK_OK);
     assert(imm.end_frame() == WUI_TK_OK);
 
@@ -202,8 +206,10 @@ static void test_v002_cxx_bindings(void) {
     assert(wui_tk::audit::centering_imm(imm, 1.0f, ca) == WUI_TK_OK);
     wui_tk::ButtonSizeAudit ba;
     assert(wui_tk::audit::buttons(imm, 1.0f, ba) == WUI_TK_OK);
+#if WUI_TK_DSL_HAS_SDL3
     wui_tk::dialog::close();
     wui_tk::dialog::shutdown();
+#endif
     wui_tk_imm_set_current(nullptr);
 
     const auto win_layout = wui_tk::chrome::resolve_layout(WUI_TK_PLATFORM_WINDOWS);
@@ -216,12 +222,14 @@ static void test_v002_cxx_bindings(void) {
     assert(runner.step(0.0, true, nullptr, script_inp) == WUI_TK_SCRIPT_RUNNING);
     assert(runner.step(0.0, true, nullptr, script_inp) == WUI_TK_SCRIPT_DONE);
 
+#if WUI_TK_DSL_HAS_SDL3
     wui_tk::ResizePacer pacer;
     assert(pacer.can_schedule());
     wui_tk::HostSdl3 host;
     assert(host.raw()->window_focused == 0u);
     wui_tk::MenuPopup menu("##cxx_menu");
     assert(!menu.is_native() || menu.is_native());
+#endif
 }
 
 static void test_imm_dsl_full_ergonomics(void) {
@@ -287,11 +295,13 @@ static void test_imm_dsl_full_ergonomics(void) {
     ZoomScrollState zoom_st{};
     double v0 = 0.0;
     double v1 = 100.0;
+#if WUI_TK_DSL_HAS_SDL3
     int menu_clicked_count = 0;
     bool escape_block = false;
     MenuPopup popup("##dsl_menu");
 
     OpenDialog("DslModal");
+#endif
 
     for (int f = 0; f < 4; f++) {
         BeginScriptTargetsFrame();
@@ -351,6 +361,7 @@ static void test_imm_dsl_full_ergonomics(void) {
         const std::array<const char *, 2> dtargets = { "dlg.cancel", "dlg.ok" };
         (void)DialogButtons(dbtns, 90.0f, nullptr, dtargets);
 
+#if WUI_TK_DSL_HAS_SDL3
         /* Exercise lambda MenuPopup + submenu cleanup cleanly under LSan. */
         if (popup.BeginAt(f == 0)) {
             popup.Item("First", [&]() { menu_clicked_count++; }, "Ctrl+1");
@@ -376,6 +387,7 @@ static void test_imm_dsl_full_ergonomics(void) {
                 EndDialog();
             }
         }
+#endif
 
         const ButtonSizeAudit b_audit = FinishButtonSizeAudit(1.0f);
         assert(b_audit.mismatched_count() == 0u);
@@ -384,8 +396,10 @@ static void test_imm_dsl_full_ergonomics(void) {
         EndScriptTargetsFrame();
     }
 
+#if WUI_TK_DSL_HAS_SDL3
     assert(menu_clicked_count == 0);
     assert(!IsDialogOpen("DslModal"));
+#endif
     assert(FindScriptTarget("dsl.apply").has_value());
     assert(!ListScriptTargets().empty());
     const CenteringAudit c_audit = AuditUiScene(ctx, 1.0f);
@@ -394,6 +408,7 @@ static void test_imm_dsl_full_ergonomics(void) {
     assert(!scene_view.Instances.empty());
     assert(!scene_view.WaveformPeaks.empty());
 
+#if WUI_TK_DSL_HAS_SDL3
     /* Exercise lambda MenuPopup (both clicked and unselected closures) cleanly under LSan. */
     MenuPopup click_menu("##click_menu");
     int clicked_a = 0;
@@ -424,6 +439,7 @@ static void test_imm_dsl_full_ergonomics(void) {
     }
     assert(clicked_a == 1);
     assert(unclicked_b == 0);
+#endif
 
     /* Switch active C context to another context and verify GetCurrentUiContext() follows it. */
     ImmContext raw_alt;
@@ -446,17 +462,21 @@ static void test_imm_dsl_full_ergonomics(void) {
     tbl.ApplyBoxColors(1u, Theme::Accent(), Theme::BorderStrong(), 100u, 180u, UiEasing::Linear, 0u, dsl_inst);
     assert(tbl.HasActiveTransitions(140u));
 
+#if WUI_TK_DSL_HAS_SDL3
     /* Chrome & WaylandResize C++ constructors on null SDL_Window in headless test */
     WindowChrome headless_chrome(nullptr, false);
     assert(!headless_chrome.IsCustom());
     WaylandResize headless_wr(nullptr, false);
     assert(!headless_wr.IsActive());
+#endif
     const WindowDecorationLayout mac_layout = ResolveWindowDecorationLayout(HostPlatform::MacOS, {});
     assert(mac_layout.Style == WindowDecorationStyle::MacOS && mac_layout.OnLeft);
 
     tex.Release();
     AcknowledgeDestroyedImageTextures();
+#if WUI_TK_DSL_HAS_SDL3
     ShutdownDialogs();
+#endif
     wui_tk_script_targets_clear();
     EnableScriptTargets(false);
     SetCurrentUiContext(prev_ctx);

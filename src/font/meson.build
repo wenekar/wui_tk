@@ -36,7 +36,7 @@ wui_tk_font_lib = static_library(
     font_sources,
     include_directories: src_inc,
     dependencies: [wui_tk_scene_dep, wui_tk_base_dep] + font_deps,
-    override_options: ['werror=true'],
+    override_options: wui_tk_lib_override_options,
     pic: true,
 )
 

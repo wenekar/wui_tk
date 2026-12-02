@@ -19,7 +19,7 @@ wui_tk_app_lib = static_library(
     include_directories: src_inc,
     dependencies: app_deps,
     c_args: app_defines,
-    override_options: ['werror=true'],
+    override_options: wui_tk_lib_override_options,
     pic: true,
 )
 

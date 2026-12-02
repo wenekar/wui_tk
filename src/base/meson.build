@@ -63,7 +63,7 @@ wui_tk_base_lib = static_library(
     base_sources,
     include_directories: src_inc,
     dependencies: base_deps,
-    override_options: ['werror=true'],
+    override_options: wui_tk_lib_override_options,
     pic: true,
 )
 

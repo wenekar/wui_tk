@@ -34,6 +34,7 @@ if has_yasl
         'ui_route.c',
         'window.c',
     )
+    host_yasl_private_deps = []
     if system == 'darwin'
         host_yasl_sources += files('metal.m')
         host_yasl_deps += dependency(
@@ -42,12 +43,11 @@ if has_yasl
         )
     elif has_vulkan
         host_yasl_sources += files('vulkan.c')
-        host_yasl_deps += vulkan_headers
+        host_yasl_private_deps += vulkan_headers
     else
         host_yasl_sources += files('gpu_none.c')
     endif
 
-    host_yasl_private_deps = []
     if has_accessibility
         host_yasl_sources += files('accessibility/accessibility.c')
         if accesskit_dlopen
@@ -67,7 +67,7 @@ wui_tk_host_yasl_lib = static_library(
     c_args: accesskit_defines,
     include_directories: src_inc,
     dependencies: [wui_tk_ui_dep, wui_tk_render_dep, wui_tk_font_dep, wui_tk_scene_dep, wui_tk_base_dep] + host_yasl_deps + host_yasl_private_deps,
-    override_options: ['werror=true'],
+    override_options: wui_tk_lib_override_options,
     pic: true,
 )
 

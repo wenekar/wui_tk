@@ -11,7 +11,7 @@
 #include "wui_tk/cxx/ui.hpp"
 #include "wui_tk/icons.h"
 
-#if defined(__has_include)
+#if defined(WUI_TK_ENABLE_SDL3) && WUI_TK_ENABLE_SDL3 && defined(__has_include)
 #  if __has_include("wui_tk/dialog.h") && __has_include("wui_tk/host_sdl3.h")
 #    include "wui_tk/cxx/sdl3.hpp"
 #    define WUI_TK_DSL_HAS_SDL3 1

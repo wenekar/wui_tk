@@ -130,17 +130,33 @@ endif
 
 subdir('src')
 
-yasl_lib = both_libraries(
-    'yasl',
-    sources,
-    version: meson.project_version(),
-    # Until 1.0, every minor release may break the ABI.
-    soversion: '0.2',
-    include_directories: inc,
-    dependencies: deps,
-    gnu_symbol_visibility: 'hidden',
-    install: get_option('install'),
-)
+if get_option('examples')
+    yasl_lib = both_libraries(
+        'yasl',
+        sources,
+        version: meson.project_version(),
+        # Until 1.0, every minor release may break the ABI.
+        soversion: '0.2',
+        include_directories: inc,
+        dependencies: deps,
+        gnu_symbol_visibility: 'hidden',
+        install: get_option('install'),
+    )
+    yasl_dep_lib = yasl_lib.get_static_lib()
+else
+    yasl_lib = library(
+        'yasl',
+        sources,
+        version: meson.project_version(),
+        # Until 1.0, every minor release may break the ABI.
+        soversion: '0.2',
+        include_directories: inc,
+        dependencies: deps,
+        gnu_symbol_visibility: 'hidden',
+        install: get_option('install'),
+    )
+    yasl_dep_lib = yasl_lib
+endif
 
 # An uninstalled subproject consumer gets the Vulkan headers too. A
 # pkg-config consumer gets them from the private requirement below.
@@ -148,7 +164,7 @@ if has_vulkan
     deps += [vulkan_headers]
 endif
 yasl_dep = declare_dependency(
-    link_with: yasl_lib.get_static_lib(),
+    link_with: yasl_dep_lib,
     include_directories: include_directories('include'),
     dependencies: deps,
 )
@@ -172,39 +188,41 @@ if get_option('install')
 endif
 
 
-hello_example = executable(
-    'yasl-hello',
-    'examples/hello.c',
-    include_directories: inc,
-    link_with: yasl_lib.get_shared_lib(),
-)
+if get_option('examples')
+    hello_example = executable(
+        'yasl-hello',
+        'examples/hello.c',
+        include_directories: inc,
+        link_with: yasl_lib.get_shared_lib(),
+    )
 
-interactive_example = executable(
-    'yasl-example',
-    'examples/simple_window.c',
-    include_directories: inc,
-    link_with: yasl_lib.get_shared_lib(),
-    dependencies: deps,
-)
+    interactive_example = executable(
+        'yasl-example',
+        'examples/simple_window.c',
+        include_directories: inc,
+        link_with: yasl_lib.get_shared_lib(),
+        dependencies: deps,
+    )
 
-tablet_example = executable(
-    'yasl-tablet',
-    'examples/tablet.c',
-    dependencies: yasl_dep,
-)
-
-notepad_example = executable(
-    'yasl-notepad',
-    'examples/notepad.c',
-    dependencies: yasl_dep,
-)
-
-if has_gl_surfaces
-    game_example = executable(
-        'yasl-game',
-        'examples/game.c',
+    tablet_example = executable(
+        'yasl-tablet',
+        'examples/tablet.c',
         dependencies: yasl_dep,
     )
+
+    notepad_example = executable(
+        'yasl-notepad',
+        'examples/notepad.c',
+        dependencies: yasl_dep,
+    )
+
+    if has_gl_surfaces
+        game_example = executable(
+            'yasl-game',
+            'examples/game.c',
+            dependencies: yasl_dep,
+        )
+    endif
 endif
 
 # meson test --setup NAME needs the setup in each project with tests. The

@@ -14,7 +14,7 @@ wui_tk_scene_lib = static_library(
     include_directories: src_inc,
     c_args: scene_c_args,
     dependencies: [wui_tk_base_dep, m_dep],
-    override_options: ['werror=true'],
+    override_options: wui_tk_lib_override_options,
     pic: true,
 )
 
