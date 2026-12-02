@@ -4,7 +4,7 @@
 
 ## Architecture and module dependencies
 
-Every source file belongs to one layer in an acyclic dependency graph verified by `tools/dev/dirgraph.py`. Higher layers depend only on lower layers, and no layer includes another layer's private `internal.h` headers or leaks `yasl/` headers outside `src/host/yasl/`.
+`tools/dev/dirgraph.py` checks the intended dependency order and header visibility. Keep native window headers in their host adapter modules.
 
 | Module | Public headers | Depends on | Responsibility |
 |---|---|---|---|
@@ -14,7 +14,8 @@ Every source file belongs to one layer in an acyclic dependency graph verified b
 | `render` | `gpu.h`, `render.h`, `grid.h` | `font`, `scene`, `base` | Dynamic Vulkan 1.3 and Metal GPU compositors, runtime-dispatched SIMD CPU rasterizers (including direct XRGB output via `wui_tk_renderer_render_xrgb()`), and cell-grid damage planners |
 | `ui` | `ui.h`, `imm.h`, `css.h`, `look.h`, `view.h`, `audit.h`, `script.h` | `font`, `scene`, `base` | Retained widget trees, immediate-mode widgets, CSS stylesheets, theme catalogs with JSON export, accessibility, UI audits, and input scripts |
 | `host/sdl3` | `host_sdl3.h` | `ui`, `render`, `font`, `scene`, `base` | SDL3 event translation, wake latches, resize pacing, clipboard, IME, Vulkan surface creation, and menu hooks |
-| `host/yasl` | `host_yasl.h` | `ui`, `render`, `font`, `scene`, `base` | Optional YASL desktop window loop, input adapter, and AccessKit accessibility provider |
+| `host/yasl` | `host_yasl.h` | `ui`, `render`, `font`, `scene`, `base` | YASL multi-window host, input adapter, and AccessKit accessibility provider |
+| `app` | `app.h` | Enabled host adapters and toolkit modules | Single-window runner for a retained widget root or an immediate-mode frame callback |
 
 ## Memory, handle, and GPU lifetime guarantees
 
@@ -41,7 +42,7 @@ Every source file belongs to one layer in an acyclic dependency graph verified b
 | `accessibility_static` | boolean | `false` | Links AccessKit statically on Linux instead of loading `libaccesskit-c-0.23.so.0` lazily via `dlopen()` |
 | `tests` | boolean | `false` | Builds and registers unit and FFI tests |
 | `benchmarks` | boolean | `false` | Builds and registers benchmarks; [font fallback benchmark](benchmarks/font-fallback-bench.md) (FreeType only) |
-| `examples` | boolean | `false` | Builds example desktop applications, including `examples/yasl_imm_demo.c` (requires `host_yasl`) |
+| `examples` | boolean | `false` | Builds the retained counter and immediate-mode demo when a host adapter is enabled |
 
 ### CMake options
 
@@ -57,7 +58,7 @@ Every source file belongs to one layer in an acyclic dependency graph verified b
 | `WUI_TK_ACCESSIBILITY_STATIC` | `OFF` | Links AccessKit statically on Linux instead of loading `libaccesskit-c-0.23.so.0` lazily via `dlopen()` |
 | `WUI_TK_FONT_BACKEND` | `auto` | Selects `auto`, `freetype`, `coretext`, or `directwrite` |
 | `WUI_TK_BUILD_TESTS` | `OFF` | Builds CTest unit and FFI executables |
-| `WUI_TK_BUILD_EXAMPLES` | `OFF` | Builds example desktop applications, including `examples/yasl_imm_demo.c` (requires `WUI_TK_ENABLE_HOST_YASL=ON`) |
+| `WUI_TK_BUILD_EXAMPLES` | `OFF` | Builds the retained counter and immediate-mode demo when a host adapter is enabled |
 
 ## Runtime dynamic dependencies
 
@@ -80,7 +81,18 @@ When built with `WUI_TK_ENABLE_CPU_RENDER`, `wui_tk_renderer_render_xrgb()` in `
 
 `wui_tk_scene` and `wui_tk_slice` in `include/wui_tk/scene.h` maintain `textured_instance_count` alongside `WUI_TK_SCENE_FLAG_TEX_COUNT_VALID` in `scene_flags` so GPU backends skip per-frame dynamic texture scans when a scene does not contain any `WUI_TK_PRIM_TEXTURED` instances.
 
-Enabling `-Dexamples=true` (Meson) or `-DWUI_TK_BUILD_EXAMPLES=ON -DWUI_TK_ENABLE_HOST_YASL=ON` (CMake) builds `wui_tk_example_yasl_imm` from `examples/yasl_imm_demo.c`, an interactive immediate-mode UI showcase demonstrating Vulkan presentation with CPU fallback via `wui_tk_renderer_render_xrgb()`.
+### Single-window applications
+
+Include `wui_tk/app.h` and link `dependency('wui_tk-app', fallback: ['wui_tk', 'wui_tk_app_dep'])` in Meson or `wui_tk::app` in CMake. The runner links the enabled host adapters and opens a window with `wui_tk_app_run()`. Pass `.root` for retained UI or `.frame` for immediate-mode UI. Applications that manage their own windows can link the toolkit modules and host adapter directly.
+
+[`examples/counter.c`](examples/counter.c) creates a parent-owned widget tree and uses typed callbacks to update labels. [`examples/imm_demo.c`](examples/imm_demo.c) passes an immediate-mode frame callback to the same runner. Enable `-Dexamples=true` to build `build/examples/wui_tk_example_counter` and `build/examples/wui_tk_example_imm` in Meson. Enable `WUI_TK_BUILD_EXAMPLES` for the equivalent CMake targets.
+
+| Launch variable | Values | Default |
+|---|---|---|
+| `WUI_TK_SURFACE` | `auto`, `yasl`, `sdl3` | Try YASL, then SDL3, when built |
+| `WUI_TK_RENDERER` | `auto`, `cpu`, `vulkan`, `metal` | Try the platform's GPU backend, then CPU, when built |
+
+The runner reads the overrides at launch and tries compatible combinations. An explicit renderer selection requires that backend to initialize and present on the selected host. A retained node constructor appends the node to its parent and transfers ownership to that parent. Pass `NULL` for a detached node, then pass the root to the runner to transfer ownership. To quit from a retained callback, call `wui_tk_app_request_quit(NULL)` on the UI thread.
 
 ## Documentation
 

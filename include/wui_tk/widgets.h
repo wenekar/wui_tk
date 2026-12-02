@@ -18,7 +18,13 @@ extern "C" {
  * Button
  * --------------------------------------------------------------------------- */
 
+
+/* Callback invoked when a button is activated by pointer, keyboard, or accessibility input. */
+typedef void (*wui_tk_button_click_fn)(struct wui_tk_button *button, void *userdata);
+
 typedef struct wui_tk_button_state {
+    wui_tk_button_click_fn on_click;
+    void *click_userdata;
     char *text;
     unsigned flags;
     int32_t action_id;
@@ -30,6 +36,13 @@ typedef struct wui_tk_button {
 } wui_tk_button;
 
 WUI_TK_EXPORT void wui_tk_button_init(wui_tk_button *button);
+
+/* Creates a button with copied text and appends it to parent.
+ * Pass NULL for a detached widget. Returns NULL on allocation failure or when parent rejects it. */
+WUI_TK_EXPORT wui_tk_button *wui_tk_button_new(wui_tk_widget *parent, const char *text);
+/* Sets the click callback and its borrowed userdata in the widget's action handler.
+ * Pass NULL fn to clear the handler. The callback runs synchronously on the UI thread. */
+WUI_TK_EXPORT void wui_tk_button_on_click(wui_tk_button *button, wui_tk_button_click_fn fn, void *userdata);
 WUI_TK_EXPORT bool wui_tk_button_set_text(wui_tk_button *button, const char *text);
 WUI_TK_EXPORT const char *wui_tk_button_text(const wui_tk_button *button);
 WUI_TK_EXPORT void wui_tk_button_set_action_id(wui_tk_button *button, int32_t id);
@@ -89,7 +102,16 @@ typedef struct wui_tk_label {
 } wui_tk_label;
 
 WUI_TK_EXPORT void wui_tk_label_init(wui_tk_label *label);
+/* Creates a label with copied text and appends it to parent. Pass NULL for a detached label.
+ * Returns NULL on allocation failure or when parent rejects the child. */
+WUI_TK_EXPORT wui_tk_label *wui_tk_label_new(wui_tk_widget *parent, const char *text);
 WUI_TK_EXPORT bool wui_tk_label_set_text(wui_tk_label *label, const char *text);
+/* Formats and copies text into label. Returns false when formatting or allocation fails. */
+WUI_TK_EXPORT bool wui_tk_label_set_textf(wui_tk_label *label, const char *format, ...)
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((format(printf, 2, 3)))
+#endif
+    ;
 WUI_TK_EXPORT const char *wui_tk_label_text(const wui_tk_label *label);
 WUI_TK_EXPORT void wui_tk_label_set_wrap(wui_tk_label *label, wui_tk_label_wrap wrap);
 WUI_TK_EXPORT void wui_tk_label_set_align(wui_tk_label *label, wui_tk_label_align align);
@@ -118,7 +140,13 @@ static inline wui_tk_widget *wui_tk_label_widget(wui_tk_label *label) {
 
 struct wui_tk_input_history;
 
+
+/* Callback invoked when the input widget emits a text change. */
+typedef void (*wui_tk_input_change_fn)(struct wui_tk_input *in, void *userdata);
+
 typedef struct wui_tk_input_state {
+    wui_tk_input_change_fn on_change;
+    void *change_userdata;
     char *buf;
     char *placeholder;
     char *kill;
@@ -147,6 +175,13 @@ typedef struct wui_tk_input {
 } wui_tk_input;
 
 WUI_TK_EXPORT void wui_tk_input_init(wui_tk_input *in);
+
+/* Creates a text input with copied text and appends it to parent.
+ * Pass NULL for a detached widget. Returns NULL on allocation failure or when parent rejects it. */
+WUI_TK_EXPORT wui_tk_input *wui_tk_input_new(wui_tk_widget *parent, const char *text);
+/* Sets the change callback and its borrowed userdata in the widget's action handler.
+ * Pass NULL fn to clear the handler. The callback runs synchronously on the UI thread. */
+WUI_TK_EXPORT void wui_tk_input_on_change(wui_tk_input *in, wui_tk_input_change_fn fn, void *userdata);
 WUI_TK_EXPORT const char *wui_tk_input_text(const wui_tk_input *in);
 WUI_TK_EXPORT size_t wui_tk_input_caret(const wui_tk_input *in);
 WUI_TK_EXPORT bool wui_tk_input_selection(const wui_tk_input *in, size_t *start, size_t *end);
@@ -490,7 +525,13 @@ typedef enum wui_tk_toggle_kind {
     WUI_TK_TOGGLE_SWITCH = 2
 } wui_tk_toggle_kind;
 
+
+/* Callback invoked when a checkbox changes its checked state through activation. */
+typedef void (*wui_tk_checkbox_toggle_fn)(struct wui_tk_toggle *toggle, bool checked, void *userdata);
+
 typedef struct wui_tk_toggle_state {
+    wui_tk_checkbox_toggle_fn on_toggle;
+    void *toggle_userdata;
     char *label;
     int32_t action_id;
     unsigned flags;
@@ -506,6 +547,13 @@ typedef struct wui_tk_toggle {
 } wui_tk_toggle;
 
 WUI_TK_EXPORT void wui_tk_checkbox_init(wui_tk_toggle *toggle);
+
+/* Creates a checkbox with a copied label and appends it to parent.
+ * Pass NULL for a detached widget. Returns NULL on allocation failure or when parent rejects it. */
+WUI_TK_EXPORT wui_tk_toggle *wui_tk_checkbox_new(wui_tk_widget *parent, const char *label, bool checked);
+/* Sets the toggle callback and its borrowed userdata in the widget's action handler.
+ * Pass NULL fn to clear the handler. The callback runs synchronously on the UI thread. */
+WUI_TK_EXPORT void wui_tk_checkbox_on_toggle(wui_tk_toggle *toggle, wui_tk_checkbox_toggle_fn fn, void *userdata);
 WUI_TK_EXPORT void wui_tk_radio_init(wui_tk_toggle *toggle);
 WUI_TK_EXPORT void wui_tk_switch_init(wui_tk_toggle *toggle);
 WUI_TK_EXPORT void wui_tk_toggle_init(wui_tk_toggle *toggle, wui_tk_toggle_kind kind);

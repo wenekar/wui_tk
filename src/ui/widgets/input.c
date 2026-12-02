@@ -313,6 +313,36 @@ static void caret_move(
     caret_moved(in);
 }
 
+
+wui_tk_input *wui_tk_input_new(wui_tk_widget *parent, const char *text) {
+    wui_tk_input *control = malloc(sizeof(*control));
+    if (!control) {
+        return NULL;
+    }
+    wui_tk_input_init(control);
+    bool initialized = wui_tk_input_set_text(control, text);
+    return wui_tk_widget_finish_new(&control->widget, parent, initialized) ? control : NULL;
+}
+
+static bool input_dispatch_change(wui_tk_widget *source, const wui_tk_action *action, void *userdata) {
+    wui_tk_input *control = userdata;
+    if (source != &control->widget || action->kind != WUI_TK_ACTION_CHANGE) {
+        return false;
+    }
+    control->state.on_change(control, control->state.change_userdata);
+    return true;
+}
+
+void wui_tk_input_on_change(wui_tk_input *in, wui_tk_input_change_fn fn, void *userdata) {
+    if (!in || in->widget.impl.destroyed) {
+        return;
+    }
+    wui_tk_input_widget(in);
+    in->state.on_change = fn;
+    in->state.change_userdata = userdata;
+    wui_tk_widget_set_action_handler(&in->widget, fn ? input_dispatch_change : NULL, in);
+}
+
 const char *wui_tk_input_text(const wui_tk_input *in) {
     return (in && in->state.buf) ? in->state.buf : "";
 }

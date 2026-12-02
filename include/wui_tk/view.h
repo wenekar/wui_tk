@@ -1000,6 +1000,7 @@ typedef struct wui_tk_widget_impl {
     bool accessibility_invalid;
     bool style_valid;
     bool destroyed;
+    bool owns_storage;
     bool hidden;
     bool focusable;
     bool modal;
@@ -1054,6 +1055,8 @@ WUI_TK_EXPORT void wui_tk_widget_init(
     struct wui_tk_widget *widget,
     const wui_tk_widget_ops *ops,
     void *userdata);
+/* Destroys a widget and its descendants. Releases constructor-owned storage after active
+ * dispatch completes. The caller releases storage passed to an init function. Accepts NULL. */
 WUI_TK_EXPORT void wui_tk_widget_destroy(struct wui_tk_widget *widget);
 WUI_TK_EXPORT uint64_t wui_tk_widget_accessibility_id(const struct wui_tk_widget *widget);
 WUI_TK_EXPORT uint64_t wui_tk_widget_accessibility_id_allocate(void);
@@ -1064,6 +1067,8 @@ WUI_TK_EXPORT bool wui_tk_widget_set_accessible_description(struct wui_tk_widget
 WUI_TK_EXPORT bool wui_tk_widget_set_accessible_invalid(struct wui_tk_widget *widget, bool invalid);
 WUI_TK_EXPORT void wui_tk_widget_set_accessibility_ignored(struct wui_tk_widget *widget, bool ignored);
 
+/* Appends an initialized, detached child. Returns false for invalid widgets, a cycle, or a
+ * full container. Removing a constructor-owned child transfers ownership to the caller. */
 WUI_TK_EXPORT bool wui_tk_widget_add_child(struct wui_tk_widget *parent, struct wui_tk_widget *child);
 WUI_TK_EXPORT bool wui_tk_widget_add_children(struct wui_tk_widget *parent, struct wui_tk_widget *const children[], size_t count);
 WUI_TK_EXPORT bool wui_tk_widget_insert_child(struct wui_tk_widget *parent, struct wui_tk_widget *child, struct wui_tk_widget *before);
@@ -1183,6 +1188,12 @@ typedef struct wui_tk_box {
 } wui_tk_box;
 
 WUI_TK_EXPORT void wui_tk_box_init(wui_tk_box *box);
+/* Creates a horizontal box and appends it to parent. Pass NULL
+ * for a detached box. Returns NULL on allocation failure or when parent rejects the child. */
+WUI_TK_EXPORT wui_tk_widget *wui_tk_row_new(wui_tk_widget *parent);
+/* Creates a vertical box and appends it to parent. Pass NULL for a detached box.
+ * Returns NULL on allocation failure or when parent rejects the child. */
+WUI_TK_EXPORT wui_tk_widget *wui_tk_column_new(wui_tk_widget *parent);
 WUI_TK_EXPORT void wui_tk_box_set_direction(wui_tk_box *box, wui_tk_box_direction direction);
 static inline struct wui_tk_widget *wui_tk_box_widget(wui_tk_box *box) {
     if (box && !box->widget.ops) {

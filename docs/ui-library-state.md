@@ -337,17 +337,14 @@ Capture a screenshot to verify visual output.
 
 ## Lifetime
 
-The caller owns widget memory.
-`ui_widget_destroy()` releases widget resources.
-It destroys all descendant widgets.
-It does not free the enclosing struct.
+The caller owns storage passed to a widget `_init` function. A `_new` constructor allocates a widget and transfers ownership to the parent when it attaches the widget. A detached constructor-owned widget belongs to the caller.
+
+`wui_tk_widget_destroy()` releases widget resources and destroys descendants. It releases constructor-owned storage after active dispatch, and the caller releases storage passed to an `_init` function.
 Destroy the surface before you free its root widget storage.
 The surface also owns its overlay widgets, which float above the root.
 
 Detaching a widget cancels focus, capture, hover, and context subscriptions.
-A handler can detach or destroy any widget, itself included.
-It must not free the storage of a widget or a surface while the surface is busy.
-Call `ui_surface_post()` to free storage after the busy section ends.
+A handler can detach or destroy any widget, including its own widget. Use `wui_tk_surface_post()` to release caller-owned widget or surface storage after the busy section ends.
 `ui_surface_destroy()` returns false for a busy surface.
 Do not copy a widget struct after initialization or attachment.
 

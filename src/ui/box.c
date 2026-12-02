@@ -4,6 +4,7 @@
 #include "wui_tk/audit.h"
 
 #include <limits.h>
+#include <stdlib.h>
 
 wui_tk_box_params wui_tk_box_params_resolve(const wui_tk_box *box, wui_tk_vec2i basis) {
     wui_tk_box_params out = { 0 };
@@ -94,6 +95,24 @@ void wui_tk_box_init(wui_tk_box *box) {
     }
     wui_tk_widget_init(&box->widget, &BOX_OPS, box);
     box->direction = WUI_TK_BOX_ROW;
+}
+
+static wui_tk_widget *box_new(wui_tk_widget *parent, wui_tk_box_direction direction) {
+    wui_tk_box *box = malloc(sizeof(*box));
+    if (!box) {
+        return NULL;
+    }
+    wui_tk_box_init(box);
+    wui_tk_box_set_direction(box, direction);
+    return wui_tk_widget_finish_new(&box->widget, parent, true) ? &box->widget : NULL;
+}
+
+wui_tk_widget *wui_tk_row_new(wui_tk_widget *parent) {
+    return box_new(parent, WUI_TK_BOX_ROW);
+}
+
+wui_tk_widget *wui_tk_column_new(wui_tk_widget *parent) {
+    return box_new(parent, WUI_TK_BOX_COLUMN);
 }
 
 void wui_tk_box_set_direction(wui_tk_box *box, wui_tk_box_direction direction) {

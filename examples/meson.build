@@ -1,19 +1,14 @@
-if has_yasl
-    yasl_imm_demo_deps = [
-        wui_tk_base_dep,
-        wui_tk_scene_dep,
-        wui_tk_font_dep,
-        wui_tk_render_dep,
-        wui_tk_ui_dep,
-        yasl_dep,
-    ]
-    if has_vulkan
-        yasl_imm_demo_deps += vulkan_headers
-    endif
+if has_yasl or has_sdl3
     executable(
-        'wui_tk_example_yasl_imm',
-        files('yasl_imm_demo.c'),
-        dependencies: yasl_imm_demo_deps,
+        'wui_tk_example_counter',
+        files('counter.c'),
+        dependencies: wui_tk_app_dep,
+        override_options: ['werror=true'],
+    )
+    executable(
+        'wui_tk_example_imm',
+        files('imm_demo.c'),
+        dependencies: wui_tk_app_dep,
         override_options: ['werror=true'],
     )
 endif

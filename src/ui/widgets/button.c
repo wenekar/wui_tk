@@ -274,6 +274,36 @@ void wui_tk_button_init(wui_tk_button *button) {
     button_ensure_init(button);
 }
 
+
+wui_tk_button *wui_tk_button_new(wui_tk_widget *parent, const char *text) {
+    wui_tk_button *control = malloc(sizeof(*control));
+    if (!control) {
+        return NULL;
+    }
+    wui_tk_button_init(control);
+    bool initialized = wui_tk_button_set_text(control, text);
+    return wui_tk_widget_finish_new(&control->widget, parent, initialized) ? control : NULL;
+}
+
+static bool button_dispatch_click(wui_tk_widget *source, const wui_tk_action *action, void *userdata) {
+    wui_tk_button *control = userdata;
+    if (source != &control->widget || action->kind != WUI_TK_ACTION_ACTIVATE) {
+        return false;
+    }
+    control->state.on_click(control, control->state.click_userdata);
+    return true;
+}
+
+void wui_tk_button_on_click(wui_tk_button *button, wui_tk_button_click_fn fn, void *userdata) {
+    if (!button || button->widget.impl.destroyed) {
+        return;
+    }
+    wui_tk_button_widget(button);
+    button->state.on_click = fn;
+    button->state.click_userdata = userdata;
+    wui_tk_widget_set_action_handler(&button->widget, fn ? button_dispatch_click : NULL, button);
+}
+
 bool wui_tk_button_set_text(wui_tk_button *button, const char *text) {
     if (!button) {
         return false;

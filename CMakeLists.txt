@@ -613,7 +613,8 @@ wui_tk_apply_strict_flags(wui_tk_ui)
 # ---------------------------------------------------------------------------
 # 6. host_sdl3 and host_yasl modules
 # ---------------------------------------------------------------------------
-set(WUI_TK_UMBRELLA_DEPS wui_tk::ui wui_tk::render wui_tk::font wui_tk::scene wui_tk::base)
+set(WUI_TK_CORE_DEPS wui_tk::ui wui_tk::render wui_tk::font wui_tk::scene wui_tk::base)
+set(WUI_TK_UMBRELLA_DEPS ${WUI_TK_CORE_DEPS})
 
 if(WUI_TK_ENABLE_HOST_SDL3)
     find_package(SDL3 QUIET)
@@ -646,16 +647,13 @@ if(WUI_TK_ENABLE_HOST_SDL3)
         list(APPEND WUI_TK_HOST_SDL3_EXTRA wui_tk_vk_headers)
     endif()
     target_link_libraries(wui_tk_host_sdl3
-        PUBLIC ${WUI_TK_UMBRELLA_DEPS} ${WUI_TK_SDL3_TARGET} ${WUI_TK_HOST_SDL3_EXTRA}
+        PUBLIC ${WUI_TK_CORE_DEPS} ${WUI_TK_SDL3_TARGET} ${WUI_TK_HOST_SDL3_EXTRA}
     )
     wui_tk_apply_strict_flags(wui_tk_host_sdl3)
     list(APPEND WUI_TK_UMBRELLA_DEPS wui_tk::host_sdl3)
 endif()
 
-# host_yasl compiles as a full YASL adapter when WUI_TK_ENABLE_HOST_YASL=ON
-# or as a lightweight WUI_TK_ERR_UNSUPPORTED stub when OFF.
 set(WUI_TK_HOST_YASL_SOURCES
-    src/host/yasl/host_yasl.c
     src/host/yasl/watch.c
     src/host/yasl/worker.c
 )
@@ -671,9 +669,9 @@ if(WUI_TK_ENABLE_HOST_YASL)
         src/host/yasl/debug.c
         src/host/yasl/debug_cmd.c
         src/host/yasl/debug_server.c
-        src/host/yasl/desktop.c
         src/host/yasl/drop.c
         src/host/yasl/host.c
+        src/host/yasl/host_yasl.c
         src/host/yasl/native_input.c
         src/host/yasl/stats.c
         src/host/yasl/ui.c
@@ -768,10 +766,29 @@ if(WUI_TK_ENABLE_HOST_YASL)
     endif()
 endif()
 target_link_libraries(wui_tk_host_yasl
-    PUBLIC ${WUI_TK_UMBRELLA_DEPS} ${WUI_TK_HOST_YASL_DEPS}
+    PUBLIC ${WUI_TK_CORE_DEPS} ${WUI_TK_HOST_YASL_DEPS}
 )
 wui_tk_apply_strict_flags(wui_tk_host_yasl)
 list(APPEND WUI_TK_UMBRELLA_DEPS wui_tk::host_yasl)
+
+if(WUI_TK_ENABLE_HOST_YASL OR WUI_TK_ENABLE_HOST_SDL3)
+    add_library(wui_tk_app STATIC src/app/app.c)
+    add_library(wui_tk::app ALIAS wui_tk_app)
+    set_target_properties(wui_tk_app PROPERTIES EXPORT_NAME app)
+    target_include_directories(wui_tk_app PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(wui_tk_app PUBLIC ${WUI_TK_CORE_DEPS})
+    if(WUI_TK_ENABLE_HOST_YASL)
+        target_sources(wui_tk_app PRIVATE src/host/yasl/app_window.c)
+        target_compile_definitions(wui_tk_app PRIVATE WUI_TK_APP_HAS_YASL=1)
+        target_link_libraries(wui_tk_app PRIVATE wui_tk::host_yasl)
+    endif()
+    if(WUI_TK_ENABLE_HOST_SDL3)
+        target_sources(wui_tk_app PRIVATE src/host/sdl3/app_window.c)
+        target_compile_definitions(wui_tk_app PRIVATE WUI_TK_APP_HAS_SDL3=1)
+        target_link_libraries(wui_tk_app PRIVATE wui_tk::host_sdl3)
+    endif()
+    wui_tk_apply_strict_flags(wui_tk_app)
+endif()
 
 # ---------------------------------------------------------------------------
 # 7. Umbrella target wui_tk::wui_tk
@@ -793,6 +810,9 @@ install(FILES "${CMAKE_CURRENT_BINARY_DIR}/include/wui_tk/version.h"
 )
 
 set(WUI_TK_EXPORT_TARGETS wui_tk wui_tk_base wui_tk_scene wui_tk_font wui_tk_render wui_tk_ui wui_tk_host_yasl)
+if(TARGET wui_tk_app)
+    list(APPEND WUI_TK_EXPORT_TARGETS wui_tk_app)
+endif()
 if(TARGET wui_tk_host_sdl3)
     list(APPEND WUI_TK_EXPORT_TARGETS wui_tk_host_sdl3)
 endif()
@@ -1083,11 +1103,11 @@ if(WUI_TK_BUILD_TESTS)
     add_test(NAME wui_tk_ffi_cxx COMMAND wui_tk_test_cxx)
 endif()
 
-if(WUI_TK_BUILD_EXAMPLES AND WUI_TK_ENABLE_HOST_YASL)
-    add_executable(wui_tk_example_yasl_imm examples/yasl_imm_demo.c)
-    target_link_libraries(wui_tk_example_yasl_imm PRIVATE wui_tk::wui_tk ${WUI_TK_HOST_YASL_DEPS})
-    if(WUI_TK_ENABLE_VULKAN AND Vulkan_FOUND)
-        target_link_libraries(wui_tk_example_yasl_imm PRIVATE Vulkan::Headers)
-    endif()
-    wui_tk_apply_strict_flags(wui_tk_example_yasl_imm)
+if(WUI_TK_BUILD_EXAMPLES AND TARGET wui_tk_app)
+    add_executable(wui_tk_example_counter examples/counter.c)
+    target_link_libraries(wui_tk_example_counter PRIVATE wui_tk::app)
+    wui_tk_apply_strict_flags(wui_tk_example_counter)
+    add_executable(wui_tk_example_imm examples/imm_demo.c)
+    target_link_libraries(wui_tk_example_imm PRIVATE wui_tk::app)
+    wui_tk_apply_strict_flags(wui_tk_example_imm)
 endif()

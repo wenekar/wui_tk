@@ -3,7 +3,6 @@
 #include "wui_tk/wui_tk.h"
 #include "wui_tk/dialog.h"
 #include "wui_tk/host_sdl3.h"
-#include "wui_tk/host_yasl.h"
 #include "wui_tk/icons.h"
 
 #include "font/internal/shared.h"
@@ -1040,10 +1039,6 @@ static void test_host_sdl3_pacer_and_yasl_stub(void) {
 
     assert(!wui_tk_host_sdl3_consume_wake_event(NULL));
 
-#ifndef WUI_TK_ENABLE_YASL
-    wui_tk_yasl_window_spec spec = {0};
-    assert(wui_tk_host_yasl_run_window(&spec) == WUI_TK_ERR_UNSUPPORTED);
-#endif
 }
 
 static void test_v002_css_fkeys_scroll_text_and_slice_meta(void) {

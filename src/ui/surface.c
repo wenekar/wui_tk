@@ -178,6 +178,17 @@ static void flush_posts(wui_tk_surface *surface) {
     free(posts);
 }
 
+static void begin_surface_work(wui_tk_surface *surface) {
+    surface->impl.busy = true;
+    wui_tk_widget_storage_enter();
+}
+
+static void end_surface_work(wui_tk_surface *surface) {
+    surface->impl.busy = false;
+    flush_posts(surface);
+    wui_tk_widget_storage_leave();
+}
+
 bool wui_tk_surface_take_frame_request(wui_tk_surface *surface) {
     if (!surface) {
         return false;
@@ -434,10 +445,9 @@ void wui_tk_surface_prepare(wui_tk_surface *surface) {
     if (!surface || surface->impl.busy) {
         return;
     }
-    surface->impl.busy = true;
+    begin_surface_work(surface);
     prepare(surface);
-    surface->impl.busy = false;
-    flush_posts(surface);
+    end_surface_work(surface);
 }
 
 bool wui_tk_surface_set_root(wui_tk_surface *surface, wui_tk_widget *root) {
@@ -952,6 +962,14 @@ static wui_tk_ui_event normalize_event(const wui_tk_ui_event *event) {
         if ((legacy_mods & WUI_TK_MOD_ALT) != 0u) ui_mods |= WUI_TK_UI_MOD_ALT;
         if ((legacy_mods & WUI_TK_MOD_SUPER) != 0u) ui_mods |= WUI_TK_UI_MOD_SUPER;
         ev.data.key.mods = ui_mods;
+#ifdef __APPLE__
+        const wui_tk_edit_bindings bindings = WUI_TK_EDIT_BINDINGS_MACOS;
+#else
+        const wui_tk_edit_bindings bindings = WUI_TK_EDIT_BINDINGS_DEFAULT;
+#endif
+        ev.data.key.edit_unit = (uint8_t)wui_tk_edit_unit_for_mods(ui_mods, bindings);
+        ev.data.key.edit_command = (uint8_t)wui_tk_edit_command_for_key(
+            mapped, ev.data.key.text, ui_mods, bindings);
     }
     return ev;
 }
@@ -1136,7 +1154,7 @@ bool wui_tk_surface_dispatch(wui_tk_surface *surface, const wui_tk_ui_event *raw
     wui_tk_ui_event normalized = normalize_event(raw_event);
     const wui_tk_ui_event *event = &normalized;
 
-    surface->impl.busy = true;
+    begin_surface_work(surface);
     surface->impl.key_text_kept = false;
     prepare(surface);
     bool handled = false;
@@ -1176,7 +1194,7 @@ bool wui_tk_surface_dispatch(wui_tk_surface *surface, const wui_tk_ui_event *raw
     if (handled && !keyboard_path(event->kind)) {
         wui_tk_surface_request_frame(surface);
     }
-    flush_posts(surface);
+    end_surface_work(surface);
     return handled;
 }
 
@@ -1321,7 +1339,7 @@ bool wui_tk_surface_tick(wui_tk_surface *surface, uint64_t now_ms) {
     if (!surface || surface->impl.busy) {
         return false;
     }
-    surface->impl.busy = true;
+    begin_surface_work(surface);
     surface->impl.now_ms = now_ms;
     uint64_t deadline = surface->impl.root ? wui_tk_widget_tick(surface->impl.root, now_ms) : 0u;
     for (size_t i = surface->impl.overlay_count; i > 0u; i--) {
@@ -1337,7 +1355,7 @@ bool wui_tk_surface_tick(wui_tk_surface *surface, uint64_t now_ms) {
     if (next_frame) {
         wui_tk_surface_request_frame(surface);
     }
-    flush_posts(surface);
+    end_surface_work(surface);
     return next_frame;
 }
 
@@ -1355,11 +1373,10 @@ wui_tk_status wui_tk_surface_build_scene(wui_tk_surface *surface, wui_tk_scene *
     if (surface->impl.busy) {
         return WUI_TK_ERR_INVALID_ARG;
     }
-    surface->impl.busy = true;
+    begin_surface_work(surface);
     prepare(surface);
     if (wui_tk_scene_reset(scene, wui_tk_rect2f_make(0.0f, 0.0f, 0.0f, 0.0f)) != WUI_TK_OK) {
-        surface->impl.busy = false;
-        flush_posts(surface);
+        end_surface_work(surface);
         return WUI_TK_ERR_OUT_OF_MEMORY;
     }
     bool valid = true;
@@ -1369,8 +1386,7 @@ wui_tk_status wui_tk_surface_build_scene(wui_tk_surface *surface, wui_tk_scene *
     for (size_t i = 0u; valid && i < surface->impl.overlay_count; i++) {
         valid = wui_tk_widget_append_scene(surface->impl.overlays[i], scene);
     }
-    surface->impl.busy = false;
-    flush_posts(surface);
+    end_surface_work(surface);
     if (!valid || !wui_tk_scene_is_valid(scene)) {
         return WUI_TK_ERR_OVERFLOW;
     }

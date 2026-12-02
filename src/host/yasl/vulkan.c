@@ -114,6 +114,12 @@ void wui_tk_yasl_gpu_detach(void *layer, struct yasl_surface *s)
     free(wv);
 }
 
+void *wui_tk_yasl_vulkan_attachment_surface(void *attachment)
+{
+    struct window_vulkan *wv = attachment;
+    return wv ? wv->drawable.vk_surface : NULL;
+}
+
 static void *acquire_vulkan_drawable(void *ud)
 {
     struct window_vulkan *wv = ud;

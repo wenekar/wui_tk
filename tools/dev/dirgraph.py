@@ -16,8 +16,10 @@ RANKS = {
     "font": 3,
     "render": 4,
     "ui": 4,
-    "host/sdl3": 5,
-    "host/yasl": 5,
+    "host": 5,
+    "host/sdl3": 6,
+    "host/yasl": 6,
+    "app": 7,
 }
 
 ALLOWED_DEPENDENCIES = {
@@ -26,8 +28,10 @@ ALLOWED_DEPENDENCIES = {
     "font": {"scene", "base"},
     "render": {"font", "scene", "base"},
     "ui": {"font", "scene", "base"},
-    "host/sdl3": {"ui", "render", "font", "scene", "base"},
-    "host/yasl": {"ui", "render", "font", "scene", "base"},
+    "host": {"ui", "render", "scene", "base"},
+    "host/sdl3": {"host", "ui", "render", "font", "scene", "base"},
+    "host/yasl": {"host", "ui", "render", "font", "scene", "base"},
+    "app": {"host/sdl3", "host/yasl", "host", "ui", "render", "font", "scene", "base"},
 }
 
 PUBLIC_HEADER_MODULES = {
@@ -67,6 +71,7 @@ PUBLIC_HEADER_MODULES = {
     "wui_tk/host_yasl.h": "host/yasl",
     "wui_tk/host_yasl_inspector.h": "host/yasl",
     "wui_tk/host_yasl_testing.h": "host/yasl",
+    "wui_tk/app.h": "app",
 }
 
 PRIVATE_HEADER_SUFFIXES = ("internal.h",)

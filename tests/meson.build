@@ -49,6 +49,54 @@ test_app_identity = executable(
 )
 test('wui_tk_app_identity', test_app_identity)
 
+if has_yasl or has_sdl3
+    app_nodes_test = executable(
+        'wui_tk_test_app_nodes',
+        files('app/nodes_test.c'),
+        dependencies: wui_tk_app_dep,
+        override_options: ['werror=true'],
+    )
+    test('wui_tk_app_nodes', app_nodes_test)
+
+    if system != 'windows' or cc.has_header('threads.h')
+        app_run_test = executable(
+            'wui_tk_test_app_run',
+            files('app/run_test.c'),
+            include_directories: system == 'darwin' ? include_directories('compat') : [],
+            dependencies: wui_tk_app_dep,
+            c_args: has_sdl3 ? ['-DWUI_TK_TEST_HAS_SDL3=1'] : [],
+            override_options: ['werror=true'],
+        )
+        app_surfaces = []
+        if has_yasl
+            app_surfaces += 'yasl'
+        endif
+        if has_sdl3
+            app_surfaces += 'sdl3'
+        endif
+        app_renderers = []
+        if has_cpu_render
+            app_renderers += 'cpu'
+        endif
+        if has_vulkan
+            app_renderers += 'vulkan'
+        elif has_metal
+            app_renderers += 'metal'
+        endif
+        foreach surface : app_surfaces
+            foreach renderer : app_renderers
+                test(
+                    'wui_tk_app_' + surface + '_' + renderer,
+                    app_run_test,
+                    env: ['WUI_TK_SURFACE=' + surface, 'WUI_TK_RENDERER=' + renderer],
+                    is_parallel: false,
+                    timeout: 15,
+                )
+            endforeach
+        endforeach
+    endif
+endif
+
 if has_json
     test_json = executable(
         'wui_tk_test_json',

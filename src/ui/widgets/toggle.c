@@ -433,6 +433,37 @@ void wui_tk_checkbox_init(wui_tk_toggle *toggle) {
     wui_tk_toggle_init(toggle, WUI_TK_TOGGLE_CHECKBOX);
 }
 
+
+wui_tk_toggle *wui_tk_checkbox_new(wui_tk_widget *parent, const char *label, bool checked) {
+    wui_tk_toggle *control = malloc(sizeof(*control));
+    if (!control) {
+        return NULL;
+    }
+    wui_tk_checkbox_init(control);
+    wui_tk_toggle_set_checked(control, checked);
+    bool initialized = wui_tk_toggle_set_label(control, label);
+    return wui_tk_widget_finish_new(&control->widget, parent, initialized) ? control : NULL;
+}
+
+static bool checkbox_dispatch_toggle(wui_tk_widget *source, const wui_tk_action *action, void *userdata) {
+    wui_tk_toggle *control = userdata;
+    if (source != &control->widget || action->kind != WUI_TK_ACTION_ACTIVATE) {
+        return false;
+    }
+    control->state.on_toggle(control, wui_tk_toggle_is_checked(control), control->state.toggle_userdata);
+    return true;
+}
+
+void wui_tk_checkbox_on_toggle(wui_tk_toggle *toggle, wui_tk_checkbox_toggle_fn fn, void *userdata) {
+    if (!toggle || toggle->widget.impl.destroyed || wui_tk_toggle_kind_of(toggle) != WUI_TK_TOGGLE_CHECKBOX) {
+        return;
+    }
+    wui_tk_toggle_widget(toggle);
+    toggle->state.on_toggle = fn;
+    toggle->state.toggle_userdata = userdata;
+    wui_tk_widget_set_action_handler(&toggle->widget, fn ? checkbox_dispatch_toggle : NULL, toggle);
+}
+
 void wui_tk_radio_init(wui_tk_toggle *toggle) {
     wui_tk_toggle_init(toggle, WUI_TK_TOGGLE_RADIO);
 }

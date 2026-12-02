@@ -8,6 +8,8 @@
 #include "wui_tk/widgets.h"
 
 #include <limits.h>
+#include <stdarg.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -738,6 +740,16 @@ void wui_tk_label_init(wui_tk_label *label) {
     label_ensure_init(label);
 }
 
+wui_tk_label *wui_tk_label_new(wui_tk_widget *parent, const char *text) {
+    wui_tk_label *label = malloc(sizeof(*label));
+    if (!label) {
+        return NULL;
+    }
+    wui_tk_label_init(label);
+    bool initialized = wui_tk_label_set_text(label, text);
+    return wui_tk_widget_finish_new(&label->widget, parent, initialized) ? label : NULL;
+}
+
 bool wui_tk_label_set_text(wui_tk_label *label, const char *text) {
     if (!label) {
         return false;
@@ -770,6 +782,34 @@ bool wui_tk_label_set_text(wui_tk_label *label, const char *text) {
 
 const char *wui_tk_label_text(const wui_tk_label *label) {
     return (label && label->state.text) ? label->state.text : "";
+}
+
+bool wui_tk_label_set_textf(wui_tk_label *label, const char *format, ...) {
+    if (!label || !format) {
+        return false;
+    }
+    char buf[256];
+    va_list args;
+    va_start(args, format);
+    int length = vsnprintf(buf, sizeof(buf), format, args);
+    va_end(args);
+    if (length < 0) {
+        return false;
+    }
+    if ((size_t)length < sizeof(buf)) {
+        return wui_tk_label_set_text(label, buf);
+    }
+    size_t capacity = (size_t)length + 1u;
+    char *text = malloc(capacity);
+    if (!text) {
+        return false;
+    }
+    va_start(args, format);
+    int written = vsnprintf(text, capacity, format, args);
+    va_end(args);
+    bool result = written == length && wui_tk_label_set_text(label, text);
+    free(text);
+    return result;
 }
 
 void wui_tk_label_set_wrap(wui_tk_label *label, wui_tk_label_wrap wrap) {

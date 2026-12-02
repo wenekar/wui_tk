@@ -4,6 +4,7 @@
 #define WUI_TK_FONT_INTERNAL_SHARED_H
 
 #include "font/internal/font_system.h"
+#include "font/frame.h"
 
 /* Returns the shared font system without creating it, or NULL when it does not exist. Code that
  * only renders or measures text uses this function, so an application that never creates the
@@ -24,11 +25,6 @@ wui_tk_font_system *wui_tk_font_shared_system(void);
  * font system finishes. NULL disables the wake-up; the next frame then observes the finished
  * scan. */
 void wui_tk_font_shared_set_wake(wui_tk_font_wake_fn wake);
-
-/* Prepares the shared font system for a frame: creates it if needed, applies dpr (ignored
- * when not positive), and discards fallback placeholders once the system-font scan has
- * finished. Main thread only, before any text of the frame is measured. */
-void wui_tk_font_shared_begin_frame(float dpr);
 
 /* Destroys the shared font system and every face attached to it. The next
  * wui_tk_font_shared_system() call creates a new one. */

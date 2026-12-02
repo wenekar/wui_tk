@@ -9,6 +9,7 @@
 #include "wui_tk/host_yasl_testing.h"
 
 struct yasl_surface;
+void *wui_tk_yasl_vulkan_attachment_surface(void *attachment);
 
 /* Platform overlay sublayer for idle cursor blinking without frame redraws. */
 bool wui_tk_yasl_gpu_cursor_supported(struct yasl_surface *s);

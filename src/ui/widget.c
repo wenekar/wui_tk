@@ -9,6 +9,32 @@
 #include <string.h>
 
 static _Atomic uint_fast64_t g_next_accessibility_id = 1u;
+static _Thread_local unsigned g_widget_storage_depth;
+static _Thread_local wui_tk_widget *g_widget_storage_retired;
+
+void wui_tk_widget_storage_enter(void) {
+    g_widget_storage_depth++;
+}
+
+void wui_tk_widget_storage_leave(void) {
+    if (--g_widget_storage_depth != 0u) {
+        return;
+    }
+    while (g_widget_storage_retired) {
+        wui_tk_widget *widget = g_widget_storage_retired;
+        g_widget_storage_retired = widget->impl.destroy_observer_userdata;
+        free(widget);
+    }
+}
+
+bool wui_tk_widget_finish_new(wui_tk_widget *widget, wui_tk_widget *parent, bool initialized) {
+    widget->impl.owns_storage = true;
+    if (initialized && (!parent || wui_tk_widget_add_child(parent, widget))) {
+        return true;
+    }
+    wui_tk_widget_destroy(widget);
+    return false;
+}
 
 void wui_tk_widget_shutdown(void) {
     atomic_store_explicit(&g_next_accessibility_id, 1u, memory_order_relaxed);
@@ -293,15 +319,19 @@ bool wui_tk_widget_notify(wui_tk_widget *widget, wui_tk_action action) {
     if (!widget || widget->impl.destroyed) {
         return false;
     }
+    bool handled = false;
+    wui_tk_widget_storage_enter();
     for (wui_tk_widget *w = widget; w && !widget->impl.destroyed;) {
         wui_tk_widget *parent = w->parent;
         if (!w->impl.destroyed && w->impl.actions.fn &&
             w->impl.actions.fn(widget, &action, w->impl.actions.userdata)) {
-            return true;
+            handled = true;
+            break;
         }
         w = parent;
     }
-    return false;
+    wui_tk_widget_storage_leave();
+    return handled;
 }
 
 bool wui_tk_widget_is_focusable(const wui_tk_widget *widget) {
@@ -505,8 +535,8 @@ bool wui_tk_widget_insert_child(
     wui_tk_widget *parent,
     wui_tk_widget *child,
     wui_tk_widget *before) {
-    if (!parent || !child || parent == child || parent->impl.destroyed ||
-        child->impl.destroyed || before == child ||
+    if (!parent || !child || !parent->impl.accessibility_id || !child->impl.accessibility_id ||
+        parent == child || parent->impl.destroyed || child->impl.destroyed || before == child ||
         (before && before->parent != parent)) {
         return false;
     }
@@ -596,7 +626,7 @@ bool wui_tk_widget_add_children(
     wui_tk_widget *parent,
     wui_tk_widget *const children[],
     size_t count) {
-    if (!parent || parent->impl.destroyed) {
+    if (!parent || !parent->impl.accessibility_id || parent->impl.destroyed) {
         return false;
     }
     if (count == 0u) {
@@ -613,7 +643,8 @@ bool wui_tk_widget_add_children(
     }
     for (size_t i = 0u; i < count; i++) {
         wui_tk_widget *child = children[i];
-        if (!child || child == parent || child->parent || child->impl.destroyed ||
+        if (!child || !child->impl.accessibility_id || child == parent || child->parent ||
+            child->impl.destroyed ||
             wui_tk_widget_is_ancestor(child, parent)) {
             return false;
         }
@@ -903,10 +934,13 @@ static bool bubble_to(
         return false;
     }
     wui_tk_surface *surface = target->impl.surface;
+    bool handled = false;
+    wui_tk_widget_storage_enter();
     for (wui_tk_widget *w = target; w;) {
         wui_tk_widget *parent = w->parent;
         if (w->impl.surface == surface && wui_tk_widget_deliver(w, event)) {
-            return true;
+            handled = true;
+            break;
         }
         if (w == last || target->impl.destroyed || target->impl.surface != surface) {
             break;
@@ -916,7 +950,8 @@ static bool bubble_to(
         }
         w = parent;
     }
-    return false;
+    wui_tk_widget_storage_leave();
+    return handled;
 }
 
 bool wui_tk_widget_bubble(wui_tk_widget *target, const wui_tk_ui_event *event) {
@@ -1095,6 +1130,7 @@ void wui_tk_widget_destroy(wui_tk_widget *widget) {
     if (!widget || widget->impl.destroyed) {
         return;
     }
+    wui_tk_widget_storage_enter();
     widget->impl.destroyed = true;
     if (widget->parent) {
         (void)wui_tk_widget_remove_child(widget->parent, widget);
@@ -1122,6 +1158,12 @@ void wui_tk_widget_destroy(wui_tk_widget *widget) {
     widget->impl.accessible_name = NULL;
     free(widget->impl.accessible_description);
     widget->impl.accessible_description = NULL;
+    if (widget->impl.owns_storage) {
+        /* Reuse the cleared observer slot so dispatch can still inspect the tree links. */
+        widget->impl.destroy_observer_userdata = g_widget_storage_retired;
+        g_widget_storage_retired = widget;
+    }
+    wui_tk_widget_storage_leave();
 }
 
 wui_tk_rect2i wui_tk_widget_bounds(const wui_tk_widget *widget) {

@@ -4,7 +4,6 @@ if has_yasl
 endif
 
 host_yasl_sources = files(
-    'host_yasl.c',
     'watch.c',
     'worker.c',
 )
@@ -21,9 +20,9 @@ if has_yasl
         'debug.c',
         'debug_cmd.c',
         'debug_server.c',
-        'desktop.c',
         'drop.c',
         'host.c',
+        'host_yasl.c',
         'native_input.c',
         'stats.c',
         'ui.c',

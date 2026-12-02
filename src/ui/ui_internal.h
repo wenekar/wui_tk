@@ -56,6 +56,9 @@ struct wui_tk_button;
 void wui_tk_button_set_checked_internal(struct wui_tk_button *button, bool checked);
 
 /* Widget tree internal lifecycle & dispatch helpers (src/ui/widget.c). */
+bool wui_tk_widget_finish_new(struct wui_tk_widget *widget, struct wui_tk_widget *parent, bool initialized);
+void wui_tk_widget_storage_enter(void);
+void wui_tk_widget_storage_leave(void);
 void wui_tk_widget_mark_style_dirty(struct wui_tk_widget *widget);
 void wui_tk_widget_prepare(struct wui_tk_widget *widget);
 void wui_tk_widget_attach(struct wui_tk_widget *widget, struct wui_tk_surface *surface);

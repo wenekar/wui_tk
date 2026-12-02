@@ -1,4 +1,4 @@
-/* Optional YASL native window host adapter, window/UI bridge, and desktop runner. */
+/* Optional YASL native window host adapter and window/UI bridge. */
 
 #ifndef WUI_TK_HOST_YASL_H
 #define WUI_TK_HOST_YASL_H
@@ -24,19 +24,6 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-
-/* Options configuring a standalone YASL window running a retained wui_tk_widget tree.
- * Zero-initialized {0} uses default size (800x600) and dark palette. */
-typedef struct wui_tk_yasl_window_spec {
-    struct wui_tk_widget *root;
-    wui_tk_str title;
-    wui_tk_vec2i size;
-    const wui_tk_palette *palette;
-    const wui_tk_metrics *metrics;
-    const wui_tk_css_sheet *sheet;
-    uint32_t flags;
-    uint32_t reserved;
-} wui_tk_yasl_window_spec;
 
 struct yasl_loop;
 struct yasl_surface;
@@ -144,26 +131,19 @@ WUI_TK_EXPORT struct wui_tk_fs_watch *wui_tk_fs_watch_add(
 WUI_TK_EXPORT void wui_tk_fs_watch_remove(struct wui_tk_fs_watch *watch);
 
 /* ---------------------------------------------------------------------------
- * Standalone YASL window runner & event translation
+ * YASL event translation
  * --------------------------------------------------------------------------- */
 
 #ifdef WUI_TK_ENABLE_YASL
-/* Opens a YASL desktop window, mounts spec->root on a wui_tk_surface, and runs the event loop
- * until close or quit. Returns WUI_TK_OK on normal exit or an error status on setup failure. */
-WUI_TK_EXPORT wui_tk_status wui_tk_host_yasl_run_window(const wui_tk_yasl_window_spec *spec);
-
 /* Translates a yasl_event into a wui_tk_ui_event; returns true when translated. */
 WUI_TK_EXPORT bool wui_tk_host_yasl_translate_event(
     const struct yasl_event *event,
     uint64_t time_ms,
     wui_tk_ui_event *out_event);
-#else
-/* Returns WUI_TK_ERR_UNSUPPORTED when built without WUI_TK_ENABLE_YASL. */
-WUI_TK_EXPORT wui_tk_status wui_tk_host_yasl_run_window(const wui_tk_yasl_window_spec *spec);
 #endif
 
 /* ---------------------------------------------------------------------------
- * Multi-window host, native surfaces, UI mounting, stats, and desktop runner
+ * Multi-window host, native surfaces, UI mounting, and statistics
  * --------------------------------------------------------------------------- */
 
 #ifdef WUI_TK_ENABLE_YASL
@@ -344,12 +324,6 @@ typedef struct wui_tk_yasl_ui_spec {
     void *content;
     int ui_font_size;
 } wui_tk_yasl_ui_spec;
-
-typedef struct wui_tk_desktop_spec {
-    struct wui_tk_widget *root;
-    const char *title;
-    wui_tk_vec2i size;
-} wui_tk_desktop_spec;
 
 /* Host lifecycle and input binding API */
 WUI_TK_EXPORT void wui_tk_yasl_host_init(
@@ -537,12 +511,6 @@ WUI_TK_EXPORT const char *wui_tk_yasl_drop_save_image(
     const char *data,
     size_t len);
 WUI_TK_EXPORT void wui_tk_yasl_drop_cleanup(void);
-
-/* Standalone desktop window runner */
-WUI_TK_EXPORT int wui_tk_desktop_run(const wui_tk_desktop_spec *spec);
-WUI_TK_EXPORT int wui_tk_desktop_show_image(
-    const char *title,
-    const wui_tk_image_ref *image);
 
 #endif /* WUI_TK_ENABLE_YASL */
 
