@@ -869,7 +869,7 @@ static bool imm_w_button_impl(wui_tk_imm_ctx *ctx, wui_tk_str label, wui_tk_vec2
 
     wui_tk_rect2f rect = wui_tk_rect2f_make(bf->cursor.x, bf->cursor.y, w, h);
     wui_tk_id id = wui_tk_imm_i_resolve_id_b(im, bf, label);
-    wui_tk_imm_i_submit_item_raw(im, bf, rect, id, WUI_TK_CURSOR_HAND, true);
+    wui_tk_imm_i_submit_item_raw(im, bf, rect, id, WUI_TK_CURSOR_ARROW, true);
 
     bool hovered = wui_tk_imm_i_item_hovered(im, bf, id, false);
     bool held = wui_tk_imm_i_item_active(im, bf, id);
@@ -927,7 +927,7 @@ bool wui_tk_imm_icon_button(
     bf = wui_tk_imm_i_active_builder(ctx);
     wui_tk_rect2f rect = wui_tk_rect2f_make(bf->cursor.x, bf->cursor.y, side, side);
     wui_tk_id id = wui_tk_imm_i_resolve_id_b(im, bf, WUI_TK_LIT("##Icon"));
-    wui_tk_imm_i_submit_item_raw(im, bf, rect, id, WUI_TK_CURSOR_HAND, true);
+    wui_tk_imm_i_submit_item_raw(im, bf, rect, id, WUI_TK_CURSOR_ARROW, true);
 
     bool hovered = wui_tk_imm_i_item_hovered(im, bf, id, false);
     bool held = wui_tk_imm_i_item_active(im, bf, id);
@@ -973,7 +973,7 @@ bool wui_tk_imm_checkbox(wui_tk_imm_ctx *ctx, wui_tk_str label, bool *io_checked
 
     wui_tk_rect2f rect = wui_tk_rect2f_make(bf->cursor.x, bf->cursor.y, total_w, frame_h);
     wui_tk_id id = wui_tk_imm_i_resolve_id_b(im, bf, !wui_tk_str_is_empty(label) ? label : WUI_TK_LIT("##Checkbox"));
-    wui_tk_imm_i_submit_item_raw(im, bf, rect, id, WUI_TK_CURSOR_HAND, true);
+    wui_tk_imm_i_submit_item_raw(im, bf, rect, id, WUI_TK_CURSOR_ARROW, true);
 
     bool clicked = wui_tk_imm_i_item_clicked(im, bf, id, WUI_TK_MOUSE_LEFT);
     if (clicked) {
@@ -1012,7 +1012,7 @@ bool wui_tk_imm_selectable(wui_tk_imm_ctx *ctx, wui_tk_str label, bool selected,
 
     wui_tk_rect2f rect = wui_tk_rect2f_make(bf->cursor.x, bf->cursor.y, w, h);
     wui_tk_id id = wui_tk_imm_i_resolve_id_b(im, bf, !wui_tk_str_is_empty(label) ? label : WUI_TK_LIT("##Selectable"));
-    wui_tk_imm_i_submit_item_raw(im, bf, rect, id, WUI_TK_CURSOR_HAND, true);
+    wui_tk_imm_i_submit_item_raw(im, bf, rect, id, WUI_TK_CURSOR_ARROW, true);
 
     bool hovered = wui_tk_imm_i_item_hovered(im, bf, id, false);
     bool held = wui_tk_imm_i_item_active(im, bf, id);
@@ -2049,7 +2049,7 @@ bool wui_tk_imm_zoom_scrollbar(
     if (active_part == 1 || active_part == 2) {
         im->requested_cursor = WUI_TK_CURSOR_RESIZE_EW;
     } else if (active_part == 3) {
-        im->requested_cursor = WUI_TK_CURSOR_HAND;
+        im->requested_cursor = WUI_TK_CURSOR_ARROW;
     }
 
     if (changed) {
@@ -2092,7 +2092,7 @@ bool wui_tk_imm_begin_combo(wui_tk_imm_ctx *ctx, wui_tk_str id_str, wui_tk_str p
     wui_tk_rect2f box_rect = wui_tk_rect2f_make(bf->cursor.x, bf->cursor.y, box_w, frame_h);
     wui_tk_rect2f item_rect = wui_tk_rect2f_make(bf->cursor.x, bf->cursor.y, box_w + label_w, frame_h);
     wui_tk_id id = wui_tk_imm_i_resolve_id_b(im, bf, !wui_tk_str_is_empty(id_str) ? id_str : WUI_TK_LIT("##Combo"));
-    wui_tk_imm_i_submit_item_raw(im, bf, item_rect, id, WUI_TK_CURSOR_HAND, true);
+    wui_tk_imm_i_submit_item_raw(im, bf, item_rect, id, WUI_TK_CURSOR_ARROW, true);
 
     bool clicked = wui_tk_imm_i_item_clicked(im, bf, id, WUI_TK_MOUSE_LEFT);
     bool disabled = wui_tk_imm_i_is_disabled(bf);
@@ -2325,7 +2325,7 @@ bool wui_tk_imm_begin_tab_item(wui_tk_imm_ctx *ctx, wui_tk_str label) {
     bar->next_tab_x = tab_rect.x + tab_rect.width + wui_tk_imm_i_px(im, 2.0f);
 
     bf->cursor = wui_tk_vec2f_make(tab_rect.x, tab_rect.y);
-    wui_tk_imm_i_submit_item_raw(im, bf, tab_rect, tab_id, WUI_TK_CURSOR_HAND, true);
+    wui_tk_imm_i_submit_item_raw(im, bf, tab_rect, tab_id, WUI_TK_CURSOR_ARROW, true);
 
     if (wui_tk_imm_i_item_clicked(im, bf, tab_id, WUI_TK_MOUSE_LEFT)) {
         imm_w_set_tab(im, bar->bar_id, tab_id);
@@ -2406,7 +2406,7 @@ bool wui_tk_imm_tree_folder_row(
     wui_tk_imm_push_id(ctx, !wui_tk_str_is_empty(id_str) ? id_str : WUI_TK_LIT("##TreeRow"));
     bf = wui_tk_imm_i_active_builder(ctx);
     wui_tk_id hit_id = wui_tk_imm_i_resolve_id_b(im, bf, WUI_TK_LIT("##Folder"));
-    wui_tk_imm_i_submit_item_raw(im, bf, rect, hit_id, WUI_TK_CURSOR_HAND, true);
+    wui_tk_imm_i_submit_item_raw(im, bf, rect, hit_id, WUI_TK_CURSOR_ARROW, true);
     bool clicked = wui_tk_imm_i_item_clicked(im, bf, hit_id, WUI_TK_MOUSE_LEFT);
     bool hovered = wui_tk_imm_i_item_hovered(im, bf, hit_id, false);
     wui_tk_imm_pop_id(ctx);
@@ -2468,7 +2468,7 @@ bool wui_tk_imm_collapsible_section(
 
     wui_tk_rect2f toggle_rect = wui_tk_rect2f_make(bf->cursor.x, bf->cursor.y, toggle_w, row_h);
     wui_tk_id toggle_id = wui_tk_imm_i_resolve_id_b(im, bf, WUI_TK_LIT("##Header"));
-    wui_tk_imm_i_submit_item_raw(im, bf, toggle_rect, toggle_id, WUI_TK_CURSOR_HAND, true);
+    wui_tk_imm_i_submit_item_raw(im, bf, toggle_rect, toggle_id, WUI_TK_CURSOR_ARROW, true);
 
     if (wui_tk_imm_i_item_clicked(im, bf, toggle_id, WUI_TK_MOUSE_LEFT)) {
         *io_open = !(*io_open);
@@ -2610,7 +2610,7 @@ bool wui_tk_imm_menu_item(
     bf = wui_tk_imm_i_active_builder(ctx);
     wui_tk_rect2f rect = wui_tk_rect2f_make(bf->cursor.x, bf->cursor.y, width, height);
     wui_tk_id id = wui_tk_imm_i_resolve_id_b(im, bf, !wui_tk_str_is_empty(label) ? label : WUI_TK_LIT("##MenuItem"));
-    wui_tk_imm_i_submit_item_raw(im, bf, rect, id, enabled ? WUI_TK_CURSOR_HAND : WUI_TK_CURSOR_ARROW, true);
+    wui_tk_imm_i_submit_item_raw(im, bf, rect, id, WUI_TK_CURSOR_ARROW, true);
 
     bool hovered = wui_tk_imm_i_item_hovered(im, bf, id, false);
     bool clicked = enabled && wui_tk_imm_i_item_clicked(im, bf, id, WUI_TK_MOUSE_LEFT);
@@ -2723,7 +2723,7 @@ bool wui_tk_imm_header_with_icon_action(
     return wui_tk_imm_icon_button(ctx, button_id, icon_utf8, tooltip, 0.0f, false, false);
 }
 
-static bool imm_w_link_button(wui_tk_imm_ctx *ctx, wui_tk_str label, bool selected) {
+static bool imm_w_link_button(wui_tk_imm_ctx *ctx, wui_tk_str label, bool selected, wui_tk_cursor cursor) {
     imm_builder_frame *bf = wui_tk_imm_i_active_builder(ctx);
     if (!bf || !bf->slice) {
         return false;
@@ -2735,7 +2735,7 @@ static bool imm_w_link_button(wui_tk_imm_ctx *ctx, wui_tk_str label, bool select
     wui_tk_vec2f pos = bf->cursor;
     wui_tk_rect2f rect = wui_tk_rect2f_make(pos.x, pos.y, sz.x, sz.y);
     wui_tk_id id = wui_tk_imm_i_resolve_id_b(im, bf, !wui_tk_str_is_empty(label) ? label : WUI_TK_LIT("##Link"));
-    wui_tk_imm_i_submit_item_raw(im, bf, rect, id, WUI_TK_CURSOR_HAND, true);
+    wui_tk_imm_i_submit_item_raw(im, bf, rect, id, cursor, true);
 
     bool clicked = wui_tk_imm_i_item_clicked(im, bf, id, WUI_TK_MOUSE_LEFT);
     bool hovered = wui_tk_imm_i_item_hovered(im, bf, id, false);
@@ -2762,7 +2762,7 @@ static bool imm_w_link_button(wui_tk_imm_ctx *ctx, wui_tk_str label, bool select
 }
 
 bool wui_tk_imm_link_button(wui_tk_imm_ctx *ctx, wui_tk_str label) {
-    return imm_w_link_button(ctx, label, false);
+    return imm_w_link_button(ctx, label, false, WUI_TK_CURSOR_HAND);
 }
 
 bool wui_tk_imm_show_advanced_toggle(
@@ -2789,7 +2789,7 @@ bool wui_tk_imm_show_advanced_toggle(
             label = wui_tk_str_from(buf, total);
         }
     }
-    if (imm_w_link_button(ctx, label, *io_open)) {
+    if (imm_w_link_button(ctx, label, *io_open, WUI_TK_CURSOR_ARROW)) {
         *io_open = !(*io_open);
     }
     return *io_open;
@@ -2956,7 +2956,7 @@ bool wui_tk_imm_segmented_control(
         bf = wui_tk_imm_i_active_builder(ctx);
         wui_tk_rect2f seg_rect = wui_tk_rect2f_make(x, origin.y, seg_w, height);
         wui_tk_id seg_id = wui_tk_imm_i_resolve_id_b(im, bf, WUI_TK_LIT("##Segment"));
-        wui_tk_imm_i_submit_item_raw(im, bf, seg_rect, seg_id, WUI_TK_CURSOR_HAND, true);
+        wui_tk_imm_i_submit_item_raw(im, bf, seg_rect, seg_id, WUI_TK_CURSOR_ARROW, true);
         if (wui_tk_imm_i_item_clicked(im, bf, seg_id, WUI_TK_MOUSE_LEFT) && *io_index != (int32_t)i) {
             *io_index = (int32_t)i;
             changed = true;
@@ -3054,7 +3054,7 @@ bool wui_tk_imm_pill(
     bf = wui_tk_imm_i_active_builder(ctx);
     wui_tk_rect2f rect = wui_tk_rect2f_make(bf->cursor.x, bf->cursor.y, width, height);
     wui_tk_id id = wui_tk_imm_i_resolve_id_b(im, bf, WUI_TK_LIT("##Pill"));
-    wui_tk_imm_i_submit_item_raw(im, bf, rect, id, WUI_TK_CURSOR_HAND, true);
+    wui_tk_imm_i_submit_item_raw(im, bf, rect, id, WUI_TK_CURSOR_ARROW, true);
 
     bool clicked = wui_tk_imm_i_item_clicked(im, bf, id, WUI_TK_MOUSE_LEFT);
     bool hovered = wui_tk_imm_i_item_hovered(im, bf, id, false);

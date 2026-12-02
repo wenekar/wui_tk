@@ -2496,7 +2496,7 @@ wui_tk_status wui_tk_css_from_palette(
         "box { gap: var(--gap); }\n"
         "label { color: var(--text); font-size: %.1fpx; }\n"
         "label.muted { color: var(--text-muted); }\n"
-        "button { background: var(--surface-hover); color: var(--text); border-color: var(--border-strong); border-width: 1px; border-radius: var(--frame-radius); padding: var(--pad-y) var(--pad-x); min-height: var(--frame-height); cursor: pointer; }\n"
+        "button { background: var(--surface-hover); color: var(--text); border-color: var(--border-strong); border-width: 1px; border-radius: var(--frame-radius); padding: var(--pad-y) var(--pad-x); min-height: var(--frame-height); }\n"
         "button:hover { background: var(--button-hover); }\n"
         "button:active { background: var(--button-active); }\n"
         "button:focus-visible { border-color: var(--accent-hover); }\n"
@@ -2505,10 +2505,10 @@ wui_tk_status wui_tk_css_from_palette(
         "button.primary:hover { background: var(--action-hover); }\n"
         "button.primary:active { background: var(--action-active); }\n"
         "button.primary:focus-visible { border-color: var(--accent-hover); }\n"
-        "checkbox { color: var(--text); min-height: var(--frame-height); cursor: pointer; }\n"
+        "checkbox { color: var(--text); min-height: var(--frame-height); }\n"
         "input { background: var(--field); color: var(--text); border-color: var(--border-strong); border-width: 1px; border-radius: var(--frame-radius); padding: var(--pad-y) var(--pad-x); min-height: var(--frame-height); cursor: text; }\n"
         "input:focus { border-color: var(--accent); }\n"
-        "dropdown { background: var(--field); color: var(--text); border-color: var(--border-strong); border-width: 1px; border-radius: var(--frame-radius); min-height: var(--frame-height); cursor: pointer; }\n"
+        "dropdown { background: var(--field); color: var(--text); border-color: var(--border-strong); border-width: 1px; border-radius: var(--frame-radius); min-height: var(--frame-height); }\n"
         "scrollview { overflow: auto; }\n"
         "slice { background: transparent; }\n",
         pal.background.r, pal.background.g, pal.background.b,

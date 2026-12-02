@@ -906,10 +906,10 @@ static wui_tk_cursor tb_cursor(const wui_tk_widget *widget, wui_tk_vec2i pos) {
     const wui_tk_tabbar *tb = tb_of(widget);
     tb_hit hit = tb_hit_at(
         tb, tb->state.n_tabs, tb->state.size, wui_tk_widget_to_local(widget, pos));
-    if (hit.on_close || hit.on_new) {
-        return WUI_TK_CURSOR_HAND;
+    if (hit.on_close || hit.on_new || hit.index >= 0) {
+        return WUI_TK_CURSOR_ARROW;
     }
-    return hit.index >= 0 ? WUI_TK_CURSOR_ARROW : WUI_TK_CURSOR_AUTO;
+    return WUI_TK_CURSOR_AUTO;
 }
 
 static uint64_t tb_tick(wui_tk_widget *widget, uint64_t now_ms) {

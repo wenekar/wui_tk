@@ -793,7 +793,7 @@ static wui_tk_cursor list_cursor(const wui_tk_widget *widget, wui_tk_vec2i pos) 
     const wui_tk_css_style *style = wui_tk_widget_part_ref(
         widget, list_parts()->item[0], WUI_TK_CSS_PSEUDO_HOVER, &style_fb);
     return (style->has_flags & WUI_TK_CSS_HAS_CURSOR) != 0u
-        ? (wui_tk_cursor)style->cursor : WUI_TK_CURSOR_HAND;
+        ? (wui_tk_cursor)style->cursor : WUI_TK_CURSOR_ARROW;
 }
 
 static void list_destroy(wui_tk_widget *widget) {

@@ -317,6 +317,7 @@ static void modal_button_style_test(void) {
     assert(wui_tk_color_to_argb32(widget->style.bg_color) == 0xFFF3F3F3u);
     pointer(&f, WUI_TK_POINTER_MOTION, inside);
     wui_tk_surface_prepare(&f.surface);
+    assert(wui_tk_surface_cursor(&f.surface) == WUI_TK_CURSOR_ARROW);
     assert(wui_tk_color_to_argb32(widget->style.bg_color) == 0xFFE4E4E4u);
     pointer(&f, WUI_TK_POINTER_PRESS, inside);
     wui_tk_surface_prepare(&f.surface);

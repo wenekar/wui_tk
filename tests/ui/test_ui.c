@@ -2241,6 +2241,62 @@ static void test_imm_mid_frame_atlas_grow_rescales_uvs(void) {
     wui_tk_font_shared_system_destroy();
 }
 
+static void test_imm_button_and_link_cursors(void) {
+    wui_tk_palette pal = wui_tk_palette_preset(WUI_TK_THEME_DARK);
+    wui_tk_imm_ctx imm = {0};
+    wui_tk_scene scene = {0};
+    assert(wui_tk_imm_init(&imm, &pal, NULL) == WUI_TK_OK);
+    wui_tk_rect2f vp = wui_tk_rect2f_make(0.0f, 0.0f, 400.0f, 240.0f);
+    wui_tk_rect2f btn_rect = {0};
+    wui_tk_rect2f primary_rect = {0};
+    wui_tk_rect2f link_rect = {0};
+    wui_tk_rect2f adv_rect = {0};
+    bool advanced = false;
+
+    for (int f = 0; f < 5; f++) {
+        wui_tk_imm_input in = {0};
+        in.now_ms = (uint64_t)(100 + f * 16);
+        if (f == 1) {
+            in.mouse_pos = wui_tk_vec2f_make(
+                btn_rect.x + btn_rect.width * 0.5f, btn_rect.y + btn_rect.height * 0.5f);
+        } else if (f == 2) {
+            in.mouse_pos = wui_tk_vec2f_make(
+                primary_rect.x + primary_rect.width * 0.5f, primary_rect.y + primary_rect.height * 0.5f);
+        } else if (f == 3) {
+            in.mouse_pos = wui_tk_vec2f_make(
+                link_rect.x + link_rect.width * 0.5f, link_rect.y + link_rect.height * 0.5f);
+        } else if (f == 4) {
+            in.mouse_pos = wui_tk_vec2f_make(
+                adv_rect.x + adv_rect.width * 0.5f, adv_rect.y + adv_rect.height * 0.5f);
+        }
+
+        assert(wui_tk_imm_begin_frame(&imm, &scene, vp, &in) == WUI_TK_OK);
+        assert(wui_tk_imm_begin_slice(&imm, NULL, vp) == WUI_TK_OK);
+        wui_tk_imm_set_cursor_local_pos(&imm, wui_tk_vec2f_make(12.0f, 12.0f));
+        (void)wui_tk_imm_button(&imm, WUI_TK_LIT("Apply"), wui_tk_vec2f_make(0.0f, 0.0f));
+        btn_rect = wui_tk_imm_last_item_rect(&imm);
+        (void)wui_tk_imm_primary_button(&imm, WUI_TK_LIT("Save"), wui_tk_vec2f_make(0.0f, 0.0f));
+        primary_rect = wui_tk_imm_last_item_rect(&imm);
+        (void)wui_tk_imm_link_button(&imm, WUI_TK_LIT("https://example.org"));
+        link_rect = wui_tk_imm_last_item_rect(&imm);
+        (void)wui_tk_imm_show_advanced_toggle(
+            &imm, WUI_TK_LIT("adv"), WUI_TK_LIT("Show advanced"), WUI_TK_LIT("Hide advanced"), &advanced);
+        adv_rect = wui_tk_imm_last_item_rect(&imm);
+        assert(wui_tk_imm_end_slice(&imm) == WUI_TK_OK);
+        assert(wui_tk_imm_end_frame(&imm) == WUI_TK_OK);
+
+        if (f == 1 || f == 2 || f == 4) {
+            assert(wui_tk_imm_cursor(&imm) == WUI_TK_CURSOR_ARROW);
+        } else if (f == 3) {
+            assert(wui_tk_imm_cursor(&imm) == WUI_TK_CURSOR_HAND);
+        }
+    }
+
+    wui_tk_scene_destroy(&scene);
+    wui_tk_imm_destroy(&imm);
+    wui_tk_font_shared_system_destroy();
+}
+
 int main(void) {
     test_poisoned_empty_slices();
     test_imm_widgets_and_ping_pong_frames();
@@ -2262,6 +2318,7 @@ int main(void) {
     test_multiline_double_click_and_multiline_selection();
     test_imm_nested_dynamic_stacks_and_unwinding();
     test_imm_mid_frame_atlas_grow_rescales_uvs();
+    test_imm_button_and_link_cursors();
     printf("test_ui: all tests passed!\n");
     return 0;
 }

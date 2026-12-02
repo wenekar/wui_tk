@@ -148,7 +148,7 @@ static void cursor_names_the_hovered_row_test(void) {
     struct fixture f;
     show_default(&f);
     pointer(&f.surface, WUI_TK_POINTER_MOTION, row_center(&f.list, 0));
-    assert(wui_tk_surface_cursor(&f.surface) == WUI_TK_CURSOR_HAND);
+    assert(wui_tk_surface_cursor(&f.surface) == WUI_TK_CURSOR_ARROW);
 
     pointer(&f.surface, WUI_TK_POINTER_MOTION, wui_tk_vec2i_make(700, 500));
     assert(wui_tk_surface_cursor(&f.surface) == WUI_TK_CURSOR_ARROW);

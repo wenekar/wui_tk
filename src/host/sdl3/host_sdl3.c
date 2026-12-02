@@ -1091,7 +1091,7 @@ bool wui_tk_menu_popup_begin_title(wui_tk_menu_popup *menu, wui_tk_imm_ctx *imm,
     wui_tk_vec2f spos = wui_tk_imm_cursor_pos(imm);
     wui_tk_rect2f rect = wui_tk_rect2f_make(spos.x, spos.y, w, h);
     wui_tk_id title_id = wui_tk_imm_resolve_id(imm, id_str);
-    wui_tk_imm_submit_item(imm, rect, title_id, WUI_TK_CURSOR_HAND);
+    wui_tk_imm_submit_item(imm, rect, title_id, WUI_TK_CURSOR_ARROW);
 
     im->anchor[0] = rect.x;
     im->anchor[1] = rect.y + rect.height;
@@ -1244,7 +1244,7 @@ void wui_tk_menu_popup_submenu(
         wui_tk_vec2f pos = wui_tk_imm_cursor_pos(imm);
         wui_tk_rect2f rect = wui_tk_rect2f_make(pos.x, pos.y, w, h);
         wui_tk_id sub_id = wui_tk_imm_resolve_id(imm, !wui_tk_str_is_empty(label) ? label : WUI_TK_LIT("##Submenu"));
-        wui_tk_imm_submit_item(imm, rect, sub_id, enabled ? WUI_TK_CURSOR_HAND : WUI_TK_CURSOR_ARROW);
+        wui_tk_imm_submit_item(imm, rect, sub_id, WUI_TK_CURSOR_ARROW);
 
         char sub_popup_buf[48];
         int spn = snprintf(sub_popup_buf, sizeof(sub_popup_buf), "##SubMenu_%llX", (unsigned long long)sub_id);
