@@ -8,13 +8,13 @@ Every source file belongs to one layer in an acyclic dependency graph verified b
 
 | Module | Public headers | Depends on | Responsibility |
 |---|---|---|---|
-| `base` | `version.h`, `types.h`, `str.h`, `color.h`, `geom.h`, `arena.h`, `handle.h`, `damage.h` | — | Length-delimited slices, sRGB color math, chunked and ping-pong arenas, generational slot pools, and damage tracking |
-| `scene` | `palette.h`, `anim.h`, `scene.h` | `base` | Theme palettes, animation easing, analytical Gaussian shadows, retained slices, and 64-byte GPU primitive instances |
-| `font` | `font.h`, `icons.h` | `scene`, `base` | FreeType, HarfBuzz, and Core Text shaping, `5x7` fallback bitmap glyphs, monospace phase caching, and R8/RGBA8 glyph atlases |
-| `render` | `gpu.h`, `render.h`, `grid.h` | `font`, `scene`, `base` | Dynamic Vulkan 1.3 and Metal GPU compositors, runtime-dispatched SIMD CPU rasterizers, and cell-grid damage planners |
-| `ui` | `ui.h`, `imm.h`, `css.h`, `look.h`, `view.h`, `audit.h`, `script.h` | `font`, `scene`, `base` | Retained widget trees, immediate-mode widgets, CSS stylesheets, JSON look packs, accessibility, UI audits, and input scripts |
+| `base` | `version.h`, `types.h`, `str.h`, `color.h`, `geom.h`, `arena.h`, `handle.h`, `damage.h`, `platform.h`, `file_dialog.h` | — | Length-delimited slices, sRGB color math, chunked and ping-pong arenas, generational slot pools, damage tracking, built-in RFC 8259 JSON serialization, and native file dialogs |
+| `scene` | `palette.h`, `anim.h`, `scene.h` | `base` | Theme palettes, animation easing, analytical Gaussian shadows, retained slices, textured-instance tracking (`WUI_TK_SCENE_FLAG_TEX_COUNT_VALID`), and 64-byte GPU primitive instances |
+| `font` | `font.h`, `icons.h` | `scene`, `base` | FreeType, HarfBuzz, and Core Text shaping, `5x7` fallback bitmap glyphs, monospace phase caching, `512x512` R8 and lazy RGBA8 glyph atlases, and read-only memory-mapped font files |
+| `render` | `gpu.h`, `render.h`, `grid.h` | `font`, `scene`, `base` | Dynamic Vulkan 1.3 and Metal GPU compositors, runtime-dispatched SIMD CPU rasterizers (including direct XRGB output via `wui_tk_renderer_render_xrgb()`), and cell-grid damage planners |
+| `ui` | `ui.h`, `imm.h`, `css.h`, `look.h`, `view.h`, `audit.h`, `script.h` | `font`, `scene`, `base` | Retained widget trees, immediate-mode widgets, CSS stylesheets, theme catalogs with JSON export, accessibility, UI audits, and input scripts |
 | `host/sdl3` | `host_sdl3.h` | `ui`, `render`, `font`, `scene`, `base` | SDL3 event translation, wake latches, resize pacing, clipboard, IME, Vulkan surface creation, and menu hooks |
-| `host/yasl` | `host_yasl.h` | `ui`, `render`, `font`, `scene`, `base` | Optional YASL desktop window loop and input adapter |
+| `host/yasl` | `host_yasl.h` | `ui`, `render`, `font`, `scene`, `base` | Optional YASL desktop window loop, input adapter, and AccessKit accessibility provider |
 
 ## Memory, handle, and GPU lifetime guarantees
 
@@ -36,10 +36,12 @@ Every source file belongs to one layer in an acyclic dependency graph verified b
 | `host_sdl3` | feature | `auto` | Builds `wui_tk_host_sdl3` using SDL3 |
 | `host_yasl` | feature | `auto` | Builds `wui_tk_host_yasl` using the bundled `yasl` subproject |
 | `font_backend` | combo | `auto` | Selects `freetype`, `coretext`, or `directwrite` |
-| `json` | feature | `auto` | Enables `yyjson` look-pack loading and JSON scene descriptions |
-| `accessibility` | feature | `auto` | Enables AccessKit C bindings via `accesskit-c` |
+| `json` | feature | `auto` | Enables the built-in RFC 8259 JSON writer for debug output, look export, and view inspection without an external dependency |
+| `accessibility` | feature | `auto` | Enables AccessKit accessibility tree integration; on Linux, loads `libaccesskit-c-0.23.so.0` lazily via `dlopen()` by default |
+| `accessibility_static` | boolean | `false` | Links AccessKit statically on Linux instead of loading `libaccesskit-c-0.23.so.0` lazily via `dlopen()` |
 | `tests` | boolean | `false` | Builds and registers unit and FFI tests |
 | `benchmarks` | boolean | `false` | Builds and registers benchmarks; [font fallback benchmark](benchmarks/font-fallback-bench.md) (FreeType only) |
+| `examples` | boolean | `false` | Builds example desktop applications, including `examples/yasl_imm_demo.c` (requires `host_yasl`) |
 
 ### CMake options
 
@@ -50,10 +52,35 @@ Every source file belongs to one layer in an acyclic dependency graph verified b
 | `WUI_TK_ENABLE_CELL_GRID` | `ON` | Builds the incremental cell-grid planner |
 | `WUI_TK_ENABLE_HOST_SDL3` | `ON` | Builds `wui_tk::host_sdl3` |
 | `WUI_TK_ENABLE_HOST_YASL` | `OFF` | Builds the full YASL adapter (`OFF` builds the `WUI_TK_ERR_UNSUPPORTED` stub) |
-| `WUI_TK_ENABLE_JSON` | `ON` | Enables `yyjson` support (`WUI_TK_ENABLE_JSON=1`) |
-| `WUI_TK_ENABLE_ACCESSIBILITY` | `OFF` | Enables AccessKit support |
+| `WUI_TK_ENABLE_JSON` | `ON` | Enables the built-in RFC 8259 JSON writer (`WUI_TK_ENABLE_JSON=1`, without an external dependency) |
+| `WUI_TK_ENABLE_ACCESSIBILITY` | `OFF` | Enables AccessKit accessibility tree integration (uses lazy `dlopen()` on Linux unless `WUI_TK_ACCESSIBILITY_STATIC=ON`) |
+| `WUI_TK_ACCESSIBILITY_STATIC` | `OFF` | Links AccessKit statically on Linux instead of loading `libaccesskit-c-0.23.so.0` lazily via `dlopen()` |
 | `WUI_TK_FONT_BACKEND` | `auto` | Selects `auto`, `freetype`, `coretext`, or `directwrite` |
 | `WUI_TK_BUILD_TESTS` | `OFF` | Builds CTest unit and FFI executables |
+| `WUI_TK_BUILD_EXAMPLES` | `OFF` | Builds example desktop applications, including `examples/yasl_imm_demo.c` (requires `WUI_TK_ENABLE_HOST_YASL=ON`) |
+
+## Runtime dynamic dependencies
+
+`wui_tk` defers loading optional platform libraries until the process uses the feature that requires them, and unloads temporary libraries once their references drop.
+
+| Library | Subsystem | Lifecycle |
+|---|---|---|
+| `libaccesskit-c-0.23.so.0` | Linux `host/yasl` accessibility (`accessibility_static=false` / `WUI_TK_ACCESSIBILITY_STATIC=OFF`) | Loaded via `dlopen()` on AT-SPI activation or `WSAP_ACCESSIBILITY=1`; override the library path with `WUI_TK_ACCESSKIT_LIB` |
+| `libdbus-1.so.3` | Linux file dialogs (`src/base/platform/linux/file_dialog.c`) and YASL desktop queries (`subprojects/yasl/src/platform/freedesktop/dbus.c`) | Loaded lazily via `dlopen()` on the first portal or desktop settings query |
+| `libwayland-cursor.so.0` | Linux YASL Wayland cursor fallback (`subprojects/yasl/src/platform/wayland/cursor.c`) | Loaded via `dlopen()` only when the compositor omits `wp_cursor_shape_manager_v1` and a cursor shape is requested; unloaded via `dlclose()` on display teardown |
+| `libfontconfig.so.1` (`libfontconfig.1.dylib` on macOS) | FreeType backend (`src/font/fc_dl.c`) | Loaded lazily via `dlopen()` for Fontconfig queries and unloaded via `FcFini()` and `dlclose()` (plus `malloc_trim(0)` on glibc) when the reference count returns to zero |
+| `libvulkan.so.1` (`vulkan-1.dll` on Windows, `libvulkan.1.dylib` on macOS) | Vulkan renderer (`src/render/gpu/vulkan/device.c`) | Loaded lazily via `dlopen()` or `LoadLibraryA()`; pinned with `RTLD_NODELETE` only after `VkDevice` creation succeeds, so failed GPU initialization unloads the loader cleanly |
+| `ole32.dll`, `shell32.dll` | Windows file dialogs (`src/base/platform/win32/file_dialog.c`) | Loaded lazily via `LoadLibraryW()` on the first file dialog request |
+
+On Linux, the `host/yasl` accessibility provider monitors `org.a11y.Status` (`IsEnabled` and `ScreenReaderEnabled`) and `org.a11y.Bus` over a direct non-blocking `AF_UNIX` D-Bus v1 wire client without loading `libdbus-1`. On macOS, AccessKit links statically, and `subprojects/packagefiles/accesskit-c/apple-libs-guard.patch` restricts `accesskit-c`'s `-lobjc` and `-lc++` dependencies to Apple targets.
+
+## Rendering, scene tracking, and examples
+
+When built with `WUI_TK_ENABLE_CPU_RENDER`, `wui_tk_renderer_render_xrgb()` in `include/wui_tk/render.h` rasterizes a `wui_tk_scene` directly into a packed `0xAARRGGBB` XRGB buffer using the glyph atlas synchronized on the `wui_tk_renderer`, avoiding intermediate RGBA8 staging buffers and pixel swizzles.
+
+`wui_tk_scene` and `wui_tk_slice` in `include/wui_tk/scene.h` maintain `textured_instance_count` alongside `WUI_TK_SCENE_FLAG_TEX_COUNT_VALID` in `scene_flags` so GPU backends skip per-frame dynamic texture scans when a scene does not contain any `WUI_TK_PRIM_TEXTURED` instances.
+
+Enabling `-Dexamples=true` (Meson) or `-DWUI_TK_BUILD_EXAMPLES=ON -DWUI_TK_ENABLE_HOST_YASL=ON` (CMake) builds `wui_tk_example_yasl_imm` from `examples/yasl_imm_demo.c`, an interactive immediate-mode UI showcase demonstrating Vulkan presentation with CPU fallback via `wui_tk_renderer_render_xrgb()`.
 
 ## Documentation
 
@@ -166,7 +193,7 @@ FetchContent_MakeAvailable(wui_tk)
 target_link_libraries(my_app PRIVATE wui_tk::wui_tk)
 ```
 
-When pairing CMake with vcpkg, declare `freetype`, `harfbuzz`, `sdl3`, `yyjson`, and `vulkan-headers` in `vcpkg.json` and pass the vcpkg toolchain file during configure; CMake resolves each dependency via `find_package` or `pkg-config`.
+When pairing CMake with vcpkg, declare `freetype`, `harfbuzz`, `sdl3`, and `vulkan-headers` in `vcpkg.json` and pass the vcpkg toolchain file during configure; CMake resolves each dependency via `find_package` or `pkg-config`. JSON serialization is built in and does not require an external package.
 
 On Windows, the `directwrite` setting uses FreeType and HarfBuzz for role fonts. The Windows cell-font adapter is a stub.
 

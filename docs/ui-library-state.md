@@ -373,25 +373,17 @@ The dispatcher validates the target control before executing an action.
 It rejects hidden, disabled, ignored, or unsupported targets.
 The tree indexes IDs for fast lookup and duplicate detection.
 
-AccessKit maps the tree to AT-SPI on Linux.
-Its macOS adapter maps the tree to AppKit accessibility elements.
-The C adapter resides in `src/host/yasl/accessibility/` in `wui_tk`.
-The UI core has no AccessKit dependency.
-Keep native platform types in the surface provider.
-Keep the UI tree and provider interface platform neutral.
-While a modal is open, the accessibility tree exposes only the modal path and content.
-Actions cannot reach controls behind the modal.
-Password nodes do not copy their value or text offsets into the tree.
+AccessKit maps the tree to AT-SPI on Linux and to AppKit accessibility elements on macOS. The C adapter resides in `src/host/yasl/accessibility/accessibility.c` in `wui_tk`, and the UI core does not depend on AccessKit. Keep native platform types in the surface provider, and keep the UI tree and provider interface platform neutral. While a modal is open, the accessibility tree exposes only the modal path and content, and actions cannot reach controls behind the modal. Password nodes do not copy their value or text offsets into the tree.
 
-Each drawn frame publishes accessibility changes without checking UI damage.
-A window publishes accessibility data only while its provider is active.
-On Linux, AccessKit activates when `IsEnabled` is true in `org.a11y.Status`.
-Set this property before an accessibility client reads the tree.
-`WSAP_ACCESSIBILITY=1` prepares local snapshots before activation.
-This variable does not enable the accessibility bus or change desktop settings.
-When a client begins listening, the provider sends an empty action request.
-The window then renders a frame.
-That frame publishes the complete tree.
+Each drawn frame publishes accessibility changes without checking UI damage, and a window publishes accessibility data only while its provider is active. On Linux, the adapter watches `IsEnabled` and `ScreenReaderEnabled` on `org.a11y.Status` (`/org/a11y/bus`, plus `NameOwnerChanged` for `org.a11y.Bus`) through a direct non-blocking `AF_UNIX` D-Bus v1 wire client without loading `libdbus-1`. By default on Linux (`-Daccessibility_static=false` in Meson and `-DWUI_TK_ACCESSIBILITY_STATIC=OFF` in CMake), the adapter loads `libaccesskit-c-0.23.so.0` lazily via `dlopen()` on AT-SPI activation or when `WSAP_ACCESSIBILITY=1` is set. On macOS, AccessKit links statically, and `accesskit-c`'s `-lobjc` and `-lc++` libraries are restricted to Apple targets. When a client begins listening, the provider sends an empty action request so the window renders a frame that publishes the complete tree.
+
+| Control | Scope | Effect |
+|---|---|---|
+| `accessibility_static` / `WUI_TK_ACCESSIBILITY_STATIC` | Linux build option (default `false` / `OFF`) | Links `accesskit-c` statically instead of loading `libaccesskit-c-0.23.so.0` lazily via `dlopen()` |
+| `WUI_TK_ACCESSKIT_LIB` | Linux runtime environment variable | Overrides the shared library path passed to `dlopen()` when lazy loading is active |
+| `WSAP_ACCESSIBILITY=1` | Linux runtime environment variable | Loads the AccessKit adapter eagerly and prepares local snapshots before AT-SPI activation without changing desktop settings |
+| `WSAP_ACCESSIBILITY=0` | Linux runtime environment variable | Disables the Linux AT-SPI monitor and AccessKit adapter |
+
 The terminal view updates its accessibility text at most once every 100 ms.
 A timer sends the final text change after a burst of terminal output.
 A terminal text update does not need to invalidate the UI scene.
