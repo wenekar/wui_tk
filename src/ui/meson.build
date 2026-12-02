@@ -58,9 +58,6 @@ ui_deps = [m_dep]
 if has_json
     ui_deps += [yyjson_dep]
 endif
-if has_accessibility
-    ui_deps += [accesskit_dep]
-endif
 
 wui_tk_ui_lib = static_library(
     'wui_tk_ui',

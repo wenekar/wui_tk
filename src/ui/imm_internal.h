@@ -55,14 +55,25 @@ typedef struct imm_slice_cache_entry {
     uint64_t last_used_frame;
     uint32_t global_clip_base;
     uint32_t global_xform_base;
+    uint32_t built_atlas_w;
+    uint32_t built_atlas_h;
 } imm_slice_cache_entry;
 
 typedef struct imm_ordered_slice_meta {
     const wui_tk_slice *slice;
+    wui_tk_slice *mutable_slice;
+    imm_slice_cache_entry *cache_entry;
     wui_tk_str name;
     uint32_t global_clip_base;
     uint32_t global_xform_base;
+    uint32_t built_atlas_w;
+    uint32_t built_atlas_h;
 } imm_ordered_slice_meta;
+
+typedef struct imm_font_stack_entry {
+    wui_tk_font_role role;
+    float size;
+} imm_font_stack_entry;
 
 typedef struct imm_builder_frame {
     wui_tk_slice *slice;
@@ -92,18 +103,19 @@ typedef struct imm_builder_frame {
      * deferred overlay slices ordered by this depth. */
     uint8_t overlay_depth;
 
-    wui_tk_id id_stack[IMM_MAX_ID_DEPTH];
+    uint32_t id_base;
     uint32_t id_depth;
-    uint8_t disabled_stack[IMM_MAX_DISABLED_DEPTH];
+    uint32_t disabled_base;
     uint32_t disabled_depth;
     uint32_t disabled_count;
-    wui_tk_vec2f padding_stack[IMM_MAX_PADDING_DEPTH];
+    uint32_t padding_base;
     uint32_t padding_depth;
-    wui_tk_vec2f spacing_stack[IMM_MAX_SPACING_DEPTH];
+    uint32_t spacing_base;
     uint32_t spacing_depth;
-    wui_tk_font_role font_role_stack[IMM_MAX_FONT_DEPTH];
-    float font_size_stack[IMM_MAX_FONT_DEPTH];
+    uint32_t font_base;
     uint32_t font_depth;
+    uint32_t entry_atlas_w;
+    uint32_t entry_atlas_h;
 } imm_builder_frame;
 
 typedef struct imm_child_scope {
@@ -262,8 +274,36 @@ struct wui_tk_imm_impl {
     wui_tk_slice tooltip_slice;
     wui_tk_slice drag_preview_slice;
 
-    imm_builder_frame builders[IMM_MAX_SLICE_DEPTH];
+    uint32_t frame_atlas_w;
+    uint32_t frame_atlas_h;
+    uint32_t scene_atlas_w;
+    uint32_t scene_atlas_h;
+    uint32_t combo_atlas_w;
+    uint32_t combo_atlas_h;
+
+    imm_builder_frame *builders;
     uint32_t builder_depth;
+    uint32_t builder_cap;
+
+    wui_tk_id *id_stack;
+    uint32_t id_stack_count;
+    uint32_t id_stack_cap;
+
+    uint8_t *disabled_stack;
+    uint32_t disabled_stack_count;
+    uint32_t disabled_stack_cap;
+
+    wui_tk_vec2f *padding_stack;
+    uint32_t padding_stack_count;
+    uint32_t padding_stack_cap;
+
+    wui_tk_vec2f *spacing_stack;
+    uint32_t spacing_stack_count;
+    uint32_t spacing_stack_cap;
+
+    imm_font_stack_entry *font_stack;
+    uint32_t font_stack_count;
+    uint32_t font_stack_cap;
 
     /* Separately allocated entries, never evicted, so entry and slice pointers
      * stay valid until wui_tk_imm_destroy() even when the table grows. */
@@ -284,14 +324,17 @@ struct wui_tk_imm_impl {
     uint32_t deferred_overlay_cap;
     uint64_t overlay_seq;
 
-    imm_child_scope child_stack[IMM_MAX_CHILD_DEPTH];
+    imm_child_scope *child_stack;
     uint32_t child_depth;
+    uint32_t child_stack_cap;
 
-    imm_tab_scope tab_stack[IMM_MAX_TAB_DEPTH];
+    imm_tab_scope *tab_stack;
     uint32_t tab_depth;
+    uint32_t tab_stack_cap;
 
-    imm_card_scope card_stack[IMM_MAX_CARD_DEPTH];
+    imm_card_scope *card_stack;
     uint32_t card_depth;
+    uint32_t card_stack_cap;
 
     /* Per-frame anonymous hit & audit arrays (points into frame arena when not using cache_entry). */
     imm_hit_entry *hits;
@@ -314,8 +357,9 @@ struct wui_tk_imm_impl {
     uint8_t combo_recording;
     uint8_t combo_opened_this_frame;
 
-    imm_popup_entry popups[IMM_MAX_POPUP_DEPTH];
+    imm_popup_entry *popups;
     uint32_t popup_count;
+    uint32_t popup_cap;
     uint32_t popup_build_stack[IMM_MAX_POPUP_DEPTH];
     uint32_t popup_build_depth;
     uint8_t had_popup_at_frame_start;
@@ -400,7 +444,7 @@ struct wui_tk_imm_impl {
     size_t internal_clip_len;
     size_t internal_clip_cap;
 
-    imm_ellipsize_slot ellipsize_cache[IMM_ELLIPSIZE_CACHE_CAP];
+    imm_ellipsize_slot *ellipsize_cache;
     uint64_t ellipsize_clock;
 };
 
@@ -417,7 +461,19 @@ wui_tk_status wui_tk_imm_i_ensure_init(wui_tk_imm_ctx *ctx);
 imm_builder_frame *wui_tk_imm_i_active_builder(const wui_tk_imm_ctx *ctx);
 float wui_tk_imm_i_px(const struct wui_tk_imm_impl *im, float logical_px);
 float wui_tk_imm_i_roundf(float v);
-wui_tk_id wui_tk_imm_i_resolve_id_b(const imm_builder_frame *bf, wui_tk_str raw);
+wui_tk_id wui_tk_imm_i_resolve_id_b(
+    const struct wui_tk_imm_impl *im,
+    const imm_builder_frame *bf,
+    wui_tk_str raw);
+void wui_tk_imm_i_rewind_builder_stacks(
+    struct wui_tk_imm_impl *im,
+    const imm_builder_frame *bf);
+void wui_tk_imm_i_current_atlas_dims(uint32_t *out_w, uint32_t *out_h);
+void wui_tk_imm_i_rescale_outer_builders(
+    struct wui_tk_imm_impl *im,
+    const wui_tk_slice *closed_slice,
+    uint32_t entry_w,
+    uint32_t entry_h);
 bool wui_tk_imm_i_is_disabled(const imm_builder_frame *bf);
 float wui_tk_imm_i_consume_next_width(imm_builder_frame *bf, float default_w);
 void wui_tk_imm_i_submit_item_raw(

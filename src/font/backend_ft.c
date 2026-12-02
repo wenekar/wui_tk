@@ -71,6 +71,8 @@ typedef struct wui_tk_ft_face {
     int32_t ref_size_px;
     int32_t applied_ppem_26;
     bool is_scalable;
+    bool ascii_gid_ready;
+    uint32_t ascii_gid[128];
 } wui_tk_ft_face;
 
 static uint16_t read_be16(const uint8_t *p) {
@@ -320,6 +322,15 @@ static uint32_t ft_be_nominal_glyph(void *be_face, uint32_t cp) {
     if (!bf || !bf->ft_face) {
         return 0u;
     }
+    if (cp < 128u) {
+        if (!bf->ascii_gid_ready) {
+            for (uint32_t i = 0u; i < 128u; i++) {
+                bf->ascii_gid[i] = (uint32_t)FT_Get_Char_Index(bf->ft_face, (FT_ULong)i);
+            }
+            bf->ascii_gid_ready = true;
+        }
+        return bf->ascii_gid[cp];
+    }
     return (uint32_t)FT_Get_Char_Index(bf->ft_face, (FT_ULong)cp);
 }
 
@@ -449,7 +460,16 @@ static void ft_ensure_os_prefs(wui_tk_ft_state *st) {
     mode = WUI_TK_FONT_AA_GRAYSCALE;
     hint_style = WUI_TK_FONT_HINT_NONE;
 #elif defined(WUI_TK_HAVE_FC_DLOPEN)
-    FcConfig *cfg = ft_fc_ensure_state(st);
+    /* Query an already-open FcConfig if present; otherwise open a temporary one and
+     * release it immediately so OS preference probing never pins Fontconfig heap. */
+    pthread_mutex_lock(&st->fc_mu);
+    FcConfig *cfg = st->fc_cfg;
+    pthread_mutex_unlock(&st->fc_mu);
+    bool own_tmp_cfg = false;
+    if (!cfg) {
+        cfg = wui_tk_fc_acquire_config();
+        own_tmp_cfg = (cfg != NULL);
+    }
     const wui_tk_fc_api *fc = wui_tk_fc_get();
     if (cfg && fc) {
         wui_tk_fc_query_lock();
@@ -536,6 +556,9 @@ static void ft_ensure_os_prefs(wui_tk_ft_state *st) {
             fc->FcPatternDestroy(pat);
         }
         wui_tk_fc_query_unlock();
+    }
+    if (own_tmp_cfg) {
+        wui_tk_fc_release_config(cfg);
     }
 #endif
     st->os_aa_mode = mode;
@@ -719,7 +742,10 @@ static bool ft_be_rasterize_glyph(wui_tk_font_system *sys, void *be_face, uint32
             }
         }
 
-        ft_ensure_os_prefs(st);
+        if (sys->hint_style == WUI_TK_FONT_HINT_AUTO ||
+            aa == WUI_TK_FONT_AA_RGB || aa == WUI_TK_FONT_AA_BGR) {
+            ft_ensure_os_prefs(st);
+        }
         uint32_t hint_style = sys->hint_style;
         if (hint_style == WUI_TK_FONT_HINT_AUTO) {
             hint_style = st->os_hint_style;
@@ -812,53 +838,18 @@ static bool ft_be_rasterize_glyph(wui_tk_font_system *sys, void *be_face, uint32
     return true;
 }
 
-#ifdef WUI_TK_HAVE_FC_DLOPEN
-static bool ft_read_file_bytes(const char *path, uint8_t **out_bytes, size_t *out_len) {
-    *out_bytes = NULL;
-    *out_len = 0u;
-    if (!path || path[0] == '\0') {
-        return false;
-    }
-    FILE *fp = fopen(path, "rb");
-    if (!fp) {
-        return false;
-    }
-    if (fseek(fp, 0, SEEK_END) != 0) {
-        fclose(fp);
-        return false;
-    }
-    long sz = ftell(fp);
-    if (sz <= 0 || (uint64_t)sz > (uint64_t)(256u * 1024u * 1024u)) {
-        fclose(fp);
-        return false;
-    }
-    if (fseek(fp, 0, SEEK_SET) != 0) {
-        fclose(fp);
-        return false;
-    }
-    uint8_t *buf = (uint8_t *)malloc((size_t)sz);
-    if (!buf) {
-        fclose(fp);
-        return false;
-    }
-    size_t got = fread(buf, 1u, (size_t)sz, fp);
-    fclose(fp);
-    if (got != (size_t)sz) {
-        free(buf);
-        return false;
-    }
-    *out_bytes = buf;
-    *out_len = got;
-    return true;
-}
-#endif
-
 static bool ft_be_find_system_font(wui_tk_font_system *sys, uint32_t cp, uint32_t weight,
-                                   bool italic, uint8_t **out_bytes, size_t *out_len,
+                                   bool italic, char *out_path, size_t out_path_cap,
                                    uint32_t *out_face_index) {
-    *out_bytes = NULL;
-    *out_len = 0u;
-    *out_face_index = 0u;
+    if (out_path && out_path_cap > 0u) {
+        out_path[0] = '\0';
+    }
+    if (out_face_index) {
+        *out_face_index = 0u;
+    }
+    if (!out_path || out_path_cap == 0u || !out_face_index) {
+        return false;
+    }
 #ifdef WUI_TK_HAVE_FC_DLOPEN
     wui_tk_ft_state *st = (wui_tk_ft_state *)sys->backend_state;
     FcConfig *cfg = ft_fc_ensure_state(st);
@@ -892,11 +883,14 @@ static bool ft_be_find_system_font(wui_tk_font_system *sys, uint32_t cp, uint32_
         FcChar8 *file = NULL;
         int idx = 0;
         FcCharSet *match_cs = NULL;
-        if (fc->FcPatternGetString(match, "file", 0, &file) == WUI_TK_FC_RESULT_MATCH && file) {
+        if (fc->FcPatternGetString(match, "file", 0, &file) == WUI_TK_FC_RESULT_MATCH &&
+            file && file[0] != '\0') {
             fc->FcPatternGetInteger(match, "index", 0, &idx);
             if (fc->FcPatternGetCharSet(match, "charset", 0, &match_cs) != WUI_TK_FC_RESULT_MATCH ||
                 !match_cs || fc->FcCharSetHasChar(match_cs, (FcChar32)cp)) {
-                if (ft_read_file_bytes((const char *)file, out_bytes, out_len)) {
+                size_t path_len = strlen((const char *)file);
+                if (path_len > 0u && path_len < out_path_cap) {
+                    memcpy(out_path, file, path_len + 1u);
                     *out_face_index = idx >= 0 ? (uint32_t)idx : 0u;
                     ok = true;
                 }
@@ -915,10 +909,6 @@ static bool ft_be_find_system_font(wui_tk_font_system *sys, uint32_t cp, uint32_
     (void)italic;
     return false;
 #endif
-}
-
-static void ft_be_free_system_font_bytes(uint8_t *bytes) {
-    free(bytes);
 }
 
 static bool ft_be_warmup_system_fonts(wui_tk_font_system *sys) {
@@ -944,7 +934,6 @@ static const wui_tk_font_backend g_wui_tk_ft_backend = {
     ft_be_shape_run,
     ft_be_rasterize_glyph,
     ft_be_find_system_font,
-    ft_be_free_system_font_bytes,
     ft_be_detect_aa_mode,
     ft_be_warmup_system_fonts
 };

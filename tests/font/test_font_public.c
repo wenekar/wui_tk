@@ -500,7 +500,13 @@ static void test_shared_begin_frame(void) {
     wui_tk_font_shared_begin_frame(0.0f);
     assert(wui_tk_font_system_get_dpr(sys) == 2.0f);
 
-    /* The scan worker calls the registered wake function once the scan finishes. */
+    /* Creation does not start a background system-font scan automatically. */
+    assert(!wui_tk_font_system_scan_is_started(sys));
+    assert(!wui_tk_font_system_scan_is_ready(sys));
+    assert(atomic_load(&wake_calls) == 0);
+
+    /* Explicit opt-in scan invokes the registered shared wake function once complete. */
+    wui_tk_font_start_system_scan(sys, NULL, NULL);
     for (int i = 0; i < 1000 && atomic_load(&wake_calls) == 0; i++) {
         thrd_sleep(&(struct timespec){ .tv_nsec = 10 * 1000 * 1000 }, NULL);
     }
@@ -569,8 +575,7 @@ static void test_repeated_sessions(void) {
 int main(int argc, char **argv) {
     (void)argc;
     test_argv0 = argv && argv[0] ? argv[0] : NULL;
-    /* Registered before anything creates the shared font system, whose creation starts the
-     * system-font scan. */
+    /* Registered before creating the shared font system so an opt-in scan invokes count_wake. */
     wui_tk_font_shared_set_wake(count_wake);
     test_done_before_init();
     assert(wui_tk_cell_font_init());

@@ -9,6 +9,7 @@
 #include "wui_tk/handle.h"
 #include "base/grow.h"
 #include "render/gpu/metal/metal_shader_source.h"
+#include "render/internal/gpu_atlas.h"
 #ifdef WUI_TK_ENABLE_CELL_GRID
 #include "render/gpu/grid_build.h"
 #include "render/internal/gpu_external.h"
@@ -53,7 +54,22 @@ typedef struct wui_tk_mtl_frame_slot {
     id<MTLBuffer> clips;
     id<MTLBuffer> waveform_draws;
     id<MTLBuffer> waveform_peaks;
+    id<MTLBuffer> atlas_upload;
 } wui_tk_mtl_frame_slot;
+
+typedef struct wui_tk_mtl_atlas_plane {
+    id<MTLTexture> texture;
+    uint64_t serial;
+    uint32_t req_w;
+    uint32_t req_h;
+    uint32_t req_fmt;
+    uint8_t *pending_buf;
+    size_t pending_cap;
+    size_t pending_bytes;
+    wui_tk_rect2i pending_rect;
+    bool pending_full;
+    bool dirty;
+} wui_tk_mtl_atlas_plane;
 
 /* An external slot holds the caller's texture and optional wait event, both retained here.
  * wait_pending stays set until a frame that samples the texture encodes the event wait. */
@@ -121,10 +137,8 @@ struct wui_tk_gpu_context {
     id<MTLTexture> fallback_white;
     id<MTLTexture> fallback_r8;
     id<MTLTexture> fallback_rgba_zero;
-    id<MTLTexture> glyph_atlas;
-    uint64_t glyph_atlas_serial;
-    id<MTLTexture> glyph_atlas_rgba;
-    uint64_t glyph_atlas_rgba_serial;
+    wui_tk_mtl_atlas_plane glyph_atlas;
+    wui_tk_mtl_atlas_plane glyph_atlas_rgba;
 
     id<MTLTexture> offscreen_tex;
     uint32_t offscreen_w;
@@ -138,8 +152,6 @@ struct wui_tk_gpu_context {
 
     wui_tk_instance *scratch_instances;
     uint32_t scratch_instances_cap;
-    wui_tk_mtl_transform_gpu *scratch_transforms;
-    uint32_t scratch_transforms_cap;
     wui_tk_xform *scratch_xforms;
     uint32_t scratch_xforms_cap;
     wui_tk_mtl_draw_batch *scratch_batches;
@@ -381,6 +393,7 @@ static void mtl_gpu_destroy(wui_tk_gpu_context *ctx) {
         [ctx->slots[i].clips release];
         [ctx->slots[i].waveform_draws release];
         [ctx->slots[i].waveform_peaks release];
+        [ctx->slots[i].atlas_upload release];
         if (ctx->slots[i].ready) {
             dispatch_release(ctx->slots[i].ready);
         }
@@ -390,8 +403,10 @@ static void mtl_gpu_destroy(wui_tk_gpu_context *ctx) {
 #ifdef WUI_TK_ENABLE_CELL_GRID
     mtl_grid_destroy(ctx);
 #endif
-    [ctx->glyph_atlas release];
-    [ctx->glyph_atlas_rgba release];
+    [ctx->glyph_atlas.texture release];
+    free(ctx->glyph_atlas.pending_buf);
+    [ctx->glyph_atlas_rgba.texture release];
+    free(ctx->glyph_atlas_rgba.pending_buf);
     [ctx->fallback_white release];
     [ctx->fallback_r8 release];
     [ctx->fallback_rgba_zero release];
@@ -403,7 +418,6 @@ static void mtl_gpu_destroy(wui_tk_gpu_context *ctx) {
 
     free(ctx->waveform_peaks);
     free(ctx->scratch_instances);
-    free(ctx->scratch_transforms);
     free(ctx->scratch_xforms);
     free(ctx->scratch_batches);
     free(ctx->scratch_waits);
@@ -457,7 +471,29 @@ bool wui_tk_gpu_idle(wui_tk_gpu_context *ctx) {
     if (!ctx) {
         return true;
     }
-    return wui_tk_gpu_completed_serial(ctx) >= ctx->submitted_serial;
+    if (wui_tk_gpu_completed_serial(ctx) < ctx->submitted_serial) {
+        return false;
+    }
+    wui_tk_gpu_collect_retirements(ctx);
+    if (!ctx->glyph_atlas.dirty && ctx->glyph_atlas.pending_buf) {
+        free(ctx->glyph_atlas.pending_buf);
+        ctx->glyph_atlas.pending_buf = NULL;
+        ctx->glyph_atlas.pending_cap = 0u;
+        ctx->glyph_atlas.pending_bytes = 0u;
+    }
+    if (!ctx->glyph_atlas_rgba.dirty && ctx->glyph_atlas_rgba.pending_buf) {
+        free(ctx->glyph_atlas_rgba.pending_buf);
+        ctx->glyph_atlas_rgba.pending_buf = NULL;
+        ctx->glyph_atlas_rgba.pending_cap = 0u;
+        ctx->glyph_atlas_rgba.pending_bytes = 0u;
+    }
+    @autoreleasepool {
+        for (uint32_t i = 0u; i < WUI_TK_MTL_FRAME_SLOTS; i++) {
+            [ctx->slots[i].atlas_upload release];
+            ctx->slots[i].atlas_upload = nil;
+        }
+    }
+    return true;
 }
 
 uint64_t wui_tk_gpu_submitted_serial(const wui_tk_gpu_context *ctx) {
@@ -771,72 +807,193 @@ bool wui_tk_gpu_is_image_valid(const wui_tk_gpu_context *ctx, wui_tk_image_handl
     return idx > 0u && idx < ctx->image_slots_cap && ctx->image_slots[idx].live;
 }
 
-static wui_tk_status sync_mtl_atlas_plane(
-    wui_tk_gpu_context *ctx, uint32_t width, uint32_t height,
-    uint32_t format, uint32_t stride_bytes, wui_tk_bytes pixels,
-    uint64_t upload_serial, id<MTLTexture> __strong *io_tex, uint64_t *io_serial) {
+static MTLPixelFormat mtl_atlas_format(uint32_t format, uint32_t *out_bpp) {
+    if (format == WUI_TK_GLYPH_ATLAS_RGBA8) {
+        *out_bpp = 4u;
+        return MTLPixelFormatRGBA8Unorm;
+    }
+    if (format == WUI_TK_GLYPH_ATLAS_BGRA8) {
+        *out_bpp = 4u;
+        return MTLPixelFormatBGRA8Unorm;
+    }
+    *out_bpp = 1u;
+    return MTLPixelFormatR8Unorm;
+}
+
+static wui_tk_rect2i mtl_clamp_atlas_rect(wui_tk_rect2i r, uint32_t width, uint32_t height) {
+    if (r.width <= 0 || r.height <= 0 || width == 0u || height == 0u) {
+        return wui_tk_rect2i_make(0, 0, 0, 0);
+    }
+    int64_t x0 = r.x;
+    int64_t y0 = r.y;
+    int64_t x1 = (int64_t)r.x + (int64_t)r.width;
+    int64_t y1 = (int64_t)r.y + (int64_t)r.height;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > (int64_t)width) x1 = (int64_t)width;
+    if (y1 > (int64_t)height) y1 = (int64_t)height;
+    if (x1 <= x0 || y1 <= y0) {
+        return wui_tk_rect2i_make(0, 0, 0, 0);
+    }
+    return wui_tk_rect2i_make((int32_t)x0, (int32_t)y0, (int32_t)(x1 - x0), (int32_t)(y1 - y0));
+}
+
+static size_t mtl_align_up_16(size_t value) {
+    return (value + 15u) & ~(size_t)15u;
+}
+
+static wui_tk_status stage_mtl_atlas_plane(
+    wui_tk_mtl_atlas_plane *plane,
+    uint32_t width, uint32_t height, uint32_t format, uint32_t stride_bytes,
+    wui_tk_bytes pixels, uint64_t upload_serial,
+    bool has_dirty, wui_tk_rect2i dirty_rect, uint32_t dirty_flags, uint64_t base_serial) {
     if (pixels.len == 0u || !pixels.data) {
         return WUI_TK_OK;
     }
-    if (*io_tex && *io_serial == upload_serial &&
-        (*io_tex).width == width && (*io_tex).height == height) {
+    uint32_t bpp = 1u;
+    MTLPixelFormat fmt = mtl_atlas_format(format, &bpp);
+    if ((plane->texture != nil || plane->dirty) &&
+        plane->serial == upload_serial &&
+        plane->req_w == width &&
+        plane->req_h == height &&
+        plane->req_fmt == format) {
         return WUI_TK_OK;
     }
-    MTLPixelFormat fmt = MTLPixelFormatR8Unorm;
-    uint32_t bpp = 1u;
-    if (format == WUI_TK_GLYPH_ATLAS_RGBA8) {
-        fmt = MTLPixelFormatRGBA8Unorm;
-        bpp = 4u;
-    } else if (format == WUI_TK_GLYPH_ATLAS_BGRA8) {
-        fmt = MTLPixelFormatBGRA8Unorm;
-        bpp = 4u;
+
+    size_t full_row_bytes = (size_t)width * (size_t)bpp;
+    if (height > 0u && full_row_bytes > SIZE_MAX / (size_t)height) {
+        return WUI_TK_ERR_OVERFLOW;
     }
-    id<MTLTexture> tex = new_sampled_texture(ctx->device, fmt, width, height);
-    if (!tex) {
-        return WUI_TK_ERR_OUT_OF_MEMORY;
+
+    wui_tk_rect2i full_rect = wui_tk_rect2i_make(0, 0, (int32_t)width, (int32_t)height);
+    wui_tk_rect2i clamped = has_dirty ? mtl_clamp_atlas_rect(dirty_rect, width, height)
+                                      : wui_tk_rect2i_make(0, 0, 0, 0);
+    bool rect_valid = has_dirty &&
+                      (dirty_flags & WUI_TK_ATLAS_DIRTY_FULL) == 0u &&
+                      clamped.width > 0 && clamped.height > 0;
+    bool existing_matches = plane->texture != nil &&
+                            plane->texture.width == (NSUInteger)width &&
+                            plane->texture.height == (NSUInteger)height &&
+                            plane->texture.pixelFormat == fmt;
+    bool can_merge_pending = plane->dirty &&
+                             plane->req_w == width &&
+                             plane->req_h == height &&
+                             plane->req_fmt == format;
+    bool serial_contiguous = (base_serial == 0u || plane->serial >= base_serial);
+
+    wui_tk_rect2i upload_rect = full_rect;
+    bool is_full = true;
+    if (can_merge_pending) {
+        if (!plane->pending_full && rect_valid && serial_contiguous) {
+            upload_rect = wui_tk_rect2i_union(plane->pending_rect, clamped);
+            is_full = false;
+        }
+    } else if (existing_matches && rect_valid && serial_contiguous) {
+        upload_rect = clamped;
+        is_full = false;
     }
-    size_t row_bytes = (size_t)width * (size_t)bpp;
-    size_t stride = stride_bytes >= row_bytes ? (size_t)stride_bytes : row_bytes;
-    [tex replaceRegion:MTLRegionMake2D(0u, 0u, width, height)
-           mipmapLevel:0u withBytes:pixels.data bytesPerRow:stride];
-    @autoreleasepool {
-        [*io_tex release];
+
+    size_t copy_row_bytes = (size_t)upload_rect.width * (size_t)bpp;
+    size_t total = copy_row_bytes * (size_t)upload_rect.height;
+    if (total > plane->pending_cap) {
+        uint8_t *next = (uint8_t *)realloc(plane->pending_buf, total);
+        if (!next) {
+            return WUI_TK_ERR_OUT_OF_MEMORY;
+        }
+        plane->pending_buf = next;
+        plane->pending_cap = total;
     }
-    *io_tex = tex;
-    *io_serial = upload_serial;
+
+    size_t src_stride = stride_bytes >= full_row_bytes ? (size_t)stride_bytes : full_row_bytes;
+    size_t x_byte_off = (size_t)upload_rect.x * (size_t)bpp;
+    for (int32_t row = 0; row < upload_rect.height; row++) {
+        size_t src_off = (size_t)(upload_rect.y + row) * src_stride + x_byte_off;
+        uint8_t *dst_row = plane->pending_buf + (size_t)row * copy_row_bytes;
+        if (src_off + copy_row_bytes <= pixels.len) {
+            memcpy(dst_row, pixels.data + src_off, copy_row_bytes);
+        } else if (src_off < pixels.len) {
+            size_t avail = pixels.len - src_off;
+            memcpy(dst_row, pixels.data + src_off, avail);
+            memset(dst_row + avail, 0, copy_row_bytes - avail);
+        } else {
+            memset(dst_row, 0, copy_row_bytes);
+        }
+    }
+
+    plane->pending_bytes = total;
+    plane->pending_rect = upload_rect;
+    plane->pending_full = is_full;
+    plane->req_w = width;
+    plane->req_h = height;
+    plane->req_fmt = format;
+    plane->serial = upload_serial;
+    plane->dirty = true;
     return WUI_TK_OK;
 }
 
-wui_tk_status wui_tk_gpu_sync_glyph_atlas(
-    wui_tk_gpu_context *ctx, const wui_tk_glyph_atlas_view *atlas) {
+wui_tk_status wui_tk_gpu_sync_glyph_atlas_dirty(
+    wui_tk_gpu_context *ctx,
+    const wui_tk_glyph_atlas_view *atlas,
+    const wui_tk_gpu_atlas_dirty *dirty) {
     if (!ctx) {
         return WUI_TK_ERR_INVALID_ARG;
     }
     if (!atlas || atlas->width == 0u || atlas->height == 0u) {
         return WUI_TK_OK;
     }
-    wui_tk_status st = sync_mtl_atlas_plane(
-        ctx, atlas->width, atlas->height, atlas->format, atlas->stride_bytes,
-        atlas->pixels, atlas->upload_serial, &ctx->glyph_atlas, &ctx->glyph_atlas_serial);
+
+    bool has_dirty = (dirty != NULL);
+    wui_tk_status st = stage_mtl_atlas_plane(
+        &ctx->glyph_atlas,
+        atlas->width, atlas->height, atlas->format, atlas->stride_bytes,
+        atlas->pixels, atlas->upload_serial,
+        has_dirty,
+        has_dirty ? dirty->r8_rect : wui_tk_rect2i_make(0, 0, 0, 0),
+        has_dirty ? dirty->r8_flags : (uint32_t)WUI_TK_ATLAS_DIRTY_FULL,
+        has_dirty ? dirty->r8_base_serial : 0u);
     if (st != WUI_TK_OK) {
         return st;
     }
+
+    uint64_t rgba_serial = has_dirty ? dirty->rgba8_serial : atlas->upload_serial;
     if (atlas->rgba8_pixels.len > 0u && atlas->rgba8_pixels.data) {
         uint32_t rgba_fmt = atlas->rgba8_format != 0u
             ? atlas->rgba8_format
             : (uint32_t)WUI_TK_GLYPH_ATLAS_RGBA8;
-        st = sync_mtl_atlas_plane(
-            ctx, atlas->width, atlas->height, rgba_fmt, atlas->rgba8_stride_bytes,
-            atlas->rgba8_pixels, atlas->upload_serial,
-            &ctx->glyph_atlas_rgba, &ctx->glyph_atlas_rgba_serial);
+        st = stage_mtl_atlas_plane(
+            &ctx->glyph_atlas_rgba,
+            atlas->width, atlas->height, rgba_fmt, atlas->rgba8_stride_bytes,
+            atlas->rgba8_pixels, rgba_serial,
+            has_dirty,
+            has_dirty ? dirty->rgba8_rect : wui_tk_rect2i_make(0, 0, 0, 0),
+            has_dirty ? dirty->rgba8_flags : (uint32_t)WUI_TK_ATLAS_DIRTY_FULL,
+            has_dirty ? dirty->rgba8_base_serial : 0u);
     } else if (atlas->format != WUI_TK_GLYPH_ATLAS_R8 &&
                atlas->pixels.len > 0u && atlas->pixels.data) {
-        st = sync_mtl_atlas_plane(
-            ctx, atlas->width, atlas->height, atlas->format, atlas->stride_bytes,
-            atlas->pixels, atlas->upload_serial,
-            &ctx->glyph_atlas_rgba, &ctx->glyph_atlas_rgba_serial);
+        st = stage_mtl_atlas_plane(
+            &ctx->glyph_atlas_rgba,
+            atlas->width, atlas->height, atlas->format, atlas->stride_bytes,
+            atlas->pixels, rgba_serial,
+            has_dirty,
+            has_dirty ? dirty->rgba8_rect : wui_tk_rect2i_make(0, 0, 0, 0),
+            has_dirty ? dirty->rgba8_flags : (uint32_t)WUI_TK_ATLAS_DIRTY_FULL,
+            has_dirty ? dirty->rgba8_base_serial : 0u);
+    } else {
+        /* Retire any prior RGBA8 texture when the atlas resets back to R8-only storage. */
+        if (ctx->glyph_atlas_rgba.texture != nil) {
+            retire_mtl_objects(ctx, ctx->glyph_atlas_rgba.texture, nil);
+            ctx->glyph_atlas_rgba.texture = nil;
+        }
+        ctx->glyph_atlas_rgba.dirty = false;
+        ctx->glyph_atlas_rgba.pending_bytes = 0u;
+        ctx->glyph_atlas_rgba.serial = 0u;
     }
     return st;
+}
+
+wui_tk_status wui_tk_gpu_sync_glyph_atlas(
+    wui_tk_gpu_context *ctx, const wui_tk_glyph_atlas_view *atlas) {
+    return wui_tk_gpu_sync_glyph_atlas_dirty(ctx, atlas, NULL);
 }
 
 wui_tk_status wui_tk_gpu_upload_waveform_peaks(
@@ -958,7 +1115,8 @@ static uint8_t find_texture_slot(
  * from sampling a dynamic image that took the same slot. Returns false when scratch storage
  * cannot grow. */
 static bool resolve_scene_textures(
-    wui_tk_gpu_context *ctx, uint32_t inst_count, uint64_t serial,
+    wui_tk_gpu_context *ctx, const wui_tk_instance *src_insts, wui_tk_instance *dst_insts,
+    uint32_t inst_count, bool may_have_textured, uint64_t serial,
     uint32_t *out_batch_count, uint32_t *out_wait_count) {
     bool slot_locked[WUI_TK_MTL_TEXTURE_ARRAY_COUNT];
     uint32_t batch_count = 0u;
@@ -967,8 +1125,14 @@ static bool resolve_scene_textures(
     if (!batch) {
         return false;
     }
+    if (!may_have_textured) {
+        batch->instance_count = inst_count;
+        *out_batch_count = batch_count;
+        *out_wait_count = 0u;
+        return true;
+    }
     for (uint32_t i = 0u; i < inst_count; i++) {
-        wui_tk_instance *inst = &ctx->scratch_instances[i];
+        const wui_tk_instance *inst = &src_insts[i];
         if (wui_tk_unpack_primitive_kind(inst->kind_and_corners) != WUI_TK_PRIM_TEXTURED ||
             inst->anim_duration_ms != 0u) {
             continue;
@@ -999,13 +1163,118 @@ static bool resolve_scene_textures(
                 img->wait_queued_serial = serial;
             }
         }
-        inst->easing_and_texture = wui_tk_pack_easing_and_texture(
+        dst_insts[i].easing_and_texture = wui_tk_pack_easing_and_texture(
             wui_tk_unpack_easing(inst->easing_and_texture), resolved);
     }
     batch->instance_count = inst_count - batch->first_instance;
     *out_batch_count = batch_count;
     *out_wait_count = wait_count;
     return true;
+}
+
+static bool prepare_mtl_atlas_uploads(
+    wui_tk_gpu_context *ctx, wui_tk_mtl_frame_slot *slot,
+    size_t *out_r8_off, size_t *out_rgba_off, bool *out_any) {
+    *out_r8_off = 0u;
+    *out_rgba_off = 0u;
+    *out_any = false;
+
+    wui_tk_mtl_atlas_plane *planes[2] = { &ctx->glyph_atlas, &ctx->glyph_atlas_rgba };
+    size_t offsets[2] = { 0u, 0u };
+    size_t total = 0u;
+    for (uint32_t i = 0u; i < 2u; i++) {
+        wui_tk_mtl_atlas_plane *p = planes[i];
+        if (!p->dirty || !p->pending_buf || p->pending_bytes == 0u) {
+            p->dirty = false;
+            continue;
+        }
+        total = mtl_align_up_16(total);
+        offsets[i] = total;
+        if (p->pending_bytes > SIZE_MAX - total) {
+            return false;
+        }
+        total += p->pending_bytes;
+    }
+    if (total == 0u) {
+        return true;
+    }
+
+    for (uint32_t i = 0u; i < 2u; i++) {
+        wui_tk_mtl_atlas_plane *p = planes[i];
+        if (!p->dirty) {
+            continue;
+        }
+        uint32_t bpp = 1u;
+        MTLPixelFormat fmt = mtl_atlas_format(p->req_fmt, &bpp);
+        if (!p->texture ||
+            p->texture.width != (NSUInteger)p->req_w ||
+            p->texture.height != (NSUInteger)p->req_h ||
+            p->texture.pixelFormat != fmt) {
+            id<MTLTexture> tex = new_sampled_texture(ctx->device, fmt, p->req_w, p->req_h);
+            if (!tex) {
+                return false;
+            }
+            retire_mtl_objects(ctx, p->texture, nil);
+            p->texture = tex;
+        }
+    }
+
+    id<MTLBuffer> up = ensure_shared_buffer(ctx->device, &slot->atlas_upload, total);
+    if (!up) {
+        return false;
+    }
+    uint8_t *dst = (uint8_t *)up.contents;
+    for (uint32_t i = 0u; i < 2u; i++) {
+        wui_tk_mtl_atlas_plane *p = planes[i];
+        if (p->dirty) {
+            memcpy(dst + offsets[i], p->pending_buf, p->pending_bytes);
+        }
+    }
+    *out_r8_off = offsets[0];
+    *out_rgba_off = offsets[1];
+    *out_any = true;
+    return true;
+}
+
+static void encode_mtl_atlas_uploads(
+    wui_tk_gpu_context *ctx, wui_tk_mtl_frame_slot *slot, id<MTLCommandBuffer> cb,
+    size_t r8_off, size_t rgba_off) {
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    if (!blit) {
+        return;
+    }
+    wui_tk_mtl_atlas_plane *planes[2] = { &ctx->glyph_atlas, &ctx->glyph_atlas_rgba };
+    size_t offsets[2] = { r8_off, rgba_off };
+    for (uint32_t i = 0u; i < 2u; i++) {
+        wui_tk_mtl_atlas_plane *p = planes[i];
+        if (!p->dirty || !p->texture) {
+            continue;
+        }
+        uint32_t bpp = 1u;
+        (void)mtl_atlas_format(p->req_fmt, &bpp);
+        NSUInteger rw = (NSUInteger)p->pending_rect.width;
+        NSUInteger rh = (NSUInteger)p->pending_rect.height;
+        NSUInteger row_bytes = rw * (NSUInteger)bpp;
+        [blit copyFromBuffer:slot->atlas_upload
+                sourceOffset:offsets[i]
+           sourceBytesPerRow:row_bytes
+         sourceBytesPerImage:row_bytes * rh
+                  sourceSize:MTLSizeMake(rw, rh, 1u)
+                   toTexture:p->texture
+            destinationSlice:0u
+            destinationLevel:0u
+           destinationOrigin:MTLOriginMake((NSUInteger)p->pending_rect.x,
+                                           (NSUInteger)p->pending_rect.y, 0u)];
+        if (p->pending_cap > 65536u) {
+            free(p->pending_buf);
+            p->pending_buf = NULL;
+            p->pending_cap = 0u;
+        }
+        p->pending_bytes = 0u;
+        p->pending_full = false;
+        p->dirty = false;
+    }
+    [blit endEncoding];
 }
 
 static wui_tk_status render_into_texture(
@@ -1016,73 +1285,117 @@ static wui_tk_status render_into_texture(
     uint64_t serial = ctx->next_serial++;
     wui_tk_mtl_frame_slot *slot = &ctx->slots[serial % WUI_TK_MTL_FRAME_SLOTS];
     dispatch_semaphore_wait(slot->ready, DISPATCH_TIME_FOREVER);
+    if (slot->atlas_upload && slot->atlas_upload.length > 65536u) {
+        [slot->atlas_upload release];
+        slot->atlas_upload = nil;
+    }
     wui_tk_gpu_collect_retirements(ctx);
 
-    uint32_t inst_count = scene->instance_count;
-    if (inst_count > 0u) {
-        if (!WUI_TK_GROW(ctx->scratch_instances, ctx->scratch_instances_cap, inst_count)) {
-            dispatch_semaphore_signal(slot->ready);
-            return WUI_TK_ERR_OUT_OF_MEMORY;
-        }
-        memcpy(ctx->scratch_instances, scene->instances, (size_t)inst_count * sizeof(wui_tk_instance));
-    }
-
-    uint32_t xform_count = scene->xform_count > 0u ? scene->xform_count : 1u;
-    if (!WUI_TK_GROW(ctx->scratch_xforms, ctx->scratch_xforms_cap, xform_count)) {
+    size_t atlas_r8_off = 0u;
+    size_t atlas_rgba_off = 0u;
+    bool has_atlas_uploads = false;
+    if (!prepare_mtl_atlas_uploads(ctx, slot, &atlas_r8_off, &atlas_rgba_off, &has_atlas_uploads)) {
         dispatch_semaphore_signal(slot->ready);
         return WUI_TK_ERR_OUT_OF_MEMORY;
     }
-    if (scene->xform_count > 0u) {
-        memcpy(ctx->scratch_xforms, scene->xforms, (size_t)xform_count * sizeof(wui_tk_xform));
-    } else {
-        ctx->scratch_xforms[0] = wui_tk_xform_identity();
+
+    uint32_t inst_count = scene->instance_count;
+    uint32_t xform_count = scene->xform_count > 0u ? scene->xform_count : 1u;
+
+    size_t inst_bytes = (inst_count > 0u ? (size_t)inst_count : 1u) * sizeof(wui_tk_instance);
+    id<MTLBuffer> inst_buf = ensure_shared_buffer(ctx->device, &slot->instances, inst_bytes);
+    if (!inst_buf) {
+        dispatch_semaphore_signal(slot->ready);
+        return WUI_TK_ERR_OUT_OF_MEMORY;
     }
 
+    wui_tk_xform identity_xf = wui_tk_xform_identity();
+    const wui_tk_xform *src_xforms = NULL;
+    uint32_t batch_count = 0u;
+    uint32_t wait_count = 0u;
+
     if (ctx->late_latch_fn) {
+        if (inst_count > 0u) {
+            if (!WUI_TK_GROW(ctx->scratch_instances, ctx->scratch_instances_cap, inst_count)) {
+                dispatch_semaphore_signal(slot->ready);
+                return WUI_TK_ERR_OUT_OF_MEMORY;
+            }
+            memcpy(ctx->scratch_instances, scene->instances,
+                   (size_t)inst_count * sizeof(wui_tk_instance));
+        }
+        if (!WUI_TK_GROW(ctx->scratch_xforms, ctx->scratch_xforms_cap, xform_count)) {
+            dispatch_semaphore_signal(slot->ready);
+            return WUI_TK_ERR_OUT_OF_MEMORY;
+        }
+        if (scene->xform_count > 0u) {
+            memcpy(ctx->scratch_xforms, scene->xforms, (size_t)xform_count * sizeof(wui_tk_xform));
+        } else {
+            ctx->scratch_xforms[0] = identity_xf;
+        }
+
         wui_tk_scene mut = *scene;
         mut.instances = inst_count > 0u ? ctx->scratch_instances : NULL;
         mut.xforms = ctx->scratch_xforms;
         mut.xform_count = xform_count;
         ctx->late_latch_fn(ctx->late_latch_user, &mut, frame_time_ms);
-    }
 
-    uint32_t batch_count = 0u;
-    uint32_t wait_count = 0u;
-    if (!resolve_scene_textures(ctx, inst_count, serial, &batch_count, &wait_count)) {
-        dispatch_semaphore_signal(slot->ready);
-        return WUI_TK_ERR_OUT_OF_MEMORY;
-    }
-
-    size_t inst_bytes = (inst_count > 0u ? (size_t)inst_count : 1u) * sizeof(wui_tk_instance);
-    id<MTLBuffer> inst_buf = ensure_shared_buffer(ctx->device, &slot->instances, inst_bytes);
-    if (inst_count > 0u) {
-        memcpy(inst_buf.contents, ctx->scratch_instances, inst_bytes);
+        if (!resolve_scene_textures(
+                ctx, ctx->scratch_instances, ctx->scratch_instances,
+                inst_count, inst_count > 0u, serial, &batch_count, &wait_count)) {
+            dispatch_semaphore_signal(slot->ready);
+            return WUI_TK_ERR_OUT_OF_MEMORY;
+        }
+        if (inst_count > 0u) {
+            memcpy(inst_buf.contents, ctx->scratch_instances, inst_bytes);
+        } else {
+            memset(inst_buf.contents, 0, sizeof(wui_tk_instance));
+        }
+        src_xforms = ctx->scratch_xforms;
     } else {
-        memset(inst_buf.contents, 0, sizeof(wui_tk_instance));
+        src_xforms = scene->xform_count > 0u ? scene->xforms : &identity_xf;
+        if (inst_count > 0u) {
+            memcpy(inst_buf.contents, scene->instances, inst_bytes);
+        } else {
+            memset(inst_buf.contents, 0, sizeof(wui_tk_instance));
+        }
+        bool may_have_textured = inst_count > 0u &&
+            ((scene->scene_flags & WUI_TK_SCENE_FLAG_TEX_COUNT_VALID) == 0u ||
+             scene->textured_instance_count > 0u);
+        if (!resolve_scene_textures(
+                ctx, scene->instances, (wui_tk_instance *)inst_buf.contents,
+                inst_count, may_have_textured, serial, &batch_count, &wait_count)) {
+            dispatch_semaphore_signal(slot->ready);
+            return WUI_TK_ERR_OUT_OF_MEMORY;
+        }
     }
 
-    if (!WUI_TK_GROW(ctx->scratch_transforms, ctx->scratch_transforms_cap, xform_count)) {
+    size_t tf_bytes = (size_t)xform_count * sizeof(wui_tk_mtl_transform_gpu);
+    id<MTLBuffer> tf_buf = ensure_shared_buffer(ctx->device, &slot->transforms, tf_bytes);
+    if (!tf_buf) {
         dispatch_semaphore_signal(slot->ready);
         return WUI_TK_ERR_OUT_OF_MEMORY;
     }
+    wui_tk_mtl_transform_gpu *dst_tf = (wui_tk_mtl_transform_gpu *)tf_buf.contents;
     for (uint32_t i = 0u; i < xform_count; i++) {
-        wui_tk_xform xf = ctx->scratch_xforms[i];
-        float a = 1.0f + xf.xx;
-        float b = xf.xy;
-        float c = xf.yx;
-        float d = 1.0f + xf.yy;
-        float sx = sqrtf(a * a + c * c);
-        float sy = sqrtf(b * b + d * d);
-        float min_scale = sx < sy ? sx : sy;
-        if (min_scale < 0.001f) min_scale = 0.001f;
-        ctx->scratch_transforms[i] = (wui_tk_mtl_transform_gpu){
+        wui_tk_xform xf = src_xforms[i];
+        float min_scale = 1.0f;
+        if (xf.xx != 0.0f || xf.xy != 0.0f || xf.yx != 0.0f || xf.yy != 0.0f) {
+            float a = 1.0f + xf.xx;
+            float b = xf.xy;
+            float c = xf.yx;
+            float d = 1.0f + xf.yy;
+            float sx = sqrtf(a * a + c * c);
+            float sy = sqrtf(b * b + d * d);
+            min_scale = sx < sy ? sx : sy;
+            if (min_scale < 0.001f) {
+                min_scale = 0.001f;
+            }
+        }
+        dst_tf[i] = (wui_tk_mtl_transform_gpu){
             .mat = { xf.xx, xf.xy, xf.yx, xf.yy },
             .extra = { xf.dx, xf.dy, wui_tk_xform_opacity(xf), min_scale },
         };
     }
-    size_t tf_bytes = (size_t)xform_count * sizeof(wui_tk_mtl_transform_gpu);
-    id<MTLBuffer> tf_buf = ensure_shared_buffer(ctx->device, &slot->transforms, tf_bytes);
-    memcpy(tf_buf.contents, ctx->scratch_transforms, tf_bytes);
 
     uint32_t clip_count = scene->clip_count > 0u ? scene->clip_count : 1u;
     size_t clip_bytes = (size_t)clip_count * sizeof(wui_tk_clip_rect);
@@ -1127,6 +1440,9 @@ static wui_tk_status render_into_texture(
         (double)clear.b / 255.0, (double)clear.a / 255.0);
 
     id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
+    if (has_atlas_uploads) {
+        encode_mtl_atlas_uploads(ctx, slot, cb, atlas_r8_off, atlas_rgba_off);
+    }
     for (uint32_t w = 0u; w < wait_count; w++) {
         wui_tk_mtl_image_slot *img = &ctx->image_slots[ctx->scratch_waits[w]];
         [cb encodeWaitForEvent:img->wait_event value:img->wait_event_value];
@@ -1152,8 +1468,8 @@ static wui_tk_status render_into_texture(
         [enc setFragmentBuffer:wf_buf offset:0u atIndex:1u];
         [enc setFragmentBuffer:peak_buf offset:0u atIndex:2u];
         [enc setFragmentBytes:&push length:sizeof(push) atIndex:3u];
-        [enc setFragmentTexture:(ctx->glyph_atlas ? ctx->glyph_atlas : ctx->fallback_r8) atIndex:0u];
-        [enc setFragmentTexture:(ctx->glyph_atlas_rgba ? ctx->glyph_atlas_rgba : ctx->fallback_rgba_zero) atIndex:33u];
+        [enc setFragmentTexture:(ctx->glyph_atlas.texture ? ctx->glyph_atlas.texture : ctx->fallback_r8) atIndex:0u];
+        [enc setFragmentTexture:(ctx->glyph_atlas_rgba.texture ? ctx->glyph_atlas_rgba.texture : ctx->fallback_rgba_zero) atIndex:33u];
         [enc setFragmentSamplerState:ctx->linear_sampler atIndex:0u];
         /* [[instance_id]] includes the base instance, so each batch reads its own instances. */
         for (uint32_t b = 0u; b < batch_count; b++) {

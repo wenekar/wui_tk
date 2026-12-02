@@ -26,6 +26,10 @@ extern "C" {
 #define WUI_TK_MAX_TRANSFORMS 256u
 #define WUI_TK_MAX_CLIP_RECTS 256u
 
+/* Bit in wui_tk_scene.scene_flags and wui_tk_slice.scene_flags indicating that
+ * textured_instance_count accurately counts every WUI_TK_PRIM_TEXTURED instance. */
+#define WUI_TK_SCENE_FLAG_TEX_COUNT_VALID 1u
+
 /* Analytic or sampled GPU primitive kind packed into wui_tk_instance.kind_and_corners. */
 typedef enum wui_tk_primitive_kind {
     WUI_TK_PRIM_SOLID_RECT = 0,
@@ -333,6 +337,8 @@ typedef struct wui_tk_slice {
     uint32_t current_xform_slot;
 
     wui_tk_damage damage;
+    uint32_t textured_instance_count;
+    uint32_t scene_flags;
     uint8_t dirty;
     uint8_t overflow;
     uint8_t reserved[2];
@@ -387,6 +393,8 @@ typedef struct wui_tk_scene {
     uint32_t current_xform_slot;
 
     wui_tk_damage damage;
+    uint32_t textured_instance_count;
+    uint32_t scene_flags;
     uint8_t overflow;
     uint8_t reserved[3];
 

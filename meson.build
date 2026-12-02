@@ -32,6 +32,21 @@ strict_c_args = cc.get_supported_arguments(
 )
 add_project_arguments(strict_c_args, language: project_languages)
 
+section_c_args = cc.get_supported_arguments(
+    '-ffunction-sections',
+    '-fdata-sections',
+)
+add_project_arguments(section_c_args, language: project_languages)
+
+if system == 'darwin'
+    section_link_args = cc.get_supported_link_arguments('-Wl,-dead_strip')
+elif cc.get_id() != 'msvc'
+    section_link_args = cc.get_supported_link_arguments('-Wl,--gc-sections')
+else
+    section_link_args = []
+endif
+add_project_link_arguments(section_link_args, language: project_languages)
+
 if system == 'darwin'
     # accesskit-c links -lobjc and -lc++, and an executable that reaches it
     # through both the UI and a host library gets them twice on its link

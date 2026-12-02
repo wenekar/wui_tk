@@ -12,7 +12,7 @@
 
 static _Thread_local hb_buffer_t *shape_buffer;
 
-#define RASTER_CACHE_INIT 1024u
+#define RASTER_CACHE_INIT 256u
 
 struct raster_entry {
     FT_BitmapGlyph glyph;

@@ -222,6 +222,15 @@ static size_t imm_w_hit_test_line_x(
     if (wui_tk_str_is_empty(line) || click_x <= line_origin_x) {
         return 0u;
     }
+    wui_tk_font_system *fonts = wui_tk_font_shared_system_peek();
+    if (fonts) {
+        size_t byte_off = 0u;
+        if (wui_tk_font_hit_test_x(
+                fonts, (uint32_t)role, font_px, line, click_x - line_origin_x,
+                &byte_off, NULL) == WUI_TK_OK) {
+            return wui_tk_utf8_clamp_boundary(line, byte_off);
+        }
+    }
     size_t prev_off = 0u;
     float prev_w = 0.0f;
     while (prev_off < line.len) {
@@ -649,52 +658,58 @@ wui_tk_str wui_tk_imm_ellipsize_middle(
     }
 
     if (im) {
-        int64_t width_half = (int64_t)llround((double)max_width * 2.0);
-        uint64_t h = imm_i_hash_str(WUI_TK_FNV1A64_BASIS, text);
-        h ^= (uint64_t)role * 0x9E3779B97F4A7C15ULL;
-        uint32_t fbits = 0u;
-        memcpy(&fbits, &font_px, sizeof(fbits));
-        h ^= ((uint64_t)fbits << 17) ^ (uint64_t)width_half;
+        if (!im->ellipsize_cache) {
+            im->ellipsize_cache = (imm_ellipsize_slot *)calloc(
+                IMM_ELLIPSIZE_CACHE_CAP, sizeof(imm_ellipsize_slot));
+        }
+        if (im->ellipsize_cache) {
+            int64_t width_half = (int64_t)llround((double)max_width * 2.0);
+            uint64_t h = imm_i_hash_str(WUI_TK_FNV1A64_BASIS, text);
+            h ^= (uint64_t)role * 0x9E3779B97F4A7C15ULL;
+            uint32_t fbits = 0u;
+            memcpy(&fbits, &font_px, sizeof(fbits));
+            h ^= ((uint64_t)fbits << 17) ^ (uint64_t)width_half;
 
-        uint32_t slot_base = (uint32_t)(h % (IMM_ELLIPSIZE_CACHE_CAP / 2u)) * 2u;
-        for (uint32_t w = 0u; w < 2u; w++) {
-            imm_ellipsize_slot *sl = &im->ellipsize_cache[slot_base + w];
-            if (sl->hash == h && sl->role == role && sl->font_px == font_px &&
-                sl->width_half_px == width_half && sl->input_len == text.len &&
-                (text.len == 0u || (sl->input && memcmp(sl->input, text.data, text.len) == 0))) {
-                sl->last_used = ++im->ellipsize_clock;
-                return wui_tk_arena_dup_str(dst_arena, wui_tk_str_from(sl->output, sl->output_len));
+            uint32_t slot_base = (uint32_t)(h % (IMM_ELLIPSIZE_CACHE_CAP / 2u)) * 2u;
+            for (uint32_t w = 0u; w < 2u; w++) {
+                imm_ellipsize_slot *sl = &im->ellipsize_cache[slot_base + w];
+                if (sl->hash == h && sl->role == role && sl->font_px == font_px &&
+                    sl->width_half_px == width_half && sl->input_len == text.len &&
+                    (text.len == 0u || (sl->input && memcmp(sl->input, text.data, text.len) == 0))) {
+                    sl->last_used = ++im->ellipsize_clock;
+                    return wui_tk_arena_dup_str(dst_arena, wui_tk_str_from(sl->output, sl->output_len));
+                }
             }
-        }
 
-        bool fits = true;
-        wui_tk_str computed = imm_w_compute_ellipsized(role, font_px, text, max_width, dst_arena, &fits);
-        imm_ellipsize_slot *sl0 = &im->ellipsize_cache[slot_base];
-        imm_ellipsize_slot *sl1 = &im->ellipsize_cache[slot_base + 1u];
-        imm_ellipsize_slot *victim = (sl0->last_used <= sl1->last_used) ? sl0 : sl1;
+            bool fits = true;
+            wui_tk_str computed = imm_w_compute_ellipsized(role, font_px, text, max_width, dst_arena, &fits);
+            imm_ellipsize_slot *sl0 = &im->ellipsize_cache[slot_base];
+            imm_ellipsize_slot *sl1 = &im->ellipsize_cache[slot_base + 1u];
+            imm_ellipsize_slot *victim = (sl0->last_used <= sl1->last_used) ? sl0 : sl1;
 
-        char *in_copy = (char *)realloc(victim->input, text.len + 1u);
-        char *out_copy = (char *)realloc(victim->output, computed.len + 1u);
-        if (in_copy && out_copy) {
-            if (text.len > 0u) memcpy(in_copy, text.data, text.len);
-            in_copy[text.len] = '\0';
-            if (computed.len > 0u) memcpy(out_copy, computed.data, computed.len);
-            out_copy[computed.len] = '\0';
-            victim->hash = h;
-            victim->role = role;
-            victim->font_px = font_px;
-            victim->width_half_px = width_half;
-            victim->fits = fits;
-            victim->input = in_copy;
-            victim->input_len = text.len;
-            victim->output = out_copy;
-            victim->output_len = computed.len;
-            victim->last_used = ++im->ellipsize_clock;
-        } else {
-            if (in_copy) victim->input = in_copy;
-            if (out_copy) victim->output = out_copy;
+            char *in_copy = (char *)realloc(victim->input, text.len + 1u);
+            char *out_copy = (char *)realloc(victim->output, computed.len + 1u);
+            if (in_copy && out_copy) {
+                if (text.len > 0u) memcpy(in_copy, text.data, text.len);
+                in_copy[text.len] = '\0';
+                if (computed.len > 0u) memcpy(out_copy, computed.data, computed.len);
+                out_copy[computed.len] = '\0';
+                victim->hash = h;
+                victim->role = role;
+                victim->font_px = font_px;
+                victim->width_half_px = width_half;
+                victim->fits = fits;
+                victim->input = in_copy;
+                victim->input_len = text.len;
+                victim->output = out_copy;
+                victim->output_len = computed.len;
+                victim->last_used = ++im->ellipsize_clock;
+            } else {
+                if (in_copy) victim->input = in_copy;
+                if (out_copy) victim->output = out_copy;
+            }
+            return computed;
         }
-        return computed;
     }
 
     return imm_w_compute_ellipsized(role, font_px, text, max_width, dst_arena, NULL);
@@ -847,7 +862,7 @@ static bool imm_w_button_impl(wui_tk_imm_ctx *ctx, wui_tk_str label, wui_tk_vec2
     float h = size.y > 0.0f ? size.y : standard_h;
 
     wui_tk_rect2f rect = wui_tk_rect2f_make(bf->cursor.x, bf->cursor.y, w, h);
-    wui_tk_id id = wui_tk_imm_i_resolve_id_b(bf, label);
+    wui_tk_id id = wui_tk_imm_i_resolve_id_b(im, bf, label);
     wui_tk_imm_i_submit_item_raw(im, bf, rect, id, WUI_TK_CURSOR_HAND, true);
 
     bool hovered = wui_tk_imm_i_item_hovered(im, bf, id, false);
@@ -905,7 +920,7 @@ bool wui_tk_imm_icon_button(
     wui_tk_imm_push_id(ctx, !wui_tk_str_is_empty(id_str) ? id_str : WUI_TK_LIT("##IconBtn"));
     bf = wui_tk_imm_i_active_builder(ctx);
     wui_tk_rect2f rect = wui_tk_rect2f_make(bf->cursor.x, bf->cursor.y, side, side);
-    wui_tk_id id = wui_tk_imm_i_resolve_id_b(bf, WUI_TK_LIT("##Icon"));
+    wui_tk_id id = wui_tk_imm_i_resolve_id_b(im, bf, WUI_TK_LIT("##Icon"));
     wui_tk_imm_i_submit_item_raw(im, bf, rect, id, WUI_TK_CURSOR_HAND, true);
 
     bool hovered = wui_tk_imm_i_item_hovered(im, bf, id, false);
@@ -951,7 +966,7 @@ bool wui_tk_imm_checkbox(wui_tk_imm_ctx *ctx, wui_tk_str label, bool *io_checked
     float total_w = box_side + (wui_tk_str_is_empty(parsed.display) ? 0.0f : (wui_tk_imm_i_px(im, 8.0f) + text_w));
 
     wui_tk_rect2f rect = wui_tk_rect2f_make(bf->cursor.x, bf->cursor.y, total_w, frame_h);
-    wui_tk_id id = wui_tk_imm_i_resolve_id_b(bf, !wui_tk_str_is_empty(label) ? label : WUI_TK_LIT("##Checkbox"));
+    wui_tk_id id = wui_tk_imm_i_resolve_id_b(im, bf, !wui_tk_str_is_empty(label) ? label : WUI_TK_LIT("##Checkbox"));
     wui_tk_imm_i_submit_item_raw(im, bf, rect, id, WUI_TK_CURSOR_HAND, true);
 
     bool clicked = wui_tk_imm_i_item_clicked(im, bf, id, WUI_TK_MOUSE_LEFT);
@@ -990,7 +1005,7 @@ bool wui_tk_imm_selectable(wui_tk_imm_ctx *ctx, wui_tk_str label, bool selected,
     float h = size.y > 0.0f ? size.y : frame_h;
 
     wui_tk_rect2f rect = wui_tk_rect2f_make(bf->cursor.x, bf->cursor.y, w, h);
-    wui_tk_id id = wui_tk_imm_i_resolve_id_b(bf, !wui_tk_str_is_empty(label) ? label : WUI_TK_LIT("##Selectable"));
+    wui_tk_id id = wui_tk_imm_i_resolve_id_b(im, bf, !wui_tk_str_is_empty(label) ? label : WUI_TK_LIT("##Selectable"));
     wui_tk_imm_i_submit_item_raw(im, bf, rect, id, WUI_TK_CURSOR_HAND, true);
 
     bool hovered = wui_tk_imm_i_item_hovered(im, bf, id, false);
@@ -1084,7 +1099,7 @@ bool wui_tk_imm_input_text(
 
     wui_tk_rect2f box_rect = wui_tk_rect2f_make(bf->cursor.x, bf->cursor.y, box_w, box_h);
     wui_tk_rect2f item_rect = wui_tk_rect2f_make(bf->cursor.x, bf->cursor.y, box_w + label_w, box_h);
-    wui_tk_id id = wui_tk_imm_i_resolve_id_b(bf, !wui_tk_str_is_empty(label) ? label : WUI_TK_LIT("##Input"));
+    wui_tk_id id = wui_tk_imm_i_resolve_id_b(im, bf, !wui_tk_str_is_empty(label) ? label : WUI_TK_LIT("##Input"));
     wui_tk_imm_i_submit_item_raw(im, bf, item_rect, id, WUI_TK_CURSOR_TEXT_INPUT, true);
 
     imm_text_field_state *st = wui_tk_imm_i_get_text_state(im, id);
@@ -1585,7 +1600,7 @@ static bool imm_w_scrub_scalar_box(
         return false;
     }
     struct wui_tk_imm_impl *im = ctx->impl;
-    wui_tk_id id = wui_tk_imm_i_resolve_id_b(bf, !wui_tk_str_is_empty(id_str) ? id_str : WUI_TK_LIT("##Scrub"));
+    wui_tk_id id = wui_tk_imm_i_resolve_id_b(im, bf, !wui_tk_str_is_empty(id_str) ? id_str : WUI_TK_LIT("##Scrub"));
     imm_scrub_state *st = imm_w_get_scrub_state(im, id);
     if (!st) {
         return false;
@@ -1936,7 +1951,7 @@ bool wui_tk_imm_zoom_scrollbar(
         draw_x1 = c + min_vis * 0.5f;
     }
 
-    wui_tk_id id = wui_tk_imm_i_resolve_id_b(bf, !wui_tk_str_is_empty(id_str) ? id_str : WUI_TK_LIT("##ZoomScroll"));
+    wui_tk_id id = wui_tk_imm_i_resolve_id_b(im, bf, !wui_tk_str_is_empty(id_str) ? id_str : WUI_TK_LIT("##ZoomScroll"));
     wui_tk_imm_i_submit_item_raw(im, bf, rect, id, WUI_TK_CURSOR_ARROW, false);
 
     bool hovered = wui_tk_imm_i_item_hovered(im, bf, id, false);
@@ -2070,7 +2085,7 @@ bool wui_tk_imm_begin_combo(wui_tk_imm_ctx *ctx, wui_tk_str id_str, wui_tk_str p
 
     wui_tk_rect2f box_rect = wui_tk_rect2f_make(bf->cursor.x, bf->cursor.y, box_w, frame_h);
     wui_tk_rect2f item_rect = wui_tk_rect2f_make(bf->cursor.x, bf->cursor.y, box_w + label_w, frame_h);
-    wui_tk_id id = wui_tk_imm_i_resolve_id_b(bf, !wui_tk_str_is_empty(id_str) ? id_str : WUI_TK_LIT("##Combo"));
+    wui_tk_id id = wui_tk_imm_i_resolve_id_b(im, bf, !wui_tk_str_is_empty(id_str) ? id_str : WUI_TK_LIT("##Combo"));
     wui_tk_imm_i_submit_item_raw(im, bf, item_rect, id, WUI_TK_CURSOR_HAND, true);
 
     bool clicked = wui_tk_imm_i_item_clicked(im, bf, id, WUI_TK_MOUSE_LEFT);
@@ -2152,23 +2167,42 @@ bool wui_tk_imm_begin_combo(wui_tk_imm_ctx *ctx, wui_tk_str id_str, wui_tk_str p
         return false;
     }
 
+    wui_tk_vec2f parent_spacing = bf->spacing;
+    wui_tk_font_role parent_role = bf->font_role;
+    float parent_fsz = bf->unscaled_font_size;
+    wui_tk_id parent_id = bf->id_depth > 0u
+        ? im->id_stack[bf->id_base + bf->id_depth - 1u]
+        : WUI_TK_FNV1A64_BASIS;
+
+    if (!WUI_TK_GROW(im->builders, im->builder_cap, im->builder_depth + 1u)) {
+        return false;
+    }
+
     imm_builder_frame *ov = &im->builders[im->builder_depth++];
     memset(ov, 0, sizeof(*ov));
     ov->slice = &im->combo_slice;
     ov->bounds = popup_rect;
     ov->is_overlay = 1u;
+    ov->id_base = im->id_stack_count;
+    ov->disabled_base = im->disabled_stack_count;
+    ov->padding_base = im->padding_stack_count;
+    ov->spacing_base = im->spacing_stack_count;
+    ov->font_base = im->font_stack_count;
+    wui_tk_imm_i_current_atlas_dims(&ov->entry_atlas_w, &ov->entry_atlas_h);
     float pad_x = wui_tk_imm_i_roundf(wui_tk_imm_i_px(im, im->metrics.frame_padding_x));
     float pad_y = wui_tk_imm_i_roundf(wui_tk_imm_i_px(im, im->metrics.frame_padding_y));
     ov->padding = wui_tk_vec2f_make(pad_x * 0.5f, pad_y);
-    ov->spacing = bf->spacing;
-    ov->font_role = bf->font_role;
-    ov->unscaled_font_size = bf->unscaled_font_size;
+    ov->spacing = parent_spacing;
+    ov->font_role = parent_role;
+    ov->unscaled_font_size = parent_fsz;
     ov->cursor = wui_tk_vec2f_make(popup_rect.x + pad_x * 0.5f, popup_rect.y + pad_y);
     ov->prev_item_start = ov->cursor;
     ov->prev_item_max_x = ov->cursor.x;
     ov->row_max_y = ov->cursor.y;
-    ov->id_stack[0] = bf->id_depth > 0u ? bf->id_stack[bf->id_depth - 1u] : WUI_TK_FNV1A64_BASIS;
-    ov->id_depth = 1u;
+    if (WUI_TK_GROW(im->id_stack, im->id_stack_cap, im->id_stack_count + 1u)) {
+        im->id_stack[im->id_stack_count++] = parent_id;
+        ov->id_depth = 1u;
+    }
     im->combo_recording = 1u;
 
     (void)wui_tk_slice_add_rect(
@@ -2211,11 +2245,18 @@ void wui_tk_imm_end_combo(wui_tk_imm_ctx *ctx) {
         return;
     }
     struct wui_tk_imm_impl *im = ctx->impl;
-    imm_builder_frame ov = im->builders[--im->builder_depth];
+    imm_builder_frame *ov = &im->builders[im->builder_depth - 1u];
+    float ov_row_max_y = ov->row_max_y;
+    float ov_bounds_y = ov->bounds.y;
+    uint32_t entry_w = ov->entry_atlas_w;
+    uint32_t entry_h = ov->entry_atlas_h;
+    wui_tk_imm_i_rewind_builder_stacks(im, ov);
+    im->builder_depth--;
+    wui_tk_imm_i_rescale_outer_builders(im, &im->combo_slice, entry_w, entry_h);
     float pad_y = wui_tk_imm_i_roundf(wui_tk_imm_i_px(im, im->metrics.frame_padding_y));
     float final_h = wui_tk_max_f(
         wui_tk_metrics_frame_height(&im->metrics) + pad_y * 2.0f,
-        ov.row_max_y - ov.bounds.y + pad_y);
+        ov_row_max_y - ov_bounds_y + pad_y);
     if (im->combo_slice.op_count > 0u) {
         im->combo_slice.ops[0].bounds.height = final_h;
     }
@@ -2223,6 +2264,7 @@ void wui_tk_imm_end_combo(wui_tk_imm_ctx *ctx) {
         im->combo_slice.instances[0].height = final_h;
     }
     im->combo_slice.bounds.height = final_h;
+    wui_tk_imm_i_current_atlas_dims(&im->combo_atlas_w, &im->combo_atlas_h);
     im->combo_recording = 0u;
 }
 
@@ -2232,9 +2274,12 @@ bool wui_tk_imm_begin_tab_bar(wui_tk_imm_ctx *ctx, wui_tk_str id_str) {
         return false;
     }
     struct wui_tk_imm_impl *im = ctx->impl;
+    if (!WUI_TK_GROW(im->tab_stack, im->tab_stack_cap, im->tab_depth + 1u)) {
+        return false;
+    }
     wui_tk_imm_push_id(ctx, !wui_tk_str_is_empty(id_str) ? id_str : WUI_TK_LIT("##TabBar"));
     bf = wui_tk_imm_i_active_builder(ctx);
-    wui_tk_id bar_id = wui_tk_imm_i_resolve_id_b(bf, WUI_TK_LIT("##Bar"));
+    wui_tk_id bar_id = wui_tk_imm_i_resolve_id_b(im, bf, WUI_TK_LIT("##Bar"));
     float bar_h = wui_tk_metrics_frame_height(&im->metrics);
     float avail_w = wui_tk_max_f(1.0f, wui_tk_imm_content_region_avail(ctx).x);
 
@@ -2262,7 +2307,7 @@ bool wui_tk_imm_begin_tab_item(wui_tk_imm_ctx *ctx, wui_tk_str label) {
     struct wui_tk_imm_impl *im = ctx->impl;
     imm_tab_scope *bar = &im->tab_stack[im->tab_depth - 1u];
     wui_tk_parsed_label parsed = wui_tk_split_label(label);
-    wui_tk_id tab_id = wui_tk_imm_i_resolve_id_b(bf, !wui_tk_str_is_empty(label) ? label : WUI_TK_LIT("##Tab"));
+    wui_tk_id tab_id = wui_tk_imm_i_resolve_id_b(im, bf, !wui_tk_str_is_empty(label) ? label : WUI_TK_LIT("##Tab"));
 
     wui_tk_id active_tab = imm_w_get_tab(im, bar->bar_id, bar->tab_index == 0u ? tab_id : 0u);
     bar->tab_index++;
@@ -2345,7 +2390,7 @@ bool wui_tk_imm_tree_folder_row(
         return false;
     }
     struct wui_tk_imm_impl *im = ctx->impl;
-    wui_tk_id key = wui_tk_imm_i_resolve_id_b(bf, !wui_tk_str_is_empty(id_str) ? id_str : WUI_TK_LIT("##TreeRow"));
+    wui_tk_id key = wui_tk_imm_i_resolve_id_b(im, bf, !wui_tk_str_is_empty(id_str) ? id_str : WUI_TK_LIT("##TreeRow"));
     bool open = wui_tk_imm_get_bool_state(ctx, key, default_open);
 
     float row_h = wui_tk_metrics_frame_height(&im->metrics);
@@ -2354,7 +2399,7 @@ bool wui_tk_imm_tree_folder_row(
 
     wui_tk_imm_push_id(ctx, !wui_tk_str_is_empty(id_str) ? id_str : WUI_TK_LIT("##TreeRow"));
     bf = wui_tk_imm_i_active_builder(ctx);
-    wui_tk_id hit_id = wui_tk_imm_i_resolve_id_b(bf, WUI_TK_LIT("##Folder"));
+    wui_tk_id hit_id = wui_tk_imm_i_resolve_id_b(im, bf, WUI_TK_LIT("##Folder"));
     wui_tk_imm_i_submit_item_raw(im, bf, rect, hit_id, WUI_TK_CURSOR_HAND, true);
     bool clicked = wui_tk_imm_i_item_clicked(im, bf, hit_id, WUI_TK_MOUSE_LEFT);
     bool hovered = wui_tk_imm_i_item_hovered(im, bf, hit_id, false);
@@ -2416,7 +2461,7 @@ bool wui_tk_imm_collapsible_section(
     float toggle_w = wui_tk_max_f(1.0f, full_w - reset_w - reset_gap);
 
     wui_tk_rect2f toggle_rect = wui_tk_rect2f_make(bf->cursor.x, bf->cursor.y, toggle_w, row_h);
-    wui_tk_id toggle_id = wui_tk_imm_i_resolve_id_b(bf, WUI_TK_LIT("##Header"));
+    wui_tk_id toggle_id = wui_tk_imm_i_resolve_id_b(im, bf, WUI_TK_LIT("##Header"));
     wui_tk_imm_i_submit_item_raw(im, bf, toggle_rect, toggle_id, WUI_TK_CURSOR_HAND, true);
 
     if (wui_tk_imm_i_item_clicked(im, bf, toggle_id, WUI_TK_MOUSE_LEFT)) {
@@ -2468,7 +2513,7 @@ wui_tk_splitter_action wui_tk_imm_splitter(
         return WUI_TK_SPLITTER_NONE;
     }
     struct wui_tk_imm_impl *im = ctx->impl;
-    wui_tk_id id = wui_tk_imm_i_resolve_id_b(bf, !wui_tk_str_is_empty(id_str) ? id_str : WUI_TK_LIT("##Splitter"));
+    wui_tk_id id = wui_tk_imm_i_resolve_id_b(im, bf, !wui_tk_str_is_empty(id_str) ? id_str : WUI_TK_LIT("##Splitter"));
     bool along_x = (edge.axis == WUI_TK_SPLITTER_X);
     float pos = edge.position;
     float grab = edge.gap * 0.5f + wui_tk_imm_i_px(im, 4.0f);
@@ -2558,7 +2603,7 @@ bool wui_tk_imm_menu_item(
     }
     bf = wui_tk_imm_i_active_builder(ctx);
     wui_tk_rect2f rect = wui_tk_rect2f_make(bf->cursor.x, bf->cursor.y, width, height);
-    wui_tk_id id = wui_tk_imm_i_resolve_id_b(bf, !wui_tk_str_is_empty(label) ? label : WUI_TK_LIT("##MenuItem"));
+    wui_tk_id id = wui_tk_imm_i_resolve_id_b(im, bf, !wui_tk_str_is_empty(label) ? label : WUI_TK_LIT("##MenuItem"));
     wui_tk_imm_i_submit_item_raw(im, bf, rect, id, enabled ? WUI_TK_CURSOR_HAND : WUI_TK_CURSOR_ARROW, true);
 
     bool hovered = wui_tk_imm_i_item_hovered(im, bf, id, false);
@@ -2683,7 +2728,7 @@ static bool imm_w_link_button(wui_tk_imm_ctx *ctx, wui_tk_str label, bool select
     wui_tk_vec2f sz = wui_tk_ui_measure_text(bf->font_role, font_px, parsed.display, 0.0f);
     wui_tk_vec2f pos = bf->cursor;
     wui_tk_rect2f rect = wui_tk_rect2f_make(pos.x, pos.y, sz.x, sz.y);
-    wui_tk_id id = wui_tk_imm_i_resolve_id_b(bf, !wui_tk_str_is_empty(label) ? label : WUI_TK_LIT("##Link"));
+    wui_tk_id id = wui_tk_imm_i_resolve_id_b(im, bf, !wui_tk_str_is_empty(label) ? label : WUI_TK_LIT("##Link"));
     wui_tk_imm_i_submit_item_raw(im, bf, rect, id, WUI_TK_CURSOR_HAND, true);
 
     bool clicked = wui_tk_imm_i_item_clicked(im, bf, id, WUI_TK_MOUSE_LEFT);
@@ -2870,7 +2915,7 @@ bool wui_tk_imm_segmented_control(
     struct wui_tk_imm_impl *im = ctx->impl;
     wui_tk_imm_push_id(ctx, !wui_tk_str_is_empty(id_str) ? id_str : WUI_TK_LIT("##Segmented"));
     bf = wui_tk_imm_i_active_builder(ctx);
-    wui_tk_id group_id = wui_tk_imm_i_resolve_id_b(bf, WUI_TK_LIT("##Group"));
+    wui_tk_id group_id = wui_tk_imm_i_resolve_id_b(im, bf, WUI_TK_LIT("##Group"));
 
     float avail = wui_tk_imm_content_region_avail(ctx).x;
     float total = wui_tk_max_f(1.0f, width <= 0.0f ? avail : width);
@@ -2904,7 +2949,7 @@ bool wui_tk_imm_segmented_control(
         wui_tk_imm_push_id_int(ctx, (int64_t)i);
         bf = wui_tk_imm_i_active_builder(ctx);
         wui_tk_rect2f seg_rect = wui_tk_rect2f_make(x, origin.y, seg_w, height);
-        wui_tk_id seg_id = wui_tk_imm_i_resolve_id_b(bf, WUI_TK_LIT("##Segment"));
+        wui_tk_id seg_id = wui_tk_imm_i_resolve_id_b(im, bf, WUI_TK_LIT("##Segment"));
         wui_tk_imm_i_submit_item_raw(im, bf, seg_rect, seg_id, WUI_TK_CURSOR_HAND, true);
         if (wui_tk_imm_i_item_clicked(im, bf, seg_id, WUI_TK_MOUSE_LEFT) && *io_index != (int32_t)i) {
             *io_index = (int32_t)i;
@@ -3002,7 +3047,7 @@ bool wui_tk_imm_pill(
     wui_tk_imm_push_id(ctx, !wui_tk_str_is_empty(id_str) ? id_str : WUI_TK_LIT("##PillScope"));
     bf = wui_tk_imm_i_active_builder(ctx);
     wui_tk_rect2f rect = wui_tk_rect2f_make(bf->cursor.x, bf->cursor.y, width, height);
-    wui_tk_id id = wui_tk_imm_i_resolve_id_b(bf, WUI_TK_LIT("##Pill"));
+    wui_tk_id id = wui_tk_imm_i_resolve_id_b(im, bf, WUI_TK_LIT("##Pill"));
     wui_tk_imm_i_submit_item_raw(im, bf, rect, id, WUI_TK_CURSOR_HAND, true);
 
     bool clicked = wui_tk_imm_i_item_clicked(im, bf, id, WUI_TK_MOUSE_LEFT);
@@ -3029,6 +3074,9 @@ bool wui_tk_imm_begin_card(wui_tk_imm_ctx *ctx, wui_tk_str id_str, wui_tk_color 
         return false;
     }
     struct wui_tk_imm_impl *im = ctx->impl;
+    if (!WUI_TK_GROW(im->card_stack, im->card_stack_cap, im->card_depth + 1u)) {
+        return false;
+    }
     wui_tk_imm_push_id(ctx, !wui_tk_str_is_empty(id_str) ? id_str : WUI_TK_LIT("##Card"));
     bf = wui_tk_imm_i_active_builder(ctx);
     wui_tk_vec2f start = bf->cursor;

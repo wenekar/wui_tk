@@ -274,15 +274,25 @@ void wui_tk_imm_unindent(wui_tk_imm_ctx *ctx, float width_px) {
 void wui_tk_imm_begin_disabled(wui_tk_imm_ctx *ctx, bool disabled) {
     imm_builder_frame *bf = wui_tk_imm_i_active_builder(ctx);
     if (!bf || bf->disabled_depth >= IMM_MAX_DISABLED_DEPTH) return;
+    struct wui_tk_imm_impl *im = ctx->impl;
+    uint32_t idx = bf->disabled_base + bf->disabled_depth;
+    if (!WUI_TK_GROW(im->disabled_stack, im->disabled_stack_cap, idx + 1u)) {
+        return;
+    }
     uint8_t d = disabled ? 1u : 0u;
-    bf->disabled_stack[bf->disabled_depth++] = d;
+    im->disabled_stack[idx] = d;
+    bf->disabled_depth++;
+    im->disabled_stack_count = bf->disabled_base + bf->disabled_depth;
     bf->disabled_count += d;
 }
 
 void wui_tk_imm_end_disabled(wui_tk_imm_ctx *ctx) {
     imm_builder_frame *bf = wui_tk_imm_i_active_builder(ctx);
     if (!bf || bf->disabled_depth == 0u) return;
-    uint8_t d = bf->disabled_stack[--bf->disabled_depth];
+    struct wui_tk_imm_impl *im = ctx->impl;
+    bf->disabled_depth--;
+    uint8_t d = im->disabled_stack[bf->disabled_base + bf->disabled_depth];
+    im->disabled_stack_count = bf->disabled_base + bf->disabled_depth;
     if (bf->disabled_count >= d) {
         bf->disabled_count -= d;
     }
@@ -291,39 +301,65 @@ void wui_tk_imm_end_disabled(wui_tk_imm_ctx *ctx) {
 void wui_tk_imm_push_id(wui_tk_imm_ctx *ctx, wui_tk_str id) {
     imm_builder_frame *bf = wui_tk_imm_i_active_builder(ctx);
     if (!bf || bf->id_depth >= IMM_MAX_ID_DEPTH) return;
-    wui_tk_id seed = bf->id_depth > 0u ? bf->id_stack[bf->id_depth - 1u] : WUI_TK_FNV1A64_BASIS;
-    bf->id_stack[bf->id_depth++] = imm_i_hash_str(seed, id);
+    struct wui_tk_imm_impl *im = ctx->impl;
+    uint32_t idx = bf->id_base + bf->id_depth;
+    if (!WUI_TK_GROW(im->id_stack, im->id_stack_cap, idx + 1u)) {
+        return;
+    }
+    wui_tk_id seed = bf->id_depth > 0u ? im->id_stack[idx - 1u] : WUI_TK_FNV1A64_BASIS;
+    im->id_stack[idx] = imm_i_hash_str(seed, id);
+    bf->id_depth++;
+    im->id_stack_count = bf->id_base + bf->id_depth;
 }
 
 void wui_tk_imm_push_id_int(wui_tk_imm_ctx *ctx, int64_t id) {
     imm_builder_frame *bf = wui_tk_imm_i_active_builder(ctx);
     if (!bf || bf->id_depth >= IMM_MAX_ID_DEPTH) return;
-    wui_tk_id seed = bf->id_depth > 0u ? bf->id_stack[bf->id_depth - 1u] : WUI_TK_FNV1A64_BASIS;
-    bf->id_stack[bf->id_depth++] = imm_i_hash_u64(seed, (uint64_t)id);
+    struct wui_tk_imm_impl *im = ctx->impl;
+    uint32_t idx = bf->id_base + bf->id_depth;
+    if (!WUI_TK_GROW(im->id_stack, im->id_stack_cap, idx + 1u)) {
+        return;
+    }
+    wui_tk_id seed = bf->id_depth > 0u ? im->id_stack[idx - 1u] : WUI_TK_FNV1A64_BASIS;
+    im->id_stack[idx] = imm_i_hash_u64(seed, (uint64_t)id);
+    bf->id_depth++;
+    im->id_stack_count = bf->id_base + bf->id_depth;
 }
 
 void wui_tk_imm_pop_id(wui_tk_imm_ctx *ctx) {
     imm_builder_frame *bf = wui_tk_imm_i_active_builder(ctx);
     if (bf && bf->id_depth > 0u) {
         bf->id_depth--;
+        ctx->impl->id_stack_count = bf->id_base + bf->id_depth;
     }
 }
 
 wui_tk_id wui_tk_imm_resolve_id(const wui_tk_imm_ctx *ctx, wui_tk_str label_or_id) {
-    return wui_tk_imm_i_resolve_id_b(wui_tk_imm_i_active_builder(ctx), label_or_id);
+    return wui_tk_imm_i_resolve_id_b(
+        ctx ? ctx->impl : NULL, wui_tk_imm_i_active_builder(ctx), label_or_id);
 }
 
 void wui_tk_imm_push_padding(wui_tk_imm_ctx *ctx, wui_tk_vec2f padding) {
     imm_builder_frame *bf = wui_tk_imm_i_active_builder(ctx);
     if (!bf || bf->padding_depth >= IMM_MAX_PADDING_DEPTH) return;
-    bf->padding_stack[bf->padding_depth++] = bf->padding;
+    struct wui_tk_imm_impl *im = ctx->impl;
+    uint32_t idx = bf->padding_base + bf->padding_depth;
+    if (!WUI_TK_GROW(im->padding_stack, im->padding_stack_cap, idx + 1u)) {
+        return;
+    }
+    im->padding_stack[idx] = bf->padding;
+    bf->padding_depth++;
+    im->padding_stack_count = bf->padding_base + bf->padding_depth;
     bf->padding = padding;
 }
 
 void wui_tk_imm_pop_padding(wui_tk_imm_ctx *ctx) {
     imm_builder_frame *bf = wui_tk_imm_i_active_builder(ctx);
     if (bf && bf->padding_depth > 0u) {
-        bf->padding = bf->padding_stack[--bf->padding_depth];
+        struct wui_tk_imm_impl *im = ctx->impl;
+        bf->padding_depth--;
+        bf->padding = im->padding_stack[bf->padding_base + bf->padding_depth];
+        im->padding_stack_count = bf->padding_base + bf->padding_depth;
     }
 }
 
@@ -339,14 +375,24 @@ wui_tk_vec2f wui_tk_imm_padding(const wui_tk_imm_ctx *ctx) {
 void wui_tk_imm_push_item_spacing(wui_tk_imm_ctx *ctx, wui_tk_vec2f spacing) {
     imm_builder_frame *bf = wui_tk_imm_i_active_builder(ctx);
     if (!bf || bf->spacing_depth >= IMM_MAX_SPACING_DEPTH) return;
-    bf->spacing_stack[bf->spacing_depth++] = bf->spacing;
+    struct wui_tk_imm_impl *im = ctx->impl;
+    uint32_t idx = bf->spacing_base + bf->spacing_depth;
+    if (!WUI_TK_GROW(im->spacing_stack, im->spacing_stack_cap, idx + 1u)) {
+        return;
+    }
+    im->spacing_stack[idx] = bf->spacing;
+    bf->spacing_depth++;
+    im->spacing_stack_count = bf->spacing_base + bf->spacing_depth;
     bf->spacing = spacing;
 }
 
 void wui_tk_imm_pop_item_spacing(wui_tk_imm_ctx *ctx) {
     imm_builder_frame *bf = wui_tk_imm_i_active_builder(ctx);
     if (bf && bf->spacing_depth > 0u) {
-        bf->spacing = bf->spacing_stack[--bf->spacing_depth];
+        struct wui_tk_imm_impl *im = ctx->impl;
+        bf->spacing_depth--;
+        bf->spacing = im->spacing_stack[bf->spacing_base + bf->spacing_depth];
+        im->spacing_stack_count = bf->spacing_base + bf->spacing_depth;
     }
 }
 
@@ -358,9 +404,15 @@ wui_tk_vec2f wui_tk_imm_item_spacing(const wui_tk_imm_ctx *ctx) {
 void wui_tk_imm_push_font(wui_tk_imm_ctx *ctx, wui_tk_font_role role, float unscaled_size_px) {
     imm_builder_frame *bf = wui_tk_imm_i_active_builder(ctx);
     if (!bf || bf->font_depth >= IMM_MAX_FONT_DEPTH) return;
-    bf->font_role_stack[bf->font_depth] = bf->font_role;
-    bf->font_size_stack[bf->font_depth] = bf->unscaled_font_size;
+    struct wui_tk_imm_impl *im = ctx->impl;
+    uint32_t idx = bf->font_base + bf->font_depth;
+    if (!WUI_TK_GROW(im->font_stack, im->font_stack_cap, idx + 1u)) {
+        return;
+    }
+    im->font_stack[idx].role = bf->font_role;
+    im->font_stack[idx].size = bf->unscaled_font_size;
     bf->font_depth++;
+    im->font_stack_count = bf->font_base + bf->font_depth;
     bf->font_role = role;
     if (unscaled_size_px > 0.0f) {
         bf->unscaled_font_size = unscaled_size_px;
@@ -370,9 +422,12 @@ void wui_tk_imm_push_font(wui_tk_imm_ctx *ctx, wui_tk_font_role role, float unsc
 void wui_tk_imm_pop_font(wui_tk_imm_ctx *ctx) {
     imm_builder_frame *bf = wui_tk_imm_i_active_builder(ctx);
     if (bf && bf->font_depth > 0u) {
+        struct wui_tk_imm_impl *im = ctx->impl;
         bf->font_depth--;
-        bf->font_role = bf->font_role_stack[bf->font_depth];
-        bf->unscaled_font_size = bf->font_size_stack[bf->font_depth];
+        imm_font_stack_entry prev = im->font_stack[bf->font_base + bf->font_depth];
+        im->font_stack_count = bf->font_base + bf->font_depth;
+        bf->font_role = prev.role;
+        bf->unscaled_font_size = prev.size;
     }
 }
 
@@ -741,54 +796,77 @@ wui_tk_vec2f wui_tk_imm_add_text(
         return wui_tk_vec2f_make(0.0f, font_px);
     }
 
-    wui_tk_vec2f sz = wui_tk_ui_measure_text(bf->font_role, font_px, utf8, wrap_width_px);
-    wui_tk_rect2f tbox = wui_tk_rect2f_make(pos.x, pos.y, sz.x, sz.y);
-    (void)wui_tk_slice_add_text_run(bf->slice, tbox, utf8, bf->font_role, font_px, wrap_width_px, color);
-
     wui_tk_font_system *fonts = wui_tk_font_shared_system_peek();
     if (fonts && im->arena) {
+        wui_tk_glyph_atlas atlas_before = {0};
+        wui_tk_glyph_atlas atlas_after = {0};
+        (void)wui_tk_font_get_atlas(fonts, &atlas_before);
+        uint32_t prev_inst_count = bf->slice->instance_count;
         wui_tk_shaped_glyph *glyphs = NULL;
         uint32_t gcount = 0u;
         wui_tk_text_bounds tb = {0};
         wui_tk_arena_mark mk = wui_tk_arena_save(im->arena);
-        if (wui_tk_font_shape_run_arena(
-                fonts, (uint32_t)bf->font_role, font_px, pos, utf8, wrap_width_px,
-                im->arena, &glyphs, &gcount, &tb) == WUI_TK_OK && glyphs) {
-            for (uint32_t i = 0u; i < gcount; i++) {
-                const wui_tk_shaped_glyph *g = &glyphs[i];
-                if ((g->flags & WUI_TK_GLYPH_VISIBLE) == 0u ||
-                    g->quad.width <= 0.0f || g->quad.height <= 0.0f) {
-                    continue;
-                }
-                uint32_t inst_idx = bf->slice->instance_count;
-                if (wui_tk_slice_add_shaped_glyphs(bf->slice, g, 1u, color) == WUI_TK_OK &&
-                    !wui_tk_rect2f_is_empty(g->local_ink)) {
-                    bool is_ic = (g->codepoint >= WUI_TK_ICON_FIRST_CP && g->codepoint <= WUI_TK_ICON_LAST_CP);
-                    wui_tk_rect2f ink = wui_tk_rect2f_make(
-                        g->quad.x + g->local_ink.x,
-                        g->quad.y + g->local_ink.y,
-                        g->local_ink.width,
-                        g->local_ink.height);
-                    wui_tk_rect2f vis = ink;
-                    float ltop = g->quad.y - g->offset_y;
-                    if (!is_ic && g->cap_bottom_offset > g->cap_top_offset) {
-                        vis.y = ltop + g->cap_top_offset;
-                        vis.height = g->cap_bottom_offset - g->cap_top_offset;
+        wui_tk_status st = wui_tk_font_shape_run_arena(
+            fonts, (uint32_t)bf->font_role, font_px, pos, utf8, wrap_width_px,
+            im->arena, &glyphs, &gcount, &tb);
+        (void)wui_tk_font_get_atlas(fonts, &atlas_after);
+        if (atlas_before.width > 0u && atlas_before.height > 0u &&
+            (atlas_after.width != atlas_before.width || atlas_after.height != atlas_before.height)) {
+            wui_tk_font_rescale_glyph_uvs(
+                bf->slice->instances, prev_inst_count,
+                atlas_before.width, atlas_before.height,
+                atlas_after.width, atlas_after.height);
+        }
+        wui_tk_vec2f sz = (st == WUI_TK_OK)
+            ? wui_tk_vec2f_make(tb.width, tb.height > 0.0f ? tb.height : font_px)
+            : wui_tk_ui_measure_text(bf->font_role, font_px, utf8, wrap_width_px);
+        wui_tk_rect2f tbox = wui_tk_rect2f_make(pos.x, pos.y, sz.x, sz.y);
+        (void)wui_tk_slice_add_text_run(bf->slice, tbox, utf8, bf->font_role, font_px, wrap_width_px, color);
+
+        if (st == WUI_TK_OK && glyphs && gcount > 0u) {
+            uint32_t first_inst = bf->slice->instance_count;
+            if (wui_tk_slice_add_shaped_glyphs(bf->slice, glyphs, gcount, color) == WUI_TK_OK) {
+                uint32_t inst_idx = first_inst;
+                for (uint32_t i = 0u; i < gcount; i++) {
+                    const wui_tk_shaped_glyph *g = &glyphs[i];
+                    if ((g->flags & WUI_TK_GLYPH_VISIBLE) == 0u ||
+                        g->quad.width <= 0.0f || g->quad.height <= 0.0f) {
+                        continue;
                     }
-                    wui_tk_slice_glyph_audit aud = {0};
-                    aud.instance_index = inst_idx;
-                    aud.codepoint = g->codepoint;
-                    aud.font_role = (uint32_t)bf->font_role;
-                    aud.font_size = font_px;
-                    aud.ink_rect = ink;
-                    aud.visual_rect = vis;
-                    aud.is_icon = is_ic ? 1u : 0u;
-                    (void)wui_tk_slice_add_glyph_audit(bf->slice, aud);
+                    if (!wui_tk_rect2f_is_empty(g->local_ink)) {
+                        bool is_ic = (g->codepoint >= WUI_TK_ICON_FIRST_CP && g->codepoint <= WUI_TK_ICON_LAST_CP);
+                        wui_tk_rect2f ink = wui_tk_rect2f_make(
+                            g->quad.x + g->local_ink.x,
+                            g->quad.y + g->local_ink.y,
+                            g->local_ink.width,
+                            g->local_ink.height);
+                        wui_tk_rect2f vis = ink;
+                        float ltop = g->quad.y - g->offset_y;
+                        if (!is_ic && g->cap_bottom_offset > g->cap_top_offset) {
+                            vis.y = ltop + g->cap_top_offset;
+                            vis.height = g->cap_bottom_offset - g->cap_top_offset;
+                        }
+                        wui_tk_slice_glyph_audit aud = {0};
+                        aud.instance_index = inst_idx;
+                        aud.codepoint = g->codepoint;
+                        aud.font_role = (uint32_t)bf->font_role;
+                        aud.font_size = font_px;
+                        aud.ink_rect = ink;
+                        aud.visual_rect = vis;
+                        aud.is_icon = is_ic ? 1u : 0u;
+                        (void)wui_tk_slice_add_glyph_audit(bf->slice, aud);
+                    }
+                    inst_idx++;
                 }
             }
         }
         wui_tk_arena_rewind(im->arena, mk);
+        return sz;
     }
+
+    wui_tk_vec2f sz = wui_tk_ui_measure_text(bf->font_role, font_px, utf8, wrap_width_px);
+    wui_tk_rect2f tbox = wui_tk_rect2f_make(pos.x, pos.y, sz.x, sz.y);
+    (void)wui_tk_slice_add_text_run(bf->slice, tbox, utf8, bf->font_role, font_px, wrap_width_px, color);
     return sz;
 }
 

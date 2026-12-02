@@ -1,6 +1,7 @@
 /* No-GPU stub implementing wui_tk_gpu_* when Vulkan and Metal are disabled. */
 
 #include "wui_tk/gpu.h"
+#include "render/internal/gpu_atlas.h"
 #include "render/internal/gpu_external.h"
 
 #include <stddef.h>
@@ -94,11 +95,19 @@ bool wui_tk_gpu_is_image_valid(
     return false;
 }
 
-wui_tk_status wui_tk_gpu_sync_glyph_atlas(
-    wui_tk_gpu_context *ctx, const wui_tk_glyph_atlas_view *atlas) {
+wui_tk_status wui_tk_gpu_sync_glyph_atlas_dirty(
+    wui_tk_gpu_context *ctx,
+    const wui_tk_glyph_atlas_view *atlas,
+    const wui_tk_gpu_atlas_dirty *dirty) {
     (void)ctx;
     (void)atlas;
+    (void)dirty;
     return WUI_TK_ERR_UNSUPPORTED;
+}
+
+wui_tk_status wui_tk_gpu_sync_glyph_atlas(
+    wui_tk_gpu_context *ctx, const wui_tk_glyph_atlas_view *atlas) {
+    return wui_tk_gpu_sync_glyph_atlas_dirty(ctx, atlas, NULL);
 }
 
 wui_tk_status wui_tk_gpu_upload_waveform_peaks(

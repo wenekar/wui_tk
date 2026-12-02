@@ -21,9 +21,13 @@ void wui_tk_grid_cache_clear(wui_tk_font_system *sys) {
     if (!sys) {
         return;
     }
-    for (uint32_t i = 0u; i < WUI_TK_FONT_GRID_SLOTS; i++) {
-        wui_tk_grid_entry *e = atomic_exchange_explicit(&sys->grid_slots[i], NULL, memory_order_acq_rel);
-        free(e);
+    wui_tk_grid_slot *slots = atomic_load_explicit(&sys->grid_slots, memory_order_acquire);
+    if (slots) {
+        for (uint32_t i = 0u; i < WUI_TK_FONT_GRID_SLOTS; i++) {
+            wui_tk_grid_entry *e = atomic_exchange_explicit(
+                &slots[i].entry, NULL, memory_order_acq_rel);
+            free(e);
+        }
     }
     while (sys->deferred_head) {
         wui_tk_grid_entry *next = sys->deferred_head->next_deferred;
@@ -36,8 +40,12 @@ void wui_tk_grid_cache_refresh_uvs(wui_tk_font_system *sys) {
     if (!sys) {
         return;
     }
+    wui_tk_grid_slot *slots = atomic_load_explicit(&sys->grid_slots, memory_order_acquire);
+    if (!slots) {
+        return;
+    }
     for (uint32_t i = 0u; i < WUI_TK_FONT_GRID_SLOTS; i++) {
-        wui_tk_grid_entry *e = atomic_load_explicit(&sys->grid_slots[i], memory_order_acquire);
+        wui_tk_grid_entry *e = atomic_load_explicit(&slots[i].entry, memory_order_acquire);
         if (e && (e->glyph.flags & WUI_TK_GLYPH_VISIBLE) != 0u) {
             wui_tk_atlas_fill_uv(&sys->atlas, e->glyph.atlas_x, e->glyph.atlas_y,
                                  e->glyph.atlas_width, e->glyph.atlas_height, &e->glyph);
@@ -91,20 +99,36 @@ wui_tk_status wui_tk_font_fetch_grid_glyph(
     uint32_t slot_idx = (uint32_t)(wui_tk_mix64(key) & (WUI_TK_FONT_GRID_SLOTS - 1u));
 
     /* Lock-free fast path safe during parallel worker painting. */
-    wui_tk_grid_entry *hit = atomic_load_explicit(&sys->grid_slots[slot_idx], memory_order_acquire);
-    if (hit && hit->key == key && hit->role == role && hit->size_key == size_key &&
-        hit->cp == cp && hit->style_flags == style_flags && hit->phase == masked_phase) {
-        *out_glyph = hit->glyph;
-        return WUI_TK_OK;
+    wui_tk_grid_slot *slots = atomic_load_explicit(&sys->grid_slots, memory_order_acquire);
+    if (slots) {
+        wui_tk_grid_entry *hit = atomic_load_explicit(&slots[slot_idx].entry, memory_order_acquire);
+        if (hit && hit->key == key && hit->role == role && hit->size_key == size_key &&
+            hit->cp == cp && hit->style_flags == style_flags && hit->phase == masked_phase) {
+            *out_glyph = hit->glyph;
+            return WUI_TK_OK;
+        }
     }
 
     wui_tk_font_mutex_lock(&sys->mutex);
-    hit = atomic_load_explicit(&sys->grid_slots[slot_idx], memory_order_acquire);
-    if (hit && hit->key == key && hit->role == role && hit->size_key == size_key &&
-        hit->cp == cp && hit->style_flags == style_flags && hit->phase == masked_phase) {
-        *out_glyph = hit->glyph;
-        wui_tk_font_mutex_unlock(&sys->mutex);
-        return WUI_TK_OK;
+    slots = atomic_load_explicit(&sys->grid_slots, memory_order_acquire);
+    if (!slots) {
+        slots = (wui_tk_grid_slot *)calloc(WUI_TK_FONT_GRID_SLOTS, sizeof(*slots));
+        if (!slots) {
+            wui_tk_font_mutex_unlock(&sys->mutex);
+            return WUI_TK_ERR_OUT_OF_MEMORY;
+        }
+        for (uint32_t i = 0u; i < WUI_TK_FONT_GRID_SLOTS; i++) {
+            atomic_init(&slots[i].entry, NULL);
+        }
+        atomic_store_explicit(&sys->grid_slots, slots, memory_order_release);
+    } else {
+        wui_tk_grid_entry *hit = atomic_load_explicit(&slots[slot_idx].entry, memory_order_acquire);
+        if (hit && hit->key == key && hit->role == role && hit->size_key == size_key &&
+            hit->cp == cp && hit->style_flags == style_flags && hit->phase == masked_phase) {
+            *out_glyph = hit->glyph;
+            wui_tk_font_mutex_unlock(&sys->mutex);
+            return WUI_TK_OK;
+        }
     }
 
     wui_tk_size_bucket *bucket = wui_tk_font_ensure_bucket_locked(sys, role, eff_size);
@@ -169,7 +193,7 @@ wui_tk_status wui_tk_font_fetch_grid_glyph(
     }
 
     wui_tk_grid_entry *prev = atomic_exchange_explicit(
-        &sys->grid_slots[slot_idx], fresh, memory_order_acq_rel);
+        &slots[slot_idx].entry, fresh, memory_order_acq_rel);
     if (prev) {
         if (atomic_load_explicit(&sys->parallel_mode, memory_order_acquire)) {
             prev->next_deferred = sys->deferred_head;

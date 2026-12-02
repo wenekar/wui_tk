@@ -1,10 +1,17 @@
 /* Shared dynamic Fontconfig loader for wui_tk FreeType font modules. */
 
+#if !defined(_WIN32) && !defined(__APPLE__) && !defined(_GNU_SOURCE)
+#  define _GNU_SOURCE
+#endif
+
 #include "font/internal/fc_dl.h"
 
 #ifdef WUI_TK_HAVE_FC_DLOPEN
 
 #include <dlfcn.h>
+#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__)
+#  include <malloc.h>
+#endif
 #include <pthread.h>
 #include <string.h>
 
@@ -60,6 +67,7 @@ static bool fc_load_locked(void) {
     bool ok = fc_sym(lib, "FcInit", &api.FcInit) &&
               fc_sym(lib, "FcFini", &api.FcFini) &&
               fc_sym(lib, "FcInitLoadConfigAndFonts", &api.FcInitLoadConfigAndFonts) &&
+              fc_sym(lib, "FcConfigReference", &api.FcConfigReference) &&
               fc_sym(lib, "FcConfigDestroy", &api.FcConfigDestroy) &&
               fc_sym(lib, "FcConfigAppFontAddDir", &api.FcConfigAppFontAddDir) &&
               fc_sym(lib, "FcConfigAppFontAddFile", &api.FcConfigAppFontAddFile) &&
@@ -128,6 +136,9 @@ void wui_tk_fc_release_ref(void) {
         g_fc_refs--;
         if (g_fc_refs == 0u && g_fc_api.FcFini) {
             g_fc_api.FcFini();
+#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__)
+            malloc_trim(0);
+#endif
         }
     }
     pthread_mutex_unlock(&g_fc_ref_mu);
@@ -137,8 +148,9 @@ FcConfig *wui_tk_fc_acquire_config(void) {
     if (!wui_tk_fc_retain()) {
         return NULL;
     }
+    /* Reuse the configuration loaded by FcInit() instead of parsing Fontconfig XML twice. */
     pthread_mutex_lock(&g_fc_query_mu);
-    FcConfig *cfg = g_fc_api.FcInitLoadConfigAndFonts();
+    FcConfig *cfg = g_fc_api.FcConfigReference(NULL);
     pthread_mutex_unlock(&g_fc_query_mu);
     if (!cfg) {
         wui_tk_fc_release_ref();
@@ -148,7 +160,10 @@ FcConfig *wui_tk_fc_acquire_config(void) {
 }
 
 void wui_tk_fc_release_config(FcConfig *cfg) {
-    if (cfg && g_fc_api.lib && g_fc_api.FcConfigDestroy) {
+    if (!cfg) {
+        return;
+    }
+    if (g_fc_api.lib && g_fc_api.FcConfigDestroy) {
         pthread_mutex_lock(&g_fc_query_mu);
         g_fc_api.FcConfigDestroy(cfg);
         pthread_mutex_unlock(&g_fc_query_mu);

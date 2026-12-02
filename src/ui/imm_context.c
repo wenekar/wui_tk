@@ -79,13 +79,81 @@ bool wui_tk_imm_i_arena_grow(
     return true;
 }
 
-wui_tk_id wui_tk_imm_i_resolve_id_b(const imm_builder_frame *bf, wui_tk_str raw) {
+wui_tk_id wui_tk_imm_i_resolve_id_b(
+    const struct wui_tk_imm_impl *im,
+    const imm_builder_frame *bf,
+    wui_tk_str raw) {
     wui_tk_parsed_label p = wui_tk_split_label(raw);
     if (p.global_scope) {
         return imm_i_hash_str(WUI_TK_FNV1A64_BASIS, p.id_text);
     }
-    wui_tk_id seed = (bf && bf->id_depth > 0u) ? bf->id_stack[bf->id_depth - 1u] : WUI_TK_FNV1A64_BASIS;
+    wui_tk_id seed = (im && bf && bf->id_depth > 0u)
+        ? im->id_stack[bf->id_base + bf->id_depth - 1u]
+        : WUI_TK_FNV1A64_BASIS;
     return imm_i_hash_str(seed, p.id_text);
+}
+
+void wui_tk_imm_i_rewind_builder_stacks(
+    struct wui_tk_imm_impl *im,
+    const imm_builder_frame *bf) {
+    if (!im || !bf) {
+        return;
+    }
+    im->id_stack_count = bf->id_base;
+    im->disabled_stack_count = bf->disabled_base;
+    im->padding_stack_count = bf->padding_base;
+    im->spacing_stack_count = bf->spacing_base;
+    im->font_stack_count = bf->font_base;
+}
+
+void wui_tk_imm_i_current_atlas_dims(uint32_t *out_w, uint32_t *out_h) {
+    uint32_t w = 0u;
+    uint32_t h = 0u;
+    wui_tk_font_system *fonts = wui_tk_font_shared_system_peek();
+    if (fonts) {
+        wui_tk_glyph_atlas atlas = {0};
+        if (wui_tk_font_get_atlas(fonts, &atlas) == WUI_TK_OK) {
+            w = atlas.width;
+            h = atlas.height;
+        }
+    }
+    if (out_w) *out_w = w;
+    if (out_h) *out_h = h;
+}
+
+void wui_tk_imm_i_rescale_outer_builders(
+    struct wui_tk_imm_impl *im,
+    const wui_tk_slice *closed_slice,
+    uint32_t entry_w,
+    uint32_t entry_h) {
+    if (!im || im->builder_depth == 0u || entry_w == 0u || entry_h == 0u) {
+        return;
+    }
+    uint32_t cur_w = 0u;
+    uint32_t cur_h = 0u;
+    wui_tk_imm_i_current_atlas_dims(&cur_w, &cur_h);
+    if (cur_w == 0u || cur_h == 0u || (cur_w == entry_w && cur_h == entry_h)) {
+        return;
+    }
+    for (uint32_t i = 0u; i < im->builder_depth; i++) {
+        im->builders[i].entry_atlas_w = cur_w;
+        im->builders[i].entry_atlas_h = cur_h;
+        wui_tk_slice *os = im->builders[i].slice;
+        if (!os || os == closed_slice) {
+            continue;
+        }
+        bool seen = false;
+        for (uint32_t j = 0u; j < i; j++) {
+            if (im->builders[j].slice == os) {
+                seen = true;
+                break;
+            }
+        }
+        if (!seen) {
+            wui_tk_font_rescale_glyph_uvs(
+                os->instances, os->instance_count, entry_w, entry_h, cur_w, cur_h);
+        }
+    }
 }
 
 imm_scroll_entry *wui_tk_imm_i_get_scroll_state(struct wui_tk_imm_impl *im, wui_tk_id id) {
@@ -171,10 +239,13 @@ static imm_slice_cache_entry *imm_ctx_get_or_add_slice_cache(
 
 static void imm_ctx_push_ordered_slice(
     struct wui_tk_imm_impl *im,
-    const wui_tk_slice *sl,
+    wui_tk_slice *sl,
+    imm_slice_cache_entry *ce,
     wui_tk_str name,
     uint32_t global_clip_base,
-    uint32_t global_xform_base) {
+    uint32_t global_xform_base,
+    uint32_t built_atlas_w,
+    uint32_t built_atlas_h) {
     if (!sl) return;
     if (!WUI_TK_GROW(im->ordered_slices, im->ordered_slice_cap, im->ordered_slice_count + 1u) ||
         !WUI_TK_GROW(im->ordered_meta, im->ordered_meta_cap, im->ordered_slice_count + 1u)) {
@@ -184,26 +255,107 @@ static void imm_ctx_push_ordered_slice(
     im->ordered_slices[idx] = sl;
     im->ordered_meta[idx] = (imm_ordered_slice_meta){
         .slice = sl,
+        .mutable_slice = sl,
+        .cache_entry = ce,
         .name = name,
         .global_clip_base = global_clip_base,
-        .global_xform_base = global_xform_base
+        .global_xform_base = global_xform_base,
+        .built_atlas_w = built_atlas_w,
+        .built_atlas_h = built_atlas_h,
     };
 }
 
-static void imm_ctx_append_prev_hit(struct wui_tk_imm_impl *im, const imm_hit_entry *src, const wui_tk_slice *sl) {
-    if (!WUI_TK_GROW(im->prev_hits, im->prev_hit_cap, im->prev_hit_count + 1u)) {
+static wui_tk_status imm_ctx_commit_slice_to_scene(
+    struct wui_tk_imm_impl *im,
+    wui_tk_slice *sl,
+    uint32_t *built_w,
+    uint32_t *built_h) {
+    if (!im || !im->scene || !sl) {
+        return WUI_TK_OK;
+    }
+    uint32_t cur_w = 0u;
+    uint32_t cur_h = 0u;
+    wui_tk_imm_i_current_atlas_dims(&cur_w, &cur_h);
+    if (cur_w > 0u && cur_h > 0u) {
+        if (im->scene_atlas_w > 0u && im->scene_atlas_h > 0u &&
+            (im->scene_atlas_w != cur_w || im->scene_atlas_h != cur_h)) {
+            wui_tk_font_rescale_glyph_uvs(
+                im->scene->instances, im->scene->instance_count,
+                im->scene_atlas_w, im->scene_atlas_h, cur_w, cur_h);
+            im->scene_atlas_w = cur_w;
+            im->scene_atlas_h = cur_h;
+        } else if (im->scene_atlas_w == 0u || im->scene_atlas_h == 0u) {
+            im->scene_atlas_w = cur_w;
+            im->scene_atlas_h = cur_h;
+        }
+        if (built_w && built_h && *built_w > 0u && *built_h > 0u &&
+            (*built_w != cur_w || *built_h != cur_h)) {
+            wui_tk_font_rescale_glyph_uvs(
+                sl->instances, sl->instance_count,
+                *built_w, *built_h, cur_w, cur_h);
+            *built_w = cur_w;
+            *built_h = cur_h;
+        }
+    }
+    return wui_tk_slice_commit(im->scene, sl);
+}
+
+static void imm_ctx_rescale_frame_slices(struct wui_tk_imm_impl *im) {
+    uint32_t cur_w = 0u;
+    uint32_t cur_h = 0u;
+    wui_tk_imm_i_current_atlas_dims(&cur_w, &cur_h);
+    if (cur_w == 0u || cur_h == 0u) {
         return;
     }
-    imm_hit_entry copy = *src;
-    if (sl) {
-        copy.clip = (src->clip_slot < sl->clip_count)
-            ? sl->clips[src->clip_slot]
-            : wui_tk_clip_rect_from_rect2f(sl->bounds);
-        copy.xform = (src->xform_slot < sl->xform_count)
-            ? sl->xforms[src->xform_slot]
-            : wui_tk_xform_identity();
+    if (im->scene && im->scene_atlas_w > 0u && im->scene_atlas_h > 0u &&
+        (im->scene_atlas_w != cur_w || im->scene_atlas_h != cur_h)) {
+        wui_tk_font_rescale_glyph_uvs(
+            im->scene->instances, im->scene->instance_count,
+            im->scene_atlas_w, im->scene_atlas_h, cur_w, cur_h);
+        im->scene_atlas_w = cur_w;
+        im->scene_atlas_h = cur_h;
     }
-    im->prev_hits[im->prev_hit_count++] = copy;
+    if (cur_w == im->frame_atlas_w && cur_h == im->frame_atlas_h) {
+        return;
+    }
+    for (uint32_t i = 0u; i < im->slice_cache_count; i++) {
+        imm_slice_cache_entry *ce = im->slice_cache[i];
+        if (ce->last_used_frame != im->frame_index) {
+            continue;
+        }
+        if (ce->built_atlas_w > 0u && ce->built_atlas_h > 0u &&
+            (ce->built_atlas_w != cur_w || ce->built_atlas_h != cur_h)) {
+            wui_tk_font_rescale_glyph_uvs(
+                ce->slice.instances, ce->slice.instance_count,
+                ce->built_atlas_w, ce->built_atlas_h, cur_w, cur_h);
+            ce->built_atlas_w = cur_w;
+            ce->built_atlas_h = cur_h;
+        }
+    }
+    for (uint32_t i = 0u; i < im->ordered_slice_count; i++) {
+        imm_ordered_slice_meta *m = &im->ordered_meta[i];
+        if (m->cache_entry != NULL || !m->mutable_slice) {
+            continue;
+        }
+        if (m->built_atlas_w > 0u && m->built_atlas_h > 0u &&
+            (m->built_atlas_w != cur_w || m->built_atlas_h != cur_h)) {
+            wui_tk_font_rescale_glyph_uvs(
+                m->mutable_slice->instances, m->mutable_slice->instance_count,
+                m->built_atlas_w, m->built_atlas_h, cur_w, cur_h);
+            m->built_atlas_w = cur_w;
+            m->built_atlas_h = cur_h;
+        }
+    }
+    if (im->open_combo_id != 0u && im->combo_atlas_w > 0u && im->combo_atlas_h > 0u &&
+        (im->combo_atlas_w != cur_w || im->combo_atlas_h != cur_h)) {
+        wui_tk_font_rescale_glyph_uvs(
+            im->combo_slice.instances, im->combo_slice.instance_count,
+            im->combo_atlas_w, im->combo_atlas_h, cur_w, cur_h);
+        im->combo_atlas_w = cur_w;
+        im->combo_atlas_h = cur_h;
+    }
+    im->frame_atlas_w = cur_w;
+    im->frame_atlas_h = cur_h;
 }
 
 /* Records an overlay slice for the EndFrame commit. Returns false when the
@@ -258,7 +410,8 @@ static void imm_ctx_commit_deferred_overlays(struct wui_tk_imm_impl *im) {
             ce->global_clip_base = m->global_clip_base;
             ce->global_xform_base = m->global_xform_base;
         }
-        (void)wui_tk_slice_commit(im->scene, &ce->slice);
+        (void)imm_ctx_commit_slice_to_scene(
+            im, &ce->slice, &ce->built_atlas_w, &ce->built_atlas_h);
     }
     im->deferred_overlay_count = 0u;
 }
@@ -338,6 +491,12 @@ static void imm_ctx_init_builder_frame(
     bf->overlay_depth = is_overlay && im->popup_build_depth > 0u
         ? (uint8_t)(im->popup_build_depth - 1u)
         : 0u;
+    bf->id_base = im->id_stack_count;
+    bf->disabled_base = im->disabled_stack_count;
+    bf->padding_base = im->padding_stack_count;
+    bf->spacing_base = im->spacing_stack_count;
+    bf->font_base = im->font_stack_count;
+    wui_tk_imm_i_current_atlas_dims(&bf->entry_atlas_w, &bf->entry_atlas_h);
 }
 
 wui_tk_status wui_tk_imm_init(
@@ -354,7 +513,7 @@ wui_tk_status wui_tk_imm_init(
     if (!im) {
         return WUI_TK_ERR_OUT_OF_MEMORY;
     }
-    wui_tk_status st = wui_tk_frame_arenas_init(&im->frame_arenas, 64u * 1024u);
+    wui_tk_status st = wui_tk_frame_arenas_init(&im->frame_arenas, 8u * 1024u);
     if (st != WUI_TK_OK) {
         free(im);
         return st;
@@ -391,6 +550,16 @@ void wui_tk_imm_destroy(wui_tk_imm_ctx *ctx) {
         free(im->slice_cache[i]);
     }
     free(im->slice_cache);
+    free(im->builders);
+    free(im->id_stack);
+    free(im->disabled_stack);
+    free(im->padding_stack);
+    free(im->spacing_stack);
+    free(im->font_stack);
+    free(im->child_stack);
+    free(im->tab_stack);
+    free(im->card_stack);
+    free(im->popups);
     free(im->ordered_slices);
     free(im->ordered_meta);
     free(im->prev_hits);
@@ -413,9 +582,12 @@ void wui_tk_imm_destroy(wui_tk_imm_ctx *ctx) {
     free(im->drag_type_buf);
     free(im->drag_data_buf);
     free(im->drag_label_buf);
-    for (size_t i = 0u; i < IMM_ELLIPSIZE_CACHE_CAP; i++) {
-        free(im->ellipsize_cache[i].input);
-        free(im->ellipsize_cache[i].output);
+    if (im->ellipsize_cache) {
+        for (size_t i = 0u; i < IMM_ELLIPSIZE_CACHE_CAP; i++) {
+            free(im->ellipsize_cache[i].input);
+            free(im->ellipsize_cache[i].output);
+        }
+        free(im->ellipsize_cache);
     }
     wui_tk_anim_table_destroy(&im->anims);
     wui_tk_slice_destroy(&im->owned_frame_slice);
@@ -579,9 +751,19 @@ wui_tk_status wui_tk_imm_begin_frame(
 
     im->ordered_slice_count = 0u;
     im->builder_depth = 0u;
+    im->id_stack_count = 0u;
+    im->disabled_stack_count = 0u;
+    im->padding_stack_count = 0u;
+    im->spacing_stack_count = 0u;
+    im->font_stack_count = 0u;
     im->child_depth = 0u;
     im->tab_depth = 0u;
     im->card_depth = 0u;
+    wui_tk_imm_i_current_atlas_dims(&im->frame_atlas_w, &im->frame_atlas_h);
+    im->scene_atlas_w = im->frame_atlas_w;
+    im->scene_atlas_h = im->frame_atlas_h;
+    im->combo_atlas_w = 0u;
+    im->combo_atlas_h = 0u;
     im->hits = NULL;
     im->hit_count = 0u;
     im->hit_cap = 0u;
@@ -668,6 +850,16 @@ wui_tk_status wui_tk_imm_begin_slice(
     }
 
     wui_tk_slice *target = slice ? slice : &im->owned_frame_slice;
+    if (!WUI_TK_GROW(im->builders, im->builder_cap, im->builder_depth + 1u)) {
+        return WUI_TK_ERR_OUT_OF_MEMORY;
+    }
+    /* Clear mutable_slice on earlier entries that reused the same uncached slice so
+     * end_frame rescales only the final contents of that slice. */
+    for (uint32_t i = 0u; i < im->ordered_slice_count; i++) {
+        if (im->ordered_meta[i].mutable_slice == target) {
+            im->ordered_meta[i].mutable_slice = NULL;
+        }
+    }
     wui_tk_status st = wui_tk_slice_reset(target, bounds);
     if (st != WUI_TK_OK) {
         return st;
@@ -701,6 +893,10 @@ wui_tk_slice *wui_tk_imm_begin_named_slice(
         }
     }
 
+    if (!WUI_TK_GROW(im->builders, im->builder_cap, im->builder_depth + 1u)) {
+        return NULL;
+    }
+
     imm_slice_cache_entry *ce = imm_ctx_get_or_add_slice_cache(im, name);
     if (!ce) {
         return NULL;
@@ -723,6 +919,8 @@ wui_tk_slice *wui_tk_imm_begin_named_slice(
         }
         ce->hit_count = 0u;
         ce->audit_count = 0u;
+        ce->built_atlas_w = 0u;
+        ce->built_atlas_h = 0u;
         ce->slice.bounds = bounds;
         ce->slice.theme_epoch = theme_ep;
         ce->slice.font_epoch = font_ep;
@@ -742,10 +940,21 @@ wui_tk_status wui_tk_imm_end_slice(wui_tk_imm_ctx *ctx) {
         return WUI_TK_ERR_INVALID_ARG;
     }
     struct wui_tk_imm_impl *im = ctx->impl;
-    imm_builder_frame bf = im->builders[--im->builder_depth];
-    wui_tk_slice *sl = bf.slice;
+    imm_builder_frame *bf = &im->builders[im->builder_depth - 1u];
+    wui_tk_slice *sl = bf->slice;
+    imm_slice_cache_entry *ce = bf->cache_entry;
+    bool is_overlay = bf->is_overlay != 0u;
+    uint8_t overlay_depth = bf->overlay_depth;
+    uint32_t entry_w = bf->entry_atlas_w;
+    uint32_t entry_h = bf->entry_atlas_h;
+    wui_tk_imm_i_rewind_builder_stacks(im, bf);
+    im->builder_depth--;
+    wui_tk_imm_i_rescale_outer_builders(im, sl, entry_w, entry_h);
 
-    if (bf.cache_entry) {
+    if (ce) {
+        if (sl->dirty != 0u || ce->built_atlas_w == 0u || ce->built_atlas_h == 0u) {
+            wui_tk_imm_i_current_atlas_dims(&ce->built_atlas_w, &ce->built_atlas_h);
+        }
         sl->dirty = 0u;
         uint32_t clip_base = 0u;
         uint32_t xform_base = 0u;
@@ -753,25 +962,29 @@ wui_tk_status wui_tk_imm_end_slice(wui_tk_imm_ctx *ctx) {
             clip_base = (im->scene->clip_count > 0u) ? im->scene->clip_count : 1u;
             xform_base = (im->scene->xform_count > 0u) ? im->scene->xform_count : 1u;
         }
-        bf.cache_entry->global_clip_base = clip_base;
-        bf.cache_entry->global_xform_base = xform_base;
+        ce->global_clip_base = clip_base;
+        ce->global_xform_base = xform_base;
         imm_ctx_push_ordered_slice(
-            im, sl,
-            wui_tk_str_from(bf.cache_entry->name, bf.cache_entry->name_len),
-            clip_base, xform_base);
+            im, sl, ce,
+            wui_tk_str_from(ce->name, ce->name_len),
+            clip_base, xform_base, ce->built_atlas_w, ce->built_atlas_h);
         if (im->scene) {
             /* Overlay slices defer to EndFrame, so every base slice paints
              * first and popups stack above them by nesting depth. */
-            if (bf.is_overlay && imm_ctx_defer_overlay(im, bf.cache_entry, bf.overlay_depth)) {
+            if (is_overlay && imm_ctx_defer_overlay(im, ce, overlay_depth)) {
                 return WUI_TK_OK;
             }
-            return wui_tk_slice_commit(im->scene, sl);
+            return imm_ctx_commit_slice_to_scene(im, sl, &ce->built_atlas_w, &ce->built_atlas_h);
         }
         return WUI_TK_OK;
     }
 
     if (sl) {
-        imm_ctx_push_ordered_slice(im, sl, wui_tk_str_from(NULL, 0u), 0u, 0u);
+        uint32_t cur_w = 0u;
+        uint32_t cur_h = 0u;
+        wui_tk_imm_i_current_atlas_dims(&cur_w, &cur_h);
+        imm_ctx_push_ordered_slice(
+            im, sl, NULL, wui_tk_str_from(NULL, 0u), 0u, 0u, cur_w, cur_h);
     }
     return WUI_TK_OK;
 }
@@ -793,14 +1006,18 @@ wui_tk_status wui_tk_imm_commit_slice(wui_tk_imm_ctx *ctx) {
     if (!had_cache && im->scene && sl) {
         uint32_t clip_base = (im->scene->clip_count > 0u) ? im->scene->clip_count : 1u;
         uint32_t xform_base = (im->scene->xform_count > 0u) ? im->scene->xform_count : 1u;
+        uint32_t *bw = NULL;
+        uint32_t *bh = NULL;
         if (im->ordered_slice_count > 0u) {
             imm_ordered_slice_meta *m = &im->ordered_meta[im->ordered_slice_count - 1u];
             if (m->slice == sl) {
                 m->global_clip_base = clip_base;
                 m->global_xform_base = xform_base;
+                bw = &m->built_atlas_w;
+                bh = &m->built_atlas_h;
             }
         }
-        st = wui_tk_slice_commit(im->scene, sl);
+        st = imm_ctx_commit_slice_to_scene(im, sl, bw, bh);
     }
     return st;
 }
@@ -877,10 +1094,12 @@ wui_tk_status wui_tk_imm_end_frame(wui_tk_imm_ctx *ctx) {
         }
     }
 
+    imm_ctx_rescale_frame_slices(im);
     imm_ctx_commit_deferred_overlays(im);
 
     if (im->open_combo_id != 0u && im->scene && im->combo_slice.op_count > 0u) {
-        (void)wui_tk_slice_commit(im->scene, &im->combo_slice);
+        (void)imm_ctx_commit_slice_to_scene(
+            im, &im->combo_slice, &im->combo_atlas_w, &im->combo_atlas_h);
     }
 
     /* Prune popups not drawn during the frame (unless newly opened via OpenPopup). */
@@ -916,7 +1135,7 @@ wui_tk_status wui_tk_imm_end_frame(wui_tk_imm_ctx *ctx) {
         if (wui_tk_slice_reset(&im->tooltip_slice, tip_rect) == WUI_TK_OK) {
             if (wui_tk_paint_tooltip(&im->tooltip_slice, &im->palette, &im->metrics,
                                      tip_rect, im->tooltip_text) == WUI_TK_OK) {
-                (void)wui_tk_slice_commit(im->scene, &im->tooltip_slice);
+                (void)imm_ctx_commit_slice_to_scene(im, &im->tooltip_slice, NULL, NULL);
             }
         }
     }
@@ -942,21 +1161,34 @@ wui_tk_status wui_tk_imm_end_frame(wui_tk_imm_ctx *ctx) {
             (void)wui_tk_paint_aligned_text(
                 &im->drag_preview_slice, &im->metrics, prect,
                 im->drag_drop.preview_label, WUI_TK_FONT_REGULAR, fsz, im->palette.text_primary, true);
-            (void)wui_tk_slice_commit(im->scene, &im->drag_preview_slice);
+            (void)imm_ctx_commit_slice_to_scene(im, &im->drag_preview_slice, NULL, NULL);
         }
     }
 
+    imm_ctx_rescale_frame_slices(im);
+
     /* Rebuild prev_hits snapshot from cached slices (preserving layer order) and anonymous hits. */
     im->prev_hit_count = 0u;
+    uint64_t total_hits = (uint64_t)im->hit_count;
     for (uint32_t s = 0u; s < im->slice_cache_count; s++) {
-        imm_slice_cache_entry *ce = im->slice_cache[s];
+        const imm_slice_cache_entry *ce = im->slice_cache[s];
         if (ce->last_used_frame != im->frame_index) continue;
-        for (uint32_t h = 0u; h < ce->hit_count; h++) {
-            imm_ctx_append_prev_hit(im, &ce->hits[h], &ce->slice);
-        }
+        total_hits += (uint64_t)ce->hit_count;
     }
-    for (uint32_t h = 0u; h < im->hit_count; h++) {
-        imm_ctx_append_prev_hit(im, &im->hits[h], NULL);
+    if (total_hits > 0u && total_hits <= (uint64_t)UINT32_MAX &&
+        WUI_TK_GROW(im->prev_hits, im->prev_hit_cap, (uint32_t)total_hits)) {
+        for (uint32_t s = 0u; s < im->slice_cache_count; s++) {
+            const imm_slice_cache_entry *ce = im->slice_cache[s];
+            if (ce->last_used_frame != im->frame_index || ce->hit_count == 0u) continue;
+            memcpy(im->prev_hits + im->prev_hit_count, ce->hits,
+                   (size_t)ce->hit_count * sizeof(imm_hit_entry));
+            im->prev_hit_count += ce->hit_count;
+        }
+        if (im->hit_count > 0u) {
+            memcpy(im->prev_hits + im->prev_hit_count, im->hits,
+                   (size_t)im->hit_count * sizeof(imm_hit_entry));
+            im->prev_hit_count += im->hit_count;
+        }
     }
 
     /* Close popups on outside left click or Escape key, keeping any popup opened during this frame. */
@@ -1055,7 +1287,21 @@ bool wui_tk_imm_begin_child(
     wui_tk_vec2f start = parent->cursor;
     wui_tk_rect2f outer = wui_tk_rect2f_make(start.x, start.y, wui_tk_max_f(1.0f, w), wui_tk_max_f(1.0f, h));
 
-    wui_tk_id child_id = wui_tk_imm_i_resolve_id_b(parent, id);
+    wui_tk_id child_id = wui_tk_imm_i_resolve_id_b(im, parent, id);
+    wui_tk_slice *parent_slice = parent->slice;
+    imm_slice_cache_entry *parent_ce = parent->cache_entry;
+    wui_tk_font_role parent_role = parent->font_role;
+    float parent_fsz = parent->unscaled_font_size;
+    wui_tk_vec2f parent_spacing = parent->spacing;
+    wui_tk_vec2f parent_padding = parent->padding;
+    bool parent_disabled = wui_tk_imm_i_is_disabled(parent);
+    bool parent_overlay = parent->is_overlay != 0u;
+
+    if (!WUI_TK_GROW(im->child_stack, im->child_stack_cap, im->child_depth + 1u) ||
+        !WUI_TK_GROW(im->builders, im->builder_cap, im->builder_depth + 1u)) {
+        return false;
+    }
+
     im->child_stack[im->child_depth++] = (imm_child_scope){
         .id = child_id,
         .outer_rect = outer,
@@ -1065,24 +1311,21 @@ bool wui_tk_imm_begin_child(
 
     imm_builder_frame *child = &im->builders[im->builder_depth++];
     imm_ctx_init_builder_frame(
-        im, child, parent->slice, parent->cache_entry, outer, false, parent->is_overlay != 0u);
-    child->font_role = parent->font_role;
-    child->unscaled_font_size = parent->unscaled_font_size;
-    child->spacing = parent->spacing;
-    if (wui_tk_imm_i_is_disabled(parent)) {
+        im, child, parent_slice, parent_ce, outer, false, parent_overlay);
+    child->font_role = parent_role;
+    child->unscaled_font_size = parent_fsz;
+    child->spacing = parent_spacing;
+    if (parent_disabled) {
         child->disabled_count = 1u;
     }
-    if (parent->id_depth > 0u) {
-        child->id_stack[0] = child_id;
-        child->id_depth = 1u;
-    } else {
-        child->id_stack[0] = child_id;
+    if (WUI_TK_GROW(im->id_stack, im->id_stack_cap, im->id_stack_count + 1u)) {
+        im->id_stack[im->id_stack_count++] = child_id;
         child->id_depth = 1u;
     }
 
     if (padded) {
-        float px = parent->padding.x > 0.0f ? parent->padding.x : wui_tk_imm_i_px(im, 12.0f);
-        float py = parent->padding.y > 0.0f ? parent->padding.y : wui_tk_imm_i_px(im, 10.0f);
+        float px = parent_padding.x > 0.0f ? parent_padding.x : wui_tk_imm_i_px(im, 12.0f);
+        float py = parent_padding.y > 0.0f ? parent_padding.y : wui_tk_imm_i_px(im, 10.0f);
         child->padding = wui_tk_vec2f_make(px, py);
         child->cursor = wui_tk_vec2f_make(outer.x + px, outer.y + py);
     } else {
@@ -1120,16 +1363,21 @@ void wui_tk_imm_end_child(wui_tk_imm_ctx *ctx) {
     }
     struct wui_tk_imm_impl *im = ctx->impl;
     imm_child_scope scope = im->child_stack[--im->child_depth];
-    imm_builder_frame child = im->builders[--im->builder_depth];
+    imm_builder_frame *child = &im->builders[im->builder_depth - 1u];
+    wui_tk_slice *child_slice = child->slice;
+    float child_content_max_y = child->content_max_y;
+    float child_pad_y = child->padding.y;
+    wui_tk_imm_i_rewind_builder_stacks(im, child);
+    im->builder_depth--;
     imm_builder_frame *parent = &im->builders[im->builder_depth - 1u];
 
-    (void)wui_tk_slice_pop_xform(child.slice);
-    (void)wui_tk_slice_pop_clip(child.slice);
+    (void)wui_tk_slice_pop_xform(child_slice);
+    (void)wui_tk_slice_pop_clip(child_slice);
 
     if (scope.scrollable) {
         imm_scroll_entry *sc = wui_tk_imm_i_get_scroll_state(im, scope.id);
         if (sc) {
-            float content_h = wui_tk_max_f(0.0f, child.content_max_y + child.padding.y - scope.outer_rect.y);
+            float content_h = wui_tk_max_f(0.0f, child_content_max_y + child_pad_y - scope.outer_rect.y);
             sc->content_height = content_h;
             float view_h = scope.outer_rect.height;
             float max_scroll_y = wui_tk_max_f(0.0f, content_h - view_h);
@@ -1311,7 +1559,7 @@ void wui_tk_imm_open_popup(
     }
     struct wui_tk_imm_impl *im = ctx->impl;
     imm_builder_frame *parent = wui_tk_imm_i_active_builder(ctx);
-    wui_tk_id resolved = parent ? wui_tk_imm_i_resolve_id_b(parent, id) : imm_i_hash_str(WUI_TK_FNV1A64_BASIS, id);
+    wui_tk_id resolved = parent ? wui_tk_imm_i_resolve_id_b(im, parent, id) : imm_i_hash_str(WUI_TK_FNV1A64_BASIS, id);
 
     uint32_t target_depth = im->popup_build_depth == 0u
         ? 0u
@@ -1325,7 +1573,8 @@ void wui_tk_imm_open_popup(
         }
         im->popup_count = target_depth;
     }
-    if (im->popup_count >= IMM_MAX_POPUP_DEPTH) {
+    if (im->popup_count >= IMM_MAX_POPUP_DEPTH ||
+        !WUI_TK_GROW(im->popups, im->popup_cap, im->popup_count + 1u)) {
         return;
     }
 
@@ -1352,7 +1601,7 @@ bool wui_tk_imm_begin_popup(wui_tk_imm_ctx *ctx, wui_tk_str id, wui_tk_vec2f min
     }
     struct wui_tk_imm_impl *im = ctx->impl;
     imm_builder_frame *parent = wui_tk_imm_i_active_builder(ctx);
-    wui_tk_id resolved = parent ? wui_tk_imm_i_resolve_id_b(parent, id) : imm_i_hash_str(WUI_TK_FNV1A64_BASIS, id);
+    wui_tk_id resolved = parent ? wui_tk_imm_i_resolve_id_b(im, parent, id) : imm_i_hash_str(WUI_TK_FNV1A64_BASIS, id);
 
     uint32_t found_idx = im->popup_count;
     for (uint32_t i = 0u; i < im->popup_count; i++) {
@@ -1462,7 +1711,7 @@ bool wui_tk_imm_is_popup_open(const wui_tk_imm_ctx *ctx, wui_tk_str id) {
     }
     const struct wui_tk_imm_impl *im = ctx->impl;
     imm_builder_frame *parent = wui_tk_imm_i_active_builder(ctx);
-    wui_tk_id resolved = parent ? wui_tk_imm_i_resolve_id_b(parent, id) : imm_i_hash_str(WUI_TK_FNV1A64_BASIS, id);
+    wui_tk_id resolved = parent ? wui_tk_imm_i_resolve_id_b(im, parent, id) : imm_i_hash_str(WUI_TK_FNV1A64_BASIS, id);
     for (uint32_t i = 0u; i < im->popup_count; i++) {
         if (im->popups[i].id == resolved ||
             (id.len == strlen(im->popups[i].name) &&

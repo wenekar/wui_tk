@@ -258,11 +258,6 @@ bool wui_tk_vk_target_ensure_swapchain(wui_tk_gpu_target *target, uint32_t req_w
     target->acquire_count = acq_count;
     target->acquire_index = 0u;
     target->needs_rebuild = false;
-
-    if (wui_tk_vk_get_pipeline(ctx, target->surface_format.format) == VK_NULL_HANDLE) {
-        wui_tk_vk_target_destroy_swapchain(target);
-        return false;
-    }
     return true;
 }
 

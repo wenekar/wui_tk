@@ -421,28 +421,6 @@ static bool attach_demo_fonts(
     return icons_loaded;
 }
 
-static void blit_rgba8_to_yasl_xrgb(const uint8_t *src_rgba, struct yasl_cpu_frame *dst) {
-    int stride_px = dst->stride_bytes > 0
-        ? dst->stride_bytes / (int)sizeof(uint32_t)
-        : dst->pixel_width;
-    for (int y = 0; y < dst->pixel_height; y++) {
-        const uint8_t *srow = src_rgba + (size_t)y * (size_t)dst->pixel_width * 4u;
-        uint32_t *drow = dst->pixels + (size_t)y * (size_t)stride_px;
-        for (int x = 0; x < dst->pixel_width; x++) {
-            uint32_t r = srow[x * 4 + 0];
-            uint32_t g = srow[x * 4 + 1];
-            uint32_t b = srow[x * 4 + 2];
-            uint32_t a = srow[x * 4 + 3];
-            if (a < 255u) {
-                r = (r * a + 127u) / 255u;
-                g = (g * a + 127u) / 255u;
-                b = (b * a + 127u) / 255u;
-            }
-            drow[x] = (a << 24) | (r << 16) | (g << 8) | b;
-        }
-    }
-}
-
 static void build_demo_ui(
     wui_tk_imm_ctx *imm,
     wui_tk_palette *pal,
@@ -938,8 +916,6 @@ int main(int argc, char **argv) {
     input_state.mouse_pos = wui_tk_vec2f_make(-10000.0f, -10000.0f);
     input_state.prev_mouse_pos = input_state.mouse_pos;
 
-    uint8_t *rgba_buf = NULL;
-    size_t rgba_cap = 0u;
     uint32_t target_w = 0u;
     uint32_t target_h = 0u;
     enum yasl_cursor applied_cursor = YASL_CURSOR_ARROW;
@@ -1022,21 +998,16 @@ int main(int argc, char **argv) {
         } else {
             struct yasl_cpu_frame cf = {0};
             if (yasl_cpu_acquire(surface, &cf) == 0) {
+#ifdef WUI_TK_ENABLE_CPU_RENDER
                 if (cf.pixels && cf.pixel_width > 0 && cf.pixel_height > 0) {
-                    size_t need = (size_t)cf.pixel_width * (size_t)cf.pixel_height * 4u;
-                    if (need > rgba_cap) {
-                        uint8_t *grown = (uint8_t *)realloc(rgba_buf, need);
-                        if (grown) {
-                            rgba_buf = grown;
-                            rgba_cap = need;
-                        }
-                    }
-                    if (rgba_buf && rgba_cap >= need &&
-                        wui_tk_renderer_render_offscreen(
-                            renderer, &scene,
-                            (uint32_t)cf.pixel_width, (uint32_t)cf.pixel_height,
-                            dpr, palette.background, now_ms, rgba_buf, need) == WUI_TK_OK) {
-                        blit_rgba8_to_yasl_xrgb(rgba_buf, &cf);
+                    int stride_px = cf.stride_bytes > 0
+                        ? cf.stride_bytes / (int)sizeof(uint32_t)
+                        : cf.pixel_width;
+                    if (wui_tk_renderer_render_xrgb(
+                            renderer, &scene, cf.pixels,
+                            cf.pixel_width, cf.pixel_height, stride_px,
+                            wui_tk_rect2i_make(0, 0, 0, 0),
+                            palette.background, dpr, now_ms) == WUI_TK_OK) {
                         (void)yasl_cpu_commit(surface, NULL, 0);
                     } else {
                         yasl_cpu_discard(surface);
@@ -1044,6 +1015,9 @@ int main(int argc, char **argv) {
                 } else {
                     yasl_cpu_discard(surface);
                 }
+#else
+                yasl_cpu_discard(surface);
+#endif
             }
         }
         uint64_t r1 = wui_tk_time_now_ns();
@@ -1065,7 +1039,6 @@ int main(int argc, char **argv) {
         demo_input_end_frame(&input_state);
     }
 
-    free(rgba_buf);
     wui_tk_scene_destroy(&scene);
 #if defined(WUI_TK_ENABLE_VULKAN)
     if (gpu_target) {

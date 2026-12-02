@@ -15,9 +15,9 @@ typedef void (*wui_tk_font_wake_fn)(void);
 
 /* Returns the role-based font system that serves scene text for the process and creates it on
  * the first call, with system fallback enabled for the regular, bold, and monospace roles and
- * the current hinting and antialiasing settings. Creation starts the background system-font
- * scan, which warms the platform font resolver so that the first fallback lookup does not
- * stall a frame. Returns NULL when creation fails. Main thread only. */
+ * the current hinting and antialiasing settings. Creation does not start a background
+ * system-font scan; fallback glyphs resolve lazily on first miss unless a caller explicitly
+ * invokes wui_tk_font_start_system_scan(). Returns NULL when creation fails. Main thread only. */
 wui_tk_font_system *wui_tk_font_shared_system(void);
 
 /* Sets the function that the scan worker thread calls when the system-font scan of the shared

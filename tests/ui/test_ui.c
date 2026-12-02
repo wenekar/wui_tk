@@ -62,16 +62,17 @@ static wui_tk_font_system *empty_shared_fonts(void) {
     return fonts;
 }
 
-/* Waits for the shared font system's system-font scan and lets the next frame poll apply its
- * result. Finishing the scan discards cached fallback placeholders and advances the font epoch,
- * which invalidates cached slices, so tests that assert slice caching settle the scan first. */
+/* Waits for an active system-font scan on the shared font system and lets the next frame poll
+ * apply its result. When no background scan was started, applies frame start without spinning. */
 static void settle_shared_font_scan(void) {
     wui_tk_font_system *fonts = wui_tk_font_shared_system();
     assert(fonts != NULL);
-    for (int i = 0; i < 1000 && !wui_tk_font_system_scan_is_ready(fonts); i++) {
-        thrd_sleep(&(struct timespec){ .tv_nsec = 10 * 1000 * 1000 }, NULL);
+    if (wui_tk_font_system_scan_is_started(fonts)) {
+        for (int i = 0; i < 1000 && !wui_tk_font_system_scan_is_ready(fonts); i++) {
+            thrd_sleep(&(struct timespec){ .tv_nsec = 10 * 1000 * 1000 }, NULL);
+        }
+        assert(wui_tk_font_system_scan_is_ready(fonts));
     }
-    assert(wui_tk_font_system_scan_is_ready(fonts));
     wui_tk_font_shared_begin_frame(0.0f);
 }
 
@@ -1901,6 +1902,247 @@ static void test_multiline_double_click_and_multiline_selection(void) {
     wui_tk_font_shared_system_destroy();
 }
 
+/* Exercises dynamic shared stacks across nested slices/children/cards/tabs and verifies
+ * automatic stack rewinding on pop plus lazy ellipsize cache initialization/teardown. */
+static void test_imm_nested_dynamic_stacks_and_unwinding(void) {
+    wui_tk_palette pal = wui_tk_palette_preset(WUI_TK_THEME_DARK);
+    wui_tk_metrics metrics = wui_tk_metrics_default(1.0f);
+
+    /* Minimal init + destroy with no lazy allocations exercised. */
+    wui_tk_imm_ctx empty_imm = {0};
+    assert(wui_tk_imm_init(&empty_imm, &pal, &metrics) == WUI_TK_OK);
+    wui_tk_imm_destroy(&empty_imm);
+
+    wui_tk_imm_ctx imm = {0};
+    wui_tk_scene scene = {0};
+    wui_tk_rect2f vp = wui_tk_rect2f_make(0.0f, 0.0f, 800.0f, 600.0f);
+    assert(wui_tk_imm_init(&imm, &pal, &metrics) == WUI_TK_OK);
+
+    wui_tk_imm_input in = {0};
+    in.now_ms = 100u;
+    assert(wui_tk_imm_begin_frame(&imm, &scene, vp, &in) == WUI_TK_OK);
+    assert(wui_tk_imm_begin_named_slice(&imm, WUI_TK_LIT("outer"), vp, true) != NULL);
+
+    /* Push 20 entries on all 5 shared stacks to force dynamic WUI_TK_GROW beyond initial cap. */
+    for (int i = 0; i < 20; i++) {
+        wui_tk_imm_push_id_int(&imm, (int64_t)(100 + i));
+        wui_tk_imm_begin_disabled(&imm, (i % 5) == 0);
+        wui_tk_imm_push_padding(&imm, wui_tk_vec2f_make((float)(2 + i), (float)(3 + i)));
+        wui_tk_imm_push_item_spacing(&imm, wui_tk_vec2f_make((float)(4 + i), (float)(5 + i)));
+        wui_tk_imm_push_font(
+            &imm, (i & 1) ? WUI_TK_FONT_BOLD : WUI_TK_FONT_MONO, (float)(12 + i));
+    }
+    wui_tk_id outer_resolved_id = wui_tk_imm_resolve_id(&imm, WUI_TK_LIT("item"));
+    wui_tk_vec2f outer_pad = wui_tk_imm_padding(&imm);
+    wui_tk_vec2f outer_sp = wui_tk_imm_item_spacing(&imm);
+    wui_tk_font_role outer_role = wui_tk_imm_font_role(&imm);
+    float outer_fsz = wui_tk_imm_scaled_font_size(&imm);
+    assert(fabsf(outer_pad.x - 21.0f) < 1e-4f && fabsf(outer_pad.y - 22.0f) < 1e-4f);
+    assert(fabsf(outer_sp.x - 23.0f) < 1e-4f && fabsf(outer_sp.y - 24.0f) < 1e-4f);
+    assert(outer_role == WUI_TK_FONT_BOLD && fabsf(outer_fsz - 31.0f) < 1e-4f);
+
+    /* Nested child pushes further onto shared stacks and leaves pushes unpopped to verify rewind. */
+    assert(wui_tk_imm_begin_child(
+        &imm, WUI_TK_LIT("inner_child"), wui_tk_vec2f_make(300.0f, 200.0f), true, false));
+    for (int i = 0; i < 18; i++) {
+        wui_tk_imm_push_id_int(&imm, (int64_t)(500 + i));
+        wui_tk_imm_begin_disabled(&imm, true);
+        wui_tk_imm_push_padding(&imm, wui_tk_vec2f_make((float)(40 + i), (float)(41 + i)));
+        wui_tk_imm_push_item_spacing(&imm, wui_tk_vec2f_make((float)(50 + i), (float)(51 + i)));
+        wui_tk_imm_push_font(&imm, WUI_TK_FONT_MONO, (float)(20 + i));
+    }
+    assert(wui_tk_imm_resolve_id(&imm, WUI_TK_LIT("item")) != outer_resolved_id);
+    assert(fabsf(wui_tk_imm_padding(&imm).x - 57.0f) < 1e-4f);
+    assert(fabsf(wui_tk_imm_item_spacing(&imm).x - 67.0f) < 1e-4f);
+    assert(wui_tk_imm_font_role(&imm) == WUI_TK_FONT_MONO);
+    wui_tk_imm_end_child(&imm);
+
+    /* Parent slice state must be 100% intact after child rewound shared stacks. */
+    assert(wui_tk_imm_resolve_id(&imm, WUI_TK_LIT("item")) == outer_resolved_id);
+    assert(fabsf(wui_tk_imm_padding(&imm).x - outer_pad.x) < 1e-4f);
+    assert(fabsf(wui_tk_imm_item_spacing(&imm).x - outer_sp.x) < 1e-4f);
+    assert(wui_tk_imm_font_role(&imm) == outer_role);
+    assert(fabsf(wui_tk_imm_scaled_font_size(&imm) - outer_fsz) < 1e-4f);
+
+    /* Unwind outer pushes cleanly and check restoration at every step. */
+    for (int i = 19; i >= 0; i--) {
+        wui_tk_imm_pop_font(&imm);
+        wui_tk_imm_pop_item_spacing(&imm);
+        wui_tk_imm_pop_padding(&imm);
+        wui_tk_imm_end_disabled(&imm);
+        wui_tk_imm_pop_id(&imm);
+    }
+    assert(wui_tk_imm_font_role(&imm) == WUI_TK_FONT_REGULAR);
+    assert(fabsf(wui_tk_imm_scaled_font_size(&imm) - metrics.body_size) < 1e-4f);
+
+    /* Exercise lazy card_stack, tab_stack, and ellipsize_cache allocations. */
+    assert(wui_tk_imm_begin_card(&imm, WUI_TK_LIT("card1"), wui_tk_rgba(0, 0, 0, 0), 8.0f));
+    if (wui_tk_imm_begin_tab_bar(&imm, WUI_TK_LIT("tabs1"))) {
+        if (wui_tk_imm_begin_tab_item(&imm, WUI_TK_LIT("TabA"))) {
+            wui_tk_str ell1 = wui_tk_imm_ellipsize_middle(
+                &imm, WUI_TK_LIT("very_long_filename_for_lazy_cache_test.txt"), 64.0f, NULL);
+            wui_tk_str ell2 = wui_tk_imm_ellipsize_middle(
+                &imm, WUI_TK_LIT("very_long_filename_for_lazy_cache_test.txt"), 64.0f, NULL);
+            assert(ell1.len > 0u && ell1.len == ell2.len);
+            assert(memcmp(ell1.data, ell2.data, ell1.len) == 0);
+            wui_tk_imm_end_tab_item(&imm);
+        }
+        wui_tk_imm_end_tab_bar(&imm);
+    }
+    wui_tk_imm_end_card(&imm);
+
+    assert(wui_tk_imm_end_slice(&imm) == WUI_TK_OK);
+    assert(wui_tk_imm_end_frame(&imm) == WUI_TK_OK);
+
+    wui_tk_scene_destroy(&scene);
+    wui_tk_imm_destroy(&imm);
+    wui_tk_font_shared_system_destroy();
+}
+
+/* Verifies that mid-frame glyph atlas growth rescales earlier glyphs inside the active slice,
+ * earlier slices in the same frame, the committed scene, and cached slices reused next frame. */
+static void test_imm_mid_frame_atlas_grow_rescales_uvs(void) {
+    const char *ttf = inter_regular_path();
+    assert(ttf != NULL);
+
+    wui_tk_font_system *fonts = empty_shared_fonts();
+    assert(wui_tk_font_add_file(fonts, WUI_TK_FONT_REGULAR, wui_tk_cstr(ttf), NULL, NULL) == WUI_TK_OK);
+
+    wui_tk_palette pal = wui_tk_palette_preset(WUI_TK_THEME_DARK);
+    wui_tk_metrics metrics = wui_tk_metrics_default(1.0f);
+    wui_tk_rect2f vp = wui_tk_rect2f_make(0.0f, 0.0f, 800.0f, 600.0f);
+    wui_tk_imm_ctx imm = {0};
+    wui_tk_scene scene = {0};
+    assert(wui_tk_imm_init(&imm, &pal, &metrics) == WUI_TK_OK);
+
+    wui_tk_glyph_atlas atlas_start = {0};
+    assert(wui_tk_font_get_atlas(fonts, &atlas_start) == WUI_TK_OK);
+    assert(atlas_start.width > 0u && atlas_start.height > 0u);
+
+    wui_tk_imm_input in = {0};
+    in.now_ms = 100u;
+    assert(wui_tk_imm_begin_frame(&imm, &scene, vp, &in) == WUI_TK_OK);
+
+    /* Slice A emits small text before any atlas growth. */
+    wui_tk_slice *slice_a = wui_tk_imm_begin_named_slice(
+        &imm, WUI_TK_LIT("slice_a"), wui_tk_rect2f_make(0.0f, 0.0f, 400.0f, 100.0f), true);
+    assert(slice_a != NULL);
+    (void)wui_tk_imm_add_text(
+        &imm, wui_tk_vec2f_make(10.0f, 10.0f), WUI_TK_LIT("HelloAtlas"),
+        pal.text_primary, 0.0f);
+    assert(wui_tk_imm_end_slice(&imm) == WUI_TK_OK);
+
+    wui_tk_glyph_atlas atlas_after_a = {0};
+    assert(wui_tk_font_get_atlas(fonts, &atlas_after_a) == WUI_TK_OK);
+    assert(slice_a->instance_count > 0u);
+    uint32_t a_count = slice_a->instance_count;
+    wui_tk_instance *a_before = (wui_tk_instance *)malloc((size_t)a_count * sizeof(wui_tk_instance));
+    assert(a_before != NULL);
+    memcpy(a_before, slice_a->instances, (size_t)a_count * sizeof(wui_tk_instance));
+
+    /* Slice B first emits small text, then bakes large glyphs until the shared atlas grows. */
+    wui_tk_slice *slice_b = wui_tk_imm_begin_named_slice(
+        &imm, WUI_TK_LIT("slice_b"), wui_tk_rect2f_make(0.0f, 120.0f, 800.0f, 480.0f), true);
+    assert(slice_b != NULL);
+    (void)wui_tk_imm_add_text(
+        &imm, wui_tk_vec2f_make(10.0f, 130.0f), WUI_TK_LIT("EarlyInB"),
+        pal.text_primary, 0.0f);
+    uint32_t b_early_count = slice_b->instance_count;
+    assert(b_early_count > 0u);
+    wui_tk_instance *b_early_before = (wui_tk_instance *)malloc(
+        (size_t)b_early_count * sizeof(wui_tk_instance));
+    assert(b_early_before != NULL);
+    memcpy(b_early_before, slice_b->instances, (size_t)b_early_count * sizeof(wui_tk_instance));
+
+    static const char k_alphabet[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    wui_tk_glyph_atlas atlas_now = atlas_after_a;
+    for (int sz_i = 0; sz_i < 8; sz_i++) {
+        float big_px = 72.0f + (float)sz_i * 18.0f;
+        wui_tk_imm_push_font(&imm, WUI_TK_FONT_REGULAR, big_px);
+        (void)wui_tk_imm_add_text(
+            &imm, wui_tk_vec2f_make(10.0f, 180.0f), wui_tk_cstr(k_alphabet),
+            pal.text_primary, 0.0f);
+        wui_tk_imm_pop_font(&imm);
+        assert(wui_tk_font_get_atlas(fonts, &atlas_now) == WUI_TK_OK);
+        if (atlas_now.width != atlas_after_a.width || atlas_now.height != atlas_after_a.height) {
+            break;
+        }
+    }
+    assert(atlas_now.width > atlas_after_a.width || atlas_now.height > atlas_after_a.height);
+
+    /* Earlier glyphs inside Slice B must already be rescaled in-place by wui_tk_imm_add_text(). */
+    wui_tk_font_rescale_glyph_uvs(
+        b_early_before, b_early_count,
+        atlas_after_a.width, atlas_after_a.height, atlas_now.width, atlas_now.height);
+    for (uint32_t i = 0u; i < b_early_count; i++) {
+        assert(slice_b->instances[i].uv_min_x == b_early_before[i].uv_min_x);
+        assert(slice_b->instances[i].uv_min_y == b_early_before[i].uv_min_y);
+        assert(slice_b->instances[i].uv_max_x == b_early_before[i].uv_max_x);
+        assert(slice_b->instances[i].uv_max_y == b_early_before[i].uv_max_y);
+    }
+
+    assert(wui_tk_imm_end_slice(&imm) == WUI_TK_OK);
+    assert(wui_tk_imm_end_frame(&imm) == WUI_TK_OK);
+
+    /* Compute expected post-grow UVs for Slice A and verify both cached Slice A and scene. */
+    wui_tk_font_rescale_glyph_uvs(
+        a_before, a_count,
+        atlas_after_a.width, atlas_after_a.height, atlas_now.width, atlas_now.height);
+    const wui_tk_slice *found_a = wui_tk_imm_find_slice(&imm, WUI_TK_LIT("slice_a"));
+    assert(found_a != NULL && found_a->instance_count == a_count);
+    assert(scene.instance_count >= a_count);
+    for (uint32_t i = 0u; i < a_count; i++) {
+        assert(found_a->instances[i].uv_min_x == a_before[i].uv_min_x);
+        assert(found_a->instances[i].uv_min_y == a_before[i].uv_min_y);
+        assert(found_a->instances[i].uv_max_x == a_before[i].uv_max_x);
+        assert(found_a->instances[i].uv_max_y == a_before[i].uv_max_y);
+        assert(scene.instances[i].uv_min_x == a_before[i].uv_min_x);
+        assert(scene.instances[i].uv_min_y == a_before[i].uv_min_y);
+        assert(scene.instances[i].uv_max_x == a_before[i].uv_max_x);
+        assert(scene.instances[i].uv_max_y == a_before[i].uv_max_y);
+    }
+
+    /* Frame 2: atlas_grow() bumped font_epoch so cached Slice A invalidates cleanly and rebuilds
+     * at the new atlas dimensions; Frame 3 then hits the warm cache without rebuilding. */
+    in.now_ms = 116u;
+    assert(wui_tk_imm_begin_frame(&imm, &scene, vp, &in) == WUI_TK_OK);
+    wui_tk_slice *rebuilt_a = wui_tk_imm_begin_named_slice(
+        &imm, WUI_TK_LIT("slice_a"), wui_tk_rect2f_make(0.0f, 0.0f, 400.0f, 100.0f), false);
+    assert(rebuilt_a != NULL && rebuilt_a->dirty != 0u);
+    (void)wui_tk_imm_add_text(
+        &imm, wui_tk_vec2f_make(10.0f, 10.0f), WUI_TK_LIT("HelloAtlas"),
+        pal.text_primary, 0.0f);
+    assert(wui_tk_imm_end_slice(&imm) == WUI_TK_OK);
+    assert(wui_tk_imm_end_frame(&imm) == WUI_TK_OK);
+    assert(scene.instance_count == a_count);
+    for (uint32_t i = 0u; i < a_count; i++) {
+        int32_t dx0 = (int32_t)scene.instances[i].uv_min_x - (int32_t)a_before[i].uv_min_x;
+        int32_t dy0 = (int32_t)scene.instances[i].uv_min_y - (int32_t)a_before[i].uv_min_y;
+        int32_t dx1 = (int32_t)scene.instances[i].uv_max_x - (int32_t)a_before[i].uv_max_x;
+        int32_t dy1 = (int32_t)scene.instances[i].uv_max_y - (int32_t)a_before[i].uv_max_y;
+        assert(dx0 >= -1 && dx0 <= 1);
+        assert(dy0 >= -1 && dy0 <= 1);
+        assert(dx1 >= -1 && dx1 <= 1);
+        assert(dy1 >= -1 && dy1 <= 1);
+    }
+
+    in.now_ms = 132u;
+    assert(wui_tk_imm_begin_frame(&imm, &scene, vp, &in) == WUI_TK_OK);
+    wui_tk_slice *reused_a = wui_tk_imm_begin_named_slice(
+        &imm, WUI_TK_LIT("slice_a"), wui_tk_rect2f_make(0.0f, 0.0f, 400.0f, 100.0f), false);
+    assert(reused_a != NULL && reused_a->dirty == 0u);
+    assert(wui_tk_imm_end_slice(&imm) == WUI_TK_OK);
+    assert(wui_tk_imm_end_frame(&imm) == WUI_TK_OK);
+    assert(scene.instance_count == a_count);
+
+    free(b_early_before);
+    free(a_before);
+    wui_tk_scene_destroy(&scene);
+    wui_tk_imm_destroy(&imm);
+    wui_tk_font_shared_system_destroy();
+}
+
 int main(void) {
     test_poisoned_empty_slices();
     test_imm_widgets_and_ping_pong_frames();
@@ -1918,6 +2160,8 @@ int main(void) {
     test_collapsible_reset_icon_and_segmented_pill_regressions();
     test_tooltip_and_input_text_emit_glyph_instances();
     test_multiline_double_click_and_multiline_selection();
+    test_imm_nested_dynamic_stacks_and_unwinding();
+    test_imm_mid_frame_atlas_grow_rescales_uvs();
     printf("test_ui: all tests passed!\n");
     return 0;
 }

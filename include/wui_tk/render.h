@@ -111,6 +111,24 @@ WUI_TK_EXPORT int wui_tk_render_isa_resolve(int requested);
 WUI_TK_EXPORT wui_tk_str wui_tk_render_isa_name(int isa);
 
 /* Rasterizes scene on the CPU into a packed 0xAARRGGBB XRGB pixel buffer of width x height
+ * pixels with row stride stride_pixels, using the glyph atlas synchronized on r when present.
+ * Clamps drawing to paint_clip when non-empty.
+ * Errors: WUI_TK_ERR_INVALID_ARG when r, scene, or out_xrgb is NULL, width or height is not
+ * positive, or stride_pixels is less than width; WUI_TK_ERR_VALIDATION when scene fails
+ * validation. */
+WUI_TK_EXPORT wui_tk_status wui_tk_renderer_render_xrgb(
+    wui_tk_renderer *r,
+    const wui_tk_scene *scene,
+    uint32_t *out_xrgb,
+    int32_t width,
+    int32_t height,
+    int32_t stride_pixels,
+    wui_tk_rect2i paint_clip,
+    wui_tk_color clear,
+    float dpr,
+    uint32_t frame_time_ms);
+
+/* Rasterizes scene on the CPU into a packed 0xAARRGGBB XRGB pixel buffer of width x height
  * pixels with row stride stride_pixels. Clamps drawing to paint_clip when non-empty.
  * Optional atlas may be NULL when no glyph instances appear. */
 WUI_TK_EXPORT wui_tk_status wui_tk_render_scene_cpu(

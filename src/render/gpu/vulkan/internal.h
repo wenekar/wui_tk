@@ -49,6 +49,7 @@ typedef struct wui_tk_vk_fns {
     PFN_vkFreeMemory FreeMemory;
     PFN_vkMapMemory MapMemory;
     PFN_vkUnmapMemory UnmapMemory;
+    PFN_vkInvalidateMappedMemoryRanges InvalidateMappedMemoryRanges;
     PFN_vkCreateBuffer CreateBuffer;
     PFN_vkDestroyBuffer DestroyBuffer;
     PFN_vkGetBufferMemoryRequirements GetBufferMemoryRequirements;
@@ -61,7 +62,6 @@ typedef struct wui_tk_vk_fns {
     PFN_vkDestroyImageView DestroyImageView;
     PFN_vkCreateDescriptorPool CreateDescriptorPool;
     PFN_vkDestroyDescriptorPool DestroyDescriptorPool;
-    PFN_vkResetDescriptorPool ResetDescriptorPool;
     PFN_vkCreateDescriptorSetLayout CreateDescriptorSetLayout;
     PFN_vkDestroyDescriptorSetLayout DestroyDescriptorSetLayout;
     PFN_vkAllocateDescriptorSets AllocateDescriptorSets;
@@ -84,6 +84,7 @@ typedef struct wui_tk_vk_fns {
     PFN_vkBeginCommandBuffer BeginCommandBuffer;
     PFN_vkEndCommandBuffer EndCommandBuffer;
     PFN_vkCmdPipelineBarrier2 CmdPipelineBarrier2;
+    PFN_vkCmdClearColorImage CmdClearColorImage;
     PFN_vkCmdCopyBufferToImage CmdCopyBufferToImage;
     PFN_vkCmdCopyImageToBuffer CmdCopyImageToBuffer;
     PFN_vkCmdBeginRendering CmdBeginRendering;
@@ -112,6 +113,8 @@ typedef struct wui_tk_vk_buffer {
     VkDeviceMemory memory;
     void *mapped;
     size_t capacity;
+    uint64_t handle_gen;
+    bool is_coherent;
 } wui_tk_vk_buffer;
 
 typedef struct wui_tk_vk_image_slot {
@@ -122,6 +125,7 @@ typedef struct wui_tk_vk_image_slot {
     VkImageLayout layout;
     uint32_t width;
     uint32_t height;
+    uint64_t handle_gen;
     bool external;
     bool live;
     bool needs_upload;
@@ -131,6 +135,22 @@ typedef struct wui_tk_vk_image_slot {
     uint64_t wait_semaphore_value;
     bool wait_pending;
 } wui_tk_vk_image_slot;
+
+typedef struct wui_tk_vk_atlas_plane {
+    wui_tk_vk_image_slot img;
+    uint64_t serial;
+    uint32_t req_w;
+    uint32_t req_h;
+    uint32_t req_fmt;
+    uint8_t *pending_buf;
+    size_t pending_cap;
+    size_t pending_bytes;
+    wui_tk_rect2i pending_rect;
+    bool pending_full;
+    bool needs_clear;
+    bool dirty;
+    bool retire_pending;
+} wui_tk_vk_atlas_plane;
 
 typedef struct wui_tk_vk_retired_image {
     uint64_t retire_after_serial;
@@ -153,6 +173,17 @@ typedef struct wui_tk_vk_transform_gpu {
 WUI_TK_STATIC_ASSERT(sizeof(wui_tk_vk_transform_gpu) == 32,
                      "wui_tk_vk_transform_gpu must match 32-byte std430 layout");
 
+typedef struct wui_tk_vk_buf_binding_cache {
+    VkBuffer buffer;
+    VkDeviceSize range;
+    uint64_t gen;
+} wui_tk_vk_buf_binding_cache;
+
+typedef struct wui_tk_vk_img_binding_cache {
+    VkImageView view;
+    uint64_t gen;
+} wui_tk_vk_img_binding_cache;
+
 typedef struct wui_tk_vk_frame_slot {
     uint64_t submitted_serial;
     VkCommandPool cmd_pool;
@@ -165,10 +196,15 @@ typedef struct wui_tk_vk_frame_slot {
     wui_tk_vk_buffer clips;
     wui_tk_vk_buffer waveform_draws;
     wui_tk_vk_buffer waveform_peaks;
+    uint64_t uploaded_peaks_gen;
 
-    wui_tk_vk_buffer *staging_buffers;
-    uint32_t staging_count;
-    uint32_t staging_cap;
+    wui_tk_vk_buffer staging;
+    size_t staging_used;
+
+    wui_tk_vk_buf_binding_cache cached_bufs[5];
+    wui_tk_vk_img_binding_cache cached_glyph_r8;
+    wui_tk_vk_img_binding_cache cached_glyph_rgba;
+    wui_tk_vk_img_binding_cache cached_textures[WUI_TK_VK_TEXTURE_ARRAY_COUNT];
 } wui_tk_vk_frame_slot;
 
 typedef struct wui_tk_vk_offscreen {
@@ -226,6 +262,10 @@ struct wui_tk_gpu_context {
     bool has_dual_src_blend;
     char description[256];
 
+    VkPhysicalDeviceMemoryProperties mem_props;
+    VkDeviceSize copy_offset_align;
+    uint64_t next_handle_gen;
+
     VkSemaphore frame_semaphore;
     uint64_t next_serial;
     uint64_t submitted_serial;
@@ -250,30 +290,18 @@ struct wui_tk_gpu_context {
     uint32_t retiring_count;
     uint32_t retiring_cap;
 
+    wui_tk_vk_buffer fallback_zero_ssbo;
     wui_tk_vk_image_slot fallback_white;
     wui_tk_vk_image_slot fallback_r8;
     wui_tk_vk_image_slot fallback_rgba_zero;
 
-    wui_tk_vk_image_slot glyph_atlas;
-    uint64_t glyph_atlas_serial;
-    uint32_t glyph_atlas_req_width;
-    uint32_t glyph_atlas_req_height;
-    uint32_t glyph_atlas_req_format;
-    uint8_t *glyph_atlas_pending;
-    size_t glyph_atlas_pending_bytes;
-    bool glyph_atlas_dirty;
-
-    wui_tk_vk_image_slot glyph_atlas_rgba;
-    uint64_t glyph_atlas_rgba_serial;
-    uint32_t glyph_atlas_rgba_req_width;
-    uint32_t glyph_atlas_rgba_req_height;
-    uint32_t glyph_atlas_rgba_req_format;
-    uint8_t *glyph_atlas_rgba_pending;
-    size_t glyph_atlas_rgba_pending_bytes;
-    bool glyph_atlas_rgba_dirty;
+    wui_tk_vk_atlas_plane glyph_atlas;
+    wui_tk_vk_atlas_plane glyph_atlas_rgba;
 
     uint16_t *waveform_peaks;
     size_t waveform_peak_count;
+    size_t waveform_peak_cap;
+    uint64_t waveform_peaks_gen;
 
     wui_tk_late_latch_fn late_latch_fn;
     void *late_latch_user;
@@ -282,8 +310,6 @@ struct wui_tk_gpu_context {
 
     wui_tk_instance *scratch_instances;
     uint32_t scratch_instances_cap;
-    wui_tk_vk_transform_gpu *scratch_transforms;
-    uint32_t scratch_transforms_cap;
     wui_tk_xform *scratch_xforms;
     uint32_t scratch_xforms_cap;
 
@@ -297,6 +323,9 @@ struct wui_tk_gpu_context {
 bool wui_tk_vk_is_srgb_format(VkFormat format);
 uint32_t wui_tk_vk_memory_type(wui_tk_gpu_context *ctx, uint32_t type_bits, VkMemoryPropertyFlags want);
 bool wui_tk_vk_buffer_ensure(wui_tk_gpu_context *ctx, wui_tk_vk_buffer *buf, size_t bytes, VkBufferUsageFlags usage);
+bool wui_tk_vk_buffer_ensure_staging(wui_tk_gpu_context *ctx, wui_tk_vk_buffer *buf, size_t bytes);
+bool wui_tk_vk_buffer_ensure_readback(wui_tk_gpu_context *ctx, wui_tk_vk_buffer *buf, size_t bytes);
+void wui_tk_vk_buffer_invalidate(wui_tk_gpu_context *ctx, const wui_tk_vk_buffer *buf);
 void wui_tk_vk_buffer_destroy(wui_tk_gpu_context *ctx, wui_tk_vk_buffer *buf);
 bool wui_tk_vk_create_image_2d(wui_tk_gpu_context *ctx, uint32_t width, uint32_t height,
                                VkFormat format, VkImageUsageFlags usage,

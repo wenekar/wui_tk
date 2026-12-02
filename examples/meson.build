@@ -1,5 +1,12 @@
 if has_yasl
-    yasl_imm_demo_deps = [wui_tk_dep, yasl_dep]
+    yasl_imm_demo_deps = [
+        wui_tk_base_dep,
+        wui_tk_scene_dep,
+        wui_tk_font_dep,
+        wui_tk_render_dep,
+        wui_tk_ui_dep,
+        yasl_dep,
+    ]
     if has_vulkan
         yasl_imm_demo_deps += vulkan_headers
     endif

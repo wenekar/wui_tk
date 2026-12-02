@@ -56,7 +56,9 @@ wui_tk_font_system *wui_tk_font_shared_system(void) {
         (void)wui_tk_font_enable_system_fallback(shared_system, WUI_TK_FONT_REGULAR, 400u);
         (void)wui_tk_font_enable_system_fallback(shared_system, WUI_TK_FONT_BOLD, 700u);
         (void)wui_tk_font_enable_system_fallback(shared_system, WUI_TK_FONT_MONO, 400u);
-        wui_tk_font_start_system_scan(shared_system, shared_scan_finished, NULL);
+        /* Resolve fallback faces lazily on first miss instead of spawning a boot scan thread;
+         * keep shared_scan_finished wired for callers that opt in to wui_tk_font_start_system_scan(). */
+        wui_tk_font_set_scan_wake(shared_system, shared_scan_finished, NULL);
     }
     return shared_system;
 }

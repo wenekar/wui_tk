@@ -1,6 +1,7 @@
 #include "font/internal/cell_resolver.h"
 #include "render/cpu/cell_cache.h"
 #include "render/cpu/decor.h"
+#include "render/cpu/kernels.h"
 #include "render/cpu/raster.h"
 #include "render/internal/grid_walk.h"
 #include "wui_tk/font.h"
@@ -10,6 +11,7 @@
 #include "wui_tk/unicode.h"
 
 #include <assert.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1316,12 +1318,344 @@ static void test_plan_shift_fast_paths(void) {
     assert(out.n_moves == 1 && moves[0].dst == 0 && moves[0].src == 1 && moves[0].count == 7);
 }
 
+static float ref_clampf01(float v) {
+    if (v < 0.0f) return 0.0f;
+    if (v > 1.0f) return 1.0f;
+    return v;
+}
+
+static uint8_t ref_quantize_cov_f(float a) {
+    int32_t v = (int32_t)floorf(ref_clampf01(a) * 255.0f + 0.5f);
+    if (v < 0) v = 0;
+    if (v > 255) v = 255;
+    return (uint8_t)v;
+}
+
+static float ref_sd_rounded_box(
+    float px, float py, float hx, float hy, uint8_t corner_mask, float radius) {
+    float r = 0.0f;
+    if (px < 0.0f) {
+        r = (py < 0.0f)
+            ? ((corner_mask & WUI_TK_CORNER_TOP_LEFT) ? radius : 0.0f)
+            : ((corner_mask & WUI_TK_CORNER_BOTTOM_LEFT) ? radius : 0.0f);
+    } else {
+        r = (py < 0.0f)
+            ? ((corner_mask & WUI_TK_CORNER_TOP_RIGHT) ? radius : 0.0f)
+            : ((corner_mask & WUI_TK_CORNER_BOTTOM_RIGHT) ? radius : 0.0f);
+    }
+    float min_h = hx < hy ? hx : hy;
+    if (r > min_h) r = min_h;
+    float qx = fabsf(px) - hx + r;
+    float qy = fabsf(py) - hy + r;
+    float ox = qx > 0.0f ? qx : 0.0f;
+    float oy = qy > 0.0f ? qy : 0.0f;
+    float inner = qx > qy ? qx : qy;
+    if (inner > 0.0f) inner = 0.0f;
+    return sqrtf(ox * ox + oy * oy) + inner - r;
+}
+
+static void ref_paint_solid_rect_full_sdf(
+    uint32_t *px,
+    int32_t w,
+    int32_t h,
+    wui_tk_rect2i paint_clip,
+    wui_tk_rect2f rect,
+    wui_tk_vec2f offset,
+    wui_tk_clip_rect scene_clip,
+    wui_tk_color fill,
+    wui_tk_color border,
+    float radius_px,
+    float border_px,
+    uint8_t corner_mask,
+    float dpr) {
+    const struct wui_tk_render_kernels *k =
+        wui_tk_render_kernels_for(wui_tk_render_isa_resolve(WUI_TK_ISA_AUTO));
+    wui_tk_rect2i target = wui_tk_rect2i_intersect(wui_tk_rect2i_make(0, 0, w, h), paint_clip);
+    float hx = rect.width * 0.5f;
+    float hy = rect.height * 0.5f;
+    float cx = rect.x + hx;
+    float cy = rect.y + hy;
+    float eff_dpr = dpr > 0.5f ? dpr : 0.5f;
+    float fill_a_f = (float)fill.a / 255.0f;
+    float border_a_f = (float)border.a / 255.0f;
+    uint32_t fill_opaque = wui_tk_color_to_argb32(fill) | 0xFF000000u;
+    uint32_t border_opaque = wui_tk_color_to_argb32(border) | 0xFF000000u;
+    bool has_border = border_px > 0.0f && border.a > 0u;
+
+    for (int32_t py = target.y; py < target.y + target.height; py++) {
+        float wy = ((float)py + 0.5f) / dpr;
+        if (wy < scene_clip.min_y || wy > scene_clip.max_y) {
+            continue;
+        }
+        float dy0 = wy - scene_clip.min_y;
+        float dy1 = scene_clip.max_y - wy;
+        float min_cd_y = dy0 < dy1 ? dy0 : dy1;
+        float ly = (wy - offset.y) - cy;
+        uint32_t *row = px + (size_t)py * (size_t)w;
+        for (int32_t p = target.x; p < target.x + target.width; p++) {
+            float wx = ((float)p + 0.5f) / dpr;
+            if (wx < scene_clip.min_x || wx > scene_clip.max_x) {
+                continue;
+            }
+            float dx0 = wx - scene_clip.min_x;
+            float dx1 = scene_clip.max_x - wx;
+            float min_cd = dx0 < dx1 ? dx0 : dx1;
+            if (min_cd_y < min_cd) min_cd = min_cd_y;
+            float clip_alpha = ref_clampf01(min_cd * eff_dpr + 0.5f);
+            if (clip_alpha <= 0.001f) {
+                continue;
+            }
+            float lx = (wx - offset.x) - cx;
+            float d = ref_sd_rounded_box(lx, ly, hx, hy, corner_mask, radius_px);
+            float outer_cov = ref_clampf01(0.5f - d * eff_dpr) * clip_alpha;
+            if (outer_cov <= 0.0f) {
+                continue;
+            }
+            uint8_t fc = 0u;
+            uint8_t bc = 0u;
+            if (has_border) {
+                float stroke_mix = ref_clampf01(0.5f + (d + border_px) * eff_dpr);
+                fc = ref_quantize_cov_f(fill_a_f * (1.0f - stroke_mix) * outer_cov);
+                bc = ref_quantize_cov_f(border_a_f * stroke_mix * outer_cov);
+            } else {
+                fc = ref_quantize_cov_f(fill_a_f * outer_cov);
+            }
+            if (fill.a > 0u && fc > 0u) {
+                k->blend_any(row + p, &fc, 1, fill_opaque);
+            }
+            if (bc > 0u) {
+                k->blend_any(row + p, &bc, 1, border_opaque);
+            }
+        }
+    }
+}
+
+/* Verifies that the 9-patch solid-rect interior fast path matches the full per-pixel
+ * SDF evaluator bit-for-bit across radii, borders, fills, corner masks, clips, and DPRs. */
+static void test_solid_rect_9patch_pixel_exact_vs_full_sdf(void) {
+    static const float radii[3] = { 0.0f, 6.0f, 14.0f };
+    static const float borders[3] = { 0.0f, 1.0f, 2.0f };
+    static const wui_tk_color fills[3] = {
+        { 44u, 118u, 212u, 255u },
+        { 44u, 118u, 212u, 128u },
+        { 0u, 0u, 0u, 0u },
+    };
+    static const uint8_t masks[4] = {
+        WUI_TK_CORNER_ALL,
+        WUI_TK_CORNER_TOP_LEFT | WUI_TK_CORNER_TOP_RIGHT,
+        WUI_TK_CORNER_BOTTOM_RIGHT,
+        WUI_TK_CORNER_NONE,
+    };
+    static const float dprs[2] = { 1.0f, 2.0f };
+    const wui_tk_color border_col = wui_tk_rgba(240u, 180u, 60u, 220u);
+
+    for (size_t di = 0u; di < 2u; di++) {
+        float dpr = dprs[di];
+        int32_t w = (int32_t)(96.0f * dpr);
+        int32_t h = (int32_t)(72.0f * dpr);
+        size_t n = (size_t)w * (size_t)h;
+        uint32_t *got = (uint32_t *)malloc(n * sizeof(uint32_t));
+        uint32_t *ref = (uint32_t *)malloc(n * sizeof(uint32_t));
+        assert(got && ref);
+
+        const wui_tk_rect2i clips[3] = {
+            wui_tk_rect2i_make(0, 0, w, h),
+            wui_tk_rect2i_make((int32_t)(10.0f * dpr), (int32_t)(8.0f * dpr),
+                               (int32_t)(48.0f * dpr), (int32_t)(38.0f * dpr)),
+            wui_tk_rect2i_make((int32_t)(28.0f * dpr), (int32_t)(24.0f * dpr),
+                               (int32_t)(30.0f * dpr), (int32_t)(20.0f * dpr)),
+        };
+
+        for (size_t ri = 0u; ri < 3u; ri++) {
+            for (size_t bi = 0u; bi < 3u; bi++) {
+                for (size_t fi = 0u; fi < 3u; fi++) {
+                    if (fills[fi].a == 0u && borders[bi] == 0.0f) {
+                        continue;
+                    }
+                    for (size_t mi = 0u; mi < 4u; mi++) {
+                        for (size_t ci = 0u; ci < 3u; ci++) {
+                            wui_tk_scene s = {0};
+                            wui_tk_rect2f vp = wui_tk_rect2f_make(0.0f, 0.0f, 96.0f, 72.0f);
+                            assert(wui_tk_scene_reset(&s, vp) == WUI_TK_OK);
+                            wui_tk_vec2f offset = (mi == 2u)
+                                ? wui_tk_vec2f_make(3.0f, -2.0f)
+                                : wui_tk_vec2f_make(0.0f, 0.0f);
+                            if (offset.x != 0.0f || offset.y != 0.0f) {
+                                assert(wui_tk_scene_push_xform(
+                                           &s, wui_tk_xform_translate(offset.x, offset.y), false) == WUI_TK_OK);
+                            }
+                            wui_tk_clip_rect sc_clip = wui_tk_clip_rect_from_rect2f(vp);
+                            if (ci == 1u) {
+                                wui_tk_rect2f sub = wui_tk_rect2f_make(12.0f, 10.0f, 68.0f, 50.0f);
+                                assert(wui_tk_scene_push_clip(&s, sub, true) == WUI_TK_OK);
+                                sc_clip = wui_tk_clip_rect_from_rect2f(sub);
+                            }
+                            wui_tk_rect2f rect = wui_tk_rect2f_make(8.0f, 6.0f, 76.0f, 56.0f);
+                            assert(wui_tk_scene_add_rect(
+                                       &s, rect, fills[fi], radii[ri],
+                                       border_col, borders[bi], masks[mi]) == WUI_TK_OK);
+                            if (ci == 1u) {
+                                assert(wui_tk_scene_pop_clip(&s) == WUI_TK_OK);
+                            }
+                            if (offset.x != 0.0f || offset.y != 0.0f) {
+                                assert(wui_tk_scene_pop_xform(&s) == WUI_TK_OK);
+                            }
+
+                            wui_tk_color clear_col = wui_tk_rgba(0x18u, 0x26u, 0x38u, 0xFFu);
+                            uint32_t clear_word = wui_tk_color_to_argb32(clear_col);
+                            wui_tk_rect2i target = wui_tk_rect2i_intersect(
+                                wui_tk_rect2i_make(0, 0, w, h), clips[ci]);
+                            for (size_t p = 0u; p < n; p++) {
+                                got[p] = 0xFF776655u;
+                                ref[p] = 0xFF776655u;
+                            }
+                            for (int32_t py = target.y; py < target.y + target.height; py++) {
+                                for (int32_t px_i = target.x; px_i < target.x + target.width; px_i++) {
+                                    ref[(size_t)py * (size_t)w + (size_t)px_i] = clear_word;
+                                }
+                            }
+                            assert(wui_tk_render_scene_cpu(
+                                       &s, NULL, got, w, h, w, clips[ci], clear_col, dpr, 0u) == WUI_TK_OK);
+                            ref_paint_solid_rect_full_sdf(
+                                ref, w, h, clips[ci], rect, offset, sc_clip,
+                                fills[fi], borders[bi] > 0.0f ? border_col : wui_tk_rgba(0, 0, 0, 0),
+                                radii[ri], borders[bi], masks[mi], dpr);
+                            assert(memcmp(got, ref, n * sizeof(uint32_t)) == 0);
+                            wui_tk_scene_destroy(&s);
+                        }
+                    }
+                }
+            }
+        }
+        free(got);
+        free(ref);
+    }
+}
+
+/* Verifies that wui_tk_render_scene_cpu_rgba8() preserves pixels outside paint_clip
+ * for both aligned in-place swizzle and unaligned/non-4-stride fallback paths. */
+static void test_render_scene_cpu_rgba8_clipped_and_alignment(void) {
+    enum { W = 64, H = 48 };
+    wui_tk_scene s = {0};
+    wui_tk_rect2f vp = wui_tk_rect2f_make(0.0f, 0.0f, (float)W, (float)H);
+    assert(wui_tk_scene_reset(&s, vp) == WUI_TK_OK);
+    assert(wui_tk_scene_add_rect(
+               &s, wui_tk_rect2f_make(4.0f, 4.0f, 56.0f, 40.0f),
+               wui_tk_rgba(30u, 140u, 220u, 255u), 8.0f,
+               wui_tk_rgba(250u, 190u, 40u, 255u), 2.0f, WUI_TK_CORNER_ALL) == WUI_TK_OK);
+    assert(wui_tk_scene_add_rect(
+               &s, wui_tk_rect2f_make(16.0f, 12.0f, 32.0f, 24.0f),
+               wui_tk_rgba(220u, 50u, 90u, 140u), 6.0f,
+               wui_tk_rgba(0u, 0u, 0u, 0u), 0.0f, WUI_TK_CORNER_ALL) == WUI_TK_OK);
+
+    wui_tk_rect2i clip = wui_tk_rect2i_make(10, 8, 28, 22);
+    wui_tk_color clear_col = wui_tk_rgba(0x11u, 0x22u, 0x33u, 0xFFu);
+
+    /* Ground truth from wui_tk_render_scene_cpu converted to RGBA8 bytes. */
+    uint32_t argb_ref[W * H];
+    fill_px(argb_ref, W * H, 0x00000000u);
+    assert(wui_tk_render_scene_cpu(
+               &s, NULL, argb_ref, W, H, W, clip, clear_col, 1.0f, 0u) == WUI_TK_OK);
+
+    /* 1. 4-byte-aligned output with 4-byte-multiple stride (zero-malloc in-place swizzle). */
+    uint32_t aligned_words[W * H];
+    uint8_t *aligned_rgba = (uint8_t *)(void *)aligned_words;
+    for (int32_t p = 0; p < W * H; p++) {
+        aligned_rgba[p * 4 + 0] = 0xAAu;
+        aligned_rgba[p * 4 + 1] = 0xBBu;
+        aligned_rgba[p * 4 + 2] = 0xCCu;
+        aligned_rgba[p * 4 + 3] = 0xDDu;
+    }
+
+    assert(wui_tk_render_scene_cpu_rgba8(
+               &s, NULL, aligned_rgba, W, H, W * 4, clip, clear_col, 1.0f, 0u) == WUI_TK_OK);
+    for (int32_t y = 0; y < H; y++) {
+        for (int32_t x = 0; x < W; x++) {
+            bool inside = (x >= clip.x && x < clip.x + clip.width &&
+                           y >= clip.y && y < clip.y + clip.height);
+            const uint8_t *got = aligned_rgba + ((size_t)y * W + (size_t)x) * 4u;
+            if (!inside) {
+                assert(got[0] == 0xAAu && got[1] == 0xBBu && got[2] == 0xCCu && got[3] == 0xDDu);
+            } else {
+                wui_tk_color want = wui_tk_color_from_argb32(argb_ref[y * W + x]);
+                assert(got[0] == want.r && got[1] == want.g && got[2] == want.b && got[3] == want.a);
+            }
+        }
+    }
+
+    /* 2. Unaligned output pointer (buf + 1) and non-4-multiple stride (W * 4 + 2) fallback. */
+    int32_t odd_stride = W * 4 + 2;
+    uint8_t *raw = (uint8_t *)malloc((size_t)odd_stride * (size_t)H + 4u);
+    assert(raw != NULL);
+    uint8_t *unaligned = raw + 1u;
+    for (int32_t y = 0; y < H; y++) {
+        uint8_t *row = unaligned + (size_t)y * (size_t)odd_stride;
+        for (int32_t x = 0; x < W; x++) {
+            row[x * 4 + 0] = 0xAAu;
+            row[x * 4 + 1] = 0xBBu;
+            row[x * 4 + 2] = 0xCCu;
+            row[x * 4 + 3] = 0xDDu;
+        }
+        row[W * 4 + 0] = 0xEEu;
+        row[W * 4 + 1] = 0xFFu;
+    }
+    assert(wui_tk_render_scene_cpu_rgba8(
+               &s, NULL, unaligned, W, H, odd_stride, clip, clear_col, 1.0f, 0u) == WUI_TK_OK);
+    for (int32_t y = 0; y < H; y++) {
+        const uint8_t *row = unaligned + (size_t)y * (size_t)odd_stride;
+        assert(row[W * 4 + 0] == 0xEEu && row[W * 4 + 1] == 0xFFu);
+        for (int32_t x = 0; x < W; x++) {
+            bool inside = (x >= clip.x && x < clip.x + clip.width &&
+                           y >= clip.y && y < clip.y + clip.height);
+            const uint8_t *got = row + x * 4;
+            if (!inside) {
+                assert(got[0] == 0xAAu && got[1] == 0xBBu && got[2] == 0xCCu && got[3] == 0xDDu);
+            } else {
+                const uint8_t *al = aligned_rgba + ((size_t)y * W + (size_t)x) * 4u;
+                assert(memcmp(got, al, 4u) == 0);
+            }
+        }
+    }
+
+    free(raw);
+    wui_tk_scene_destroy(&s);
+}
+
+/* Exercises px_paint_float_op() across both the <=1024 stack inline_cov path and >1024 heap fallback. */
+static void test_px_float_op_wide_span_heap_fallback(void) {
+    enum { W = 1200, H = 8 };
+    wui_tk_scene s = {0};
+    wui_tk_scene_style st = {
+        .color = from_argb(0xFF336699u),
+        .blend = WUI_TK_BLEND_PREMUL,
+    };
+    assert(wui_tk_scene_add_rect_f_px(
+               &s, wui_tk_rect2f_make(0.0f, 0.0f, 64.0f, 4.0f), &st) == WUI_TK_OK);
+    assert(wui_tk_scene_add_rect_f_px(
+               &s, wui_tk_rect2f_make(0.0f, 4.0f, (float)W, 4.0f), &st) == WUI_TK_OK);
+
+    uint32_t *out = (uint32_t *)malloc((size_t)W * (size_t)H * sizeof(uint32_t));
+    assert(out != NULL);
+    fill_px(out, (size_t)W * (size_t)H, 0xFF000000u);
+    wui_tk_render_scene_cpu_clipped(&s, NULL, out, W, H, W, wui_tk_rect2i_make(0, 0, W, H));
+    assert(out[0 * W + 0] == 0xFF336699u);
+    assert(out[0 * W + 63] == 0xFF336699u);
+    assert(out[0 * W + 64] == 0xFF000000u);
+    assert(out[5 * W + 0] == 0xFF336699u);
+    assert(out[5 * W + 1199] == 0xFF336699u);
+    free(out);
+    wui_tk_scene_destroy(&s);
+}
+
 int main(void) {
     wui_tk_srgb_build_luts();
     assert(wui_tk_cell_font_init());
     assert(wui_tk_font_instance_default() != NULL);
     test_blend_modes_and_blend_rect();
     test_image_shapes_text_and_gradients();
+    test_solid_rect_9patch_pixel_exact_vs_full_sdf();
+    test_render_scene_cpu_rgba8_clipped_and_alignment();
+    test_px_float_op_wide_span_heap_fallback();
     test_row_clip_equivalence();
     test_grapheme_rendering();
     test_configured_size_metrics_and_paint();

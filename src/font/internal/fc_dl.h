@@ -66,6 +66,7 @@ typedef struct wui_tk_fc_api {
     FcBool (*FcInit)(void);
     void (*FcFini)(void);
     FcConfig *(*FcInitLoadConfigAndFonts)(void);
+    FcConfig *(*FcConfigReference)(FcConfig *);
     void (*FcConfigDestroy)(FcConfig *);
     FcBool (*FcConfigAppFontAddDir)(FcConfig *, const FcChar8 *);
     FcBool (*FcConfigAppFontAddFile)(FcConfig *, const FcChar8 *);
@@ -107,7 +108,7 @@ bool wui_tk_fc_retain(void);
 /* Decrements the Fontconfig active reference count and calls FcFini() on 1->0. */
 void wui_tk_fc_release_ref(void);
 
-/* Acquires a standalone FcConfig via FcInitLoadConfigAndFonts() while retaining a ref. */
+/* Acquires a reference to the current FcConfig via FcConfigReference(NULL) while retaining a ref. */
 FcConfig *wui_tk_fc_acquire_config(void);
 
 /* Destroys cfg and releases the matching Fontconfig ref. */

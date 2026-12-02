@@ -88,7 +88,7 @@ typedef enum wui_tk_atlas_dirty_flag {
 } wui_tk_atlas_dirty_flag;
 
 /* Configuration descriptor for wui_tk_font_system_create().
- * Zero-initialized {0} uses DPR 1.0, 1024 px initial atlas, 4096 px max atlas, and auto hinting. */
+ * Zero-initialized {0} uses DPR 1.0, 512 px initial atlas, 4096 px max atlas, and auto hinting. */
 typedef struct wui_tk_font_system_desc {
     float device_pixel_ratio;
     uint32_t initial_atlas_size;
@@ -186,8 +186,13 @@ typedef struct wui_tk_glyph_atlas {
     uint32_t r8_stride;
     uint32_t rgba8_stride;
     uint64_t upload_serial;
+    uint64_t dirty_base_serial;
     wui_tk_rect2i dirty_rect;
     uint32_t dirty_flags;
+    uint64_t rgba8_upload_serial;
+    uint64_t rgba8_dirty_base_serial;
+    wui_tk_rect2i rgba8_dirty_rect;
+    uint32_t rgba8_dirty_flags;
 } wui_tk_glyph_atlas;
 
 /* Returns the nil font face handle {0, 0}. */
@@ -430,6 +435,16 @@ uint8_t wui_tk_font_atlas_sample(const wui_tk_font_system *sys, int32_t x, int32
 /* Returns the straight-alpha RGBA8 texel at atlas pixel (x, y), or {0} when out of bounds. */
 wui_tk_color wui_tk_font_atlas_sample_rgba(const wui_tk_font_system *sys, int32_t x, int32_t y);
 
+/* Rescales glyph-atlas UNORM16 UVs on WUI_TK_PRIM_GLYPH instances after an atlas resize from
+ * (old_w, old_h) to (new_w, new_h). Skips non-glyph instances and non-atlas texture slots. */
+void wui_tk_font_rescale_glyph_uvs(
+    wui_tk_instance *instances,
+    uint32_t count,
+    uint32_t old_w,
+    uint32_t old_h,
+    uint32_t new_w,
+    uint32_t new_h);
+
 /* Completion notification callback invoked on the background system font scanner thread. */
 typedef void (*wui_tk_font_scan_wake_fn)(void *userdata);
 
@@ -452,8 +467,16 @@ void wui_tk_font_prepare_cap_metrics(wui_tk_font_system *sys, float scale);
  * re-resolve cleanly after new fallback fonts arrive. Returns true if any entry was discarded. */
 bool wui_tk_font_discard_missing_glyphs(wui_tk_font_system *sys);
 
+/* Sets the default completion callback used if wui_tk_font_start_system_scan() is later called
+ * with a NULL on_ready callback. No-op once a scan has started. */
+void wui_tk_font_set_scan_wake(
+    wui_tk_font_system *sys,
+    wui_tk_font_scan_wake_fn on_ready,
+    void *userdata);
+
 /* Launches asynchronous system-font discovery once on a background worker thread and invokes
- * on_ready(userdata) upon completion. Safe to call repeatedly; subsequent calls are no-ops. */
+ * on_ready(userdata) (or the default wake callback when on_ready is NULL) upon completion.
+ * Safe to call repeatedly; subsequent calls are no-ops. */
 void wui_tk_font_start_system_scan(
     wui_tk_font_system *sys,
     wui_tk_font_scan_wake_fn on_ready,
@@ -463,6 +486,9 @@ void wui_tk_font_start_system_scan(
  * discovery finishes, incrementing wui_tk_font_fallback_epoch() when any were cleared. Later polls
  * do nothing. Returns true if placeholders cleared. Main thread only. */
 bool wui_tk_font_poll_system_scan(wui_tk_font_system *sys);
+
+/* Returns true when wui_tk_font_start_system_scan() has been invoked on sys. */
+bool wui_tk_font_system_scan_is_started(const wui_tk_font_system *sys);
 
 /* Returns true when the system-font discovery scan has completed. */
 bool wui_tk_font_system_scan_is_ready(const wui_tk_font_system *sys);

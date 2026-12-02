@@ -37,7 +37,7 @@ static inline void wui_tk_font_mutex_unlock(wui_tk_font_mutex *m) { pthread_mute
 #endif
 
 #define WUI_TK_FONT_REF_SIZE_PX 64
-#define WUI_TK_FONT_ATLAS_DEFAULT_INIT 1024u
+#define WUI_TK_FONT_ATLAS_DEFAULT_INIT 512u
 #define WUI_TK_FONT_ATLAS_DEFAULT_MAX 4096u
 #define WUI_TK_FONT_GRID_SLOTS 4096u
 
@@ -65,6 +65,50 @@ typedef struct wui_tk_be_shaped_glyph {
     int32_t y_offset_26;
 } wui_tk_be_shaped_glyph;
 
+/* Backing storage mode for a reference-counted font data blob. */
+typedef enum wui_tk_font_blob_kind {
+    WUI_TK_FONT_BLOB_BORROWED = 0,
+    WUI_TK_FONT_BLOB_HEAP = 1,
+    WUI_TK_FONT_BLOB_MMAP = 2
+} wui_tk_font_blob_kind;
+
+/* Reference-counted font byte buffer deduplicated by file identity or borrowed address. */
+typedef struct wui_tk_font_blob {
+    wui_tk_font_blob_kind kind;
+    const uint8_t *bytes;
+    size_t len;
+    uint32_t refcount;
+    bool has_file_id;
+    char *path;
+#ifdef _WIN32
+    uint32_t vol_serial;
+    uint32_t file_index_hi;
+    uint32_t file_index_lo;
+    uint64_t write_time;
+#else
+    uint64_t dev;
+    uint64_t ino;
+    int64_t mtime_sec;
+    int64_t mtime_nsec;
+#endif
+    struct wui_tk_font_blob *next;
+} wui_tk_font_blob;
+
+/* Reference-counted backend face handle and cached table metrics shared across roles. */
+typedef struct wui_tk_font_shared_face {
+    wui_tk_font_blob *blob;
+    uint32_t face_index;
+    void *be_face;
+    int32_t units_per_em;
+    int32_t hhea_ascender;
+    int32_t hhea_descender;
+    uint32_t weight;
+    float cap_height_units;
+    bool is_italic;
+    uint32_t refcount;
+    struct wui_tk_font_shared_face *next;
+} wui_tk_font_shared_face;
+
 /* Registered font source slot inside wui_tk_font_system (slot 0 is reserved for font5x7). */
 typedef struct wui_tk_font_source {
     uint32_t slot_index;
@@ -75,7 +119,8 @@ typedef struct wui_tk_font_source {
     wui_tk_vec2f glyph_offset;
     wui_tk_codepoint_range *exclude_ranges;
     uint32_t exclude_range_count;
-    uint8_t *owned_bytes;
+    wui_tk_font_blob *blob;
+    wui_tk_font_shared_face *shared_face;
     const uint8_t *bytes;
     size_t bytes_len;
     uint32_t face_index;
@@ -94,12 +139,9 @@ typedef struct wui_tk_font_source {
 typedef struct wui_tk_baked_glyph {
     uint64_t hash;
     uint32_t source_idx;
-    uint32_t glyph_index;
     uint32_t style_bits;
-    uint32_t codepoint;
-    uint8_t phase;
-    bool occupied;
     wui_tk_shaped_glyph shaped;
+    bool occupied;
 } wui_tk_baked_glyph;
 
 /* Per-role, per-quantized-size cached metrics and baked glyph table. */
@@ -110,8 +152,13 @@ typedef struct wui_tk_size_bucket {
     float cap_top_offset;
     float cap_bottom_offset;
     float cap_center;
+    float space_advance_px;
+    uint32_t space_source_idx;
+    uint32_t space_glyph_index;
+    wui_tk_font_face space_face;
     wui_tk_font_metrics metrics;
     bool cap_metrics_ready;
+    bool space_advance_ready;
     wui_tk_baked_glyph *glyphs;
     uint32_t glyph_cap;
     uint32_t glyph_count;
@@ -144,7 +191,25 @@ typedef struct wui_tk_grid_entry {
     struct wui_tk_grid_entry *next_deferred;
 } wui_tk_grid_entry;
 
-/* Shelf-packed R8 + RGBA8 glyph atlas backing storage. */
+/* Atomic grid slot wrapper for portable C17 dynamic allocation across GCC, Clang, and MSVC. */
+typedef struct wui_tk_grid_slot {
+    _Atomic(wui_tk_grid_entry *) entry;
+} wui_tk_grid_slot;
+
+/* Scratch entry for one shaped glyph inside a word during proportional layout. */
+typedef struct wui_tk_word_glyph_tmp {
+    uint32_t source_idx;
+    uint32_t glyph_index;
+    uint32_t codepoint;
+    uint32_t byte_offset;
+    uint32_t cluster;
+    float advance_x;
+    float x_offset;
+    float y_offset;
+    bool center_on_line;
+} wui_tk_word_glyph_tmp;
+
+/* Shelf-packed R8 + lazy RGBA8 glyph atlas backing storage. */
 typedef struct wui_tk_atlas_storage {
     uint8_t *r8_pixels;
     uint8_t *rgba8_pixels;
@@ -156,8 +221,13 @@ typedef struct wui_tk_atlas_storage {
     uint32_t shelf_y;
     uint32_t shelf_height;
     uint64_t upload_serial;
+    uint64_t dirty_base_serial;
     wui_tk_rect2i dirty_rect;
     uint32_t dirty_flags;
+    uint64_t rgba8_upload_serial;
+    uint64_t rgba8_dirty_base_serial;
+    wui_tk_rect2i rgba8_dirty_rect;
+    uint32_t rgba8_dirty_flags;
     bool enable_rgba8;
 } wui_tk_atlas_storage;
 
@@ -178,9 +248,8 @@ typedef struct wui_tk_font_backend {
                             float scale_x, float scale_y, uint8_t phase,
                             uint32_t style_flags, wui_tk_raster_bitmap *out_bm);
     bool (*find_system_font)(wui_tk_font_system *sys, uint32_t cp, uint32_t weight,
-                             bool italic, uint8_t **out_bytes, size_t *out_len,
+                             bool italic, char *out_path, size_t out_path_cap,
                              uint32_t *out_face_index);
-    void (*free_system_font_bytes)(uint8_t *bytes);
     uint32_t (*detect_aa_mode)(wui_tk_font_system *sys);
     bool (*warmup_system_fonts)(wui_tk_font_system *sys);
 } wui_tk_font_backend;
@@ -212,6 +281,9 @@ struct wui_tk_font_system {
     bool scan_thread_created;
 #endif
 
+    wui_tk_font_blob *blobs_head;
+    wui_tk_font_shared_face *shared_faces_head;
+
     wui_tk_font_source *sources;
     uint32_t source_count;
     uint32_t source_cap;
@@ -221,7 +293,7 @@ struct wui_tk_font_system {
     wui_tk_atlas_storage atlas;
     wui_tk_raster_bitmap scratch_bm;
 
-    _Atomic(wui_tk_grid_entry *) grid_slots[WUI_TK_FONT_GRID_SLOTS];
+    _Atomic(wui_tk_grid_slot *) grid_slots;
     _Atomic bool parallel_mode;
     wui_tk_grid_entry *deferred_head;
 
@@ -234,6 +306,10 @@ struct wui_tk_font_system {
     uint32_t scratch_bytes_cap;
     uint32_t *scratch_faces;
     uint32_t scratch_faces_cap;
+    wui_tk_word_glyph_tmp *scratch_word;
+    uint32_t scratch_word_cap;
+    wui_tk_shaped_glyph *scratch_glyphs;
+    uint32_t scratch_glyphs_cap;
 };
 
 /* Atlas storage helpers (src/font/atlas.c). */

@@ -1,6 +1,7 @@
 /* Unit tests for wui_tk font, icon, shaping, grid cache, and atlas layers under ASan/UBSan. */
 
 #include "wui_tk/arena.h"
+#include "font/internal.h"
 #include "font/internal/cell_font.h"
 #include "wui_tk/icons.h"
 #include "wui_tk/unicode.h"
@@ -147,13 +148,16 @@ static void test_font5x7_zero_ttf_fallback(void) {
     assert(atlas_region_has_nonzero(sys, &glyphs[0]));
     assert(atlas_region_has_nonzero(sys, &glyphs[1]));
 
-    /* Verify R8 + RGBA8 atlas dirty tracking and upload acknowledgement. */
+    /* Verify 512x512 R8 default atlas, lazy RGBA8 allocation, and dirty tracking. */
     wui_tk_glyph_atlas atlas = {0};
     assert(wui_tk_font_get_atlas(sys, &atlas) == WUI_TK_OK);
-    assert(atlas.r8_pixels != NULL && atlas.rgba8_pixels != NULL);
-    assert(atlas.width >= 1024u && atlas.height >= 1024u);
+    assert(atlas.r8_pixels != NULL && atlas.rgba8_pixels == NULL);
+    assert(atlas.rgba8_stride == 0u);
+    assert(atlas.width == 512u && atlas.height == 512u);
     assert((atlas.dirty_flags & WUI_TK_ATLAS_DIRTY_REGION) != 0u);
     assert(!wui_tk_rect2i_is_empty(atlas.dirty_rect));
+    assert(atlas.rgba8_dirty_flags == WUI_TK_ATLAS_DIRTY_NONE);
+    assert(atlas.rgba8_upload_serial == 0u);
 
     wui_tk_color c = wui_tk_font_atlas_sample_rgba(
         sys, glyphs[0].atlas_x, glyphs[0].atlas_y);
@@ -162,6 +166,7 @@ static void test_font5x7_zero_ttf_fallback(void) {
     wui_tk_font_atlas_mark_uploaded(sys, atlas.upload_serial);
     assert(wui_tk_font_get_atlas(sys, &atlas) == WUI_TK_OK);
     assert(atlas.dirty_flags == WUI_TK_ATLAS_DIRTY_NONE);
+    assert(atlas.dirty_base_serial == atlas.upload_serial);
     assert(wui_tk_rect2i_is_empty(atlas.dirty_rect));
 
     /* Overflow query must still report exact needed count. */
@@ -937,6 +942,372 @@ static void test_cell_font_instance_cache_and_draw(void) {
     wui_tk_font_global_set_aa_mode(WUI_TK_FONT_AA_AUTO);
 }
 
+static void test_lazy_rgba8_and_per_plane_dirty(void) {
+    wui_tk_font_system_desc desc = {
+        .device_pixel_ratio = 1.0f,
+        .flags = WUI_TK_FONT_SYS_DISABLE_SYSTEM_FONTS,
+        .aa_mode = WUI_TK_FONT_AA_GRAYSCALE,
+    };
+    wui_tk_font_system *sys = wui_tk_font_system_create(&desc);
+    assert(sys != NULL);
+    assert(atomic_load(&sys->grid_slots) == NULL);
+
+    wui_tk_glyph_atlas atlas = {0};
+    assert(wui_tk_font_get_atlas(sys, &atlas) == WUI_TK_OK);
+    assert(atlas.width == 512u && atlas.height == 512u);
+    assert(atlas.r8_pixels != NULL && atlas.rgba8_pixels == NULL);
+    assert(atlas.rgba8_stride == 0u);
+    assert(atlas.rgba8_upload_serial == 0u);
+    assert(atlas.rgba8_dirty_flags == WUI_TK_ATLAS_DIRTY_NONE);
+
+    /* Packing 5x7 grayscale glyphs keeps rgba8_pixels NULL. */
+    wui_tk_shaped_glyph g5[8];
+    uint32_t g5_n = 0u;
+    assert(wui_tk_font_shape_run(
+        sys, WUI_TK_FONT_REGULAR, 14.0f, wui_tk_vec2f_make(0.0f, 0.0f),
+        WUI_TK_LIT("Gray"), 0.0f, g5, 8u, &g5_n, NULL) == WUI_TK_OK);
+    assert(g5_n == 4u);
+    assert(wui_tk_font_get_atlas(sys, &atlas) == WUI_TK_OK);
+    assert(atlas.rgba8_pixels == NULL);
+    assert((atlas.dirty_flags & WUI_TK_ATLAS_DIRTY_REGION) != 0u);
+    assert(atlas.rgba8_dirty_flags == WUI_TK_ATLAS_DIRTY_NONE);
+    assert(atlas.rgba8_upload_serial == 0u);
+
+    const char *reg_path = inter_regular_path(NULL);
+    if (reg_path != NULL) {
+        assert(wui_tk_font_add_file(
+            sys, WUI_TK_FONT_REGULAR, wui_tk_cstr(reg_path), NULL, NULL) == WUI_TK_OK);
+
+        /* Grayscale TTF glyphs also keep rgba8_pixels NULL. */
+        wui_tk_shaped_glyph gray_g[8];
+        uint32_t gray_n = 0u;
+        assert(wui_tk_font_shape_run(
+            sys, WUI_TK_FONT_REGULAR, 14.0f, wui_tk_vec2f_make(0.0f, 0.0f),
+            WUI_TK_LIT("Abc"), 0.0f, gray_g, 8u, &gray_n, NULL) == WUI_TK_OK);
+        assert(gray_n == 3u);
+        assert(wui_tk_font_get_atlas(sys, &atlas) == WUI_TK_OK);
+        assert(atlas.rgba8_pixels == NULL);
+        assert(atlas.rgba8_upload_serial == 0u);
+        assert(atlas.rgba8_dirty_flags == WUI_TK_ATLAS_DIRTY_NONE);
+
+#ifndef WUI_TK_USE_CORETEXT
+        /* Subpixel LCD glyphs lazily allocate rgba8_pixels and mark RGBA8 full-dirty. */
+        wui_tk_font_set_aa_mode(sys, WUI_TK_FONT_AA_RGB);
+        assert(wui_tk_font_get_atlas(sys, &atlas) == WUI_TK_OK);
+        assert(atlas.rgba8_pixels == NULL);
+
+        wui_tk_shaped_glyph sub_g[8];
+        uint32_t sub_n = 0u;
+        assert(wui_tk_font_shape_run(
+            sys, WUI_TK_FONT_REGULAR, 14.0f, wui_tk_vec2f_make(0.0f, 0.0f),
+            WUI_TK_LIT("Sub"), 0.0f, sub_g, 8u, &sub_n, NULL) == WUI_TK_OK);
+        assert(sub_n == 3u);
+        assert((sub_g[0].flags & WUI_TK_GLYPH_SUBPX) != 0u);
+        assert(wui_tk_font_get_atlas(sys, &atlas) == WUI_TK_OK);
+        assert(atlas.rgba8_pixels != NULL);
+        assert(atlas.rgba8_stride == atlas.width * 4u);
+        assert((atlas.rgba8_dirty_flags & WUI_TK_ATLAS_DIRTY_FULL) != 0u);
+        assert(atlas.rgba8_upload_serial > 0u);
+
+        wui_tk_font_atlas_mark_uploaded(sys, atlas.upload_serial);
+        assert(wui_tk_font_get_atlas(sys, &atlas) == WUI_TK_OK);
+        assert(atlas.dirty_flags == WUI_TK_ATLAS_DIRTY_NONE);
+        assert(atlas.rgba8_dirty_flags == WUI_TK_ATLAS_DIRTY_NONE);
+        assert(atlas.dirty_base_serial == atlas.upload_serial);
+        assert(atlas.rgba8_dirty_base_serial == atlas.rgba8_upload_serial);
+
+        /* Packing a grayscale 5x7 fallback glyph after RGBA8 allocation leaves RGBA8 clean
+         * and sample_rgba still falls back to R8 alpha coverage. */
+        uint64_t r8_serial = atlas.upload_serial;
+        uint64_t rgba_serial = atlas.rgba8_upload_serial;
+        wui_tk_shaped_glyph fallback_g = {0};
+        assert(wui_tk_font_find_glyph(
+            sys, WUI_TK_FONT_REGULAR, 14.0f, 0xE999u, true, &fallback_g) == WUI_TK_OK);
+        assert((fallback_g.flags & WUI_TK_GLYPH_FALLBACK_5X7) != 0u);
+        assert((fallback_g.flags & WUI_TK_GLYPH_VISIBLE) != 0u);
+        assert(wui_tk_font_get_atlas(sys, &atlas) == WUI_TK_OK);
+        assert(atlas.upload_serial > r8_serial);
+        assert(atlas.rgba8_upload_serial == rgba_serial);
+        assert(atlas.rgba8_dirty_flags == WUI_TK_ATLAS_DIRTY_NONE);
+
+        bool found_r8_fallback_ink = false;
+        for (uint16_t py = 0u; py < fallback_g.atlas_height && !found_r8_fallback_ink; py++) {
+            for (uint16_t px = 0u; px < fallback_g.atlas_width; px++) {
+                uint8_t a = wui_tk_font_atlas_sample(
+                    sys, fallback_g.atlas_x + (int32_t)px, fallback_g.atlas_y + (int32_t)py);
+                if (a > 0u) {
+                    wui_tk_color sc = wui_tk_font_atlas_sample_rgba(
+                        sys, fallback_g.atlas_x + (int32_t)px, fallback_g.atlas_y + (int32_t)py);
+                    assert(sc.r == 255u && sc.g == 255u && sc.b == 255u && sc.a == a);
+                    found_r8_fallback_ink = true;
+                    break;
+                }
+            }
+        }
+        assert(found_r8_fallback_ink);
+
+        /* Atlas reset frees rgba8_pixels back to NULL. */
+        wui_tk_font_set_aa_mode(sys, WUI_TK_FONT_AA_GRAYSCALE);
+        assert(wui_tk_font_get_atlas(sys, &atlas) == WUI_TK_OK);
+        assert(atlas.rgba8_pixels == NULL);
+        assert(atlas.rgba8_stride == 0u);
+        assert(atlas.dirty_base_serial == 0u);
+        assert(atlas.rgba8_dirty_base_serial == 0u);
+        assert((atlas.rgba8_dirty_flags & WUI_TK_ATLAS_DIRTY_FULL) != 0u);
+#endif
+    }
+
+    wui_tk_font_system_destroy(sys);
+}
+
+static void test_atlas_grow_epoch_and_uv_rescale(void) {
+    const char *reg_path = inter_regular_path(NULL);
+    if (reg_path == NULL) {
+        return;
+    }
+    wui_tk_font_system_desc desc = {
+        .initial_atlas_size = 64u,
+        .max_atlas_size = 512u,
+        .flags = WUI_TK_FONT_SYS_DISABLE_SYSTEM_FONTS,
+        .aa_mode = WUI_TK_FONT_AA_GRAYSCALE,
+    };
+    wui_tk_font_system *sys = wui_tk_font_system_create(&desc);
+    assert(sys != NULL);
+    assert(wui_tk_font_add_file(
+        sys, WUI_TK_FONT_REGULAR, wui_tk_cstr(reg_path), NULL, NULL) == WUI_TK_OK);
+
+    wui_tk_shaped_glyph initial_g = {0};
+    uint32_t initial_n = 0u;
+    assert(wui_tk_font_shape_run(
+        sys, WUI_TK_FONT_REGULAR, 14.0f, wui_tk_vec2f_make(0.0f, 0.0f),
+        WUI_TK_LIT("A"), 0.0f, &initial_g, 1u, &initial_n, NULL) == WUI_TK_OK);
+    assert(initial_n == 1u && (initial_g.flags & WUI_TK_GLYPH_VISIBLE) != 0u);
+
+    wui_tk_glyph_atlas before_atlas = {0};
+    assert(wui_tk_font_get_atlas(sys, &before_atlas) == WUI_TK_OK);
+    assert(before_atlas.width == 64u && before_atlas.height == 64u);
+
+    wui_tk_scene scene = {0};
+    assert(wui_tk_scene_reset(&scene, wui_tk_rect2f_make(0.0f, 0.0f, 200.0f, 40.0f)) == WUI_TK_OK);
+    assert(wui_tk_scene_add_rect(
+        &scene, wui_tk_rect2f_make(0.0f, 0.0f, 20.0f, 20.0f),
+        wui_tk_rgb(10, 20, 30), 0.0f, wui_tk_rgba(0, 0, 0, 0), 0.0f, WUI_TK_CORNER_NONE) == WUI_TK_OK);
+    assert(wui_tk_scene_add_shaped_glyphs(&scene, &initial_g, 1u, wui_tk_rgb(255, 255, 255)) == WUI_TK_OK);
+    assert(scene.instance_count == 2u);
+    wui_tk_instance rect_before = scene.instances[0];
+
+    uint64_t epoch_before = wui_tk_font_system_epoch(sys);
+    wui_tk_arena arena = {0};
+    wui_tk_shaped_glyph *grown_glyphs = NULL;
+    uint32_t grown_n = 0u;
+    wui_tk_str alpha = WUI_TK_LIT("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789");
+    assert(wui_tk_font_shape_run_arena(
+        sys, WUI_TK_FONT_REGULAR, 24.0f, wui_tk_vec2f_make(0.0f, 0.0f),
+        alpha, 0.0f, &arena, &grown_glyphs, &grown_n, NULL) == WUI_TK_OK);
+    assert(grown_n == alpha.len);
+
+    wui_tk_glyph_atlas after_atlas = {0};
+    assert(wui_tk_font_get_atlas(sys, &after_atlas) == WUI_TK_OK);
+    assert(after_atlas.width > before_atlas.width);
+    assert(after_atlas.height > before_atlas.height);
+    assert(wui_tk_font_system_epoch(sys) > epoch_before);
+    assert(after_atlas.dirty_base_serial == 0u);
+
+    wui_tk_font_rescale_glyph_uvs(
+        scene.instances, scene.instance_count,
+        before_atlas.width, before_atlas.height,
+        after_atlas.width, after_atlas.height);
+
+    /* Non-glyph rect instance stays untouched. */
+    assert(memcmp(&scene.instances[0], &rect_before, sizeof(rect_before)) == 0);
+
+    /* Glyph instance recovers exact pixel coordinates in the grown atlas. */
+    const wui_tk_instance *gi = &scene.instances[1];
+    assert(gi->uv_min_x == wui_tk_to_unorm16((float)initial_g.atlas_x / (float)after_atlas.width));
+    assert(gi->uv_min_y == wui_tk_to_unorm16((float)initial_g.atlas_y / (float)after_atlas.height));
+    assert(gi->uv_max_x == wui_tk_to_unorm16(
+        (float)(initial_g.atlas_x + (int32_t)initial_g.atlas_width) / (float)after_atlas.width));
+    assert(gi->uv_max_y == wui_tk_to_unorm16(
+        (float)(initial_g.atlas_y + (int32_t)initial_g.atlas_height) / (float)after_atlas.height));
+
+    wui_tk_scene_destroy(&scene);
+    wui_tk_arena_destroy(&arena);
+    wui_tk_font_system_destroy(sys);
+}
+
+static void test_mmap_and_face_deduplication(void) {
+    const char *reg_path = inter_regular_path(NULL);
+    const char *bold_path = inter_bold_path(NULL);
+    if (reg_path == NULL) {
+        return;
+    }
+
+    wui_tk_font_system_desc desc = { .flags = WUI_TK_FONT_SYS_DISABLE_SYSTEM_FONTS };
+    wui_tk_font_system *sys = wui_tk_font_system_create(&desc);
+    assert(sys != NULL);
+
+    /* Attaching the same file to REGULAR and BOLD deduplicates both mmap blob and be_face. */
+    wui_tk_font_face reg_face = wui_tk_font_face_nil();
+    wui_tk_font_face bold_face = wui_tk_font_face_nil();
+    assert(wui_tk_font_add_file(
+        sys, WUI_TK_FONT_REGULAR, wui_tk_cstr(reg_path), NULL, &reg_face) == WUI_TK_OK);
+    assert(wui_tk_font_add_file(
+        sys, WUI_TK_FONT_BOLD, wui_tk_cstr(reg_path), NULL, &bold_face) == WUI_TK_OK);
+    assert(!wui_tk_font_face_eq(reg_face, bold_face));
+    assert(wui_tk_font_face_is_valid(sys, reg_face));
+    assert(wui_tk_font_face_is_valid(sys, bold_face));
+
+    const wui_tk_font_source *reg_src = &sys->sources[reg_face.index - 1u];
+    const wui_tk_font_source *bold_src = &sys->sources[bold_face.index - 1u];
+    assert(reg_src->blob != NULL && reg_src->blob == bold_src->blob);
+    assert(reg_src->blob->kind == WUI_TK_FONT_BLOB_MMAP);
+    assert(reg_src->shared_face != NULL && reg_src->shared_face == bold_src->shared_face);
+    assert(reg_src->be_face == bold_src->be_face);
+    assert(reg_src->shared_face->refcount == 2u);
+    assert(reg_src->blob->refcount == 3u); /* 1 from shared_face + 2 from sources. */
+
+    /* Borrowed bytes with identical (bytes, len, face_index) also deduplicate blob and be_face. */
+    size_t buf_len = 0u;
+    uint8_t *buf = read_entire_file(reg_path, &buf_len);
+    wui_tk_font_source_desc borrow_desc = { .flags = WUI_TK_FONT_SOURCE_BORROW_BYTES };
+    wui_tk_font_face mono_face = wui_tk_font_face_nil();
+    wui_tk_font_face mono_bold_face = wui_tk_font_face_nil();
+    assert(wui_tk_font_add_bytes(
+        sys, WUI_TK_FONT_MONO, wui_tk_bytes_from(buf, buf_len), &borrow_desc, &mono_face) == WUI_TK_OK);
+    assert(wui_tk_font_add_bytes(
+        sys, WUI_TK_FONT_MONO_BOLD, wui_tk_bytes_from(buf, buf_len), &borrow_desc, &mono_bold_face) == WUI_TK_OK);
+
+    const wui_tk_font_source *mono_src = &sys->sources[mono_face.index - 1u];
+    const wui_tk_font_source *mb_src = &sys->sources[mono_bold_face.index - 1u];
+    assert(mono_src->blob == mb_src->blob);
+    assert(mono_src->blob->kind == WUI_TK_FONT_BLOB_BORROWED);
+    assert(mono_src->shared_face == mb_src->shared_face);
+    assert(mono_src->shared_face->refcount == 2u);
+
+    /* Both roles report identical metrics and shape cleanly. */
+    wui_tk_font_metrics m_reg = {0}, m_bold = {0};
+    assert(wui_tk_font_get_metrics(sys, WUI_TK_FONT_REGULAR, 16.0f, &m_reg) == WUI_TK_OK);
+    assert(wui_tk_font_get_metrics(sys, WUI_TK_FONT_BOLD, 16.0f, &m_bold) == WUI_TK_OK);
+    assert(fabsf(m_reg.baseline_px - m_bold.baseline_px) < 1e-5f);
+    assert(fabsf(m_reg.cap_center_px - m_bold.cap_center_px) < 1e-5f);
+
+    /* Replacing REGULAR keeps BOLD valid and drops shared_face refcount to 1. */
+    if (bold_path != NULL && strcmp(bold_path, reg_path) != 0) {
+        assert(wui_tk_font_add_file(
+            sys, WUI_TK_FONT_REGULAR, wui_tk_cstr(bold_path), NULL, NULL) == WUI_TK_OK);
+        assert(!wui_tk_font_face_is_valid(sys, reg_face));
+        assert(wui_tk_font_face_is_valid(sys, bold_face));
+        assert(sys->sources[bold_face.index - 1u].shared_face->refcount == 1u);
+        wui_tk_shaped_glyph bg[8];
+        uint32_t bn = 0u;
+        assert(wui_tk_font_shape_run(
+            sys, WUI_TK_FONT_BOLD, 14.0f, wui_tk_vec2f_make(0.0f, 0.0f),
+            WUI_TK_LIT("Bold"), 0.0f, bg, 8u, &bn, NULL) == WUI_TK_OK);
+        assert(bn == 4u);
+    }
+
+    wui_tk_font_system_clear(sys);
+    assert(sys->shared_faces_head == NULL);
+    assert(sys->blobs_head == NULL);
+
+    wui_tk_font_system_destroy(sys);
+    free(buf);
+}
+
+static void test_measure_text_does_not_pack_atlas(void) {
+    /* 1. 5x7 fallback path: measure_text, hit_test_x, and word_break do not touch the atlas. */
+    wui_tk_font_system_desc desc = {
+        .flags = WUI_TK_FONT_SYS_DISABLE_SYSTEM_FONTS,
+        .aa_mode = WUI_TK_FONT_AA_GRAYSCALE,
+    };
+    wui_tk_font_system *sys = wui_tk_font_system_create(&desc);
+    assert(sys != NULL);
+
+    wui_tk_font_metrics m5 = {0};
+    assert(wui_tk_font_get_metrics(sys, WUI_TK_FONT_REGULAR, 16.0f, &m5) == WUI_TK_OK);
+    wui_tk_glyph_atlas atlas = {0};
+    assert(wui_tk_font_get_atlas(sys, &atlas) == WUI_TK_OK);
+    wui_tk_font_atlas_mark_uploaded(sys, atlas.upload_serial);
+    uint64_t serial_before = atlas.upload_serial;
+
+    wui_tk_str sample = WUI_TK_LIT("Sphinx of black quartz, judge my vow!\t0123456789\nNext line");
+    wui_tk_text_bounds mb = {0};
+    assert(wui_tk_font_measure_text(sys, WUI_TK_FONT_REGULAR, 16.0f, sample, 140.0f, &mb) == WUI_TK_OK);
+    assert(mb.width > 0.0f && mb.line_count >= 2u && mb.glyph_count > 0u);
+
+    size_t hit_byte = 0u;
+    float hit_x = 0.0f;
+    assert(wui_tk_font_hit_test_x(
+        sys, WUI_TK_FONT_REGULAR, 16.0f, WUI_TK_LIT("Unbaked 5x7"), 30.0f, &hit_byte, &hit_x) == WUI_TK_OK);
+    size_t brk_end = 0u;
+    float brk_w = 0.0f;
+    assert(wui_tk_font_word_break(
+        sys, WUI_TK_FONT_REGULAR, 16.0f, WUI_TK_LIT("Unbaked 5x7 wrap test"), 60.0f, &brk_end, &brk_w) == WUI_TK_OK);
+    assert(brk_end > 0u);
+
+    assert(wui_tk_font_get_atlas(sys, &atlas) == WUI_TK_OK);
+    assert(atlas.upload_serial == serial_before);
+    assert(atlas.dirty_flags == WUI_TK_ATLAS_DIRTY_NONE);
+
+    wui_tk_arena arena = {0};
+    wui_tk_shaped_glyph *shaped = NULL;
+    uint32_t shaped_n = 0u;
+    wui_tk_text_bounds sb = {0};
+    assert(wui_tk_font_shape_run_arena(
+        sys, WUI_TK_FONT_REGULAR, 16.0f, wui_tk_vec2f_make(0.0f, 0.0f),
+        sample, 140.0f, &arena, &shaped, &shaped_n, &sb) == WUI_TK_OK);
+    assert(fabsf(mb.width - sb.width) < 1e-4f);
+    assert(fabsf(mb.height - sb.height) < 1e-4f);
+    assert(mb.line_count == sb.line_count);
+    assert(mb.glyph_count == sb.glyph_count);
+    assert(shaped_n == sb.glyph_count);
+
+    /* 2. TTF path: measure_text, hit_test_x, and word_break leave upload_serial unchanged. */
+    const char *reg_path = inter_regular_path(NULL);
+    if (reg_path != NULL) {
+        assert(wui_tk_font_add_file(
+            sys, WUI_TK_FONT_REGULAR, wui_tk_cstr(reg_path), NULL, NULL) == WUI_TK_OK);
+        wui_tk_font_metrics mt = {0};
+        assert(wui_tk_font_get_metrics(sys, WUI_TK_FONT_REGULAR, 16.0f, &mt) == WUI_TK_OK);
+        assert(wui_tk_font_get_atlas(sys, &atlas) == WUI_TK_OK);
+        wui_tk_font_atlas_mark_uploaded(sys, atlas.upload_serial);
+        serial_before = atlas.upload_serial;
+
+        wui_tk_text_bounds mb_ttf = {0};
+        assert(wui_tk_font_measure_text(
+            sys, WUI_TK_FONT_REGULAR, 16.0f, sample, 160.0f, &mb_ttf) == WUI_TK_OK);
+        assert(mb_ttf.width > 0.0f && mb_ttf.line_count >= 2u && mb_ttf.glyph_count > 0u);
+        assert(wui_tk_font_hit_test_x(
+            sys, WUI_TK_FONT_REGULAR, 16.0f, WUI_TK_LIT("ZyXwVuTsRqPoNmLkJi"), 45.0f,
+            &hit_byte, &hit_x) == WUI_TK_OK);
+        assert(hit_byte > 0u && hit_x > 0.0f);
+        assert(wui_tk_font_word_break(
+            sys, WUI_TK_FONT_REGULAR, 16.0f, WUI_TK_LIT("Pack my box with five dozen liquor jugs"),
+            80.0f, &brk_end, &brk_w) == WUI_TK_OK);
+        assert(brk_end > 0u && brk_w <= 80.0f);
+
+        assert(wui_tk_font_get_atlas(sys, &atlas) == WUI_TK_OK);
+        assert(atlas.upload_serial == serial_before);
+        assert(atlas.dirty_flags == WUI_TK_ATLAS_DIRTY_NONE);
+
+        wui_tk_arena_reset(&arena);
+        wui_tk_text_bounds sb_ttf = {0};
+        assert(wui_tk_font_shape_run_arena(
+            sys, WUI_TK_FONT_REGULAR, 16.0f, wui_tk_vec2f_make(0.0f, 0.0f),
+            sample, 160.0f, &arena, &shaped, &shaped_n, &sb_ttf) == WUI_TK_OK);
+        assert(fabsf(mb_ttf.width - sb_ttf.width) < 1e-4f);
+        assert(fabsf(mb_ttf.height - sb_ttf.height) < 1e-4f);
+        assert(mb_ttf.line_count == sb_ttf.line_count);
+        assert(mb_ttf.glyph_count == sb_ttf.glyph_count);
+
+        assert(wui_tk_font_get_atlas(sys, &atlas) == WUI_TK_OK);
+        assert(atlas.upload_serial > serial_before);
+    }
+
+    wui_tk_arena_destroy(&arena);
+    wui_tk_font_system_destroy(sys);
+}
+
 int main(void) {
     test_font5x7_zero_ttf_fallback();
     test_poisoned_empty_slices();
@@ -946,6 +1317,10 @@ int main(void) {
     test_sequence1_bold_12px_crispness_and_subpx();
     test_find_glyph_prepare_and_async_scan();
     test_merged_face_serves_excluded_range();
+    test_lazy_rgba8_and_per_plane_dirty();
+    test_atlas_grow_epoch_and_uv_rescale();
+    test_mmap_and_face_deduplication();
+    test_measure_text_does_not_pack_atlas();
     test_glyph_intern_expand_and_epoch();
     test_cell_font_settings_and_size();
     test_cell_font_instance_cache_and_draw();

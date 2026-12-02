@@ -4,6 +4,7 @@
 #include "wui_tk/palette.h"
 #include "wui_tk/scene.h"
 
+#include "scene/internal.h"
 #include "scene/shadow.h"
 
 #include <assert.h>
@@ -366,6 +367,102 @@ static void test_anim_table_and_meter_ballistics(void) {
     assert(meter.clipped == 0u);
 }
 
+static void test_textured_tracking_fast_commit_and_batch_instances(void) {
+    wui_tk_rect2f bounds = wui_tk_rect2f_make(0.0f, 0.0f, 640.0f, 480.0f);
+    wui_tk_scene scene = {0};
+    wui_tk_slice slice = {0};
+    assert(wui_tk_scene_reset(&scene, bounds) == WUI_TK_OK);
+    assert(wui_tk_slice_reset(&slice, bounds) == WUI_TK_OK);
+    assert((scene.scene_flags & WUI_TK_SCENE_FLAG_TEX_COUNT_VALID) != 0u);
+    assert(scene.textured_instance_count == 0u);
+    assert((slice.scene_flags & WUI_TK_SCENE_FLAG_TEX_COUNT_VALID) != 0u);
+    assert(slice.textured_instance_count == 0u);
+
+    /* Solid rects do not increment textured_instance_count; images do. */
+    assert(wui_tk_slice_add_rect(
+               &slice, wui_tk_rect2f_make(10.0f, 10.0f, 80.0f, 40.0f),
+               wui_tk_rgb(40, 50, 60), 4.0f, wui_tk_rgba(0, 0, 0, 0), 0.0f,
+               WUI_TK_CORNER_ALL) == WUI_TK_OK);
+    assert(slice.textured_instance_count == 0u);
+
+    wui_tk_image_handle img = { .index = 7u, .generation = 1u };
+    assert(wui_tk_slice_add_image(
+               &slice, wui_tk_rect2f_make(20.0f, 60.0f, 32.0f, 32.0f),
+               img, wui_tk_rect2f_make(0.0f, 0.0f, 1.0f, 1.0f),
+               wui_tk_rgb(255, 255, 255), 0.0f, true) == WUI_TK_OK);
+    assert(wui_tk_slice_add_external_image(
+               &slice, wui_tk_rect2f_make(60.0f, 60.0f, 32.0f, 32.0f),
+               3u, 0u, wui_tk_rect2f_make(0.0f, 0.0f, 1.0f, 1.0f),
+               wui_tk_rgb(255, 255, 255), 0.0f, true) == WUI_TK_OK);
+    assert(slice.textured_instance_count == 2u);
+
+    /* Fast memcpy commit path (clip_count <= 1, xform_count <= 1, dst roots == 0). */
+    assert(slice.clip_count <= 1u && slice.xform_count <= 1u);
+    assert(wui_tk_slice_commit(&scene, &slice) == WUI_TK_OK);
+    assert((scene.scene_flags & WUI_TK_SCENE_FLAG_TEX_COUNT_VALID) != 0u);
+    assert(scene.textured_instance_count == 2u);
+    assert(scene.op_count == slice.op_count);
+    assert(scene.instance_count == slice.instance_count);
+    assert(memcmp(scene.instances, slice.instances,
+                  (size_t)slice.instance_count * sizeof(wui_tk_instance)) == 0);
+
+    /* Slow remap commit path (non-zero translation offset + clip bounds). */
+    assert(wui_tk_slice_commit_translated(
+               &scene, &slice, wui_tk_vec2f_make(12.0f, 8.0f),
+               wui_tk_rect2f_make(0.0f, 0.0f, 300.0f, 300.0f)) == WUI_TK_OK);
+    assert(scene.textured_instance_count == 4u);
+
+    /* Hand-crafted raw slice with scene_flags == 0 falls back to scanning on commit. */
+    wui_tk_instance raw_inst = {0};
+    raw_inst.x = 5.0f;
+    raw_inst.y = 5.0f;
+    raw_inst.width = 16.0f;
+    raw_inst.height = 16.0f;
+    raw_inst.fill_from = wui_tk_rgb(255, 255, 255);
+    raw_inst.fill_to = wui_tk_rgb(255, 255, 255);
+    raw_inst.kind_and_corners = wui_tk_pack_kind_and_corners(WUI_TK_PRIM_TEXTURED, WUI_TK_CORNER_NONE);
+    wui_tk_slice raw_slice = {0};
+    raw_slice.instances = &raw_inst;
+    raw_slice.instance_count = 1u;
+    raw_slice.instance_cap = 1u;
+    assert(raw_slice.scene_flags == 0u);
+    assert(wui_tk_slice_commit(&scene, &raw_slice) == WUI_TK_OK);
+    assert(scene.textured_instance_count == 5u);
+    assert((scene.scene_flags & WUI_TK_SCENE_FLAG_TEX_COUNT_VALID) != 0u);
+
+    /* Scene copy preserves textured count and flags. */
+    wui_tk_scene copy = {0};
+    assert(wui_tk_scene_copy(&copy, &scene) == WUI_TK_OK);
+    assert(copy.textured_instance_count == 5u);
+    assert((copy.scene_flags & WUI_TK_SCENE_FLAG_TEX_COUNT_VALID) != 0u);
+
+    /* Batched instance insertion records a single combined damage rect and accurate count. */
+    assert(wui_tk_slice_reset(&slice, bounds) == WUI_TK_OK);
+    wui_tk_instance batch[6];
+    memset(batch, 0, sizeof(batch));
+    for (uint32_t i = 0u; i < 6u; i++) {
+        batch[i].x = 10.0f + (float)i * 20.0f;
+        batch[i].y = 15.0f + (float)i * 5.0f;
+        batch[i].width = 10.0f;
+        batch[i].height = 12.0f;
+        batch[i].fill_from = wui_tk_rgb(200, 210, 220);
+        batch[i].fill_to = batch[i].fill_from;
+        wui_tk_primitive_kind k = (i == 1u || i == 4u) ? WUI_TK_PRIM_TEXTURED : WUI_TK_PRIM_GLYPH;
+        batch[i].kind_and_corners = wui_tk_pack_kind_and_corners(k, WUI_TK_CORNER_NONE);
+    }
+    assert(wui_tk_slice_add_instances(&slice, batch, 6u) == WUI_TK_OK);
+    assert(slice.instance_count == 6u);
+    assert(slice.textured_instance_count == 2u);
+    assert(slice.damage.count == 1u);
+    assert(slice.damage.rects[0].x <= 10 && slice.damage.rects[0].y <= 15);
+    assert(slice.damage.rects[0].x + slice.damage.rects[0].width >= 120);
+    assert(slice.damage.rects[0].y + slice.damage.rects[0].height >= 52);
+
+    wui_tk_scene_destroy(&copy);
+    wui_tk_slice_destroy(&slice);
+    wui_tk_scene_destroy(&scene);
+}
+
 int main(void) {
     test_xform_zero_init();
     test_palette_presets_and_validation();
@@ -373,6 +470,7 @@ int main(void) {
     test_animations_and_springs();
     test_anim_table_and_meter_ballistics();
     test_scene_and_slice_commit_translated();
+    test_textured_tracking_fast_commit_and_batch_instances();
     printf("test_scene: all assertions passed\n");
     return 0;
 }

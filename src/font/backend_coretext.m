@@ -333,20 +333,19 @@ static bool ct_be_rasterize_glyph(wui_tk_font_system *sys, void *be_face, uint32
 }
 
 static bool ct_be_find_system_font(wui_tk_font_system *sys, uint32_t cp, uint32_t weight,
-                                   bool italic, uint8_t **out_bytes, size_t *out_len,
+                                   bool italic, char *out_path, size_t out_path_cap,
                                    uint32_t *out_face_index) {
     (void)sys;
     (void)cp;
     (void)weight;
     (void)italic;
-    *out_bytes = NULL;
-    *out_len = 0u;
-    *out_face_index = 0u;
+    if (out_path && out_path_cap > 0u) {
+        out_path[0] = '\0';
+    }
+    if (out_face_index) {
+        *out_face_index = 0u;
+    }
     return false;
-}
-
-static void ct_be_free_system_font_bytes(uint8_t *bytes) {
-    free(bytes);
 }
 
 static const wui_tk_font_backend g_wui_tk_ct_backend = {
@@ -359,7 +358,6 @@ static const wui_tk_font_backend g_wui_tk_ct_backend = {
     ct_be_shape_run,
     ct_be_rasterize_glyph,
     ct_be_find_system_font,
-    ct_be_free_system_font_bytes,
     NULL, /* detect_aa_mode */
     NULL  /* warmup_system_fonts */
 };
