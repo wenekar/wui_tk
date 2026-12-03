@@ -9,7 +9,7 @@
 #include "wui_tk/look.h"
 #include "wui_tk/platform.h"
 
-#include "base/grow.h"
+#include "wui_tk/types.h"
 
 #ifndef _WIN32
 #  include <dirent.h>

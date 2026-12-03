@@ -3,8 +3,10 @@
  * own; the build gives this test only include/ (wui_tk_dep), never src/. */
 #include "wui_tk/font.h"
 
+#include "wui_tk/cell_font.h"
 #include "wui_tk/file_dialog.h"
 #include "wui_tk/grid.h"
+#include "wui_tk/host_spi.h"
 #include "wui_tk/host_yasl.h"
 #include "wui_tk/wui_tk.h"
 
@@ -36,7 +38,42 @@ int main(void) {
 
     assert(wui_tk_file_dialog_show(NULL) == WUI_TK_ERR_INVALID_ARG);
 
+    wui_tk_font_begin_frame(1.0f);
+
+    assert(wui_tk_grid_get_cell_metrics((wui_tk_grid_font){0}, NULL) == WUI_TK_ERR_INVALID_ARG);
+    wui_tk_grid_cell_metrics cell_metrics = {0};
+    wui_tk_status metrics_status = wui_tk_grid_get_cell_metrics(
+        (wui_tk_grid_font){0}, &cell_metrics);
+    assert(metrics_status == WUI_TK_OK || metrics_status == WUI_TK_ERR_UNSUPPORTED);
+    if (metrics_status == WUI_TK_OK) {
+        assert(cell_metrics.cell_w > 0 && cell_metrics.cell_h > 0);
+    }
+
+    assert(wui_tk_grid_intern_grapheme(NULL, 0) == 0u);
+    const uint32_t single_cp = 'A';
+    assert(wui_tk_grid_intern_grapheme(&single_cp, 1) == 'A');
+    const uint32_t cluster[2] = { 'e', 0x0301u };
+    uint32_t grapheme = wui_tk_grid_intern_grapheme(cluster, 2);
+    assert(grapheme != 0u && wui_tk_grid_intern_grapheme(cluster, 2) == grapheme);
+
+    wui_tk_framebuffer_history history = {0};
+    wui_tk_framebuffer_history_release(NULL);
+    wui_tk_framebuffer_history_release(&history);
+    assert(history.data == NULL && history.destroy == NULL);
+
+    wui_tk_surface surface = {0};
+    wui_tk_widget root = {0};
+    wui_tk_widget_init(&root, NULL, NULL);
+    wui_tk_surface_init(&surface, NULL, NULL);
+    assert(wui_tk_surface_set_root(&surface, &root));
+    wui_tk_ui_event focus_ev = wui_tk_ui_event_window_focus(true, 0u);
+    wui_tk_surface_deliver_window_focus(NULL, NULL, NULL);
+    wui_tk_surface_deliver_window_focus(&surface, &root, &focus_ev);
+    wui_tk_surface_destroy(&surface);
+    wui_tk_widget_destroy(&root);
+
     wui_tk_font_done();
+    wui_tk_ui_shutdown();
     printf("test_public_c: ok\n");
     return 0;
 }

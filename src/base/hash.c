@@ -1,6 +1,6 @@
 /* Internal 64-bit hashing implementations. */
 
-#include "base/hash.h"
+#include "wui_tk/str.h"
 
 uint64_t wui_tk_fnv1a64_bytes(const uint8_t *data, size_t len, uint64_t seed) {
     uint64_t h = seed;

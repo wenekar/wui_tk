@@ -5,7 +5,7 @@
 
 #ifdef WUI_TK_ENABLE_CELL_GRID
 
-#include "font/internal/cell_font.h"
+#include "font/spi/cell.h"
 #include "wui_tk/grid.h"
 
 #include <errno.h>
@@ -463,7 +463,7 @@ int wui_tk_pool_workers(const struct wui_tk_pool *p) {
 
 int wui_tk_pool_default_workers(void) {
     static _Atomic bool warned;
-    const char *env = getenv("WSAP_RENDER_THREADS");
+    const char *env = getenv("WUI_TK_RENDER_THREADS");
     if (env) {
         char *end = NULL;
         errno = 0;
@@ -472,7 +472,7 @@ int wui_tk_pool_default_workers(void) {
             return v > WUI_TK_POOL_WORKERS_MAX ? WUI_TK_POOL_WORKERS_MAX : (int)v;
         }
         if (!atomic_exchange_explicit(&warned, true, memory_order_relaxed)) {
-            fprintf(stderr, "ignoring invalid WSAP_RENDER_THREADS value: %s\n", env);
+            fprintf(stderr, "ignoring invalid WUI_TK_RENDER_THREADS value: %s\n", env);
         }
     }
     long cpus = 0;

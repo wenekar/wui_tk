@@ -5,7 +5,7 @@
 
 #ifdef WUI_TK_ENABLE_CELL_GRID
 
-#include "font/internal/cell_resolver.h"
+#include "font/spi/cell.h"
 #include "render/internal/grid_walk.h"
 #include "wui_tk/font.h"
 #include "wui_tk/gpu.h"
@@ -77,16 +77,6 @@ struct wui_tk_grid_renderer {
     bool pool_failed;
     bool force_full;
 };
-
-void wui_tk_framebuffer_history_release(wui_tk_framebuffer_history *h) {
-    if (!h) {
-        return;
-    }
-    if (h->data && h->destroy) {
-        h->destroy(h->data);
-    }
-    *h = (wui_tk_framebuffer_history){0};
-}
 
 static void grid_surface_destroy(void *data) {
     wui_tk_grid_surface *s = (wui_tk_grid_surface *)data;
@@ -251,9 +241,9 @@ struct wui_tk_grid_renderer *wui_tk_grid_renderer_create(
     gr->threads = 0;
 #endif
     gr->cache_bytes = cache_bytes == 0 ? WUI_TK_RENDER_CACHE_DEFAULT_BYTES : cache_bytes;
-    const char *full = getenv("WSAP_RENDER_FULL");
+    const char *full = getenv("WUI_TK_RENDER_FULL");
     gr->force_full = (full && strcmp(full, "1") == 0);
-    const char *scroll = getenv("WSAP_RENDER_SCROLL");
+    const char *scroll = getenv("WUI_TK_RENDER_SCROLL");
     if (scroll && strcmp(scroll, "move") == 0) {
         gr->scroll_mode = GRID_SCROLL_MOVE;
     } else if (scroll && strcmp(scroll, "paint") == 0) {

@@ -1,14 +1,14 @@
 # Font API
 
-wui_tk text has two font stacks. The role-based font system renders scene text: widgets, labels, and anything painted through `include/wui_tk/ui.h`. The cell-font stack renders monospace grid text for the cell grid and the pixel-space scene painter. Applications reach both stacks through the public font API, and every other font declaration is internal to wui_tk.
+wui_tk text has two font stacks. The role-based font system renders proportional and monospace scene text (`WUI_TK_OP_TEXT_RUN`). The cell-font stack renders monospace grid text for the cell grid and the pixel-space scene painter. Applications reach both stacks through the public font API, and every other font declaration is internal to wui_tk.
 
 ## Public Font API
 
-The public font API is the ten functions in `include/wui_tk/font.h` plus the grid font descriptor and the cell-metrics and grapheme functions in `include/wui_tk/grid.h`.
+The public font API is the eleven functions in `include/wui_tk/font.h` plus the cell-style flags, cell-metrics query, and grapheme interning functions in `include/wui_tk/cell_font.h` (re-exported by `include/wui_tk/grid.h`).
 
 ### Application font API
 
-Applications configure fonts through ten functions in `include/wui_tk/font.h`. The names follow FreeType's conventions: a verb before its noun, `new` and `done` for an allocation and its release, `attach` for a registration without a handle, and a `memory` variant that borrows its buffer. Every function returns `wui_tk_status` except `wui_tk_font_done_family_list()` and `wui_tk_font_done()`, and output parameters come last with an `a` prefix.
+Applications configure fonts through eleven functions in `include/wui_tk/font.h`. The names follow FreeType's conventions: a verb before its noun, `new` and `done` for an allocation and its release, `attach` for a registration without a handle, and a `memory` variant that borrows its buffer. Every function returns `wui_tk_status` except `wui_tk_font_done_family_list()`, `wui_tk_font_begin_frame()`, and `wui_tk_font_done()`, and output parameters come last with an `a` prefix.
 
 | Function | Effect |
 |---|---|
@@ -21,6 +21,7 @@ Applications configure fonts through ten functions in `include/wui_tk/font.h`. T
 | `wui_tk_font_attach_memory()` | Registers an in-memory font for scene text |
 | `wui_tk_font_attach_dir()` | Registers the supported font files of a directory for cell-font family resolution |
 | `wui_tk_font_get_epoch()` | Writes a counter that increases whenever text measurement can change |
+| `wui_tk_font_begin_frame()` | Creates the shared role-based font system on demand, applies positive display scale, and polls background system-font scan completion |
 | `wui_tk_font_done()` | Ends the font session after windows and renderers are destroyed |
 
 The header also defines the cell point-size bounds that settings use.
@@ -41,9 +42,9 @@ The header also defines the cell point-size bounds that settings use.
 
 ### Shared font system
 
-wui_tk owns a single role-based font system for the process, the shared font system, which renders scene text. `wui_tk_imm_init()`, `wui_tk_font_attach_file()`, `wui_tk_font_attach_memory()`, and `wui_tk_font_shared_begin_frame()` (called by `wui_tk_imm_begin_frame()` and the retained path of `wui_tk_app_run()`) create the shared font system on first use, with system fallback enabled for the regular (weight 400), bold (700), and monospace (400) roles. Creation does not start a background system-font scan automatically; fallback glyphs resolve lazily on the calling thread on first miss, avoiding platform font-resolver startup and extra thread memory when attached fonts cover all rendered glyphs. Callers that want asynchronous warmup can start a scan explicitly with `wui_tk_font_start_system_scan()`: when that scan finishes, the scan worker calls the wake function that the host registered (the SDL3 host registers `wui_tk_host_sdl3_wake_main_loop()`), and the next `wui_tk_imm_begin_frame()` discards cached fallback placeholders. `wui_tk_imm_set_display_size()` applies its device pixel ratio to the shared font system, so contexts on displays with different ratios rasterize glyphs at the ratio applied last.
+wui_tk owns a single role-based font system for the process, the shared font system, which renders scene text. `wui_tk_font_attach_file()`, `wui_tk_font_attach_memory()`, and `wui_tk_font_begin_frame()` (called by `wui_tk_app_run()`) create the shared font system on first use, with system fallback enabled for the regular (weight 400), bold (700), and monospace (400) roles. Creation does not start a background system-font scan automatically; fallback glyphs resolve lazily on the calling thread on first miss, avoiding platform font-resolver startup and extra thread memory when attached fonts cover all rendered glyphs. Callers that want asynchronous warmup can start a scan explicitly with `wui_tk_font_start_system_scan()`: when that scan finishes, the scan worker calls the wake function that the host registered (the SDL3 host registers `wui_tk_host_sdl3_wake_main_loop()`), and the next `wui_tk_font_begin_frame()` call discards cached fallback placeholders and applies the current device pixel ratio.
 
-Renderers, hosts, audits, and the painting functions in `include/wui_tk/ui.h` use the shared font system only when it exists and never create it. Without it they measure and draw text with the 5x7 bitmap font, so an application that renders only cell-font text, such as one built on the yasl host, never pays for the role-based font system.
+Renderers, hosts, and audits use the shared font system only when it exists and never create it. Without it they measure and draw text with the 5x7 bitmap font, so an application that renders only cell-font text, such as one built on the yasl host, never pays for the role-based font system.
 
 | Component | Steady-state behavior |
 |---|---|
@@ -69,12 +70,12 @@ The cell grid and the pixel-space scene painter describe text with `wui_tk_grid_
 
 wui_tk resolves a descriptor to a retained cell-font instance in one internal resolver that cell-metrics queries, grid painting, and scene painting share. The resolver initializes the cell-font backend on demand, normalizes the descriptor before each lookup, refreshes a stale instance, and keys a small LRU of retained instances by the normalized point size and scale. Eviction releases the retained reference, and teardown releases every retained reference before the instance list frees, so a caller holds the descriptor for as long as it draws and never manages instance lifetimes.
 
-`wui_tk_grid_get_cell_metrics()` writes the cell dimensions, baseline, and raster pixel size of the resolved font, and `wui_tk_grid_intern_grapheme()` interns a 2-to-20-scalar grapheme into an ID for a grid cell. Both are in `include/wui_tk/grid.h` under `WUI_TK_ENABLE_CELL_GRID`.
+`wui_tk_grid_get_cell_metrics()` writes the cell dimensions, baseline, and raster pixel size of the resolved font, and `wui_tk_grid_intern_grapheme()` interns a multi-codepoint grapheme into a 32-bit cell text value. Both live in `include/wui_tk/cell_font.h` (included by `include/wui_tk/grid.h`) regardless of `WUI_TK_ENABLE_CELL_GRID`.
 
 | Function | Contract |
 |---|---|
 | `wui_tk_grid_get_cell_metrics(font, ametrics)` | Writes the resolved metrics. `WUI_TK_ERR_INVALID_ARG` for a NULL `ametrics`, `WUI_TK_ERR_OUT_OF_MEMORY` on allocation failure, `WUI_TK_ERR_UNSUPPORTED` when metrics are unavailable. Call on the main thread between frames |
-| `wui_tk_grid_intern_grapheme(cps, len)` | Returns the nonzero grapheme ID, valid until `wui_tk_font_done()`. Identical sequences return the same ID within a session. Returns 0 for invalid input, allocation failure, or exhausted capacity. Runs concurrently, including inside `read_row` |
+| `wui_tk_grid_intern_grapheme(cps, len)` | Returns a 32-bit cell text value valid until `wui_tk_font_done()` or a grapheme table reset. Returns 0 when `cps` is NULL or `len <= 0`, returns `cps[0]` when `len == 1` or allocation fails, and returns identical handles for identical multi-codepoint sequences within a grapheme epoch. Runs concurrently, including inside `read_row` |
 
 Interning keeps existing IDs stable when the table fills: a lookup runs before the capacity check, and only a new sequence triggers the single reset that retires every previous ID. A grapheme handle keeps the intern epoch in its cell-cache glyph ID, so tiles of a retired handle cannot serve a recycled one.
 
@@ -98,16 +99,18 @@ The internal row walk in `src/render/grid/walk.c` reads the requested column ran
 
 ## Internal Font Subsystem
 
-The internal font declarations live in headers under `src/font/internal/`, alongside `src/font/frame.h` for the cross-module frame hook. None of these headers is installed, and none of their functions carries `WUI_TK_EXPORT`. Code in `src/` and `tests/` includes the header it requires directly.
+Cross-module core plumbing lives in vetted narrow SPI headers under `src/font/spi/`; private font internals live under `src/font/internal/`. None of these headers is installed, and none of their functions carries `WUI_TK_EXPORT`. Core modules (`render`, `ui`) include only `src/font/spi/` across the module boundary, while `font` implementation files and font tests include `src/font/internal/`.
 
 | Header | Contents |
 |---|---|
-| `src/font/frame.h` | Cross-module frame hook (`wui_tk_font_shared_begin_frame()`) that prepares the shared font system for `src/app/app.c` and `src/ui/imm_context.c` |
-| `src/font/internal/font_system.h` | Role-based font system: `wui_tk_font_system`, face handles, source descriptors, metrics, shaped glyphs, the glyph atlas, shaping, measurement, and grid glyph fetches |
-| `src/font/internal/cell_font.h` | Cell-font stack: `wui_tk_font_instance`, `wui_tk_glyph`, `wui_tk_cell_metrics`, the glyph cache, grapheme interning, cell-aligned symbol drawing, backend and thread control, and the family and size configuration |
-| `src/font/internal/style.h` | `wui_tk_font_style_flag`, `wui_tk_font_variant`, and the compile-time checks that tie them to the public style bits |
-| `src/font/internal/cell_resolver.h` | Descriptor-to-instance resolver behind `wui_tk_grid_font` |
-| `src/font/internal/shared.h` | Accessors for the shared font system |
+| `src/font/spi/atlas.h` | Shared font system peek and glyph atlas upload SPI (`wui_tk_glyph_atlas`, `wui_tk_font_get_atlas()`, `wui_tk_font_atlas_mark_uploaded()`) for `render` |
+| `src/font/spi/text.h` | Proportional text shaping and cap-metric prewarming SPI (`wui_tk_shaped_glyph`, `wui_tk_font_shape_run_arena()`, `wui_tk_font_prepare_cap_metrics()`) for `ui/audit.c` |
+| `src/font/spi/cell.h` | Cell-font instance, glyph, style-flag, and glyph-cache SPI (`wui_tk_grid_font_resolve()`, `wui_tk_glyph`, `wui_tk_glyph_cache_fetch()`, `wui_tk_glyph_cache_shape_segment_notiles()`) for `render` |
+| `src/font/internal/font_system.h` | Role-based font system: face handles, source descriptors, metrics, shaping, measurement, and grid glyph fetches |
+| `src/font/internal/cell_font.h` | Cell-font stack internals: instance acquisition, raster planes, backend and thread control, and family and size configuration |
+| `src/font/internal/style.h` | Compile-time assertion aligning `wui_tk_grid_style_flag` with `wui_tk_font_style_flag` |
+| `src/font/internal/cell_resolver.h` | Internal teardown and test hooks for the descriptor-to-instance resolver |
+| `src/font/internal/shared.h` | Creation, wake registration, and destruction for the shared font system |
 | `src/font/internal/glyph.h` | Glyph, tile, and run cache structures of an instance |
 | `src/font/internal/backend.h` | Platform backend interface for cell-font rendering and run shaping |
 | `src/font/internal/fc_dl.h` | Reference-counted dynamic Fontconfig loader (`dlopen()` / `dlclose()`) shared by FreeType font modules |
@@ -119,7 +122,7 @@ The internal font declarations live in headers under `src/font/internal/`, along
 
 A style is a `uint16_t` bitmask of `wui_tk_font_style_flag` values: bold, italic, emoji, text, and wide. A variant is the index of one of the four faces of a family, `wui_tk_font_variant`: regular (0), bold (1), italic (2), and bold italic (3). `wui_tk_font_variant_of()` computes the variant as `style & WUI_TK_FONT_STYLE_VARIANT_MASK`, so the bold and italic style bits double as the variant index.
 
-Four bit sets share this layout: the public `WUI_TK_CELL_STYLE_*` flags of `include/wui_tk/grid.h`, the public `WUI_TK_GRID_TEXT_*` flags of `include/wui_tk/scene.h` (bold and italic only), the role-based font system's `WUI_TK_GRID_*` grid shaping flags, and the internal `WUI_TK_FONT_STYLE_*` flags. `src/font/internal/style.h` holds one `WUI_TK_STATIC_ASSERT` per pair, so a drifted bit fails the build. Renderers convert scene grid text flags with `wui_tk_font_style_of_grid_text()` instead of mapping bits by hand.
+Four bit sets share this layout: the public `WUI_TK_CELL_STYLE_*` flags of `include/wui_tk/cell_font.h`, the public `WUI_TK_GRID_TEXT_*` flags of `include/wui_tk/scene.h` (bold and italic only), the role-based font system's `WUI_TK_GRID_*` grid shaping flags, and the internal `WUI_TK_FONT_STYLE_*` flags. `src/font/spi/cell.h` and `src/font/internal/style.h` hold one `WUI_TK_STATIC_ASSERT` per pair, so a drifted bit fails the build. Renderers convert scene grid text flags with `wui_tk_font_style_of_grid_text()` instead of mapping bits by hand.
 
 ### Vocabulary
 
@@ -202,7 +205,7 @@ A weight of `WUI_TK_FONT_WEIGHT_BOLD_MIN` or more adds `WUI_TK_FONT_STYLE_BOLD` 
 
 #### One family set for the process
 
-Every cell-font instance renders with one family set for the process, which the configured family list selects. `wui_tk_font_set_settings()` changes the configured family list by installing a staged copy with `wui_tk_font_set_family_owned()`, and internal callers such as the yasl debug command use `wui_tk_font_set_family()`. The change increments the font generation, so every instance rebuilds at the next frame start. `wui_tk_font_instance_acquire()` never changes the configured family list, regardless of the descriptor `family_list`. An application that previews another family switches the configured family list with `wui_tk_font_set_settings()` and restores it afterward.
+Every cell-font instance renders with one family set for the process, which the configured family list selects. `wui_tk_font_set_settings()` changes the configured family list by installing a staged copy with `wui_tk_font_set_family_owned()`, and internal font callers and tests can call `wui_tk_font_set_family()` directly. The change increments the font generation, so every instance rebuilds at the next frame start. `wui_tk_font_instance_acquire()` never changes the configured family list, regardless of the descriptor `family_list`. An application that previews another family switches the configured family list with `wui_tk_font_set_settings()` and restores it afterward.
 
 FreeType selects the family set process-wide, and each attached thread refreshes its face table when it observes the new FreeType face epoch. Core Text stores a `CTFontRef` for each variant in its own handle.
 

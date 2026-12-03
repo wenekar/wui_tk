@@ -34,18 +34,6 @@ static const wr_prop_names WR_PROPS_WUI_TK = {
     "SDL.window.wayland.wui_tk.resize_missed_target_ns"
 };
 
-static const wr_prop_names WR_PROPS_AUTOEDIT = {
-    "SDL.window.wayland.autoedit.resize_feedback_request",
-    "SDL.window.wayland.autoedit.resize_tracking",
-    "SDL.window.wayland.autoedit.resize_early",
-    "SDL.window.wayland.autoedit.resize_interactive",
-    "SDL.window.wayland.autoedit.resize_presented_ns",
-    "SDL.window.wayland.autoedit.resize_sampled_ns",
-    "SDL.window.wayland.autoedit.resize_period_ns",
-    "SDL.window.wayland.autoedit.resize_unphased",
-    "SDL.window.wayland.autoedit.resize_missed_target_ns"
-};
-
 struct wui_tk_wayland_resize_impl {
     SDL_Window *window;
     wr_feedback_fn request_feedback;
@@ -101,13 +89,8 @@ wui_tk_status wui_tk_wayland_resize_init(
         return WUI_TK_OK;
     }
 
-    /* Probe primary wui_tk property namespace first, then fall back to AutoEdit patch namespace. */
     const wr_prop_names *chosen = &WR_PROPS_WUI_TK;
     const wr_feedback_fn *req = (const wr_feedback_fn *)SDL_GetPointerProperty(props, chosen->feedback_request, NULL);
-    if (!req) {
-        chosen = &WR_PROPS_AUTOEDIT;
-        req = (const wr_feedback_fn *)SDL_GetPointerProperty(props, chosen->feedback_request, NULL);
-    }
     if (!req || !SDL_SetBooleanProperty(props, chosen->tracking, true)) {
         return WUI_TK_OK;
     }

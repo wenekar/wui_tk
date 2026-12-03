@@ -8,7 +8,7 @@
 #include "render/gpu/vulkan/vulkan_shaders_spv.h"
 #include "render/internal/gpu_atlas.h"
 #include "render/internal/gpu_external.h"
-#include "base/grow.h"
+#include "wui_tk/types.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -1248,19 +1248,17 @@ static bool create_shared_objects(wui_tk_gpu_context *ctx) {
         return false;
     }
 
-    VkDescriptorSetLayoutBinding bindings[8] = {
+    VkDescriptorSetLayoutBinding bindings[6] = {
         { 0u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1u, VK_SHADER_STAGE_VERTEX_BIT, NULL },
         { 1u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1u, VK_SHADER_STAGE_VERTEX_BIT, NULL },
         { 2u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1u, VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
-        { 3u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1u, VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
-        { 4u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1u, VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
         { 5u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
         { 6u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, WUI_TK_VK_TEXTURE_ARRAY_COUNT, VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
         { 7u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
     };
     VkDescriptorSetLayoutCreateInfo dinfo = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-        .bindingCount = 8u,
+        .bindingCount = 6u,
         .pBindings = bindings,
     };
     if (ctx->vk.CreateDescriptorSetLayout(dev, &dinfo, NULL, &ctx->desc_layout) != VK_SUCCESS) {
@@ -1303,7 +1301,7 @@ static bool create_shared_objects(wui_tk_gpu_context *ctx) {
             return false;
         }
         VkDescriptorPoolSize sizes[2] = {
-            { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 5u },
+            { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3u },
             { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2u + WUI_TK_VK_TEXTURE_ARRAY_COUNT },
         };
         VkDescriptorPoolCreateInfo dpinfo = {
@@ -1325,12 +1323,6 @@ static bool create_shared_objects(wui_tk_gpu_context *ctx) {
             return false;
         }
     }
-
-    if (!vk_buffer_alloc(ctx, &ctx->fallback_zero_ssbo, 64u,
-                         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false)) {
-        return false;
-    }
-    memset(ctx->fallback_zero_ssbo.mapped, 0, 64u);
 
     if (!wui_tk_vk_create_image_2d(
             ctx, 1u, 1u, VK_FORMAT_R8G8B8A8_UNORM,
@@ -1475,7 +1467,6 @@ void wui_tk_gpu_destroy(wui_tk_gpu_context *ctx) {
         free(ctx->glyph_atlas.pending_buf);
         wui_tk_vk_destroy_image_slot(ctx, &ctx->glyph_atlas_rgba.img);
         free(ctx->glyph_atlas_rgba.pending_buf);
-        wui_tk_vk_buffer_destroy(ctx, &ctx->fallback_zero_ssbo);
         wui_tk_vk_destroy_image_slot(ctx, &ctx->fallback_white);
         wui_tk_vk_destroy_image_slot(ctx, &ctx->fallback_r8);
         wui_tk_vk_destroy_image_slot(ctx, &ctx->fallback_rgba_zero);
@@ -1496,8 +1487,6 @@ void wui_tk_gpu_destroy(wui_tk_gpu_context *ctx) {
             wui_tk_vk_buffer_destroy(ctx, &slot->instances);
             wui_tk_vk_buffer_destroy(ctx, &slot->transforms);
             wui_tk_vk_buffer_destroy(ctx, &slot->clips);
-            wui_tk_vk_buffer_destroy(ctx, &slot->waveform_draws);
-            wui_tk_vk_buffer_destroy(ctx, &slot->waveform_peaks);
             wui_tk_vk_buffer_destroy(ctx, &slot->staging);
             if (slot->desc_pool) {
                 ctx->vk.DestroyDescriptorPool(ctx->device, slot->desc_pool, NULL);
@@ -1541,9 +1530,6 @@ void wui_tk_gpu_destroy(wui_tk_gpu_context *ctx) {
     if (ctx->vk_lib) {
         vk_dlclose(ctx->vk_lib);
     }
-    free(ctx->waveform_peaks);
-    free(ctx->scratch_instances);
-    free(ctx->scratch_xforms);
     free(ctx);
 }
 
@@ -1607,11 +1593,6 @@ bool wui_tk_gpu_idle(wui_tk_gpu_context *ctx) {
     for (uint32_t i = 0u; i < WUI_TK_VK_FRAME_SLOTS; i++) {
         wui_tk_vk_buffer_destroy(ctx, &ctx->slots[i].staging);
         ctx->slots[i].staging_used = 0u;
-    }
-    if (ctx->waveform_peak_count == 0u && ctx->waveform_peaks) {
-        free(ctx->waveform_peaks);
-        ctx->waveform_peaks = NULL;
-        ctx->waveform_peak_cap = 0u;
     }
 #ifdef WUI_TK_ENABLE_CELL_GRID
     wui_tk_vk_grid_idle(ctx);
@@ -1867,50 +1848,6 @@ wui_tk_image_handle wui_tk_gpu_backend_register_external(
     return wui_tk_image_handle_from_slot(sh);
 }
 
-wui_tk_status wui_tk_gpu_bind_external_vk_slot(
-    wui_tk_gpu_context *ctx, uint8_t slot, const wui_tk_external_vk_image_desc *desc) {
-    if (!ctx || slot == 0u || slot >= WUI_TK_VK_TEXTURE_ARRAY_COUNT ||
-        !desc || !desc->vk_image_view) {
-        return WUI_TK_ERR_INVALID_ARG;
-    }
-    wui_tk_image_handle prev = ctx->bound_slots[slot];
-    if (!wui_tk_image_handle_is_nil(prev)) {
-        wui_tk_gpu_retire_image(ctx, prev);
-        ctx->bound_slots[slot] = wui_tk_image_handle_nil();
-    }
-    wui_tk_image_handle next = wui_tk_gpu_register_external_vk(ctx, desc);
-    if (wui_tk_image_handle_is_nil(next)) {
-        return WUI_TK_ERR_OUT_OF_MEMORY;
-    }
-    ctx->bound_slots[slot] = next;
-    return WUI_TK_OK;
-}
-
-void wui_tk_gpu_unbind_external_slot(wui_tk_gpu_context *ctx, uint8_t slot) {
-    if (!ctx || slot == 0u || slot >= WUI_TK_VK_TEXTURE_ARRAY_COUNT) {
-        return;
-    }
-    if (!wui_tk_image_handle_is_nil(ctx->bound_slots[slot])) {
-        wui_tk_gpu_retire_image(ctx, ctx->bound_slots[slot]);
-        ctx->bound_slots[slot] = wui_tk_image_handle_nil();
-    }
-}
-
-void wui_tk_gpu_clear_external_slots(wui_tk_gpu_context *ctx) {
-    if (!ctx) {
-        return;
-    }
-    if (ctx->submitted_serial > 0u) {
-        (void)wui_tk_gpu_wait_serial(ctx, ctx->submitted_serial, UINT64_MAX);
-    }
-    for (uint32_t i = 1u; i < WUI_TK_VK_TEXTURE_ARRAY_COUNT; i++) {
-        if (!wui_tk_image_handle_is_nil(ctx->bound_slots[i])) {
-            wui_tk_gpu_retire_image(ctx, ctx->bound_slots[i]);
-            ctx->bound_slots[i] = wui_tk_image_handle_nil();
-        }
-    }
-}
-
 void wui_tk_gpu_retire_image(wui_tk_gpu_context *ctx, wui_tk_image_handle handle) {
     if (!ctx || wui_tk_image_handle_is_nil(handle)) {
         return;
@@ -2160,38 +2097,11 @@ wui_tk_status wui_tk_gpu_sync_glyph_atlas(
     return wui_tk_gpu_sync_glyph_atlas_dirty(ctx, atlas, NULL);
 }
 
-wui_tk_status wui_tk_gpu_upload_waveform_peaks(
-    wui_tk_gpu_context *ctx, const uint16_t *peaks, size_t peak_count) {
-    if (!ctx) {
-        return WUI_TK_ERR_INVALID_ARG;
-    }
-    if (peak_count == 0u || !peaks) {
-        ctx->waveform_peak_count = 0u;
-        ctx->waveform_peaks_gen++;
-        return WUI_TK_OK;
-    }
-    if (peak_count > SIZE_MAX / sizeof(uint16_t)) {
-        return WUI_TK_ERR_OVERFLOW;
-    }
-    if (peak_count > ctx->waveform_peak_cap) {
-        uint16_t *grown = (uint16_t *)realloc(ctx->waveform_peaks, peak_count * sizeof(uint16_t));
-        if (!grown) {
-            return WUI_TK_ERR_OUT_OF_MEMORY;
-        }
-        ctx->waveform_peaks = grown;
-        ctx->waveform_peak_cap = peak_count;
-    }
-    memcpy(ctx->waveform_peaks, peaks, peak_count * sizeof(uint16_t));
-    ctx->waveform_peak_count = peak_count;
-    ctx->waveform_peaks_gen++;
-    return WUI_TK_OK;
-}
-
-void wui_tk_gpu_set_late_latch(
-    wui_tk_gpu_context *ctx, wui_tk_late_latch_fn fn, void *user) {
+void wui_tk_gpu_set_image_resolver(
+    wui_tk_gpu_context *ctx, wui_tk_gpu_image_resolve_fn fn, void *user) {
     if (!ctx) {
         return;
     }
-    ctx->late_latch_fn = fn;
-    ctx->late_latch_user = user;
+    ctx->image_resolve_fn = fn;
+    ctx->image_resolve_user = user;
 }

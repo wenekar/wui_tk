@@ -493,11 +493,11 @@ static void test_attach_registers_family(void) {
 }
 
 static void test_shared_begin_frame(void) {
-    wui_tk_font_shared_begin_frame(2.0f);
+    wui_tk_font_begin_frame(2.0f);
     wui_tk_font_system *sys = wui_tk_font_shared_system();
     assert(sys);
     assert(wui_tk_font_system_get_dpr(sys) == 2.0f);
-    wui_tk_font_shared_begin_frame(0.0f);
+    wui_tk_font_begin_frame(0.0f);
     assert(wui_tk_font_system_get_dpr(sys) == 2.0f);
 
     /* Creation does not start a background system-font scan automatically. */
@@ -512,7 +512,7 @@ static void test_shared_begin_frame(void) {
     }
     assert(atomic_load(&wake_calls) == 1);
     assert(wui_tk_font_system_scan_is_ready(sys));
-    wui_tk_font_shared_begin_frame(1.0f);
+    wui_tk_font_begin_frame(1.0f);
     assert(wui_tk_font_system_get_dpr(sys) == 1.0f);
 }
 

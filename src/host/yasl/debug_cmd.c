@@ -5,7 +5,7 @@
 #include <string.h>
 
 #include "host/yasl/debug_internal.h"
-#include "font/internal/cell_font.h"
+#include "wui_tk/font.h"
 #include "wui_tk/unicode.h"
 
 enum dbg_status {
@@ -631,16 +631,24 @@ static enum dbg_status cmd_font(struct dbg_cmd *cmd, wui_tk_json_writer *j)
         if (hooks->option_set) {
             hooks->option_set(hooks->ud, "font", new_family);
         } else {
-            wui_tk_font_set_family(new_family);
+            wui_tk_font_settings settings = {0};
+            if (wui_tk_font_get_settings(&settings) == WUI_TK_OK) {
+                settings.cell_family = new_family;
+                (void)wui_tk_font_set_settings(&settings);
+            }
         }
     }
+    wui_tk_font_settings settings = {0};
+    (void)wui_tk_font_get_settings(&settings);
+    uint64_t epoch = 0u;
+    (void)wui_tk_font_get_epoch(&epoch);
     wui_tk_json_obj_begin(j);
     wui_tk_json_key(j, "family");
-    wui_tk_json_str(j, wui_tk_font_get_family());
+    wui_tk_json_str(j, settings.cell_family ? settings.cell_family : "");
     wui_tk_json_key(j, "size");
-    wui_tk_json_int(j, wui_tk_font_configured_size());
+    wui_tk_json_int(j, settings.cell_size_pt);
     wui_tk_json_key(j, "generation");
-    wui_tk_json_uint(j, wui_tk_font_generation());
+    wui_tk_json_uint(j, epoch);
     wui_tk_json_obj_end(j);
     return DBG_OK;
 }

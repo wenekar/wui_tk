@@ -476,10 +476,10 @@ static void test_external_wait_survives_frames_without_image(
     wui_tk_scene_destroy(&scene);
 }
 
-/* Images whose pool indices differ by the 28 dynamic slots prefer the same texture slot; each
+/* Images whose pool indices differ by the dynamic slot span prefer the same texture slot; each
  * must still draw its own texture, whether external or owned. */
 static void test_external_slot_collision(wui_tk_gpu_context *ctx, id<MTLDevice> dev) {
-    const uint32_t span = WUI_TK_TEX_SLOT_PROGRAM_MONITOR - WUI_TK_TEX_SLOT_FIRST_DYNAMIC;
+    const uint32_t span = WUI_TK_TEX_SLOT_COUNT - WUI_TK_TEX_SLOT_FIRST_DYNAMIC;
     uint8_t buf[VIEW_W * VIEW_H * 4];
     enum { MAX_FILLERS = 512 };
     wui_tk_image_handle fillers[MAX_FILLERS];
@@ -554,8 +554,8 @@ static uint8_t many_color(uint32_t i, uint32_t channel) {
 }
 
 /* More distinct images than the 31 dynamic texture slots in one scene, the last one an external
- * preview, as a host draws many thumbnails before the monitor. Each must keep its own color, and
- * a quad drawn after the slots ran out must still land on top of the earlier ones. */
+ * image. Each must keep its own color, and a quad drawn after the slots ran out must still land
+ * on top of the earlier ones. */
 static void test_more_images_than_slots(wui_tk_gpu_context *ctx, id<MTLDevice> dev) {
     enum { OWNED = 40, COLS = 10, CELL = 8, GRID_W = COLS * CELL, GRID_H = 6 * CELL };
     static uint8_t buf[GRID_W * GRID_H * 4];
@@ -610,73 +610,6 @@ static void test_more_images_than_slots(wui_tk_gpu_context *ctx, id<MTLDevice> d
         wui_tk_gpu_retire_image(ctx, owned[i]);
     }
     wui_tk_gpu_retire_image(ctx, preview);
-    drain_retirements(ctx);
-}
-
-/* Metal binds nothing to fixed slots, so a draw that names only slot 29 shows white, even when
- * one image for each of the 28 preferred slots and then one more fill the slots up to 29. */
-static void test_explicit_slot_draws_white(wui_tk_gpu_context *ctx) {
-    enum { SPAN = 28, MAX_IMAGES = 512, COLS = 10, CELL = 8, GRID_W = COLS * CELL, GRID_H = 4 * CELL };
-    static uint8_t buf[GRID_W * GRID_H * 4];
-    static wui_tk_image_handle all[MAX_IMAGES];
-    uint32_t all_count = 0u;
-    wui_tk_image_handle drawn[SPAN + 1];
-    uint32_t drawn_count = 0u;
-    bool covered[SPAN] = { false };
-    bool have_extra = false;
-    while (drawn_count < SPAN || !have_extra) {
-        assert(all_count < MAX_IMAGES);
-        uint32_t i = drawn_count;
-        uint8_t px[4] = { many_color(i, 0u), many_color(i, 1u), many_color(i, 2u), 255u };
-        wui_tk_image_desc d = {
-            .width = 1u,
-            .height = 1u,
-            .format = WUI_TK_IMAGE_FORMAT_RGBA8,
-            .pixels = wui_tk_bytes_from(px, sizeof(px)),
-        };
-        wui_tk_image_handle h = wui_tk_gpu_create_image(ctx, &d);
-        assert(!wui_tk_image_handle_is_nil(h));
-        all[all_count++] = h;
-        uint32_t pref = (h.index - 1u) % SPAN;
-        if (!covered[pref]) {
-            covered[pref] = true;
-            drawn[drawn_count++] = h;
-        } else if (!have_extra && drawn_count == SPAN) {
-            /* Every preferred slot is taken, so this one spills into slot 29. */
-            have_extra = true;
-            drawn[drawn_count++] = h;
-        }
-    }
-
-    wui_tk_scene scene = {0};
-    assert(wui_tk_scene_reset(&scene, wui_tk_rect2f_make(0.0f, 0.0f, GRID_W, GRID_H)) == WUI_TK_OK);
-    for (uint32_t i = 0u; i <= SPAN; i++) {
-        assert(wui_tk_scene_add_image(
-            &scene, wui_tk_rect2f_make((float)((i % COLS) * CELL), (float)((i / COLS) * CELL), CELL, CELL),
-            drawn[i], wui_tk_rect2f_make(0.0f, 0.0f, 1.0f, 1.0f),
-            wui_tk_rgb(255, 255, 255), 0.0f, false) == WUI_TK_OK);
-    }
-    const uint32_t ext_cell = SPAN + 1u;
-    assert(wui_tk_scene_add_external_image(
-        &scene, wui_tk_rect2f_make((float)((ext_cell % COLS) * CELL), (float)((ext_cell / COLS) * CELL), CELL, CELL),
-        WUI_TK_TEX_SLOT_PROGRAM_MONITOR, 0u, wui_tk_rect2f_make(0.0f, 0.0f, 1.0f, 1.0f),
-        wui_tk_rgb(255, 255, 255), 0.0f, false) == WUI_TK_OK);
-
-    @autoreleasepool {
-        assert(wui_tk_gpu_render_offscreen(
-            ctx, &scene, GRID_W, GRID_H, 1.0f, wui_tk_rgb(0, 0, 0), buf, sizeof(buf)) == WUI_TK_OK);
-    }
-    for (uint32_t i = 0u; i <= SPAN; i++) {
-        assert_pixel_near(buf, GRID_W, (i % COLS) * CELL + CELL / 2, (i / COLS) * CELL + CELL / 2,
-                          many_color(i, 0u), many_color(i, 1u), many_color(i, 2u), 255, 1);
-    }
-    assert_pixel_near(buf, GRID_W, (ext_cell % COLS) * CELL + CELL / 2, (ext_cell / COLS) * CELL + CELL / 2,
-                      255, 255, 255, 255, 1);
-
-    wui_tk_scene_destroy(&scene);
-    for (uint32_t i = 0u; i < all_count; i++) {
-        wui_tk_gpu_retire_image(ctx, all[i]);
-    }
     drain_retirements(ctx);
 }
 
@@ -942,9 +875,7 @@ typedef struct host_loop {
     wui_tk_gpu_context *ctx;
     CAMetalLayer *layer;
     wui_tk_gpu_target *target;
-    wui_tk_ui_texture ui_tex;
     uint8_t atlas_px[64 * 64];
-    uint16_t peaks[64];
     id<MTLTexture> previews[HOST_FRAMES];
     wui_tk_image_handle preview;
 #ifdef WUI_TK_ENABLE_CELL_GRID
@@ -956,19 +887,11 @@ typedef struct host_loop {
 #endif
 } host_loop;
 
-/* One frame as a host renders it: UI texture and thumbnail uploads, a glyph atlas upload,
- * waveform peaks, the next external preview in place of the last, then an offscreen render, a
- * present, a capture, a cell-grid pixel present, and retirement collection. */
+/* One frame as a host renders it: owned image upload, a glyph atlas upload, the next external
+ * image in place of the last, then an offscreen render, a present, a capture, a cell-grid pixel
+ * present, and retirement collection. */
 static void host_frame(host_loop *h, uint32_t frame) {
     uint8_t buf[VIEW_W * VIEW_H * 4];
-    uint8_t ui_px[2 * 2 * 4];
-    for (size_t i = 0u; i < sizeof(ui_px); i++) {
-        ui_px[i] = (i % 4u == 3u) ? 255u : (uint8_t)(100u + frame);
-    }
-    assert(wui_tk_ui_texture_update_rgba(&h->ui_tex, ui_px, 2, 2, (uint64_t)frame + 1u));
-    assert(wui_tk_gpu_sync_ui_textures(h->ctx) == WUI_TK_OK);
-    wui_tk_image_handle ui_image = wui_tk_gpu_lookup_ui_texture(h->ctx, h->ui_tex.data->id);
-    assert(!wui_tk_image_handle_is_nil(ui_image));
 
     uint8_t thumb_px[4] = { 30u, 60u, (uint8_t)(200u + frame), 255u };
     wui_tk_image_desc thumb_desc = {
@@ -990,7 +913,6 @@ static void host_frame(host_loop *h, uint32_t frame) {
         .upload_serial = (uint64_t)frame + 1u,
     };
     assert(wui_tk_gpu_sync_glyph_atlas(h->ctx, &atlas) == WUI_TK_OK);
-    assert(wui_tk_gpu_upload_waveform_peaks(h->ctx, h->peaks, 64u) == WUI_TK_OK);
 
     wui_tk_gpu_retire_image(h->ctx, h->preview);
     h->preview = register_texture(h->ctx, h->previews[frame], nil, 0u);
@@ -1000,13 +922,10 @@ static void host_frame(host_loop *h, uint32_t frame) {
     assert(wui_tk_scene_reset(&scene, wui_tk_rect2f_make(0.0f, 0.0f, VIEW_W, VIEW_H)) == WUI_TK_OK);
     add_quad(&scene, 0u, thumb);
     add_quad(&scene, 1u, h->preview);
-    add_quad(&scene, 2u, ui_image);
     assert(wui_tk_gpu_render_offscreen(
         h->ctx, &scene, VIEW_W, VIEW_H, 1.0f, wui_tk_rgb(0, 0, 0), buf, sizeof(buf)) == WUI_TK_OK);
     assert_pixel_near(buf, VIEW_W, 16u, 16u, 30, 60, (uint8_t)(200u + frame), 255, 1);
     assert_pixel_near(buf, VIEW_W, 48u, 16u, 220, (uint8_t)(30u + frame), 40, 255, 1);
-    assert_pixel_near(buf, VIEW_W, 80u, 16u, (uint8_t)(100u + frame), (uint8_t)(100u + frame),
-                      (uint8_t)(100u + frame), 255, 1);
     assert(wui_tk_gpu_target_present(h->target, &scene, 1.0f, wui_tk_rgb(0, 0, 0), 0u) == WUI_TK_OK);
     uint32_t cw = 0u;
     uint32_t ch = 0u;
@@ -1027,7 +946,6 @@ static void host_frame(host_loop *h, uint32_t frame) {
  * one-time setup inside Metal and the system libraries happen outside the check. */
 static void test_host_frames_without_pool(wui_tk_gpu_context *ctx, id<MTLDevice> dev) {
     static host_loop h;
-    bool prev_active = wui_tk_ui_texture_is_renderer_active();
     @autoreleasepool {
         memset(&h, 0, sizeof(h));
         h.ctx = ctx;
@@ -1043,11 +961,6 @@ static void test_host_frames_without_pool(wui_tk_gpu_context *ctx, id<MTLDevice>
         for (uint32_t i = 0u; i < HOST_FRAMES; i++) {
             h.previews[i] = new_solid_texture(dev, 220u, (uint8_t)(30u + i), 40u);
         }
-        for (uint32_t i = 0u; i < 64u; i++) {
-            h.peaks[i] = (uint16_t)(i * 512u);
-        }
-        wui_tk_ui_texture_set_renderer_active(true);
-        wui_tk_ui_texture_init(&h.ui_tex);
 #ifdef WUI_TK_ENABLE_CELL_GRID
         h.grid_layer = [[CAMetalLayer alloc] init];
         h.grid_layer.device = dev;
@@ -1084,10 +997,6 @@ static void test_host_frames_without_pool(wui_tk_gpu_context *ctx, id<MTLDevice>
 
     @autoreleasepool {
         wui_tk_gpu_retire_image(ctx, h.preview);
-        wui_tk_ui_texture_retire(&h.ui_tex);
-        assert(wui_tk_gpu_sync_ui_textures(ctx) == WUI_TK_OK);
-        wui_tk_ui_texture_acknowledge_destroyed();
-        wui_tk_ui_texture_set_renderer_active(prev_active);
 #ifdef WUI_TK_ENABLE_CELL_GRID
         wui_tk_gpu_grid_surface_free(h.surface.gpu);
         [h.grid_layer release];
@@ -1165,7 +1074,6 @@ int main(void) {
         test_external_wait_survives_frames_without_image(ctx, dev);
         test_external_slot_collision(ctx, dev);
         test_more_images_than_slots(ctx, dev);
-        test_explicit_slot_draws_white(ctx);
         test_external_rejects_invalid(ctx, dev);
         test_entry_points_drain_their_pools(ctx, dev);
         test_wait_serial_for_unsubmitted_frame(ctx);

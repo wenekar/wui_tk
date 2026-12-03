@@ -118,8 +118,8 @@ bool wui_tk_app_identity_init(wui_tk_app_identity *out, const char *app_id) {
         return false;
     }
     if (!installed_data_dir(app_id, out->data_dir, sizeof(out->data_dir))) {
-#ifdef WSAP_DATADIR
-        if (!join_rel(WSAP_DATADIR, app_id, out->data_dir, sizeof(out->data_dir))) {
+#ifdef WUI_TK_DATADIR
+        if (!join_rel(WUI_TK_DATADIR, app_id, out->data_dir, sizeof(out->data_dir))) {
             return false;
         }
 #endif

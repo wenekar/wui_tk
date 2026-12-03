@@ -67,7 +67,7 @@ void wui_tk_font_shared_set_wake(wui_tk_font_wake_fn wake) {
     atomic_store_explicit(&shared_wake, wake, memory_order_release);
 }
 
-void wui_tk_font_shared_begin_frame(float dpr) {
+void wui_tk_font_begin_frame(float dpr) {
     wui_tk_font_system *sys = wui_tk_font_shared_system();
     if (!sys) {
         return;

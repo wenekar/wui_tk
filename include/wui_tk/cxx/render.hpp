@@ -1,4 +1,4 @@
-/* Header-only C++20 bindings for PresentedFrameWait, UI texture registry, and GPU/CPU render. */
+/* Header-only C++20 bindings for GPU and CPU scene rendering. */
 
 #ifndef WUI_TK_CXX_RENDER_HPP
 #define WUI_TK_CXX_RENDER_HPP
@@ -13,83 +13,6 @@
 #include <string_view>
 
 namespace wui_tk {
-
-/* Thread-safe monotonically increasing presented-frame waiter (PresentedFrameWait). */
-class FrameWait {
-public:
-    FrameWait() noexcept { (void)wui_tk_frame_wait_init(&m_fw); }
-    ~FrameWait() noexcept { wui_tk_frame_wait_destroy(&m_fw); }
-
-    FrameWait(const FrameWait&) = delete;
-    FrameWait& operator=(const FrameWait&) = delete;
-
-    FrameWait(FrameWait&& other) noexcept : m_fw(other.m_fw) { other.m_fw = wui_tk_frame_wait{}; }
-    FrameWait& operator=(FrameWait&& other) noexcept {
-        if (this != &other) {
-            wui_tk_frame_wait_destroy(&m_fw);
-            m_fw = other.m_fw;
-            other.m_fw = wui_tk_frame_wait{};
-        }
-        return *this;
-    }
-
-    void complete(uint64_t serial) noexcept { wui_tk_frame_wait_complete(&m_fw, serial); }
-    bool wait_for(uint64_t serial, uint64_t timeout_ms) noexcept {
-        return wui_tk_frame_wait_for(&m_fw, serial, timeout_ms);
-    }
-    bool wait_for_ns(uint64_t serial, uint64_t timeout_ns) noexcept {
-        return wui_tk_frame_wait_for_ns(&m_fw, serial, timeout_ns);
-    }
-    void stop() noexcept { wui_tk_frame_wait_stop(&m_fw); }
-
-    wui_tk_frame_wait *raw() noexcept { return &m_fw; }
-    const wui_tk_frame_wait *raw() const noexcept { return &m_fw; }
-
-private:
-    wui_tk_frame_wait m_fw{};
-};
-
-/* Owning RAII wrapper around a thread-safe wui_tk_ui_texture handle. */
-class UiTexture {
-public:
-    UiTexture() noexcept { wui_tk_ui_texture_init(&m_tex); }
-    ~UiTexture() noexcept { wui_tk_ui_texture_release(&m_tex); }
-
-    UiTexture(const UiTexture&) = delete;
-    UiTexture& operator=(const UiTexture&) = delete;
-
-    UiTexture(UiTexture&& other) noexcept : m_tex(other.m_tex) {
-        other.m_tex = wui_tk_ui_texture{};
-    }
-    UiTexture& operator=(UiTexture&& other) noexcept {
-        if (this != &other) {
-            wui_tk_ui_texture_release(&m_tex);
-            m_tex = other.m_tex;
-            other.m_tex = wui_tk_ui_texture{};
-        }
-        return *this;
-    }
-
-    bool update_rgba(std::span<const uint8_t> rgba, int32_t w, int32_t h, uint64_t serial) noexcept {
-        if (w <= 0 || h <= 0 || rgba.size() < static_cast<size_t>(w) * static_cast<size_t>(h) * 4u) {
-            return false;
-        }
-        return wui_tk_ui_texture_update_rgba(&m_tex, rgba.data(), w, h, serial);
-    }
-
-    void retire() noexcept { wui_tk_ui_texture_retire(&m_tex); }
-    void release() noexcept { wui_tk_ui_texture_release(&m_tex); }
-    uint64_t id() const noexcept { return m_tex.data ? m_tex.data->id : 0u; }
-    wui_tk_image_handle gpu_handle() const noexcept {
-        return m_tex.data ? m_tex.data->gpu_handle : wui_tk_image_handle{};
-    }
-
-    wui_tk_ui_texture *raw() noexcept { return &m_tex; }
-    const wui_tk_ui_texture *raw() const noexcept { return &m_tex; }
-
-private:
-    wui_tk_ui_texture m_tex{};
-};
 
 /* Owning RAII wrapper around wui_tk_gpu_target. */
 class GpuTarget {
@@ -172,20 +95,8 @@ public:
     GpuTarget create_target(const wui_tk_gpu_target_desc &desc) noexcept {
         return GpuTarget(wui_tk_gpu_target_create(m_ctx, &desc));
     }
-    wui_tk_status bind_external_vk_slot(uint8_t slot, const wui_tk_external_vk_image_desc &desc) noexcept {
-        return wui_tk_gpu_bind_external_vk_slot(m_ctx, slot, &desc);
-    }
-    void unbind_external_slot(uint8_t slot) noexcept { wui_tk_gpu_unbind_external_slot(m_ctx, slot); }
-    void clear_external_slots() noexcept { wui_tk_gpu_clear_external_slots(m_ctx); }
 
     wui_tk_status sync_font_atlas() noexcept { return wui_tk_gpu_sync_font_atlas(m_ctx); }
-    wui_tk_status sync_ui_textures() noexcept { return wui_tk_gpu_sync_ui_textures(m_ctx); }
-    wui_tk_image_handle lookup_ui_texture(uint64_t ui_texture_id) const noexcept {
-        return wui_tk_gpu_lookup_ui_texture(m_ctx, ui_texture_id);
-    }
-    wui_tk_status upload_waveform_peaks(std::span<const uint16_t> peaks) noexcept {
-        return wui_tk_gpu_upload_waveform_peaks(m_ctx, peaks.data(), peaks.size());
-    }
 
     wui_tk_status render_offscreen(
         const Scene &scene, uint32_t w, uint32_t h, float dpr, wui_tk_color clear,

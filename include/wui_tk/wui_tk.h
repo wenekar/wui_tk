@@ -24,6 +24,9 @@
 #  if __has_include("wui_tk/font.h")
 #    include "wui_tk/font.h"
 #  endif
+#  if __has_include("wui_tk/cell_font.h")
+#    include "wui_tk/cell_font.h"
+#  endif
 #  if __has_include("wui_tk/icons.h")
 #    include "wui_tk/icons.h"
 #  endif
@@ -37,7 +40,6 @@
 
 #include "wui_tk/accessibility.h"
 #include "wui_tk/ui.h"
-#include "wui_tk/imm.h"
 #include "wui_tk/css.h"
 #include "wui_tk/look.h"
 #include "wui_tk/view.h"

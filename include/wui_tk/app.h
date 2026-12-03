@@ -1,10 +1,10 @@
-/* Optional single-window application runner for immediate and retained UI. */
+/* Optional single-window application runner for retained UI. */
 
 #ifndef WUI_TK_APP_H
 #define WUI_TK_APP_H
 
 #include "wui_tk/file_dialog.h"
-#include "wui_tk/imm.h"
+#include "wui_tk/platform.h"
 #include "wui_tk/widgets.h"
 
 #ifdef __cplusplus
@@ -29,15 +29,13 @@ typedef enum wui_tk_app_renderer {
 /* Active application context. The handle expires when wui_tk_app_run() returns. */
 typedef struct wui_tk_app wui_tk_app;
 
-/* Records the immediate-mode UI for one frame. The root slice is already open.
- * The runner calls the function on the UI thread with the descriptor's userdata. */
-typedef void (*wui_tk_app_frame_fn)(wui_tk_app *app, wui_tk_imm_ctx *imm, void *userdata);
-
-/* Options for the window and its UI. Supply either frame or a detached root.
- * The runner consumes a valid root once it accepts the descriptor, including on startup failure.
- * Title, app_id, sheet, and userdata are borrowed for the duration of the run.
- * Zero width and height select 800 and 600 logical pixels respectively. A NULL title selects "wui_tk" and
- * a NULL app_id derives the window identity from the title. The theme defaults to dark. */
+/* Configuration descriptor for the window and its retained widget tree. Pass a detached root
+ * widget in root. The runner takes ownership of a valid root once it accepts the descriptor,
+ * including on startup failure. Title, app_id, sheet, userdata, and observer->userdata are
+ * borrowed for the duration of the run; *observer is copied by value when non-NULL. Zero width
+ * and height select 800 and 600 logical pixels respectively. A NULL title selects "wui_tk", a
+ * NULL app_id derives the window identity from the title, and theme defaults to
+ * WUI_TK_THEME_DARK. */
 typedef struct wui_tk_app_desc {
     const char *title;
     const char *app_id;
@@ -45,22 +43,23 @@ typedef struct wui_tk_app_desc {
     wui_tk_app_surface surface;
     wui_tk_app_renderer renderer;
     wui_tk_theme_preset theme;
-    wui_tk_app_frame_fn frame;
     wui_tk_widget *root;
     const wui_tk_css_sheet *sheet;
+    /* Optional host telemetry observer copied by value for the run, or NULL to disable. */
+    const wui_tk_host_observer *observer;
     void *userdata;
     /* Runs on the UI thread once the window and UI are ready, before the first frame. */
     void (*start)(wui_tk_app *app, void *userdata);
     /* Runs on the UI thread when the window receives a close or quit request.
      * Return true to allow the loop to exit, or false to keep the window open.
-     * NULL allows the close immediately. */
+     * A NULL callback allows the close immediately. */
     bool (*close)(void *userdata);
     /* Runs on the UI thread when a started loop finishes, before the runner releases resources. */
     void (*stop)(void *userdata);
 } wui_tk_app_desc;
 
-/* Resolved host, renderer, and geometry for the current frame. The platform string
- * is borrowed until wui_tk_app_run() returns. render_ms measures the previous presentation. */
+/* Resolved host, renderer, and geometry for the current frame. The platform string is borrowed
+ * until wui_tk_app_run() returns. render_ms measures the previous presentation in milliseconds. */
 typedef struct wui_tk_app_info {
     wui_tk_app_surface surface;
     wui_tk_app_renderer renderer;
@@ -72,11 +71,12 @@ typedef struct wui_tk_app_info {
     double render_ms;
 } wui_tk_app_info;
 
-/* Opens one window and runs its UI until close or a quit request. Call on the main thread.
- * WUI_TK_SURFACE and WUI_TK_RENDERER override the descriptor for this run.
- * Returns WUI_TK_ERR_INVALID_ARG for an invalid descriptor, unrecognized override, or nested run,
- * WUI_TK_ERR_UNSUPPORTED when no requested presentation path is available,
- * WUI_TK_ERR_OUT_OF_MEMORY on allocation failure, or WUI_TK_ERR_IO on a host failure. */
+/* Opens a single window and runs its retained UI until close or a quit request. Call on the main
+ * thread. WUI_TK_SURFACE and WUI_TK_RENDERER override the descriptor for this run.
+ * Errors: WUI_TK_ERR_INVALID_ARG when desc or desc->root is NULL, root is attached or destroyed,
+ * an override is unrecognized, or a run is already active; WUI_TK_ERR_UNSUPPORTED when no
+ * requested presentation path is available; WUI_TK_ERR_OUT_OF_MEMORY on allocation failure;
+ * WUI_TK_ERR_IO on a host failure. */
 WUI_TK_EXPORT wui_tk_status wui_tk_app_run(const wui_tk_app_desc *desc);
 
 /* Copies the current frame information into ainfo. Call on the UI thread. Pass NULL

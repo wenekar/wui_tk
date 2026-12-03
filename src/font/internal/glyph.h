@@ -3,7 +3,7 @@
 #ifndef WUI_TK_FONT_INTERNAL_GLYPH_H
 #define WUI_TK_FONT_INTERNAL_GLYPH_H
 
-#include "base/compiler.h"
+#include "base/spi/compiler.h"
 
 #include "font/internal/backend.h"
 #include "font/internal/cell_font.h"

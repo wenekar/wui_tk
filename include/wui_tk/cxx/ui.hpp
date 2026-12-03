@@ -12,7 +12,6 @@
 #include "wui_tk/ui.h"
 #include "wui_tk/view.h"
 
-#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -52,57 +51,6 @@ inline float flex_distribute_space(
         : nullptr;
     return wui_tk_flex_distribute_space(items.data(), items.size(), remaining_space, scratch);
 }
-
-/* RAII adapter binding a std::string to wui_tk_imm_text_buf with automatic trim on scope exit. */
-class ScopedTextBuf {
-public:
-    explicit ScopedTextBuf(std::string &text) : m_target(&text) {
-        const size_t orig_len = text.size();
-        const size_t min_cap = std::max<size_t>(orig_len + 1u, 64u);
-        if (text.size() < min_cap) {
-            text.resize(min_cap);
-        }
-        m_buf.data = text.data();
-        m_buf.len = orig_len;
-        m_buf.cap = text.size();
-        m_buf.grow_userdata = &text;
-        m_buf.grow = &ScopedTextBuf::grow_cb;
-    }
-
-    ~ScopedTextBuf() noexcept {
-        if (m_target) {
-            m_target->resize(m_buf.len);
-        }
-    }
-
-    ScopedTextBuf(const ScopedTextBuf &) = delete;
-    ScopedTextBuf &operator=(const ScopedTextBuf &) = delete;
-    ScopedTextBuf(ScopedTextBuf &&) = delete;
-    ScopedTextBuf &operator=(ScopedTextBuf &&) = delete;
-
-    [[nodiscard]] wui_tk_imm_text_buf *raw() noexcept { return &m_buf; }
-    [[nodiscard]] operator wui_tk_imm_text_buf *() noexcept { return &m_buf; }
-    [[nodiscard]] std::string_view view() const noexcept {
-        return (m_buf.data && m_buf.len > 0)
-            ? std::string_view{ m_buf.data, m_buf.len }
-            : std::string_view{};
-    }
-
-private:
-    static bool grow_cb(void *userdata, char **io_data, size_t *io_cap, size_t needed) {
-        auto *str = static_cast<std::string *>(userdata);
-        if (!str) {
-            return false;
-        }
-        str->resize(needed);
-        *io_data = str->data();
-        *io_cap = str->size();
-        return true;
-    }
-
-    std::string *m_target = nullptr;
-    wui_tk_imm_text_buf m_buf{};
-};
 
 /* Move-only RAII wrapper around wui_tk_css_sheet. */
 class CssSheet {
@@ -362,323 +310,6 @@ private:
     struct wui_tk_surface *m_surface = nullptr;
 };
 
-/* Non-owning or owning ergonomic C++20 facade around wui_tk_imm_ctx. */
-class ImmContext {
-public:
-    ImmContext() noexcept = default;
-    ~ImmContext() noexcept { wui_tk_imm_destroy(&m_ctx); }
-
-    ImmContext(const ImmContext &) = delete;
-    ImmContext &operator=(const ImmContext &) = delete;
-
-    ImmContext(ImmContext &&other) noexcept : m_ctx(std::exchange(other.m_ctx, wui_tk_imm_ctx{})) {}
-
-    ImmContext &operator=(ImmContext &&other) noexcept {
-        if (this != &other) {
-            wui_tk_imm_destroy(&m_ctx);
-            m_ctx = std::exchange(other.m_ctx, wui_tk_imm_ctx{});
-        }
-        return *this;
-    }
-
-    [[nodiscard]] wui_tk_status init(
-        const wui_tk_palette *palette = nullptr,
-        const wui_tk_metrics *metrics = nullptr) noexcept {
-        return wui_tk_imm_init(&m_ctx, palette, metrics);
-    }
-
-    void destroy() noexcept { wui_tk_imm_destroy(&m_ctx); }
-
-    void set_palette(const wui_tk_palette &palette) noexcept { wui_tk_imm_set_palette(&m_ctx, &palette); }
-    [[nodiscard]] wui_tk_palette palette() const noexcept { return wui_tk_imm_palette(&m_ctx); }
-    void set_metrics(const wui_tk_metrics &metrics) noexcept { wui_tk_imm_set_metrics(&m_ctx, &metrics); }
-    [[nodiscard]] wui_tk_metrics metrics() const noexcept { return wui_tk_imm_metrics(&m_ctx); }
-    void set_clipboard(const wui_tk_imm_clipboard_hooks &hooks) noexcept {
-        wui_tk_imm_set_clipboard(&m_ctx, &hooks);
-    }
-
-    void set_viewport_id(uint32_t viewport_id) noexcept { wui_tk_imm_set_viewport_id(&m_ctx, viewport_id); }
-    void set_display_size(wui_tk_vec2f logical_size, float dpr) noexcept {
-        wui_tk_imm_set_display_size(&m_ctx, logical_size, dpr);
-    }
-    [[nodiscard]] wui_tk_vec2f display_size() const noexcept { return wui_tk_imm_display_size(&m_ctx); }
-    [[nodiscard]] float device_pixel_ratio() const noexcept { return wui_tk_imm_device_pixel_ratio(&m_ctx); }
-
-    void set_motion_preset(wui_tk_motion_preset preset) noexcept {
-        wui_tk_imm_set_motion_preset(&m_ctx, preset);
-    }
-    [[nodiscard]] wui_tk_motion_preset motion_preset() const noexcept {
-        return wui_tk_imm_motion_preset(&m_ctx);
-    }
-    void set_script_force_motion_off(bool force_off) noexcept {
-        wui_tk_imm_set_script_force_motion_off(&m_ctx, force_off);
-    }
-
-    [[nodiscard]] wui_tk_status begin_frame(
-        wui_tk_scene *scene,
-        wui_tk_rect2f viewport,
-        const wui_tk_imm_input *input = nullptr) noexcept {
-        return wui_tk_imm_begin_frame(&m_ctx, scene, viewport, input);
-    }
-
-    [[nodiscard]] wui_tk_status begin_frame(
-        Scene &scene,
-        wui_tk_rect2f viewport,
-        const wui_tk_imm_input *input = nullptr) noexcept {
-        return wui_tk_imm_begin_frame(&m_ctx, scene.raw(), viewport, input);
-    }
-
-    [[nodiscard]] wui_tk_status end_frame() noexcept { return wui_tk_imm_end_frame(&m_ctx); }
-
-    [[nodiscard]] wui_tk_status begin_slice(wui_tk_slice *slice, wui_tk_rect2f bounds) noexcept {
-        return wui_tk_imm_begin_slice(&m_ctx, slice, bounds);
-    }
-
-    wui_tk_slice *begin_named_slice(
-        std::string_view name,
-        wui_tk_rect2f bounds,
-        bool force_rebuild = false) noexcept {
-        return wui_tk_imm_begin_named_slice(&m_ctx, to_str(name), bounds, force_rebuild);
-    }
-
-    [[nodiscard]] wui_tk_status end_slice() noexcept { return wui_tk_imm_end_slice(&m_ctx); }
-    [[nodiscard]] wui_tk_status commit_slice() noexcept { return wui_tk_imm_commit_slice(&m_ctx); }
-
-    [[nodiscard]] const wui_tk_slice *find_slice(std::string_view name) const noexcept {
-        return wui_tk_imm_find_slice(&m_ctx, to_str(name));
-    }
-
-    [[nodiscard]] std::span<const wui_tk_slice *const> ordered_slices() const noexcept {
-        size_t count = 0;
-        const wui_tk_slice *const *ptr = wui_tk_imm_ordered_slices(&m_ctx, &count);
-        return (ptr && count > 0) ? std::span<const wui_tk_slice *const>{ ptr, count }
-                                  : std::span<const wui_tk_slice *const>{};
-    }
-
-    bool begin_child(
-        std::string_view id,
-        wui_tk_vec2f size = { 0.0f, 0.0f },
-        bool padded = false,
-        bool scrollable = true) noexcept {
-        return wui_tk_imm_begin_child(&m_ctx, to_str(id), size, padded, scrollable);
-    }
-    void end_child() noexcept { wui_tk_imm_end_child(&m_ctx); }
-
-    uint32_t upload_waveform_peaks(
-        const void *cache_key,
-        std::span<const float> normalized_samples) noexcept {
-        return wui_tk_imm_upload_waveform_peaks(
-            &m_ctx, cache_key, normalized_samples.data(), normalized_samples.size());
-    }
-
-    void begin_drag_drop_payload(
-        std::string_view type,
-        const void *data,
-        size_t bytes,
-        std::string_view preview_label = {},
-        wui_tk_id source_id = 0u) noexcept {
-        wui_tk_imm_begin_drag_drop_payload(
-            &m_ctx, to_str(type), data, bytes, to_str(preview_label), source_id);
-    }
-
-    [[nodiscard]] const wui_tk_drag_drop_payload *get_drag_drop_payload() const noexcept {
-        return wui_tk_imm_get_drag_drop_payload(&m_ctx);
-    }
-
-    [[nodiscard]] const wui_tk_drag_drop_payload *accept_drag_drop_payload(
-        std::string_view type) noexcept {
-        return wui_tk_imm_accept_drag_drop_payload(&m_ctx, to_str(type));
-    }
-
-    void open_popup(
-        std::string_view id,
-        wui_tk_vec2f anchor = { 0.0f, 0.0f },
-        bool has_anchor = false) noexcept {
-        wui_tk_imm_open_popup(&m_ctx, to_str(id), anchor, has_anchor);
-    }
-
-    bool begin_popup(std::string_view id, wui_tk_vec2f min_size = { 0.0f, 0.0f }) noexcept {
-        return wui_tk_imm_begin_popup(&m_ctx, to_str(id), min_size);
-    }
-    void end_popup() noexcept { wui_tk_imm_end_popup(&m_ctx); }
-    void close_current_popup() noexcept { wui_tk_imm_close_current_popup(&m_ctx); }
-    void close_all_popups() noexcept { wui_tk_imm_close_all_popups(&m_ctx); }
-    [[nodiscard]] bool is_popup_open(std::string_view id) const noexcept {
-        return wui_tk_imm_is_popup_open(&m_ctx, to_str(id));
-    }
-    [[nodiscard]] int32_t popup_depth() const noexcept { return wui_tk_imm_popup_depth(&m_ctx); }
-
-    void set_tooltip(std::string_view text) noexcept { wui_tk_imm_set_tooltip(&m_ctx, to_str(text)); }
-    void item_tooltip(std::string_view text) noexcept { wui_tk_imm_item_tooltip(&m_ctx, to_str(text)); }
-    void defer_action(wui_tk_imm_defer_fn fn, void *userdata = nullptr) noexcept {
-        wui_tk_imm_defer_action(&m_ctx, fn, userdata);
-    }
-    [[nodiscard]] bool needs_animation_frame() const noexcept {
-        return wui_tk_imm_needs_animation_frame(&m_ctx);
-    }
-
-    void same_line(float offset_x = 0.0f, float spacing = -1.0f) noexcept {
-        wui_tk_imm_same_line(&m_ctx, offset_x, spacing);
-    }
-    void new_line() noexcept { wui_tk_imm_new_line(&m_ctx); }
-    void dummy(wui_tk_vec2f size) noexcept { wui_tk_imm_dummy(&m_ctx, size); }
-    void separator() noexcept { wui_tk_imm_separator(&m_ctx); }
-    void indent(float width_px = 0.0f) noexcept { wui_tk_imm_indent(&m_ctx, width_px); }
-    void unindent(float width_px = 0.0f) noexcept { wui_tk_imm_unindent(&m_ctx, width_px); }
-    void begin_disabled(bool disabled = true) noexcept { wui_tk_imm_begin_disabled(&m_ctx, disabled); }
-    void end_disabled() noexcept { wui_tk_imm_end_disabled(&m_ctx); }
-    void push_id(std::string_view id) noexcept { wui_tk_imm_push_id(&m_ctx, to_str(id)); }
-    void push_id(int64_t id) noexcept { wui_tk_imm_push_id_int(&m_ctx, id); }
-    void pop_id() noexcept { wui_tk_imm_pop_id(&m_ctx); }
-    void set_next_item_width(float width) noexcept { wui_tk_imm_set_next_item_width(&m_ctx, width); }
-
-    bool button(std::string_view label, wui_tk_vec2f size = { 0.0f, 0.0f }) noexcept {
-        return wui_tk_imm_button(&m_ctx, to_str(label), size);
-    }
-    bool primary_button(std::string_view label, wui_tk_vec2f size = { 0.0f, 0.0f }) noexcept {
-        return wui_tk_imm_primary_button(&m_ctx, to_str(label), size);
-    }
-    bool icon_button(
-        std::string_view id,
-        std::string_view icon_utf8,
-        std::string_view tooltip = {},
-        float side_px = 0.0f,
-        bool selected = false,
-        bool solid_selected = false) noexcept {
-        return wui_tk_imm_icon_button(
-            &m_ctx, to_str(id), to_str(icon_utf8), to_str(tooltip), side_px, selected, solid_selected);
-    }
-    bool checkbox(std::string_view label, bool &io_checked) noexcept {
-        return wui_tk_imm_checkbox(&m_ctx, to_str(label), &io_checked);
-    }
-    bool selectable(
-        std::string_view label,
-        bool selected = false,
-        wui_tk_vec2f size = { 0.0f, 0.0f }) noexcept {
-        return wui_tk_imm_selectable(&m_ctx, to_str(label), selected, size);
-    }
-
-    bool input_text(
-        std::string_view label,
-        std::string &io_text,
-        const wui_tk_imm_input_desc *desc = nullptr) {
-        ScopedTextBuf buf(io_text);
-        return wui_tk_imm_input_text(&m_ctx, to_str(label), desc, buf.raw());
-    }
-
-    bool input_text_multiline(
-        std::string_view label,
-        std::string &io_text,
-        wui_tk_vec2f size = { 0.0f, 0.0f },
-        uint32_t flags = WUI_TK_INPUT_NONE) {
-        ScopedTextBuf buf(io_text);
-        return wui_tk_imm_input_text_multiline(&m_ctx, to_str(label), size, flags, buf.raw());
-    }
-
-    bool scrub_float(
-        std::string_view id,
-        std::string_view label,
-        float &io_value,
-        const wui_tk_imm_scrub_float_desc *desc = nullptr) noexcept {
-        return wui_tk_imm_scrub_float(&m_ctx, to_str(id), to_str(label), &io_value, desc);
-    }
-    bool scrub_int(
-        std::string_view id,
-        std::string_view label,
-        int32_t &io_value,
-        const wui_tk_imm_scrub_int_desc *desc = nullptr) noexcept {
-        return wui_tk_imm_scrub_int(&m_ctx, to_str(id), to_str(label), &io_value, desc);
-    }
-    bool zoom_scrollbar(
-        std::string_view id,
-        wui_tk_rect2f rect,
-        double total_range,
-        double min_view_span,
-        double &io_view_start,
-        double &io_view_end,
-        wui_tk_zoom_scroll_state &state,
-        bool *out_fit_requested = nullptr) noexcept {
-        return wui_tk_imm_zoom_scrollbar(
-            &m_ctx, to_str(id), rect, total_range, min_view_span,
-            &io_view_start, &io_view_end, &state, out_fit_requested);
-    }
-
-    bool begin_combo(std::string_view id, std::string_view preview) noexcept {
-        return wui_tk_imm_begin_combo(&m_ctx, to_str(id), to_str(preview));
-    }
-    bool begin_labeled_combo(
-        std::string_view id,
-        std::string_view label,
-        std::string_view preview) noexcept {
-        return wui_tk_imm_begin_labeled_combo(&m_ctx, to_str(id), to_str(label), to_str(preview));
-    }
-    void end_combo() noexcept { wui_tk_imm_end_combo(&m_ctx); }
-
-    void text(std::string_view s) noexcept { wui_tk_imm_text_unformatted(&m_ctx, to_str(s)); }
-    void text_colored(wui_tk_color color, std::string_view s) noexcept {
-        wui_tk_imm_text_colored(&m_ctx, color, to_str(s));
-    }
-    void bold_text(std::string_view s, float unscaled_size = 0.0f) noexcept {
-        wui_tk_imm_bold_text(&m_ctx, to_str(s), unscaled_size);
-    }
-    void tool_header(std::string_view title, std::string_view description = {}) noexcept {
-        wui_tk_imm_tool_header(&m_ctx, to_str(title), to_str(description));
-    }
-    void group_label(std::string_view s) noexcept { wui_tk_imm_group_label(&m_ctx, to_str(s)); }
-    void hint(std::string_view s) noexcept { wui_tk_imm_hint(&m_ctx, to_str(s)); }
-
-    [[nodiscard]] wui_tk_rect2f last_item_rect() const noexcept {
-        return wui_tk_imm_last_item_rect(&m_ctx);
-    }
-    [[nodiscard]] wui_tk_id last_item_id() const noexcept {
-        return wui_tk_imm_last_item_id(&m_ctx);
-    }
-    [[nodiscard]] wui_tk_id hovered_id() const noexcept { return wui_tk_imm_hovered_id(&m_ctx); }
-    [[nodiscard]] wui_tk_id prev_hovered_id() const noexcept { return wui_tk_imm_prev_hovered_id(&m_ctx); }
-    [[nodiscard]] wui_tk_id active_id() const noexcept { return wui_tk_imm_active_id(&m_ctx); }
-    [[nodiscard]] wui_tk_id prev_active_id() const noexcept { return wui_tk_imm_prev_active_id(&m_ctx); }
-    [[nodiscard]] wui_tk_id focused_field_id() const noexcept {
-        return wui_tk_imm_focused_field_id(&m_ctx);
-    }
-    [[nodiscard]] bool wants_keyboard_capture() const noexcept {
-        return wui_tk_imm_wants_keyboard_capture(&m_ctx);
-    }
-    [[nodiscard]] bool is_item_hovered(bool allow_when_disabled = false) const noexcept {
-        return wui_tk_imm_is_item_hovered(&m_ctx, allow_when_disabled);
-    }
-    [[nodiscard]] bool is_item_active() const noexcept { return wui_tk_imm_is_item_active(&m_ctx); }
-    [[nodiscard]] bool is_item_clicked(wui_tk_mouse_button btn = WUI_TK_MOUSE_LEFT) const noexcept {
-        return wui_tk_imm_is_item_clicked(&m_ctx, btn);
-    }
-    [[nodiscard]] bool is_item_deactivated() const noexcept {
-        return wui_tk_imm_is_item_deactivated(&m_ctx);
-    }
-    [[nodiscard]] bool is_item_deactivated_after_edit() const noexcept {
-        return wui_tk_imm_is_item_deactivated_after_edit(&m_ctx);
-    }
-    [[nodiscard]] float delta_time() const noexcept { return wui_tk_imm_delta_time(&m_ctx); }
-    [[nodiscard]] uint32_t now_ms() const noexcept { return wui_tk_imm_now_ms(&m_ctx); }
-    [[nodiscard]] double time_seconds() const noexcept { return wui_tk_imm_time_seconds(&m_ctx); }
-    [[nodiscard]] uint64_t frame_index() const noexcept { return wui_tk_imm_frame_index(&m_ctx); }
-    [[nodiscard]] wui_tk_slice *active_slice() const noexcept { return wui_tk_imm_active_slice(&m_ctx); }
-    [[nodiscard]] wui_tk_cursor cursor() const noexcept { return wui_tk_imm_cursor(&m_ctx); }
-    void set_cursor(wui_tk_cursor cursor) noexcept { wui_tk_imm_set_cursor(&m_ctx, cursor); }
-    void set_current() noexcept { wui_tk_imm_set_current(&m_ctx); }
-
-    [[nodiscard]] std::span<const wui_tk_audit_entry> audit_entries() const noexcept {
-        size_t count = 0;
-        const wui_tk_audit_entry *ptr = wui_tk_imm_audit_entries(&m_ctx, &count);
-        return (ptr && count > 0) ? std::span<const wui_tk_audit_entry>{ ptr, count }
-                                  : std::span<const wui_tk_audit_entry>{};
-    }
-
-    [[nodiscard]] wui_tk_imm_ctx *raw() noexcept { return &m_ctx; }
-    [[nodiscard]] const wui_tk_imm_ctx *raw() const noexcept { return &m_ctx; }
-
-private:
-    wui_tk_imm_ctx m_ctx{};
-};
-
 /* Move-only RAII wrapper owning wui_tk_centering_audit results. */
 class CenteringAudit {
 public:
@@ -802,22 +433,6 @@ inline void prepare(float scale) noexcept { wui_tk_audit_prepare(scale); }
     return wui_tk_audit_centering(scene, scale, arena, out_audit.raw());
 }
 
-[[nodiscard]] inline wui_tk_status centering_imm(
-    const ImmContext &imm,
-    float scale,
-    CenteringAudit &out_audit,
-    wui_tk_arena *arena = nullptr) noexcept {
-    return wui_tk_audit_centering_imm(imm.raw(), scale, arena, out_audit.raw());
-}
-
-[[nodiscard]] inline wui_tk_status buttons(
-    const ImmContext &imm,
-    float scale,
-    ButtonSizeAudit &out_audit,
-    wui_tk_arena *arena = nullptr) noexcept {
-    return wui_tk_audit_buttons(imm.raw(), scale, arena, out_audit.raw());
-}
-
 [[nodiscard]] inline wui_tk_status scene_lint(
     const wui_tk_scene *scene,
     SceneLintReport &out_report,
@@ -868,6 +483,7 @@ public:
     }
 
     [[nodiscard]] wui_tk_status parse(std::string_view text, std::string *out_error = nullptr) {
+        wui_tk_script_destroy(&m_script);
         wui_tk_str err{};
         const wui_tk_status st = wui_tk_script_parse(to_str(text), &m_script, out_error ? &err : nullptr);
         if (out_error) {
@@ -918,11 +534,23 @@ public:
     }
 
     wui_tk_script_run_status step(
+        wui_tk_surface *surface,
         double now_seconds,
-        bool is_idle,
-        const wui_tk_script_host *host,
-        wui_tk_imm_input &out_input) noexcept {
-        return wui_tk_script_runner_step(&m_runner, now_seconds, is_idle, host, &out_input);
+        bool is_idle = true,
+        const wui_tk_script_host *host = nullptr) noexcept {
+        return wui_tk_script_runner_step(&m_runner, surface, now_seconds, is_idle, host);
+    }
+
+    wui_tk_script_run_status step(
+        Surface &surface,
+        double now_seconds,
+        bool is_idle = true,
+        const wui_tk_script_host *host = nullptr) noexcept {
+        return wui_tk_script_runner_step(&m_runner, surface.raw(), now_seconds, is_idle, host);
+    }
+
+    [[nodiscard]] wui_tk_status push_log(std::string_view line) noexcept {
+        return wui_tk_script_runner_push_log(&m_runner, to_str(line));
     }
 
     [[nodiscard]] bool failed() const noexcept { return m_runner.failed != 0u; }
@@ -943,42 +571,6 @@ public:
 private:
     wui_tk_script_runner m_runner{};
 };
-
-namespace script_targets {
-
-inline void enable(bool enabled) noexcept { wui_tk_script_targets_enable(enabled); }
-[[nodiscard]] inline bool is_enabled() noexcept { return wui_tk_script_targets_is_enabled(); }
-inline void begin_frame() noexcept { wui_tk_script_targets_begin_frame(); }
-inline void end_frame() noexcept { wui_tk_script_targets_end_frame(); }
-inline void clear() noexcept { wui_tk_script_targets_clear(); }
-
-inline void mark(ImmContext &ctx, std::string_view name) noexcept {
-    wui_tk_script_targets_mark(ctx.raw(), to_str(name));
-}
-
-inline void mark_rect(
-    ImmContext &ctx,
-    std::string_view name,
-    wui_tk_rect2f local_rect,
-    bool enabled = true,
-    wui_tk_id id = 0u) noexcept {
-    wui_tk_script_targets_mark_rect(ctx.raw(), to_str(name), local_rect, enabled, id);
-}
-
-inline bool find(
-    const ImmContext *ctx,
-    std::string_view name,
-    wui_tk_script_target &out_target) noexcept {
-    return wui_tk_script_targets_find(ctx ? ctx->raw() : nullptr, to_str(name), &out_target);
-}
-
-inline void capture_log_line(std::string_view line) noexcept {
-    wui_tk_script_capture_log_line(to_str(line));
-}
-
-inline void clear_captured_logs() noexcept { wui_tk_script_clear_captured_logs(); }
-
-} /* namespace script_targets */
 
 } /* namespace wui_tk */
 

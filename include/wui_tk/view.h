@@ -4,9 +4,9 @@
 #define WUI_TK_VIEW_H
 
 #include "wui_tk/accessibility.h"
+#include "wui_tk/arena.h"
 #include "wui_tk/css.h"
 #include "wui_tk/geom.h"
-#include "wui_tk/imm.h"
 #include "wui_tk/input.h"
 #include "wui_tk/palette.h"
 #include "wui_tk/scene.h"
@@ -1366,6 +1366,14 @@ WUI_TK_EXPORT void wui_tk_surface_resize(struct wui_tk_surface *surface, wui_tk_
 WUI_TK_EXPORT wui_tk_vec2i wui_tk_surface_viewport(const struct wui_tk_surface *surface);
 
 WUI_TK_EXPORT bool wui_tk_surface_dispatch(struct wui_tk_surface *surface, const wui_tk_ui_event *event);
+/* Delivers a window focus change event to root and, when the focused widget on surface
+ * does not lie on the path from the open modal or root to its ancestors, to the focused
+ * widget first. Does nothing when event is NULL; skips the focused-widget check when
+ * surface is NULL and skips root delivery when root is NULL. */
+WUI_TK_EXPORT void wui_tk_surface_deliver_window_focus(
+    struct wui_tk_surface *surface,
+    struct wui_tk_widget *root,
+    const wui_tk_ui_event *event);
 WUI_TK_EXPORT void wui_tk_surface_set_default_focus(struct wui_tk_surface *surface, struct wui_tk_widget *widget);
 WUI_TK_EXPORT struct wui_tk_widget *wui_tk_surface_key_target(const struct wui_tk_surface *surface);
 WUI_TK_EXPORT uint8_t wui_tk_surface_command_scope(const struct wui_tk_surface *surface);
@@ -1567,13 +1575,11 @@ typedef wui_tk_vec2f (*wui_tk_slice_measure_fn)(wui_tk_vec2f avail, void *userda
 /* Paint callback for WUI_TK_NODE_SLICE invoked during scene building. */
 typedef void (*wui_tk_slice_paint_fn)(
     wui_tk_slice *slice,
-    wui_tk_imm_ctx *imm,
     wui_tk_rect2f bounds,
     void *userdata);
 
 typedef struct wui_tk_node_slice_props {
     wui_tk_slice *slice;
-    wui_tk_imm_ctx *imm;
     wui_tk_slice_paint_fn paint;
     wui_tk_slice_measure_fn measure;
     void *userdata;

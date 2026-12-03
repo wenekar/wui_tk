@@ -173,6 +173,9 @@ struct wui_tk_yasl_window {
 
 bool wui_tk_yasl_host_add(wui_tk_yasl_host *host, wui_tk_yasl_window *w);
 void wui_tk_yasl_host_remove(wui_tk_yasl_host *host, wui_tk_yasl_window *w);
+void wui_tk_yasl_host_observe_focus(wui_tk_yasl_host *host, bool focused);
+void wui_tk_yasl_host_observe_fullscreen(wui_tk_yasl_host *host, bool fullscreen);
+void wui_tk_yasl_host_observe_key_input(wui_tk_yasl_host *host);
 bool wui_tk_yasl_inject_pop(wui_tk_yasl_window *w, wui_tk_input_event *ev);
 void wui_tk_yasl_host_report_empty(wui_tk_yasl_host *host, wui_tk_yasl_window *last);
 /* Runs the service step of the owner. See wui_tk_yasl_host_hooks.service. */

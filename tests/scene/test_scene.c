@@ -5,7 +5,6 @@
 #include "wui_tk/scene.h"
 
 #include "scene/internal.h"
-#include "scene/shadow.h"
 
 #include <assert.h>
 #include <math.h>
@@ -73,11 +72,6 @@ static void test_palette_presets_and_validation(void) {
     bad.surface = bad.background;
     assert(wui_tk_palette_validate(&bad, &reason) == WUI_TK_ERR_VALIDATION);
 
-    /* Reject low-contrast clip color */
-    bad = wui_tk_palette_preset(WUI_TK_THEME_LIGHT);
-    bad.clip_full = wui_tk_rgb(230, 230, 230);
-    assert(wui_tk_palette_validate(&bad, &reason) == WUI_TK_ERR_VALIDATION);
-
     /* Metrics */
     wui_tk_metrics m1 = wui_tk_metrics_default(1.0f);
     assert(fabsf(m1.small_size - 12.0f) < 1e-5f);
@@ -140,26 +134,6 @@ static void test_scene_and_slice_commit_translated(void) {
         &slice, wui_tk_vec2f_make(12.0f, 12.0f), 10.0f, 90.0f, wui_tk_rgb(255, 255, 255), 1.5f) == WUI_TK_OK);
     assert(wui_tk_slice_add_spinner(
         &slice, wui_tk_vec2f_make(80.0f, 80.0f), 10.0f, 2.0f, wui_tk_rgb(89, 159, 255)) == WUI_TK_OK);
-    assert(wui_tk_slice_add_playhead_cap(
-        &slice, wui_tk_vec2f_make(100.0f, 0.0f), 12.0f, 14.0f, wui_tk_rgb(255, 96, 96)) == WUI_TK_OK);
-    assert(wui_tk_slice_add_linear_gradient(
-        &slice, wui_tk_rect2f_make(0.0f, 0.0f, 50.0f, 20.0f),
-        wui_tk_vec2f_make(0.0f, 0.0f), wui_tk_vec2f_make(50.0f, 0.0f),
-        wui_tk_rgb(0, 0, 0), wui_tk_rgb(255, 255, 255)) == WUI_TK_OK);
-    assert(wui_tk_slice_add_radial_gradient(
-        &slice, wui_tk_rect2f_make(0.0f, 0.0f, 50.0f, 50.0f),
-        wui_tk_vec2f_make(25.0f, 25.0f), 25.0f,
-        wui_tk_rgb(255, 255, 0), wui_tk_rgba(255, 255, 0, 0)) == WUI_TK_OK);
-
-    const wui_tk_vec2f poly[3] = {
-        { 0.0f, 0.0f }, { 20.0f, 0.0f }, { 10.0f, 20.0f }
-    };
-    assert(wui_tk_slice_add_path(&slice, poly, 3u, true, true, 1.0f, wui_tk_rgb(0, 255, 0)) == WUI_TK_OK);
-
-    wui_tk_waveform_draw wf = { 100u, 512u, 0.0f, 4.0f };
-    assert(wui_tk_slice_add_waveform(
-        &slice, wui_tk_rect2f_make(0.0f, 100.0f, 120.0f, 30.0f),
-        wf, wui_tk_rgb(122, 192, 161), 1.0f) == WUI_TK_OK);
 
     assert(wui_tk_slice_add_text_run(
         &slice, wui_tk_rect2f_make(10.0f, 10.0f, 100.0f, 20.0f),
@@ -175,15 +149,8 @@ static void test_scene_and_slice_commit_translated(void) {
     assert(wui_tk_slice_add_image(
         &slice, wui_tk_rect2f_make(0, 0, 32, 32), img_h,
         wui_tk_rect2f_make(0, 0, 1, 1), wui_tk_rgb(255, 255, 255), 4.0f, true) == WUI_TK_OK);
-    assert(wui_tk_slice_add_external_image(
-        &slice, wui_tk_rect2f_make(32, 0, 32, 32), WUI_TK_TEX_SLOT_PROGRAM_MONITOR, 0u,
-        wui_tk_rect2f_make(0, 0, 1, 1), wui_tk_rgb(255, 255, 255), 0.0f, false) == WUI_TK_OK);
-    /* An image draw names its image index; an external draw names only its slot. */
-    const wui_tk_instance *img_inst = &slice.instances[slice.instance_count - 2u];
-    const wui_tk_instance *ext_inst = &slice.instances[slice.instance_count - 1u];
+    const wui_tk_instance *img_inst = &slice.instances[slice.instance_count - 1u];
     assert(img_inst->anim_start_ms == img_h.index);
-    assert(ext_inst->anim_start_ms == 0u);
-    assert(wui_tk_unpack_texture_slot(ext_inst->easing_and_texture) == WUI_TK_TEX_SLOT_PROGRAM_MONITOR);
 
     assert(wui_tk_slice_pop_xform(&slice) == WUI_TK_OK);
     assert(wui_tk_slice_pop_clip(&slice) == WUI_TK_OK);
@@ -224,12 +191,18 @@ static void test_scene_and_slice_commit_translated(void) {
     }
     assert(found_text);
 
-    /* Second translated commit tests waveform/text/point offset rebasing */
+    /* A second translated commit rebases the text offsets of the appended ops. */
     assert(wui_tk_slice_commit_translated(
         &scene, &slice, wui_tk_vec2f_make(0.0f, -50.0f),
         wui_tk_rect2f_make(0.0f, 0.0f, 0.0f, 0.0f)) == WUI_TK_OK);
-    assert(scene.waveform_count == 2u);
-    assert(scene.instances[scene.instance_count - 3u].uv_min_x == 1u);
+    uint32_t text_runs = 0u;
+    for (uint32_t i = 0; i < scene.op_count; i++) {
+        if (scene.ops[i].kind == WUI_TK_OP_TEXT_RUN) {
+            assert(wui_tk_str_eq(wui_tk_scene_op_text(&scene, &scene.ops[i]), WUI_TK_LIT("Timeline")));
+            text_runs++;
+        }
+    }
+    assert(text_runs == 2u);
 
     /* Verify shadow mask cache and scalar shadow box alpha evaluator. */
     const wui_tk_shadow_mask *sm = wui_tk_shadow_mask_shape(6, 12);
@@ -247,7 +220,7 @@ static void test_scene_and_slice_commit_translated(void) {
     wui_tk_slice_destroy(&slice);
 }
 
-static void test_palette_builder_and_theme_state(void) {
+static void test_palette_builder(void) {
     /* Default builder must match Dark preset field by field. */
     wui_tk_palette_builder b = {0};
     wui_tk_palette_builder_init(&b, NULL);
@@ -257,7 +230,7 @@ static void test_palette_builder_and_theme_state(void) {
     wui_tk_palette expected_dark = wui_tk_palette_preset(WUI_TK_THEME_DARK);
     assert(memcmp(&built, &expected_dark, sizeof(wui_tk_palette)) == 0);
 
-    /* Accent derives hover, soft, and marked_range unless overridden explicitly. */
+    /* Accent derives hover and soft unless overridden explicitly. */
     wui_tk_color custom_accent = wui_tk_rgba(96, 188, 132, 255);
     wui_tk_palette_builder_init(&b, NULL);
     wui_tk_palette_builder_accent(&b, custom_accent);
@@ -266,19 +239,16 @@ static void test_palette_builder_and_theme_state(void) {
     assert(wui_tk_color_eq(derived.accent, custom_accent));
     assert(!wui_tk_color_eq(derived.accent_hover, expected_dark.accent_hover));
     assert(derived.accent_soft.a < 255u);
-    assert(derived.marked_range.a < 255u);
 
     wui_tk_color explicit_hover = wui_tk_rgba(148, 224, 176, 255);
     wui_tk_color explicit_soft = wui_tk_rgba(96, 188, 132, 42);
-    wui_tk_color explicit_marked = wui_tk_rgba(96, 188, 132, 76);
-    wui_tk_palette_builder_accent_derived(&b, explicit_hover, explicit_soft, explicit_marked);
+    wui_tk_palette_builder_accent_derived(&b, explicit_hover, explicit_soft);
     wui_tk_palette overridden = {0};
     assert(wui_tk_palette_builder_build(&b, &overridden, NULL) == WUI_TK_OK);
     assert(wui_tk_color_eq(overridden.accent_hover, explicit_hover));
     assert(wui_tk_color_eq(overridden.accent_soft, explicit_soft));
-    assert(wui_tk_color_eq(overridden.marked_range, explicit_marked));
 
-    /* Reject inverted surfaces, bright field, weak borders, and pastel clip/label colors. */
+    /* Reject inverted surfaces and bright field. */
     wui_tk_palette_builder_init(&b, NULL);
     wui_tk_palette_builder_surfaces(&b, wui_tk_rgb(35, 35, 37), wui_tk_rgb(24, 24, 26), wui_tk_rgb(39, 39, 41));
     assert(wui_tk_palette_builder_build(&b, &built, &err) == WUI_TK_ERR_VALIDATION);
@@ -286,40 +256,9 @@ static void test_palette_builder_and_theme_state(void) {
     wui_tk_palette_builder_init(&b, NULL);
     wui_tk_palette_builder_field(&b, expected_dark.surface);
     assert(wui_tk_palette_builder_build(&b, &built, &err) == WUI_TK_ERR_VALIDATION);
-
-    wui_tk_palette_builder_init(&b, NULL);
-    wui_tk_palette_builder_clip_colors(&b, wui_tk_rgb(220, 228, 235),
-        expected_dark.clip_split, expected_dark.clip_material, expected_dark.clip_sequence, expected_dark.clip_audio);
-    assert(wui_tk_palette_builder_build(&b, &built, &err) == WUI_TK_ERR_VALIDATION);
-
-    wui_tk_palette_builder_init(&b, NULL);
-    wui_tk_palette_builder_color_label(&b, 4u, wui_tk_rgb(220, 228, 235));
-    assert(wui_tk_palette_builder_build(&b, &built, &err) == WUI_TK_ERR_VALIDATION);
-
-    /* Active process-wide theme state and monotonic epochs. */
-    uint64_t e0 = wui_tk_theme_epoch();
-    wui_tk_theme_apply_preset(WUI_TK_THEME_MIDNIGHT);
-    uint64_t e1 = wui_tk_theme_epoch();
-    assert(e1 > e0);
-    assert(wui_tk_theme_apply_palette(&overridden, &err) == WUI_TK_OK);
-    uint64_t e2 = wui_tk_theme_epoch();
-    assert(e2 > e1);
-    wui_tk_palette cur = wui_tk_theme_get();
-    assert(wui_tk_color_eq(cur.accent, custom_accent));
-
-    wui_tk_theme_set_scale(1.5f);
-    assert(fabsf(wui_tk_theme_scale() - 1.5f) < 1e-5f);
-    assert(fabsf(wui_tk_theme_px(10.0f) - 15.0f) < 1e-5f);
-    /* round(13 * 1.5) + 2 * round(5 * 1.5) = 20 + 16 = 36. */
-    assert(fabsf(wui_tk_theme_frame_height() - 36.0f) < 0.5f);
-    assert(fabsf(wui_tk_theme_metrics().scale - 1.5f) < 1e-5f);
-
-    /* Restore default global theme state for subsequent tests. */
-    wui_tk_theme_apply_preset(WUI_TK_THEME_DARK);
-    wui_tk_theme_set_scale(1.0f);
 }
 
-static void test_anim_table_and_meter_ballistics(void) {
+static void test_anim_table(void) {
     wui_tk_anim_table table = {0};
     wui_tk_anim_table_init(&table);
 
@@ -352,19 +291,6 @@ static void test_anim_table_and_meter_ballistics(void) {
     wui_tk_anim_table_prune_stale(&table, 4u);
     wui_tk_anim_table_clear(&table);
     wui_tk_anim_table_destroy(&table);
-
-    /* Audio meter ballistics: spike, clip latch, hold decay, and clip reset. */
-    wui_tk_meter_ballistics meter = {0};
-    wui_tk_meter_ballistics_update(&meter, 1.25f, 1.0f / 60.0f);
-    assert(meter.clipped != 0u);
-    assert(meter.peak_hold_linear > 0.5f);
-    assert(wui_tk_meter_ballistics_is_animating(&meter, 0.0f));
-    for (int i = 0; i < 20; i++) {
-        wui_tk_meter_ballistics_update(&meter, 0.0f, 0.1f);
-    }
-    assert(meter.peak_hold_linear < 0.5f);
-    wui_tk_meter_ballistics_reset_clip(&meter);
-    assert(meter.clipped == 0u);
 }
 
 static void test_textured_tracking_fast_commit_and_batch_instances(void) {
@@ -390,10 +316,10 @@ static void test_textured_tracking_fast_commit_and_batch_instances(void) {
                &slice, wui_tk_rect2f_make(20.0f, 60.0f, 32.0f, 32.0f),
                img, wui_tk_rect2f_make(0.0f, 0.0f, 1.0f, 1.0f),
                wui_tk_rgb(255, 255, 255), 0.0f, true) == WUI_TK_OK);
-    assert(wui_tk_slice_add_external_image(
+    assert(wui_tk_slice_add_image(
                &slice, wui_tk_rect2f_make(60.0f, 60.0f, 32.0f, 32.0f),
-               3u, 0u, wui_tk_rect2f_make(0.0f, 0.0f, 1.0f, 1.0f),
-               wui_tk_rgb(255, 255, 255), 0.0f, true) == WUI_TK_OK);
+               img, wui_tk_rect2f_make(0.0f, 0.0f, 1.0f, 1.0f),
+               wui_tk_rgb(255, 255, 255), 0.0f, false) == WUI_TK_OK);
     assert(slice.textured_instance_count == 2u);
 
     /* Fast memcpy commit path (clip_count <= 1, xform_count <= 1, dst roots == 0). */
@@ -447,7 +373,9 @@ static void test_textured_tracking_fast_commit_and_batch_instances(void) {
         batch[i].height = 12.0f;
         batch[i].fill_from = wui_tk_rgb(200, 210, 220);
         batch[i].fill_to = batch[i].fill_from;
-        wui_tk_primitive_kind k = (i == 1u || i == 4u) ? WUI_TK_PRIM_TEXTURED : WUI_TK_PRIM_GLYPH;
+        wui_tk_primitive_kind k = i == 1u ? WUI_TK_PRIM_TEXTURED
+                                : i == 4u ? WUI_TK_PRIM_TEXTURED_NEAREST
+                                          : WUI_TK_PRIM_GLYPH;
         batch[i].kind_and_corners = wui_tk_pack_kind_and_corners(k, WUI_TK_CORNER_NONE);
     }
     assert(wui_tk_slice_add_instances(&slice, batch, 6u) == WUI_TK_OK);
@@ -459,6 +387,61 @@ static void test_textured_tracking_fast_commit_and_batch_instances(void) {
     assert(slice.damage.rects[0].y + slice.damage.rects[0].height >= 52);
 
     wui_tk_scene_destroy(&copy);
+    wui_tk_slice_destroy(&slice);
+    wui_tk_scene_destroy(&scene);
+}
+
+/* Checks the instance that an image draw recorded: the filter selects the primitive kind, the
+ * handle travels as index and generation, and the texture slot field stays 0. */
+static void check_image_instance(const wui_tk_instance *inst, wui_tk_image_handle image, bool linear) {
+    assert(wui_tk_unpack_primitive_kind(inst->kind_and_corners) ==
+           (linear ? WUI_TK_PRIM_TEXTURED : WUI_TK_PRIM_TEXTURED_NEAREST));
+    assert(wui_tk_unpack_texture_slot(inst->easing_and_texture) == 0u);
+    assert(inst->anim_start_ms == image.index);
+    assert(wui_tk_color_to_rgba32_le(inst->border_to) == image.generation);
+}
+
+/* Image draws carry the filter choice in the primitive kind, because renderers read instances
+ * rather than ops: linear_filter selects WUI_TK_PRIM_TEXTURED and nearest filtering selects
+ * WUI_TK_PRIM_TEXTURED_NEAREST, for scenes and slices alike. */
+static void test_image_filter_kinds(void) {
+    const wui_tk_rect2f bounds = wui_tk_rect2f_make(0.0f, 0.0f, 128.0f, 64.0f);
+    const wui_tk_rect2f uv = wui_tk_rect2f_make(0.0f, 0.0f, 1.0f, 1.0f);
+    const wui_tk_image_handle image = { .index = 9u, .generation = 4u };
+
+    wui_tk_scene scene = {0};
+    assert(wui_tk_scene_reset(&scene, bounds) == WUI_TK_OK);
+    assert(wui_tk_scene_add_image(
+        &scene, wui_tk_rect2f_make(0.0f, 0.0f, 32.0f, 32.0f), image, uv,
+        wui_tk_rgb(255, 255, 255), 0.0f, true) == WUI_TK_OK);
+    assert(wui_tk_scene_add_image(
+        &scene, wui_tk_rect2f_make(32.0f, 0.0f, 32.0f, 32.0f), image, uv,
+        wui_tk_rgb(255, 255, 255), 0.0f, false) == WUI_TK_OK);
+    assert(scene.instance_count == 2u);
+    check_image_instance(&scene.instances[0], image, true);
+    check_image_instance(&scene.instances[1], image, false);
+    assert(scene.textured_instance_count == 2u);
+
+    wui_tk_slice slice = {0};
+    assert(wui_tk_slice_reset(&slice, bounds) == WUI_TK_OK);
+    assert(wui_tk_slice_add_image(
+        &slice, wui_tk_rect2f_make(0.0f, 32.0f, 32.0f, 32.0f), image, uv,
+        wui_tk_rgb(255, 255, 255), 0.0f, false) == WUI_TK_OK);
+    assert(wui_tk_slice_add_image(
+        &slice, wui_tk_rect2f_make(32.0f, 32.0f, 32.0f, 32.0f), image, uv,
+        wui_tk_rgb(255, 255, 255), 0.0f, true) == WUI_TK_OK);
+    assert(slice.instance_count == 2u);
+    check_image_instance(&slice.instances[0], image, false);
+    check_image_instance(&slice.instances[1], image, true);
+    assert(slice.textured_instance_count == 2u);
+
+    /* Committing the slice preserves the kinds. */
+    assert(wui_tk_slice_commit(&scene, &slice) == WUI_TK_OK);
+    assert(scene.instance_count == 4u);
+    check_image_instance(&scene.instances[2], image, false);
+    check_image_instance(&scene.instances[3], image, true);
+    assert(scene.textured_instance_count == 4u);
+
     wui_tk_slice_destroy(&slice);
     wui_tk_scene_destroy(&scene);
 }
@@ -534,11 +517,12 @@ static void test_damage_containment_fast_path(void) {
 int main(void) {
     test_xform_zero_init();
     test_palette_presets_and_validation();
-    test_palette_builder_and_theme_state();
+    test_palette_builder();
     test_animations_and_springs();
-    test_anim_table_and_meter_ballistics();
+    test_anim_table();
     test_scene_and_slice_commit_translated();
     test_textured_tracking_fast_commit_and_batch_instances();
+    test_image_filter_kinds();
     test_damage_containment_fast_path();
     printf("test_scene: all assertions passed\n");
     return 0;

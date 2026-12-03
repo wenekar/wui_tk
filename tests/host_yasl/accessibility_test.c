@@ -748,14 +748,14 @@ static bool wait_for_active(yasl_loop *loop,
     return wui_tk_accessibility_provider_is_active(provider) == want_active;
 }
 
-static void test_wsap_disabled(unsigned long pid)
+static void test_env_disabled(unsigned long pid)
 {
     char abs_name[64];
     snprintf(abs_name, sizeof(abs_name), "wui_tk_a11y_test_%lu_0", pid);
     char addr[128];
     snprintf(addr, sizeof(addr), "unix:abstract=%s", abs_name);
     assert(setenv("DBUS_SESSION_BUS_ADDRESS", addr, 1) == 0);
-    assert(setenv("WSAP_ACCESSIBILITY", "0", 1) == 0);
+    assert(setenv("WUI_TK_ACCESSIBILITY", "0", 1) == 0);
 
     struct mock_server srv;
     mock_server_start(&srv, abs_name, MOCK_MODE_EXPECT_NO_CONNECT);
@@ -779,7 +779,7 @@ static void test_wsap_disabled(unsigned long pid)
     mock_server_stop(&srv);
     assert(!srv.accepted_any);
     assert(yasl_loop_destroy(loop) == 0);
-    unsetenv("WSAP_ACCESSIBILITY");
+    unsetenv("WUI_TK_ACCESSIBILITY");
 }
 
 static void test_error_replies_and_addr_fallback(unsigned long pid)
@@ -793,7 +793,7 @@ static void test_error_replies_and_addr_fallback(unsigned long pid)
              "unix:guid=deadbeef,abstract=wui_tk_a11y%%5ftest_%lu_err",
              pid);
     assert(setenv("DBUS_SESSION_BUS_ADDRESS", addr, 1) == 0);
-    unsetenv("WSAP_ACCESSIBILITY");
+    unsetenv("WUI_TK_ACCESSIBILITY");
 
     struct mock_server srv;
     mock_server_start(&srv, abs_name, MOCK_MODE_ERROR_REPLIES);
@@ -831,7 +831,7 @@ static void test_missing_sidecar_fails_gracefully(unsigned long pid)
     assert(setenv("DBUS_SESSION_BUS_ADDRESS", addr, 1) == 0);
     assert(setenv("WUI_TK_ACCESSKIT_LIB",
                   "/nonexistent/libaccesskit-c-0.23.so", 1) == 0);
-    unsetenv("WSAP_ACCESSIBILITY");
+    unsetenv("WUI_TK_ACCESSIBILITY");
 
     struct mock_server srv;
     mock_server_start(&srv, abs_name, MOCK_MODE_TRUE_IMMEDIATE);
@@ -867,7 +867,7 @@ static void test_full_lazy_dlopen_lifecycle(unsigned long pid)
     snprintf(addr, sizeof(addr), "unix:abstract=%s", abs_name);
     assert(setenv("DBUS_SESSION_BUS_ADDRESS", addr, 1) == 0);
     unsetenv("WUI_TK_ACCESSKIT_LIB");
-    unsetenv("WSAP_ACCESSIBILITY");
+    unsetenv("WUI_TK_ACCESSIBILITY");
 
     struct mock_server srv;
     mock_server_start(&srv, abs_name, MOCK_MODE_FULL_LIFECYCLE);
@@ -942,7 +942,7 @@ int main(void)
              "unix:abstract=wui_tk_a11y_isolated_atspi_%lu", pid);
     assert(setenv("AT_SPI_BUS_ADDRESS", isolated_atspi, 1) == 0);
 
-    test_wsap_disabled(pid);
+    test_env_disabled(pid);
     test_error_replies_and_addr_fallback(pid);
 #ifdef WUI_TK_TEST_ACCESSKIT_DLOPEN
     test_missing_sidecar_fails_gracefully(pid);

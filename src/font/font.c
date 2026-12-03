@@ -6,7 +6,6 @@
 
 #include "font/font5x7.h"
 #include "font/internal.h"
-#include "scene/internal.h"
 
 #ifndef _WIN32
 #  include <errno.h>

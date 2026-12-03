@@ -2,7 +2,7 @@
 
 #include "wui_tk/anim.h"
 #include "wui_tk/scene.h"
-#include "base/hash.h"
+#include "wui_tk/str.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -802,75 +802,6 @@ bool wui_tk_anim_table_has_active_transitions(
 
 uint32_t wui_tk_anim_table_latest_end_ms(const wui_tk_anim_table *table) {
     return table ? table->latest_end_ms : 0u;
-}
-
-#define WUI_TK_METER_ATTACK_TAU_S 0.0015f
-#define WUI_TK_METER_FALLOFF_NEPER_S 2.30258509f
-#define WUI_TK_METER_PEAK_HOLD_S 1.2f
-#define WUI_TK_METER_SILENCE_FLOOR 1e-4f
-
-void wui_tk_meter_ballistics_update(
-    wui_tk_meter_ballistics *meter,
-    float current_peak_linear,
-    float dt_seconds) {
-    if (!meter) {
-        return;
-    }
-    float peak = current_peak_linear > 0.0f ? current_peak_linear : 0.0f;
-    if (peak >= 1.0f) {
-        meter->clipped = true;
-    }
-    float dt = clamp_f(dt_seconds, 0.0f, 0.5f);
-    if (peak > meter->display_linear) {
-        float alpha = dt > 0.0f ? (1.0f - expf(-dt / WUI_TK_METER_ATTACK_TAU_S)) : 1.0f;
-        meter->display_linear += (peak - meter->display_linear) * alpha;
-        if (fabsf(peak - meter->display_linear) <= WUI_TK_METER_SILENCE_FLOOR) {
-            meter->display_linear = peak;
-        }
-    } else {
-        float decay = expf(-WUI_TK_METER_FALLOFF_NEPER_S * dt);
-        float decayed = meter->display_linear * decay;
-        meter->display_linear = peak > decayed ? peak : decayed;
-        if (meter->display_linear < WUI_TK_METER_SILENCE_FLOOR &&
-            peak < WUI_TK_METER_SILENCE_FLOOR) {
-            meter->display_linear = 0.0f;
-        }
-    }
-
-    if (peak >= meter->peak_hold_linear) {
-        meter->peak_hold_linear = peak;
-        meter->peak_hold_remaining_s =
-            peak > WUI_TK_METER_SILENCE_FLOOR ? WUI_TK_METER_PEAK_HOLD_S : 0.0f;
-    } else if (meter->peak_hold_remaining_s > 0.0f) {
-        float next_hold = meter->peak_hold_remaining_s - dt;
-        meter->peak_hold_remaining_s = next_hold > 0.0f ? next_hold : 0.0f;
-    } else {
-        float decay = expf(-WUI_TK_METER_FALLOFF_NEPER_S * dt);
-        float decayed = meter->peak_hold_linear * decay;
-        meter->peak_hold_linear = meter->display_linear > decayed ? meter->display_linear : decayed;
-        if (meter->peak_hold_linear < WUI_TK_METER_SILENCE_FLOOR &&
-            meter->display_linear == 0.0f) {
-            meter->peak_hold_linear = 0.0f;
-        }
-    }
-}
-
-void wui_tk_meter_ballistics_reset_clip(wui_tk_meter_ballistics *meter) {
-    if (meter) {
-        meter->clipped = false;
-    }
-}
-
-bool wui_tk_meter_ballistics_is_animating(
-    const wui_tk_meter_ballistics *meter,
-    float current_peak_linear) {
-    if (!meter) {
-        return false;
-    }
-    float target = current_peak_linear > 0.0f ? current_peak_linear : 0.0f;
-    return fabsf(meter->display_linear - target) > WUI_TK_METER_SILENCE_FLOOR ||
-           meter->peak_hold_linear > target + WUI_TK_METER_SILENCE_FLOOR ||
-           meter->peak_hold_remaining_s > 0.0f;
 }
 
 float wui_tk_tween_eval(wui_tk_tween t, uint64_t now_ms, bool *out_finished) {

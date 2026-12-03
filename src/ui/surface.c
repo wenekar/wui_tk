@@ -921,55 +921,6 @@ static wui_tk_ui_event normalize_event(const wui_tk_ui_event *event) {
                 ev.data.pointer.scroll_lines = ev.data.pointer.scroll_x > 0.0f ? 1 : -1;
             }
         }
-    } else if (ev.kind == WUI_TK_EVENT_KEY && ev.data.key.key == WUI_TK_UI_KEY_NONE &&
-               (ev.data.key.keycode != 0u || ev.data.key.pressed != 0u)) {
-        uint32_t kc = ev.data.key.keycode;
-        wui_tk_ui_key mapped = WUI_TK_UI_KEY_NONE;
-        switch (kc) {
-        case WUI_TK_KEY_LEFT: mapped = WUI_TK_UI_KEY_LEFT; break;
-        case WUI_TK_KEY_RIGHT: mapped = WUI_TK_UI_KEY_RIGHT; break;
-        case WUI_TK_KEY_HOME: mapped = WUI_TK_UI_KEY_HOME; break;
-        case WUI_TK_KEY_END: mapped = WUI_TK_UI_KEY_END; break;
-        case WUI_TK_KEY_BACKSPACE: mapped = WUI_TK_UI_KEY_BACKSPACE; break;
-        case WUI_TK_KEY_DELETE: mapped = WUI_TK_UI_KEY_DELETE; break;
-        case WUI_TK_KEY_RETURN: mapped = WUI_TK_UI_KEY_ENTER; break;
-        case WUI_TK_KEY_ESCAPE: mapped = WUI_TK_UI_KEY_ESCAPE; break;
-        case WUI_TK_KEY_TAB: mapped = WUI_TK_UI_KEY_TAB; break;
-        case WUI_TK_KEY_UP: mapped = WUI_TK_UI_KEY_UP; break;
-        case WUI_TK_KEY_DOWN: mapped = WUI_TK_UI_KEY_DOWN; break;
-        case WUI_TK_KEY_PAGE_UP: mapped = WUI_TK_UI_KEY_PAGE_UP; break;
-        case WUI_TK_KEY_PAGE_DOWN: mapped = WUI_TK_UI_KEY_PAGE_DOWN; break;
-        case WUI_TK_KEY_MENU: mapped = WUI_TK_UI_KEY_MENU; break;
-        default:
-            if (kc >= WUI_TK_KEY_F1 && kc <= WUI_TK_KEY_F12) {
-                mapped = (wui_tk_ui_key)(WUI_TK_UI_KEY_F1 + (kc - WUI_TK_KEY_F1));
-            } else if (kc >= 32u && kc <= 126u) {
-                mapped = WUI_TK_UI_KEY_CHAR;
-                if (ev.data.key.text == 0u) {
-                    ev.data.key.text = kc;
-                }
-            }
-            break;
-        }
-        ev.data.key.key = (uint8_t)mapped;
-        ev.data.key.action = ev.data.key.pressed
-            ? (ev.data.key.repeat ? (uint8_t)WUI_TK_UI_KEY_REPEAT : (uint8_t)WUI_TK_UI_KEY_PRESS)
-            : (uint8_t)WUI_TK_UI_KEY_RELEASE;
-        uint32_t legacy_mods = ev.data.key.mods;
-        uint32_t ui_mods = 0u;
-        if ((legacy_mods & WUI_TK_MOD_CTRL) != 0u) ui_mods |= WUI_TK_UI_MOD_CTRL;
-        if ((legacy_mods & WUI_TK_MOD_SHIFT) != 0u) ui_mods |= WUI_TK_UI_MOD_SHIFT;
-        if ((legacy_mods & WUI_TK_MOD_ALT) != 0u) ui_mods |= WUI_TK_UI_MOD_ALT;
-        if ((legacy_mods & WUI_TK_MOD_SUPER) != 0u) ui_mods |= WUI_TK_UI_MOD_SUPER;
-        ev.data.key.mods = ui_mods;
-#ifdef __APPLE__
-        const wui_tk_edit_bindings bindings = WUI_TK_EDIT_BINDINGS_MACOS;
-#else
-        const wui_tk_edit_bindings bindings = WUI_TK_EDIT_BINDINGS_DEFAULT;
-#endif
-        ev.data.key.edit_unit = (uint8_t)wui_tk_edit_unit_for_mods(ui_mods, bindings);
-        ev.data.key.edit_command = (uint8_t)wui_tk_edit_command_for_key(
-            mapped, ev.data.key.text, ui_mods, bindings);
     }
     return ev;
 }
@@ -1196,6 +1147,32 @@ bool wui_tk_surface_dispatch(wui_tk_surface *surface, const wui_tk_ui_event *raw
     }
     end_surface_work(surface);
     return handled;
+}
+
+static bool on_window_focus_path(wui_tk_widget *root, const wui_tk_widget *widget) {
+    wui_tk_widget *modal = root ? wui_tk_widget_modal(root) : NULL;
+    for (const wui_tk_widget *p = modal ? modal : root; p; p = p->parent) {
+        if (p == widget) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void wui_tk_surface_deliver_window_focus(
+    wui_tk_surface *surface,
+    wui_tk_widget *root,
+    const wui_tk_ui_event *event) {
+    if (!event) {
+        return;
+    }
+    wui_tk_widget *focused = surface ? wui_tk_surface_focused(surface) : NULL;
+    if (focused && !on_window_focus_path(root, focused)) {
+        (void)wui_tk_widget_deliver(focused, event);
+    }
+    if (root) {
+        (void)wui_tk_widget_event(root, event);
+    }
 }
 
 void wui_tk_surface_set_default_focus(wui_tk_surface *surface, wui_tk_widget *widget) {

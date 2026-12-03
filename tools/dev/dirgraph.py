@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check wui_tk source and public header include edges against the module DAG."""
+"""Check wui_tk source and public header include edges against the hybrid module DAG."""
 
 from __future__ import annotations
 
@@ -22,15 +22,20 @@ RANKS = {
     "app": 7,
 }
 
+CORE_MODULES = {"base", "scene", "font", "render", "ui"}
+PUBLIC_ONLY_MODULES = {"host", "host/sdl3", "host/yasl", "app"}
+HOST_BACKEND_RANK = 6
+HOST_BACKEND_ALLOWED_DEPS = {"host", "ui", "render", "font", "scene", "base"}
+
 ALLOWED_DEPENDENCIES = {
     "base": set(),
     "scene": {"base"},
     "font": {"scene", "base"},
     "render": {"font", "scene", "base"},
     "ui": {"font", "scene", "base"},
-    "host": {"ui", "render", "scene", "base"},
-    "host/sdl3": {"host", "ui", "render", "font", "scene", "base"},
-    "host/yasl": {"host", "ui", "render", "font", "scene", "base"},
+    "host": {"ui", "render", "font", "scene", "base"},
+    "host/sdl3": set(HOST_BACKEND_ALLOWED_DEPS),
+    "host/yasl": set(HOST_BACKEND_ALLOWED_DEPS),
     "app": {"host/sdl3", "host/yasl", "host", "ui", "render", "font", "scene", "base"},
 }
 
@@ -52,12 +57,12 @@ PUBLIC_HEADER_MODULES = {
     "wui_tk/anim.h": "scene",
     "wui_tk/scene.h": "scene",
     "wui_tk/font.h": "font",
+    "wui_tk/cell_font.h": "font",
     "wui_tk/icons.h": "font",
     "wui_tk/gpu.h": "render",
     "wui_tk/render.h": "render",
     "wui_tk/grid.h": "render",
     "wui_tk/ui.h": "ui",
-    "wui_tk/imm.h": "ui",
     "wui_tk/css.h": "ui",
     "wui_tk/look.h": "ui",
     "wui_tk/view.h": "ui",
@@ -66,38 +71,70 @@ PUBLIC_HEADER_MODULES = {
     "wui_tk/chrome.h": "ui",
     "wui_tk/audit.h": "ui",
     "wui_tk/script.h": "ui",
+    "wui_tk/host_spi.h": "host",
     "wui_tk/host_sdl3.h": "host/sdl3",
-    "wui_tk/dialog.h": "host/sdl3",
     "wui_tk/host_yasl.h": "host/yasl",
     "wui_tk/host_yasl_inspector.h": "host/yasl",
     "wui_tk/host_yasl_testing.h": "host/yasl",
     "wui_tk/app.h": "app",
 }
 
-PRIVATE_HEADER_SUFFIXES = ("internal.h",)
-PRIVATE_EXACT = {
-    "font/font5x7.h",
-    "render/cpu/blend.h",
-    "render/cpu/cell_cache.h",
-    "render/cpu/decor.h",
-    "render/cpu/isa.h",
-    "render/cpu/kernels.h",
-    "render/cpu/pair_lut.h",
-    "render/cpu/pool.h",
-    "render/cpu/raster.h",
-    "render/gpu/grid_build.h",
-    "render/gpu/metal/metal_shader_source.h",
-    "render/gpu/vulkan/vulkan_grid_shaders_spv.h",
-    "render/gpu/vulkan/vulkan_shaders_spv.h",
+IGNORED_PUBLIC_HEADERS = {
+    "wui_tk/wui_tk.h",
+    "wui_tk/version.h.in",
+    "wui_tk/cxx.hpp",
 }
 
 YASL_LIBRARIES = {"host/yasl"}
 YASL_PREFIX = "yasl/"
-INCLUDE_RE = re.compile(r'^\s*#\s*include\s*["<]([^">]+)[">]')
-SOURCE_SUFFIXES = {".c", ".h", ".hpp", ".m", ".mm"}
+INCLUDE_RE = re.compile(r'^\s*#\s*(?:include|import)\s*["<]([^">]+)[">]')
+SOURCE_SUFFIXES = {".c", ".h", ".hpp", ".m", ".mm", ".metal"}
+
+
+def is_host_backend(mod: str) -> bool:
+    return mod.startswith("host/")
+
+
+def rank_of(mod: str) -> int:
+    if mod in RANKS:
+        return RANKS[mod]
+    if is_host_backend(mod):
+        return HOST_BACKEND_RANK
+    raise KeyError(f"unknown module: {mod}")
+
+
+def is_public_only(mod: str) -> bool:
+    return mod in PUBLIC_ONLY_MODULES or is_host_backend(mod)
+
+
+def is_allowed_dep(source_mod: str, target_mod: str) -> bool:
+    if source_mod == target_mod:
+        return True
+    if source_mod == "app" and is_host_backend(target_mod):
+        return True
+    if is_host_backend(source_mod):
+        return target_mod in HOST_BACKEND_ALLOWED_DEPS
+    return target_mod in ALLOWED_DEPENDENCIES[source_mod]
+
+
+def is_spi_header(target_mod: str, target_src: str) -> bool:
+    return target_src == f"{target_mod}/spi.h" or target_src.startswith(f"{target_mod}/spi/")
+
+
+def is_ignored_public_header(rel: str) -> bool:
+    if rel in IGNORED_PUBLIC_HEADERS:
+        return True
+    return rel.startswith("wui_tk/cxx/") and rel.endswith(".hpp")
 
 
 def module_for_src(path: str) -> str | None:
+    parts = Path(path).parts
+    if not parts:
+        return None
+    if parts[0] == "host":
+        if len(parts) >= 3:
+            return f"host/{parts[1]}"
+        return "host"
     for mod in sorted(RANKS.keys(), key=len, reverse=True):
         if path == mod or path.startswith(mod + "/"):
             return mod
@@ -107,9 +144,10 @@ def module_for_src(path: str) -> str | None:
 def resolve_src_include(
     source: Path, included: str, src: Path, src_files: set[str]
 ) -> str | None:
+    src_root = src.resolve()
     for candidate in (source.parent / included, src / included):
         try:
-            rel = candidate.resolve().relative_to(src.resolve()).as_posix()
+            rel = candidate.resolve().relative_to(src_root).as_posix()
         except ValueError:
             continue
         if rel in src_files:
@@ -118,38 +156,25 @@ def resolve_src_include(
 
 
 def resolve_public_include(
-    included: str, include_dir: Path | None, inc_files: set[str]
+    source: Path, included: str, include_dir: Path | None, inc_files: set[str]
 ) -> str | None:
-    if included in PUBLIC_HEADER_MODULES:
+    if included in PUBLIC_HEADER_MODULES or is_ignored_public_header(included):
         return included
-    if include_dir is not None and included in inc_files:
-        return included
+    if include_dir is not None:
+        if included in inc_files:
+            return included
+        inc_root = include_dir.resolve()
+        try:
+            rel = (source.parent / included).resolve().relative_to(inc_root).as_posix()
+        except ValueError:
+            return None
+        if (
+            rel in PUBLIC_HEADER_MODULES
+            or rel in inc_files
+            or is_ignored_public_header(rel)
+        ):
+            return rel
     return None
-
-
-def is_private_src_header(target: str) -> bool:
-    name = Path(target).name
-    parts = Path(target).parts
-    if name in PRIVATE_HEADER_SUFFIXES or name.endswith("_internal.h"):
-        return True
-    if "internal" in parts:
-        return True
-    if target in PRIVATE_EXACT:
-        return True
-    return False
-
-
-def is_private_violation(source: str, target: str) -> bool:
-    if not is_private_src_header(target):
-        return False
-    parts = Path(target).parts
-    if "internal" in parts:
-        owner = "/".join(parts[: parts.index("internal")])
-    elif target in PRIVATE_EXACT:
-        owner = module_for_src(target) or Path(target).parent.as_posix()
-    else:
-        owner = Path(target).parent.as_posix()
-    return not (source == owner or source.startswith(owner + "/"))
 
 
 def scan(src: Path, include_dir: Path | None = None) -> list[str]:
@@ -169,8 +194,11 @@ def scan(src: Path, include_dir: Path | None = None) -> list[str]:
         rel = source.relative_to(src).as_posix()
         source_mod = module_for_src(rel)
         if source_mod is None:
+            errors.append(f"{rel}: unmapped source file outside known modules")
             continue
-        source_rank = RANKS[source_mod]
+        source_rank = rank_of(source_mod)
+        source_is_spi = source_mod in CORE_MODULES and is_spi_header(source_mod, rel)
+
         for number, line in enumerate(
             source.read_text(errors="replace").splitlines(), 1
         ):
@@ -179,46 +207,80 @@ def scan(src: Path, include_dir: Path | None = None) -> list[str]:
                 continue
             inc_name = match.group(1)
             if inc_name.startswith(YASL_PREFIX) and source_mod not in YASL_LIBRARIES:
-                errors.append(f"{rel}:{number}: {source_mod} may not include yasl: {inc_name}")
+                errors.append(
+                    f"{rel}:{number}: {source_mod} may not include yasl: {inc_name}"
+                )
 
             target_src = resolve_src_include(source, inc_name, src, src_files)
             if target_src is not None:
                 target_mod = module_for_src(target_src)
-                if target_mod is not None:
-                    target_rank = RANKS[target_mod]
-                    if target_rank > source_rank:
+                if target_mod is None:
+                    errors.append(
+                        f"{rel}:{number}: includes unmapped src header: {target_src}"
+                    )
+                    continue
+                if source_mod == target_mod:
+                    if source_is_spi and not is_spi_header(target_mod, target_src):
                         errors.append(
-                            f"{rel}:{number}: rank {source_rank} ({source_mod}) includes "
-                            f"rank {target_rank} ({target_mod}): {target_src}"
+                            f"{rel}:{number}: SPI header cannot include non-SPI header: {target_src}"
                         )
-                    if (
-                        source_mod != target_mod
-                        and target_mod not in ALLOWED_DEPENDENCIES[source_mod]
-                    ):
+                    continue
+
+                target_rank = rank_of(target_mod)
+                if target_rank > source_rank:
+                    errors.append(
+                        f"{rel}:{number}: rank {source_rank} ({source_mod}) includes "
+                        f"rank {target_rank} ({target_mod}): {target_src}"
+                    )
+                if not is_allowed_dep(source_mod, target_mod):
+                    errors.append(
+                        f"{rel}:{number}: {source_mod} may not use {target_mod}: {target_src}"
+                    )
+
+                if is_public_only(source_mod):
+                    errors.append(
+                        f"{rel}:{number}: public-only module {source_mod} may not include "
+                        f"cross-module src header: {target_src}"
+                    )
+                elif source_mod in CORE_MODULES:
+                    if target_mod not in CORE_MODULES:
                         errors.append(
-                            f"{rel}:{number}: {source_mod} may not use {target_mod}: {target_src}"
+                            f"{rel}:{number}: core module {source_mod} may not include "
+                            f"non-core src header: {target_src}"
                         )
-                if is_private_violation(rel, target_src):
-                    errors.append(f"{rel}:{number}: includes private header {target_src}")
+                    elif not is_spi_header(target_mod, target_src):
+                        errors.append(
+                            f"{rel}:{number}: {source_mod} may only include {target_mod} SPI "
+                            f"headers (src/{target_mod}/spi/), not: {target_src}"
+                        )
                 continue
 
-            target_pub = resolve_public_include(inc_name, include_dir, inc_files)
-            if target_pub is not None and target_pub in PUBLIC_HEADER_MODULES:
-                target_mod = PUBLIC_HEADER_MODULES[target_pub]
-                if (
-                    source_mod != target_mod
-                    and target_mod not in ALLOWED_DEPENDENCIES[source_mod]
-                ):
+            target_pub = resolve_public_include(source, inc_name, include_dir, inc_files)
+            if target_pub is not None:
+                if is_ignored_public_header(target_pub):
                     errors.append(
-                        f"{rel}:{number}: {source_mod} may not use {target_mod} header: {target_pub}"
+                        f"{rel}:{number}: {source_mod} cannot include ignored public header: {target_pub}"
                     )
+                elif target_pub in PUBLIC_HEADER_MODULES:
+                    target_mod = PUBLIC_HEADER_MODULES[target_pub]
+                    if not is_allowed_dep(source_mod, target_mod):
+                        errors.append(
+                            f"{rel}:{number}: {source_mod} may not use {target_mod} header: {target_pub}"
+                        )
 
     if include_dir is not None and include_dir.is_dir():
         for header in sorted(
-            p for p in include_dir.rglob("*") if p.is_file() and p.suffix in SOURCE_SUFFIXES
+            p
+            for p in include_dir.rglob("*")
+            if p.is_file() and p.suffix in SOURCE_SUFFIXES
         ):
             rel = header.relative_to(include_dir).as_posix()
+            ignored = is_ignored_public_header(rel)
             source_mod = PUBLIC_HEADER_MODULES.get(rel)
+            if not ignored and source_mod is None:
+                errors.append(
+                    f"include/{rel}: unmapped public header (register in PUBLIC_HEADER_MODULES)"
+                )
             for number, line in enumerate(
                 header.read_text(errors="replace").splitlines(), 1
             ):
@@ -230,26 +292,43 @@ def scan(src: Path, include_dir: Path | None = None) -> list[str]:
                     errors.append(
                         f"include/{rel}:{number}: public header may not include yasl: {inc_name}"
                     )
-                if inc_name in src_files:
+                leaked_src = resolve_src_include(header, inc_name, src, src_files)
+                if leaked_src is not None or inc_name in src_files:
                     errors.append(
                         f"include/{rel}:{number}: public header may not include internal src header: {inc_name}"
                     )
-                if source_mod is not None and inc_name in PUBLIC_HEADER_MODULES:
-                    target_mod = PUBLIC_HEADER_MODULES[inc_name]
-                    if (
-                        source_mod != target_mod
-                        and target_mod not in ALLOWED_DEPENDENCIES[source_mod]
-                    ):
-                        errors.append(
-                            f"include/{rel}:{number}: {source_mod} header may not use "
-                            f"{target_mod} header: {inc_name}"
-                        )
+                if source_mod is not None:
+                    target_pub = resolve_public_include(
+                        header, inc_name, include_dir, inc_files
+                    )
+                    if target_pub is not None:
+                        if is_ignored_public_header(target_pub):
+                            errors.append(
+                                f"include/{rel}:{number}: {source_mod} header cannot include "
+                                f"ignored public header: {target_pub}"
+                            )
+                        elif target_pub in PUBLIC_HEADER_MODULES:
+                            target_mod = PUBLIC_HEADER_MODULES[target_pub]
+                            if not is_allowed_dep(source_mod, target_mod):
+                                errors.append(
+                                    f"include/{rel}:{number}: {source_mod} header may not use "
+                                    f"{target_mod} header: {target_pub}"
+                                )
     return errors
 
 
-def find_cycles(src: Path) -> list[str]:
+def find_cycles(src: Path, include_dir: Path | None = None) -> list[str]:
     src_files = {p.relative_to(src).as_posix() for p in src.rglob("*") if p.is_file()}
+    inc_files: set[str] = set()
+    if include_dir is not None and include_dir.is_dir():
+        inc_files = {
+            p.relative_to(include_dir).as_posix()
+            for p in include_dir.rglob("*")
+            if p.is_file()
+        }
+
     graph: dict[str, set[str]] = {}
+
     for source in sorted(
         p for p in src.rglob("*") if p.is_file() and p.suffix in SOURCE_SUFFIXES
     ):
@@ -264,10 +343,40 @@ def find_cycles(src: Path) -> list[str]:
             inc_name = match.group(1)
             target_src = resolve_src_include(source, inc_name, src, src_files)
             target_mod = module_for_src(target_src) if target_src else None
-            if target_mod is None and inc_name in PUBLIC_HEADER_MODULES:
-                target_mod = PUBLIC_HEADER_MODULES[inc_name]
+            if target_mod is None:
+                target_pub = resolve_public_include(
+                    source, inc_name, include_dir, inc_files
+                )
+                if target_pub is not None and target_pub in PUBLIC_HEADER_MODULES:
+                    target_mod = PUBLIC_HEADER_MODULES[target_pub]
             if target_mod and target_mod != source_mod:
                 graph.setdefault(source_mod, set()).add(target_mod)
+
+    if include_dir is not None and include_dir.is_dir():
+        for header in sorted(
+            p
+            for p in include_dir.rglob("*")
+            if p.is_file() and p.suffix in SOURCE_SUFFIXES
+        ):
+            rel = header.relative_to(include_dir).as_posix()
+            source_mod = PUBLIC_HEADER_MODULES.get(rel)
+            if source_mod is None:
+                continue
+            for line in header.read_text(errors="replace").splitlines():
+                match = INCLUDE_RE.match(line)
+                if not match:
+                    continue
+                inc_name = match.group(1)
+                leaked_src = resolve_src_include(header, inc_name, src, src_files)
+                target_mod = module_for_src(leaked_src) if leaked_src else None
+                if target_mod is None:
+                    target_pub = resolve_public_include(
+                        header, inc_name, include_dir, inc_files
+                    )
+                    if target_pub is not None and target_pub in PUBLIC_HEADER_MODULES:
+                        target_mod = PUBLIC_HEADER_MODULES[target_pub]
+                if target_mod and target_mod != source_mod:
+                    graph.setdefault(source_mod, set()).add(target_mod)
 
     found: set[tuple[str, ...]] = set()
     active: list[str] = []
@@ -293,45 +402,197 @@ def find_cycles(src: Path) -> list[str]:
 
 
 def self_test() -> int:
-    with tempfile.TemporaryDirectory(prefix="wui_tk-dirgraph-") as temp:
+    # 1. Valid hybrid-allowlist tree: zero violations, zero cycles.
+    with tempfile.TemporaryDirectory(prefix="wui_tk-dirgraph-ok-") as temp:
         root = Path(temp)
         src = root / "src"
         inc = root / "include" / "wui_tk"
-        for d in ("base", "scene", "font", "render", "ui", "host/sdl3", "host/yasl"):
+        for d in (
+            "base/spi",
+            "scene/spi",
+            "font/spi",
+            "font/internal",
+            "render",
+            "ui",
+            "host/sdl3",
+            "host/yasl",
+            "host/glfw",
+            "app",
+        ):
+            (src / d).mkdir(parents=True)
+        (inc / "cxx").mkdir(parents=True)
+
+        (inc / "types.h").write_text("\n")
+        (inc / "cell_font.h").write_text('#include "wui_tk/types.h"\n')
+        (inc / "grid.h").write_text('#include "wui_tk/cell_font.h"\n')
+        (inc / "view.h").write_text('#include "wui_tk/types.h"\n')
+        (inc / "host_spi.h").write_text('#include "wui_tk/view.h"\n#include "wui_tk/grid.h"\n')
+        (inc / "app.h").write_text('#include "wui_tk/view.h"\n')
+        (inc / "wui_tk.h").write_text('#include "wui_tk/types.h"\n')
+        (inc / "cxx.hpp").write_text('#include "wui_tk/cxx/base.hpp"\n')
+        (inc / "cxx" / "base.hpp").write_text('#include "wui_tk/types.h"\n')
+
+        (src / "base" / "spi" / "compiler.h").write_text("\n")
+        (src / "scene" / "spi.h").write_text('#include "base/spi/compiler.h"\n')
+        (src / "font" / "internal" / "priv.h").write_text("\n")
+        (src / "font" / "spi" / "atlas.h").write_text("\n")
+        (src / "font" / "spi" / "text.h").write_text('#include "font/spi/atlas.h"\n')
+        (src / "font" / "spi" / "cell.h").write_text('#include "wui_tk/cell_font.h"\n')
+        (src / "font" / "a.c").write_text(
+            '#include "font/internal/priv.h"\n#include "base/spi/compiler.h"\n'
+        )
+        (src / "render" / "ok.c").write_text(
+            '#include "font/spi/cell.h"\n#include "scene/spi.h"\n'
+        )
+        (src / "render" / "ok.metal").write_text('#include "scene/spi.h"\n')
+        (src / "ui" / "ok.c").write_text('#include "font/spi/cell.h"\n')
+        (src / "host" / "ok.c").write_text('#include "wui_tk/host_spi.h"\n#include "wui_tk/font.h"\n')
+        (src / "host" / "ok.m").write_text(
+            '#import <Foundation/Foundation.h>\n#include "wui_tk/host_spi.h"\n'
+        )
+        (src / "host" / "yasl" / "ok.c").write_text(
+            '#include <yasl/yasl.h>\n#include "wui_tk/host_spi.h"\n'
+        )
+        (src / "host" / "glfw" / "ok.c").write_text(
+            '#include "wui_tk/host_spi.h"\n#include "wui_tk/cell_font.h"\n'
+        )
+        (src / "app" / "ok.c").write_text(
+            '#include "wui_tk/host_spi.h"\n#include "wui_tk/app.h"\n'
+        )
+
+        ok_errors = scan(src, root / "include")
+        ok_cycles = find_cycles(src, root / "include")
+        if ok_errors or ok_cycles:
+            print(
+                f"self-test failed: clean tree reported errors={ok_errors!r}, cycles={ok_cycles!r}",
+                file=sys.stderr,
+            )
+            return 1
+
+    # 2. Violation tree: verify every hybrid rule, public-header check, and cycle check fires.
+    with tempfile.TemporaryDirectory(prefix="wui_tk-dirgraph-bad-") as temp:
+        root = Path(temp)
+        src = root / "src"
+        inc = root / "include" / "wui_tk"
+        for d in (
+            "base/spi",
+            "scene/spi",
+            "font/spi",
+            "font/internal",
+            "render/spi",
+            "ui",
+            "host/sdl3",
+            "host/yasl",
+            "host/glfw",
+            "app",
+            "mystery",
+        ):
             (src / d).mkdir(parents=True)
         inc.mkdir(parents=True)
 
+        (src / "base" / "spi" / "compiler.h").write_text("\n")
+        (src / "base" / "bad_rev.c").write_text('#include "scene/spi/s.h"\n')
+        (src / "base" / "bad_umbrella.c").write_text(
+            '#include "wui_tk/wui_tk.h"\n'
+            '#include "wui_tk/cxx.hpp"\n'
+            '#include "wui_tk/cxx/base.hpp"\n'
+        )
+        (src / "scene" / "spi" / "s.h").write_text('#include "base/spi/compiler.h"\n')
+        (src / "font" / "internal" / "priv.h").write_text("\n")
         (src / "font" / "internal.h").write_text("\n")
-        (src / "ui" / "leak.c").write_text('#include "font/internal.h"\n')
-        (src / "base" / "bad.c").write_text('#include "scene/shadow.h"\n')
-        (src / "scene" / "shadow.h").write_text('#include "base/bad.h"\n')
-        (src / "base" / "bad.h").write_text("\n")
-        (src / "render" / "cross.c").write_text('#include "wui_tk/ui.h"\n')
+        (src / "font" / "helper.h").write_text('#include "font/internal/priv.h"\n')
+        (src / "font" / "spi" / "atlas.h").write_text('#include "font/helper.h"\n')
+        (src / "font" / "spi" / "cell.h").write_text('#include "font/internal.h"\n')
+        (src / "font" / "spi" / "leaky.h").write_text('#include "font/internal/priv.h"\n')
+        (src / "render" / "spi" / "x.h").write_text("\n")
+        (src / "render" / "non_spi.c").write_text('#include "font/helper.h"\n')
+        (src / "render" / "bad_import.m").write_text('#import "font/internal/priv.h"\n')
+        (src / "render" / "peer.c").write_text('#include "wui_tk/ui.h"\n')
+        (src / "ui" / "leak.c").write_text('#include "font/internal/priv.h"\n')
+        (src / "ui" / "peer.c").write_text('#include "render/spi/x.h"\n')
         (src / "ui" / "yasl_leak.c").write_text('#include <yasl/yasl.h>\n')
-        (src / "host" / "yasl" / "ok.c").write_text('#include <yasl/yasl.h>\n')
+        (src / "host" / "priv.h").write_text("\n")
+        (src / "host" / "bad_spi.c").write_text('#include "base/spi/compiler.h"\n')
+        (src / "host" / "yasl" / "bad_host.c").write_text('#include "host/priv.h"\n')
         (src / "host" / "sdl3" / "bad_yasl.c").write_text('#include "yasl/yasl.h"\n')
+        (src / "host" / "glfw" / "bad.c").write_text(
+            '#include "font/spi/atlas.h"\n'
+            '#include <yasl/yasl.h>\n'
+            '#include "wui_tk/host_yasl.h"\n'
+        )
+        (src / "app" / "bad_spi.c").write_text('#include "font/spi/atlas.h"\n')
+        (src / "mystery" / "foo.c").write_text("\n")
+
+        (inc / "orphan.h").write_text("\n")
+        (inc / "cell_font.h").write_text('#include "wui_tk/grid.h"\n')
+        (inc / "grid.h").write_text('#include "wui_tk/cell_font.h"\n')
+        (inc / "font.h").write_text(
+            '#include "font/spi/atlas.h"\n'
+            '#include "wui_tk/wui_tk.h"\n'
+            '#include "wui_tk/cxx.hpp"\n'
+        )
+        (inc / "host_yasl.h").write_text('#include <yasl/yasl.h>\n')
 
         errors = scan(src, root / "include")
-        cycles = find_cycles(src)
+        cycles = find_cycles(src, root / "include")
+
         checks = [
-            "private header font/internal.h",
-            "base may not use scene: scene/shadow.h",
-            "render may not use ui header: wui_tk/ui.h",
-            "ui may not include yasl: yasl/yasl.h",
-            "host/sdl3 may not include yasl: yasl/yasl.h",
+            "base/bad_rev.c:1: rank 1 (base) includes rank 2 (scene): scene/spi/s.h",
+            "base/bad_rev.c:1: base may not use scene: scene/spi/s.h",
+            "base/bad_umbrella.c:1: base cannot include ignored public header: wui_tk/wui_tk.h",
+            "base/bad_umbrella.c:2: base cannot include ignored public header: wui_tk/cxx.hpp",
+            "base/bad_umbrella.c:3: base cannot include ignored public header: wui_tk/cxx/base.hpp",
+            "font/spi/atlas.h:1: SPI header cannot include non-SPI header: font/helper.h",
+            "font/spi/cell.h:1: SPI header cannot include non-SPI header: font/internal.h",
+            "font/spi/leaky.h:1: SPI header cannot include non-SPI header: font/internal/priv.h",
+            "render/non_spi.c:1: render may only include font SPI headers (src/font/spi/), not: font/helper.h",
+            "render/bad_import.m:1: render may only include font SPI headers (src/font/spi/), not: font/internal/priv.h",
+            "render/peer.c:1: render may not use ui header: wui_tk/ui.h",
+            "ui/leak.c:1: ui may only include font SPI headers (src/font/spi/), not: font/internal/priv.h",
+            "ui/peer.c:1: ui may not use render: render/spi/x.h",
+            "ui/yasl_leak.c:1: ui may not include yasl: yasl/yasl.h",
+            "host/bad_spi.c:1: public-only module host may not include cross-module src header: base/spi/compiler.h",
+            "host/yasl/bad_host.c:1: public-only module host/yasl may not include cross-module src header: host/priv.h",
+            "host/sdl3/bad_yasl.c:1: host/sdl3 may not include yasl: yasl/yasl.h",
+            "host/glfw/bad.c:1: public-only module host/glfw may not include cross-module src header: font/spi/atlas.h",
+            "host/glfw/bad.c:2: host/glfw may not include yasl: yasl/yasl.h",
+            "host/glfw/bad.c:3: host/glfw may not use host/yasl header: wui_tk/host_yasl.h",
+            "app/bad_spi.c:1: public-only module app may not include cross-module src header: font/spi/atlas.h",
+            "mystery/foo.c: unmapped source file outside known modules",
+            "include/wui_tk/orphan.h: unmapped public header",
+            "include/wui_tk/cell_font.h:1: font header may not use render header: wui_tk/grid.h",
+            "include/wui_tk/font.h:1: public header may not include internal src header: font/spi/atlas.h",
+            "include/wui_tk/font.h:2: font header cannot include ignored public header: wui_tk/wui_tk.h",
+            "include/wui_tk/font.h:3: font header cannot include ignored public header: wui_tk/cxx.hpp",
+            "include/wui_tk/host_yasl.h:1: public header may not include yasl: yasl/yasl.h",
         ]
+        if any(err.startswith("font/helper.h:") for err in errors):
+            print(
+                f"self-test failed: non-SPI helper header should be allowed to include same-module internal header\n"
+                f"actual errors:\n" + "\n".join(errors),
+                file=sys.stderr,
+            )
+            return 1
         for expected in checks:
             if not any(expected in err for err in errors):
-                print(f"self-test failed: missing expected error {expected!r}", file=sys.stderr)
+                print(
+                    f"self-test failed: missing expected error {expected!r}\n"
+                    f"actual errors:\n" + "\n".join(errors),
+                    file=sys.stderr,
+                )
                 return 1
-        if any("host/yasl/ok.c" in err for err in errors):
-            print("self-test failed: host/yasl should allow yasl includes", file=sys.stderr)
-            return 1
-        if not cycles:
-            print("self-test failed: cycle was not detected", file=sys.stderr)
-            return 1
+        for expected_cycle in ("base -> scene -> base", "font -> render -> font"):
+            if expected_cycle not in cycles:
+                print(
+                    f"self-test failed: missing expected cycle {expected_cycle!r} (got {cycles!r})",
+                    file=sys.stderr,
+                )
+                return 1
 
-    print("self-test passed: DAG edges, private headers, cycles, and yasl boundaries enforced")
+    print(
+        "self-test passed: hybrid SPI allowlist, public-only boundaries, header mappings, "
+        "cycles, and yasl boundaries enforced"
+    )
     return 0
 
 
@@ -366,7 +627,7 @@ def main() -> int:
     parser.add_argument(
         "--self-test",
         action="store_true",
-        help="verify DAG, cycle, private-header, and yasl checks on synthetic trees",
+        help="verify hybrid SPI allowlist, header mapping, cycle, and yasl checks on synthetic trees",
     )
     args = parser.parse_args()
     if args.self_test:
@@ -378,8 +639,9 @@ def main() -> int:
         return 2
     src = root / "src"
     include_dir = root / "include"
-    errors = scan(src, include_dir if include_dir.is_dir() else None)
-    cycles = find_cycles(src)
+    inc_arg = include_dir if include_dir.is_dir() else None
+    errors = scan(src, inc_arg)
+    cycles = find_cycles(src, inc_arg)
     if errors:
         print("Layer violations:")
         print("\n".join(errors))

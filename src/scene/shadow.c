@@ -1,8 +1,7 @@
 /* Analytical Gaussian box shadow mask generator adapted from wsap-framework. */
 
 #include "wui_tk/scene.h"
-#include "scene/shadow.h"
-#include "scene/shape_math.h"
+#include "scene/spi/shape_math.h"
 
 #include <stdbool.h>
 #include <stdlib.h>

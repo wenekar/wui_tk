@@ -1,6 +1,7 @@
 /* Two-hit color pair blend table cache implementation. */
 
 #include "render/cpu/pair_lut.h"
+#include "render/cpu/blend.h"
 
 #include <stdlib.h>
 #include <string.h>

@@ -7,7 +7,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-struct wui_tk_subpx_lut;
+#include "render/cpu/pair_lut.h"
 #include "wui_tk/render.h"
 
 extern _Atomic bool wui_tk_srgb_luts_ready;

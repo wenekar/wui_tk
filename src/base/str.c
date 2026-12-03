@@ -2,8 +2,6 @@
 
 #include "wui_tk/str.h"
 
-#include "base/hash.h"
-
 static bool is_ascii_space(unsigned char c) {
     return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f';
 }

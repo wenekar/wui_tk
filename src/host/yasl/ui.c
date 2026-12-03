@@ -1,7 +1,8 @@
+#include <stdio.h>
 #include <stdlib.h>
 
-#include "font/internal/cell_resolver.h"
 #include "host/yasl/internal.h"
+#include "wui_tk/cell_font.h"
 #include "wui_tk/font.h"
 #include "wui_tk/host_yasl_inspector.h"
 #include "wui_tk/host_yasl_testing.h"
@@ -33,14 +34,12 @@ wui_tk_css_scale_ctx wui_tk_yasl_ui_scale(const wui_tk_yasl_window *w)
     if (!ui) {
         return (wui_tk_css_scale_ctx){0};
     }
-    /* The same resolver that paint uses resolves the descriptor, so layout
-     * metrics and frame text share one instance. */
-    wui_tk_font_instance *fi = wui_tk_grid_font_resolve(&ui->ui_font);
-    const wui_tk_cell_metrics *m = fi ? wui_tk_font_instance_metrics(fi) : NULL;
+    wui_tk_grid_cell_metrics m = {0};
+    bool ok = wui_tk_grid_get_cell_metrics(ui->ui_font, &m) == WUI_TK_OK;
     wui_tk_css_scale_ctx scale = {
         .dpi_scale = (float)wui_tk_yasl_window_scale(w),
-        .cell_w = m && m->cell_w > 0 ? (float)m->cell_w : 8.0f,
-        .cell_h = m && m->cell_h > 0 ? (float)m->cell_h : 16.0f,
+        .cell_w = ok && m.cell_w > 0 ? (float)m.cell_w : 8.0f,
+        .cell_h = ok && m.cell_h > 0 ? (float)m.cell_h : 16.0f,
     };
     return scale;
 }
@@ -55,12 +54,13 @@ bool wui_tk_yasl_ui_mount(
     struct wui_tk_yasl_ui *ui = wui_tk_yasl_ui_ptr(w);
     ui->mounted = true;
     ui->spec = *spec;
+    update_ui_font(w);
     /* Mount initializes the cell-font backend on demand. A failure leaves the
      * window mounted with the built-in fallback metrics. */
-    if (!wui_tk_cell_font_init()) {
+    wui_tk_grid_cell_metrics m = {0};
+    if (wui_tk_grid_get_cell_metrics(ui->ui_font, &m) != WUI_TK_OK) {
         fprintf(stderr, "wui_tk_yasl_ui: cell font init failed; using fallback metrics\n");
     }
-    update_ui_font(w);
     wui_tk_yasl_ui_root_init(w);
     struct yasl_surface *surface = wui_tk_yasl_window_surface(w);
     if (surface) {

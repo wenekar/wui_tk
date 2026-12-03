@@ -1,6 +1,6 @@
 /* UTF-8 decoding/scanning and Unicode 18.0.0 table lookup implementation. */
 
-#include "base/unicode.h"
+#include "wui_tk/unicode.h"
 
 #include <stdlib.h>
 #include <string.h>

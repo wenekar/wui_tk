@@ -4,20 +4,21 @@
 
 ## Architecture and module dependencies
 
-`tools/dev/dirgraph.py` checks the intended dependency order and header visibility. Keep native window headers in their host adapter modules.
+`tools/dev/dirgraph.py` enforces the module dependency DAG, public header mappings, and cross-module SPI boundaries in Meson and CMake test suites. Core modules (`base`, `scene`, `font`, `render`, `ui`) can include lower-rank core headers only through public headers or vetted `src/<module>/spi/` headers. Public-only modules (`host`, `host/*`, `app`) can include only public headers across module boundaries. Keep native window headers in their host adapter modules.
 
 | Module | Public headers | Depends on | Responsibility |
 |---|---|---|---|
 | `base` | `version.h`, `types.h`, `str.h`, `color.h`, `geom.h`, `arena.h`, `handle.h`, `damage.h`, `png.h`, `unicode.h`, `platform.h`, `file_dialog.h`, `input.h` | — | Length-delimited slices, sRGB color math, chunked and ping-pong arenas, generational slot pools, damage tracking, PNG encoding, UTF-8 and UAX #29 segmentation, built-in RFC 8259 JSON serialization, input queues and keybindings, and native file dialogs |
 | `scene` | `palette.h`, `anim.h`, `scene.h` | `base` | Theme palettes, animation easing, analytical Gaussian shadows, retained slices, textured-instance tracking (`WUI_TK_SCENE_FLAG_TEX_COUNT_VALID`), and 64-byte GPU primitive instances |
-| `font` | `font.h`, `icons.h` | `scene`, `base` | FreeType, HarfBuzz, and Core Text shaping, `5x7` fallback bitmap glyphs, monospace phase caching, `512x512` R8 and lazy RGBA8 glyph atlases, and read-only memory-mapped font files |
+| `font` | `font.h`, `cell_font.h`, `icons.h` | `scene`, `base` | FreeType, HarfBuzz, and Core Text shaping, cell-font metrics and grapheme interning, `5x7` fallback bitmap glyphs, monospace phase caching, `512x512` R8 and lazy RGBA8 glyph atlases, and read-only memory-mapped font files |
 | `render` | `gpu.h`, `render.h`, `grid.h` | `font`, `scene`, `base` | Dynamic Vulkan 1.3 and Metal GPU compositors, runtime-dispatched SIMD CPU rasterizers (including direct XRGB output via `wui_tk_renderer_render_xrgb()`), and cell-grid damage planners |
-| `ui` | `ui.h`, `imm.h`, `css.h`, `look.h`, `view.h`, `widgets.h`, `accessibility.h`, `chrome.h`, `audit.h`, `script.h` | `font`, `scene`, `base` | Stateless control painters, retained widget trees and built-in controls, immediate-mode widgets, CSS stylesheets, theme catalogs with JSON export, accessibility trees, window chrome layout detection, UI audits, and input scripts |
-| `host/sdl3` | `host_sdl3.h`, `dialog.h` | `ui`, `render`, `font`, `scene`, `base` | SDL3 event translation, wake latches, resize pacing, clipboard, IME, Vulkan surface creation, modal dialog windows, and menu hooks |
-| `host/yasl` | `host_yasl.h`, `host_yasl_inspector.h`, `host_yasl_testing.h` | `ui`, `render`, `font`, `scene`, `base` | YASL multi-window host, input adapter, AccessKit accessibility provider, UI inspector server, and headless test hooks |
-| `app` | `app.h` | Enabled host adapters and toolkit modules | Single-window runner for a retained widget root or an immediate-mode frame callback |
+| `ui` | `ui.h`, `css.h`, `look.h`, `view.h`, `widgets.h`, `accessibility.h`, `chrome.h`, `audit.h`, `script.h` | `font`, `scene`, `base` | Retained widget trees and built-in controls, CSS stylesheets, theme catalogs with JSON export, accessibility trees, window chrome layout detection, UI audits, and retained input replay scripts |
+| `host` | `host_spi.h` | `ui`, `render`, `font`, `scene`, `base` | Window host adapter operations table (`wui_tk_app_window_ops`) and shared Metal presentation observer bridge |
+| `host/sdl3` | `host_sdl3.h` | `host`, `ui`, `render`, `font`, `scene`, `base` | SDL3 retained event translation, wake latches, resize pacing, clipboard, IME, cursor caching, and Vulkan surface creation |
+| `host/yasl` | `host_yasl.h`, `host_yasl_inspector.h`, `host_yasl_testing.h` | `host`, `ui`, `render`, `font`, `scene`, `base` | YASL multi-window host, input adapter, AccessKit accessibility provider, UI inspector server, and headless test hooks |
+| `app` | `app.h` | Enabled host adapters, `host`, and core toolkit modules | Single-window runner for a retained widget root |
 
-Include `wui_tk/wui_tk.h` for the umbrella C header covering `base`, `scene`, `ui`, and (when present) `font` and `render`. Include `wui_tk/cxx.hpp` for the optional C++20 header facade, which wraps `cxx/base.hpp`, `cxx/scene.hpp`, `cxx/render.hpp`, `cxx/ui.hpp`, `cxx/imm_dsl.hpp`, and (when `host_sdl3` is enabled) `cxx/sdl3.hpp`.
+Include `wui_tk/wui_tk.h` for the umbrella C header covering `base`, `scene`, `ui`, and (when present) `font` and `render`. Include `wui_tk/cxx.hpp` for the optional C++20 header facade, which wraps `cxx/base.hpp`, `cxx/scene.hpp`, `cxx/render.hpp`, `cxx/ui.hpp`, and (when `host_sdl3` is enabled) `cxx/sdl3.hpp`.
 
 ## Memory, handle, and GPU lifetime guarantees
 
@@ -46,7 +47,7 @@ Use Meson to develop and test `wui_tk`. The CMake project exposes library target
 | `accessibility_static` | boolean | `false` | Links AccessKit statically on Linux instead of loading `libaccesskit-c-0.23.so.0` lazily via `dlopen()` |
 | `tests` | boolean | `false` | Builds and registers unit and FFI tests |
 | `benchmarks` | boolean | `false` | Builds and registers benchmarks; [font fallback benchmark](benchmarks/font-fallback-bench.md) (FreeType only) |
-| `examples` | boolean | `false` | Builds the retained counter and immediate-mode demo when a host adapter is enabled |
+| `examples` | boolean | `false` | Builds the retained counter example when a host adapter is enabled |
 
 ### CMake options
 
@@ -62,7 +63,7 @@ Use Meson to develop and test `wui_tk`. The CMake project exposes library target
 | `WUI_TK_ACCESSIBILITY_STATIC` | `OFF` | Links AccessKit statically on Linux instead of loading `libaccesskit-c-0.23.so.0` lazily via `dlopen()` |
 | `WUI_TK_FONT_BACKEND` | `auto` | Selects `auto`, `freetype`, `coretext`, or `directwrite` |
 | `WUI_TK_BUILD_TESTS` | `OFF` | Builds CTest unit and FFI executables |
-| `WUI_TK_BUILD_EXAMPLES` | `OFF` | Builds the retained counter and immediate-mode demo when a host adapter is enabled |
+| `WUI_TK_BUILD_EXAMPLES` | `OFF` | Builds the retained counter example when a host adapter is enabled |
 | `WUI_TK_INSTALL` | `ON` when top-level | Installs headers, static libraries, and the CMake package configuration |
 | `WUI_TK_WERROR` | `ON` when top-level | Treats compiler warnings as errors |
 
@@ -72,7 +73,7 @@ Use Meson to develop and test `wui_tk`. The CMake project exposes library target
 
 | Library | Subsystem | Lifecycle |
 |---|---|---|
-| `libaccesskit-c-0.23.so.0` | Linux `host/yasl` accessibility (`accessibility_static=false` / `WUI_TK_ACCESSIBILITY_STATIC=OFF`) | Loaded via `dlopen()` on AT-SPI activation or `WSAP_ACCESSIBILITY=1`; override the library path with `WUI_TK_ACCESSKIT_LIB` |
+| `libaccesskit-c-0.23.so.0` | Linux `host/yasl` accessibility (`accessibility_static=false` / `WUI_TK_ACCESSIBILITY_STATIC=OFF`) | Loaded via `dlopen()` on AT-SPI activation or `WUI_TK_ACCESSIBILITY=1`; override the library path with `WUI_TK_ACCESSKIT_LIB` |
 | `libdbus-1.so.3` | Linux file dialogs (`src/base/platform/linux/file_dialog.c`) and YASL desktop queries (`subprojects/yasl/src/platform/freedesktop/dbus.c`) | Loaded lazily via `dlopen()` on the first portal or desktop settings query |
 | `libwayland-cursor.so.0` | Linux YASL Wayland cursor fallback (`subprojects/yasl/src/platform/wayland/cursor.c`) | Loaded via `dlopen()` only when the compositor omits `wp_cursor_shape_manager_v1` and a cursor shape is requested; unloaded via `dlclose()` on display teardown |
 | `libfontconfig.so.1` (`libfontconfig.1.dylib` on macOS) | FreeType backend (`src/font/fc_dl.c`) | Loaded lazily via `dlopen()` for Fontconfig queries and unloaded via `FcFini()` and `dlclose()` (plus `malloc_trim(0)` on glibc) when the reference count returns to zero |
@@ -89,9 +90,9 @@ When built with `WUI_TK_ENABLE_CPU_RENDER`, `wui_tk_renderer_render_xrgb()` in `
 
 ### Single-window applications
 
-Include `wui_tk/app.h` and link `dependency('wui_tk-app', fallback: ['wui_tk', 'wui_tk_app_dep'])` in Meson or `wui_tk::app` in CMake. The runner links the enabled host adapters and opens a window with `wui_tk_app_run()`. Pass `.root` for retained UI or `.frame` for immediate-mode UI. Applications that manage their own windows can link the toolkit modules and host adapter directly.
+Include `wui_tk/app.h` and link `dependency('wui_tk-app', fallback: ['wui_tk', 'wui_tk_app_dep'])` in Meson or `wui_tk::app` in CMake. The runner links the enabled host adapters and opens a window with `wui_tk_app_run()`. Pass a detached root widget in `.root`. Applications that manage their own windows can link the toolkit modules and host adapter directly.
 
-[`examples/counter.c`](examples/counter.c) creates a parent-owned widget tree and uses typed callbacks to update labels. [`examples/imm_demo.c`](examples/imm_demo.c) passes an immediate-mode frame callback to the same runner. Enable `-Dexamples=true` to build `build/examples/wui_tk_example_counter` and `build/examples/wui_tk_example_imm` in Meson. Enable `WUI_TK_BUILD_EXAMPLES` for the equivalent CMake targets.
+[`examples/counter.c`](examples/counter.c) creates a parent-owned widget tree and uses typed callbacks to update labels. Enable `-Dexamples=true` to build `build/examples/wui_tk_example_counter` in Meson. Enable `WUI_TK_BUILD_EXAMPLES` for the equivalent CMake target.
 
 | Launch variable | Values | Default |
 |---|---|---|
@@ -100,24 +101,6 @@ Include `wui_tk/app.h` and link `dependency('wui_tk-app', fallback: ['wui_tk', '
 | `WUI_TK_METAL_PRESENT` | `sync`, `immediate` | `sync` |
 
 The runner reads the overrides at launch and tries compatible combinations. An explicit renderer selection requires that backend to initialize and present on the selected host. A retained node constructor appends the node to its parent and transfers ownership to that parent. Pass `NULL` for a detached node, then pass the root to the runner to transfer ownership. To quit from a retained callback, call `wui_tk_app_request_quit(NULL)` on the UI thread.
-
-#### Frame timing on macOS
-
-Set `WUI_TK_FRAME_LOG` to capture timing from the immediate-mode Cocoa/Metal runner. The trace replaces the specified file. Close the demo window to flush it.
-
-```sh
-WUI_TK_SURFACE=yasl WUI_TK_RENDERER=metal WUI_TK_FRAME_LOG=/tmp/imm-frames.jsonl \
-  build/examples/wui_tk_example_imm
-```
-
-Add `WUI_TK_METAL_PRESENT=immediate` to turn off Metal's display synchronization. This can reduce drag latency at the cost of less even presentation and possible tearing. The trace records the layer's actual setting in `display_sync`.
-
-Each line is a JSON record. Join `frame`, `gpu`, and `present` records by their numeric `frame` field. All times use the same monotonic clock in nanoseconds. A zero timestamp is unavailable. GPU and presentation feedback arrive asynchronously, so a frame can have missing feedback when the window closes.
-
-- `frame` records the latest pointer move queued by Cocoa and delivered to the app, how many moves the frame consumed, whether the left button was held, and the timing of drawable acquisition, UI building, and CPU submission. `refresh_hint_ns` is YASL's display interval estimate.
-- `drawable_wait_ns` measures the Metal worker's acquisition time. The UI thread continues processing events during that interval and samples the latest input after the drawable arrives.
-- `gpu` records the command buffer's GPU start, end, and completion callback. Compare `gpu_start_ns` with `commit_ns` to see queue time.
-- `present` records Metal's actual `presented_ns` timestamp. Compare consecutive nonzero timestamps to see presentation gaps. Subtract `pointer_queued_ns` from `presented_ns` on frames with pointer moves to measure Cocoa queue to presentation time.
 
 ## Documentation
 

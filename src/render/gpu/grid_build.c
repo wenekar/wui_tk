@@ -5,9 +5,8 @@
 #ifdef WUI_TK_ENABLE_CELL_GRID
 
 #include "render/cpu/decor.h"
-#include "font/internal/cell_resolver.h"
+#include "font/spi/cell.h"
 #include "render/internal/grid_walk.h"
-#include "font/internal/cell_font.h"
 #include "wui_tk/str.h"
 #include "wui_tk/scene.h"
 #include "wui_tk/unicode.h"

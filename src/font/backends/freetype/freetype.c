@@ -203,7 +203,7 @@ void wui_tk_ft_reload_family(const char *family_list) {
         wui_tk_font_thread_metrics_set(&m);
     }
 
-    const char *unicode_env = env_first("WSAP_ALL_UNICODE", "WSAP_ALL_UNICODE_FONT");
+    const char *unicode_env = env_first("WUI_TK_ALL_UNICODE", "WUI_TK_ALL_UNICODE_FONT");
     wui_tk_ft_load_named_face(unicode_env);
     wui_tk_ft_defer_named_face("Noto Color Emoji");
     wui_tk_ft_face_snapshot_configured();

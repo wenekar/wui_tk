@@ -7,10 +7,9 @@
 #include "font/internal/font_system.h"
 #include "wui_tk/icons.h"
 #include "wui_tk/scene.h"
-
-#include "base/grow.h"
-#include "base/hash.h"
-#include "base/unicode.h"
+#include "wui_tk/str.h"
+#include "wui_tk/types.h"
+#include "wui_tk/unicode.h"
 
 #include <stdatomic.h>
 #include <stdbool.h>

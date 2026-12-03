@@ -1,5 +1,5 @@
-#include "host/app_window.h"
 #include "wui_tk/host_sdl3.h"
+#include "wui_tk/host_spi.h"
 #include "wui_tk/unicode.h"
 
 #include <SDL3/SDL.h>
@@ -21,12 +21,14 @@ typedef struct sdl3_app_window {
     size_t pixel_capacity;
     bool initialized;
     bool paste_pending;
+    bool focused;
 #ifdef WUI_TK_ENABLE_VULKAN
     VkInstance vk_instance;
     VkSurfaceKHR vk_surface;
 #endif
 #ifdef __APPLE__
     SDL_MetalView metal_view;
+    wui_tk_host_metal_observer_box *metal_observer;
 #endif
 } sdl3_app_window;
 
@@ -145,17 +147,27 @@ static wui_tk_status sdl3_app_open(
         .copy_text = sdl3_app_copy, .paste_text = sdl3_app_paste,
         .set_text_input = sdl3_app_text_input, .userdata = state,
     };
-    window->clipboard = wui_tk_host_sdl3_clipboard_hooks();
-    state->input.mouse_pos = wui_tk_vec2f_make(-10000.0f, -10000.0f);
-    state->input.prev_mouse_pos = state->input.mouse_pos;
-    if (!window->ui) {
-        (void)SDL_StartTextInput(state->window);
+#ifdef __APPLE__
+    if (window->observer.begin_present || window->observer.on_presented) {
+        state->metal_observer = wui_tk_host_metal_observer_new(&window->observer);
+        if (!state->metal_observer) {
+            return WUI_TK_ERR_OUT_OF_MEMORY;
+        }
     }
+#endif
+    SDL_WindowFlags cur_flags = SDL_GetWindowFlags(state->window);
+    state->focused = (cur_flags & SDL_WINDOW_INPUT_FOCUS) != 0;
+    window->initial_focused = state->focused;
+    window->initial_fullscreen = (cur_flags & SDL_WINDOW_FULLSCREEN) != 0;
     return WUI_TK_OK;
 }
 
 static void sdl3_app_close(wui_tk_app_window *window) {
     sdl3_app_window *state = window->state;
+#ifdef __APPLE__
+    wui_tk_host_metal_observer_detach(state->metal_observer);
+    state->metal_observer = NULL;
+#endif
 #ifdef WUI_TK_ENABLE_VULKAN
     if (state->vk_surface) {
         SDL_Vulkan_DestroySurface(state->vk_instance, state->vk_surface, NULL);
@@ -242,9 +254,18 @@ static void sdl3_app_dispatch(wui_tk_app_window *window, const SDL_Event *event)
         converted.data.pointer.mods = sdl3_app_ui_mods(SDL_GetModState());
     } else if (event->type == SDL_EVENT_KEY_DOWN || event->type == SDL_EVENT_KEY_UP) {
         switch (event->key.key) {
-            case SDLK_KP_PLUS: converted.data.key.keycode = '+'; break;
-            case SDLK_KP_MINUS: converted.data.key.keycode = '-'; break;
-            case SDLK_KP_0: converted.data.key.keycode = '0'; break;
+            case SDLK_KP_PLUS:
+                converted.data.key.key = (uint8_t)WUI_TK_UI_KEY_CHAR;
+                converted.data.key.text = '+';
+                break;
+            case SDLK_KP_MINUS:
+                converted.data.key.key = (uint8_t)WUI_TK_UI_KEY_CHAR;
+                converted.data.key.text = '-';
+                break;
+            case SDLK_KP_0:
+                converted.data.key.key = (uint8_t)WUI_TK_UI_KEY_CHAR;
+                converted.data.key.text = '0';
+                break;
             default: break;
         }
         if (event->type == SDL_EVENT_KEY_DOWN && SDL_TextInputActive(state->window)) {
@@ -264,7 +285,6 @@ static void sdl3_app_dispatch(wui_tk_app_window *window, const SDL_Event *event)
 }
 
 static void sdl3_app_event(wui_tk_app_window *window, const SDL_Event *event) {
-    sdl3_app_window *state = window->state;
     if (event->type == SDL_EVENT_QUIT || event->type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
         window->close_requested = true;
         return;
@@ -276,14 +296,46 @@ static void sdl3_app_event(wui_tk_app_window *window, const SDL_Event *event) {
     if (event->type >= SDL_EVENT_WINDOW_FIRST && event->type <= SDL_EVENT_WINDOW_LAST) {
         window->changed = true;
     }
-    if (window->ui) {
-        if (event->type == SDL_EVENT_WINDOW_RESIZED || event->type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) {
-            wui_tk_surface_resize(window->ui, sdl3_app_ui_size(window));
-        }
-        sdl3_app_dispatch(window, event);
-    } else if (wui_tk_host_sdl3_push_event(&state->input, event)) {
-        window->changed = true;
+    if (event->type == SDL_EVENT_WINDOW_RESIZED || event->type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) {
+        wui_tk_surface_resize(window->ui, sdl3_app_ui_size(window));
     }
+    sdl3_app_window *state = window->state;
+    switch (event->type) {
+        case SDL_EVENT_WINDOW_FOCUS_GAINED:
+            if (!state->focused) {
+                state->focused = true;
+                if (window->observer.on_focus) {
+                    window->observer.on_focus(window->observer.userdata, true);
+                }
+            }
+            break;
+        case SDL_EVENT_WINDOW_FOCUS_LOST:
+            if (state->focused) {
+                state->focused = false;
+                if (window->observer.on_focus) {
+                    window->observer.on_focus(window->observer.userdata, false);
+                }
+            }
+            break;
+        case SDL_EVENT_WINDOW_ENTER_FULLSCREEN:
+            if (window->observer.on_fullscreen) {
+                window->observer.on_fullscreen(window->observer.userdata, true);
+            }
+            break;
+        case SDL_EVENT_WINDOW_LEAVE_FULLSCREEN:
+            if (window->observer.on_fullscreen) {
+                window->observer.on_fullscreen(window->observer.userdata, false);
+            }
+            break;
+        case SDL_EVENT_KEY_DOWN:
+            if (!event->key.repeat && window->observer.on_key_input) {
+                window->observer.on_key_input(window->observer.userdata);
+            }
+            break;
+        default:
+            break;
+    }
+    sdl3_app_dispatch(window, event);
 }
 
 static wui_tk_status sdl3_app_pump(wui_tk_app_window *window, int timeout_ms) {
@@ -311,16 +363,6 @@ static wui_tk_status sdl3_app_pump(wui_tk_app_window *window, int timeout_ms) {
 static void sdl3_app_wake(wui_tk_app_window *window) {
     (void)window;
     wui_tk_host_sdl3_wake_main_loop();
-}
-
-static void sdl3_app_begin_input(wui_tk_app_window *window, uint32_t now_ms, wui_tk_imm_input *input) {
-    sdl3_app_window *state = window->state;
-    wui_tk_host_sdl3_begin_frame(&state->input, state->window, now_ms, input);
-}
-
-static void sdl3_app_end_input(wui_tk_app_window *window) {
-    sdl3_app_window *state = window->state;
-    wui_tk_host_sdl3_end_frame(&state->input);
 }
 
 static void sdl3_app_cursor(wui_tk_app_window *window, wui_tk_cursor cursor) {
@@ -432,16 +474,63 @@ static wui_tk_status sdl3_app_present_cpu(
 #endif
 }
 
+#if defined(__APPLE__) && defined(WUI_TK_ENABLE_CELL_GRID)
+static uint32_t sdl3_app_refresh_ns(SDL_Window *window) {
+    SDL_DisplayID display = SDL_GetDisplayForWindow(window);
+    const SDL_DisplayMode *mode = display ? SDL_GetCurrentDisplayMode(display) : NULL;
+    if (!mode) {
+        return 0u;
+    }
+    if (mode->refresh_rate_numerator > 0 && mode->refresh_rate_denominator > 0) {
+        double ns = (double)mode->refresh_rate_denominator * 1e9 /
+                    (double)mode->refresh_rate_numerator;
+        if (isfinite(ns) && ns >= 1.0 && ns <= (double)UINT32_MAX) {
+            return (uint32_t)(ns + 0.5);
+        }
+    } else if (isfinite(mode->refresh_rate) && mode->refresh_rate > 0.0f) {
+        double ns = 1e9 / (double)mode->refresh_rate;
+        if (isfinite(ns) && ns >= 1.0 && ns <= (double)UINT32_MAX) {
+            return (uint32_t)(ns + 0.5);
+        }
+    }
+    return 0u;
+}
+
+static wui_tk_grid_result sdl3_app_present_gpu(
+    wui_tk_app_window *window,
+    wui_tk_framebuffer_history *history,
+    const wui_tk_grid_frame *frame,
+    const wui_tk_app_geometry *geometry) {
+    sdl3_app_window *state = window->state;
+    if (window->drawable.metal_layer && state->metal_observer) {
+        uint32_t refresh_ns = sdl3_app_refresh_ns(state->window);
+        return wui_tk_host_metal_draw_grid(
+            window->renderer, history, frame, &window->drawable,
+            geometry->pixels, refresh_ns, state->metal_observer);
+    }
+    wui_tk_gpu_target_desc drawable = window->drawable;
+    drawable.width = (uint32_t)geometry->pixels.x;
+    drawable.height = (uint32_t)geometry->pixels.y;
+    wui_tk_framebuffer fb = {
+        .history = history,
+        .drawable = &drawable,
+        .size = geometry->pixels,
+    };
+    return wui_tk_renderer_draw_grid(window->renderer, &fb, frame);
+}
+#endif
+
 const wui_tk_app_window_ops wui_tk_sdl3_app_window_ops = {
     .open = sdl3_app_open,
     .close = sdl3_app_close,
     .pump = sdl3_app_pump,
     .wake = sdl3_app_wake,
     .geometry = sdl3_app_geometry,
-    .begin_input = sdl3_app_begin_input,
-    .end_input = sdl3_app_end_input,
     .cursor = sdl3_app_cursor,
     .set_title = sdl3_app_set_title,
     .native_window = sdl3_app_native_window,
     .present_cpu = sdl3_app_present_cpu,
+#if defined(__APPLE__) && defined(WUI_TK_ENABLE_CELL_GRID)
+    .present_gpu = sdl3_app_present_gpu,
+#endif
 };

@@ -1,7 +1,7 @@
 /* Vulkan 1.3 frame recording, buffer uploads, offscreen readback, and target present. */
 
 #include "render/gpu/vulkan/internal.h"
-#include "base/grow.h"
+#include "render/internal/instance_image.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -72,6 +72,7 @@ static bool flush_atlas_slot(wui_tk_gpu_context *ctx, wui_tk_vk_frame_slot *slot
                 VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, &plane->img)) {
             return false;
         }
+        plane->created_recorded = true;
     }
 
     VkDeviceSize stage_off = bump_staging(ctx, slot, plane->pending_buf, plane->pending_bytes);
@@ -124,8 +125,15 @@ static bool flush_atlas_slot(wui_tk_gpu_context *ctx, wui_tk_vk_frame_slot *slot
             : VK_PIPELINE_STAGE_2_COPY_BIT,
         VK_ACCESS_2_TRANSFER_WRITE_BIT,
         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-    plane->img.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    plane->upload_recorded = true;
+    return true;
+}
 
+static void commit_atlas_plane(wui_tk_vk_atlas_plane *plane) {
+    if (!plane->upload_recorded) {
+        return;
+    }
+    plane->img.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     if (plane->pending_cap > 65536u) {
         free(plane->pending_buf);
         plane->pending_buf = NULL;
@@ -135,7 +143,61 @@ static bool flush_atlas_slot(wui_tk_gpu_context *ctx, wui_tk_vk_frame_slot *slot
     plane->needs_clear = false;
     plane->pending_full = false;
     plane->dirty = false;
-    return true;
+    plane->upload_recorded = false;
+    plane->created_recorded = false;
+}
+
+/* The pending pixels stay staged, so the next frame records the same upload again. An image
+ * created for the abandoned command buffer never received its upload, so it is retired and the
+ * next frame creates it again instead of sampling undefined contents. */
+static void abort_atlas_plane(wui_tk_gpu_context *ctx, uint64_t serial,
+                              wui_tk_vk_atlas_plane *plane) {
+    if (!plane->upload_recorded && !plane->created_recorded) {
+        return;
+    }
+    if (plane->created_recorded && plane->img.image) {
+        if (!wui_tk_vk_retire_image_resources(
+                ctx, serial, plane->img.image, plane->img.memory, plane->img.view, false)) {
+            /* No submitted work references an image created for an abandoned command buffer. */
+            ctx->vk.DestroyImageView(ctx->device, plane->img.view, NULL);
+            ctx->vk.DestroyImage(ctx->device, plane->img.image, NULL);
+            ctx->vk.FreeMemory(ctx->device, plane->img.memory, NULL);
+        }
+        memset(&plane->img, 0, sizeof(plane->img));
+    }
+    plane->upload_recorded = false;
+    plane->created_recorded = false;
+}
+
+/* Applies the upload state changes that flush_pending_uploads() recorded, once the command
+ * buffer that carries them has been submitted. */
+static void commit_pending_uploads(wui_tk_gpu_context *ctx) {
+    commit_atlas_plane(&ctx->glyph_atlas);
+    commit_atlas_plane(&ctx->glyph_atlas_rgba);
+    for (uint32_t i = 1u; i < ctx->image_slots_cap; i++) {
+        wui_tk_vk_image_slot *img = &ctx->image_slots[i];
+        if (!img->upload_recorded) {
+            continue;
+        }
+        img->upload_recorded = false;
+        img->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        if (!img->external) {
+            free(img->pending_pixels);
+            img->pending_pixels = NULL;
+            img->pending_bytes = 0u;
+            img->needs_upload = false;
+        }
+    }
+}
+
+/* Leaves every upload that flush_pending_uploads() recorded pending for the next frame, because
+ * the command buffer that carries them is never submitted. */
+static void abort_pending_uploads(wui_tk_gpu_context *ctx, uint64_t serial) {
+    abort_atlas_plane(ctx, serial, &ctx->glyph_atlas);
+    abort_atlas_plane(ctx, serial, &ctx->glyph_atlas_rgba);
+    for (uint32_t i = 1u; i < ctx->image_slots_cap; i++) {
+        ctx->image_slots[i].upload_recorded = false;
+    }
 }
 
 static bool flush_pending_uploads(wui_tk_gpu_context *ctx, wui_tk_vk_frame_slot *slot,
@@ -213,11 +275,7 @@ static bool flush_pending_uploads(wui_tk_gpu_context *ctx, wui_tk_vk_frame_slot 
                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                 VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-            img->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-            free(img->pending_pixels);
-            img->pending_pixels = NULL;
-            img->pending_bytes = 0u;
-            img->needs_upload = false;
+            img->upload_recorded = true;
         } else if (img->external && img->image &&
                    img->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
             wui_tk_vk_record_image_barrier(
@@ -225,7 +283,7 @@ static bool flush_pending_uploads(wui_tk_gpu_context *ctx, wui_tk_vk_frame_slot 
                 img->layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                 VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-            img->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            img->upload_recorded = true;
         }
     }
     return true;
@@ -249,22 +307,9 @@ static void queue_image_wait(wui_tk_gpu_context *ctx, uint32_t idx,
     img->wait_pending = false;
 }
 
-/* Returns the pool index of the live image bound to explicit slot, or 0 when none is bound. */
-static uint32_t bound_slot_image(const wui_tk_gpu_context *ctx, uint8_t slot) {
-    if (slot >= WUI_TK_VK_TEXTURE_ARRAY_COUNT || wui_tk_image_handle_is_nil(ctx->bound_slots[slot])) {
-        return 0u;
-    }
-    uint32_t idx = wui_tk_slot_pool_lookup(
-        &ctx->image_pool, wui_tk_slot_handle_from_image(ctx->bound_slots[slot]));
-    if (idx == 0u || idx >= ctx->image_slots_cap || !ctx->image_slots[idx].live ||
-        ctx->image_slots[idx].view == VK_NULL_HANDLE) {
-        return 0u;
-    }
-    return idx;
-}
-
+/* Populates frame slot instance, transform, and clip storage buffers and binds texture slots. */
 static bool prepare_scene_buffers(wui_tk_gpu_context *ctx, wui_tk_vk_frame_slot *slot,
-                                  const wui_tk_scene *scene, uint32_t frame_time_ms,
+                                  const wui_tk_scene *scene,
                                   uint32_t *out_instance_count,
                                   VkSemaphoreSubmitInfo *extra_waits, uint32_t *extra_wait_count,
                                   uint32_t max_extra_waits) {
@@ -280,53 +325,20 @@ static bool prepare_scene_buffers(wui_tk_gpu_context *ctx, wui_tk_vk_frame_slot 
     }
 
     wui_tk_xform identity_xf = wui_tk_xform_identity();
-    const wui_tk_xform *src_xforms = NULL;
+    const wui_tk_xform *src_xforms = (scene && scene->xform_count > 0u) ? scene->xforms : &identity_xf;
     const wui_tk_instance *src_insts = NULL;
     wui_tk_instance *patch_insts = NULL;
-    bool copy_scratch_to_gpu = false;
     bool may_have_textured = false;
 
-    if (scene && ctx->late_latch_fn) {
-        if (inst_count > 0u) {
-            if (!WUI_TK_GROW(ctx->scratch_instances, ctx->scratch_instances_cap, inst_count)) {
-                return false;
-            }
-            memcpy(ctx->scratch_instances, scene->instances,
-                   (size_t)inst_count * sizeof(wui_tk_instance));
-        }
-        if (!WUI_TK_GROW(ctx->scratch_xforms, ctx->scratch_xforms_cap, xform_count)) {
-            return false;
-        }
-        if (scene->xform_count > 0u) {
-            memcpy(ctx->scratch_xforms, scene->xforms, (size_t)xform_count * sizeof(wui_tk_xform));
-        } else {
-            ctx->scratch_xforms[0] = identity_xf;
-        }
-
-        wui_tk_scene mutable_scene = *scene;
-        mutable_scene.instances = inst_count > 0u ? ctx->scratch_instances : NULL;
-        mutable_scene.xforms = ctx->scratch_xforms;
-        mutable_scene.xform_count = xform_count;
-        ctx->late_latch_fn(ctx->late_latch_user, &mutable_scene, frame_time_ms);
-
-        src_xforms = ctx->scratch_xforms;
-        src_insts = ctx->scratch_instances;
-        patch_insts = ctx->scratch_instances;
-        copy_scratch_to_gpu = true;
-        may_have_textured = (inst_count > 0u);
+    if (inst_count > 0u) {
+        memcpy(slot->instances.mapped, scene->instances, inst_bytes);
+        src_insts = scene->instances;
+        patch_insts = (wui_tk_instance *)slot->instances.mapped;
+        may_have_textured =
+            (scene->scene_flags & WUI_TK_SCENE_FLAG_TEX_COUNT_VALID) == 0u ||
+            scene->textured_instance_count > 0u;
     } else {
-        src_xforms = (scene && scene->xform_count > 0u) ? scene->xforms : &identity_xf;
-        if (inst_count > 0u) {
-            memcpy(slot->instances.mapped, scene->instances, inst_bytes);
-            src_insts = scene->instances;
-            patch_insts = (wui_tk_instance *)slot->instances.mapped;
-            may_have_textured =
-                !scene ||
-                (scene->scene_flags & WUI_TK_SCENE_FLAG_TEX_COUNT_VALID) == 0u ||
-                scene->textured_instance_count > 0u;
-        } else {
-            memset(slot->instances.mapped, 0, sizeof(wui_tk_instance));
-        }
+        memset(slot->instances.mapped, 0, sizeof(wui_tk_instance));
     }
 
     /* Populate texture descriptor array, defaulting every slot to 1x1 white fallback. */
@@ -341,47 +353,28 @@ static bool prepare_scene_buffers(wui_tk_gpu_context *ctx, wui_tk_vk_frame_slot 
     slot_locked[0] = true;
 
     if (may_have_textured) {
-        /* Explicit-slot draws (anim_start_ms 0) claim their slots before any dynamic image index
-         * is resolved, reading from cached host memory and patching only easing_and_texture. */
-        for (uint32_t i = 0u; i < inst_count; i++) {
-            const wui_tk_instance *inst = &src_insts[i];
-            if (wui_tk_unpack_primitive_kind(inst->kind_and_corners) != WUI_TK_PRIM_TEXTURED ||
-                inst->anim_duration_ms != 0u || inst->anim_start_ms != 0u) {
-                continue;
-            }
-            uint8_t explicit_slot = wui_tk_unpack_texture_slot(inst->easing_and_texture);
-            if (explicit_slot == 0u) {
-                continue;
-            }
-            uint32_t idx = bound_slot_image(ctx, explicit_slot);
-            if (idx == 0u) {
-                patch_insts[i].easing_and_texture = wui_tk_pack_easing_and_texture(
-                    wui_tk_unpack_easing(inst->easing_and_texture), 0u);
-                continue;
-            }
-            if (!slot_locked[explicit_slot]) {
-                slot_locked[explicit_slot] = true;
-                slot_views[explicit_slot] = ctx->image_slots[idx].view;
-                slot_gens[explicit_slot] = ctx->image_slots[idx].handle_gen;
-                queue_image_wait(ctx, idx, extra_waits, extra_wait_count, max_extra_waits);
-            }
-        }
-
         /* One frame binds at most 31 textures: an image that finds every slot taken falls back to
          * the white texture in slot 0. */
         for (uint32_t i = 0u; i < inst_count; i++) {
             const wui_tk_instance *inst = &src_insts[i];
-            if (wui_tk_unpack_primitive_kind(inst->kind_and_corners) != WUI_TK_PRIM_TEXTURED ||
+            if (!wui_tk_instance_is_textured(inst) ||
                 inst->anim_duration_ms != 0u || inst->anim_start_ms == 0u) {
                 continue;
             }
-            uint32_t idx = inst->anim_start_ms;
+            wui_tk_image_handle image = wui_tk_instance_image(inst);
+            if (ctx->image_resolve_fn) {
+                image = ctx->image_resolve_fn(ctx->image_resolve_user, image);
+            }
+            uint32_t idx = wui_tk_slot_pool_lookup(
+                &ctx->image_pool, wui_tk_slot_handle_from_image(image));
             uint8_t resolved_slot = 0u;
-            if (idx < ctx->image_slots_cap && ctx->image_slots[idx].live &&
+            /* The generation check keeps a retired handle from sampling a newer image that
+             * reuses its index; such a handle samples the white fallback in slot 0. */
+            if (idx != 0u && idx < ctx->image_slots_cap && ctx->image_slots[idx].live &&
                 ctx->image_slots[idx].view != VK_NULL_HANDLE) {
                 VkImageView view = ctx->image_slots[idx].view;
                 uint8_t pref = (uint8_t)(WUI_TK_TEX_SLOT_FIRST_DYNAMIC +
-                                         ((idx - 1u) % (WUI_TK_TEX_SLOT_PROGRAM_MONITOR - WUI_TK_TEX_SLOT_FIRST_DYNAMIC)));
+                                         ((idx - 1u) % (WUI_TK_TEX_SLOT_COUNT - WUI_TK_TEX_SLOT_FIRST_DYNAMIC)));
                 if (!slot_locked[pref] || slot_views[pref] == view) {
                     resolved_slot = pref;
                 } else {
@@ -401,14 +394,6 @@ static bool prepare_scene_buffers(wui_tk_gpu_context *ctx, wui_tk_vk_frame_slot 
             }
             patch_insts[i].easing_and_texture = wui_tk_pack_easing_and_texture(
                 wui_tk_unpack_easing(inst->easing_and_texture), resolved_slot);
-        }
-    }
-
-    if (copy_scratch_to_gpu) {
-        if (inst_count > 0u) {
-            memcpy(slot->instances.mapped, ctx->scratch_instances, inst_bytes);
-        } else {
-            memset(slot->instances.mapped, 0, sizeof(wui_tk_instance));
         }
     }
 
@@ -452,54 +437,20 @@ static bool prepare_scene_buffers(wui_tk_gpu_context *ctx, wui_tk_vk_frame_slot 
         memcpy(slot->clips.mapped, &full, sizeof(full));
     }
 
-    /* Upload waveform draws SSBO or bind shared zero fallback when empty. */
-    const wui_tk_vk_buffer *wf_buf = &ctx->fallback_zero_ssbo;
-    if (scene && scene->waveform_count > 0u) {
-        size_t wf_bytes = (size_t)scene->waveform_count * sizeof(wui_tk_waveform_draw);
-        if (!wui_tk_vk_buffer_ensure(ctx, &slot->waveform_draws, wf_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) {
-            return false;
-        }
-        memcpy(slot->waveform_draws.mapped, scene->waveforms, wf_bytes);
-        wf_buf = &slot->waveform_draws;
-    }
-
-    /* Upload waveform peaks SSBO only when generation changed, or bind shared zero fallback. */
-    const wui_tk_vk_buffer *peak_buf = &ctx->fallback_zero_ssbo;
-    if (ctx->waveform_peak_count > 0u && ctx->waveform_peaks) {
-        size_t aligned_peaks = (ctx->waveform_peak_count + 1u) & ~(size_t)1u;
-        size_t peak_bytes = aligned_peaks * sizeof(uint16_t);
-        if (slot->uploaded_peaks_gen != ctx->waveform_peaks_gen ||
-            !slot->waveform_peaks.buffer || slot->waveform_peaks.capacity < peak_bytes) {
-            if (!wui_tk_vk_buffer_ensure(ctx, &slot->waveform_peaks, peak_bytes,
-                                         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) {
-                return false;
-            }
-            size_t copy_bytes = ctx->waveform_peak_count * sizeof(uint16_t);
-            memcpy(slot->waveform_peaks.mapped, ctx->waveform_peaks, copy_bytes);
-            if (peak_bytes > copy_bytes) {
-                memset((uint8_t *)slot->waveform_peaks.mapped + copy_bytes, 0, peak_bytes - copy_bytes);
-            }
-            slot->uploaded_peaks_gen = ctx->waveform_peaks_gen;
-        }
-        peak_buf = &slot->waveform_peaks;
-    }
-
     /* Update only bindings whose handle or generation changed since this slot's last frame. */
-    const wui_tk_vk_buffer *want_bufs[5] = {
+    const wui_tk_vk_buffer *want_bufs[3] = {
         &slot->instances,
         &slot->transforms,
         &slot->clips,
-        wf_buf,
-        peak_buf,
     };
-    VkDescriptorBufferInfo buf_infos[5];
+    VkDescriptorBufferInfo buf_infos[3];
     VkDescriptorImageInfo glyph_info;
     VkDescriptorImageInfo glyph_rgba_info;
     VkDescriptorImageInfo tex_infos[WUI_TK_VK_TEXTURE_ARRAY_COUNT];
     VkWriteDescriptorSet writes[8];
     uint32_t write_count = 0u;
 
-    for (uint32_t b = 0u; b < 5u; b++) {
+    for (uint32_t b = 0u; b < 3u; b++) {
         VkBuffer buf = want_bufs[b]->buffer;
         VkDeviceSize range = VK_WHOLE_SIZE;
         uint64_t gen = want_bufs[b]->handle_gen;
@@ -793,15 +744,17 @@ wui_tk_status wui_tk_gpu_render_offscreen_at(
 
     if (!flush_pending_uploads(ctx, slot, cmd, serial)) {
         (void)ctx->vk.EndCommandBuffer(cmd);
+        abort_pending_uploads(ctx, serial);
         return WUI_TK_ERR_OUT_OF_MEMORY;
     }
 
     uint32_t instance_count = 0u;
     VkSemaphoreSubmitInfo extra_waits[16];
     uint32_t extra_wait_count = 0u;
-    if (!prepare_scene_buffers(ctx, slot, scene, frame_time_ms, &instance_count,
+    if (!prepare_scene_buffers(ctx, slot, scene, &instance_count,
                                extra_waits, &extra_wait_count, 16u)) {
         (void)ctx->vk.EndCommandBuffer(cmd);
+        abort_pending_uploads(ctx, serial);
         return WUI_TK_ERR_OUT_OF_MEMORY;
     }
 
@@ -830,6 +783,7 @@ wui_tk_status wui_tk_gpu_render_offscreen_at(
     record_readback_host_barrier(ctx, cmd);
 
     if (ctx->vk.EndCommandBuffer(cmd) != VK_SUCCESS) {
+        abort_pending_uploads(ctx, serial);
         return WUI_TK_ERR_IO;
     }
 
@@ -853,10 +807,12 @@ wui_tk_status wui_tk_gpu_render_offscreen_at(
         .pSignalSemaphoreInfos = &sig,
     };
     if (ctx->vk.QueueSubmit2(ctx->graphics_queue, 1u, &sinfo, VK_NULL_HANDLE) != VK_SUCCESS) {
+        abort_pending_uploads(ctx, serial);
         return WUI_TK_ERR_IO;
     }
     slot->submitted_serial = serial;
     ctx->submitted_serial = serial;
+    commit_pending_uploads(ctx);
 
     if (!wui_tk_gpu_wait_serial(ctx, serial, UINT64_MAX)) {
         return WUI_TK_ERR_IO;
@@ -877,6 +833,39 @@ wui_tk_status wui_tk_gpu_render_offscreen(
 
 static bool vk_format_is_bgra(VkFormat fmt) {
     return fmt == VK_FORMAT_B8G8R8A8_UNORM || fmt == VK_FORMAT_B8G8R8A8_SRGB;
+}
+
+/* A failure between a successful vkAcquireNextImageKHR() and the frame submission leaves acq_sem
+ * with a pending signal and the image acquired. An empty batch waits on the semaphore so the
+ * acquire ring can reuse it, and the swapchain rebuild that needs_rebuild requests returns the
+ * unpresented image. The batch also signals serial, so waits on it do not depend on a later
+ * frame. */
+static void abandon_acquired_frame(wui_tk_gpu_context *ctx, wui_tk_gpu_target *target,
+                                   wui_tk_vk_frame_slot *slot, VkSemaphore acq_sem,
+                                   uint64_t serial) {
+    VkSemaphoreSubmitInfo wait = {
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+        .semaphore = acq_sem,
+        .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+    };
+    VkSemaphoreSubmitInfo sig = {
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+        .semaphore = ctx->frame_semaphore,
+        .value = serial,
+        .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+    };
+    VkSubmitInfo2 sinfo = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+        .waitSemaphoreInfoCount = 1u,
+        .pWaitSemaphoreInfos = &wait,
+        .signalSemaphoreInfoCount = 1u,
+        .pSignalSemaphoreInfos = &sig,
+    };
+    if (ctx->vk.QueueSubmit2(ctx->graphics_queue, 1u, &sinfo, VK_NULL_HANDLE) == VK_SUCCESS) {
+        slot->submitted_serial = serial;
+        ctx->submitted_serial = serial;
+    }
+    target->needs_rebuild = true;
 }
 
 static wui_tk_status vk_target_render_internal(
@@ -951,6 +940,7 @@ static wui_tk_status vk_target_render_internal(
     target->acquire_index = (target->acquire_index + 1u) % target->acquire_count;
 
     if (ctx->vk.ResetCommandPool(ctx->device, slot->cmd_pool, 0u) != VK_SUCCESS) {
+        abandon_acquired_frame(ctx, target, slot, acq_sem, serial);
         return WUI_TK_ERR_IO;
     }
 
@@ -960,11 +950,14 @@ static wui_tk_status vk_target_render_internal(
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
     };
     if (ctx->vk.BeginCommandBuffer(cmd, &binfo) != VK_SUCCESS) {
+        abandon_acquired_frame(ctx, target, slot, acq_sem, serial);
         return WUI_TK_ERR_IO;
     }
 
     if (!flush_pending_uploads(ctx, slot, cmd, serial)) {
         (void)ctx->vk.EndCommandBuffer(cmd);
+        abort_pending_uploads(ctx, serial);
+        abandon_acquired_frame(ctx, target, slot, acq_sem, serial);
         return WUI_TK_ERR_OUT_OF_MEMORY;
     }
 
@@ -976,9 +969,11 @@ static wui_tk_status vk_target_render_internal(
         .semaphore = acq_sem,
         .stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
     };
-    if (!prepare_scene_buffers(ctx, slot, scene, frame_time_ms, &instance_count,
+    if (!prepare_scene_buffers(ctx, slot, scene, &instance_count,
                                waits + 1, &extra_wait_count, 16u)) {
         (void)ctx->vk.EndCommandBuffer(cmd);
+        abort_pending_uploads(ctx, serial);
+        abandon_acquired_frame(ctx, target, slot, acq_sem, serial);
         return WUI_TK_ERR_OUT_OF_MEMORY;
     }
 
@@ -1023,6 +1018,8 @@ static wui_tk_status vk_target_render_internal(
     }
 
     if (ctx->vk.EndCommandBuffer(cmd) != VK_SUCCESS) {
+        abort_pending_uploads(ctx, serial);
+        abandon_acquired_frame(ctx, target, slot, acq_sem, serial);
         return WUI_TK_ERR_IO;
     }
 
@@ -1054,10 +1051,13 @@ static wui_tk_status vk_target_render_internal(
         .pSignalSemaphoreInfos = sigs,
     };
     if (ctx->vk.QueueSubmit2(ctx->graphics_queue, 1u, &sinfo, VK_NULL_HANDLE) != VK_SUCCESS) {
+        abort_pending_uploads(ctx, serial);
+        abandon_acquired_frame(ctx, target, slot, acq_sem, serial);
         return WUI_TK_ERR_IO;
     }
     slot->submitted_serial = serial;
     ctx->submitted_serial = serial;
+    commit_pending_uploads(ctx);
 
     if (out_rgba8) {
         if (!wui_tk_gpu_wait_serial(ctx, serial, UINT64_MAX)) {

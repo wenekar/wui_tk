@@ -1,7 +1,5 @@
 render_sources = files(
-    'frame_wait.c',
     'render.c',
-    'ui_texture.c',
 )
 render_deps = [m_dep, thread_dep]
 

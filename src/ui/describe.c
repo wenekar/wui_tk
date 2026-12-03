@@ -2,7 +2,6 @@
 
 #include "ui_internal.h"
 
-#include "wui_tk/imm.h"
 #include "wui_tk/platform.h"
 #include "wui_tk/widgets.h"
 
@@ -49,17 +48,9 @@ static void slice_node_paint(const struct wui_tk_widget *widget, wui_tk_paint_co
         0.0f, 0.0f, (float)paint->size.x, (float)paint->size.y);
     if (node->props.paint) {
         wui_tk_slice *target = node->props.slice ? node->props.slice : &node->owned_slice;
-        if (node->props.imm) {
-            if (wui_tk_imm_begin_slice(node->props.imm, target, bounds_f) == WUI_TK_OK) {
-                node->props.paint(target, node->props.imm, bounds_f, node->props.userdata);
-                (void)wui_tk_imm_end_slice(node->props.imm);
-                (void)wui_tk_slice_commit(paint->scene, target);
-            }
-        } else {
-            if (wui_tk_slice_reset(target, bounds_f) == WUI_TK_OK) {
-                node->props.paint(target, NULL, bounds_f, node->props.userdata);
-                (void)wui_tk_slice_commit(paint->scene, target);
-            }
+        if (wui_tk_slice_reset(target, bounds_f) == WUI_TK_OK) {
+            node->props.paint(target, bounds_f, node->props.userdata);
+            (void)wui_tk_slice_commit(paint->scene, target);
         }
     } else if (node->props.slice) {
         (void)wui_tk_slice_commit(paint->scene, node->props.slice);

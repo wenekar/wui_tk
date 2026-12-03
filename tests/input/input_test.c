@@ -359,7 +359,7 @@ static void config_style_order_test(void) {
     assert(f);
     fputs("ctrl+alt+k = new_tab\nstyle = legacy\n", f);
     assert(fclose(f) == 0);
-    assert(setenv("WSAP_INPUT_CONFIG", path, 1) == 0);
+    assert(setenv("WUI_TK_INPUT_CONFIG", path, 1) == 0);
     wui_tk_input_config_init(NULL);
     wui_tk_keymap km;
     wui_tk_keymap_init(&km);
@@ -374,7 +374,7 @@ static void config_style_order_test(void) {
     assert(wui_tk_keymap_lookup(&km, &plain_c) == WUI_TK_COMMAND_NONE);
     wui_tk_keymap_free(&km);
     unlink(path);
-    unsetenv("WSAP_INPUT_CONFIG");
+    unsetenv("WUI_TK_INPUT_CONFIG");
 }
 
 static void write_input_config(const char *path, const char *text) {
@@ -390,7 +390,7 @@ static void config_reload_style_test(void) {
     assert(fd >= 0);
     assert(close(fd) == 0);
     write_input_config(path, "style = modern\n");
-    assert(setenv("WSAP_INPUT_CONFIG", path, 1) == 0);
+    assert(setenv("WUI_TK_INPUT_CONFIG", path, 1) == 0);
     wui_tk_input_config_init(NULL);
 
     wui_tk_keymap km;
@@ -423,7 +423,7 @@ static void config_reload_style_test(void) {
 
     wui_tk_keymap_free(&km);
     unlink(path);
-    unsetenv("WSAP_INPUT_CONFIG");
+    unsetenv("WUI_TK_INPUT_CONFIG");
 }
 
 static void config_reload_keeps_widget_scope_test(void) {
@@ -432,7 +432,7 @@ static void config_reload_keeps_widget_scope_test(void) {
     assert(fd >= 0);
     assert(close(fd) == 0);
     write_input_config(path, "ctrl+k = new_tab\n");
-    assert(setenv("WSAP_INPUT_CONFIG", path, 1) == 0);
+    assert(setenv("WUI_TK_INPUT_CONFIG", path, 1) == 0);
     wui_tk_input_config_init(NULL);
 
     uint8_t scope = wui_tk_command_scope_new();
@@ -468,7 +468,7 @@ static void config_reload_keeps_widget_scope_test(void) {
     wui_tk_command_registry_free(&own);
     wui_tk_command_scope_release(scope);
     unlink(path);
-    unsetenv("WSAP_INPUT_CONFIG");
+    unsetenv("WUI_TK_INPUT_CONFIG");
 }
 
 static void clear_scope_test(void) {
@@ -499,7 +499,7 @@ static void clear_scope_test(void) {
     assert(fd >= 0);
     assert(close(fd) == 0);
     write_input_config(path, "clear\nctrl+k = new_tab\n");
-    assert(setenv("WSAP_INPUT_CONFIG", path, 1) == 0);
+    assert(setenv("WUI_TK_INPUT_CONFIG", path, 1) == 0);
     wui_tk_input_config_init(NULL);
     wui_tk_input_config_load(&km);
     wui_tk_input_key_event ctrl_k = { .codepoint = 'k', .mods = WUI_TK_INPUT_MOD_CTRL };
@@ -512,7 +512,7 @@ static void clear_scope_test(void) {
 
     wui_tk_keymap_free(&km);
     unlink(path);
-    unsetenv("WSAP_INPUT_CONFIG");
+    unsetenv("WUI_TK_INPUT_CONFIG");
 }
 
 int main(void) {

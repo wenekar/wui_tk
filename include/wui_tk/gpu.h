@@ -31,10 +31,6 @@ typedef void (*wui_tk_vk_proc_fn)(void);
 /* Vulkan instance procedure resolver signature matching PFN_vkGetInstanceProcAddr. */
 typedef wui_tk_vk_proc_fn (*wui_tk_vk_get_instance_proc_addr_fn)(void *instance, const char *name);
 
-/* Callback invoked immediately before uploading scene transforms and instances for a frame.
- * Implementations may update transform slots or instance records inside scene during the call. */
-typedef void (*wui_tk_late_latch_fn)(void *user, wui_tk_scene *scene, uint32_t frame_time_ms);
-
 /* Active GPU backend kind selected at context creation. */
 typedef enum wui_tk_gpu_backend_kind {
     WUI_TK_GPU_BACKEND_NONE = 0,
@@ -96,8 +92,8 @@ typedef struct wui_tk_image_desc {
     wui_tk_bytes pixels;
 } wui_tk_image_desc;
 
-/* Borrowed external Vulkan image descriptor for wui_tk_gpu_register_external_vk() and
- * wui_tk_gpu_bind_external_vk_slot(); superseded by wui_tk_external_image_desc for registration.
+/* Borrowed external Vulkan image descriptor for wui_tk_gpu_register_external_vk(); superseded by
+ * wui_tk_external_image_desc.
  * Caller retains ownership of vk_image_view, vk_image, and wait_semaphore. */
 typedef struct wui_tk_external_vk_image_desc {
     void *vk_image_view;
@@ -245,19 +241,6 @@ WUI_TK_EXPORT wui_tk_image_handle wui_tk_gpu_register_external(
 WUI_TK_EXPORT wui_tk_image_handle wui_tk_gpu_register_external_vk(
     wui_tk_gpu_context *ctx, const wui_tk_external_vk_image_desc *desc);
 
-/* Binds an external Vulkan image view directly to fixed texture descriptor slot [1, 31]
- * (for example WUI_TK_TEX_SLOT_PROGRAM_MONITOR or WUI_TK_TEX_SLOT_SOURCE_MONITOR).
- * Passing a new view retires the previous external slot registration cleanly. */
-WUI_TK_EXPORT wui_tk_status wui_tk_gpu_bind_external_vk_slot(
-    wui_tk_gpu_context *ctx, uint8_t slot, const wui_tk_external_vk_image_desc *desc);
-
-/* Unbinds any external texture previously attached to descriptor slot. */
-WUI_TK_EXPORT void wui_tk_gpu_unbind_external_slot(
-    wui_tk_gpu_context *ctx, uint8_t slot);
-
-/* Unbinds all external slot bindings after waiting for submitted frames if needed. */
-WUI_TK_EXPORT void wui_tk_gpu_clear_external_slots(wui_tk_gpu_context *ctx);
-
 /* Marks handle stale and defers GPU resource destruction until submitted frames complete.
  * Ignores NULL ctx, nil handle {0, 0}, and already-retired handles. */
 WUI_TK_EXPORT void wui_tk_gpu_retire_image(wui_tk_gpu_context *ctx, wui_tk_image_handle handle);
@@ -274,15 +257,6 @@ WUI_TK_EXPORT wui_tk_status wui_tk_gpu_sync_glyph_atlas(
  * upload_serial uploaded. Returns WUI_TK_OK without work when no shared font system exists.
  * Errors: WUI_TK_ERR_INVALID_ARG when ctx is NULL. */
 WUI_TK_EXPORT wui_tk_status wui_tk_gpu_sync_font_atlas(wui_tk_gpu_context *ctx);
-
-/* Copies peak_count 16-bit waveform samples into ctx for GPU SSBO binding during scene draws. */
-WUI_TK_EXPORT wui_tk_status wui_tk_gpu_upload_waveform_peaks(
-    wui_tk_gpu_context *ctx, const uint16_t *peaks, size_t peak_count);
-
-/* Installs an optional late-latch callback invoked before uploading frame buffers.
- * Passing fn == NULL clears the active hook. */
-WUI_TK_EXPORT void wui_tk_gpu_set_late_latch(
-    wui_tk_gpu_context *ctx, wui_tk_late_latch_fn fn, void *user);
 
 /* Creates a swapchain target bound to ctx from desc.
  * Returns NULL when desc is invalid or swapchain creation fails. */

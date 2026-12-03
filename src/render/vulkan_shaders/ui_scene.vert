@@ -122,7 +122,7 @@ void main() {
     float pad = 0.0;
     if (kind == 3u) {
         pad = max(borderWidthPx, 1.0) * 2.5;
-    } else if (kind == 0u || kind == 4u || kind == 5u || kind == 6u) {
+    } else if (kind == 0u || kind == 4u || kind == 5u) {
         pad = 1.0;
     }
 

@@ -1,0 +1,186 @@
+/* Window host adapter service provider interface shared by wui_tk_app and host backends. */
+
+#ifndef WUI_TK_HOST_SPI_H
+#define WUI_TK_HOST_SPI_H
+
+#include "wui_tk/file_dialog.h"
+#include "wui_tk/geom.h"
+#include "wui_tk/gpu.h"
+#include "wui_tk/grid.h"
+#include "wui_tk/platform.h"
+#include "wui_tk/render.h"
+#include "wui_tk/types.h"
+#include "wui_tk/view.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Mutable window host state shared between wui_tk_app and a window host adapter.
+ *
+ * Before calling ops->open(), wui_tk_app zero-initializes the struct and populates:
+ *   - renderer: active wui_tk_renderer owned by wui_tk_app until after ops->close() returns.
+ *   - ui: borrowed wui_tk_surface initialized after ops->open() returns WUI_TK_OK; host
+ *     event callbacks dispatch input to ui during ops->pump().
+ *   - observer: copy of the application wui_tk_host_observer callbacks (zeroed when omitted).
+ *
+ * The host adapter owns and populates state, ui_host, drawable, platform, initial_focused,
+ * and initial_fullscreen during ops->open(), and releases resources owned by state in
+ * ops->close(). After ops->open() succeeds for a GPU renderer, wui_tk_app can update
+ * drawable.allow_tearing, drawable.width, and drawable.height before probing GPU target
+ * creation. During the run loop, the adapter sets changed and close_requested from ops->pump(),
+ * and sets retry_frame alongside WUI_TK_ERR_IO from ops->present_cpu() to schedule a transient
+ * retry; wui_tk_app clears changed, close_requested, and retry_frame before acting on each
+ * flag, and sets closed when the window closes. */
+typedef struct wui_tk_app_window {
+    void *state;
+    wui_tk_renderer *renderer;
+    wui_tk_surface *ui;
+    wui_tk_surface_host ui_host;
+    wui_tk_gpu_target_desc drawable;
+    wui_tk_host_observer observer;
+    const char *platform;
+    bool initial_focused;
+    bool initial_fullscreen;
+    bool changed;
+    bool close_requested;
+    bool closed;
+    bool retry_frame;
+} wui_tk_app_window;
+
+/* Current logical size, backing pixel size, and suspension state of an application window. */
+typedef struct wui_tk_app_geometry {
+    wui_tk_vec2i size;
+    wui_tk_vec2i pixels;
+    bool suspended;
+} wui_tk_app_geometry;
+
+/* Virtual operations table implemented by a window host adapter for wui_tk_app.
+ *
+ * Required callbacks (must be non-NULL): open, close, pump, wake, geometry, cursor, and
+ * present_cpu. Optional callbacks (can be NULL): set_title, native_window, and present_gpu.
+ *
+ * Lifecycle and failure:
+ *   - open() receives positive logical size, NUL-terminated UTF-8 title and app_id, and a
+ *     window pre-populated by wui_tk_app. When open() fails after assigning a non-NULL
+ *     window->state, wui_tk_app calls close() to release partially initialized adapter state.
+ *     Return WUI_TK_ERR_UNSUPPORTED to let wui_tk_app probe another backend, or
+ *     WUI_TK_ERR_OUT_OF_MEMORY to abort backend probing immediately.
+ *   - close() runs on the run-loop thread only when window->state is non-NULL, after
+ *     wui_tk_app waits for submitted GPU work and releases framebuffer history, and before
+ *     wui_tk_app destroys window->renderer. close() must release partially initialized state
+ *     from a failed open() and free window->state.
+ *
+ * Event loop and concurrency:
+ *   - pump() drains pending host events on the run-loop thread: timeout_ms == 0 polls without
+ *     blocking, timeout_ms > 0 waits up to timeout_ms milliseconds for an event or wake signal,
+ *     and timeout_ms < 0 waits indefinitely. Return WUI_TK_OK on normal return or timeout, or
+ *     an error status to terminate the run loop.
+ *   - wake() interrupts a blocking pump() call and must be thread-safe: wui_tk_app_request_frame()
+ *     and wui_tk_app_request_quit() can invoke wake() from any thread while the run loop is active.
+ *   - geometry(), cursor(), set_title(), native_window(), present_cpu(), and present_gpu() run
+ *     on the run-loop thread. When set_title is NULL, wui_tk_app_set_title() is a no-op. When
+ *     native_window is NULL, wui_tk_app_native_window() returns a zeroed wui_tk_native_window.
+ *
+ * Presentation and transient retries:
+ *   - present_cpu() renders scene into the CPU window surface. Before calling present_cpu(),
+ *     wui_tk_app clears window->retry_frame. Returning WUI_TK_ERR_IO with window->retry_frame
+ *     set to true schedules a retry in 16 ms instead of ending the run loop; returning
+ *     WUI_TK_ERR_IO with window->retry_frame false, or returning any other error status, ends
+ *     the run loop.
+ *   - present_gpu() (available when WUI_TK_ENABLE_CELL_GRID is defined) renders and presents a
+ *     GPU frame; when NULL, wui_tk_app calls wui_tk_renderer_draw_grid() directly with
+ *     window->drawable. When present_gpu() returns a result with presented set to false,
+ *     wui_tk_app sets window->retry_frame to true and retries under the WUI_TK_ERR_IO retry
+ *     protocol. */
+typedef struct wui_tk_app_window_ops {
+    wui_tk_status (*open)(wui_tk_app_window *window, const char *title, const char *app_id,
+                          wui_tk_vec2i size);
+    void (*close)(wui_tk_app_window *window);
+    wui_tk_status (*pump)(wui_tk_app_window *window, int timeout_ms);
+    void (*wake)(wui_tk_app_window *window);
+    wui_tk_app_geometry (*geometry)(wui_tk_app_window *window);
+    void (*cursor)(wui_tk_app_window *window, wui_tk_cursor cursor);
+    void (*set_title)(wui_tk_app_window *window, const char *title);
+    wui_tk_native_window (*native_window)(const wui_tk_app_window *window);
+    wui_tk_status (*present_cpu)(wui_tk_app_window *window, const wui_tk_scene *scene,
+                                 const wui_tk_app_geometry *geometry, float dpr,
+                                 wui_tk_color clear, uint32_t now_ms);
+#ifdef WUI_TK_ENABLE_CELL_GRID
+    wui_tk_grid_result (*present_gpu)(wui_tk_app_window *window,
+                                      wui_tk_framebuffer_history *history,
+                                      const wui_tk_grid_frame *frame,
+                                      const wui_tk_app_geometry *geometry);
+#endif
+} wui_tk_app_window_ops;
+
+/* Window host adapter operations table backed by yasl. Compiled only into the wui_tk-app
+ * (Meson) / wui_tk::app (CMake) target when the yasl host backend is enabled. */
+WUI_TK_EXPORT extern const wui_tk_app_window_ops wui_tk_yasl_app_window_ops;
+
+/* Window host adapter operations table backed by SDL3. Compiled only into the wui_tk-app
+ * (Meson) / wui_tk::app (CMake) target when the SDL3 host backend is enabled. */
+WUI_TK_EXPORT extern const wui_tk_app_window_ops wui_tk_sdl3_app_window_ops;
+
+/* Reference-counted synchronization box bridging host presentation callbacks to Metal
+ * display threads. Created by wui_tk_host_metal_observer_new() and detached by
+ * wui_tk_host_metal_observer_detach(). */
+typedef struct wui_tk_host_metal_observer_box wui_tk_host_metal_observer_box;
+
+#ifdef __APPLE__
+
+/* Allocates a reference-counted Metal presentation observer box that copies *observer by value.
+ * Returns NULL when observer is NULL, allocation fails, or mutex initialization fails. The
+ * caller owns a single reference and must release the box by calling
+ * wui_tk_host_metal_observer_detach() at most once. Keep observer->userdata valid until
+ * wui_tk_host_metal_observer_detach() returns. During presentation, begin_present runs
+ * synchronously on the calling thread of wui_tk_host_metal_draw_grid() outside the box mutex,
+ * and on_presented runs asynchronously on a Metal display thread under the box mutex;
+ * on_presented must not call wui_tk_host_metal_observer_detach() re-entrantly on the same box.
+ * Compiled only into the wui_tk-app (Meson) / wui_tk::app (CMake) target on Apple platforms. */
+WUI_TK_EXPORT wui_tk_host_metal_observer_box *wui_tk_host_metal_observer_new(
+    const wui_tk_host_observer *observer);
+
+/* Detaches observer callbacks under the box mutex and consumes the single caller ownership
+ * reference to box. Accepts NULL as a no-op. Call at most once per non-NULL box returned by
+ * wui_tk_host_metal_observer_new(), and never call re-entrantly from observer->on_presented
+ * (which executes under the box mutex and would deadlock). When
+ * wui_tk_host_metal_observer_detach() returns, every in-flight on_presented callback has
+ * completed and no subsequent display callback accesses observer->userdata, so the caller can
+ * release observer->userdata immediately; in-flight Metal handlers observe the detached state
+ * and free box when the last reference drops. Compiled only into the wui_tk-app (Meson) /
+ * wui_tk::app (CMake) target on Apple platforms. */
+WUI_TK_EXPORT void wui_tk_host_metal_observer_detach(wui_tk_host_metal_observer_box *box);
+
+#ifdef WUI_TK_ENABLE_CELL_GRID
+/* Acquires a CAMetalDrawable from base_drawable->metal_layer, renders frame via renderer into
+ * the drawable, and reports presentation timing through observer when non-NULL. pixels
+ * specifies the target dimensions in backing pixels, and refresh_ns specifies the nominal
+ * display refresh interval in nanoseconds (or 0 when unknown). Borrows base_drawable and
+ * base_drawable->metal_layer for the duration of the call; observer can be NULL. During
+ * drawable acquisition on the calling thread, mutates CAMetalLayer properties on
+ * base_drawable->metal_layer (device, pixelFormat, displaySyncEnabled when
+ * base_drawable->allow_tearing is true, drawableSize when pixels has positive dimensions, and
+ * presentsWithTransaction set to NO); synchronize external access to the layer accordingly.
+ * Returns the wui_tk_grid_result produced by wui_tk_renderer_draw_grid(); when renderer, frame,
+ * base_drawable, or base_drawable->metal_layer is NULL, pixels has a non-positive dimension,
+ * or drawable acquisition or GPU rendering fails, returns a result with presented set to false.
+ * Compiled only into the wui_tk-app (Meson) / wui_tk::app (CMake) target on Apple platforms
+ * when WUI_TK_ENABLE_CELL_GRID is defined. */
+WUI_TK_EXPORT wui_tk_grid_result wui_tk_host_metal_draw_grid(
+    wui_tk_renderer *renderer,
+    wui_tk_framebuffer_history *history,
+    const wui_tk_grid_frame *frame,
+    const wui_tk_gpu_target_desc *base_drawable,
+    wui_tk_vec2i pixels,
+    uint32_t refresh_ns,
+    wui_tk_host_metal_observer_box *observer);
+#endif /* WUI_TK_ENABLE_CELL_GRID */
+
+#endif /* __APPLE__ */
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* WUI_TK_HOST_SPI_H */

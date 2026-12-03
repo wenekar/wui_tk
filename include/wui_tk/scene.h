@@ -18,16 +18,15 @@ extern "C" {
 /* Reserved texture binding slots matching GPU scene fragment descriptors. */
 #define WUI_TK_TEX_SLOT_GLYPH_ATLAS 0u
 #define WUI_TK_TEX_SLOT_FIRST_DYNAMIC 1u
-#define WUI_TK_TEX_SLOT_PROGRAM_MONITOR 29u
-#define WUI_TK_TEX_SLOT_SOURCE_MONITOR 30u
-#define WUI_TK_TEX_SLOT_THUMBNAIL_ARRAY 31u
+#define WUI_TK_TEX_SLOT_COUNT 32u
 
 /* Maximum per-frame transform and clip slots addressable by 8-bit GPU instance indices. */
 #define WUI_TK_MAX_TRANSFORMS 256u
 #define WUI_TK_MAX_CLIP_RECTS 256u
 
 /* Bit in wui_tk_scene.scene_flags and wui_tk_slice.scene_flags indicating that
- * textured_instance_count accurately counts every WUI_TK_PRIM_TEXTURED instance. */
+ * textured_instance_count accurately counts every WUI_TK_PRIM_TEXTURED and
+ * WUI_TK_PRIM_TEXTURED_NEAREST instance. */
 #define WUI_TK_SCENE_FLAG_TEX_COUNT_VALID 1u
 
 /* Analytic or sampled GPU primitive kind packed into wui_tk_instance.kind_and_corners. */
@@ -38,8 +37,8 @@ typedef enum wui_tk_primitive_kind {
     WUI_TK_PRIM_SHADOW = 3,
     WUI_TK_PRIM_CHEVRON = 4,
     WUI_TK_PRIM_SPINNER = 5,
-    WUI_TK_PRIM_PLAYHEAD_CAP = 6,
-    WUI_TK_PRIM_WAVEFORM_RECT = 7
+    /* WUI_TK_PRIM_TEXTURED sampled with nearest-neighbor instead of bilinear filtering. */
+    WUI_TK_PRIM_TEXTURED_NEAREST = 6
 } wui_tk_primitive_kind;
 
 /* Corner bitmask packed into the high 4 bits of wui_tk_instance.kind_and_corners. */
@@ -64,11 +63,9 @@ typedef enum wui_tk_scene_op_kind {
     WUI_TK_OP_SHADOW = 7,
     WUI_TK_OP_CHEVRON = 8,
     WUI_TK_OP_SPINNER = 9,
-    WUI_TK_OP_PLAYHEAD_CAP = 10,
     WUI_TK_OP_LINEAR_GRADIENT = 11,
     WUI_TK_OP_RADIAL_GRADIENT = 12,
     WUI_TK_OP_PATH = 13,
-    WUI_TK_OP_WAVEFORM = 14,
     WUI_TK_OP_TEXT_RUN = 15,
     WUI_TK_OP_IMAGE = 16,
     WUI_TK_OP_BLEND_RECT = 17,
@@ -81,7 +78,6 @@ typedef enum wui_tk_op_flag {
     WUI_TK_OP_FLAG_PATH_CLOSED = 1 << 0,
     WUI_TK_OP_FLAG_PATH_FILLED = 1 << 1,
     WUI_TK_OP_FLAG_IMAGE_LINEAR = 1 << 2,
-    WUI_TK_OP_FLAG_IMAGE_EXTERNAL = 1 << 3,
     WUI_TK_OP_FLAG_TEXT_WRAP = 1 << 4,
     WUI_TK_OP_FLAG_PIXEL_COORDS = 1 << 5,
     WUI_TK_OP_FLAG_IMAGE_CPU_PIXELS = 1 << 6,
@@ -113,16 +109,6 @@ typedef struct wui_tk_clip_rect {
 
 WUI_TK_STATIC_ASSERT(sizeof(wui_tk_clip_rect) == 16, "wui_tk_clip_rect must be 16 bytes");
 
-/* 16-byte descriptor read by waveform shaders to draw an audio clip envelope. */
-typedef struct wui_tk_waveform_draw {
-    uint32_t sample_offset;
-    uint32_t sample_count;
-    float source_start_sample;
-    float samples_per_logical_px;
-} wui_tk_waveform_draw;
-
-WUI_TK_STATIC_ASSERT(sizeof(wui_tk_waveform_draw) == 16, "wui_tk_waveform_draw must be 16 bytes");
-
 /* 16-byte push constants uploaded per frame without rebuilding instance buffers. */
 typedef struct wui_tk_push_constants {
     float inv_viewport_width;
@@ -134,7 +120,11 @@ typedef struct wui_tk_push_constants {
 WUI_TK_STATIC_ASSERT(sizeof(wui_tk_push_constants) == 16, "wui_tk_push_constants must be 16 bytes");
 
 /* 64-byte cache-line GPU primitive instance matching UiInstance layout.
- * Zero-initialized {0} represents an empty SolidRect primitive. */
+ * Zero-initialized {0} represents an empty SolidRect primitive.
+ * A WUI_TK_PRIM_TEXTURED or WUI_TK_PRIM_TEXTURED_NEAREST instance without animation references its
+ * image by handle: anim_start_ms contains the handle index, and border_to contains the handle
+ * generation packed with wui_tk_color_from_rgba32_le(). Renderers sample a 1x1 white texture for a
+ * handle that is stale or unknown to them, so the instance draws its tint. */
 typedef struct wui_tk_instance {
     float x;
     float y;
@@ -238,7 +228,7 @@ typedef struct wui_tk_scene_op {
     uint16_t flags;
     uint16_t xform_slot;
     uint16_t clip_slot;
-    uint16_t texture_slot;
+    uint16_t reserved;
 
     wui_tk_rect2f bounds;
     wui_tk_color color0;
@@ -301,10 +291,6 @@ typedef struct wui_tk_slice {
     uint32_t instance_count;
     uint32_t instance_cap;
 
-    wui_tk_waveform_draw *waveforms;
-    uint32_t waveform_count;
-    uint32_t waveform_cap;
-
     wui_tk_slice_glyph_audit *glyph_audits;
     uint32_t glyph_audit_count;
     uint32_t glyph_audit_cap;
@@ -356,10 +342,6 @@ typedef struct wui_tk_scene {
     wui_tk_instance *instances;
     uint32_t instance_count;
     uint32_t instance_cap;
-
-    wui_tk_waveform_draw *waveforms;
-    uint32_t waveform_count;
-    uint32_t waveform_cap;
 
     wui_tk_slice_glyph_audit *glyph_audits;
     uint32_t glyph_audit_count;
@@ -595,48 +577,16 @@ WUI_TK_EXPORT wui_tk_status wui_tk_scene_add_chevron(
 WUI_TK_EXPORT wui_tk_status wui_tk_scene_add_spinner(
     wui_tk_scene *scene, wui_tk_vec2f center, float radius_px, float stroke_width_px, wui_tk_color color);
 
-/* Appends a pentagonal NLE playhead cap anchored at top_center to scene. */
-WUI_TK_EXPORT wui_tk_status wui_tk_scene_add_playhead_cap(
-    wui_tk_scene *scene, wui_tk_vec2f top_center, float width_px, float height_px, wui_tk_color color);
-
-/* Appends a linear gradient filling rect from color0 at p0 to color1 at p1 to scene. */
-WUI_TK_EXPORT wui_tk_status wui_tk_scene_add_linear_gradient(
-    wui_tk_scene *scene, wui_tk_rect2f rect, wui_tk_vec2f p0, wui_tk_vec2f p1,
-    wui_tk_color color0, wui_tk_color color1);
-
-/* Appends a radial gradient filling rect from color0 at center to color1 at radius_px to scene. */
-WUI_TK_EXPORT wui_tk_status wui_tk_scene_add_radial_gradient(
-    wui_tk_scene *scene, wui_tk_rect2f rect, wui_tk_vec2f center, float radius_px,
-    wui_tk_color color0, wui_tk_color color1);
-
-/* Appends a stroked or filled polyline/polygon path copying count points into scene. */
-WUI_TK_EXPORT wui_tk_status wui_tk_scene_add_path(
-    wui_tk_scene *scene, const wui_tk_vec2f *points, uint32_t count,
-    bool closed, bool filled, float stroke_width_px, wui_tk_color color);
-
-/* Appends an audio waveform peak draw descriptor to scene. */
-WUI_TK_EXPORT wui_tk_status wui_tk_scene_add_waveform(
-    wui_tk_scene *scene, wui_tk_rect2f rect, wui_tk_waveform_draw draw,
-    wui_tk_color color, float gain_scale);
-
 /* Appends a logical UTF-8 text run copying utf8 bytes into scene.
  * Never reads utf8.data when utf8.len == 0. */
 WUI_TK_EXPORT wui_tk_status wui_tk_scene_add_text_run(
     wui_tk_scene *scene, wui_tk_rect2f bounds, wui_tk_str utf8,
     wui_tk_font_role font_role, float font_size_px, float wrap_width_px, wui_tk_color color);
 
-/* Appends an internal image draw referencing image handle to scene. */
+/* Appends a draw of image to scene, sampled bilinearly when linear_filter is true and with the
+ * nearest texel otherwise. Records nothing for the nil handle. */
 WUI_TK_EXPORT wui_tk_status wui_tk_scene_add_image(
     wui_tk_scene *scene, wui_tk_rect2f rect, wui_tk_image_handle image,
-    wui_tk_rect2f uv, wui_tk_color tint, float radius_px, bool linear_filter);
-
-/* Appends a draw of the external texture bound to texture_slot (array layer array_layer) to scene.
- * The instance carries texture_slot in the texture slot field of easing_and_texture and 0 in
- * anim_start_ms, so renderers sample what is bound to that slot (wui_tk_gpu_bind_external_vk_slot
- * on Vulkan; Metal binds no fixed slots and draws the white fallback). A caller may set the
- * instance's anim_start_ms to an image handle index before rendering to draw that image instead. */
-WUI_TK_EXPORT wui_tk_status wui_tk_scene_add_external_image(
-    wui_tk_scene *scene, wui_tk_rect2f rect, uint16_t texture_slot, uint32_t array_layer,
     wui_tk_rect2f uv, wui_tk_color tint, float radius_px, bool linear_filter);
 
 /* Appends a raw pre-built 64-byte GPU instance to scene using scene's current clip and xform. */
@@ -669,48 +619,16 @@ WUI_TK_EXPORT wui_tk_status wui_tk_slice_add_chevron(
 WUI_TK_EXPORT wui_tk_status wui_tk_slice_add_spinner(
     wui_tk_slice *slice, wui_tk_vec2f center, float radius_px, float stroke_width_px, wui_tk_color color);
 
-/* Appends a pentagonal NLE playhead cap anchored at top_center to slice. */
-WUI_TK_EXPORT wui_tk_status wui_tk_slice_add_playhead_cap(
-    wui_tk_slice *slice, wui_tk_vec2f top_center, float width_px, float height_px, wui_tk_color color);
-
-/* Appends a linear gradient filling rect from color0 at p0 to color1 at p1 to slice. */
-WUI_TK_EXPORT wui_tk_status wui_tk_slice_add_linear_gradient(
-    wui_tk_slice *slice, wui_tk_rect2f rect, wui_tk_vec2f p0, wui_tk_vec2f p1,
-    wui_tk_color color0, wui_tk_color color1);
-
-/* Appends a radial gradient filling rect from color0 at center to color1 at radius_px to slice. */
-WUI_TK_EXPORT wui_tk_status wui_tk_slice_add_radial_gradient(
-    wui_tk_slice *slice, wui_tk_rect2f rect, wui_tk_vec2f center, float radius_px,
-    wui_tk_color color0, wui_tk_color color1);
-
-/* Appends a stroked or filled polyline/polygon path copying count points into slice. */
-WUI_TK_EXPORT wui_tk_status wui_tk_slice_add_path(
-    wui_tk_slice *slice, const wui_tk_vec2f *points, uint32_t count,
-    bool closed, bool filled, float stroke_width_px, wui_tk_color color);
-
-/* Appends an audio waveform peak draw descriptor to slice. */
-WUI_TK_EXPORT wui_tk_status wui_tk_slice_add_waveform(
-    wui_tk_slice *slice, wui_tk_rect2f rect, wui_tk_waveform_draw draw,
-    wui_tk_color color, float gain_scale);
-
 /* Appends a logical UTF-8 text run copying utf8 bytes into slice.
  * Never reads utf8.data when utf8.len == 0. */
 WUI_TK_EXPORT wui_tk_status wui_tk_slice_add_text_run(
     wui_tk_slice *slice, wui_tk_rect2f bounds, wui_tk_str utf8,
     wui_tk_font_role font_role, float font_size_px, float wrap_width_px, wui_tk_color color);
 
-/* Appends an internal image draw referencing image handle to slice. */
+/* Appends a draw of image to slice, sampled bilinearly when linear_filter is true and with the
+ * nearest texel otherwise. Records nothing for the nil handle. */
 WUI_TK_EXPORT wui_tk_status wui_tk_slice_add_image(
     wui_tk_slice *slice, wui_tk_rect2f rect, wui_tk_image_handle image,
-    wui_tk_rect2f uv, wui_tk_color tint, float radius_px, bool linear_filter);
-
-/* Appends a draw of the external texture bound to texture_slot (array layer array_layer) to slice.
- * The instance carries texture_slot in the texture slot field of easing_and_texture and 0 in
- * anim_start_ms, so renderers sample what is bound to that slot (wui_tk_gpu_bind_external_vk_slot
- * on Vulkan; Metal binds no fixed slots and draws the white fallback). A caller may set the
- * instance's anim_start_ms to an image handle index before rendering to draw that image instead. */
-WUI_TK_EXPORT wui_tk_status wui_tk_slice_add_external_image(
-    wui_tk_slice *slice, wui_tk_rect2f rect, uint16_t texture_slot, uint32_t array_layer,
     wui_tk_rect2f uv, wui_tk_color tint, float radius_px, bool linear_filter);
 
 /* Appends a raw pre-built 64-byte GPU instance to slice using slice's current clip and xform. */

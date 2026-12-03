@@ -15,7 +15,6 @@ base_sources = files(
     'input/input.c',
     'input/keybind.c',
     'json.c',
-    'latency_probe.c',
     'options.c',
     'path.c',
     'png.c',

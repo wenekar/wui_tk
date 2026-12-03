@@ -1,4 +1,4 @@
-/* Input replay script parser, deterministic runner, and named script target registry. */
+/* Input replay script parser and deterministic runner for retained UI surfaces. */
 
 #if !defined(_WIN32)
 #  ifndef _POSIX_C_SOURCE
@@ -9,440 +9,22 @@
 
 #include "wui_tk/script.h"
 
-#include "base/grow.h"
+#include "ui_internal.h"
+#include "wui_tk/audit.h"
+#include "wui_tk/unicode.h"
 
 #include <ctype.h>
+#include <float.h>
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#if !defined(_WIN32) && defined(WUI_TK_HAVE_THREADS)
-#  include <pthread.h>
-#elif !defined(_WIN32)
-#  include <pthread.h>
-#endif
-
-/* ========================================================================= */
-/* Named Script Target Registry (ScriptTargets parity)                       */
-/* ========================================================================= */
-
-typedef struct script_target_entry {
-    char *name;
-    size_t name_len;
-    wui_tk_script_target target;
-    uint64_t generation;
-} script_target_entry;
-
-static bool g_tgt_enabled = false;
-static bool g_tgt_explicit_active = false;
-static bool g_tgt_uses_explicit = false;
-static uint64_t g_tgt_generation = 1u;
-static const wui_tk_imm_ctx *g_tgt_last_ctx = NULL;
-static uint64_t g_tgt_last_frame = 0u;
-static uint64_t g_tgt_last_prune_gen = 0u;
-static script_target_entry *g_tgt_items = NULL;
-static uint32_t g_tgt_count = 0u;
-static uint32_t g_tgt_cap = 0u;
-static char *g_tgt_wanted = NULL;
-static size_t g_tgt_wanted_cap = 0u;
-
-static char **g_log_lines = NULL;
-static uint32_t g_log_count = 0u;
-static uint32_t g_log_cap = 0u;
-
-#if defined(_WIN32)
-#  define WIN32_LEAN_AND_MEAN
-#  include <windows.h>
-static SRWLOCK g_script_mu = SRWLOCK_INIT;
-static void script_lock(void) { AcquireSRWLockExclusive(&g_script_mu); }
-static void script_unlock(void) { ReleaseSRWLockExclusive(&g_script_mu); }
-#else
-static pthread_mutex_t g_script_mu = PTHREAD_MUTEX_INITIALIZER;
-static void script_lock(void) { (void)pthread_mutex_lock(&g_script_mu); }
-static void script_unlock(void) { (void)pthread_mutex_unlock(&g_script_mu); }
-#endif
-
-static uint64_t tgt_current_generation_locked(const wui_tk_imm_ctx *ctx) {
-    if (!g_tgt_explicit_active && !g_tgt_uses_explicit && ctx) {
-        uint64_t fi = wui_tk_imm_frame_index(ctx);
-        if (ctx != g_tgt_last_ctx || fi != g_tgt_last_frame) {
-            g_tgt_last_ctx = ctx;
-            g_tgt_last_frame = fi;
-            g_tgt_generation++;
-        }
-    }
-    return g_tgt_generation;
-}
-
-static void tgt_prune_stale_locked(uint64_t gen) {
-    if (g_tgt_count <= 512u || g_tgt_last_prune_gen == gen) {
-        return;
-    }
-    g_tgt_last_prune_gen = gen;
-    uint32_t dst = 0u;
-    for (uint32_t i = 0u; i < g_tgt_count; i++) {
-        if (gen > g_tgt_items[i].generation && (gen - g_tgt_items[i].generation) > 60u) {
-            free(g_tgt_items[i].name);
-        } else {
-            if (dst != i) {
-                g_tgt_items[dst] = g_tgt_items[i];
-            }
-            dst++;
-        }
-    }
-    g_tgt_count = dst;
-}
-
-static wui_tk_rect2f tgt_transform_rect(wui_tk_rect2f r, wui_tk_xform tr) {
-    wui_tk_vec2f p0 = wui_tk_xform_apply(tr, wui_tk_vec2f_make(r.x, r.y));
-    wui_tk_vec2f p1 = wui_tk_xform_apply(tr, wui_tk_vec2f_make(r.x + r.width, r.y + r.height));
-    float min_x = p0.x < p1.x ? p0.x : p1.x;
-    float min_y = p0.y < p1.y ? p0.y : p1.y;
-    float max_x = p0.x > p1.x ? p0.x : p1.x;
-    float max_y = p0.y > p1.y ? p0.y : p1.y;
-    return wui_tk_rect2f_from_minmax(min_x, min_y, max_x, max_y);
-}
-
-void wui_tk_script_targets_enable(bool enabled) {
-    script_lock();
-    g_tgt_enabled = enabled;
-    script_unlock();
-}
-
-bool wui_tk_script_targets_is_enabled(void) {
-    script_lock();
-    bool en = g_tgt_enabled;
-    script_unlock();
-    return en;
-}
-
-void wui_tk_script_targets_mark_rect(
-    wui_tk_imm_ctx *ctx,
-    wui_tk_str name,
-    wui_tk_rect2f local_rect,
-    bool enabled,
-    wui_tk_id id) {
-    if (!ctx || wui_tk_str_is_empty(name)) {
-        return;
-    }
-    const wui_tk_slice *sl = wui_tk_imm_active_slice(ctx);
-    if (!sl) {
-        return;
-    }
-
-    wui_tk_xform xf = (sl->current_xform_slot < sl->xform_count)
-        ? sl->xforms[sl->current_xform_slot]
-        : wui_tk_xform_identity();
-    wui_tk_rect2f clip = (sl->current_clip_slot < sl->clip_count)
-        ? wui_tk_clip_rect_to_rect2f(sl->clips[sl->current_clip_slot])
-        : sl->bounds;
-
-    wui_tk_rect2f screen = tgt_transform_rect(local_rect, xf);
-    wui_tk_rect2f visible = wui_tk_rect2f_intersect(screen, clip);
-    if (visible.width < 1.0f || visible.height < 1.0f) {
-        return;
-    }
-
-    bool eff_enabled = enabled && !wui_tk_imm_is_disabled(ctx);
-    uint32_t vp = wui_tk_imm_viewport_id(ctx);
-
-    script_lock();
-    if (!g_tgt_enabled) {
-        script_unlock();
-        return;
-    }
-    uint64_t gen = tgt_current_generation_locked(ctx);
-    tgt_prune_stale_locked(gen);
-
-    script_target_entry *found = NULL;
-    for (uint32_t i = 0u; i < g_tgt_count; i++) {
-        if (g_tgt_items[i].name_len == name.len &&
-            memcmp(g_tgt_items[i].name, name.data, name.len) == 0) {
-            found = &g_tgt_items[i];
-            break;
-        }
-    }
-    if (!found) {
-        if (!WUI_TK_GROW(g_tgt_items, g_tgt_cap, g_tgt_count + 1u)) {
-            script_unlock();
-            return;
-        }
-        char *copy = (char *)malloc(name.len + 1u);
-        if (!copy) {
-            script_unlock();
-            return;
-        }
-        memcpy(copy, name.data, name.len);
-        copy[name.len] = '\0';
-        found = &g_tgt_items[g_tgt_count++];
-        found->name = copy;
-        found->name_len = name.len;
-    }
-    found->target.rect = visible;
-    found->target.viewport = vp;
-    found->target.id = id;
-    found->target.enabled = eff_enabled ? 1u : 0u;
-    found->generation = gen;
-    script_unlock();
-}
-
-void wui_tk_script_targets_mark(wui_tk_imm_ctx *ctx, wui_tk_str name) {
-    if (!ctx || wui_tk_str_is_empty(name)) {
-        return;
-    }
-    script_lock();
-    bool en = g_tgt_enabled;
-    script_unlock();
-    if (!en) {
-        return;
-    }
-    wui_tk_rect2f rect = wui_tk_imm_last_item_rect(ctx);
-    wui_tk_id id = wui_tk_imm_last_item_id(ctx);
-    wui_tk_script_targets_mark_rect(ctx, name, rect, true, id);
-}
-
-void wui_tk_script_targets_mark_index(wui_tk_imm_ctx *ctx, wui_tk_str name, size_t index) {
-    if (!ctx || wui_tk_str_is_empty(name)) {
-        return;
-    }
-    char stack_buf[256];
-    int n = snprintf(stack_buf, sizeof(stack_buf), "%.*s.%zu", (int)name.len, name.data, index);
-    if (n > 0 && (size_t)n < sizeof(stack_buf)) {
-        wui_tk_script_targets_mark(ctx, wui_tk_str_from(stack_buf, (size_t)n));
-        return;
-    }
-    if (n > 0) {
-        char *heap = (char *)malloc((size_t)n + 1u);
-        if (!heap) return;
-        snprintf(heap, (size_t)n + 1u, "%.*s.%zu", (int)name.len, name.data, index);
-        wui_tk_script_targets_mark(ctx, wui_tk_str_from(heap, (size_t)n));
-        free(heap);
-    }
-}
-
-void wui_tk_script_targets_mark_suffix(
-    wui_tk_imm_ctx *ctx,
-    wui_tk_str name,
-    wui_tk_str suffix) {
-    if (!ctx || wui_tk_str_is_empty(name)) {
-        return;
-    }
-    if (wui_tk_str_is_empty(suffix)) {
-        wui_tk_script_targets_mark(ctx, name);
-        return;
-    }
-    char stack_buf[256];
-    int n = snprintf(stack_buf, sizeof(stack_buf), "%.*s.%.*s",
-                     (int)name.len, name.data, (int)suffix.len, suffix.data);
-    if (n > 0 && (size_t)n < sizeof(stack_buf)) {
-        wui_tk_script_targets_mark(ctx, wui_tk_str_from(stack_buf, (size_t)n));
-        return;
-    }
-    if (n > 0) {
-        char *heap = (char *)malloc((size_t)n + 1u);
-        if (!heap) return;
-        snprintf(heap, (size_t)n + 1u, "%.*s.%.*s",
-                 (int)name.len, name.data, (int)suffix.len, suffix.data);
-        wui_tk_script_targets_mark(ctx, wui_tk_str_from(heap, (size_t)n));
-        free(heap);
-    }
-}
-
-void wui_tk_script_targets_request(wui_tk_str name) {
-    script_lock();
-    if (wui_tk_str_is_empty(name)) {
-        if (g_tgt_wanted) g_tgt_wanted[0] = '\0';
-        script_unlock();
-        return;
-    }
-    if (name.len + 1u > g_tgt_wanted_cap) {
-        size_t next_cap = name.len + 1u;
-        char *next = (char *)realloc(g_tgt_wanted, next_cap);
-        if (!next) {
-            script_unlock();
-            return;
-        }
-        g_tgt_wanted = next;
-        g_tgt_wanted_cap = next_cap;
-    }
-    memcpy(g_tgt_wanted, name.data, name.len);
-    g_tgt_wanted[name.len] = '\0';
-    script_unlock();
-}
-
-void wui_tk_script_targets_begin_frame(void) {
-    script_lock();
-    g_tgt_uses_explicit = true;
-    g_tgt_explicit_active = true;
-    g_tgt_generation++;
-    tgt_prune_stale_locked(g_tgt_generation);
-    script_unlock();
-}
-
-void wui_tk_script_targets_end_frame(void) {
-    script_lock();
-    g_tgt_explicit_active = false;
-    script_unlock();
-}
-
-bool wui_tk_script_targets_find(
-    const wui_tk_imm_ctx *ctx,
-    wui_tk_str name,
-    wui_tk_script_target *out_target) {
-    if (wui_tk_str_is_empty(name)) {
-        return false;
-    }
-    script_lock();
-    if (!g_tgt_enabled) {
-        for (uint32_t i = 0u; i < g_tgt_count; i++) {
-            free(g_tgt_items[i].name);
-        }
-        g_tgt_count = 0u;
-        script_unlock();
-        return false;
-    }
-    uint64_t cur = tgt_current_generation_locked(ctx);
-    for (uint32_t i = 0u; i < g_tgt_count; i++) {
-        if (g_tgt_items[i].generation == cur &&
-            g_tgt_items[i].name_len == name.len &&
-            memcmp(g_tgt_items[i].name, name.data, name.len) == 0) {
-            if (out_target) {
-                *out_target = g_tgt_items[i].target;
-            }
-            script_unlock();
-            return true;
-        }
-    }
-    script_unlock();
-    return false;
-}
-
-static int tgt_cmp_str_asc(const void *a, const void *b) {
-    const wui_tk_str *sa = (const wui_tk_str *)a;
-    const wui_tk_str *sb = (const wui_tk_str *)b;
-    size_t min_l = sa->len < sb->len ? sa->len : sb->len;
-    int c = (min_l > 0u) ? memcmp(sa->data, sb->data, min_l) : 0;
-    if (c != 0) return c;
-    if (sa->len < sb->len) return -1;
-    if (sa->len > sb->len) return 1;
-    return 0;
-}
-
-wui_tk_status wui_tk_script_targets_list(
-    const wui_tk_imm_ctx *ctx,
-    wui_tk_arena *arena,
-    wui_tk_str **out_names,
-    size_t *out_count) {
-    if (out_names) *out_names = NULL;
-    if (out_count) *out_count = 0u;
-    if (!arena || !out_names || !out_count) {
-        return WUI_TK_ERR_INVALID_ARG;
-    }
-
-    script_lock();
-    if (!g_tgt_enabled) {
-        for (uint32_t i = 0u; i < g_tgt_count; i++) {
-            free(g_tgt_items[i].name);
-        }
-        g_tgt_count = 0u;
-        script_unlock();
-        return WUI_TK_OK;
-    }
-    uint64_t cur = tgt_current_generation_locked(ctx);
-    size_t n = 0u;
-    for (uint32_t i = 0u; i < g_tgt_count; i++) {
-        if (g_tgt_items[i].generation == cur) {
-            n++;
-        }
-    }
-    if (n == 0u) {
-        script_unlock();
-        return WUI_TK_OK;
-    }
-    wui_tk_str *arr = (wui_tk_str *)wui_tk_arena_alloc_zero(arena, n * sizeof(*arr), 8u);
-    if (!arr) {
-        script_unlock();
-        return WUI_TK_ERR_OUT_OF_MEMORY;
-    }
-    size_t k = 0u;
-    for (uint32_t i = 0u; i < g_tgt_count; i++) {
-        if (g_tgt_items[i].generation == cur) {
-            arr[k++] = wui_tk_arena_dup_str(
-                arena, wui_tk_str_from(g_tgt_items[i].name, g_tgt_items[i].name_len));
-        }
-    }
-    script_unlock();
-
-    if (k > 1u) {
-        qsort(arr, k, sizeof(*arr), tgt_cmp_str_asc);
-    }
-    *out_names = arr;
-    *out_count = k;
-    return WUI_TK_OK;
-}
-
-void wui_tk_script_targets_clear(void) {
-    script_lock();
-    for (uint32_t i = 0u; i < g_tgt_count; i++) {
-        free(g_tgt_items[i].name);
-    }
-    free(g_tgt_items);
-    g_tgt_items = NULL;
-    g_tgt_count = 0u;
-    g_tgt_cap = 0u;
-    g_tgt_enabled = false;
-    g_tgt_explicit_active = false;
-    g_tgt_uses_explicit = false;
-    g_tgt_generation = 1u;
-    g_tgt_last_ctx = NULL;
-    g_tgt_last_frame = 0u;
-    g_tgt_last_prune_gen = 0u;
-    free(g_tgt_wanted);
-    g_tgt_wanted = NULL;
-    g_tgt_wanted_cap = 0u;
-    script_unlock();
-}
-
-void wui_tk_script_capture_log_line(wui_tk_str line) {
-    if (wui_tk_str_is_empty(line)) {
-        return;
-    }
-    script_lock();
-    if (!WUI_TK_GROW(g_log_lines, g_log_cap, g_log_count + 1u)) {
-        script_unlock();
-        return;
-    }
-    char *copy = (char *)malloc(line.len + 1u);
-    if (!copy) {
-        script_unlock();
-        return;
-    }
-    memcpy(copy, line.data, line.len);
-    copy[line.len] = '\0';
-    g_log_lines[g_log_count++] = copy;
-    script_unlock();
-}
-
-void wui_tk_script_clear_captured_logs(void) {
-    script_lock();
-    for (uint32_t i = 0u; i < g_log_count; i++) {
-        free(g_log_lines[i]);
-    }
-    free(g_log_lines);
-    g_log_lines = NULL;
-    g_log_count = 0u;
-    g_log_cap = 0u;
-    script_unlock();
-}
-
-/* ========================================================================= */
-/* Regex Validation & Matching (ERE + ECMAScript shorthands \d, \w, \s)      */
-/* ========================================================================= */
-
+#if !defined(_WIN32)
 static bool script_regex_to_ere(wui_tk_str pat, char **out_ere) {
     *out_ere = NULL;
-    if (wui_tk_str_is_empty(pat)) {
+    if (wui_tk_str_is_empty(pat) || pat.len > (SIZE_MAX - 2u) / 14u) {
         return false;
     }
     /* Worst-case expansion is 12 bytes per byte (\S -> [^ \t\r\n]). */
@@ -502,6 +84,7 @@ static bool script_regex_to_ere(wui_tk_str pat, char **out_ere) {
     *out_ere = buf;
     return true;
 }
+#endif
 
 static bool script_validate_regex(wui_tk_str pat, char *err_buf, size_t err_cap) {
     err_buf[0] = '\0';
@@ -525,7 +108,6 @@ static bool script_validate_regex(wui_tk_str pat, char *err_buf, size_t err_cap)
     regfree(&rx);
     return true;
 #else
-    (void)script_regex_to_ere;
     int depth = 0;
     bool in_cls = false;
     for (size_t i = 0u; i < pat.len; i++) {
@@ -583,7 +165,7 @@ static bool script_regex_search(wui_tk_str pat, const char *line) {
     regfree(&rx);
     return matched == 0;
 #else
-    /* Literal substring fallback on hosts without POSIX regex.h. */
+    /* Windows lacks POSIX <regex.h>, so fall back to literal substring matching. */
     size_t ll = strlen(line);
     if (ll < pat.len) return false;
     for (size_t i = 0u; i + pat.len <= ll; i++) {
@@ -592,10 +174,6 @@ static bool script_regex_search(wui_tk_str pat, const char *line) {
     return false;
 #endif
 }
-
-/* ========================================================================= */
-/* Script Parser Helpers                                                     */
-/* ========================================================================= */
 
 static wui_tk_str script_trim_ws(wui_tk_str s) {
     while (s.len > 0u) {
@@ -628,80 +206,167 @@ static bool script_parse_double(wui_tk_str s, double *out) {
     return true;
 }
 
-static bool script_parse_target_ref(
+static bool script_double_to_float(double v, float *out) {
+    if (!isfinite(v) || fabs(v) > (double)FLT_MAX) {
+        return false;
+    }
+    *out = (float)v;
+    return true;
+}
+
+static bool script_dup_str(wui_tk_arena *arena, wui_tk_str src, wui_tk_str *out) {
+    if (wui_tk_str_is_empty(src)) {
+        *out = wui_tk_str_from(NULL, 0u);
+        return true;
+    }
+    wui_tk_str dup = wui_tk_arena_dup_str(arena, src);
+    if (wui_tk_str_is_empty(dup)) {
+        *out = wui_tk_str_from(NULL, 0u);
+        return false;
+    }
+    *out = dup;
+    return true;
+}
+
+static wui_tk_status script_parse_target_ref(
     wui_tk_arena *arena,
     wui_tk_str arg,
     wui_tk_str *out_name,
     float *out_fx,
     float *out_fy) {
+    *out_name = wui_tk_str_from(NULL, 0u);
     *out_fx = 0.5f;
     *out_fy = 0.5f;
-    size_t at = 0u;
-    if (!wui_tk_str_find_char(arg, '@', &at)) {
-        if (wui_tk_str_is_empty(arg)) return false;
-        *out_name = wui_tk_arena_dup_str(arena, arg);
-        return true;
+    if (wui_tk_str_is_empty(arg)) {
+        return WUI_TK_ERR_VALIDATION;
     }
-    wui_tk_str name = wui_tk_str_slice(arg, 0u, at);
-    wui_tk_str coords = wui_tk_str_slice(arg, at + 1u, arg.len);
-    size_t comma = 0u;
-    if (wui_tk_str_is_empty(name) || !wui_tk_str_find_char(coords, ',', &comma)) {
-        return false;
+
+    /* Split fractional @fx,fy coordinates from the final '@' so leading '@' debug_key selectors
+     * (such as "@ok_btn@0.25,0.5") and names containing '@' remain unambiguous. */
+    size_t last_at = arg.len;
+    for (size_t i = arg.len; i > 0u; i--) {
+        if (arg.data[i - 1u] == '@') {
+            last_at = i - 1u;
+            break;
+        }
     }
-    double fx = 0.0;
-    double fy = 0.0;
-    if (!script_parse_double(wui_tk_str_slice(coords, 0u, comma), &fx) ||
-        !script_parse_double(wui_tk_str_slice(coords, comma + 1u, coords.len), &fy)) {
-        return false;
+
+    if (last_at < arg.len) {
+        wui_tk_str coords = wui_tk_str_slice(arg, last_at + 1u, arg.len);
+        size_t comma = 0u;
+        double fx = 0.0;
+        double fy = 0.0;
+        if (wui_tk_str_find_char(coords, ',', &comma) &&
+            script_parse_double(wui_tk_str_slice(coords, 0u, comma), &fx) &&
+            script_parse_double(wui_tk_str_slice(coords, comma + 1u, coords.len), &fy)) {
+            float fx_f = 0.0f;
+            float fy_f = 0.0f;
+            if (last_at == 0u ||
+                !script_double_to_float(fx, &fx_f) ||
+                !script_double_to_float(fy, &fy_f)) {
+                return WUI_TK_ERR_VALIDATION;
+            }
+            wui_tk_str name = wui_tk_str_slice(arg, 0u, last_at);
+            if (!script_dup_str(arena, name, out_name)) {
+                return WUI_TK_ERR_OUT_OF_MEMORY;
+            }
+            *out_fx = fx_f;
+            *out_fy = fy_f;
+            return WUI_TK_OK;
+        }
+        if (arg.len == 1u) {
+            return WUI_TK_ERR_VALIDATION;
+        }
     }
-    *out_name = wui_tk_arena_dup_str(arena, name);
-    *out_fx = (float)fx;
-    *out_fy = (float)fy;
-    return true;
+
+    if (!script_dup_str(arena, arg, out_name)) {
+        return WUI_TK_ERR_OUT_OF_MEMORY;
+    }
+    return WUI_TK_OK;
 }
 
-static uint32_t script_parse_key(wui_tk_str key_tok, uint32_t *out_mods) {
-    *out_mods = WUI_TK_MOD_NONE;
+static wui_tk_ui_key script_parse_key(
+    wui_tk_str key_tok,
+    uint32_t *out_mods,
+    uint32_t *out_codepoint) {
+    *out_mods = 0u;
+    *out_codepoint = 0u;
+    if (wui_tk_str_is_empty(key_tok)) {
+        return WUI_TK_UI_KEY_NONE;
+    }
+
     size_t pos = 0u;
     wui_tk_str last = key_tok;
     while (pos < key_tok.len) {
         size_t plus = 0u;
         wui_tk_str rem = wui_tk_str_slice(key_tok, pos, key_tok.len);
-        if (!wui_tk_str_find_char(rem, '+', &plus)) {
+        if (!wui_tk_str_find_char(rem, '+', &plus) || plus + 1u >= rem.len) {
             last = rem;
             break;
         }
         wui_tk_str mod = wui_tk_str_slice(rem, 0u, plus);
         if (wui_tk_str_eq_ignore_case(mod, WUI_TK_LIT("ctrl")) ||
             wui_tk_str_eq_ignore_case(mod, WUI_TK_LIT("control"))) {
-            *out_mods |= WUI_TK_MOD_CTRL;
+            *out_mods |= WUI_TK_UI_MOD_CTRL;
         } else if (wui_tk_str_eq_ignore_case(mod, WUI_TK_LIT("shift"))) {
-            *out_mods |= WUI_TK_MOD_SHIFT;
-        } else if (wui_tk_str_eq_ignore_case(mod, WUI_TK_LIT("alt"))) {
-            *out_mods |= WUI_TK_MOD_ALT;
+            *out_mods |= WUI_TK_UI_MOD_SHIFT;
+        } else if (wui_tk_str_eq_ignore_case(mod, WUI_TK_LIT("alt")) ||
+                   wui_tk_str_eq_ignore_case(mod, WUI_TK_LIT("option")) ||
+                   wui_tk_str_eq_ignore_case(mod, WUI_TK_LIT("opt"))) {
+            *out_mods |= WUI_TK_UI_MOD_ALT;
         } else if (wui_tk_str_eq_ignore_case(mod, WUI_TK_LIT("super")) ||
-                   wui_tk_str_eq_ignore_case(mod, WUI_TK_LIT("cmd"))) {
-            *out_mods |= WUI_TK_MOD_SUPER;
+                   wui_tk_str_eq_ignore_case(mod, WUI_TK_LIT("cmd")) ||
+                   wui_tk_str_eq_ignore_case(mod, WUI_TK_LIT("command")) ||
+                   wui_tk_str_eq_ignore_case(mod, WUI_TK_LIT("meta"))) {
+            *out_mods |= WUI_TK_UI_MOD_SUPER;
+        } else {
+            return WUI_TK_UI_KEY_NONE;
         }
         pos += plus + 1u;
     }
 
-    if (wui_tk_str_eq_ignore_case(last, WUI_TK_LIT("left"))) return WUI_TK_KEY_LEFT;
-    if (wui_tk_str_eq_ignore_case(last, WUI_TK_LIT("right"))) return WUI_TK_KEY_RIGHT;
-    if (wui_tk_str_eq_ignore_case(last, WUI_TK_LIT("home"))) return WUI_TK_KEY_HOME;
-    if (wui_tk_str_eq_ignore_case(last, WUI_TK_LIT("end"))) return WUI_TK_KEY_END;
-    if (wui_tk_str_eq_ignore_case(last, WUI_TK_LIT("backspace"))) return WUI_TK_KEY_BACKSPACE;
-    if (wui_tk_str_eq_ignore_case(last, WUI_TK_LIT("delete"))) return WUI_TK_KEY_DELETE;
+    if (wui_tk_str_eq_ignore_case(last, WUI_TK_LIT("left"))) return WUI_TK_UI_KEY_LEFT;
+    if (wui_tk_str_eq_ignore_case(last, WUI_TK_LIT("right"))) return WUI_TK_UI_KEY_RIGHT;
+    if (wui_tk_str_eq_ignore_case(last, WUI_TK_LIT("up"))) return WUI_TK_UI_KEY_UP;
+    if (wui_tk_str_eq_ignore_case(last, WUI_TK_LIT("down"))) return WUI_TK_UI_KEY_DOWN;
+    if (wui_tk_str_eq_ignore_case(last, WUI_TK_LIT("home"))) return WUI_TK_UI_KEY_HOME;
+    if (wui_tk_str_eq_ignore_case(last, WUI_TK_LIT("end"))) return WUI_TK_UI_KEY_END;
+    if (wui_tk_str_eq_ignore_case(last, WUI_TK_LIT("pageup")) ||
+        wui_tk_str_eq_ignore_case(last, WUI_TK_LIT("page_up")) ||
+        wui_tk_str_eq_ignore_case(last, WUI_TK_LIT("pgup"))) {
+        return WUI_TK_UI_KEY_PAGE_UP;
+    }
+    if (wui_tk_str_eq_ignore_case(last, WUI_TK_LIT("pagedown")) ||
+        wui_tk_str_eq_ignore_case(last, WUI_TK_LIT("page_down")) ||
+        wui_tk_str_eq_ignore_case(last, WUI_TK_LIT("pgdn"))) {
+        return WUI_TK_UI_KEY_PAGE_DOWN;
+    }
+    if (wui_tk_str_eq_ignore_case(last, WUI_TK_LIT("backspace")) ||
+        wui_tk_str_eq_ignore_case(last, WUI_TK_LIT("bs"))) {
+        return WUI_TK_UI_KEY_BACKSPACE;
+    }
+    if (wui_tk_str_eq_ignore_case(last, WUI_TK_LIT("delete")) ||
+        wui_tk_str_eq_ignore_case(last, WUI_TK_LIT("del"))) {
+        return WUI_TK_UI_KEY_DELETE;
+    }
+    if (wui_tk_str_eq_ignore_case(last, WUI_TK_LIT("insert")) ||
+        wui_tk_str_eq_ignore_case(last, WUI_TK_LIT("ins"))) {
+        return WUI_TK_UI_KEY_INSERT;
+    }
     if (wui_tk_str_eq_ignore_case(last, WUI_TK_LIT("return")) ||
-        wui_tk_str_eq_ignore_case(last, WUI_TK_LIT("enter"))) return WUI_TK_KEY_RETURN;
+        wui_tk_str_eq_ignore_case(last, WUI_TK_LIT("enter"))) {
+        return WUI_TK_UI_KEY_ENTER;
+    }
     if (wui_tk_str_eq_ignore_case(last, WUI_TK_LIT("escape")) ||
-        wui_tk_str_eq_ignore_case(last, WUI_TK_LIT("esc"))) return WUI_TK_KEY_ESCAPE;
-    if (wui_tk_str_eq_ignore_case(last, WUI_TK_LIT("tab"))) return WUI_TK_KEY_TAB;
-    if (wui_tk_str_eq_ignore_case(last, WUI_TK_LIT("space"))) return (uint32_t)' ';
-    if (wui_tk_str_eq_ignore_case(last, WUI_TK_LIT("up"))) return 0x100u;
-    if (wui_tk_str_eq_ignore_case(last, WUI_TK_LIT("down"))) return 0x101u;
-    if (wui_tk_str_eq_ignore_case(last, WUI_TK_LIT("pageup"))) return WUI_TK_KEY_PAGE_UP;
-    if (wui_tk_str_eq_ignore_case(last, WUI_TK_LIT("pagedown"))) return WUI_TK_KEY_PAGE_DOWN;
+        wui_tk_str_eq_ignore_case(last, WUI_TK_LIT("esc"))) {
+        return WUI_TK_UI_KEY_ESCAPE;
+    }
+    if (wui_tk_str_eq_ignore_case(last, WUI_TK_LIT("tab"))) return WUI_TK_UI_KEY_TAB;
+    if (wui_tk_str_eq_ignore_case(last, WUI_TK_LIT("menu"))) return WUI_TK_UI_KEY_MENU;
+    if (wui_tk_str_eq_ignore_case(last, WUI_TK_LIT("space"))) {
+        *out_codepoint = (uint32_t)' ';
+        return WUI_TK_UI_KEY_CHAR;
+    }
     if (last.len >= 2u && last.len <= 3u && (last.data[0] == 'f' || last.data[0] == 'F')) {
         uint32_t fn = 0u;
         bool digits = true;
@@ -713,14 +378,27 @@ static uint32_t script_parse_key(wui_tk_str key_tok, uint32_t *out_mods) {
             }
             fn = fn * 10u + (uint32_t)(ch - '0');
         }
-        if (digits && fn >= 1u && fn <= 12u) {
-            return WUI_TK_KEY_F1 + (fn - 1u);
+        if (digits && fn >= 1u && fn <= 35u) {
+            return (wui_tk_ui_key)(WUI_TK_UI_KEY_F1 + (fn - 1u));
         }
     }
     if (last.len == 1u) {
-        return (uint32_t)tolower((unsigned char)last.data[0]);
+        unsigned char ch = (unsigned char)last.data[0];
+        if (ch >= 0x20u && ch < 0x7fu) {
+            *out_codepoint = (uint32_t)tolower(ch);
+            return WUI_TK_UI_KEY_CHAR;
+        }
+        return WUI_TK_UI_KEY_NONE;
     }
-    return WUI_TK_KEY_NONE;
+    if (last.len <= (size_t)WUI_TK_UTF8_MAX_BYTES) {
+        uint32_t cp = 0u;
+        int consumed = wui_tk_utf8_decode_one(last, &cp);
+        if (consumed > 0 && (size_t)consumed == last.len && cp >= 0x20u && cp != 0x7fu) {
+            *out_codepoint = cp;
+            return WUI_TK_UI_KEY_CHAR;
+        }
+    }
+    return WUI_TK_UI_KEY_NONE;
 }
 
 static size_t script_tokenize_ws(wui_tk_str line, wui_tk_str *out_toks, size_t max_toks) {
@@ -740,6 +418,20 @@ static size_t script_tokenize_ws(wui_tk_str line, wui_tk_str *out_toks, size_t m
     return count;
 }
 
+static wui_tk_str script_strip_inline_comment(wui_tk_str line) {
+    /* Inline comments require whitespace before '#' and whitespace or '#' immediately after,
+     * preserving '#id' widget selectors and bare '#' key tokens. */
+    for (size_t i = 1u; i < line.len; i++) {
+        if (line.data[i] == '#' &&
+            (line.data[i - 1u] == ' ' || line.data[i - 1u] == '\t') &&
+            i + 1u < line.len &&
+            (line.data[i + 1u] == ' ' || line.data[i + 1u] == '\t' || line.data[i + 1u] == '#')) {
+            return script_trim_ws(wui_tk_str_slice(line, 0u, i));
+        }
+    }
+    return line;
+}
+
 static wui_tk_status script_fail_parse(
     wui_tk_script *script,
     wui_tk_str *out_error,
@@ -748,9 +440,13 @@ static wui_tk_status script_fail_parse(
     if (out_error) {
         char buf[320];
         int n = snprintf(buf, sizeof(buf), "Input script line %d: %s", line_no, msg);
+        size_t len = 0u;
         if (n > 0) {
-            *out_error = wui_tk_arena_dup_str(&script->arena, wui_tk_str_from(buf, (size_t)n));
+            len = (size_t)n >= sizeof(buf) ? (sizeof(buf) - 1u) : (size_t)n;
         }
+        *out_error = len > 0u
+            ? wui_tk_arena_dup_str(&script->arena, wui_tk_str_from(buf, len))
+            : wui_tk_str_from(NULL, 0u);
     }
     return WUI_TK_ERR_VALIDATION;
 }
@@ -764,15 +460,29 @@ wui_tk_status wui_tk_script_parse(
     }
     memset(out_script, 0, sizeof(*out_script));
     if (out_error) *out_error = wui_tk_str_from(NULL, 0u);
+    if (wui_tk_str_is_empty(text)) {
+        text = wui_tk_str_from(NULL, 0u);
+    }
 
     wui_tk_status st = wui_tk_arena_init(&out_script->arena, 8u * 1024u);
     if (st != WUI_TK_OK) {
         return st;
     }
 
+    size_t max_cmds = SIZE_MAX / sizeof(wui_tk_script_cmd);
     size_t line_cap = 16u;
     for (size_t i = 0u; i < text.len; i++) {
-        if (text.data[i] == '\n') line_cap++;
+        if (text.data[i] == '\n') {
+            if (line_cap >= max_cmds) {
+                wui_tk_script_destroy(out_script);
+                return WUI_TK_ERR_OUT_OF_MEMORY;
+            }
+            line_cap++;
+        }
+    }
+    if (line_cap > max_cmds) {
+        wui_tk_script_destroy(out_script);
+        return WUI_TK_ERR_OUT_OF_MEMORY;
     }
     out_script->commands = (wui_tk_script_cmd *)wui_tk_arena_alloc_zero(
         &out_script->arena, line_cap * sizeof(wui_tk_script_cmd), 8u);
@@ -793,7 +503,7 @@ wui_tk_status wui_tk_script_parse(
         line_no++;
 
         wui_tk_str line = script_trim_ws(raw);
-        if (wui_tk_str_is_empty(line)) {
+        if (wui_tk_str_is_empty(line) || line.data[0] == '#') {
             continue;
         }
         size_t wend = 0u;
@@ -803,18 +513,15 @@ wui_tk_status wui_tk_script_parse(
         wui_tk_str word = wui_tk_str_slice(line, 0u, wend);
 
         if (!wui_tk_str_eq(word, WUI_TK_LIT("type"))) {
-            size_t comment_pos = 0u;
-            if (wui_tk_str_find_char(line, '#', &comment_pos)) {
-                line = script_trim_ws(wui_tk_str_slice(line, 0u, comment_pos));
-                if (wui_tk_str_is_empty(line)) {
-                    continue;
-                }
-                wend = 0u;
-                while (wend < line.len && line.data[wend] != ' ' && line.data[wend] != '\t') {
-                    wend++;
-                }
-                word = wui_tk_str_slice(line, 0u, wend);
+            line = script_strip_inline_comment(line);
+            if (wui_tk_str_is_empty(line)) {
+                continue;
             }
+            wend = 0u;
+            while (wend < line.len && line.data[wend] != ' ' && line.data[wend] != '\t') {
+                wend++;
+            }
+            word = wui_tk_str_slice(line, 0u, wend);
         }
 
         wui_tk_str rest = script_trim_ws(wui_tk_str_slice(line, word.len, line.len));
@@ -877,7 +584,12 @@ wui_tk_status wui_tk_script_parse(
                    wui_tk_str_eq(word, WUI_TK_LIT("hover"))) {
             bool is_drag = wui_tk_str_eq(word, WUI_TK_LIT("drag"));
             size_t expect = is_drag ? 4u : 2u;
-            if (!all_numeric || nargs != expect) {
+            float coords[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+            bool coords_ok = all_numeric && nargs == expect;
+            for (size_t i = 0u; coords_ok && i < expect; i++) {
+                coords_ok = script_double_to_float(nums[i], &coords[i]);
+            }
+            if (!coords_ok) {
                 return script_fail_parse(
                     out_script, out_error, line_no,
                     is_drag ? "expected X Y X2 Y2" : "expected X Y");
@@ -887,22 +599,29 @@ wui_tk_status wui_tk_script_parse(
                    : (wui_tk_str_eq(word, WUI_TK_LIT("doubleclick")) ? WUI_TK_SCRIPT_DOUBLE_CLICK
                       : (wui_tk_str_eq(word, WUI_TK_LIT("rightclick")) ? WUI_TK_SCRIPT_RIGHT_CLICK
                          : WUI_TK_SCRIPT_CLICK)));
-            cmd->x = (float)nums[0];
-            cmd->y = (float)nums[1];
+            cmd->x = coords[0];
+            cmd->y = coords[1];
             if (is_drag) {
-                cmd->x2 = (float)nums[2];
-                cmd->y2 = (float)nums[3];
+                cmd->x2 = coords[2];
+                cmd->y2 = coords[3];
             }
         } else if (wui_tk_str_eq(word, WUI_TK_LIT("wheel"))) {
-            if (!all_numeric || nargs != 3u || nums[2] == 0.0) {
+            float wx = 0.0f;
+            float wy = 0.0f;
+            float wdy = 0.0f;
+            if (!all_numeric || nargs != 3u ||
+                !script_double_to_float(nums[0], &wx) ||
+                !script_double_to_float(nums[1], &wy) ||
+                !script_double_to_float(nums[2], &wdy) ||
+                wdy == 0.0f) {
                 return script_fail_parse(
                     out_script, out_error, line_no,
                     "expected X Y DY, where DY is a nonzero number of wheel notches");
             }
             cmd->kind = WUI_TK_SCRIPT_WHEEL;
-            cmd->x = (float)nums[0];
-            cmd->y = (float)nums[1];
-            cmd->wheel_y = (float)nums[2];
+            cmd->x = wx;
+            cmd->y = wy;
+            cmd->wheel_y = wdy;
         } else if (wui_tk_str_eq(word, WUI_TK_LIT("drop")) ||
                    wui_tk_str_eq(word, WUI_TK_LIT("file-dialog"))) {
             if (nargs == 0u) {
@@ -913,9 +632,15 @@ wui_tk_status wui_tk_script_parse(
                 : WUI_TK_SCRIPT_FILE_DIALOG;
             wui_tk_str *paths = (wui_tk_str *)wui_tk_arena_alloc_zero(
                 &out_script->arena, nargs * sizeof(wui_tk_str), 8u);
-            if (!paths) return WUI_TK_ERR_OUT_OF_MEMORY;
+            if (!paths) {
+                wui_tk_script_destroy(out_script);
+                return WUI_TK_ERR_OUT_OF_MEMORY;
+            }
             for (size_t i = 0u; i < nargs; i++) {
-                paths[i] = wui_tk_arena_dup_str(&out_script->arena, args[i]);
+                if (!script_dup_str(&out_script->arena, args[i], &paths[i])) {
+                    wui_tk_script_destroy(out_script);
+                    return WUI_TK_ERR_OUT_OF_MEMORY;
+                }
             }
             cmd->paths = paths;
             cmd->path_count = nargs;
@@ -924,11 +649,20 @@ wui_tk_status wui_tk_script_parse(
                 return script_fail_parse(out_script, out_error, line_no, "expected a key name");
             }
             cmd->kind = WUI_TK_SCRIPT_KEY;
-            cmd->text = wui_tk_arena_dup_str(&out_script->arena, args[0]);
-            cmd->keycode = script_parse_key(args[0], &cmd->mods);
+            cmd->key = script_parse_key(args[0], &cmd->mods, &cmd->codepoint);
+            if (cmd->key == WUI_TK_UI_KEY_NONE) {
+                return script_fail_parse(out_script, out_error, line_no, "unknown key name");
+            }
+            if (!script_dup_str(&out_script->arena, args[0], &cmd->text)) {
+                wui_tk_script_destroy(out_script);
+                return WUI_TK_ERR_OUT_OF_MEMORY;
+            }
         } else if (wui_tk_str_eq(word, WUI_TK_LIT("type"))) {
             cmd->kind = WUI_TK_SCRIPT_TYPE;
-            cmd->text = wui_tk_arena_dup_str(&out_script->arena, rest);
+            if (!script_dup_str(&out_script->arena, rest, &cmd->text)) {
+                wui_tk_script_destroy(out_script);
+                return WUI_TK_ERR_OUT_OF_MEMORY;
+            }
         } else if (wui_tk_str_eq(word, WUI_TK_LIT("screenshot")) ||
                    wui_tk_str_eq(word, WUI_TK_LIT("failure-screenshot"))) {
             if (nargs != 1u) {
@@ -937,23 +671,32 @@ wui_tk_status wui_tk_script_parse(
             bool is_fail = wui_tk_str_eq(word, WUI_TK_LIT("failure-screenshot"));
             cmd->kind = is_fail ? WUI_TK_SCRIPT_FAILURE_SCREENSHOT : WUI_TK_SCRIPT_SCREENSHOT;
             wui_tk_str *paths = (wui_tk_str *)wui_tk_arena_alloc_zero(&out_script->arena, sizeof(wui_tk_str), 8u);
-            if (!paths) return WUI_TK_ERR_OUT_OF_MEMORY;
-            paths[0] = wui_tk_arena_dup_str(&out_script->arena, args[0]);
+            if (!paths) {
+                wui_tk_script_destroy(out_script);
+                return WUI_TK_ERR_OUT_OF_MEMORY;
+            }
+            if (!script_dup_str(&out_script->arena, args[0], &paths[0])) {
+                wui_tk_script_destroy(out_script);
+                return WUI_TK_ERR_OUT_OF_MEMORY;
+            }
             cmd->paths = paths;
             cmd->path_count = 1u;
             cmd->text = paths[0];
-        } else if (wui_tk_str_eq(word, WUI_TK_LIT("audit-centering")) ||
-                   wui_tk_str_eq(word, WUI_TK_LIT("audit-buttons"))) {
+        } else if (wui_tk_str_eq(word, WUI_TK_LIT("audit-centering"))) {
             if (nargs > 1u) {
                 return script_fail_parse(out_script, out_error, line_no, "expected at most one path");
             }
-            cmd->kind = wui_tk_str_eq(word, WUI_TK_LIT("audit-centering"))
-                ? WUI_TK_SCRIPT_AUDIT_CENTERING
-                : WUI_TK_SCRIPT_AUDIT_BUTTONS;
+            cmd->kind = WUI_TK_SCRIPT_AUDIT_CENTERING;
             if (nargs == 1u) {
                 wui_tk_str *paths = (wui_tk_str *)wui_tk_arena_alloc_zero(&out_script->arena, sizeof(wui_tk_str), 8u);
-                if (!paths) return WUI_TK_ERR_OUT_OF_MEMORY;
-                paths[0] = wui_tk_arena_dup_str(&out_script->arena, args[0]);
+                if (!paths) {
+                    wui_tk_script_destroy(out_script);
+                    return WUI_TK_ERR_OUT_OF_MEMORY;
+                }
+                if (!script_dup_str(&out_script->arena, args[0], &paths[0])) {
+                    wui_tk_script_destroy(out_script);
+                    return WUI_TK_ERR_OUT_OF_MEMORY;
+                }
                 cmd->paths = paths;
                 cmd->path_count = 1u;
                 cmd->text = paths[0];
@@ -982,8 +725,18 @@ wui_tk_status wui_tk_script_parse(
                     nargs--;
                 }
             }
-            if (nargs != 1u ||
-                !script_parse_target_ref(&out_script->arena, args[0], &cmd->target, &cmd->x, &cmd->y)) {
+            if (nargs != 1u) {
+                return script_fail_parse(
+                    out_script, out_error, line_no,
+                    "expected TARGET [TIMEOUT], where TARGET is NAME or NAME@FX,FY");
+            }
+            wui_tk_status tgt_st = script_parse_target_ref(
+                &out_script->arena, args[0], &cmd->target, &cmd->x, &cmd->y);
+            if (tgt_st == WUI_TK_ERR_OUT_OF_MEMORY) {
+                wui_tk_script_destroy(out_script);
+                return WUI_TK_ERR_OUT_OF_MEMORY;
+            }
+            if (tgt_st != WUI_TK_OK) {
                 return script_fail_parse(
                     out_script, out_error, line_no,
                     "expected TARGET [TIMEOUT], where TARGET is NAME or NAME@FX,FY");
@@ -1003,15 +756,28 @@ wui_tk_status wui_tk_script_parse(
                 }
             }
             double dy = 0.0;
+            float dy_f = 0.0f;
             if (nargs != 2u ||
-                !script_parse_target_ref(&out_script->arena, args[0], &cmd->target, &cmd->x, &cmd->y) ||
-                !script_parse_double(args[1], &dy) || dy == 0.0) {
+                !script_parse_double(args[1], &dy) ||
+                !script_double_to_float(dy, &dy_f) ||
+                dy_f == 0.0f) {
+                return script_fail_parse(
+                    out_script, out_error, line_no,
+                    "expected TARGET DY [TIMEOUT], where TARGET is NAME or NAME@FX,FY and DY is a nonzero number of wheel notches");
+            }
+            wui_tk_status tgt_st = script_parse_target_ref(
+                &out_script->arena, args[0], &cmd->target, &cmd->x, &cmd->y);
+            if (tgt_st == WUI_TK_ERR_OUT_OF_MEMORY) {
+                wui_tk_script_destroy(out_script);
+                return WUI_TK_ERR_OUT_OF_MEMORY;
+            }
+            if (tgt_st != WUI_TK_OK) {
                 return script_fail_parse(
                     out_script, out_error, line_no,
                     "expected TARGET DY [TIMEOUT], where TARGET is NAME or NAME@FX,FY and DY is a nonzero number of wheel notches");
             }
             cmd->kind = WUI_TK_SCRIPT_WHEEL_TARGET;
-            cmd->wheel_y = (float)dy;
+            cmd->wheel_y = dy_f;
         } else if (wui_tk_str_eq(word, WUI_TK_LIT("drag-target"))) {
             cmd->seconds = 15.0;
             if (nargs > 2u) {
@@ -1021,9 +787,29 @@ wui_tk_status wui_tk_script_parse(
                     nargs--;
                 }
             }
-            if (nargs != 2u ||
-                !script_parse_target_ref(&out_script->arena, args[0], &cmd->target, &cmd->x, &cmd->y) ||
-                !script_parse_target_ref(&out_script->arena, args[1], &cmd->target2, &cmd->x2, &cmd->y2)) {
+            if (nargs != 2u) {
+                return script_fail_parse(
+                    out_script, out_error, line_no,
+                    "expected TARGET TARGET2 [TIMEOUT], where each TARGET is NAME or NAME@FX,FY");
+            }
+            wui_tk_status t1_st = script_parse_target_ref(
+                &out_script->arena, args[0], &cmd->target, &cmd->x, &cmd->y);
+            if (t1_st == WUI_TK_ERR_OUT_OF_MEMORY) {
+                wui_tk_script_destroy(out_script);
+                return WUI_TK_ERR_OUT_OF_MEMORY;
+            }
+            if (t1_st != WUI_TK_OK) {
+                return script_fail_parse(
+                    out_script, out_error, line_no,
+                    "expected TARGET TARGET2 [TIMEOUT], where each TARGET is NAME or NAME@FX,FY");
+            }
+            wui_tk_status t2_st = script_parse_target_ref(
+                &out_script->arena, args[1], &cmd->target2, &cmd->x2, &cmd->y2);
+            if (t2_st == WUI_TK_ERR_OUT_OF_MEMORY) {
+                wui_tk_script_destroy(out_script);
+                return WUI_TK_ERR_OUT_OF_MEMORY;
+            }
+            if (t2_st != WUI_TK_OK) {
                 return script_fail_parse(
                     out_script, out_error, line_no,
                     "expected TARGET TARGET2 [TIMEOUT], where each TARGET is NAME or NAME@FX,FY");
@@ -1054,9 +840,12 @@ wui_tk_status wui_tk_script_parse(
                 }
             }
             cmd->seconds = timeout;
-            cmd->text = wui_tk_arena_dup_str(&out_script->arena, pat);
-            if (wui_tk_str_is_empty(cmd->text)) {
+            if (wui_tk_str_is_empty(pat)) {
                 return script_fail_parse(out_script, out_error, line_no, "expected a regular expression");
+            }
+            if (!script_dup_str(&out_script->arena, pat, &cmd->text)) {
+                wui_tk_script_destroy(out_script);
+                return WUI_TK_ERR_OUT_OF_MEMORY;
             }
             char rx_err[192];
             if (!script_validate_regex(cmd->text, rx_err, sizeof(rx_err))) {
@@ -1064,22 +853,10 @@ wui_tk_status wui_tk_script_parse(
                 snprintf(msg, sizeof(msg), "invalid regular expression: %s", rx_err);
                 return script_fail_parse(out_script, out_error, line_no, msg);
             }
-        } else if (wui_tk_str_eq(word, WUI_TK_LIT("expect-playing"))) {
-            double seconds = 0.0;
-            double stall = 1.0;
-            if (nargs == 0u || nargs > 2u || !all_numeric ||
-                !(nums[0] > 0.0) || (nargs == 2u && !(nums[1] > 0.0))) {
-                return script_fail_parse(
-                    out_script, out_error, line_no, "expected SECONDS [STALL], both positive");
-            }
-            seconds = nums[0];
-            if (nargs == 2u) stall = nums[1];
-            cmd->kind = WUI_TK_SCRIPT_EXPECT_PLAYING;
-            cmd->seconds = seconds;
-            cmd->limit = stall;
         } else {
             char msg[160];
-            snprintf(msg, sizeof(msg), "unknown command \"%.*s\"", (int)word.len, word.data);
+            size_t shown = word.len > 128u ? 128u : word.len;
+            snprintf(msg, sizeof(msg), "unknown command \"%.*s\"", (int)shown, word.data);
             return script_fail_parse(out_script, out_error, line_no, msg);
         }
 
@@ -1123,6 +900,40 @@ void wui_tk_script_runner_destroy(wui_tk_script_runner *runner) {
     memset(runner, 0, sizeof(*runner));
 }
 
+wui_tk_status wui_tk_script_runner_push_log(
+    wui_tk_script_runner *runner,
+    wui_tk_str line) {
+    if (!runner) {
+        return WUI_TK_ERR_INVALID_ARG;
+    }
+    if (wui_tk_str_is_empty(line)) {
+        return WUI_TK_OK;
+    }
+    if (line.len >= SIZE_MAX) {
+        return WUI_TK_ERR_OUT_OF_MEMORY;
+    }
+    if (runner->captured_log_count == runner->captured_log_cap) {
+        size_t next_cap = runner->captured_log_cap > 0u ? runner->captured_log_cap * 2u : 64u;
+        if (next_cap < runner->captured_log_cap || next_cap > SIZE_MAX / sizeof(char *)) {
+            return WUI_TK_ERR_OUT_OF_MEMORY;
+        }
+        char **grown = (char **)realloc(runner->captured_logs, next_cap * sizeof(char *));
+        if (!grown) {
+            return WUI_TK_ERR_OUT_OF_MEMORY;
+        }
+        runner->captured_logs = grown;
+        runner->captured_log_cap = next_cap;
+    }
+    char *copy = (char *)malloc(line.len + 1u);
+    if (!copy) {
+        return WUI_TK_ERR_OUT_OF_MEMORY;
+    }
+    memcpy(copy, line.data, line.len);
+    copy[line.len] = '\0';
+    runner->captured_logs[runner->captured_log_count++] = copy;
+    return WUI_TK_OK;
+}
+
 static void runner_advance(wui_tk_script_runner *r) {
     r->next_index++;
     r->phase = 0;
@@ -1130,22 +941,67 @@ static void runner_advance(wui_tk_script_runner *r) {
     r->wait_start_sec = -1.0;
     r->idle_since_sec = -1.0;
     r->is_aimed = 0u;
-    r->hover_frames = 0;
-    r->hover_steps = 0;
-    wui_tk_script_targets_request(wui_tk_str_from(NULL, 0u));
 }
 
-static void runner_fill_input(const wui_tk_script_runner *r, double now_sec, wui_tk_imm_input *out) {
-    if (!out) return;
-    memset(out, 0, sizeof(*out));
-    out->mouse_pos = r->mouse_pos;
-    for (int i = 0; i < WUI_TK_MOUSE_COUNT; i++) {
-        out->mouse_down[i] = r->mouse_down[i];
+static uint64_t runner_time_ms(double now_seconds) {
+    if (!(now_seconds > 0.0) || !isfinite(now_seconds)) {
+        return 0u;
     }
-    if (r->alt_held) {
-        out->mods |= WUI_TK_MOD_ALT;
+    double ms = floor(now_seconds * 1000.0 + 0.5);
+    if (ms >= (double)UINT64_MAX) {
+        return UINT64_MAX;
     }
-    out->now_ms = now_sec >= 0.0 ? (uint32_t)(now_sec * 1000.0) : 0u;
+    return (uint64_t)ms;
+}
+
+static int32_t runner_floor_to_i32(float v) {
+    /* (float)INT32_MAX rounds up to 2^31 (2147483648.0f), so saturate at +-2^31 before casting. */
+    if (v >= 2147483648.0f) {
+        return INT32_MAX;
+    }
+    if (v <= -2147483648.0f) {
+        return INT32_MIN;
+    }
+    if (!isfinite(v)) {
+        return 0;
+    }
+    return (int32_t)floorf(v);
+}
+
+static int32_t runner_round_to_i32(float v) {
+    if (v >= 2147483648.0f) {
+        return INT32_MAX;
+    }
+    if (v <= -2147483648.0f) {
+        return INT32_MIN;
+    }
+    if (!isfinite(v)) {
+        return 0;
+    }
+    double r = round((double)v);
+    if (r >= (double)INT32_MAX) {
+        return INT32_MAX;
+    }
+    if (r <= (double)INT32_MIN) {
+        return INT32_MIN;
+    }
+    return (int32_t)r;
+}
+
+static wui_tk_vec2i runner_pos_i(wui_tk_vec2f p) {
+    return wui_tk_vec2i_make(runner_floor_to_i32(p.x), runner_floor_to_i32(p.y));
+}
+
+static void runner_dispatch_event(
+    wui_tk_surface *surface,
+    const wui_tk_script_host *host,
+    const wui_tk_ui_event *ev) {
+    if (host && host->on_event) {
+        host->on_event(host->userdata, ev);
+    }
+    if (surface) {
+        (void)wui_tk_surface_dispatch(surface, ev);
+    }
 }
 
 static bool runner_fail(
@@ -1155,12 +1011,9 @@ static bool runner_fail(
     const wui_tk_script_host *host) {
     r->failed = 1u;
     r->failure_line = cmd ? cmd->line : 0;
-    if (reason) {
-        r->failure_reason = WUI_TK_LIT("");
-        (void)r->failure_reason;
-    }
+    r->failure_reason = reason ? wui_tk_cstr(reason) : WUI_TK_LIT("");
     if (host && host->on_failure && reason) {
-        host->on_failure(host->userdata, r->failure_line, wui_tk_cstr(reason));
+        host->on_failure(host->userdata, r->failure_line, r->failure_reason);
     }
     if (!wui_tk_str_is_empty(r->failure_screenshot) && host && host->on_screenshot) {
         host->on_screenshot(host->userdata, r->failure_screenshot);
@@ -1177,83 +1030,299 @@ static bool runner_is_own_script_log(const char *line) {
 }
 
 static void runner_collect_logs(wui_tk_script_runner *r, const wui_tk_script_host *host) {
-    if (host && host->take_logs) {
-        wui_tk_arena scratch = {0};
-        if (wui_tk_arena_init(&scratch, 4096u) == WUI_TK_OK) {
-            wui_tk_str *lines = NULL;
-            size_t count = 0u;
-            if (host->take_logs(host->userdata, &scratch, &lines, &count)) {
-                for (size_t i = 0u; i < count; i++) {
-                    if (r->captured_log_count + 1u > r->captured_log_cap) {
-                        size_t nc = r->captured_log_cap > 0u ? r->captured_log_cap * 2u : 64u;
-                        char **nx = (char **)realloc(r->captured_logs, nc * sizeof(char *));
-                        if (!nx) break;
-                        r->captured_logs = nx;
-                        r->captured_log_cap = nc;
-                    }
-                    char *c = (char *)malloc(lines[i].len + 1u);
-                    if (c) {
-                        if (lines[i].len > 0u && lines[i].data) {
-                            memcpy(c, lines[i].data, lines[i].len);
-                        }
-                        c[lines[i].len] = '\0';
-                        r->captured_logs[r->captured_log_count++] = c;
-                    }
-                }
-            }
-            wui_tk_arena_destroy(&scratch);
-        }
+    if (!host || !host->take_logs) {
         return;
     }
-
-    script_lock();
-    if (g_log_count > 0u) {
-        for (uint32_t i = 0u; i < g_log_count; i++) {
-            if (r->captured_log_count + 1u > r->captured_log_cap) {
-                size_t nc = r->captured_log_cap > 0u ? r->captured_log_cap * 2u : 64u;
-                char **nx = (char **)realloc(r->captured_logs, nc * sizeof(char *));
-                if (!nx) break;
-                r->captured_logs = nx;
-                r->captured_log_cap = nc;
-            }
-            r->captured_logs[r->captured_log_count++] = g_log_lines[i];
-            g_log_lines[i] = NULL;
-        }
-        g_log_count = 0u;
+    wui_tk_arena scratch = {0};
+    if (wui_tk_arena_init(&scratch, 4096u) != WUI_TK_OK) {
+        return;
     }
-    script_unlock();
+    wui_tk_str *lines = NULL;
+    size_t count = 0u;
+    if (host->take_logs(host->userdata, &scratch, &lines, &count) && lines && count > 0u) {
+        for (size_t i = 0u; i < count; i++) {
+            if (wui_tk_script_runner_push_log(r, lines[i]) != WUI_TK_OK) {
+                break;
+            }
+        }
+    }
+    wui_tk_arena_destroy(&scratch);
+}
+
+static bool script_str_eq_cstr(wui_tk_str s, const char *cstr) {
+    if (!cstr || wui_tk_str_is_empty(s)) {
+        return false;
+    }
+    return strlen(cstr) == s.len && memcmp(cstr, s.data, s.len) == 0;
+}
+
+static bool script_class_matches(const char *style_class, wui_tk_str needle) {
+    if (!style_class || wui_tk_str_is_empty(needle)) {
+        return false;
+    }
+    if (script_str_eq_cstr(needle, style_class)) {
+        return true;
+    }
+    const char *p = style_class;
+    while (*p) {
+        while (*p == ' ' || *p == '\t') {
+            p++;
+        }
+        const char *start = p;
+        while (*p && *p != ' ' && *p != '\t') {
+            p++;
+        }
+        size_t len = (size_t)(p - start);
+        if (len == needle.len && memcmp(start, needle.data, len) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static const char *script_widget_accessible_name(const wui_tk_widget *w) {
+    if (!w) {
+        return NULL;
+    }
+    if (w->impl.accessible_name && w->impl.accessible_name[0] != '\0') {
+        return w->impl.accessible_name;
+    }
+    if (!w->impl.accessibility_ignored && w->ops && w->ops->accessibility) {
+        wui_tk_accessibility_node_spec spec = {0};
+        if (w->ops->accessibility(w, &spec) && spec.name && spec.name[0] != '\0') {
+            return spec.name;
+        }
+    }
+    return NULL;
+}
+
+typedef enum script_match_mode {
+    SCRIPT_MATCH_DEBUG_KEY = 0,
+    SCRIPT_MATCH_STYLE_ID = 1,
+    SCRIPT_MATCH_STYLE_CLASS = 2,
+    SCRIPT_MATCH_ACCESSIBLE_NAME = 3
+} script_match_mode;
+
+static bool script_widget_matches(
+    const wui_tk_widget *w,
+    script_match_mode mode,
+    wui_tk_str needle) {
+    if (!wui_tk_widget_visible(w) || wui_tk_rect2i_is_empty(wui_tk_widget_bounds(w))) {
+        return false;
+    }
+    switch (mode) {
+    case SCRIPT_MATCH_DEBUG_KEY:
+        return script_str_eq_cstr(needle, w->impl.debug_key);
+    case SCRIPT_MATCH_STYLE_ID:
+        return script_str_eq_cstr(needle, w->impl.style_id);
+    case SCRIPT_MATCH_STYLE_CLASS:
+        return script_class_matches(w->impl.style_class, needle);
+    case SCRIPT_MATCH_ACCESSIBLE_NAME:
+        return script_str_eq_cstr(needle, script_widget_accessible_name(w));
+    default:
+        return false;
+    }
+}
+
+static const wui_tk_widget *script_find_in_tree(
+    const wui_tk_widget *w,
+    script_match_mode mode,
+    wui_tk_str needle) {
+    if (!w || w->impl.destroyed || w->impl.hidden) {
+        return NULL;
+    }
+    if (script_widget_matches(w, mode, needle)) {
+        return w;
+    }
+    for (const wui_tk_widget *c = w->first_child; c; c = c->next_sibling) {
+        const wui_tk_widget *hit = script_find_in_tree(c, mode, needle);
+        if (hit) {
+            return hit;
+        }
+    }
+    return NULL;
+}
+
+static const wui_tk_widget *script_find_plain_in_tree(
+    const wui_tk_widget *top,
+    wui_tk_str name) {
+    if (!top) {
+        return NULL;
+    }
+    const wui_tk_widget *hit = script_find_in_tree(top, SCRIPT_MATCH_DEBUG_KEY, name);
+    if (hit) return hit;
+    hit = script_find_in_tree(top, SCRIPT_MATCH_STYLE_ID, name);
+    if (hit) return hit;
+    return script_find_in_tree(top, SCRIPT_MATCH_ACCESSIBLE_NAME, name);
+}
+
+static const wui_tk_widget *script_find_via_debug_selector(
+    wui_tk_surface *surface,
+    wui_tk_str selector) {
+    const wui_tk_widget *root = wui_tk_surface_root(surface);
+    if (!root || wui_tk_str_is_empty(selector)) {
+        return NULL;
+    }
+    char stack_buf[256];
+    char *heap_buf = NULL;
+    const char *cstr = stack_buf;
+    if (selector.len < sizeof(stack_buf)) {
+        memcpy(stack_buf, selector.data, selector.len);
+        stack_buf[selector.len] = '\0';
+    } else {
+        if (selector.len >= SIZE_MAX) {
+            return NULL;
+        }
+        heap_buf = (char *)malloc(selector.len + 1u);
+        if (!heap_buf) {
+            return NULL;
+        }
+        memcpy(heap_buf, selector.data, selector.len);
+        heap_buf[selector.len] = '\0';
+        cstr = heap_buf;
+    }
+    const wui_tk_widget *hit = wui_tk_debug_find(root, cstr);
+    free(heap_buf);
+    if (!hit || !wui_tk_widget_visible(hit) || wui_tk_rect2i_is_empty(wui_tk_widget_bounds(hit))) {
+        return NULL;
+    }
+    return hit;
+}
+
+static bool runner_resolve_surface_target(
+    wui_tk_surface *surface,
+    wui_tk_str name,
+    wui_tk_script_target *out_target) {
+    if (!surface || wui_tk_str_is_empty(name)) {
+        return false;
+    }
+    /* Ensure layout and bounds reflect pending widget or viewport mutations before lookup. */
+    wui_tk_surface_prepare(surface);
+
+    const wui_tk_widget *hit = NULL;
+    char prefix = name.data[0];
+    if (prefix == '/' || prefix == '~') {
+        hit = script_find_via_debug_selector(surface, name);
+    } else if (prefix == '#' || prefix == '.' || prefix == '@') {
+        wui_tk_str body = wui_tk_str_slice(name, 1u, name.len);
+        if (!wui_tk_str_is_empty(body)) {
+            script_match_mode mode = (prefix == '#') ? SCRIPT_MATCH_STYLE_ID
+                : (prefix == '.' ? SCRIPT_MATCH_STYLE_CLASS : SCRIPT_MATCH_DEBUG_KEY);
+            for (size_t i = wui_tk_surface_overlay_count(surface); i > 0u && !hit; i--) {
+                hit = script_find_in_tree(wui_tk_surface_overlay_at(surface, i - 1u), mode, body);
+            }
+            if (!hit) {
+                hit = script_find_in_tree(wui_tk_surface_root(surface), mode, body);
+            }
+        }
+    } else {
+        for (size_t i = wui_tk_surface_overlay_count(surface); i > 0u && !hit; i--) {
+            hit = script_find_plain_in_tree(wui_tk_surface_overlay_at(surface, i - 1u), name);
+        }
+        if (!hit) {
+            hit = script_find_plain_in_tree(wui_tk_surface_root(surface), name);
+        }
+    }
+
+    if (!hit) {
+        return false;
+    }
+    wui_tk_rect2i b = wui_tk_widget_bounds(hit);
+    out_target->rect = wui_tk_rect2f_make(
+        (float)b.x, (float)b.y, (float)b.width, (float)b.height);
+    out_target->widget = hit;
+    out_target->viewport = 0u;
+    out_target->enabled =
+        ((wui_tk_widget_style_pseudo(hit) & WUI_TK_CSS_PSEUDO_DISABLED) == 0u) ? 1u : 0u;
+    return true;
 }
 
 static bool runner_lookup_target(
+    wui_tk_surface *surface,
     const wui_tk_script_host *host,
     wui_tk_str name,
     wui_tk_script_target *out_target) {
     memset(out_target, 0, sizeof(*out_target));
     out_target->enabled = 1u;
-    if (host && host->resolve_target_ex) {
-        return host->resolve_target_ex(host->userdata, name, out_target);
+    if (host && host->resolve_target_ex &&
+        host->resolve_target_ex(host->userdata, name, out_target)) {
+        return true;
     }
-    if (host && host->resolve_target) {
-        return host->resolve_target(host->userdata, name, &out_target->rect);
+    memset(out_target, 0, sizeof(*out_target));
+    out_target->enabled = 1u;
+    if (host && host->resolve_target &&
+        host->resolve_target(host->userdata, name, &out_target->rect)) {
+        return true;
     }
-    return wui_tk_script_targets_find(NULL, name, out_target);
+    memset(out_target, 0, sizeof(*out_target));
+    return runner_resolve_surface_target(surface, name, out_target);
+}
+
+static void runner_dispatch_drop_files(
+    wui_tk_surface *surface,
+    const wui_tk_script_host *host,
+    const wui_tk_str *paths,
+    size_t count,
+    uint64_t time_ms) {
+    if (count == 0u || !paths) {
+        return;
+    }
+    size_t total = 0u;
+    for (size_t i = 0u; i < count; i++) {
+        if (i > 0u) {
+            if (total == SIZE_MAX) return;
+            total += 1u;
+        }
+        if (paths[i].len > SIZE_MAX - total) return;
+        total += paths[i].len;
+    }
+    char stack_buf[512];
+    char *heap_buf = NULL;
+    char *dst = stack_buf;
+    if (total >= sizeof(stack_buf)) {
+        if (total >= SIZE_MAX) {
+            return;
+        }
+        heap_buf = (char *)malloc(total + 1u);
+        if (!heap_buf) {
+            return;
+        }
+        dst = heap_buf;
+    }
+    size_t pos = 0u;
+    for (size_t i = 0u; i < count; i++) {
+        if (i > 0u) {
+            dst[pos++] = '\n';
+        }
+        if (paths[i].len > 0u && paths[i].data) {
+            memcpy(dst + pos, paths[i].data, paths[i].len);
+            pos += paths[i].len;
+        }
+    }
+    dst[pos] = '\0';
+    wui_tk_ui_event ev = wui_tk_ui_event_drop_files(dst, pos, time_ms);
+    runner_dispatch_event(surface, host, &ev);
+    free(heap_buf);
 }
 
 wui_tk_script_run_status wui_tk_script_runner_step(
     wui_tk_script_runner *runner,
+    wui_tk_surface *surface,
     double now_seconds,
     bool is_idle,
-    const wui_tk_script_host *host,
-    wui_tk_imm_input *out_input) {
+    const wui_tk_script_host *host) {
     if (!runner || !runner->script) {
         return WUI_TK_SCRIPT_FAILED;
     }
     if (!runner->initialized) {
-        wui_tk_script_runner_init(runner, runner->script);
+        runner->initialized = 1u;
+        runner->phase_start_sec = -1.0;
+        runner->wait_start_sec = -1.0;
+        runner->idle_since_sec = -1.0;
+        runner->mouse_pos = wui_tk_vec2f_make(-10000.0f, -10000.0f);
     }
     if (runner->failure_capture_pending) {
         if (host && host->is_capture_pending && host->is_capture_pending(host->userdata)) {
-            runner_fill_input(runner, now_seconds, out_input);
             return WUI_TK_SCRIPT_RUNNING;
         }
         runner->failure_capture_pending = 0u;
@@ -1267,11 +1336,9 @@ wui_tk_script_run_status wui_tk_script_runner_step(
 
     if (runner->done || runner->next_index >= runner->script->count) {
         runner->done = 1u;
-        runner_fill_input(runner, now_seconds, out_input);
         return WUI_TK_SCRIPT_DONE;
     }
 
-    runner_fill_input(runner, now_seconds, out_input);
     const wui_tk_script_cmd *cmd = &runner->script->commands[runner->next_index];
     uint32_t kind = cmd->kind;
 
@@ -1286,18 +1353,18 @@ wui_tk_script_run_status wui_tk_script_runner_step(
         wui_tk_script_target from = {0};
         wui_tk_script_target to = {0};
         bool drag = (kind == WUI_TK_SCRIPT_DRAG_TARGET);
-        bool ok_from = runner_lookup_target(host, cmd->target, &from);
-        bool ok_to = drag ? runner_lookup_target(host, cmd->target2, &to) : true;
-        if (!ok_from || !from.enabled || (drag && !ok_to)) {
-            wui_tk_script_targets_request((!ok_from || !from.enabled) ? cmd->target : cmd->target2);
+        bool ok_from = runner_lookup_target(surface, host, cmd->target, &from);
+        bool ok_to = drag ? runner_lookup_target(surface, host, cmd->target2, &to) : true;
+        if (!ok_from || !from.enabled || (drag && (!ok_to || !to.enabled))) {
             if (now_seconds - runner->wait_start_sec <= cmd->seconds) {
                 return WUI_TK_SCRIPT_RUNNING;
             }
-            runner_fail(runner, cmd, "target lookup timed out", host);
-            runner->failure_reason = WUI_TK_LIT("target lookup timed out");
+            const char *reason = (ok_from && !from.enabled) || (drag && ok_to && !to.enabled)
+                ? "target is disabled"
+                : "target lookup timed out";
+            runner_fail(runner, cmd, reason, host);
             return runner->failure_capture_pending ? WUI_TK_SCRIPT_RUNNING : WUI_TK_SCRIPT_FAILED;
         }
-        wui_tk_script_targets_request(wui_tk_str_from(NULL, 0u));
         if (kind == WUI_TK_SCRIPT_WAIT_TARGET) {
             runner_advance(runner);
             return (runner->next_index >= runner->script->count)
@@ -1306,7 +1373,6 @@ wui_tk_script_run_status wui_tk_script_runner_step(
         }
         if (drag && to.viewport != from.viewport) {
             runner_fail(runner, cmd, "targets are in different windows", host);
-            runner->failure_reason = WUI_TK_LIT("targets are in different windows");
             return runner->failure_capture_pending ? WUI_TK_SCRIPT_RUNNING : WUI_TK_SCRIPT_FAILED;
         }
 
@@ -1333,6 +1399,8 @@ wui_tk_script_run_status wui_tk_script_runner_step(
         kind = cmd->kind;
     }
 
+    uint64_t t_ms = runner_time_ms(now_seconds);
+
     switch (kind) {
     case WUI_TK_SCRIPT_WAIT:
         if (runner->wait_start_sec < 0.0) {
@@ -1356,127 +1424,220 @@ wui_tk_script_run_status wui_tk_script_runner_step(
             runner->idle_since_sec = -1.0;
             if (now_seconds - runner->wait_start_sec > cmd->seconds) {
                 runner_fail(runner, cmd, "wait-idle timed out", host);
-                runner->failure_reason = WUI_TK_LIT("wait-idle timed out");
                 return runner->failure_capture_pending ? WUI_TK_SCRIPT_RUNNING : WUI_TK_SCRIPT_FAILED;
             }
         }
         break;
 
     case WUI_TK_SCRIPT_CLICK:
-    case WUI_TK_SCRIPT_DOUBLE_CLICK:
     case WUI_TK_SCRIPT_RIGHT_CLICK: {
-        int btn = (kind == WUI_TK_SCRIPT_RIGHT_CLICK) ? WUI_TK_MOUSE_RIGHT : WUI_TK_MOUSE_LEFT;
+        uint32_t btn = (kind == WUI_TK_SCRIPT_RIGHT_CLICK)
+            ? (uint32_t)WUI_TK_POINTER_BUTTON_SECONDARY
+            : (uint32_t)WUI_TK_POINTER_BUTTON_PRIMARY;
         runner->mouse_pos = wui_tk_vec2f_make(cmd->x, cmd->y);
-        if (out_input) out_input->mouse_pos = runner->mouse_pos;
+        wui_tk_pointer_event pe = {0};
+        pe.pos = runner_pos_i(runner->mouse_pos);
+        pe.button = btn;
+        pe.mods = runner->alt_held ? (uint32_t)WUI_TK_UI_MOD_ALT : 0u;
         if (runner->phase == 0) {
             runner->mouse_down[btn] = 1u;
-            if (out_input) {
-                out_input->mouse_down[btn] = 1u;
-                out_input->mouse_clicked[btn] = 1u;
-                if (kind == WUI_TK_SCRIPT_DOUBLE_CLICK) {
-                    out_input->mouse_double_clicked[btn] = 1u;
-                }
-                out_input->mouse_click_origin[btn] = runner->mouse_pos;
-            }
+            pe.kind = WUI_TK_POINTER_PRESS;
+            wui_tk_ui_event ev = wui_tk_ui_event_pointer(pe, t_ms);
+            runner_dispatch_event(surface, host, &ev);
             runner->phase = 1;
         } else {
             runner->mouse_down[btn] = 0u;
-            if (out_input) {
-                out_input->mouse_down[btn] = 0u;
-                out_input->mouse_released[btn] = 1u;
-            }
+            pe.kind = WUI_TK_POINTER_RELEASE;
+            wui_tk_ui_event ev = wui_tk_ui_event_pointer(pe, t_ms);
+            runner_dispatch_event(surface, host, &ev);
             runner->clicks++;
             runner_advance(runner);
         }
         break;
     }
 
-    case WUI_TK_SCRIPT_HOVER:
+    case WUI_TK_SCRIPT_DOUBLE_CLICK: {
+        uint32_t btn = (uint32_t)WUI_TK_POINTER_BUTTON_PRIMARY;
         runner->mouse_pos = wui_tk_vec2f_make(cmd->x, cmd->y);
-        if (out_input) out_input->mouse_pos = runner->mouse_pos;
-        runner_advance(runner);
-        break;
-
-    case WUI_TK_SCRIPT_DRAG:
+        wui_tk_pointer_event pe = {0};
+        pe.pos = runner_pos_i(runner->mouse_pos);
+        pe.button = btn;
+        pe.mods = runner->alt_held ? (uint32_t)WUI_TK_UI_MOD_ALT : 0u;
         if (runner->phase == 0) {
-            runner->mouse_pos = wui_tk_vec2f_make(cmd->x, cmd->y);
-            runner->mouse_down[WUI_TK_MOUSE_LEFT] = 1u;
-            if (cmd->alt) runner->alt_held = 1u;
-            if (out_input) {
-                out_input->mouse_pos = runner->mouse_pos;
-                out_input->mouse_down[WUI_TK_MOUSE_LEFT] = 1u;
-                out_input->mouse_clicked[WUI_TK_MOUSE_LEFT] = 1u;
-                out_input->mouse_click_origin[WUI_TK_MOUSE_LEFT] = runner->mouse_pos;
-                if (runner->alt_held) out_input->mods |= WUI_TK_MOD_ALT;
-            }
+            runner->mouse_down[btn] = 1u;
+            runner->last_click_ms = t_ms;
+            pe.kind = WUI_TK_POINTER_PRESS;
+            wui_tk_ui_event ev = wui_tk_ui_event_pointer(pe, t_ms);
+            runner_dispatch_event(surface, host, &ev);
             runner->phase = 1;
         } else if (runner->phase == 1) {
-            wui_tk_vec2f prev = runner->mouse_pos;
-            runner->mouse_pos = wui_tk_vec2f_make(cmd->x2, cmd->y2);
-            if (out_input) {
-                out_input->mouse_pos = runner->mouse_pos;
-                out_input->mouse_delta = wui_tk_vec2f_sub(runner->mouse_pos, prev);
-                out_input->mouse_down[WUI_TK_MOUSE_LEFT] = 1u;
-                if (runner->alt_held) out_input->mods |= WUI_TK_MOD_ALT;
+            /* Clamp the first release to at most a quarter of the double-click interval so slow
+             * synthetic frame steps keep PRESS 1 <= RELEASE 1 <= PRESS 2 <= RELEASE 2 monotonic. */
+            uint32_t interval = wui_tk_surface_double_click_interval_ms(surface);
+            uint64_t rel_ms = t_ms >= runner->last_click_ms ? t_ms : runner->last_click_ms;
+            if (interval > 0u) {
+                uint64_t max_rel_delta = (uint64_t)(interval / 4u);
+                if (rel_ms - runner->last_click_ms > max_rel_delta) {
+                    rel_ms = runner->last_click_ms + max_rel_delta;
+                }
             }
+            runner->mouse_down[btn] = 0u;
+            pe.kind = WUI_TK_POINTER_RELEASE;
+            wui_tk_ui_event ev = wui_tk_ui_event_pointer(pe, rel_ms);
+            runner_dispatch_event(surface, host, &ev);
+            runner->phase = 2;
+        } else if (runner->phase == 2) {
+            /* Clamp the second press timestamp inside the surface double-click window so slow
+             * synthetic frame steps still register as a double click. */
+            uint32_t interval = wui_tk_surface_double_click_interval_ms(surface);
+            uint64_t t2 = t_ms < runner->last_click_ms ? runner->last_click_ms : t_ms;
+            if (interval > 0u && t2 - runner->last_click_ms > (uint64_t)interval) {
+                uint64_t step_ms = interval > 1u ? (uint64_t)(interval / 2u) : (uint64_t)interval;
+                t2 = runner->last_click_ms + step_ms;
+            }
+            runner->last_click_ms = t2;
+            runner->mouse_down[btn] = 1u;
+            pe.kind = WUI_TK_POINTER_PRESS;
+            wui_tk_ui_event ev = wui_tk_ui_event_pointer(pe, t2);
+            runner_dispatch_event(surface, host, &ev);
+            runner->phase = 3;
+        } else {
+            runner->mouse_down[btn] = 0u;
+            pe.kind = WUI_TK_POINTER_RELEASE;
+            uint64_t rel2_ms = t_ms >= runner->last_click_ms ? t_ms : runner->last_click_ms;
+            wui_tk_ui_event ev = wui_tk_ui_event_pointer(pe, rel2_ms);
+            runner_dispatch_event(surface, host, &ev);
+            runner->clicks++;
+            runner_advance(runner);
+        }
+        break;
+    }
+
+    case WUI_TK_SCRIPT_HOVER: {
+        runner->mouse_pos = wui_tk_vec2f_make(cmd->x, cmd->y);
+        wui_tk_pointer_event pe = {0};
+        pe.pos = runner_pos_i(runner->mouse_pos);
+        pe.kind = WUI_TK_POINTER_MOTION;
+        pe.mods = runner->alt_held ? (uint32_t)WUI_TK_UI_MOD_ALT : 0u;
+        wui_tk_ui_event ev = wui_tk_ui_event_pointer(pe, t_ms);
+        runner_dispatch_event(surface, host, &ev);
+        runner_advance(runner);
+        break;
+    }
+
+    case WUI_TK_SCRIPT_DRAG: {
+        wui_tk_pointer_event pe = {0};
+        pe.button = (uint32_t)WUI_TK_POINTER_BUTTON_PRIMARY;
+        if (runner->phase == 0) {
+            runner->mouse_pos = wui_tk_vec2f_make(cmd->x, cmd->y);
+            runner->mouse_down[WUI_TK_POINTER_BUTTON_PRIMARY] = 1u;
+            if (cmd->alt) runner->alt_held = 1u;
+            pe.pos = runner_pos_i(runner->mouse_pos);
+            pe.kind = WUI_TK_POINTER_PRESS;
+            pe.mods = runner->alt_held ? (uint32_t)WUI_TK_UI_MOD_ALT : 0u;
+            wui_tk_ui_event ev = wui_tk_ui_event_pointer(pe, t_ms);
+            runner_dispatch_event(surface, host, &ev);
+            runner->phase = 1;
+        } else if (runner->phase == 1) {
+            runner->mouse_pos = wui_tk_vec2f_make(cmd->x2, cmd->y2);
+            pe.pos = runner_pos_i(runner->mouse_pos);
+            pe.kind = WUI_TK_POINTER_MOTION;
+            pe.mods = runner->alt_held ? (uint32_t)WUI_TK_UI_MOD_ALT : 0u;
+            wui_tk_ui_event ev = wui_tk_ui_event_pointer(pe, t_ms);
+            runner_dispatch_event(surface, host, &ev);
             runner->phase = 2;
         } else {
             if (!cmd->hold) {
-                runner->mouse_down[WUI_TK_MOUSE_LEFT] = 0u;
+                runner->mouse_down[WUI_TK_POINTER_BUTTON_PRIMARY] = 0u;
                 runner->alt_held = 0u;
-                if (out_input) {
-                    out_input->mouse_down[WUI_TK_MOUSE_LEFT] = 0u;
-                    out_input->mouse_released[WUI_TK_MOUSE_LEFT] = 1u;
-                    out_input->mods &= ~(uint32_t)WUI_TK_MOD_ALT;
-                }
+                pe.pos = runner_pos_i(runner->mouse_pos);
+                pe.kind = WUI_TK_POINTER_RELEASE;
+                pe.mods = 0u;
+                wui_tk_ui_event ev = wui_tk_ui_event_pointer(pe, t_ms);
+                runner_dispatch_event(surface, host, &ev);
             }
             runner->drags++;
             runner_advance(runner);
         }
         break;
+    }
 
-    case WUI_TK_SCRIPT_RELEASE:
-        for (int b = 0; b < WUI_TK_MOUSE_COUNT; b++) {
-            if (runner->mouse_down[b] != 0u && out_input) {
-                out_input->mouse_released[b] = 1u;
+    case WUI_TK_SCRIPT_RELEASE: {
+        for (uint32_t b = 0u; b < WUI_TK_SCRIPT_MOUSE_BUTTON_COUNT; b++) {
+            if (runner->mouse_down[b] != 0u) {
+                runner->mouse_down[b] = 0u;
+                wui_tk_pointer_event pe = {0};
+                pe.pos = runner_pos_i(runner->mouse_pos);
+                pe.kind = WUI_TK_POINTER_RELEASE;
+                pe.button = b;
+                pe.mods = 0u;
+                wui_tk_ui_event ev = wui_tk_ui_event_pointer(pe, t_ms);
+                runner_dispatch_event(surface, host, &ev);
             }
-            runner->mouse_down[b] = 0u;
-            if (out_input) out_input->mouse_down[b] = 0u;
         }
         runner->alt_held = 0u;
-        if (out_input) out_input->mods &= ~(uint32_t)WUI_TK_MOD_ALT;
         runner_advance(runner);
         break;
+    }
 
-    case WUI_TK_SCRIPT_WHEEL:
+    case WUI_TK_SCRIPT_WHEEL: {
         runner->mouse_pos = wui_tk_vec2f_make(cmd->x, cmd->y);
-        if (out_input) {
-            out_input->mouse_pos = runner->mouse_pos;
-            out_input->wheel_y = cmd->wheel_y;
+        wui_tk_pointer_event pe = {0};
+        pe.pos = runner_pos_i(runner->mouse_pos);
+        pe.kind = WUI_TK_POINTER_SCROLL;
+        pe.button = cmd->wheel_y > 0.0f
+            ? (uint32_t)WUI_TK_POINTER_WHEEL_UP
+            : (uint32_t)WUI_TK_POINTER_WHEEL_DOWN;
+        pe.mods = runner->alt_held ? (uint32_t)WUI_TK_UI_MOD_ALT : 0u;
+        pe.scroll_y = cmd->wheel_y;
+        pe.scroll_delta = cmd->wheel_y;
+        int32_t lines = runner_round_to_i32(cmd->wheel_y);
+        if (lines == 0 && isfinite(cmd->wheel_y) && cmd->wheel_y != 0.0f) {
+            lines = cmd->wheel_y > 0.0f ? 1 : -1;
         }
+        pe.scroll_lines = lines;
+        wui_tk_ui_event ev = wui_tk_ui_event_pointer(pe, t_ms);
+        runner_dispatch_event(surface, host, &ev);
         runner->wheels++;
         runner_advance(runner);
         break;
+    }
 
-    case WUI_TK_SCRIPT_KEY:
-        runner->pending_key.keycode = cmd->keycode;
-        runner->pending_key.repeat = 0u;
-        if (out_input) {
-            out_input->mods = cmd->mods;
-            out_input->keys_pressed = &runner->pending_key;
-            out_input->keys_pressed_count = 1u;
-        }
+    case WUI_TK_SCRIPT_KEY: {
+#ifdef __APPLE__
+        const wui_tk_edit_bindings bindings = WUI_TK_EDIT_BINDINGS_MACOS;
+#else
+        const wui_tk_edit_bindings bindings = WUI_TK_EDIT_BINDINGS_DEFAULT;
+#endif
+        wui_tk_key_event ke = {0};
+        ke.key = (uint8_t)cmd->key;
+        ke.text = cmd->codepoint;
+        ke.mods = cmd->mods;
+        ke.edit_unit = (uint8_t)wui_tk_edit_unit_for_mods(cmd->mods, bindings);
+        ke.edit_command = (uint8_t)wui_tk_edit_command_for_key(
+            cmd->key, cmd->codepoint, cmd->mods, bindings);
+        ke.pressed = 1u;
+        ke.action = (uint8_t)WUI_TK_UI_KEY_PRESS;
+        wui_tk_ui_event press_ev = wui_tk_ui_event_key(ke, t_ms);
+        runner_dispatch_event(surface, host, &press_ev);
+
+        ke.pressed = 0u;
+        ke.action = (uint8_t)WUI_TK_UI_KEY_RELEASE;
+        wui_tk_ui_event rel_ev = wui_tk_ui_event_key(ke, t_ms);
+        runner_dispatch_event(surface, host, &rel_ev);
+
         runner->keys++;
         runner_advance(runner);
         break;
+    }
 
-    case WUI_TK_SCRIPT_TYPE:
-        if (out_input) {
-            out_input->text_input = cmd->text;
-        }
+    case WUI_TK_SCRIPT_TYPE: {
+        wui_tk_ui_event ev = wui_tk_ui_event_text(cmd->text.data, cmd->text.len, t_ms);
+        runner_dispatch_event(surface, host, &ev);
         runner->texts++;
         runner_advance(runner);
         break;
+    }
 
     case WUI_TK_SCRIPT_SCREENSHOT:
         if (runner->phase == 0) {
@@ -1496,13 +1657,12 @@ wui_tk_script_run_status wui_tk_script_runner_step(
         runner_advance(runner);
         break;
 
-    case WUI_TK_SCRIPT_AUDIT_BUTTONS:
-        if (host && host->on_audit_buttons) host->on_audit_buttons(host->userdata, cmd->text);
-        runner_advance(runner);
-        break;
-
     case WUI_TK_SCRIPT_DROP:
-        if (host && host->on_drop_files) host->on_drop_files(host->userdata, cmd->paths, cmd->path_count);
+        if (host && host->on_drop_files) {
+            host->on_drop_files(host->userdata, cmd->paths, cmd->path_count);
+        } else if (surface || (host && host->on_event)) {
+            runner_dispatch_drop_files(surface, host, cmd->paths, cmd->path_count, t_ms);
+        }
         runner->drops++;
         runner_advance(runner);
         break;
@@ -1511,7 +1671,6 @@ wui_tk_script_run_status wui_tk_script_runner_step(
         if (!host || !host->on_file_dialog ||
             !host->on_file_dialog(host->userdata, cmd->paths, cmd->path_count)) {
             runner_fail(runner, cmd, "host window has no file dialog handler", host);
-            runner->failure_reason = WUI_TK_LIT("host window has no file dialog handler");
             return runner->failure_capture_pending ? WUI_TK_SCRIPT_RUNNING : WUI_TK_SCRIPT_FAILED;
         }
         runner_advance(runner);
@@ -1538,7 +1697,6 @@ wui_tk_script_run_status wui_tk_script_runner_step(
         }
         if (now_seconds - runner->wait_start_sec > cmd->seconds) {
             runner_fail(runner, cmd, "expected log message did not appear", host);
-            runner->failure_reason = WUI_TK_LIT("expected log message did not appear");
             return runner->failure_capture_pending ? WUI_TK_SCRIPT_RUNNING : WUI_TK_SCRIPT_FAILED;
         }
         break;
@@ -1549,46 +1707,10 @@ wui_tk_script_run_status wui_tk_script_runner_step(
             const char *ln = runner->captured_logs[i];
             if (!runner_is_own_script_log(ln) && script_regex_search(cmd->text, ln)) {
                 runner_fail(runner, cmd, "unexpected log message appeared", host);
-                runner->failure_reason = WUI_TK_LIT("unexpected log message appeared");
                 return runner->failure_capture_pending ? WUI_TK_SCRIPT_RUNNING : WUI_TK_SCRIPT_FAILED;
             }
         }
         runner_advance(runner);
-        break;
-    }
-
-    case WUI_TK_SCRIPT_EXPECT_PLAYING: {
-        if (runner->wait_start_sec < 0.0) runner->wait_start_sec = now_seconds;
-        double elapsed = now_seconds - runner->wait_start_sec;
-        bool playing = false;
-        uint64_t serial = 0u;
-        uint64_t fpos = 0u;
-        if (!host || !host->query_playback ||
-            !host->query_playback(host->userdata, &playing, &serial, &fpos) || !playing) {
-            runner_fail(runner, cmd, "playback monitor is not playing", host);
-            runner->failure_reason = WUI_TK_LIT("playback monitor is not playing");
-            return runner->failure_capture_pending ? WUI_TK_SCRIPT_RUNNING : WUI_TK_SCRIPT_FAILED;
-        }
-        (void)fpos;
-        if (runner->phase == 0) {
-            runner->phase = 1;
-            runner->playing_serial = serial;
-            runner->playing_change_sec = now_seconds;
-            runner->playing_frames = 0u;
-            break;
-        }
-        if (serial != runner->playing_serial) {
-            runner->playing_serial = serial;
-            runner->playing_change_sec = now_seconds;
-            runner->playing_frames++;
-        } else if (now_seconds - runner->playing_change_sec > cmd->limit) {
-            runner_fail(runner, cmd, "playback stalled without advancing", host);
-            runner->failure_reason = WUI_TK_LIT("playback stalled without advancing");
-            return runner->failure_capture_pending ? WUI_TK_SCRIPT_RUNNING : WUI_TK_SCRIPT_FAILED;
-        }
-        if (elapsed >= cmd->seconds) {
-            runner_advance(runner);
-        }
         break;
     }
 

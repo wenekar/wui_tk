@@ -55,7 +55,7 @@ static void test_data_dir_follows_the_executable(void) {
     if (pid == 0) {
         char value[PATH_MAX];
         snprintf(value, sizeof(value), "%s", base);
-        setenv("WSAP_APP_IDENTITY_PREFIX", value, 1);
+        setenv("WUI_TK_APP_IDENTITY_PREFIX", value, 1);
         execl(app, app, NULL);
         _exit(127);
     }
@@ -72,7 +72,7 @@ static void test_data_dir_follows_the_executable(void) {
 
 int main(void) {
 #if defined(__linux__)
-    const char *prefix = getenv("WSAP_APP_IDENTITY_PREFIX");
+    const char *prefix = getenv("WUI_TK_APP_IDENTITY_PREFIX");
     if (prefix && prefix[0]) {
         wui_tk_app_identity installed;
         assert(wui_tk_app_identity_init(&installed, "demo"));

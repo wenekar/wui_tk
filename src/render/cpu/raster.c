@@ -4,7 +4,7 @@
 
 #ifdef WUI_TK_ENABLE_CELL_GRID
 
-#include "base/compiler.h"
+#include "base/spi/compiler.h"
 
 #include "render/cpu/cell_cache.h"
 #include "render/cpu/decor.h"
@@ -12,7 +12,7 @@
 #include "render/cpu/kernels.h"
 #include "render/cpu/pair_lut.h"
 #include "render/internal/grid_walk.h"
-#include "font/internal/cell_font.h"
+#include "font/spi/cell.h"
 #include "wui_tk/geom.h"
 #include <limits.h>
 #include <stddef.h>

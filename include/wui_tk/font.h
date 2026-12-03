@@ -192,6 +192,12 @@ WUI_TK_EXPORT wui_tk_status wui_tk_font_attach_dir(const char *path);
  * Errors: WUI_TK_ERR_INVALID_ARG when aepoch is NULL. */
 WUI_TK_EXPORT wui_tk_status wui_tk_font_get_epoch(uint64_t *aepoch);
 
+/* Prepares the shared role-based font system before measuring or rendering a frame.
+ * Creates the shared system on demand, applies dpr when positive, and polls background
+ * system-font scan completion so stale fallback placeholders are discarded. Call on the
+ * main thread before frame layout and text measurement. */
+WUI_TK_EXPORT void wui_tk_font_begin_frame(float dpr);
+
 /* Ends the font session: releases the cell-font stack and the shared scene font system,
  * invalidates grapheme IDs, and unregisters the application fonts that wui_tk registered
  * for the session. Call it after windows and renderers are destroyed and no other font

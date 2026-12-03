@@ -110,49 +110,9 @@ static inline uint16_t wui_tk_font_instance_desc_base_style(const wui_tk_font_in
     return style;
 }
 
-/* Cell dimensions and baseline metrics in device pixels for a font instance. */
-typedef struct wui_tk_cell_metrics {
-    int cell_w;
-    int cell_h;
-    int baseline;
-    int pixel_size;
-    int ink_rows;
-} wui_tk_cell_metrics;
-
-/* Opaque handle representing a reference-counted cell/text font instance with cached glyphs. */
-typedef struct wui_tk_font_instance wui_tk_font_instance;
-
-/* One 64-byte rasterized cell glyph holding alpha, optional subpixel RGB coverage, optional ARGB color,
- * and per-row 64-column ink bitmasks. Zero-initialized {0} is empty. */
-typedef struct wui_tk_glyph {
-    uint64_t *row_masks;
-    uint8_t **alpha;
-    uint8_t **subpx;
-    uint32_t *color;
-    void *raster;
-    uint32_t raster_capacity;
-    uint32_t color_capacity;
-    uint32_t subpx_capacity;
-    uint16_t width;
-    uint16_t height;
-    uint16_t mask_words : 11;
-    uint16_t has_color : 1;
-    uint16_t has_subpx_ink : 1;
-    int16_t x_offset;
-    int16_t y_offset;
-    int16_t advance;
-} wui_tk_glyph;
-
-WUI_TK_STATIC_ASSERT(sizeof(wui_tk_glyph) == 64, "wui_tk_glyph must fit in one 64-byte cacheline");
-
 /* Returns the height (row count) of glyph g. */
 static inline int wui_tk_glyph_rows(const wui_tk_glyph *g) {
     return g->height;
-}
-
-/* Returns the ink mask words for row y of glyph g. */
-static inline uint64_t *wui_tk_glyph_mask(const wui_tk_glyph *g, int y) {
-    return g->row_masks + (size_t)y * (size_t)g->mask_words;
 }
 
 /* Sets the ink mask bit for column x in row y of glyph g. */
@@ -215,14 +175,8 @@ void wui_tk_font_instance_unref(wui_tk_font_instance *fi);
 /* Returns the borrowed default font instance, or NULL before init / after shutdown. */
 wui_tk_font_instance *wui_tk_font_instance_default(void);
 
-/* Returns the cell metrics stored at the head of fi. */
-static inline const wui_tk_cell_metrics *wui_tk_font_instance_metrics(const wui_tk_font_instance *fi) {
-    return (const wui_tk_cell_metrics *)fi;
-}
-
 int wui_tk_font_instance_size_pt(const wui_tk_font_instance *fi);
 uint32_t wui_tk_font_instance_scale_120(const wui_tk_font_instance *fi);
-uint64_t wui_tk_font_instance_cache_key(const wui_tk_font_instance *fi);
 uint16_t wui_tk_font_instance_weight(const wui_tk_font_instance *fi);
 bool wui_tk_font_instance_monospace(const wui_tk_font_instance *fi);
 
@@ -247,11 +201,9 @@ void wui_tk_font_bind_thread(const wui_tk_font_instance *fi);
 /* Returns the cell metrics currently bound to the calling thread. */
 wui_tk_cell_metrics wui_tk_font_thread_cell_metrics(void);
 
-/* Platform cell-font backend initialization, shutdown, and thread attach/detach. */
+/* Platform cell-font backend initialization and shutdown. */
 bool wui_tk_font_backend_init(void);
 void wui_tk_font_backend_shutdown(void);
-bool wui_tk_font_thread_attach(void);
-void wui_tk_font_thread_detach(void);
 
 /* Global cell-font configuration generation counter. */
 uint64_t wui_tk_font_generation(void);
@@ -280,17 +232,6 @@ typedef enum wui_tk_font_run_result {
     WUI_TK_FONT_RUN_SHAPED = 2
 } wui_tk_font_run_result;
 
-/* Borrowed shaped cell run emitted by wui_tk_glyph_cache_shape_segment(). */
-typedef struct wui_tk_glyph_span {
-    int start;
-    int count;
-    const wui_tk_glyph *cells;
-    const uint32_t *tiles;
-    uint64_t id;
-} wui_tk_glyph_span;
-
-typedef void (*wui_tk_glyph_span_fn)(void *ctx, const wui_tk_glyph_span *span);
-
 /* Global cell-font and glyph-cache subsystem initialization and shutdown. */
 bool wui_tk_cell_font_init(void);
 void wui_tk_cell_font_shutdown(void);
@@ -301,15 +242,7 @@ void wui_tk_glyph_cache_begin_frame(
     uint32_t default_fg,
     uint32_t default_bg);
 void wui_tk_glyph_cache_refresh(wui_tk_font_instance *fi);
-void wui_tk_glyph_cache_set_parallel(bool on);
-void wui_tk_glyph_cache_flush_deferred(void);
-void wui_tk_glyph_cache_flush_frame(void);
-void wui_tk_glyph_cache_thread_detach(void);
 
-const wui_tk_glyph *wui_tk_glyph_cache_fetch(
-    wui_tk_font_instance *fi,
-    uint32_t cp,
-    uint16_t style);
 const wui_tk_glyph *wui_tk_glyph_cache_fetch_at(
     wui_tk_font_instance *fi,
     uint32_t cp,
@@ -326,22 +259,12 @@ void wui_tk_glyph_cache_shape_segment(
     uint16_t style,
     wui_tk_glyph_span_fn emit,
     void *ctx);
-void wui_tk_glyph_cache_shape_segment_notiles(
-    wui_tk_font_instance *fi,
-    const uint32_t *cps,
-    int count,
-    uint16_t style,
-    wui_tk_glyph_span_fn emit,
-    void *ctx);
-bool wui_tk_glyph_cache_reserve_segment(int count);
 
 /* Multi-codepoint grapheme cluster interning table. */
 uint32_t wui_tk_glyph_intern(const uint32_t *cps, int len);
 int wui_tk_glyph_intern_expand(uint32_t c, uint32_t *out, size_t out_cap);
-uint32_t wui_tk_glyph_intern_epoch(void);
 
 /* Cell-aligned box/block/legacy-computing symbol drawing and 5x7 / unknown-box fallbacks. */
-bool wui_tk_is_cell_aligned_symbol(uint32_t cp);
 bool wui_tk_draw_cell_aligned_symbol(uint32_t cp, wui_tk_glyph *g);
 void wui_tk_glyph_render_5x7(uint32_t cp, wui_tk_glyph *g);
 void wui_tk_glyph_render_unknown_box(wui_tk_glyph *g);

@@ -1,10 +1,11 @@
 /* Centering, button-height, and scene-lint audits with structured C and JSON reports. */
 
 #include "wui_tk/audit.h"
+#include "wui_tk/icons.h"
+#include "wui_tk/types.h"
+#include "wui_tk/unicode.h"
 
-#include "base/grow.h"
-#include "base/unicode.h"
-#include "font/internal/shared.h"
+#include "font/spi/text.h"
 
 #include <math.h>
 #include <stdarg.h>
@@ -13,18 +14,6 @@
 #include <string.h>
 
 #define AUDIT_MAX_PARENT_HEIGHT_IN_FONT_SIZES 3.5f
-
-typedef struct audit_btn_recorder {
-    wui_tk_button_size_item *items;
-    char *str_pool;
-    size_t count;
-    uint32_t cap;
-    size_t str_len;
-    size_t str_cap;
-    bool active;
-} audit_btn_recorder;
-
-static audit_btn_recorder g_btn_rec = {0};
 
 void wui_tk_audit_standard_scales(float out_scales[WUI_TK_AUDIT_SCALE_COUNT]) {
     if (!out_scales) {
@@ -996,128 +985,12 @@ wui_tk_status wui_tk_audit_centering_slices(
         slices, slice_count, wui_tk_font_shared_system_peek(), scale, arena, out_audit);
 }
 
-wui_tk_status wui_tk_audit_centering_imm(
-    const wui_tk_imm_ctx *imm,
-    float scale,
-    wui_tk_arena *arena,
-    wui_tk_centering_audit *out_audit) {
-    if (!imm || !out_audit) {
-        return WUI_TK_ERR_INVALID_ARG;
-    }
-    size_t slice_count = 0u;
-    const wui_tk_slice *const *slices = wui_tk_imm_ordered_slices(imm, &slice_count);
-    if (slices && slice_count > 0u) {
-        return audit_centering_slices_with(slices, slice_count, NULL, scale, arena, out_audit);
-    }
-    const wui_tk_slice *active = wui_tk_imm_active_slice(imm);
-    if (!active) {
-        memset(out_audit, 0, sizeof(*out_audit));
-        out_audit->scale = (isfinite(scale) && scale > 0.0f) ? scale : 1.0f;
-        out_audit->tolerance = wui_tk_centering_tolerance_for_scale(out_audit->scale);
-        return WUI_TK_OK;
-    }
-    return audit_centering_slices_with(&active, 1u, NULL, scale, arena, out_audit);
-}
-
 void wui_tk_centering_audit_destroy(wui_tk_centering_audit *audit) {
     if (!audit) {
         return;
     }
     wui_tk_arena_destroy(&audit->owned_arena);
     memset(audit, 0, sizeof(*audit));
-}
-
-void wui_tk_button_audit_start(void) {
-    g_btn_rec.count = 0u;
-    g_btn_rec.str_len = 0u;
-    g_btn_rec.active = true;
-}
-
-bool wui_tk_button_audit_is_active(void) {
-    return g_btn_rec.active;
-}
-
-void wui_tk_button_audit_record(
-    wui_tk_str label,
-    wui_tk_rect2f rect,
-    bool auto_width,
-    bool auto_height,
-    bool primary,
-    float standard_height) {
-    if (!g_btn_rec.active) {
-        return;
-    }
-    if (!WUI_TK_GROW(g_btn_rec.items, g_btn_rec.cap, (uint32_t)(g_btn_rec.count + 1u))) {
-        return;
-    }
-    size_t offset = g_btn_rec.str_len;
-    if (label.len > 0u) {
-        if (offset + label.len + 1u > g_btn_rec.str_cap) {
-            size_t old_cap = g_btn_rec.str_cap;
-            size_t next_cap = old_cap > 0u ? old_cap * 2u : 512u;
-            while (next_cap < offset + label.len + 1u) next_cap *= 2u;
-            char *next = (char *)realloc(g_btn_rec.str_pool, next_cap);
-            if (!next) return;
-            /* Relocate existing label pointers if str_pool moved. */
-            if (g_btn_rec.str_pool && next != g_btn_rec.str_pool) {
-                for (size_t i = 0u; i < g_btn_rec.count; i++) {
-                    if (g_btn_rec.items[i].label.data) {
-                        size_t d = (size_t)(g_btn_rec.items[i].label.data - g_btn_rec.str_pool);
-                        g_btn_rec.items[i].label.data = next + d;
-                    }
-                }
-            }
-            g_btn_rec.str_pool = next;
-            g_btn_rec.str_cap = next_cap;
-        }
-        memcpy(g_btn_rec.str_pool + offset, label.data, label.len);
-        g_btn_rec.str_pool[offset + label.len] = '\0';
-        g_btn_rec.str_len += label.len + 1u;
-    }
-    wui_tk_button_size_item *it = &g_btn_rec.items[g_btn_rec.count++];
-    memset(it, 0, sizeof(*it));
-    it->label = label.len > 0u
-        ? wui_tk_str_from(g_btn_rec.str_pool + offset, label.len)
-        : wui_tk_str_from(NULL, 0u);
-    it->rect = rect;
-    it->standard_height = standard_height;
-    it->difference = rect.height - standard_height;
-    it->auto_width = auto_width ? 1u : 0u;
-    it->auto_height = auto_height ? 1u : 0u;
-    it->primary = primary ? 1u : 0u;
-}
-
-wui_tk_status wui_tk_button_audit_finish(
-    wui_tk_arena *arena,
-    wui_tk_button_size_item **out_items,
-    size_t *out_count) {
-    if (out_items) *out_items = NULL;
-    if (out_count) *out_count = 0u;
-    g_btn_rec.active = false;
-    size_t n = g_btn_rec.count;
-    if (!arena || !out_items || !out_count) {
-        g_btn_rec.count = 0u;
-        g_btn_rec.str_len = 0u;
-        return (!arena || !out_items || !out_count) ? WUI_TK_ERR_INVALID_ARG : WUI_TK_OK;
-    }
-    if (n == 0u) {
-        g_btn_rec.str_len = 0u;
-        return WUI_TK_OK;
-    }
-    wui_tk_button_size_item *dst = (wui_tk_button_size_item *)wui_tk_arena_alloc_zero(
-        arena, n * sizeof(wui_tk_button_size_item), 8u);
-    if (!dst) {
-        return WUI_TK_ERR_OUT_OF_MEMORY;
-    }
-    for (size_t i = 0u; i < n; i++) {
-        dst[i] = g_btn_rec.items[i];
-        dst[i].label = wui_tk_arena_dup_str(arena, g_btn_rec.items[i].label);
-    }
-    g_btn_rec.count = 0u;
-    g_btn_rec.str_len = 0u;
-    *out_items = dst;
-    *out_count = n;
-    return WUI_TK_OK;
 }
 
 static int audit_cmp_btn_err_desc(const void *a, const void *b) {
@@ -1209,41 +1082,6 @@ wui_tk_str wui_tk_audit_format_button_size_item(
     wui_tk_str out = wui_tk_arena_dup_str(arena, wui_tk_str_from(db.data, db.len));
     free(db.data);
     return out;
-}
-
-wui_tk_status wui_tk_audit_buttons(
-    const wui_tk_imm_ctx *imm,
-    float scale,
-    wui_tk_arena *arena,
-    wui_tk_button_size_audit *out_audit) {
-    if (!imm || !out_audit) {
-        return WUI_TK_ERR_INVALID_ARG;
-    }
-    float s = (isfinite(scale) && scale > 0.0f) ? scale : 1.0f;
-    size_t total = 0u;
-    const wui_tk_audit_entry *entries = wui_tk_imm_audit_entries(imm, &total);
-    wui_tk_button_size_item *tmp = total > 0u
-        ? (wui_tk_button_size_item *)calloc(total, sizeof(*tmp))
-        : NULL;
-    size_t n = 0u;
-    for (size_t i = 0u; i < total && tmp; i++) {
-        const wui_tk_audit_entry *e = &entries[i];
-        if (e->kind != WUI_TK_AUDIT_WIDGET_BUTTON &&
-            e->kind != WUI_TK_AUDIT_WIDGET_PRIMARY_BUTTON) {
-            continue;
-        }
-        tmp[n].label = e->label;
-        tmp[n].rect = e->rect;
-        tmp[n].standard_height = e->standard_height;
-        tmp[n].difference = e->rect.height - e->standard_height;
-        tmp[n].auto_width = e->auto_width;
-        tmp[n].auto_height = e->auto_height;
-        tmp[n].primary = e->primary;
-        n++;
-    }
-    wui_tk_status st = wui_tk_audit_button_items(tmp, n, s, 0.5f * s, arena, out_audit);
-    free(tmp);
-    return st;
 }
 
 void wui_tk_button_size_audit_destroy(wui_tk_button_size_audit *audit) {

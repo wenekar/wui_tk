@@ -29,7 +29,6 @@ typedef struct wui_tk_palette {
 
     wui_tk_color border;
     wui_tk_color border_strong;
-    wui_tk_color monitor;
     wui_tk_color field;
 
     wui_tk_color text_primary;
@@ -50,23 +49,6 @@ typedef struct wui_tk_palette {
 
     wui_tk_color window_close_hover;
     wui_tk_color window_close_active;
-
-    wui_tk_color clip_selected;
-    wui_tk_color clip_full;
-    wui_tk_color clip_split;
-    wui_tk_color clip_material;
-    wui_tk_color clip_sequence;
-    wui_tk_color clip_audio;
-    wui_tk_color clip_caption;
-    wui_tk_color clip_generated;
-    wui_tk_color clip_effect;
-    wui_tk_color clip_nested;
-
-    wui_tk_color color_labels[16];
-    wui_tk_color marker_colors[8];
-
-    wui_tk_color marked_range;
-    wui_tk_color waveform;
 } wui_tk_palette;
 
 /* Typography sizes, control paddings, and UI scale metrics in logical pixels. */
@@ -88,10 +70,11 @@ typedef struct wui_tk_metrics {
  * Unknown preset values fall back to WUI_TK_THEME_DARK. */
 WUI_TK_EXPORT wui_tk_palette wui_tk_palette_preset(wui_tk_theme_preset preset);
 
-/* Validates surface elevation ordering, >= 3.0:1 border_strong contrast,
- * >= 4.5:1 text_muted contrast, text luminance hierarchy, and >= 4.0:1 clip label contrast.
- * Returns WUI_TK_OK on success or WUI_TK_ERR_VALIDATION / WUI_TK_ERR_INVALID_ARG on failure.
- * When out_error is non-NULL, writes a static ASCII reason slice on failure or empty on success. */
+/* Validates surface elevation ordering, >= 3.0:1 border_strong contrast, >= 4.5:1 text_muted
+ * contrast, and text luminance hierarchy.
+ * Errors: WUI_TK_ERR_INVALID_ARG when palette is NULL; WUI_TK_ERR_VALIDATION when palette fails
+ * validation. When out_error is non-NULL, writes a static ASCII reason slice on failure or an empty
+ * slice on success. */
 WUI_TK_EXPORT wui_tk_status wui_tk_palette_validate(const wui_tk_palette *palette, wui_tk_str *out_error);
 
 /* Returns the canonical lowercase ASCII name for preset (borrowed static storage). */
@@ -122,107 +105,68 @@ WUI_TK_EXPORT void wui_tk_palette_builder_init(
     wui_tk_palette_builder *builder,
     const wui_tk_palette *base);
 
+/* Sets background, surface, and surface_raised on builder and returns builder (NULL if NULL). */
 WUI_TK_EXPORT wui_tk_palette_builder *wui_tk_palette_builder_surfaces(
     wui_tk_palette_builder *builder,
     wui_tk_color background,
     wui_tk_color surface,
     wui_tk_color surface_raised);
 
+/* Sets surface_hover on builder and returns builder (NULL if NULL). */
 WUI_TK_EXPORT wui_tk_palette_builder *wui_tk_palette_builder_surface_hover(
     wui_tk_palette_builder *builder,
     wui_tk_color hover);
 
+/* Sets field on builder and returns builder (NULL if NULL). */
 WUI_TK_EXPORT wui_tk_palette_builder *wui_tk_palette_builder_field(
     wui_tk_palette_builder *builder,
     wui_tk_color field);
 
-WUI_TK_EXPORT wui_tk_palette_builder *wui_tk_palette_builder_monitor(
-    wui_tk_palette_builder *builder,
-    wui_tk_color monitor);
-
+/* Sets border and border_strong on builder and returns builder (NULL if NULL). */
 WUI_TK_EXPORT wui_tk_palette_builder *wui_tk_palette_builder_borders(
     wui_tk_palette_builder *builder,
     wui_tk_color border,
     wui_tk_color border_strong);
 
+/* Sets text_primary, text_secondary, and text_muted on builder and returns builder (NULL if NULL). */
 WUI_TK_EXPORT wui_tk_palette_builder *wui_tk_palette_builder_text(
     wui_tk_palette_builder *builder,
     wui_tk_color primary,
     wui_tk_color secondary,
     wui_tk_color muted);
 
+/* Sets accent on builder, requests derived accent colors unless overridden, and returns builder (NULL if NULL). */
 WUI_TK_EXPORT wui_tk_palette_builder *wui_tk_palette_builder_accent(
     wui_tk_palette_builder *builder,
     wui_tk_color accent);
 
+/* Sets explicit accent_hover and accent_soft overrides on builder and returns builder (NULL if NULL). */
 WUI_TK_EXPORT wui_tk_palette_builder *wui_tk_palette_builder_accent_derived(
     wui_tk_palette_builder *builder,
     wui_tk_color hover,
-    wui_tk_color soft,
-    wui_tk_color marked_range);
+    wui_tk_color soft);
 
+/* Sets action, action_hover, and action_active on builder and returns builder (NULL if NULL). */
 WUI_TK_EXPORT wui_tk_palette_builder *wui_tk_palette_builder_actions(
     wui_tk_palette_builder *builder,
     wui_tk_color action,
     wui_tk_color hover,
     wui_tk_color active);
 
+/* Sets success, warning, and danger on builder and returns builder (NULL if NULL). */
 WUI_TK_EXPORT wui_tk_palette_builder *wui_tk_palette_builder_semantics(
     wui_tk_palette_builder *builder,
     wui_tk_color success,
     wui_tk_color warning,
     wui_tk_color danger);
 
-WUI_TK_EXPORT wui_tk_palette_builder *wui_tk_palette_builder_clip_colors(
-    wui_tk_palette_builder *builder,
-    wui_tk_color full,
-    wui_tk_color split,
-    wui_tk_color material,
-    wui_tk_color sequence,
-    wui_tk_color audio);
-
-WUI_TK_EXPORT wui_tk_palette_builder *wui_tk_palette_builder_color_label(
-    wui_tk_palette_builder *builder,
-    size_t index,
-    wui_tk_color color);
-
-/* Derives dependent accent colors when requested and validates the built palette. */
+/* Derives dependent accent colors when requested, validates the built palette, and writes it to
+ * out_palette. Errors: WUI_TK_ERR_INVALID_ARG when builder or out_palette is NULL;
+ * WUI_TK_ERR_VALIDATION when the palette fails validation. */
 WUI_TK_EXPORT wui_tk_status wui_tk_palette_builder_build(
     const wui_tk_palette_builder *builder,
     wui_tk_palette *out_palette,
     wui_tk_str *out_error);
-
-/* Returns the currently active process-wide UI palette (defaults to Dark preset). */
-WUI_TK_EXPORT wui_tk_palette wui_tk_theme_get(void);
-
-/* Replaces the active process-wide palette unconditionally and increments the theme epoch. */
-WUI_TK_EXPORT void wui_tk_theme_set(const wui_tk_palette *palette);
-
-/* Validates palette and applies the palette on success, incrementing the theme epoch. */
-WUI_TK_EXPORT wui_tk_status wui_tk_theme_apply_palette(
-    const wui_tk_palette *palette,
-    wui_tk_str *out_error);
-
-/* Switches the active theme to preset and increments the theme epoch. */
-WUI_TK_EXPORT void wui_tk_theme_apply_preset(wui_tk_theme_preset preset);
-
-/* Returns the monotonic theme epoch counter (starts at 1). */
-WUI_TK_EXPORT uint64_t wui_tk_theme_epoch(void);
-
-/* Updates the active UI scale factor (non-positive values clamp to 1.0). */
-WUI_TK_EXPORT void wui_tk_theme_set_scale(float scale);
-
-/* Returns the active UI scale factor. */
-WUI_TK_EXPORT float wui_tk_theme_scale(void);
-
-/* Scales logical pixels by the active UI scale factor. */
-WUI_TK_EXPORT float wui_tk_theme_px(float pixels);
-
-/* Returns the standard control frame height at the active UI scale factor. */
-WUI_TK_EXPORT float wui_tk_theme_frame_height(void);
-
-/* Returns default metrics populated at the active UI scale factor. */
-WUI_TK_EXPORT wui_tk_metrics wui_tk_theme_metrics(void);
 
 #ifdef __cplusplus
 }

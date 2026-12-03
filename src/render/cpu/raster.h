@@ -3,7 +3,8 @@
 #ifndef WUI_TK_RENDER_CPU_RASTER_H
 #define WUI_TK_RENDER_CPU_RASTER_H
 
-#include "font/internal/cell_font.h"
+#include "font/spi/cell.h"
+#include "render/cpu/pair_lut.h"
 #include "wui_tk/grid.h"
 #include "wui_tk/render.h"
 

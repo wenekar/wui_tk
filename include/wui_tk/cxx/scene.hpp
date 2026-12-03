@@ -1,4 +1,4 @@
-/* Header-only C++20 bindings for palette builder, active theme, animation table, springs, and scene. */
+/* Header-only C++20 bindings for palette builder, animation table, springs, and scene. */
 
 #ifndef WUI_TK_CXX_SCENE_HPP
 #define WUI_TK_CXX_SCENE_HPP
@@ -36,11 +36,6 @@ public:
         return *this;
     }
 
-    PaletteBuilder& monitor(wui_tk_color c) noexcept {
-        (void)wui_tk_palette_builder_monitor(&m_builder, c);
-        return *this;
-    }
-
     PaletteBuilder& borders(wui_tk_color border, wui_tk_color border_strong) noexcept {
         (void)wui_tk_palette_builder_borders(&m_builder, border, border_strong);
         return *this;
@@ -56,8 +51,8 @@ public:
         return *this;
     }
 
-    PaletteBuilder& accent_derived(wui_tk_color hover, wui_tk_color soft, wui_tk_color marked_range) noexcept {
-        (void)wui_tk_palette_builder_accent_derived(&m_builder, hover, soft, marked_range);
+    PaletteBuilder& accent_derived(wui_tk_color hover, wui_tk_color soft) noexcept {
+        (void)wui_tk_palette_builder_accent_derived(&m_builder, hover, soft);
         return *this;
     }
 
@@ -71,18 +66,6 @@ public:
         return *this;
     }
 
-    PaletteBuilder& clip_colors(
-        wui_tk_color full, wui_tk_color split, wui_tk_color material,
-        wui_tk_color sequence, wui_tk_color audio) noexcept {
-        (void)wui_tk_palette_builder_clip_colors(&m_builder, full, split, material, sequence, audio);
-        return *this;
-    }
-
-    PaletteBuilder& color_label(size_t index, wui_tk_color color) noexcept {
-        (void)wui_tk_palette_builder_color_label(&m_builder, index, color);
-        return *this;
-    }
-
     wui_tk_status build(wui_tk_palette &out_palette, wui_tk_str *out_error = nullptr) const noexcept {
         return wui_tk_palette_builder_build(&m_builder, &out_palette, out_error);
     }
@@ -90,24 +73,6 @@ public:
 private:
     wui_tk_palette_builder m_builder{};
 };
-
-/* Global theme palette & DPI scale accessors. */
-namespace theme {
-
-inline wui_tk_palette get() noexcept { return wui_tk_theme_get(); }
-inline void set(const wui_tk_palette &pal) noexcept { wui_tk_theme_set(&pal); }
-inline wui_tk_status apply_palette(const wui_tk_palette &pal, wui_tk_str *out_error = nullptr) noexcept {
-    return wui_tk_theme_apply_palette(&pal, out_error);
-}
-inline void apply_preset(wui_tk_theme_preset preset) noexcept { wui_tk_theme_apply_preset(preset); }
-inline uint64_t epoch() noexcept { return wui_tk_theme_epoch(); }
-inline void set_scale(float s) noexcept { wui_tk_theme_set_scale(s); }
-inline float scale() noexcept { return wui_tk_theme_scale(); }
-inline float px(float logical_px) noexcept { return wui_tk_theme_px(logical_px); }
-inline float frame_height() noexcept { return wui_tk_theme_frame_height(); }
-inline wui_tk_metrics metrics() noexcept { return wui_tk_theme_metrics(); }
-
-} // namespace theme
 
 /* Lightweight C++ wrapper around 1D damped spring state. */
 class Spring1D {
@@ -135,29 +100,6 @@ public:
 
 private:
     wui_tk_spring_state m_state{};
-};
-
-/* Broadcast audio meter ballistics wrapper. */
-class MeterBallistics {
-public:
-    MeterBallistics() noexcept = default;
-
-    void update(float peak_linear, float dt_seconds) noexcept {
-        wui_tk_meter_ballistics_update(&m_state, peak_linear, dt_seconds);
-    }
-    void reset_clip() noexcept { wui_tk_meter_ballistics_reset_clip(&m_state); }
-    bool is_animating(float peak_linear) const noexcept {
-        return wui_tk_meter_ballistics_is_animating(&m_state, peak_linear);
-    }
-
-    float display_linear() const noexcept { return m_state.display_linear; }
-    float peak_hold_linear() const noexcept { return m_state.peak_hold_linear; }
-    bool clipped() const noexcept { return m_state.clipped; }
-    wui_tk_meter_ballistics *raw() noexcept { return &m_state; }
-    const wui_tk_meter_ballistics *raw() const noexcept { return &m_state; }
-
-private:
-    wui_tk_meter_ballistics m_state{};
 };
 
 /* Owning RAII wrapper around wui_tk_anim_table. */

@@ -4,7 +4,7 @@
 #ifndef WUI_TK_RENDER_INTERNAL_GRID_WALK_H
 #define WUI_TK_RENDER_INTERNAL_GRID_WALK_H
 
-#include "font/internal/cell_font.h"
+#include "font/spi/cell.h"
 #include "wui_tk/grid.h"
 #include "wui_tk/str.h"
 

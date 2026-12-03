@@ -1,5 +1,6 @@
 /* No-GPU stub implementing wui_tk_gpu_* when Vulkan and Metal are disabled. */
 
+#include "render/internal/gpu_image_resolve.h"
 #include "wui_tk/gpu.h"
 #include "render/internal/gpu_atlas.h"
 #include "render/internal/gpu_external.h"
@@ -110,16 +111,8 @@ wui_tk_status wui_tk_gpu_sync_glyph_atlas(
     return wui_tk_gpu_sync_glyph_atlas_dirty(ctx, atlas, NULL);
 }
 
-wui_tk_status wui_tk_gpu_upload_waveform_peaks(
-    wui_tk_gpu_context *ctx, const uint16_t *peaks, size_t peak_count) {
-    (void)ctx;
-    (void)peaks;
-    (void)peak_count;
-    return WUI_TK_ERR_UNSUPPORTED;
-}
-
-void wui_tk_gpu_set_late_latch(
-    wui_tk_gpu_context *ctx, wui_tk_late_latch_fn fn, void *user) {
+void wui_tk_gpu_set_image_resolver(
+    wui_tk_gpu_context *ctx, wui_tk_gpu_image_resolve_fn fn, void *user) {
     (void)ctx;
     (void)fn;
     (void)user;
@@ -201,23 +194,6 @@ wui_tk_status wui_tk_gpu_render_offscreen_at(
     (void)out_rgba8;
     (void)out_bytes;
     return WUI_TK_ERR_UNSUPPORTED;
-}
-
-wui_tk_status wui_tk_gpu_bind_external_vk_slot(
-    wui_tk_gpu_context *ctx, uint8_t slot, const wui_tk_external_vk_image_desc *desc) {
-    (void)ctx;
-    (void)slot;
-    (void)desc;
-    return WUI_TK_ERR_UNSUPPORTED;
-}
-
-void wui_tk_gpu_unbind_external_slot(wui_tk_gpu_context *ctx, uint8_t slot) {
-    (void)ctx;
-    (void)slot;
-}
-
-void wui_tk_gpu_clear_external_slots(wui_tk_gpu_context *ctx) {
-    (void)ctx;
 }
 
 void wui_tk_gpu_target_extent(

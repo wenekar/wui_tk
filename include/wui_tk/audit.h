@@ -5,7 +5,6 @@
 
 #include "wui_tk/arena.h"
 #include "wui_tk/geom.h"
-#include "wui_tk/imm.h"
 #include "wui_tk/platform.h"
 #include "wui_tk/scene.h"
 #include "wui_tk/str.h"
@@ -233,36 +232,8 @@ WUI_TK_EXPORT wui_tk_status wui_tk_audit_centering_slices(
     wui_tk_arena *arena,
     wui_tk_centering_audit *out_audit);
 
-/* Audits all panel slices recorded during the current/last frame of imm at scale. */
-WUI_TK_EXPORT wui_tk_status wui_tk_audit_centering_imm(
-    const wui_tk_imm_ctx *imm,
-    float scale,
-    wui_tk_arena *arena,
-    wui_tk_centering_audit *out_audit);
-
 /* Releases any internal arena owned by audit and resets *audit to zero. */
 WUI_TK_EXPORT void wui_tk_centering_audit_destroy(wui_tk_centering_audit *audit);
-
-/* Starts process-wide recording of framed button sizes emitted by widgets. */
-WUI_TK_EXPORT void wui_tk_button_audit_start(void);
-
-/* Returns true when button-size recording is active. */
-WUI_TK_EXPORT bool wui_tk_button_audit_is_active(void);
-
-/* Records one framed button when button-size recording is active. */
-WUI_TK_EXPORT void wui_tk_button_audit_record(
-    wui_tk_str label,
-    wui_tk_rect2f rect,
-    bool auto_width,
-    bool auto_height,
-    bool primary,
-    float standard_height);
-
-/* Stops button-size recording and copies captured items into arena. */
-WUI_TK_EXPORT wui_tk_status wui_tk_button_audit_finish(
-    wui_tk_arena *arena,
-    wui_tk_button_size_item **out_items,
-    size_t *out_count);
 
 /* Evaluates explicit button items against each item's standard_height within tolerance. */
 WUI_TK_EXPORT wui_tk_status wui_tk_audit_button_items(
@@ -273,18 +244,10 @@ WUI_TK_EXPORT wui_tk_status wui_tk_audit_button_items(
     wui_tk_arena *arena,
     wui_tk_button_size_audit *out_audit);
 
-/* Formats one button-size item as a human-readable diagnostic line inside arena. */
+/* Formats a single button-size item as a human-readable diagnostic line inside arena. */
 WUI_TK_EXPORT wui_tk_str wui_tk_audit_format_button_size_item(
     const wui_tk_button_size_item *item,
     wui_tk_arena *arena);
-
-/* Audits every framed button recorded in imm against its recorded standard_height at scale.
- * Allocates output slices in arena when non-NULL, or in out_audit->owned_arena when arena is NULL. */
-WUI_TK_EXPORT wui_tk_status wui_tk_audit_buttons(
-    const wui_tk_imm_ctx *imm,
-    float scale,
-    wui_tk_arena *arena,
-    wui_tk_button_size_audit *out_audit);
 
 /* Releases any internal arena owned by audit and resets *audit to zero. */
 WUI_TK_EXPORT void wui_tk_button_size_audit_destroy(wui_tk_button_size_audit *audit);

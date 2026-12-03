@@ -438,14 +438,14 @@ static void public_scope_workflow_test(void)
     assert(wui_tk_keymap_lookup_scoped(wui_tk_yasl_window_keymap(two), &ctrl_k, scope) == id);
 
     /* A reload with a clear line replaces the app bindings only. */
-    char path[] = "/tmp/wsap-key-route-XXXXXX";
+    char path[] = "/tmp/wui-tk-key-route-XXXXXX";
     int fd = mkstemp(path);
     assert(fd >= 0);
     FILE *file = fdopen(fd, "w");
     assert(file);
     fputs("clear\nctrl+y = scroll_down\n", file);
     assert(fclose(file) == 0);
-    assert(setenv("WSAP_INPUT_CONFIG", path, 1) == 0);
+    assert(setenv("WUI_TK_INPUT_CONFIG", path, 1) == 0);
     wui_tk_input_config_init(NULL);
     wui_tk_yasl_host_reload_input(&host);
     press(&f, 'y');
@@ -474,7 +474,7 @@ static void public_scope_workflow_test(void)
     wui_tk_yasl_window_destroy(three);
     wui_tk_yasl_window_destroy(two);
     unlink(path);
-    assert(setenv("WSAP_INPUT_CONFIG", "NONE", 1) == 0);
+    assert(setenv("WUI_TK_INPUT_CONFIG", "NONE", 1) == 0);
     wui_tk_input_config_init(NULL);
     teardown(&f);
 }

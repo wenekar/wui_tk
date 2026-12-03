@@ -1,6 +1,10 @@
 test_assert_args = is_msvc_syntax ? ['/UNDEBUG'] : ['-UNDEBUG']
 has_c_threads = system != 'windows' or cc.has_header('threads.h')
 
+dirgraph_script = meson.project_source_root() / 'tools' / 'dev' / 'dirgraph.py'
+test('wui_tk_dirgraph_self_test', python, args: ['-I', dirgraph_script, '--self-test'])
+test('wui_tk_dirgraph', python, args: ['-I', dirgraph_script, meson.project_source_root()])
+
 test_core = executable(
     'wui_tk_test_core',
     files('core/test_core.c'),
@@ -136,15 +140,6 @@ if system != 'windows'
     )
     test('wui_tk_proc', test_proc)
 
-    test_latency_probe = executable(
-        'wui_tk_test_latency_probe',
-        files('loop/latency_probe_test.c'),
-        c_args: test_assert_args,
-        dependencies: [wui_tk_base_dep, thread_dep],
-        override_options: ['werror=true'],
-    )
-    test('wui_tk_latency_probe', test_latency_probe)
-
     test_input = executable(
         'wui_tk_test_input',
         files('input/input_test.c'),
@@ -177,7 +172,9 @@ if has_yasl
     host_yasl_test_names = [
         'host_registry',
         'host_veto',
+        'observer',
         'stats',
+        'translate_event',
         'window_present',
         'ui_input',
         'text_menu',
@@ -296,6 +293,42 @@ if has_c_threads
         dependencies: [wui_tk_render_dep],
     )
     test('wui_tk_render', test_render, env: render_test_env)
+
+    test_render_regression = executable(
+        'wui_tk_test_render_regression',
+        files('render/regression_test.c'),
+        c_args: test_assert_args,
+        include_directories: [src_inc, threads_compat_inc],
+        dependencies: [wui_tk_render_dep],
+        override_options: ['werror=true'],
+    )
+    foreach regression_case : ['stale-image', 'nearest-filter', 'atlas-lifetime']
+        test(
+            'wui_tk_render_regression_' + regression_case.replace('-', '_'),
+            test_render_regression,
+            args: [regression_case],
+            env: render_test_env,
+        )
+    endforeach
+
+    if has_cpu_render
+        test_render_image_store = executable(
+            'wui_tk_test_render_image_store',
+            files('render/image_store_test.c'),
+            c_args: test_assert_args,
+            include_directories: [src_inc, threads_compat_inc],
+            dependencies: [wui_tk_render_dep],
+            override_options: ['werror=true'],
+        )
+        foreach image_case : ['cpu-draw', 'gpu-parity', 'nearest-filter', 'update', 'retire', 'gpu-transitions', 'free-function', 'formats']
+            test(
+                'wui_tk_render_image_store_' + image_case.replace('-', '_'),
+                test_render_image_store,
+                args: [image_case],
+                env: render_test_env,
+            )
+        endforeach
+    endif
 endif
 
 if host_machine.system() == 'darwin'

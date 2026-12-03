@@ -1,4 +1,4 @@
-/* Platform, filesystem, process, options, JSON writer, signals, and latency probe APIs. */
+/* Platform, filesystem, process, options, JSON writer, signals, and host observer APIs. */
 
 #ifndef WUI_TK_PLATFORM_H
 #define WUI_TK_PLATFORM_H
@@ -352,66 +352,62 @@ WUI_TK_EXPORT bool wui_tk_signal_ignore(int signo, struct sigaction *old);
 WUI_TK_EXPORT void wui_tk_signal_restore(int signo, const struct sigaction *old);
 
 /* ---------------------------------------------------------------------------
- * Shared-memory latency probe
+ * Host telemetry observer
  * --------------------------------------------------------------------------- */
 
-#define WUI_TK_LATENCY_PRESENTATION_VSYNC (1u << 0)
-#define WUI_TK_LATENCY_PRESENTATION_ZERO_COPY (1u << 3)
+/* Presentation synchronized to the display vertical blanking interval. */
+#define WUI_TK_HOST_PRESENT_VSYNC         (1u << 0)
+/* Presentation timestamp derived from a hardware display clock. */
+#define WUI_TK_HOST_PRESENT_HW_CLOCK      (1u << 1)
+/* Presentation completion confirmed by hardware scanout feedback. */
+#define WUI_TK_HOST_PRESENT_HW_COMPLETION (1u << 2)
+/* Frame buffer scanned out directly without compositor composition copies. */
+#define WUI_TK_HOST_PRESENT_ZERO_COPY     (1u << 3)
 
-typedef enum wui_tk_latency_stage {
-    WUI_TK_LATENCY_STAGE_KEY_IN = 0,
-    WUI_TK_LATENCY_STAGE_PTY_WRITTEN = 1,
-    WUI_TK_LATENCY_STAGE_PTY_READ = 2,
-    WUI_TK_LATENCY_STAGE_RENDER_START = 3,
-    WUI_TK_LATENCY_STAGE_COMMIT = 4,
-    WUI_TK_LATENCY_STAGE_COUNT = 5
-} wui_tk_latency_stage;
+/* Display presentation completion report delivered to wui_tk_host_observer.on_presented.
+ * Both presented_ns and received_ns use the CLOCK_MONOTONIC nanosecond clock domain. */
+typedef struct wui_tk_host_presentation {
+    /* Value returned by begin_present() when the frame acquired a drawable, or 0 for
+     * frames without a caller token (including startup frames reporting capability). */
+    uint64_t token;
+    /* CLOCK_MONOTONIC presentation timestamp in nanoseconds, or 0 when discarded. */
+    uint64_t presented_ns;
+    /* CLOCK_MONOTONIC timestamp in nanoseconds when presentation feedback arrived. */
+    uint64_t received_ns;
+    /* Display refresh interval in nanoseconds, or 0 when unavailable. */
+    uint32_t refresh_ns;
+    /* Bitmask of WUI_TK_HOST_PRESENT_* presentation properties. */
+    uint32_t flags;
+    /* True when the display or compositor discarded the frame before presentation. */
+    bool discarded;
+} wui_tk_host_presentation;
 
-/* Shared-memory latency probe layout. Fields match atomic 32/64-bit ABI; use the
- * wui_tk_latency_probe_shm_* helpers for atomic cross-thread/cross-process reads and writes. */
-typedef struct wui_tk_latency_probe_shm {
-    uint32_t focused;
-    uint32_t ready;
-    uint64_t focus_losses;
-    uint32_t presentation_supported;
-    uint32_t fullscreen;
-    uint64_t request;
-    uint64_t completed;
-    uint64_t presented;
-    uint64_t stage_ns[WUI_TK_LATENCY_STAGE_COUNT];
-    uint64_t presentation_ns;
-    uint64_t presentation_received_ns;
-    uint32_t presentation_refresh_ns;
-    uint32_t presentation_flags;
-    uint64_t discarded;
-} wui_tk_latency_probe_shm;
-
-WUI_TK_EXPORT void wui_tk_latency_probe_init(void);
-WUI_TK_EXPORT void wui_tk_latency_probe_complete(void);
-WUI_TK_EXPORT void wui_tk_latency_probe_set_focus(bool focused);
-WUI_TK_EXPORT void wui_tk_latency_probe_stage(wui_tk_latency_stage stage);
-WUI_TK_EXPORT void wui_tk_latency_probe_scan_output(const char *data, size_t len);
-WUI_TK_EXPORT void wui_tk_latency_probe_fullscreen(bool fullscreen);
-WUI_TK_EXPORT uint64_t wui_tk_latency_probe_frame_target(void);
-WUI_TK_EXPORT void wui_tk_latency_probe_presented(
-    uint64_t sample,
-    uint64_t presented_ns,
-    uint64_t received_ns,
-    uint32_t refresh_ns,
-    uint32_t flags);
-
-/* Atomic SHM field accessors for benchmark readers and tests. */
-WUI_TK_EXPORT void wui_tk_latency_probe_shm_set_request(wui_tk_latency_probe_shm *shm, uint64_t sample);
-WUI_TK_EXPORT uint64_t wui_tk_latency_probe_shm_request(const wui_tk_latency_probe_shm *shm);
-WUI_TK_EXPORT uint64_t wui_tk_latency_probe_shm_completed(const wui_tk_latency_probe_shm *shm);
-WUI_TK_EXPORT uint64_t wui_tk_latency_probe_shm_presented(const wui_tk_latency_probe_shm *shm);
-WUI_TK_EXPORT void wui_tk_latency_probe_shm_set_presented(wui_tk_latency_probe_shm *shm, uint64_t sample);
-WUI_TK_EXPORT uint64_t wui_tk_latency_probe_shm_discarded(const wui_tk_latency_probe_shm *shm);
-WUI_TK_EXPORT uint32_t wui_tk_latency_probe_shm_presentation_supported(const wui_tk_latency_probe_shm *shm);
-WUI_TK_EXPORT uint32_t wui_tk_latency_probe_shm_focused(const wui_tk_latency_probe_shm *shm);
-WUI_TK_EXPORT uint32_t wui_tk_latency_probe_shm_ready(const wui_tk_latency_probe_shm *shm);
-WUI_TK_EXPORT uint32_t wui_tk_latency_probe_shm_fullscreen(const wui_tk_latency_probe_shm *shm);
-WUI_TK_EXPORT uint64_t wui_tk_latency_probe_shm_focus_losses(const wui_tk_latency_probe_shm *shm);
+/* Host-agnostic telemetry callback table for window state, key press, and display
+ * presentation events. Zero-initialized {0} disables all notifications. Every callback
+ * pointer is optional; a NULL callback skips that notification. Keep userdata valid until
+ * the observer is detached or replaced, or until the host or application runner exits. */
+typedef struct wui_tk_host_observer {
+    /* Runs on the UI thread once with focused == true when a window opens already focused,
+     * and on subsequent focus transitions. Does not run when a window opens unfocused or
+     * when a repeated event reports the current focus state. */
+    void (*on_focus)(void *userdata, bool focused);
+    /* Runs on the UI thread when a window opens and on window state updates; callbacks can
+     * receive repeated notifications with the same fullscreen value. */
+    void (*on_fullscreen)(void *userdata, bool fullscreen);
+    /* Runs on the UI thread on an initial key press only (excludes key repeat and release). */
+    void (*on_key_input)(void *userdata);
+    /* Runs on the UI thread when a frame acquires its presentation drawable and returns an
+     * opaque caller token forwarded in the matching on_presented report. Startup frames
+     * where begin_present returns 0 or is NULL still invoke on_presented when the backend
+     * delivers presentation feedback. */
+    uint64_t (*begin_present)(void *userdata);
+    /* Runs on a display or presentation feedback thread when a submitted drawable presents
+     * or is discarded. Receives CLOCK_MONOTONIC timestamps in info. Must be thread-safe
+     * and must not call host, window, or renderer APIs. */
+    void (*on_presented)(void *userdata, const wui_tk_host_presentation *info);
+    /* Caller-owned context pointer passed as the first argument to every callback. */
+    void *userdata;
+} wui_tk_host_observer;
 
 #ifdef __cplusplus
 }

@@ -185,15 +185,6 @@ typedef struct wui_tk_anim_table {
     wui_tk_motion_preset preset;
 } wui_tk_anim_table;
 
-/* Broadcast-style audio meter ballistics: fast attack, 20 dB/s falloff, 1.2 s peak hold.
- * Zero-initialized {0} represents silence at 0.0 linear amplitude. */
-typedef struct wui_tk_meter_ballistics {
-    float display_linear;
-    float peak_hold_linear;
-    float peak_hold_remaining_s;
-    bool clipped;
-} wui_tk_meter_ballistics;
-
 /* Initializes table to empty state. Safe on zero-initialized structs. */
 WUI_TK_EXPORT void wui_tk_anim_table_init(wui_tk_anim_table *table);
 
@@ -263,20 +254,6 @@ WUI_TK_EXPORT bool wui_tk_anim_table_has_active_transitions(
 
 /* Returns the latest transition completion timestamp in milliseconds. */
 WUI_TK_EXPORT uint32_t wui_tk_anim_table_latest_end_ms(const wui_tk_anim_table *table);
-
-/* Advances audio meter ballistics by dt_seconds with peak current_peak_linear. */
-WUI_TK_EXPORT void wui_tk_meter_ballistics_update(
-    wui_tk_meter_ballistics *meter,
-    float current_peak_linear,
-    float dt_seconds);
-
-/* Clears the latched clip indicator on meter. */
-WUI_TK_EXPORT void wui_tk_meter_ballistics_reset_clip(wui_tk_meter_ballistics *meter);
-
-/* Returns true while meter display or peak-hold indicator is still settling toward current_peak_linear. */
-WUI_TK_EXPORT bool wui_tk_meter_ballistics_is_animating(
-    const wui_tk_meter_ballistics *meter,
-    float current_peak_linear);
 
 /* Scalar tween between from and to over [start_ms, start_ms + duration_ms].
  * Zero-initialized {0} represents a finished tween at 0.0f. */

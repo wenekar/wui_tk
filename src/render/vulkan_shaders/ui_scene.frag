@@ -1,29 +1,14 @@
 #version 450
 
-/* Unified analytic SDF, glyph coverage, textured quad, and waveform fragment
- * shader for wui_tk_scene. Outputs straight-alpha sRGB RGBA for SRC_ALPHA /
+/* Unified analytic SDF, glyph coverage, and textured quad fragment shader for
+ * wui_tk_scene. Outputs straight-alpha sRGB RGBA for SRC_ALPHA /
  * ONE_MINUS_SRC_ALPHA blending on UNORM targets, with optional sRGB-to-linear
  * conversion when targeting an _SRGB swapchain. */
 
 layout(constant_id = 0) const uint uOutputSrgbEncode = 0u;
 
-struct UiWaveformDrawGpu {
-    uint sampleOffset;
-    uint sampleCount;
-    float sourceStartSample;
-    float samplesPerLogicalPx;
-};
-
 layout(std430, set = 0, binding = 2) readonly buffer ClipBuffer {
     vec4 clipRects[];
-};
-
-layout(std430, set = 0, binding = 3) readonly buffer WaveformDrawBuffer {
-    UiWaveformDrawGpu waveformDraws[];
-};
-
-layout(std430, set = 0, binding = 4) readonly buffer WaveformPeakBuffer {
-    uint packedPeaks[];
 };
 
 layout(set = 0, binding = 5) uniform sampler2D uGlyphAtlas;
@@ -96,37 +81,6 @@ float shadowErf(float x) {
     return s - s / (sq * sq);
 }
 
-float sdPlayheadCap(vec2 p, vec2 halfSize) {
-    float w = max(halfSize.x, 0.5);
-    float h = max(halfSize.y, 0.5);
-    float shoulderY = -h + 2.0 * h * 0.52;
-
-    vec2 verts[5];
-    verts[0] = vec2(-w, -h);
-    verts[1] = vec2(w, -h);
-    verts[2] = vec2(w, shoulderY);
-    verts[3] = vec2(0.0, h);
-    verts[4] = vec2(-w, shoulderY);
-
-    float minDistSq = dot(p - verts[0], p - verts[0]);
-    float winding = 1.0;
-    int prev = 4;
-    for (int i = 0; i < 5; i++) {
-        vec2 edge = verts[prev] - verts[i];
-        vec2 rel = p - verts[i];
-        float edgeLenSq = max(dot(edge, edge), 1e-6);
-        vec2 perp = rel - edge * clamp(dot(rel, edge) / edgeLenSq, 0.0, 1.0);
-        minDistSq = min(minDistSq, dot(perp, perp));
-
-        bvec3 cond = bvec3(p.y >= verts[i].y, p.y < verts[prev].y, edge.x * rel.y > edge.y * rel.x);
-        if (all(cond) || all(not(cond))) {
-            winding = -winding;
-        }
-        prev = i;
-    }
-    return winding * sqrt(minDistSq);
-}
-
 vec4 blendInnerStroke(vec4 fill, vec4 border, float signedDist, float borderWidthPx, float effDpr) {
     if (borderWidthPx <= 0.0 || border.a <= 0.0) {
         return fill;
@@ -179,9 +133,41 @@ vec4 sampleUiTexture(uint slot, vec2 uv) {
     }
 }
 
-uint readWaveformPeak16(uint sampleIndex) {
-    uint word = packedPeaks[sampleIndex >> 1u];
-    return ((sampleIndex & 1u) == 0u) ? (word & 0xFFFFu) : ((word >> 16u) & 0xFFFFu);
+ivec2 uiTextureSize(uint slot) {
+    switch (slot & 31u) {
+        case 0u:  return textureSize(uTextures[0], 0);
+        case 1u:  return textureSize(uTextures[1], 0);
+        case 2u:  return textureSize(uTextures[2], 0);
+        case 3u:  return textureSize(uTextures[3], 0);
+        case 4u:  return textureSize(uTextures[4], 0);
+        case 5u:  return textureSize(uTextures[5], 0);
+        case 6u:  return textureSize(uTextures[6], 0);
+        case 7u:  return textureSize(uTextures[7], 0);
+        case 8u:  return textureSize(uTextures[8], 0);
+        case 9u:  return textureSize(uTextures[9], 0);
+        case 10u: return textureSize(uTextures[10], 0);
+        case 11u: return textureSize(uTextures[11], 0);
+        case 12u: return textureSize(uTextures[12], 0);
+        case 13u: return textureSize(uTextures[13], 0);
+        case 14u: return textureSize(uTextures[14], 0);
+        case 15u: return textureSize(uTextures[15], 0);
+        case 16u: return textureSize(uTextures[16], 0);
+        case 17u: return textureSize(uTextures[17], 0);
+        case 18u: return textureSize(uTextures[18], 0);
+        case 19u: return textureSize(uTextures[19], 0);
+        case 20u: return textureSize(uTextures[20], 0);
+        case 21u: return textureSize(uTextures[21], 0);
+        case 22u: return textureSize(uTextures[22], 0);
+        case 23u: return textureSize(uTextures[23], 0);
+        case 24u: return textureSize(uTextures[24], 0);
+        case 25u: return textureSize(uTextures[25], 0);
+        case 26u: return textureSize(uTextures[26], 0);
+        case 27u: return textureSize(uTextures[27], 0);
+        case 28u: return textureSize(uTextures[28], 0);
+        case 29u: return textureSize(uTextures[29], 0);
+        case 30u: return textureSize(uTextures[30], 0);
+        default:  return textureSize(uTextures[31], 0);
+    }
 }
 
 void main() {
@@ -213,10 +199,16 @@ void main() {
         float outerCov = clamp(0.5 - d * effDpr, 0.0, 1.0);
         color = blendInnerStroke(vFill, vBorder, d, borderWidthPx, effDpr);
         color.a *= outerCov;
-    } else if (kind == 1u) {
+    } else if (kind == 1u || kind == 6u) {
         float d = sdRoundedBox(vLocalPos, vHalfSize, cornerMask, radiusPx);
         float outerCov = clamp(0.5 - d * effDpr, 0.0, 1.0);
-        vec4 texel = sampleUiTexture(texSlot, vUv);
+        vec2 uv = vUv;
+        if (kind == 6u) {
+            /* The linear sampler returns a single texel unfiltered when sampled at its center. */
+            vec2 texSize = vec2(uiTextureSize(texSlot));
+            uv = (floor(uv * texSize) + 0.5) / texSize;
+        }
+        vec4 texel = sampleUiTexture(texSlot, uv);
         vec4 base = vec4(texel.rgb * vFill.rgb, texel.a * vFill.a);
         color = blendInnerStroke(base, vBorder, d, borderWidthPx, effDpr);
         color.a *= outerCov;
@@ -309,35 +301,6 @@ void main() {
             : abs(length(p) - ringRadius);
         float d = dRing - strokeWidth * 0.5;
         float cov = clamp(0.5 - d * effDpr, 0.0, 1.0);
-        color = vec4(vFill.rgb, vFill.a * cov);
-    } else if (kind == 6u) {
-        float d = sdPlayheadCap(vLocalPos, vHalfSize);
-        float cov = clamp(0.5 - d * effDpr, 0.0, 1.0);
-        color = blendInnerStroke(vFill, vBorder, d, borderWidthPx, effDpr);
-        color.a *= cov;
-    } else if (kind == 7u) {
-        UiWaveformDrawGpu wf = waveformDraws[vRawUv.x];
-        if (wf.sampleCount == 0u) {
-            discard;
-        }
-        float relX = clamp(vLocalPos.x + vHalfSize.x, 0.0, vHalfSize.x * 2.0);
-        float s0 = wf.sourceStartSample + relX * wf.samplesPerLogicalPx;
-        float s1 = s0 + max(wf.samplesPerLogicalPx, 1.0);
-        uint maxPeak = 0u;
-        if (s1 >= 0.0 && s0 < float(wf.sampleCount)) {
-            int i0 = clamp(int(floor(s0)), 0, int(wf.sampleCount) - 1);
-            int i1 = clamp(int(ceil(s1)), i0 + 1, int(wf.sampleCount));
-            int span = i1 - i0;
-            int taps = min(span, 32);
-            for (int k = 0; k < taps; k++) {
-                uint sampleIndex = wf.sampleOffset + uint(i0 + (k * span) / taps);
-                maxPeak = max(maxPeak, readWaveformPeak16(sampleIndex));
-            }
-        }
-        float gain = (vRawUv.y > 0u) ? (float(vRawUv.y) * (1.0 / 256.0)) : 1.0;
-        float amp = clamp((float(maxPeak) * (1.0 / 65535.0)) * gain, 0.0, 1.0);
-        float dBar = abs(vLocalPos.y) - amp * vHalfSize.y;
-        float cov = clamp(0.5 - dBar * effDpr, 0.0, 1.0);
         color = vec4(vFill.rgb, vFill.a * cov);
     }
 

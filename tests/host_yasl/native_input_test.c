@@ -336,7 +336,7 @@ static void image_drop_writes_no_file_test(void)
 {
     static const char image_bytes[] = { 'P', 'N', 'G', 0, 1, 0, 2, 'x' };
     char runtime[PATH_MAX];
-    snprintf(runtime, PATH_MAX, "/tmp/wsap-drop-XXXXXX");
+    snprintf(runtime, PATH_MAX, "/tmp/wui-tk-drop-XXXXXX");
     assert(mkdtemp(runtime));
     assert(setenv("XDG_RUNTIME_DIR", runtime, 1) == 0);
 
@@ -348,7 +348,7 @@ static void image_drop_writes_no_file_test(void)
     wui_tk_yasl_drop_cleanup();
 
     char drops[PATH_MAX + 32];
-    snprintf(drops, sizeof(drops), "%s/wsap_term", runtime);
+    snprintf(drops, sizeof(drops), "%s/wui_tk", runtime);
     assert(access(drops, F_OK) != 0);
     assert(rmdir(runtime) == 0);
 }

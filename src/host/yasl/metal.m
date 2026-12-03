@@ -1,5 +1,6 @@
 #import <AppKit/AppKit.h>
 #import <Metal/Metal.h>
+#import <QuartzCore/CABase.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <QuartzCore/CATransaction.h>
 #import <QuartzCore/QuartzCore.h>
@@ -7,7 +8,6 @@
 
 #include <yasl/yasl.h>
 
-#include "base/platform/darwin/host_time.h"
 #include "host/yasl/gpu_surface_internal.h"
 #include "wui_tk/gpu.h"
 #include "wui_tk/platform.h"
@@ -50,25 +50,31 @@ static bool in_live_resize(struct yasl_surface *s)
 }
 
 /*
- * One reference of a present watch, held by one presented handler. A block
- * retains the object that it captures when the display copies it, and the
- * display releases that object when it drops the block. The watch therefore
- * outlives the window that reported it, and the last report frees it.
+ * One reference of a present watch and an optional observer box, held by one
+ * presented handler. A block retains the object that it captures when the
+ * display copies it, and the display releases that object when it drops the
+ * block. Both objects therefore outlive the window and host that reported them,
+ * and the last report frees them.
  */
 @interface WuiTkWindowPresentRef : NSObject
 {
     wui_tk_yasl_present_watch *watch;
+    wui_tk_yasl_observer_box *observer;
 }
-- (instancetype)initWithWatch:(wui_tk_yasl_present_watch *)w;
+- (instancetype)initWithWatch:(wui_tk_yasl_present_watch *)w
+                     observer:(wui_tk_yasl_observer_box *)obs;
 - (wui_tk_yasl_present_watch *)presentWatch;
+- (wui_tk_yasl_observer_box *)observerBox;
 @end
 
 @implementation WuiTkWindowPresentRef
 - (instancetype)initWithWatch:(wui_tk_yasl_present_watch *)w
+                     observer:(wui_tk_yasl_observer_box *)obs
 {
     self = [super init];
     if (self) {
         watch = wui_tk_yasl_present_watch_ref(w);
+        observer = wui_tk_yasl_observer_box_ref(obs);
     }
     return self;
 }
@@ -76,9 +82,14 @@ static bool in_live_resize(struct yasl_surface *s)
 {
     return watch;
 }
+- (wui_tk_yasl_observer_box *)observerBox
+{
+    return observer;
+}
 - (void)dealloc
 {
     wui_tk_yasl_present_watch_unref(watch);
+    wui_tk_yasl_observer_box_unref(observer);
     [super dealloc];
 }
 @end
@@ -86,31 +97,55 @@ static bool in_live_resize(struct yasl_surface *s)
 /* The values that one presented handler reports. The handler copies them, so
  * it holds no pointer to the frame, the window, or the layer. */
 struct present_report {
-    /* The latency probe sample of the frame, or 0. */
-    uint64_t sample;
+    /* Token returned by observer->begin_present(), or 0. */
+    uint64_t token;
     uint32_t refresh_ns;
     uint32_t flags;
 };
 
+/* Metal host time excludes sleep. Map it to the monotonic nanosecond clock
+ * using the two clocks at the time the callback is received. */
+static inline double darwin_host_time_offset_ns(uint64_t now_ns)
+{
+    return (double)now_ns - CACurrentMediaTime() * 1e9;
+}
+
+static inline uint64_t darwin_host_time_ns(double seconds, double offset_ns)
+{
+    double ns = seconds * 1e9 + offset_ns;
+    return seconds > 0.0 && ns > 0.0 ? (uint64_t)(ns + 0.5) : 0u;
+}
+
 /*
  * Runs on the display thread when the drawable is presented or discarded. It
- * reads the copied report and the shared probe fields only, so a window that
- * closed after the frame still costs nothing and no main-thread API runs here.
+ * reads the copied report, present watch, and detached-safe observer box only,
+ * so a closed window or destroyed host costs nothing and no main-thread API
+ * runs here.
  */
 static void report_presented(
     wui_tk_yasl_present_watch *presents,
+    wui_tk_yasl_observer_box *observer,
     struct present_report report,
     id<MTLDrawable> drawable)
 {
     uint64_t received_ns = yasl_time_ns();
-    uint64_t presented_ns = wui_tk_darwin_host_time_ns(
-        drawable.presentedTime, wui_tk_darwin_host_time_offset_ns(received_ns));
+    uint64_t presented_ns = darwin_host_time_ns(
+        drawable.presentedTime, darwin_host_time_offset_ns(received_ns));
     /* A discarded frame reached no display, so it is not a presentation. */
     if (presented_ns) {
         wui_tk_yasl_present_watch_note_presented(presents);
     }
-    wui_tk_latency_probe_presented(
-        report.sample, presented_ns, received_ns, report.refresh_ns, report.flags);
+    if (observer) {
+        wui_tk_host_presentation info = {
+            .token = report.token,
+            .presented_ns = presented_ns,
+            .received_ns = received_ns,
+            .refresh_ns = report.refresh_ns,
+            .flags = report.flags,
+            .discarded = presented_ns == 0u,
+        };
+        wui_tk_yasl_observer_box_on_presented(observer, &info);
+    }
 }
 
 /* One drawable for one frame. A second call gives the drawable of the first,
@@ -125,21 +160,32 @@ struct acquire_state {
     wui_tk_gpu_target_desc target_desc;
 };
 
-/* Attaches the presented handler of the frame. The sample of the latency probe
- * is captured here, on the thread that submits the frame, so feedback that
- * arrives late or out of order cannot complete another sample. */
+/* Attaches the presented handler of the frame. The observer token is captured
+ * here, on the thread that submits the frame, so feedback that arrives late or
+ * out of order cannot complete another sample. Startup frames where
+ * begin_present() returns 0 still attach the handler and deliver on_presented(). */
 static void watch_presented(struct acquire_state *state)
 {
-    struct present_report report = {
-        .sample = state->watch.sample ? wui_tk_latency_probe_frame_target() : 0,
-        .refresh_ns = (uint32_t)yasl_surface_frame_interval_ns(state->surface),
-        .flags = state->paced ? WUI_TK_LATENCY_PRESENTATION_VSYNC : 0,
-    };
+    wui_tk_yasl_observer_box *observer =
+        state->watch.sample ? state->watch.observer : NULL;
+    /* Retain the observer box before begin_present() so a re-entrant
+     * wui_tk_yasl_host_set_observer() cannot free the box before the
+     * presented handler captures it. */
     WuiTkWindowPresentRef *ref =
-        [[WuiTkWindowPresentRef alloc] initWithWatch:state->watch.presents];
+        [[WuiTkWindowPresentRef alloc] initWithWatch:state->watch.presents
+                                            observer:observer];
+    if (!ref) {
+        return;
+    }
+    wui_tk_yasl_observer_box *held = [ref observerBox];
+    struct present_report report = {
+        .token = held ? wui_tk_yasl_observer_box_begin_present(held) : 0u,
+        .refresh_ns = (uint32_t)yasl_surface_frame_interval_ns(state->surface),
+        .flags = state->paced ? WUI_TK_HOST_PRESENT_VSYNC : 0u,
+    };
     id<MTLDrawable> drawable = state->drawable;
     [drawable addPresentedHandler:^(id<MTLDrawable> presented) {
-        report_presented([ref presentWatch], report, presented);
+        report_presented([ref presentWatch], [ref observerBox], report, presented);
     }];
     [ref release];
 }

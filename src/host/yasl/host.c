@@ -1,11 +1,148 @@
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include <yasl/yasl.h>
+#include "host/yasl/gpu_surface_internal.h"
 #include "host/yasl/internal.h"
 #include "wui_tk/platform.h"
 #include "wui_tk/types.h"
+
+/* Mutex-guarded refcounted observer box shared between the UI thread and any
+ * display-thread presentation callbacks. Detach acquires lock before clearing
+ * active, guaranteeing that caller userdata is never read after detach returns. */
+struct wui_tk_yasl_observer_box {
+    pthread_mutex_t lock;
+    _Atomic unsigned refs;
+    bool active;
+    wui_tk_host_observer observer;
+};
+
+static wui_tk_yasl_observer_box *observer_box_new(
+    const wui_tk_host_observer *observer)
+{
+    if (!observer) {
+        return NULL;
+    }
+    wui_tk_yasl_observer_box *box = calloc(1u, sizeof(*box));
+    if (!box) {
+        return NULL;
+    }
+    if (pthread_mutex_init(&box->lock, NULL) != 0) {
+        free(box);
+        return NULL;
+    }
+    atomic_store_explicit(&box->refs, 1u, memory_order_relaxed);
+    box->active = true;
+    box->observer = *observer;
+    return box;
+}
+
+wui_tk_yasl_observer_box *wui_tk_yasl_observer_box_ref(
+    wui_tk_yasl_observer_box *box)
+{
+    if (box) {
+        atomic_fetch_add_explicit(&box->refs, 1u, memory_order_relaxed);
+    }
+    return box;
+}
+
+void wui_tk_yasl_observer_box_unref(wui_tk_yasl_observer_box *box)
+{
+    if (box && atomic_fetch_sub_explicit(&box->refs, 1u, memory_order_acq_rel) == 1u) {
+        pthread_mutex_destroy(&box->lock);
+        free(box);
+    }
+}
+
+static void observer_box_detach(wui_tk_yasl_observer_box *box)
+{
+    if (!box) {
+        return;
+    }
+    pthread_mutex_lock(&box->lock);
+    box->active = false;
+    box->observer = (wui_tk_host_observer){0};
+    pthread_mutex_unlock(&box->lock);
+    wui_tk_yasl_observer_box_unref(box);
+}
+
+uint64_t wui_tk_yasl_observer_box_begin_present(wui_tk_yasl_observer_box *box)
+{
+    if (!box) {
+        return 0u;
+    }
+    pthread_mutex_lock(&box->lock);
+    uint64_t (*fn)(void *) = box->active ? box->observer.begin_present : NULL;
+    void *ud = box->observer.userdata;
+    pthread_mutex_unlock(&box->lock);
+    return fn ? fn(ud) : 0u;
+}
+
+void wui_tk_yasl_observer_box_on_presented(
+    wui_tk_yasl_observer_box *box,
+    const wui_tk_host_presentation *info)
+{
+    if (!box || !info) {
+        return;
+    }
+    pthread_mutex_lock(&box->lock);
+    if (box->active && box->observer.on_presented) {
+        box->observer.on_presented(box->observer.userdata, info);
+    }
+    pthread_mutex_unlock(&box->lock);
+}
+
+void wui_tk_yasl_host_set_observer(
+    wui_tk_yasl_host *host,
+    const wui_tk_host_observer *observer)
+{
+    if (!host) {
+        return;
+    }
+    wui_tk_yasl_observer_box *next = observer ? observer_box_new(observer) : NULL;
+    wui_tk_yasl_observer_box *prev = host->observer;
+    host->observer = next;
+    observer_box_detach(prev);
+}
+
+void wui_tk_yasl_host_observe_focus(wui_tk_yasl_host *host, bool focused)
+{
+    wui_tk_yasl_observer_box *box = host ? host->observer : NULL;
+    if (!box) {
+        return;
+    }
+    wui_tk_host_observer obs = box->observer;
+    if (obs.on_focus) {
+        obs.on_focus(obs.userdata, focused);
+    }
+}
+
+void wui_tk_yasl_host_observe_fullscreen(wui_tk_yasl_host *host, bool fullscreen)
+{
+    wui_tk_yasl_observer_box *box = host ? host->observer : NULL;
+    if (!box) {
+        return;
+    }
+    wui_tk_host_observer obs = box->observer;
+    if (obs.on_fullscreen) {
+        obs.on_fullscreen(obs.userdata, fullscreen);
+    }
+}
+
+void wui_tk_yasl_host_observe_key_input(wui_tk_yasl_host *host)
+{
+    wui_tk_yasl_observer_box *box = host ? host->observer : NULL;
+    if (!box) {
+        return;
+    }
+    wui_tk_host_observer obs = box->observer;
+    if (obs.on_key_input) {
+        obs.on_key_input(obs.userdata);
+    }
+}
 
 /* The live hosts of the process. The debugger reads this array, so it must
  * stay a global array with external linkage. A host enters on init and leaves
@@ -79,6 +216,7 @@ void wui_tk_yasl_host_destroy(wui_tk_yasl_host *host)
         wui_tk_yasl_window_close(host->windows[host->count - 1]);
     }
     wui_tk_yasl_host_reap(host);
+    wui_tk_yasl_host_set_observer(host, NULL);
     yasl_loop_del_timer(host->loop, host->service);
     yasl_loop_del_timer(host->loop, host->wake);
     int status = yasl_shutdown();
@@ -335,10 +473,10 @@ static void window_geometry_event(
     wui_tk_yasl_window *w,
     const struct yasl_event *ev)
 {
-    wui_tk_latency_probe_fullscreen((ev->window.state & YASL_STATE_FULLSCREEN) != 0);
+    wui_tk_yasl_host_observe_fullscreen(w->host, (ev->window.state & YASL_STATE_FULLSCREEN) != 0);
     bool focused = (ev->window.state & YASL_STATE_ACTIVATED) != 0;
     if (focused != w->focused) {
-        wui_tk_latency_probe_set_focus(focused);
+        wui_tk_yasl_host_observe_focus(w->host, focused);
         w->focused = focused;
         if (!focused) {
             wui_tk_input_keyboard_reset(&w->keyboard);
@@ -458,6 +596,7 @@ void wui_tk_yasl_host_test_cleanup(wui_tk_yasl_host *host)
     if (!host) {
         return;
     }
+    wui_tk_yasl_host_set_observer(host, NULL);
     wui_tk_yasl_host_registry_remove(host);
     free(host->windows);
     wui_tk_keymap_free(&host->keymap);

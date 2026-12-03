@@ -8,14 +8,15 @@
 
 #include "wui_tk/gpu.h"
 #include "wui_tk/handle.h"
-#include "base/clock.h"
-#include "base/grow.h"
+#include "wui_tk/types.h"
 #include "render/gpu/metal/frame_log.h"
 #include "render/gpu/metal/metal_shader_source.h"
 #include "render/internal/gpu_atlas.h"
+#include "render/internal/gpu_external.h"
+#include "render/internal/gpu_image_resolve.h"
+#include "render/internal/instance_image.h"
 #ifdef WUI_TK_ENABLE_CELL_GRID
 #include "render/gpu/grid_build.h"
-#include "render/internal/gpu_external.h"
 #include "wui_tk/damage.h"
 #include "wui_tk/geom.h"
 #include "wui_tk/grid.h"
@@ -55,8 +56,6 @@ typedef struct wui_tk_mtl_frame_slot {
     id<MTLBuffer> instances;
     id<MTLBuffer> transforms;
     id<MTLBuffer> clips;
-    id<MTLBuffer> waveform_draws;
-    id<MTLBuffer> waveform_peaks;
     id<MTLBuffer> atlas_upload;
 } wui_tk_mtl_frame_slot;
 
@@ -172,16 +171,9 @@ struct wui_tk_gpu_context {
     uint32_t offscreen_w;
     uint32_t offscreen_h;
 
-    uint16_t *waveform_peaks;
-    size_t waveform_peak_count;
+    wui_tk_gpu_image_resolve_fn image_resolve_fn;
+    void *image_resolve_user;
 
-    wui_tk_late_latch_fn late_latch_fn;
-    void *late_latch_user;
-
-    wui_tk_instance *scratch_instances;
-    uint32_t scratch_instances_cap;
-    wui_tk_xform *scratch_xforms;
-    uint32_t scratch_xforms_cap;
     wui_tk_mtl_draw_batch *scratch_batches;
     uint32_t scratch_batches_cap;
     uint32_t *scratch_waits;
@@ -415,8 +407,6 @@ static void mtl_gpu_destroy(wui_tk_gpu_context *ctx) {
         [ctx->slots[i].instances release];
         [ctx->slots[i].transforms release];
         [ctx->slots[i].clips release];
-        [ctx->slots[i].waveform_draws release];
-        [ctx->slots[i].waveform_peaks release];
         [ctx->slots[i].atlas_upload release];
         if (ctx->slots[i].ready) {
             dispatch_release(ctx->slots[i].ready);
@@ -440,9 +430,6 @@ static void mtl_gpu_destroy(wui_tk_gpu_context *ctx) {
     [ctx->queue release];
     [ctx->device release];
 
-    free(ctx->waveform_peaks);
-    free(ctx->scratch_instances);
-    free(ctx->scratch_xforms);
     free(ctx->scratch_batches);
     free(ctx->scratch_waits);
     pthread_cond_destroy(&ctx->completion_cond);
@@ -1020,35 +1007,13 @@ wui_tk_status wui_tk_gpu_sync_glyph_atlas(
     return wui_tk_gpu_sync_glyph_atlas_dirty(ctx, atlas, NULL);
 }
 
-wui_tk_status wui_tk_gpu_upload_waveform_peaks(
-    wui_tk_gpu_context *ctx, const uint16_t *peaks, size_t peak_count) {
-    if (!ctx) {
-        return WUI_TK_ERR_INVALID_ARG;
-    }
-    if (peak_count == 0u || !peaks) {
-        free(ctx->waveform_peaks);
-        ctx->waveform_peaks = NULL;
-        ctx->waveform_peak_count = 0u;
-        return WUI_TK_OK;
-    }
-    uint16_t *copy = (uint16_t *)malloc(peak_count * sizeof(uint16_t));
-    if (!copy) {
-        return WUI_TK_ERR_OUT_OF_MEMORY;
-    }
-    memcpy(copy, peaks, peak_count * sizeof(uint16_t));
-    free(ctx->waveform_peaks);
-    ctx->waveform_peaks = copy;
-    ctx->waveform_peak_count = peak_count;
-    return WUI_TK_OK;
-}
-
-void wui_tk_gpu_set_late_latch(
-    wui_tk_gpu_context *ctx, wui_tk_late_latch_fn fn, void *user) {
+void wui_tk_gpu_set_image_resolver(
+    wui_tk_gpu_context *ctx, wui_tk_gpu_image_resolve_fn fn, void *user) {
     if (!ctx) {
         return;
     }
-    ctx->late_latch_fn = fn;
-    ctx->late_latch_user = user;
+    ctx->image_resolve_fn = fn;
+    ctx->image_resolve_user = user;
 }
 
 wui_tk_gpu_target *wui_tk_gpu_target_create(
@@ -1242,11 +1207,9 @@ static uint8_t find_texture_slot(
 /* Points every textured instance that names an image index at a slot of its draw batch. When
  * every slot of the batch holds another texture, the batch ends before the instance and a new
  * one starts there, so draw order is kept and a scene may sample any number of images. External
- * images with a pending event wait are listed once each in scratch_waits. An index that is not
- * live draws the white fallback in slot 0, and so does an instance that names only an explicit
- * slot (anim_start_ms 0): Metal binds nothing to fixed slots, and moving it to slot 0 keeps it
- * from sampling a dynamic image that took the same slot. Returns false when scratch storage
- * cannot grow. */
+ * images with a pending event wait are listed once each in scratch_waits. A stale or unknown
+ * handle, and an instance with image index 0, draw the white fallback in slot 0. Returns false
+ * when scratch storage cannot grow. */
 static bool resolve_scene_textures(
     wui_tk_gpu_context *ctx, const wui_tk_instance *src_insts, wui_tk_instance *dst_insts,
     uint32_t inst_count, bool may_have_textured, uint64_t serial,
@@ -1266,17 +1229,29 @@ static bool resolve_scene_textures(
     }
     for (uint32_t i = 0u; i < inst_count; i++) {
         const wui_tk_instance *inst = &src_insts[i];
-        if (wui_tk_unpack_primitive_kind(inst->kind_and_corners) != WUI_TK_PRIM_TEXTURED ||
-            inst->anim_duration_ms != 0u) {
+        if (!wui_tk_instance_is_textured(inst) || inst->anim_duration_ms != 0u) {
             continue;
         }
-        uint32_t idx = inst->anim_start_ms;
+        uint32_t idx = 0u;
         uint8_t resolved = 0u;
-        if (idx != 0u && idx < ctx->image_slots_cap && ctx->image_slots[idx].live &&
-            ctx->image_slots[idx].texture != nil) {
+        if (inst->anim_start_ms != 0u) {
+            wui_tk_image_handle image = wui_tk_instance_image(inst);
+            if (ctx->image_resolve_fn) {
+                image = ctx->image_resolve_fn(ctx->image_resolve_user, image);
+            }
+            idx = wui_tk_slot_pool_lookup(
+                &ctx->image_pool, wui_tk_slot_handle_from_image(image));
+            /* The generation check keeps a retired handle from sampling a newer image that
+             * reuses its index; such a handle samples the white fallback in slot 0. */
+            if (idx >= ctx->image_slots_cap || !ctx->image_slots[idx].live ||
+                ctx->image_slots[idx].texture == nil) {
+                idx = 0u;
+            }
+        }
+        if (idx != 0u) {
             wui_tk_mtl_image_slot *img = &ctx->image_slots[idx];
             uint8_t pref = (uint8_t)(WUI_TK_TEX_SLOT_FIRST_DYNAMIC +
-                                     ((idx - 1u) % (WUI_TK_TEX_SLOT_PROGRAM_MONITOR - WUI_TK_TEX_SLOT_FIRST_DYNAMIC)));
+                                     ((idx - 1u) % (WUI_TK_TEX_SLOT_COUNT - WUI_TK_TEX_SLOT_FIRST_DYNAMIC)));
             resolved = find_texture_slot(batch, slot_locked, pref, img->texture);
             if (resolved == 0u) {
                 batch->instance_count = i - batch->first_instance;
@@ -1452,63 +1427,23 @@ static wui_tk_status render_into_texture(
     }
 
     wui_tk_xform identity_xf = wui_tk_xform_identity();
-    const wui_tk_xform *src_xforms = NULL;
+    const wui_tk_xform *src_xforms = scene->xform_count > 0u ? scene->xforms : &identity_xf;
     uint32_t batch_count = 0u;
     uint32_t wait_count = 0u;
 
-    if (ctx->late_latch_fn) {
-        if (inst_count > 0u) {
-            if (!WUI_TK_GROW(ctx->scratch_instances, ctx->scratch_instances_cap, inst_count)) {
-                dispatch_semaphore_signal(slot->ready);
-                return WUI_TK_ERR_OUT_OF_MEMORY;
-            }
-            memcpy(ctx->scratch_instances, scene->instances,
-                   (size_t)inst_count * sizeof(wui_tk_instance));
-        }
-        if (!WUI_TK_GROW(ctx->scratch_xforms, ctx->scratch_xforms_cap, xform_count)) {
-            dispatch_semaphore_signal(slot->ready);
-            return WUI_TK_ERR_OUT_OF_MEMORY;
-        }
-        if (scene->xform_count > 0u) {
-            memcpy(ctx->scratch_xforms, scene->xforms, (size_t)xform_count * sizeof(wui_tk_xform));
-        } else {
-            ctx->scratch_xforms[0] = identity_xf;
-        }
-
-        wui_tk_scene mut = *scene;
-        mut.instances = inst_count > 0u ? ctx->scratch_instances : NULL;
-        mut.xforms = ctx->scratch_xforms;
-        mut.xform_count = xform_count;
-        ctx->late_latch_fn(ctx->late_latch_user, &mut, frame_time_ms);
-
-        if (!resolve_scene_textures(
-                ctx, ctx->scratch_instances, ctx->scratch_instances,
-                inst_count, inst_count > 0u, serial, &batch_count, &wait_count)) {
-            dispatch_semaphore_signal(slot->ready);
-            return WUI_TK_ERR_OUT_OF_MEMORY;
-        }
-        if (inst_count > 0u) {
-            memcpy(inst_buf.contents, ctx->scratch_instances, inst_bytes);
-        } else {
-            memset(inst_buf.contents, 0, sizeof(wui_tk_instance));
-        }
-        src_xforms = ctx->scratch_xforms;
+    if (inst_count > 0u) {
+        memcpy(inst_buf.contents, scene->instances, inst_bytes);
     } else {
-        src_xforms = scene->xform_count > 0u ? scene->xforms : &identity_xf;
-        if (inst_count > 0u) {
-            memcpy(inst_buf.contents, scene->instances, inst_bytes);
-        } else {
-            memset(inst_buf.contents, 0, sizeof(wui_tk_instance));
-        }
-        bool may_have_textured = inst_count > 0u &&
-            ((scene->scene_flags & WUI_TK_SCENE_FLAG_TEX_COUNT_VALID) == 0u ||
-             scene->textured_instance_count > 0u);
-        if (!resolve_scene_textures(
-                ctx, scene->instances, (wui_tk_instance *)inst_buf.contents,
-                inst_count, may_have_textured, serial, &batch_count, &wait_count)) {
-            dispatch_semaphore_signal(slot->ready);
-            return WUI_TK_ERR_OUT_OF_MEMORY;
-        }
+        memset(inst_buf.contents, 0, sizeof(wui_tk_instance));
+    }
+    bool may_have_textured = inst_count > 0u &&
+        ((scene->scene_flags & WUI_TK_SCENE_FLAG_TEX_COUNT_VALID) == 0u ||
+         scene->textured_instance_count > 0u);
+    if (!resolve_scene_textures(
+            ctx, scene->instances, (wui_tk_instance *)inst_buf.contents,
+            inst_count, may_have_textured, serial, &batch_count, &wait_count)) {
+        dispatch_semaphore_signal(slot->ready);
+        return WUI_TK_ERR_OUT_OF_MEMORY;
     }
 
     size_t tf_bytes = (size_t)xform_count * sizeof(wui_tk_mtl_transform_gpu);
@@ -1549,30 +1484,6 @@ static wui_tk_status render_into_texture(
         memcpy(clip_buf.contents, &full, sizeof(full));
     }
 
-    uint32_t wf_count = scene->waveform_count > 0u ? scene->waveform_count : 1u;
-    size_t wf_bytes = (size_t)wf_count * sizeof(wui_tk_waveform_draw);
-    id<MTLBuffer> wf_buf = ensure_shared_buffer(ctx->device, &slot->waveform_draws, wf_bytes);
-    if (scene->waveform_count > 0u) {
-        memcpy(wf_buf.contents, scene->waveforms, wf_bytes);
-    } else {
-        memset(wf_buf.contents, 0, sizeof(wui_tk_waveform_draw));
-    }
-
-    size_t aligned_peaks = ctx->waveform_peak_count > 0u
-        ? ((ctx->waveform_peak_count + 1u) & ~(size_t)1u)
-        : 2u;
-    size_t peak_bytes = aligned_peaks * sizeof(uint16_t);
-    id<MTLBuffer> peak_buf = ensure_shared_buffer(ctx->device, &slot->waveform_peaks, peak_bytes);
-    if (ctx->waveform_peak_count > 0u && ctx->waveform_peaks) {
-        size_t copy_bytes = ctx->waveform_peak_count * sizeof(uint16_t);
-        memcpy(peak_buf.contents, ctx->waveform_peaks, copy_bytes);
-        if (peak_bytes > copy_bytes) {
-            memset((uint8_t *)peak_buf.contents + copy_bytes, 0, peak_bytes - copy_bytes);
-        }
-    } else {
-        memset(peak_buf.contents, 0, peak_bytes);
-    }
-
     MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
     rp.colorAttachments[0].texture = target_tex;
     rp.colorAttachments[0].loadAction = MTLLoadActionClear;
@@ -1607,8 +1518,6 @@ static wui_tk_status render_into_texture(
         [enc setVertexBuffer:tf_buf offset:0u atIndex:1u];
         [enc setVertexBytes:&push length:sizeof(push) atIndex:2u];
         [enc setFragmentBuffer:clip_buf offset:0u atIndex:0u];
-        [enc setFragmentBuffer:wf_buf offset:0u atIndex:1u];
-        [enc setFragmentBuffer:peak_buf offset:0u atIndex:2u];
         [enc setFragmentBytes:&push length:sizeof(push) atIndex:3u];
         [enc setFragmentTexture:(ctx->glyph_atlas.texture ? ctx->glyph_atlas.texture : ctx->fallback_r8) atIndex:0u];
         [enc setFragmentTexture:(ctx->glyph_atlas_rgba.texture ? ctx->glyph_atlas_rgba.texture : ctx->fallback_rgba_zero) atIndex:33u];
@@ -1799,23 +1708,6 @@ wui_tk_status wui_tk_gpu_render_offscreen(
     uint8_t *out_rgba8, size_t out_bytes) {
     return wui_tk_gpu_render_offscreen_at(
         ctx, scene, width, height, dpr, clear, 0u, out_rgba8, out_bytes);
-}
-
-wui_tk_status wui_tk_gpu_bind_external_vk_slot(
-    wui_tk_gpu_context *ctx, uint8_t slot, const wui_tk_external_vk_image_desc *desc) {
-    (void)ctx;
-    (void)slot;
-    (void)desc;
-    return WUI_TK_ERR_UNSUPPORTED;
-}
-
-void wui_tk_gpu_unbind_external_slot(wui_tk_gpu_context *ctx, uint8_t slot) {
-    (void)ctx;
-    (void)slot;
-}
-
-void wui_tk_gpu_clear_external_slots(wui_tk_gpu_context *ctx) {
-    (void)ctx;
 }
 
 void wui_tk_gpu_target_extent(

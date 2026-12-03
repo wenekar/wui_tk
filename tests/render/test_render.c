@@ -15,15 +15,16 @@
 
 #include "base/png.h"
 #include "font/internal/shared.h"
+#ifdef WUI_TK_ENABLE_CPU_RENDER
+#  include "render/cpu/pair_lut.h"
+#endif
 #include "render/internal/gpu_atlas.h"
 
 #include <assert.h>
 #include <math.h>
-#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <threads.h>
 
 static void assert_pixel_near(const uint8_t *rgba, uint32_t w, uint32_t x, uint32_t y,
                               uint8_t er, uint8_t eg, uint8_t eb, uint8_t ea, int tol) {
@@ -37,21 +38,6 @@ static void assert_pixel_near(const uint8_t *rgba, uint32_t w, uint32_t x, uint3
                 x, y, p[0], p[1], p[2], p[3], er, eg, eb, ea);
     }
     assert(dr <= tol && dg <= tol && db <= tol && da <= tol);
-}
-
-typedef struct late_latch_state {
-    uint32_t calls;
-    uint32_t last_time_ms;
-    float shift_x;
-} late_latch_state;
-
-static void on_late_latch(void *user, wui_tk_scene *scene, uint32_t frame_time_ms) {
-    late_latch_state *st = (late_latch_state *)user;
-    st->calls++;
-    st->last_time_ms = frame_time_ms;
-    if (scene && scene->xform_count > 1u) {
-        scene->xforms[1].dx += st->shift_x;
-    }
 }
 
 static void build_test_atlas(uint8_t *atlas_px, uint32_t w, uint32_t h,
@@ -93,11 +79,6 @@ static void populate_demo_scene(wui_tk_scene *scene, wui_tk_rect2f viewport) {
         scene, wui_tk_vec2f_make(190.0f, 54.0f), 20.0f, 0.0f,
         wui_tk_rgb(240, 240, 245), 2.5f) == WUI_TK_OK);
 
-    /* NLE playhead cap */
-    assert(wui_tk_scene_add_playhead_cap(
-        scene, wui_tk_vec2f_make(250.0f, 24.0f), 20.0f, 24.0f,
-        wui_tk_rgb(235, 76, 76)) == WUI_TK_OK);
-
     /* Glyph quad referencing [8..24) x [8..24) inside a 64x64 atlas */
     wui_tk_instance glyph = {0};
     glyph.x = 32.0f;
@@ -113,12 +94,6 @@ static void populate_demo_scene(wui_tk_scene *scene, wui_tk_rect2f viewport) {
     glyph.kind_and_corners = wui_tk_pack_kind_and_corners(WUI_TK_PRIM_GLYPH, 0u);
     glyph.easing_and_texture = wui_tk_pack_easing_and_texture(WUI_TK_EASING_LINEAR, 0u);
     assert(wui_tk_scene_add_instance(scene, glyph) == WUI_TK_OK);
-
-    /* Waveform rect */
-    wui_tk_waveform_draw wf = { 0u, 32u, 0.0f, 0.25f };
-    assert(wui_tk_scene_add_waveform(
-        scene, wui_tk_rect2f_make(96.0f, 112.0f, 128.0f, 36.0f),
-        wf, wui_tk_rgb(102, 204, 153), 1.0f) == WUI_TK_OK);
 
     /* Spinner */
     assert(wui_tk_scene_add_spinner(
@@ -213,7 +188,7 @@ static void test_gpu_fallback_texture_and_retirement(wui_tk_gpu_context *ctx) {
 /* Two images whose pool indices differ by the dynamic slot span prefer the same texture slot.
  * The resolver must move the later image to a free slot so both quads sample their own image. */
 static void test_gpu_texture_slot_collision(wui_tk_gpu_context *ctx) {
-    const uint32_t span = WUI_TK_TEX_SLOT_PROGRAM_MONITOR - WUI_TK_TEX_SLOT_FIRST_DYNAMIC;
+    const uint32_t span = WUI_TK_TEX_SLOT_COUNT - WUI_TK_TEX_SLOT_FIRST_DYNAMIC;
     uint8_t red_px[4] = { 220u, 30u, 40u, 255u };
     uint8_t blue_px[4] = { 30u, 60u, 210u, 255u };
     wui_tk_image_desc red_desc = {
@@ -273,85 +248,24 @@ static void test_gpu_texture_slot_collision(wui_tk_gpu_context *ctx) {
     assert(wui_tk_gpu_pending_retirement_count(ctx) == 0u);
 }
 
-/* An external slot draw names only its slot, so it must not sample the owned image whose pool
- * index equals the slot number; with no texture bound to the slot it draws white. A caller that
- * reads the slot back and sets anim_start_ms to an image index, as a host does for its monitor
- * slots, draws that image. */
-static void test_gpu_external_slot_draw(wui_tk_gpu_context *ctx) {
-    const uint32_t slot = WUI_TK_TEX_SLOT_PROGRAM_MONITOR;
-    uint8_t green_px[4] = { 20u, 200u, 60u, 255u };
-    wui_tk_image_desc desc = {
-        .width = 1u,
-        .height = 1u,
-        .format = WUI_TK_IMAGE_FORMAT_RGBA8,
-        .pixels = wui_tk_bytes_from(green_px, sizeof(green_px)),
-    };
-    enum { MAX_FILLERS = 256 };
-    wui_tk_image_handle fillers[MAX_FILLERS];
-    uint32_t filler_count = 0u;
-    wui_tk_image_handle at_slot = wui_tk_image_handle_nil();
-    while (filler_count < MAX_FILLERS) {
-        wui_tk_image_handle h = wui_tk_gpu_create_image(ctx, &desc);
-        assert(!wui_tk_image_handle_is_nil(h));
-        if (h.index == slot) {
-            at_slot = h;
-            break;
-        }
-        fillers[filler_count++] = h;
-    }
-    assert(!wui_tk_image_handle_is_nil(at_slot));
-
-    wui_tk_scene scene = {0};
-    assert(wui_tk_scene_reset(&scene, wui_tk_rect2f_make(0.0f, 0.0f, 64.0f, 32.0f)) == WUI_TK_OK);
-    for (uint32_t i = 0u; i < 2u; i++) {
-        assert(wui_tk_scene_add_external_image(
-            &scene, wui_tk_rect2f_make((float)i * 32.0f, 0.0f, 32.0f, 32.0f), (uint16_t)slot, 0u,
-            wui_tk_rect2f_make(0.0f, 0.0f, 1.0f, 1.0f), wui_tk_rgb(255, 255, 255), 0.0f, false) == WUI_TK_OK);
-    }
-    uint8_t buf[64 * 32 * 4];
-    memset(buf, 0, sizeof(buf));
-    assert(wui_tk_gpu_render_offscreen(
-        ctx, &scene, 64u, 32u, 1.0f, wui_tk_rgb(0, 0, 0), buf, sizeof(buf)) == WUI_TK_OK);
-    assert_pixel_near(buf, 64u, 16u, 16u, 255, 255, 255, 255, 1);
-    assert_pixel_near(buf, 64u, 48u, 16u, 255, 255, 255, 255, 1);
-
-    wui_tk_instance *host = &scene.instances[scene.instance_count - 1u];
-    assert(host->anim_start_ms == 0u);
-    assert(wui_tk_unpack_texture_slot(host->easing_and_texture) == slot);
-    host->anim_start_ms = at_slot.index;
-    assert(wui_tk_gpu_render_offscreen(
-        ctx, &scene, 64u, 32u, 1.0f, wui_tk_rgb(0, 0, 0), buf, sizeof(buf)) == WUI_TK_OK);
-    assert_pixel_near(buf, 64u, 16u, 16u, 255, 255, 255, 255, 1);
-    assert_pixel_near(buf, 64u, 48u, 16u, 20, 200, 60, 255, 1);
-
-    wui_tk_scene_destroy(&scene);
-    wui_tk_gpu_retire_image(ctx, at_slot);
-    for (uint32_t i = 0u; i < filler_count; i++) {
-        wui_tk_gpu_retire_image(ctx, fillers[i]);
-    }
-    assert(wui_tk_gpu_wait_serial(ctx, wui_tk_gpu_submitted_serial(ctx), UINT64_MAX));
-    wui_tk_gpu_collect_retirements(ctx);
-    assert(wui_tk_gpu_pending_retirement_count(ctx) == 0u);
-}
-
 static uint8_t spill_color(uint32_t i, uint32_t channel) {
     return channel == 0u ? (uint8_t)(10u + 6u * i)
          : channel == 1u ? (uint8_t)(250u - 5u * i)
                          : (uint8_t)((37u * i + 11u) % 256u);
 }
 
-/* One image for each of the 28 preferred dynamic slots plus three more fill every slot through
- * 31, so the extras spill into slots 29, 30, and 31. Draws that name only those slots, with
- * nothing bound to them, must show white whether they come before or after the images, and
- * every image must keep its own color. */
-static void test_gpu_explicit_slots_after_spill(wui_tk_gpu_context *ctx) {
-    enum { SPAN = 28, EXTRA = 3, DRAWN = SPAN + EXTRA, MAX_IMAGES = 512, COLS = 10, CELL = 8,
-           GRID_W = COLS * CELL, GRID_H = 4 * CELL };
+/* Images that prefer an occupied dynamic slot spill into the free ones: one image for all but
+ * three preferred slots plus three images that collide with occupied slots fill every dynamic
+ * slot, and every image must keep its own color. */
+static void test_gpu_dynamic_slot_spill(wui_tk_gpu_context *ctx) {
+    enum { SPAN = WUI_TK_TEX_SLOT_COUNT - WUI_TK_TEX_SLOT_FIRST_DYNAMIC, EXTRA = 3, DRAWN = SPAN,
+           MAX_IMAGES = 512, COLS = 8, CELL = 8, GRID_W = COLS * CELL, GRID_H = 4 * CELL };
     static uint8_t buf[GRID_W * GRID_H * 4];
     static wui_tk_image_handle all[MAX_IMAGES];
     uint32_t all_count = 0u;
     wui_tk_image_handle drawn[DRAWN];
     uint32_t drawn_count = 0u;
+    uint32_t distinct_count = 0u;
     uint32_t extra_count = 0u;
     bool covered[SPAN] = { false };
     while (drawn_count < DRAWN) {
@@ -368,52 +282,32 @@ static void test_gpu_explicit_slots_after_spill(wui_tk_gpu_context *ctx) {
         assert(!wui_tk_image_handle_is_nil(h));
         all[all_count++] = h;
         uint32_t pref = (h.index - 1u) % SPAN;
-        if (!covered[pref]) {
+        if (!covered[pref] && distinct_count < SPAN - EXTRA) {
             covered[pref] = true;
+            distinct_count++;
             drawn[drawn_count++] = h;
-        } else if (extra_count < EXTRA) {
+        } else if (covered[pref] && extra_count < EXTRA) {
             extra_count++;
             drawn[drawn_count++] = h;
         }
     }
 
-    const uint8_t slots[3] = { WUI_TK_TEX_SLOT_PROGRAM_MONITOR, WUI_TK_TEX_SLOT_SOURCE_MONITOR,
-                               WUI_TK_TEX_SLOT_THUMBNAIL_ARRAY };
-    for (uint32_t explicit_first = 0u; explicit_first < 2u; explicit_first++) {
-        wui_tk_scene scene = {0};
-        assert(wui_tk_scene_reset(&scene, wui_tk_rect2f_make(0.0f, 0.0f, GRID_W, GRID_H)) == WUI_TK_OK);
-        for (uint32_t pass = 0u; pass < 2u; pass++) {
-            if ((pass == 0u) == (explicit_first == 1u)) {
-                for (uint32_t e = 0u; e < 3u; e++) {
-                    uint32_t cell = DRAWN + e;
-                    assert(wui_tk_scene_add_external_image(
-                        &scene, wui_tk_rect2f_make((float)((cell % COLS) * CELL), (float)((cell / COLS) * CELL), CELL, CELL),
-                        slots[e], 0u, wui_tk_rect2f_make(0.0f, 0.0f, 1.0f, 1.0f),
-                        wui_tk_rgb(255, 255, 255), 0.0f, false) == WUI_TK_OK);
-                }
-            } else {
-                for (uint32_t i = 0u; i < DRAWN; i++) {
-                    assert(wui_tk_scene_add_image(
-                        &scene, wui_tk_rect2f_make((float)((i % COLS) * CELL), (float)((i / COLS) * CELL), CELL, CELL),
-                        drawn[i], wui_tk_rect2f_make(0.0f, 0.0f, 1.0f, 1.0f),
-                        wui_tk_rgb(255, 255, 255), 0.0f, false) == WUI_TK_OK);
-                }
-            }
-        }
-        memset(buf, 0, sizeof(buf));
-        assert(wui_tk_gpu_render_offscreen(
-            ctx, &scene, GRID_W, GRID_H, 1.0f, wui_tk_rgb(0, 0, 0), buf, sizeof(buf)) == WUI_TK_OK);
-        for (uint32_t i = 0u; i < DRAWN; i++) {
-            assert_pixel_near(buf, GRID_W, (i % COLS) * CELL + CELL / 2, (i / COLS) * CELL + CELL / 2,
-                              spill_color(i, 0u), spill_color(i, 1u), spill_color(i, 2u), 255, 1);
-        }
-        for (uint32_t e = 0u; e < 3u; e++) {
-            uint32_t cell = DRAWN + e;
-            assert_pixel_near(buf, GRID_W, (cell % COLS) * CELL + CELL / 2, (cell / COLS) * CELL + CELL / 2,
-                              255, 255, 255, 255, 1);
-        }
-        wui_tk_scene_destroy(&scene);
+    wui_tk_scene scene = {0};
+    assert(wui_tk_scene_reset(&scene, wui_tk_rect2f_make(0.0f, 0.0f, GRID_W, GRID_H)) == WUI_TK_OK);
+    for (uint32_t i = 0u; i < DRAWN; i++) {
+        assert(wui_tk_scene_add_image(
+            &scene, wui_tk_rect2f_make((float)((i % COLS) * CELL), (float)((i / COLS) * CELL), CELL, CELL),
+            drawn[i], wui_tk_rect2f_make(0.0f, 0.0f, 1.0f, 1.0f),
+            wui_tk_rgb(255, 255, 255), 0.0f, false) == WUI_TK_OK);
     }
+    memset(buf, 0, sizeof(buf));
+    assert(wui_tk_gpu_render_offscreen(
+        ctx, &scene, GRID_W, GRID_H, 1.0f, wui_tk_rgb(0, 0, 0), buf, sizeof(buf)) == WUI_TK_OK);
+    for (uint32_t i = 0u; i < DRAWN; i++) {
+        assert_pixel_near(buf, GRID_W, (i % COLS) * CELL + CELL / 2, (i / COLS) * CELL + CELL / 2,
+                          spill_color(i, 0u), spill_color(i, 1u), spill_color(i, 2u), 255, 1);
+    }
+    wui_tk_scene_destroy(&scene);
 
     for (uint32_t i = 0u; i < all_count; i++) {
         wui_tk_gpu_retire_image(ctx, all[i]);
@@ -486,12 +380,6 @@ static void test_gpu_offscreen_smoke_and_stability(wui_tk_gpu_context *ctx) {
     build_test_atlas(atlas_px, 64u, 64u, &atlas);
     assert(wui_tk_gpu_sync_glyph_atlas(ctx, &atlas) == WUI_TK_OK);
 
-    uint16_t peaks[32];
-    for (uint32_t i = 0u; i < 32u; i++) {
-        peaks[i] = (uint16_t)(16000u + (i % 8u) * 6000u);
-    }
-    assert(wui_tk_gpu_upload_waveform_peaks(ctx, peaks, 32u) == WUI_TK_OK);
-
     wui_tk_scene scene = {0};
     populate_demo_scene(&scene, wui_tk_rect2f_make(0.0f, 0.0f, (float)W, (float)H));
 
@@ -505,10 +393,8 @@ static void test_gpu_offscreen_smoke_and_stability(wui_tk_gpu_context *ctx) {
     /* Verify non-zero deterministic RGBA output across primitives. */
     assert_pixel_near(gpu_px, W, 2u, 2u, 20, 22, 26, 255, 1);        /* clear */
     assert_pixel_near(gpu_px, W, 84u, 54u, 44, 102, 188, 255, 2);    /* rounded rect fill */
-    assert_pixel_near(gpu_px, W, 250u, 32u, 235, 76, 76, 255, 2);    /* playhead cap */
     assert_pixel_near(gpu_px, W, 193u, 54u, 240, 240, 245, 255, 2);  /* chevron tip interior */
     assert_pixel_near(gpu_px, W, 34u, 114u, 245, 220, 80, 255, 2);   /* glyph solid border */
-    assert_pixel_near(gpu_px, W, 160u, 130u, 102, 204, 153, 255, 2); /* waveform center */
 
     assert(wui_tk_png_write_rgba8(
         "/tmp/wui_tk_render_smoke.png", gpu_px,
@@ -524,9 +410,6 @@ static void test_gpu_offscreen_smoke_and_stability(wui_tk_gpu_context *ctx) {
     assert(wui_tk_slice_add_chevron(
         &hover_slice, wui_tk_vec2f_make(140.0f, 22.0f), 16.0f, 90.0f,
         wui_tk_rgb(240, 240, 245), 2.0f) == WUI_TK_OK);
-    assert(wui_tk_slice_add_playhead_cap(
-        &hover_slice, wui_tk_vec2f_make(60.0f, 46.0f), 14.0f, 18.0f,
-        wui_tk_rgb(240, 80, 80)) == WUI_TK_OK);
     assert(wui_tk_slice_is_valid(&hover_slice));
 
     uint8_t *ref_frame = (uint8_t *)calloc(1u, bytes);
@@ -554,28 +437,9 @@ static void test_gpu_offscreen_smoke_and_stability(wui_tk_gpu_context *ctx) {
         wui_tk_scene_destroy(&steady);
     }
 
-    /* Verify late-latch hook transforms slot without mutating caller scene. */
-    wui_tk_scene latch_scene = {0};
-    assert(wui_tk_scene_reset(&latch_scene, wui_tk_rect2f_make(0.0f, 0.0f, 128.0f, 64.0f)) == WUI_TK_OK);
-    assert(wui_tk_scene_push_xform(&latch_scene, wui_tk_xform_translate(10.0f, 10.0f), true) == WUI_TK_OK);
-    assert(wui_tk_scene_add_rect(
-        &latch_scene, wui_tk_rect2f_make(0.0f, 0.0f, 20.0f, 20.0f),
-        wui_tk_rgb(255, 64, 64), 0.0f, wui_tk_rgba(0, 0, 0, 0), 0.0f, 0u) == WUI_TK_OK);
-    assert(wui_tk_scene_pop_xform(&latch_scene) == WUI_TK_OK);
-
-    late_latch_state ll = { 0u, 0u, 40.0f };
-    wui_tk_gpu_set_late_latch(ctx, on_late_latch, &ll);
-    assert(wui_tk_gpu_render_offscreen_at(
-        ctx, &latch_scene, 128u, 64u, 1.0f, clear, 777u, cur_frame, 128u * 64u * 4u) == WUI_TK_OK);
-    wui_tk_gpu_set_late_latch(ctx, NULL, NULL);
-    assert(ll.calls == 1u && ll.last_time_ms == 777u);
-    assert(fabsf(latch_scene.xforms[1].dx - 10.0f) < 1e-5f);
-    assert_pixel_near(cur_frame, 128u, 60u, 20u, 255, 64, 64, 255, 1);
-
     free(ref_frame);
     free(cur_frame);
     free(gpu_px);
-    wui_tk_scene_destroy(&latch_scene);
     wui_tk_slice_destroy(&hover_slice);
     wui_tk_scene_destroy(&scene);
 }
@@ -628,9 +492,6 @@ static void test_cpu_render_and_gpu_parity(wui_tk_gpu_context *gpu_ctx) {
     assert(wui_tk_scene_add_chevron(
         &scene, wui_tk_vec2f_make(190.0f, 54.0f), 20.0f, 0.0f,
         wui_tk_rgb(240, 240, 245), 2.5f) == WUI_TK_OK);
-    assert(wui_tk_scene_add_playhead_cap(
-        &scene, wui_tk_vec2f_make(250.0f, 24.0f), 20.0f, 24.0f,
-        wui_tk_rgb(235, 76, 76)) == WUI_TK_OK);
 
     wui_tk_instance glyph = {0};
     glyph.x = 32.0f;
@@ -660,7 +521,6 @@ static void test_cpu_render_and_gpu_parity(wui_tk_gpu_context *gpu_ctx) {
     assert(wui_tk_renderer_render_offscreen(
         cpu_r, &scene, W, H, 1.0f, clear, 0u, cpu_px, bytes) == WUI_TK_OK);
     assert_pixel_near(cpu_px, W, 84u, 54u, 44, 102, 188, 255, 2);
-    assert_pixel_near(cpu_px, W, 250u, 32u, 235, 76, 76, 255, 2);
     assert_pixel_near(cpu_px, W, 34u, 114u, 245, 220, 80, 255, 2);
 
     if (gpu_ctx) {
@@ -965,58 +825,6 @@ static void test_no_stem_darkening_srgb_symmetry_and_subpx(wui_tk_gpu_context *c
     wui_tk_font_shared_system_destroy();
 }
 
-typedef struct frame_wait_thread_args {
-    wui_tk_frame_wait *wait;
-    uint64_t target_serial;
-    atomic_bool reached;
-    atomic_bool ok;
-} frame_wait_thread_args;
-
-static int frame_wait_worker(void *arg) {
-    frame_wait_thread_args *a = (frame_wait_thread_args *)arg;
-    bool ok = wui_tk_frame_wait_for(a->wait, a->target_serial, 5000u);
-    atomic_store(&a->ok, ok);
-    atomic_store(&a->reached, true);
-    return 0;
-}
-
-static void test_frame_wait(void) {
-    wui_tk_frame_wait fw = {0};
-    assert(wui_tk_frame_wait_init(&fw));
-
-    assert(!wui_tk_frame_wait_for(&fw, 1u, 5u));
-    wui_tk_frame_wait_complete(&fw, 1u);
-    assert(wui_tk_frame_wait_for(&fw, 1u, 5u));
-
-    wui_tk_frame_wait_complete(&fw, 3u);
-    assert(wui_tk_frame_wait_for(&fw, 2u, 5u));
-    assert(wui_tk_frame_wait_for(&fw, 3u, 5u));
-    assert(!wui_tk_frame_wait_for(&fw, 4u, 5u));
-
-    /* Background waiter unblocks when complete() advances past target_serial. */
-    frame_wait_thread_args a1 = { &fw, 7u, false, false };
-    thrd_t th1;
-    assert(thrd_create(&th1, frame_wait_worker, &a1) == thrd_success);
-    struct timespec pause = { .tv_sec = 0, .tv_nsec = 5000000L };
-    (void)thrd_sleep(&pause, NULL);
-    assert(!atomic_load(&a1.reached));
-    wui_tk_frame_wait_complete(&fw, 7u);
-    assert(thrd_join(th1, NULL) == thrd_success);
-    assert(atomic_load(&a1.reached) && atomic_load(&a1.ok));
-
-    /* Background waiter unblocks when stop() fires during shutdown. */
-    frame_wait_thread_args a2 = { &fw, 9u, false, false };
-    thrd_t th2;
-    assert(thrd_create(&th2, frame_wait_worker, &a2) == thrd_success);
-    (void)thrd_sleep(&pause, NULL);
-    wui_tk_frame_wait_stop(&fw);
-    assert(thrd_join(th2, NULL) == thrd_success);
-    assert(atomic_load(&a2.reached) && atomic_load(&a2.ok));
-    assert(wui_tk_frame_wait_for(&fw, 10u, 5u));
-
-    wui_tk_frame_wait_destroy(&fw);
-}
-
 #ifdef WUI_TK_ENABLE_CPU_RENDER
 static void test_srgb_and_pair_luts(void) {
     wui_tk_srgb_build_luts();
@@ -1036,81 +844,6 @@ static void test_srgb_and_pair_luts(void) {
     wui_tk_pair_lut_destroy(&lut);
 }
 #endif
-
-static bool pending_contains(wui_tk_ui_texture_data *const *items, size_t n, const wui_tk_ui_texture_data *target) {
-    for (size_t i = 0u; i < n; i++) {
-        if (items[i] == target) {
-            return true;
-        }
-    }
-    return false;
-}
-
-static void test_ui_texture_lifecycle_and_gpu_sync(wui_tk_gpu_context *ctx) {
-    bool prev_active = wui_tk_ui_texture_is_renderer_active();
-    wui_tk_ui_texture_set_renderer_active(true);
-
-    const uint8_t rgba1[4] = { 255, 64, 32, 255 };
-    const uint8_t rgba2[16] = {
-        20, 200, 80, 255,  20, 200, 80, 255,
-        20, 200, 80, 255,  20, 200, 80, 255
-    };
-
-    wui_tk_ui_texture tex = {0};
-    wui_tk_ui_texture_init(&tex);
-    assert(wui_tk_ui_texture_update_rgba(&tex, rgba1, 1, 1, 1u));
-    wui_tk_ui_texture_data *record = tex.data;
-    assert(record != NULL);
-    assert(record->width == 1 && record->height == 1);
-
-    wui_tk_ui_texture_data **pending = NULL;
-    size_t pending_n = 0u;
-    assert(wui_tk_ui_texture_snapshot_pending(&pending, &pending_n));
-    assert(pending_contains(pending, pending_n, record));
-    wui_tk_ui_texture_snapshot_free(pending, pending_n);
-
-    assert(wui_tk_gpu_sync_ui_textures(ctx) == WUI_TK_OK);
-    assert(record->status == WUI_TK_UI_TEX_READY);
-    wui_tk_image_handle gpu_h = wui_tk_gpu_lookup_ui_texture(ctx, record->id);
-    assert(!wui_tk_image_handle_is_nil(gpu_h));
-
-    /* Same-size pixel update keeps existing record in-place. */
-    const uint8_t rgba1_b[4] = { 10, 20, 30, 255 };
-    assert(wui_tk_ui_texture_update_rgba(&tex, rgba1_b, 1, 1, 2u));
-    assert(tex.data == record);
-    assert(record->status == WUI_TK_UI_TEX_WANT_UPDATE);
-    assert(wui_tk_gpu_sync_ui_textures(ctx) == WUI_TK_OK);
-    assert(record->status == WUI_TK_UI_TEX_READY);
-
-    /* Dimension change retires old record and allocates a fresh record cleanly. */
-    assert(wui_tk_ui_texture_update_rgba(&tex, rgba2, 2, 2, 3u));
-    assert(tex.data != NULL && tex.data != record);
-    record = tex.data;
-    assert(wui_tk_gpu_sync_ui_textures(ctx) == WUI_TK_OK);
-    assert(record->status == WUI_TK_UI_TEX_READY);
-    assert(!wui_tk_image_handle_is_nil(wui_tk_gpu_lookup_ui_texture(ctx, record->id)));
-
-    /* Retire and confirm survival until GPU sync destroys and acknowledges. */
-    uint64_t retired_id = record->id;
-    wui_tk_ui_texture_data_retain(record);
-    wui_tk_ui_texture_retire(&tex);
-    assert(tex.data == NULL);
-    assert(record->status == WUI_TK_UI_TEX_WANT_DESTROY);
-
-    assert(wui_tk_gpu_sync_ui_textures(ctx) == WUI_TK_OK);
-    assert(record->status == WUI_TK_UI_TEX_DESTROYED);
-    assert(wui_tk_image_handle_is_nil(wui_tk_gpu_lookup_ui_texture(ctx, retired_id)));
-
-    wui_tk_ui_texture_acknowledge_destroyed();
-    pending = NULL;
-    pending_n = 0u;
-    assert(wui_tk_ui_texture_snapshot_pending(&pending, &pending_n));
-    assert(!pending_contains(pending, pending_n, record));
-    wui_tk_ui_texture_snapshot_free(pending, pending_n);
-    wui_tk_ui_texture_data_release(record);
-
-    wui_tk_ui_texture_set_renderer_active(prev_active);
-}
 
 static void paint_r8_block(uint8_t *buf, uint32_t w, uint32_t bx, uint32_t by,
                            uint32_t bw, uint32_t bh, uint8_t val) {
@@ -1285,37 +1018,9 @@ static void test_gpu_dirty_rect_atlas_sync(wui_tk_gpu_context *ctx) {
     wui_tk_gpu_destroy(fresh);
 }
 
-typedef struct tex_swap_latch_state {
-    uint32_t calls;
-    uint32_t idx_a;
-    uint32_t idx_b;
-} tex_swap_latch_state;
-
-static void on_tex_swap_late_latch(void *user, wui_tk_scene *scene, uint32_t frame_time_ms) {
-    (void)frame_time_ms;
-    tex_swap_latch_state *st = (tex_swap_latch_state *)user;
-    st->calls++;
-    if (!scene || !scene->instances) {
-        return;
-    }
-    for (uint32_t i = 0u; i < scene->instance_count; i++) {
-        wui_tk_instance *inst = &scene->instances[i];
-        if (wui_tk_unpack_primitive_kind(inst->kind_and_corners) != WUI_TK_PRIM_TEXTURED ||
-            inst->anim_duration_ms != 0u) {
-            continue;
-        }
-        if (inst->anim_start_ms == st->idx_a) {
-            inst->anim_start_ms = st->idx_b;
-        } else if (inst->anim_start_ms == st->idx_b) {
-            inst->anim_start_ms = st->idx_a;
-        }
-    }
-}
-
-/* Verifies zero-copy textured slot resolution when late_latch == NULL, steady-state descriptor
- * reuse, skipped-scan fast path when textured_instance_count == 0, and caller scene immutability
- * across both late_latch == NULL and late_latch != NULL paths. */
-static void test_gpu_zero_copy_and_late_latch_textured_slots(wui_tk_gpu_context *ctx) {
+/* Verifies zero-copy textured slot resolution, steady-state descriptor reuse, skipped-scan fast
+ * path when textured_instance_count == 0, and caller scene immutability. */
+static void test_gpu_zero_copy_textured_slots(wui_tk_gpu_context *ctx) {
     uint8_t orange_px[4] = { 240u, 120u, 20u, 255u };
     uint8_t cyan_px[4] = { 20u, 210u, 220u, 255u };
     wui_tk_image_desc d_orange = {
@@ -1332,7 +1037,7 @@ static void test_gpu_zero_copy_and_late_latch_textured_slots(wui_tk_gpu_context 
     assert(!wui_tk_image_handle_is_nil(h_orange) && !wui_tk_image_handle_is_nil(h_cyan));
 
     wui_tk_scene scene = {0};
-    assert(wui_tk_scene_reset(&scene, wui_tk_rect2f_make(0.0f, 0.0f, 96.0f, 32.0f)) == WUI_TK_OK);
+    assert(wui_tk_scene_reset(&scene, wui_tk_rect2f_make(0.0f, 0.0f, 72.0f, 32.0f)) == WUI_TK_OK);
     assert(wui_tk_scene_add_image(
         &scene, wui_tk_rect2f_make(0.0f, 0.0f, 24.0f, 32.0f),
         h_orange, wui_tk_rect2f_make(0.0f, 0.0f, 1.0f, 1.0f),
@@ -1344,54 +1049,37 @@ static void test_gpu_zero_copy_and_late_latch_textured_slots(wui_tk_gpu_context 
         &scene, wui_tk_rect2f_make(48.0f, 0.0f, 24.0f, 32.0f),
         h_cyan, wui_tk_rect2f_make(0.0f, 0.0f, 1.0f, 1.0f),
         wui_tk_rgb(255, 255, 255), 0.0f, false) == WUI_TK_OK);
-    assert(wui_tk_scene_add_external_image(
-        &scene, wui_tk_rect2f_make(72.0f, 0.0f, 24.0f, 32.0f),
-        WUI_TK_TEX_SLOT_SOURCE_MONITOR, 0u, wui_tk_rect2f_make(0.0f, 0.0f, 1.0f, 1.0f),
-        wui_tk_rgb(255, 255, 255), 0.0f, false) == WUI_TK_OK);
 
     assert((scene.scene_flags & WUI_TK_SCENE_FLAG_TEX_COUNT_VALID) != 0u);
-    assert(scene.textured_instance_count == 3u);
+    assert(scene.textured_instance_count == 2u);
 
-    wui_tk_instance orig_insts[4];
-    assert(scene.instance_count == 4u);
+    wui_tk_instance orig_insts[3];
+    assert(scene.instance_count == 3u);
     memcpy(orig_insts, scene.instances, sizeof(orig_insts));
 
-    uint8_t buf[96 * 32 * 4];
+    uint8_t buf[72 * 32 * 4];
     wui_tk_color black = wui_tk_rgb(0, 0, 0);
 
-    /* Render twice with late_latch == NULL to exercise both initial and cached steady state. */
-    wui_tk_gpu_set_late_latch(ctx, NULL, NULL);
+    /* Render twice to exercise both initial and cached steady state without mutating caller scene. */
     for (int pass = 0; pass < 2; pass++) {
         memset(buf, 0, sizeof(buf));
-        assert(wui_tk_gpu_render_offscreen(ctx, &scene, 96u, 32u, 1.0f, black, buf, sizeof(buf)) == WUI_TK_OK);
-        assert_pixel_near(buf, 96u, 12u, 16u, 240, 120, 20, 255, 1);
-        assert_pixel_near(buf, 96u, 36u, 16u, 180, 40, 190, 255, 1);
-        assert_pixel_near(buf, 96u, 60u, 16u, 20, 210, 220, 255, 1);
-        assert_pixel_near(buf, 96u, 84u, 16u, 255, 255, 255, 255, 1);
+        assert(wui_tk_gpu_render_offscreen(ctx, &scene, 72u, 32u, 1.0f, black, buf, sizeof(buf)) == WUI_TK_OK);
+        assert_pixel_near(buf, 72u, 12u, 16u, 240, 120, 20, 255, 1);
+        assert_pixel_near(buf, 72u, 36u, 16u, 180, 40, 190, 255, 1);
+        assert_pixel_near(buf, 72u, 60u, 16u, 20, 210, 220, 255, 1);
         assert(memcmp(scene.instances, orig_insts, sizeof(orig_insts)) == 0);
     }
 
-    /* Render with late_latch != NULL swapping orange and cyan without mutating caller scene. */
-    tex_swap_latch_state swap_st = { 0u, h_orange.index, h_cyan.index };
-    wui_tk_gpu_set_late_latch(ctx, on_tex_swap_late_latch, &swap_st);
-    memset(buf, 0, sizeof(buf));
-    assert(wui_tk_gpu_render_offscreen(ctx, &scene, 96u, 32u, 1.0f, black, buf, sizeof(buf)) == WUI_TK_OK);
-    wui_tk_gpu_set_late_latch(ctx, NULL, NULL);
-    assert(swap_st.calls == 1u);
-    assert_pixel_near(buf, 96u, 12u, 16u, 20, 210, 220, 255, 1);
-    assert_pixel_near(buf, 96u, 60u, 16u, 240, 120, 20, 255, 1);
-    assert(memcmp(scene.instances, orig_insts, sizeof(orig_insts)) == 0);
-
     /* Render a solid-only scene (textured_instance_count == 0) through the skipped-scan path. */
     wui_tk_scene solid = {0};
-    assert(wui_tk_scene_reset(&solid, wui_tk_rect2f_make(0.0f, 0.0f, 96.0f, 32.0f)) == WUI_TK_OK);
+    assert(wui_tk_scene_reset(&solid, wui_tk_rect2f_make(0.0f, 0.0f, 72.0f, 32.0f)) == WUI_TK_OK);
     assert(wui_tk_scene_add_rect(
         &solid, wui_tk_rect2f_make(8.0f, 4.0f, 40.0f, 24.0f),
         wui_tk_rgb(90, 160, 230), 0.0f, wui_tk_rgba(0, 0, 0, 0), 0.0f, WUI_TK_CORNER_NONE) == WUI_TK_OK);
     assert((solid.scene_flags & WUI_TK_SCENE_FLAG_TEX_COUNT_VALID) != 0u);
     assert(solid.textured_instance_count == 0u);
-    assert(wui_tk_gpu_render_offscreen(ctx, &solid, 96u, 32u, 1.0f, black, buf, sizeof(buf)) == WUI_TK_OK);
-    assert_pixel_near(buf, 96u, 20u, 16u, 90, 160, 230, 255, 1);
+    assert(wui_tk_gpu_render_offscreen(ctx, &solid, 72u, 32u, 1.0f, black, buf, sizeof(buf)) == WUI_TK_OK);
+    assert_pixel_near(buf, 72u, 20u, 16u, 90, 160, 230, 255, 1);
 
     wui_tk_scene_destroy(&solid);
     wui_tk_scene_destroy(&scene);
@@ -1503,7 +1191,6 @@ static void test_renderer_render_xrgb_parity(void) {
 #endif
 
 int main(void) {
-    test_frame_wait();
 #ifdef WUI_TK_ENABLE_CPU_RENDER
     test_srgb_and_pair_luts();
     test_renderer_render_xrgb_parity();
@@ -1544,12 +1231,10 @@ int main(void) {
         assert(wui_tk_gpu_is_software(sw_ctx));
         test_gpu_fallback_texture_and_retirement(sw_ctx);
         test_gpu_texture_slot_collision(sw_ctx);
-        test_gpu_external_slot_draw(sw_ctx);
-        test_gpu_explicit_slots_after_spill(sw_ctx);
+        test_gpu_dynamic_slot_spill(sw_ctx);
         test_gpu_register_external_rejects(sw_ctx);
-        test_ui_texture_lifecycle_and_gpu_sync(sw_ctx);
         test_gpu_dirty_rect_atlas_sync(sw_ctx);
-        test_gpu_zero_copy_and_late_latch_textured_slots(sw_ctx);
+        test_gpu_zero_copy_textured_slots(sw_ctx);
         test_gpu_offscreen_smoke_and_stability(sw_ctx);
         test_sequence1_12px_bold_gpu_crispness_and_capture(sw_ctx);
         test_no_stem_darkening_srgb_symmetry_and_subpx(sw_ctx);
@@ -1565,12 +1250,10 @@ int main(void) {
     assert(!wui_tk_str_is_empty(wui_tk_gpu_description(ctx)));
     test_gpu_fallback_texture_and_retirement(ctx);
     test_gpu_texture_slot_collision(ctx);
-    test_gpu_external_slot_draw(ctx);
-    test_gpu_explicit_slots_after_spill(ctx);
+    test_gpu_dynamic_slot_spill(ctx);
     test_gpu_register_external_rejects(ctx);
-    test_ui_texture_lifecycle_and_gpu_sync(ctx);
     test_gpu_dirty_rect_atlas_sync(ctx);
-    test_gpu_zero_copy_and_late_latch_textured_slots(ctx);
+    test_gpu_zero_copy_textured_slots(ctx);
     test_gpu_offscreen_smoke_and_stability(ctx);
     test_sequence1_12px_bold_gpu_crispness_and_capture(ctx);
     test_no_stem_darkening_srgb_symmetry_and_subpx(ctx);

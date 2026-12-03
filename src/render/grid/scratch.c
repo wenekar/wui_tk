@@ -5,7 +5,7 @@
 
 #ifdef WUI_TK_ENABLE_CELL_GRID
 
-#include "base/compiler.h"
+#include "base/spi/compiler.h"
 
 #include "render/internal/grid_walk.h"
 

@@ -33,6 +33,7 @@ struct yasl_surface_info;
 typedef struct wui_tk_yasl_window wui_tk_yasl_window;
 typedef struct wui_tk_yasl_ui wui_tk_yasl_ui;
 typedef struct wui_tk_yasl_present_watch wui_tk_yasl_present_watch;
+typedef struct wui_tk_yasl_observer_box wui_tk_yasl_observer_box;
 
 /* Selection clipboard kind matching yasl_selection 1:1. */
 typedef enum wui_tk_yasl_selection {
@@ -214,6 +215,7 @@ typedef struct wui_tk_yasl_host {
      * once, before its first window and at each reload. */
     wui_tk_keymap keymap;
     bool keymap_loaded;
+    wui_tk_yasl_observer_box *observer;
 } wui_tk_yasl_host;
 
 typedef struct wui_tk_yasl_frame {
@@ -331,6 +333,14 @@ WUI_TK_EXPORT void wui_tk_yasl_host_init(
     struct yasl_loop *loop,
     const wui_tk_yasl_config *config,
     const wui_tk_yasl_host_hooks *hooks);
+/* Installs or replaces the host telemetry observer by copying *observer by value.
+ * Call on the UI thread. Pass NULL to detach the current observer. Detaching or replacing
+ * blocks until any in-flight display-thread presentation callback returns, so the caller
+ * can release the previous observer's userdata immediately after this call returns.
+ * Ignores a NULL host. */
+WUI_TK_EXPORT void wui_tk_yasl_host_set_observer(
+    wui_tk_yasl_host *host,
+    const wui_tk_host_observer *observer);
 WUI_TK_EXPORT bool wui_tk_yasl_host_request_close(wui_tk_yasl_window *w);
 WUI_TK_EXPORT bool wui_tk_yasl_host_request_quit(wui_tk_yasl_host *host);
 WUI_TK_EXPORT void wui_tk_yasl_host_destroy(wui_tk_yasl_host *host);

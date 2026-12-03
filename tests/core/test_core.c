@@ -11,10 +11,7 @@
 #include "wui_tk/unicode.h"
 #include "wui_tk/version.h"
 
-#include "base/hash.h"
 #include "base/png.h"
-#include "base/clock.h"
-#include "base/unicode.h"
 
 #include <assert.h>
 #include <math.h>

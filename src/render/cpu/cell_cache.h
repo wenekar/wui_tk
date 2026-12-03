@@ -3,7 +3,7 @@
 #ifndef WUI_TK_RENDER_CPU_CELL_CACHE_H
 #define WUI_TK_RENDER_CPU_CELL_CACHE_H
 
-#include "font/internal/cell_font.h"
+#include "font/spi/cell.h"
 #include "render/cpu/isa.h"
 #include "wui_tk/geom.h"
 #include "wui_tk/grid.h"

@@ -718,7 +718,7 @@ static accesskit_tree_update *build_update(
     accesskit_tree_update *update = accesskit_tree_update_with_capacity_and_focus(
         (full ? snapshot->count : published->count) + (size_t)text->count, focus);
     accesskit_tree_info *info = accesskit_tree_info_new(root);
-    accesskit_tree_info_set_toolkit_name(info, "wsap-ui");
+    accesskit_tree_info_set_toolkit_name(info, "wui_tk");
     accesskit_tree_update_set_tree_info(update, info);
     for (size_t i = 0; i < snapshot->count; i++) {
         const wui_tk_accessibility_node *source = &snapshot->nodes[i];
@@ -2120,7 +2120,7 @@ static void *provider_attach(void *native_handle,
     window->surface = native_handle;
     window->action_sink = sink;
     window->action_userdata = userdata;
-    const char *env = getenv("WSAP_ACCESSIBILITY");
+    const char *env = getenv("WUI_TK_ACCESSIBILITY");
     window->disabled = env && strcmp(env, "0") == 0;
     window->eager = env && strcmp(env, "1") == 0;
     pthread_mutex_lock(&providers_mutex);

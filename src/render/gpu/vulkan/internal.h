@@ -7,6 +7,7 @@
 #define VK_NO_PROTOTYPES
 #endif
 
+#include "render/internal/gpu_image_resolve.h"
 #include <vulkan/vulkan.h>
 
 #include "wui_tk/gpu.h"
@@ -134,6 +135,9 @@ typedef struct wui_tk_vk_image_slot {
     VkSemaphore wait_semaphore;
     uint64_t wait_semaphore_value;
     bool wait_pending;
+    /* An upload or layout transition is recorded in a command buffer that has not been submitted
+     * yet; the slot state changes when the submission succeeds. */
+    bool upload_recorded;
 } wui_tk_vk_image_slot;
 
 typedef struct wui_tk_vk_atlas_plane {
@@ -150,6 +154,10 @@ typedef struct wui_tk_vk_atlas_plane {
     bool needs_clear;
     bool dirty;
     bool retire_pending;
+    /* The pending upload is recorded in a command buffer that has not been submitted yet, and
+     * img was created for that command buffer when created_recorded is set. */
+    bool upload_recorded;
+    bool created_recorded;
 } wui_tk_vk_atlas_plane;
 
 typedef struct wui_tk_vk_retired_image {
@@ -194,14 +202,11 @@ typedef struct wui_tk_vk_frame_slot {
     wui_tk_vk_buffer instances;
     wui_tk_vk_buffer transforms;
     wui_tk_vk_buffer clips;
-    wui_tk_vk_buffer waveform_draws;
-    wui_tk_vk_buffer waveform_peaks;
-    uint64_t uploaded_peaks_gen;
 
     wui_tk_vk_buffer staging;
     size_t staging_used;
 
-    wui_tk_vk_buf_binding_cache cached_bufs[5];
+    wui_tk_vk_buf_binding_cache cached_bufs[3];
     wui_tk_vk_img_binding_cache cached_glyph_r8;
     wui_tk_vk_img_binding_cache cached_glyph_rgba;
     wui_tk_vk_img_binding_cache cached_textures[WUI_TK_VK_TEXTURE_ARRAY_COUNT];
@@ -284,13 +289,11 @@ struct wui_tk_gpu_context {
     wui_tk_slot_pool image_pool;
     wui_tk_vk_image_slot *image_slots;
     uint32_t image_slots_cap;
-    wui_tk_image_handle bound_slots[WUI_TK_VK_TEXTURE_ARRAY_COUNT];
 
     wui_tk_vk_retired_image *retiring;
     uint32_t retiring_count;
     uint32_t retiring_cap;
 
-    wui_tk_vk_buffer fallback_zero_ssbo;
     wui_tk_vk_image_slot fallback_white;
     wui_tk_vk_image_slot fallback_r8;
     wui_tk_vk_image_slot fallback_rgba_zero;
@@ -298,20 +301,10 @@ struct wui_tk_gpu_context {
     wui_tk_vk_atlas_plane glyph_atlas;
     wui_tk_vk_atlas_plane glyph_atlas_rgba;
 
-    uint16_t *waveform_peaks;
-    size_t waveform_peak_count;
-    size_t waveform_peak_cap;
-    uint64_t waveform_peaks_gen;
-
-    wui_tk_late_latch_fn late_latch_fn;
-    void *late_latch_user;
+    wui_tk_gpu_image_resolve_fn image_resolve_fn;
+    void *image_resolve_user;
 
     wui_tk_vk_offscreen offscreen;
-
-    wui_tk_instance *scratch_instances;
-    uint32_t scratch_instances_cap;
-    wui_tk_xform *scratch_xforms;
-    uint32_t scratch_xforms_cap;
 
 #ifdef WUI_TK_ENABLE_CELL_GRID
     struct wui_tk_vk_grid_state *grid;

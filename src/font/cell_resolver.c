@@ -3,7 +3,7 @@
 
 #include "font/internal/cell_resolver.h"
 
-#include "wui_tk/grid.h"
+#include "wui_tk/cell_font.h"
 
 #include <stddef.h>
 
@@ -89,8 +89,6 @@ int wui_tk_grid_font_test_retained(void) {
     return n;
 }
 
-#ifdef WUI_TK_ENABLE_CELL_GRID
-
 wui_tk_status wui_tk_grid_get_cell_metrics(wui_tk_grid_font font,
                                            wui_tk_grid_cell_metrics *ametrics) {
     if (!ametrics) {
@@ -119,5 +117,3 @@ wui_tk_status wui_tk_grid_get_cell_metrics(wui_tk_grid_font font,
 uint32_t wui_tk_grid_intern_grapheme(const uint32_t *cps, int len) {
     return wui_tk_glyph_intern(cps, len);
 }
-
-#endif /* WUI_TK_ENABLE_CELL_GRID */

@@ -5,7 +5,7 @@ metal_shaders = custom_target(
     'metal-shader-source',
     input: files('shaders.metal'),
     output: 'metal_shader_source.h',
-    depend_files: files('../../../../tools/embed_metal.py', '../../../scene/shape_math.h'),
+    depend_files: files('../../../../tools/embed_metal.py', '../../../scene/spi/shape_math.h'),
     command: [
         python,
         files('../../../../tools/embed_metal.py'),

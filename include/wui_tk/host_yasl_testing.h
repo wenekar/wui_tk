@@ -35,6 +35,7 @@ typedef void (*wui_tk_yasl_gpu_draw_fn)(
 
 typedef struct wui_tk_yasl_gpu_watch {
     wui_tk_yasl_present_watch *presents;
+    wui_tk_yasl_observer_box *observer;
     bool sample;
 } wui_tk_yasl_gpu_watch;
 

@@ -177,7 +177,7 @@ void wui_tk_input_config_init(const wui_tk_app_identity *identity) {
     g_config_style = WUI_TK_KEYBIND_MODERN;
     g_config_has_path = false;
 
-    const char *path = getenv("WSAP_INPUT_CONFIG");
+    const char *path = getenv("WUI_TK_INPUT_CONFIG");
     if (path && !path[0]) {
         path = NULL;
     }

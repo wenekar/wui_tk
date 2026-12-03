@@ -3,6 +3,7 @@
 #ifndef WUI_TK_GRID_H
 #define WUI_TK_GRID_H
 
+#include "wui_tk/cell_font.h"
 #include "wui_tk/damage.h"
 #include "wui_tk/geom.h"
 #include "wui_tk/scene.h"
@@ -11,6 +12,33 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/* Opaque per-surface retained grid history state owned by the renderer. */
+typedef struct wui_tk_framebuffer_history {
+    void *data;
+    void (*destroy)(void *);
+} wui_tk_framebuffer_history;
+
+/* Target framebuffer passed to wui_tk_renderer_draw_grid() for CPU or GPU presentation. */
+typedef struct wui_tk_framebuffer {
+    uint32_t *pixels;
+    wui_tk_framebuffer_history *history;
+    void *drawable;
+    void *(*acquire)(void *ud);
+    void *acquire_ud;
+    uint32_t *(*acquire_pixels)(void *ud, wui_tk_vec2i size);
+    void *acquire_pixels_ud;
+    wui_tk_vec2i size;
+    bool fresh;
+    bool transaction;
+    uint8_t reserved[2];
+} wui_tk_framebuffer;
+
+/* Releases the opaque per-surface renderer history state (row history and GPU
+ * swapchain or target state) owned by h and resets *h to zero. Accepts NULL or a
+ * zero-initialized wui_tk_framebuffer_history as a no-op. Wait for submitted GPU
+ * work targeting h to complete before releasing GPU-backed history. */
+WUI_TK_EXPORT void wui_tk_framebuffer_history_release(wui_tk_framebuffer_history *h);
 
 #ifdef WUI_TK_ENABLE_CELL_GRID
 
@@ -64,20 +92,6 @@ static inline wui_tk_grid_underline wui_tk_grid_cell_underline(uint16_t flags) {
     return (wui_tk_grid_underline)((flags & WUI_TK_CELL_UNDERLINE_MASK) >>
                                    WUI_TK_CELL_UNDERLINE_SHIFT);
 }
-
-/* Style bit flags carried in wui_tk_grid_cell.style. Bold and italic select the
- * face variant, emoji and text request emoji or text presentation, and wide rasterizes
- * the glyph two cells wide. */
-typedef enum wui_tk_grid_cell_style {
-    WUI_TK_CELL_STYLE_PLAIN = 0,
-    WUI_TK_CELL_STYLE_BOLD = 1 << 0,
-    WUI_TK_CELL_STYLE_ITALIC = 1 << 1,
-    WUI_TK_CELL_STYLE_EMOJI = 1 << 6,
-    WUI_TK_CELL_STYLE_TEXT = 1 << 7,
-    WUI_TK_CELL_STYLE_WIDE = 1 << 8
-} wui_tk_grid_cell_style;
-
-#define WUI_TK_CELL_STYLE_VARIANT_MASK (WUI_TK_CELL_STYLE_BOLD | WUI_TK_CELL_STYLE_ITALIC)
 
 /* Row scaling modes for terminal double-width and double-height lines. */
 typedef enum wui_tk_grid_line_size {
@@ -246,49 +260,6 @@ typedef struct wui_tk_grid_view {
     uint8_t reserved[2];
 } wui_tk_grid_view;
 
-/* Cell dimensions and raster size in pixels. */
-typedef struct wui_tk_grid_cell_metrics {
-    int32_t cell_w;
-    int32_t cell_h;
-    /* Baseline offset from the top of the cell. */
-    int32_t baseline;
-    int32_t pixel_size;
-} wui_tk_grid_cell_metrics;
-
-/* Writes metrics for the current resolved font. Call on the main thread between frames.
- * Returns WUI_TK_ERR_INVALID_ARG when ametrics is NULL, WUI_TK_ERR_OUT_OF_MEMORY
- * when allocation fails, or WUI_TK_ERR_UNSUPPORTED when cell metrics are unavailable.
- * On failure, leaves the output unchanged. */
-WUI_TK_EXPORT wui_tk_status wui_tk_grid_get_cell_metrics(
-    wui_tk_grid_font font, wui_tk_grid_cell_metrics *ametrics);
-
-/* Copies a grapheme of 2 to WUI_TK_GRAPHEME_MAX_LEN Unicode scalar values and returns
- * its nonzero ID for use in a grid cell until wui_tk_font_done(). Identical sequences
- * return the same ID within a font session. Returns 0 for invalid input, allocation
- * failure, or exhausted capacity. Can run concurrently, including inside read_row. */
-WUI_TK_EXPORT uint32_t wui_tk_grid_intern_grapheme(const uint32_t *cps, int len);
-
-/* Opaque per-surface retained grid history state owned by the renderer. */
-typedef struct wui_tk_framebuffer_history {
-    void *data;
-    void (*destroy)(void *);
-} wui_tk_framebuffer_history;
-
-/* Target framebuffer passed to wui_tk_renderer_draw_grid() for CPU or GPU presentation. */
-typedef struct wui_tk_framebuffer {
-    uint32_t *pixels;
-    wui_tk_framebuffer_history *history;
-    void *drawable;
-    void *(*acquire)(void *ud);
-    void *acquire_ud;
-    uint32_t *(*acquire_pixels)(void *ud, wui_tk_vec2i size);
-    void *acquire_pixels_ud;
-    wui_tk_vec2i size;
-    bool fresh;
-    bool transaction;
-    uint8_t reserved[2];
-} wui_tk_framebuffer;
-
 /* Cursor shapes rendered on grid cells or cursor bands. */
 typedef enum wui_tk_grid_cursor_style {
     WUI_TK_GRID_CURSOR_NONE = 0,
@@ -372,9 +343,6 @@ WUI_TK_EXPORT bool wui_tk_grid_thread_scratch_reserve(int32_t words);
 
 /* Frees the thread-local scratch buffer owned by the calling thread. */
 WUI_TK_EXPORT void wui_tk_grid_thread_scratch_release(void);
-
-/* Releases retained history pixel buffer owned by h and resets *h to zero. */
-WUI_TK_EXPORT void wui_tk_framebuffer_history_release(wui_tk_framebuffer_history *h);
 
 /* Renders a cell grid and pixel-space UI scenes incrementally into fb, or directly via GPU. */
 WUI_TK_EXPORT wui_tk_grid_result wui_tk_renderer_draw_grid(

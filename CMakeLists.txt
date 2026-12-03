@@ -200,7 +200,6 @@ set(WUI_TK_BASE_SOURCES
     src/base/input/input.c
     src/base/input/keybind.c
     src/base/json.c
-    src/base/latency_probe.c
     src/base/options.c
     src/base/path.c
     src/base/png.c
@@ -245,7 +244,6 @@ set_source_files_properties(
     src/base/config.c
     src/base/file.c
     src/base/input/config.c
-    src/base/latency_probe.c
     src/base/options.c
     src/base/path.c
     src/base/proc.c
@@ -397,11 +395,8 @@ wui_tk_apply_strict_flags(wui_tk_font)
 # 4. render module
 # ---------------------------------------------------------------------------
 set(WUI_TK_RENDER_SOURCES
-    src/render/frame_wait.c
     src/render/render.c
-    src/render/ui_texture.c
 )
-set_source_files_properties(src/render/frame_wait.c PROPERTIES SKIP_UNITY_BUILD_INCLUSION TRUE)
 set(WUI_TK_RENDER_DEPS Threads::Threads ${WUI_TK_MATH_LIB})
 set(WUI_TK_RENDER_PRIVATE_INCLUDES "")
 
@@ -446,7 +441,7 @@ if(APPLE)
         DEPENDS
             "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_metal.py"
             "${CMAKE_CURRENT_SOURCE_DIR}/src/render/gpu/metal/shaders.metal"
-            "${CMAKE_CURRENT_SOURCE_DIR}/src/scene/shape_math.h"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/scene/spi/shape_math.h"
         COMMENT "Embedding Metal shader source"
         VERBATIM
     )
@@ -590,13 +585,9 @@ add_library(wui_tk_ui STATIC
     src/ui/css.c
     src/ui/debug.c
     src/ui/describe.c
-    src/ui/imm_context.c
-    src/ui/imm_slice.c
-    src/ui/imm_widgets.c
     src/ui/layout.c
     src/ui/look.c
     src/ui/paint.c
-    src/ui/paint_controls.c
     src/ui/script.c
     src/ui/style_context.c
     src/ui/surface.c
@@ -656,8 +647,6 @@ if(WUI_TK_ENABLE_HOST_SDL3)
     endif()
 
     add_library(wui_tk_host_sdl3 STATIC
-        src/host/sdl3/chrome_sdl3.c
-        src/host/sdl3/dialog_sdl3.c
         src/host/sdl3/host_sdl3.c
         src/host/sdl3/wayland_resize.c
     )
@@ -835,6 +824,10 @@ if(WUI_TK_ENABLE_HOST_YASL OR WUI_TK_ENABLE_HOST_SDL3)
         target_compile_definitions(wui_tk_app PRIVATE WUI_TK_APP_HAS_SDL3=1)
         target_link_libraries(wui_tk_app PRIVATE wui_tk::host_sdl3)
     endif()
+    if(APPLE)
+        target_sources(wui_tk_app PRIVATE src/host/metal_present.m)
+        target_link_libraries(wui_tk_app PRIVATE "-framework Metal" "-framework QuartzCore" "-framework CoreGraphics" "-framework Foundation")
+    endif()
     wui_tk_apply_strict_flags(wui_tk_app)
 endif()
 
@@ -975,11 +968,6 @@ if(WUI_TK_BUILD_TESTS)
         wui_tk_apply_test_flags(wui_tk_test_proc)
         add_test(NAME wui_tk_proc COMMAND wui_tk_test_proc)
 
-        add_executable(wui_tk_test_latency_probe tests/loop/latency_probe_test.c)
-        target_link_libraries(wui_tk_test_latency_probe PRIVATE wui_tk::base Threads::Threads)
-        wui_tk_apply_test_flags(wui_tk_test_latency_probe)
-        add_test(NAME wui_tk_latency_probe COMMAND wui_tk_test_latency_probe)
-
         add_executable(wui_tk_test_input tests/input/input_test.c)
         target_link_libraries(wui_tk_test_input PRIVATE wui_tk::base)
         wui_tk_apply_test_flags(wui_tk_test_input)
@@ -999,7 +987,9 @@ if(WUI_TK_BUILD_TESTS)
             foreach(WUI_TK_YASL_TEST IN ITEMS
                 host_registry
                 host_veto
+                observer
                 stats
+                translate_event
                 window_present
                 ui_input
                 text_menu
@@ -1081,6 +1071,32 @@ if(WUI_TK_BUILD_TESTS)
     target_link_libraries(wui_tk_test_render PRIVATE wui_tk::render)
     wui_tk_apply_test_flags(wui_tk_test_render)
     add_test(NAME wui_tk_render COMMAND wui_tk_test_render)
+
+    add_executable(wui_tk_test_render_regression tests/render/regression_test.c)
+    target_include_directories(wui_tk_test_render_regression PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src ${WUI_TK_TEST_THREADS_COMPAT_INC})
+    target_link_libraries(wui_tk_test_render_regression PRIVATE wui_tk::render)
+    wui_tk_apply_test_flags(wui_tk_test_render_regression)
+    foreach(regression_case stale-image nearest-filter atlas-lifetime)
+        string(REPLACE "-" "_" regression_name "${regression_case}")
+        add_test(NAME wui_tk_render_regression_${regression_name}
+            COMMAND wui_tk_test_render_regression ${regression_case})
+        set_tests_properties(wui_tk_render_regression_${regression_name} PROPERTIES SKIP_RETURN_CODE 77)
+    endforeach()
+
+    if(WUI_TK_ENABLE_CPU_RENDER)
+        add_executable(wui_tk_test_render_image_store tests/render/image_store_test.c)
+        target_include_directories(wui_tk_test_render_image_store PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/src ${WUI_TK_TEST_THREADS_COMPAT_INC})
+        target_link_libraries(wui_tk_test_render_image_store PRIVATE wui_tk::render)
+        wui_tk_apply_test_flags(wui_tk_test_render_image_store)
+        foreach(image_case cpu-draw gpu-parity nearest-filter update retire gpu-transitions free-function formats)
+            string(REPLACE "-" "_" image_name "${image_case}")
+            add_test(NAME wui_tk_render_image_store_${image_name}
+                COMMAND wui_tk_test_render_image_store ${image_case})
+            set_tests_properties(wui_tk_render_image_store_${image_name} PROPERTIES SKIP_RETURN_CODE 77)
+        endforeach()
+    endif()
 
     if(APPLE)
         add_executable(wui_tk_test_metal_external tests/render/test_metal_external.m)
@@ -1200,6 +1216,15 @@ if(WUI_TK_BUILD_TESTS)
         add_test(NAME wui_tk_ui_css_clipping COMMAND wui_tk_ui_css_clipping)
     endif()
 
+    add_test(
+        NAME wui_tk_dirgraph_self_test
+        COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/tools/dev/dirgraph.py" --self-test
+    )
+    add_test(
+        NAME wui_tk_dirgraph
+        COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/tools/dev/dirgraph.py" "${CMAKE_CURRENT_SOURCE_DIR}"
+    )
+
     add_executable(wui_tk_test_public_c tests/ffi/test_public_c.c)
     target_link_libraries(wui_tk_test_public_c PRIVATE wui_tk::wui_tk)
     set_target_properties(wui_tk_test_public_c PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
@@ -1267,7 +1292,4 @@ if(WUI_TK_BUILD_EXAMPLES AND TARGET wui_tk_app)
     add_executable(wui_tk_example_counter examples/counter.c)
     target_link_libraries(wui_tk_example_counter PRIVATE wui_tk::app)
     wui_tk_apply_strict_flags(wui_tk_example_counter)
-    add_executable(wui_tk_example_imm examples/imm_demo.c)
-    target_link_libraries(wui_tk_example_imm PRIVATE wui_tk::app)
-    wui_tk_apply_strict_flags(wui_tk_example_imm)
 endif()

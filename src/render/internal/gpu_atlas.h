@@ -3,7 +3,7 @@
 #ifndef WUI_TK_RENDER_INTERNAL_GPU_ATLAS_H
 #define WUI_TK_RENDER_INTERNAL_GPU_ATLAS_H
 
-#include "font/internal/font_system.h"
+#include "font/spi/atlas.h"
 #include "wui_tk/geom.h"
 #include "wui_tk/gpu.h"
 

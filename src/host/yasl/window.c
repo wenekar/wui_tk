@@ -9,10 +9,10 @@
 #include <string.h>
 
 #include <yasl/yasl.h>
-#include "font/internal/cell_resolver.h"
 #include "host/yasl/gpu_surface_internal.h"
 #include "host/yasl/internal.h"
 #include "host/yasl/native_input_internal.h"
+#include "wui_tk/cell_font.h"
 #include "wui_tk/font.h"
 #include "wui_tk/platform.h"
 
@@ -76,12 +76,12 @@ static struct yasl_surface *window_surface_create(const struct yasl_surface_opti
 
 wui_tk_vec2i wui_tk_yasl_default_size(const wui_tk_yasl_config *config)
 {
-    /* The resolver initializes the cell-font backend on demand, so the default
-     * window size works before any UI mounts. */
-    wui_tk_font_instance *fi = wui_tk_grid_font_resolve(NULL);
-    const wui_tk_cell_metrics *m = fi ? wui_tk_font_instance_metrics(fi) : NULL;
-    int cw = m && m->cell_w > 0 ? m->cell_w : 8;
-    int ch = m && m->cell_h > 0 ? m->cell_h : 16;
+    /* Querying metrics initializes the cell-font backend on demand, so the
+     * default window size works before any UI mounts. */
+    wui_tk_grid_cell_metrics m = {0};
+    bool ok = wui_tk_grid_get_cell_metrics((wui_tk_grid_font){0}, &m) == WUI_TK_OK;
+    int cw = ok && m.cell_w > 0 ? m.cell_w : 8;
+    int ch = ok && m.cell_h > 0 ? m.cell_h : 16;
     wui_tk_vec2i cfg_size = config ? config->size : (wui_tk_vec2i){0};
     return (wui_tk_vec2i){
         .x = cfg_size.x ? cfg_size.x : WUI_TK_YASL_DEFAULT_COLS * cw,
@@ -436,16 +436,22 @@ void wui_tk_yasl_window_native_draw(
         if (!n->watch) {
             n->watch = wui_tk_yasl_present_watch_new();
         }
+        /* Retain the observer box across gpu_draw so a compose callback that
+         * calls wui_tk_yasl_host_set_observer() cannot free it before acquire. */
+        wui_tk_yasl_observer_box *observer =
+            is_main && w->host ? wui_tk_yasl_observer_box_ref(w->host->observer) : NULL;
         struct gpu_draw d = { .w = w, .n = n };
         if (!wui_tk_yasl_gpu_draw(n->gpu_layer, s,
                                   (wui_tk_yasl_gpu_watch){
                                       .presents = n->watch,
+                                      .observer = observer,
                                       .sample = is_main,
                                   },
                                   w->refreshing, gpu_compose, &d)) {
             native_report(n, false, "gpu drawable", 0);
             attempted = false;
         }
+        wui_tk_yasl_observer_box_unref(observer);
     } else {
         struct yasl_cpu_frame cf = {0};
         int acquired = yasl_cpu_acquire(s, &cf);
@@ -578,6 +584,9 @@ wui_tk_yasl_window *wui_tk_yasl_window_create(
      * before the first frame still runs an app command. Every window copies
      * the keymap of its host, so the windows start with the same bindings. */
     if (host) {
+        if (host->config) {
+            w->unpaced = host->config->tearing;
+        }
         if (!host->keymap_loaded) {
             wui_tk_input_config_load(&host->keymap);
             host->keymap_loaded = true;
@@ -732,9 +741,9 @@ wui_tk_yasl_window *wui_tk_yasl_window_open(
     w->suspended = (info.state & YASL_STATE_SUSPENDED) != 0;
     w->focused = (info.state & YASL_STATE_ACTIVATED) != 0;
     if (w->focused) {
-        wui_tk_latency_probe_set_focus(true);
+        wui_tk_yasl_host_observe_focus(host, true);
     }
-    wui_tk_latency_probe_fullscreen((info.state & YASL_STATE_FULLSCREEN) != 0);
+    wui_tk_yasl_host_observe_fullscreen(host, (info.state & YASL_STATE_FULLSCREEN) != 0);
 
     wui_tk_yasl_window_redraw(w);
     return w;

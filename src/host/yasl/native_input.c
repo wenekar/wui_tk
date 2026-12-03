@@ -459,7 +459,7 @@ void wui_tk_yasl_window_native_input(
     switch (in->type) {
     case YASL_EVENT_KEY:
         if (in->action == YASL_KEY_PRESS) {
-            wui_tk_latency_probe_stage(WUI_TK_LATENCY_STAGE_KEY_IN);
+            wui_tk_yasl_host_observe_key_input(w->host);
         }
         w->modifiers = wui_tk_yasl_input_modifiers_from_yasl(in->mods);
         w->key_text_pending = in->key.text_input == YASL_KEY_TEXT_UNSPECIFIED &&

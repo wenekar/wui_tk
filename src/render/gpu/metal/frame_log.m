@@ -1,8 +1,8 @@
 #import "render/gpu/metal/frame_log.h"
 #import <dispatch/dispatch.h>
 
-#include "base/clock.h"
-#include "base/platform/darwin/host_time.h"
+#include "base/spi/darwin_host_time.h"
+#include "wui_tk/types.h"
 
 #include <errno.h>
 #include <inttypes.h>

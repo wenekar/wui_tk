@@ -4,7 +4,7 @@
 
 #ifdef WUI_TK_ENABLE_CELL_GRID
 
-#include "base/hash.h"
+#include "wui_tk/str.h"
 
 #include <math.h>
 #include <stddef.h>

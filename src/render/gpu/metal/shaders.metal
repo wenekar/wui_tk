@@ -16,13 +16,6 @@ struct WuiTkTransformGpu {
     float4 extra;
 };
 
-struct UiWaveformDrawGpu {
-    uint sampleOffset;
-    uint sampleCount;
-    float sourceStartSample;
-    float samplesPerLogicalPx;
-};
-
 struct PushConstants {
     float invViewportWidth;
     float invViewportHeight;
@@ -140,7 +133,7 @@ vertex SceneVertexOut scene_vertex(
     float pad = 0.0f;
     if (kind == 3u) {
         pad = max(borderWidthPx, 1.0f) * 2.5f;
-    } else if (kind == 0u || kind == 4u || kind == 5u || kind == 6u) {
+    } else if (kind == 0u || kind == 4u || kind == 5u) {
         pad = 1.0f;
     }
 
@@ -235,38 +228,6 @@ static inline float shadowErf(float x) {
     return s - s / (sq * sq);
 }
 
-static inline float sdPlayheadCap(float2 p, float2 halfSize) {
-    float w = max(halfSize.x, 0.5f);
-    float h = max(halfSize.y, 0.5f);
-    float shoulderY = -h + 2.0f * h * 0.52f;
-
-    float2 verts[5] = {
-        float2(-w, -h),
-        float2(w, -h),
-        float2(w, shoulderY),
-        float2(0.0f, h),
-        float2(-w, shoulderY)
-    };
-
-    float minDistSq = dot(p - verts[0], p - verts[0]);
-    float winding = 1.0f;
-    int prev = 4;
-    for (int i = 0; i < 5; i++) {
-        float2 edge = verts[prev] - verts[i];
-        float2 rel = p - verts[i];
-        float edgeLenSq = max(dot(edge, edge), 1e-6f);
-        float2 perp = rel - edge * clamp(dot(rel, edge) / edgeLenSq, 0.0f, 1.0f);
-        minDistSq = min(minDistSq, dot(perp, perp));
-
-        bool3 cond = bool3(p.y >= verts[i].y, p.y < verts[prev].y, edge.x * rel.y > edge.y * rel.x);
-        if (all(cond) || all(!cond)) {
-            winding = -winding;
-        }
-        prev = i;
-    }
-    return winding * sqrt(minDistSq);
-}
-
 static inline float4 blendInnerStroke(float4 fill, float4 border, float signedDist,
                                       float borderWidthPx, float effDpr) {
     if (borderWidthPx <= 0.0f || border.a <= 0.0f) {
@@ -279,11 +240,6 @@ static inline float4 blendInnerStroke(float4 fill, float4 border, float signedDi
         ? (mix(fill.rgb * fill.a, border.rgb * border.a, strokeMix) / outAlpha)
         : border.rgb;
     return float4(outRgb, outAlpha);
-}
-
-static inline uint readWaveformPeak16(const device uint *packedPeaks, uint sampleIndex) {
-    uint word = packedPeaks[sampleIndex >> 1u];
-    return ((sampleIndex & 1u) == 0u) ? (word & 0xFFFFu) : ((word >> 16u) & 0xFFFFu);
 }
 
 struct FragOut {
@@ -305,8 +261,6 @@ static inline float3 srgbToLinear(float3 srgb) {
 fragment FragOut scene_fragment(
     SceneVertexOut in [[stage_in]],
     const device float4 *clipRects [[buffer(0)]],
-    const device UiWaveformDrawGpu *waveformDraws [[buffer(1)]],
-    const device uint *packedPeaks [[buffer(2)]],
     constant PushConstants &uPush [[buffer(3)]],
     texture2d<float> glyphAtlas [[texture(0)]],
     array<texture2d<float>, 32> textures [[texture(1)]],
@@ -340,10 +294,17 @@ fragment FragOut scene_fragment(
         float outerCov = clamp(0.5f - d * effDpr, 0.0f, 1.0f);
         color = blendInnerStroke(in.fill, in.border, d, borderWidthPx, effDpr);
         color.a *= outerCov;
-    } else if (kind == 1u) {
+    } else if (kind == 1u || kind == 6u) {
         float d = sdRoundedBox(in.localPos, in.halfSize, cornerMask, radiusPx);
         float outerCov = clamp(0.5f - d * effDpr, 0.0f, 1.0f);
-        float4 texel = textures[texSlot & 31u].sample(linearSampler, in.uv, level(0.0f));
+        float2 uv = in.uv;
+        if (kind == 6u) {
+            /* The linear sampler returns a single texel unfiltered when sampled at its center. */
+            float2 texSize = float2(textures[texSlot & 31u].get_width(),
+                                    textures[texSlot & 31u].get_height());
+            uv = (floor(uv * texSize) + 0.5f) / texSize;
+        }
+        float4 texel = textures[texSlot & 31u].sample(linearSampler, uv, level(0.0f));
         float4 base = float4(texel.rgb * in.fill.rgb, texel.a * in.fill.a);
         color = blendInnerStroke(base, in.border, d, borderWidthPx, effDpr);
         color.a *= outerCov;
@@ -432,35 +393,6 @@ fragment FragOut scene_fragment(
         float d = dRing - strokeWidth * 0.5f;
         float cov = clamp(0.5f - d * effDpr, 0.0f, 1.0f);
         color = float4(in.fill.rgb, in.fill.a * cov);
-    } else if (kind == 6u) {
-        float d = sdPlayheadCap(in.localPos, in.halfSize);
-        float cov = clamp(0.5f - d * effDpr, 0.0f, 1.0f);
-        color = blendInnerStroke(in.fill, in.border, d, borderWidthPx, effDpr);
-        color.a *= cov;
-    } else if (kind == 7u) {
-        UiWaveformDrawGpu wf = waveformDraws[in.rawUv.x];
-        if (wf.sampleCount == 0u) {
-            discard_fragment();
-        }
-        float relX = clamp(in.localPos.x + in.halfSize.x, 0.0f, in.halfSize.x * 2.0f);
-        float s0 = wf.sourceStartSample + relX * wf.samplesPerLogicalPx;
-        float s1 = s0 + max(wf.samplesPerLogicalPx, 1.0f);
-        uint maxPeak = 0u;
-        if (s1 >= 0.0f && s0 < float(wf.sampleCount)) {
-            int i0 = clamp(int(floor(s0)), 0, int(wf.sampleCount) - 1);
-            int i1 = clamp(int(ceil(s1)), i0 + 1, int(wf.sampleCount));
-            int span = i1 - i0;
-            int taps = min(span, 32);
-            for (int k = 0; k < taps; k++) {
-                uint sampleIndex = wf.sampleOffset + uint(i0 + (k * span) / taps);
-                maxPeak = max(maxPeak, readWaveformPeak16(packedPeaks, sampleIndex));
-            }
-        }
-        float gain = (in.rawUv.y > 0u) ? (float(in.rawUv.y) * (1.0f / 256.0f)) : 1.0f;
-        float amp = clamp((float(maxPeak) * (1.0f / 65535.0f)) * gain, 0.0f, 1.0f);
-        float dBar = abs(in.localPos.y) - amp * in.halfSize.y;
-        float cov = clamp(0.5f - dBar * effDpr, 0.0f, 1.0f);
-        color = float4(in.fill.rgb, in.fill.a * cov);
     }
 
     color.a *= clipAlpha;
@@ -478,7 +410,7 @@ fragment FragOut scene_fragment(
 #define WUI_TK_SHAPE_FN static inline
 #define WUI_TK_SHAPE_SQRT(x) sqrt(x)
 #define WUI_TK_SHAPE_EXP(x) exp(x)
-#include "scene/shape_math.h"
+#include "scene/spi/shape_math.h"
 
 #define GRID_MODE_SOLID 0u
 #define GRID_MODE_ALPHA 1u

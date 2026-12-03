@@ -1,6 +1,6 @@
 # Build a window screen
 
-Use this guide to build and mount a retained screen inside a YASL host window using the declarative view API (`wui_tk/view.h`, `wui_tk/widgets.h`) and the YASL multi-window host (`wui_tk/host_yasl.h`). The `ui` module never includes `yasl` headers; only host and application code opens windows and mounts window content. For a single-window application that does not require a multi-window YASL host, use `wui_tk_app_run()` (`wui_tk/app.h`) with constructor-owned widgets (as in `examples/counter.c`) or an immediate-mode frame callback (as in `examples/imm_demo.c`).
+Use this guide to build and mount a retained screen inside a YASL host window using the declarative view API (`wui_tk/view.h`, `wui_tk/widgets.h`) and the YASL multi-window host (`wui_tk/host_yasl.h`). The `ui` module never includes `yasl` headers; only host and application code opens windows and mounts window content. For a single-window application that does not require a multi-window YASL host, pass a retained constructor-owned widget tree to `wui_tk_app_run()` (`wui_tk/app.h`), as in `examples/counter.c`.
 
 ## Create and mount the screen
 

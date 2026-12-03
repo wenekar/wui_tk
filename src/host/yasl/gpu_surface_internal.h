@@ -11,6 +11,15 @@
 struct yasl_surface;
 void *wui_tk_yasl_vulkan_attachment_surface(void *attachment);
 
+wui_tk_yasl_observer_box *wui_tk_yasl_observer_box_ref(
+    wui_tk_yasl_observer_box *box);
+void wui_tk_yasl_observer_box_unref(wui_tk_yasl_observer_box *box);
+uint64_t wui_tk_yasl_observer_box_begin_present(
+    wui_tk_yasl_observer_box *box);
+void wui_tk_yasl_observer_box_on_presented(
+    wui_tk_yasl_observer_box *box,
+    const wui_tk_host_presentation *info);
+
 /* Platform overlay sublayer for idle cursor blinking without frame redraws. */
 bool wui_tk_yasl_gpu_cursor_supported(struct yasl_surface *s);
 bool wui_tk_yasl_gpu_set_cursor(
