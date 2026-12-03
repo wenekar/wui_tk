@@ -6,6 +6,7 @@
 #include "wui_tk/unicode.h"
 
 #include "font/spi/text.h"
+#include "scene/spi/text_run.h"
 
 #include <math.h>
 #include <stdarg.h>
@@ -549,6 +550,98 @@ wui_tk_str wui_tk_audit_format_centering_item(
     return out;
 }
 
+/* Converts the visible shaped glyphs sg[0..sg_count) into audit glyphs of out_run, mapping
+ * each logical length v to origin + v * scale. */
+static wui_tk_status audit_glyphs_from_shaped(
+    const wui_tk_shaped_glyph *sg,
+    uint32_t sg_count,
+    wui_tk_vec2f origin,
+    float scale,
+    wui_tk_arena *dst_arena,
+    wui_tk_audit_text_run *out_run) {
+    wui_tk_audit_glyph *gl = sg_count > 0u
+        ? (wui_tk_audit_glyph *)wui_tk_arena_alloc_zero(dst_arena, sg_count * sizeof(*gl), 8u)
+        : NULL;
+    if (sg_count > 0u && !gl) {
+        return WUI_TK_ERR_OUT_OF_MEMORY;
+    }
+    size_t n = 0u;
+    for (uint32_t i = 0u; i < sg_count; i++) {
+        const wui_tk_shaped_glyph *g = &sg[i];
+        if ((g->flags & WUI_TK_GLYPH_VISIBLE) == 0u || wui_tk_rect2f_is_empty(g->local_ink)) {
+            continue;
+        }
+        wui_tk_rect2f ink = wui_tk_rect2f_make(
+            origin.x + (g->quad.x + g->local_ink.x) * scale,
+            origin.y + (g->quad.y + g->local_ink.y) * scale,
+            g->local_ink.width * scale,
+            g->local_ink.height * scale);
+        bool is_icon = (g->codepoint >= WUI_TK_ICON_FIRST_CP && g->codepoint <= WUI_TK_ICON_LAST_CP);
+        float line_top = g->quad.y - g->offset_y;
+        wui_tk_rect2f vis = ink;
+        if (!is_icon && g->cap_bottom_offset > g->cap_top_offset) {
+            vis.y = origin.y + (line_top + g->cap_top_offset) * scale;
+            vis.height = (g->cap_bottom_offset - g->cap_top_offset) * scale;
+        }
+        gl[n].codepoint = g->codepoint;
+        gl[n].is_icon = is_icon ? 1u : 0u;
+        gl[n].ink = ink;
+        gl[n].visual = vis;
+        n++;
+    }
+    out_run->glyphs = gl;
+    out_run->glyph_count = n;
+    return WUI_TK_OK;
+}
+
+/* Shapes the pixel-space text run op of scene into out_run in the physical pixels of the
+ * scene, as the renderers draw it: through the role-based font system fonts, with the run's
+ * family list, weight, slant, line height, and wrap width. Without fonts, the renderers skip
+ * the run, so out_run receives no glyphs. */
+static wui_tk_status audit_shape_px_run(
+    const wui_tk_scene *scene,
+    const wui_tk_scene_op *op,
+    int32_t draw_list,
+    int32_t draw_order,
+    wui_tk_font_system *fonts,
+    wui_tk_arena *dst_arena,
+    wui_tk_audit_text_run *out_run) {
+    memset(out_run, 0, sizeof(*out_run));
+    out_run->draw_list = draw_list;
+    out_run->draw_order = draw_order;
+    wui_tk_scene_text_run_info info;
+    if (!wui_tk_scene_text_run_get(scene, op, &info)) {
+        return WUI_TK_OK;
+    }
+    out_run->font_role = info.role;
+    out_run->font_size = info.size_px;
+    out_run->fallback_label = info.text;
+    if (!fonts || wui_tk_str_is_empty(info.text) || info.color.a == 0u) {
+        return WUI_TK_OK;
+    }
+    const wui_tk_font_text_run_desc desc = {
+        .family = info.family,
+        .role = info.role,
+        .weight = info.weight,
+        .italic = info.italic,
+        .size_px = info.size_px,
+        .line_height_px = info.line_height_px,
+        .wrap_width_px = info.wrap_width_px,
+    };
+    wui_tk_shaped_glyph *sg = NULL;
+    uint32_t sg_count = 0u;
+    float scale = 1.0f;
+    wui_tk_arena_mark mark = wui_tk_arena_save(dst_arena);
+    wui_tk_status st = wui_tk_font_shape_text_run_arena(
+        fonts, &desc, info.text, dst_arena, &sg, &sg_count, &scale);
+    if (st != WUI_TK_OK) {
+        wui_tk_arena_rewind(dst_arena, mark);
+        return st == WUI_TK_ERR_OUT_OF_MEMORY ? st : WUI_TK_OK;
+    }
+    const wui_tk_vec2f origin = wui_tk_vec2f_make((float)op->bounds_px.x, (float)op->bounds_px.y);
+    return audit_glyphs_from_shaped(sg, sg_count, origin, scale, dst_arena, out_run);
+}
+
 static wui_tk_status audit_shape_op_into_run(
     const wui_tk_scene_op *op,
     int32_t draw_list,
@@ -619,40 +712,8 @@ static wui_tk_status audit_shape_op_into_run(
         wui_tk_arena_rewind(dst_arena, mark);
         return audit_shape_op_into_run(op, draw_list, draw_order, text, NULL, dst_arena, out_run);
     }
-
-    wui_tk_audit_glyph *gl = sg_count > 0u
-        ? (wui_tk_audit_glyph *)wui_tk_arena_alloc_zero(dst_arena, sg_count * sizeof(*gl), 8u)
-        : NULL;
-    if (sg_count > 0u && !gl) {
-        return WUI_TK_ERR_OUT_OF_MEMORY;
-    }
-    size_t n = 0u;
-    for (uint32_t i = 0u; i < sg_count; i++) {
-        const wui_tk_shaped_glyph *g = &sg[i];
-        if ((g->flags & WUI_TK_GLYPH_VISIBLE) == 0u || wui_tk_rect2f_is_empty(g->local_ink)) {
-            continue;
-        }
-        wui_tk_rect2f ink = wui_tk_rect2f_make(
-            g->quad.x + g->local_ink.x,
-            g->quad.y + g->local_ink.y,
-            g->local_ink.width,
-            g->local_ink.height);
-        bool is_icon = (g->codepoint >= WUI_TK_ICON_FIRST_CP && g->codepoint <= WUI_TK_ICON_LAST_CP);
-        float line_top = g->quad.y - g->offset_y;
-        wui_tk_rect2f vis = ink;
-        if (!is_icon && g->cap_bottom_offset > g->cap_top_offset) {
-            vis.y = line_top + g->cap_top_offset;
-            vis.height = g->cap_bottom_offset - g->cap_top_offset;
-        }
-        gl[n].codepoint = g->codepoint;
-        gl[n].is_icon = is_icon ? 1u : 0u;
-        gl[n].ink = ink;
-        gl[n].visual = vis;
-        n++;
-    }
-    out_run->glyphs = gl;
-    out_run->glyph_count = n;
-    return WUI_TK_OK;
+    return audit_glyphs_from_shaped(sg, sg_count, wui_tk_vec2f_make(0.0f, 0.0f), 1.0f,
+                                    dst_arena, out_run);
 }
 
 wui_tk_status wui_tk_audit_collect_slice_shapes(
@@ -820,7 +881,8 @@ static wui_tk_status audit_collect_slice_runs_with(
     size_t n = 0u;
     for (size_t i = first_idx; i < limit; i++) {
         const wui_tk_scene_op *op = &slice->ops[i];
-        if (op->kind != WUI_TK_OP_TEXT_RUN) {
+        /* Slices record logical ops only; a pixel-space run's style lives in a scene. */
+        if (op->kind != WUI_TK_OP_TEXT_RUN || wui_tk_scene_op_is_text_run_px(op)) {
             continue;
         }
         wui_tk_str txt = wui_tk_slice_op_text(slice, op);
@@ -885,9 +947,10 @@ wui_tk_status wui_tk_audit_centering(
             shapes[shape_count].color = op->color0;
             shape_count++;
         } else if (op->kind == WUI_TK_OP_TEXT_RUN && runs) {
-            wui_tk_str txt = wui_tk_scene_op_text(scene, op);
-            wui_tk_status st = audit_shape_op_into_run(
-                op, 0, (int32_t)i, txt, sys, &scratch, &runs[run_count]);
+            wui_tk_status st = wui_tk_scene_op_is_text_run_px(op)
+                ? audit_shape_px_run(scene, op, 0, (int32_t)i, sys, &scratch, &runs[run_count])
+                : audit_shape_op_into_run(op, 0, (int32_t)i, wui_tk_scene_op_text(scene, op),
+                                          sys, &scratch, &runs[run_count]);
             if (st != WUI_TK_OK) {
                 wui_tk_arena_destroy(&scratch);
                 return st;
@@ -1146,7 +1209,10 @@ wui_tk_status wui_tk_audit_scene_lint(
         wui_tk_arena_mark mk = wui_tk_arena_save(&scratch);
         wui_tk_audit_text_run run;
         wui_tk_str txt = wui_tk_scene_op_text(scene, op);
-        if (audit_shape_op_into_run(op, 0, (int32_t)i, txt, sys, &scratch, &run) != WUI_TK_OK) {
+        wui_tk_status shaped = wui_tk_scene_op_is_text_run_px(op)
+            ? audit_shape_px_run(scene, op, 0, (int32_t)i, sys, &scratch, &run)
+            : audit_shape_op_into_run(op, 0, (int32_t)i, txt, sys, &scratch, &run);
+        if (shaped != WUI_TK_OK) {
             wui_tk_arena_rewind(&scratch, mk);
             continue;
         }

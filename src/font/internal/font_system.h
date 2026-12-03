@@ -246,6 +246,41 @@ wui_tk_status wui_tk_font_fit_text_desc(
     size_t *out_byte_len,
     float *out_width);
 
+/* Shapes and places UTF-8 text with font descriptor desc into storage allocated from arena,
+ * like wui_tk_font_shape_run_arena() for a role. A nonempty desc->family_list or
+ * WUI_TK_FONT_DESC_ITALIC shapes through a family chain. line_height_px is the distance in
+ * logical pixels between the tops of consecutive lines; 0 or less selects desc->size_px, and a
+ * larger value adds half of the difference above each line. Returned *out_glyphs stays
+ * valid until arena is reset, rewound, or destroyed. Never reads utf8.data when
+ * utf8.len == 0. */
+wui_tk_status wui_tk_font_shape_run_arena_desc(
+    wui_tk_font_system *sys,
+    const wui_tk_font_desc *desc,
+    wui_tk_vec2f origin,
+    wui_tk_str utf8,
+    float wrap_width_px,
+    float line_height_px,
+    wui_tk_arena *arena,
+    wui_tk_shaped_glyph **out_glyphs,
+    uint32_t *out_count,
+    wui_tk_text_bounds *out_bounds);
+
+/* Starts a frame for the glyph atlas of sys. When a glyph found no space in the atlas at its
+ * maximum size during the previous frame, empties the atlas, so that later layouts bake their
+ * glyphs into a fresh atlas, and increments the epoch; glyph atlas coordinates and UVs shaped
+ * before the call then become invalid. Keeps the full atlas instead when the previous frame
+ * laid out no glyph that found no space, or when the glyphs of the previous frames exceed an
+ * empty atlas and the previous frame dropped only glyphs that frames dropped since the atlas
+ * was last emptied, so that an unchanged oversized frame, fully or partly repainted, stops
+ * changing the epoch (docs/font-api.md, "Full glyph atlas"). Returns true when the atlas was
+ * reclaimed. */
+bool wui_tk_font_atlas_begin_frame(wui_tk_font_system *sys);
+
+/* Returns true when the next wui_tk_font_atlas_begin_frame() call for sys empties the atlas,
+ * so that glyphs that the current frame dropped find space in the next frame; see
+ * wui_tk_font_needs_frame(). Returns false for a NULL sys. */
+bool wui_tk_font_atlas_frame_pending(wui_tk_font_system *sys);
+
 /* Releases every family chain of sys so that each resolves its families again on next use,
  * forgets the code points for which system fallback found no face, and increments the epoch
  * when a live chain existed. Call after the platform family set changes, such as after a font

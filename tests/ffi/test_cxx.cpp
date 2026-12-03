@@ -178,6 +178,7 @@ static void test_v002_cxx_bindings(void) {
     uint64_t font_epoch = 0u;
     assert(moved_fonts.get_epoch(font_epoch) == WUI_TK_OK && font_epoch >= 1u);
     moved_fonts.begin_frame(1.0f);
+    assert(!moved_fonts.needs_frame());
     {
         wui_tk_font_text_style text_style{};
         text_style.size_px = 13.0f;

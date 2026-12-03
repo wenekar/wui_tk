@@ -182,6 +182,39 @@ typedef struct wui_tk_scene_style {
     wui_tk_xform xform;
 } wui_tk_scene_style;
 
+/* Largest font size in physical pixels that wui_tk_scene_add_text_run_px() accepts. */
+#define WUI_TK_SCENE_TEXT_MAX_SIZE_PX 2048.0f
+
+/* Style of a proportional text run in pixel space (wui_tk_scene_add_text_run_px()). Every
+ * length is in physical pixels. A zero field selects its default: the faces of
+ * WUI_TK_FONT_REGULAR, weight 400, upright, the font size as line height, no wrapping, and
+ * transparent color. size_px has no default, and wui_tk_scene_add_text_run_px() rejects 0: a
+ * zero size of wui_tk_font_text_style selects 13 logical pixels, which a physical size can
+ * match only at one device pixel ratio, so a caller sets the same physical size for measuring
+ * and drawing. */
+typedef struct wui_tk_scene_text_style {
+    /* Comma-separated CSS font-family list, resolved like the family of the font text style
+     * that the session text helpers measure with (wui_tk/font.h). NULL or an empty string
+     * selects the faces of role. The scene copies the string. */
+    const char *family;
+    /* Role whose faces serve the code points that no listed family covers. */
+    wui_tk_font_role role;
+    /* CSS font weight in [0, 1000]; 0 selects 400. */
+    uint32_t weight;
+    /* Selects italic faces of the listed families. */
+    bool italic;
+    /* Font size (em height) in (0, WUI_TK_SCENE_TEXT_MAX_SIZE_PX]. */
+    float size_px;
+    /* Distance between the tops of consecutive lines; 0 selects the font size. A line height
+     * larger than the font size adds half of the difference above each line (CSS half-leading). */
+    float line_height_px;
+    /* Width at which lines wrap at spaces, or inside a word wider than the width; 0 disables
+     * wrapping. */
+    float wrap_width_px;
+    /* Text color; a zero alpha records nothing. */
+    wui_tk_color color;
+} wui_tk_scene_text_style;
+
 /* Monospace cell-grid text run flags for WUI_TK_OP_GRID_TEXT. */
 typedef enum wui_tk_grid_text_flag {
     WUI_TK_GRID_TEXT_PLAIN = 0,
@@ -397,6 +430,12 @@ typedef struct wui_tk_scene {
     wui_tk_rect2i *pixel_clips;
     uint32_t pixel_clip_depth;
     uint32_t pixel_clip_cap;
+
+    /* Style records of pixel-space WUI_TK_OP_TEXT_RUN ops, indexed by the data_offset of
+     * each op; the record type is internal to wui_tk. */
+    struct wui_tk_scene_text_run *text_runs;
+    uint32_t text_run_count;
+    uint32_t text_run_cap;
 } wui_tk_scene;
 
 /* Packs primitive kind (low 4 bits) and corner mask (high 4 bits) into one byte. */
@@ -731,6 +770,26 @@ WUI_TK_EXPORT wui_tk_status wui_tk_scene_add_radial_gradient_px(
 WUI_TK_EXPORT wui_tk_status wui_tk_scene_add_grid_text_px(
     wui_tk_scene *scene, wui_tk_rect2i bounds, wui_tk_grid_text_style style,
     wui_tk_color color, wui_tk_str utf8);
+
+/* Appends a proportional UTF-8 text run in pixel space to scene, copying the bytes of utf8 and
+ * of style->family into scene. bounds is the layout box in the coordinates of the current
+ * node scope: the first line box starts at its top-left corner, and lines start at its left
+ * edge. Pass a box that contains the laid-out text, such as one sized with
+ * wui_tk_font_measure_text_px() at the same physical size and at the device pixel ratio of the
+ * session's frames. The run's ink box extends bounds by the font size, rounded up, on every
+ * side, and renderers clip the glyphs to the ink box. Renderers shape the run with the
+ * role-based font system of their font session at the device pixel ratio that
+ * wui_tk_font_begin_frame() applied, and skip the run without a font session or without that
+ * font system. Records nothing for an empty string, empty bounds, or a zero alpha.
+ * Errors: WUI_TK_ERR_INVALID_ARG when scene or style is NULL, utf8.data is NULL with a
+ * nonzero utf8.len, or style fails validation (role out of range, weight above 1000, a size
+ * that is not in (0, WUI_TK_SCENE_TEXT_MAX_SIZE_PX], or a line height or wrap width that is
+ * negative or not finite), in which case scene is unchanged; WUI_TK_ERR_OVERFLOW when
+ * scene has overflowed; WUI_TK_ERR_OUT_OF_MEMORY when allocation fails, which marks scene
+ * overflowed. */
+WUI_TK_EXPORT wui_tk_status wui_tk_scene_add_text_run_px(
+    wui_tk_scene *scene, wui_tk_rect2i bounds, wui_tk_str utf8,
+    const wui_tk_scene_text_style *style);
 
 /* Appends a 1:1 CPU pixel image draw at pixel position pos. */
 WUI_TK_EXPORT wui_tk_status wui_tk_scene_add_cpu_image_px(

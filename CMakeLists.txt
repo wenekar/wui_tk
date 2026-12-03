@@ -1126,6 +1126,29 @@ if(WUI_TK_BUILD_TESTS)
         endforeach()
     endif()
 
+    # Pixel-space text run cases select their check by name; GPU cases skip with exit 77 when
+    # the cell grid or a Vulkan device is unavailable.
+    if(WUI_TK_ENABLE_CPU_RENDER)
+        add_executable(wui_tk_test_render_text_run tests/render/text_run_test.c)
+        target_include_directories(wui_tk_test_render_text_run PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+        target_link_libraries(wui_tk_test_render_text_run PRIVATE wui_tk::render ${WUI_TK_MATH_LIB})
+        wui_tk_apply_test_flags(wui_tk_test_render_text_run)
+        foreach(text_run_case cpu-pixels clip layout dpr color-lcd atlas-churn atlas-saturation
+                atlas-partial-repaint epoch-repaint gpu-build vulkan-parity)
+            string(REPLACE "-" "_" text_run_name "${text_run_case}")
+            add_test(NAME wui_tk_render_text_run_${text_run_name}
+                COMMAND wui_tk_test_render_text_run ${text_run_case})
+            set_tests_properties(wui_tk_render_text_run_${text_run_name} PROPERTIES
+                SKIP_RETURN_CODE 77 TIMEOUT 60)
+        endforeach()
+
+        add_executable(wui_tk_test_render_text_run_alloc tests/render/text_run_alloc_test.c)
+        target_include_directories(wui_tk_test_render_text_run_alloc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+        target_link_libraries(wui_tk_test_render_text_run_alloc PRIVATE wui_tk::render)
+        wui_tk_apply_test_flags(wui_tk_test_render_text_run_alloc)
+        add_test(NAME wui_tk_render_text_run_alloc COMMAND wui_tk_test_render_text_run_alloc)
+    endif()
+
     if(APPLE)
         add_executable(wui_tk_test_metal_external tests/render/test_metal_external.m)
         target_include_directories(wui_tk_test_metal_external PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)

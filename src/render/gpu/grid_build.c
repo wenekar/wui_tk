@@ -6,7 +6,9 @@
 
 #include "render/cpu/decor.h"
 #include "font/spi/cell.h"
+#include "font/spi/text.h"
 #include "render/internal/grid_walk.h"
+#include "scene/spi/text_run.h"
 #include "wui_tk/str.h"
 #include "wui_tk/scene.h"
 #include "wui_tk/unicode.h"
@@ -17,10 +19,16 @@
 
 #define ATLAS_MAP_INITIAL_CAP (1u << 11)
 
+/* Key namespace of a GPU atlas entry. SPACE_PROP entries copy glyphs of the role-based font
+ * system: their ID packs the glyph's rectangle in that system's atlas, and their version is
+ * the layout's cache key, which mixes the session ID into the session text epoch. The epoch
+ * changes whenever a rectangle can hold a different bitmap, and the session ID separates the
+ * atlases of sessions whose frames share one build state. */
 enum atlas_space {
     SPACE_GRID = 0,
     SPACE_UI = 1,
-    SPACE_DECOR = 2
+    SPACE_DECOR = 2,
+    SPACE_PROP = 3
 };
 
 enum glyph_kind {
@@ -385,6 +393,57 @@ static bool atlas_add_mask(
     for (int y = 0; y < rows; y++, dst += w) {
         for (int x = 0; x < w; x++) {
             dst[x] = (uint32_t)cov[(size_t)y * (size_t)stride + (size_t)x] << 24;
+        }
+    }
+    *out = e;
+    return atlas_insert(&b->atlas, &e);
+}
+
+/* Copies the bitmap of a role-based glyph from the atlas snapshot src into the staging
+ * buffer. The B8G8R8A8_UNORM texture reads a 0xAARRGGBB word as [B, G, R, A] bytes, so an
+ * [R, G, B, luma] subpixel texel and a straight-alpha [R, G, B, A] color texel both reorder
+ * their red and blue bytes, and a color texel is premultiplied for the premultiplied blend. */
+static bool atlas_add_prop_glyph(
+    struct wui_tk_gpu_build *b, uint64_t id, uint64_t version,
+    const wui_tk_glyph_atlas *src, const wui_tk_font_run_glyph *g,
+    struct wui_tk_gpu_atlas_entry *out) {
+    enum glyph_kind kind = KIND_ALPHA;
+    if (src->rgba8_pixels && (g->flags & WUI_TK_GLYPH_COLOR) != 0u) {
+        kind = KIND_COLOR;
+    } else if (src->rgba8_pixels && (g->flags & WUI_TK_GLYPH_SUBPX) != 0u) {
+        kind = KIND_SUBPX;
+    }
+    struct wui_tk_gpu_atlas_entry e = {
+        .id = id, .version = version, .space = (uint32_t)SPACE_PROP, .kind = (uint8_t)kind
+    };
+    const int w = (int)g->width;
+    const int rows = (int)g->height;
+    uint32_t *dst = atlas_stage(b, w, rows, &e.x, &e.y);
+    if (!dst) {
+        return false;
+    }
+    e.w = (uint16_t)w;
+    e.rows = (uint16_t)rows;
+    for (int y = 0; y < rows; y++, dst += w) {
+        size_t row = (size_t)g->atlas_y + (size_t)y;
+        if (kind == KIND_ALPHA) {
+            const uint8_t *s8 = src->r8_pixels + row * src->r8_stride + g->atlas_x;
+            for (int x = 0; x < w; x++) {
+                dst[x] = (uint32_t)s8[x] << 24;
+            }
+            continue;
+        }
+        const uint8_t *p = src->rgba8_pixels + row * src->rgba8_stride + (size_t)g->atlas_x * 4u;
+        for (int x = 0; x < w; x++, p += 4) {
+            if (kind == KIND_SUBPX) {
+                dst[x] = 0xFF000000u | ((uint32_t)p[0] << 16) | ((uint32_t)p[1] << 8) |
+                         (uint32_t)p[2];
+            } else {
+                uint32_t a = p[3];
+                dst[x] = (a << 24) | ((((uint32_t)p[0] * a + 127u) / 255u) << 16) |
+                         ((((uint32_t)p[1] * a + 127u) / 255u) << 8) |
+                         (((uint32_t)p[2] * a + 127u) / 255u);
+            }
         }
     }
     *out = e;
@@ -917,10 +976,89 @@ static void scene_text(
     }
 }
 
+/* Shapes the pixel-space text run op with the role-based font system of fonts and emits a
+ * glyph instance per visible glyph, clipped to the op's ink box. Shaping can grow or reclaim
+ * the role-based atlas, so glyph texels are copied from the snapshot that the shaping call
+ * returns before the next op shapes. */
+static void scene_text_run(
+    struct wui_tk_gpu_build *b, wui_tk_font_session *fonts, const wui_tk_scene *s,
+    const wui_tk_scene_op *op, wui_tk_rect2i clip, wui_tk_rect2i canvas_rect) {
+    wui_tk_scene_text_run_info info;
+    if (!fonts || !wui_tk_scene_text_run_get(s, op, &info) || info.color.a == 0u) {
+        return;
+    }
+    clip = wui_tk_rect2i_intersect(clip, wui_tk_scene_text_run_ink(op));
+    wui_tk_vec2i canvas_size = { canvas_rect.width, canvas_rect.height };
+    if (!wui_tk_rect2i_clip(&clip, canvas_size)) {
+        return;
+    }
+    const wui_tk_font_text_run_desc desc = {
+        .family = info.family,
+        .role = info.role,
+        .weight = info.weight,
+        .italic = info.italic,
+        .size_px = info.size_px,
+        .line_height_px = info.line_height_px,
+        .wrap_width_px = info.wrap_width_px,
+    };
+    wui_tk_font_text_run_layout layout;
+    wui_tk_status st = wui_tk_font_shape_text_run_px(fonts, &desc, info.text, &layout);
+    if (st != WUI_TK_OK) {
+        if (st == WUI_TK_ERR_OUT_OF_MEMORY) {
+            b->failed = true;
+        }
+        return;
+    }
+    float color[4];
+    wui_tk_gpu_color(wui_tk_color_to_argb32(info.color), 1.0f, color);
+    for (uint32_t i = 0u; i < layout.glyph_count; i++) {
+        const wui_tk_font_run_glyph *g = &layout.glyphs[i];
+        if ((uint32_t)g->atlas_x + g->width > layout.atlas.width ||
+            (uint32_t)g->atlas_y + g->height > layout.atlas.height) {
+            continue;
+        }
+        int64_t gx = (int64_t)op->bounds_px.x + g->x;
+        int64_t gy = (int64_t)op->bounds_px.y + g->y;
+        if (gx >= (int64_t)clip.x + clip.width || gy >= (int64_t)clip.y + clip.height ||
+            gx + g->width <= clip.x || gy + g->height <= clip.y) {
+            continue;
+        }
+        uint64_t id = (uint64_t)g->atlas_x | ((uint64_t)g->atlas_y << 16) |
+                      ((uint64_t)g->width << 32) | ((uint64_t)g->height << 48);
+        struct wui_tk_gpu_atlas_entry e;
+        const struct wui_tk_gpu_atlas_entry *hit =
+            atlas_find(&b->atlas, id, layout.cache_key, SPACE_PROP);
+        if (hit) {
+            e = *hit;
+        } else if (!atlas_add_prop_glyph(b, id, layout.cache_key, &layout.atlas, g, &e)) {
+            return;
+        }
+        bool subpx = (e.kind == KIND_SUBPX);
+        struct wui_tk_gpu_cmd *c = cmd_open(
+            b, subpx ? WUI_TK_GPU_CMD_SUBPX : WUI_TK_GPU_CMD_GLYPH, WUI_TK_GPU_ST_UI, clip, 0,
+            WUI_TK_GPU_BLEND_PREMUL);
+        struct wui_tk_gpu_glyph_inst *in = push_glyph(b, WUI_TK_GPU_ST_UI);
+        if (!c || !in) {
+            return;
+        }
+        c->count++;
+        rect_to_vec4((float)gx, (float)gy, (float)e.w, (float)e.rows, in->rect);
+        rect_to_vec4((float)e.x, (float)e.y, (float)(e.x + e.w), (float)(e.y + e.rows), in->uv);
+        if (e.kind == KIND_COLOR) {
+            white_of(color[3], in->color);
+            in->mode = WUI_TK_GPU_MODE_COLOR;
+        } else {
+            memcpy(in->color, color, sizeof(in->color));
+            in->mode = subpx ? WUI_TK_GPU_MODE_SUBPX : WUI_TK_GPU_MODE_ALPHA;
+        }
+    }
+}
+
 static bool op_outside_clip(
     const wui_tk_scene *s, const wui_tk_scene_op *op, wui_tk_rect2i clip) {
     wui_tk_rect2i ink = (op->kind == WUI_TK_OP_GRID_TEXT)
         ? wui_tk_scene_grid_text_ink(s, op)
+        : wui_tk_scene_op_is_text_run_px(op) ? wui_tk_scene_text_run_ink(op)
         : op->bounds_px;
     return wui_tk_rect2i_is_empty(wui_tk_rect2i_intersect(ink, clip));
 }
@@ -939,7 +1077,7 @@ static void scene_rect(
 }
 
 static bool build_scene(
-    struct wui_tk_gpu_build *b, wui_tk_font_instance *ufont,
+    struct wui_tk_gpu_build *b, wui_tk_font_session *fonts, wui_tk_font_instance *ufont,
     const wui_tk_scene *scene, wui_tk_rect2i canvas_rect, wui_tk_rect2i clip) {
     wui_tk_rect2i inline_stack[32];
     wui_tk_rect2i *stack = inline_stack;
@@ -1071,6 +1209,11 @@ static bool build_scene(
                 scene_text(b, ufont, scene, op, clip, canvas_rect);
             }
             break;
+        case WUI_TK_OP_TEXT_RUN:
+            if (!op_outside_clip(scene, op, clip)) {
+                scene_text_run(b, fonts, scene, op, clip, canvas_rect);
+            }
+            break;
         case WUI_TK_OP_IMAGE:
             if (!op_outside_clip(scene, op, clip)) {
                 scene_image(b, scene, op, clip, canvas_rect);
@@ -1102,7 +1245,7 @@ static bool build_frame(
             }
             base->start = 0u;
             base->count = 1u;
-            if (!build_scene(b, geo.font, frame->behind_cells, canvas_rect, geo.rect)) {
+            if (!build_scene(b, frame->fonts, geo.font, frame->behind_cells, canvas_rect, geo.rect)) {
                 return false;
             }
             if (b->streams[WUI_TK_GPU_ST_BG].n > 1u) {
@@ -1119,7 +1262,7 @@ static bool build_frame(
             cmd_whole_stream(b, WUI_TK_GPU_CMD_GLYPH, WUI_TK_GPU_ST_BG, canvas_rect);
         }
         if (frame->behind_text && wui_tk_scene_is_valid(frame->behind_text) &&
-            !build_scene(b, geo.font, frame->behind_text, canvas_rect, geo.rect)) {
+            !build_scene(b, frame->fonts, geo.font, frame->behind_text, canvas_rect, geo.rect)) {
             return false;
         }
         wui_tk_rect2i cell_scissor = wui_tk_rect2i_make(
@@ -1128,14 +1271,14 @@ static bool build_frame(
         cmd_whole_stream(b, WUI_TK_GPU_CMD_SUBPX, WUI_TK_GPU_ST_SUBPX, cell_scissor);
         cmd_whole_stream(b, WUI_TK_GPU_CMD_GLYPH, WUI_TK_GPU_ST_DECO, cell_scissor);
         if (frame->graphics && wui_tk_scene_is_valid(frame->graphics) &&
-            !build_scene(b, geo.font, frame->graphics, canvas_rect, geo.rect)) {
+            !build_scene(b, frame->fonts, geo.font, frame->graphics, canvas_rect, geo.rect)) {
             return false;
         }
     }
     const wui_tk_scene *scene = frame->ui;
     if (scene && wui_tk_scene_is_valid(scene)) {
         wui_tk_font_instance *ufont = wui_tk_grid_font_resolve(frame->fonts, &frame->ui_font);
-        if (!build_scene(b, ufont, scene, canvas_rect, canvas_rect)) {
+        if (!build_scene(b, frame->fonts, ufont, scene, canvas_rect, canvas_rect)) {
             return false;
         }
     }

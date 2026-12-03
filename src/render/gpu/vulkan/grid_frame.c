@@ -518,9 +518,8 @@ static bool pipelines_ensure(
     return true;
 }
 
-static struct wui_tk_vk_grid_state *grid_state_ensure(wui_tk_gpu_context *ctx) {
-    if (!ctx || !ctx->device || !ctx->has_swapchain_ext ||
-        !ctx->vk.AcquireNextImageKHR || !ctx->vk.QueuePresentKHR) {
+static struct wui_tk_vk_grid_state *grid_state_get(wui_tk_gpu_context *ctx) {
+    if (!ctx || !ctx->device) {
         return NULL;
     }
     if (ctx->grid) {
@@ -587,6 +586,14 @@ fail:
     wui_tk_gpu_build_release(&g->build);
     free(g);
     return NULL;
+}
+
+static struct wui_tk_vk_grid_state *grid_state_ensure(wui_tk_gpu_context *ctx) {
+    if (!ctx || !ctx->device || !ctx->has_swapchain_ext ||
+        !ctx->vk.AcquireNextImageKHR || !ctx->vk.QueuePresentKHR) {
+        return NULL;
+    }
+    return grid_state_get(ctx);
 }
 
 static void grid_surface_release_internal(struct wui_tk_vk_grid_surface *gs) {
@@ -926,12 +933,12 @@ static bool frame_begin(wui_tk_gpu_context *ctx, wui_tk_vk_frame_slot *slot) {
     return ctx->vk.BeginCommandBuffer(slot->cmd, &info) == VK_SUCCESS;
 }
 
-static void pass_begin(
+static void pass_begin_view(
     wui_tk_gpu_context *ctx, struct wui_tk_vk_grid_state *g, VkCommandBuffer cmd,
-    const wui_tk_gpu_target *t, uint32_t image_index, wui_tk_vec2i canvas,
+    VkImage image, VkImageView view, VkExtent2D extent, wui_tk_vec2i canvas,
     const VkClearColorValue *clear) {
     VkImageMemoryBarrier2 to_target = image_barrier(
-        t->images[image_index],
+        image,
         VK_IMAGE_LAYOUT_UNDEFINED,
         VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     to_target.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
@@ -944,7 +951,7 @@ static void pass_begin(
 
     VkRenderingAttachmentInfo color = {
         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-        .imageView = t->views[image_index],
+        .imageView = view,
         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
         .loadOp = clear ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_DONT_CARE,
         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
@@ -954,7 +961,7 @@ static void pass_begin(
     }
     VkRenderingInfo rendering = {
         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
-        .renderArea = { .extent = t->extent },
+        .renderArea = { .extent = extent },
         .layerCount = 1u,
         .colorAttachmentCount = 1u,
         .pColorAttachments = &color,
@@ -974,6 +981,14 @@ static void pass_begin(
         cmd, g->pipeline_layout,
         VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
         0u, (uint32_t)sizeof(push), &push);
+}
+
+static void pass_begin(
+    wui_tk_gpu_context *ctx, struct wui_tk_vk_grid_state *g, VkCommandBuffer cmd,
+    const wui_tk_gpu_target *t, uint32_t image_index, wui_tk_vec2i canvas,
+    const VkClearColorValue *clear) {
+    pass_begin_view(ctx, g, cmd, t->images[image_index], t->views[image_index], t->extent,
+                    canvas, clear);
 }
 
 static bool frame_submit(
@@ -1334,6 +1349,142 @@ wui_tk_gpu_grid_status wui_tk_gpu_draw_grid_frame(
     } else {
         wui_tk_gpu_build_abort(&g->build);
     }
+    return st;
+}
+
+/* Records and submits a built grid frame into target, copies target into readback, and waits
+ * for the submission. The upload rollback matches draw_built(): a recording or submission
+ * failure forgets the atlas layout so that the next frame uploads it again. */
+static wui_tk_status offscreen_draw_built(
+    wui_tk_gpu_context *ctx, struct wui_tk_vk_grid_state *g, uint32_t slot_idx,
+    wui_tk_vec2i size, uint32_t base, wui_tk_vk_image_slot *target,
+    wui_tk_vk_buffer *readback, uint32_t *out_argb) {
+    const size_t bytes = (size_t)size.x * (size_t)size.y * 4u;
+    size_t offsets[WUI_TK_GPU_ST_COUNT];
+    size_t instance_bytes = wui_tk_gpu_build_instance_layout(&g->build, offsets);
+    if (!textures_sync(ctx, g) ||
+        !wui_tk_vk_buffer_ensure(
+            ctx, &g->grid_instances[slot_idx], instance_bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT) ||
+        !uploads_stage(ctx, g, slot_idx) ||
+        !wui_tk_vk_create_image_2d(
+            ctx, (uint32_t)size.x, (uint32_t)size.y, GRID_TEXEL_FORMAT,
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, target) ||
+        !wui_tk_vk_buffer_ensure_readback(ctx, readback, bytes)) {
+        return WUI_TK_ERR_OUT_OF_MEMORY;
+    }
+    wui_tk_gpu_build_copy_instances(&g->build, offsets, g->grid_instances[slot_idx].mapped);
+
+    wui_tk_vk_frame_slot *slot = &ctx->slots[slot_idx];
+    if (!frame_begin(ctx, slot)) {
+        return WUI_TK_ERR_IO;
+    }
+    VkCommandBuffer cmd = slot->cmd;
+    if (!uploads_record(ctx, g, cmd, slot_idx)) {
+        (void)ctx->vk.EndCommandBuffer(cmd);
+        uploads_forget(g);
+        return WUI_TK_ERR_IO;
+    }
+    float color[4];
+    wui_tk_gpu_color(base, 1.0f, color);
+    const VkClearColorValue clear = { .float32 = { color[0], color[1], color[2], color[3] } };
+    const VkExtent2D extent = { (uint32_t)size.x, (uint32_t)size.y };
+    pass_begin_view(ctx, g, cmd, target->image, target->view, extent, size, &clear);
+    commands_record(ctx, g, cmd, slot_idx, offsets, size);
+    ctx->vk.CmdEndRendering(cmd);
+    wui_tk_vk_record_image_barrier(
+        ctx, cmd, target->image,
+        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+        VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+    VkBufferImageCopy copy = {
+        .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u },
+        .imageExtent = { extent.width, extent.height, 1u },
+    };
+    ctx->vk.CmdCopyImageToBuffer(cmd, target->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                 readback->buffer, 1u, &copy);
+    VkMemoryBarrier2 to_host = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+        .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+        .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+        .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT,
+        .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT,
+    };
+    VkDependencyInfo dep = {
+        .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+        .memoryBarrierCount = 1u,
+        .pMemoryBarriers = &to_host,
+    };
+    ctx->vk.CmdPipelineBarrier2(cmd, &dep);
+    if (ctx->vk.EndCommandBuffer(cmd) != VK_SUCCESS) {
+        uploads_forget(g);
+        return WUI_TK_ERR_IO;
+    }
+
+    uint64_t serial = ctx->next_serial++;
+    VkCommandBufferSubmitInfo cinfo = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+        .commandBuffer = cmd,
+    };
+    VkSemaphoreSubmitInfo sig = {
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+        .semaphore = ctx->frame_semaphore,
+        .value = serial,
+        .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+    };
+    VkSubmitInfo2 sinfo = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+        .commandBufferInfoCount = 1u,
+        .pCommandBufferInfos = &cinfo,
+        .signalSemaphoreInfoCount = 1u,
+        .pSignalSemaphoreInfos = &sig,
+    };
+    if (ctx->vk.QueueSubmit2(ctx->graphics_queue, 1u, &sinfo, VK_NULL_HANDLE) != VK_SUCCESS) {
+        uploads_forget(g);
+        return WUI_TK_ERR_IO;
+    }
+    slot->submitted_serial = serial;
+    ctx->submitted_serial = serial;
+    if (!wui_tk_gpu_wait_serial(ctx, serial, UINT64_MAX)) {
+        return WUI_TK_ERR_IO;
+    }
+    wui_tk_vk_buffer_invalidate(ctx, readback);
+    memcpy(out_argb, readback->mapped, bytes);
+    return WUI_TK_OK;
+}
+
+wui_tk_status wui_tk_gpu_grid_render_offscreen(
+    wui_tk_gpu_context *ctx, const wui_tk_gpu_grid_frame *frame, wui_tk_vec2i size,
+    uint32_t *out_argb, size_t out_bytes) {
+    if (!ctx || !frame || !out_argb || size.x <= 0 || size.y <= 0 ||
+        (uint64_t)size.x * (uint64_t)size.y > (uint64_t)(SIZE_MAX / 4u) ||
+        out_bytes < (size_t)size.x * (size_t)size.y * 4u) {
+        return WUI_TK_ERR_INVALID_ARG;
+    }
+    struct wui_tk_vk_grid_state *g = grid_state_get(ctx);
+    if (!g) {
+        return WUI_TK_ERR_UNSUPPORTED;
+    }
+    uint32_t slot_idx = 0u;
+    if (!slot_acquire(ctx, g, UINT64_MAX, &slot_idx) ||
+        !pipelines_ensure(ctx, g, GRID_TEXEL_FORMAT)) {
+        return WUI_TK_ERR_IO;
+    }
+    if (!wui_tk_gpu_build_frame(&g->build, frame, size)) {
+        return WUI_TK_ERR_VALIDATION;
+    }
+    wui_tk_vk_image_slot target = {0};
+    wui_tk_vk_buffer readback = {0};
+    wui_tk_status st = offscreen_draw_built(ctx, g, slot_idx, size, frame->base, &target,
+                                            &readback, out_argb);
+    if (st == WUI_TK_OK) {
+        wui_tk_gpu_build_commit(&g->build);
+    } else {
+        wui_tk_gpu_build_abort(&g->build);
+        /* A recorded or submitted command buffer can still reference the target. */
+        grid_wait_idle(ctx);
+    }
+    wui_tk_vk_destroy_image_slot(ctx, &target);
+    wui_tk_vk_buffer_destroy(ctx, &readback);
     return st;
 }
 

@@ -4,6 +4,7 @@
 
 #ifdef WUI_TK_ENABLE_CELL_GRID
 
+#include "scene/spi/text_run.h"
 #include "wui_tk/str.h"
 
 #include <math.h>
@@ -368,6 +369,9 @@ void wui_tk_grid_plan_frame(const wui_tk_plan_input *in, wui_tk_plan_output *out
 static wui_tk_rect2i op_ink_rect(const wui_tk_scene *scene, const wui_tk_scene_op *op) {
     if (op->kind == WUI_TK_OP_GRID_TEXT) {
         return wui_tk_scene_grid_text_ink(scene, op);
+    }
+    if (wui_tk_scene_op_is_text_run_px(op)) {
+        return wui_tk_scene_text_run_ink(op);
     }
     if ((op->flags & WUI_TK_OP_FLAG_PIXEL_COORDS) != 0u) {
         return op->bounds_px;

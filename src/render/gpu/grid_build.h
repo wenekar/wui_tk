@@ -163,6 +163,18 @@ struct wui_tk_gpu_build {
     bool failed;
 };
 
+/* Builds frame for a canvas of size, draws it into an offscreen B8G8R8A8_UNORM image with the
+ * pipelines that present grid frames, waits for the GPU, and copies the pixels to out_argb as
+ * 0xAARRGGBB words, rows packed without padding. Tests compare GPU and CPU grid frames with it;
+ * only the Vulkan backend implements it.
+ * Errors: WUI_TK_ERR_INVALID_ARG when an argument is NULL, size is not positive, or out_bytes
+ * is too small; WUI_TK_ERR_UNSUPPORTED when ctx has no grid pipeline state;
+ * WUI_TK_ERR_VALIDATION when the frame cannot be built for the GPU; WUI_TK_ERR_OUT_OF_MEMORY
+ * or WUI_TK_ERR_IO when a resource or a submission fails. */
+wui_tk_status wui_tk_gpu_grid_render_offscreen(
+    wui_tk_gpu_context *ctx, const wui_tk_gpu_grid_frame *frame, wui_tk_vec2i size,
+    uint32_t *out_argb, size_t out_bytes);
+
 bool wui_tk_gpu_build_init(struct wui_tk_gpu_build *b);
 void wui_tk_gpu_build_release(struct wui_tk_gpu_build *b);
 

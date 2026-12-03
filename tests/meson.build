@@ -365,6 +365,42 @@ if has_c_threads
     endif
 endif
 
+# Pixel-space text run cases select their check by name; GPU cases skip with exit 77 when the
+# cell grid or a Vulkan device is unavailable.
+if has_cpu_render
+    test_render_text_run = executable(
+        'wui_tk_test_render_text_run',
+        files('render/text_run_test.c'),
+        c_args: test_assert_args,
+        include_directories: src_inc,
+        dependencies: [wui_tk_render_dep, m_dep],
+        override_options: ['werror=true'],
+    )
+    text_run_cases = [
+        'cpu-pixels', 'clip', 'layout', 'dpr', 'color-lcd', 'atlas-churn', 'atlas-saturation',
+        'atlas-partial-repaint', 'epoch-repaint', 'gpu-build', 'vulkan-parity',
+    ]
+    foreach text_run_case : text_run_cases
+        test(
+            'wui_tk_render_text_run_' + text_run_case.replace('-', '_'),
+            test_render_text_run,
+            args: [text_run_case],
+            env: render_test_env,
+            timeout: 60,
+        )
+    endforeach
+
+    test_render_text_run_alloc = executable(
+        'wui_tk_test_render_text_run_alloc',
+        files('render/text_run_alloc_test.c'),
+        c_args: test_assert_args,
+        include_directories: src_inc,
+        dependencies: [wui_tk_render_dep],
+        override_options: ['werror=true'],
+    )
+    test('wui_tk_render_text_run_alloc', test_render_text_run_alloc, env: render_test_env)
+endif
+
 if host_machine.system() == 'darwin'
     test_metal_external = executable(
         'wui_tk_test_metal_external',

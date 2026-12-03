@@ -4,6 +4,7 @@
 #include "wui_tk/scene.h"
 
 #include <assert.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -511,6 +512,174 @@ static void scene_px_misc_ops_test(void) {
     wui_tk_scene_destroy(&s);
 }
 
+/* Records one node scope holding a pixel-space text run with style and returns the scope
+ * hash. */
+static uint64_t text_run_hash(wui_tk_scene *s, const char *text,
+                              const wui_tk_scene_text_style *style) {
+    static int owner;
+    assert(wui_tk_scene_reset(s, (wui_tk_rect2f){0}) == WUI_TK_OK);
+    assert(wui_tk_scene_begin_node(s, &owner, wui_tk_vec2i_make(0, 0)) == WUI_TK_OK);
+    assert(wui_tk_scene_add_text_run_px(s, r_at(10, 20, 120, 18), wui_tk_cstr(text), style) ==
+           WUI_TK_OK);
+    assert(wui_tk_scene_end_scope(s) == WUI_TK_OK);
+    assert(wui_tk_scene_is_valid(s) && s->scope_count >= 2u);
+    return s->scopes[1].hash;
+}
+
+static void scene_text_run_test(void) {
+    wui_tk_scene s = {0};
+    const wui_tk_scene_text_style base = {
+        .family = "Inter, sans-serif",
+        .role = WUI_TK_FONT_REGULAR,
+        .weight = 400u,
+        .size_px = 16.0f,
+        .color = argb(0xFFE0E0E0u),
+    };
+
+    /* Recording copies the text and the family list and reports the run back. */
+    char text[] = "Hello";
+    char family[] = "Inter, sans-serif";
+    wui_tk_scene_text_style style = base;
+    style.family = family;
+    assert(wui_tk_scene_add_text_run_px(&s, r_at(4, 6, 50, 20), wui_tk_cstr(text), &style) ==
+           WUI_TK_OK);
+    memset(text, 'x', 5);
+    memset(family, 'y', 5);
+    assert(s.op_count == 1u && wui_tk_scene_is_valid(&s));
+    const wui_tk_scene_op *op = &s.ops[0];
+    assert(op->kind == WUI_TK_OP_TEXT_RUN && (op->flags & WUI_TK_OP_FLAG_PIXEL_COORDS));
+    assert(wui_tk_str_eq(wui_tk_scene_op_text(&s, op), WUI_TK_LIT("Hello")));
+    assert(wui_tk_scene_op_draws(op));
+    /* The ink box extends the bounds by the font size on every side. */
+    assert(wui_tk_rect2i_eq(wui_tk_scene_bounds_px(&s), r_at(4 - 16, 6 - 16, 50 + 32, 20 + 32)));
+    assert(wui_tk_scene_intersects_rect(&s, r_at(4 - 10, 6 - 10, 2, 2)));
+    assert(!wui_tk_scene_intersects_rect(&s, r_at(4 - 20, 6 - 20, 2, 2)));
+
+    /* A copy owns the text and the style record. */
+    wui_tk_scene copy = {0};
+    assert(wui_tk_scene_copy(&copy, &s) == WUI_TK_OK);
+    assert(wui_tk_scene_reset(&s, (wui_tk_rect2f){0}) == WUI_TK_OK);
+    assert(copy.op_count == 1u && copy.text_run_count == 1u);
+    assert(wui_tk_str_eq(wui_tk_scene_op_text(&copy, &copy.ops[0]), WUI_TK_LIT("Hello")));
+    wui_tk_scene_destroy(&copy);
+
+    /* Empty text, empty bounds, and zero alpha record nothing. */
+    assert(wui_tk_scene_add_text_run_px(&s, r_at(0, 0, 10, 10), WUI_TK_LIT(""), &base) ==
+           WUI_TK_OK);
+    assert(wui_tk_scene_add_text_run_px(&s, r_at(0, 0, 0, 10), WUI_TK_LIT("a"), &base) ==
+           WUI_TK_OK);
+    style = base;
+    style.color = argb(0x00FFFFFFu);
+    assert(wui_tk_scene_add_text_run_px(&s, r_at(0, 0, 10, 10), WUI_TK_LIT("a"), &style) ==
+           WUI_TK_OK);
+    assert(s.op_count == 0u);
+
+    /* Invalid styles fail without changing the scene. The font size has no default: a NULL
+     * style and a zero size fail, so a caller cannot draw at a size that differs from the
+     * size that the session text helpers measure a zero size with. */
+    const wui_tk_scene_text_style bad[] = {
+        { .size_px = 0.0f, .color = base.color },
+        { .role = WUI_TK_FONT_ROLE_COUNT, .size_px = 16.0f, .color = base.color },
+        { .weight = 1001u, .size_px = 16.0f, .color = base.color },
+        { .size_px = -1.0f, .color = base.color },
+        { .size_px = WUI_TK_SCENE_TEXT_MAX_SIZE_PX * 2.0f, .color = base.color },
+        { .size_px = (float)NAN, .color = base.color },
+        { .size_px = 16.0f, .line_height_px = -2.0f, .color = base.color },
+        { .size_px = 16.0f, .wrap_width_px = (float)INFINITY, .color = base.color },
+    };
+    for (size_t i = 0u; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        assert(wui_tk_scene_add_text_run_px(&s, r_at(0, 0, 10, 10), WUI_TK_LIT("a"), &bad[i]) ==
+               WUI_TK_ERR_INVALID_ARG);
+    }
+    const wui_tk_scene_text_style zero = {0};
+    assert(wui_tk_scene_add_text_run_px(&s, r_at(0, 0, 10, 10), WUI_TK_LIT("a"), &zero) ==
+           WUI_TK_ERR_INVALID_ARG);
+    assert(wui_tk_scene_add_text_run_px(&s, r_at(0, 0, 10, 10), WUI_TK_LIT("a"), NULL) ==
+           WUI_TK_ERR_INVALID_ARG);
+    assert(wui_tk_scene_add_text_run_px(&s, r_at(0, 0, 10, 10), wui_tk_str_from(NULL, 3u),
+                                        &base) == WUI_TK_ERR_INVALID_ARG);
+    assert(s.op_count == 0u && wui_tk_scene_is_valid(&s));
+
+    /* Every style field, the family list, and the text reach the scope hash. */
+    const uint64_t h0 = text_run_hash(&s, "Hello", &base);
+    assert(text_run_hash(&s, "Hello", &base) == h0);
+    assert(text_run_hash(&s, "Hellp", &base) != h0);
+    wui_tk_scene_text_style v = base;
+    v.family = "Inter, serif";
+    assert(text_run_hash(&s, "Hello", &v) != h0);
+    v = base;
+    v.family = NULL;
+    assert(text_run_hash(&s, "Hello", &v) != h0);
+    /* The family's bytes reach the hash, not only its length: two families of equal length
+     * hash apart. */
+    v = base;
+    v.family = "Inter";
+    const uint64_t h_inter = text_run_hash(&s, "Hello", &v);
+    v.family = "Arial";
+    assert(text_run_hash(&s, "Hello", &v) != h_inter);
+    v = base;
+    v.weight = 700u;
+    assert(text_run_hash(&s, "Hello", &v) != h0);
+    v = base;
+    v.italic = true;
+    assert(text_run_hash(&s, "Hello", &v) != h0);
+    v = base;
+    v.size_px = 17.0f;
+    assert(text_run_hash(&s, "Hello", &v) != h0);
+    v = base;
+    v.color = argb(0xFFE0E0E1u);
+    assert(text_run_hash(&s, "Hello", &v) != h0);
+    v = base;
+    v.role = WUI_TK_FONT_MONO;
+    assert(text_run_hash(&s, "Hello", &v) != h0);
+    v = base;
+    v.line_height_px = 24.0f;
+    const uint64_t h_line = text_run_hash(&s, "Hello", &v);
+    assert(h_line != h0);
+    v.line_height_px = 30.0f;
+    assert(text_run_hash(&s, "Hello", &v) != h_line);
+    /* Any nonzero wrap width sets the wrap flag of the op, so two nonzero widths show that the
+     * width itself reaches the hash. */
+    v = base;
+    v.wrap_width_px = 40.0f;
+    const uint64_t h_wrap = text_run_hash(&s, "Hello", &v);
+    assert(h_wrap != h0);
+    v.wrap_width_px = 50.0f;
+    assert(text_run_hash(&s, "Hello", &v) != h_wrap);
+    /* The family and the text hash with their lengths, so moving a byte between them changes
+     * the hash. */
+    v = base;
+    v.family = "Inter, sans-serifH";
+    assert(text_run_hash(&s, "ello", &v) != h0);
+
+    /* A run hashes its contents, not its buffer offsets: a longer run in an earlier scope
+     * leaves the hash of a later, unchanged scope intact, and damage covers the changed scope
+     * only. */
+    static int first, second;
+    wui_tk_damage_tracker t = {0};
+    wui_tk_damage d = {0};
+    uint64_t later[2];
+    const char *titles[2] = { "One", "A much longer first title" };
+    for (int round = 0; round < 2; round++) {
+        assert(wui_tk_scene_reset(&s, (wui_tk_rect2f){0}) == WUI_TK_OK);
+        assert(wui_tk_scene_begin_node(&s, &first, wui_tk_vec2i_make(0, 0)) == WUI_TK_OK);
+        assert(wui_tk_scene_add_text_run_px(&s, r_at(0, 0, 200, 20), wui_tk_cstr(titles[round]),
+                                            &base) == WUI_TK_OK);
+        assert(wui_tk_scene_end_scope(&s) == WUI_TK_OK);
+        assert(wui_tk_scene_begin_node(&s, &second, wui_tk_vec2i_make(0, 100)) == WUI_TK_OK);
+        assert(wui_tk_scene_add_text_run_px(&s, r_at(0, 0, 200, 20), WUI_TK_LIT("Two"), &base) ==
+               WUI_TK_OK);
+        assert(wui_tk_scene_end_scope(&s) == WUI_TK_OK);
+        later[round] = s.scopes[2].hash;
+        wui_tk_damage_track(&t, &s, &d);
+    }
+    assert(later[0] == later[1]);
+    assert(damage_covers(&d, r_at(0, 0, 200, 20)));
+    assert(!damage_touches(&d, r_at(0, 100, 200, 20)));
+    wui_tk_damage_tracker_destroy(&t);
+    wui_tk_scene_destroy(&s);
+}
+
 int main(void) {
     scene_builder_bounds_test();
     scene_copy_test();
@@ -527,6 +696,7 @@ int main(void) {
     scene_damage_shifted_scope_test();
     scene_damage_many_scopes_test();
     scene_px_misc_ops_test();
+    scene_text_run_test();
     printf("PASS: scene_px tests\n");
     return 0;
 }

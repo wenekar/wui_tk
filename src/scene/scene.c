@@ -4,11 +4,29 @@
 #include "wui_tk/unicode.h"
 
 #include "scene/internal.h"
+#include "scene/spi/text_run.h"
 
+#include <float.h>
 #include <limits.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* Style record of a pixel-space text run. The text and the family list live in the scene's
+ * text buffer. */
+struct wui_tk_scene_text_run {
+    uint32_t text_offset;
+    uint32_t text_len;
+    uint32_t family_offset;
+    uint32_t family_len;
+    uint32_t role;
+    uint32_t weight;
+    float size_px;
+    float line_height_px;
+    float wrap_width_px;
+    wui_tk_color color;
+    bool italic;
+};
 
 typedef struct wui_tk_stream_ref {
     wui_tk_rect2f default_bounds;
@@ -901,6 +919,7 @@ wui_tk_status wui_tk_scene_reset(wui_tk_scene *scene, wui_tk_rect2f viewport) {
     scene->scope_origin = wui_tk_vec2i_make(0, 0);
     scene->cpu_image_count = 0u;
     scene->pixel_clip_depth = 0u;
+    scene->text_run_count = 0u;
     return stream_reset(stream_from_scene(scene));
 }
 
@@ -914,6 +933,7 @@ void wui_tk_scene_destroy(wui_tk_scene *scene) {
     free(scene->scope_stack);
     free(scene->cpu_images);
     free(scene->pixel_clips);
+    free(scene->text_runs);
     memset(scene, 0, sizeof(*scene));
 }
 
@@ -1438,6 +1458,10 @@ wui_tk_str wui_tk_scene_op_text(const wui_tk_scene *scene, const wui_tk_scene_op
     if (!scene) {
         return wui_tk_str_from(NULL, 0);
     }
+    if (wui_tk_scene_op_is_text_run_px(op)) {
+        wui_tk_scene_text_run_info info;
+        return wui_tk_scene_text_run_get(scene, op, &info) ? info.text : wui_tk_str_from(NULL, 0);
+    }
     return lookup_op_text(scene->text_buf, scene->text_len, op);
 }
 
@@ -1617,11 +1641,31 @@ static wui_tk_rect2i px_op_ink(const wui_tk_scene *s, const wui_tk_scene_op *op)
         return wui_tk_rect2i_make(0, 0, 0, 0);
     case WUI_TK_OP_GRID_TEXT:
         return wui_tk_scene_grid_text_ink(s, op);
+    case WUI_TK_OP_TEXT_RUN:
+        if (op->flags & WUI_TK_OP_FLAG_PIXEL_COORDS) {
+            return wui_tk_scene_text_run_ink(op);
+        }
+        return px_rect2f_to_rect2i_enclosing(op->bounds);
     default:
         return (op->flags & WUI_TK_OP_FLAG_PIXEL_COORDS)
             ? op->bounds_px
             : px_rect2f_to_rect2i_enclosing(op->bounds);
     }
+}
+
+/* Returns the record of the pixel-space text run op, or NULL when op is not one or its
+ * record or text lies outside scene. */
+static const struct wui_tk_scene_text_run *px_text_run_record(
+    const wui_tk_scene *s, const wui_tk_scene_op *op) {
+    if (!s || !wui_tk_scene_op_is_text_run_px(op) || op->data_offset >= s->text_run_count) {
+        return NULL;
+    }
+    const struct wui_tk_scene_text_run *r = &s->text_runs[op->data_offset];
+    if (r->text_offset > s->text_len || r->text_len > s->text_len - r->text_offset ||
+        r->family_offset > s->text_len || r->family_len > s->text_len - r->family_offset) {
+        return NULL;
+    }
+    return r;
 }
 
 static uint64_t px_hash_op(uint64_t h, const wui_tk_scene *s, const wui_tk_scene_op *op) {
@@ -1661,6 +1705,23 @@ static uint64_t px_hash_op(uint64_t h, const wui_tk_scene *s, const wui_tk_scene
             op->data_count <= s->point_count - op->data_offset) {
             h = px_hash_bytes(h, s->points + op->data_offset,
                               (size_t)op->data_count * sizeof(*s->points));
+        }
+    }
+    if (op->kind == WUI_TK_OP_TEXT_RUN && (op->flags & WUI_TK_OP_FLAG_PIXEL_COORDS)) {
+        /* Hash contents rather than buffer offsets, so a run whose style and text are unchanged
+         * hashes equally after an earlier run changes length. */
+        const struct wui_tk_scene_text_run *r = px_text_run_record(s, op);
+        if (r) {
+            h = px_hash_u64(h, (uint64_t)r->role | ((uint64_t)r->weight << 8) |
+                                   ((uint64_t)(r->italic ? 1u : 0u) << 24));
+            h = px_hash_bytes(h, &r->size_px, sizeof(r->size_px));
+            h = px_hash_bytes(h, &r->line_height_px, sizeof(r->line_height_px));
+            h = px_hash_bytes(h, &r->wrap_width_px, sizeof(r->wrap_width_px));
+            h = px_hash_bytes(h, &r->color, sizeof(r->color));
+            h = px_hash_u64(h, (uint64_t)r->family_len);
+            h = px_hash_bytes(h, s->text_buf + r->family_offset, r->family_len);
+            h = px_hash_u64(h, (uint64_t)r->text_len);
+            h = px_hash_bytes(h, s->text_buf + r->text_offset, r->text_len);
         }
     }
     if (op->kind == WUI_TK_OP_GRID_TEXT) {
@@ -1739,6 +1800,7 @@ wui_tk_status wui_tk_scene_copy(wui_tk_scene *dst, const wui_tk_scene *src) {
     dst->scope_origin = wui_tk_vec2i_make(0, 0);
     dst->cpu_image_count = 0u;
     dst->pixel_clip_depth = 0u;
+    dst->text_run_count = 0u;
     dst->textured_instance_count = 0u;
     dst->scene_flags = 0u;
     dst->overflow = 0u;
@@ -1755,7 +1817,8 @@ wui_tk_status wui_tk_scene_copy(wui_tk_scene *dst, const wui_tk_scene *src) {
         !px_copy_array(&dst->xform_stack, &dst->xform_stack_cap, src->xform_stack, src->xform_depth, sizeof(*src->xform_stack)) ||
         !px_copy_array(&dst->scopes, &dst->scope_cap, src->scopes, src->scope_count, sizeof(*src->scopes)) ||
         !px_copy_array(&dst->cpu_images, &dst->cpu_image_cap, src->cpu_images, src->cpu_image_count, sizeof(*src->cpu_images)) ||
-        !px_copy_array(&dst->pixel_clips, &dst->pixel_clip_cap, src->pixel_clips, src->pixel_clip_depth, sizeof(*src->pixel_clips))) {
+        !px_copy_array(&dst->pixel_clips, &dst->pixel_clip_cap, src->pixel_clips, src->pixel_clip_depth, sizeof(*src->pixel_clips)) ||
+        !px_copy_array(&dst->text_runs, &dst->text_run_cap, src->text_runs, src->text_run_count, sizeof(*src->text_runs))) {
         dst->overflow = 1u;
         return WUI_TK_ERR_OUT_OF_MEMORY;
     }
@@ -1775,6 +1838,7 @@ wui_tk_status wui_tk_scene_copy(wui_tk_scene *dst, const wui_tk_scene *src) {
     dst->scope_origin = src->scope_origin;
     dst->cpu_image_count = src->cpu_image_count;
     dst->pixel_clip_depth = src->pixel_clip_depth;
+    dst->text_run_count = src->text_run_count;
     dst->textured_instance_count = src->textured_instance_count;
     dst->scene_flags = src->scene_flags;
     dst->damage = src->damage;
@@ -2332,6 +2396,115 @@ wui_tk_status wui_tk_scene_add_grid_text_px(
     op->data_offset = off;
     op->data_count = len32;
     return px_commit_op(scene, op);
+}
+
+static bool px_text_length_valid(float v, float max) {
+    return isfinite(v) && v >= 0.0f && v <= max;
+}
+
+wui_tk_status wui_tk_scene_add_text_run_px(
+    wui_tk_scene *scene, wui_tk_rect2i bounds, wui_tk_str utf8,
+    const wui_tk_scene_text_style *style) {
+    const wui_tk_scene_text_style *st = style;
+    if (!scene || !st || (!utf8.data && utf8.len > 0u) ||
+        (uint32_t)st->role >= (uint32_t)WUI_TK_FONT_ROLE_COUNT || st->weight > 1000u ||
+        !px_text_length_valid(st->size_px, WUI_TK_SCENE_TEXT_MAX_SIZE_PX) ||
+        !(st->size_px > 0.0f) ||
+        !px_text_length_valid(st->line_height_px, 16.0f * WUI_TK_SCENE_TEXT_MAX_SIZE_PX) ||
+        !px_text_length_valid(st->wrap_width_px, FLT_MAX)) {
+        return WUI_TK_ERR_INVALID_ARG;
+    }
+    if (scene->overflow) {
+        return WUI_TK_ERR_OVERFLOW;
+    }
+    if (utf8.len == 0u || st->color.a == 0u || wui_tk_rect2i_is_empty(bounds)) {
+        return WUI_TK_OK;
+    }
+    size_t family_len = st->family ? strlen(st->family) : 0u;
+    if (utf8.len > (size_t)UINT32_MAX || family_len > (size_t)UINT32_MAX - utf8.len ||
+        utf8.len + family_len > (size_t)(UINT32_MAX - scene->text_len) ||
+        scene->text_run_count == UINT32_MAX ||
+        !WUI_TK_GROW(scene->text_buf, scene->text_cap,
+                     scene->text_len + (uint32_t)(utf8.len + family_len)) ||
+        !WUI_TK_GROW(scene->text_runs, scene->text_run_cap, scene->text_run_count + 1u)) {
+        scene->overflow = 1u;
+        return WUI_TK_ERR_OUT_OF_MEMORY;
+    }
+    wui_tk_scene_op *op = px_alloc_op(scene, WUI_TK_OP_TEXT_RUN, bounds);
+    if (!op) {
+        return WUI_TK_ERR_OUT_OF_MEMORY;
+    }
+    struct wui_tk_scene_text_run *r = &scene->text_runs[scene->text_run_count];
+    *r = (struct wui_tk_scene_text_run){
+        .family_offset = scene->text_len,
+        .family_len = (uint32_t)family_len,
+        .role = (uint32_t)st->role,
+        .weight = st->weight,
+        .size_px = st->size_px,
+        .line_height_px = st->line_height_px,
+        .wrap_width_px = st->wrap_width_px,
+        .color = st->color,
+        .italic = st->italic,
+    };
+    if (family_len > 0u) {
+        memcpy(scene->text_buf + scene->text_len, st->family, family_len);
+    }
+    r->text_offset = scene->text_len + (uint32_t)family_len;
+    r->text_len = (uint32_t)utf8.len;
+    memcpy(scene->text_buf + r->text_offset, utf8.data, utf8.len);
+    scene->text_len += (uint32_t)(utf8.len + family_len);
+
+    op->color0 = st->color;
+    op->color1 = st->color;
+    op->opacity = st->color.a;
+    op->font_role = (uint8_t)st->role;
+    op->param0 = r->size_px;
+    op->param1 = r->wrap_width_px;
+    op->param2 = r->line_height_px;
+    if (r->wrap_width_px > 0.0f) {
+        op->flags |= WUI_TK_OP_FLAG_TEXT_WRAP;
+    }
+    op->data_offset = scene->text_run_count++;
+    op->data_count = r->text_len;
+    return px_commit_op(scene, op);
+}
+
+bool wui_tk_scene_op_is_text_run_px(const wui_tk_scene_op *op) {
+    return op && op->kind == WUI_TK_OP_TEXT_RUN && (op->flags & WUI_TK_OP_FLAG_PIXEL_COORDS) != 0u;
+}
+
+bool wui_tk_scene_text_run_get(
+    const wui_tk_scene *scene, const wui_tk_scene_op *op, wui_tk_scene_text_run_info *ainfo) {
+    if (!ainfo) {
+        return false;
+    }
+    memset(ainfo, 0, sizeof(*ainfo));
+    const struct wui_tk_scene_text_run *r = px_text_run_record(scene, op);
+    if (!r) {
+        return false;
+    }
+    ainfo->text = wui_tk_str_from(scene->text_buf + r->text_offset, r->text_len);
+    ainfo->family = wui_tk_str_from(scene->text_buf + r->family_offset, r->family_len);
+    ainfo->role = r->role;
+    ainfo->weight = r->weight;
+    ainfo->italic = r->italic;
+    ainfo->size_px = r->size_px;
+    ainfo->line_height_px = r->line_height_px;
+    ainfo->wrap_width_px = r->wrap_width_px;
+    ainfo->color = r->color;
+    return true;
+}
+
+wui_tk_rect2i wui_tk_scene_text_run_ink(const wui_tk_scene_op *op) {
+    if (!wui_tk_scene_op_is_text_run_px(op) || wui_tk_rect2i_is_empty(op->bounds_px)) {
+        return wui_tk_rect2i_make(0, 0, 0, 0);
+    }
+    int64_t pad = op->param0 > 0.0f ? (int64_t)ceilf(op->param0) : 0;
+    return wui_tk_rect2i_make(
+        wui_tk_sat_i32((int64_t)op->bounds_px.x - pad),
+        wui_tk_sat_i32((int64_t)op->bounds_px.y - pad),
+        wui_tk_sat_i32((int64_t)op->bounds_px.width + 2 * pad),
+        wui_tk_sat_i32((int64_t)op->bounds_px.height + 2 * pad));
 }
 
 wui_tk_status wui_tk_scene_add_cpu_image_rect_px(

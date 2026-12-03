@@ -416,6 +416,12 @@ static wui_tk_status run_loop(wui_tk_app *app, const wui_tk_app_desc *desc, wui_
             } else if (status != WUI_TK_OK) {
                 break;
             }
+            if (wui_tk_font_needs_frame(app->fonts)) {
+                /* The frame dropped glyphs because the glyph atlas was full, and the next
+                 * frame start empties the atlas, so a frame without other changes draws
+                 * them. The loop reads redraw after this pump, so no wake-up is needed. */
+                atomic_store_explicit(&app->redraw, true, memory_order_release);
+            }
             status = app->ops->pump(&app->window, 0);
         } else {
             int wait = -1;

@@ -1,10 +1,13 @@
 #include <assert.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+#include "../font/fixture_font.h"
 #include "wui_tk/audit.h"
 #include "wui_tk/color.h"
+#include "wui_tk/font.h"
 #include "wui_tk/platform.h"
 #include "wui_tk/scene.h"
 #include "wui_tk/ui.h"
@@ -329,7 +332,129 @@ static void json_writer_escapes_and_nests_test(void) {
 }
 #endif
 
+static void text_run_ops_are_described_test(void) {
+    wui_tk_scene s = {0};
+    const wui_tk_scene_text_style st = {
+        .family = "Inter, sans-serif",
+        .weight = 600u,
+        .italic = true,
+        .size_px = 15.0f,
+        .line_height_px = 20.0f,
+        .color = wui_tk_color_from_argb32(0xFF102030u),
+    };
+    assert(wui_tk_scene_add_text_run_px(&s, R(4, 5, 60, 20), wui_tk_cstr("Run"), &st) ==
+           WUI_TK_OK);
+    assert(wui_tk_scene_add_rect_px(&s, R(0, 0, 8, 8), wui_tk_color_from_argb32(0xFF000000u)) ==
+           WUI_TK_OK);
+    assert(wui_tk_rect2i_eq(wui_tk_debug_text_box(&s, &s.ops[0]), R(4, 5, 60, 20)));
+    assert(wui_tk_rect2i_is_empty(wui_tk_debug_text_box(&s, &s.ops[1])));
+#ifdef WUI_TK_ENABLE_JSON
+    const wui_tk_debug_view view = { .name = "text-run", .scene = &s };
+    wui_tk_json_writer j = {0};
+    wui_tk_debug_write_scene(&j, &view, NULL);
+    char *json = wui_tk_json_take(&j, NULL);
+    assert(json != NULL);
+    assert(strstr(json, "\"kind\":\"text\"") != NULL);
+    assert(strstr(json, "\"text\":\"Run\"") != NULL);
+    assert(strstr(json, "\"family\":\"Inter, sans-serif\"") != NULL);
+    assert(strstr(json, "\"weight\":600") != NULL);
+    assert(strstr(json, "\"italic\":true") != NULL);
+    assert(strstr(json, "\"line_height\":") != NULL);
+    assert(strstr(json, "\"advance\"") == NULL);
+    free(json);
+#endif
+    wui_tk_scene_destroy(&s);
+}
+
+/* Audits measure a pixel-space text run in physical pixels with its family and slant, as the
+ * renderers draw it. The fixture font draws each character as a box from 0.05 to 0.55 em
+ * horizontally and 0.7 em high with a 0.6 em advance, so at a device pixel ratio of 2 a
+ * 40-pixel run "HH" at x = 10 has ink from x = 12 to 56 and 28 pixels high; the synthetic
+ * oblique of an italic run widens that ink, and a line height moves it down. */
+static void text_run_audits_measure_physical_pixels_test(void) {
+    static uint8_t font[FIXTURE_FONT_MAX_BYTES];
+    const size_t len = fixture_font_build("WUI TK AUDIT FIXTURE", font, sizeof(font));
+    assert(len > 0u);
+    wui_tk_font_session *fonts = NULL;
+    assert(wui_tk_font_new_session(&fonts) == WUI_TK_OK);
+    const wui_tk_font_settings settings = {
+        .hinting = WUI_TK_FONT_HINT_NONE,
+        .antialias = WUI_TK_FONT_AA_GRAYSCALE,
+    };
+    assert(wui_tk_font_set_settings(fonts, &settings) == WUI_TK_OK);
+    const wui_tk_font_attach_args args = { .role = WUI_TK_FONT_REGULAR };
+    assert(wui_tk_font_attach_memory(fonts, font, len, &args) == WUI_TK_OK);
+    wui_tk_font_begin_frame(fonts, 2.0f);
+
+    wui_tk_rect2f inks[3];
+    for (int k = 0; k < 3; k++) {
+        wui_tk_scene s = {0};
+        const wui_tk_scene_text_style st = {
+            .family = "WUI TK AUDIT FIXTURE",
+            .italic = (k == 1),
+            .size_px = 40.0f,
+            .line_height_px = (k == 2) ? 80.0f : 0.0f,
+            .color = wui_tk_color_from_argb32(0xFFFFFFFFu),
+        };
+        assert(wui_tk_scene_add_rect_px(&s, R(0, 0, 200, 120),
+                                        wui_tk_color_from_argb32(0xFF202020u)) == WUI_TK_OK);
+        assert(wui_tk_scene_add_text_run_px(&s, R(10, 0, 180, 40), wui_tk_cstr("HH"), &st) ==
+               WUI_TK_OK);
+
+        wui_tk_centering_audit ca = {0};
+        assert(wui_tk_audit_centering(&s, fonts, 2.0f, NULL, &ca) == WUI_TK_OK);
+        assert(ca.item_count == 1u && ca.items[0].font_size == 40.0f);
+        const wui_tk_rect2f ink = ca.items[0].measurement.ink;
+        inks[k] = ink;
+        if (k == 0) {
+            assert(fabsf(ink.x - 12.0f) < 0.5f && fabsf(ink.width - 44.0f) < 0.5f);
+            assert(fabsf(ink.height - 28.0f) < 0.5f);
+        }
+        wui_tk_centering_audit_destroy(&ca);
+
+        /* The run sits at the top of a 120-pixel surface, so the lint reports it off center
+         * with its cap box in physical pixels. */
+        wui_tk_scene_lint_report lint = {0};
+        assert(wui_tk_audit_scene_lint(&s, fonts, NULL, &lint) == WUI_TK_OK);
+        bool reported = false;
+        for (size_t i = 0u; i < lint.item_count; i++) {
+            const wui_tk_scene_lint_item *it = &lint.items[i];
+            if (it->kind == WUI_TK_LINT_V_CENTER && it->op_index == 1) {
+                reported = true;
+                assert(it->text_box.x >= 10.0f && it->text_box.width < 60.0f);
+                assert(wui_tk_str_eq(it->text, WUI_TK_LIT("HH")));
+            }
+        }
+        assert(reported);
+        wui_tk_scene_lint_report_destroy(&lint);
+        wui_tk_scene_destroy(&s);
+    }
+    /* The slant widens the ink, and an 80-pixel line height adds 20 pixels above the line. */
+    assert(inks[1].width > inks[0].width + 1.0f);
+    assert(fabsf(inks[2].y - (inks[0].y + 20.0f)) < 0.5f && inks[2].width == inks[0].width);
+
+    /* Renderers skip a run without the session's role-based font system, so audits find no
+     * glyphs to measure. */
+    wui_tk_scene s = {0};
+    const wui_tk_scene_text_style st = {
+        .size_px = 40.0f,
+        .color = wui_tk_color_from_argb32(0xFFFFFFFFu),
+    };
+    assert(wui_tk_scene_add_rect_px(&s, R(0, 0, 200, 120),
+                                    wui_tk_color_from_argb32(0xFF202020u)) == WUI_TK_OK);
+    assert(wui_tk_scene_add_text_run_px(&s, R(10, 0, 180, 40), wui_tk_cstr("HH"), &st) ==
+           WUI_TK_OK);
+    wui_tk_centering_audit ca = {0};
+    assert(wui_tk_audit_centering(&s, NULL, 2.0f, NULL, &ca) == WUI_TK_OK);
+    assert(ca.item_count == 0u);
+    wui_tk_centering_audit_destroy(&ca);
+    wui_tk_scene_destroy(&s);
+    wui_tk_font_done_session(fonts);
+}
+
 int main(void) {
+    text_run_ops_are_described_test();
+    text_run_audits_measure_physical_pixels_test();
     selectors_resolve_test();
     overlay_paths_and_selectors_test();
     widget_at_matches_what_is_visible_test();

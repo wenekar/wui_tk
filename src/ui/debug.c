@@ -1,6 +1,7 @@
 /* Retained UI inspector: tree queries, hit reporting, scene lint, and debug overlays. */
 
 #include "ui_internal.h"
+#include "scene/spi/text_run.h"
 
 #include "wui_tk/audit.h"
 #include "wui_tk/types.h"
@@ -408,7 +409,16 @@ static bool owned_by(
 wui_tk_rect2i wui_tk_debug_text_box(
     const wui_tk_scene *scene,
     const wui_tk_scene_op *op) {
+    if (wui_tk_scene_op_is_text_run_px(op)) {
+        return op->bounds_px;
+    }
     return wui_tk_scene_grid_text_box(scene, op);
+}
+
+/* Returns true for the scene text ops that the debug views inspect: cell-grid text and
+ * pixel-space proportional text runs. */
+static bool is_px_text_op(const wui_tk_scene_op *op) {
+    return op->kind == WUI_TK_OP_GRID_TEXT || wui_tk_scene_op_is_text_run_px(op);
 }
 
 static const char *op_kind_name(const wui_tk_scene_op *op) {
@@ -777,8 +787,39 @@ static void write_op(
     case WUI_TK_OP_PUSH_CLIP:
     case WUI_TK_OP_POP_CLIP:
         break;
-    case WUI_TK_OP_GRID_TEXT:
-    case WUI_TK_OP_TEXT_RUN: {
+    case WUI_TK_OP_TEXT_RUN:
+        if (wui_tk_scene_op_is_text_run_px(op)) {
+            wui_tk_scene_text_run_info info;
+            if (wui_tk_scene_text_run_get(s, op, &info)) {
+                wui_tk_json_key(j, "text");
+                wui_tk_json_strn(j, info.text.data, info.text.len);
+                wui_tk_json_key(j, "box");
+                wui_tk_json_rect(j, op->bounds_px);
+                wui_tk_json_key(j, "family");
+                wui_tk_json_strn(j, info.family.data, info.family.len);
+                wui_tk_json_key(j, "role");
+                wui_tk_json_int(j, info.role);
+                wui_tk_json_key(j, "weight");
+                wui_tk_json_int(j, info.weight ? info.weight : 400u);
+                wui_tk_json_key(j, "italic");
+                wui_tk_json_bool(j, info.italic);
+                wui_tk_json_key(j, "size");
+                wui_tk_json_double(j, (double)info.size_px);
+                if (info.line_height_px > 0.0f) {
+                    wui_tk_json_key(j, "line_height");
+                    wui_tk_json_double(j, (double)info.line_height_px);
+                }
+                if (info.wrap_width_px > 0.0f) {
+                    wui_tk_json_key(j, "wrap_width");
+                    wui_tk_json_double(j, (double)info.wrap_width_px);
+                }
+            }
+            wui_tk_json_key(j, "color");
+            write_color(j, wui_tk_color_to_argb32(op->color0));
+            break;
+        }
+        /* fall through */
+    case WUI_TK_OP_GRID_TEXT: {
         wui_tk_str text = wui_tk_scene_op_text(s, op);
         wui_tk_json_key(j, "text");
         wui_tk_json_strn(j, text.data, text.len);
@@ -847,7 +888,7 @@ void wui_tk_debug_write_widget(
     wui_tk_json_arr_begin(j);
     if (view->scene) {
         for (uint32_t i = 0u; i < view->scene->op_count; i++) {
-            if (view->scene->ops[i].kind == WUI_TK_OP_GRID_TEXT &&
+            if (is_px_text_op(&view->scene->ops[i]) &&
                 owned_by(view, (int32_t)i, w)) {
                 write_op(j, view, (int32_t)i, false);
             }
@@ -927,7 +968,7 @@ void wui_tk_debug_write_hit(
                 op->kind == WUI_TK_OP_POP_CLIP) {
                 continue;
             }
-            wui_tk_rect2i r = op->kind == WUI_TK_OP_GRID_TEXT
+            wui_tk_rect2i r = is_px_text_op(op)
                 ? wui_tk_debug_text_box(view->scene, op)
                 : op->bounds_px;
             if (!wui_tk_rect2i_contains(r, p)) {
@@ -1070,7 +1111,8 @@ int32_t wui_tk_debug_lint_scene(
 
     for (int32_t i = 0; i < (int32_t)s->op_count; i++) {
         const wui_tk_scene_op *op = &s->ops[i];
-        if (op->kind != WUI_TK_OP_GRID_TEXT || op->grid_text.cell_h <= 0) {
+        if (!is_px_text_op(op) ||
+            (op->kind == WUI_TK_OP_GRID_TEXT && op->grid_text.cell_h <= 0)) {
             continue;
         }
         wui_tk_rect2i box = wui_tk_debug_text_box(s, op);
@@ -1117,7 +1159,7 @@ int32_t wui_tk_debug_lint_scene(
 
         for (int32_t k = 0; k < i; k++) {
             const wui_tk_scene_op *prev = &s->ops[k];
-            if (prev->kind != WUI_TK_OP_GRID_TEXT ||
+            if (!is_px_text_op(prev) ||
                 wui_tk_debug_op_owner(view, k) != owner) {
                 continue;
             }
@@ -1407,7 +1449,7 @@ bool wui_tk_debug_overlay_append(
     if (flags & WUI_TK_DEBUG_OVERLAY_TEXT) {
         for (int32_t i = 0; i < built_ops; i++) {
             const wui_tk_scene_op *op = &built->ops[i];
-            if (op->kind != WUI_TK_OP_GRID_TEXT) {
+            if (!is_px_text_op(op)) {
                 continue;
             }
             wui_tk_rect2i box = wui_tk_debug_text_box(built, op);

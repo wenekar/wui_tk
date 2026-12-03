@@ -135,13 +135,17 @@ bool wui_tk_atlas_reset(wui_tk_atlas_storage *atlas) {
 
     if (atlas->width != dim || atlas->height != dim || !atlas->r8_pixels) {
         uint8_t *r8 = (uint8_t *)calloc(r8_bytes, 1u);
-        if (!r8) {
+        if (r8) {
+            free(atlas->r8_pixels);
+            atlas->r8_pixels = r8;
+            atlas->width = dim;
+            atlas->height = dim;
+        } else if (atlas->r8_pixels) {
+            /* Emptying the larger plane in place still frees its space for new glyphs. */
+            memset(atlas->r8_pixels, 0, (size_t)atlas->width * (size_t)atlas->height);
+        } else {
             return false;
         }
-        free(atlas->r8_pixels);
-        atlas->r8_pixels = r8;
-        atlas->width = dim;
-        atlas->height = dim;
     } else {
         memset(atlas->r8_pixels, 0, r8_bytes);
     }
@@ -149,7 +153,7 @@ bool wui_tk_atlas_reset(wui_tk_atlas_storage *atlas) {
     free(atlas->rgba8_pixels);
     atlas->rgba8_pixels = NULL;
 
-    wui_tk_rect2i full = wui_tk_rect2i_make(0, 0, (int32_t)dim, (int32_t)dim);
+    wui_tk_rect2i full = wui_tk_rect2i_make(0, 0, (int32_t)atlas->width, (int32_t)atlas->height);
     atlas->shelf_x = 1u;
     atlas->shelf_y = 1u;
     atlas->shelf_height = 0u;
@@ -161,6 +165,17 @@ bool wui_tk_atlas_reset(wui_tk_atlas_storage *atlas) {
     atlas->rgba8_dirty_base_serial = 0u;
     atlas->rgba8_dirty_rect = full;
     atlas->rgba8_dirty_flags = WUI_TK_ATLAS_DIRTY_FULL;
+    /* An empty atlas has space again; frame_reclaimed stays, because it describes the frame. */
+    atlas->overflowed = false;
+    atlas->frame_saturated = false;
+    atlas->saturated = false;
+    atlas->frame_new_drop = false;
+    atlas->frame_drop_count = 0u;
+    atlas->frame_drop_sum = 0u;
+    if (atlas->drop_key_count > 0u) {
+        memset(atlas->drop_keys, 0, sizeof(atlas->drop_keys));
+        atlas->drop_key_count = 0u;
+    }
     return true;
 }
 

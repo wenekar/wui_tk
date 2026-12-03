@@ -152,6 +152,13 @@ void wui_tk_font_begin_frame(wui_tk_font_session *session, float dpr) {
         wui_tk_font_system_set_dpr(sys, dpr);
     }
     (void)wui_tk_font_poll_system_scan(sys);
+    /* Layout has not started, so no frame holds atlas coordinates that reclaiming would
+     * invalidate. */
+    (void)wui_tk_font_atlas_begin_frame(sys);
+}
+
+bool wui_tk_font_needs_frame(const wui_tk_font_session *session) {
+    return wui_tk_font_atlas_frame_pending(wui_tk_font_shared_system_peek(session));
 }
 
 void wui_tk_font_shared_system_destroy(wui_tk_font_session *session) {

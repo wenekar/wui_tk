@@ -20,6 +20,9 @@
 #define WUI_TK_FONT_REF_SIZE_PX 64
 #define WUI_TK_FONT_ATLAS_DEFAULT_INIT 512u
 #define WUI_TK_FONT_ATLAS_DEFAULT_MAX 4096u
+/* Slots of the set of dropped glyph keys in wui_tk_atlas_storage (a power of two). The set
+ * stops accepting keys at three quarters of its slots, so it records at most 192 glyphs. */
+#define WUI_TK_ATLAS_DROP_KEY_SLOTS 256u
 #define WUI_TK_FONT_GRID_SLOTS 4096u
 
 #define WUI_TK_WORD_CACHE_SETS 128u
@@ -306,6 +309,37 @@ typedef struct wui_tk_atlas_storage {
     wui_tk_rect2i rgba8_dirty_rect;
     uint32_t rgba8_dirty_flags;
     bool enable_rgba8;
+    /* A glyph that fits the maximum atlas size found no space, so the atlas holds no bitmap
+     * for it; wui_tk_font_reclaim_atlas_locked() empties the atlas and clears the flag. The
+     * fields below hold the full-atlas policy of wui_tk_font_atlas_begin_frame() and
+     * wui_tk_font_shape_text_run_px() (docs/font-api.md, "Full glyph atlas"); a frame starts
+     * at each wui_tk_font_atlas_begin_frame() call. */
+    bool overflowed;
+    /* The atlas was reclaimed during the current frame. */
+    bool frame_reclaimed;
+    /* A glyph found no space after the reclaim of the current frame, so the glyphs that the
+     * frame draws exceed an empty atlas. */
+    bool frame_saturated;
+    /* wui_tk_font_atlas_begin_frame() keeps the full atlas because the glyphs of the frames
+     * since saturation exceed an empty atlas and each frame drops only glyphs that found no
+     * space before. */
+    bool saturated;
+    /* During the current frame, a glyph whose key was not in drop_keys found no space, such
+     * as a glyph of new text. */
+    bool frame_new_drop;
+    /* Number and order-independent sum of keys of the glyphs that found no space since the
+     * current frame started or the atlas was last reclaimed. */
+    uint32_t frame_drop_count;
+    uint64_t frame_drop_sum;
+    /* frame_drop_count and frame_drop_sum of the previous frame while saturated. */
+    uint32_t saturated_drop_count;
+    uint64_t saturated_drop_sum;
+    /* Open-addressed set of the nonzero keys of the glyphs that found no space since the atlas
+     * was last emptied; 0 marks a free slot. A frame that drops only keys of this set, such
+     * as a partial repaint of saturated content, does not end saturation. Keys that arrive
+     * when the set is full stay out of it and count as new each time they drop. */
+    uint64_t drop_keys[WUI_TK_ATLAS_DROP_KEY_SLOTS];
+    uint32_t drop_key_count;
 } wui_tk_atlas_storage;
 
 /* Platform font backend vtable. */
@@ -408,6 +442,14 @@ struct wui_tk_font_system {
     uint32_t scratch_glyphs_cap;
     wui_tk_font_caret_tmp *scratch_caret;
     uint32_t scratch_caret_cap;
+    /* Glyphs of the last wui_tk_font_shape_text_run_px() call, borrowed by its caller. */
+    wui_tk_font_run_glyph *scratch_run;
+    uint32_t scratch_run_cap;
+    /* Uncached entry that wui_tk_font_bake_glyph_locked() returns for a glyph that found no
+     * space in the full atlas, so the glyph bakes again after the atlas is reclaimed. */
+    wui_tk_baked_glyph scratch_baked;
+    /* Number of atlas reclaims since creation. */
+    uint32_t atlas_reclaim_count;
 };
 
 /* Atlas storage helpers (src/font/atlas.c). */
@@ -424,6 +466,13 @@ wui_tk_rect2f wui_tk_atlas_measure_local_ink(const wui_tk_raster_bitmap *bm,
 /* Raster bitmap scratch helpers (src/font/atlas.c). */
 bool wui_tk_raster_bitmap_alloc(wui_tk_raster_bitmap *bm, uint32_t width, uint32_t height, bool color);
 void wui_tk_raster_bitmap_destroy(wui_tk_raster_bitmap *bm);
+
+/* Empties the glyph atlas and every baked glyph and grid cache entry that references it,
+ * keeping size bucket metrics and glyph table capacity, clears atlas.overflowed and the
+ * atlas's saturation state, marks the current frame reclaimed, and increments the epoch.
+ * Caller holds sys->mutex and holds no bucket or glyph pointer across the call
+ * (src/font/font.c). */
+void wui_tk_font_reclaim_atlas_locked(wui_tk_font_system *sys);
 
 /* Grid cache helpers (src/font/grid_cache.c). */
 void wui_tk_grid_cache_clear(wui_tk_font_system *sys);

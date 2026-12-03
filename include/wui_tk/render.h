@@ -199,8 +199,11 @@ WUI_TK_EXPORT wui_tk_status wui_tk_render_scene_cpu_rgba8(
 
 /* Paints pixel-space scene ops onto an existing 0xAARRGGBB pixel buffer without clearing,
  * clipped to clip (intersected with buffer bounds). Draws cell text with fonts and ui_font,
- * or with the default cell font of fonts when ui_font is NULL. When fonts is NULL, skips
- * cell-text ops while painting non-text primitives. */
+ * or with the default cell font of fonts when ui_font is NULL, and proportional text runs
+ * (wui_tk_scene_add_text_run_px()) with the role-based font system of fonts, which must
+ * already exist (wui_tk_font_begin_frame() creates it). When fonts is NULL, skips text ops
+ * while painting non-text primitives. Drawing a text run can bake glyphs into the session's
+ * glyph atlas, so call from the thread that renders frames. */
 WUI_TK_EXPORT void wui_tk_render_scene_cpu_clipped(
     const wui_tk_scene *scene,
     wui_tk_font_session *fonts,

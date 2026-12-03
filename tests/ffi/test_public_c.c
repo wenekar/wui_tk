@@ -57,6 +57,7 @@ int main(void) {
     assert(wui_tk_file_dialog_show(NULL) == WUI_TK_ERR_INVALID_ARG);
 
     wui_tk_font_begin_frame(fonts, 1.0f);
+    assert(!wui_tk_font_needs_frame(fonts) && !wui_tk_font_needs_frame(NULL));
 
     assert(wui_tk_grid_get_cell_metrics(fonts, (wui_tk_grid_font){0}, NULL) ==
            WUI_TK_ERR_INVALID_ARG);

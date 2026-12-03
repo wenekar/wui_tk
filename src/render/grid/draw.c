@@ -675,6 +675,13 @@ wui_tk_grid_result wui_tk_grid_draw_exec(
     uint64_t ufont_version = (same_ui_font && has_grid)
         ? key.font_version
         : (ufont ? wui_tk_font_instance_cache_key(ufont) : 0u);
+    /* Pixel-space text runs render with the role-based font system, whose epoch changes
+     * with attached faces, raster settings, display scale, fallback faces, and atlas
+     * reclaims, none of which changes the cell-font cache key. */
+    uint64_t text_epoch = 0u;
+    if (gr->fonts && wui_tk_font_get_epoch(gr->fonts, &text_epoch) == WUI_TK_OK) {
+        ufont_version = wui_tk_mix64(ufont_version ^ wui_tk_mix64(text_epoch));
+    }
     const wui_tk_damage *ui_damage = frame->ui_damage;
     if ((scene && !scene_ok) || ufont_version != s->ui_font_version) {
         ui_damage = NULL;

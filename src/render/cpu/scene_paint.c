@@ -3,6 +3,7 @@
 #include "wui_tk/anim.h"
 #include "base/spi/compiler.h"
 #include "font/spi/cell.h"
+#include "font/spi/text.h"
 #include "wui_tk/font.h"
 #include "wui_tk/render.h"
 #include "wui_tk/unicode.h"
@@ -13,6 +14,7 @@
 #include "render/cpu/kernels.h"
 #include "render/cpu/pair_lut.h"
 #include "scene/spi/shape_math.h"
+#include "scene/spi/text_run.h"
 
 #include <limits.h>
 #include <math.h>
@@ -2827,6 +2829,121 @@ static void px_paint_text(
     }
 }
 
+/* Converts a straight-alpha RGBA8 texel to a premultiplied 0xAARRGGBB word whose alpha is
+ * scaled by opacity. */
+static inline uint32_t px_premul_rgba8(const uint8_t *p, unsigned opacity) {
+    unsigned a = ((unsigned)p[3] * opacity + 127u) / 255u;
+    unsigned r = ((unsigned)p[0] * a + 127u) / 255u;
+    unsigned g = ((unsigned)p[1] * a + 127u) / 255u;
+    unsigned b = ((unsigned)p[2] * a + 127u) / 255u;
+    return ((uint32_t)a << 24) | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+}
+
+/* Blends the rows of a glyph bitmap from the role-based glyph atlas onto px with its top-left
+ * corner at (gx, gy), clipped to clip. An R8 bitmap is coverage of fg; a subpixel bitmap holds
+ * [R, G, B, luma] per texel in the RGBA8 plane, whose luma byte the per-channel kernels drop;
+ * a color bitmap holds straight-alpha RGBA8 texels, which compose premultiplied. The alpha of
+ * fg scales every bitmap kind. */
+static void px_blit_atlas_glyph(
+    const struct wui_tk_render_kernels *k, struct px_text_lut_cache *lut_cache,
+    uint32_t *px, int32_t stride, wui_tk_rect2i clip, const wui_tk_glyph_atlas *atlas,
+    const wui_tk_font_run_glyph *g, int64_t gx, int64_t gy, uint32_t fg) {
+    if ((uint32_t)g->atlas_x + g->width > atlas->width ||
+        (uint32_t)g->atlas_y + g->height > atlas->height) {
+        return;
+    }
+    int64_t x0 = gx > clip.x ? gx : clip.x;
+    int64_t y0 = gy > clip.y ? gy : clip.y;
+    int64_t x1 = gx + g->width;
+    int64_t y1 = gy + g->height;
+    if (x1 > (int64_t)clip.x + clip.width) x1 = (int64_t)clip.x + clip.width;
+    if (y1 > (int64_t)clip.y + clip.height) y1 = (int64_t)clip.y + clip.height;
+    if (x0 >= x1 || y0 >= y1) {
+        return;
+    }
+    const int32_t n = (int32_t)(x1 - x0);
+    const size_t col = (size_t)g->atlas_x + (size_t)(x0 - gx);
+    const unsigned opacity = fg >> 24;
+    const uint32_t fg_opaque = fg | 0xFF000000u;
+    const bool color = (g->flags & WUI_TK_GLYPH_COLOR) != 0u && atlas->rgba8_pixels;
+    const bool subpx = !color && (g->flags & WUI_TK_GLYPH_SUBPX) != 0u && atlas->rgba8_pixels;
+    for (int64_t y = y0; y < y1; y++) {
+        size_t atlas_row = (size_t)g->atlas_y + (size_t)(y - gy);
+        uint32_t *row = px + (size_t)y * (size_t)stride + (size_t)x0;
+        if (color) {
+            const uint8_t *src = atlas->rgba8_pixels + atlas_row * atlas->rgba8_stride + col * 4u;
+            uint32_t buf[WUI_TK_CPU_CHUNK];
+            for (int32_t s = 0; s < n; s += WUI_TK_CPU_CHUNK) {
+                int32_t m = n - s < WUI_TK_CPU_CHUNK ? n - s : WUI_TK_CPU_CHUNK;
+                for (int32_t j = 0; j < m; j++) {
+                    buf[j] = px_premul_rgba8(src + (size_t)(s + j) * 4u, opacity);
+                }
+                k->compose_color(row + s, buf, m, false);
+            }
+        } else if (subpx) {
+            const uint8_t *src = atlas->rgba8_pixels + atlas_row * atlas->rgba8_stride + col * 4u;
+            uint8_t buf[WUI_TK_CPU_CHUNK * 3];
+            for (int32_t s = 0; s < n; s += WUI_TK_CPU_CHUNK) {
+                int32_t m = n - s < WUI_TK_CPU_CHUNK ? n - s : WUI_TK_CPU_CHUNK;
+                for (int32_t j = 0; j < m; j++) {
+                    const uint8_t *t = src + (size_t)(s + j) * 4u;
+                    buf[3 * j] = px_scale_opacity(t[0], opacity);
+                    buf[3 * j + 1] = px_scale_opacity(t[1], opacity);
+                    buf[3 * j + 2] = px_scale_opacity(t[2], opacity);
+                }
+                px_blend_subpx_span(k, lut_cache, row + s, buf, m, fg_opaque);
+            }
+        } else {
+            const uint8_t *src = atlas->r8_pixels + atlas_row * atlas->r8_stride + col;
+            if (opacity == 255u) {
+                px_blend_alpha_span(k, lut_cache, row, src, n, fg_opaque);
+                continue;
+            }
+            uint8_t buf[WUI_TK_CPU_CHUNK];
+            for (int32_t s = 0; s < n; s += WUI_TK_CPU_CHUNK) {
+                int32_t m = n - s < WUI_TK_CPU_CHUNK ? n - s : WUI_TK_CPU_CHUNK;
+                for (int32_t j = 0; j < m; j++) {
+                    buf[j] = px_scale_opacity(src[s + j], opacity);
+                }
+                px_blend_alpha_span(k, lut_cache, row + s, buf, m, fg_opaque);
+            }
+        }
+    }
+}
+
+/* Shapes the pixel-space text run op with the role-based font system of fonts and blends its
+ * glyphs onto px, clipped to clip. The atlas snapshot comes from the shaping call, because
+ * shaping can grow or reclaim the atlas and free the previous pixel planes. */
+static void px_paint_text_run(
+    const struct wui_tk_render_kernels *k, struct px_text_lut_cache *lut_cache,
+    wui_tk_font_session *fonts, uint32_t *px, int32_t stride, const wui_tk_scene *s,
+    const wui_tk_scene_op *op, wui_tk_rect2i clip) {
+    wui_tk_scene_text_run_info info;
+    if (!wui_tk_scene_text_run_get(s, op, &info) || info.color.a == 0u) {
+        return;
+    }
+    const wui_tk_font_text_run_desc desc = {
+        .family = info.family,
+        .role = info.role,
+        .weight = info.weight,
+        .italic = info.italic,
+        .size_px = info.size_px,
+        .line_height_px = info.line_height_px,
+        .wrap_width_px = info.wrap_width_px,
+    };
+    wui_tk_font_text_run_layout layout;
+    if (wui_tk_font_shape_text_run_px(fonts, &desc, info.text, &layout) != WUI_TK_OK ||
+        !layout.atlas.r8_pixels) {
+        return;
+    }
+    const uint32_t fg = wui_tk_color_to_argb32(info.color);
+    for (uint32_t i = 0u; i < layout.glyph_count; i++) {
+        const wui_tk_font_run_glyph *g = &layout.glyphs[i];
+        px_blit_atlas_glyph(k, lut_cache, px, stride, clip, &layout.atlas, g,
+                            (int64_t)op->bounds_px.x + g->x, (int64_t)op->bounds_px.y + g->y, fg);
+    }
+}
+
 struct px_image_tap {
     int32_t pos;
     int32_t frac;
@@ -3371,6 +3488,21 @@ void wui_tk_render_scene_cpu_clipped(
                 px_paint_text(k, &lut_cache, fi, out_xrgb, stride_pixels, width, height,
                               scene, op, text_clip);
             }
+            break;
+        }
+        case WUI_TK_OP_TEXT_RUN: {
+            if (!fonts) {
+                break;
+            }
+            wui_tk_rect2i text_clip =
+                wui_tk_rect2i_intersect(active, wui_tk_scene_text_run_ink(op));
+            if (wui_tk_rect2i_is_empty(text_clip)) {
+                break;
+            }
+            if (!lut_cache.luts) {
+                lut_cache.luts = px_luts_get();
+            }
+            px_paint_text_run(k, &lut_cache, fonts, out_xrgb, stride_pixels, scene, op, text_clip);
             break;
         }
         case WUI_TK_OP_IMAGE:

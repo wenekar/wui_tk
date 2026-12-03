@@ -273,17 +273,31 @@ WUI_TK_EXPORT wui_tk_status wui_tk_font_attach_dir(
 
 /* Writes a counter for session that increases whenever a change can alter text measurement
  * or rendering in session: a settings change, an attached font, a system fallback face that
- * becomes available, or a display scale change. Compare a stored value against the current
- * one to detect stale cached text layout.
+ * becomes available, a display scale change, or a glyph atlas that grows or is emptied after
+ * running out of space. Compare a stored value against the current one to detect stale cached
+ * text layout or rendered text.
  * Errors: WUI_TK_ERR_INVALID_ARG when session or aepoch is NULL. */
 WUI_TK_EXPORT wui_tk_status wui_tk_font_get_epoch(
     const wui_tk_font_session *session, uint64_t *aepoch);
 
 /* Prepares the role-based font system of session before measuring or rendering a frame.
- * Creates the role-based system on demand, applies dpr when positive, and polls background
- * system-font scan completion so stale fallback placeholders are discarded. Call on the
- * main thread before frame layout and text measurement. Ignores a NULL session. */
+ * Creates the role-based system on demand, applies dpr when positive, polls background
+ * system-font scan completion so stale fallback placeholders are discarded, and starts a new
+ * frame for the glyph atlas: empties an atlas that ran out of space during the previous
+ * frame, which increments the epoch (wui_tk_font_get_epoch()), unless even an empty atlas
+ * could not hold the glyphs of the previous frames and the previous frame dropped only
+ * glyphs that frames dropped before (docs/font-api.md, "Full glyph atlas"). Call once per
+ * frame on the main thread before frame layout and text measurement. Ignores a NULL session. */
 WUI_TK_EXPORT void wui_tk_font_begin_frame(wui_tk_font_session *session, float dpr);
+
+/* Returns true when text drawn since the last wui_tk_font_begin_frame() call for session
+ * omitted glyphs because the glyph atlas was full, and the next wui_tk_font_begin_frame() call
+ * empties the atlas so that the glyphs can draw. Call on the main thread after rendering a
+ * frame, and render another frame when the function returns true, even without other
+ * changes; otherwise the text stays incomplete until the next frame. wui_tk_app_run() renders
+ * that frame. Returns false for a NULL session and for a session without a role-based font
+ * system. */
+WUI_TK_EXPORT bool wui_tk_font_needs_frame(const wui_tk_font_session *session);
 
 /* Writes the vertical metrics of style (NULL selects the defaults of a zero-initialized
  * wui_tk_font_text_style) in session to ametrics. Creates the role-based font system of

@@ -170,7 +170,7 @@ Applications can detect high-contrast desktop preferences with `wui_tk_platform_
 
 ## Scope
 
-The retained UI module (`wui_tk/view.h`, `wui_tk/widgets.h`) provides application controls, containers, menus, command palettes, tab bars, and dialog screens whose retained text uses monospace cell metrics. Proportional or monospace scene text ops (`WUI_TK_OP_TEXT_RUN`) render through the role-based font system (`wui_tk/font.h`). The retained UI module does not provide a general proportional-text editor. Cell grids (`wui_tk/grid.h`) and render backends (`wui_tk/render.h`) remain independent of the `ui` module, an invariant enforced by `tools/dev/dirgraph.py`.
+The retained UI module (`wui_tk/view.h`, `wui_tk/widgets.h`) provides application controls, containers, menus, command palettes, tab bars, and dialog screens whose retained text uses monospace cell metrics. Proportional or monospace scene text ops (`WUI_TK_OP_TEXT_RUN`) render through the role-based font system (`wui_tk/font.h`); pixel-space text runs (`wui_tk_scene_add_text_run_px()`) render on the CPU and through the GPU frame builder shared by Vulkan and Metal, as `docs/font-api.md` ("Pixel-space text runs") describes. As of 2026-12-03, the built-in widgets still record their text as monospace cell-grid text (`WUI_TK_OP_GRID_TEXT`). The retained UI module does not provide a general proportional-text editor. Cell grids (`wui_tk/grid.h`) and render backends (`wui_tk/render.h`) remain independent of the `ui` module, an invariant enforced by `tools/dev/dirgraph.py`.
 
 UI behavior tests live in `tests/ui/` (including the integrated screen test `wui_tk_ui_acceptance` in `tests/ui/acceptance_test.c`), and YASL window host tests live in `tests/host_yasl/`.
 

@@ -68,6 +68,7 @@ public:
         return wui_tk_font_get_epoch(m_session, &aepoch);
     }
     void begin_frame(float dpr) noexcept { wui_tk_font_begin_frame(m_session, dpr); }
+    bool needs_frame() const noexcept { return wui_tk_font_needs_frame(m_session); }
 
     wui_tk_status get_text_metrics(
         const wui_tk_font_text_style *style, wui_tk_font_text_metrics &ametrics) noexcept {

@@ -806,11 +806,35 @@ static void test_lru_bound_and_recycling(void) {
             early_style.family = early;
         }
     }
+
+    /* A request for an installed family opens a face unless a cached chain still holds it.
+     * With stride 7 through at least 7 * (WUI_TK_FONT_DYN_CHAIN_MAX + 1) families, a family
+     * repeats only after its chain has been evicted, so further requests keep opening faces
+     * while dead source slots are recycled. Broken recycling stalls the count at the slot
+     * limit, and the request cap below fails the test instead of skipping the check. */
+    const bool must_recycle = real >= 7u * (WUI_TK_FONT_DYN_CHAIN_MAX + 1u);
+    for (size_t i = 0u; must_recycle && sys->next_generation - gen0 <= WUI_TK_FONT_SOURCE_SLOT_MAX;
+         i++) {
+        assert(i < 4u * WUI_TK_FONT_SOURCE_SLOT_MAX);
+        snprintf(family, sizeof(family), "%s", list->names[(i * 7u) % real]);
+        wui_tk_font_text_style style = {
+            .family = family,
+            .weight = (uint32_t)(100u * (1u + i % 9u)),
+            .italic = (i % 4u) == 0u,
+            .size_px = 12.0f + (float)(i % 3u),
+        };
+        wui_tk_font_text_metrics m;
+        assert(wui_tk_font_get_text_metrics(s, &style, &m) == WUI_TK_OK);
+        assert(sys->source_count < WUI_TK_FONT_SOURCE_SLOT_MAX);
+    }
     wui_tk_font_done_family_list(list);
 
     /* After more cumulative family faces than slot indexes below 256, the family that
      * resolved first resolves again once its chain has been evicted. */
     const uint32_t opened = sys->next_generation - gen0;
+    if (must_recycle) {
+        assert(early[0] != '\0' && opened > WUI_TK_FONT_SOURCE_SLOT_MAX);
+    }
     if (early[0] != '\0' && opened > WUI_TK_FONT_SOURCE_SLOT_MAX) {
         wui_tk_font_text_metrics m;
         for (int i = 0; i < (int)WUI_TK_FONT_DYN_CHAIN_MAX; i++) {
@@ -822,8 +846,9 @@ static void test_lru_bound_and_recycling(void) {
         int idx = last_used_chain(sys);
         assert(idx >= 0 && sys->dyn_chains[idx].chain.source_count == 1u);
     } else {
-        printf("test_font_text: %u family faces opened; skipping late resolution of an early "
-               "family (test_slot_recycling_with_fixtures covers it)\n", opened);
+        printf("test_font_text: %zu installed families and %u family faces opened; skipping "
+               "late resolution of an early family (test_slot_recycling_with_fixtures covers "
+               "it)\n", real, opened);
     }
 
     /* A chain touched between churn steps survives; one left untouched is evicted. */
@@ -1114,8 +1139,76 @@ static void test_session_isolation(const face_pair *fp) {
     printf("test_font_text: session isolation OK\n");
 }
 
+/* wui_tk_font_shape_run_arena_desc() shapes through a family chain with a line height, and
+ * measuring new chains and sizes calibrates cap metrics without packing glyphs into the atlas. */
+static void test_shape_arena_desc_and_calibration(void) {
+    wui_tk_font_system *sys = new_offline_system();
+    uint8_t bytes[FIXTURE_FONT_MAX_BYTES];
+    size_t len = build_fixture(FIXTURE_FAMILY, bytes);
+    wui_tk_font_source_desc merge = { .flags = WUI_TK_FONT_SOURCE_MERGE };
+    assert(wui_tk_font_add_bytes(sys, WUI_TK_FONT_ICON, wui_tk_bytes_from(bytes, len), &merge,
+                                 NULL) == WUI_TK_OK);
+
+    wui_tk_glyph_atlas atlas;
+    assert(wui_tk_font_get_atlas(sys, &atlas) == WUI_TK_OK);
+    const uint64_t serial = atlas.upload_serial;
+    for (int k = 0; k < 64; k++) {
+        float size = 9.0f + 1.5f * (float)k;
+        wui_tk_font_desc desc = {
+            .size_px = size,
+            .weight = (k % 2) ? 700u : 400u,
+            .flags = (k % 3) ? 0u : (uint32_t)WUI_TK_FONT_DESC_ITALIC,
+            .family_list = wui_tk_cstr(FIXTURE_FAMILY),
+        };
+        wui_tk_font_metrics m;
+        assert(wui_tk_font_get_metrics_desc(sys, &desc, &m) == WUI_TK_OK);
+        /* The fixture's capital box spans 0.7 em above the baseline. */
+        assert(fabsf(m.cap_height_px - 0.7f * size) < 1.01f);
+        assert(wui_tk_font_measure_text_desc(sys, &desc, wui_tk_cstr("Hi there"), 0.0f, NULL) ==
+               WUI_TK_OK);
+    }
+    assert(wui_tk_font_get_atlas(sys, &atlas) == WUI_TK_OK);
+    assert(atlas.upload_serial == serial && !sys->atlas.overflowed);
+
+    wui_tk_arena arena = {0};
+    wui_tk_font_desc desc = { .size_px = 20.0f, .family_list = wui_tk_cstr(FIXTURE_FAMILY) };
+    wui_tk_shaped_glyph *glyphs = NULL;
+    uint32_t count = 0u;
+    wui_tk_text_bounds b;
+    assert(wui_tk_font_shape_run_arena_desc(sys, &desc, wui_tk_vec2f_make(5.0f, 7.0f),
+                                            wui_tk_cstr("HH HH"), 40.0f, 30.0f, &arena, &glyphs,
+                                            &count, &b) == WUI_TK_OK);
+    assert(count == 5u && glyphs != NULL && b.line_count == 2u);
+    assert(approx_eq(b.height, 60.0f, 0.01f));
+    int idx = last_used_chain(sys);
+    assert(idx >= 0 && sys->dyn_chains[idx].chain.source_count == 1u);
+    /* The second line starts 30 pixels below the first, both lines start at the origin, and
+     * a line height above the font size adds half of the difference above each line. */
+    wui_tk_shaped_glyph *ref = NULL;
+    uint32_t ref_count = 0u;
+    assert(wui_tk_font_shape_run_arena_desc(sys, &desc, wui_tk_vec2f_make(5.0f, 7.0f),
+                                            wui_tk_cstr("HH"), 0.0f, 0.0f, &arena, &ref,
+                                            &ref_count, NULL) == WUI_TK_OK);
+    assert(ref_count == 2u);
+    assert(approx_eq(glyphs[0].quad.x, ref[0].quad.x, 0.01f));
+    assert(approx_eq(glyphs[3].quad.x, ref[0].quad.x, 0.01f));
+    assert(approx_eq(glyphs[3].quad.y - glyphs[0].quad.y, 30.0f, 0.01f));
+    assert(approx_eq(glyphs[0].quad.y, ref[0].quad.y + 5.0f, 0.01f));
+    assert(wui_tk_font_get_atlas(sys, &atlas) == WUI_TK_OK);
+    assert(atlas.upload_serial != serial);
+
+    /* NULL text data with a length fails validation. */
+    assert(wui_tk_font_shape_run_arena_desc(sys, &desc, wui_tk_vec2f_make(0.0f, 0.0f),
+                                            wui_tk_str_from(NULL, 4u), 0.0f, 0.0f, &arena,
+                                            &glyphs, &count, NULL) == WUI_TK_ERR_INVALID_ARG);
+    wui_tk_arena_destroy(&arena);
+    wui_tk_font_system_destroy(sys);
+    printf("test_font_text: desc shaping with line height and atlas-free calibration OK\n");
+}
+
 int main(void) {
     test_validation();
+    test_shape_arena_desc_and_calibration();
     test_family_key_quoting();
     test_slot_recycling_with_fixtures();
     test_fallback_miss_cache();

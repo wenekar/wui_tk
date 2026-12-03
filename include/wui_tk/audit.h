@@ -221,7 +221,10 @@ WUI_TK_EXPORT wui_tk_str wui_tk_audit_format_centering_item(
 
 /* Audits every text run paired with a filled control frame in scene at scale, measuring text
  * with the role-based font system of fonts, or the 5x7 bitmap font when fonts is NULL or has
- * no created role-based font system. Allocates output slices in arena when non-NULL, or in
+ * no created role-based font system. Measures a pixel-space text run
+ * (wui_tk_scene_add_text_run_px()) in the physical pixels of scene with its full style, as the
+ * renderers draw it, and skips it without the role-based font system, which the renderers
+ * need to draw it. Allocates output slices in arena when non-NULL, or in
  * out_audit->owned_arena when arena is NULL. */
 WUI_TK_EXPORT wui_tk_status wui_tk_audit_centering(
     const wui_tk_scene *scene,
@@ -262,7 +265,7 @@ WUI_TK_EXPORT void wui_tk_button_size_audit_destroy(wui_tk_button_size_audit *au
 /* Inspects scene operations for invalid stacks, vertical off-centering, horizontal text
  * overflow, and misaligned same-row text labels, measuring text with the role-based font
  * system of fonts or the 5x7 bitmap fallback when fonts is NULL or has no created role-based
- * font system. */
+ * font system. Measures pixel-space text runs like wui_tk_audit_centering(). */
 WUI_TK_EXPORT wui_tk_status wui_tk_audit_scene_lint(
     const wui_tk_scene *scene,
     wui_tk_font_session *fonts,
@@ -359,6 +362,9 @@ WUI_TK_EXPORT const struct wui_tk_widget *wui_tk_debug_widget_at(
 WUI_TK_EXPORT const struct wui_tk_widget *wui_tk_debug_op_owner(
     const wui_tk_debug_view *view,
     int32_t op_index);
+/* Returns the text box of a text op of scene: the cell box of a WUI_TK_OP_GRID_TEXT op
+ * (wui_tk_scene_grid_text_box()) or the layout bounds of a pixel-space WUI_TK_OP_TEXT_RUN op.
+ * Returns an empty rectangle for any other op. */
 WUI_TK_EXPORT wui_tk_rect2i wui_tk_debug_text_box(
     const wui_tk_scene *scene,
     const wui_tk_scene_op *op);
