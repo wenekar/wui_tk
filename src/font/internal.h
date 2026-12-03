@@ -32,6 +32,23 @@
 #define WUI_TK_WORD_CACHE_MAX_GLYPHS 32u
 #define WUI_TK_WORD_CACHE_SEEN_SLOTS 256u
 
+#define WUI_TK_FONT_DYN_CHAIN_MAX 16u
+#define WUI_TK_FONT_DYN_FACE_MAX 8u
+#define WUI_TK_FONT_DYN_FAMILY_TRIES 16u
+#define WUI_TK_FONT_CHAIN_COUNT (WUI_TK_FONT_ROLE_COUNT + WUI_TK_FONT_DYN_CHAIN_MAX)
+#define WUI_TK_FONT_FAMILY_KEY_MAX 256u
+#define WUI_TK_FONT_FAMILY_NAME_MAX 128u
+
+/* The word cache stores chain IDs and source slots in 8-bit fields, so both stay below 256. */
+#define WUI_TK_FONT_SOURCE_SLOT_MAX 255u
+
+/* Slots of the direct-mapped system fallback miss cache; a power of two. */
+#define WUI_TK_FONT_FALLBACK_MISS_SLOTS 128u
+WUI_TK_STATIC_ASSERT((WUI_TK_FONT_FALLBACK_MISS_SLOTS & (WUI_TK_FONT_FALLBACK_MISS_SLOTS - 1u)) == 0u,
+                     "the fallback miss cache indexes slots with a mask");
+WUI_TK_STATIC_ASSERT(WUI_TK_FONT_CHAIN_COUNT <= 255u,
+                     "font chain IDs must fit wui_tk_word_cache_slot.role");
+
 /* Rasterized bitmap returned by a font backend before atlas packing. */
 typedef struct wui_tk_raster_bitmap {
     uint8_t *alpha;
@@ -95,12 +112,15 @@ typedef struct wui_tk_font_shared_face {
     int32_t hhea_descender;
     uint32_t weight;
     float cap_height_units;
+    uint64_t family_hash;
     bool is_italic;
     uint32_t refcount;
     struct wui_tk_font_shared_face *next;
 } wui_tk_font_shared_face;
 
-/* Registered font source slot inside wui_tk_font_system (slot 0 is reserved for font5x7). */
+/* Registered font source slot inside wui_tk_font_system (slot 0 is reserved for font5x7).
+ * A dead slot (live == false) is reused by the next registration. A dynamic source serves the
+ * family chains in dyn_refs and never joins a role chain. */
 typedef struct wui_tk_font_source {
     uint32_t slot_index;
     uint32_t generation;
@@ -121,8 +141,11 @@ typedef struct wui_tk_font_source {
     int32_t hhea_descender;
     uint32_t weight;
     float cap_height_units;
+    uint64_t family_hash;
+    uint32_t dyn_refs;
     bool is_italic;
     bool is_system_fallback;
+    bool is_dynamic;
     bool live;
 } wui_tk_font_source;
 
@@ -169,6 +192,28 @@ typedef struct wui_tk_role_chain {
     uint32_t bucket_count;
     uint32_t bucket_cap;
 } wui_tk_role_chain;
+
+/* Family chain resolved from a CSS family list, weight, and slant. chain.source_indices lists
+ * the dynamic sources of the resolved families in list order; code points that none of them
+ * covers resolve through the chain of fallback_role. The chain owns its size buckets. */
+typedef struct wui_tk_font_dyn_chain {
+    wui_tk_role_chain chain;
+    uint64_t key_hash;
+    uint64_t last_use;
+    uint32_t key_len;
+    uint32_t fallback_role;
+    uint32_t weight;
+    bool italic;
+    bool live;
+    char key[WUI_TK_FONT_FAMILY_KEY_MAX];
+} wui_tk_font_dyn_chain;
+
+/* Advance and glyph count accumulated for one code point by the caret helpers. */
+typedef struct wui_tk_font_caret_tmp {
+    float advance;
+    uint32_t glyphs;
+    bool grapheme_start;
+} wui_tk_font_caret_tmp;
 
 /* Lock-free atomic slot payload for monospace grid caching. */
 typedef struct wui_tk_grid_entry {
@@ -284,6 +329,12 @@ typedef struct wui_tk_font_backend {
                              uint32_t *out_face_index);
     uint32_t (*detect_aa_mode)(wui_tk_font_system *sys);
     bool (*warmup_system_fonts)(wui_tk_font_system *sys);
+    /* Resolves an installed face of the CSS family name (original letter case; generic
+     * families included) at a CSS weight and slant to a file path and face index. Returns
+     * false when the platform has no face of that family. NULL disables family lookup. */
+    bool (*find_family_font)(wui_tk_font_system *sys, const char *family, uint32_t weight,
+                             bool italic, char *out_path, size_t out_path_cap,
+                             uint32_t *out_face_index);
 } wui_tk_font_backend;
 
 /* Concrete font system structure backing opaque wui_tk_font_system handle. */
@@ -325,6 +376,16 @@ struct wui_tk_font_system {
     uint32_t next_generation;
 
     wui_tk_role_chain roles[WUI_TK_FONT_ROLE_COUNT];
+    /* Lazily allocated array of WUI_TK_FONT_DYN_CHAIN_MAX family chains, evicted in least
+     * recently used order; chain ID WUI_TK_FONT_ROLE_COUNT + i names dyn_chains[i]. */
+    wui_tk_font_dyn_chain *dyn_chains;
+    uint64_t dyn_clock;
+    /* System fallback lookups that found no face, keyed by code point, weight, and slant, so
+     * text with an uncovered code point does not repeat the platform lookup on every layout.
+     * A zero key marks an empty slot. Registration, clearing, the family chain reset, and the
+     * missing-glyph discard that precedes a fallback epoch increment empty the cache. */
+    uint64_t fallback_misses[WUI_TK_FONT_FALLBACK_MISS_SLOTS];
+    uint32_t fallback_miss_count;
     wui_tk_atlas_storage atlas;
     wui_tk_raster_bitmap scratch_bm;
 
@@ -345,6 +406,8 @@ struct wui_tk_font_system {
     uint32_t scratch_word_cap;
     wui_tk_shaped_glyph *scratch_glyphs;
     uint32_t scratch_glyphs_cap;
+    wui_tk_font_caret_tmp *scratch_caret;
+    uint32_t scratch_caret_cap;
 };
 
 /* Atlas storage helpers (src/font/atlas.c). */
@@ -372,7 +435,8 @@ bool wui_tk_font5x7_rasterize(uint32_t cp, float size_px, float dpr, uint8_t pha
                               wui_tk_raster_bitmap *out_bm, float *out_advance_x,
                               float *out_offset_y);
 
-/* Shared internal bucket & glyph lookup helpers (src/font/font.c). */
+/* Shared internal bucket & glyph lookup helpers (src/font/font.c). The role parameters accept
+ * any chain ID: a role below WUI_TK_FONT_ROLE_COUNT or a live family chain above it. */
 wui_tk_size_bucket *wui_tk_font_ensure_bucket_locked(wui_tk_font_system *sys, uint32_t role, float size_px);
 const wui_tk_baked_glyph *wui_tk_font_bake_glyph_locked(
     wui_tk_font_system *sys, uint32_t role, wui_tk_size_bucket *bucket,
@@ -382,6 +446,29 @@ uint32_t wui_tk_font_resolve_source_locked(wui_tk_font_system *sys, uint32_t rol
                                            uint32_t cp, uint32_t style_flags);
 float wui_tk_font_unit_scale(const wui_tk_font_system *sys, uint32_t role,
                              const wui_tk_font_source *src, float scaled_size_px);
+
+/* CSS generic font family keyword that a platform family lookup maps to an installed family. */
+typedef enum wui_tk_font_generic {
+    WUI_TK_FONT_GENERIC_NONE = 0,
+    WUI_TK_FONT_GENERIC_SERIF,
+    WUI_TK_FONT_GENERIC_SANS_SERIF,
+    WUI_TK_FONT_GENERIC_MONOSPACE,
+    WUI_TK_FONT_GENERIC_CURSIVE,
+    WUI_TK_FONT_GENERIC_FANTASY,
+    WUI_TK_FONT_GENERIC_SYSTEM_UI,
+    WUI_TK_FONT_GENERIC_EMOJI,
+    WUI_TK_FONT_GENERIC_MATH
+} wui_tk_font_generic;
+
+/* Returns the generic family that the ASCII case-insensitive keyword family names
+ * (system-ui, ui-sans-serif, and ui-rounded select WUI_TK_FONT_GENERIC_SYSTEM_UI), or
+ * WUI_TK_FONT_GENERIC_NONE for a named family. */
+wui_tk_font_generic wui_tk_font_css_generic(const char *family);
+
+/* Returns the 64-bit hash of a family name after trimming, collapsing whitespace runs to
+ * one space, and lowercasing ASCII letters, so names that differ in those respects hash
+ * equally. Returns 0 for an empty name. */
+uint64_t wui_tk_font_family_hash(const char *name, size_t len);
 
 /* Platform backends. */
 const wui_tk_font_backend *wui_tk_font_freetype_backend(void);

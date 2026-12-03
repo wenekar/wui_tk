@@ -309,6 +309,7 @@ set(WUI_TK_FONT_SOURCES
     src/font/glyph/tile.c
     src/font/grid_cache.c
     src/font/hinting.c
+    src/font/text_api.c
 )
 set(WUI_TK_FONT_DEPS Threads::Threads ${WUI_TK_MATH_LIB})
 set(WUI_TK_FONT_DEFINES "")
@@ -1065,6 +1066,25 @@ if(WUI_TK_BUILD_TESTS)
     target_link_libraries(wui_tk_test_font_variant PRIVATE wui_tk::font)
     wui_tk_apply_test_flags(wui_tk_test_font_variant)
     add_test(NAME wui_tk_font_variant COMMAND wui_tk_test_font_variant)
+
+    # The attached-family checks build their fixture fonts in memory (tests/font/fixture_font.h),
+    # so they run without installed fonts or network access. Setting WUI_TK_TEST_UNINSTALLED_TTF
+    # to a font file whose family is not installed opts in to one more check: attaching the file
+    # by path adds its family to the session's family list.
+    add_executable(wui_tk_test_font_text tests/font/test_font_text.c)
+    target_include_directories(wui_tk_test_font_text PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_compile_definitions(wui_tk_test_font_text PRIVATE ${WUI_TK_FONT_DEFINES})
+    target_link_libraries(wui_tk_test_font_text PRIVATE wui_tk::font ${WUI_TK_MATH_LIB})
+    wui_tk_apply_test_flags(wui_tk_test_font_text)
+    add_test(NAME wui_tk_font_text COMMAND wui_tk_test_font_text)
+    set_tests_properties(wui_tk_font_text PROPERTIES TIMEOUT 120)
+
+    add_executable(wui_tk_test_font_text_alloc tests/font/test_font_text_alloc.c)
+    target_include_directories(wui_tk_test_font_text_alloc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_compile_definitions(wui_tk_test_font_text_alloc PRIVATE ${WUI_TK_FONT_DEFINES})
+    target_link_libraries(wui_tk_test_font_text_alloc PRIVATE wui_tk::font)
+    wui_tk_apply_test_flags(wui_tk_test_font_text_alloc)
+    add_test(NAME wui_tk_font_text_alloc COMMAND wui_tk_test_font_text_alloc)
 
     add_executable(wui_tk_test_font_cache tests/font/test_font_cache.c)
     target_include_directories(wui_tk_test_font_cache PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)

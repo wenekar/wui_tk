@@ -177,19 +177,27 @@ void wui_tk_atlas_fill_uv(const wui_tk_atlas_storage *atlas, int16_t x, int16_t 
     out_glyph->uv_max_y = wui_tk_to_unorm16((float)(y + (int32_t)h) * inv_h);
 }
 
+static void atlas_refresh_chain_uvs(wui_tk_font_system *sys, wui_tk_role_chain *chain) {
+    for (uint32_t b = 0u; b < chain->bucket_count; b++) {
+        wui_tk_size_bucket *bucket = &chain->buckets[b];
+        for (uint32_t i = 0u; i < bucket->glyph_cap; i++) {
+            wui_tk_baked_glyph *g = &bucket->glyphs[i];
+            if (!g->occupied || (g->shaped.flags & WUI_TK_GLYPH_VISIBLE) == 0u) {
+                continue;
+            }
+            wui_tk_atlas_fill_uv(&sys->atlas, g->shaped.atlas_x, g->shaped.atlas_y,
+                                 g->shaped.atlas_width, g->shaped.atlas_height, &g->shaped);
+        }
+    }
+}
+
 static void atlas_refresh_all_uvs(wui_tk_font_system *sys) {
     for (uint32_t r = 0u; r < WUI_TK_FONT_ROLE_COUNT; r++) {
-        wui_tk_role_chain *chain = &sys->roles[r];
-        for (uint32_t b = 0u; b < chain->bucket_count; b++) {
-            wui_tk_size_bucket *bucket = &chain->buckets[b];
-            for (uint32_t i = 0u; i < bucket->glyph_cap; i++) {
-                wui_tk_baked_glyph *g = &bucket->glyphs[i];
-                if (!g->occupied || (g->shaped.flags & WUI_TK_GLYPH_VISIBLE) == 0u) {
-                    continue;
-                }
-                wui_tk_atlas_fill_uv(&sys->atlas, g->shaped.atlas_x, g->shaped.atlas_y,
-                                     g->shaped.atlas_width, g->shaped.atlas_height, &g->shaped);
-            }
+        atlas_refresh_chain_uvs(sys, &sys->roles[r]);
+    }
+    if (sys->dyn_chains) {
+        for (uint32_t i = 0u; i < WUI_TK_FONT_DYN_CHAIN_MAX; i++) {
+            atlas_refresh_chain_uvs(sys, &sys->dyn_chains[i].chain);
         }
     }
     wui_tk_grid_cache_refresh_uvs(sys);

@@ -30,7 +30,8 @@ int main(void) {
     uint64_t epoch = 0u;
     assert(wui_tk_font_get_epoch(fonts, &epoch) == WUI_TK_OK);
 
-    /* The remaining public functions only need to link here; test_font_public covers them. */
+    /* The remaining public functions only need to link here; test_font_public and
+     * test_font_text cover them. */
     wui_tk_status (*new_family_list)(wui_tk_font_session *, wui_tk_font_family_list **) =
         wui_tk_font_new_family_list;
     void (*done_family_list)(wui_tk_font_family_list *) = wui_tk_font_done_family_list;
@@ -40,6 +41,18 @@ int main(void) {
                                    const wui_tk_font_attach_args *) = wui_tk_font_attach_memory;
     wui_tk_status (*attach_dir)(wui_tk_font_session *, const char *) = wui_tk_font_attach_dir;
     assert(new_family_list && done_family_list && attach_file && attach_memory && attach_dir);
+    wui_tk_status (*get_text_metrics)(wui_tk_font_session *, const wui_tk_font_text_style *,
+                                      wui_tk_font_text_metrics *) = wui_tk_font_get_text_metrics;
+    wui_tk_status (*measure_text_px)(wui_tk_font_session *, const wui_tk_font_text_style *,
+                                     wui_tk_str, float, wui_tk_font_text_extent *) =
+        wui_tk_font_measure_text_px;
+    wui_tk_status (*hit_test_text)(wui_tk_font_session *, const wui_tk_font_text_style *,
+                                   wui_tk_str, float, size_t *, float *) = wui_tk_font_hit_test_text;
+    wui_tk_status (*get_caret_x)(wui_tk_font_session *, const wui_tk_font_text_style *,
+                                 wui_tk_str, size_t, float *) = wui_tk_font_get_caret_x;
+    wui_tk_status (*fit_text)(wui_tk_font_session *, const wui_tk_font_text_style *, wui_tk_str,
+                              float, size_t *, float *) = wui_tk_font_fit_text;
+    assert(get_text_metrics && measure_text_px && hit_test_text && get_caret_x && fit_text);
 
     assert(wui_tk_file_dialog_show(NULL) == WUI_TK_ERR_INVALID_ARG);
 

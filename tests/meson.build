@@ -280,6 +280,30 @@ test_font_variant = executable(
 )
 test('wui_tk_font_variant', test_font_variant)
 
+# The attached-family checks build their fixture fonts in memory (font/fixture_font.h), so
+# they run without installed fonts or network access. Setting WUI_TK_TEST_UNINSTALLED_TTF to a
+# font file whose family is not installed opts in to one more check: attaching the file by
+# path adds its family to the session's family list.
+test_font_text = executable(
+    'wui_tk_test_font_text',
+    files('font/test_font_text.c'),
+    c_args: test_assert_args,
+    include_directories: src_inc,
+    dependencies: [wui_tk_font_dep, thread_dep, m_dep],
+    override_options: ['werror=true'],
+)
+test('wui_tk_font_text', test_font_text, timeout: 120)
+
+test_font_text_alloc = executable(
+    'wui_tk_test_font_text_alloc',
+    files('font/test_font_text_alloc.c'),
+    c_args: test_assert_args,
+    include_directories: src_inc,
+    dependencies: [wui_tk_font_dep],
+    override_options: ['werror=true'],
+)
+test('wui_tk_font_text_alloc', test_font_text_alloc)
+
 test_font_cache = executable(
     'wui_tk_test_font_cache',
     files('font/test_font_cache.c'),

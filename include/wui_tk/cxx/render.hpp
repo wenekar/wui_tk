@@ -69,6 +69,30 @@ public:
     }
     void begin_frame(float dpr) noexcept { wui_tk_font_begin_frame(m_session, dpr); }
 
+    wui_tk_status get_text_metrics(
+        const wui_tk_font_text_style *style, wui_tk_font_text_metrics &ametrics) noexcept {
+        return wui_tk_font_get_text_metrics(m_session, style, &ametrics);
+    }
+    wui_tk_status measure_text_px(const wui_tk_font_text_style *style, std::string_view text,
+                                  float wrap_width_px, wui_tk_font_text_extent &aextent) noexcept {
+        return wui_tk_font_measure_text_px(
+            m_session, style, to_str(text), wrap_width_px, &aextent);
+    }
+    wui_tk_status hit_test_text(const wui_tk_font_text_style *style, std::string_view text,
+                                float x_px, size_t &aoffset, float *acaret_x_px = nullptr) noexcept {
+        return wui_tk_font_hit_test_text(
+            m_session, style, to_str(text), x_px, &aoffset, acaret_x_px);
+    }
+    wui_tk_status get_caret_x(const wui_tk_font_text_style *style, std::string_view text,
+                              size_t offset, float &ax_px) noexcept {
+        return wui_tk_font_get_caret_x(m_session, style, to_str(text), offset, &ax_px);
+    }
+    wui_tk_status fit_text(const wui_tk_font_text_style *style, std::string_view text,
+                           float max_width_px, size_t &alen, float *awidth_px = nullptr) noexcept {
+        return wui_tk_font_fit_text(
+            m_session, style, to_str(text), max_width_px, &alen, awidth_px);
+    }
+
     wui_tk_font_session *raw() noexcept { return m_session; }
     const wui_tk_font_session *raw() const noexcept { return m_session; }
 

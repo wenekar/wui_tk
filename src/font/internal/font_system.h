@@ -83,8 +83,12 @@ typedef struct wui_tk_font_source_desc {
     uint32_t flags;
 } wui_tk_font_source_desc;
 
-/* Font query descriptor for wui_tk_font_get_metrics_desc().
- * Zero-initialized {0} selects WUI_TK_FONT_REGULAR at 13 px with weight 400. */
+/* Font query descriptor for wui_tk_font_get_metrics_desc() and the other _desc functions.
+ * Zero-initialized {0} selects WUI_TK_FONT_REGULAR at 13 px with weight 400. A nonempty
+ * family_list (a CSS font-family list) or WUI_TK_FONT_DESC_ITALIC selects a family chain
+ * that resolves the listed families through attached faces and the platform family lookup
+ * and falls back to role for code points that no listed family covers. A weight of 600 or
+ * more selects the bold variant of role (WUI_TK_FONT_BOLD or WUI_TK_FONT_MONO_BOLD). */
 typedef struct wui_tk_font_desc {
     uint32_t role;
     uint32_t weight;
@@ -94,10 +98,13 @@ typedef struct wui_tk_font_desc {
     wui_tk_str family_list;
 } wui_tk_font_desc;
 
-/* Vertical and cell metrics for one font role and logical pixel size.
- * Distances ascender_px and descender_px are non-negative distances from the baseline. */
+/* Vertical and cell metrics for one font role and logical pixel size. ascender_px and
+ * baseline_px are the distance from the line top to the baseline; face_ascender_px and
+ * descender_px are non-negative distances from the baseline to the ascender and descender
+ * lines of the primary face. */
 typedef struct wui_tk_font_metrics {
     float ascender_px;
+    float face_ascender_px;
     float descender_px;
     float line_height_px;
     float cap_height_px;
@@ -198,6 +205,52 @@ wui_tk_status wui_tk_font_get_metrics_desc(
     wui_tk_font_system *sys,
     const wui_tk_font_desc *desc,
     wui_tk_font_metrics *out_metrics);
+
+/* Measures UTF-8 text bounds for font descriptor desc like wui_tk_font_measure_text(). */
+wui_tk_status wui_tk_font_measure_text_desc(
+    wui_tk_font_system *sys,
+    const wui_tk_font_desc *desc,
+    wui_tk_str utf8,
+    float wrap_width_px,
+    wui_tk_text_bounds *out_bounds);
+
+/* Maps x_px (logical pixels from the line start) to the nearest grapheme boundary of the
+ * first line of utf8 (the bytes before the first line feed, without trailing carriage
+ * returns). Writes the boundary byte offset to *out_byte_offset and its caret X to
+ * *out_caret_x when non-NULL. Caret positions accumulate advances in logical order, and a
+ * ligature shares its advance among the grapheme clusters it covers. */
+wui_tk_status wui_tk_font_hit_test_desc(
+    wui_tk_font_system *sys,
+    const wui_tk_font_desc *desc,
+    wui_tk_str utf8,
+    float x_px,
+    size_t *out_byte_offset,
+    float *out_caret_x);
+
+/* Writes the caret X in logical pixels of the last grapheme boundary at or before
+ * byte_offset on the first line of utf8, with offsets past the line clamped to its end. */
+wui_tk_status wui_tk_font_caret_x_desc(
+    wui_tk_font_system *sys,
+    const wui_tk_font_desc *desc,
+    wui_tk_str utf8,
+    size_t byte_offset,
+    float *out_caret_x);
+
+/* Writes the byte length of the longest grapheme-aligned prefix of the first line of utf8
+ * whose width fits max_width_px, and that width to *out_width when non-NULL. */
+wui_tk_status wui_tk_font_fit_text_desc(
+    wui_tk_font_system *sys,
+    const wui_tk_font_desc *desc,
+    wui_tk_str utf8,
+    float max_width_px,
+    size_t *out_byte_len,
+    float *out_width);
+
+/* Releases every family chain of sys so that each resolves its families again on next use,
+ * forgets the code points for which system fallback found no face, and increments the epoch
+ * when a live chain existed. Call after the platform family set changes, such as after a font
+ * directory attachment. */
+void wui_tk_font_reset_family_chains(wui_tk_font_system *sys);
 
 /* Returns the distance in logical pixels from line top to the visual center of 'H' at size_px.
  * Falls back to 5x7 cap metrics when no external font face is loaded, or size_px * 0.5 when sys is NULL. */
@@ -349,7 +402,8 @@ wui_tk_status wui_tk_font_find_glyph(
     wui_tk_shaped_glyph *out_glyph);
 
 /* Discards cached placeholder/5x7 fallback glyphs across all role size buckets so missing glyphs
- * re-resolve cleanly after new fallback fonts arrive. Returns true if any entry was discarded. */
+ * re-resolve cleanly after new fallback fonts arrive, and forgets the code points for which
+ * system fallback found no face. Returns true if any glyph entry was discarded. */
 bool wui_tk_font_discard_missing_glyphs(wui_tk_font_system *sys);
 
 /* Sets the default completion callback used if wui_tk_font_start_system_scan() is later called

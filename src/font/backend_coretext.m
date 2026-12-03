@@ -138,15 +138,43 @@ static void ct_be_destroy(wui_tk_font_system *sys) {
     sys->backend_state = NULL;
 }
 
-static void *ct_be_open_memory_face(wui_tk_font_system *sys, const uint8_t *bytes, size_t len,
-                                    uint32_t face_index, wui_tk_font_source *out_meta) {
-    (void)sys;
-    if (!bytes || len == 0u) {
-        return NULL;
+static uint64_t ct_family_hash(CTFontRef font) {
+    CFStringRef name = CTFontCopyFamilyName(font);
+    if (!name) {
+        return 0u;
     }
+    char buf[WUI_TK_FONT_FAMILY_NAME_MAX];
+    uint64_t hash = 0u;
+    if (CFStringGetCString(name, buf, (CFIndex)sizeof(buf), kCFStringEncodingUTF8)) {
+        hash = wui_tk_font_family_hash(buf, strlen(buf));
+    }
+    CFRelease(name);
+    return hash;
+}
+
+/* CGFontCreateWithDataProvider() opens the first face of a font collection, so a later
+ * collection face opens through the descriptors that Core Text enumerates in collection
+ * order. */
+static CTFontRef ct_font_from_data(const uint8_t *bytes, size_t len, uint32_t collection_index) {
     CFDataRef data = CFDataCreateWithBytesNoCopy(kCFAllocatorDefault, bytes, (CFIndex)len, kCFAllocatorNull);
     if (!data) {
         return NULL;
+    }
+    CTFontRef ct_font = NULL;
+    if (collection_index > 0u) {
+        if (@available(macOS 10.13, *)) {
+            CFArrayRef descs = CTFontManagerCreateFontDescriptorsFromData(data);
+            if (descs) {
+                if ((CFIndex)collection_index < CFArrayGetCount(descs)) {
+                    CTFontDescriptorRef desc =
+                        (CTFontDescriptorRef)CFArrayGetValueAtIndex(descs, (CFIndex)collection_index);
+                    ct_font = CTFontCreateWithFontDescriptor(desc, (CGFloat)WUI_TK_FONT_REF_SIZE_PX, NULL);
+                }
+                CFRelease(descs);
+            }
+        }
+        CFRelease(data);
+        return ct_font;
     }
     CGDataProviderRef provider = CGDataProviderCreateWithCFData(data);
     CFRelease(data);
@@ -158,14 +186,25 @@ static void *ct_be_open_memory_face(wui_tk_font_system *sys, const uint8_t *byte
     if (!cg_font) {
         return NULL;
     }
-    CTFontRef ct_font = CTFontCreateWithGraphicsFont(cg_font, (CGFloat)WUI_TK_FONT_REF_SIZE_PX, NULL, NULL);
+    ct_font = CTFontCreateWithGraphicsFont(cg_font, (CGFloat)WUI_TK_FONT_REF_SIZE_PX, NULL, NULL);
     CGFontRelease(cg_font);
+    return ct_font;
+}
+
+static void *ct_be_open_memory_face(wui_tk_font_system *sys, const uint8_t *bytes, size_t len,
+                                    uint32_t face_index, wui_tk_font_source *out_meta) {
+    (void)sys;
+    if (!bytes || len == 0u) {
+        return NULL;
+    }
+    uint32_t collection_index = face_index & 0xFFFFu;
+    CTFontRef ct_font = ct_font_from_data(bytes, len, collection_index);
     if (!ct_font) {
         return NULL;
     }
 
     hb_blob_t *blob = hb_blob_create((const char *)bytes, (unsigned int)len, HB_MEMORY_MODE_READONLY, NULL, NULL);
-    hb_face_t *hb_face = blob ? hb_face_create(blob, (unsigned int)face_index) : NULL;
+    hb_face_t *hb_face = blob ? hb_face_create(blob, (unsigned int)collection_index) : NULL;
     hb_font_t *hb_font = hb_face ? hb_font_create(hb_face) : NULL;
     if (hb_font) {
         hb_ot_font_set_funcs(hb_font);
@@ -181,6 +220,7 @@ static void *ct_be_open_memory_face(wui_tk_font_system *sys, const uint8_t *byte
 
     if (out_meta) {
         ct_read_table_metrics(ct_font, hb_face, out_meta);
+        out_meta->family_hash = ct_family_hash(ct_font);
     }
 
     wui_tk_ct_face *bf = (wui_tk_ct_face *)calloc(1u, sizeof(*bf));
@@ -272,7 +312,6 @@ static bool ct_be_shape_run(wui_tk_font_system *sys, void *be_face, const uint32
 static bool ct_be_rasterize_glyph(wui_tk_font_system *sys, void *be_face, uint32_t glyph_index,
                                   float scale_x, float scale_y, uint8_t phase,
                                   uint32_t style_flags, wui_tk_raster_bitmap *out_bm) {
-    (void)sys;
     (void)style_flags;
     wui_tk_ct_face *bf = (wui_tk_ct_face *)be_face;
     if (!bf || !bf->ct_font || glyph_index == 0u || !out_bm) {
@@ -307,13 +346,50 @@ static bool ct_be_rasterize_glyph(wui_tk_font_system *sys, void *be_face, uint32
     uint32_t w = (uint32_t)(right - left);
     uint32_t h = (uint32_t)(top - bottom);
 
-    if (!wui_tk_raster_bitmap_alloc(out_bm, w, h, false)) {
+    /* Color glyphs (sbix bitmaps, COLR layers) draw into a premultiplied RGBA context and
+     * enter the atlas as straight-alpha RGBA8; without an RGBA8 atlas they keep their
+     * coverage as grayscale. */
+    bool color = (CTFontGetSymbolicTraits(scaled_font) & kCTFontTraitColorGlyphs) != 0 &&
+                 sys && sys->atlas.enable_rgba8;
+    if (!wui_tk_raster_bitmap_alloc(out_bm, w, h, color)) {
         CFRelease(scaled_font);
         return false;
     }
     out_bm->left = left;
     out_bm->top = top;
     out_bm->advance_x_px = (float)adv.width * (scale_x / scale_y);
+
+    if (color) {
+        CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
+        CGContextRef cctx = CGBitmapContextCreate(
+            out_bm->rgba8, w, h, 8, (size_t)w * 4u, rgb,
+            (CGBitmapInfo)kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+        CGColorSpaceRelease(rgb);
+        if (!cctx) {
+            CFRelease(scaled_font);
+            return false;
+        }
+        CGContextSetAllowsAntialiasing(cctx, true);
+        CGContextSetShouldAntialias(cctx, true);
+        CGContextSetRGBFillColor(cctx, 1.0, 1.0, 1.0, 1.0);
+        CGPoint cpt = CGPointMake(-(CGFloat)left + subpx, -(CGFloat)bottom);
+        CTFontDrawGlyphs(scaled_font, &gid, &cpt, 1, cctx);
+        CGContextRelease(cctx);
+        size_t pixels = (size_t)w * (size_t)h;
+        for (size_t i = 0u; i < pixels; i++) {
+            uint8_t *px = out_bm->rgba8 + i * 4u;
+            uint8_t a = px[3];
+            if (a > 0u && a < 255u) {
+                for (int c = 0; c < 3; c++) {
+                    uint32_t v = ((uint32_t)px[c] * 255u + (uint32_t)a / 2u) / (uint32_t)a;
+                    px[c] = (uint8_t)(v > 255u ? 255u : v);
+                }
+            }
+            out_bm->alpha[i] = a;
+        }
+        CFRelease(scaled_font);
+        return true;
+    }
 
     CGColorSpaceRef cs = CGColorSpaceCreateDeviceGray();
     CGContextRef ctx = CGBitmapContextCreate(out_bm->alpha, w, h, 8, w, cs, (CGBitmapInfo)kCGImageAlphaOnly);
@@ -332,20 +408,286 @@ static bool ct_be_rasterize_glyph(wui_tk_font_system *sys, void *be_face, uint32
     return true;
 }
 
-static bool ct_be_find_system_font(wui_tk_font_system *sys, uint32_t cp, uint32_t weight,
+/* Returns the index of the face whose PostScript name is ps_name inside the font collection
+ * at path, or 0 for a single-face file or an unmatched name. */
+static uint32_t ct_collection_index(const char *path, const char *ps_name) {
+    hb_blob_t *blob = hb_blob_create_from_file(path);
+    unsigned int count = blob ? hb_face_count(blob) : 0u;
+    uint32_t found = 0u;
+    for (unsigned int i = 0u; count > 1u && i < count; i++) {
+        hb_face_t *face = hb_face_create(blob, i);
+        char name[256];
+        unsigned int name_len = (unsigned int)sizeof(name);
+        unsigned int full = hb_ot_name_get_utf8(face, HB_OT_NAME_ID_POSTSCRIPT_NAME,
+                                                HB_LANGUAGE_INVALID, &name_len, name);
+        hb_face_destroy(face);
+        if (full > 0u && strcmp(name, ps_name) == 0) {
+            found = i;
+            break;
+        }
+    }
+    hb_blob_destroy(blob);
+    return found;
+}
+
+/* Writes the file path and collection face index of a font descriptor. Returns false when
+ * the font has no file URL, such as an unregistered memory font. */
+static bool ct_descriptor_path(CTFontDescriptorRef desc, char *out_path, size_t out_path_cap,
+                               uint32_t *out_face_index) {
+    CFURLRef url = (CFURLRef)CTFontDescriptorCopyAttribute(desc, kCTFontURLAttribute);
+    if (!url) {
+        return false;
+    }
+    bool ok = CFURLGetFileSystemRepresentation(url, true, (UInt8 *)out_path, (CFIndex)out_path_cap);
+    CFRelease(url);
+    if (!ok) {
+        out_path[0] = '\0';
+        return false;
+    }
+    *out_face_index = 0u;
+    CFStringRef ps = (CFStringRef)CTFontDescriptorCopyAttribute(desc, kCTFontNameAttribute);
+    if (ps) {
+        char ps_name[256];
+        if (CFStringGetCString(ps, ps_name, (CFIndex)sizeof(ps_name), kCFStringEncodingUTF8)) {
+            *out_face_index = ct_collection_index(out_path, ps_name);
+        }
+        CFRelease(ps);
+    }
+    return true;
+}
+
+static CTFontSymbolicTraits ct_traits_for(uint32_t weight, bool italic) {
+    CTFontSymbolicTraits traits = 0;
+    if (weight >= 600u) {
+        traits |= kCTFontTraitBold;
+    }
+    if (italic) {
+        traits |= kCTFontTraitItalic;
+    }
+    return traits;
+}
+
+/* Writes the file of font, or of its bold or italic variant when one exists. */
+static bool ct_font_path_with_traits(CTFontRef font, uint32_t weight, bool italic,
+                                     char *out_path, size_t out_path_cap, uint32_t *out_face_index) {
+    CTFontSymbolicTraits traits = ct_traits_for(weight, italic);
+    CTFontRef styled = traits != 0
+        ? CTFontCreateCopyWithSymbolicTraits(font, 0.0, NULL, traits, kCTFontTraitBold | kCTFontTraitItalic)
+        : NULL;
+    CTFontDescriptorRef desc = CTFontCopyFontDescriptor(styled ? styled : font);
+    bool ok = desc && ct_descriptor_path(desc, out_path, out_path_cap, out_face_index);
+    if (desc) {
+        CFRelease(desc);
+    }
+    if (styled) {
+        CFRelease(styled);
+    }
+    return ok;
+}
+
+/* Converts a CSS weight to the Core Text weight trait scale [-1, 1] with the values of the
+ * NSFontWeight constants (ultralight -0.8 through black 0.62). */
+static double ct_weight_trait_from_css(uint32_t css_weight) {
+    static const double k_map[][2] = {
+        { 0.0, -1.0 }, { 100.0, -0.8 }, { 200.0, -0.6 }, { 300.0, -0.4 }, { 400.0, 0.0 },
+        { 500.0, 0.23 }, { 600.0, 0.3 }, { 700.0, 0.4 }, { 800.0, 0.56 }, { 900.0, 0.62 },
+        { 1000.0, 0.7 }
+    };
+    double w = css_weight > 1000u ? 1000.0 : (double)css_weight;
+    for (size_t i = 1u; i < sizeof(k_map) / sizeof(k_map[0]); i++) {
+        if (w <= k_map[i][0]) {
+            double t = (w - k_map[i - 1u][0]) / (k_map[i][0] - k_map[i - 1u][0]);
+            return k_map[i - 1u][1] + t * (k_map[i][1] - k_map[i - 1u][1]);
+        }
+    }
+    return 0.7;
+}
+
+static const char *ct_generic_family(wui_tk_font_generic generic) {
+    switch (generic) {
+    case WUI_TK_FONT_GENERIC_SERIF:
+        return "Times";
+    case WUI_TK_FONT_GENERIC_SANS_SERIF:
+        return "Helvetica";
+    case WUI_TK_FONT_GENERIC_MONOSPACE:
+        return "Menlo";
+    case WUI_TK_FONT_GENERIC_CURSIVE:
+        return "Apple Chancery";
+    case WUI_TK_FONT_GENERIC_FANTASY:
+        return "Papyrus";
+    case WUI_TK_FONT_GENERIC_EMOJI:
+        return "Apple Color Emoji";
+    case WUI_TK_FONT_GENERIC_MATH:
+        return "STIX Two Math";
+    case WUI_TK_FONT_GENERIC_SYSTEM_UI:
+    case WUI_TK_FONT_GENERIC_NONE:
+    default:
+        return NULL;
+    }
+}
+
+static bool ct_be_find_family_font(wui_tk_font_system *sys, const char *family, uint32_t weight,
                                    bool italic, char *out_path, size_t out_path_cap,
                                    uint32_t *out_face_index) {
     (void)sys;
-    (void)cp;
-    (void)weight;
-    (void)italic;
     if (out_path && out_path_cap > 0u) {
         out_path[0] = '\0';
     }
     if (out_face_index) {
         *out_face_index = 0u;
     }
-    return false;
+    if (!family || family[0] == '\0' || !out_path || out_path_cap == 0u || !out_face_index) {
+        return false;
+    }
+    wui_tk_font_generic generic = wui_tk_font_css_generic(family);
+    if (generic == WUI_TK_FONT_GENERIC_SYSTEM_UI) {
+        CTFontRef ui = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, 0.0, NULL);
+        if (!ui) {
+            return false;
+        }
+        bool ok = ct_font_path_with_traits(ui, weight, italic, out_path, out_path_cap, out_face_index);
+        CFRelease(ui);
+        return ok;
+    }
+    const char *name = ct_generic_family(generic);
+    if (!name) {
+        name = family;
+    }
+    CFStringRef cf_name = CFStringCreateWithCString(kCFAllocatorDefault, name, kCFStringEncodingUTF8);
+    if (!cf_name) {
+        return false;
+    }
+    const void *keys[] = { kCTFontFamilyNameAttribute };
+    const void *values[] = { cf_name };
+    CFDictionaryRef attrs = CFDictionaryCreate(kCFAllocatorDefault, keys, values, 1,
+        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFRelease(cf_name);
+    if (!attrs) {
+        return false;
+    }
+    CTFontDescriptorRef query = CTFontDescriptorCreateWithAttributes(attrs);
+    CFRelease(attrs);
+    if (!query) {
+        return false;
+    }
+    CFSetRef mandatory = CFSetCreate(kCFAllocatorDefault, keys, 1, &kCFTypeSetCallBacks);
+    CFArrayRef matches = CTFontDescriptorCreateMatchingFontDescriptors(query, mandatory);
+    CFRelease(query);
+    if (mandatory) {
+        CFRelease(mandatory);
+    }
+    if (!matches) {
+        return false;
+    }
+    /* Core Text returns every face of the family; the face that matches the slant first and
+     * the weight second wins, as in CSS font matching. A face of another family (a fuzzy
+     * match) never wins. */
+    uint64_t want = wui_tk_font_family_hash(name, strlen(name));
+    double target = ct_weight_trait_from_css(weight);
+    CTFontDescriptorRef best = NULL;
+    double best_score = 0.0;
+    CFIndex count = CFArrayGetCount(matches);
+    for (CFIndex i = 0; i < count; i++) {
+        CTFontDescriptorRef desc = (CTFontDescriptorRef)CFArrayGetValueAtIndex(matches, i);
+        CFStringRef fam = (CFStringRef)CTFontDescriptorCopyAttribute(desc, kCTFontFamilyNameAttribute);
+        bool same_family = false;
+        if (fam) {
+            char buf[WUI_TK_FONT_FAMILY_NAME_MAX];
+            same_family = CFStringGetCString(fam, buf, (CFIndex)sizeof(buf), kCFStringEncodingUTF8) &&
+                          wui_tk_font_family_hash(buf, strlen(buf)) == want;
+            CFRelease(fam);
+        }
+        if (!same_family) {
+            continue;
+        }
+        double w = 0.0;
+        uint32_t symbolic = 0u;
+        CFDictionaryRef traits = (CFDictionaryRef)CTFontDescriptorCopyAttribute(desc, kCTFontTraitsAttribute);
+        if (traits) {
+            CFNumberRef wn = (CFNumberRef)CFDictionaryGetValue(traits, kCTFontWeightTrait);
+            CFNumberRef sn = (CFNumberRef)CFDictionaryGetValue(traits, kCTFontSymbolicTrait);
+            if (wn) {
+                CFNumberGetValue(wn, kCFNumberDoubleType, &w);
+            }
+            if (sn) {
+                CFNumberGetValue(sn, kCFNumberSInt32Type, &symbolic);
+            }
+            CFRelease(traits);
+        }
+        bool face_italic = (symbolic & kCTFontTraitItalic) != 0u;
+        double score = fabs(w - target) + (face_italic != italic ? 10.0 : 0.0);
+        if (!best || score < best_score) {
+            best = desc;
+            best_score = score;
+        }
+    }
+    bool ok = best && ct_descriptor_path(best, out_path, out_path_cap, out_face_index);
+    CFRelease(matches);
+    return ok;
+}
+
+static bool ct_be_find_system_font(wui_tk_font_system *sys, uint32_t cp, uint32_t weight,
+                                   bool italic, char *out_path, size_t out_path_cap,
+                                   uint32_t *out_face_index) {
+    (void)sys;
+    if (out_path && out_path_cap > 0u) {
+        out_path[0] = '\0';
+    }
+    if (out_face_index) {
+        *out_face_index = 0u;
+    }
+    if (!out_path || out_path_cap == 0u || !out_face_index) {
+        return false;
+    }
+    UniChar chars[2] = { 0, 0 };
+    CFIndex count = 0;
+    if (cp < 0x10000u) {
+        if (cp >= 0xD800u && cp <= 0xDFFFu) {
+            return false;
+        }
+        chars[0] = (UniChar)cp;
+        count = 1;
+    } else if (cp <= 0x10FFFFu) {
+        uint32_t value = cp - 0x10000u;
+        chars[0] = (UniChar)(0xD800u + (value >> 10));
+        chars[1] = (UniChar)(0xDC00u + (value & 0x3FFu));
+        count = 2;
+    } else {
+        return false;
+    }
+    CTFontRef base = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, (CGFloat)WUI_TK_FONT_REF_SIZE_PX, NULL);
+    if (!base) {
+        return false;
+    }
+    CTFontSymbolicTraits traits = ct_traits_for(weight, italic);
+    if (traits != 0) {
+        CTFontRef styled = CTFontCreateCopyWithSymbolicTraits(base, 0.0, NULL, traits,
+                                                              kCTFontTraitBold | kCTFontTraitItalic);
+        if (styled) {
+            CFRelease(base);
+            base = styled;
+        }
+    }
+    CFStringRef string = CFStringCreateWithCharacters(kCFAllocatorDefault, chars, count);
+    CTFontRef matched = string ? CTFontCreateForString(base, string, CFRangeMake(0, count)) : NULL;
+    if (string) {
+        CFRelease(string);
+    }
+    CFRelease(base);
+    if (!matched) {
+        return false;
+    }
+    bool ok = false;
+    CGGlyph gids[2] = { 0, 0 };
+    if (CTFontGetGlyphsForCharacters(matched, chars, gids, count) && gids[0] != 0) {
+        CTFontDescriptorRef desc = CTFontCopyFontDescriptor(matched);
+        if (desc) {
+            ok = ct_descriptor_path(desc, out_path, out_path_cap, out_face_index);
+            CFRelease(desc);
+        }
+    }
+    CFRelease(matched);
+    return ok;
 }
 
 static const wui_tk_font_backend g_wui_tk_ct_backend = {
@@ -359,7 +701,8 @@ static const wui_tk_font_backend g_wui_tk_ct_backend = {
     ct_be_rasterize_glyph,
     ct_be_find_system_font,
     NULL, /* detect_aa_mode */
-    NULL  /* warmup_system_fonts */
+    NULL, /* warmup_system_fonts */
+    ct_be_find_family_font
 };
 
 const wui_tk_font_backend *wui_tk_font_coretext_backend(void) {

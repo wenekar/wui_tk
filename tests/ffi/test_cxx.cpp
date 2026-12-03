@@ -178,6 +178,26 @@ static void test_v002_cxx_bindings(void) {
     uint64_t font_epoch = 0u;
     assert(moved_fonts.get_epoch(font_epoch) == WUI_TK_OK && font_epoch >= 1u);
     moved_fonts.begin_frame(1.0f);
+    {
+        wui_tk_font_text_style text_style{};
+        text_style.size_px = 13.0f;
+        wui_tk_font_text_metrics text_metrics{};
+        assert(moved_fonts.get_text_metrics(&text_style, text_metrics) == WUI_TK_OK);
+        assert(text_metrics.line_height_px == 13.0f);
+        wui_tk_font_text_extent extent{};
+        assert(moved_fonts.measure_text_px(&text_style, "caret", 0.0f, extent) == WUI_TK_OK);
+        assert(extent.width_px > 0.0f && extent.line_count == 1u);
+        size_t offset = 0u;
+        assert(moved_fonts.hit_test_text(&text_style, "caret", extent.width_px + 1.0f, offset) ==
+               WUI_TK_OK);
+        assert(offset == 5u);
+        float caret_x = 0.0f;
+        assert(moved_fonts.get_caret_x(&text_style, "caret", 5u, caret_x) == WUI_TK_OK);
+        assert(caret_x == extent.width_px);
+        size_t fit_len = 0u;
+        assert(moved_fonts.fit_text(&text_style, "caret", caret_x, fit_len) == WUI_TK_OK);
+        assert(fit_len == 5u);
+    }
 
     wui_tk::CenteringAudit ca;
     assert(wui_tk::audit::centering(ui_scene.raw(), 1.0f, ca) == WUI_TK_OK);

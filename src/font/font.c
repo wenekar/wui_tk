@@ -49,6 +49,48 @@ static bool codepoint_is_excluded(const wui_tk_font_source *src, uint32_t cp) {
     return false;
 }
 
+static wui_tk_font_dyn_chain *font_dyn_at(wui_tk_font_system *sys, uint32_t chain) {
+    if (!sys || !sys->dyn_chains || chain < WUI_TK_FONT_ROLE_COUNT ||
+        chain >= WUI_TK_FONT_CHAIN_COUNT) {
+        return NULL;
+    }
+    wui_tk_font_dyn_chain *d = &sys->dyn_chains[chain - WUI_TK_FONT_ROLE_COUNT];
+    return d->live ? d : NULL;
+}
+
+static const wui_tk_font_dyn_chain *font_dyn_at_const(const wui_tk_font_system *sys,
+                                                      uint32_t chain) {
+    if (!sys || !sys->dyn_chains || chain < WUI_TK_FONT_ROLE_COUNT ||
+        chain >= WUI_TK_FONT_CHAIN_COUNT) {
+        return NULL;
+    }
+    const wui_tk_font_dyn_chain *d = &sys->dyn_chains[chain - WUI_TK_FONT_ROLE_COUNT];
+    return d->live ? d : NULL;
+}
+
+static wui_tk_role_chain *font_chain_at(wui_tk_font_system *sys, uint32_t chain) {
+    if (!sys) {
+        return NULL;
+    }
+    if (chain < WUI_TK_FONT_ROLE_COUNT) {
+        return &sys->roles[chain];
+    }
+    wui_tk_font_dyn_chain *d = font_dyn_at(sys, chain);
+    return d ? &d->chain : NULL;
+}
+
+static const wui_tk_role_chain *font_chain_at_const(const wui_tk_font_system *sys,
+                                                    uint32_t chain) {
+    if (!sys) {
+        return NULL;
+    }
+    if (chain < WUI_TK_FONT_ROLE_COUNT) {
+        return &sys->roles[chain];
+    }
+    const wui_tk_font_dyn_chain *d = font_dyn_at_const(sys, chain);
+    return d ? &d->chain : NULL;
+}
+
 static uint32_t role_primary_source(const wui_tk_font_system *sys, uint32_t role) {
     if (!sys || role >= WUI_TK_FONT_ROLE_COUNT) {
         return 0u;
@@ -74,6 +116,69 @@ static uint32_t role_primary_source(const wui_tk_font_system *sys, uint32_t role
     return 0u;
 }
 
+/* A family chain measures with its first resolved family face and, when no listed family
+ * resolved, with the primary face of its fallback role. */
+static uint32_t chain_primary_source(const wui_tk_font_system *sys, uint32_t chain) {
+    if (chain < WUI_TK_FONT_ROLE_COUNT) {
+        return role_primary_source(sys, chain);
+    }
+    const wui_tk_font_dyn_chain *d = font_dyn_at_const(sys, chain);
+    if (!d) {
+        return 0u;
+    }
+    if (d->chain.source_count > 0u) {
+        return d->chain.source_indices[0];
+    }
+    return role_primary_source(sys, d->fallback_role);
+}
+
+/* Role faces that serve a family chain keep the size relation of their own role, so a merged
+ * icon face scales against the role's primary face rather than against the family face. */
+static uint32_t chain_scale_role(const wui_tk_font_system *sys, uint32_t chain,
+                                 const wui_tk_font_source *src) {
+    if (chain < WUI_TK_FONT_ROLE_COUNT) {
+        return chain;
+    }
+    const wui_tk_font_dyn_chain *d = font_dyn_at_const(sys, chain);
+    if (!d) {
+        return (uint32_t)WUI_TK_FONT_REGULAR;
+    }
+    return (src && src->is_dynamic) ? chain : d->fallback_role;
+}
+
+static bool chain_has_explicit_faces(const wui_tk_font_system *sys, uint32_t chain) {
+    if (chain < WUI_TK_FONT_ROLE_COUNT) {
+        return sys->roles[chain].source_count > 0u;
+    }
+    const wui_tk_font_dyn_chain *d = font_dyn_at_const(sys, chain);
+    return d && (d->chain.source_count > 0u || sys->roles[d->fallback_role].source_count > 0u);
+}
+
+/* Returns the synthetic style bits (WUI_TK_GRID_BOLD, WUI_TK_GRID_ITALIC) that a family chain
+ * applies to glyphs of source_idx: an oblique slant for an italic request on an upright face,
+ * and emboldening for a bold request on a family face lighter than 600. Role chains, the 5x7
+ * font, and line-centered icon glyphs never synthesize. */
+static uint32_t chain_synth_bits(const wui_tk_font_system *sys, uint32_t chain,
+                                 uint32_t source_idx, bool center_on_line) {
+    if (chain < WUI_TK_FONT_ROLE_COUNT || source_idx == 0u || center_on_line ||
+        source_idx > sys->source_count) {
+        return 0u;
+    }
+    const wui_tk_font_dyn_chain *d = font_dyn_at_const(sys, chain);
+    const wui_tk_font_source *src = &sys->sources[source_idx - 1u];
+    if (!d || !src->live) {
+        return 0u;
+    }
+    uint32_t bits = 0u;
+    if (d->italic && !src->is_italic) {
+        bits |= (uint32_t)WUI_TK_GRID_ITALIC;
+    }
+    if (src->is_dynamic && d->weight >= 600u && src->weight < 600u) {
+        bits |= (uint32_t)WUI_TK_GRID_BOLD;
+    }
+    return bits;
+}
+
 static float snap_device_px(float v, float dpr) {
     float eff_dpr = clamp_dpr(dpr);
     return rintf(v * eff_dpr) / eff_dpr;
@@ -85,7 +190,7 @@ float wui_tk_font_unit_scale(const wui_tk_font_system *sys, uint32_t role,
         return 0.0f;
     }
     float size = scaled_size_px > 0.0f ? scaled_size_px : WUI_TK_FONT_DEFAULT_SIZE_PX;
-    uint32_t primary_idx = role_primary_source(sys, role);
+    uint32_t primary_idx = chain_primary_source(sys, chain_scale_role(sys, role, src));
     if (primary_idx > 0u && primary_idx <= sys->source_count) {
         const wui_tk_font_source *primary = &sys->sources[primary_idx - 1u];
         if ((src->flags & WUI_TK_FONT_SOURCE_MERGE) != 0u &&
@@ -126,6 +231,7 @@ void wui_tk_font5x7_metrics(float size_px, float dpr, wui_tk_font_metrics *out_m
     out_metrics->cap_height_px = cap_h;
     out_metrics->baseline_px = baseline;
     out_metrics->ascender_px = baseline;
+    out_metrics->face_ascender_px = baseline;
     out_metrics->descender_px = eff_size - baseline > 0.0f ? (eff_size - baseline) : 0.0f;
     out_metrics->cap_center_px = baseline - cap_h * 0.5f;
 }
@@ -402,7 +508,7 @@ const wui_tk_baked_glyph *wui_tk_font_bake_glyph_locked(
         return bucket_insert_glyph(bucket, &entry);
     }
 
-    uint32_t primary_idx = role_primary_source(sys, role);
+    uint32_t primary_idx = chain_primary_source(sys, chain_scale_role(sys, role, src));
     float primary_base = (primary_idx > 0u && primary_idx <= sys->source_count)
         ? sys->sources[primary_idx - 1u].base_size_px
         : WUI_TK_FONT_DEFAULT_SIZE_PX;
@@ -436,7 +542,8 @@ const wui_tk_baked_glyph *wui_tk_font_bake_glyph_locked(
 }
 
 wui_tk_size_bucket *wui_tk_font_ensure_bucket_locked(wui_tk_font_system *sys, uint32_t role, float size_px) {
-    if (!sys || role >= WUI_TK_FONT_ROLE_COUNT) {
+    wui_tk_role_chain *chain = font_chain_at(sys, role);
+    if (!chain) {
         return NULL;
     }
     float eff_size = size_px > 0.0f ? size_px : WUI_TK_FONT_DEFAULT_SIZE_PX;
@@ -445,7 +552,6 @@ wui_tk_size_bucket *wui_tk_font_ensure_bucket_locked(wui_tk_font_system *sys, ui
         size_key = 16;
     }
 
-    wui_tk_role_chain *chain = &sys->roles[role];
     for (uint32_t i = 0u; i < chain->bucket_count; i++) {
         if (chain->buckets[i].size_key == size_key) {
             return &chain->buckets[i];
@@ -460,7 +566,7 @@ wui_tk_size_bucket *wui_tk_font_ensure_bucket_locked(wui_tk_font_system *sys, ui
     bucket->size_key = size_key;
     bucket->scaled_size_px = (float)size_key / 16.0f;
 
-    uint32_t primary_idx = role_primary_source(sys, role);
+    uint32_t primary_idx = chain_primary_source(sys, role);
     if (primary_idx == 0u || primary_idx > sys->source_count) {
         wui_tk_font5x7_metrics(bucket->scaled_size_px, sys->dpr, &bucket->metrics);
         bucket->primary_baseline = bucket->metrics.baseline_px;
@@ -485,6 +591,7 @@ wui_tk_size_bucket *wui_tk_font_ensure_bucket_locked(wui_tk_font_system *sys, ui
     float eff_dpr = clamp_dpr(sys->dpr);
     float unit_scale = wui_tk_font_unit_scale(sys, role, primary, bucket->scaled_size_px);
     float ascent = ceilf((float)primary->hhea_ascender * unit_scale * eff_dpr) / eff_dpr;
+    float face_ascent = ascent;
     float cap_px = primary->cap_height_units * unit_scale;
     if (cap_px > 0.0f) {
         ascent = floorf(((bucket->scaled_size_px + cap_px) * 0.5f) * eff_dpr + 0.5f) / eff_dpr;
@@ -537,6 +644,7 @@ wui_tk_size_bucket *wui_tk_font_ensure_bucket_locked(wui_tk_font_system *sys, ui
     }
 
     bucket->metrics.ascender_px = bucket->primary_baseline;
+    bucket->metrics.face_ascender_px = face_ascent;
     bucket->metrics.descender_px = desc_px;
     bucket->metrics.line_height_px = bucket->scaled_size_px;
     bucket->metrics.cap_height_px = bucket->cap_bottom_offset - bucket->cap_top_offset;
@@ -1123,6 +1231,7 @@ static wui_tk_status font_acquire_shared_face_locked(
     sf->hhea_descender = meta.hhea_descender;
     sf->weight = meta.weight;
     sf->cap_height_units = meta.cap_height_units;
+    sf->family_hash = meta.family_hash;
     sf->is_italic = meta.is_italic;
     sf->refcount = 1u;
     sf->next = sys->shared_faces_head;
@@ -1144,6 +1253,7 @@ static void font_source_bind_face(wui_tk_font_source *src, wui_tk_font_blob *blo
     src->hhea_descender = sf->hhea_descender;
     src->weight = sf->weight;
     src->cap_height_units = sf->cap_height_units;
+    src->family_hash = sf->family_hash;
     src->is_italic = sf->is_italic;
 }
 
@@ -1162,6 +1272,38 @@ static bool add_source_to_chain(wui_tk_role_chain *chain, uint32_t source_idx, b
     return true;
 }
 
+static uint64_t font_fallback_miss_key(uint32_t cp, uint32_t weight, bool italic) {
+    uint64_t w = weight > 0xFFFFu ? 0xFFFFu : weight;
+    return (UINT64_C(1) << 63) | ((uint64_t)cp << 17) | (w << 1) | (italic ? 1u : 0u);
+}
+
+static uint64_t *font_fallback_miss_slot(wui_tk_font_system *sys, uint64_t key) {
+    uint32_t idx = (uint32_t)((key * WUI_TK_HASH64_BASIS) >> 32) &
+                   (WUI_TK_FONT_FALLBACK_MISS_SLOTS - 1u);
+    return &sys->fallback_misses[idx];
+}
+
+/* Records a fallback lookup that failed for a reason that repeats on every attempt. An
+ * allocation failure is not recorded, so a later layout retries it. */
+static void font_record_fallback_miss_locked(wui_tk_font_system *sys, uint64_t key,
+                                             wui_tk_status reason) {
+    if (reason == WUI_TK_ERR_OUT_OF_MEMORY) {
+        return;
+    }
+    uint64_t *slot = font_fallback_miss_slot(sys, key);
+    if (*slot == 0u) {
+        sys->fallback_miss_count++;
+    }
+    *slot = key;
+}
+
+static void font_clear_fallback_misses_locked(wui_tk_font_system *sys) {
+    if (sys->fallback_miss_count > 0u) {
+        memset(sys->fallback_misses, 0, sizeof(sys->fallback_misses));
+        sys->fallback_miss_count = 0u;
+    }
+}
+
 static uint32_t open_system_fallback_source_locked(wui_tk_font_system *sys, uint32_t role,
                                                   uint32_t cp, uint32_t weight, bool italic) {
     if ((sys->sys_flags & WUI_TK_FONT_SYS_DISABLE_SYSTEM_FONTS) != 0u) {
@@ -1170,21 +1312,30 @@ static uint32_t open_system_fallback_source_locked(wui_tk_font_system *sys, uint
     if (!sys->backend || !sys->backend->find_system_font || !sys->backend->open_memory_face) {
         return 0u;
     }
+    uint64_t miss_key = font_fallback_miss_key(cp, weight, italic);
+    if (*font_fallback_miss_slot(sys, miss_key) == miss_key) {
+        return 0u;
+    }
 
     char path_buf[4096];
     uint32_t face_index = 0u;
     if (!sys->backend->find_system_font(sys, cp, weight, italic, path_buf, sizeof(path_buf), &face_index)) {
+        font_record_fallback_miss_locked(sys, miss_key, WUI_TK_ERR_NOT_FOUND);
         return 0u;
     }
 
     wui_tk_font_blob *blob = NULL;
-    if (font_acquire_file_blob_locked(sys, path_buf, &blob) != WUI_TK_OK) {
+    wui_tk_status st = font_acquire_file_blob_locked(sys, path_buf, &blob);
+    if (st != WUI_TK_OK) {
+        font_record_fallback_miss_locked(sys, miss_key, st);
         return 0u;
     }
 
     wui_tk_font_shared_face *sf = NULL;
-    if (font_acquire_shared_face_locked(sys, blob, face_index, &sf) != WUI_TK_OK) {
+    st = font_acquire_shared_face_locked(sys, blob, face_index, &sf);
+    if (st != WUI_TK_OK) {
         font_blob_release_locked(sys, blob);
+        font_record_fallback_miss_locked(sys, miss_key, st);
         return 0u;
     }
 
@@ -1220,10 +1371,10 @@ static uint32_t open_system_fallback_source_locked(wui_tk_font_system *sys, uint
 
 static uint32_t check_chain_for_cp(const wui_tk_font_system *sys, uint32_t role, uint32_t cp,
                                    bool check_sys) {
-    if (!sys || role >= WUI_TK_FONT_ROLE_COUNT || !sys->backend || !sys->backend->nominal_glyph) {
+    const wui_tk_role_chain *chain = font_chain_at_const(sys, role);
+    if (!chain || !sys->backend || !sys->backend->nominal_glyph) {
         return 0u;
     }
-    const wui_tk_role_chain *chain = &sys->roles[role];
     const uint32_t *list = check_sys ? chain->sys_indices : chain->source_indices;
     uint32_t count = check_sys ? chain->sys_count : chain->source_count;
 
@@ -1248,8 +1399,25 @@ static uint32_t check_chain_for_cp(const wui_tk_font_system *sys, uint32_t role,
 
 uint32_t wui_tk_font_resolve_source_locked(wui_tk_font_system *sys, uint32_t role,
                                            uint32_t cp, uint32_t style_flags) {
-    if (!sys || role >= WUI_TK_FONT_ROLE_COUNT) {
+    if (!sys) {
         return 0u;
+    }
+    if (role >= WUI_TK_FONT_ROLE_COUNT) {
+        const wui_tk_font_dyn_chain *d = font_dyn_at_const(sys, role);
+        if (!d) {
+            return 0u;
+        }
+        if (wui_tk_icon_is_pua(cp)) {
+            uint32_t icon_found = check_chain_for_cp(sys, WUI_TK_FONT_ICON, cp, false);
+            if (icon_found != 0u) {
+                return icon_found;
+            }
+        }
+        uint32_t family_found = check_chain_for_cp(sys, role, cp, false);
+        if (family_found != 0u) {
+            return family_found;
+        }
+        return wui_tk_font_resolve_source_locked(sys, d->fallback_role, cp, style_flags);
     }
 
     /* Route Private Use Area icon code points to WUI_TK_FONT_ICON first so primary UI fonts
@@ -1324,7 +1492,492 @@ static void role_chain_destroy(wui_tk_role_chain *chain) {
     memset(chain, 0, sizeof(*chain));
 }
 
+static void font_clear_all_buckets_locked(wui_tk_font_system *sys) {
+    for (uint32_t r = 0u; r < WUI_TK_FONT_ROLE_COUNT; r++) {
+        role_chain_clear_buckets(&sys->roles[r]);
+    }
+    if (sys->dyn_chains) {
+        for (uint32_t i = 0u; i < WUI_TK_FONT_DYN_CHAIN_MAX; i++) {
+            role_chain_clear_buckets(&sys->dyn_chains[i].chain);
+        }
+    }
+}
+
+static bool font_is_space(char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
+}
+
+static char font_ascii_lower(char c) {
+    return (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
+}
+
+static bool font_ascii_ieq(const char *a, const char *b) {
+    for (;; a++, b++) {
+        if (font_ascii_lower(*a) != font_ascii_lower(*b)) {
+            return false;
+        }
+        if (*a == '\0') {
+            return true;
+        }
+    }
+}
+
+uint64_t wui_tk_font_family_hash(const char *name, size_t len) {
+    if (!name) {
+        return 0u;
+    }
+    size_t b = 0u;
+    size_t e = len;
+    while (b < e && font_is_space(name[b])) {
+        b++;
+    }
+    while (e > b && font_is_space(name[e - 1u])) {
+        e--;
+    }
+    if (b == e) {
+        return 0u;
+    }
+    uint64_t h = WUI_TK_FNV1A64_BASIS;
+    bool pending_space = false;
+    for (size_t i = b; i < e; i++) {
+        char c = name[i];
+        if (font_is_space(c)) {
+            pending_space = true;
+            continue;
+        }
+        if (pending_space) {
+            h ^= (uint64_t)(unsigned char)' ';
+            h *= WUI_TK_FNV1A64_PRIME;
+            pending_space = false;
+        }
+        h ^= (uint64_t)(unsigned char)font_ascii_lower(c);
+        h *= WUI_TK_FNV1A64_PRIME;
+    }
+    return h != 0u ? h : 1u;
+}
+
+wui_tk_font_generic wui_tk_font_css_generic(const char *family) {
+    static const struct {
+        const char *name;
+        wui_tk_font_generic generic;
+    } k_generics[] = {
+        { "serif", WUI_TK_FONT_GENERIC_SERIF },
+        { "sans-serif", WUI_TK_FONT_GENERIC_SANS_SERIF },
+        { "monospace", WUI_TK_FONT_GENERIC_MONOSPACE },
+        { "cursive", WUI_TK_FONT_GENERIC_CURSIVE },
+        { "fantasy", WUI_TK_FONT_GENERIC_FANTASY },
+        { "system-ui", WUI_TK_FONT_GENERIC_SYSTEM_UI },
+        { "ui-sans-serif", WUI_TK_FONT_GENERIC_SYSTEM_UI },
+        { "ui-rounded", WUI_TK_FONT_GENERIC_SYSTEM_UI },
+        { "ui-serif", WUI_TK_FONT_GENERIC_SERIF },
+        { "ui-monospace", WUI_TK_FONT_GENERIC_MONOSPACE },
+        { "fangsong", WUI_TK_FONT_GENERIC_SERIF },
+        { "emoji", WUI_TK_FONT_GENERIC_EMOJI },
+        { "math", WUI_TK_FONT_GENERIC_MATH },
+    };
+    if (!family) {
+        return WUI_TK_FONT_GENERIC_NONE;
+    }
+    for (size_t i = 0u; i < sizeof(k_generics) / sizeof(k_generics[0]); i++) {
+        if (font_ascii_ieq(family, k_generics[i].name)) {
+            return k_generics[i].generic;
+        }
+    }
+    return WUI_TK_FONT_GENERIC_NONE;
+}
+
+/* Separates the entries of a family chain key. A comma cannot serve: a quoted family name can
+ * contain one, so the quoted name "Foo,Bar" and the two-entry list Foo,Bar would share a key.
+ * font_family_list_next() rejects entries that contain this byte. */
+#define FONT_FAMILY_KEY_SEP '\x1f'
+
+/* Copies the next nonempty entry of the comma-separated CSS family list into name, removing
+ * quotes, trimming surrounding whitespace, and collapsing interior whitespace runs to one
+ * space, and advances *pos past the entry. Returns the entry length, 0 at the end of the
+ * list, or SIZE_MAX for an entry that does not fit name_cap - 1 bytes or that contains
+ * FONT_FAMILY_KEY_SEP. */
+static size_t font_family_list_next(wui_tk_str list, size_t *pos, char *name, size_t name_cap) {
+    const char *d = list.data;
+    size_t n = list.len;
+    size_t p = *pos;
+    while (p < n) {
+        while (p < n && (d[p] == ',' || font_is_space(d[p]))) {
+            p++;
+        }
+        if (p >= n) {
+            break;
+        }
+        char quote = '\0';
+        if (d[p] == '"' || d[p] == '\'') {
+            quote = d[p++];
+        }
+        size_t out = 0u;
+        bool rejected = false;
+        bool pending_space = false;
+        while (p < n && (quote != '\0' ? d[p] != quote : d[p] != ',')) {
+            char c = d[p++];
+            if (c == FONT_FAMILY_KEY_SEP) {
+                rejected = true;
+                continue;
+            }
+            if (font_is_space(c)) {
+                pending_space = out > 0u;
+                continue;
+            }
+            size_t need = pending_space ? 2u : 1u;
+            if (out + need >= name_cap) {
+                rejected = true;
+                continue;
+            }
+            if (pending_space) {
+                name[out++] = ' ';
+                pending_space = false;
+            }
+            name[out++] = c;
+        }
+        if (quote != '\0') {
+            while (p < n && d[p] != ',') {
+                p++;
+            }
+        }
+        if (rejected) {
+            *pos = p;
+            return SIZE_MAX;
+        }
+        if (out > 0u) {
+            name[out] = '\0';
+            *pos = p;
+            return out;
+        }
+    }
+    *pos = p;
+    return 0u;
+}
+
+/* Writes the normalized lookup key of a family list (lowercased entries joined by
+ * FONT_FAMILY_KEY_SEP) to key and the number of entries that the key covers to *out_entries.
+ * Entries past key_cap and entries that font_family_list_next() rejects are left out of both
+ * the key and the family resolution. */
+static size_t font_family_key(wui_tk_str list, char *key, size_t key_cap, uint32_t *out_entries) {
+    char name[WUI_TK_FONT_FAMILY_NAME_MAX];
+    size_t pos = 0u;
+    size_t used = 0u;
+    uint32_t entries = 0u;
+    for (;;) {
+        size_t len = font_family_list_next(list, &pos, name, sizeof(name));
+        if (len == 0u) {
+            break;
+        }
+        if (len == SIZE_MAX) {
+            continue;
+        }
+        size_t need = len + (used > 0u ? 1u : 0u);
+        if (used + need >= key_cap) {
+            break;
+        }
+        if (used > 0u) {
+            key[used++] = FONT_FAMILY_KEY_SEP;
+        }
+        for (size_t i = 0u; i < len; i++) {
+            key[used++] = font_ascii_lower(name[i]);
+        }
+        entries++;
+    }
+    if (key_cap > 0u) {
+        key[used] = '\0';
+    }
+    *out_entries = entries;
+    return used;
+}
+
+static void word_cache_purge_chain(wui_tk_word_shape_cache *cache, uint32_t chain) {
+    if (!cache) {
+        return;
+    }
+    for (uint32_t i = 0u; i < WUI_TK_WORD_CACHE_SLOTS; i++) {
+        if (cache->slots[i].glyph_count > 0u && cache->slots[i].role == (uint8_t)chain) {
+            memset(&cache->slots[i], 0, sizeof(cache->slots[i]));
+        }
+    }
+}
+
+static void font_dyn_source_unref_locked(wui_tk_font_system *sys, uint32_t idx) {
+    if (idx == 0u || idx > sys->source_count) {
+        return;
+    }
+    wui_tk_font_source *src = &sys->sources[idx - 1u];
+    if (!src->live || !src->is_dynamic) {
+        return;
+    }
+    if (src->dyn_refs > 1u) {
+        src->dyn_refs--;
+    } else {
+        font_source_release_locked(sys, src);
+    }
+}
+
+/* Dynamic sources reuse any dead slot. Role chains never resolve to a dynamic source and
+ * every chain that stored a dead slot index either released it or was reset, so no cache
+ * still keys an entry by the reused index. Appending stops at WUI_TK_FONT_SOURCE_SLOT_MAX so
+ * dynamic slot indices fit the 8-bit word cache field. */
+static wui_tk_font_source *font_alloc_dyn_source_locked(wui_tk_font_system *sys,
+                                                        uint32_t *out_slot) {
+    for (uint32_t i = 0u; i < sys->source_count; i++) {
+        if (!sys->sources[i].live) {
+            memset(&sys->sources[i], 0, sizeof(sys->sources[i]));
+            *out_slot = i + 1u;
+            return &sys->sources[i];
+        }
+    }
+    if (sys->source_count >= WUI_TK_FONT_SOURCE_SLOT_MAX ||
+        !WUI_TK_GROW(sys->sources, sys->source_cap, sys->source_count + 1u)) {
+        return NULL;
+    }
+    wui_tk_font_source *src = &sys->sources[sys->source_count];
+    memset(src, 0, sizeof(*src));
+    *out_slot = sys->source_count + 1u;
+    return src;
+}
+
+/* Returns the dynamic source of shared face sf, creating it on first use, and consumes one
+ * caller reference on blob and on sf. Returns 0 when no slot is available. */
+static uint32_t font_dyn_source_for_face_locked(wui_tk_font_system *sys, wui_tk_font_blob *blob,
+                                                wui_tk_font_shared_face *sf) {
+    for (uint32_t i = 0u; i < sys->source_count; i++) {
+        wui_tk_font_source *src = &sys->sources[i];
+        if (src->live && src->is_dynamic && src->shared_face == sf) {
+            src->dyn_refs++;
+            font_shared_face_release_locked(sys, sf);
+            font_blob_release_locked(sys, blob);
+            return i + 1u;
+        }
+    }
+    uint32_t slot = 0u;
+    wui_tk_font_source *src = font_alloc_dyn_source_locked(sys, &slot);
+    if (!src) {
+        font_shared_face_release_locked(sys, sf);
+        font_blob_release_locked(sys, blob);
+        return 0u;
+    }
+    src->slot_index = slot;
+    src->generation = sys->next_generation++;
+    if (sys->next_generation == 0u) {
+        sys->next_generation = 1u;
+    }
+    src->role = (uint32_t)WUI_TK_FONT_REGULAR;
+    src->base_size_px = WUI_TK_FONT_DEFAULT_SIZE_PX;
+    src->is_dynamic = true;
+    src->dyn_refs = 1u;
+    src->live = true;
+    font_source_bind_face(src, blob, sf);
+    if (slot > sys->source_count) {
+        sys->source_count = slot;
+    }
+    return slot;
+}
+
+/* Resolves one family name of a CSS list to a dynamic source: first among the faces that the
+ * application attached (matched by family name, then by slant and nearest weight), then
+ * through the platform family lookup. Generic families skip the attached faces. */
+static uint32_t font_dyn_source_for_family_locked(wui_tk_font_system *sys, const char *name,
+                                                  size_t len, uint32_t weight, bool italic) {
+    if (wui_tk_font_css_generic(name) == WUI_TK_FONT_GENERIC_NONE) {
+        uint64_t want = wui_tk_font_family_hash(name, len);
+        const wui_tk_font_source *best = NULL;
+        uint32_t best_score = UINT32_MAX;
+        for (uint32_t i = 0u; i < sys->source_count; i++) {
+            const wui_tk_font_source *src = &sys->sources[i];
+            if (!src->live || src->is_dynamic || src->is_system_fallback || !src->shared_face ||
+                src->family_hash != want) {
+                continue;
+            }
+            uint32_t wdist = src->weight > weight ? src->weight - weight : weight - src->weight;
+            uint32_t score = wdist + (src->is_italic != italic ? 10000u : 0u);
+            if (score < best_score) {
+                best_score = score;
+                best = src;
+            }
+        }
+        if (best) {
+            wui_tk_font_shared_face *sf = best->shared_face;
+            wui_tk_font_blob *blob = sf->blob;
+            sf->refcount++;
+            blob->refcount++;
+            return font_dyn_source_for_face_locked(sys, blob, sf);
+        }
+    }
+    if ((sys->sys_flags & WUI_TK_FONT_SYS_DISABLE_SYSTEM_FONTS) != 0u ||
+        !sys->backend || !sys->backend->find_family_font || !sys->backend->open_memory_face) {
+        return 0u;
+    }
+    char path_buf[4096];
+    uint32_t face_index = 0u;
+    if (!sys->backend->find_family_font(sys, name, weight, italic, path_buf, sizeof(path_buf),
+                                        &face_index)) {
+        return 0u;
+    }
+    wui_tk_font_blob *blob = NULL;
+    if (font_acquire_file_blob_locked(sys, path_buf, &blob) != WUI_TK_OK) {
+        return 0u;
+    }
+    wui_tk_font_shared_face *sf = NULL;
+    if (font_acquire_shared_face_locked(sys, blob, face_index, &sf) != WUI_TK_OK) {
+        font_blob_release_locked(sys, blob);
+        return 0u;
+    }
+    return font_dyn_source_for_face_locked(sys, blob, sf);
+}
+
+static void font_dyn_chain_release_locked(wui_tk_font_system *sys, uint32_t dyn_index) {
+    wui_tk_font_dyn_chain *d = &sys->dyn_chains[dyn_index];
+    if (!d->live) {
+        return;
+    }
+    word_cache_purge_chain(sys->word_cache, WUI_TK_FONT_ROLE_COUNT + dyn_index);
+    for (uint32_t k = 0u; k < d->chain.source_count; k++) {
+        font_dyn_source_unref_locked(sys, d->chain.source_indices[k]);
+    }
+    /* The chain keeps its index and bucket arrays so that a recycled chain does not
+     * reallocate them. */
+    role_chain_clear_buckets(&d->chain);
+    d->chain.source_count = 0u;
+    d->chain.sys_count = 0u;
+    d->key_hash = 0u;
+    d->key_len = 0u;
+    d->key[0] = '\0';
+    d->last_use = 0u;
+    d->live = false;
+}
+
+static void font_dyn_chains_reset_locked(wui_tk_font_system *sys) {
+    if (!sys->dyn_chains) {
+        return;
+    }
+    for (uint32_t i = 0u; i < WUI_TK_FONT_DYN_CHAIN_MAX; i++) {
+        font_dyn_chain_release_locked(sys, i);
+    }
+}
+
+static void font_dyn_chain_resolve_locked(wui_tk_font_system *sys, wui_tk_font_dyn_chain *d,
+                                          wui_tk_str list, uint32_t entries) {
+    char name[WUI_TK_FONT_FAMILY_NAME_MAX];
+    size_t pos = 0u;
+    uint32_t seen = 0u;
+    while (seen < entries && seen < WUI_TK_FONT_DYN_FAMILY_TRIES &&
+           d->chain.source_count < WUI_TK_FONT_DYN_FACE_MAX) {
+        size_t len = font_family_list_next(list, &pos, name, sizeof(name));
+        if (len == 0u) {
+            break;
+        }
+        if (len == SIZE_MAX) {
+            continue;
+        }
+        seen++;
+        uint32_t idx = font_dyn_source_for_family_locked(sys, name, len, d->weight, d->italic);
+        if (idx == 0u) {
+            continue;
+        }
+        bool dup = false;
+        for (uint32_t k = 0u; k < d->chain.source_count; k++) {
+            if (d->chain.source_indices[k] == idx) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup || !add_source_to_chain(&d->chain, idx, false)) {
+            font_dyn_source_unref_locked(sys, idx);
+        }
+    }
+}
+
+static uint32_t font_role_for_desc(const wui_tk_font_desc *desc, uint32_t weight) {
+    uint32_t role = desc->role < WUI_TK_FONT_ROLE_COUNT ? desc->role : (uint32_t)WUI_TK_FONT_REGULAR;
+    if ((desc->flags & WUI_TK_FONT_DESC_MONOSPACE) != 0u && role == WUI_TK_FONT_REGULAR) {
+        return weight >= 600u ? (uint32_t)WUI_TK_FONT_MONO_BOLD : (uint32_t)WUI_TK_FONT_MONO;
+    }
+    if (weight >= 600u && role == WUI_TK_FONT_REGULAR) {
+        return (uint32_t)WUI_TK_FONT_BOLD;
+    }
+    if (weight >= 600u && role == WUI_TK_FONT_MONO) {
+        return (uint32_t)WUI_TK_FONT_MONO_BOLD;
+    }
+    return role;
+}
+
+/* Returns the chain ID that serves desc: the role chain when desc names no family and no
+ * italic slant, or else a cached family chain, creating it and evicting the least recently
+ * used family chain on a miss. Falls back to the role chain when the chain table cannot be
+ * allocated. A hit performs no allocation. */
+static uint32_t font_chain_for_desc_locked(wui_tk_font_system *sys, const wui_tk_font_desc *desc) {
+    if (!desc) {
+        return (uint32_t)WUI_TK_FONT_REGULAR;
+    }
+    uint32_t weight = desc->weight > 0u ? (desc->weight > 1000u ? 1000u : desc->weight) : 400u;
+    bool italic = (desc->flags & WUI_TK_FONT_DESC_ITALIC) != 0u;
+    uint32_t role = font_role_for_desc(desc, weight);
+
+    char key[WUI_TK_FONT_FAMILY_KEY_MAX];
+    uint32_t entries = 0u;
+    size_t key_len = font_family_key(desc->family_list, key, sizeof(key), &entries);
+    if (key_len == 0u && !italic) {
+        return role;
+    }
+    uint64_t hash = WUI_TK_FNV1A64_BASIS;
+    for (size_t i = 0u; i < key_len; i++) {
+        hash ^= (uint64_t)(unsigned char)key[i];
+        hash *= WUI_TK_FNV1A64_PRIME;
+    }
+    hash = wui_tk_hash64_step(hash, weight);
+    hash = wui_tk_hash64_step(hash, italic ? 1u : 0u);
+    hash = wui_tk_hash64_step(hash, role);
+
+    if (sys->dyn_chains) {
+        for (uint32_t i = 0u; i < WUI_TK_FONT_DYN_CHAIN_MAX; i++) {
+            wui_tk_font_dyn_chain *d = &sys->dyn_chains[i];
+            if (d->live && d->key_hash == hash && d->key_len == (uint32_t)key_len &&
+                d->weight == weight && d->italic == italic && d->fallback_role == role &&
+                memcmp(d->key, key, key_len) == 0) {
+                d->last_use = ++sys->dyn_clock;
+                return WUI_TK_FONT_ROLE_COUNT + i;
+            }
+        }
+    } else {
+        sys->dyn_chains = (wui_tk_font_dyn_chain *)calloc(WUI_TK_FONT_DYN_CHAIN_MAX,
+                                                         sizeof(*sys->dyn_chains));
+        if (!sys->dyn_chains) {
+            return role;
+        }
+    }
+
+    uint32_t victim = 0u;
+    for (uint32_t i = 0u; i < WUI_TK_FONT_DYN_CHAIN_MAX; i++) {
+        const wui_tk_font_dyn_chain *d = &sys->dyn_chains[i];
+        if (!d->live) {
+            victim = i;
+            break;
+        }
+        if (d->last_use < sys->dyn_chains[victim].last_use) {
+            victim = i;
+        }
+    }
+    font_dyn_chain_release_locked(sys, victim);
+
+    wui_tk_font_dyn_chain *d = &sys->dyn_chains[victim];
+    memcpy(d->key, key, key_len + 1u);
+    d->key_len = (uint32_t)key_len;
+    d->key_hash = hash;
+    d->weight = weight;
+    d->italic = italic;
+    d->fallback_role = role;
+    d->last_use = ++sys->dyn_clock;
+    d->live = true;
+    font_dyn_chain_resolve_locked(sys, d, desc->family_list, entries);
+    return WUI_TK_FONT_ROLE_COUNT + victim;
+}
+
 static void clear_all_sources_locked(wui_tk_font_system *sys) {
+    font_dyn_chains_reset_locked(sys);
+    font_clear_fallback_misses_locked(sys);
     wui_tk_grid_cache_clear(sys);
     for (uint32_t r = 0u; r < WUI_TK_FONT_ROLE_COUNT; r++) {
         role_chain_clear_buckets(&sys->roles[r]);
@@ -1416,6 +2069,13 @@ void wui_tk_font_system_destroy(wui_tk_font_system *sys) {
     for (uint32_t r = 0u; r < WUI_TK_FONT_ROLE_COUNT; r++) {
         role_chain_destroy(&sys->roles[r]);
     }
+    if (sys->dyn_chains) {
+        for (uint32_t i = 0u; i < WUI_TK_FONT_DYN_CHAIN_MAX; i++) {
+            role_chain_destroy(&sys->dyn_chains[i].chain);
+        }
+        free(sys->dyn_chains);
+        sys->dyn_chains = NULL;
+    }
     free(sys->sources);
     sys->sources = NULL;
     sys->source_cap = 0u;
@@ -1426,6 +2086,7 @@ void wui_tk_font_system_destroy(wui_tk_font_system *sys) {
     free(sys->scratch_faces);
     free(sys->scratch_word);
     free(sys->scratch_glyphs);
+    free(sys->scratch_caret);
     free(sys->word_cache);
     sys->word_cache = NULL;
     wui_tk_raster_bitmap_destroy(&sys->scratch_bm);
@@ -1460,9 +2121,7 @@ void wui_tk_font_system_set_dpr(wui_tk_font_system *sys, float dpr) {
     if (fabsf(clamped - sys->dpr) > 1e-4f) {
         sys->dpr = clamped;
         wui_tk_grid_cache_clear(sys);
-        for (uint32_t r = 0u; r < WUI_TK_FONT_ROLE_COUNT; r++) {
-            role_chain_clear_buckets(&sys->roles[r]);
-        }
+        font_clear_all_buckets_locked(sys);
         wui_tk_atlas_reset(&sys->atlas);
         sys->epoch++;
     }
@@ -1485,9 +2144,7 @@ void wui_tk_font_set_hint_style(wui_tk_font_system *sys, wui_tk_font_hint_style 
     if (sys->hint_style != (uint32_t)hint) {
         sys->hint_style = (uint32_t)hint;
         wui_tk_grid_cache_clear(sys);
-        for (uint32_t r = 0u; r < WUI_TK_FONT_ROLE_COUNT; r++) {
-            role_chain_clear_buckets(&sys->roles[r]);
-        }
+        font_clear_all_buckets_locked(sys);
         wui_tk_atlas_reset(&sys->atlas);
         sys->epoch++;
     }
@@ -1502,9 +2159,7 @@ void wui_tk_font_set_aa_mode(wui_tk_font_system *sys, wui_tk_font_aa_mode aa) {
     if (sys->aa_mode != (uint32_t)aa) {
         sys->aa_mode = (uint32_t)aa;
         wui_tk_grid_cache_clear(sys);
-        for (uint32_t r = 0u; r < WUI_TK_FONT_ROLE_COUNT; r++) {
-            role_chain_clear_buckets(&sys->roles[r]);
-        }
+        font_clear_all_buckets_locked(sys);
         wui_tk_atlas_reset(&sys->atlas);
         sys->epoch++;
     }
@@ -1606,6 +2261,11 @@ static wui_tk_status font_register_blob_locked(
     sys->source_count++;
     role_chain_clear_buckets(chain);
     wui_tk_grid_cache_clear(sys);
+    /* A new face can satisfy a family that a cached family chain resolved elsewhere, and a
+     * replaced role face can serve as a family chain's fallback, so family chains resolve
+     * again on next use. */
+    font_dyn_chains_reset_locked(sys);
+    font_clear_fallback_misses_locked(sys);
     sys->epoch++;
     sys->shape_epoch++;
 
@@ -1732,13 +2392,34 @@ wui_tk_status wui_tk_font_get_metrics_desc(wui_tk_font_system *sys, const wui_tk
     if (!sys || !desc || !out_metrics) {
         return WUI_TK_ERR_INVALID_ARG;
     }
-    uint32_t role = desc->role < WUI_TK_FONT_ROLE_COUNT ? desc->role : (uint32_t)WUI_TK_FONT_REGULAR;
-    if ((desc->flags & WUI_TK_FONT_DESC_MONOSPACE) != 0u && desc->role == WUI_TK_FONT_REGULAR) {
-        role = desc->weight >= 600u ? (uint32_t)WUI_TK_FONT_MONO_BOLD : (uint32_t)WUI_TK_FONT_MONO;
-    } else if (desc->weight >= 600u && role == WUI_TK_FONT_REGULAR) {
-        role = (uint32_t)WUI_TK_FONT_BOLD;
+    wui_tk_font_mutex_lock(&sys->mutex);
+    uint32_t chain = font_chain_for_desc_locked(sys, desc);
+    wui_tk_size_bucket *bucket = wui_tk_font_ensure_bucket_locked(sys, chain, desc->size_px);
+    if (!bucket) {
+        wui_tk_font_mutex_unlock(&sys->mutex);
+        return WUI_TK_ERR_OUT_OF_MEMORY;
     }
-    return wui_tk_font_get_metrics(sys, role, desc->size_px, out_metrics);
+    *out_metrics = bucket->metrics;
+    wui_tk_font_mutex_unlock(&sys->mutex);
+    return WUI_TK_OK;
+}
+
+void wui_tk_font_reset_family_chains(wui_tk_font_system *sys) {
+    if (!sys) {
+        return;
+    }
+    wui_tk_font_mutex_lock(&sys->mutex);
+    bool any_live = false;
+    for (uint32_t i = 0u; sys->dyn_chains && i < WUI_TK_FONT_DYN_CHAIN_MAX; i++) {
+        any_live = any_live || sys->dyn_chains[i].live;
+    }
+    if (any_live) {
+        font_dyn_chains_reset_locked(sys);
+        sys->epoch++;
+    }
+    /* The platform family set that a recorded system fallback miss queried has changed. */
+    font_clear_fallback_misses_locked(sys);
+    wui_tk_font_mutex_unlock(&sys->mutex);
 }
 
 float wui_tk_font_cap_center(wui_tk_font_system *sys, uint32_t role, float size_px) {
@@ -1972,7 +2653,7 @@ static bool shape_word_range_locked(
     const uint8_t *word_bytes = (const uint8_t *)utf8.data + byte_start;
     bool cache_eligible = cp_count > 0u && cp_count <= WUI_TK_WORD_CACHE_MAX_CPS &&
                           key_len > 0u && key_len <= WUI_TK_WORD_CACHE_MAX_KEY_LEN &&
-                          role < WUI_TK_FONT_ROLE_COUNT;
+                          role < WUI_TK_FONT_CHAIN_COUNT;
     if (cache_eligible && has_cr && memchr(word_bytes, '\r', key_len) != NULL) {
         cache_eligible = false;
     }
@@ -2399,7 +3080,7 @@ static wui_tk_status font_layout_locked(
 
             if (skip_bake) {
                 if ((wt->source_idx == 0u || wt->glyph_index == 0u) &&
-                    sys->roles[role].source_count > 0u) {
+                    chain_has_explicit_faces(sys, role)) {
                     sys->has_missing_glyphs = true;
                 }
                 if (mode == LAYOUT_MEASURE_ONLY) {
@@ -2434,15 +3115,16 @@ static wui_tk_status font_layout_locked(
             float aligned_pen_x = (float)dev_int / sys->dpr;
 
             const wui_tk_baked_glyph *baked = wui_tk_font_bake_glyph_locked(
-                sys, role, bucket, wt->source_idx, wt->glyph_index,
-                wt->codepoint, 0u, phase, wt->center_on_line);
+                sys, role, bucket, wt->source_idx, wt->glyph_index, wt->codepoint,
+                chain_synth_bits(sys, role, wt->source_idx, wt->center_on_line),
+                phase, wt->center_on_line);
             if (!baked) {
                 return WUI_TK_ERR_OUT_OF_MEMORY;
             }
 
             wui_tk_shaped_glyph sg = baked->shaped;
             if ((sg.flags & (WUI_TK_GLYPH_MISSING | WUI_TK_GLYPH_FALLBACK_5X7)) != 0u &&
-                sys->roles[role].source_count > 0u) {
+                chain_has_explicit_faces(sys, role)) {
                 sys->has_missing_glyphs = true;
             }
             sg.codepoint = wt->codepoint;
@@ -2785,6 +3467,294 @@ wui_tk_status wui_tk_font_word_break(
     return WUI_TK_OK;
 }
 
+wui_tk_status wui_tk_font_measure_text_desc(
+    wui_tk_font_system *sys,
+    const wui_tk_font_desc *desc,
+    wui_tk_str utf8,
+    float wrap_width_px,
+    wui_tk_text_bounds *out_bounds) {
+    if (out_bounds) {
+        memset(out_bounds, 0, sizeof(*out_bounds));
+    }
+    if (!sys || !desc) {
+        return WUI_TK_ERR_INVALID_ARG;
+    }
+    wui_tk_font_mutex_lock(&sys->mutex);
+    uint32_t chain = font_chain_for_desc_locked(sys, desc);
+    wui_tk_status st = font_layout_locked(
+        sys, chain, desc->size_px, wui_tk_vec2f_make(0.0f, 0.0f),
+        utf8, wrap_width_px, LAYOUT_MEASURE_ONLY, NULL, 0u, NULL, out_bounds);
+    wui_tk_font_mutex_unlock(&sys->mutex);
+    return st;
+}
+
+/* Returns the bytes of utf8 before the first line feed, without trailing carriage returns. */
+static wui_tk_str font_first_line(wui_tk_str utf8) {
+    size_t nl_pos = utf8.len;
+    if (!wui_tk_str_find_char(utf8, '\n', &nl_pos)) {
+        nl_pos = utf8.len;
+    }
+    wui_tk_str line = wui_tk_str_slice(utf8, 0u, nl_pos);
+    while (line.len > 0u && line.data[line.len - 1u] == '\r') {
+        line.len--;
+    }
+    return line;
+}
+
+/* Lays out line without wrapping and fills sys->scratch_caret[0..*out_cp_count) with the
+ * logical advance that each code point adds to caret positions, in logical order. A glyph
+ * that covers several grapheme clusters, such as a ligature, shares its advance evenly among
+ * their first code points, so a caret can stop inside the ligature. */
+static wui_tk_status font_caret_layout_locked(wui_tk_font_system *sys, uint32_t chain,
+                                              float size_px, wui_tk_str line,
+                                              uint32_t *out_cp_count) {
+    *out_cp_count = 0u;
+    if (wui_tk_str_is_empty(line)) {
+        return WUI_TK_OK;
+    }
+    uint32_t glyph_count = 0u;
+    wui_tk_status st = font_layout_locked(
+        sys, chain, size_px, wui_tk_vec2f_make(0.0f, 0.0f),
+        line, 0.0f, LAYOUT_SCRATCH_METRICS, NULL, 0u, &glyph_count, NULL);
+    if (st != WUI_TK_OK) {
+        return st;
+    }
+    /* Decoding again restores the code point and byte arrays that the layout used, because
+     * glyph clusters index them. */
+    uint32_t cp_count = decode_utf8_stream_locked(sys, line, NULL);
+    if (cp_count == UINT32_MAX) {
+        return WUI_TK_ERR_OUT_OF_MEMORY;
+    }
+    if (cp_count == 0u) {
+        return WUI_TK_OK;
+    }
+    if (!WUI_TK_GROW(sys->scratch_caret, sys->scratch_caret_cap, cp_count)) {
+        return WUI_TK_ERR_OUT_OF_MEMORY;
+    }
+    wui_tk_font_caret_tmp *ct = sys->scratch_caret;
+    memset(ct, 0, (size_t)cp_count * sizeof(*ct));
+    for (uint32_t g = 0u; g < glyph_count; g++) {
+        uint32_t k = sys->scratch_glyphs[g].cluster;
+        if (k < cp_count) {
+            ct[k].advance += sys->scratch_glyphs[g].advance_x;
+            ct[k].glyphs++;
+        }
+    }
+
+    wui_tk_uax29_grapheme_state gs;
+    wui_tk_uax29_grapheme_reset(&gs, wui_tk_uax29_prop_for(sys->scratch_cps[0]));
+    ct[0].grapheme_start = true;
+    for (uint32_t k = 1u; k < cp_count; k++) {
+        wui_tk_uax29_prop cur = wui_tk_uax29_prop_for(sys->scratch_cps[k]);
+        if (wui_tk_uax29_grapheme_should_break(&gs, cur)) {
+            ct[k].grapheme_start = true;
+            wui_tk_uax29_grapheme_reset(&gs, cur);
+        } else {
+            wui_tk_uax29_grapheme_advance(&gs, cur);
+        }
+    }
+
+    uint32_t k = 0u;
+    while (k < cp_count) {
+        if (ct[k].glyphs == 0u) {
+            k++;
+            continue;
+        }
+        uint32_t end = k + 1u;
+        uint32_t starts = 1u;
+        while (end < cp_count && ct[end].glyphs == 0u) {
+            if (ct[end].grapheme_start) {
+                starts++;
+            }
+            end++;
+        }
+        if (starts > 1u) {
+            float share = ct[k].advance / (float)starts;
+            ct[k].advance = share;
+            for (uint32_t j = k + 1u; j < end; j++) {
+                if (ct[j].grapheme_start) {
+                    ct[j].advance = share;
+                }
+            }
+        }
+        k = end;
+    }
+    *out_cp_count = cp_count;
+    return WUI_TK_OK;
+}
+
+wui_tk_status wui_tk_font_caret_x_desc(
+    wui_tk_font_system *sys,
+    const wui_tk_font_desc *desc,
+    wui_tk_str utf8,
+    size_t byte_offset,
+    float *out_caret_x) {
+    if (out_caret_x) {
+        *out_caret_x = 0.0f;
+    }
+    if (!sys || !desc || !out_caret_x) {
+        return WUI_TK_ERR_INVALID_ARG;
+    }
+    wui_tk_str line = font_first_line(utf8);
+    size_t target = byte_offset < line.len ? byte_offset : line.len;
+
+    wui_tk_font_mutex_lock(&sys->mutex);
+    uint32_t chain = font_chain_for_desc_locked(sys, desc);
+    uint32_t cp_count = 0u;
+    wui_tk_status st = font_caret_layout_locked(sys, chain, desc->size_px, line, &cp_count);
+    if (st != WUI_TK_OK) {
+        wui_tk_font_mutex_unlock(&sys->mutex);
+        return st;
+    }
+    const wui_tk_font_caret_tmp *ct = sys->scratch_caret;
+    float pen = 0.0f;
+    float x = 0.0f;
+    uint32_t k = 0u;
+    for (; k < cp_count; k++) {
+        if (ct[k].grapheme_start) {
+            if ((size_t)sys->scratch_bytes[k] > target) {
+                break;
+            }
+            x = pen;
+        }
+        pen += ct[k].advance;
+    }
+    if (k == cp_count && target >= line.len) {
+        x = pen;
+    }
+    wui_tk_font_mutex_unlock(&sys->mutex);
+    *out_caret_x = x;
+    return WUI_TK_OK;
+}
+
+wui_tk_status wui_tk_font_hit_test_desc(
+    wui_tk_font_system *sys,
+    const wui_tk_font_desc *desc,
+    wui_tk_str utf8,
+    float x_px,
+    size_t *out_byte_offset,
+    float *out_caret_x) {
+    if (out_byte_offset) {
+        *out_byte_offset = 0u;
+    }
+    if (out_caret_x) {
+        *out_caret_x = 0.0f;
+    }
+    if (!sys || !desc || !out_byte_offset) {
+        return WUI_TK_ERR_INVALID_ARG;
+    }
+    wui_tk_str line = font_first_line(utf8);
+    if (wui_tk_str_is_empty(line) || !(x_px > 0.0f)) {
+        return WUI_TK_OK;
+    }
+
+    wui_tk_font_mutex_lock(&sys->mutex);
+    uint32_t chain = font_chain_for_desc_locked(sys, desc);
+    uint32_t cp_count = 0u;
+    wui_tk_status st = font_caret_layout_locked(sys, chain, desc->size_px, line, &cp_count);
+    if (st != WUI_TK_OK) {
+        wui_tk_font_mutex_unlock(&sys->mutex);
+        return st;
+    }
+    const wui_tk_font_caret_tmp *ct = sys->scratch_caret;
+    float pen = 0.0f;
+    float prev_x = 0.0f;
+    size_t prev_byte = 0u;
+    bool have_prev = false;
+    bool hit = false;
+    size_t hit_byte = line.len;
+    float hit_x = 0.0f;
+    for (uint32_t k = 0u; k < cp_count; k++) {
+        if (ct[k].grapheme_start) {
+            if (have_prev && x_px < (prev_x + pen) * 0.5f) {
+                hit = true;
+                hit_byte = prev_byte;
+                hit_x = prev_x;
+                break;
+            }
+            prev_x = pen;
+            prev_byte = (size_t)sys->scratch_bytes[k];
+            have_prev = true;
+        }
+        pen += ct[k].advance;
+    }
+    if (!hit) {
+        if (have_prev && x_px < (prev_x + pen) * 0.5f) {
+            hit_byte = prev_byte;
+            hit_x = prev_x;
+        } else {
+            hit_byte = line.len;
+            hit_x = pen;
+        }
+    }
+    wui_tk_font_mutex_unlock(&sys->mutex);
+    *out_byte_offset = hit_byte;
+    if (out_caret_x) {
+        *out_caret_x = hit_x;
+    }
+    return WUI_TK_OK;
+}
+
+wui_tk_status wui_tk_font_fit_text_desc(
+    wui_tk_font_system *sys,
+    const wui_tk_font_desc *desc,
+    wui_tk_str utf8,
+    float max_width_px,
+    size_t *out_byte_len,
+    float *out_width) {
+    if (out_byte_len) {
+        *out_byte_len = 0u;
+    }
+    if (out_width) {
+        *out_width = 0.0f;
+    }
+    if (!sys || !desc || !out_byte_len) {
+        return WUI_TK_ERR_INVALID_ARG;
+    }
+    wui_tk_str line = font_first_line(utf8);
+    if (wui_tk_str_is_empty(line) || !(max_width_px > 0.0f)) {
+        return WUI_TK_OK;
+    }
+
+    wui_tk_font_mutex_lock(&sys->mutex);
+    uint32_t chain = font_chain_for_desc_locked(sys, desc);
+    uint32_t cp_count = 0u;
+    wui_tk_status st = font_caret_layout_locked(sys, chain, desc->size_px, line, &cp_count);
+    if (st != WUI_TK_OK) {
+        wui_tk_font_mutex_unlock(&sys->mutex);
+        return st;
+    }
+    /* The tolerance absorbs float rounding, so a width that a measurement returned fits the
+     * same string again. */
+    float limit = max_width_px + 1e-3f;
+    const wui_tk_font_caret_tmp *ct = sys->scratch_caret;
+    float pen = 0.0f;
+    size_t fit_byte = 0u;
+    float fit_w = 0.0f;
+    bool exceeded = false;
+    for (uint32_t k = 0u; k < cp_count; k++) {
+        if (ct[k].grapheme_start) {
+            if (pen > limit) {
+                exceeded = true;
+                break;
+            }
+            fit_byte = (size_t)sys->scratch_bytes[k];
+            fit_w = pen;
+        }
+        pen += ct[k].advance;
+    }
+    if (!exceeded && pen <= limit) {
+        fit_byte = line.len;
+        fit_w = pen;
+    }
+    wui_tk_font_mutex_unlock(&sys->mutex);
+    *out_byte_len = fit_byte;
+    if (out_width) {
+        *out_width = fit_w;
+    }
+    return WUI_TK_OK;
+}
+
 static int32_t font_floor_i32(float v) {
     int32_t i = (int32_t)v;
     return v < (float)i ? (i - 1) : i;
@@ -3110,9 +4080,15 @@ bool wui_tk_font_discard_missing_glyphs(wui_tk_font_system *sys) {
     wui_tk_font_mutex_lock(&sys->mutex);
     bool discarded = sys->has_missing_glyphs;
     sys->has_missing_glyphs = false;
+    /* Discarded placeholders re-resolve their code points on the next layout, which must
+     * query the platform again instead of replaying a recorded miss. */
+    font_clear_fallback_misses_locked(sys);
 
-    for (uint32_t r = 0u; r < WUI_TK_FONT_ROLE_COUNT; r++) {
-        wui_tk_role_chain *chain = &sys->roles[r];
+    for (uint32_t r = 0u; r < WUI_TK_FONT_CHAIN_COUNT; r++) {
+        wui_tk_role_chain *chain = font_chain_at(sys, r);
+        if (!chain) {
+            continue;
+        }
         for (uint32_t bi = 0u; bi < chain->bucket_count; bi++) {
             wui_tk_size_bucket *b = &chain->buckets[bi];
             if (!b->glyphs || b->glyph_count == 0u) {

@@ -1,14 +1,15 @@
 /* Application font API: font session lifecycle, per-session settings, raster mode tables,
- * installed family enumeration, application font attachment, the text epoch, and frame
- * preparation. Every other font declaration is internal to wui_tk.
+ * installed family enumeration, application font attachment, the text epoch, frame
+ * preparation, and text measurement. Every other font declaration is internal to wui_tk.
  *
- * Contract: wui_tk_font_settings and wui_tk_font_attach_args support
- * zero-initialization ({0}) as the documented default. */
+ * Contract: wui_tk_font_settings, wui_tk_font_attach_args, and wui_tk_font_text_style
+ * support zero-initialization ({0}) as the documented default. */
 
 #ifndef WUI_TK_FONT_H
 #define WUI_TK_FONT_H
 
 #include "wui_tk/geom.h"
+#include "wui_tk/str.h"
 #include "wui_tk/types.h"
 
 #include <stdbool.h>
@@ -120,6 +121,62 @@ typedef struct wui_tk_font_attach_args {
     uint32_t flags;
 } wui_tk_font_attach_args;
 
+/* Text style that the session text helpers (wui_tk_font_get_text_metrics(),
+ * wui_tk_font_measure_text_px(), wui_tk_font_hit_test_text(), wui_tk_font_get_caret_x(), and
+ * wui_tk_font_fit_text()) measure with. Zero-initialized {0} selects the faces of
+ * WUI_TK_FONT_REGULAR at 13 logical pixels, weight 400, upright, at a device pixel ratio of 1.
+ * Every length that a helper takes or writes is in physical pixels. */
+typedef struct wui_tk_font_text_style {
+    /* Comma-separated CSS font-family list, such as "Inter, system-ui, sans-serif". Each
+     * family resolves to a face that the session attached (matched by family name) or to an
+     * installed face of the platform; generic families (serif, sans-serif, monospace,
+     * system-ui, and the other CSS generic keywords) resolve to platform defaults. A family
+     * that does not resolve is skipped. NULL or an empty string selects the faces of role.
+     * The helpers read the string during the call and do not retain it. */
+    const char *family;
+    /* Role whose faces serve the code points that no listed family covers. A weight of 600
+     * or more selects WUI_TK_FONT_BOLD for WUI_TK_FONT_REGULAR and WUI_TK_FONT_MONO_BOLD for
+     * WUI_TK_FONT_MONO. */
+    wui_tk_font_role role;
+    /* CSS font weight in [0, 1000]; 0 selects 400. On macOS and Windows, a variable font of
+     * an installed family opens at its default instance, so weight does not change that
+     * font's advances (docs/font-api.md, "Variable fonts"). */
+    uint32_t weight;
+    /* Selects italic faces of the listed families. A family without an italic face
+     * measures with its upright face. */
+    bool italic;
+    /* Font size (em height) in physical pixels. 0 selects 13 logical pixels. */
+    float size_px;
+    /* Physical pixels per logical pixel. 0 selects 1. Pass the ratio that the session's
+     * frames use (wui_tk_font_begin_frame()), so that metrics snap to physical pixels. */
+    float device_pixel_ratio;
+} wui_tk_font_text_style;
+
+/* Vertical metrics of a text style in physical pixels. The primary face of a style is the
+ * face of its first resolved family, or the first face of its role when no family resolves. */
+typedef struct wui_tk_font_text_metrics {
+    /* Distance from the baseline up to the ascender line of the primary face. */
+    float ascent_px;
+    /* Distance from the baseline down to the descender line of the primary face. */
+    float descent_px;
+    /* Line advance that measurement and wrapping use: the font size. */
+    float line_height_px;
+    /* Distance from the line top to the vertical center of capital letters. */
+    float cap_center_px;
+    /* Distance from the line top to the baseline. */
+    float baseline_px;
+} wui_tk_font_text_metrics;
+
+/* Extent of measured text in physical pixels. */
+typedef struct wui_tk_font_text_extent {
+    /* Advance width of the widest line. */
+    float width_px;
+    /* Line count times the line height. */
+    float height_px;
+    /* Number of lines after line feeds and wrapping; 1 for an empty string. */
+    uint32_t line_count;
+} wui_tk_font_text_extent;
+
 /* Allocates an independent font session with default settings and writes it to asession.
  * Release the session with wui_tk_font_done_session() after every wui_tk_renderer, window,
  * and host borrowing the session has been destroyed.
@@ -227,6 +284,65 @@ WUI_TK_EXPORT wui_tk_status wui_tk_font_get_epoch(
  * system-font scan completion so stale fallback placeholders are discarded. Call on the
  * main thread before frame layout and text measurement. Ignores a NULL session. */
 WUI_TK_EXPORT void wui_tk_font_begin_frame(wui_tk_font_session *session, float dpr);
+
+/* Writes the vertical metrics of style (NULL selects the defaults of a zero-initialized
+ * wui_tk_font_text_style) in session to ametrics. Creates the role-based font system of
+ * session on first use, so call from the main thread. A family list resolves once and stays
+ * cached among the most recently used styles of session, so repeated calls with the same
+ * style do not allocate.
+ * Errors: WUI_TK_ERR_INVALID_ARG when session or ametrics is NULL, or style fails validation
+ * (role out of range, weight above 1000, a negative or non-finite size or ratio, or a size
+ * above 2048 logical pixels); WUI_TK_ERR_OUT_OF_MEMORY when allocation fails. */
+WUI_TK_EXPORT wui_tk_status wui_tk_font_get_text_metrics(
+    wui_tk_font_session *session, const wui_tk_font_text_style *style,
+    wui_tk_font_text_metrics *ametrics);
+
+/* Measures text (UTF-8) with style in session and writes its extent to aextent. Line feeds
+ * start new lines, and a positive wrap_width_px wraps lines at spaces, or inside a word that
+ * is wider than wrap_width_px; 0 or less disables wrapping. The calling rules of
+ * wui_tk_font_get_text_metrics() apply.
+ * Errors: WUI_TK_ERR_INVALID_ARG when session or aextent is NULL, text.data is NULL with a
+ * nonzero text.len, or style fails validation; WUI_TK_ERR_OUT_OF_MEMORY when allocation
+ * fails. */
+WUI_TK_EXPORT wui_tk_status wui_tk_font_measure_text_px(
+    wui_tk_font_session *session, const wui_tk_font_text_style *style, wui_tk_str text,
+    float wrap_width_px, wui_tk_font_text_extent *aextent);
+
+/* Maps x_px, measured from the start of the first line of text (the bytes before the first
+ * line feed), to the nearest caret position and writes its byte offset to aoffset and its x
+ * to acaret_x_px when acaret_x_px is non-NULL. Caret positions lie on grapheme cluster
+ * boundaries and accumulate advances in logical order; a ligature shares its advance among
+ * the grapheme clusters it covers. x_px at or below 0 selects offset 0, and x_px past the
+ * line end selects the line end. The calling rules of wui_tk_font_get_text_metrics() apply.
+ * Errors: WUI_TK_ERR_INVALID_ARG when session or aoffset is NULL, text.data is NULL with a
+ * nonzero text.len, x_px is not finite, or style fails validation;
+ * WUI_TK_ERR_OUT_OF_MEMORY when allocation fails. */
+WUI_TK_EXPORT wui_tk_status wui_tk_font_hit_test_text(
+    wui_tk_font_session *session, const wui_tk_font_text_style *style, wui_tk_str text,
+    float x_px, size_t *aoffset, float *acaret_x_px);
+
+/* Writes to ax_px the caret x of byte offset on the first line of text, measured from the
+ * line start. An offset inside a grapheme cluster selects the start of that cluster, and an
+ * offset past the line end selects the line end. Caret positions follow the rules of
+ * wui_tk_font_hit_test_text(), and the calling rules of wui_tk_font_get_text_metrics() apply.
+ * Errors: WUI_TK_ERR_INVALID_ARG when session or ax_px is NULL, text.data is NULL with a
+ * nonzero text.len, or style fails validation; WUI_TK_ERR_OUT_OF_MEMORY when allocation
+ * fails. */
+WUI_TK_EXPORT wui_tk_status wui_tk_font_get_caret_x(
+    wui_tk_font_session *session, const wui_tk_font_text_style *style, wui_tk_str text,
+    size_t offset, float *ax_px);
+
+/* Writes to alen the byte length of the longest prefix of the first line of text that ends
+ * on a grapheme cluster boundary and whose width fits max_width_px, and that width to
+ * awidth_px when awidth_px is non-NULL. The prefix never ends inside a UTF-8 sequence or a
+ * grapheme cluster; it is empty when the first grapheme cluster is wider than max_width_px
+ * or max_width_px is 0 or less. The calling rules of wui_tk_font_get_text_metrics() apply.
+ * Errors: WUI_TK_ERR_INVALID_ARG when session or alen is NULL, text.data is NULL with a
+ * nonzero text.len, max_width_px is not finite, or style fails validation;
+ * WUI_TK_ERR_OUT_OF_MEMORY when allocation fails. */
+WUI_TK_EXPORT wui_tk_status wui_tk_font_fit_text(
+    wui_tk_font_session *session, const wui_tk_font_text_style *style, wui_tk_str text,
+    float max_width_px, size_t *alen, float *awidth_px);
 
 #ifdef __cplusplus
 }

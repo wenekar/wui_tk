@@ -4,11 +4,11 @@ wui_tk text has two font stacks. The role-based font system renders proportional
 
 ## Public Font API
 
-The public font API is the twelve functions in `include/wui_tk/font.h` plus the cell-style flags, cell-metrics query, and grapheme interning functions in `include/wui_tk/cell_font.h` (re-exported by `include/wui_tk/grid.h`). All mutable font state lives inside an explicit opaque `wui_tk_font_session` handle rather than process-wide globals, so independent subsystems or windows can hold isolated font configurations, attached directories, glyph caches, and grapheme tables in one process.
+The public font API is the seventeen functions in `include/wui_tk/font.h` plus the cell-style flags, cell-metrics query, and grapheme interning functions in `include/wui_tk/cell_font.h` (re-exported by `include/wui_tk/grid.h`). All mutable font state lives inside an explicit opaque `wui_tk_font_session` handle rather than process-wide globals, so independent subsystems or windows can hold isolated font configurations, attached directories, glyph caches, and grapheme tables in one process.
 
 ### Application font API
 
-Applications create and configure font sessions through twelve functions in `include/wui_tk/font.h`. The names follow FreeType's conventions: a verb before its noun, `new` and `done` for an allocation and its release, `attach` for a registration without a handle, and a `memory` variant that borrows its buffer. Every function returns `wui_tk_status` except `wui_tk_font_done_session()`, `wui_tk_font_done_family_list()`, and `wui_tk_font_begin_frame()`, and output parameters come last with an `a` prefix.
+Applications create, configure, and measure text with font sessions through seventeen functions in `include/wui_tk/font.h`. The names follow FreeType's conventions: a verb before its noun, `new` and `done` for an allocation and its release, `attach` for a registration without a handle, and a `memory` variant that borrows its buffer. Every function returns `wui_tk_status` except `wui_tk_font_done_session()`, `wui_tk_font_done_family_list()`, and `wui_tk_font_begin_frame()`, and output parameters come last with an `a` prefix.
 
 | Function | Effect |
 |---|---|
@@ -24,6 +24,11 @@ Applications create and configure font sessions through twelve functions in `inc
 | `wui_tk_font_attach_dir()` | Registers the supported font files of a directory for the session's cell-font family resolution |
 | `wui_tk_font_get_epoch()` | Writes a counter that increases whenever text measurement in the session can change |
 | `wui_tk_font_begin_frame()` | Creates the session's role-based font system on demand, applies positive display scale, and polls background system-font scan completion |
+| `wui_tk_font_get_text_metrics()` | Writes the ascent, descent, line height, cap center, and baseline of a text style in physical pixels |
+| `wui_tk_font_measure_text_px()` | Writes the width, height, and line count of a string, with optional wrapping |
+| `wui_tk_font_hit_test_text()` | Maps an x position on the first line of a string to the nearest caret byte offset and its x |
+| `wui_tk_font_get_caret_x()` | Writes the caret x of a byte offset on the first line of a string |
+| `wui_tk_font_fit_text()` | Writes the longest grapheme-aligned prefix of the first line of a string that fits a width, and its width |
 
 The header also defines the cell point-size bounds that settings use.
 
@@ -52,13 +57,65 @@ Renderers, hosts, and audits peek the session's role-based font system only when
 | Memory-mapped font files | `wui_tk_font_attach_file()` and system fallback lookups map regular font files read-only via `mmap()` on POSIX or `MapViewOfFile()` on Windows, falling back to a bounded heap read for non-regular files or failed mappings; mapped blobs deduplicate by file identity and share reference-counted backend face handles |
 | Glyph atlas | `wui_tk_atlas_init()` allocates a `512x512` R8 coverage atlas (growing up to `4096x4096`) and defers allocating the RGBA8 plane until a color or subpixel glyph requires it; atlas growth rescales cached glyph UVs in place and increments the role system epoch, and per-plane dirty rectangles drive sub-region GPU uploads |
 | Per-session Fontconfig (`src/font/fc_dl.c`, `backends/freetype/face.c`) | On FreeType builds, `src/font/fc_dl.c` manages a single process-level reference-counted `dlopen()` handle for `libfontconfig.so.1` (`libfontconfig.1.dylib` on macOS) while each session loads an isolated `FcConfig *` via `FcInitLoadConfigAndFonts()` and destroys it via `FcConfigDestroy()`; `wui_tk_fc_release_ref()` calls `FcFini()` and `dlclose()` (plus `malloc_trim(0)` on glibc) when the last Fontconfig reference across all sessions drops to zero |
-| Word-shaping cache | A lazily allocated `20.4 KiB` (20,848-byte) two-way set-associative cache per role font system, gated by a two-hit admission filter and invalidated on `shape_epoch` changes, caches shaped short words so repeated UI labels bypass HarfBuzz shaping |
+| Word-shaping cache | A lazily allocated `20.4 KiB` (20,848-byte) two-way set-associative cache per role font system, gated by a two-hit admission filter and invalidated on `shape_epoch` changes, caches shaped short words, keyed by role or family chain, so repeated UI labels bypass HarfBuzz shaping |
 
 `wui_tk_font_attach_file()` and `wui_tk_font_attach_memory()` add faces to the session's role-based font system. A face attached without `WUI_TK_FONT_ATTACH_MERGE` becomes the primary face of its role and replaces every face attached to that role before it; a merged face extends the role's chain. A code point in a face's `exclude_ranges` falls through to the next face of the chain, which is how an icon font merged after a text face serves the icon code points. Attached faces remain registered until `wui_tk_font_done_session()`. A memory font is borrowed, so its bytes must remain valid until that call.
 
 An attached file also becomes resolvable by family name in the session's cell-font stack where the platform resolver supports single-file registration. The FreeType backend adds attached files and directories to the session's own `FcConfig *` with `FcConfigAppFontAddFile()` and `FcConfigAppFontAddDir()` under the fontconfig query lock, keeping each session's registered families isolated from other sessions. The Core Text backend maintains a process-level reference-counted URL table paired with each session's attached URL list and per-session `CFNotificationCenter` observer, unregistering a URL when the last session referencing it closes. The DirectWrite backend does not register files or directories. Cell-font text cannot use memory fonts, because Fontconfig and Core Text resolve families from files.
 
 `wui_tk_font_get_epoch()` sums the session's font generation, its role system epoch (faces, display scale, and raster settings), and its role system fallback epoch (system fallback faces that become available). The sum starts at 1 for a fresh session and increases whenever any component changes.
+
+### Text measurement
+
+The five text helpers measure text with a `wui_tk_font_text_style`, a zero-initializable descriptor of a CSS font-family list, a fallback role, a size, a CSS weight, a slant, and a device pixel ratio. Every length that a helper takes or writes is in physical pixels. A helper creates the session's role-based font system on first use, so applications call the helpers from the main thread.
+
+| Field | Meaning | Zero value |
+|---|---|---|
+| `family` | Comma-separated CSS `font-family` list; quoted and unquoted names, case-insensitive | The faces of `role` |
+| `role` | Role whose faces serve code points that no listed family covers | `WUI_TK_FONT_REGULAR` |
+| `weight` | CSS weight in [0, 1000]; 600 or more selects `WUI_TK_FONT_BOLD` for the regular role and `WUI_TK_FONT_MONO_BOLD` for the monospace role | 400 |
+| `italic` | Selects italic faces of the listed families | Upright |
+| `size_px` | Font size (em height) in physical pixels, at most 2048 logical pixels | 13 logical pixels |
+| `device_pixel_ratio` | Physical pixels per logical pixel | 1 |
+
+The role-based font system works in logical pixels and keeps the device pixel ratio that `wui_tk_font_begin_frame()` applies, because its FreeType rasterizer selects LCD subpixel antialiasing only at a ratio of about 1 and grayscale antialiasing at higher ratios. A helper therefore never changes that ratio: it divides physical inputs by the style's ratio on entry and multiplies logical results by the same ratio on return. Shaped advances scale linearly with size, so a style at twice the ratio and twice the physical size measures twice as wide. Metrics snap to the device pixels of the ratio that the session's frames use, so a style passes that ratio for pixel-exact baselines.
+
+| Result | Definition |
+|---|---|
+| `ascent_px`, `descent_px` | Distances from the baseline to the ascender and descender lines of the style's primary face |
+| `line_height_px` | Line advance that measurement and wrapping use: the font size |
+| `baseline_px` | Distance from the line top to the baseline, placed so that capital letters center on the line |
+| `cap_center_px` | Distance from the line top to the vertical center of capital letters |
+| `width_px`, `height_px`, `line_count` | Widest line advance, line count times line height, and line count after line feeds and wrapping |
+
+Wrapping breaks lines at spaces, and inside a word that is wider than the wrap width. `wui_tk_font_hit_test_text()`, `wui_tk_font_get_caret_x()`, and `wui_tk_font_fit_text()` operate on the first line of a string: the bytes before the first line feed, without trailing carriage returns. Their caret positions lie on extended grapheme cluster boundaries (UAX #29), so an offset never lands inside a UTF-8 sequence, between a base letter and its combining mark, or inside an emoji sequence. A caret position accumulates the advances of the preceding code points in logical order, and a ligature glyph shares its advance evenly among the grapheme clusters that it covers, so a caret can stop inside "fi". Hit testing selects the nearer of the two surrounding boundaries, and an offset inside a grapheme cluster selects the start of that cluster.
+
+#### Family chains
+
+A style with a nonempty family list, or with an italic slant, measures through a family chain: an ordered list of faces resolved from the family list, followed by the faces of the fallback role for code points that none of them covers. The role chain includes the role's attached faces, the cross-role fallback (bold to regular, monospace to regular), and system fallback, so a family chain covers every script that the role covers. A style without a family and without a slant measures through its role chain directly, so role-based text measures exactly as before family chains existed.
+
+Each listed family resolves in two steps. A named family first matches the faces that the application attached to the session (by the face's family name, preferring the requested slant and then the nearest weight), so memory fonts and bundled fonts resolve without the platform. Otherwise the platform family lookup returns an installed face file and collection index, which wui_tk maps once and shares with every chain that resolves to the same face. A family that does not resolve is skipped, and a list with no resolved family measures with its fallback role. Generic families resolve to the platform's defaults.
+
+| Platform | Family lookup | Generic families |
+|---|---|---|
+| Linux and other FreeType builds | Fontconfig `FcFontMatch()` with the session's own `FcConfig` (including attached files and directories); a named family resolves only when the match carries that family name, so a Fontconfig substitute does not count | `serif`, `sans-serif`, `monospace`, `cursive`, `fantasy`, `emoji`, and `math` pass through to the Fontconfig aliases; `system-ui`, `ui-sans-serif`, and `ui-rounded` select `sans-serif`; `ui-serif` selects `serif`; `ui-monospace` selects `monospace` |
+| macOS Core Text | `CTFontDescriptorCreateMatchingFontDescriptors()` with the family name mandatory, choosing the face nearest the requested slant and weight; the face's file URL and its index in a `.ttc` collection (matched by PostScript name) open the face, and color glyph fonts rasterize to the RGBA8 atlas | `system-ui` selects the system UI font; `sans-serif` Helvetica, `serif` Times, `monospace` Menlo, `cursive` Apple Chancery, `fantasy` Papyrus, `emoji` Apple Color Emoji, `math` STIX Two Math |
+| Windows DirectWrite | `IDWriteFontCollection::FindFamilyName()` on the system collection of a dynamically loaded `dwrite.dll`, then `GetFirstMatchingFont()`; the local font file loader returns the file path, and the font face returns its collection index | `system-ui` Segoe UI, `sans-serif` Arial, `serif` Times New Roman, `monospace` Consolas, `cursive` Comic Sans MS, `fantasy` Impact, `emoji` Segoe UI Emoji, `math` Cambria Math |
+
+The Core Text and DirectWrite backends also implement per-code-point system fallback for the role chains: Core Text through `CTFontCreateForString()` with the system UI font as the base, and DirectWrite by probing the script families that Windows ships with `IDWriteFont::HasCharacter()`. On every platform, the role-based font system records each code point, weight, and slant for which system fallback finds no face in a fixed 128-entry table inside the font system, so text with an uncovered code point does not repeat the platform lookup (up to 23 DirectWrite family probes) on every layout. Attaching a font, clearing the font system, resetting the family chains after a font directory attachment, and discarding missing-glyph placeholders after the background system-font scan empty the table, so the next layout queries the platform again.
+
+A family chain applies synthetic styles when rasterizing glyphs (the FreeType backend only): an oblique slant for an italic request on an upright face, and emboldening for a weight of 600 or more on a resolved family face lighter than 600. Synthesis never changes advances, so measurement does not depend on it.
+
+**Variable fonts (as of 2026-12-03):** The Core Text and DirectWrite family lookups return a face file and its collection index but no named instance or variation coordinates, so wui_tk opens a variable font of an installed family at its default instance (the font's default axis values) for every requested weight. A family that ships as a single variable font, such as the macOS system UI font `SFNS.ttf` behind `system-ui` or a variable family on Windows, therefore measures with the default instance's advances at weight 700 as at weight 400. For a weight of 600 or more on Windows, the FreeType rasterizer emboldens the glyphs synthetically when the default instance is lighter than 600; the Core Text rasterizer ignores synthetic styles, so on macOS the glyphs render at the default instance. Fontconfig on Linux encodes the named instance in bits 16 and up of the face index, and the FreeType backend applies that instance to both rasterization and HarfBuzz shaping.
+
+| Limit | Value | Reason |
+|---|---|---|
+| Family chains per font system | 16, evicted in least recently used order | Bounds faces, size buckets, and lookups under unbounded family churn |
+| Resolved faces per chain | 8, from at most 16 listed families | Bounds a single chain |
+| Normalized family list | 255 bytes; later families are ignored | Fixed-size chain key without allocation |
+| Family face source slots | Indexes below 256; a family face that finds no free slot below 256 leaves its family unresolved | The word-shaping cache stores 8-bit chain IDs and source indexes |
+
+A chain is cached under its normalized family list, weight, slant, and fallback role, so a repeated style finds its chain without allocation. Normalization lowercases each entry, collapses its whitespace, removes its quotes, and joins the entries with the byte `0x1F`, which no accepted entry contains, so the quoted name `"Foo,Bar"` and the two-entry list `Foo,Bar` select different chains; an entry that contains `0x1F` is ignored. A cached chain owns its size buckets and baked glyphs, and the word-shaping cache keys every entry by the chain ID, so two chains never return each other's shapes. Evicting a chain purges its word cache entries, releases its face references, and returns dead source slots for reuse by the next family face; a new face generation invalidates stale `wui_tk_font_face` handles of the slot's previous occupant. Attaching a font or a font directory resets every family chain, because a new face can satisfy a family that previously resolved elsewhere. After the first call for a style warms its chain, size bucket, scratch buffers, and word cache entries, repeated helper calls perform no heap allocation (`tests/font/test_font_text_alloc.c` counts allocations on glibc).
 
 ### Cell-grid font API
 
@@ -109,7 +166,7 @@ Cross-module core plumbing lives in vetted narrow SPI headers under `src/font/sp
 | `src/font/spi/cell.h` | Cell-font instance, glyph, style-flag, and glyph-cache SPI (`wui_tk_grid_font_resolve()`, `wui_tk_glyph`, `wui_tk_glyph_cache_fetch()`, `wui_tk_glyph_cache_shape_segment_notiles()`) for `render` |
 | `src/font/internal/session.h` | Per-session state container (`struct wui_tk_font_session`): monotonic session ID, role system, resolver slots, grapheme table, glyph cache, tile LUT, hinting state, and lazy backend pointer |
 | `src/font/internal/mutex.h` | Platform mutex wrapper (`wui_tk_font_mutex`) shared across font internal headers |
-| `src/font/internal/font_system.h` | Role-based font system: face handles, source descriptors, metrics, shaping, measurement, and grid glyph fetches |
+| `src/font/internal/font_system.h` | Role-based font system: face handles, source descriptors, metrics, shaping, measurement, descriptor-based family chain measurement and caret queries (`wui_tk_font_desc`), and grid glyph fetches |
 | `src/font/internal/cell_font.h` | Cell-font stack internals: instance acquisition, raster planes, backend and thread control, and family and size configuration |
 | `src/font/internal/style.h` | Compile-time assertion aligning `wui_tk_grid_style_flag` with `wui_tk_font_style_flag` |
 | `src/font/internal/cell_resolver.h` | Internal teardown and test hooks for the per-session descriptor-to-instance resolver |

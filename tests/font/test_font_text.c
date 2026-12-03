@@ -1,0 +1,1138 @@
+/* Family chain and session text helper tests: role behavior, family resolution, family chain
+ * keys, the family chain LRU and source slot recycling, per-chain cache keying, the system
+ * fallback miss cache, device pixel ratio conversion, grapheme-aligned caret helpers on
+ * multi-byte UTF-8, and session isolation. Fixture fonts built in memory (fixture_font.h)
+ * give attached-family checks a family that no platform installs; checks that need an
+ * installed family or a font file skip when the platform does not provide it. */
+
+#include "fixture_font.h"
+#include "font/internal.h"
+#include "font/internal/shared.h"
+#include "wui_tk/font.h"
+#include "wui_tk/str.h"
+
+#include <assert.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#ifndef _WIN32
+#  include <pthread.h>
+#endif
+
+static const char *first_existing(const char *const *paths, size_t count) {
+    for (size_t i = 0u; i < count; i++) {
+        FILE *fp = fopen(paths[i], "rb");
+        if (fp) {
+            fclose(fp);
+            return paths[i];
+        }
+    }
+    return NULL;
+}
+
+/* A sans-serif face and a serif face from the same foundry, with their family names. */
+typedef struct face_pair {
+    const char *sans_path;
+    const char *serif_path;
+    const char *sans_family;
+    const char *serif_family;
+} face_pair;
+
+static bool find_face_pair(face_pair *out) {
+    static const char *const dejavu_sans[] = {
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+        "/usr/share/fonts/dejavu/DejaVuSans.ttf",
+    };
+    static const char *const dejavu_serif[] = {
+        "/usr/share/fonts/TTF/DejaVuSerif.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
+        "/usr/share/fonts/dejavu-serif-fonts/DejaVuSerif.ttf",
+        "/usr/share/fonts/dejavu/DejaVuSerif.ttf",
+    };
+    static const char *const liberation_sans[] = {
+        "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/liberation-sans/LiberationSans-Regular.ttf",
+    };
+    static const char *const liberation_serif[] = {
+        "/usr/share/fonts/liberation/LiberationSerif-Regular.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf",
+        "/usr/share/fonts/liberation-serif/LiberationSerif-Regular.ttf",
+    };
+    static const char *const win_sans[] = { "C:/Windows/Fonts/arial.ttf" };
+    static const char *const win_serif[] = { "C:/Windows/Fonts/times.ttf" };
+    const char *sans = first_existing(dejavu_sans, sizeof(dejavu_sans) / sizeof(dejavu_sans[0]));
+    const char *serif = first_existing(dejavu_serif, sizeof(dejavu_serif) / sizeof(dejavu_serif[0]));
+    if (sans && serif) {
+        *out = (face_pair){ sans, serif, "DejaVu Sans", "DejaVu Serif" };
+        return true;
+    }
+    sans = first_existing(liberation_sans, sizeof(liberation_sans) / sizeof(liberation_sans[0]));
+    serif = first_existing(liberation_serif, sizeof(liberation_serif) / sizeof(liberation_serif[0]));
+    if (sans && serif) {
+        *out = (face_pair){ sans, serif, "Liberation Sans", "Liberation Serif" };
+        return true;
+    }
+    sans = first_existing(win_sans, 1u);
+    serif = first_existing(win_serif, 1u);
+    if (sans && serif) {
+        *out = (face_pair){ sans, serif, "Arial", "Times New Roman" };
+        return true;
+    }
+    return false;
+}
+
+static wui_tk_font_system *new_offline_system(void) {
+    wui_tk_font_system_desc desc = {0};
+    desc.flags = WUI_TK_FONT_SYS_DISABLE_SYSTEM_FONTS;
+    wui_tk_font_system *sys = wui_tk_font_system_create(&desc);
+    assert(sys != NULL);
+    return sys;
+}
+
+/* Returns source slot idx of sys. Tests look a source up again after every call that can
+ * register a source, because registration can reallocate sys->sources. */
+static const wui_tk_font_source *source_at(const wui_tk_font_system *sys, uint32_t idx) {
+    assert(idx > 0u && idx <= sys->source_count);
+    return &sys->sources[idx - 1u];
+}
+
+static float desc_width(wui_tk_font_system *sys, const char *family, uint32_t role,
+                        uint32_t weight, bool italic, float size, const char *text) {
+    wui_tk_font_desc desc = {
+        .role = role,
+        .weight = weight,
+        .flags = italic ? (uint32_t)WUI_TK_FONT_DESC_ITALIC : 0u,
+        .size_px = size,
+        .family_list = wui_tk_cstr(family),
+    };
+    wui_tk_text_bounds b;
+    assert(wui_tk_font_measure_text_desc(sys, &desc, wui_tk_cstr(text), 0.0f, &b) == WUI_TK_OK);
+    return b.width;
+}
+
+static float role_width(wui_tk_font_system *sys, uint32_t role, float size, const char *text) {
+    wui_tk_text_bounds b;
+    assert(wui_tk_font_measure_text(sys, role, size, wui_tk_cstr(text), 0.0f, &b) == WUI_TK_OK);
+    return b.width;
+}
+
+/* Returns the index of the most recently used family chain, or -1 without one. */
+static int last_used_chain(const wui_tk_font_system *sys) {
+    if (!sys->dyn_chains) {
+        return -1;
+    }
+    int best = -1;
+    uint64_t best_use = 0u;
+    for (uint32_t i = 0u; i < WUI_TK_FONT_DYN_CHAIN_MAX; i++) {
+        const wui_tk_font_dyn_chain *d = &sys->dyn_chains[i];
+        if (d->live && d->last_use > best_use) {
+            best_use = d->last_use;
+            best = (int)i;
+        }
+    }
+    return best;
+}
+
+static uint32_t live_chain_count(const wui_tk_font_system *sys) {
+    uint32_t n = 0u;
+    for (uint32_t i = 0u; sys->dyn_chains && i < WUI_TK_FONT_DYN_CHAIN_MAX; i++) {
+        n += sys->dyn_chains[i].live ? 1u : 0u;
+    }
+    return n;
+}
+
+static uint32_t live_dynamic_sources(const wui_tk_font_system *sys) {
+    uint32_t n = 0u;
+    for (uint32_t i = 0u; i < sys->source_count; i++) {
+        n += (sys->sources[i].live && sys->sources[i].is_dynamic) ? 1u : 0u;
+    }
+    return n;
+}
+
+static uint32_t word_cache_entries(const wui_tk_font_system *sys, uint32_t chain) {
+    if (!sys->word_cache) {
+        return 0u;
+    }
+    uint32_t n = 0u;
+    for (uint32_t i = 0u; i < WUI_TK_WORD_CACHE_SLOTS; i++) {
+        const wui_tk_word_cache_slot *sl = &sys->word_cache->slots[i];
+        n += (sl->glyph_count > 0u && sl->role == (uint8_t)chain) ? 1u : 0u;
+    }
+    return n;
+}
+
+static bool approx_eq(float a, float b, float tol) {
+    return fabsf(a - b) <= tol;
+}
+
+#define FIXTURE_FAMILY "Wui Tk Fixture"
+
+static size_t build_fixture(const char *family, uint8_t *buf) {
+    size_t len = fixture_font_build(family, buf, FIXTURE_FONT_MAX_BYTES);
+    assert(len > 0u);
+    return len;
+}
+
+/* Returns the advance width of text (printable ASCII) in a fixture font at size_px. */
+static float fixture_width(const char *text, float size_px) {
+    float units = 0.0f;
+    for (const char *p = text; *p; p++) {
+        units += (float)(*p == ' ' ? FIXTURE_FONT_SPACE_ADVANCE : FIXTURE_FONT_GLYPH_ADVANCE);
+    }
+    return units * size_px / (float)FIXTURE_FONT_UPEM;
+}
+
+static uint32_t live_fixed_sources(const wui_tk_font_system *sys) {
+    uint32_t n = 0u;
+    for (uint32_t i = 0u; i < sys->source_count; i++) {
+        n += (sys->sources[i].live && !sys->sources[i].is_dynamic) ? 1u : 0u;
+    }
+    return n;
+}
+
+/* Returns the slot of the last live attached (non-dynamic, non-fallback) source of role, or 0
+ * without one. */
+static uint32_t attached_source(const wui_tk_font_system *sys, uint32_t role) {
+    uint32_t found = 0u;
+    for (uint32_t i = 0u; i < sys->source_count; i++) {
+        const wui_tk_font_source *src = &sys->sources[i];
+        if (src->live && src->role == role && !src->is_dynamic && !src->is_system_fallback) {
+            found = i + 1u;
+        }
+    }
+    return found;
+}
+
+/* An empty family list selects the role chain, and family chains leave role measurement,
+ * role metrics, and role word cache entries untouched. */
+static void test_role_behavior_unchanged(const face_pair *fp) {
+    wui_tk_font_system *sys = new_offline_system();
+    assert(wui_tk_font_add_file(sys, WUI_TK_FONT_REGULAR, wui_tk_cstr(fp->sans_path), NULL, NULL) ==
+           WUI_TK_OK);
+    const char *text = "Hamburgefonstiv quick brown fox";
+    float base = role_width(sys, WUI_TK_FONT_REGULAR, 13.0f, text);
+    assert(base > 0.0f);
+    assert(desc_width(sys, NULL, WUI_TK_FONT_REGULAR, 0u, false, 13.0f, text) == base);
+    assert(desc_width(sys, "", WUI_TK_FONT_REGULAR, 400u, false, 13.0f, text) == base);
+    assert(sys->dyn_chains == NULL);
+
+    wui_tk_font_metrics rm;
+    wui_tk_font_metrics dm;
+    wui_tk_font_desc empty = { .size_px = 13.0f };
+    assert(wui_tk_font_get_metrics(sys, WUI_TK_FONT_REGULAR, 13.0f, &rm) == WUI_TK_OK);
+    assert(wui_tk_font_get_metrics_desc(sys, &empty, &dm) == WUI_TK_OK);
+    assert(memcmp(&rm, &dm, sizeof(rm)) == 0);
+
+    uint64_t epoch = wui_tk_font_system_epoch(sys);
+    uint32_t role_entries = word_cache_entries(sys, WUI_TK_FONT_REGULAR);
+    /* Unresolvable families fall back to the role, and churning them evicts chains. */
+    char family[64];
+    for (int i = 0; i < 64; i++) {
+        snprintf(family, sizeof(family), "No Such Family %d", i);
+        assert(desc_width(sys, family, WUI_TK_FONT_REGULAR, 400u, false, 13.0f, text) == base);
+    }
+    assert(live_chain_count(sys) == WUI_TK_FONT_DYN_CHAIN_MAX);
+    assert(role_width(sys, WUI_TK_FONT_REGULAR, 13.0f, text) == base);
+    assert(word_cache_entries(sys, WUI_TK_FONT_REGULAR) >= role_entries);
+    assert(wui_tk_font_get_metrics(sys, WUI_TK_FONT_REGULAR, 13.0f, &dm) == WUI_TK_OK);
+    assert(memcmp(&rm, &dm, sizeof(rm)) == 0);
+    /* Family chains never change faces, the device pixel ratio, or raster settings. */
+    assert(wui_tk_font_system_epoch(sys) == epoch);
+    wui_tk_font_system_destroy(sys);
+    printf("test_font_text: role behavior unchanged OK\n");
+}
+
+/* A family attached to the font system resolves without a platform lookup, and the family
+ * chain measures exactly like a role whose primary face is that family. */
+static void test_attached_family_resolution(const face_pair *fp) {
+    wui_tk_font_system *sys = new_offline_system();
+    assert(wui_tk_font_add_file(sys, WUI_TK_FONT_REGULAR, wui_tk_cstr(fp->sans_path), NULL, NULL) ==
+           WUI_TK_OK);
+    wui_tk_font_source_desc merge = { .flags = WUI_TK_FONT_SOURCE_MERGE };
+    assert(wui_tk_font_add_file(sys, WUI_TK_FONT_REGULAR, wui_tk_cstr(fp->serif_path), &merge, NULL) ==
+           WUI_TK_OK);
+
+    wui_tk_font_system *ref = new_offline_system();
+    assert(wui_tk_font_add_file(ref, WUI_TK_FONT_REGULAR, wui_tk_cstr(fp->serif_path), NULL, NULL) ==
+           WUI_TK_OK);
+
+    const char *text = "Hamburgefonstiv";
+    float sans = role_width(sys, WUI_TK_FONT_REGULAR, 16.0f, text);
+    float serif_ref = role_width(ref, WUI_TK_FONT_REGULAR, 16.0f, text);
+    assert(sans != serif_ref);
+
+    char quoted[160];
+    snprintf(quoted, sizeof(quoted), "  'No Such Family' , \"%s\" ,sans-serif", fp->serif_family);
+    float serif = desc_width(sys, quoted, WUI_TK_FONT_REGULAR, 0u, false, 16.0f, text);
+    assert(serif == serif_ref);
+    int idx = last_used_chain(sys);
+    assert(idx >= 0);
+    const wui_tk_font_dyn_chain *d = &sys->dyn_chains[idx];
+    /* The generic family does not resolve with system fonts disabled. */
+    assert(d->chain.source_count == 1u);
+    const uint32_t src_idx = d->chain.source_indices[0];
+    const wui_tk_font_source *src = source_at(sys, src_idx);
+    assert(src->live && src->is_dynamic && src->dyn_refs == 1u);
+    assert(src->family_hash == wui_tk_font_family_hash(fp->serif_family, strlen(fp->serif_family)));
+    /* The dynamic source shares the attached face instead of opening the file again. */
+    assert(src->shared_face == source_at(sys, 2u)->shared_face);
+
+    /* Case and whitespace differences select the same cached chain. */
+    char upper[96];
+    snprintf(upper, sizeof(upper), "no such family,%s ,  SANS-SERIF", fp->serif_family);
+    for (char *p = upper; *p; p++) {
+        if (*p >= 'a' && *p <= 'z') {
+            *p = (char)(*p - 'a' + 'A');
+        }
+    }
+    assert(desc_width(sys, upper, WUI_TK_FONT_REGULAR, 0u, false, 16.0f, text) == serif_ref);
+    assert(last_used_chain(sys) == idx);
+    assert(live_chain_count(sys) == 1u);
+
+    /* A different weight or slant is a separate chain that reuses the same dynamic source. */
+    (void)desc_width(sys, fp->serif_family, WUI_TK_FONT_REGULAR, 700u, false, 16.0f, text);
+    (void)desc_width(sys, fp->serif_family, WUI_TK_FONT_REGULAR, 400u, true, 16.0f, text);
+    assert(live_chain_count(sys) == 3u);
+    assert(live_dynamic_sources(sys) == 1u);
+    assert(source_at(sys, src_idx)->dyn_refs == 3u);
+    /* An italic request on an upright face synthesizes the slant only when rasterizing. */
+    assert(desc_width(sys, fp->serif_family, WUI_TK_FONT_REGULAR, 400u, true, 16.0f, text) ==
+           serif_ref);
+
+    /* Registering a face resets every family chain and releases its dynamic sources. */
+    assert(wui_tk_font_add_file(sys, WUI_TK_FONT_ICON, wui_tk_cstr(fp->sans_path), NULL, NULL) ==
+           WUI_TK_OK);
+    assert(live_chain_count(sys) == 0u);
+    assert(live_dynamic_sources(sys) == 0u);
+    assert(desc_width(sys, fp->serif_family, WUI_TK_FONT_REGULAR, 0u, false, 16.0f, text) ==
+           serif_ref);
+
+    wui_tk_font_system_destroy(ref);
+    wui_tk_font_system_destroy(sys);
+    printf("test_font_text: attached family resolution OK\n");
+}
+
+/* Two chains measure the same word with their own faces, cache it under their own chain IDs,
+ * and an evicted chain leaves no word cache entries behind. */
+static void test_per_chain_cache_keying(const face_pair *fp) {
+    wui_tk_font_system *sys = new_offline_system();
+    assert(wui_tk_font_add_file(sys, WUI_TK_FONT_REGULAR, wui_tk_cstr(fp->sans_path), NULL, NULL) ==
+           WUI_TK_OK);
+    wui_tk_font_source_desc merge = { .flags = WUI_TK_FONT_SOURCE_MERGE };
+    assert(wui_tk_font_add_file(sys, WUI_TK_FONT_ICON, wui_tk_cstr(fp->serif_path), &merge, NULL) ==
+           WUI_TK_OK);
+
+    const char *word = "Hamburg";
+    float w_sans = 0.0f;
+    float w_serif = 0.0f;
+    int chain_sans = -1;
+    int chain_serif = -1;
+    for (int round = 0; round < 4; round++) {
+        float a = desc_width(sys, fp->sans_family, WUI_TK_FONT_REGULAR, 0u, false, 14.0f, word);
+        chain_sans = last_used_chain(sys);
+        float b = desc_width(sys, fp->serif_family, WUI_TK_FONT_REGULAR, 0u, false, 14.0f, word);
+        chain_serif = last_used_chain(sys);
+        if (round == 0) {
+            w_sans = a;
+            w_serif = b;
+            assert(w_sans != w_serif);
+        } else {
+            assert(a == w_sans);
+            assert(b == w_serif);
+        }
+    }
+    assert(chain_sans >= 0 && chain_serif >= 0 && chain_sans != chain_serif);
+    uint32_t id_sans = WUI_TK_FONT_ROLE_COUNT + (uint32_t)chain_sans;
+    uint32_t id_serif = WUI_TK_FONT_ROLE_COUNT + (uint32_t)chain_serif;
+    assert(word_cache_entries(sys, id_sans) == 1u);
+    assert(word_cache_entries(sys, id_serif) == 1u);
+    assert(sys->word_cache->hit_count > 0u);
+
+    /* Evicting the serif chain purges its entries; the sans chain stays live and cached. */
+    char family[64];
+    for (int i = 0; i < (int)WUI_TK_FONT_DYN_CHAIN_MAX; i++) {
+        (void)desc_width(sys, fp->sans_family, WUI_TK_FONT_REGULAR, 0u, false, 14.0f, word);
+        snprintf(family, sizeof(family), "Churn %d", i);
+        (void)desc_width(sys, family, WUI_TK_FONT_REGULAR, 0u, false, 14.0f, word);
+    }
+    char sans_key[64];
+    snprintf(sans_key, sizeof(sans_key), "%s", fp->sans_family);
+    for (char *p = sans_key; *p; p++) {
+        if (*p >= 'A' && *p <= 'Z') {
+            *p = (char)(*p - 'A' + 'a');
+        }
+    }
+    assert(sys->dyn_chains[chain_sans].live);
+    assert(strcmp(sys->dyn_chains[chain_sans].key, sans_key) == 0);
+    assert(word_cache_entries(sys, id_sans) == 1u);
+    bool serif_live = false;
+    for (uint32_t i = 0u; i < WUI_TK_FONT_DYN_CHAIN_MAX; i++) {
+        const wui_tk_font_dyn_chain *d = &sys->dyn_chains[i];
+        if (d->live && d->chain.source_count > 0u && (int)i != chain_sans) {
+            const wui_tk_font_source *src = &sys->sources[d->chain.source_indices[0] - 1u];
+            serif_live = serif_live || src->family_hash == wui_tk_font_family_hash(
+                fp->serif_family, strlen(fp->serif_family));
+        }
+    }
+    assert(!serif_live);
+    /* The serif chain's slot now serves a churn chain that falls back to the sans role face.
+     * Its word cache entries under the reused ID hold its own shapes, not stale serif ones. */
+    assert(sys->dyn_chains[chain_serif].live);
+    char reused_family[WUI_TK_FONT_FAMILY_KEY_MAX];
+    snprintf(reused_family, sizeof(reused_family), "%s", sys->dyn_chains[chain_serif].key);
+    assert(strncmp(reused_family, "churn ", 6u) == 0);
+    for (int i = 0; i < 3; i++) {
+        assert(desc_width(sys, reused_family, WUI_TK_FONT_REGULAR, 0u, false, 14.0f, word) ==
+               role_width(sys, WUI_TK_FONT_REGULAR, 14.0f, word));
+    }
+    assert(word_cache_entries(sys, id_serif) == 1u);
+    assert(desc_width(sys, fp->serif_family, WUI_TK_FONT_REGULAR, 0u, false, 14.0f, word) == w_serif);
+    assert(desc_width(sys, fp->sans_family, WUI_TK_FONT_REGULAR, 0u, false, 14.0f, word) == w_sans);
+    wui_tk_font_system_destroy(sys);
+    printf("test_font_text: per-chain cache keying OK\n");
+}
+
+/* A quoted family name that contains a comma and the list that the comma would separate are
+ * different family lists, so each selects its own chain. */
+static void test_family_key_quoting(void) {
+    uint8_t bytes[FIXTURE_FONT_MAX_BYTES];
+    size_t len = build_fixture("Fixture,Comma", bytes);
+    wui_tk_font_system *sys = new_offline_system();
+    assert(wui_tk_font_add_bytes(sys, WUI_TK_FONT_ICON, wui_tk_bytes_from(bytes, len), NULL, NULL) ==
+           WUI_TK_OK);
+    const char *text = "Quoting";
+    float role = role_width(sys, WUI_TK_FONT_REGULAR, 14.0f, text);
+
+    float quoted = desc_width(sys, "\"Fixture,Comma\"", WUI_TK_FONT_REGULAR, 0u, false, 14.0f, text);
+    int quoted_chain = last_used_chain(sys);
+    assert(quoted_chain >= 0 && sys->dyn_chains[quoted_chain].chain.source_count == 1u);
+    assert(approx_eq(quoted, fixture_width(text, 14.0f), 0.5f));
+
+    float listed = desc_width(sys, "Fixture,Comma", WUI_TK_FONT_REGULAR, 0u, false, 14.0f, text);
+    int listed_chain = last_used_chain(sys);
+    assert(listed_chain >= 0 && listed_chain != quoted_chain);
+    assert(sys->dyn_chains[listed_chain].chain.source_count == 0u);
+    assert(listed == role);
+    assert(live_chain_count(sys) == 2u);
+
+    /* Other spellings of each list find that list's chain. */
+    (void)desc_width(sys, " fixture ,  COMMA", WUI_TK_FONT_REGULAR, 0u, false, 14.0f, text);
+    assert(last_used_chain(sys) == listed_chain);
+    (void)desc_width(sys, "'FIXTURE,COMMA'", WUI_TK_FONT_REGULAR, 0u, false, 14.0f, text);
+    assert(last_used_chain(sys) == quoted_chain);
+    /* An entry that contains the key separator byte is skipped. */
+    (void)desc_width(sys, "Bad\x1fName, 'Fixture,Comma'", WUI_TK_FONT_REGULAR, 0u, false, 14.0f,
+                     text);
+    assert(last_used_chain(sys) == quoted_chain);
+    assert(live_chain_count(sys) == 2u);
+    wui_tk_font_system_destroy(sys);
+    printf("test_font_text: family key quoting OK\n");
+}
+
+/* Churning more family faces than the 8-bit word cache source field can number recycles dead
+ * source slots: every family keeps resolving, the slot count stays bounded, and the family
+ * that resolved first still resolves after the churn. */
+static void test_slot_recycling_with_fixtures(void) {
+    enum { FAMILIES = 20 };
+    wui_tk_font_system *sys = new_offline_system();
+    wui_tk_font_source_desc merge = { .flags = WUI_TK_FONT_SOURCE_MERGE };
+    char family[32];
+    for (int i = 0; i < FAMILIES; i++) {
+        uint8_t bytes[FIXTURE_FONT_MAX_BYTES];
+        snprintf(family, sizeof(family), FIXTURE_FAMILY " %02d", i);
+        size_t len = build_fixture(family, bytes);
+        assert(wui_tk_font_add_bytes(sys, WUI_TK_FONT_ICON, wui_tk_bytes_from(bytes, len), &merge,
+                                     NULL) == WUI_TK_OK);
+    }
+    const uint32_t fixed = live_fixed_sources(sys);
+    assert(fixed == (uint32_t)FAMILIES);
+    const uint32_t bound = fixed + WUI_TK_FONT_DYN_CHAIN_MAX * WUI_TK_FONT_DYN_FACE_MAX;
+    assert(bound < WUI_TK_FONT_SOURCE_SLOT_MAX);
+
+    const char *text = "Recycle";
+    const float expected = fixture_width(text, 12.0f);
+    const uint32_t gen0 = sys->next_generation;
+    uint32_t created = 0u;
+    uint32_t peak = 0u;
+    /* Twenty families cycle through sixteen chains, so every request evicts the least
+     * recently used chain, releases its face, and opens a face in a recycled slot. */
+    for (int i = 0; created <= 2u * WUI_TK_FONT_SOURCE_SLOT_MAX; i++) {
+        assert(i < 4000);
+        snprintf(family, sizeof(family), FIXTURE_FAMILY " %02d", i % FAMILIES);
+        float w = desc_width(sys, family, WUI_TK_FONT_REGULAR, 0u, false, 12.0f, text);
+        int idx = last_used_chain(sys);
+        assert(idx >= 0 && sys->dyn_chains[idx].chain.source_count == 1u);
+        assert(approx_eq(w, expected, 0.5f));
+        assert(sys->source_count <= bound);
+        /* Each chain holds a single face here, so the bound is tighter still. */
+        assert(sys->source_count <= fixed + WUI_TK_FONT_DYN_CHAIN_MAX);
+        peak = sys->source_count > peak ? sys->source_count : peak;
+        created = sys->next_generation - gen0;
+    }
+    snprintf(family, sizeof(family), FIXTURE_FAMILY " %02d", 0);
+    (void)desc_width(sys, family, WUI_TK_FONT_REGULAR, 0u, false, 12.0f, text);
+    int idx = last_used_chain(sys);
+    assert(idx >= 0 && sys->dyn_chains[idx].chain.source_count == 1u);
+    const wui_tk_font_source *src = source_at(sys, sys->dyn_chains[idx].chain.source_indices[0]);
+    assert(src->family_hash == wui_tk_font_family_hash(family, strlen(family)));
+    wui_tk_font_system_destroy(sys);
+    printf("test_font_text: slot recycling OK (%u faces opened, peak %u source slots)\n", created,
+           peak);
+}
+
+static uint32_t g_find_system_calls;
+
+static bool counting_find_system_font(wui_tk_font_system *sys, uint32_t cp, uint32_t weight,
+                                      bool italic, char *out_path, size_t out_path_cap,
+                                      uint32_t *out_face_index) {
+    (void)sys;
+    (void)cp;
+    (void)weight;
+    (void)italic;
+    (void)out_path;
+    (void)out_path_cap;
+    (void)out_face_index;
+    g_find_system_calls++;
+    return false;
+}
+
+/* System fallback records the code points that no platform face covers, so repeated layouts
+ * do not repeat the platform lookup until registration, clearing, a family chain reset, or a
+ * missing-glyph discard forgets the record. */
+static void test_fallback_miss_cache(void) {
+    wui_tk_font_system_desc desc = {0};
+    wui_tk_font_system *sys = wui_tk_font_system_create(&desc);
+    assert(sys != NULL);
+    /* The backend copy replaces only the platform lookup with one that counts its calls and
+     * never finds a face. */
+    static wui_tk_font_backend counting;
+    counting = *sys->backend;
+    counting.find_system_font = counting_find_system_font;
+    sys->backend = &counting;
+    assert(wui_tk_font_enable_system_fallback(sys, WUI_TK_FONT_REGULAR, 400u) == WUI_TK_OK);
+    assert(wui_tk_font_enable_system_fallback(sys, WUI_TK_FONT_BOLD, 700u) == WUI_TK_OK);
+
+    const char *text = "miss cache";
+    float w = role_width(sys, WUI_TK_FONT_REGULAR, 13.0f, text);
+    uint32_t calls = g_find_system_calls;
+    assert(calls > 0u && sys->fallback_miss_count > 0u);
+    for (int i = 0; i < 20; i++) {
+        assert(role_width(sys, WUI_TK_FONT_REGULAR, 13.0f, text) == w);
+        assert(desc_width(sys, NULL, WUI_TK_FONT_REGULAR, 0u, true, 13.0f, text) == w);
+    }
+    assert(g_find_system_calls == calls);
+
+    /* A different weight is a separate lookup, recorded on its first miss. */
+    (void)role_width(sys, WUI_TK_FONT_BOLD, 13.0f, text);
+    assert(g_find_system_calls > calls);
+    calls = g_find_system_calls;
+    (void)role_width(sys, WUI_TK_FONT_BOLD, 13.0f, text);
+    assert(g_find_system_calls == calls);
+
+    (void)wui_tk_font_discard_missing_glyphs(sys);
+    assert(sys->fallback_miss_count == 0u);
+    (void)role_width(sys, WUI_TK_FONT_REGULAR, 13.0f, text);
+    assert(g_find_system_calls > calls);
+    calls = g_find_system_calls;
+
+    wui_tk_font_reset_family_chains(sys);
+    assert(sys->fallback_miss_count == 0u);
+    (void)role_width(sys, WUI_TK_FONT_REGULAR, 13.0f, text);
+    assert(g_find_system_calls > calls);
+    calls = g_find_system_calls;
+
+    uint8_t bytes[FIXTURE_FONT_MAX_BYTES];
+    size_t len = build_fixture(FIXTURE_FAMILY, bytes);
+    assert(wui_tk_font_add_bytes(sys, WUI_TK_FONT_ICON, wui_tk_bytes_from(bytes, len), NULL, NULL) ==
+           WUI_TK_OK);
+    assert(sys->fallback_miss_count == 0u);
+    (void)role_width(sys, WUI_TK_FONT_REGULAR, 13.0f, text);
+    assert(g_find_system_calls > calls);
+    assert(sys->fallback_miss_count > 0u &&
+           sys->fallback_miss_count <= WUI_TK_FONT_FALLBACK_MISS_SLOTS);
+
+    wui_tk_font_system_clear(sys);
+    assert(sys->fallback_miss_count == 0u);
+    wui_tk_font_system_destroy(sys);
+    printf("test_font_text: fallback miss cache OK\n");
+}
+
+static size_t session_family_count(wui_tk_font_session *session) {
+    wui_tk_font_family_list *list = NULL;
+    assert(wui_tk_font_new_family_list(session, &list) == WUI_TK_OK);
+    size_t count = list->count;
+    wui_tk_font_done_family_list(list);
+    return count;
+}
+
+static float style_width(wui_tk_font_session *s, const char *family, float size, float dpr,
+                         const char *text) {
+    wui_tk_font_text_style style = {
+        .family = family,
+        .size_px = size,
+        .device_pixel_ratio = dpr,
+    };
+    wui_tk_font_text_extent ext;
+    assert(wui_tk_font_measure_text_px(s, &style, wui_tk_cstr(text), 0.0f, &ext) == WUI_TK_OK);
+    assert(ext.line_count == 1u);
+    return ext.width_px;
+}
+
+/* Returns true when family resolves to a face that carries its family name. */
+static bool family_resolves(wui_tk_font_session *s, wui_tk_font_system *sys, const char *family) {
+    (void)style_width(s, family, 16.0f, 1.0f, "Hamburgefonstiv");
+    int idx = last_used_chain(sys);
+    assert(idx >= 0);
+    const wui_tk_font_dyn_chain *d = &sys->dyn_chains[idx];
+    if (d->chain.source_count == 0u) {
+        return false;
+    }
+    const wui_tk_font_source *src = &sys->sources[d->chain.source_indices[0] - 1u];
+    return src->family_hash == wui_tk_font_family_hash(family, strlen(family));
+}
+
+/* Installed families and the generic CSS families resolve through the platform lookup. */
+static void test_platform_family_resolution(void) {
+    wui_tk_font_session *s = NULL;
+    assert(wui_tk_font_new_session(&s) == WUI_TK_OK);
+#ifdef _WIN32
+    /* DirectWrite ships with every supported Windows version, although the Windows cell-font
+     * stack does not enumerate families. */
+    bool platform_lookup = true;
+#else
+    bool platform_lookup = session_family_count(s) > 0u;
+#endif
+    if (!platform_lookup) {
+        printf("test_font_text: no platform family list; skipping platform family lookup\n");
+        wui_tk_font_done_session(s);
+        return;
+    }
+    wui_tk_font_system *sys = wui_tk_font_shared_system(s);
+    assert(sys != NULL);
+    static const char *const generics[] = {
+        "sans-serif", "serif", "monospace", "system-ui", "ui-monospace"
+    };
+    for (size_t i = 0u; i < sizeof(generics) / sizeof(generics[0]); i++) {
+        float w = style_width(s, generics[i], 16.0f, 1.0f, "Hamburgefonstiv");
+        assert(w > 0.0f);
+        int idx = last_used_chain(sys);
+        assert(idx >= 0);
+        assert(sys->dyn_chains[idx].chain.source_count == 1u);
+    }
+    /* A monospace family gives every ASCII letter the same advance. */
+    assert(approx_eq(style_width(s, "monospace", 16.0f, 1.0f, "iiiiiiii"),
+                style_width(s, "monospace", 16.0f, 1.0f, "MMMMMMMM"), 0.01f));
+
+    static const char *const pairs[][2] = {
+        { "DejaVu Sans", "DejaVu Serif" },
+        { "Liberation Sans", "Liberation Serif" },
+        { "Arial", "Times New Roman" },
+        { "Helvetica", "Times" },
+    };
+    const char *sans = NULL;
+    const char *serif = NULL;
+    for (size_t i = 0u; i < sizeof(pairs) / sizeof(pairs[0]) && !sans; i++) {
+        if (family_resolves(s, sys, pairs[i][0]) && family_resolves(s, sys, pairs[i][1])) {
+            sans = pairs[i][0];
+            serif = pairs[i][1];
+        }
+    }
+    if (serif && sans) {
+        float w_serif = style_width(s, serif, 16.0f, 1.0f, "Hamburgefonstiv");
+        float w_sans = style_width(s, sans, 16.0f, 1.0f, "Hamburgefonstiv");
+        assert(w_serif != w_sans);
+        int idx = last_used_chain(sys);
+        const wui_tk_font_source *src =
+            &sys->sources[sys->dyn_chains[idx].chain.source_indices[0] - 1u];
+        assert(src->family_hash == wui_tk_font_family_hash(sans, strlen(sans)));
+        /* An unresolved family is skipped in favor of the next listed family. */
+        char list[128];
+        snprintf(list, sizeof(list), "Wui Tk Missing Family, %s", serif);
+        assert(style_width(s, list, 16.0f, 1.0f, "Hamburgefonstiv") == w_serif);
+        /* A bold request resolves the bold face of the family where one is installed. */
+        wui_tk_font_text_style bold = { .family = sans, .weight = 700u, .size_px = 16.0f };
+        wui_tk_font_text_extent ext;
+        assert(wui_tk_font_measure_text_px(s, &bold, wui_tk_cstr("Hamburgefonstiv"), 0.0f, &ext) ==
+               WUI_TK_OK);
+        idx = last_used_chain(sys);
+        src = &sys->sources[sys->dyn_chains[idx].chain.source_indices[0] - 1u];
+        assert(src->family_hash == wui_tk_font_family_hash(sans, strlen(sans)));
+        if (src->weight >= 600u) {
+            assert(ext.width_px > w_sans);
+        }
+    } else {
+        printf("test_font_text: no known sans and serif family pair installed; skipping named lookup\n");
+    }
+
+    /* A family that resolves nowhere falls back to the role chain. */
+    float role = style_width(s, NULL, 16.0f, 1.0f, "Hamburgefonstiv");
+    assert(style_width(s, "Wui Tk Missing Family", 16.0f, 1.0f, "Hamburgefonstiv") == role);
+    int idx = last_used_chain(sys);
+    assert(idx >= 0 && sys->dyn_chains[idx].chain.source_count == 0u);
+
+    /* An uninstalled font file, attached by path, adds its family to the session's family
+     * list, and the family resolves to the attached face. test_attached_fixture_resolution()
+     * runs the same family check by default with a fixture font in memory; this file variant
+     * runs only when WUI_TK_TEST_UNINSTALLED_TTF names a font file. */
+    const char *fixture = getenv("WUI_TK_TEST_UNINSTALLED_TTF");
+    if (fixture && fixture[0] != '\0') {
+        wui_tk_font_family_list *before = NULL;
+        wui_tk_font_family_list *after = NULL;
+        assert(wui_tk_font_new_family_list(s, &before) == WUI_TK_OK);
+        wui_tk_font_attach_args args = { .role = WUI_TK_FONT_ICON };
+        assert(wui_tk_font_attach_file(s, fixture, &args) == WUI_TK_OK);
+        assert(wui_tk_font_new_family_list(s, &after) == WUI_TK_OK);
+        const char *added = NULL;
+        for (size_t i = 0u; i < after->count && !added; i++) {
+            bool known = false;
+            for (size_t j = 0u; j < before->count && !known; j++) {
+                known = strcmp(after->names[i], before->names[j]) == 0;
+            }
+            added = known ? NULL : after->names[i];
+        }
+        uint32_t attached_idx = 0u;
+        for (uint32_t i = 0u; i < sys->source_count; i++) {
+            if (sys->sources[i].live && sys->sources[i].role == WUI_TK_FONT_ICON &&
+                !sys->sources[i].is_system_fallback && !sys->sources[i].is_dynamic) {
+                attached_idx = i + 1u;
+            }
+        }
+        assert(attached_idx != 0u);
+        if (added) {
+            (void)style_width(s, added, 16.0f, 1.0f, "Hamburgefonstiv");
+            idx = last_used_chain(sys);
+            assert(idx >= 0 && sys->dyn_chains[idx].chain.source_count == 1u);
+            const wui_tk_font_source *src = source_at(sys, sys->dyn_chains[idx].chain.source_indices[0]);
+            assert(src->shared_face == source_at(sys, attached_idx)->shared_face);
+            printf("test_font_text: fixture family \"%s\" resolves to the attached face\n", added);
+        } else {
+            printf("test_font_text: fixture family already installed; skipping fixture lookup\n");
+        }
+        wui_tk_font_done_family_list(after);
+        wui_tk_font_done_family_list(before);
+    }
+    wui_tk_font_done_session(s);
+    printf("test_font_text: platform family resolution OK\n");
+}
+
+/* With the platform family lookup enabled, a family that no platform installs resolves to the
+ * face that the session attached from memory, and the family chain measures with that face. */
+static void test_attached_fixture_resolution(void) {
+    uint8_t bytes[FIXTURE_FONT_MAX_BYTES];
+    size_t len = build_fixture(FIXTURE_FAMILY, bytes);
+    wui_tk_font_session *s = NULL;
+    assert(wui_tk_font_new_session(&s) == WUI_TK_OK);
+    wui_tk_font_system *sys = wui_tk_font_shared_system(s);
+    assert(sys != NULL);
+    const char *text = "Hamburgefonstiv";
+
+    float role = style_width(s, NULL, 16.0f, 1.0f, text);
+    assert(style_width(s, FIXTURE_FAMILY, 16.0f, 1.0f, text) == role);
+    int idx = last_used_chain(sys);
+    assert(idx >= 0 && sys->dyn_chains[idx].chain.source_count == 0u);
+
+    wui_tk_font_attach_args args = { .role = WUI_TK_FONT_ICON };
+    assert(wui_tk_font_attach_memory(s, bytes, len, &args) == WUI_TK_OK);
+    const uint32_t attached = attached_source(sys, WUI_TK_FONT_ICON);
+    assert(attached != 0u);
+    assert(source_at(sys, attached)->family_hash ==
+           wui_tk_font_family_hash(FIXTURE_FAMILY, strlen(FIXTURE_FAMILY)));
+
+    float w = style_width(s, "Wui Tk Missing Family, 'WUI TK FIXTURE', sans-serif", 16.0f, 1.0f,
+                          text);
+    assert(approx_eq(w, fixture_width(text, 16.0f), 0.5f));
+    idx = last_used_chain(sys);
+    assert(idx >= 0 && sys->dyn_chains[idx].chain.source_count >= 1u);
+    const wui_tk_font_source *src = source_at(sys, sys->dyn_chains[idx].chain.source_indices[0]);
+    assert(src->is_dynamic);
+    assert(src->shared_face == source_at(sys, attached)->shared_face);
+    /* Physical sizes scale with the ratio. */
+    assert(approx_eq(style_width(s, FIXTURE_FAMILY, 32.0f, 2.0f, text), 2.0f * w, 0.5f));
+    wui_tk_font_done_session(s);
+    printf("test_font_text: attached fixture family resolution OK\n");
+}
+
+/* Churning many families keeps at most WUI_TK_FONT_DYN_CHAIN_MAX chains, bounds the source
+ * slots, and recycles dead source slots, so a family resolves after more cumulative family
+ * faces than 8-bit slot indexes can number. */
+static void test_lru_bound_and_recycling(void) {
+    wui_tk_font_session *s = NULL;
+    assert(wui_tk_font_new_session(&s) == WUI_TK_OK);
+    wui_tk_font_system *sys = wui_tk_font_shared_system(s);
+    assert(sys != NULL);
+
+    wui_tk_font_family_list *list = NULL;
+    assert(wui_tk_font_new_family_list(s, &list) == WUI_TK_OK);
+    size_t real = list->count;
+    char family[300];
+    uint32_t max_sources = 0u;
+    const uint32_t gen0 = sys->next_generation;
+    char early[300] = "";
+    wui_tk_font_text_style early_style = {0};
+    for (size_t i = 0u; i < 600u; i++) {
+        if (real > 0u && (i % 3u) != 2u) {
+            snprintf(family, sizeof(family), "%s", list->names[(i * 7u) % real]);
+        } else {
+            snprintf(family, sizeof(family), "Missing %zu, Missing %zu b", i, i);
+        }
+        wui_tk_font_text_style style = {
+            .family = family,
+            .weight = (uint32_t)(100u * (1u + i % 9u)),
+            .italic = (i % 4u) == 0u,
+            .size_px = 12.0f + (float)(i % 3u),
+        };
+        wui_tk_font_text_metrics m;
+        assert(wui_tk_font_get_text_metrics(s, &style, &m) == WUI_TK_OK);
+        assert(m.line_height_px > 0.0f);
+        assert(live_chain_count(sys) <= WUI_TK_FONT_DYN_CHAIN_MAX);
+        assert(live_dynamic_sources(sys) <= WUI_TK_FONT_DYN_CHAIN_MAX * WUI_TK_FONT_DYN_FACE_MAX);
+        /* Family faces reuse dead slots, so they never occupy more slots than the chains can
+         * hold at once, next to the role and system fallback faces. */
+        const uint32_t bound =
+            live_fixed_sources(sys) + WUI_TK_FONT_DYN_CHAIN_MAX * WUI_TK_FONT_DYN_FACE_MAX;
+        assert(bound < WUI_TK_FONT_SOURCE_SLOT_MAX);
+        assert(sys->source_count <= bound);
+        if (sys->source_count > max_sources) {
+            max_sources = sys->source_count;
+        }
+        int idx = last_used_chain(sys);
+        if (early[0] == '\0' && idx >= 0 && sys->dyn_chains[idx].chain.source_count == 1u) {
+            snprintf(early, sizeof(early), "%s", family);
+            early_style = style;
+            early_style.family = early;
+        }
+    }
+    wui_tk_font_done_family_list(list);
+
+    /* After more cumulative family faces than slot indexes below 256, the family that
+     * resolved first resolves again once its chain has been evicted. */
+    const uint32_t opened = sys->next_generation - gen0;
+    if (early[0] != '\0' && opened > WUI_TK_FONT_SOURCE_SLOT_MAX) {
+        wui_tk_font_text_metrics m;
+        for (int i = 0; i < (int)WUI_TK_FONT_DYN_CHAIN_MAX; i++) {
+            snprintf(family, sizeof(family), "Evict Early %d", i);
+            wui_tk_font_text_style churn = { .family = family, .size_px = 13.0f };
+            assert(wui_tk_font_get_text_metrics(s, &churn, &m) == WUI_TK_OK);
+        }
+        assert(wui_tk_font_get_text_metrics(s, &early_style, &m) == WUI_TK_OK);
+        int idx = last_used_chain(sys);
+        assert(idx >= 0 && sys->dyn_chains[idx].chain.source_count == 1u);
+    } else {
+        printf("test_font_text: %u family faces opened; skipping late resolution of an early "
+               "family (test_slot_recycling_with_fixtures covers it)\n", opened);
+    }
+
+    /* A chain touched between churn steps survives; one left untouched is evicted. */
+    wui_tk_font_text_style keep = { .family = "Keep Me, Also Missing", .size_px = 13.0f };
+    wui_tk_font_text_metrics m;
+    assert(wui_tk_font_get_text_metrics(s, &keep, &m) == WUI_TK_OK);
+    int kept = last_used_chain(sys);
+    assert(kept >= 0);
+    assert(strcmp(sys->dyn_chains[kept].key, "keep me\x1f" "also missing") == 0);
+    for (int i = 0; i < 40; i++) {
+        snprintf(family, sizeof(family), "Evictor %d", i);
+        wui_tk_font_text_style churn = { .family = family, .size_px = 13.0f };
+        assert(wui_tk_font_get_text_metrics(s, &churn, &m) == WUI_TK_OK);
+        assert(wui_tk_font_get_text_metrics(s, &keep, &m) == WUI_TK_OK);
+        assert(last_used_chain(sys) == kept);
+    }
+    for (int i = 0; i < (int)WUI_TK_FONT_DYN_CHAIN_MAX; i++) {
+        snprintf(family, sizeof(family), "Final %d", i);
+        wui_tk_font_text_style churn = { .family = family, .size_px = 13.0f };
+        assert(wui_tk_font_get_text_metrics(s, &churn, &m) == WUI_TK_OK);
+    }
+    for (uint32_t i = 0u; i < WUI_TK_FONT_DYN_CHAIN_MAX; i++) {
+        assert(!sys->dyn_chains[i].live ||
+               strcmp(sys->dyn_chains[i].key, "keep me\x1f" "also missing") != 0);
+    }
+    printf("test_font_text: LRU bound OK (%zu installed families, %u family faces opened, peak "
+           "%u source slots)\n", real, opened, max_sources);
+    wui_tk_font_done_session(s);
+}
+
+/* Physical inputs convert to logical units and back without touching the font system's
+ * device pixel ratio. */
+static void test_dpr_conversion(void) {
+    wui_tk_font_session *s = NULL;
+    assert(wui_tk_font_new_session(&s) == WUI_TK_OK);
+    wui_tk_font_system *sys = wui_tk_font_shared_system(s);
+    assert(sys != NULL);
+    const char *text = "Device pixel ratio 123";
+    const char *family = "sans-serif";
+
+    float w1 = style_width(s, family, 13.0f, 1.0f, text);
+    float w2 = style_width(s, family, 26.0f, 2.0f, text);
+    float w15 = style_width(s, family, 19.5f, 1.5f, text);
+    assert(w1 > 0.0f);
+    assert(approx_eq(w2, 2.0f * w1, 0.5f));
+    assert(approx_eq(w15, 1.5f * w1, 0.5f));
+    assert(wui_tk_font_system_get_dpr(sys) == 1.0f);
+
+    wui_tk_font_text_style s1 = { .family = family, .size_px = 13.0f, .device_pixel_ratio = 1.0f };
+    wui_tk_font_text_style s2 = { .family = family, .size_px = 26.0f, .device_pixel_ratio = 2.0f };
+    wui_tk_font_text_metrics m1;
+    wui_tk_font_text_metrics m2;
+    assert(wui_tk_font_get_text_metrics(s, &s1, &m1) == WUI_TK_OK);
+    assert(wui_tk_font_get_text_metrics(s, &s2, &m2) == WUI_TK_OK);
+    assert(approx_eq(m2.line_height_px, 2.0f * m1.line_height_px, 0.01f));
+    assert(approx_eq(m2.baseline_px, 2.0f * m1.baseline_px, 0.01f));
+    assert(approx_eq(m2.ascent_px, 2.0f * m1.ascent_px, 0.01f));
+    assert(wui_tk_font_system_get_dpr(sys) == 1.0f);
+
+    /* With the frames at 2x, physical results stay within rounding of the 1x results, and
+     * caret queries scale the same way. */
+    wui_tk_font_begin_frame(s, 2.0f);
+    assert(wui_tk_font_system_get_dpr(sys) == 2.0f);
+    float w2b = style_width(s, family, 26.0f, 2.0f, text);
+    if (session_family_count(s) > 0u) {
+        /* Shaped advances do not depend on the ratio; the built-in 5x7 font snaps its cell
+         * width to device pixels, so a fontless platform skips this check. */
+        assert(approx_eq(w2b, w2, 1.0f));
+    }
+    float x1 = 0.0f;
+    float x2 = 0.0f;
+    assert(wui_tk_font_get_caret_x(s, &s1, wui_tk_cstr(text), 6u, &x1) == WUI_TK_OK);
+    assert(wui_tk_font_get_caret_x(s, &s2, wui_tk_cstr(text), 6u, &x2) == WUI_TK_OK);
+    assert(x1 > 0.0f && approx_eq(x2, 2.0f * x1, 0.5f));
+    size_t off = 0u;
+    assert(wui_tk_font_hit_test_text(s, &s2, wui_tk_cstr(text), x2 + 0.1f, &off, NULL) == WUI_TK_OK);
+    assert(off == 6u);
+    assert(wui_tk_font_system_get_dpr(sys) == 2.0f);
+
+    /* Zero size and ratio select 13 logical pixels at ratio 1. */
+    wui_tk_font_text_style zero = {0};
+    wui_tk_font_text_metrics mz;
+    assert(wui_tk_font_get_text_metrics(s, &zero, &mz) == WUI_TK_OK);
+    assert(mz.line_height_px == 13.0f);
+    assert(wui_tk_font_get_text_metrics(s, NULL, &mz) == WUI_TK_OK);
+    assert(mz.line_height_px == 13.0f);
+    wui_tk_font_done_session(s);
+    printf("test_font_text: DPR conversion OK\n");
+}
+
+static bool is_boundary(size_t off, const size_t *bounds, size_t count) {
+    for (size_t i = 0u; i < count; i++) {
+        if (bounds[i] == off) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Caret, hit-test, and fit results land on grapheme boundaries of multi-byte UTF-8. */
+static void test_caret_helpers_multibyte(void) {
+    wui_tk_font_session *s = NULL;
+    assert(wui_tk_font_new_session(&s) == WUI_TK_OK);
+    /* a, e-acute (2 bytes), euro sign (3), U+1F600 (4), e + combining acute (1 + 2), x. */
+    static const char text[] = "a\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80" "e\xCC\x81" "x";
+    static const size_t bounds[] = { 0u, 1u, 3u, 6u, 10u, 13u, 14u };
+    const size_t nb = sizeof(bounds) / sizeof(bounds[0]);
+    wui_tk_str str = wui_tk_str_from(text, sizeof(text) - 1u);
+    assert(str.len == 14u);
+    wui_tk_font_text_style style = { .family = "sans-serif", .size_px = 18.0f };
+
+    float xs[sizeof(bounds) / sizeof(bounds[0])];
+    for (size_t i = 0u; i < nb; i++) {
+        assert(wui_tk_font_get_caret_x(s, &style, str, bounds[i], &xs[i]) == WUI_TK_OK);
+        if (i > 0u) {
+            assert(xs[i] >= xs[i - 1u]);
+        }
+    }
+    assert(xs[0] == 0.0f && xs[nb - 1u] > 0.0f);
+    wui_tk_font_text_extent ext;
+    assert(wui_tk_font_measure_text_px(s, &style, str, 0.0f, &ext) == WUI_TK_OK);
+    assert(approx_eq(ext.width_px, xs[nb - 1u], 0.01f));
+
+    /* An offset inside a UTF-8 sequence or a grapheme cluster selects the cluster start. */
+    float x = 0.0f;
+    assert(wui_tk_font_get_caret_x(s, &style, str, 2u, &x) == WUI_TK_OK && x == xs[1]);
+    assert(wui_tk_font_get_caret_x(s, &style, str, 8u, &x) == WUI_TK_OK && x == xs[3]);
+    assert(wui_tk_font_get_caret_x(s, &style, str, 11u, &x) == WUI_TK_OK && x == xs[4]);
+    assert(wui_tk_font_get_caret_x(s, &style, str, 12u, &x) == WUI_TK_OK && x == xs[4]);
+    assert(wui_tk_font_get_caret_x(s, &style, str, 999u, &x) == WUI_TK_OK && x == xs[nb - 1u]);
+
+    for (float px = -5.0f; px < xs[nb - 1u] + 20.0f; px += 0.75f) {
+        size_t off = 99u;
+        float cx = -1.0f;
+        assert(wui_tk_font_hit_test_text(s, &style, str, px, &off, &cx) == WUI_TK_OK);
+        assert(is_boundary(off, bounds, nb));
+        size_t len = 99u;
+        float fw = -1.0f;
+        assert(wui_tk_font_fit_text(s, &style, str, px, &len, &fw) == WUI_TK_OK);
+        assert(is_boundary(len, bounds, nb));
+        assert(fw <= (px > 0.0f ? px : 0.0f) + 0.01f);
+        /* The fitted prefix is the longest: the next boundary does not fit. */
+        for (size_t i = 0u; i + 1u < nb; i++) {
+            if (bounds[i] == len) {
+                assert(xs[i + 1u] > px || px <= 0.0f);
+                assert(approx_eq(fw, xs[i], 0.01f));
+            }
+        }
+    }
+    for (size_t i = 0u; i < nb; i++) {
+        size_t off = 0u;
+        assert(wui_tk_font_hit_test_text(s, &style, str, xs[i], &off, NULL) == WUI_TK_OK);
+        bool tie = (i > 0u && xs[i] == xs[i - 1u]) || (i + 1u < nb && xs[i] == xs[i + 1u]);
+        if (!tie) {
+            assert(off == bounds[i]);
+        }
+    }
+
+    /* The helpers measure the first line; a CRLF ending stays outside the line. */
+    wui_tk_str two = wui_tk_cstr("ab\r\ncd");
+    size_t len = 0u;
+    assert(wui_tk_font_fit_text(s, &style, two, 1000.0f, &len, NULL) == WUI_TK_OK && len == 2u);
+    size_t off = 0u;
+    assert(wui_tk_font_hit_test_text(s, &style, two, 1000.0f, &off, NULL) == WUI_TK_OK && off == 2u);
+    float x_ab = 0.0f;
+    float x_far = 0.0f;
+    assert(wui_tk_font_get_caret_x(s, &style, two, 2u, &x_ab) == WUI_TK_OK);
+    assert(wui_tk_font_get_caret_x(s, &style, two, 5u, &x_far) == WUI_TK_OK);
+    assert(x_ab > 0.0f && x_ab == x_far);
+    assert(wui_tk_font_measure_text_px(s, &style, two, 0.0f, &ext) == WUI_TK_OK);
+    assert(ext.line_count == 2u);
+
+    /* Wrapping splits at spaces. */
+    wui_tk_str words = wui_tk_cstr("alpha beta gamma delta");
+    assert(wui_tk_font_measure_text_px(s, &style, words, 0.0f, &ext) == WUI_TK_OK);
+    float full = ext.width_px;
+    assert(wui_tk_font_measure_text_px(s, &style, words, full * 0.6f, &ext) == WUI_TK_OK);
+    assert(ext.line_count >= 2u && ext.width_px <= full * 0.6f + 0.01f);
+
+    /* Empty text measures one empty line and every caret helper returns offset 0. */
+    wui_tk_str empty = wui_tk_str_from(NULL, 0u);
+    assert(wui_tk_font_measure_text_px(s, &style, empty, 0.0f, &ext) == WUI_TK_OK);
+    assert(ext.width_px == 0.0f && ext.line_count == 1u && ext.height_px > 0.0f);
+    assert(wui_tk_font_hit_test_text(s, &style, empty, 50.0f, &off, NULL) == WUI_TK_OK && off == 0u);
+    assert(wui_tk_font_fit_text(s, &style, empty, 50.0f, &len, NULL) == WUI_TK_OK && len == 0u);
+    assert(wui_tk_font_get_caret_x(s, &style, empty, 3u, &x) == WUI_TK_OK && x == 0.0f);
+    wui_tk_font_done_session(s);
+    printf("test_font_text: caret helpers on multi-byte UTF-8 OK\n");
+}
+
+static void test_validation(void) {
+    wui_tk_font_session *s = NULL;
+    assert(wui_tk_font_new_session(&s) == WUI_TK_OK);
+    wui_tk_font_text_metrics m;
+    wui_tk_font_text_extent ext;
+    size_t off = 0u;
+    float x = 0.0f;
+    wui_tk_str text = wui_tk_cstr("abc");
+    assert(wui_tk_font_get_text_metrics(NULL, NULL, &m) == WUI_TK_ERR_INVALID_ARG);
+    assert(wui_tk_font_get_text_metrics(s, NULL, NULL) == WUI_TK_ERR_INVALID_ARG);
+    wui_tk_font_text_style bad = { .role = WUI_TK_FONT_ROLE_COUNT };
+    assert(wui_tk_font_get_text_metrics(s, &bad, &m) == WUI_TK_ERR_INVALID_ARG);
+    bad = (wui_tk_font_text_style){ .weight = 1001u };
+    assert(wui_tk_font_measure_text_px(s, &bad, text, 0.0f, &ext) == WUI_TK_ERR_INVALID_ARG);
+    bad = (wui_tk_font_text_style){ .size_px = -1.0f };
+    assert(wui_tk_font_hit_test_text(s, &bad, text, 1.0f, &off, NULL) == WUI_TK_ERR_INVALID_ARG);
+    bad = (wui_tk_font_text_style){ .device_pixel_ratio = NAN };
+    assert(wui_tk_font_get_caret_x(s, &bad, text, 1u, &x) == WUI_TK_ERR_INVALID_ARG);
+    bad = (wui_tk_font_text_style){ .size_px = 9000.0f };
+    assert(wui_tk_font_fit_text(s, &bad, text, 10.0f, &off, NULL) == WUI_TK_ERR_INVALID_ARG);
+    wui_tk_str broken = wui_tk_str_from(NULL, 3u);
+    assert(wui_tk_font_measure_text_px(s, NULL, broken, 0.0f, &ext) == WUI_TK_ERR_INVALID_ARG);
+    assert(wui_tk_font_hit_test_text(s, NULL, text, INFINITY, &off, NULL) == WUI_TK_ERR_INVALID_ARG);
+    assert(wui_tk_font_fit_text(s, NULL, text, NAN, &off, NULL) == WUI_TK_ERR_INVALID_ARG);
+    assert(wui_tk_font_fit_text(s, NULL, text, 10.0f, NULL, NULL) == WUI_TK_ERR_INVALID_ARG);
+    assert(wui_tk_font_get_caret_x(s, NULL, text, 1u, NULL) == WUI_TK_ERR_INVALID_ARG);
+    wui_tk_font_done_session(s);
+    printf("test_font_text: validation OK\n");
+}
+
+typedef struct isolation_job {
+    wui_tk_font_session *session;
+    const char *family;
+    float expected;
+    int iterations;
+} isolation_job;
+
+static void *isolation_worker(void *arg) {
+    isolation_job *job = (isolation_job *)arg;
+    char churn[64];
+    for (int i = 0; i < job->iterations; i++) {
+        float w = style_width(job->session, job->family, 15.0f, 1.0f, "Isolation");
+        assert(w == job->expected);
+        snprintf(churn, sizeof(churn), "Churn %d", i);
+        (void)style_width(job->session, churn, 15.0f, 1.0f, "Isolation");
+    }
+    return NULL;
+}
+
+/* Sessions keep separate family chains: an attachment or churn in one session never reaches
+ * the other, and both measure concurrently. */
+static void test_session_isolation(const face_pair *fp) {
+    wui_tk_font_session *a = NULL;
+    wui_tk_font_session *b = NULL;
+    assert(wui_tk_font_new_session(&a) == WUI_TK_OK);
+    assert(wui_tk_font_new_session(&b) == WUI_TK_OK);
+    wui_tk_font_attach_args args = { .role = WUI_TK_FONT_REGULAR };
+    assert(wui_tk_font_attach_file(a, fp->sans_path, &args) == WUI_TK_OK);
+    assert(wui_tk_font_attach_file(b, fp->serif_path, &args) == WUI_TK_OK);
+
+    float a_role = style_width(a, NULL, 15.0f, 1.0f, "Isolation");
+    float b_role = style_width(b, NULL, 15.0f, 1.0f, "Isolation");
+    assert(a_role != b_role);
+    /* Each session resolves the family attached to it without a platform lookup winning. */
+    float a_sans = style_width(a, fp->sans_family, 15.0f, 1.0f, "Isolation");
+    float b_serif = style_width(b, fp->serif_family, 15.0f, 1.0f, "Isolation");
+    assert(a_sans == a_role);
+    assert(b_serif == b_role);
+
+    wui_tk_font_system *sa = wui_tk_font_shared_system_peek(a);
+    wui_tk_font_system *sb = wui_tk_font_shared_system_peek(b);
+    assert(sa && sb && sa != sb && sa->dyn_chains != sb->dyn_chains);
+    int b_chain = last_used_chain(sb);
+    assert(b_chain >= 0);
+    uint64_t b_use = sb->dyn_chains[b_chain].last_use;
+    char family[64];
+    for (int i = 0; i < 40; i++) {
+        snprintf(family, sizeof(family), "A Churn %d", i);
+        (void)style_width(a, family, 15.0f, 1.0f, "Isolation");
+    }
+    assert(sb->dyn_chains[b_chain].live && sb->dyn_chains[b_chain].last_use == b_use);
+
+#ifndef _WIN32
+    isolation_job ja = { a, fp->sans_family, a_sans, 200 };
+    isolation_job jb = { b, fp->serif_family, b_serif, 200 };
+    pthread_t ta;
+    pthread_t tb;
+    assert(pthread_create(&ta, NULL, isolation_worker, &ja) == 0);
+    assert(pthread_create(&tb, NULL, isolation_worker, &jb) == 0);
+    assert(pthread_join(ta, NULL) == 0);
+    assert(pthread_join(tb, NULL) == 0);
+#else
+    (void)isolation_worker;
+#endif
+    wui_tk_font_done_session(a);
+    assert(style_width(b, fp->serif_family, 15.0f, 1.0f, "Isolation") == b_serif);
+    wui_tk_font_done_session(b);
+    printf("test_font_text: session isolation OK\n");
+}
+
+int main(void) {
+    test_validation();
+    test_family_key_quoting();
+    test_slot_recycling_with_fixtures();
+    test_fallback_miss_cache();
+    test_dpr_conversion();
+    test_caret_helpers_multibyte();
+    test_attached_fixture_resolution();
+    test_platform_family_resolution();
+    test_lru_bound_and_recycling();
+    face_pair fp;
+    if (find_face_pair(&fp)) {
+        test_role_behavior_unchanged(&fp);
+        test_attached_family_resolution(&fp);
+        test_per_chain_cache_keying(&fp);
+        test_session_isolation(&fp);
+    } else {
+        printf("test_font_text: no sans and serif font files found; skipping attached-face tests\n");
+    }
+    printf("test_font_text: all tests passed\n");
+    return 0;
+}

@@ -48,7 +48,268 @@ typedef struct wui_tk_ft_state {
     bool fc_tried;
     bool fc_pinned;
 #endif
+#ifdef _WIN32
+    /* DirectWrite family lookup state, created on first use under the font system mutex. */
+    HMODULE dw_dll;
+    void *dw_factory;
+    void *dw_collection;
+    bool dw_tried;
+#endif
 } wui_tk_ft_state;
+
+#ifdef _WIN32
+/* DirectWrite through a dynamically loaded dwrite.dll. The Windows SDK declares the
+ * DirectWrite interfaces for C++ only, so this file declares the vtable prefixes that it
+ * calls; each method keeps the slot order of dwrite.h. */
+typedef struct wui_tk_dw_unknown_vtbl {
+    HRESULT (WINAPI *QueryInterface)(void *self, REFIID riid, void **out);
+    ULONG (WINAPI *AddRef)(void *self);
+    ULONG (WINAPI *Release)(void *self);
+} wui_tk_dw_unknown_vtbl;
+
+typedef struct wui_tk_dw_object {
+    const wui_tk_dw_unknown_vtbl *lpVtbl;
+} wui_tk_dw_object;
+
+typedef struct wui_tk_dw_factory_vtbl {
+    wui_tk_dw_unknown_vtbl unknown;
+    HRESULT (WINAPI *GetSystemFontCollection)(void *self, void **collection,
+                                                          BOOL check_for_updates);
+} wui_tk_dw_factory_vtbl;
+
+typedef struct wui_tk_dw_collection_vtbl {
+    wui_tk_dw_unknown_vtbl unknown;
+    UINT32 (WINAPI *GetFontFamilyCount)(void *self);
+    HRESULT (WINAPI *GetFontFamily)(void *self, UINT32 index, void **family);
+    HRESULT (WINAPI *FindFamilyName)(void *self, const WCHAR *name, UINT32 *index,
+                                                BOOL *exists);
+} wui_tk_dw_collection_vtbl;
+
+typedef struct wui_tk_dw_family_vtbl {
+    wui_tk_dw_unknown_vtbl unknown;
+    HRESULT (WINAPI *GetFontCollection)(void *self, void **collection);
+    UINT32 (WINAPI *GetFontCount)(void *self);
+    HRESULT (WINAPI *GetFont)(void *self, UINT32 index, void **font);
+    HRESULT (WINAPI *GetFamilyNames)(void *self, void **names);
+    HRESULT (WINAPI *GetFirstMatchingFont)(void *self, int weight, int stretch,
+                                                      int style, void **font);
+} wui_tk_dw_family_vtbl;
+
+typedef struct wui_tk_dw_font_vtbl {
+    wui_tk_dw_unknown_vtbl unknown;
+    HRESULT (WINAPI *GetFontFamily)(void *self, void **family);
+    int (WINAPI *GetWeight)(void *self);
+    int (WINAPI *GetStretch)(void *self);
+    int (WINAPI *GetStyle)(void *self);
+    BOOL (WINAPI *IsSymbolFont)(void *self);
+    HRESULT (WINAPI *GetFaceNames)(void *self, void **names);
+    HRESULT (WINAPI *GetInformationalStrings)(void *self, int id, void **strings,
+                                                         BOOL *exists);
+    int (WINAPI *GetSimulations)(void *self);
+    void (WINAPI *GetMetrics)(void *self, void *metrics);
+    HRESULT (WINAPI *HasCharacter)(void *self, UINT32 cp, BOOL *exists);
+    HRESULT (WINAPI *CreateFontFace)(void *self, void **face);
+} wui_tk_dw_font_vtbl;
+
+typedef struct wui_tk_dw_face_vtbl {
+    wui_tk_dw_unknown_vtbl unknown;
+    int (WINAPI *GetType)(void *self);
+    HRESULT (WINAPI *GetFiles)(void *self, UINT32 *count, void **files);
+    UINT32 (WINAPI *GetIndex)(void *self);
+} wui_tk_dw_face_vtbl;
+
+typedef struct wui_tk_dw_file_vtbl {
+    wui_tk_dw_unknown_vtbl unknown;
+    HRESULT (WINAPI *GetReferenceKey)(void *self, const void **key, UINT32 *key_size);
+    HRESULT (WINAPI *GetLoader)(void *self, void **loader);
+} wui_tk_dw_file_vtbl;
+
+typedef struct wui_tk_dw_local_loader_vtbl {
+    wui_tk_dw_unknown_vtbl unknown;
+    HRESULT (WINAPI *CreateStreamFromKey)(void *self, const void *key, UINT32 key_size,
+                                                     void **stream);
+    HRESULT (WINAPI *GetFilePathLengthFromKey)(void *self, const void *key,
+                                                          UINT32 key_size, UINT32 *length);
+    HRESULT (WINAPI *GetFilePathFromKey)(void *self, const void *key, UINT32 key_size,
+                                                    WCHAR *path, UINT32 path_size);
+} wui_tk_dw_local_loader_vtbl;
+
+#define WUI_TK_DW_VTBL(obj, type) ((const type *)(const void *)((wui_tk_dw_object *)(obj))->lpVtbl)
+
+typedef HRESULT (WINAPI *wui_tk_dw_create_factory_fn)(int factory_type, REFIID iid, void **factory);
+
+static const GUID k_wui_tk_iid_dwrite_factory = {
+    0xb859ee5au, 0xd838u, 0x4b5bu, { 0xa2u, 0xe8u, 0x1au, 0xdcu, 0x7du, 0x93u, 0xdbu, 0x48u }
+};
+static const GUID k_wui_tk_iid_dwrite_local_loader = {
+    0xb2d9f3ecu, 0xc9feu, 0x4a11u, { 0xa2u, 0xecu, 0xd8u, 0x62u, 0x08u, 0xf7u, 0xc0u, 0xa2u }
+};
+
+#define WUI_TK_DW_STRETCH_NORMAL 5
+#define WUI_TK_DW_STYLE_NORMAL 0
+#define WUI_TK_DW_STYLE_ITALIC 2
+
+static void dw_release(void *obj) {
+    if (obj) {
+        WUI_TK_DW_VTBL(obj, wui_tk_dw_unknown_vtbl)->Release(obj);
+    }
+}
+
+/* Loads dwrite.dll and the system font collection on first use. Called under sys->mutex. */
+static void *dw_collection(wui_tk_ft_state *st) {
+    if (!st) {
+        return NULL;
+    }
+    if (st->dw_collection || st->dw_tried) {
+        return st->dw_collection;
+    }
+    st->dw_tried = true;
+    st->dw_dll = LoadLibraryW(L"dwrite.dll");
+    if (!st->dw_dll) {
+        return NULL;
+    }
+    wui_tk_dw_create_factory_fn create = NULL;
+    FARPROC proc = GetProcAddress(st->dw_dll, "DWriteCreateFactory");
+    memcpy(&create, &proc, sizeof(create));
+    void *factory = NULL;
+    /* DWRITE_FACTORY_TYPE_ISOLATED keeps the factory state private to this font system. */
+    if (!create || FAILED(create(1, &k_wui_tk_iid_dwrite_factory, &factory)) || !factory) {
+        FreeLibrary(st->dw_dll);
+        st->dw_dll = NULL;
+        return NULL;
+    }
+    void *collection = NULL;
+    if (FAILED(WUI_TK_DW_VTBL(factory, wui_tk_dw_factory_vtbl)->GetSystemFontCollection(
+            factory, &collection, FALSE)) || !collection) {
+        dw_release(factory);
+        FreeLibrary(st->dw_dll);
+        st->dw_dll = NULL;
+        return NULL;
+    }
+    st->dw_factory = factory;
+    st->dw_collection = collection;
+    return collection;
+}
+
+static void dw_shutdown(wui_tk_ft_state *st) {
+    dw_release(st->dw_collection);
+    dw_release(st->dw_factory);
+    st->dw_collection = NULL;
+    st->dw_factory = NULL;
+    if (st->dw_dll) {
+        FreeLibrary(st->dw_dll);
+        st->dw_dll = NULL;
+    }
+}
+
+/* Writes the local file path (UTF-8) and collection index of font. Returns false for a font
+ * that a non-local loader serves, such as a cloud or in-memory font. */
+static bool dw_font_file_path(void *font, char *out_path, size_t out_path_cap,
+                              uint32_t *out_face_index) {
+    void *face = NULL;
+    if (FAILED(WUI_TK_DW_VTBL(font, wui_tk_dw_font_vtbl)->CreateFontFace(font, &face)) || !face) {
+        return false;
+    }
+    bool ok = false;
+    void *file = NULL;
+    void *loader = NULL;
+    void *local = NULL;
+    UINT32 file_count = 0u;
+    const wui_tk_dw_face_vtbl *fv = WUI_TK_DW_VTBL(face, wui_tk_dw_face_vtbl);
+    if (SUCCEEDED(fv->GetFiles(face, &file_count, NULL)) && file_count >= 1u) {
+        file_count = 1u;
+        if (SUCCEEDED(fv->GetFiles(face, &file_count, &file)) && file) {
+            const void *key = NULL;
+            UINT32 key_size = 0u;
+            const wui_tk_dw_file_vtbl *fiv = WUI_TK_DW_VTBL(file, wui_tk_dw_file_vtbl);
+            if (SUCCEEDED(fiv->GetReferenceKey(file, &key, &key_size)) &&
+                SUCCEEDED(fiv->GetLoader(file, &loader)) && loader &&
+                SUCCEEDED(WUI_TK_DW_VTBL(loader, wui_tk_dw_unknown_vtbl)->QueryInterface(
+                    loader, &k_wui_tk_iid_dwrite_local_loader, &local)) && local) {
+                const wui_tk_dw_local_loader_vtbl *lv =
+                    WUI_TK_DW_VTBL(local, wui_tk_dw_local_loader_vtbl);
+                WCHAR wpath[1024];
+                UINT32 wlen = 0u;
+                if (SUCCEEDED(lv->GetFilePathLengthFromKey(local, key, key_size, &wlen)) &&
+                    wlen > 0u && wlen < 1024u &&
+                    SUCCEEDED(lv->GetFilePathFromKey(local, key, key_size, wpath, wlen + 1u))) {
+                    int n = WideCharToMultiByte(CP_UTF8, 0, wpath, -1, out_path,
+                                                (int)(out_path_cap > INT_MAX ? INT_MAX : out_path_cap),
+                                                NULL, NULL);
+                    if (n > 1) {
+                        *out_face_index = (uint32_t)fv->GetIndex(face);
+                        ok = true;
+                    }
+                }
+            }
+        }
+    }
+    dw_release(local);
+    dw_release(loader);
+    dw_release(file);
+    dw_release(face);
+    return ok;
+}
+
+/* Finds family_w in the system collection and writes the file of its face nearest to the CSS
+ * weight and slant. When cp is nonzero, the face must also map cp. */
+static bool dw_find_family_face(void *collection, const WCHAR *family_w, uint32_t weight,
+                                bool italic, uint32_t cp, char *out_path, size_t out_path_cap,
+                                uint32_t *out_face_index) {
+    const wui_tk_dw_collection_vtbl *cv = WUI_TK_DW_VTBL(collection, wui_tk_dw_collection_vtbl);
+    UINT32 index = 0u;
+    BOOL exists = FALSE;
+    if (FAILED(cv->FindFamilyName(collection, family_w, &index, &exists)) || !exists) {
+        return false;
+    }
+    void *family = NULL;
+    if (FAILED(cv->GetFontFamily(collection, index, &family)) || !family) {
+        return false;
+    }
+    bool ok = false;
+    void *font = NULL;
+    int dw_weight = weight == 0u ? 400 : (weight > 999u ? 999 : (int)weight);
+    if (SUCCEEDED(WUI_TK_DW_VTBL(family, wui_tk_dw_family_vtbl)->GetFirstMatchingFont(
+            family, dw_weight, WUI_TK_DW_STRETCH_NORMAL,
+            italic ? WUI_TK_DW_STYLE_ITALIC : WUI_TK_DW_STYLE_NORMAL, &font)) && font) {
+        BOOL has = TRUE;
+        if (cp != 0u &&
+            FAILED(WUI_TK_DW_VTBL(font, wui_tk_dw_font_vtbl)->HasCharacter(font, cp, &has))) {
+            has = FALSE;
+        }
+        if (has) {
+            ok = dw_font_file_path(font, out_path, out_path_cap, out_face_index);
+        }
+    }
+    dw_release(font);
+    dw_release(family);
+    return ok;
+}
+
+static const WCHAR *dw_generic_family(wui_tk_font_generic generic) {
+    switch (generic) {
+    case WUI_TK_FONT_GENERIC_SERIF:
+        return L"Times New Roman";
+    case WUI_TK_FONT_GENERIC_SANS_SERIF:
+        return L"Arial";
+    case WUI_TK_FONT_GENERIC_SYSTEM_UI:
+        return L"Segoe UI";
+    case WUI_TK_FONT_GENERIC_MONOSPACE:
+        return L"Consolas";
+    case WUI_TK_FONT_GENERIC_CURSIVE:
+        return L"Comic Sans MS";
+    case WUI_TK_FONT_GENERIC_FANTASY:
+        return L"Impact";
+    case WUI_TK_FONT_GENERIC_EMOJI:
+        return L"Segoe UI Emoji";
+    case WUI_TK_FONT_GENERIC_MATH:
+        return L"Cambria Math";
+    case WUI_TK_FONT_GENERIC_NONE:
+    default:
+        return NULL;
+    }
+}
+#endif
 
 #ifdef WUI_TK_HAVE_FC_DLOPEN
 static FcConfig *ft_fc_ensure_state(wui_tk_ft_state *st) {
@@ -248,6 +509,9 @@ static void ft_be_destroy(wui_tk_font_system *sys) {
     pthread_mutex_unlock(&st->fc_mu);
     pthread_mutex_destroy(&st->fc_mu);
 #endif
+#ifdef _WIN32
+    dw_shutdown(st);
+#endif
     if (st->ft_lib) {
         FT_Done_FreeType(st->ft_lib);
     }
@@ -280,9 +544,15 @@ static void *ft_be_open_memory_face(wui_tk_font_system *sys, const uint8_t *byte
         return NULL;
     }
 
+    /* Fontconfig and FreeType encode a variable font's named instance in bits 16-30 of the
+     * face index; HarfBuzz takes the collection index alone and the instance separately, so
+     * shaping advances match the instance that FreeType rasterizes. */
     hb_blob_t *blob = hb_blob_create((const char *)bytes, (unsigned int)len, HB_MEMORY_MODE_READONLY, NULL, NULL);
-    hb_face_t *hb_face = blob ? hb_face_create(blob, (unsigned int)face_index) : NULL;
+    hb_face_t *hb_face = blob ? hb_face_create(blob, (unsigned int)(face_index & 0xFFFFu)) : NULL;
     hb_font_t *hb_font = hb_face ? hb_font_create(hb_face) : NULL;
+    if (hb_font && (face_index >> 16) != 0u) {
+        hb_font_set_var_named_instance(hb_font, (unsigned int)((face_index >> 16) - 1u));
+    }
     if (!blob || !hb_face || !hb_font) {
         if (hb_font) hb_font_destroy(hb_font);
         if (hb_face) hb_face_destroy(hb_face);
@@ -295,6 +565,10 @@ static void *ft_be_open_memory_face(wui_tk_font_system *sys, const uint8_t *byte
 
     if (out_meta) {
         ft_read_table_metrics(ft_face, out_meta);
+        if (ft_face->family_name) {
+            out_meta->family_hash = wui_tk_font_family_hash(
+                ft_face->family_name, strlen(ft_face->family_name));
+        }
     }
 
     wui_tk_ft_face *bf = (wui_tk_ft_face *)calloc(1u, sizeof(*bf));
@@ -919,9 +1193,175 @@ static bool ft_be_find_system_font(wui_tk_font_system *sys, uint32_t cp, uint32_
     fc->FcPatternDestroy(pat);
     wui_tk_fc_query_unlock();
     return ok;
+#elif defined(_WIN32)
+    /* DirectWrite offers per-character fallback only through IDWriteFontFallback, which
+     * requires a COM text analysis source; probing the script families that Windows ships
+     * covers the same scripts with one HasCharacter() call per family. */
+    static const WCHAR *const k_fallback_families[] = {
+        L"Segoe UI", L"Segoe UI Symbol", L"Segoe UI Emoji", L"Segoe UI Historic",
+        L"Microsoft YaHei", L"Microsoft JhengHei", L"Yu Gothic", L"Malgun Gothic",
+        L"Nirmala UI", L"Leelawadee UI", L"Ebrima", L"Gadugi", L"Myanmar Text",
+        L"Javanese Text", L"Mongolian Baiti", L"Microsoft Himalaya", L"Microsoft Yi Baiti",
+        L"Microsoft Tai Le", L"Microsoft New Tai Lue", L"Sylfaen", L"Cambria Math",
+        L"Arial Unicode MS", L"SimSun-ExtB"
+    };
+    void *collection = dw_collection((wui_tk_ft_state *)sys->backend_state);
+    if (!collection) {
+        return false;
+    }
+    for (size_t i = 0u; i < sizeof(k_fallback_families) / sizeof(k_fallback_families[0]); i++) {
+        if (dw_find_family_face(collection, k_fallback_families[i], weight, italic, cp,
+                                out_path, out_path_cap, out_face_index)) {
+            return true;
+        }
+    }
+    return false;
 #else
     (void)sys;
     (void)cp;
+    (void)weight;
+    (void)italic;
+    return false;
+#endif
+}
+
+#ifdef WUI_TK_HAVE_FC_DLOPEN
+/* Converts a CSS weight to a Fontconfig weight with the piecewise-linear table of
+ * FcWeightFromOpenType(), which the lazily loaded Fontconfig dispatch table omits. */
+static int ft_fc_weight_from_css(uint32_t css_weight) {
+    static const int k_map[][2] = {
+        { 0, 0 }, { 100, 0 }, { 200, 40 }, { 300, 50 }, { 350, 55 }, { 380, 75 },
+        { 400, 80 }, { 500, 100 }, { 600, 180 }, { 700, 200 }, { 800, 205 },
+        { 900, 210 }, { 1000, 215 }
+    };
+    int w = css_weight > 1000u ? 1000 : (int)css_weight;
+    for (size_t i = 1u; i < sizeof(k_map) / sizeof(k_map[0]); i++) {
+        if (w <= k_map[i][0]) {
+            int x0 = k_map[i - 1u][0];
+            int x1 = k_map[i][0];
+            int y0 = k_map[i - 1u][1];
+            int y1 = k_map[i][1];
+            return y0 + ((w - x0) * (y1 - y0)) / (x1 - x0);
+        }
+    }
+    return 215;
+}
+
+static const char *ft_fc_generic_family(wui_tk_font_generic generic) {
+    switch (generic) {
+    case WUI_TK_FONT_GENERIC_SERIF:
+        return "serif";
+    case WUI_TK_FONT_GENERIC_SANS_SERIF:
+    case WUI_TK_FONT_GENERIC_SYSTEM_UI:
+        return "sans-serif";
+    case WUI_TK_FONT_GENERIC_MONOSPACE:
+        return "monospace";
+    case WUI_TK_FONT_GENERIC_CURSIVE:
+        return "cursive";
+    case WUI_TK_FONT_GENERIC_FANTASY:
+        return "fantasy";
+    case WUI_TK_FONT_GENERIC_EMOJI:
+        return "emoji";
+    case WUI_TK_FONT_GENERIC_MATH:
+        return "math";
+    case WUI_TK_FONT_GENERIC_NONE:
+    default:
+        return NULL;
+    }
+}
+
+/* FcFontMatch() always returns its best candidate, so a named family resolves only when one
+ * of the match's family names equals the request (ASCII case-insensitive, whitespace
+ * collapsed); any other result is a substitute, and the CSS list moves on to its next
+ * entry. */
+static bool ft_fc_match_has_family(const wui_tk_fc_api *fc, FcPattern *match, const char *family) {
+    uint64_t want = wui_tk_font_family_hash(family, strlen(family));
+    for (int i = 0; i < 64; i++) {
+        FcChar8 *name = NULL;
+        if (fc->FcPatternGetString(match, "family", i, &name) != WUI_TK_FC_RESULT_MATCH || !name) {
+            return false;
+        }
+        if (wui_tk_font_family_hash((const char *)name, strlen((const char *)name)) == want) {
+            return true;
+        }
+    }
+    return false;
+}
+#endif
+
+
+static bool ft_be_find_family_font(wui_tk_font_system *sys, const char *family, uint32_t weight,
+                                   bool italic, char *out_path, size_t out_path_cap,
+                                   uint32_t *out_face_index) {
+    if (out_path && out_path_cap > 0u) {
+        out_path[0] = '\0';
+    }
+    if (out_face_index) {
+        *out_face_index = 0u;
+    }
+    if (!sys || !family || family[0] == '\0' || !out_path || out_path_cap == 0u ||
+        !out_face_index) {
+        return false;
+    }
+    wui_tk_font_generic generic = wui_tk_font_css_generic(family);
+#if defined(WUI_TK_HAVE_FC_DLOPEN)
+    wui_tk_ft_state *st = (wui_tk_ft_state *)sys->backend_state;
+    FcConfig *cfg = ft_fc_ensure_state(st);
+    const wui_tk_fc_api *fc = cfg ? wui_tk_fc_get() : NULL;
+    if (!cfg || !fc) {
+        return false;
+    }
+    const char *generic_fc = ft_fc_generic_family(generic);
+    wui_tk_fc_query_lock();
+    bool ok = false;
+    FcPattern *pat = fc->FcPatternCreate();
+    if (pat) {
+        fc->FcPatternAddString(pat, "family",
+                               (const FcChar8 *)(generic_fc ? generic_fc : family));
+        fc->FcPatternAddInteger(pat, "weight", ft_fc_weight_from_css(weight));
+        fc->FcPatternAddInteger(pat, "slant",
+                                italic ? WUI_TK_FC_SLANT_ITALIC : WUI_TK_FC_SLANT_ROMAN);
+        fc->FcConfigSubstitute(cfg, pat, WUI_TK_FC_MATCH_PATTERN);
+        fc->FcDefaultSubstitute(pat);
+        int res = WUI_TK_FC_RESULT_NO_MATCH;
+        FcPattern *match = fc->FcFontMatch(cfg, pat, &res);
+        if (match) {
+            FcChar8 *file = NULL;
+            int idx = 0;
+            if ((generic_fc || ft_fc_match_has_family(fc, match, family)) &&
+                fc->FcPatternGetString(match, "file", 0, &file) == WUI_TK_FC_RESULT_MATCH &&
+                file && file[0] != '\0') {
+                fc->FcPatternGetInteger(match, "index", 0, &idx);
+                size_t path_len = strlen((const char *)file);
+                if (path_len < out_path_cap) {
+                    memcpy(out_path, file, path_len + 1u);
+                    *out_face_index = idx >= 0 ? (uint32_t)idx : 0u;
+                    ok = true;
+                }
+            }
+            fc->FcPatternDestroy(match);
+        }
+        fc->FcPatternDestroy(pat);
+    }
+    wui_tk_fc_query_unlock();
+    return ok;
+#elif defined(_WIN32)
+    void *collection = dw_collection((wui_tk_ft_state *)sys->backend_state);
+    if (!collection) {
+        return false;
+    }
+    const WCHAR *generic_w = dw_generic_family(generic);
+    WCHAR family_w[WUI_TK_FONT_FAMILY_NAME_MAX];
+    if (!generic_w) {
+        if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, family, -1, family_w,
+                                (int)(sizeof(family_w) / sizeof(family_w[0]))) <= 0) {
+            return false;
+        }
+    }
+    return dw_find_family_face(collection, generic_w ? generic_w : family_w, weight, italic, 0u,
+                               out_path, out_path_cap, out_face_index);
+#else
+    (void)generic;
     (void)weight;
     (void)italic;
     return false;
@@ -952,7 +1392,8 @@ static const wui_tk_font_backend g_wui_tk_ft_backend = {
     ft_be_rasterize_glyph,
     ft_be_find_system_font,
     ft_be_detect_aa_mode,
-    ft_be_warmup_system_fonts
+    ft_be_warmup_system_fonts,
+    ft_be_find_family_font
 };
 
 const wui_tk_font_backend *wui_tk_font_freetype_backend(void) {

@@ -364,8 +364,13 @@ wui_tk_status wui_tk_font_attach_dir(wui_tk_font_session *session, const char *p
         return WUI_TK_ERR_INVALID_ARG;
     }
     /* Directory registration serves cell-font family resolution only, so it never
-     * creates the session's role-based font system. */
-    return wui_tk_cell_font_register_dir(session, path);
+     * creates the session's role-based font system. An existing one shares the session's
+     * family resolver, so its family chains resolve again with the new families. */
+    wui_tk_status st = wui_tk_cell_font_register_dir(session, path);
+    if (st == WUI_TK_OK && session->role_system) {
+        wui_tk_font_reset_family_chains(session->role_system);
+    }
+    return st;
 }
 
 wui_tk_status wui_tk_font_get_epoch(const wui_tk_font_session *session, uint64_t *aepoch) {
