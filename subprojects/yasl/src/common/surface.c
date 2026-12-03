@@ -1147,6 +1147,7 @@ static bool convert_event(const struct yasl_private_event *p, yasl_event *e)
             .dy = has_unaccel ? p->pointer.unaccel.y : p->pointer.delta.y / scale,
             .button = p->pointer.button,
             .buttons = p->pointer.buttons,
+            .click_count = p->pointer.click_count,
         };
         return true;
     case YASL_PRIVATE_EVENT_DRAG:

@@ -125,6 +125,7 @@ wui_tk_pointer_event wui_tk_yasl_ui_pointer_from_input(
     out.scroll_delta = ev->scroll_delta;
     out.mods = ev->mods;
     out.device = ev->device;
+    out.clicks = ev->clicks;
     out.pen = ev->pen;
     switch (ev->kind) {
     case WUI_TK_PTR_PRESS:   out.kind = WUI_TK_POINTER_PRESS; break;

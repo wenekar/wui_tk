@@ -96,6 +96,7 @@ static void pointer_and_scroll_test(void) {
         ev.type = YASL_EVENT_POINTER;
         ev.action = button_cases[i].yasl_action;
         ev.pointer.button = button_cases[i].yasl_btn;
+        ev.pointer.click_count = (unsigned)(i + 1u);
         ev.x = 18.0;
         ev.y = 34.0;
         ev.mods = YASL_MOD_ALT;
@@ -104,9 +105,29 @@ static void pointer_and_scroll_test(void) {
         assert(out.kind == WUI_TK_EVENT_POINTER);
         assert(out.data.pointer.kind == button_cases[i].want_kind);
         assert(out.data.pointer.button == button_cases[i].want_btn);
+        assert(out.data.pointer.clicks == (uint8_t)(i + 1u));
         assert(out.data.pointer.pos.x == 18 && out.data.pointer.pos.y == 34);
         assert(out.data.pointer.mods == WUI_TK_UI_MOD_ALT);
     }
+
+    /* Click count clamps to UINT8_MAX and remains 0 on motion and leave. */
+    memset(&ev, 0, sizeof(ev));
+    ev.type = YASL_EVENT_POINTER;
+    ev.action = YASL_POINTER_DOWN;
+    ev.pointer.button = YASL_BUTTON_PRIMARY;
+    ev.pointer.click_count = 300u;
+    assert(wui_tk_host_yasl_translate_event(&ev, 110u, &out));
+    assert(out.data.pointer.clicks == UINT8_MAX);
+
+    ev.action = YASL_POINTER_UP;
+    ev.pointer.click_count = 4u;
+    assert(wui_tk_host_yasl_translate_event(&ev, 111u, &out));
+    assert(out.data.pointer.clicks == 4u);
+
+    ev.action = YASL_POINTER_MOVE;
+    ev.pointer.click_count = 3u;
+    assert(wui_tk_host_yasl_translate_event(&ev, 112u, &out));
+    assert(out.data.pointer.clicks == 0u);
 
     /* Pointer leave translates kind, position, and modifiers. */
     memset(&ev, 0, sizeof(ev));

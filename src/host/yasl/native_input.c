@@ -275,6 +275,11 @@ static int popup_of(const wui_tk_yasl_window *w, const struct yasl_surface *s)
 
 static void queue_mouse(wui_tk_yasl_window *w, const struct yasl_event *in)
 {
+    uint8_t clicks = 0u;
+    if (in->action == YASL_POINTER_DOWN || in->action == YASL_POINTER_UP) {
+        clicks = in->pointer.click_count > UINT8_MAX
+            ? UINT8_MAX : (uint8_t)in->pointer.click_count;
+    }
     wui_tk_input_event ev = {
         .kind = WUI_TK_INPUT_KIND_MOUSE,
         .mouse = {
@@ -283,6 +288,7 @@ static void queue_mouse(wui_tk_yasl_window *w, const struct yasl_event *in)
             .mods = (unsigned)wui_tk_yasl_input_modifiers_from_yasl(in->mods),
             .kind = pointer_kind_of(in->action),
             .device = WUI_TK_POINTER_DEVICE_MOUSE,
+            .clicks = clicks,
             .popup = popup_of(w, in->surface),
         },
     };

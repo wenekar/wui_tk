@@ -1195,6 +1195,17 @@ static void push_pointer(struct cocoa_surface *w, NSEvent *ev, enum yasl_private
     else if (type == YASL_PRIVATE_EVENT_POINTER_UP && button >= 0 && button < 32)
         w->buttons &= ~(1u << button);
 
+    uint32_t click_count = 0u;
+    if (device == YASL_PRIVATE_PTR_DEV_MOUSE &&
+        (type == YASL_PRIVATE_EVENT_POINTER_DOWN || type == YASL_PRIVATE_EVENT_POINTER_UP) &&
+        (ev.type == NSEventTypeLeftMouseDown || ev.type == NSEventTypeLeftMouseUp ||
+         ev.type == NSEventTypeRightMouseDown || ev.type == NSEventTypeRightMouseUp ||
+         ev.type == NSEventTypeOtherMouseDown || ev.type == NSEventTypeOtherMouseUp)) {
+        NSInteger clicks = ev.clickCount;
+        if (clicks > 0)
+            click_count = clicks > (NSInteger)UINT32_MAX ? UINT32_MAX : (uint32_t)clicks;
+    }
+
     struct yasl_private_event input_ev = {
         .type = type,
         .surface = &w->base,
@@ -1202,6 +1213,7 @@ static void push_pointer(struct cocoa_surface *w, NSEvent *ev, enum yasl_private
             .pos = w->pointer,
             .button = (type == YASL_PRIVATE_EVENT_POINTER_DOWN || type == YASL_PRIVATE_EVENT_POINTER_UP) ?
                       (enum yasl_private_pointer_button)button : YASL_PRIVATE_BUTTON_PRIMARY,
+            .click_count = click_count,
             .device = device,
             .mods = w->mods,
             .pen = pen,

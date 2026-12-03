@@ -1,5 +1,10 @@
 /* Windows OS platform stub/implementation for wui_tk. */
 
+#ifndef WIN32_LEAN_AND_MEAN
+#  define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+
 #include "wui_tk/platform.h"
 
 #include <errno.h>
@@ -50,3 +55,8 @@ void wui_tk_platform_open_url(const char *url) { (void)url; }
 void wui_tk_platform_notify(const char *title, const char *body) { (void)title; (void)body; }
 void wui_tk_platform_bell(void) {}
 bool wui_tk_platform_prefers_high_contrast(void) { return false; }
+
+uint32_t wui_tk_platform_double_click_ms(void) {
+    UINT ms = GetDoubleClickTime();
+    return (ms > 0u && ms <= 10000u) ? (uint32_t)ms : 0u;
+}

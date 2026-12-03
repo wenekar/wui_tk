@@ -848,7 +848,9 @@ static bool handle_pointer(
             .interval_ms = wui_tk_surface_double_click_interval_ms(wui_tk_widget_surface(widget)),
             .threshold_px = threshold,
             .mods = p->mods,
-            .selects = true
+            .clicks = p->clicks,
+            .selects = true,
+            .multiline = false
         };
         wui_tk_text_select_press(
             &in->state.select, wui_tk_input_text(in), in->state.len, &click);

@@ -225,7 +225,7 @@ elseif(WIN32)
         src/base/platform/win32/file_dialog.c
         src/base/platform/win32/platform.c
     )
-    list(APPEND WUI_TK_BASE_DEPS uuid)
+    list(APPEND WUI_TK_BASE_DEPS user32 uuid)
 else()
     list(APPEND WUI_TK_BASE_SOURCES
         src/base/platform/linux/file_dialog.c

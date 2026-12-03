@@ -41,7 +41,11 @@ typedef enum wui_tk_script_cmd_kind {
     WUI_TK_SCRIPT_MARK_LOG = 23,
     WUI_TK_SCRIPT_EXPECT_LOG = 24,
     WUI_TK_SCRIPT_EXPECT_NO_LOG = 25,
-    WUI_TK_SCRIPT_FAILURE_SCREENSHOT = 26
+    WUI_TK_SCRIPT_FAILURE_SCREENSHOT = 26,
+    WUI_TK_SCRIPT_TRIPLE_CLICK = 27,
+    WUI_TK_SCRIPT_TRIPLE_CLICK_TARGET = 28,
+    WUI_TK_SCRIPT_QUAD_CLICK = 29,
+    WUI_TK_SCRIPT_QUAD_CLICK_TARGET = 30
 } wui_tk_script_cmd_kind;
 
 /* Resolved UI target geometry and state returned for target-based script commands. */

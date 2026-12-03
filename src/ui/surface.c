@@ -468,6 +468,8 @@ bool wui_tk_surface_set_root(wui_tk_surface *surface, wui_tk_widget *root) {
         surface->impl.modal = NULL;
         surface->impl.focus_count = 0u;
         surface->impl.default_focus = NULL;
+        surface->impl.last_press_widget = NULL;
+        surface->impl.last_press_button = 0u;
     }
     surface->impl.root = root;
     if (root) {
@@ -671,12 +673,16 @@ void wui_tk_surface_forget(wui_tk_surface *surface, wui_tk_widget *subtree) {
         &surface->impl.focused, &surface->impl.captured,
         &surface->impl.hovered, &surface->impl.modal,
         &surface->impl.default_focus,
-        &surface->impl.paste_target, &surface->impl.context_target
+        &surface->impl.paste_target, &surface->impl.context_target,
+        &surface->impl.last_press_widget
     };
     for (size_t i = 0u; i < sizeof(refs) / sizeof(refs[0]); i++) {
         if (*refs[i] && wui_tk_widget_is_ancestor(subtree, *refs[i])) {
             *refs[i] = NULL;
         }
+    }
+    if (!surface->impl.last_press_widget) {
+        surface->impl.last_press_button = 0u;
     }
     for (size_t i = 0u; i < surface->impl.focus_count; i++) {
         wui_tk_surface_focus_frame *frame = &surface->impl.focus_stack[i];
@@ -783,8 +789,17 @@ static wui_tk_widget *pop_retired_frames(wui_tk_surface *surface) {
     return restore;
 }
 
+static void clear_last_press(wui_tk_surface *surface) {
+    surface->impl.last_press_widget = NULL;
+    surface->impl.last_press_button = 0u;
+}
+
 void wui_tk_surface_sync_modal(wui_tk_surface *surface) {
+    wui_tk_widget *prev_modal = surface->impl.modal;
     wui_tk_widget *modal = surface_modal(surface);
+    if (modal != prev_modal) {
+        clear_last_press(surface);
+    }
     if (modal == focus_top(surface)) {
         surface->impl.modal = modal;
         if (modal && !wui_tk_widget_is_ancestor(modal, surface->impl.focused)) {
@@ -851,6 +866,10 @@ static void drop_retired(wui_tk_surface *surface) {
     }
     if (surface->impl.hovered && wui_tk_widget_stale(surface, surface->impl.hovered)) {
         surface->impl.hovered = NULL;
+    }
+    if (surface->impl.last_press_widget &&
+        wui_tk_widget_stale(surface, surface->impl.last_press_widget)) {
+        clear_last_press(surface);
     }
 }
 
@@ -955,6 +974,37 @@ static bool key_shows_focus(const wui_tk_ui_event *event) {
             key->key == WUI_TK_UI_KEY_MENU);
 }
 
+static bool key_resets_click_chain(const wui_tk_ui_event *event) {
+    if (event->kind != WUI_TK_EVENT_KEY) {
+        return false;
+    }
+    const wui_tk_key_event *key = &event->data.key;
+    if (key->action == WUI_TK_UI_KEY_RELEASE) {
+        return false;
+    }
+    if (key->edit_command != WUI_TK_EDIT_NONE) {
+        return true;
+    }
+    return key->key != WUI_TK_UI_KEY_NONE &&
+           (key->key < WUI_TK_UI_KEY_CAPS_LOCK || key->key > WUI_TK_UI_KEY_ISO_LEVEL5_SHIFT ||
+            key->key == WUI_TK_UI_KEY_MENU);
+}
+
+static bool event_resets_click_chain(const wui_tk_ui_event *event) {
+    switch ((wui_tk_event_kind)event->kind) {
+    case WUI_TK_EVENT_TEXT:
+    case WUI_TK_EVENT_PASTE:
+    case WUI_TK_EVENT_TEXT_EDIT:
+    case WUI_TK_EVENT_COMPOSITION:
+    case WUI_TK_EVENT_SHORTCUT:
+        return true;
+    case WUI_TK_EVENT_KEY:
+        return key_resets_click_chain(event);
+    default:
+        return false;
+    }
+}
+
 static bool dispatch_pointer(wui_tk_surface *surface, const wui_tk_ui_event *event) {
     const wui_tk_pointer_event *pe = &event->data.pointer;
     if (pe->kind != WUI_TK_POINTER_LEAVE) {
@@ -989,8 +1039,23 @@ static bool dispatch_pointer(wui_tk_surface *surface, const wui_tk_ui_event *eve
             surface->impl.hovered = target;
         }
     }
-    return target && !wui_tk_widget_stale(surface, target) &&
-           wui_tk_widget_bubble(target, event);
+    wui_tk_ui_event dispatched = *event;
+    if (pe->kind == WUI_TK_POINTER_PRESS) {
+        wui_tk_widget *live = (target && !wui_tk_widget_stale(surface, target)) ? target : NULL;
+        if (live != surface->impl.last_press_widget ||
+            pe->button != surface->impl.last_press_button) {
+            dispatched.data.pointer.clicks = 1u;
+        }
+        surface->impl.last_press_widget = live;
+        surface->impl.last_press_button = pe->button;
+    }
+    bool handled = target && !wui_tk_widget_stale(surface, target) &&
+                   wui_tk_widget_bubble(target, &dispatched);
+    if (pe->kind == WUI_TK_POINTER_PRESS && !handled) {
+        surface->impl.last_press_widget = NULL;
+        surface->impl.last_press_button = pe->button;
+    }
+    return handled;
 }
 
 #define UI_CAPTURE_PATH_MAX 64u
@@ -1063,6 +1128,9 @@ static bool capture_keyboard(
 }
 
 static bool dispatch_keyboard(wui_tk_surface *surface, const wui_tk_ui_event *event) {
+    if (event_resets_click_chain(event)) {
+        clear_last_press(surface);
+    }
     if (key_shows_focus(event)) {
         set_pointer_modality(surface, false);
     }
@@ -1125,6 +1193,7 @@ bool wui_tk_surface_dispatch(wui_tk_surface *surface, const wui_tk_ui_event *raw
             handled = dispatch_keyboard(surface, event);
             break;
         case WUI_TK_EVENT_PASTE:
+            clear_last_press(surface);
             if (surface->impl.paste_target) {
                 wui_tk_widget *target = surface->impl.paste_target;
                 surface->impl.paste_target = NULL;
@@ -1133,6 +1202,13 @@ bool wui_tk_surface_dispatch(wui_tk_surface *surface, const wui_tk_ui_event *raw
             } else {
                 handled = dispatch_keyboard(surface, event);
             }
+            break;
+        case WUI_TK_EVENT_WINDOW_FOCUS:
+            if (!event->data.window_focused) {
+                clear_last_press(surface);
+            }
+            handled = wui_tk_widget_bubble(
+                surface->impl.focused ? surface->impl.focused : surface->impl.root, event);
             break;
         default:
             handled = wui_tk_widget_bubble(
@@ -1165,6 +1241,9 @@ void wui_tk_surface_deliver_window_focus(
     const wui_tk_ui_event *event) {
     if (!event) {
         return;
+    }
+    if (surface && event->kind == WUI_TK_EVENT_WINDOW_FOCUS && !event->data.window_focused) {
+        clear_last_press(surface);
     }
     wui_tk_widget *focused = surface ? wui_tk_surface_focused(surface) : NULL;
     if (focused && !on_window_focus_path(root, focused)) {

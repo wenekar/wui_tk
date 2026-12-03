@@ -420,6 +420,8 @@ struct yasl_private_pointer_event {
     uint32_t mods;
     /** DOWN/UP: which button changed. */
     enum yasl_private_pointer_button button;
+    /** DOWN/UP: host-reported consecutive click count, or 0 when unreported. */
+    uint32_t click_count;
     /** Current tablet axes, including on pressure-only motion; missing axes are zero. */
     struct yasl_private_pointer_pen pen;
     bool precise_position;

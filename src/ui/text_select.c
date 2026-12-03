@@ -68,6 +68,13 @@ static void select_unit(
     if (clicks < 2u) {
         return;
     }
+    if (clicks >= 4u) {
+        sel->gesture_start = 0u;
+        sel->gesture_end = len;
+        sel->anchor = 0u;
+        sel->caret = len;
+        return;
+    }
     unit_range(text, len, at,
                clicks >= 3u ? WUI_TK_EDIT_LINE : WUI_TK_EDIT_WORD,
                &sel->gesture_start, &sel->gesture_end);
@@ -156,13 +163,18 @@ void wui_tk_text_select_press(
     if (!sel || !click) {
         return;
     }
-    wui_tk_vec2i delta = wui_tk_vec2i_sub(click->pos, sel->click_pos);
-    bool repeated = sel->clicks != 0u && click->interval_ms != 0u &&
-                    click->time_ms >= sel->click_at &&
-                    click->time_ms - sel->click_at <= click->interval_ms &&
-                    llabs((long long)delta.x) <= click->threshold_px &&
-                    llabs((long long)delta.y) <= click->threshold_px;
-    sel->clicks = repeated ? (sel->clicks % 3u) + 1u : 1u;
+    uint32_t max_clicks = click->multiline ? 4u : 3u;
+    if (click->clicks > 0u) {
+        sel->clicks = ((click->clicks - 1u) % max_clicks) + 1u;
+    } else {
+        wui_tk_vec2i delta = wui_tk_vec2i_sub(click->pos, sel->click_pos);
+        bool repeated = sel->clicks != 0u && click->interval_ms != 0u &&
+                        click->time_ms >= sel->click_at &&
+                        click->time_ms - sel->click_at <= click->interval_ms &&
+                        llabs((long long)delta.x) <= click->threshold_px &&
+                        llabs((long long)delta.y) <= click->threshold_px;
+        sel->clicks = repeated ? (sel->clicks % max_clicks) + 1u : 1u;
+    }
     sel->click_at = click->time_ms;
     sel->click_pos = sel->press_pos = click->pos;
     sel->pressed = true;
@@ -199,7 +211,10 @@ bool wui_tk_text_select_drag(
         return false;
     }
     size_t at = offset <= len ? offset : len;
-    if (sel->clicks > 1u) {
+    if (sel->clicks >= 4u) {
+        sel->anchor = 0u;
+        sel->caret = len;
+    } else if (sel->clicks > 1u) {
         size_t lo = 0u;
         size_t hi = 0u;
         unit_range(text, len, at,

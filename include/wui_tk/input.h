@@ -343,6 +343,7 @@ typedef struct wui_tk_input_mouse_event {
     wui_tk_pointer_pen pen;
     uint8_t kind;   /* wui_tk_ptr_kind */
     uint8_t device; /* wui_tk_pointer_device */
+    uint8_t clicks; /* Host-reported click count; 0 when unreported */
 } wui_tk_input_mouse_event;
 
 typedef enum wui_tk_input_text_source {

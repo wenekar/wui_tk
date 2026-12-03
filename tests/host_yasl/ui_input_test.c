@@ -107,9 +107,9 @@ static void pointer_test(void)
     assert(p.pos.x == 7 && p.pos.y == 9);
     assert(p.scroll_lines == -3 && p.mods == 5 && p.button == (uint32_t)-1);
 
-    ev = (wui_tk_input_mouse_event){ .kind = WUI_TK_PTR_PRESS, .button = 1 };
+    ev = (wui_tk_input_mouse_event){ .kind = WUI_TK_PTR_PRESS, .button = 1, .clicks = 3u };
     p = wui_tk_yasl_ui_pointer_from_input(&ev);
-    assert(p.kind == WUI_TK_POINTER_PRESS && p.button == 1);
+    assert(p.kind == WUI_TK_POINTER_PRESS && p.button == 1 && p.clicks == 3u);
     assert(wui_tk_yasl_ui_pointer_from_input(NULL).kind == WUI_TK_POINTER_NONE);
 }
 

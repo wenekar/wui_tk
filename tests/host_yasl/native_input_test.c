@@ -475,6 +475,25 @@ static void composition_keeps_revision_test(void)
     assert(!wui_tk_input_queue_take(wui_tk_yasl_window_input_queue(w), &out));
 }
 
+static void pointer_click_count_test(void)
+{
+    fresh_window();
+    struct yasl_event e = yasl_pointer(YASL_POINTER_DOWN, YASL_BUTTON_PRIMARY, primary);
+    e.pointer.click_count = 3u;
+    wui_tk_input_mouse_event m = feed(&e);
+    assert(m.kind == WUI_TK_PTR_PRESS && m.clicks == 3u);
+
+    e = yasl_pointer(YASL_POINTER_UP, YASL_BUTTON_PRIMARY, 0u);
+    e.pointer.click_count = 300u;
+    m = feed(&e);
+    assert(m.kind == WUI_TK_PTR_RELEASE && m.clicks == UINT8_MAX);
+
+    e = yasl_pointer(YASL_POINTER_MOVE, 0u, 0u);
+    e.pointer.click_count = 2u;
+    m = feed(&e);
+    assert(m.kind == WUI_TK_PTR_MOTION && m.clicks == 0u);
+}
+
 int main(void)
 {
     drag_survives_second_button_test();
@@ -492,6 +511,7 @@ int main(void)
     local_uri_list_drops_files_test();
     other_drops_keep_their_type_test();
     composition_keeps_revision_test();
+    pointer_click_count_test();
     if (w) {
         wui_tk_yasl_window_destroy(w);
         w = NULL;

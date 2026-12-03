@@ -647,6 +647,7 @@ static bool label_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
         }
         wui_tk_widget_focus(widget);
         wui_tk_widget_capture_pointer(widget);
+        const char *text = wui_tk_label_text(label);
         wui_tk_text_select_click click = {
             .pos = p->pos,
             .time_ms = event->time_ms,
@@ -654,10 +655,12 @@ static bool label_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
             .interval_ms = wui_tk_surface_double_click_interval_ms(wui_tk_widget_surface(widget)),
             .threshold_px = wui_tk_px(widget->style_scale.dpi_scale, WUI_TK_TEXT_SELECT_DRAG_PX),
             .mods = p->mods,
-            .selects = label->state.selectable
+            .clicks = p->clicks,
+            .selects = label->state.selectable,
+            .multiline = label->state.len > 0u && memchr(text, '\n', label->state.len) != NULL
         };
         wui_tk_text_select_press(
-            &label->state.select, wui_tk_label_text(label), label->state.len, &click);
+            &label->state.select, text, label->state.len, &click);
         update_pseudo(label);
         wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
         return true;

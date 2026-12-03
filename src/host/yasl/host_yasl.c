@@ -98,6 +98,8 @@ bool wui_tk_host_yasl_translate_event(
                     out_event->data.pointer.kind = event->action == YASL_POINTER_DOWN
                         ? WUI_TK_POINTER_PRESS : WUI_TK_POINTER_RELEASE;
                     out_event->data.pointer.button = (uint32_t)button;
+                    out_event->data.pointer.clicks = event->pointer.click_count > UINT8_MAX
+                        ? UINT8_MAX : (uint8_t)event->pointer.click_count;
                     return true;
                 }
                 case YASL_POINTER_LEAVE:

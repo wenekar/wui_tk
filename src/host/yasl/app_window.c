@@ -298,7 +298,6 @@ static void yasl_app_text_input(void *userdata, const wui_tk_text_input *input) 
         (void)yasl_surface_set_text_input(state->surface, NULL);
         return;
     }
-    double scale = yasl_app_scale(state);
     struct yasl_text_input native = {
         .purpose = (enum yasl_text_purpose)input->purpose,
         .text = input->text,
@@ -306,10 +305,10 @@ static void yasl_app_text_input(void *userdata, const wui_tk_text_input *input) 
         .selection_begin = input->selection_begin,
         .selection_end = input->selection_end,
         .revision = input->revision,
-        .caret_x = input->caret_x / scale,
-        .caret_y = input->caret_y / scale,
-        .caret_width = input->caret_width / scale,
-        .caret_height = input->caret_height / scale,
+        .caret_x = input->caret_x,
+        .caret_y = input->caret_y,
+        .caret_width = input->caret_width,
+        .caret_height = input->caret_height,
     };
     (void)yasl_surface_set_text_input(state->surface, &native);
 }

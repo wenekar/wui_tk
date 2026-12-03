@@ -6,6 +6,8 @@
 
 #include "wui_tk/platform.h"
 
+#include <math.h>
+
 @interface WuiTkNotificationDelegate : NSObject <UNUserNotificationCenterDelegate>
 @end
 
@@ -88,4 +90,19 @@ void wui_tk_platform_open_url(const char *url) {
 
 void wui_tk_platform_bell(void) {
     NSBeep();
+}
+
+uint32_t wui_tk_platform_double_click_ms(void) {
+    @autoreleasepool {
+        NSTimeInterval interval = [NSEvent doubleClickInterval];
+        if (!isfinite(interval) || interval <= 0.0) {
+            return 0u;
+        }
+        double ms = interval * 1000.0;
+        if (ms > 10000.5) {
+            return 0u;
+        }
+        long long rounded = llround(ms);
+        return (rounded > 0 && rounded <= 10000) ? (uint32_t)rounded : 0u;
+    }
 }

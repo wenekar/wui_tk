@@ -114,6 +114,7 @@ bool wui_tk_host_sdl3_translate_ui_event(
             out_event->data.pointer.kind = (event->type == SDL_EVENT_MOUSE_BUTTON_DOWN)
                 ? WUI_TK_POINTER_PRESS : WUI_TK_POINTER_RELEASE;
             out_event->data.pointer.button = (uint32_t)b;
+            out_event->data.pointer.clicks = event->button.clicks;
             out_event->data.pointer.pos = wui_tk_vec2i_make(
                 (int32_t)event->button.x, (int32_t)event->button.y);
             return true;

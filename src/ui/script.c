@@ -579,6 +579,8 @@ wui_tk_status wui_tk_script_parse(
             }
         } else if (wui_tk_str_eq(word, WUI_TK_LIT("click")) ||
                    wui_tk_str_eq(word, WUI_TK_LIT("doubleclick")) ||
+                   wui_tk_str_eq(word, WUI_TK_LIT("tripleclick")) ||
+                   wui_tk_str_eq(word, WUI_TK_LIT("quadclick")) ||
                    wui_tk_str_eq(word, WUI_TK_LIT("rightclick")) ||
                    wui_tk_str_eq(word, WUI_TK_LIT("drag")) ||
                    wui_tk_str_eq(word, WUI_TK_LIT("hover"))) {
@@ -597,8 +599,10 @@ wui_tk_status wui_tk_script_parse(
             cmd->kind = is_drag ? WUI_TK_SCRIPT_DRAG
                 : (wui_tk_str_eq(word, WUI_TK_LIT("hover")) ? WUI_TK_SCRIPT_HOVER
                    : (wui_tk_str_eq(word, WUI_TK_LIT("doubleclick")) ? WUI_TK_SCRIPT_DOUBLE_CLICK
-                      : (wui_tk_str_eq(word, WUI_TK_LIT("rightclick")) ? WUI_TK_SCRIPT_RIGHT_CLICK
-                         : WUI_TK_SCRIPT_CLICK)));
+                      : (wui_tk_str_eq(word, WUI_TK_LIT("tripleclick")) ? WUI_TK_SCRIPT_TRIPLE_CLICK
+                         : (wui_tk_str_eq(word, WUI_TK_LIT("quadclick")) ? WUI_TK_SCRIPT_QUAD_CLICK
+                            : (wui_tk_str_eq(word, WUI_TK_LIT("rightclick")) ? WUI_TK_SCRIPT_RIGHT_CLICK
+                               : WUI_TK_SCRIPT_CLICK)))));
             cmd->x = coords[0];
             cmd->y = coords[1];
             if (is_drag) {
@@ -714,6 +718,8 @@ wui_tk_status wui_tk_script_parse(
                    : WUI_TK_SCRIPT_MARK_LOG);
         } else if (wui_tk_str_eq(word, WUI_TK_LIT("click-target")) ||
                    wui_tk_str_eq(word, WUI_TK_LIT("doubleclick-target")) ||
+                   wui_tk_str_eq(word, WUI_TK_LIT("tripleclick-target")) ||
+                   wui_tk_str_eq(word, WUI_TK_LIT("quadclick-target")) ||
                    wui_tk_str_eq(word, WUI_TK_LIT("rightclick-target")) ||
                    wui_tk_str_eq(word, WUI_TK_LIT("hover-target")) ||
                    wui_tk_str_eq(word, WUI_TK_LIT("wait-target"))) {
@@ -743,9 +749,11 @@ wui_tk_status wui_tk_script_parse(
             }
             cmd->kind = wui_tk_str_eq(word, WUI_TK_LIT("click-target")) ? WUI_TK_SCRIPT_CLICK_TARGET
                 : (wui_tk_str_eq(word, WUI_TK_LIT("doubleclick-target")) ? WUI_TK_SCRIPT_DOUBLE_CLICK_TARGET
-                   : (wui_tk_str_eq(word, WUI_TK_LIT("rightclick-target")) ? WUI_TK_SCRIPT_RIGHT_CLICK_TARGET
-                      : (wui_tk_str_eq(word, WUI_TK_LIT("hover-target")) ? WUI_TK_SCRIPT_HOVER_TARGET
-                         : WUI_TK_SCRIPT_WAIT_TARGET)));
+                   : (wui_tk_str_eq(word, WUI_TK_LIT("tripleclick-target")) ? WUI_TK_SCRIPT_TRIPLE_CLICK_TARGET
+                      : (wui_tk_str_eq(word, WUI_TK_LIT("quadclick-target")) ? WUI_TK_SCRIPT_QUAD_CLICK_TARGET
+                         : (wui_tk_str_eq(word, WUI_TK_LIT("rightclick-target")) ? WUI_TK_SCRIPT_RIGHT_CLICK_TARGET
+                            : (wui_tk_str_eq(word, WUI_TK_LIT("hover-target")) ? WUI_TK_SCRIPT_HOVER_TARGET
+                               : WUI_TK_SCRIPT_WAIT_TARGET)))));
         } else if (wui_tk_str_eq(word, WUI_TK_LIT("wheel-target"))) {
             cmd->seconds = 15.0;
             if (nargs > 2u) {
@@ -1344,6 +1352,8 @@ wui_tk_script_run_status wui_tk_script_runner_step(
 
     if ((kind == WUI_TK_SCRIPT_CLICK_TARGET ||
          kind == WUI_TK_SCRIPT_DOUBLE_CLICK_TARGET ||
+         kind == WUI_TK_SCRIPT_TRIPLE_CLICK_TARGET ||
+         kind == WUI_TK_SCRIPT_QUAD_CLICK_TARGET ||
          kind == WUI_TK_SCRIPT_RIGHT_CLICK_TARGET ||
          kind == WUI_TK_SCRIPT_DRAG_TARGET ||
          kind == WUI_TK_SCRIPT_WHEEL_TARGET ||
@@ -1381,8 +1391,10 @@ wui_tk_script_run_status wui_tk_script_runner_step(
             : (kind == WUI_TK_SCRIPT_WHEEL_TARGET ? WUI_TK_SCRIPT_WHEEL
                : (kind == WUI_TK_SCRIPT_HOVER_TARGET ? WUI_TK_SCRIPT_HOVER
                   : (kind == WUI_TK_SCRIPT_DOUBLE_CLICK_TARGET ? WUI_TK_SCRIPT_DOUBLE_CLICK
-                     : (kind == WUI_TK_SCRIPT_RIGHT_CLICK_TARGET ? WUI_TK_SCRIPT_RIGHT_CLICK
-                        : WUI_TK_SCRIPT_CLICK))));
+                     : (kind == WUI_TK_SCRIPT_TRIPLE_CLICK_TARGET ? WUI_TK_SCRIPT_TRIPLE_CLICK
+                        : (kind == WUI_TK_SCRIPT_QUAD_CLICK_TARGET ? WUI_TK_SCRIPT_QUAD_CLICK
+                           : (kind == WUI_TK_SCRIPT_RIGHT_CLICK_TARGET ? WUI_TK_SCRIPT_RIGHT_CLICK
+                              : WUI_TK_SCRIPT_CLICK))))));
         runner->aimed_cmd.x = from.rect.x + from.rect.width * cmd->x;
         runner->aimed_cmd.y = from.rect.y + from.rect.height * cmd->y;
         if (drag) {
@@ -1456,59 +1468,67 @@ wui_tk_script_run_status wui_tk_script_runner_step(
         break;
     }
 
-    case WUI_TK_SCRIPT_DOUBLE_CLICK: {
+    case WUI_TK_SCRIPT_DOUBLE_CLICK:
+    case WUI_TK_SCRIPT_TRIPLE_CLICK:
+    case WUI_TK_SCRIPT_QUAD_CLICK: {
+        uint32_t total_clicks = kind == WUI_TK_SCRIPT_QUAD_CLICK ? 4u
+            : (kind == WUI_TK_SCRIPT_TRIPLE_CLICK ? 3u : 2u);
         uint32_t btn = (uint32_t)WUI_TK_POINTER_BUTTON_PRIMARY;
+        uint32_t click_idx = (uint32_t)(runner->phase / 2);
+        bool is_release = (runner->phase % 2) != 0;
+        bool is_final = runner->phase >= (int32_t)(total_clicks * 2u - 1u);
+        uint32_t interval = wui_tk_surface_double_click_interval_ms(surface);
         runner->mouse_pos = wui_tk_vec2f_make(cmd->x, cmd->y);
         wui_tk_pointer_event pe = {0};
         pe.pos = runner_pos_i(runner->mouse_pos);
         pe.button = btn;
+        pe.clicks = (uint8_t)(click_idx + 1u);
         pe.mods = runner->alt_held ? (uint32_t)WUI_TK_UI_MOD_ALT : 0u;
-        if (runner->phase == 0) {
+        uint64_t ev_ms = t_ms;
+        if (!is_release) {
+            if (click_idx == 0u) {
+                runner->last_click_ms = t_ms;
+            } else {
+                /* Clamp consecutive presses to half the double-click interval so slow
+                 * synthetic frame steps register the full multi-click gesture while
+                 * keeping all press and release timestamps monotonically ordered. */
+                if (ev_ms < runner->last_click_ms) {
+                    ev_ms = runner->last_click_ms;
+                }
+                if (interval > 0u) {
+                    uint64_t max_press_delta = interval > 1u
+                        ? (uint64_t)(interval / 2u) : (uint64_t)interval;
+                    if (ev_ms - runner->last_click_ms > max_press_delta) {
+                        ev_ms = runner->last_click_ms + max_press_delta;
+                    }
+                }
+                runner->last_click_ms = ev_ms;
+            }
             runner->mouse_down[btn] = 1u;
-            runner->last_click_ms = t_ms;
             pe.kind = WUI_TK_POINTER_PRESS;
-            wui_tk_ui_event ev = wui_tk_ui_event_pointer(pe, t_ms);
+            wui_tk_ui_event ev = wui_tk_ui_event_pointer(pe, ev_ms);
             runner_dispatch_event(surface, host, &ev);
-            runner->phase = 1;
-        } else if (runner->phase == 1) {
-            /* Clamp the first release to at most a quarter of the double-click interval so slow
-             * synthetic frame steps keep PRESS 1 <= RELEASE 1 <= PRESS 2 <= RELEASE 2 monotonic. */
-            uint32_t interval = wui_tk_surface_double_click_interval_ms(surface);
-            uint64_t rel_ms = t_ms >= runner->last_click_ms ? t_ms : runner->last_click_ms;
-            if (interval > 0u) {
+            runner->phase++;
+        } else {
+            if (ev_ms < runner->last_click_ms) {
+                ev_ms = runner->last_click_ms;
+            }
+            if (!is_final && interval > 0u) {
                 uint64_t max_rel_delta = (uint64_t)(interval / 4u);
-                if (rel_ms - runner->last_click_ms > max_rel_delta) {
-                    rel_ms = runner->last_click_ms + max_rel_delta;
+                if (ev_ms - runner->last_click_ms > max_rel_delta) {
+                    ev_ms = runner->last_click_ms + max_rel_delta;
                 }
             }
             runner->mouse_down[btn] = 0u;
             pe.kind = WUI_TK_POINTER_RELEASE;
-            wui_tk_ui_event ev = wui_tk_ui_event_pointer(pe, rel_ms);
+            wui_tk_ui_event ev = wui_tk_ui_event_pointer(pe, ev_ms);
             runner_dispatch_event(surface, host, &ev);
-            runner->phase = 2;
-        } else if (runner->phase == 2) {
-            /* Clamp the second press timestamp inside the surface double-click window so slow
-             * synthetic frame steps still register as a double click. */
-            uint32_t interval = wui_tk_surface_double_click_interval_ms(surface);
-            uint64_t t2 = t_ms < runner->last_click_ms ? runner->last_click_ms : t_ms;
-            if (interval > 0u && t2 - runner->last_click_ms > (uint64_t)interval) {
-                uint64_t step_ms = interval > 1u ? (uint64_t)(interval / 2u) : (uint64_t)interval;
-                t2 = runner->last_click_ms + step_ms;
+            if (is_final) {
+                runner->clicks++;
+                runner_advance(runner);
+            } else {
+                runner->phase++;
             }
-            runner->last_click_ms = t2;
-            runner->mouse_down[btn] = 1u;
-            pe.kind = WUI_TK_POINTER_PRESS;
-            wui_tk_ui_event ev = wui_tk_ui_event_pointer(pe, t2);
-            runner_dispatch_event(surface, host, &ev);
-            runner->phase = 3;
-        } else {
-            runner->mouse_down[btn] = 0u;
-            pe.kind = WUI_TK_POINTER_RELEASE;
-            uint64_t rel2_ms = t_ms >= runner->last_click_ms ? t_ms : runner->last_click_ms;
-            wui_tk_ui_event ev = wui_tk_ui_event_pointer(pe, rel2_ms);
-            runner_dispatch_event(surface, host, &ev);
-            runner->clicks++;
-            runner_advance(runner);
         }
         break;
     }

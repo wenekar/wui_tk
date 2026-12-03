@@ -471,11 +471,13 @@ static bool test_take_logs_null_lines_cb(
 
 static void test_input_script_all_commands_and_errors(void) {
     wui_tk_str full = WUI_TK_LIT(
-        "# Full 27-command parse check\n"
+        "# Full 31-command parse check\n"
         "wait 0.1\n"
         "wait-idle 5\n"
         "click 10 20\n"
         "doubleclick 15 25\n"
+        "tripleclick 16 26\n"
+        "quadclick 17 27\n"
         "rightclick 30 40\n"
         "drag 1 2 3 4 hold\n"
         "release\n"
@@ -488,6 +490,8 @@ static void test_input_script_all_commands_and_errors(void) {
         "audit-centering /work/c.json\n"
         "click-target btn.ok\n"
         "doubleclick-target btn.ok@0.25,0.5 2\n"
+        "tripleclick-target btn.ok@0.25,0.5 2\n"
+        "quadclick-target btn.ok@0.25,0.5 2\n"
         "rightclick-target btn.ok 2\n"
         "drag-target btn.ok btn.ok@0.9,0.5 2 hold\n"
         "wheel-target btn.ok 1.5 2\n"
@@ -502,18 +506,26 @@ static void test_input_script_all_commands_and_errors(void) {
     wui_tk_script s = {0};
     wui_tk_str err = {0};
     assert(wui_tk_script_parse(full, &s, &err) == WUI_TK_OK);
-    assert(s.count == 27u);
-    assert(s.commands[5].hold == 1u);
-    assert(s.commands[9].path_count == 2u);
-    assert(s.commands[10].key == WUI_TK_UI_KEY_ENTER);
-    assert(s.commands[10].mods == (WUI_TK_UI_MOD_ALT | WUI_TK_UI_MOD_SHIFT));
-    assert(s.commands[15].kind == WUI_TK_SCRIPT_DOUBLE_CLICK_TARGET);
-    assert(fabsf(s.commands[15].x - 0.25f) < 1e-4f);
-    assert(fabsf(s.commands[15].y - 0.5f) < 1e-4f);
+    assert(s.count == 31u);
+    assert(s.commands[4].kind == WUI_TK_SCRIPT_TRIPLE_CLICK);
+    assert(s.commands[5].kind == WUI_TK_SCRIPT_QUAD_CLICK);
+    assert(s.commands[7].hold == 1u);
+    assert(s.commands[11].path_count == 2u);
+    assert(s.commands[12].key == WUI_TK_UI_KEY_ENTER);
+    assert(s.commands[12].mods == (WUI_TK_UI_MOD_ALT | WUI_TK_UI_MOD_SHIFT));
+    assert(s.commands[17].kind == WUI_TK_SCRIPT_DOUBLE_CLICK_TARGET);
+    assert(fabsf(s.commands[17].x - 0.25f) < 1e-4f);
+    assert(fabsf(s.commands[17].y - 0.5f) < 1e-4f);
+    assert(s.commands[18].kind == WUI_TK_SCRIPT_TRIPLE_CLICK_TARGET);
+    assert(s.commands[19].kind == WUI_TK_SCRIPT_QUAD_CLICK_TARGET);
     wui_tk_script_destroy(&s);
 
     const char *bad_lines[] = {
         "wait 1\nclick 10\n",
+        "tripleclick 10\n",
+        "quadclick 10 20 30\n",
+        "tripleclick-target\n",
+        "quadclick-target @0.5,0.5\n",
         "drag 1 2 3\n",
         "wheel 1 2 0\n",
         "swipe 1 2\n",
@@ -946,8 +958,126 @@ static void test_input_script_retained_surface_replay(void) {
     size_t sel_start = 0u, sel_end = 0u;
     assert(wui_tk_input_selection(text_input, &sel_start, &sel_end));
     assert(sel_start == 0u && sel_end == 5u);
+    assert(dbl_rec.items[0].data.pointer.clicks == 1u &&
+           dbl_rec.items[1].data.pointer.clicks == 1u &&
+           dbl_rec.items[2].data.pointer.clicks == 2u &&
+           dbl_rec.items[3].data.pointer.clicks == 2u);
     wui_tk_script_runner_destroy(&r_inp);
     wui_tk_script_destroy(&s_inp);
+
+    /* 4b. tripleclick-target on wui_tk_input selects the full line even with slow 0.6s steps. */
+    recorded_events tri_rec = {0};
+    wui_tk_script_host tri_host = {0};
+    tri_host.userdata = &tri_rec;
+    tri_host.on_event = on_script_event_record;
+    wui_tk_script s_tri = {0};
+    assert(wui_tk_script_parse(WUI_TK_LIT(
+        "tripleclick-target ProjectTitle@0.05,0.5\n"), &s_tri, NULL) == WUI_TK_OK);
+    wui_tk_script_runner r_tri = {0};
+    wui_tk_script_runner_init(&r_tri, &s_tri);
+    assert(run_script_to_completion(&r_tri, surface, &tri_host, 4.0, 0.6, 12) == WUI_TK_SCRIPT_DONE);
+    assert(tri_rec.count == 6u);
+    for (size_t i = 0u; i < 6u; i++) {
+        assert(tri_rec.items[i].kind == WUI_TK_EVENT_POINTER);
+        assert(tri_rec.items[i].data.pointer.kind ==
+               ((i % 2u == 0u) ? (uint32_t)WUI_TK_POINTER_PRESS : (uint32_t)WUI_TK_POINTER_RELEASE));
+        assert(tri_rec.items[i].data.pointer.clicks == (uint8_t)(i / 2u + 1u));
+        if (i > 0u) {
+            assert(tri_rec.items[i - 1u].time_ms <= tri_rec.items[i].time_ms);
+        }
+    }
+    uint64_t surface_interval = (uint64_t)wui_tk_surface_double_click_interval_ms(surface);
+    assert(tri_rec.items[2].time_ms - tri_rec.items[0].time_ms <= surface_interval);
+    assert(tri_rec.items[4].time_ms - tri_rec.items[2].time_ms <= surface_interval);
+    assert(wui_tk_input_selection(text_input, &sel_start, &sel_end));
+    assert(sel_start == 0u && sel_end == strlen("alpha beta"));
+    wui_tk_script_runner_destroy(&r_tri);
+    wui_tk_script_destroy(&s_tri);
+
+    /* Restore word selection on input before the subsequent edit sequence. */
+    wui_tk_script s_reselect = {0};
+    assert(wui_tk_script_parse(WUI_TK_LIT(
+        "doubleclick-target ProjectTitle@0.05,0.5\n"), &s_reselect, NULL) == WUI_TK_OK);
+    wui_tk_script_runner r_reselect = {0};
+    wui_tk_script_runner_init(&r_reselect, &s_reselect);
+    assert(run_script_to_completion(&r_reselect, surface, NULL, 5.5, 0.02, 10) == WUI_TK_SCRIPT_DONE);
+    assert(wui_tk_input_selection(text_input, &sel_start, &sel_end));
+    assert(sel_start == 0u && sel_end == 5u);
+    wui_tk_script_runner_destroy(&r_reselect);
+    wui_tk_script_destroy(&s_reselect);
+
+    /* 4c. tripleclick / quadclick / tripleclick-target / quadclick-target on multi-line label. */
+    {
+        static const char ml_text[] = "first line\nsecond line\nthird line";
+        wui_tk_surface ml_surface = {0};
+        wui_tk_label ml_label = {0};
+        wui_tk_label_init(&ml_label);
+        assert(wui_tk_label_set_text(&ml_label, ml_text));
+        wui_tk_label_set_selectable(&ml_label, true);
+        wui_tk_widget_set_debug_key(wui_tk_label_widget(&ml_label), "ml_lbl");
+        wui_tk_surface_init(&ml_surface, NULL, NULL);
+        wui_tk_surface_set_scale(&ml_surface, (wui_tk_css_scale_ctx){
+            .dpi_scale = 1.0f, .cell_w = 8.0f, .cell_h = 16.0f,
+        });
+        assert(wui_tk_surface_set_root(&ml_surface, wui_tk_label_widget(&ml_label)));
+        wui_tk_surface_resize(&ml_surface, wui_tk_vec2i_make(240, 64));
+        wui_tk_surface_prepare(&ml_surface);
+
+        recorded_events ml_rec = {0};
+        wui_tk_script_host ml_host = {0};
+        ml_host.userdata = &ml_rec;
+        ml_host.on_event = on_script_event_record;
+
+        wui_tk_script s_ml_tri = {0};
+        assert(wui_tk_script_parse(WUI_TK_LIT("tripleclick 16 24\n"), &s_ml_tri, NULL) == WUI_TK_OK);
+        wui_tk_script_runner r_ml_tri = {0};
+        wui_tk_script_runner_init(&r_ml_tri, &s_ml_tri);
+        assert(run_script_to_completion(&r_ml_tri, &ml_surface, &ml_host, 1.0, 0.6, 12) == WUI_TK_SCRIPT_DONE);
+        assert(ml_rec.count == 6u);
+        assert(wui_tk_label_selection(&ml_label, &sel_start, &sel_end));
+        assert(sel_start == 11u && sel_end == 23u);
+        assert(memcmp(ml_text + sel_start, "second line\n", 12u) == 0);
+        wui_tk_script_runner_destroy(&r_ml_tri);
+        wui_tk_script_destroy(&s_ml_tri);
+
+        memset(&ml_rec, 0, sizeof(ml_rec));
+        wui_tk_script s_ml_quad = {0};
+        assert(wui_tk_script_parse(WUI_TK_LIT("quadclick 16 24\n"), &s_ml_quad, NULL) == WUI_TK_OK);
+        wui_tk_script_runner r_ml_quad = {0};
+        wui_tk_script_runner_init(&r_ml_quad, &s_ml_quad);
+        assert(run_script_to_completion(&r_ml_quad, &ml_surface, &ml_host, 5.0, 0.6, 16) == WUI_TK_SCRIPT_DONE);
+        assert(ml_rec.count == 8u);
+        uint64_t ml_interval = (uint64_t)wui_tk_surface_double_click_interval_ms(&ml_surface);
+        for (size_t i = 0u; i < 8u; i++) {
+            assert(ml_rec.items[i].kind == WUI_TK_EVENT_POINTER);
+            assert(ml_rec.items[i].data.pointer.clicks == (uint8_t)(i / 2u + 1u));
+            if (i > 0u) {
+                assert(ml_rec.items[i - 1u].time_ms <= ml_rec.items[i].time_ms);
+            }
+        }
+        assert(ml_rec.items[2].time_ms - ml_rec.items[0].time_ms <= ml_interval);
+        assert(ml_rec.items[4].time_ms - ml_rec.items[2].time_ms <= ml_interval);
+        assert(ml_rec.items[6].time_ms - ml_rec.items[4].time_ms <= ml_interval);
+        assert(wui_tk_label_selection(&ml_label, &sel_start, &sel_end));
+        assert(sel_start == 0u && sel_end == strlen(ml_text));
+        wui_tk_script_runner_destroy(&r_ml_quad);
+        wui_tk_script_destroy(&s_ml_quad);
+
+        wui_tk_label_clear_selection(&ml_label);
+        wui_tk_script s_ml_qtgt = {0};
+        assert(wui_tk_script_parse(WUI_TK_LIT("quadclick-target ml_lbl@0.1,0.4\n"), &s_ml_qtgt, NULL) == WUI_TK_OK);
+        wui_tk_script_runner r_ml_qtgt = {0};
+        wui_tk_script_runner_init(&r_ml_qtgt, &s_ml_qtgt);
+        assert(run_script_to_completion(&r_ml_qtgt, &ml_surface, NULL, 10.0, 0.6, 16) == WUI_TK_SCRIPT_DONE);
+        assert(wui_tk_label_selection(&ml_label, &sel_start, &sel_end));
+        assert(sel_start == 0u && sel_end == strlen(ml_text));
+        wui_tk_script_runner_destroy(&r_ml_qtgt);
+        wui_tk_script_destroy(&s_ml_qtgt);
+
+        wui_tk_surface_set_root(&ml_surface, NULL);
+        wui_tk_surface_destroy(&ml_surface);
+        wui_tk_widget_destroy(wui_tk_label_widget(&ml_label));
+    }
 
     wui_tk_script s_edit = {0};
     assert(wui_tk_script_parse(WUI_TK_LIT(
@@ -1179,6 +1309,7 @@ static void test_host_sdl3_translate_ui_event(void) {
         ev.type = button_cases[i].sdl_type;
         ev.common.timestamp = (Uint64)(i + 1u) * 1000000ull;
         ev.button.button = button_cases[i].sdl_btn;
+        ev.button.clicks = (Uint8)(i + 1u);
         ev.button.x = 15.0f;
         ev.button.y = 28.0f;
         assert(wui_tk_host_sdl3_translate_ui_event(&ev, &out));
@@ -1186,6 +1317,7 @@ static void test_host_sdl3_translate_ui_event(void) {
         assert(out.kind == WUI_TK_EVENT_POINTER);
         assert(out.data.pointer.kind == button_cases[i].want_kind);
         assert(out.data.pointer.button == button_cases[i].want_btn);
+        assert(out.data.pointer.clicks == (uint8_t)(i + 1u));
         assert(out.data.pointer.pos.x == 15 && out.data.pointer.pos.y == 28);
     }
 
@@ -1594,6 +1726,8 @@ int main(void) {
     test_host_sdl3_observe_event();
 #endif
     test_css_x11_grays_and_script_key_parsing();
+    /* Smoke-test OS double-click interval query for ASan/LSan hygiene. */
+    (void)wui_tk_platform_double_click_ms();
     wui_tk_ui_shutdown();
     printf("test_ui: all tests passed!\n");
     return 0;

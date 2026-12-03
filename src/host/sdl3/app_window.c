@@ -19,6 +19,8 @@ typedef struct sdl3_app_window {
     wui_tk_host_sdl3_state input;
     uint32_t *pixels;
     size_t pixel_capacity;
+    uint32_t double_click_ms;
+    bool double_click_queried;
     bool initialized;
     bool paste_pending;
     bool focused;
@@ -76,6 +78,17 @@ static void sdl3_app_paste(void *userdata) {
     state->paste_pending = true;
 }
 
+static uint32_t sdl3_app_double_click_interval(void *userdata) {
+    sdl3_app_window *state = userdata;
+    if (!state->double_click_queried) {
+        state->double_click_queried = true;
+        uint32_t ms = wui_tk_platform_double_click_ms();
+        state->double_click_ms = (ms > 0u && ms <= 10000u)
+            ? ms : WUI_TK_DOUBLE_CLICK_FALLBACK_MS;
+    }
+    return state->double_click_ms;
+}
+
 static void sdl3_app_text_input(void *userdata, const wui_tk_text_input *input) {
     sdl3_app_window *state = userdata;
     if (!input) {
@@ -84,11 +97,10 @@ static void sdl3_app_text_input(void *userdata, const wui_tk_text_input *input) 
         }
         return;
     }
-    float dpr = sdl3_app_dpr(state->window);
-    int32_t x = (int32_t)lroundf(input->caret_x / dpr);
-    int32_t y = (int32_t)lroundf(input->caret_y / dpr);
-    int32_t w = (int32_t)lroundf((input->caret_width >= 1.0f ? input->caret_width : 1.0f) / dpr);
-    int32_t h = (int32_t)lroundf((input->caret_height >= 1.0f ? input->caret_height : 1.0f) / dpr);
+    int32_t x = (int32_t)lroundf(input->caret_x);
+    int32_t y = (int32_t)lroundf(input->caret_y);
+    int32_t w = (int32_t)lroundf(input->caret_width);
+    int32_t h = (int32_t)lroundf(input->caret_height);
     wui_tk_rect2i rect = wui_tk_rect2i_make(x, y, w > 0 ? w : 1, h > 0 ? h : 1);
     wui_tk_host_sdl3_set_text_input_rect(state->window, rect, 0);
 }
@@ -145,7 +157,9 @@ static wui_tk_status sdl3_app_open(
     window->platform = SDL_GetCurrentVideoDriver();
     window->ui_host = (wui_tk_surface_host){
         .copy_text = sdl3_app_copy, .paste_text = sdl3_app_paste,
-        .set_text_input = sdl3_app_text_input, .userdata = state,
+        .set_text_input = sdl3_app_text_input,
+        .double_click_interval_ms = sdl3_app_double_click_interval,
+        .userdata = state,
     };
 #ifdef __APPLE__
     if (window->observer.begin_present || window->observer.on_presented) {

@@ -339,6 +339,11 @@ WUI_TK_EXPORT void wui_tk_platform_notify(const char *title, const char *body);
 WUI_TK_EXPORT void wui_tk_platform_bell(void);
 WUI_TK_EXPORT bool wui_tk_platform_prefers_high_contrast(void);
 
+/* Returns the operating system double-click interval in milliseconds, within
+ * the inclusive range 1 to 10000. Returns 0 when the system setting is
+ * unavailable or outside that range. */
+WUI_TK_EXPORT uint32_t wui_tk_platform_double_click_ms(void);
+
 /* ---------------------------------------------------------------------------
  * Signal disposition helpers
  * --------------------------------------------------------------------------- */

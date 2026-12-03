@@ -365,7 +365,9 @@ typedef struct wui_tk_pointer_event {
     float scroll_delta;
     wui_tk_pointer_pen pen;
     uint8_t device;
-    uint8_t reserved[3];
+    /* Host-reported consecutive click count on press or release; 0 when unreported. */
+    uint8_t clicks;
+    uint8_t reserved[2];
 } wui_tk_pointer_event;
 
 static inline bool wui_tk_pointer_is_button_press(const wui_tk_pointer_event *p) {
@@ -816,6 +818,7 @@ typedef struct wui_tk_text_select {
     bool selects;
 } wui_tk_text_select;
 
+/* Pointer press parameters passed to wui_tk_text_select_press(). */
 typedef struct wui_tk_text_select_click {
     wui_tk_vec2i pos;
     uint64_t time_ms;
@@ -823,7 +826,11 @@ typedef struct wui_tk_text_select_click {
     uint32_t interval_ms;
     int32_t threshold_px;
     unsigned mods;
+    /* Host-reported click count; 0 derives consecutive clicks from timing and distance. */
+    uint32_t clicks;
     bool selects;
+    /* Enables the four-click cycle (caret, word, line, and all); false uses three clicks. */
+    bool multiline;
 } wui_tk_text_select_click;
 
 WUI_TK_EXPORT void wui_tk_text_select_clear(wui_tk_text_select *sel);
@@ -1230,6 +1237,9 @@ typedef enum wui_tk_text_purpose {
     WUI_TK_TEXT_TERMINAL = 3
 } wui_tk_text_purpose;
 
+/* Focused text field state reported to the platform input method service.
+ * Caret geometry (caret_x, caret_y, caret_width, and caret_height) uses logical
+ * surface pixels from the top-left corner of the window content area. */
 typedef struct wui_tk_text_input {
     uint32_t purpose;
     uint32_t reserved;
@@ -1296,6 +1306,8 @@ typedef struct wui_tk_surface_impl {
     struct wui_tk_widget *default_focus;
     struct wui_tk_widget *paste_target;
     struct wui_tk_widget *context_target;
+    struct wui_tk_widget *last_press_widget;
+    uint32_t last_press_button;
     wui_tk_vec2i viewport;
     wui_tk_style_context style;
     wui_tk_palette palette;

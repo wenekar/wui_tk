@@ -356,11 +356,13 @@ struct yasl_key_event {
     unsigned consumed_mods; /**< Modifiers used by native text input. */
     uint64_t text_id; /**< Nonzero matches ime.key_id on the text edit for this key. */
 };
-/** button is the button that changed on DOWN and UP; buttons holds the pressed
- * YASL_BUTTON_BIT()s. */
+/** button is the button that changed on DOWN and UP; buttons contains the
+ * pressed YASL_BUTTON_BIT()s; click_count is the host-reported consecutive
+ * click count on DOWN and UP, or 0 when the backend does not report one. */
 struct yasl_pointer_event {
     double dx, dy;
     unsigned button, buttons;
+    unsigned click_count;
 };
 /** Positive right/down; a delta is 0 when the device does not report that unit. */
 struct yasl_scroll_event {

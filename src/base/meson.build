@@ -51,6 +51,7 @@ if system == 'darwin'
     base_deps += [dependency('appleframeworks', modules: ['AppKit', 'CoreFoundation', 'Foundation', 'UniformTypeIdentifiers', 'UserNotifications'])]
 elif system == 'windows'
     base_deps += [
+        cc.find_library('user32'),
         cc.find_library('uuid'),
     ]
 elif system == 'linux'
