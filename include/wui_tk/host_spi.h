@@ -4,6 +4,7 @@
 #define WUI_TK_HOST_SPI_H
 
 #include "wui_tk/file_dialog.h"
+#include "wui_tk/font.h"
 #include "wui_tk/geom.h"
 #include "wui_tk/gpu.h"
 #include "wui_tk/grid.h"
@@ -20,6 +21,7 @@ extern "C" {
  *
  * Before calling ops->open(), wui_tk_app zero-initializes the struct and populates:
  *   - renderer: active wui_tk_renderer owned by wui_tk_app until after ops->close() returns.
+ *   - fonts: borrowed wui_tk_font_session alive until after ops->close() and renderer teardown.
  *   - ui: borrowed wui_tk_surface initialized after ops->open() returns WUI_TK_OK; host
  *     event callbacks dispatch input to ui during ops->pump().
  *   - observer: copy of the application wui_tk_host_observer callbacks (zeroed when omitted).
@@ -35,6 +37,7 @@ extern "C" {
 typedef struct wui_tk_app_window {
     void *state;
     wui_tk_renderer *renderer;
+    wui_tk_font_session *fonts;
     wui_tk_surface *ui;
     wui_tk_surface_host ui_host;
     wui_tk_gpu_target_desc drawable;

@@ -7,6 +7,7 @@
 
 #include "font/internal/backend.h"
 #include "font/internal/cell_font.h"
+#include "font/internal/session.h"
 
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -64,11 +65,9 @@ enum {
 _Static_assert(sizeof(wui_tk_bufhead) == 16, "wui_tk_bufhead fits in one 16-byte block");
 _Static_assert(WUI_TK_BK_RUN_DATA <= 7, "buffer kinds fit in 3 bits");
 
-extern _Atomic bool wui_tk_cache_parallel;
-
-void *wui_tk_buf_new(uint8_t kind, uint32_t cap, size_t size);
-void wui_tk_buf_retire(void *p);
-void wui_tk_buf_retire_run(void *p);
+void *wui_tk_buf_new(wui_tk_font_session *session, uint8_t kind, uint32_t cap, size_t size);
+void wui_tk_buf_retire(wui_tk_font_session *session, void *p);
+void wui_tk_buf_retire_run(wui_tk_font_session *session, void *p);
 
 typedef struct wui_tk_cache_slot {
     _Atomic(void *) payload;
@@ -88,8 +87,9 @@ typedef struct wui_tk_slot_fill_ops {
     void *ctx;
 } wui_tk_slot_fill_ops;
 
-void *wui_tk_cache_slot_fill(wui_tk_cache_slot *slot, uint32_t key, uint32_t cp,
-                             uint16_t flags, const wui_tk_slot_fill_ops *ops);
+void *wui_tk_cache_slot_fill(wui_tk_font_session *session, wui_tk_cache_slot *slot,
+                             uint32_t key, uint32_t cp, uint16_t flags,
+                             const wui_tk_slot_fill_ops *ops);
 
 typedef struct wui_tk_run_data {
     uint64_t hash;
@@ -122,6 +122,7 @@ struct wui_tk_font_instance {
     bool proportional;
     int refs;
     _Atomic uint32_t built_fg;
+    wui_tk_font_session *session;
     struct wui_tk_font_instance *next;
     wui_tk_cell_font_handle *face;
     _Atomic uint64_t built_gen;
@@ -156,10 +157,10 @@ static inline size_t wui_tk_tile_pixels(const wui_tk_font_instance *fi) {
     return (size_t)fi->m.cell_w * (size_t)fi->m.cell_h;
 }
 
-void wui_tk_build_default_lut(void);
-void wui_tk_glyph_tile_set_colors(uint32_t fg, uint32_t bg);
-uint32_t wui_tk_glyph_tile_fg(void);
-uint32_t wui_tk_glyph_tile_bg(void);
+void wui_tk_build_default_lut(wui_tk_font_session *session);
+void wui_tk_glyph_tile_set_colors(wui_tk_font_session *session, uint32_t fg, uint32_t bg);
+uint32_t wui_tk_glyph_tile_fg(const wui_tk_font_session *session);
+uint32_t wui_tk_glyph_tile_bg(const wui_tk_font_session *session);
 bool wui_tk_glyph_tile_eligible(const wui_tk_font_instance *fi, const wui_tk_glyph *g);
 void wui_tk_fill_tile(const wui_tk_font_instance *fi, uint32_t *px, const wui_tk_glyph *g);
 bool wui_tk_fill_run_tiles(const wui_tk_font_instance *fi, uint32_t *tiles,
@@ -170,6 +171,7 @@ void wui_tk_tile_worker_cleanup(void);
 void wui_tk_run_worker_cleanup(void);
 void wui_tk_instance_drop_layouts(wui_tk_font_instance *fi);
 
+void wui_tk_glyph_cache_tls_register(void);
 void wui_tk_release_glyphs(wui_tk_glyph *gs, int n);
 const wui_tk_glyph *wui_tk_glyph_scratch_fill(const wui_tk_font_instance *fi,
                                               uint32_t cp, uint16_t style);

@@ -108,6 +108,21 @@ void wui_tk_yasl_host_set_observer(
     observer_box_detach(prev);
 }
 
+void wui_tk_yasl_host_set_fonts(
+    wui_tk_yasl_host *host,
+    wui_tk_font_session *fonts)
+{
+    if (!host) {
+        return;
+    }
+    host->fonts = fonts;
+}
+
+wui_tk_font_session *wui_tk_yasl_host_fonts(const wui_tk_yasl_host *host)
+{
+    return host ? host->fonts : NULL;
+}
+
 void wui_tk_yasl_host_observe_focus(wui_tk_yasl_host *host, bool focused)
 {
     wui_tk_yasl_observer_box *box = host ? host->observer : NULL;

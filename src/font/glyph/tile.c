@@ -8,20 +8,6 @@
 
 #include <stdlib.h>
 
-typedef struct wui_tk_subpx_lut {
-    uint32_t r[256];
-    uint32_t g[256];
-    uint32_t b[256];
-} wui_tk_subpx_lut;
-
-static uint32_t default_lut[256];
-static wui_tk_subpx_lut default_subpx_lut;
-static _Atomic bool default_lut_ready;
-static _Atomic uint32_t default_lut_fg;
-static _Atomic uint32_t default_lut_bg;
-static _Atomic uint32_t tile_fg = 0xFFFFFFFFu;
-static _Atomic uint32_t tile_bg = 0xFF1E1E2Eu;
-
 static _Thread_local uint32_t *tile_scratch;
 static _Thread_local size_t tile_scratch_cap;
 
@@ -42,13 +28,13 @@ static inline void build_subpx_channel(uint32_t *out, int shift,
     out[255] = fg_c << shift;
 }
 
-static inline void build_subpx_lut(wui_tk_subpx_lut *lut, uint32_t fg, uint32_t bg) {
+static inline void build_subpx_lut(wui_tk_font_tile_lut *lut, uint32_t fg, uint32_t bg) {
     build_subpx_channel(lut->r, 16, (fg >> 16) & 0xFFu, (bg >> 16) & 0xFFu);
     build_subpx_channel(lut->g, 8, (fg >> 8) & 0xFFu, (bg >> 8) & 0xFFu);
     build_subpx_channel(lut->b, 0, fg & 0xFFu, bg & 0xFFu);
 }
 
-static inline uint32_t blend_subpx_lut(const wui_tk_subpx_lut *lut, uint32_t bg,
+static inline uint32_t blend_subpx_lut(const wui_tk_font_tile_lut *lut, uint32_t bg,
                                        uint8_t subpx_r, uint8_t subpx_g, uint8_t subpx_b) {
     if (!subpx_r && !subpx_g && !subpx_b) {
         return bg;
@@ -63,35 +49,43 @@ static inline uint32_t blend_subpx_lut(const wui_tk_subpx_lut *lut, uint32_t bg,
     return (out_a << 24) | rgb;
 }
 
-void wui_tk_glyph_tile_set_colors(uint32_t fg, uint32_t bg) {
-    atomic_store_explicit(&tile_fg, fg, memory_order_relaxed);
-    atomic_store_explicit(&tile_bg, bg, memory_order_relaxed);
+void wui_tk_glyph_tile_set_colors(wui_tk_font_session *session, uint32_t fg, uint32_t bg) {
+    if (!session) {
+        return;
+    }
+    atomic_store_explicit(&session->tile.tile_fg, fg, memory_order_relaxed);
+    atomic_store_explicit(&session->tile.tile_bg, bg, memory_order_relaxed);
 }
 
-uint32_t wui_tk_glyph_tile_fg(void) {
-    return atomic_load_explicit(&tile_fg, memory_order_relaxed);
+uint32_t wui_tk_glyph_tile_fg(const wui_tk_font_session *session) {
+    return session ? atomic_load_explicit(&session->tile.tile_fg, memory_order_relaxed)
+                   : 0xFFFFFFFFu;
 }
 
-uint32_t wui_tk_glyph_tile_bg(void) {
-    return atomic_load_explicit(&tile_bg, memory_order_relaxed);
+uint32_t wui_tk_glyph_tile_bg(const wui_tk_font_session *session) {
+    return session ? atomic_load_explicit(&session->tile.tile_bg, memory_order_relaxed)
+                   : 0xFF1E1E2Eu;
 }
 
-void wui_tk_build_default_lut(void) {
-    uint32_t fg = wui_tk_glyph_tile_fg();
-    uint32_t bg = wui_tk_glyph_tile_bg();
-    if (atomic_load_explicit(&default_lut_ready, memory_order_relaxed) &&
-        atomic_load_explicit(&default_lut_fg, memory_order_relaxed) == fg &&
-        atomic_load_explicit(&default_lut_bg, memory_order_relaxed) == bg) {
+void wui_tk_build_default_lut(wui_tk_font_session *session) {
+    if (!session) {
+        return;
+    }
+    uint32_t fg = wui_tk_glyph_tile_fg(session);
+    uint32_t bg = wui_tk_glyph_tile_bg(session);
+    if (atomic_load_explicit(&session->tile.default_lut_ready, memory_order_relaxed) &&
+        atomic_load_explicit(&session->tile.default_lut_fg, memory_order_relaxed) == fg &&
+        atomic_load_explicit(&session->tile.default_lut_bg, memory_order_relaxed) == bg) {
         return;
     }
     wui_tk_srgb_build_luts();
     for (int a = 0; a < 256; a++) {
-        default_lut[a] = wui_tk_blend_px_u32(fg, bg, (uint8_t)a);
+        session->tile.default_lut[a] = wui_tk_blend_px_u32(fg, bg, (uint8_t)a);
     }
-    build_subpx_lut(&default_subpx_lut, fg, bg);
-    atomic_store_explicit(&default_lut_fg, fg, memory_order_relaxed);
-    atomic_store_explicit(&default_lut_bg, bg, memory_order_relaxed);
-    atomic_store_explicit(&default_lut_ready, true, memory_order_relaxed);
+    build_subpx_lut(&session->tile.default_subpx_lut, fg, bg);
+    atomic_store_explicit(&session->tile.default_lut_fg, fg, memory_order_relaxed);
+    atomic_store_explicit(&session->tile.default_lut_bg, bg, memory_order_relaxed);
+    atomic_store_explicit(&session->tile.default_lut_ready, true, memory_order_relaxed);
 }
 
 bool wui_tk_glyph_tile_eligible(const wui_tk_font_instance *fi, const wui_tk_glyph *g) {
@@ -100,9 +94,10 @@ bool wui_tk_glyph_tile_eligible(const wui_tk_font_instance *fi, const wui_tk_gly
 }
 
 void wui_tk_fill_tile(const wui_tk_font_instance *fi, uint32_t *px, const wui_tk_glyph *g) {
+    const wui_tk_font_session *session = fi->session;
     int cw = fi->m.cell_w;
     int ch = fi->m.cell_h;
-    uint32_t bg = wui_tk_glyph_tile_bg();
+    uint32_t bg = wui_tk_glyph_tile_bg(session);
     if (g->has_subpx_ink && g->subpx) {
         for (int y = 0; y < ch; y++) {
             uint32_t *row = px + (size_t)y * (size_t)cw;
@@ -117,7 +112,7 @@ void wui_tk_fill_tile(const wui_tk_font_instance *fi, uint32_t *px, const wui_tk
                 uint8_t sr = subpx[x * 3 + 0];
                 uint8_t sg = subpx[x * 3 + 1];
                 uint8_t sb = subpx[x * 3 + 2];
-                row[x] = blend_subpx_lut(&default_subpx_lut, bg, sr, sg, sb);
+                row[x] = blend_subpx_lut(&session->tile.default_subpx_lut, bg, sr, sg, sb);
             }
         }
     } else {
@@ -131,7 +126,7 @@ void wui_tk_fill_tile(const wui_tk_font_instance *fi, uint32_t *px, const wui_tk
             }
             const uint8_t *alpha = g->alpha[y];
             for (int x = 0; x < cw; x++) {
-                row[x] = default_lut[alpha[x]];
+                row[x] = session->tile.default_lut[alpha[x]];
             }
         }
     }
@@ -139,12 +134,15 @@ void wui_tk_fill_tile(const wui_tk_font_instance *fi, uint32_t *px, const wui_tk
 
 bool wui_tk_fill_run_tiles(const wui_tk_font_instance *fi, uint32_t *tiles,
                            const wui_tk_glyph *cells, int count) {
+    if (!fi || !fi->session) {
+        return false;
+    }
     for (int i = 0; i < count; i++) {
         if (!wui_tk_glyph_tile_eligible(fi, &cells[i])) {
             return false;
         }
     }
-    wui_tk_build_default_lut();
+    wui_tk_build_default_lut(fi->session);
     for (int i = 0; i < count; i++) {
         wui_tk_fill_tile(fi, tiles + (size_t)i * wui_tk_tile_pixels(fi), &cells[i]);
     }
@@ -157,29 +155,32 @@ static const wui_tk_glyph *glyph_tile_prepare(wui_tk_font_instance *fi, uint32_t
     if (!wui_tk_glyph_tile_eligible(fi, g)) {
         return NULL;
     }
-    wui_tk_build_default_lut();
+    wui_tk_build_default_lut(fi->session);
     *out_count = wui_tk_tile_pixels(fi);
     return g;
 }
 
 static void *tile_slot_produce(uint32_t cp, uint16_t flags, void *old, void *ctx) {
+    wui_tk_font_instance *fi = (wui_tk_font_instance *)ctx;
     size_t count = 0u;
-    const wui_tk_glyph *g = glyph_tile_prepare((wui_tk_font_instance *)ctx, cp, flags, &count);
+    const wui_tk_glyph *g = glyph_tile_prepare(fi, cp, flags, &count);
     if (!g) {
         return NULL;
     }
     uint32_t *pixels = old
         ? (uint32_t *)old
-        : (uint32_t *)wui_tk_buf_new(WUI_TK_BK_PIX, (uint32_t)count, count * sizeof(*pixels));
+        : (uint32_t *)wui_tk_buf_new(fi->session, WUI_TK_BK_PIX, (uint32_t)count,
+                                     count * sizeof(*pixels));
     if (pixels) {
-        wui_tk_fill_tile((const wui_tk_font_instance *)ctx, pixels, g);
+        wui_tk_fill_tile(fi, pixels, g);
     }
     return pixels;
 }
 
 static void *tile_slot_slow(uint32_t cp, uint16_t flags, void *ctx) {
+    wui_tk_font_instance *fi = (wui_tk_font_instance *)ctx;
     size_t count = 0u;
-    const wui_tk_glyph *g = glyph_tile_prepare((wui_tk_font_instance *)ctx, cp, flags, &count);
+    const wui_tk_glyph *g = glyph_tile_prepare(fi, cp, flags, &count);
     if (!g) {
         return NULL;
     }
@@ -190,14 +191,15 @@ static void *tile_slot_slow(uint32_t cp, uint16_t flags, void *ctx) {
         }
         tile_scratch = p;
         tile_scratch_cap = count;
+        wui_tk_glyph_cache_tls_register();
     }
-    wui_tk_fill_tile((const wui_tk_font_instance *)ctx, tile_scratch, g);
+    wui_tk_fill_tile(fi, tile_scratch, g);
     return tile_scratch;
 }
 
 const uint32_t *wui_tk_glyph_cache_fetch_tile(wui_tk_font_instance *fi, uint32_t cp,
                                               uint16_t style) {
-    if (!fi) {
+    if (!fi || !fi->session) {
         return NULL;
     }
     style = wui_tk_instance_style(fi, style);
@@ -220,7 +222,7 @@ const uint32_t *wui_tk_glyph_cache_fetch_tile(wui_tk_font_instance *fi, uint32_t
     }
 
     const wui_tk_slot_fill_ops ops = { tile_slot_produce, tile_slot_slow, fi };
-    return (const uint32_t *)wui_tk_cache_slot_fill(&tiles[idx], key, cp, style, &ops);
+    return (const uint32_t *)wui_tk_cache_slot_fill(fi->session, &tiles[idx], key, cp, style, &ops);
 }
 
 void wui_tk_tile_worker_cleanup(void) {

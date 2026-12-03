@@ -41,6 +41,7 @@ enum grid_scroll_mode {
 };
 
 struct wui_tk_grid_renderer {
+    wui_tk_font_session *fonts;
 #ifdef WUI_TK_ENABLE_CPU_RENDER
     wui_tk_raster_row_fn row;
     const struct wui_tk_render_kernels *k;
@@ -193,7 +194,7 @@ static void cpu_pool_ensure(struct wui_tk_grid_renderer *gr) {
     if (gr->pool || gr->pool_failed || gr->threads <= 0) {
         return;
     }
-    gr->pool = wui_tk_pool_create(gr->threads);
+    gr->pool = wui_tk_pool_create(gr->threads, gr->fonts);
     if (!gr->pool) {
         gr->pool_failed = true;
         return;
@@ -219,12 +220,13 @@ static void cpu_pool_ensure(struct wui_tk_grid_renderer *gr) {
 #endif /* WUI_TK_ENABLE_CPU_RENDER */
 
 struct wui_tk_grid_renderer *wui_tk_grid_renderer_create(
-    int isa, int cpu_threads, ptrdiff_t cache_bytes) {
+    wui_tk_font_session *fonts, int isa, int cpu_threads, ptrdiff_t cache_bytes) {
     struct wui_tk_grid_renderer *gr =
         (struct wui_tk_grid_renderer *)calloc(1u, sizeof(*gr));
     if (!gr) {
         return NULL;
     }
+    gr->fonts = fonts;
     gr->isa = isa;
 #ifdef WUI_TK_ENABLE_CPU_RENDER
     wui_tk_srgb_ensure_luts();
@@ -617,11 +619,11 @@ wui_tk_grid_result wui_tk_grid_draw_exec(
      * different normalized font descriptor than the grid. */
     wui_tk_grid_font gdesc = grid_view ? grid_view->font : (wui_tk_grid_font){0};
     wui_tk_font_instance *gfont = wui_tk_grid_font_resolve(
-        grid_view ? &grid_view->font : NULL);
+        gr->fonts, grid_view ? &grid_view->font : NULL);
     bool same_ui_font = !frame->ui || grid_font_eq(frame->ui_font, gdesc);
     wui_tk_font_instance *ufont = same_ui_font
         ? gfont
-        : wui_tk_grid_font_resolve(&frame->ui_font);
+        : wui_tk_grid_font_resolve(gr->fonts, &frame->ui_font);
 
     wui_tk_rect2i grid = grid_view ? grid_view->rect : (wui_tk_rect2i){0};
     int cw = 0, ch = 0, cols = 0, rows = 0;
@@ -707,6 +709,7 @@ wui_tk_grid_result wui_tk_grid_draw_exec(
         (void)wui_tk_renderer_start_gpu(r);
         wui_tk_gpu_context *gpu = wui_tk_renderer_gpu(r);
         wui_tk_gpu_grid_frame gf = {
+            .fonts = gr->fonts,
             .grid = grid_view,
             .graphics = frame->graphics,
             .behind_text = frame->behind_text,
@@ -786,7 +789,7 @@ wui_tk_grid_result wui_tk_grid_draw_exec(
         fill_rect(gr, px, stride, grid, grid_view->default_bg);
         if (behind_cells) {
             wui_tk_render_scene_cpu_clipped(
-                frame->behind_cells, &frame->ui_font, px, canvas.x, canvas.y, stride, grid);
+                frame->behind_cells, gr->fonts, &frame->ui_font, px, canvas.x, canvas.y, stride, grid);
         }
         reserve_walk(gr, grid_view->cells.x);
         struct background_walk bg = {
@@ -801,7 +804,7 @@ wui_tk_grid_result wui_tk_grid_draw_exec(
         paint_cell_backgrounds(&bg, grid_view, gfont, cols, rows);
         if (behind_text) {
             wui_tk_render_scene_cpu_clipped(
-                frame->behind_text, &frame->ui_font, px, canvas.x, canvas.y, stride, grid);
+                frame->behind_text, gr->fonts, &frame->ui_font, px, canvas.x, canvas.y, stride, grid);
         }
     } else if (out.all) {
         fill_rect(gr, px, stride, margin, has_grid ? grid_view->default_bg : frame->base);
@@ -860,12 +863,12 @@ wui_tk_grid_result wui_tk_grid_draw_exec(
                             (n_jobs == n_full || (painted_moves && gr->paint_samples < 2));
         uint64_t t0 = sample_paint ? wui_tk_time_now_ns() : 0;
         if (!serial) {
-            wui_tk_glyph_cache_set_parallel(true);
+            wui_tk_glyph_cache_set_parallel(gr->fonts, true);
         }
         int grain = serial ? n_jobs : (n_jobs >= 4 * gr->n_workers ? 2 : 1);
         wui_tk_pool_run(gr->pool, n_jobs, grain, phase_run, &ph);
         if (!serial) {
-            wui_tk_glyph_cache_set_parallel(false);
+            wui_tk_glyph_cache_set_parallel(gr->fonts, false);
         }
         if (atomic_load_explicit(&ph.failed, memory_order_relaxed)) {
             /* A failed row buffer left rows unpainted; keep the history
@@ -897,7 +900,7 @@ wui_tk_grid_result wui_tk_grid_draw_exec(
 
     if (graphics_ok) {
         wui_tk_render_scene_cpu_clipped(
-            graphics, &frame->ui_font, px, canvas.x, canvas.y, stride, grid);
+            graphics, gr->fonts, &frame->ui_font, px, canvas.x, canvas.y, stride, grid);
     }
     wui_tk_rect2i bounds = wui_tk_rect2i_from_pos_size(wui_tk_vec2i_splat(0), canvas);
     if (scene_draws && scene->scope_count > 0u) {
@@ -918,12 +921,12 @@ wui_tk_grid_result wui_tk_grid_draw_exec(
         wui_tk_rect2i p = wui_tk_rect2i_intersect(q, bounds);
         if (scene_draws && !wui_tk_rect2i_is_empty(p)) {
             wui_tk_render_scene_cpu_clipped(
-                scene, &frame->ui_font, px, canvas.x, canvas.y, stride, p);
+                scene, gr->fonts, &frame->ui_font, px, canvas.x, canvas.y, stride, p);
         }
     }
 
     if (n_jobs || graphics_ok || underlay || (out.ui.count > 0 && scene_draws)) {
-        wui_tk_glyph_cache_flush_frame();
+        wui_tk_glyph_cache_flush_frame(gr->fonts);
     }
     if (keep && !graphics_ok && !underlay) {
         wui_tk_grid_surface_commit(s, &key, rows, gr->keys, gr->ui, gr->reach);
@@ -962,7 +965,7 @@ bool wui_tk_grid_cursor_band_exec(
         (grid->ops->line_size && grid->ops->line_size(grid->source, row) != WUI_TK_LINE_SINGLE)) {
         return false;
     }
-    wui_tk_font_instance *gfont = wui_tk_grid_font_resolve(&grid->font);
+    wui_tk_font_instance *gfont = wui_tk_grid_font_resolve(gr->fonts, &grid->font);
     if (!gfont) {
         return false;
     }
@@ -1020,7 +1023,7 @@ bool wui_tk_grid_cursor_band_exec(
     };
     (void)wui_tk_grid_walk_reserve(grid->cells.x);
     int reach = gr->row(&rf, gr->cursor_worker, &job);
-    wui_tk_glyph_cache_flush_frame();
+    wui_tk_glyph_cache_flush_frame(gr->fonts);
     if (reach < 0) {
         return false;
     }

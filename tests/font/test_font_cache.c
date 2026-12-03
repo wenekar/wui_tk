@@ -48,11 +48,13 @@ static void test_parallel_window_drain(void) {
     const char *initial_family = "JetBrains Mono";
     const char *lighter_family = "JetBrains Mono Thin";
 #endif
-    wui_tk_font_set_family(initial_family);
-    assert(wui_tk_cell_font_init());
+    wui_tk_font_session *session = NULL;
+    assert(wui_tk_font_new_session(&session) == WUI_TK_OK);
+    wui_tk_font_set_family(session, initial_family);
+    assert(wui_tk_cell_font_init(session));
 
     wui_tk_font_instance_desc desc = { .size = { .pt = 20, .scale_120 = 120u } };
-    wui_tk_font_instance *fi = wui_tk_font_instance_acquire(&desc);
+    wui_tk_font_instance *fi = wui_tk_font_instance_acquire(session, &desc);
     assert(fi != NULL);
     assert(wui_tk_font_instance_size_pt(fi) == 20);
 
@@ -61,20 +63,20 @@ static void test_parallel_window_drain(void) {
 
     /* Open a parallel window and populate the instance's glyph slots with the
      * current face. */
-    wui_tk_glyph_cache_set_parallel(true);
+    wui_tk_glyph_cache_set_parallel(session, true);
     const double ink_cached_before = cache_ink(fi, 'H');
     assert(ink_cached_before == ink_before);
 
     /* Family change while the window is active: serial rebuild entry points
      * skip the instance mid-window, so subsequent fetches may return the
      * previous face. The contract does not pin this step; do not assert. */
-    wui_tk_font_set_family(lighter_family);
+    wui_tk_font_set_family(session, lighter_family);
     (void)cache_ink(fi, 'H');
 
     /* Ending the parallel window must drain: every instance whose built_gen
      * lags the current generation is rebuilt on the main thread with workers
      * idle, which clears the stale slots. */
-    wui_tk_glyph_cache_set_parallel(false);
+    wui_tk_glyph_cache_set_parallel(session, false);
     wui_tk_glyph_cache_flush_deferred();
 
     const double lighter_ink = render_ink(fi, 'H');
@@ -90,16 +92,16 @@ static void test_parallel_window_drain(void) {
     /* Control: a family change in serial mode is covered by the documented
      * serial refresh entry point and returns the instance to the initial face
      * it was acquired with. */
-    wui_tk_font_set_family(initial_family);
+    wui_tk_font_set_family(session, initial_family);
     wui_tk_glyph_cache_refresh(fi);
     const double ink_control = render_ink(fi, 'H');
     assert(fabs(ink_control - ink_before) <= 0.10 * ink_before);
     assert(render_ink(fi, 'H') == ink_control);
     assert(cache_ink(fi, 'H') == ink_control);
 
-    wui_tk_glyph_cache_flush_frame();
-    wui_tk_cell_font_shutdown();
-    wui_tk_font_set_family(WUI_TK_FONT_DEFAULT_FAMILY);
+    wui_tk_font_instance_unref(fi);
+    wui_tk_glyph_cache_flush_frame(session);
+    wui_tk_font_done_session(session);
 }
 
 int main(void) {

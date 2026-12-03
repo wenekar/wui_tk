@@ -67,6 +67,8 @@ typedef struct wui_tk_font_system_desc {
     uint32_t hint_style;
     uint32_t aa_mode;
     wui_tk_str default_mono_family;
+    /* Optional owning font session whose per-session Fontconfig state should be shared. */
+    wui_tk_font_session *session;
 } wui_tk_font_system_desc;
 
 /* Optional descriptor for wui_tk_font_add_bytes() and wui_tk_font_add_file().

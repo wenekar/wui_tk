@@ -74,12 +74,15 @@ static struct yasl_surface *window_surface_create(const struct yasl_surface_opti
     return s;
 }
 
-wui_tk_vec2i wui_tk_yasl_default_size(const wui_tk_yasl_config *config)
+wui_tk_vec2i wui_tk_yasl_default_size(
+    const wui_tk_yasl_config *config,
+    wui_tk_font_session *fonts)
 {
-    /* Querying metrics initializes the cell-font backend on demand, so the
-     * default window size works before any UI mounts. */
+    /* Querying metrics initializes the cell-font backend on demand when fonts
+     * is non-NULL, so the default window size works before any UI mounts. */
     wui_tk_grid_cell_metrics m = {0};
-    bool ok = wui_tk_grid_get_cell_metrics((wui_tk_grid_font){0}, &m) == WUI_TK_OK;
+    bool ok = fonts != NULL &&
+        wui_tk_grid_get_cell_metrics(fonts, (wui_tk_grid_font){0}, &m) == WUI_TK_OK;
     int cw = ok && m.cell_w > 0 ? m.cell_w : 8;
     int ch = ok && m.cell_h > 0 ? m.cell_h : 16;
     wui_tk_vec2i cfg_size = config ? config->size : (wui_tk_vec2i){0};
@@ -667,7 +670,7 @@ wui_tk_yasl_window *wui_tk_yasl_window_open(
         return NULL;
     }
 
-    wui_tk_vec2i size = wui_tk_yasl_default_size(config);
+    wui_tk_vec2i size = wui_tk_yasl_default_size(config, wui_tk_yasl_host_fonts(host));
     if (spec && spec->size.x > 0) {
         size.x = spec->size.x;
     }

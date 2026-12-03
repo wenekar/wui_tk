@@ -1,6 +1,8 @@
 #define _POSIX_C_SOURCE 200809L
 #include <wui_tk/font.h>
+#include "font/internal/cell_font.h"
 #include "font/internal/freetype.h"
+#include "font/internal/session.h"
 
 #include <stdio.h>
 #include <time.h>
@@ -45,7 +47,8 @@ static bool is_surrogate(uint32_t cp)
     return cp >= 0xD800 && cp <= 0xDFFF;
 }
 
-static uint64_t scan_all(unsigned *count, unsigned *uncovered)
+static uint64_t scan_all(wui_tk_font_session *session, struct wui_tk_ft_session *ft,
+                         wui_tk_ft_tls_slot *ts, unsigned *count, unsigned *uncovered)
 {
     uint64_t h = UINT64_C(0xcbf29ce484222325);
     for (size_t r = 0; r < sizeof(scan_ranges) / sizeof(scan_ranges[0]); r++)
@@ -54,7 +57,7 @@ static uint64_t scan_all(unsigned *count, unsigned *uncovered)
                 continue;
             uint64_t hash;
             int dead_at;
-            uint64_t cfg = wui_tk_ft_scan_run(&cp, 1, 0, &hash, &dead_at);
+            uint64_t cfg = wui_tk_ft_scan_run(session, ft, ts, &cp, 1, 0, &hash, &dead_at);
             (*count)++;
             *uncovered += dead_at >= 0;
             h = mix(mix(h, cfg), dead_at >= 0);
@@ -62,7 +65,8 @@ static uint64_t scan_all(unsigned *count, unsigned *uncovered)
     return h;
 }
 
-static uint64_t check_runs(unsigned *count, unsigned *covered)
+static uint64_t check_runs(wui_tk_font_session *session, struct wui_tk_ft_session *ft,
+                           wui_tk_ft_tls_slot *ts, unsigned *count, unsigned *covered)
 {
     uint64_t h = UINT64_C(0xcbf29ce484222325);
     for (size_t r = 0; r < sizeof(run_ranges) / sizeof(run_ranges[0]); r++)
@@ -70,7 +74,7 @@ static uint64_t check_runs(unsigned *count, unsigned *covered)
             if (is_surrogate(cp))
                 continue;
             uint32_t run[2] = { cp, run_ranges[r].partner };
-            bool ok = wui_tk_ft_run_coverable(run, 2);
+            bool ok = wui_tk_ft_run_coverable(session, ft, ts, run, 2);
             (*count)++;
             *covered += ok;
             h = mix(h, ok);
@@ -80,35 +84,49 @@ static uint64_t check_runs(unsigned *count, unsigned *covered)
 
 int main(void)
 {
-    if (!wui_tk_cell_font_init())
+    wui_tk_font_session *session = NULL;
+    if (wui_tk_font_new_session(&session) != WUI_TK_OK)
         return 1;
+    if (!wui_tk_cell_font_init(session)) {
+        wui_tk_font_done_session(session);
+        return 1;
+    }
     static wui_tk_glyph glyph;
-    wui_tk_font_instance_render_glyph(wui_tk_font_instance_default(), 'a', 0, &glyph);
+    wui_tk_font_instance_render_glyph(wui_tk_font_instance_default(session), 'a', 0, &glyph);
     wui_tk_glyph_release(&glyph);
 
-    double start = now();
-    if (!wui_tk_ft_fallback_init())
+    struct wui_tk_ft_session *ft = wui_tk_ft_session_ensure(session);
+    wui_tk_ft_tls_slot *ts = ft ? wui_tk_ft_tls_get(session->id) : NULL;
+    if (!ft || !ts) {
+        wui_tk_font_done_session(session);
         return 1;
+    }
+
+    double start = now();
+    if (!wui_tk_ft_fallback_init(session, ft, ts)) {
+        wui_tk_font_done_session(session);
+        return 1;
+    }
     printf("fallback init  %.3f ms\n", (now() - start) * 1e3);
 
     long long heap = heap_bytes();
     for (int pass = 1; pass <= 2; pass++) {
         unsigned count = 0, uncovered = 0;
         start = now();
-        uint64_t h = scan_all(&count, &uncovered);
+        uint64_t h = scan_all(session, ft, ts, &count, &uncovered);
         printf("scan pass %d    %.3f ms cps=%u uncovered=%u results=%016llx\n",
                pass, (now() - start) * 1e3, count, uncovered, (unsigned long long)h);
     }
 
     unsigned count = 0, covered = 0;
     start = now();
-    uint64_t h = check_runs(&count, &covered);
+    uint64_t h = check_runs(session, ft, ts, &count, &covered);
     printf("runs           %.3f ms runs=%u covered=%u results=%016llx\n",
            (now() - start) * 1e3, count, covered, (unsigned long long)h);
 #if defined(__GLIBC__)
     printf("heap growth    %lld KiB\n", (heap_bytes() - heap) / 1024);
 #endif
 
-    wui_tk_cell_font_shutdown();
+    wui_tk_font_done_session(session);
     return 0;
 }

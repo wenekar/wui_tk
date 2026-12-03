@@ -2,6 +2,9 @@
 
 #include "font/internal.h"
 #include "font/internal/fc_dl.h"
+#ifdef WUI_TK_HAVE_FC_DLOPEN
+#  include "font/internal/freetype.h"
+#endif
 
 #include <ft2build.h>
 #include FT_FREETYPE_H
@@ -39,6 +42,7 @@ typedef struct wui_tk_ft_state {
     FT_LcdFilter os_lcd_filter;
     bool os_prefs_cached;
 #ifdef WUI_TK_HAVE_FC_DLOPEN
+    wui_tk_font_session *session;
     pthread_mutex_t fc_mu;
     FcConfig *fc_cfg;
     bool fc_tried;
@@ -54,7 +58,9 @@ static FcConfig *ft_fc_ensure_state(wui_tk_ft_state *st) {
     pthread_mutex_lock(&st->fc_mu);
     if (!st->fc_cfg && !st->fc_tried) {
         st->fc_tried = true;
-        st->fc_cfg = wui_tk_fc_acquire_config();
+        st->fc_cfg = st->session
+            ? wui_tk_ft_fc_acquire_for_session(st->session)
+            : wui_tk_fc_acquire_config();
         st->fc_pinned = (st->fc_cfg != NULL);
     }
     FcConfig *cfg = st->fc_cfg;
@@ -213,6 +219,7 @@ static bool ft_be_init(wui_tk_font_system *sys) {
         return false;
     }
 #ifdef WUI_TK_HAVE_FC_DLOPEN
+    st->session = sys->session;
     pthread_mutex_init(&st->fc_mu, NULL);
 #endif
     sys->backend_state = st;
@@ -230,7 +237,11 @@ static void ft_be_destroy(wui_tk_font_system *sys) {
 #ifdef WUI_TK_HAVE_FC_DLOPEN
     pthread_mutex_lock(&st->fc_mu);
     if (st->fc_pinned) {
-        wui_tk_fc_release_config(st->fc_cfg);
+        if (st->session) {
+            wui_tk_ft_fc_release_for_session(st->session, st->fc_cfg);
+        } else {
+            wui_tk_fc_release_config(st->fc_cfg);
+        }
         st->fc_cfg = NULL;
         st->fc_pinned = false;
     }
@@ -467,7 +478,9 @@ static void ft_ensure_os_prefs(wui_tk_ft_state *st) {
     pthread_mutex_unlock(&st->fc_mu);
     bool own_tmp_cfg = false;
     if (!cfg) {
-        cfg = wui_tk_fc_acquire_config();
+        cfg = st->session
+            ? wui_tk_ft_fc_acquire_for_session(st->session)
+            : wui_tk_fc_acquire_config();
         own_tmp_cfg = (cfg != NULL);
     }
     const wui_tk_fc_api *fc = cfg ? wui_tk_fc_get() : NULL;
@@ -558,7 +571,11 @@ static void ft_ensure_os_prefs(wui_tk_ft_state *st) {
         wui_tk_fc_query_unlock();
     }
     if (own_tmp_cfg) {
-        wui_tk_fc_release_config(cfg);
+        if (st->session) {
+            wui_tk_ft_fc_release_for_session(st->session, cfg);
+        } else {
+            wui_tk_fc_release_config(cfg);
+        }
     }
 #endif
     st->os_aa_mode = mode;

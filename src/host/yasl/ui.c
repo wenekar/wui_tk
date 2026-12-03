@@ -34,8 +34,10 @@ wui_tk_css_scale_ctx wui_tk_yasl_ui_scale(const wui_tk_yasl_window *w)
     if (!ui) {
         return (wui_tk_css_scale_ctx){0};
     }
+    wui_tk_yasl_host *host = wui_tk_yasl_window_host(w);
+    wui_tk_font_session *fonts = wui_tk_yasl_host_fonts(host);
     wui_tk_grid_cell_metrics m = {0};
-    bool ok = wui_tk_grid_get_cell_metrics(ui->ui_font, &m) == WUI_TK_OK;
+    bool ok = fonts != NULL && wui_tk_grid_get_cell_metrics(fonts, ui->ui_font, &m) == WUI_TK_OK;
     wui_tk_css_scale_ctx scale = {
         .dpi_scale = (float)wui_tk_yasl_window_scale(w),
         .cell_w = ok && m.cell_w > 0 ? (float)m.cell_w : 8.0f,
@@ -55,10 +57,12 @@ bool wui_tk_yasl_ui_mount(
     ui->mounted = true;
     ui->spec = *spec;
     update_ui_font(w);
-    /* Mount initializes the cell-font backend on demand. A failure leaves the
-     * window mounted with the built-in fallback metrics. */
+    /* Mount initializes the cell-font backend on demand when a font session is
+     * attached. Missing or failing fonts leave the window mounted with the
+     * built-in fallback metrics. */
+    wui_tk_font_session *fonts = wui_tk_yasl_host_fonts(wui_tk_yasl_window_host(w));
     wui_tk_grid_cell_metrics m = {0};
-    if (wui_tk_grid_get_cell_metrics(ui->ui_font, &m) != WUI_TK_OK) {
+    if (fonts && wui_tk_grid_get_cell_metrics(fonts, ui->ui_font, &m) != WUI_TK_OK) {
         fprintf(stderr, "wui_tk_yasl_ui: cell font init failed; using fallback metrics\n");
     }
     wui_tk_yasl_ui_root_init(w);

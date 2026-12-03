@@ -630,11 +630,10 @@ static const char *resolve_render_ttf(const char *env_name, bool bold, bool *out
     return NULL;
 }
 
-/* Clearing the shared font system also disables its system fallback, which leaves it in the state
- * of a newly created font system without faces. */
-static wui_tk_font_system *empty_shared_fonts(void) {
-    wui_tk_font_shared_system_destroy();
-    wui_tk_font_system *fonts = wui_tk_font_shared_system();
+/* Creates a fresh font session with a cleared role font system (no faces or system fallback). */
+static wui_tk_font_system *empty_session_fonts(wui_tk_font_session **asession) {
+    assert(wui_tk_font_new_session(asession) == WUI_TK_OK);
+    wui_tk_font_system *fonts = wui_tk_font_shared_system(*asession);
     assert(fonts != NULL);
     wui_tk_font_system_clear(fonts);
     return fonts;
@@ -647,7 +646,8 @@ static void test_sequence1_12px_bold_gpu_crispness_and_capture(wui_tk_gpu_contex
         return;
     }
 
-    wui_tk_font_system *fonts = empty_shared_fonts();
+    wui_tk_font_session *session = NULL;
+    wui_tk_font_system *fonts = empty_session_fonts(&session);
     wui_tk_font_set_hint_style(fonts, WUI_TK_FONT_HINT_AUTO);
     wui_tk_font_set_aa_mode(fonts, WUI_TK_FONT_AA_AUTO);
     assert(wui_tk_font_add_file(
@@ -674,7 +674,7 @@ static void test_sequence1_12px_bold_gpu_crispness_and_capture(wui_tk_gpu_contex
         &scene_frac, glyphs, count, wui_tk_rgb(230, 232, 236)) == WUI_TK_OK);
     assert(wui_tk_scene_pop_xform(&scene_frac) == WUI_TK_OK);
 
-    assert(wui_tk_gpu_sync_font_atlas(ctx) == WUI_TK_OK);
+    assert(wui_tk_gpu_sync_font_atlas(ctx, session) == WUI_TK_OK);
 
     const uint32_t W = 128u, H = 32u;
     size_t bytes = (size_t)W * (size_t)H * 4u;
@@ -720,7 +720,7 @@ static void test_sequence1_12px_bold_gpu_crispness_and_capture(wui_tk_gpu_contex
     wui_tk_scene_destroy(&scene_id);
     wui_tk_scene_destroy(&scene_frac);
     wui_tk_arena_destroy(&arena);
-    wui_tk_font_shared_system_destroy();
+    wui_tk_font_done_session(session);
 }
 
 static void test_no_stem_darkening_srgb_symmetry_and_subpx(wui_tk_gpu_context *ctx) {
@@ -729,7 +729,8 @@ static void test_no_stem_darkening_srgb_symmetry_and_subpx(wui_tk_gpu_context *c
         return;
     }
 
-    wui_tk_font_system *fonts = empty_shared_fonts();
+    wui_tk_font_session *session = NULL;
+    wui_tk_font_system *fonts = empty_session_fonts(&session);
     wui_tk_font_set_hint_style(fonts, WUI_TK_FONT_HINT_NONE);
     wui_tk_font_set_aa_mode(fonts, WUI_TK_FONT_AA_RGB);
     assert(wui_tk_font_add_file(
@@ -767,7 +768,7 @@ static void test_no_stem_darkening_srgb_symmetry_and_subpx(wui_tk_gpu_context *c
     assert(wui_tk_scene_reset(&light_scene, wui_tk_rect2f_make(0.0f, 0.0f, (float)W, (float)H)) == WUI_TK_OK);
     assert(wui_tk_scene_add_shaped_glyphs(&light_scene, glyphs, count, light_fg) == WUI_TK_OK);
 
-    assert(wui_tk_gpu_sync_font_atlas(ctx) == WUI_TK_OK);
+    assert(wui_tk_gpu_sync_font_atlas(ctx, session) == WUI_TK_OK);
     assert(wui_tk_gpu_render_offscreen_at(ctx, &dark_scene, W, H, 1.0f, dark_bg, 0u, dark_px, bytes) == WUI_TK_OK);
     assert(wui_tk_gpu_render_offscreen_at(ctx, &light_scene, W, H, 1.0f, light_bg, 0u, light_px, bytes) == WUI_TK_OK);
 
@@ -822,7 +823,7 @@ static void test_no_stem_darkening_srgb_symmetry_and_subpx(wui_tk_gpu_context *c
     wui_tk_scene_destroy(&dark_scene);
     wui_tk_scene_destroy(&light_scene);
     wui_tk_arena_destroy(&arena);
-    wui_tk_font_shared_system_destroy();
+    wui_tk_font_done_session(session);
 }
 
 #ifdef WUI_TK_ENABLE_CPU_RENDER
@@ -1099,11 +1100,12 @@ static void test_renderer_render_xrgb_parity(void) {
     const uint32_t stride_px = W + 7u;
     const size_t rgba_bytes = (size_t)W * (size_t)H * 4u;
 
-    wui_tk_renderer_desc rdesc = { .disable_gpu = true };
+    wui_tk_font_session *session = NULL;
+    wui_tk_font_system *fonts = empty_session_fonts(&session);
+
+    wui_tk_renderer_desc rdesc = { .disable_gpu = true, .fonts = session };
     wui_tk_renderer *cpu_r = wui_tk_renderer_create(&rdesc);
     assert(cpu_r != NULL);
-
-    wui_tk_font_system *fonts = empty_shared_fonts();
     const char *reg_path = resolve_render_ttf("WUI_TK_TEST_INTER_REGULAR_TTF", false, NULL);
     if (reg_path != NULL) {
         assert(wui_tk_font_add_file(
@@ -1186,7 +1188,7 @@ static void test_renderer_render_xrgb_parity(void) {
     wui_tk_scene_destroy(&scene);
     wui_tk_arena_destroy(&arena);
     wui_tk_renderer_destroy(cpu_r);
-    wui_tk_font_shared_system_destroy();
+    wui_tk_font_done_session(session);
 }
 #endif
 

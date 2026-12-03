@@ -423,21 +423,27 @@ namespace audit {
     return wui_tk_centering_tolerance_for_scale(scale);
 }
 
-inline void prepare(float scale) noexcept { wui_tk_audit_prepare(scale); }
+inline void prepare(float scale, wui_tk_font_session *fonts = nullptr) noexcept {
+    wui_tk_audit_prepare(fonts, scale);
+}
 
 [[nodiscard]] inline wui_tk_status centering(
     const wui_tk_scene *scene,
     float scale,
     CenteringAudit &out_audit,
+    wui_tk_font_session *fonts = nullptr,
     wui_tk_arena *arena = nullptr) noexcept {
-    return wui_tk_audit_centering(scene, scale, arena, out_audit.raw());
+    wui_tk_centering_audit_destroy(out_audit.raw());
+    return wui_tk_audit_centering(scene, fonts, scale, arena, out_audit.raw());
 }
 
 [[nodiscard]] inline wui_tk_status scene_lint(
     const wui_tk_scene *scene,
     SceneLintReport &out_report,
+    wui_tk_font_session *fonts = nullptr,
     wui_tk_arena *arena = nullptr) noexcept {
-    return wui_tk_audit_scene_lint(scene, arena, out_report.raw());
+    wui_tk_scene_lint_report_destroy(out_report.raw());
+    return wui_tk_audit_scene_lint(scene, fonts, arena, out_report.raw());
 }
 
 } /* namespace audit */

@@ -4,6 +4,7 @@
 #include "font/internal/backend.h"
 #include "font/internal/cell_font.h"
 #include "font/internal/glyph.h"
+#include "font/internal/session.h"
 #if !defined(WUI_TK_USE_CORETEXT) && !defined(WUI_TK_USE_DIRECTWRITE)
 #  include "font/internal/freetype.h"
 #endif
@@ -21,21 +22,13 @@ _Thread_local wui_tk_cell_metrics wui_tk_font_thread_metrics = {
     .ink_rows = 0
 };
 
-/* Owned copy of the configured family list. */
-static char *configured_family;
-static int configured_size_pt = WUI_TK_FONT_DEFAULT_SIZE_PT;
-static _Atomic uint64_t font_generation_counter = 1;
-
-/* Test hook: how many more staged family copies fail with an allocation failure.
- * Negative values and zero disable the hook. */
-static _Atomic int test_stage_family_fail;
-
 wui_tk_cell_metrics wui_tk_font_thread_cell_metrics(void) {
     return wui_tk_font_thread_metrics;
 }
 
-const char *wui_tk_font_get_family(void) {
-    return configured_family ? configured_family : WUI_TK_FONT_DEFAULT_FAMILY;
+const char *wui_tk_font_get_family(const wui_tk_font_session *session) {
+    return (session && session->configured_family)
+        ? session->configured_family : WUI_TK_FONT_DEFAULT_FAMILY;
 }
 
 /* Resets g to the cell size of metrics m; a wide style doubles the width. */
@@ -90,7 +83,7 @@ bool wui_tk_font_instance_render_glyph_at(const wui_tk_font_instance *fi, uint32
     }
 
     uint32_t cps[WUI_TK_GRAPHEME_MAX_LEN];
-    int len = wui_tk_glyph_intern_expand(cp, cps, WUI_TK_GRAPHEME_MAX_LEN);
+    int len = wui_tk_glyph_intern_expand(fi->session, cp, cps, WUI_TK_GRAPHEME_MAX_LEN);
 
     uint32_t base = cps[0];
     if (wui_tk_grapheme_regional_indicator(base) && !(style & WUI_TK_FONT_STYLE_EMOJI)) {
@@ -126,22 +119,31 @@ bool wui_tk_font_instance_render_glyph_at(const wui_tk_font_instance *fi, uint32
     return true;
 }
 
-bool wui_tk_font_backend_init(void) {
+bool wui_tk_font_backend_init(wui_tk_font_session *session) {
+    if (!session) {
+        return false;
+    }
     const wui_tk_cell_font_backend *be = WUI_TK_CELL_BACKEND;
-    return be->init ? be->init() : true;
+    return be->init ? be->init(session) : true;
 }
 
-void wui_tk_font_backend_shutdown(void) {
+void wui_tk_font_backend_shutdown(wui_tk_font_session *session) {
+    if (!session) {
+        return;
+    }
     const wui_tk_cell_font_backend *be = WUI_TK_CELL_BACKEND;
     if (be->destroy) {
-        be->destroy();
+        be->destroy(session);
     }
-    atomic_fetch_add_explicit(&font_generation_counter, 1u, memory_order_relaxed);
+    atomic_fetch_add_explicit(&session->generation, 1u, memory_order_relaxed);
 }
 
-bool wui_tk_font_thread_attach(void) {
+bool wui_tk_font_thread_attach(wui_tk_font_session *session) {
+    if (!session) {
+        return true;
+    }
     const wui_tk_cell_font_backend *be = WUI_TK_CELL_BACKEND;
-    return be->thread_attach ? be->thread_attach() : true;
+    return be->thread_attach ? be->thread_attach(session) : true;
 }
 
 void wui_tk_font_thread_detach(void) {
@@ -151,86 +153,110 @@ void wui_tk_font_thread_detach(void) {
     }
 }
 
-void wui_tk_font_set_family_owned(char *owned) {
-    char *prev = configured_family;
-    configured_family = owned;
+void wui_tk_font_set_family_owned(wui_tk_font_session *session, char *owned) {
+    if (!session) {
+        free(owned);
+        return;
+    }
+    char *prev = session->configured_family;
+    session->configured_family = owned;
     free(prev);
 #if !defined(WUI_TK_USE_CORETEXT) && !defined(WUI_TK_USE_DIRECTWRITE)
-    wui_tk_ft_reload_family(wui_tk_font_get_family());
+    wui_tk_ft_reload_family(session, wui_tk_font_get_family(session));
 #endif
-    atomic_fetch_add_explicit(&font_generation_counter, 1u, memory_order_relaxed);
+    atomic_fetch_add_explicit(&session->generation, 1u, memory_order_relaxed);
 }
 
-char *wui_tk_font_stage_family(const char *name) {
-    if (atomic_load_explicit(&test_stage_family_fail, memory_order_relaxed) > 0) {
-        atomic_fetch_sub_explicit(&test_stage_family_fail, 1u, memory_order_relaxed);
+char *wui_tk_font_stage_family(wui_tk_font_session *session, const char *name) {
+    if (session &&
+        atomic_load_explicit(&session->test_stage_family_fail, memory_order_relaxed) > 0) {
+        atomic_fetch_sub_explicit(&session->test_stage_family_fail, 1u, memory_order_relaxed);
         return NULL;
     }
     return strdup(name ? name : "");
 }
 
-void wui_tk_font_test_stage_family_fail(int count) {
-    atomic_store_explicit(&test_stage_family_fail, count, memory_order_relaxed);
+void wui_tk_font_test_stage_family_fail(wui_tk_font_session *session, int count) {
+    if (!session) {
+        return;
+    }
+    atomic_store_explicit(&session->test_stage_family_fail, count, memory_order_relaxed);
 }
 
-void wui_tk_font_set_family(const char *name) {
-    char *next = wui_tk_font_stage_family(name && name[0] ? name : WUI_TK_FONT_DEFAULT_FAMILY);
+void wui_tk_font_set_family(wui_tk_font_session *session, const char *name) {
+    if (!session) {
+        return;
+    }
+    char *next = wui_tk_font_stage_family(
+        session, name && name[0] ? name : WUI_TK_FONT_DEFAULT_FAMILY);
     if (!next) {
         return;
     }
-    wui_tk_font_set_family_owned(next);
+    wui_tk_font_set_family_owned(session, next);
 }
 
-bool wui_tk_cell_font_register_file(const char *path) {
+bool wui_tk_cell_font_register_file(wui_tk_font_session *session, const char *path) {
+    if (!session) {
+        return false;
+    }
     const wui_tk_cell_font_backend *be = WUI_TK_CELL_BACKEND;
-    if (!be->register_file || !be->register_file(path)) {
+    if (!be->register_file || !be->register_file(session, path)) {
         return false;
     }
     /* The configured family list can now resolve to the registered file, so
      * the family set reloads and every instance rebuilds at the next frame. */
 #if !defined(WUI_TK_USE_CORETEXT) && !defined(WUI_TK_USE_DIRECTWRITE)
-    wui_tk_ft_reload_family(wui_tk_font_get_family());
+    wui_tk_ft_reload_family(session, wui_tk_font_get_family(session));
 #endif
-    atomic_fetch_add_explicit(&font_generation_counter, 1u, memory_order_relaxed);
+    atomic_fetch_add_explicit(&session->generation, 1u, memory_order_relaxed);
     return true;
 }
 
-wui_tk_status wui_tk_cell_font_register_dir(const char *path) {
+wui_tk_status wui_tk_cell_font_register_dir(wui_tk_font_session *session, const char *path) {
+    if (!session) {
+        return WUI_TK_ERR_INVALID_ARG;
+    }
     const wui_tk_cell_font_backend *be = WUI_TK_CELL_BACKEND;
     if (!be || !be->register_dir) {
         return WUI_TK_ERR_UNSUPPORTED;
     }
     bool changed = false;
-    wui_tk_status st = be->register_dir(path, &changed);
+    wui_tk_status st = be->register_dir(session, path, &changed);
     if (changed) {
         /* The registered faces extend the configured family list, so the family set
          * reloads and every instance rebuilds at the next frame. */
 #if !defined(WUI_TK_USE_CORETEXT) && !defined(WUI_TK_USE_DIRECTWRITE)
-        wui_tk_ft_reload_family(wui_tk_font_get_family());
+        wui_tk_ft_reload_family(session, wui_tk_font_get_family(session));
 #endif
-        atomic_fetch_add_explicit(&font_generation_counter, 1u, memory_order_relaxed);
+        atomic_fetch_add_explicit(&session->generation, 1u, memory_order_relaxed);
     }
     return st;
 }
 
-void wui_tk_font_set_configured_size(int size_pt) {
-    configured_size_pt = size_pt;
+void wui_tk_font_set_configured_size(wui_tk_font_session *session, int size_pt) {
+    if (!session) {
+        return;
+    }
+    session->configured_size_pt = size_pt;
 }
 
-int wui_tk_font_configured_size(void) {
-    return configured_size_pt;
+int wui_tk_font_configured_size(const wui_tk_font_session *session) {
+    return session ? session->configured_size_pt : WUI_TK_FONT_DEFAULT_SIZE_PT;
 }
 
-uint64_t wui_tk_font_generation(void) {
-    return atomic_load_explicit(&font_generation_counter, memory_order_acquire);
+uint64_t wui_tk_font_generation(const wui_tk_font_session *session) {
+    return session ? atomic_load_explicit(&session->generation, memory_order_acquire) : 0u;
 }
 
-void wui_tk_font_bump_generation(void) {
-    atomic_fetch_add_explicit(&font_generation_counter, 1u, memory_order_relaxed);
+void wui_tk_font_bump_generation(wui_tk_font_session *session) {
+    if (!session) {
+        return;
+    }
+    atomic_fetch_add_explicit(&session->generation, 1u, memory_order_relaxed);
 }
 
-int wui_tk_font_size_px(wui_tk_font_size size) {
-    wui_tk_font_size r = wui_tk_font_size_resolve(size);
+int wui_tk_font_size_px(const wui_tk_font_session *session, wui_tk_font_size size) {
+    wui_tk_font_size r = wui_tk_font_size_resolve(session, size);
     int64_t px = ((int64_t)WUI_TK_FONT_PT_TO_PX(r.pt) * (int64_t)r.scale_120 + 60) / 120;
     if (px < 1) {
         px = 1;
@@ -241,13 +267,14 @@ int wui_tk_font_size_px(wui_tk_font_size size) {
     return (int)px;
 }
 
-bool wui_tk_cell_font_measure_desc(const wui_tk_font_instance_desc *desc,
+bool wui_tk_cell_font_measure_desc(wui_tk_font_session *session,
+                                   const wui_tk_font_instance_desc *desc,
                                    wui_tk_cell_metrics *out) {
-    if (!desc) {
+    if (!session || !desc) {
         return false;
     }
     const wui_tk_cell_font_backend *be = WUI_TK_CELL_BACKEND;
-    wui_tk_cell_font_handle *face = be->open ? be->open(desc) : NULL;
+    wui_tk_cell_font_handle *face = be->open ? be->open(session, desc) : NULL;
     if (!face) {
         return false;
     }
@@ -263,13 +290,15 @@ void wui_tk_font_thread_metrics_set(const wui_tk_cell_metrics *m) {
 }
 
 #if !defined(WUI_TK_USE_CORETEXT)
-void wui_tk_font_set_smoothing(bool enabled) {
+void wui_tk_font_set_smoothing(wui_tk_font_session *session, bool enabled) {
+    (void)session;
     (void)enabled;
 }
 #endif
 
 #if defined(WUI_TK_USE_CORETEXT) || defined(WUI_TK_USE_DIRECTWRITE)
-void wui_tk_cell_face_activate(const wui_tk_cell_metrics *m) {
+void wui_tk_cell_face_activate(wui_tk_font_session *session, const wui_tk_cell_metrics *m) {
+    (void)session;
     if (m) {
         wui_tk_font_thread_metrics_set(m);
     }

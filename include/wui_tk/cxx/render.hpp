@@ -14,6 +14,68 @@
 
 namespace wui_tk {
 
+/* Owning RAII wrapper around wui_tk_font_session. */
+class FontSession {
+public:
+    FontSession() noexcept = default;
+    explicit FontSession(wui_tk_font_session *s) noexcept : m_session(s) {}
+    ~FontSession() noexcept { wui_tk_font_done_session(m_session); }
+
+    FontSession(const FontSession&) = delete;
+    FontSession& operator=(const FontSession&) = delete;
+    FontSession(FontSession&& other) noexcept : m_session(other.m_session) {
+        other.m_session = nullptr;
+    }
+    FontSession& operator=(FontSession&& other) noexcept {
+        if (this != &other) {
+            wui_tk_font_done_session(m_session);
+            m_session = other.m_session;
+            other.m_session = nullptr;
+        }
+        return *this;
+    }
+
+    wui_tk_status create() noexcept {
+        wui_tk_font_done_session(m_session);
+        m_session = nullptr;
+        return wui_tk_font_new_session(&m_session);
+    }
+
+    void reset(wui_tk_font_session *s = nullptr) noexcept {
+        wui_tk_font_done_session(m_session);
+        m_session = s;
+    }
+
+    explicit operator bool() const noexcept { return m_session != nullptr; }
+
+    wui_tk_status set_settings(const wui_tk_font_settings *settings) noexcept {
+        return wui_tk_font_set_settings(m_session, settings);
+    }
+    wui_tk_status get_settings(wui_tk_font_settings &asettings) const noexcept {
+        return wui_tk_font_get_settings(m_session, &asettings);
+    }
+    wui_tk_status attach_file(const char *path, const wui_tk_font_attach_args *args = nullptr) noexcept {
+        return wui_tk_font_attach_file(m_session, path, args);
+    }
+    wui_tk_status attach_memory(
+        const void *base, size_t size, const wui_tk_font_attach_args *args = nullptr) noexcept {
+        return wui_tk_font_attach_memory(m_session, base, size, args);
+    }
+    wui_tk_status attach_dir(const char *path) noexcept {
+        return wui_tk_font_attach_dir(m_session, path);
+    }
+    wui_tk_status get_epoch(uint64_t &aepoch) const noexcept {
+        return wui_tk_font_get_epoch(m_session, &aepoch);
+    }
+    void begin_frame(float dpr) noexcept { wui_tk_font_begin_frame(m_session, dpr); }
+
+    wui_tk_font_session *raw() noexcept { return m_session; }
+    const wui_tk_font_session *raw() const noexcept { return m_session; }
+
+private:
+    wui_tk_font_session *m_session = nullptr;
+};
+
 /* Owning RAII wrapper around wui_tk_gpu_target. */
 class GpuTarget {
 public:
@@ -96,7 +158,12 @@ public:
         return GpuTarget(wui_tk_gpu_target_create(m_ctx, &desc));
     }
 
-    wui_tk_status sync_font_atlas() noexcept { return wui_tk_gpu_sync_font_atlas(m_ctx); }
+    wui_tk_status sync_font_atlas(wui_tk_font_session *fonts) noexcept {
+        return wui_tk_gpu_sync_font_atlas(m_ctx, fonts);
+    }
+    wui_tk_status sync_font_atlas(FontSession &fonts) noexcept {
+        return wui_tk_gpu_sync_font_atlas(m_ctx, fonts.raw());
+    }
 
     wui_tk_status render_offscreen(
         const Scene &scene, uint32_t w, uint32_t h, float dpr, wui_tk_color clear,

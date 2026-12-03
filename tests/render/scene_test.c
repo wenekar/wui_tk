@@ -26,9 +26,11 @@ static void fill_px(uint32_t *px, size_t n, uint32_t v) {
     }
 }
 
-/* Resolves the default descriptor once per test process. */
+static wui_tk_font_session *g_test_fonts;
+
+/* Resolves the default descriptor in the test font session. */
 static wui_tk_font_instance *default_fi(void) {
-    wui_tk_font_instance *fi = wui_tk_grid_font_resolve(NULL);
+    wui_tk_font_instance *fi = wui_tk_grid_font_resolve(g_test_fonts, NULL);
     assert(fi);
     return fi;
 }
@@ -55,7 +57,7 @@ static void test_blend_modes_and_blend_rect(void) {
                    &s, wui_tk_rect2f_make(0.0f, 0.0f, (float)W, (float)H), &st) == WUI_TK_OK);
         uint32_t out[W * H];
         fill_px(out, W * H, 0xFF0000FFu);
-        wui_tk_render_scene_cpu_clipped(&s, NULL, out, W, H, W, wui_tk_rect2i_make(0, 0, W, H));
+        wui_tk_render_scene_cpu_clipped(&s, NULL, NULL, out, W, H, W, wui_tk_rect2i_make(0, 0, W, H));
         wui_tk_scene_destroy(&s);
         for (int p = 0; p < W * H; p++) {
             assert(out[p] == cases[i].want);
@@ -85,7 +87,7 @@ static void test_blend_modes_and_blend_rect(void) {
             uint32_t out[W * H];
             fill_px(out, W * H, 0xFF0000FFu);
             wui_tk_render_scene_cpu_clipped(
-                &s, NULL, out, W, H, W, wui_tk_rect2i_make(0, 0, W, H));
+                &s, NULL, NULL, out, W, H, W, wui_tk_rect2i_make(0, 0, W, H));
             wui_tk_scene_destroy(&s);
             for (int p = 0; p < W * H; p++) {
                 int x = p % W, y = p / W;
@@ -107,7 +109,7 @@ static void test_image_shapes_text_and_gradients(void) {
         .gen = 1u,
     };
     wui_tk_grid_cell_metrics gm = {0};
-    assert(wui_tk_grid_get_cell_metrics((wui_tk_grid_font){0}, &gm) == WUI_TK_OK);
+    assert(wui_tk_grid_get_cell_metrics(g_test_fonts, (wui_tk_grid_font){0}, &gm) == WUI_TK_OK);
     const wui_tk_grid_font desc = {0};
 
     wui_tk_scene s = {0};
@@ -127,7 +129,7 @@ static void test_image_shapes_text_and_gradients(void) {
 
     uint32_t out[40 * 40];
     fill_px(out, 40 * 40, 0xFF000000u);
-    wui_tk_render_scene_cpu_clipped(&s, &desc, out, 40, 40, 40, wui_tk_rect2i_make(0, 0, 40, 40));
+    wui_tk_render_scene_cpu_clipped(&s, g_test_fonts, &desc, out, 40, 40, 40, wui_tk_rect2i_make(0, 0, 40, 40));
     assert(out[0 * 40 + 0] == 0xFF000000u);
     assert(out[1 * 40 + 1] == 0xFFA0B0C0u);
     assert((out[6 * 40 + 18] & 0x00FF00u) > 0u);
@@ -149,7 +151,7 @@ static void test_image_shapes_text_and_gradients(void) {
                from_argb(0xFFFF0000u), from_argb(0xFF0000FFu), NULL) == WUI_TK_OK);
     uint32_t gpx[16];
     fill_px(gpx, 16, 0u);
-    wui_tk_render_scene_cpu_clipped(&s, &desc, gpx, 4, 4, 4, wui_tk_rect2i_make(0, 0, 4, 4));
+    wui_tk_render_scene_cpu_clipped(&s, g_test_fonts, &desc, gpx, 4, 4, 4, wui_tk_rect2i_make(0, 0, 4, 4));
     assert(gpx[0] == 0xFFDF0020u);
     assert(gpx[3] == 0xFF2000DFu);
     wui_tk_scene_destroy(&s);
@@ -160,7 +162,7 @@ static void test_image_shapes_text_and_gradients(void) {
                wui_tk_vec2f_make(0.5f, 0.5f), 0.25f,
                from_argb(0xFFFF0000u), from_argb(0xFF0000FFu), NULL) == WUI_TK_OK);
     fill_px(gpx, 16, 0u);
-    wui_tk_render_scene_cpu_clipped(&s, &desc, gpx, 4, 4, 4, wui_tk_rect2i_make(0, 0, 4, 4));
+    wui_tk_render_scene_cpu_clipped(&s, g_test_fonts, &desc, gpx, 4, 4, 4, wui_tk_rect2i_make(0, 0, 4, 4));
     assert(gpx[0] == 0xFFFF0000u);
     for (int i = 1; i < 16; i++) {
         assert(gpx[i] == 0xFF0000FFu);
@@ -212,8 +214,9 @@ static void test_grid_init(struct test_grid *g, int rows, int cols, uint32_t fg,
     }
 }
 
-static void test_read_row(const void *source, int32_t row, int32_t c0, int32_t c1,
-                          wui_tk_grid_cell *out) {
+static void test_read_row(const void *source, wui_tk_font_session *fonts, int32_t row,
+                          int32_t c0, int32_t c1, wui_tk_grid_cell *out) {
+    (void)fonts;
     const struct test_grid *g = (const struct test_grid *)source;
     if (row < 0 || row >= g->rows) {
         return;
@@ -469,7 +472,7 @@ static void test_grapheme_rendering(void) {
     struct test_grid gd;
     test_grid_init(&gd, ROWS, COLS, 0xFFE8EEF5u, 0xFF101820u);
     const uint32_t seq[2] = { 'a', 0x0301u };
-    uint32_t handle = wui_tk_grid_intern_grapheme(seq, 2);
+    uint32_t handle = wui_tk_grid_intern_grapheme(g_test_fonts, seq, 2);
     assert(wui_tk_grapheme_is_handle(handle));
     gd.cells[0][1] = (wui_tk_grid_cell){
         .fg = 0xFFE8EEF5u,
@@ -515,10 +518,11 @@ static void test_grapheme_rendering(void) {
  * explicit descriptor at that size share one resolved instance. */
 static void test_configured_size_metrics_and_paint(void) {
     const wui_tk_font_settings size14 = { .cell_size_pt = 14 };
-    assert(wui_tk_font_set_settings(&size14) == WUI_TK_OK);
+    assert(wui_tk_font_set_settings(g_test_fonts, &size14) == WUI_TK_OK);
     wui_tk_grid_cell_metrics zero = {0}, explicit14 = {0};
-    assert(wui_tk_grid_get_cell_metrics((wui_tk_grid_font){0}, &zero) == WUI_TK_OK);
+    assert(wui_tk_grid_get_cell_metrics(g_test_fonts, (wui_tk_grid_font){0}, &zero) == WUI_TK_OK);
     assert(wui_tk_grid_get_cell_metrics(
+               g_test_fonts,
                (wui_tk_grid_font){ .size_pt = 14, .scale_120 = 120u }, &explicit14) == WUI_TK_OK);
     assert(zero.cell_w == explicit14.cell_w && zero.cell_h == explicit14.cell_h);
     assert(zero.pixel_size == explicit14.pixel_size);
@@ -554,7 +558,7 @@ static void test_configured_size_metrics_and_paint(void) {
     raster_row_once(&view, fi, ds, cc, &rw, zero_px, COLS * cw, 0, 0, COLS * cw, cw, ch,
                     COLS, gd.default_fg, gd.default_bg, 0);
     wui_tk_font_instance *named =
-        wui_tk_grid_font_resolve(&(wui_tk_grid_font){ .size_pt = 14, .scale_120 = 120u });
+        wui_tk_grid_font_resolve(g_test_fonts, &(wui_tk_grid_font){ .size_pt = 14, .scale_120 = 120u });
     assert(named == fi);
     raster_row_once(&view, named, ds, cc, &rw, named_px, COLS * cw, 0, 0, COLS * cw, cw, ch,
                     COLS, gd.default_fg, gd.default_bg, 0);
@@ -564,7 +568,7 @@ static void test_configured_size_metrics_and_paint(void) {
     wui_tk_raster_worker_release(&rw);
     wui_tk_decor_cache_destroy(dc);
     wui_tk_cell_cache_destroy(cc);
-    assert(wui_tk_font_set_settings(NULL) == WUI_TK_OK);
+    assert(wui_tk_font_set_settings(g_test_fonts, NULL) == WUI_TK_OK);
 }
 
 /* ---- Full renderer frames ---- */
@@ -573,6 +577,7 @@ static void test_draw_grid_cpu_and_cold_warm_raster(void) {
     wui_tk_renderer *r = wui_tk_renderer_create(&(wui_tk_renderer_desc){
         .disable_gpu = true,
         .cpu_threads = 2,
+        .fonts = g_test_fonts,
     });
     assert(r != NULL);
     wui_tk_font_instance *fi = default_fi();
@@ -717,6 +722,7 @@ static void test_overlay_only_color_change(void) {
     wui_tk_renderer *r = wui_tk_renderer_create(&(wui_tk_renderer_desc){
         .disable_gpu = true,
         .cpu_threads = 2,
+        .fonts = g_test_fonts,
     });
     assert(r != NULL);
     wui_tk_font_instance *fi = default_fi();
@@ -822,6 +828,7 @@ static void test_zero_row_keys_repaint(void) {
     wui_tk_renderer *r = wui_tk_renderer_create(&(wui_tk_renderer_desc){
         .disable_gpu = true,
         .cpu_threads = 0,
+        .fonts = g_test_fonts,
     });
     assert(r != NULL);
     wui_tk_font_instance *fi = default_fi();
@@ -896,6 +903,7 @@ static void test_row_buffer_failure_repaints(void) {
     wui_tk_renderer *r = wui_tk_renderer_create(&(wui_tk_renderer_desc){
         .disable_gpu = true,
         .cpu_threads = 2,
+        .fonts = g_test_fonts,
     });
     assert(r != NULL);
     wui_tk_font_instance *fi = default_fi();
@@ -983,8 +991,8 @@ static void spy_grid_reset_counts(struct spy_grid *s) {
     s->max_c1 = 0;
 }
 
-static void spy_read_row(const void *source, int32_t row, int32_t c0, int32_t c1,
-                         wui_tk_grid_cell *out) {
+static void spy_read_row(const void *source, wui_tk_font_session *fonts, int32_t row,
+                         int32_t c0, int32_t c1, wui_tk_grid_cell *out) {
     struct spy_grid *s = (struct spy_grid *)(uintptr_t)source;
     s->calls++;
     s->total_cells += (int)(c1 - c0);
@@ -995,9 +1003,9 @@ static void spy_read_row(const void *source, int32_t row, int32_t c0, int32_t c1
         s->max_c1 = (int)c1;
     }
     if (s->reset_intern_on_read) {
-        wui_tk_glyph_intern_reset();
+        wui_tk_glyph_intern_reset(fonts);
     }
-    test_read_row(&s->base, row, c0, c1, out);
+    test_read_row(&s->base, fonts, row, c0, c1, out);
 }
 
 static wui_tk_grid_line_size spy_line_size(const void *source, int32_t row) {
@@ -1191,7 +1199,7 @@ static void test_zero_reach_clip_and_bounded_reads(void) {
  * cache on the first session when intern_epoch is 0, while a reset during
  * read_row keeps affected handles out of the cache. */
 static void test_grapheme_cache_epoch_zero(void) {
-    assert(wui_tk_glyph_intern_epoch() == 0u);
+    assert(wui_tk_glyph_intern_epoch(g_test_fonts) == 0u);
     enum { ROWS = 1, COLS = 8 };
     wui_tk_font_instance *fi = default_fi();
     const wui_tk_cell_metrics *m = wui_tk_font_instance_metrics(fi);
@@ -1202,7 +1210,7 @@ static void test_grapheme_cache_epoch_zero(void) {
     memset(&sg, 0, sizeof(sg));
     test_grid_init(&sg.base, ROWS, COLS, 0xFFE8EEF5u, 0xFF101820u);
     const uint32_t seq[2] = { 'e', 0x0301u };
-    uint32_t handle = wui_tk_grid_intern_grapheme(seq, 2);
+    uint32_t handle = wui_tk_grid_intern_grapheme(g_test_fonts, seq, 2);
     assert(wui_tk_grapheme_is_handle(handle));
     sg.base.cells[0][1] = (wui_tk_grid_cell){
         .fg = sg.base.default_fg,
@@ -2089,7 +2097,7 @@ static void test_px_float_op_wide_span_heap_fallback(void) {
     uint32_t *out = (uint32_t *)malloc((size_t)W * (size_t)H * sizeof(uint32_t));
     assert(out != NULL);
     fill_px(out, (size_t)W * (size_t)H, 0xFF000000u);
-    wui_tk_render_scene_cpu_clipped(&s, NULL, out, W, H, W, wui_tk_rect2i_make(0, 0, W, H));
+    wui_tk_render_scene_cpu_clipped(&s, NULL, NULL, out, W, H, W, wui_tk_rect2i_make(0, 0, W, H));
     assert(out[0 * W + 0] == 0xFF336699u);
     assert(out[0 * W + 63] == 0xFF336699u);
     assert(out[0 * W + 64] == 0xFF000000u);
@@ -2101,8 +2109,9 @@ static void test_px_float_op_wide_span_heap_fallback(void) {
 
 int main(void) {
     wui_tk_srgb_build_luts();
-    assert(wui_tk_cell_font_init());
-    assert(wui_tk_font_instance_default() != NULL);
+    assert(wui_tk_font_new_session(&g_test_fonts) == WUI_TK_OK);
+    assert(wui_tk_cell_font_init(g_test_fonts));
+    assert(wui_tk_font_instance_default(g_test_fonts) != NULL);
     test_blend_modes_and_blend_rect();
     test_image_shapes_text_and_gradients();
     test_solid_rect_9patch_pixel_exact_vs_full_sdf();
@@ -2119,7 +2128,8 @@ int main(void) {
     test_zero_reach_clip_and_bounded_reads();
     test_plan_shift_fast_paths();
     test_grapheme_cache_epoch_zero();
-    wui_tk_cell_font_shutdown();
+    wui_tk_font_done_session(g_test_fonts);
+    g_test_fonts = NULL;
     puts("PASS: scene pixel painter and cell-grid CPU draw");
     return 0;
 }

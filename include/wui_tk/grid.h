@@ -222,15 +222,17 @@ typedef struct wui_tk_grid_surface {
  * grid has at least one column. */
 typedef struct wui_tk_grid_ops {
     /* Fills every entry of out_cells with the resolved cells in columns [c0, c1),
-     * so out_cells[i] holds the cell of column c0 + i. Required. Independent calls
-     * can run concurrently, including for the same row. Keep source immutable and
-     * valid until the render call returns. Borrow out_cells for the duration of
-     * the callback. A wide glyph cell carries WUI_TK_CELL_WIDE and the following
-     * WUI_TK_CELL_WIDE_TAIL cell carries the head's text and style and its own
-     * resolved colors. A cell hidden by conceal or blink policy carries
-     * WUI_TK_CELL_BLANK and may keep its underlying code point and style so
-     * shaping keeps its context. */
-    void (*read_row)(const void *source, int32_t row, int32_t c0, int32_t c1,
+     * so out_cells[i] holds the cell of column c0 + i. Required. Pass fonts to
+     * wui_tk_grid_intern_grapheme() when interning multi-codepoint clusters so handles
+     * match the session rendering the row. Independent calls can run concurrently,
+     * including for the same row. Keep source immutable and valid until the render call
+     * returns. Borrow out_cells for the duration of the callback. A wide glyph cell
+     * carries WUI_TK_CELL_WIDE and the following WUI_TK_CELL_WIDE_TAIL cell carries the
+     * head's text and style and its own resolved colors. A cell hidden by conceal or
+     * blink policy carries WUI_TK_CELL_BLANK and can keep its underlying code point and
+     * style so shaping preserves its context. */
+    void (*read_row)(const void *source, wui_tk_font_session *fonts,
+                     int32_t row, int32_t c0, int32_t c1,
                      wui_tk_grid_cell *out_cells);
     /* Returns the row scaling mode. NULL selects WUI_TK_LINE_SINGLE.
      * The renderer can query multiple rows concurrently with each other and with read_row. */

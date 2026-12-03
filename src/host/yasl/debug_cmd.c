@@ -625,23 +625,29 @@ static enum dbg_status cmd_shortcut(struct dbg_cmd *cmd, wui_tk_json_writer *j)
 
 static enum dbg_status cmd_font(struct dbg_cmd *cmd, wui_tk_json_writer *j)
 {
+    wui_tk_yasl_host *host = cmd->window
+        ? wui_tk_yasl_window_host(cmd->window)
+        : wui_tk_yasl_host_registry_first();
+    wui_tk_font_session *fonts = wui_tk_yasl_host_fonts(host);
     if (cmd->argc > 1) {
         const char *new_family = cmd->argv[1];
         const wui_tk_yasl_debug_hooks *hooks = wui_tk_yasl_dbg_hooks();
         if (hooks->option_set) {
             hooks->option_set(hooks->ud, "font", new_family);
-        } else {
+        } else if (fonts) {
             wui_tk_font_settings settings = {0};
-            if (wui_tk_font_get_settings(&settings) == WUI_TK_OK) {
+            if (wui_tk_font_get_settings(fonts, &settings) == WUI_TK_OK) {
                 settings.cell_family = new_family;
-                (void)wui_tk_font_set_settings(&settings);
+                (void)wui_tk_font_set_settings(fonts, &settings);
             }
         }
     }
     wui_tk_font_settings settings = {0};
-    (void)wui_tk_font_get_settings(&settings);
     uint64_t epoch = 0u;
-    (void)wui_tk_font_get_epoch(&epoch);
+    if (fonts) {
+        (void)wui_tk_font_get_settings(fonts, &settings);
+        (void)wui_tk_font_get_epoch(fonts, &epoch);
+    }
     wui_tk_json_obj_begin(j);
     wui_tk_json_key(j, "family");
     wui_tk_json_str(j, settings.cell_family ? settings.cell_family : "");

@@ -25,6 +25,7 @@ typedef struct wui_tk_cpu_image_source {
 
 wui_tk_status wui_tk_render_scene_cpu_images(
     const wui_tk_scene *scene,
+    wui_tk_font_session *fonts,
     const wui_tk_glyph_atlas_view *atlas,
     const wui_tk_cpu_image_source *images,
     uint32_t *out_xrgb,
@@ -38,6 +39,7 @@ wui_tk_status wui_tk_render_scene_cpu_images(
 
 wui_tk_status wui_tk_render_scene_cpu_rgba8_images(
     const wui_tk_scene *scene,
+    wui_tk_font_session *fonts,
     const wui_tk_glyph_atlas_view *atlas,
     const wui_tk_cpu_image_source *images,
     uint8_t *out_rgba8,

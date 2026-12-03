@@ -760,40 +760,45 @@ static void test_merged_face_serves_excluded_range(void) {
 }
 
 static void test_glyph_intern_expand_and_epoch(void) {
+    wui_tk_font_session *session = NULL;
+    assert(wui_tk_font_new_session(&session) == WUI_TK_OK);
     uint32_t out[4] = { 0xdeadbeefu, 0, 0, 0 };
-    assert(wui_tk_glyph_intern_expand('a', out, 0) == 0);
+    assert(wui_tk_glyph_intern_expand(session, 'a', out, 0) == 0);
     assert(out[0] == 0xdeadbeefu);
-    assert(wui_tk_glyph_intern_expand('a', out, 4) == 1);
+    assert(wui_tk_glyph_intern_expand(session, 'a', out, 4) == 1);
     assert(out[0] == 'a');
 
     uint32_t cps[2] = { 'x', 0x0301u };
-    uint32_t h = wui_tk_glyph_intern(cps, 2);
+    uint32_t h = wui_tk_glyph_intern(session, cps, 2);
     assert(wui_tk_grapheme_is_handle(h));
-    assert(wui_tk_glyph_intern_expand(h, out, 0) == 0);
-    assert(wui_tk_glyph_intern_expand(h, out, 4) == 2);
+    assert(wui_tk_glyph_intern_expand(session, h, out, 0) == 0);
+    assert(wui_tk_glyph_intern_expand(session, h, out, 4) == 2);
     assert(out[0] == 'x' && out[1] == 0x0301u);
-    assert(wui_tk_glyph_intern_expand(WUI_TK_GRAPHEME_HANDLE_BASE + 0xffffu, out, 0) == 0);
+    assert(wui_tk_glyph_intern_expand(session, WUI_TK_GRAPHEME_HANDLE_BASE + 0xffffu, out, 0) == 0);
 
-    uint32_t before = wui_tk_glyph_intern_epoch();
+    uint32_t before = wui_tk_glyph_intern_epoch(session);
     uint32_t same[2] = { 'q', 0x0302u };
-    (void)wui_tk_glyph_intern(same, 2);
-    (void)wui_tk_glyph_intern(same, 2);
-    assert(wui_tk_glyph_intern_epoch() == before);
+    (void)wui_tk_glyph_intern(session, same, 2);
+    (void)wui_tk_glyph_intern(session, same, 2);
+    assert(wui_tk_glyph_intern_epoch(session) == before);
 
     for (uint32_t i = 0; i < 70000u; i++) {
         uint32_t seq[2] = { 0x41u + (i % 26u), 0x0300u + (i / 26u) };
-        (void)wui_tk_glyph_intern(seq, 2);
+        (void)wui_tk_glyph_intern(session, seq, 2);
     }
-    assert(wui_tk_glyph_intern_epoch() == before + 1u);
+    assert(wui_tk_glyph_intern_epoch(session) == before + 1u);
+    wui_tk_font_done_session(session);
 }
 
 static void test_cell_font_settings_and_size(void) {
-    wui_tk_font_set_configured_size(12);
-    assert(wui_tk_font_configured_size() == 12);
-    wui_tk_font_size resolved = wui_tk_font_size_resolve((wui_tk_font_size){0});
+    wui_tk_font_session *session = NULL;
+    assert(wui_tk_font_new_session(&session) == WUI_TK_OK);
+    wui_tk_font_set_configured_size(session, 12);
+    assert(wui_tk_font_configured_size(session) == 12);
+    wui_tk_font_size resolved = wui_tk_font_size_resolve(session, (wui_tk_font_size){0});
     assert(resolved.pt == 12 && resolved.scale_120 == 120u);
-    assert(wui_tk_font_size_px(resolved) == WUI_TK_FONT_PT_TO_PX(12));
-    wui_tk_font_set_configured_size(WUI_TK_FONT_DEFAULT_SIZE_PT);
+    assert(wui_tk_font_size_px(session, resolved) == WUI_TK_FONT_PT_TO_PX(12));
+    wui_tk_font_set_configured_size(session, WUI_TK_FONT_DEFAULT_SIZE_PT);
 
     wui_tk_font_settings next = {
         .cell_family = "monospace",
@@ -802,20 +807,21 @@ static void test_cell_font_settings_and_size(void) {
         .antialias = WUI_TK_FONT_AA_GRAYSCALE,
         .smoothing = true
     };
-    assert(wui_tk_font_set_settings(&next) == WUI_TK_OK);
-    assert(strcmp(wui_tk_font_get_family(), "monospace") == 0);
-    assert(wui_tk_font_configured_size() == 11);
+    assert(wui_tk_font_set_settings(session, &next) == WUI_TK_OK);
+    assert(strcmp(wui_tk_font_get_family(session), "monospace") == 0);
+    assert(wui_tk_font_configured_size(session) == 11);
     wui_tk_font_settings applied = {0};
-    assert(wui_tk_font_get_settings(&applied) == WUI_TK_OK);
+    assert(wui_tk_font_get_settings(session, &applied) == WUI_TK_OK);
     assert(strcmp(applied.cell_family, "monospace") == 0);
     assert(applied.cell_size_pt == 11);
     assert(applied.hinting == WUI_TK_FONT_HINT_SLIGHT);
     assert(applied.antialias == WUI_TK_FONT_AA_GRAYSCALE);
     assert(applied.smoothing);
 
-    assert(wui_tk_font_set_settings(NULL) == WUI_TK_OK);
-    assert(strcmp(wui_tk_font_get_family(), WUI_TK_FONT_DEFAULT_FAMILY) == 0);
-    assert(wui_tk_font_configured_size() == WUI_TK_FONT_DEFAULT_SIZE_PT);
+    assert(wui_tk_font_set_settings(session, NULL) == WUI_TK_OK);
+    assert(strcmp(wui_tk_font_get_family(session), WUI_TK_FONT_DEFAULT_FAMILY) == 0);
+    assert(wui_tk_font_configured_size(session) == WUI_TK_FONT_DEFAULT_SIZE_PT);
+    wui_tk_font_done_session(session);
 }
 
 typedef struct {
@@ -831,17 +837,19 @@ static void accum_span(void *ctx, const wui_tk_glyph_span *span) {
 }
 
 static void test_cell_font_instance_cache_and_draw(void) {
+    wui_tk_font_session *session = NULL;
+    assert(wui_tk_font_new_session(&session) == WUI_TK_OK);
     /* Tiles need grayscale cell glyphs; subpixel coverage can widen a glyph past its cell. */
-    wui_tk_font_global_set_aa_mode(WUI_TK_FONT_AA_GRAYSCALE);
+    wui_tk_font_global_set_aa_mode(session, WUI_TK_FONT_AA_GRAYSCALE);
 #if defined(__APPLE__) && !defined(WUI_TK_USE_CORETEXT)
     /* Use a bundled face so this fixture also works without Fontconfig. */
-    wui_tk_font_set_family("/System/Library/Fonts/Menlo.ttc");
+    wui_tk_font_set_family(session, "/System/Library/Fonts/Menlo.ttc");
 #else
-    wui_tk_font_set_family("DejaVu Sans Mono,Liberation Mono,monospace");
+    wui_tk_font_set_family(session, "DejaVu Sans Mono,Liberation Mono,monospace");
 #endif
-    assert(wui_tk_cell_font_init());
+    assert(wui_tk_cell_font_init(session));
 
-    wui_tk_font_instance *def = wui_tk_font_instance_default();
+    wui_tk_font_instance *def = wui_tk_font_instance_default(session);
     assert(def != NULL);
     const wui_tk_cell_metrics *m = wui_tk_font_instance_metrics(def);
     assert(m->cell_w > 0 && m->cell_h > 0 && m->baseline > 0);
@@ -880,7 +888,7 @@ static void test_cell_font_instance_cache_and_draw(void) {
     wui_tk_glyph_release(&gbox);
 
     /* Glyph cache fetch, tile, parallel toggle, and segment shaping. */
-    wui_tk_glyph_cache_set_parallel(true);
+    wui_tk_glyph_cache_set_parallel(session, true);
     wui_tk_glyph_cache_begin_frame(def, 0xFFFFFFFFu, 0xFF000000u);
 
     const wui_tk_glyph *gA = wui_tk_glyph_cache_fetch(def, 'A', WUI_TK_FONT_STYLE_NONE);
@@ -914,20 +922,20 @@ static void test_cell_font_instance_cache_and_draw(void) {
         .proportional = true
     };
 
-    /* Acquiring must not switch the process-wide family, even when the descriptor names
-     * another family list. */
+    /* Acquiring must not switch the session's configured family, even when the descriptor
+     * names another family list. */
     char family_before[256];
-    snprintf(family_before, sizeof family_before, "%s", wui_tk_font_get_family());
+    snprintf(family_before, sizeof family_before, "%s", wui_tk_font_get_family(session));
     wui_tk_font_instance_desc foreign_desc = prop_desc;
     foreign_desc.family_list = "DejaVu Sans,sans-serif";
     assert(strcmp(family_before, foreign_desc.family_list) != 0);
-    wui_tk_font_instance *foreign = wui_tk_font_instance_acquire(&foreign_desc);
+    wui_tk_font_instance *foreign = wui_tk_font_instance_acquire(session, &foreign_desc);
     assert(foreign != NULL);
-    assert(strcmp(wui_tk_font_get_family(), family_before) == 0);
+    assert(strcmp(wui_tk_font_get_family(session), family_before) == 0);
     wui_tk_font_instance_unref(foreign);
 
-    wui_tk_font_set_family(prop_family);
-    wui_tk_font_instance *prop = wui_tk_font_instance_acquire(&prop_desc);
+    wui_tk_font_set_family(session, prop_family);
+    wui_tk_font_instance *prop = wui_tk_font_instance_acquire(session, &prop_desc);
     assert(prop != NULL);
     assert(wui_tk_font_instance_weight(prop) == WUI_TK_FONT_WEIGHT_BOLD_MIN);
     assert(!wui_tk_font_instance_monospace(prop));
@@ -935,11 +943,9 @@ static void test_cell_font_instance_cache_and_draw(void) {
     wui_tk_font_instance_unref(prop);
     wui_tk_font_instance_unref(prop);
 
-    wui_tk_glyph_cache_flush_frame();
+    wui_tk_glyph_cache_flush_frame(session);
     wui_tk_glyph_cache_flush_deferred();
-    wui_tk_cell_font_shutdown();
-    wui_tk_font_set_family(WUI_TK_FONT_DEFAULT_FAMILY);
-    wui_tk_font_global_set_aa_mode(WUI_TK_FONT_AA_AUTO);
+    wui_tk_font_done_session(session);
 }
 
 static void test_lazy_rgba8_and_per_plane_dirty(void) {

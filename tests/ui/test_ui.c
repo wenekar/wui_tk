@@ -163,10 +163,10 @@ static void test_retained_view_css_look_and_slice_node(void) {
     wui_tk_audit_standard_scales(scales);
     assert(scales[0] == 1.0f && scales[3] == 2.0f);
     wui_tk_centering_audit ca = {0};
-    assert(wui_tk_audit_centering(&scene, 1.0f, NULL, &ca) == WUI_TK_OK);
+    assert(wui_tk_audit_centering(&scene, NULL, 1.0f, NULL, &ca) == WUI_TK_OK);
     wui_tk_centering_audit_destroy(&ca);
     wui_tk_scene_lint_report lint = {0};
-    assert(wui_tk_audit_scene_lint(&scene, NULL, &lint) == WUI_TK_OK);
+    assert(wui_tk_audit_scene_lint(&scene, NULL, NULL, &lint) == WUI_TK_OK);
     wui_tk_scene_lint_report_destroy(&lint);
 
     /* Verify flex column placed children top-to-bottom without overlap and slice embedded cleanly. */

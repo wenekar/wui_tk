@@ -50,22 +50,24 @@ typedef struct wui_tk_font_size {
     uint32_t scale_120;
 } wui_tk_font_size;
 
-/* Returns the configured default point size for cell font instances. */
-int wui_tk_font_configured_size(void);
+/* Returns the configured default point size for cell font instances in session. */
+int wui_tk_font_configured_size(const wui_tk_font_session *session);
 
-/* Sets the configured default point size for subsequently acquired font instances. */
-void wui_tk_font_set_configured_size(int size_pt);
+/* Sets the configured default point size for subsequently acquired font instances in session. */
+void wui_tk_font_set_configured_size(wui_tk_font_session *session, int size_pt);
 
-/* Resolves unset dimensions in size to configured defaults. */
-static inline wui_tk_font_size wui_tk_font_size_resolve(wui_tk_font_size size) {
+/* Resolves unset dimensions in size to session's configured defaults. */
+static inline wui_tk_font_size wui_tk_font_size_resolve(
+    const wui_tk_font_session *session,
+    wui_tk_font_size size) {
     wui_tk_font_size out;
-    out.pt = size.pt > 0 ? size.pt : wui_tk_font_configured_size();
+    out.pt = size.pt > 0 ? size.pt : wui_tk_font_configured_size(session);
     out.scale_120 = size.scale_120 ? size.scale_120 : 120u;
     return out;
 }
 
-/* Converts font size to rounded pixel height. */
-int wui_tk_font_size_px(wui_tk_font_size size);
+/* Converts font size to rounded pixel height using session's configured default size. */
+int wui_tk_font_size_px(const wui_tk_font_session *session, wui_tk_font_size size);
 
 /* Descriptor for acquiring a cached cell-font or proportional font instance.
  * Zero-initialized {0} uses configured family list, configured point size, 120 scale,
@@ -158,13 +160,15 @@ bool wui_tk_glyph_prepare(wui_tk_glyph *g, unsigned width, unsigned rows);
 /* Frees the raster, color, and subpixel buffers of glyph g and resets it to {0}. */
 void wui_tk_glyph_release(wui_tk_glyph *g);
 
-/* Acquires a reference to the font instance matching desc and creates the instance when no
- * match exists. Returns NULL if desc is NULL or the backend cannot open and measure a face.
- * Never changes process-wide font configuration: the instance renders with the configured
- * family list regardless of desc->family_list. Call wui_tk_font_set_family() to switch the
- * family of every instance. Release the reference with wui_tk_font_instance_unref(). Call
- * from the main thread only. */
-wui_tk_font_instance *wui_tk_font_instance_acquire(const wui_tk_font_instance_desc *desc);
+/* Acquires a reference to the font instance matching desc in session and creates the instance
+ * when no match exists. Returns NULL if session or desc is NULL or the backend cannot open
+ * and measure a face. Never changes session-wide font configuration: the instance renders
+ * with session's configured family list regardless of desc->family_list. Call
+ * wui_tk_font_set_family() to switch the family of every instance in session. Release the
+ * reference with wui_tk_font_instance_unref(). Call from the main thread only. */
+wui_tk_font_instance *wui_tk_font_instance_acquire(
+    wui_tk_font_session *session,
+    const wui_tk_font_instance_desc *desc);
 
 /* Increments the reference count of fi and returns fi. */
 wui_tk_font_instance *wui_tk_font_instance_ref(wui_tk_font_instance *fi);
@@ -172,8 +176,8 @@ wui_tk_font_instance *wui_tk_font_instance_ref(wui_tk_font_instance *fi);
 /* Decrements the reference count of fi and frees it on zero. */
 void wui_tk_font_instance_unref(wui_tk_font_instance *fi);
 
-/* Returns the borrowed default font instance, or NULL before init / after shutdown. */
-wui_tk_font_instance *wui_tk_font_instance_default(void);
+/* Returns the borrowed default font instance of session, or NULL before init / after teardown. */
+wui_tk_font_instance *wui_tk_font_instance_default(wui_tk_font_session *session);
 
 int wui_tk_font_instance_size_pt(const wui_tk_font_instance *fi);
 uint32_t wui_tk_font_instance_scale_120(const wui_tk_font_instance *fi);
@@ -201,21 +205,25 @@ void wui_tk_font_bind_thread(const wui_tk_font_instance *fi);
 /* Returns the cell metrics currently bound to the calling thread. */
 wui_tk_cell_metrics wui_tk_font_thread_cell_metrics(void);
 
-/* Platform cell-font backend initialization and shutdown. */
-bool wui_tk_font_backend_init(void);
-void wui_tk_font_backend_shutdown(void);
+/* Platform cell-font backend initialization and shutdown for session. */
+bool wui_tk_font_backend_init(wui_tk_font_session *session);
+void wui_tk_font_backend_shutdown(wui_tk_font_session *session);
 
-/* Global cell-font configuration generation counter. */
-uint64_t wui_tk_font_generation(void);
-void wui_tk_font_bump_generation(void);
+/* Per-session cell-font configuration generation counter. */
+uint64_t wui_tk_font_generation(const wui_tk_font_session *session);
+void wui_tk_font_bump_generation(wui_tk_font_session *session);
 
-/* Global cell-font hinting, antialiasing, smoothing, family, and directory configuration. */
-void wui_tk_font_global_set_hint_style(wui_tk_font_hint_style style);
-void wui_tk_font_global_set_aa_mode(wui_tk_font_aa_mode aa);
-void wui_tk_font_set_smoothing(bool enabled);
-void wui_tk_font_set_family(const char *name);
-const char *wui_tk_font_get_family(void);
-char **wui_tk_font_list_families(size_t *count);
+/* Per-session cell-font hinting, antialiasing, smoothing, family, and directory configuration. */
+void wui_tk_font_global_set_hint_style(
+    wui_tk_font_session *session,
+    wui_tk_font_hint_style style);
+void wui_tk_font_global_set_aa_mode(
+    wui_tk_font_session *session,
+    wui_tk_font_aa_mode aa);
+void wui_tk_font_set_smoothing(wui_tk_font_session *session, bool enabled);
+void wui_tk_font_set_family(wui_tk_font_session *session, const char *name);
+const char *wui_tk_font_get_family(const wui_tk_font_session *session);
+char **wui_tk_font_list_families(wui_tk_font_session *session, size_t *count);
 
 
 /* Outcome of single-face shaping for a run. */
@@ -232,9 +240,8 @@ typedef enum wui_tk_font_run_result {
     WUI_TK_FONT_RUN_SHAPED = 2
 } wui_tk_font_run_result;
 
-/* Global cell-font and glyph-cache subsystem initialization and shutdown. */
-bool wui_tk_cell_font_init(void);
-void wui_tk_cell_font_shutdown(void);
+/* Per-session cell-font and glyph-cache subsystem initialization. */
+bool wui_tk_cell_font_init(wui_tk_font_session *session);
 
 void wui_tk_glyph_cache_rebuild(wui_tk_font_instance *fi);
 void wui_tk_glyph_cache_begin_frame(
@@ -261,8 +268,12 @@ void wui_tk_glyph_cache_shape_segment(
     void *ctx);
 
 /* Multi-codepoint grapheme cluster interning table. */
-uint32_t wui_tk_glyph_intern(const uint32_t *cps, int len);
-int wui_tk_glyph_intern_expand(uint32_t c, uint32_t *out, size_t out_cap);
+uint32_t wui_tk_glyph_intern(wui_tk_font_session *session, const uint32_t *cps, int len);
+int wui_tk_glyph_intern_expand(
+    wui_tk_font_session *session,
+    uint32_t c,
+    uint32_t *out,
+    size_t out_cap);
 
 /* Cell-aligned box/block/legacy-computing symbol drawing and 5x7 / unknown-box fallbacks. */
 bool wui_tk_draw_cell_aligned_symbol(uint32_t cp, wui_tk_glyph *g);
@@ -281,26 +292,29 @@ typedef struct wui_tk_font_box {
 
 bool wui_tk_glyph_reset(wui_tk_glyph *g, unsigned width, unsigned rows);
 void wui_tk_font_thread_metrics_set(const wui_tk_cell_metrics *m);
-void wui_tk_cell_face_activate(const wui_tk_cell_metrics *m);
-bool wui_tk_cell_font_measure_desc(const wui_tk_font_instance_desc *desc, wui_tk_cell_metrics *out);
-bool wui_tk_cell_font_register_file(const char *path);
-wui_tk_status wui_tk_cell_font_register_dir(const char *path);
+void wui_tk_cell_face_activate(wui_tk_font_session *session, const wui_tk_cell_metrics *m);
+bool wui_tk_cell_font_measure_desc(
+    wui_tk_font_session *session,
+    const wui_tk_font_instance_desc *desc,
+    wui_tk_cell_metrics *out);
+bool wui_tk_cell_font_register_file(wui_tk_font_session *session, const char *path);
+wui_tk_status wui_tk_cell_font_register_dir(wui_tk_font_session *session, const char *path);
 
 /* Stages the owned copy of the configured family list for a settings update and
  * returns it; the caller passes the copy to wui_tk_font_set_family_owned() or
  * frees it. Returns NULL when allocation fails, or when the test hook
  * wui_tk_font_test_stage_family_fail() forces the next copies to fail. */
-char *wui_tk_font_stage_family(const char *name);
+char *wui_tk_font_stage_family(wui_tk_font_session *session, const char *name);
 
-/* Installs the staged family list copy and reloads the family set, taking ownership. */
-void wui_tk_font_set_family_owned(char *owned);
+/* Installs the staged family list copy on session and reloads the family set, taking ownership. */
+void wui_tk_font_set_family_owned(wui_tk_font_session *session, char *owned);
 
 /* Test hook for the staged settings update: makes the next count staged family
- * copies fail with an allocation failure. */
-void wui_tk_font_test_stage_family_fail(int count);
+ * copies on session fail with an allocation failure. */
+void wui_tk_font_test_stage_family_fail(wui_tk_font_session *session, int count);
 
-/* Releases the grapheme intern table and invalidates every ID issued this session. */
-void wui_tk_glyph_intern_reset(void);
+/* Releases the grapheme intern table of session and invalidates every ID it issued. */
+void wui_tk_glyph_intern_reset(wui_tk_font_session *session);
 
 #ifdef __cplusplus
 }

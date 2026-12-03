@@ -1,4 +1,5 @@
-/* FreeType face table management, mmap font blob sharing, and dlopen Fontconfig resolution. */
+/* FreeType face table management, 4-slot worker TLS, mmap font blob sharing, and
+ * per-session dlopen Fontconfig resolution. */
 
 #define _GNU_SOURCE
 #include "font/internal/freetype.h"
@@ -22,15 +23,172 @@
 
 #define INITIAL_FACE_CAP 16
 
-_Thread_local FT_Library wui_tk_ft_lib = NULL;
+typedef struct wui_tk_ft_tls_table {
+    uint64_t lru_clock;
+    wui_tk_ft_tls_slot slots[WUI_TK_FT_TLS_SLOTS];
+} wui_tk_ft_tls_table;
 
-_Thread_local wui_tk_ft_face_slot *wui_tk_ft_faces = NULL;
-static _Thread_local int faces_cap = 0;
-_Thread_local int wui_tk_ft_num_faces = 0;
-_Atomic int wui_tk_ft_configured_faces;
-_Thread_local uint64_t wui_tk_ft_face_stamp;
-_Thread_local wui_tk_ft_ascii_gid_entry
-    wui_tk_ft_ascii_gid_cache[WUI_TK_FT_ASCII_GID_ENTRIES];
+static _Thread_local wui_tk_ft_tls_table *ft_tls_table;
+static pthread_key_t ft_tls_key;
+static pthread_once_t ft_tls_once = PTHREAD_ONCE_INIT;
+static bool ft_tls_ready;
+
+static void ft_tls_slot_clear(wui_tk_ft_tls_slot *ts);
+
+static void ft_tls_table_destroy(void *p) {
+    wui_tk_ft_tls_table *tbl = (wui_tk_ft_tls_table *)p;
+    if (!tbl) {
+        return;
+    }
+    for (int i = 0; i < WUI_TK_FT_TLS_SLOTS; i++) {
+        if (tbl->slots[i].session_id != 0u) {
+            ft_tls_slot_clear(&tbl->slots[i]);
+        }
+    }
+    free(tbl);
+}
+
+static void ft_tls_key_init(void) {
+    ft_tls_ready = (pthread_key_create(&ft_tls_key, ft_tls_table_destroy) == 0);
+}
+
+struct wui_tk_ft_session *wui_tk_ft_session_get(const wui_tk_font_session *session) {
+    return session ? atomic_load_explicit(&session->ft, memory_order_acquire) : NULL;
+}
+
+struct wui_tk_ft_session *wui_tk_ft_session_ensure(wui_tk_font_session *session) {
+    if (!session) {
+        return NULL;
+    }
+    struct wui_tk_ft_session *ft = atomic_load_explicit(&session->ft, memory_order_acquire);
+    if (ft) {
+        return ft;
+    }
+    wui_tk_font_mutex_lock(&session->backend_mu);
+    ft = atomic_load_explicit(&session->ft, memory_order_relaxed);
+    if (!ft) {
+        ft = (struct wui_tk_ft_session *)calloc(1u, sizeof(*ft));
+        if (ft) {
+            wui_tk_font_mutex_init(&ft->cfg_style_mu);
+            wui_tk_font_mutex_init(&ft->style_probe_mu);
+            wui_tk_font_mutex_init(&ft->fc_mu);
+            wui_tk_font_mutex_init(&ft->fallback_mu);
+            atomic_init(&ft->configured_faces, 0);
+            atomic_init(&ft->sync_epoch, 0u);
+            atomic_init(&ft->fc_ready, false);
+            atomic_init(&ft->fallback_ready_flag, false);
+            atomic_init(&ft->fallback_gen, 0u);
+            ft->cell_mode = true;
+            atomic_store_explicit(&session->ft, ft, memory_order_release);
+        }
+    }
+    wui_tk_font_mutex_unlock(&session->backend_mu);
+    return ft;
+}
+
+void wui_tk_ft_session_free(wui_tk_font_session *session) {
+    if (!session) {
+        return;
+    }
+    struct wui_tk_ft_session *ft = atomic_exchange_explicit(&session->ft, NULL, memory_order_acq_rel);
+    if (!ft) {
+        return;
+    }
+    wui_tk_font_mutex_destroy(&ft->cfg_style_mu);
+    wui_tk_font_mutex_destroy(&ft->style_probe_mu);
+    wui_tk_font_mutex_destroy(&ft->fc_mu);
+    wui_tk_font_mutex_destroy(&ft->fallback_mu);
+    free(ft);
+}
+
+wui_tk_ft_tls_slot *wui_tk_ft_tls_find(uint64_t session_id) {
+    if (!ft_tls_table || session_id == 0u) {
+        return NULL;
+    }
+    for (int i = 0; i < WUI_TK_FT_TLS_SLOTS; i++) {
+        wui_tk_ft_tls_slot *ts = &ft_tls_table->slots[i];
+        if (ts->session_id == session_id) {
+            ts->lru_stamp = ++ft_tls_table->lru_clock;
+            return ts;
+        }
+    }
+    return NULL;
+}
+
+wui_tk_ft_tls_slot *wui_tk_ft_tls_get(uint64_t session_id) {
+    if (session_id == 0u) {
+        return NULL;
+    }
+    if (!ft_tls_table) {
+        ft_tls_table = (wui_tk_ft_tls_table *)calloc(1u, sizeof(*ft_tls_table));
+        if (!ft_tls_table) {
+            return NULL;
+        }
+        pthread_once(&ft_tls_once, ft_tls_key_init);
+        if (ft_tls_ready) {
+            pthread_setspecific(ft_tls_key, ft_tls_table);
+        }
+    }
+    wui_tk_ft_tls_slot *free_slot = NULL;
+    wui_tk_ft_tls_slot *oldest = &ft_tls_table->slots[0];
+    for (int i = 0; i < WUI_TK_FT_TLS_SLOTS; i++) {
+        wui_tk_ft_tls_slot *ts = &ft_tls_table->slots[i];
+        if (ts->session_id == session_id) {
+            ts->lru_stamp = ++ft_tls_table->lru_clock;
+            return ts;
+        }
+        if (ts->session_id == 0u && !free_slot) {
+            free_slot = ts;
+        }
+        if (ts->session_id != 0u && ts->lru_stamp < oldest->lru_stamp) {
+            oldest = ts;
+        }
+    }
+    wui_tk_ft_tls_slot *target = free_slot ? free_slot : oldest;
+    if (target->session_id != 0u) {
+        ft_tls_slot_clear(target);
+    }
+    target->session_id = session_id;
+    target->lru_stamp = ++ft_tls_table->lru_clock;
+    target->cover_version = 1u;
+    return target;
+}
+
+void wui_tk_ft_tls_evict(uint64_t session_id) {
+    if (!ft_tls_table || session_id == 0u) {
+        return;
+    }
+    bool any_live = false;
+    for (int i = 0; i < WUI_TK_FT_TLS_SLOTS; i++) {
+        wui_tk_ft_tls_slot *ts = &ft_tls_table->slots[i];
+        if (ts->session_id == session_id) {
+            ft_tls_slot_clear(ts);
+        } else if (ts->session_id != 0u) {
+            any_live = true;
+        }
+    }
+    /* Release the table itself once its last slot empties so main-thread teardown
+     * leaves zero heap allocations behind. */
+    if (!any_live) {
+        free(ft_tls_table);
+        ft_tls_table = NULL;
+        if (ft_tls_ready) {
+            pthread_setspecific(ft_tls_key, NULL);
+        }
+    }
+}
+
+void wui_tk_ft_tls_detach_all(void) {
+    if (!ft_tls_table) {
+        return;
+    }
+    wui_tk_ft_tls_table *tbl = ft_tls_table;
+    ft_tls_table = NULL;
+    if (ft_tls_ready) {
+        pthread_setspecific(ft_tls_key, NULL);
+    }
+    ft_tls_table_destroy(tbl);
+}
 
 void wui_tk_ft_ascii_gid_fill(wui_tk_ft_ascii_gid_entry *e, int slot,
                               unsigned slot_reuse, FT_Face ft) {
@@ -42,19 +200,11 @@ void wui_tk_ft_ascii_gid_fill(wui_tk_ft_ascii_gid_entry *e, int slot,
     e->slot_reuse = slot_reuse;
 }
 
-static pthread_key_t faces_tls_key;
-static pthread_once_t faces_tls_once = PTHREAD_ONCE_INIT;
-static bool faces_tls_ready;
-
-static void faces_tls_key_init(void) {
-    faces_tls_ready = (pthread_key_create(&faces_tls_key, free) == 0);
-}
-
-static bool faces_ensure(int need) {
-    if (need <= faces_cap) {
+static bool faces_ensure(wui_tk_ft_tls_slot *ts, int need) {
+    if (need <= ts->faces_cap) {
         return true;
     }
-    int cap = faces_cap ? faces_cap : INITIAL_FACE_CAP;
+    int cap = ts->faces_cap ? ts->faces_cap : INITIAL_FACE_CAP;
     while (cap < need) {
         cap *= 2;
     }
@@ -65,29 +215,25 @@ static bool faces_ensure(int need) {
         return false;
     }
     wui_tk_ft_face_slot *next = (wui_tk_ft_face_slot *)realloc(
-        wui_tk_ft_faces, (size_t)cap * sizeof(*next));
+        ts->faces, (size_t)cap * sizeof(*next));
     if (!next) {
         return false;
     }
-    memset(next + faces_cap, 0, (size_t)(cap - faces_cap) * sizeof(*next));
-    wui_tk_ft_faces = next;
-    faces_cap = cap;
-    pthread_once(&faces_tls_once, faces_tls_key_init);
-    if (faces_tls_ready) {
-        pthread_setspecific(faces_tls_key, wui_tk_ft_faces);
-    }
+    memset(next + ts->faces_cap, 0, (size_t)(cap - ts->faces_cap) * sizeof(*next));
+    ts->faces = next;
+    ts->faces_cap = cap;
     return true;
 }
 
-void wui_tk_ft_faces_release_table(void) {
-    memset(wui_tk_ft_ascii_gid_cache, 0, sizeof(wui_tk_ft_ascii_gid_cache));
-    free(wui_tk_ft_faces);
-    wui_tk_ft_faces = NULL;
-    faces_cap = 0;
-    wui_tk_ft_num_faces = 0;
-    if (faces_tls_ready) {
-        pthread_setspecific(faces_tls_key, NULL);
+void wui_tk_ft_faces_release_table(wui_tk_ft_tls_slot *ts) {
+    if (!ts) {
+        return;
     }
+    memset(ts->ascii_gid_cache, 0, sizeof(ts->ascii_gid_cache));
+    free(ts->faces);
+    ts->faces = NULL;
+    ts->faces_cap = 0;
+    ts->num_faces = 0;
 }
 
 const char wui_tk_embedded_cards_path[] = "embedded:playing-cards";
@@ -98,45 +244,11 @@ const wui_tk_font_variant wui_tk_font_style_order[3] = {
     WUI_TK_FONT_VARIANT_ITALIC
 };
 
-enum cfg_style_state { CFG_STYLE_UNPROBED = 0, CFG_STYLE_FOUND = 1, CFG_STYLE_NONE = 2 };
-
-struct cfg_style_spec {
-    char *path;
-    int index;
-    uint8_t state;
-};
-
-static struct cfg_face_spec {
-    char *path;
-    int index;
-    bool is_emoji;
-    bool deferred;
-    struct cfg_style_spec styles[WUI_TK_FONT_VARIANT_COUNT];
-} cfg_specs[WUI_TK_MAX_FACES];
-
-_Atomic unsigned wui_tk_ft_sync_epoch;
-
-static pthread_mutex_t fc_mu = PTHREAD_MUTEX_INITIALIZER;
-static int fc_pins;
-
-/* Font files and directories attached by the application. fontconfig drops
- * application fonts when its last reference is released, so fc_ensure_locked()
- * re-adds these files and directories every time it initializes fontconfig
- * again. Guarded by fc_mu. */
-static char **app_font_files;
-static size_t app_font_count;
-static size_t app_font_cap;
-static char **app_font_dirs;
-static size_t app_font_dir_count;
-static size_t app_font_dir_cap;
-
 #ifdef WUI_TK_HAVE_FC_DLOPEN
-/* Adds path to fontconfig's application font set unless the set already contains it. The set
- * survives an unpin while another fontconfig reference, such as a role-based font system,
- * keeps fontconfig initialized, and adding the file again would duplicate its patterns.
+/* Adds path to cfg's application font set unless the set already contains it.
  * Requires the fontconfig query lock. */
-static bool app_font_add_once(const wui_tk_fc_api *fc, const char *path) {
-    FcFontSet *set = fc->FcConfigGetFonts(NULL, WUI_TK_FC_SET_APPLICATION);
+static bool app_font_add_once(const wui_tk_fc_api *fc, FcConfig *cfg, const char *path) {
+    FcFontSet *set = fc->FcConfigGetFonts(cfg, WUI_TK_FC_SET_APPLICATION);
     for (int i = 0; set && i < set->nfont; i++) {
         FcChar8 *file = NULL;
         if (fc->FcPatternGetString(set->fonts[i], "file", 0, &file) == WUI_TK_FC_RESULT_MATCH &&
@@ -144,13 +256,13 @@ static bool app_font_add_once(const wui_tk_fc_api *fc, const char *path) {
             return true;
         }
     }
-    return fc->FcConfigAppFontAddFile(NULL, (const FcChar8 *)path) != WUI_TK_FC_FALSE;
+    return fc->FcConfigAppFontAddFile(cfg, (const FcChar8 *)path) != WUI_TK_FC_FALSE;
 }
 
-/* Returns how many application font patterns come from files under dir. Requires
- * the fontconfig query lock. */
-static int app_font_count_under(const wui_tk_fc_api *fc, const char *dir) {
-    FcFontSet *set = fc->FcConfigGetFonts(NULL, WUI_TK_FC_SET_APPLICATION);
+/* Returns how many application font patterns in cfg come from files under dir.
+ * Requires the fontconfig query lock. */
+static int app_font_count_under(const wui_tk_fc_api *fc, FcConfig *cfg, const char *dir) {
+    FcFontSet *set = fc->FcConfigGetFonts(cfg, WUI_TK_FC_SET_APPLICATION);
     size_t len = strlen(dir);
     int count = 0;
     for (int i = 0; set && i < set->nfont; i++) {
@@ -164,13 +276,11 @@ static int app_font_count_under(const wui_tk_fc_api *fc, const char *dir) {
     return count;
 }
 
-/* Adds dir to fontconfig's application font set unless the set already contains a
- * font file from that directory. The set survives an unpin while another fontconfig
- * reference, such as a role-based font system, keeps fontconfig initialized, and
- * scanning the directory again would duplicate its patterns. Returns false when
- * fontconfig rejects the directory. Requires the fontconfig query lock. */
-static bool app_font_add_dir_once(const wui_tk_fc_api *fc, const char *dir) {
-    FcFontSet *set = fc->FcConfigGetFonts(NULL, WUI_TK_FC_SET_APPLICATION);
+/* Adds dir to cfg's application font set unless the set already contains a font file from
+ * that directory. Returns false when fontconfig rejects the directory. Requires the
+ * fontconfig query lock. */
+static bool app_font_add_dir_once(const wui_tk_fc_api *fc, FcConfig *cfg, const char *dir) {
+    FcFontSet *set = fc->FcConfigGetFonts(cfg, WUI_TK_FC_SET_APPLICATION);
     size_t len = strlen(dir);
     for (int i = 0; set && i < set->nfont; i++) {
         FcChar8 *file = NULL;
@@ -180,13 +290,11 @@ static bool app_font_add_dir_once(const wui_tk_fc_api *fc, const char *dir) {
             return true;
         }
     }
-    return fc->FcConfigAppFontAddDir(NULL, (const FcChar8 *)dir) != WUI_TK_FC_FALSE;
+    return fc->FcConfigAppFontAddDir(cfg, (const FcChar8 *)dir) != WUI_TK_FC_FALSE;
 }
 #endif
 
-static pthread_mutex_t cfg_style_mu = PTHREAD_MUTEX_INITIALIZER;
-static pthread_mutex_t style_probe_mu = PTHREAD_MUTEX_INITIALIZER;
-
+/* Process-wide immutable mmap cache of font file bytes, refcounted per live FT_Face. */
 struct wui_tk_ft_font_blob {
     struct wui_tk_ft_font_blob *next;
     char *path;
@@ -326,16 +434,19 @@ static void ft_blob_release(struct wui_tk_ft_font_blob *b) {
     }
 }
 
-static bool ft_new_face_cached(const char *path, int index, FT_Face *out_face,
-                               struct wui_tk_ft_font_blob **out_blob) {
+static bool ft_new_face_cached(wui_tk_ft_tls_slot *ts, const char *path, int index,
+                               FT_Face *out_face, struct wui_tk_ft_font_blob **out_blob) {
     *out_face = NULL;
     *out_blob = NULL;
+    if (!ts || !ts->ft_lib) {
+        return false;
+    }
     struct wui_tk_ft_font_blob *blob = ft_blob_acquire(path);
     if (!blob) {
         return false;
     }
     FT_Face face = NULL;
-    if (FT_New_Memory_Face(wui_tk_ft_lib, blob->data, (FT_Long)blob->size, index, &face) != 0) {
+    if (FT_New_Memory_Face(ts->ft_lib, blob->data, (FT_Long)blob->size, index, &face) != 0) {
         ft_blob_release(blob);
         return false;
     }
@@ -345,117 +456,194 @@ static bool ft_new_face_cached(const char *path, int index, FT_Face *out_face,
 }
 
 static void fc_trim_heap(void) {
-#ifdef __GLIBC__
+#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__)
     malloc_trim(0);
 #endif
 }
 
-static bool fc_ensure_locked(void) {
+static bool fc_ensure_locked(struct wui_tk_ft_session *ft) {
 #ifdef WUI_TK_HAVE_FC_DLOPEN
-    if (atomic_load_explicit(&wui_tk_ft_fc_ready, memory_order_relaxed)) {
+    if (ft->fc_cfg) {
         return true;
     }
     if (!wui_tk_fc_retain()) {
         return false;
     }
     const wui_tk_fc_api *fc = wui_tk_fc_get();
-    if (fc && fc->FcConfigAppFontAddDir) {
-        wui_tk_fc_query_lock();
+    if (!fc || !fc->FcInitLoadConfigAndFonts) {
+        wui_tk_fc_release_ref();
+        return false;
+    }
+    wui_tk_fc_query_lock();
+    FcConfig *cfg = fc->FcInitLoadConfigAndFonts();
+    if (!cfg) {
+        wui_tk_fc_query_unlock();
+        wui_tk_fc_release_ref();
+        return false;
+    }
+    if (fc->FcConfigAppFontAddDir) {
         char app_fonts[WUI_TK_APP_IDENTITY_PATH_MAX];
         if (wui_tk_app_identity_data_path(wui_tk_app_identity_current(), app_fonts,
                                           sizeof(app_fonts), "fonts")) {
-            fc->FcConfigAppFontAddDir(NULL, (const FcChar8 *)app_fonts);
+            fc->FcConfigAppFontAddDir(cfg, (const FcChar8 *)app_fonts);
         }
-        for (size_t i = 0u; i < app_font_dir_count; i++) {
-            (void)app_font_add_dir_once(fc, app_font_dirs[i]);
+        for (size_t i = 0u; i < ft->app_font_dir_count; i++) {
+            (void)app_font_add_dir_once(fc, cfg, ft->app_font_dirs[i]);
         }
-        for (size_t i = 0u; i < app_font_count; i++) {
-            (void)app_font_add_once(fc, app_font_files[i]);
+        for (size_t i = 0u; i < ft->app_font_count; i++) {
+            (void)app_font_add_once(fc, cfg, ft->app_font_files[i]);
         }
-        wui_tk_fc_query_unlock();
     }
-    atomic_store_explicit(&wui_tk_ft_fc_ready, true, memory_order_release);
+    wui_tk_fc_query_unlock();
+    ft->fc_cfg = cfg;
+    atomic_store_explicit(&ft->fc_ready, true, memory_order_release);
     return true;
 #else
+    (void)ft;
     return false;
 #endif
 }
 
-static void fc_release_locked(void) {
+static void fc_release_locked(struct wui_tk_ft_session *ft) {
 #ifdef WUI_TK_HAVE_FC_DLOPEN
-    if (fc_pins > 0) {
+    if (ft->fc_pins > 0) {
         return;
     }
-    if (atomic_load_explicit(&wui_tk_ft_fc_ready, memory_order_relaxed)) {
-        atomic_store_explicit(&wui_tk_ft_fc_ready, false, memory_order_release);
+    if (ft->fc_cfg) {
+        const wui_tk_fc_api *fc = wui_tk_fc_get();
+        if (fc && fc->FcConfigDestroy) {
+            wui_tk_fc_query_lock();
+            fc->FcConfigDestroy(ft->fc_cfg);
+            wui_tk_fc_query_unlock();
+        }
+        ft->fc_cfg = NULL;
+    }
+    if (atomic_load_explicit(&ft->fc_ready, memory_order_relaxed)) {
+        atomic_store_explicit(&ft->fc_ready, false, memory_order_release);
         wui_tk_fc_release_ref();
     }
     fc_trim_heap();
+#else
+    (void)ft;
 #endif
 }
 
-bool wui_tk_ft_fc_pin(void) {
-    pthread_mutex_lock(&fc_mu);
-    bool ok = fc_ensure_locked();
-    if (ok) {
-        fc_pins++;
+bool wui_tk_ft_fc_pin(wui_tk_font_session *session) {
+    struct wui_tk_ft_session *ft = wui_tk_ft_session_ensure(session);
+    if (!ft) {
+        return false;
     }
-    pthread_mutex_unlock(&fc_mu);
+    wui_tk_font_mutex_lock(&ft->fc_mu);
+    bool ok = fc_ensure_locked(ft);
+    if (ok) {
+        ft->fc_pins++;
+    }
+    wui_tk_font_mutex_unlock(&ft->fc_mu);
     return ok;
 }
 
-void wui_tk_ft_fc_unpin(void) {
-    pthread_mutex_lock(&fc_mu);
-    if (fc_pins > 0) {
-        fc_pins--;
+void wui_tk_ft_fc_unpin(wui_tk_font_session *session) {
+    struct wui_tk_ft_session *ft = wui_tk_ft_session_get(session);
+    if (!ft) {
+        return;
     }
-    fc_release_locked();
-    pthread_mutex_unlock(&fc_mu);
+    wui_tk_font_mutex_lock(&ft->fc_mu);
+    if (ft->fc_pins > 0) {
+        ft->fc_pins--;
+    }
+    fc_release_locked(ft);
+    wui_tk_font_mutex_unlock(&ft->fc_mu);
 }
 
-bool wui_tk_ft_app_font_add(const char *path) {
 #ifdef WUI_TK_HAVE_FC_DLOPEN
-    if (!path || path[0] == '\0') {
+FcConfig *wui_tk_ft_fc_config(const wui_tk_font_session *session) {
+    struct wui_tk_ft_session *ft = wui_tk_ft_session_get(session);
+    return ft ? ft->fc_cfg : NULL;
+}
+
+FcConfig *wui_tk_ft_fc_acquire_for_session(wui_tk_font_session *session) {
+    if (!wui_tk_ft_fc_pin(session)) {
+        return NULL;
+    }
+    const wui_tk_fc_api *fc = wui_tk_fc_get();
+    FcConfig *base = wui_tk_ft_fc_config(session);
+    if (!fc || !base || !fc->FcConfigReference) {
+        wui_tk_ft_fc_unpin(session);
+        return NULL;
+    }
+    wui_tk_fc_query_lock();
+    FcConfig *ref = fc->FcConfigReference(base);
+    wui_tk_fc_query_unlock();
+    if (!ref) {
+        wui_tk_ft_fc_unpin(session);
+        return NULL;
+    }
+    return ref;
+}
+
+void wui_tk_ft_fc_release_for_session(wui_tk_font_session *session, FcConfig *cfg) {
+    if (!cfg) {
+        return;
+    }
+    const wui_tk_fc_api *fc = wui_tk_fc_get();
+    if (fc && fc->FcConfigDestroy) {
+        wui_tk_fc_query_lock();
+        fc->FcConfigDestroy(cfg);
+        wui_tk_fc_query_unlock();
+    }
+    wui_tk_ft_fc_unpin(session);
+}
+#endif
+
+bool wui_tk_ft_app_font_add(wui_tk_font_session *session, const char *path) {
+#ifdef WUI_TK_HAVE_FC_DLOPEN
+    if (!session || !path || path[0] == '\0') {
         return false;
     }
-    pthread_mutex_lock(&fc_mu);
-    if (app_font_count == app_font_cap) {
-        size_t cap = app_font_cap ? app_font_cap * 2u : 4u;
-        char **grown = (char **)realloc(app_font_files, cap * sizeof(*grown));
+    struct wui_tk_ft_session *ft = wui_tk_ft_session_ensure(session);
+    if (!ft) {
+        return false;
+    }
+    wui_tk_font_mutex_lock(&ft->fc_mu);
+    if (ft->app_font_count == ft->app_font_cap) {
+        size_t cap = ft->app_font_cap ? ft->app_font_cap * 2u : 4u;
+        char **grown = (char **)realloc(ft->app_font_files, cap * sizeof(*grown));
         if (!grown) {
-            pthread_mutex_unlock(&fc_mu);
+            wui_tk_font_mutex_unlock(&ft->fc_mu);
             return false;
         }
-        app_font_files = grown;
-        app_font_cap = cap;
+        ft->app_font_files = grown;
+        ft->app_font_cap = cap;
     }
     char *copy = strdup(path);
     bool ok = copy != NULL;
-    if (ok && atomic_load_explicit(&wui_tk_ft_fc_ready, memory_order_relaxed)) {
+    if (ok && ft->fc_cfg) {
         const wui_tk_fc_api *fc = wui_tk_fc_get();
         wui_tk_fc_query_lock();
-        ok = fc && app_font_add_once(fc, copy);
+        ok = fc && app_font_add_once(fc, ft->fc_cfg, copy);
         wui_tk_fc_query_unlock();
     }
     if (ok) {
-        app_font_files[app_font_count++] = copy;
+        ft->app_font_files[ft->app_font_count++] = copy;
     } else {
         free(copy);
     }
-    pthread_mutex_unlock(&fc_mu);
+    wui_tk_font_mutex_unlock(&ft->fc_mu);
     return ok;
 #else
+    (void)session;
     (void)path;
     return false;
 #endif
 }
 
-wui_tk_status wui_tk_ft_app_dir_add(const char *path, bool *changed) {
+wui_tk_status wui_tk_ft_app_dir_add(wui_tk_font_session *session, const char *path,
+                                    bool *changed) {
 #ifdef WUI_TK_HAVE_FC_DLOPEN
     if (changed) {
         *changed = false;
     }
-    if (!path || path[0] == '\0') {
+    if (!session || !path || path[0] == '\0') {
         return WUI_TK_ERR_INVALID_ARG;
     }
     /* Resolve now, so the retained registration keeps working when the caller
@@ -468,93 +656,92 @@ wui_tk_status wui_tk_ft_app_dir_add(const char *path, bool *changed) {
     if (stat(resolved, &st) != 0 || !S_ISDIR(st.st_mode)) {
         return WUI_TK_ERR_IO;
     }
-    pthread_mutex_lock(&fc_mu);
-    for (size_t i = 0u; i < app_font_dir_count; i++) {
-        if (strcmp(app_font_dirs[i], resolved) == 0) {
+    struct wui_tk_ft_session *ft = wui_tk_ft_session_ensure(session);
+    if (!ft) {
+        return WUI_TK_ERR_OUT_OF_MEMORY;
+    }
+    wui_tk_font_mutex_lock(&ft->fc_mu);
+    for (size_t i = 0u; i < ft->app_font_dir_count; i++) {
+        if (strcmp(ft->app_font_dirs[i], resolved) == 0) {
             /* A repeated attachment changes nothing, so it also bumps no epoch. */
-            pthread_mutex_unlock(&fc_mu);
+            wui_tk_font_mutex_unlock(&ft->fc_mu);
             return WUI_TK_OK;
         }
     }
-    if (!fc_ensure_locked()) {
-        pthread_mutex_unlock(&fc_mu);
+    if (!fc_ensure_locked(ft)) {
+        wui_tk_font_mutex_unlock(&ft->fc_mu);
         return WUI_TK_ERR_IO;
     }
     const wui_tk_fc_api *fc = wui_tk_fc_get();
     wui_tk_fc_query_lock();
-    bool ok = fc && app_font_add_dir_once(fc, resolved);
+    bool ok = fc && app_font_add_dir_once(fc, ft->fc_cfg, resolved);
     /* Only faces change text resolution, so a directory that adds no pattern is a
      * successful no-op and bumps no epoch. */
-    int added = ok ? app_font_count_under(fc, resolved) : 0;
+    int added = ok ? app_font_count_under(fc, ft->fc_cfg, resolved) : 0;
     wui_tk_fc_query_unlock();
     if (!ok) {
-        pthread_mutex_unlock(&fc_mu);
+        fc_release_locked(ft);
+        wui_tk_font_mutex_unlock(&ft->fc_mu);
         return WUI_TK_ERR_IO;
     }
     if (added == 0) {
-        pthread_mutex_unlock(&fc_mu);
+        fc_release_locked(ft);
+        wui_tk_font_mutex_unlock(&ft->fc_mu);
         return WUI_TK_OK;
     }
-    if (app_font_dir_count == app_font_dir_cap) {
-        size_t cap = app_font_dir_cap ? app_font_dir_cap * 2u : 4u;
-        char **grown = (char **)realloc(app_font_dirs, cap * sizeof(*grown));
+    if (ft->app_font_dir_count == ft->app_font_dir_cap) {
+        size_t cap = ft->app_font_dir_cap ? ft->app_font_dir_cap * 2u : 4u;
+        char **grown = (char **)realloc(ft->app_font_dirs, cap * sizeof(*grown));
         if (!grown) {
-            pthread_mutex_unlock(&fc_mu);
+            fc_release_locked(ft);
+            wui_tk_font_mutex_unlock(&ft->fc_mu);
             return WUI_TK_ERR_OUT_OF_MEMORY;
         }
-        app_font_dirs = grown;
-        app_font_dir_cap = cap;
+        ft->app_font_dirs = grown;
+        ft->app_font_dir_cap = cap;
     }
     char *copy = strdup(resolved);
     if (!copy) {
-        pthread_mutex_unlock(&fc_mu);
+        fc_release_locked(ft);
+        wui_tk_font_mutex_unlock(&ft->fc_mu);
         return WUI_TK_ERR_OUT_OF_MEMORY;
     }
-    app_font_dirs[app_font_dir_count++] = copy;
+    ft->app_font_dirs[ft->app_font_dir_count++] = copy;
     if (changed) {
         *changed = true;
     }
-    pthread_mutex_unlock(&fc_mu);
+    wui_tk_font_mutex_unlock(&ft->fc_mu);
     return WUI_TK_OK;
 #else
+    (void)session;
     (void)path;
     (void)changed;
     return WUI_TK_ERR_UNSUPPORTED;
 #endif
 }
 
-bool wui_tk_ft_app_fonts_retained(void) {
-    pthread_mutex_lock(&fc_mu);
-    bool retained = app_font_count > 0u || app_font_dir_count > 0u;
-    pthread_mutex_unlock(&fc_mu);
-    return retained;
-}
-
-void wui_tk_ft_fc_fini(void) {
-    pthread_mutex_lock(&fc_mu);
-    for (size_t i = 0u; i < app_font_count; i++) {
-        free(app_font_files[i]);
+void wui_tk_ft_fc_fini(struct wui_tk_ft_session *ft) {
+    if (!ft) {
+        return;
     }
-    free(app_font_files);
-    app_font_files = NULL;
-    app_font_count = 0u;
-    app_font_cap = 0u;
-    for (size_t i = 0u; i < app_font_dir_count; i++) {
-        free(app_font_dirs[i]);
+    wui_tk_font_mutex_lock(&ft->fc_mu);
+    for (size_t i = 0u; i < ft->app_font_count; i++) {
+        free(ft->app_font_files[i]);
     }
-    free(app_font_dirs);
-    app_font_dirs = NULL;
-    app_font_dir_count = 0u;
-    app_font_dir_cap = 0u;
-    fc_pins = 0;
-#ifdef WUI_TK_HAVE_FC_DLOPEN
-    if (atomic_load_explicit(&wui_tk_ft_fc_ready, memory_order_relaxed)) {
-        atomic_store_explicit(&wui_tk_ft_fc_ready, false, memory_order_release);
-        wui_tk_fc_release_ref();
+    free(ft->app_font_files);
+    ft->app_font_files = NULL;
+    ft->app_font_count = 0u;
+    ft->app_font_cap = 0u;
+    for (size_t i = 0u; i < ft->app_font_dir_count; i++) {
+        free(ft->app_font_dirs[i]);
     }
-#endif
-    fc_trim_heap();
-    pthread_mutex_unlock(&fc_mu);
+    free(ft->app_font_dirs);
+    ft->app_font_dirs = NULL;
+    ft->app_font_dir_count = 0u;
+    ft->app_font_dir_cap = 0u;
+    ft->fc_pins = 0;
+    fc_release_locked(ft);
+    wui_tk_font_mutex_unlock(&ft->fc_mu);
 }
 
 void wui_tk_ft_fc_query_lock(void) {
@@ -587,15 +774,15 @@ bool wui_tk_ft_size_face(FT_Face face, int px) {
 }
 
 #ifdef WUI_TK_HAVE_FC_DLOPEN
-FcPattern *wui_tk_ft_fc_font_match(FcPattern *pat) {
+FcPattern *wui_tk_ft_fc_font_match(FcConfig *cfg, FcPattern *pat) {
     const wui_tk_fc_api *fc = wui_tk_fc_get();
-    if (!fc || !pat) {
+    if (!fc || !cfg || !pat) {
         return NULL;
     }
-    fc->FcConfigSubstitute(NULL, pat, WUI_TK_FC_MATCH_PATTERN);
+    fc->FcConfigSubstitute(cfg, pat, WUI_TK_FC_MATCH_PATTERN);
     fc->FcDefaultSubstitute(pat);
     FcResult result = WUI_TK_FC_RESULT_NO_MATCH;
-    return fc->FcFontMatch(NULL, pat, &result);
+    return fc->FcFontMatch(cfg, pat, &result);
 }
 
 /* Tolerance for style-probe weight matching: accept a file whose registered
@@ -613,13 +800,14 @@ static bool fc_weight_matches(int file_weight, int wanted) {
 
 /* Checks the weight a font file registers against the requested probe weight.
  * Returns true when no weight info is available (no fontconfig, query failure). */
-static bool fc_file_weight_matches(const char *path, int index, int wanted) {
-    if (!path || !wui_tk_ft_fc_pin()) {
+static bool fc_file_weight_matches(wui_tk_font_session *session, const char *path,
+                                   int index, int wanted) {
+    if (!path || !wui_tk_ft_fc_pin(session)) {
         return true;
     }
     const wui_tk_fc_api *fc = wui_tk_fc_get();
     if (!fc || !fc->FcFreeTypeQuery) {
-        wui_tk_ft_fc_unpin();
+        wui_tk_ft_fc_unpin(session);
         return true;
     }
     bool ok = true;
@@ -634,26 +822,28 @@ static bool fc_file_weight_matches(const char *path, int index, int wanted) {
         fc->FcPatternDestroy(query);
     }
     wui_tk_ft_fc_query_unlock();
-    wui_tk_ft_fc_unpin();
+    wui_tk_ft_fc_unpin(session);
     return ok;
 }
 #endif
 
-static FT_Face load_verified_style_face(const char *path, int index, int slant,
-                                        int weight, struct wui_tk_ft_font_blob **out_blob) {
+static FT_Face load_verified_style_face(wui_tk_font_session *session, wui_tk_ft_tls_slot *ts,
+                                        const char *path, int index, int slant, int weight,
+                                        struct wui_tk_ft_font_blob **out_blob) {
     FT_Face styled = NULL;
     struct wui_tk_ft_font_blob *blob = NULL;
-    if (!ft_new_face_cached(path, index, &styled, &blob)) {
+    if (!ft_new_face_cached(ts, path, index, &styled, &blob)) {
         return NULL;
     }
 #ifdef WUI_TK_HAVE_FC_DLOPEN
     if ((slant != WUI_TK_FC_SLANT_ROMAN && !(styled->style_flags & FT_STYLE_FLAG_ITALIC)) ||
-        !fc_file_weight_matches(path, index, weight)) {
+        !fc_file_weight_matches(session, path, index, weight)) {
         FT_Done_Face(styled);
         ft_blob_release(blob);
         return NULL;
     }
 #else
+    (void)session;
     (void)slant;
     (void)weight;
 #endif
@@ -661,12 +851,6 @@ static FT_Face load_verified_style_face(const char *path, int index, int slant,
     return styled;
 }
 
-/* Identity a styled-face probe is issued for: the family value list of the
- * slot's regular FILE plus its real fontconfig weight. The FT face's
- * family_name string only carries the base family, so weight-named legacy
- * aliases ("JetBrains Mono Thin") must come from the file's registered
- * families; otherwise the italic probe would resolve to the base family's
- * italic file for every weight. */
 #define WUI_TK_STYLE_PROBE_FAMILY_MAX 8
 
 struct style_probe_id {
@@ -703,16 +887,14 @@ static void style_probe_id_clear(struct style_probe_id *id) {
 }
 
 #ifdef WUI_TK_HAVE_FC_DLOPEN
-/* Adds every FC_FAMILY value the regular file registers, and (when allowed)
- * adopts the file's real FC_WEIGHT as the probe weight for non-bold variants. */
-static void style_probe_id_add_file(struct style_probe_id *id, const char *path, int index,
-                                    bool take_weight) {
-    if (!path || !wui_tk_ft_fc_pin()) {
+static void style_probe_id_add_file(wui_tk_font_session *session, struct style_probe_id *id,
+                                    const char *path, int index, bool take_weight) {
+    if (!path || !wui_tk_ft_fc_pin(session)) {
         return;
     }
     const wui_tk_fc_api *fc = wui_tk_fc_get();
     if (!fc || !fc->FcFreeTypeQuery) {
-        wui_tk_ft_fc_unpin();
+        wui_tk_ft_fc_unpin(session);
         return;
     }
     wui_tk_ft_fc_query_lock();
@@ -737,23 +919,25 @@ static void style_probe_id_add_file(struct style_probe_id *id, const char *path,
         fc->FcPatternDestroy(query);
     }
     wui_tk_ft_fc_query_unlock();
-    wui_tk_ft_fc_unpin();
+    wui_tk_ft_fc_unpin(session);
 }
 #endif
 
-static FT_Face probe_style_face(const struct style_probe_id *id, int slant,
+static FT_Face probe_style_face(wui_tk_font_session *session, wui_tk_ft_tls_slot *ts,
+                                const struct style_probe_id *id, int slant,
                                 struct wui_tk_ft_font_blob **out_blob,
                                 char **out_path, int *out_index) {
     *out_blob = NULL;
     *out_path = NULL;
     *out_index = 0;
 #ifdef WUI_TK_HAVE_FC_DLOPEN
-    if (!id || id->n_family == 0 || !wui_tk_ft_fc_pin()) {
+    if (!id || id->n_family == 0 || !wui_tk_ft_fc_pin(session)) {
         return NULL;
     }
     const wui_tk_fc_api *fc = wui_tk_fc_get();
-    if (!fc) {
-        wui_tk_ft_fc_unpin();
+    FcConfig *cfg = wui_tk_ft_fc_config(session);
+    if (!fc || !cfg) {
+        wui_tk_ft_fc_unpin(session);
         return NULL;
     }
     wui_tk_ft_fc_query_lock();
@@ -765,7 +949,7 @@ static FT_Face probe_style_face(const struct style_probe_id *id, int slant,
         }
         fc->FcPatternAddInteger(pat, "slant", slant);
         fc->FcPatternAddInteger(pat, "weight", id->weight);
-        match = wui_tk_ft_fc_font_match(pat);
+        match = wui_tk_ft_fc_font_match(cfg, pat);
         fc->FcPatternDestroy(pat);
     }
     char *matched_path = NULL;
@@ -788,11 +972,12 @@ static FT_Face probe_style_face(const struct style_probe_id *id, int slant,
         fc->FcPatternDestroy(match);
     }
     wui_tk_ft_fc_query_unlock();
-    wui_tk_ft_fc_unpin();
+    wui_tk_ft_fc_unpin(session);
     if (!matched_path) {
         return NULL;
     }
-    FT_Face styled = load_verified_style_face(matched_path, index, slant, id->weight, out_blob);
+    FT_Face styled = load_verified_style_face(session, ts, matched_path, index, slant, id->weight,
+                                              out_blob);
     if (styled) {
         *out_path = matched_path;
         *out_index = index;
@@ -801,16 +986,16 @@ static FT_Face probe_style_face(const struct style_probe_id *id, int slant,
     }
     return styled;
 #else
+    (void)session;
+    (void)ts;
     (void)id;
     (void)slant;
     return NULL;
 #endif
 }
 
-/* Builds the probe identity from the slot's regular file (registered families
- * and real weight for non-bold variants) with the FT face's family_name and
- * the requested weight as fallbacks, then runs the fontconfig probe. */
-static FT_Face probe_slot_style_face(const wui_tk_ft_face_slot *f, FT_Face regular,
+static FT_Face probe_slot_style_face(wui_tk_font_session *session, wui_tk_ft_tls_slot *ts,
+                                     const wui_tk_ft_face_slot *f, FT_Face regular,
                                      wui_tk_font_variant variant, int slant, int weight,
                                      struct wui_tk_ft_font_blob **out_blob,
                                      char **out_path, int *out_index) {
@@ -821,45 +1006,49 @@ static FT_Face probe_slot_style_face(const wui_tk_ft_face_slot *f, FT_Face regul
     struct style_probe_id id;
     style_probe_id_init(&id, weight);
 #ifdef WUI_TK_HAVE_FC_DLOPEN
-    style_probe_id_add_file(&id, f->path, f->index,
+    style_probe_id_add_file(session, &id, f->path, f->index,
                             (variant & WUI_TK_FONT_VARIANT_BOLD) == 0);
 #endif
     style_probe_id_add_family(&id, regular->family_name);
-    FT_Face styled = probe_style_face(&id, slant, out_blob, out_path, out_index);
+    FT_Face styled = probe_style_face(session, ts, &id, slant, out_blob, out_path, out_index);
     style_probe_id_clear(&id);
     return styled;
 }
 
-static bool slot_matches_cfg_locked(int slot_idx, const wui_tk_ft_face_slot *f) {
-    int cfg = atomic_load_explicit(&wui_tk_ft_configured_faces, memory_order_relaxed);
+static bool slot_matches_cfg_locked(const struct wui_tk_ft_session *ft, int slot_idx,
+                                    const wui_tk_ft_face_slot *f) {
+    int cfg = atomic_load_explicit(&ft->configured_faces, memory_order_relaxed);
     return slot_idx >= 0 && slot_idx < cfg &&
-           f->path && cfg_specs[slot_idx].path &&
-           cfg_specs[slot_idx].index == f->index &&
-           strcmp(cfg_specs[slot_idx].path, f->path) == 0;
+           f->path && ft->cfg_specs[slot_idx].path &&
+           ft->cfg_specs[slot_idx].index == f->index &&
+           strcmp(ft->cfg_specs[slot_idx].path, f->path) == 0;
 }
 
-static FT_Face load_style_face(int slot_idx, const wui_tk_ft_face_slot *f,
-                               wui_tk_font_variant variant, FT_Face regular,
-                               int slant, int weight,
+static FT_Face load_style_face(wui_tk_font_session *session, struct wui_tk_ft_session *ft,
+                               wui_tk_ft_tls_slot *ts, int slot_idx,
+                               const wui_tk_ft_face_slot *f, wui_tk_font_variant variant,
+                               FT_Face regular, int slant, int weight,
                                struct wui_tk_ft_font_blob **out_blob) {
     *out_blob = NULL;
     if (!regular || !regular->family_name) {
         return NULL;
     }
 
-    pthread_mutex_lock(&cfg_style_mu);
-    bool is_cfg = slot_matches_cfg_locked(slot_idx, f);
-    uint8_t state = is_cfg ? cfg_specs[slot_idx].styles[variant].state : CFG_STYLE_UNPROBED;
-    char *cached_path = (is_cfg && state == CFG_STYLE_FOUND && cfg_specs[slot_idx].styles[variant].path)
-        ? strdup(cfg_specs[slot_idx].styles[variant].path) : NULL;
-    int cached_index = is_cfg ? cfg_specs[slot_idx].styles[variant].index : 0;
-    pthread_mutex_unlock(&cfg_style_mu);
+    wui_tk_font_mutex_lock(&ft->cfg_style_mu);
+    bool is_cfg = slot_matches_cfg_locked(ft, slot_idx, f);
+    uint8_t state = is_cfg ? ft->cfg_specs[slot_idx].styles[variant].state : WUI_TK_CFG_STYLE_UNPROBED;
+    char *cached_path = (is_cfg && state == WUI_TK_CFG_STYLE_FOUND &&
+                         ft->cfg_specs[slot_idx].styles[variant].path)
+        ? strdup(ft->cfg_specs[slot_idx].styles[variant].path) : NULL;
+    int cached_index = is_cfg ? ft->cfg_specs[slot_idx].styles[variant].index : 0;
+    wui_tk_font_mutex_unlock(&ft->cfg_style_mu);
 
-    if (is_cfg && state == CFG_STYLE_NONE) {
+    if (is_cfg && state == WUI_TK_CFG_STYLE_NONE) {
         return NULL;
     }
     if (cached_path) {
-        FT_Face styled = load_verified_style_face(cached_path, cached_index, slant, weight, out_blob);
+        FT_Face styled = load_verified_style_face(session, ts, cached_path, cached_index, slant,
+                                                  weight, out_blob);
         free(cached_path);
         return styled;
     }
@@ -867,57 +1056,59 @@ static FT_Face load_style_face(int slot_idx, const wui_tk_ft_face_slot *f,
     if (!is_cfg) {
         char *unused_path = NULL;
         int unused_index = 0;
-        FT_Face styled = probe_slot_style_face(f, regular, variant, slant, weight,
+        FT_Face styled = probe_slot_style_face(session, ts, f, regular, variant, slant, weight,
                                                out_blob, &unused_path, &unused_index);
         free(unused_path);
         return styled;
     }
 
-    pthread_mutex_lock(&style_probe_mu);
-    pthread_mutex_lock(&cfg_style_mu);
-    is_cfg = slot_matches_cfg_locked(slot_idx, f);
-    state = is_cfg ? cfg_specs[slot_idx].styles[variant].state : CFG_STYLE_UNPROBED;
-    cached_path = (is_cfg && state == CFG_STYLE_FOUND && cfg_specs[slot_idx].styles[variant].path)
-        ? strdup(cfg_specs[slot_idx].styles[variant].path) : NULL;
-    cached_index = is_cfg ? cfg_specs[slot_idx].styles[variant].index : 0;
-    pthread_mutex_unlock(&cfg_style_mu);
+    wui_tk_font_mutex_lock(&ft->style_probe_mu);
+    wui_tk_font_mutex_lock(&ft->cfg_style_mu);
+    is_cfg = slot_matches_cfg_locked(ft, slot_idx, f);
+    state = is_cfg ? ft->cfg_specs[slot_idx].styles[variant].state : WUI_TK_CFG_STYLE_UNPROBED;
+    cached_path = (is_cfg && state == WUI_TK_CFG_STYLE_FOUND &&
+                   ft->cfg_specs[slot_idx].styles[variant].path)
+        ? strdup(ft->cfg_specs[slot_idx].styles[variant].path) : NULL;
+    cached_index = is_cfg ? ft->cfg_specs[slot_idx].styles[variant].index : 0;
+    wui_tk_font_mutex_unlock(&ft->cfg_style_mu);
 
     FT_Face styled = NULL;
-    if (is_cfg && state == CFG_STYLE_NONE) {
-        pthread_mutex_unlock(&style_probe_mu);
+    if (is_cfg && state == WUI_TK_CFG_STYLE_NONE) {
+        wui_tk_font_mutex_unlock(&ft->style_probe_mu);
         return NULL;
     }
     if (cached_path) {
-        styled = load_verified_style_face(cached_path, cached_index, slant, weight, out_blob);
+        styled = load_verified_style_face(session, ts, cached_path, cached_index, slant, weight,
+                                          out_blob);
         free(cached_path);
-        pthread_mutex_unlock(&style_probe_mu);
+        wui_tk_font_mutex_unlock(&ft->style_probe_mu);
         return styled;
     }
 
     char *found_path = NULL;
     int found_index = 0;
-    styled = probe_slot_style_face(f, regular, variant, slant, weight,
+    styled = probe_slot_style_face(session, ts, f, regular, variant, slant, weight,
                                    out_blob, &found_path, &found_index);
-    pthread_mutex_lock(&cfg_style_mu);
-    if (slot_matches_cfg_locked(slot_idx, f) &&
-        cfg_specs[slot_idx].styles[variant].state == CFG_STYLE_UNPROBED) {
+    wui_tk_font_mutex_lock(&ft->cfg_style_mu);
+    if (slot_matches_cfg_locked(ft, slot_idx, f) &&
+        ft->cfg_specs[slot_idx].styles[variant].state == WUI_TK_CFG_STYLE_UNPROBED) {
         if (styled && found_path) {
-            cfg_specs[slot_idx].styles[variant].path = found_path;
-            cfg_specs[slot_idx].styles[variant].index = found_index;
-            cfg_specs[slot_idx].styles[variant].state = CFG_STYLE_FOUND;
+            ft->cfg_specs[slot_idx].styles[variant].path = found_path;
+            ft->cfg_specs[slot_idx].styles[variant].index = found_index;
+            ft->cfg_specs[slot_idx].styles[variant].state = WUI_TK_CFG_STYLE_FOUND;
             found_path = NULL;
         } else {
-            cfg_specs[slot_idx].styles[variant].state = CFG_STYLE_NONE;
+            ft->cfg_specs[slot_idx].styles[variant].state = WUI_TK_CFG_STYLE_NONE;
         }
     }
-    pthread_mutex_unlock(&cfg_style_mu);
-    pthread_mutex_unlock(&style_probe_mu);
+    wui_tk_font_mutex_unlock(&ft->cfg_style_mu);
+    wui_tk_font_mutex_unlock(&ft->style_probe_mu);
     free(found_path);
     return styled;
 }
 
-int wui_tk_ft_face_px(void) {
-    return wui_tk_ft_num_faces ? wui_tk_ft_faces[0].applied_px : 0;
+int wui_tk_ft_face_px(const wui_tk_ft_tls_slot *ts) {
+    return (ts && ts->num_faces > 0) ? ts->faces[0].applied_px : 0;
 }
 
 static bool slot_size_face(const wui_tk_ft_face_slot *f, FT_Face face) {
@@ -930,17 +1121,17 @@ static bool slot_size_face(const wui_tk_ft_face_slot *f, FT_Face face) {
     return wui_tk_ft_size_face(face, f->applied_px) && face->size;
 }
 
-void wui_tk_ft_ensure_primary_face(int i) {
-    if (i < 0 || i >= wui_tk_ft_num_faces || !wui_tk_ft_faces[i].deferred) {
+void wui_tk_ft_ensure_primary_face(wui_tk_ft_tls_slot *ts, int i) {
+    if (!ts || i < 0 || i >= ts->num_faces || !ts->faces[i].deferred) {
         return;
     }
-    wui_tk_ft_face_slot *f = &wui_tk_ft_faces[i];
+    wui_tk_ft_face_slot *f = &ts->faces[i];
     if (!f->path) {
         return;
     }
     FT_Face face = NULL;
     struct wui_tk_ft_font_blob *blob = NULL;
-    if (!ft_new_face_cached(f->path, f->index, &face, &blob)) {
+    if (!ft_new_face_cached(ts, f->path, f->index, &face, &blob)) {
         return;
     }
     if (!slot_size_face(f, face)) {
@@ -951,16 +1142,17 @@ void wui_tk_ft_ensure_primary_face(int i) {
     f->styles[0] = face;
     f->blobs[0] = blob;
     f->deferred = false;
-    f->last_used = ++wui_tk_ft_face_stamp;
+    f->last_used = ++ts->face_stamp;
 }
 
-void wui_tk_ft_ensure_styled_face(int i, wui_tk_font_variant variant) {
-    if (i < 0 || i >= wui_tk_ft_num_faces || !variant ||
+void wui_tk_ft_ensure_styled_face(wui_tk_font_session *session, struct wui_tk_ft_session *ft,
+                                  wui_tk_ft_tls_slot *ts, int i, wui_tk_font_variant variant) {
+    if (!ts || !ft || i < 0 || i >= ts->num_faces || !variant ||
         (unsigned)variant >= WUI_TK_FONT_VARIANT_COUNT) {
         return;
     }
-    wui_tk_ft_ensure_primary_face(i);
-    wui_tk_ft_face_slot *f = &wui_tk_ft_faces[i];
+    wui_tk_ft_ensure_primary_face(ts, i);
+    wui_tk_ft_face_slot *f = &ts->faces[i];
     uint8_t bit = (uint8_t)(1u << variant);
     if ((f->styles_checked & bit) || f->is_emoji) {
         return;
@@ -973,7 +1165,8 @@ void wui_tk_ft_ensure_styled_face(int i, wui_tk_font_variant variant) {
     int slant = 0;
     int weight = 0;
 #endif
-    f->styles[variant] = load_style_face(i, f, variant, f->styles[WUI_TK_FONT_VARIANT_REGULAR],
+    f->styles[variant] = load_style_face(session, ft, ts, i, f, variant,
+                                         f->styles[WUI_TK_FONT_VARIANT_REGULAR],
                                          slant, weight, &f->blobs[variant]);
     if (f->styles[variant] && !slot_size_face(f, f->styles[variant])) {
         FT_Done_Face(f->styles[variant]);
@@ -983,13 +1176,15 @@ void wui_tk_ft_ensure_styled_face(int i, wui_tk_font_variant variant) {
     }
 }
 
-static bool style_covers(int i, const uint32_t *cps, int len, wui_tk_font_variant variant) {
-    if (i < 0 || i >= wui_tk_ft_num_faces || (unsigned)variant >= WUI_TK_FONT_VARIANT_COUNT) {
+static bool style_covers(wui_tk_font_session *session, struct wui_tk_ft_session *ft,
+                         wui_tk_ft_tls_slot *ts, int i, const uint32_t *cps, int len,
+                         wui_tk_font_variant variant) {
+    if (i < 0 || i >= ts->num_faces || (unsigned)variant >= WUI_TK_FONT_VARIANT_COUNT) {
         return false;
     }
-    wui_tk_ft_ensure_styled_face(i, variant);
-    FT_Face ft = wui_tk_ft_faces[i].styles[variant];
-    if (!ft) {
+    wui_tk_ft_ensure_styled_face(session, ft, ts, i, variant);
+    FT_Face ft_face = ts->faces[i].styles[variant];
+    if (!ft_face) {
         return false;
     }
     const uint32_t *ascii_gid = NULL;
@@ -998,11 +1193,11 @@ static bool style_covers(int i, const uint32_t *cps, int len, wui_tk_font_varian
         uint32_t gid;
         if (__builtin_expect(cp < 128u, 1)) {
             if (__builtin_expect(!ascii_gid, 0)) {
-                ascii_gid = wui_tk_ft_ascii_gids(i, variant, ft);
+                ascii_gid = wui_tk_ft_ascii_gids(ts, i, variant, ft_face);
             }
             gid = ascii_gid[cp];
         } else {
-            gid = (uint32_t)FT_Get_Char_Index(ft, cp);
+            gid = (uint32_t)FT_Get_Char_Index(ft_face, cp);
         }
         if (!gid) {
             return false;
@@ -1011,40 +1206,44 @@ static bool style_covers(int i, const uint32_t *cps, int len, wui_tk_font_varian
     return true;
 }
 
-wui_tk_font_variant wui_tk_ft_pick_face_style(int i, const uint32_t *cps, int len,
+wui_tk_font_variant wui_tk_ft_pick_face_style(wui_tk_font_session *session,
+                                              struct wui_tk_ft_session *ft,
+                                              wui_tk_ft_tls_slot *ts, int i,
+                                              const uint32_t *cps, int len,
                                               wui_tk_font_variant want) {
     for (int a = 0; a < 3; a++) {
         if ((wui_tk_font_style_order[a] & want) == wui_tk_font_style_order[a] &&
-            style_covers(i, cps, len, wui_tk_font_style_order[a])) {
+            style_covers(session, ft, ts, i, cps, len, wui_tk_font_style_order[a])) {
             return wui_tk_font_style_order[a];
         }
     }
     return WUI_TK_FONT_VARIANT_REGULAR;
 }
 
-hb_font_t *wui_tk_ft_face_hb_font(int i, wui_tk_font_variant variant) {
-    if (i < 0 || i >= wui_tk_ft_num_faces || (unsigned)variant >= WUI_TK_FONT_VARIANT_COUNT) {
+hb_font_t *wui_tk_ft_face_hb_font(wui_tk_font_session *session, struct wui_tk_ft_session *ft,
+                                  wui_tk_ft_tls_slot *ts, int i, wui_tk_font_variant variant) {
+    if (!ts || i < 0 || i >= ts->num_faces || (unsigned)variant >= WUI_TK_FONT_VARIANT_COUNT) {
         return NULL;
     }
-    wui_tk_ft_ensure_primary_face(i);
-    if (variant && !wui_tk_ft_faces[i].styles[variant]) {
-        wui_tk_ft_ensure_styled_face(i, variant);
-        if (!wui_tk_ft_faces[i].styles[variant]) {
+    wui_tk_ft_ensure_primary_face(ts, i);
+    if (variant && !ts->faces[i].styles[variant]) {
+        wui_tk_ft_ensure_styled_face(session, ft, ts, i, variant);
+        if (!ts->faces[i].styles[variant]) {
             variant = WUI_TK_FONT_VARIANT_REGULAR;
         }
     }
-    if (!wui_tk_ft_faces[i].styles[variant]) {
+    if (!ts->faces[i].styles[variant]) {
         return NULL;
     }
-    if (!wui_tk_ft_faces[i].hb[variant]) {
-        wui_tk_ft_faces[i].hb[variant] =
-            hb_ft_font_create_referenced(wui_tk_ft_faces[i].styles[variant]);
-        if (wui_tk_ft_faces[i].hb[variant]) {
-            hb_ft_font_set_load_flags(wui_tk_ft_faces[i].hb[variant],
-                                      wui_tk_font_ft_load_flags());
+    if (!ts->faces[i].hb[variant]) {
+        ts->faces[i].hb[variant] =
+            hb_ft_font_create_referenced(ts->faces[i].styles[variant]);
+        if (ts->faces[i].hb[variant]) {
+            hb_ft_font_set_load_flags(ts->faces[i].hb[variant],
+                                      wui_tk_font_ft_load_flags(session));
         }
     }
-    return wui_tk_ft_faces[i].hb[variant];
+    return ts->faces[i].hb[variant];
 }
 
 #ifdef WUI_TK_HAVE_FC_DLOPEN
@@ -1060,7 +1259,8 @@ static void pattern_face_attrs(FcPattern *p, int *index, bool *is_emoji) {
 }
 #endif
 
-static char *resolve_font_path(const char *name_or_pattern, int *index, bool *is_emoji) {
+static char *resolve_font_path(wui_tk_font_session *session, const char *name_or_pattern,
+                               int *index, bool *is_emoji) {
     *index = 0;
     *is_emoji = false;
     if (!name_or_pattern || !name_or_pattern[0]) {
@@ -1068,7 +1268,7 @@ static char *resolve_font_path(const char *name_or_pattern, int *index, bool *is
     }
     if (access(name_or_pattern, R_OK) == 0) {
 #ifdef WUI_TK_HAVE_FC_DLOPEN
-        if (wui_tk_ft_fc_pin()) {
+        if (wui_tk_ft_fc_pin(session)) {
             const wui_tk_fc_api *fc = wui_tk_fc_get();
             if (fc && fc->FcFreeTypeQuery) {
                 wui_tk_ft_fc_query_lock();
@@ -1081,26 +1281,27 @@ static char *resolve_font_path(const char *name_or_pattern, int *index, bool *is
                 }
                 wui_tk_ft_fc_query_unlock();
             }
-            wui_tk_ft_fc_unpin();
+            wui_tk_ft_fc_unpin(session);
         }
 #endif
         return strdup(name_or_pattern);
     }
 
 #ifdef WUI_TK_HAVE_FC_DLOPEN
-    if (!wui_tk_ft_fc_pin()) {
+    if (!wui_tk_ft_fc_pin(session)) {
         return NULL;
     }
     const wui_tk_fc_api *fc = wui_tk_fc_get();
-    if (!fc) {
-        wui_tk_ft_fc_unpin();
+    FcConfig *cfg = wui_tk_ft_fc_config(session);
+    if (!fc || !cfg) {
+        wui_tk_ft_fc_unpin(session);
         return NULL;
     }
     wui_tk_ft_fc_query_lock();
     FcPattern *pat = fc->FcNameParse((const FcChar8 *)name_or_pattern);
     char *font_path = NULL;
     if (pat) {
-        FcPattern *font = wui_tk_ft_fc_font_match(pat);
+        FcPattern *font = wui_tk_ft_fc_font_match(cfg, pat);
         FcChar8 *file = NULL;
         if (font && fc->FcPatternGetString(font, "file", 0, &file) == WUI_TK_FC_RESULT_MATCH && file) {
             pattern_face_attrs(font, index, is_emoji);
@@ -1114,68 +1315,87 @@ static char *resolve_font_path(const char *name_or_pattern, int *index, bool *is
         fc->FcPatternDestroy(pat);
     }
     wui_tk_ft_fc_query_unlock();
-    wui_tk_ft_fc_unpin();
+    wui_tk_ft_fc_unpin(session);
     return font_path;
 #else
+    (void)session;
     return NULL;
 #endif
 }
 
-static void release_face_hb(int i) {
+static void release_face_hb(wui_tk_ft_tls_slot *ts, int i) {
     for (int s = 0; s < WUI_TK_FONT_VARIANT_COUNT; s++) {
-        if (wui_tk_ft_faces[i].hb[s]) {
-            hb_font_destroy(wui_tk_ft_faces[i].hb[s]);
+        if (ts->faces[i].hb[s]) {
+            hb_font_destroy(ts->faces[i].hb[s]);
         }
-        wui_tk_ft_faces[i].hb[s] = NULL;
+        ts->faces[i].hb[s] = NULL;
     }
 }
 
-static void release_face(int i) {
-    unsigned gen = wui_tk_ft_faces[i].slot_reuse + 1u;
+static void release_face(wui_tk_ft_tls_slot *ts, int i) {
+    unsigned gen = ts->faces[i].slot_reuse + 1u;
     for (unsigned v = 0u; v < WUI_TK_FONT_VARIANT_COUNT; v++) {
         unsigned idx = (((unsigned)i << 2) | v) & (WUI_TK_FT_ASCII_GID_ENTRIES - 1u);
-        if (wui_tk_ft_ascii_gid_cache[idx].slot == i) {
-            wui_tk_ft_ascii_gid_cache[idx].face = NULL;
+        if (ts->ascii_gid_cache[idx].slot == i) {
+            ts->ascii_gid_cache[idx].face = NULL;
         }
     }
-    release_face_hb(i);
+    release_face_hb(ts, i);
     for (int s = 0; s < WUI_TK_FONT_VARIANT_COUNT; s++) {
-        if (wui_tk_ft_faces[i].styles[s]) {
-            FT_Done_Face(wui_tk_ft_faces[i].styles[s]);
+        if (ts->faces[i].styles[s]) {
+            FT_Done_Face(ts->faces[i].styles[s]);
         }
-        ft_blob_release(wui_tk_ft_faces[i].blobs[s]);
+        ft_blob_release(ts->faces[i].blobs[s]);
     }
-    free(wui_tk_ft_faces[i].path);
-    wui_tk_ft_faces[i] = (wui_tk_ft_face_slot){0};
-    wui_tk_ft_faces[i].slot_reuse = gen;
+    free(ts->faces[i].path);
+    ts->faces[i] = (wui_tk_ft_face_slot){0};
+    ts->faces[i].slot_reuse = gen;
 }
 
-static int insert_face(FT_Face face, struct wui_tk_ft_font_blob *blob, const char *path,
+static void ft_tls_slot_clear(wui_tk_ft_tls_slot *ts) {
+    ts->last_scan.cps = NULL;
+    /* Destroy cached FT_BitmapGlyphs and HB buffer before FT_Done_Face/FT_Done_FreeType. */
+    wui_tk_ft_shape_slot_reset(ts);
+    wui_tk_ft_fallback_slot_reset(ts);
+    wui_tk_ft_release_all_faces(ts);
+    wui_tk_ft_faces_release_table(ts);
+    if (ts->ft_lib) {
+        FT_Done_FreeType(ts->ft_lib);
+        ts->ft_lib = NULL;
+    }
+    ts->session_id = 0u;
+    ts->lru_stamp = 0u;
+    ts->synced_epoch = 0u;
+    ts->face_stamp = 0u;
+}
+
+static int insert_face(const struct wui_tk_ft_session *ft, wui_tk_ft_tls_slot *ts,
+                       FT_Face face, struct wui_tk_ft_font_blob *blob, const char *path,
                        int index, bool is_emoji) {
-    int slot = wui_tk_ft_num_faces;
-    int px = wui_tk_ft_face_px();
-    if (wui_tk_ft_num_faces == WUI_TK_MAX_FACES) {
-        int cfg = wui_tk_ft_configured_faces_count();
+    int slot = ts->num_faces;
+    int px = wui_tk_ft_face_px(ts);
+    if (ts->num_faces == WUI_TK_MAX_FACES) {
+        int cfg = wui_tk_ft_configured_faces_count(ft);
         if (cfg >= WUI_TK_MAX_FACES) {
             FT_Done_Face(face);
             ft_blob_release(blob);
             return -1;
         }
         slot = cfg;
-        for (int i = cfg + 1; i < wui_tk_ft_num_faces; i++) {
-            if (wui_tk_ft_faces[i].last_used < wui_tk_ft_faces[slot].last_used) {
+        for (int i = cfg + 1; i < ts->num_faces; i++) {
+            if (ts->faces[i].last_used < ts->faces[slot].last_used) {
                 slot = i;
             }
         }
-        px = wui_tk_ft_faces[slot].applied_px;
-        release_face(slot);
+        px = ts->faces[slot].applied_px;
+        release_face(ts, slot);
     } else {
-        if (!faces_ensure(wui_tk_ft_num_faces + 1)) {
+        if (!faces_ensure(ts, ts->num_faces + 1)) {
             FT_Done_Face(face);
             ft_blob_release(blob);
             return -1;
         }
-        slot = wui_tk_ft_num_faces++;
+        slot = ts->num_faces++;
     }
 
     wui_tk_ft_face_slot probe = { .applied_px = px };
@@ -1185,145 +1405,167 @@ static int insert_face(FT_Face face, struct wui_tk_ft_font_blob *blob, const cha
         return -1;
     }
 
-    wui_tk_ft_faces[slot] = (wui_tk_ft_face_slot){
+    ts->faces[slot] = (wui_tk_ft_face_slot){
         .styles = { face },
         .blobs = { blob },
         .path = strdup(path),
-        .last_used = ++wui_tk_ft_face_stamp,
+        .last_used = ++ts->face_stamp,
         .applied_px = px,
         .index = index,
-        .slot_reuse = wui_tk_ft_faces[slot].slot_reuse,
+        .slot_reuse = ts->faces[slot].slot_reuse,
         .is_emoji = is_emoji
     };
     return slot;
 }
 
-int wui_tk_ft_load_face(const char *path, int index, bool is_emoji) {
-    if (!path) {
+int wui_tk_ft_load_face(const struct wui_tk_ft_session *ft, wui_tk_ft_tls_slot *ts,
+                        const char *path, int index, bool is_emoji) {
+    if (!ts || !path) {
         return -1;
     }
     FT_Face face = NULL;
     struct wui_tk_ft_font_blob *blob = NULL;
-    if (!ft_new_face_cached(path, index, &face, &blob)) {
+    if (!ft_new_face_cached(ts, path, index, &face, &blob)) {
         return -1;
     }
-    return insert_face(face, blob, path, index, is_emoji);
+    return insert_face(ft, ts, face, blob, path, index, is_emoji);
 }
 
-int wui_tk_ft_load_embedded_face(const unsigned char *data, size_t len, bool is_emoji) {
+int wui_tk_ft_load_embedded_face(const struct wui_tk_ft_session *ft, wui_tk_ft_tls_slot *ts,
+                                 const unsigned char *data, size_t len, bool is_emoji) {
+    if (!ts || !ts->ft_lib) {
+        return -1;
+    }
     FT_Face face = NULL;
-    if (FT_New_Memory_Face(wui_tk_ft_lib, data, (FT_Long)len, 0, &face)) {
+    if (FT_New_Memory_Face(ts->ft_lib, data, (FT_Long)len, 0, &face)) {
         return -1;
     }
-    return insert_face(face, NULL, wui_tk_embedded_cards_path, 0, is_emoji);
+    return insert_face(ft, ts, face, NULL, wui_tk_embedded_cards_path, 0, is_emoji);
 }
 
-static int defer_face(const char *path, int index, bool is_emoji) {
-    if (!path) {
+static int defer_face(const struct wui_tk_ft_session *ft, wui_tk_ft_tls_slot *ts,
+                      const char *path, int index, bool is_emoji) {
+    if (!ts || !path) {
         return -1;
     }
-    if (wui_tk_ft_num_faces == WUI_TK_MAX_FACES) {
-        return wui_tk_ft_load_face(path, index, is_emoji);
+    if (ts->num_faces == WUI_TK_MAX_FACES) {
+        return wui_tk_ft_load_face(ft, ts, path, index, is_emoji);
     }
-    if (!faces_ensure(wui_tk_ft_num_faces + 1)) {
+    if (!faces_ensure(ts, ts->num_faces + 1)) {
         return -1;
     }
-    int slot = wui_tk_ft_num_faces++;
-    wui_tk_ft_faces[slot] = (wui_tk_ft_face_slot){
+    int slot = ts->num_faces++;
+    ts->faces[slot] = (wui_tk_ft_face_slot){
         .path = strdup(path),
-        .last_used = ++wui_tk_ft_face_stamp,
-        .applied_px = wui_tk_ft_face_px(),
+        .last_used = ++ts->face_stamp,
+        .applied_px = wui_tk_ft_face_px(ts),
         .index = index,
-        .slot_reuse = wui_tk_ft_faces[slot].slot_reuse,
+        .slot_reuse = ts->faces[slot].slot_reuse,
         .is_emoji = is_emoji,
         .deferred = true
     };
     return slot;
 }
 
-static void load_named_face_ex(const char *name, bool defer) {
+static void load_named_face_ex(wui_tk_font_session *session, struct wui_tk_ft_session *ft,
+                               wui_tk_ft_tls_slot *ts, const char *name, bool defer) {
     int index = 0;
     bool is_emoji = false;
-    char *path = resolve_font_path(name, &index, &is_emoji);
+    char *path = resolve_font_path(session, name, &index, &is_emoji);
     if (!path) {
         return;
     }
     bool duplicate = false;
-    for (int i = 0; i < wui_tk_ft_num_faces; i++) {
-        if (wui_tk_ft_faces[i].path && wui_tk_ft_faces[i].index == index &&
-            strcmp(path, wui_tk_ft_faces[i].path) == 0) {
+    for (int i = 0; i < ts->num_faces; i++) {
+        if (ts->faces[i].path && ts->faces[i].index == index &&
+            strcmp(path, ts->faces[i].path) == 0) {
             duplicate = true;
         }
     }
     if (!duplicate) {
         if (defer) {
-            defer_face(path, index, is_emoji);
+            defer_face(ft, ts, path, index, is_emoji);
         } else {
-            wui_tk_ft_load_face(path, index, is_emoji);
+            wui_tk_ft_load_face(ft, ts, path, index, is_emoji);
         }
     }
     free(path);
 }
 
-void wui_tk_ft_load_named_face(const char *name) {
-    load_named_face_ex(name, false);
+void wui_tk_ft_load_named_face(wui_tk_font_session *session, struct wui_tk_ft_session *ft,
+                               wui_tk_ft_tls_slot *ts, const char *name) {
+    load_named_face_ex(session, ft, ts, name, false);
 }
 
-void wui_tk_ft_defer_named_face(const char *name) {
-    load_named_face_ex(name, true);
+void wui_tk_ft_defer_named_face(wui_tk_font_session *session, struct wui_tk_ft_session *ft,
+                                wui_tk_ft_tls_slot *ts, const char *name) {
+    load_named_face_ex(session, ft, ts, name, true);
 }
 
-void wui_tk_ft_release_all_faces(void) {
-    for (int i = 0; i < wui_tk_ft_num_faces; i++) {
-        release_face(i);
+void wui_tk_ft_release_all_faces(wui_tk_ft_tls_slot *ts) {
+    if (!ts) {
+        return;
     }
-    memset(wui_tk_ft_ascii_gid_cache, 0, sizeof(wui_tk_ft_ascii_gid_cache));
-    wui_tk_ft_num_faces = 0;
+    for (int i = 0; i < ts->num_faces; i++) {
+        release_face(ts, i);
+    }
+    memset(ts->ascii_gid_cache, 0, sizeof(ts->ascii_gid_cache));
+    ts->num_faces = 0;
 }
 
-static void cfg_specs_clear_locked(void) {
+static void cfg_specs_clear_locked(struct wui_tk_ft_session *ft) {
     for (int i = 0; i < WUI_TK_MAX_FACES; i++) {
-        free(cfg_specs[i].path);
+        free(ft->cfg_specs[i].path);
         for (int s = 0; s < WUI_TK_FONT_VARIANT_COUNT; s++) {
-            free(cfg_specs[i].styles[s].path);
+            free(ft->cfg_specs[i].styles[s].path);
         }
-        cfg_specs[i] = (struct cfg_face_spec){0};
+        ft->cfg_specs[i] = (struct wui_tk_ft_cfg_face_spec){0};
     }
 }
 
-void wui_tk_ft_face_cfg_specs_destroy(void) {
-    pthread_mutex_lock(&cfg_style_mu);
-    atomic_store_explicit(&wui_tk_ft_configured_faces, 0, memory_order_release);
-    cfg_specs_clear_locked();
-    pthread_mutex_unlock(&cfg_style_mu);
+void wui_tk_ft_face_cfg_specs_destroy(struct wui_tk_ft_session *ft) {
+    if (!ft) {
+        return;
+    }
+    wui_tk_font_mutex_lock(&ft->cfg_style_mu);
+    atomic_store_explicit(&ft->configured_faces, 0, memory_order_release);
+    cfg_specs_clear_locked(ft);
+    wui_tk_font_mutex_unlock(&ft->cfg_style_mu);
 }
 
-void wui_tk_ft_face_snapshot_configured(void) {
-    pthread_mutex_lock(&cfg_style_mu);
-    atomic_store_explicit(&wui_tk_ft_configured_faces, 0, memory_order_release);
-    cfg_specs_clear_locked();
-    int n = (wui_tk_ft_faces && wui_tk_ft_num_faces > 0) ? wui_tk_ft_num_faces : 0;
+void wui_tk_ft_face_snapshot_configured(struct wui_tk_ft_session *ft,
+                                        const wui_tk_ft_tls_slot *ts) {
+    if (!ft || !ts) {
+        return;
+    }
+    wui_tk_font_mutex_lock(&ft->cfg_style_mu);
+    atomic_store_explicit(&ft->configured_faces, 0, memory_order_release);
+    cfg_specs_clear_locked(ft);
+    int n = (ts->faces && ts->num_faces > 0) ? ts->num_faces : 0;
     if (n > WUI_TK_MAX_FACES) {
         n = WUI_TK_MAX_FACES;
     }
     int count = 0;
     for (int i = 0; i < n; i++) {
-        char *copy = wui_tk_ft_faces[i].path ? strdup(wui_tk_ft_faces[i].path) : NULL;
+        char *copy = ts->faces[i].path ? strdup(ts->faces[i].path) : NULL;
         if (!copy) {
             break;
         }
-        cfg_specs[count++] = (struct cfg_face_spec){
+        ft->cfg_specs[count++] = (struct wui_tk_ft_cfg_face_spec){
             .path = copy,
-            .index = wui_tk_ft_faces[i].index,
-            .is_emoji = wui_tk_ft_faces[i].is_emoji,
-            .deferred = wui_tk_ft_faces[i].deferred
+            .index = ts->faces[i].index,
+            .is_emoji = ts->faces[i].is_emoji,
+            .deferred = ts->faces[i].deferred
         };
     }
-    atomic_store_explicit(&wui_tk_ft_configured_faces, count, memory_order_release);
-    pthread_mutex_unlock(&cfg_style_mu);
+    atomic_store_explicit(&ft->configured_faces, count, memory_order_release);
+    wui_tk_font_mutex_unlock(&ft->cfg_style_mu);
 }
 
-void wui_tk_ft_face_reload_configured(void) {
+void wui_tk_ft_face_reload_configured(struct wui_tk_ft_session *ft, wui_tk_ft_tls_slot *ts) {
+    if (!ft || !ts) {
+        return;
+    }
     struct cfg_face_copy {
         char *path;
         int index;
@@ -1332,42 +1574,43 @@ void wui_tk_ft_face_reload_configured(void) {
     } local[WUI_TK_MAX_FACES];
     int count = 0;
 
-    pthread_mutex_lock(&cfg_style_mu);
-    int n = atomic_load_explicit(&wui_tk_ft_configured_faces, memory_order_relaxed);
+    wui_tk_font_mutex_lock(&ft->cfg_style_mu);
+    int n = atomic_load_explicit(&ft->configured_faces, memory_order_relaxed);
     if (n > WUI_TK_MAX_FACES) {
         n = WUI_TK_MAX_FACES;
     }
     for (int i = 0; i < n; i++) {
-        char *copy = cfg_specs[i].path ? strdup(cfg_specs[i].path) : NULL;
+        char *copy = ft->cfg_specs[i].path ? strdup(ft->cfg_specs[i].path) : NULL;
         if (!copy) {
             break;
         }
         local[count++] = (struct cfg_face_copy){
             .path = copy,
-            .index = cfg_specs[i].index,
-            .is_emoji = cfg_specs[i].is_emoji,
-            .deferred = cfg_specs[i].deferred
+            .index = ft->cfg_specs[i].index,
+            .is_emoji = ft->cfg_specs[i].is_emoji,
+            .deferred = ft->cfg_specs[i].deferred
         };
     }
-    pthread_mutex_unlock(&cfg_style_mu);
+    wui_tk_font_mutex_unlock(&ft->cfg_style_mu);
 
     for (int i = 0; i < count; i++) {
         if (local[i].deferred) {
-            defer_face(local[i].path, local[i].index, local[i].is_emoji);
+            defer_face(ft, ts, local[i].path, local[i].index, local[i].is_emoji);
         } else {
-            wui_tk_ft_load_face(local[i].path, local[i].index, local[i].is_emoji);
+            wui_tk_ft_load_face(ft, ts, local[i].path, local[i].index, local[i].is_emoji);
         }
         free(local[i].path);
     }
 }
 
-wui_tk_cell_metrics wui_tk_ft_measure_cell(FT_Face face, int px, bool monospace) {
+wui_tk_cell_metrics wui_tk_ft_measure_cell(const wui_tk_font_session *session, FT_Face face,
+                                           int px, bool monospace) {
     if (!face || !face->size) {
         return wui_tk_font_thread_metrics;
     }
     FT_Size_Metrics m = face->size->metrics;
     int advance = (int)(m.max_advance >> 6);
-    int load_flags = wui_tk_font_ft_load_flags();
+    int load_flags = wui_tk_font_ft_load_flags(session);
     if (monospace && !FT_Load_Char(face, 'M', load_flags)) {
         advance = wui_tk_ft_px_round(face->glyph->advance.x);
     }
@@ -1395,24 +1638,32 @@ wui_tk_cell_metrics wui_tk_ft_measure_cell(FT_Face face, int px, bool monospace)
     return t;
 }
 
-void wui_tk_ft_size_faces(int px) {
-    for (int i = 0; i < wui_tk_ft_num_faces; i++) {
-        if (wui_tk_ft_faces[i].applied_px == px) {
+void wui_tk_ft_size_faces(wui_tk_ft_tls_slot *ts, int px) {
+    if (!ts) {
+        return;
+    }
+    for (int i = 0; i < ts->num_faces; i++) {
+        if (ts->faces[i].applied_px == px) {
             continue;
         }
-        wui_tk_ft_faces[i].applied_px = px;
+        ts->faces[i].applied_px = px;
         for (int s = 0; s < WUI_TK_FONT_VARIANT_COUNT; s++) {
-            if (wui_tk_ft_faces[i].styles[s]) {
-                wui_tk_ft_size_face(wui_tk_ft_faces[i].styles[s], px);
+            if (ts->faces[i].styles[s]) {
+                wui_tk_ft_size_face(ts->faces[i].styles[s], px);
             }
         }
-        release_face_hb(i);
+        release_face_hb(ts, i);
     }
 }
 
-void wui_tk_cell_face_activate(const wui_tk_cell_metrics *m) {
+void wui_tk_cell_face_activate(wui_tk_font_session *session, const wui_tk_cell_metrics *m) {
     if (m) {
-        wui_tk_ft_size_faces(m->pixel_size);
+        if (session) {
+            wui_tk_ft_tls_slot *ts = wui_tk_ft_tls_find(session->id);
+            if (ts) {
+                wui_tk_ft_size_faces(ts, m->pixel_size);
+            }
+        }
         wui_tk_font_thread_metrics_set(m);
     }
 }

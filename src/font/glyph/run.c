@@ -36,13 +36,14 @@ static bool run_cells_tile_eligible(const wui_tk_font_instance *fi,
 static wui_tk_glyph *run_build_cached_payload(wui_tk_font_instance *fi, int count,
                                               bool want_tiles, uint32_t **out_tiles) {
     wui_tk_glyph *produced = (wui_tk_glyph *)wui_tk_buf_new(
-        WUI_TK_BK_GLYPH_ARR, (uint32_t)count, (size_t)count * sizeof(*produced));
+        fi->session, WUI_TK_BK_GLYPH_ARR, (uint32_t)count, (size_t)count * sizeof(*produced));
     if (!produced) {
         *out_tiles = NULL;
         return NULL;
     }
     /* Swap with priv_run_cells so any pooled raster and subpixel allocations on
      * produced return to priv_run_cells for reuse on the next shaping miss. */
+    wui_tk_glyph_cache_tls_register();
     for (int i = 0; i < count; i++) {
         wui_tk_glyph tmp = produced[i];
         produced[i] = priv_run_cells[i];
@@ -53,9 +54,9 @@ static wui_tk_glyph *run_build_cached_payload(wui_tk_font_instance *fi, int coun
     if (want_tiles) {
         size_t n_pixels = (size_t)count * wui_tk_tile_pixels(fi);
         tiles = (uint32_t *)wui_tk_buf_new(
-            WUI_TK_BK_PIX, (uint32_t)n_pixels, n_pixels * sizeof(*tiles));
+            fi->session, WUI_TK_BK_PIX, (uint32_t)n_pixels, n_pixels * sizeof(*tiles));
         if (tiles && !wui_tk_fill_run_tiles(fi, tiles, produced, count)) {
-            wui_tk_buf_retire(tiles);
+            wui_tk_buf_retire(fi->session, tiles);
             tiles = NULL;
         }
     }
@@ -70,6 +71,7 @@ static wui_tk_font_run_result run_shape(wui_tk_font_instance *fi,
     if (!fi || !fi->face || !be->shape_run) {
         return WUI_TK_FONT_RUN_UNAVAILABLE;
     }
+    wui_tk_glyph_cache_tls_register();
     return be->shape_run(fi->face, w, &fi->m, priv_run_cells);
 }
 
@@ -89,11 +91,11 @@ static struct run_hit run_shape_and_cache(wui_tk_font_instance *fi,
     uint32_t *tiles = NULL;
 
     wui_tk_run_data *new_d = (wui_tk_run_data *)wui_tk_buf_new(
-        WUI_TK_BK_RUN_DATA, 1u, sizeof(*new_d));
+        fi->session, WUI_TK_BK_RUN_DATA, 1u, sizeof(*new_d));
     if (new_d && result == WUI_TK_FONT_RUN_SHAPED) {
         produced = run_build_cached_payload(fi, w->core_len, want_tiles, &tiles);
         if (!produced) {
-            wui_tk_buf_retire(new_d);
+            wui_tk_buf_retire(fi->session, new_d);
             new_d = NULL;
         }
     }
@@ -119,14 +121,15 @@ static struct run_hit run_shape_and_cache(wui_tk_font_instance *fi,
                 atomic_fetch_add_explicit(&fi->run_stamp, 1u, memory_order_relaxed) + 1u,
                 memory_order_relaxed);
             if (victim_d) {
-                if (atomic_load_explicit(&wui_tk_cache_parallel, memory_order_relaxed)) {
-                    wui_tk_buf_retire_run(victim_d);
+                if (fi->session &&
+                    atomic_load_explicit(&fi->session->cache.parallel, memory_order_relaxed)) {
+                    wui_tk_buf_retire_run(fi->session, victim_d);
                 } else {
-                    wui_tk_buf_retire(victim_d);
+                    wui_tk_buf_retire(fi->session, victim_d);
                 }
             }
         } else {
-            wui_tk_buf_retire(new_d);
+            wui_tk_buf_retire(fi->session, new_d);
         }
     }
 
@@ -193,7 +196,7 @@ static struct run_hit run_fetch(wui_tk_font_instance *fi, const wui_tk_font_wind
     const wui_tk_cell_font_backend *be = WUI_TK_CELL_BACKEND;
     if (be->scan_run) {
         int dead_at = -1;
-        be->scan_run(w->cps, w->len, style, NULL, &dead_at);
+        be->scan_run(fi->session, w->cps, w->len, style, NULL, &dead_at);
         if (dead_at >= 0) {
             if (dead_until) {
                 *dead_until = dead_at;
@@ -460,6 +463,9 @@ static bool ensure_segment(int count) {
     uint8_t *roles = (uint8_t *)realloc(seg_roles, (size_t)count);
     if (roles) {
         seg_roles = roles;
+    }
+    if (canon || roles) {
+        wui_tk_glyph_cache_tls_register();
     }
     if (!canon || !roles) {
         return false;

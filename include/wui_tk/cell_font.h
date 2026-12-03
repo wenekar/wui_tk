@@ -3,6 +3,7 @@
 #ifndef WUI_TK_CELL_FONT_H
 #define WUI_TK_CELL_FONT_H
 
+#include "wui_tk/font.h"
 #include "wui_tk/types.h"
 
 #ifdef __cplusplus
@@ -33,21 +34,26 @@ typedef struct wui_tk_grid_cell_metrics {
     int32_t pixel_size;
 } wui_tk_grid_cell_metrics;
 
-/* Computes pixel cell metrics for the resolved cell font and writes them to ametrics.
- * Call on the main thread between frames. Zero-initialized font fields select the configured
- * default point size and 1x display scale. On failure, leaves ametrics unchanged.
- * Errors: WUI_TK_ERR_INVALID_ARG when ametrics is NULL, WUI_TK_ERR_OUT_OF_MEMORY when
- * font instance allocation fails, WUI_TK_ERR_UNSUPPORTED when cell metrics are unavailable. */
+/* Computes pixel cell metrics for the resolved cell font of session and writes them to
+ * ametrics. Call on the main thread between frames. Zero-initialized font fields select the
+ * configured default point size of session and 1x display scale. On failure, leaves ametrics
+ * unchanged.
+ * Errors: WUI_TK_ERR_INVALID_ARG when session or ametrics is NULL, WUI_TK_ERR_OUT_OF_MEMORY
+ * when font instance allocation fails, WUI_TK_ERR_UNSUPPORTED when cell metrics are
+ * unavailable. */
 WUI_TK_EXPORT wui_tk_status wui_tk_grid_get_cell_metrics(
-    wui_tk_grid_font font, wui_tk_grid_cell_metrics *ametrics);
+    wui_tk_font_session *session, wui_tk_grid_font font,
+    wui_tk_grid_cell_metrics *ametrics);
 
-/* Copies a grapheme of Unicode scalar values and returns a 32-bit cell text value valid
- * until wui_tk_font_done() or a grapheme table reset. Returns 0 when cps is NULL or len
- * is not positive, and returns cps[0] directly when len is 1 or allocation fails. Truncates
- * sequences longer than WUI_TK_GRAPHEME_MAX_LEN scalar values. Identical multi-codepoint
- * sequences return the same handle within a grapheme epoch. Safe to call concurrently from
- * worker threads, including inside read_row callbacks. */
-WUI_TK_EXPORT uint32_t wui_tk_grid_intern_grapheme(const uint32_t *cps, int len);
+/* Copies a grapheme of Unicode scalar values into session and returns a 32-bit cell text
+ * value valid until wui_tk_font_done_session(session) or a grapheme table reset. Returns 0
+ * when cps is NULL or len is not positive, and returns cps[0] directly when len is 1,
+ * session is NULL, or allocation fails. Truncates sequences longer than
+ * WUI_TK_GRAPHEME_MAX_LEN scalar values. Identical multi-codepoint sequences return the same
+ * handle within a grapheme epoch of session. Safe to call concurrently from worker threads,
+ * including inside read_row callbacks. */
+WUI_TK_EXPORT uint32_t wui_tk_grid_intern_grapheme(
+    wui_tk_font_session *session, const uint32_t *cps, int len);
 
 #ifdef __cplusplus
 }

@@ -13,7 +13,7 @@
 struct wui_tk_grid_renderer;
 
 struct wui_tk_grid_renderer *wui_tk_grid_renderer_create(
-    int isa, int cpu_threads, ptrdiff_t cache_bytes);
+    wui_tk_font_session *fonts, int isa, int cpu_threads, ptrdiff_t cache_bytes);
 void wui_tk_grid_renderer_destroy(struct wui_tk_grid_renderer *gr);
 
 wui_tk_grid_result wui_tk_grid_draw_exec(

@@ -322,7 +322,6 @@ int main(void) {
     label_text_damage_test();
     moved_widget_damage_test();
     paint_box_and_stroke_test();
-    wui_tk_font_done();
     wui_tk_ui_shutdown();
     return 0;
 }

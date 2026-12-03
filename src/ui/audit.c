@@ -33,10 +33,10 @@ wui_tk_centering_tolerance wui_tk_centering_tolerance_for_scale(float scale) {
     return t;
 }
 
-void wui_tk_audit_prepare(float scale) {
-    wui_tk_font_system *fonts = wui_tk_font_shared_system_peek();
-    if (fonts) {
-        wui_tk_font_prepare_cap_metrics(fonts, scale);
+void wui_tk_audit_prepare(wui_tk_font_session *fonts, float scale) {
+    wui_tk_font_system *sys = wui_tk_font_shared_system_peek(fonts);
+    if (sys) {
+        wui_tk_font_prepare_cap_metrics(sys, scale);
     }
 }
 
@@ -841,15 +841,17 @@ wui_tk_status wui_tk_audit_collect_slice_runs(
     int32_t slice_index,
     size_t first_idx,
     size_t end_idx,
+    wui_tk_font_session *fonts,
     wui_tk_arena *arena,
     wui_tk_audit_text_run **out_runs,
     size_t *out_count) {
     return audit_collect_slice_runs_with(
-        slice, slice_index, first_idx, end_idx, wui_tk_font_shared_system_peek(), arena, out_runs, out_count);
+        slice, slice_index, first_idx, end_idx, wui_tk_font_shared_system_peek(fonts), arena, out_runs, out_count);
 }
 
 wui_tk_status wui_tk_audit_centering(
     const wui_tk_scene *scene,
+    wui_tk_font_session *fonts,
     float scale,
     wui_tk_arena *arena,
     wui_tk_centering_audit *out_audit) {
@@ -871,7 +873,7 @@ wui_tk_status wui_tk_audit_centering(
         : NULL;
     size_t shape_count = 0u;
     size_t run_count = 0u;
-    wui_tk_font_system *fonts = wui_tk_font_shared_system_peek();
+    wui_tk_font_system *sys = wui_tk_font_shared_system_peek(fonts);
 
     for (uint32_t i = 0u; i < scene->op_count; i++) {
         const wui_tk_scene_op *op = &scene->ops[i];
@@ -885,7 +887,7 @@ wui_tk_status wui_tk_audit_centering(
         } else if (op->kind == WUI_TK_OP_TEXT_RUN && runs) {
             wui_tk_str txt = wui_tk_scene_op_text(scene, op);
             wui_tk_status st = audit_shape_op_into_run(
-                op, 0, (int32_t)i, txt, fonts, &scratch, &runs[run_count]);
+                op, 0, (int32_t)i, txt, sys, &scratch, &runs[run_count]);
             if (st != WUI_TK_OK) {
                 wui_tk_arena_destroy(&scratch);
                 return st;
@@ -978,11 +980,12 @@ static wui_tk_status audit_centering_slices_with(
 wui_tk_status wui_tk_audit_centering_slices(
     const wui_tk_slice *const *slices,
     size_t slice_count,
+    wui_tk_font_session *fonts,
     float scale,
     wui_tk_arena *arena,
     wui_tk_centering_audit *out_audit) {
     return audit_centering_slices_with(
-        slices, slice_count, wui_tk_font_shared_system_peek(), scale, arena, out_audit);
+        slices, slice_count, wui_tk_font_shared_system_peek(fonts), scale, arena, out_audit);
 }
 
 void wui_tk_centering_audit_destroy(wui_tk_centering_audit *audit) {
@@ -1094,6 +1097,7 @@ void wui_tk_button_size_audit_destroy(wui_tk_button_size_audit *audit) {
 
 wui_tk_status wui_tk_audit_scene_lint(
     const wui_tk_scene *scene,
+    wui_tk_font_session *fonts,
     wui_tk_arena *arena,
     wui_tk_scene_lint_report *out_report) {
     if (!scene || !out_report) {
@@ -1133,7 +1137,7 @@ wui_tk_status wui_tk_audit_scene_lint(
         it->text = wui_tk_arena_dup_str(dst_arena, WUI_TK_LIT("scene invalid or unbalanced"));
     }
 
-    wui_tk_font_system *fonts = wui_tk_font_shared_system_peek();
+    wui_tk_font_system *sys = wui_tk_font_shared_system_peek(fonts);
     for (uint32_t i = 0u; i < scene->op_count; i++) {
         const wui_tk_scene_op *op = &scene->ops[i];
         if (op->kind != WUI_TK_OP_TEXT_RUN) {
@@ -1142,7 +1146,7 @@ wui_tk_status wui_tk_audit_scene_lint(
         wui_tk_arena_mark mk = wui_tk_arena_save(&scratch);
         wui_tk_audit_text_run run;
         wui_tk_str txt = wui_tk_scene_op_text(scene, op);
-        if (audit_shape_op_into_run(op, 0, (int32_t)i, txt, fonts, &scratch, &run) != WUI_TK_OK) {
+        if (audit_shape_op_into_run(op, 0, (int32_t)i, txt, sys, &scratch, &run) != WUI_TK_OK) {
             wui_tk_arena_rewind(&scratch, mk);
             continue;
         }

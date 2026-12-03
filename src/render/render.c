@@ -31,6 +31,7 @@ typedef struct renderer_image {
 
 struct wui_tk_renderer {
     wui_tk_gpu_context *gpu;
+    wui_tk_font_session *fonts;
     wui_tk_gpu_desc gpu_desc;
     wui_tk_glyph_atlas_view last_atlas;
     bool has_atlas;
@@ -247,6 +248,7 @@ wui_tk_renderer *wui_tk_renderer_create(const wui_tk_renderer_desc *desc) {
     if (!r) {
         return NULL;
     }
+    r->fonts = cfg.fonts;
     r->gpu_desc = cfg.gpu;
     r->disable_gpu = cfg.disable_gpu;
     r->cpu_threads = cfg.cpu_threads;
@@ -410,17 +412,18 @@ static bool glyph_atlas_is_untouched(const wui_tk_glyph_atlas *atlas) {
            atlas->rgba8_pixels == NULL;
 }
 
-wui_tk_status wui_tk_gpu_sync_font_atlas(wui_tk_gpu_context *ctx) {
+wui_tk_status wui_tk_gpu_sync_font_atlas(
+    wui_tk_gpu_context *ctx, wui_tk_font_session *fonts) {
     if (!ctx) {
         return WUI_TK_ERR_INVALID_ARG;
     }
-    wui_tk_font_system *fonts = wui_tk_font_shared_system_peek();
-    if (!fonts) {
+    wui_tk_font_system *sys = wui_tk_font_shared_system_peek(fonts);
+    if (!sys) {
         return WUI_TK_OK;
     }
     wui_tk_glyph_atlas atlas;
     memset(&atlas, 0, sizeof(atlas));
-    wui_tk_status st = wui_tk_font_get_atlas(fonts, &atlas);
+    wui_tk_status st = wui_tk_font_get_atlas(sys, &atlas);
     if (st != WUI_TK_OK) {
         return st;
     }
@@ -432,7 +435,7 @@ wui_tk_status wui_tk_gpu_sync_font_atlas(wui_tk_gpu_context *ctx) {
     wui_tk_gpu_atlas_dirty dirty = glyph_atlas_dirty_from_font(&atlas);
     st = wui_tk_gpu_sync_glyph_atlas_dirty(ctx, &view, &dirty);
     if (st == WUI_TK_OK) {
-        wui_tk_font_atlas_mark_uploaded(fonts, atlas.upload_serial);
+        wui_tk_font_atlas_mark_uploaded(sys, atlas.upload_serial);
     }
     return st;
 }
@@ -460,7 +463,7 @@ wui_tk_status wui_tk_renderer_sync_font_atlas(wui_tk_renderer *r) {
     if (!r) {
         return WUI_TK_ERR_INVALID_ARG;
     }
-    wui_tk_font_system *fonts = wui_tk_font_shared_system_peek();
+    wui_tk_font_system *fonts = wui_tk_font_shared_system_peek(r->fonts);
     if (!fonts) {
         return WUI_TK_OK;
     }
@@ -499,7 +502,7 @@ static const wui_tk_glyph_atlas_view *cpu_atlas(
     if (!r->atlas_from_font) {
         return &r->last_atlas;
     }
-    wui_tk_font_system *fonts = wui_tk_font_shared_system_peek();
+    wui_tk_font_system *fonts = wui_tk_font_shared_system_peek(r->fonts);
     wui_tk_glyph_atlas atlas;
     memset(&atlas, 0, sizeof(atlas));
     if (!fonts || wui_tk_font_get_atlas(fonts, &atlas) != WUI_TK_OK) {
@@ -527,7 +530,7 @@ wui_tk_status wui_tk_renderer_render_xrgb(
     wui_tk_glyph_atlas_view scratch;
     wui_tk_cpu_image_source images = { .lookup = renderer_image_lookup, .user = r };
     return wui_tk_render_scene_cpu_images(
-        scene, cpu_atlas(r, &scratch), &images,
+        scene, r->fonts, cpu_atlas(r, &scratch), &images,
         out_xrgb, width, height, stride_pixels,
         paint_clip, clear, dpr, frame_time_ms);
 }
@@ -561,7 +564,7 @@ wui_tk_status wui_tk_renderer_render_offscreen(
     wui_tk_glyph_atlas_view scratch;
     wui_tk_cpu_image_source images = { .lookup = renderer_image_lookup, .user = r };
     return wui_tk_render_scene_cpu_rgba8_images(
-        scene, cpu_atlas(r, &scratch), &images,
+        scene, r->fonts, cpu_atlas(r, &scratch), &images,
         out_rgba8, (int32_t)width, (int32_t)height, (int32_t)width * 4,
         wui_tk_rect2i_make(0, 0, 0, 0), clear, dpr, frame_time_ms);
 #else
@@ -624,7 +627,7 @@ static struct wui_tk_grid_renderer *grid_renderer_ensure(wui_tk_renderer *r) {
         return NULL;
     }
     if (!r->grid) {
-        r->grid = wui_tk_grid_renderer_create(r->isa, r->cpu_threads, r->cache_bytes);
+        r->grid = wui_tk_grid_renderer_create(r->fonts, r->isa, r->cpu_threads, r->cache_bytes);
     }
     return r->grid;
 }

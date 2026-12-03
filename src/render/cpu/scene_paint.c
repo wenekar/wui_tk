@@ -1973,12 +1973,13 @@ wui_tk_status wui_tk_render_scene_cpu(
     float dpr,
     uint32_t frame_time_ms) {
     return wui_tk_render_scene_cpu_images(
-        scene, atlas, NULL, out_xrgb, width, height, stride_pixels,
+        scene, NULL, atlas, NULL, out_xrgb, width, height, stride_pixels,
         paint_clip, clear, dpr, frame_time_ms);
 }
 
 wui_tk_status wui_tk_render_scene_cpu_images(
     const wui_tk_scene *scene,
+    wui_tk_font_session *fonts,
     const wui_tk_glyph_atlas_view *atlas,
     const wui_tk_cpu_image_source *images,
     uint32_t *out_xrgb,
@@ -2027,7 +2028,7 @@ wui_tk_status wui_tk_render_scene_cpu_images(
         long scaled = lroundf(safe_dpr * 120.0f);
         wui_tk_grid_font ui_font = { .scale_120 = scaled > 0L ? (uint32_t)scaled : 120u };
         wui_tk_render_scene_cpu_clipped(
-            scene, &ui_font, out_xrgb, width, height, stride_pixels, target);
+            scene, fonts, &ui_font, out_xrgb, width, height, stride_pixels, target);
     }
 
     return WUI_TK_OK;
@@ -3257,6 +3258,7 @@ static bool px_op_outside_clip(const wui_tk_scene_op *op, wui_tk_rect2i clip) {
 
 void wui_tk_render_scene_cpu_clipped(
     const wui_tk_scene *scene,
+    wui_tk_font_session *fonts,
     const wui_tk_grid_font *ui_font,
     uint32_t *out_xrgb,
     int32_t width,
@@ -3351,6 +3353,9 @@ void wui_tk_render_scene_cpu_clipped(
             }
             break;
         case WUI_TK_OP_GRID_TEXT: {
+            if (!fonts) {
+                break;
+            }
             wui_tk_rect2i text_clip =
                 wui_tk_rect2i_intersect(active, wui_tk_scene_grid_text_ink(scene, op));
             if (wui_tk_rect2i_is_empty(text_clip)) {
@@ -3358,12 +3363,14 @@ void wui_tk_render_scene_cpu_clipped(
             }
             if (!fi_resolved) {
                 wui_tk_grid_font desc = ui_font ? *ui_font : (wui_tk_grid_font){0};
-                fi = wui_tk_grid_font_resolve(&desc);
+                fi = wui_tk_grid_font_resolve(fonts, &desc);
                 lut_cache.luts = px_luts_get();
                 fi_resolved = true;
             }
-            px_paint_text(k, &lut_cache, fi, out_xrgb, stride_pixels, width, height,
-                          scene, op, text_clip);
+            if (fi) {
+                px_paint_text(k, &lut_cache, fi, out_xrgb, stride_pixels, width, height,
+                              scene, op, text_clip);
+            }
             break;
         }
         case WUI_TK_OP_IMAGE:
@@ -3391,12 +3398,13 @@ wui_tk_status wui_tk_render_scene_cpu_rgba8(
     float dpr,
     uint32_t frame_time_ms) {
     return wui_tk_render_scene_cpu_rgba8_images(
-        scene, atlas, NULL, out_rgba8, width, height, stride_bytes,
+        scene, NULL, atlas, NULL, out_rgba8, width, height, stride_bytes,
         paint_clip, clear, dpr, frame_time_ms);
 }
 
 wui_tk_status wui_tk_render_scene_cpu_rgba8_images(
     const wui_tk_scene *scene,
+    wui_tk_font_session *fonts,
     const wui_tk_glyph_atlas_view *atlas,
     const wui_tk_cpu_image_source *images,
     uint8_t *out_rgba8,
@@ -3429,7 +3437,7 @@ wui_tk_status wui_tk_render_scene_cpu_rgba8_images(
     if (((uintptr_t)out_rgba8 & 3u) == 0u && (stride_bytes & 3) == 0) {
         int32_t stride_pixels = stride_bytes / 4;
         wui_tk_status st = wui_tk_render_scene_cpu_images(
-            scene, atlas, images, (uint32_t *)(void *)out_rgba8, width, height,
+            scene, fonts, atlas, images, (uint32_t *)(void *)out_rgba8, width, height,
             stride_pixels, target, clear, dpr, frame_time_ms);
         if (st == WUI_TK_OK) {
             int32_t y_end = target.y + target.height;
@@ -3459,7 +3467,7 @@ wui_tk_status wui_tk_render_scene_cpu_rgba8_images(
         return WUI_TK_ERR_OUT_OF_MEMORY;
     }
     wui_tk_status st = wui_tk_render_scene_cpu_images(
-        scene, atlas, images, tmp, width, height, width, target, clear, dpr, frame_time_ms);
+        scene, fonts, atlas, images, tmp, width, height, width, target, clear, dpr, frame_time_ms);
     if (st == WUI_TK_OK) {
         int32_t y_end = target.y + target.height;
         int32_t x_end = target.x + target.width;

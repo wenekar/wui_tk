@@ -250,13 +250,17 @@ static int test_atlas_lifetime(void) {
         fprintf(stderr, "atlas-lifetime: skipped, no test font found\n");
         return SKIP;
     }
-    wui_tk_font_shared_system_destroy();
-    wui_tk_font_system *fonts = wui_tk_font_shared_system();
+    wui_tk_font_session *session = NULL;
+    assert(wui_tk_font_new_session(&session) == WUI_TK_OK);
+    wui_tk_font_system *fonts = wui_tk_font_shared_system(session);
     assert(fonts != NULL);
     wui_tk_font_system_clear(fonts);
     assert(wui_tk_font_add_file(fonts, WUI_TK_FONT_REGULAR, wui_tk_cstr(font_path), NULL, NULL) == WUI_TK_OK);
 
-    wui_tk_renderer *r = wui_tk_renderer_create(&(wui_tk_renderer_desc){ .disable_gpu = true });
+    wui_tk_renderer *r = wui_tk_renderer_create(&(wui_tk_renderer_desc){
+        .disable_gpu = true,
+        .fonts = session,
+    });
     assert(r != NULL);
     wui_tk_arena arena = {0};
     wui_tk_shaped_glyph *glyphs = NULL;
@@ -313,7 +317,7 @@ static int test_atlas_lifetime(void) {
     wui_tk_scene_destroy(&scene);
     wui_tk_arena_destroy(&arena);
     wui_tk_renderer_destroy(r);
-    wui_tk_font_shared_system_destroy();
+    wui_tk_font_done_session(session);
     return 0;
 }
 #endif

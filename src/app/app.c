@@ -16,6 +16,8 @@
 struct wui_tk_app {
     wui_tk_app_window window;
     const wui_tk_app_window_ops *ops;
+    wui_tk_font_session *fonts;
+    bool owns_fonts;
 #ifdef WUI_TK_ENABLE_CELL_GRID
     wui_tk_framebuffer_history grid_history;
     bool use_grid_gpu;
@@ -129,10 +131,14 @@ static wui_tk_status try_window(
         return WUI_TK_ERR_UNSUPPORTED;
     }
 #endif
-    app->window.renderer = wui_tk_renderer_create(&(wui_tk_renderer_desc){ .disable_gpu = cpu });
+    app->window.renderer = wui_tk_renderer_create(&(wui_tk_renderer_desc){
+        .disable_gpu = cpu,
+        .fonts = app->fonts,
+    });
     if (!app->window.renderer) {
         return WUI_TK_ERR_OUT_OF_MEMORY;
     }
+    app->window.fonts = app->fonts;
     wui_tk_gpu_context *gpu = wui_tk_renderer_gpu(app->window.renderer);
     if (!cpu) {
         wui_tk_gpu_backend_kind expected = backend == WUI_TK_APP_RENDERER_VULKAN
@@ -258,6 +264,11 @@ wui_tk_native_window wui_tk_app_native_window(const wui_tk_app *app) {
     return app->ops->native_window(&app->window);
 }
 
+wui_tk_font_session *wui_tk_app_fonts(const wui_tk_app *app) {
+    app = app ? app : g_current_app;
+    return app ? app->fonts : NULL;
+}
+
 void wui_tk_app_request_frame(wui_tk_app *app) {
     if (app && !atomic_exchange_explicit(&app->redraw, true, memory_order_acq_rel)) {
         app->ops->wake(&app->window);
@@ -277,14 +288,15 @@ static void sync_retained_scale(wui_tk_app *app, wui_tk_surface *ui, float dpr) 
     long scaled = lroundf(safe_dpr * 120.0f);
     uint32_t scale_120 = scaled > 0L ? (uint32_t)scaled : 120u;
     uint64_t epoch = 0u;
-    (void)wui_tk_font_get_epoch(&epoch);
+    (void)wui_tk_font_get_epoch(app->fonts, &epoch);
     if (app->scale_120 == scale_120 && app->font_epoch == epoch) {
         return;
     }
     int32_t cell_w = (int32_t)lroundf((float)WUI_TK_DEFAULT_CELL_W * safe_dpr);
     int32_t cell_h = (int32_t)lroundf((float)WUI_TK_DEFAULT_CELL_H * safe_dpr);
     wui_tk_grid_cell_metrics metrics = {0};
-    if (wui_tk_grid_get_cell_metrics((wui_tk_grid_font){ .scale_120 = scale_120 }, &metrics) == WUI_TK_OK &&
+    if (wui_tk_grid_get_cell_metrics(
+            app->fonts, (wui_tk_grid_font){ .scale_120 = scale_120 }, &metrics) == WUI_TK_OK &&
         metrics.cell_w > 0 && metrics.cell_h > 0) {
         cell_w = metrics.cell_w;
         cell_h = metrics.cell_h;
@@ -381,7 +393,7 @@ static wui_tk_status run_loop(wui_tk_app *app, const wui_tk_app_desc *desc, wui_
             app->info.dpr = (float)geometry.pixels.x / (float)geometry.size.x;
             ++app->info.frame_index;
             wui_tk_color clear = palette.background;
-            wui_tk_font_begin_frame(app->info.dpr);
+            wui_tk_font_begin_frame(app->fonts, app->info.dpr);
             sync_retained_scale(app, ui, app->info.dpr);
             wui_tk_surface_resize(ui, geometry.pixels);
             (void)wui_tk_surface_tick(ui, now);
@@ -441,7 +453,16 @@ wui_tk_status wui_tk_app_run(const wui_tk_app_desc *desc) {
     wui_tk_palette palette = wui_tk_palette_preset(desc->theme);
     wui_tk_metrics metrics = wui_tk_metrics_default(1.0f);
     wui_tk_srgb_build_luts();
-    wui_tk_status status = open_window(&app, desc, &retained);
+    wui_tk_status status = WUI_TK_OK;
+    if (desc->fonts) {
+        app.fonts = desc->fonts;
+    } else {
+        status = wui_tk_font_new_session(&app.fonts);
+        app.owns_fonts = (status == WUI_TK_OK);
+    }
+    if (status == WUI_TK_OK) {
+        status = open_window(&app, desc, &retained);
+    }
     bool mounted = false;
     if (status == WUI_TK_OK) {
         g_current_app = &app;
@@ -455,7 +476,7 @@ wui_tk_status wui_tk_app_run(const wui_tk_app_desc *desc) {
         wui_tk_surface_set_sheet(&retained, desc->sheet);
         wui_tk_vec2i ui_size = (geometry.pixels.x > 0 && geometry.pixels.y > 0)
             ? geometry.pixels : geometry.size;
-        wui_tk_font_begin_frame(app.info.dpr);
+        wui_tk_font_begin_frame(app.fonts, app.info.dpr);
         sync_retained_scale(&app, &retained, app.info.dpr);
         wui_tk_surface_resize(&retained, ui_size);
         mounted = wui_tk_surface_set_root(&retained, desc->root);
@@ -488,7 +509,9 @@ wui_tk_status wui_tk_app_run(const wui_tk_app_desc *desc) {
     wui_tk_grid_thread_scratch_release();
 #endif
     wui_tk_shadow_release_thread_cache();
-    wui_tk_font_done();
+    if (app.owns_fonts) {
+        wui_tk_font_done_session(app.fonts);
+    }
     atomic_flag_clear_explicit(&g_app_active, memory_order_release);
     return status;
 }

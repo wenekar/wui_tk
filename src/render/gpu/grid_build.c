@@ -402,13 +402,14 @@ struct grid_geometry {
 };
 
 static bool grid_geometry_of(
-    const wui_tk_grid_view *grid, wui_tk_vec2i canvas, struct grid_geometry *out) {
-    if (!grid || !grid->ops) {
+    wui_tk_font_session *fonts, const wui_tk_grid_view *grid,
+    wui_tk_vec2i canvas, struct grid_geometry *out) {
+    if (!fonts || !grid || !grid->ops) {
         return false;
     }
     /* The resolver retains the instance until the frame ends, so the geometry
      * and every later paint of this build can keep using it. */
-    wui_tk_font_instance *font = wui_tk_grid_font_resolve(&grid->font);
+    wui_tk_font_instance *font = wui_tk_grid_font_resolve(fonts, &grid->font);
     wui_tk_rect2i rect = grid->rect;
     if (!font || rect.x < 0 || rect.y < 0 || !wui_tk_rect2i_clip(&rect, canvas)) {
         return false;
@@ -1088,7 +1089,7 @@ static bool build_frame(
     const wui_tk_rect2i canvas_rect = wui_tk_rect2i_from_pos_size(wui_tk_vec2i_splat(0), canvas);
 
     struct grid_geometry geo;
-    if (grid_geometry_of(frame->grid, canvas, &geo)) {
+    if (grid_geometry_of(frame->fonts, frame->grid, canvas, &geo)) {
         if (!build_grid(b, &geo)) {
             return false;
         }
@@ -1133,7 +1134,7 @@ static bool build_frame(
     }
     const wui_tk_scene *scene = frame->ui;
     if (scene && wui_tk_scene_is_valid(scene)) {
-        wui_tk_font_instance *ufont = wui_tk_grid_font_resolve(&frame->ui_font);
+        wui_tk_font_instance *ufont = wui_tk_grid_font_resolve(frame->fonts, &frame->ui_font);
         if (!build_scene(b, ufont, scene, canvas_rect, canvas_rect)) {
             return false;
         }
@@ -1181,7 +1182,7 @@ bool wui_tk_gpu_build_frame(
         atlas_clear(&b->atlas);
         built = build_frame(b, frame, canvas);
     }
-    wui_tk_glyph_cache_flush_frame();
+    wui_tk_glyph_cache_flush_frame(frame->fonts);
     if (!built) {
         wui_tk_gpu_build_abort(b);
     }

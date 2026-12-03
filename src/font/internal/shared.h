@@ -1,27 +1,26 @@
-/* Process-wide role-based font system owned by wui_tk. */
+/* Session-scoped role-based font system owned by wui_tk_font_session. */
 
 #ifndef WUI_TK_FONT_INTERNAL_SHARED_H
 #define WUI_TK_FONT_INTERNAL_SHARED_H
 
 #include "font/internal/font_system.h"
+#include "font/internal/session.h"
 
-/* Thread-safe function that wakes the host's main loop. */
-typedef void (*wui_tk_font_wake_fn)(void);
-
-/* Returns the role-based font system that serves scene text for the process and creates it on
+/* Returns the role-based font system that serves scene text for session and creates it on
  * the first call, with system fallback enabled for the regular, bold, and monospace roles and
- * the current hinting and antialiasing settings. Creation does not start a background
+ * the session's hinting and antialiasing settings. Creation does not start a background
  * system-font scan; fallback glyphs resolve lazily on first miss unless a caller explicitly
- * invokes wui_tk_font_start_system_scan(). Returns NULL when creation fails. Main thread only. */
-wui_tk_font_system *wui_tk_font_shared_system(void);
+ * invokes wui_tk_font_start_system_scan(). Returns NULL when session is NULL or creation
+ * fails. Main thread only. */
+wui_tk_font_system *wui_tk_font_shared_system(wui_tk_font_session *session);
 
-/* Sets the function that the scan worker thread calls when the system-font scan of the shared
- * font system finishes. NULL disables the wake-up; the next frame then observes the finished
- * scan. */
-void wui_tk_font_shared_set_wake(wui_tk_font_wake_fn wake);
+/* Sets the function that the scan worker thread calls when the system-font scan of session's
+ * role-based font system finishes. NULL disables the wake-up; the next frame then observes
+ * the finished scan. */
+void wui_tk_font_shared_set_wake(wui_tk_font_session *session, wui_tk_font_wake_fn wake);
 
-/* Destroys the shared font system and every face attached to it. The next
- * wui_tk_font_shared_system() call creates a new one. */
-void wui_tk_font_shared_system_destroy(void);
+/* Destroys the role-based font system owned by session and every face attached to it.
+ * The next wui_tk_font_shared_system(session) call creates a new one. */
+void wui_tk_font_shared_system_destroy(wui_tk_font_session *session);
 
 #endif /* WUI_TK_FONT_INTERNAL_SHARED_H */

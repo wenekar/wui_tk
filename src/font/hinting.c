@@ -2,6 +2,7 @@
 
 #define _GNU_SOURCE
 #include "font/internal/cell_font.h"
+#include "font/internal/session.h"
 #if !defined(WUI_TK_USE_CORETEXT) && !defined(WUI_TK_USE_DIRECTWRITE)
 #  include "font/internal/fc_dl.h"
 #  include "font/internal/freetype.h"
@@ -19,25 +20,24 @@
 
 #if !defined(WUI_TK_USE_CORETEXT) && !defined(WUI_TK_USE_DIRECTWRITE)
 
-static wui_tk_font_hint_style current_style;
-static wui_tk_font_aa_mode current_aa;
-static FT_LcdFilter lcd_filter = FT_LCD_FILTER_DEFAULT;
-
-_Atomic bool wui_tk_ft_fc_ready;
+_Static_assert((int)FT_LCD_FILTER_DEFAULT == 1,
+               "api.c initializes hinting.lcd_filter to FT_LCD_FILTER_DEFAULT (1)");
 
 static inline bool is_subpixel_aa(wui_tk_font_aa_mode aa) {
     return aa >= WUI_TK_FONT_AA_RGB && aa <= WUI_TK_FONT_AA_VBGR;
 }
 
-int wui_tk_font_ft_load_flags(void) {
-    int hint = current_style == WUI_TK_FONT_HINT_NONE ? FT_LOAD_NO_HINTING : 0;
-    if (current_aa == WUI_TK_FONT_AA_MONO) {
+int wui_tk_font_ft_load_flags(const wui_tk_font_session *session) {
+    wui_tk_font_hint_style style = session ? session->hinting.current_style : WUI_TK_FONT_HINT_AUTO;
+    wui_tk_font_aa_mode aa = session ? session->hinting.current_aa : WUI_TK_FONT_AA_AUTO;
+    int hint = style == WUI_TK_FONT_HINT_NONE ? FT_LOAD_NO_HINTING : 0;
+    if (aa == WUI_TK_FONT_AA_MONO) {
         return hint | FT_LOAD_TARGET_MONO | FT_LOAD_MONOCHROME;
     }
-    if (current_style == WUI_TK_FONT_HINT_SLIGHT) {
+    if (style == WUI_TK_FONT_HINT_SLIGHT) {
         return hint | FT_LOAD_TARGET_LIGHT;
     }
-    switch (current_aa) {
+    switch (aa) {
     case WUI_TK_FONT_AA_RGB:
     case WUI_TK_FONT_AA_BGR:
         return hint | FT_LOAD_TARGET_LCD;
@@ -50,8 +50,9 @@ int wui_tk_font_ft_load_flags(void) {
     return hint | FT_LOAD_TARGET_NORMAL;
 }
 
-FT_Render_Mode wui_tk_font_ft_render_mode(void) {
-    switch (current_aa) {
+FT_Render_Mode wui_tk_font_ft_render_mode(const wui_tk_font_session *session) {
+    wui_tk_font_aa_mode aa = session ? session->hinting.current_aa : WUI_TK_FONT_AA_AUTO;
+    switch (aa) {
     case WUI_TK_FONT_AA_MONO:
         return FT_RENDER_MODE_MONO;
     case WUI_TK_FONT_AA_RGB:
@@ -68,20 +69,25 @@ FT_Render_Mode wui_tk_font_ft_render_mode(void) {
 _Static_assert(WUI_TK_FONT_HINT_FULL < 16 && WUI_TK_FONT_AA_MONO < 16,
                "raster_hint_key packs each axis into 4 bits");
 
-uint8_t wui_tk_raster_hint_key(void) {
-    return (uint8_t)((unsigned)current_style | ((unsigned)current_aa << 4));
+uint8_t wui_tk_raster_hint_key(const wui_tk_font_session *session) {
+    wui_tk_font_hint_style style = session ? session->hinting.current_style : WUI_TK_FONT_HINT_AUTO;
+    wui_tk_font_aa_mode aa = session ? session->hinting.current_aa : WUI_TK_FONT_AA_AUTO;
+    return (uint8_t)((unsigned)style | ((unsigned)aa << 4));
 }
 
-static void fontconfig_query_hinting(wui_tk_font_hint_style *style, wui_tk_font_aa_mode *aa) {
+static void fontconfig_query_hinting(wui_tk_font_session *session,
+                                     wui_tk_font_hint_style *style,
+                                     wui_tk_font_aa_mode *aa) {
     *style = WUI_TK_FONT_HINT_SLIGHT;
     *aa = WUI_TK_FONT_AA_GRAYSCALE;
 #ifdef WUI_TK_HAVE_FC_DLOPEN
-    if (!wui_tk_ft_fc_pin()) {
+    if (!session || !wui_tk_ft_fc_pin(session)) {
         return;
     }
     const wui_tk_fc_api *fc = wui_tk_fc_get();
-    if (!fc) {
-        wui_tk_ft_fc_unpin();
+    FcConfig *cfg = wui_tk_ft_fc_config(session);
+    if (!fc || !cfg) {
+        wui_tk_ft_fc_unpin(session);
         return;
     }
     wui_tk_ft_fc_query_lock();
@@ -89,12 +95,12 @@ static void fontconfig_query_hinting(wui_tk_font_hint_style *style, wui_tk_font_
     FcPattern *match = NULL;
     if (pat) {
         fc->FcPatternAddString(pat, "family", (const FcChar8 *)"monospace");
-        match = wui_tk_ft_fc_font_match(pat);
+        match = wui_tk_ft_fc_font_match(cfg, pat);
         fc->FcPatternDestroy(pat);
     }
     if (!match) {
         wui_tk_ft_fc_query_unlock();
-        wui_tk_ft_fc_unpin();
+        wui_tk_ft_fc_unpin(session);
         return;
     }
 
@@ -111,20 +117,20 @@ static void fontconfig_query_hinting(wui_tk_font_hint_style *style, wui_tk_font_
     fc->FcPatternGetInteger(match, "lcdfilter", 0, &filter);
     fc->FcPatternDestroy(match);
     wui_tk_ft_fc_query_unlock();
-    wui_tk_ft_fc_unpin();
+    wui_tk_ft_fc_unpin(session);
 
     switch (filter) {
     case WUI_TK_FC_LCD_NONE:
-        lcd_filter = FT_LCD_FILTER_NONE;
+        session->hinting.lcd_filter = (int)FT_LCD_FILTER_NONE;
         break;
     case WUI_TK_FC_LCD_LIGHT:
-        lcd_filter = FT_LCD_FILTER_LIGHT;
+        session->hinting.lcd_filter = (int)FT_LCD_FILTER_LIGHT;
         break;
     case WUI_TK_FC_LCD_LEGACY:
-        lcd_filter = FT_LCD_FILTER_LEGACY;
+        session->hinting.lcd_filter = (int)FT_LCD_FILTER_LEGACY;
         break;
     default:
-        lcd_filter = FT_LCD_FILTER_DEFAULT;
+        session->hinting.lcd_filter = (int)FT_LCD_FILTER_DEFAULT;
         break;
     }
 
@@ -150,65 +156,95 @@ static void fontconfig_query_hinting(wui_tk_font_hint_style *style, wui_tk_font_
         default:                    break;
         }
     }
+#else
+    (void)session;
 #endif
 }
 
-static void resolve_hinting(void) {
-    if (!wui_tk_ft_lib && !wui_tk_ft_configured_faces_count() &&
-        !atomic_load_explicit(&wui_tk_ft_fc_ready, memory_order_relaxed)) {
+static void resolve_hinting(wui_tk_font_session *session) {
+    if (!session) {
         return;
     }
-    if (current_style != WUI_TK_FONT_HINT_AUTO &&
-        current_aa != WUI_TK_FONT_AA_AUTO) {
+    struct wui_tk_ft_session *ft = wui_tk_ft_session_get(session);
+    wui_tk_ft_tls_slot *ts = wui_tk_ft_tls_find(session->id);
+    bool ft_live = (ts && ts->ft_lib) ||
+                   (ft && (wui_tk_ft_configured_faces_count(ft) > 0 ||
+                           atomic_load_explicit(&ft->fc_ready, memory_order_relaxed)));
+    if (!ft_live) {
+        return;
+    }
+    if (session->hinting.current_style != WUI_TK_FONT_HINT_AUTO &&
+        session->hinting.current_aa != WUI_TK_FONT_AA_AUTO) {
         return;
     }
     wui_tk_font_hint_style style;
     wui_tk_font_aa_mode aa;
-    fontconfig_query_hinting(&style, &aa);
-    if (current_style == WUI_TK_FONT_HINT_AUTO) {
-        current_style = style;
+    fontconfig_query_hinting(session, &style, &aa);
+    if (session->hinting.current_style == WUI_TK_FONT_HINT_AUTO) {
+        session->hinting.current_style = style;
     }
-    if (current_aa == WUI_TK_FONT_AA_AUTO) {
-        current_aa = aa;
-    }
-}
-
-void wui_tk_font_hinting_init_library(FT_Library lib) {
-    if (lib && is_subpixel_aa(current_aa)) {
-        FT_Library_SetLcdFilter(lib, lcd_filter);
+    if (session->hinting.current_aa == WUI_TK_FONT_AA_AUTO) {
+        session->hinting.current_aa = aa;
     }
 }
 
-void wui_tk_ft_apply_hinting(void) {
-    resolve_hinting();
-    wui_tk_ft_raster_cache_clear();
-    int flags = wui_tk_font_ft_load_flags();
-    if (wui_tk_ft_lib) {
-        wui_tk_font_hinting_init_library(wui_tk_ft_lib);
+void wui_tk_font_hinting_init_library(const wui_tk_font_session *session, FT_Library lib) {
+    if (session && lib && is_subpixel_aa(session->hinting.current_aa)) {
+        FT_Library_SetLcdFilter(lib, (FT_LcdFilter)session->hinting.lcd_filter);
     }
-    for (int i = 0; i < wui_tk_ft_num_faces; i++) {
-        for (int s = 0; s < WUI_TK_FONT_VARIANT_COUNT; s++) {
-            if (wui_tk_ft_faces[i].hb[s]) {
-                hb_ft_font_set_load_flags(wui_tk_ft_faces[i].hb[s], flags);
+}
+
+void wui_tk_ft_apply_hinting(wui_tk_font_session *session) {
+    if (!session) {
+        return;
+    }
+    resolve_hinting(session);
+    wui_tk_ft_tls_slot *ts = wui_tk_ft_tls_find(session->id);
+    if (ts) {
+        wui_tk_ft_raster_cache_clear(ts);
+        int flags = wui_tk_font_ft_load_flags(session);
+        if (ts->ft_lib) {
+            wui_tk_font_hinting_init_library(session, ts->ft_lib);
+        }
+        for (int i = 0; i < ts->num_faces; i++) {
+            for (int s = 0; s < WUI_TK_FONT_VARIANT_COUNT; s++) {
+                if (ts->faces[i].hb[s]) {
+                    hb_ft_font_set_load_flags(ts->faces[i].hb[s], flags);
+                }
             }
         }
     }
-    atomic_fetch_add_explicit(&wui_tk_ft_sync_epoch, 1u, memory_order_relaxed);
-    wui_tk_font_bump_generation();
+    struct wui_tk_ft_session *ft = wui_tk_ft_session_get(session);
+    if (ft) {
+        atomic_fetch_add_explicit(&ft->sync_epoch, 1u, memory_order_release);
+    }
+    wui_tk_font_bump_generation(session);
 }
 
-void wui_tk_font_global_set_hint_style(wui_tk_font_hint_style style) {
-    current_style = style;
-    wui_tk_ft_apply_hinting();
+void wui_tk_font_global_set_hint_style(wui_tk_font_session *session,
+                                       wui_tk_font_hint_style style) {
+    if (!session) {
+        return;
+    }
+    session->hinting.current_style = style;
+    wui_tk_ft_apply_hinting(session);
 }
 
-void wui_tk_font_global_set_aa_mode(wui_tk_font_aa_mode aa) {
-    current_aa = aa;
-    wui_tk_ft_apply_hinting();
+void wui_tk_font_global_set_aa_mode(wui_tk_font_session *session,
+                                    wui_tk_font_aa_mode aa) {
+    if (!session) {
+        return;
+    }
+    session->hinting.current_aa = aa;
+    wui_tk_ft_apply_hinting(session);
 }
 
-bool wui_tk_font_hinting_has_auto_axis(void) {
-    return current_style == WUI_TK_FONT_HINT_AUTO || current_aa == WUI_TK_FONT_AA_AUTO;
+bool wui_tk_font_hinting_has_auto_axis(const wui_tk_font_session *session) {
+    if (!session) {
+        return true;
+    }
+    return session->hinting.current_style == WUI_TK_FONT_HINT_AUTO ||
+           session->hinting.current_aa == WUI_TK_FONT_AA_AUTO;
 }
 #endif /* !WUI_TK_USE_CORETEXT && !WUI_TK_USE_DIRECTWRITE */
 

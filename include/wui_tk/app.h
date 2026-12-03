@@ -4,6 +4,7 @@
 #define WUI_TK_APP_H
 
 #include "wui_tk/file_dialog.h"
+#include "wui_tk/font.h"
 #include "wui_tk/platform.h"
 #include "wui_tk/widgets.h"
 
@@ -31,11 +32,13 @@ typedef struct wui_tk_app wui_tk_app;
 
 /* Configuration descriptor for the window and its retained widget tree. Pass a detached root
  * widget in root. The runner takes ownership of a valid root once it accepts the descriptor,
- * including on startup failure. Title, app_id, sheet, userdata, and observer->userdata are
- * borrowed for the duration of the run; *observer is copied by value when non-NULL. Zero width
- * and height select 800 and 600 logical pixels respectively. A NULL title selects "wui_tk", a
- * NULL app_id derives the window identity from the title, and theme defaults to
- * WUI_TK_THEME_DARK. */
+ * including on startup failure. Title, app_id, sheet, fonts, userdata, and observer->userdata
+ * are borrowed for the duration of the run; *observer is copied by value when non-NULL. When
+ * fonts is NULL, wui_tk_app_run() creates a session for the run and destroys it after the
+ * window and renderer close; when fonts is non-NULL, the runner borrows it without destroying
+ * it on exit. Zero width and height select 800 and 600 logical pixels respectively. A NULL
+ * title selects "wui_tk", a NULL app_id derives the window identity from the title, and theme
+ * defaults to WUI_TK_THEME_DARK. */
 typedef struct wui_tk_app_desc {
     const char *title;
     const char *app_id;
@@ -45,6 +48,8 @@ typedef struct wui_tk_app_desc {
     wui_tk_theme_preset theme;
     wui_tk_widget *root;
     const wui_tk_css_sheet *sheet;
+    /* Optional borrowed font session for the run, or NULL to let wui_tk_app_run() own one. */
+    wui_tk_font_session *fonts;
     /* Optional host telemetry observer copied by value for the run, or NULL to disable. */
     const wui_tk_host_observer *observer;
     void *userdata;
@@ -92,6 +97,11 @@ WUI_TK_EXPORT void wui_tk_app_set_title(wui_tk_app *app, const char *title);
  * active run from a retained widget callback. Returns a zeroed handle when no native
  * handle is available or no run is active. The handle expires when wui_tk_app_run() returns. */
 WUI_TK_EXPORT wui_tk_native_window wui_tk_app_native_window(const wui_tk_app *app);
+
+/* Returns the borrowed font session of app, or NULL when no run is active. Call on the UI
+ * thread. Pass NULL for app to query the active run from a retained widget callback. The
+ * returned session stays valid until wui_tk_app_run() returns. */
+WUI_TK_EXPORT wui_tk_font_session *wui_tk_app_fonts(const wui_tk_app *app);
 
 /* Requests that the runner exit after the current callback. Pass NULL on the UI thread
  * to quit the active run from a retained widget callback. */

@@ -4,14 +4,18 @@
 
 #if defined(_WIN32) && defined(WUI_TK_USE_DIRECTWRITE)
 
-static bool dw_cell_init(void) {
+static bool dw_cell_init(wui_tk_font_session *session) {
+    (void)session;
     return true;
 }
 
-static void dw_cell_destroy(void) {
+static void dw_cell_destroy(wui_tk_font_session *session) {
+    (void)session;
 }
 
-static wui_tk_cell_font_handle *dw_cell_open(const wui_tk_font_instance_desc *desc) {
+static wui_tk_cell_font_handle *dw_cell_open(wui_tk_font_session *session,
+                                             const wui_tk_font_instance_desc *desc) {
+    (void)session;
     (void)desc;
     return NULL;
 }
@@ -71,15 +75,20 @@ const wui_tk_cell_font_backend wui_tk_cell_backend_dwrite = {
     .layout_face = NULL
 };
 
-void wui_tk_font_global_set_hint_style(wui_tk_font_hint_style style) {
+void wui_tk_font_global_set_hint_style(wui_tk_font_session *session,
+                                       wui_tk_font_hint_style style) {
+    (void)session;
     (void)style;
 }
 
-void wui_tk_font_global_set_aa_mode(wui_tk_font_aa_mode aa) {
+void wui_tk_font_global_set_aa_mode(wui_tk_font_session *session,
+                                    wui_tk_font_aa_mode aa) {
+    (void)session;
     (void)aa;
 }
 
-char **wui_tk_font_list_families(size_t *count) {
+char **wui_tk_font_list_families(wui_tk_font_session *session, size_t *count) {
+    (void)session;
     if (count) {
         *count = 0u;
     }

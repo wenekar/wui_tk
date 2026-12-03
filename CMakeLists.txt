@@ -1049,6 +1049,14 @@ if(WUI_TK_BUILD_TESTS)
         target_link_libraries(wui_tk_test_font_public PRIVATE wui_tk::font)
         wui_tk_apply_test_flags(wui_tk_test_font_public)
         add_test(NAME wui_tk_font_public COMMAND wui_tk_test_font_public)
+
+        add_executable(wui_tk_test_font_sessions tests/font/test_font_sessions.c)
+        target_include_directories(wui_tk_test_font_sessions PRIVATE
+            ${WUI_TK_TEST_THREADS_COMPAT_INC})
+        target_compile_definitions(wui_tk_test_font_sessions PRIVATE ${WUI_TK_FONT_DEFINES})
+        target_link_libraries(wui_tk_test_font_sessions PRIVATE wui_tk::wui_tk)
+        wui_tk_apply_test_flags(wui_tk_test_font_sessions)
+        add_test(NAME wui_tk_font_sessions COMMAND wui_tk_test_font_sessions)
     endif()
 
     add_executable(wui_tk_test_font_variant tests/font/test_font_variant.c)

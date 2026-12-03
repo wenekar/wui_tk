@@ -9,12 +9,12 @@
 extern "C" {
 #endif
 
-/* Releases every instance the resolver retains. Teardown calls it before the
+/* Releases every instance the resolver retains for session. Teardown calls it before the
  * remaining instances are freed. */
-void wui_tk_grid_font_release_all(void);
+void wui_tk_grid_font_release_all(wui_tk_font_session *session);
 
-/* Test hook: returns how many instances the resolver currently retains. */
-int wui_tk_grid_font_test_retained(void);
+/* Test hook: returns how many instances the resolver currently retains for session. */
+int wui_tk_grid_font_test_retained(const wui_tk_font_session *session);
 
 #ifdef __cplusplus
 }

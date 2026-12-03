@@ -70,9 +70,9 @@ static unsigned char *read_file(const char *path, size_t *out_len) {
     return bytes;
 }
 
-static uint64_t epoch_now(void) {
+static uint64_t epoch_now(const wui_tk_font_session *session) {
     uint64_t epoch = 0u;
-    assert(wui_tk_font_get_epoch(&epoch) == WUI_TK_OK);
+    assert(wui_tk_font_get_epoch(session, &epoch) == WUI_TK_OK);
     return epoch;
 }
 
@@ -107,22 +107,29 @@ static const char *fixture_dir(void) {
 }
 
 static void test_done_before_init(void) {
-    uint64_t epoch = epoch_now();
-    wui_tk_font_done();
-    assert(epoch_now() >= epoch);
-    wui_tk_font_done();
+    assert(wui_tk_font_new_session(NULL) == WUI_TK_ERR_INVALID_ARG);
+    wui_tk_font_done_session(NULL);
+
+    wui_tk_font_session *s = NULL;
+    assert(wui_tk_font_new_session(&s) == WUI_TK_OK);
+    assert(s != NULL);
+    uint64_t epoch = epoch_now(s);
+    assert(epoch >= 1u);
+    wui_tk_font_done_session(s);
 }
 
-static void test_settings_round_trip(void) {
+static void test_settings_round_trip(wui_tk_font_session *session) {
     wui_tk_font_settings got;
-    assert(wui_tk_font_set_settings(NULL) == WUI_TK_OK);
-    assert(wui_tk_font_get_settings(&got) == WUI_TK_OK);
+    assert(wui_tk_font_set_settings(NULL, NULL) == WUI_TK_ERR_INVALID_ARG);
+    assert(wui_tk_font_get_settings(NULL, &got) == WUI_TK_ERR_INVALID_ARG);
+    assert(wui_tk_font_set_settings(session, NULL) == WUI_TK_OK);
+    assert(wui_tk_font_get_settings(session, &got) == WUI_TK_OK);
     assert(strcmp(got.cell_family, WUI_TK_FONT_DEFAULT_FAMILY) == 0);
     assert(got.cell_size_pt == WUI_TK_FONT_DEFAULT_SIZE_PT);
     assert(got.hinting == WUI_TK_FONT_HINT_AUTO);
     assert(got.antialias == WUI_TK_FONT_AA_AUTO);
     assert(!got.smoothing);
-    assert(wui_tk_font_get_settings(NULL) == WUI_TK_ERR_INVALID_ARG);
+    assert(wui_tk_font_get_settings(session, NULL) == WUI_TK_ERR_INVALID_ARG);
 
     /* The settings copy the family, so the caller can overwrite its buffer right after the
      * call; sharing one buffer between the old and new settings must not hide a change. */
@@ -135,12 +142,12 @@ static void test_settings_round_trip(void) {
         .antialias = WUI_TK_FONT_AA_GRAYSCALE,
         .smoothing = true,
     };
-    uint64_t epoch = epoch_now();
-    assert(wui_tk_font_set_settings(&want) == WUI_TK_OK);
-    assert(epoch_now() > epoch);
+    uint64_t epoch = epoch_now(session);
+    assert(wui_tk_font_set_settings(session, &want) == WUI_TK_OK);
+    assert(epoch_now(session) > epoch);
     memset(family, 'x', sizeof family - 1u);
     family[sizeof family - 1u] = '\0';
-    assert(wui_tk_font_get_settings(&got) == WUI_TK_OK);
+    assert(wui_tk_font_get_settings(session, &got) == WUI_TK_OK);
     assert(strcmp(got.cell_family, "DejaVu Sans") == 0);
     assert(got.cell_size_pt == 12);
     assert(got.hinting == WUI_TK_FONT_HINT_SLIGHT);
@@ -149,30 +156,30 @@ static void test_settings_round_trip(void) {
 
     /* Identical settings do not reload the family or invalidate glyphs. */
     snprintf(family, sizeof family, "%s", "DejaVu Sans");
-    epoch = epoch_now();
-    assert(wui_tk_font_set_settings(&want) == WUI_TK_OK);
-    assert(epoch_now() == epoch);
+    epoch = epoch_now(session);
+    assert(wui_tk_font_set_settings(session, &want) == WUI_TK_OK);
+    assert(epoch_now(session) == epoch);
 
     /* A size change alone still invalidates cached text layout. */
     wui_tk_font_settings bigger = want;
     bigger.cell_size_pt = 14;
-    assert(wui_tk_font_set_settings(&bigger) == WUI_TK_OK);
-    assert(epoch_now() > epoch);
-    assert(wui_tk_font_set_settings(&want) == WUI_TK_OK);
+    assert(wui_tk_font_set_settings(session, &bigger) == WUI_TK_OK);
+    assert(epoch_now(session) > epoch);
+    assert(wui_tk_font_set_settings(session, &want) == WUI_TK_OK);
 
     /* An undeclared enum value fails validation and changes nothing. */
     wui_tk_font_settings bad = want;
     bad.cell_family = "Another Family";
     bad.hinting = (wui_tk_font_hint_style)99;
-    assert(wui_tk_font_set_settings(&bad) == WUI_TK_ERR_INVALID_ARG);
+    assert(wui_tk_font_set_settings(session, &bad) == WUI_TK_ERR_INVALID_ARG);
     bad.hinting = WUI_TK_FONT_HINT_SLIGHT;
     bad.antialias = (wui_tk_font_aa_mode)99;
-    assert(wui_tk_font_set_settings(&bad) == WUI_TK_ERR_INVALID_ARG);
-    assert(wui_tk_font_get_settings(&got) == WUI_TK_OK);
+    assert(wui_tk_font_set_settings(session, &bad) == WUI_TK_ERR_INVALID_ARG);
+    assert(wui_tk_font_get_settings(session, &got) == WUI_TK_OK);
     assert(strcmp(got.cell_family, "DejaVu Sans") == 0);
 
-    assert(wui_tk_font_set_settings(NULL) == WUI_TK_OK);
-    assert(wui_tk_font_get_settings(&got) == WUI_TK_OK);
+    assert(wui_tk_font_set_settings(session, NULL) == WUI_TK_OK);
+    assert(wui_tk_font_get_settings(session, &got) == WUI_TK_OK);
     assert(strcmp(got.cell_family, WUI_TK_FONT_DEFAULT_FAMILY) == 0);
     assert(got.hinting == WUI_TK_FONT_HINT_AUTO);
 }
@@ -276,11 +283,12 @@ static bool test_scratch_dir(char *out, size_t cap) {
     return true;
 }
 
-static void test_attach_dir(void) {
-    assert(wui_tk_font_attach_dir(NULL) == WUI_TK_ERR_INVALID_ARG);
-    assert(wui_tk_font_attach_dir("") == WUI_TK_ERR_INVALID_ARG);
-    assert(wui_tk_font_attach_dir("/nonexistent/wui_tk/missing-dir") == WUI_TK_ERR_IO);
-    assert(wui_tk_font_shared_system_peek() == NULL);
+static void test_attach_dir(wui_tk_font_session *session) {
+    assert(wui_tk_font_attach_dir(NULL, "/tmp") == WUI_TK_ERR_INVALID_ARG);
+    assert(wui_tk_font_attach_dir(session, NULL) == WUI_TK_ERR_INVALID_ARG);
+    assert(wui_tk_font_attach_dir(session, "") == WUI_TK_ERR_INVALID_ARG);
+    assert(wui_tk_font_attach_dir(session, "/nonexistent/wui_tk/missing-dir") == WUI_TK_ERR_IO);
+    assert(wui_tk_font_shared_system_peek(session) == NULL);
 
     const char *dir = fixture_dir();
     if (!dir) {
@@ -291,12 +299,12 @@ static void test_attach_dir(void) {
     /* The configured family is unavailable until the fixture directory is attached,
      * so the stack measures a fallback family first. The size is applied before the
      * family, so the metrics difference isolates the family change. */
-    assert(wui_tk_font_set_settings(&(wui_tk_font_settings){
+    assert(wui_tk_font_set_settings(session, &(wui_tk_font_settings){
                .cell_size_pt = 12,
                .hinting = WUI_TK_FONT_HINT_SLIGHT,
                .antialias = WUI_TK_FONT_AA_GRAYSCALE,
            }) == WUI_TK_OK);
-    assert(wui_tk_font_set_settings(&(wui_tk_font_settings){
+    assert(wui_tk_font_set_settings(session, &(wui_tk_font_settings){
                .cell_family = "lucide",
                .cell_size_pt = 12,
                .hinting = WUI_TK_FONT_HINT_SLIGHT,
@@ -304,16 +312,16 @@ static void test_attach_dir(void) {
            }) == WUI_TK_OK);
     wui_tk_cell_metrics before = wui_tk_font_thread_cell_metrics();
     wui_tk_font_family_list *families_before = NULL;
-    assert(wui_tk_font_new_family_list(&families_before) == WUI_TK_OK);
+    assert(wui_tk_font_new_family_list(session, &families_before) == WUI_TK_OK);
 
-    uint64_t epoch = epoch_now();
-    assert(wui_tk_font_attach_dir(dir) == WUI_TK_OK);
-    assert(wui_tk_font_shared_system_peek() == NULL);
-    assert(epoch_now() > epoch);
+    uint64_t epoch = epoch_now(session);
+    assert(wui_tk_font_attach_dir(session, dir) == WUI_TK_OK);
+    assert(wui_tk_font_shared_system_peek(session) == NULL);
+    assert(epoch_now(session) > epoch);
 
     /* Enumeration sees the attached families before any metrics query. */
     wui_tk_font_family_list *families_after = NULL;
-    assert(wui_tk_font_new_family_list(&families_after) == WUI_TK_OK);
+    assert(wui_tk_font_new_family_list(session, &families_after) == WUI_TK_OK);
     const char *added = NULL;
     for (size_t i = 0u; i < families_after->count && !added; i++) {
         if (!list_contains(families_before, families_after->names[i])) {
@@ -333,7 +341,7 @@ static void test_attach_dir(void) {
            before.cell_w, before.cell_h, after.cell_w, after.cell_h);
     assert(after.cell_w != before.cell_w || after.cell_h != before.cell_h ||
            after.baseline != before.baseline);
-    wui_tk_font_instance *fi = wui_tk_font_instance_acquire(&(wui_tk_font_instance_desc){0});
+    wui_tk_font_instance *fi = wui_tk_font_instance_acquire(session, &(wui_tk_font_instance_desc){0});
     assert(fi);
     const wui_tk_cell_metrics *m = wui_tk_font_instance_metrics(fi);
     assert(m->cell_w == after.cell_w && m->cell_h == after.cell_h);
@@ -343,25 +351,25 @@ static void test_attach_dir(void) {
      * and changes nothing. */
     char empty[PATH_MAX];
     if (test_scratch_dir(empty, sizeof empty)) {
-        epoch = epoch_now();
-        assert(wui_tk_font_attach_dir(empty) == WUI_TK_OK);
-        assert(wui_tk_font_shared_system_peek() == NULL);
-        assert(epoch_now() == epoch);
+        epoch = epoch_now(session);
+        assert(wui_tk_font_attach_dir(session, empty) == WUI_TK_OK);
+        assert(wui_tk_font_shared_system_peek(session) == NULL);
+        assert(epoch_now(session) == epoch);
         assert(rmdir(empty) == 0);
     } else {
         printf("test_font_public: no writable directory for the empty attachment check; skipping\n");
     }
 
     /* Repeating an attachment registers no duplicate faces and changes nothing. */
-    epoch = epoch_now();
-    assert(wui_tk_font_attach_dir(dir) == WUI_TK_OK);
-    assert(wui_tk_font_shared_system_peek() == NULL);
-    assert(epoch_now() == epoch);
+    epoch = epoch_now(session);
+    assert(wui_tk_font_attach_dir(session, dir) == WUI_TK_OK);
+    assert(wui_tk_font_shared_system_peek(session) == NULL);
+    assert(epoch_now(session) == epoch);
 
-    assert(wui_tk_font_set_settings(NULL) == WUI_TK_OK);
+    assert(wui_tk_font_set_settings(session, NULL) == WUI_TK_OK);
 }
 
-static void test_settings_alloc_failure(void) {
+static void test_settings_alloc_failure(wui_tk_font_session *session) {
     const wui_tk_font_settings base = {
         .cell_family = "DejaVu Sans",
         .cell_size_pt = 12,
@@ -369,7 +377,7 @@ static void test_settings_alloc_failure(void) {
         .antialias = WUI_TK_FONT_AA_GRAYSCALE,
         .smoothing = true,
     };
-    assert(wui_tk_font_set_settings(&base) == WUI_TK_OK);
+    assert(wui_tk_font_set_settings(session, &base) == WUI_TK_OK);
 
     /* The staged family copy fails, so the combined family and size update fails
      * before any configuration or cache invalidation happens. */
@@ -379,31 +387,33 @@ static void test_settings_alloc_failure(void) {
         .hinting = WUI_TK_FONT_HINT_FULL,
         .antialias = WUI_TK_FONT_AA_RGB,
     };
-    uint64_t epoch = epoch_now();
-    wui_tk_font_test_stage_family_fail(1);
-    assert(wui_tk_font_set_settings(&want) == WUI_TK_ERR_OUT_OF_MEMORY);
-    wui_tk_font_test_stage_family_fail(-1);
-    assert(epoch_now() == epoch);
+    uint64_t epoch = epoch_now(session);
+    wui_tk_font_test_stage_family_fail(session, 1);
+    assert(wui_tk_font_set_settings(session, &want) == WUI_TK_ERR_OUT_OF_MEMORY);
+    wui_tk_font_test_stage_family_fail(session, -1);
+    assert(epoch_now(session) == epoch);
     wui_tk_font_settings got;
-    assert(wui_tk_font_get_settings(&got) == WUI_TK_OK);
+    assert(wui_tk_font_get_settings(session, &got) == WUI_TK_OK);
     assert(strcmp(got.cell_family, "DejaVu Sans") == 0);
     assert(got.cell_size_pt == 12);
     assert(got.hinting == WUI_TK_FONT_HINT_SLIGHT);
     assert(got.antialias == WUI_TK_FONT_AA_GRAYSCALE);
     assert(got.smoothing);
 
-    assert(wui_tk_font_set_settings(&want) == WUI_TK_OK);
-    assert(epoch_now() > epoch);
-    assert(wui_tk_font_get_settings(&got) == WUI_TK_OK);
+    assert(wui_tk_font_set_settings(session, &want) == WUI_TK_OK);
+    assert(epoch_now(session) > epoch);
+    assert(wui_tk_font_get_settings(session, &got) == WUI_TK_OK);
     assert(strcmp(got.cell_family, "Another Family") == 0);
     assert(got.cell_size_pt == 14);
-    assert(wui_tk_font_set_settings(NULL) == WUI_TK_OK);
+    assert(wui_tk_font_set_settings(session, NULL) == WUI_TK_OK);
 }
 
-static void test_family_list(void) {
-    assert(wui_tk_font_new_family_list(NULL) == WUI_TK_ERR_INVALID_ARG);
+static void test_family_list(wui_tk_font_session *session) {
+    assert(wui_tk_font_new_family_list(NULL, NULL) == WUI_TK_ERR_INVALID_ARG);
+    assert(wui_tk_font_new_family_list(session, NULL) == WUI_TK_ERR_INVALID_ARG);
     wui_tk_font_family_list *list = NULL;
-    assert(wui_tk_font_new_family_list(&list) == WUI_TK_OK);
+    assert(wui_tk_font_new_family_list(NULL, &list) == WUI_TK_ERR_INVALID_ARG);
+    assert(wui_tk_font_new_family_list(session, &list) == WUI_TK_OK);
     assert(list);
     if (list->count == 0u) {
         printf("test_font_public: no installed families enumerated; skipping order checks\n");
@@ -421,58 +431,62 @@ static void test_family_list(void) {
     wui_tk_font_done_family_list(NULL);
 }
 
-static void test_attach_validation(void) {
+static void test_attach_validation(wui_tk_font_session *session) {
     static const unsigned char junk[64] = { 0 };
     const wui_tk_codepoint_range *no_ranges = NULL;
-    assert(wui_tk_font_attach_file(NULL, NULL) == WUI_TK_ERR_INVALID_ARG);
-    assert(wui_tk_font_attach_file("", NULL) == WUI_TK_ERR_INVALID_ARG);
-    assert(wui_tk_font_attach_file("/nonexistent/wui_tk/missing.ttf", NULL) == WUI_TK_ERR_IO);
-    assert(wui_tk_font_attach_file("/nonexistent/wui_tk/missing.ttf",
+    uint64_t epoch = 0u;
+    assert(wui_tk_font_attach_file(NULL, "/nonexistent/wui_tk/missing.ttf", NULL) == WUI_TK_ERR_INVALID_ARG);
+    assert(wui_tk_font_attach_file(session, NULL, NULL) == WUI_TK_ERR_INVALID_ARG);
+    assert(wui_tk_font_attach_file(session, "", NULL) == WUI_TK_ERR_INVALID_ARG);
+    assert(wui_tk_font_attach_file(session, "/nonexistent/wui_tk/missing.ttf", NULL) == WUI_TK_ERR_IO);
+    assert(wui_tk_font_attach_file(session, "/nonexistent/wui_tk/missing.ttf",
                                    &(wui_tk_font_attach_args){ .role = (wui_tk_font_role)99 }) ==
            WUI_TK_ERR_INVALID_ARG);
-    assert(wui_tk_font_attach_file("/nonexistent/wui_tk/missing.ttf",
+    assert(wui_tk_font_attach_file(session, "/nonexistent/wui_tk/missing.ttf",
                                    &(wui_tk_font_attach_args){ .face_index = -1 }) ==
            WUI_TK_ERR_INVALID_ARG);
-    assert(wui_tk_font_attach_file("/nonexistent/wui_tk/missing.ttf",
+    assert(wui_tk_font_attach_file(session, "/nonexistent/wui_tk/missing.ttf",
                                    &(wui_tk_font_attach_args){ .flags = 1u << 5 }) ==
            WUI_TK_ERR_INVALID_ARG);
-    assert(wui_tk_font_attach_file("/nonexistent/wui_tk/missing.ttf",
+    assert(wui_tk_font_attach_file(session, "/nonexistent/wui_tk/missing.ttf",
                                    &(wui_tk_font_attach_args){
                                        .exclude_ranges = no_ranges,
                                        .exclude_range_count = 1u,
                                    }) == WUI_TK_ERR_INVALID_ARG);
-    assert(wui_tk_font_attach_memory(NULL, sizeof junk, NULL) == WUI_TK_ERR_INVALID_ARG);
-    assert(wui_tk_font_attach_memory(junk, 0u, NULL) == WUI_TK_ERR_INVALID_ARG);
-    assert(wui_tk_font_attach_memory(junk, sizeof junk, NULL) == WUI_TK_ERR_VALIDATION);
-    assert(wui_tk_font_get_epoch(NULL) == WUI_TK_ERR_INVALID_ARG);
+    assert(wui_tk_font_attach_memory(NULL, junk, sizeof junk, NULL) == WUI_TK_ERR_INVALID_ARG);
+    assert(wui_tk_font_attach_memory(session, NULL, sizeof junk, NULL) == WUI_TK_ERR_INVALID_ARG);
+    assert(wui_tk_font_attach_memory(session, junk, 0u, NULL) == WUI_TK_ERR_INVALID_ARG);
+    assert(wui_tk_font_attach_memory(session, junk, sizeof junk, NULL) == WUI_TK_ERR_VALIDATION);
+    assert(wui_tk_font_get_epoch(NULL, &epoch) == WUI_TK_ERR_INVALID_ARG);
+    assert(wui_tk_font_get_epoch(session, NULL) == WUI_TK_ERR_INVALID_ARG);
 }
 
-/* Returns the memory font buffer, which must outlive wui_tk_font_done(). */
-static unsigned char *test_attach_file_and_memory(void) {
+/* Returns the memory font buffer, which must outlive wui_tk_font_done_session(). */
+static unsigned char *test_attach_file_and_memory(wui_tk_font_session *session) {
     const char *ttf = system_ttf();
     if (!ttf) {
         printf("test_font_public: no system TrueType file found; skipping attach checks\n");
         return NULL;
     }
-    uint64_t epoch = epoch_now();
-    assert(wui_tk_font_attach_file(ttf, NULL) == WUI_TK_OK);
-    assert(wui_tk_font_has_face(wui_tk_font_shared_system(), WUI_TK_FONT_REGULAR));
-    assert(epoch_now() > epoch);
+    uint64_t epoch = epoch_now(session);
+    assert(wui_tk_font_attach_file(session, ttf, NULL) == WUI_TK_OK);
+    assert(wui_tk_font_has_face(wui_tk_font_shared_system(session), WUI_TK_FONT_REGULAR));
+    assert(epoch_now(session) > epoch);
 
     size_t len = 0u;
     unsigned char *bytes = read_file(ttf, &len);
-    epoch = epoch_now();
+    epoch = epoch_now(session);
     const wui_tk_font_attach_args bold = {
         .role = WUI_TK_FONT_BOLD,
         .flags = WUI_TK_FONT_ATTACH_MERGE,
     };
-    assert(wui_tk_font_attach_memory(bytes, len, &bold) == WUI_TK_OK);
-    assert(wui_tk_font_has_face(wui_tk_font_shared_system(), WUI_TK_FONT_BOLD));
-    assert(epoch_now() > epoch);
+    assert(wui_tk_font_attach_memory(session, bytes, len, &bold) == WUI_TK_OK);
+    assert(wui_tk_font_has_face(wui_tk_font_shared_system(session), WUI_TK_FONT_BOLD));
+    assert(epoch_now(session) > epoch);
     return bytes;
 }
 
-static void test_attach_registers_family(void) {
+static void test_attach_registers_family(wui_tk_font_session *session) {
     const char *path = getenv("WUI_TK_TEST_UNINSTALLED_TTF");
     if (!path || path[0] == '\0') {
         printf("test_font_public: WUI_TK_TEST_UNINSTALLED_TTF unset; skipping family registration\n");
@@ -481,23 +495,24 @@ static void test_attach_registers_family(void) {
     /* The directory test registers the fixture family first, so the file attachment
      * only has to keep the family enumerable. */
     const wui_tk_font_attach_args merge = { .flags = WUI_TK_FONT_ATTACH_MERGE };
-    assert(wui_tk_font_attach_file(path, &merge) == WUI_TK_OK);
+    assert(wui_tk_font_attach_file(session, path, &merge) == WUI_TK_OK);
     if (!fixture_family[0]) {
         printf("test_font_public: fixture family unknown; skipping enumeration check\n");
         return;
     }
     wui_tk_font_family_list *after = NULL;
-    assert(wui_tk_font_new_family_list(&after) == WUI_TK_OK);
+    assert(wui_tk_font_new_family_list(session, &after) == WUI_TK_OK);
     assert(list_contains(after, fixture_family));
     wui_tk_font_done_family_list(after);
 }
 
-static void test_shared_begin_frame(void) {
-    wui_tk_font_begin_frame(2.0f);
-    wui_tk_font_system *sys = wui_tk_font_shared_system();
+static void test_shared_begin_frame(wui_tk_font_session *session) {
+    wui_tk_font_begin_frame(NULL, 2.0f);
+    wui_tk_font_begin_frame(session, 2.0f);
+    wui_tk_font_system *sys = wui_tk_font_shared_system(session);
     assert(sys);
     assert(wui_tk_font_system_get_dpr(sys) == 2.0f);
-    wui_tk_font_begin_frame(0.0f);
+    wui_tk_font_begin_frame(session, 0.0f);
     assert(wui_tk_font_system_get_dpr(sys) == 2.0f);
 
     /* Creation does not start a background system-font scan automatically. */
@@ -505,21 +520,22 @@ static void test_shared_begin_frame(void) {
     assert(!wui_tk_font_system_scan_is_ready(sys));
     assert(atomic_load(&wake_calls) == 0);
 
-    /* Explicit opt-in scan invokes the registered shared wake function once complete. */
+    /* Explicit opt-in scan invokes the registered session wake function once complete. */
     wui_tk_font_start_system_scan(sys, NULL, NULL);
     for (int i = 0; i < 1000 && atomic_load(&wake_calls) == 0; i++) {
         thrd_sleep(&(struct timespec){ .tv_nsec = 10 * 1000 * 1000 }, NULL);
     }
     assert(atomic_load(&wake_calls) == 1);
     assert(wui_tk_font_system_scan_is_ready(sys));
-    wui_tk_font_begin_frame(1.0f);
+    wui_tk_font_begin_frame(session, 1.0f);
     assert(wui_tk_font_system_get_dpr(sys) == 1.0f);
 }
 
 /* Ends one session that attached a directory and configured settings, then checks
- * what the next session keeps and what it drops, including epoch monotonicity and
- * teardown cleanliness across repeated sessions. */
-static void test_repeated_sessions(void) {
+ * that a newly created session starts with default settings, an empty grapheme table,
+ * and no attached families. */
+static void test_repeated_sessions(wui_tk_font_session **session_slot) {
+    wui_tk_font_session *first = *session_slot;
     const char *dir = fixture_dir();
     const wui_tk_font_settings keep = {
         .cell_family = "DejaVu Sans",
@@ -527,49 +543,46 @@ static void test_repeated_sessions(void) {
         .hinting = WUI_TK_FONT_HINT_SLIGHT,
         .antialias = WUI_TK_FONT_AA_GRAYSCALE,
     };
-    assert(wui_tk_font_set_settings(&keep) == WUI_TK_OK);
+    assert(wui_tk_font_set_settings(first, &keep) == WUI_TK_OK);
     uint32_t seq[2] = { 'a', 0x0301u };
-    uint32_t id = wui_tk_glyph_intern(seq, 2);
+    uint32_t id = wui_tk_glyph_intern(first, seq, 2);
     assert(wui_tk_grapheme_is_handle(id));
 
-    uint64_t epoch = epoch_now();
-    wui_tk_font_done();
-    assert(epoch_now() >= epoch);
+    wui_tk_font_done_session(first);
+    *session_slot = NULL;
 
-    /* Configured settings carry into the next session, while a grapheme ID of the
-     * ended session no longer expands to its sequence. */
+    wui_tk_font_session *next = NULL;
+    assert(wui_tk_font_new_session(&next) == WUI_TK_OK);
+
+    /* A fresh session starts with default settings and an empty grapheme table. */
     wui_tk_font_settings got;
-    assert(wui_tk_font_get_settings(&got) == WUI_TK_OK);
-    assert(strcmp(got.cell_family, "DejaVu Sans") == 0);
-    assert(got.cell_size_pt == 11);
+    assert(wui_tk_font_get_settings(next, &got) == WUI_TK_OK);
+    assert(strcmp(got.cell_family, WUI_TK_FONT_DEFAULT_FAMILY) == 0);
+    assert(got.cell_size_pt == WUI_TK_FONT_DEFAULT_SIZE_PT);
     uint32_t out[8] = { 0 };
-    assert(wui_tk_glyph_intern_expand(id, out, 8) == 1);
+    assert(wui_tk_glyph_intern_expand(next, id, out, 8) == 1);
     assert(out[0] == 0xFFFDu);
 
     if (dir && fixture_family[0]) {
         /* The next session starts without the attached families. */
-        assert(wui_tk_cell_font_init());
+        assert(wui_tk_cell_font_init(next));
         wui_tk_font_family_list *list = NULL;
-        assert(wui_tk_font_new_family_list(&list) == WUI_TK_OK);
+        assert(wui_tk_font_new_family_list(next, &list) == WUI_TK_OK);
         assert(!list_contains(list, fixture_family));
         wui_tk_font_done_family_list(list);
 
-        /* Attaching again works, and repeated teardowns stay clean. */
-        assert(wui_tk_font_attach_dir(dir) == WUI_TK_OK);
+        /* Attaching again works, and teardown stays clean. */
+        assert(wui_tk_font_attach_dir(next, dir) == WUI_TK_OK);
         list = NULL;
-        assert(wui_tk_font_new_family_list(&list) == WUI_TK_OK);
+        assert(wui_tk_font_new_family_list(next, &list) == WUI_TK_OK);
         assert(list_contains(list, fixture_family));
         wui_tk_font_done_family_list(list);
     } else {
-        assert(wui_tk_cell_font_init());
+        assert(wui_tk_cell_font_init(next));
         printf("test_font_public: no fixture directory attached; skipping re-attachment\n");
     }
 
-    epoch = epoch_now();
-    wui_tk_font_done();
-    assert(epoch_now() >= epoch);
-    wui_tk_font_done();
-    assert(epoch_now() >= epoch);
+    wui_tk_font_done_session(next);
 }
 
 #if defined(__linux__) && !defined(WUI_TK_USE_CORETEXT) && !defined(WUI_TK_USE_DIRECTWRITE) && \
@@ -592,14 +605,16 @@ static bool proc_maps_contains(const char *needle) {
 }
 #endif
 
-/* Verifies two full Fontconfig sessions reopen cleanly after wui_tk_font_done()
+/* Verifies two full Fontconfig sessions reopen cleanly after wui_tk_font_done_session()
  * and unmap libfontconfig.so on Linux once all Fontconfig references drop to zero. */
 static void test_fc_dlclose_and_reopen(void) {
     size_t first_count = 0u;
     for (int cycle = 0; cycle < 2; cycle++) {
-        assert(wui_tk_cell_font_init());
+        wui_tk_font_session *s = NULL;
+        assert(wui_tk_font_new_session(&s) == WUI_TK_OK);
+        assert(wui_tk_cell_font_init(s));
         wui_tk_font_family_list *list = NULL;
-        assert(wui_tk_font_new_family_list(&list) == WUI_TK_OK);
+        assert(wui_tk_font_new_family_list(s, &list) == WUI_TK_OK);
         assert(list != NULL);
         if (cycle == 0) {
             first_count = list->count;
@@ -608,7 +623,7 @@ static void test_fc_dlclose_and_reopen(void) {
         }
         wui_tk_font_done_family_list(list);
 
-        wui_tk_font_done();
+        wui_tk_font_done_session(s);
 #if defined(__linux__) && !defined(WUI_TK_USE_CORETEXT) && !defined(WUI_TK_USE_DIRECTWRITE) && \
     !defined(__SANITIZE_ADDRESS__)
         assert(!proc_maps_contains("libfontconfig.so"));
@@ -619,27 +634,25 @@ static void test_fc_dlclose_and_reopen(void) {
 int main(int argc, char **argv) {
     (void)argc;
     test_argv0 = argv && argv[0] ? argv[0] : NULL;
-    /* Registered before creating the shared font system so an opt-in scan invokes count_wake. */
-    wui_tk_font_shared_set_wake(count_wake);
     test_done_before_init();
-    assert(wui_tk_cell_font_init());
-    test_settings_round_trip();
+
+    wui_tk_font_session *session = NULL;
+    assert(wui_tk_font_new_session(&session) == WUI_TK_OK);
+    /* Registered before creating the role font system so an opt-in scan invokes count_wake. */
+    wui_tk_font_shared_set_wake(session, count_wake);
+    assert(wui_tk_cell_font_init(session));
+    test_settings_round_trip(session);
     test_raster_modes();
-    test_attach_dir();
-    test_settings_alloc_failure();
-    test_family_list();
-    test_attach_validation();
-    unsigned char *memory_font = test_attach_file_and_memory();
-    test_attach_registers_family();
-    test_shared_begin_frame();
-    test_repeated_sessions();
+    test_attach_dir(session);
+    test_settings_alloc_failure(session);
+    test_family_list(session);
+    test_attach_validation(session);
+    unsigned char *memory_font = test_attach_file_and_memory(session);
+    test_attach_registers_family(session);
+    test_shared_begin_frame(session);
+    test_repeated_sessions(&session);
     test_fc_dlclose_and_reopen();
 
-    /* The epoch never decreases, even though the final teardown destroys the shared
-     * font system. */
-    uint64_t before_shutdown = epoch_now();
-    wui_tk_font_done();
-    assert(epoch_now() >= before_shutdown);
     free(memory_font);
     printf("test_font_public: all assertions passed\n");
     return 0;

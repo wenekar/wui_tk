@@ -2,7 +2,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "wui_tk/font.h"
 #include "wui_tk/host_yasl.h"
 #include "wui_tk/host_yasl_testing.h"
 #include "wui_tk/input.h"
@@ -215,7 +214,6 @@ static void popup_shadow_press_test(void)
     wui_tk_yasl_window_test_close_fake_popup(w);
     wui_tk_widget_destroy(&root);
     destroy_window(w, &in);
-    wui_tk_font_done();
 }
 
 int main(void)

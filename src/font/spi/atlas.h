@@ -3,6 +3,7 @@
 #ifndef WUI_TK_FONT_SPI_ATLAS_H
 #define WUI_TK_FONT_SPI_ATLAS_H
 
+#include "wui_tk/font.h"
 #include "wui_tk/geom.h"
 #include "wui_tk/types.h"
 
@@ -39,8 +40,9 @@ typedef struct wui_tk_glyph_atlas {
     uint32_t rgba8_dirty_flags;
 } wui_tk_glyph_atlas;
 
-/* Returns the shared font system without creating it, or NULL when it does not exist. */
-wui_tk_font_system *wui_tk_font_shared_system_peek(void);
+/* Returns the role-based font system of session without creating it, or NULL when session is
+ * NULL or its role-based font system does not exist. */
+wui_tk_font_system *wui_tk_font_shared_system_peek(const wui_tk_font_session *session);
 
 /* Fills *out_atlas with current R8/RGBA8 glyph atlas dimensions, pixel pointers, and dirty rect. */
 wui_tk_status wui_tk_font_get_atlas(

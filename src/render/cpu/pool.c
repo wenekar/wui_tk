@@ -23,8 +23,9 @@ struct wui_tk_pool {
     int workers;
 };
 
-struct wui_tk_pool *wui_tk_pool_create(int workers) {
+struct wui_tk_pool *wui_tk_pool_create(int workers, wui_tk_font_session *fonts) {
     (void)workers;
+    (void)fonts;
     return (struct wui_tk_pool *)calloc(1, sizeof(struct wui_tk_pool));
 }
 
@@ -106,6 +107,7 @@ struct wui_tk_pool {
     _Atomic int grain;
     uint64_t job;
     int workers;
+    wui_tk_font_session *fonts;
     wui_tk_pool_each_fn each_fn;
     void *each_ctx;
 #ifndef WUI_TK_POOL_FUTEX
@@ -245,7 +247,7 @@ static int drain(struct wui_tk_pool *p, int id, uint64_t *job, int *n) {
     if (job && *job != p->job) {
         *job = p->job;
         wui_tk_glyph_cache_flush_deferred();
-        (void)wui_tk_font_thread_attach();
+        (void)wui_tk_font_thread_attach(p->fonts);
     }
     const int total = p->n;
     const int job_grain = p->job_grain;
@@ -303,7 +305,7 @@ static void wait_ready(struct wui_tk_pool *p, int n) {
 static void *worker_main(void *arg) {
     struct wui_tk_pool_thread *t = (struct wui_tk_pool_thread *)arg;
     struct wui_tk_pool *p = t->pool;
-    (void)wui_tk_font_thread_attach();
+    (void)wui_tk_font_thread_attach(p->fonts);
     worker_ready(p);
     uint32_t seen = 0;
     uint64_t job = 0, each = 0;
@@ -394,7 +396,7 @@ void wui_tk_pool_each(struct wui_tk_pool *p, wui_tk_pool_each_fn fn, void *ctx) 
     wait_done(p, p->workers);
 }
 
-struct wui_tk_pool *wui_tk_pool_create(int workers) {
+struct wui_tk_pool *wui_tk_pool_create(int workers, wui_tk_font_session *fonts) {
     if (workers < 0) {
         workers = 0;
     }
@@ -407,6 +409,7 @@ struct wui_tk_pool *wui_tk_pool_create(int workers) {
         return NULL;
     }
     memset(p, 0, size);
+    p->fonts = fonts;
 #ifndef WUI_TK_POOL_FUTEX
     if (pthread_mutex_init(&p->mu, NULL) != 0) {
         free(p);

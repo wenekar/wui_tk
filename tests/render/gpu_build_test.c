@@ -21,8 +21,8 @@ static const struct wui_tk_gpu_glyph_inst *ui_glyph(
         s->data + (size_t)i * sizeof(struct wui_tk_gpu_glyph_inst));
 }
 
-static void text_scene(wui_tk_scene *s, wui_tk_rect2i box, const char *text) {
-    wui_tk_font_instance *fi = wui_tk_grid_font_resolve(NULL);
+static void text_scene(wui_tk_font_session *fonts, wui_tk_scene *s, wui_tk_rect2i box, const char *text) {
+    wui_tk_font_instance *fi = wui_tk_grid_font_resolve(fonts, NULL);
     assert(fi);
     const wui_tk_cell_metrics *m = wui_tk_font_instance_metrics(fi);
     *s = (wui_tk_scene){0};
@@ -35,9 +35,9 @@ static void text_scene(wui_tk_scene *s, wui_tk_rect2i box, const char *text) {
                wui_tk_rgba(255, 255, 255, 255), wui_tk_cstr(text)) == WUI_TK_OK);
 }
 
-static void test_scene_kinds_build(void) {
+static void test_scene_kinds_build(wui_tk_font_session *fonts) {
     wui_tk_scene scene = {0};
-    text_scene(&scene, wui_tk_rect2i_make(8, 6, 40, 12), "Ag");
+    text_scene(fonts, &scene, wui_tk_rect2i_make(8, 6, 40, 12), "Ag");
     assert(wui_tk_scene_add_shadow_px(
                &scene, wui_tk_rect2i_make(60, 20, 40, 30), 6, 10,
                wui_tk_rgba(0, 0, 0, 128)) == WUI_TK_OK);
@@ -52,6 +52,7 @@ static void test_scene_kinds_build(void) {
     struct wui_tk_gpu_build b = {0};
     assert(wui_tk_gpu_build_init(&b));
     wui_tk_gpu_grid_frame frame = {
+        .fonts = fonts,
         .ui = &scene,
         .ui_font = {0},
     };
@@ -67,7 +68,7 @@ static void test_scene_kinds_build(void) {
     puts("PASS: a GPU grid frame with text, shadow, and image builds");
 }
 
-static void test_float_rect_still_fails(void) {
+static void test_float_rect_still_fails(wui_tk_font_session *fonts) {
     wui_tk_scene scene = {0};
     assert(wui_tk_scene_add_rect_f_px(
                &scene, wui_tk_rect2f_make(4.0f, 4.0f, 10.0f, 10.0f), NULL) == WUI_TK_OK);
@@ -75,6 +76,7 @@ static void test_float_rect_still_fails(void) {
     struct wui_tk_gpu_build b = {0};
     assert(wui_tk_gpu_build_init(&b));
     wui_tk_gpu_grid_frame frame = {
+        .fonts = fonts,
         .ui = &scene,
         .ui_font = {0},
     };
@@ -84,11 +86,11 @@ static void test_float_rect_still_fails(void) {
     puts("PASS: float rect falls back cleanly from GPU grid build");
 }
 
-static void test_text_rows(void) {
+static void test_text_rows(wui_tk_font_session *fonts) {
     const wui_tk_rect2i box = wui_tk_rect2i_make(4, 9, 40, 16);
     wui_tk_scene scene = {0};
-    text_scene(&scene, box, "H");
-    wui_tk_font_instance *fi = wui_tk_grid_font_resolve(NULL);
+    text_scene(fonts, &scene, box, "H");
+    wui_tk_font_instance *fi = wui_tk_grid_font_resolve(fonts, NULL);
     assert(fi);
     const wui_tk_glyph *g = wui_tk_glyph_cache_fetch(fi, 'H', 0u);
     assert(g != NULL);
@@ -97,6 +99,7 @@ static void test_text_rows(void) {
     struct wui_tk_gpu_build b = {0};
     assert(wui_tk_gpu_build_init(&b));
     wui_tk_gpu_grid_frame frame = {
+        .fonts = fonts,
         .ui = &scene,
         .ui_font = {0},
     };
@@ -144,12 +147,14 @@ static void test_pixels_rects_and_pack(void) {
 
 int main(void) {
     wui_tk_srgb_build_luts();
-    assert(wui_tk_cell_font_init());
-    assert(wui_tk_font_instance_default() != NULL);
-    test_scene_kinds_build();
-    test_float_rect_still_fails();
-    test_text_rows();
+    wui_tk_font_session *fonts = NULL;
+    assert(wui_tk_font_new_session(&fonts) == WUI_TK_OK);
+    assert(wui_tk_cell_font_init(fonts));
+    assert(wui_tk_font_instance_default(fonts) != NULL);
+    test_scene_kinds_build(fonts);
+    test_float_rect_still_fails(fonts);
+    test_text_rows(fonts);
     test_pixels_rects_and_pack();
-    wui_tk_cell_font_shutdown();
+    wui_tk_font_done_session(fonts);
     return 0;
 }

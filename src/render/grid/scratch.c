@@ -10,8 +10,13 @@
 #include "render/internal/grid_walk.h"
 
 #include <stdatomic.h>
+#include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifndef _WIN32
+#  include <pthread.h>
+#endif
 
 static _Thread_local uint32_t *g_scratch_words = NULL;
 static _Thread_local int32_t g_scratch_cap = 0;
@@ -21,6 +26,44 @@ static _Thread_local int32_t g_row_cap = 0;
 /* Test hook: how many more row-buffer growths fail. Zero or less disables it. */
 static _Atomic int row_test_alloc_fail;
 
+#ifndef _WIN32
+static pthread_once_t g_scratch_tls_once = PTHREAD_ONCE_INIT;
+static pthread_key_t g_scratch_tls_key;
+static bool g_scratch_tls_ready;
+static _Thread_local bool g_scratch_tls_registered;
+
+static void scratch_tls_destructor(void *ptr) {
+    (void)ptr;
+    g_scratch_tls_registered = false;
+    wui_tk_grid_thread_scratch_release();
+}
+
+static void scratch_tls_key_init(void) {
+    g_scratch_tls_ready = (pthread_key_create(&g_scratch_tls_key, scratch_tls_destructor) == 0);
+}
+
+static void scratch_tls_register(void) {
+    if (WUI_TK_EXPECT(g_scratch_tls_registered, 1)) {
+        return;
+    }
+    (void)pthread_once(&g_scratch_tls_once, scratch_tls_key_init);
+    if (g_scratch_tls_ready &&
+        pthread_setspecific(g_scratch_tls_key, &g_scratch_tls_registered) == 0) {
+        g_scratch_tls_registered = true;
+    }
+}
+
+static void scratch_tls_unregister(void) {
+    if (g_scratch_tls_registered) {
+        (void)pthread_setspecific(g_scratch_tls_key, NULL);
+        g_scratch_tls_registered = false;
+    }
+}
+#else
+static void scratch_tls_register(void) {}
+static void scratch_tls_unregister(void) {}
+#endif
+
 void wui_tk_grid_thread_scratch_release(void) {
     free(g_scratch_words);
     g_scratch_words = NULL;
@@ -28,6 +71,7 @@ void wui_tk_grid_thread_scratch_release(void) {
     free(g_row_cells);
     g_row_cells = NULL;
     g_row_cap = 0;
+    scratch_tls_unregister();
 }
 
 uint32_t *wui_tk_grid_thread_scratch(int32_t words) {
@@ -51,6 +95,7 @@ uint32_t *wui_tk_grid_thread_scratch(int32_t words) {
     free(g_scratch_words);
     g_scratch_words = p;
     g_scratch_cap = cap;
+    scratch_tls_register();
     return p;
 }
 
@@ -80,6 +125,7 @@ static wui_tk_grid_cell *thread_row_cells(int32_t cols) {
     free(g_row_cells);
     g_row_cells = p;
     g_row_cap = cap;
+    scratch_tls_register();
     return p;
 }
 

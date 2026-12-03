@@ -259,6 +259,16 @@ if system != 'windows'
         override_options: ['werror=true'],
     )
     test('wui_tk_font_public', test_font_public)
+
+    test_font_sessions = executable(
+        'wui_tk_test_font_sessions',
+        files('font/test_font_sessions.c'),
+        c_args: test_assert_args,
+        include_directories: threads_compat_inc,
+        dependencies: [wui_tk_dep],
+        override_options: ['werror=true'],
+    )
+    test('wui_tk_font_sessions', test_font_sessions)
 endif
 
 test_font_variant = executable(

@@ -1344,6 +1344,7 @@ wui_tk_font_system *wui_tk_font_system_create(const wui_tk_font_system_desc *des
         return NULL;
     }
     wui_tk_font_mutex_init(&sys->mutex);
+    sys->session = desc ? desc->session : NULL;
 
 #if defined(__APPLE__) && defined(WUI_TK_USE_CORETEXT)
     const wui_tk_font_backend *be = wui_tk_font_coretext_backend();

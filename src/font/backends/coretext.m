@@ -8,6 +8,7 @@
 
 #include "font/internal/backend.h"
 #include "font/internal/cell_font.h"
+#include "font/internal/session.h"
 #include "font/internal/shaping.h"
 
 #include <wui_tk/platform.h>
@@ -24,13 +25,60 @@
 
 static bool register_bundled_fonts(bool include_extras);
 
-/* Font URLs that this session registered through wui_tk_font_attach_dir(). The
- * teardown of the cell-font backend unregisters them again. Guarded by
- * attached_lock. */
-static CFMutableArrayRef attached_urls;
-static pthread_mutex_t attached_lock = PTHREAD_MUTEX_INITIALIZER;
+/* Process-level refcounted table for CoreText process-scoped font URL registrations. */
+struct ct_url_ref {
+    CFURLRef url;
+    uint32_t refcount;
+    bool owned_reg;
+};
+
+static pthread_mutex_t g_ct_url_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct ct_url_ref *g_ct_urls;
+static size_t g_ct_url_count;
+static size_t g_ct_url_cap;
+
+/* Per-session CoreText state, lazily heap-allocated on session->ct. */
+struct wui_tk_ct_session {
+    pthread_mutex_t attached_lock;
+    CFMutableArrayRef attached_urls;
+    _Atomic unsigned render_options;
+    bool observer_registered;
+};
+
+static struct wui_tk_ct_session *ct_session_get(const wui_tk_font_session *session) {
+    /* Cast away const for AppleClang C11/Objective-C <stdatomic.h> compatibility. */
+    return session
+        ? atomic_load_explicit((_Atomic(struct wui_tk_ct_session *) *)&session->ct,
+                               memory_order_acquire)
+        : NULL;
+}
+
+static struct wui_tk_ct_session *ct_session_ensure(wui_tk_font_session *session) {
+    if (!session) {
+        return NULL;
+    }
+    struct wui_tk_ct_session *ct = atomic_load_explicit(&session->ct, memory_order_acquire);
+    if (ct) {
+        return ct;
+    }
+    wui_tk_font_mutex_lock(&session->backend_mu);
+    ct = atomic_load_explicit(&session->ct, memory_order_relaxed);
+    if (!ct) {
+        ct = (struct wui_tk_ct_session *)calloc(1u, sizeof(*ct));
+        if (ct) {
+            pthread_mutex_init(&ct->attached_lock, NULL);
+            atomic_init(&ct->render_options, 0u);
+            atomic_store_explicit(&session->ct, ct, memory_order_release);
+        }
+    }
+    wui_tk_font_mutex_unlock(&session->backend_mu);
+    return ct;
+}
 
 static bool attached_urls_contain(CFMutableArrayRef list, CFURLRef url) {
+    if (!list) {
+        return false;
+    }
     for (CFIndex i = 0; i < CFArrayGetCount(list); i++) {
         if (CFEqual((CFURLRef)CFArrayGetValueAtIndex(list, i), url)) {
             return true;
@@ -39,7 +87,103 @@ static bool attached_urls_contain(CFMutableArrayRef list, CFURLRef url) {
     return false;
 }
 
-char **wui_tk_font_list_families(size_t *count) {
+static bool ct_global_url_retain(CFURLRef url) {
+    pthread_mutex_lock(&g_ct_url_mu);
+    for (size_t i = 0u; i < g_ct_url_count; i++) {
+        if (CFEqual(g_ct_urls[i].url, url)) {
+            g_ct_urls[i].refcount++;
+            pthread_mutex_unlock(&g_ct_url_mu);
+            return true;
+        }
+    }
+    CFErrorRef error = NULL;
+    bool ok = CTFontManagerRegisterFontsForURL(url, kCTFontManagerScopeProcess, &error);
+    bool owned_reg = ok;
+    if (!ok && error && CFErrorGetCode(error) == kCTFontManagerErrorAlreadyRegistered) {
+        ok = true;
+    }
+    if (error) {
+        CFRelease(error);
+    }
+    if (!ok) {
+        pthread_mutex_unlock(&g_ct_url_mu);
+        return false;
+    }
+    if (g_ct_url_count == g_ct_url_cap) {
+        size_t cap = g_ct_url_cap ? g_ct_url_cap * 2u : 16u;
+        struct ct_url_ref *grown = (struct ct_url_ref *)realloc(g_ct_urls, cap * sizeof(*grown));
+        if (!grown) {
+            if (owned_reg) {
+                CFErrorRef uerr = NULL;
+                CTFontManagerUnregisterFontsForURL(url, kCTFontManagerScopeProcess, &uerr);
+                if (uerr) CFRelease(uerr);
+            }
+            pthread_mutex_unlock(&g_ct_url_mu);
+            return false;
+        }
+        g_ct_urls = grown;
+        g_ct_url_cap = cap;
+    }
+    g_ct_urls[g_ct_url_count++] = (struct ct_url_ref){
+        .url = (CFURLRef)CFRetain(url),
+        .refcount = 1u,
+        .owned_reg = owned_reg
+    };
+    pthread_mutex_unlock(&g_ct_url_mu);
+    return true;
+}
+
+static void ct_global_url_release(CFURLRef url) {
+    pthread_mutex_lock(&g_ct_url_mu);
+    for (size_t i = 0u; i < g_ct_url_count; i++) {
+        if (CFEqual(g_ct_urls[i].url, url)) {
+            if (--g_ct_urls[i].refcount == 0u) {
+                if (g_ct_urls[i].owned_reg) {
+                    CFErrorRef error = NULL;
+                    CTFontManagerUnregisterFontsForURL(
+                        g_ct_urls[i].url, kCTFontManagerScopeProcess, &error);
+                    if (error) {
+                        CFRelease(error);
+                    }
+                }
+                CFRelease(g_ct_urls[i].url);
+                g_ct_urls[i] = g_ct_urls[--g_ct_url_count];
+                if (g_ct_url_count == 0u) {
+                    free(g_ct_urls);
+                    g_ct_urls = NULL;
+                    g_ct_url_cap = 0u;
+                }
+            }
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_ct_url_mu);
+}
+
+static bool ct_session_attach_url_locked(struct wui_tk_ct_session *ct, CFURLRef url,
+                                         bool *changed) {
+    if (attached_urls_contain(ct->attached_urls, url)) {
+        return true;
+    }
+    if (!ct_global_url_retain(url)) {
+        return false;
+    }
+    if (!ct->attached_urls) {
+        ct->attached_urls = CFArrayCreateMutable(kCFAllocatorDefault, 0, &kCFTypeArrayCallBacks);
+        if (!ct->attached_urls) {
+            ct_global_url_release(url);
+            return false;
+        }
+    }
+    CFArrayAppendValue(ct->attached_urls, url);
+    if (changed) {
+        *changed = true;
+    }
+    return true;
+}
+
+char **wui_tk_font_list_families(wui_tk_font_session *session, size_t *count) {
+    (void)session;
     if (!count) {
         return NULL;
     }
@@ -98,6 +242,7 @@ char **wui_tk_font_list_families(size_t *count) {
 enum { CT_CASCADE_MAX = 64 };
 
 struct wui_tk_cell_font_handle {
+    wui_tk_font_session *session;
     CTFontRef regular;
     CTFontRef italic;
     CTFontRef bold;
@@ -118,35 +263,45 @@ struct wui_tk_cell_font_handle {
 static _Atomic uint32_t ct_face_serial;
 
 enum { CT_NO_QUANTIZE = 1, CT_SMOOTH = 2, CT_MONO = 4 };
-static _Atomic unsigned ct_render_options;
 
-static void ct_set_render_options(unsigned mask, unsigned value) {
-    unsigned old = atomic_load_explicit(&ct_render_options, memory_order_relaxed);
+static unsigned ct_get_render_options(const wui_tk_font_session *session) {
+    struct wui_tk_ct_session *ct = ct_session_get(session);
+    return ct ? atomic_load_explicit(&ct->render_options, memory_order_relaxed) : 0u;
+}
+
+static void ct_set_render_options(wui_tk_font_session *session, unsigned mask, unsigned value) {
+    struct wui_tk_ct_session *ct = ct_session_ensure(session);
+    if (!ct) {
+        return;
+    }
+    unsigned old = atomic_load_explicit(&ct->render_options, memory_order_relaxed);
     unsigned next;
     do {
         next = (old & ~mask) | value;
         if (next == old) {
             return;
         }
-    } while (!atomic_compare_exchange_weak_explicit(&ct_render_options, &old, next,
+    } while (!atomic_compare_exchange_weak_explicit(&ct->render_options, &old, next,
                 memory_order_relaxed, memory_order_relaxed));
-    wui_tk_font_bump_generation();
+    wui_tk_font_bump_generation(session);
 }
 
-void wui_tk_font_global_set_hint_style(wui_tk_font_hint_style style) {
-    ct_set_render_options(CT_NO_QUANTIZE, style == WUI_TK_FONT_HINT_NONE ? CT_NO_QUANTIZE : 0u);
+void wui_tk_font_global_set_hint_style(wui_tk_font_session *session,
+                                       wui_tk_font_hint_style style) {
+    ct_set_render_options(session, CT_NO_QUANTIZE,
+                          style == WUI_TK_FONT_HINT_NONE ? CT_NO_QUANTIZE : 0u);
 }
 
-void wui_tk_font_global_set_aa_mode(wui_tk_font_aa_mode aa) {
-    ct_set_render_options(CT_MONO, aa == WUI_TK_FONT_AA_MONO ? CT_MONO : 0u);
+void wui_tk_font_global_set_aa_mode(wui_tk_font_session *session, wui_tk_font_aa_mode aa) {
+    ct_set_render_options(session, CT_MONO, aa == WUI_TK_FONT_AA_MONO ? CT_MONO : 0u);
 }
 
-void wui_tk_font_set_smoothing(bool enabled) {
-    ct_set_render_options(CT_SMOOTH, enabled ? CT_SMOOTH : 0u);
+void wui_tk_font_set_smoothing(wui_tk_font_session *session, bool enabled) {
+    ct_set_render_options(session, CT_SMOOTH, enabled ? CT_SMOOTH : 0u);
 }
 
-static void ct_configure_context(CGContextRef ctx, bool color) {
-    unsigned options = atomic_load_explicit(&ct_render_options, memory_order_relaxed);
+static void ct_configure_context(const wui_tk_font_session *session, CGContextRef ctx, bool color) {
+    unsigned options = ct_get_render_options(session);
     bool aa = color || !(options & CT_MONO);
     bool smooth = aa && ((options & CT_SMOOTH) != 0u);
     CGContextSetAllowsFontSmoothing(ctx, true);
@@ -167,7 +322,8 @@ static CGRect ct_device_rect(CGRect r, CGFloat scale) {
                       r.size.width * scale, r.size.height * scale);
 }
 
-static CFStringRef ct_string(const uint32_t *cps, int count, int *cell_map) {
+static CFStringRef ct_string(wui_tk_font_session *session, const uint32_t *cps,
+                             int count, int *cell_map) {
     UniChar chars[WUI_TK_FONT_RUN_MAX * WUI_TK_GRAPHEME_MAX_LEN * 2];
     int used = 0;
     if (count < 1 || count > WUI_TK_FONT_RUN_MAX) {
@@ -175,7 +331,7 @@ static CFStringRef ct_string(const uint32_t *cps, int count, int *cell_map) {
     }
     for (int c = 0; c < count; c++) {
         uint32_t expanded[WUI_TK_GRAPHEME_MAX_LEN];
-        int n = wui_tk_glyph_intern_expand(cps[c], expanded, WUI_TK_GRAPHEME_MAX_LEN);
+        int n = wui_tk_glyph_intern_expand(session, cps[c], expanded, WUI_TK_GRAPHEME_MAX_LEN);
         if (n < 1) {
             return NULL;
         }
@@ -475,9 +631,10 @@ static CTFontRef ct_match_named_font(const char *name, const char *norm, CGFloat
     return font;
 }
 
-static CTFontRef ct_load_base_font(const char *family_list, CGFloat pt) {
+static CTFontRef ct_load_base_font(const wui_tk_font_session *session,
+                                   const char *family_list, CGFloat pt) {
     char copy[256];
-    strncpy(copy, (family_list && family_list[0]) ? family_list : wui_tk_font_get_family(),
+    strncpy(copy, (family_list && family_list[0]) ? family_list : wui_tk_font_get_family(session),
             sizeof(copy) - 1u);
     copy[sizeof(copy) - 1u] = '\0';
 
@@ -513,14 +670,15 @@ static CTFontRef ct_load_base_font(const char *family_list, CGFloat pt) {
     return CTFontCreateWithName(CFSTR("Menlo"), pt, NULL);
 }
 
-static wui_tk_cell_font_handle *ct_face_open(const wui_tk_font_instance_desc *desc) {
-    if (!desc) {
+static wui_tk_cell_font_handle *ct_face_open(wui_tk_font_session *session,
+                                             const wui_tk_font_instance_desc *desc) {
+    if (!session || !desc) {
         return NULL;
     }
-    int pt = wui_tk_font_size_resolve(desc->size).pt;
-    int pixel_size = wui_tk_font_size_px(desc->size);
+    int pt = wui_tk_font_size_resolve(session, desc->size).pt;
+    int pixel_size = wui_tk_font_size_px(session, desc->size);
 
-    CTFontRef base = ct_load_base_font(desc->family_list, (CGFloat)pt);
+    CTFontRef base = ct_load_base_font(session, desc->family_list, (CGFloat)pt);
     if (!base) {
         return NULL;
     }
@@ -531,6 +689,7 @@ static wui_tk_cell_font_handle *ct_face_open(const wui_tk_font_instance_desc *de
         return NULL;
     }
 
+    face->session = session;
     face->regular = base;
     face->pixel_size = pixel_size;
     face->monospace = !desc->proportional;
@@ -795,7 +954,8 @@ static void ct_configure_synthetic_bold(CGContextRef ctx, CTFontRef font, CGFloa
     CGContextSetLineWidth(ctx, fmax(0.5 / scale, CTFontGetSize(font) * 0.04));
 }
 
-static bool ct_rasterize_ink(CTFontRef font, CGGlyph gid, CTLineRef line,
+static bool ct_rasterize_ink(const wui_tk_font_session *session, CTFontRef font,
+                             CGGlyph gid, CTLineRef line,
                              CGRect bb, int advance, uint8_t phase, CGFloat units,
                              bool color, uint16_t style, const wui_tk_cell_metrics *m,
                              wui_tk_glyph *out) {
@@ -847,7 +1007,7 @@ static bool ct_rasterize_ink(CTFontRef font, CGGlyph gid, CTLineRef line,
         goto done;
     }
     uint8_t *pixels = scratch->pixels;
-    ct_configure_context(ctx, color);
+    ct_configure_context(session, ctx, color);
     if (color) CGContextSetRGBFillColor(ctx, 1, 1, 1, 1);
     else CGContextSetGrayFillColor(ctx, 1, 1);
     CTFontRef draw_font = font;
@@ -900,10 +1060,11 @@ done:
     return ok;
 }
 
-static bool ct_rasterize_cluster(CTFontRef font, CGFloat units, uint32_t cp,
+static bool ct_rasterize_cluster(wui_tk_font_session *session, CTFontRef font,
+                                 CGFloat units, uint32_t cp,
                                  uint16_t style, uint8_t phase,
                                  const wui_tk_cell_metrics *m, wui_tk_glyph *out) {
-    CFStringRef string = ct_string(&cp, 1, NULL);
+    CFStringRef string = ct_string(session, &cp, 1, NULL);
     if (!string) {
         return false;
     }
@@ -927,11 +1088,11 @@ static bool ct_rasterize_cluster(CTFontRef font, CGFloat units, uint32_t cp,
         CFRelease(line);
         return false;
     }
-    ct_configure_context(bounds_context, color);
+    ct_configure_context(session, bounds_context, color);
     CGRect bb = ct_device_rect(CTLineGetImageBounds(line, bounds_context), units);
     ct_scratch_put(bounds_scratch);
     int advance = (int)lround(CTLineGetTypographicBounds(line, NULL, NULL, NULL) * units);
-    bool ok = ct_rasterize_ink(NULL, 0, line, bb, advance, phase, units, color,
+    bool ok = ct_rasterize_ink(session, NULL, 0, line, bb, advance, phase, units, color,
                                style, m, out);
     CFRelease(line);
     return ok;
@@ -948,7 +1109,7 @@ static bool ct_rasterize_glyph(wui_tk_cell_font_handle *face, uint32_t cp, uint1
     }
     CTFontRef font = get_style_font(face, style);
     if (wui_tk_grapheme_is_handle(cp)) {
-        return ct_rasterize_cluster(font, face->scale, cp, style, phase, m, out);
+        return ct_rasterize_cluster(face->session, font, face->scale, cp, style, phase, m, out);
     }
     UniChar chars[2];
     CFIndex count = 0;
@@ -1019,7 +1180,8 @@ static bool ct_rasterize_glyph(wui_tk_cell_font_handle *face, uint32_t cp, uint1
         }
         CTFontGetAdvancesForGlyphs(matched, kCTFontOrientationHorizontal, gids, &advance, 1);
         bool color = (CTFontGetSymbolicTraits(matched) & kCTFontTraitColorGlyphs) != 0;
-        ok = ct_rasterize_ink(matched, gids[0], NULL, ct_device_rect(bb, face->scale),
+        ok = ct_rasterize_ink(face->session, matched, gids[0], NULL,
+                              ct_device_rect(bb, face->scale),
                               (int)lround(advance.width * face->scale), phase,
                               face->scale, color, style, m, out);
     }
@@ -1074,7 +1236,7 @@ static const struct ct_raster *ct_raster_gid(const wui_tk_cell_font_handle *face
                  ((uint32_t)variant << 28) ^ (uint32_t)CFHash(font);
     h ^= h >> 15;
     struct ct_raster *r = NULL;
-    unsigned options = atomic_load_explicit(&ct_render_options, memory_order_relaxed);
+    unsigned options = ct_get_render_options(face->session);
     for (uint32_t p = 0u; p < CT_RASTER_PROBES; p++) {
         struct ct_raster *e = &ct_rasters[(h + p) & (CT_RASTER_CACHE - 1u)];
         if (e->valid && e->serial == face->serial && e->gid == gid &&
@@ -1126,7 +1288,7 @@ static const struct ct_raster *ct_raster_gid(const wui_tk_cell_font_handle *face
             return NULL;
         }
         uint8_t *scratch = ct_gray_scratch.pixels;
-        ct_configure_context(ctx, false);
+        ct_configure_context(face->session, ctx, false);
         CGContextSetGrayFillColor(ctx, 1.0, 1.0);
         if (synth_bold) {
             ct_configure_synthetic_bold(ctx, font, face->scale);
@@ -1172,9 +1334,10 @@ static void ct_blit_direct(wui_tk_glyph *g, const struct ct_raster *src, const w
     }
 }
 
-static void ct_blit_scaled(wui_tk_glyph *g, const struct ct_raster *src, const wui_tk_font_box *dst) {
+static void ct_blit_scaled(const wui_tk_font_session *session, wui_tk_glyph *g,
+                           const struct ct_raster *src, const wui_tk_font_box *dst) {
     int sw = src->w, sh = src->h;
-    bool mono = (atomic_load_explicit(&ct_render_options, memory_order_relaxed) & CT_MONO) != 0u;
+    bool mono = (ct_get_render_options(session) & CT_MONO) != 0u;
     int rows = wui_tk_glyph_rows(g);
     for (int r = 0; r < dst->h; r++) {
         int y = dst->y + r;
@@ -1217,14 +1380,15 @@ static void ct_blit_scaled(wui_tk_glyph *g, const struct ct_raster *src, const w
     }
 }
 
-static void ct_blit(wui_tk_glyph *g, const struct ct_raster *src, const wui_tk_font_box *dst) {
+static void ct_blit(const wui_tk_font_session *session, wui_tk_glyph *g,
+                    const struct ct_raster *src, const wui_tk_font_box *dst) {
     if (!src || !src->alpha || dst->w <= 0 || dst->h <= 0 || src->w <= 0 || src->h <= 0) {
         return;
     }
     if (dst->w == src->w && dst->h == src->h) {
         ct_blit_direct(g, src, dst);
     } else {
-        ct_blit_scaled(g, src, dst);
+        ct_blit_scaled(session, g, src, dst);
     }
 }
 
@@ -1233,8 +1397,8 @@ struct ct_ink {
     wui_tk_font_box box;
 };
 
-static bool ct_fit_cells(const struct ct_ink *ink, int drawn, int n_cells,
-                         wui_tk_glyph *cells) {
+static bool ct_fit_cells(const wui_tk_font_session *session, const struct ct_ink *ink,
+                         int drawn, int n_cells, wui_tk_glyph *cells) {
     if (!drawn) {
         return false;
     }
@@ -1286,7 +1450,7 @@ static bool ct_fit_cells(const struct ct_ink *ink, int drawn, int n_cells,
         for (int c = first; c <= last; c++) {
             wui_tk_font_box slice = dst;
             slice.x -= c * cw;
-            ct_blit(&cells[c], ink[i].ras, &slice);
+            ct_blit(session, &cells[c], ink[i].ras, &slice);
             covered[c] = 1u;
         }
     }
@@ -1307,7 +1471,7 @@ static wui_tk_font_run_result ct_shape_fallback(wui_tk_cell_font_handle *face,
                                                 const wui_tk_cell_metrics *m,
                                                 wui_tk_glyph *cells) {
     int cell_map[WUI_TK_FONT_RUN_MAX * WUI_TK_GRAPHEME_MAX_LEN * 2];
-    CFStringRef string = ct_string(w->cps, w->len, cell_map);
+    CFStringRef string = ct_string(face->session, w->cps, w->len, cell_map);
     if (!string) {
         return WUI_TK_FONT_RUN_UNAVAILABLE;
     }
@@ -1396,7 +1560,7 @@ static wui_tk_font_run_result ct_shape_fallback(wui_tk_cell_font_handle *face,
             };
         }
     }
-    if (ct_fit_cells(ink, drawn, w->core_len, cells)) {
+    if (ct_fit_cells(face->session, ink, drawn, w->core_len, cells)) {
         result = WUI_TK_FONT_RUN_SHAPED;
     }
 done:
@@ -1404,8 +1568,9 @@ done:
     return result;
 }
 
-static uint64_t ct_scan_run(const uint32_t *cps, int len, uint16_t style,
-                            uint64_t *hash, int *dead_at) {
+static uint64_t ct_scan_run(wui_tk_font_session *session, const uint32_t *cps, int len,
+                            uint16_t style, uint64_t *hash, int *dead_at) {
+    (void)session;
     uint64_t h = wui_tk_hash64_step(WUI_TK_HASH64_BASIS, style);
     for (int i = 0; i < len; i++) {
         h = wui_tk_hash64_step(h, cps[i]);
@@ -1427,7 +1592,7 @@ static wui_tk_font_run_result ct_shape_run(wui_tk_cell_font_handle *face,
         w->core < 0 || w->core_len < 1 || w->core + w->core_len > w->len) {
         return WUI_TK_FONT_RUN_UNAVAILABLE;
     }
-    wui_tk_cell_face_activate(m);
+    wui_tk_cell_face_activate(face->session, m);
     wui_tk_font_variant variant = wui_tk_font_variant_of(w->style);
     CTFontRef font = get_style_font(face, w->style);
     hb_font_t *hb = ct_ensure_hb(face, variant);
@@ -1516,7 +1681,7 @@ static wui_tk_font_run_result ct_shape_run(wui_tk_cell_font_handle *face,
         };
         pen_x += (int)(pos[k].x_advance >> 6);
     }
-    return ct_fit_cells(ink, drawn, w->core_len, cells)
+    return ct_fit_cells(face->session, ink, drawn, w->core_len, cells)
         ? WUI_TK_FONT_RUN_SHAPED
         : WUI_TK_FONT_RUN_UNAVAILABLE;
 }
@@ -1536,50 +1701,69 @@ static void ct_font_registered_changed(CFNotificationCenterRef center, void *obs
                                        CFStringRef name, const void *object,
                                        CFDictionaryRef userInfo) {
     (void)center;
-    (void)observer;
     (void)name;
     (void)object;
     (void)userInfo;
-    wui_tk_font_bump_generation();
+    wui_tk_font_session *session = (wui_tk_font_session *)observer;
+    if (session) {
+        wui_tk_font_bump_generation(session);
+    }
 }
 
-static bool ct_init(void) {
-    CFNotificationCenterAddObserver(
-        CFNotificationCenterGetLocalCenter(),
-        NULL,
-        ct_font_registered_changed,
-        kCTFontManagerRegisteredFontsChangedNotification,
-        NULL,
-        CFNotificationSuspensionBehaviorDeliverImmediately);
+static bool ct_init(wui_tk_font_session *session) {
+    struct wui_tk_ct_session *ct = ct_session_ensure(session);
+    if (!ct) {
+        return false;
+    }
+    if (!ct->observer_registered) {
+        CFNotificationCenterAddObserver(
+            CFNotificationCenterGetLocalCenter(),
+            (const void *)session,
+            ct_font_registered_changed,
+            kCTFontManagerRegisteredFontsChangedNotification,
+            NULL,
+            CFNotificationSuspensionBehaviorDeliverImmediately);
+        ct->observer_registered = true;
+    }
     return true;
 }
 
-static void ct_destroy(void) {
-    CFNotificationCenterRemoveObserver(
-        CFNotificationCenterGetLocalCenter(),
-        NULL,
-        kCTFontManagerRegisteredFontsChangedNotification,
-        NULL);
-    pthread_mutex_lock(&attached_lock);
-    if (attached_urls) {
-        for (CFIndex i = 0; i < CFArrayGetCount(attached_urls); i++) {
-            CFErrorRef error = NULL;
-            CTFontManagerUnregisterFontsForURL(
-                (CFURLRef)CFArrayGetValueAtIndex(attached_urls, i),
-                kCTFontManagerScopeProcess, &error);
-            if (error) {
-                CFRelease(error);
-            }
-        }
-        CFRelease(attached_urls);
-        attached_urls = NULL;
+static void ct_destroy(wui_tk_font_session *session) {
+    if (!session) {
+        return;
     }
-    pthread_mutex_unlock(&attached_lock);
+    struct wui_tk_ct_session *ct = atomic_exchange_explicit(
+        &session->ct, NULL, memory_order_acq_rel);
+    if (ct) {
+        if (ct->observer_registered) {
+            CFNotificationCenterRemoveObserver(
+                CFNotificationCenterGetLocalCenter(),
+                (const void *)session,
+                kCTFontManagerRegisteredFontsChangedNotification,
+                NULL);
+            ct->observer_registered = false;
+        }
+        pthread_mutex_lock(&ct->attached_lock);
+        if (ct->attached_urls) {
+            for (CFIndex i = 0; i < CFArrayGetCount(ct->attached_urls); i++) {
+                ct_global_url_release((CFURLRef)CFArrayGetValueAtIndex(ct->attached_urls, i));
+            }
+            CFRelease(ct->attached_urls);
+            ct->attached_urls = NULL;
+        }
+        pthread_mutex_unlock(&ct->attached_lock);
+        pthread_mutex_destroy(&ct->attached_lock);
+        free(ct);
+    }
     ct_worker_destroy();
 }
 
-static bool ct_register_file(const char *path) {
-    if (!path || path[0] == '\0') {
+static bool ct_register_file(wui_tk_font_session *session, const char *path) {
+    if (!session || !path || path[0] == '\0') {
+        return false;
+    }
+    struct wui_tk_ct_session *ct = ct_session_ensure(session);
+    if (!ct) {
         return false;
     }
     CFURLRef url = CFURLCreateFromFileSystemRepresentation(
@@ -1587,29 +1771,28 @@ static bool ct_register_file(const char *path) {
     if (!url) {
         return false;
     }
-    CFErrorRef error = NULL;
-    bool ok = CTFontManagerRegisterFontsForURL(url, kCTFontManagerScopeProcess, &error);
-    if (!ok && error) {
-        /* A file that this process already registered stays resolvable, so a
-         * repeated attach is not a failure. */
-        ok = CFErrorGetCode(error) == kCTFontManagerErrorAlreadyRegistered;
-    }
-    if (error) {
-        CFRelease(error);
-    }
+    pthread_mutex_lock(&ct->attached_lock);
+    bool ok = ct_session_attach_url_locked(ct, url, NULL);
+    pthread_mutex_unlock(&ct->attached_lock);
     CFRelease(url);
     return ok;
 }
 
 /* Registers every supported font file of the directory at path at process scope and
- * records the URLs this call registered, so teardown can unregister them. Files
- * registered before an error stay registered, and the error propagates. */
-static wui_tk_status ct_register_dir(const char *path, bool *changed) {
+ * records the URLs on session (refcounted globally across live sessions), so teardown
+ * unregisters them once the last session referencing each URL closes. Files registered
+ * before an error stay registered, and the error propagates. */
+static wui_tk_status ct_register_dir(wui_tk_font_session *session, const char *path,
+                                     bool *changed) {
     if (changed) {
         *changed = false;
     }
-    if (!path || path[0] == '\0') {
+    if (!session || !path || path[0] == '\0') {
         return WUI_TK_ERR_INVALID_ARG;
+    }
+    struct wui_tk_ct_session *ct = ct_session_ensure(session);
+    if (!ct) {
+        return WUI_TK_ERR_OUT_OF_MEMORY;
     }
     @autoreleasepool {
         NSString *dir = [NSString stringWithUTF8String:path];
@@ -1620,7 +1803,7 @@ static wui_tk_status ct_register_dir(const char *path, bool *changed) {
             return WUI_TK_ERR_IO;
         }
         wui_tk_status status = WUI_TK_OK;
-        pthread_mutex_lock(&attached_lock);
+        pthread_mutex_lock(&ct->attached_lock);
         for (NSString *f in files) {
             NSString *ext = f.pathExtension.lowercaseString;
             if (![ext isEqualToString:@"ttf"] && ![ext isEqualToString:@"otf"] &&
@@ -1628,32 +1811,11 @@ static wui_tk_status ct_register_dir(const char *path, bool *changed) {
                 continue;
             }
             NSURL *url = [NSURL fileURLWithPath:[dir stringByAppendingPathComponent:f]];
-            CFErrorRef error = NULL;
-            bool ok = CTFontManagerRegisterFontsForURL(
-                (__bridge CFURLRef)url, kCTFontManagerScopeProcess, &error);
-            if (!ok && error &&
-                CFErrorGetCode(error) == kCTFontManagerErrorAlreadyRegistered) {
-                ok = true;
-            }
-            if (ok) {
-                if (!attached_urls) {
-                    attached_urls = CFArrayCreateMutable(kCFAllocatorDefault, 0,
-                                                         &kCFTypeArrayCallBacks);
-                }
-                if (attached_urls && !attached_urls_contain(attached_urls, (__bridge CFURLRef)url)) {
-                    CFArrayAppendValue(attached_urls, (__bridge CFURLRef)url);
-                    if (changed) {
-                        *changed = true;
-                    }
-                }
-            } else {
+            if (!ct_session_attach_url_locked(ct, (__bridge CFURLRef)url, changed)) {
                 status = WUI_TK_ERR_IO;
             }
-            if (error) {
-                CFRelease(error);
-            }
         }
-        pthread_mutex_unlock(&attached_lock);
+        pthread_mutex_unlock(&ct->attached_lock);
         return status;
     }
 }

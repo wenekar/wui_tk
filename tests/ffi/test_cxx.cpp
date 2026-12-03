@@ -170,10 +170,21 @@ static void test_v002_cxx_bindings(void) {
     wui_tk::Scene ui_scene;
     assert(surface.build_scene(ui_scene.raw()) == WUI_TK_OK);
 
+    wui_tk::FontSession fonts;
+    assert(fonts.create() == WUI_TK_OK);
+    assert(fonts);
+    wui_tk::FontSession moved_fonts = std::move(fonts);
+    assert(!fonts && moved_fonts);
+    uint64_t font_epoch = 0u;
+    assert(moved_fonts.get_epoch(font_epoch) == WUI_TK_OK && font_epoch >= 1u);
+    moved_fonts.begin_frame(1.0f);
+
     wui_tk::CenteringAudit ca;
     assert(wui_tk::audit::centering(ui_scene.raw(), 1.0f, ca) == WUI_TK_OK);
+    assert(wui_tk::audit::centering(ui_scene.raw(), 1.0f, ca, moved_fonts.raw(), nullptr) == WUI_TK_OK);
     wui_tk::SceneLintReport lint;
     assert(wui_tk::audit::scene_lint(ui_scene.raw(), lint) == WUI_TK_OK);
+    assert(wui_tk::audit::scene_lint(ui_scene.raw(), lint, moved_fonts.raw(), nullptr) == WUI_TK_OK);
 
     const auto win_layout = wui_tk::chrome::resolve_layout(WUI_TK_PLATFORM_WINDOWS);
     assert(win_layout.style == WUI_TK_DECOR_WINDOWS);
@@ -253,7 +264,6 @@ int main(void) {
     test_raii_arena_and_pool();
     test_scene_slice_and_c_umbrella();
     test_v002_cxx_bindings();
-    wui_tk_font_done();
     wui_tk_ui_shutdown();
     return 0;
 }

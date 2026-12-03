@@ -4,6 +4,7 @@
 #define WUI_TK_GPU_H
 
 #include "wui_tk/color.h"
+#include "wui_tk/font.h"
 #include "wui_tk/handle.h"
 #include "wui_tk/scene.h"
 #include "wui_tk/str.h"
@@ -253,10 +254,12 @@ WUI_TK_EXPORT bool wui_tk_gpu_is_image_valid(
 WUI_TK_EXPORT wui_tk_status wui_tk_gpu_sync_glyph_atlas(
     wui_tk_gpu_context *ctx, const wui_tk_glyph_atlas_view *atlas);
 
-/* Synchronizes both R8 and RGBA8 glyph atlases of the shared font system into ctx and marks
- * upload_serial uploaded. Returns WUI_TK_OK without work when no shared font system exists.
+/* Synchronizes both R8 and RGBA8 glyph atlases of the role-based font system in fonts into
+ * ctx and marks upload_serial uploaded. Returns WUI_TK_OK without work when fonts is NULL
+ * or has no created role-based font system.
  * Errors: WUI_TK_ERR_INVALID_ARG when ctx is NULL. */
-WUI_TK_EXPORT wui_tk_status wui_tk_gpu_sync_font_atlas(wui_tk_gpu_context *ctx);
+WUI_TK_EXPORT wui_tk_status wui_tk_gpu_sync_font_atlas(
+    wui_tk_gpu_context *ctx, wui_tk_font_session *fonts);
 
 /* Creates a swapchain target bound to ctx from desc.
  * Returns NULL when desc is invalid or swapchain creation fails. */
@@ -322,13 +325,17 @@ typedef enum wui_tk_gpu_grid_status {
     WUI_TK_GPU_GRID_DROPPED = 2
 } wui_tk_gpu_grid_status;
 
-/* Borrowed cell-grid and pixel-space UI frame payload passed to wui_tk_gpu_draw_grid_frame(). */
+/* Borrowed cell-grid and pixel-space UI frame payload passed to wui_tk_gpu_draw_grid_frame().
+ * Keep fonts alive until the draw call returns. When fonts is NULL, cell-grid and UI
+ * grid-text rendering are skipped while non-text UI primitives still draw. */
 typedef struct wui_tk_gpu_grid_frame {
     const struct wui_tk_grid_view *grid;
     const wui_tk_scene *graphics;
     const wui_tk_scene *behind_text;
     const wui_tk_scene *behind_cells;
     const wui_tk_scene *ui;
+    /* Borrowed font session for cell-grid and UI grid-text rendering, or NULL. */
+    wui_tk_font_session *fonts;
     /* Font descriptor for UI scene text; {0} selects the configured default. */
     wui_tk_grid_font ui_font;
     const struct wui_tk_damage *ui_damage;

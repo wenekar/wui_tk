@@ -1,6 +1,6 @@
-/* Application font API: process-wide font settings, raster mode tables, installed
- * family enumeration, application font attachment, the text epoch, and font session
- * teardown. Every other font declaration is internal to wui_tk.
+/* Application font API: font session lifecycle, per-session settings, raster mode tables,
+ * installed family enumeration, application font attachment, the text epoch, and frame
+ * preparation. Every other font declaration is internal to wui_tk.
  *
  * Contract: wui_tk_font_settings and wui_tk_font_attach_args support
  * zero-initialization ({0}) as the documented default. */
@@ -18,6 +18,11 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/* Opaque font session owning per-session font configuration, attached fonts,
+ * role-based font system state, and cell-font glyph caches. Create with
+ * wui_tk_font_new_session() and release with wui_tk_font_done_session(). */
+typedef struct wui_tk_font_session wui_tk_font_session;
 
 /* Default, minimum, and maximum cell-font point sizes. wui_tk_font_settings.cell_size_pt
  * at or below 0 selects WUI_TK_FONT_DEFAULT_SIZE_PT, and text renders sizes outside
@@ -53,7 +58,7 @@ typedef struct wui_tk_codepoint_range {
     uint32_t last;
 } wui_tk_codepoint_range;
 
-/* Process-wide font configuration that wui_tk_font_set_settings() applies and
+/* Per-session font configuration that wui_tk_font_set_settings() applies and
  * wui_tk_font_get_settings() reports. Zero-initialized {0} selects the default family list,
  * the default point size, automatic hinting, automatic antialiasing, and disabled smoothing. */
 typedef struct wui_tk_font_settings {
@@ -115,96 +120,113 @@ typedef struct wui_tk_font_attach_args {
     uint32_t flags;
 } wui_tk_font_attach_args;
 
-/* Applies settings process-wide and copies settings->cell_family, so the caller can reuse or free
- * the struct and its string when the call returns. NULL restores the defaults of a
- * zero-initialized wui_tk_font_settings. Only fields that differ from the current settings
- * take effect; a family change reloads the cell-font family set, and a hinting or
- * antialiasing change invalidates the cached glyphs of both font stacks. When the call
- * fails, the previous settings and epoch remain in place. Call from the main
- * thread between frames.
- * Errors: WUI_TK_ERR_INVALID_ARG when hinting or antialias is not a declared enum value;
- * WUI_TK_ERR_OUT_OF_MEMORY when preparing the family update fails. */
-WUI_TK_EXPORT wui_tk_status wui_tk_font_set_settings(const wui_tk_font_settings *settings);
+/* Allocates an independent font session with default settings and writes it to asession.
+ * Release the session with wui_tk_font_done_session() after every wui_tk_renderer, window,
+ * and host borrowing the session has been destroyed.
+ * Errors: WUI_TK_ERR_INVALID_ARG when asession is NULL; WUI_TK_ERR_OUT_OF_MEMORY when
+ * allocation fails, in which case *asession is NULL. */
+WUI_TK_EXPORT wui_tk_status wui_tk_font_new_session(wui_tk_font_session **asession);
 
-/* Writes the current process-wide font settings to asettings. asettings->cell_family is
+/* Ends session, releasing its cell-font stack, grapheme table, role-based font system, and
+ * registered application fonts. Accepts NULL as a no-op. Destroy every wui_tk_renderer and
+ * host borrowing session before calling this function, and do not use session afterward.
+ * Callers can release borrowed memory-font buffers attached to session when the call returns. */
+WUI_TK_EXPORT void wui_tk_font_done_session(wui_tk_font_session *session);
+
+/* Applies settings to session and copies settings->cell_family, so the caller can reuse or
+ * free the struct and its string when the call returns. NULL settings restores the defaults
+ * of a zero-initialized wui_tk_font_settings. Only fields that differ from the current
+ * settings of session take effect; a family change reloads the cell-font family set, and a
+ * hinting or antialiasing change invalidates the cached glyphs of both font stacks in
+ * session. When the call fails, the previous settings and epoch remain in place. Call from
+ * the main thread between frames.
+ * Errors: WUI_TK_ERR_INVALID_ARG when session is NULL, or hinting or antialias is not a
+ * declared enum value; WUI_TK_ERR_OUT_OF_MEMORY when preparing the family update fails. */
+WUI_TK_EXPORT wui_tk_status wui_tk_font_set_settings(
+    wui_tk_font_session *session, const wui_tk_font_settings *settings);
+
+/* Writes the current font settings of session to asettings. asettings->cell_family is
  * borrowed and remains valid until the next wui_tk_font_set_settings() or
- * wui_tk_font_done() call.
- * Errors: WUI_TK_ERR_INVALID_ARG when asettings is NULL. */
-WUI_TK_EXPORT wui_tk_status wui_tk_font_get_settings(wui_tk_font_settings *asettings);
+ * wui_tk_font_done_session() call on session.
+ * Errors: WUI_TK_ERR_INVALID_ARG when session or asettings is NULL. */
+WUI_TK_EXPORT wui_tk_status wui_tk_font_get_settings(
+    const wui_tk_font_session *session, wui_tk_font_settings *asettings);
 
 /* Writes the static raster mode tables of the active font backend to amodes: the
  * hinting styles and antialiasing modes as null-terminated wui_tk_enum_name arrays
  * whose first entry per enum value is the canonical name and whose later entries with
  * the same value are accepted aliases, compatible with WUI_TK_OPT_TYPE_ENUM. The
- * tables need no release and stay valid for the process lifetime.
+ * tables require no release and stay valid for the process lifetime.
  * Errors: WUI_TK_ERR_INVALID_ARG when amodes is NULL. */
 WUI_TK_EXPORT wui_tk_status wui_tk_font_get_raster_modes(wui_tk_font_raster_modes *amodes);
 
-/* Allocates a snapshot of the installed font families, including families of attached font
- * files, and writes it to alist. The list is empty when the platform cannot enumerate
- * families. Release the list with wui_tk_font_done_family_list().
- * Errors: WUI_TK_ERR_INVALID_ARG when alist is NULL; WUI_TK_ERR_OUT_OF_MEMORY when allocation
- * fails, in which case *alist is NULL. */
-WUI_TK_EXPORT wui_tk_status wui_tk_font_new_family_list(wui_tk_font_family_list **alist);
+/* Allocates a snapshot of the installed font families visible to session, including families
+ * of font files and directories attached to session, and writes it to alist. The list is
+ * empty when the platform cannot enumerate families. Release the list with
+ * wui_tk_font_done_family_list().
+ * Errors: WUI_TK_ERR_INVALID_ARG when session or alist is NULL; WUI_TK_ERR_OUT_OF_MEMORY
+ * when allocation fails, in which case *alist is NULL. */
+WUI_TK_EXPORT wui_tk_status wui_tk_font_new_family_list(
+    wui_tk_font_session *session, wui_tk_font_family_list **alist);
 
 /* Releases list and every string in it. Accepts NULL as a no-op. */
 WUI_TK_EXPORT void wui_tk_font_done_family_list(wui_tk_font_family_list *list);
 
-/* Registers the OpenType or TrueType file at UTF-8 path for scene text of args->role until
- * wui_tk_font_done(). NULL args applies the defaults of a zero-initialized
- * wui_tk_font_attach_args. Without WUI_TK_FONT_ATTACH_MERGE, the face replaces every face
- * previously attached to the role. The file's families also become available to the
- * settings family list where the platform resolver supports single-file registration
- * (fontconfig and Core Text). Call from the main thread between frames.
- * Errors: WUI_TK_ERR_INVALID_ARG when path is NULL or empty, or args fails validation (role
- * out of range, negative face_index, unknown flags, or exclude ranges without an array);
- * WUI_TK_ERR_IO when the file cannot be read; WUI_TK_ERR_VALIDATION when the file is not a
- * usable font; WUI_TK_ERR_OUT_OF_MEMORY when allocation fails. */
-WUI_TK_EXPORT wui_tk_status wui_tk_font_attach_file(const char *path,
-                                                    const wui_tk_font_attach_args *args);
+/* Registers the OpenType or TrueType file at UTF-8 path for scene text of args->role in
+ * session until wui_tk_font_done_session(session). NULL args applies the defaults of a
+ * zero-initialized wui_tk_font_attach_args. Without WUI_TK_FONT_ATTACH_MERGE, the face
+ * replaces every face previously attached to the role in session. The file's families also
+ * become available to the settings family list of session where the platform resolver
+ * supports single-file registration (Fontconfig and Core Text). Call from the main thread
+ * between frames.
+ * Errors: WUI_TK_ERR_INVALID_ARG when session is NULL, path is NULL or empty, or args fails
+ * validation (role out of range, negative face_index, unknown flags, or exclude ranges
+ * without an array); WUI_TK_ERR_IO when the file cannot be read; WUI_TK_ERR_VALIDATION when
+ * the file is not a usable font; WUI_TK_ERR_OUT_OF_MEMORY when allocation fails. */
+WUI_TK_EXPORT wui_tk_status wui_tk_font_attach_file(
+    wui_tk_font_session *session, const char *path, const wui_tk_font_attach_args *args);
 
-/* Registers an in-memory OpenType or TrueType font for scene text of args->role, like
- * wui_tk_font_attach_file(). Borrows base without copying: keep the size bytes at base valid
- * and unchanged until wui_tk_font_done(). Cell-font text cannot use memory fonts.
- * Errors: WUI_TK_ERR_INVALID_ARG when base is NULL, size is 0, or args fails validation;
- * WUI_TK_ERR_VALIDATION when the bytes are not a usable font; WUI_TK_ERR_OUT_OF_MEMORY when
- * allocation fails. */
-WUI_TK_EXPORT wui_tk_status wui_tk_font_attach_memory(const void *base, size_t size,
-                                                      const wui_tk_font_attach_args *args);
+/* Registers an in-memory OpenType or TrueType font for scene text of args->role in session,
+ * like wui_tk_font_attach_file(). Borrows base without copying: keep the size bytes at base
+ * valid and unchanged until wui_tk_font_done_session(session). Cell-font text cannot use
+ * memory fonts.
+ * Errors: WUI_TK_ERR_INVALID_ARG when session or base is NULL, size is 0, or args fails
+ * validation; WUI_TK_ERR_VALIDATION when the bytes are not a usable font;
+ * WUI_TK_ERR_OUT_OF_MEMORY when allocation fails. */
+WUI_TK_EXPORT wui_tk_status wui_tk_font_attach_memory(
+    wui_tk_font_session *session, const void *base, size_t size,
+    const wui_tk_font_attach_args *args);
 
 /* Registers the supported font files of the directory at path for cell-font family
- * resolution until wui_tk_font_done(), so a configured family that only the directory
- * provides can resolve after the call. Copies path, so the caller can reuse or free it
- * when the call returns. Families of accepted files are visible to
- * wui_tk_font_new_family_list() when the call returns. A repeated attachment of the
- * same path changes nothing. The call never creates the scene font system. Call from
- * the main thread between frames.
- * Errors: WUI_TK_ERR_INVALID_ARG when path is NULL or empty; WUI_TK_ERR_IO when the
- * directory cannot be read or the backend rejects registration; WUI_TK_ERR_OUT_OF_MEMORY
- * when allocation fails; WUI_TK_ERR_UNSUPPORTED when directory registration is
- * unavailable. Files registered before an error remain registered until teardown. */
-WUI_TK_EXPORT wui_tk_status wui_tk_font_attach_dir(const char *path);
+ * resolution in session until wui_tk_font_done_session(session), so a configured family
+ * provided by the directory can resolve after the call. Copies path, so the caller can reuse
+ * or free it when the call returns. Families of accepted files are visible to
+ * wui_tk_font_new_family_list(session, ...) when the call returns. Fontconfig isolates
+ * attached directories per session, whereas Core Text registers font URLs at process scope
+ * until the last referencing session closes. A repeated attachment of the same path changes
+ * nothing. The call never creates the role-based font system. Call from the main thread
+ * between frames.
+ * Errors: WUI_TK_ERR_INVALID_ARG when session is NULL or path is NULL or empty;
+ * WUI_TK_ERR_IO when the directory cannot be read or the backend rejects registration;
+ * WUI_TK_ERR_OUT_OF_MEMORY when allocation fails; WUI_TK_ERR_UNSUPPORTED when directory
+ * registration is unavailable. Files registered before an error remain registered until
+ * teardown. */
+WUI_TK_EXPORT wui_tk_status wui_tk_font_attach_dir(
+    wui_tk_font_session *session, const char *path);
 
-/* Writes a counter that increases whenever a change can alter text measurement or rendering:
- * a settings change, an attached font, a system fallback face that becomes available, or a
- * display scale change. Compare a stored value against the current one to detect stale
- * cached text layout.
- * Errors: WUI_TK_ERR_INVALID_ARG when aepoch is NULL. */
-WUI_TK_EXPORT wui_tk_status wui_tk_font_get_epoch(uint64_t *aepoch);
+/* Writes a counter for session that increases whenever a change can alter text measurement
+ * or rendering in session: a settings change, an attached font, a system fallback face that
+ * becomes available, or a display scale change. Compare a stored value against the current
+ * one to detect stale cached text layout.
+ * Errors: WUI_TK_ERR_INVALID_ARG when session or aepoch is NULL. */
+WUI_TK_EXPORT wui_tk_status wui_tk_font_get_epoch(
+    const wui_tk_font_session *session, uint64_t *aepoch);
 
-/* Prepares the shared role-based font system before measuring or rendering a frame.
- * Creates the shared system on demand, applies dpr when positive, and polls background
+/* Prepares the role-based font system of session before measuring or rendering a frame.
+ * Creates the role-based system on demand, applies dpr when positive, and polls background
  * system-font scan completion so stale fallback placeholders are discarded. Call on the
- * main thread before frame layout and text measurement. */
-WUI_TK_EXPORT void wui_tk_font_begin_frame(float dpr);
-
-/* Ends the font session: releases the cell-font stack and the shared scene font system,
- * invalidates grapheme IDs, and unregisters the application fonts that wui_tk registered
- * for the session. Call it after windows and renderers are destroyed and no other font
- * call follows. Configured settings carry into the next session; the caller can release
- * borrowed memory-font buffers when the call returns. Safe to call when no font stack
- * was initialized and to call more than once. */
-WUI_TK_EXPORT void wui_tk_font_done(void);
+ * main thread before frame layout and text measurement. Ignores a NULL session. */
+WUI_TK_EXPORT void wui_tk_font_begin_frame(wui_tk_font_session *session, float dpr);
 
 #ifdef __cplusplus
 }

@@ -86,8 +86,8 @@ static void let_workers_sleep(void) {
     nanosleep(&t, NULL);
 }
 
-static void pool_case(int want) {
-    struct wui_tk_pool *p = wui_tk_pool_create(want);
+static void pool_case(wui_tk_font_session *fonts, int want) {
+    struct wui_tk_pool *p = wui_tk_pool_create(want, fonts);
     CHECK(p != NULL, "pool of %d workers", want);
     int workers = wui_tk_pool_workers(p);
     CHECK(workers == want, "%d workers started, want %d", workers, want);
@@ -191,15 +191,17 @@ static void decor_and_cell_cache_sanity(void) {
 
 int main(void) {
     wui_tk_srgb_build_luts();
-    assert(wui_tk_cell_font_init());
-    assert(wui_tk_font_instance_default() != NULL);
+    wui_tk_font_session *fonts = NULL;
+    assert(wui_tk_font_new_session(&fonts) == WUI_TK_OK);
+    assert(wui_tk_cell_font_init(fonts));
+    assert(wui_tk_font_instance_default(fonts) != NULL);
     check_each(NULL, 0, "no pool");
     static const int counts[] = { 0, 1, 3, WUI_TK_POOL_WORKERS_MAX };
     for (size_t i = 0; i < sizeof(counts) / sizeof(counts[0]); i++) {
-        pool_case(counts[i]);
+        pool_case(fonts, counts[i]);
     }
     decor_and_cell_cache_sanity();
-    wui_tk_cell_font_shutdown();
+    wui_tk_font_done_session(fonts);
     puts("PASS: render cpu pool, decor, and cell_cache");
     return 0;
 }

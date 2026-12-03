@@ -116,15 +116,18 @@ typedef struct wui_tk_glyph_span {
 
 typedef void (*wui_tk_glyph_span_fn)(void *ctx, const wui_tk_glyph_span *span);
 
-wui_tk_font_instance *wui_tk_grid_font_resolve(const wui_tk_grid_font *font);
+wui_tk_font_instance *wui_tk_grid_font_resolve(
+    wui_tk_font_session *session,
+    const wui_tk_grid_font *font);
+wui_tk_font_session *wui_tk_font_instance_session(const wui_tk_font_instance *fi);
 uint64_t wui_tk_font_instance_cache_key(const wui_tk_font_instance *fi);
 
-bool wui_tk_font_thread_attach(void);
+bool wui_tk_font_thread_attach(wui_tk_font_session *session);
 void wui_tk_font_thread_detach(void);
 
-void wui_tk_glyph_cache_set_parallel(bool on);
+void wui_tk_glyph_cache_set_parallel(wui_tk_font_session *session, bool on);
 void wui_tk_glyph_cache_flush_deferred(void);
-void wui_tk_glyph_cache_flush_frame(void);
+void wui_tk_glyph_cache_flush_frame(wui_tk_font_session *session);
 void wui_tk_glyph_cache_thread_detach(void);
 
 const wui_tk_glyph *wui_tk_glyph_cache_fetch(
@@ -140,7 +143,7 @@ void wui_tk_glyph_cache_shape_segment_notiles(
     void *ctx);
 bool wui_tk_glyph_cache_reserve_segment(int count);
 
-uint32_t wui_tk_glyph_intern_epoch(void);
+uint32_t wui_tk_glyph_intern_epoch(const wui_tk_font_session *session);
 bool wui_tk_is_cell_aligned_symbol(uint32_t cp);
 
 #ifdef __cplusplus

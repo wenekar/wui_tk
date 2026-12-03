@@ -18,22 +18,24 @@
 #endif
 
 struct wui_tk_cell_font_handle {
+    wui_tk_font_session *session;
     int pixel_size;
     bool monospace;
 };
 
-char **wui_tk_font_list_families(size_t *count) {
+char **wui_tk_font_list_families(wui_tk_font_session *session, size_t *count) {
     if (!count) {
         return NULL;
     }
     *count = 0u;
 #ifdef WUI_TK_HAVE_FC_DLOPEN
-    if (!wui_tk_ft_fc_pin()) {
+    if (!session || !wui_tk_ft_fc_pin(session)) {
         return NULL;
     }
     const wui_tk_fc_api *fc = wui_tk_fc_get();
-    if (!fc) {
-        wui_tk_ft_fc_unpin();
+    FcConfig *cfg = wui_tk_ft_fc_config(session);
+    if (!fc || !cfg) {
+        wui_tk_ft_fc_unpin(session);
         return NULL;
     }
     wui_tk_ft_fc_query_lock();
@@ -43,7 +45,7 @@ char **wui_tk_font_list_families(size_t *count) {
         fc->FcObjectSetDestroy(objects);
         objects = NULL;
     }
-    FcFontSet *fonts = (pattern && objects) ? fc->FcFontList(NULL, pattern, objects) : NULL;
+    FcFontSet *fonts = (pattern && objects) ? fc->FcFontList(cfg, pattern, objects) : NULL;
     char **names = fonts ? (char **)calloc((size_t)fonts->nfont + 1u, sizeof(*names)) : NULL;
     bool ok = names != NULL;
     for (int i = 0; ok && i < fonts->nfont; i++) {
@@ -73,7 +75,7 @@ char **wui_tk_font_list_families(size_t *count) {
     if (objects) fc->FcObjectSetDestroy(objects);
     if (pattern) fc->FcPatternDestroy(pattern);
     wui_tk_ft_fc_query_unlock();
-    wui_tk_ft_fc_unpin();
+    wui_tk_ft_fc_unpin(session);
     if (!ok) {
         for (size_t i = 0u; i < *count; i++) {
             free(names[i]);
@@ -84,228 +86,254 @@ char **wui_tk_font_list_families(size_t *count) {
     }
     return names;
 #else
+    (void)session;
     return NULL;
 #endif
 }
-
-static _Thread_local unsigned synced_epoch = 0u;
-/* Carries the coverage mask from ft_backend_scan_run() to ft_shape_run() on a
- * run cache miss so wui_tk_ft_scan_run() runs once per window. */
-static _Thread_local struct {
-    const uint32_t *cps;
-    uint64_t cfg_and;
-    int len;
-    uint16_t style;
-    unsigned epoch;
-} last_scan;
 
 static const char *env_first(const char *a, const char *b) {
     const char *v = getenv(a);
     return v ? v : getenv(b);
 }
 
-static bool ft_fit_coverable(const uint32_t *cps, int len, uint16_t flags,
-                             bool emoji, uint8_t phase, wui_tk_glyph *g) {
-    if (!wui_tk_ft_run_coverable(cps, len)) {
+static bool ft_fit_coverable(wui_tk_font_session *session, struct wui_tk_ft_session *ft,
+                             wui_tk_ft_tls_slot *ts, const uint32_t *cps, int len,
+                             uint16_t flags, bool emoji, uint8_t phase, wui_tk_glyph *g) {
+    if (!wui_tk_ft_run_coverable(session, ft, ts, cps, len)) {
         return false;
     }
     wui_tk_font_face_query q = WUI_TK_FONT_FACE_QUERY(cps[0], emoji);
     wui_tk_ft_shaped_run run;
     int i;
-    while ((i = wui_tk_ft_next_face_covering(&q, cps, len)) >= 0) {
-        if (wui_tk_ft_shape(i, cps, len, flags, 0u, &run) != WUI_TK_FONT_SHAPE_UNAVAILABLE &&
-            wui_tk_ft_fit_single(&run, phase, g)) {
+    while ((i = wui_tk_ft_next_face_covering(session, ft, ts, &q, cps, len)) >= 0) {
+        if (wui_tk_ft_shape(session, ft, ts, i, cps, len, flags, 0u, &run) !=
+                WUI_TK_FONT_SHAPE_UNAVAILABLE &&
+            wui_tk_ft_fit_single(session, ts, &run, phase, g)) {
             return true;
         }
     }
     return false;
 }
 
-static bool ft_new_library(void) {
-    if (FT_Init_FreeType(&wui_tk_ft_lib) != 0) {
+static bool ft_new_library(const wui_tk_font_session *session, wui_tk_ft_tls_slot *ts) {
+    if (FT_Init_FreeType(&ts->ft_lib) != 0) {
         return false;
     }
     FT_Bool no_darken = 1;
-    FT_Property_Set(wui_tk_ft_lib, "cff", "no-stem-darkening", &no_darken);
-    FT_Property_Set(wui_tk_ft_lib, "type1", "no-stem-darkening", &no_darken);
-    FT_Property_Set(wui_tk_ft_lib, "t1cid", "no-stem-darkening", &no_darken);
-    FT_Property_Set(wui_tk_ft_lib, "autofit", "no-stem-darkening", &no_darken);
-    wui_tk_font_hinting_init_library(wui_tk_ft_lib);
+    FT_Property_Set(ts->ft_lib, "cff", "no-stem-darkening", &no_darken);
+    FT_Property_Set(ts->ft_lib, "type1", "no-stem-darkening", &no_darken);
+    FT_Property_Set(ts->ft_lib, "t1cid", "no-stem-darkening", &no_darken);
+    FT_Property_Set(ts->ft_lib, "autofit", "no-stem-darkening", &no_darken);
+    wui_tk_font_hinting_init_library(session, ts->ft_lib);
     return true;
 }
 
-static bool ft_init(void) {
-    if (wui_tk_ft_lib) {
-        return true;
+static bool ft_thread_attach(wui_tk_font_session *session);
+
+static wui_tk_ft_tls_slot *ft_thread_ready(wui_tk_font_session *session) {
+    if (!session) {
+        return NULL;
     }
-    if (!ft_new_library()) {
+    struct wui_tk_ft_session *ft = wui_tk_ft_session_get(session);
+    if (!ft || !ft->initialized) {
+        return NULL;
+    }
+    unsigned e = atomic_load_explicit(&ft->sync_epoch, memory_order_acquire);
+    wui_tk_ft_tls_slot *ts = wui_tk_ft_tls_find(session->id);
+    if (ts && ts->ft_lib && ts->synced_epoch == e) {
+        return ts;
+    }
+    if (!ft_thread_attach(session)) {
+        return NULL;
+    }
+    return wui_tk_ft_tls_find(session->id);
+}
+
+static bool ft_init(wui_tk_font_session *session) {
+    if (!session) {
         return false;
     }
-    bool pinned = wui_tk_ft_fc_pin();
-    if (wui_tk_font_hinting_has_auto_axis()) {
-        wui_tk_ft_apply_hinting();
+    struct wui_tk_ft_session *ft = wui_tk_ft_session_ensure(session);
+    if (!ft) {
+        return false;
     }
-    wui_tk_ft_reload_family(wui_tk_font_get_family());
+    if (ft->initialized) {
+        return ft_thread_ready(session) != NULL;
+    }
+    wui_tk_ft_tls_slot *ts = wui_tk_ft_tls_get(session->id);
+    if (!ts) {
+        return false;
+    }
+    if (!ts->ft_lib && !ft_new_library(session, ts)) {
+        return false;
+    }
+    ft->initialized = true;
+    bool pinned = wui_tk_ft_fc_pin(session);
+    if (wui_tk_font_hinting_has_auto_axis(session)) {
+        wui_tk_ft_apply_hinting(session);
+    }
+    wui_tk_ft_reload_family(session, wui_tk_font_get_family(session));
     if (pinned) {
-        wui_tk_ft_fc_unpin();
+        wui_tk_ft_fc_unpin(session);
     }
     return true;
 }
 
-static char *active_family;
-static bool cell_mode = true;
-
-bool wui_tk_ft_cell_mode(void) {
-    return cell_mode;
+bool wui_tk_ft_cell_mode(const struct wui_tk_ft_session *ft) {
+    return ft ? ft->cell_mode : true;
 }
 
-static const char *family_or_default(const char *list) {
-    return (list && list[0]) ? list : wui_tk_font_get_family();
+static const char *family_or_default(const wui_tk_font_session *session, const char *list) {
+    return (list && list[0]) ? list : wui_tk_font_get_family(session);
 }
 
-bool wui_tk_ft_family_ensure(const char *family_list) {
-    const char *want = family_or_default(family_list);
-    if (active_family && strcmp(active_family, want) == 0) {
+bool wui_tk_ft_family_ensure(wui_tk_font_session *session, const char *family_list) {
+    struct wui_tk_ft_session *ft = wui_tk_ft_session_get(session);
+    if (!ft) {
+        return false;
+    }
+    const char *want = family_or_default(session, family_list);
+    if (ft->active_family && strcmp(ft->active_family, want) == 0) {
         return true;
     }
-    wui_tk_ft_reload_family(want);
-    return active_family && strcmp(active_family, want) == 0;
+    wui_tk_ft_reload_family(session, want);
+    return ft->active_family && strcmp(ft->active_family, want) == 0;
 }
 
-void wui_tk_ft_reload_family(const char *family_list) {
-    if (!wui_tk_ft_lib) {
+void wui_tk_ft_reload_family(wui_tk_font_session *session, const char *family_list) {
+    struct wui_tk_ft_session *ft = wui_tk_ft_session_get(session);
+    if (!ft || !ft->initialized) {
         return;
     }
-    const char *want = family_or_default(family_list);
+    wui_tk_ft_tls_slot *ts = wui_tk_ft_tls_get(session->id);
+    if (!ts) {
+        return;
+    }
+    if (!ts->ft_lib && !ft_new_library(session, ts)) {
+        return;
+    }
+    const char *want = family_or_default(session, family_list);
     char *next = strdup(want);
     if (!next) {
         return;
     }
-    free(active_family);
-    active_family = next;
-    bool pinned = wui_tk_ft_fc_pin();
-    last_scan.cps = NULL;
-    wui_tk_ft_shape_thread_reset();
-    wui_tk_ft_fallback_destroy();
-    wui_tk_ft_release_all_faces();
-    wui_tk_ft_fallback_coverage_reset();
-    wui_tk_ft_load_named_face(want);
-    if (!wui_tk_ft_num_faces) wui_tk_ft_load_named_face(FT_LAST_RESORT_FAMILY);
-    if (!wui_tk_ft_num_faces) wui_tk_ft_load_named_face("monospace");
+    free(ft->active_family);
+    ft->active_family = next;
+    bool pinned = wui_tk_ft_fc_pin(session);
+    ts->last_scan.cps = NULL;
+    wui_tk_ft_shape_slot_reset(ts);
+    wui_tk_ft_fallback_destroy(ft);
+    wui_tk_ft_fallback_slot_reset(ts);
+    wui_tk_ft_release_all_faces(ts);
+    wui_tk_ft_fallback_coverage_reset(ft, ts);
+    wui_tk_ft_load_named_face(session, ft, ts, want);
+    if (!ts->num_faces) wui_tk_ft_load_named_face(session, ft, ts, FT_LAST_RESORT_FAMILY);
+    if (!ts->num_faces) wui_tk_ft_load_named_face(session, ft, ts, "monospace");
 #ifdef __APPLE__
-    if (!wui_tk_ft_num_faces) wui_tk_ft_load_named_face("/System/Library/Fonts/Menlo.ttc");
+    if (!ts->num_faces) wui_tk_ft_load_named_face(session, ft, ts, "/System/Library/Fonts/Menlo.ttc");
 #endif
-    if (wui_tk_ft_num_faces) {
-        int px = wui_tk_font_size_px((wui_tk_font_size){0});
-        wui_tk_ft_size_face(wui_tk_ft_faces[0].styles[0], px);
-        wui_tk_ft_faces[0].applied_px = px;
-        wui_tk_cell_metrics m = wui_tk_ft_measure_cell(wui_tk_ft_faces[0].styles[0], px, true);
+    if (ts->num_faces) {
+        int px = wui_tk_font_size_px(session, (wui_tk_font_size){0});
+        wui_tk_ft_size_face(ts->faces[0].styles[0], px);
+        ts->faces[0].applied_px = px;
+        wui_tk_cell_metrics m = wui_tk_ft_measure_cell(session, ts->faces[0].styles[0], px, true);
         wui_tk_font_thread_metrics_set(&m);
     }
 
     const char *unicode_env = env_first("WUI_TK_ALL_UNICODE", "WUI_TK_ALL_UNICODE_FONT");
-    wui_tk_ft_load_named_face(unicode_env);
-    wui_tk_ft_defer_named_face("Noto Color Emoji");
-    wui_tk_ft_face_snapshot_configured();
-    wui_tk_ft_build_cfg_usable();
-    synced_epoch = atomic_fetch_add_explicit(&wui_tk_ft_sync_epoch, 1u,
-                                             memory_order_release) + 1u;
+    wui_tk_ft_load_named_face(session, ft, ts, unicode_env);
+    wui_tk_ft_defer_named_face(session, ft, ts, "Noto Color Emoji");
+    wui_tk_ft_face_snapshot_configured(ft, ts);
+    wui_tk_ft_build_cfg_usable(ft, ts);
+    ts->synced_epoch = atomic_fetch_add_explicit(&ft->sync_epoch, 1u,
+                                                 memory_order_release) + 1u;
     if (pinned) {
-        wui_tk_ft_fc_unpin();
+        wui_tk_ft_fc_unpin(session);
     }
 }
 
-static void ft_destroy(void) {
-    if (!wui_tk_ft_lib && !wui_tk_ft_shape_buffer_live() && !wui_tk_ft_num_faces &&
-        !wui_tk_ft_fallback_ready() &&
-        !atomic_load_explicit(&wui_tk_ft_fc_ready, memory_order_relaxed) &&
-        !wui_tk_ft_app_fonts_retained()) {
+static void ft_destroy(wui_tk_font_session *session) {
+    if (!session) {
         return;
     }
-    last_scan.cps = NULL;
-    wui_tk_ft_shape_thread_reset();
-    wui_tk_ft_face_stamp = 0u;
-    wui_tk_ft_fallback_destroy();
-    wui_tk_ft_fallback_coverage_reset();
-    wui_tk_ft_release_all_faces();
-    wui_tk_ft_faces_release_table();
-    wui_tk_ft_face_cfg_specs_destroy();
-
-    if (wui_tk_ft_lib) {
-        FT_Done_FreeType(wui_tk_ft_lib);
-        wui_tk_ft_lib = NULL;
+    wui_tk_ft_tls_evict(session->id);
+    struct wui_tk_ft_session *ft = wui_tk_ft_session_get(session);
+    if (!ft) {
+        return;
     }
-    wui_tk_ft_fc_fini();
-    free(active_family);
-    active_family = NULL;
-    synced_epoch = 0u;
-    atomic_fetch_add_explicit(&wui_tk_ft_sync_epoch, 1u, memory_order_release);
+    ft->initialized = false;
+    wui_tk_ft_fallback_destroy(ft);
+    wui_tk_ft_fallback_coverage_reset(ft, NULL);
+    wui_tk_ft_face_cfg_specs_destroy(ft);
+    wui_tk_ft_fc_fini(ft);
+    free(ft->active_family);
+    ft->active_family = NULL;
+    wui_tk_ft_session_free(session);
 }
 
-static bool ft_thread_attach(void) {
-    unsigned e = atomic_load_explicit(&wui_tk_ft_sync_epoch, memory_order_acquire);
-    if (wui_tk_ft_lib && synced_epoch == e) {
+static bool ft_thread_attach(wui_tk_font_session *session) {
+    if (!session) {
+        return false;
+    }
+    struct wui_tk_ft_session *ft = wui_tk_ft_session_get(session);
+    if (!ft || !ft->initialized) {
+        return false;
+    }
+    wui_tk_ft_tls_slot *ts = wui_tk_ft_tls_get(session->id);
+    if (!ts) {
+        return false;
+    }
+    unsigned e = atomic_load_explicit(&ft->sync_epoch, memory_order_acquire);
+    if (ts->ft_lib && ts->synced_epoch == e) {
         return true;
     }
-    last_scan.cps = NULL;
-    wui_tk_ft_release_all_faces();
-    wui_tk_ft_shape_thread_reset();
-    wui_tk_ft_fallback_thread_reset();
-    if (wui_tk_ft_lib) {
-        FT_Done_FreeType(wui_tk_ft_lib);
+    ts->last_scan.cps = NULL;
+    wui_tk_ft_shape_slot_reset(ts);
+    wui_tk_ft_fallback_slot_reset(ts);
+    wui_tk_ft_release_all_faces(ts);
+    if (ts->ft_lib) {
+        FT_Done_FreeType(ts->ft_lib);
+        ts->ft_lib = NULL;
     }
-    wui_tk_ft_lib = NULL;
-    if (!ft_new_library()) {
+    if (!ft_new_library(session, ts)) {
         return false;
     }
-    wui_tk_ft_face_reload_configured();
-    if (!wui_tk_ft_num_faces) {
-        wui_tk_ft_faces_release_table();
-        FT_Done_FreeType(wui_tk_ft_lib);
-        wui_tk_ft_lib = NULL;
-        synced_epoch = 0u;
+    wui_tk_ft_face_reload_configured(ft, ts);
+    if (!ts->num_faces) {
+        wui_tk_ft_faces_release_table(ts);
+        FT_Done_FreeType(ts->ft_lib);
+        ts->ft_lib = NULL;
+        ts->synced_epoch = 0u;
         return false;
     }
-    synced_epoch = e;
+    ts->synced_epoch = e;
     return true;
 }
 
 static void ft_thread_detach(void) {
-    last_scan.cps = NULL;
-    wui_tk_ft_release_all_faces();
-    wui_tk_ft_faces_release_table();
-    wui_tk_ft_shape_thread_reset();
-    wui_tk_ft_face_stamp = 0u;
-    wui_tk_ft_fallback_thread_reset();
-    if (wui_tk_ft_lib) {
-        FT_Done_FreeType(wui_tk_ft_lib);
-        wui_tk_ft_lib = NULL;
-    }
-    synced_epoch = 0u;
+    wui_tk_ft_tls_detach_all();
 }
 
-static bool ft_thread_ready(void) {
-    unsigned e = atomic_load_explicit(&wui_tk_ft_sync_epoch, memory_order_acquire);
-    if (wui_tk_ft_lib && synced_epoch == e) {
-        return true;
-    }
-    return ft_thread_attach();
-}
-
-static wui_tk_cell_font_handle *ft_face_open(const wui_tk_font_instance_desc *desc) {
-    if (!desc || !ft_thread_ready()) {
+static wui_tk_cell_font_handle *ft_face_open(wui_tk_font_session *session,
+                                             const wui_tk_font_instance_desc *desc) {
+    if (!session || !desc) {
         return NULL;
     }
-    if (!wui_tk_ft_family_ensure(desc->family_list)) {
+    struct wui_tk_ft_session *ft = wui_tk_ft_session_get(session);
+    if (!ft || !ft_thread_ready(session)) {
+        return NULL;
+    }
+    if (!wui_tk_ft_family_ensure(session, desc->family_list)) {
         return NULL;
     }
     wui_tk_cell_font_handle *face = (wui_tk_cell_font_handle *)calloc(1u, sizeof(*face));
     if (!face) {
         return NULL;
     }
-    face->pixel_size = wui_tk_font_size_px(desc->size);
+    face->session = session;
+    face->pixel_size = wui_tk_font_size_px(session, desc->size);
     face->monospace = !desc->proportional;
-    cell_mode = !desc->proportional;
+    ft->cell_mode = !desc->proportional;
     return face;
 }
 
@@ -314,19 +342,20 @@ static void ft_face_close(wui_tk_cell_font_handle *face) {
 }
 
 static bool ft_face_metrics(wui_tk_cell_font_handle *face, wui_tk_cell_metrics *out) {
-    if (!face || !out) {
+    if (!face || !face->session || !out) {
         return false;
     }
-    if (!ft_thread_ready() || !wui_tk_ft_num_faces) {
+    wui_tk_ft_tls_slot *ts = ft_thread_ready(face->session);
+    if (!ts || !ts->num_faces) {
         return false;
     }
-    wui_tk_ft_ensure_primary_face(0);
-    if (!wui_tk_ft_faces[0].styles[0]) {
+    wui_tk_ft_ensure_primary_face(ts, 0);
+    if (!ts->faces[0].styles[0]) {
         return false;
     }
 
-    wui_tk_ft_size_faces(face->pixel_size);
-    wui_tk_cell_metrics m = wui_tk_ft_measure_cell(wui_tk_ft_faces[0].styles[0],
+    wui_tk_ft_size_faces(ts, face->pixel_size);
+    wui_tk_cell_metrics m = wui_tk_ft_measure_cell(face->session, ts->faces[0].styles[0],
                                                    face->pixel_size, face->monospace);
     m.pixel_size = face->pixel_size;
     wui_tk_font_thread_metrics_set(&m);
@@ -337,29 +366,36 @@ static bool ft_face_metrics(wui_tk_cell_font_handle *face, wui_tk_cell_metrics *
 static bool ft_rasterize_glyph(wui_tk_cell_font_handle *face, uint32_t codepoint,
                                uint16_t style, uint8_t phase,
                                const wui_tk_cell_metrics *m, wui_tk_glyph *out) {
-    if (!ft_thread_ready()) {
+    if (!face || !face->session) {
         return false;
     }
-    wui_tk_ft_cell_aligned = !face || face->monospace;
-    wui_tk_cell_face_activate(m);
+    wui_tk_font_session *session = face->session;
+    struct wui_tk_ft_session *ft = wui_tk_ft_session_get(session);
+    wui_tk_ft_tls_slot *ts = ft_thread_ready(session);
+    if (!ft || !ts) {
+        return false;
+    }
+    wui_tk_ft_cell_aligned = face->monospace;
+    wui_tk_cell_face_activate(session, m);
 
     uint32_t cps[WUI_TK_GRAPHEME_MAX_LEN];
-    int len = wui_tk_glyph_intern_expand(codepoint, cps, WUI_TK_GRAPHEME_MAX_LEN);
+    int len = wui_tk_glyph_intern_expand(session, codepoint, cps, WUI_TK_GRAPHEME_MAX_LEN);
     if (len > 1) {
         bool emoji = wui_tk_font_prefers_emoji(cps[0], style) ||
                      wui_tk_font_prefers_emoji(cps[len - 1], style);
-        if (ft_fit_coverable(cps, len, style, emoji, phase, out)) {
+        if (ft_fit_coverable(session, ft, ts, cps, len, style, emoji, phase, out)) {
             return true;
         }
     }
 
-    return ft_fit_coverable(&codepoint, 1, style,
+    return ft_fit_coverable(session, ft, ts, &codepoint, 1, style,
                             wui_tk_font_prefers_emoji(codepoint, style), phase, out);
 }
 
-static bool core_unchanged(const wui_tk_ft_shaped_run *run, const wui_tk_font_window *w) {
-    FT_Face ft = wui_tk_ft_faces[run->slot].styles[run->variant];
-    if (!ft) {
+static bool core_unchanged(wui_tk_ft_tls_slot *ts, const wui_tk_ft_shaped_run *run,
+                           const wui_tk_font_window *w) {
+    FT_Face ft_face = ts->faces[run->slot].styles[run->variant];
+    if (!ft_face) {
         return false;
     }
     const uint32_t *ascii_gid = NULL;
@@ -378,11 +414,11 @@ static bool core_unchanged(const wui_tk_ft_shaped_run *run, const wui_tk_font_wi
         if (__builtin_expect(cp < 128u, 1)) {
             if (__builtin_expect(!ascii_gid, 0)) {
                 ascii_gid = wui_tk_ft_ascii_gids(
-                    run->slot, (wui_tk_font_variant)run->variant, ft);
+                    ts, run->slot, (wui_tk_font_variant)run->variant, ft_face);
             }
             gid = ascii_gid[cp];
         } else {
-            gid = (uint32_t)FT_Get_Char_Index(ft, cp);
+            gid = (uint32_t)FT_Get_Char_Index(ft_face, cp);
         }
         if (g->gid != gid) {
             return false;
@@ -410,25 +446,31 @@ static wui_tk_font_run_result ft_shape_run(wui_tk_cell_font_handle *face,
                                            const wui_tk_font_window *w,
                                            const wui_tk_cell_metrics *m,
                                            wui_tk_glyph *cells) {
-    (void)face;
-    if (!ft_thread_ready()) {
+    if (!face || !face->session) {
         return WUI_TK_FONT_RUN_UNAVAILABLE;
     }
-    wui_tk_cell_face_activate(m);
+    wui_tk_font_session *session = face->session;
+    struct wui_tk_ft_session *ft = wui_tk_ft_session_get(session);
+    wui_tk_ft_tls_slot *ts = ft_thread_ready(session);
+    if (!ft || !ts) {
+        return WUI_TK_FONT_RUN_UNAVAILABLE;
+    }
+    wui_tk_ft_cell_aligned = face->monospace;
+    wui_tk_cell_face_activate(session, m);
     const uint32_t *cps = w->cps;
     int len = w->len;
     uint16_t style = w->style;
 
     uint16_t vstyle = style & WUI_TK_FONT_STYLE_VARIANT_MASK;
     uint64_t cfg_and;
-    if (last_scan.cps == cps && last_scan.len == len &&
-        last_scan.style == vstyle && last_scan.epoch == synced_epoch) {
-        cfg_and = last_scan.cfg_and;
-        last_scan.cps = NULL;
+    if (ts->last_scan.cps == cps && ts->last_scan.len == len &&
+        ts->last_scan.style == vstyle && ts->last_scan.epoch == ts->synced_epoch) {
+        cfg_and = ts->last_scan.cfg_and;
+        ts->last_scan.cps = NULL;
     } else {
-        last_scan.cps = NULL;
+        ts->last_scan.cps = NULL;
         int dead_at = -1;
-        cfg_and = wui_tk_ft_scan_run(cps, len, vstyle, NULL, &dead_at);
+        cfg_and = wui_tk_ft_scan_run(session, ft, ts, cps, len, vstyle, NULL, &dead_at);
         if (dead_at >= 0) {
             return WUI_TK_FONT_RUN_UNAVAILABLE;
         }
@@ -436,30 +478,31 @@ static wui_tk_font_run_result ft_shape_run(wui_tk_cell_font_handle *face,
 
     wui_tk_font_face_query q = WUI_TK_FONT_FACE_QUERY(cps[0], false);
     q.cfg_mask = cfg_and;
-    if (!cfg_and && !wui_tk_ft_fallback_run_covered(cps, len)) {
+    if (!cfg_and && !wui_tk_ft_fallback_run_covered(session, ft, ts, cps, len)) {
         return WUI_TK_FONT_RUN_UNAVAILABLE;
     }
 
     bool retry_suffix = false;
     wui_tk_ft_shaped_run run;
     int i;
-    while ((i = wui_tk_ft_next_face_for_run(&q, cps, len, style)) >= 0) {
-        if (wui_tk_ft_faces[i].is_emoji) {
+    while ((i = wui_tk_ft_next_face_for_run(session, ft, ts, &q, cps, len, style)) >= 0) {
+        if (ts->faces[i].is_emoji) {
             continue;
         }
         if (q.vfail) {
             retry_suffix = true;
         }
-        wui_tk_font_shape_result r = wui_tk_ft_shape(i, cps, len, style, w->script, &run);
+        wui_tk_font_shape_result r = wui_tk_ft_shape(session, ft, ts, i, cps, len, style,
+                                                     w->script, &run);
         if (r == WUI_TK_FONT_SHAPE_UNAVAILABLE) {
             retry_suffix = true;
             continue;
         }
-        if (r == WUI_TK_FONT_SHAPE_NO_SUBST || core_unchanged(&run, w)) {
+        if (r == WUI_TK_FONT_SHAPE_NO_SUBST || core_unchanged(ts, &run, w)) {
             return retry_suffix ? WUI_TK_FONT_RUN_UNAVAILABLE : WUI_TK_FONT_RUN_UNCHANGED;
         }
         keep_core(&run, w);
-        if (run.count && wui_tk_ft_fit_cells(&run, w->core_len, cells)) {
+        if (run.count && wui_tk_ft_fit_cells(session, ts, &run, w->core_len, cells)) {
             return WUI_TK_FONT_RUN_SHAPED;
         }
         retry_suffix = true;
@@ -467,21 +510,23 @@ static wui_tk_font_run_result ft_shape_run(wui_tk_cell_font_handle *face,
     return WUI_TK_FONT_RUN_UNAVAILABLE;
 }
 
-static uint64_t ft_backend_scan_run(const uint32_t *cps, int len, uint16_t style,
-                                    uint64_t *hash, int *dead_at) {
-    last_scan.cps = NULL;
-    if (ft_thread_ready()) {
+static uint64_t ft_backend_scan_run(wui_tk_font_session *session, const uint32_t *cps,
+                                    int len, uint16_t style, uint64_t *hash, int *dead_at) {
+    struct wui_tk_ft_session *ft = wui_tk_ft_session_get(session);
+    wui_tk_ft_tls_slot *ts = ft_thread_ready(session);
+    if (ft && ts) {
+        ts->last_scan.cps = NULL;
         int dead = -1;
-        uint64_t cfg_and = wui_tk_ft_scan_run(cps, len, style, hash, &dead);
+        uint64_t cfg_and = wui_tk_ft_scan_run(session, ft, ts, cps, len, style, hash, &dead);
         if (dead_at) {
             *dead_at = dead;
         }
         if (dead < 0) {
-            last_scan.cps = cps;
-            last_scan.cfg_and = cfg_and;
-            last_scan.len = len;
-            last_scan.style = style;
-            last_scan.epoch = synced_epoch;
+            ts->last_scan.cps = cps;
+            ts->last_scan.cfg_and = cfg_and;
+            ts->last_scan.len = len;
+            ts->last_scan.style = style;
+            ts->last_scan.epoch = ts->synced_epoch;
         }
         return cfg_and;
     }
@@ -499,19 +544,24 @@ static uint64_t ft_backend_scan_run(const uint32_t *cps, int len, uint16_t style
 }
 
 static hb_face_t *ft_layout_face(wui_tk_cell_font_handle *face, uint16_t style) {
-    (void)face;
-    if (!ft_thread_ready() || !wui_tk_ft_num_faces) {
+    if (!face || !face->session) {
         return NULL;
     }
-    wui_tk_ft_ensure_primary_face(0);
+    wui_tk_font_session *session = face->session;
+    struct wui_tk_ft_session *ft = wui_tk_ft_session_get(session);
+    wui_tk_ft_tls_slot *ts = ft_thread_ready(session);
+    if (!ft || !ts || !ts->num_faces) {
+        return NULL;
+    }
+    wui_tk_ft_ensure_primary_face(ts, 0);
     wui_tk_font_variant want = wui_tk_font_variant_of(style);
     if (want) {
-        wui_tk_ft_ensure_styled_face(0, want);
+        wui_tk_ft_ensure_styled_face(session, ft, ts, 0, want);
     }
-    FT_Face ft = wui_tk_ft_faces[0].styles[want]
-        ? wui_tk_ft_faces[0].styles[want]
-        : wui_tk_ft_faces[0].styles[0];
-    return ft ? hb_ft_face_create_referenced(ft) : NULL;
+    FT_Face ft_face = ts->faces[0].styles[want]
+        ? ts->faces[0].styles[want]
+        : ts->faces[0].styles[0];
+    return ft_face ? hb_ft_face_create_referenced(ft_face) : NULL;
 }
 
 const wui_tk_cell_font_backend wui_tk_cell_backend_freetype = {

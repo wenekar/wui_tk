@@ -98,6 +98,8 @@ static void retained_start(wui_tk_app *app, void *userdata) {
     wui_tk_app_set_title(NULL, "Retained runner (active)");
     wui_tk_native_window native = wui_tk_app_native_window(NULL);
     assert((unsigned)native.kind <= (unsigned)WUI_TK_NATIVE_WINDOW_HWND);
+    wui_tk_font_session *fonts = wui_tk_app_fonts(app);
+    assert(fonts != NULL && wui_tk_app_fonts(NULL) == fonts);
 }
 
 static void retained_stop(void *userdata) {
@@ -223,7 +225,39 @@ static wui_tk_status run_retained(void) {
     return status;
 }
 
+static void borrowed_fonts_start(wui_tk_app *app, void *userdata) {
+    wui_tk_font_session *expected = userdata;
+    assert(wui_tk_app_fonts(app) == expected);
+    assert(wui_tk_app_fonts(NULL) == expected);
+    wui_tk_app_request_quit(app);
+}
+
+static wui_tk_status run_borrowed_fonts(void) {
+    wui_tk_font_session *caller_fonts = NULL;
+    assert(wui_tk_font_new_session(&caller_fonts) == WUI_TK_OK);
+    const wui_tk_font_settings want = { .cell_size_pt = 13 };
+    assert(wui_tk_font_set_settings(caller_fonts, &want) == WUI_TK_OK);
+
+    wui_tk_widget root;
+    wui_tk_widget_init(&root, NULL, NULL);
+    wui_tk_status status = wui_tk_app_run(&(wui_tk_app_desc){
+        .title = "Borrowed fonts",
+        .root = &root,
+        .fonts = caller_fonts,
+        .userdata = caller_fonts,
+        .start = borrowed_fonts_start,
+    });
+    /* Caller's borrowed session must stay alive and keep its settings after app exit. */
+    wui_tk_font_settings after = {0};
+    assert(wui_tk_font_get_settings(caller_fonts, &after) == WUI_TK_OK);
+    assert(after.cell_size_pt == 13);
+    assert(wui_tk_app_fonts(NULL) == NULL);
+    wui_tk_font_done_session(caller_fonts);
+    return status;
+}
+
 int main(void) {
+    assert(wui_tk_app_fonts(NULL) == NULL);
     assert(wui_tk_app_run(&(wui_tk_app_desc){ .title = "Missing root" }) == WUI_TK_ERR_INVALID_ARG);
 #ifdef __linux__
     if (!getenv("DISPLAY") && !getenv("WAYLAND_DISPLAY") && !getenv("SDL_VIDEODRIVER")) {
@@ -236,6 +270,12 @@ int main(void) {
     }
     if (status != WUI_TK_OK) {
         fprintf(stderr, "Retained runner: %s\n", wui_tk_status_string(status));
+        return 1;
+    }
+    assert(wui_tk_app_fonts(NULL) == NULL);
+    status = run_borrowed_fonts();
+    if (status != WUI_TK_OK) {
+        fprintf(stderr, "Borrowed fonts runner: %s\n", wui_tk_status_string(status));
         return 1;
     }
     return 0;

@@ -216,6 +216,8 @@ typedef struct wui_tk_yasl_host {
     wui_tk_keymap keymap;
     bool keymap_loaded;
     wui_tk_yasl_observer_box *observer;
+    /* Borrowed font session attached via wui_tk_yasl_host_set_fonts(), or NULL. */
+    wui_tk_font_session *fonts;
 } wui_tk_yasl_host;
 
 typedef struct wui_tk_yasl_frame {
@@ -341,6 +343,17 @@ WUI_TK_EXPORT void wui_tk_yasl_host_init(
 WUI_TK_EXPORT void wui_tk_yasl_host_set_observer(
     wui_tk_yasl_host *host,
     const wui_tk_host_observer *observer);
+/* Associates a borrowed font session with host for window sizing, UI scaling, and
+ * inspector font queries. Pass NULL to detach the session. Keep fonts alive until every
+ * window of host closes and wui_tk_yasl_host_destroy() returns, or until replaced with
+ * NULL. Ignores a NULL host. */
+WUI_TK_EXPORT void wui_tk_yasl_host_set_fonts(
+    wui_tk_yasl_host *host,
+    wui_tk_font_session *fonts);
+/* Returns the borrowed font session associated with host, or NULL when host is NULL or no
+ * session is attached. */
+WUI_TK_EXPORT wui_tk_font_session *wui_tk_yasl_host_fonts(
+    const wui_tk_yasl_host *host);
 WUI_TK_EXPORT bool wui_tk_yasl_host_request_close(wui_tk_yasl_window *w);
 WUI_TK_EXPORT bool wui_tk_yasl_host_request_quit(wui_tk_yasl_host *host);
 WUI_TK_EXPORT void wui_tk_yasl_host_destroy(wui_tk_yasl_host *host);
@@ -359,7 +372,11 @@ WUI_TK_EXPORT bool wui_tk_yasl_host_bind_scope(
 WUI_TK_EXPORT void wui_tk_yasl_host_release_scope(wui_tk_yasl_host *host, uint8_t scope);
 
 /* Window lifecycle, composition, presentation, and platform surface queries */
-WUI_TK_EXPORT wui_tk_vec2i wui_tk_yasl_default_size(const wui_tk_yasl_config *config);
+/* Computes the default initial window pixel size from config and fonts. Falls back to
+ * built-in 8x16 cell metrics when fonts is NULL or cell metrics are unavailable. */
+WUI_TK_EXPORT wui_tk_vec2i wui_tk_yasl_default_size(
+    const wui_tk_yasl_config *config,
+    wui_tk_font_session *fonts);
 WUI_TK_EXPORT wui_tk_yasl_window *wui_tk_yasl_window_open(
     wui_tk_yasl_host *host,
     const wui_tk_yasl_open_spec *spec);

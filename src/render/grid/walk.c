@@ -38,6 +38,7 @@ struct look {
 
 struct walk {
     wui_tk_font_instance *fi;
+    wui_tk_font_session *fonts;
     const wui_tk_grid_cell *cells;
     wui_tk_grid_cell_fn cell;
     wui_tk_grid_run_fn run;
@@ -87,24 +88,24 @@ static inline bool l0_match(const struct walk *w, uint32_t fg, uint32_t bg) {
     return !w->l0_only || (fg == w->l0_fg && bg == w->l0_bg);
 }
 
-static inline void read_slice(const wui_tk_grid_view *grid, int32_t row,
-                              int32_t a, int32_t b, wui_tk_grid_cell *cells) {
+static inline void read_slice(const wui_tk_grid_view *grid, wui_tk_font_session *fonts,
+                              int32_t row, int32_t a, int32_t b, wui_tk_grid_cell *cells) {
     /* A conforming adapter fills [a, b); zeroing only the requested slice keeps
      * a short row harmless without touching unread columns. */
     memset(cells + a, 0, (size_t)(b - a) * sizeof(*cells));
-    grid->ops->read_row(grid->source, row, a, b, cells + a);
+    grid->ops->read_row(grid->source, fonts, row, a, b, cells + a);
 }
 
 /* Expands leftward from c0 in doubling chunks to find the first column of the
  * shaping segment containing c0, including a leading SHAPE_BREAK cell. */
-static int find_segment_start(const wui_tk_grid_view *grid, int32_t row,
-                              int c0, wui_tk_grid_cell *cells) {
+static int find_segment_start(const wui_tk_grid_view *grid, wui_tk_font_session *fonts,
+                              int32_t row, int c0, wui_tk_grid_cell *cells) {
     const wui_tk_grid_cell *first = &cells[c0];
     int lo = c0;
     int chunk = 16;
     while (lo > 0) {
         int next_lo = lo > chunk ? lo - chunk : 0;
-        read_slice(grid, row, next_lo, lo, cells);
+        read_slice(grid, fonts, row, next_lo, lo, cells);
         for (int k = lo - 1; k >= next_lo; k--) {
             if (!shapeable(&cells[k]) || !same_segment(&cells[k], first)) {
                 return k + 1;
@@ -123,14 +124,14 @@ static int find_segment_start(const wui_tk_grid_view *grid, int32_t row,
 
 /* Expands rightward from c1 in doubling chunks until the shaping segment
  * containing c1 - 1 terminates, returning the exclusive end column. */
-static int find_segment_limit(const wui_tk_grid_view *grid, int32_t row, int32_t cols,
-                              int c1, wui_tk_grid_cell *cells) {
+static int find_segment_limit(const wui_tk_grid_view *grid, wui_tk_font_session *fonts,
+                              int32_t row, int32_t cols, int c1, wui_tk_grid_cell *cells) {
     const wui_tk_grid_cell *last = &cells[c1 - 1];
     int hi = c1;
     int chunk = 16;
     while (hi < cols) {
         int next_hi = cols - hi > chunk ? hi + chunk : cols;
-        read_slice(grid, row, hi, next_hi, cells);
+        read_slice(grid, fonts, row, hi, next_hi, cells);
         for (int k = hi; k < next_hi; k++) {
             if (!shapeable(&cells[k]) || (cells[k].flags & WUI_TK_CELL_SHAPE_BREAK) ||
                 !same_segment(&cells[k], last)) {
@@ -170,7 +171,7 @@ static inline struct look cell_look(struct walk *w, const wui_tk_grid_cell *c) {
     uint64_t id;
     if (WUI_TK_EXPECT(c->text > 0x10FFFFu, 0)) {
         if (!w->epoch_checked) {
-            w->epoch_valid = (wui_tk_glyph_intern_epoch() == w->epoch);
+            w->epoch_valid = (wui_tk_glyph_intern_epoch(w->fonts) == w->epoch);
             w->epoch_checked = true;
         }
         id = w->epoch_valid
@@ -569,27 +570,29 @@ bool wui_tk_grid_walk_row_cols(wui_tk_font_instance *font, const wui_tk_grid_vie
         return false;
     }
     const bool no_shape = (flags & WUI_TK_GRID_WALK_NO_SHAPE) != 0;
-    uint32_t before = wui_tk_glyph_intern_epoch();
+    wui_tk_font_session *fonts = wui_tk_font_instance_session(font);
+    uint32_t before = wui_tk_glyph_intern_epoch(fonts);
     int lo = c0;
     int hi = c1;
-    read_slice(grid, row, lo, hi, cells);
+    read_slice(grid, fonts, row, lo, hi, cells);
     int seg0 = c0;
     if (lo > 0) {
         if (cells[c0].flags & WUI_TK_CELL_WIDE_TAIL) {
-            read_slice(grid, row, c0 - 1, c0, cells);
+            read_slice(grid, fonts, row, c0 - 1, c0, cells);
         } else if (!no_shape && shapeable(&cells[c0]) &&
                    !(cells[c0].flags & WUI_TK_CELL_SHAPE_BREAK)) {
-            seg0 = find_segment_start(grid, row, c0, cells);
+            seg0 = find_segment_start(grid, fonts, row, c0, cells);
         }
     }
     if (!no_shape && hi < cols && shapeable(&cells[c1 - 1])) {
-        hi = find_segment_limit(grid, row, cols, c1, cells);
+        hi = find_segment_limit(grid, fonts, row, cols, c1, cells);
     }
     uint32_t *cps = (hi - seg0 > 1 && !no_shape)
         ? wui_tk_grid_thread_scratch(hi - seg0)
         : NULL;
     struct walk w = {
         .fi = font,
+        .fonts = fonts,
         .cells = cells,
         .cell = sink->cell,
         .run = sink->run,

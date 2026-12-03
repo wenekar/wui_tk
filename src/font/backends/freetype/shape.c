@@ -1,4 +1,4 @@
-/* FreeType + HarfBuzz run shaping, thread-local raster cache, and cell fitting. */
+/* FreeType + HarfBuzz run shaping, per-slot raster cache, and cell fitting. */
 
 #define _GNU_SOURCE
 #include "font/internal/freetype.h"
@@ -10,31 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-static _Thread_local hb_buffer_t *shape_buffer;
-
 #define RASTER_CACHE_INIT 256u
-
-struct raster_entry {
-    FT_BitmapGlyph glyph;
-    int advance_px;
-    unsigned slot_reuse;
-    uint32_t gid;
-    unsigned fit_pass;
-    uint16_t slot;
-    uint16_t px;
-    uint8_t style;
-    uint8_t hinting;
-    uint8_t phase;
-    bool valid;
-};
-
-_Static_assert(sizeof(struct raster_entry) == 32, "raster_entry grew");
-_Static_assert(WUI_TK_MAX_FACES <= UINT16_MAX + 1, "face slots fit in 16 bits");
-
-static _Thread_local struct raster_entry *raster_cache;
-static _Thread_local unsigned raster_cap;
-static _Thread_local unsigned raster_count;
-static _Thread_local unsigned fit_pass;
 
 static unsigned raster_hash(int slot, uint32_t gid, unsigned style, unsigned cap) {
     uint64_t h = (uint64_t)gid * UINT64_C(0x9e3779b97f4a7c15);
@@ -44,15 +20,16 @@ static unsigned raster_hash(int slot, uint32_t gid, unsigned style, unsigned cap
     return (unsigned)h & (cap - 1u);
 }
 
-static bool raster_cache_rehash(unsigned new_cap) {
-    struct raster_entry *next = (struct raster_entry *)calloc(new_cap, sizeof(*next));
+static bool raster_cache_rehash(wui_tk_ft_tls_slot *ts, unsigned new_cap) {
+    struct wui_tk_ft_raster_entry *next =
+        (struct wui_tk_ft_raster_entry *)calloc(new_cap, sizeof(*next));
     if (!next) {
         return false;
     }
     unsigned mask = new_cap - 1u;
     unsigned live = 0u;
-    for (unsigned i = 0u; i < raster_cap; i++) {
-        struct raster_entry *src = &raster_cache[i];
+    for (unsigned i = 0u; i < ts->raster_cap; i++) {
+        struct wui_tk_ft_raster_entry *src = &ts->raster_cache[i];
         if (!src->valid) {
             if (src->glyph) {
                 FT_Done_Glyph((FT_Glyph)src->glyph);
@@ -67,114 +44,116 @@ static bool raster_cache_rehash(unsigned new_cap) {
         next[idx] = *src;
         live++;
     }
-    free(raster_cache);
-    raster_cache = next;
-    raster_cap = new_cap;
-    raster_count = live;
+    free(ts->raster_cache);
+    ts->raster_cache = next;
+    ts->raster_cap = new_cap;
+    ts->raster_count = live;
     return true;
 }
 
-static bool raster_cache_ensure(unsigned extra) {
-    if (!raster_cache) {
+static bool raster_cache_ensure(wui_tk_ft_tls_slot *ts, unsigned extra) {
+    if (!ts->raster_cache) {
         unsigned cap = RASTER_CACHE_INIT;
         while ((uint64_t)extra * 10u > (uint64_t)cap * 7u && cap <= UINT_MAX / 2u) {
             cap *= 2u;
         }
-        raster_cache = (struct raster_entry *)calloc(cap, sizeof(*raster_cache));
-        if (!raster_cache) {
+        ts->raster_cache = (struct wui_tk_ft_raster_entry *)calloc(cap, sizeof(*ts->raster_cache));
+        if (!ts->raster_cache) {
             return false;
         }
-        raster_cap = cap;
-        raster_count = 0u;
+        ts->raster_cap = cap;
+        ts->raster_count = 0u;
         return true;
     }
-    unsigned new_cap = raster_cap;
-    while ((uint64_t)(raster_count + extra) * 10u > (uint64_t)new_cap * 7u &&
+    unsigned new_cap = ts->raster_cap;
+    while ((uint64_t)(ts->raster_count + extra) * 10u > (uint64_t)new_cap * 7u &&
            new_cap <= UINT_MAX / 2u) {
         new_cap *= 2u;
     }
-    if (new_cap == raster_cap) {
+    if (new_cap == ts->raster_cap) {
         return true;
     }
-    return raster_cache_rehash(new_cap);
+    return raster_cache_rehash(ts, new_cap);
 }
 
-void wui_tk_ft_raster_cache_clear(void) {
-    if (!raster_cache) {
+void wui_tk_ft_raster_cache_clear(wui_tk_ft_tls_slot *ts) {
+    if (!ts || !ts->raster_cache) {
         return;
     }
-    for (unsigned i = 0u; i < raster_cap; i++) {
-        if (raster_cache[i].glyph) {
-            FT_Done_Glyph((FT_Glyph)raster_cache[i].glyph);
+    for (unsigned i = 0u; i < ts->raster_cap; i++) {
+        if (ts->raster_cache[i].glyph) {
+            FT_Done_Glyph((FT_Glyph)ts->raster_cache[i].glyph);
         }
-        raster_cache[i].valid = false;
-        raster_cache[i].glyph = NULL;
+        ts->raster_cache[i].valid = false;
+        ts->raster_cache[i].glyph = NULL;
     }
-    raster_count = 0u;
+    ts->raster_count = 0u;
 }
 
-bool wui_tk_ft_shape_buffer_live(void) {
-    return shape_buffer != NULL;
-}
-
-void wui_tk_ft_shape_thread_reset(void) {
-    if (shape_buffer) {
-        hb_buffer_destroy(shape_buffer);
-        shape_buffer = NULL;
+void wui_tk_ft_shape_slot_reset(wui_tk_ft_tls_slot *ts) {
+    if (!ts) {
+        return;
     }
-    wui_tk_ft_raster_cache_clear();
-    free(raster_cache);
-    raster_cache = NULL;
-    raster_cap = 0u;
-    raster_count = 0u;
+    if (ts->shape_buffer) {
+        hb_buffer_destroy(ts->shape_buffer);
+        ts->shape_buffer = NULL;
+    }
+    wui_tk_ft_raster_cache_clear(ts);
+    free(ts->raster_cache);
+    ts->raster_cache = NULL;
+    ts->raster_cap = 0u;
+    ts->raster_count = 0u;
 }
 
 enum { RASTER_OBLIQUE = 4, RASTER_EMBOLDEN = 8 };
 _Static_assert((WUI_TK_FONT_STYLE_VARIANT_MASK & (RASTER_OBLIQUE | RASTER_EMBOLDEN)) == 0,
                "the synthesis bits sit above the variant bits");
 
-static const struct raster_entry *raster_fetch(int slot, wui_tk_font_variant variant,
-                                               uint32_t gid, bool oblique,
-                                               bool embolden, uint8_t phase) {
-    if (slot < 0 || slot >= wui_tk_ft_num_faces ||
+static const struct wui_tk_ft_raster_entry *raster_fetch(const wui_tk_font_session *session,
+                                                         wui_tk_ft_tls_slot *ts, int slot,
+                                                         wui_tk_font_variant variant,
+                                                         uint32_t gid, bool oblique,
+                                                         bool embolden, uint8_t phase) {
+    if (!ts || slot < 0 || slot >= ts->num_faces ||
         (unsigned)variant >= WUI_TK_FONT_VARIANT_COUNT || !gid) {
         return NULL;
     }
-    if (!raster_cache && !raster_cache_ensure(1u)) {
+    if (!ts->raster_cache && !raster_cache_ensure(ts, 1u)) {
         return NULL;
     }
-    FT_Face face = wui_tk_ft_faces[slot].styles[variant];
+    FT_Face face = ts->faces[slot].styles[variant];
     if (!face) {
         return NULL;
     }
 
     unsigned bits = (unsigned)variant | (oblique ? RASTER_OBLIQUE : 0u) |
                     (embolden ? RASTER_EMBOLDEN : 0u);
-    unsigned px = (unsigned)wui_tk_ft_faces[slot].applied_px;
-    unsigned mask = raster_cap - 1u;
+    unsigned px = (unsigned)ts->faces[slot].applied_px;
+    unsigned mask = ts->raster_cap - 1u;
     unsigned key = bits ^ (px << 4) ^ ((unsigned)phase << 24);
-    unsigned idx = raster_hash(slot, gid, key, raster_cap);
-    struct raster_entry *e = &raster_cache[idx];
-    for (unsigned p = 0u; p < raster_cap; p++) {
+    unsigned idx = raster_hash(slot, gid, key, ts->raster_cap);
+    uint8_t hint_key = wui_tk_raster_hint_key(session);
+    struct wui_tk_ft_raster_entry *e = &ts->raster_cache[idx];
+    for (unsigned p = 0u; p < ts->raster_cap; p++) {
         if (e->valid && e->slot == (uint16_t)slot &&
-            e->slot_reuse == wui_tk_ft_faces[slot].slot_reuse &&
+            e->slot_reuse == ts->faces[slot].slot_reuse &&
             e->gid == gid && e->style == (uint8_t)bits && e->px == (uint16_t)px &&
-            e->phase == phase && e->hinting == wui_tk_raster_hint_key()) {
-            e->fit_pass = fit_pass;
+            e->phase == phase && e->hinting == hint_key) {
+            e->fit_pass = ts->fit_pass;
             return e;
         }
-        if (!e->valid || e->fit_pass != fit_pass) {
+        if (!e->valid || e->fit_pass != ts->fit_pass) {
             break;
         }
         idx = (idx + 1u) & mask;
-        e = &raster_cache[idx];
+        e = &ts->raster_cache[idx];
     }
-    if (e->valid && e->fit_pass == fit_pass) {
+    if (e->valid && e->fit_pass == ts->fit_pass) {
         return NULL;
     }
 
-    int load_flags = wui_tk_font_ft_load_flags();
-    FT_Render_Mode render_mode = wui_tk_font_ft_render_mode();
+    int load_flags = wui_tk_font_ft_load_flags(session);
+    FT_Render_Mode render_mode = wui_tk_font_ft_render_mode(session);
 
     FT_Vector delta = { .x = (FT_Pos)phase * 16, .y = 0 };
     FT_Set_Transform(face, NULL, &delta);
@@ -221,7 +200,7 @@ static const struct raster_entry *raster_fetch(int slot, wui_tk_font_variant var
     }
 
     if (!e->valid) {
-        raster_count++;
+        ts->raster_count++;
     }
     if (e->glyph) {
         FT_Done_Glyph((FT_Glyph)e->glyph);
@@ -230,53 +209,59 @@ static const struct raster_entry *raster_fetch(int slot, wui_tk_font_variant var
     e->advance_px = wui_tk_ft_px_round(face->glyph->advance.x);
     e->px = (uint16_t)px;
     e->slot = (uint16_t)slot;
-    e->slot_reuse = wui_tk_ft_faces[slot].slot_reuse;
+    e->slot_reuse = ts->faces[slot].slot_reuse;
     e->gid = gid;
     e->style = (uint8_t)bits;
     e->phase = phase;
-    e->hinting = wui_tk_raster_hint_key();
-    e->fit_pass = fit_pass;
+    e->hinting = hint_key;
+    e->fit_pass = ts->fit_pass;
     e->valid = true;
     return e;
 }
 
-wui_tk_font_shape_result wui_tk_ft_shape(int slot, const uint32_t *cps, int len,
+wui_tk_font_shape_result wui_tk_ft_shape(wui_tk_font_session *session,
+                                         struct wui_tk_ft_session *ft,
+                                         wui_tk_ft_tls_slot *ts, int slot,
+                                         const uint32_t *cps, int len,
                                          uint16_t flags, uint32_t script,
                                          wui_tk_ft_shaped_run *out) {
-    if (!out || !cps || len < 1 || len > WUI_TK_FONT_RUN_MAX) {
+    if (!ts || !out || !cps || len < 1 || len > WUI_TK_FONT_RUN_MAX) {
         return WUI_TK_FONT_SHAPE_UNAVAILABLE;
     }
-    if (slot < 0 || slot >= wui_tk_ft_num_faces) {
+    if (slot < 0 || slot >= ts->num_faces) {
         return WUI_TK_FONT_SHAPE_UNAVAILABLE;
     }
-    wui_tk_ft_ensure_primary_face(slot);
-    if (!wui_tk_ft_faces[slot].styles[0]) {
+    wui_tk_ft_ensure_primary_face(ts, slot);
+    if (!ts->faces[slot].styles[0]) {
         return WUI_TK_FONT_SHAPE_UNAVAILABLE;
     }
-    wui_tk_ft_faces[slot].last_used = ++wui_tk_ft_face_stamp;
+    ts->faces[slot].last_used = ++ts->face_stamp;
 
     bool italic = (flags & WUI_TK_FONT_STYLE_ITALIC) != 0u;
-    bool emoji = wui_tk_ft_faces[slot].is_emoji;
+    bool emoji = ts->faces[slot].is_emoji;
     bool bold = (flags & WUI_TK_FONT_STYLE_BOLD) != 0u && !emoji;
 
     wui_tk_font_variant variant = WUI_TK_FONT_VARIANT_REGULAR;
     wui_tk_font_variant want = emoji ? WUI_TK_FONT_VARIANT_REGULAR : wui_tk_font_variant_of(flags);
     if (want) {
-        variant = wui_tk_ft_pick_face_style(slot, cps, len, want);
+        variant = wui_tk_ft_pick_face_style(session, ft, ts, slot, cps, len, want);
     }
     bool oblique = italic && !emoji && !(variant & WUI_TK_FONT_VARIANT_ITALIC);
     bool embolden = bold && !(variant & WUI_TK_FONT_VARIANT_BOLD);
-    FT_Face ft = wui_tk_ft_faces[slot].styles[variant];
+    FT_Face ft_face = ts->faces[slot].styles[variant];
 
-    hb_font_t *hb = wui_tk_ft_face_hb_font(slot, variant);
+    hb_font_t *hb = wui_tk_ft_face_hb_font(session, ft, ts, slot, variant);
     if (!hb) {
         return WUI_TK_FONT_SHAPE_UNAVAILABLE;
     }
 
-    if (!shape_buffer) {
-        shape_buffer = hb_buffer_create();
+    if (!ts->shape_buffer) {
+        ts->shape_buffer = hb_buffer_create();
+        if (!ts->shape_buffer) {
+            return WUI_TK_FONT_SHAPE_UNAVAILABLE;
+        }
     }
-    hb_buffer_t *buf = shape_buffer;
+    hb_buffer_t *buf = ts->shape_buffer;
     hb_buffer_clear_contents(buf);
     hb_buffer_add_codepoints(buf, cps, len, 0u, len);
     if (script) {
@@ -309,11 +294,11 @@ wui_tk_font_shape_result wui_tk_ft_shape(int slot, const uint32_t *cps, int len,
             uint32_t gid;
             if (__builtin_expect(cp < 128u, 1)) {
                 if (__builtin_expect(!ascii_gid, 0)) {
-                    ascii_gid = wui_tk_ft_ascii_gids(slot, variant, ft);
+                    ascii_gid = wui_tk_ft_ascii_gids(ts, slot, variant, ft_face);
                 }
                 gid = ascii_gid[cp];
             } else {
-                gid = (uint32_t)FT_Get_Char_Index(ft, cp);
+                gid = (uint32_t)FT_Get_Char_Index(ft_face, cp);
             }
             if (info[k].codepoint != gid) {
                 substituted = true;
@@ -339,8 +324,8 @@ wui_tk_font_shape_result wui_tk_ft_shape(int slot, const uint32_t *cps, int len,
     return substituted ? WUI_TK_FONT_SHAPE_SHAPED : WUI_TK_FONT_SHAPE_NO_SUBST;
 }
 
-static void ink_add_box(wui_tk_font_box *ink, const struct raster_entry **ras,
-                        const struct raster_entry *e, wui_tk_font_box b,
+static void ink_add_box(wui_tk_font_box *ink, const struct wui_tk_ft_raster_entry **ras,
+                        const struct wui_tk_ft_raster_entry *e, wui_tk_font_box b,
                         int *left, int *top, int *right, int *bottom,
                         int *drawn) {
     if (!*drawn) {
@@ -373,7 +358,7 @@ static wui_tk_font_box scale_box(const wui_tk_font_box *b, wui_tk_font_box box,
 }
 
 struct run_ink {
-    const struct raster_entry *ras[WUI_TK_FONT_RUN_MAX];
+    const struct wui_tk_ft_raster_entry *ras[WUI_TK_FONT_RUN_MAX];
     wui_tk_font_box boxes[WUI_TK_FONT_RUN_MAX];
     int left, top, right, bottom, drawn;
     int advance;
@@ -386,17 +371,18 @@ static int clamp_ink_coord(int64_t v) {
     return (int)v;
 }
 
-static bool collect_run_ink(const wui_tk_ft_shaped_run *run, bool by_cluster,
+static bool collect_run_ink(const wui_tk_font_session *session, wui_tk_ft_tls_slot *ts,
+                            const wui_tk_ft_shaped_run *run, bool by_cluster,
                             uint8_t phase, struct run_ink *out) {
     int64_t pen_x = 0, pen_y = 0, advance = 0;
-    if (!raster_cache_ensure((unsigned)run->count)) {
+    if (!raster_cache_ensure(ts, (unsigned)run->count)) {
         return false;
     }
-    fit_pass++;
+    ts->fit_pass++;
     for (int i = 0; i < run->count; i++) {
         const wui_tk_ft_shaped_glyph *sg = &run->glyphs[i];
-        const struct raster_entry *e = raster_fetch(
-            run->slot, (wui_tk_font_variant)run->variant,
+        const struct wui_tk_ft_raster_entry *e = raster_fetch(
+            session, ts, run->slot, (wui_tk_font_variant)run->variant,
             sg->gid, run->oblique, run->embolden, phase);
         if (!e || !wui_tk_ft_supported_pixel_mode(&e->glyph->bitmap)) {
             return false;
@@ -456,16 +442,17 @@ static bool draw_run_ink(wui_tk_glyph *g, const struct run_ink *ri,
     return true;
 }
 
-bool wui_tk_ft_fit_single(const wui_tk_ft_shaped_run *run, uint8_t phase, wui_tk_glyph *g) {
-    if (!run || !g || run->count < 1 || run->count > WUI_TK_FONT_RUN_MAX) {
+bool wui_tk_ft_fit_single(const wui_tk_font_session *session, wui_tk_ft_tls_slot *ts,
+                          const wui_tk_ft_shaped_run *run, uint8_t phase, wui_tk_glyph *g) {
+    if (!ts || !run || !g || run->count < 1 || run->count > WUI_TK_FONT_RUN_MAX) {
         return false;
     }
-    if (run->slot < 0 || run->slot >= wui_tk_ft_num_faces) {
+    if (run->slot < 0 || run->slot >= ts->num_faces) {
         return false;
     }
 
     struct run_ink ri = {0};
-    if (!collect_run_ink(run, false, phase, &ri)) {
+    if (!collect_run_ink(session, ts, run, false, phase, &ri)) {
         return false;
     }
     if (ri.color && ri.drawn > 1) {
@@ -499,17 +486,18 @@ bool wui_tk_ft_fit_single(const wui_tk_ft_shaped_run *run, uint8_t phase, wui_tk
            draw_run_ink(g, &ri, box, run_w, run_h, &inked);
 }
 
-bool wui_tk_ft_fit_cells(const wui_tk_ft_shaped_run *run, int n_cells, wui_tk_glyph *cells) {
-    if (!run || !cells || n_cells < 1 || n_cells > WUI_TK_FONT_RUN_MAX ||
+bool wui_tk_ft_fit_cells(const wui_tk_font_session *session, wui_tk_ft_tls_slot *ts,
+                         const wui_tk_ft_shaped_run *run, int n_cells, wui_tk_glyph *cells) {
+    if (!ts || !run || !cells || n_cells < 1 || n_cells > WUI_TK_FONT_RUN_MAX ||
         run->count < 1 || run->count > WUI_TK_FONT_RUN_MAX) {
         return false;
     }
-    if (run->slot < 0 || run->slot >= wui_tk_ft_num_faces) {
+    if (run->slot < 0 || run->slot >= ts->num_faces) {
         return false;
     }
 
     struct run_ink ri = {0};
-    if (!collect_run_ink(run, true, 0u, &ri)) {
+    if (!collect_run_ink(session, ts, run, true, 0u, &ri)) {
         return false;
     }
     if (!ri.drawn) {

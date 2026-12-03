@@ -5,6 +5,7 @@
 
 #include "font/internal/cell_font.h"
 #include "font/internal/font_system.h"
+#include "font/internal/mutex.h"
 #include "wui_tk/icons.h"
 #include "wui_tk/scene.h"
 #include "wui_tk/str.h"
@@ -15,25 +16,6 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
-
-#ifdef _WIN32
-#  ifndef WIN32_LEAN_AND_MEAN
-#    define WIN32_LEAN_AND_MEAN
-#  endif
-#  include <windows.h>
-typedef CRITICAL_SECTION wui_tk_font_mutex;
-static inline void wui_tk_font_mutex_init(wui_tk_font_mutex *m) { InitializeCriticalSection(m); }
-static inline void wui_tk_font_mutex_destroy(wui_tk_font_mutex *m) { DeleteCriticalSection(m); }
-static inline void wui_tk_font_mutex_lock(wui_tk_font_mutex *m) { EnterCriticalSection(m); }
-static inline void wui_tk_font_mutex_unlock(wui_tk_font_mutex *m) { LeaveCriticalSection(m); }
-#else
-#  include <pthread.h>
-typedef pthread_mutex_t wui_tk_font_mutex;
-static inline void wui_tk_font_mutex_init(wui_tk_font_mutex *m) { pthread_mutex_init(m, NULL); }
-static inline void wui_tk_font_mutex_destroy(wui_tk_font_mutex *m) { pthread_mutex_destroy(m); }
-static inline void wui_tk_font_mutex_lock(wui_tk_font_mutex *m) { pthread_mutex_lock(m); }
-static inline void wui_tk_font_mutex_unlock(wui_tk_font_mutex *m) { pthread_mutex_unlock(m); }
-#endif
 
 #define WUI_TK_FONT_REF_SIZE_PX 64
 #define WUI_TK_FONT_ATLAS_DEFAULT_INIT 512u
@@ -307,6 +289,7 @@ typedef struct wui_tk_font_backend {
 /* Concrete font system structure backing opaque wui_tk_font_system handle. */
 struct wui_tk_font_system {
     wui_tk_font_mutex mutex;
+    wui_tk_font_session *session;
     const wui_tk_font_backend *backend;
     void *backend_state;
 
