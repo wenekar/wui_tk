@@ -13,3 +13,4 @@ __pycache__/
 subprojects/packagecache/
 subprojects/accesskit-c-*/
 subprojects/SDL3-*/
+.meson-subproject-wrap-hash.txt

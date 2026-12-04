@@ -47,7 +47,7 @@ Use Meson to develop and test `wui_tk`. The CMake project exposes library target
 | `accessibility_static` | boolean | `false` | Links AccessKit statically on Linux instead of loading `libaccesskit-c-0.23.so.0` lazily via `dlopen()` |
 | `tests` | boolean | `false` | Builds and registers unit and FFI tests |
 | `benchmarks` | boolean | `false` | Builds and registers benchmarks; [font fallback benchmark](benchmarks/font-fallback-bench.md) (FreeType only) |
-| `examples` | boolean | `false` | Builds the retained counter example when a host adapter is enabled |
+| `examples` | boolean | `false` | Builds the retained counter and widget gallery when a host adapter is enabled |
 
 ### CMake options
 
@@ -63,7 +63,7 @@ Use Meson to develop and test `wui_tk`. The CMake project exposes library target
 | `WUI_TK_ACCESSIBILITY_STATIC` | `OFF` | Links AccessKit statically on Linux instead of loading `libaccesskit-c-0.23.so.0` lazily via `dlopen()` |
 | `WUI_TK_FONT_BACKEND` | `auto` | Selects `auto`, `freetype`, `coretext`, or `directwrite` |
 | `WUI_TK_BUILD_TESTS` | `OFF` | Builds CTest unit and FFI executables |
-| `WUI_TK_BUILD_EXAMPLES` | `OFF` | Builds the retained counter example when a host adapter is enabled |
+| `WUI_TK_BUILD_EXAMPLES` | `OFF` | Builds the retained counter and widget gallery when a host adapter is enabled |
 | `WUI_TK_INSTALL` | `ON` when top-level | Installs headers, static libraries, and the CMake package configuration |
 | `WUI_TK_WERROR` | `ON` when top-level | Treats compiler warnings as errors |
 
@@ -92,7 +92,14 @@ When built with `WUI_TK_ENABLE_CPU_RENDER`, `wui_tk_renderer_render_xrgb()` in `
 
 Include `wui_tk/app.h` and link `dependency('wui_tk-app', fallback: ['wui_tk', 'wui_tk_app_dep'])` in Meson or `wui_tk::app` in CMake. The runner links the enabled host adapters and opens a window with `wui_tk_app_run()`. Pass a detached root widget in `.root`. Applications that manage their own windows can link the toolkit modules and host adapter directly.
 
-[`examples/counter.c`](examples/counter.c) creates a parent-owned widget tree and uses typed callbacks to update labels. Enable `-Dexamples=true` to build `build/examples/wui_tk_example_counter` in Meson. Enable `WUI_TK_BUILD_EXAMPLES` for the equivalent CMake target.
+Enable `-Dexamples=true` in Meson or `-DWUI_TK_BUILD_EXAMPLES=ON` in CMake. Meson places the executables in `build/examples/`.
+
+| Target | Source | Demonstrates |
+|---|---|---|
+| `wui_tk_example_counter` | [`examples/counter.c`](examples/counter.c) | Parent-owned widget tree and typed callbacks |
+| `wui_tk_example_widgets` | [`examples/widgets_demo.c`](examples/widgets_demo.c) | Theme switching, radio groups, collapsible sliders, editable single-line and selectable multiline text, and a split-pane drag sandbox |
+
+The widget gallery replaces the former immediate-mode demo. Its divider, sample tile, and drag pad use pointer capture in example-local retained widgets. Run `build/examples/wui_tk_example_widgets --cpu` to use CPU rendering unless `WUI_TK_RENDERER` overrides it.
 
 | Launch variable | Values | Default |
 |---|---|---|

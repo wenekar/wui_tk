@@ -1343,4 +1343,8 @@ if(WUI_TK_BUILD_EXAMPLES AND TARGET wui_tk_app)
     add_executable(wui_tk_example_counter examples/counter.c)
     target_link_libraries(wui_tk_example_counter PRIVATE wui_tk::app)
     wui_tk_apply_strict_flags(wui_tk_example_counter)
+
+    add_executable(wui_tk_example_widgets examples/widgets_demo.c)
+    target_link_libraries(wui_tk_example_widgets PRIVATE wui_tk::app)
+    wui_tk_apply_strict_flags(wui_tk_example_widgets)
 endif()
