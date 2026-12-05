@@ -497,6 +497,13 @@ bool wayland_gl_swap_buffers(struct yasl_private_display *d, struct yasl_surface
         xdg_surface_ack_configure(w->xdg_surface, w->pending_serial);
         w->has_pending_serial = false;
     }
+    /* Zink presents through Mesa's Vulkan WSI, which creates its own fifo, commit timer,
+     * and tearing control on this wl_surface, and EGL implementations without
+     * EGL_MESA_query_driver can do the same; a second object of a kind is a fatal protocol
+     * error. The driver is known only once the EGL display is open, which a reconnect
+     * reopens after rebuilding the toplevel, so the objects attach here, and their state
+     * rides on the commit inside eglSwapBuffers. */
+    if (c->egl.mesa_dri) surface_attach_pacing(w);
     /* fifo-v1.xml (set_barrier/wait_barrier) and commit-timing-v1.xml (set_timestamp):
      * apply pacing constraints when vsync is active; skip when eglSwapInterval is 0. */
     if (!w->tearing && w->gl_swap_interval > 0) {

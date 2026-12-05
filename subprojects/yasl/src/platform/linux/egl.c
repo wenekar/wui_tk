@@ -165,6 +165,26 @@ bool yasl_linux_egl_has_extension(const struct yasl_linux_egl_display *d, const 
     return egl_ext_list_has(egl_sym.eglQueryString(display, EGL_EXTENSIONS), ext);
 }
 
+/* Mesa's eglGetDisplayDriverName asserts that the display supports EGL_MESA_query_driver,
+ * so the extension check must come first. */
+static bool egl_display_is_mesa_dri(EGLDisplay display)
+{
+#ifdef EGL_MESA_query_driver
+    if (!egl_sym.eglQueryString || !egl_sym.eglGetProcAddress ||
+        !egl_ext_list_has(egl_sym.eglQueryString(display, EGL_EXTENSIONS), "EGL_MESA_query_driver"))
+        return false;
+    PFNEGLGETDISPLAYDRIVERNAMEPROC get_driver_name = NULL;
+    __eglMustCastToProperFunctionPointerType proc =
+        egl_sym.eglGetProcAddress("eglGetDisplayDriverName");
+    memcpy(&get_driver_name, &proc, sizeof(get_driver_name));
+    const char *name = get_driver_name ? get_driver_name(display) : NULL;
+    return name && *name && strcmp(name, "zink") != 0;
+#else
+    (void)display;
+    return false;
+#endif
+}
+
 bool yasl_linux_egl_display_open(struct yasl_linux_egl_display *d,
                                  EGLenum platform, void *native_display)
 {
@@ -200,6 +220,7 @@ bool yasl_linux_egl_display_open(struct yasl_linux_egl_display *d,
     if (display == EGL_NO_DISPLAY) {
         d->display = EGL_NO_DISPLAY;
         d->initialized = false;
+        d->mesa_dri = false;
         return false;
     }
 
@@ -207,10 +228,12 @@ bool yasl_linux_egl_display_open(struct yasl_linux_egl_display *d,
     if (egl_sym.eglInitialize(display, &major, &minor) != EGL_TRUE) {
         d->display = EGL_NO_DISPLAY;
         d->initialized = false;
+        d->mesa_dri = false;
         return false;
     }
     d->display = display;
     d->initialized = true;
+    d->mesa_dri = egl_display_is_mesa_dri(display);
     return true;
 }
 
@@ -223,6 +246,7 @@ void yasl_linux_egl_display_close(struct yasl_linux_egl_display *d)
         egl_sym.eglTerminate(d->display);
     d->display = EGL_NO_DISPLAY;
     d->initialized = false;
+    d->mesa_dri = false;
 }
 
 EGLenum yasl_linux_egl_api(const struct yasl_private_gl_options *o)

@@ -130,6 +130,24 @@ void surface_apply_size_limits(struct wayland_surface *w)
     xdg_toplevel_set_max_size(w->toplevel, max_x, max_y);
 }
 
+void surface_attach_pacing(struct wayland_surface *w)
+{
+    struct wayland_display *c = w->conn;
+    if (w->tearing) {
+        if (!w->tearing_control && c->tearing_mgr) {
+            w->tearing_control = wp_tearing_control_manager_v1_get_tearing_control(c->tearing_mgr, w->surface);
+            if (w->tearing_control)
+                wp_tearing_control_v1_set_presentation_hint(w->tearing_control,
+                        WP_TEARING_CONTROL_V1_PRESENTATION_HINT_ASYNC);
+        }
+        return;
+    }
+    if (!w->fifo && c->fifo_mgr)
+        w->fifo = wp_fifo_manager_v1_get_fifo(c->fifo_mgr, w->surface);
+    if (!w->commit_timer && c->commit_timing_mgr)
+        w->commit_timer = wp_commit_timing_manager_v1_get_timer(c->commit_timing_mgr, w->surface);
+}
+
 int surface_build_toplevel(struct wayland_surface *w, bool fullscreen)
 {
     struct wayland_display *c = w->conn;
@@ -157,25 +175,13 @@ int surface_build_toplevel(struct wayland_surface *w, bool fullscreen)
     if (fullscreen) xdg_toplevel_set_fullscreen(w->toplevel, NULL);
     else if (w->base.state & YASL_PRIVATE_STATE_MAXIMIZED) xdg_toplevel_set_maximized(w->toplevel);
     /* fifo-v1.xml, commit-timing-v1.xml, and tearing-control-v1.xml allow one object of each
-     * kind per wl_surface, so yasl creates them only for the CPU and GL commits it drives.
-     * Native surfaces present outside yasl: Mesa's Vulkan WSI creates its own tearing
-     * control for IMMEDIATE, and a second one is the fatal tearing_control_exists error. */
-    bool yasl_commits = w->base.presenter == YASL_PRIVATE_PRESENTER_CPU ||
-                        w->base.presenter == YASL_PRIVATE_PRESENTER_GL;
-    /* tearing-control-v1.xml (set_presentation_hint): attach the async hint before the
-     * initial commit. */
-    if (yasl_commits && w->tearing && c->tearing_mgr && !w->tearing_control) {
-        w->tearing_control = wp_tearing_control_manager_v1_get_tearing_control(c->tearing_mgr, w->surface);
-        if (w->tearing_control)
-            wp_tearing_control_v1_set_presentation_hint(w->tearing_control,
-                    WP_TEARING_CONTROL_V1_PRESENTATION_HINT_ASYNC);
-    }
-    if (yasl_commits && !w->tearing) {
-        if (c->fifo_mgr && !w->fifo)
-            w->fifo = wp_fifo_manager_v1_get_fifo(c->fifo_mgr, w->surface);
-        if (c->commit_timing_mgr && !w->commit_timer)
-            w->commit_timer = wp_commit_timing_manager_v1_get_timer(c->commit_timing_mgr, w->surface);
-    }
+     * kind per wl_surface. CPU surfaces get them before the initial commit, so the async
+     * hint applies from the first frame (tearing-control-v1.xml, set_presentation_hint). GL
+     * surfaces get them at the first swap, and only when the EGL driver creates none of its
+     * own (wayland_gl_swap_buffers). Native surfaces present outside yasl: Mesa's Vulkan WSI
+     * creates its own tearing control for IMMEDIATE, and a second one is the fatal
+     * tearing_control_exists error. */
+    if (w->base.presenter == YASL_PRIVATE_PRESENTER_CPU) surface_attach_pacing(w);
     w->size_pending = true;
     wl_surface_commit(w->surface);
     bool was_reading = c->reading;

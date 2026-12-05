@@ -19,6 +19,15 @@ def wait_for(process, ready):
         time.sleep(0.02)
     raise TimeoutError('Display server readiness')
 
+def run_case(binary, args, env, label):
+    print('Testing', Path(binary).name, label, flush=True)
+    result = subprocess.run([binary, *args], env=env, timeout=15)
+    # Exit status 77 reports a missing optional capability.
+    if result.returncode == 77:
+        print('Skipped', Path(binary).name, *args, flush=True)
+    elif result.returncode:
+        raise subprocess.CalledProcessError(result.returncode, [binary, *args])
+
 def main():
     # Optional trailing binaries run only in the X11 phase.
     weston, xwayland, contract, hello, tablet, gl, vulkan, notepad, *x11_only = sys.argv[1:]
@@ -29,7 +38,8 @@ def main():
         env.pop('WAYLAND_SOCKET', None)
         env.update(XDG_RUNTIME_DIR=directory, WAYLAND_DISPLAY='yasl-test',
                    XDG_SESSION_TYPE='wayland')
-        env.update(graphics_env(env))
+        drivers = graphics_env(env)
+        env.update(drivers)
         with (root/'weston.log').open('w+') as wl_log, (root/'xwayland.log').open('w+') as x_log:
             try:
                 wl = subprocess.Popen([weston, '--backend=headless', '--renderer=gl',
@@ -57,15 +67,8 @@ def main():
                     if backend == 'x11':
                         cases += [(binary, []) for binary in x11_only]
                     for binary, args in cases:
-                        if binary == '-':
-                            continue
-                        print('Testing', Path(binary).name, backend, flush=True)
-                        result = subprocess.run([binary, *args], env=case, timeout=15)
-                        # Exit status 77 reports a missing optional capability.
-                        if result.returncode == 77:
-                            print('Skipped', Path(binary).name, *args, flush=True)
-                        elif result.returncode:
-                            raise subprocess.CalledProcessError(result.returncode, [binary, *args])
+                        if binary != '-':
+                            run_case(binary, args, case, backend)
                     # hello runs until closed: it must survive its first frames.
                     if hello == '-':
                         continue
@@ -77,6 +80,13 @@ def main():
                     except subprocess.TimeoutExpired:
                         process.terminate()
                         process.wait()
+                # Zink presents EGL frames through Mesa's Vulkan WSI, which creates its own
+                # fifo, commit timer, and tearing control on the GL surface; a second one is
+                # a fatal protocol error. Zink requires a hardware Vulkan driver.
+                if gl != '-' and not drivers:
+                    case = dict(env, MESA_LOADER_DRIVER_OVERRIDE='zink',
+                                YASL_TEST_GL_RENDERER='zink')
+                    run_case(gl, ['wayland'], case, 'wayland zink')
             except BaseException:
                 for log in (wl_log,x_log):
                     log.flush();log.seek(0);print(log.read(), file=sys.stderr)

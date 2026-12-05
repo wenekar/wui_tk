@@ -19,7 +19,7 @@ typedef void (*bind_texture_fn)(unsigned, unsigned);
 typedef unsigned char (*is_texture_fn)(unsigned);
 typedef void (*delete_textures_fn)(int, const unsigned *);
 
-enum { GL_VERSION_ = 0x1f02, GL_COLOR_BUFFER_BIT_ = 0x00004000,
+enum { GL_RENDERER_ = 0x1f01, GL_VERSION_ = 0x1f02, GL_COLOR_BUFFER_BIT_ = 0x00004000,
        GL_RGBA_ = 0x1908, GL_UNSIGNED_BYTE_ = 0x1401, GL_TEXTURE_2D_ = 0x0de1 };
 
 static yasl_surface *primary;
@@ -163,6 +163,18 @@ int main(int argc, char **argv)
     LOAD_GL(delete_textures, delete_textures_fn, "glDeleteTextures");
     const unsigned char *version = get_string(GL_VERSION_);
     REQUIRE(version && version[0], "query GL version string");
+    /* A driver override such as MESA_LOADER_DRIVER_OVERRIDE=zink can fall back to another
+     * driver, so a run that targets one driver checks the renderer it got. */
+    const char *expected_renderer = getenv("YASL_TEST_GL_RENDERER");
+    const char *renderer = (const char *)get_string(GL_RENDERER_);
+    fprintf(stderr, "GL renderer: %s\n", renderer ? renderer : "(none)");
+    if (expected_renderer && (!renderer || !strstr(renderer, expected_renderer))) {
+        fprintf(stderr, "Skipping: the GL renderer is not %s\n", expected_renderer);
+        (void)yasl_gl_make_current(NULL);
+        yasl_surface_destroy(primary);
+        yasl_shutdown();
+        return 77;
+    }
 
     clear_color(0.2f, 0.4f, 0.8f, 1.0f);
     clear(GL_COLOR_BUFFER_BIT_);

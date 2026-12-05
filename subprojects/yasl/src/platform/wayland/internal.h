@@ -556,6 +556,7 @@ extern const struct wp_presentation_listener presentation_listener;
 
 /* Surface, shell, and popup helpers (surface.c, popup.c). */
 int surface_build_toplevel(struct wayland_surface *w, bool fullscreen);
+void surface_attach_pacing(struct wayland_surface *w);
 void surface_release_native(struct wayland_surface *w);
 void surface_fail(struct wayland_surface *w);
 void surface_apply_size_limits(struct wayland_surface *w);

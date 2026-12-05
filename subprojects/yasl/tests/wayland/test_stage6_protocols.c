@@ -5,7 +5,6 @@
 #include "yasl/yasl.h"
 
 #include <assert.h>
-#include <dlfcn.h>
 #include <errno.h>
 #include <linux/input-event-codes.h>
 #include <math.h>
@@ -18,374 +17,9 @@
 #include <unistd.h>
 
 #if !defined(YASL_HAS_WAYLAND_EGL) || YASL_HAS_WAYLAND_EGL
-#include <EGL/egl.h>
+#include "mock_egl.h"
+
 #include <EGL/eglext.h>
-#include <wayland-egl.h>
-
-#if defined(__clang__) && defined(__has_attribute)
-#if __has_attribute(disable_sanitizer_instrumentation)
-#define NO_SAN __attribute__((disable_sanitizer_instrumentation))
-#else
-#define NO_SAN __attribute__((no_sanitize("address", "undefined", "thread")))
-#endif
-#else
-#define NO_SAN __attribute__((no_sanitize_address, no_sanitize_undefined, no_sanitize("thread")))
-#endif
-
-static int g_mock_egl_handle;
-static int g_mock_wl_egl_handle;
-
-static const char *g_mock_egl_extensions = "";
-static EGLenum g_mock_last_bound_api;
-static EGLContext g_current_ctx_gl = EGL_NO_CONTEXT;
-static EGLContext g_current_ctx_gles = EGL_NO_CONTEXT;
-static EGLSurface g_current_surf_gl = EGL_NO_SURFACE;
-static EGLSurface g_current_surf_gles = EGL_NO_SURFACE;
-
-static int g_win_creates;
-static int g_win_destroys;
-static int g_win_resize_calls;
-static int g_win_last_resize_w;
-static int g_win_last_resize_h;
-static int g_ctx_creates;
-static int g_ctx_destroys;
-static int g_surf_creates;
-static int g_surf_destroys;
-static int g_create_surf_calls;
-static bool g_last_surf_had_colorspace;
-static EGLint g_last_surf_colorspace_val;
-static int g_swap_calls;
-static uintptr_t g_handle_seq = 0x2000;
-
-static void reset_mock_egl(const char *extensions)
-{
-    g_mock_egl_extensions = extensions ? extensions : "";
-    g_mock_last_bound_api = 0;
-    g_current_ctx_gl = EGL_NO_CONTEXT;
-    g_current_ctx_gles = EGL_NO_CONTEXT;
-    g_current_surf_gl = EGL_NO_SURFACE;
-    g_current_surf_gles = EGL_NO_SURFACE;
-    g_win_creates = 0;
-    g_win_destroys = 0;
-    g_win_resize_calls = 0;
-    g_win_last_resize_w = 0;
-    g_win_last_resize_h = 0;
-    g_ctx_creates = 0;
-    g_ctx_destroys = 0;
-    g_surf_creates = 0;
-    g_surf_destroys = 0;
-    g_create_surf_calls = 0;
-    g_last_surf_had_colorspace = false;
-    g_last_surf_colorspace_val = 0;
-    g_swap_calls = 0;
-}
-
-static EGLDisplay mock_egl_get_display(EGLNativeDisplayType dpy)
-{
-    (void)dpy;
-    return (EGLDisplay)(uintptr_t)0x2001;
-}
-
-static EGLBoolean mock_egl_initialize(EGLDisplay dpy, EGLint *major, EGLint *minor)
-{
-    (void)dpy;
-    if (major)
-        *major = 1;
-    if (minor)
-        *minor = 5;
-    return EGL_TRUE;
-}
-
-static EGLBoolean mock_egl_terminate(EGLDisplay dpy)
-{
-    (void)dpy;
-    g_current_ctx_gl = EGL_NO_CONTEXT;
-    g_current_ctx_gles = EGL_NO_CONTEXT;
-    g_current_surf_gl = EGL_NO_SURFACE;
-    g_current_surf_gles = EGL_NO_SURFACE;
-    return EGL_TRUE;
-}
-
-static const char *mock_egl_query_string(EGLDisplay dpy, EGLint name)
-{
-    if (name == EGL_EXTENSIONS) {
-        if (dpy == EGL_NO_DISPLAY)
-            return "";
-        return g_mock_egl_extensions ? g_mock_egl_extensions : "";
-    }
-    return "";
-}
-
-static EGLBoolean mock_egl_choose_config(EGLDisplay dpy, const EGLint *attrib_list,
-                                         EGLConfig *configs, EGLint config_size,
-                                         EGLint *num_config)
-{
-    (void)dpy;
-    (void)attrib_list;
-    if (!configs || config_size < 1 || !num_config)
-        return EGL_FALSE;
-    configs[0] = (EGLConfig)(++g_handle_seq);
-    *num_config = 1;
-    return EGL_TRUE;
-}
-
-static EGLBoolean mock_egl_bind_api(EGLenum api)
-{
-    g_mock_last_bound_api = api;
-    return EGL_TRUE;
-}
-
-static EGLContext mock_egl_create_context(EGLDisplay dpy, EGLConfig config,
-                                          EGLContext share_context, const EGLint *attrib_list)
-{
-    (void)dpy;
-    (void)config;
-    (void)share_context;
-    (void)attrib_list;
-    g_ctx_creates++;
-    return (EGLContext)(++g_handle_seq);
-}
-
-static EGLSurface mock_egl_create_window_surface(EGLDisplay dpy, EGLConfig config,
-                                                 EGLNativeWindowType win,
-                                                 const EGLint *attrib_list)
-{
-    (void)dpy;
-    (void)config;
-    (void)win;
-    g_create_surf_calls++;
-    g_last_surf_had_colorspace = false;
-    g_last_surf_colorspace_val = 0;
-    if (attrib_list) {
-        for (size_t i = 0; i < 64 && attrib_list[i] != EGL_NONE; i += 2) {
-            if (attrib_list[i] == EGL_GL_COLORSPACE_KHR) {
-                g_last_surf_had_colorspace = true;
-                g_last_surf_colorspace_val = attrib_list[i + 1];
-            }
-        }
-    }
-    g_surf_creates++;
-    return (EGLSurface)(++g_handle_seq);
-}
-
-static EGLBoolean mock_egl_destroy_context(EGLDisplay dpy, EGLContext ctx)
-{
-    (void)dpy;
-    if (ctx != EGL_NO_CONTEXT) {
-        if (g_current_ctx_gl == ctx)
-            g_current_ctx_gl = EGL_NO_CONTEXT;
-        if (g_current_ctx_gles == ctx)
-            g_current_ctx_gles = EGL_NO_CONTEXT;
-        g_ctx_destroys++;
-    }
-    return EGL_TRUE;
-}
-
-static EGLBoolean mock_egl_destroy_surface(EGLDisplay dpy, EGLSurface surf)
-{
-    (void)dpy;
-    if (surf != EGL_NO_SURFACE) {
-        if (g_current_surf_gl == surf)
-            g_current_surf_gl = EGL_NO_SURFACE;
-        if (g_current_surf_gles == surf)
-            g_current_surf_gles = EGL_NO_SURFACE;
-        g_surf_destroys++;
-    }
-    return EGL_TRUE;
-}
-
-static EGLint mock_egl_get_error(void)
-{
-    return EGL_SUCCESS;
-}
-
-static EGLContext mock_egl_get_current_context(void)
-{
-    if (g_mock_last_bound_api == EGL_OPENGL_ES_API)
-        return g_current_ctx_gles;
-    return g_current_ctx_gl;
-}
-
-static EGLSurface mock_egl_get_current_surface(EGLint readdraw)
-{
-    (void)readdraw;
-    if (g_mock_last_bound_api == EGL_OPENGL_ES_API)
-        return g_current_surf_gles;
-    return g_current_surf_gl;
-}
-
-static EGLBoolean mock_egl_make_current(EGLDisplay dpy, EGLSurface draw,
-                                        EGLSurface read, EGLContext ctx)
-{
-    (void)dpy;
-    (void)read;
-    if (g_mock_last_bound_api == EGL_OPENGL_ES_API) {
-        g_current_ctx_gles = ctx;
-        g_current_surf_gles = draw;
-    } else {
-        g_current_ctx_gl = ctx;
-        g_current_surf_gl = draw;
-    }
-    return EGL_TRUE;
-}
-
-static __eglMustCastToProperFunctionPointerType mock_egl_get_proc_address(const char *name)
-{
-    (void)name;
-    return NULL;
-}
-
-static EGLBoolean mock_egl_swap_interval(EGLDisplay dpy, EGLint interval)
-{
-    (void)dpy;
-    (void)interval;
-    return EGL_TRUE;
-}
-
-static EGLBoolean mock_egl_swap_buffers(EGLDisplay dpy, EGLSurface surf)
-{
-    (void)dpy;
-    (void)surf;
-    g_swap_calls++;
-    return EGL_TRUE;
-}
-
-static struct wl_egl_window *mock_wl_egl_window_create(struct wl_surface *surface,
-                                                       int width, int height)
-{
-    (void)surface;
-    (void)width;
-    (void)height;
-    g_win_creates++;
-    return (struct wl_egl_window *)(++g_handle_seq);
-}
-
-static void mock_wl_egl_window_destroy(struct wl_egl_window *win)
-{
-    if (win)
-        g_win_destroys++;
-}
-
-static void mock_wl_egl_window_resize(struct wl_egl_window *win,
-                                      int width, int height, int dx, int dy)
-{
-    (void)win;
-    (void)dx;
-    (void)dy;
-    g_win_resize_calls++;
-    g_win_last_resize_w = width;
-    g_win_last_resize_h = height;
-}
-
-NO_SAN
-static bool raw_streq(const char *a, const char *b)
-{
-    if (!a || !b)
-        return false;
-    while (*a && *a == *b) {
-        a++;
-        b++;
-    }
-    return *a == *b;
-}
-
-NO_SAN
-static void *resolve_next_dl(const char *name)
-{
-    static const char *const versions[] = {
-        "GLIBC_2.34", "GLIBC_2.2.5", "GLIBC_2.17", "GLIBC_2.4", "GLIBC_2.0",
-    };
-    for (size_t i = 0; i < sizeof(versions) / sizeof(versions[0]); i++) {
-        void *sym = dlvsym(RTLD_NEXT, name, versions[i]);
-        if (sym)
-            return sym;
-    }
-    return NULL;
-}
-
-/* Keep dlopen/dlsym/dlclose hidden and uninstrumented so sanitizer runtimes
- * resolve glibc normally while static libyasl EGL loading binds these stubs. */
-__attribute__((visibility("hidden"))) NO_SAN
-void *dlopen(const char *filename, int flags)
-{
-    if (raw_streq(filename, "libEGL.so.1"))
-        return &g_mock_egl_handle;
-    if (raw_streq(filename, "libwayland-egl.so.1"))
-        return &g_mock_wl_egl_handle;
-    union {
-        void *p;
-        void *(*fn)(const char *, int);
-    } real_fn = {.p = resolve_next_dl("dlopen")};
-    return real_fn.fn(filename, flags);
-}
-
-__attribute__((visibility("hidden"))) NO_SAN
-void *dlsym(void *handle, const char *symbol)
-{
-    if (handle == &g_mock_egl_handle) {
-        if (raw_streq(symbol, "eglGetDisplay"))
-            return (void *)(uintptr_t)mock_egl_get_display;
-        if (raw_streq(symbol, "eglInitialize"))
-            return (void *)(uintptr_t)mock_egl_initialize;
-        if (raw_streq(symbol, "eglTerminate"))
-            return (void *)(uintptr_t)mock_egl_terminate;
-        if (raw_streq(symbol, "eglQueryString"))
-            return (void *)(uintptr_t)mock_egl_query_string;
-        if (raw_streq(symbol, "eglChooseConfig"))
-            return (void *)(uintptr_t)mock_egl_choose_config;
-        if (raw_streq(symbol, "eglBindAPI"))
-            return (void *)(uintptr_t)mock_egl_bind_api;
-        if (raw_streq(symbol, "eglCreateContext"))
-            return (void *)(uintptr_t)mock_egl_create_context;
-        if (raw_streq(symbol, "eglCreateWindowSurface"))
-            return (void *)(uintptr_t)mock_egl_create_window_surface;
-        if (raw_streq(symbol, "eglDestroyContext"))
-            return (void *)(uintptr_t)mock_egl_destroy_context;
-        if (raw_streq(symbol, "eglDestroySurface"))
-            return (void *)(uintptr_t)mock_egl_destroy_surface;
-        if (raw_streq(symbol, "eglGetError"))
-            return (void *)(uintptr_t)mock_egl_get_error;
-        if (raw_streq(symbol, "eglGetCurrentContext"))
-            return (void *)(uintptr_t)mock_egl_get_current_context;
-        if (raw_streq(symbol, "eglGetCurrentSurface"))
-            return (void *)(uintptr_t)mock_egl_get_current_surface;
-        if (raw_streq(symbol, "eglMakeCurrent"))
-            return (void *)(uintptr_t)mock_egl_make_current;
-        if (raw_streq(symbol, "eglGetProcAddress"))
-            return (void *)(uintptr_t)mock_egl_get_proc_address;
-        if (raw_streq(symbol, "eglSwapInterval"))
-            return (void *)(uintptr_t)mock_egl_swap_interval;
-        if (raw_streq(symbol, "eglSwapBuffers"))
-            return (void *)(uintptr_t)mock_egl_swap_buffers;
-        return NULL;
-    }
-    if (handle == &g_mock_wl_egl_handle) {
-        if (raw_streq(symbol, "wl_egl_window_create"))
-            return (void *)(uintptr_t)mock_wl_egl_window_create;
-        if (raw_streq(symbol, "wl_egl_window_destroy"))
-            return (void *)(uintptr_t)mock_wl_egl_window_destroy;
-        if (raw_streq(symbol, "wl_egl_window_resize"))
-            return (void *)(uintptr_t)mock_wl_egl_window_resize;
-        return NULL;
-    }
-    union {
-        void *p;
-        void *(*fn)(void *, const char *);
-    } real_fn = {.p = resolve_next_dl("dlsym")};
-    return real_fn.fn(handle, symbol);
-}
-
-__attribute__((visibility("hidden"))) NO_SAN
-int dlclose(void *handle)
-{
-    if (handle == &g_mock_egl_handle || handle == &g_mock_wl_egl_handle)
-        return 0;
-    union {
-        void *p;
-        int (*fn)(void *);
-    } real_fn = {.p = resolve_next_dl("dlclose")};
-    return real_fn.fn(handle);
-}
 #endif
 
 struct window_match {
@@ -512,7 +146,8 @@ static void test_deferred_gl_ack_and_pacing(void)
 #if !defined(YASL_HAS_WAYLAND_EGL) || YASL_HAS_WAYLAND_EGL
     /* Subtest A: Runtime EGL_KHR_gl_colorspace token query before passing EGL_GL_COLORSPACE_KHR. */
     {
-        reset_mock_egl("EGL_KHR_create_context EGL_KHR_gl_colorspace_fake");
+        mock_egl_reset();
+        mock_egl.extensions = "EGL_KHR_create_context EGL_KHR_gl_colorspace_fake";
         struct mc *mc = mc_start(NULL);
         assert(mc != NULL);
         assert(mc_init_yasl(mc, NULL) == 0);
@@ -525,7 +160,7 @@ static void test_deferred_gl_ack_and_pacing(void)
             .gl = {.es = false, .major = 3, .minor = 3, .srgb = true},
         };
         yasl_surface *s_srgb = yasl_surface_create(&srgb_opts);
-        assert(!g_last_surf_had_colorspace);
+        assert(!mock_egl.last_surface_had_colorspace);
         if (s_srgb)
             assert(yasl_surface_destroy(s_srgb) == 0);
 
@@ -534,19 +169,20 @@ static void test_deferred_gl_ack_and_pacing(void)
         linear_opts.gl.srgb = false;
         yasl_surface *s_lin = yasl_surface_create(&linear_opts);
         assert(s_lin != NULL);
-        assert(g_create_surf_calls >= 1);
-        assert(!g_last_surf_had_colorspace);
+        assert(mock_egl.create_surface_calls >= 1);
+        assert(!mock_egl.last_surface_had_colorspace);
         assert(yasl_surface_destroy(s_lin) == 0);
 
         assert(yasl_shutdown() == 0);
         mc_stop(mc);
-        assert(g_win_creates == g_win_destroys);
-        assert(g_ctx_creates == g_ctx_destroys);
-        assert(g_surf_creates == g_surf_destroys);
+        assert(mock_egl.window_creates == mock_egl.window_destroys);
+        assert(mock_egl.context_creates == mock_egl.context_destroys);
+        assert(mock_egl.surface_creates == mock_egl.surface_destroys);
     }
 
     {
-        reset_mock_egl("EGL_KHR_create_context EGL_KHR_gl_colorspace");
+        mock_egl_reset();
+        mock_egl.extensions = "EGL_KHR_create_context EGL_KHR_gl_colorspace";
         struct mc *mc = mc_start(NULL);
         assert(mc != NULL);
         assert(mc_init_yasl(mc, NULL) == 0);
@@ -560,22 +196,22 @@ static void test_deferred_gl_ack_and_pacing(void)
         };
         yasl_surface *s_srgb = yasl_surface_create(&srgb_opts);
         assert(s_srgb != NULL);
-        assert(g_create_surf_calls == 1);
-        assert(g_last_surf_had_colorspace);
-        assert(g_last_surf_colorspace_val == EGL_GL_COLORSPACE_SRGB_KHR);
+        assert(mock_egl.create_surface_calls == 1);
+        assert(mock_egl.last_surface_had_colorspace);
+        assert(mock_egl.last_surface_colorspace == EGL_GL_COLORSPACE_SRGB_KHR);
         assert(yasl_surface_destroy(s_srgb) == 0);
 
         assert(yasl_shutdown() == 0);
         mc_stop(mc);
-        assert(g_win_creates == g_win_destroys);
-        assert(g_ctx_creates == g_ctx_destroys);
-        assert(g_surf_creates == g_surf_destroys);
+        assert(mock_egl.window_creates == mock_egl.window_destroys);
+        assert(mock_egl.context_creates == mock_egl.context_destroys);
+        assert(mock_egl.surface_creates == mock_egl.surface_destroys);
     }
 
     /* Subtest B: Deferred GL xdg_surface.ack_configure, wl_egl_window_resize,
      * wp_fifo_v1 barriers, and wp_commit_timer_v1 timestamp pacing. */
     {
-        reset_mock_egl("EGL_KHR_create_context");
+        mock_egl_reset();
         struct mc *mc = mc_start(NULL);
         assert(mc != NULL);
         assert(mc_init_yasl(mc, NULL) == 0);
@@ -601,7 +237,7 @@ static void test_deferred_gl_ack_and_pacing(void)
         assert(mc_get_surface(mc, surf_id, &si));
         assert(si.configured);
         uint32_t acks_before = si.ack_count;
-        int resizes_before = g_win_resize_calls;
+        int resizes_before = mock_egl.window_resizes;
 
         uint32_t resize_serial = mc_next_serial(mc);
         assert(mc_send_toplevel_configure(mc, si.toplevel_id, 500, 400, NULL, 0, resize_serial));
@@ -613,19 +249,19 @@ static void test_deferred_gl_ack_and_pacing(void)
 
         assert(mc_get_surface(mc, surf_id, &si));
         assert(si.ack_count == acks_before);
-        assert(g_win_resize_calls == resizes_before);
+        assert(mock_egl.window_resizes == resizes_before);
 
         assert(yasl_gl_make_current(gl_surf) == 0);
         assert(yasl_gl_present(gl_surf) == 0);
-        assert(g_swap_calls == 1);
+        assert(mock_egl.swap_calls == 1);
         mc_display_flush(gl_surf);
         assert(mc_display_roundtrip(gl_surf) == 0);
 
         assert(mc_get_surface(mc, surf_id, &si));
         assert(si.ack_count == acks_before + 1);
         assert(si.last_ack_serial == resize_serial);
-        assert(g_win_resize_calls == resizes_before + 1);
-        assert(g_win_last_resize_w == 500 && g_win_last_resize_h == 400);
+        assert(mock_egl.window_resizes == resizes_before + 1);
+        assert(mock_egl.last_resize_width == 500 && mock_egl.last_resize_height == 400);
         assert(si.fifo_id != 0 && si.fifo_set_barrier_count > 0);
         assert(si.commit_timer_id != 0 && si.last_pres_fb_id != 0);
 
@@ -640,7 +276,7 @@ static void test_deferred_gl_ack_and_pacing(void)
         assert(mc_display_roundtrip(gl_surf) == 0);
 
         assert(yasl_gl_present(gl_surf) == 0);
-        assert(g_swap_calls == 2);
+        assert(mock_egl.swap_calls == 2);
         mc_display_flush(gl_surf);
         assert(mc_display_roundtrip(gl_surf) == 0);
 
@@ -652,7 +288,7 @@ static void test_deferred_gl_ack_and_pacing(void)
         /* Setting swap interval to 0 disables FIFO barriers and commit-timing pacing. */
         assert(yasl_gl_set_swap_interval(gl_surf, 0) == 0);
         assert(yasl_gl_present(gl_surf) == 0);
-        assert(g_swap_calls == 3);
+        assert(mock_egl.swap_calls == 3);
         mc_display_flush(gl_surf);
         assert(mc_display_roundtrip(gl_surf) == 0);
         assert(mc_get_surface(mc, surf_id, &si));
@@ -663,19 +299,20 @@ static void test_deferred_gl_ack_and_pacing(void)
         assert(yasl_surface_destroy(gl_surf) == 0);
         assert(yasl_shutdown() == 0);
         mc_stop(mc);
-        assert(g_win_creates == g_win_destroys);
-        assert(g_ctx_creates == g_ctx_destroys);
-        assert(g_surf_creates == g_surf_destroys);
+        assert(mock_egl.window_creates == mock_egl.window_destroys);
+        assert(mock_egl.context_creates == mock_egl.context_destroys);
+        assert(mock_egl.surface_creates == mock_egl.surface_destroys);
     }
 #endif
 
-    /* Subtest C: YASL attaches the async hint to its own wp_tearing_control_v1 on CPU and GL
-     * surfaces, and creates no tearing control, fifo, or commit timer on NATIVE surfaces:
+    /* Subtest C: YASL attaches the async hint to its own wp_tearing_control_v1 on CPU
+     * surfaces and, under the mock's default Mesa DRI driver, on GL surfaces. It creates no
+     * tearing control, fifo, or commit timer on NATIVE surfaces:
      * Mesa's Vulkan WSI creates its own tearing control for IMMEDIATE, and a second one on
      * the same wl_surface is the fatal tearing_control_exists protocol error. */
     {
 #if !defined(YASL_HAS_WAYLAND_EGL) || YASL_HAS_WAYLAND_EGL
-        reset_mock_egl("EGL_KHR_create_context");
+        mock_egl_reset();
 #endif
         struct mc *mc = mc_start(NULL);
         assert(mc != NULL);
@@ -697,7 +334,7 @@ static void test_deferred_gl_ack_and_pacing(void)
         assert(mc_wait_toplevel(mc, next_tl_idx++, 0, NULL));
         assert(yasl_gl_make_current(gl_tear) == 0);
         assert(yasl_gl_present(gl_tear) == 0);
-        assert(g_swap_calls == 1);
+        assert(mock_egl.swap_calls == 1);
         mc_display_flush(gl_tear);
         assert(mc_display_roundtrip(gl_tear) == 0);
 
@@ -765,11 +402,224 @@ static void test_deferred_gl_ack_and_pacing(void)
         assert(yasl_shutdown() == 0);
         mc_stop(mc);
 #if !defined(YASL_HAS_WAYLAND_EGL) || YASL_HAS_WAYLAND_EGL
-        assert(g_win_creates == g_win_destroys);
-        assert(g_ctx_creates == g_ctx_destroys);
-        assert(g_surf_creates == g_surf_destroys);
+        assert(mock_egl.window_creates == mock_egl.window_destroys);
+        assert(mock_egl.context_creates == mock_egl.context_destroys);
+        assert(mock_egl.surface_creates == mock_egl.surface_destroys);
 #endif
     }
+}
+
+#if !defined(YASL_HAS_WAYLAND_EGL) || YASL_HAS_WAYLAND_EGL
+struct pacing_counts {
+    uint32_t fifo, commit_timer, tearing;
+    uint32_t barriers, timestamps, hints;
+    uint32_t commits;
+};
+
+static struct pacing_counts pacing_counts(struct mc *mc, uint32_t surface_id)
+{
+    struct mc_surface_info si = {0};
+    assert(mc_get_surface(mc, surface_id, &si));
+    return (struct pacing_counts){
+        .fifo = si.fifo_create_count, .commit_timer = si.commit_timer_create_count,
+        .tearing = si.tearing_create_count, .barriers = si.fifo_set_barrier_count,
+        .timestamps = si.commit_timer_set_count, .hints = si.tearing_set_count,
+        .commits = si.commit_count,
+    };
+}
+
+/* Presents a GL frame and waits until the compositor has processed the swap's commit. */
+static void present_gl(struct mc *mc, yasl_surface *surface, int interval)
+{
+    assert(yasl_gl_make_current(surface) == 0);
+    assert(yasl_gl_set_swap_interval(surface, interval) == 0);
+    uint64_t seq = mc_req_seq(mc);
+    assert(yasl_gl_present(surface) == 0);
+    mc_display_flush(surface);
+    assert(mc_wait_obj_request(mc, mc_surface_id(surface), MC_OP_SURFACE_COMMIT, seq, 0, NULL));
+}
+
+/* Feeds presentation feedback for the last commit of surface_id with a 100 ms interval, so
+ * the commit timer of the next paced swap gets a target. */
+static void feed_presentation(struct mc *mc, yasl_surface *surface, uint32_t surface_id)
+{
+    struct mc_surface_info si = {0};
+    assert(mc_get_surface(mc, surface_id, &si) && si.last_pres_fb_id != 0);
+    struct timespec now_ts = {0};
+    assert(clock_gettime(CLOCK_MONOTONIC, &now_ts) == 0);
+    assert(mc_send_presentation_presented(mc, si.last_pres_fb_id, (uint64_t)now_ts.tv_sec,
+                                          (uint32_t)now_ts.tv_nsec, 100000000u, 1,
+                                          MC_PRES_KIND_VSYNC));
+    assert(mc_display_roundtrip(surface) == 0);
+}
+
+static bool match_display_event(const yasl_event *ev, void *ud)
+{
+    return ev->type == *(const enum yasl_event_type *)ud;
+}
+#endif
+
+/* Upstream protocols: fifo-v1.xml (already_exists), commit-timing-v1.xml
+ * (commit_timer_exists), tearing-control-v1.xml (tearing_control_exists), and
+ * EGL_MESA_query_driver. A GL surface gets yasl's fifo, commit timer, or tearing control at
+ * its first swap, ahead of the commit inside eglSwapBuffers, and only on a Mesa DRI driver
+ * other than zink: zink presents through Mesa's Vulkan WSI, which creates its own objects on
+ * the same wl_surface, and an EGL without the extension can do the same. CPU surfaces keep
+ * their objects regardless of the EGL driver. */
+static void test_gl_pacing_driver_allowlist(void)
+{
+#if !defined(YASL_HAS_WAYLAND_EGL) || YASL_HAS_WAYLAND_EGL
+    /* Subtest A: a Mesa DRI driver gets the objects at the first swap, once, and again at the
+     * first swap after a reconnect, which rebuilds the toplevel before it reopens EGL. */
+    {
+        mock_egl_reset();
+        struct mc *mc = mc_start(NULL);
+        assert(mc != NULL);
+        assert(mc_init_yasl(mc, NULL) == 0);
+
+        yasl_surface *paced = yasl_surface_create(&(struct yasl_surface_options){
+            .title = "gl-paced-lazy", .width = 200, .height = 150, .type = YASL_SURFACE_GL,
+            .gl = {.es = false, .major = 3, .minor = 3},
+        });
+        assert(paced != NULL);
+        yasl_surface *tear = yasl_surface_create(&(struct yasl_surface_options){
+            .title = "gl-tearing-lazy", .width = 200, .height = 150, .type = YASL_SURFACE_GL,
+            .tearing = true, .gl = {.es = false, .major = 3, .minor = 3},
+        });
+        assert(tear != NULL);
+        assert(mock_egl.driver_name_queries >= 1);
+        uint32_t paced_id = mc_surface_id(paced), tear_id = mc_surface_id(tear);
+        assert(mc_wait_toplevel(mc, 1, 0, NULL));
+        assert(mc_display_roundtrip(paced) == 0);
+
+        struct pacing_counts p = pacing_counts(mc, paced_id), t = pacing_counts(mc, tear_id);
+        assert(p.fifo == 0 && p.commit_timer == 0 && p.tearing == 0);
+        assert(t.fifo == 0 && t.commit_timer == 0 && t.tearing == 0);
+
+        uint64_t seq = mc_req_seq(mc);
+        present_gl(mc, paced, 1);
+        p = pacing_counts(mc, paced_id);
+        assert(p.fifo == 1 && p.commit_timer == 1 && p.tearing == 0 && p.barriers == 1);
+        struct mc_surface_info si = {0};
+        assert(mc_get_surface(mc, paced_id, &si));
+        struct mc_req_view barrier = {0}, commit = {0};
+        assert(mc_wait_obj_request(mc, si.fifo_id, MC_OP_FIFO_SET_BARRIER, seq, 0, &barrier));
+        assert(mc_wait_obj_request(mc, paced_id, MC_OP_SURFACE_COMMIT, seq, 0, &commit));
+        assert(barrier.seq < commit.seq);
+        feed_presentation(mc, paced, paced_id);
+        present_gl(mc, paced, 1);
+        p = pacing_counts(mc, paced_id);
+        assert(p.fifo == 1 && p.commit_timer == 1 && p.barriers == 2 && p.timestamps >= 1);
+
+        seq = mc_req_seq(mc);
+        present_gl(mc, tear, 0);
+        t = pacing_counts(mc, tear_id);
+        assert(t.tearing == 1 && t.hints == 1 && t.fifo == 0 && t.commit_timer == 0);
+        assert(mc_get_surface(mc, tear_id, &si) && si.tearing_hint == MC_TEARING_HINT_ASYNC);
+        struct mc_req_view hint = {0};
+        assert(mc_wait_obj_request(mc, si.tearing_id, MC_OP_TEARING_SET_HINT, seq, 0, &hint));
+        assert(mc_wait_obj_request(mc, tear_id, MC_OP_SURFACE_COMMIT, seq, 0, &commit));
+        assert(hint.seq < commit.seq);
+
+        assert(yasl_gl_make_current(NULL) == 0);
+        enum yasl_event_type type = YASL_EVENT_DISPLAY_LOST;
+        yasl_event ev = {0};
+        mc_disconnect(mc);
+        assert(mc_wait_event_matching(&ev, match_display_event, &type, 0));
+        const char *display_env = getenv("WAYLAND_DISPLAY");
+        char *saved_display = display_env ? strdup(display_env) : NULL;
+        assert(mc_prepare_reconnect(mc) >= 0);
+        /* libwayland consumes WAYLAND_SOCKET on the first attempt, so a retry would fall back
+         * to WAYLAND_DISPLAY, which can name the session's real compositor. */
+        setenv("WAYLAND_DISPLAY", "yasl-test-no-such-display", 1);
+        type = YASL_EVENT_DISPLAY_RESTORED;
+        assert(mc_wait_event_matching(&ev, match_display_event, &type, 0));
+        if (saved_display)
+            setenv("WAYLAND_DISPLAY", saved_display, 1);
+        else
+            unsetenv("WAYLAND_DISPLAY");
+        free(saved_display);
+        paced_id = mc_surface_id(paced);
+        tear_id = mc_surface_id(tear);
+        assert(paced_id != 0 && tear_id != 0);
+        assert(mc_display_roundtrip(paced) == 0);
+        p = pacing_counts(mc, paced_id);
+        t = pacing_counts(mc, tear_id);
+        assert(p.fifo == 0 && p.commit_timer == 0 && t.tearing == 0);
+        present_gl(mc, paced, 1);
+        present_gl(mc, tear, 0);
+        p = pacing_counts(mc, paced_id);
+        t = pacing_counts(mc, tear_id);
+        assert(p.fifo == 1 && p.commit_timer == 1 && p.tearing == 0);
+        assert(t.tearing == 1 && t.fifo == 0 && t.commit_timer == 0);
+
+        assert(yasl_gl_make_current(NULL) == 0);
+        assert(yasl_surface_destroy(tear) == 0);
+        assert(yasl_surface_destroy(paced) == 0);
+        assert(yasl_shutdown() == 0);
+        mc_stop(mc);
+        assert(mock_egl.window_creates == mock_egl.window_destroys);
+        assert(mock_egl.context_creates == mock_egl.context_destroys);
+        assert(mock_egl.surface_creates == mock_egl.surface_destroys);
+    }
+
+    /* Subtest B: zink and an EGL without EGL_MESA_query_driver get none of the objects, even
+     * after presentation feedback, while EGL still commits every frame. */
+    static const char *const drivers[] = {"zink", NULL};
+    for (size_t i = 0; i < sizeof(drivers) / sizeof(drivers[0]); i++) {
+        mock_egl_reset();
+        mock_egl.driver_name = drivers[i];
+        struct mc *mc = mc_start(NULL);
+        assert(mc != NULL);
+        assert(mc_init_yasl(mc, NULL) == 0);
+
+        yasl_surface *paced = yasl_surface_create(&(struct yasl_surface_options){
+            .title = "gl-paced-foreign", .width = 200, .height = 150, .type = YASL_SURFACE_GL,
+            .gl = {.es = false, .major = 3, .minor = 3},
+        });
+        assert(paced != NULL);
+        yasl_surface *tear = yasl_surface_create(&(struct yasl_surface_options){
+            .title = "gl-tearing-foreign", .width = 200, .height = 150, .type = YASL_SURFACE_GL,
+            .tearing = true, .gl = {.es = false, .major = 3, .minor = 3},
+        });
+        assert(tear != NULL);
+        yasl_surface *cpu = yasl_surface_create(&(struct yasl_surface_options){
+            .title = "cpu-paced-foreign", .width = 200, .height = 150, .type = YASL_SURFACE_CPU,
+        });
+        assert(cpu != NULL);
+        assert(mock_egl.driver_name_queries == (drivers[i] ? 1 : 0));
+        uint32_t paced_id = mc_surface_id(paced), tear_id = mc_surface_id(tear);
+        uint32_t cpu_id = mc_surface_id(cpu);
+        assert(mc_wait_toplevel(mc, 2, 0, NULL));
+        assert(mc_display_roundtrip(paced) == 0);
+        uint32_t paced_commits = pacing_counts(mc, paced_id).commits;
+        uint32_t tear_commits = pacing_counts(mc, tear_id).commits;
+
+        present_gl(mc, paced, 1);
+        feed_presentation(mc, paced, paced_id);
+        present_gl(mc, paced, 1);
+        present_gl(mc, tear, 0);
+        present_gl(mc, tear, 0);
+
+        struct pacing_counts p = pacing_counts(mc, paced_id), t = pacing_counts(mc, tear_id);
+        assert(p.fifo == 0 && p.commit_timer == 0 && p.tearing == 0);
+        assert(p.barriers == 0 && p.timestamps == 0 && p.commits == paced_commits + 2);
+        assert(t.fifo == 0 && t.commit_timer == 0 && t.tearing == 0 && t.hints == 0);
+        assert(t.commits == tear_commits + 2);
+        struct pacing_counts c = pacing_counts(mc, cpu_id);
+        assert(c.fifo == 1 && c.commit_timer == 1 && c.tearing == 0);
+
+        assert(yasl_gl_make_current(NULL) == 0);
+        assert(yasl_surface_destroy(cpu) == 0);
+        assert(yasl_surface_destroy(tear) == 0);
+        assert(yasl_surface_destroy(paced) == 0);
+        assert(yasl_shutdown() == 0);
+        mc_stop(mc);
+        assert(mock_egl.window_creates == mock_egl.window_destroys);
+        assert(mock_egl.context_creates == mock_egl.context_destroys);
+        assert(mock_egl.surface_creates == mock_egl.surface_destroys);
+    }
+#endif
 }
 
 /* Upstream protocol: wayland.xml (wl_surface.set_buffer_scale, preferred_buffer_scale).
@@ -1222,6 +1072,7 @@ int main(void)
     alarm(30);
     test_triple_buffer_shm_rotation();
     test_deferred_gl_ack_and_pacing();
+    test_gl_pacing_driver_allowlist();
     test_integer_scale_rounding_without_viewporter();
     test_global_remove_singleton_cleanup();
     test_ime_dynamic_snapshot_stress();

@@ -13,6 +13,12 @@
 struct yasl_linux_egl_display {
     EGLDisplay display;
     bool initialized;
+    /* True when EGL_MESA_query_driver names a Mesa DRI driver other than zink. Those drivers
+     * commit through Mesa's EGL Wayland platform, which creates no wp_fifo_v1,
+     * wp_commit_timer_v1, or wp_tearing_control_v1 on the window's wl_surface. Zink presents
+     * through Mesa's Vulkan WSI, which creates its own, and EGL implementations without the
+     * extension (NVIDIA) can create their own too. */
+    bool mesa_dri;
 };
 
 bool yasl_linux_egl_load(void);
