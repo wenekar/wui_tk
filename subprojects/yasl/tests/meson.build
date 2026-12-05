@@ -121,8 +121,9 @@ if has_wayland
     endforeach
 endif
 if has_x11
-    # window.c builds GL surfaces only with EGL, so gl_timing has nothing to test without it.
-    x11_units = ['state', 'surface', 'tablet'] + (has_egl ? ['gl_timing'] : [])
+    # window.c builds GL surfaces only with EGL, so gl_timing and present do not apply
+    # without it.
+    x11_units = ['state', 'surface', 'tablet'] + (has_egl ? ['gl_timing', 'present'] : [])
     foreach unit : x11_units
         exe = executable('yasl-' + unit + '-x11-test', 'x11/test_' + unit + '.c',
             include_directories: inc, dependencies: yasl_dep)

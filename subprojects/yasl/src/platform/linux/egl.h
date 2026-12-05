@@ -17,7 +17,10 @@ struct yasl_linux_egl_display {
      * driver other than zink. Those drivers commit through Mesa's EGL Wayland platform, which
      * creates no wp_fifo_v1, wp_commit_timer_v1, or wp_tearing_control_v1 on the window's
      * wl_surface. Zink presents through Mesa's Vulkan WSI, which creates its own, and EGL
-     * implementations without the extension (NVIDIA) can create their own too. */
+     * implementations without the extension (NVIDIA) can create their own too. On X11, the
+     * DRI3 loader of those drivers numbers the swaps of an EGL drawable 1, 2, 3, ... as
+     * Present serials, while zink presents through Mesa's Vulkan X11 WSI, which restarts
+     * the serials with each swapchain. */
     bool mesa_dri;
 };
 
@@ -29,6 +32,12 @@ EGLenum yasl_linux_egl_api(const struct yasl_private_gl_options *o);
 bool yasl_linux_egl_choose_config(const struct yasl_linux_egl_display *d,
                                   const struct yasl_private_gl_options *o,
                                   EGLConfig *out, EGLint *out_visual_id);
+/* Writes the swap interval range of config to *min and *max. eglSwapInterval clamps every
+ * interval to this range, which Mesa narrows under its vblank_mode option: vblank_mode=0
+ * gives 0 to 0. Returns false, and leaves *min and *max unchanged, when EGL does not
+ * report the range. */
+bool yasl_linux_egl_config_swap_range(const struct yasl_linux_egl_display *d, EGLConfig config,
+                                      EGLint *min, EGLint *max);
 EGLContext yasl_linux_egl_create_context(const struct yasl_linux_egl_display *d,
                                          EGLConfig config,
                                          const struct yasl_private_gl_options *o,

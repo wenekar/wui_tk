@@ -34,6 +34,17 @@ def run_case(binary, args, env, label, allow_skip=False, check_leaks=True):
     elif result.returncode:
         raise subprocess.CalledProcessError(result.returncode, [binary, *args])
 
+def start_xwayland(xwayland, args, env, root, name, log, servers):
+    """Starts Xwayland on the running compositor and returns its DISPLAY value."""
+    display_file = root/name
+    with display_file.open('w') as fd:
+        x = subprocess.Popen([xwayland, '-displayfd', str(fd.fileno()), *args,
+            '-noreset', '-nolisten', 'tcp'], env=env,
+            pass_fds=(fd.fileno(),), stdout=log, stderr=log)
+    servers.append(x)
+    wait_for(x, lambda: bool(display_file.read_text().strip()))
+    return ':' + display_file.read_text().strip()
+
 def main():
     # Optional trailing binaries run only in the X11 phase.
     weston, xwayland, contract, hello, tablet, gl, vulkan, notepad, *x11_only = sys.argv[1:]
@@ -55,19 +66,16 @@ def main():
                     env=env, stdout=wl_log, stderr=wl_log)
                 servers.append(wl)
                 wait_for(wl, lambda: (root/'yasl-test').is_socket())
-                display_file = root/'display'
-                with display_file.open('w') as fd:
-                    x = subprocess.Popen([xwayland, '-displayfd', str(fd.fileno()),
-                        '-shm', '-noreset', '-nolisten', 'tcp'], env=env,
-                        pass_fds=(fd.fileno(),), stdout=x_log, stderr=x_log)
-                servers.append(x)
-                wait_for(x, lambda: bool(display_file.read_text().strip()))
-                env['DISPLAY'] = ':' + display_file.read_text().strip()
+                # Xwayland -shm has no DRI3, so Mesa presents GL frames with PutImage
+                # instead of Present, and YASL reports them UNTRACKED.
+                env['DISPLAY'] = start_xwayland(xwayland, ['-shm'], env, root, 'display',
+                                                x_log, servers)
                 for backend in ('wayland', 'x11'):
                     case = env.copy()
                     if backend == 'x11':
                         case.pop('WAYLAND_DISPLAY', None)
                         case['XDG_SESSION_TYPE'] = 'x11'
+                        case['YASL_TEST_X11_GL_REPORTS'] = 'untracked'
                     # Of these cases, only the IMMEDIATE Vulkan case can skip: a driver
                     # without that present mode exits 77.
                     cases = [(contract,[backend],False), (gl,[backend],False),
@@ -100,6 +108,23 @@ def main():
                                 YASL_TEST_GL_RENDERER='zink')
                     run_case(gl, ['wayland'], case, 'wayland zink', allow_skip=True,
                              check_leaks=False)
+                # Xwayland on the render node (glamor) has DRI3, so Mesa DRI drivers present
+                # GL frames with Present and report SHOWN with ESTIMATED frame-step times.
+                # Zink presents through Mesa's Vulkan X11 WSI, whose serials YASL cannot
+                # match, so its frames report UNTRACKED.
+                if not drivers:
+                    glamor = dict(env, DISPLAY=start_xwayland(xwayland, [], env, root,
+                        'display-glamor', x_log, servers), XDG_SESSION_TYPE='x11')
+                    glamor.pop('WAYLAND_DISPLAY', None)
+                    run_case(contract, ['x11'], glamor, 'x11 glamor')
+                    if gl != '-':
+                        run_case(gl, ['x11'], dict(glamor, YASL_TEST_X11_GL_REPORTS='shown'),
+                                 'x11 glamor')
+                        case = dict(glamor, MESA_LOADER_DRIVER_OVERRIDE='zink',
+                                    YASL_TEST_GL_RENDERER='zink',
+                                    YASL_TEST_X11_GL_REPORTS='untracked')
+                        run_case(gl, ['x11'], case, 'x11 glamor zink', allow_skip=True,
+                                 check_leaks=False)
             except BaseException:
                 for log in (wl_log,x_log):
                     log.flush();log.seek(0);print(log.read(), file=sys.stderr)

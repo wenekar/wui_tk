@@ -10,15 +10,21 @@
 #include "platform/freedesktop/dbus.h"
 #include "platform/linux/egl.h"
 #include "platform/linux/xkb_compose.h"
+#include "present.h"
 
 #include <X11/Xatom.h>
 #include <X11/XKBlib.h>
 #include <X11/Xlib.h>
+/* Xlibint.h supplies the request-building macros (LockDisplay, UnlockDisplay, SyncHandle)
+ * and the wire event type that the Present converter requires; those macros do not
+ * reference libX11 symbols. presenttokens.h contains only constants. */
+#include <X11/Xlibint.h>
 #include <X11/Xutil.h>
 #include <X11/cursorfont.h>
 #include <X11/keysym.h>
 #include <X11/extensions/XInput2.h>
 #include <X11/extensions/XShm.h>
+#include <X11/extensions/presenttokens.h>
 #if YASL_HAS_VULKAN
 #include <vulkan/vulkan.h>
 #endif
@@ -85,6 +91,7 @@ static bool dl_load_table(const char *soname, void **handle_out, void *base,
     X(XDeleteProperty) \
     X(XDestroyIC) \
     X(XDestroyWindow) \
+    X(XESetWireToEvent) \
     X(XEventsQueued) \
     X(XFilterEvent) \
     X(XFlush) \
@@ -146,7 +153,9 @@ static bool dl_load_table(const char *soname, void **handle_out, void *base,
     X(XkbRefreshKeyboardMapping) \
     X(XkbQueryExtension) \
     X(XkbSelectEvents) \
-    X(Xutf8LookupString)
+    X(Xutf8LookupString) \
+    X(_XGetRequest) \
+    X(_XSetLastRequestRead)
 
 #define XI_LIB_SYMS(X) \
     X(XIFreeDeviceInfo) \
@@ -307,6 +316,9 @@ static inline const struct x11_dl_table *x11_syms(void)
 #endif
 #ifndef XDestroyWindow
 #define XDestroyWindow (x11_syms()->fn_XDestroyWindow)
+#endif
+#ifndef XESetWireToEvent
+#define XESetWireToEvent (x11_syms()->fn_XESetWireToEvent)
 #endif
 #ifndef XEventsQueued
 #define XEventsQueued (x11_syms()->fn_XEventsQueued)
@@ -494,6 +506,12 @@ static inline const struct x11_dl_table *x11_syms(void)
 #ifndef Xutf8LookupString
 #define Xutf8LookupString (x11_syms()->fn_Xutf8LookupString)
 #endif
+#ifndef _XGetRequest
+#define _XGetRequest (x11_syms()->fn__XGetRequest)
+#endif
+#ifndef _XSetLastRequestRead
+#define _XSetLastRequestRead (x11_syms()->fn__XSetLastRequestRead)
+#endif
 
 #ifndef XIFreeDeviceInfo
 #define XIFreeDeviceInfo (x11_syms()->fn_XIFreeDeviceInfo)
@@ -609,6 +627,8 @@ struct x11_surface {
     int visual_depth;
 #if YASL_HAS_EGL
     int swap_interval; /* Applied whenever this surface becomes current. */
+    /* The config's swap interval range, to which EGL clamps swap_interval. */
+    EGLint swap_min, swap_max;
 #endif
     int ime_cursor_begin;
     int ime_cursor_end;
@@ -616,6 +636,21 @@ struct x11_surface {
     enum yasl_private_cursor cursor_shape;
     /* Frozen surface position during YASL_PRIVATE_POINTER_RELATIVE. */
     struct yasl_private_vector2i relative_pos;
+    /* Present completions of GL swaps. The presenting thread notes and settles swaps and
+     * the loop thread matches completions, both under present_lock; a thread that holds
+     * present_lock does not take egl_mutex or the Xlib lock. present_eid is the Present
+     * event context, or 0 before the first tagged swap selects one. The loop thread reads
+     * present_outstanding, present_wait_ns, and present_synced without the lock to pace
+     * frame requests; present_synced is true when the newest swap waited for a refresh. */
+    struct x11_present_track present;
+    pthread_mutex_t present_lock;
+    _Atomic uint32_t present_eid;
+    atomic_bool present_selected;
+    _Atomic uint32_t present_outstanding;
+    _Atomic uint64_t present_wait_ns;
+    atomic_bool present_synced;
+    /* Answers a frame request that waits on a completion past present_guard_ns(). */
+    yasl_private_timer_id present_guard;
     bool shm_active;
     bool want_draw, presented, destroyed;
     bool direct_acquired, direct_stale;
@@ -762,8 +797,17 @@ struct x11_display {
     uint32_t scale_120;
     /* Frame interval of the display that shows the windows. */
     double refresh_ns;
+    /* refresh_ns in whole nanoseconds, for presentation reports that GL threads resolve. */
+    _Atomic uint64_t refresh_atomic;
     uint32_t mods;
     int xi_opcode;
+    /* Present major opcode, or zero when the server has no Present extension. */
+    int present_opcode;
+    /* The server is Xwayland, whose Present times are frame steps, not display times. */
+    bool xwayland;
+    /* True once the loop thread resolved every waiting Present token UNTRACKED after the
+     * display loss. */
+    bool present_drained;
     /* RandR event code base, or zero when the server has no RandR. */
     int randr_event_base;
     int popup_device; /* XI2 device holding the popup grab. */
@@ -804,6 +848,186 @@ static void egl_leave(struct x11_display *d, bool entered)
     (void)d;
     (void)entered;
 #endif
+}
+
+/* A Present CompleteNotify decoded into an XEvent. The header has the cookie layout with
+ * cookie 0 and data NULL: Xlib treats a GenericEvent as a cookie only when its cookie is
+ * nonzero, so Xlib neither stores nor frees these events, and present_decoded() can tell
+ * them apart from the cookies of a converter that another library registers for Present. */
+struct x11_present_xevent {
+    XGenericEventCookie header; /* type GenericEvent, extension, evtype */
+    uint8_t kind, mode;
+    uint32_t eid, serial;
+    uint64_t ust, msc;
+};
+_Static_assert(sizeof(struct x11_present_xevent) <= sizeof(XEvent), "fits an XEvent");
+
+/* Xlib converts wire events per Display, and YASL opens one display at a time, so file
+ * statics hold the Present opcode and the converter that present_wire_to_event()
+ * replaced. */
+static int present_wire_opcode;
+static Bool (*previous_generic_converter)(Display *, XEvent *, xEvent *);
+
+/* Runs under the Xlib display lock on whichever thread reads the connection, so it
+ * touches only the event. The server sends events in client byte order, and Xlib passes
+ * GenericEvents with their wire layout: evtype at byte 8, kind 10, mode 11, eid 12,
+ * serial 20, ust 24, msc 32. */
+static Bool present_wire_to_event(Display *dpy, XEvent *re, xEvent *wire)
+{
+    const unsigned char *b = (const unsigned char *)wire;
+    if (b[1] != present_wire_opcode)
+        return previous_generic_converter ? previous_generic_converter(dpy, re, wire) : False;
+    uint16_t evtype;
+    memcpy(&evtype, b + 8, sizeof(evtype));
+    struct x11_present_xevent pe = {
+        .header = {.type = GenericEvent, .display = dpy, .extension = b[1],
+                   .send_event = (b[0] & 0x80) != 0, .evtype = evtype,
+                   .serial = _XSetLastRequestRead(dpy, (xGenericReply *)wire)},
+    };
+    if (evtype == PresentCompleteNotify) {
+        pe.kind = b[10];
+        pe.mode = b[11];
+        memcpy(&pe.eid, b + 12, sizeof(pe.eid));
+        memcpy(&pe.serial, b + 20, sizeof(pe.serial));
+        memcpy(&pe.ust, b + 24, sizeof(pe.ust));
+        memcpy(&pe.msc, b + 32, sizeof(pe.msc));
+    }
+    memcpy(re, &pe, sizeof(pe));
+    return True;
+}
+
+/* True for an event that present_wire_to_event() decoded. Xlib gives a cookie converter
+ * precedence, so when another library registers one for Present on the Display, Present
+ * events arrive as cookies with a nonzero cookie and bypass YASL; the frame-request guard
+ * bounds the effect. */
+static bool present_decoded(const struct x11_display *d, const XEvent *event)
+{
+    return event->type == GenericEvent && d->present_opcode &&
+           event->xcookie.extension == d->present_opcode && !event->xcookie.cookie;
+}
+
+/* Copies the tracker state that frame requests read without present_lock. The caller
+ * holds present_lock. */
+static void present_mirror(struct x11_surface *s)
+{
+    atomic_store(&s->present_outstanding, x11_present_outstanding(&s->present));
+    atomic_store(&s->present_wait_ns, s->present.wait_ns);
+}
+
+/* Queues the resolutions as PRESENTED events with the current display refresh, because
+ * the per-surface refresh is copied only when the surface is created. Call it without
+ * present_lock. */
+static void present_push(struct x11_surface *s, const struct x11_present_resolution *r, int n)
+{
+    const struct x11_display *d = (const struct x11_display *)s->base.display;
+    uint64_t refresh = atomic_load(&d->refresh_atomic);
+    for (int i = 0; i < n; i++)
+        yasl_private_surface_notify_presented(&s->base, r[i].token, r[i].outcome,
+                                              r[i].presented_ns, refresh, r[i].flags);
+}
+
+/* Returns the longest wait of a frame request on a swap without a completion, after which
+ * the refresh interval paces the request: a swap without new drawing, a stalled server, or
+ * another Present converter on the Display can withhold the completion. */
+static uint64_t present_guard_ns(const struct x11_display *d)
+{
+    uint64_t guard = 4 * atomic_load(&d->refresh_atomic);
+    return guard > YASL_PRIVATE_MS_TO_NS(100) ? guard : YASL_PRIVATE_MS_TO_NS(100);
+}
+
+static bool present_in_flight(const struct yasl_surface *base);
+
+static uint64_t present_guard_done(void *ud, yasl_private_timer_id id, uint64_t interval_ns)
+{
+    (void)id; (void)interval_ns;
+    struct x11_surface *s = ud;
+    s->present_guard = 0;
+    if (!present_in_flight(&s->base))
+        yasl_private_surface_notify_frame_shown(&s->base);
+    return 0;
+}
+
+/* True while a frame request waits for the completion of a GL swap that waited for a
+ * refresh, for at most present_guard_ns() from the start of the wait. The refresh interval
+ * paces requests before the first completion of the surface, for surfaces without Present
+ * feedback, and after a swap that did not wait for a refresh (interval 0, or interval 1
+ * under vblank_mode=0), because the server can complete such a swap as soon as it
+ * executes the swap. resolve_frame_request() calls present_in_flight() on the
+ * loop thread, which owns the guard timer, so the guard is armed through a cast of the
+ * const surface. */
+static bool present_in_flight(const struct yasl_surface *base)
+{
+    struct x11_surface *s = (struct x11_surface *)base;
+    if (!atomic_load(&s->present_outstanding) || !atomic_load(&s->present_synced))
+        return false;
+    const struct x11_display *d = (const struct x11_display *)base->display;
+    uint64_t guard = present_guard_ns(d);
+    uint64_t wait = atomic_load(&s->present_wait_ns);
+    uint64_t now = yasl_private_loop_now_ns();
+    uint64_t waited = now > wait ? now - wait : 0;
+    if (waited >= guard)
+        return false;
+    if (!yasl_private_loop_timer_armed(d->loop, s->present_guard))
+        s->present_guard = yasl_private_surface_add_timer(&s->base, guard - waited,
+                                                          present_guard_done, s);
+    /* Without a guard timer, an early frame is better than none. */
+    return s->present_guard != 0;
+}
+
+/* Matches a CompleteNotify on the loop thread after XNextEvent returned, so the Xlib lock
+ * is free. NotifyMSC completions, which Mesa requests for its own waits, do not belong to
+ * a swap. */
+static void present_complete(struct x11_display *d, const struct x11_present_xevent *pe)
+{
+    if (pe->header.evtype != PresentCompleteNotify || pe->kind != PresentCompleteKindPixmap ||
+        !pe->eid)
+        return;
+    struct x11_surface *s = d->surfaces;
+    while (s && atomic_load(&s->present_eid) != pe->eid) s = s->next;
+    if (!s) return;
+    struct x11_present_complete c = {.serial = pe->serial, .ust_us = pe->ust, .mode = pe->mode};
+    struct x11_present_resolution out[X11_PRESENT_RING];
+    bool late;
+    pthread_mutex_lock(&s->present_lock);
+    int n = x11_present_complete(&s->present, &c, d->xwayland, yasl_private_loop_now_ns(),
+                                 &late, out);
+    present_mirror(s);
+    pthread_mutex_unlock(&s->present_lock);
+    /* A completion that arrives after a newer one does not mark the newest frame or a new
+     * refresh, so it neither moves the frame clock nor answers a frame request. */
+    if (late)
+        return;
+    if (pe->ust && pe->mode != PresentCompleteModeSkip) {
+        s->clock.last_present_ns = pe->ust * 1000u;
+        s->clock.source = YASL_PRIVATE_TIMING_PRESENTATION;
+    }
+    present_push(s, out, n);
+    if (s->present_guard) {
+        yasl_private_surface_del_timer(&s->base, s->present_guard);
+        s->present_guard = 0;
+    }
+    /* The completion of a swap that did not wait for a refresh does not mark a refresh. */
+    if (atomic_load(&s->present_synced))
+        yasl_private_surface_notify_frame_shown(&s->base);
+}
+
+/* Display loss is final on X11, and display_lost() can run on a GL thread, so the loop
+ * thread resolves every waiting token once after it sees the loss. The drain waits for the
+ * offline flag, which the presenting thread checks under present_lock before it tags a
+ * swap, so a swap that starts after the drain does not claim a token. */
+static void present_drain_lost(struct x11_display *d)
+{
+    if (d->present_drained || !atomic_load(&d->base.offline)) return;
+    d->present_drained = true;
+    for (struct x11_surface *s = d->surfaces; s; s = s->next) {
+        if (s->base.presenter != YASL_PRIVATE_PRESENTER_GL) continue;
+        struct x11_present_resolution out[X11_PRESENT_RING];
+        pthread_mutex_lock(&s->present_lock);
+        int n = x11_present_drain(&s->present, YASL_PRESENTED_UNTRACKED, out);
+        present_mirror(s);
+        pthread_mutex_unlock(&s->present_lock);
+        present_push(s, out, n);
+    }
 }
 
 static bool place(struct yasl_surface *base, struct yasl_private_vector2i at);
@@ -1825,9 +2049,15 @@ static void surface_destroy(struct yasl_surface *base)
     }
     if (d->native && !d->lost) {
         if (s->gc) XFreeGC(d->native, s->gc);
+        /* The server frees the Present event context with the window. */
         if (s->window) XDestroyWindow(d->native, s->window);
         if (s->colormap) XFreeColormap(d->native, s->colormap);
     }
+    /* The waiting tokens do not yield events, because the common layer unregistered the
+     * surface's events before surface_destroy() runs. */
+    if (s->present_guard) yasl_private_surface_del_timer(&s->base, s->present_guard);
+    s->present_guard = 0;
+    pthread_mutex_destroy(&s->present_lock);
     input_queue_clear(&s->input);
     if (d->depth) {
         s->dead_next = d->dead;
@@ -2151,6 +2381,7 @@ static struct yasl_surface *create_toplevel_visual(struct yasl_private_display *
     struct x11_display *d = (struct x11_display *)base;
     struct x11_surface *s = calloc(1, sizeof(*s));
     if (!s) return NULL;
+    if (pthread_mutex_init(&s->present_lock, NULL)) { free(s); return NULL; }
     s->base.display = base;
     s->base.creation_flags = spec->flags | (spec->external_gpu ? 0u : YASL_PRIVATE_SURFACE_CPU);
     s->base.presenter = presenter;
@@ -2164,7 +2395,11 @@ static struct yasl_surface *create_toplevel_visual(struct yasl_private_display *
     if (!depth) depth = DefaultDepth(d->native, d->screen);
     s->visual = visual;
     s->visual_depth = depth;
-    if (!resize(s, px)) { free(s); return NULL; }
+    if (!resize(s, px)) {
+        pthread_mutex_destroy(&s->present_lock);
+        free(s);
+        return NULL;
+    }
     s->colormap = XCreateColormap(d->native, RootWindow(d->native, d->screen), visual, AllocNone);
     XSetWindowAttributes attrs = {.colormap = s->colormap, .border_pixel = 0, .background_pixel = 0};
     s->window = XCreateWindow(d->native, RootWindow(d->native, d->screen), 0, 0,
@@ -2315,6 +2550,9 @@ static struct yasl_surface *create_gl_surface_locked(struct yasl_private_display
     s->gl_options = options;
     /* Tearing bypasses the refresh, so it asks EGL for immediate swaps. */
     s->swap_interval = spec->tearing ? 0 : 1;
+    s->swap_min = 0;
+    s->swap_max = INT_MAX;
+    yasl_linux_egl_config_swap_range(&d->egl, config, &s->swap_min, &s->swap_max);
     errno = 0;
     s->gl_surface = yasl_linux_egl_create_window_surface(
         &d->egl, config, &options, (void *)(uintptr_t)s->window);
@@ -2411,26 +2649,111 @@ static bool gl_swap_interval(struct yasl_private_display *base, struct yasl_surf
     return ok;
 }
 
+/* Mesa's DRI3 loader numbers the swaps of an EGL drawable 1, 2, 3, ... as Present serials.
+ * Zink presents through Mesa's Vulkan X11 WSI, which restarts the serials with each
+ * swapchain, and other EGL implementations number them in unknown ways, so only Mesa DRI
+ * drivers other than zink are tracked. */
+static bool present_trackable(const struct x11_display *d)
+{
+    return d->present_opcode && d->egl.mesa_dri;
+}
+
+/* True when a swap of the surface waits for a refresh. EGL applies swap_interval clamped
+ * to the config's range, so under vblank_mode=0 Mesa sends interval 1 swaps with
+ * PresentOptionAsync. The caller holds egl_mutex. */
+static bool swap_synced(const struct x11_surface *s)
+{
+    int interval = s->swap_interval;
+    if (interval > s->swap_max) interval = s->swap_max;
+    if (interval < s->swap_min) interval = s->swap_min;
+    return interval >= 1;
+}
+
+/* Selects CompleteNotify on window in a new Present event context and returns its ID, or
+ * 0 when the request could not be queued. libX11 does not export PresentSelectInput, so
+ * the request is built by hand: major opcode, minor opcode, length in words, event context,
+ * window, and event mask. */
+static uint32_t present_select(Display *dpy, Window window)
+{
+    struct { uint8_t major, minor; uint16_t length; uint32_t eid, window, mask; } *req;
+    LockDisplay(dpy);
+    uint32_t eid = (uint32_t)XAllocID(dpy);
+    /* _XGetRequest writes the major opcode and the length. */
+    req = _XGetRequest(dpy, (CARD8)present_wire_opcode, sizeof(*req));
+    if (req) {
+        req->minor = X_PresentSelectInput;
+        req->eid = eid;
+        req->window = (uint32_t)window;
+        req->mask = PresentCompleteNotifyMask;
+    }
+    UnlockDisplay(dpy);
+    SyncHandle();
+    /* Mesa sends its PresentPixmap requests through xcb, so Xlib's buffer must reach the
+     * server before the next swap does. */
+    XFlush(dpy);
+    return req ? eid : 0;
+}
+
+/* Selects the surface's Present event context at its first tagged swap, so idle and
+ * untracked surfaces do not receive completions. Completions of earlier swaps carry serials
+ * below every tagged entry, because the tracker counts each swap of the drawable. */
+static void present_listen(struct x11_display *d, struct x11_surface *s)
+{
+    if (atomic_load(&s->present_eid) || atomic_exchange(&s->present_selected, true))
+        return;
+    atomic_store(&s->present_eid, present_select(d->native, s->window));
+}
+
 static bool gl_swap_buffers(struct yasl_private_display *base, struct yasl_surface *surface,
                             uint64_t token, bool *claimed)
 {
-    /* Nothing reports X11 GL frames, so the token stays unclaimed and the caller reports it
-     * UNTRACKED. */
-    (void)token; (void)claimed;
     struct x11_display *d = (struct x11_display *)base;
     struct x11_surface *s = (struct x11_surface *)surface;
     if (!surface || surface->display != base || s->base.presenter != YASL_PRIVATE_PRESENTER_GL) {
         errno = EINVAL;
         return false;
     }
+    /* mesa_dri changes only while no GL surface exists, so it can be read before egl_mutex.
+     * The selection takes the Xlib lock and flushes, so it runs before egl_mutex, which the
+     * swaps of other surfaces wait for. */
+    if (token && present_trackable(d) && !atomic_load(&base->offline))
+        present_listen(d, s);
+    struct x11_present_resolution out[X11_PRESENT_RING + 1];
+    int n = 0;
+    bool listening = false, tagged = false, settled = false;
     pthread_mutex_lock(&d->egl_mutex);
     bool ready = d->egl.initialized;
+    bool track = ready && present_trackable(d);
+    bool synced = swap_synced(s);
+    if (track) {
+        /* The note comes before the swap, because the loop thread can read the completion
+         * before eglSwapBuffers returns. Every swap counts toward the serials; a token
+         * enters the tracker only while completions can arrive. */
+        pthread_mutex_lock(&s->present_lock);
+        listening = atomic_load(&s->present_eid) && !atomic_load(&base->offline);
+        n = x11_present_note(&s->present, listening ? token : 0, synced, &tagged, out);
+        pthread_mutex_unlock(&s->present_lock);
+    }
     bool ok = ready && yasl_linux_egl_swap_buffers(&d->egl, s->gl_surface);
+    int swap_errno = errno;
+    if (track) {
+        pthread_mutex_lock(&s->present_lock);
+        n += x11_present_settle(&s->present, ok, yasl_private_loop_now_ns(), &settled, out + n);
+        if (ok) atomic_store(&s->present_synced, synced);
+        present_mirror(s);
+        pthread_mutex_unlock(&s->present_lock);
+    }
     pthread_mutex_unlock(&d->egl_mutex);
+    present_push(s, out, n);
     if (!ok) {
-        if (!ready) errno = ENOTSUP;
+        errno = ready ? swap_errno : ENOTSUP;
         return false;
     }
+    *claimed = settled;
+    /* While Mesa's swap waits for an earlier completion, it can read YASL's completion
+     * from the socket into xcb's queue, where the loop's poll does not see it. */
+    if (listening)
+        yasl_private_loop_wake(d->loop);
     /* A rendering thread can call gl_swap_buffers, so the frame clock and presented flag,
      * which timing() and Expose read on the loop thread, must not be written here;
      * yasl_gl_present records the swap time in the atomic presented_ns. */
@@ -2635,6 +2958,7 @@ static struct yasl_surface *surface_create_popup(struct yasl_surface *parent_bas
     struct x11_display *d = (struct x11_display *)parent_base->display;
     struct x11_surface *s = calloc(1, sizeof(*s));
     if (!s) return NULL;
+    if (pthread_mutex_init(&s->present_lock, NULL)) { free(s); return NULL; }
     s->base.display = parent_base->display;
     s->base.creation_flags = parent_base->creation_flags;
     s->base.presenter = YASL_PRIVATE_PRESENTER_CPU;
@@ -2655,7 +2979,11 @@ static struct yasl_surface *surface_create_popup(struct yasl_surface *parent_bas
     int root_x = 0, root_y = 0;
     struct yasl_private_vector2i actual_size;
     popup_calculate_position(d, parent, spec, &root_x, &root_y, &actual_size);
-    if (!resize(s, actual_size)) { free(s); return NULL; }
+    if (!resize(s, actual_size)) {
+        pthread_mutex_destroy(&s->present_lock);
+        free(s);
+        return NULL;
+    }
 
     if (d->native) {
         XSetWindowAttributes attrs = {
@@ -3527,6 +3855,12 @@ static void dispatch(struct yasl_private_display *base)
     while (!d->lost && XPending(d->native)) {
         XEvent event;
         XNextEvent(d->native, &event);
+        if (present_decoded(d, &event)) {
+            struct x11_present_xevent present;
+            memcpy(&present, &event, sizeof(present));
+            present_complete(d, &present);
+            continue;
+        }
         if (event.type == GenericEvent && d->xi2 &&
             event.xcookie.extension == d->xi_opcode && XGetEventData(d->native, &event.xcookie)) {
             xi_event(d, &event.xcookie);
@@ -3544,6 +3878,7 @@ static void dispatch(struct yasl_private_display *base)
         if (d->randr_event_base && event.type == d->randr_event_base + RRScreenChangeNotify) {
             XRRUpdateConfiguration(&event);
             d->refresh_ns = display_refresh_ns(d);
+            atomic_store(&d->refresh_atomic, (uint64_t)d->refresh_ns);
             yasl_private_display_notify_event(&d->base, YASL_PRIVATE_EVENT_MONITORS);
             continue;
         }
@@ -3900,6 +4235,7 @@ static bool prepare(struct yasl_private_display *base)
     }
     if (d->lost) {
         drop_watch(d);
+        present_drain_lost(d);
         return false;
     }
     /* Synchronous X replies during refresh can leave events queued in Xlib. */
@@ -3913,6 +4249,7 @@ static void check(struct yasl_private_display *base)
     if (revents & (POLLERR | POLLHUP)) display_lost(d);
     if (d->lost) {
         drop_watch(d);
+        present_drain_lost(d);
         return;
     }
     if (revents & POLLIN) dispatch(base);
@@ -4120,6 +4457,7 @@ static struct yasl_private_display *display_open(struct yasl_loop *loop,
     d->screen = DefaultScreen(d->native);
     d->scale_120 = scale_from_xft_dpi(d->native);
     d->refresh_ns = display_refresh_ns(d);
+    atomic_store(&d->refresh_atomic, (uint64_t)d->refresh_ns);
 #if YASL_HAS_XRANDR
     {
         int event_base = 0, error_base = 0;
@@ -4173,6 +4511,19 @@ static struct yasl_private_display *display_open(struct yasl_loop *loop,
         XIEventMask mask = {XIAllDevices, sizeof(bits), bits};
         XISelectEvents(d->native, RootWindow(d->native, d->screen), &mask, 1);
     }
+    int present_event, present_error;
+    if (XQueryExtension(d->native, "Present", &d->present_opcode, &present_event, &present_error)) {
+        /* Present events reach the Xlib queue only through a converter. A cookie
+         * converter would allocate per event, so this converter decodes each event into
+         * Xlib's event slot and chains the GenericEvents of other extensions. */
+        present_wire_opcode = d->present_opcode;
+        previous_generic_converter = XESetWireToEvent(d->native, GenericEvent, present_wire_to_event);
+    } else {
+        d->present_opcode = 0;
+    }
+    int xwayland_opcode, xwayland_event, xwayland_error;
+    d->xwayland = XQueryExtension(d->native, "XWAYLAND", &xwayland_opcode, &xwayland_event,
+                                  &xwayland_error);
     if (!loop) {
         d->loop = yasl_loop_create();
         d->owns_loop = true;
@@ -4832,6 +5183,7 @@ const struct yasl_backend_ops yasl_x11_backend = {
     .surface_minimize = surface_minimize,
     .surface_set_title = set_title,
     .surface_schedule_redraw = schedule_redraw,
+    .surface_frame_in_flight = present_in_flight,
     .surface_cpu_acquire = cpu_acquire,
     .surface_cpu_commit = cpu_commit,
     .surface_cpu_discard = cpu_discard,

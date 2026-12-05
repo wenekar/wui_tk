@@ -59,6 +59,26 @@ static double seconds_now(void)
     return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
 }
 
+/* Tokens of render-thread frames start at RENDER_TOKEN; wait_event() records their reports,
+ * which arrive while the main thread waits for other events. */
+#define RENDER_TOKEN 1000000u
+#define RENDER_FRAMES_MAX 65536
+static unsigned char render_reported[RENDER_FRAMES_MAX];
+static int render_reports;
+
+static int wait_event(yasl_event *event, int timeout)
+{
+    int result = yasl_wait_event(event, timeout);
+    if (result > 0 && event->type == YASL_EVENT_PRESENTED && event->present.token >= RENDER_TOKEN) {
+        uint64_t frame = event->present.token - RENDER_TOKEN;
+        REQUIRE(event->surface == primary && frame < RENDER_FRAMES_MAX && !render_reported[frame],
+                "report each render-thread frame once");
+        render_reported[frame] = 1;
+        render_reports++;
+    }
+    return result;
+}
+
 static void wait_for_size(yasl_surface *surface, int width, int height)
 {
     double deadline = seconds_now() + 8.0;
@@ -69,7 +89,7 @@ static void wait_for_size(yasl_surface *surface, int width, int height)
         actual_height = info.height;
         if (actual_width == width && actual_height == height) return;
         yasl_event event = {0};
-        int result = yasl_wait_event(&event, 50);
+        int result = wait_event(&event, 50);
         REQUIRE(result >= 0, "waiting for configure event");
     }
     char message[128];
@@ -93,9 +113,9 @@ static void *render_frames(void *arg)
         atomic_store(&t->error, 1);
         return NULL;
     }
-    while (!atomic_load(&t->stop)) {
+    while (!atomic_load(&t->stop) && atomic_load(&t->frames) < RENDER_FRAMES_MAX) {
         t->clear(GL_COLOR_BUFFER_BIT_);
-        if (yasl_gl_present(t->surface, 0) != 0) {
+        if (yasl_gl_present(t->surface, RENDER_TOKEN + (uint64_t)atomic_load(&t->frames)) != 0) {
             atomic_store(&t->error, 1);
             break;
         }
@@ -108,6 +128,8 @@ static void *render_frames(void *arg)
     return NULL;
 }
 
+/* A rendering thread presents tagged frames while the main thread resizes the surface and
+ * dispatches events; each frame that the thread presented reports exactly once. */
 static void test_render_thread(clear_fn clear)
 {
     REQUIRE(yasl_gl_make_current(NULL) == 0, "detach before render thread");
@@ -117,29 +139,115 @@ static void test_render_thread(clear_fn clear)
     double deadline = seconds_now() + 5.0;
     while (!atomic_load(&thread.frames) && !atomic_load(&thread.error) && seconds_now() < deadline) {
         yasl_event event = {0};
-        REQUIRE(yasl_wait_event(&event, 20) >= 0, "wait for render thread");
+        REQUIRE(wait_event(&event, 20) >= 0, "wait for render thread");
     }
     for (int i = 0; i < 6; i++) {
         int width = 340 + 10 * i, height = 250 + 10 * i;
         REQUIRE(yasl_surface_request_size(primary, width, height) == 0, "resize during GL swaps");
         wait_for_size(primary, width, height);
         yasl_event event = {0};
-        REQUIRE(yasl_wait_event(&event, 20) >= 0, "dispatch during GL swaps");
+        REQUIRE(wait_event(&event, 20) >= 0, "dispatch during GL swaps");
+    }
+    /* Resizes settle within a few frames, so the thread continues presenting for 0.25 s
+     * after the last resize while the main thread dispatches its reports. */
+    deadline = seconds_now() + 0.25;
+    while (seconds_now() < deadline && !atomic_load(&thread.error)) {
+        yasl_event event = {0};
+        REQUIRE(wait_event(&event, 20) >= 0, "dispatch during GL swaps");
     }
     atomic_store(&thread.stop, true);
     REQUIRE(pthread_join(id, NULL) == 0, "join render thread");
-    REQUIRE(!atomic_load(&thread.error) && atomic_load(&thread.frames) > 0,
-            "present frames on render thread");
+    int frames = atomic_load(&thread.frames);
+    REQUIRE(!atomic_load(&thread.error) && frames > 0, "present frames on render thread");
+    deadline = seconds_now() + 3.0;
+    while (render_reports < frames && seconds_now() < deadline) {
+        yasl_event event = {0};
+        REQUIRE(wait_event(&event, 20) >= 0, "wait for render-thread frame reports");
+    }
+    fprintf(stderr, "%d render-thread frames, %d reports\n", frames, render_reports);
+    REQUIRE(render_reports == frames, "report every render-thread frame");
     REQUIRE(yasl_gl_make_current(primary) == 0, "restore GL context");
 }
 
-/* Presents tagged frames one at a time and requires one PRESENTED event per token. On
- * Wayland the compositor shows each frame within four refresh intervals of the swap, at
- * the refresh that YASL_TEST_REFRESH_NS names when set; X11 GL frames report UNTRACKED.
- * Returns with swap interval 0 on the primary surface. */
-static void test_presented_tokens(clear_fn clear, bool wayland)
+#define X11_TOKENS 12
+
+/* Presents X11_TOKENS tagged frames back to back, then requires one PRESENTED event per
+ * token. YASL_TEST_X11_GL_REPORTS names the outcome: "shown" for a Mesa DRI3 driver on
+ * Xwayland, whose Present completions report ESTIMATED frame steps within six refresh
+ * intervals of the swap, and "untracked" when completions never arrive (Xwayland -shm,
+ * where the eighth tagged swap resolves the waiting tokens) or the driver is not tracked
+ * (zink). Without the variable, either outcome passes, and a SHOWN report can also carry
+ * the flags of a Flip on Xorg at swap interval 1. */
+static void test_x11_presented_tokens(clear_fn clear)
 {
-    REQUIRE(yasl_gl_set_swap_interval(primary, 1) == 0, "enable swap interval");
+    const char *expected = getenv("YASL_TEST_X11_GL_REPORTS");
+    bool shown = expected && !strcmp(expected, "shown");
+    bool untracked = expected && !strcmp(expected, "untracked");
+    REQUIRE(!expected || shown || untracked, "YASL_TEST_X11_GL_REPORTS is shown or untracked");
+    uint64_t submitted[X11_TOKENS + 1] = {0};
+    yasl_event reports[X11_TOKENS + 1];
+    memset(reports, 0, sizeof(reports));
+    int received = 0;
+    double deadline = seconds_now() + 5.0;
+    for (uint64_t token = 1; received < X11_TOKENS && seconds_now() < deadline;) {
+        if (token <= X11_TOKENS) {
+            clear(GL_COLOR_BUFFER_BIT_);
+            submitted[token] = yasl_time_ns();
+            REQUIRE(yasl_gl_present(primary, token) == 0, "present a tagged frame");
+            token++;
+        }
+        yasl_event event = {0};
+        int result;
+        while ((result = yasl_wait_event(&event, token > X11_TOKENS ? 20 : 0)) > 0) {
+            if (event.type != YASL_EVENT_PRESENTED)
+                continue;
+            uint64_t t = event.present.token;
+            REQUIRE(event.surface == primary && t >= 1 && t <= X11_TOKENS &&
+                    reports[t].type == YASL_EVENT_NONE, "report each tagged frame once");
+            reports[t] = event;
+            received++;
+            if (token > X11_TOKENS)
+                break;
+        }
+        REQUIRE(result >= 0, "wait for frame reports");
+    }
+    REQUIRE(received == X11_TOKENS, "report every tagged frame");
+    const uint32_t flip = YASL_PRESENT_HW_CLOCK | YASL_PRESENT_HW_COMPLETION |
+                          YASL_PRESENT_ZERO_COPY | YASL_PRESENT_VSYNC;
+    uint64_t last_shown = 0;
+    for (uint64_t token = 1; token <= X11_TOKENS; token++) {
+        const yasl_event *r = &reports[token];
+        fprintf(stderr, "token %llu: outcome %u, presented %lld ns and received %lld ns after the swap, refresh %llu ns, flags %#x\n",
+                (unsigned long long)token, r->action,
+                r->present.presented_ns ? (long long)(r->present.presented_ns - submitted[token]) : 0,
+                (long long)(r->time_ns - submitted[token]), (unsigned long long)r->present.refresh_ns,
+                r->present.flags);
+        REQUIRE(r->present.refresh_ns >= 1000000u && r->present.refresh_ns <= 1000000000u,
+                "report a refresh interval");
+        if (r->action == YASL_PRESENTED_UNTRACKED) {
+            REQUIRE(!shown, "show tagged frames on a Present-capable server");
+            REQUIRE(!r->present.presented_ns && !r->present.flags, "report an untracked frame without a time");
+            continue;
+        }
+        REQUIRE(!untracked, "report frames untracked without Present feedback");
+        REQUIRE(r->action == YASL_PRESENTED_SHOWN, "show each tagged frame at swap interval 1");
+        REQUIRE(r->present.flags == YASL_PRESENT_ESTIMATED || (!shown && r->present.flags == flip),
+                "report Xwayland frame steps and Xorg copies ESTIMATED, Xorg flips with VSYNC");
+        /* Xwayland reports the refresh of its own mode, which can be shorter than the
+         * compositor's frame interval that paces its frame steps. */
+        REQUIRE(r->present.presented_ns >= submitted[token] &&
+                r->present.presented_ns <= submitted[token] + 6 * r->present.refresh_ns,
+                "show the frame within six refresh intervals");
+        REQUIRE(r->present.presented_ns > last_shown, "show frames in order");
+        last_shown = r->present.presented_ns;
+    }
+}
+
+/* Presents tagged frames one at a time and requires one PRESENTED event per token. The
+ * compositor shows each frame within four refresh intervals of the swap, at the refresh
+ * that YASL_TEST_REFRESH_NS names when set. */
+static void test_wayland_presented_tokens(clear_fn clear)
+{
     const char *refresh_env = getenv("YASL_TEST_REFRESH_NS");
     uint64_t expected_refresh = refresh_env ? strtoull(refresh_env, NULL, 10) : 0;
     uint64_t last_shown = 0;
@@ -157,11 +265,6 @@ static void test_presented_tokens(clear_fn clear, bool wayland)
         }
         REQUIRE(report.type == YASL_EVENT_PRESENTED && report.surface == primary &&
                 report.present.token == token, "report each tagged frame once, in order");
-        if (!wayland) {
-            REQUIRE(report.action == YASL_PRESENTED_UNTRACKED && report.present.presented_ns == 0,
-                    "report X11 GL frames untracked");
-            continue;
-        }
         uint64_t refresh = report.present.refresh_ns;
         fprintf(stderr, "token %llu: outcome %u, presented %lld ns after the swap, refresh %llu ns, flags %#x\n",
                 (unsigned long long)token, report.action,
@@ -175,6 +278,17 @@ static void test_presented_tokens(clear_fn clear, bool wayland)
         REQUIRE(report.present.presented_ns > last_shown, "show frames in order");
         last_shown = report.present.presented_ns;
     }
+}
+
+/* Requires one PRESENTED event per tagged frame at swap interval 1 and returns with swap
+ * interval 0 on the primary surface. */
+static void test_presented_tokens(clear_fn clear, bool wayland)
+{
+    REQUIRE(yasl_gl_set_swap_interval(primary, 1) == 0, "enable swap interval");
+    if (wayland)
+        test_wayland_presented_tokens(clear);
+    else
+        test_x11_presented_tokens(clear);
     /* No token reports twice. */
     yasl_event event = {0};
     while (yasl_wait_event(&event, 0) > 0)

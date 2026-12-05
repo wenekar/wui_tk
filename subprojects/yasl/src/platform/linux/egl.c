@@ -305,6 +305,23 @@ bool yasl_linux_egl_choose_config(const struct yasl_linux_egl_display *d,
     return true;
 }
 
+bool yasl_linux_egl_config_swap_range(const struct yasl_linux_egl_display *d, EGLConfig config,
+                                      EGLint *min, EGLint *max)
+{
+    if (!d || !d->initialized || d->display == EGL_NO_DISPLAY || !config || !min || !max)
+        return false;
+    if (!__atomic_load_n(&egl_sym.ready, __ATOMIC_ACQUIRE) || !egl_sym.eglGetConfigAttrib)
+        return false;
+    EGLint lo = 0, hi = 0;
+    if (egl_sym.eglGetConfigAttrib(d->display, config, EGL_MIN_SWAP_INTERVAL, &lo) != EGL_TRUE ||
+        egl_sym.eglGetConfigAttrib(d->display, config, EGL_MAX_SWAP_INTERVAL, &hi) != EGL_TRUE ||
+        lo > hi)
+        return false;
+    *min = lo;
+    *max = hi;
+    return true;
+}
+
 EGLContext yasl_linux_egl_create_context(const struct yasl_linux_egl_display *d,
                                          EGLConfig config,
                                          const struct yasl_private_gl_options *o,

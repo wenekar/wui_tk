@@ -23,7 +23,8 @@ bool stub_swap_buffers(const struct yasl_linux_egl_display *d, EGLSurface surfac
 
 /* yasl_gl_present without its public surface checks, which require an open display:
  * the backend swap, then the swap time in presented_ns on success. It must match the
- * store in yasl_gl_present in src/common/surface.c, and an X11 swap claims no token. */
+ * store in yasl_gl_present in src/common/surface.c. The fixture display lacks the Present
+ * extension, so the swap does not claim a token. */
 static bool present(struct x11_display *d, struct x11_surface *s)
 {
     bool claimed = false;
