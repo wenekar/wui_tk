@@ -22,6 +22,12 @@
 #include <EGL/eglext.h>
 #endif
 
+#include "../../src/common/private_timing.h"
+
+/* yasl.h does not expose the frame clock, so this test declares the internal accessor that
+ * the static libyasl defines. */
+struct yasl_private_timing yasl_private_surface_timing(const struct yasl_surface *s);
+
 struct window_match {
     yasl_surface *surface;
     int width;
@@ -622,6 +628,151 @@ static void test_gl_pacing_driver_allowlist(void)
 #endif
 }
 
+static uint64_t monotonic_ns(void)
+{
+    struct timespec ts = {0};
+    assert(clock_gettime(CLOCK_MONOTONIC, &ts) == 0);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+/* Presents a frame on a CPU surface, or on a GL surface at swap interval 1, and waits until
+ * the compositor has processed its commit. */
+static void present_paced_frame(struct mc *mc, yasl_surface *surface, bool gl)
+{
+#if !defined(YASL_HAS_WAYLAND_EGL) || YASL_HAS_WAYLAND_EGL
+    if (gl) {
+        present_gl(mc, surface, 1);
+        return;
+    }
+#endif
+    assert(!gl);
+    struct yasl_cpu_frame frame = {0};
+    assert(yasl_cpu_acquire(surface, &frame) == 0);
+    fill_cpu_frame(&frame, 0xff446688u);
+    uint64_t seq = mc_req_seq(mc);
+    assert(yasl_cpu_commit(surface, NULL, 0) == 0);
+    assert(mc_wait_obj_request(mc, mc_surface_id(surface), MC_OP_SURFACE_COMMIT, seq, 0, NULL));
+}
+
+/* Sends wp_presentation_feedback.presented for fb_id at present_ns on CLOCK_MONOTONIC with a
+ * 100 ms refresh interval and dispatches it. */
+static void send_presented_at(struct mc *mc, yasl_surface *surface, uint32_t fb_id,
+                              uint64_t present_ns)
+{
+    assert(mc_send_presentation_presented(mc, fb_id, present_ns / 1000000000ull,
+                                          (uint32_t)(present_ns % 1000000000ull), 100000000u, 1,
+                                          MC_PRES_KIND_VSYNC));
+    assert(mc_display_roundtrip(surface) == 0);
+}
+
+/* Upstream protocols: wayland.xml (wl_registry.global_remove, wl_surface.frame),
+ * presentation-time.xml (wp_presentation.destroy), and commit-timing-v1.xml (set_timestamp).
+ * After the compositor withdraws wp_presentation, feedback requested earlier still converts
+ * on the presentation clock, frame callbacks drive the frame clock again, and CPU and GL
+ * commits get no commit-timer timestamp: no new feedback arrives, and frame-callback times
+ * have an undefined base. Timestamps resume only after feedback from a wp_presentation
+ * announced again. */
+static void test_presentation_global_remove(void)
+{
+    for (int gl = 0; gl < 2; gl++) {
+#if !defined(YASL_HAS_WAYLAND_EGL) || YASL_HAS_WAYLAND_EGL
+        mock_egl_reset();
+#else
+        if (gl)
+            break;
+#endif
+        struct mc_config cfg = {.manual_frame_done = true};
+        struct mc *mc = mc_start(&cfg);
+        assert(mc != NULL);
+        assert(mc_init_yasl(mc, NULL) == 0);
+
+        yasl_surface *s = yasl_surface_create(&(struct yasl_surface_options){
+            .title = gl ? "gl-presentation-removed" : "cpu-presentation-removed",
+            .width = 200, .height = 150, .type = gl ? YASL_SURFACE_GL : YASL_SURFACE_CPU,
+            .gl = {.es = false, .major = 3, .minor = 3},
+        });
+        assert(s != NULL);
+        uint32_t id = mc_surface_id(s);
+        assert(id != 0);
+        assert(mc_wait_toplevel(mc, 0, 0, NULL));
+        assert(mc_display_roundtrip(s) == 0);
+        mc_drain_events(NULL, 0, 0);
+
+        /* Feedback for the first frame feeds the clock, so the second frame gets a target. */
+        present_paced_frame(mc, s, gl);
+        struct mc_surface_info si = {0};
+        assert(mc_get_surface(mc, id, &si));
+        assert(si.commit_timer_id != 0 && si.last_pres_fb_id != 0 && si.last_frame_cb_id != 0);
+        uint32_t frame_cb = si.last_frame_cb_id;
+        send_presented_at(mc, s, si.last_pres_fb_id, monotonic_ns());
+        present_paced_frame(mc, s, gl);
+        assert(mc_get_surface(mc, id, &si));
+        assert(si.commit_timer_set_count == 1);
+        uint32_t outstanding_fb = si.last_pres_fb_id;
+
+        uint32_t name = mc_global_name(mc, MC_OBJ_PRESENTATION);
+        assert(name != 0 && mc_send_global_remove(mc, name));
+        /* The first roundtrip dispatches global_remove; the second flushes the destroy. */
+        assert(mc_display_roundtrip(s) == 0);
+        assert(mc_display_roundtrip(s) == 0);
+        assert(mc_global_destroy_count(mc, name) == 1);
+
+        /* The second frame's feedback still converts. Its time puts the next refresh 80 ms
+         * ahead, inside the 150 ms commit-timing window, so only the withdrawn wp_presentation
+         * keeps the next frame untimed. */
+        uint64_t presented_ns = monotonic_ns() - 20000000u;
+        send_presented_at(mc, s, outstanding_fb, presented_ns);
+        struct yasl_private_timing t = yasl_private_surface_timing(s);
+        assert(t.last_present_ns == presented_ns && t.source == YASL_PRIVATE_TIMING_PRESENTATION);
+        present_paced_frame(mc, s, gl);
+        assert(mc_get_surface(mc, id, &si));
+        assert(si.commit_timer_set_count == 1);
+
+        /* The frame callback armed by the first frame is still outstanding. */
+        uint32_t frame_ms = (uint32_t)(monotonic_ns() / 1000000u - 5u);
+        assert(mc_send_frame_done(mc, frame_cb, frame_ms));
+        assert(mc_display_roundtrip(s) == 0);
+        t = yasl_private_surface_timing(s);
+        assert(t.source == YASL_PRIVATE_TIMING_FRAME_CALLBACK);
+        assert((uint32_t)(t.last_present_ns / 1000000u) == frame_ms);
+        assert(t.last_present_ns > presented_ns);
+        uint64_t seq = mc_req_seq(mc);
+        present_paced_frame(mc, s, gl);
+        assert(mc_wait_obj_request(mc, id, MC_OP_SURFACE_FRAME, seq, 0, NULL));
+        assert(mc_get_surface(mc, id, &si));
+        assert(si.commit_timer_set_count == 1);
+
+        /* A wp_presentation announced again brings feedback back, but the frame-callback
+         * clock, whose next refresh is inside the window, gives no target until feedback
+         * from the new global arrives. */
+        seq = mc_req_seq(mc);
+        assert(mc_add_global(mc, "wp_presentation", 1) != 0);
+        assert(mc_display_roundtrip(s) == 0);
+        present_paced_frame(mc, s, gl);
+        assert(mc_count_kind_requests(mc, MC_OBJ_PRESENTATION, MC_OP_PRESENTATION_FEEDBACK,
+                                      seq) == 1);
+        assert(mc_get_surface(mc, id, &si));
+        assert(si.commit_timer_set_count == 1);
+        send_presented_at(mc, s, si.last_pres_fb_id, monotonic_ns());
+        assert(yasl_private_surface_timing(s).source == YASL_PRIVATE_TIMING_PRESENTATION);
+        present_paced_frame(mc, s, gl);
+        assert(mc_get_surface(mc, id, &si));
+        assert(si.commit_timer_set_count == 2);
+
+        mc_drain_events(NULL, 0, 0);
+        if (gl)
+            assert(yasl_gl_make_current(NULL) == 0);
+        assert(yasl_surface_destroy(s) == 0);
+        assert(yasl_shutdown() == 0);
+        mc_stop(mc);
+#if !defined(YASL_HAS_WAYLAND_EGL) || YASL_HAS_WAYLAND_EGL
+        assert(mock_egl.window_creates == mock_egl.window_destroys);
+        assert(mock_egl.context_creates == mock_egl.context_destroys);
+        assert(mock_egl.surface_creates == mock_egl.surface_destroys);
+#endif
+    }
+}
+
 /* Upstream protocol: wayland.xml (wl_surface.set_buffer_scale, preferred_buffer_scale).
  * Without wp_viewporter, buffer dimensions must be exact multiples of buffer_scale even
  * after clamping an oversized configure. */
@@ -1075,6 +1226,7 @@ int main(void)
     test_gl_pacing_driver_allowlist();
     test_integer_scale_rounding_without_viewporter();
     test_global_remove_singleton_cleanup();
+    test_presentation_global_remove();
     test_ime_dynamic_snapshot_stress();
     test_clipboard_single_pass_latin1();
     test_keymap_map_private_sealed_fd();

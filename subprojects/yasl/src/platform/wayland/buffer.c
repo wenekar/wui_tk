@@ -102,7 +102,7 @@ static void frame_done(void *data, struct wl_callback *cb, uint32_t ms)
     wl_callback_destroy(cb);
     w->frame_cb = NULL;
     atomic_store(&w->frame_in_flight, false);
-    if (!w->conn->pres_clock_known) {
+    if (!w->conn->pres_clock_known || !w->conn->presentation) {
         uint64_t now = yasl_private_loop_now_ns();
         yasl_private_clock_presented(&w->clock, yasl_private_clock_extend_ms(ms, now), w->sample_refresh);
         w->clock.source = YASL_PRIVATE_TIMING_FRAME_CALLBACK;
@@ -248,7 +248,11 @@ static void commit_buffer(struct wayland_surface *w, int idx)
     /* fifo-v1.xml (set_barrier/wait_barrier) and commit-timing-v1.xml (set_timestamp):
      * pace non-tearing commits to display refresh deadlines. */
     if (!w->tearing && w->fifo) { wp_fifo_v1_wait_barrier(w->fifo); wp_fifo_v1_set_barrier(w->fifo); }
-    if (!w->tearing && w->commit_timer && w->conn->pres_clock_known) {
+    /* Frame-callback times have an undefined base and millisecond resolution (wayland.xml,
+     * wl_surface.frame), so only a clock fed by presentation feedback yields targets in
+     * the presentation clock. */
+    if (!w->tearing && w->commit_timer && w->conn->presentation &&
+        w->clock.source == YASL_PRIVATE_TIMING_PRESENTATION) {
         uint64_t now = yasl_private_loop_now_ns();
         uint64_t next = yasl_private_clock_next_present_ns(&w->clock);
         if (next > now && next - now < (uint64_t)(w->clock.refresh_ns * 1.5)) {

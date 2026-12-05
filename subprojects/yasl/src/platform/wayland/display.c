@@ -101,7 +101,11 @@ static void registry_global_remove(void *data, struct wl_registry *registry, uin
     DROP_OPT(viewporter, viewporter, wp_viewporter_destroy) DROP_OPT(cursor_shape_mgr, cursor_shape, wp_cursor_shape_manager_v1_destroy)
     DROP_OPT(relative_pointer_mgr, rel_ptr, zwp_relative_pointer_manager_v1_destroy) DROP_OPT(pointer_constraints, ptr_constraints, zwp_pointer_constraints_v1_destroy)
     DROP_OPT(tablet_mgr, tablet, zwp_tablet_manager_v2_destroy) DROP_OPT(text_input_mgr, text_input, zwp_text_input_manager_v3_destroy)
-    DROP_OPT(tearing_mgr, tearing, wp_tearing_control_manager_v1_destroy) DROP_OPT(presentation, presentation, wp_presentation_destroy)
+    DROP_OPT(tearing_mgr, tearing, wp_tearing_control_manager_v1_destroy)
+    /* presentation-time.xml (wp_presentation.destroy): feedback objects created earlier stay
+     * valid, so pres_clock_known stays set to convert their timestamps; frame_done drives the
+     * frame clock while presentation is NULL. */
+    DROP_OPT(presentation, presentation, wp_presentation_destroy)
     DROP_OPT(fifo_mgr, fifo, wp_fifo_manager_v1_destroy) DROP_OPT(commit_timing_mgr, commit_timing, wp_commit_timing_manager_v1_destroy)
     DROP_OPT(toplevel_drag_mgr, toplevel_drag, xdg_toplevel_drag_manager_v1_destroy)
 #undef DROP_OPT
@@ -508,7 +512,10 @@ bool wayland_gl_swap_buffers(struct yasl_private_display *d, struct yasl_surface
      * apply pacing constraints when vsync is active; skip when eglSwapInterval is 0. */
     if (!w->tearing && w->gl_swap_interval > 0) {
         if (w->fifo) { wp_fifo_v1_wait_barrier(w->fifo); wp_fifo_v1_set_barrier(w->fifo); }
-        if (w->commit_timer && c->pres_clock_known) {
+        /* Frame-callback times have an undefined base and millisecond resolution
+         * (wayland.xml, wl_surface.frame), so only a clock fed by presentation feedback
+         * yields targets in the presentation clock. */
+        if (w->commit_timer && c->presentation && w->clock.source == YASL_PRIVATE_TIMING_PRESENTATION) {
             uint64_t now = yasl_private_loop_now_ns();
             uint64_t next = yasl_private_clock_next_present_ns(&w->clock);
             if (next > now && next - now < (uint64_t)(w->clock.refresh_ns * 1.5)) {

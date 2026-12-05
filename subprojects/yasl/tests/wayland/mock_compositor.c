@@ -3039,9 +3039,10 @@ uint32_t mc_add_global(struct mc *mc, const char *interface, uint32_t version)
 {
     if (!mc || !interface)
         return 0;
+    enum mc_obj_kind kind = strcmp(interface, "wp_presentation") == 0
+        ? MC_OBJ_PRESENTATION : MC_OBJ_UNKNOWN_GLOBAL;
     pthread_mutex_lock(&mc->mu);
-    uint32_t name = mc_append_global_locked(mc, interface, version ? version : 1,
-                                            MC_OBJ_UNKNOWN_GLOBAL, 0);
+    uint32_t name = mc_append_global_locked(mc, interface, version ? version : 1, kind, 0);
     mc_send_global_event_locked(mc, &mc->globals[mc->nglobals - 1]);
     mc_bump_locked(mc);
     pthread_mutex_unlock(&mc->mu);

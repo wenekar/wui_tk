@@ -733,7 +733,10 @@ uint32_t mc_global_name(struct mc *mc, enum mc_obj_kind kind);
  * global_name, or 0 if global_name is unknown or was not destroyed. */
 uint32_t mc_global_destroy_count(struct mc *mc, uint32_t global_name);
 
-/* Announces a new custom global over wl_registry.global and returns its global name. */
+/* Announces a new global over wl_registry.global and returns its global name. A
+ * wp_presentation global behaves as the initial one does: the mock sends clock_id on bind
+ * unless manual_pres_clock is set, and records feedback requests. Any other interface is
+ * inert. */
 uint32_t mc_add_global(struct mc *mc, const char *interface, uint32_t version);
 
 /* Appends a new wl_output with cfg (or defaults when NULL), announces it via
