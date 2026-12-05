@@ -53,6 +53,9 @@ struct mock_egl_state {
     int window_resizes;
     int last_resize_width;
     int last_resize_height;
+    /* swap_calls at the last wl_egl_window_resize call, so a resize made right before the
+     * N-th eglSwapBuffers records N - 1. */
+    int last_resize_swap;
     /* Successful creations; failed calls count only in create_surface_calls. */
     int context_creates;
     int context_destroys;

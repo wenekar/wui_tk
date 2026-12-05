@@ -1,0 +1,12 @@
+# The tsan test setup passes this file on Linux only. Tests that create GL or Vulkan surfaces
+# on the real drivers, such as reconnect-wayland and surface-backends, run Mesa's
+# uninstrumented driver code. TSan intercepts only the libc calls that Mesa makes and does not
+# see the atomics and futexes that order Mesa's threads, so it reports races between two
+# accesses inside Mesa, such as eglSwapBuffers against the shader-cache thread or a thread-pool
+# barrier that Mesa destroys right after its last wait. A race entry matches a frame in either
+# access stack, so these entries also suppress a race between a YASL access and an access that
+# Mesa makes; tests that do not load Mesa are unaffected. libvulkan_ matches every Mesa Vulkan
+# driver, such as libvulkan_radeon and libvulkan_lvp.
+race:libgallium
+race:libEGL_mesa
+race:libvulkan_

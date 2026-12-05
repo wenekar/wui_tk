@@ -359,6 +359,7 @@ static void mock_wl_egl_window_resize(struct wl_egl_window *win,
     mock_egl.window_resizes++;
     mock_egl.last_resize_width = width;
     mock_egl.last_resize_height = height;
+    mock_egl.last_resize_swap = mock_egl.swap_calls;
 }
 
 NO_SAN

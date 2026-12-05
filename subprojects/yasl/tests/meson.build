@@ -101,11 +101,12 @@ if has_wayland
         'state', 'clipboard', 'drop', 'keyboard', 'modifiers', 'input',
         'tablet', 'cursor', 'relative_pointer', 'app_input',
         'popup_positioner', 'surface_lifetime', 'timestamp', 'monitors',
-        'stage6_protocols', 'presentation',
+        'stage6_protocols', 'presentation', 'gl_swap_concurrency',
     ] + repro_wayland
     # These tests create GL surfaces on the mock EGL, which links into each executable
     # because its dlopen interposer must sit beside the static libyasl.
-    mock_egl_units = has_wayland_egl ? ['stage6_protocols', 'repro_concurrency_egl', 'presentation'] : []
+    mock_egl_units = has_wayland_egl ? ['stage6_protocols', 'repro_concurrency_egl', 'presentation',
+        'gl_swap_concurrency'] : []
     foreach unit : wayland_units
         unit_sources = ['wayland/test_' + unit + '.c']
         if unit in mock_egl_units

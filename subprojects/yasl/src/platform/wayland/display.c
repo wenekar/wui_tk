@@ -24,15 +24,26 @@ static void registry_global(void *data, struct wl_registry *registry,
             if (c->field) c->global_names.gname = name; \
         } \
         return; }
+    /* A GL swap on a rendering thread reads these managers under native_mutex. */
+#define BIND_GL(iface, field, gname, max_ver) \
+    if (strcmp(interface, (iface).name) == 0) { \
+        pthread_mutex_lock(&c->native_mutex); \
+        if (!c->field) { \
+            c->field = bind_global(registry, name, &(iface), version, (max_ver)); \
+            if (c->field) c->global_names.gname = name; \
+        } \
+        pthread_mutex_unlock(&c->native_mutex); \
+        return; }
     BIND_CORE(wl_compositor_interface, compositor, 6) BIND_CORE(wl_shm_interface, shm, 2)
     BIND_OPT(wp_viewporter_interface, viewporter, viewporter, 1) BIND_OPT(zxdg_decoration_manager_v1_interface, decor_mgr, decor, 1)
     BIND_OPT(wp_cursor_shape_manager_v1_interface, cursor_shape_mgr, cursor_shape, 1) BIND_OPT(zwp_relative_pointer_manager_v1_interface, relative_pointer_mgr, rel_ptr, 1)
     BIND_OPT(zwp_pointer_constraints_v1_interface, pointer_constraints, ptr_constraints, 1) BIND_OPT(wp_fractional_scale_manager_v1_interface, scale_mgr, scale, 1)
-    BIND_OPT(zwp_tablet_manager_v2_interface, tablet_mgr, tablet, 1) BIND_OPT(wp_tearing_control_manager_v1_interface, tearing_mgr, tearing, 1)
-    BIND_OPT(wp_fifo_manager_v1_interface, fifo_mgr, fifo, 1) BIND_OPT(wp_commit_timing_manager_v1_interface, commit_timing_mgr, commit_timing, 1)
+    BIND_OPT(zwp_tablet_manager_v2_interface, tablet_mgr, tablet, 1) BIND_GL(wp_tearing_control_manager_v1_interface, tearing_mgr, tearing, 1)
+    BIND_GL(wp_fifo_manager_v1_interface, fifo_mgr, fifo, 1) BIND_GL(wp_commit_timing_manager_v1_interface, commit_timing_mgr, commit_timing, 1)
     BIND_OPT(xdg_toplevel_drag_manager_v1_interface, toplevel_drag_mgr, toplevel_drag, 1)
 #undef BIND_CORE
 #undef BIND_OPT
+#undef BIND_GL
     if (strcmp(interface, wl_output_interface.name) == 0) {
         output_bind(c, registry, name, version);
     } else if (strcmp(interface, wl_seat_interface.name) == 0) {
@@ -60,10 +71,12 @@ static void registry_global(void *data, struct wl_registry *registry,
         /* presentation-time.xml: from version 2, a compositor under a variable rate reports a
          * rate it picks, such as the fastest one, or 0 when no such rate exists; version 3
          * adds the fixed_rate and variable_rate kinds. */
+        pthread_mutex_lock(&c->native_mutex);
         if ((c->presentation = bind_global(registry, name, &wp_presentation_interface, version, 3))) {
             c->global_names.presentation = name;
             wp_presentation_add_listener(c->presentation, &presentation_listener, c);
         }
+        pthread_mutex_unlock(&c->native_mutex);
     } else if (strcmp(interface, zxdg_output_manager_v1_interface.name) == 0 && !c->xdg_output_mgr) {
         if ((c->xdg_output_mgr = bind_global(registry, name, &zxdg_output_manager_v1_interface, version, 3))) {
             c->global_names.xdg_output = name;
@@ -100,18 +113,28 @@ static void registry_global_remove(void *data, struct wl_registry *registry, uin
     }
 #define DROP_OPT(field, gname, d) \
     if (c->field && c->global_names.gname == name) { d(c->field); c->field = NULL; c->global_names.gname = 0; return; }
+    /* A GL swap on a rendering thread uses these globals under native_mutex, so it never
+     * reaches a destroyed proxy. The swap releases native_mutex before eglSwapBuffers, so a
+     * removal does not wait for the swap to finish. */
+#define DROP_GL(field, gname, d) \
+    if (c->field && c->global_names.gname == name) { \
+        pthread_mutex_lock(&c->native_mutex); \
+        d(c->field); c->field = NULL; \
+        pthread_mutex_unlock(&c->native_mutex); \
+        c->global_names.gname = 0; return; }
     DROP_OPT(decor_mgr, decor, zxdg_decoration_manager_v1_destroy) DROP_OPT(scale_mgr, scale, wp_fractional_scale_manager_v1_destroy)
     DROP_OPT(viewporter, viewporter, wp_viewporter_destroy) DROP_OPT(cursor_shape_mgr, cursor_shape, wp_cursor_shape_manager_v1_destroy)
     DROP_OPT(relative_pointer_mgr, rel_ptr, zwp_relative_pointer_manager_v1_destroy) DROP_OPT(pointer_constraints, ptr_constraints, zwp_pointer_constraints_v1_destroy)
     DROP_OPT(tablet_mgr, tablet, zwp_tablet_manager_v2_destroy) DROP_OPT(text_input_mgr, text_input, zwp_text_input_manager_v3_destroy)
-    DROP_OPT(tearing_mgr, tearing, wp_tearing_control_manager_v1_destroy)
+    DROP_GL(tearing_mgr, tearing, wp_tearing_control_manager_v1_destroy)
     /* presentation-time.xml (wp_presentation.destroy): feedback objects created earlier stay
      * valid, so pres_clock_known stays set to convert their timestamps; frame_done drives the
      * frame clock while presentation is NULL. */
-    DROP_OPT(presentation, presentation, wp_presentation_destroy)
-    DROP_OPT(fifo_mgr, fifo, wp_fifo_manager_v1_destroy) DROP_OPT(commit_timing_mgr, commit_timing, wp_commit_timing_manager_v1_destroy)
+    DROP_GL(presentation, presentation, wp_presentation_destroy)
+    DROP_GL(fifo_mgr, fifo, wp_fifo_manager_v1_destroy) DROP_GL(commit_timing_mgr, commit_timing, wp_commit_timing_manager_v1_destroy)
     DROP_OPT(toplevel_drag_mgr, toplevel_drag, xdg_toplevel_drag_manager_v1_destroy)
 #undef DROP_OPT
+#undef DROP_GL
 }
 
 static const struct wl_registry_listener registry_listener = { .global = registry_global, .global_remove = registry_global_remove };
@@ -235,8 +258,11 @@ static void connection_release(struct wayland_display *c)
     REL(relative_pointer_mgr, zwp_relative_pointer_manager_v1_destroy); REL(pointer_constraints, zwp_pointer_constraints_v1_destroy);
     cursor_theme_release(c);
     REL(tablet_mgr, zwp_tablet_manager_v2_destroy); REL(text_input_mgr, zwp_text_input_manager_v3_destroy);
+    pthread_mutex_lock(&c->native_mutex);
     REL(tearing_mgr, wp_tearing_control_manager_v1_destroy); REL(fifo_mgr, wp_fifo_manager_v1_destroy);
     REL(commit_timing_mgr, wp_commit_timing_manager_v1_destroy); REL(presentation, wp_presentation_destroy);
+    c->pres_clock_known = false;
+    pthread_mutex_unlock(&c->native_mutex);
     REL(scale_mgr, wp_fractional_scale_manager_v1_destroy); REL(viewporter, wp_viewporter_destroy);
     REL(decor_mgr, zxdg_decoration_manager_v1_destroy);
     conn_destroy_outputs(c);
@@ -252,7 +278,7 @@ static void connection_release(struct wayland_display *c)
     c->base.native_handle = NULL;
     c->active_seat = NULL;
     c->cursor_theme_scale = 0;
-    c->pres_clock_known = c->has_dmabuf = false;
+    c->has_dmabuf = false;
 }
 
 static bool connection_open(struct wayland_display *c)
@@ -440,6 +466,11 @@ void wayland_egl_display_release(struct wayland_display *d)
     pthread_mutex_unlock(&d->native_mutex);
 }
 
+/* Requires native_mutex when surface is NULL and the gl_swap_mutex of surface otherwise. The
+ * display's egl state changes only while no surface has EGL objects, and gl_swap_mutex orders
+ * the reads of that state in this function: connection_release destroys each surface's EGL
+ * objects under that lock before it closes the EGL display, and surface_build_gl creates them
+ * under that lock after wayland_egl_ensure opens the EGL display. */
 static bool gl_make_current_locked(struct yasl_private_display *display, struct yasl_surface *surface)
 {
     struct wayland_display *d = (struct wayland_display *)display;
@@ -447,7 +478,7 @@ static bool gl_make_current_locked(struct yasl_private_display *display, struct 
     if (!d) { errno = EINVAL; return false; }
     if (!w) return yasl_linux_egl_make_current(&d->egl, EGL_NO_SURFACE, EGL_NO_CONTEXT, NULL);
     if (w->conn != d || w->base.presenter != YASL_PRIVATE_PRESENTER_GL) { errno = EINVAL; return false; }
-    if (!d->egl.initialized || !w->gl_built || !w->egl_context || !w->egl_surface) { errno = ENOTCONN; return false; }
+    if (!w->gl_built || !w->egl_context || !w->egl_surface || !d->egl.initialized) { errno = ENOTCONN; return false; }
     return yasl_linux_egl_make_current(&d->egl, w->egl_surface, w->egl_context, &w->gl_options);
 }
 
@@ -455,9 +486,10 @@ bool wayland_gl_make_current(struct yasl_private_display *d, struct yasl_surface
 {
     struct wayland_display *c = (struct wayland_display *)d;
     if (!c) { errno = EINVAL; return false; }
-    pthread_mutex_lock(&c->native_mutex);
+    pthread_mutex_t *lock = s ? &((struct wayland_surface *)s)->gl_swap_mutex : &c->native_mutex;
+    pthread_mutex_lock(lock);
     bool ok = gl_make_current_locked(d, s);
-    pthread_mutex_unlock(&c->native_mutex);
+    pthread_mutex_unlock(lock);
     return ok;
 }
 
@@ -476,40 +508,53 @@ bool wayland_gl_swap_interval(struct yasl_private_display *d, struct yasl_surfac
     struct wayland_display *c = (struct wayland_display *)d;
     struct wayland_surface *w = (struct wayland_surface *)s;
     if (!c || !w || w->conn != c || w->base.presenter != YASL_PRIVATE_PRESENTER_GL) return false;
-    pthread_mutex_lock(&c->native_mutex);
+    pthread_mutex_lock(&w->gl_swap_mutex);
     bool ok = gl_make_current_locked(d, s) && yasl_linux_egl_swap_interval(&c->egl, interval);
     if (ok) w->gl_swap_interval = interval;
-    pthread_mutex_unlock(&c->native_mutex);
+    pthread_mutex_unlock(&w->gl_swap_mutex);
     return ok;
 }
 
+/* Only gl_swap_mutex is held across eglSwapBuffers, which can block without a bound while
+ * Mesa waits for a frame callback that the compositor withholds from a hidden surface. Apart
+ * from the application's own GL calls, the owner thread takes that lock only in
+ * surface_build_gl and surface_release_native, so its event handlers and size requests
+ * continue to run during the swap. */
 bool wayland_gl_swap_buffers(struct yasl_private_display *d, struct yasl_surface *s, uint64_t token,
                              bool *claimed)
 {
     struct wayland_display *c = (struct wayland_display *)d;
     struct wayland_surface *w = (struct wayland_surface *)s;
     if (!c || !w || w->conn != c || w->base.presenter != YASL_PRIVATE_PRESENTER_GL) return false;
-    pthread_mutex_lock(&c->native_mutex);
-    if (w->closed || !w->configured || !gl_make_current_locked(d, s)) {
-        pthread_mutex_unlock(&c->native_mutex); return false;
+    pthread_mutex_lock(&w->gl_swap_mutex);
+    pthread_mutex_lock(&w->gl_state_mutex);
+    bool ready = !w->closed && w->configured;
+    pthread_mutex_unlock(&w->gl_state_mutex);
+    if (!ready || !gl_make_current_locked(d, s)) {
+        pthread_mutex_unlock(&w->gl_swap_mutex); return false;
     }
+    pthread_mutex_lock(&w->gl_state_mutex);
     struct wl_callback *prev_frame = w->frame_cb;
-    /* Feedback handlers write the frame clock under fb_mutex alone, and arming the frame
-     * callback and timing the commit read it. */
+    /* Arming the frame callback reads the frame clock, which the owner thread writes under
+     * fb_mutex. */
     pthread_mutex_lock(&w->fb_mutex);
     bool armed = wayland_surface_arm_frame(w);
     pthread_mutex_unlock(&w->fb_mutex);
     if (!armed) {
-        pthread_mutex_unlock(&c->native_mutex); errno = ENOMEM; return false;
+        pthread_mutex_unlock(&w->gl_state_mutex);
+        pthread_mutex_unlock(&w->gl_swap_mutex); errno = ENOMEM; return false;
     }
     /* xdg-shell.xml (xdg_surface.ack_configure): resize, publish scale, and ack right
-     * before eglSwapBuffers so the compositor latches the configured size atomically. */
-    if (w->has_pending_serial && w->xdg_surface) {
+     * before eglSwapBuffers so the compositor latches the configured size atomically. A
+     * configure that arrives after this block waits for the next swap. */
+    if ((w->has_pending_serial || w->gl_geometry_pending) && w->xdg_surface) {
         wayland_egl_window_resize(w, w->width, w->height);
         surface_publish_scale(w);
-        xdg_surface_ack_configure(w->xdg_surface, w->pending_serial);
-        w->has_pending_serial = false;
+        if (w->has_pending_serial) xdg_surface_ack_configure(w->xdg_surface, w->pending_serial);
+        w->has_pending_serial = w->gl_geometry_pending = false;
     }
+    pthread_mutex_unlock(&w->gl_state_mutex);
+    pthread_mutex_lock(&c->native_mutex);
     /* Zink presents through Mesa's Vulkan WSI, which creates its own fifo, commit timer,
      * and tearing control on this wl_surface, and EGL implementations without
      * EGL_MESA_query_driver can do the same; a second object of a kind is a fatal protocol
@@ -528,14 +573,20 @@ bool wayland_gl_swap_buffers(struct yasl_private_display *d, struct yasl_surface
     /* The entry starts in_swap, so a handler that runs before the settle stores the outcome
      * instead of freeing an entry that this swap still refers to. */
     struct latency_feedback *fb = surface_request_presentation_feedback(w, token, true);
+    pthread_mutex_unlock(&c->native_mutex);
     bool swapped = yasl_linux_egl_swap_buffers(&c->egl, w->egl_surface);
     int err = swapped ? 0 : errno;
     if (fb) surface_feedback_settle(w, fb, swapped);
-    if (!swapped && !prev_frame && w->frame_cb) {
-        wl_callback_destroy(w->frame_cb); w->frame_cb = NULL;
-        atomic_store(&w->frame_in_flight, false);
+    /* A failed swap did not commit, so the frame callback it armed never fires. */
+    if (!swapped && !prev_frame) {
+        pthread_mutex_lock(&w->gl_state_mutex);
+        if (w->frame_cb) {
+            wl_callback_destroy(w->frame_cb); w->frame_cb = NULL;
+            atomic_store(&w->frame_in_flight, false);
+        }
+        pthread_mutex_unlock(&w->gl_state_mutex);
     }
-    pthread_mutex_unlock(&c->native_mutex);
+    pthread_mutex_unlock(&w->gl_swap_mutex);
     if (c->loop) yasl_private_loop_kick(c->loop);
     *claimed = swapped && fb;
     if (!swapped) errno = err;

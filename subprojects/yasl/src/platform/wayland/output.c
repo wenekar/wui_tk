@@ -8,8 +8,12 @@ static void presentation_clock_id(void *data, struct wp_presentation *presentati
     (void)presentation;
     struct wayland_display *c = data;
     struct timespec ts;
+    bool known = clock_gettime((clockid_t)clk_id, &ts) == 0;
+    /* A GL swap converts commit-timer targets to this clock under native_mutex. */
+    pthread_mutex_lock(&c->native_mutex);
     c->pres_clock = (clockid_t)clk_id;
-    c->pres_clock_known = clock_gettime(c->pres_clock, &ts) == 0;
+    c->pres_clock_known = known;
+    pthread_mutex_unlock(&c->native_mutex);
 }
 
 static bool clock_ns(clockid_t clock, uint64_t *out)
@@ -82,9 +86,9 @@ void surface_follow_outputs(struct wayland_surface *w)
     }
     if (!refresh && w->conn->outputs) refresh = w->conn->outputs->refresh_ns;
     bool gl = w->base.presenter == YASL_PRIVATE_PRESENTER_GL;
-    if (gl) pthread_mutex_lock(&w->conn->native_mutex);
+    if (gl) pthread_mutex_lock(&w->fb_mutex);
     if (refresh) w->clock.refresh_ns = refresh;
-    if (gl) pthread_mutex_unlock(&w->conn->native_mutex);
+    if (gl) pthread_mutex_unlock(&w->fb_mutex);
     if (need_scale && max_scale > 0 && (uint32_t)max_scale <= UINT32_MAX / YASL_PRIVATE_SCALE_UNIT)
         surface_request_scale(w, (uint32_t)max_scale * YASL_PRIVATE_SCALE_UNIT);
 }
@@ -460,14 +464,16 @@ static int apply_pending_geometry_locked(struct wayland_surface *w)
     w->base.size = (struct yasl_private_vector2i){ width, height };
     w->base.scale_120 = w->scale_120;
     w->logical_width = lw; w->logical_height = lh;
-    bool defer_gl = w->base.presenter == YASL_PRIVATE_PRESENTER_GL && w->has_pending_serial;
+    /* A rendering thread can draw into the EGL surface and swap it at any time, so only the
+     * swap resizes the wl_egl_window, together with publishing the scale, right before
+     * eglSwapBuffers. */
+    bool gl = w->base.presenter == YASL_PRIVATE_PRESENTER_GL;
 #if YASL_HAS_WAYLAND_EGL
-    if (w->egl_window && (resized || rescaled) && !defer_gl)
-        wayland_egl_window_resize(w, width, height);
+    if (gl) w->gl_geometry_pending = true;
 #endif
     surface_update_opaque_region(w);
     if (resized || rescaled) for (int i = 0; i < NBUF; i++) w->buffers[i].presented = false;
-    if (!defer_gl) surface_publish_scale(w);
+    if (!gl) surface_publish_scale(w);
     if (rescaled) surface_propagate_scale(w, old_scale, w->scale_120);
     if (resized || rescaled) {
         yasl_private_surface_notify_configure(&w->base, (struct yasl_private_geometry){
@@ -481,9 +487,9 @@ static int apply_pending_geometry_locked(struct wayland_surface *w)
 int apply_pending_geometry(struct wayland_surface *w)
 {
     bool gl = w->base.presenter == YASL_PRIVATE_PRESENTER_GL;
-    if (gl) pthread_mutex_lock(&w->conn->native_mutex);
+    if (gl) pthread_mutex_lock(&w->gl_state_mutex);
     int rc = apply_pending_geometry_locked(w);
-    if (gl) pthread_mutex_unlock(&w->conn->native_mutex);
+    if (gl) pthread_mutex_unlock(&w->gl_state_mutex);
     return rc;
 }
 
@@ -491,7 +497,7 @@ int surface_apply_configure(struct wayland_surface *w, struct xdg_surface *xdg_s
 {
     bool gl = w->base.presenter == YASL_PRIVATE_PRESENTER_GL;
     bool defer = w->base.presenter == YASL_PRIVATE_PRESENTER_CPU || gl;
-    if (gl) pthread_mutex_lock(&w->conn->native_mutex);
+    if (gl) pthread_mutex_lock(&w->gl_state_mutex);
     bool first_configure = !w->configured;
     int old_w = w->width, old_h = w->height;
     uint32_t old_scale = w->scale_120;
@@ -509,7 +515,7 @@ int surface_apply_configure(struct wayland_surface *w, struct xdg_surface *xdg_s
     if (rc < 0) { w->configured = false; w->has_pending_serial = false; }
     bool notify_refresh = gl && rc == 0 && !w->closed && !w->destroyed &&
         (first_configure || w->width != old_w || w->height != old_h || w->scale_120 != old_scale);
-    if (gl) pthread_mutex_unlock(&w->conn->native_mutex);
+    if (gl) pthread_mutex_unlock(&w->gl_state_mutex);
     if (notify_refresh) yasl_private_surface_notify_refresh(&w->base);
     return rc;
 }

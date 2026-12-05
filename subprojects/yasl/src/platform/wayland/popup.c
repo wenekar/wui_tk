@@ -148,7 +148,7 @@ struct yasl_surface *wayland_surface_create_popup(struct yasl_surface *parent_s,
 
     struct wayland_surface *w = calloc(1, sizeof(*w));
     if (!w) return NULL;
-    int err = surface_feedback_init(w);
+    int err = surface_locks_init(w);
     if (err) { free(w); errno = err; return NULL; }
     w->base.display = &c->base;
     w->base.state = YASL_PRIVATE_STATE_CSD;

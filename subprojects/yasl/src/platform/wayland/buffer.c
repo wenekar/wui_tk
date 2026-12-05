@@ -98,16 +98,19 @@ static void frame_done(void *data, struct wl_callback *cb, uint32_t ms)
 {
     struct wayland_surface *w = data;
     bool gl = w->base.presenter == YASL_PRIVATE_PRESENTER_GL;
-    if (gl) pthread_mutex_lock(&w->conn->native_mutex);
+    if (gl) pthread_mutex_lock(&w->gl_state_mutex);
     wl_callback_destroy(cb);
     w->frame_cb = NULL;
     atomic_store(&w->frame_in_flight, false);
+    bool sample = w->sample_refresh;
+    if (gl) pthread_mutex_unlock(&w->gl_state_mutex);
     if (!w->conn->pres_clock_known || !w->conn->presentation) {
         uint64_t now = yasl_private_loop_now_ns();
-        yasl_private_clock_presented(&w->clock, yasl_private_clock_extend_ms(ms, now), w->sample_refresh);
+        if (gl) pthread_mutex_lock(&w->fb_mutex);
+        yasl_private_clock_presented(&w->clock, yasl_private_clock_extend_ms(ms, now), sample);
         w->clock.source = YASL_PRIVATE_TIMING_FRAME_CALLBACK;
+        if (gl) pthread_mutex_unlock(&w->fb_mutex);
     }
-    if (gl) pthread_mutex_unlock(&w->conn->native_mutex);
     yasl_private_surface_notify_frame_shown(&w->base);
     if (w->base.presenter != YASL_PRIVATE_PRESENTER_CPU) yasl_private_surface_notify_refresh(&w->base);
     else if (w->want_draw) wayland_surface_schedule_redraw(&w->base);
@@ -132,9 +135,10 @@ bool wayland_surface_arm_frame(struct wayland_surface *w)
 bool wayland_surface_frame_in_flight(const struct yasl_surface *s)
 {
     const struct wayland_surface *w = (const struct wayland_surface *)s;
-    /* Read atomically without locking native_mutex: driver_prepare calls this after
-     * wl_display_prepare_read, so blocking on a render thread inside eglSwapBuffers
-     * would invert lock order with libwayland's reader_cond. */
+    /* Read atomically without a lock: driver_prepare calls wayland_surface_frame_in_flight
+     * after wl_display_prepare_read, and a rendering thread inside eglSwapBuffers can wait in
+     * libwayland's reader_cond for that read intent, so waiting for a lock in this function
+     * could deadlock. */
     return w && atomic_load(&w->frame_in_flight);
 }
 
@@ -189,7 +193,7 @@ int surface_feedback_init(struct wayland_surface *w)
 
 void surface_feedback_fini(struct wayland_surface *w) { pthread_mutex_destroy(&w->fb_mutex); }
 
-/* Callers hold native_mutex for GL surfaces, so no swap has an entry in_swap. A token still
+/* Callers hold gl_swap_mutex for GL surfaces, so no swap has an entry in_swap. A token still
  * pending here resolves UNTRACKED; after yasl_surface_destroy the event queue drops it. */
 void surface_feedback_destroy(struct wayland_surface *w)
 {
@@ -349,7 +353,8 @@ struct latency_feedback *surface_request_presentation_feedback(struct wayland_su
  * wl_surface.frame), so only a clock fed by presentation feedback yields targets in the
  * presentation clock. Without a bound wp_presentation, no further feedback updates that
  * clock, so commits stay untimed until feedback from a new global arrives. GL callers hold
- * fb_mutex, because feedback handlers write the clock under that lock alone. */
+ * native_mutex, which guards presentation and the presentation clock, and fb_mutex, under
+ * which the owner thread writes the frame clock of a GL surface. */
 void surface_time_commit(struct wayland_surface *w)
 {
     if (!w->commit_timer || !w->conn->presentation ||

@@ -106,13 +106,34 @@ static const struct zxdg_toplevel_decoration_v1_listener toplevel_decoration_lis
     .configure = toplevel_decoration_configure,
 };
 
+int surface_locks_init(struct wayland_surface *w)
+{
+    int err = pthread_mutex_init(&w->gl_swap_mutex, NULL);
+    if (err) return err;
+    if ((err = pthread_mutex_init(&w->gl_state_mutex, NULL))) goto swap;
+    if ((err = surface_feedback_init(w))) goto state;
+    return 0;
+state:
+    pthread_mutex_destroy(&w->gl_state_mutex);
+swap:
+    pthread_mutex_destroy(&w->gl_swap_mutex);
+    return err;
+}
+
+void surface_locks_fini(struct wayland_surface *w)
+{
+    surface_feedback_fini(w);
+    pthread_mutex_destroy(&w->gl_state_mutex);
+    pthread_mutex_destroy(&w->gl_swap_mutex);
+}
+
 void surface_fail(struct wayland_surface *w)
 {
     bool gl = w->base.presenter == YASL_PRIVATE_PRESENTER_GL;
-    if (gl) pthread_mutex_lock(&w->conn->native_mutex);
+    if (gl) pthread_mutex_lock(&w->gl_state_mutex);
     bool notify = !w->closed;
     w->closed = true;
-    if (gl) pthread_mutex_unlock(&w->conn->native_mutex);
+    if (gl) pthread_mutex_unlock(&w->gl_state_mutex);
     if (notify) yasl_private_surface_notify_close(&w->base);
 }
 
@@ -130,6 +151,8 @@ void surface_apply_size_limits(struct wayland_surface *w)
     xdg_toplevel_set_max_size(w->toplevel, max_x, max_y);
 }
 
+/* GL swaps call surface_attach_pacing under gl_swap_mutex, which guards the pacing objects,
+ * and native_mutex, which guards the managers that create them. */
 void surface_attach_pacing(struct wayland_surface *w)
 {
     struct wayland_display *c = w->conn;
@@ -203,8 +226,10 @@ void surface_release_native(struct wayland_surface *w)
     if (w->conn) for (struct seat *s = w->conn->seats; s; s = s->next) seat_forget_surface(s, w);
     surface_unlock_pointer(w);
     w->ime_seat = NULL;
+    /* A reconnect releases the surface while a rendering thread can still be in a swap that
+     * started before the loss, so the release waits for that swap. */
     bool gl = w->base.presenter == YASL_PRIVATE_PRESENTER_GL && w->conn;
-    if (gl) pthread_mutex_lock(&w->conn->native_mutex);
+    if (gl) pthread_mutex_lock(&w->gl_swap_mutex);
 #define DROP(f, d) do { if (w->f) { d(w->f); w->f = NULL; } } while (0)
     DROP(tearing_control, wp_tearing_control_v1_destroy);
 #if YASL_HAS_WAYLAND_EGL
@@ -212,6 +237,7 @@ void surface_release_native(struct wayland_surface *w)
 #endif
     DROP(fifo, wp_fifo_v1_destroy); DROP(commit_timer, wp_commit_timer_v1_destroy);
     surface_feedback_destroy(w);
+    if (gl) pthread_mutex_lock(&w->gl_state_mutex);
     DROP(frame_cb, wl_callback_destroy);
     atomic_store(&w->frame_in_flight, false);
     for (int i = 0; i < NBUF; i++) buffer_destroy(&w->buffers[i]);
@@ -223,8 +249,14 @@ void surface_release_native(struct wayland_surface *w)
 #undef DROP
     w->base.native_handle = NULL;
     w->configured = w->has_pending_serial = w->has_shown = w->want_draw = w->direct_acquired = false;
+#if YASL_HAS_WAYLAND_EGL
+    w->gl_geometry_pending = false;
+#endif
     w->outputs = 0;
-    if (gl) pthread_mutex_unlock(&w->conn->native_mutex);
+    if (gl) {
+        pthread_mutex_unlock(&w->gl_state_mutex);
+        pthread_mutex_unlock(&w->gl_swap_mutex);
+    }
 }
 
 static struct yasl_surface *create_toplevel_for_presenter(struct wayland_display *c,
@@ -239,7 +271,7 @@ static struct yasl_surface *create_toplevel_for_presenter(struct wayland_display
         return NULL;
     struct wayland_surface *w = calloc(1, sizeof(*w));
     if (!w) return NULL;
-    int err = surface_feedback_init(w);
+    int err = surface_locks_init(w);
     if (err) { free(w); errno = err; return NULL; }
     bool was_reading = c->reading;
     display_cancel_read(c);
@@ -300,7 +332,7 @@ void wayland_surface_destroy(struct yasl_surface *s)
         for (struct wayland_surface **p = &c->surfaces; *p; p = &(*p)->conn_next)
             if (*p == w) { *p = w->conn_next; break; }
     }
-    surface_feedback_fini(w);
+    surface_locks_fini(w);
     *w = (struct wayland_surface){ .base = w->base, .conn_next = w->conn_next, .closed = true, .destroyed = true };
     if (c && c->depth > 0) { w->dead_next = c->dead; c->dead = w; }
     else free(w);
@@ -404,6 +436,10 @@ void wayland_egl_surface_release(struct wayland_surface *w)
 void wayland_egl_window_resize(struct wayland_surface *w, int width, int height)
 { if (w->egl_window) yasl_linux_wl_egl_window_resize(w->egl_window, width, height, 0, 0); }
 
+/* A reconnect rebuilds the EGL objects while a rendering thread can call yasl_gl_present, so
+ * surface_build_gl creates them under gl_swap_mutex. The rendering thread takes that lock
+ * before it reads the egl display state, which wayland_egl_ensure opened before this call, so
+ * the lock also orders that state. */
 bool surface_build_gl(struct wayland_surface *w)
 {
     struct wayland_display *d = w->conn;
@@ -413,15 +449,17 @@ bool surface_build_gl(struct wayland_surface *w)
         if (!w->gl_share->gl_built && !surface_build_gl(w->gl_share)) return false;
         share_ctx = w->gl_share->egl_context;
     }
-    if (!yasl_linux_egl_choose_config(&d->egl, o, &w->egl_config, NULL)) return false;
-    if (!(w->egl_window = yasl_linux_wl_egl_window_create(w->surface, w->width, w->height))) goto err;
-    if ((w->egl_context = yasl_linux_egl_create_context(&d->egl, w->egl_config, o, share_ctx)) == EGL_NO_CONTEXT) goto err;
-    if ((w->egl_surface = yasl_linux_egl_create_window_surface(&d->egl, w->egl_config, o, w->egl_window)) == EGL_NO_SURFACE) goto err;
-    w->gl_built = true;
-    return true;
-err:
-    wayland_egl_surface_release(w);
-    return false;
+    pthread_mutex_lock(&w->gl_swap_mutex);
+    bool ok = yasl_linux_egl_choose_config(&d->egl, o, &w->egl_config, NULL);
+    if (ok && (!(w->egl_window = yasl_linux_wl_egl_window_create(w->surface, w->width, w->height)) ||
+               (w->egl_context = yasl_linux_egl_create_context(&d->egl, w->egl_config, o, share_ctx)) == EGL_NO_CONTEXT ||
+               (w->egl_surface = yasl_linux_egl_create_window_surface(&d->egl, w->egl_config, o, w->egl_window)) == EGL_NO_SURFACE)) {
+        wayland_egl_surface_release(w);
+        ok = false;
+    }
+    if (ok) w->gl_built = true;
+    pthread_mutex_unlock(&w->gl_swap_mutex);
+    return ok;
 }
 
 struct yasl_surface *wayland_surface_create_gl(struct yasl_private_display *d,

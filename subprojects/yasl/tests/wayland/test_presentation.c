@@ -793,7 +793,7 @@ static void *swap_once(void *arg)
 }
 
 /* Presents without a separate yasl_gl_make_current call, so the swap makes the context
- * current itself under the display lock. */
+ * current itself under the surface's swap lock. */
 static void *present_once(void *arg)
 {
     struct blocked_swap *job = arg;

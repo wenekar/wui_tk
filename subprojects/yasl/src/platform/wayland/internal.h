@@ -286,7 +286,12 @@ struct wayland_display {
     struct yasl_private_display base;
     /* 8-byte pointers & 64-bit masks */
     struct wl_display *wl;
-    /* Serialize EGL swaps and native surface changes. Dispatch events without this lock. */
+    /* Short lock for egl and for presentation, fifo_mgr, commit_timing_mgr, tearing_mgr, and
+     * the presentation clock, which a GL swap on a rendering thread reads and the owner
+     * thread writes under this lock. A swap releases it before eglSwapBuffers, so the owner
+     * thread never waits on native_mutex for a swap to finish. When a thread holds native_mutex
+     * together with surface locks, it takes native_mutex after gl_swap_mutex and before
+     * fb_mutex, and never together with gl_state_mutex. */
     pthread_mutex_t native_mutex;
 #if YASL_HAS_WAYLAND_EGL
     struct yasl_linux_egl_display egl;
@@ -428,10 +433,21 @@ struct wayland_surface {
     struct yasl_private_frame_clock clock;
     struct buffer buffers[NBUF];
     struct latency_feedback latency_pool[FEEDBACK_POOL];
-    /* Leaf lock for latency_feedbacks, the pool, and the clock fields that feedback handlers
-     * write. Handlers take it instead of native_mutex, so a GL swap that blocks in EGL cannot
-     * stall them; a GL swap takes it under native_mutex and never across eglSwapBuffers. */
+    /* Leaf lock for latency_feedbacks, the pool, and, on GL surfaces, the frame clock, which
+     * owner-thread handlers write and a GL swap reads. A GL swap takes it briefly and never
+     * across eglSwapBuffers, so a swap that blocks in EGL cannot stall the handlers. */
     pthread_mutex_t fb_mutex;
+    /* Only GL surfaces use this lock. A swap holds it across eglSwapBuffers; it guards the
+     * EGL objects, gl_swap_interval, fifo, commit_timer, and tearing_control, so creating or
+     * destroying them waits for the swap. Owner-thread event handlers never take it, and no
+     * thread holds another YASL lock when it takes this one. */
+    pthread_mutex_t gl_swap_mutex;
+    /* Only GL surfaces use this lock. It guards closed, configured, the pending configure
+     * serial and geometry, gl_geometry_pending, frame_cb, and sample_refresh, which
+     * owner-thread handlers and GL swaps both access; no thread holds it across a blocking
+     * call. When a thread holds gl_state_mutex together with other locks, it takes
+     * gl_state_mutex after gl_swap_mutex and before fb_mutex. */
+    pthread_mutex_t gl_state_mutex;
 
     /* 4-byte aligned sub-structures and integers */
 #if YASL_HAS_WAYLAND_EGL
@@ -464,6 +480,9 @@ struct wayland_surface {
     /* 1-byte booleans packed tightly */
 #if YASL_HAS_WAYLAND_EGL
     bool gl_built;
+    /* True when the geometry changed after the last swap; the next swap resizes the
+     * wl_egl_window and publishes the scale right before eglSwapBuffers. */
+    bool gl_geometry_pending;
 #endif
     bool tearing;
     bool has_shown;
@@ -577,6 +596,8 @@ uint64_t conn_mono_to_pres(const struct wayland_display *c, uint64_t ns);
 extern const struct wp_presentation_listener presentation_listener;
 
 /* Surface, shell, and popup helpers (surface.c, popup.c). */
+int surface_locks_init(struct wayland_surface *w);
+void surface_locks_fini(struct wayland_surface *w);
 int surface_build_toplevel(struct wayland_surface *w, bool fullscreen);
 void surface_attach_pacing(struct wayland_surface *w);
 void surface_release_native(struct wayland_surface *w);
