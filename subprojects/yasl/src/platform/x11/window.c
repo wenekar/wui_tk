@@ -2427,8 +2427,8 @@ static bool gl_swap_buffers(struct yasl_private_display *base, struct yasl_surfa
         if (!ready) errno = ENOTSUP;
         return false;
     }
-    s->presented = true;
-    yasl_private_clock_presented(&s->clock, yasl_private_loop_now_ns(), false);
+    /* A rendering thread can run this, so it writes no surface state that the loop
+     * thread reads. yasl_gl_present stores the swap time in the atomic presented_ns. */
     return true;
 }
 #endif
@@ -4427,11 +4427,21 @@ static void *native_surface(struct yasl_surface *s) { return (void *)(uintptr_t)
 static struct yasl_private_timing timing(const struct yasl_surface *base)
 {
     const struct x11_surface *s = (const struct x11_surface *)base;
-    struct yasl_private_timing t = {.refresh_ns = s->clock.refresh_ns,
-        .last_present_ns = s->clock.last_present_ns,
-        .next_present_ns = yasl_private_clock_next_present_ns(&s->clock),
-        .source = s->clock.source};
-    yasl_private_clock_resize_stats(&s->clock, &t.resize);
+    struct yasl_private_frame_clock clock = s->clock;
+    /* GL swaps record their submission time only in the atomic presented_ns, because
+     * they can run on a rendering thread while the loop thread reads s->clock. */
+    if (base->presenter == YASL_PRIVATE_PRESENTER_GL) {
+        uint64_t swapped = atomic_load(&base->presented_ns);
+        if (swapped > clock.last_present_ns) {
+            clock.last_present_ns = swapped;
+            clock.source = YASL_PRIVATE_TIMING_SUBMISSION;
+        }
+    }
+    struct yasl_private_timing t = {.refresh_ns = clock.refresh_ns,
+        .last_present_ns = clock.last_present_ns,
+        .next_present_ns = yasl_private_clock_next_present_ns(&clock),
+        .source = clock.source};
+    yasl_private_clock_resize_stats(&clock, &t.resize);
     return t;
 }
 
