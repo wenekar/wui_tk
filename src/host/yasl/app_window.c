@@ -1,6 +1,7 @@
 #include "host/yasl/events.h"
 #include "host/yasl/gpu_surface_internal.h"
 #include "host/yasl/present.h"
+#include "wui_tk/damage.h"
 #include "wui_tk/host_spi.h"
 #include "wui_tk/host_yasl.h"
 
@@ -40,6 +41,9 @@ typedef struct yasl_app_window {
     bool initialized;
     bool display_lost;
     bool focused;
+    /* The opacity that the surface declares, and whether it declared one. */
+    bool opaque;
+    bool opaque_set;
 } yasl_app_window;
 
 static wui_tk_app_geometry yasl_app_geometry(wui_tk_app_window *window) {
@@ -474,6 +478,13 @@ static wui_tk_status yasl_app_present_cpu(
     (void)geometry;
 #ifdef WUI_TK_ENABLE_CPU_RENDER
     yasl_app_window *state = window->state;
+    /* An opaque clear color covers every pixel, so the compositor can skip what lies under
+     * the window and, with an XRGB8888 buffer, blending. */
+    bool opaque = clear.a == 255u;
+    if (!state->opaque_set || opaque != state->opaque) {
+        state->opaque_set = yasl_surface_set_opaque(state->surface, opaque) == 0;
+        state->opaque = opaque;
+    }
     struct yasl_cpu_frame frame = {0};
     int result = yasl_cpu_acquire(state->surface, &frame);
     if (result != 0) {
@@ -489,12 +500,26 @@ static wui_tk_status yasl_app_present_cpu(
         return status;
     }
     uint64_t token = 0;
+    struct yasl_damage damage[WUI_TK_DAMAGE_MAX_RECTS];
+    int damage_count = 0;
 #ifndef __APPLE__
     /* Cocoa gives CPU frames no presentation feedback, so they stay untagged. */
     token = wui_tk_yasl_present_mark(&state->present, window->cpu_present, state->surface,
                                      window->frame_start_ns);
+    /* Cocoa CPU frames commit the whole surface. The frame renders every pixel, so each
+     * buffer is complete, and the surface damage only has to cover the pixels that differ
+     * from the previous commit. */
+    const wui_tk_damage *d = window->cpu_damage;
+    if (d && !wui_tk_damage_is_all(d)) {
+        for (int32_t i = 0; i < d->count; i++) {
+            damage[i] = (struct yasl_damage){
+                d->rects[i].x, d->rects[i].y, d->rects[i].width, d->rects[i].height,
+            };
+        }
+        damage_count = d->count;
+    }
 #endif
-    result = yasl_cpu_commit(state->surface, NULL, 0, token);
+    result = yasl_cpu_commit(state->surface, damage_count ? damage : NULL, damage_count, token);
     if (token) {
         wui_tk_yasl_present_settle(&state->present, token, result, wui_tk_time_now_ns());
     }

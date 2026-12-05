@@ -423,6 +423,15 @@ struct yasl_private_geometry wayland_surface_geometry(const struct yasl_surface 
 }
 
 void wayland_surface_set_background_color(struct yasl_surface *s, uint32_t bg) { (void)s; (void)bg; }
+
+/* wayland.xml (wl_shm.format): compositors treat the alpha byte of an XRGB8888 buffer as
+ * opaque, so they can skip what lies under the surface and blending, which an opaque region
+ * on an ARGB8888 buffer would not let every compositor skip. The format changes with the
+ * next buffer that cpu_acquire prepares, and a new wl_buffer receives full damage. */
+void wayland_surface_set_opaque(struct yasl_surface *s, bool opaque)
+{
+    ((struct wayland_surface *)s)->cpu_opaque = opaque;
+}
 void *wayland_surface_get_native_handle(struct yasl_surface *s) { return s ? ((struct wayland_surface *)s)->surface : NULL; }
 
 #if YASL_HAS_WAYLAND_EGL

@@ -249,6 +249,7 @@ struct mc_buffer_rec {
     uint32_t buffer_id;
     int32_t width;
     int32_t height;
+    uint32_t format;
 };
 
 struct mc_offer {
@@ -720,7 +721,7 @@ static size_t mc_add_positioner_locked(struct mc *mc, uint32_t pos_id)
 }
 
 static size_t mc_add_buffer_locked(struct mc *mc, uint32_t buffer_id,
-                                   int32_t width, int32_t height)
+                                   int32_t width, int32_t height, uint32_t format)
 {
     if (mc->nbuffers == mc->cap_buffers) {
         size_t cap = mc->cap_buffers ? mc->cap_buffers * 2 : 16;
@@ -734,6 +735,7 @@ static size_t mc_add_buffer_locked(struct mc *mc, uint32_t buffer_id,
         .buffer_id = buffer_id,
         .width = width,
         .height = height,
+        .format = format,
     };
     return idx;
 }
@@ -1174,7 +1176,7 @@ static void mc_handle_message_locked(struct mc *mc, uint32_t obj_id, uint16_t op
             uint32_t buf_id = wire_u32(args + 0);
             int32_t bw = wire_i32(args + 8);
             int32_t bh = wire_i32(args + 12);
-            size_t bidx = mc_add_buffer_locked(mc, buf_id, bw, bh);
+            size_t bidx = mc_add_buffer_locked(mc, buf_id, bw, bh, wire_u32(args + 20));
             mc_obj_set_locked(mc, buf_id, MC_OBJ_BUFFER, 1, obj_id, bidx, -1);
         } else if (opcode == 1) { /* destroy */
             mc_obj_destroy_locked(mc, obj_id);
@@ -2971,6 +2973,24 @@ bool mc_get_buffer_size(struct mc *mc, uint32_t buffer_id,
                 *width_out = mc->buffers[i - 1].width;
             if (height_out)
                 *height_out = mc->buffers[i - 1].height;
+            found = true;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&mc->mu);
+    return found;
+}
+
+bool mc_get_buffer_format(struct mc *mc, uint32_t buffer_id, uint32_t *format_out)
+{
+    if (!mc || !buffer_id)
+        return false;
+    pthread_mutex_lock(&mc->mu);
+    bool found = false;
+    for (size_t i = mc->nbuffers; i > 0; i--) {
+        if (mc->buffers[i - 1].buffer_id == buffer_id) {
+            if (format_out)
+                *format_out = mc->buffers[i - 1].format;
             found = true;
             break;
         }

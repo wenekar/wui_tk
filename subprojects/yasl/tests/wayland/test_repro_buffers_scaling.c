@@ -612,9 +612,77 @@ static int test_finding_5(void)
     return failures;
 }
 
+/* Commits a frame of s with the damage rectangle rect, or full damage when rect is NULL, checks
+ * the format and the damage of the commit, and releases the buffer, so the next frame reuses
+ * it. Returns the committed buffer. */
+static uint32_t commit_checked(struct mc *mc, yasl_surface *s, uint32_t surf_id,
+                               const struct yasl_damage *rect, uint32_t format,
+                               struct mc_damage_rect want)
+{
+    struct yasl_cpu_frame f = {0};
+    assert(yasl_cpu_acquire(s, &f) == 0);
+    fill_cpu_frame(&f, 0xff336699u);
+    uint64_t seq = mc_req_seq(mc);
+    assert(yasl_cpu_commit(s, rect, rect ? 1 : 0, 0) == 0);
+    assert(mc_wait_obj_request(mc, surf_id, MC_OP_SURFACE_COMMIT, seq, 0, NULL));
+    struct mc_surface_info si = {0};
+    assert(mc_get_surface(mc, surf_id, &si));
+    uint32_t got = 0xffffffffu;
+    assert(mc_get_buffer_format(mc, si.last_buffer_id, &got));
+    assert(got == format);
+    assert(si.last_damage_was_buffer);
+    assert(si.last_damage.x == want.x && si.last_damage.y == want.y &&
+           si.last_damage.width == want.width && si.last_damage.height == want.height);
+    assert(mc_send_buffer_release(mc, si.last_buffer_id));
+    assert(mc_display_roundtrip(s) == 0);
+    return si.last_buffer_id;
+}
+
+/* yasl_surface_set_opaque: an opaque CPU surface commits XRGB8888 buffers from the next
+ * acquire on, and a non-opaque one ARGB8888. A new wl_buffer receives full damage, so damage
+ * that covers only the changed pixels never meets a buffer that the compositor has not seen
+ * whole; later commits of that buffer carry the damage that the application passed. */
+static int test_opaque_format(void)
+{
+    struct mc *mc = mc_start(&(struct mc_config){ .manual_buffer_release = true });
+    assert(mc != NULL);
+    assert(mc_init_yasl(mc, NULL) == 0);
+    yasl_surface *s = yasl_surface_create(&(struct yasl_surface_options){
+        .title = "opaque", .width = 100, .height = 100, .type = YASL_SURFACE_CPU,
+    });
+    assert(s != NULL);
+    uint32_t surf_id = mc_surface_id(s);
+    assert(surf_id != 0);
+    mc_drain_events(NULL, 0, 0);
+    const struct yasl_damage rect = {10, 20, 5, 6};
+    const struct mc_damage_rect full = {0, 0, 100, 100};
+    const struct mc_damage_rect part = {10, 20, 5, 6};
+    uint32_t argb = commit_checked(mc, s, surf_id, &rect, WL_SHM_FORMAT_ARGB8888, full);
+    assert(commit_checked(mc, s, surf_id, &rect, WL_SHM_FORMAT_ARGB8888, part) == argb);
+
+    assert(yasl_surface_set_opaque(s, true) == 0);
+    uint32_t xrgb = commit_checked(mc, s, surf_id, &rect, WL_SHM_FORMAT_XRGB8888, full);
+    assert(xrgb != argb);
+    assert(commit_checked(mc, s, surf_id, &rect, WL_SHM_FORMAT_XRGB8888, part) == xrgb);
+    (void)commit_checked(mc, s, surf_id, NULL, WL_SHM_FORMAT_XRGB8888, full);
+    /* Declaring the same opacity again keeps the buffers. */
+    assert(yasl_surface_set_opaque(s, true) == 0);
+    (void)commit_checked(mc, s, surf_id, &rect, WL_SHM_FORMAT_XRGB8888, part);
+
+    assert(yasl_surface_set_opaque(s, false) == 0);
+    (void)commit_checked(mc, s, surf_id, &rect, WL_SHM_FORMAT_ARGB8888, full);
+    assert(mc_protocol_errors(mc) == 0);
+    assert(yasl_surface_destroy(s) == 0);
+    assert(yasl_shutdown() == 0);
+    mc_stop(mc);
+    printf("opaque format: ok\n");
+    return 0;
+}
+
 int main(void)
 {
     int total_failures = 0;
+    total_failures += test_opaque_format();
     total_failures += test_finding_1();
     total_failures += test_finding_3();
     total_failures += test_finding_4();

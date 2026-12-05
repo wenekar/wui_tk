@@ -625,6 +625,14 @@ int yasl_surface_set_background_color(yasl_surface *s, uint32_t bg)
         s->display->ops->surface_set_background_color(s, bg);
     return 0;
 }
+int yasl_surface_set_opaque(yasl_surface *s, bool opaque)
+{
+    if (!yasl_public_surface(s, false))
+        return -errno;
+    if (s->display->ops->surface_set_opaque)
+        s->display->ops->surface_set_opaque(s, opaque);
+    return 0;
+}
 /* Calls the refresh callback of `s`. Returns false when `s` has none or a
  * refresh callback runs already. */
 static bool refresh_now(yasl_surface *s)

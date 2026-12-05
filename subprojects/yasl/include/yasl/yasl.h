@@ -236,6 +236,14 @@ YASL_API int yasl_surface_set_titlebar_areas(yasl_surface *surface,
  * 0x00RRGGBB format. On macOS, this sets the window background color and
  * updates the titlebar. */
 YASL_API int yasl_surface_set_background_color(yasl_surface *surface, uint32_t bg);
+/** Declares whether every pixel that the application draws into surface is
+ * opaque, so the system can skip blending the surface and drawing what lies
+ * under it. A surface starts out not opaque. On Wayland, a CPU surface then
+ * gets XRGB8888 buffers, whose alpha byte the compositor ignores, from the
+ * next yasl_cpu_acquire() on, and false restores premultiplied ARGB8888
+ * buffers. Other surface kinds and backends ignore the declaration. Returns 0
+ * or a negative errno. */
+YASL_API int yasl_surface_set_opaque(yasl_surface *surface, bool opaque);
 
 /* Popups */
 enum yasl_popup_adjust {

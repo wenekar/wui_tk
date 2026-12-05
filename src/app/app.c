@@ -1,6 +1,8 @@
 #include "wui_tk/app.h"
 
+#include "app/testing.h"
 #include "wui_tk/cell_font.h"
+#include "wui_tk/damage.h"
 #include "wui_tk/font.h"
 #include "wui_tk/gpu.h"
 #include "wui_tk/grid.h"
@@ -12,8 +14,9 @@
 #endif
 
 /* Linux and Windows window hosts report frames through the runner's present hooks, which
- * feed the frame pacer. On Apple platforms, Metal reports through its observer box and does
- * not feed the pacer. */
+ * feed the frame pacer, and commit only the damage of CPU frames. On Apple platforms, Metal
+ * reports through its observer box and does not feed the pacer, and Cocoa CPU frames commit
+ * the whole surface. */
 #ifndef __APPLE__
 #define WUI_TK_APP_PRESENT_HOOKS
 #endif
@@ -39,21 +42,32 @@ struct wui_tk_app {
     wui_tk_damage_tracker metal_damage;
 #endif
 #ifdef WUI_TK_APP_PRESENT_HOOKS
-    /* The hook of the renderer, whose reports carry the X11 rate and stage rewrite, and the
-     * hook of the window host's CPU frames, whose reports the host already classifies. */
+    /* The hook of the renderer, whose reports the runner marks as fixed-rate estimates on
+     * X11, and the hook of the window host's CPU frames, whose reports the host already
+     * classifies. */
     wui_tk_gpu_present_hook present_hook;
     wui_tk_gpu_present_hook cpu_hook;
     wui_tk_host_pacer pacer;
     wui_tk_host_frame_plan plan;
     /* Planned start of the next frame, or 0 while no frame waits for its start. */
     uint64_t frame_due_ns;
-    /* Time when a CONTINUOUS frame began to wait for the reports of earlier CPU frames, or 0
-     * while no frame waits. */
-    uint64_t report_wait_ns;
+    /* Time when the loop first saw that the next frame is needed, or 0 while no frame is
+     * pending. */
+    uint64_t request_ns;
+    /* Time when the window host committed the newest tracked CPU frame. */
+    uint64_t cpu_commit_ns;
     /* CPU frames that the window host tracks and has not reported yet. */
     uint32_t cpu_outstanding;
     uint32_t present_caps;
     bool x11;
+    /* Damage of the CPU frame since the last frame that the window host committed, and the
+     * pixel size, scale, and clear color of that frame, which repaint every pixel when they
+     * change. */
+    wui_tk_damage_tracker cpu_tracker;
+    wui_tk_damage cpu_damage;
+    wui_tk_vec2i cpu_pixels;
+    float cpu_dpr;
+    wui_tk_color cpu_clear;
 #endif
     uint32_t scale_120;
     uint64_t font_epoch;
@@ -134,6 +148,7 @@ static void runner_present_prepare_cpu(
     runner_present_prepare(app, info, areq);
     if (areq->flags & WUI_TK_GPU_PRESENT_TRACK) {
         ++app->cpu_outstanding;
+        app->cpu_commit_ns = wui_tk_time_now_ns();
     }
 }
 
@@ -153,7 +168,8 @@ static void attach_present_hooks(wui_tk_app *app) {
                             app->x11 ? WUI_TK_HOST_PACER_FIXED_RATE_ONLY : 0u);
     app->plan = (wui_tk_host_frame_plan){0};
     app->frame_due_ns = 0u;
-    app->report_wait_ns = 0u;
+    app->request_ns = 0u;
+    app->cpu_commit_ns = 0u;
     app->cpu_outstanding = 0u;
     app->present_caps = 0u;
     app->present_hook = (wui_tk_gpu_present_hook){
@@ -164,20 +180,49 @@ static void attach_present_hooks(wui_tk_app *app) {
     };
     app->window.drawable.present = &app->present_hook;
     app->window.cpu_present = &app->cpu_hook;
+    wui_tk_damage_tracker_reset(&app->cpu_tracker);
 }
 
-/* Returns the kind of a frame that starts at now_ns. animation is true when a due deadline or
- * a frame request of the UI, which input also makes, triggered the frame, and neither the
- * adapter's changed flag nor a wui_tk_app_request_frame() call did. An animation frame within
- * 2 refreshes of the previous frame start is CONTINUOUS. */
-static uint32_t frame_kind(wui_tk_app *app, uint64_t now_ns, bool animation) {
+/* Tracks the damage of the CPU frame of scene for window.cpu_damage. Retained drawing records
+ * every painted change in the scene scopes, except the contents of CPU images without a
+ * generation, which can change under an unchanged scene. */
+static void track_cpu_damage(wui_tk_app *app, const wui_tk_scene *scene,
+                             const wui_tk_app_geometry *geometry, float dpr, wui_tk_color clear) {
+    wui_tk_damage_track(&app->cpu_tracker, scene, &app->cpu_damage);
+    /* A frame without changes still commits, and full damage makes every compositor repaint
+     * the surface and report the frame. */
+    bool repaint = geometry->pixels.x != app->cpu_pixels.x ||
+                   geometry->pixels.y != app->cpu_pixels.y || dpr != app->cpu_dpr ||
+                   !wui_tk_color_eq(clear, app->cpu_clear) ||
+                   wui_tk_damage_is_empty(&app->cpu_damage);
+    for (uint32_t i = 0u; i < scene->cpu_image_count && !repaint; i++) {
+        repaint = !scene->cpu_images[i].gen;
+    }
+    if (repaint) {
+        wui_tk_damage_add_all(&app->cpu_damage);
+    }
+    app->cpu_pixels = geometry->pixels;
+    app->cpu_dpr = dpr;
+    app->cpu_clear = clear;
+    app->window.cpu_damage = wui_tk_damage_is_all(&app->cpu_damage) ? NULL : &app->cpu_damage;
+}
+
+/* Returns the kind of the pending frame, which the loop first saw at app->request_ns.
+ * animation is true when a due deadline or a frame request of the UI, which input also makes,
+ * triggered the frame, and neither the adapter's changed flag nor a wui_tk_app_request_frame()
+ * call did. An animation frame requested within 2 refreshes of the previous frame start is
+ * CONTINUOUS. The request time, not the planning time, decides, because the frame can wait
+ * for the report of the previous frame, which a compositor that latches frames early sends
+ * more than 2 refreshes after that frame started; an animation must not then lose its target
+ * and start right after each report. */
+static uint32_t frame_kind(wui_tk_app *app, bool animation) {
     if (app->window.drawable.allow_tearing) {
         return WUI_TK_HOST_FRAME_UNPACED;
     }
     uint64_t interval = frame_interval_ns(app);
     uint64_t period = interval ? interval : APP_DEFAULT_REFRESH_NS;
     uint64_t last_start = app->window.frame_start_ns;
-    if (animation && last_start && now_ns - last_start <= 2u * period) {
+    if (animation && last_start && app->request_ns - last_start <= 2u * period) {
         return WUI_TK_HOST_FRAME_CONTINUOUS;
     }
     return WUI_TK_HOST_FRAME_ON_DEMAND;
@@ -185,15 +230,14 @@ static uint32_t frame_kind(wui_tk_app *app, uint64_t now_ns, bool animation) {
 
 /* Returns the milliseconds that a frame of the given kind waits at now_ns until every earlier
  * tracked CPU frame has reported, or 0 when it starts now. A window host commits CPU frames
- * in order, so a frame committed while another one waits for its refresh queues behind it,
- * and the queue would delay every later frame by a refresh. Only a CONTINUOUS frame begins to
- * wait, so a frame after idle never waits for a report that the platform withholds. The wait
- * lasts while animation stays true and ends at the last report or, when the platform
- * withholds a report, as for a hidden window, after max(4 refreshes, 100 ms). */
-static uint64_t report_wait_ms(wui_tk_app *app, uint64_t now_ns, bool animation, uint32_t kind) {
-    if (!animation || !app->cpu_outstanding ||
-        (!app->report_wait_ns && kind != WUI_TK_HOST_FRAME_CONTINUOUS)) {
-        app->report_wait_ns = 0u;
+ * in order, and each commit waits for the refresh of the previous one, so a frame committed
+ * while another one waits for its refresh queues behind it, and the queue would delay every
+ * later frame by a refresh. So CONTINUOUS and ON_DEMAND frames, including window events and
+ * input, wait. The wait ends at the last report or, when the platform withholds a report, as
+ * for a hidden window, max(4 refreshes, 100 ms) after the newest tracked commit; a frame
+ * after a longer idle time therefore starts at once even while a report is withheld. */
+static uint64_t report_wait_ms(wui_tk_app *app, uint64_t now_ns, uint32_t kind) {
+    if (kind == WUI_TK_HOST_FRAME_UNPACED || !app->cpu_outstanding) {
         return 0u;
     }
     uint64_t interval = frame_interval_ns(app);
@@ -201,12 +245,8 @@ static uint64_t report_wait_ms(wui_tk_app *app, uint64_t now_ns, bool animation,
     if (guard < UINT64_C(100000000)) {
         guard = UINT64_C(100000000);
     }
-    if (!app->report_wait_ns) {
-        app->report_wait_ns = now_ns;
-    }
-    uint64_t waited = now_ns - app->report_wait_ns;
+    uint64_t waited = now_ns - app->cpu_commit_ns;
     if (waited >= guard) {
-        app->report_wait_ns = 0u;
         return 0u;
     }
     return (guard - waited + UINT64_C(999999)) / UINT64_C(1000000);
@@ -242,6 +282,12 @@ static const window_candidate window_candidates[] = {
     {WUI_TK_APP_SURFACE_SDL3, &wui_tk_sdl3_app_window_ops},
 #endif
 };
+
+static const wui_tk_app_window_ops *g_test_window_ops;
+
+void wui_tk_app_set_test_window_ops(const wui_tk_app_window_ops *ops) {
+    g_test_window_ops = ops;
+}
 
 static wui_tk_status resolve_options(
     wui_tk_app_surface *surface, wui_tk_app_renderer *renderer, bool *metal_immediate) {
@@ -307,6 +353,9 @@ static void close_window(wui_tk_app *app) {
     wui_tk_gpu_target_destroy(app->metal_target);
     app->metal_target = NULL;
     wui_tk_damage_tracker_destroy(&app->metal_damage);
+#endif
+#ifdef WUI_TK_APP_PRESENT_HOOKS
+    wui_tk_damage_tracker_destroy(&app->cpu_tracker);
 #endif
     if (app->window.state) {
         app->ops->close(&app->window);
@@ -409,6 +458,12 @@ static wui_tk_status open_window(wui_tk_app *app, const wui_tk_app_desc *desc, w
     wui_tk_status status = resolve_options(&surface, &renderer, &metal_immediate);
     if (status != WUI_TK_OK) {
         return status;
+    }
+    if (g_test_window_ops) {
+        window_candidate test = { WUI_TK_APP_SURFACE_YASL, g_test_window_ops };
+        return try_window(app, &test,
+                          renderer == WUI_TK_APP_RENDERER_AUTO ? WUI_TK_APP_RENDERER_CPU : renderer,
+                          desc, ui, metal_immediate);
     }
     wui_tk_app_renderer backends[] = {
 #if defined(WUI_TK_ENABLE_VULKAN)
@@ -595,7 +650,18 @@ static wui_tk_status present(
         return status;
     }
     app->window.retry_frame = false;
-    return app->ops->present_cpu(&app->window, scene, geometry, app->info.dpr, clear, now_ms);
+#ifdef WUI_TK_APP_PRESENT_HOOKS
+    track_cpu_damage(app, scene, geometry, app->info.dpr, clear);
+#endif
+    status = app->ops->present_cpu(&app->window, scene, geometry, app->info.dpr, clear, now_ms);
+#ifdef WUI_TK_APP_PRESENT_HOOKS
+    app->window.cpu_damage = NULL;
+    if (status != WUI_TK_OK) {
+        /* The compositor still shows an older frame than the scene that the tracker saw. */
+        wui_tk_damage_tracker_reset(&app->cpu_tracker);
+    }
+#endif
+    return status;
 }
 
 #ifdef WUI_TK_APP_ASYNC_METAL
@@ -679,9 +745,12 @@ static wui_tk_status run_loop(wui_tk_app *app, const wui_tk_app_desc *desc, wui_
         if (drawable && needs_frame && !frame_uses_gpu(app)) {
             uint64_t now_ns = wui_tk_time_now_ns();
             if (!app->frame_due_ns) {
+                if (!app->request_ns) {
+                    app->request_ns = now_ns;
+                }
                 bool animation = !on_demand && (due || app->frame_requested);
-                uint32_t kind = frame_kind(app, now_ns, animation);
-                uint64_t wait = report_wait_ms(app, now_ns, animation, kind);
+                uint32_t kind = frame_kind(app, animation);
+                uint64_t wait = report_wait_ms(app, now_ns, kind);
                 if (wait) {
                     status = app->ops->pump(&app->window, wait > INT_MAX ? INT_MAX : (int)wait);
                     if (status != WUI_TK_OK) {
@@ -704,6 +773,7 @@ static wui_tk_status run_loop(wui_tk_app *app, const wui_tk_app_desc *desc, wui_
             }
         }
         app->frame_due_ns = 0u;
+        app->request_ns = 0u;
 #endif
         if (drawable && needs_frame) {
             (void)atomic_exchange_explicit(&app->redraw, false, memory_order_acq_rel);
@@ -741,8 +811,13 @@ static wui_tk_status run_loop(wui_tk_app *app, const wui_tk_app_desc *desc, wui_
             if (wui_tk_font_needs_frame(app->fonts)) {
                 /* The frame dropped glyphs because the glyph atlas was full, and the next
                  * frame start empties the atlas, so a frame without other changes draws
-                 * them. The loop reads redraw after this pump, so no wake-up is needed. */
+                 * them. The loop reads redraw after this pump, so no wake-up is needed. The
+                 * next scene can match this one, whose text lacks the dropped glyphs, so the
+                 * next frame repaints every pixel. */
                 atomic_store_explicit(&app->redraw, true, memory_order_release);
+#ifdef WUI_TK_APP_PRESENT_HOOKS
+                wui_tk_damage_tracker_reset(&app->cpu_tracker);
+#endif
             }
             status = app->ops->pump(&app->window, 0);
         } else {

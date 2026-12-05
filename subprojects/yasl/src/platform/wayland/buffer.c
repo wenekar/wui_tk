@@ -75,17 +75,19 @@ static int buffer_reserve(struct wayland_surface *w, struct buffer *b, size_t ne
 
 static int buffer_prepare(struct wayland_surface *w, struct buffer *b, int width, int height)
 {
-    if (b->proxy && !b->busy && b->width == width && b->height == height) return 0;
+    uint32_t format = w->cpu_opaque ? WL_SHM_FORMAT_XRGB8888 : WL_SHM_FORMAT_ARGB8888;
+    if (b->proxy && !b->busy && b->width == width && b->height == height && b->format == format)
+        return 0;
     long faults_before = minor_faults();
     uint64_t t0 = yasl_private_loop_now_ns();
     size_t bytes;
     if (!buffer_size(width, height, &bytes) || buffer_reserve(w, b, bytes) < 0) return -1;
     b->owner = w;
     struct wl_buffer *proxy = wl_shm_pool_create_buffer(b->pool, 0,
-            width, height, width * 4, WL_SHM_FORMAT_ARGB8888);
+            width, height, width * 4, format);
     if (!proxy) return -1;
     if (b->proxy) wl_buffer_destroy(b->proxy);
-    b->proxy = proxy; b->width = width; b->height = height;
+    b->proxy = proxy; b->width = width; b->height = height; b->format = format;
     b->busy = b->presented = false;
     wl_buffer_add_listener(proxy, &buffer_listener, b);
     yasl_private_clock_note_resize(&w->clock, yasl_private_loop_now_ns() - t0);

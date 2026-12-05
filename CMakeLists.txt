@@ -1323,6 +1323,17 @@ if(WUI_TK_BUILD_TESTS)
         wui_tk_apply_test_flags(wui_tk_test_app_nodes)
         add_test(NAME wui_tk_app_nodes COMMAND wui_tk_test_app_nodes)
 
+        # The scheduling test reads the runner's private test hook in src/app/testing.h and
+        # drives the runner with a fake window host, so it requires no display. Apple runners
+        # attach no CPU present hook, and the fake host sleeps with nanosleep().
+        if(WUI_TK_ENABLE_CPU_RENDER AND NOT WIN32 AND NOT APPLE)
+            add_executable(wui_tk_test_app_schedule tests/app/schedule_test.c)
+            target_include_directories(wui_tk_test_app_schedule PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+            target_link_libraries(wui_tk_test_app_schedule PRIVATE wui_tk::app)
+            wui_tk_apply_test_flags(wui_tk_test_app_schedule)
+            add_test(NAME wui_tk_app_schedule COMMAND wui_tk_test_app_schedule)
+        endif()
+
         if(NOT WIN32)
             add_executable(wui_tk_test_app_run tests/app/run_test.c)
             target_include_directories(wui_tk_test_app_run PRIVATE ${WUI_TK_TEST_THREADS_COMPAT_INC})

@@ -720,6 +720,10 @@ uint32_t mc_presentation_version(struct mc *mc);
 bool mc_get_buffer_size(struct mc *mc, uint32_t buffer_id,
                         int32_t *width_out, int32_t *height_out);
 
+/* Copies the WL_SHM_FORMAT_* value recorded from wl_shm_pool.create_buffer for buffer_id into
+ * format_out when non-NULL. Returns false if buffer_id is unknown. */
+bool mc_get_buffer_format(struct mc *mc, uint32_t buffer_id, uint32_t *format_out);
+
 /* Copies the snapshot of seat_idx into out. Returns false if seat_idx is out of range. */
 bool mc_get_seat(struct mc *mc, size_t seat_idx, struct mc_seat_info *out);
 

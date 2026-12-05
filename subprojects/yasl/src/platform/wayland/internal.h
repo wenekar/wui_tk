@@ -60,6 +60,8 @@ struct buffer {
     uint32_t *pixels;
     size_t capacity;
     int width, height;
+    /* WL_SHM_FORMAT_* of proxy. */
+    uint32_t format;
     bool busy;
     bool presented;
 };
@@ -519,6 +521,9 @@ struct wayland_surface {
     bool closed;
     bool destroyed;
     bool opaque;
+    /* The application declared every pixel of the CPU buffers opaque
+     * (yasl_surface_set_opaque), so they use XRGB8888. */
+    bool cpu_opaque;
     bool want_draw;
     bool relative;
     bool pointer_locked;
@@ -571,6 +576,7 @@ struct yasl_private_geometry wayland_surface_geometry(const struct yasl_surface 
 struct yasl_private_timing wayland_surface_timing(const struct yasl_surface *s);
 void wayland_surface_set_cursor(struct yasl_surface *s, enum yasl_private_cursor cursor);
 void wayland_surface_set_background_color(struct yasl_surface *s, uint32_t bg);
+void wayland_surface_set_opaque(struct yasl_surface *s, bool opaque);
 const char *wayland_surface_ime_preedit(const struct yasl_surface *s);
 bool wayland_surface_ime_preedit_cursor(const struct yasl_surface *s, int *begin, int *end);
 void wayland_surface_set_ime_caret(struct yasl_surface *s, struct yasl_private_rect2i caret);

@@ -647,6 +647,7 @@ const struct yasl_backend_ops yasl_wayland_backend = {
     .surface_set_pointer_mode = wayland_surface_set_pointer_mode, .surface_geometry = wayland_surface_geometry,
     .surface_timing = wayland_surface_timing, .surface_set_cursor = wayland_surface_set_cursor,
     .surface_set_background_color = wayland_surface_set_background_color,
+    .surface_set_opaque = wayland_surface_set_opaque,
     .surface_update_text_input = wayland_surface_update_text_input, .surface_ime_preedit = wayland_surface_ime_preedit,
     .surface_ime_preedit_cursor = wayland_surface_ime_preedit_cursor, .surface_set_ime_caret = wayland_surface_set_ime_caret,
     .surface_drag_carry = wayland_surface_drag_carry, .surface_place_under_pointer = wayland_surface_place_under_pointer,

@@ -1,0 +1,14 @@
+/* White-box test hooks of the application runner in src/app/app.c. */
+
+#ifndef WUI_TK_APP_TESTING_H
+#define WUI_TK_APP_TESTING_H
+
+#include "wui_tk/host_spi.h"
+
+/* Makes later wui_tk_app_run() calls open their window through ops, as a window host that
+ * reports the YASL surface kind, instead of through the built-in window hosts; NULL restores
+ * the built-in hosts. The runner borrows ops until the next call. Call it while no
+ * wui_tk_app_run() call is active. */
+void wui_tk_app_set_test_window_ops(const wui_tk_app_window_ops *ops);
+
+#endif /* WUI_TK_APP_TESTING_H */

@@ -88,6 +88,21 @@ if has_yasl or has_sdl3
     )
     test('wui_tk_app_nodes', app_nodes_test)
 
+    # The scheduling test reads the runner's private test hook in src/app/testing.h and
+    # drives the runner with a fake window host, so it requires no display. Apple runners
+    # attach no CPU present hook, and the fake host sleeps with nanosleep().
+    if has_cpu_render and system != 'darwin' and system != 'windows'
+        app_schedule_test = executable(
+            'wui_tk_test_app_schedule',
+            files('app/schedule_test.c'),
+            c_args: test_assert_args,
+            include_directories: src_inc,
+            dependencies: wui_tk_app_dep,
+            override_options: ['werror=true'],
+        )
+        test('wui_tk_app_schedule', app_schedule_test, timeout: 60)
+    endif
+
     if has_c_threads
         app_run_test = executable(
             'wui_tk_test_app_run',

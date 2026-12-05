@@ -34,7 +34,8 @@ extern "C" {
  * sets changed and close_requested from ops->pump(), and sets retry_frame alongside
  * WUI_TK_ERR_IO from ops->present_cpu() to schedule a transient retry; wui_tk_app clears
  * changed, close_requested, and retry_frame before acting on each flag, sets frame_start_ns
- * before it builds each frame, and sets closed when the window closes. */
+ * before it builds each frame, sets cpu_damage for each ops->present_cpu() call, and sets
+ * closed when the window closes. */
 typedef struct wui_tk_app_window {
     void *state;
     wui_tk_renderer *renderer;
@@ -51,6 +52,12 @@ typedef struct wui_tk_app_window {
     const wui_tk_gpu_present_hook *cpu_present;
     /* wui_tk_time_now_ns() value when wui_tk_app started building the current frame. */
     uint64_t frame_start_ns;
+    /* Damage of the frame that ops->present_cpu() renders: rectangles in backing pixels that
+     * contain every pixel that differs from the frame of the previous ops->present_cpu() call
+     * that returned WUI_TK_OK, or NULL when any pixel can differ. Valid during the
+     * ops->present_cpu() call; the adapter renders every pixel regardless and can commit the
+     * damage instead of the whole surface. */
+    const struct wui_tk_damage *cpu_damage;
     const char *platform;
     bool initial_focused;
     bool initial_fullscreen;
@@ -209,8 +216,9 @@ WUI_TK_EXPORT void wui_tk_host_reset_pacer(wui_tk_host_pacer *pacer, uint64_t re
 /* Copies sample into pacer for the next wui_tk_host_plan_frame() call. Callable from any
  * thread, also concurrently with other calls of this function and with planning; does not
  * block or allocate. A sample that finds pacer's 16-sample queue full is dropped and counted.
- * Only samples with a presentation time feed the estimators. Ignores NULL pacer and NULL
- * sample. */
+ * Only samples with a presentation time feed the estimators, and samples flagged
+ * WUI_TK_HOST_PRESENT_ESTIMATED feed only the work estimate unless the pacer was reset with
+ * WUI_TK_HOST_PACER_FIXED_RATE_ONLY. Ignores NULL pacer and NULL sample. */
 WUI_TK_EXPORT void wui_tk_host_note_presentation(wui_tk_host_pacer *pacer,
                                                  const wui_tk_host_pacer_sample *sample);
 
@@ -220,9 +228,13 @@ WUI_TK_EXPORT void wui_tk_host_note_presentation(wui_tk_host_pacer *pacer,
  * refresh interval estimate, 0 for none. Consumes the samples noted since the previous
  * call. ON_DEMAND and UNPACED frames start at now_ns without a target. A CONTINUOUS frame
  * targets the next refresh that it can make once recent samples give the refresh phase, and
- * otherwise starts at most once per refresh interval without a target. A start within 1 ms
- * of now_ns is now_ns. Call it on the UI thread. Writes a plan that starts at now_ns without a
- * target when pacer is NULL, and ignores NULL aplan. */
+ * otherwise starts at most once per refresh interval without a target. A targeted frame
+ * starts before its target by the work estimate plus the latch allowance, the time from the
+ * end of a frame to the display latch, which missed targets raise up to two refresh
+ * intervals. A start within 1 ms of now_ns is now_ns. Each call plans a new frame: a
+ * CONTINUOUS plan reserves its target, so call it once for each frame that the host builds,
+ * and retain the plan of a frame that is already scheduled. Call it on the UI thread. Writes a
+ * plan that starts at now_ns without a target when pacer is NULL, and ignores NULL aplan. */
 WUI_TK_EXPORT void wui_tk_host_plan_frame(wui_tk_host_pacer *pacer, uint64_t now_ns,
                                           uint32_t kind, uint32_t caps, uint64_t refresh_hint_ns,
                                           wui_tk_host_frame_plan *aplan);

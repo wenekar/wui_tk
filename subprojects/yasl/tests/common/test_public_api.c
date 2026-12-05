@@ -40,6 +40,8 @@ int main(void)
     assert(yasl_surface_set_titlebar_style(NULL, YASL_TITLEBAR_TRANSPARENT) == -ENODEV);
     assert(yasl_surface_set_background_color(NULL, 0) == -ENODEV);
     assert(yasl_surface_set_background_color(fake, 0) == -ENODEV);
+    assert(yasl_surface_set_opaque(NULL, true) == -ENODEV);
+    assert(yasl_surface_set_opaque(fake, false) == -ENODEV);
     assert(yasl_surface_set_drop_types(NULL, NULL, 0) == -ENODEV);
     assert(yasl_surface_place_under_pointer(NULL, 1, 1) == -ENODEV);
     int px = 0, py = 0;

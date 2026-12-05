@@ -270,6 +270,8 @@ struct yasl_backend_ops {
     struct yasl_private_timing (*surface_timing)(const struct yasl_surface *s);
     void (*surface_set_cursor)(struct yasl_surface *s, enum yasl_private_cursor cursor);
     void (*surface_set_background_color)(struct yasl_surface *s, uint32_t bg);
+    /* Optional; NULL ignores the declaration. */
+    void (*surface_set_opaque)(struct yasl_surface *s, bool opaque);
     /* Optional; NULL means ENOTSUP. Returns false for a toplevel without the
      * title bar overlay. */
     bool (*surface_set_titlebar_style)(struct yasl_surface *s, enum yasl_private_titlebar_style style);
