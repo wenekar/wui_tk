@@ -907,8 +907,14 @@ bool wui_tk_ripple_eval(const wui_tk_ripple *r,
         return false;
     }
     float p = (float)(now_ms - r->start_ms) / (float)r->duration_ms;
-    float rad_p = wui_tk_easing_eval(WUI_TK_EASING_EASE_OUT_CUBIC, p);
-    float alpha_p = 1.0f - wui_tk_easing_eval(WUI_TK_EASING_OUT_QUAD, p);
+    /* A ripple stays legible while it expands: OUT_QUAD still decelerates, but
+     * leaves about half the radius for the second half of the animation. The
+     * alpha holds until the ripple has nearly covered its bounds, then fades. */
+    float rad_p = wui_tk_easing_eval(WUI_TK_EASING_OUT_QUAD, p);
+    const float fade_from = 0.55f;
+    float alpha_p = p <= fade_from
+        ? 1.0f
+        : 1.0f - (p - fade_from) / (1.0f - fade_from);
     if (out_radius) {
         *out_radius = (int32_t)((float)r->max_radius * rad_p);
     }

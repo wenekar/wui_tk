@@ -96,8 +96,21 @@ static void test_ripple_math(void) {
     assert(wui_tk_ripple_eval(&r, 900u, &radius, &alpha));
     assert(radius == 0 && alpha == 0x80u);
 
+    /* The ripple grows and stays fully opaque through its first half. */
+    assert(wui_tk_ripple_eval(&r, 1080u, &radius, &alpha));
+    int32_t early_radius = radius;
+    assert(early_radius > 0 && early_radius < r.max_radius);
+    assert(alpha == 0x80u);
+
     assert(wui_tk_ripple_eval(&r, 1150u, &radius, &alpha));
-    assert(radius > 0 && radius < r.max_radius);
+    assert(radius > early_radius && radius < r.max_radius);
+    assert(alpha == 0x80u);
+
+    /* It keeps expanding in the second half and fades only near the end. */
+    int32_t mid_radius = radius;
+    assert(wui_tk_ripple_eval(&r, 1240u, &radius, &alpha));
+    assert(radius > mid_radius && radius <= r.max_radius);
+    assert(radius - mid_radius > r.max_radius / 10);
     assert(alpha > 0u && alpha < 0x80u);
 
     assert(!wui_tk_ripple_eval(&r, 1300u, &radius, &alpha));

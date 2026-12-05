@@ -458,9 +458,13 @@ bool tb_scene_emit(
             return false;
         }
 
-        if (i < tb->state.tab_cap &&
-            !wui_tk_scene_ripple(scene, r, &tb->state.tabs[i].ripple, now_ms)) {
-            return false;
+        if (i < tb->state.tab_cap) {
+            for (int slot = 0; slot < WUI_TK_TAB_RIPPLE_SLOTS; slot++) {
+                if (!wui_tk_scene_ripple(
+                        scene, r, &tb->state.tabs[i].ripples[slot], now_ms)) {
+                    return false;
+                }
+            }
         }
 
         bool content_clip = (open < 1.0f);

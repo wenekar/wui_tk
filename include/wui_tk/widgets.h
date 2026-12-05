@@ -762,13 +762,16 @@ typedef enum wui_tk_tab_drag_state {
     WUI_TK_TAB_DRAG_DETACH = 3
 } wui_tk_tab_drag_state;
 
+/* Ripples from successive presses overlap: one slot per in-flight press. */
+#define WUI_TK_TAB_RIPPLE_SLOTS 4
+
 typedef struct wui_tk_tab_state {
     uint64_t accessibility_id;
     wui_tk_hover_anim close_hover;
     wui_tk_hover_anim hover_bg;
     wui_tk_hover_anim open;
     wui_tk_hover_anim slide;
-    wui_tk_ripple ripple;
+    wui_tk_ripple ripples[WUI_TK_TAB_RIPPLE_SLOTS];
     bool closing;
 } wui_tk_tab_state;
 

@@ -44,10 +44,15 @@ static void lint(struct fixture *f) {
     wui_tk_scene_destroy(&scene);
 }
 
-static void pointer(struct fixture *f, wui_tk_pointer_kind kind, wui_tk_vec2i pos) {
+static void pointer_at(struct fixture *f, wui_tk_pointer_kind kind, wui_tk_vec2i pos,
+                       uint64_t time_ms) {
     wui_tk_ui_event event = wui_tk_ui_event_pointer(
-        (wui_tk_pointer_event){ .kind = kind, .pos = pos }, 0);
+        (wui_tk_pointer_event){ .kind = kind, .pos = pos }, time_ms);
     (void)wui_tk_surface_dispatch(&f->surface, &event);
+}
+
+static void pointer(struct fixture *f, wui_tk_pointer_kind kind, wui_tk_vec2i pos) {
+    pointer_at(f, kind, pos, 0u);
 }
 
 static bool activated(wui_tk_widget *widget, const wui_tk_action *action, void *userdata) {
@@ -499,6 +504,56 @@ static void window_focus_loss_releases_keys_test(void) {
     teardown(&f);
 }
 
+static int ripple_circles(struct fixture *f, uint32_t argb,
+                          int32_t radii[WUI_TK_TAB_RIPPLE_SLOTS]) {
+    wui_tk_scene scene = {0};
+    assert(wui_tk_surface_build_scene(&f->surface, &scene) == WUI_TK_OK);
+    int count = 0;
+    for (uint32_t i = 0; i < scene.op_count; ++i) {
+        const wui_tk_scene_op *op = &scene.ops[i];
+        if (op->kind == WUI_TK_OP_CIRCLE &&
+            wui_tk_color_to_argb32(op->color0) == argb) {
+            if (radii && count < WUI_TK_TAB_RIPPLE_SLOTS) {
+                radii[count] = (int32_t)op->param0;
+            }
+            count++;
+        }
+    }
+    wui_tk_scene_destroy(&scene);
+    return count;
+}
+
+static void tabbar_overlapping_ripples_test(void) {
+    struct fixture f;
+    wui_tk_tabbar tabbar;
+    wui_tk_tabbar_init(&tabbar);
+    const wui_tk_tab_label tabs[] = {{.text = "One", .active = true}, {.text = "Two"}};
+    wui_tk_tabbar_set_tabs(&tabbar, tabs, 2);
+    show(&f, &tabbar.widget);
+    wui_tk_surface_prepare(&f.surface);
+    wui_tk_rect2i tab;
+    assert(wui_tk_tabbar_tab_rect(&tabbar, 0, &tab));
+    wui_tk_vec2i body = wui_tk_vec2i_make(tab.x + 2, tab.y + tab.height / 2);
+
+    /* A second press inside the first ripple starts another one instead of
+       resetting it. Both stay visible until each reaches its own end. */
+    pointer_at(&f, WUI_TK_POINTER_PRESS, body, 1000u);
+    pointer_at(&f, WUI_TK_POINTER_RELEASE, body, 1040u);
+    pointer_at(&f, WUI_TK_POINTER_PRESS, body, 1060u);
+
+    (void)wui_tk_surface_tick(&f.surface, 1100u);
+    int32_t radii[WUI_TK_TAB_RIPPLE_SLOTS] = {0};
+    assert(ripple_circles(&f, 0x30ffffffu, radii) == 2);
+    assert(radii[0] > radii[1]);
+
+    (void)wui_tk_surface_tick(&f.surface, 1310u);
+    assert(ripple_circles(&f, 0x30ffffffu, radii) == 1);
+
+    (void)wui_tk_surface_tick(&f.surface, 1370u);
+    assert(ripple_circles(&f, 0x30ffffffu, radii) == 0);
+    teardown(&f);
+}
+
 static void tabbar_state_colors_need_state_rules_test(void) {
     struct fixture f;
     wui_tk_tabbar tabbar;
@@ -528,6 +583,7 @@ int main(void) {
     modal_button_style_test();
     buttons_and_checkboxes_pointer_states_test();
     tabbar_auxiliary_press_test();
+    tabbar_overlapping_ripples_test();
     tabbar_state_colors_need_state_rules_test();
     window_focus_loss_releases_keys_test();
     icon_action_removal_test();

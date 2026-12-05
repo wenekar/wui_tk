@@ -95,7 +95,22 @@ static void ripple(
     if (color.a > 0u) {
         uint32_t duration = (tab->has_flags & WUI_TK_CSS_HAS_RIPPLE_DURATION) != 0u
             ? (uint32_t)tab->ripple_duration_ms : 0u;
-        wui_tk_ripple_start(&tb->state.tabs[index].ripple, r, click_pos, color, now_ms, duration);
+        wui_tk_ripple *slots = tb->state.tabs[index].ripples;
+        wui_tk_ripple *target = NULL;
+        int oldest = 0;
+        for (int i = 0; i < WUI_TK_TAB_RIPPLE_SLOTS; i++) {
+            if (!slots[i].active) {
+                target = &slots[i];
+                break;
+            }
+            if (slots[i].start_ms < slots[oldest].start_ms) {
+                oldest = i;
+            }
+        }
+        if (!target) {
+            target = &slots[oldest];
+        }
+        wui_tk_ripple_start(target, r, click_pos, color, now_ms, duration);
         wui_tk_widget_invalidate_flags(&tb->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
     }
 }
@@ -163,11 +178,15 @@ static bool bar_tick(wui_tk_tabbar *tb, wui_tk_vec2i size, uint64_t now_ms) {
                                    WUI_TK_EASING_EASE_OUT_CUBIC)) {
             animating = true;
         }
-        if (tab_st->ripple.active) {
-            if (wui_tk_ripple_eval(&tab_st->ripple, now_ms, NULL, NULL)) {
+        for (int slot = 0; slot < WUI_TK_TAB_RIPPLE_SLOTS; slot++) {
+            wui_tk_ripple *ripple = &tab_st->ripples[slot];
+            if (!ripple->active) {
+                continue;
+            }
+            if (wui_tk_ripple_eval(ripple, now_ms, NULL, NULL)) {
                 animating = true;
             } else {
-                tab_st->ripple.active = false;
+                ripple->active = false;
             }
         }
         if (wui_tk_hover_anim_tick(&tab_st->slide, now_ms,
