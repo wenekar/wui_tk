@@ -1881,8 +1881,10 @@ static void mc_handle_message_locked(struct mc *mc, uint32_t obj_id, uint16_t op
             struct mc_live_obj *sobj = mc_obj_get_locked(mc, surf_id);
             size_t sidx = sobj ? sobj->aux_idx : SIZE_MAX;
             mc_obj_set_locked(mc, fifo_id, MC_OBJ_FIFO, 1, surf_id, sidx, -1);
-            if (sidx < mc->nsurfaces)
+            if (sidx < mc->nsurfaces) {
                 mc->surfaces[sidx].info.fifo_id = fifo_id;
+                mc->surfaces[sidx].info.fifo_create_count++;
+            }
         }
         break;
 
@@ -1909,8 +1911,10 @@ static void mc_handle_message_locked(struct mc *mc, uint32_t obj_id, uint16_t op
             struct mc_live_obj *sobj = mc_obj_get_locked(mc, surf_id);
             size_t sidx = sobj ? sobj->aux_idx : SIZE_MAX;
             mc_obj_set_locked(mc, timer_id, MC_OBJ_COMMIT_TIMER, 1, surf_id, sidx, -1);
-            if (sidx < mc->nsurfaces)
+            if (sidx < mc->nsurfaces) {
                 mc->surfaces[sidx].info.commit_timer_id = timer_id;
+                mc->surfaces[sidx].info.commit_timer_create_count++;
+            }
         }
         break;
 
@@ -1938,8 +1942,10 @@ static void mc_handle_message_locked(struct mc *mc, uint32_t obj_id, uint16_t op
             struct mc_live_obj *sobj = mc_obj_get_locked(mc, surf_id);
             size_t sidx = sobj ? sobj->aux_idx : SIZE_MAX;
             mc_obj_set_locked(mc, tc_id, MC_OBJ_TEARING_CONTROL, 1, surf_id, sidx, -1);
-            if (sidx < mc->nsurfaces)
+            if (sidx < mc->nsurfaces) {
                 mc->surfaces[sidx].info.tearing_id = tc_id;
+                mc->surfaces[sidx].info.tearing_create_count++;
+            }
         }
         break;
 

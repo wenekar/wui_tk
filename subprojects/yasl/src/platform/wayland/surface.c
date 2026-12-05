@@ -156,18 +156,21 @@ int surface_build_toplevel(struct wayland_surface *w, bool fullscreen)
     else xdg_toplevel_set_min_size(w->toplevel, YASL_PRIVATE_MIN_LOGICAL_PX, YASL_PRIVATE_MIN_LOGICAL_PX);
     if (fullscreen) xdg_toplevel_set_fullscreen(w->toplevel, NULL);
     else if (w->base.state & YASL_PRIVATE_STATE_MAXIMIZED) xdg_toplevel_set_maximized(w->toplevel);
-    /* tearing-control-v1.xml (set_presentation_hint): attach async tearing hint for
-     * every presenter (CPU, GL, and native/Vulkan) before the initial commit. */
-    if (w->tearing && c->tearing_mgr && !w->tearing_control) {
+    /* fifo-v1.xml, commit-timing-v1.xml, and tearing-control-v1.xml allow one object of each
+     * kind per wl_surface, so yasl creates them only for the CPU and GL commits it drives.
+     * Native surfaces present outside yasl: Mesa's Vulkan WSI creates its own tearing
+     * control for IMMEDIATE, and a second one is the fatal tearing_control_exists error. */
+    bool yasl_commits = w->base.presenter == YASL_PRIVATE_PRESENTER_CPU ||
+                        w->base.presenter == YASL_PRIVATE_PRESENTER_GL;
+    /* tearing-control-v1.xml (set_presentation_hint): attach the async hint before the
+     * initial commit. */
+    if (yasl_commits && w->tearing && c->tearing_mgr && !w->tearing_control) {
         w->tearing_control = wp_tearing_control_manager_v1_get_tearing_control(c->tearing_mgr, w->surface);
         if (w->tearing_control)
             wp_tearing_control_v1_set_presentation_hint(w->tearing_control,
                     WP_TEARING_CONTROL_V1_PRESENTATION_HINT_ASYNC);
     }
-    /* fifo-v1.xml and commit-timing-v1.xml: attach per-surface pacing for yasl-driven
-     * CPU and GL commits; native Vulkan surfaces present outside yasl. */
-    if (!w->tearing && (w->base.presenter == YASL_PRIVATE_PRESENTER_CPU ||
-                        w->base.presenter == YASL_PRIVATE_PRESENTER_GL)) {
+    if (yasl_commits && !w->tearing) {
         if (c->fifo_mgr && !w->fifo)
             w->fifo = wp_fifo_manager_v1_get_fifo(c->fifo_mgr, w->surface);
         if (c->commit_timing_mgr && !w->commit_timer)

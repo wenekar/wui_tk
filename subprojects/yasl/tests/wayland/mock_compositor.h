@@ -468,6 +468,11 @@ struct mc_surface_info {
     uint32_t commit_timer_set_count;
     uint32_t tearing_hint;
     uint32_t tearing_set_count;
+    /* Numbers of wp_fifo_v1, wp_commit_timer_v1, and wp_tearing_control_v1 objects that the
+     * client created for the surface, destroyed objects included. */
+    uint32_t fifo_create_count;
+    uint32_t commit_timer_create_count;
+    uint32_t tearing_create_count;
     struct mc_positioner_state positioner;
     uint32_t reposition_count;
     uint32_t last_reposition_token;

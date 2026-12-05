@@ -669,7 +669,10 @@ static void test_deferred_gl_ack_and_pacing(void)
     }
 #endif
 
-    /* Subtest C: Tearing control (wp_tearing_control_v1 async hint) on GL and NATIVE surfaces. */
+    /* Subtest C: YASL attaches the async hint to its own wp_tearing_control_v1 on CPU and GL
+     * surfaces, and creates no tearing control, fifo, or commit timer on NATIVE surfaces:
+     * Mesa's Vulkan WSI creates its own tearing control for IMMEDIATE, and a second one on
+     * the same wl_surface is the fatal tearing_control_exists protocol error. */
     {
 #if !defined(YASL_HAS_WAYLAND_EGL) || YASL_HAS_WAYLAND_EGL
         reset_mock_egl("EGL_KHR_create_context");
@@ -701,10 +704,38 @@ static void test_deferred_gl_ack_and_pacing(void)
         struct mc_surface_info gl_si = {0};
         assert(mc_get_surface(mc, gl_id, &gl_si));
         assert(gl_si.tearing_id != 0);
+        assert(gl_si.tearing_create_count == 1);
         assert(gl_si.tearing_set_count >= 1);
         assert(gl_si.tearing_hint == MC_TEARING_HINT_ASYNC);
         assert(gl_si.fifo_id == 0);
+        assert(gl_si.fifo_create_count == 0 && gl_si.commit_timer_create_count == 0);
 #endif
+
+        yasl_surface *cpu_tear = yasl_surface_create(&(struct yasl_surface_options){
+            .title = "cpu-tearing",
+            .width = 240,
+            .height = 180,
+            .type = YASL_SURFACE_CPU,
+            .tearing = true,
+        });
+        assert(cpu_tear != NULL);
+        uint32_t cpu_id = mc_surface_id(cpu_tear);
+        assert(cpu_id != 0);
+        assert(mc_wait_toplevel(mc, next_tl_idx++, 0, NULL));
+        mc_drain_events(NULL, 0, 0);
+        struct yasl_cpu_frame cpu_frame = {0};
+        assert(yasl_cpu_acquire(cpu_tear, &cpu_frame) == 0);
+        fill_cpu_frame(&cpu_frame, 0xff336699u);
+        uint64_t cpu_seq = mc_req_seq(mc);
+        assert(yasl_cpu_commit(cpu_tear, NULL, 0) == 0);
+        assert(mc_wait_obj_request(mc, cpu_id, MC_OP_SURFACE_COMMIT, cpu_seq, 0, NULL));
+
+        struct mc_surface_info cpu_si = {0};
+        assert(mc_get_surface(mc, cpu_id, &cpu_si));
+        assert(cpu_si.tearing_id != 0);
+        assert(cpu_si.tearing_create_count == 1);
+        assert(cpu_si.tearing_hint == MC_TEARING_HINT_ASYNC);
+        assert(cpu_si.fifo_create_count == 0 && cpu_si.commit_timer_create_count == 0);
 
         yasl_surface *nat_tear = yasl_surface_create(&(struct yasl_surface_options){
             .title = "native-tearing",
@@ -721,11 +752,12 @@ static void test_deferred_gl_ack_and_pacing(void)
 
         struct mc_surface_info nat_si = {0};
         assert(mc_get_surface(mc, nat_id, &nat_si));
-        assert(nat_si.tearing_id != 0);
-        assert(nat_si.tearing_set_count >= 1);
-        assert(nat_si.tearing_hint == MC_TEARING_HINT_ASYNC);
+        assert(nat_si.tearing_id == 0 && nat_si.tearing_create_count == 0);
+        assert(nat_si.tearing_set_count == 0);
+        assert(nat_si.fifo_create_count == 0 && nat_si.commit_timer_create_count == 0);
 
         assert(yasl_surface_destroy(nat_tear) == 0);
+        assert(yasl_surface_destroy(cpu_tear) == 0);
 #if !defined(YASL_HAS_WAYLAND_EGL) || YASL_HAS_WAYLAND_EGL
         assert(yasl_gl_make_current(NULL) == 0);
         assert(yasl_surface_destroy(gl_tear) == 0);

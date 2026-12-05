@@ -29,7 +29,182 @@ static bool has_device_extension(VkPhysicalDevice device, const char *name)
     return found;
 }
 
-static int run_test(enum yasl_backend backend)
+struct frame_context {
+    VkDevice device;
+    VkQueue queue;
+    VkSwapchainKHR swapchain;
+    VkCommandPool command_pool;
+    VkCommandBuffer command;
+    VkSemaphore acquired;
+    /* One semaphore per swapchain image: reacquiring an image proves that the presentation
+     * engine finished waiting on the previous present of that image. */
+    const VkSemaphore *rendered;
+    const VkImage *images;
+    /* NULL selects legacy synchronization. */
+    PFN_vkCmdPipelineBarrier2 cmd_pipeline_barrier2;
+    PFN_vkQueueSubmit2 queue_submit2;
+};
+
+static VkResult present_frame(const struct frame_context *f, float shade, const char **what)
+{
+    uint32_t image_index = 0;
+    VkResult vr = vkAcquireNextImageKHR(f->device, f->swapchain, UINT64_MAX, f->acquired,
+                                        VK_NULL_HANDLE, &image_index);
+    if (vr != VK_SUCCESS && vr != VK_SUBOPTIMAL_KHR) { *what = "vkAcquireNextImageKHR"; return vr; }
+    vr = vkResetCommandPool(f->device, f->command_pool, 0);
+    if (vr != VK_SUCCESS) { *what = "vkResetCommandPool"; return vr; }
+    VkCommandBuffer command = f->command;
+    VkImage image = f->images[image_index];
+    VkSemaphore rendered = f->rendered[image_index];
+    VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    vr = vkBeginCommandBuffer(command, &begin);
+    if (vr != VK_SUCCESS) { *what = "vkBeginCommandBuffer"; return vr; }
+    VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    if (f->cmd_pipeline_barrier2) {
+        VkImageMemoryBarrier2 to_clear = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+            .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+            .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = image,
+            .subresourceRange = range,
+        };
+        VkDependencyInfo dep_clear = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .imageMemoryBarrierCount = 1,
+            .pImageMemoryBarriers = &to_clear,
+        };
+        f->cmd_pipeline_barrier2(command, &dep_clear);
+    } else {
+        VkImageMemoryBarrier to_clear = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+            .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = image,
+            .subresourceRange = range,
+        };
+        vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &to_clear);
+    }
+    VkClearColorValue color = {.float32 = {0.08f, 0.18f + 0.5f * shade, 0.32f, 1.0f}};
+    vkCmdClearColorImage(command, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &color, 1, &range);
+    if (f->cmd_pipeline_barrier2) {
+        VkImageMemoryBarrier2 to_present = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+            .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            .newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = image,
+            .subresourceRange = range,
+        };
+        VkDependencyInfo dep_present = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .imageMemoryBarrierCount = 1,
+            .pImageMemoryBarriers = &to_present,
+        };
+        f->cmd_pipeline_barrier2(command, &dep_present);
+    } else {
+        VkImageMemoryBarrier to_present = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            .newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = image,
+            .subresourceRange = range,
+        };
+        vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL, 0, NULL, 1, &to_present);
+    }
+    vr = vkEndCommandBuffer(command);
+    if (vr != VK_SUCCESS) { *what = "vkEndCommandBuffer"; return vr; }
+    if (f->queue_submit2) {
+        VkSemaphoreSubmitInfo wait_info = {
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+            .semaphore = f->acquired,
+            .stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+        };
+        VkCommandBufferSubmitInfo command_info = {
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+            .commandBuffer = command,
+        };
+        VkSemaphoreSubmitInfo signal_info = {
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+            .semaphore = rendered,
+            .stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+        };
+        VkSubmitInfo2 submit = {
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+            .waitSemaphoreInfoCount = 1,
+            .pWaitSemaphoreInfos = &wait_info,
+            .commandBufferInfoCount = 1,
+            .pCommandBufferInfos = &command_info,
+            .signalSemaphoreInfoCount = 1,
+            .pSignalSemaphoreInfos = &signal_info,
+        };
+        vr = f->queue_submit2(f->queue, 1, &submit, VK_NULL_HANDLE);
+        if (vr != VK_SUCCESS) { *what = "vkQueueSubmit2"; return vr; }
+    } else {
+        VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        VkSubmitInfo submit = {
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .waitSemaphoreCount = 1,
+            .pWaitSemaphores = &f->acquired,
+            .pWaitDstStageMask = &wait_stage,
+            .commandBufferCount = 1,
+            .pCommandBuffers = &command,
+            .signalSemaphoreCount = 1,
+            .pSignalSemaphores = &rendered,
+        };
+        vr = vkQueueSubmit(f->queue, 1, &submit, VK_NULL_HANDLE);
+        if (vr != VK_SUCCESS) { *what = "vkQueueSubmit"; return vr; }
+    }
+    VkPresentInfoKHR present = {
+        .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+        .waitSemaphoreCount = 1,
+        .pWaitSemaphores = &rendered,
+        .swapchainCount = 1,
+        .pSwapchains = &f->swapchain,
+        .pImageIndices = &image_index,
+    };
+    vr = vkQueuePresentKHR(f->queue, &present);
+    if (vr != VK_SUCCESS && vr != VK_SUBOPTIMAL_KHR) { *what = "vkQueuePresentKHR"; return vr; }
+    /* The next frame reuses the command buffer and the acquire semaphore. */
+    vr = vkQueueWaitIdle(f->queue);
+    if (vr != VK_SUCCESS) { *what = "vkQueueWaitIdle"; return vr; }
+    return VK_SUCCESS;
+}
+
+/* YASL reports a fatal protocol error on the connection that it shares with Mesa's WSI as
+ * YASL_EVENT_DISPLAY_LOST. */
+static bool display_alive(int timeout_ms)
+{
+    yasl_event event;
+    int result;
+    while ((result = yasl_wait_event(&event, timeout_ms)) == 1) {
+        if (event.type == YASL_EVENT_DISPLAY_LOST) {
+            fprintf(stderr, "vulkan integration: display connection lost\n");
+            return false;
+        }
+    }
+    if (result < 0)
+        fprintf(stderr, "vulkan integration: event wait failed (YASL error %d)\n", -result);
+    return result == 0;
+}
+
+static int run_test(enum yasl_backend backend, bool immediate)
 {
     int status = 1;
     yasl_surface *surface = NULL;
@@ -38,7 +213,10 @@ static int run_test(enum yasl_backend backend)
     VkDevice device = VK_NULL_HANDLE;
     VkSwapchainKHR swapchain = VK_NULL_HANDLE;
     VkCommandPool command_pool = VK_NULL_HANDLE;
-    VkSemaphore acquired = VK_NULL_HANDLE, rendered = VK_NULL_HANDLE;
+    VkSemaphore acquired = VK_NULL_HANDLE;
+    VkSemaphore *rendered = NULL;
+    uint32_t swap_image_count = 0;
+    VkImage *images = NULL;
     VkCommandBuffer command = VK_NULL_HANDLE;
 
     if (yasl_init(&(struct yasl_options){.backend = backend}) < 0) {
@@ -52,7 +230,7 @@ static int run_test(enum yasl_backend backend)
                 errno);
         goto cleanup;
     }
-    surface = yasl_surface_create(&(struct yasl_surface_options){.title="yasl Vulkan WSI integration", .width=256, .height=192, .type=YASL_SURFACE_NATIVE});
+    surface = yasl_surface_create(&(struct yasl_surface_options){.title="yasl Vulkan WSI integration", .width=256, .height=192, .type=YASL_SURFACE_NATIVE, .tearing=immediate});
     if (!surface) {
         fprintf(stderr, "vulkan integration: surface creation failed (YASL error %d)\n",
                 errno);
@@ -235,8 +413,17 @@ static int run_test(enum yasl_backend backend)
     VkPresentModeKHR *present_modes = calloc(present_mode_count, sizeof(*present_modes));
     if (!present_modes) { fprintf(stderr, "vulkan integration: out of memory\n"); goto cleanup; }
     vr = vkGetPhysicalDeviceSurfacePresentModesKHR(selected, vk_surface, &present_mode_count, present_modes);
+    bool has_immediate = false;
+    for (uint32_t i = 0; vr == VK_SUCCESS && i < present_mode_count; i++)
+        if (present_modes[i] == VK_PRESENT_MODE_IMMEDIATE_KHR) has_immediate = true;
     free(present_modes);
     if (vr != VK_SUCCESS) { status = fail_vk("vkGetPhysicalDeviceSurfacePresentModesKHR", vr); goto cleanup; }
+    if (immediate && !has_immediate) {
+        fprintf(stderr, "vulkan integration: surface does not offer VK_PRESENT_MODE_IMMEDIATE_KHR\n");
+        status = 77;
+        goto cleanup;
+    }
+    VkPresentModeKHR present_mode = immediate ? VK_PRESENT_MODE_IMMEDIATE_KHR : VK_PRESENT_MODE_FIFO_KHR;
 
     bool has_sync2_ext = has_device_extension(selected, VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME);
     bool sync2_candidate = (properties.apiVersion >= VK_API_VERSION_1_3) || has_sync2_ext;
@@ -315,22 +502,21 @@ static int run_test(enum yasl_backend backend)
         .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
         .preTransform = capabilities.currentTransform,
         .compositeAlpha = alpha,
-        .presentMode = VK_PRESENT_MODE_FIFO_KHR,
+        .presentMode = present_mode,
         .clipped = VK_TRUE,
     };
     vr = vkCreateSwapchainKHR(device, &swap_info, NULL, &swapchain);
     if (vr != VK_SUCCESS) { status = fail_vk("vkCreateSwapchainKHR", vr); goto cleanup; }
-    uint32_t swap_image_count = 0;
     vr = vkGetSwapchainImagesKHR(device, swapchain, &swap_image_count, NULL);
     if (vr != VK_SUCCESS || !swap_image_count) {
         status = vr == VK_SUCCESS ? 1 : fail_vk("vkGetSwapchainImagesKHR", vr);
         if (vr == VK_SUCCESS) fprintf(stderr, "vulkan integration: swapchain returned no images\n");
         goto cleanup;
     }
-    VkImage *images = calloc(swap_image_count, sizeof(*images));
+    images = calloc(swap_image_count, sizeof(*images));
     if (!images) { fprintf(stderr, "vulkan integration: out of memory\n"); goto cleanup; }
     vr = vkGetSwapchainImagesKHR(device, swapchain, &swap_image_count, images);
-    if (vr != VK_SUCCESS) { free(images); status = fail_vk("vkGetSwapchainImagesKHR", vr); goto cleanup; }
+    if (vr != VK_SUCCESS) { status = fail_vk("vkGetSwapchainImagesKHR", vr); goto cleanup; }
 
     VkCommandPoolCreateInfo pool_info = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
@@ -338,7 +524,7 @@ static int run_test(enum yasl_backend backend)
         .queueFamilyIndex = queue_family,
     };
     vr = vkCreateCommandPool(device, &pool_info, NULL, &command_pool);
-    if (vr != VK_SUCCESS) { free(images); status = fail_vk("vkCreateCommandPool", vr); goto cleanup; }
+    if (vr != VK_SUCCESS) { status = fail_vk("vkCreateCommandPool", vr); goto cleanup; }
     VkCommandBufferAllocateInfo command_info = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
         .commandPool = command_pool,
@@ -346,154 +532,51 @@ static int run_test(enum yasl_backend backend)
         .commandBufferCount = 1,
     };
     vr = vkAllocateCommandBuffers(device, &command_info, &command);
-    if (vr != VK_SUCCESS) { free(images); status = fail_vk("vkAllocateCommandBuffers", vr); goto cleanup; }
+    if (vr != VK_SUCCESS) { status = fail_vk("vkAllocateCommandBuffers", vr); goto cleanup; }
     VkSemaphoreCreateInfo semaphore_info = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
     vr = vkCreateSemaphore(device, &semaphore_info, NULL, &acquired);
-    if (vr != VK_SUCCESS) { free(images); status = fail_vk("vkCreateSemaphore(acquired)", vr); goto cleanup; }
-    vr = vkCreateSemaphore(device, &semaphore_info, NULL, &rendered);
-    if (vr != VK_SUCCESS) { free(images); status = fail_vk("vkCreateSemaphore(rendered)", vr); goto cleanup; }
+    if (vr != VK_SUCCESS) { status = fail_vk("vkCreateSemaphore(acquired)", vr); goto cleanup; }
+    rendered = calloc(swap_image_count, sizeof(*rendered));
+    if (!rendered) { fprintf(stderr, "vulkan integration: out of memory\n"); goto cleanup; }
+    for (uint32_t i = 0; i < swap_image_count; i++) {
+        vr = vkCreateSemaphore(device, &semaphore_info, NULL, &rendered[i]);
+        if (vr != VK_SUCCESS) { status = fail_vk("vkCreateSemaphore(rendered)", vr); goto cleanup; }
+    }
 
-    uint32_t image_index = 0;
-    vr = vkAcquireNextImageKHR(device, swapchain, UINT64_MAX, acquired, VK_NULL_HANDLE, &image_index);
-    if (vr != VK_SUCCESS && vr != VK_SUBOPTIMAL_KHR) {
-        free(images); status = fail_vk("vkAcquireNextImageKHR", vr); goto cleanup;
-    }
-    VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-    vr = vkBeginCommandBuffer(command, &begin);
-    if (vr != VK_SUCCESS) { free(images); status = fail_vk("vkBeginCommandBuffer", vr); goto cleanup; }
-    VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    if (use_sync2) {
-        VkImageMemoryBarrier2 to_clear = {
-            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-            .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-            .dstStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
-            .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
-            .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-            .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .image = images[image_index],
-            .subresourceRange = range,
-        };
-        VkDependencyInfo dep_clear = {
-            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-            .imageMemoryBarrierCount = 1,
-            .pImageMemoryBarriers = &to_clear,
-        };
-        cmd_pipeline_barrier2(command, &dep_clear);
-    } else {
-        VkImageMemoryBarrier to_clear = {
-            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-            .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-            .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-            .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .image = images[image_index],
-            .subresourceRange = range,
-        };
-        vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-            VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &to_clear);
-    }
-    VkClearColorValue color = {.float32 = {0.08f, 0.18f, 0.32f, 1.0f}};
-    vkCmdClearColorImage(command, images[image_index], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &color, 1, &range);
-    if (use_sync2) {
-        VkImageMemoryBarrier2 to_present = {
-            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-            .srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
-            .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
-            .dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-            .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-            .newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .image = images[image_index],
-            .subresourceRange = range,
-        };
-        VkDependencyInfo dep_present = {
-            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-            .imageMemoryBarrierCount = 1,
-            .pImageMemoryBarriers = &to_present,
-        };
-        cmd_pipeline_barrier2(command, &dep_present);
-    } else {
-        VkImageMemoryBarrier to_present = {
-            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-            .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-            .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-            .newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .image = images[image_index],
-            .subresourceRange = range,
-        };
-        vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT,
-            VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL, 0, NULL, 1, &to_present);
-    }
-    vr = vkEndCommandBuffer(command);
-    free(images);
-    if (vr != VK_SUCCESS) { status = fail_vk("vkEndCommandBuffer", vr); goto cleanup; }
-    if (use_sync2) {
-        VkSemaphoreSubmitInfo wait_info = {
-            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
-            .semaphore = acquired,
-            .stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
-        };
-        VkCommandBufferSubmitInfo command_info = {
-            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
-            .commandBuffer = command,
-        };
-        VkSemaphoreSubmitInfo signal_info = {
-            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
-            .semaphore = rendered,
-            .stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
-        };
-        VkSubmitInfo2 submit = {
-            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
-            .waitSemaphoreInfoCount = 1,
-            .pWaitSemaphoreInfos = &wait_info,
-            .commandBufferInfoCount = 1,
-            .pCommandBufferInfos = &command_info,
-            .signalSemaphoreInfoCount = 1,
-            .pSignalSemaphoreInfos = &signal_info,
-        };
-        vr = queue_submit2(queue, 1, &submit, VK_NULL_HANDLE);
-    } else {
-        VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
-        VkSubmitInfo submit = {
-            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
-            .waitSemaphoreCount = 1,
-            .pWaitSemaphores = &acquired,
-            .pWaitDstStageMask = &wait_stage,
-            .commandBufferCount = 1,
-            .pCommandBuffers = &command,
-            .signalSemaphoreCount = 1,
-            .pSignalSemaphores = &rendered,
-        };
-        vr = vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE);
-    }
-    if (vr != VK_SUCCESS) { status = fail_vk(use_sync2 ? "vkQueueSubmit2" : "vkQueueSubmit", vr); goto cleanup; }
-    VkPresentInfoKHR present = {
-        .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
-        .waitSemaphoreCount = 1,
-        .pWaitSemaphores = &rendered,
-        .swapchainCount = 1,
-        .pSwapchains = &swapchain,
-        .pImageIndices = &image_index,
+    struct frame_context frame = {
+        .device = device,
+        .queue = queue,
+        .swapchain = swapchain,
+        .command_pool = command_pool,
+        .command = command,
+        .acquired = acquired,
+        .rendered = rendered,
+        .images = images,
+        .cmd_pipeline_barrier2 = use_sync2 ? cmd_pipeline_barrier2 : NULL,
+        .queue_submit2 = use_sync2 ? queue_submit2 : NULL,
     };
-    vr = vkQueuePresentKHR(queue, &present);
-    if (vr != VK_SUCCESS && vr != VK_SUBOPTIMAL_KHR) {
-        status = fail_vk("vkQueuePresentKHR", vr); goto cleanup;
+    /* A protocol error arrives asynchronously and surfaces only when a client dispatches
+     * the connection, so the IMMEDIATE run cycles every image many times: Mesa's acquire
+     * then dispatches its queue for buffer releases, and YASL dispatches between frames. */
+    uint32_t frame_count = immediate ? 120 : 1;
+    for (uint32_t i = 0; i < frame_count; i++) {
+        const char *what = "present";
+        vr = present_frame(&frame, (float)i / (float)frame_count, &what);
+        if (vr != VK_SUCCESS) { status = fail_vk(what, vr); goto cleanup; }
+        if (!display_alive(0)) goto cleanup;
     }
-    vr = vkDeviceWaitIdle(device);
-    if (vr != VK_SUCCESS) { status = fail_vk("vkDeviceWaitIdle", vr); goto cleanup; }
-    fprintf(stderr, "vulkan integration: created surface, cleared and presented %ux%u swapchain image (%s)\n",
-            extent.width, extent.height, use_sync2 ? "synchronization2" : "legacy synchronization");
+    if (!display_alive(50)) goto cleanup;
+    fprintf(stderr, "vulkan integration: created surface, cleared and presented %u %ux%u %s image(s) (%s)\n",
+            frame_count, extent.width, extent.height, immediate ? "IMMEDIATE" : "FIFO",
+            use_sync2 ? "synchronization2" : "legacy synchronization");
     status = 0;
 
 cleanup:
     if (device) vkDeviceWaitIdle(device);
-    if (rendered) vkDestroySemaphore(device, rendered, NULL);
+    for (uint32_t i = 0; rendered && i < swap_image_count; i++)
+        if (rendered[i]) vkDestroySemaphore(device, rendered[i], NULL);
+    free(rendered);
+    free(images);
     if (acquired) vkDestroySemaphore(device, acquired, NULL);
     if (command_pool) vkDestroyCommandPool(device, command_pool, NULL);
     if (swapchain) vkDestroySwapchainKHR(device, swapchain, NULL);
@@ -507,8 +590,11 @@ cleanup:
 
 int main(int argc, char **argv)
 {
-    if (argc != 2) {
-        fprintf(stderr, "usage: %s wayland|x11\n", argv[0]);
+    /* The immediate argument creates a tearing surface and presents through an IMMEDIATE
+     * swapchain; exit status 77 reports a surface without that present mode. */
+    bool immediate = argc == 3 && strcmp(argv[2], "immediate") == 0;
+    if (argc != 2 && !immediate) {
+        fprintf(stderr, "usage: %s wayland|x11 [immediate]\n", argv[0]);
         return 2;
     }
     enum yasl_backend backend;
@@ -518,5 +604,5 @@ int main(int argc, char **argv)
         fprintf(stderr, "vulkan integration: unsupported backend '%s'\n", argv[1]);
         return 2;
     }
-    return run_test(backend);
+    return run_test(backend, immediate);
 }

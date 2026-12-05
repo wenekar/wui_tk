@@ -51,7 +51,8 @@ def main():
                         case.pop('WAYLAND_DISPLAY', None)
                         case['XDG_SESSION_TYPE'] = 'x11'
                     cases = [(contract,[backend]), (gl,[backend]),
-                            (vulkan,[backend]), (tablet,['--backend',backend,'--smoke-test']),
+                            (vulkan,[backend]), (vulkan,[backend,'immediate']),
+                            (tablet,['--backend',backend,'--smoke-test']),
                             (notepad,['--smoke-test'])]
                     if backend == 'x11':
                         cases += [(binary, []) for binary in x11_only]
@@ -59,7 +60,12 @@ def main():
                         if binary == '-':
                             continue
                         print('Testing', Path(binary).name, backend, flush=True)
-                        subprocess.run([binary, *args], env=case, check=True, timeout=15)
+                        result = subprocess.run([binary, *args], env=case, timeout=15)
+                        # Exit status 77 reports a missing optional capability.
+                        if result.returncode == 77:
+                            print('Skipped', Path(binary).name, *args, flush=True)
+                        elif result.returncode:
+                            raise subprocess.CalledProcessError(result.returncode, [binary, *args])
                     # hello runs until closed: it must survive its first frames.
                     if hello == '-':
                         continue
