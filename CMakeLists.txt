@@ -631,10 +631,27 @@ target_link_libraries(wui_tk_ui PUBLIC wui_tk::font wui_tk::scene wui_tk::base $
 wui_tk_apply_strict_flags(wui_tk_ui)
 
 # ---------------------------------------------------------------------------
-# 6. host_sdl3 and host_yasl modules
+# 6. host_common, host_sdl3, and host_yasl modules
 # ---------------------------------------------------------------------------
 set(WUI_TK_CORE_DEPS wui_tk::ui wui_tk::render wui_tk::font wui_tk::scene wui_tk::base)
 set(WUI_TK_UMBRELLA_DEPS ${WUI_TK_CORE_DEPS})
+
+# The always-built and exported host_yasl links host_common, and install(EXPORT) rejects a
+# dependency outside the export set, so host_common is built and exported unconditionally.
+add_library(wui_tk_host_common STATIC src/host/pacer.c)
+add_library(wui_tk::host_common ALIAS wui_tk_host_common)
+set_target_properties(wui_tk_host_common PROPERTIES EXPORT_NAME host_common POSITION_INDEPENDENT_CODE ON)
+target_include_directories(wui_tk_host_common
+    PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/include>
+        $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_compile_definitions(wui_tk_host_common PUBLIC ${WUI_TK_PUBLIC_DEFINES})
+wui_tk_apply_strict_flags(wui_tk_host_common)
+list(APPEND WUI_TK_UMBRELLA_DEPS wui_tk::host_common)
 
 if(WUI_TK_ENABLE_HOST_SDL3)
     find_package(SDL3 QUIET)
@@ -663,6 +680,7 @@ if(WUI_TK_ENABLE_HOST_SDL3)
     )
     target_link_libraries(wui_tk_host_sdl3
         PUBLIC ${WUI_TK_CORE_DEPS} ${WUI_TK_SDL3_TARGET}
+        PRIVATE wui_tk::host_common
     )
     if(TARGET wui_tk_vk_headers)
         target_link_libraries(wui_tk_host_sdl3 PRIVATE $<BUILD_INTERFACE:wui_tk_vk_headers>)
@@ -805,6 +823,7 @@ if(WUI_TK_ENABLE_HOST_YASL)
 endif()
 target_link_libraries(wui_tk_host_yasl
     PUBLIC ${WUI_TK_CORE_DEPS} ${WUI_TK_HOST_YASL_DEPS}
+    PRIVATE wui_tk::host_common
 )
 wui_tk_apply_strict_flags(wui_tk_host_yasl)
 list(APPEND WUI_TK_UMBRELLA_DEPS wui_tk::host_yasl)
@@ -814,7 +833,7 @@ if(WUI_TK_ENABLE_HOST_YASL OR WUI_TK_ENABLE_HOST_SDL3)
     add_library(wui_tk::app ALIAS wui_tk_app)
     set_target_properties(wui_tk_app PROPERTIES EXPORT_NAME app POSITION_INDEPENDENT_CODE ON)
     target_include_directories(wui_tk_app PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-    target_link_libraries(wui_tk_app PUBLIC ${WUI_TK_CORE_DEPS})
+    target_link_libraries(wui_tk_app PUBLIC ${WUI_TK_CORE_DEPS} PRIVATE wui_tk::host_common)
     if(WUI_TK_ENABLE_HOST_YASL)
         target_sources(wui_tk_app PRIVATE src/host/yasl/app_window.c)
         target_compile_definitions(wui_tk_app PRIVATE WUI_TK_APP_HAS_YASL=1)
@@ -852,7 +871,7 @@ if(WUI_TK_INSTALL)
         DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/wui_tk"
     )
 
-    set(WUI_TK_EXPORT_TARGETS wui_tk wui_tk_base wui_tk_scene wui_tk_font wui_tk_render wui_tk_ui wui_tk_host_yasl)
+    set(WUI_TK_EXPORT_TARGETS wui_tk wui_tk_base wui_tk_scene wui_tk_font wui_tk_render wui_tk_ui wui_tk_host_common wui_tk_host_yasl)
     if(TARGET wui_tk_app)
         list(APPEND WUI_TK_EXPORT_TARGETS wui_tk_app)
     endif()
@@ -1275,6 +1294,12 @@ if(WUI_TK_BUILD_TESTS)
         NAME wui_tk_dirgraph
         COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/tools/dev/dirgraph.py" "${CMAKE_CURRENT_SOURCE_DIR}"
     )
+
+    add_executable(wui_tk_test_host_pacer tests/host/pacer_test.c)
+    target_include_directories(wui_tk_test_host_pacer PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(wui_tk_test_host_pacer PRIVATE wui_tk::host_common Threads::Threads)
+    wui_tk_apply_test_flags(wui_tk_test_host_pacer)
+    add_test(NAME wui_tk_host_pacer COMMAND wui_tk_test_host_pacer)
 
     add_executable(wui_tk_test_public_c tests/ffi/test_public_c.c)
     target_link_libraries(wui_tk_test_public_c PRIVATE wui_tk::wui_tk)

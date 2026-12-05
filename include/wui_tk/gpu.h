@@ -6,6 +6,7 @@
 #include "wui_tk/color.h"
 #include "wui_tk/font.h"
 #include "wui_tk/handle.h"
+#include "wui_tk/platform.h"
 #include "wui_tk/scene.h"
 #include "wui_tk/str.h"
 #include "wui_tk/types.h"
@@ -145,12 +146,102 @@ typedef struct wui_tk_glyph_atlas_view {
     wui_tk_bytes rgba8_pixels;
 } wui_tk_glyph_atlas_view;
 
+/* Capability bit of wui_tk_gpu_present_info.caps: reports of the present carry presentation
+ * times. */
+#define WUI_TK_GPU_PRESENT_CAP_FEEDBACK  (1u << 0)
+/* Capability bit of wui_tk_gpu_present_info.caps: the renderer can hold the present until
+ * wui_tk_gpu_present_request.target_ns. */
+#define WUI_TK_GPU_PRESENT_CAP_TARGET    (1u << 1)
+/* Capability bit of wui_tk_gpu_present_info.caps: presentation times of the present are not
+ * display times, and its reports carry WUI_TK_HOST_PRESENT_ESTIMATED. */
+#define WUI_TK_GPU_PRESENT_CAP_ESTIMATED (1u << 2)
+
+/* Request bit of wui_tk_gpu_present_request.flags: the renderer reports the present exactly
+ * once through wui_tk_gpu_present_hook.report. */
+#define WUI_TK_GPU_PRESENT_TRACK   (1u << 0)
+/* Request bit of wui_tk_gpu_present_request.flags: show the frame at the refresh nearest to
+ * wui_tk_gpu_present_request.target_ns. */
+#define WUI_TK_GPU_PRESENT_NEAREST (1u << 1)
+
+/* State of a swapchain target that the renderer passes to wui_tk_gpu_present_hook.prepare for
+ * each present. */
+typedef struct wui_tk_gpu_present_info {
+    /* Swapchain generation, which changes whenever the renderer creates a swapchain for the
+     * target. */
+    uint64_t chain;
+    /* Refresh interval in nanoseconds, or the shortest interval under a variable refresh rate;
+     * 0 when unknown. */
+    uint32_t refresh_ns;
+    /* WUI_TK_HOST_PRESENT_FIXED_RATE or WUI_TK_HOST_PRESENT_VARIABLE_RATE, or 0 when the rate
+     * is unknown. */
+    uint32_t rate;
+    /* WUI_TK_GPU_PRESENT_CAP_* bits of the present that the prepare call describes. */
+    uint32_t caps;
+} wui_tk_gpu_present_info;
+
+/* Per-present request that the host writes in wui_tk_gpu_present_hook.prepare. The renderer
+ * zero-initializes the request before each prepare call. */
+typedef struct wui_tk_gpu_present_request {
+    /* Planned display time in the wui_tk_time_now_ns() clock, or 0 to present as soon as
+     * possible. The renderer holds the frame until that time when caps include
+     * WUI_TK_GPU_PRESENT_CAP_TARGET, and echoes the value in the report regardless of caps. */
+    uint64_t target_ns;
+    /* wui_tk_time_now_ns() value when the host started building the frame; echoed in the
+     * report. */
+    uint64_t frame_start_ns;
+    /* Refresh interval estimate of the host in nanoseconds, which the report carries when the
+     * swapchain reports no interval; 0 for none. */
+    uint64_t refresh_hint_ns;
+    /* Opaque host value echoed in the report as info.token. */
+    uint64_t token;
+    /* Opaque host pointer echoed in the report as cookie; the renderer never dereferences it. */
+    void *cookie;
+    /* WUI_TK_GPU_PRESENT_* request bits. */
+    uint32_t flags;
+} wui_tk_gpu_present_request;
+
+/* Outcome of a single tracked present, passed to wui_tk_gpu_present_hook.report. */
+typedef struct wui_tk_gpu_present_report {
+    /* Report for the observer; info.token is the request token. */
+    wui_tk_host_presentation info;
+    /* Request cookie, echoed. */
+    void *cookie;
+    /* Request frame start, echoed. */
+    uint64_t frame_start_ns;
+    /* Request display target, echoed. */
+    uint64_t target_ns;
+    /* Time in nanoseconds that the frame spent waiting for a swapchain image. */
+    uint64_t acquire_wait_ns;
+    /* wui_tk_time_now_ns() value after the present call returned. */
+    uint64_t submit_ns;
+    /* Time when the GPU finished the frame's queue operations, or 0 when unknown. */
+    uint64_t queue_done_ns;
+} wui_tk_gpu_present_report;
+
+/* Callbacks that a window host attaches to a swapchain target. The renderer calls prepare on
+ * the drawing thread right before it queues each present of the target, and calls report
+ * exactly once for each present that prepare marked WUI_TK_GPU_PRESENT_TRACK, on the drawing
+ * thread or on the renderer's presentation feedback thread, at the latest before the target
+ * is destroyed. The callbacks must not call renderer APIs. Keep the struct and userdata alive
+ * until wui_tk_gpu_target_destroy() or wui_tk_framebuffer_history_release() destroys the
+ * target. */
+typedef struct wui_tk_gpu_present_hook {
+    void (*prepare)(void *userdata, const wui_tk_gpu_present_info *info,
+                    wui_tk_gpu_present_request *areq);
+    void (*report)(void *userdata, const wui_tk_gpu_present_report *report);
+    void *userdata;
+} wui_tk_gpu_present_hook;
+
 /* Swapchain presentation target descriptor wrapping a VkSurfaceKHR or CAMetalLayer.
  * Zero-initialized {0} represents an empty descriptor. */
 typedef struct wui_tk_gpu_target_desc {
     void *vk_surface;
     void *metal_layer;
     void *userdata;
+    /* Optional borrowed present hook, read on every frame by wui_tk_renderer_draw_grid() and
+     * stored at creation by wui_tk_gpu_target_create(); NULL disables it. As of 2026-12-05,
+     * every renderer ignores this field and calls no hook callback. */
+    const wui_tk_gpu_present_hook *present;
     uint32_t width;
     uint32_t height;
     uint32_t flags;
@@ -317,9 +408,10 @@ WUI_TK_EXPORT wui_tk_status wui_tk_gpu_target_present(
 
 /* Renders scene onto target, copies the swapchain image as straight-alpha sRGB RGBA8 bytes into
  * out_rgba8 before presenting, and writes the target pixel extent to out_width / out_height.
- * Writes 0 to out_width and out_height on failure. Returns WUI_TK_ERR_IO when the copy fails or
- * the presentation engine did not show the frame, as when the surface is out of date; the next
- * call rebuilds the swapchain. */
+ * Writes 0 to out_width and out_height on failure, and the contents of out_rgba8 are
+ * unspecified on failure. Returns WUI_TK_ERR_IO when the copy fails or the presentation engine
+ * did not show the frame, as when the surface is out of date; the next call rebuilds the
+ * swapchain. */
 WUI_TK_EXPORT wui_tk_status wui_tk_gpu_target_capture(
     wui_tk_gpu_target *target, const wui_tk_scene *scene,
     float dpr, wui_tk_color clear, uint32_t frame_time_ms,
@@ -380,14 +472,16 @@ typedef struct wui_tk_gpu_grid_frame {
  * Returns WUI_TK_GPU_GRID_UNUSED when ctx/drawable cannot present directly on GPU, and
  * WUI_TK_GPU_GRID_DROPPED when the presentation engine did not show the frame, as when no
  * swapchain image was available or the surface is out of date; the next call rebuilds an
- * out-of-date swapchain. */
+ * out-of-date swapchain. After WUI_TK_GPU_GRID_DROPPED, draw the frame again with
+ * frame->repaint set to true. */
 WUI_TK_EXPORT wui_tk_gpu_grid_status wui_tk_gpu_draw_grid_frame(
     wui_tk_gpu_context *ctx, struct wui_tk_framebuffer *fb,
     struct wui_tk_grid_surface *surface, const wui_tk_gpu_grid_frame *frame);
 
 /* Uploads and presents CPU-rendered 0xAARRGGBB pixels from fb->pixels onto fb->drawable.
  * Returns WUI_TK_GPU_GRID_DROPPED when the presentation engine did not show the frame, as when no
- * swapchain image was available or the surface is out of date. */
+ * swapchain image was available or the surface is out of date. After WUI_TK_GPU_GRID_DROPPED,
+ * render and present the whole frame again. */
 WUI_TK_EXPORT wui_tk_gpu_grid_status wui_tk_gpu_present_pixels(
     wui_tk_gpu_context *ctx, struct wui_tk_grid_surface *surface,
     const struct wui_tk_framebuffer *fb, const struct wui_tk_damage *damage);

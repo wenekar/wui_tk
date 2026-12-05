@@ -1,0 +1,819 @@
+/* White-box tests of the host frame pacer: plans per frame kind and rate, phase eligibility,
+ * convergence against a model display, steady hits, ring overflow, concurrent producers, the
+ * storage assertion, and allocation-free operation. On glibc builds without a sanitizer, the
+ * test replaces malloc, calloc, and realloc to count calls. */
+
+#include <stdlib.h>
+
+#include "host/pacer.h"
+#include "wui_tk/host_spi.h"
+
+#include <assert.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <string.h>
+
+/* ThreadSanitizer intercepts pthread_create but not glibc's thrd_create, so POSIX builds use
+ * pthreads for the concurrent producers. */
+#ifdef _WIN32
+#  include <threads.h>
+typedef thrd_t test_thread;
+#else
+#  include <pthread.h>
+typedef pthread_t test_thread;
+#endif
+
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#  define PACER_TEST_SANITIZED 1
+#elif defined(__has_feature)
+#  if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer) || \
+      __has_feature(memory_sanitizer)
+#    define PACER_TEST_SANITIZED 1
+#  endif
+#endif
+
+#if defined(__GLIBC__) && !defined(PACER_TEST_SANITIZED)
+#  define PACER_TEST_COUNTING 1
+
+extern void *__libc_malloc(size_t size);
+extern void *__libc_calloc(size_t count, size_t size);
+extern void *__libc_realloc(void *ptr, size_t size);
+extern void __libc_free(void *ptr);
+
+static _Atomic int g_counting = 0;
+static _Atomic unsigned long g_allocs = 0u;
+
+static void count_alloc(void) {
+    if (atomic_load_explicit(&g_counting, memory_order_relaxed)) {
+        atomic_fetch_add_explicit(&g_allocs, 1u, memory_order_relaxed);
+    }
+}
+
+void *malloc(size_t size) {
+    count_alloc();
+    return __libc_malloc(size);
+}
+
+void *calloc(size_t count, size_t size) {
+    count_alloc();
+    return __libc_calloc(count, size);
+}
+
+void *realloc(void *ptr, size_t size) {
+    count_alloc();
+    return __libc_realloc(ptr, size);
+}
+
+void free(void *ptr) {
+    __libc_free(ptr);
+}
+#endif
+
+_Static_assert(sizeof(wui_tk_pacer_state) <= sizeof(wui_tk_host_pacer),
+               "the pacer state fits the public storage");
+
+#define MS UINT64_C(1000000)
+#define US UINT64_C(1000)
+#define P60 UINT64_C(16666667)
+#define P144 UINT64_C(6944444)
+#define T0 (UINT64_C(1000) * 1000u * MS)
+
+static wui_tk_pacer_state *state(wui_tk_host_pacer *pacer) {
+    return (wui_tk_pacer_state *)(void *)pacer->opaque;
+}
+
+/* A shown sample whose frame took work_ns from start to submission and showed latency_ns after
+ * it finished. */
+static wui_tk_host_pacer_sample shown(uint64_t presented_ns, uint64_t work_ns,
+                                      uint64_t latency_ns, uint32_t refresh_ns, uint32_t flags) {
+    uint64_t end = presented_ns - latency_ns;
+    return (wui_tk_host_pacer_sample){
+        .frame_start_ns = end - work_ns,
+        .submit_ns = end,
+        .presented_ns = presented_ns,
+        .refresh_ns = refresh_ns,
+        .flags = flags,
+    };
+}
+
+static wui_tk_host_frame_plan plan(wui_tk_host_pacer *pacer, uint64_t now_ns, uint32_t kind,
+                                   uint32_t caps) {
+    wui_tk_host_frame_plan out;
+    memset(&out, 0xA5, sizeof(out));
+    wui_tk_host_plan_frame(pacer, now_ns, kind, caps, 0u, &out);
+    assert(out.start_ns >= now_ns);
+    return out;
+}
+
+static bool on_grid(uint64_t t, uint64_t phase, uint64_t refresh) {
+    return t >= phase ? (t - phase) % refresh == 0u : (phase - t) % refresh == 0u;
+}
+
+static void test_storage(void) {
+    wui_tk_host_pacer pacer;
+    assert(_Alignof(wui_tk_pacer_state) <= _Alignof(wui_tk_host_pacer));
+    wui_tk_host_reset_pacer(&pacer, 0u, WUI_TK_HOST_PACER_FIXED_RATE_ONLY | 0x80u);
+    wui_tk_pacer_state *st = state(&pacer);
+    assert(st->flags == WUI_TK_HOST_PACER_FIXED_RATE_ONLY);
+    assert(st->head == 0u && atomic_load(&st->tail) == 0u && atomic_load(&st->dropped) == 0u);
+    for (unsigned int i = 0u; i < WUI_TK_PACER_RING; i++) {
+        assert(atomic_load(&st->slots[i].seq) == i);
+    }
+
+    /* NULL arguments do not crash, and a NULL pacer still yields an immediate plan. */
+    wui_tk_host_reset_pacer(NULL, P60, 0u);
+    wui_tk_host_note_presentation(NULL, NULL);
+    wui_tk_host_note_presentation(&pacer, NULL);
+    wui_tk_host_plan_frame(&pacer, T0, WUI_TK_HOST_FRAME_CONTINUOUS, 0u, 0u, NULL);
+    wui_tk_host_frame_plan p = plan(NULL, T0, WUI_TK_HOST_FRAME_CONTINUOUS,
+                                    WUI_TK_GPU_PRESENT_CAP_TARGET);
+    assert(p.start_ns == T0 && p.target_ns == 0u && p.flags == 0u);
+}
+
+static void test_on_demand_and_unpaced(void) {
+    wui_tk_host_pacer pacer;
+    wui_tk_host_reset_pacer(&pacer, P60, 0u);
+    wui_tk_host_pacer_sample s = shown(T0, 2u * MS, 12u * MS, (uint32_t)P60,
+                                       WUI_TK_HOST_PRESENT_VSYNC | WUI_TK_HOST_PRESENT_FIXED_RATE);
+    wui_tk_host_note_presentation(&pacer, &s);
+
+    uint32_t caps = WUI_TK_GPU_PRESENT_CAP_FEEDBACK | WUI_TK_GPU_PRESENT_CAP_TARGET;
+    wui_tk_host_frame_plan p = plan(&pacer, T0 + 3u * MS, WUI_TK_HOST_FRAME_ON_DEMAND, caps);
+    assert(p.start_ns == T0 + 3u * MS && p.target_ns == 0u && p.flags == 0u);
+    p = plan(&pacer, T0 + 3u * MS, WUI_TK_HOST_FRAME_ON_DEMAND, caps);
+    assert(p.start_ns == T0 + 3u * MS && p.target_ns == 0u);
+    p = plan(&pacer, T0 + 4u * MS, WUI_TK_HOST_FRAME_UNPACED, caps);
+    assert(p.start_ns == T0 + 4u * MS && p.target_ns == 0u && p.flags == 0u);
+    p = plan(&pacer, T0 + 4u * MS, 77u, caps);
+    assert(p.start_ns == T0 + 4u * MS && p.target_ns == 0u && p.flags == 0u);
+    /* The phase sample was consumed even though no plan used it. */
+    assert(state(&pacer)->phase_ns == T0);
+}
+
+static void test_continuous_without_phase(void) {
+    wui_tk_host_pacer pacer;
+    wui_tk_host_reset_pacer(&pacer, P60, 0u);
+    uint32_t caps = WUI_TK_GPU_PRESENT_CAP_TARGET;
+    wui_tk_host_frame_plan p = plan(&pacer, T0, WUI_TK_HOST_FRAME_CONTINUOUS, caps);
+    assert(p.start_ns == T0 && p.target_ns == 0u && p.flags == 0u);
+    /* At most one start per refresh interval: the open loop runs at the host hint. */
+    p = plan(&pacer, T0 + 2u * MS, WUI_TK_HOST_FRAME_CONTINUOUS, caps);
+    assert(p.start_ns == T0 + P60 && p.target_ns == 0u);
+    /* A start within 1 ms of the planning time starts at once. */
+    p = plan(&pacer, T0 + 2u * P60 - 500u * US, WUI_TK_HOST_FRAME_CONTINUOUS, caps);
+    assert(p.start_ns == T0 + 2u * P60 - 500u * US);
+    /* A later host hint replaces the reset hint. */
+    wui_tk_host_frame_plan q;
+    wui_tk_host_plan_frame(&pacer, p.start_ns + 1u * MS, WUI_TK_HOST_FRAME_CONTINUOUS, caps,
+                           P144, &q);
+    assert(q.start_ns == p.start_ns + P144 && q.target_ns == 0u);
+
+    /* Reset hint 0 selects 60 Hz. */
+    wui_tk_host_reset_pacer(&pacer, 0u, 0u);
+    p = plan(&pacer, T0, WUI_TK_HOST_FRAME_CONTINUOUS, caps);
+    p = plan(&pacer, T0 + 1u * MS, WUI_TK_HOST_FRAME_CONTINUOUS, caps);
+    assert(p.start_ns == T0 + P60);
+
+    /* An on-demand frame counts as a start; an unpaced frame does not. */
+    wui_tk_host_reset_pacer(&pacer, P60, 0u);
+    p = plan(&pacer, T0, WUI_TK_HOST_FRAME_UNPACED, caps);
+    p = plan(&pacer, T0 + 1u * MS, WUI_TK_HOST_FRAME_CONTINUOUS, caps);
+    assert(p.start_ns == T0 + 1u * MS);
+    p = plan(&pacer, T0 + 100u * MS, WUI_TK_HOST_FRAME_ON_DEMAND, caps);
+    p = plan(&pacer, T0 + 101u * MS, WUI_TK_HOST_FRAME_CONTINUOUS, caps);
+    assert(p.start_ns == T0 + 100u * MS + P60);
+}
+
+static void test_work_estimate(void) {
+    wui_tk_host_pacer pacer;
+    wui_tk_pacer_state *st = state(&pacer);
+    wui_tk_host_reset_pacer(&pacer, P60, 0u);
+    /* The swapchain image wait (3 ms) does not count as work; the first sample seeds the mean
+     * and half of it as the deviation. */
+    wui_tk_host_pacer_sample s = {
+        .frame_start_ns = T0,
+        .acquire_wait_ns = 3u * MS,
+        .submit_ns = T0 + 5u * MS,
+        .presented_ns = T0 + 10u * MS,
+        .refresh_ns = (uint32_t)P60,
+    };
+    wui_tk_host_note_presentation(&pacer, &s);
+    (void)plan(&pacer, T0 + 10u * MS, WUI_TK_HOST_FRAME_ON_DEMAND, 0u);
+    assert(st->work_mean_ns == (int64_t)(2u * MS) && st->work_dev_ns == (int64_t)(1u * MS));
+    /* GPU completion, when known, ends the work instead of the submission: 6 ms of work moves
+     * the mean by 1/8 and the deviation by 1/4 of their errors. */
+    s = (wui_tk_host_pacer_sample){
+        .frame_start_ns = T0 + 20u * MS,
+        .submit_ns = T0 + 25u * MS,
+        .queue_done_ns = T0 + 26u * MS,
+        .presented_ns = T0 + 30u * MS,
+        .refresh_ns = (uint32_t)P60,
+    };
+    wui_tk_host_note_presentation(&pacer, &s);
+    (void)plan(&pacer, T0 + 30u * MS, WUI_TK_HOST_FRAME_ON_DEMAND, 0u);
+    assert(st->work_mean_ns == (int64_t)(2500u * US));
+    assert(st->work_dev_ns == (int64_t)(1750u * US));
+    /* A stalled frame counts as at most 100 ms of work. */
+    wui_tk_host_reset_pacer(&pacer, P60, 0u);
+    s = (wui_tk_host_pacer_sample){
+        .frame_start_ns = T0,
+        .submit_ns = T0 + 1000u * MS,
+        .presented_ns = T0 + 1010u * MS,
+        .refresh_ns = (uint32_t)P60,
+    };
+    wui_tk_host_note_presentation(&pacer, &s);
+    (void)plan(&pacer, T0 + 1010u * MS, WUI_TK_HOST_FRAME_ON_DEMAND, 0u);
+    assert(st->work_mean_ns == (int64_t)(100u * MS));
+    /* A sample without a frame start, or with a wait longer than the frame, feeds no work. */
+    wui_tk_host_reset_pacer(&pacer, P60, 0u);
+    s.frame_start_ns = 0u;
+    wui_tk_host_note_presentation(&pacer, &s);
+    s.frame_start_ns = T0;
+    s.acquire_wait_ns = 2000u * MS;
+    wui_tk_host_note_presentation(&pacer, &s);
+    (void)plan(&pacer, T0 + 1010u * MS, WUI_TK_HOST_FRAME_ON_DEMAND, 0u);
+    assert(!st->work_known && st->head == 2u && st->phase_ns == T0 + 1010u * MS);
+}
+
+static void test_fixed_grid(uint32_t rate_flag) {
+    wui_tk_host_pacer pacer;
+    wui_tk_host_reset_pacer(&pacer, P60, 0u);
+    /* Work 2 ms: the first sample estimates 2 ms + 3 * 1 ms = 5 ms. Latency 12 ms exceeds the
+     * initial allowance P/2, so the allowance stays P/2 and the lead is 13.333333 ms. */
+    wui_tk_host_pacer_sample s = shown(T0, 2u * MS, 12u * MS, (uint32_t)P60,
+                                       WUI_TK_HOST_PRESENT_VSYNC | rate_flag);
+    wui_tk_host_note_presentation(&pacer, &s);
+    uint64_t lead = 5u * MS + P60 / 2u;
+    uint32_t caps = WUI_TK_GPU_PRESENT_CAP_FEEDBACK | WUI_TK_GPU_PRESENT_CAP_TARGET;
+
+    wui_tk_host_frame_plan p = plan(&pacer, T0 + 3u * MS, WUI_TK_HOST_FRAME_CONTINUOUS, caps);
+    assert(p.target_ns == T0 + P60);
+    assert(p.flags == WUI_TK_GPU_PRESENT_NEAREST);
+    /* target - lead is 0.33 ms after now, so the frame starts at once. */
+    assert(p.start_ns == T0 + 3u * MS);
+
+    /* The next frame targets the next refresh and starts lead before it. */
+    p = plan(&pacer, T0 + 5u * MS, WUI_TK_HOST_FRAME_CONTINUOUS, caps);
+    assert(p.target_ns == T0 + 2u * P60);
+    assert(p.start_ns == T0 + 2u * P60 - lead);
+    assert(p.flags == WUI_TK_GPU_PRESENT_NEAREST);
+
+    /* Without a target capability the target is informational and carries no NEAREST. */
+    p = plan(&pacer, T0 + 2u * P60, WUI_TK_HOST_FRAME_CONTINUOUS, WUI_TK_GPU_PRESENT_CAP_FEEDBACK);
+    assert(p.target_ns == T0 + 3u * P60 && p.flags == 0u);
+    assert(on_grid(p.target_ns, T0, P60));
+
+    /* A phase sample from a slightly earlier grid does not skip a refresh. */
+    s = shown(T0 + 3u * P60 - 200u * US, 2u * MS, 12u * MS, (uint32_t)P60,
+              WUI_TK_HOST_PRESENT_VSYNC | rate_flag);
+    wui_tk_host_note_presentation(&pacer, &s);
+    p = plan(&pacer, T0 + 3u * P60 - 13u * MS, WUI_TK_HOST_FRAME_CONTINUOUS, caps);
+    assert(p.target_ns == T0 + 4u * P60 - 200u * US);
+}
+
+static void test_variable(void) {
+    wui_tk_host_pacer pacer;
+    wui_tk_host_reset_pacer(&pacer, P60, 0u);
+    wui_tk_host_pacer_sample s = shown(T0, 2u * MS, 10u * MS, (uint32_t)P144,
+                                       WUI_TK_HOST_PRESENT_VARIABLE_RATE);
+    wui_tk_host_note_presentation(&pacer, &s);
+    uint64_t lead = 5u * MS + P144 / 2u;
+    uint32_t caps = WUI_TK_GPU_PRESENT_CAP_FEEDBACK | WUI_TK_GPU_PRESENT_CAP_TARGET;
+
+    /* As soon as the frame is ready: now + lead, after the shortest interval since the last
+     * present, without NEAREST. */
+    wui_tk_host_frame_plan p = plan(&pacer, T0 + 1u * MS, WUI_TK_HOST_FRAME_CONTINUOUS, caps);
+    assert(p.flags == 0u);
+    assert(p.target_ns == T0 + 1u * MS + lead);
+    assert(p.start_ns == T0 + 1u * MS);
+
+    /* The previous target plus the shortest interval bounds the next target. */
+    uint64_t first = p.target_ns;
+    p = plan(&pacer, T0 + 2u * MS, WUI_TK_HOST_FRAME_CONTINUOUS, caps);
+    assert(p.target_ns == first + P144);
+    assert(p.start_ns == first + P144 - lead);
+
+    /* Planning long after the last present: now + lead dominates. */
+    p = plan(&pacer, T0 + 300u * MS, WUI_TK_HOST_FRAME_CONTINUOUS, caps);
+    assert(p.target_ns == T0 + 300u * MS + lead && p.start_ns == T0 + 300u * MS);
+}
+
+static void test_estimated(void) {
+    uint32_t caps = WUI_TK_GPU_PRESENT_CAP_FEEDBACK | WUI_TK_GPU_PRESENT_CAP_TARGET;
+    wui_tk_host_pacer pacer;
+    wui_tk_host_pacer_sample s = shown(T0, 2u * MS, 12u * MS, (uint32_t)P60,
+                                       WUI_TK_HOST_PRESENT_ESTIMATED);
+
+    /* ESTIMATED samples give no phase without FIXED_RATE_ONLY, but still feed the work time. */
+    wui_tk_host_reset_pacer(&pacer, P60, 0u);
+    wui_tk_host_note_presentation(&pacer, &s);
+    wui_tk_host_frame_plan p = plan(&pacer, T0 + 3u * MS, WUI_TK_HOST_FRAME_CONTINUOUS, caps);
+    assert(p.target_ns == 0u && p.flags == 0u);
+    assert(state(&pacer)->work_known && state(&pacer)->phase_ns == 0u);
+    assert(!state(&pacer)->allow_known);
+
+    /* With FIXED_RATE_ONLY, ESTIMATED samples give the grid phase. */
+    wui_tk_host_reset_pacer(&pacer, P60, WUI_TK_HOST_PACER_FIXED_RATE_ONLY);
+    wui_tk_host_note_presentation(&pacer, &s);
+    p = plan(&pacer, T0 + 3u * MS, WUI_TK_HOST_FRAME_CONTINUOUS, caps);
+    assert(p.target_ns == T0 + P60 && p.flags == WUI_TK_GPU_PRESENT_NEAREST);
+}
+
+/* X11: Mesa reports refreshInterval UINT64_MAX, which a renderer reports as VARIABLE_RATE with
+ * the refreshDuration interval; a fixed-rate-only pacer plans a FIXED grid at that interval. */
+static void test_x11_fixed_rate_only(void) {
+    uint32_t caps = WUI_TK_GPU_PRESENT_CAP_FEEDBACK | WUI_TK_GPU_PRESENT_CAP_TARGET;
+    wui_tk_host_pacer pacer;
+    wui_tk_host_reset_pacer(&pacer, P60, WUI_TK_HOST_PACER_FIXED_RATE_ONLY);
+    for (uint64_t i = 0u; i < 4u; i++) {
+        wui_tk_host_pacer_sample s = shown(T0 + i * P144, 2u * MS, 5u * MS, (uint32_t)P144,
+                                           WUI_TK_HOST_PRESENT_VARIABLE_RATE |
+                                               WUI_TK_HOST_PRESENT_ESTIMATED);
+        wui_tk_host_note_presentation(&pacer, &s);
+    }
+    wui_tk_host_frame_plan p = plan(&pacer, T0 + 3u * P144 + 1u * MS,
+                                    WUI_TK_HOST_FRAME_CONTINUOUS, caps);
+    assert(!state(&pacer)->variable);
+    assert(p.flags == WUI_TK_GPU_PRESENT_NEAREST);
+    assert(on_grid(p.target_ns, T0, P144));
+    assert(p.target_ns > T0 + 3u * P144 + 1u * MS);
+
+    /* The same samples without FIXED_RATE_ONLY give no phase (ESTIMATED). */
+    wui_tk_host_reset_pacer(&pacer, P60, 0u);
+    for (uint64_t i = 0u; i < 4u; i++) {
+        wui_tk_host_pacer_sample s = shown(T0 + i * P144, 2u * MS, 5u * MS, (uint32_t)P144,
+                                           WUI_TK_HOST_PRESENT_VARIABLE_RATE |
+                                               WUI_TK_HOST_PRESENT_ESTIMATED);
+        wui_tk_host_note_presentation(&pacer, &s);
+    }
+    p = plan(&pacer, T0 + 3u * P144 + 1u * MS, WUI_TK_HOST_FRAME_CONTINUOUS, caps);
+    assert(p.target_ns == 0u);
+}
+
+static void test_stale_and_discarded(void) {
+    uint32_t caps = WUI_TK_GPU_PRESENT_CAP_FEEDBACK | WUI_TK_GPU_PRESENT_CAP_TARGET;
+    wui_tk_host_pacer pacer;
+    wui_tk_host_reset_pacer(&pacer, P60, 0u);
+    wui_tk_host_pacer_sample s = shown(T0, 2u * MS, 12u * MS, (uint32_t)P60, 0u);
+    wui_tk_host_note_presentation(&pacer, &s);
+    /* Within 500 ms the phase holds; UNKNOWN rate plans like FIXED. */
+    wui_tk_host_frame_plan p = plan(&pacer, T0 + 400u * MS, WUI_TK_HOST_FRAME_CONTINUOUS, caps);
+    assert(p.target_ns != 0u && on_grid(p.target_ns, T0, P60));
+    assert(p.flags == WUI_TK_GPU_PRESENT_NEAREST);
+    /* After 500 ms the phase is stale and the plan runs open loop. */
+    p = plan(&pacer, T0 + 600u * MS, WUI_TK_HOST_FRAME_CONTINUOUS, caps);
+    assert(p.target_ns == 0u && p.flags == 0u);
+
+    /* A late sample of an older frame does not move the phase back. */
+    wui_tk_host_reset_pacer(&pacer, P60, 0u);
+    wui_tk_host_pacer_sample newer = shown(T0 + 2u * P60, 2u * MS, 12u * MS, (uint32_t)P60, 0u);
+    wui_tk_host_pacer_sample older = shown(T0 + 1u * P60 + 3u * MS, 2u * MS, 12u * MS,
+                                           (uint32_t)P144, WUI_TK_HOST_PRESENT_VARIABLE_RATE);
+    wui_tk_host_note_presentation(&pacer, &newer);
+    wui_tk_host_note_presentation(&pacer, &older);
+    p = plan(&pacer, T0 + 2u * P60 + 1u * MS, WUI_TK_HOST_FRAME_ON_DEMAND, caps);
+    assert(state(&pacer)->phase_ns == T0 + 2u * P60);
+    assert(state(&pacer)->phase_refresh_ns == P60 && !state(&pacer)->variable);
+
+    /* Discarded and untracked samples give no phase and feed no estimator. */
+    wui_tk_host_reset_pacer(&pacer, P60, 0u);
+    wui_tk_host_pacer_sample dropped = s;
+    dropped.presented_ns = 0u;
+    wui_tk_host_note_presentation(&pacer, &dropped);
+    wui_tk_host_pacer_sample untracked = s;
+    untracked.flags = WUI_TK_HOST_PRESENT_UNTRACKED;
+    wui_tk_host_note_presentation(&pacer, &untracked);
+    p = plan(&pacer, T0 + 3u * MS, WUI_TK_HOST_FRAME_CONTINUOUS, caps);
+    assert(p.target_ns == 0u);
+    assert(!state(&pacer)->work_known && !state(&pacer)->allow_known);
+    assert(state(&pacer)->head == 2u);
+
+    /* A sample without a refresh interval uses the host hint for its phase. */
+    wui_tk_host_reset_pacer(&pacer, 0u, 0u);
+    s.refresh_ns = 0u;
+    wui_tk_host_note_presentation(&pacer, &s);
+    p = plan(&pacer, T0 + 3u * MS, WUI_TK_HOST_FRAME_CONTINUOUS, caps);
+    assert(p.target_ns == 0u);
+    wui_tk_host_note_presentation(&pacer, &s);
+    wui_tk_host_plan_frame(&pacer, T0 + 3u * MS, WUI_TK_HOST_FRAME_CONTINUOUS, caps, P60, &p);
+    assert(p.target_ns == T0 + P60);
+}
+
+/* Notes sample and drains it with an on-demand plan at the sample's presentation time. */
+static void feed(wui_tk_host_pacer *pacer, const wui_tk_host_pacer_sample *sample) {
+    wui_tk_host_note_presentation(pacer, sample);
+    (void)plan(pacer, sample->presented_ns, WUI_TK_HOST_FRAME_ON_DEMAND, 0u);
+}
+
+/* A sample of a frame that targeted target_ns, finished at end_ns, and showed at presented_ns. */
+static wui_tk_host_pacer_sample targeted(uint64_t target_ns, uint64_t end_ns,
+                                         uint64_t presented_ns, uint32_t refresh_ns,
+                                         uint32_t flags) {
+    return (wui_tk_host_pacer_sample){
+        .frame_start_ns = end_ns - 2u * MS,
+        .submit_ns = end_ns,
+        .presented_ns = presented_ns,
+        .target_ns = target_ns,
+        .refresh_ns = refresh_ns,
+        .flags = flags,
+    };
+}
+
+static void test_allowance_rules(void) {
+    wui_tk_host_pacer pacer;
+    wui_tk_pacer_state *st = state(&pacer);
+    uint32_t fixed = WUI_TK_HOST_PRESENT_FIXED_RATE;
+    uint32_t variable = WUI_TK_HOST_PRESENT_VARIABLE_RATE;
+
+    /* FIXED: a frame shown more than P/2 after its target missed; the allowance exceeded
+     * target - end (9 ms) and rises to that bound plus max(P/16, 0.25 ms). */
+    wui_tk_host_reset_pacer(&pacer, P60, 0u);
+    wui_tk_host_pacer_sample s = shown(T0, 2u * MS, 12u * MS, (uint32_t)P60, fixed);
+    feed(&pacer, &s);
+    assert(st->allow_known && st->allow_ns == (int64_t)(P60 / 2u));
+    uint64_t target = T0 + 2u * P60;
+    s = targeted(target, target - 9u * MS, target + P60, (uint32_t)P60, fixed);
+    feed(&pacer, &s);
+    assert(st->allow_ns == (int64_t)(9u * MS + P60 / 16u));
+    assert(st->hits == 0u && st->last_miss_ns == target + P60);
+    /* A frame shown P/2 after its target still hit. */
+    target += 2u * P60;
+    s = targeted(target, target - 12u * MS, target + P60 / 2u, (uint32_t)P60, fixed);
+    feed(&pacer, &s);
+    assert(st->hits == 1u && st->allow_ns == (int64_t)(9u * MS + P60 / 16u));
+    /* A frame that finished after its target missed because of its work, not the allowance. */
+    target += 2u * P60;
+    s = targeted(target, target + 1u * MS, target + P60, (uint32_t)P60, fixed);
+    feed(&pacer, &s);
+    assert(st->hits == 0u && st->allow_ns == (int64_t)(9u * MS + P60 / 16u));
+    /* The allowance never exceeds the refresh interval. */
+    target += 4u * P60;
+    s = targeted(target, target - 30u * MS, target + P60, (uint32_t)P60, fixed);
+    feed(&pacer, &s);
+    assert(st->allow_ns == (int64_t)P60);
+
+    /* VARIABLE: late means more than max(1 ms, P/8) after the target, and the allowance exceeded
+     * presented - end, because the display refreshed when the frame was ready. */
+    wui_tk_host_reset_pacer(&pacer, P60, 0u);
+    s = shown(T0, 2u * MS, 10u * MS, (uint32_t)P144, variable);
+    feed(&pacer, &s);
+    assert(st->variable && st->allow_ns == (int64_t)(P144 / 2u));
+    target = T0 + 3u * P144;
+    s = targeted(target, target - 3u * MS, target + 900u * US, (uint32_t)P144, variable);
+    feed(&pacer, &s);
+    assert(st->hits == 1u && st->allow_ns == (int64_t)(P144 / 2u));
+    target += 2u * P144;
+    s = targeted(target, target - 3u * MS, target + 2u * MS, (uint32_t)P144, variable);
+    feed(&pacer, &s);
+    assert(st->hits == 0u && st->allow_ns == (int64_t)(5u * MS + P144 / 16u));
+
+    /* Every shown sample bounds the allowance by the smallest presented - end of the last 1 to
+     * 2 s plus 0.25 ms. */
+    wui_tk_host_reset_pacer(&pacer, P60, 0u);
+    s = shown(T0, 2u * MS, 3u * MS, (uint32_t)P60, fixed);
+    feed(&pacer, &s);
+    assert(st->allow_ns == (int64_t)(3u * MS + 250u * US));
+    s = shown(T0 + 500u * MS, 2u * MS, 6u * MS, (uint32_t)P60, fixed);
+    feed(&pacer, &s);
+    assert(st->latch_min_ns == 3u * MS);
+    /* A sample 2 s after the first bucket drops both old buckets. */
+    s = shown(T0 + 2100u * MS, 2u * MS, 7u * MS, (uint32_t)P60, fixed);
+    feed(&pacer, &s);
+    assert(st->latch_min_ns == 7u * MS && st->latch_prev_min_ns == UINT64_MAX);
+    assert(st->allow_ns == (int64_t)(3u * MS + 250u * US));
+
+    /* Probing: 240 hits with the last miss at least 8 s ago lower the allowance by
+     * max(A/16, 0.1 ms) down to 0.5 ms, and never raise an allowance below 0.5 ms. */
+    wui_tk_host_reset_pacer(&pacer, P60, 0u);
+    s = shown(T0, 2u * MS, 300u * US, (uint32_t)P60, fixed);
+    feed(&pacer, &s);
+    assert(st->allow_ns == (int64_t)(550u * US));
+    uint64_t t = T0;
+    for (unsigned i = 0u; i < 240u; i++) {
+        t += P60;
+        s = targeted(t, t - 5u * MS, t, (uint32_t)P60, fixed);
+        feed(&pacer, &s);
+    }
+    assert(st->allow_ns == (int64_t)(500u * US) && st->hits == 0u);
+    for (unsigned i = 0u; i < 240u; i++) {
+        t += P60;
+        s = targeted(t, t - 5u * MS, t, (uint32_t)P60, fixed);
+        feed(&pacer, &s);
+    }
+    assert(st->allow_ns == (int64_t)(500u * US));
+    s = shown(t + P60, 2u * MS, 0u, (uint32_t)P60, fixed);
+    feed(&pacer, &s);
+    assert(st->allow_ns == (int64_t)(250u * US));
+    t += P60;
+    for (unsigned i = 0u; i < 240u; i++) {
+        t += P60;
+        s = targeted(t, t - 5u * MS, t, (uint32_t)P60, fixed);
+        feed(&pacer, &s);
+    }
+    assert(st->allow_ns == (int64_t)(250u * US));
+
+    /* After a miss, probing waits until 8 s passed, even after 240 hits. */
+    wui_tk_host_reset_pacer(&pacer, P60, 0u);
+    t = T0;
+    s = targeted(t, t - 4u * MS, t + P60, (uint32_t)P60, fixed);
+    feed(&pacer, &s);
+    int64_t raised = st->allow_ns;
+    assert(raised == (int64_t)(P60 / 2u));
+    uint64_t miss_at = t + P60;
+    t = miss_at;
+    unsigned hits = 0u;
+    while (t + P60 < miss_at + 8000u * MS) {
+        t += P60;
+        s = targeted(t, t - 12u * MS, t, (uint32_t)P60, fixed);
+        feed(&pacer, &s);
+        hits++;
+    }
+    assert(hits > 240u && st->hits == hits && st->allow_ns == raised);
+    t += P60;
+    s = targeted(t, t - 12u * MS, t, (uint32_t)P60, fixed);
+    feed(&pacer, &s);
+    assert(st->hits == 0u && st->allow_ns == raised - raised / 16);
+}
+
+/* A display with a refresh grid at phase + k * refresh that latches a frame only when the frame
+ * finished at least allowance before the refresh, and holds a frame until its target. */
+typedef struct model {
+    uint64_t phase;
+    uint64_t refresh;
+    uint64_t allowance;
+    uint64_t work;
+    wui_tk_host_pacer_sample pending[64];
+    size_t head, count;
+} model;
+
+static uint64_t grid_at_or_after_test(uint64_t phase, uint64_t refresh, uint64_t at) {
+    if (at <= phase) {
+        return phase - ((phase - at) / refresh) * refresh;
+    }
+    return phase + ((at - phase + refresh - 1u) / refresh) * refresh;
+}
+
+static uint64_t model_show(const model *m, uint64_t end, uint64_t target) {
+    uint64_t at = end + m->allowance;
+    if (target > at) {
+        at = target;
+    }
+    return grid_at_or_after_test(m->phase, m->refresh, at);
+}
+
+typedef struct run_stats {
+    unsigned misses_total;
+    unsigned misses_after_warmup;
+    unsigned targeted;
+    uint64_t lead_first;
+    uint64_t lead_last;
+    uint64_t lead_max_after_warmup;
+    bool lead_grew_after_warmup;
+} run_stats;
+
+static run_stats run_model(model *m, wui_tk_host_pacer *pacer, unsigned frames, unsigned warmup,
+                           uint32_t caps) {
+    run_stats rs = {0};
+    uint64_t now = m->phase + 3u * MS;
+    uint64_t prev_lead = 0u;
+    for (unsigned f = 0u; f < frames; f++) {
+        while (m->count > 0u && m->pending[m->head % 64u].presented_ns <= now) {
+            wui_tk_host_note_presentation(pacer, &m->pending[m->head % 64u]);
+            m->head++;
+            m->count--;
+        }
+        wui_tk_host_frame_plan p;
+        wui_tk_host_plan_frame(pacer, now, WUI_TK_HOST_FRAME_CONTINUOUS, caps, m->refresh, &p);
+        assert(p.start_ns >= now);
+        uint64_t start = p.start_ns;
+        uint64_t end = start + m->work;
+        uint64_t presented = model_show(m, end, p.target_ns);
+        if (p.target_ns != 0u) {
+            uint64_t lead = p.target_ns - p.start_ns;
+            if (rs.targeted == 0u) {
+                rs.lead_first = lead;
+            }
+            rs.targeted++;
+            rs.lead_last = lead;
+            bool miss = presented > p.target_ns + m->refresh / 2u;
+            rs.misses_total += miss ? 1u : 0u;
+            if (f >= warmup) {
+                rs.misses_after_warmup += miss ? 1u : 0u;
+                if (prev_lead != 0u && lead > prev_lead) {
+                    rs.lead_grew_after_warmup = true;
+                }
+                if (lead > rs.lead_max_after_warmup) {
+                    rs.lead_max_after_warmup = lead;
+                }
+            }
+            prev_lead = lead;
+        }
+        assert(m->count < 64u);
+        m->pending[(m->head + m->count) % 64u] = (wui_tk_host_pacer_sample){
+            .frame_start_ns = start,
+            .submit_ns = end,
+            .queue_done_ns = end,
+            .presented_ns = presented,
+            .target_ns = p.target_ns,
+            .refresh_ns = (uint32_t)m->refresh,
+            .flags = WUI_TK_HOST_PRESENT_VSYNC | WUI_TK_HOST_PRESENT_FIXED_RATE,
+        };
+        m->count++;
+        now = end;
+    }
+    return rs;
+}
+
+static void test_convergence(void) {
+    uint32_t caps = WUI_TK_GPU_PRESENT_CAP_FEEDBACK | WUI_TK_GPU_PRESENT_CAP_TARGET;
+    /* The true allowance (10 ms) exceeds the initial P/2, so early frames miss until the misses
+     * raise the allowance. A miss raises the allowance to the exceeded bound, which is below
+     * the true allowance, plus one margin of max(P/16, 0.25 ms); a downward probe after 8 s
+     * without a miss lowers it by at most a sixteenth. */
+    model m = { .phase = T0, .refresh = P60, .allowance = 10u * MS, .work = 3u * MS };
+    uint64_t margin = P60 / 16u;
+    wui_tk_host_pacer pacer;
+    wui_tk_host_reset_pacer(&pacer, P60, 0u);
+    run_stats rs = run_model(&m, &pacer, 500u, 100u, caps);
+    wui_tk_pacer_state *st = state(&pacer);
+    printf("convergence: targeted=%u misses=%u after-warmup=%u lead first=%llu last=%llu "
+           "max-after-warmup=%llu allow=%lld\n",
+           rs.targeted, rs.misses_total, rs.misses_after_warmup,
+           (unsigned long long)rs.lead_first, (unsigned long long)rs.lead_last,
+           (unsigned long long)rs.lead_max_after_warmup, (long long)st->allow_ns);
+    assert(rs.targeted >= 490u);
+    assert(rs.misses_total > 0u);
+    /* Miss rate below 1 % after warm-up. */
+    assert(rs.misses_after_warmup * 100u < 400u);
+    /* The lead converges to the work time plus the allowance and never runs away: it stays
+     * within one miss margin above the true allowance. */
+    assert(rs.lead_max_after_warmup <= m.work + m.allowance + margin + 50u * US);
+    assert(rs.lead_last >= m.work + m.allowance - m.allowance / 16u);
+    assert(st->allow_ns <= (int64_t)(m.allowance + margin));
+    assert(st->work_mean_ns == (int64_t)m.work && st->work_dev_ns < (int64_t)(10u * US));
+}
+
+static void test_steady_hits(void) {
+    uint32_t caps = WUI_TK_GPU_PRESENT_CAP_FEEDBACK | WUI_TK_GPU_PRESENT_CAP_TARGET;
+    /* The true allowance (1 ms) is far below the initial P/2, so every frame hits; 1000 hits
+     * never lengthen the lead, and probing after 240 hits shortens it. */
+    model m = { .phase = T0, .refresh = P60, .allowance = 1u * MS, .work = 2u * MS };
+    wui_tk_host_pacer pacer;
+    wui_tk_host_reset_pacer(&pacer, P60, 0u);
+    run_stats rs = run_model(&m, &pacer, 1000u, 0u, caps);
+    printf("steady: targeted=%u misses=%u lead first=%llu last=%llu allow=%lld\n",
+           rs.targeted, rs.misses_total, (unsigned long long)rs.lead_first,
+           (unsigned long long)rs.lead_last, (long long)state(&pacer)->allow_ns);
+    assert(rs.targeted >= 990u);
+    assert(rs.misses_total == 0u);
+    assert(!rs.lead_grew_after_warmup);
+    assert(rs.lead_last < rs.lead_first);
+    assert(state(&pacer)->allow_ns < (int64_t)(P60 / 2u));
+}
+
+static void test_ring_overflow(void) {
+    wui_tk_host_pacer pacer;
+    wui_tk_host_reset_pacer(&pacer, P60, 0u);
+    for (uint64_t i = 0u; i < WUI_TK_PACER_RING + 1u; i++) {
+        wui_tk_host_pacer_sample s = shown(T0 + i * P60, 2u * MS, 5u * MS, (uint32_t)P60,
+                                           WUI_TK_HOST_PRESENT_FIXED_RATE);
+        wui_tk_host_note_presentation(&pacer, &s);
+    }
+    wui_tk_pacer_state *st = state(&pacer);
+    assert(atomic_load(&st->dropped) == 1u);
+    assert(atomic_load(&st->tail) == WUI_TK_PACER_RING);
+    wui_tk_host_frame_plan p = plan(&pacer, T0 + 16u * P60, WUI_TK_HOST_FRAME_ON_DEMAND, 0u);
+    (void)p;
+    /* The 17th sample, the newest, was dropped: the phase is the 16th. */
+    assert(st->head == WUI_TK_PACER_RING);
+    assert(st->phase_ns == T0 + (WUI_TK_PACER_RING - 1u) * P60);
+    /* The ring accepts samples again after the drain. */
+    wui_tk_host_pacer_sample s = shown(T0 + 20u * P60, 2u * MS, 5u * MS, (uint32_t)P60, 0u);
+    wui_tk_host_note_presentation(&pacer, &s);
+    p = plan(&pacer, T0 + 20u * P60, WUI_TK_HOST_FRAME_ON_DEMAND, 0u);
+    assert(st->head == WUI_TK_PACER_RING + 1u && st->phase_ns == T0 + 20u * P60);
+    assert(atomic_load(&st->dropped) == 1u);
+}
+
+enum { PRODUCERS = 4, PER_PRODUCER = 20000 };
+
+typedef struct producer_arg {
+    wui_tk_host_pacer *pacer;
+    unsigned id;
+    atomic_int *done;
+} producer_arg;
+
+static void produce(producer_arg *pa) {
+    for (unsigned i = 0u; i < PER_PRODUCER; i++) {
+        uint64_t t = T0 + ((uint64_t)i * PRODUCERS + pa->id) * US;
+        wui_tk_host_pacer_sample s = shown(t, 2u * MS, 5u * MS, (uint32_t)P60,
+                                           WUI_TK_HOST_PRESENT_FIXED_RATE);
+        wui_tk_host_note_presentation(pa->pacer, &s);
+    }
+    atomic_fetch_add(pa->done, 1);
+}
+
+#ifdef _WIN32
+static int producer(void *arg) {
+    produce(arg);
+    return 0;
+}
+
+static bool thread_start(test_thread *thread, producer_arg *arg) {
+    return thrd_create(thread, producer, arg) == thrd_success;
+}
+
+static bool thread_join(test_thread thread) {
+    return thrd_join(thread, NULL) == thrd_success;
+}
+#else
+static void *producer(void *arg) {
+    produce(arg);
+    return NULL;
+}
+
+static bool thread_start(test_thread *thread, producer_arg *arg) {
+    return pthread_create(thread, NULL, producer, arg) == 0;
+}
+
+static bool thread_join(test_thread thread) {
+    return pthread_join(thread, NULL) == 0;
+}
+#endif
+
+static void test_concurrent_producers(void) {
+    static wui_tk_host_pacer pacer;
+    wui_tk_host_reset_pacer(&pacer, P60, 0u);
+    atomic_int done = 0;
+    test_thread threads[PRODUCERS];
+    producer_arg args[PRODUCERS];
+    for (unsigned i = 0u; i < PRODUCERS; i++) {
+        args[i] = (producer_arg){ .pacer = &pacer, .id = i, .done = &done };
+        assert(thread_start(&threads[i], &args[i]));
+    }
+    uint64_t now = T0;
+    while (atomic_load(&done) < PRODUCERS) {
+        wui_tk_host_frame_plan p;
+        wui_tk_host_plan_frame(&pacer, now, WUI_TK_HOST_FRAME_CONTINUOUS,
+                               WUI_TK_GPU_PRESENT_CAP_TARGET, 0u, &p);
+        now += 100u * US;
+    }
+    for (unsigned i = 0u; i < PRODUCERS; i++) {
+        assert(thread_join(threads[i]));
+    }
+    wui_tk_pacer_state *st = state(&pacer);
+    while (st->head != atomic_load(&st->tail)) {
+        wui_tk_host_frame_plan p;
+        wui_tk_host_plan_frame(&pacer, now, WUI_TK_HOST_FRAME_ON_DEMAND, 0u, 0u, &p);
+    }
+    unsigned dropped = atomic_load(&st->dropped);
+    printf("concurrent: consumed=%u dropped=%u\n", st->head, dropped);
+    assert(st->head + dropped == PRODUCERS * PER_PRODUCER);
+    assert(st->head > 0u);
+}
+
+static void test_no_allocation(void) {
+    wui_tk_host_pacer pacer;
+#ifdef PACER_TEST_COUNTING
+    atomic_store(&g_allocs, 0u);
+    atomic_store(&g_counting, 1);
+#endif
+    wui_tk_host_reset_pacer(&pacer, P60, 0u);
+    model m = { .phase = T0, .refresh = P60, .allowance = 4u * MS, .work = 3u * MS };
+    run_stats rs = run_model(&m, &pacer, 200u, 0u, WUI_TK_GPU_PRESENT_CAP_TARGET);
+    for (unsigned i = 0u; i < 3u * WUI_TK_PACER_RING; i++) {
+        wui_tk_host_pacer_sample s = shown(T0 + i * P60, 2u * MS, 5u * MS, (uint32_t)P60, 0u);
+        wui_tk_host_note_presentation(&pacer, &s);
+    }
+    wui_tk_host_frame_plan p = plan(&pacer, T0 + 64u * P60, WUI_TK_HOST_FRAME_UNPACED, 0u);
+#ifdef PACER_TEST_COUNTING
+    atomic_store(&g_counting, 0);
+    unsigned long allocs = atomic_load(&g_allocs);
+    printf("no-allocation: %lu allocations\n", allocs);
+    assert(allocs == 0u);
+#else
+    printf("no-allocation: counting unavailable in this build\n");
+#endif
+    assert(rs.targeted > 0u && p.target_ns == 0u);
+}
+
+int main(void) {
+    test_storage();
+    test_on_demand_and_unpaced();
+    test_continuous_without_phase();
+    test_work_estimate();
+    test_fixed_grid(WUI_TK_HOST_PRESENT_FIXED_RATE);
+    test_fixed_grid(0u);
+    test_variable();
+    test_estimated();
+    test_x11_fixed_rate_only();
+    test_stale_and_discarded();
+    test_allowance_rules();
+    test_convergence();
+    test_steady_hits();
+    test_ring_overflow();
+    test_concurrent_producers();
+    test_no_allocation();
+    printf("pacer: all tests passed\n");
+    return 0;
+}

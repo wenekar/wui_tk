@@ -272,6 +272,7 @@ all_objects = [
     wui_tk_font_lib.extract_all_objects(recursive: true),
     wui_tk_render_lib.extract_all_objects(recursive: true),
     wui_tk_ui_lib.extract_all_objects(recursive: true),
+    wui_tk_host_common_lib.extract_all_objects(recursive: true),
     wui_tk_host_yasl_lib.extract_all_objects(recursive: true),
 ]
 wui_tk_link_deps = [
@@ -304,6 +305,7 @@ meson.override_dependency('wui_tk-scene', wui_tk_scene_dep)
 meson.override_dependency('wui_tk-font', wui_tk_font_dep)
 meson.override_dependency('wui_tk-render', wui_tk_render_dep)
 meson.override_dependency('wui_tk-ui', wui_tk_ui_dep)
+meson.override_dependency('wui_tk-host-common', wui_tk_host_common_dep)
 meson.override_dependency('wui_tk-host-yasl', wui_tk_host_yasl_dep)
 if has_sdl3
     meson.override_dependency('wui_tk-host-sdl3', wui_tk_host_sdl3_dep)

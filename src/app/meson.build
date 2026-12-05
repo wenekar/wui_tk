@@ -1,5 +1,5 @@
 app_sources = files('app.c')
-app_deps = [wui_tk_ui_dep, wui_tk_render_dep]
+app_deps = [wui_tk_host_common_dep, wui_tk_ui_dep, wui_tk_render_dep]
 app_defines = []
 
 if has_yasl

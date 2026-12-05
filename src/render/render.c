@@ -596,6 +596,12 @@ wui_tk_status wui_tk_renderer_capture_target(
     wui_tk_renderer *r, wui_tk_gpu_target *target,
     const wui_tk_scene *scene, float dpr, wui_tk_color clear, uint32_t frame_time_ms,
     uint8_t *out_rgba8, size_t out_bytes, uint32_t *out_width, uint32_t *out_height) {
+    if (out_width) {
+        *out_width = 0u;
+    }
+    if (out_height) {
+        *out_height = 0u;
+    }
     if (!r || !r->gpu) {
         return WUI_TK_ERR_UNSUPPORTED;
     }

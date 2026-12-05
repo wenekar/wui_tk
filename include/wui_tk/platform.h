@@ -360,7 +360,8 @@ WUI_TK_EXPORT void wui_tk_signal_restore(int signo, const struct sigaction *old)
  * Host telemetry observer
  * --------------------------------------------------------------------------- */
 
-/* Presentation synchronized to the display vertical blanking interval. */
+/* Presentation synchronized to the display vertical blanking interval: presented_ns is a
+ * vertical-blank-aligned display time, and the frame did not tear. */
 #define WUI_TK_HOST_PRESENT_VSYNC         (1u << 0)
 /* Presentation timestamp derived from a hardware display clock. */
 #define WUI_TK_HOST_PRESENT_HW_CLOCK      (1u << 1)
@@ -368,22 +369,40 @@ WUI_TK_EXPORT void wui_tk_signal_restore(int signo, const struct sigaction *old)
 #define WUI_TK_HOST_PRESENT_HW_COMPLETION (1u << 2)
 /* Frame buffer scanned out directly without compositor composition copies. */
 #define WUI_TK_HOST_PRESENT_ZERO_COPY     (1u << 3)
+/* Content shown at a constant refresh rate; refresh_ns is its refresh interval. */
+#define WUI_TK_HOST_PRESENT_FIXED_RATE    (1u << 4)
+/* Content shown at a variable refresh rate; refresh_ns is the shortest interval. */
+#define WUI_TK_HOST_PRESENT_VARIABLE_RATE (1u << 5)
+/* Estimated presentation timestamp: presented_ns is when the platform handled the frame, not
+ * when the frame reached the display, and VSYNC, HW_CLOCK, and HW_COMPLETION are clear. */
+#define WUI_TK_HOST_PRESENT_ESTIMATED     (1u << 8)
+/* Frame that the host stopped tracking without a display report, because the platform gives
+ * no feedback, the present failed or did not complete in time, or the window, swapchain, or
+ * display was destroyed or lost; discarded is true. */
+#define WUI_TK_HOST_PRESENT_UNTRACKED     (1u << 9)
 
-/* Display presentation completion report delivered to wui_tk_host_observer.on_presented.
- * Both presented_ns and received_ns use the CLOCK_MONOTONIC nanosecond clock domain. */
+/* Display presentation report delivered to wui_tk_host_observer.on_presented. Both
+ * presented_ns and received_ns are nanoseconds in the wui_tk_time_now_ns() clock:
+ * CLOCK_MONOTONIC on Linux and macOS, and QueryPerformanceCounter on Windows. discarded is
+ * true exactly when presented_ns is 0. */
 typedef struct wui_tk_host_presentation {
-    /* Value returned by begin_present() when the frame acquired a drawable, or 0 for
-     * frames without a caller token (including startup frames reporting capability). */
+    /* Value that begin_present() returned for the frame, or 0 when begin_present() returned
+     * 0 or is NULL. */
     uint64_t token;
-    /* CLOCK_MONOTONIC presentation timestamp in nanoseconds, or 0 when discarded. */
+    /* Time when the frame's first pixels reached the display, or 0 when discarded is true.
+     * With WUI_TK_HOST_PRESENT_ESTIMATED, the time when the platform handled the frame. */
     uint64_t presented_ns;
-    /* CLOCK_MONOTONIC timestamp in nanoseconds when presentation feedback arrived. */
+    /* Time when the presentation feedback arrived. */
     uint64_t received_ns;
-    /* Display refresh interval in nanoseconds, or 0 when unavailable. */
+    /* Refresh interval in nanoseconds reported with the frame, which is the shortest interval
+     * under a variable refresh rate; the window's frame interval when the platform reports no
+     * interval; 0 when neither is known. */
     uint32_t refresh_ns;
     /* Bitmask of WUI_TK_HOST_PRESENT_* presentation properties. */
     uint32_t flags;
-    /* True when the display or compositor discarded the frame before presentation. */
+    /* True when the frame has no presentation time: the platform dropped the frame (flags
+     * omit WUI_TK_HOST_PRESENT_UNTRACKED), or the host stopped tracking the frame (flags
+     * include WUI_TK_HOST_PRESENT_UNTRACKED). */
     bool discarded;
 } wui_tk_host_presentation;
 
@@ -401,14 +420,17 @@ typedef struct wui_tk_host_observer {
     void (*on_fullscreen)(void *userdata, bool fullscreen);
     /* Runs on the UI thread on an initial key press only (excludes key repeat and release). */
     void (*on_key_input)(void *userdata);
-    /* Runs on the UI thread when a frame acquires its presentation drawable and returns an
-     * opaque caller token forwarded in the matching on_presented report. Startup frames
-     * where begin_present returns 0 or is NULL still invoke on_presented when the backend
-     * delivers presentation feedback. */
+    /* Runs on the UI thread once for each frame that the host tracks, after the application
+     * built the frame and before the host or renderer queues the frame for display, and
+     * returns an opaque caller token that the matching on_presented report carries. Frames
+     * for which begin_present returns 0 or is NULL still report. */
     uint64_t (*begin_present)(void *userdata);
-    /* Runs on a display or presentation feedback thread when a submitted drawable presents
-     * or is discarded. Receives CLOCK_MONOTONIC timestamps in info. Must be thread-safe
-     * and must not call host, window, or renderer APIs. */
+    /* Runs once for each frame that the host tracks, while the observer that was current
+     * when the host began tracking the frame stays installed, on the UI thread or on a
+     * presentation feedback thread. On macOS, a drawable that Core Animation releases
+     * without running its presented handler produces no report. Must be thread-safe, must
+     * return promptly, and must not call host, window, or renderer APIs, including the call
+     * that replaces or detaches this observer. */
     void (*on_presented)(void *userdata, const wui_tk_host_presentation *info);
     /* Caller-owned context pointer passed as the first argument to every callback. */
     void *userdata;

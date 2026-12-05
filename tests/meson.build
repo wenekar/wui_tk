@@ -7,7 +7,7 @@ test('wui_tk_dirgraph', python, args: ['-I', dirgraph_script, meson.project_sour
 
 # `meson test --setup weston` runs the tests under a private headless Weston, so tests that
 # require a display run instead of returning 77, without reaching the session that runs meson.
-# The setup leaves out the portal suite: wui_tk_file_dialog_portal fails with a display, because
+# The setup omits the portal suite: wui_tk_file_dialog_portal fails with a display, because
 # the installed portal backends that D-Bus activates after the mock portal stops then start and
 # serve the request that the test expects to be unsupported.
 if not meson.is_subproject()
@@ -123,6 +123,20 @@ if has_yasl or has_sdl3
             endforeach
         endforeach
     endif
+endif
+
+# The pacer test reads the private pacer layout in src/host/pacer.h, and its producer threads
+# require <threads.h> on Windows.
+if has_c_threads
+    test_host_pacer = executable(
+        'wui_tk_test_host_pacer',
+        files('host/pacer_test.c'),
+        c_args: test_assert_args,
+        include_directories: src_inc,
+        dependencies: [wui_tk_host_common_dep, thread_dep],
+        override_options: ['werror=true'],
+    )
+    test('wui_tk_host_pacer', test_host_pacer)
 endif
 
 if has_json

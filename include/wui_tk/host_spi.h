@@ -125,6 +125,90 @@ WUI_TK_EXPORT extern const wui_tk_app_window_ops wui_tk_yasl_app_window_ops;
  * (Meson) / wui_tk::app (CMake) target when the SDL3 host backend is enabled. */
 WUI_TK_EXPORT extern const wui_tk_app_window_ops wui_tk_sdl3_app_window_ops;
 
+/* Frame kind for wui_tk_host_plan_frame(): the first frame after idle, input, or a state
+ * change, which starts at once. */
+#define WUI_TK_HOST_FRAME_ON_DEMAND  0u
+/* Frame kind for wui_tk_host_plan_frame(): a frame of an animation or of streaming output,
+ * which starts just in time for the next refresh that it can make. */
+#define WUI_TK_HOST_FRAME_CONTINUOUS 1u
+/* Frame kind for wui_tk_host_plan_frame(): a frame presented with vsync off, which starts at
+ * once without a display target. */
+#define WUI_TK_HOST_FRAME_UNPACED    2u
+
+/* Flag of wui_tk_host_reset_pacer() for a window system that reports no variable refresh rate,
+ * as on X11: the pacer treats every sample as fixed rate, and samples flagged
+ * WUI_TK_HOST_PRESENT_ESTIMATED still give the refresh phase. */
+#define WUI_TK_HOST_PACER_FIXED_RATE_ONLY (1u << 0)
+
+/* Presentation outcome of a single frame that a host passes to wui_tk_host_note_presentation(),
+ * built from a wui_tk_gpu_present_report or a platform presentation event. Times are in the
+ * wui_tk_time_now_ns() clock. */
+typedef struct wui_tk_host_pacer_sample {
+    /* Time when the host started building the frame, or 0 when unknown. */
+    uint64_t frame_start_ns;
+    /* Time in nanoseconds that the frame spent waiting for a swapchain image. */
+    uint64_t acquire_wait_ns;
+    /* Time when the frame's present or commit call returned, or 0 when unknown. */
+    uint64_t submit_ns;
+    /* Time when the GPU finished the frame's queue operations, or 0 when unknown. */
+    uint64_t queue_done_ns;
+    /* wui_tk_host_presentation.presented_ns of the report: 0 when the frame was discarded. */
+    uint64_t presented_ns;
+    /* Display target that the frame's plan requested, or 0 for none. */
+    uint64_t target_ns;
+    /* wui_tk_host_presentation.refresh_ns of the report: 0 when unknown. */
+    uint32_t refresh_ns;
+    /* WUI_TK_HOST_PRESENT_* flags of the report. */
+    uint32_t flags;
+} wui_tk_host_pacer_sample;
+
+/* Plan for a single frame that wui_tk_host_plan_frame() writes. Times are in the
+ * wui_tk_time_now_ns() clock. */
+typedef struct wui_tk_host_frame_plan {
+    /* Earliest time to begin building the frame; never earlier than the planning time. */
+    uint64_t start_ns;
+    /* Display target for wui_tk_gpu_present_request.target_ns, or 0 for none. */
+    uint64_t target_ns;
+    /* Bits for wui_tk_gpu_present_request.flags: WUI_TK_GPU_PRESENT_NEAREST when target_ns is
+     * a refresh grid point and the present can hold a frame until its target, otherwise 0. */
+    uint32_t flags;
+} wui_tk_host_frame_plan;
+
+/* Frame pacing state of a single window. Storage only: the host owns the struct, initializes
+ * it with wui_tk_host_reset_pacer(), and does not read or write its contents. Keep the struct
+ * at a fixed address while any thread can call wui_tk_host_note_presentation() on it. */
+typedef struct wui_tk_host_pacer {
+    uint64_t opaque[192];
+} wui_tk_host_pacer;
+
+/* Clears pacer, seeds its refresh interval with refresh_hint_ns (0 selects 60 Hz), and applies
+ * the WUI_TK_HOST_PACER_* bits of flags. Call it on the UI thread before any other pacer call
+ * on pacer, and never while another thread can call wui_tk_host_note_presentation() on pacer.
+ * Ignores NULL pacer. */
+WUI_TK_EXPORT void wui_tk_host_reset_pacer(wui_tk_host_pacer *pacer, uint64_t refresh_hint_ns,
+                                           uint32_t flags);
+
+/* Copies sample into pacer for the next wui_tk_host_plan_frame() call. Callable from any
+ * thread, also concurrently with other calls of this function and with planning; does not
+ * block or allocate. A sample that finds pacer's 16-sample queue full is dropped and counted.
+ * Only samples with a presentation time feed the estimators. Ignores NULL pacer and NULL
+ * sample. */
+WUI_TK_EXPORT void wui_tk_host_note_presentation(wui_tk_host_pacer *pacer,
+                                                 const wui_tk_host_pacer_sample *sample);
+
+/* Plans the next frame of kind, a WUI_TK_HOST_FRAME_* value (unrecognized values plan as
+ * WUI_TK_HOST_FRAME_ON_DEMAND), at now_ns and writes the plan to aplan. caps is the
+ * WUI_TK_GPU_PRESENT_CAP_* bits of the last prepare call, and refresh_hint_ns is the host's
+ * refresh interval estimate, 0 for none. Consumes the samples noted since the previous
+ * call. ON_DEMAND and UNPACED frames start at now_ns without a target. A CONTINUOUS frame
+ * targets the next refresh that it can make once recent samples give the refresh phase, and
+ * otherwise starts at most once per refresh interval without a target. A start within 1 ms
+ * of now_ns is now_ns. Call it on the UI thread. Writes a plan that starts at now_ns without a
+ * target when pacer is NULL, and ignores NULL aplan. */
+WUI_TK_EXPORT void wui_tk_host_plan_frame(wui_tk_host_pacer *pacer, uint64_t now_ns,
+                                          uint32_t kind, uint32_t caps, uint64_t refresh_hint_ns,
+                                          wui_tk_host_frame_plan *aplan);
+
 /* Reference-counted synchronization box bridging host presentation callbacks to Metal
  * display threads. Created by wui_tk_host_metal_observer_new() and detached by
  * wui_tk_host_metal_observer_detach(). */
