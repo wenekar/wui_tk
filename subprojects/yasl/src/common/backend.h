@@ -149,7 +149,7 @@ void yasl_private_surface_draw_now(struct yasl_surface *s);
 /* The system showed the surface's last frame; answers a pending frame request. */
 void yasl_private_surface_notify_frame_shown(struct yasl_surface *s);
 /* Queues a PRESENTED event that resolves token with outcome, a yasl_presented.
- * Token 0 is a no-op. Any thread can call it; the queue stamps the receipt time.
+ * Token 0 is a no-op. Any thread can call it; the queue stamps the time it queues the event.
  * Backends call it once per claimed token. The event queue lock is a leaf, so
  * callers can hold their own backend locks. */
 void yasl_private_surface_notify_presented(struct yasl_surface *s, uint64_t token, unsigned outcome,

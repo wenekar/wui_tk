@@ -287,11 +287,13 @@ struct wayland_display {
     /* 8-byte pointers & 64-bit masks */
     struct wl_display *wl;
     /* Short lock for egl and for presentation, fifo_mgr, commit_timing_mgr, tearing_mgr, and
-     * the presentation clock, which a GL swap on a rendering thread reads and the owner
-     * thread writes under this lock. A swap releases it before eglSwapBuffers, so the owner
-     * thread never waits on native_mutex for a swap to finish. When a thread holds native_mutex
-     * together with surface locks, it takes native_mutex after gl_swap_mutex and before
-     * fb_mutex, and never together with gl_state_mutex. */
+     * the presentation clock, which the owner thread writes under this lock. A GL swap on a
+     * rendering thread reads the globals, the clock, and egl.mesa_dri under it, and reads the
+     * rest of egl under its surface's gl_swap_mutex (gl_make_current_locked explains the
+     * ordering). A swap releases this lock before eglSwapBuffers, so the owner thread never
+     * waits on native_mutex for a swap to finish. When a thread holds native_mutex together
+     * with surface locks, it takes native_mutex after gl_swap_mutex and before fb_mutex, and
+     * never together with gl_state_mutex. */
     pthread_mutex_t native_mutex;
 #if YASL_HAS_WAYLAND_EGL
     struct yasl_linux_egl_display egl;
@@ -388,6 +390,20 @@ struct latency_feedback {
     bool in_swap;
 };
 
+/* The geometry that a GL surface's wl_egl_window has. Mesa allocates a back buffer at the
+ * first draw after a swap, at the window's size at that moment, so the buffer of the next swap
+ * has this size. That swap acknowledges serial when ack is set and publishes the scale and
+ * logical size when publish is set, so neither reaches the compositor with a buffer of another
+ * size, with one exception. acked is set once a swap acknowledged a configure of the current
+ * xdg_surface; until then, a swap acknowledges a pending configure of another size with this
+ * geometry's buffer, because xdg-shell.xml (xdg_surface.error.unconfigured_buffer) forbids a
+ * buffer on an xdg_surface that acknowledged no configure. */
+struct gl_window_geometry {
+    int width, height, logical_width, logical_height;
+    uint32_t scale_120, serial;
+    bool ack, publish, acked;
+};
+
 struct wayland_surface {
     struct yasl_surface base;
     /* 8-byte pointers & 64-bit values */
@@ -433,14 +449,15 @@ struct wayland_surface {
     struct yasl_private_frame_clock clock;
     struct buffer buffers[NBUF];
     struct latency_feedback latency_pool[FEEDBACK_POOL];
-    /* Leaf lock for latency_feedbacks, the pool, and, on GL surfaces, the frame clock, which
-     * owner-thread handlers write and a GL swap reads. A GL swap takes it briefly and never
-     * across eglSwapBuffers, so a swap that blocks in EGL cannot stall the handlers. */
+    /* Leaf lock for latency_feedbacks, the pool, and, on GL surfaces, the frame clock and
+     * variable_rate, which owner-thread handlers write and a GL swap reads. A GL swap takes it
+     * briefly and never across eglSwapBuffers, so a swap that blocks in EGL cannot stall the
+     * handlers. */
     pthread_mutex_t fb_mutex;
     /* Only GL surfaces use this lock. A swap holds it across eglSwapBuffers; it guards the
-     * EGL objects, gl_swap_interval, fifo, commit_timer, and tearing_control, so creating or
-     * destroying them waits for the swap. Owner-thread event handlers never take it, and no
-     * thread holds another YASL lock when it takes this one. */
+     * EGL objects, gl_window, gl_swap_interval, fifo, commit_timer, and tearing_control, so
+     * creating or destroying them waits for the swap. Owner-thread event handlers never take
+     * it, and no thread holds another YASL lock when it takes this one. */
     pthread_mutex_t gl_swap_mutex;
     /* Only GL surfaces use this lock. It guards closed, configured, the pending configure
      * serial and geometry, gl_geometry_pending, frame_cb, and sample_refresh, which
@@ -452,6 +469,7 @@ struct wayland_surface {
     /* 4-byte aligned sub-structures and integers */
 #if YASL_HAS_WAYLAND_EGL
     struct yasl_private_gl_options gl_options;
+    struct gl_window_geometry gl_window;
     int gl_swap_interval;
 #endif
     struct yasl_private_rect2i content;
@@ -480,11 +498,16 @@ struct wayland_surface {
     /* 1-byte booleans packed tightly */
 #if YASL_HAS_WAYLAND_EGL
     bool gl_built;
-    /* True when the geometry changed after the last swap; the next swap resizes the
-     * wl_egl_window and publishes the scale right before eglSwapBuffers. */
+    /* True when the geometry changed after surface_gl_take_geometry last copied it into
+     * gl_window. A swap takes the new geometry before eglSwapBuffers when it preserves the
+     * window's size, and otherwise right after eglSwapBuffers, where it also resizes the
+     * wl_egl_window. */
     bool gl_geometry_pending;
 #endif
     bool tearing;
+    /* The last presentation feedback with a converted time reported the variable_rate kind.
+     * Written under fb_mutex. */
+    bool variable_rate;
     bool has_shown;
     bool size_pending;
     bool popup_spec_pending;
@@ -571,6 +594,7 @@ bool wayland_egl_ensure(struct wayland_display *d);
 void wayland_egl_display_release(struct wayland_display *d);
 void wayland_egl_surface_release(struct wayland_surface *w);
 void wayland_egl_window_resize(struct wayland_surface *w, int width, int height);
+bool surface_gl_take_geometry(struct wayland_surface *w);
 bool surface_build_gl(struct wayland_surface *w);
 #endif
 
@@ -590,7 +614,8 @@ bool output_remove(struct wayland_display *c, uint32_t name);
 uint64_t conn_output_mask(const struct wayland_display *c, const struct wl_output *proxy);
 void conn_destroy_outputs(struct wayland_display *c);
 void surface_follow_outputs(struct wayland_surface *w);
-void surface_publish_scale(struct wayland_surface *w);
+void surface_publish_scale(struct wayland_surface *w, int logical_width, int logical_height,
+                           uint32_t scale_120);
 uint64_t conn_pres_to_mono(const struct wayland_display *c, uint64_t ns);
 uint64_t conn_mono_to_pres(const struct wayland_display *c, uint64_t ns);
 extern const struct wp_presentation_listener presentation_listener;

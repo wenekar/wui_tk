@@ -356,16 +356,19 @@ static int64_t round_buffer_axis(int64_t px, int scale)
     return px < scale ? scale : px;
 }
 
-void surface_publish_scale(struct wayland_surface *w)
+/* Sends the viewport destination, or without wp_viewport the integer buffer scale, of a
+ * geometry; the next commit applies it, so that commit must carry a buffer of that geometry. */
+void surface_publish_scale(struct wayland_surface *w, int logical_width, int logical_height,
+                           uint32_t scale_120)
 {
     if (!w || !w->surface) return;
     if (w->viewport) {
-        if (w->logical_width > 0 && w->logical_height > 0)
-            wp_viewport_set_destination(w->viewport, w->logical_width, w->logical_height);
-    } else if (w->scale_120 > 0 && w->scale_120 % YASL_PRIVATE_SCALE_UNIT == 0 &&
+        if (logical_width > 0 && logical_height > 0)
+            wp_viewport_set_destination(w->viewport, logical_width, logical_height);
+    } else if (scale_120 > 0 && scale_120 % YASL_PRIVATE_SCALE_UNIT == 0 &&
                wl_proxy_get_version((struct wl_proxy *)w->surface) >=
                WL_SURFACE_SET_BUFFER_SCALE_SINCE_VERSION) {
-        wl_surface_set_buffer_scale(w->surface, (int32_t)(w->scale_120 / YASL_PRIVATE_SCALE_UNIT));
+        wl_surface_set_buffer_scale(w->surface, (int32_t)(scale_120 / YASL_PRIVATE_SCALE_UNIT));
     }
 }
 
@@ -464,16 +467,15 @@ static int apply_pending_geometry_locked(struct wayland_surface *w)
     w->base.size = (struct yasl_private_vector2i){ width, height };
     w->base.scale_120 = w->scale_120;
     w->logical_width = lw; w->logical_height = lh;
-    /* A rendering thread can draw into the EGL surface and swap it at any time, so only the
-     * swap resizes the wl_egl_window, together with publishing the scale, right before
-     * eglSwapBuffers. */
+    /* A rendering thread can draw into the EGL surface and swap it at any time, so only a swap
+     * resizes the wl_egl_window and publishes the scale (wayland_gl_swap_buffers). */
     bool gl = w->base.presenter == YASL_PRIVATE_PRESENTER_GL;
 #if YASL_HAS_WAYLAND_EGL
     if (gl) w->gl_geometry_pending = true;
 #endif
     surface_update_opaque_region(w);
     if (resized || rescaled) for (int i = 0; i < NBUF; i++) w->buffers[i].presented = false;
-    if (!gl) surface_publish_scale(w);
+    if (!gl) surface_publish_scale(w, w->logical_width, w->logical_height, w->scale_120);
     if (rescaled) surface_propagate_scale(w, old_scale, w->scale_120);
     if (resized || rescaled) {
         yasl_private_surface_notify_configure(&w->base, (struct yasl_private_geometry){

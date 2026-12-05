@@ -414,9 +414,36 @@ struct mc_config {
     bool manual_configure;
     bool manual_buffer_release;
     bool manual_frame_done;
+    /* Checks at each wl_surface.commit that the width and height of the surface's buffer are
+     * multiples of its buffer scale, and otherwise sends the invalid_size protocol error, as a
+     * compositor does for a surface without a viewport destination. */
+    bool check_buffer_scale;
+    /* Sends the xdg_surface protocol errors for configure acknowledgements: unconfigured_buffer
+     * for a commit that carries a buffer before the xdg_surface acknowledged any configure, and
+     * invalid_serial for an ack_configure of a serial that the xdg_surface never received or
+     * that an earlier acknowledgement consumed. */
+    bool check_configure_serials;
     uint32_t auto_decor_mode;
     int32_t init_toplevel_w;
     int32_t init_toplevel_h;
+};
+
+/* Requests that one wl_surface.commit applied, recorded in commit order. */
+struct mc_commit_info {
+    /* Buffer that the surface has after the commit, 0 for none, and its size; attached is
+     * set when the commit carried wl_surface.attach. */
+    uint32_t buffer_id;
+    int32_t buffer_width, buffer_height;
+    bool attached;
+    /* Buffer scale after the commit; scale_set when the commit carried set_buffer_scale. */
+    int32_t buffer_scale;
+    bool scale_set;
+    /* Serial of the last xdg_surface.ack_configure before the commit, when acked is set. */
+    uint32_t ack_serial;
+    bool acked;
+    /* Viewport destination that the commit carried, when viewport_set is set. */
+    int32_t viewport_w, viewport_h;
+    bool viewport_set;
 };
 
 /* Damage rectangle recorded from wl_surface.damage or wl_surface.damage_buffer. */
@@ -670,6 +697,14 @@ bool mc_popup_get_reposition(struct mc *mc, uint32_t popup_id, size_t index,
 /* Returns the wl_buffer ID attached on the commit_index-th (0-based) commit of
  * surface_id, or 0 if out of range or no buffer was attached. */
 uint32_t mc_surface_buffer_at(struct mc *mc, uint32_t surface_id, size_t commit_index);
+
+/* Copies the record of the commit_index-th (0-based) wl_surface.commit of surface_id to out.
+ * Returns false when the surface has no such commit. */
+bool mc_surface_commit_at(struct mc *mc, uint32_t surface_id, size_t commit_index,
+                          struct mc_commit_info *out);
+
+/* Returns the number of protocol errors that the compositor sent to the client. */
+uint32_t mc_protocol_errors(struct mc *mc);
 
 /* Returns the ID of the first wp_presentation_feedback of surface_id that attaches to its
  * commit_index-th (0-based) wl_surface.commit, counting every commit, or 0 when no feedback

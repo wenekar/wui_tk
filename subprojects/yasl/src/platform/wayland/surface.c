@@ -251,6 +251,7 @@ void surface_release_native(struct wayland_surface *w)
     w->configured = w->has_pending_serial = w->has_shown = w->want_draw = w->direct_acquired = false;
 #if YASL_HAS_WAYLAND_EGL
     w->gl_geometry_pending = false;
+    w->gl_window = (struct gl_window_geometry){0};
 #endif
     w->outputs = 0;
     if (gl) {
@@ -436,6 +437,22 @@ void wayland_egl_surface_release(struct wayland_surface *w)
 void wayland_egl_window_resize(struct wayland_surface *w, int width, int height)
 { if (w->egl_window) yasl_linux_wl_egl_window_resize(w->egl_window, width, height, 0, 0); }
 
+/* Requires gl_swap_mutex and gl_state_mutex. Makes the current geometry and any pending
+ * configure serial the ones that the next swap sends, and returns true when the wl_egl_window
+ * must be resized to gl_window's size, which the caller does after releasing gl_state_mutex. */
+bool surface_gl_take_geometry(struct wayland_surface *w)
+{
+    struct gl_window_geometry *g = &w->gl_window;
+    bool resize = g->width != w->width || g->height != w->height;
+    g->width = w->width; g->height = w->height;
+    g->logical_width = w->logical_width; g->logical_height = w->logical_height;
+    g->scale_120 = w->scale_120;
+    g->publish |= w->gl_geometry_pending || resize;
+    if (w->has_pending_serial) { g->serial = w->pending_serial; g->ack = true; }
+    w->has_pending_serial = w->gl_geometry_pending = false;
+    return resize;
+}
+
 /* A reconnect rebuilds the EGL objects while a rendering thread can call yasl_gl_present, so
  * surface_build_gl creates them under gl_swap_mutex. The rendering thread takes that lock
  * before it reads the egl display state, which wayland_egl_ensure opened before this call, so
@@ -457,7 +474,18 @@ bool surface_build_gl(struct wayland_surface *w)
         wayland_egl_surface_release(w);
         ok = false;
     }
-    if (ok) w->gl_built = true;
+    if (ok) {
+        w->gl_built = true;
+        /* The window has the current size and a new wl_surface has no scale yet, so the first
+         * swap publishes the scale and acknowledges a configure that arrived before this call.
+         * The first swap also acknowledges an initial configure that arrives after this call
+         * (wayland_gl_swap_buffers); acked starts false for the new xdg_surface. */
+        pthread_mutex_lock(&w->gl_state_mutex);
+        w->gl_window = (struct gl_window_geometry){ .width = w->width, .height = w->height,
+                                                    .publish = true };
+        (void)surface_gl_take_geometry(w);
+        pthread_mutex_unlock(&w->gl_state_mutex);
+    }
     pthread_mutex_unlock(&w->gl_swap_mutex);
     return ok;
 }

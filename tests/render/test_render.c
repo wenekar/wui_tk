@@ -396,9 +396,13 @@ static void test_gpu_offscreen_smoke_and_stability(wui_tk_gpu_context *ctx) {
     assert_pixel_near(gpu_px, W, 193u, 54u, 240, 240, 245, 255, 2);  /* chevron tip interior */
     assert_pixel_near(gpu_px, W, 34u, 114u, 245, 220, 80, 255, 2);   /* glyph solid border */
 
-    assert(wui_tk_png_write_rgba8(
-        "/tmp/wui_tk_render_smoke.png", gpu_px,
-        wui_tk_vec2i_make((int32_t)W, (int32_t)H), (int32_t)(W * 4u)));
+    /* WUI_TK_RENDER_SMOKE_PNG names a file that receives the frame for inspection; without
+     * it the test writes no file. */
+    const char *smoke_png = getenv("WUI_TK_RENDER_SMOKE_PNG");
+    if (smoke_png && smoke_png[0]) {
+        assert(wui_tk_png_write_rgba8(
+            smoke_png, gpu_px, wui_tk_vec2i_make((int32_t)W, (int32_t)H), (int32_t)(W * 4u)));
+    }
 
     /* Verify 10-frame cursor hover/drag stability using rebased retained slices. */
     wui_tk_slice hover_slice = {0};

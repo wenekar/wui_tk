@@ -19,6 +19,7 @@
 
 /* Core and extension event opcodes emitted from compositor to client. */
 enum {
+    EV_DISPLAY_ERROR = 0,
     EV_DISPLAY_DELETE_ID = 1,
 
     EV_REGISTRY_GLOBAL = 0,
@@ -218,6 +219,22 @@ struct mc_surface {
     uint32_t *committed_buffers;
     size_t n_committed_buffers;
     size_t cap_committed_buffers;
+    /* Requests that the next commit applies, and one record for each commit so far. */
+    struct mc_commit_info pending_commit;
+    int32_t committed_scale;
+    uint32_t current_buffer_id;
+    struct mc_commit_info *commits;
+    size_t n_commits;
+    size_t cap_commits;
+    /* Configure serials sent to the current xdg_surface, in send order. An acknowledgement
+     * consumes its serial and every earlier one, so a valid acknowledgement names a serial at
+     * index first_unacked or later. xdg_acked is set once the xdg_surface acknowledged a
+     * configure. */
+    uint32_t *configure_serials;
+    size_t n_configure_serials;
+    size_t cap_configure_serials;
+    size_t first_unacked;
+    bool xdg_acked;
     struct mc_reposition *repositions;
     size_t n_repositions;
     size_t cap_repositions;
@@ -327,6 +344,8 @@ struct mc {
     struct mc_feed *feeds;
     size_t nfeeds, cap_feeds;
 
+    uint32_t protocol_errors;
+
     /* Owned exclusively by the compositor thread. */
     uint8_t *rx_buf;
     size_t rx_len, rx_cap;
@@ -372,7 +391,7 @@ static void mc_tune_socket(int fd)
     (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sz, sizeof(sz));
 }
 
-/* Requires mu. Shuts the active socket down, so the client sees the disconnect, and leaves
+/* Requires mu. Shuts the active socket down, so the client sees the disconnect, and defers
  * closing it to the compositor thread, which can be polling or reading it. A socket installed
  * after the thread last read mc->sock was never polled, so a second retirement before the
  * thread runs again closes that socket at once. */
@@ -403,6 +422,74 @@ static void mc_send_delete_id_locked(struct mc *mc, uint32_t id)
     uint8_t args[4];
     wire_put_u32(args, id);
     (void)mc_send_raw_locked(mc, 1, EV_DISPLAY_DELETE_ID, args, sizeof(args), -1);
+}
+
+/* Requires mu. Sends wl_display.error for obj_id, as a compositor does before it disconnects
+ * the client, and counts it for mc_protocol_errors(). */
+static void mc_post_error_locked(struct mc *mc, uint32_t obj_id, uint32_t code, const char *message)
+{
+    uint8_t args[8 + 4 + 128];
+    wire_put_u32(args, obj_id);
+    wire_put_u32(args + 4, code);
+    size_t len = 8 + wire_put_string(args + 8, message);
+    (void)mc_send_raw_locked(mc, 1, EV_DISPLAY_ERROR, args, len, -1);
+    mc->protocol_errors++;
+}
+
+static bool mc_buffer_size_locked(const struct mc *mc, uint32_t buffer_id, int32_t *width,
+                                  int32_t *height)
+{
+    for (size_t i = mc->nbuffers; buffer_id && i > 0; i--) {
+        if (mc->buffers[i - 1].buffer_id == buffer_id) {
+            *width = mc->buffers[i - 1].width;
+            *height = mc->buffers[i - 1].height;
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Requires mu. Sends xdg_surface.configure with serial to the xdg_surface of s and records the
+ * serial for the check_configure_serials knob. */
+static bool mc_send_xdg_configure_locked(struct mc *mc, struct mc_surface *s, uint32_t serial)
+{
+    uint8_t args[4];
+    wire_put_u32(args, serial);
+    if (!mc_send_raw_locked(mc, s->info.xdg_surface_id, EV_XDG_SURFACE_CONFIGURE, args,
+                            sizeof(args), -1))
+        return false;
+    if (s->n_configure_serials == s->cap_configure_serials) {
+        size_t cap = s->cap_configure_serials ? s->cap_configure_serials * 2 : 16;
+        uint32_t *arr = realloc(s->configure_serials, cap * sizeof(*arr));
+        assert(arr);
+        s->configure_serials = arr;
+        s->cap_configure_serials = cap;
+    }
+    s->configure_serials[s->n_configure_serials++] = serial;
+    return true;
+}
+
+/* Requires mu. Records an xdg_surface.ack_configure of serial on xdg_surface_obj and, with
+ * check_configure_serials, raises invalid_serial for a serial that the xdg_surface never
+ * received or that an earlier acknowledgement already consumed (xdg-shell.xml,
+ * xdg_surface.ack_configure). */
+static void mc_ack_configure_locked(struct mc *mc, struct mc_surface *s, uint32_t xdg_surface_obj,
+                                    uint32_t serial)
+{
+    s->info.ack_count++;
+    s->info.last_ack_serial = serial;
+    s->pending_commit.ack_serial = serial;
+    s->pending_commit.acked = true;
+    size_t i = s->first_unacked;
+    while (i < s->n_configure_serials && s->configure_serials[i] != serial)
+        i++;
+    if (i < s->n_configure_serials) {
+        s->first_unacked = i + 1;
+        s->xdg_acked = true;
+    } else if (mc->cfg.check_configure_serials) {
+        mc_post_error_locked(mc, xdg_surface_obj, 4 /* xdg_surface.error.invalid_serial */,
+                             "serial was never sent or is already acknowledged");
+    }
 }
 
 static struct mc_live_obj *mc_obj_slot_locked(struct mc *mc, uint32_t id, bool grow)
@@ -565,6 +652,7 @@ static size_t mc_add_surface_locked(struct mc *mc, uint32_t surface_id)
     size_t idx = mc->nsurfaces++;
     mc->surfaces[idx] = (struct mc_surface){
         .info = {.surface_id = surface_id, .buffer_scale = 1},
+        .committed_scale = 1,
     };
     return idx;
 }
@@ -923,6 +1011,43 @@ static void mc_record_request_locked(struct mc *mc, uint32_t obj_id, enum mc_obj
         memcpy(r->args, args, copy_len);
 }
 
+/* Requires mu. Applies the pending state of surface s at a wl_surface.commit on surface_obj,
+ * records the commit, with check_buffer_scale raises invalid_size for a buffer whose size the
+ * buffer scale does not divide (wayland.xml, wl_surface.set_buffer_scale), and with
+ * check_configure_serials raises unconfigured_buffer for a buffer on an xdg_surface that
+ * acknowledged no configure (xdg-shell.xml, xdg_surface.ack_configure). */
+static void mc_record_commit_locked(struct mc *mc, struct mc_surface *s, uint32_t surface_obj)
+{
+    struct mc_commit_info rec = s->pending_commit;
+    s->pending_commit = (struct mc_commit_info){0};
+    rec.attached = s->has_pending_buffer;
+    if (s->has_pending_buffer)
+        s->current_buffer_id = s->pending_buffer_id;
+    if (rec.scale_set)
+        s->committed_scale = rec.buffer_scale;
+    rec.buffer_scale = s->committed_scale;
+    rec.buffer_id = s->current_buffer_id;
+    if (rec.buffer_id)
+        (void)mc_buffer_size_locked(mc, rec.buffer_id, &rec.buffer_width, &rec.buffer_height);
+    if (mc->cfg.check_buffer_scale && rec.buffer_id && rec.buffer_scale > 0 &&
+        (rec.buffer_width % rec.buffer_scale != 0 || rec.buffer_height % rec.buffer_scale != 0))
+        mc_post_error_locked(mc, surface_obj, 2 /* wl_surface.error.invalid_size */,
+                             "buffer size is not an integer multiple of the buffer scale");
+    if (mc->cfg.check_configure_serials && rec.attached && rec.buffer_id &&
+        s->info.xdg_surface_id && !s->xdg_acked)
+        mc_post_error_locked(mc, s->info.xdg_surface_id,
+                             3 /* xdg_surface.error.unconfigured_buffer */,
+                             "buffer committed before any ack_configure");
+    if (s->n_commits == s->cap_commits) {
+        size_t cap = s->cap_commits ? s->cap_commits * 2 : 16;
+        struct mc_commit_info *arr = realloc(s->commits, cap * sizeof(*arr));
+        assert(arr);
+        s->commits = arr;
+        s->cap_commits = cap;
+    }
+    s->commits[s->n_commits++] = rec;
+}
+
 static void mc_handle_message_locked(struct mc *mc, uint32_t obj_id, uint16_t opcode,
                                      const uint8_t *args, size_t args_len, int fd)
 {
@@ -944,10 +1069,14 @@ static void mc_handle_message_locked(struct mc *mc, uint32_t obj_id, uint16_t op
             mc_send_delete_id_locked(mc, cb_id);
         } else if (opcode == 1 && args_len >= 4) { /* wl_display.get_registry */
             uint32_t reg_id = wire_u32(args);
-            mc->registry_id = reg_id;
             mc_obj_set_locked(mc, reg_id, MC_OBJ_REGISTRY, 1, 0, 0, -1);
-            for (size_t i = 0; i < mc->nglobals; i++)
-                mc_send_global_event_locked(mc, &mc->globals[i]);
+            /* Only the first registry of a connection receives global events; a later one,
+             * such as the mock EGL's, binds globals by name. */
+            if (!mc->registry_id) {
+                mc->registry_id = reg_id;
+                for (size_t i = 0; i < mc->nglobals; i++)
+                    mc_send_global_event_locked(mc, &mc->globals[i]);
+            }
         }
         break;
 
@@ -1087,11 +1216,14 @@ static void mc_handle_message_locked(struct mc *mc, uint32_t obj_id, uint16_t op
                 s->info.last_frame_cb_id = cb_id;
             } else if (opcode == MC_OP_SURFACE_SET_BUFFER_SCALE && args_len >= 4) {
                 s->info.buffer_scale = wire_i32(args);
+                s->pending_commit.buffer_scale = wire_i32(args);
+                s->pending_commit.scale_set = true;
             } else if (opcode == MC_OP_SURFACE_COMMIT) {
                 for (size_t f = 0; f < s->n_feedbacks; f++)
                     if (s->feedbacks[f].commit_index == UINT32_MAX)
                         s->feedbacks[f].commit_index = s->info.commit_count;
                 s->info.commit_count++;
+                mc_record_commit_locked(mc, s, obj_id);
                 if (s->has_pending_buffer) {
                     if (s->n_committed_buffers == s->cap_committed_buffers) {
                         size_t cap = s->cap_committed_buffers ? s->cap_committed_buffers * 2 : 8;
@@ -1134,10 +1266,7 @@ static void mc_handle_message_locked(struct mc *mc, uint32_t obj_id, uint16_t op
                         wire_put_u32(targs + 8, 0);
                         (void)mc_send_raw_locked(mc, s->info.toplevel_id, EV_XDG_TOPLEVEL_CONFIGURE,
                                                  targs, sizeof(targs), -1);
-                        uint8_t sargs[4];
-                        wire_put_u32(sargs, ++mc->next_serial);
-                        (void)mc_send_raw_locked(mc, s->info.xdg_surface_id, EV_XDG_SURFACE_CONFIGURE,
-                                                 sargs, sizeof(sargs), -1);
+                        (void)mc_send_xdg_configure_locked(mc, s, ++mc->next_serial);
                         s->info.configured = true;
                     } else if (s->info.popup_id != 0) {
                         int32_t pw = s->info.positioner.width > 0 ? s->info.positioner.width : 100;
@@ -1149,10 +1278,7 @@ static void mc_handle_message_locked(struct mc *mc, uint32_t obj_id, uint16_t op
                         wire_write_i32(pargs + 12, ph);
                         (void)mc_send_raw_locked(mc, s->info.popup_id, EV_XDG_POPUP_CONFIGURE,
                                                  pargs, sizeof(pargs), -1);
-                        uint8_t sargs[4];
-                        wire_put_u32(sargs, ++mc->next_serial);
-                        (void)mc_send_raw_locked(mc, s->info.xdg_surface_id, EV_XDG_SURFACE_CONFIGURE,
-                                                 sargs, sizeof(sargs), -1);
+                        (void)mc_send_xdg_configure_locked(mc, s, ++mc->next_serial);
                         s->info.configured = true;
                     }
                 }
@@ -1175,8 +1301,12 @@ static void mc_handle_message_locked(struct mc *mc, uint32_t obj_id, uint16_t op
             struct mc_live_obj *sobj = mc_obj_get_locked(mc, surf_id);
             size_t sidx = sobj ? sobj->aux_idx : SIZE_MAX;
             mc_obj_set_locked(mc, xs_id, MC_OBJ_XDG_SURFACE, obj->version, surf_id, sidx, -1);
-            if (sidx < mc->nsurfaces)
-                mc->surfaces[sidx].info.xdg_surface_id = xs_id;
+            if (sidx < mc->nsurfaces) {
+                struct mc_surface *xs = &mc->surfaces[sidx];
+                xs->info.xdg_surface_id = xs_id;
+                xs->n_configure_serials = xs->first_unacked = 0;
+                xs->xdg_acked = false;
+            }
         } else if (opcode == MC_OP_XDG_WM_BASE_PONG && args_len >= 4) {
             mc->last_pong_serial = wire_u32(args);
         }
@@ -1246,10 +1376,8 @@ static void mc_handle_message_locked(struct mc *mc, uint32_t obj_id, uint16_t op
                 s->info.has_window_geom = true;
             }
         } else if (opcode == MC_OP_XDG_SURFACE_ACK_CONFIGURE && args_len >= 4) {
-            if (aux_idx < mc->nsurfaces) {
-                mc->surfaces[aux_idx].info.ack_count++;
-                mc->surfaces[aux_idx].info.last_ack_serial = wire_u32(args);
-            }
+            if (aux_idx < mc->nsurfaces)
+                mc_ack_configure_locked(mc, &mc->surfaces[aux_idx], obj_id, wire_u32(args));
         }
         break;
 
@@ -1365,8 +1493,10 @@ static void mc_handle_message_locked(struct mc *mc, uint32_t obj_id, uint16_t op
             mc_obj_destroy_locked(mc, obj_id);
         } else if (opcode == MC_OP_VIEWPORT_SET_DESTINATION && args_len >= 8) {
             if (aux_idx < mc->nsurfaces) {
-                mc->surfaces[aux_idx].info.viewport_dst_w = wire_i32(args + 0);
-                mc->surfaces[aux_idx].info.viewport_dst_h = wire_i32(args + 4);
+                struct mc_surface *vs = &mc->surfaces[aux_idx];
+                vs->info.viewport_dst_w = vs->pending_commit.viewport_w = wire_i32(args + 0);
+                vs->info.viewport_dst_h = vs->pending_commit.viewport_h = wire_i32(args + 4);
+                vs->pending_commit.viewport_set = true;
             }
         }
         break;
@@ -2391,6 +2521,8 @@ void mc_stop(struct mc *mc)
 
     for (size_t i = 0; i < mc->nsurfaces; i++) {
         free(mc->surfaces[i].committed_buffers);
+        free(mc->surfaces[i].commits);
+        free(mc->surfaces[i].configure_serials);
         free(mc->surfaces[i].repositions);
         free(mc->surfaces[i].feedbacks);
     }
@@ -2775,6 +2907,30 @@ uint32_t mc_surface_buffer_at(struct mc *mc, uint32_t surface_id, size_t commit_
         ? s->committed_buffers[commit_index] : 0;
     pthread_mutex_unlock(&mc->mu);
     return buf;
+}
+
+bool mc_surface_commit_at(struct mc *mc, uint32_t surface_id, size_t commit_index,
+                          struct mc_commit_info *out)
+{
+    if (!mc || !surface_id || !out)
+        return false;
+    pthread_mutex_lock(&mc->mu);
+    struct mc_surface *s = mc_find_surface_locked(mc, surface_id);
+    bool ok = s && commit_index < s->n_commits;
+    if (ok)
+        *out = s->commits[commit_index];
+    pthread_mutex_unlock(&mc->mu);
+    return ok;
+}
+
+uint32_t mc_protocol_errors(struct mc *mc)
+{
+    if (!mc)
+        return 0;
+    pthread_mutex_lock(&mc->mu);
+    uint32_t n = mc->protocol_errors;
+    pthread_mutex_unlock(&mc->mu);
+    return n;
 }
 
 uint32_t mc_surface_feedback_at(struct mc *mc, uint32_t surface_id, size_t commit_index)
@@ -3394,10 +3550,20 @@ bool mc_send_xdg_surface_configure(struct mc *mc, uint32_t xdg_surface_id, uint3
 {
     if (!mc || !xdg_surface_id)
         return false;
-    uint8_t args[4];
-    wire_put_u32(args, serial);
     pthread_mutex_lock(&mc->mu);
-    bool ok = mc_send_raw_locked(mc, xdg_surface_id, EV_XDG_SURFACE_CONFIGURE, args, sizeof(args), -1);
+    struct mc_surface *s = NULL;
+    for (size_t i = mc->nsurfaces; i > 0 && !s; i--)
+        if (mc->surfaces[i - 1].info.xdg_surface_id == xdg_surface_id)
+            s = &mc->surfaces[i - 1];
+    bool ok;
+    if (s) {
+        ok = mc_send_xdg_configure_locked(mc, s, serial);
+    } else {
+        uint8_t args[4];
+        wire_put_u32(args, serial);
+        ok = mc_send_raw_locked(mc, xdg_surface_id, EV_XDG_SURFACE_CONFIGURE, args, sizeof(args),
+                                -1);
+    }
     pthread_mutex_unlock(&mc->mu);
     return ok;
 }
@@ -3422,10 +3588,7 @@ bool mc_send_toplevel_configure(struct mc *mc, uint32_t toplevel_id, int32_t w, 
     if (ok && serial != 0) {
         struct mc_surface *s = mc_find_surface_by_toplevel_locked(mc, toplevel_id);
         if (s && s->info.xdg_surface_id) {
-            uint8_t sargs[4];
-            wire_put_u32(sargs, serial);
-            ok = mc_send_raw_locked(mc, s->info.xdg_surface_id, EV_XDG_SURFACE_CONFIGURE,
-                                    sargs, sizeof(sargs), -1);
+            ok = mc_send_xdg_configure_locked(mc, s, serial);
             if (ok)
                 s->info.configured = true;
         }
@@ -3462,10 +3625,7 @@ bool mc_send_popup_configure(struct mc *mc, uint32_t popup_id, int32_t x, int32_
     if (ok && serial != 0) {
         struct mc_surface *s = mc_find_surface_by_popup_locked(mc, popup_id);
         if (s && s->info.xdg_surface_id) {
-            uint8_t sargs[4];
-            wire_put_u32(sargs, serial);
-            ok = mc_send_raw_locked(mc, s->info.xdg_surface_id, EV_XDG_SURFACE_CONFIGURE,
-                                    sargs, sizeof(sargs), -1);
+            ok = mc_send_xdg_configure_locked(mc, s, serial);
             if (ok)
                 s->info.configured = true;
         }

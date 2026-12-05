@@ -2,10 +2,13 @@
  * runs concurrently with them. While EGL blocks a swap, as Mesa's eglSwapBuffers does when the
  * compositor withholds the frame callback of a hidden surface, the owner thread still
  * dispatches configure, frame callback, and output events, resizes the surface, and destroys
- * the globals that a swap uses when the compositor removes them; the next swap applies the
- * configure state before its eglSwapBuffers. A removal of a global that arrives while a swap
- * uses that global, and an announcement of a global that arrives while a swap reads the
- * globals, wait for the swap. Run a single case by passing its name as the only argument. */
+ * the globals that a swap uses when the compositor removes them. A removal of a global that
+ * arrives while a swap uses that global, and an announcement of a global that arrives while a
+ * swap reads the globals, wait for the swap. The geometry cases check that each commit that
+ * acknowledges a configure or carries a new scale or viewport destination carries a buffer of
+ * that geometry: the mock EGL, like Mesa, gives a frame its back buffer at the first draw after
+ * the previous swap, so a swap resizes the wl_egl_window after its eglSwapBuffers and the next
+ * swap sends the new geometry. Run a single case by passing its name as the only argument. */
 #define _GNU_SOURCE
 
 #include "mock_compositor.h"
@@ -120,20 +123,29 @@ static void resume_swap(void)
     pthread_mutex_unlock(&g_pause_mutex);
 }
 
-static struct mc *start(void)
+/* Starts the mock compositor with cfg, or with frame callbacks that fire only when a case
+ * sends them, so no owner-thread handler runs during a swap unless the case asks for it. In
+ * every case the compositor raises the xdg_surface errors for a buffer before the first
+ * acknowledgement and for a repeated or unknown serial. The mock EGL attaches a buffer of the
+ * back buffer's size to each swap's commit. */
+static struct mc *start_with(const struct mc_config *cfg)
 {
     mock_egl_reset();
-    /* Frame callbacks fire only when a case sends them, so no owner-thread handler runs
-     * during a swap unless the case asks for it. */
-    struct mc_config cfg = {.manual_frame_done = true};
-    struct mc *mc = mc_start(&cfg);
+    struct mc_config c = cfg ? *cfg : (struct mc_config){.manual_frame_done = true};
+    c.check_configure_serials = true;
+    struct mc *mc = mc_start(&c);
     assert(mc != NULL);
     assert(mc_init_yasl(mc, NULL) == 0);
+    mock_egl.shm_name = mc_global_name(mc, MC_OBJ_SHM);
+    assert(mock_egl.shm_name != 0);
     return mc;
 }
 
+static struct mc *start(void) { return start_with(NULL); }
+
 static void stop(struct mc *mc)
 {
+    assert(mc_protocol_errors(mc) == 0);
     assert(yasl_shutdown() == 0);
     mc_stop(mc);
     assert(mock_egl.window_creates == mock_egl.window_destroys);
@@ -141,17 +153,23 @@ static void stop(struct mc *mc)
     assert(mock_egl.surface_creates == mock_egl.surface_destroys);
 }
 
-static yasl_surface *create_window(struct mc *mc, bool tearing)
+static yasl_surface *create_sized(struct mc *mc, size_t index, int width, int height,
+                                  bool tearing)
 {
     yasl_surface *s = yasl_surface_create(&(struct yasl_surface_options){
-        .title = "gl-swap", .width = 160, .height = 120, .type = YASL_SURFACE_GL,
+        .title = "gl-swap", .width = width, .height = height, .type = YASL_SURFACE_GL,
         .tearing = tearing, .gl = {.major = 3, .minor = 3},
     });
     assert(s != NULL);
-    assert(mc_wait_toplevel(mc, 0, 0, NULL));
+    assert(mc_wait_toplevel(mc, index, 0, NULL));
     assert(mc_display_roundtrip(s) == 0);
     mc_drain_events(NULL, 0, 0);
     return s;
+}
+
+static yasl_surface *create_window(struct mc *mc, bool tearing)
+{
+    return create_sized(mc, 0, 160, 120, tearing);
 }
 
 static void destroy_window(struct mc *mc, yasl_surface *s)
@@ -294,16 +312,44 @@ static bool is_window(const yasl_event *ev, void *ud)
            ev->window.width == m->width && ev->window.height == m->height;
 }
 
-/* Presents on the calling thread and requires the wl_egl_window to resize to width x height
- * right before that swap's eglSwapBuffers. */
-static uint64_t expect_resize_at_swap(struct mc *mc, yasl_surface *s, int width, int height)
+/* Draws a frame, as GL rendering does, presents it on the calling thread, and returns the
+ * record of the commit that the swap made. */
+static struct mc_commit_info frame(struct mc *mc, yasl_surface *s)
+{
+    uint32_t id = mc_surface_id(s);
+    struct commit_wait w = {id, surface_info(mc, s).commit_count};
+    assert(yasl_gl_make_current(s) == 0);
+    mock_egl_draw();
+    assert(yasl_gl_present(s, 0) == 0);
+    assert(mc_wait_until(mc, committed, &w, 5000));
+    assert(mc_protocol_errors(mc) == 0);
+    struct mc_commit_info c;
+    assert(mc_surface_commit_at(mc, id, w.commits, &c));
+    assert(c.attached && c.buffer_id != 0);
+    return c;
+}
+
+/* Requires that commit c carries a buffer of width x height and that a viewport destination
+ * it carries matches that buffer at scale 1. */
+static void expect_buffer(const struct mc_commit_info *c, int width, int height)
+{
+    assert(c->buffer_width == width && c->buffer_height == height);
+    assert(!c->viewport_set || (c->viewport_w == width && c->viewport_h == height));
+}
+
+/* Presents a frame drawn into a buffer of the old size and requires the wl_egl_window to resize
+ * to width x height right after that swap's eglSwapBuffers, without acknowledging a configure
+ * or publishing a geometry in the swap's commit. */
+static void expect_resize_after_swap(struct mc *mc, yasl_surface *s, int old_width,
+                                     int old_height, int width, int height)
 {
     int resizes = mock_egl.window_resizes;
-    uint64_t seq = present(mc, s, 0);
+    struct mc_commit_info c = frame(mc, s);
+    expect_buffer(&c, old_width, old_height);
+    assert(!c.acked && !c.viewport_set && !c.scale_set);
     assert(mock_egl.window_resizes == resizes + 1);
     assert(mock_egl.last_resize_width == width && mock_egl.last_resize_height == height);
-    assert(mock_egl.last_resize_swap == mock_egl.swap_calls - 1);
-    return seq;
+    assert(mock_egl.last_resize_swap == mock_egl.swap_calls);
 }
 
 /* A frame callback that fires during the swap that requested it runs on the owner thread
@@ -329,9 +375,9 @@ static void test_frame_done(void)
 }
 
 /* A configure that arrives during a swap runs on the owner thread without waiting for the
- * swap and reports the new size at once. The swap that is blocked already committed, so the
- * next swap resizes the wl_egl_window and acknowledges the configure before its
- * eglSwapBuffers, in the commit that carries the new size. */
+ * swap and reports the new size at once. The blocked swap already committed, and it resizes
+ * the wl_egl_window when it returns, so the next frame is drawn at the new size and its swap
+ * acknowledges the configure in the commit that carries that size. */
 static void test_configure(void)
 {
     struct mc *mc = start();
@@ -346,15 +392,17 @@ static void test_configure(void)
     struct window_match resized = {s, 400, 300};
     yasl_event ev;
     assert(mc_wait_event_matching(&ev, is_window, &resized, 0));
+    int resizes = mock_egl.window_resizes;
     finish_swap(&job, thread);
+    assert(mock_egl.window_resizes == resizes + 1);
+    assert(mock_egl.last_resize_width == 400 && mock_egl.last_resize_height == 300);
+    assert(mock_egl.last_resize_swap == mock_egl.swap_calls);
     assert(mc_display_roundtrip(s) == 0);
     assert(surface_info(mc, s).last_ack_serial != serial);
 
-    uint64_t seq = expect_resize_at_swap(mc, s, 400, 300);
-    struct mc_req_view ack, commit;
-    assert(mc_wait_obj_request(mc, si.xdg_surface_id, MC_OP_XDG_SURFACE_ACK_CONFIGURE, seq, 0, &ack));
-    assert(mc_wait_obj_request(mc, si.surface_id, MC_OP_SURFACE_COMMIT, seq, 0, &commit));
-    assert(ack.seq < commit.seq);
+    struct mc_commit_info c = frame(mc, s);
+    expect_buffer(&c, 400, 300);
+    assert(c.acked && c.ack_serial == serial);
     assert(surface_info(mc, s).last_ack_serial == serial);
     destroy_window(mc, s);
 }
@@ -362,7 +410,8 @@ static void test_configure(void)
 static void request_size_step(void *ud) { assert(yasl_surface_request_size(ud, 300, 200) == 0); }
 
 /* A size request during a swap returns without waiting for the swap and defers the resize of
- * the wl_egl_window, which the rendering thread uses, to the next swap. */
+ * the wl_egl_window, which the rendering thread uses, to the swap, which resizes it when
+ * eglSwapBuffers returns. */
 static void test_set_size(void)
 {
     struct mc *mc = start();
@@ -376,11 +425,14 @@ static void test_set_size(void)
     struct window_match resized = {s, 300, 200};
     yasl_event ev;
     assert(mc_wait_event_matching(&ev, is_window, &resized, 0));
-    finish_swap(&job, thread);
-    /* The blocked swap had passed its resize before the request, so neither thread resized the
-     * wl_egl_window for the request. */
     assert(mock_egl.window_resizes == resizes);
-    expect_resize_at_swap(mc, s, 300, 200);
+    finish_swap(&job, thread);
+    assert(mock_egl.window_resizes == resizes + 1);
+    assert(mock_egl.last_resize_width == 300 && mock_egl.last_resize_height == 200);
+    assert(mock_egl.last_resize_swap == mock_egl.swap_calls);
+    struct mc_commit_info c = frame(mc, s);
+    expect_buffer(&c, 300, 200);
+    assert(c.viewport_set && !c.acked);
     destroy_window(mc, s);
 }
 
@@ -398,6 +450,182 @@ static void test_output(void)
     run_during_swap(roundtrip_step, s, &job);
     finish_swap(&job, thread);
     present(mc, s, 0);
+    destroy_window(mc, s);
+}
+
+/* Sends a toplevel configure of width x height (0 lets the client pick) and returns its serial
+ * once YASL dispatched it. When expect_width is nonzero, YASL must report a WINDOW event with
+ * that logical size. */
+static uint32_t configure(struct mc *mc, yasl_surface *s, int width, int height, int expect_width,
+                          int expect_height)
+{
+    uint32_t serial = mc_next_serial(mc);
+    assert(mc_send_toplevel_configure(mc, surface_info(mc, s).toplevel_id, width, height, NULL, 0,
+                                      serial));
+    assert(mc_display_roundtrip(s) == 0);
+    if (expect_width) {
+        struct window_match resized = {s, expect_width, expect_height};
+        yasl_event ev;
+        assert(mc_wait_event_matching(&ev, is_window, &resized, 0));
+    }
+    mc_drain_events(NULL, 0, 0);
+    return serial;
+}
+
+/* The first frame acknowledges the initial configure with a buffer of the initial size. A
+ * configure that changes the size reports the new size at once, but the frame drawn next still
+ * has a buffer of the old size, so its commit neither acknowledges the configure nor sets the
+ * new viewport destination; the swap resizes the wl_egl_window after eglSwapBuffers, and the
+ * frame after it acknowledges the configure with a buffer of the new size. A configure that
+ * preserves the size is acknowledged by the next frame without a resize. */
+static void test_geometry_configure(void)
+{
+    struct mc *mc = start();
+    yasl_surface *s = create_window(mc, false);
+    struct mc_commit_info c = frame(mc, s);
+    expect_buffer(&c, 160, 120);
+    assert(c.acked && c.viewport_set);
+
+    uint32_t serial = configure(mc, s, 400, 300, 400, 300);
+    expect_resize_after_swap(mc, s, 160, 120, 400, 300);
+    c = frame(mc, s);
+    expect_buffer(&c, 400, 300);
+    assert(c.acked && c.ack_serial == serial && c.viewport_set);
+
+    int resizes = mock_egl.window_resizes;
+    serial = configure(mc, s, 400, 300, 0, 0);
+    c = frame(mc, s);
+    expect_buffer(&c, 400, 300);
+    assert(c.acked && c.ack_serial == serial);
+    c = frame(mc, s);
+    expect_buffer(&c, 400, 300);
+    assert(!c.acked && !c.viewport_set);
+    assert(mock_egl.window_resizes == resizes);
+    destroy_window(mc, s);
+}
+
+/* A size request before the first frame does not change the buffer of that frame, which
+ * acknowledges the initial configure with the initial size, so the compositor maps the surface
+ * at the configured size; the next frame has the requested size and its viewport destination.
+ * A later request takes effect the same way, one frame after the request. */
+static void test_geometry_request_size(void)
+{
+    struct mc *mc = start();
+    yasl_surface *s = create_window(mc, false);
+    assert(yasl_surface_request_size(s, 300, 200) == 0);
+    struct mc_commit_info c = frame(mc, s);
+    expect_buffer(&c, 160, 120);
+    assert(c.acked && c.viewport_set);
+    assert(mock_egl.last_resize_width == 300 && mock_egl.last_resize_height == 200);
+    assert(mock_egl.last_resize_swap == mock_egl.swap_calls);
+    c = frame(mc, s);
+    expect_buffer(&c, 300, 200);
+    assert(!c.acked && c.viewport_set);
+
+    assert(yasl_surface_request_size(s, 240, 180) == 0);
+    expect_resize_after_swap(mc, s, 300, 200, 240, 180);
+    c = frame(mc, s);
+    expect_buffer(&c, 240, 180);
+    assert(!c.acked && c.viewport_set);
+    destroy_window(mc, s);
+}
+
+/* Without wp_viewporter, the compositor requires the buffer scale to divide the size of the
+ * buffer that each commit carries. A scale change to 2 on a surface of odd size reports the
+ * new geometry at once, but the frame drawn next still has the odd-sized buffer, so its commit
+ * retains scale 1; the frame after the resize carries scale 2 with the doubled buffer and the
+ * acknowledgement. A scale change that preserves the buffer size, from 2 back to 1 at twice the
+ * logical size, applies with the next frame. */
+static void test_geometry_scale(void)
+{
+    struct mc_config cfg = {
+        .manual_frame_done = true, .no_viewporter = true, .no_fractional_scale = true,
+        .check_buffer_scale = true,
+    };
+    struct mc *mc = start_with(&cfg);
+    yasl_surface *s = create_sized(mc, 0, 161, 121, false);
+    struct mc_commit_info c = frame(mc, s);
+    expect_buffer(&c, 161, 121);
+    assert(c.acked && c.buffer_scale == 1);
+
+    uint32_t id = mc_surface_id(s);
+    assert(mc_send_surface_preferred_scale(mc, id, 2));
+    uint32_t serial = configure(mc, s, 0, 0, 161, 121);
+    expect_resize_after_swap(mc, s, 161, 121, 322, 242);
+    c = frame(mc, s);
+    expect_buffer(&c, 322, 242);
+    assert(c.scale_set && c.buffer_scale == 2 && c.acked && c.ack_serial == serial);
+
+    int resizes = mock_egl.window_resizes;
+    assert(mc_send_surface_preferred_scale(mc, id, 1));
+    serial = configure(mc, s, 322, 242, 322, 242);
+    c = frame(mc, s);
+    expect_buffer(&c, 322, 242);
+    assert(c.scale_set && c.buffer_scale == 1 && c.acked && c.ack_serial == serial);
+    assert(mock_egl.window_resizes == resizes);
+    assert(mc_display_roundtrip(s) == 0);
+    destroy_window(mc, s);
+}
+
+/* The compositor sends the initial configure only after surface_build_gl, at another size, as a
+ * compositor that sends configures from its idle loop can. An xdg_surface must acknowledge a
+ * configure before its first buffer, so the first frame acknowledges that configure with the
+ * buffer and viewport destination of the initial size; the swap resizes the wl_egl_window after
+ * eglSwapBuffers, and the next frame carries the configured size without a second
+ * acknowledgement. A later configure that preserves the size is acknowledged by the next
+ * frame. */
+static void test_geometry_late_configure(void)
+{
+    struct mc_config cfg = {.manual_frame_done = true, .manual_configure = true};
+    struct mc *mc = start_with(&cfg);
+    yasl_surface *s = create_window(mc, false);
+    assert(surface_info(mc, s).ack_count == 0);
+    uint32_t serial = configure(mc, s, 400, 300, 400, 300);
+    int resizes = mock_egl.window_resizes;
+    struct mc_commit_info c = frame(mc, s);
+    expect_buffer(&c, 160, 120);
+    assert(c.acked && c.ack_serial == serial && c.viewport_set);
+    assert(mock_egl.window_resizes == resizes + 1);
+    assert(mock_egl.last_resize_width == 400 && mock_egl.last_resize_height == 300);
+    assert(mock_egl.last_resize_swap == mock_egl.swap_calls);
+    c = frame(mc, s);
+    expect_buffer(&c, 400, 300);
+    assert(!c.acked && c.viewport_set);
+
+    serial = configure(mc, s, 0, 0, 0, 0);
+    c = frame(mc, s);
+    expect_buffer(&c, 400, 300);
+    assert(c.acked && c.ack_serial == serial);
+    assert(surface_info(mc, s).ack_count == 2);
+    destroy_window(mc, s);
+}
+
+/* Without wp_viewporter, a preferred scale of 2 and the initial configure arrive after
+ * surface_build_gl on a surface of odd size. The first frame acknowledges the configure with
+ * the odd-sized buffer at scale 1, and the frame after the resize carries scale 2 with the
+ * doubled buffer, so no commit pairs a scale with a buffer that it does not divide. */
+static void test_geometry_late_scale(void)
+{
+    struct mc_config cfg = {
+        .manual_frame_done = true, .manual_configure = true, .no_viewporter = true,
+        .no_fractional_scale = true, .check_buffer_scale = true,
+    };
+    struct mc *mc = start_with(&cfg);
+    yasl_surface *s = create_sized(mc, 0, 161, 121, false);
+    assert(surface_info(mc, s).ack_count == 0);
+    assert(mc_send_surface_preferred_scale(mc, mc_surface_id(s), 2));
+    uint32_t serial = configure(mc, s, 0, 0, 161, 121);
+    int resizes = mock_egl.window_resizes;
+    struct mc_commit_info c = frame(mc, s);
+    expect_buffer(&c, 161, 121);
+    assert(c.acked && c.ack_serial == serial && c.buffer_scale == 1);
+    assert(mock_egl.window_resizes == resizes + 1);
+    assert(mock_egl.last_resize_width == 322 && mock_egl.last_resize_height == 242);
+    assert(mock_egl.last_resize_swap == mock_egl.swap_calls);
+    c = frame(mc, s);
+    expect_buffer(&c, 322, 242);
+    assert(c.scale_set && c.buffer_scale == 2 && !c.acked);
+    assert(mc_display_roundtrip(s) == 0);
     destroy_window(mc, s);
 }
 
@@ -594,6 +822,98 @@ static void test_add_in_use(void)
     }
 }
 
+struct stress_job {
+    yasl_surface *surfaces[2];
+    atomic_bool stop;
+    atomic_int presents, failures;
+};
+
+static void *present_continuously(void *arg)
+{
+    struct stress_job *job = arg;
+    uint64_t token = 1;
+    while (!atomic_load(&job->stop)) {
+        for (int i = 0; i < 2; i++) {
+            if (yasl_gl_make_current(job->surfaces[i]) != 0) {
+                atomic_fetch_add(&job->failures, 1);
+                continue;
+            }
+            mock_egl_draw();
+            if (yasl_gl_present(job->surfaces[i], token++) != 0)
+                atomic_fetch_add(&job->failures, 1);
+            else
+                atomic_fetch_add(&job->presents, 1);
+            nanosleep(&(struct timespec){.tv_nsec = 100000}, NULL);
+        }
+    }
+    yasl_gl_make_current(NULL);
+    return NULL;
+}
+
+/* A rendering thread presents two surfaces, one with tearing, while the owner thread, for a
+ * bounded number of steps, dispatches configures, output and scale events, and the removal and
+ * announcement of the globals that a swap uses, and requests size changes. The case exercises
+ * the lock graph of gl_swap_mutex, gl_state_mutex, native_mutex, and fb_mutex under TSan and
+ * ASan, and every viewport destination that a commit carries must match that commit's
+ * buffer. */
+static void test_stress(void)
+{
+    enum { STEPS = 120 };
+    struct mc_config cfg = {0};
+    struct mc *mc = start_with(&cfg);
+    yasl_surface *a = create_sized(mc, 0, 160, 120, false);
+    yasl_surface *b = create_sized(mc, 1, 160, 120, true);
+    struct mc_surface_info sa = surface_info(mc, a), sb = surface_info(mc, b);
+    struct stress_job job = {.surfaces = {a, b}};
+    pthread_t thread;
+    assert(pthread_create(&thread, NULL, present_continuously, &job) == 0);
+    uint32_t names[4];
+    for (size_t k = 0; k < 4; k++)
+        assert((names[k] = mc_global_name(mc, g_globals[k].kind)) != 0);
+    for (int i = 0; i < STEPS; i++) {
+        int w = 200 + (i * 37) % 300, h = 150 + (i * 53) % 200;
+        assert(mc_send_toplevel_configure(mc, (i & 1) ? sb.toplevel_id : sa.toplevel_id, w, h,
+                                          NULL, 0, mc_next_serial(mc)));
+        if (i % 3 == 0) {
+            assert(mc_send_surface_leave(mc, sa.surface_id, 0));
+            assert(mc_send_surface_enter(mc, sa.surface_id, 0));
+        }
+        if (i % 7 == 0) {
+            assert(mc_send_output_scale(mc, 0, (i / 7) % 2 ? 2 : 1));
+            assert(mc_send_output_mode(mc, 0, 1, 1920, 1080, (i / 7) % 2 ? 60000 : 144000));
+            assert(mc_send_output_done(mc, 0));
+        }
+        if (i % 5 == 0)
+            assert(yasl_surface_request_size((i & 2) ? a : b, 180 + i % 50, 140 + i % 40) == 0);
+        if (i % 11 == 0) {
+            size_t k = (size_t)(i / 11) % 4;
+            if (names[k]) {
+                assert(mc_send_global_remove(mc, names[k]));
+                names[k] = 0;
+            } else {
+                assert((names[k] = mc_add_global(mc, g_globals[k].interface,
+                                                 g_globals[k].version)) != 0);
+            }
+        }
+        assert(mc_display_roundtrip(a) == 0);
+        mc_drain_events(NULL, 0, 0);
+        nanosleep(&(struct timespec){.tv_nsec = 1500000}, NULL);
+    }
+    atomic_store(&job.stop, true);
+    assert(pthread_join(thread, NULL) == 0);
+    assert(atomic_load(&job.failures) == 0 && atomic_load(&job.presents) > 0);
+    for (int i = 0; i < 2; i++) {
+        uint32_t id = mc_surface_id(job.surfaces[i]);
+        struct mc_commit_info c;
+        for (size_t n = 0; mc_surface_commit_at(mc, id, n, &c); n++)
+            assert(!c.viewport_set || !c.buffer_id ||
+                   (c.viewport_w == c.buffer_width && c.viewport_h == c.buffer_height));
+    }
+    mc_drain_events(NULL, 0, 0);
+    assert(yasl_surface_destroy(b) == 0);
+    destroy_window(mc, a);
+}
+
 static const struct {
     const char *name;
     void (*run)(void);
@@ -605,6 +925,12 @@ static const struct {
     {"remove_blocked", test_remove_blocked},
     {"remove_in_use", test_remove_in_use},
     {"add_in_use", test_add_in_use},
+    {"geometry_configure", test_geometry_configure},
+    {"geometry_request_size", test_geometry_request_size},
+    {"geometry_scale", test_geometry_scale},
+    {"geometry_late_configure", test_geometry_late_configure},
+    {"geometry_late_scale", test_geometry_late_scale},
+    {"stress", test_stress},
 };
 
 int main(int argc, char **argv)

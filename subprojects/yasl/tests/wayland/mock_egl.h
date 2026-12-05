@@ -27,6 +27,12 @@ struct mock_egl_state {
     /* When true, eglSwapBuffers commits the wl_surface of the swapped surface's
      * wl_egl_window and flushes the display, as Mesa's EGL does. */
     bool commit_on_swap;
+    /* Registry name of the compositor's wl_shm. When nonzero, each wl_egl_window binds that
+     * wl_shm at its first swap, and eglSwapBuffers attaches a wl_buffer of the back buffer's
+     * size before its commit, as Mesa does; when 0, the commit carries no buffer. As in Mesa,
+     * a surface receives its back buffer at mock_egl_draw(), or at eglSwapBuffers when nothing was
+     * drawn since the last swap, with its wl_egl_window's size at that moment. */
+    uint32_t shm_name;
     /* When true, eglChooseConfig, eglBindAPI, eglCreateContext, or eglCreateWindowSurface
      * fails. */
     bool fail_choose_config;
@@ -54,8 +60,11 @@ struct mock_egl_state {
     int last_resize_width;
     int last_resize_height;
     /* swap_calls at the last wl_egl_window_resize call, so a resize made right before the
-     * N-th eglSwapBuffers records N - 1. */
+     * N-th eglSwapBuffers records N - 1, and one made right after it records N. */
     int last_resize_swap;
+    /* Size of the back buffer that the last successful eglSwapBuffers presented. */
+    int last_swap_width;
+    int last_swap_height;
     /* Successful creations; failed calls count only in create_surface_calls. */
     int context_creates;
     int context_destroys;
@@ -76,6 +85,11 @@ extern struct mock_egl_state mock_egl;
  * knobs: extensions "EGL_KHR_create_context", driver_name "radeonsi", commit_on_swap true,
  * and no injected failures. Call it while no mock EGL surface or window exists. */
 void mock_egl_reset(void);
+
+/* Stands for GL drawing into the surface that is current on the calling thread: the surface
+ * receives a back buffer at its wl_egl_window's size unless it already has one since its last
+ * swap. */
+void mock_egl_draw(void);
 
 /* Waits up to timeout_ms for an EGL call that block_swap or block_make_current blocks.
  * Returns false on timeout. Any thread can call it. */

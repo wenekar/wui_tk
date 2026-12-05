@@ -98,19 +98,21 @@ static void frame_done(void *data, struct wl_callback *cb, uint32_t ms)
 {
     struct wayland_surface *w = data;
     bool gl = w->base.presenter == YASL_PRIVATE_PRESENTER_GL;
+    /* A GL swap arms the next callback under gl_state_mutex and reads the clock to decide
+     * whether that frame samples the refresh, so this section also contains the clock update. */
     if (gl) pthread_mutex_lock(&w->gl_state_mutex);
     wl_callback_destroy(cb);
     w->frame_cb = NULL;
     atomic_store(&w->frame_in_flight, false);
-    bool sample = w->sample_refresh;
-    if (gl) pthread_mutex_unlock(&w->gl_state_mutex);
     if (!w->conn->pres_clock_known || !w->conn->presentation) {
         uint64_t now = yasl_private_loop_now_ns();
         if (gl) pthread_mutex_lock(&w->fb_mutex);
-        yasl_private_clock_presented(&w->clock, yasl_private_clock_extend_ms(ms, now), sample);
+        yasl_private_clock_presented(&w->clock, yasl_private_clock_extend_ms(ms, now),
+                                     w->sample_refresh);
         w->clock.source = YASL_PRIVATE_TIMING_FRAME_CALLBACK;
         if (gl) pthread_mutex_unlock(&w->fb_mutex);
     }
+    if (gl) pthread_mutex_unlock(&w->gl_state_mutex);
     yasl_private_surface_notify_frame_shown(&w->base);
     if (w->base.presenter != YASL_PRIVATE_PRESENTER_CPU) yasl_private_surface_notify_refresh(&w->base);
     else if (w->want_draw) wayland_surface_schedule_redraw(&w->base);
@@ -194,7 +196,7 @@ int surface_feedback_init(struct wayland_surface *w)
 void surface_feedback_fini(struct wayland_surface *w) { pthread_mutex_destroy(&w->fb_mutex); }
 
 /* Callers hold gl_swap_mutex for GL surfaces, so no swap has an entry in_swap. A token still
- * pending here resolves UNTRACKED; after yasl_surface_destroy the event queue drops it. */
+ * pending at release resolves UNTRACKED; after yasl_surface_destroy the event queue drops it. */
 void surface_feedback_destroy(struct wayland_surface *w)
 {
     uint64_t tokens[FEEDBACK_POOL];
@@ -286,7 +288,11 @@ static void presented(void *data, struct wp_presentation_feedback *proxy,
         ns = conn_pres_to_mono(w->conn,
                 (((uint64_t)tv_sec_hi << 32) | tv_sec_lo) * 1000000000ull + tv_nsec);
         if (refresh) w->clock.refresh_ns = refresh;
-        if (ns) { w->clock.last_present_ns = ns; w->clock.source = YASL_PRIVATE_TIMING_PRESENTATION; }
+        if (ns) {
+            w->clock.last_present_ns = ns;
+            w->clock.source = YASL_PRIVATE_TIMING_PRESENTATION;
+            w->variable_rate = flags & WP_PRESENTATION_FEEDBACK_KIND_VARIABLE_RATE;
+        }
     }
     struct feedback_report r = feedback_resolve_locked(feedback,
             ns ? YASL_PRESENTED_SHOWN : YASL_PRESENTED_UNTRACKED, ns, ns ? refresh : 0,
@@ -351,21 +357,34 @@ struct latency_feedback *surface_request_presentation_feedback(struct wayland_su
 
 /* Frame-callback times have an undefined base and millisecond resolution (wayland.xml,
  * wl_surface.frame), so only a clock fed by presentation feedback yields targets in the
- * presentation clock. Without a bound wp_presentation, no further feedback updates that
- * clock, so commits stay untimed until feedback from a new global arrives. GL callers hold
- * native_mutex, which guards presentation and the presentation clock, and fb_mutex, under
- * which the owner thread writes the frame clock of a GL surface. */
+ * presentation clock. Without a bound wp_presentation, YASL requests no new feedback, so the
+ * clock goes stale once the outstanding feedback resolves, and commits stay untimed until
+ * feedback from a new global arrives. GL callers hold native_mutex, which guards presentation
+ * and the presentation clock, and fb_mutex, under which the owner thread writes the frame
+ * clock and variable_rate of a GL surface. */
 void surface_time_commit(struct wayland_surface *w)
 {
+    /* presentation-time.xml (variable_rate): the compositor already shows the update no
+     * sooner than refresh after the previous presentation and otherwise as soon as it is
+     * ready, so a timestamp could only delay it. */
     if (!w->commit_timer || !w->conn->presentation ||
-        w->clock.source != YASL_PRIVATE_TIMING_PRESENTATION)
+        w->clock.source != YASL_PRIVATE_TIMING_PRESENTATION || w->variable_rate)
         return;
-    /* commit-timing-v1.xml (set_timestamp): aim at the next refresh after the last
-     * presentation, and only when it lies within 1.5 intervals. */
+    /* commit-timing-v1.xml (set_timestamp): the update shows at the first refresh at or after
+     * the timestamp, so YASL targets the next refresh after the last presentation, and only
+     * when it lies within 1.5 intervals. A timestamp at exactly that refresh sits on the
+     * compositor's boundary, and the round trip through CLOCK_MONOTONIC moves it by
+     * microseconds. Weston compares the timestamp with a refresh boundary to the nanosecond,
+     * both against a scheduled repaint (commit-timing.c) and when it rounds the timestamp up
+     * to the refresh that contains it on an idle output (weston_output_repaint_from_present),
+     * so a timestamp 1 ns past the boundary selects the following refresh; KWin's render loop
+     * selects the first refresh strictly after the timestamp. So the timestamp aims a quarter
+     * interval early. The previous refresh is already past, so the early timestamp still
+     * selects the next one. */
     uint64_t now = yasl_private_loop_now_ns();
     uint64_t next = yasl_private_clock_next_present_ns(&w->clock);
     if (next <= now || next - now >= (uint64_t)(w->clock.refresh_ns * 1.5)) return;
-    uint64_t target = conn_mono_to_pres(w->conn, next);
+    uint64_t target = conn_mono_to_pres(w->conn, next - (uint64_t)(w->clock.refresh_ns / 4));
     if (!target) return;
     uint64_t sec = target / 1000000000ull;
     wp_commit_timer_v1_set_timestamp(w->commit_timer,

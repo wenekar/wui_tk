@@ -255,17 +255,28 @@ static void test_deferred_gl_ack_and_pacing(void)
         assert(si.ack_count == acks_before);
         assert(mock_egl.window_resizes == resizes_before);
 
+        /* The first frame's buffer has the initial size, so its swap acknowledges the initial
+         * configure and resizes the wl_egl_window after eglSwapBuffers; the next swap
+         * acknowledges the resize with a buffer of the new size. */
         assert(yasl_gl_make_current(gl_surf) == 0);
         assert(yasl_gl_present(gl_surf, 0) == 0);
         assert(mock_egl.swap_calls == 1);
         mc_display_flush(gl_surf);
         assert(mc_display_roundtrip(gl_surf) == 0);
-
         assert(mc_get_surface(mc, surf_id, &si));
-        assert(si.ack_count == acks_before + 1);
-        assert(si.last_ack_serial == resize_serial);
+        assert(si.ack_count == acks_before + 1 && si.last_ack_serial != resize_serial);
         assert(mock_egl.window_resizes == resizes_before + 1);
         assert(mock_egl.last_resize_width == 500 && mock_egl.last_resize_height == 400);
+        assert(mock_egl.last_resize_swap == 1);
+
+        assert(yasl_gl_present(gl_surf, 0) == 0);
+        assert(mock_egl.swap_calls == 2);
+        mc_display_flush(gl_surf);
+        assert(mc_display_roundtrip(gl_surf) == 0);
+        assert(mc_get_surface(mc, surf_id, &si));
+        assert(si.ack_count == acks_before + 2);
+        assert(si.last_ack_serial == resize_serial);
+        assert(mock_egl.window_resizes == resizes_before + 1);
         assert(si.fifo_id != 0 && si.fifo_set_barrier_count > 0);
         assert(si.commit_timer_id != 0 && si.last_pres_fb_id != 0);
 
@@ -280,7 +291,7 @@ static void test_deferred_gl_ack_and_pacing(void)
         assert(mc_display_roundtrip(gl_surf) == 0);
 
         assert(yasl_gl_present(gl_surf, 0) == 0);
-        assert(mock_egl.swap_calls == 2);
+        assert(mock_egl.swap_calls == 3);
         mc_display_flush(gl_surf);
         assert(mc_display_roundtrip(gl_surf) == 0);
 
@@ -292,7 +303,7 @@ static void test_deferred_gl_ack_and_pacing(void)
         /* Setting swap interval to 0 disables FIFO barriers and commit-timing pacing. */
         assert(yasl_gl_set_swap_interval(gl_surf, 0) == 0);
         assert(yasl_gl_present(gl_surf, 0) == 0);
-        assert(mock_egl.swap_calls == 3);
+        assert(mock_egl.swap_calls == 4);
         mc_display_flush(gl_surf);
         assert(mc_display_roundtrip(gl_surf) == 0);
         assert(mc_get_surface(mc, surf_id, &si));

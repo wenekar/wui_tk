@@ -10,7 +10,9 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <time.h>
+#include <unistd.h>
 #include <wayland-client.h>
 #include <wayland-egl.h>
 
@@ -26,13 +28,24 @@
 
 #define MOCK_EGL_SLOTS 16
 
+/* The wl_shm objects of a window use a private queue that nothing dispatches, so the mock EGL
+ * never dispatches events of the display that YASL reads. */
 struct mock_window {
     struct wl_surface *surface;
+    int width, height;
+    struct wl_event_queue *queue;
+    struct wl_display *wrapper;
+    struct wl_registry *registry;
+    struct wl_shm *shm;
+    struct wl_buffer *buffer;
+    int buffer_width, buffer_height;
     bool live;
 };
 
 struct mock_surface {
     struct mock_window *window;
+    int back_width, back_height;
+    bool has_back;
     bool live;
 };
 
@@ -116,6 +129,81 @@ static struct mock_surface *surface_slot(EGLSurface surf)
         if ((EGLSurface)&g_surfaces[i] == surf && g_surfaces[i].live)
             return &g_surfaces[i];
     return NULL;
+}
+
+static void take_back_buffer(struct mock_surface *s)
+{
+    if (s->has_back || !s->window)
+        return;
+    s->back_width = s->window->width;
+    s->back_height = s->window->height;
+    s->has_back = true;
+}
+
+/* Returns a wl_buffer of the given size for w, binding the compositor's wl_shm on first use. */
+static struct wl_buffer *window_buffer(struct mock_window *w, int width, int height)
+{
+    if (w->buffer && w->buffer_width == width && w->buffer_height == height)
+        return w->buffer;
+    if (!w->shm) {
+        struct wl_display *display = wl_proxy_get_display((struct wl_proxy *)w->surface);
+        if (!w->queue && !(w->queue = wl_display_create_queue(display)))
+            return NULL;
+        if (!w->wrapper) {
+            if (!(w->wrapper = wl_proxy_create_wrapper(display)))
+                return NULL;
+            wl_proxy_set_queue((struct wl_proxy *)w->wrapper, w->queue);
+        }
+        if (!w->registry && !(w->registry = wl_display_get_registry(w->wrapper)))
+            return NULL;
+        if (!(w->shm = wl_registry_bind(w->registry, mock_egl.shm_name, &wl_shm_interface, 1)))
+            return NULL;
+    }
+    size_t bytes = (size_t)width * (size_t)height * 4u;
+    int fd = memfd_create("mock-egl-buffer", MFD_CLOEXEC);
+    if (fd < 0)
+        return NULL;
+    struct wl_buffer *buffer = NULL;
+    if (ftruncate(fd, (off_t)bytes) == 0) {
+        struct wl_shm_pool *pool = wl_shm_create_pool(w->shm, fd, (int32_t)bytes);
+        if (pool) {
+            buffer = wl_shm_pool_create_buffer(pool, 0, width, height, width * 4,
+                                               WL_SHM_FORMAT_ARGB8888);
+            wl_shm_pool_destroy(pool);
+        }
+    }
+    close(fd);
+    if (!buffer)
+        return NULL;
+    if (w->buffer)
+        wl_buffer_destroy(w->buffer);
+    w->buffer = buffer;
+    w->buffer_width = width;
+    w->buffer_height = height;
+    return buffer;
+}
+
+static void window_release(struct mock_window *w)
+{
+    if (w->buffer)
+        wl_buffer_destroy(w->buffer);
+    if (w->shm)
+        wl_shm_destroy(w->shm);
+    if (w->registry)
+        wl_registry_destroy(w->registry);
+    if (w->wrapper)
+        wl_proxy_wrapper_destroy(w->wrapper);
+    if (w->queue)
+        wl_event_queue_destroy(w->queue);
+    *w = (struct mock_window){0};
+}
+
+void mock_egl_draw(void)
+{
+    struct mock_surface *s = surface_slot(mock_egl.last_bound_api == EGL_OPENGL_ES_API
+                                              ? g_current_surf_gles : g_current_surf_gl);
+    if (s)
+        take_back_buffer(s);
 }
 
 static EGLDisplay mock_egl_get_display(EGLNativeDisplayType dpy)
@@ -318,9 +406,22 @@ static EGLBoolean mock_egl_swap_buffers(EGLDisplay dpy, EGLSurface surf)
         return EGL_FALSE;
     }
     struct mock_surface *s = surface_slot(surf);
+    if (s)
+        take_back_buffer(s);
     if (mock_egl.commit_on_swap && s && s->window && s->window->live && s->window->surface) {
+        struct wl_buffer *buffer = mock_egl.shm_name
+            ? window_buffer(s->window, s->back_width, s->back_height) : NULL;
+        if (buffer) {
+            wl_surface_attach(s->window->surface, buffer, 0, 0);
+            wl_surface_damage_buffer(s->window->surface, 0, 0, s->back_width, s->back_height);
+        }
         wl_surface_commit(s->window->surface);
         wl_display_flush(wl_proxy_get_display((struct wl_proxy *)s->window->surface));
+    }
+    if (s) {
+        mock_egl.last_swap_width = s->back_width;
+        mock_egl.last_swap_height = s->back_height;
+        s->has_back = false;
     }
     if (mock_egl.block_swap)
         block_until_released();
@@ -330,12 +431,11 @@ static EGLBoolean mock_egl_swap_buffers(EGLDisplay dpy, EGLSurface surf)
 static struct wl_egl_window *mock_wl_egl_window_create(struct wl_surface *surface,
                                                        int width, int height)
 {
-    (void)width;
-    (void)height;
     for (size_t i = 0; i < MOCK_EGL_SLOTS; i++) {
         if (g_windows[i].live)
             continue;
-        g_windows[i] = (struct mock_window){.surface = surface, .live = true};
+        g_windows[i] = (struct mock_window){
+            .surface = surface, .width = width, .height = height, .live = true};
         mock_egl.window_creates++;
         return (struct wl_egl_window *)(void *)&g_windows[i];
     }
@@ -346,16 +446,18 @@ static void mock_wl_egl_window_destroy(struct wl_egl_window *win)
 {
     if (!win)
         return;
-    ((struct mock_window *)(void *)win)->live = false;
+    window_release((struct mock_window *)(void *)win);
     mock_egl.window_destroys++;
 }
 
 static void mock_wl_egl_window_resize(struct wl_egl_window *win,
                                       int width, int height, int dx, int dy)
 {
-    (void)win;
     (void)dx;
     (void)dy;
+    struct mock_window *w = (struct mock_window *)(void *)win;
+    w->width = width;
+    w->height = height;
     mock_egl.window_resizes++;
     mock_egl.last_resize_width = width;
     mock_egl.last_resize_height = height;

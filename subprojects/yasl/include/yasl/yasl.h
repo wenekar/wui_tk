@@ -554,7 +554,11 @@ typedef void (*yasl_gl_proc)(void);
  * thread's context, also after DISPLAY_LOST. yasl_gl_present() takes a token
  * as yasl_cpu_commit() does. With a nonzero token, draw into the surface after
  * the previous present: an X11 swap without new drawing sends no frame, and
- * later reports then shift by one frame. */
+ * later reports then shift by one frame. On Wayland, the first frame drawn
+ * after a WINDOW event that changes the pixel size can still have the previous
+ * size, which eglQuerySurface() reports while the application draws it, and
+ * shows at that size; yasl_gl_present() of that frame resizes the surface, so
+ * the next frame has the new size. */
 YASL_API int yasl_gl_make_current(yasl_surface *surface);
 YASL_API yasl_gl_proc yasl_gl_get_proc_address(const char *name);
 YASL_API int yasl_gl_set_swap_interval(yasl_surface *surface, int interval);

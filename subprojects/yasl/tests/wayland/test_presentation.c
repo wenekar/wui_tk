@@ -1,7 +1,8 @@
 /* Public-API wire tests for YASL_EVENT_PRESENTED on Wayland: token ownership, outcomes and
  * flags, clock conversion, the feedback pool, popups, GL swaps on the calling thread and on a
- * rendering thread, swaps that block in EGL, and display loss. The cases follow P1 to P14 of
- * the presentation-feedback design. */
+ * rendering thread, swaps that block in EGL, display loss, and the commit timestamp that the
+ * presentation clock yields. The cases follow P1 to P14 of the presentation-feedback design,
+ * and P15 covers the commit timestamp. */
 #define _GNU_SOURCE
 
 #include "mock_compositor.h"
@@ -535,8 +536,8 @@ struct render_job {
     yasl_surface *surface;
     uint64_t first_token;
     int frames, interval;
-    /* Frames that the rendering thread can present ahead of answered, the frames whose
-     * outcome the owner thread sent. At 2 the feedback pool never evicts. */
+    /* Number of frames that the rendering thread can present beyond answered, the count of
+     * frames whose outcome the owner thread has sent. At 2 the feedback pool never evicts. */
     int ahead;
     _Atomic int answered;
     _Atomic int presented;
@@ -559,14 +560,19 @@ static void *render_frames(void *arg)
     return NULL;
 }
 
+/* The time that the owner thread sends for the frame of token index idx, as presented_ns. */
+static uint64_t frame_time_ns(uint64_t idx) { return 1000000000ull + idx; }
+
 /* Records the rendering-thread reports in out; each token must report once, with the
- * outcome that the owner thread sent for its frame. */
+ * outcome and, when shown, the time that the owner thread sent for its frame. */
 static int note_reports(const struct render_job *job, const yasl_event *out, size_t n, bool *seen)
 {
     for (size_t k = 0; k < n; k++) {
         uint64_t idx = out[k].present.token - job->first_token;
         assert(idx < (uint64_t)job->frames && !seen[idx]);
         assert(out[k].action == (idx % 3 == 2 ? YASL_PRESENTED_DISCARDED : YASL_PRESENTED_SHOWN));
+        assert(out[k].action != YASL_PRESENTED_SHOWN ||
+               out[k].present.presented_ns == frame_time_ns(idx));
         seen[idx] = true;
     }
     return (int)n;
@@ -584,7 +590,9 @@ static bool feedback_ready(struct mc *mc, void *ud)
 }
 
 /* Records the reports of a rendering thread that runs ahead; each token must report once,
- * SHOWN, or UNTRACKED when a later swap evicted its entry. */
+ * SHOWN with the time that the owner thread sent for its frame, or UNTRACKED when a later swap
+ * evicted its entry. A handler that put an evicted frame's outcome on the entry that reused
+ * its slot would report the wrong time. */
 static int note_evicting_reports(const struct render_job *job, const yasl_event *out, size_t n,
                                  bool *seen)
 {
@@ -592,6 +600,8 @@ static int note_evicting_reports(const struct render_job *job, const yasl_event 
         uint64_t idx = out[k].present.token - job->first_token;
         assert(idx < (uint64_t)job->frames && !seen[idx]);
         assert(out[k].action == YASL_PRESENTED_SHOWN || out[k].action == YASL_PRESENTED_UNTRACKED);
+        assert(out[k].action != YASL_PRESENTED_SHOWN ||
+               out[k].present.presented_ns == frame_time_ns(idx));
         seen[idx] = true;
     }
     return (int)n;
@@ -957,6 +967,68 @@ static void test_gl_late_claim(void)
 }
 #endif
 
+/* Commits a CPU frame or presents a GL frame with token 0 and returns its feedback ID. */
+static uint32_t paced_frame(struct mc *mc, yasl_surface *s, bool gl)
+{
+#if TEST_GL
+    if (gl)
+        return present_gl(mc, s, 1, 0);
+#else
+    (void)gl;
+#endif
+    return commit_cpu(mc, s, 0);
+}
+
+/* P15: a commit aims its timestamp a quarter refresh ahead of the refresh after the last
+ * presentation (design 3.2.2), so the compositor's comparison with its predicted refresh
+ * cannot put the frame one refresh late, and a commit after a variable_rate presentation
+ * carries no timestamp. The mock presentation clock is CLOCK_MONOTONIC, so the timestamp is
+ * exact. */
+static void test_commit_timestamp(void)
+{
+    /* At 200 ms, the next refresh comes after each commit, even under sanitizers. */
+    const uint32_t refresh = 200000000u;
+    for (int gl = 0; gl <= TEST_GL; gl++) {
+#if TEST_GL
+        mock_egl_reset();
+#endif
+        struct mc *mc = start(NULL);
+        yasl_surface *s = create_window(mc, gl ? YASL_SURFACE_GL : YASL_SURFACE_CPU, 0);
+        uint32_t id = mc_surface_id(s);
+        struct mc_surface_info si = {0};
+        uint32_t fb = paced_frame(mc, s, gl);
+        uint64_t shown = clock_now_ns(CLOCK_MONOTONIC);
+        send_presented(mc, s, fb, shown, refresh, MC_PRES_KIND_VSYNC | MC_PRES_KIND_FIXED_RATE);
+        fb = paced_frame(mc, s, gl);
+        assert(mc_get_surface(mc, id, &si));
+        assert(si.commit_timer_set_count == 1);
+        assert(si.last_commit_timer_ns == shown + refresh - refresh / 4);
+
+        send_presented(mc, s, fb, clock_now_ns(CLOCK_MONOTONIC), refresh,
+                       MC_PRES_KIND_VSYNC | MC_PRES_KIND_VARIABLE_RATE);
+        fb = paced_frame(mc, s, gl);
+        assert(mc_get_surface(mc, id, &si));
+        assert(si.commit_timer_set_count == 1);
+
+        /* Without a rate kind, as from a version 2 compositor, the display can refresh at a
+         * fixed rate, so the commit is timed again. */
+        shown = clock_now_ns(CLOCK_MONOTONIC);
+        send_presented(mc, s, fb, shown, refresh, MC_PRES_KIND_VSYNC);
+        (void)paced_frame(mc, s, gl);
+        assert(mc_get_surface(mc, id, &si));
+        assert(si.commit_timer_set_count == 2);
+        assert(si.last_commit_timer_ns == shown + refresh - refresh / 4);
+
+#if TEST_GL
+        if (gl)
+            assert(yasl_gl_make_current(NULL) == 0);
+#endif
+        mc_drain_events(NULL, 0, 0);
+        assert(yasl_surface_destroy(s) == 0);
+        stop(mc);
+    }
+}
+
 int main(void)
 {
     /* libwayland retries a lost connection through WAYLAND_DISPLAY once WAYLAND_SOCKET is
@@ -978,6 +1050,7 @@ int main(void)
     test_gl_loss_race();
     test_gl_late_claim();
 #endif
+    test_commit_timestamp();
     puts("presentation: all cases passed");
     return 0;
 }

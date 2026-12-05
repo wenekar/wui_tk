@@ -544,15 +544,31 @@ bool wayland_gl_swap_buffers(struct yasl_private_display *d, struct yasl_surface
         pthread_mutex_unlock(&w->gl_state_mutex);
         pthread_mutex_unlock(&w->gl_swap_mutex); errno = ENOMEM; return false;
     }
-    /* xdg-shell.xml (xdg_surface.ack_configure): resize, publish scale, and ack right
-     * before eglSwapBuffers so the compositor latches the configured size atomically. A
-     * configure that arrives after this block waits for the next swap. */
-    if ((w->has_pending_serial || w->gl_geometry_pending) && w->xdg_surface) {
-        wayland_egl_window_resize(w, w->width, w->height);
-        surface_publish_scale(w);
-        if (w->has_pending_serial) xdg_surface_ack_configure(w->xdg_surface, w->pending_serial);
-        w->has_pending_serial = w->gl_geometry_pending = false;
+    /* xdg-shell.xml (xdg_surface.ack_configure) and wayland.xml (wl_surface.set_buffer_scale):
+     * the buffer that this swap commits has gl_window's size, so the swap acknowledges and
+     * publishes only gl_window's geometry, and a scale reaches the compositor only with a
+     * buffer whose size it divides. A new geometry that preserves that size, such as a state
+     * change, applies with this swap; any other geometry waits for the resize after
+     * eglSwapBuffers. */
+    struct gl_window_geometry *g = &w->gl_window;
+    if ((w->has_pending_serial || w->gl_geometry_pending) &&
+        w->width == g->width && w->height == g->height) {
+        (void)surface_gl_take_geometry(w);
+    } else if (w->has_pending_serial && !g->acked && !g->ack) {
+        /* The initial configure arrived after surface_build_gl and changed the size, and this
+         * commit carries the first buffer of the xdg_surface, which xdg-shell.xml
+         * (xdg_surface.error.unconfigured_buffer) requires to follow an acknowledgement. So the
+         * swap acknowledges that configure with gl_window's buffer and scale, and the resize
+         * after eglSwapBuffers still takes the new geometry. */
+        g->serial = w->pending_serial; g->ack = true;
+        w->has_pending_serial = false;
     }
+    if (g->publish) surface_publish_scale(w, g->logical_width, g->logical_height, g->scale_120);
+    if (g->ack && w->xdg_surface) {
+        xdg_surface_ack_configure(w->xdg_surface, g->serial);
+        g->acked = true;
+    }
+    g->publish = g->ack = false;
     pthread_mutex_unlock(&w->gl_state_mutex);
     pthread_mutex_lock(&c->native_mutex);
     /* Zink presents through Mesa's Vulkan WSI, which creates its own fifo, commit timer,
@@ -577,6 +593,18 @@ bool wayland_gl_swap_buffers(struct yasl_private_display *d, struct yasl_surface
     bool swapped = yasl_linux_egl_swap_buffers(&c->egl, w->egl_surface);
     int err = swapped ? 0 : errno;
     if (fb) surface_feedback_settle(w, fb, swapped);
+    /* Mesa allocates the next back buffer at the first draw after this swap, at the size that
+     * the wl_egl_window has then, and egl-wayland reallocates a current surface at once, so a
+     * resize after eglSwapBuffers gives the next frame the new size, and the next swap
+     * acknowledges it. A failed swap can still hold its back buffer, so only a successful one
+     * takes the geometry. */
+    if (swapped) {
+        pthread_mutex_lock(&w->gl_state_mutex);
+        bool resize = (w->has_pending_serial || w->gl_geometry_pending) &&
+                      surface_gl_take_geometry(w);
+        pthread_mutex_unlock(&w->gl_state_mutex);
+        if (resize) wayland_egl_window_resize(w, w->gl_window.width, w->gl_window.height);
+    }
     /* A failed swap did not commit, so the frame callback it armed never fires. */
     if (!swapped && !prev_frame) {
         pthread_mutex_lock(&w->gl_state_mutex);
