@@ -1,4 +1,6 @@
+#include <inttypes.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -46,11 +48,11 @@ typedef struct demo {
     wui_tk_css_sheet sheets[THEME_COUNT];
     wui_tk_theme_preset theme;
     wui_tk_widget *root, *panes[2], *transform, *tile, *target;
-    wui_tk_widget split, grip, pad;
+    wui_tk_widget stats_line, split, grip, pad;
     wui_tk_scrollview scroll[2];
     wui_tk_toggle themes[THEME_COUNT], regions[REGION_COUNT];
     wui_tk_slider opacity, rotation;
-    wui_tk_label *host, *status, *opacity_value, *rotation_value, *drops_value, *coords;
+    wui_tk_label *host, *stats, *status, *opacity_value, *rotation_value, *drops_value, *coords;
     wui_tk_widget *drag;
     wui_tk_vec2f point;
     float split_fraction;
@@ -59,7 +61,17 @@ typedef struct demo {
     wui_tk_vec2i grip_click_pos;
     int region;
     unsigned fits, fills, drops;
+    /* wui_tk_time_now_ns() when the current frame started. Read on the UI thread only. */
+    uint64_t frame_start_ns;
+    /* Frame start to display presentation of the newest presented frame in nanoseconds,
+     * or 0 before the host reports one. Written on the presentation feedback thread. */
+    _Atomic uint64_t display_ns;
 } demo;
+
+static const char *renderer_name(wui_tk_app_renderer renderer) {
+    return renderer == WUI_TK_APP_RENDERER_VULKAN ? "Vulkan"
+        : renderer == WUI_TK_APP_RENDERER_METAL ? "Metal" : "CPU";
+}
 
 static wui_tk_status load_styles(demo *ui) {
     wui_tk_css_sheet layout = {0};
@@ -351,6 +363,47 @@ static const wui_tk_widget_ops SPLIT_OPS = {
 static const wui_tk_widget_ops GRIP_OPS = { .name = "demo-divider", .measure = measure_grip, .paint = paint_grip };
 static const wui_tk_widget_ops PAD_OPS = { .name = "demo-pad", .measure = measure_pad, .paint = paint_pad };
 
+/* Runs at the start of every frame, before layout and paint. The runner discards frame
+ * requests raised before the scene is built, so these label updates join this frame
+ * instead of scheduling another. The timings describe earlier frames: render_ms covers
+ * the previous frame's present call, and display_ns covers the newest frame the host
+ * reported as presented. */
+static uint64_t stats_tick(wui_tk_widget *widget, uint64_t now_ms) {
+    (void)now_ms;
+    demo *ui = widget->userdata;
+    ui->frame_start_ns = wui_tk_time_now_ns();
+    wui_tk_app_info info = {0};
+    wui_tk_app_get_info(NULL, &info);
+    (void)wui_tk_label_set_textf(ui->host, "%.*s / %s | %.2fx (%dx%d)", (int)info.platform.len,
+                                 info.platform.data, renderer_name(info.renderer), (double)info.dpr,
+                                 info.pixel_size.x, info.pixel_size.y);
+    uint64_t display_ns = atomic_load_explicit(&ui->display_ns, memory_order_relaxed);
+    if (display_ns) {
+        (void)wui_tk_label_set_textf(ui->stats, "Frame %" PRIu64 " | Render %.2f ms | Frame start -> display %.2f ms",
+                                     info.frame_index, info.render_ms, (double)display_ns / 1e6);
+    } else {
+        (void)wui_tk_label_set_textf(ui->stats, "Frame %" PRIu64 " | Render %.2f ms | Frame start -> display n/a",
+                                     info.frame_index, info.render_ms);
+    }
+    return 0u;
+}
+
+/* Tags the frame that acquires a drawable with its start time. */
+static uint64_t stats_begin_present(void *userdata) {
+    const demo *ui = userdata;
+    return ui->frame_start_ns;
+}
+
+static void stats_presented(void *userdata, const wui_tk_host_presentation *info) {
+    demo *ui = userdata;
+    if (!info->discarded && info->token && info->presented_ns > info->token) {
+        atomic_store_explicit(&ui->display_ns, info->presented_ns - info->token, memory_order_relaxed);
+    }
+}
+
+/* Wraps the stats label. Without measure or layout, the toolkit sizes it to its child. */
+static const wui_tk_widget_ops STATS_OPS = { .name = "demo-stats", .tick = stats_tick };
+
 static void identify(wui_tk_widget *widget, const char *class_name, const char *key) {
     wui_tk_widget_set_style_identity(widget, class_name, NULL, NULL);
     if (key) wui_tk_widget_set_debug_key(widget, key);
@@ -479,6 +532,10 @@ static bool build_demo(demo *ui) {
     if (!label(header, "wui_tk Retained Widgets", "demo-title")) return false;
     ui->host = label(header, "Control gallery and pointer sandbox", "demo-meta");
     if (!ui->host) return false;
+    wui_tk_widget_init(&ui->stats_line, &STATS_OPS, ui);
+    if (!wui_tk_widget_add_child(header, &ui->stats_line)) return false;
+    ui->stats = label(&ui->stats_line, "", "demo-meta");
+    if (!ui->stats) return false;
     wui_tk_widget_init(&ui->split, &SPLIT_OPS, ui);
     if (!wui_tk_widget_add_child(ui->root, &ui->split)) return false;
     identify(&ui->split, "demo-split", NULL);
@@ -506,15 +563,6 @@ static bool build_demo(demo *ui) {
     return ui->status != NULL;
 }
 
-static void demo_start(wui_tk_app *app, void *userdata) {
-    demo *ui = userdata;
-    wui_tk_app_info info = {0};
-    wui_tk_app_get_info(app, &info);
-    const char *renderer = info.renderer == WUI_TK_APP_RENDERER_VULKAN ? "Vulkan"
-        : info.renderer == WUI_TK_APP_RENDERER_METAL ? "Metal" : "CPU";
-    (void)wui_tk_label_set_textf(ui->host, "%.*s / %s", (int)info.platform.len, info.platform.data, renderer);
-}
-
 int main(int argc, char **argv) {
     wui_tk_app_renderer renderer = WUI_TK_APP_RENDERER_AUTO;
     for (int i = 1; i < argc; i++) {
@@ -530,12 +578,15 @@ int main(int argc, char **argv) {
         }
     }
     demo ui = {0};
+    const wui_tk_host_observer observer = {
+        .begin_present = stats_begin_present, .on_presented = stats_presented, .userdata = &ui,
+    };
     wui_tk_status status = load_styles(&ui);
     if (status == WUI_TK_OK && build_demo(&ui)) {
         status = wui_tk_app_run(&(wui_tk_app_desc){
             .title = "wui_tk Retained Widgets", .app_id = "org.wui_tk.example.widgets",
             .size = { .x = 900, .y = 650 }, .renderer = renderer, .sheet = &ui.sheets[0],
-            .root = ui.root, .userdata = &ui, .start = demo_start,
+            .root = ui.root, .observer = &observer, .userdata = &ui,
         });
     } else {
         wui_tk_widget_destroy(ui.root);
