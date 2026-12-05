@@ -32,7 +32,7 @@ int main(void)
     assert(!yasl_surface_create(&options) && errno == EINVAL);
     struct yasl_cpu_frame frame = {.pixel_width = 9, .pixel_height = 9};
     assert(yasl_cpu_acquire(NULL, &frame) == -ENODEV && frame.pixel_width == 0 && frame.pixel_height == 0);
-    assert(yasl_cpu_commit(NULL, NULL, 0) == -ENODEV);
+    assert(yasl_cpu_commit(NULL, NULL, 0, 0) == -ENODEV);
     yasl_cpu_discard(NULL);
     assert(!yasl_metal_get_layer(NULL) && errno == ENODEV);
     struct yasl_native native = {.x11_window = 7};

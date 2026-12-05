@@ -366,6 +366,7 @@ enum yasl_private_event_type {
     YASL_PRIVATE_EVENT_REFRESH, /**< No payload; surface contents are needed. */
     YASL_PRIVATE_EVENT_DISPLAY_RESTORED, /**< No payload; display reconnected after DISPLAY_LOST. */
     YASL_PRIVATE_EVENT_MONITORS, /**< No payload; the monitor set or its geometry changed. */
+    YASL_PRIVATE_EVENT_PRESENTED, /**< .present — outcome of a frame submitted with a token. */
 };
 
 /** Physical keyboard transition with optional layout labels.
@@ -507,6 +508,16 @@ struct yasl_private_resize_event {
     bool scale_changed;
 };
 
+/** Outcome of a frame committed or presented with a nonzero token. outcome is
+ * a yasl_presented, flags are yasl_present_flag bits, and presented_ns is a
+ * yasl_private_loop_now_ns() time for a SHOWN frame and 0 otherwise. A zero
+ * refresh_ns stands for the surface's frame interval. */
+struct yasl_private_present_event {
+    uint64_t token, presented_ns, refresh_ns;
+    uint32_t flags;
+    uint8_t outcome;
+};
+
 /** One tagged event; read only the union member selected by type. */
 enum yasl_private_surface_flags { YASL_PRIVATE_SURFACE_CPU = 1u, YASL_PRIVATE_SURFACE_HIDDEN = 2u, YASL_PRIVATE_SURFACE_UNDECORATED = 4u, YASL_PRIVATE_SURFACE_FIXED_SIZE = 8u, YASL_PRIVATE_SURFACE_TITLEBAR_OVERLAY = 16u };
 enum yasl_private_pen_action { YASL_PRIVATE_PEN_ENTER, YASL_PRIVATE_PEN_LEAVE, YASL_PRIVATE_PEN_MOVE, YASL_PRIVATE_PEN_DOWN, YASL_PRIVATE_PEN_UP, YASL_PRIVATE_PEN_BUTTON, YASL_PRIVATE_PEN_CANCEL };
@@ -545,6 +556,7 @@ struct yasl_private_event {
         struct yasl_private_drop_hover_event drop; /**< DROP_HOVER */
         struct yasl_private_focus_event focus; /**< FOCUS */
         struct yasl_private_resize_event resize; /**< WINDOW_RESIZE */
+        struct yasl_private_present_event present; /**< PRESENTED */
     };
 };
 

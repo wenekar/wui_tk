@@ -50,19 +50,19 @@ static void test_window(enum yasl_backend request, bool null_spec)
     assert(yasl_cpu_acquire(surface, &busy) == -EBUSY);
 
     yasl_cpu_discard(surface);
-    assert(yasl_cpu_commit(surface, NULL, 0) == -EINVAL);
+    assert(yasl_cpu_commit(surface, NULL, 0, 0) == -EINVAL);
 
     /* Invalid damage fails validation and discards the acquired frame. */
     assert(yasl_cpu_acquire(surface, &frame) == 0 && frame.pixels);
     fill_frame(&frame, 0xff4080c0u);
     struct yasl_damage invalid = {.x = 0, .y = 0, .width = -1, .height = 1};
-    assert(yasl_cpu_commit(surface, &invalid, 1) == -EINVAL);
-    assert(yasl_cpu_commit(surface, NULL, 0) == -EINVAL);
+    assert(yasl_cpu_commit(surface, &invalid, 1, 0) == -EINVAL);
+    assert(yasl_cpu_commit(surface, NULL, 0, 0) == -EINVAL);
 
     assert(yasl_cpu_acquire(surface, &frame) == 0 && frame.pixels);
     fill_frame(&frame, 0xff4080c0u);
-    assert(yasl_cpu_commit(surface, NULL, 0) == 0);
-    assert(yasl_cpu_commit(surface, NULL, 0) == -EINVAL);
+    assert(yasl_cpu_commit(surface, NULL, 0, 0) == 0);
+    assert(yasl_cpu_commit(surface, NULL, 0, 0) == -EINVAL);
 
     assert(yasl_surface_destroy(surface) == 0);
     assert(yasl_shutdown() == 0);

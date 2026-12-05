@@ -9,7 +9,8 @@
 
 /* Behavior knobs and call counters of the mock EGL. Tests set knobs after mock_egl_reset and
  * read counters after the calls under test. The stubs do not synchronize, so only one thread
- * at a time can call into the mock. */
+ * at a time can call into the mock, and a test reads the counters that a rendering thread
+ * changes only after joining that thread. */
 struct mock_egl_state {
     /* Extension string of an initialized display. */
     const char *extensions;
@@ -17,14 +18,30 @@ struct mock_egl_state {
      * the display extensions and exports eglGetDisplayDriverName through eglGetProcAddress;
      * NULL omits both, as NVIDIA's EGL does. */
     const char *driver_name;
+    /* When true, the display advertises EGL_MESA_query_driver and exports
+     * eglGetDisplayDriverName even while driver_name is NULL. */
+    bool force_query_driver;
+    /* When true, eglGetProcAddress returns NULL for eglGetDisplayDriverName, although the
+     * display advertises EGL_MESA_query_driver. */
+    bool hide_driver_name_proc;
     /* When true, eglSwapBuffers commits the wl_surface of the swapped surface's
-     * wl_egl_window, as Mesa's EGL does. */
+     * wl_egl_window and flushes the display, as Mesa's EGL does. */
     bool commit_on_swap;
-    /* Make eglChooseConfig, eglBindAPI, eglCreateContext, or eglCreateWindowSurface fail. */
+    /* When true, eglChooseConfig, eglBindAPI, eglCreateContext, or eglCreateWindowSurface
+     * fails. */
     bool fail_choose_config;
     bool fail_bind_api;
     bool fail_create_context;
     bool fail_create_surface;
+    /* When true, eglSwapBuffers fails with EGL_BAD_ALLOC before its commit, as Mesa's does when
+     * it cannot allocate a back buffer. */
+    bool fail_swap;
+    /* When true, eglSwapBuffers blocks after its commit and flush until mock_egl_release(),
+     * so events for that commit can arrive while the swap runs. */
+    bool block_swap;
+    /* When true, eglMakeCurrent with a context blocks until mock_egl_release(), so a test
+     * can change state while a YASL call waits inside EGL before its swap. */
+    bool block_make_current;
 
     /* Client API of the last eglBindAPI call and the API bound at the last eglMakeCurrent. */
     EGLenum last_bound_api;
@@ -56,5 +73,13 @@ extern struct mock_egl_state mock_egl;
  * knobs: extensions "EGL_KHR_create_context", driver_name "radeonsi", commit_on_swap true,
  * and no injected failures. Call it while no mock EGL surface or window exists. */
 void mock_egl_reset(void);
+
+/* Waits up to timeout_ms for an EGL call that block_swap or block_make_current blocks.
+ * Returns false on timeout. Any thread can call it. */
+bool mock_egl_wait_blocked(int timeout_ms);
+
+/* Lets the EGL calls that block_swap or block_make_current blocks return; later calls do not
+ * block until mock_egl_reset(). Any thread can call it. */
+void mock_egl_release(void);
 
 #endif

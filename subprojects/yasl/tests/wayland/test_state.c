@@ -325,7 +325,7 @@ static void test_ack_configure_cpu_vs_native(void)
     assert(yasl_cpu_acquire(cpu, &frame) == 0);
     assert(frame.pixel_width == 240 && frame.pixel_height == 180);
     memset(frame.pixels, 0xff, (size_t)frame.stride_bytes * (size_t)frame.pixel_height);
-    assert(yasl_cpu_commit(cpu, NULL, 0) == 0);
+    assert(yasl_cpu_commit(cpu, NULL, 0, 0) == 0);
 
     assert(mc_display_roundtrip(cpu) == 0);
     assert(mc_get_surface(mc, mc_surface_id(cpu), &si));
@@ -341,7 +341,7 @@ static void test_ack_configure_cpu_vs_native(void)
     assert(yasl_cpu_acquire(cpu, &frame) == 0);
     assert(frame.pixel_width == 300 && frame.pixel_height == 200);
     memset(frame.pixels, 0xaa, (size_t)frame.stride_bytes * (size_t)frame.pixel_height);
-    assert(yasl_cpu_commit(cpu, NULL, 0) == 0);
+    assert(yasl_cpu_commit(cpu, NULL, 0, 0) == 0);
 
     assert(mc_display_roundtrip(cpu) == 0);
     assert(mc_get_surface(mc, mc_surface_id(cpu), &si));

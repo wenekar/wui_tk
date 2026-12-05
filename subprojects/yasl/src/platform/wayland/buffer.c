@@ -151,74 +151,220 @@ struct yasl_private_timing wayland_surface_timing(const struct yasl_surface *s)
     return t;
 }
 
-static void feedback_destroy(struct latency_feedback *fb)
+/* A token that a feedback entry resolved, reported after fb_mutex is released. */
+struct feedback_report {
+    uint64_t token, presented_ns, refresh_ns;
+    uint32_t flags;
+    unsigned outcome;
+};
+
+static void feedback_notify(struct wayland_surface *w, const struct feedback_report *r)
+{
+    yasl_private_surface_notify_presented(&w->base, r->token, r->outcome, r->presented_ns,
+                                          r->refresh_ns, r->flags);
+}
+
+/* Requires fb_mutex. The proxy becomes a zombie, so its later events are dropped. Feedback
+ * handlers read window without fb_mutex while a rendering thread can evict the slot, so
+ * window is never stored again and only the other fields are cleared. */
+static void feedback_destroy_locked(struct latency_feedback *fb)
 {
     struct latency_feedback **link = &fb->window->latency_feedbacks;
     while (*link && *link != fb) link = &(*link)->next;
     if (*link) *link = fb->next;
     wp_presentation_feedback_destroy(fb->proxy);
-    if (fb->in_pool) *fb = (struct latency_feedback){0};
-    else free(fb);
+    fb->proxy = NULL;
+    fb->next = NULL;
+    fb->token = 0;
+    fb->result = (struct feedback_result){0};
+    fb->in_swap = false;
 }
 
-void surface_feedback_destroy(struct wayland_surface *w)
-{ while (w->latency_feedbacks) feedback_destroy(w->latency_feedbacks); }
+int surface_feedback_init(struct wayland_surface *w)
+{
+    int err = pthread_mutex_init(&w->fb_mutex, NULL);
+    for (int i = 0; !err && i < FEEDBACK_POOL; i++) w->latency_pool[i].window = w;
+    return err;
+}
 
-void surface_feedback_rollback(struct wayland_surface *w, struct latency_feedback *previous)
-{ while (w->latency_feedbacks && w->latency_feedbacks != previous) feedback_destroy(w->latency_feedbacks); }
+void surface_feedback_fini(struct wayland_surface *w) { pthread_mutex_destroy(&w->fb_mutex); }
+
+/* Callers hold native_mutex for GL surfaces, so no swap has an entry in_swap. A token still
+ * pending here resolves UNTRACKED; after yasl_surface_destroy the event queue drops it. */
+void surface_feedback_destroy(struct wayland_surface *w)
+{
+    uint64_t tokens[FEEDBACK_POOL];
+    int n = 0;
+    pthread_mutex_lock(&w->fb_mutex);
+    while (w->latency_feedbacks) {
+        if (w->latency_feedbacks->token && n < FEEDBACK_POOL) tokens[n++] = w->latency_feedbacks->token;
+        feedback_destroy_locked(w->latency_feedbacks);
+    }
+    pthread_mutex_unlock(&w->fb_mutex);
+    for (int i = 0; i < n; i++)
+        feedback_notify(w, &(struct feedback_report){ .token = tokens[i],
+                                                      .outcome = YASL_PRESENTED_UNTRACKED });
+}
+
+/* display_lose calls surface_feedback_lose after setting offline. The proxies stay until
+ * connection_release, but no outcome can reach them any more, so every token resolves
+ * UNTRACKED now, ahead of DISPLAY_LOST; an entry in a GL swap retains its token for the
+ * settle. */
+void surface_feedback_lose(struct wayland_surface *w)
+{
+    pthread_mutex_lock(&w->fb_mutex);
+    for (struct latency_feedback *fb = w->latency_feedbacks; fb; fb = fb->next) {
+        if (!fb->token) continue;
+        if (fb->in_swap) {
+            if (!fb->result.ready)
+                fb->result = (struct feedback_result){ .outcome = YASL_PRESENTED_UNTRACKED, .ready = true };
+            continue;
+        }
+        feedback_notify(w, &(struct feedback_report){ .token = fb->token,
+                                                      .outcome = YASL_PRESENTED_UNTRACKED });
+        fb->token = 0;
+    }
+    pthread_mutex_unlock(&w->fb_mutex);
+}
+
+/* Requires fb_mutex. An entry in a GL swap stores the outcome for the settle; any other
+ * entry is done and returns its report. */
+static struct feedback_report feedback_resolve_locked(struct latency_feedback *fb, unsigned outcome,
+        uint64_t presented_ns, uint64_t refresh_ns, uint32_t flags)
+{
+    if (fb->in_swap) {
+        if (!fb->result.ready)
+            fb->result = (struct feedback_result){ presented_ns, refresh_ns, flags, (uint8_t)outcome, true };
+        return (struct feedback_report){0};
+    }
+    struct feedback_report r = { fb->token, presented_ns, refresh_ns, flags, outcome };
+    feedback_destroy_locked(fb);
+    return r;
+}
+
+void surface_feedback_settle(struct wayland_surface *w, struct latency_feedback *fb, bool swapped)
+{
+    struct feedback_report r = {0};
+    pthread_mutex_lock(&w->fb_mutex);
+    fb->in_swap = false;
+    /* A failed call yields no event. Mesa's swap fails only before its commit, so the
+     * feedback of a failed swap has received no events. */
+    if (!swapped) {
+        feedback_destroy_locked(fb);
+    } else if (fb->result.ready) {
+        r = (struct feedback_report){ fb->token, fb->result.presented_ns, fb->result.refresh_ns,
+                                      fb->result.flags, fb->result.outcome };
+        feedback_destroy_locked(fb);
+    }
+    pthread_mutex_unlock(&w->fb_mutex);
+    feedback_notify(w, &r);
+}
 
 static void sync_output(void *data, struct wp_presentation_feedback *fb, struct wl_output *output)
 { (void)data; (void)fb; (void)output; }
 
-static void presented(void *data, struct wp_presentation_feedback *fb,
+/* presentation-time.xml (wp_presentation_feedback.kind): bits above variable_rate are
+ * undefined, and the compositor sets fixed_rate and variable_rate only from version 3. */
+#define FEEDBACK_KINDS 0x3Fu
+
+static void presented(void *data, struct wp_presentation_feedback *proxy,
         uint32_t tv_sec_hi, uint32_t tv_sec_lo, uint32_t tv_nsec,
         uint32_t refresh, uint32_t seq_hi, uint32_t seq_lo, uint32_t flags)
 {
-    (void)fb; (void)seq_hi; (void)seq_lo; (void)flags;
+    (void)seq_hi; (void)seq_lo;
     struct latency_feedback *feedback = data;
     struct wayland_surface *w = feedback->window;
-    bool gl = w->base.presenter == YASL_PRIVATE_PRESENTER_GL;
-    if (gl) pthread_mutex_lock(&w->conn->native_mutex);
+    pthread_mutex_lock(&w->fb_mutex);
+    /* A GL swap can evict and reuse this slot while the handler waits for the lock. */
+    if (feedback->proxy != proxy) { pthread_mutex_unlock(&w->fb_mutex); return; }
+    uint64_t ns = 0;
     if (w->conn->pres_clock_known) {
-        uint64_t ns = conn_pres_to_mono(w->conn,
+        ns = conn_pres_to_mono(w->conn,
                 (((uint64_t)tv_sec_hi << 32) | tv_sec_lo) * 1000000000ull + tv_nsec);
         if (refresh) w->clock.refresh_ns = refresh;
         if (ns) { w->clock.last_present_ns = ns; w->clock.source = YASL_PRIVATE_TIMING_PRESENTATION; }
     }
-    feedback_destroy(feedback);
-    if (gl) pthread_mutex_unlock(&w->conn->native_mutex);
+    struct feedback_report r = feedback_resolve_locked(feedback,
+            ns ? YASL_PRESENTED_SHOWN : YASL_PRESENTED_UNTRACKED, ns, ns ? refresh : 0,
+            ns ? flags & FEEDBACK_KINDS : 0);
+    pthread_mutex_unlock(&w->fb_mutex);
+    feedback_notify(w, &r);
 }
 
-static void discarded(void *data, struct wp_presentation_feedback *fb)
+static void discarded(void *data, struct wp_presentation_feedback *proxy)
 {
-    (void)fb;
     struct latency_feedback *feedback = data;
     struct wayland_surface *w = feedback->window;
-    bool gl = w->base.presenter == YASL_PRIVATE_PRESENTER_GL;
-    if (gl) pthread_mutex_lock(&w->conn->native_mutex);
+    pthread_mutex_lock(&w->fb_mutex);
+    if (feedback->proxy != proxy) { pthread_mutex_unlock(&w->fb_mutex); return; }
     w->frames_skipped++;
-    feedback_destroy(feedback);
-    if (gl) pthread_mutex_unlock(&w->conn->native_mutex);
+    struct feedback_report r = feedback_resolve_locked(feedback, YASL_PRESENTED_DISCARDED, 0, 0, 0);
+    pthread_mutex_unlock(&w->fb_mutex);
+    feedback_notify(w, &r);
 }
 
 static const struct wp_presentation_feedback_listener feedback_listener = {
     .sync_output = sync_output, .presented = presented, .discarded = discarded,
 };
 
-void surface_request_presentation_feedback(struct wayland_surface *w)
+struct latency_feedback *surface_request_presentation_feedback(struct wayland_surface *w,
+                                                               uint64_t token, bool in_swap)
 {
-    if (!w || !w->conn->presentation) return;
-    struct wp_presentation_feedback *fb = wp_presentation_feedback(w->conn->presentation, w->surface);
-    if (!fb) return;
+    struct wayland_display *c = w->conn;
+    struct feedback_report evicted = { .outcome = YASL_PRESENTED_UNTRACKED };
     struct latency_feedback *feedback = NULL;
-    for (int i = 0; i < 8; i++)
-        if (!w->latency_pool[i].window) { feedback = &w->latency_pool[i]; feedback->in_pool = true; break; }
-    if (!feedback && !(feedback = calloc(1, sizeof(*feedback)))) {
-        wp_presentation_feedback_destroy(fb); return;
+    pthread_mutex_lock(&w->fb_mutex);
+    /* display_lose sets offline before it resolves the pending tokens under this lock, so an
+     * entry made after that sweep would resolve only at the reconnect, after DISPLAY_LOST. */
+    if (c->presentation && !atomic_load(&c->base.offline)) {
+        for (int i = 0; i < FEEDBACK_POOL && !feedback; i++)
+            if (!w->latency_pool[i].proxy) feedback = &w->latency_pool[i];
+        if (!feedback) {
+            /* The list runs newest first, so the tail is the oldest entry; a GL swap's own
+             * entry is always the head. */
+            feedback = w->latency_feedbacks;
+            while (feedback->next) feedback = feedback->next;
+            evicted.token = feedback->token;
+            feedback_destroy_locked(feedback);
+        }
+        struct wp_presentation_feedback *proxy = wp_presentation_feedback(c->presentation, w->surface);
+        if (proxy) {
+            /* A free slot has a cleared result, and window was set at surface creation. */
+            feedback->proxy = proxy;
+            feedback->next = w->latency_feedbacks;
+            feedback->token = token;
+            feedback->in_swap = in_swap;
+            w->latency_feedbacks = feedback;
+            wp_presentation_feedback_add_listener(proxy, &feedback_listener, feedback);
+        } else {
+            feedback = NULL;
+        }
     }
-    feedback->window = w; feedback->proxy = fb;
-    feedback->next = w->latency_feedbacks; w->latency_feedbacks = feedback;
-    wp_presentation_feedback_add_listener(fb, &feedback_listener, feedback);
+    pthread_mutex_unlock(&w->fb_mutex);
+    feedback_notify(w, &evicted);
+    return feedback;
+}
+
+/* Frame-callback times have an undefined base and millisecond resolution (wayland.xml,
+ * wl_surface.frame), so only a clock fed by presentation feedback yields targets in the
+ * presentation clock. Without a bound wp_presentation, no further feedback updates that
+ * clock, so commits stay untimed until feedback from a new global arrives. GL callers hold
+ * fb_mutex, because feedback handlers write the clock under that lock alone. */
+void surface_time_commit(struct wayland_surface *w)
+{
+    if (!w->commit_timer || !w->conn->presentation ||
+        w->clock.source != YASL_PRIVATE_TIMING_PRESENTATION)
+        return;
+    /* commit-timing-v1.xml (set_timestamp): aim at the next refresh after the last
+     * presentation, and only when it lies within 1.5 intervals. */
+    uint64_t now = yasl_private_loop_now_ns();
+    uint64_t next = yasl_private_clock_next_present_ns(&w->clock);
+    if (next <= now || next - now >= (uint64_t)(w->clock.refresh_ns * 1.5)) return;
+    uint64_t target = conn_mono_to_pres(w->conn, next);
+    if (!target) return;
+    uint64_t sec = target / 1000000000ull;
+    wp_commit_timer_v1_set_timestamp(w->commit_timer,
+            (uint32_t)(sec >> 32), (uint32_t)sec, (uint32_t)(target % 1000000000ull));
 }
 
 static void commit_buffer(struct wayland_surface *w, int idx)
@@ -232,38 +378,16 @@ static void commit_buffer(struct wayland_surface *w, int idx)
     else
         wl_damage_list(w->surface, d);
 
-    if (!w->parent) {
-        surface_request_presentation_feedback(w);
-        if (!w->tearing && w->conn->fifo_mgr && !w->fifo)
-            w->fifo = wp_fifo_manager_v1_get_fifo(w->conn->fifo_mgr, w->surface);
-        if (!w->tearing && w->conn->commit_timing_mgr && !w->commit_timer)
-            w->commit_timer = wp_commit_timing_manager_v1_get_timer(w->conn->commit_timing_mgr, w->surface);
-        if (w->tearing && w->conn->tearing_mgr && !w->tearing_control) {
-            w->tearing_control = wp_tearing_control_manager_v1_get_tearing_control(w->conn->tearing_mgr, w->surface);
-            if (w->tearing_control)
-                wp_tearing_control_v1_set_presentation_hint(w->tearing_control,
-                        WP_TEARING_CONTROL_V1_PRESENTATION_HINT_ASYNC);
-        }
-    }
+    /* Toplevels request feedback for pacing; a popup requests it only for a token. Nothing
+     * after this point fails the commit, so a claimed token is never retracted. */
+    if ((!w->parent || w->base.cpu_token) &&
+        surface_request_presentation_feedback(w, w->base.cpu_token, false))
+        w->base.cpu_token = 0;
+    if (!w->parent) surface_attach_pacing(w);
     /* fifo-v1.xml (set_barrier/wait_barrier) and commit-timing-v1.xml (set_timestamp):
      * pace non-tearing commits to display refresh deadlines. */
     if (!w->tearing && w->fifo) { wp_fifo_v1_wait_barrier(w->fifo); wp_fifo_v1_set_barrier(w->fifo); }
-    /* Frame-callback times have an undefined base and millisecond resolution (wayland.xml,
-     * wl_surface.frame), so only a clock fed by presentation feedback yields targets in
-     * the presentation clock. */
-    if (!w->tearing && w->commit_timer && w->conn->presentation &&
-        w->clock.source == YASL_PRIVATE_TIMING_PRESENTATION) {
-        uint64_t now = yasl_private_loop_now_ns();
-        uint64_t next = yasl_private_clock_next_present_ns(&w->clock);
-        if (next > now && next - now < (uint64_t)(w->clock.refresh_ns * 1.5)) {
-            uint64_t target = conn_mono_to_pres(w->conn, next);
-            if (target) {
-                uint64_t sec = target / 1000000000ull;
-                wp_commit_timer_v1_set_timestamp(w->commit_timer,
-                        (uint32_t)(sec >> 32), (uint32_t)sec, (uint32_t)(target % 1000000000ull));
-            }
-        }
-    }
+    if (!w->tearing) surface_time_commit(w);
     if (w->has_pending_serial) {
         xdg_surface_ack_configure(w->xdg_surface, w->pending_serial);
         w->has_pending_serial = false;

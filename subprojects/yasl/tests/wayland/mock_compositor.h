@@ -136,6 +136,8 @@ enum mc_presentation_kind {
     MC_PRES_KIND_HW_CLOCK = 0x2,
     MC_PRES_KIND_HW_COMPLETION = 0x4,
     MC_PRES_KIND_ZERO_COPY = 0x8,
+    MC_PRES_KIND_FIXED_RATE = 0x10,
+    MC_PRES_KIND_VARIABLE_RATE = 0x20,
 };
 
 /* Client-to-server request opcodes for request matching and assertions. */
@@ -406,6 +408,8 @@ struct mc_config {
     bool has_pres_clock;
     uint32_t pres_clock;
     bool manual_pres_clock;
+    /* Version of the advertised wp_presentation global, 1 to 3; 0 advertises version 3. */
+    uint32_t presentation_version;
 
     bool manual_configure;
     bool manual_buffer_release;
@@ -594,7 +598,8 @@ int mc_client_fd(const struct mc *mc);
  * Returns the status code from yasl_init(). */
 int mc_init_yasl(struct mc *mc, const struct yasl_options *opts);
 
-/* Closes the compositor end of the active socket to trigger YASL_EVENT_DISPLAY_LOST. */
+/* Shuts down the compositor end of the active socket to trigger YASL_EVENT_DISPLAY_LOST;
+ * the compositor thread closes it. */
 void mc_disconnect(struct mc *mc);
 
 /* Creates a fresh socketpair, resets per-connection wire object state while preserving
@@ -665,6 +670,15 @@ bool mc_popup_get_reposition(struct mc *mc, uint32_t popup_id, size_t index,
 /* Returns the wl_buffer ID attached on the commit_index-th (0-based) commit of
  * surface_id, or 0 if out of range or no buffer was attached. */
 uint32_t mc_surface_buffer_at(struct mc *mc, uint32_t surface_id, size_t commit_index);
+
+/* Returns the ID of the first wp_presentation_feedback of surface_id that attaches to its
+ * commit_index-th (0-based) wl_surface.commit, counting every commit, or 0 when no feedback
+ * attaches to that commit. A feedback attaches to the first commit after its request. */
+uint32_t mc_surface_feedback_at(struct mc *mc, uint32_t surface_id, size_t commit_index);
+
+/* Returns the version at which the client bound the current wp_presentation, or 0 when no
+ * wp_presentation is bound. */
+uint32_t mc_presentation_version(struct mc *mc);
 
 /* Copies the width and height recorded from wl_shm_pool.create_buffer for buffer_id
  * into width_out and height_out when non-NULL. Returns false if buffer_id is unknown. */

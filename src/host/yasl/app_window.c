@@ -476,7 +476,7 @@ static wui_tk_status yasl_app_present_cpu(
         yasl_cpu_discard(state->surface);
         return status;
     }
-    result = yasl_cpu_commit(state->surface, NULL, 0);
+    result = yasl_cpu_commit(state->surface, NULL, 0, 0);
     window->retry_frame = result == -ESTALE;
     return result == 0 ? WUI_TK_OK : WUI_TK_ERR_IO;
 #else

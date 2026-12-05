@@ -201,8 +201,17 @@ struct mc_reposition {
     struct mc_positioner_state pos;
 };
 
+struct mc_feedback_rec {
+    uint32_t fb_id;
+    /* Index of the commit that the feedback attaches to; UINT32_MAX until that commit. */
+    uint32_t commit_index;
+};
+
 struct mc_surface {
     struct mc_surface_info info;
+    struct mc_feedback_rec *feedbacks;
+    size_t n_feedbacks;
+    size_t cap_feedbacks;
     uint32_t pending_buffer_id;
     bool has_pending_buffer;
     uint32_t pending_frame_cb_id;
@@ -252,6 +261,8 @@ struct mc_feed {
 struct mc {
     struct mc_config cfg;
     int sock;
+    /* A shut-down socket that the compositor thread closes at the top of its loop, or -1. */
+    int retired_sock;
     int client_fd;
     bool client_fd_consumed;
     int wake_pipe[2];
@@ -359,6 +370,22 @@ static void mc_tune_socket(int fd)
     int sz = 512 * 1024;
     (void)setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof(sz));
     (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sz, sizeof(sz));
+}
+
+/* Requires mu. Shuts the active socket down, so the client sees the disconnect, and leaves
+ * closing it to the compositor thread, which can be polling or reading it. A socket installed
+ * after the thread last read mc->sock was never polled, so a second retirement before the
+ * thread runs again closes that socket at once. */
+static void mc_retire_sock_locked(struct mc *mc)
+{
+    if (mc->sock < 0)
+        return;
+    shutdown(mc->sock, SHUT_RDWR);
+    if (mc->retired_sock < 0)
+        mc->retired_sock = mc->sock;
+    else
+        close(mc->sock);
+    mc->sock = -1;
 }
 
 static bool mc_send_raw_locked(struct mc *mc, uint32_t obj, uint16_t opcode,
@@ -763,7 +790,9 @@ static void mc_populate_globals_locked(struct mc *mc)
     if (!c->no_decor)
         mc_append_global_locked(mc, "zxdg_decoration_manager_v1", 1, MC_OBJ_DECOR_MGR, 0);
     if (!c->no_presentation)
-        mc_append_global_locked(mc, "wp_presentation", 1, MC_OBJ_PRESENTATION, 0);
+        mc_append_global_locked(mc, "wp_presentation",
+                                c->presentation_version ? c->presentation_version : 3,
+                                MC_OBJ_PRESENTATION, 0);
     if (!c->no_fifo)
         mc_append_global_locked(mc, "wp_fifo_manager_v1", 1, MC_OBJ_FIFO_MGR, 0);
     if (!c->no_commit_timing)
@@ -1059,6 +1088,9 @@ static void mc_handle_message_locked(struct mc *mc, uint32_t obj_id, uint16_t op
             } else if (opcode == MC_OP_SURFACE_SET_BUFFER_SCALE && args_len >= 4) {
                 s->info.buffer_scale = wire_i32(args);
             } else if (opcode == MC_OP_SURFACE_COMMIT) {
+                for (size_t f = 0; f < s->n_feedbacks; f++)
+                    if (s->feedbacks[f].commit_index == UINT32_MAX)
+                        s->feedbacks[f].commit_index = s->info.commit_count;
                 s->info.commit_count++;
                 if (s->has_pending_buffer) {
                     if (s->n_committed_buffers == s->cap_committed_buffers) {
@@ -1867,8 +1899,18 @@ static void mc_handle_message_locked(struct mc *mc, uint32_t obj_id, uint16_t op
             struct mc_live_obj *sobj = mc_obj_get_locked(mc, surf_id);
             size_t sidx = sobj ? sobj->aux_idx : SIZE_MAX;
             mc_obj_set_locked(mc, fb_id, MC_OBJ_PRESENTATION_FB, 1, surf_id, sidx, -1);
-            if (sidx < mc->nsurfaces)
-                mc->surfaces[sidx].info.last_pres_fb_id = fb_id;
+            if (sidx < mc->nsurfaces) {
+                struct mc_surface *ps = &mc->surfaces[sidx];
+                ps->info.last_pres_fb_id = fb_id;
+                if (ps->n_feedbacks == ps->cap_feedbacks) {
+                    size_t cap = ps->cap_feedbacks ? ps->cap_feedbacks * 2 : 16;
+                    struct mc_feedback_rec *arr = realloc(ps->feedbacks, cap * sizeof(*arr));
+                    assert(arr);
+                    ps->feedbacks = arr;
+                    ps->cap_feedbacks = cap;
+                }
+                ps->feedbacks[ps->n_feedbacks++] = (struct mc_feedback_rec){fb_id, UINT32_MAX};
+            }
         }
         break;
 
@@ -2089,6 +2131,10 @@ static void *mc_thread_main(void *arg)
             break;
         }
         mc_service_feeds_locked(mc);
+        if (mc->retired_sock >= 0) {
+            close(mc->retired_sock);
+            mc->retired_sock = -1;
+        }
 
         int sock = mc->sock_eof ? -1 : mc->sock;
         size_t need = 1 + (sock >= 0 ? 1 : 0) + mc->nfeeds;
@@ -2249,6 +2295,7 @@ struct mc *mc_start(const struct mc_config *cfg)
     if (cfg)
         mc->cfg = *cfg;
     mc->sock = -1;
+    mc->retired_sock = -1;
     mc->client_fd = -1;
     mc->wake_pipe[0] = mc->wake_pipe[1] = -1;
     mc->next_server_id = MC_SERVER_ID_BASE;
@@ -2333,6 +2380,8 @@ void mc_stop(struct mc *mc)
 
     if (mc->sock >= 0)
         close(mc->sock);
+    if (mc->retired_sock >= 0)
+        close(mc->retired_sock);
     if (mc->client_fd >= 0 && !mc->client_fd_consumed)
         close(mc->client_fd);
     if (mc->wake_pipe[0] >= 0)
@@ -2343,6 +2392,7 @@ void mc_stop(struct mc *mc)
     for (size_t i = 0; i < mc->nsurfaces; i++) {
         free(mc->surfaces[i].committed_buffers);
         free(mc->surfaces[i].repositions);
+        free(mc->surfaces[i].feedbacks);
     }
     free(mc->surfaces);
 
@@ -2416,11 +2466,7 @@ void mc_disconnect(struct mc *mc)
     if (!mc)
         return;
     pthread_mutex_lock(&mc->mu);
-    if (mc->sock >= 0) {
-        shutdown(mc->sock, SHUT_RDWR);
-        close(mc->sock);
-        mc->sock = -1;
-    }
+    mc_retire_sock_locked(mc);
     mc->sock_eof = true;
     mc_bump_locked(mc);
     pthread_mutex_unlock(&mc->mu);
@@ -2438,8 +2484,7 @@ int mc_prepare_reconnect(struct mc *mc)
     mc_tune_socket(fds[1]);
 
     pthread_mutex_lock(&mc->mu);
-    if (mc->sock >= 0)
-        close(mc->sock);
+    mc_retire_sock_locked(mc);
     if (mc->client_fd >= 0 && !mc->client_fd_consumed)
         close(mc->client_fd);
     mc_free_connection_objs_locked(mc);
@@ -2730,6 +2775,31 @@ uint32_t mc_surface_buffer_at(struct mc *mc, uint32_t surface_id, size_t commit_
         ? s->committed_buffers[commit_index] : 0;
     pthread_mutex_unlock(&mc->mu);
     return buf;
+}
+
+uint32_t mc_surface_feedback_at(struct mc *mc, uint32_t surface_id, size_t commit_index)
+{
+    if (!mc || !surface_id)
+        return 0;
+    pthread_mutex_lock(&mc->mu);
+    struct mc_surface *s = mc_find_surface_locked(mc, surface_id);
+    uint32_t fb = 0;
+    for (size_t i = 0; s && i < s->n_feedbacks && !fb; i++)
+        if (s->feedbacks[i].commit_index == commit_index)
+            fb = s->feedbacks[i].fb_id;
+    pthread_mutex_unlock(&mc->mu);
+    return fb;
+}
+
+uint32_t mc_presentation_version(struct mc *mc)
+{
+    if (!mc)
+        return 0;
+    pthread_mutex_lock(&mc->mu);
+    struct mc_live_obj *obj = mc->presentation_id ? mc_obj_get_locked(mc, mc->presentation_id) : NULL;
+    uint32_t version = obj ? obj->version : 0;
+    pthread_mutex_unlock(&mc->mu);
+    return version;
 }
 
 bool mc_get_buffer_size(struct mc *mc, uint32_t buffer_id,

@@ -84,7 +84,17 @@ struct yasl_surface_options {
     const char *title;
     int width, height; /**< Required. */
     enum yasl_surface_type type;
-    bool undecorated, fixed_size, tearing;
+    bool undecorated, fixed_size;
+    /** Asks the system to show frames as soon as they are ready, which can
+     * tear, instead of at the next refresh; the compositor or display server
+     * can still wait for the refresh. On Wayland, YASL applies the hint to CPU
+     * surfaces and to GL surfaces whose EGL driver is a Mesa DRI driver other
+     * than zink. Other Wayland GL surfaces and NATIVE surfaces ignore it,
+     * because the swap interval or the Vulkan present mode determines whether
+     * frames tear on those surfaces. On X11, the hint sets the initial swap
+     * interval of a GL surface to 0, and other X11 surfaces ignore it. On
+     * macOS, YASL disables display sync on the Metal layer. */
+    bool tearing;
     /** Extends the content under the system title bar
      * (FEATURE_TITLEBAR_OVERLAY). width and height then include the title
      * bar. The system draws its title bar over the content, as on a window
@@ -314,8 +324,13 @@ enum yasl_event_type {
      * fails with ENOTCONN once no event is left. */
     YASL_EVENT_DISPLAY_LOST,
     YASL_EVENT_DISPLAY_RESTORED,
-    YASL_EVENT_MONITORS_CHANGED  /**< A monitor was added, removed, or changed. It
+    YASL_EVENT_MONITORS_CHANGED, /**< A monitor was added, removed, or changed. It
                                   * has no payload, so query the monitors again. */
+    /** present: the outcome of a frame committed or presented with a nonzero
+     * token; action is a yasl_presented. time_ns is when YASL queued the event.
+     * The event can arrive several frames late, and late for a hidden window.
+     * Reports for a surface can arrive out of commit order; match them by token. */
+    YASL_EVENT_PRESENTED
 };
 enum yasl_key_action { YASL_KEY_PRESS, YASL_KEY_RELEASE, YASL_KEY_REPEAT };
 enum yasl_mod {
@@ -391,6 +406,32 @@ struct yasl_drop_event {
      * Empty on LEAVE and CANCEL. A type that does not fit is never picked. */
     char mime[YASL_DROP_MIME_MAX];
 };
+/** SHOWN: the frame reached the display at present.presented_ns. DISCARDED:
+ * the display server dropped the frame, as when a later frame replaced it.
+ * UNTRACKED: YASL cannot tell whether or when the frame was shown, because the
+ * platform gives no feedback for the surface or the display went away. */
+enum yasl_presented { YASL_PRESENTED_SHOWN, YASL_PRESENTED_DISCARDED, YASL_PRESENTED_UNTRACKED };
+/** yasl_present_event.flags. The first six equal the Wayland presentation-time
+ * kinds, which the compositor sets (headless Weston and sway do not set any);
+ * X11 derives them from the Present completion mode. VSYNC: the display showed
+ * the frame at a refresh without tearing. FIXED_RATE and VARIABLE_RATE: the
+ * display refreshes at a constant or a variable rate. ESTIMATED: presented_ns
+ * is when the display server handled the frame, not when the frame reached the
+ * display; VSYNC, HW_CLOCK, and HW_COMPLETION are then clear. */
+enum yasl_present_flag {
+    YASL_PRESENT_VSYNC = 1, YASL_PRESENT_HW_CLOCK = 2, YASL_PRESENT_HW_COMPLETION = 4,
+    YASL_PRESENT_ZERO_COPY = 8, YASL_PRESENT_FIXED_RATE = 16, YASL_PRESENT_VARIABLE_RATE = 32,
+    YASL_PRESENT_ESTIMATED = 256
+};
+/** token: the nonzero token passed to yasl_cpu_commit() or yasl_gl_present().
+ * presented_ns: the yasl_time_ns() time of a SHOWN frame, otherwise 0.
+ * refresh_ns: the refresh interval that the platform reported with the frame,
+ * the shortest interval under a variable rate, or yasl_surface_frame_interval_ns()
+ * when the platform does not report one. */
+struct yasl_present_event {
+    uint64_t token, presented_ns, refresh_ns;
+    unsigned flags; /**< yasl_present_flag bits; 0 unless SHOWN */
+};
 struct yasl_event {
     enum yasl_event_type type;
     yasl_surface *surface;
@@ -410,6 +451,7 @@ struct yasl_event {
         struct yasl_pen_event pen;
         struct yasl_ime_event ime;
         struct yasl_drop_event drop;
+        struct yasl_present_event present;
     };
 };
 /** Waits up to timeout_ms milliseconds for an event and writes it to out.
@@ -496,20 +538,27 @@ YASL_API int yasl_cpu_acquire(yasl_surface *surface, struct yasl_cpu_frame *out)
  * count 0 for full-surface damage. Returns 0 on success, -EINVAL when no frame is
  * acquired or damage fails validation (discarding the acquired frame), -ENOTCONN
  * when the display is offline, -ESTALE if the surface resized while acquired, or
- * another negative errno on backend failure. */
-YASL_API int yasl_cpu_commit(yasl_surface *surface, const struct yasl_damage *damage, int count);
+ * another negative errno on backend failure. A nonzero token asks for one
+ * PRESENTED event that carries it: when the call returns 0 the event follows
+ * exactly once, unless the surface is destroyed first; a call that fails yields
+ * no event. Pass 0 for no event. */
+YASL_API int yasl_cpu_commit(yasl_surface *surface, const struct yasl_damage *damage, int count,
+                             uint64_t token);
 /** Cancels an active yasl_cpu_acquire() frame without presenting it. No-op when no
  * frame is acquired or surface is invalid. */
 YASL_API void yasl_cpu_discard(yasl_surface *surface);
 
 typedef void (*yasl_gl_proc)(void);
-/** These four GL calls may run on a rendering thread; synchronize them with
+/** These four GL calls can run on a rendering thread; synchronize them with
  * yasl_surface_destroy(). yasl_gl_make_current(NULL) detaches the calling
- * thread's context, also after DISPLAY_LOST. */
+ * thread's context, also after DISPLAY_LOST. yasl_gl_present() takes a token
+ * as yasl_cpu_commit() does. With a nonzero token, draw into the surface after
+ * the previous present: an X11 swap without new drawing sends no frame, and
+ * later reports then shift by one frame. */
 YASL_API int yasl_gl_make_current(yasl_surface *surface);
 YASL_API yasl_gl_proc yasl_gl_get_proc_address(const char *name);
 YASL_API int yasl_gl_set_swap_interval(yasl_surface *surface, int interval);
-YASL_API int yasl_gl_present(yasl_surface *surface);
+YASL_API int yasl_gl_present(yasl_surface *surface, uint64_t token);
 
 struct wl_display;
 struct wl_surface;

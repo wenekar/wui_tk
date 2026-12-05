@@ -239,6 +239,8 @@ static struct yasl_surface *create_toplevel_for_presenter(struct wayland_display
         return NULL;
     struct wayland_surface *w = calloc(1, sizeof(*w));
     if (!w) return NULL;
+    int err = surface_feedback_init(w);
+    if (err) { free(w); errno = err; return NULL; }
     bool was_reading = c->reading;
     display_cancel_read(c);
     c->depth++;
@@ -298,6 +300,7 @@ void wayland_surface_destroy(struct yasl_surface *s)
         for (struct wayland_surface **p = &c->surfaces; *p; p = &(*p)->conn_next)
             if (*p == w) { *p = w->conn_next; break; }
     }
+    surface_feedback_fini(w);
     *w = (struct wayland_surface){ .base = w->base, .conn_next = w->conn_next, .closed = true, .destroyed = true };
     if (c && c->depth > 0) { w->dead_next = c->dead; c->dead = w; }
     else free(w);

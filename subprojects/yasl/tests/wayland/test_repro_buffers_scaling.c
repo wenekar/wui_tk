@@ -209,7 +209,7 @@ static int test_finding_1(void)
     assert(f1.pixel_width == 100 && f1.pixel_height == 100);
     fill_cpu_frame(&f1, 0x11223344u);
     uint64_t seq = mc_req_seq(mc);
-    assert(yasl_cpu_commit(s, NULL, 0) == 0);
+    assert(yasl_cpu_commit(s, NULL, 0, 0) == 0);
     assert(mc_wait_obj_request(mc, surf_id, MC_OP_SURFACE_COMMIT, seq, 0, NULL));
 
     struct mc_surface_info si = {0};
@@ -223,7 +223,7 @@ static int test_finding_1(void)
     assert(f2.pixels != f1.pixels);
     fill_cpu_frame(&f2, 0x55667788u);
     seq = mc_req_seq(mc);
-    assert(yasl_cpu_commit(s, NULL, 0) == 0);
+    assert(yasl_cpu_commit(s, NULL, 0, 0) == 0);
     assert(mc_wait_obj_request(mc, surf_id, MC_OP_SURFACE_COMMIT, seq, 0, NULL));
     assert(mc_get_surface(mc, surf_id, &si));
     uint32_t buf_b = si.last_buffer_id;
@@ -234,7 +234,7 @@ static int test_finding_1(void)
     assert(f3.pixels != f1.pixels && f3.pixels != f2.pixels);
     fill_cpu_frame(&f3, 0xaabbccddu);
     seq = mc_req_seq(mc);
-    assert(yasl_cpu_commit(s, NULL, 0) == 0);
+    assert(yasl_cpu_commit(s, NULL, 0, 0) == 0);
     assert(mc_wait_obj_request(mc, surf_id, MC_OP_SURFACE_COMMIT, seq, 0, NULL));
     assert(mc_get_surface(mc, surf_id, &si));
     uint32_t buf_c = si.last_buffer_id;
@@ -262,7 +262,7 @@ static int test_finding_1(void)
     assert(f4.pixels == f1.pixels && f4.pixels[0] == 0x11223344u);
     assert(yasl_cpu_acquire(s, &f_busy) == -EBUSY);
     yasl_cpu_discard(s);
-    if (yasl_cpu_commit(s, NULL, 0) != -EINVAL) {
+    if (yasl_cpu_commit(s, NULL, 0, 0) != -EINVAL) {
         fprintf(stderr, "FAIL [F1b-discard]: commit after discard did not return -EINVAL\n");
         failures++;
     }
@@ -282,7 +282,7 @@ static int test_finding_1(void)
     }
     fill_cpu_frame(&f5, 0xdeadbeefu);
     seq = mc_req_seq(mc);
-    assert(yasl_cpu_commit(s, NULL, 0) == 0);
+    assert(yasl_cpu_commit(s, NULL, 0, 0) == 0);
     assert(mc_wait_obj_request(mc, surf_id, MC_OP_SURFACE_COMMIT, seq, 0, NULL));
     assert(mc_get_surface(mc, surf_id, &si));
     assert(si.commit_count == commits_before_discard + 1 && si.last_buffer_id == buf_a);
@@ -312,7 +312,7 @@ static int test_finding_1(void)
         failures++;
     } else {
         seq = mc_req_seq(mc);
-        assert(yasl_cpu_commit(s, NULL, 0) == 0);
+        assert(yasl_cpu_commit(s, NULL, 0, 0) == 0);
         assert(mc_wait_obj_request(mc, surf_id, MC_OP_SURFACE_COMMIT, seq, 0, NULL));
         assert(mc_get_surface(mc, surf_id, &si));
         assert(si.last_buffer_id == buf_b);
@@ -327,7 +327,7 @@ static int test_finding_1(void)
     assert(f_big.pixel_width == 200 && f_big.pixel_height == 200);
     fill_cpu_frame(&f_big, 0x22334455u);
     seq = mc_req_seq(mc);
-    assert(yasl_cpu_commit(s, NULL, 0) == 0);
+    assert(yasl_cpu_commit(s, NULL, 0, 0) == 0);
     assert(mc_wait_obj_request(mc, surf_id, MC_OP_SURFACE_COMMIT, seq, 0, NULL));
 
     assert(yasl_surface_destroy(s) == 0);
@@ -427,7 +427,7 @@ static int test_finding_4(void)
     assert(yasl_cpu_acquire(s, &frame) == 0);
     fill_cpu_frame(&frame, 0x01020304u);
     uint64_t seq = mc_req_seq(mc);
-    assert(yasl_cpu_commit(s, NULL, 0) == 0);
+    assert(yasl_cpu_commit(s, NULL, 0, 0) == 0);
     assert(mc_wait_obj_request(mc, surf_id, MC_OP_SURFACE_COMMIT, seq, 0, NULL));
 
     struct mc_surface_info si = {0};
@@ -449,7 +449,7 @@ static int test_finding_4(void)
     assert(yasl_cpu_acquire(s, &frame) == 0);
     fill_cpu_frame(&frame, 0x05060708u);
     seq = mc_req_seq(mc);
-    assert(yasl_cpu_commit(s, NULL, 0) == 0);
+    assert(yasl_cpu_commit(s, NULL, 0, 0) == 0);
     assert(mc_wait_obj_request(mc, surf_id, MC_OP_SURFACE_COMMIT, seq, 0, NULL));
     assert(mc_get_surface(mc, surf_id, &si));
     assert(si.commit_timer_set_count == 1);
@@ -471,7 +471,7 @@ static int test_finding_4(void)
     atomic_store(&g_fail_pres_clk_id, (int)pres_clock);
     atomic_store(&g_fail_pres_hits, 0);
     atomic_store(&g_fail_pres_clock, true);
-    int commit_rc = yasl_cpu_commit(s, NULL, 0);
+    int commit_rc = yasl_cpu_commit(s, NULL, 0, 0);
     atomic_store(&g_fail_pres_clock, false);
 
     assert(commit_rc == 0);

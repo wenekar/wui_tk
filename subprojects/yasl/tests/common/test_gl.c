@@ -4,6 +4,8 @@
 #include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -93,7 +95,7 @@ static void *render_frames(void *arg)
     }
     while (!atomic_load(&t->stop)) {
         t->clear(GL_COLOR_BUFFER_BIT_);
-        if (yasl_gl_present(t->surface) != 0) {
+        if (yasl_gl_present(t->surface, 0) != 0) {
             atomic_store(&t->error, 1);
             break;
         }
@@ -129,6 +131,57 @@ static void test_render_thread(clear_fn clear)
     REQUIRE(!atomic_load(&thread.error) && atomic_load(&thread.frames) > 0,
             "present frames on render thread");
     REQUIRE(yasl_gl_make_current(primary) == 0, "restore GL context");
+}
+
+/* Presents tagged frames one at a time and requires one PRESENTED event per token. On
+ * Wayland the compositor shows each frame within four refresh intervals of the swap, at
+ * the refresh that YASL_TEST_REFRESH_NS names when set; X11 GL frames report UNTRACKED.
+ * Returns with swap interval 0 on the primary surface. */
+static void test_presented_tokens(clear_fn clear, bool wayland)
+{
+    REQUIRE(yasl_gl_set_swap_interval(primary, 1) == 0, "enable swap interval");
+    const char *refresh_env = getenv("YASL_TEST_REFRESH_NS");
+    uint64_t expected_refresh = refresh_env ? strtoull(refresh_env, NULL, 10) : 0;
+    uint64_t last_shown = 0;
+    for (uint64_t token = 1; token <= 8; token++) {
+        clear(GL_COLOR_BUFFER_BIT_);
+        uint64_t submitted = yasl_time_ns();
+        REQUIRE(yasl_gl_present(primary, token) == 0, "present a tagged frame");
+        yasl_event report = {0};
+        double deadline = seconds_now() + 3.0;
+        while (report.type != YASL_EVENT_PRESENTED && seconds_now() < deadline) {
+            yasl_event event = {0};
+            REQUIRE(yasl_wait_event(&event, 20) >= 0, "wait for a frame report");
+            if (event.type == YASL_EVENT_PRESENTED)
+                report = event;
+        }
+        REQUIRE(report.type == YASL_EVENT_PRESENTED && report.surface == primary &&
+                report.present.token == token, "report each tagged frame once, in order");
+        if (!wayland) {
+            REQUIRE(report.action == YASL_PRESENTED_UNTRACKED && report.present.presented_ns == 0,
+                    "report X11 GL frames untracked");
+            continue;
+        }
+        uint64_t refresh = report.present.refresh_ns;
+        fprintf(stderr, "token %llu: outcome %u, presented %lld ns after the swap, refresh %llu ns, flags %#x\n",
+                (unsigned long long)token, report.action,
+                (long long)(report.present.presented_ns - submitted), (unsigned long long)refresh,
+                report.present.flags);
+        REQUIRE(report.action == YASL_PRESENTED_SHOWN, "show a tagged Wayland frame");
+        REQUIRE(!expected_refresh || refresh == expected_refresh, "report the output refresh");
+        REQUIRE(report.present.presented_ns >= submitted &&
+                report.present.presented_ns <= submitted + 4 * refresh,
+                "show the frame within four refresh intervals");
+        REQUIRE(report.present.presented_ns > last_shown, "show frames in order");
+        last_shown = report.present.presented_ns;
+    }
+    /* No token reports twice. */
+    yasl_event event = {0};
+    while (yasl_wait_event(&event, 0) > 0)
+        REQUIRE(event.type != YASL_EVENT_PRESENTED, "report each token once");
+    /* At swap interval 1, Mesa's eglSwapBuffers waits for the previous frame callback,
+     * which hides duplicate REFRESH events from the one-REFRESH-per-frame check in main. */
+    REQUIRE(yasl_gl_set_swap_interval(primary, 0) == 0, "disable swap interval");
 }
 
 int main(int argc, char **argv)
@@ -189,7 +242,7 @@ int main(int argc, char **argv)
             abs((int)pixel[2] - 204) <= 3 && pixel[3] >= 250,
             "read rendered pixel from the native GL framebuffer");
     REQUIRE((yasl_gl_set_swap_interval(primary, 0) == 0), "disable swap interval");
-    REQUIRE((yasl_gl_present(primary) == 0), "swap first GL surface");
+    REQUIRE((yasl_gl_present(primary, 0) == 0), "swap first GL surface");
 
     unsigned texture = 0;
     gen_textures(1, &texture);
@@ -213,7 +266,8 @@ int main(int argc, char **argv)
             "query resized framebuffer dimensions");
     clear_color(0.7f, 0.1f, 0.3f, 1.0f);
     clear(GL_COLOR_BUFFER_BIT_);
-    REQUIRE((yasl_gl_present(primary) == 0), "swap resized GL surface");
+    REQUIRE((yasl_gl_present(primary, 0) == 0), "swap resized GL surface");
+    test_presented_tokens(clear, !strcmp(argv[1], "wayland"));
 
     /* An animation that asks for each next frame gets one REFRESH per frame
      * shown, even though GL surfaces also get a REFRESH when a frame is shown. */
@@ -229,7 +283,7 @@ int main(int argc, char **argv)
         frames++;
         REQUIRE(yasl_surface_request_frame(primary) == 0, "request the next frame");
         clear(GL_COLOR_BUFFER_BIT_);
-        REQUIRE(yasl_gl_present(primary) == 0, "present an animation frame");
+        REQUIRE(yasl_gl_present(primary, 0) == 0, "present an animation frame");
     }
     uint64_t interval = yasl_surface_frame_interval_ns(primary);
     int expected = interval ? (int)(1000000000ull / interval) : 60;

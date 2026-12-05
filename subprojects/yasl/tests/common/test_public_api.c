@@ -58,12 +58,14 @@ int main(void)
     assert(yasl_cpu_acquire(NULL, NULL) == -ENODEV);
     assert(yasl_cpu_acquire(NULL, &cpu_frame) == -ENODEV && cpu_frame.pixel_width == 0);
     assert(yasl_cpu_acquire(fake, &cpu_frame) == -ENODEV && cpu_frame.pixel_width == 0);
-    assert(yasl_cpu_commit(NULL, NULL, 0) == -ENODEV);
-    assert(yasl_cpu_commit(fake, NULL, 0) == -ENODEV);
+    assert(yasl_cpu_commit(NULL, NULL, 0, 0) == -ENODEV);
+    assert(yasl_cpu_commit(fake, NULL, 0, 0) == -ENODEV);
+    assert(yasl_cpu_commit(fake, NULL, 0, 42) == -ENODEV);
     yasl_cpu_discard(NULL);
     yasl_cpu_discard(fake);
     assert(yasl_gl_set_swap_interval(NULL, 1) == -ENODEV);
-    assert(yasl_gl_present(NULL) == -ENODEV);
+    assert(yasl_gl_present(NULL, 0) == -ENODEV);
+    assert(yasl_gl_present(fake, 42) == -ENODEV);
     assert(yasl_gl_make_current(fake) == -ENODEV);
     assert(!yasl_gl_get_proc_address("glClear") && errno == ENODEV);
     assert(!yasl_gl_get_proc_address(NULL) && errno == ENODEV);

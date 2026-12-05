@@ -101,17 +101,19 @@ if has_wayland
         'state', 'clipboard', 'drop', 'keyboard', 'modifiers', 'input',
         'tablet', 'cursor', 'relative_pointer', 'app_input',
         'popup_positioner', 'surface_lifetime', 'timestamp', 'monitors',
-        'stage6_protocols',
+        'stage6_protocols', 'presentation',
     ] + repro_wayland
     # These tests create GL surfaces on the mock EGL, which links into each executable
     # because its dlopen interposer must sit beside the static libyasl.
-    mock_egl_units = has_wayland_egl ? ['stage6_protocols', 'repro_concurrency_egl'] : []
+    mock_egl_units = has_wayland_egl ? ['stage6_protocols', 'repro_concurrency_egl', 'presentation'] : []
     foreach unit : wayland_units
         unit_sources = ['wayland/test_' + unit + '.c']
         if unit in mock_egl_units
             unit_sources += 'wayland/mock_egl.c'
         endif
+        # stage6_protocols reads the private frame clock.
         exe = executable('yasl-' + unit + '-wayland-test', unit_sources,
+            include_directories: unit == 'stage6_protocols' ? inc : [],
             dependencies: [yasl_dep, mock_compositor_dep])
         suites = unit in repro_wayland ? ['extlib', 'repro'] : ['extlib']
         test(unit + '-wayland', exe, suite: suites)

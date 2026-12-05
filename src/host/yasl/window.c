@@ -992,7 +992,7 @@ bool wui_tk_yasl_window_present(
         yd_ptr = yd;
         yd_count = damage->count;
     }
-    int status = yasl_cpu_commit(frame->surface, yd_ptr, yd_count);
+    int status = yasl_cpu_commit(frame->surface, yd_ptr, yd_count, 0);
     if (n) {
         n->cpu_committed = true;
         n->cpu_direct = false;

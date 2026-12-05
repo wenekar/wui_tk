@@ -22,11 +22,14 @@ bool stub_swap_buffers(const struct yasl_linux_egl_display *d, EGLSurface surfac
 }
 
 /* yasl_gl_present without its public surface checks, which require an open display:
- * the backend swap, then the swap time in presented_ns on success. */
+ * the backend swap, then the swap time in presented_ns on success. It must match the
+ * store in yasl_gl_present in src/common/surface.c, and an X11 swap claims no token. */
 static bool present(struct x11_display *d, struct x11_surface *s)
 {
-    if (!gl_swap_buffers(&d->base, &s->base))
+    bool claimed = false;
+    if (!gl_swap_buffers(&d->base, &s->base, 7, &claimed))
         return false;
+    assert(!claimed);
     atomic_store(&s->base.presented_ns, yasl_private_loop_now_ns());
     return true;
 }
@@ -98,11 +101,12 @@ static void test_failed_swap(void)
     int calls = atomic_load(&swaps);
     d.egl.initialized = false;
     errno = 0;
-    assert(!gl_swap_buffers(&d.base, &s.base) && errno == ENOTSUP);
+    bool claimed = false;
+    assert(!gl_swap_buffers(&d.base, &s.base, 0, &claimed) && errno == ENOTSUP);
     d.egl.initialized = true;
     s.base.presenter = YASL_PRIVATE_PRESENTER_CPU;
     errno = 0;
-    assert(!gl_swap_buffers(&d.base, &s.base) && errno == EINVAL);
+    assert(!gl_swap_buffers(&d.base, &s.base, 0, &claimed) && errno == EINVAL && !claimed);
     assert(atomic_load(&swaps) == calls);
     close_gl_surface(&d);
 }

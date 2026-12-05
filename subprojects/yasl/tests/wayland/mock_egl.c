@@ -4,10 +4,13 @@
 
 #include <EGL/eglext.h>
 #include <dlfcn.h>
+#include <errno.h>
+#include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 #include <wayland-client.h>
 #include <wayland-egl.h>
 
@@ -45,6 +48,10 @@ static EGLSurface g_current_surf_gl = EGL_NO_SURFACE;
 static EGLSurface g_current_surf_gles = EGL_NO_SURFACE;
 static uintptr_t g_handle_seq = 0x2000;
 static char g_extensions[512];
+static pthread_mutex_t g_block_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_block_cond = PTHREAD_COND_INITIALIZER;
+static bool g_blocked, g_released;
+static EGLint g_error = EGL_SUCCESS;
 
 void mock_egl_reset(void)
 {
@@ -59,6 +66,48 @@ void mock_egl_reset(void)
     g_current_ctx_gles = EGL_NO_CONTEXT;
     g_current_surf_gl = EGL_NO_SURFACE;
     g_current_surf_gles = EGL_NO_SURFACE;
+    g_error = EGL_SUCCESS;
+    pthread_mutex_lock(&g_block_mutex);
+    g_blocked = g_released = false;
+    pthread_mutex_unlock(&g_block_mutex);
+}
+
+bool mock_egl_wait_blocked(int timeout_ms)
+{
+    struct timespec deadline;
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_sec += timeout_ms / 1000;
+    deadline.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
+    if (deadline.tv_nsec >= 1000000000L) {
+        deadline.tv_sec++;
+        deadline.tv_nsec -= 1000000000L;
+    }
+    pthread_mutex_lock(&g_block_mutex);
+    int rc = 0;
+    while (!g_blocked && rc != ETIMEDOUT)
+        rc = pthread_cond_timedwait(&g_block_cond, &g_block_mutex, &deadline);
+    bool blocked = g_blocked;
+    pthread_mutex_unlock(&g_block_mutex);
+    return blocked;
+}
+
+void mock_egl_release(void)
+{
+    pthread_mutex_lock(&g_block_mutex);
+    g_released = true;
+    pthread_cond_broadcast(&g_block_cond);
+    pthread_mutex_unlock(&g_block_mutex);
+}
+
+static void block_until_released(void)
+{
+    pthread_mutex_lock(&g_block_mutex);
+    g_blocked = true;
+    pthread_cond_broadcast(&g_block_cond);
+    while (!g_released)
+        pthread_cond_wait(&g_block_cond, &g_block_mutex);
+    g_blocked = false;
+    pthread_mutex_unlock(&g_block_mutex);
 }
 
 static struct mock_surface *surface_slot(EGLSurface surf)
@@ -101,7 +150,7 @@ static const char *mock_egl_query_string(EGLDisplay dpy, EGLint name)
         return "";
     snprintf(g_extensions, sizeof(g_extensions), "%s%s",
              mock_egl.extensions ? mock_egl.extensions : "",
-             mock_egl.driver_name ? " EGL_MESA_query_driver" : "");
+             mock_egl.driver_name || mock_egl.force_query_driver ? " EGL_MESA_query_driver" : "");
     return g_extensions;
 }
 
@@ -207,7 +256,9 @@ static EGLBoolean mock_egl_destroy_surface(EGLDisplay dpy, EGLSurface surf)
 
 static EGLint mock_egl_get_error(void)
 {
-    return EGL_SUCCESS;
+    EGLint error = g_error;
+    g_error = EGL_SUCCESS;
+    return error;
 }
 
 static EGLContext mock_egl_get_current_context(void)
@@ -230,6 +281,8 @@ static EGLBoolean mock_egl_make_current(EGLDisplay dpy, EGLSurface draw,
 {
     (void)dpy;
     (void)read;
+    if (mock_egl.block_make_current && ctx != EGL_NO_CONTEXT)
+        block_until_released();
     mock_egl.last_make_current_api = mock_egl.last_bound_api;
     if (mock_egl.last_bound_api == EGL_OPENGL_ES_API) {
         g_current_ctx_gles = ctx;
@@ -243,7 +296,8 @@ static EGLBoolean mock_egl_make_current(EGLDisplay dpy, EGLSurface draw,
 
 static __eglMustCastToProperFunctionPointerType mock_egl_get_proc_address(const char *name)
 {
-    if (mock_egl.driver_name && name && strcmp(name, "eglGetDisplayDriverName") == 0)
+    if ((mock_egl.driver_name || mock_egl.force_query_driver) && !mock_egl.hide_driver_name_proc &&
+        name && strcmp(name, "eglGetDisplayDriverName") == 0)
         return (__eglMustCastToProperFunctionPointerType)mock_egl_get_display_driver_name;
     return NULL;
 }
@@ -259,9 +313,17 @@ static EGLBoolean mock_egl_swap_buffers(EGLDisplay dpy, EGLSurface surf)
 {
     (void)dpy;
     mock_egl.swap_calls++;
+    if (mock_egl.fail_swap) {
+        g_error = EGL_BAD_ALLOC;
+        return EGL_FALSE;
+    }
     struct mock_surface *s = surface_slot(surf);
-    if (mock_egl.commit_on_swap && s && s->window && s->window->live && s->window->surface)
+    if (mock_egl.commit_on_swap && s && s->window && s->window->live && s->window->surface) {
         wl_surface_commit(s->window->surface);
+        wl_display_flush(wl_proxy_get_display((struct wl_proxy *)s->window->surface));
+    }
+    if (mock_egl.block_swap)
+        block_until_released();
     return EGL_TRUE;
 }
 

@@ -19,11 +19,17 @@ def wait_for(process, ready):
         time.sleep(0.02)
     raise TimeoutError('Display server readiness')
 
-def run_case(binary, args, env, label):
-    print('Testing', Path(binary).name, label, flush=True)
+def run_case(binary, args, env, label, allow_skip=False, check_leaks=True):
+    print('Testing', Path(binary).name, *args, 'on', label, flush=True)
+    # The Vulkan loader unloads the Vulkan driver before LeakSanitizer runs at exit, so
+    # allocations that the driver never frees are reported as leaks in frames without a
+    # module name, and no suppression can match them. Cases that load a Vulkan driver turn
+    # the leak check off and retain the other AddressSanitizer checks.
+    if not check_leaks:
+        env = dict(env, ASAN_OPTIONS=env.get('ASAN_OPTIONS', '') + ':detect_leaks=0')
     result = subprocess.run([binary, *args], env=env, timeout=15)
-    # Exit status 77 reports a missing optional capability.
-    if result.returncode == 77:
+    # With allow_skip, exit status 77 reports a missing optional capability.
+    if allow_skip and result.returncode == 77:
         print('Skipped', Path(binary).name, *args, flush=True)
     elif result.returncode:
         raise subprocess.CalledProcessError(result.returncode, [binary, *args])
@@ -36,15 +42,17 @@ def main():
         root = Path(directory)
         env = os.environ.copy()
         env.pop('WAYLAND_SOCKET', None)
+        # Weston's headless output refreshes at 50 Hz, so presentation reports carry 20 ms.
         env.update(XDG_RUNTIME_DIR=directory, WAYLAND_DISPLAY='yasl-test',
-                   XDG_SESSION_TYPE='wayland')
+                   XDG_SESSION_TYPE='wayland', YASL_TEST_REFRESH_NS='20000000')
         drivers = graphics_env(env)
         env.update(drivers)
         with (root/'weston.log').open('w+') as wl_log, (root/'xwayland.log').open('w+') as x_log:
             try:
                 wl = subprocess.Popen([weston, '--backend=headless', '--renderer=gl',
                     '--socket=yasl-test', '--idle-time=0', '--no-config',
-                    '--width=1024', '--height=768'], env=env, stdout=wl_log, stderr=wl_log)
+                    '--width=1024', '--height=768', '--refresh-rate=50000'],
+                    env=env, stdout=wl_log, stderr=wl_log)
                 servers.append(wl)
                 wait_for(wl, lambda: (root/'yasl-test').is_socket())
                 display_file = root/'display'
@@ -60,15 +68,18 @@ def main():
                     if backend == 'x11':
                         case.pop('WAYLAND_DISPLAY', None)
                         case['XDG_SESSION_TYPE'] = 'x11'
-                    cases = [(contract,[backend]), (gl,[backend]),
-                            (vulkan,[backend]), (vulkan,[backend,'immediate']),
-                            (tablet,['--backend',backend,'--smoke-test']),
-                            (notepad,['--smoke-test'])]
+                    # Of these cases, only the IMMEDIATE Vulkan case can skip: a driver
+                    # without that present mode exits 77.
+                    cases = [(contract,[backend],False), (gl,[backend],False),
+                            (vulkan,[backend],False), (vulkan,[backend,'immediate'],True),
+                            (tablet,['--backend',backend,'--smoke-test'],False),
+                            (notepad,['--smoke-test'],False)]
                     if backend == 'x11':
-                        cases += [(binary, []) for binary in x11_only]
-                    for binary, args in cases:
+                        cases += [(binary, [], False) for binary in x11_only]
+                    for binary, args, allow_skip in cases:
                         if binary != '-':
-                            run_case(binary, args, case, backend)
+                            run_case(binary, args, case, backend, allow_skip,
+                                     check_leaks=binary != vulkan)
                     # hello runs until closed: it must survive its first frames.
                     if hello == '-':
                         continue
@@ -81,12 +92,14 @@ def main():
                         process.terminate()
                         process.wait()
                 # Zink presents EGL frames through Mesa's Vulkan WSI, which creates its own
-                # fifo, commit timer, and tearing control on the GL surface; a second one is
-                # a fatal protocol error. Zink requires a hardware Vulkan driver.
+                # fifo, commit timer, and tearing control on the GL surface; a second object
+                # of the same kind is a fatal protocol error. Zink requires a hardware Vulkan
+                # driver, and test_gl exits 77 when Mesa falls back to another driver.
                 if gl != '-' and not drivers:
                     case = dict(env, MESA_LOADER_DRIVER_OVERRIDE='zink',
                                 YASL_TEST_GL_RENDERER='zink')
-                    run_case(gl, ['wayland'], case, 'wayland zink')
+                    run_case(gl, ['wayland'], case, 'wayland zink', allow_skip=True,
+                             check_leaks=False)
             except BaseException:
                 for log in (wl_log,x_log):
                     log.flush();log.seek(0);print(log.read(), file=sys.stderr)

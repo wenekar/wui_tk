@@ -359,11 +359,28 @@ struct wayland_display {
     bool cursor_lib_tried;
 };
 
+#define FEEDBACK_POOL 16
+
+struct feedback_result {
+    uint64_t presented_ns, refresh_ns;
+    uint32_t flags;
+    uint8_t outcome;
+    bool ready;
+};
+
+/* A slot of wayland_surface.latency_pool. window is set once at surface creation and is not
+ * stored again while the surface exists, so a feedback handler can read it without fb_mutex
+ * to reach that lock, even through a slot that another thread reused. proxy is NULL while
+ * the slot is free. token is the caller's token, 0 for pacing only. A GL swap creates its
+ * entry in_swap: handlers then store the outcome in result for the settle after
+ * eglSwapBuffers, which delivers it. */
 struct latency_feedback {
     struct wayland_surface *window;
     struct wp_presentation_feedback *proxy;
     struct latency_feedback *next;
-    bool in_pool;
+    uint64_t token;
+    struct feedback_result result;
+    bool in_swap;
 };
 
 struct wayland_surface {
@@ -410,7 +427,11 @@ struct wayland_surface {
     struct input_queue input;
     struct yasl_private_frame_clock clock;
     struct buffer buffers[NBUF];
-    struct latency_feedback latency_pool[8];
+    struct latency_feedback latency_pool[FEEDBACK_POOL];
+    /* Leaf lock for latency_feedbacks, the pool, and the clock fields that feedback handlers
+     * write. Handlers take it instead of native_mutex, so a GL swap that blocks in EGL cannot
+     * stall them; a GL swap takes it under native_mutex and never across eglSwapBuffers. */
+    pthread_mutex_t fb_mutex;
 
     /* 4-byte aligned sub-structures and integers */
 #if YASL_HAS_WAYLAND_EGL
@@ -525,7 +546,8 @@ struct yasl_surface *wayland_surface_create_gl(struct yasl_private_display *d,
 bool wayland_gl_make_current(struct yasl_private_display *d, struct yasl_surface *s);
 yasl_private_gl_proc wayland_gl_get_proc_address(struct yasl_private_display *d, const char *name);
 bool wayland_gl_swap_interval(struct yasl_private_display *d, struct yasl_surface *s, int interval);
-bool wayland_gl_swap_buffers(struct yasl_private_display *d, struct yasl_surface *s);
+bool wayland_gl_swap_buffers(struct yasl_private_display *d, struct yasl_surface *s, uint64_t token,
+                             bool *claimed);
 bool wayland_egl_ensure(struct wayland_display *d);
 void wayland_egl_display_release(struct wayland_display *d);
 void wayland_egl_surface_release(struct wayland_surface *w);
@@ -573,9 +595,14 @@ bool buffer_size(int width, int height, size_t *bytes);
 void buffer_destroy(struct buffer *b);
 int buffer_pick_free_index(const struct buffer *bufs, int cur);
 bool wayland_surface_arm_frame(struct wayland_surface *w);
+void surface_time_commit(struct wayland_surface *w);
+int surface_feedback_init(struct wayland_surface *w);
+void surface_feedback_fini(struct wayland_surface *w);
 void surface_feedback_destroy(struct wayland_surface *w);
-void surface_feedback_rollback(struct wayland_surface *w, struct latency_feedback *previous);
-void surface_request_presentation_feedback(struct wayland_surface *w);
+void surface_feedback_lose(struct wayland_surface *w);
+void surface_feedback_settle(struct wayland_surface *w, struct latency_feedback *fb, bool swapped);
+struct latency_feedback *surface_request_presentation_feedback(struct wayland_surface *w,
+                                                               uint64_t token, bool in_swap);
 
 static inline void wl_damage_list(struct wl_surface *s, const struct yasl_private_damage_list *d)
 {

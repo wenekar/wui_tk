@@ -55,7 +55,7 @@ static void *wrong_thread(void *data)
     assert(yasl_surface_set_background_color(data, 0) == -EPERM);
     struct yasl_cpu_frame cf = {.pixel_width = 1, .pixel_height = 1};
     assert(yasl_cpu_acquire(data, &cf) == -EPERM && !cf.pixel_width && !cf.pixel_height);
-    assert(yasl_cpu_commit(data, NULL, 0) == -EPERM);
+    assert(yasl_cpu_commit(data, NULL, 0, 0) == -EPERM);
     yasl_cpu_discard(data);
     struct yasl_native native;
     assert(yasl_surface_get_native(data, &native) == -EPERM && !native.wl_display && !native.x11_display);
@@ -92,7 +92,7 @@ static void on_event(void *userdata, const yasl_event *e)
             assert(cf.pixels && cf.pixel_width > 0 && cf.pixel_height > 0 &&
                    cf.stride_bytes >= cf.pixel_width * (int)sizeof(uint32_t));
             fill_cpu(&cf, 0xff336699u);
-            assert(yasl_cpu_commit(e->surface, NULL, 0) == 0);
+            assert(yasl_cpu_commit(e->surface, NULL, 0, 0) == 0);
         }
     }
     yasl_event inner;
@@ -268,7 +268,72 @@ static void refresh(yasl_surface *s)
     assert(yasl_cpu_acquire(s, &cf) == 0);
     assert(cf.pixel_width == info.pixel_width && cf.pixel_height == info.pixel_height);
     fill_cpu(&cf, 0);
-    assert(yasl_cpu_commit(s, NULL, 0) == 0);
+    assert(yasl_cpu_commit(s, NULL, 0, 0) == 0);
+}
+/* Commits a CPU frame with token, waits up to 3 s for its PRESENTED event, and returns that
+ * event; committed_ns receives the commit time. */
+static yasl_event commit_tagged(yasl_surface *s, uint64_t token, uint64_t *committed_ns)
+{
+    struct yasl_cpu_frame cf = {0};
+    yasl_event e;
+    int rc = yasl_cpu_acquire(s, &cf);
+    for (int tries = 0; tries < 100 && rc == -EAGAIN; tries++) {
+        assert(yasl_wait_event(&e, 10) >= 0);
+        assert(e.type != YASL_EVENT_PRESENTED);
+        rc = yasl_cpu_acquire(s, &cf);
+    }
+    assert(rc == 0);
+    fill_cpu(&cf, 0xff000000u | (uint32_t)token * 0x101010u);
+    *committed_ns = yasl_time_ns();
+    assert(yasl_cpu_commit(s, NULL, 0, token) == 0);
+    yasl_event report = {0};
+    uint64_t deadline = *committed_ns + 3000000000ull;
+    while (report.type != YASL_EVENT_PRESENTED && yasl_time_ns() < deadline) {
+        assert(yasl_wait_event(&e, 20) >= 0);
+        if (e.type == YASL_EVENT_PRESENTED)
+            report = e;
+    }
+    assert(report.type == YASL_EVENT_PRESENTED && report.surface == s &&
+           report.present.token == token);
+    return report;
+}
+/* Commits tagged frames one at a time and requires one PRESENTED event per token. On
+ * Wayland the compositor shows each frame within four refresh intervals of the commit, at
+ * the refresh that YASL_TEST_REFRESH_NS names when set; X11 and Cocoa CPU frames report
+ * UNTRACKED. */
+static void test_presented_tokens(yasl_surface *s, enum yasl_backend backend)
+{
+    const char *refresh_env = getenv("YASL_TEST_REFRESH_NS");
+    uint64_t expected_refresh = refresh_env ? strtoull(refresh_env, NULL, 10) : 0;
+    /* Each earlier commit waits for the fifo barrier of the commit before it, so a frame
+     * committed now can wait behind them. The compositor applies commits in order, so once
+     * the report of a tagged frame arrives, the timed frames start on an idle surface. */
+    uint64_t committed;
+    yasl_event report = commit_tagged(s, 100, &committed);
+    assert(backend != YASL_BACKEND_WAYLAND || report.action == YASL_PRESENTED_SHOWN);
+    uint64_t last_shown = report.present.presented_ns;
+    for (uint64_t token = 1; token <= 8; token++) {
+        report = commit_tagged(s, token, &committed);
+        if (backend != YASL_BACKEND_WAYLAND) {
+            assert(report.action == YASL_PRESENTED_UNTRACKED && report.present.presented_ns == 0);
+            assert(report.present.refresh_ns == yasl_surface_frame_interval_ns(s));
+            continue;
+        }
+        uint64_t refresh = report.present.refresh_ns;
+        fprintf(stderr, "CPU token %llu: outcome %u, presented %lld ns after the commit, refresh %llu ns, flags %#x\n",
+                (unsigned long long)token, report.action,
+                (long long)(report.present.presented_ns - committed), (unsigned long long)refresh,
+                report.present.flags);
+        assert(report.action == YASL_PRESENTED_SHOWN);
+        assert(!expected_refresh || refresh == expected_refresh);
+        assert(report.present.presented_ns >= committed &&
+               report.present.presented_ns <= committed + 4 * refresh);
+        assert(report.present.presented_ns > last_shown);
+        last_shown = report.present.presented_ns;
+    }
+    yasl_event e;
+    while (yasl_wait_event(&e, 0) > 0)
+        assert(e.type != YASL_EVENT_PRESENTED);
 }
 int main(int argc, char **argv)
 {
@@ -337,7 +402,7 @@ int main(int argc, char **argv)
     int stride = cf.stride_bytes / (int)sizeof(uint32_t);
     cf.pixels[(size_t)3 * (size_t)stride + 2] = 0xffaabbccu;
     struct yasl_damage full_rect = {0, 0, cf.pixel_width, cf.pixel_height};
-    assert(yasl_cpu_commit(s, &full_rect, 1) == 0);
+    assert(yasl_cpu_commit(s, &full_rect, 1, 0) == 0);
     size_t total_px = (size_t)fw * (size_t)fh;
     uint32_t *rb = malloc(total_px * sizeof(*rb));
     struct yasl_private_vector2i rb_size = {0};
@@ -352,7 +417,7 @@ int main(int argc, char **argv)
     stride = cf.stride_bytes / (int)sizeof(uint32_t);
     cf.pixels[(size_t)4 * (size_t)stride + 5] = 0xff556677u;
     struct yasl_damage patch = {.x = 5, .y = 4, .width = 1, .height = 1};
-    assert(yasl_cpu_commit(s, &patch, 1) == 0);
+    assert(yasl_cpu_commit(s, &patch, 1, 0) == 0);
     rb = malloc(total_px * sizeof(*rb));
     rb_size = (struct yasl_private_vector2i){0};
     assert(rb && yasl_private_surface_read_pixels(s, rb, total_px, &rb_size));
@@ -362,14 +427,15 @@ int main(int argc, char **argv)
     /* Invalid damage discards the acquired frame; explicit discard behaves the same. */
     acquire_cpu(s, &cf);
     struct yasl_damage bad = {.x = 0, .y = 0, .width = -1, .height = 1};
-    assert(yasl_cpu_commit(s, &bad, 1) == -EINVAL);
-    assert(yasl_cpu_commit(s, NULL, 0) == -EINVAL);
+    assert(yasl_cpu_commit(s, &bad, 1, 0) == -EINVAL);
+    assert(yasl_cpu_commit(s, NULL, 0, 0) == -EINVAL);
     acquire_cpu(s, &cf);
     yasl_cpu_discard(s);
-    assert(yasl_cpu_commit(s, NULL, 0) == -EINVAL);
+    assert(yasl_cpu_commit(s, NULL, 0, 0) == -EINVAL);
     acquire_cpu(s, &cf);
     fill_cpu(&cf, 0xff113355u);
-    assert(yasl_cpu_commit(s, NULL, 0) == 0);
+    assert(yasl_cpu_commit(s, NULL, 0, 0) == 0);
+    test_presented_tokens(s, backend);
 
     /* Waiting ends on an event or the timeout, never early. */
     drain();
@@ -494,7 +560,7 @@ int main(int argc, char **argv)
         assert(cf.pixel_width == info.pixel_width && cf.pixel_height == info.pixel_height &&
                cf.pixel_width > fw && cf.pixel_height > fh);
         fill_cpu(&cf, 0xff224466u);
-        assert(yasl_cpu_commit(s, NULL, 0) == 0);
+        assert(yasl_cpu_commit(s, NULL, 0, 0) == 0);
         size_t sz_px = (size_t)cf.pixel_width * (size_t)cf.pixel_height;
         rb = malloc(sz_px * sizeof(*rb));
         rb_size = (struct yasl_private_vector2i){0};

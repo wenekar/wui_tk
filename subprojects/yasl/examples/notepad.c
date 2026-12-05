@@ -1614,7 +1614,7 @@ static void editor_render(struct editor *ed)
                     ed->is_modified ? 0xfffab387 : status_accent, scale);
     }
 
-    if (yasl_cpu_commit(ed->surface, NULL, 0) < 0) {
+    if (yasl_cpu_commit(ed->surface, NULL, 0, 0) < 0) {
         fprintf(stderr, "Could not commit CPU frame\n");
         ed->failed = true;
         ed->running = false;

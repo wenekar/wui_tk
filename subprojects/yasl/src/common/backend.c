@@ -452,6 +452,20 @@ void yasl_private_surface_notify_frame_shown(struct yasl_surface *s)
     s->refresh_owed = true;
 }
 
+void yasl_private_surface_notify_presented(struct yasl_surface *s, uint64_t token, unsigned outcome,
+                                           uint64_t presented_ns, uint64_t refresh_ns,
+                                           unsigned flags)
+{
+    if (!s || !token)
+        return;
+    struct yasl_private_event event = {
+        .type = YASL_PRIVATE_EVENT_PRESENTED, .surface = s,
+        .present = {.token = token, .presented_ns = presented_ns, .refresh_ns = refresh_ns,
+                    .flags = flags, .outcome = (uint8_t)outcome},
+    };
+    yasl_private_events_push(s->display, s, &event);
+}
+
 static void resolve_frame_request(struct yasl_surface *s);
 
 static uint64_t frame_interval_done(void *ud, yasl_private_timer_id id, uint64_t interval_ns)

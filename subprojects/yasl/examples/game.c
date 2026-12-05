@@ -55,7 +55,7 @@ int main(int argc, char **argv)
         double t = yasl_time_ns() / 1e9;
         clear_color((float)(0.3 + 0.2 * sin(t)), 0.2f, 0.4f, 1);
         clear(0x00004000u);
-        if (yasl_gl_present(s) < 0) {
+        if (yasl_gl_present(s, 0) < 0) {
             result = 1;
             break;
         }

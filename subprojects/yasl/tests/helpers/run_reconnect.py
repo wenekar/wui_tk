@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
-"""Kill Weston under a running client, start a new one on the same socket, and
-require the client to reconnect: run_reconnect.py <weston> <client>."""
+"""Stop and then kill Weston under a running client, start a new one on the same
+socket, and require the client to reconnect: run_reconnect.py <weston> <client>.
+The client commits frames while Weston is stopped, so their feedback is pending
+when Weston dies."""
 import os
 from pathlib import Path
 import signal
@@ -41,9 +43,14 @@ def main():
         env.update(graphics_env(env))
         with (root/'weston.log').open('w+') as log:
             servers = [start_weston(weston, root, env, log)]
-            client = subprocess.Popen([binary], env=env, stdout=subprocess.PIPE, text=True)
+            client = subprocess.Popen([binary], env=env, stdin=subprocess.PIPE,
+                                      stdout=subprocess.PIPE, text=True)
             try:
                 expect(client, 'ready')
+                servers[0].send_signal(signal.SIGSTOP)
+                client.stdin.write('stopped\n')
+                client.stdin.flush()
+                expect(client, 'committed')
                 servers[0].send_signal(signal.SIGKILL)
                 servers[0].wait()
                 expect(client, 'lost')
@@ -59,6 +66,8 @@ def main():
             finally:
                 for server in servers:
                     if server.poll() is None:
+                        # A stopped server does not act on SIGTERM until it resumes.
+                        server.send_signal(signal.SIGCONT)
                         server.terminate()
                         server.wait(timeout=5)
 

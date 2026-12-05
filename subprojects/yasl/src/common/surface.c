@@ -1017,6 +1017,19 @@ static bool convert_event(const struct yasl_private_event *p, yasl_event *e)
     case YASL_PRIVATE_EVENT_MONITORS:
         e->type = YASL_EVENT_MONITORS_CHANGED;
         return true;
+    case YASL_PRIVATE_EVENT_PRESENTED:
+        if (!p->surface)
+            return false;
+        e->type = YASL_EVENT_PRESENTED;
+        e->action = p->present.outcome;
+        e->present = (struct yasl_present_event){
+            .token = p->present.token, .presented_ns = p->present.presented_ns,
+            .refresh_ns = p->present.refresh_ns
+                ? p->present.refresh_ns
+                : yasl_private_clock_refresh_ns(yasl_private_surface_timing(p->surface).refresh_ns),
+            .flags = p->present.flags,
+        };
+        return true;
     case YASL_PRIVATE_EVENT_REFRESH:
         if (!p->surface)
             return false;
@@ -1308,7 +1321,7 @@ int yasl_cpu_acquire(yasl_surface *s, struct yasl_cpu_frame *out)
     };
     return 0;
 }
-int yasl_cpu_commit(yasl_surface *s, const struct yasl_damage *damage, int count)
+int yasl_cpu_commit(yasl_surface *s, const struct yasl_damage *damage, int count, uint64_t token)
 {
     if (!yasl_public_surface(s, false))
         return -errno;
@@ -1328,9 +1341,15 @@ int yasl_cpu_commit(yasl_surface *s, const struct yasl_damage *damage, int count
     struct yasl_private_framebuffer fb = s->cpu_frame;
     s->cpu_acquired = false;
     s->cpu_frame = (struct yasl_private_framebuffer){0};
+    s->cpu_token = token;
     errno = 0;
-    if (!s->display->ops->surface_cpu_commit(s, &fb, &clipped))
+    bool ok = s->display->ops->surface_cpu_commit(s, &fb, &clipped);
+    uint64_t unclaimed = s->cpu_token;
+    s->cpu_token = 0;
+    if (!ok)
         return yasl_public_error(errno ? errno : EIO);
+    /* A backend claims the token only where a later report is guaranteed. */
+    yasl_private_surface_notify_presented(s, unclaimed, YASL_PRESENTED_UNTRACKED, 0, 0, 0);
     atomic_store(&s->presented_ns, yasl_private_loop_now_ns());
     return 0;
 }
@@ -1341,7 +1360,7 @@ void yasl_cpu_discard(yasl_surface *s)
     cpu_discard_locked(s);
 }
 
-/* OpenGL; these may run on a rendering thread, so they read only immutable or atomic state. */
+/* OpenGL; these can run on a rendering thread, so they read only immutable or atomic state. */
 static bool gl_surface(yasl_surface *s)
 {
     if (!display)
@@ -1383,14 +1402,18 @@ int yasl_gl_set_swap_interval(yasl_surface *s, int interval)
         return yasl_public_error(ENOTSUP);
     return STATUS(display->ops->gl_swap_interval(display, s, interval));
 }
-int yasl_gl_present(yasl_surface *s)
+int yasl_gl_present(yasl_surface *s, uint64_t token)
 {
     if (!gl_surface(s))
         return -errno;
     if (!display->ops->gl_swap_buffers)
         return yasl_public_error(ENOTSUP);
-    int status = STATUS(display->ops->gl_swap_buffers(display, s));
-    if (status == 0)
+    bool claimed = false;
+    int status = STATUS(display->ops->gl_swap_buffers(display, s, token, &claimed));
+    if (status == 0) {
+        if (!claimed)
+            yasl_private_surface_notify_presented(s, token, YASL_PRESENTED_UNTRACKED, 0, 0, 0);
         atomic_store(&s->presented_ns, yasl_private_loop_now_ns());
+    }
     return status;
 }

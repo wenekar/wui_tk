@@ -30,7 +30,7 @@ int main(void)
                 uint32_t g = (uint32_t)(y * 255 / (h > 1 ? h - 1 : 1));
                 cf.pixels[(size_t)y * (size_t)stride + (size_t)x] = 0xff000000u | r << 16 | g << 8 | (255 - r);
             }
-        yasl_cpu_commit(surface, NULL, 0);
+        yasl_cpu_commit(surface, NULL, 0, 0);
     }
     return yasl_shutdown() < 0;
 }

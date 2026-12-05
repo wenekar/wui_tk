@@ -148,7 +148,7 @@ int main(int argc, char **argv)
                     memcpy(cf.pixels + (size_t)row * (size_t)stride,
                            backing + (size_t)row * (size_t)backing_w,
                            (size_t)cf.pixel_width * sizeof(uint32_t));
-                if (yasl_cpu_commit(s, NULL, 0) < 0) break;
+                if (yasl_cpu_commit(s, NULL, 0, 0) < 0) break;
                 dirty = false;
                 frames++;
             }

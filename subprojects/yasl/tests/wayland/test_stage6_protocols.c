@@ -22,11 +22,9 @@
 #include <EGL/eglext.h>
 #endif
 
-#include "../../src/common/private_timing.h"
-
-/* yasl.h does not expose the frame clock, so this test declares the internal accessor that
- * the static libyasl defines. */
-struct yasl_private_timing yasl_private_surface_timing(const struct yasl_surface *s);
+/* yasl.h does not expose the frame clock; the static libyasl defines the accessor that
+ * common/types.h declares. */
+#include "common/types.h"
 
 struct window_match {
     yasl_surface *surface;
@@ -109,7 +107,7 @@ static void test_triple_buffer_shm_rotation(void)
         fill_cpu_frame(&frames[i], colors[i]);
 
         uint64_t seq = mc_req_seq(mc);
-        assert(yasl_cpu_commit(s, NULL, 0) == 0);
+        assert(yasl_cpu_commit(s, NULL, 0, 0) == 0);
         assert(mc_wait_obj_request(mc, surf_id, MC_OP_SURFACE_COMMIT, seq, 0, NULL));
 
         struct mc_surface_info si = {0};
@@ -132,7 +130,7 @@ static void test_triple_buffer_shm_rotation(void)
     fill_cpu_frame(&reused, 0xffaabbccu);
 
     uint64_t seq = mc_req_seq(mc);
-    assert(yasl_cpu_commit(s, NULL, 0) == 0);
+    assert(yasl_cpu_commit(s, NULL, 0, 0) == 0);
     assert(mc_wait_obj_request(mc, surf_id, MC_OP_SURFACE_COMMIT, seq, 0, NULL));
 
     struct mc_surface_info si = {0};
@@ -258,7 +256,7 @@ static void test_deferred_gl_ack_and_pacing(void)
         assert(mock_egl.window_resizes == resizes_before);
 
         assert(yasl_gl_make_current(gl_surf) == 0);
-        assert(yasl_gl_present(gl_surf) == 0);
+        assert(yasl_gl_present(gl_surf, 0) == 0);
         assert(mock_egl.swap_calls == 1);
         mc_display_flush(gl_surf);
         assert(mc_display_roundtrip(gl_surf) == 0);
@@ -281,7 +279,7 @@ static void test_deferred_gl_ack_and_pacing(void)
                                               100000000u, 1, MC_PRES_KIND_VSYNC));
         assert(mc_display_roundtrip(gl_surf) == 0);
 
-        assert(yasl_gl_present(gl_surf) == 0);
+        assert(yasl_gl_present(gl_surf, 0) == 0);
         assert(mock_egl.swap_calls == 2);
         mc_display_flush(gl_surf);
         assert(mc_display_roundtrip(gl_surf) == 0);
@@ -293,7 +291,7 @@ static void test_deferred_gl_ack_and_pacing(void)
 
         /* Setting swap interval to 0 disables FIFO barriers and commit-timing pacing. */
         assert(yasl_gl_set_swap_interval(gl_surf, 0) == 0);
-        assert(yasl_gl_present(gl_surf) == 0);
+        assert(yasl_gl_present(gl_surf, 0) == 0);
         assert(mock_egl.swap_calls == 3);
         mc_display_flush(gl_surf);
         assert(mc_display_roundtrip(gl_surf) == 0);
@@ -339,7 +337,7 @@ static void test_deferred_gl_ack_and_pacing(void)
         assert(gl_id != 0);
         assert(mc_wait_toplevel(mc, next_tl_idx++, 0, NULL));
         assert(yasl_gl_make_current(gl_tear) == 0);
-        assert(yasl_gl_present(gl_tear) == 0);
+        assert(yasl_gl_present(gl_tear, 0) == 0);
         assert(mock_egl.swap_calls == 1);
         mc_display_flush(gl_tear);
         assert(mc_display_roundtrip(gl_tear) == 0);
@@ -370,7 +368,7 @@ static void test_deferred_gl_ack_and_pacing(void)
         assert(yasl_cpu_acquire(cpu_tear, &cpu_frame) == 0);
         fill_cpu_frame(&cpu_frame, 0xff336699u);
         uint64_t cpu_seq = mc_req_seq(mc);
-        assert(yasl_cpu_commit(cpu_tear, NULL, 0) == 0);
+        assert(yasl_cpu_commit(cpu_tear, NULL, 0, 0) == 0);
         assert(mc_wait_obj_request(mc, cpu_id, MC_OP_SURFACE_COMMIT, cpu_seq, 0, NULL));
 
         struct mc_surface_info cpu_si = {0};
@@ -434,13 +432,14 @@ static struct pacing_counts pacing_counts(struct mc *mc, uint32_t surface_id)
     };
 }
 
-/* Presents a GL frame and waits until the compositor has processed the swap's commit. */
-static void present_gl(struct mc *mc, yasl_surface *surface, int interval)
+/* Presents a GL frame with token and waits until the compositor has processed the swap's
+ * commit. */
+static void present_gl(struct mc *mc, yasl_surface *surface, int interval, uint64_t token)
 {
     assert(yasl_gl_make_current(surface) == 0);
     assert(yasl_gl_set_swap_interval(surface, interval) == 0);
     uint64_t seq = mc_req_seq(mc);
-    assert(yasl_gl_present(surface) == 0);
+    assert(yasl_gl_present(surface, token) == 0);
     mc_display_flush(surface);
     assert(mc_wait_obj_request(mc, mc_surface_id(surface), MC_OP_SURFACE_COMMIT, seq, 0, NULL));
 }
@@ -462,6 +461,28 @@ static void feed_presentation(struct mc *mc, yasl_surface *surface, uint32_t sur
 static bool match_display_event(const yasl_event *ev, void *ud)
 {
     return ev->type == *(const enum yasl_event_type *)ud;
+}
+
+/* Drops the connection and waits until YASL reconnects to a fresh socket of mc. */
+static void reconnect(struct mc *mc)
+{
+    enum yasl_event_type type = YASL_EVENT_DISPLAY_LOST;
+    yasl_event ev = {0};
+    mc_disconnect(mc);
+    assert(mc_wait_event_matching(&ev, match_display_event, &type, 0));
+    const char *display_env = getenv("WAYLAND_DISPLAY");
+    char *saved_display = display_env ? strdup(display_env) : NULL;
+    assert(mc_prepare_reconnect(mc) >= 0);
+    /* libwayland consumes WAYLAND_SOCKET on the first attempt, so a retry would fall back
+     * to WAYLAND_DISPLAY, which can name the session's real compositor. */
+    setenv("WAYLAND_DISPLAY", "yasl-test-no-such-display", 1);
+    type = YASL_EVENT_DISPLAY_RESTORED;
+    assert(mc_wait_event_matching(&ev, match_display_event, &type, 0));
+    if (saved_display)
+        setenv("WAYLAND_DISPLAY", saved_display, 1);
+    else
+        unsetenv("WAYLAND_DISPLAY");
+    free(saved_display);
 }
 #endif
 
@@ -503,7 +524,7 @@ static void test_gl_pacing_driver_allowlist(void)
         assert(t.fifo == 0 && t.commit_timer == 0 && t.tearing == 0);
 
         uint64_t seq = mc_req_seq(mc);
-        present_gl(mc, paced, 1);
+        present_gl(mc, paced, 1, 0);
         p = pacing_counts(mc, paced_id);
         assert(p.fifo == 1 && p.commit_timer == 1 && p.tearing == 0 && p.barriers == 1);
         struct mc_surface_info si = {0};
@@ -513,12 +534,12 @@ static void test_gl_pacing_driver_allowlist(void)
         assert(mc_wait_obj_request(mc, paced_id, MC_OP_SURFACE_COMMIT, seq, 0, &commit));
         assert(barrier.seq < commit.seq);
         feed_presentation(mc, paced, paced_id);
-        present_gl(mc, paced, 1);
+        present_gl(mc, paced, 1, 0);
         p = pacing_counts(mc, paced_id);
         assert(p.fifo == 1 && p.commit_timer == 1 && p.barriers == 2 && p.timestamps >= 1);
 
         seq = mc_req_seq(mc);
-        present_gl(mc, tear, 0);
+        present_gl(mc, tear, 0, 0);
         t = pacing_counts(mc, tear_id);
         assert(t.tearing == 1 && t.hints == 1 && t.fifo == 0 && t.commit_timer == 0);
         assert(mc_get_surface(mc, tear_id, &si) && si.tearing_hint == MC_TEARING_HINT_ASYNC);
@@ -528,23 +549,7 @@ static void test_gl_pacing_driver_allowlist(void)
         assert(hint.seq < commit.seq);
 
         assert(yasl_gl_make_current(NULL) == 0);
-        enum yasl_event_type type = YASL_EVENT_DISPLAY_LOST;
-        yasl_event ev = {0};
-        mc_disconnect(mc);
-        assert(mc_wait_event_matching(&ev, match_display_event, &type, 0));
-        const char *display_env = getenv("WAYLAND_DISPLAY");
-        char *saved_display = display_env ? strdup(display_env) : NULL;
-        assert(mc_prepare_reconnect(mc) >= 0);
-        /* libwayland consumes WAYLAND_SOCKET on the first attempt, so a retry would fall back
-         * to WAYLAND_DISPLAY, which can name the session's real compositor. */
-        setenv("WAYLAND_DISPLAY", "yasl-test-no-such-display", 1);
-        type = YASL_EVENT_DISPLAY_RESTORED;
-        assert(mc_wait_event_matching(&ev, match_display_event, &type, 0));
-        if (saved_display)
-            setenv("WAYLAND_DISPLAY", saved_display, 1);
-        else
-            unsetenv("WAYLAND_DISPLAY");
-        free(saved_display);
+        reconnect(mc);
         paced_id = mc_surface_id(paced);
         tear_id = mc_surface_id(tear);
         assert(paced_id != 0 && tear_id != 0);
@@ -552,12 +557,27 @@ static void test_gl_pacing_driver_allowlist(void)
         p = pacing_counts(mc, paced_id);
         t = pacing_counts(mc, tear_id);
         assert(p.fifo == 0 && p.commit_timer == 0 && t.tearing == 0);
-        present_gl(mc, paced, 1);
-        present_gl(mc, tear, 0);
+        present_gl(mc, paced, 1, 0);
+        present_gl(mc, tear, 0, 0);
         p = pacing_counts(mc, paced_id);
         t = pacing_counts(mc, tear_id);
         assert(p.fifo == 1 && p.commit_timer == 1 && p.tearing == 0);
         assert(t.tearing == 1 && t.fifo == 0 && t.commit_timer == 0);
+
+        /* A reconnect that reopens EGL on zink queries the driver again, so the rebuilt
+         * surfaces do not get any of the objects. */
+        assert(yasl_gl_make_current(NULL) == 0);
+        mock_egl.driver_name = "zink";
+        reconnect(mc);
+        paced_id = mc_surface_id(paced);
+        tear_id = mc_surface_id(tear);
+        assert(paced_id != 0 && tear_id != 0);
+        present_gl(mc, paced, 1, 0);
+        present_gl(mc, tear, 0, 0);
+        p = pacing_counts(mc, paced_id);
+        t = pacing_counts(mc, tear_id);
+        assert(p.fifo == 0 && p.commit_timer == 0 && p.tearing == 0);
+        assert(t.tearing == 0 && t.fifo == 0 && t.commit_timer == 0);
 
         assert(yasl_gl_make_current(NULL) == 0);
         assert(yasl_surface_destroy(tear) == 0);
@@ -569,12 +589,23 @@ static void test_gl_pacing_driver_allowlist(void)
         assert(mock_egl.surface_creates == mock_egl.surface_destroys);
     }
 
-    /* Subtest B: zink and an EGL without EGL_MESA_query_driver get none of the objects, even
-     * after presentation feedback, while EGL still commits every frame. */
-    static const char *const drivers[] = {"zink", NULL};
+    /* Subtest B: zink, an EGL without EGL_MESA_query_driver, and a display that advertises
+     * the extension but returns no name or does not export eglGetDisplayDriverName do not
+     * get any of the objects, even after presentation feedback, while EGL still commits
+     * every frame. */
+    static const struct {
+        const char *name;
+        bool force, hide_proc;
+        int queries;
+    } drivers[] = {
+        {"zink", false, false, 1}, {NULL, false, false, 0}, {NULL, true, false, 1},
+        {"", false, false, 1}, {"radeonsi", false, true, 0},
+    };
     for (size_t i = 0; i < sizeof(drivers) / sizeof(drivers[0]); i++) {
         mock_egl_reset();
-        mock_egl.driver_name = drivers[i];
+        mock_egl.driver_name = drivers[i].name;
+        mock_egl.force_query_driver = drivers[i].force;
+        mock_egl.hide_driver_name_proc = drivers[i].hide_proc;
         struct mc *mc = mc_start(NULL);
         assert(mc != NULL);
         assert(mc_init_yasl(mc, NULL) == 0);
@@ -593,7 +624,7 @@ static void test_gl_pacing_driver_allowlist(void)
             .title = "cpu-paced-foreign", .width = 200, .height = 150, .type = YASL_SURFACE_CPU,
         });
         assert(cpu != NULL);
-        assert(mock_egl.driver_name_queries == (drivers[i] ? 1 : 0));
+        assert(mock_egl.driver_name_queries == drivers[i].queries);
         uint32_t paced_id = mc_surface_id(paced), tear_id = mc_surface_id(tear);
         uint32_t cpu_id = mc_surface_id(cpu);
         assert(mc_wait_toplevel(mc, 2, 0, NULL));
@@ -601,11 +632,11 @@ static void test_gl_pacing_driver_allowlist(void)
         uint32_t paced_commits = pacing_counts(mc, paced_id).commits;
         uint32_t tear_commits = pacing_counts(mc, tear_id).commits;
 
-        present_gl(mc, paced, 1);
+        present_gl(mc, paced, 1, 0);
         feed_presentation(mc, paced, paced_id);
-        present_gl(mc, paced, 1);
-        present_gl(mc, tear, 0);
-        present_gl(mc, tear, 0);
+        present_gl(mc, paced, 1, 0);
+        present_gl(mc, tear, 0, 0);
+        present_gl(mc, tear, 0, 0);
 
         struct pacing_counts p = pacing_counts(mc, paced_id), t = pacing_counts(mc, tear_id);
         assert(p.fifo == 0 && p.commit_timer == 0 && p.tearing == 0);
@@ -635,13 +666,13 @@ static uint64_t monotonic_ns(void)
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
-/* Presents a frame on a CPU surface, or on a GL surface at swap interval 1, and waits until
- * the compositor has processed its commit. */
-static void present_paced_frame(struct mc *mc, yasl_surface *surface, bool gl)
+/* Presents a frame with token on a CPU surface, or on a GL surface at swap interval 1, and
+ * waits until the compositor has processed its commit. */
+static void present_paced_frame(struct mc *mc, yasl_surface *surface, bool gl, uint64_t token)
 {
 #if !defined(YASL_HAS_WAYLAND_EGL) || YASL_HAS_WAYLAND_EGL
     if (gl) {
-        present_gl(mc, surface, 1);
+        present_gl(mc, surface, 1, token);
         return;
     }
 #endif
@@ -650,8 +681,25 @@ static void present_paced_frame(struct mc *mc, yasl_surface *surface, bool gl)
     assert(yasl_cpu_acquire(surface, &frame) == 0);
     fill_cpu_frame(&frame, 0xff446688u);
     uint64_t seq = mc_req_seq(mc);
-    assert(yasl_cpu_commit(surface, NULL, 0) == 0);
+    assert(yasl_cpu_commit(surface, NULL, 0, token) == 0);
     assert(mc_wait_obj_request(mc, mc_surface_id(surface), MC_OP_SURFACE_COMMIT, seq, 0, NULL));
+}
+
+/* Delivers the ready events and requires exactly one PRESENTED event among them, for
+ * surface, token, and outcome. Returns its presentation time. */
+static uint64_t expect_presented(yasl_surface *surface, uint64_t token, enum yasl_presented outcome)
+{
+    yasl_event ev, found = {0};
+    int count = 0;
+    while (yasl_wait_event(&ev, 0) > 0) {
+        if (ev.type == YASL_EVENT_PRESENTED) {
+            found = ev;
+            count++;
+        }
+    }
+    assert(count == 1 && found.surface == surface && found.present.token == token);
+    assert(found.action == (unsigned)outcome);
+    return found.present.presented_ns;
 }
 
 /* Sends wp_presentation_feedback.presented for fb_id at present_ns on CLOCK_MONOTONIC with a
@@ -668,10 +716,11 @@ static void send_presented_at(struct mc *mc, yasl_surface *surface, uint32_t fb_
 /* Upstream protocols: wayland.xml (wl_registry.global_remove, wl_surface.frame),
  * presentation-time.xml (wp_presentation.destroy), and commit-timing-v1.xml (set_timestamp).
  * After the compositor withdraws wp_presentation, feedback requested earlier still converts
- * on the presentation clock, frame callbacks drive the frame clock again, and CPU and GL
- * commits get no commit-timer timestamp: no new feedback arrives, and frame-callback times
- * have an undefined base. Timestamps resume only after feedback from a wp_presentation
- * announced again. */
+ * on the presentation clock and reports its token SHOWN, frame callbacks drive the frame
+ * clock again, new tokens report UNTRACKED, and CPU and GL commits do not get a commit-timer
+ * timestamp: no new feedback arrives, and frame-callback times have an undefined base.
+ * Timestamps and reports resume only after feedback from a wp_presentation announced
+ * again. */
 static void test_presentation_global_remove(void)
 {
     for (int gl = 0; gl < 2; gl++) {
@@ -699,13 +748,13 @@ static void test_presentation_global_remove(void)
         mc_drain_events(NULL, 0, 0);
 
         /* Feedback for the first frame feeds the clock, so the second frame gets a target. */
-        present_paced_frame(mc, s, gl);
+        present_paced_frame(mc, s, gl, 0);
         struct mc_surface_info si = {0};
         assert(mc_get_surface(mc, id, &si));
         assert(si.commit_timer_id != 0 && si.last_pres_fb_id != 0 && si.last_frame_cb_id != 0);
         uint32_t frame_cb = si.last_frame_cb_id;
         send_presented_at(mc, s, si.last_pres_fb_id, monotonic_ns());
-        present_paced_frame(mc, s, gl);
+        present_paced_frame(mc, s, gl, 801);
         assert(mc_get_surface(mc, id, &si));
         assert(si.commit_timer_set_count == 1);
         uint32_t outstanding_fb = si.last_pres_fb_id;
@@ -724,9 +773,11 @@ static void test_presentation_global_remove(void)
         send_presented_at(mc, s, outstanding_fb, presented_ns);
         struct yasl_private_timing t = yasl_private_surface_timing(s);
         assert(t.last_present_ns == presented_ns && t.source == YASL_PRIVATE_TIMING_PRESENTATION);
-        present_paced_frame(mc, s, gl);
+        assert(expect_presented(s, 801, YASL_PRESENTED_SHOWN) == presented_ns);
+        present_paced_frame(mc, s, gl, 802);
         assert(mc_get_surface(mc, id, &si));
         assert(si.commit_timer_set_count == 1);
+        expect_presented(s, 802, YASL_PRESENTED_UNTRACKED);
 
         /* The frame callback armed by the first frame is still outstanding. */
         uint32_t frame_ms = (uint32_t)(monotonic_ns() / 1000000u - 5u);
@@ -737,7 +788,7 @@ static void test_presentation_global_remove(void)
         assert((uint32_t)(t.last_present_ns / 1000000u) == frame_ms);
         assert(t.last_present_ns > presented_ns);
         uint64_t seq = mc_req_seq(mc);
-        present_paced_frame(mc, s, gl);
+        present_paced_frame(mc, s, gl, 0);
         assert(mc_wait_obj_request(mc, id, MC_OP_SURFACE_FRAME, seq, 0, NULL));
         assert(mc_get_surface(mc, id, &si));
         assert(si.commit_timer_set_count == 1);
@@ -748,14 +799,15 @@ static void test_presentation_global_remove(void)
         seq = mc_req_seq(mc);
         assert(mc_add_global(mc, "wp_presentation", 1) != 0);
         assert(mc_display_roundtrip(s) == 0);
-        present_paced_frame(mc, s, gl);
+        present_paced_frame(mc, s, gl, 803);
         assert(mc_count_kind_requests(mc, MC_OBJ_PRESENTATION, MC_OP_PRESENTATION_FEEDBACK,
                                       seq) == 1);
         assert(mc_get_surface(mc, id, &si));
         assert(si.commit_timer_set_count == 1);
         send_presented_at(mc, s, si.last_pres_fb_id, monotonic_ns());
         assert(yasl_private_surface_timing(s).source == YASL_PRIVATE_TIMING_PRESENTATION);
-        present_paced_frame(mc, s, gl);
+        expect_presented(s, 803, YASL_PRESENTED_SHOWN);
+        present_paced_frame(mc, s, gl, 0);
         assert(mc_get_surface(mc, id, &si));
         assert(si.commit_timer_set_count == 2);
 
@@ -819,7 +871,7 @@ static void test_integer_scale_rounding_without_viewporter(void)
         0xff112233u;
 
     uint64_t seq = mc_req_seq(mc);
-    assert(yasl_cpu_commit(s, NULL, 0) == 0);
+    assert(yasl_cpu_commit(s, NULL, 0, 0) == 0);
     assert(mc_wait_obj_request(mc, surf_id, MC_OP_SURFACE_COMMIT, seq, 0, NULL));
 
     assert(mc_get_surface(mc, surf_id, &si));
@@ -912,7 +964,7 @@ static void test_global_remove_singleton_cleanup(void)
     assert(yasl_cpu_acquire(s2, &frame) == 0);
     fill_cpu_frame(&frame, 0xff224466u);
     uint64_t commit_seq = mc_req_seq(mc);
-    assert(yasl_cpu_commit(s2, NULL, 0) == 0);
+    assert(yasl_cpu_commit(s2, NULL, 0, 0) == 0);
     assert(mc_wait_obj_request(mc, s2_id, MC_OP_SURFACE_COMMIT, commit_seq, 0, NULL));
 
     struct mc_surface_info si2 = {0};

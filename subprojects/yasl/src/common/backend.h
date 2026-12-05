@@ -83,6 +83,10 @@ struct yasl_surface {
     struct input_queue input;
     struct yasl_private_frame_clock clock;
     struct yasl_private_framebuffer cpu_frame;
+    /* The token of the CPU commit in progress, set by yasl_cpu_commit on the
+     * owner thread around the backend call. A backend that attaches it to an
+     * object that will report the frame zeroes it to claim it. */
+    uint64_t cpu_token;
     char *text_surrounding;
     size_t text_length, text_begin, text_end;
     uint64_t text_revision, text_generation;
@@ -144,6 +148,13 @@ void yasl_private_surface_notify_refresh(struct yasl_surface *s);
 void yasl_private_surface_draw_now(struct yasl_surface *s);
 /* The system showed the surface's last frame; answers a pending frame request. */
 void yasl_private_surface_notify_frame_shown(struct yasl_surface *s);
+/* Queues a PRESENTED event that resolves token with outcome, a yasl_presented.
+ * Token 0 is a no-op. Any thread can call it; the queue stamps the receipt time.
+ * Backends call it once per claimed token. The event queue lock is a leaf, so
+ * callers can hold their own backend locks. */
+void yasl_private_surface_notify_presented(struct yasl_surface *s, uint64_t token, unsigned outcome,
+                                           uint64_t presented_ns, uint64_t refresh_ns,
+                                           unsigned flags);
 void yasl_private_surface_notify_close(struct yasl_surface *s);
 void yasl_private_surface_notify_state(struct yasl_surface *s, uint32_t state);
 /* Stores the system title bar of `s` and queues a WINDOW event when it
@@ -241,7 +252,14 @@ struct yasl_backend_ops {
     bool (*gl_make_current)(struct yasl_private_display *, struct yasl_surface *);
     yasl_private_gl_proc (*gl_get_proc_address)(struct yasl_private_display *, const char *);
     bool (*gl_swap_interval)(struct yasl_private_display *, struct yasl_surface *, int);
-    bool (*gl_swap_buffers)(struct yasl_private_display *, struct yasl_surface *);
+    /* Swaps on the calling thread. With a nonzero token, a successful swap sets
+     * *claimed when it attached the token to an object that will report the
+     * frame, which it does only while the display is not lost. A failed swap
+     * reports nothing for the token, and the caller ignores *claimed then.
+     * Leaving *claimed false makes the caller report the token UNTRACKED after
+     * a successful swap. */
+    bool (*gl_swap_buffers)(struct yasl_private_display *, struct yasl_surface *, uint64_t token,
+                            bool *claimed);
     void *(*surface_get_metal_layer)(struct yasl_surface *);
     /* Optional; NULL means only YASL_PRIVATE_POINTER_NORMAL is supported. Backends that
      * implement RELATIVE push POINTER_MOTION with delta set and pos frozen. */

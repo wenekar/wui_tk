@@ -49,7 +49,7 @@ int main(int argc, char **argv)
                         cf.pixels[(size_t)y * (size_t)stride + (size_t)x] =
                             dx * dx + dy * dy < radius * radius ? 0xffffc060u : 0xff203040u;
                     }
-                if (yasl_cpu_commit(s, NULL, 0) < 0)
+                if (yasl_cpu_commit(s, NULL, 0, 0) < 0)
                     break;
                 dirty = false;
                 frames++;

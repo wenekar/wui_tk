@@ -57,7 +57,10 @@ static void registry_global(void *data, struct wl_registry *registry,
             for (struct seat *s = c->seats; s; s = s->next) seat_ensure_text_input(s);
         }
     } else if (strcmp(interface, wp_presentation_interface.name) == 0 && !c->presentation) {
-        if ((c->presentation = bind_global(registry, name, &wp_presentation_interface, version, 1))) {
+        /* presentation-time.xml: from version 2, a compositor under a variable rate reports a
+         * rate it picks, such as the fastest one, or 0 when no such rate exists; version 3
+         * adds the fixed_rate and variable_rate kinds. */
+        if ((c->presentation = bind_global(registry, name, &wp_presentation_interface, version, 3))) {
             c->global_names.presentation = name;
             wp_presentation_add_listener(c->presentation, &presentation_listener, c);
         }
@@ -152,6 +155,7 @@ static void display_lose(struct wayland_display *c)
     conn_drag_end(c);
     for (struct wayland_surface *w = c->surfaces, *next; w; w = next) {
         next = w->conn_next;
+        surface_feedback_lose(w);
         if (w->parent) surface_fail(w);
     }
     display_leave(c);
@@ -479,7 +483,8 @@ bool wayland_gl_swap_interval(struct yasl_private_display *d, struct yasl_surfac
     return ok;
 }
 
-bool wayland_gl_swap_buffers(struct yasl_private_display *d, struct yasl_surface *s)
+bool wayland_gl_swap_buffers(struct yasl_private_display *d, struct yasl_surface *s, uint64_t token,
+                             bool *claimed)
 {
     struct wayland_display *c = (struct wayland_display *)d;
     struct wayland_surface *w = (struct wayland_surface *)s;
@@ -489,8 +494,12 @@ bool wayland_gl_swap_buffers(struct yasl_private_display *d, struct yasl_surface
         pthread_mutex_unlock(&c->native_mutex); return false;
     }
     struct wl_callback *prev_frame = w->frame_cb;
-    struct latency_feedback *prev_fb = w->latency_feedbacks;
-    if (!wayland_surface_arm_frame(w)) {
+    /* Feedback handlers write the frame clock under fb_mutex alone, and arming the frame
+     * callback and timing the commit read it. */
+    pthread_mutex_lock(&w->fb_mutex);
+    bool armed = wayland_surface_arm_frame(w);
+    pthread_mutex_unlock(&w->fb_mutex);
+    if (!armed) {
         pthread_mutex_unlock(&c->native_mutex); errno = ENOMEM; return false;
     }
     /* xdg-shell.xml (xdg_surface.ack_configure): resize, publish scale, and ack right
@@ -505,41 +514,30 @@ bool wayland_gl_swap_buffers(struct yasl_private_display *d, struct yasl_surface
      * and tearing control on this wl_surface, and EGL implementations without
      * EGL_MESA_query_driver can do the same; a second object of a kind is a fatal protocol
      * error. The driver is known only once the EGL display is open, which a reconnect
-     * reopens after rebuilding the toplevel, so the objects attach here, and their state
-     * rides on the commit inside eglSwapBuffers. */
+     * reopens after rebuilding the toplevel, so the objects attach here, and their pending
+     * state applies at the commit inside eglSwapBuffers. */
     if (c->egl.mesa_dri) surface_attach_pacing(w);
     /* fifo-v1.xml (set_barrier/wait_barrier) and commit-timing-v1.xml (set_timestamp):
      * apply pacing constraints when vsync is active; skip when eglSwapInterval is 0. */
     if (!w->tearing && w->gl_swap_interval > 0) {
         if (w->fifo) { wp_fifo_v1_wait_barrier(w->fifo); wp_fifo_v1_set_barrier(w->fifo); }
-        /* Frame-callback times have an undefined base and millisecond resolution
-         * (wayland.xml, wl_surface.frame), so only a clock fed by presentation feedback
-         * yields targets in the presentation clock. */
-        if (w->commit_timer && c->presentation && w->clock.source == YASL_PRIVATE_TIMING_PRESENTATION) {
-            uint64_t now = yasl_private_loop_now_ns();
-            uint64_t next = yasl_private_clock_next_present_ns(&w->clock);
-            if (next > now && next - now < (uint64_t)(w->clock.refresh_ns * 1.5)) {
-                uint64_t target = conn_mono_to_pres(c, next);
-                if (target) {
-                    uint64_t sec = target / 1000000000ull;
-                    wp_commit_timer_v1_set_timestamp(w->commit_timer,
-                            (uint32_t)(sec >> 32), (uint32_t)sec, (uint32_t)(target % 1000000000ull));
-                }
-            }
-        }
+        pthread_mutex_lock(&w->fb_mutex);
+        surface_time_commit(w);
+        pthread_mutex_unlock(&w->fb_mutex);
     }
-    surface_request_presentation_feedback(w);
+    /* The entry starts in_swap, so a handler that runs before the settle stores the outcome
+     * instead of freeing an entry that this swap still refers to. */
+    struct latency_feedback *fb = surface_request_presentation_feedback(w, token, true);
     bool swapped = yasl_linux_egl_swap_buffers(&c->egl, w->egl_surface);
     int err = swapped ? 0 : errno;
-    if (!swapped) {
-        if (!prev_frame && w->frame_cb) {
-            wl_callback_destroy(w->frame_cb); w->frame_cb = NULL;
-            atomic_store(&w->frame_in_flight, false);
-        }
-        surface_feedback_rollback(w, prev_fb);
+    if (fb) surface_feedback_settle(w, fb, swapped);
+    if (!swapped && !prev_frame && w->frame_cb) {
+        wl_callback_destroy(w->frame_cb); w->frame_cb = NULL;
+        atomic_store(&w->frame_in_flight, false);
     }
     pthread_mutex_unlock(&c->native_mutex);
     if (c->loop) yasl_private_loop_kick(c->loop);
+    *claimed = swapped && fb;
     if (!swapped) errno = err;
     return swapped;
 }

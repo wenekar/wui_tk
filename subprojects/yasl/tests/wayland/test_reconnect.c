@@ -1,10 +1,14 @@
-/* Compositor restart: run by helpers/run_reconnect.py, which kills the compositor
- * after "ready" and starts a new one after "lost". Windows must survive, retain
- * their size, and accept new CPU, GL, and Vulkan frames after DISPLAY_RESTORED. */
+/* Compositor restart: run by helpers/run_reconnect.py, which stops the compositor
+ * after "ready", writes "stopped", kills the compositor after "committed", and
+ * starts a new one after "lost". Windows must survive, retain their size, and
+ * accept new CPU, GL, and Vulkan frames after DISPLAY_RESTORED. Frames committed
+ * while the compositor is stopped report UNTRACKED once, ahead of DISPLAY_LOST,
+ * and frames after DISPLAY_RESTORED report again. */
 #include <yasl/yasl.h>
 #if TEST_VULKAN
 #include <yasl/vulkan.h>
 #endif
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,6 +21,21 @@ typedef void (*clear_fn)(unsigned);
 
 static yasl_surface *cpu, *gl;
 
+/* PRESENTED events by token, recorded by every wait. */
+enum { TOKENS = 8 };
+static int reports[TOKENS];
+static unsigned outcomes[TOKENS];
+
+static void record(const yasl_event *e)
+{
+    if (e->type != YASL_EVENT_PRESENTED)
+        return;
+    CHECK(e->present.token > 0 && e->present.token < TOKENS, "reporting a known token");
+    CHECK(reports[e->present.token] == 0, "reporting each token once");
+    reports[e->present.token]++;
+    outcomes[e->present.token] = e->action;
+}
+
 /* Waits up to timeout_ms for an event of the given type, failing on any CLOSE. */
 static yasl_event expect(enum yasl_event_type type, yasl_surface *surface, int timeout_ms)
 {
@@ -24,9 +43,28 @@ static yasl_event expect(enum yasl_event_type type, yasl_surface *surface, int t
     for (int waited = 0; waited < timeout_ms; waited += 50) {
         CHECK(yasl_wait_event(&e, 50) >= 0, "wait");
         CHECK(e.type != YASL_EVENT_CLOSE, "keeping windows open");
+        record(&e);
         if (e.type == type && (!surface || e.surface == surface)) return e;
     }
     fprintf(stderr, "reconnect: timed out waiting for event %d\n", type);
+    exit(1);
+}
+
+/* Waits up to timeout_ms until tokens first..last have reported. */
+static void expect_reports(uint64_t first, uint64_t last, int timeout_ms)
+{
+    yasl_event e;
+    for (int waited = 0; waited < timeout_ms; waited += 50) {
+        bool done = true;
+        for (uint64_t t = first; t <= last; t++)
+            done = done && reports[t];
+        if (done) return;
+        CHECK(yasl_wait_event(&e, 50) >= 0, "wait");
+        CHECK(e.type != YASL_EVENT_CLOSE && e.type != YASL_EVENT_DISPLAY_LOST, "display stays connected");
+        record(&e);
+    }
+    fprintf(stderr, "reconnect: timed out waiting for tokens %llu to %llu\n",
+            (unsigned long long)first, (unsigned long long)last);
     exit(1);
 }
 
@@ -43,7 +81,7 @@ static void fill_cpu_frame(const struct yasl_cpu_frame *frame, uint32_t pixel)
     }
 }
 
-static void draw_gl(float red)
+static void draw_gl(float red, uint64_t token)
 {
     CHECK((yasl_gl_make_current(gl) == 0), "binding GL");
     clear_color_fn clear_color = (clear_color_fn)yasl_gl_get_proc_address("glClearColor");
@@ -51,7 +89,7 @@ static void draw_gl(float red)
     CHECK(clear_color && clear, "loading GL procedures");
     clear_color(red, 0.2f, 0.3f, 1);
     clear(0x00004000u);
-    CHECK((yasl_gl_present(gl) == 0), "swapping GL buffers");
+    CHECK((yasl_gl_present(gl, token) == 0), "swapping GL buffers");
 }
 
 #if TEST_VULKAN
@@ -81,8 +119,13 @@ int main(void)
     CHECK(yasl_cpu_acquire(cpu, &frame) == 0 && frame.pixels, "re-acquiring CPU frame");
     int w = frame.pixel_width, h = frame.pixel_height;
     fill_cpu_frame(&frame, 0xff336699u);
-    CHECK(yasl_cpu_commit(cpu, NULL, 0) == 0, "committing CPU frame");
-    draw_gl(0.8f);
+    CHECK(yasl_cpu_commit(cpu, NULL, 0, 1) == 0, "committing CPU frame");
+    draw_gl(0.8f, 2);
+    /* Weston sends the frame callbacks before the feedback, so EGL's next swap does not
+     * wait for the compositor once both tokens reported. */
+    expect_reports(1, 2, 5000);
+    CHECK(outcomes[1] == YASL_PRESENTED_SHOWN && outcomes[2] == YASL_PRESENTED_SHOWN,
+          "showing the first frames");
 
 #if TEST_VULKAN
     struct yasl_vulkan_requirements requirements;
@@ -98,9 +141,21 @@ int main(void)
 
     puts("ready");
     fflush(stdout);
+    char line[32];
+    CHECK(fgets(line, sizeof line, stdin) && strcmp(line, "stopped\n") == 0,
+          "reading the stop notice");
+    /* The stopped compositor reads neither frame, so both tokens are pending at the kill. */
+    CHECK(yasl_cpu_acquire(cpu, &frame) == 0 && frame.pixels, "acquiring CPU frame while stopped");
+    fill_cpu_frame(&frame, 0xff996633u);
+    CHECK(yasl_cpu_commit(cpu, NULL, 0, 3) == 0, "committing CPU frame while stopped");
+    draw_gl(0.5f, 4);
+    puts("committed");
+    fflush(stdout);
 
     yasl_event lost = expect(YASL_EVENT_DISPLAY_LOST, NULL, 10000);
     CHECK(lost.action == YASL_LOST_RECONNECTING, "reporting a loss that reconnects");
+    CHECK(reports[3] == 1 && reports[4] == 1 && outcomes[3] == YASL_PRESENTED_UNTRACKED &&
+          outcomes[4] == YASL_PRESENTED_UNTRACKED, "reporting pending tokens before the loss");
     struct yasl_native native;
     CHECK(yasl_surface_get_native(cpu, &native) == -ENOTCONN && !native.wl_display && !native.wl_surface,
         "rejecting native handles while offline");
@@ -122,8 +177,11 @@ int main(void)
     CHECK(yasl_cpu_acquire(cpu, &frame) == 0 && frame.pixels, "acquiring CPU frame after reconnect");
     CHECK(frame.pixel_width == w && frame.pixel_height == h, "keeping the window size");
     fill_cpu_frame(&frame, 0xff336699u);
-    CHECK(yasl_cpu_commit(cpu, NULL, 0) == 0, "committing CPU frame after reconnect");
-    draw_gl(0.1f);
+    CHECK(yasl_cpu_commit(cpu, NULL, 0, 5) == 0, "committing CPU frame after reconnect");
+    draw_gl(0.1f, 6);
+    expect_reports(5, 6, 5000);
+    CHECK(outcomes[5] == YASL_PRESENTED_SHOWN && outcomes[6] == YASL_PRESENTED_SHOWN,
+          "showing frames after reconnect");
 #if TEST_VULKAN
     CHECK(vulkan_surface() != VK_NULL_HANDLE, "restored Vulkan handle");
     CHECK(yasl_vulkan_destroy_surface(vk) == 0, "destroying Vulkan surface");

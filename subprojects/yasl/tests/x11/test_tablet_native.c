@@ -107,7 +107,7 @@ static void render_event(yasl_surface *surface, struct canvas_state *state, cons
         memcpy(frame.pixels + (size_t)y * stride,
                state->pixels + (size_t)y * (size_t)w,
                (size_t)w * sizeof(uint32_t));
-    assert(yasl_cpu_commit(surface, NULL, 0) == 0);
+    assert(yasl_cpu_commit(surface, NULL, 0, 0) == 0);
 }
 
 static void drain(yasl_surface *surface, struct canvas_state *state)

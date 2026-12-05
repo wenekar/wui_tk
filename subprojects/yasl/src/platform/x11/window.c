@@ -2411,8 +2411,12 @@ static bool gl_swap_interval(struct yasl_private_display *base, struct yasl_surf
     return ok;
 }
 
-static bool gl_swap_buffers(struct yasl_private_display *base, struct yasl_surface *surface)
+static bool gl_swap_buffers(struct yasl_private_display *base, struct yasl_surface *surface,
+                            uint64_t token, bool *claimed)
 {
+    /* Nothing reports X11 GL frames, so the token stays unclaimed and the caller reports it
+     * UNTRACKED. */
+    (void)token; (void)claimed;
     struct x11_display *d = (struct x11_display *)base;
     struct x11_surface *s = (struct x11_surface *)surface;
     if (!surface || surface->display != base || s->base.presenter != YASL_PRIVATE_PRESENTER_GL) {
@@ -2427,8 +2431,9 @@ static bool gl_swap_buffers(struct yasl_private_display *base, struct yasl_surfa
         if (!ready) errno = ENOTSUP;
         return false;
     }
-    /* A rendering thread can run this, so it writes no surface state that the loop
-     * thread reads. yasl_gl_present stores the swap time in the atomic presented_ns. */
+    /* A rendering thread can call gl_swap_buffers, so the frame clock and presented flag,
+     * which timing() and Expose read on the loop thread, must not be written here;
+     * yasl_gl_present records the swap time in the atomic presented_ns. */
     return true;
 }
 #endif
