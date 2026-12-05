@@ -5,6 +5,20 @@ dirgraph_script = meson.project_source_root() / 'tools' / 'dev' / 'dirgraph.py'
 test('wui_tk_dirgraph_self_test', python, args: ['-I', dirgraph_script, '--self-test'])
 test('wui_tk_dirgraph', python, args: ['-I', dirgraph_script, meson.project_source_root()])
 
+# `meson test --setup weston` runs the tests under a private headless Weston, so tests that
+# require a display run instead of returning 77, without reaching the session that runs meson.
+# The setup leaves out the portal suite: wui_tk_file_dialog_portal fails with a display, because
+# the installed portal backends that D-Bus activates after the mock portal stops then start and
+# serve the request that the test expects to be unsupported.
+if not meson.is_subproject()
+    with_weston_script = meson.project_source_root() / 'tools' / 'dev' / 'with_weston.py'
+    add_test_setup(
+        'weston',
+        exe_wrapper: [python, '-I', with_weston_script],
+        exclude_suites: ['portal'],
+    )
+endif
+
 test_core = executable(
     'wui_tk_test_core',
     files('core/test_core.c'),
@@ -46,6 +60,7 @@ if system == 'linux'
             'wui_tk_file_dialog_portal',
             dbus_run_session,
             args: ['--', test_file_dialog, '--portal-mock'],
+            suite: 'portal',
         )
     endif
 endif
@@ -399,6 +414,20 @@ if has_cpu_render
         override_options: ['werror=true'],
     )
     test('wui_tk_render_text_run_alloc', test_render_text_run_alloc, env: render_test_env)
+endif
+
+# The live presentation test opens a YASL window and reads the Vulkan context internals; it
+# returns 77 without a display.
+if has_vulkan and has_yasl and system == 'linux'
+    test_vk_present_live = executable(
+        'wui_tk_test_vk_present_live',
+        files('render/vk_present_live_test.c'),
+        c_args: test_assert_args,
+        include_directories: src_inc,
+        dependencies: [wui_tk_render_dep, yasl_dep] + vulkan_headers,
+        override_options: ['werror=true'],
+    )
+    test('wui_tk_vk_present_live', test_vk_present_live, env: render_test_env, timeout: 60)
 endif
 
 if host_machine.system() == 'darwin'

@@ -930,7 +930,7 @@ static wui_tk_status vk_target_render_internal(
         ctx->device, target->swapchain, UINT64_MAX, acq_sem, VK_NULL_HANDLE, &image_index);
     if (acq_res == VK_ERROR_OUT_OF_DATE_KHR) {
         target->needs_rebuild = true;
-        return out_rgba8 ? WUI_TK_ERR_IO : WUI_TK_OK;
+        return WUI_TK_ERR_IO;
     }
     if (acq_res == VK_SUBOPTIMAL_KHR) {
         target->needs_rebuild = true;
@@ -1061,6 +1061,9 @@ static wui_tk_status vk_target_render_internal(
 
     if (out_rgba8) {
         if (!wui_tk_gpu_wait_serial(ctx, serial, UINT64_MAX)) {
+            /* The frame is dropped with its image acquired and render_sem signaled, and the
+             * swapchain rebuild releases both. */
+            target->needs_rebuild = true;
             return WUI_TK_ERR_IO;
         }
         wui_tk_gpu_collect_retirements(ctx);
@@ -1077,8 +1080,6 @@ static wui_tk_status vk_target_render_internal(
         } else {
             memcpy(out_rgba8, src, required_bytes);
         }
-        if (out_width) *out_width = target->extent.width;
-        if (out_height) *out_height = target->extent.height;
     }
 
     VkPresentInfoKHR pinfo = {
@@ -1090,10 +1091,19 @@ static wui_tk_status vk_target_render_internal(
         .pImageIndices = &image_index,
     };
     VkResult pres = ctx->vk.QueuePresentKHR(ctx->graphics_queue, &pinfo);
-    if (pres == VK_ERROR_OUT_OF_DATE_KHR || pres == VK_SUBOPTIMAL_KHR) {
+    if (pres != VK_SUCCESS) {
+        /* Every result other than SUCCESS rebuilds the swapchain. SUBOPTIMAL presents the
+         * image. OUT_OF_DATE and SURFACE_LOST consume render_sem without showing the image. An
+         * enqueue failure (OUT_OF_HOST_MEMORY, OUT_OF_DEVICE_MEMORY) leaves the image acquired
+         * and render_sem signaled, and the rebuild releases both. */
         target->needs_rebuild = true;
-    } else if (pres != VK_SUCCESS) {
-        return WUI_TK_ERR_IO;
+        if (pres != VK_SUBOPTIMAL_KHR) {
+            return WUI_TK_ERR_IO;
+        }
+    }
+    if (out_rgba8) {
+        if (out_width) *out_width = target->extent.width;
+        if (out_height) *out_height = target->extent.height;
     }
     return WUI_TK_OK;
 }

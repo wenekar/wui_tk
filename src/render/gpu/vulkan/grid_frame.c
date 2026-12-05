@@ -871,29 +871,16 @@ static bool grid_swapchain_acquire(
         VkSemaphore acq_sem = t->acquire_sems[t->acquire_index];
         VkResult vr = ctx->vk.AcquireNextImageKHR(
             ctx->device, t->swapchain, wait_ns, acq_sem, VK_NULL_HANDLE, out_image_index);
-        if (vr == VK_SUCCESS) {
+        if (vr == VK_SUCCESS || vr == VK_SUBOPTIMAL_KHR) {
+            /* A suboptimal acquire still acquires the image and gives acq_sem a pending signal,
+             * and a rebuild now would destroy both. The frame renders and presents the image,
+             * and the next frame rebuilds the swapchain. */
+            if (vr == VK_SUBOPTIMAL_KHR) {
+                t->needs_rebuild = true;
+            }
             t->acquire_index = (t->acquire_index + 1u) % t->acquire_count;
             *out_acq_sem = acq_sem;
             return true;
-        }
-        if (vr == VK_SUBOPTIMAL_KHR) {
-            VkSwapchainKHR before = t->swapchain;
-            t->needs_rebuild = true;
-            if (attempt > 0) {
-                t->acquire_index = (t->acquire_index + 1u) % t->acquire_count;
-                *out_acq_sem = acq_sem;
-                return true;
-            }
-            bool ensured = wui_tk_vk_target_ensure_swapchain(
-                t, (uint32_t)size.x, (uint32_t)size.y) &&
-                pipelines_ensure(ctx, g, t->surface_format.format);
-            if (ensured && t->swapchain == before) {
-                t->acquire_index = (t->acquire_index + 1u) % t->acquire_count;
-                *out_acq_sem = acq_sem;
-                return true;
-            }
-            t->acquire_index = (t->acquire_index + 1u) % t->acquire_count;
-            return false;
         }
         if (vr == VK_ERROR_OUT_OF_DATE_KHR && attempt == 0) {
             t->needs_rebuild = true;
@@ -991,7 +978,15 @@ static void pass_begin(
                     canvas, clear);
 }
 
-static bool frame_submit(
+/* SUBMIT_NOT_PRESENTED reports a frame whose command buffer runs although the presentation
+ * engine did not show its image, so its uploads take effect like those of a presented frame. */
+enum frame_submit_result {
+    SUBMIT_FAILED,
+    SUBMIT_PRESENTED,
+    SUBMIT_NOT_PRESENTED
+};
+
+static enum frame_submit_result frame_submit(
     wui_tk_gpu_context *ctx, wui_tk_gpu_target *t, wui_tk_vk_frame_slot *slot,
     uint32_t image_index, VkSemaphore acq_sem) {
     ctx->vk.CmdEndRendering(slot->cmd);
@@ -1006,7 +1001,7 @@ static bool frame_submit(
     };
     ctx->vk.CmdPipelineBarrier2(slot->cmd, &dep);
     if (ctx->vk.EndCommandBuffer(slot->cmd) != VK_SUCCESS) {
-        return false;
+        return SUBMIT_FAILED;
     }
 
     uint64_t serial = ctx->next_serial++;
@@ -1043,7 +1038,7 @@ static bool frame_submit(
         .pSignalSemaphoreInfos = sigs,
     };
     if (ctx->vk.QueueSubmit2(ctx->graphics_queue, 1u, &sinfo, VK_NULL_HANDLE) != VK_SUCCESS) {
-        return false;
+        return SUBMIT_FAILED;
     }
     slot->submitted_serial = serial;
     ctx->submitted_serial = serial;
@@ -1057,10 +1052,15 @@ static bool frame_submit(
         .pImageIndices = &image_index,
     };
     VkResult pres = ctx->vk.QueuePresentKHR(ctx->graphics_queue, &present);
-    if (pres == VK_ERROR_OUT_OF_DATE_KHR || pres == VK_SUBOPTIMAL_KHR) {
-        t->needs_rebuild = true;
+    if (pres == VK_SUCCESS) {
+        return SUBMIT_PRESENTED;
     }
-    return true;
+    /* Every other result rebuilds the swapchain. SUBOPTIMAL presents the image. OUT_OF_DATE and
+     * SURFACE_LOST consume render_sem without showing the image. An enqueue failure
+     * (OUT_OF_HOST_MEMORY, OUT_OF_DEVICE_MEMORY) leaves the image acquired and render_sem
+     * signaled, and the rebuild releases both. */
+    t->needs_rebuild = true;
+    return pres == VK_SUBOPTIMAL_KHR ? SUBMIT_PRESENTED : SUBMIT_NOT_PRESENTED;
 }
 
 static bool images_reserve(struct wui_tk_vk_grid_state *g, int n) {
@@ -1275,7 +1275,7 @@ static void commands_record(
 static wui_tk_gpu_grid_status draw_built(
     wui_tk_gpu_context *ctx, struct wui_tk_vk_grid_state *g,
     struct wui_tk_vk_grid_surface *gs, uint32_t slot_idx,
-    const wui_tk_framebuffer *fb, uint32_t base, uint64_t wait_ns) {
+    const wui_tk_framebuffer *fb, uint32_t base, uint64_t wait_ns, bool *out_submitted) {
     size_t offsets[WUI_TK_GPU_ST_COUNT];
     size_t instance_bytes = wui_tk_gpu_build_instance_layout(&g->build, offsets);
     if (!textures_sync(ctx, g) ||
@@ -1313,12 +1313,14 @@ static wui_tk_gpu_grid_status draw_built(
     const VkClearColorValue clear = { .float32 = { color[0], color[1], color[2], color[3] } };
     pass_begin(ctx, g, slot->cmd, gs->target, image_index, fb->size, &clear);
     commands_record(ctx, g, slot->cmd, slot_idx, offsets, target_bounds(gs->target, fb->size));
-    if (!frame_submit(ctx, gs->target, slot, image_index, acq_sem)) {
+    enum frame_submit_result submit = frame_submit(ctx, gs->target, slot, image_index, acq_sem);
+    if (submit == SUBMIT_FAILED) {
         uploads_forget(g);
         gs->target->needs_rebuild = true;
         return WUI_TK_GPU_GRID_DROPPED;
     }
-    return WUI_TK_GPU_GRID_PRESENTED;
+    *out_submitted = true;
+    return submit == SUBMIT_PRESENTED ? WUI_TK_GPU_GRID_PRESENTED : WUI_TK_GPU_GRID_DROPPED;
 }
 
 wui_tk_gpu_grid_status wui_tk_gpu_draw_grid_frame(
@@ -1341,10 +1343,11 @@ wui_tk_gpu_grid_status wui_tk_gpu_draw_grid_frame(
     if (!wui_tk_gpu_build_frame(&g->build, frame, fb->size)) {
         return WUI_TK_GPU_GRID_UNUSED;
     }
+    bool submitted = false;
     wui_tk_gpu_grid_status st = draw_built(
         ctx, g, gs, slot_idx, fb, frame->base,
-        resizing ? GRID_RESIZE_WAIT_NS : GRID_ACQUIRE_WAIT_NS);
-    if (st == WUI_TK_GPU_GRID_PRESENTED) {
+        resizing ? GRID_RESIZE_WAIT_NS : GRID_ACQUIRE_WAIT_NS, &submitted);
+    if (submitted) {
         wui_tk_gpu_build_commit(&g->build);
     } else {
         wui_tk_gpu_build_abort(&g->build);
@@ -1567,12 +1570,13 @@ static bool present_pixels(
     ctx->vk.CmdBindVertexBuffers(cmd, 0u, 1u, &g->grid_instances[slot_idx].buffer, &offset);
     ctx->vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g->pipelines[PIPE_COPY]);
     ctx->vk.CmdDraw(cmd, 6u, 1u, 0u, 0u);
-    if (!frame_submit(ctx, gs->target, slot, image_index, acq_sem)) {
+    enum frame_submit_result submit = frame_submit(ctx, gs->target, slot, image_index, acq_sem);
+    if (submit == SUBMIT_FAILED) {
         gs->pixels.layout = VK_IMAGE_LAYOUT_UNDEFINED;
         gs->target->needs_rebuild = true;
         return false;
     }
-    return true;
+    return submit == SUBMIT_PRESENTED;
 }
 
 wui_tk_gpu_grid_status wui_tk_gpu_present_pixels(

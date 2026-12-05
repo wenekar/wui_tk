@@ -281,13 +281,18 @@ WUI_TK_EXPORT void wui_tk_gpu_target_extent(
 WUI_TK_EXPORT bool wui_tk_gpu_surface_supports_mailbox(
     const wui_tk_gpu_context *ctx, void *vk_surface);
 
-/* Renders scene scaled by dpr at frame_time_ms onto target after clearing to clear, then presents. */
+/* Renders scene scaled by dpr at frame_time_ms onto target after clearing to clear, then presents.
+ * Returns WUI_TK_ERR_IO when the presentation engine did not show the frame, as when the surface
+ * is out of date; the next call rebuilds the swapchain. */
 WUI_TK_EXPORT wui_tk_status wui_tk_gpu_target_present(
     wui_tk_gpu_target *target, const wui_tk_scene *scene,
     float dpr, wui_tk_color clear, uint32_t frame_time_ms);
 
 /* Renders scene onto target, copies the swapchain image as straight-alpha sRGB RGBA8 bytes into
- * out_rgba8 before presenting, and writes the target pixel extent to out_width / out_height. */
+ * out_rgba8 before presenting, and writes the target pixel extent to out_width / out_height.
+ * Writes 0 to out_width and out_height on failure. Returns WUI_TK_ERR_IO when the copy fails or
+ * the presentation engine did not show the frame, as when the surface is out of date; the next
+ * call rebuilds the swapchain. */
 WUI_TK_EXPORT wui_tk_status wui_tk_gpu_target_capture(
     wui_tk_gpu_target *target, const wui_tk_scene *scene,
     float dpr, wui_tk_color clear, uint32_t frame_time_ms,
@@ -345,12 +350,17 @@ typedef struct wui_tk_gpu_grid_frame {
 } wui_tk_gpu_grid_frame;
 
 /* Renders and presents a cell-grid frame onto fb->drawable when backed by GPU.
- * Returns WUI_TK_GPU_GRID_UNUSED when ctx/drawable cannot present directly on GPU. */
+ * Returns WUI_TK_GPU_GRID_UNUSED when ctx/drawable cannot present directly on GPU, and
+ * WUI_TK_GPU_GRID_DROPPED when the presentation engine did not show the frame, as when no
+ * swapchain image was available or the surface is out of date; the next call rebuilds an
+ * out-of-date swapchain. */
 WUI_TK_EXPORT wui_tk_gpu_grid_status wui_tk_gpu_draw_grid_frame(
     wui_tk_gpu_context *ctx, struct wui_tk_framebuffer *fb,
     struct wui_tk_grid_surface *surface, const wui_tk_gpu_grid_frame *frame);
 
-/* Uploads and presents CPU-rendered 0xAARRGGBB pixels from fb->pixels onto fb->drawable. */
+/* Uploads and presents CPU-rendered 0xAARRGGBB pixels from fb->pixels onto fb->drawable.
+ * Returns WUI_TK_GPU_GRID_DROPPED when the presentation engine did not show the frame, as when no
+ * swapchain image was available or the surface is out of date. */
 WUI_TK_EXPORT wui_tk_gpu_grid_status wui_tk_gpu_present_pixels(
     wui_tk_gpu_context *ctx, struct wui_tk_grid_surface *surface,
     const struct wui_tk_framebuffer *fb, const struct wui_tk_damage *damage);

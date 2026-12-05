@@ -496,12 +496,13 @@ void wui_tk_yasl_window_native_draw(
             }
         }
     }
-    /* Three outcomes need the frame again: the GPU dropped it under load, no
-     * drawable was free, or the draw reported no submit. A submitted frame is
-     * not on screen yet, so the window never waits for it here. Ask for the
-     * next frame of this surface. The request coalesces and waits for the
-     * display, even when ordinary output of the window is unpaced, so a busy
-     * GPU cannot spin. A closed or suspended window asks for nothing. */
+    /* Three outcomes need the frame again: the GPU dropped it under load or the
+     * presentation engine did not show it, no drawable was free, or the draw
+     * reported no submit. A submitted frame is not on screen yet, so the
+     * window never waits for it here. Ask for the next frame of this surface.
+     * The request coalesces and waits for the display, even when ordinary
+     * output of the window is unpaced, so a busy GPU cannot spin. A closed or
+     * suspended window asks for nothing. */
     if (n->frame_drawable && !n->frame_submitted && !w->suspended) {
         window_retry(w, s);
     }
@@ -969,12 +970,12 @@ bool wui_tk_yasl_window_present(
     }
     struct wui_tk_yasl_native *n = native_find(w, frame->surface);
     if (frame->target.drawable || frame->target.acquire) {
-        /* A drop is not an error: the GPU reports that it drew and presented
-         * nothing. A true result means that the GPU submitted the frame, not
-         * that the frame reached the screen. The display reports that later,
-         * through the presentation handler. The window asks for the next frame
-         * when the result is false. A failed present loses the pixels of the
-         * canvas, so the next frame paints every pixel again. */
+        /* A drop is not an error: the GPU reports that it presented nothing.
+         * A true result means that the presentation engine accepted the frame,
+         * not that the frame reached the screen. The display reports that
+         * later, through the presentation handler. The window asks for the next
+         * frame when the result is false. A failed present loses the pixels of
+         * the canvas, so the next frame paints every pixel again. */
         if (n) {
             n->frame_submitted = presented;
             n->repaint = !presented;
