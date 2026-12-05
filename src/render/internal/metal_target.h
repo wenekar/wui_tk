@@ -3,23 +3,6 @@
 
 #include "wui_tk/gpu.h"
 
-typedef struct wui_tk_metal_drawable_result {
-    wui_tk_status status;
-    uint64_t start_ns;
-    uint64_t end_ns;
-    uint32_t width;
-    uint32_t height;
-} wui_tk_metal_drawable_result;
-
-/* Starts one acquisition, or collects its result after a wake. Returns false
- * while the worker is acquiring. The wake must be safe to call from the worker
- * and its userdata must remain valid until the target is destroyed. Present
- * consumes the reservation. Cancel it if the app skips the frame. */
-bool wui_tk_metal_target_prepare(
-    wui_tk_gpu_target *target, void (*wake)(void *), void *userdata,
-    wui_tk_metal_drawable_result *result);
-void wui_tk_metal_target_cancel(wui_tk_gpu_target *target);
-
 typedef struct wui_tk_metal_frame_timing {
     uint64_t frame;
     uint64_t acquire_start_ns;

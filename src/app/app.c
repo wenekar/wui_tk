@@ -2,9 +2,14 @@
 
 #include "wui_tk/cell_font.h"
 #include "wui_tk/font.h"
+#include "wui_tk/gpu.h"
 #include "wui_tk/grid.h"
 #include "wui_tk/host_spi.h"
 #include "wui_tk/types.h"
+
+#if defined(__APPLE__) && defined(WUI_TK_ENABLE_CELL_GRID)
+#define WUI_TK_APP_ASYNC_METAL
+#endif
 
 #include <limits.h>
 #include <math.h>
@@ -21,6 +26,10 @@ struct wui_tk_app {
 #ifdef WUI_TK_ENABLE_CELL_GRID
     wui_tk_framebuffer_history grid_history;
     bool use_grid_gpu;
+#endif
+#ifdef WUI_TK_APP_ASYNC_METAL
+    wui_tk_gpu_target *metal_target;
+    wui_tk_damage_tracker metal_damage;
 #endif
     uint32_t scale_120;
     uint64_t font_epoch;
@@ -109,6 +118,12 @@ static void close_window(wui_tk_app *app) {
     wui_tk_framebuffer_history_release(&app->grid_history);
     app->use_grid_gpu = false;
 #endif
+#ifdef WUI_TK_APP_ASYNC_METAL
+    /* Disconnect any outstanding drawable wake before destroying the host loop. */
+    wui_tk_gpu_target_destroy(app->metal_target);
+    app->metal_target = NULL;
+    wui_tk_damage_tracker_destroy(&app->metal_damage);
+#endif
     if (app->window.state) {
         app->ops->close(&app->window);
     }
@@ -168,9 +183,16 @@ static wui_tk_status try_window(
         if (!target) {
             status = WUI_TK_ERR_UNSUPPORTED;
         } else {
-            /* Retained scenes use pixel-space ops presented through wui_tk_renderer_draw_grid(),
-             * which owns its swapchain inside grid_history. Keep only the compatibility probe. */
-            wui_tk_gpu_target_destroy(target);
+            /* The grid renderer owns its swapchain. Keep the Metal target only to
+             * reserve drawables ahead of building a frame. */
+#ifdef WUI_TK_APP_ASYNC_METAL
+            if (backend == WUI_TK_APP_RENDERER_METAL) {
+                app->metal_target = target;
+            } else
+#endif
+            {
+                wui_tk_gpu_target_destroy(target);
+            }
 #ifdef WUI_TK_ENABLE_CELL_GRID
             app->use_grid_gpu = true;
 #else
@@ -331,6 +353,21 @@ static wui_tk_status present(
             .repaint = true,
         };
         app->window.retry_frame = false;
+#ifdef WUI_TK_APP_ASYNC_METAL
+        wui_tk_damage damage;
+        if (app->metal_target) {
+            app->window.drawable.userdata = wui_tk_metal_target_prepared_drawable(app->metal_target);
+            wui_tk_damage_track(&app->metal_damage, scene, &damage);
+            for (uint32_t i = 0u; i < scene->cpu_image_count; i++) {
+                if (!scene->cpu_images[i].gen) {
+                    wui_tk_damage_add_all(&damage);
+                    break;
+                }
+            }
+            frame.ui_damage = &damage;
+            frame.repaint = wui_tk_damage_is_all(&damage);
+        }
+#endif
         wui_tk_grid_result res;
         if (app->ops->present_gpu) {
             res = app->ops->present_gpu(&app->window, &app->grid_history, &frame, geometry);
@@ -345,6 +382,15 @@ static wui_tk_status present(
             };
             res = wui_tk_renderer_draw_grid(renderer, &fb, &frame);
         }
+#ifdef WUI_TK_APP_ASYNC_METAL
+        if (app->metal_target) {
+            app->window.drawable.userdata = NULL;
+            wui_tk_metal_target_cancel(app->metal_target);
+            if (!res.presented) {
+                wui_tk_damage_tracker_reset(&app->metal_damage);
+            }
+        }
+#endif
         if (res.presented) {
             return WUI_TK_OK;
         }
@@ -360,9 +406,19 @@ static wui_tk_status present(
     return app->ops->present_cpu(&app->window, scene, geometry, app->info.dpr, clear, now_ms);
 }
 
+#ifdef WUI_TK_APP_ASYNC_METAL
+static void wake_for_metal_drawable(void *userdata) {
+    wui_tk_app *app = userdata;
+    app->ops->wake(&app->window);
+}
+#endif
+
 static wui_tk_status run_loop(wui_tk_app *app, const wui_tk_app_desc *desc, wui_tk_palette palette) {
     wui_tk_scene scene = {0};
     wui_tk_surface *ui = app->window.ui;
+#ifdef WUI_TK_APP_ASYNC_METAL
+    bool metal_pending = false;
+#endif
     uint64_t deadline = 0u;
     wui_tk_status status = WUI_TK_OK;
     while (!app->window.closed && !atomic_load_explicit(&app->quit, memory_order_acquire)) {
@@ -385,6 +441,48 @@ static wui_tk_status run_loop(wui_tk_app *app, const wui_tk_app_desc *desc, wui_
             app->window.changed = true;
             needs_frame = true;
         }
+#ifdef WUI_TK_APP_ASYNC_METAL
+        if (app->metal_target && (metal_pending || (drawable && needs_frame))) {
+            uint32_t width, height;
+            wui_tk_gpu_target_extent(app->metal_target, &width, &height);
+            bool resized = drawable && (width != (uint32_t)geometry.pixels.x ||
+                                        height != (uint32_t)geometry.pixels.y);
+            if (!metal_pending && resized) {
+                (void)wui_tk_gpu_target_resize(app->metal_target, (uint32_t)geometry.pixels.x,
+                                               (uint32_t)geometry.pixels.y);
+            }
+            wui_tk_metal_drawable_result acquired;
+            metal_pending = !wui_tk_metal_target_prepare(app->metal_target, wake_for_metal_drawable,
+                                                          app, &acquired);
+            if (metal_pending) {
+                /* Coalesce redraws and dispatch input until the drawable arrives.
+                 * The timeout covers a failed worker wake post. */
+                status = app->ops->pump(&app->window, 50);
+                if (status != WUI_TK_OK) {
+                    break;
+                }
+                continue;
+            }
+            if (acquired.status == WUI_TK_ERR_OUT_OF_MEMORY) {
+                status = acquired.status;
+                break;
+            }
+            if (!drawable || !needs_frame || acquired.status != WUI_TK_OK ||
+                acquired.width != (uint32_t)geometry.pixels.x ||
+                acquired.height != (uint32_t)geometry.pixels.y) {
+                /* Drop a stale reservation after resize or suspension. Retry a
+                 * transient acquisition failure without spinning. */
+                wui_tk_metal_target_cancel(app->metal_target);
+                if (drawable && !resized) {
+                    status = app->ops->pump(&app->window, 16);
+                    if (status != WUI_TK_OK) {
+                        break;
+                    }
+                }
+                continue;
+            }
+        }
+#endif
         if (drawable && needs_frame) {
             (void)atomic_exchange_explicit(&app->redraw, false, memory_order_acq_rel);
             app->window.changed = false;

@@ -304,7 +304,8 @@ static void sdl3_app_event(wui_tk_app_window *window, const SDL_Event *event) {
         return;
     }
     if (wui_tk_host_sdl3_consume_wake_event(event)) {
-        window->changed = true;
+        /* A wake only interrupts pump. Redraw requests have their own flag,
+         * and a drawable worker wake must not schedule another frame. */
         return;
     }
     if (event->type >= SDL_EVENT_WINDOW_FIRST && event->type <= SDL_EVENT_WINDOW_LAST) {

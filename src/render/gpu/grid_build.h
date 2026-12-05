@@ -133,6 +133,7 @@ struct wui_tk_gpu_atlas {
     int n_shelves;
     int next_y;
     int size;
+    uint32_t shape_texels;
     bool full;
 };
 
@@ -160,6 +161,7 @@ struct wui_tk_gpu_build {
     wui_tk_rect2i *clips;
     uint64_t image_clock;
     int cap_clips;
+    bool cache_shape_masks;
     bool failed;
 };
 

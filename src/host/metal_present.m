@@ -205,7 +205,10 @@ static void *acquire_app_metal_drawable(void *ud)
             }
         }
         layer.presentsWithTransaction = NO;
-        state->drawable = [[layer nextDrawable] retain];
+        /* The app runner supplies the drawable it reserved on the worker.
+         * Other callers of this helper can still acquire one synchronously. */
+        id<CAMetalDrawable> prepared = (__bridge id<CAMetalDrawable>)state->base_drawable->userdata;
+        state->drawable = [(prepared ? prepared : [layer nextDrawable]) retain];
         if (state->drawable && state->observer) {
             /* Retain the observer box before begin_present() so any re-entrant
              * detach cannot free the box before the presented handler captures it. */

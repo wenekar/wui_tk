@@ -277,6 +277,33 @@ WUI_TK_EXPORT wui_tk_status wui_tk_gpu_target_resize(
 WUI_TK_EXPORT void wui_tk_gpu_target_extent(
     const wui_tk_gpu_target *target, uint32_t *out_width, uint32_t *out_height);
 
+#ifdef __APPLE__
+/* Metal window host integration. Times are monotonic nanoseconds. An acquisition
+ * which did not produce a drawable reports zero dimensions. */
+typedef struct wui_tk_metal_drawable_result {
+    wui_tk_status status;
+    uint64_t start_ns;
+    uint64_t end_ns;
+    uint32_t width;
+    uint32_t height;
+} wui_tk_metal_drawable_result;
+
+/* On the host thread, start one acquisition or collect its result. Returns false
+ * while the worker is acquiring. Pass non-NULL target, result, and wake. The wake
+ * callback must be thread-safe and nonblocking; keep its userdata valid until target
+ * destruction. Do not resize while acquisition is pending. Present or cancel the
+ * collected reservation before starting another acquisition. */
+WUI_TK_EXPORT bool wui_tk_metal_target_prepare(
+    wui_tk_gpu_target *target, void (*wake)(void *), void *userdata,
+    wui_tk_metal_drawable_result *result);
+
+/* Borrow the prepared CAMetalDrawable, or NULL if none. When passing it to the
+ * grid renderer, cancel the reservation after the draw call returns. */
+WUI_TK_EXPORT void *wui_tk_metal_target_prepared_drawable(const wui_tk_gpu_target *target);
+/* Release a collected reservation without presenting it. Does not cancel a pending worker. */
+WUI_TK_EXPORT void wui_tk_metal_target_cancel(wui_tk_gpu_target *target);
+#endif
+
 /* Returns true when Vulkan vk_surface advertises VK_PRESENT_MODE_MAILBOX_KHR support. */
 WUI_TK_EXPORT bool wui_tk_gpu_surface_supports_mailbox(
     const wui_tk_gpu_context *ctx, void *vk_surface);

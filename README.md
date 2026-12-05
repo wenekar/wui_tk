@@ -99,7 +99,7 @@ Enable `-Dexamples=true` in Meson or `-DWUI_TK_BUILD_EXAMPLES=ON` in CMake. Meso
 | `wui_tk_example_counter` | [`examples/counter.c`](examples/counter.c) | Parent-owned widget tree and typed callbacks |
 | `wui_tk_example_widgets` | [`examples/widgets_demo.c`](examples/widgets_demo.c) | Theme switching, radio groups, collapsible sliders, editable single-line and selectable multiline text, and a split-pane drag sandbox |
 
-The widget gallery replaces the former immediate-mode demo. Its divider, sample tile, and drag pad use pointer capture in example-local retained widgets. Its header shows the previous frame's render time from `wui_tk_app_info.render_ms` and the time from frame start to display presentation, which reads `n/a` unless the host delivers `wui_tk_host_observer.on_presented` reports (only Metal does today). Run `build/examples/wui_tk_example_widgets --cpu` to use CPU rendering unless `WUI_TK_RENDERER` overrides it.
+The widget gallery replaces the former immediate-mode demo. Its divider, sample tile, and drag pad use pointer capture in example-local retained widgets. Its header shows the previous frame's render time from `wui_tk_app_info.render_ms` and the time from frame start to display presentation, which reads `n/a` unless the host delivers `wui_tk_host_observer.on_presented` reports (only Metal does today). On macOS with Metal, the app runner waits for a drawable on a worker while the UI thread handles input; the frame is built once the drawable is available. Neither gallery timer includes that earlier wait. Run `build/examples/wui_tk_example_widgets --cpu` to use CPU rendering unless `WUI_TK_RENDERER` overrides it.
 
 | Launch variable | Values | Default |
 |---|---|---|

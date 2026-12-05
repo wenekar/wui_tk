@@ -17,6 +17,9 @@
 #include "wui_tk/grid.h"
 #include "wui_tk/render.h"
 #include "wui_tk/scene.h"
+#ifdef WUI_TK_ENABLE_CELL_GRID
+#include "scene/spi/shape_math.h"
+#endif
 
 #include <assert.h>
 #include <pthread.h>
@@ -101,6 +104,7 @@ static IMP g_render_pass_descriptor_imp;
 @public
     dispatch_semaphore_t entered;
     dispatch_semaphore_t resume;
+    bool return_drawable;
     atomic_bool *worker_done;
 }
 @end
@@ -115,7 +119,7 @@ static IMP g_render_pass_descriptor_imp;
         WuiTkDeallocProbe *probe = [[[WuiTkDeallocProbe alloc] init] autorelease];
         probe->flag = worker_done;
     }
-    return nil;
+    return return_drawable ? [super nextDrawable] : nil;
 }
 @end
 
@@ -175,8 +179,11 @@ static void test_async_drawable_acquisition(wui_tk_gpu_context *ctx) {
     dispatch_semaphore_t wake = dispatch_semaphore_create(0);
     wui_tk_gpu_target *target = wui_tk_gpu_target_create(ctx, &(wui_tk_gpu_target_desc){
         .metal_layer = layer,
+        .width = VIEW_W,
+        .height = VIEW_H,
     });
     assert(target);
+    assert(!wui_tk_metal_target_prepared_drawable(target));
     wui_tk_metal_drawable_result result;
     assert(!wui_tk_metal_target_prepare(target, signal_drawable_ready, wake, &result));
     assert(dispatch_semaphore_wait(entered, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) == 0);
@@ -185,7 +192,20 @@ static void test_async_drawable_acquisition(wui_tk_gpu_context *ctx) {
     assert(dispatch_semaphore_wait(wake, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) == 0);
     assert(wui_tk_metal_target_prepare(target, signal_drawable_ready, wake, &result));
     assert(result.status == WUI_TK_ERR_IO && result.end_ns >= result.start_ns);
+    assert(!wui_tk_metal_target_prepared_drawable(target));
 
+    layer->return_drawable = true;
+    assert(!wui_tk_metal_target_prepare(target, signal_drawable_ready, wake, &result));
+    assert(dispatch_semaphore_wait(entered, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) == 0);
+    dispatch_semaphore_signal(resume);
+    assert(dispatch_semaphore_wait(wake, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) == 0);
+    assert(wui_tk_metal_target_prepare(target, signal_drawable_ready, wake, &result));
+    assert(result.status == WUI_TK_OK && result.width == VIEW_W && result.height == VIEW_H);
+    assert(wui_tk_metal_target_prepared_drawable(target));
+    wui_tk_metal_target_cancel(target);
+    assert(!wui_tk_metal_target_prepared_drawable(target));
+
+    layer->return_drawable = false;
     atomic_bool worker_done = false;
     layer->worker_done = &worker_done;
     assert(!wui_tk_metal_target_prepare(target, signal_drawable_ready, wake, &result));
@@ -1059,6 +1079,149 @@ static void test_wait_serial_for_unsubmitted_frame(wui_tk_gpu_context *ctx) {
     wui_tk_scene_destroy(&scene);
 }
 
+#ifdef WUI_TK_ENABLE_CELL_GRID
+static void test_grid_shader_pixels(wui_tk_gpu_context *ctx, id<MTLDevice> dev) {
+    /* The red sentinel texels outside the crop must never bleed into it. */
+    const uint32_t source[] = { 0xFFFF0000u, 0xFF400000u, 0xFFC00000u, 0xFFFF0000u };
+    const wui_tk_image_ref image = { .pixels = source, .size = { 4, 1 } };
+    wui_tk_cpu_image_options opt = {
+        .uv = { 1, 0, 2, 1 }, .flags = WUI_TK_OP_FLAG_IMAGE_LINEAR,
+    };
+    wui_tk_scene scene = {0};
+    assert(wui_tk_scene_reset(&scene, wui_tk_rect2f_make(0, 0, VIEW_W, VIEW_H)) == WUI_TK_OK);
+    assert(wui_tk_scene_add_cpu_image_rect_px(
+        &scene, wui_tk_rect2i_make(1, 1, 8, 6), &image, &opt) == WUI_TK_OK);
+    /* Clipping to this column leaves less than one source texel of UV span. */
+    assert(wui_tk_scene_push_clip_px(&scene, wui_tk_rect2i_make(11, 1, 1, 6)) == WUI_TK_OK);
+    assert(wui_tk_scene_add_cpu_image_rect_px(
+        &scene, wui_tk_rect2i_make(10, 1, 8, 6), &image, &opt) == WUI_TK_OK);
+    assert(wui_tk_scene_pop_clip_px(&scene) == WUI_TK_OK);
+    opt.flags = 0u;
+    assert(wui_tk_scene_add_cpu_image_rect_px(
+        &scene, wui_tk_rect2i_make(20, 1, 8, 6), &image, &opt) == WUI_TK_OK);
+
+    const wui_tk_rect2i rounded[] = { { 4, 11, 25, 18 }, { 35, 13, 14, 14 } };
+    const int radii[] = { 6, 7 };
+    const wui_tk_color white = wui_tk_rgb(255, 255, 255);
+    for (size_t i = 0; i < sizeof(rounded) / sizeof(rounded[0]); i++) {
+        assert(wui_tk_scene_add_rounded_rect_px(&scene, rounded[i], radii[i], white) == WUI_TK_OK);
+    }
+    const wui_tk_vec2i center = { 68, 19 };
+    const int radius = 8;
+    assert(wui_tk_scene_add_circle_px(&scene, center, radius, white, 255u) == WUI_TK_OK);
+
+    CAMetalLayer *layer = [[CAMetalLayer alloc] init];
+    layer.device = dev;
+    layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+    layer.framebufferOnly = NO;
+    layer.drawableSize = CGSizeMake(VIEW_W, VIEW_H);
+    id<CAMetalDrawable> drawable = [layer nextDrawable];
+    assert(drawable);
+    wui_tk_gpu_target_desc target = { .metal_layer = layer, .userdata = drawable };
+    wui_tk_framebuffer fb = { .drawable = &target, .size = { VIEW_W, VIEW_H } };
+    wui_tk_grid_surface surface = {0};
+    wui_tk_gpu_grid_frame frame = { .ui = &scene, .base = 0xFF000000u, .repaint = true };
+    assert(wui_tk_gpu_draw_grid_frame(ctx, &fb, &surface, &frame) == WUI_TK_GPU_GRID_PRESENTED);
+    assert(wui_tk_gpu_wait_serial(ctx, wui_tk_gpu_submitted_serial(ctx), 3000000000ull));
+    uint32_t pixels[VIEW_H][VIEW_W];
+    [drawable.texture getBytes:pixels bytesPerRow:sizeof(pixels[0])
+                    fromRegion:MTLRegionMake2D(0, 0, VIEW_W, VIEW_H) mipmapLevel:0];
+    const int linear_red[] = { 64, 64, 80, 112, 144, 176, 192, 192 };
+    for (int x = 0; x < 8; x++) {
+        int red = (int)((pixels[3][x + 1] >> 16u) & 255u);
+        assert(abs(red - linear_red[x]) <= 1);
+        assert(pixels[3][x + 20] == (x < 4 ? source[1] : source[2]));
+    }
+    assert(pixels[3][10] == 0xFF000000u && pixels[3][11] == source[1] && pixels[3][12] == 0xFF000000u);
+    for (size_t i = 0; i < sizeof(rounded) / sizeof(rounded[0]); i++) {
+        wui_tk_rect2i r = rounded[i];
+        for (int y = r.y; y < r.y + r.height; y++) {
+            for (int x = r.x; x < r.x + r.width; x++) {
+                uint32_t cov = (uint32_t)wui_tk_shape_rrect_cov(
+                    (float)x, (float)y, (float)r.x, (float)r.y,
+                    (float)r.width, (float)r.height, (float)radii[i]);
+                assert(pixels[y][x] == (0xFF000000u | cov * 0x010101u));
+            }
+        }
+    }
+    for (int y = center.y - radius; y < center.y + radius; y++) {
+        for (int x = center.x - radius; x < center.x + radius; x++) {
+            uint32_t cov = (uint32_t)wui_tk_shape_circle_cov(
+                (float)x, (float)y, (float)center.x - 0.5f, (float)center.y - 0.5f, (float)radius);
+            assert(pixels[y][x] == (0xFF000000u | cov * 0x010101u));
+        }
+    }
+    wui_tk_gpu_grid_surface_free(surface.gpu);
+    wui_tk_scene_destroy(&scene);
+    [layer release];
+}
+
+static void test_metal_sliced_shapes_and_damage(wui_tk_gpu_context *ctx, id<MTLDevice> dev) {
+    enum { W = 128, H = 72 };
+    const wui_tk_rect2i rounded = { 1, 2, 56, 29 };
+    const wui_tk_rect2i shadow = { 77, 8, 32, 26 };
+    const wui_tk_rect2i moving = { 12, 54, 8, 8 };
+    const wui_tk_color white = wui_tk_rgb(255, 255, 255);
+    CAMetalLayer *layer = [[CAMetalLayer alloc] init];
+    layer.device = dev;
+    layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+    layer.framebufferOnly = NO;
+    layer.drawableSize = CGSizeMake(W, H);
+    wui_tk_grid_surface surface = {0};
+    wui_tk_framebuffer_history history = {0};
+    wui_tk_scene scene = {0};
+    uint32_t px[H][W];
+    for (int i = 0; i < 3; i++) {
+        @autoreleasepool {
+            assert(wui_tk_scene_reset(&scene, wui_tk_rect2f_make(0, 0, W, H)) == WUI_TK_OK);
+            assert(wui_tk_scene_add_rounded_rect_px(&scene, rounded, 14, white) == WUI_TK_OK);
+            assert(wui_tk_scene_add_shadow_px(&scene, shadow, 4, 5, white) == WUI_TK_OK);
+            /* A later opaque quad completely covers a separate circle batch. */
+            assert(wui_tk_scene_add_circle_px(&scene, wui_tk_vec2i_make(100, 56), 4, white, 255) == WUI_TK_OK);
+            assert(wui_tk_scene_add_rect_px(&scene, wui_tk_rect2i_make(94, 50, 12, 12),
+                                           wui_tk_rgb(11, 22, 33)) == WUI_TK_OK);
+            wui_tk_rect2i next = moving;
+            next.x += i ? 6 : 0;
+            assert(wui_tk_scene_add_rect_px(&scene, next, wui_tk_rgb(48, 64, 80)) == WUI_TK_OK);
+            wui_tk_damage damage = {0};
+            if (i == 1) {
+                wui_tk_damage_add(&damage, wui_tk_rect2i_union(moving, next));
+            }
+            id<CAMetalDrawable> drawable = [layer nextDrawable];
+            assert(drawable);
+            wui_tk_gpu_target_desc target = { .metal_layer = layer, .userdata = drawable };
+            wui_tk_framebuffer fb = { .history = &history, .drawable = &target, .size = { W, H } };
+            wui_tk_gpu_grid_frame frame = { .ui = &scene, .ui_damage = &damage, .base = 0xFF000000u };
+            assert(wui_tk_gpu_draw_grid_frame(ctx, &fb, &surface, &frame) == WUI_TK_GPU_GRID_PRESENTED);
+            assert(wui_tk_gpu_wait_serial(ctx, wui_tk_gpu_submitted_serial(ctx), 3000000000ull));
+            [drawable.texture getBytes:px bytesPerRow:sizeof(px[0])
+                            fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
+            for (int y = rounded.y; y < rounded.y + rounded.height; y++) {
+                for (int x = rounded.x; x < rounded.x + rounded.width; x++) {
+                    uint32_t cov = (uint32_t)wui_tk_shape_rrect_cov((float)x, (float)y,
+                        (float)rounded.x, (float)rounded.y, (float)rounded.width, (float)rounded.height, 14.0f);
+                    assert(px[y][x] == (0xFF000000u | cov * 0x010101u));
+                }
+            }
+            wui_tk_rect2i halo = wui_tk_rect2i_inset(shadow, -wui_tk_shadow_extent(5));
+            for (int y = halo.y; y < halo.y + halo.height; y++) {
+                for (int x = halo.x; x < halo.x + halo.width; x++) {
+                    uint32_t cov = wui_tk_shadow_box_alpha(shadow, 4, 5, wui_tk_vec2i_make(x, y));
+                    assert(px[y][x] == (0xFF000000u | cov * 0x010101u));
+                }
+            }
+            assert(px[57][100] == 0xFF0B1621u);
+            for (int x = 10; x < 30; x++) {
+                assert(px[57][x] == (x >= next.x && x < next.x + next.width ? 0xFF304050u : 0xFF000000u));
+            }
+        }
+    }
+    wui_tk_gpu_grid_surface_free(surface.gpu);
+    wui_tk_scene_destroy(&scene);
+    [layer release];
+}
+#endif
+
 int main(void) {
     wui_tk_gpu_context *ctx = NULL;
     id<MTLDevice> dev = nil;
@@ -1081,6 +1244,12 @@ int main(void) {
     }
     /* Outside every pool on purpose. */
     test_host_frames_without_pool(ctx, dev);
+#ifdef WUI_TK_ENABLE_CELL_GRID
+    @autoreleasepool {
+        test_grid_shader_pixels(ctx, dev);
+        test_metal_sliced_shapes_and_damage(ctx, dev);
+    }
+#endif
     wui_tk_gpu_destroy(ctx);
     printf("test_metal_external: all assertions passed\n");
     return 0;

@@ -8,6 +8,7 @@
 #include "font/spi/cell.h"
 #include "font/spi/text.h"
 #include "render/internal/grid_walk.h"
+#include "scene/spi/shape_math.h"
 #include "scene/spi/text_run.h"
 #include "wui_tk/str.h"
 #include "wui_tk/scene.h"
@@ -28,7 +29,8 @@ enum atlas_space {
     SPACE_GRID = 0,
     SPACE_UI = 1,
     SPACE_DECOR = 2,
-    SPACE_PROP = 3
+    SPACE_PROP = 3,
+    SPACE_SHAPE = 4
 };
 
 enum glyph_kind {
@@ -169,6 +171,7 @@ static void atlas_clear(struct wui_tk_gpu_atlas *a) {
         memset(a->map, 0, (size_t)a->map_cap * sizeof(*a->map));
     }
     a->count = 0u;
+    a->shape_texels = 0u;
     a->n_shelves = 0;
     a->next_y = 0;
     a->stage_used = 0u;
@@ -821,6 +824,139 @@ static void emit_shape(
     in->blend = WUI_TK_GPU_BLEND_PREMUL;
 }
 
+/* Rounded corners and Gaussian shadows both use one symmetric alpha tile.
+ * For shadows the final row and column additionally hold the edge profiles. */
+static const struct wui_tk_gpu_atlas_entry *shape_mask(
+    struct wui_tk_gpu_build *b, int radius, int blur, int side) {
+    const struct wui_tk_gpu_atlas_entry *cached = atlas_find(
+        &b->atlas, (uint64_t)radius, (uint64_t)blur, SPACE_SHAPE);
+    if (cached) {
+        return cached;
+    }
+    /* Optional masks must not evict glyphs or grow the atlas by themselves. */
+    uint32_t pixels = (uint32_t)(side * side);
+    if (b->atlas.shape_texels + pixels > (uint32_t)(b->atlas.size * b->atlas.size / 4)) {
+        return NULL;
+    }
+    struct wui_tk_gpu_atlas_entry entry = {
+        .id = (uint64_t)radius, .version = (uint64_t)blur, .space = SPACE_SHAPE,
+        .w = (uint16_t)side, .rows = (uint16_t)side, .kind = KIND_ALPHA,
+    };
+    uint32_t *dst = atlas_stage(b, side, side, &entry.x, &entry.y);
+    if (!dst) {
+        b->atlas.full = false;
+        return NULL;
+    }
+    if (blur) {
+        const wui_tk_shadow_mask *mask = wui_tk_shadow_mask_shape(radius, blur);
+        if (!mask || (radius && !mask->tile)) {
+            /* A CPU allocation failure leaves this reservation unused. */
+            memset(dst, 0, (size_t)pixels * sizeof(*dst));
+            b->atlas.shape_texels += pixels;
+            return NULL;
+        }
+        int span = 2 * (radius + mask->extent) + 2;
+        wui_tk_rect2i box = { mask->extent, mask->extent, span, span };
+        for (int y = 0; y < side; y++) {
+            for (int x = 0; x < side; x++) {
+                *dst++ = (uint32_t)wui_tk_shadow_coverage(mask, box, wui_tk_vec2i_make(x, y)) << 24;
+            }
+        }
+    } else {
+        for (int y = 0; y < side; y++) {
+            for (int x = 0; x < side; x++) {
+                *dst++ = (uint32_t)wui_tk_shape_corner_cov(
+                    (float)(x - radius), (float)(y - radius), (float)radius) << 24;
+            }
+        }
+    }
+    b->atlas.shape_texels += pixels;
+    if (!atlas_insert(&b->atlas, &entry)) {
+        return NULL;
+    }
+    return atlas_find(&b->atlas, entry.id, entry.version, SPACE_SHAPE);
+}
+
+static void emit_mask_patch(
+    struct wui_tk_gpu_build *b, wui_tk_rect2i dst, wui_tk_rect2i clip,
+    wui_tk_rect2i canvas, const float color[4], float u, float v, int du, int dv) {
+    wui_tk_rect2i paint = wui_tk_rect2i_intersect(dst, clip);
+    if (wui_tk_rect2i_is_empty(paint)) {
+        return;
+    }
+    struct wui_tk_gpu_cmd *c = cmd_open(
+        b, WUI_TK_GPU_CMD_GLYPH, WUI_TK_GPU_ST_UI, canvas, 0, WUI_TK_GPU_BLEND_PREMUL);
+    struct wui_tk_gpu_glyph_inst *in = push_glyph(b, WUI_TK_GPU_ST_UI);
+    if (!c || !in) {
+        return;
+    }
+    c->count++;
+    u += (float)(paint.x - dst.x) * (float)du;
+    v += (float)(paint.y - dst.y) * (float)dv;
+    rect2i_to_vec4(paint, in->rect);
+    rect_to_vec4(u, v, u + (float)paint.width * (float)du,
+                 v + (float)paint.height * (float)dv, in->uv);
+    memcpy(in->color, color, sizeof(in->color));
+    in->mode = WUI_TK_GPU_MODE_ALPHA;
+}
+
+static bool emit_sliced_shape(
+    struct wui_tk_gpu_build *b, wui_tk_rect2i box, wui_tk_rect2i visible,
+    wui_tk_rect2i canvas, const float color[4], int radius, int blur) {
+    int margin_x, margin_y, side;
+    if (blur) {
+        margin_x = margin_y = radius + 2 * wui_tk_shadow_extent(blur);
+        if (box.width < 2 * margin_x || box.height < 2 * margin_y) {
+            return false; /* Opposite sides of a narrow shadow can overlap. */
+        }
+        side = margin_x + 1;
+    } else {
+        if (radius <= 0 || radius > 64 || (int64_t)visible.width * visible.height < 1024) {
+            return false;
+        }
+        margin_x = wui_tk_min_i32(radius, box.width - radius - 1);
+        margin_y = wui_tk_min_i32(radius, box.height - radius - 1);
+        side = radius;
+    }
+    const struct wui_tk_gpu_atlas_entry *mask = shape_mask(b, radius, blur, side);
+    if (!mask) {
+        return false;
+    }
+    wui_tk_vec2i end = wui_tk_rect2i_end(box);
+    int x[] = { box.x, wui_tk_sat_i32((int64_t)box.x + margin_x), end.x - margin_x, end.x };
+    int y[] = { box.y, wui_tk_sat_i32((int64_t)box.y + margin_y), end.y - margin_y, end.y };
+    int edge = blur ? side - 1 : side;
+    const float u[] = { (float)(mask->x + edge - margin_x),
+                        (float)(mask->x + edge) + 0.5f, (float)(mask->x + edge) };
+    const float v[] = { (float)(mask->y + edge - margin_y),
+                        (float)(mask->y + edge) + 0.5f, (float)(mask->y + edge) };
+    const int step[] = { 1, 0, -1 };
+    if (!blur) {
+        /* Three nonoverlapping solid strips; only the four corners sample the atlas. */
+        wui_tk_rect2i strips[] = {
+            { x[1], box.y, x[2] - x[1], box.height },
+            { box.x, y[1], margin_x, y[2] - y[1] },
+            { x[2], y[1], margin_x, y[2] - y[1] },
+        };
+        for (size_t i = 0; i < sizeof(strips) / sizeof(strips[0]); i++) {
+            wui_tk_rect2i r = wui_tk_rect2i_intersect(strips[i], visible);
+            if (!wui_tk_rect2i_is_empty(r)) {
+                emit_solid(b, r, color, WUI_TK_GPU_BLEND_PREMUL, canvas);
+            }
+        }
+    }
+    for (int j = 0; j < 3; j++) {
+        for (int i = 0; i < 3; i++) {
+            if (!blur && (i == 1 || j == 1)) {
+                continue;
+            }
+            wui_tk_rect2i dst = { x[i], y[j], x[i + 1] - x[i], y[j + 1] - y[j] };
+            emit_mask_patch(b, dst, visible, canvas, color, u[i], v[j], step[i], step[j]);
+        }
+    }
+    return true;
+}
+
 static int image_slot(struct wui_tk_gpu_build *b, const wui_tk_image_ref *image) {
     struct wui_tk_gpu_image_slot *victim = NULL;
     for (int i = 0; i < b->n_images; i++) {
@@ -1151,8 +1287,11 @@ static bool build_scene(
                     r, wui_tk_min_i32(op->bounds_px.width / 2, op->bounds_px.height / 2));
                 float c[4];
                 wui_tk_gpu_color(color, 1.0f, c);
-                emit_shape(b, visible, op->bounds_px, c, (float)radius,
-                           WUI_TK_GPU_SHAPE_ROUNDED, 0u);
+                if (!b->cache_shape_masks ||
+                    !emit_sliced_shape(b, op->bounds_px, visible, canvas_rect, c, radius, 0)) {
+                    emit_shape(b, visible, op->bounds_px, c, (float)radius,
+                               WUI_TK_GPU_SHAPE_ROUNDED, 0u);
+                }
                 break;
             }
             scene_rect(b, op->bounds_px, clip, color, 1.0f, (uint32_t)op->blend, canvas_rect);
@@ -1200,8 +1339,11 @@ static bool build_scene(
             }
             float c[4];
             wui_tk_gpu_color(color, 1.0f, c);
-            emit_shape(b, visible, op->bounds_px, c, (float)radius,
-                       WUI_TK_GPU_SHAPE_SHADOW, (uint32_t)blur);
+            if (!b->cache_shape_masks ||
+                !emit_sliced_shape(b, op->bounds_px, visible, canvas_rect, c, radius, blur)) {
+                emit_shape(b, visible, op->bounds_px, c, (float)radius,
+                           WUI_TK_GPU_SHAPE_SHADOW, (uint32_t)blur);
+            }
             break;
         }
         case WUI_TK_OP_GRID_TEXT:

@@ -478,34 +478,23 @@ vertex GridGlyphVertexOut grid_glyph_vertex(
     return out;
 }
 
-static inline float4 grid_image_texel(
-    texture2d<float, access::read> image, int2 uv, int2 lo, int2 hi) {
-    return image.read(uint2(max(min(uv, hi), lo)));
-}
-
 static inline float4 grid_image_sample(
-    texture2d<float, access::read> image, float2 uv, bool linear, float4 uv_rect) {
+    texture2d<float> image, float2 uv, bool linear, float4 uv_rect) {
     int2 lo = int2(uv_rect.xy);
-    int2 hi = int2(uv_rect.zw) - int2(1);
+    int2 hi = max(int2(uv_rect.zw) - int2(1), lo);
     if (!linear) {
-        return grid_image_texel(image, int2(floor(uv)), lo, hi);
+        return image.read(uint2(clamp(int2(floor(uv)), lo, hi)));
     }
-    float2 p = max(min(uv - 0.5f, float2(hi)), float2(lo));
-    float2 f = p - floor(p);
-    int2 i = int2(floor(p));
-    float4 top = mix(
-        grid_image_texel(image, i, lo, hi),
-        grid_image_texel(image, i + int2(1, 0), lo, hi), f.x);
-    float4 bottom = mix(
-        grid_image_texel(image, i + int2(0, 1), lo, hi),
-        grid_image_texel(image, i + int2(1, 1), lo, hi), f.x);
-    return mix(top, bottom, f.y);
+    /* Clamp to the source rectangle's texel centers, not just to the texture.
+     * This prevents filtering into adjacent texels in a crop or clipped quad. */
+    constexpr sampler bilinear(coord::pixel, address::clamp_to_edge, filter::linear);
+    return image.sample(bilinear, clamp(uv, float2(lo) + 0.5f, float2(hi) + 0.5f));
 }
 
 fragment float4 grid_glyph_fragment(
     GridGlyphVertexOut in [[stage_in]],
     texture2d<float, access::read> atlas [[texture(0)]],
-    texture2d<float, access::read> image [[texture(1)]],
+    texture2d<float> image [[texture(1)]],
     constant uint &channel [[buffer(0)]]) {
     float4 c = in.color;
     float dim = (in.blend == GRID_BLEND_NONE) ? 1.0f : c.a;
@@ -546,7 +535,8 @@ struct GridShapeInstance {
 
 struct GridShapeVertexOut {
     float4 position [[position]];
-    float4 rect [[flat]];
+    // Rounded rect: inner bounds. Circle: center in xy. Shadow: painted rect.
+    float4 bounds [[flat]];
     float4 color [[flat]];
     float radius [[flat]];
     uint mode [[flat]];
@@ -562,7 +552,15 @@ vertex GridShapeVertexOut grid_shape_vertex(
     GridShapeVertexOut out;
     out.position = grid_pixel_to_ndc(
         in.rect.xy + grid_quad_corner(vertex_id) * in.rect.zw, uniforms.viewport_size);
-    out.rect = in.rect;
+    out.bounds = in.rect;
+    if (in.mode == GRID_SHAPE_ROUNDED) {
+        /* Opposite corner centers are constant across the whole quad. */
+        float2 first = in.rect.xy + in.radius;
+        float2 last = in.rect.xy + in.rect.zw - in.radius - 1.0f;
+        out.bounds = float4(min(first, last), max(first, last));
+    } else if (in.mode == GRID_SHAPE_CIRCLE) {
+        out.bounds.xy = in.rect.xy + in.radius - 0.5f;
+    }
     out.color = in.color;
     out.radius = in.radius;
     out.mode = in.mode;
@@ -617,14 +615,13 @@ fragment float4 grid_shape_fragment(GridShapeVertexOut in [[stage_in]]) {
     float2 p = floor(in.position.xy);
     float cov;
     if (in.mode == GRID_SHAPE_ROUNDED) {
-        cov = float(wui_tk_shape_rrect_cov(
-            p.x, p.y, in.rect.x, in.rect.y, in.rect.z, in.rect.w, in.radius)) / 255.0f;
+        float2 d = p - clamp(p, in.bounds.xy, in.bounds.zw);
+        cov = any(d == 0.0f)
+            ? 1.0f : float(wui_tk_shape_corner_cov(d.x, d.y, in.radius)) / 255.0f;
     } else if (in.mode == GRID_SHAPE_CIRCLE) {
-        float cx = in.rect.x + in.radius - 0.5f;
-        float cy = in.rect.y + in.radius - 0.5f;
-        cov = float(wui_tk_shape_circle_cov(p.x, p.y, cx, cy, in.radius)) / 255.0f;
+        cov = float(wui_tk_shape_circle_cov(p.x, p.y, in.bounds.x, in.bounds.y, in.radius)) / 255.0f;
     } else {
-        cov = float(grid_shadow_coverage(int2(p), in.rect, int(in.radius), int(in.blur))) / 255.0f;
+        cov = float(grid_shadow_coverage(int2(p), in.bounds, int(in.radius), int(in.blur))) / 255.0f;
     }
     float a = in.color.a * cov;
     return float4(in.color.rgb * a, a);
