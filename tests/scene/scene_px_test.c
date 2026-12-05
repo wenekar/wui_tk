@@ -263,6 +263,42 @@ static void scene_damage_shifted_scope_test(void) {
     wui_tk_scene_destroy(&s);
 }
 
+static void scene_damage_reordered_groups_test(void) {
+    int group[2], child[2];
+    wui_tk_scene s = {0};
+    wui_tk_damage_tracker t = {0};
+    uint64_t child_hash[2];
+    for (int frame = 0; frame < 4; frame++) {
+        assert(wui_tk_scene_reset(&s, (wui_tk_rect2f){0}) == WUI_TK_OK);
+        for (int i = 0; i < 2; i++) {
+            int id = frame < 2 ? i : 1 - i;
+            assert(wui_tk_scene_begin_node(&s, &group[id], (wui_tk_vec2i){0}) == WUI_TK_OK);
+            assert(wui_tk_scene_begin_node(&s, &child[id], (wui_tk_vec2i){0}) == WUI_TK_OK);
+            assert(wui_tk_scene_add_rect_px(&s, r_at(0, 0, 20, 20),
+                                            argb(id ? 0xFFFF0000u : 0xFF0000FFu)) == WUI_TK_OK);
+            assert(wui_tk_scene_end_scope(&s) == WUI_TK_OK);
+            assert(wui_tk_scene_end_scope(&s) == WUI_TK_OK);
+            uint64_t hash = s.scopes[s.scope_count - 1u].hash;
+            if (!frame) {
+                child_hash[id] = hash;
+            } else {
+                assert(hash == child_hash[id]);
+            }
+        }
+        /* Neither group paints on its own, and the children's ink is unchanged.
+         * Only their relative order changes which rectangle is on top. */
+        wui_tk_damage d;
+        wui_tk_damage_track(&t, &s, &d);
+        if (frame == 0 || frame == 2) {
+            assert(wui_tk_damage_is_all(&d));
+        } else {
+            assert(wui_tk_damage_is_empty(&d));
+        }
+    }
+    wui_tk_damage_tracker_destroy(&t);
+    wui_tk_scene_destroy(&s);
+}
+
 enum { MANY_SCOPES = 300 };
 
 static void emit_row(wui_tk_scene *s, int *owners, int n, int omit, int moved) {
@@ -694,6 +730,7 @@ int main(void) {
     scene_clip_damage_test();
     scene_damage_empty_scene_test();
     scene_damage_shifted_scope_test();
+    scene_damage_reordered_groups_test();
     scene_damage_many_scopes_test();
     scene_px_misc_ops_test();
     scene_text_run_test();

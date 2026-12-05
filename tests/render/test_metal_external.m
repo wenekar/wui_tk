@@ -1220,6 +1220,51 @@ static void test_metal_sliced_shapes_and_damage(wui_tk_gpu_context *ctx, id<MTLD
     wui_tk_scene_destroy(&scene);
     [layer release];
 }
+
+static void test_metal_damage_group_reorder(wui_tk_gpu_context *ctx, id<MTLDevice> dev) {
+    int group[2], child[2];
+    CAMetalLayer *layer = [[CAMetalLayer alloc] init];
+    layer.device = dev;
+    layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+    layer.framebufferOnly = NO;
+    layer.drawableSize = CGSizeMake(VIEW_W, VIEW_H);
+    wui_tk_grid_surface surface = {0};
+    wui_tk_framebuffer_history history = {0};
+    wui_tk_scene scene = {0};
+    wui_tk_damage_tracker tracker = {0};
+    for (int i = 0; i < 3; i++) {
+        @autoreleasepool {
+            assert(wui_tk_scene_reset(&scene, wui_tk_rect2f_make(0, 0, VIEW_W, VIEW_H)) == WUI_TK_OK);
+            for (int j = 0; j < 2; j++) {
+                int id = i < 2 ? j : 1 - j;
+                assert(wui_tk_scene_begin_node(&scene, &group[id], (wui_tk_vec2i){0}) == WUI_TK_OK);
+                assert(wui_tk_scene_begin_node(&scene, &child[id], (wui_tk_vec2i){0}) == WUI_TK_OK);
+                assert(wui_tk_scene_add_rect_px(&scene, wui_tk_rect2i_make(0, 0, 20, 20),
+                    id ? wui_tk_rgb(255, 0, 0) : wui_tk_rgb(0, 0, 255)) == WUI_TK_OK);
+                assert(wui_tk_scene_end_scope(&scene) == WUI_TK_OK);
+                assert(wui_tk_scene_end_scope(&scene) == WUI_TK_OK);
+            }
+            /* The second frame populates retained color before the groups swap. */
+            wui_tk_damage damage;
+            wui_tk_damage_track(&tracker, &scene, &damage);
+            id<CAMetalDrawable> drawable = [layer nextDrawable];
+            assert(drawable);
+            wui_tk_gpu_target_desc target = { .metal_layer = layer, .userdata = drawable };
+            wui_tk_framebuffer fb = { .history = &history, .drawable = &target, .size = { VIEW_W, VIEW_H } };
+            wui_tk_gpu_grid_frame frame = { .ui = &scene, .ui_damage = &damage, .base = 0xFF000000u };
+            assert(wui_tk_gpu_draw_grid_frame(ctx, &fb, &surface, &frame) == WUI_TK_GPU_GRID_PRESENTED);
+            assert(wui_tk_gpu_wait_serial(ctx, wui_tk_gpu_submitted_serial(ctx), 3000000000ull));
+            uint32_t pixel = 0u;
+            [drawable.texture getBytes:&pixel bytesPerRow:sizeof(pixel)
+                             fromRegion:MTLRegionMake2D(5, 5, 1, 1) mipmapLevel:0];
+            assert(pixel == (i < 2 ? 0xFFFF0000u : 0xFF0000FFu));
+        }
+    }
+    wui_tk_gpu_grid_surface_free(surface.gpu);
+    wui_tk_damage_tracker_destroy(&tracker);
+    wui_tk_scene_destroy(&scene);
+    [layer release];
+}
 #endif
 
 int main(void) {
@@ -1248,6 +1293,7 @@ int main(void) {
     @autoreleasepool {
         test_grid_shader_pixels(ctx, dev);
         test_metal_sliced_shapes_and_damage(ctx, dev);
+        test_metal_damage_group_reorder(ctx, dev);
     }
 #endif
     wui_tk_gpu_destroy(ctx);

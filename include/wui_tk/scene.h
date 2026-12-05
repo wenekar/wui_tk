@@ -831,7 +831,8 @@ typedef struct wui_tk_damage_tracker {
     bool valid;
 } wui_tk_damage_tracker;
 
-/* Computes incremental damage rectangles between the previous tracked frame and scene into out. */
+/* Computes incremental damage rectangles between the previous tracked frame and scene into out.
+ * Reports full damage when scopes present in both frames change relative paint order. */
 WUI_TK_EXPORT void wui_tk_damage_track(
     wui_tk_damage_tracker *tracker,
     const wui_tk_scene *scene,

@@ -121,6 +121,7 @@ void wui_tk_damage_track(
             return;
         }
     }
+    int32_t last_match = -1;
     for (uint32_t i = 0u; i < scene->scope_count; i++) {
         const wui_tk_scene_scope *sc = &scene->scopes[i];
         int32_t j = damage_find_record(tracker, sc->key, (int32_t)i);
@@ -128,6 +129,15 @@ void wui_tk_damage_track(
             wui_tk_damage_add(out, sc->ink);
             continue;
         }
+        if (j < last_match) {
+            /* Existing scopes changed painter's order. A container can move
+             * unchanged descendants in front of each other without painting
+             * any ink itself. Insertions/removals alone keep this scan ordered. */
+            wui_tk_damage_add_all(out);
+            damage_remember(tracker, scene);
+            return;
+        }
+        last_match = j;
         tracker->records[j].used = true;
         if (tracker->records[j].hash != sc->hash) {
             wui_tk_damage_add(out, tracker->records[j].ink);
