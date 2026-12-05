@@ -28,12 +28,13 @@ extern "C" {
  *
  * The host adapter owns and populates state, ui_host, drawable, platform, initial_focused,
  * and initial_fullscreen during ops->open(), and releases resources owned by state in
- * ops->close(). After ops->open() succeeds for a GPU renderer, wui_tk_app can update
- * drawable.allow_tearing, drawable.width, and drawable.height before probing GPU target
- * creation. During the run loop, the adapter sets changed and close_requested from ops->pump(),
- * and sets retry_frame alongside WUI_TK_ERR_IO from ops->present_cpu() to schedule a transient
- * retry; wui_tk_app clears changed, close_requested, and retry_frame before acting on each
- * flag, and sets closed when the window closes. */
+ * ops->close(). After ops->open() succeeds, wui_tk_app can set drawable.present and
+ * cpu_present, and for a GPU renderer it can update drawable.allow_tearing, drawable.width,
+ * and drawable.height before probing GPU target creation. During the run loop, the adapter
+ * sets changed and close_requested from ops->pump(), and sets retry_frame alongside
+ * WUI_TK_ERR_IO from ops->present_cpu() to schedule a transient retry; wui_tk_app clears
+ * changed, close_requested, and retry_frame before acting on each flag, sets frame_start_ns
+ * before it builds each frame, and sets closed when the window closes. */
 typedef struct wui_tk_app_window {
     void *state;
     wui_tk_renderer *renderer;
@@ -42,6 +43,14 @@ typedef struct wui_tk_app_window {
     wui_tk_surface_host ui_host;
     wui_tk_gpu_target_desc drawable;
     wui_tk_host_observer observer;
+    /* Borrowed present hook for CPU frames that the adapter commits with presentation
+     * feedback, or NULL. ops->present_cpu() calls prepare right before it commits a frame, and
+     * the adapter calls report on the run-loop thread exactly once for each frame that prepare
+     * marked WUI_TK_GPU_PRESENT_TRACK, at the latest inside ops->close(). The hook remains
+     * valid until ops->close() returns. */
+    const wui_tk_gpu_present_hook *cpu_present;
+    /* wui_tk_time_now_ns() value when wui_tk_app started building the current frame. */
+    uint64_t frame_start_ns;
     const char *platform;
     bool initial_focused;
     bool initial_fullscreen;
@@ -61,7 +70,8 @@ typedef struct wui_tk_app_geometry {
 /* Virtual operations table implemented by a window host adapter for wui_tk_app.
  *
  * Required callbacks (must be non-NULL): open, close, pump, wake, geometry, cursor, and
- * present_cpu. Optional callbacks (can be NULL): set_title, native_window, and present_gpu.
+ * present_cpu. Optional callbacks (can be NULL): set_title, native_window, frame_interval_ns,
+ * and present_gpu.
  *
  * Lifecycle and failure:
  *   - open() receives positive logical size, NUL-terminated UTF-8 title and app_id, and a
@@ -81,16 +91,23 @@ typedef struct wui_tk_app_geometry {
  *     an error status to terminate the run loop.
  *   - wake() interrupts a blocking pump() call and must be thread-safe: wui_tk_app_request_frame()
  *     and wui_tk_app_request_quit() can invoke wake() from any thread while the run loop is active.
- *   - geometry(), cursor(), set_title(), native_window(), present_cpu(), and present_gpu() run
- *     on the run-loop thread. When set_title is NULL, wui_tk_app_set_title() is a no-op. When
- *     native_window is NULL, wui_tk_app_native_window() returns a zeroed wui_tk_native_window.
+ *   - geometry(), cursor(), set_title(), native_window(), frame_interval_ns(), present_cpu(),
+ *     and present_gpu() run on the run-loop thread. When set_title is NULL,
+ *     wui_tk_app_set_title() is a no-op. When native_window is NULL, wui_tk_app_native_window()
+ *     returns a zeroed wui_tk_native_window. frame_interval_ns() returns the adapter's estimate of
+ *     the refresh interval of the display that shows the window in nanoseconds, or 0 when the
+ *     adapter has none; the estimate can be a platform fallback, such as the 60 Hz interval
+ *     that YASL returns when the platform reports no rate. When frame_interval_ns is NULL,
+ *     wui_tk_app treats the interval as unknown.
  *
  * Presentation and transient retries:
- *   - present_cpu() renders scene into the CPU window surface. Before calling present_cpu(),
- *     wui_tk_app clears window->retry_frame. Returning WUI_TK_ERR_IO with window->retry_frame
- *     set to true schedules a retry in 16 ms instead of ending the run loop; returning
- *     WUI_TK_ERR_IO with window->retry_frame false, or returning any other error status, ends
- *     the run loop.
+ *   - present_cpu() renders scene into the CPU window surface. When window->cpu_present is
+ *     non-NULL and the platform reports presentation for the surface, present_cpu() tags the
+ *     frame through window->cpu_present with window->frame_start_ns as its frame start. Before
+ *     calling present_cpu(), wui_tk_app clears window->retry_frame. Returning WUI_TK_ERR_IO with
+ *     window->retry_frame set to true schedules a retry in 16 ms instead of ending the run loop;
+ *     returning WUI_TK_ERR_IO with window->retry_frame false, or returning any other error
+ *     status, ends the run loop.
  *   - present_gpu() (available when WUI_TK_ENABLE_CELL_GRID is defined) renders and presents a
  *     GPU frame; when NULL, wui_tk_app calls wui_tk_renderer_draw_grid() directly with
  *     window->drawable. When present_gpu() returns a result with presented set to false,
@@ -106,6 +123,7 @@ typedef struct wui_tk_app_window_ops {
     void (*cursor)(wui_tk_app_window *window, wui_tk_cursor cursor);
     void (*set_title)(wui_tk_app_window *window, const char *title);
     wui_tk_native_window (*native_window)(const wui_tk_app_window *window);
+    uint64_t (*frame_interval_ns)(wui_tk_app_window *window);
     wui_tk_status (*present_cpu)(wui_tk_app_window *window, const wui_tk_scene *scene,
                                  const wui_tk_app_geometry *geometry, float dpr,
                                  wui_tk_color clear, uint32_t now_ms);

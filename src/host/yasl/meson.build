@@ -24,6 +24,7 @@ if has_yasl
         'host.c',
         'host_yasl.c',
         'native_input.c',
+        'present.c',
         'stats.c',
         'ui.c',
         'ui_accessibility.c',

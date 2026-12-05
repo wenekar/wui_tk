@@ -5,8 +5,10 @@
 #include <stdint.h>
 
 #include <yasl/yasl.h>
+#include "host/yasl/present.h"
 #include "wui_tk/damage.h"
 #include "wui_tk/grid.h"
+#include "wui_tk/host_spi.h"
 #include "wui_tk/host_yasl.h"
 #include "wui_tk/host_yasl_inspector.h"
 #include "wui_tk/host_yasl_testing.h"
@@ -36,7 +38,8 @@ struct wui_tk_yasl_native {
     /* The allocated words of `pixels`. A resize reuses them while they fit. */
     size_t pixels_cap;
     /* The presentations of this surface, as the display reports them. It is
-     * NULL for a surface without a GPU layer, which reports no feedback. */
+     * NULL for a popup surface without a GPU layer, which reports no
+     * feedback. */
     wui_tk_yasl_present_watch *watch;
     /* A draw of this surface is due in the next host pass. Each native surface
      * has its own intent, so a popup refresh draws only that popup. */
@@ -135,6 +138,30 @@ struct wui_tk_yasl_window {
     struct wui_tk_yasl_ui ui;
     wui_tk_yasl_frame_stats stats;
 
+    /* Presentation feedback and pacing of the main surface. A renderer can report
+     * on its feedback thread, so the report callbacks read only pacer,
+     * main_watch, and x11, which live as long as the window. */
+    wui_tk_yasl_present_ring present;
+    /* The hook of the renderer, whose reports carry the X11 rate and stage
+     * rewrite, and the hook of the YASL ring, whose reports YASL already
+     * classifies. */
+    wui_tk_gpu_present_hook hook;
+    wui_tk_gpu_present_hook cpu_hook;
+    wui_tk_host_pacer pacer;
+    wui_tk_host_frame_plan plan;
+    uint64_t frame_start_ns;
+    /* The one-shot timer that starts a planned frame, or 0. It exists only
+     * while a frame waits for its start. */
+    uint64_t frame_timer;
+    wui_tk_yasl_present_watch *main_watch;
+    uint32_t present_caps;
+    bool x11;
+    /* plan belongs to the next frame of the main surface. */
+    bool plan_fresh;
+    /* Input or a state change arrived since the last frame of the main
+     * surface, so the next frame starts at once. */
+    bool input_since_frame;
+
     wui_tk_yasl_pointer pointer;
     uint32_t bg;
     wui_tk_yasl_titlebar titlebar;
@@ -180,6 +207,13 @@ bool wui_tk_yasl_inject_pop(wui_tk_yasl_window *w, wui_tk_input_event *ev);
 void wui_tk_yasl_host_report_empty(wui_tk_yasl_host *host, wui_tk_yasl_window *last);
 /* Runs the service step of the owner. See wui_tk_yasl_host_hooks.service. */
 void wui_tk_yasl_host_run_service(wui_tk_yasl_host *host, uint64_t now_ms, bool modal);
+/* Deletes the frame timer of w and reports every tracked frame of w that has no
+ * report yet as untracked. */
+void wui_tk_yasl_window_present_stop(wui_tk_yasl_window *w);
+/* Plans the frame that a REFRESH of the main surface of w answers, unless a draw
+ * of the main surface is already due. Returns true when the frame timer of w
+ * starts the draw later. */
+bool wui_tk_yasl_window_defer_refresh(wui_tk_yasl_window *w);
 
 /* The live hosts in start order. The debugger reads this registry. A host
  * enters on init and leaves on destroy, so the array holds no stale pointer. */

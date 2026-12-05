@@ -11,6 +11,13 @@
 #define WUI_TK_APP_ASYNC_METAL
 #endif
 
+/* Linux and Windows window hosts report frames through the runner's present hooks, which
+ * feed the frame pacer. On Apple platforms, Metal reports through its observer box and does
+ * not feed the pacer. */
+#ifndef __APPLE__
+#define WUI_TK_APP_PRESENT_HOOKS
+#endif
+
 #include <limits.h>
 #include <math.h>
 #include <stdatomic.h>
@@ -31,8 +38,27 @@ struct wui_tk_app {
     wui_tk_gpu_target *metal_target;
     wui_tk_damage_tracker metal_damage;
 #endif
+#ifdef WUI_TK_APP_PRESENT_HOOKS
+    /* The hook of the renderer, whose reports carry the X11 rate and stage rewrite, and the
+     * hook of the window host's CPU frames, whose reports the host already classifies. */
+    wui_tk_gpu_present_hook present_hook;
+    wui_tk_gpu_present_hook cpu_hook;
+    wui_tk_host_pacer pacer;
+    wui_tk_host_frame_plan plan;
+    /* Planned start of the next frame, or 0 while no frame waits for its start. */
+    uint64_t frame_due_ns;
+    /* Time when a CONTINUOUS frame began to wait for the reports of earlier CPU frames, or 0
+     * while no frame waits. */
+    uint64_t report_wait_ns;
+    /* CPU frames that the window host tracks and has not reported yet. */
+    uint32_t cpu_outstanding;
+    uint32_t present_caps;
+    bool x11;
+#endif
     uint32_t scale_120;
     uint64_t font_epoch;
+    /* The UI asked for a frame that has not been built yet. */
+    bool frame_requested;
     wui_tk_app_info info;
     atomic_bool redraw;
     atomic_bool quit;
@@ -44,6 +70,164 @@ static _Thread_local wui_tk_app *g_current_app;
 static uint64_t time_ms(void) {
     return wui_tk_time_now_ns() / UINT64_C(1000000);
 }
+
+#ifdef WUI_TK_APP_PRESENT_HOOKS
+/* The refresh interval assumed while the window host reports none. */
+#define APP_DEFAULT_REFRESH_NS UINT64_C(16666667)
+
+static uint64_t frame_interval_ns(wui_tk_app *app) {
+    return app->ops->frame_interval_ns ? app->ops->frame_interval_ns(&app->window) : 0u;
+}
+
+static void runner_present_prepare(
+    void *userdata, const wui_tk_gpu_present_info *info, wui_tk_gpu_present_request *areq) {
+    wui_tk_app *app = userdata;
+    app->present_caps = info->caps;
+    if (!(info->caps & WUI_TK_GPU_PRESENT_CAP_FEEDBACK)) {
+        return;
+    }
+    areq->flags = WUI_TK_GPU_PRESENT_TRACK | app->plan.flags;
+    areq->frame_start_ns = app->window.frame_start_ns;
+    areq->target_ns = app->plan.target_ns;
+    areq->refresh_hint_ns = frame_interval_ns(app);
+    if (app->window.observer.begin_present) {
+        areq->token = app->window.observer.begin_present(app->window.observer.userdata);
+    }
+}
+
+/* Runs on any thread. The runner never replaces its observer copy during a run, and target
+ * destruction and ops->close() report every tracked frame before the run ends, so no report
+ * outlives the observer. */
+static void runner_present_note(
+    wui_tk_app *app, const wui_tk_gpu_present_report *report, const wui_tk_host_presentation *info) {
+    wui_tk_host_note_presentation(&app->pacer, &(wui_tk_host_pacer_sample){
+        .frame_start_ns = report->frame_start_ns,
+        .acquire_wait_ns = report->acquire_wait_ns,
+        .submit_ns = report->submit_ns,
+        .queue_done_ns = report->queue_done_ns,
+        .presented_ns = info->presented_ns,
+        .target_ns = report->target_ns,
+        .refresh_ns = info->refresh_ns,
+        .flags = info->flags,
+    });
+    if (app->window.observer.on_presented) {
+        app->window.observer.on_presented(app->window.observer.userdata, info);
+    }
+}
+
+static void runner_present_report(void *userdata, const wui_tk_gpu_present_report *report) {
+    wui_tk_app *app = userdata;
+    wui_tk_host_presentation info = report->info;
+    if (app->x11 && !info.discarded) {
+        /* X11 has no variable refresh handling, and Mesa reports the Present time of a copy
+         * like that of a flip, so the time is an estimate. */
+        info.flags &= ~(WUI_TK_HOST_PRESENT_VARIABLE_RATE | WUI_TK_HOST_PRESENT_VSYNC |
+                        WUI_TK_HOST_PRESENT_HW_CLOCK | WUI_TK_HOST_PRESENT_HW_COMPLETION);
+        info.flags |= WUI_TK_HOST_PRESENT_FIXED_RATE | WUI_TK_HOST_PRESENT_ESTIMATED;
+    }
+    runner_present_note(app, report, &info);
+}
+
+static void runner_present_prepare_cpu(
+    void *userdata, const wui_tk_gpu_present_info *info, wui_tk_gpu_present_request *areq) {
+    wui_tk_app *app = userdata;
+    runner_present_prepare(app, info, areq);
+    if (areq->flags & WUI_TK_GPU_PRESENT_TRACK) {
+        ++app->cpu_outstanding;
+    }
+}
+
+static void runner_present_report_cpu(void *userdata, const wui_tk_gpu_present_report *report) {
+    wui_tk_app *app = userdata;
+    if (app->cpu_outstanding) {
+        --app->cpu_outstanding;
+    }
+    runner_present_note(app, report, &report->info);
+}
+
+static void attach_present_hooks(wui_tk_app *app) {
+    /* YASL names the platform "X11", and SDL3 names its video driver "x11". */
+    const char *platform = app->window.platform;
+    app->x11 = platform && (!strcmp(platform, "X11") || !strcmp(platform, "x11"));
+    wui_tk_host_reset_pacer(&app->pacer, frame_interval_ns(app),
+                            app->x11 ? WUI_TK_HOST_PACER_FIXED_RATE_ONLY : 0u);
+    app->plan = (wui_tk_host_frame_plan){0};
+    app->frame_due_ns = 0u;
+    app->report_wait_ns = 0u;
+    app->cpu_outstanding = 0u;
+    app->present_caps = 0u;
+    app->present_hook = (wui_tk_gpu_present_hook){
+        .prepare = runner_present_prepare, .report = runner_present_report, .userdata = app,
+    };
+    app->cpu_hook = (wui_tk_gpu_present_hook){
+        .prepare = runner_present_prepare_cpu, .report = runner_present_report_cpu, .userdata = app,
+    };
+    app->window.drawable.present = &app->present_hook;
+    app->window.cpu_present = &app->cpu_hook;
+}
+
+/* Returns the kind of a frame that starts at now_ns. animation is true when a due deadline or
+ * a frame request of the UI, which input also makes, triggered the frame, and neither the
+ * adapter's changed flag nor a wui_tk_app_request_frame() call did. An animation frame within
+ * 2 refreshes of the previous frame start is CONTINUOUS. */
+static uint32_t frame_kind(wui_tk_app *app, uint64_t now_ns, bool animation) {
+    if (app->window.drawable.allow_tearing) {
+        return WUI_TK_HOST_FRAME_UNPACED;
+    }
+    uint64_t interval = frame_interval_ns(app);
+    uint64_t period = interval ? interval : APP_DEFAULT_REFRESH_NS;
+    uint64_t last_start = app->window.frame_start_ns;
+    if (animation && last_start && now_ns - last_start <= 2u * period) {
+        return WUI_TK_HOST_FRAME_CONTINUOUS;
+    }
+    return WUI_TK_HOST_FRAME_ON_DEMAND;
+}
+
+/* Returns the milliseconds that a frame of the given kind waits at now_ns until every earlier
+ * tracked CPU frame has reported, or 0 when it starts now. A window host commits CPU frames
+ * in order, so a frame committed while another one waits for its refresh queues behind it,
+ * and the queue would delay every later frame by a refresh. Only a CONTINUOUS frame begins to
+ * wait, so a frame after idle never waits for a report that the platform withholds. The wait
+ * lasts while animation stays true and ends at the last report or, when the platform
+ * withholds a report, as for a hidden window, after max(4 refreshes, 100 ms). */
+static uint64_t report_wait_ms(wui_tk_app *app, uint64_t now_ns, bool animation, uint32_t kind) {
+    if (!animation || !app->cpu_outstanding ||
+        (!app->report_wait_ns && kind != WUI_TK_HOST_FRAME_CONTINUOUS)) {
+        app->report_wait_ns = 0u;
+        return 0u;
+    }
+    uint64_t interval = frame_interval_ns(app);
+    uint64_t guard = 4u * (interval ? interval : APP_DEFAULT_REFRESH_NS);
+    if (guard < UINT64_C(100000000)) {
+        guard = UINT64_C(100000000);
+    }
+    if (!app->report_wait_ns) {
+        app->report_wait_ns = now_ns;
+    }
+    uint64_t waited = now_ns - app->report_wait_ns;
+    if (waited >= guard) {
+        app->report_wait_ns = 0u;
+        return 0u;
+    }
+    return (guard - waited + UINT64_C(999999)) / UINT64_C(1000000);
+}
+
+/* Plans the next frame, of the given kind, at now_ns. */
+static void plan_frame(wui_tk_app *app, uint64_t now_ns, uint32_t kind) {
+    wui_tk_host_plan_frame(&app->pacer, now_ns, kind, app->present_caps, frame_interval_ns(app),
+                           &app->plan);
+    app->frame_due_ns = app->plan.start_ns > now_ns ? app->plan.start_ns : 0u;
+}
+
+static bool frame_uses_gpu(const wui_tk_app *app) {
+#ifdef WUI_TK_ENABLE_CELL_GRID
+    return app->use_grid_gpu;
+#else
+    (void)app;
+    return false;
+#endif
+}
+#endif
 
 typedef struct window_candidate {
     wui_tk_app_surface surface;
@@ -170,6 +354,11 @@ static wui_tk_status try_window(
     app->window.observer = desc->observer ? *desc->observer : (wui_tk_host_observer){0};
     wui_tk_status status = app->ops->open(
         &app->window, title, desc->app_id ? desc->app_id : title, size);
+#ifdef WUI_TK_APP_PRESENT_HOOKS
+    if (status == WUI_TK_OK) {
+        attach_present_hooks(app);
+    }
+#endif
     if (status == WUI_TK_OK && gpu) {
         if (backend == WUI_TK_APP_RENDERER_METAL && metal_immediate) {
             app->window.drawable.allow_tearing = true;
@@ -179,7 +368,10 @@ static wui_tk_status try_window(
             app->window.drawable.width = (uint32_t)geometry.pixels.x;
             app->window.drawable.height = (uint32_t)geometry.pixels.y;
         }
-        wui_tk_gpu_target *target = wui_tk_gpu_target_create(gpu, &app->window.drawable);
+        /* The probe target presents no frame, so it carries no present hook. */
+        wui_tk_gpu_target_desc probe = app->window.drawable;
+        probe.present = NULL;
+        wui_tk_gpu_target *target = wui_tk_gpu_target_create(gpu, &probe);
         if (!target) {
             status = WUI_TK_ERR_UNSUPPORTED;
         } else {
@@ -435,12 +627,12 @@ static wui_tk_status run_loop(wui_tk_app *app, const wui_tk_app_desc *desc, wui_
                         geometry.pixels.x > 0 && geometry.pixels.y > 0;
         uint64_t now = time_ms();
         bool due = deadline && deadline <= now;
-        bool needs_frame = app->window.changed || due ||
+        bool on_demand = app->window.changed ||
             atomic_load_explicit(&app->redraw, memory_order_acquire);
         if (wui_tk_surface_take_frame_request(ui)) {
-            app->window.changed = true;
-            needs_frame = true;
+            app->frame_requested = true;
         }
+        bool needs_frame = on_demand || due || app->frame_requested;
 #ifdef WUI_TK_APP_ASYNC_METAL
         if (app->metal_target && (metal_pending || (drawable && needs_frame))) {
             uint32_t width, height;
@@ -483,9 +675,40 @@ static wui_tk_status run_loop(wui_tk_app *app, const wui_tk_app_desc *desc, wui_
             }
         }
 #endif
+#ifdef WUI_TK_APP_PRESENT_HOOKS
+        if (drawable && needs_frame && !frame_uses_gpu(app)) {
+            uint64_t now_ns = wui_tk_time_now_ns();
+            if (!app->frame_due_ns) {
+                bool animation = !on_demand && (due || app->frame_requested);
+                uint32_t kind = frame_kind(app, now_ns, animation);
+                uint64_t wait = report_wait_ms(app, now_ns, animation, kind);
+                if (wait) {
+                    status = app->ops->pump(&app->window, wait > INT_MAX ? INT_MAX : (int)wait);
+                    if (status != WUI_TK_OK) {
+                        break;
+                    }
+                    continue;
+                }
+                plan_frame(app, now_ns, kind);
+            }
+            /* Input dispatched while the frame waits joins it. The wait rounds down to whole
+             * milliseconds, so the frame starts up to 1 ms early instead of late, and a wait
+             * below 1 ms starts the frame at once instead of polling. */
+            if (app->frame_due_ns >= now_ns + UINT64_C(1000000)) {
+                uint64_t wait = (app->frame_due_ns - now_ns) / UINT64_C(1000000);
+                status = app->ops->pump(&app->window, wait > INT_MAX ? INT_MAX : (int)wait);
+                if (status != WUI_TK_OK) {
+                    break;
+                }
+                continue;
+            }
+        }
+        app->frame_due_ns = 0u;
+#endif
         if (drawable && needs_frame) {
             (void)atomic_exchange_explicit(&app->redraw, false, memory_order_acq_rel);
             app->window.changed = false;
+            app->frame_requested = false;
             app->info.size = geometry.size;
             app->info.pixel_size = geometry.pixels;
             app->info.dpr = (float)geometry.pixels.x / (float)geometry.size.x;
@@ -494,6 +717,7 @@ static wui_tk_status run_loop(wui_tk_app *app, const wui_tk_app_desc *desc, wui_
             wui_tk_font_begin_frame(app->fonts, app->info.dpr);
             sync_retained_scale(app, ui, app->info.dpr);
             wui_tk_surface_resize(ui, geometry.pixels);
+            app->window.frame_start_ns = wui_tk_time_now_ns();
             (void)wui_tk_surface_tick(ui, now);
             status = wui_tk_surface_build_scene(ui, &scene);
             app->ops->cursor(&app->window, wui_tk_surface_cursor(ui));

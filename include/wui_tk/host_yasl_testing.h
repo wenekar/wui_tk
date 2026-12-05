@@ -101,6 +101,11 @@ WUI_TK_EXPORT void wui_tk_yasl_window_test_set_surface(
     struct yasl_surface *s);
 WUI_TK_EXPORT bool wui_tk_yasl_window_test_open_fake_popup(wui_tk_yasl_window *w);
 WUI_TK_EXPORT void wui_tk_yasl_window_test_close_fake_popup(wui_tk_yasl_window *w);
+/* Starts a frame of the main surface of w and tags it for presentation feedback as a
+ * successful CPU frame commit does, without committing a frame through YASL. Returns the YASL
+ * token that a YASL_EVENT_PRESENTED event for the frame carries, or 0 when w is NULL, w has no
+ * main surface, or the frame is not tracked. Call it on the UI thread. */
+WUI_TK_EXPORT uint64_t wui_tk_yasl_window_test_mark_present(wui_tk_yasl_window *w);
 
 /* Host registry and event injection helpers for headless tests */
 WUI_TK_EXPORT int wui_tk_yasl_host_registry_count(void);

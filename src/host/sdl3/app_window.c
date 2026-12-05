@@ -489,7 +489,6 @@ static wui_tk_status sdl3_app_present_cpu(
 #endif
 }
 
-#if defined(__APPLE__) && defined(WUI_TK_ENABLE_CELL_GRID)
 static uint32_t sdl3_app_refresh_ns(SDL_Window *window) {
     SDL_DisplayID display = SDL_GetDisplayForWindow(window);
     const SDL_DisplayMode *mode = display ? SDL_GetCurrentDisplayMode(display) : NULL;
@@ -511,6 +510,12 @@ static uint32_t sdl3_app_refresh_ns(SDL_Window *window) {
     return 0u;
 }
 
+static uint64_t sdl3_app_frame_interval_ns(wui_tk_app_window *window) {
+    sdl3_app_window *state = window->state;
+    return sdl3_app_refresh_ns(state->window);
+}
+
+#if defined(__APPLE__) && defined(WUI_TK_ENABLE_CELL_GRID)
 static wui_tk_grid_result sdl3_app_present_gpu(
     wui_tk_app_window *window,
     wui_tk_framebuffer_history *history,
@@ -544,6 +549,7 @@ const wui_tk_app_window_ops wui_tk_sdl3_app_window_ops = {
     .cursor = sdl3_app_cursor,
     .set_title = sdl3_app_set_title,
     .native_window = sdl3_app_native_window,
+    .frame_interval_ns = sdl3_app_frame_interval_ns,
     .present_cpu = sdl3_app_present_cpu,
 #if defined(__APPLE__) && defined(WUI_TK_ENABLE_CELL_GRID)
     .present_gpu = sdl3_app_present_gpu,

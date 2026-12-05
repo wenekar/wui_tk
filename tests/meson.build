@@ -9,13 +9,15 @@ test('wui_tk_dirgraph', python, args: ['-I', dirgraph_script, meson.project_sour
 # require a display run instead of returning 77, without reaching the session that runs meson.
 # The setup omits the portal suite: wui_tk_file_dialog_portal fails with a display, because
 # the installed portal backends that D-Bus activates after the mock portal stops then start and
-# serve the request that the test expects to be unsupported.
+# serve the request that the test expects to be unsupported. WUI_TK_TEST_REFRESH_NS gives the
+# tests the 20 ms refresh interval of the 50 Hz Weston output.
 if not meson.is_subproject()
     with_weston_script = meson.project_source_root() / 'tools' / 'dev' / 'with_weston.py'
     add_test_setup(
         'weston',
         exe_wrapper: [python, '-I', with_weston_script],
         exclude_suites: ['portal'],
+        env: ['WUI_TK_TEST_REFRESH_NS=20000000'],
     )
 endif
 
@@ -113,10 +115,19 @@ if has_yasl or has_sdl3
         endif
         foreach surface : app_surfaces
             foreach renderer : app_renderers
+                # Cocoa gives CPU frames no presentation feedback.
+                presented = 'any'
+                if renderer == 'cpu'
+                    presented = surface == 'yasl' and system != 'darwin' ? 'shown' : 'none'
+                endif
                 test(
                     'wui_tk_app_' + surface + '_' + renderer,
                     app_run_test,
-                    env: ['WUI_TK_SURFACE=' + surface, 'WUI_TK_RENDERER=' + renderer],
+                    env: [
+                        'WUI_TK_SURFACE=' + surface,
+                        'WUI_TK_RENDERER=' + renderer,
+                        'WUI_TK_TEST_PRESENTED=' + presented,
+                    ],
                     is_parallel: false,
                     timeout: 15,
                 )

@@ -64,7 +64,9 @@ typedef struct demo {
     /* wui_tk_time_now_ns() when the current frame started. Read on the UI thread only. */
     uint64_t frame_start_ns;
     /* Frame start to display presentation of the newest presented frame in nanoseconds,
-     * or 0 before the host reports one. Written on the presentation feedback thread. */
+     * shifted left by one, with bit 0 set when the time is an estimate; 0 before the host
+     * reports a frame. on_presented writes it on the UI thread or a presentation feedback
+     * thread, so the time and its estimate bit share a single atomic value. */
     _Atomic uint64_t display_ns;
 } demo;
 
@@ -377,10 +379,11 @@ static uint64_t stats_tick(wui_tk_widget *widget, uint64_t now_ms) {
     (void)wui_tk_label_set_textf(ui->host, "%.*s / %s | %.2fx (%dx%d)", (int)info.platform.len,
                                  info.platform.data, renderer_name(info.renderer), (double)info.dpr,
                                  info.pixel_size.x, info.pixel_size.y);
-    uint64_t display_ns = atomic_load_explicit(&ui->display_ns, memory_order_relaxed);
-    if (display_ns) {
-        (void)wui_tk_label_set_textf(ui->stats, "Frame %" PRIu64 " | Render %.2f ms | Frame start -> display %.2f ms",
-                                     info.frame_index, info.render_ms, (double)display_ns / 1e6);
+    uint64_t display = atomic_load_explicit(&ui->display_ns, memory_order_relaxed);
+    if (display) {
+        (void)wui_tk_label_set_textf(ui->stats, "Frame %" PRIu64 " | Render %.2f ms | Frame start -> display %.2f ms%s",
+                                     info.frame_index, info.render_ms, (double)(display >> 1) / 1e6,
+                                     (display & 1u) ? " (estimate)" : "");
     } else {
         (void)wui_tk_label_set_textf(ui->stats, "Frame %" PRIu64 " | Render %.2f ms | Frame start -> display n/a",
                                      info.frame_index, info.render_ms);
@@ -388,7 +391,8 @@ static uint64_t stats_tick(wui_tk_widget *widget, uint64_t now_ms) {
     return 0u;
 }
 
-/* Tags the frame that acquires a drawable with its start time. */
+/* Tags each frame that the host tracks with its start time. The host calls it after the frame
+ * is built and before the frame is queued for display. */
 static uint64_t stats_begin_present(void *userdata) {
     const demo *ui = userdata;
     return ui->frame_start_ns;
@@ -397,7 +401,9 @@ static uint64_t stats_begin_present(void *userdata) {
 static void stats_presented(void *userdata, const wui_tk_host_presentation *info) {
     demo *ui = userdata;
     if (!info->discarded && info->token && info->presented_ns > info->token) {
-        atomic_store_explicit(&ui->display_ns, info->presented_ns - info->token, memory_order_relaxed);
+        bool estimated = (info->flags & WUI_TK_HOST_PRESENT_ESTIMATED) != 0;
+        atomic_store_explicit(&ui->display_ns, ((info->presented_ns - info->token) << 1) | estimated,
+                              memory_order_relaxed);
     }
 }
 

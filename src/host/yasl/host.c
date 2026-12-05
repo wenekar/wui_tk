@@ -516,25 +516,32 @@ static void window_geometry_event(
     wui_tk_yasl_apply_geometry(w, &ev->window);
 }
 
-static void dispatch_event(wui_tk_yasl_host *host, const struct yasl_event *ev)
+/* Returns true when the event can change what a window shows, so the host
+ * schedules a pass. */
+static bool dispatch_event(wui_tk_yasl_host *host, const struct yasl_event *ev)
 {
     switch (ev->type) {
     case YASL_EVENT_QUIT:
         if (wui_tk_yasl_host_request_quit(host) && host->hooks.quit) {
             host->hooks.quit(host->hooks.ud);
         }
-        return;
+        return true;
     case YASL_EVENT_REOPEN:
         if (host->hooks.reopen) {
             host->hooks.reopen(host->hooks.ud);
         }
-        return;
+        return true;
     case YASL_EVENT_DISPLAY_LOST:
+        /* No frame shows until the display returns, so the tracked frames
+         * resolve now and no frame waits for its start. */
+        for (int i = 0; i < host->count; i++) {
+            wui_tk_yasl_window_present_stop(host->windows[i]);
+        }
         if (ev->action == YASL_LOST_FINAL &&
             wui_tk_yasl_host_request_quit(host) && host->hooks.quit) {
             host->hooks.quit(host->hooks.ud);
         }
-        return;
+        return true;
     case YASL_EVENT_DISPLAY_RESTORED:
         /* The platform lost every surface, so each one draws again at once. */
         for (int i = 0; i < host->count; i++) {
@@ -544,15 +551,22 @@ static void dispatch_event(wui_tk_yasl_host *host, const struct yasl_event *ev)
                 wui_tk_yasl_window_native_request_draw(w, w->natives[j].surface);
             }
         }
-        return;
+        return true;
     default:
         break;
     }
 
     bool is_main = false;
     wui_tk_yasl_window *w = window_of_surface(host, ev->surface, &is_main);
+    if (ev->type == YASL_EVENT_PRESENTED) {
+        /* A report changes no content, so it never schedules a frame. */
+        if (w && is_main) {
+            wui_tk_yasl_present_complete(&w->present, ev);
+        }
+        return false;
+    }
     if (!w) {
-        return;
+        return true;
     }
     switch (ev->type) {
     case YASL_EVENT_CLOSE:
@@ -564,27 +578,34 @@ static void dispatch_event(wui_tk_yasl_host *host, const struct yasl_event *ev)
         break;
     case YASL_EVENT_WINDOW:
         if (is_main) {
+            w->input_since_frame = true;
             window_geometry_event(w, ev);
         }
         break;
     case YASL_EVENT_REFRESH:
         /* A refresh is the paced answer to a redraw request. It names one
          * surface, so only that surface draws. An unpaced window draws from
-         * its own intent instead. */
-        wui_tk_yasl_window_native_request_draw(w, ev->surface);
+         * its own intent instead. A main surface frame that the pacer plans
+         * for later starts from the frame timer. */
+        if (!is_main || !wui_tk_yasl_window_defer_refresh(w)) {
+            wui_tk_yasl_window_native_request_draw(w, ev->surface);
+        }
         break;
     default:
+        w->input_since_frame = true;
         wui_tk_yasl_window_native_input(w, ev);
         break;
     }
+    return true;
 }
 
 void wui_tk_yasl_host_dispatch_event(
     wui_tk_yasl_host *host,
     const struct yasl_event *ev)
 {
-    dispatch_event(host, ev);
-    wui_tk_yasl_host_schedule(host);
+    if (dispatch_event(host, ev)) {
+        wui_tk_yasl_host_schedule(host);
+    }
 }
 
 void wui_tk_yasl_host_report_empty(

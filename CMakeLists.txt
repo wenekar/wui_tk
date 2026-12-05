@@ -716,6 +716,7 @@ if(WUI_TK_ENABLE_HOST_YASL)
         src/host/yasl/host.c
         src/host/yasl/host_yasl.c
         src/host/yasl/native_input.c
+        src/host/yasl/present.c
         src/host/yasl/stats.c
         src/host/yasl/ui.c
         src/host/yasl/ui_accessibility.c
@@ -1351,9 +1352,18 @@ if(WUI_TK_BUILD_TESTS)
             foreach(WUI_TK_APP_SURFACE IN LISTS WUI_TK_APP_SURFACES)
                 foreach(WUI_TK_APP_RENDERER IN LISTS WUI_TK_APP_RENDERERS)
                     set(WUI_TK_APP_TEST_NAME "wui_tk_app_${WUI_TK_APP_SURFACE}_${WUI_TK_APP_RENDERER}")
+                    # Cocoa gives CPU frames no presentation feedback.
+                    set(WUI_TK_APP_PRESENTED any)
+                    if(WUI_TK_APP_RENDERER STREQUAL "cpu")
+                        if(WUI_TK_APP_SURFACE STREQUAL "yasl" AND NOT APPLE)
+                            set(WUI_TK_APP_PRESENTED shown)
+                        else()
+                            set(WUI_TK_APP_PRESENTED none)
+                        endif()
+                    endif()
                     add_test(NAME "${WUI_TK_APP_TEST_NAME}" COMMAND wui_tk_test_app_run)
                     set_tests_properties("${WUI_TK_APP_TEST_NAME}" PROPERTIES
-                        ENVIRONMENT "WUI_TK_SURFACE=${WUI_TK_APP_SURFACE};WUI_TK_RENDERER=${WUI_TK_APP_RENDERER}"
+                        ENVIRONMENT "WUI_TK_SURFACE=${WUI_TK_APP_SURFACE};WUI_TK_RENDERER=${WUI_TK_APP_RENDERER};WUI_TK_TEST_PRESENTED=${WUI_TK_APP_PRESENTED}"
                         RUN_SERIAL TRUE
                         SKIP_RETURN_CODE 77
                         TIMEOUT 15

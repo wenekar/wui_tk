@@ -7,6 +7,7 @@
 #include "wui_tk/host_yasl.h"
 #include "wui_tk/host_yasl_testing.h"
 #include "wui_tk/platform.h"
+#include "wui_tk/types.h"
 
 struct observer_log {
     unsigned focus_calls;
@@ -217,8 +218,420 @@ static void test_yasl_host_observer(void)
     wui_tk_yasl_host_test_cleanup(&host);
 }
 
+struct present_log {
+    unsigned begins;
+    /* Value that the next begin_present call returns, incremented after each call when
+     * count_tokens is set. */
+    uint64_t token;
+    bool count_tokens;
+    unsigned reports;
+    wui_tk_host_presentation last;
+};
+
+static uint64_t log_begin_present(void *userdata)
+{
+    struct present_log *log = userdata;
+    log->begins++;
+    return log->count_tokens ? log->token++ : log->token;
+}
+
+static void log_presented(void *userdata, const wui_tk_host_presentation *info)
+{
+    struct present_log *log = userdata;
+    log->reports++;
+    log->last = *info;
+}
+
+static wui_tk_host_observer present_observer(struct present_log *log)
+{
+    return (wui_tk_host_observer){
+        .begin_present = log_begin_present,
+        .on_presented = log_presented,
+        .userdata = log,
+    };
+}
+
+static struct yasl_event presented_event(struct yasl_surface *surface, uint64_t token,
+                                         unsigned action, uint64_t presented_ns, unsigned flags)
+{
+    return (struct yasl_event){
+        .type = YASL_EVENT_PRESENTED,
+        .surface = surface,
+        .time_ns = presented_ns ? presented_ns + 300000u : 777u,
+        .action = action,
+        .present = {
+            .token = token,
+            .presented_ns = action == YASL_PRESENTED_SHOWN ? presented_ns : 0u,
+            .refresh_ns = 20000000u,
+            .flags = action == YASL_PRESENTED_SHOWN ? flags : 0u,
+        },
+    };
+}
+
+/* A host and a window with a stand-in main surface. Without a loop, the host schedules no pass.
+ * YASL is not initialized, so YASL calls on the stand-in surface fail before they read it. */
+struct present_fixture {
+    wui_tk_yasl_config config;
+    wui_tk_yasl_host host;
+    wui_tk_yasl_window *w;
+    struct yasl_surface *surface;
+};
+
+static void fixture_init(struct present_fixture *f, struct yasl_loop *loop)
+{
+    f->config = (wui_tk_yasl_config){0};
+    wui_tk_yasl_host_init(&f->host, loop, &f->config, NULL);
+    wui_tk_yasl_host_test_set_destroying(&f->host, loop == NULL);
+    f->w = wui_tk_yasl_window_create(&f->host, &(wui_tk_yasl_open_spec){0});
+    assert(f->w != NULL);
+    f->surface = (struct yasl_surface *)(void *)&f->host;
+    wui_tk_yasl_window_test_set_surface(f->w, f->surface);
+}
+
+static void fixture_dispatch(struct present_fixture *f, struct yasl_event ev)
+{
+    wui_tk_yasl_host_dispatch_event(&f->host, &ev);
+}
+
+static void fixture_done(struct present_fixture *f)
+{
+    if (f->w) {
+        wui_tk_yasl_window_test_set_surface(f->w, NULL);
+        wui_tk_yasl_window_destroy(f->w);
+    }
+    if (f->host.loop && f->host.service) {
+        yasl_loop_del_timer(f->host.loop, f->host.service);
+    }
+    wui_tk_yasl_host_test_cleanup(&f->host);
+}
+
+/* Verifies that a shown frame reports the begin_present token, the times, the refresh
+ * interval, and the presentation kinds exactly once, and that the window's present watch
+ * counts it. */
+static void test_present_round_trip(void)
+{
+    struct present_log log = { .token = 0xABCDEF };
+    struct present_fixture f;
+    fixture_init(&f, NULL);
+    wui_tk_host_observer obs = present_observer(&log);
+    wui_tk_yasl_host_set_observer(&f.host, &obs);
+
+    uint64_t token = wui_tk_yasl_window_test_mark_present(f.w);
+    assert(token != 0u && log.begins == 1u && log.reports == 0u);
+    unsigned kinds = YASL_PRESENT_VSYNC | YASL_PRESENT_HW_CLOCK | YASL_PRESENT_HW_COMPLETION |
+                     YASL_PRESENT_ZERO_COPY;
+    fixture_dispatch(&f, presented_event(f.surface, token, YASL_PRESENTED_SHOWN, 5000000u, kinds));
+    assert(log.reports == 1u);
+    assert(log.last.token == 0xABCDEF);
+    assert(log.last.presented_ns == 5000000u && log.last.received_ns == 5300000u);
+    assert(log.last.refresh_ns == 20000000u && !log.last.discarded);
+    assert(log.last.flags == (WUI_TK_HOST_PRESENT_VSYNC | WUI_TK_HOST_PRESENT_HW_CLOCK |
+                              WUI_TK_HOST_PRESENT_HW_COMPLETION | WUI_TK_HOST_PRESENT_ZERO_COPY));
+    assert(wui_tk_yasl_window_stats(f.w)->frames_presented == 1u);
+
+    /* A repeated event for a resolved token reports nothing. */
+    fixture_dispatch(&f, presented_event(f.surface, token, YASL_PRESENTED_SHOWN, 5000000u, kinds));
+    assert(log.reports == 1u);
+    assert(wui_tk_yasl_window_stats(f.w)->frames_presented == 1u);
+
+    /* Discarded frames do not count as presented. */
+    token = wui_tk_yasl_window_test_mark_present(f.w);
+    fixture_dispatch(&f, presented_event(f.surface, token, YASL_PRESENTED_DISCARDED, 0u, 0u));
+    assert(log.reports == 2u && wui_tk_yasl_window_stats(f.w)->frames_presented == 1u);
+    fixture_done(&f);
+}
+
+/* Verifies that frames still report when begin_present returns 0, when it is NULL, and when no
+ * observer is installed. */
+static void test_present_token_zero(void)
+{
+    struct present_log log = { .token = 0u };
+    struct present_fixture f;
+    fixture_init(&f, NULL);
+    wui_tk_host_observer obs = present_observer(&log);
+    wui_tk_yasl_host_set_observer(&f.host, &obs);
+    uint64_t token = wui_tk_yasl_window_test_mark_present(f.w);
+    fixture_dispatch(&f, presented_event(f.surface, token, YASL_PRESENTED_SHOWN, 7000000u, 0u));
+    assert(log.begins == 1u && log.reports == 1u && log.last.token == 0u);
+
+    obs.begin_present = NULL;
+    wui_tk_yasl_host_set_observer(&f.host, &obs);
+    token = wui_tk_yasl_window_test_mark_present(f.w);
+    assert(token != 0u);
+    fixture_dispatch(&f, presented_event(f.surface, token, YASL_PRESENTED_SHOWN, 7000000u, 0u));
+    assert(log.begins == 1u && log.reports == 2u && log.last.token == 0u);
+
+    /* Without an observer the frame still feeds the pacer and the watch. */
+    wui_tk_yasl_host_set_observer(&f.host, NULL);
+    token = wui_tk_yasl_window_test_mark_present(f.w);
+    assert(token != 0u);
+    fixture_dispatch(&f, presented_event(f.surface, token, YASL_PRESENTED_SHOWN, 7000000u, 0u));
+    assert(log.reports == 2u && wui_tk_yasl_window_stats(f.w)->frames_presented == 3u);
+    fixture_done(&f);
+}
+
+/* Verifies the flags and the discarded field of dropped, untracked, estimated, and rate-flagged
+ * frames, and that an event with a token the window does not track reports nothing. */
+static void test_present_outcomes(void)
+{
+    struct present_log log = { .token = 11u, .count_tokens = true };
+    struct present_fixture f;
+    fixture_init(&f, NULL);
+    wui_tk_host_observer obs = present_observer(&log);
+    wui_tk_yasl_host_set_observer(&f.host, &obs);
+
+    uint64_t token = wui_tk_yasl_window_test_mark_present(f.w);
+    fixture_dispatch(&f, presented_event(f.surface, token, YASL_PRESENTED_DISCARDED, 0u, 0u));
+    assert(log.reports == 1u && log.last.token == 11u && log.last.discarded);
+    assert(log.last.presented_ns == 0u && log.last.flags == 0u && log.last.received_ns == 777u);
+
+    token = wui_tk_yasl_window_test_mark_present(f.w);
+    fixture_dispatch(&f, presented_event(f.surface, token, YASL_PRESENTED_UNTRACKED, 0u, 0u));
+    assert(log.reports == 2u && log.last.token == 12u && log.last.discarded);
+    assert(log.last.presented_ns == 0u && log.last.flags == WUI_TK_HOST_PRESENT_UNTRACKED);
+
+    token = wui_tk_yasl_window_test_mark_present(f.w);
+    fixture_dispatch(&f, presented_event(f.surface, token, YASL_PRESENTED_SHOWN, 9000000u,
+                                         YASL_PRESENT_ESTIMATED | YASL_PRESENT_FIXED_RATE));
+    assert(log.reports == 3u && !log.last.discarded);
+    assert(log.last.flags == (WUI_TK_HOST_PRESENT_ESTIMATED | WUI_TK_HOST_PRESENT_FIXED_RATE));
+
+    /* Bits outside the presentation kinds and ESTIMATED do not reach the report. */
+    token = wui_tk_yasl_window_test_mark_present(f.w);
+    fixture_dispatch(&f, presented_event(f.surface, token, YASL_PRESENTED_SHOWN, 9000000u,
+                                         YASL_PRESENT_VARIABLE_RATE | 64u | 128u | 512u));
+    assert(log.reports == 4u && log.last.flags == WUI_TK_HOST_PRESENT_VARIABLE_RATE);
+
+    /* Unknown tokens, token 0, and events of other surfaces report nothing. */
+    token = wui_tk_yasl_window_test_mark_present(f.w);
+    fixture_dispatch(&f, presented_event(f.surface, token + 1u, YASL_PRESENTED_SHOWN, 9000000u, 0u));
+    fixture_dispatch(&f, presented_event(f.surface, 0u, YASL_PRESENTED_SHOWN, 9000000u, 0u));
+    fixture_dispatch(&f, presented_event((struct yasl_surface *)(void *)&log, token,
+                                         YASL_PRESENTED_SHOWN, 9000000u, 0u));
+    assert(log.reports == 4u);
+    fixture_dispatch(&f, presented_event(f.surface, token, YASL_PRESENTED_SHOWN, 9000000u, 0u));
+    assert(log.reports == 5u && log.last.token == 15u);
+    fixture_done(&f);
+}
+
+/* Verifies that a frame whose ring slot a newer frame takes reports UNTRACKED at once, and
+ * that its late event reports nothing. */
+static void test_present_eviction(void)
+{
+    struct present_log log = { .token = 1u, .count_tokens = true };
+    struct present_fixture f;
+    fixture_init(&f, NULL);
+    wui_tk_host_observer obs = present_observer(&log);
+    wui_tk_yasl_host_set_observer(&f.host, &obs);
+
+    uint64_t first = wui_tk_yasl_window_test_mark_present(f.w);
+    for (int i = 0; i < 15; i++) {
+        assert(wui_tk_yasl_window_test_mark_present(f.w) != 0u);
+    }
+    assert(log.begins == 16u && log.reports == 0u);
+    uint64_t newest = wui_tk_yasl_window_test_mark_present(f.w);
+    assert(log.begins == 17u && log.reports == 1u);
+    assert(log.last.token == 1u && log.last.discarded);
+    assert(log.last.flags == WUI_TK_HOST_PRESENT_UNTRACKED);
+    fixture_dispatch(&f, presented_event(f.surface, first, YASL_PRESENTED_SHOWN, 9000000u, 0u));
+    assert(log.reports == 1u);
+    fixture_dispatch(&f, presented_event(f.surface, newest, YASL_PRESENTED_SHOWN, 9000000u, 0u));
+    assert(log.reports == 2u && log.last.token == 17u && !log.last.discarded);
+    fixture_done(&f);
+    /* Destroying the window reports the 15 frames that remain. */
+    assert(log.reports == 17u);
+}
+
+/* Verifies that a report goes to the observer that was current when the frame was tagged:
+ * a replaced or detached observer drops it, and the new observer receives later frames. */
+static void test_present_observer_replaced(void)
+{
+    struct present_log log1 = { .token = 1u };
+    struct present_log log2 = { .token = 2u };
+    struct present_fixture f;
+    fixture_init(&f, NULL);
+    wui_tk_host_observer obs1 = present_observer(&log1);
+    wui_tk_host_observer obs2 = present_observer(&log2);
+    wui_tk_yasl_host_set_observer(&f.host, &obs1);
+
+    uint64_t token = wui_tk_yasl_window_test_mark_present(f.w);
+    wui_tk_yasl_host_set_observer(&f.host, &obs2);
+    fixture_dispatch(&f, presented_event(f.surface, token, YASL_PRESENTED_SHOWN, 9000000u, 0u));
+    assert(log1.begins == 1u && log1.reports == 0u);
+    assert(log2.begins == 0u && log2.reports == 0u);
+
+    token = wui_tk_yasl_window_test_mark_present(f.w);
+    fixture_dispatch(&f, presented_event(f.surface, token, YASL_PRESENTED_SHOWN, 9000000u, 0u));
+    assert(log2.begins == 1u && log2.reports == 1u && log2.last.token == 2u);
+
+    /* Detaching drops reports of frames tagged before, including the ones a flush resolves. */
+    token = wui_tk_yasl_window_test_mark_present(f.w);
+    (void)wui_tk_yasl_window_test_mark_present(f.w);
+    wui_tk_yasl_host_set_observer(&f.host, NULL);
+    fixture_dispatch(&f, presented_event(f.surface, token, YASL_PRESENTED_SHOWN, 9000000u, 0u));
+    fixture_done(&f);
+    assert(log1.reports == 0u && log2.begins == 3u && log2.reports == 1u);
+}
+
+/* Verifies that DISPLAY_LOST and closing a window report the tracked frames UNTRACKED once,
+ * and that later events of those frames report nothing. */
+static void test_present_flush(void)
+{
+    struct present_log log = { .token = 1u, .count_tokens = true };
+    struct present_fixture f;
+    fixture_init(&f, NULL);
+    wui_tk_host_observer obs = present_observer(&log);
+    wui_tk_yasl_host_set_observer(&f.host, &obs);
+
+    uint64_t a = wui_tk_yasl_window_test_mark_present(f.w);
+    uint64_t b = wui_tk_yasl_window_test_mark_present(f.w);
+    fixture_dispatch(&f, (struct yasl_event){
+        .type = YASL_EVENT_DISPLAY_LOST, .action = YASL_LOST_RECONNECTING,
+    });
+    assert(log.reports == 2u && log.last.discarded);
+    assert(log.last.flags == WUI_TK_HOST_PRESENT_UNTRACKED);
+    fixture_dispatch(&f, presented_event(f.surface, a, YASL_PRESENTED_SHOWN, 9000000u, 0u));
+    fixture_dispatch(&f, presented_event(f.surface, b, YASL_PRESENTED_UNTRACKED, 0u, 0u));
+    assert(log.reports == 2u);
+
+    /* Reports resume after the display returns. */
+    fixture_dispatch(&f, (struct yasl_event){ .type = YASL_EVENT_DISPLAY_RESTORED });
+    a = wui_tk_yasl_window_test_mark_present(f.w);
+    fixture_dispatch(&f, presented_event(f.surface, a, YASL_PRESENTED_SHOWN, 9000000u, 0u));
+    assert(log.reports == 3u && !log.last.discarded && log.last.token == 3u);
+
+    (void)wui_tk_yasl_window_test_mark_present(f.w);
+    wui_tk_yasl_window_close(f.w);
+    assert(log.reports == 4u && log.last.token == 4u && log.last.discarded);
+    assert(log.last.flags == WUI_TK_HOST_PRESENT_UNTRACKED);
+    wui_tk_yasl_host_reap(&f.host);
+    f.w = NULL;
+    fixture_done(&f);
+    assert(log.reports == 4u);
+}
+
+/* Steps loop until w draws a frame or timeout_ms passes. Returns the milliseconds it waited,
+ * or -1 when no frame drew. */
+static int wait_for_frame(struct yasl_loop *loop, wui_tk_yasl_window *w, int timeout_ms)
+{
+    uint64_t drawn = wui_tk_yasl_window_stats(w)->frames_drawn;
+    uint64_t begin = wui_tk_time_now_ns();
+    for (;;) {
+        uint64_t waited = (wui_tk_time_now_ns() - begin) / 1000000u;
+        if (wui_tk_yasl_window_stats(w)->frames_drawn != drawn) {
+            return (int)waited;
+        }
+        if (waited >= (uint64_t)timeout_ms) {
+            return -1;
+        }
+        (void)yasl_loop_step(loop, timeout_ms - (int)waited);
+    }
+}
+
+/* Gives the pacer of the fixture window a refresh phase 1 ms in the past from a shown frame,
+ * then dispatches a REFRESH that the window answers with a continuous frame, which targets the
+ * refresh 20 ms after the phase. */
+static void arm_frame_timer(struct present_fixture *f)
+{
+    uint64_t token = wui_tk_yasl_window_test_mark_present(f->w);
+    uint64_t now = wui_tk_time_now_ns();
+    fixture_dispatch(f, presented_event(f->surface, token, YASL_PRESENTED_SHOWN, now - 1000000u, 0u));
+    fixture_dispatch(f, (struct yasl_event){ .type = YASL_EVENT_REFRESH, .surface = f->surface });
+}
+
+/* Verifies that a report schedules no host pass, that a continuous frame of a CPU window with a
+ * refresh phase starts from the frame timer just in time for its refresh instead of at once, that
+ * input starts the next frame at once, that a draw from another cause or a REFRESH while a draw
+ * is due adds no duplicate frame, and that DISPLAY_LOST and closing the window delete the
+ * timer. */
+static void test_present_frame_timer(void)
+{
+    struct yasl_loop *loop = yasl_loop_create();
+    assert(loop != NULL);
+    struct present_log log = { .token = 1u };
+    struct present_fixture f;
+    fixture_init(&f, loop);
+    wui_tk_host_observer obs = present_observer(&log);
+    wui_tk_yasl_host_set_observer(&f.host, &obs);
+
+    uint64_t token = wui_tk_yasl_window_test_mark_present(f.w);
+    assert(f.host.service == 0u);
+    fixture_dispatch(&f, presented_event(f.surface, token, YASL_PRESENTED_SHOWN,
+                                         wui_tk_time_now_ns(), 0u));
+    assert(log.reports == 1u && f.host.service == 0u);
+
+    /* The frame starts about 18 ms after the REFRESH, just in time for its refresh. */
+    arm_frame_timer(&f);
+    assert(f.host.service != 0u);
+    int waited = wait_for_frame(loop, f.w, 200);
+    assert(waited >= 10 && waited <= 40);
+
+    /* The frame timer is gone after DISPLAY_LOST, so no frame draws. */
+    arm_frame_timer(&f);
+    (void)yasl_loop_step(loop, 0);
+    assert(wui_tk_yasl_window_stats(f.w)->frames_drawn == 1u);
+    fixture_dispatch(&f, (struct yasl_event){
+        .type = YASL_EVENT_DISPLAY_LOST, .action = YASL_LOST_RECONNECTING,
+    });
+    assert(wait_for_frame(loop, f.w, 60) == -1);
+
+    /* Input since the last frame starts the next frame at once. */
+    fixture_dispatch(&f, (struct yasl_event){ .type = YASL_EVENT_DISPLAY_RESTORED });
+    assert(wait_for_frame(loop, f.w, 20) >= 0);
+    token = wui_tk_yasl_window_test_mark_present(f.w);
+    fixture_dispatch(&f, presented_event(f.surface, token, YASL_PRESENTED_SHOWN,
+                                         wui_tk_time_now_ns() - 1000000u, 0u));
+    fixture_dispatch(&f, key_event(f.surface, YASL_KEY_PRESS));
+    fixture_dispatch(&f, (struct yasl_event){ .type = YASL_EVENT_REFRESH, .surface = f.surface });
+    waited = wait_for_frame(loop, f.w, 200);
+    assert(waited >= 0 && waited <= 5);
+
+    /* A draw that another cause starts before the frame timer deletes the timer, so the frame
+     * draws once. */
+    uint64_t drawn = wui_tk_yasl_window_stats(f.w)->frames_drawn;
+    arm_frame_timer(&f);
+    (void)yasl_loop_step(loop, 0);
+    assert(wui_tk_yasl_window_stats(f.w)->frames_drawn == drawn);
+    fixture_dispatch(&f, (struct yasl_event){ .type = YASL_EVENT_DISPLAY_RESTORED });
+    assert(wait_for_frame(loop, f.w, 20) >= 0);
+    assert(wait_for_frame(loop, f.w, 60) == -1);
+    assert(wui_tk_yasl_window_stats(f.w)->frames_drawn == drawn + 1u);
+
+    /* A REFRESH that arrives while a draw is due adds no later frame. */
+    token = wui_tk_yasl_window_test_mark_present(f.w);
+    fixture_dispatch(&f, presented_event(f.surface, token, YASL_PRESENTED_SHOWN,
+                                         wui_tk_time_now_ns() - 1000000u, 0u));
+    fixture_dispatch(&f, (struct yasl_event){ .type = YASL_EVENT_DISPLAY_RESTORED });
+    fixture_dispatch(&f, (struct yasl_event){ .type = YASL_EVENT_REFRESH, .surface = f.surface });
+    assert(wait_for_frame(loop, f.w, 20) >= 0);
+    assert(wait_for_frame(loop, f.w, 60) == -1);
+
+    /* Closing the window deletes its frame timer: with the reap held back, nothing runs at the
+     * time the timer would have started the frame. */
+    drawn = wui_tk_yasl_window_stats(f.w)->frames_drawn;
+    arm_frame_timer(&f);
+    (void)yasl_loop_step(loop, 0);
+    assert(wui_tk_yasl_window_stats(f.w)->frames_drawn == drawn);
+    wui_tk_yasl_host_test_set_destroying(&f.host, true);
+    wui_tk_yasl_window_close(f.w);
+    assert(f.host.closing == f.w);
+    assert(yasl_loop_step(loop, 60) == 0);
+    wui_tk_yasl_host_test_set_destroying(&f.host, false);
+    wui_tk_yasl_host_reap(&f.host);
+    f.w = NULL;
+    fixture_done(&f);
+    assert(yasl_loop_destroy(loop) == 0);
+}
+
 int main(void)
 {
     test_yasl_host_observer();
+    test_present_round_trip();
+    test_present_token_zero();
+    test_present_outcomes();
+    test_present_eviction();
+    test_present_observer_replaced();
+    test_present_flush();
+    test_present_frame_timer();
     return 0;
 }

@@ -1,5 +1,6 @@
 #include "host/yasl/events.h"
 #include "host/yasl/gpu_surface_internal.h"
+#include "host/yasl/present.h"
 #include "wui_tk/host_spi.h"
 #include "wui_tk/host_yasl.h"
 
@@ -33,6 +34,7 @@ typedef struct yasl_app_window {
 #ifdef __APPLE__
     wui_tk_host_metal_observer_box *metal_observer;
 #endif
+    wui_tk_yasl_present_ring present;
     enum yasl_cursor cursor;
     int double_click_ms;
     bool initialized;
@@ -219,6 +221,7 @@ static void yasl_app_on_event(void *userdata, const yasl_event *event) {
     yasl_app_window *state = window->state;
     if (event->type == YASL_EVENT_DISPLAY_LOST) {
         state->display_lost = true;
+        wui_tk_yasl_present_flush(&state->present);
         return;
     }
     if (event->surface && event->surface != state->surface) {
@@ -251,6 +254,9 @@ static void yasl_app_on_event(void *userdata, const yasl_event *event) {
             break;
         case YASL_EVENT_REFRESH:
             window->changed = true;
+            break;
+        case YASL_EVENT_PRESENTED:
+            wui_tk_yasl_present_complete(&state->present, event);
             break;
         default:
             if (event->type == YASL_EVENT_KEY && event->action == YASL_KEY_PRESS &&
@@ -393,6 +399,7 @@ static void yasl_app_close(wui_tk_app_window *window) {
     wui_tk_host_metal_observer_detach(state->metal_observer);
     state->metal_observer = NULL;
 #endif
+    wui_tk_yasl_present_flush(&state->present);
     if (state->surface) {
         if (state->gpu_attachment) {
             wui_tk_yasl_gpu_detach(state->gpu_attachment, state->surface);
@@ -456,6 +463,11 @@ static wui_tk_native_window yasl_app_native_window(const wui_tk_app_window *wind
     return out;
 }
 
+static uint64_t yasl_app_frame_interval_ns(wui_tk_app_window *window) {
+    yasl_app_window *state = window->state;
+    return yasl_surface_frame_interval_ns(state->surface);
+}
+
 static wui_tk_status yasl_app_present_cpu(
     wui_tk_app_window *window, const wui_tk_scene *scene, const wui_tk_app_geometry *geometry,
     float dpr, wui_tk_color clear, uint32_t now_ms) {
@@ -476,7 +488,16 @@ static wui_tk_status yasl_app_present_cpu(
         yasl_cpu_discard(state->surface);
         return status;
     }
-    result = yasl_cpu_commit(state->surface, NULL, 0, 0);
+    uint64_t token = 0;
+#ifndef __APPLE__
+    /* Cocoa gives CPU frames no presentation feedback, so they stay untagged. */
+    token = wui_tk_yasl_present_mark(&state->present, window->cpu_present, state->surface,
+                                     window->frame_start_ns);
+#endif
+    result = yasl_cpu_commit(state->surface, NULL, 0, token);
+    if (token) {
+        wui_tk_yasl_present_settle(&state->present, token, result, wui_tk_time_now_ns());
+    }
     window->retry_frame = result == -ESTALE;
     return result == 0 ? WUI_TK_OK : WUI_TK_ERR_IO;
 #else
@@ -523,6 +544,7 @@ const wui_tk_app_window_ops wui_tk_yasl_app_window_ops = {
     .cursor = yasl_app_cursor,
     .set_title = yasl_app_set_title,
     .native_window = yasl_app_native_window,
+    .frame_interval_ns = yasl_app_frame_interval_ns,
     .present_cpu = yasl_app_present_cpu,
 #if defined(__APPLE__) && defined(WUI_TK_ENABLE_CELL_GRID)
     .present_gpu = yasl_app_present_gpu,

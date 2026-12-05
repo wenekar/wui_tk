@@ -123,6 +123,188 @@ void wui_tk_yasl_window_native_request_draw(
     }
 }
 
+/* The refresh interval assumed while the platform reports none. */
+#define WINDOW_DEFAULT_REFRESH_NS UINT64_C(16666667)
+
+static uint64_t window_frame_interval_ns(const wui_tk_yasl_window *w)
+{
+    return w->surface ? yasl_surface_frame_interval_ns(w->surface) : 0;
+}
+
+static void window_present_prepare(
+    void *userdata,
+    const wui_tk_gpu_present_info *info,
+    wui_tk_gpu_present_request *areq)
+{
+    wui_tk_yasl_window *w = userdata;
+    w->present_caps = info->caps;
+    if (!(info->caps & WUI_TK_GPU_PRESENT_CAP_FEEDBACK)) {
+        return;
+    }
+    areq->flags = WUI_TK_GPU_PRESENT_TRACK | w->plan.flags;
+    areq->frame_start_ns = w->frame_start_ns;
+    areq->target_ns = w->plan.target_ns;
+    areq->refresh_hint_ns = window_frame_interval_ns(w);
+    wui_tk_yasl_observer_box *box = w->host ? w->host->observer : NULL;
+    if (box) {
+        /* The report goes to the observer that is current now, even if
+         * begin_present or a later call replaces it. */
+        areq->cookie = wui_tk_yasl_observer_box_ref(box);
+        areq->token = wui_tk_yasl_observer_box_begin_present(box);
+    }
+}
+
+static void window_present_note(
+    wui_tk_yasl_window *w,
+    const wui_tk_gpu_present_report *r,
+    const wui_tk_host_presentation *info)
+{
+    wui_tk_host_note_presentation(&w->pacer, &(wui_tk_host_pacer_sample){
+        .frame_start_ns = r->frame_start_ns,
+        .acquire_wait_ns = r->acquire_wait_ns,
+        .submit_ns = r->submit_ns,
+        .queue_done_ns = r->queue_done_ns,
+        .presented_ns = info->presented_ns,
+        .target_ns = r->target_ns,
+        .refresh_ns = info->refresh_ns,
+        .flags = info->flags,
+    });
+    if (!info->discarded) {
+        wui_tk_yasl_present_watch_note_presented(w->main_watch);
+    }
+    if (r->cookie) {
+        wui_tk_yasl_observer_box_on_presented(r->cookie, info);
+        wui_tk_yasl_observer_box_unref(r->cookie);
+    }
+}
+
+static void window_present_report_cpu(void *userdata, const wui_tk_gpu_present_report *r)
+{
+    window_present_note(userdata, r, &r->info);
+}
+
+static void window_present_report(void *userdata, const wui_tk_gpu_present_report *r)
+{
+    wui_tk_yasl_window *w = userdata;
+    wui_tk_host_presentation info = r->info;
+    if (w->x11 && !info.discarded) {
+        /* X11 has no variable refresh handling, and Mesa reports the Present
+         * time of a copy like that of a flip, so the time is an estimate. */
+        info.flags &= ~(WUI_TK_HOST_PRESENT_VARIABLE_RATE | WUI_TK_HOST_PRESENT_VSYNC |
+                        WUI_TK_HOST_PRESENT_HW_CLOCK | WUI_TK_HOST_PRESENT_HW_COMPLETION);
+        info.flags |= WUI_TK_HOST_PRESENT_FIXED_RATE | WUI_TK_HOST_PRESENT_ESTIMATED;
+    }
+    window_present_note(w, r, &info);
+}
+
+static void window_frame_timer_stop(wui_tk_yasl_window *w)
+{
+    if (w->frame_timer) {
+        yasl_loop_del_timer(w->host->loop, w->frame_timer);
+        w->frame_timer = 0;
+    }
+}
+
+/* Starts a frame of the main surface with the plan that a REFRESH made, or with
+ * a plan that starts the frame at once. The frame starts now, so a pending
+ * frame timer has nothing left to start. */
+static void window_frame_begin(wui_tk_yasl_window *w)
+{
+    uint64_t now = wui_tk_time_now_ns();
+    window_frame_timer_stop(w);
+#ifndef __APPLE__
+    if (!w->plan_fresh) {
+        wui_tk_host_plan_frame(&w->pacer, now,
+                               w->unpaced ? WUI_TK_HOST_FRAME_UNPACED : WUI_TK_HOST_FRAME_ON_DEMAND,
+                               w->present_caps, window_frame_interval_ns(w), &w->plan);
+    }
+#endif
+    w->plan_fresh = false;
+    w->input_since_frame = false;
+    w->frame_start_ns = now;
+}
+
+#ifdef __APPLE__
+bool wui_tk_yasl_window_defer_refresh(wui_tk_yasl_window *w)
+{
+    (void)w;
+    return false;
+}
+#else
+static uint64_t window_frame_due(void *userdata, uint64_t id, uint64_t interval_ns)
+{
+    (void)id;
+    (void)interval_ns;
+    wui_tk_yasl_window *w = userdata;
+    w->frame_timer = 0;
+    wui_tk_yasl_window_native_request_draw(w, w->surface);
+    wui_tk_yasl_host_schedule(w->host);
+    return 0;
+}
+
+bool wui_tk_yasl_window_defer_refresh(wui_tk_yasl_window *w)
+{
+    if (w->frame_timer) {
+        return true;
+    }
+    struct wui_tk_yasl_native *n = w->surface ? native_find(w, w->surface) : NULL;
+    /* GPU surfaces do not report through the YASL ring, so their frames start
+     * at once. A draw that is already due keeps the plan made for it. */
+    if (w->unpaced || !n || n->gpu_layer || n->needs_draw || !w->host || !w->host->loop) {
+        return false;
+    }
+    uint64_t now = wui_tk_time_now_ns();
+    uint64_t interval = window_frame_interval_ns(w);
+    uint64_t period = interval ? interval : WINDOW_DEFAULT_REFRESH_NS;
+    /* A window that drew within two refreshes and saw no input since animates
+     * or streams output, so its frame starts just in time for its refresh. */
+    bool continuous = !w->input_since_frame && w->frame_start_ns &&
+                      now - w->frame_start_ns <= 2 * period;
+    wui_tk_host_plan_frame(&w->pacer, now,
+                           continuous ? WUI_TK_HOST_FRAME_CONTINUOUS : WUI_TK_HOST_FRAME_ON_DEMAND,
+                           w->present_caps, interval, &w->plan);
+    w->plan_fresh = true;
+    /* Without a refresh phase the display paces the frame through the REFRESH
+     * event alone. */
+    if (!w->plan.target_ns || w->plan.start_ns <= now) {
+        return false;
+    }
+    /* The loop rounds timer deadlines up to whole milliseconds, so the timer is
+     * armed 1 ms before the planned start. */
+    w->frame_timer = yasl_loop_add_timer(w->host->loop, w->plan.start_ns - now - WUI_TK_MS_TO_NS(1),
+                                         window_frame_due, w);
+    return w->frame_timer != 0;
+}
+#endif
+
+void wui_tk_yasl_window_present_stop(wui_tk_yasl_window *w)
+{
+    window_frame_timer_stop(w);
+    wui_tk_yasl_present_flush(&w->present);
+}
+
+uint64_t wui_tk_yasl_window_test_mark_present(wui_tk_yasl_window *w)
+{
+    if (!w || !w->surface) {
+        return 0;
+    }
+    window_frame_begin(w);
+    uint64_t token = wui_tk_yasl_present_mark(&w->present, &w->cpu_hook, w->surface,
+                                              w->frame_start_ns);
+    wui_tk_yasl_present_settle(&w->present, token, 0, wui_tk_time_now_ns());
+    return token;
+}
+
+/* Adds the main surface s of w with the presentation watch of the window. */
+static bool window_main_native_add(wui_tk_yasl_window *w, struct yasl_surface *s)
+{
+    if (!wui_tk_yasl_window_native_add(w, s)) {
+        return false;
+    }
+    w->natives[w->native_count - 1].watch = wui_tk_yasl_present_watch_ref(w->main_watch);
+    return true;
+}
+
 void wui_tk_yasl_window_redraw(wui_tk_yasl_window *w)
 {
     if (!w || !w->surface || w->closed) {
@@ -141,10 +323,12 @@ void wui_tk_yasl_window_redraw(wui_tk_yasl_window *w)
     }
     /* The request paces the draw: the display answers it, so the window cannot
      * draw faster than the display. Requests coalesce, and a request made
-     * during a draw is kept. Input is read at once; only the draw waits. */
+     * during a draw is kept. Input is read at once; only the draw waits. A
+     * main surface whose frame timer runs already has its frame scheduled. */
     for (int i = 0; i < w->native_count; i++) {
-        if (w->natives[i].surface) {
-            yasl_surface_request_frame(w->natives[i].surface);
+        struct yasl_surface *s = w->natives[i].surface;
+        if (s && !(w->frame_timer && s == w->surface)) {
+            yasl_surface_request_frame(s);
         }
     }
 }
@@ -426,6 +610,7 @@ void wui_tk_yasl_window_native_draw(
     }
     bool is_main = (s == w->surface);
     if (is_main) {
+        window_frame_begin(w);
         wui_tk_yasl_frame_stats_tick(&w->stats);
         wui_tk_yasl_render_begin(&w->stats);
         if (!w->suspended) {
@@ -603,6 +788,10 @@ wui_tk_yasl_window *wui_tk_yasl_window_create(
         .started_ns = yasl_time_ns(),
         .frame_min_ms = 1e18,
     };
+    w->hook = (wui_tk_gpu_present_hook){ window_present_prepare, window_present_report, w };
+    w->cpu_hook = (wui_tk_gpu_present_hook){ window_present_prepare, window_present_report_cpu, w };
+    w->main_watch = wui_tk_yasl_present_watch_new();
+    wui_tk_host_reset_pacer(&w->pacer, 0, 0);
     return w;
 }
 
@@ -616,12 +805,17 @@ void wui_tk_yasl_window_destroy(wui_tk_yasl_window *w)
         wui_tk_yasl_ui_destroy(w);
     }
     wui_tk_yasl_host_remove(host, w);
+    wui_tk_yasl_window_present_stop(w);
+    /* Removing a native surface destroys its renderer target, which reports
+     * the renderer's tracked frames through w->hook, so the watch of the main
+     * surface goes after every native surface. */
     while (w->native_count) {
         wui_tk_yasl_window_native_remove(w, w->natives[w->native_count - 1].surface);
     }
     if (w->surface) {
         yasl_surface_destroy(w->surface);
     }
+    wui_tk_yasl_present_watch_unref(w->main_watch);
     wui_tk_input_event ev;
     while (fifo_pop(&w->inject, &ev)) {
         wui_tk_input_event_release(&ev);
@@ -652,6 +846,7 @@ void wui_tk_yasl_window_close(wui_tk_yasl_window *w)
     if (wui_tk_yasl_window_mounted(w)) {
         wui_tk_yasl_ui_closing(w);
     }
+    wui_tk_yasl_window_present_stop(w);
     wui_tk_yasl_window_native_remove(w, w->surface);
     yasl_surface_destroy(w->surface);
     w->surface = NULL;
@@ -726,10 +921,13 @@ wui_tk_yasl_window *wui_tk_yasl_window_open(
         options.type = YASL_SURFACE_CPU;
         w->surface = window_surface_create(&options);
     }
-    if (!w->surface || !wui_tk_yasl_window_native_add(w, w->surface)) {
+    if (!w->surface || !window_main_native_add(w, w->surface)) {
         goto fail;
     }
     w->natives[w->native_count - 1].gpu_layer = layer;
+    w->x11 = yasl_get_backend() == YASL_BACKEND_X11;
+    wui_tk_host_reset_pacer(&w->pacer, yasl_surface_frame_interval_ns(w->surface),
+                            w->x11 ? WUI_TK_HOST_PACER_FIXED_RATE_ONLY : 0u);
     if (w->has_bg) {
         yasl_surface_set_background_color(w->surface, w->bg);
     }
@@ -992,7 +1190,18 @@ bool wui_tk_yasl_window_present(
         yd_ptr = yd;
         yd_count = damage->count;
     }
-    int status = yasl_cpu_commit(frame->surface, yd_ptr, yd_count, 0);
+    uint64_t token = 0;
+#ifndef __APPLE__
+    /* Cocoa gives CPU frames no presentation feedback, so they stay untagged. */
+    if (frame->surface == w->surface) {
+        token = wui_tk_yasl_present_mark(&w->present, &w->cpu_hook, frame->surface,
+                                         w->frame_start_ns);
+    }
+#endif
+    int status = yasl_cpu_commit(frame->surface, yd_ptr, yd_count, token);
+    if (token) {
+        wui_tk_yasl_present_settle(&w->present, token, status, wui_tk_time_now_ns());
+    }
     if (n) {
         n->cpu_committed = true;
         n->cpu_direct = false;
@@ -1182,7 +1391,7 @@ void wui_tk_yasl_window_test_set_surface(
     }
     w->surface = s;
     if (s && !native_find(w, s)) {
-        (void)wui_tk_yasl_window_native_add(w, s);
+        (void)window_main_native_add(w, s);
     }
 }
 

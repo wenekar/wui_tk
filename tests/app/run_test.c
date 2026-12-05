@@ -256,6 +256,128 @@ static wui_tk_status run_borrowed_fonts(void) {
     return status;
 }
 
+/* WUI_TK_TEST_PRESENTED selects the reports that the window host and renderer under test
+ * deliver: "shown" requires tracked frames, and on Wayland a shown frame within
+ * PRESENTED_FRAMES frames, shown frames at most 3 refreshes apart on average, and a mean frame
+ * start to display time below 3 refreshes; "none" requires that no frame is tracked; "any" or
+ * an unset value accepts any number of tracked frames. WUI_TK_TEST_REFRESH_NS, when set, is the
+ * refresh interval that every shown frame reports. Every tracked frame reports exactly once
+ * before wui_tk_app_run() returns. */
+#define PRESENTED_FRAMES 60u
+/* Shown frames after which the run ends early; later frames start from a refresh phase. */
+#define PRESENTED_SHOWN 8u
+
+typedef struct presented_test {
+    uint64_t frame_start_ns;
+    uint64_t refresh_ns;
+    unsigned frames;
+    unsigned begins;
+    bool wayland;
+    atomic_uint reports;
+    atomic_uint shown;
+    _Atomic uint64_t display_ns;
+    /* Presentation times of the first and the newest shown frame, and the refresh interval
+     * of the newest one. */
+    _Atomic uint64_t first_presented_ns;
+    _Atomic uint64_t last_presented_ns;
+    _Atomic uint64_t shown_refresh_ns;
+} presented_test;
+
+/* Tags each frame with its start time, which the frame's report returns as its token. */
+static uint64_t presented_begin(void *userdata) {
+    presented_test *test = userdata;
+    ++test->begins;
+    assert(test->frame_start_ns != 0u);
+    return test->frame_start_ns;
+}
+
+static void presented_report(void *userdata, const wui_tk_host_presentation *info) {
+    presented_test *test = userdata;
+    assert(info->token != 0u && info->received_ns != 0u);
+    assert(info->discarded == (info->presented_ns == 0u));
+    if (!info->discarded) {
+        assert(info->presented_ns >= info->token);
+        assert(info->received_ns + UINT64_C(1000000) >= info->presented_ns);
+        assert(!test->refresh_ns || info->refresh_ns == test->refresh_ns);
+        atomic_fetch_add(&test->display_ns, info->presented_ns - info->token);
+        uint64_t none = 0u;
+        (void)atomic_compare_exchange_strong(&test->first_presented_ns, &none, info->presented_ns);
+        atomic_store(&test->last_presented_ns, info->presented_ns);
+        atomic_store(&test->shown_refresh_ns, info->refresh_ns);
+        atomic_fetch_add(&test->shown, 1u);
+    }
+    atomic_fetch_add(&test->reports, 1u);
+}
+
+static uint64_t presented_tick(wui_tk_widget *root, uint64_t now_ms) {
+    presented_test *test = root->userdata;
+    test->frame_start_ns = wui_tk_time_now_ns();
+    if (test->frames == 0u) {
+        wui_tk_app_info info = {0};
+        wui_tk_app_get_info(NULL, &info);
+        test->wayland = info.platform.len == 7u && !memcmp(info.platform.data, "Wayland", 7u);
+    }
+    if (++test->frames >= PRESENTED_FRAMES || atomic_load(&test->shown) >= PRESENTED_SHOWN) {
+        wui_tk_app_request_quit(NULL);
+        return 0u;
+    }
+    return now_ms + 1u;
+}
+
+static wui_tk_status run_presented(void) {
+    static const wui_tk_widget_ops ops = { .name = "AppPresentedRoot", .tick = presented_tick };
+    const char *expect = getenv("WUI_TK_TEST_PRESENTED");
+    const char *refresh = getenv("WUI_TK_TEST_REFRESH_NS");
+    presented_test test = { .refresh_ns = refresh ? strtoull(refresh, NULL, 10) : 0u };
+    atomic_init(&test.reports, 0u);
+    atomic_init(&test.shown, 0u);
+    atomic_init(&test.display_ns, 0u);
+    atomic_init(&test.first_presented_ns, 0u);
+    atomic_init(&test.last_presented_ns, 0u);
+    atomic_init(&test.shown_refresh_ns, 0u);
+    wui_tk_widget root;
+    wui_tk_widget_init(&root, &ops, &test);
+    wui_tk_host_observer observer = {
+        .begin_present = presented_begin,
+        .on_presented = presented_report,
+        .userdata = &test,
+    };
+    wui_tk_status status = wui_tk_app_run(&(wui_tk_app_desc){
+        .title = "Presentation reports",
+        .root = &root,
+        .observer = &observer,
+    });
+    if (status != WUI_TK_OK) {
+        return status;
+    }
+    unsigned reports = atomic_load(&test.reports);
+    unsigned shown = atomic_load(&test.shown);
+    uint64_t display_ns = shown ? atomic_load(&test.display_ns) / shown : 0u;
+    uint64_t interval_ns = shown > 1u ? (atomic_load(&test.last_presented_ns) -
+                                         atomic_load(&test.first_presented_ns)) / (shown - 1u)
+                                      : 0u;
+    uint64_t refresh_ns = atomic_load(&test.shown_refresh_ns);
+    fprintf(stderr, "Presentation reports: %u frames, %u tracked, %u reported, %u shown, "
+            "%.2f ms mean frame start to display, %.2f ms mean interval between shown frames, "
+            "%.2f ms refresh\n", test.frames, test.begins, reports, shown, (double)display_ns / 1e6,
+            (double)interval_ns / 1e6, (double)refresh_ns / 1e6);
+    assert(reports == test.begins);
+    if (expect && !strcmp(expect, "none")) {
+        assert(test.begins == 0u);
+    } else if (expect && !strcmp(expect, "shown")) {
+        assert(test.begins > 0u);
+        if (test.wayland) {
+            assert(shown > 0u);
+            /* Frames that wait the whole report guard, at least 4 refreshes, exceed the
+             * interval bound, and a queue of 3 or more frames ahead of the display exceeds the
+             * frame start to display bound. */
+            assert(!refresh_ns || interval_ns < 3u * refresh_ns);
+            assert(!refresh_ns || display_ns < 3u * refresh_ns);
+        }
+    }
+    return status;
+}
+
 int main(void) {
     assert(wui_tk_app_fonts(NULL) == NULL);
     assert(wui_tk_app_run(&(wui_tk_app_desc){ .title = "Missing root" }) == WUI_TK_ERR_INVALID_ARG);
@@ -276,6 +398,11 @@ int main(void) {
     status = run_borrowed_fonts();
     if (status != WUI_TK_OK) {
         fprintf(stderr, "Borrowed fonts runner: %s\n", wui_tk_status_string(status));
+        return 1;
+    }
+    status = run_presented();
+    if (status != WUI_TK_OK) {
+        fprintf(stderr, "Presentation runner: %s\n", wui_tk_status_string(status));
         return 1;
     }
     return 0;
