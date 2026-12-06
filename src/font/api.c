@@ -6,6 +6,7 @@
 #include "font/internal/cell_resolver.h"
 #include "font/internal/session.h"
 #include "font/internal/shared.h"
+#include "font/spi/text.h"
 
 #include "wui_tk/font.h"
 #include "wui_tk/str.h"
@@ -387,6 +388,21 @@ wui_tk_status wui_tk_font_get_epoch(const wui_tk_font_session *session, uint64_t
     uint64_t epoch = session->retired_epoch + wui_tk_font_generation(session);
     if (session->role_system) {
         epoch += wui_tk_font_system_epoch(session->role_system) +
+                 wui_tk_font_fallback_epoch(session->role_system);
+    }
+    *aepoch = epoch;
+    return WUI_TK_OK;
+}
+
+wui_tk_status wui_tk_font_get_layout_epoch(const wui_tk_font_session *session, uint64_t *aepoch) {
+    if (!session || !aepoch) {
+        return WUI_TK_ERR_INVALID_ARG;
+    }
+    /* retired_epoch grows by more than the layout epoch of a destroyed font system, so the sum
+     * still changes when the session replaces its font system. */
+    uint64_t epoch = session->retired_epoch + wui_tk_font_generation(session);
+    if (session->role_system) {
+        epoch += wui_tk_font_system_layout_epoch(session->role_system) +
                  wui_tk_font_fallback_epoch(session->role_system);
     }
     *aepoch = epoch;

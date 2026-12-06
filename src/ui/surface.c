@@ -403,6 +403,23 @@ static bool subtree_needs_style_apply(
            (root->impl.invalidation & WUI_TK_WIDGET_INVALIDATE_SUBTREE_STYLE) != 0u;
 }
 
+/* Returns the style whose font properties overlay inherits: the style of its owner widget
+ * on the same surface, such as the dropdown that opened it, or the style of the root. */
+static const wui_tk_css_style *overlay_font_parent(
+    const wui_tk_surface *surface,
+    const wui_tk_widget *overlay) {
+    const wui_tk_widget *owner = overlay->impl.style_owner;
+    if (!owner || owner->impl.destroyed || owner->impl.surface != surface) {
+        owner = surface->impl.root;
+    }
+    return (owner && owner->impl.style_valid) ? &owner->style : NULL;
+}
+
+static void apply_overlay_styles(wui_tk_surface *surface, wui_tk_widget *overlay) {
+    wui_tk_style_context_apply_inherit(
+        &surface->impl.style, overlay, overlay_font_parent(surface, overlay));
+}
+
 static void apply_dirty_styles(wui_tk_surface *surface) {
     if (surface->impl.root &&
         subtree_needs_style_apply(&surface->impl.style, surface->impl.root)) {
@@ -412,7 +429,7 @@ static void apply_dirty_styles(wui_tk_surface *surface) {
         wui_tk_widget *overlay = surface->impl.overlays[i];
         if (overlay && !overlay->impl.destroyed &&
             subtree_needs_style_apply(&surface->impl.style, overlay)) {
-            wui_tk_style_context_apply(&surface->impl.style, overlay);
+            apply_overlay_styles(surface, overlay);
         }
     }
 }
@@ -436,7 +453,7 @@ static void animate_styles(wui_tk_surface *surface) {
             continue;
         }
         if (subtree_needs_style_apply(&surface->impl.style, overlay)) {
-            wui_tk_style_context_apply(&surface->impl.style, overlay);
+            apply_overlay_styles(surface, overlay);
         }
         uint64_t child = wui_tk_widget_animate_style(overlay, surface->impl.now_ms);
         if (child && (!next || child < next)) {
@@ -458,7 +475,7 @@ static void prepare_overlays(wui_tk_surface *surface) {
     for (size_t i = surface->impl.overlay_count; i > 0u; i--) {
         wui_tk_widget *overlay = surface->impl.overlays[i - 1u];
         wui_tk_widget_prepare(overlay);
-        wui_tk_style_context_apply(&surface->impl.style, overlay);
+        apply_overlay_styles(surface, overlay);
     }
 }
 
@@ -473,14 +490,17 @@ static void invalidate_text(wui_tk_surface *surface) {
     wui_tk_surface_request_frame(surface);
 }
 
-/* A font epoch change can change every text measurement, so it restyles the whole surface:
- * the new style generation re-measures every widget and refreshes the font-dependent state
- * that widgets compute in their style_changed callbacks. */
+/* A layout epoch change can change every text measurement, so it restyles the whole
+ * surface: the new style generation re-measures every widget and refreshes the
+ * font-dependent state that widgets compute in their style_changed callbacks. The full font
+ * epoch also changes on device pixel ratio switches and glyph atlas changes, which surfaces
+ * that share a session at different ratios cause on every frame. */
 static void sync_font_epoch(wui_tk_surface *surface) {
-    uint64_t epoch = 0u;
-    if (!surface->impl.fonts ||
-        wui_tk_font_get_epoch(surface->impl.fonts, &epoch) != WUI_TK_OK ||
-        epoch == surface->impl.font_epoch) {
+    if (!surface->impl.fonts) {
+        return;
+    }
+    uint64_t epoch = wui_tk_ui_font_epoch(surface->impl.fonts);
+    if (epoch == surface->impl.font_epoch) {
         return;
     }
     surface->impl.font_epoch = epoch;
@@ -592,10 +612,7 @@ void wui_tk_surface_set_fonts(wui_tk_surface *surface, wui_tk_font_session *font
         return;
     }
     surface->impl.fonts = fonts;
-    surface->impl.font_epoch = 0u;
-    if (fonts) {
-        (void)wui_tk_font_get_epoch(fonts, &surface->impl.font_epoch);
-    }
+    surface->impl.font_epoch = wui_tk_ui_font_epoch(fonts);
     invalidate_text(surface);
 }
 

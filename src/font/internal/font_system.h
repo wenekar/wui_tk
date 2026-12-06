@@ -152,6 +152,11 @@ float wui_tk_font_system_get_dpr(const wui_tk_font_system *sys);
 /* Returns a monotonic epoch counter incremented whenever faces, DPR, or raster settings change. */
 uint64_t wui_tk_font_system_epoch(const wui_tk_font_system *sys);
 
+/* Returns a monotonic counter incremented whenever a change of faces, family chains, system
+ * fallback, hinting, or antialiasing can change text measurement at a fixed device pixel
+ * ratio. Device pixel ratio switches and atlas growth and reclaims leave it unchanged. */
+uint64_t wui_tk_font_system_layout_epoch(const wui_tk_font_system *sys);
+
 /* Updates the rasterizer hinting policy and invalidates cached glyphs when the policy changes. */
 void wui_tk_font_set_hint_style(wui_tk_font_system *sys, wui_tk_font_hint_style hint);
 

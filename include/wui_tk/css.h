@@ -144,8 +144,8 @@ typedef struct wui_tk_css_scale_ctx {
     float dpi_scale;
     float cell_w;
     float cell_h;
-    /* Font size in physical pixels of retained widget text whose CSS does not set font-size,
-     * and the base of em, rem, and percentage font sizes. 0 or less selects
+    /* Font size in physical pixels of retained widget text whose CSS and ancestors do not
+     * set font-size, which rem font sizes scale. 0 or less selects
      * WUI_TK_CSS_DEFAULT_FONT_SIZE logical pixels at dpi_scale. */
     float font_size;
 } wui_tk_css_scale_ctx;

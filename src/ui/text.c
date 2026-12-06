@@ -3,6 +3,7 @@
 
 #include "ui_internal.h"
 
+#include "font/spi/text.h"
 #include "wui_tk/unicode.h"
 
 #include <math.h>
@@ -11,12 +12,7 @@
 #define ELLIPSIS "\xE2\x80\xA6"
 
 static uint64_t key_mix(uint64_t h, const void *data, size_t len) {
-    const unsigned char *p = (const unsigned char *)data;
-    for (size_t i = 0u; i < len; i++) {
-        h ^= p[i];
-        h *= UINT64_C(1099511628211);
-    }
-    return h;
+    return wui_tk_fnv1a64_bytes((const uint8_t *)data, len, h);
 }
 
 static float dpi_of(const wui_tk_css_scale_ctx *scale) {
@@ -28,18 +24,22 @@ static float base_size(const wui_tk_css_scale_ctx *scale) {
     return (isfinite(size) && size > 0.0f) ? size : WUI_TK_CSS_DEFAULT_FONT_SIZE * dpi_of(scale);
 }
 
-/* Font-size em, rem, and percentages resolve against the scale's base font size rather than
- * the cell height that other lengths use, so that a relative size scales the base text. */
-static float font_size_of(wui_tk_css_value v, const wui_tk_css_scale_ctx *scale) {
+/* Resolves font-size v: em and percentages scale parent, the font size of the parent element,
+ * and rem scales the base font size of the scale context instead of the cell height that
+ * other lengths use. The style pass computes em and percentage sizes of widget styles
+ * (src/ui/style_context.c), so only part styles reach this function with them. */
+static float font_size_of(wui_tk_css_value v, float parent, const wui_tk_css_scale_ctx *scale) {
     float base = base_size(scale);
-    float size = base;
+    float size = parent;
     switch (v.unit) {
     case WUI_TK_CSS_UNIT_EM:
+        size = v.val * parent;
+        break;
     case WUI_TK_CSS_UNIT_REM:
         size = v.val * base;
         break;
     case WUI_TK_CSS_UNIT_PERCENT:
-        size = v.val * base / 100.0f;
+        size = v.val * parent / 100.0f;
         break;
     case WUI_TK_CSS_UNIT_PX:
     case WUI_TK_CSS_UNIT_CH:
@@ -49,7 +49,7 @@ static float font_size_of(wui_tk_css_value v, const wui_tk_css_scale_ctx *scale)
         break;
     }
     if (!isfinite(size) || size < 1.0f) {
-        return size > 0.0f ? 1.0f : base;
+        return size > 0.0f ? 1.0f : parent;
     }
     return size > WUI_TK_SCENE_TEXT_MAX_SIZE_PX ? WUI_TK_SCENE_TEXT_MAX_SIZE_PX : size;
 }
@@ -111,12 +111,24 @@ void wui_tk_ui_font_resolve(
     }
 
     float dpi = dpi_of(scale);
-    const wui_tk_css_style *src = font_source(style, inherit, WUI_TK_CSS_HAS_FONT_SIZE);
-    float size = src ? font_size_of(src->font_size, scale) : base_size(scale);
-    src = font_source(style, inherit, WUI_TK_CSS_HAS_FONT_WEIGHT);
-    int32_t weight = src ? src->font_weight
-                         : ((flags & WUI_TK_UI_FONT_BOLD) != 0u ? 700 : 400);
-    src = font_source(style, inherit, WUI_TK_CSS_HAS_FONT_STYLE);
+    float size = base_size(scale);
+    if (inherit && (inherit->has_flags & WUI_TK_CSS_HAS_FONT_SIZE) != 0u) {
+        size = font_size_of(inherit->font_size, size, scale);
+    }
+    if (style && (style->has_flags & WUI_TK_CSS_HAS_FONT_SIZE) != 0u) {
+        size = font_size_of(style->font_size, size, scale);
+    }
+    /* Built-in bold, such as the title of the selected tab, yields only to a weight that
+     * style itself sets, not to one that it inherits. */
+    int32_t weight = 400;
+    if (style && (style->has_flags & WUI_TK_CSS_HAS_FONT_WEIGHT) != 0u) {
+        weight = style->font_weight;
+    } else if ((flags & WUI_TK_UI_FONT_BOLD) != 0u) {
+        weight = 700;
+    } else if (inherit && (inherit->has_flags & WUI_TK_CSS_HAS_FONT_WEIGHT) != 0u) {
+        weight = inherit->font_weight;
+    }
+    const wui_tk_css_style *src = font_source(style, inherit, WUI_TK_CSS_HAS_FONT_STYLE);
     bool italic = src && src->font_style != WUI_TK_CSS_FONT_NORMAL;
     src = font_source(style, inherit, WUI_TK_CSS_HAS_FONT_FAMILY);
     const char *family = (src && src->font_family[0]) ? src->font_family : NULL;
@@ -162,8 +174,7 @@ void wui_tk_ui_font_resolve(
          * the line starts. */
         line_h++;
     }
-    uint64_t epoch = 0u;
-    (void)wui_tk_font_get_epoch(session, &epoch);
+    uint64_t epoch = wui_tk_ui_font_epoch(session);
 
     afont->session = session;
     afont->style = text;
@@ -185,6 +196,14 @@ void wui_tk_ui_font_resolve(
         key = key_mix(key, family, strlen(family));
     }
     afont->key = key;
+}
+
+uint64_t wui_tk_ui_font_epoch(const wui_tk_font_session *session) {
+    uint64_t epoch = 0u;
+    if (session) {
+        (void)wui_tk_font_get_layout_epoch(session, &epoch);
+    }
+    return epoch;
 }
 
 wui_tk_font_session *wui_tk_widget_fonts(const wui_tk_widget *widget) {

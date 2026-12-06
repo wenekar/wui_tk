@@ -819,7 +819,8 @@ WUI_TK_EXPORT bool wui_tk_paint_text(wui_tk_paint_context *paint, wui_tk_rect2i 
  * CSS font properties. Measure the text with the font style that
  * wui_tk_widget_get_font_style() writes. Returns true when the text is recorded or there is
  * nothing to record (empty text, empty local, or a transparent color), and false when paint
- * is NULL or the scene fails to record the text. */
+ * is NULL, text.data is NULL with a nonzero text.len, or the scene fails to record the
+ * text. */
 WUI_TK_EXPORT bool wui_tk_paint_text_run(
     wui_tk_paint_context *paint,
     wui_tk_rect2i local,
@@ -968,16 +969,16 @@ WUI_TK_EXPORT wui_tk_css_style wui_tk_widget_part_style(
 WUI_TK_EXPORT const wui_tk_css_style *wui_tk_widget_resolved_style(
     const struct wui_tk_widget *widget);
 
-/* Writes to astyle the font text style that text of widget with the CSS font properties of
- * style uses, as wui_tk_paint_text_run() draws it, and its line height in physical pixels to
- * aline_height_px when non-NULL. The resolved style of widget supplies the font properties
- * that style does not set, and NULL style selects that widget style. Pass astyle with the
- * font session of the widget's surface (wui_tk_surface_fonts()) to the measurement helpers of
- * wui_tk/font.h. astyle->family borrows the font-family string of style, or of the widget
- * style when style does not set font-family; it stays valid while that style is unchanged,
- * and the widget style changes in the style pass of the surface. Call on the UI thread after
- * the surface has resolved the widget style, such as in a measure, layout, or paint
- * callback.
+/* Writes to astyle the font style that wui_tk_paint_text_run() uses for widget with the CSS
+ * font properties of style, and writes the line height in physical pixels to
+ * aline_height_px when it is non-NULL. The resolved style of widget supplies the font
+ * properties that style does not set, and NULL style selects that widget style. Pass astyle
+ * with the font session of the widget's surface (wui_tk_surface_fonts()) to the measurement
+ * helpers of wui_tk/font.h. astyle->family borrows the font-family string of style, or of
+ * the widget style when style does not set font-family; it stays valid while that style is
+ * unchanged, and the widget style changes in the style pass of the surface. Call on the UI
+ * thread after the surface has resolved the widget style, such as in a measure, layout, or
+ * paint callback.
  * Errors: WUI_TK_ERR_INVALID_ARG when widget or astyle is NULL; WUI_TK_ERR_UNSUPPORTED when
  * widget is not attached to a surface with a font session, so its text uses cell metrics. On
  * failure, *astyle and *aline_height_px are zeroed. */
@@ -1101,6 +1102,10 @@ typedef struct wui_tk_widget_impl {
     char *owned_tag;
     const char *debug_key;
     uint64_t style_generation;
+    /* Widget whose font properties a widget without a parent, such as an overlay, inherits;
+     * NULL selects the root of the surface. */
+    const struct wui_tk_widget *style_owner;
+    uint64_t inherited_font_key;
     wui_tk_part_slot *part_slots;
     uint64_t deadline;
     size_t child_count;
@@ -1459,18 +1464,30 @@ WUI_TK_EXPORT void wui_tk_surface_set_theme(
  * with the CSS font-family, font-size, font-weight, font-style, and line-height of their
  * styles; without one, they measure with the cell metrics of the scale context
  * (wui_tk_surface_set_scale()) and draw cell-grid text (WUI_TK_OP_GRID_TEXT). A session
- * change and every later change of the session font epoch (wui_tk_font_get_epoch()) restyle,
- * measure, lay out, and paint the root and every overlay again in the next frame. Keep fonts
- * alive until the surface is finished or the session is detached, and render the scenes of
- * surface with a renderer of the same session. Each frame, call
- * wui_tk_font_begin_frame(fonts, dpr) before wui_tk_surface_tick() and
+ * change, and every later change of fonts that can change text measurement (settings,
+ * attached faces, or system fallback faces), restyle, measure, lay out, and paint the root
+ * and every overlay again in the next frame. Device pixel ratio switches and glyph atlas
+ * changes, which also change the font epoch (wui_tk_font_get_epoch()), do not, so the
+ * surfaces of windows with different device pixel ratios can share fonts. Keep fonts alive
+ * until the surface is finished or the session is detached, and render the scenes of surface
+ * with a renderer of the same session. Each frame, call wui_tk_font_begin_frame(fonts, dpr)
+ * with the device pixel ratio of the window of surface before wui_tk_surface_tick() and
  * wui_tk_surface_build_scene(), and render another frame when wui_tk_font_needs_frame(fonts)
  * returns true after presenting. Call on the UI thread. Accepts NULL surface as a no-op. */
 WUI_TK_EXPORT void wui_tk_surface_set_fonts(struct wui_tk_surface *surface, wui_tk_font_session *fonts);
 /* Returns the font session borrowed by surface, or NULL when surface is NULL or has no font
  * session attached. */
 WUI_TK_EXPORT wui_tk_font_session *wui_tk_surface_fonts(const struct wui_tk_surface *surface);
+/* Sets the scale context that resolves the CSS lengths and the default font size of the
+ * widgets of surface, and restyles and measures the widgets again when the context changes. A
+ * dpi_scale, cell_w, or cell_h that is not a positive finite number keeps the current
+ * value. A font_size that is not a positive finite number selects
+ * WUI_TK_CSS_DEFAULT_FONT_SIZE logical pixels at dpi_scale. Accepts NULL surface as a
+ * no-op. */
 WUI_TK_EXPORT void wui_tk_surface_set_scale(struct wui_tk_surface *surface, wui_tk_css_scale_ctx scale);
+/* Returns the scale context of surface, with the values of wui_tk_css_scale_default() for
+ * values that are not positive; font_size is 0 when the default font size applies. Returns a
+ * zeroed scale context when surface is NULL. */
 WUI_TK_EXPORT wui_tk_css_scale_ctx wui_tk_surface_scale(const struct wui_tk_surface *surface);
 WUI_TK_EXPORT void wui_tk_surface_resize(struct wui_tk_surface *surface, wui_tk_vec2i viewport);
 WUI_TK_EXPORT wui_tk_vec2i wui_tk_surface_viewport(const struct wui_tk_surface *surface);

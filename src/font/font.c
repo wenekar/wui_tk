@@ -661,6 +661,13 @@ wui_tk_size_bucket *wui_tk_font_ensure_bucket_locked(wui_tk_font_system *sys, ui
 
     uint32_t primary_idx = chain_primary_source(sys, role);
     if (primary_idx == 0u || primary_idx > sys->source_count) {
+        /* A chain without faces draws its text with system fallback faces, so the face that
+         * serves the capital H supplies the vertical metrics. The built-in 5x7 metrics
+         * would give lines that are shorter than the glyphs of that face. Resolving the face
+         * can add a source but leaves the buckets of every chain in place. */
+        primary_idx = wui_tk_font_resolve_source_locked(sys, role, (uint32_t)'H', 0u);
+    }
+    if (primary_idx == 0u || primary_idx > sys->source_count) {
         wui_tk_font5x7_metrics(bucket->scaled_size_px, sys->dpr, &bucket->metrics);
         bucket->primary_baseline = bucket->metrics.baseline_px;
         bucket->cap_top_offset = bucket->metrics.baseline_px - bucket->metrics.cap_height_px;
@@ -2197,6 +2204,7 @@ void wui_tk_font_system_clear(wui_tk_font_system *sys) {
     wui_tk_atlas_reset(&sys->atlas);
     sys->epoch++;
     sys->shape_epoch++;
+    sys->layout_epoch++;
     wui_tk_font_mutex_unlock(&sys->mutex);
 }
 
@@ -2224,6 +2232,10 @@ uint64_t wui_tk_font_system_epoch(const wui_tk_font_system *sys) {
     return sys ? sys->epoch : 0u;
 }
 
+uint64_t wui_tk_font_system_layout_epoch(const wui_tk_font_system *sys) {
+    return sys ? sys->layout_epoch : 0u;
+}
+
 void wui_tk_font_set_hint_style(wui_tk_font_system *sys, wui_tk_font_hint_style hint) {
     if (!sys) {
         return;
@@ -2235,6 +2247,8 @@ void wui_tk_font_set_hint_style(wui_tk_font_system *sys, wui_tk_font_hint_style 
         font_clear_all_buckets_locked(sys);
         wui_tk_atlas_reset(&sys->atlas);
         sys->epoch++;
+        /* Hinting rounds glyph advances, which text measurement sums. */
+        sys->layout_epoch++;
     }
     wui_tk_font_mutex_unlock(&sys->mutex);
 }
@@ -2250,6 +2264,8 @@ void wui_tk_font_set_aa_mode(wui_tk_font_system *sys, wui_tk_font_aa_mode aa) {
         font_clear_all_buckets_locked(sys);
         wui_tk_atlas_reset(&sys->atlas);
         sys->epoch++;
+        /* The antialiasing mode selects the hinting target, which can round advances. */
+        sys->layout_epoch++;
     }
     wui_tk_font_mutex_unlock(&sys->mutex);
 }
@@ -2356,6 +2372,7 @@ static wui_tk_status font_register_blob_locked(
     font_clear_fallback_misses_locked(sys);
     sys->epoch++;
     sys->shape_epoch++;
+    sys->layout_epoch++;
 
     if (out_face) {
         out_face->index = src->slot_index;
@@ -2440,6 +2457,7 @@ wui_tk_status wui_tk_font_enable_system_fallback(wui_tk_font_system *sys, uint32
     sys->roles[role].system_fallback_weight = weight > 0u ? weight : 400u;
     sys->epoch++;
     sys->shape_epoch++;
+    sys->layout_epoch++;
     wui_tk_font_mutex_unlock(&sys->mutex);
     return WUI_TK_OK;
 }
@@ -2504,6 +2522,7 @@ void wui_tk_font_reset_family_chains(wui_tk_font_system *sys) {
     if (any_live) {
         font_dyn_chains_reset_locked(sys);
         sys->epoch++;
+        sys->layout_epoch++;
     }
     /* The platform family set that a recorded system fallback miss queried has changed. */
     font_clear_fallback_misses_locked(sys);
@@ -4556,6 +4575,7 @@ bool wui_tk_font_discard_missing_glyphs(wui_tk_font_system *sys) {
     if (discarded) {
         sys->epoch++;
         sys->shape_epoch++;
+        sys->layout_epoch++;
     }
     wui_tk_font_mutex_unlock(&sys->mutex);
     return discarded;

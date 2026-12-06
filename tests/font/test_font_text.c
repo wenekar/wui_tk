@@ -1206,8 +1206,56 @@ static void test_shape_arena_desc_and_calibration(void) {
     printf("test_font_text: desc shaping with line height and atlas-free calibration OK\n");
 }
 
+/* A role without attached faces takes its line metrics from the system fallback face that
+ * draws the capital H, which equal the metrics of that face attached to the role, instead of
+ * the shorter built-in 5x7 metrics. Skips when no system face serves the letter. */
+static void test_empty_role_fallback_metrics(void) {
+    wui_tk_font_session *bare = NULL;
+    assert(wui_tk_font_new_session(&bare) == WUI_TK_OK);
+    wui_tk_font_begin_frame(bare, 1.0f);
+    const wui_tk_font_text_style style = { .size_px = 13.0f };
+    wui_tk_font_text_metrics fallback;
+    assert(wui_tk_font_get_text_metrics(bare, &style, &fallback) == WUI_TK_OK);
+
+    wui_tk_font_system *sys = wui_tk_font_shared_system(bare);
+    assert(sys != NULL);
+    char path[4096] = {0};
+    long face_index = 0;
+    wui_tk_font_mutex_lock(&sys->mutex);
+    uint32_t idx = wui_tk_font_resolve_source_locked(sys, WUI_TK_FONT_REGULAR, (uint32_t)'H', 0u);
+    if (idx > 0u) {
+        const wui_tk_font_source *src = source_at(sys, idx);
+        if (src->blob && src->blob->path && strlen(src->blob->path) < sizeof(path)) {
+            memcpy(path, src->blob->path, strlen(src->blob->path) + 1u);
+            face_index = (long)src->face_index;
+        }
+    }
+    wui_tk_font_mutex_unlock(&sys->mutex);
+    if (path[0] == '\0') {
+        printf("test_font_text: no system face serves 'H'; skipping empty role metrics\n");
+        wui_tk_font_done_session(bare);
+        return;
+    }
+
+    wui_tk_font_session *attached = NULL;
+    assert(wui_tk_font_new_session(&attached) == WUI_TK_OK);
+    const wui_tk_font_attach_args args = { .face_index = face_index, .role = WUI_TK_FONT_REGULAR };
+    assert(wui_tk_font_attach_file(attached, path, &args) == WUI_TK_OK);
+    wui_tk_font_begin_frame(attached, 1.0f);
+    wui_tk_font_text_metrics face;
+    assert(wui_tk_font_get_text_metrics(attached, &style, &face) == WUI_TK_OK);
+    assert(fabsf(fallback.ascent_px - face.ascent_px) < 1e-3f);
+    assert(fabsf(fallback.descent_px - face.descent_px) < 1e-3f);
+    assert(fabsf(fallback.line_height_px - face.line_height_px) < 1e-3f);
+    assert(fabsf(fallback.baseline_px - face.baseline_px) < 1e-3f);
+    assert(fabsf(fallback.cap_center_px - face.cap_center_px) < 1e-3f);
+    wui_tk_font_done_session(attached);
+    wui_tk_font_done_session(bare);
+}
+
 int main(void) {
     test_validation();
+    test_empty_role_fallback_metrics();
     test_shape_arena_desc_and_calibration();
     test_family_key_quoting();
     test_slot_recycling_with_fixtures();

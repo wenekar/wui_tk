@@ -31,11 +31,17 @@ typedef struct tb_fonts {
     wui_tk_ui_font bold;
 } tb_fonts;
 
-/* Resolves the fonts of tab text from the .tab part, with the tab bar style supplying the
- * font properties that the part does not set. Selected and dragged tab titles are bold. */
-static void tb_fonts_of(const wui_tk_tabbar *tb, const wui_tk_css_style *tab, tb_fonts *out) {
+/* Resolves the fonts of tab text from the .tab part and of selected and dragged tab titles
+ * from the active tab part, with the tab bar style supplying the font properties that a part
+ * does not set. Selected and dragged tab titles are bold unless the active tab part sets
+ * font-weight. */
+static void tb_fonts_of(
+    const wui_tk_tabbar *tb,
+    const wui_tk_css_style *tab,
+    const wui_tk_css_style *active,
+    tb_fonts *out) {
     wui_tk_widget_font(&tb->widget, tab, 0u, &out->plain);
-    wui_tk_widget_font(&tb->widget, tab, WUI_TK_UI_FONT_BOLD, &out->bold);
+    wui_tk_widget_font(&tb->widget, active, WUI_TK_UI_FONT_BOLD, &out->bold);
 }
 
 /* Records label fitted to max_w, ending in an ellipsis when it does not fit, with its line
@@ -130,8 +136,6 @@ bool wui_tk_tabbar_build_drag_scene(
     if (l.height <= 0) {
         return false;
     }
-    tb_fonts fonts;
-    tb_fonts_of(tb, base.idle, &fonts);
     int32_t span_x = 0, span_w = 0;
     if (!tb_tab_span(tb, &l, tb->state.n_tabs, tb->state.size.x, index, &span_x, &span_w)) {
         return false;
@@ -147,6 +151,8 @@ bool wui_tk_tabbar_build_drag_scene(
         tb_style_ptr(tb, p->tab_active, WUI_TK_CSS_PSEUDO_NONE, &active_fb);
     const wui_tk_css_style *close = base.close;
     const wui_tk_css_style *card = base.card;
+    tb_fonts fonts;
+    tb_fonts_of(tb, base.idle, active, &fonts);
 
     bool has_preview = preview_image && preview_image->pixels &&
                        preview_image->size.x > 0 && preview_image->size.y > 0;
@@ -305,7 +311,7 @@ bool tb_scene_emit(
     }
 
     tb_fonts fonts;
-    tb_fonts_of(tb, idle, &fonts);
+    tb_fonts_of(tb, idle, active, &fonts);
     bool dragging = (tb->state.drag_state == WUI_TK_TAB_DRAG_REORDER ||
                      tb->state.drag_state == WUI_TK_TAB_DRAG_DETACH);
     int32_t drag_idx = dragging ? tb->state.drag_tab : -1;

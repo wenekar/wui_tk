@@ -228,12 +228,7 @@ static inline uint64_t list_ctx_gen(const wui_tk_widget *w) {
 }
 
 static uint64_t list_font_epoch(const wui_tk_widget *w) {
-    uint64_t epoch = 0u;
-    wui_tk_font_session *fonts = wui_tk_widget_fonts(w);
-    if (fonts) {
-        (void)wui_tk_font_get_epoch(fonts, &epoch);
-    }
-    return epoch;
+    return wui_tk_ui_font_epoch(wui_tk_widget_fonts(w));
 }
 
 static void list_paint_cache_clear(const wui_tk_list *l) {

@@ -36,6 +36,14 @@ static inline bool wui_tk_css_scale_eq(const wui_tk_css_scale_ctx *a, const wui_
  * invalidates its measurement. */
 void wui_tk_style_context_touch(wui_tk_style_context *context);
 
+/* Resolves the styles of root and its subtree like wui_tk_style_context_apply(). root, which
+ * has no parent, inherits the font properties of font_parent (NULL inherits none), and a
+ * change of those properties restyles the subtree. */
+void wui_tk_style_context_apply_inherit(
+    wui_tk_style_context *context,
+    struct wui_tk_widget *root,
+    const wui_tk_css_style *font_parent);
+
 /* Style & part-cache internal helpers (src/ui/css.c, src/ui/style_context.c). */
 /* Returns true when sheet has any rule whose target part matches element and
    tests at least one bit in pseudo_mask. */
@@ -120,7 +128,9 @@ int32_t wui_tk_widget_hairline_width(const struct wui_tk_widget *widget);
 
 /* Flags of wui_tk_ui_font_resolve(). */
 enum {
-    /* Selects weight 700 when CSS does not set font-weight, and bold cell-grid text. */
+    /* Selects bold cell-grid text, and weight 700 unless the style passed to
+     * wui_tk_ui_font_resolve() sets font-weight itself; a weight that the inherit style
+     * supplies does not override it. */
     WUI_TK_UI_FONT_BOLD = 1u << 0,
     /* Selects the faces of WUI_TK_FONT_ICON for text without a CSS font-family. */
     WUI_TK_UI_FONT_ICON = 1u << 1
@@ -193,6 +203,10 @@ bool wui_tk_ui_text_draw(
     wui_tk_str text);
 /* Returns the font session of the surface that widget is attached to, or NULL. */
 wui_tk_font_session *wui_tk_widget_fonts(const struct wui_tk_widget *widget);
+/* Returns the layout epoch of session (wui_tk_font_get_layout_epoch()), or 0 when session is
+ * NULL. The value changes when text measurement can change, and device pixel ratio switches
+ * and glyph atlas changes leave it unchanged. */
+uint64_t wui_tk_ui_font_epoch(const wui_tk_font_session *session);
 
 /* Scene painting internal entry point (src/ui/paint.c). */
 bool wui_tk_widget_append_scene(const struct wui_tk_widget *root, wui_tk_scene *scene);

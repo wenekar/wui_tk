@@ -449,6 +449,8 @@ bool wui_tk_dropdown_init(wui_tk_dropdown *d) {
     wui_tk_widget_set_action_handler(&d->button.widget, button_action, d);
     wui_tk_widget_add_child(&d->widget, &d->button.widget);
     wui_tk_widget_init(&d->layer, &LAYER_OPS, d);
+    /* The popup opens as an overlay without a parent, and its text matches the caption. */
+    d->layer.impl.style_owner = &d->widget;
     wui_tk_widget_set_hidden(&d->layer, true);
     wui_tk_widget_set_modal(&d->layer, true);
     wui_tk_widget_set_action_handler(&d->layer, popup_action, d);

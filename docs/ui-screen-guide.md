@@ -150,7 +150,7 @@ The stylesheet parser supports a subset of CSS including `:root` custom properti
 .panel { background: var(--surface, #1e1e2e); border-color: var(--accent); }
 ```
 
-Set the screen font with CSS on the root widget class. The font properties inherit, so built-in widgets below the root draw their text in that font unless a rule for a widget or part sets its own:
+Set the screen font with CSS on the root widget class. The font properties inherit, so built-in widgets below the root, overlays such as command palettes, and dropdown popups draw their text in that font unless a rule for a widget or part sets its own:
 
 ```css
 .example { font-family: "Inter", system-ui, sans-serif; font-size: 13px; }

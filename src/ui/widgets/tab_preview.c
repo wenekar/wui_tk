@@ -58,9 +58,10 @@ static wui_tk_tab_preview *preview_of(const wui_tk_widget *widget) {
     return WUI_TK_CONTAINER_OF((wui_tk_widget *)widget, wui_tk_tab_preview, widget);
 }
 
-/* Resolves the bold font of the preview title: the .tab-preview-title part, with the preview
- * style supplying the font properties that the part does not set. Pass the storage of the
- * part style in fallback, which the font borrows from. */
+/* Resolves the font of the preview title: the .tab-preview-title part, with the preview
+ * style supplying the font properties that the part does not set, in bold unless the part
+ * sets font-weight. Pass the storage of the part style in fallback, which the font borrows
+ * from. */
 static void title_font(
     const wui_tk_widget *widget,
     wui_tk_css_style *fallback,
