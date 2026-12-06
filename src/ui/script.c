@@ -1200,6 +1200,7 @@ static const wui_tk_widget *script_find_via_debug_selector(
 static bool runner_resolve_surface_target(
     wui_tk_surface *surface,
     wui_tk_str name,
+    bool reveal,
     wui_tk_script_target *out_target) {
     if (!surface || wui_tk_str_is_empty(name)) {
         return false;
@@ -1235,9 +1236,11 @@ static bool runner_resolve_surface_target(
     if (!hit) {
         return false;
     }
-    /* Scroll the target into view first, as WebDriver does before it clicks an element, so
-       that the command acts on the on-screen rectangle. */
-    (void)wui_tk_widget_scroll_into_view((wui_tk_widget *)hit);
+    /* A pointer command scrolls its target into view first, as WebDriver does before it
+       clicks an element, so that it acts on the on-screen rectangle. */
+    if (reveal) {
+        (void)wui_tk_widget_scroll_into_view((wui_tk_widget *)hit);
+    }
     wui_tk_rect2i b = wui_tk_widget_bounds(hit);
     out_target->rect = wui_tk_rect2f_make(
         (float)b.x, (float)b.y, (float)b.width, (float)b.height);
@@ -1252,7 +1255,12 @@ static bool runner_lookup_target(
     wui_tk_surface *surface,
     const wui_tk_script_host *host,
     wui_tk_str name,
-    wui_tk_script_target *out_target) {
+    bool reveal,
+    wui_tk_script_target *out_target,
+    bool *aon_surface) {
+    if (aon_surface) {
+        *aon_surface = false;
+    }
     memset(out_target, 0, sizeof(*out_target));
     out_target->enabled = 1u;
     if (host && host->resolve_target_ex &&
@@ -1266,7 +1274,30 @@ static bool runner_lookup_target(
         return true;
     }
     memset(out_target, 0, sizeof(*out_target));
-    return runner_resolve_surface_target(surface, name, out_target);
+    bool found = runner_resolve_surface_target(surface, name, reveal, out_target);
+    if (aon_surface) {
+        *aon_surface = found;
+    }
+    return found;
+}
+
+/* Aims a drag-target destination again after the press, scrolling it into view as
+   Playwright's dragTo does, so that a drag reaches a destination that does not fit in a
+   scroll container's viewport together with its source. Revealing the destination before
+   the press would move the source away from the aimed point. A destination that the
+   lookup no longer finds keeps the point aimed before the press. */
+static void runner_reaim_drop(wui_tk_script_runner *runner, wui_tk_surface *surface) {
+    wui_tk_script_cmd *aimed = &runner->aimed_cmd;
+    if (!runner->is_aimed || wui_tk_str_is_empty(aimed->target2) ||
+        runner->next_index >= runner->script->count) {
+        return;
+    }
+    const wui_tk_script_cmd *cmd = &runner->script->commands[runner->next_index];
+    wui_tk_script_target to = { 0 };
+    if (runner_resolve_surface_target(surface, aimed->target2, true, &to) && to.enabled) {
+        aimed->x2 = to.rect.x + to.rect.width * cmd->x2;
+        aimed->y2 = to.rect.y + to.rect.height * cmd->y2;
+    }
 }
 
 static void runner_dispatch_drop_files(
@@ -1366,8 +1397,12 @@ wui_tk_script_run_status wui_tk_script_runner_step(
         wui_tk_script_target from = {0};
         wui_tk_script_target to = {0};
         bool drag = (kind == WUI_TK_SCRIPT_DRAG_TARGET);
-        bool ok_from = runner_lookup_target(surface, host, cmd->target, &from);
-        bool ok_to = drag ? runner_lookup_target(surface, host, cmd->target2, &to) : true;
+        bool to_surface = false;
+        bool ok_from = runner_lookup_target(
+            surface, host, cmd->target, kind != WUI_TK_SCRIPT_WAIT_TARGET, &from, NULL);
+        bool ok_to = drag
+            ? runner_lookup_target(surface, host, cmd->target2, false, &to, &to_surface)
+            : true;
         if (!ok_from || !from.enabled || (drag && (!ok_to || !to.enabled))) {
             if (now_seconds - runner->wait_start_sec <= cmd->seconds) {
                 return WUI_TK_SCRIPT_RUNNING;
@@ -1403,6 +1438,11 @@ wui_tk_script_run_status wui_tk_script_runner_step(
         if (drag) {
             runner->aimed_cmd.x2 = to.rect.x + to.rect.width * cmd->x2;
             runner->aimed_cmd.y2 = to.rect.y + to.rect.height * cmd->y2;
+            /* Only a surface-resolved destination is aimed again after the press; a
+               host-resolved one keeps the rectangle that the host reported. */
+            if (!to_surface) {
+                runner->aimed_cmd.target2 = (wui_tk_str){ 0 };
+            }
         }
         runner->aimed_viewport = from.viewport;
         runner->is_aimed = 1u;
@@ -1562,6 +1602,7 @@ wui_tk_script_run_status wui_tk_script_runner_step(
             runner_dispatch_event(surface, host, &ev);
             runner->phase = 1;
         } else if (runner->phase == 1) {
+            runner_reaim_drop(runner, surface);
             runner->mouse_pos = wui_tk_vec2f_make(cmd->x2, cmd->y2);
             pe.pos = runner_pos_i(runner->mouse_pos);
             pe.kind = WUI_TK_POINTER_MOTION;

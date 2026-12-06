@@ -1207,8 +1207,10 @@ WUI_TK_EXPORT wui_tk_rect2i wui_tk_widget_bounds(const struct wui_tk_widget *wid
 
 /* Returns the scroll offset of widget in pixels; x grows as the view moves right and y as it
  * moves down. A widget whose CSS overflow is auto or scroll on an axis moves its children by
- * the negated offset on that axis; every other axis and widget reports 0. Returns {0, 0}
- * for NULL. */
+ * the negated offset on that axis; every other axis and widget reports 0. Until widget is
+ * styled on a surface, and while a restyle of widget is pending, its scrolling axes are
+ * unknown, so an offset requested through wui_tk_widget_set_scroll_offset() reads back
+ * unchanged until the next layout clamps it. Returns {0, 0} for NULL. */
 WUI_TK_EXPORT wui_tk_vec2i wui_tk_widget_scroll_offset(const struct wui_tk_widget *widget);
 
 /* Sets the scroll offset of widget in pixels, clamping each axis to [0, content size minus

@@ -171,7 +171,7 @@ A widget clips its children to its padding box (the bounds inside the border) on
 
 On a scrolling axis, the container measures its children without the viewport limit and lays them out over the content extent: the larger of the viewport and the natural size of the children plus the container padding. A label inside `overflow-x: auto` therefore keeps its explicit lines unwrapped, while a percentage size on the scrolling axis still resolves against the viewport. Each scroll container keeps its own scroll offset, initially zero, and after every layout clamps it to [0, content extent − viewport] on each scrolling axis, so content that shrinks keeps a valid view. Children move by the negated offset; the container's own background and border do not move.
 
-`wui_tk_widget_bounds()` of a descendant returns its on-screen surface rectangle with every ancestor's scroll offset applied. Hit testing, focus rings, input method caret rectangles, accessibility bounds, script targets (`wui_tk/script.h`), dropdown popups anchored to a scrolled widget, and drag-and-drop targets use these bounds without application arithmetic. A script command that names a target scrolls the target into view first, as WebDriver does before it clicks an element.
+`wui_tk_widget_bounds()` of a descendant returns its on-screen surface rectangle with every ancestor's scroll offset applied. Hit testing, focus rings, input method caret rectangles, accessibility bounds, script targets (`wui_tk/script.h`), dropdown popups anchored to a scrolled widget, and drag-and-drop targets use these bounds without application arithmetic. A pointer script command that names a surface target scrolls the target into view first, as WebDriver does before it clicks an element. `drag-target` scrolls only its source into view before the press and scrolls its destination into view after the press, as Playwright's `dragTo` does, so a drag reaches a destination outside the viewport without moving the source away from the press point. `wait-target` does not scroll, and the runner does not scroll targets that the host resolves.
 
 Changing an offset translates the subtree by the difference and runs the `layout` callback of each moved custom widget at its new bounds; it neither measures nor lays out the rest of the tree, and it allocates nothing in steady state. Painting skips children that lie outside the viewport, so a list of a few thousand rows emits scene operations only for the visible rows, and the scope-based damage tracker repaints only the scrolled viewport and the scrollbars (`tests/ui/overflow_test.c`, `tests/ui/overflow_alloc_test.c`).
 
@@ -197,6 +197,7 @@ Pressing the primary button on a thumb captures the pointer for the drag, which 
 | Horizontal wheel (`wui_tk_pointer_is_horizontal_wheel()`) or Shift with a vertical wheel | Scrolls x |
 | Page Up and Page Down not consumed by a widget | Scrolls the innermost vertically scrolling ancestor of the key target (the focused widget) by one viewport |
 | Focus moving to a widget | Each scrolling ancestor scrolls the minimum distance that reveals the widget, innermost first |
+| Up, Down, Home, or End in a focused `wui_tk_list` | Reveals the newly selected row through every scrolling ancestor, including the list itself when its CSS makes it a scroll container |
 
 A wheel event first goes to the widget under the pointer and bubbles through its ancestors as for any pointer event. When no widget consumes it, the innermost scroll container under the pointer that can still move in the wheel direction scrolls, and the search chains outward to ancestors that can move; an open modal bounds the chain. A wheel line (`scroll_delta` 1.0, or `scroll_lines` 1 when `scroll_delta` is 0) scrolls three times the container's line height (`line-height`, or the UI cell height when unset). Fractional deltas from precise devices accumulate per container and axis. After a wheel scroll, the surface updates hover state for the content that moved under the resting pointer.
 
@@ -204,7 +205,7 @@ A wheel event first goes to the widget under the pointer and bubbles through its
 
 | Function or value | Contract |
 |---|---|
-| `wui_tk_widget_scroll_offset()` | Returns the offset in pixels (x right, y down); 0 on an axis that does not scroll |
+| `wui_tk_widget_scroll_offset()` | Returns the offset in pixels (x right, y down); 0 on an axis that does not scroll. Before the widget is styled on a surface, or while its restyle is pending, a requested offset reads back unchanged until the next layout clamps it |
 | `wui_tk_widget_set_scroll_offset()` | Clamps to the scroll range from the latest layout, moves the children, and requests paint; a widget whose layout is pending keeps the request until its next layout clamps it |
 | `wui_tk_widget_scroll_into_view()` | Reveals a widget through every scrolling ancestor, innermost first; waits for the next layout when layout is pending |
 | `WUI_TK_ACTION_SCROLL` | Emitted by the container through normal action bubbling when wheel input, scrollbar dragging or paging, or Page Up and Page Down move the offset; `pos` carries the new offset, and `id`, `index`, and `arg` are 0 |

@@ -258,11 +258,27 @@ static bool scroll_by_user(wui_tk_widget *widget, wui_tk_widget_scroll *st, wui_
     return true;
 }
 
+/* Zeroes the axes of offset on which widget does not scroll. Without a current style the
+   axes are unknown, so offset stays unchanged and the next layout drops an axis that does
+   not scroll. */
+static wui_tk_vec2i scrolling_axes_only(const wui_tk_widget *widget, wui_tk_vec2i offset) {
+    if (widget->impl.style_valid) {
+        uint8_t axes = wui_tk_widget_scroll_axes(widget);
+        if ((axes & WUI_TK_SCROLL_AXIS_X) == 0u) {
+            offset.x = 0;
+        }
+        if ((axes & WUI_TK_SCROLL_AXIS_Y) == 0u) {
+            offset.y = 0;
+        }
+    }
+    return offset;
+}
+
 wui_tk_vec2i wui_tk_widget_scroll_offset(const wui_tk_widget *widget) {
     if (!widget || !widget->impl.scroll) {
         return wui_tk_vec2i_make(0, 0);
     }
-    return widget->impl.scroll->offset;
+    return scrolling_axes_only(widget, widget->impl.scroll->offset);
 }
 
 wui_tk_status wui_tk_widget_set_scroll_offset(wui_tk_widget *widget, wui_tk_vec2i offset) {
@@ -276,18 +292,7 @@ wui_tk_status wui_tk_widget_set_scroll_offset(wui_tk_widget *widget, wui_tk_vec2
     if (!st) {
         return WUI_TK_ERR_OUT_OF_MEMORY;
     }
-    /* Before the first style pass the axes are unknown, so the next layout drops an offset
-       on an axis that does not scroll. */
-    if (widget->impl.style_valid) {
-        uint8_t axes = wui_tk_widget_scroll_axes(widget);
-        if ((axes & WUI_TK_SCROLL_AXIS_X) == 0u) {
-            offset.x = 0;
-        }
-        if ((axes & WUI_TK_SCROLL_AXIS_Y) == 0u) {
-            offset.y = 0;
-        }
-    }
-    (void)apply_offset(widget, st, offset);
+    (void)apply_offset(widget, st, scrolling_axes_only(widget, offset));
     return WUI_TK_OK;
 }
 

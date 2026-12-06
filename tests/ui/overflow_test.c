@@ -10,6 +10,7 @@
 #include "wui_tk/color.h"
 #include "wui_tk/damage.h"
 #include "wui_tk/scene.h"
+#include "wui_tk/script.h"
 #include "wui_tk/ui.h"
 #include "wui_tk/view.h"
 #include "wui_tk/widgets.h"
@@ -833,6 +834,194 @@ static void scrollview_unchanged_test(void) {
     wui_tk_css_sheet_clear(&sheet);
 }
 
+typedef struct script_trace {
+    wui_tk_surface *surface;
+    wui_tk_widget *pressed;
+    wui_tk_widget *moved_over;
+    int presses;
+    int motions;
+    int releases;
+} script_trace;
+
+/* Records the widget under each synthesized press and motion at the moment the runner
+   sends it, before the surface dispatches the event. */
+static void trace_event(void *userdata, const wui_tk_ui_event *event) {
+    script_trace *t = (script_trace *)userdata;
+    if (event->kind != WUI_TK_EVENT_POINTER) {
+        return;
+    }
+    const wui_tk_pointer_event *p = &event->data.pointer;
+    if (p->kind == WUI_TK_POINTER_PRESS) {
+        t->presses++;
+        t->pressed = wui_tk_surface_hit_test(t->surface, p->pos);
+    } else if (p->kind == WUI_TK_POINTER_MOTION) {
+        t->motions++;
+        t->moved_over = wui_tk_surface_hit_test(t->surface, p->pos);
+    } else if (p->kind == WUI_TK_POINTER_RELEASE) {
+        t->releases++;
+    }
+}
+
+static wui_tk_script_run_status run_script(wui_tk_surface *surface, const char *text, script_trace *trace) {
+    wui_tk_script script = { 0 };
+    assert(wui_tk_script_parse(wui_tk_cstr(text), &script, NULL) == WUI_TK_OK);
+    wui_tk_script_host host = { 0 };
+    host.userdata = trace;
+    host.on_event = trace_event;
+    wui_tk_script_runner runner = { 0 };
+    wui_tk_script_runner_init(&runner, &script);
+    wui_tk_script_run_status status = WUI_TK_SCRIPT_RUNNING;
+    for (int i = 0; i < 100 && status == WUI_TK_SCRIPT_RUNNING; i++) {
+        status = wui_tk_script_runner_step(&runner, surface, 0.02 * (double)i, true, &host);
+    }
+    wui_tk_script_runner_destroy(&runner);
+    wui_tk_script_destroy(&script);
+    return status;
+}
+
+/* Pointer script commands scroll their target into view before aiming, wait-target leaves
+   the view alone, and drag-target presses its source before it scrolls the destination
+   into view, so the press lands on the source even when both do not fit in the viewport. */
+static void script_targets_scroll_test(void) {
+    wui_tk_css_sheet sheet = { 0 };
+    parse(&sheet, ".list { overflow-y: auto; }");
+    wui_tk_widget *list = column("list");
+    probe rows[20];
+    for (int i = 0; i < 20; i++) {
+        probe_init(&rows[i], 150, 30);
+        assert(wui_tk_widget_add_child(list, &rows[i].widget));
+    }
+    wui_tk_widget_set_debug_key(&rows[0].widget, "first");
+    wui_tk_widget_set_debug_key(&rows[8].widget, "mid");
+    wui_tk_widget_set_debug_key(&rows[15].widget, "far");
+    wui_tk_surface surface = { 0 };
+    show(&surface, list, &sheet, wui_tk_vec2i_make(200, 100));
+    script_trace trace = { .surface = &surface };
+
+    assert(run_script(&surface, "wait-target @far\n", &trace) == WUI_TK_SCRIPT_DONE);
+    assert(vec_eq(wui_tk_widget_scroll_offset(list), 0, 0));
+    assert(trace.presses == 0);
+
+    assert(run_script(&surface, "drag-target @first @far\n", &trace) == WUI_TK_SCRIPT_DONE);
+    assert(trace.presses == 1 && trace.motions == 1 && trace.releases == 1);
+    assert(trace.pressed == &rows[0].widget);
+    assert(rows[0].presses == 1);
+    /* Row 15 ends at 480, so the minimal reveal leaves a 380 px offset. */
+    assert(vec_eq(wui_tk_widget_scroll_offset(list), 0, 380));
+    assert(trace.moved_over == &rows[15].widget);
+    for (int i = 1; i < 20; i++) {
+        assert(rows[i].presses == 0);
+    }
+
+    assert(run_script(&surface, "click-target @mid\n", &trace) == WUI_TK_SCRIPT_DONE);
+    assert(trace.pressed == &rows[8].widget && rows[8].presses == 1);
+    /* Row 8 spans 240..270; revealing it from offset 380 aligns its top with the view. */
+    assert(vec_eq(wui_tk_widget_scroll_offset(list), 0, 240));
+    finish(&surface, list, &sheet);
+}
+
+static bool row_visible(const wui_tk_list *list, int32_t index, wui_tk_rect2i view) {
+    wui_tk_rect2i r = wui_tk_list_item_rect(list, index);
+    return !wui_tk_rect2i_is_empty(r) && r.y >= view.y &&
+           wui_tk_rect2i_end(r).y <= wui_tk_rect2i_end(view).y;
+}
+
+static wui_tk_list *make_list(wui_tk_widget *parent, wui_tk_list_item *items, char (*labels)[16], int count) {
+    wui_tk_list *list = wui_tk_list_new(parent);
+    assert(list);
+    memset(items, 0, sizeof(*items) * (size_t)count);
+    for (int i = 0; i < count; i++) {
+        snprintf(labels[i], sizeof(labels[i]), "item %d", i);
+        items[i].label = labels[i];
+    }
+    assert(wui_tk_list_set_items(list, items, (size_t)count) == WUI_TK_OK);
+    return list;
+}
+
+/* Keyboard navigation in a list reveals the selected row, both when the list itself is the
+   scroll container and when the list sits inside one. */
+static void list_keyboard_reveal_test(void) {
+    wui_tk_css_sheet sheet = { 0 };
+    parse(&sheet, ".items { overflow-y: auto; height: 100px; } .box { overflow-y: auto; height: 100px; }");
+    wui_tk_list_item items[40];
+    char labels[40][16];
+
+    wui_tk_widget *root = column(NULL);
+    wui_tk_list *list = make_list(root, items, labels, 40);
+    wui_tk_widget *lw = wui_tk_list_widget(list);
+    assert(wui_tk_widget_set_class(lw, "items") == WUI_TK_OK);
+    wui_tk_surface surface = { 0 };
+    show(&surface, root, &sheet, wui_tk_vec2i_make(200, 300));
+    assert(lw->bounds.height == 100 && lw->impl.scroll && lw->impl.scroll->max.y > 0);
+    wui_tk_surface_focus(&surface, lw);
+    wui_tk_rect2i view = wui_tk_widget_clip_rect(lw);
+    assert(key(&surface, WUI_TK_UI_KEY_END));
+    assert(wui_tk_list_selected(list) == 39);
+    assert(wui_tk_widget_scroll_offset(lw).y == lw->impl.scroll->max.y);
+    assert(row_visible(list, 39, view));
+    assert(key(&surface, WUI_TK_UI_KEY_UP));
+    assert(wui_tk_list_selected(list) == 38 && row_visible(list, 38, view));
+    assert(key(&surface, WUI_TK_UI_KEY_HOME));
+    assert(wui_tk_list_selected(list) == 0 && row_visible(list, 0, view));
+    /* The minimal reveal from the end stops when the row reaches the top of the view, which
+       can leave the list's edge padding scrolled out. */
+    assert(wui_tk_list_item_rect(list, 0).y == view.y);
+    /* Up from the first row wraps to the last one, which the list scrolls back to. */
+    assert(key(&surface, WUI_TK_UI_KEY_UP));
+    assert(wui_tk_list_selected(list) == 39 && row_visible(list, 39, view));
+    assert(key(&surface, WUI_TK_UI_KEY_DOWN));
+    assert(wui_tk_list_selected(list) == 0 && row_visible(list, 0, view));
+    wui_tk_surface_destroy(&surface);
+    wui_tk_widget_destroy(root);
+
+    wui_tk_widget *outer = column(NULL);
+    wui_tk_widget *box = column("box");
+    assert(wui_tk_widget_add_child(outer, box));
+    list = make_list(box, items, labels, 40);
+    lw = wui_tk_list_widget(list);
+    wui_tk_surface nested = { 0 };
+    show(&nested, outer, &sheet, wui_tk_vec2i_make(200, 300));
+    assert(box->bounds.height == 100 && lw->bounds.height > 100);
+    wui_tk_surface_focus(&nested, lw);
+    assert(vec_eq(wui_tk_widget_scroll_offset(box), 0, 0));
+    view = wui_tk_widget_clip_rect(box);
+    assert(key(&nested, WUI_TK_UI_KEY_END));
+    assert(wui_tk_list_selected(list) == 39);
+    assert(wui_tk_widget_scroll_offset(box).y > 0);
+    assert(row_visible(list, 39, view));
+    assert(wui_tk_rect2i_end(wui_tk_list_item_rect(list, 39)).y == wui_tk_rect2i_end(view).y);
+    assert(key(&nested, WUI_TK_UI_KEY_HOME));
+    assert(wui_tk_list_selected(list) == 0 && row_visible(list, 0, view));
+    finish(&nested, outer, &sheet);
+}
+
+/* Until a widget is styled its scrolling axes are unknown, so a request reads back as
+   made; once styled, an axis that does not scroll reads 0. */
+static void offset_axes_test(void) {
+    wui_tk_css_sheet sheet = { 0 };
+    parse(&sheet, ".list { overflow-y: auto; } .plain { padding: 0px; }");
+    wui_tk_widget *list = column("list");
+    probe rows[10];
+    for (int i = 0; i < 10; i++) {
+        probe_init(&rows[i], 150, 30);
+        assert(wui_tk_widget_add_child(list, &rows[i].widget));
+    }
+    assert(wui_tk_widget_set_scroll_offset(list, wui_tk_vec2i_make(25, 40)) == WUI_TK_OK);
+    assert(vec_eq(wui_tk_widget_scroll_offset(list), 25, 40));
+    wui_tk_surface surface = { 0 };
+    show(&surface, list, &sheet, wui_tk_vec2i_make(200, 100));
+    assert(vec_eq(wui_tk_widget_scroll_offset(list), 0, 40));
+    assert(wui_tk_widget_set_scroll_offset(list, wui_tk_vec2i_make(25, 10)) == WUI_TK_OK);
+    assert(vec_eq(wui_tk_widget_scroll_offset(list), 0, 10));
+    assert(rows[0].widget.bounds.x == 0);
+    /* A container that stops scrolling drops its offset at the next layout. */
+    assert(wui_tk_widget_set_class(list, "plain") == WUI_TK_OK);
+    wui_tk_surface_prepare(&surface);
+    assert(vec_eq(wui_tk_widget_scroll_offset(list), 0, 0));
+    assert(rows[0].widget.bounds.y == 0);
+    finish(&surface, list, &sheet);
+}
+
 int main(void) {
     layout_offsets_and_clamping_test();
     unconstrained_children_test();
@@ -847,6 +1036,9 @@ int main(void) {
     scrolling_skips_measure_test();
     dropdown_follows_scroll_test();
     scrollview_unchanged_test();
+    script_targets_scroll_test();
+    list_keyboard_reveal_test();
+    offset_axes_test();
     wui_tk_ui_shutdown();
     printf("PASS: overflow scrolling tests\n");
     return 0;
