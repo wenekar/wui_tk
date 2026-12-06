@@ -12,6 +12,8 @@
 /* A power of two, so that position % WUI_TK_PACER_RING stays continuous when the 32-bit
  * position counters wrap. */
 #define WUI_TK_PACER_RING 16u
+/* Rolling window size for the work-time percentile estimator. */
+#define WUI_TK_PACER_WORK_WINDOW 32u
 
 typedef struct wui_tk_pacer_slot {
     /* Equals position + 1 after a producer published the sample for position, and position +
@@ -33,16 +35,19 @@ typedef struct wui_tk_pacer_state {
     uint64_t phase_ns;
     uint64_t phase_refresh_ns;
     uint32_t hits;
-    int64_t work_mean_ns;
-    int64_t work_dev_ns;
+    uint32_t work_samples[WUI_TK_PACER_WORK_WINDOW];
     int64_t allow_ns;
     uint64_t last_miss_ns;
     uint64_t latch_start_ns;
     uint64_t latch_min_ns;
     uint64_t latch_prev_min_ns;
     uint64_t last_target_ns;
+    uint64_t miss_drain_target_ns;
     uint64_t last_start_ns;
-    bool work_known;
+    uint8_t work_count;
+    uint8_t work_next;
+    uint8_t fast_probe_backoff;
+    uint8_t fast_probe_steps;
     bool allow_known;
     bool variable;
 } wui_tk_pacer_state;

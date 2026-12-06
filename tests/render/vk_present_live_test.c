@@ -17,6 +17,7 @@
 #include "render/gpu/vulkan/internal.h"
 
 #include "wui_tk/gpu.h"
+#include "wui_tk/host_spi.h"
 #include "wui_tk/scene.h"
 #ifdef WUI_TK_ENABLE_CELL_GRID
 #include "wui_tk/damage.h"
@@ -86,6 +87,8 @@ static struct {
     bool saw_id2_info;
     bool saw_timing_info;
     uint64_t last_present_id;
+    uint64_t last_timing_target_time;
+    VkPresentTimingInfoFlagsEXT last_timing_flags;
     unsigned id2_presents;
     unsigned timed_presents;
     VkPresentModeKHR last_present_mode;
@@ -125,6 +128,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL stub_present(VkQueue queue, const VkPresen
     seen.saw_mode_info = false;
     seen.saw_id2_info = false;
     seen.saw_timing_info = false;
+    seen.last_timing_target_time = 0u;
+    seen.last_timing_flags = 0u;
     for (const VkBaseInStructure *p = (const VkBaseInStructure *)info->pNext; p; p = p->pNext) {
         if (p->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_KHR) {
             seen.saw_fence_info = true;
@@ -142,8 +147,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL stub_present(VkQueue queue, const VkPresen
                 seen.last_present_id = id2->pPresentIds[0];
             }
         } else if (p->sType == VK_STRUCTURE_TYPE_PRESENT_TIMINGS_INFO_EXT) {
+            const VkPresentTimingsInfoEXT *ti = (const VkPresentTimingsInfoEXT *)p;
             seen.saw_timing_info = true;
             seen.timed_presents++;
+            if (ti->swapchainCount > 0u && ti->pTimingInfos) {
+                seen.last_timing_target_time = ti->pTimingInfos[0].targetTime;
+                seen.last_timing_flags = ti->pTimingInfos[0].flags;
+            }
         }
     }
     /* An enqueue failure leaves the image acquired and the wait semaphore with a pending signal,
@@ -1236,7 +1246,9 @@ static void present_timing_cases(wui_tk_gpu_context *ctx, VkSurfaceKHR vk_surfac
         uint64_t tok_before = st.next_token;
         pthread_mutex_unlock(&st.lock);
         assert((last_caps & WUI_TK_GPU_PRESENT_CAP_FEEDBACK) != 0u);
-        assert((last_caps & WUI_TK_GPU_PRESENT_CAP_TARGET) == 0u);
+        bool expect_target = (t->sc.timing_abs || t->sc.timing_rel) &&
+                             t->sc.mode_plan.targeted < WUI_TK_VK_MODE_COUNT;
+        assert(((last_caps & WUI_TK_GPU_PRESENT_CAP_TARGET) != 0u) == expect_target);
         if (t->sc.timing_estimated) {
             assert((last_caps & WUI_TK_GPU_PRESENT_CAP_ESTIMATED) != 0u);
             assert(shown_estimated >= 1u);
@@ -1333,6 +1345,534 @@ static void present_timing_cases(wui_tk_gpu_context *ctx, VkSurfaceKHR vk_surfac
     wui_tk_scene_destroy(&scene);
 }
 
+enum { PACING_REC_CAP = 256 };
+
+typedef struct pacing_rec {
+    uint64_t token;
+    uint64_t frame_start_ns;
+    uint64_t target_ns;
+    uint64_t submit_ns;
+    uint64_t queue_done_ns;
+    uint64_t presented_ns;
+    uint32_t refresh_ns;
+    uint32_t flags;
+    bool discarded;
+} pacing_rec;
+
+typedef struct live_pacing_state {
+    pthread_mutex_t lock;
+    uint64_t next_token;
+    uint64_t refresh_hint_ns;
+    uint64_t next_frame_start_ns;
+    uint64_t next_target_ns;
+    uint32_t next_req_flags;
+    uint32_t last_caps;
+    uint32_t begins;
+    uint32_t reports;
+    uint32_t shown;
+    uint32_t discarded;
+    uint32_t rec_count;
+    pacing_rec records[PACING_REC_CAP];
+    wui_tk_host_pacer *pacer;
+    bool x11_rewrite;
+} live_pacing_state;
+
+static void live_pacing_prepare(void *ud, const wui_tk_gpu_present_info *info,
+                                wui_tk_gpu_present_request *req) {
+    live_pacing_state *st = (live_pacing_state *)ud;
+    pthread_mutex_lock(&st->lock);
+    st->last_caps = info->caps;
+    if ((info->caps & WUI_TK_GPU_PRESENT_CAP_FEEDBACK) != 0u) {
+        req->flags = WUI_TK_GPU_PRESENT_TRACK | st->next_req_flags;
+        req->token = ++st->next_token;
+        req->cookie = (void *)(uintptr_t)(0x9000u + req->token);
+        req->frame_start_ns = st->next_frame_start_ns ? st->next_frame_start_ns
+                                                      : wui_tk_time_now_ns();
+        req->target_ns = st->next_target_ns;
+        req->refresh_hint_ns = st->refresh_hint_ns ? st->refresh_hint_ns : UINT64_C(20000000);
+        st->begins++;
+    }
+    st->next_frame_start_ns = 0u;
+    pthread_mutex_unlock(&st->lock);
+}
+
+static void live_pacing_report(void *ud, const wui_tk_gpu_present_report *r) {
+    live_pacing_state *st = (live_pacing_state *)ud;
+    assert(r->info.token != 0u);
+    assert(r->cookie == (void *)(uintptr_t)(0x9000u + r->info.token));
+    assert(r->info.received_ns != 0u);
+    assert(r->submit_ns != 0u);
+    assert(r->info.discarded == (r->info.presented_ns == 0u));
+
+    wui_tk_host_presentation info = r->info;
+    if (st->x11_rewrite && !info.discarded) {
+        info.flags = (info.flags & ~(WUI_TK_HOST_PRESENT_VSYNC |
+                                     WUI_TK_HOST_PRESENT_VARIABLE_RATE |
+                                     WUI_TK_HOST_PRESENT_HW_CLOCK |
+                                     WUI_TK_HOST_PRESENT_HW_COMPLETION)) |
+                     WUI_TK_HOST_PRESENT_ESTIMATED | WUI_TK_HOST_PRESENT_FIXED_RATE;
+    }
+
+    pthread_mutex_lock(&st->lock);
+    st->reports++;
+    if (info.discarded) {
+        st->discarded++;
+    } else {
+        st->shown++;
+    }
+    if (st->rec_count < PACING_REC_CAP) {
+        st->records[st->rec_count++] = (pacing_rec){
+            .token = info.token,
+            .frame_start_ns = r->frame_start_ns,
+            .target_ns = r->target_ns,
+            .submit_ns = r->submit_ns,
+            .queue_done_ns = r->queue_done_ns,
+            .presented_ns = info.presented_ns,
+            .refresh_ns = info.refresh_ns,
+            .flags = info.flags,
+            .discarded = info.discarded,
+        };
+    }
+    if (st->pacer) {
+        wui_tk_host_pacer_sample sample = {
+            .frame_start_ns = r->frame_start_ns,
+            .acquire_wait_ns = r->acquire_wait_ns,
+            .submit_ns = r->submit_ns,
+            .queue_done_ns = r->queue_done_ns,
+            .presented_ns = info.presented_ns,
+            .target_ns = r->target_ns,
+            .refresh_ns = info.refresh_ns,
+            .flags = info.flags,
+        };
+        wui_tk_host_note_presentation(st->pacer, &sample);
+    }
+    pthread_mutex_unlock(&st->lock);
+}
+
+static uint32_t live_pacing_wait_reports(wui_tk_gpu_context *ctx, wui_tk_gpu_target *t,
+                                         live_pacing_state *st, uint32_t want,
+                                         uint32_t timeout_ms) {
+    uint64_t deadline = wui_tk_time_now_ns() + (uint64_t)timeout_ms * UINT64_C(1000000);
+    for (;;) {
+        if (ctx->test_waiter_mode == WUI_TK_VK_WAITER_INLINE_ONLY) {
+            wui_tk_vk_timing_collect_inline(t);
+        }
+        pthread_mutex_lock(&st->lock);
+        uint32_t cur = st->reports;
+        pthread_mutex_unlock(&st->lock);
+        if (cur >= want || wui_tk_time_now_ns() >= deadline) {
+            return cur;
+        }
+        pump(2);
+        live_sleep_ms(2u);
+    }
+}
+
+static void live_pacing_sleep_until(wui_tk_gpu_context *ctx, wui_tk_gpu_target *t,
+                                    uint64_t target_ns) {
+    for (;;) {
+        uint64_t now = wui_tk_time_now_ns();
+        if (now + UINT64_C(1000000) >= target_ns) {
+            return;
+        }
+        if (ctx->test_waiter_mode == WUI_TK_VK_WAITER_INLINE_ONLY) {
+            wui_tk_vk_timing_collect_inline(t);
+        }
+        uint64_t rem_ms = (target_ns - now) / UINT64_C(1000000);
+        uint32_t step = rem_ms > 2u ? 2u : 1u;
+        pump((int)step);
+        if (wui_tk_time_now_ns() + UINT64_C(1000000) < target_ns) {
+            live_sleep_ms(1u);
+        }
+    }
+}
+
+static const pacing_rec *find_pacing_rec(const live_pacing_state *st, uint64_t token) {
+    for (uint32_t i = 0u; i < st->rec_count; i++) {
+        if (st->records[i].token == token) {
+            return &st->records[i];
+        }
+    }
+    return NULL;
+}
+
+static void present_pacing_cases(wui_tk_gpu_context *ctx, VkSurfaceKHR vk_surface,
+                                 enum yasl_backend active_backend) {
+    const char *env_refresh = getenv("WUI_TK_TEST_REFRESH_NS");
+    uint64_t env_refresh_ns = (active_backend == YASL_BACKEND_WAYLAND && env_refresh)
+        ? strtoull(env_refresh, NULL, 10) : 0u;
+
+    live_pacing_state st = {
+        .refresh_hint_ns = env_refresh_ns ? env_refresh_ns : UINT64_C(20000000),
+        .x11_rewrite = (active_backend == YASL_BACKEND_X11),
+    };
+    assert(pthread_mutex_init(&st.lock, NULL) == 0);
+    wui_tk_gpu_present_hook hook = {
+        .prepare = live_pacing_prepare,
+        .report = live_pacing_report,
+        .userdata = &st,
+    };
+
+    wui_tk_scene scene = {0};
+    assert(wui_tk_scene_reset(&scene, wui_tk_rect2f_make(0.0f, 0.0f, WIN_W, WIN_H)) == WUI_TK_OK);
+    assert(wui_tk_scene_add_rect(&scene, wui_tk_rect2f_make(24.0f, 24.0f, 96.0f, 48.0f),
+                                 wui_tk_rgb(80, 210, 140), 4.0f, wui_tk_rgb(0, 0, 0), 0.0f,
+                                 0xFu) == WUI_TK_OK);
+
+    wui_tk_gpu_target *t = wui_tk_gpu_target_create(ctx, &(wui_tk_gpu_target_desc){
+        .vk_surface = (void *)vk_surface,
+        .width = WIN_W,
+        .height = WIN_H,
+        .present = &hook,
+    });
+    assert(t != NULL);
+
+    if (!t->sc.uses_timing || !(t->sc.timing_abs || t->sc.timing_rel) ||
+        t->sc.mode_plan.targeted == WUI_TK_VK_MODE_COUNT) {
+        printf("vk_present_live: pacing skipped (uses_timing=%d abs=%d rel=%d targeted=%u)\n",
+               (int)t->sc.uses_timing, (int)t->sc.timing_abs, (int)t->sc.timing_rel,
+               t->sc.mode_plan.targeted);
+        wui_tk_gpu_target_destroy(t);
+        pthread_mutex_destroy(&st.lock);
+        wui_tk_scene_destroy(&scene);
+        return;
+    }
+
+    printf("vk_present_live: pacing setup backend=%d abs=%d rel=%d domain=%u "
+           "create=%u untargeted=%u targeted=%u\n",
+           (int)active_backend, (int)t->sc.timing_abs, (int)t->sc.timing_rel,
+           (unsigned)t->sc.target_domain, t->sc.mode_plan.create_mode,
+           t->sc.mode_plan.untargeted, t->sc.mode_plan.targeted);
+
+    /* Warm up two untargeted frames to establish phase V0, refresh period P, and calibration. */
+    for (unsigned i = 0u; i < 2u; i++) {
+        assert(target_present(t, &scene) == WUI_TK_OK);
+        live_sleep_ms(25u);
+        pump(0);
+    }
+    assert(live_pacing_wait_reports(ctx, t, &st, 2u, 800u) >= 2u);
+    pthread_mutex_lock(&st.lock);
+    assert((st.last_caps & WUI_TK_GPU_PRESENT_CAP_TARGET) != 0u);
+    uint64_t v0 = 0u;
+    uint64_t period = env_refresh_ns ? env_refresh_ns : UINT64_C(20000000);
+    for (uint32_t i = 0u; i < st.rec_count; i++) {
+        if (!st.records[i].discarded) {
+            v0 = st.records[i].presented_ns;
+            if (st.records[i].refresh_ns > 0u) {
+                period = st.records[i].refresh_ns;
+            }
+        }
+    }
+    pthread_mutex_unlock(&st.lock);
+    assert(v0 != 0u && period > 0u);
+
+    if (t->sc.timing_abs && active_backend == YASL_BACKEND_WAYLAND) {
+        /* A. Absolute targets at V0 + k*P, verifying VUID-12235 on MAILBOX -> FIFO switch. */
+        uint64_t now = wui_tk_time_now_ns();
+        uint64_t k0 = (now > v0) ? ((now - v0) / period + 3u) : 3u;
+        uint64_t target_tokens[6] = {0};
+        VkPresentModeKHR vk_targeted = wui_tk_vk_mode_to_vk(t->sc.mode_plan.targeted);
+        for (unsigned i = 0u; i < 6u; i++) {
+            bool switching = (t->sc.current_mode != t->sc.mode_plan.targeted);
+            pthread_mutex_lock(&st.lock);
+            st.next_target_ns = v0 + (k0 + i) * period;
+            st.next_req_flags = WUI_TK_GPU_PRESENT_NEAREST;
+            pthread_mutex_unlock(&st.lock);
+
+            assert(target_present(t, &scene) == WUI_TK_OK);
+            pthread_mutex_lock(&st.lock);
+            target_tokens[i] = st.next_token;
+            pthread_mutex_unlock(&st.lock);
+
+            if (t->sc.uses_maint1) {
+                assert(seen.last_present_mode == vk_targeted);
+            }
+            if (switching) {
+                /* VUID-VkPresentTimingsInfoEXT-pSwapchains-12235: switching present carries no target. */
+                assert(seen.last_timing_target_time == 0u);
+            } else {
+                assert(seen.last_timing_target_time != 0u);
+                assert((seen.last_timing_flags &
+                        VK_PRESENT_TIMING_INFO_PRESENT_AT_NEAREST_REFRESH_CYCLE_BIT_EXT) != 0u);
+                assert((seen.last_timing_flags &
+                        VK_PRESENT_TIMING_INFO_PRESENT_AT_RELATIVE_TIME_BIT_EXT) == 0u);
+            }
+        }
+        uint32_t want_a = 0u;
+        pthread_mutex_lock(&st.lock);
+        want_a = st.begins;
+        pthread_mutex_unlock(&st.lock);
+        assert(live_pacing_wait_reports(ctx, t, &st, want_a, 1500u) == want_a);
+
+        pthread_mutex_lock(&st.lock);
+        for (unsigned i = 1u; i < 6u; i++) {
+            const pacing_rec *rec = find_pacing_rec(&st, target_tokens[i]);
+            assert(rec != NULL && !rec->discarded);
+            /* Allow 1 ms calibration skew on the lower bound; upper bound is strictly < target + P. */
+            if (!(rec->presented_ns + UINT64_C(1000000) >= rec->target_ns &&
+                  rec->presented_ns < rec->target_ns + period)) {
+                fprintf(stderr,
+                        "vk_present_live: target[%u] miss: presented=%llu target=%llu P=%llu "
+                        "delta=%lld us\n",
+                        i, (unsigned long long)rec->presented_ns,
+                        (unsigned long long)rec->target_ns, (unsigned long long)period,
+                        (long long)((int64_t)(rec->presented_ns - rec->target_ns) / 1000));
+            }
+            assert(rec->presented_ns + UINT64_C(1000000) >= rec->target_ns);
+            assert(rec->presented_ns < rec->target_ns + period);
+        }
+        pthread_mutex_unlock(&st.lock);
+
+        /* B. 10 ON_DEMAND frames inside one refresh replace via MAILBOX and show within 1 refresh. */
+        pthread_mutex_lock(&st.lock);
+        st.next_target_ns = 0u;
+        st.next_req_flags = 0u;
+        uint64_t burst_first_tok = st.next_token + 1u;
+        pthread_mutex_unlock(&st.lock);
+
+        VkPresentModeKHR vk_untargeted = wui_tk_vk_mode_to_vk(t->sc.mode_plan.untargeted);
+        uint64_t burst_start = wui_tk_time_now_ns();
+        for (unsigned i = 0u; i < 10u; i++) {
+            assert(target_present(t, &scene) == WUI_TK_OK);
+            if (t->sc.uses_maint1) {
+                assert(seen.last_present_mode == vk_untargeted);
+            }
+            assert(seen.last_timing_target_time == 0u);
+        }
+        uint64_t burst_end = wui_tk_time_now_ns();
+        uint32_t want_b = 0u;
+        pthread_mutex_lock(&st.lock);
+        want_b = st.begins;
+        pthread_mutex_unlock(&st.lock);
+        assert(live_pacing_wait_reports(ctx, t, &st, want_b, 1000u) == want_b);
+
+        uint32_t burst_shown = 0u, burst_discarded = 0u;
+        uint64_t last_burst_presented = 0u;
+        uint64_t last_burst_start = 0u;
+        pthread_mutex_lock(&st.lock);
+        for (uint64_t tok = burst_first_tok; tok < burst_first_tok + 10u; tok++) {
+            const pacing_rec *rec = find_pacing_rec(&st, tok);
+            assert(rec != NULL);
+            if (rec->discarded) {
+                burst_discarded++;
+            } else {
+                burst_shown++;
+                last_burst_presented = rec->presented_ns;
+                last_burst_start = rec->frame_start_ns;
+            }
+        }
+        pthread_mutex_unlock(&st.lock);
+        printf("vk_present_live: burst dur=%.2f ms shown=%u discarded=%u "
+               "last_lat=%.2f ms span=%.2f ms P=%.2f ms\n",
+               (double)(burst_end - burst_start) / 1e6, burst_shown, burst_discarded,
+               (double)(last_burst_presented > last_burst_start
+                        ? last_burst_presented - last_burst_start : 0u) / 1e6,
+               (double)(last_burst_presented > burst_start
+                        ? last_burst_presented - burst_start : 0u) / 1e6,
+               (double)period / 1e6);
+        assert(burst_shown >= 1u);
+        if (burst_end - burst_start < period) {
+            assert(burst_discarded >= 1u);
+        }
+        assert(last_burst_presented <= last_burst_start + 2u * period);
+        assert(last_burst_presented <= burst_end + 2u * period);
+
+        /* C. Closed-loop pacer convergence over 120 continuous frames: presented - start <= W + P
+         * and zero runaway to 2*P..3*P over > 100 frames. */
+        wui_tk_host_pacer pacer;
+        wui_tk_host_reset_pacer(&pacer, period, 0u);
+        pthread_mutex_lock(&st.lock);
+        st.rec_count = 0u;
+        st.pacer = &pacer;
+        uint64_t loop_first_tok = st.next_token + 1u;
+        pthread_mutex_unlock(&st.lock);
+
+        /* Seed the pacer with one untargeted frame so it has fresh phase. */
+        assert(target_present(t, &scene) == WUI_TK_OK);
+        uint32_t want_seed = 0u;
+        pthread_mutex_lock(&st.lock);
+        want_seed = st.begins;
+        pthread_mutex_unlock(&st.lock);
+        assert(live_pacing_wait_reports(ctx, t, &st, want_seed, 800u) == want_seed);
+
+        const uint32_t loop_frames = 120u;
+        for (uint32_t i = 0u; i < loop_frames; i++) {
+            wui_tk_host_frame_plan plan = {0};
+            pthread_mutex_lock(&st.lock);
+            wui_tk_host_plan_frame(&pacer, wui_tk_time_now_ns(), WUI_TK_HOST_FRAME_CONTINUOUS,
+                                   WUI_TK_GPU_PRESENT_CAP_FEEDBACK | WUI_TK_GPU_PRESENT_CAP_TARGET,
+                                   period, &plan);
+            pthread_mutex_unlock(&st.lock);
+
+            live_pacing_sleep_until(ctx, t, plan.start_ns);
+            uint64_t start_ns = wui_tk_time_now_ns();
+            pthread_mutex_lock(&st.lock);
+            st.next_frame_start_ns = start_ns;
+            st.next_target_ns = plan.target_ns;
+            st.next_req_flags = plan.flags & WUI_TK_GPU_PRESENT_NEAREST;
+            pthread_mutex_unlock(&st.lock);
+
+            assert(target_present(t, &scene) == WUI_TK_OK);
+        }
+        uint32_t want_c = 0u;
+        pthread_mutex_lock(&st.lock);
+        want_c = st.begins;
+        pthread_mutex_unlock(&st.lock);
+        assert(live_pacing_wait_reports(ctx, t, &st, want_c, 2000u) == want_c);
+
+        pthread_mutex_lock(&st.lock);
+        st.pacer = NULL;
+        uint64_t lat_sum = 0u, work_sum = 0u, max_settled_lat = 0u;
+        uint64_t first_settled_pres = 0u, last_settled_pres = 0u;
+        uint32_t settled_shown = 0u, settled_misses = 0u;
+        uint64_t settled_from = loop_first_tok + 1u + 40u; /* skip seed + first 40 warm-up frames */
+        for (uint32_t i = 0u; i < st.rec_count; i++) {
+            const pacing_rec *rec = &st.records[i];
+            if (rec->token < settled_from || rec->discarded) {
+                continue;
+            }
+            uint64_t end_ns = rec->queue_done_ns ? rec->queue_done_ns : rec->submit_ns;
+            uint64_t work = end_ns > rec->frame_start_ns ? (end_ns - rec->frame_start_ns) : 0u;
+            uint64_t lat = rec->presented_ns > rec->frame_start_ns
+                ? (rec->presented_ns - rec->frame_start_ns) : 0u;
+            lat_sum += lat;
+            work_sum += work;
+            if (lat > max_settled_lat) {
+                max_settled_lat = lat;
+            }
+            if (rec->target_ns != 0u && rec->presented_ns > rec->target_ns + period / 2u) {
+                settled_misses++;
+            }
+            if (first_settled_pres == 0u) {
+                first_settled_pres = rec->presented_ns;
+            }
+            last_settled_pres = rec->presented_ns;
+            settled_shown++;
+        }
+        pthread_mutex_unlock(&st.lock);
+
+        assert(settled_shown >= 70u);
+        uint64_t mean_lat = lat_sum / settled_shown;
+        uint64_t mean_work = work_sum / settled_shown;
+        uint64_t mean_interval = (last_settled_pres - first_settled_pres) / (settled_shown - 1u);
+        printf("vk_present_live: wayland pacing converged (settled=%u misses=%u mean_lat=%.2f ms "
+               "max_lat=%.2f ms mean_work=%.2f ms mean_interval=%.2f ms P=%.2f ms burst_shown=%u "
+               "burst_discarded=%u)\n",
+               settled_shown, settled_misses, (double)mean_lat / 1e6, (double)max_settled_lat / 1e6,
+               (double)mean_work / 1e6, (double)mean_interval / 1e6, (double)period / 1e6,
+               burst_shown, burst_discarded);
+        assert(mean_lat <= mean_work + period);
+        assert(max_settled_lat < 2u * period);
+        assert(settled_misses <= 4u);
+        assert(mean_interval >= (period * 8u) / 10u && mean_interval <= (period * 13u) / 10u);
+
+        /* D. Alternating MAILBOX <-> FIFO switch cycles remain clean under VVL + SyncVal. */
+        for (unsigned cyc = 0u; cyc < 3u; cyc++) {
+            pthread_mutex_lock(&st.lock);
+            st.next_target_ns = 0u;
+            st.next_req_flags = 0u;
+            pthread_mutex_unlock(&st.lock);
+            for (unsigned j = 0u; j < 2u; j++) {
+                assert(target_present(t, &scene) == WUI_TK_OK);
+                assert(seen.last_timing_target_time == 0u);
+            }
+            uint64_t base = wui_tk_time_now_ns() + 2u * period;
+            for (unsigned j = 0u; j < 3u; j++) {
+                bool switching = (t->sc.current_mode != t->sc.mode_plan.targeted);
+                pthread_mutex_lock(&st.lock);
+                st.next_target_ns = base + j * period;
+                st.next_req_flags = WUI_TK_GPU_PRESENT_NEAREST;
+                pthread_mutex_unlock(&st.lock);
+                assert(target_present(t, &scene) == WUI_TK_OK);
+                if (switching) {
+                    assert(seen.last_timing_target_time == 0u);
+                } else {
+                    assert(seen.last_timing_target_time != 0u);
+                }
+            }
+        }
+    } else if (!t->sc.timing_abs && t->sc.timing_rel) {
+        /* Xwayland glamor: relative targets spaced by P; consecutive REQUEST_DEQUEUED >= P apart. */
+        VkPresentModeKHR vk_targeted = wui_tk_vk_mode_to_vk(t->sc.mode_plan.targeted);
+        uint64_t base = wui_tk_time_now_ns() + 2u * period;
+        uint64_t rel_tokens[7] = {0};
+
+        for (unsigned i = 0u; i < 7u; i++) {
+            bool switching = (t->sc.current_mode != t->sc.mode_plan.targeted);
+            pthread_mutex_lock(&st.lock);
+            st.next_target_ns = base + (uint64_t)i * period;
+            st.next_req_flags = WUI_TK_GPU_PRESENT_NEAREST;
+            pthread_mutex_unlock(&st.lock);
+
+            assert(target_present(t, &scene) == WUI_TK_OK);
+            pthread_mutex_lock(&st.lock);
+            rel_tokens[i] = st.next_token;
+            pthread_mutex_unlock(&st.lock);
+
+            if (t->sc.uses_maint1) {
+                assert(seen.last_present_mode == vk_targeted);
+            }
+            if (i == 0u || switching) {
+                assert(seen.last_timing_target_time == 0u);
+            } else {
+                assert(seen.last_timing_target_time == period);
+                assert((seen.last_timing_flags &
+                        VK_PRESENT_TIMING_INFO_PRESENT_AT_RELATIVE_TIME_BIT_EXT) != 0u);
+                assert((seen.last_timing_flags &
+                        VK_PRESENT_TIMING_INFO_PRESENT_AT_NEAREST_REFRESH_CYCLE_BIT_EXT) != 0u);
+            }
+        }
+        uint32_t want_rel = 0u;
+        pthread_mutex_lock(&st.lock);
+        want_rel = st.begins;
+        pthread_mutex_unlock(&st.lock);
+        assert(live_pacing_wait_reports(ctx, t, &st, want_rel, 1500u) == want_rel);
+
+        uint32_t rel_shown = 0u;
+        uint64_t prev_pres = 0u;
+        uint64_t min_delta = UINT64_MAX;
+        pthread_mutex_lock(&st.lock);
+        for (unsigned i = 1u; i < 7u; i++) {
+            const pacing_rec *rec = find_pacing_rec(&st, rel_tokens[i]);
+            assert(rec != NULL && !rec->discarded);
+            if (prev_pres != 0u) {
+                uint64_t delta = rec->presented_ns > prev_pres ? (rec->presented_ns - prev_pres) : 0u;
+                if (delta < min_delta) {
+                    min_delta = delta;
+                }
+                if (delta + UINT64_C(2000000) < period) {
+                    fprintf(stderr, "vk_present_live: xwayland rel[%u] delta=%.2f ms < P=%.2f ms\n",
+                            i, (double)delta / 1e6, (double)period / 1e6);
+                }
+                assert(delta + UINT64_C(2000000) >= period);
+            }
+            prev_pres = rec->presented_ns;
+            rel_shown++;
+        }
+        pthread_mutex_unlock(&st.lock);
+        assert(rel_shown >= 5u);
+        printf("vk_present_live: relative pacing OK (shown=%u min_delta=%.2f ms P=%.2f ms)\n",
+               rel_shown, (double)min_delta / 1e6, (double)period / 1e6);
+
+        /* Switch back to untargeted mode to exercise FIFO -> MAILBOX transition under VVL. */
+        pthread_mutex_lock(&st.lock);
+        st.next_target_ns = 0u;
+        st.next_req_flags = 0u;
+        pthread_mutex_unlock(&st.lock);
+        for (unsigned i = 0u; i < 2u; i++) {
+            assert(target_present(t, &scene) == WUI_TK_OK);
+            assert(seen.last_timing_target_time == 0u);
+        }
+    }
+
+    wui_tk_gpu_target_destroy(t);
+    pthread_mutex_lock(&st.lock);
+    assert(st.reports == st.begins);
+    pthread_mutex_unlock(&st.lock);
+    pthread_mutex_destroy(&st.lock);
+    wui_tk_scene_destroy(&scene);
+}
+
 int main(int argc, char **argv) {
     enum yasl_backend backend = YASL_BACKEND_AUTO;
     uint32_t waiter_mode = WUI_TK_VK_WAITER_AUTO;
@@ -1421,6 +1961,7 @@ int main(int argc, char **argv) {
 
     two_window_close_cases(ctx, vk_surface);
     present_timing_cases(ctx, vk_surface, yasl_get_backend());
+    present_pacing_cases(ctx, vk_surface, yasl_get_backend());
     borrowed_device_isolation_case(ctx);
 
     if (ctx->maint1) {

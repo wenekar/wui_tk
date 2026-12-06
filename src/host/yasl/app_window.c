@@ -506,9 +506,8 @@ static wui_tk_status yasl_app_present_cpu(
     /* Cocoa gives CPU frames no presentation feedback, so they stay untagged. */
     token = wui_tk_yasl_present_mark(&state->present, window->cpu_present, state->surface,
                                      window->frame_start_ns);
-    /* Cocoa CPU frames commit the whole surface. The frame renders every pixel, so each
-     * buffer is complete, and the surface damage only has to cover the pixels that differ
-     * from the previous commit. */
+    /* The frame renders every pixel, so each buffer is complete, and the surface damage only
+     * has to cover the pixels that differ from the previous commit. */
     const wui_tk_damage *d = window->cpu_damage;
     if (d && !wui_tk_damage_is_all(d)) {
         for (int32_t i = 0; i < d->count; i++) {

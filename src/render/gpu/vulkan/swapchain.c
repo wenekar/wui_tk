@@ -667,6 +667,15 @@ static bool probe_surface_mode_caps(wui_tk_gpu_target *target, vk_surface_probe 
             for (uint32_t m = 0u; m < WUI_TK_VK_MODE_COUNT; m++) {
                 out->mode_caps.compatible[m] &= valid_mask;
             }
+            uint32_t target_cand = (ctx->fifo_latest_ready &&
+                                    (out->mode_caps.available &
+                                     WUI_TK_VK_MODE_BIT(WUI_TK_VK_MODE_FIFO_LATEST_READY)) != 0u)
+                ? WUI_TK_VK_MODE_FIFO_LATEST_READY
+                : WUI_TK_VK_MODE_FIFO;
+            out->mode_caps.targets = out->per_mode_valid[target_cand] &&
+                                     out->per_mode_timing[target_cand] &&
+                                     (out->per_mode_timing_abs[target_cand] ||
+                                      out->per_mode_timing_rel[target_cand]);
             return true;
         }
     }
@@ -721,6 +730,8 @@ static bool probe_surface_mode_caps(wui_tk_gpu_target *target, vk_surface_probe 
             out->base_timing_rel = ctx->timing_rel &&
                                    ptiming_caps.presentAtRelativeTimeSupported == VK_TRUE;
             out->base_stages = (uint32_t)ptiming_caps.presentStageQueries;
+            out->mode_caps.targets = out->base_timing &&
+                                     (out->base_timing_abs || out->base_timing_rel);
             return true;
         }
     }
@@ -743,7 +754,7 @@ typedef struct vk_resolved_timing_caps {
 } vk_resolved_timing_caps;
 
 static void intersect_switchable_caps(
-    const vk_surface_probe *probe, wui_tk_vk_mode_plan *plan,
+    const vk_surface_probe *probe, bool init_unpaced, wui_tk_vk_mode_plan *plan,
     VkSurfaceCapabilitiesKHR *out_base, wui_tk_vk_scaling_caps *out_scaling,
     uint32_t *out_flags, uint32_t *out_min_images, uint32_t *out_max_images,
     vk_resolved_timing_caps *out_timing) {
@@ -763,10 +774,6 @@ static void intersect_switchable_caps(
         .id2 = probe->per_mode_valid[cm] ? probe->per_mode_id2[cm] : probe->base_id2,
         .wait2 = probe->per_mode_valid[cm] ? probe->per_mode_wait2[cm] : probe->base_wait2,
         .timing = probe->per_mode_valid[cm] ? probe->per_mode_timing[cm] : probe->base_timing,
-        .timing_abs = probe->per_mode_valid[cm]
-            ? probe->per_mode_timing_abs[cm] : probe->base_timing_abs,
-        .timing_rel = probe->per_mode_valid[cm]
-            ? probe->per_mode_timing_rel[cm] : probe->base_timing_rel,
         .stages = probe->per_mode_valid[cm] ? probe->per_mode_stages[cm] : probe->base_stages,
     };
 
@@ -798,11 +805,19 @@ static void intersect_switchable_caps(
     }
 
     if (max_img > 0u && min_img > max_img) {
-        /* Disjoint image-count bounds across modes prevent sharing one swapchain. */
+        /* Disjoint image-count bounds across modes prevent sharing one swapchain; fall back to
+         * the requested initial mode so ensure_swapchain() does not trigger a rebuild loop. */
+        uint32_t fallback = init_unpaced ? plan->unpaced : plan->untargeted;
+        if (fallback < WUI_TK_VK_MODE_COUNT) {
+            cm = fallback;
+        }
+        plan->create_mode = cm;
         plan->switchable = WUI_TK_VK_MODE_BIT(cm);
         plan->untargeted = (plan->untargeted == cm) ? cm : WUI_TK_VK_MODE_COUNT;
         plan->targeted = (plan->targeted == cm) ? cm : WUI_TK_VK_MODE_COUNT;
         plan->unpaced = (plan->unpaced == cm) ? cm : WUI_TK_VK_MODE_COUNT;
+        base = probe->per_mode_valid[cm] ? probe->per_mode_caps[cm] : probe->base_caps;
+        *out_base = base;
         min_img = base.minImageCount;
         max_img = base.maxImageCount;
         scaling = probe->per_mode_valid[cm]
@@ -813,12 +828,21 @@ static void intersect_switchable_caps(
             .id2 = probe->per_mode_valid[cm] ? probe->per_mode_id2[cm] : probe->base_id2,
             .wait2 = probe->per_mode_valid[cm] ? probe->per_mode_wait2[cm] : probe->base_wait2,
             .timing = probe->per_mode_valid[cm] ? probe->per_mode_timing[cm] : probe->base_timing,
-            .timing_abs = probe->per_mode_valid[cm]
-                ? probe->per_mode_timing_abs[cm] : probe->base_timing_abs,
-            .timing_rel = probe->per_mode_valid[cm]
-                ? probe->per_mode_timing_rel[cm] : probe->base_timing_rel,
             .stages = probe->per_mode_valid[cm] ? probe->per_mode_stages[cm] : probe->base_stages,
         };
+    }
+
+    /* Absolute and relative target caps apply to the targeted mode (FIFO or FIFO_LATEST_READY),
+     * not to MAILBOX or IMMEDIATE. */
+    uint32_t tm = plan->targeted;
+    if (tm < WUI_TK_VK_MODE_COUNT) {
+        tcaps.timing_abs = probe->per_mode_valid[tm]
+            ? probe->per_mode_timing_abs[tm] : probe->base_timing_abs;
+        tcaps.timing_rel = probe->per_mode_valid[tm]
+            ? probe->per_mode_timing_rel[tm] : probe->base_timing_rel;
+    } else {
+        tcaps.timing_abs = false;
+        tcaps.timing_rel = false;
     }
 
     *out_scaling = scaling;
@@ -870,7 +894,8 @@ bool wui_tk_vk_target_ensure_swapchain(wui_tk_gpu_target *target, uint32_t req_w
     }
 
     wui_tk_vk_mode_plan plan;
-    wui_tk_vk_plan_modes(&probe.mode_caps, unpaced || transaction, &plan);
+    bool init_unpaced = unpaced || transaction;
+    wui_tk_vk_plan_modes(&probe.mode_caps, init_unpaced, &plan);
 
     VkSurfaceCapabilitiesKHR caps;
     wui_tk_vk_scaling_caps scaling_caps;
@@ -878,7 +903,7 @@ bool wui_tk_vk_target_ensure_swapchain(wui_tk_gpu_target *target, uint32_t req_w
     uint32_t cap_min_images = 0u;
     uint32_t cap_max_images = 0u;
     vk_resolved_timing_caps tcaps = {0};
-    intersect_switchable_caps(&probe, &plan, &caps, &scaling_caps, &supported_flags,
+    intersect_switchable_caps(&probe, init_unpaced, &plan, &caps, &scaling_caps, &supported_flags,
                               &cap_min_images, &cap_max_images, &tcaps);
 
     uint32_t w = caps.currentExtent.width;
@@ -1047,8 +1072,8 @@ bool wui_tk_vk_target_ensure_swapchain(wui_tk_gpu_target *target, uint32_t req_w
     next.uses_present_wait2 = use_wait2;
     next.uses_timing = use_timing;
     next.timing_estimated = stage_choice.estimated;
-    next.timing_abs = ctx->timing_abs && tcaps.timing_abs;
-    next.timing_rel = ctx->timing_rel && tcaps.timing_rel;
+    next.timing_abs = use_timing && ctx->timing_abs && tcaps.timing_abs;
+    next.timing_rel = use_timing && ctx->timing_rel && tcaps.timing_rel;
     next.display_stage = stage_choice.display_stage;
     next.query_stages = stage_choice.query_stages;
 

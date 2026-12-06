@@ -506,7 +506,10 @@ static void window_geometry_event(
     bool suspended = (ev->window.state & YASL_STATE_SUSPENDED) != 0;
     if (suspended != w->suspended) {
         w->suspended = suspended;
-        if (!w->suspended) {
+        if (w->suspended) {
+            wui_tk_yasl_window_frame_timer_stop(w);
+            w->plan_fresh = false;
+        } else {
             wui_tk_yasl_window_redraw(w);
         }
         if (wui_tk_yasl_window_mounted(w)) {

@@ -1,6 +1,7 @@
 /* C++20 FFI smoke tests for wui_tk/cxx.hpp and wui_tk/wui_tk.h. */
 
 #include "wui_tk/cxx.hpp"
+#include "wui_tk/host_spi.h"
 #include "wui_tk/host_yasl.h"
 #include "wui_tk/host_yasl_inspector.h"
 #include "wui_tk/host_yasl_testing.h"
@@ -14,8 +15,15 @@
 #include <cstring>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
+
+static_assert(std::is_trivially_copyable_v<wui_tk_host_pacer>);
+static_assert(std::is_trivially_copyable_v<wui_tk_host_pacer_sample>);
+static_assert(std::is_trivially_copyable_v<wui_tk_host_frame_plan>);
+static_assert(std::is_standard_layout_v<wui_tk_app_window>);
+static_assert(std::is_standard_layout_v<wui_tk_app_window_ops>);
 
 static void test_slice_conversions(void) {
     const char *poison = reinterpret_cast<const char *>(static_cast<uintptr_t>(0x1u));

@@ -411,6 +411,23 @@ void wui_tk_vk_abandon_submitted_image(wui_tk_gpu_target *target, uint32_t image
     sc->deferred_release_mask |= (1u << image_index);
 }
 
+static void update_prev_target_ns(wui_tk_gpu_target *target, bool want_targeted,
+                                  bool attach_timing, bool target_encoded, uint64_t target_ns) {
+    wui_tk_vk_swapchain *sc = &target->sc;
+    if (!want_targeted || !attach_timing) {
+        sc->prev_target_ns = 0u;
+        return;
+    }
+    bool domains_dirty = atomic_load_explicit(&target->timing.time_domains_dirty,
+                                              memory_order_acquire);
+    /* Advance the relative anchor only for applied targets or the initial targeted seed when
+     * time domains are valid; never move prev_target_ns backwards on a stale target. */
+    if ((target_encoded || (sc->prev_target_ns == 0u && !domains_dirty)) &&
+        target_ns > sc->prev_target_ns) {
+        sc->prev_target_ns = target_ns;
+    }
+}
+
 enum wui_tk_vk_present_status wui_tk_vk_present(wui_tk_gpu_target *target, uint32_t image_index,
                                                 uint32_t pslot_idx, uint64_t submit_serial,
                                                 bool unpaced, bool transaction,
@@ -426,21 +443,31 @@ enum wui_tk_vk_present_status wui_tk_vk_present(wui_tk_gpu_target *target, uint3
     wui_tk_vk_timing_refresh_ui_props(target);
 
     uint32_t caps = 0u;
+    bool can_target = !unpaced && !transaction &&
+                      sc->uses_timing && sc->has_target_domain &&
+                      (sc->timing_abs || sc->timing_rel) &&
+                      sc->mode_plan.targeted < WUI_TK_VK_MODE_COUNT;
     if (sc->uses_timing && sc->has_target_domain) {
         caps |= WUI_TK_GPU_PRESENT_CAP_FEEDBACK;
         if (sc->timing_estimated) {
             caps |= WUI_TK_GPU_PRESENT_CAP_ESTIMATED;
         }
+        if (can_target) {
+            caps |= WUI_TK_GPU_PRESENT_CAP_TARGET;
+        }
     }
     uint32_t refresh_ns = 0u;
     uint32_t rate = 0u;
-    if (sc->has_timing_props && sc->refresh_duration_ns > 0u) {
-        refresh_ns = sc->refresh_duration_ns > UINT32_MAX
-            ? UINT32_MAX : (uint32_t)sc->refresh_duration_ns;
-        if (sc->refresh_interval_ns == sc->refresh_duration_ns) {
-            rate = WUI_TK_HOST_PRESENT_FIXED_RATE;
-        } else if (sc->refresh_interval_ns == UINT64_MAX) {
+    if (sc->has_timing_props) {
+        if (sc->refresh_duration_ns > 0u) {
+            refresh_ns = sc->refresh_duration_ns > UINT32_MAX
+                ? UINT32_MAX : (uint32_t)sc->refresh_duration_ns;
+        }
+        if (sc->refresh_interval_ns == UINT64_MAX) {
             rate = WUI_TK_HOST_PRESENT_VARIABLE_RATE;
+        } else if (sc->refresh_duration_ns > 0u &&
+                   sc->refresh_interval_ns == sc->refresh_duration_ns) {
+            rate = WUI_TK_HOST_PRESENT_FIXED_RATE;
         }
     }
     wui_tk_gpu_present_info hook_info = {
@@ -454,10 +481,11 @@ enum wui_tk_vk_present_status wui_tk_vk_present(wui_tk_gpu_target *target, uint3
         hook->prepare(hook->userdata, &hook_info, &req);
     }
 
+    bool want_targeted = can_target && req.target_ns != 0u;
     uint32_t want_mode = sc->current_mode;
     if (sc->uses_maint1) {
         uint32_t planned = wui_tk_vk_mode_for_present(
-            &sc->mode_plan, unpaced, false, transaction);
+            &sc->mode_plan, unpaced, want_targeted, transaction);
         if (planned < WUI_TK_VK_MODE_COUNT) {
             want_mode = planned;
         }
@@ -497,6 +525,17 @@ enum wui_tk_vk_present_status wui_tk_vk_present(wui_tk_gpu_target *target, uint3
         .presentStageQueries = sc->query_stages,
         .targetTimeDomainPresentStage = sc->target_domain_stage,
     };
+    bool target_encoded = false;
+    if (attach_timing &&
+        wui_tk_vk_present_carries_target(sc->current_mode, want_mode, want_targeted)) {
+        uint64_t target_time = 0u;
+        VkPresentTimingInfoFlagsEXT target_flags = 0u;
+        if (wui_tk_vk_timing_encode_target(target, &req, &target_time, &target_flags)) {
+            timing_entry.targetTime = target_time;
+            timing_entry.flags = target_flags;
+            target_encoded = true;
+        }
+    }
     VkPresentTimingsInfoEXT timings_info = {
         .sType = VK_STRUCTURE_TYPE_PRESENT_TIMINGS_INFO_EXT,
         .swapchainCount = 1u,
@@ -537,6 +576,7 @@ enum wui_tk_vk_present_status wui_tk_vk_present(wui_tk_gpu_target *target, uint3
             slot->gate_serial = submit_serial;
             sc->current_mode = want_mode;
         }
+        update_prev_target_ns(target, want_targeted, attach_timing, target_encoded, req.target_ns);
         status = WUI_TK_VK_PRESENT_SHOWN;
     } else if (pres == VK_SUBOPTIMAL_KHR) {
         if (sc->uses_maint1) {
@@ -544,6 +584,7 @@ enum wui_tk_vk_present_status wui_tk_vk_present(wui_tk_gpu_target *target, uint3
             slot->gate_serial = submit_serial;
             sc->current_mode = want_mode;
         }
+        update_prev_target_ns(target, want_targeted, attach_timing, target_encoded, req.target_ns);
         target->needs_rebuild = true;
         status = WUI_TK_VK_PRESENT_SHOWN;
     } else if (pres == VK_ERROR_OUT_OF_HOST_MEMORY || pres == VK_ERROR_OUT_OF_DEVICE_MEMORY) {

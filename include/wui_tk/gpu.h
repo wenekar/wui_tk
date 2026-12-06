@@ -189,7 +189,7 @@ typedef struct wui_tk_gpu_present_request {
     /* wui_tk_time_now_ns() value when the host started building the frame; echoed in the
      * report. */
     uint64_t frame_start_ns;
-    /* Refresh interval estimate of the host in nanoseconds, which the report carries when the
+    /* The host's refresh interval estimate in nanoseconds, which the report carries when the
      * swapchain reports no interval; 0 for none. */
     uint64_t refresh_hint_ns;
     /* Opaque host value echoed in the report as info.token. */

@@ -142,13 +142,14 @@ struct wui_tk_yasl_window {
      * on its feedback thread, so the report callbacks read only pacer,
      * main_watch, and x11, which live as long as the window. */
     wui_tk_yasl_present_ring present;
-    /* The hook of the renderer, whose reports carry the X11 rate and stage
-     * rewrite, and the hook of the YASL ring, whose reports YASL already
+    /* The hook of the renderer, whose reports mark X11 times as fixed-rate
+     * estimates, and the hook of the YASL ring, whose reports YASL already
      * classifies. */
     wui_tk_gpu_present_hook hook;
     wui_tk_gpu_present_hook cpu_hook;
     wui_tk_host_pacer pacer;
     wui_tk_host_frame_plan plan;
+    wui_tk_host_frame_plan active_plan;
     uint64_t frame_start_ns;
     /* The one-shot timer that starts a planned frame, or 0. It exists only
      * while a frame waits for its start. */
@@ -207,8 +208,10 @@ bool wui_tk_yasl_inject_pop(wui_tk_yasl_window *w, wui_tk_input_event *ev);
 void wui_tk_yasl_host_report_empty(wui_tk_yasl_host *host, wui_tk_yasl_window *last);
 /* Runs the service step of the owner. See wui_tk_yasl_host_hooks.service. */
 void wui_tk_yasl_host_run_service(wui_tk_yasl_host *host, uint64_t now_ms, bool modal);
-/* Deletes the frame timer of w and reports every tracked frame of w that has no
- * report yet as untracked. */
+/* Deletes the frame timer of w and discards its pending plan, if any. */
+void wui_tk_yasl_window_frame_timer_stop(wui_tk_yasl_window *w);
+/* Deletes the frame timer of w, discards any pending plan, and reports every
+ * tracked frame of w that has no report yet as untracked. */
 void wui_tk_yasl_window_present_stop(wui_tk_yasl_window *w);
 /* Plans the frame that a REFRESH of the main surface of w answers, unless a draw
  * of the main surface is already due. Returns true when the frame timer of w

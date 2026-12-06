@@ -19,8 +19,8 @@ typedef struct wui_tk_yasl_present_slot {
     uint64_t submit_ns;
 } wui_tk_yasl_present_slot;
 
-/* Presentation tracking state of a single surface. The UI thread owns the ring; it takes no
- * lock. */
+/* Presentation tracking state of a single surface. The UI thread owns the ring, so ring calls
+ * take no lock. */
 typedef struct wui_tk_yasl_present_ring {
     const wui_tk_gpu_present_hook *hook;
     uint64_t next_token;

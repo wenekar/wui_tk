@@ -242,6 +242,7 @@ if has_yasl
             'wui_tk_test_yasl_' + name,
             files('host_yasl/' + name + '_test.c'),
             c_args: test_assert_args,
+            include_directories: name == 'observer' ? src_inc : [],
             dependencies: [wui_tk_host_yasl_dep, yasl_dep],
             override_options: ['werror=true'],
         )
@@ -471,7 +472,7 @@ if has_vulkan
         files('render/vk_timing_ring_test.c'),
         c_args: test_assert_args,
         include_directories: src_inc,
-        dependencies: [wui_tk_render_dep, thread_dep] + vulkan_headers,
+        dependencies: [wui_tk_render_dep, wui_tk_host_common_dep, thread_dep] + vulkan_headers,
         override_options: ['werror=true'],
     )
     test('wui_tk_vk_timing_ring', test_vk_timing_ring, env: render_test_env, timeout: 30)
@@ -485,7 +486,7 @@ if has_vulkan and has_yasl and system == 'linux'
         files('render/vk_present_live_test.c'),
         c_args: test_assert_args,
         include_directories: src_inc,
-        dependencies: [wui_tk_render_dep, yasl_dep, thread_dep] + vulkan_headers,
+        dependencies: [wui_tk_render_dep, wui_tk_host_common_dep, yasl_dep, thread_dep] + vulkan_headers,
         override_options: ['werror=true'],
     )
     test('wui_tk_vk_present_live', test_vk_present_live, env: render_test_env, timeout: 60)

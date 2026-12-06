@@ -141,9 +141,10 @@ static void window_present_prepare(
     if (!(info->caps & WUI_TK_GPU_PRESENT_CAP_FEEDBACK)) {
         return;
     }
-    areq->flags = WUI_TK_GPU_PRESENT_TRACK | w->plan.flags;
+    uint32_t plan_flags = (info->caps & WUI_TK_GPU_PRESENT_CAP_TARGET) ? w->active_plan.flags : 0u;
+    areq->flags = WUI_TK_GPU_PRESENT_TRACK | plan_flags;
     areq->frame_start_ns = w->frame_start_ns;
-    areq->target_ns = w->plan.target_ns;
+    areq->target_ns = w->active_plan.target_ns;
     areq->refresh_hint_ns = window_frame_interval_ns(w);
     wui_tk_yasl_observer_box *box = w->host ? w->host->observer : NULL;
     if (box) {
@@ -197,21 +198,22 @@ static void window_present_report(void *userdata, const wui_tk_gpu_present_repor
     window_present_note(w, r, &info);
 }
 
-static void window_frame_timer_stop(wui_tk_yasl_window *w)
+void wui_tk_yasl_window_frame_timer_stop(wui_tk_yasl_window *w)
 {
     if (w->frame_timer) {
         yasl_loop_del_timer(w->host->loop, w->frame_timer);
         w->frame_timer = 0;
+        w->plan_fresh = false;
     }
 }
 
-/* Starts a frame of the main surface with the plan that a REFRESH made, or with
- * a plan that starts the frame at once. The frame starts now, so a pending
- * frame timer has nothing left to start. */
+/* Starts a frame of the main surface with the plan that a REFRESH or native
+ * redraw made, or with a plan that starts the frame at once. The frame starts
+ * now, so a pending frame timer has nothing left to start. */
 static void window_frame_begin(wui_tk_yasl_window *w)
 {
     uint64_t now = wui_tk_time_now_ns();
-    window_frame_timer_stop(w);
+    wui_tk_yasl_window_frame_timer_stop(w);
 #ifndef __APPLE__
     if (!w->plan_fresh) {
         wui_tk_host_plan_frame(&w->pacer, now,
@@ -219,6 +221,7 @@ static void window_frame_begin(wui_tk_yasl_window *w)
                                w->present_caps, window_frame_interval_ns(w), &w->plan);
     }
 #endif
+    w->active_plan = w->plan;
     w->plan_fresh = false;
     w->input_since_frame = false;
     w->frame_start_ns = now;
@@ -242,14 +245,53 @@ static uint64_t window_frame_due(void *userdata, uint64_t id, uint64_t interval_
     return 0;
 }
 
+/* Schedules a paced frame for a native GPU main surface using the pacer's
+ * just-in-time start instead of an open-loop frame-request timer. */
+static void window_schedule_native_draw(
+    wui_tk_yasl_window *w,
+    struct wui_tk_yasl_native *n)
+{
+    if (n->needs_draw) {
+        return;
+    }
+    if (w->frame_timer) {
+        if (!w->input_since_frame) {
+            return;
+        }
+        /* Input arrived while a continuous frame waited; cancel the timer and
+         * start an on-demand frame at once. */
+        wui_tk_yasl_window_frame_timer_stop(w);
+    }
+    uint64_t now = wui_tk_time_now_ns();
+    uint64_t interval = window_frame_interval_ns(w);
+    uint64_t period = interval ? interval : WINDOW_DEFAULT_REFRESH_NS;
+    bool continuous = !w->input_since_frame && w->frame_start_ns &&
+                      now - w->frame_start_ns <= 2 * period;
+    wui_tk_host_plan_frame(&w->pacer, now,
+                           continuous ? WUI_TK_HOST_FRAME_CONTINUOUS : WUI_TK_HOST_FRAME_ON_DEMAND,
+                           w->present_caps, interval, &w->plan);
+    w->plan_fresh = true;
+    if (w->plan.start_ns > now && w->host && w->host->loop) {
+        uint64_t wait_ns = w->plan.start_ns - now;
+        uint64_t delay_ns = wait_ns > WUI_TK_MS_TO_NS(1) ? wait_ns - WUI_TK_MS_TO_NS(1) : 0;
+        w->frame_timer = yasl_loop_add_timer(w->host->loop, delay_ns, window_frame_due, w);
+        if (w->frame_timer) {
+            return;
+        }
+    }
+    n->needs_draw = true;
+    wui_tk_yasl_host_schedule(w->host);
+}
+
 bool wui_tk_yasl_window_defer_refresh(wui_tk_yasl_window *w)
 {
     if (w->frame_timer) {
         return true;
     }
     struct wui_tk_yasl_native *n = w->surface ? native_find(w, w->surface) : NULL;
-    /* GPU surfaces do not report through the YASL ring, so their frames start
-     * at once. A draw that is already due keeps the plan made for it. */
+    /* Native GPU surfaces plan in wui_tk_yasl_window_redraw() instead of
+     * waiting for REFRESH. A draw that is already due retains the plan made
+     * for it. */
     if (w->unpaced || !n || n->gpu_layer || n->needs_draw || !w->host || !w->host->loop) {
         return false;
     }
@@ -279,7 +321,8 @@ bool wui_tk_yasl_window_defer_refresh(wui_tk_yasl_window *w)
 
 void wui_tk_yasl_window_present_stop(wui_tk_yasl_window *w)
 {
-    window_frame_timer_stop(w);
+    wui_tk_yasl_window_frame_timer_stop(w);
+    w->plan_fresh = false;
     wui_tk_yasl_present_flush(&w->present);
 }
 
@@ -307,7 +350,7 @@ static bool window_main_native_add(wui_tk_yasl_window *w, struct yasl_surface *s
 
 void wui_tk_yasl_window_redraw(wui_tk_yasl_window *w)
 {
-    if (!w || !w->surface || w->closed) {
+    if (!w || !w->surface || w->closed || w->suspended) {
         return;
     }
     if (w->unpaced) {
@@ -321,13 +364,22 @@ void wui_tk_yasl_window_redraw(wui_tk_yasl_window *w)
         wui_tk_yasl_host_schedule(w->host);
         return;
     }
-    /* The request paces the draw: the display answers it, so the window cannot
-     * draw faster than the display. Requests coalesce, and a request made
-     * during a draw is kept. Input is read at once; only the draw waits. A
-     * main surface whose frame timer runs already has its frame scheduled. */
+    /* CPU surfaces request a REFRESH for back-pressure; native GPU surfaces
+     * plan their start directly with the frame pacer so continuous frames start
+     * just in time without an open-loop frame-request timer. */
     for (int i = 0; i < w->native_count; i++) {
-        struct yasl_surface *s = w->natives[i].surface;
-        if (s && !(w->frame_timer && s == w->surface)) {
+        struct wui_tk_yasl_native *n = &w->natives[i];
+        struct yasl_surface *s = n->surface;
+        if (!s) {
+            continue;
+        }
+#ifndef __APPLE__
+        if (s == w->surface && n->gpu_layer) {
+            window_schedule_native_draw(w, n);
+            continue;
+        }
+#endif
+        if (!(w->frame_timer && s == w->surface)) {
             yasl_surface_request_frame(s);
         }
     }

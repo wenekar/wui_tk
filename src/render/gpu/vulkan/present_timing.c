@@ -185,6 +185,28 @@ uint64_t wui_tk_vk_qpc_to_ns(uint64_t ticks, uint64_t freq) {
     return (sec_ns > UINT64_MAX - rem_ns) ? UINT64_MAX : sec_ns + rem_ns;
 }
 
+uint64_t wui_tk_vk_ns_to_qpc(uint64_t ns, uint64_t freq) {
+    if (freq == 0u || ns == 0u) {
+        return 0u;
+    }
+    uint64_t sec = ns / UINT64_C(1000000000);
+    uint64_t rem = ns % UINT64_C(1000000000);
+    if (sec > UINT64_MAX / freq) {
+        return 0u;
+    }
+    uint64_t sec_ticks = sec * freq;
+    uint64_t rem_ticks;
+    if (freq <= UINT64_MAX / UINT64_C(1000000000)) {
+        rem_ticks = (rem * freq) / UINT64_C(1000000000);
+    } else {
+        rem_ticks = (uint64_t)(((double)rem * (double)freq) / 1e9);
+    }
+    if (sec_ticks > UINT64_MAX - rem_ticks) {
+        return 0u;
+    }
+    return sec_ticks + rem_ticks;
+}
+
 static uint64_t host_qpc_freq(const wui_tk_gpu_target *target) {
     if (target && target->timing.test_qpc_freq > 0u) {
         return target->timing.test_qpc_freq;
@@ -274,6 +296,106 @@ static uint64_t apply_offset_ns(uint64_t t, int64_t offset) {
     }
     uint64_t sub = (uint64_t)(-(offset + 1)) + 1u;
     return t > sub ? t - sub : 0u;
+}
+
+static bool unapply_offset_ns(uint64_t host_ns, int64_t offset, uint64_t *out_domain_ns) {
+    if (offset >= 0) {
+        uint64_t sub = (uint64_t)offset;
+        if (host_ns <= sub) {
+            return false;
+        }
+        *out_domain_ns = host_ns - sub;
+        return true;
+    }
+    uint64_t add = (uint64_t)(-(offset + 1)) + 1u;
+    if (host_ns > UINT64_MAX - add) {
+        return false;
+    }
+    *out_domain_ns = host_ns + add;
+    return true;
+}
+
+static bool domain_is_nanoseconds(VkTimeDomainKHR domain) {
+    return domain == VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR ||
+           domain == VK_TIME_DOMAIN_CLOCK_MONOTONIC_RAW_KHR ||
+           domain == VK_TIME_DOMAIN_SWAPCHAIN_LOCAL_EXT ||
+           domain == VK_TIME_DOMAIN_PRESENT_STAGE_LOCAL_EXT;
+}
+
+bool wui_tk_vk_timing_encode_target(const wui_tk_gpu_target *target,
+                                    const wui_tk_gpu_present_request *req,
+                                    uint64_t *out_target_time,
+                                    VkPresentTimingInfoFlagsEXT *out_flags) {
+    *out_target_time = 0u;
+    *out_flags = 0u;
+    if (!target || !req || req->target_ns == 0u) {
+        return false;
+    }
+    const wui_tk_vk_swapchain *sc = &target->sc;
+    if (!sc->uses_timing || !sc->has_target_domain) {
+        return false;
+    }
+    if (atomic_load_explicit(&target->timing.time_domains_dirty, memory_order_acquire)) {
+        return false;
+    }
+
+    VkPresentTimingInfoFlagsEXT flags = 0u;
+    if ((req->flags & WUI_TK_GPU_PRESENT_NEAREST) != 0u) {
+        flags |= VK_PRESENT_TIMING_INFO_PRESENT_AT_NEAREST_REFRESH_CYCLE_BIT_EXT;
+    }
+
+    if (sc->timing_abs) {
+        uint64_t domain_time = 0u;
+        if (sc->target_domain == WUI_TK_VK_HOST_TIME_DOMAIN) {
+            if (WUI_TK_VK_HOST_TIME_DOMAIN == VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR) {
+                domain_time = wui_tk_vk_ns_to_qpc(req->target_ns, host_qpc_freq(target));
+            } else {
+                domain_time = req->target_ns;
+            }
+        } else {
+            if (!domain_is_nanoseconds(sc->target_domain)) {
+                return false;
+            }
+            wui_tk_vk_cal_snapshot cal;
+            if (!wui_tk_vk_cal_read(&target->timing.cal_seqlock, &cal) ||
+                cal.time_domains_counter != sc->time_domains_counter ||
+                cal.domain != sc->target_domain ||
+                cal.domain_id != sc->target_domain_id ||
+                cal.stage != sc->target_domain_stage) {
+                return false;
+            }
+            if (!unapply_offset_ns(req->target_ns, cal.offset_ns, &domain_time)) {
+                return false;
+            }
+        }
+        if (domain_time == 0u) {
+            return false;
+        }
+        *out_target_time = domain_time;
+        *out_flags = flags;
+        return true;
+    }
+
+    if (sc->timing_rel) {
+        if (sc->prev_target_ns == 0u || req->target_ns <= sc->prev_target_ns) {
+            return false;
+        }
+        uint64_t delta_ns = req->target_ns - sc->prev_target_ns;
+        uint64_t rel_time = 0u;
+        if (sc->target_domain == VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR) {
+            rel_time = wui_tk_vk_ns_to_qpc(delta_ns, host_qpc_freq(target));
+        } else if (domain_is_nanoseconds(sc->target_domain)) {
+            rel_time = delta_ns;
+        }
+        if (rel_time == 0u) {
+            return false;
+        }
+        *out_target_time = rel_time;
+        *out_flags = flags | VK_PRESENT_TIMING_INFO_PRESENT_AT_RELATIVE_TIME_BIT_EXT;
+        return true;
+    }
+
+    return false;
 }
 
 void wui_tk_vk_cal_publish(wui_tk_vk_cal_seqlock *sl, const wui_tk_vk_cal_snapshot *snap) {
@@ -524,15 +646,18 @@ static uint32_t swapchain_refresh_for_entry(const wui_tk_vk_swapchain *sc,
     if (out_rate_flags) {
         *out_rate_flags = 0u;
     }
-    if (sc && sc->has_timing_props && sc->refresh_duration_ns > 0u) {
+    if (sc && sc->has_timing_props) {
         if (out_rate_flags) {
-            if (sc->refresh_interval_ns == sc->refresh_duration_ns) {
-                *out_rate_flags = WUI_TK_HOST_PRESENT_FIXED_RATE;
-            } else if (sc->refresh_interval_ns == UINT64_MAX) {
+            if (sc->refresh_interval_ns == UINT64_MAX) {
                 *out_rate_flags = WUI_TK_HOST_PRESENT_VARIABLE_RATE;
+            } else if (sc->refresh_duration_ns > 0u &&
+                       sc->refresh_interval_ns == sc->refresh_duration_ns) {
+                *out_rate_flags = WUI_TK_HOST_PRESENT_FIXED_RATE;
             }
         }
-        return clamp_refresh_u32(sc->refresh_duration_ns);
+        if (sc->refresh_duration_ns > 0u) {
+            return clamp_refresh_u32(sc->refresh_duration_ns);
+        }
     }
     return clamp_refresh_u32(e ? e->refresh_hint_ns : 0u);
 }
@@ -1015,7 +1140,7 @@ static void query_timing_props_ui(wui_tk_gpu_target *target, wui_tk_vk_swapchain
         sc->refresh_duration_ns = tp.refreshDuration;
         sc->refresh_interval_ns = tp.refreshInterval;
         sc->timing_props_counter = counter;
-        sc->has_timing_props = (tp.refreshDuration > 0u);
+        sc->has_timing_props = true;
     } else if (vr == VK_NOT_READY) {
         sc->refresh_duration_ns = 0u;
         sc->refresh_interval_ns = 0u;

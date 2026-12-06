@@ -665,7 +665,7 @@ static int test_opaque_format(void)
     assert(xrgb != argb);
     assert(commit_checked(mc, s, surf_id, &rect, WL_SHM_FORMAT_XRGB8888, part) == xrgb);
     (void)commit_checked(mc, s, surf_id, NULL, WL_SHM_FORMAT_XRGB8888, full);
-    /* Declaring the same opacity again keeps the buffers. */
+    /* Declaring the same opacity again preserves the buffers. */
     assert(yasl_surface_set_opaque(s, true) == 0);
     (void)commit_checked(mc, s, surf_id, &rect, WL_SHM_FORMAT_XRGB8888, part);
 

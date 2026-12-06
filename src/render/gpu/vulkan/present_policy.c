@@ -85,6 +85,15 @@ void wui_tk_vk_plan_modes(const wui_tk_vk_mode_caps *caps, bool unpaced,
     }
 
     uint32_t create_mode = unpaced ? want_unpaced : want_untargeted;
+    if (caps->maint1 && caps->targets && !has_flr &&
+        want_targeted == WUI_TK_VK_MODE_FIFO && create_mode != WUI_TK_VK_MODE_FIFO &&
+        (caps->compatible[WUI_TK_VK_MODE_FIFO] & WUI_TK_VK_MODE_BIT(create_mode)) != 0u) {
+        /* Create in FIFO while keeping MAILBOX and unpaced modes in the switchable set: VVL
+         * 1.4.363 checks VUID-VkPresentTimingsInfoEXT-pSwapchains-12235 against the swapchain's
+         * creation presentMode rather than per-present VkSwapchainPresentModeInfoKHR switches,
+         * while untargeted presents still switch to MAILBOX from present 0. */
+        create_mode = WUI_TK_VK_MODE_FIFO;
+    }
     uint32_t compat = WUI_TK_VK_MODE_BIT(create_mode);
     if (caps->maint1) {
         compat |= (caps->compatible[create_mode] & avail);

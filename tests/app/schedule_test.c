@@ -10,6 +10,7 @@
 #include "app/testing.h"
 #include "wui_tk/app.h"
 #include "wui_tk/damage.h"
+#include "wui_tk/font.h"
 #include "wui_tk/render.h"
 
 #include <assert.h>
@@ -39,6 +40,9 @@ typedef enum fake_mode {
     /* The UI animates a label and a moving block, and the host renders each frame and checks
      * the frame's damage against the pixels that differ from the previous committed frame. */
     MODE_DAMAGE,
+    /* Exercises every full-repaint trigger of track_cpu_damage() and the glyph-atlas overflow
+     * tracker reset in run_loop(). */
+    MODE_DAMAGE_TRIGGERS,
 } fake_mode;
 
 typedef struct fake_frame {
@@ -79,10 +83,24 @@ typedef struct fake_host {
     wui_tk_label *label;
     wui_tk_widget block;
     unsigned step;
+    /* MODE_DAMAGE_TRIGGERS state: scripted geometry, optional CPU image, and per-frame full
+     * damage observations. */
+    wui_tk_vec2i geom_size;
+    wui_tk_vec2i geom_pixels;
+    bool paint_cpu_image;
+    uint64_t cpu_image_gen;
+    bool trigger_full[20];
+    bool saw_atlas_overflow;
 } fake_host;
 
 static fake_host g_host;
 static uint32_t g_pixels[2][DAMAGE_W * DAMAGE_H];
+static uint32_t g_cpu_img_px[4 * 4] = {
+    0xFF2080E0u, 0xFF2080E0u, 0xFF2080E0u, 0xFF2080E0u,
+    0xFF2080E0u, 0xFFE08020u, 0xFFE08020u, 0xFF2080E0u,
+    0xFF2080E0u, 0xFFE08020u, 0xFFE08020u, 0xFF2080E0u,
+    0xFF2080E0u, 0xFF2080E0u, 0xFF2080E0u, 0xFF2080E0u,
+};
 
 static uint64_t now_ns(void) {
     return wui_tk_time_now_ns();
@@ -184,9 +202,66 @@ static void fake_wake(wui_tk_app_window *window) {
 
 static wui_tk_app_geometry fake_geometry(wui_tk_app_window *window) {
     fake_host *h = window->state;
+    if (h->mode == MODE_DAMAGE_TRIGGERS) {
+        return (wui_tk_app_geometry){ .size = h->geom_size, .pixels = h->geom_pixels };
+    }
     wui_tk_vec2i size = h->mode == MODE_DAMAGE ? (wui_tk_vec2i){ DAMAGE_W, DAMAGE_H }
                                                : (wui_tk_vec2i){ 64, 48 };
     return (wui_tk_app_geometry){ .size = size, .pixels = size };
+}
+
+/* Saturates the font session's glyph atlas on one frame (growing to 4096 px, reclaiming once,
+ * and filling it again so the next frame starts with overflowed + saturated), then on the next
+ * frame drops one new glyph so wui_tk_font_needs_frame() returns true. */
+static void saturate_atlas(wui_tk_app_window *window) {
+    static uint32_t scratch[16 * 16];
+    wui_tk_font_text_metrics metrics = {0};
+    assert(wui_tk_font_get_text_metrics(window->fonts, NULL, &metrics) == WUI_TK_OK);
+    uint64_t epoch0 = 0u;
+    assert(wui_tk_font_get_epoch(window->fonts, &epoch0) == WUI_TK_OK);
+    wui_tk_scene fill = {0};
+    wui_tk_color fg = { .r = 255, .g = 255, .b = 255, .a = 255 };
+    wui_tk_color bg = { .r = 0, .g = 0, .b = 0, .a = 255 };
+    uint64_t epoch = epoch0;
+    unsigned extra = 0u;
+    for (unsigned round = 0u; round < 160u; round++) {
+        assert(wui_tk_scene_reset(&fill, wui_tk_rect2f_make(0.0f, 0.0f, 2000.0f, 2000.0f)) ==
+               WUI_TK_OK);
+        wui_tk_scene_text_style st = {
+            .size_px = 600.0f + (float)round * 2.0f,
+            .color = fg,
+        };
+        assert(wui_tk_scene_add_text_run_px(&fill, wui_tk_rect2i_make(0, 0, 2000, 2000),
+                                            WUI_TK_LIT("ABCDEFGH"), &st) == WUI_TK_OK);
+        assert(wui_tk_renderer_render_xrgb(window->renderer, &fill, scratch, 16, 16, 16,
+                                           wui_tk_rect2i_make(0, 0, 16, 16), bg, 1.0f, 0u) ==
+               WUI_TK_OK);
+        assert(wui_tk_font_get_epoch(window->fonts, &epoch) == WUI_TK_OK);
+        /* 3 grows (512 -> 1024 -> 2048 -> 4096) + 1 mid-frame reclaim = epoch0 + 4; then pack
+         * enough large glyphs to saturate the reclaimed 4096 px atlas completely. */
+        if (epoch >= epoch0 + 4u && ++extra >= 40u) {
+            break;
+        }
+    }
+    wui_tk_scene_destroy(&fill);
+    assert(epoch >= epoch0 + 4u && !wui_tk_font_needs_frame(window->fonts));
+}
+
+static void trigger_atlas_needs_frame(wui_tk_app_window *window) {
+    static uint32_t scratch[16 * 16];
+    wui_tk_scene one = {0};
+    wui_tk_color fg = { .r = 255, .g = 255, .b = 255, .a = 255 };
+    wui_tk_color bg = { .r = 0, .g = 0, .b = 0, .a = 255 };
+    assert(wui_tk_scene_reset(&one, wui_tk_rect2f_make(0.0f, 0.0f, 2000.0f, 2000.0f)) ==
+           WUI_TK_OK);
+    wui_tk_scene_text_style st = { .size_px = 1200.0f, .color = fg };
+    assert(wui_tk_scene_add_text_run_px(&one, wui_tk_rect2i_make(0, 0, 2000, 2000),
+                                        WUI_TK_LIT("Z"), &st) == WUI_TK_OK);
+    assert(wui_tk_renderer_render_xrgb(window->renderer, &one, scratch, 16, 16, 16,
+                                       wui_tk_rect2i_make(0, 0, 16, 16), bg, 1.0f, 0u) ==
+           WUI_TK_OK);
+    wui_tk_scene_destroy(&one);
+    assert(wui_tk_font_needs_frame(window->fonts));
 }
 
 /* Renders scene, which the runner passes with damage, and counts the pixels that differ from
@@ -248,6 +323,35 @@ static wui_tk_status fake_present(wui_tk_app_window *window, const wui_tk_scene 
     if (h->mode == MODE_DAMAGE && !check_damage(h, scene, clear, dpr, now_ms)) {
         window->retry_frame = true;
         return WUI_TK_ERR_IO;
+    }
+    if (h->mode == MODE_DAMAGE_TRIGGERS) {
+        unsigned idx = h->presents++;
+        assert(idx < 20u);
+        h->trigger_full[idx] = (window->cpu_damage == NULL);
+        int32_t w = geometry->pixels.x;
+        int32_t ht = geometry->pixels.y;
+        assert(w > 0 && w <= DAMAGE_W && ht > 0 && ht <= DAMAGE_H);
+        assert(wui_tk_renderer_render_xrgb(window->renderer, scene, g_pixels[0], w, ht, w,
+                                           wui_tk_rect2i_make(0, 0, w, ht), clear, dpr, now_ms) ==
+               WUI_TK_OK);
+        /* Frame 11 saturates the glyph atlas; frame 12 drops one new glyph so
+         * wui_tk_font_needs_frame() triggers run_loop() to reset cpu_tracker for frame 13. */
+        if (idx == 11u) {
+            saturate_atlas(window);
+        } else if (idx == 12u) {
+            trigger_atlas_needs_frame(window);
+            h->saw_atlas_overflow = true;
+        }
+        /* Pre-stage geometry changes before the next loop pass reads fake_geometry(). */
+        if (idx == 3u) {
+            /* Pixel-size change with constant dpr = 1.0 (320x200 -> 300x200). */
+            h->geom_size = wui_tk_vec2i_make(300, 200);
+            h->geom_pixels = wui_tk_vec2i_make(300, 200);
+        } else if (idx == 5u) {
+            /* Scale/dpr change with fixed pixels = 300x200 (dpr 1.0 -> 2.0). */
+            h->geom_size = wui_tk_vec2i_make(150, 100);
+            h->geom_pixels = wui_tk_vec2i_make(300, 200);
+        }
     }
     const wui_tk_gpu_present_hook *hook = window->cpu_present;
     assert(hook && h->count < MAX_FRAMES);
@@ -325,6 +429,35 @@ static uint64_t schedule_tick(wui_tk_widget *root, uint64_t now_ms) {
         wui_tk_widget_invalidate_flags(&h->block, WUI_TK_WIDGET_INVALIDATE_PAINT);
         return now_ms + 1u;
     }
+    if (h->mode == MODE_DAMAGE_TRIGGERS) {
+        unsigned next = h->presents;
+        if (next >= 15u) {
+            wui_tk_app_request_quit(NULL);
+            return 0u;
+        }
+        if (next == 2u) {
+            /* Empty-damage rule: keep the scene identical to frame 1. */
+            return now_ms + 1u;
+        }
+        /* Every other frame moves the block so scene damage is non-empty, ensuring each full
+         * repaint comes from its own trigger rather than from the empty-damage rule. */
+        ++h->step;
+        wui_tk_widget_invalidate_flags(&h->block, WUI_TK_WIDGET_INVALIDATE_PAINT);
+        if (next == 8u) {
+            wui_tk_palette light = wui_tk_palette_preset(WUI_TK_THEME_LIGHT);
+            wui_tk_metrics metrics = wui_tk_metrics_default(2.0f);
+            wui_tk_surface_set_theme(wui_tk_widget_surface(root), &light, &metrics);
+        } else if (next == 10u) {
+            h->paint_cpu_image = true;
+            h->cpu_image_gen = 0u;
+        } else if (next == 11u) {
+            h->paint_cpu_image = true;
+            h->cpu_image_gen = 1u;
+        } else if (next == 12u) {
+            h->paint_cpu_image = false;
+        }
+        return now_ms + 1u;
+    }
     if (h->mode != MODE_LATE_REPORTS) {
         return 0u;
     }
@@ -347,6 +480,14 @@ static void paint_block(const wui_tk_widget *widget, wui_tk_paint_context *paint
     int32_t x = (int32_t)(h->step * 7u % 250u);
     (void)wui_tk_paint_rect(paint, wui_tk_rect2i_make(x, 8, 24, 24),
                             (wui_tk_color){ .r = 220, .g = 40, .b = 40, .a = 255 });
+    if (h->paint_cpu_image) {
+        wui_tk_image_ref img = {
+            .pixels = g_cpu_img_px,
+            .size = wui_tk_vec2i_make(4, 4),
+            .gen = h->cpu_image_gen,
+        };
+        (void)wui_tk_paint_image(paint, wui_tk_vec2i_make(4, 4), &img);
+    }
 }
 
 static wui_tk_status run_mode(fake_mode mode, uint64_t report_delay) {
@@ -358,9 +499,11 @@ static wui_tk_status run_mode(fake_mode mode, uint64_t report_delay) {
     g_host.mode = mode;
     g_host.report_delay = report_delay;
     g_host.burst_left = mode == MODE_EVENT_BURST ? 15u : 0u;
+    g_host.geom_size = wui_tk_vec2i_make(DAMAGE_W, DAMAGE_H);
+    g_host.geom_pixels = wui_tk_vec2i_make(DAMAGE_W, DAMAGE_H);
     wui_tk_widget root;
     wui_tk_widget_init(&root, &ops, &g_host);
-    if (mode == MODE_DAMAGE) {
+    if (mode == MODE_DAMAGE || mode == MODE_DAMAGE_TRIGGERS) {
         g_host.label = wui_tk_label_new(&root, "Frame 0");
         assert(g_host.label);
         wui_tk_widget_init(&g_host.block, &block_ops, &g_host);
@@ -429,6 +572,46 @@ static void test_damage(void) {
     assert(h->full_after_failure && h->full >= 2u && h->partial >= 25u);
 }
 
+/* Verifies every full-repaint trigger of track_cpu_damage() and the glyph-atlas overflow
+ * tracker reset, with partial-damage baselines between triggers. */
+static void test_damage_triggers(void) {
+    fake_host *h = &g_host;
+    printf("damage triggers: %u presents, atlas_overflow=%d\n", h->presents,
+           (int)h->saw_atlas_overflow);
+    assert(h->presents == 15u && h->saw_atlas_overflow);
+    /* 0: initial full frame. */
+    assert(h->trigger_full[0]);
+    /* 1: baseline partial move. */
+    assert(!h->trigger_full[1]);
+    /* 2: empty-damage rule (scene identical to frame 1). */
+    assert(h->trigger_full[2]);
+    /* 3: partial move. */
+    assert(!h->trigger_full[3]);
+    /* 4: pixel-size change (320x200 -> 300x200) at fixed dpr = 1.0. */
+    assert(h->trigger_full[4]);
+    /* 5: partial move at 300x200. */
+    assert(!h->trigger_full[5]);
+    /* 6: scale/dpr change (1.0 -> 2.0) at fixed pixels = 300x200. */
+    assert(h->trigger_full[6]);
+    /* 7: partial move at dpr = 2.0. */
+    assert(!h->trigger_full[7]);
+    /* 8: clear-color change via wui_tk_surface_set_theme(). */
+    assert(h->trigger_full[8]);
+    /* 9: partial move on light theme. */
+    assert(!h->trigger_full[9]);
+    /* 10: generationless CPU image (gen == 0). */
+    assert(h->trigger_full[10]);
+    /* 11: CPU image with nonzero gen == 1 stays partial. */
+    assert(!h->trigger_full[11]);
+    /* 12: partial move before atlas overflow triggers after present. */
+    assert(!h->trigger_full[12]);
+    /* 13: frame after wui_tk_font_needs_frame() resets cpu_tracker carries full damage even
+     * with a non-empty block move. */
+    assert(h->trigger_full[13]);
+    /* 14: resumes partial damage. */
+    assert(!h->trigger_full[14]);
+}
+
 int main(void) {
     wui_tk_app_set_test_window_ops(&fake_ops);
     wui_tk_status status = run_mode(MODE_LATE_REPORTS, 44u * MS);
@@ -444,6 +627,8 @@ int main(void) {
     test_withheld();
     assert(run_mode(MODE_DAMAGE, 2u * MS) == WUI_TK_OK);
     test_damage();
+    assert(run_mode(MODE_DAMAGE_TRIGGERS, 2u * MS) == WUI_TK_OK);
+    test_damage_triggers();
     wui_tk_app_set_test_window_ops(NULL);
     return 0;
 }

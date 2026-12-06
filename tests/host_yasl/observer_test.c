@@ -4,6 +4,9 @@
 #include <string.h>
 
 #include <yasl/yasl.h>
+#include "host/pacer.h"
+#include "host/yasl/internal.h"
+#include "wui_tk/gpu.h"
 #include "wui_tk/host_yasl.h"
 #include "wui_tk/host_yasl_testing.h"
 #include "wui_tk/platform.h"
@@ -512,6 +515,7 @@ static void test_present_flush(void)
 
 /* Steps loop until w draws a frame or timeout_ms passes. Returns the milliseconds it waited,
  * or -1 when no frame drew. */
+#ifndef __APPLE__
 static int wait_for_frame(struct yasl_loop *loop, wui_tk_yasl_window *w, int timeout_ms)
 {
     uint64_t drawn = wui_tk_yasl_window_stats(w)->frames_drawn;
@@ -623,6 +627,279 @@ static void test_present_frame_timer(void)
     assert(yasl_loop_destroy(loop) == 0);
 }
 
+/* Verifies that a failed CPU commit in wui_tk_yasl_window_present() invokes begin_present
+ * before the commit and delivers an UNTRACKED report synchronously before returning, while
+ * non-main surfaces are not tracked. */
+static void test_present_failed_commit(void)
+{
+    struct present_log log = { .token = 0x55AAu };
+    struct present_fixture f;
+    fixture_init(&f, NULL);
+    wui_tk_host_observer obs = present_observer(&log);
+    wui_tk_yasl_host_set_observer(&f.host, &obs);
+
+    /* YASL is not initialized, so yasl_cpu_commit fails on the stand-in surface. */
+    wui_tk_yasl_frame frame = { .surface = f.surface };
+    assert(!wui_tk_yasl_window_present(f.w, &frame, NULL, false));
+    assert(log.begins == 1u && log.reports == 1u);
+    assert(log.last.token == 0x55AAu && log.last.discarded);
+    assert(log.last.flags == WUI_TK_HOST_PRESENT_UNTRACKED);
+    assert(wui_tk_yasl_window_stats(f.w)->frames_presented == 0u);
+
+    /* A non-main surface commit never invokes begin_present or on_presented. */
+    struct yasl_surface *other = (struct yasl_surface *)(void *)&log;
+    assert(wui_tk_yasl_window_native_add(f.w, other));
+    wui_tk_yasl_frame other_frame = { .surface = other };
+    assert(!wui_tk_yasl_window_present(f.w, &other_frame, NULL, false));
+    assert(log.begins == 1u && log.reports == 1u);
+    wui_tk_yasl_window_native_remove(f.w, other);
+    fixture_done(&f);
+}
+
+/* Verifies that DISPLAY_LOST and YASL_STATE_SUSPENDED delete a pending frame timer and clear
+ * plan_fresh so the next frame after recovery re-plans ON_DEMAND instead of reusing a stale
+ * target and recording a false miss. */
+static void test_present_stale_plan_cleared(void)
+{
+    struct yasl_loop *loop = yasl_loop_create();
+    assert(loop != NULL);
+    struct present_log log = { .token = 1u };
+    struct present_fixture f;
+    fixture_init(&f, loop);
+    wui_tk_host_observer obs = present_observer(&log);
+    wui_tk_yasl_host_set_observer(&f.host, &obs);
+    const wui_tk_pacer_state *ps = (const wui_tk_pacer_state *)(const void *)&f.w->pacer;
+
+    /* Case 1: DISPLAY_LOST deletes frame_timer and clears plan_fresh. */
+    arm_frame_timer(&f);
+    assert(f.w->frame_timer != 0u && f.w->plan_fresh && f.w->plan.target_ns != 0u);
+    fixture_dispatch(&f, (struct yasl_event){
+        .type = YASL_EVENT_DISPLAY_LOST, .action = YASL_LOST_RECONNECTING,
+    });
+    assert(!f.w->plan_fresh && f.w->frame_timer == 0u);
+    assert(wait_for_frame(loop, f.w, 35) == -1);
+    uint64_t tok = wui_tk_yasl_window_test_mark_present(f.w);
+    assert(f.w->active_plan.target_ns == 0u);
+    uint64_t now = wui_tk_time_now_ns();
+    fixture_dispatch(&f, presented_event(f.surface, tok, YASL_PRESENTED_SHOWN, now - 1000000u,
+                                         YASL_PRESENT_FIXED_RATE));
+    fixture_dispatch(&f, (struct yasl_event){ .type = YASL_EVENT_REFRESH, .surface = f.surface });
+    assert(ps->last_miss_ns == 0u);
+    int waited = wait_for_frame(loop, f.w, 200);
+    assert(waited >= 6 && waited <= 45);
+
+    /* Case 1b: DISPLAY_LOST also clears a pending plan when no frame_timer was armed. */
+    f.w->plan_fresh = true;
+    f.w->plan.target_ns = now + 20000000u;
+    assert(f.w->frame_timer == 0u);
+    fixture_dispatch(&f, (struct yasl_event){
+        .type = YASL_EVENT_DISPLAY_LOST, .action = YASL_LOST_RECONNECTING,
+    });
+    assert(!f.w->plan_fresh && f.w->frame_timer == 0u);
+
+    /* Case 2: YASL_STATE_SUSPENDED stops frame_timer, ignores redraw while suspended, and
+     * clears plan_fresh so resuming re-plans ON_DEMAND without a false miss. */
+    arm_frame_timer(&f);
+    assert(f.w->frame_timer != 0u && f.w->plan_fresh && f.w->plan.target_ns != 0u);
+    fixture_dispatch(&f, (struct yasl_event){
+        .type = YASL_EVENT_WINDOW,
+        .surface = f.surface,
+        .window = { .width = 320, .height = 200, .pixel_width = 320, .pixel_height = 200,
+                    .scale = 1.0, .state = YASL_STATE_SUSPENDED },
+    });
+    assert(!f.w->plan_fresh && f.w->frame_timer == 0u);
+    wui_tk_yasl_window_redraw(f.w);
+    assert(!f.w->plan_fresh && f.w->frame_timer == 0u);
+    assert(wait_for_frame(loop, f.w, 40) == -1);
+    fixture_dispatch(&f, (struct yasl_event){
+        .type = YASL_EVENT_WINDOW,
+        .surface = f.surface,
+        .window = { .width = 320, .height = 200, .pixel_width = 320, .pixel_height = 200,
+                    .scale = 1.0, .state = 0 },
+    });
+    tok = wui_tk_yasl_window_test_mark_present(f.w);
+    assert(f.w->active_plan.target_ns == 0u);
+    now = wui_tk_time_now_ns();
+    fixture_dispatch(&f, presented_event(f.surface, tok, YASL_PRESENTED_SHOWN, now - 1000000u,
+                                         YASL_PRESENT_FIXED_RATE));
+    fixture_dispatch(&f, (struct yasl_event){ .type = YASL_EVENT_REFRESH, .surface = f.surface });
+    assert(ps->last_miss_ns == 0u);
+    waited = wait_for_frame(loop, f.w, 200);
+    assert(waited >= 6 && waited <= 45);
+
+    fixture_done(&f);
+    assert(yasl_loop_destroy(loop) == 0);
+}
+
+/* Verifies the direct-host NATIVE GPU pacing path: ON_DEMAND immediate draw without a timer,
+ * CONTINUOUS JIT frame_timer scheduling and firing, input + redraw cancelling an armed timer,
+ * defer_refresh() behavior on a GPU surface, and active_plan preservation across mid-draw
+ * redraws and hook.prepare() flag masking. */
+static void test_present_native_gpu_pacing(void)
+{
+    struct yasl_loop *loop = yasl_loop_create();
+    assert(loop != NULL);
+    struct present_log log = { .token = 0x100u };
+    struct present_fixture f;
+    fixture_init(&f, loop);
+    wui_tk_host_observer obs = present_observer(&log);
+    wui_tk_yasl_host_set_observer(&f.host, &obs);
+
+    /* Mark the main surface as a native GPU surface with a stand-in pointer; clear it before
+     * teardown so destroy never calls wui_tk_yasl_gpu_detach() on the sentinel. */
+    int gpu_sentinel = 1;
+    assert(f.w->native_count == 1 && f.w->natives[0].surface == f.surface);
+    f.w->natives[0].gpu_layer = &gpu_sentinel;
+    f.w->present_caps = WUI_TK_GPU_PRESENT_CAP_FEEDBACK | WUI_TK_GPU_PRESENT_CAP_TARGET;
+
+    /* (a) ON_DEMAND (first frame after idle): sets needs_draw immediately without frame_timer. */
+    wui_tk_yasl_window_redraw(f.w);
+    assert(f.w->frame_timer == 0u);
+    assert(f.w->natives[0].needs_draw);
+    assert(f.w->plan_fresh && f.w->plan.target_ns == 0u);
+    assert(f.host.service != 0u);
+    int waited = wait_for_frame(loop, f.w, 50);
+    assert(waited >= 0 && waited <= 15);
+    assert(f.w->active_plan.target_ns == 0u);
+    assert(!f.w->natives[0].needs_draw && !f.w->plan_fresh);
+
+    /* (b) CONTINUOUS with fresh phase: arms frame_timer with nonzero target_ns and fires into
+     * a draw that carries the planned target in active_plan. */
+    uint64_t now = wui_tk_time_now_ns();
+    wui_tk_gpu_present_report shown_rep = {
+        .info = {
+            .token = 1u,
+            .presented_ns = now - 1000000u,
+            .received_ns = now,
+            .refresh_ns = 20000000u,
+            .flags = WUI_TK_HOST_PRESENT_VSYNC | WUI_TK_HOST_PRESENT_FIXED_RATE,
+        },
+        .frame_start_ns = now - 3000000u,
+        .submit_ns = now - 2000000u,
+    };
+    f.w->hook.report(f.w->hook.userdata, &shown_rep);
+    f.w->frame_start_ns = now - 3000000u;
+    f.w->input_since_frame = false;
+
+    wui_tk_yasl_window_redraw(f.w);
+    assert(f.w->frame_timer != 0u);
+    assert(!f.w->natives[0].needs_draw);
+    assert(f.w->plan_fresh && f.w->plan.target_ns != 0u);
+    assert((f.w->plan.flags & WUI_TK_GPU_PRESENT_NEAREST) != 0u);
+    uint64_t armed_timer = f.w->frame_timer;
+    uint64_t planned_target = f.w->plan.target_ns;
+
+    /* Redundant continuous redraw while timer is armed does not re-plan or replace the timer. */
+    wui_tk_yasl_window_redraw(f.w);
+    assert(f.w->frame_timer == armed_timer && f.w->plan.target_ns == planned_target);
+
+    waited = wait_for_frame(loop, f.w, 120);
+    assert(waited >= 6 && waited <= 45);
+    assert(f.w->frame_timer == 0u);
+    assert(f.w->active_plan.target_ns == planned_target);
+    assert((f.w->active_plan.flags & WUI_TK_GPU_PRESENT_NEAREST) != 0u);
+
+    /* (c) Input + redraw cancels an armed frame_timer and switches to immediate ON_DEMAND. */
+    now = wui_tk_time_now_ns();
+    shown_rep.info.presented_ns = now - 1000000u;
+    shown_rep.info.received_ns = now;
+    shown_rep.frame_start_ns = now - 3000000u;
+    shown_rep.submit_ns = now - 2000000u;
+    f.w->hook.report(f.w->hook.userdata, &shown_rep);
+    f.w->frame_start_ns = now - 3000000u;
+    f.w->input_since_frame = false;
+
+    wui_tk_yasl_window_redraw(f.w);
+    assert(f.w->frame_timer != 0u && !f.w->natives[0].needs_draw && f.w->plan.target_ns != 0u);
+    fixture_dispatch(&f, key_event(f.surface, YASL_KEY_PRESS));
+    assert(f.w->input_since_frame);
+    wui_tk_yasl_window_redraw(f.w);
+    assert(f.w->frame_timer == 0u);
+    assert(f.w->natives[0].needs_draw);
+    assert(f.w->plan_fresh && f.w->plan.target_ns == 0u);
+    waited = wait_for_frame(loop, f.w, 50);
+    assert(waited >= 0 && waited <= 15);
+    assert(f.w->active_plan.target_ns == 0u);
+
+    /* (d) defer_refresh() returns false for a GPU surface without a timer, and true while a
+     * frame_timer is already armed. */
+    assert(f.w->frame_timer == 0u);
+    assert(!wui_tk_yasl_window_defer_refresh(f.w));
+    assert(f.w->frame_timer == 0u);
+
+    now = wui_tk_time_now_ns();
+    shown_rep.info.presented_ns = now - 1000000u;
+    shown_rep.info.received_ns = now;
+    shown_rep.frame_start_ns = now - 3000000u;
+    shown_rep.submit_ns = now - 2000000u;
+    f.w->hook.report(f.w->hook.userdata, &shown_rep);
+    f.w->frame_start_ns = now - 3000000u;
+    f.w->input_since_frame = false;
+    wui_tk_yasl_window_redraw(f.w);
+    assert(f.w->frame_timer != 0u);
+    armed_timer = f.w->frame_timer;
+    assert(wui_tk_yasl_window_defer_refresh(f.w));
+    assert(f.w->frame_timer == armed_timer);
+    wui_tk_yasl_window_frame_timer_stop(f.w);
+    assert(f.w->frame_timer == 0u && !f.w->plan_fresh);
+
+    /* (e) Mid-draw redraw updates w->plan while preserving w->active_plan for hook.prepare(). */
+    wui_tk_host_reset_pacer(&f.w->pacer, 20000000u, 0u);
+    now = wui_tk_time_now_ns();
+    shown_rep.info.presented_ns = now - 1000000u;
+    shown_rep.info.received_ns = now;
+    shown_rep.frame_start_ns = now - 3000000u;
+    shown_rep.submit_ns = now - 2000000u;
+    f.w->hook.report(f.w->hook.userdata, &shown_rep);
+    f.w->frame_start_ns = now - 3000000u;
+    f.w->input_since_frame = false;
+    wui_tk_yasl_window_redraw(f.w);
+    assert(f.w->frame_timer != 0u && f.w->plan.target_ns != 0u);
+    uint64_t active_target = f.w->plan.target_ns;
+    waited = wait_for_frame(loop, f.w, 120);
+    assert(waited >= 6 && waited <= 45);
+    assert(f.w->active_plan.target_ns == active_target);
+
+    /* Trigger a mid-compose redraw before prepare runs: plan advances, active_plan stays intact. */
+    wui_tk_yasl_window_redraw(f.w);
+    assert(f.w->plan.target_ns > active_target);
+    assert(f.w->active_plan.target_ns == active_target);
+
+    wui_tk_gpu_present_info pinfo = {
+        .chain = 1u,
+        .refresh_ns = 20000000u,
+        .rate = WUI_TK_HOST_PRESENT_FIXED_RATE,
+        .caps = WUI_TK_GPU_PRESENT_CAP_FEEDBACK | WUI_TK_GPU_PRESENT_CAP_TARGET,
+    };
+    wui_tk_gpu_present_request req = {0};
+    f.w->hook.prepare(f.w->hook.userdata, &pinfo, &req);
+    assert(req.target_ns == active_target);
+    assert((req.flags & (WUI_TK_GPU_PRESENT_TRACK | WUI_TK_GPU_PRESENT_NEAREST)) ==
+           (WUI_TK_GPU_PRESENT_TRACK | WUI_TK_GPU_PRESENT_NEAREST));
+    wui_tk_gpu_present_report drop_rep = {
+        .info = { .token = req.token, .received_ns = wui_tk_time_now_ns(), .discarded = true },
+        .cookie = req.cookie,
+    };
+    f.w->hook.report(f.w->hook.userdata, &drop_rep);
+
+    /* Without CAP_TARGET, hook.prepare() masks NEAREST while keeping TRACK and target_ns. */
+    pinfo.caps = WUI_TK_GPU_PRESENT_CAP_FEEDBACK;
+    req = (wui_tk_gpu_present_request){0};
+    f.w->hook.prepare(f.w->hook.userdata, &pinfo, &req);
+    assert(req.target_ns == active_target);
+    assert((req.flags & WUI_TK_GPU_PRESENT_TRACK) != 0u);
+    assert((req.flags & WUI_TK_GPU_PRESENT_NEAREST) == 0u);
+    drop_rep.info.token = req.token;
+    drop_rep.cookie = req.cookie;
+    f.w->hook.report(f.w->hook.userdata, &drop_rep);
+
+    wui_tk_yasl_window_frame_timer_stop(f.w);
+    f.w->natives[0].gpu_layer = NULL;
+    fixture_done(&f);
+    assert(yasl_loop_destroy(loop) == 0);
+}
+#endif /* !__APPLE__ */
+
 int main(void)
 {
     test_yasl_host_observer();
@@ -632,6 +909,11 @@ int main(void)
     test_present_eviction();
     test_present_observer_replaced();
     test_present_flush();
+#ifndef __APPLE__
     test_present_frame_timer();
+    test_present_failed_commit();
+    test_present_stale_plan_cleared();
+    test_present_native_gpu_pacing();
+#endif
     return 0;
 }

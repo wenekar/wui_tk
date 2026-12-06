@@ -390,6 +390,10 @@ WUI_TK_EXPORT bool wui_tk_yasl_window_has_gpu(const wui_tk_yasl_window *w);
 WUI_TK_EXPORT void wui_tk_yasl_window_compose_frame(
     wui_tk_yasl_window *w,
     wui_tk_yasl_frame *frame);
+/* Commits a CPU frame of a native surface, or records the result of a GPU present. For the
+ * main surface of a CPU window, the call invokes the host observer's begin_present before
+ * the commit and, when the commit fails, on_presented with an UNTRACKED report before it
+ * returns. Call on the UI thread without holding a lock that on_presented takes. */
 WUI_TK_EXPORT bool wui_tk_yasl_window_present(
     wui_tk_yasl_window *w,
     wui_tk_yasl_frame *frame,

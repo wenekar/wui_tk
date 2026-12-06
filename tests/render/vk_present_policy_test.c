@@ -60,11 +60,12 @@ static void test_fifo_latest_ready_plans(void) {
     assert(wui_tk_vk_mode_for_present(&plan, false, true, false) ==
            WUI_TK_VK_MODE_FIFO_LATEST_READY);
 
-    /* Surface listing FIFO_LATEST_READY without the device feature enabled must not pick it. */
+    /* Surface listing FIFO_LATEST_READY without the device feature enabled must not pick it;
+     * with maintenance1 and targets, create_mode is FIFO while untargeted stays MAILBOX. */
     caps.fifo_latest_ready = false;
     caps.targets = true;
     wui_tk_vk_plan_modes(&caps, false, &plan);
-    assert(plan.create_mode == WUI_TK_VK_MODE_MAILBOX);
+    assert(plan.create_mode == WUI_TK_VK_MODE_FIFO);
     assert(plan.untargeted == WUI_TK_VK_MODE_MAILBOX);
     assert(plan.targeted == WUI_TK_VK_MODE_FIFO);
     assert((plan.switchable & WUI_TK_VK_MODE_BIT(WUI_TK_VK_MODE_FIFO_LATEST_READY)) == 0u);
@@ -85,7 +86,7 @@ static void test_mesa_wayland_and_x11_plans(void) {
 
     wui_tk_vk_mode_plan plan;
     wui_tk_vk_plan_modes(&caps, false, &plan);
-    assert(plan.create_mode == WUI_TK_VK_MODE_MAILBOX);
+    assert(plan.create_mode == WUI_TK_VK_MODE_FIFO);
     assert(plan.untargeted == WUI_TK_VK_MODE_MAILBOX);
     assert(plan.targeted == WUI_TK_VK_MODE_FIFO);
     assert(plan.unpaced == WUI_TK_VK_MODE_IMMEDIATE);
@@ -114,13 +115,15 @@ static void test_mesa_wayland_and_x11_plans(void) {
     assert(plan.switchable == (WUI_TK_VK_MODE_BIT(WUI_TK_VK_MODE_MAILBOX) |
                                WUI_TK_VK_MODE_BIT(WUI_TK_VK_MODE_IMMEDIATE)));
 
-    /* Mesa X11 created unpaced (IMMEDIATE) can switch back to MAILBOX and FIFO without rebuild. */
+    /* Mesa X11 started unpaced with targets creates in FIFO when IMMEDIATE is compatible so a
+     * runtime switch back to targeted FIFO stays clean under VVL 1.4.363 while unpaced presents
+     * still run in IMMEDIATE from present 0. */
     const uint32_t x11_modes = wl_modes | WUI_TK_VK_MODE_BIT(WUI_TK_VK_MODE_FIFO_RELAXED);
     caps.available = x11_modes;
     caps.targets = true;
     set_all_compatible(&caps, x11_modes);
     wui_tk_vk_plan_modes(&caps, true, &plan);
-    assert(plan.create_mode == WUI_TK_VK_MODE_IMMEDIATE);
+    assert(plan.create_mode == WUI_TK_VK_MODE_FIFO);
     assert(plan.unpaced == WUI_TK_VK_MODE_IMMEDIATE);
     assert(plan.untargeted == WUI_TK_VK_MODE_MAILBOX);
     assert(plan.targeted == WUI_TK_VK_MODE_FIFO);
@@ -128,6 +131,14 @@ static void test_mesa_wayland_and_x11_plans(void) {
     assert(wui_tk_vk_mode_for_present(&plan, false, false, false) == WUI_TK_VK_MODE_MAILBOX);
     assert(wui_tk_vk_mode_for_present(&plan, false, true, false) == WUI_TK_VK_MODE_FIFO);
     assert(wui_tk_vk_mode_for_present(&plan, true, false, false) == WUI_TK_VK_MODE_IMMEDIATE);
+
+    /* Without targets, starting unpaced still creates in IMMEDIATE. */
+    caps.targets = false;
+    wui_tk_vk_plan_modes(&caps, true, &plan);
+    assert(plan.create_mode == WUI_TK_VK_MODE_IMMEDIATE);
+    assert(plan.unpaced == WUI_TK_VK_MODE_IMMEDIATE);
+    assert(plan.untargeted == WUI_TK_VK_MODE_MAILBOX);
+    assert(plan.targeted == WUI_TK_VK_MODE_COUNT);
 }
 
 static void test_without_maintenance1(void) {
@@ -201,10 +212,12 @@ static void test_mailbox_absent_and_incompatible_sets(void) {
     };
     caps.compatible[WUI_TK_VK_MODE_MAILBOX] =
         WUI_TK_VK_MODE_BIT(WUI_TK_VK_MODE_MAILBOX) | WUI_TK_VK_MODE_BIT(WUI_TK_VK_MODE_FIFO);
+    caps.compatible[WUI_TK_VK_MODE_FIFO] =
+        WUI_TK_VK_MODE_BIT(WUI_TK_VK_MODE_MAILBOX) | WUI_TK_VK_MODE_BIT(WUI_TK_VK_MODE_FIFO);
     caps.compatible[WUI_TK_VK_MODE_IMMEDIATE] = WUI_TK_VK_MODE_BIT(WUI_TK_VK_MODE_IMMEDIATE);
 
     wui_tk_vk_plan_modes(&caps, false, &plan);
-    assert(plan.create_mode == WUI_TK_VK_MODE_MAILBOX);
+    assert(plan.create_mode == WUI_TK_VK_MODE_FIFO);
     assert(plan.untargeted == WUI_TK_VK_MODE_MAILBOX);
     assert(plan.targeted == WUI_TK_VK_MODE_FIFO);
     assert(plan.unpaced == WUI_TK_VK_MODE_COUNT);
@@ -214,7 +227,7 @@ static void test_mailbox_absent_and_incompatible_sets(void) {
     assert(wui_tk_vk_mode_for_present(&plan, false, false, true) == WUI_TK_VK_MODE_COUNT);
     assert(wui_tk_vk_mode_for_present(&plan, false, true, false) == WUI_TK_VK_MODE_FIFO);
 
-    /* Created in IMMEDIATE when IMMEDIATE is incompatible with MAILBOX: vsync-on rebuilds. */
+    /* Created in IMMEDIATE when IMMEDIATE is incompatible with MAILBOX/FIFO: vsync-on rebuilds. */
     wui_tk_vk_plan_modes(&caps, true, &plan);
     assert(plan.create_mode == WUI_TK_VK_MODE_IMMEDIATE);
     assert(plan.unpaced == WUI_TK_VK_MODE_IMMEDIATE);
@@ -222,8 +235,9 @@ static void test_mailbox_absent_and_incompatible_sets(void) {
     assert(plan.targeted == WUI_TK_VK_MODE_COUNT);
     assert(wui_tk_vk_mode_for_present(&plan, false, false, false) == WUI_TK_VK_MODE_COUNT);
 
-    /* Compatible set for MAILBOX excludes FIFO too: targeted frames fall back to MAILBOX. */
+    /* Compatible set for MAILBOX/FIFO disjoint: targeted frames fall back to MAILBOX. */
     caps.compatible[WUI_TK_VK_MODE_MAILBOX] = WUI_TK_VK_MODE_BIT(WUI_TK_VK_MODE_MAILBOX);
+    caps.compatible[WUI_TK_VK_MODE_FIFO] = WUI_TK_VK_MODE_BIT(WUI_TK_VK_MODE_FIFO);
     wui_tk_vk_plan_modes(&caps, false, &plan);
     assert(plan.create_mode == WUI_TK_VK_MODE_MAILBOX);
     assert(plan.targeted == WUI_TK_VK_MODE_COUNT);

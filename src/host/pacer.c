@@ -31,16 +31,19 @@ _Static_assert((WUI_TK_PACER_RING & (WUI_TK_PACER_RING - 1u)) == 0u,
 #define PROBE_QUIET_NS ((uint64_t)(8 * NS_PER_S))
 /* A compositor that composites two refreshes ahead, as KWin does while it triple-buffers,
  * latches a frame more than one refresh before its display, so the allowance reaches up to
- * two refreshes. Such a lead often lasts only seconds, and display times on the refresh grid
+ * two refreshes. Such a lead can end after seconds, and display times on the refresh grid
  * cannot show an excess below one refresh. So while the allowance exceeds one refresh, probes
  * start 128 hits and 2 s after the last miss and repeat every 16 hits, and each lowers the
- * allowance by one miss margin: for a host that waits for each report, a probe below the
- * latch costs a single miss, whose raise restores the allowance, so these misses stay below
- * 1 % of the frames and below one per 2 s. */
+ * allowance by one miss margin. When a fast probe ends in a miss that raises the allowance
+ * back above one refresh, the quiet period doubles up to 8 s (2 s, 4 s, 8 s) so sustained
+ * triple-buffering does not miss every 2 s; three consecutive successful steps or a return at
+ * or below one refresh reset the backoff. */
 #define ALLOW_MAX_REFRESHES 2
 #define PROBE_FAST_HITS 128u
 #define PROBE_FAST_EVERY 16u
 #define PROBE_FAST_QUIET_NS ((uint64_t)(2 * NS_PER_S))
+#define PROBE_FAST_BACKOFF_MAX 2u
+#define PROBE_FAST_RESET_STEPS 3u
 #define PROBE_STEP_MIN_NS (100 * NS_PER_US)
 #define ALLOW_FLOOR_NS (500 * NS_PER_US)
 
@@ -112,25 +115,36 @@ void wui_tk_host_note_presentation(wui_tk_host_pacer *pacer,
     atomic_store_explicit(&slot->seq, pos + 1u, memory_order_release);
 }
 
+/* Retain the last WUI_TK_PACER_WORK_WINDOW clamped work times and estimate the second largest
+ * once at least half the window is full (97th percentile at 32 samples), or the maximum
+ * before then. This bounds jittery workloads without mean + 3 deviations overshoot and
+ * rejects a single stalled frame immediately once the window warms up. */
 static void note_work(wui_tk_pacer_state *st, uint64_t work_ns) {
-    int64_t w = work_ns > (uint64_t)WORK_MAX_NS ? WORK_MAX_NS : (int64_t)work_ns;
-    if (!st->work_known) {
-        st->work_mean_ns = w;
-        st->work_dev_ns = w / 2;
-        st->work_known = true;
-        return;
+    uint32_t w = work_ns > (uint64_t)WORK_MAX_NS ? (uint32_t)WORK_MAX_NS : (uint32_t)work_ns;
+    st->work_samples[st->work_next] = w;
+    st->work_next = (uint8_t)((st->work_next + 1u) % WUI_TK_PACER_WORK_WINDOW);
+    if (st->work_count < WUI_TK_PACER_WORK_WINDOW) {
+        st->work_count++;
     }
-    int64_t err = w - st->work_mean_ns;
-    st->work_mean_ns += err / 8;
-    st->work_dev_ns += ((err < 0 ? -err : err) - st->work_dev_ns) / 4;
 }
 
 static uint64_t work_estimate(const wui_tk_pacer_state *st) {
-    if (!st->work_known) {
+    uint8_t n = st->work_count;
+    if (n == 0u) {
         return 0u;
     }
-    int64_t est = st->work_mean_ns + 3 * st->work_dev_ns;
-    return est > 0 ? (uint64_t)est : 0u;
+    uint32_t sorted[WUI_TK_PACER_WORK_WINDOW];
+    for (uint8_t i = 0u; i < n; i++) {
+        uint32_t v = st->work_samples[i];
+        uint8_t j = i;
+        while (j > 0u && sorted[j - 1u] > v) {
+            sorted[j] = sorted[j - 1u];
+            j--;
+        }
+        sorted[j] = v;
+    }
+    uint8_t idx = n >= (WUI_TK_PACER_WORK_WINDOW / 2u) ? (uint8_t)(n - 2u) : (uint8_t)(n - 1u);
+    return sorted[idx];
 }
 
 /* Two 1 s buckets retain the smallest presented - end latency of the last 1 to 2 s. */
@@ -156,29 +170,82 @@ static void note_allowance(wui_tk_pacer_state *st, const wui_tk_host_pacer_sampl
         st->allow_ns = refresh_ns / 2;
         st->allow_known = true;
     }
+    if (s->target_ns != 0u) {
+        int64_t late_ns = variable ? max_i64(VARIABLE_LATE_MIN_NS, refresh_ns / 8)
+                                   : refresh_ns / 2;
+        if ((int64_t)s->presented_ns - (int64_t)s->target_ns > late_ns) {
+            /* A frame already planned before an earlier miss was handled can miss simply because
+             * that earlier frame occupied its FIFO slot. Let the in-flight queue drain without
+             * ratcheting the allowance again or double-skipping refresh slots. */
+            if (st->miss_drain_target_ns != 0u && s->target_ns <= st->miss_drain_target_ns) {
+                if (!variable && s->presented_ns > st->last_target_ns) {
+                    st->last_target_ns = s->presented_ns;
+                }
+                st->fast_probe_steps = 0u;
+                st->hits = 0u;
+                return;
+            }
+            int64_t prev_allow = st->allow_ns;
+            if (end_ns != 0u) {
+                /* Under a fixed rate the frame missed the refresh at its target, so the allowance
+                 * exceeds target - end; under a variable rate the display refreshed when the frame
+                 * was ready, so it exceeds presented - end. */
+                int64_t exceeded = variable ? (int64_t)s->presented_ns - (int64_t)end_ns
+                                            : (int64_t)s->target_ns - (int64_t)end_ns;
+                st->allow_ns = min_i64(max_i64(st->allow_ns, exceeded + miss_margin(refresh_ns)),
+                                       ALLOW_MAX_REFRESHES * refresh_ns);
+            }
+            if (st->fast_probe_steps > 0u && st->allow_ns > prev_allow &&
+                st->allow_ns > refresh_ns) {
+                if (st->fast_probe_backoff < PROBE_FAST_BACKOFF_MAX) {
+                    st->fast_probe_backoff++;
+                }
+            }
+            if (!variable) {
+                /* Frames already planned behind a missed fixed-rate frame shift forward in FIFO by
+                 * the same slip; advance last_target_ns past those shifted slots so the next plan
+                 * lands on an empty refresh instead of locking in a standing backlog. */
+                if (st->last_target_ns > s->target_ns) {
+                    st->miss_drain_target_ns = st->last_target_ns;
+                    uint64_t queued_ns = st->last_target_ns - s->target_ns;
+                    uint64_t cap_ns = 4u * (uint64_t)refresh_ns;
+                    if (queued_ns > cap_ns) {
+                        queued_ns = cap_ns;
+                    }
+                    uint64_t drain_end = s->presented_ns + queued_ns;
+                    if (drain_end > st->last_target_ns) {
+                        st->last_target_ns = drain_end;
+                    }
+                } else if (s->presented_ns > st->last_target_ns) {
+                    st->last_target_ns = s->presented_ns;
+                }
+            }
+            /* Discard pre-miss latch bounds so the next shown frame cannot immediately clamp the
+             * raised allowance back down to the failing edge. */
+            st->latch_start_ns = 0u;
+            st->latch_min_ns = UINT64_MAX;
+            st->latch_prev_min_ns = UINT64_MAX;
+            st->fast_probe_steps = 0u;
+            st->last_miss_ns = s->presented_ns;
+            st->hits = 0u;
+            return;
+        }
+    }
     if (end_ns != 0u && s->presented_ns >= end_ns) {
-        /* A frame never shows earlier than the allowance after it finished, held or not. */
+        /* A frame never shows earlier than the allowance after it finished, held or not. Targeted
+         * frames keep one miss margin above the observed minimum so timer wakeup jitter cannot
+         * walk allow_ns straight into the compositor's repaint deadline. */
         uint64_t bound = note_latch(st, s->presented_ns, s->presented_ns - end_ns);
+        int64_t slack = s->target_ns != 0u ? miss_margin(refresh_ns) : LATCH_SLACK_NS;
         if (bound < (uint64_t)st->allow_ns) {
-            st->allow_ns = min_i64(st->allow_ns, (int64_t)bound + LATCH_SLACK_NS);
+            st->allow_ns = min_i64(st->allow_ns, (int64_t)bound + slack);
+            if (st->allow_ns <= refresh_ns) {
+                st->fast_probe_backoff = 0u;
+                st->fast_probe_steps = 0u;
+            }
         }
     }
     if (s->target_ns == 0u) {
-        return;
-    }
-    int64_t late_ns = variable ? max_i64(VARIABLE_LATE_MIN_NS, refresh_ns / 8) : refresh_ns / 2;
-    if ((int64_t)s->presented_ns - (int64_t)s->target_ns > late_ns) {
-        if (end_ns != 0u) {
-            /* Under a fixed rate the frame missed the refresh at its target, so the allowance
-             * exceeds target - end; under a variable rate the display refreshed when the frame
-             * was ready, so it exceeds presented - end. */
-            int64_t exceeded = variable ? (int64_t)s->presented_ns - (int64_t)end_ns
-                                        : (int64_t)s->target_ns - (int64_t)end_ns;
-            st->allow_ns = min_i64(max_i64(st->allow_ns, exceeded + miss_margin(refresh_ns)),
-                                   ALLOW_MAX_REFRESHES * refresh_ns);
-        }
-        st->last_miss_ns = s->presented_ns;
-        st->hits = 0u;
         return;
     }
     st->hits++;
@@ -187,16 +254,24 @@ static void note_allowance(wui_tk_pacer_state *st, const wui_tk_host_pacer_sampl
     bool fast = st->allow_ns > refresh_ns;
     bool due = fast ? st->hits >= PROBE_FAST_HITS && st->hits % PROBE_FAST_EVERY == 0u
                     : st->hits >= PROBE_HITS;
-    uint64_t quiet_ns = fast ? PROBE_FAST_QUIET_NS : PROBE_QUIET_NS;
+    uint64_t quiet_ns = fast ? (PROBE_FAST_QUIET_NS << st->fast_probe_backoff) : PROBE_QUIET_NS;
     if (due && (st->last_miss_ns == 0u || s->presented_ns >= st->last_miss_ns + quiet_ns)) {
         if (fast) {
-            st->allow_ns -= miss_margin(refresh_ns);
+            st->allow_ns = max_i64(st->allow_ns - miss_margin(refresh_ns), ALLOW_FLOOR_NS);
+            if (st->fast_probe_steps < UINT8_MAX) {
+                st->fast_probe_steps++;
+                if (st->fast_probe_steps >= PROBE_FAST_RESET_STEPS) {
+                    st->fast_probe_backoff = 0u;
+                }
+            }
         } else {
             if (st->allow_ns > ALLOW_FLOOR_NS) {
                 int64_t step = max_i64(st->allow_ns / 16, PROBE_STEP_MIN_NS);
                 st->allow_ns = max_i64(st->allow_ns - step, ALLOW_FLOOR_NS);
             }
             st->hits = 0u;
+            st->fast_probe_backoff = 0u;
+            st->fast_probe_steps = 0u;
         }
     }
 }

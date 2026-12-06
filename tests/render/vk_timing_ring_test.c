@@ -13,6 +13,7 @@
 #endif
 
 #include "render/gpu/vulkan/internal.h"
+#include "wui_tk/host_spi.h"
 
 #include <assert.h>
 #include <stdatomic.h>
@@ -155,7 +156,19 @@ typedef struct stub_env {
     uint64_t present_last_id2;
     bool present_saw_timing;
     VkPresentTimingInfoEXT present_last_timing;
+    bool present_saw_mode;
+    VkPresentModeKHR present_last_mode;
     uint32_t present_calls;
+    bool surf_has_mailbox;
+    bool surf_has_immediate;
+    bool surf_fifo_abs;
+    bool surf_fifo_rel;
+    uint32_t surf_fifo_max_images;
+    uint32_t surf_mailbox_min_images;
+    uint32_t surf_immediate_min_images;
+    uint32_t create_swapchain_calls;
+    VkPresentModeKHR last_create_mode;
+    uint32_t last_create_min_images;
 
     VkResult wait2_result;
     uint32_t wait2_sleep_ms;
@@ -282,6 +295,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL stub_queue_present(
     env->present_last_id2 = 0u;
     env->present_saw_timing = false;
     memset(&env->present_last_timing, 0, sizeof(env->present_last_timing));
+    env->present_saw_mode = false;
+    env->present_last_mode = VK_PRESENT_MODE_FIFO_KHR;
     for (const VkBaseInStructure *p = (const VkBaseInStructure *)info->pNext; p; p = p->pNext) {
         if (p->sType == VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR) {
             const VkPresentId2KHR *id2 = (const VkPresentId2KHR *)p;
@@ -294,6 +309,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL stub_queue_present(
             env->present_saw_timing = true;
             if (ti->swapchainCount > 0u && ti->pTimingInfos) {
                 env->present_last_timing = ti->pTimingInfos[0];
+            }
+        } else if (p->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_KHR) {
+            const VkSwapchainPresentModeInfoKHR *mi = (const VkSwapchainPresentModeInfoKHR *)p;
+            env->present_saw_mode = true;
+            if (mi->swapchainCount > 0u && mi->pPresentModes) {
+                env->present_last_mode = mi->pPresentModes[0];
             }
         }
     }
@@ -569,12 +590,23 @@ static VKAPI_ATTR VkResult VKAPI_CALL stub_get_surf_modes(
     VkPhysicalDevice pd, VkSurfaceKHR s, uint32_t *count, VkPresentModeKHR *modes) {
     (void)pd;
     (void)s;
+    stub_env *env = g_env;
+    uint32_t want = 1u + (env->surf_has_mailbox ? 1u : 0u) + (env->surf_has_immediate ? 1u : 0u);
     if (!modes) {
-        *count = 1u;
+        *count = want;
         return VK_SUCCESS;
     }
-    *count = 1u;
-    modes[0] = VK_PRESENT_MODE_FIFO_KHR;
+    uint32_t n = 0u;
+    if (n < *count) {
+        modes[n++] = VK_PRESENT_MODE_FIFO_KHR;
+    }
+    if (env->surf_has_mailbox && n < *count) {
+        modes[n++] = VK_PRESENT_MODE_MAILBOX_KHR;
+    }
+    if (env->surf_has_immediate && n < *count) {
+        modes[n++] = VK_PRESENT_MODE_IMMEDIATE_KHR;
+    }
+    *count = n;
     return VK_SUCCESS;
 }
 
@@ -600,8 +632,22 @@ static VKAPI_ATTR VkResult VKAPI_CALL stub_get_surf_caps(
 static VKAPI_ATTR VkResult VKAPI_CALL stub_get_surf_caps2(
     VkPhysicalDevice pd, const VkPhysicalDeviceSurfaceInfo2KHR *info,
     VkSurfaceCapabilities2KHR *caps2) {
-    (void)info;
+    stub_env *env = g_env;
+    VkPresentModeKHR qmode = VK_PRESENT_MODE_FIFO_KHR;
+    for (const VkBaseInStructure *p = (const VkBaseInStructure *)info->pNext; p; p = p->pNext) {
+        if (p->sType == VK_STRUCTURE_TYPE_SURFACE_PRESENT_MODE_KHR) {
+            qmode = ((const VkSurfacePresentModeKHR *)p)->presentMode;
+        }
+    }
     (void)stub_get_surf_caps(pd, info->surface, &caps2->surfaceCapabilities);
+    if (qmode == VK_PRESENT_MODE_FIFO_KHR && env->surf_fifo_max_images > 0u) {
+        caps2->surfaceCapabilities.minImageCount = 2u;
+        caps2->surfaceCapabilities.maxImageCount = env->surf_fifo_max_images;
+    } else if (qmode == VK_PRESENT_MODE_MAILBOX_KHR && env->surf_mailbox_min_images > 0u) {
+        caps2->surfaceCapabilities.minImageCount = env->surf_mailbox_min_images;
+    } else if (qmode == VK_PRESENT_MODE_IMMEDIATE_KHR && env->surf_immediate_min_images > 0u) {
+        caps2->surfaceCapabilities.minImageCount = env->surf_immediate_min_images;
+    }
     for (VkBaseOutStructure *p = (VkBaseOutStructure *)caps2->pNext; p; p = p->pNext) {
         if (p->sType == VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_ID_2_KHR) {
             ((VkSurfaceCapabilitiesPresentId2KHR *)p)->presentId2Supported = VK_TRUE;
@@ -612,13 +658,29 @@ static VKAPI_ATTR VkResult VKAPI_CALL stub_get_surf_caps2(
             pt->presentTimingSupported = VK_TRUE;
             pt->presentStageQueries = VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT |
                                       VK_PRESENT_STAGE_QUEUE_OPERATIONS_END_BIT_EXT;
+            if (qmode == VK_PRESENT_MODE_FIFO_KHR) {
+                pt->presentAtAbsoluteTimeSupported = env->surf_fifo_abs ? VK_TRUE : VK_FALSE;
+                pt->presentAtRelativeTimeSupported = env->surf_fifo_rel ? VK_TRUE : VK_FALSE;
+            } else {
+                pt->presentAtAbsoluteTimeSupported = VK_FALSE;
+                pt->presentAtRelativeTimeSupported = VK_FALSE;
+            }
         } else if (p->sType == VK_STRUCTURE_TYPE_SURFACE_PRESENT_MODE_COMPATIBILITY_KHR) {
             VkSurfacePresentModeCompatibilityKHR *c = (VkSurfacePresentModeCompatibilityKHR *)p;
+            uint32_t want = 1u + (env->surf_has_mailbox ? 1u : 0u) +
+                            (env->surf_has_immediate ? 1u : 0u);
             if (!c->pPresentModes) {
-                c->presentModeCount = 1u;
+                c->presentModeCount = want;
             } else if (c->presentModeCount > 0u) {
-                c->presentModeCount = 1u;
-                c->pPresentModes[0] = VK_PRESENT_MODE_FIFO_KHR;
+                uint32_t n = 0u;
+                c->pPresentModes[n++] = VK_PRESENT_MODE_FIFO_KHR;
+                if (env->surf_has_mailbox && n < c->presentModeCount) {
+                    c->pPresentModes[n++] = VK_PRESENT_MODE_MAILBOX_KHR;
+                }
+                if (env->surf_has_immediate && n < c->presentModeCount) {
+                    c->pPresentModes[n++] = VK_PRESENT_MODE_IMMEDIATE_KHR;
+                }
+                c->presentModeCount = n;
             }
         }
     }
@@ -636,6 +698,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL stub_create_swapchain(
     sleep_ms(2u);
     env_lock(env);
     uint64_t h = env->next_fake_sc_handle++;
+    env->create_swapchain_calls++;
+    env->last_create_mode = info ? info->presentMode : VK_PRESENT_MODE_FIFO_KHR;
+    env->last_create_min_images = info ? info->minImageCount : 0u;
     env_unlock(env);
     atomic_store_explicit(&env->in_create_swapchain, false, memory_order_release);
     *out = (VkSwapchainKHR)(uintptr_t)h;
@@ -707,8 +772,13 @@ typedef struct hook_ctx {
     report_log *log;
     uint64_t next_token;
     uint64_t refresh_hint_ns;
+    uint64_t req_target_ns;
+    uint32_t req_extra_flags;
     uint32_t last_caps;
+    uint32_t last_rate;
+    uint32_t last_refresh_ns;
     uint32_t prepare_calls;
+    wui_tk_gpu_target *dirty_target_once;
     bool track;
 } hook_ctx;
 
@@ -717,11 +787,19 @@ static void test_prepare(void *ud, const wui_tk_gpu_present_info *info,
     hook_ctx *hc = (hook_ctx *)ud;
     hc->prepare_calls++;
     hc->last_caps = info->caps;
+    hc->last_rate = info->rate;
+    hc->last_refresh_ns = info->refresh_ns;
+    if (hc->dirty_target_once) {
+        atomic_store_explicit(&hc->dirty_target_once->timing.time_domains_dirty, true,
+                              memory_order_release);
+        hc->dirty_target_once = NULL;
+    }
     if (hc->track) {
-        req->flags = WUI_TK_GPU_PRESENT_TRACK;
+        req->flags = WUI_TK_GPU_PRESENT_TRACK | hc->req_extra_flags;
         req->token = ++hc->next_token;
         req->cookie = (void *)(uintptr_t)(0x5000u + req->token);
         req->frame_start_ns = wui_tk_time_now_ns();
+        req->target_ns = hc->req_target_ns;
         req->refresh_hint_ns = hc->refresh_hint_ns;
     }
 }
@@ -2118,6 +2196,471 @@ static void test_submitting_resolves_on_concurrent_loss(void) {
     }
 }
 
+static void test_target_encoding_and_qpc(void) {
+    /* Inverse QPC conversion exactness, zero guards, and overflow guard. */
+    assert(wui_tk_vk_ns_to_qpc(0u, UINT64_C(10000000)) == 0u);
+    assert(wui_tk_vk_ns_to_qpc(UINT64_C(1000000000), 0u) == 0u);
+    assert(wui_tk_vk_ns_to_qpc(UINT64_C(1234567890), UINT64_C(10000000)) == UINT64_C(12345678));
+    assert(wui_tk_vk_ns_to_qpc(UINT64_C(20000000), UINT64_C(24000000)) == UINT64_C(480000));
+    assert(wui_tk_vk_ns_to_qpc(UINT64_MAX, UINT64_C(2000000000)) == 0u);
+
+    stub_env env;
+    env_init(&env);
+    wui_tk_gpu_context ctx;
+    wui_tk_gpu_target target;
+    setup_target(&ctx, &target, false, 6u);
+    target.sc.timing_abs = true;
+
+    wui_tk_gpu_present_request req = {
+        .target_ns = UINT64_C(5000000000),
+        .flags = WUI_TK_GPU_PRESENT_TRACK | WUI_TK_GPU_PRESENT_NEAREST,
+    };
+    uint64_t ttime = 0u;
+    VkPresentTimingInfoFlagsEXT tflags = 0u;
+
+    /* Native host time domain encodes directly without calibration. */
+    assert(wui_tk_vk_timing_encode_target(&target, &req, &ttime, &tflags));
+    assert(ttime == req.target_ns);
+    assert(tflags == VK_PRESENT_TIMING_INFO_PRESENT_AT_NEAREST_REFRESH_CYCLE_BIT_EXT);
+
+    req.flags = WUI_TK_GPU_PRESENT_TRACK;
+    assert(wui_tk_vk_timing_encode_target(&target, &req, &ttime, &tflags));
+    assert(ttime == req.target_ns && tflags == 0u);
+
+    /* Local domain requires valid calibration matching counter, domain, id, and stage. */
+    target.sc.target_domain = VK_TIME_DOMAIN_PRESENT_STAGE_LOCAL_EXT;
+    target.sc.target_domain_id = 42u;
+    target.sc.target_domain_stage = VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT;
+    target.sc.time_domains_counter = 5u;
+    assert(!wui_tk_vk_timing_encode_target(&target, &req, &ttime, &tflags));
+    assert(ttime == 0u && tflags == 0u);
+
+    wui_tk_vk_cal_snapshot cal = {
+        .offset_ns = INT64_C(1000000000),
+        .domain = VK_TIME_DOMAIN_PRESENT_STAGE_LOCAL_EXT,
+        .domain_id = 42u,
+        .stage = VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT,
+        .time_domains_counter = 5u,
+        .valid = true,
+    };
+    wui_tk_vk_cal_publish(&target.timing.cal_seqlock, &cal);
+    req.flags = WUI_TK_GPU_PRESENT_TRACK | WUI_TK_GPU_PRESENT_NEAREST;
+    assert(wui_tk_vk_timing_encode_target(&target, &req, &ttime, &tflags));
+    assert(ttime == UINT64_C(4000000000));
+    assert(tflags == VK_PRESENT_TIMING_INFO_PRESENT_AT_NEAREST_REFRESH_CYCLE_BIT_EXT);
+
+    /* Underflow guard: target_ns <= positive offset omits target. */
+    req.target_ns = UINT64_C(1000000000);
+    assert(!wui_tk_vk_timing_encode_target(&target, &req, &ttime, &tflags));
+    assert(ttime == 0u && tflags == 0u);
+
+    /* Negative offset adds |offset| and guards overflow. */
+    cal.offset_ns = -INT64_C(250000000);
+    wui_tk_vk_cal_publish(&target.timing.cal_seqlock, &cal);
+    req.target_ns = UINT64_C(5000000000);
+    assert(wui_tk_vk_timing_encode_target(&target, &req, &ttime, &tflags));
+    assert(ttime == UINT64_C(5250000000));
+    req.target_ns = UINT64_MAX - UINT64_C(100);
+    assert(!wui_tk_vk_timing_encode_target(&target, &req, &ttime, &tflags));
+
+    /* Stale time_domains_counter or time_domains_dirty omits target. */
+    req.target_ns = UINT64_C(5000000000);
+    target.sc.time_domains_counter = 6u;
+    assert(!wui_tk_vk_timing_encode_target(&target, &req, &ttime, &tflags));
+    target.sc.time_domains_counter = 5u;
+    atomic_store_explicit(&target.timing.time_domains_dirty, true, memory_order_release);
+    assert(!wui_tk_vk_timing_encode_target(&target, &req, &ttime, &tflags));
+    atomic_store_explicit(&target.timing.time_domains_dirty, false, memory_order_release);
+
+    /* Unsupported device-tick domain omits target. */
+    target.sc.target_domain = VK_TIME_DOMAIN_DEVICE_KHR;
+    assert(!wui_tk_vk_timing_encode_target(&target, &req, &ttime, &tflags));
+
+    wui_tk_vk_timing_destroy(&target);
+    env_destroy(&env);
+}
+
+static void test_mailbox_fifo_switch_and_flr_targets(void) {
+    stub_env env;
+    env_init(&env);
+    wui_tk_gpu_context ctx;
+    wui_tk_gpu_target target;
+    setup_target(&ctx, &target, false, 6u);
+    target.timing.waiter_mode = WUI_TK_VK_WAITER_INLINE_ONLY;
+    target.sc.timing_abs = true;
+    target.sc.mode_plan = (wui_tk_vk_mode_plan){
+        .create_mode = WUI_TK_VK_MODE_MAILBOX,
+        .switchable = WUI_TK_VK_MODE_BIT(WUI_TK_VK_MODE_MAILBOX) |
+                      WUI_TK_VK_MODE_BIT(WUI_TK_VK_MODE_FIFO) |
+                      WUI_TK_VK_MODE_BIT(WUI_TK_VK_MODE_IMMEDIATE),
+        .untargeted = WUI_TK_VK_MODE_MAILBOX,
+        .targeted = WUI_TK_VK_MODE_FIFO,
+        .unpaced = WUI_TK_VK_MODE_IMMEDIATE,
+    };
+    target.sc.current_mode = WUI_TK_VK_MODE_MAILBOX;
+
+    report_log log;
+    log_init(&log);
+    hook_ctx hc = { .log = &log, .track = true };
+    wui_tk_gpu_present_hook hook = { test_prepare, test_report, &hc };
+
+    /* 1. Untargeted synced present uses MAILBOX and advertises CAP_TARGET. */
+    hc.req_target_ns = 0u;
+    hc.req_extra_flags = 0u;
+    assert(wui_tk_vk_present(&target, 0u, 0u, 2u, false, false, &hook) == WUI_TK_VK_PRESENT_SHOWN);
+    assert((hc.last_caps & WUI_TK_GPU_PRESENT_CAP_TARGET) != 0u);
+    assert(env.present_saw_mode && env.present_last_mode == VK_PRESENT_MODE_MAILBOX_KHR);
+    assert(env.present_saw_timing && env.present_last_timing.targetTime == 0u &&
+           env.present_last_timing.flags == 0u);
+    assert(target.sc.current_mode == WUI_TK_VK_MODE_MAILBOX);
+
+    /* 2. First targeted present switches MAILBOX -> FIFO and MUST omit targetTime on the
+     * switching present (VUID-VkPresentTimingsInfoEXT-pSwapchains-12235) while still echoing
+     * planned target_ns in the tracked report. */
+    uint64_t t1 = wui_tk_time_now_ns() + UINT64_C(20000000);
+    hc.req_target_ns = t1;
+    hc.req_extra_flags = WUI_TK_GPU_PRESENT_NEAREST;
+    assert(wui_tk_vk_present(&target, 1u, 1u, 3u, false, false, &hook) == WUI_TK_VK_PRESENT_SHOWN);
+    assert(env.present_saw_mode && env.present_last_mode == VK_PRESENT_MODE_FIFO_KHR);
+    assert(env.present_saw_timing && env.present_last_timing.targetTime == 0u &&
+           env.present_last_timing.flags == 0u);
+    assert(target.sc.current_mode == WUI_TK_VK_MODE_FIFO);
+
+    /* 3. Second targeted present is already in FIFO, so it applies targetTime + NEAREST. */
+    uint64_t t2 = t1 + UINT64_C(20000000);
+    hc.req_target_ns = t2;
+    hc.req_extra_flags = WUI_TK_GPU_PRESENT_NEAREST;
+    assert(wui_tk_vk_present(&target, 2u, 2u, 4u, false, false, &hook) == WUI_TK_VK_PRESENT_SHOWN);
+    assert(env.present_saw_mode && env.present_last_mode == VK_PRESENT_MODE_FIFO_KHR);
+    assert(env.present_saw_timing && env.present_last_timing.targetTime == t2 &&
+           env.present_last_timing.flags ==
+               VK_PRESENT_TIMING_INFO_PRESENT_AT_NEAREST_REFRESH_CYCLE_BIT_EXT);
+
+    /* 4. Unpaced / resize transaction clears CAP_TARGET, switches to IMMEDIATE, omits target. */
+    assert(wui_tk_vk_present(&target, 0u, 0u, 5u, false, true, &hook) == WUI_TK_VK_PRESENT_SHOWN);
+    assert((hc.last_caps & WUI_TK_GPU_PRESENT_CAP_TARGET) == 0u);
+    assert(env.present_saw_mode && env.present_last_mode == VK_PRESENT_MODE_IMMEDIATE_KHR);
+    assert(env.present_saw_timing && env.present_last_timing.targetTime == 0u &&
+           env.present_last_timing.flags == 0u);
+
+    /* Deliver result for present 2 (the switching present) and verify report echoes t1. */
+    stub_past_batch b = {
+        .result = VK_SUCCESS,
+        .count = 1u,
+        .items = {{
+            .swapchain = target.sc.swapchain,
+            .present_id = 2u,
+            .domain = WUI_TK_VK_HOST_TIME_DOMAIN,
+            .domain_id = 7u,
+            .stage_count = 1u,
+            .stages = {{
+                .stage = VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT,
+                .time = t1,
+            }},
+            .complete = VK_TRUE,
+        }},
+    };
+    env_push_past(&env, &b);
+    wui_tk_vk_timing_collect_inline(&target);
+    assert(log_count(&log) == 1u);
+    wui_tk_gpu_present_report r = {0};
+    assert(log_get(&log, 0u, &r));
+    assert(r.target_ns == t1 && !r.info.discarded);
+
+    /* 5. FIFO_LATEST_READY accepts targetTime on the very first targeted present. */
+    target.sc.mode_plan = (wui_tk_vk_mode_plan){
+        .create_mode = WUI_TK_VK_MODE_FIFO_LATEST_READY,
+        .switchable = WUI_TK_VK_MODE_BIT(WUI_TK_VK_MODE_FIFO_LATEST_READY) |
+                      WUI_TK_VK_MODE_BIT(WUI_TK_VK_MODE_IMMEDIATE),
+        .untargeted = WUI_TK_VK_MODE_FIFO_LATEST_READY,
+        .targeted = WUI_TK_VK_MODE_FIFO_LATEST_READY,
+        .unpaced = WUI_TK_VK_MODE_IMMEDIATE,
+    };
+    target.sc.current_mode = WUI_TK_VK_MODE_FIFO_LATEST_READY;
+    uint64_t t3 = t2 + UINT64_C(20000000);
+    hc.req_target_ns = t3;
+    hc.req_extra_flags = WUI_TK_GPU_PRESENT_NEAREST;
+    assert(wui_tk_vk_present(&target, 1u, 1u, 6u, false, false, &hook) == WUI_TK_VK_PRESENT_SHOWN);
+    assert(env.present_saw_mode &&
+           env.present_last_mode == VK_PRESENT_MODE_FIFO_LATEST_READY_KHR);
+    assert(env.present_saw_timing && env.present_last_timing.targetTime == t3 &&
+           env.present_last_timing.flags ==
+               VK_PRESENT_TIMING_INFO_PRESENT_AT_NEAREST_REFRESH_CYCLE_BIT_EXT);
+
+    /* 6. Per-mode target cap intersection: MAILBOX reports abs=false while FIFO reports abs=true;
+     * ensure_swapchain must still enable targets and populate sc.timing_abs from FIFO. */
+    ctx.timing_abs = true;
+    env.surf_has_mailbox = true;
+    env.surf_fifo_abs = true;
+    env.surf_fifo_rel = false;
+    target.needs_rebuild = true;
+    assert(wui_tk_vk_target_ensure_swapchain(&target, 320u, 200u, false, false));
+    assert(target.sc.mode_plan.create_mode == WUI_TK_VK_MODE_FIFO);
+    assert(target.sc.mode_plan.untargeted == WUI_TK_VK_MODE_MAILBOX);
+    assert(target.sc.mode_plan.targeted == WUI_TK_VK_MODE_FIFO);
+    assert(target.sc.timing_abs && !target.sc.timing_rel);
+
+    /* 7. Disjoint image-count bounds across MAILBOX (min=4) and FIFO (max=3): fallback restores
+     * the requested initial mode (MAILBOX for synced, IMMEDIATE for unpaced) so subsequent
+     * ensure_swapchain() calls do not enter a per-frame rebuild loop. */
+    env.surf_has_immediate = true;
+    env.surf_fifo_max_images = 3u;
+    env.surf_mailbox_min_images = 4u;
+    env.surf_immediate_min_images = 4u;
+    target.needs_rebuild = true;
+    uint32_t creates_before = env.create_swapchain_calls;
+    assert(wui_tk_vk_target_ensure_swapchain(&target, 320u, 200u, false, false));
+    assert(env.create_swapchain_calls == creates_before + 1u);
+    assert(env.last_create_mode == VK_PRESENT_MODE_MAILBOX_KHR);
+    assert(env.last_create_min_images >= 4u);
+    assert(target.sc.mode_plan.create_mode == WUI_TK_VK_MODE_MAILBOX);
+    assert(target.sc.mode_plan.untargeted == WUI_TK_VK_MODE_MAILBOX);
+    assert(target.sc.mode_plan.targeted == WUI_TK_VK_MODE_COUNT);
+    assert(target.sc.mode_plan.unpaced == WUI_TK_VK_MODE_COUNT);
+    assert(target.sc.mode_plan.switchable == WUI_TK_VK_MODE_BIT(WUI_TK_VK_MODE_MAILBOX));
+    assert(!target.sc.timing_abs && !target.sc.timing_rel);
+    /* Second synced ensure_swapchain() must keep the swapchain without rebuilding. */
+    assert(wui_tk_vk_target_ensure_swapchain(&target, 320u, 200u, false, false));
+    assert(env.create_swapchain_calls == creates_before + 1u);
+    assert(!target.needs_rebuild);
+
+    /* Unpaced disjoint fallback restores IMMEDIATE without a rebuild loop. */
+    assert(wui_tk_vk_target_ensure_swapchain(&target, 320u, 200u, true, false));
+    assert(env.create_swapchain_calls == creates_before + 2u);
+    assert(env.last_create_mode == VK_PRESENT_MODE_IMMEDIATE_KHR);
+    assert(env.last_create_min_images >= 4u);
+    assert(target.sc.mode_plan.create_mode == WUI_TK_VK_MODE_IMMEDIATE);
+    assert(target.sc.mode_plan.unpaced == WUI_TK_VK_MODE_IMMEDIATE);
+    assert(target.sc.mode_plan.untargeted == WUI_TK_VK_MODE_COUNT);
+    assert(target.sc.mode_plan.targeted == WUI_TK_VK_MODE_COUNT);
+    assert(target.sc.mode_plan.switchable == WUI_TK_VK_MODE_BIT(WUI_TK_VK_MODE_IMMEDIATE));
+    assert(wui_tk_vk_target_ensure_swapchain(&target, 320u, 200u, true, false));
+    assert(env.create_swapchain_calls == creates_before + 2u);
+    assert(!target.needs_rebuild);
+
+    wui_tk_vk_timing_stop_and_flush(&target);
+    wui_tk_vk_target_destroy_swapchain(&target);
+    wui_tk_vk_timing_destroy(&target);
+    log_destroy(&log);
+    env_destroy(&env);
+}
+
+static void test_relative_targets_and_reset(void) {
+    stub_env env;
+    env_init(&env);
+    env.domains[0] = VK_TIME_DOMAIN_PRESENT_STAGE_LOCAL_EXT;
+    env.domain_ids[0] = 0u;
+    env.surf_has_mailbox = true;
+    env.surf_fifo_abs = false;
+    env.surf_fifo_rel = true;
+
+    wui_tk_gpu_context ctx;
+    wui_tk_gpu_target target;
+    setup_target(&ctx, &target, false, 16u);
+    ctx.timing_abs = false;
+    ctx.timing_rel = true;
+    target.timing.waiter_mode = WUI_TK_VK_WAITER_INLINE_ONLY;
+    target.needs_rebuild = true;
+    assert(wui_tk_vk_target_ensure_swapchain(&target, 320u, 200u, false, false));
+    /* Subtest submits > 6 presents without draining past results; widen the mock queue. */
+    target.sc.timing_queue_size = 16u;
+    assert(target.sc.mode_plan.create_mode == WUI_TK_VK_MODE_FIFO);
+    assert(target.sc.mode_plan.untargeted == WUI_TK_VK_MODE_MAILBOX);
+    assert(target.sc.mode_plan.targeted == WUI_TK_VK_MODE_FIFO);
+    assert(!target.sc.timing_abs && target.sc.timing_rel);
+    assert(target.sc.prev_target_ns == 0u);
+
+    report_log log;
+    log_init(&log);
+    hook_ctx hc = { .log = &log, .track = true };
+    wui_tk_gpu_present_hook hook = { test_prepare, test_report, &hc };
+
+    /* 0. Untargeted present switches to MAILBOX so the next targeted present switches back. */
+    assert(wui_tk_vk_present(&target, 0u, 0u, 1u, false, false, &hook) == WUI_TK_VK_PRESENT_SHOWN);
+    assert(target.sc.current_mode == WUI_TK_VK_MODE_MAILBOX);
+    assert(target.sc.prev_target_ns == 0u);
+
+    /* 1. First targeted present switches MAILBOX -> FIFO: targetTime omitted, seeds prev_target. */
+    uint64_t t1 = UINT64_C(1000000000);
+    hc.req_target_ns = t1;
+    hc.req_extra_flags = WUI_TK_GPU_PRESENT_NEAREST;
+    assert(wui_tk_vk_present(&target, 1u, 1u, 2u, false, false, &hook) == WUI_TK_VK_PRESENT_SHOWN);
+    assert((hc.last_caps & WUI_TK_GPU_PRESENT_CAP_TARGET) != 0u);
+    assert(env.present_last_timing.targetTime == 0u && env.present_last_timing.flags == 0u);
+    assert(target.sc.prev_target_ns == t1);
+
+    /* 2. Next targeted present applies relative delta T2 - T1 with RELATIVE | NEAREST. */
+    uint64_t t2 = t1 + UINT64_C(20000000);
+    hc.req_target_ns = t2;
+    assert(wui_tk_vk_present(&target, 1u, 1u, 3u, false, false, &hook) == WUI_TK_VK_PRESENT_SHOWN);
+    assert(env.present_last_timing.targetTime == UINT64_C(20000000));
+    assert(env.present_last_timing.flags ==
+           (VK_PRESENT_TIMING_INFO_PRESENT_AT_RELATIVE_TIME_BIT_EXT |
+            VK_PRESENT_TIMING_INFO_PRESENT_AT_NEAREST_REFRESH_CYCLE_BIT_EXT));
+    assert(target.sc.prev_target_ns == t2);
+
+    /* 3. Non-monotonic targets (== prev and strictly smaller stale target < prev) omit targetTime
+     * and flags and never move prev_target_ns backwards. */
+    hc.req_target_ns = t2;
+    assert(wui_tk_vk_present(&target, 2u, 2u, 4u, false, false, &hook) == WUI_TK_VK_PRESENT_SHOWN);
+    assert(env.present_last_timing.targetTime == 0u && env.present_last_timing.flags == 0u);
+    assert(target.sc.prev_target_ns == t2);
+
+    hc.req_target_ns = t2 - UINT64_C(5000000);
+    assert(wui_tk_vk_present(&target, 0u, 0u, 5u, false, false, &hook) == WUI_TK_VK_PRESENT_SHOWN);
+    assert(env.present_last_timing.targetTime == 0u && env.present_last_timing.flags == 0u);
+    assert(target.sc.prev_target_ns == t2);
+
+    /* 3b. A target rejected because time_domains_dirty turns true after refresh_ui_props omits
+     * targetTime and does not advance prev_target_ns unapplied; once the next present refreshes
+     * domains, the same target applies delta against t2. */
+    uint64_t t3 = t2 + UINT64_C(20000000);
+    hc.dirty_target_once = &target;
+    hc.req_target_ns = t3;
+    assert(wui_tk_vk_present(&target, 1u, 1u, 6u, false, false, &hook) == WUI_TK_VK_PRESENT_SHOWN);
+    assert(env.present_last_timing.targetTime == 0u && env.present_last_timing.flags == 0u);
+    assert(target.sc.prev_target_ns == t2);
+
+    hc.req_target_ns = t3;
+    assert(wui_tk_vk_present(&target, 2u, 2u, 7u, false, false, &hook) == WUI_TK_VK_PRESENT_SHOWN);
+    assert(env.present_last_timing.targetTime == UINT64_C(20000000));
+    assert(env.present_last_timing.flags ==
+           (VK_PRESENT_TIMING_INFO_PRESENT_AT_RELATIVE_TIME_BIT_EXT |
+            VK_PRESENT_TIMING_INFO_PRESENT_AT_NEAREST_REFRESH_CYCLE_BIT_EXT));
+    assert(target.sc.prev_target_ns == t3);
+
+    /* 4. Failed present preserves prev_target_ns. */
+    env.next_present_result = VK_ERROR_OUT_OF_HOST_MEMORY;
+    hc.req_target_ns = t3 + UINT64_C(20000000);
+    assert(wui_tk_vk_present(&target, 0u, 0u, 8u, false, false, &hook) ==
+           WUI_TK_VK_PRESENT_NOT_SHOWN);
+    assert(target.sc.prev_target_ns == t3);
+
+    /* 5. Untargeted present switches to MAILBOX and clears prev_target_ns. */
+    hc.req_target_ns = 0u;
+    hc.req_extra_flags = 0u;
+    assert(wui_tk_vk_present(&target, 1u, 1u, 9u, false, false, &hook) == WUI_TK_VK_PRESENT_SHOWN);
+    assert(env.present_last_mode == VK_PRESENT_MODE_MAILBOX_KHR);
+    assert(target.sc.prev_target_ns == 0u);
+
+    /* 6. Swapchain recreation clears prev_target_ns. */
+    hc.req_target_ns = t3 + UINT64_C(40000000);
+    assert(wui_tk_vk_present(&target, 2u, 0u, 10u, false, false, &hook) == WUI_TK_VK_PRESENT_SHOWN);
+    assert(target.sc.prev_target_ns == t3 + UINT64_C(40000000));
+    target.needs_rebuild = true;
+    assert(wui_tk_vk_target_ensure_swapchain(&target, 320u, 200u, false, false));
+    assert(target.sc.prev_target_ns == 0u);
+
+    wui_tk_vk_timing_stop_and_flush(&target);
+    wui_tk_vk_target_destroy_swapchain(&target);
+    wui_tk_vk_timing_destroy(&target);
+    log_destroy(&log);
+    env_destroy(&env);
+}
+
+static void test_vrr_timing_props_and_x11_override(void) {
+    stub_env env;
+    env_init(&env);
+    const uint64_t p144 = UINT64_C(6944444);
+    env.timing_refresh_duration = p144;
+    env.timing_refresh_interval = UINT64_MAX;
+    env.timing_props_counter = 1u;
+
+    wui_tk_gpu_context ctx;
+    wui_tk_gpu_target target;
+    setup_target(&ctx, &target, false, 8u);
+    target.timing.waiter_mode = WUI_TK_VK_WAITER_INLINE_ONLY;
+    target.sc.timing_abs = true;
+
+    report_log log;
+    log_init(&log);
+    hook_ctx hc = { .log = &log, .track = true, .refresh_hint_ns = UINT64_C(16666667) };
+    wui_tk_gpu_present_hook hook = { test_prepare, test_report, &hc };
+
+    /* 1. VRR: refreshInterval == UINT64_MAX -> info.rate and report both VARIABLE_RATE. */
+    assert(wui_tk_vk_present(&target, 0u, 0u, 2u, false, false, &hook) == WUI_TK_VK_PRESENT_SHOWN);
+    assert(hc.last_rate == WUI_TK_HOST_PRESENT_VARIABLE_RATE);
+    assert(hc.last_refresh_ns == (uint32_t)p144);
+
+    uint64_t t0 = UINT64_C(10000000000);
+    stub_past_batch b1 = {
+        .result = VK_SUCCESS,
+        .timing_props_counter = 2u,
+        .count = 1u,
+        .items = {{
+            .swapchain = target.sc.swapchain,
+            .present_id = 1u,
+            .domain = WUI_TK_VK_HOST_TIME_DOMAIN,
+            .domain_id = 7u,
+            .stage_count = 1u,
+            .stages = {{
+                .stage = VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT,
+                .time = t0,
+            }},
+            .complete = VK_TRUE,
+        }},
+    };
+    env_push_past(&env, &b1);
+    wui_tk_vk_timing_collect_inline(&target);
+    assert(log_count(&log) == 1u);
+    wui_tk_gpu_present_report r0 = {0};
+    assert(log_get(&log, 0u, &r0));
+    assert((r0.info.flags & WUI_TK_HOST_PRESENT_VARIABLE_RATE) != 0u);
+    assert((r0.info.flags & WUI_TK_HOST_PRESENT_FIXED_RATE) == 0u);
+    assert(r0.info.refresh_ns == (uint32_t)p144);
+
+    /* X11 override: host rewrites VRR Vulkan report to ESTIMATED | FIXED_RATE and resets pacer
+     * with FIXED_RATE_ONLY -> pacer plans a FIXED grid at refreshDuration with NEAREST. */
+    wui_tk_host_pacer pacer;
+    wui_tk_host_reset_pacer(&pacer, UINT64_C(16666667), WUI_TK_HOST_PACER_FIXED_RATE_ONLY);
+    wui_tk_host_presentation x11_info = r0.info;
+    x11_info.flags &= ~(WUI_TK_HOST_PRESENT_VARIABLE_RATE | WUI_TK_HOST_PRESENT_VSYNC |
+                        WUI_TK_HOST_PRESENT_HW_CLOCK | WUI_TK_HOST_PRESENT_HW_COMPLETION);
+    x11_info.flags |= WUI_TK_HOST_PRESENT_FIXED_RATE | WUI_TK_HOST_PRESENT_ESTIMATED;
+    wui_tk_host_note_presentation(&pacer, &(wui_tk_host_pacer_sample){
+        .frame_start_ns = t0 - UINT64_C(5000000),
+        .submit_ns = t0 - UINT64_C(3000000),
+        .presented_ns = t0,
+        .refresh_ns = x11_info.refresh_ns,
+        .flags = x11_info.flags,
+    });
+    wui_tk_host_frame_plan fplan = {0};
+    wui_tk_host_plan_frame(&pacer, t0 + UINT64_C(1000000), WUI_TK_HOST_FRAME_CONTINUOUS,
+                           WUI_TK_GPU_PRESENT_CAP_FEEDBACK | WUI_TK_GPU_PRESENT_CAP_TARGET,
+                           0u, &fplan);
+    assert(fplan.flags == WUI_TK_GPU_PRESENT_NEAREST);
+    assert(fplan.target_ns > t0 && (fplan.target_ns - t0) % p144 == 0u);
+
+    /* 2. Dynamic timingPropertiesCounter bump: VRR with refreshDuration == 0 still sets
+     * VARIABLE_RATE in info and falls back to hint for report refresh_ns. */
+    env.timing_refresh_duration = 0u;
+    env.timing_refresh_interval = UINT64_MAX;
+    env.timing_props_counter = 2u;
+    assert(wui_tk_vk_present(&target, 1u, 1u, 3u, false, false, &hook) == WUI_TK_VK_PRESENT_SHOWN);
+    assert(hc.last_rate == WUI_TK_HOST_PRESENT_VARIABLE_RATE && hc.last_refresh_ns == 0u);
+
+    /* 3. Counter bump to FIXED, then stepped UNKNOWN. */
+    env.timing_refresh_duration = UINT64_C(16666667);
+    env.timing_refresh_interval = UINT64_C(16666667);
+    env.timing_props_counter = 3u;
+    atomic_store_explicit(&target.timing.timing_props_dirty, true, memory_order_release);
+    assert(wui_tk_vk_present(&target, 2u, 2u, 4u, false, false, &hook) == WUI_TK_VK_PRESENT_SHOWN);
+    assert(hc.last_rate == WUI_TK_HOST_PRESENT_FIXED_RATE &&
+           hc.last_refresh_ns == UINT32_C(16666667));
+
+    env.timing_refresh_duration = UINT64_C(16666667);
+    env.timing_refresh_interval = UINT64_C(33333334);
+    env.timing_props_counter = 4u;
+    atomic_store_explicit(&target.timing.timing_props_dirty, true, memory_order_release);
+    assert(wui_tk_vk_present(&target, 0u, 0u, 5u, false, false, &hook) == WUI_TK_VK_PRESENT_SHOWN);
+    assert(hc.last_rate == 0u && hc.last_refresh_ns == UINT32_C(16666667));
+
+    wui_tk_vk_timing_stop_and_flush(&target);
+    wui_tk_vk_timing_destroy(&target);
+    log_destroy(&log);
+    env_destroy(&env);
+}
+
 int main(void) {
     test_formulas_and_qpc();
     test_partial_out_of_order_and_duplicate();
@@ -2133,6 +2676,10 @@ int main(void) {
     test_received_ns_refresh_hint_and_counters();
     test_calibration_offsets_deviation_and_seqlock();
     test_fallback_collector_without_present_wait2();
+    test_target_encoding_and_qpc();
+    test_mailbox_fifo_switch_and_flr_targets();
+    test_relative_targets_and_reset();
+    test_vrr_timing_props_and_x11_override();
     puts("vk_timing_ring_test: all cases passed");
     return 0;
 }

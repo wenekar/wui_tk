@@ -339,6 +339,7 @@ typedef struct wui_tk_vk_swapchain {
     uint64_t refresh_duration_ns;
     uint64_t refresh_interval_ns;
     uint64_t timing_props_counter;
+    uint64_t prev_target_ns;
 
     bool last_cal_valid;
     int64_t last_cal_offset_ns;
@@ -606,10 +607,15 @@ enum wui_tk_vk_present_status wui_tk_vk_present(wui_tk_gpu_target *target, uint3
 /* ---- present_timing.c helpers ---- */
 
 uint64_t wui_tk_vk_qpc_to_ns(uint64_t ticks, uint64_t freq);
+uint64_t wui_tk_vk_ns_to_qpc(uint64_t ns, uint64_t freq);
 uint64_t wui_tk_vk_timing_slice_ns(uint64_t refresh_ns);
 uint64_t wui_tk_vk_timing_hung_bound_ns(uint64_t refresh_ns);
 void wui_tk_vk_cal_publish(wui_tk_vk_cal_seqlock *sl, const wui_tk_vk_cal_snapshot *snap);
 bool wui_tk_vk_cal_read(const wui_tk_vk_cal_seqlock *sl, wui_tk_vk_cal_snapshot *out);
+bool wui_tk_vk_timing_encode_target(const wui_tk_gpu_target *target,
+                                    const wui_tk_gpu_present_request *req,
+                                    uint64_t *out_target_time,
+                                    VkPresentTimingInfoFlagsEXT *out_flags);
 bool wui_tk_vk_timing_init(wui_tk_gpu_target *target);
 void wui_tk_vk_timing_destroy(wui_tk_gpu_target *target);
 void wui_tk_vk_timing_lock_collect(wui_tk_gpu_target *target);

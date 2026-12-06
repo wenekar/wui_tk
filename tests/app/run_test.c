@@ -1,8 +1,8 @@
-#include "wui_tk/app.h"
-
 #if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
 #  define _POSIX_C_SOURCE 200809L
 #endif
+
+#include "wui_tk/app.h"
 
 #include <assert.h>
 #include <stdatomic.h>
@@ -434,9 +434,37 @@ static wui_tk_status run_presented(void) {
     return status;
 }
 
+static void test_present_env_invalid(void) {
+    const char *prev = getenv("WUI_TK_PRESENT");
+    char saved[64] = {0};
+    bool had_prev = prev != NULL;
+    if (had_prev) {
+        snprintf(saved, sizeof(saved), "%s", prev);
+    }
+#ifdef _WIN32
+    assert(_putenv_s("WUI_TK_PRESENT", "bogus") == 0);
+#else
+    assert(setenv("WUI_TK_PRESENT", "bogus", 1) == 0);
+#endif
+    wui_tk_widget root;
+    wui_tk_widget_init(&root, NULL, NULL);
+    assert(wui_tk_app_run(&(wui_tk_app_desc){ .title = "Invalid present", .root = &root }) ==
+           WUI_TK_ERR_INVALID_ARG);
+#ifdef _WIN32
+    assert(_putenv_s("WUI_TK_PRESENT", had_prev ? saved : "") == 0);
+#else
+    if (had_prev) {
+        assert(setenv("WUI_TK_PRESENT", saved, 1) == 0);
+    } else {
+        assert(unsetenv("WUI_TK_PRESENT") == 0);
+    }
+#endif
+}
+
 int main(void) {
     assert(wui_tk_app_fonts(NULL) == NULL);
     assert(wui_tk_app_run(&(wui_tk_app_desc){ .title = "Missing root" }) == WUI_TK_ERR_INVALID_ARG);
+    test_present_env_invalid();
 #ifdef __linux__
     if (!getenv("DISPLAY") && !getenv("WAYLAND_DISPLAY") && !getenv("SDL_VIDEODRIVER")) {
         return 77;

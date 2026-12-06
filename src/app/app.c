@@ -100,7 +100,8 @@ static void runner_present_prepare(
     if (!(info->caps & WUI_TK_GPU_PRESENT_CAP_FEEDBACK)) {
         return;
     }
-    areq->flags = WUI_TK_GPU_PRESENT_TRACK | app->plan.flags;
+    uint32_t plan_flags = (info->caps & WUI_TK_GPU_PRESENT_CAP_TARGET) ? app->plan.flags : 0u;
+    areq->flags = WUI_TK_GPU_PRESENT_TRACK | plan_flags;
     areq->frame_start_ns = app->window.frame_start_ns;
     areq->target_ns = app->plan.target_ns;
     areq->refresh_hint_ns = frame_interval_ns(app);
@@ -258,15 +259,6 @@ static void plan_frame(wui_tk_app *app, uint64_t now_ns, uint32_t kind) {
                            &app->plan);
     app->frame_due_ns = app->plan.start_ns > now_ns ? app->plan.start_ns : 0u;
 }
-
-static bool frame_uses_gpu(const wui_tk_app *app) {
-#ifdef WUI_TK_ENABLE_CELL_GRID
-    return app->use_grid_gpu;
-#else
-    (void)app;
-    return false;
-#endif
-}
 #endif
 
 typedef struct window_candidate {
@@ -290,7 +282,7 @@ void wui_tk_app_set_test_window_ops(const wui_tk_app_window_ops *ops) {
 }
 
 static wui_tk_status resolve_options(
-    wui_tk_app_surface *surface, wui_tk_app_renderer *renderer, bool *metal_immediate) {
+    wui_tk_app_surface *surface, wui_tk_app_renderer *renderer, bool *present_immediate) {
     static const char *const surfaces[] = {"auto", "yasl", "sdl3"};
     static const char *const renderers[] = {"auto", "cpu", "vulkan", "metal"};
     const char *value = getenv("WUI_TK_SURFACE");
@@ -321,12 +313,12 @@ static wui_tk_status resolve_options(
         }
         *renderer = (wui_tk_app_renderer)i;
     }
-    value = getenv("WUI_TK_METAL_PRESENT");
+    value = getenv("WUI_TK_PRESENT");
     if (value && *value) {
         if (!strcmp(value, "immediate")) {
-            *metal_immediate = true;
+            *present_immediate = true;
         } else if (strcmp(value, "sync")) {
-            fputs("wui_tk_app: WUI_TK_METAL_PRESENT accepts sync or immediate\n", stderr);
+            fputs("wui_tk_app: WUI_TK_PRESENT accepts sync or immediate\n", stderr);
             return WUI_TK_ERR_INVALID_ARG;
         }
     }
@@ -369,7 +361,7 @@ static void close_window(wui_tk_app *app) {
 
 static wui_tk_status try_window(
     wui_tk_app *app, const window_candidate *candidate, wui_tk_app_renderer backend,
-    const wui_tk_app_desc *desc, wui_tk_surface *ui, bool metal_immediate) {
+    const wui_tk_app_desc *desc, wui_tk_surface *ui, bool present_immediate) {
     app->ops = candidate->ops;
     bool cpu = backend == WUI_TK_APP_RENDERER_CPU;
 #ifndef WUI_TK_ENABLE_CPU_RENDER
@@ -412,7 +404,8 @@ static wui_tk_status try_window(
     }
 #endif
     if (status == WUI_TK_OK && gpu) {
-        if (backend == WUI_TK_APP_RENDERER_METAL && metal_immediate) {
+        if ((backend == WUI_TK_APP_RENDERER_VULKAN || backend == WUI_TK_APP_RENDERER_METAL) &&
+            present_immediate) {
             app->window.drawable.allow_tearing = true;
         }
         wui_tk_app_geometry geometry = app->ops->geometry(&app->window);
@@ -457,8 +450,8 @@ static wui_tk_status try_window(
 static wui_tk_status open_window(wui_tk_app *app, const wui_tk_app_desc *desc, wui_tk_surface *ui) {
     wui_tk_app_surface surface = desc->surface;
     wui_tk_app_renderer renderer = desc->renderer;
-    bool metal_immediate = false;
-    wui_tk_status status = resolve_options(&surface, &renderer, &metal_immediate);
+    bool present_immediate = false;
+    wui_tk_status status = resolve_options(&surface, &renderer, &present_immediate);
     if (status != WUI_TK_OK) {
         return status;
     }
@@ -466,7 +459,7 @@ static wui_tk_status open_window(wui_tk_app *app, const wui_tk_app_desc *desc, w
         window_candidate test = { WUI_TK_APP_SURFACE_YASL, g_test_window_ops };
         return try_window(app, &test,
                           renderer == WUI_TK_APP_RENDERER_AUTO ? WUI_TK_APP_RENDERER_CPU : renderer,
-                          desc, ui, metal_immediate);
+                          desc, ui, present_immediate);
     }
     wui_tk_app_renderer backends[] = {
 #if defined(WUI_TK_ENABLE_VULKAN)
@@ -491,7 +484,7 @@ static wui_tk_status open_window(wui_tk_app *app, const wui_tk_app_desc *desc, w
         }
         matched_surface = true;
         for (size_t j = 0u; j < count; ++j) {
-            status = try_window(app, candidate, choices[j], desc, ui, metal_immediate);
+            status = try_window(app, candidate, choices[j], desc, ui, present_immediate);
             if (status == WUI_TK_OK || status == WUI_TK_ERR_OUT_OF_MEMORY) {
                 return status;
             }
@@ -674,7 +667,7 @@ static void wake_for_metal_drawable(void *userdata) {
 }
 #endif
 
-static wui_tk_status run_loop(wui_tk_app *app, const wui_tk_app_desc *desc, wui_tk_palette palette) {
+static wui_tk_status run_loop(wui_tk_app *app, const wui_tk_app_desc *desc) {
     wui_tk_scene scene = {0};
     wui_tk_surface *ui = app->window.ui;
 #ifdef WUI_TK_APP_ASYNC_METAL
@@ -745,7 +738,7 @@ static wui_tk_status run_loop(wui_tk_app *app, const wui_tk_app_desc *desc, wui_
         }
 #endif
 #ifdef WUI_TK_APP_PRESENT_HOOKS
-        if (drawable && needs_frame && !frame_uses_gpu(app)) {
+        if (drawable && needs_frame) {
             uint64_t now_ns = wui_tk_time_now_ns();
             if (!app->frame_due_ns) {
                 if (!app->request_ns) {
@@ -786,12 +779,12 @@ static wui_tk_status run_loop(wui_tk_app *app, const wui_tk_app_desc *desc, wui_
             app->info.pixel_size = geometry.pixels;
             app->info.dpr = (float)geometry.pixels.x / (float)geometry.size.x;
             ++app->info.frame_index;
-            wui_tk_color clear = palette.background;
             wui_tk_font_begin_frame(app->fonts, app->info.dpr);
             sync_retained_scale(app, ui, app->info.dpr);
             wui_tk_surface_resize(ui, geometry.pixels);
             app->window.frame_start_ns = wui_tk_time_now_ns();
             (void)wui_tk_surface_tick(ui, now);
+            wui_tk_color clear = ui->impl.palette.background;
             status = wui_tk_surface_build_scene(ui, &scene);
             app->ops->cursor(&app->window, wui_tk_surface_cursor(ui));
             deadline = wui_tk_surface_next_deadline(ui);
@@ -899,7 +892,7 @@ wui_tk_status wui_tk_app_run(const wui_tk_app_desc *desc) {
                 desc->start(&app, desc->userdata);
             }
             if (!atomic_load_explicit(&app.quit, memory_order_acquire)) {
-                status = run_loop(&app, desc, palette);
+                status = run_loop(&app, desc);
             }
             if (desc->stop) {
                 desc->stop(desc->userdata);
