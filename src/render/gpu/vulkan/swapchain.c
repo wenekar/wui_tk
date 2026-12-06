@@ -424,6 +424,7 @@ static void retire_active_swapchain_locked(wui_tk_gpu_target *target,
          * or hung bound B. */
         target->retired[target->retire_count++] = target->sc;
         memset(&target->sc, 0, sizeof(target->sc));
+        atomic_store_explicit(&target->timing.active_outstanding_timed, 0u, memory_order_release);
         wui_tk_vk_timing_notify_retired_pending(target);
     } else {
         wui_tk_vk_timing_flush_chain_locked(target, target->sc.generation, true);
@@ -431,6 +432,7 @@ static void retire_active_swapchain_locked(wui_tk_gpu_target *target,
         target->sc.outstanding_timed = 0u;
         *out_sync_destroy = target->sc;
         memset(&target->sc, 0, sizeof(target->sc));
+        atomic_store_explicit(&target->timing.active_outstanding_timed, 0u, memory_order_release);
     }
 }
 
@@ -1149,6 +1151,8 @@ bool wui_tk_vk_target_ensure_swapchain(wui_tk_gpu_target *target, uint32_t req_w
     wui_tk_vk_timing_lock_collect(target);
     next.generation = ++target->next_chain_gen;
     target->sc = next;
+    atomic_store_explicit(&target->timing.active_outstanding_timed, 0u, memory_order_release);
+    atomic_store_explicit(&target->timing.active_chain_aborted_atomic, false, memory_order_release);
     atomic_store_explicit(&target->timing.timing_props_dirty, false, memory_order_release);
     atomic_store_explicit(&target->timing.time_domains_dirty, false, memory_order_release);
     wui_tk_vk_cal_snapshot inv = { .valid = false };

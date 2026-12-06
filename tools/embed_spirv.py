@@ -35,9 +35,13 @@ def embed(name: str, spv: bytes) -> str:
 def main():
     args = sys.argv[1:]
     dual_src = False
+    fast_premul = False
     if "--dual-src" in args:
         dual_src = True
         args = [a for a in args if a != "--dual-src"]
+    if "--fast-premul" in args:
+        fast_premul = True
+        args = [a for a in args if a != "--fast-premul"]
     if len(args) < 4:
         sys.exit(__doc__)
     glslc, out_path, work_dir = args[0], Path(args[1]), Path(args[2])
@@ -65,6 +69,17 @@ def main():
                 dual_name,
                 compile_glsl(glslc, source, work_dir / (source.name + ".dual.spv"), ["-DDUAL_SRC_BLEND=1"]),
             ))
+            if fast_premul:
+                fast_name = source.name.replace(".", "_") + "_fast_spv"
+                lines.append(embed(
+                    fast_name,
+                    compile_glsl(
+                        glslc,
+                        source,
+                        work_dir / (source.name + ".fast.spv"),
+                        ["-DDUAL_SRC_BLEND=0", "-DUBER_FAST_PREMUL=1"],
+                    ),
+                ))
         else:
             lines.append(embed(base_name, compile_glsl(glslc, source, work_dir / (source.name + ".spv"), [])))
     lines.append("#endif\n")

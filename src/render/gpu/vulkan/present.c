@@ -13,7 +13,14 @@ static void bump_target_serial(wui_tk_gpu_target *target, uint64_t serial) {
     }
 }
 
-static bool wait_earliest_deferred_release(wui_tk_gpu_target *target, uint64_t wait_ns) {
+static void note_completed(uint64_t *observed_completed, uint64_t value) {
+    if (observed_completed && value > *observed_completed) {
+        *observed_completed = value;
+    }
+}
+
+static bool wait_earliest_deferred_release(
+    wui_tk_gpu_target *target, uint64_t wait_ns, uint64_t *observed_completed) {
     wui_tk_gpu_context *ctx = target->ctx;
     wui_tk_vk_swapchain *sc = &target->sc;
     uint64_t min_serial = 0u;
@@ -36,18 +43,19 @@ static bool wait_earliest_deferred_release(wui_tk_gpu_target *target, uint64_t w
     if (completed < min_serial) {
         completed = min_serial;
     }
+    note_completed(observed_completed, completed);
     return wui_tk_vk_swapchain_flush_deferred_releases(target, completed);
 }
 
-static bool acquire_sem_slot(wui_tk_gpu_target *target, uint64_t wait_ns, uint32_t *out_idx) {
+static bool acquire_sem_slot(wui_tk_gpu_target *target, uint64_t wait_ns,
+                             uint64_t *observed_completed, uint32_t *out_idx) {
     wui_tk_gpu_context *ctx = target->ctx;
     wui_tk_vk_swapchain *sc = &target->sc;
     if (sc->acquire_count == 0u) {
         return false;
     }
 
-    uint64_t completed = 0u;
-    bool have_completed = false;
+    uint64_t cached = observed_completed ? *observed_completed : 0u;
     uint32_t best_wait_idx = UINT32_MAX;
     uint64_t best_wait_serial = UINT64_MAX;
 
@@ -62,11 +70,7 @@ static bool acquire_sem_slot(wui_tk_gpu_target *target, uint64_t wait_ns, uint32
             *out_idx = idx;
             return true;
         }
-        if (!have_completed) {
-            completed = wui_tk_gpu_completed_serial(ctx);
-            have_completed = true;
-        }
-        if (completed >= gate) {
+        if (cached >= gate) {
             sc->acquire_gate_serial[idx] = 0u;
             sc->acquire_cursor = (idx + 1u) % sc->acquire_count;
             *out_idx = idx;
@@ -81,10 +85,19 @@ static bool acquire_sem_slot(wui_tk_gpu_target *target, uint64_t wait_ns, uint32
     if (best_wait_idx == UINT32_MAX) {
         return false;
     }
+    uint64_t completed = wui_tk_gpu_completed_serial(ctx);
+    note_completed(observed_completed, completed);
+    if (completed >= best_wait_serial) {
+        sc->acquire_gate_serial[best_wait_idx] = 0u;
+        sc->acquire_cursor = (best_wait_idx + 1u) % sc->acquire_count;
+        *out_idx = best_wait_idx;
+        return true;
+    }
     uint64_t bounded = wait_ns > WUI_TK_VK_FENCE_TIMEOUT_NS ? WUI_TK_VK_FENCE_TIMEOUT_NS : wait_ns;
     if (bounded == 0u || !wui_tk_gpu_wait_serial(ctx, best_wait_serial, bounded)) {
         return false;
     }
+    note_completed(observed_completed, best_wait_serial);
     sc->acquire_gate_serial[best_wait_idx] = 0u;
     sc->acquire_cursor = (best_wait_idx + 1u) % sc->acquire_count;
     *out_idx = best_wait_idx;
@@ -92,6 +105,7 @@ static bool acquire_sem_slot(wui_tk_gpu_target *target, uint64_t wait_ns, uint32
 }
 
 bool wui_tk_vk_acquire_image(wui_tk_gpu_target *target, uint64_t wait_ns,
+                             uint64_t *observed_completed,
                              uint32_t *out_image_index, uint32_t *out_acq_idx, VkResult *out_vr) {
     if (out_vr) {
         *out_vr = VK_ERROR_UNKNOWN;
@@ -106,13 +120,19 @@ bool wui_tk_vk_acquire_image(wui_tk_gpu_target *target, uint64_t wait_ns,
      * probe non-blockingly so vkAcquireNextImageKHR does not deadlock when the presentation
      * engine owns every other image and this target still owns the deferred image. */
     if (sc->deferred_release_mask != 0u) {
-        (void)wui_tk_vk_swapchain_flush_deferred_releases(
-            target, wui_tk_gpu_completed_serial(ctx));
+        if (observed_completed && *observed_completed > 0u) {
+            (void)wui_tk_vk_swapchain_flush_deferred_releases(target, *observed_completed);
+        }
+        if (sc->deferred_release_mask != 0u) {
+            uint64_t completed = wui_tk_gpu_completed_serial(ctx);
+            note_completed(observed_completed, completed);
+            (void)wui_tk_vk_swapchain_flush_deferred_releases(target, completed);
+        }
     }
 
     uint64_t acq_start_ns = wui_tk_time_now_ns();
     uint32_t acq_idx = 0u;
-    if (!acquire_sem_slot(target, wait_ns, &acq_idx)) {
+    if (!acquire_sem_slot(target, wait_ns, observed_completed, &acq_idx)) {
         if (out_vr) {
             *out_vr = VK_TIMEOUT;
         }
@@ -127,7 +147,7 @@ bool wui_tk_vk_acquire_image(wui_tk_gpu_target *target, uint64_t wait_ns,
             ctx->device, sc->swapchain, 0u, acq_sem, VK_NULL_HANDLE, &image_index);
         while ((vr == VK_TIMEOUT || vr == VK_NOT_READY) && sc->deferred_release_mask != 0u) {
             uint32_t before_mask = sc->deferred_release_mask;
-            if (!wait_earliest_deferred_release(target, wait_ns) ||
+            if (!wait_earliest_deferred_release(target, wait_ns, observed_completed) ||
                 sc->deferred_release_mask == before_mask) {
                 break;
             }
@@ -174,7 +194,7 @@ bool wui_tk_vk_acquire_image(wui_tk_gpu_target *target, uint64_t wait_ns,
 }
 
 bool wui_tk_vk_acquire_present_slot(wui_tk_gpu_target *target, uint32_t image_index,
-                                    uint32_t *out_pslot_idx) {
+                                    uint64_t *observed_completed, uint32_t *out_pslot_idx) {
     if (!target || !target->ctx || !out_pslot_idx) {
         return false;
     }
@@ -191,10 +211,11 @@ bool wui_tk_vk_acquire_present_slot(wui_tk_gpu_target *target, uint32_t image_in
         return false;
     }
 
-    uint64_t completed = 0u;
-    bool have_completed = false;
+    uint64_t cached = observed_completed ? *observed_completed : 0u;
     uint32_t oldest_busy = UINT32_MAX;
     uint64_t oldest_serial = UINT64_MAX;
+    uint32_t best_serial_idx = UINT32_MAX;
+    uint64_t best_serial = UINT64_MAX;
 
     for (uint32_t step = 0u; step < sc->present_count; step++) {
         uint32_t idx = (sc->present_cursor + step) % sc->present_count;
@@ -205,16 +226,16 @@ bool wui_tk_vk_acquire_present_slot(wui_tk_gpu_target *target, uint32_t image_in
             return true;
         }
         if (slot->state == WUI_TK_VK_PSLOT_SERIAL) {
-            if (!have_completed) {
-                completed = wui_tk_gpu_completed_serial(ctx);
-                have_completed = true;
-            }
-            if (completed >= slot->gate_serial) {
+            if (cached >= slot->gate_serial) {
                 slot->state = WUI_TK_VK_PSLOT_FREE;
                 slot->gate_serial = 0u;
                 sc->present_cursor = (idx + 1u) % sc->present_count;
                 *out_pslot_idx = idx;
                 return true;
+            }
+            if (best_serial_idx == UINT32_MAX || slot->gate_serial < best_serial) {
+                best_serial = slot->gate_serial;
+                best_serial_idx = idx;
             }
             if (oldest_busy == UINT32_MAX || slot->gate_serial < oldest_serial) {
                 oldest_serial = slot->gate_serial;
@@ -246,6 +267,19 @@ bool wui_tk_vk_acquire_present_slot(wui_tk_gpu_target *target, uint32_t image_in
         }
     }
 
+    if (best_serial_idx != UINT32_MAX) {
+        uint64_t completed = wui_tk_gpu_completed_serial(ctx);
+        note_completed(observed_completed, completed);
+        if (completed >= best_serial) {
+            wui_tk_vk_present_slot *slot = &sc->present_slots[best_serial_idx];
+            slot->state = WUI_TK_VK_PSLOT_FREE;
+            slot->gate_serial = 0u;
+            sc->present_cursor = (best_serial_idx + 1u) % sc->present_count;
+            *out_pslot_idx = best_serial_idx;
+            return true;
+        }
+    }
+
     if (oldest_busy == UINT32_MAX) {
         target->needs_rebuild = true;
         return false;
@@ -259,6 +293,7 @@ bool wui_tk_vk_acquire_present_slot(wui_tk_gpu_target *target, uint32_t image_in
             target->needs_rebuild = true;
             return false;
         }
+        note_completed(observed_completed, slot->gate_serial);
         slot->state = WUI_TK_VK_PSLOT_FREE;
         slot->gate_serial = 0u;
         sc->present_cursor = (oldest_busy + 1u) % sc->present_count;

@@ -218,6 +218,8 @@ typedef struct stub_env {
     bool destroyed_while_wait2_busy;
     VkFence last_fence;
     uint64_t next_fake_handle;
+    atomic_uint sem_counter_calls;
+    uint64_t sem_counter_val;
 } stub_env;
 
 static stub_env *g_env = NULL;
@@ -255,6 +257,8 @@ static void env_init(stub_env *env) {
     env->domain_count = 1u;
     env->next_fake_sc_handle = 0x100u;
     env->next_fake_handle = 0x1000u;
+    env->sem_counter_val = UINT64_MAX;
+    atomic_init(&env->sem_counter_calls, 0u);
     atomic_init(&env->wait2_in_call, false);
     atomic_init(&env->wait2_release, false);
     atomic_init(&env->wait2_calls, 0u);
@@ -542,7 +546,21 @@ static VKAPI_ATTR VkResult VKAPI_CALL stub_get_sem_counter(
     VkDevice device, VkSemaphore sem, uint64_t *val) {
     (void)device;
     (void)sem;
-    *val = UINT64_MAX;
+    stub_env *env = g_env;
+    atomic_fetch_add_explicit(&env->sem_counter_calls, 1u, memory_order_acq_rel);
+    *val = env->sem_counter_val;
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL stub_acquire_next_image(
+    VkDevice device, VkSwapchainKHR swapchain, uint64_t timeout,
+    VkSemaphore semaphore, VkFence fence, uint32_t *out_idx) {
+    (void)device;
+    (void)swapchain;
+    (void)timeout;
+    (void)semaphore;
+    (void)fence;
+    *out_idx = 0u;
     return VK_SUCCESS;
 }
 
@@ -2661,6 +2679,424 @@ static void test_vrr_timing_props_and_x11_override(void) {
     env_destroy(&env);
 }
 
+static void test_calibration_ttl_reuse_expiry_and_invalidation(void) {
+    stub_env env;
+    env_init(&env);
+    wui_tk_gpu_context ctx;
+    wui_tk_gpu_target target;
+    setup_target(&ctx, &target, false, 16u);
+    target.timing.waiter_mode = WUI_TK_VK_WAITER_INLINE_ONLY;
+    target.timing.test_cal_ttl_ns = UINT64_C(40000000); /* 40 ms TTL */
+
+    report_log log;
+    log_init(&log);
+    hook_ctx hc = { .log = &log, .track = true };
+    wui_tk_gpu_present_hook hook = { test_prepare, test_report, &hc };
+
+    /* 1. Initial calibration caches both QUEUE_OPERATIONS_END and display_stage. */
+    env.cal_samples[0] = (stub_cal_sample){
+        .ts_other = UINT64_C(1000000000), .ts_host = UINT64_C(1000250000), /* +250us */
+        .max_deviation = UINT64_C(20000), .result = VK_SUCCESS,
+    };
+    env.cal_sample_count = 1u;
+    env.cal_sample_idx = 0u;
+
+    assert(wui_tk_vk_present(&target, 0u, 0u, 2u, false, false, &hook) == WUI_TK_VK_PRESENT_SHOWN);
+    stub_past_batch b1 = {
+        .result = VK_SUCCESS,
+        .count = 1u,
+        .items = {{
+            .swapchain = target.sc.swapchain,
+            .present_id = 1u,
+            .domain = VK_TIME_DOMAIN_PRESENT_STAGE_LOCAL_EXT,
+            .domain_id = 42u,
+            .stage_count = 2u,
+            .stages = {
+                { .stage = VK_PRESENT_STAGE_QUEUE_OPERATIONS_END_BIT_EXT, .time = UINT64_C(4000000000) },
+                { .stage = VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT, .time = UINT64_C(5000000000) },
+            },
+            .complete = VK_TRUE,
+        }},
+    };
+    env_push_past(&env, &b1);
+    wui_tk_vk_timing_collect_inline(&target);
+    assert(env.cal_calls == 2u);
+    wui_tk_gpu_present_report r0 = {0};
+    assert(log_get(&log, 0u, &r0));
+    assert(!r0.info.discarded);
+    assert(r0.queue_done_ns == UINT64_C(4000250000));
+    assert(r0.info.presented_ns == UINT64_C(5000250000));
+
+    /* 2. Second batch within TTL reuses cached offsets for both stages with zero cal calls. */
+    assert(wui_tk_vk_present(&target, 1u, 1u, 3u, false, false, &hook) == WUI_TK_VK_PRESENT_SHOWN);
+    stub_past_batch b2 = b1;
+    b2.items[0].present_id = 2u;
+    b2.items[0].stages[0].time = UINT64_C(4100000000);
+    b2.items[0].stages[1].time = UINT64_C(5100000000);
+    env_push_past(&env, &b2);
+    wui_tk_vk_timing_collect_inline(&target);
+    assert(env.cal_calls == 2u);
+    wui_tk_gpu_present_report r1 = {0};
+    assert(log_get(&log, 1u, &r1));
+    assert(r1.queue_done_ns == UINT64_C(4100250000));
+    assert(r1.info.presented_ns == UINT64_C(5100250000));
+
+    /* 3. Domain-ID mismatch misses cache and populates an independent slot. */
+    env.cal_samples[0] = (stub_cal_sample){
+        .ts_other = UINT64_C(1000000000), .ts_host = UINT64_C(1000400000), /* +400us */
+        .max_deviation = UINT64_C(20000), .result = VK_SUCCESS,
+    };
+    env.cal_sample_idx = 0u;
+    assert(wui_tk_vk_present(&target, 2u, 2u, 4u, false, false, &hook) == WUI_TK_VK_PRESENT_SHOWN);
+    stub_past_batch b3 = b1;
+    b3.items[0].present_id = 3u;
+    b3.items[0].domain_id = 43u;
+    env_push_past(&env, &b3);
+    wui_tk_vk_timing_collect_inline(&target);
+    assert(env.cal_calls == 4u);
+    wui_tk_gpu_present_report r2 = {0};
+    assert(log_get(&log, 2u, &r2));
+    assert(r2.queue_done_ns == UINT64_C(4000400000));
+    assert(r2.info.presented_ns == UINT64_C(5000400000));
+
+    /* Returning to domain_id 42 within TTL still hits the 4-entry cache. */
+    assert(wui_tk_vk_present(&target, 0u, 0u, 5u, false, false, &hook) == WUI_TK_VK_PRESENT_SHOWN);
+    stub_past_batch b4 = b1;
+    b4.items[0].present_id = 4u;
+    env_push_past(&env, &b4);
+    wui_tk_vk_timing_collect_inline(&target);
+    assert(env.cal_calls == 4u);
+    wui_tk_gpu_present_report r3 = {0};
+    assert(log_get(&log, 3u, &r3));
+    assert(r3.info.presented_ns == UINT64_C(5000250000));
+
+    /* 4. TTL expiry forces fresh calibration with the updated offset. */
+    sleep_ms(55u);
+    env.cal_samples[0] = (stub_cal_sample){
+        .ts_other = UINT64_C(1000000000), .ts_host = UINT64_C(1000600000), /* +600us */
+        .max_deviation = UINT64_C(20000), .result = VK_SUCCESS,
+    };
+    env.cal_sample_idx = 0u;
+    assert(wui_tk_vk_present(&target, 1u, 1u, 6u, false, false, &hook) == WUI_TK_VK_PRESENT_SHOWN);
+    stub_past_batch b5 = b1;
+    b5.items[0].present_id = 5u;
+    env_push_past(&env, &b5);
+    wui_tk_vk_timing_collect_inline(&target);
+    assert(env.cal_calls == 6u);
+    wui_tk_gpu_present_report r4 = {0};
+    assert(log_get(&log, 4u, &r4));
+    assert(r4.queue_done_ns == UINT64_C(4000600000));
+    assert(r4.info.presented_ns == UINT64_C(5000600000));
+
+    /* 5. timeDomainsCounter bump immediately invalidates the cache even within TTL. */
+    env.cal_samples[0] = (stub_cal_sample){
+        .ts_other = UINT64_C(1000000000), .ts_host = UINT64_C(1000700000), /* +700us */
+        .max_deviation = UINT64_C(20000), .result = VK_SUCCESS,
+    };
+    env.cal_sample_idx = 0u;
+    assert(wui_tk_vk_present(&target, 2u, 2u, 7u, false, false, &hook) == WUI_TK_VK_PRESENT_SHOWN);
+    stub_past_batch b6 = b1;
+    b6.time_domains_counter = 5u;
+    b6.items[0].present_id = 6u;
+    env_push_past(&env, &b6);
+    wui_tk_vk_timing_collect_inline(&target);
+    assert(env.cal_calls == 8u);
+    assert(atomic_load_explicit(&target.timing.time_domains_dirty, memory_order_acquire));
+    wui_tk_gpu_present_report r5 = {0};
+    assert(log_get(&log, 5u, &r5));
+    assert(r5.info.presented_ns == UINT64_C(5000700000));
+
+    /* UI refresh clears dirty and keeps the cache invalidated so the next batch re-calibrates. */
+    env.domains_counter = 5u;
+    wui_tk_vk_timing_refresh_ui_props(&target);
+    assert(!atomic_load_explicit(&target.timing.time_domains_dirty, memory_order_acquire));
+    env.cal_samples[0] = (stub_cal_sample){
+        .ts_other = UINT64_C(1000000000), .ts_host = UINT64_C(1000800000), /* +800us */
+        .max_deviation = UINT64_C(20000), .result = VK_SUCCESS,
+    };
+    env.cal_sample_idx = 0u;
+    assert(wui_tk_vk_present(&target, 0u, 0u, 8u, false, false, &hook) == WUI_TK_VK_PRESENT_SHOWN);
+    stub_past_batch b7 = b1;
+    b7.time_domains_counter = 5u;
+    b7.items[0].present_id = 7u;
+    env_push_past(&env, &b7);
+    wui_tk_vk_timing_collect_inline(&target);
+    assert(env.cal_calls == 10u);
+    wui_tk_gpu_present_report r6 = {0};
+    assert(log_get(&log, 6u, &r6));
+    assert(r6.info.presented_ns == UINT64_C(5000800000));
+
+    /* 6. Swapchain recreation starts with an empty calibration cache even within TTL. */
+    target.needs_rebuild = true;
+    assert(wui_tk_vk_target_ensure_swapchain(&target, 320u, 200u, false, false));
+    env.cal_samples[0] = (stub_cal_sample){
+        .ts_other = UINT64_C(1000000000), .ts_host = UINT64_C(1000900000), /* +900us */
+        .max_deviation = UINT64_C(20000), .result = VK_SUCCESS,
+    };
+    env.cal_sample_idx = 0u;
+    assert(wui_tk_vk_present(&target, 0u, 0u, 9u, false, false, &hook) == WUI_TK_VK_PRESENT_SHOWN);
+    stub_past_batch b8 = b1;
+    b8.time_domains_counter = 5u;
+    b8.items[0].swapchain = target.sc.swapchain;
+    b8.items[0].present_id = 8u;
+    env_push_past(&env, &b8);
+    wui_tk_vk_timing_collect_inline(&target);
+    assert(env.cal_calls == 12u);
+    wui_tk_gpu_present_report r7 = {0};
+    assert(log_get(&log, 7u, &r7));
+    assert(r7.info.presented_ns == UINT64_C(5000900000));
+
+    /* 7. Retired swapchain: timeDomainsCounter bump invalidates the retired chain's cache
+     * without marking the new active swapchain dirty, then subsequent grace batches reuse
+     * the refreshed retired cache within TTL. */
+    target.timing.test_cal_ttl_ns = UINT64_C(500000000); /* 500 ms TTL */
+    VkSwapchainKHR retiring_sc = target.sc.swapchain;
+    assert(wui_tk_vk_present(&target, 1u, 1u, 10u, false, false, &hook) == WUI_TK_VK_PRESENT_SHOWN);
+    assert(wui_tk_vk_present(&target, 2u, 2u, 11u, false, false, &hook) == WUI_TK_VK_PRESENT_SHOWN);
+    target.needs_rebuild = true;
+    assert(wui_tk_vk_target_ensure_swapchain(&target, 320u, 200u, false, false));
+    assert(target.retire_count == 1u);
+    assert(target.retired[0].swapchain == retiring_sc);
+    assert(target.retired[0].time_domains_counter == 5u);
+
+    env.cal_samples[0] = (stub_cal_sample){
+        .ts_other = UINT64_C(1000000000), .ts_host = UINT64_C(1001100000), /* +1100us */
+        .max_deviation = UINT64_C(20000), .result = VK_SUCCESS,
+    };
+    env.cal_sample_count = 1u;
+    env.cal_sample_idx = 0u;
+    stub_past_batch b9 = b1;
+    b9.time_domains_counter = 6u;
+    b9.items[0].swapchain = retiring_sc;
+    b9.items[0].present_id = 9u;
+    env_push_past(&env, &b9);
+    wui_tk_vk_timing_collect_inline(&target);
+    assert(env.cal_calls == 14u);
+    assert(target.retire_count == 1u);
+    assert(target.retired[0].time_domains_counter == 6u);
+    assert(!atomic_load_explicit(&target.timing.time_domains_dirty, memory_order_acquire));
+    wui_tk_gpu_present_report r8 = {0};
+    assert(log_get(&log, 8u, &r8));
+    assert(r8.queue_done_ns == UINT64_C(4001100000));
+    assert(r8.info.presented_ns == UINT64_C(5001100000));
+
+    stub_past_batch b10 = b1;
+    b10.time_domains_counter = 6u;
+    b10.items[0].swapchain = retiring_sc;
+    b10.items[0].present_id = 10u;
+    env_push_past(&env, &b10);
+    wui_tk_vk_timing_collect_inline(&target);
+    assert(env.cal_calls == 14u);
+    wui_tk_gpu_present_report r9 = {0};
+    assert(log_get(&log, 9u, &r9));
+    assert(r9.queue_done_ns == UINT64_C(4001100000));
+    assert(r9.info.presented_ns == UINT64_C(5001100000));
+
+    /* 8. Multi-pass VK_INCOMPLETE collection resets the per-call batch_cal table when
+     * timeDomainsCounter changes between pass 0 and pass 1. */
+    assert(wui_tk_vk_present(&target, 0u, 0u, 12u, false, false, &hook) == WUI_TK_VK_PRESENT_SHOWN);
+    assert(wui_tk_vk_present(&target, 1u, 1u, 13u, false, false, &hook) == WUI_TK_VK_PRESENT_SHOWN);
+    env.cal_samples[0] = (stub_cal_sample){
+        .ts_other = UINT64_C(1000000000), .ts_host = UINT64_C(1001200000), /* +1200us */
+        .max_deviation = UINT64_C(20000), .result = VK_SUCCESS,
+    };
+    env.cal_samples[1] = env.cal_samples[0];
+    env.cal_samples[2] = (stub_cal_sample){
+        .ts_other = UINT64_C(1000000000), .ts_host = UINT64_C(1001500000), /* +1500us */
+        .max_deviation = UINT64_C(20000), .result = VK_SUCCESS,
+    };
+    env.cal_samples[3] = env.cal_samples[2];
+    env.cal_sample_count = 4u;
+    env.cal_sample_idx = 0u;
+
+    stub_past_batch b11 = b1;
+    b11.result = VK_INCOMPLETE;
+    b11.time_domains_counter = 5u;
+    b11.items[0].swapchain = target.sc.swapchain;
+    b11.items[0].present_id = 11u;
+    stub_past_batch b12 = b1;
+    b12.result = VK_SUCCESS;
+    b12.time_domains_counter = 6u;
+    b12.items[0].swapchain = target.sc.swapchain;
+    b12.items[0].present_id = 12u;
+    env_push_past(&env, &b11);
+    env_push_past(&env, &b12);
+    wui_tk_vk_timing_collect_inline(&target);
+    assert(env.cal_calls == 18u);
+    assert(atomic_load_explicit(&target.timing.time_domains_dirty, memory_order_acquire));
+    wui_tk_gpu_present_report r10 = {0};
+    assert(log_get(&log, 10u, &r10));
+    assert(r10.queue_done_ns == UINT64_C(4001200000));
+    assert(r10.info.presented_ns == UINT64_C(5001200000));
+    wui_tk_gpu_present_report r11 = {0};
+    assert(log_get(&log, 11u, &r11));
+    assert(r11.queue_done_ns == UINT64_C(4001500000));
+    assert(r11.info.presented_ns == UINT64_C(5001500000));
+
+    wui_tk_vk_timing_stop_and_flush(&target);
+    wui_tk_vk_target_destroy_swapchain(&target);
+    wui_tk_vk_timing_destroy(&target);
+    log_destroy(&log);
+    env_destroy(&env);
+}
+
+static void test_waiter_active_inline_collect_skip_and_fallbacks(void) {
+    stub_env env;
+    env_init(&env);
+    env.wait2_block_until_release = true;
+    env.wait2_result = VK_SUCCESS;
+
+    wui_tk_gpu_context ctx;
+    wui_tk_gpu_target target;
+    setup_target(&ctx, &target, true, 2u); /* timing_queue_size == 2 */
+
+    report_log log;
+    log_init(&log);
+    hook_ctx hc = { .log = &log, .track = true };
+    wui_tk_gpu_present_hook hook = { test_prepare, test_report, &hc };
+
+    /* 1. Waiter active, outstanding (1) < queue_size (2), retire_count == 0 -> skips inline. */
+    assert(wui_tk_vk_present(&target, 0u, 0u, 2u, false, false, &hook) == WUI_TK_VK_PRESENT_SHOWN);
+    while (!atomic_load_explicit(&env.wait2_in_call, memory_order_acquire)) {
+        sleep_ms(1u);
+    }
+    uint32_t past_before = atomic_load_explicit(&env.past_calls, memory_order_acquire);
+    for (int i = 0; i < 5; i++) {
+        wui_tk_vk_timing_frame_start(&target);
+    }
+    assert(atomic_load_explicit(&env.past_calls, memory_order_acquire) == past_before);
+
+    /* 2. Queue full (outstanding == 2 == queue_size): F9 protection forces inline collect. */
+    assert(wui_tk_vk_present(&target, 1u, 1u, 3u, false, false, &hook) == WUI_TK_VK_PRESENT_SHOWN);
+    assert(atomic_load_explicit(&target.timing.active_outstanding_timed, memory_order_acquire) == 2u);
+    uint64_t shown_t = wui_tk_time_now_ns();
+    stub_past_batch b1 = {
+        .result = VK_SUCCESS,
+        .count = 1u,
+        .items = {{
+            .swapchain = target.sc.swapchain,
+            .present_id = 1u,
+            .domain = WUI_TK_VK_HOST_TIME_DOMAIN,
+            .domain_id = 7u,
+            .stage_count = 1u,
+            .stages = {{
+                .stage = VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT,
+                .time = shown_t,
+            }},
+            .complete = VK_TRUE,
+        }},
+    };
+    env_push_past(&env, &b1);
+    wui_tk_vk_timing_frame_start(&target);
+    uint32_t past_after_full = atomic_load_explicit(&env.past_calls, memory_order_acquire);
+    assert(past_after_full > past_before);
+    assert(log_count(&log) == 1u);
+    assert(atomic_load_explicit(&target.timing.active_outstanding_timed, memory_order_acquire) == 1u);
+
+    /* Once below full again, frame_start resumes skipping inline collection. */
+    wui_tk_vk_timing_frame_start(&target);
+    assert(atomic_load_explicit(&env.past_calls, memory_order_acquire) == past_after_full);
+
+    /* 3. Retired swapchain present (retire_count > 0): U5=b forces inline collect. */
+    target.needs_rebuild = true;
+    assert(wui_tk_vk_target_ensure_swapchain(&target, 320u, 200u, false, false));
+    assert(target.retire_count == 1u);
+    uint32_t past_before_retire = atomic_load_explicit(&env.past_calls, memory_order_acquire);
+    wui_tk_vk_timing_frame_start(&target);
+    assert(atomic_load_explicit(&env.past_calls, memory_order_acquire) > past_before_retire);
+
+    atomic_store_explicit(&env.wait2_release, true, memory_order_release);
+    wui_tk_vk_timing_stop_and_flush(&target);
+    wui_tk_vk_target_destroy_swapchain(&target);
+    wui_tk_vk_timing_destroy(&target);
+    log_destroy(&log);
+    env_destroy(&env);
+
+    /* 4. Non-AUTO waiter modes and !uses_present_wait2 never skip inline collection. */
+    const uint32_t modes[3] = {
+        WUI_TK_VK_WAITER_INLINE_ONLY,
+        WUI_TK_VK_WAITER_FALLBACK,
+        WUI_TK_VK_WAITER_AUTO,
+    };
+    const bool wait2_flags[3] = { true, true, false };
+    for (int k = 0; k < 3; k++) {
+        stub_env env2;
+        env_init(&env2);
+        wui_tk_gpu_context ctx2;
+        wui_tk_gpu_target target2;
+        setup_target(&ctx2, &target2, wait2_flags[k], 6u);
+        target2.timing.waiter_mode = modes[k];
+        target2.timing.test_slice_ns = UINT64_C(200000000);
+        report_log log2;
+        log_init(&log2);
+        hook_ctx hc2 = { .log = &log2, .track = true };
+        wui_tk_gpu_present_hook hook2 = { test_prepare, test_report, &hc2 };
+
+        assert(wui_tk_vk_present(&target2, 0u, 0u, 2u, false, false, &hook2) ==
+               WUI_TK_VK_PRESENT_SHOWN);
+        uint32_t before = atomic_load_explicit(&env2.past_calls, memory_order_acquire);
+        wui_tk_vk_timing_frame_start(&target2);
+        assert(atomic_load_explicit(&env2.past_calls, memory_order_acquire) > before);
+
+        wui_tk_vk_timing_stop_and_flush(&target2);
+        wui_tk_vk_timing_destroy(&target2);
+        log_destroy(&log2);
+        env_destroy(&env2);
+    }
+}
+
+static void test_observed_completed_serial_reuse(void) {
+    stub_env env;
+    env_init(&env);
+    wui_tk_gpu_context ctx;
+    wui_tk_gpu_target target;
+    setup_target(&ctx, &target, false, 6u);
+    ctx.frame_semaphore = (VkSemaphore)(uintptr_t)0x900u;
+    ctx.vk.AcquireNextImageKHR = stub_acquire_next_image;
+
+    wui_tk_vk_swapchain *sc = &target.sc;
+    sc->views[0] = (VkImageView)(uintptr_t)0x400u;
+    sc->views_ready = 1u;
+    sc->acquire_count = 3u;
+    for (uint32_t i = 0u; i < 3u; i++) {
+        sc->acquire_sems[i] = (VkSemaphore)(uintptr_t)(0x500u + i);
+        sc->acquire_gate_serial[i] = 5u + i;
+        sc->acquire_in_flight[i] = false;
+    }
+    for (uint32_t i = 0u; i < 3u; i++) {
+        sc->present_slots[i].state = WUI_TK_VK_PSLOT_SERIAL;
+        sc->present_slots[i].gate_serial = 5u + i;
+    }
+
+    /* 1. Cached observed_completed >= gate satisfies both acquire_image and acquire_present_slot
+     * with zero vkGetSemaphoreCounterValue queries. */
+    uint64_t observed = 5u;
+    uint32_t img = 0u, acq = 0u, pslot = 0u;
+    VkResult vr = VK_SUCCESS;
+    assert(wui_tk_vk_acquire_image(&target, 0u, &observed, &img, &acq, &vr));
+    assert(acq == 0u && vr == VK_SUCCESS);
+    assert(wui_tk_vk_acquire_present_slot(&target, img, &observed, &pslot));
+    assert(pslot == 0u);
+    assert(atomic_load_explicit(&env.sem_counter_calls, memory_order_acquire) == 0u);
+
+    /* 2. Stale observed_completed refreshes once on acquire_image and propagates the new value
+     * to acquire_present_slot without a second query. */
+    env.sem_counter_val = 6u;
+    sc->acquire_in_flight[0] = false;
+    sc->acquire_gate_serial[0] = 6u;
+    sc->present_slots[0].state = WUI_TK_VK_PSLOT_SERIAL;
+    sc->present_slots[0].gate_serial = 6u;
+    observed = 4u;
+    assert(wui_tk_vk_acquire_image(&target, 0u, &observed, &img, &acq, &vr));
+    assert(observed == 6u);
+    assert(atomic_load_explicit(&env.sem_counter_calls, memory_order_acquire) == 1u);
+    assert(wui_tk_vk_acquire_present_slot(&target, img, &observed, &pslot));
+    assert(atomic_load_explicit(&env.sem_counter_calls, memory_order_acquire) == 1u);
+
+    wui_tk_vk_timing_destroy(&target);
+    env_destroy(&env);
+}
+
 int main(void) {
     test_formulas_and_qpc();
     test_partial_out_of_order_and_duplicate();
@@ -2675,6 +3111,9 @@ int main(void) {
     test_target_destroy_joins_within_slice();
     test_received_ns_refresh_hint_and_counters();
     test_calibration_offsets_deviation_and_seqlock();
+    test_calibration_ttl_reuse_expiry_and_invalidation();
+    test_waiter_active_inline_collect_skip_and_fallbacks();
+    test_observed_completed_serial_reuse();
     test_fallback_collector_without_present_wait2();
     test_target_encoding_and_qpc();
     test_mailbox_fifo_switch_and_flr_targets();

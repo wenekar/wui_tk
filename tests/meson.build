@@ -476,6 +476,18 @@ if has_vulkan
         override_options: ['werror=true'],
     )
     test('wui_tk_vk_timing_ring', test_vk_timing_ring, env: render_test_env, timeout: 30)
+
+    if has_cell_grid
+        test_vk_ubershader = executable(
+            'wui_tk_test_vk_ubershader',
+            files('render/vk_ubershader_test.c'),
+            c_args: test_assert_args,
+            include_directories: src_inc,
+            dependencies: [wui_tk_ui_dep, wui_tk_render_dep, thread_dep] + vulkan_headers,
+            override_options: ['werror=true'],
+        )
+        test('wui_tk_vk_ubershader', test_vk_ubershader, env: render_test_env, timeout: 30)
+    endif
 endif
 
 # The live presentation test opens a YASL window and reads the Vulkan context internals; it

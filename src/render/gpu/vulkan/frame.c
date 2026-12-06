@@ -856,8 +856,14 @@ static wui_tk_status vk_target_render_internal(
 
     uint64_t serial = ctx->next_serial++;
     wui_tk_vk_frame_slot *slot = &ctx->slots[serial % WUI_TK_VK_FRAME_SLOTS];
+    uint64_t completed = 0u;
     if (slot->submitted_serial > 0u) {
-        (void)wui_tk_gpu_wait_serial(ctx, slot->submitted_serial, UINT64_MAX);
+        completed = wui_tk_gpu_completed_serial(ctx);
+        if (completed < slot->submitted_serial) {
+            if (wui_tk_gpu_wait_serial(ctx, slot->submitted_serial, UINT64_MAX)) {
+                completed = slot->submitted_serial;
+            }
+        }
     }
     slot->staging_used = 0u;
     if (slot->staging.capacity > 65536u) {
@@ -912,7 +918,8 @@ static wui_tk_status vk_target_render_internal(
     uint32_t image_index = 0u;
     uint32_t acq_idx = 0u;
     VkResult acq_res = VK_SUCCESS;
-    if (!wui_tk_vk_acquire_image(target, UINT64_MAX, &image_index, &acq_idx, &acq_res)) {
+    if (!wui_tk_vk_acquire_image(
+            target, UINT64_MAX, &completed, &image_index, &acq_idx, &acq_res)) {
         return WUI_TK_ERR_IO;
     }
     VkSemaphore acq_sem = target->sc.acquire_sems[acq_idx];
@@ -1002,7 +1009,7 @@ static wui_tk_status vk_target_render_internal(
     }
 
     uint32_t pslot_idx = 0u;
-    if (!wui_tk_vk_acquire_present_slot(target, image_index, &pslot_idx)) {
+    if (!wui_tk_vk_acquire_present_slot(target, image_index, &completed, &pslot_idx)) {
         abort_pending_uploads(ctx, serial);
         wui_tk_vk_abandon_image(target, image_index, acq_idx, 0u);
         return WUI_TK_ERR_IO;

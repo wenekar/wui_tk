@@ -27,6 +27,7 @@
 #define VK_TIMING_MAX_FOLLOWUPS    2u
 #define VK_TIMING_CAL_RETRY_NS     UINT64_C(50000)
 #define VK_TIMING_CAL_ESTIMATED_NS UINT64_C(1000000)
+#define VK_TIMING_CAL_TTL_NS       UINT64_C(500000000)
 #define VK_TIMING_CAL_MAX_SAMPLES  3u
 #define VK_TIMING_BATCH_CAL_MAX    8u
 #define VK_TIMING_COLLECT_PASS_MAX 16u
@@ -268,6 +269,69 @@ static uint64_t effective_followup_ns(const wui_tk_gpu_target *target) {
     return VK_TIMING_FOLLOWUP_NS;
 }
 
+static uint64_t effective_cal_ttl_ns(const wui_tk_gpu_target *target) {
+    if (target && target->timing.test_cal_ttl_ns > 0u) {
+        return target->timing.test_cal_ttl_ns;
+    }
+    return VK_TIMING_CAL_TTL_NS;
+}
+
+static void sync_active_outstanding_locked(wui_tk_gpu_target *target) {
+    atomic_store_explicit(&target->timing.active_outstanding_timed,
+                          target->sc.outstanding_timed, memory_order_release);
+}
+
+static void cal_cache_invalidate(wui_tk_vk_swapchain *sc) {
+    if (!sc) {
+        return;
+    }
+    for (uint32_t i = 0u; i < WUI_TK_VK_CAL_CACHE_MAX; i++) {
+        sc->cal_cache[i].valid = false;
+    }
+}
+
+static wui_tk_vk_cal_cache_entry *cal_cache_find(
+    wui_tk_vk_swapchain *sc, VkTimeDomainKHR domain, uint64_t domain_id, uint32_t stage) {
+    for (uint32_t i = 0u; i < WUI_TK_VK_CAL_CACHE_MAX; i++) {
+        wui_tk_vk_cal_cache_entry *e = &sc->cal_cache[i];
+        if (e->valid && e->domain == domain && e->domain_id == domain_id && e->stage == stage) {
+            return e;
+        }
+    }
+    return NULL;
+}
+
+static void cal_cache_store(
+    wui_tk_vk_swapchain *sc, VkTimeDomainKHR domain, uint64_t domain_id, uint32_t stage,
+    int64_t offset_ns, uint64_t deviation_ns, uint64_t now_ns) {
+    wui_tk_vk_cal_cache_entry *slot = cal_cache_find(sc, domain, domain_id, stage);
+    if (!slot) {
+        for (uint32_t i = 0u; i < WUI_TK_VK_CAL_CACHE_MAX; i++) {
+            if (!sc->cal_cache[i].valid) {
+                slot = &sc->cal_cache[i];
+                break;
+            }
+        }
+    }
+    if (!slot) {
+        slot = &sc->cal_cache[0];
+        for (uint32_t i = 1u; i < WUI_TK_VK_CAL_CACHE_MAX; i++) {
+            if (sc->cal_cache[i].timestamp_ns < slot->timestamp_ns) {
+                slot = &sc->cal_cache[i];
+            }
+        }
+    }
+    *slot = (wui_tk_vk_cal_cache_entry){
+        .offset_ns = offset_ns,
+        .deviation_ns = deviation_ns,
+        .domain_id = domain_id,
+        .timestamp_ns = now_ns,
+        .domain = domain,
+        .stage = stage,
+        .valid = true,
+    };
+}
+
 static uint64_t effective_fallback_refresh_ns(const wui_tk_gpu_target *target, uint64_t refresh_ns) {
     if (target->timing.test_slice_ns > 0u) {
         uint64_t half = target->timing.test_slice_ns / 2u;
@@ -465,12 +529,28 @@ typedef struct vk_batch_cal_entry {
 
 static bool calibrate_swapchain_domain(
     wui_tk_gpu_target *target, wui_tk_vk_swapchain *sc,
-    VkTimeDomainKHR domain, uint64_t domain_id, uint32_t effective_stage,
+    VkTimeDomainKHR domain, uint64_t domain_id, uint32_t effective_stage, uint64_t now_ns,
     int64_t *out_offset_ns, uint64_t *out_max_dev_ns) {
     wui_tk_gpu_context *ctx = target->ctx;
     if (!ctx || !ctx->vk.GetCalibratedTimestampsKHR) {
         return false;
     }
+
+    bool domains_dirty = (sc == &target->sc) &&
+                         atomic_load_explicit(&target->timing.time_domains_dirty,
+                                              memory_order_acquire);
+    /* Reuse a cached offset within its TTL to avoid per-frame DRM calibration ioctls; domain
+     * changes invalidate the cache before this check. */
+    if (!domains_dirty) {
+        wui_tk_vk_cal_cache_entry *hit = cal_cache_find(sc, domain, domain_id, effective_stage);
+        if (hit && hit->timestamp_ns != 0u && now_ns >= hit->timestamp_ns &&
+            (now_ns - hit->timestamp_ns) < effective_cal_ttl_ns(target)) {
+            *out_offset_ns = hit->offset_ns;
+            *out_max_dev_ns = hit->deviation_ns;
+            return true;
+        }
+    }
+
     VkSwapchainCalibratedTimestampInfoEXT sc_info = {
         .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CALIBRATED_TIMESTAMP_INFO_EXT,
         .pNext = NULL,
@@ -528,27 +608,23 @@ static bool calibrate_swapchain_domain(
     }
 
     if (!have_best) {
-        if (sc->last_cal_valid && sc->last_cal_domain == domain &&
-            sc->last_cal_domain_id == domain_id && sc->last_cal_stage == effective_stage) {
-            *out_offset_ns = sc->last_cal_offset_ns;
-            *out_max_dev_ns = sc->last_cal_deviation_ns;
-            return true;
+        if (!domains_dirty) {
+            wui_tk_vk_cal_cache_entry *prev =
+                cal_cache_find(sc, domain, domain_id, effective_stage);
+            if (prev) {
+                *out_offset_ns = prev->offset_ns;
+                *out_max_dev_ns = prev->deviation_ns;
+                return true;
+            }
         }
         return false;
     }
 
-    bool domains_dirty = (sc == &target->sc) &&
-                         atomic_load_explicit(&target->timing.time_domains_dirty,
-                                              memory_order_acquire);
-    if (!domains_dirty &&
-        (effective_stage == sc->display_stage || domain != VK_TIME_DOMAIN_PRESENT_STAGE_LOCAL_EXT)) {
-        sc->last_cal_valid = true;
-        sc->last_cal_offset_ns = best_offset;
-        sc->last_cal_deviation_ns = best_dev;
-        sc->last_cal_domain = domain;
-        sc->last_cal_domain_id = domain_id;
-        sc->last_cal_stage = effective_stage;
-        if (sc == &target->sc) {
+    if (!domains_dirty) {
+        cal_cache_store(sc, domain, domain_id, effective_stage, best_offset, best_dev, now_ns);
+        if (sc == &target->sc &&
+            (effective_stage == sc->display_stage ||
+             domain != VK_TIME_DOMAIN_PRESENT_STAGE_LOCAL_EXT)) {
             wui_tk_vk_cal_snapshot snap = {
                 .offset_ns = best_offset,
                 .max_deviation_ns = best_dev,
@@ -571,7 +647,7 @@ static bool convert_stage_time(
     wui_tk_gpu_target *target, wui_tk_vk_swapchain *sc,
     vk_batch_cal_entry *batch_cal, uint32_t *batch_cal_count,
     uint64_t raw_time, VkTimeDomainKHR domain, uint64_t domain_id, uint32_t stage,
-    uint64_t *out_ns, bool *out_estimated) {
+    uint64_t now_ns, uint64_t *out_ns, bool *out_estimated) {
     *out_ns = 0u;
     *out_estimated = false;
     if (raw_time == 0u) {
@@ -614,7 +690,7 @@ static bool convert_stage_time(
     int64_t offset = 0;
     uint64_t max_dev = 0u;
     bool ok = calibrate_swapchain_domain(
-        target, sc, domain, domain_id, effective_stage, &offset, &max_dev);
+        target, sc, domain, domain_id, effective_stage, now_ns, &offset, &max_dev);
     if (*batch_cal_count < VK_TIMING_BATCH_CAL_MAX) {
         batch_cal[(*batch_cal_count)++] = (vk_batch_cal_entry){
             .swapchain = sc->swapchain,
@@ -891,11 +967,15 @@ void wui_tk_vk_timing_collect_chain_locked(wui_tk_gpu_target *target, wui_tk_vk_
             return;
         }
 
-        if (!is_retired) {
-            if (props.timingPropertiesCounter != sc->timing_props_counter) {
-                atomic_store_explicit(&ts->timing_props_dirty, true, memory_order_release);
-            }
-            if (props.timeDomainsCounter != sc->time_domains_counter) {
+        if (!is_retired && props.timingPropertiesCounter != sc->timing_props_counter) {
+            atomic_store_explicit(&ts->timing_props_dirty, true, memory_order_release);
+        }
+        if (props.timeDomainsCounter != sc->time_domains_counter) {
+            cal_cache_invalidate(sc);
+            batch_cal_count = 0u;
+            if (is_retired) {
+                sc->time_domains_counter = props.timeDomainsCounter;
+            } else {
                 atomic_store_explicit(&ts->time_domains_dirty, true, memory_order_release);
                 wui_tk_vk_cal_snapshot inv = {
                     .time_domains_counter = props.timeDomainsCounter,
@@ -946,7 +1026,7 @@ void wui_tk_vk_timing_collect_chain_locked(wui_tk_gpu_target *target, wui_tk_vk_
                 if (convert_stage_time(target, sc, batch_cal, &batch_cal_count,
                                        queue_raw, res->timeDomain, res->timeDomainId,
                                        VK_PRESENT_STAGE_QUEUE_OPERATIONS_END_BIT_EXT,
-                                       &q_ns, &q_est)) {
+                                       now_ns, &q_ns, &q_est)) {
                     e->queue_done_ns = q_ns;
                 }
             }
@@ -956,6 +1036,9 @@ void wui_tk_vk_timing_collect_chain_locked(wui_tk_gpu_target *target, wui_tk_vk_
                 e->report_complete = true;
                 if (sc->outstanding_timed > 0u) {
                     sc->outstanding_timed--;
+                    if (sc == &target->sc) {
+                        sync_active_outstanding_locked(target);
+                    }
                 }
             }
 
@@ -987,7 +1070,7 @@ void wui_tk_vk_timing_collect_chain_locked(wui_tk_gpu_target *target, wui_tk_vk_
                 bool cal_est = false;
                 if (convert_stage_time(target, sc, batch_cal, &batch_cal_count,
                                        display_raw, res->timeDomain, res->timeDomainId,
-                                       sc->display_stage, &conv_ns, &cal_est) &&
+                                       sc->display_stage, now_ns, &conv_ns, &cal_est) &&
                     conv_ns != 0u) {
                     bool estimated = sc->timing_estimated || cal_est;
                     uint32_t flags = rate_flags;
@@ -1196,7 +1279,7 @@ void wui_tk_vk_timing_refresh_ui_props(wui_tk_gpu_target *target) {
         if (need_domains) {
             atomic_store_explicit(&ts->time_domains_dirty, false, memory_order_relaxed);
             (void)query_time_domains_ui(target, &target->sc);
-            target->sc.last_cal_valid = false;
+            cal_cache_invalidate(&target->sc);
             wui_tk_vk_cal_snapshot inv = {
                 .time_domains_counter = target->sc.time_domains_counter,
                 .valid = false,
@@ -1224,6 +1307,28 @@ void wui_tk_vk_timing_frame_start(wui_tk_gpu_target *target) {
         return;
     }
     wui_tk_vk_timing_refresh_ui_props(target);
+    const wui_tk_vk_timing_state *ts = &target->timing;
+    /* Skip synchronous inline collection on the UI thread while the dedicated wait2 waiter is
+     * actively draining the swapchain, except when the timing queue is full or retired
+     * swapchains still require grace collection. */
+    bool waiter_active =
+        ts->waiter_started &&
+        ts->waiter_mode == WUI_TK_VK_WAITER_AUTO &&
+        target->sc.swapchain != VK_NULL_HANDLE &&
+        target->sc.uses_timing &&
+        target->sc.uses_present_wait2 &&
+        target->ctx != NULL &&
+        target->ctx->vk.WaitForPresent2KHR != NULL &&
+        !atomic_load_explicit(&target->ctx->device_lost, memory_order_acquire) &&
+        !atomic_load_explicit(&ts->active_chain_aborted_atomic, memory_order_acquire);
+    uint32_t outstanding =
+        atomic_load_explicit(&ts->active_outstanding_timed, memory_order_acquire);
+    if (waiter_active &&
+        target->sc.timing_queue_size > 0u &&
+        outstanding < target->sc.timing_queue_size &&
+        target->retire_count == 0u) {
+        return;
+    }
     wui_tk_vk_timing_collect_inline(target);
 }
 
@@ -1414,6 +1519,8 @@ static void waiter_body(wui_tk_gpu_target *target) {
                 vk_mutex_lock(&ts->waiter_mutex);
                 if (ts->active_chain == chain) {
                     ts->active_chain_aborted = true;
+                    atomic_store_explicit(&ts->active_chain_aborted_atomic, true,
+                                          memory_order_release);
                     ts->active_has_pending = false;
                 }
                 vk_mutex_unlock(&ts->waiter_mutex);
@@ -1559,6 +1666,8 @@ bool wui_tk_vk_timing_init(wui_tk_gpu_target *target) {
         ts->waiter_mode = target->ctx->test_waiter_mode;
     }
     atomic_init(&ts->waiter_busy_chain, 0u);
+    atomic_init(&ts->active_outstanding_timed, 0u);
+    atomic_init(&ts->active_chain_aborted_atomic, false);
     atomic_init(&ts->timing_props_dirty, false);
     atomic_init(&ts->time_domains_dirty, false);
     atomic_init(&ts->cal_seqlock.seq, 0u);
@@ -1632,6 +1741,7 @@ void wui_tk_vk_timing_detach_chain_locked(wui_tk_gpu_target *target, uint64_t ch
         ts->active_refresh_ns = 0u;
         ts->active_has_pending = false;
         ts->active_chain_aborted = false;
+        atomic_store_explicit(&ts->active_chain_aborted_atomic, false, memory_order_release);
         vk_cond_broadcast(&ts->waiter_cond);
     }
     vk_mutex_unlock(&ts->waiter_mutex);
@@ -1758,6 +1868,7 @@ int32_t wui_tk_vk_timing_begin_present(wui_tk_gpu_target *target, uint64_t prese
     e->early_info = (wui_tk_host_presentation){0};
     atomic_store_explicit(&e->state, WUI_TK_VK_TRACK_SUBMITTING, memory_order_release);
     sc->outstanding_timed++;
+    sync_active_outstanding_locked(target);
     *out_attach_timing = true;
     vk_mutex_unlock(&ts->collect_lock);
     return slot_idx;
@@ -1868,6 +1979,7 @@ void wui_tk_vk_timing_finish_present(wui_tk_gpu_target *target, int32_t ring_idx
             ts->active_chain = chain_gen;
             ts->active_use_wait2 = use_wait2;
             ts->active_chain_aborted = false;
+            atomic_store_explicit(&ts->active_chain_aborted_atomic, false, memory_order_release);
             vk_mutex_unlock(&ts->waiter_mutex);
             sync_waiter_pending_locked(target, true, false);
         }
@@ -1890,6 +2002,7 @@ void wui_tk_vk_timing_finish_present(wui_tk_gpu_target *target, int32_t ring_idx
             e->report_complete = true;
             if (sc->outstanding_timed > 0u) {
                 sc->outstanding_timed--;
+                sync_active_outstanding_locked(target);
             }
         }
         uint32_t expected = WUI_TK_VK_TRACK_SUBMITTING;
@@ -1964,6 +2077,7 @@ void wui_tk_vk_timing_stop_and_flush(wui_tk_gpu_target *target) {
         }
     }
     target->sc.outstanding_timed = 0u;
+    sync_active_outstanding_locked(target);
     for (uint32_t i = 0u; i < target->retire_count && i < WUI_TK_VK_RETIRE_MAX; i++) {
         target->retired[i].outstanding_timed = 0u;
     }

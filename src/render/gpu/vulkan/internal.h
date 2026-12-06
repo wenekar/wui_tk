@@ -50,6 +50,7 @@ typedef pthread_t wui_tk_vk_thread;
 #define WUI_TK_VK_TIMING_QUEUE_MAX 32u
 #define WUI_TK_VK_TIMING_STAGES_MAX 4u
 #define WUI_TK_VK_TIMING_DEFAULT_REFRESH_NS UINT64_C(16666667)
+#define WUI_TK_VK_CAL_CACHE_MAX 4u
 
 WUI_TK_STATIC_ASSERT(WUI_TK_VK_SWAPCHAIN_IMAGES_MAX <= 32u,
                      "views_ready bitmask must cover WUI_TK_VK_SWAPCHAIN_IMAGES_MAX");
@@ -282,6 +283,16 @@ typedef struct wui_tk_vk_present_slot {
     uint8_t state;
 } wui_tk_vk_present_slot;
 
+typedef struct wui_tk_vk_cal_cache_entry {
+    int64_t offset_ns;
+    uint64_t deviation_ns;
+    uint64_t domain_id;
+    uint64_t timestamp_ns;
+    VkTimeDomainKHR domain;
+    uint32_t stage;
+    bool valid;
+} wui_tk_vk_cal_cache_entry;
+
 typedef struct wui_tk_vk_swapchain {
     VkSwapchainKHR swapchain;
     VkSurfaceFormatKHR surface_format;
@@ -341,12 +352,7 @@ typedef struct wui_tk_vk_swapchain {
     uint64_t timing_props_counter;
     uint64_t prev_target_ns;
 
-    bool last_cal_valid;
-    int64_t last_cal_offset_ns;
-    uint64_t last_cal_deviation_ns;
-    VkTimeDomainKHR last_cal_domain;
-    uint64_t last_cal_domain_id;
-    uint32_t last_cal_stage;
+    wui_tk_vk_cal_cache_entry cal_cache[WUI_TK_VK_CAL_CACHE_MAX];
 } wui_tk_vk_swapchain;
 
 enum {
@@ -432,6 +438,8 @@ typedef struct wui_tk_vk_timing_state {
     bool retired_has_pending;
 
     _Atomic uint64_t waiter_busy_chain;
+    _Atomic uint32_t active_outstanding_timed;
+    _Atomic bool active_chain_aborted_atomic;
     _Atomic bool timing_props_dirty;
     _Atomic bool time_domains_dirty;
 
@@ -443,6 +451,7 @@ typedef struct wui_tk_vk_timing_state {
     uint64_t test_hung_bound_ns;
     uint64_t test_followup_ns;
     uint64_t test_qpc_freq;
+    uint64_t test_cal_ttl_ns;
 } wui_tk_vk_timing_state;
 
 struct wui_tk_gpu_target {
@@ -504,6 +513,8 @@ struct wui_tk_gpu_context {
     _Atomic bool device_lost;
     /* White-box waiter collector mode inherited by newly created targets (WUI_TK_VK_WAITER_*). */
     uint32_t test_waiter_mode;
+    /* White-box toggle that forces the single-output (!dualSrcBlend) grid fallback pipeline. */
+    bool test_disable_dual_src;
     char description[256];
 
     VkPhysicalDeviceMemoryProperties mem_props;
@@ -591,9 +602,10 @@ enum wui_tk_vk_present_status {
 };
 
 bool wui_tk_vk_acquire_image(wui_tk_gpu_target *target, uint64_t wait_ns,
+                             uint64_t *observed_completed,
                              uint32_t *out_image_index, uint32_t *out_acq_idx, VkResult *out_vr);
 bool wui_tk_vk_acquire_present_slot(wui_tk_gpu_target *target, uint32_t image_index,
-                                    uint32_t *out_pslot_idx);
+                                    uint64_t *observed_completed, uint32_t *out_pslot_idx);
 void wui_tk_vk_mark_acquire_consumed(wui_tk_gpu_target *target, uint32_t acq_idx, uint64_t serial);
 void wui_tk_vk_abandon_image(wui_tk_gpu_target *target, uint32_t image_index,
                              uint32_t acq_idx, uint64_t used_serial);
@@ -650,8 +662,21 @@ void wui_tk_vk_timing_stop_and_flush(wui_tk_gpu_target *target);
 #ifdef WUI_TK_ENABLE_CELL_GRID
 /* ---- grid_frame.c helpers ---- */
 
+typedef struct wui_tk_vk_grid_stats {
+    uint32_t build_cmds;
+    uint32_t instances;
+    uint32_t draws;
+    uint32_t pipeline_binds;
+    uint32_t vbuf_binds;
+    uint32_t desc_binds;
+    uint32_t scissor_sets;
+    uint32_t push_constants;
+    bool used_dual_src;
+} wui_tk_vk_grid_stats;
+
 void wui_tk_vk_grid_destroy(wui_tk_gpu_context *ctx);
 void wui_tk_vk_grid_idle(wui_tk_gpu_context *ctx);
+void wui_tk_vk_grid_last_stats(const wui_tk_gpu_context *ctx, wui_tk_vk_grid_stats *out);
 #endif
 
 #endif /* WUI_TK_RENDER_GPU_VULKAN_INTERNAL_H */

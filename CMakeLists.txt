@@ -507,22 +507,18 @@ elseif(WUI_TK_ENABLE_VULKAN)
             COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/generated/render/gpu/vulkan"
             COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_spirv.py"
+                --dual-src
+                --fast-premul
                 "${WUI_TK_GLSLC_EXECUTABLE}"
                 "${WUI_TK_GRID_SPV_HDR}"
                 "${WUI_TK_GRID_SPV_WORKDIR}"
-                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/vulkan_shaders/glyph.vert"
-                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/vulkan_shaders/glyph.frag"
-                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/vulkan_shaders/shape.vert"
-                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/vulkan_shaders/shape.frag"
-                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/vulkan_shaders/copy.frag"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/vulkan_shaders/grid_uber.vert"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/vulkan_shaders/grid_uber.frag"
             DEPENDS
                 "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_spirv.py"
-                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/vulkan_shaders/glyph.vert"
-                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/vulkan_shaders/glyph.frag"
-                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/vulkan_shaders/shape.vert"
-                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/vulkan_shaders/shape.frag"
-                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/vulkan_shaders/copy.frag"
-            COMMENT "Compiling cell-grid GLSL shaders to SPIR-V header"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/vulkan_shaders/grid_uber.vert"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/vulkan_shaders/grid_uber.frag"
+            COMMENT "Compiling cell-grid GLSL ubershader to SPIR-V header"
             VERBATIM
         )
         list(APPEND WUI_TK_RENDER_SOURCES
@@ -1189,6 +1185,16 @@ if(WUI_TK_BUILD_TESTS)
         wui_tk_apply_test_flags(wui_tk_test_vk_timing_ring)
         add_test(NAME wui_tk_vk_timing_ring COMMAND wui_tk_test_vk_timing_ring)
         set_tests_properties(wui_tk_vk_timing_ring PROPERTIES TIMEOUT 30)
+
+        if(WUI_TK_ENABLE_CELL_GRID)
+            add_executable(wui_tk_test_vk_ubershader tests/render/vk_ubershader_test.c)
+            target_include_directories(wui_tk_test_vk_ubershader PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+            target_link_libraries(wui_tk_test_vk_ubershader PRIVATE
+                wui_tk::ui wui_tk::render Threads::Threads $<BUILD_INTERFACE:wui_tk_vk_headers>)
+            wui_tk_apply_test_flags(wui_tk_test_vk_ubershader)
+            add_test(NAME wui_tk_vk_ubershader COMMAND wui_tk_test_vk_ubershader)
+            set_tests_properties(wui_tk_vk_ubershader PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+        endif()
 
         if(WUI_TK_ENABLE_HOST_YASL AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
             add_executable(wui_tk_test_vk_present_live tests/render/vk_present_live_test.c)
