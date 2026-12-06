@@ -1,0 +1,538 @@
+/* Retained widget typography: with a font session attached to the surface, built-in widgets
+ * measure text with the session text helpers and draw pixel-space text runs
+ * (WUI_TK_OP_TEXT_RUN) with the CSS font-family, font-size, font-weight, font-style, and
+ * line-height of their styles, which inherit through the widget tree; fontless surfaces keep
+ * cell metrics and cell-grid text (WUI_TK_OP_GRID_TEXT). The in-memory fixture font
+ * (tests/font/fixture_font.h) gives every printable ASCII character except the space a 0.6 em
+ * advance and the space a 0.3 em advance, with an ascender of 0.8 em and a descender of
+ * 0.2 em, so its normal line height equals the font size. */
+
+#include "../../src/scene/spi/text_run.h"
+#include "../../src/ui/widgets_internal.h"
+#include "../font/fixture_font.h"
+
+#include "wui_tk/audit.h"
+#include "wui_tk/font.h"
+#include "wui_tk/icons.h"
+#include "wui_tk/ui.h"
+#include "wui_tk/view.h"
+#include "wui_tk/widgets.h"
+
+#include <assert.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define FAMILY "WUI TK UI FIXTURE"
+/* CSS spelling of FAMILY, which the font system resolves like the bare family name. */
+#define CSS_FAMILY "\"" FAMILY "\""
+
+static uint8_t g_font[FIXTURE_FONT_MAX_BYTES];
+static size_t g_font_len;
+
+typedef struct fixture {
+    wui_tk_surface surface;
+    wui_tk_widget *root;
+    wui_tk_css_sheet sheet;
+    wui_tk_scene scene;
+    wui_tk_font_session *fonts;
+    wui_tk_text_input ime;
+    float dpr;
+} fixture;
+
+static void set_text_input(void *userdata, const wui_tk_text_input *input) {
+    fixture *f = userdata;
+    if (input) {
+        f->ime = *input;
+    }
+}
+
+/* Creates a session whose regular, bold, and icon roles use the fixture font. Without hinting
+ * and with grayscale antialiasing, the advances stay exact multiples of the em. */
+static wui_tk_font_session *new_fonts(float dpr) {
+    wui_tk_font_session *fonts = NULL;
+    assert(wui_tk_font_new_session(&fonts) == WUI_TK_OK);
+    const wui_tk_font_settings settings = {
+        .hinting = WUI_TK_FONT_HINT_NONE,
+        .antialias = WUI_TK_FONT_AA_GRAYSCALE,
+    };
+    assert(wui_tk_font_set_settings(fonts, &settings) == WUI_TK_OK);
+    const wui_tk_font_role roles[] = { WUI_TK_FONT_REGULAR, WUI_TK_FONT_BOLD, WUI_TK_FONT_ICON };
+    for (size_t i = 0u; i < sizeof(roles) / sizeof(roles[0]); i++) {
+        const wui_tk_font_attach_args args = { .role = roles[i] };
+        assert(wui_tk_font_attach_memory(fonts, g_font, g_font_len, &args) == WUI_TK_OK);
+    }
+    wui_tk_font_begin_frame(fonts, dpr);
+    return fonts;
+}
+
+static void init(fixture *f, float dpr, bool with_fonts, const char *css) {
+    *f = (fixture){ .dpr = dpr };
+    const wui_tk_surface_host host = { .set_text_input = set_text_input };
+    wui_tk_surface_init(&f->surface, &host, f);
+    wui_tk_surface_set_scale(&f->surface, (wui_tk_css_scale_ctx){
+        .dpi_scale = dpr, .cell_w = 8.0f * dpr, .cell_h = 16.0f * dpr });
+    if (with_fonts) {
+        f->fonts = new_fonts(dpr);
+        wui_tk_surface_set_fonts(&f->surface, f->fonts);
+        assert(wui_tk_surface_fonts(&f->surface) == f->fonts);
+    }
+    if (css) {
+        assert(wui_tk_css_parse(&f->sheet, wui_tk_cstr(css)) == WUI_TK_OK);
+        wui_tk_surface_set_sheet(&f->surface, &f->sheet);
+    }
+    f->root = wui_tk_column_new(NULL);
+    assert(f->root);
+}
+
+static void show(fixture *f, wui_tk_vec2i size) {
+    assert(wui_tk_surface_set_root(&f->surface, f->root));
+    wui_tk_surface_resize(&f->surface, wui_tk_vec2i_make(
+        (int32_t)lroundf((float)size.x * f->dpr), (int32_t)lroundf((float)size.y * f->dpr)));
+    wui_tk_surface_prepare(&f->surface);
+}
+
+static void build(fixture *f) {
+    if (f->fonts) {
+        wui_tk_font_begin_frame(f->fonts, f->dpr);
+    }
+    assert(wui_tk_surface_build_scene(&f->surface, &f->scene) == WUI_TK_OK);
+}
+
+static void destroy(fixture *f) {
+    wui_tk_surface_finish(&f->surface);
+    wui_tk_widget_destroy(f->root);
+    wui_tk_scene_destroy(&f->scene);
+    wui_tk_css_sheet_destroy(&f->sheet);
+    wui_tk_font_done_session(f->fonts);
+}
+
+static int count_ops(const fixture *f, uint32_t kind) {
+    int n = 0;
+    for (uint32_t i = 0; i < f->scene.op_count; i++) {
+        n += f->scene.ops[i].kind == kind;
+    }
+    return n;
+}
+
+/* Returns the text run op of f->scene whose text is text, and writes its style to ainfo. */
+static const wui_tk_scene_op *find_run(
+    const fixture *f, const char *text, wui_tk_scene_text_run_info *ainfo) {
+    for (uint32_t i = 0; i < f->scene.op_count; i++) {
+        const wui_tk_scene_op *op = &f->scene.ops[i];
+        wui_tk_scene_text_run_info info;
+        if (wui_tk_scene_text_run_get(&f->scene, op, &info) &&
+            info.text.len == strlen(text) && memcmp(info.text.data, text, info.text.len) == 0) {
+            if (ainfo) {
+                *ainfo = info;
+            }
+            return op;
+        }
+    }
+    return NULL;
+}
+
+static bool family_is(const wui_tk_scene_text_run_info *info, const char *family) {
+    return info->family.len == strlen(family) &&
+           memcmp(info->family.data, family, info->family.len) == 0;
+}
+
+static wui_tk_font_text_style fixture_style(float size_px, uint32_t weight, float dpr) {
+    return (wui_tk_font_text_style){
+        .family = FAMILY,
+        .weight = weight,
+        .size_px = size_px,
+        .device_pixel_ratio = dpr,
+    };
+}
+
+static int32_t width_of(const fixture *f, const wui_tk_font_text_style *style, const char *text) {
+    wui_tk_font_text_extent extent;
+    assert(wui_tk_font_measure_text_px(f->fonts, style, wui_tk_cstr(text), 0.0f, &extent) ==
+           WUI_TK_OK);
+    return (int32_t)ceilf(extent.width_px - 1e-3f);
+}
+
+static void lint_clean(const fixture *f) {
+    const wui_tk_debug_view view = {
+        .root = f->root,
+        .surface = &f->surface,
+        .scene = &f->scene,
+    };
+    assert(wui_tk_debug_lint_scene(&view, NULL, 0) == 0);
+}
+
+static void fontless_surfaces_keep_cell_grid_text_test(void) {
+    fixture f;
+    init(&f, 1.0f, false, NULL);
+    wui_tk_label *label = wui_tk_label_new(f.root, "Hello");
+    assert(label && wui_tk_button_new(f.root, "Apply"));
+    assert(wui_tk_input_new(f.root, "abc") && wui_tk_checkbox_new(f.root, "Check", true));
+    wui_tk_list *list = wui_tk_list_new(f.root);
+    const wui_tk_list_item items[] = { { .label = "One" }, { .label = "Two", .shortcut = "Ctrl+T" } };
+    assert(list && wui_tk_list_set_items(list, items, 2) == WUI_TK_OK);
+    show(&f, wui_tk_vec2i_make(320, 240));
+    build(&f);
+    assert(count_ops(&f, WUI_TK_OP_TEXT_RUN) == 0);
+    assert(count_ops(&f, WUI_TK_OP_GRID_TEXT) >= 7);
+    assert(wui_tk_surface_fonts(&f.surface) == NULL);
+    wui_tk_font_text_style style;
+    float line = 1.0f;
+    assert(wui_tk_widget_get_font_style(wui_tk_label_widget(label), NULL, &style, &line) ==
+           WUI_TK_ERR_UNSUPPORTED);
+    assert(line == 0.0f && style.size_px == 0.0f);
+    assert(wui_tk_widget_get_font_style(NULL, NULL, &style, NULL) == WUI_TK_ERR_INVALID_ARG);
+    /* Cell metrics measure a 5-character label as 5 cells of 8 pixels. */
+    assert(wui_tk_label_widget(label)->measured_size.x == 40);
+    assert(wui_tk_list_row_height(list) >= 16);
+    lint_clean(&f);
+    destroy(&f);
+}
+
+static void widgets_draw_text_runs_with_css_fonts_test(float dpr) {
+    fixture f;
+    init(&f, dpr, true,
+         ".label { color: #ffffff; font-family: " CSS_FAMILY "; font-size: 20px; "
+         "font-weight: 700; }"
+         ".button { font-family: " CSS_FAMILY "; font-size: 16px; }"
+         ".checkbox { font-family: " CSS_FAMILY "; font-size: 15px; font-style: italic; }"
+         ".menu-list { font-family: " CSS_FAMILY "; font-size: 14px; }");
+    wui_tk_label *label = wui_tk_label_new(f.root, "Hello H");
+    wui_tk_button *button = wui_tk_button_new(f.root, "Apply");
+    assert(label && button && wui_tk_checkbox_new(f.root, "Check", false));
+    wui_tk_list *list = wui_tk_list_new(f.root);
+    const wui_tk_list_item items[] = { { .label = "One" }, { .label = "Two", .shortcut = "T" } };
+    assert(list && wui_tk_list_set_items(list, items, 2) == WUI_TK_OK);
+    show(&f, wui_tk_vec2i_make(320, 320));
+    build(&f);
+    assert(count_ops(&f, WUI_TK_OP_GRID_TEXT) == 0);
+
+    wui_tk_scene_text_run_info info;
+    const wui_tk_scene_op *op = find_run(&f, "Hello H", &info);
+    assert(op && family_is(&info, CSS_FAMILY));
+    assert(info.size_px == 20.0f * dpr && info.weight == 700u && !info.italic);
+    const wui_tk_font_text_style label_style = fixture_style(20.0f * dpr, 700u, dpr);
+    int32_t label_w = width_of(&f, &label_style, "Hello H");
+    assert(op->bounds_px.width == label_w);
+    /* The fixture's ascender and descender span 1 em, but the font system centers its 0.7 em
+     * capitals in the em box, which puts the baseline 0.85 em down, so the normal line grows
+     * to 1.1 em to hold the 0.2 em descender. */
+    assert(info.line_height_px == 22.0f * dpr && op->bounds_px.height == (int32_t)(22.0f * dpr));
+    assert(wui_tk_label_widget(label)->measured_size.x == label_w);
+    assert(wui_tk_label_widget(label)->measured_size.y == (int32_t)(22.0f * dpr));
+
+    wui_tk_font_text_style measured;
+    float line = 0.0f;
+    assert(wui_tk_widget_get_font_style(wui_tk_label_widget(label), NULL, &measured, &line) ==
+           WUI_TK_OK);
+    assert(strcmp(measured.family, CSS_FAMILY) == 0 && measured.weight == 700u);
+    assert(measured.size_px == 20.0f * dpr && measured.device_pixel_ratio == dpr);
+    assert(line == 22.0f * dpr);
+
+    op = find_run(&f, "Apply", &info);
+    assert(op && family_is(&info, CSS_FAMILY) && info.size_px == 16.0f * dpr && info.weight == 400u);
+    const wui_tk_font_text_style button_style = fixture_style(16.0f * dpr, 400u, dpr);
+    assert(op->bounds_px.width == width_of(&f, &button_style, "Apply"));
+    assert(find_run(&f, "Check", &info) && info.italic && info.size_px == 15.0f * dpr);
+    assert(find_run(&f, "One", &info) && info.size_px == 14.0f * dpr && family_is(&info, CSS_FAMILY));
+    assert(find_run(&f, "T", &info) && info.size_px == 14.0f * dpr);
+    /* A list row holds one line of the row font between the item padding. */
+    assert(wui_tk_list_row_height(list) > (int32_t)(14.0f * dpr));
+
+    /* Centering audits and the scene lint accept the proportional runs. */
+    lint_clean(&f);
+    wui_tk_centering_audit ca = {0};
+    assert(wui_tk_audit_centering(&f.scene, f.fonts, dpr, NULL, &ca) == WUI_TK_OK);
+    wui_tk_arena arena = {0};
+    assert(wui_tk_arena_init(&arena, 4096u) == WUI_TK_OK);
+    for (size_t i = 0u; i < ca.item_count; i++) {
+        if (ca.items[i].off_center) {
+            wui_tk_str text = wui_tk_audit_format_centering_item(&ca.items[i], &arena);
+            fprintf(stderr, "off center: %.*s\n", (int)text.len, text.data);
+        }
+    }
+    wui_tk_arena_destroy(&arena);
+    assert(ca.item_count > 0u && ca.off_center_count == 0u);
+    wui_tk_centering_audit_destroy(&ca);
+    destroy(&f);
+}
+
+static void input_caret_selection_and_scroll_test(float dpr) {
+    fixture f;
+    init(&f, dpr, true,
+         ".text-input { font-family: " CSS_FAMILY "; font-size: 20px; width: 80px; "
+         "padding: 0px 4px; border-width: 0px; }");
+    wui_tk_input *input = wui_tk_input_new(f.root, "HH HH");
+    assert(input);
+    wui_tk_widget *widget = wui_tk_input_widget(input);
+    show(&f, wui_tk_vec2i_make(200, 100));
+    wui_tk_surface_focus(&f.surface, widget);
+    wui_tk_surface_prepare(&f.surface);
+    build(&f);
+    const float em = 20.0f * dpr;
+    const wui_tk_font_text_style style = fixture_style(em, 400u, dpr);
+    wui_tk_str text = wui_tk_cstr("HH HH");
+    float caret = 0.0f;
+    assert(wui_tk_font_get_caret_x(f.fonts, &style, text, text.len, &caret) == WUI_TK_OK);
+    /* Four 0.6 em letters and a 0.3 em space. */
+    assert(fabsf(caret - 2.7f * em) < 0.05f);
+    int32_t inset = wui_tk_input_text_inset(input);
+    assert(input->state.scroll_x == 0);
+    assert(fabsf(f.ime.caret_x * dpr - (float)(widget->bounds.x + inset) - caret) <= 1.0f);
+    /* The caret spans the 1.1 em normal line of the fixture. */
+    assert(f.ime.caret_height * dpr == 22.0f * dpr);
+
+    wui_tk_scene_text_run_info info;
+    const wui_tk_scene_op *run = find_run(&f, "HH HH", &info);
+    assert(run && info.size_px == em && family_is(&info, CSS_FAMILY));
+
+    /* Selecting all text highlights the measured width of the value. */
+    wui_tk_input_select_all(input);
+    build(&f);
+    bool highlight = false;
+    for (uint32_t i = 0; i < f.scene.op_count; i++) {
+        const wui_tk_scene_op *op = &f.scene.ops[i];
+        highlight |= op->kind == WUI_TK_OP_RECT && op->bounds_px.width == (int32_t)lroundf(caret) &&
+                     op->bounds_px.x == widget->bounds.x + inset;
+    }
+    assert(highlight);
+
+    /* A press 0.65 em into the text lands between the first two letters. */
+    wui_tk_vec2i at = wui_tk_vec2i_make(
+        widget->bounds.x + inset + (int32_t)lroundf(0.65f * em), widget->bounds.y + 2);
+    wui_tk_ui_event press = wui_tk_ui_event_pointer(
+        (wui_tk_pointer_event){ .kind = WUI_TK_POINTER_PRESS, .pos = at }, 5000u);
+    assert(wui_tk_surface_dispatch(&f.surface, &press));
+    press.data.pointer.kind = WUI_TK_POINTER_RELEASE;
+    assert(wui_tk_surface_dispatch(&f.surface, &press));
+    assert(f.ime.selection_begin == 1u && f.ime.selection_end == 1u);
+
+    /* A value wider than the field scrolls by whole pixels to keep the caret visible. */
+    assert(wui_tk_input_set_text(input, "HHHHHHHHHHHHHHHH") == WUI_TK_OK);
+    wui_tk_surface_prepare(&f.surface);
+    build(&f);
+    int32_t content_w = widget->bounds.width - 2 * inset;
+    float end = 0.0f;
+    assert(wui_tk_font_get_caret_x(
+               f.fonts, &style, wui_tk_cstr("HHHHHHHHHHHHHHHH"), 16u, &end) == WUI_TK_OK);
+    int32_t caret_w = wui_tk_ctx_px(&widget->style_scale, 2);
+    assert(input->state.scroll_x == (int32_t)lroundf(end) - content_w + caret_w);
+    assert(input->state.scroll_x % (int32_t)(8.0f * dpr) != 0 || dpr != 1.0f);
+    run = find_run(&f, "HHHHHHHHHHHHHHHH", &info);
+    assert(run && run->bounds_px.x == widget->bounds.x + inset - input->state.scroll_x);
+    destroy(&f);
+}
+
+static void css_font_properties_inherit_test(void) {
+    fixture f;
+    init(&f, 1.0f, true,
+         ".label { color: #ffffff; }"
+         ".app { font-family: " CSS_FAMILY "; font-size: 18px; font-weight: 600; "
+         "font-style: italic; line-height: 30px; }"
+         ".small { font-size: 10px; }");
+    wui_tk_widget *inner = wui_tk_column_new(f.root);
+    wui_tk_label *plain = wui_tk_label_new(inner, "Plain");
+    wui_tk_label *small = wui_tk_label_new(inner, "Small");
+    assert(inner && plain && small);
+    assert(wui_tk_widget_set_class(f.root, "app") == WUI_TK_OK);
+    assert(wui_tk_widget_set_class(wui_tk_label_widget(small), "small") == WUI_TK_OK);
+    show(&f, wui_tk_vec2i_make(300, 200));
+    build(&f);
+    const wui_tk_css_style *style = wui_tk_widget_resolved_style(wui_tk_label_widget(plain));
+    uint32_t font_flags = WUI_TK_CSS_HAS_FONT_FAMILY | WUI_TK_CSS_HAS_FONT_SIZE |
+                          WUI_TK_CSS_HAS_FONT_WEIGHT | WUI_TK_CSS_HAS_FONT_STYLE |
+                          WUI_TK_CSS_HAS_LINE_HEIGHT;
+    assert(style && (style->has_flags & font_flags) == font_flags);
+    assert(strcmp(style->font_family, CSS_FAMILY) == 0 && style->font_weight == 600);
+
+    wui_tk_scene_text_run_info info;
+    const wui_tk_scene_op *op = find_run(&f, "Plain", &info);
+    assert(op && family_is(&info, CSS_FAMILY) && info.size_px == 18.0f && info.weight == 600u);
+    assert(info.italic && info.line_height_px == 30.0f && op->bounds_px.height == 30);
+    assert(wui_tk_label_widget(plain)->measured_size.y == 30);
+    op = find_run(&f, "Small", &info);
+    assert(op && family_is(&info, CSS_FAMILY) && info.size_px == 10.0f && info.italic);
+
+    /* Removing the ancestor rule restyles the descendants with the default font. */
+    assert(wui_tk_widget_set_class(f.root, NULL) == WUI_TK_OK);
+    build(&f);
+    op = find_run(&f, "Plain", &info);
+    assert(op && info.family.len == 0u && !info.italic && info.weight == 400u);
+    assert(info.size_px == WUI_TK_CSS_DEFAULT_FONT_SIZE);
+    assert(find_run(&f, "Small", &info) && info.size_px == 10.0f);
+
+    /* The scale context sets the default font size. */
+    wui_tk_surface_set_scale(&f.surface, (wui_tk_css_scale_ctx){ .font_size = 24.0f });
+    build(&f);
+    assert(find_run(&f, "Plain", &info) && info.size_px == 24.0f);
+    destroy(&f);
+}
+
+typedef struct probe {
+    wui_tk_widget widget;
+    int measures;
+} probe;
+
+static wui_tk_vec2i probe_measure(const wui_tk_widget *widget, wui_tk_constraints constraints) {
+    probe *p = WUI_TK_CONTAINER_OF((wui_tk_widget *)widget, probe, widget);
+    p->measures++;
+    return wui_tk_constraints_clamp(constraints, wui_tk_vec2i_make(10, 10));
+}
+
+/* Paints its caption with the caption part style, whose unset font properties come from the
+ * probe style. */
+static void probe_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint) {
+    wui_tk_css_style caption = wui_tk_widget_part_style(widget, "probe-caption", 0u);
+    wui_tk_color color = wui_tk_color_from_argb32(0xFFFFFFFFu);
+    assert(wui_tk_paint_text_run(paint, wui_tk_paint_bounds(paint), &caption, color,
+                                 wui_tk_cstr("Hi")));
+    wui_tk_rect2i lines = wui_tk_rect2i_make(0, 0, 40, 40);
+    assert(wui_tk_paint_text_run(paint, lines, NULL, color, wui_tk_cstr("A\nB")));
+}
+
+static const wui_tk_widget_ops PROBE_OPS = {
+    .name = "probe",
+    .measure = probe_measure,
+    .paint = probe_paint,
+};
+
+static void font_epoch_change_invalidates_test(void) {
+    fixture f;
+    init(&f, 1.0f, true, ".label { color: #ffffff; font-family: " CSS_FAMILY "; font-size: 16px; }");
+    probe in_tree = {0};
+    probe overlay = {0};
+    wui_tk_widget_init(&in_tree.widget, &PROBE_OPS, NULL);
+    wui_tk_widget_init(&overlay.widget, &PROBE_OPS, NULL);
+    assert(wui_tk_widget_add_child(f.root, &in_tree.widget));
+    wui_tk_label *label = wui_tk_label_new(f.root, "Hello");
+    assert(label);
+    show(&f, wui_tk_vec2i_make(200, 100));
+    assert(wui_tk_surface_add_overlay(&f.surface, &overlay.widget));
+    build(&f);
+    build(&f);
+    (void)wui_tk_surface_take_frame_request(&f.surface);
+    int before_tree = in_tree.measures;
+    int before_overlay = overlay.measures;
+    uint64_t lines_key = label->state.lines.font_key;
+    build(&f);
+    assert(in_tree.measures == before_tree && overlay.measures == before_overlay);
+    assert(!wui_tk_surface_frame_pending(&f.surface));
+
+    /* A settings change raises the font epoch, so the next frame measures the root and every
+     * overlay again and refreshes cached label lines. */
+    uint64_t epoch = 0u, changed = 0u;
+    assert(wui_tk_font_get_epoch(f.fonts, &epoch) == WUI_TK_OK);
+    const wui_tk_font_settings settings = {
+        .hinting = WUI_TK_FONT_HINT_SLIGHT,
+        .antialias = WUI_TK_FONT_AA_GRAYSCALE,
+    };
+    assert(wui_tk_font_set_settings(f.fonts, &settings) == WUI_TK_OK);
+    assert(wui_tk_font_get_epoch(f.fonts, &changed) == WUI_TK_OK && changed != epoch);
+    build(&f);
+    assert(in_tree.measures > before_tree && overlay.measures > before_overlay);
+    assert(wui_tk_surface_take_frame_request(&f.surface));
+    assert(label->state.lines.font_key != lines_key);
+    assert(find_run(&f, "Hello", NULL));
+
+    /* Detaching the session switches the surface to cell-grid text, and attaching it again
+     * switches back. */
+    before_tree = in_tree.measures;
+    wui_tk_surface_set_fonts(&f.surface, NULL);
+    build(&f);
+    assert(in_tree.measures > before_tree);
+    assert(count_ops(&f, WUI_TK_OP_TEXT_RUN) == 0 && count_ops(&f, WUI_TK_OP_GRID_TEXT) > 0);
+    wui_tk_surface_set_fonts(&f.surface, f.fonts);
+    build(&f);
+    assert(find_run(&f, "Hello", NULL) && count_ops(&f, WUI_TK_OP_GRID_TEXT) == 0);
+    assert(wui_tk_surface_remove_overlay(&f.surface, &overlay.widget));
+    wui_tk_widget_destroy(&overlay.widget);
+    destroy(&f);
+}
+
+static void paint_text_run_helper_test(void) {
+    fixture f;
+    init(&f, 1.0f, true,
+         ".probe { font-family: " CSS_FAMILY "; font-size: 20px; }"
+         ".probe-caption { font-weight: 700; }");
+    probe p = {0};
+    wui_tk_widget_init(&p.widget, &PROBE_OPS, NULL);
+    assert(wui_tk_widget_set_class(&p.widget, "probe") == WUI_TK_OK);
+    wui_tk_widget_set_fixed_size(&p.widget, wui_tk_vec2i_make(100, 40));
+    assert(wui_tk_widget_add_child(f.root, &p.widget));
+    show(&f, wui_tk_vec2i_make(200, 100));
+    build(&f);
+
+    wui_tk_scene_text_run_info info;
+    const wui_tk_scene_op *op = find_run(&f, "Hi", &info);
+    assert(op && family_is(&info, CSS_FAMILY) && info.size_px == 20.0f && info.weight == 700u);
+    /* The capital letters of the fixture span 0.7 em above the baseline, which the font
+     * system centers in the em box, and the 22-pixel normal line adds 1 pixel of leading
+     * above that box, so the capitals center in the 40-pixel widget when the line starts at 9. */
+    assert(op->bounds_px.y - p.widget.bounds.y == 9 && op->bounds_px.height == 22);
+    const wui_tk_scene_op *a = find_run(&f, "A", &info);
+    const wui_tk_scene_op *b = find_run(&f, "B", NULL);
+    assert(a && b && info.weight == 400u);
+    assert(a->bounds_px.y == p.widget.bounds.y && b->bounds_px.y == a->bounds_px.y + 22);
+
+    wui_tk_font_text_style style;
+    float line = 0.0f;
+    wui_tk_css_style caption = wui_tk_widget_part_style(&p.widget, "probe-caption", 0u);
+    assert(wui_tk_widget_get_font_style(&p.widget, &caption, &style, &line) == WUI_TK_OK);
+    assert(strcmp(style.family, CSS_FAMILY) == 0 && style.weight == 700u && style.size_px == 20.0f);
+    assert(line == 22.0f);
+
+    /* Without a widget, the helper records cell-grid text at the default scale. */
+    wui_tk_scene scene = {0};
+    assert(wui_tk_scene_reset(&scene, wui_tk_rect2f_make(0.0f, 0.0f, 0.0f, 0.0f)) == WUI_TK_OK);
+    wui_tk_paint_context paint = { .scene = &scene, .size = wui_tk_vec2i_make(50, 20) };
+    assert(wui_tk_paint_text_run(&paint, wui_tk_rect2i_make(0, 0, 50, 20), NULL,
+                                 wui_tk_color_from_argb32(0xFFFFFFFFu), wui_tk_cstr("Hi")));
+    assert(scene.op_count == 1u && scene.ops[0].kind == WUI_TK_OP_GRID_TEXT);
+    assert(!wui_tk_paint_text_run(NULL, wui_tk_rect2i_make(0, 0, 1, 1), NULL,
+                                  wui_tk_color_from_argb32(0xFFFFFFFFu), wui_tk_cstr("x")));
+    wui_tk_scene_destroy(&scene);
+    destroy(&f);
+}
+
+static void icons_and_tab_bars_test(void) {
+    fixture f;
+    init(&f, 1.0f, true,
+         "tab-bar { width: 300px; color: #ffffff; font-family: " CSS_FAMILY "; "
+         "font-size: 14px; }");
+    wui_tk_icon *glyph = wui_tk_icon_new(f.root);
+    wui_tk_icon *letter = wui_tk_icon_new(f.root);
+    assert(glyph && letter);
+    assert(wui_tk_icon_set_label(glyph, WUI_TK_ICON_CHECK) == WUI_TK_OK);
+    assert(wui_tk_icon_set_label(letter, "x") == WUI_TK_OK);
+    wui_tk_tabbar *tabbar = wui_tk_tabbar_new(f.root);
+    assert(tabbar);
+    const wui_tk_tab_label tabs[] = { { .text = "One", .active = true }, { .text = "Two" } };
+    wui_tk_tabbar_set_tabs(tabbar, tabs, 2);
+    show(&f, wui_tk_vec2i_make(400, 200));
+    build(&f);
+    wui_tk_scene_text_run_info info;
+    assert(find_run(&f, WUI_TK_ICON_CHECK, &info) && info.role == WUI_TK_FONT_ICON);
+    assert(find_run(&f, "x", &info) && info.role == WUI_TK_FONT_REGULAR);
+    assert(find_run(&f, "One", &info) && info.weight == 700u && info.size_px == 14.0f);
+    assert(find_run(&f, "Two", &info) && info.weight == 400u && family_is(&info, CSS_FAMILY));
+    assert(count_ops(&f, WUI_TK_OP_GRID_TEXT) == 0);
+    destroy(&f);
+}
+
+int main(void) {
+    g_font_len = fixture_font_build(FAMILY, g_font, sizeof(g_font));
+    assert(g_font_len > 0u);
+    fontless_surfaces_keep_cell_grid_text_test();
+    widgets_draw_text_runs_with_css_fonts_test(1.0f);
+    widgets_draw_text_runs_with_css_fonts_test(2.0f);
+    input_caret_selection_and_scroll_test(1.0f);
+    input_caret_selection_and_scroll_test(2.0f);
+    css_font_properties_inherit_test();
+    font_epoch_change_invalidates_test();
+    paint_text_run_helper_test();
+    icons_and_tab_bars_test();
+    wui_tk_ui_shutdown();
+    puts("wui_tk_ui_text_font: OK");
+    return 0;
+}

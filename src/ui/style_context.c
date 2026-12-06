@@ -118,9 +118,16 @@ void wui_tk_style_context_set_scale(
     }
     wui_tk_css_scale_ctx before = context->scale;
     wui_tk_css_scale_set(&context->scale, scale.dpi_scale, scale.cell_w, scale.cell_h);
-    if (before.dpi_scale != context->scale.dpi_scale ||
-        before.cell_w != context->scale.cell_w ||
-        before.cell_h != context->scale.cell_h) {
+    if (isfinite(scale.font_size) && scale.font_size > 0.0f) {
+        context->scale.font_size = scale.font_size;
+    }
+    if (!wui_tk_css_scale_eq(&before, &context->scale)) {
+        context->generation = next_generation(wui_tk_style_context_generation(context));
+    }
+}
+
+void wui_tk_style_context_touch(wui_tk_style_context *context) {
+    if (context) {
         context->generation = next_generation(wui_tk_style_context_generation(context));
     }
 }
@@ -149,6 +156,49 @@ uint64_t wui_tk_style_context_generation(const wui_tk_style_context *context) {
         return 0u;
     }
     return context->generation ? context->generation : 1u;
+}
+
+#define FONT_FLAGS (WUI_TK_CSS_HAS_FONT_FAMILY | WUI_TK_CSS_HAS_FONT_SIZE | \
+                    WUI_TK_CSS_HAS_FONT_WEIGHT | WUI_TK_CSS_HAS_FONT_STYLE | \
+                    WUI_TK_CSS_HAS_LINE_HEIGHT)
+
+/* Copies each font property that style does not set from parent, as CSS inheritance does
+ * for font-family, font-size, font-weight, font-style, and line-height. */
+static void inherit_font(wui_tk_css_style *style, const wui_tk_css_style *parent) {
+    uint32_t missing = parent->has_flags & ~style->has_flags & FONT_FLAGS;
+    if ((missing & WUI_TK_CSS_HAS_FONT_FAMILY) != 0u) {
+        memcpy(style->font_family, parent->font_family, sizeof(style->font_family));
+    }
+    if ((missing & WUI_TK_CSS_HAS_FONT_SIZE) != 0u) {
+        style->font_size = parent->font_size;
+    }
+    if ((missing & WUI_TK_CSS_HAS_FONT_WEIGHT) != 0u) {
+        style->font_weight = parent->font_weight;
+    }
+    if ((missing & WUI_TK_CSS_HAS_FONT_STYLE) != 0u) {
+        style->font_style = parent->font_style;
+    }
+    if ((missing & WUI_TK_CSS_HAS_LINE_HEIGHT) != 0u) {
+        style->line_height = parent->line_height;
+    }
+    style->has_flags |= missing;
+}
+
+static bool font_value_eq(wui_tk_css_value a, wui_tk_css_value b) {
+    return a.unit == b.unit && a.val == b.val;
+}
+
+/* Returns true when a and b carry the same inheritable font properties. */
+static bool font_eq(const wui_tk_css_style *a, const wui_tk_css_style *b) {
+    uint32_t flags = a->has_flags & FONT_FLAGS;
+    return flags == (b->has_flags & FONT_FLAGS) &&
+           ((flags & WUI_TK_CSS_HAS_FONT_FAMILY) == 0u ||
+            strncmp(a->font_family, b->font_family, sizeof(a->font_family)) == 0) &&
+           ((flags & WUI_TK_CSS_HAS_FONT_SIZE) == 0u || font_value_eq(a->font_size, b->font_size)) &&
+           ((flags & WUI_TK_CSS_HAS_FONT_WEIGHT) == 0u || a->font_weight == b->font_weight) &&
+           ((flags & WUI_TK_CSS_HAS_FONT_STYLE) == 0u || a->font_style == b->font_style) &&
+           ((flags & WUI_TK_CSS_HAS_LINE_HEIGHT) == 0u ||
+            font_value_eq(a->line_height, b->line_height));
 }
 
 static void element_from_widget(const wui_tk_widget *widget, wui_tk_css_element *element) {
@@ -186,10 +236,7 @@ static void apply_widget_subtree(
     uint64_t generation = wui_tk_style_context_generation(context);
     wui_tk_css_scale_ctx target_scale = context ? context->scale : (wui_tk_css_scale_ctx){ 0 };
     bool same_sheet = widget->impl.style_generation == generation;
-    bool same_scale =
-        widget->style_scale.dpi_scale == target_scale.dpi_scale &&
-        widget->style_scale.cell_w == target_scale.cell_w &&
-        widget->style_scale.cell_h == target_scale.cell_h;
+    bool same_scale = wui_tk_css_scale_eq(&widget->style_scale, &target_scale);
     bool changed = parent_changed || !widget->impl.style_valid || !same_sheet;
     if (!changed && same_scale &&
         (widget->impl.invalidation & WUI_TK_WIDGET_INVALIDATE_SUBTREE_STYLE) == 0u) {
@@ -226,6 +273,7 @@ static void apply_widget_subtree(
             widget->style.has_flags |= WUI_TK_CSS_HAS_TEXT_COLOR;
         }
         if (widget->parent && widget->parent->impl.style_valid) {
+            inherit_font(&widget->style, &widget->parent->style);
             float parent_opacity = wui_tk_clamp_f(widget->parent->style.opacity, 0.0f, 1.0f);
             widget->style.opacity *= parent_opacity;
             if ((widget->parent->style.has_flags & WUI_TK_CSS_HAS_OPACITY) != 0u) {
@@ -255,7 +303,8 @@ static void apply_widget_subtree(
                 widget->ops->style_changed(widget);
             }
         }
-        /* Only text_color and opacity inherit across unchanged stylesheets. */
+        /* Only text color, opacity, and font properties inherit across unchanged
+         * stylesheets. */
         bool text_color_changed =
             ((before.has_flags & WUI_TK_CSS_HAS_TEXT_COLOR) !=
              (widget->style.has_flags & WUI_TK_CSS_HAS_TEXT_COLOR)) ||
@@ -265,7 +314,8 @@ static void apply_widget_subtree(
             ((before.has_flags & WUI_TK_CSS_HAS_OPACITY) !=
              (widget->style.has_flags & WUI_TK_CSS_HAS_OPACITY)) ||
             fabsf(before.opacity - widget->style.opacity) >= 1e-6f;
-        child_parent_changed = !same_sheet || text_color_changed || opacity_changed;
+        child_parent_changed = !same_sheet || text_color_changed || opacity_changed ||
+                               !font_eq(&before, &widget->style);
     } else if (!same_scale) {
         widget->style_scale = target_scale;
     }

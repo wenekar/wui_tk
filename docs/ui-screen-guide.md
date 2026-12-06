@@ -150,6 +150,15 @@ The stylesheet parser supports a subset of CSS including `:root` custom properti
 .panel { background: var(--surface, #1e1e2e); border-color: var(--accent); }
 ```
 
+Set the screen font with CSS on the root widget class. The font properties inherit, so built-in widgets below the root draw their text in that font unless a rule for a widget or part sets its own:
+
+```css
+.example { font-family: "Inter", system-ui, sans-serif; font-size: 13px; }
+#result { font-weight: 600; }
+```
+
+The YASL host attaches the host font session (`wui_tk_yasl_host_set_fonts()`) to every window and popup menu surface and starts a font frame before building each UI frame, so screen text renders proportionally without further setup; a fontless host keeps cell-metric text. `wui_tk_app_run()` attaches its session the same way. An application that drives a `wui_tk_surface` from its own event loop attaches a session with `wui_tk_surface_set_fonts()` and follows the per-frame order in [Text and fonts](ui-library-state.md#text-and-fonts).
+
 See [Flex layout](ui-library-state.md#flex-layout) for sizing, wrapping, alignment, and spacing rules. Parse stylesheets with `wui_tk_css_parse_with_diagnostics()` to receive diagnostics for unknown properties, invalid values, syntax errors, and unsupported selectors via `wui_tk_css_diagnostic_fn`; `wui_tk_css_parse()` ignores non-fatal diagnostics while still returning `WUI_TK_ERR_VALIDATION` when validation errors occur.
 
 To inspect a live YASL host application, start the inspector server in host code with `wui_tk_yasl_debug_server_start(loop, host, socket_path)` (`wui_tk/host_yasl_inspector.h`), or evaluate inspector commands in-process with `wui_tk_yasl_debug_eval()`. Consumer applications such as `wsap_term` expose this socket via a CLI flag and helper script:

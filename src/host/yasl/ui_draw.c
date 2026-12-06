@@ -1,6 +1,7 @@
 #include <stdlib.h>
 
 #include "host/yasl/internal.h"
+#include "wui_tk/font.h"
 #include "wui_tk/host_yasl_inspector.h"
 #include "wui_tk/host_yasl_testing.h"
 #include "wui_tk/scene.h"
@@ -36,8 +37,24 @@ static wui_tk_scene *build_ui(
     return wui_tk_scene_is_valid(scene) ? scene : NULL;
 }
 
+/* Attaches the font session of the host to the UI surfaces of w, which follow a session
+ * that the host receives after mounting, and starts a frame of that session at the window
+ * scale. A frame can start more than once before rendering, because no scene text holds
+ * glyph atlas coordinates until a renderer draws it. */
+static void begin_font_frame(wui_tk_yasl_window *w)
+{
+    struct wui_tk_yasl_ui *ui = wui_tk_yasl_ui_ptr(w);
+    wui_tk_font_session *fonts = wui_tk_yasl_host_fonts(wui_tk_yasl_window_host(w));
+    wui_tk_surface_set_fonts(&ui->screen, fonts);
+    for (int i = 0; i < ui->menu_popups; i++) {
+        wui_tk_surface_set_fonts(&ui->menu_popup[i].ui, fonts);
+    }
+    wui_tk_font_begin_frame(fonts, (float)wui_tk_yasl_window_scale(w));
+}
+
 void wui_tk_yasl_ui_prepare_frame(wui_tk_yasl_window *w, uint64_t now_ms)
 {
+    begin_font_frame(w);
     wui_tk_surface *ui = &wui_tk_yasl_ui_ptr(w)->screen;
     (void)wui_tk_surface_take_frame_request(ui);
     bool animating = wui_tk_surface_tick(&wui_tk_yasl_ui_ptr(w)->screen, now_ms);
@@ -71,6 +88,7 @@ bool wui_tk_yasl_ui_build_frame(
     if (!ui) {
         return false;
     }
+    begin_font_frame(w);
     if (!is_main) {
         bool found = false;
         struct wui_tk_yasl_ui *state = wui_tk_yasl_ui_of(w);
@@ -124,5 +142,14 @@ void wui_tk_yasl_ui_frame_done(
         }
     }
     wui_tk_yasl_debug_presented(w, surface_id, frame);
+    struct wui_tk_yasl_ui *state = wui_tk_yasl_ui_of(w);
+    if (state && wui_tk_font_needs_frame(wui_tk_yasl_host_fonts(wui_tk_yasl_window_host(w)))) {
+        /* The frame omitted glyphs because the glyph atlas was full, and the next font frame
+         * empties the atlas. The next scene can match this one, so the next frame repaints
+         * every pixel. */
+        wui_tk_damage_tracker_reset(&state->ui_damage);
+        wui_tk_yasl_window_repaint_all(w);
+        wui_tk_yasl_window_redraw(w);
+    }
     wui_tk_yasl_ui_arm(w, now_ms);
 }

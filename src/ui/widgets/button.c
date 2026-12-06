@@ -19,10 +19,6 @@ enum {
     BUTTON_CHECKED = 1u << 6
 };
 
-static wui_tk_grid_text_style button_style(const wui_tk_button *button) {
-    return wui_tk_widget_text_style(&button->widget.style_scale);
-}
-
 static const wui_tk_css_scale_ctx *button_scale_ctx(const wui_tk_button *button) {
     return &button->widget.style_scale;
 }
@@ -35,16 +31,17 @@ static wui_tk_vec2i button_measure(
     if (!button) {
         return wui_tk_vec2i_make(0, 0);
     }
-    wui_tk_grid_text_style style = button_style(button);
+    wui_tk_ui_font font;
+    wui_tk_widget_font(widget, NULL, 0u, &font);
     const wui_tk_css_scale_ctx *ctx = button_scale_ctx(button);
     wui_tk_insets2i pad = wui_tk_css_ctx_insets(ctx, widget->style.padding, 0);
     wui_tk_vec2i extent = wui_tk_insets2i_extent(pad);
     int32_t border = wui_tk_widget_border_width(widget);
     const char *text = wui_tk_button_text(button);
     wui_tk_vec2i natural = wui_tk_vec2i_make(
-        wui_tk_sat_i32((int64_t)wui_tk_utf8_run_cells(wui_tk_cstr(text)) *
-                       style.advance + extent.x + 2 * (int64_t)border),
-        wui_tk_sat_i32((int64_t)style.cell_h + extent.y + 2 * (int64_t)border));
+        wui_tk_sat_i32((int64_t)wui_tk_ui_text_width(&font, wui_tk_cstr(text)) +
+                       extent.x + 2 * (int64_t)border),
+        wui_tk_sat_i32((int64_t)font.line_h + extent.y + 2 * (int64_t)border));
     return wui_tk_constraints_clamp(constraints, natural);
 }
 
@@ -74,23 +71,21 @@ static void button_paint(const wui_tk_widget *widget, wui_tk_paint_context *pain
     if (!text[0] || wui_tk_rect2i_is_empty(fill)) {
         return;
     }
-    wui_tk_grid_text_style style = button_style(button);
+    wui_tk_ui_font font;
+    wui_tk_widget_font(widget, NULL, 0u, &font);
     wui_tk_insets2i pad = wui_tk_css_ctx_insets(ctx, widget->style.padding, 0);
     wui_tk_rect2i content = wui_tk_rect2i_apply_insets(fill, pad);
-    int32_t cap = (style.advance > 0 && content.width > 0)
-        ? (content.width / style.advance) : 0;
-    size_t len = wui_tk_utf8_fit_cells(wui_tk_cstr(text), cap);
+    int32_t width = 0;
+    size_t len = wui_tk_ui_text_fit(&font, wui_tk_cstr(text), content.width, &width);
     if (len == 0u) {
         return;
     }
-    int32_t cells = wui_tk_utf8_run_cells(wui_tk_str_from(text, len));
-    wui_tk_vec2i extent = wui_tk_vec2i_make(cells * style.advance, style.cell_h);
     wui_tk_rect2i trect = wui_tk_rect2i_make(
-        wui_tk_sat_i32((int64_t)content.x + wui_tk_half_up((int64_t)content.width - extent.x)),
-        wui_tk_sat_i32((int64_t)content.y + wui_tk_half_up((int64_t)content.height - extent.y)),
-        extent.x,
-        extent.y);
-    wui_tk_paint_text(paint, trect, style, fg, wui_tk_str_from(text, len));
+        wui_tk_sat_i32((int64_t)content.x + wui_tk_half_up((int64_t)content.width - width)),
+        wui_tk_ui_text_center_y(&font, content.y, content.height, true),
+        width,
+        font.line_h);
+    wui_tk_ui_text_draw(&font, paint->scene, trect, fg, wui_tk_str_from(text, len));
 }
 
 static bool button_set_state(wui_tk_button *button, unsigned state) {

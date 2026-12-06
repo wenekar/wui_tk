@@ -212,8 +212,14 @@ static int32_t panel_width(const wui_tk_cmd_palette *p, int32_t parent_width) {
     return width > 1 ? width : 1;
 }
 
+static int32_t empty_line_h(const wui_tk_cmd_palette *p) {
+    wui_tk_ui_font font;
+    wui_tk_widget_font(&p->empty.widget, NULL, 0u, &font);
+    return font.line_h;
+}
+
 static int32_t empty_height(const wui_tk_cmd_palette *p) {
-    return wui_tk_widget_cell_h(&p->widget) + 2 * wui_tk_ctx_px(scale_of(p), 6);
+    return empty_line_h(p) + 2 * wui_tk_ctx_px(scale_of(p), 6);
 }
 
 static wui_tk_vec2i palette_measure(
@@ -257,7 +263,7 @@ static void palette_layout(wui_tk_widget *widget, wui_tk_rect2i bounds) {
         &p->empty.widget,
         wui_tk_rect2i_make(
             inner.x + wui_tk_list_label_inset(&p->list),
-            y + (empty_height(p) - wui_tk_widget_cell_h(&p->widget)) / 2,
+            y + (empty_height(p) - empty_line_h(p)) / 2,
             p->empty.widget.measured_size.x,
             p->empty.widget.measured_size.y));
 

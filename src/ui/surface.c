@@ -462,7 +462,33 @@ static void prepare_overlays(wui_tk_surface *surface) {
     }
 }
 
+static void invalidate_text(wui_tk_surface *surface) {
+    wui_tk_style_context_touch(&surface->impl.style);
+    if (surface->impl.root) {
+        wui_tk_widget_invalidate_flags(surface->impl.root, WUI_TK_WIDGET_INVALIDATE_MEASURE);
+    }
+    for (size_t i = 0u; i < surface->impl.overlay_count; i++) {
+        wui_tk_widget_invalidate_flags(surface->impl.overlays[i], WUI_TK_WIDGET_INVALIDATE_MEASURE);
+    }
+    wui_tk_surface_request_frame(surface);
+}
+
+/* A font epoch change can change every text measurement, so it restyles the whole surface:
+ * the new style generation re-measures every widget and refreshes the font-dependent state
+ * that widgets compute in their style_changed callbacks. */
+static void sync_font_epoch(wui_tk_surface *surface) {
+    uint64_t epoch = 0u;
+    if (!surface->impl.fonts ||
+        wui_tk_font_get_epoch(surface->impl.fonts, &epoch) != WUI_TK_OK ||
+        epoch == surface->impl.font_epoch) {
+        return;
+    }
+    surface->impl.font_epoch = epoch;
+    invalidate_text(surface);
+}
+
 static void prepare(wui_tk_surface *surface) {
+    sync_font_epoch(surface);
     wui_tk_widget *root = surface->impl.root;
     if (!root) {
         prepare_overlays(surface);
@@ -561,6 +587,22 @@ void wui_tk_surface_set_theme(
     wui_tk_surface_request_frame(surface);
 }
 
+void wui_tk_surface_set_fonts(wui_tk_surface *surface, wui_tk_font_session *fonts) {
+    if (!surface || surface->impl.fonts == fonts) {
+        return;
+    }
+    surface->impl.fonts = fonts;
+    surface->impl.font_epoch = 0u;
+    if (fonts) {
+        (void)wui_tk_font_get_epoch(fonts, &surface->impl.font_epoch);
+    }
+    invalidate_text(surface);
+}
+
+wui_tk_font_session *wui_tk_surface_fonts(const wui_tk_surface *surface) {
+    return surface ? surface->impl.fonts : NULL;
+}
+
 void wui_tk_surface_set_scale(wui_tk_surface *surface, wui_tk_css_scale_ctx scale) {
     if (!surface) {
         return;
@@ -584,6 +626,7 @@ wui_tk_css_scale_ctx wui_tk_surface_scale(const wui_tk_surface *surface) {
     out.dpi_scale = wui_tk_css_positive_or(scale.dpi_scale, defaults.dpi_scale);
     out.cell_w = wui_tk_css_positive_or(scale.cell_w, defaults.cell_w);
     out.cell_h = wui_tk_css_positive_or(scale.cell_h, defaults.cell_h);
+    out.font_size = wui_tk_css_positive_or(scale.font_size, 0.0f);
     return out;
 }
 

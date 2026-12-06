@@ -28,6 +28,7 @@ ui_sources = files(
     'script.c',
     'style_context.c',
     'surface.c',
+    'text.c',
     'text_select.c',
     'widget.c',
     'widgets/button.c',

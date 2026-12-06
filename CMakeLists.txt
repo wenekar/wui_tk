@@ -591,6 +591,7 @@ add_library(wui_tk_ui STATIC
     src/ui/script.c
     src/ui/style_context.c
     src/ui/surface.c
+    src/ui/text.c
     src/ui/text_select.c
     src/ui/widget.c
     src/ui/widgets/button.c
@@ -1286,6 +1287,8 @@ if(WUI_TK_BUILD_TESTS)
     wui_tk_add_ui_test(wui_tk_ui_anchor tests/ui/anchor_test.c)
     wui_tk_add_ui_test(wui_tk_ui_drag_event tests/ui/drag_event_test.c)
     wui_tk_add_ui_test(wui_tk_ui_text_select tests/ui/text_select_test.c)
+    wui_tk_add_ui_test(wui_tk_ui_text_font tests/ui/text_font_test.c)
+    wui_tk_add_ui_test(wui_tk_ui_text_font_alloc tests/ui/text_font_alloc_test.c)
     wui_tk_add_ui_test(wui_tk_ui_widget tests/ui/widget_test.c)
     wui_tk_add_ui_test(wui_tk_ui_box tests/ui/box_test.c)
     wui_tk_add_ui_test(wui_tk_ui_focus tests/ui/focus_test.c)

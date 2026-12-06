@@ -758,26 +758,24 @@ static void sync_retained_scale(wui_tk_app *app, wui_tk_surface *ui, float dpr) 
     }
     int32_t cell_w = (int32_t)lroundf((float)WUI_TK_DEFAULT_CELL_W * safe_dpr);
     int32_t cell_h = (int32_t)lroundf((float)WUI_TK_DEFAULT_CELL_H * safe_dpr);
+    float font_size = 0.0f;
     wui_tk_grid_cell_metrics metrics = {0};
     if (wui_tk_grid_get_cell_metrics(
             app->fonts, (wui_tk_grid_font){ .scale_120 = scale_120 }, &metrics) == WUI_TK_OK &&
         metrics.cell_w > 0 && metrics.cell_h > 0) {
         cell_w = metrics.cell_w;
         cell_h = metrics.cell_h;
+        font_size = (float)metrics.pixel_size;
     }
     if (cell_w <= 0) cell_w = 1;
     if (cell_h <= 0) cell_h = 1;
-    bool font_changed = app->font_epoch != epoch;
+    /* The surface itself restyles its widgets when the font epoch changes. */
     wui_tk_surface_set_scale(ui, (wui_tk_css_scale_ctx){
         .dpi_scale = safe_dpr,
         .cell_w = (float)cell_w,
         .cell_h = (float)cell_h,
+        .font_size = font_size,
     });
-    if (font_changed && wui_tk_surface_root(ui)) {
-        wui_tk_widget_invalidate_flags(
-            wui_tk_surface_root(ui),
-            WUI_TK_WIDGET_INVALIDATE_MEASURE | WUI_TK_WIDGET_INVALIDATE_PAINT);
-    }
     app->scale_120 = scale_120;
     app->font_epoch = epoch;
 }
@@ -1209,6 +1207,7 @@ wui_tk_status wui_tk_app_run(const wui_tk_app_desc *desc) {
         app.info.dpr = (geometry.size.x > 0 && geometry.pixels.x > 0)
             ? (float)geometry.pixels.x / (float)geometry.size.x : 1.0f;
         wui_tk_surface_init(&retained, &app.window.ui_host, NULL);
+        wui_tk_surface_set_fonts(&retained, app.fonts);
         wui_tk_surface_set_theme(&retained, &app.palette, &metrics);
         wui_tk_surface_set_sheet(&retained, sheet);
         wui_tk_vec2i ui_size = (geometry.pixels.x > 0 && geometry.pixels.y > 0)

@@ -138,12 +138,21 @@ typedef struct wui_tk_css_box {
 } wui_tk_css_box;
 
 /* Scale context used to resolve logical px, em, rem, and ch CSS values.
- * Zero-initialized {0} falls back to 1.0 DPI scale and default cell metrics. */
+ * Zero-initialized {0} falls back to 1.0 DPI scale, default cell metrics, and the default
+ * font size. */
 typedef struct wui_tk_css_scale_ctx {
     float dpi_scale;
     float cell_w;
     float cell_h;
+    /* Font size in physical pixels of retained widget text whose CSS does not set font-size,
+     * and the base of em, rem, and percentage font sizes. 0 or less selects
+     * WUI_TK_CSS_DEFAULT_FONT_SIZE logical pixels at dpi_scale. */
+    float font_size;
 } wui_tk_css_scale_ctx;
+
+/* Font size in logical pixels of retained widget text when neither CSS nor the scale context
+ * (wui_tk_css_scale_ctx.font_size) sets one. */
+#define WUI_TK_CSS_DEFAULT_FONT_SIZE 13.0f
 
 /* Complete resolved CSS style for a widget element. Zero-initialized {0} is valid. */
 typedef struct wui_tk_css_style {
@@ -178,7 +187,7 @@ typedef struct wui_tk_css_style {
     wui_tk_css_value line_height;
     int32_t font_weight;
     int32_t z_index;
-    char font_family[48];
+    char font_family[128];
 
     wui_tk_css_value shadow_x;
     wui_tk_css_value shadow_y;
@@ -331,7 +340,8 @@ WUI_TK_EXPORT wui_tk_insets2i wui_tk_css_resolve_insets(
     const wui_tk_css_scale_ctx *ctx,
     bool nonnegative);
 
-/* Returns true when two resolved styles have identical layout-affecting properties. */
+/* Returns true when two resolved styles have identical layout-affecting properties, including
+ * the font properties that change text measurement. */
 WUI_TK_EXPORT bool wui_tk_css_style_layout_eq(
     const wui_tk_css_style *a,
     const wui_tk_css_style *b);
@@ -371,12 +381,13 @@ WUI_TK_EXPORT float wui_tk_flex_distribute_space(
     float remaining_space,
     size_t *scratch_indices);
 
-/* Returns default scale context (1.0 DPI scale, 8x16 cell fallback). */
+/* Returns default scale context (1.0 DPI scale, 8x16 cell fallback, default font size). */
 static inline wui_tk_css_scale_ctx wui_tk_css_scale_default(void) {
     wui_tk_css_scale_ctx ctx;
     ctx.dpi_scale = 1.0f;
     ctx.cell_w = 8.0f;
     ctx.cell_h = 16.0f;
+    ctx.font_size = 0.0f;
     return ctx;
 }
 

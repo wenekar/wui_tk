@@ -145,11 +145,23 @@ static wui_tk_insets2i insets_or(
         edge_or(box.edges[3], wui_tk_ctx_px(scale, horizontal), scale));
 }
 
+/* Resolves the font of row text: the font properties of the default-state .menu-item part,
+ * with the list style supplying the properties that the part does not set. The font borrows
+ * its family from fallback when the part cache cannot hold the part style. */
+static void row_font(const wui_tk_list *l, wui_tk_css_style *fallback, wui_tk_ui_font *afont) {
+    const wui_tk_css_style *item =
+        wui_tk_widget_part_ref(&l->widget, list_parts()->item[0], 0u, fallback);
+    wui_tk_widget_font(&l->widget, item, 0u, afont);
+}
+
 static wui_tk_list_metrics compute_metrics(const wui_tk_list *l) {
     const wui_tk_widget *w = &l->widget;
     const wui_tk_css_scale_ctx *scale = &w->style_scale;
     wui_tk_grid_text_style text = wui_tk_widget_text_style(scale);
     const list_parts_ids_s *parts = list_parts();
+    wui_tk_css_style font_fb;
+    wui_tk_ui_font font;
+    row_font(l, &font_fb, &font);
     wui_tk_css_style item_fb, sep_fb;
     const wui_tk_css_style *item = wui_tk_widget_part_ref(w, parts->item[0], 0u, &item_fb);
     const wui_tk_css_style *sep = wui_tk_widget_part_ref(w, parts->separator, 0u, &sep_fb);
@@ -160,8 +172,9 @@ static wui_tk_list_metrics compute_metrics(const wui_tk_list *l) {
         .scale = *scale,
         .item_pad = insets_or(item->padding, 3, 8, scale),
         .sep_margin = insets_or(sep->margin, 4, 6, scale),
+        .font_key = font.key,
         .cell_w = text.advance,
-        .cell_h = text.cell_h,
+        .line_h = font.line_h,
         .min_h = edge_or(item->min_height, 0, scale),
         .gap = edge_or(item->gap, 2 * text.advance, scale),
         .sep_thickness = thickness > 0 ? thickness : 1,
@@ -183,7 +196,7 @@ static wui_tk_list_metrics compute_metrics(const wui_tk_list *l) {
 }
 
 static bool same_scale(wui_tk_css_scale_ctx a, wui_tk_css_scale_ctx b) {
-    return a.dpi_scale == b.dpi_scale && a.cell_w == b.cell_w && a.cell_h == b.cell_h;
+    return wui_tk_css_scale_eq(&a, &b);
 }
 
 typedef struct list_paint_cache {
@@ -191,12 +204,14 @@ typedef struct list_paint_cache {
     uint64_t a11y_id;
     uint64_t style_gen;
     uint64_t ctx_gen;
+    uint64_t font_epoch;
     uint32_t part_epoch;
     wui_tk_css_scale_ctx scale;
     const wui_tk_css_style *item0;
     const wui_tk_css_style *label0;
     const wui_tk_css_style *shortcut0;
     wui_tk_paint_box_style item0_box;
+    wui_tk_ui_font font;
 } list_paint_cache;
 
 static _Thread_local list_paint_cache g_list_paint_cache;
@@ -212,6 +227,15 @@ static inline uint64_t list_ctx_gen(const wui_tk_widget *w) {
     return surface ? wui_tk_style_context_generation(&surface->impl.style) : 0u;
 }
 
+static uint64_t list_font_epoch(const wui_tk_widget *w) {
+    uint64_t epoch = 0u;
+    wui_tk_font_session *fonts = wui_tk_widget_fonts(w);
+    if (fonts) {
+        (void)wui_tk_font_get_epoch(fonts, &epoch);
+    }
+    return epoch;
+}
+
 static void list_paint_cache_clear(const wui_tk_list *l) {
     if (g_list_paint_cache.list == l) {
         g_list_paint_cache.list = NULL;
@@ -223,23 +247,30 @@ static void list_style_changed(wui_tk_widget *widget) {
     list_paint_cache_clear(l);
     if (l->state.pinned && l->state.metrics.valid &&
         same_scale(l->state.metrics.scale, widget->style_scale)) {
-        return;
+        wui_tk_css_style font_fb;
+        wui_tk_ui_font font;
+        row_font(l, &font_fb, &font);
+        if (font.key == l->state.metrics.font_key) {
+            return;
+        }
     }
     l->state.metrics = compute_metrics(l);
 }
 
-static wui_tk_vec2i row_size(const wui_tk_list *l, int32_t i) {
+static int32_t separator_height(const wui_tk_list_metrics *m) {
+    return m->sep_margin.top + m->sep_thickness + m->sep_margin.bottom;
+}
+
+static wui_tk_vec2i row_size(const wui_tk_list *l, const wui_tk_ui_font *font, int32_t i) {
     const wui_tk_list_metrics *m = &l->state.metrics;
     const wui_tk_list_item *it = &l->state.items[i];
     if ((it->flags & WUI_TK_LIST_ITEM_SEPARATOR) != 0u) {
-        return wui_tk_vec2i_make(
-            m->sep_margin.left + m->sep_margin.right,
-            m->sep_margin.top + m->sep_thickness + m->sep_margin.bottom);
+        return wui_tk_vec2i_make(m->sep_margin.left + m->sep_margin.right, separator_height(m));
     }
     int32_t w = m->item_pad.left + m->item_pad.right +
-                wui_tk_utf8_run_cells(wui_tk_cstr(it->label)) * m->cell_w;
+                wui_tk_ui_text_width(font, wui_tk_cstr(it->label));
     if (it->shortcut) {
-        w += m->gap + wui_tk_utf8_run_cells(wui_tk_cstr(it->shortcut)) * m->cell_w;
+        w += m->gap + wui_tk_ui_text_width(font, wui_tk_cstr(it->shortcut));
     }
     return wui_tk_vec2i_make(w, wui_tk_list_row_height(l));
 }
@@ -251,8 +282,11 @@ static wui_tk_vec2i list_measure(
     int32_t pad = l->state.metrics.edge_pad;
     wui_tk_vec2i size = wui_tk_vec2i_make(2 * pad, 2 * pad);
     int32_t width = 0;
+    wui_tk_css_style font_fb;
+    wui_tk_ui_font font;
+    row_font(l, &font_fb, &font);
     for (int32_t i = 0; i < l->state.n; i++) {
-        wui_tk_vec2i row = row_size(l, i);
+        wui_tk_vec2i row = row_size(l, &font, i);
         if (row.x > width) {
             width = row.x;
         }
@@ -266,8 +300,10 @@ static void list_layout(wui_tk_widget *widget, wui_tk_rect2i bounds) {
     wui_tk_list *l = list_of(widget);
     int32_t pad = l->state.metrics.edge_pad;
     int32_t y = bounds.y + pad;
+    int32_t row_h = wui_tk_list_row_height(l);
+    int32_t sep_h = separator_height(&l->state.metrics);
     for (int32_t i = 0; i < l->state.n; i++) {
-        int32_t h = row_size(l, i).y;
+        int32_t h = (l->state.items[i].flags & WUI_TK_LIST_ITEM_SEPARATOR) != 0u ? sep_h : row_h;
         wui_tk_widget_place(
             &l->state.rows[i].widget,
             wui_tk_rect2i_make(bounds.x + pad, y, bounds.width - 2 * pad, h));
@@ -300,6 +336,8 @@ static void list_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint)
         g_list_paint_cache.a11y_id = widget->impl.accessibility_id;
         g_list_paint_cache.style_gen = widget->impl.style_generation;
         g_list_paint_cache.ctx_gen = list_ctx_gen(widget);
+        g_list_paint_cache.font_epoch = list_font_epoch(widget);
+        wui_tk_widget_font(widget, item0, 0u, &g_list_paint_cache.font);
         g_list_paint_cache.part_epoch = parts->epoch;
         g_list_paint_cache.scale = *scale;
         g_list_paint_cache.item0 = item0;
@@ -358,6 +396,7 @@ static void row_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint) 
         g_list_paint_cache.part_epoch == parts->epoch &&
         g_list_paint_cache.style_gen == l->widget.impl.style_generation &&
         g_list_paint_cache.ctx_gen == list_ctx_gen(&l->widget) &&
+        g_list_paint_cache.font_epoch == list_font_epoch(&l->widget) &&
         same_scale(g_list_paint_cache.scale, *scale) &&
         list_slot_valid(g_list_paint_cache.item0) &&
         list_slot_valid(g_list_paint_cache.label0);
@@ -382,8 +421,14 @@ static void row_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint) 
         wui_tk_paint_box(paint, vis, &into_style, NULL);
     }
 
-    wui_tk_grid_text_style text = { .advance = m->cell_w, .cell_h = m->cell_h };
-    int32_t text_y = box.y + (box.height - m->cell_h) / 2;
+    wui_tk_css_style font_style_fb;
+    wui_tk_ui_font font_fb;
+    const wui_tk_ui_font *font = &g_list_paint_cache.font;
+    if (!cache_hit) {
+        row_font(l, &font_style_fb, &font_fb);
+        font = &font_fb;
+    }
+    int32_t text_y = wui_tk_ui_text_center_y(font, box.y, box.height, false);
     wui_tk_css_style label_fb;
     const wui_tk_css_style *label = cache_hit
         ? g_list_paint_cache.label0
@@ -395,33 +440,24 @@ static void row_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint) 
                : wui_tk_rgba(255u, 255u, 255u, 255u));
     bool has_shortcut = it->shortcut != NULL && it->shortcut[0] != '\0';
     wui_tk_str shortcut_s = has_shortcut ? wui_tk_cstr(it->shortcut) : wui_tk_str_from(NULL, 0u);
-    int32_t shortcut_text_w = has_shortcut ? wui_tk_utf8_run_cells(shortcut_s) * m->cell_w : 0;
+    int32_t shortcut_text_w = has_shortcut ? wui_tk_ui_text_width(font, shortcut_s) : 0;
     int32_t shortcut_w = has_shortcut ? m->gap + shortcut_text_w : 0;
     int32_t avail = box.width - m->item_pad.left - m->item_pad.right - shortcut_w;
-    int32_t cap = (m->cell_w > 0 && avail > 0) ? (avail / m->cell_w) : 0;
-    size_t total = strlen(it->label);
-    wui_tk_str label_s = wui_tk_str_from(it->label, total);
-    int32_t label_cells = 0;
-    size_t label_len = cap > 0 ? wui_tk_utf8_fit_cells_ex(label_s, cap, &label_cells) : 0u;
-    bool ellipsis = label_len < total && cap > 0;
-    if (ellipsis) {
-        if (cap > 1) {
-            label_len = wui_tk_utf8_fit_cells_ex(label_s, cap - 1, &label_cells);
-        } else {
-            label_len = 0u;
-            label_cells = 0;
-        }
-    }
-    int32_t label_w = label_cells * m->cell_w;
+    wui_tk_str label_s = wui_tk_cstr(it->label);
+    int32_t label_w = 0;
+    int32_t ellipsis_w = 0;
+    size_t label_len = wui_tk_ui_text_fit_ellipsis(font, label_s, avail, &label_w, &ellipsis_w);
     wui_tk_rect2i label_box = wui_tk_rect2i_make(
-        box.x + m->item_pad.left, text_y, label_w, m->cell_h);
+        box.x + m->item_pad.left, text_y, label_w, font->line_h);
     if (label_len > 0u) {
-        wui_tk_paint_text(paint, label_box, text, fg, wui_tk_str_from(it->label, label_len));
+        wui_tk_ui_text_draw(
+            font, paint->scene, label_box, fg, wui_tk_str_from(it->label, label_len));
     }
-    if (ellipsis) {
+    if (ellipsis_w > 0) {
         label_box.x += label_w;
-        label_box.width = m->cell_w;
-        wui_tk_paint_text(paint, label_box, text, fg, wui_tk_str_from("\xE2\x80\xA6", 3u));
+        label_box.width = ellipsis_w;
+        wui_tk_ui_text_draw(
+            font, paint->scene, label_box, fg, wui_tk_str_from("\xE2\x80\xA6", 3u));
     }
     if (wui_tk_drop_indicator_active(&l->state.drop) && l->state.drop_into < 0) {
         wui_tk_rect2i vis = wui_tk_rect2i_intersect(drop_local(l, row), box);
@@ -450,12 +486,11 @@ static void row_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint) 
     } else {
         sc = wui_tk_widget_part_ref(&l->widget, parts->shortcut, pseudo, &sc_fb);
     }
-    wui_tk_paint_text(
-        paint,
+    wui_tk_ui_text_draw(
+        font, paint->scene,
         wui_tk_rect2i_make(
             box.x + box.width - m->item_pad.right - shortcut_text_w,
-            text_y, shortcut_text_w, m->cell_h),
-        text,
+            text_y, shortcut_text_w, font->line_h),
         (sc->has_flags & WUI_TK_CSS_HAS_TEXT_COLOR) != 0u ? sc->text_color : fg,
         shortcut_s);
 }
@@ -1102,7 +1137,7 @@ int32_t wui_tk_list_row_height(const wui_tk_list *l) {
         return 0;
     }
     const wui_tk_list_metrics *m = &l->state.metrics;
-    int32_t row = m->cell_h + m->item_pad.top + m->item_pad.bottom;
+    int32_t row = m->line_h + m->item_pad.top + m->item_pad.bottom;
     return row < m->min_h ? m->min_h : row;
 }
 

@@ -3,6 +3,7 @@
 #include "ui_internal.h"
 
 #include "wui_tk/accessibility.h"
+#include "wui_tk/icons.h"
 #include "wui_tk/unicode.h"
 #include "wui_tk/widgets.h"
 
@@ -12,6 +13,26 @@
 
 static wui_tk_icon *icon_of(wui_tk_widget *widget) {
     return WUI_TK_CONTAINER_OF(widget, wui_tk_icon, widget);
+}
+
+/* Resolves the font of an icon label: the icon role for a label of icon font code points
+ * (Private Use Area), so its metrics come from the icon face, and the text font otherwise. */
+static wui_tk_ui_font icon_font(const wui_tk_widget *widget, const char *label) {
+    wui_tk_str s = wui_tk_cstr(label);
+    bool icons = s.len > 0u;
+    for (size_t i = 0u; icons && i < s.len;) {
+        uint32_t cp = 0u;
+        int n = wui_tk_utf8_decode_one(wui_tk_str_slice(s, i, s.len), &cp);
+        if (n <= 0) {
+            icons = false;
+            break;
+        }
+        icons = wui_tk_icon_is_pua(cp);
+        i += (size_t)n;
+    }
+    wui_tk_ui_font font;
+    wui_tk_widget_font(widget, NULL, icons ? WUI_TK_UI_FONT_ICON : 0u, &font);
+    return font;
 }
 
 static wui_tk_vec2i icon_measure(
@@ -31,10 +52,10 @@ static wui_tk_vec2i icon_measure(
         width = icon->state.image.size.x;
         height = icon->state.image.size.y;
     } else {
-        wui_tk_grid_text_style style = wui_tk_widget_text_style(&widget->style_scale);
         const char *label = wui_tk_icon_label(icon);
-        width = (int64_t)wui_tk_utf8_run_cells(wui_tk_cstr(label)) * style.advance;
-        height = style.cell_h;
+        wui_tk_ui_font font = icon_font(widget, label);
+        width = wui_tk_ui_text_width(&font, wui_tk_cstr(label));
+        height = font.line_h;
     }
     wui_tk_vec2i natural = wui_tk_vec2i_make(
         wui_tk_sat_i32(width + extent.x + 2 * (int64_t)border),
@@ -75,24 +96,21 @@ static void icon_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint)
     if (!label[0]) {
         return;
     }
-    wui_tk_grid_text_style style = wui_tk_widget_text_style(&widget->style_scale);
+    wui_tk_ui_font font = icon_font(widget, label);
     wui_tk_color base_fg = (widget->style.has_flags & WUI_TK_CSS_HAS_TEXT_COLOR) != 0u
         ? widget->style.text_color : wui_tk_rgba(255u, 255u, 255u, 255u);
     wui_tk_color fg = wui_tk_color_opacity(base_fg, wui_tk_css_effective_opacity(&widget->style));
-    int32_t cap = style.advance > 0 ? (content.width / style.advance) : 0;
-    size_t len = wui_tk_utf8_fit_cells(wui_tk_cstr(label), cap);
+    int32_t width = 0;
+    size_t len = wui_tk_ui_text_fit(&font, wui_tk_cstr(label), content.width, &width);
     if (len == 0u) {
         return;
     }
-    wui_tk_vec2i extent = wui_tk_vec2i_make(
-        (int32_t)((int64_t)wui_tk_utf8_run_cells(wui_tk_str_from(label, len)) * style.advance),
-        style.cell_h);
     wui_tk_rect2i trect = wui_tk_rect2i_make(
-        wui_tk_sat_i32((int64_t)content.x + wui_tk_half_up((int64_t)content.width - extent.x)),
-        wui_tk_sat_i32((int64_t)content.y + wui_tk_half_up((int64_t)content.height - extent.y)),
-        extent.x,
-        extent.y);
-    wui_tk_paint_text(paint, trect, style, fg, wui_tk_str_from(label, len));
+        wui_tk_sat_i32((int64_t)content.x + wui_tk_half_up((int64_t)content.width - width)),
+        wui_tk_ui_text_center_y(&font, content.y, content.height, true),
+        width,
+        font.line_h);
+    wui_tk_ui_text_draw(&font, paint->scene, trect, fg, wui_tk_str_from(label, len));
 }
 
 /* The surface sets the hover and focus pseudo-classes, so the icon manages

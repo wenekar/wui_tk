@@ -610,6 +610,8 @@ ui_unit_tests = [
     ['wui_tk_ui_anchor', 'ui/anchor_test.c'],
     ['wui_tk_ui_drag_event', 'ui/drag_event_test.c'],
     ['wui_tk_ui_text_select', 'ui/text_select_test.c'],
+    ['wui_tk_ui_text_font', 'ui/text_font_test.c'],
+    ['wui_tk_ui_text_font_alloc', 'ui/text_font_alloc_test.c'],
     ['wui_tk_ui_widget', 'ui/widget_test.c'],
     ['wui_tk_ui_box', 'ui/box_test.c'],
     ['wui_tk_ui_focus', 'ui/focus_test.c'],

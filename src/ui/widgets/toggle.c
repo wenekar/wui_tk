@@ -53,6 +53,8 @@ static wui_tk_vec2i toggle_measure(
         return wui_tk_vec2i_make(0, 0);
     }
     wui_tk_grid_text_style style = toggle_text_style(toggle);
+    wui_tk_ui_font font;
+    wui_tk_widget_font(widget, NULL, 0u, &font);
     wui_tk_insets2i pad = wui_tk_css_ctx_insets(&widget->style_scale, widget->style.padding, 0);
     wui_tk_vec2i extent = wui_tk_insets2i_extent(pad);
     int32_t border = wui_tk_widget_border_width(widget);
@@ -61,10 +63,10 @@ static wui_tk_vec2i toggle_measure(
     int64_t gap = 0;
     int64_t label_w = 0;
     if (label[0]) {
-        label_w = (int64_t)wui_tk_utf8_run_cells(wui_tk_cstr(label)) * style.advance;
+        label_w = wui_tk_ui_text_width(&font, wui_tk_cstr(label));
         gap = (int64_t)TOGGLE_GAP_CELLS * (style.advance > 0 ? style.advance : 1);
     }
-    int64_t row_h = indicator.y > style.cell_h ? indicator.y : style.cell_h;
+    int64_t row_h = indicator.y > font.line_h ? indicator.y : font.line_h;
     wui_tk_vec2i natural = wui_tk_vec2i_make(
         wui_tk_sat_i32((int64_t)indicator.x + gap + label_w + extent.x + 2 * (int64_t)border),
         wui_tk_sat_i32(row_h + extent.y + 2 * (int64_t)border));
@@ -216,25 +218,24 @@ static void toggle_paint(const wui_tk_widget *widget, wui_tk_paint_context *pain
         return;
     }
     wui_tk_grid_text_style style = toggle_text_style(toggle);
+    wui_tk_ui_font font;
+    wui_tk_widget_font(widget, NULL, 0u, &font);
     int32_t gap = TOGGLE_GAP_CELLS * (style.advance > 0 ? style.advance : 1);
     wui_tk_vec2i origin = wui_tk_vec2i_make(box.x + box.width + gap, box.y);
     int32_t room = inner.x + inner.width - origin.x;
-    int32_t cap = (style.advance > 0 && room > 0) ? (room / style.advance) : 0;
-    size_t len = wui_tk_utf8_fit_cells(wui_tk_cstr(label), cap);
+    int32_t width = 0;
+    size_t len = wui_tk_ui_text_fit(&font, wui_tk_cstr(label), room, &width);
     if (len == 0u) {
         return;
     }
-    wui_tk_vec2i extent = wui_tk_vec2i_make(
-        (int32_t)((int64_t)wui_tk_utf8_run_cells(wui_tk_str_from(label, len)) * style.advance),
-        style.cell_h);
-    int64_t y = (int64_t)content.y + wui_tk_half_up((int64_t)content.height - (int64_t)extent.y);
+    int32_t y = wui_tk_ui_text_center_y(&font, content.y, content.height, true);
     if (y < inner.y) {
         y = inner.y;
     }
-    wui_tk_paint_text(
-        paint,
-        wui_tk_rect2i_make(origin.x, wui_tk_sat_i32(y), extent.x, extent.y),
-        style, fg, wui_tk_str_from(label, len));
+    wui_tk_ui_text_draw(
+        &font, paint->scene,
+        wui_tk_rect2i_make(origin.x, y, width, font.line_h),
+        fg, wui_tk_str_from(label, len));
 }
 
 static void toggle_sync_pseudo(wui_tk_toggle *toggle) {

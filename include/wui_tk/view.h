@@ -6,6 +6,7 @@
 #include "wui_tk/accessibility.h"
 #include "wui_tk/arena.h"
 #include "wui_tk/css.h"
+#include "wui_tk/font.h"
 #include "wui_tk/geom.h"
 #include "wui_tk/input.h"
 #include "wui_tk/palette.h"
@@ -756,6 +757,10 @@ WUI_TK_EXPORT wui_tk_rect2i wui_tk_anchor_place_right(
 typedef struct wui_tk_paint_context {
     wui_tk_scene *scene;
     wui_tk_vec2i size;
+    /* Widget being painted, which supplies the font session, the scale context, and the
+     * inherited font properties of wui_tk_paint_text_run(). NULL selects cell metrics at the
+     * default scale. */
+    const struct wui_tk_widget *widget;
 } wui_tk_paint_context;
 
 /* Resolved CSS box painting parameters (fill, border, corner radius, shadow). */
@@ -799,6 +804,28 @@ WUI_TK_EXPORT bool wui_tk_paint_rounded_rect(wui_tk_paint_context *paint, wui_tk
 WUI_TK_EXPORT bool wui_tk_paint_shadow(wui_tk_paint_context *paint, wui_tk_rect2i local, int32_t radius, int32_t blur, wui_tk_color color);
 WUI_TK_EXPORT bool wui_tk_paint_image(wui_tk_paint_context *paint, wui_tk_vec2i local, const wui_tk_image_ref *image);
 WUI_TK_EXPORT bool wui_tk_paint_text(wui_tk_paint_context *paint, wui_tk_rect2i local, wui_tk_grid_text_style style, wui_tk_color color, wui_tk_str text);
+
+/* Records UTF-8 text in widget-local pixels with the font that the CSS font properties
+ * (font-family, font-size, font-weight, font-style, and line-height) of style select; the
+ * style of paint->widget supplies the properties that style does not set, and NULL style
+ * selects that widget style. Pass the resolved style of the widget or of one of its parts
+ * (wui_tk_widget_part()). Lines start at the left edge of local and do not wrap; a line feed
+ * starts a new line. Text without a line feed centers its capital letters vertically in
+ * local, and text with line feeds starts at the top of local. The function does not clip the
+ * text to local; push a clip (wui_tk_paint_push_clip()) to bound it. When the surface of
+ * paint->widget has a font session (wui_tk_surface_set_fonts()), the function records a
+ * pixel-space text run (WUI_TK_OP_TEXT_RUN); otherwise, it records cell-grid text
+ * (WUI_TK_OP_GRID_TEXT) with the cell metrics of the widget's scale context, ignoring the
+ * CSS font properties. Measure the text with the font style that
+ * wui_tk_widget_get_font_style() writes. Returns true when the text is recorded or there is
+ * nothing to record (empty text, empty local, or a transparent color), and false when paint
+ * is NULL or the scene fails to record the text. */
+WUI_TK_EXPORT bool wui_tk_paint_text_run(
+    wui_tk_paint_context *paint,
+    wui_tk_rect2i local,
+    const wui_tk_css_style *style,
+    wui_tk_color color,
+    wui_tk_str text);
 
 /* ---------------------------------------------------------------------------
  * Shared text caret & multi-click selection model
@@ -940,6 +967,25 @@ WUI_TK_EXPORT wui_tk_css_style wui_tk_widget_part_style(
 /* Returns widget's currently resolved style if valid, or NULL. */
 WUI_TK_EXPORT const wui_tk_css_style *wui_tk_widget_resolved_style(
     const struct wui_tk_widget *widget);
+
+/* Writes to astyle the font text style that text of widget with the CSS font properties of
+ * style uses, as wui_tk_paint_text_run() draws it, and its line height in physical pixels to
+ * aline_height_px when non-NULL. The resolved style of widget supplies the font properties
+ * that style does not set, and NULL style selects that widget style. Pass astyle with the
+ * font session of the widget's surface (wui_tk_surface_fonts()) to the measurement helpers of
+ * wui_tk/font.h. astyle->family borrows the font-family string of style, or of the widget
+ * style when style does not set font-family; it stays valid while that style is unchanged,
+ * and the widget style changes in the style pass of the surface. Call on the UI thread after
+ * the surface has resolved the widget style, such as in a measure, layout, or paint
+ * callback.
+ * Errors: WUI_TK_ERR_INVALID_ARG when widget or astyle is NULL; WUI_TK_ERR_UNSUPPORTED when
+ * widget is not attached to a surface with a font session, so its text uses cell metrics. On
+ * failure, *astyle and *aline_height_px are zeroed. */
+WUI_TK_EXPORT wui_tk_status wui_tk_widget_get_font_style(
+    const struct wui_tk_widget *widget,
+    const wui_tk_css_style *style,
+    wui_tk_font_text_style *astyle,
+    float *aline_height_px);
 
 /* ---------------------------------------------------------------------------
  * Retained widget base, vtable, CSS style transitions, and containers
@@ -1345,6 +1391,8 @@ typedef struct wui_tk_surface_impl {
     wui_tk_style_context style;
     wui_tk_palette palette;
     wui_tk_metrics metrics;
+    wui_tk_font_session *fonts;
+    uint64_t font_epoch;
     uint64_t deadline;
     uint64_t anim_deadline;
     uint64_t now_ms;
@@ -1405,6 +1453,23 @@ WUI_TK_EXPORT void wui_tk_surface_set_theme(
     struct wui_tk_surface *surface,
     const wui_tk_palette *palette,
     const wui_tk_metrics *metrics);
+/* Attaches fonts, a borrowed font session, to surface for its retained widget text, or
+ * detaches the session when fonts is NULL. With a session, built-in widgets measure text with
+ * the session text helpers and draw proportional pixel-space text runs (WUI_TK_OP_TEXT_RUN)
+ * with the CSS font-family, font-size, font-weight, font-style, and line-height of their
+ * styles; without one, they measure with the cell metrics of the scale context
+ * (wui_tk_surface_set_scale()) and draw cell-grid text (WUI_TK_OP_GRID_TEXT). A session
+ * change and every later change of the session font epoch (wui_tk_font_get_epoch()) restyle,
+ * measure, lay out, and paint the root and every overlay again in the next frame. Keep fonts
+ * alive until the surface is finished or the session is detached, and render the scenes of
+ * surface with a renderer of the same session. Each frame, call
+ * wui_tk_font_begin_frame(fonts, dpr) before wui_tk_surface_tick() and
+ * wui_tk_surface_build_scene(), and render another frame when wui_tk_font_needs_frame(fonts)
+ * returns true after presenting. Call on the UI thread. Accepts NULL surface as a no-op. */
+WUI_TK_EXPORT void wui_tk_surface_set_fonts(struct wui_tk_surface *surface, wui_tk_font_session *fonts);
+/* Returns the font session borrowed by surface, or NULL when surface is NULL or has no font
+ * session attached. */
+WUI_TK_EXPORT wui_tk_font_session *wui_tk_surface_fonts(const struct wui_tk_surface *surface);
 WUI_TK_EXPORT void wui_tk_surface_set_scale(struct wui_tk_surface *surface, wui_tk_css_scale_ctx scale);
 WUI_TK_EXPORT wui_tk_css_scale_ctx wui_tk_surface_scale(const struct wui_tk_surface *surface);
 WUI_TK_EXPORT void wui_tk_surface_resize(struct wui_tk_surface *surface, wui_tk_vec2i viewport);

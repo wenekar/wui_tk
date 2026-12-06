@@ -257,6 +257,7 @@ bool wui_tk_yasl_ui_root_init(wui_tk_yasl_window *w)
     }
     ui->menu = wui_tk_menu_layer_menu(ui->menu_layer);
     wui_tk_surface_init(&ui->screen, &wui_tk_yasl_surface_host, w);
+    wui_tk_surface_set_fonts(&ui->screen, wui_tk_yasl_host_fonts(wui_tk_yasl_window_host(w)));
     wui_tk_surface_set_root(&ui->screen, &ui->root);
     return true;
 }
