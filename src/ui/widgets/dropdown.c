@@ -10,17 +10,14 @@
 #include <stdlib.h>
 #include <string.h>
 
-static char *dup_str_slice(wui_tk_str s) {
-    size_t len = (s.data && s.len > 0u) ? s.len : 0u;
-    char *out = (char *)malloc(len + 1u);
-    if (!out) {
-        return NULL;
+static char *copy_text(const char *text) {
+    const char *source = text ? text : "";
+    size_t length = strlen(source);
+    char *copy = malloc(length + 1u);
+    if (copy) {
+        memcpy(copy, source, length + 1u);
     }
-    if (len > 0u) {
-        memcpy(out, s.data, len);
-    }
-    out[len] = '\0';
-    return out;
+    return copy;
 }
 
 static bool ascii_casestr(const char *haystack, const char *needle) {
@@ -64,54 +61,69 @@ static void free_items(wui_tk_dropdown_item_owned *items, size_t count) {
     free(items);
 }
 
-static bool show_label(wui_tk_dropdown *d, const char *text) {
-    if (!text) {
-        text = "";
+static char *make_caption(const char *text) {
+    size_t length = strlen(text ? text : "");
+    char *caption = length <= SIZE_MAX - 4u ? malloc(length + 4u) : NULL;
+    if (caption) {
+        if (length) {
+            memcpy(caption, text, length);
+        }
+        memcpy(caption + length, "  v", 4u);
     }
-    size_t len = strlen(text);
-    char *label = (char *)malloc(len + 4u);
-    if (!label) {
-        return false;
-    }
-    memcpy(label, text, len);
-    memcpy(label + len, "  v", 4u);
-    bool ok = wui_tk_button_set_text(&d->button, label);
-    free(label);
-    return ok;
+    return caption;
 }
 
-static bool filter(wui_tk_dropdown *d) {
-    wui_tk_list_item *items = (wui_tk_list_item *)calloc(
-        d->state.count ? d->state.count : 1u, sizeof(*items));
-    if (!items) {
+static bool show_label(wui_tk_dropdown *d, const char *text) {
+    char *caption = make_caption(text);
+    if (!caption) {
         return false;
+    }
+    wui_tk_button_take_text(&d->button, caption);
+    return true;
+}
+
+static wui_tk_status filter_items(
+    wui_tk_dropdown *d, const wui_tk_dropdown_item_owned *choices,
+    size_t choice_count, int32_t choice, bool keep_view) {
+    wui_tk_list_item *items = choice_count ? calloc(choice_count, sizeof(*items)) : NULL;
+    if (choice_count && !items) {
+        return WUI_TK_ERR_OUT_OF_MEMORY;
     }
     const char *query = wui_tk_input_text(&d->search);
     int32_t count = 0;
     int32_t selected = -1;
-    for (size_t i = 0u; i < d->state.count; i++) {
-        if (!ascii_casestr(d->state.items[i].label, query) &&
-            !ascii_casestr(d->state.items[i].value, query)) {
+    for (size_t i = 0u; i < choice_count; i++) {
+        if (!ascii_casestr(choices[i].label, query) && !ascii_casestr(choices[i].value, query)) {
             continue;
         }
-        if ((int32_t)i == d->state.selected) {
+        if ((int32_t)i == choice) {
             selected = count;
         }
         items[count++] = (wui_tk_list_item){
-            .label = d->state.items[i].label,
+            .label = choices[i].label,
+            .key = choices[i].value,
             .action = (int32_t)i,
-            .flags = ((int32_t)i == d->state.selected) ? WUI_TK_LIST_ITEM_CHECKED : 0u
+            .flags = ((int32_t)i == choice) ? WUI_TK_LIST_ITEM_CHECKED : 0u,
         };
     }
-    bool ok = wui_tk_list_set_items(&d->list, items, count);
+    wui_tk_status status = wui_tk_list_set_items(&d->list, items, count);
     free(items);
-    if (!ok) {
-        return false;
+    if (status != WUI_TK_OK) {
+        return status;
     }
-    wui_tk_list_select(&d->list, selected >= 0 ? selected : (count > 0 ? 0 : -1));
-    wui_tk_widget_set_hidden(wui_tk_label_widget(&d->empty), count != 0);
-    wui_tk_scrollview_scroll_to(&d->scroll, 0);
-    return true;
+    if (!keep_view || wui_tk_list_selected(&d->list) < 0) {
+        d->list.state.selected = selected >= 0 ? selected : (count > 0 ? 0 : -1);
+        wui_tk_widget_invalidate_flags(&d->list.widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+    }
+    wui_tk_widget_set_hidden(&d->empty.widget, count != 0);
+    if (!keep_view) {
+        wui_tk_scrollview_scroll_to(&d->scroll, 0);
+    }
+    return WUI_TK_OK;
+}
+
+static bool filter(wui_tk_dropdown *d) {
+    return filter_items(d, d->state.items, d->state.count, d->state.selected, false) == WUI_TK_OK;
 }
 
 static void reveal_selection(wui_tk_dropdown *d) {
@@ -358,12 +370,17 @@ static void dropdown_destroy(wui_tk_widget *widget) {
     d->state.count = 0u;
 }
 
+static void dropdown_cancel_interaction(wui_tk_widget *widget) {
+    wui_tk_dropdown_close((wui_tk_dropdown *)widget->userdata);
+}
+
 static const wui_tk_widget_ops DROPDOWN_OPS = {
     .name = "dropdown",
     .event = dropdown_event,
     .destroy = dropdown_destroy,
     .accessibility = dropdown_accessibility,
-    .accessibility_action = dropdown_accessibility_action
+    .accessibility_action = dropdown_accessibility_action,
+    .cancel_interaction = dropdown_cancel_interaction,
 };
 
 static wui_tk_vec2i layer_measure(
@@ -418,17 +435,17 @@ static const wui_tk_widget_ops LAYER_OPS = {
     .layout = layer_layout
 };
 
-void wui_tk_dropdown_init(wui_tk_dropdown *d) {
+bool wui_tk_dropdown_init(wui_tk_dropdown *d) {
     if (!d) {
-        return;
+        return false;
     }
     *d = (wui_tk_dropdown){0};
     d->state.selected = -1;
     wui_tk_widget_init(&d->widget, &DROPDOWN_OPS, d);
-    wui_tk_widget_set_style_identity(&d->widget, "dropdown", NULL, "dropdown");
+    wui_tk_widget_set_builtin_identity(&d->widget, "dropdown", "dropdown");
     wui_tk_button_init(&d->button);
     wui_tk_widget_set_accessibility_ignored(&d->button.widget, true);
-    wui_tk_widget_set_style_identity(&d->button.widget, "button dropdown-button", NULL, "button");
+    wui_tk_widget_set_builtin_identity(&d->button.widget, "button dropdown-button", "button");
     wui_tk_widget_set_action_handler(&d->button.widget, button_action, d);
     wui_tk_widget_add_child(&d->widget, &d->button.widget);
     wui_tk_widget_init(&d->layer, &LAYER_OPS, d);
@@ -437,17 +454,14 @@ void wui_tk_dropdown_init(wui_tk_dropdown *d) {
     wui_tk_widget_set_action_handler(&d->layer, popup_action, d);
     wui_tk_box_init(&d->panel);
     wui_tk_box_set_direction(&d->panel, WUI_TK_BOX_COLUMN);
-    wui_tk_widget_set_style_identity(&d->panel.widget, "dropdown-popup", NULL, "box");
+    wui_tk_widget_set_builtin_identity(&d->panel.widget, "dropdown-popup", "box");
     wui_tk_input_init(&d->search);
-    wui_tk_input_set_placeholder(&d->search, "Search choices...");
-    wui_tk_widget_set_accessible_name(&d->search.widget, "Search choices");
     wui_tk_scrollview_init(&d->scroll);
     wui_tk_scrollview_set_scrollbar(&d->scroll, true);
-    wui_tk_widget_set_style_identity(&d->scroll.widget, "dropdown-scroll", NULL, "scrollview");
+    wui_tk_widget_set_builtin_identity(&d->scroll.widget, "dropdown-scroll", "scrollview");
     wui_tk_list_init(&d->list);
     wui_tk_list_set_wrap_navigation(&d->list, false);
     wui_tk_label_init(&d->empty);
-    wui_tk_label_set_text(&d->empty, "No matching choices");
     wui_tk_widget_add_child(&d->layer, &d->panel.widget);
     wui_tk_widget *panel_children[3] = {
         wui_tk_input_widget(&d->search),
@@ -456,63 +470,142 @@ void wui_tk_dropdown_init(wui_tk_dropdown *d) {
     };
     wui_tk_widget_add_children(&d->panel.widget, panel_children, 3u);
     wui_tk_widget_add_child(&d->scroll.widget, wui_tk_list_widget(&d->list));
-    show_label(d, "Choose");
+    return wui_tk_input_set_placeholder(&d->search, "Search choices...") == WUI_TK_OK &&
+           wui_tk_widget_set_accessible_name(&d->search.widget, "Search choices") &&
+           wui_tk_label_set_text(&d->empty, "No matching choices") == WUI_TK_OK &&
+           show_label(d, "Choose");
 }
 
-bool wui_tk_dropdown_set_items(
-    wui_tk_dropdown *d,
-    const wui_tk_dropdown_item *items,
-    size_t count) {
-    if (!d) {
-        return false;
+wui_tk_widget *wui_tk_dropdown_widget(wui_tk_dropdown *dropdown) {
+    return dropdown ? &dropdown->widget : NULL;
+}
+
+wui_tk_dropdown *wui_tk_dropdown_new(wui_tk_widget *parent) {
+    wui_tk_dropdown *widget = malloc(sizeof(*widget));
+    if (!widget) {
+        return NULL;
     }
-    wui_tk_dropdown_widget(d);
-    if (count > (size_t)INT_MAX || (count > 0u && !items)) {
-        return false;
-    }
-    wui_tk_dropdown_item_owned *copy = (wui_tk_dropdown_item_owned *)calloc(
-        count ? count : 1u, sizeof(*copy));
-    if (!copy) {
-        return false;
-    }
-    for (size_t i = 0u; i < count; i++) {
-        copy[i].label = dup_str_slice(items[i].label);
-        copy[i].value = dup_str_slice(items[i].value);
-        if (!copy[i].label || !copy[i].value) {
-            free_items(copy, count);
-            return false;
+    bool initialized = wui_tk_dropdown_init(widget);
+    return wui_tk_widget_finish_new(&widget->widget, parent, initialized) ? widget : NULL;
+}
+
+static int32_t index_for_value(const wui_tk_dropdown_item_owned *items, size_t count, const char *value) {
+    if (value) {
+        for (size_t i = 0u; i < count; i++) {
+            if (strcmp(items[i].value, value) == 0) {
+                return (int32_t)i;
+            }
         }
     }
-    if (!show_label(d, count > 0u ? copy[0].label : "Choose")) {
-        free_items(copy, count);
-        return false;
+    return -1;
+}
+
+wui_tk_status wui_tk_dropdown_splice(
+    wui_tk_dropdown *d, size_t index, size_t remove_count,
+    const wui_tk_dropdown_item *items, size_t add_count) {
+    if (!d || d->widget.impl.destroyed || index > d->state.count ||
+        remove_count > d->state.count - index || (add_count && !items)) {
+        return WUI_TK_ERR_INVALID_ARG;
     }
-    wui_tk_dropdown_close(d);
-    free_items(d->state.items, d->state.count);
-    d->state.items = copy;
+    size_t remaining = d->state.count - remove_count;
+    if (add_count > (size_t)INT_MAX - remaining) {
+        return WUI_TK_ERR_OVERFLOW;
+    }
+    if (!remove_count && !add_count) {
+        return WUI_TK_OK;
+    }
+    size_t count = remaining + add_count;
+    wui_tk_dropdown_item_owned *next = count ? calloc(count, sizeof(*next)) : NULL;
+    if (count && !next) {
+        return WUI_TK_ERR_OUT_OF_MEMORY;
+    }
+    wui_tk_status status = WUI_TK_OK;
+    for (size_t i = 0u; i < add_count; i++) {
+        wui_tk_dropdown_item_owned *choice = &next[index + i];
+        choice->label = copy_text(items[i].label);
+        choice->value = copy_text(items[i].value ? items[i].value : items[i].label);
+        if (!choice->label || !choice->value) {
+            status = WUI_TK_ERR_OUT_OF_MEMORY;
+            goto fail;
+        }
+    }
+    for (size_t i = 0u; i < index; i++) {
+        next[i] = d->state.items[i];
+    }
+    for (size_t i = index + remove_count; i < d->state.count; i++) {
+        next[i - remove_count + add_count] = d->state.items[i];
+    }
+
+    const char *value = d->state.selected >= 0 ? d->state.items[d->state.selected].value : NULL;
+    int32_t selected = index_for_value(next, count, value);
+    if (selected < 0 && count) {
+        selected = 0;
+    }
+    char *caption = make_caption(selected >= 0 ? next[selected].label : "Choose");
+    if (!caption) {
+        status = WUI_TK_ERR_OUT_OF_MEMORY;
+        goto fail;
+    }
+    if (d->state.open && count) {
+        status = filter_items(d, next, count, selected, true);
+        if (status != WUI_TK_OK) {
+            free(caption);
+            goto fail;
+        }
+    }
+    wui_tk_button_take_text(&d->button, caption);
+    for (size_t i = index; i < index + remove_count; i++) {
+        free(d->state.items[i].label);
+        free(d->state.items[i].value);
+    }
+    free(d->state.items);
+    d->state.items = next;
     d->state.count = count;
-    d->state.selected = count > 0u ? 0 : -1;
-    return true;
+    d->state.selected = selected;
+    if (!count) {
+        wui_tk_dropdown_close(d);
+    }
+    return WUI_TK_OK;
+
+fail:
+    for (size_t i = 0u; i < add_count; i++) {
+        free(next[index + i].label);
+        free(next[index + i].value);
+    }
+    free(next);
+    return status;
 }
 
-bool wui_tk_dropdown_set_value(wui_tk_dropdown *d, const char *value) {
-    if (!d) {
-        return false;
+wui_tk_status wui_tk_dropdown_set_items(
+    wui_tk_dropdown *d, const wui_tk_dropdown_item *items, size_t count) {
+    return wui_tk_dropdown_splice(d, 0u, d ? d->state.count : 0u, items, count);
+}
+
+wui_tk_status wui_tk_dropdown_set_value(wui_tk_dropdown *d, const char *value) {
+    if (!d || d->widget.impl.destroyed) {
+        return WUI_TK_ERR_INVALID_ARG;
     }
-    wui_tk_dropdown_widget(d);
-    int32_t selected = -1;
-    const char *target = value ? value : "";
-    for (size_t i = 0u; i < d->state.count; i++) {
-        if (strcmp(d->state.items[i].value, target) == 0) {
-            selected = (int32_t)i;
-            break;
+    int32_t selected = index_for_value(d->state.items, d->state.count, value);
+    if (value && selected < 0) {
+        return WUI_TK_ERR_NOT_FOUND;
+    }
+    if (selected == d->state.selected) {
+        return WUI_TK_OK;
+    }
+    char *caption = make_caption(selected >= 0 ? d->state.items[selected].label : "Choose");
+    if (!caption) {
+        return WUI_TK_ERR_OUT_OF_MEMORY;
+    }
+    if (d->state.open) {
+        wui_tk_status status = filter_items(d, d->state.items, d->state.count, selected, true);
+        if (status != WUI_TK_OK) {
+            free(caption);
+            return status;
         }
-    }
-    if (!show_label(d, selected >= 0 ? d->state.items[selected].label : "Choose")) {
-        return false;
     }
     d->state.selected = selected;
-    return true;
+    wui_tk_button_take_text(&d->button, caption);
+    return WUI_TK_OK;
 }
 
 void wui_tk_dropdown_set_action_id(wui_tk_dropdown *d, int32_t id) {
@@ -528,7 +621,7 @@ const char *wui_tk_dropdown_value(const wui_tk_dropdown *d) {
 }
 
 bool wui_tk_dropdown_open(wui_tk_dropdown *d) {
-    if (!d) {
+    if (!d || wui_tk_widget_is_disabled(&d->widget)) {
         return false;
     }
     wui_tk_dropdown_widget(d);

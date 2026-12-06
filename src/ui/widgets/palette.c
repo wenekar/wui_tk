@@ -71,8 +71,10 @@ static void refilter(wui_tk_cmd_palette *p) {
             };
         }
     }
-    wui_tk_list_set_items(&p->list, items, n);
-    wui_tk_list_step(&p->list, 1);
+    if (wui_tk_list_set_items(&p->list, items, n) != WUI_TK_OK) {
+        return;
+    }
+    wui_tk_list_select(&p->list, n > 0 ? 0 : -1);
     wui_tk_widget_set_hidden(&p->list.widget, n == 0);
     wui_tk_widget_set_hidden(&p->empty.widget, n > 0 || !query[0]);
 }
@@ -300,34 +302,47 @@ static const wui_tk_widget_ops PALETTE_OPS = {
     .destroy = palette_destroy
 };
 
-void wui_tk_cmd_palette_init(wui_tk_cmd_palette *p) {
+bool wui_tk_cmd_palette_init(wui_tk_cmd_palette *p) {
     if (!p) {
-        return;
+        return false;
     }
     *p = (wui_tk_cmd_palette){0};
     wui_tk_widget_init(&p->widget, &PALETTE_OPS, NULL);
-    wui_tk_widget_set_style_identity(&p->widget, "context-menu command-palette", NULL, NULL);
+    wui_tk_widget_set_builtin_identity(&p->widget, "context-menu command-palette", NULL);
     wui_tk_widget_set_modal(&p->widget, true);
     wui_tk_widget_set_hidden(&p->widget, true);
 
     wui_tk_input_init(&p->input);
-    wui_tk_input_set_placeholder(&p->input, "Type a command");
-    wui_tk_widget_set_accessible_name(&p->input.widget, "Search commands");
     wui_tk_widget_set_action_handler(&p->input.widget, input_action, p);
 
     wui_tk_list_init(&p->list);
-    wui_tk_list_set_style_class(&p->list, "palette-list");
+    wui_tk_widget_set_builtin_identity(&p->list.widget, "palette-list menu-list", NULL);
     wui_tk_list_set_focusable(&p->list, false);
     wui_tk_widget_set_action_handler(&p->list.widget, list_action, p);
 
     wui_tk_label_init(&p->empty);
-    wui_tk_label_set_text(&p->empty, PALETTE_EMPTY_TEXT);
-    wui_tk_widget_set_style_identity(&p->empty.widget, "palette-empty", NULL, "label");
+    wui_tk_widget_set_builtin_identity(&p->empty.widget, "palette-empty", "label");
     wui_tk_widget_set_hidden(&p->empty.widget, true);
 
     wui_tk_widget_add_child(&p->widget, &p->input.widget);
     wui_tk_widget_add_child(&p->widget, &p->list.widget);
     wui_tk_widget_add_child(&p->widget, &p->empty.widget);
+    return wui_tk_input_set_placeholder(&p->input, "Type a command") == WUI_TK_OK &&
+           wui_tk_widget_set_accessible_name(&p->input.widget, "Search commands") &&
+           wui_tk_label_set_text(&p->empty, PALETTE_EMPTY_TEXT) == WUI_TK_OK;
+}
+
+wui_tk_widget *wui_tk_cmd_palette_widget(wui_tk_cmd_palette *p) {
+    return p ? &p->widget : NULL;
+}
+
+wui_tk_cmd_palette *wui_tk_cmd_palette_new(wui_tk_widget *parent) {
+    wui_tk_cmd_palette *widget = malloc(sizeof(*widget));
+    if (!widget) {
+        return NULL;
+    }
+    bool initialized = wui_tk_cmd_palette_init(widget);
+    return wui_tk_widget_finish_new(&widget->widget, parent, initialized) ? widget : NULL;
 }
 
 bool wui_tk_cmd_palette_open(

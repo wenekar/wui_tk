@@ -1,3 +1,5 @@
+#include "../../../src/ui/widgets_internal.h"
+
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -33,8 +35,8 @@ static void show(
     *f = (struct fixture){0};
     wui_tk_widget_init(&f->root, NULL, NULL);
     wui_tk_list_init(&f->list);
-    wui_tk_list_set_style_class(&f->list, "context-menu");
-    assert(wui_tk_list_set_items(&f->list, items, n));
+    assert(wui_tk_widget_set_class(wui_tk_list_widget(&f->list), "context-menu") == WUI_TK_OK);
+    assert(wui_tk_list_set_items(&f->list, items, n) == WUI_TK_OK);
     wui_tk_widget_set_placement(
         wui_tk_list_widget(&f->list), (wui_tk_placement){ .kind = WUI_TK_PLACE_AT });
     assert(wui_tk_widget_add_child(&f->root, wui_tk_list_widget(&f->list)));
@@ -206,7 +208,7 @@ static void replacing_items_keeps_attachment_and_handlers_test(void) {
         { .label = "Open", .action = 9 },
         { .label = "Close", .action = 10 },
     };
-    assert(wui_tk_list_set_items(&f.list, replacement, 2));
+    assert(wui_tk_list_set_items(&f.list, replacement, 2) == WUI_TK_OK);
     assert(control->parent == &f.root);
     assert(wui_tk_widget_surface(control) == &f.surface);
     assert(wui_tk_surface_focused(&f.surface) == control);
@@ -369,7 +371,7 @@ static void check_mark_does_not_outlive_its_item_test(void) {
     show(&f, checked, 1, NULL, (wui_tk_css_scale_ctx){0});
     build(&f);
     assert(find_text(&f.scene, "\xe2\x9c\x93"));
-    assert(wui_tk_list_set_items(&f.list, plain, 1));
+    assert(wui_tk_list_set_items(&f.list, plain, 1) == WUI_TK_OK);
     build(&f);
     assert(!find_text(&f.scene, "\xe2\x9c\x93"));
     teardown(&f);
@@ -394,7 +396,7 @@ static void many_long_items_are_kept_test(void) {
     }
     wui_tk_list l = {0};
     wui_tk_list_init(&l);
-    assert(wui_tk_list_set_items(&l, items, N));
+    assert(wui_tk_list_set_items(&l, items, N) == WUI_TK_OK);
     assert(wui_tk_list_count(&l) == N);
     const wui_tk_list_item *last = wui_tk_list_item_at(&l, N - 1);
     assert(last && !strcmp(last->label, labels[N - 1]));
@@ -480,7 +482,7 @@ static void non_focusable_list_does_not_take_focus_test(void) {
         { .label = "One", .action = 1 },
         { .label = "Two", .action = 2 },
     };
-    assert(wui_tk_list_set_items(&f.list, items, 2));
+    assert(wui_tk_list_set_items(&f.list, items, 2) == WUI_TK_OK);
     assert(wui_tk_surface_focused(&f.surface) == NULL);
 
     pointer(&f.surface, WUI_TK_POINTER_PRESS, row_center(&f.list, 0));
@@ -561,7 +563,30 @@ static void capture_lost_clears_drop_mark_test(void) {
     teardown(&f);
 }
 
+static void splice_preserves_selection_test(void) {
+    wui_tk_list *list = wui_tk_list_new(NULL);
+    assert(list);
+    assert(wui_tk_list_set_items(list, (wui_tk_list_item[]){
+        {.label = "First", .key = "first"},
+        {.label = "Second", .key = "second"},
+    }, 2) == WUI_TK_OK);
+    wui_tk_list_select(list, 1);
+    assert(wui_tk_list_set_items(list, (wui_tk_list_item[]){
+        {.label = "Renamed", .key = "second"},
+        {.label = "First", .key = "first"},
+    }, 2) == WUI_TK_OK);
+    assert(wui_tk_list_selected(list) == 0);
+    assert(wui_tk_list_splice(list, 0, 0, &(wui_tk_list_item){.label = "New"}, 1) == WUI_TK_OK);
+    assert(wui_tk_list_selected(list) == 1);
+    assert(wui_tk_list_splice(list, 1, 1, NULL, 1) == WUI_TK_ERR_INVALID_ARG);
+    assert(strcmp(wui_tk_list_item_at(list, 1)->label, "Renamed") == 0);
+    assert(wui_tk_list_splice(list, 1, 1, NULL, 0) == WUI_TK_OK);
+    assert(wui_tk_list_selected(list) == -1);
+    wui_tk_widget_destroy(wui_tk_list_widget(list));
+}
+
 int main(void) {
+    splice_preserves_selection_test();
     label_and_shortcut_do_not_overlap_test();
     click_activates_item_test();
     hover_follows_pointer_test();

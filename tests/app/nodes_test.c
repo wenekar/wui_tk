@@ -12,7 +12,7 @@ static void remove_button(wui_tk_button *button, void *userdata) {
     node_test *test = userdata;
     wui_tk_widget *widget = wui_tk_button_widget(button);
     ++test->clicks;
-    assert(wui_tk_label_set_textf(test->label, "%u", test->clicks));
+    assert(wui_tk_label_set_textf(test->label, "%u", test->clicks) == WUI_TK_OK);
     assert(wui_tk_widget_remove_child(widget->parent, widget));
     wui_tk_widget_destroy(widget);
 }

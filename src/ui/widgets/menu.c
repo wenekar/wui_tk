@@ -3,6 +3,7 @@
 #include "ui/ui_internal.h"
 
 #include "wui_tk/widgets.h"
+#include <stdlib.h>
 
 #include <ctype.h>
 #include <limits.h>
@@ -92,7 +93,7 @@ static bool open_submenu(
         return false;
     }
     wui_tk_menu_level *child = &m->levels[depth + 1];
-    if (!wui_tk_list_set_items(&child->list, items, n)) {
+    if (wui_tk_list_set_items(&child->list, items, n) != WUI_TK_OK) {
         return false;
     }
     wui_tk_list_pin_metrics(&child->list, &m->levels[0].list);
@@ -342,7 +343,7 @@ void wui_tk_menu_init(wui_tk_menu *m) {
         wui_tk_widget_init(&level->widget, &LEVEL_OPS, NULL);
         wui_tk_widget_set_focusable(&level->widget, true);
         wui_tk_list_init(&level->list);
-        wui_tk_list_set_style_class(&level->list, "context-menu");
+        wui_tk_widget_set_builtin_identity(&level->list.widget, "context-menu menu-list", NULL);
         wui_tk_list_set_focusable(&level->list, false);
         wui_tk_widget_set_action_handler(&level->list.widget, level_action, level);
         wui_tk_widget_add_child(&level->widget, &level->list.widget);
@@ -395,7 +396,7 @@ bool wui_tk_menu_open(
     }
     wui_tk_menu_close(m);
     wui_tk_menu_level *root = &m->levels[0];
-    if (!wui_tk_list_set_items(&root->list, items, n)) {
+    if (wui_tk_list_set_items(&root->list, items, n) != WUI_TK_OK) {
         return false;
     }
     root->list.state.metrics.valid = false;
@@ -534,10 +535,18 @@ static bool layer_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
     return true;
 }
 
+static void layer_destroy(wui_tk_widget *widget) {
+    wui_tk_menu_layer *layer = layer_of(widget);
+    if (layer->state.owns_menu) {
+        wui_tk_menu_destroy(layer->state.menu);
+    }
+}
+
 static const wui_tk_widget_ops LAYER_OPS = {
     .name = "menu-layer",
     .prepare = layer_prepare,
-    .event = layer_event
+    .event = layer_event,
+    .destroy = layer_destroy,
 };
 
 void wui_tk_menu_layer_init(wui_tk_menu_layer *layer, wui_tk_menu *menu) {
@@ -548,6 +557,29 @@ void wui_tk_menu_layer_init(wui_tk_menu_layer *layer, wui_tk_menu *menu) {
     wui_tk_widget_init(&layer->widget, &LAYER_OPS, NULL);
     wui_tk_widget_set_modal(&layer->widget, true);
     wui_tk_widget_set_hidden(&layer->widget, true);
+}
+
+wui_tk_widget *wui_tk_menu_layer_widget(wui_tk_menu_layer *layer) {
+    return layer ? &layer->widget : NULL;
+}
+
+wui_tk_menu_layer *wui_tk_menu_layer_new(wui_tk_widget *parent) {
+    struct {
+        wui_tk_menu_layer layer;
+        wui_tk_menu menu;
+    } *storage = malloc(sizeof(*storage));
+    if (!storage) {
+        return NULL;
+    }
+    wui_tk_menu_layer *layer = &storage->layer;
+    wui_tk_menu_init(&storage->menu);
+    wui_tk_menu_layer_init(layer, &storage->menu);
+    layer->state.owns_menu = true;
+    return wui_tk_widget_finish_new(&layer->widget, parent, true) ? layer : NULL;
+}
+
+wui_tk_menu *wui_tk_menu_layer_menu(wui_tk_menu_layer *layer) {
+    return layer ? layer->state.menu : NULL;
 }
 
 void wui_tk_menu_layer_set_origin(wui_tk_menu_layer *layer, wui_tk_vec2i origin) {
@@ -573,10 +605,8 @@ void wui_tk_menu_layer_set_first_level(wui_tk_menu_layer *layer, int32_t first) 
     wui_tk_widget_invalidate(&layer->widget);
 }
 
-bool wui_tk_menu_show(
-    wui_tk_menu *menu,
-    wui_tk_menu_layer *layer,
-    const wui_tk_menu_desc *desc) {
+bool wui_tk_menu_show(wui_tk_menu_layer *layer, const wui_tk_menu_desc *desc) {
+    wui_tk_menu *menu = wui_tk_menu_layer_menu(layer);
     if (!menu || !desc) {
         return false;
     }
@@ -587,8 +617,6 @@ bool wui_tk_menu_show(
     if (!wui_tk_menu_open(menu, desc->items, desc->count)) {
         return false;
     }
-    if (layer) {
-        wui_tk_menu_layer_set_origin(layer, desc->pos);
-    }
+    wui_tk_menu_layer_set_origin(layer, desc->pos);
     return true;
 }

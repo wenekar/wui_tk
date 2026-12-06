@@ -1,4 +1,6 @@
 #define _GNU_SOURCE
+#include "../../src/ui/widgets_internal.h"
+
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>

@@ -146,10 +146,10 @@ static void fixture_init(oom_view_fixture *f) {
 static bool identity_is_old(struct wui_tk_view *view) {
     const wui_tk_widget *root = wui_tk_view_root(view);
     return wui_tk_debug_find(root, ".root-a") == root &&
-           wui_tk_debug_find(root, ".list-a menu-list") == wui_tk_view_find_key(view, WUI_TK_LIT("choices")) &&
+           wui_tk_debug_find(root, ".list-a") == wui_tk_view_find_key(view, WUI_TK_LIT("choices")) &&
            wui_tk_debug_find(root, ".label-a") == wui_tk_view_find_key(view, WUI_TK_LIT("status")) &&
            wui_tk_debug_find(root, ".button-a") == wui_tk_view_find_key(view, WUI_TK_LIT("go")) &&
-           !wui_tk_debug_find(root, ".list-b menu-list") &&
+           !wui_tk_debug_find(root, ".list-b") &&
            !wui_tk_debug_find(root, ".label-b") &&
            !wui_tk_debug_find(root, ".button-b") &&
            !wui_tk_debug_find(root, ".root-b") &&
@@ -166,7 +166,7 @@ static void failed_update_restores_style_identity_test(void) {
     unsigned long total = disarm();
     assert(ok);
     const wui_tk_widget *root = wui_tk_view_root(view);
-    assert(wui_tk_debug_find(root, ".list-b menu-list") == wui_tk_view_find_key(view, WUI_TK_LIT("choices")));
+    assert(wui_tk_debug_find(root, ".list-b") == wui_tk_view_find_key(view, WUI_TK_LIT("choices")));
     wui_tk_view_destroy(view);
 
 #ifndef SANITIZED

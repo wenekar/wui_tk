@@ -13,6 +13,7 @@
 #include "wui_tk/render.h"
 
 #include <assert.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -39,6 +40,7 @@ typedef enum fake_mode {
     /* The UI animates a label and a moving block, and the host renders each frame and checks
      * the frame's damage against the pixels that differ from the previous committed frame. */
     MODE_DAMAGE,
+    MODE_TASKS,
 } fake_mode;
 
 typedef struct fake_frame {
@@ -186,7 +188,7 @@ static wui_tk_app_geometry fake_geometry(wui_tk_app_window *window) {
     fake_host *h = window->state;
     wui_tk_vec2i size = h->mode == MODE_DAMAGE ? (wui_tk_vec2i){ DAMAGE_W, DAMAGE_H }
                                                : (wui_tk_vec2i){ 64, 48 };
-    return (wui_tk_app_geometry){ .size = size, .pixels = size };
+    return (wui_tk_app_geometry){ .size = size, .pixels = size, .suspended = h->mode == MODE_TASKS };
 }
 
 /* Renders scene, which the runner passes with damage, and counts the pixels that differ from
@@ -429,6 +431,120 @@ static void test_damage(void) {
     assert(h->full_after_failure && h->full >= 2u && h->partial >= 25u);
 }
 
+typedef struct task_case {
+    wui_tk_widget *root;
+    wui_tk_app *app;
+    pthread_t ui;
+    unsigned calls;
+    uint64_t timer_start;
+} task_case;
+
+static void unexpected_task(wui_tk_app *app, void *userdata) {
+    (void)userdata;
+    wui_tk_app_request_quit(app);
+    assert(!"Cancelled callback ran");
+}
+
+static void timer_done(wui_tk_app *app, void *userdata) {
+    task_case *test = userdata;
+    assert(pthread_equal(test->ui, pthread_self()));
+    assert(++test->calls == 4u);
+    assert(now_ns() >= test->timer_start + 5u * MS);
+    assert(g_host.count == 0u);
+    wui_tk_app_request_quit(app);
+}
+
+static void nested_post(wui_tk_app *app, void *userdata) {
+    task_case *test = userdata;
+    assert(++test->calls == 3u);
+    test->timer_start = now_ns();
+    assert(wui_tk_app_timer(app, 5u, timer_done, test, NULL) == WUI_TK_OK);
+}
+
+static void first_post(wui_tk_app *app, void *userdata) {
+    task_case *test = userdata;
+    assert(pthread_equal(test->ui, pthread_self()));
+    assert(++test->calls == 1u);
+    assert(wui_tk_app_post(app, nested_post, test) == WUI_TK_OK);
+}
+
+static void second_post(wui_tk_app *app, void *userdata) {
+    (void)app;
+    task_case *test = userdata;
+    assert(++test->calls == 2u);
+}
+
+static void *post_from_worker(void *userdata) {
+    task_case *test = userdata;
+    assert(wui_tk_app_post(test->app, first_post, test) == WUI_TK_OK);
+    assert(wui_tk_app_post(test->app, second_post, test) == WUI_TK_OK);
+    return NULL;
+}
+
+static void start_tasks(wui_tk_app *app, void *userdata) {
+    task_case *test = userdata;
+    test->app = app;
+    test->ui = pthread_self();
+
+    wui_tk_surface *surface = wui_tk_widget_surface(test->root);
+    wui_tk_surface_prepare(surface);
+    wui_tk_palette light = wui_tk_palette_preset(WUI_TK_THEME_LIGHT);
+    assert(wui_tk_color_to_argb32(test->root->style.text_color) == wui_tk_color_to_argb32(light.text_primary));
+    assert(wui_tk_app_set_theme(NULL, WUI_TK_THEME_HIGH_CONTRAST) == WUI_TK_OK);
+    wui_tk_surface_prepare(surface);
+    wui_tk_palette hc = wui_tk_palette_preset(WUI_TK_THEME_HIGH_CONTRAST);
+    assert(wui_tk_color_to_argb32(test->root->style.text_color) == wui_tk_color_to_argb32(hc.text_primary));
+
+    wui_tk_app_timer_id canceled = 0u;
+    assert(wui_tk_app_timer(NULL, 0u, unexpected_task, NULL, &canceled) == WUI_TK_OK);
+    assert(canceled && wui_tk_app_cancel_timer(app, canceled));
+    assert(!wui_tk_app_cancel_timer(app, canceled));
+    pthread_t worker;
+    assert(pthread_create(&worker, NULL, post_from_worker, test) == 0);
+    assert(pthread_join(worker, NULL) == 0);
+}
+
+static void stop_tasks(void *userdata) {
+    task_case *test = userdata;
+    assert(wui_tk_app_post(test->app, unexpected_task, NULL) == WUI_TK_ERR_INVALID_ARG);
+}
+
+static void run_tasks_while_suspended(void) {
+    g_host = (fake_host){ .mode = MODE_TASKS };
+    task_case test = {.root = wui_tk_column_new(NULL)};
+    assert(test.root && wui_tk_widget_set_class(test.root, "task-root") == WUI_TK_OK);
+    assert(wui_tk_app_run(&(wui_tk_app_desc){
+        .root = test.root,
+        .renderer = WUI_TK_APP_RENDERER_CPU,
+        .theme = WUI_TK_THEME_LIGHT,
+        .css = ".task-root { color: var(--text); }",
+        .userdata = &test,
+        .start = start_tasks,
+        .stop = stop_tasks,
+    }) == WUI_TK_OK);
+    assert(test.calls == 4u);
+}
+
+static void count_css_error(const wui_tk_css_diagnostic *diagnostic, void *userdata) {
+    assert(diagnostic->line == 1u && diagnostic->kind == WUI_TK_CSS_DIAG_INVALID_SYNTAX);
+    ++*(unsigned *)userdata;
+}
+
+static void invalid_app_css_test(void) {
+    g_host = (fake_host){0};
+    unsigned errors = 0;
+    wui_tk_widget root;
+    wui_tk_widget_init(&root, NULL, NULL);
+    assert(wui_tk_app_run(&(wui_tk_app_desc){
+        .root = &root,
+        .renderer = WUI_TK_APP_RENDERER_CPU,
+        .css = ".broken { color: red;",
+        .css_diagnostic = count_css_error,
+        .userdata = &errors,
+    }) == WUI_TK_ERR_VALIDATION);
+    assert(errors == 1u && !g_host.window && wui_tk_widget_is_destroyed(&root));
+}
+
 int main(void) {
     wui_tk_app_set_test_window_ops(&fake_ops);
     wui_tk_status status = run_mode(MODE_LATE_REPORTS, 44u * MS);
@@ -444,6 +560,8 @@ int main(void) {
     test_withheld();
     assert(run_mode(MODE_DAMAGE, 2u * MS) == WUI_TK_OK);
     test_damage();
+    run_tasks_while_suspended();
+    invalid_app_css_test();
     wui_tk_app_set_test_window_ops(NULL);
     return 0;
 }

@@ -1,4 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
+#include "../../../src/ui/widgets_internal.h"
+
 #include <assert.h>
 #include <stdlib.h>
 #include <string.h>
@@ -58,7 +60,7 @@ static void init(struct fixture *f, const char *text, wui_tk_vec2i size) {
     wui_tk_surface_init(&f->surface, &host, f);
     wui_tk_surface_set_scale(
         &f->surface, (wui_tk_css_scale_ctx){ .dpi_scale = 1, .cell_w = 8, .cell_h = 16 });
-    assert(wui_tk_label_set_text(&f->label, text));
+    assert(wui_tk_label_set_text(&f->label, text) == WUI_TK_OK);
     wui_tk_surface_set_root(&f->surface, wui_tk_label_widget(&f->label));
     wui_tk_surface_resize(&f->surface, size);
 }
@@ -69,8 +71,8 @@ static void init_tree(struct fixture *f) {
     wui_tk_surface_init(&f->surface, &host, f);
     wui_tk_surface_set_scale(
         &f->surface, (wui_tk_css_scale_ctx){ .dpi_scale = 1, .cell_w = 8, .cell_h = 16 });
-    assert(wui_tk_label_set_text(&f->label, "Hello world"));
-    assert(wui_tk_label_set_text(&f->second, "Second line"));
+    assert(wui_tk_label_set_text(&f->label, "Hello world") == WUI_TK_OK);
+    assert(wui_tk_label_set_text(&f->second, "Second line") == WUI_TK_OK);
     wui_tk_label_set_selectable(&f->label, true);
     wui_tk_label_set_selectable(&f->second, true);
     wui_tk_box_set_direction(&f->box, WUI_TK_BOX_COLUMN);
@@ -191,17 +193,17 @@ static void dynamic_storage_test(void) {
     assert(text);
     memset(text, 'a', len);
     memcpy(text + len, "\xE4\xB8\xAD", 4);
-    assert(wui_tk_label_set_text(&label, text));
+    assert(wui_tk_label_set_text(&label, text) == WUI_TK_OK);
     text[0] = 'b';
     assert(strlen(wui_tk_label_text(&label)) == len + 3);
     assert(wui_tk_label_text(&label)[0] == 'a');
-    assert(wui_tk_label_set_text(&label, wui_tk_label_text(&label) + len));
+    assert(wui_tk_label_set_text(&label, wui_tk_label_text(&label) + len) == WUI_TK_OK);
     assert(!strcmp(wui_tk_label_text(&label), "\xE4\xB8\xAD"));
-    assert(wui_tk_label_set_text(&label, wui_tk_label_text(&label)));
-    assert(wui_tk_label_set_text(&label, NULL));
+    assert(wui_tk_label_set_text(&label, wui_tk_label_text(&label)) == WUI_TK_OK);
+    assert(wui_tk_label_set_text(&label, NULL) == WUI_TK_OK);
     assert(!strcmp(wui_tk_label_text(&label), ""));
-    assert(wui_tk_label_set_link(&label, "https://example.org"));
-    assert(wui_tk_label_set_link(&label, wui_tk_label_link(&label) + 8));
+    assert(wui_tk_label_set_link(&label, "https://example.org") == WUI_TK_OK);
+    assert(wui_tk_label_set_link(&label, wui_tk_label_link(&label) + 8) == WUI_TK_OK);
     assert(!strcmp(wui_tk_label_link(&label), "example.org"));
     wui_tk_widget_destroy(wui_tk_label_widget(&label));
     struct fixture f;
@@ -257,7 +259,7 @@ static void lines_follow_their_inputs_test(void) {
     wui_tk_surface_resize(&f.surface, wui_tk_vec2i_make(40, 64));
     build(&f);
     expect_text(&f, 0, "on");
-    assert(wui_tk_label_set_text(&f.label, "ab"));
+    assert(wui_tk_label_set_text(&f.label, "ab") == WUI_TK_OK);
     build(&f);
     assert(text_count(&f) == 1);
     expect_text(&f, 0, "ab");
@@ -291,7 +293,7 @@ static void alignment_ellipsis_and_theme_test(void) {
     expect_text(&f, 0, "A very");
     expect_text(&f, 1, "\xE2\x80\xA6");
     assert(text_op(&f, 0)->bounds_px.x >= 8);
-    assert(wui_tk_label_set_text(&f.label, "Hi"));
+    assert(wui_tk_label_set_text(&f.label, "Hi") == WUI_TK_OK);
     wui_tk_label_set_align(&f.label, WUI_TK_LABEL_CENTER);
     build(&f);
     int centered = text_op(&f, 0)->bounds_px.x;
@@ -392,7 +394,7 @@ static void drag_across_wrapped_unicode_test(void) {
     wui_tk_surface_cancel_capture(&f.surface);
     assert(!wui_tk_surface_captured(&f.surface));
     assert(!pointer(&f, WUI_TK_POINTER_MOTION, wui_tk_vec2i_make(40, 8), 0, 1001));
-    assert(wui_tk_label_set_text(&f.label, "New"));
+    assert(wui_tk_label_set_text(&f.label, "New") == WUI_TK_OK);
     assert(!wui_tk_label_selection(&f.label, NULL, NULL));
     wui_tk_label_set_selectable(&f.label, false);
     assert(!pointer(&f, WUI_TK_POINTER_PRESS, wui_tk_vec2i_make(0, 8), 0, 2000));
@@ -402,7 +404,7 @@ static void drag_across_wrapped_unicode_test(void) {
 static void links_and_lifetime_test(void) {
     struct fixture f;
     init(&f, "Read docs", wui_tk_vec2i_make(160, 16));
-    assert(wui_tk_label_set_link(&f.label, "https://example.org/docs"));
+    assert(wui_tk_label_set_link(&f.label, "https://example.org/docs") == WUI_TK_OK);
     wui_tk_label_set_action_id(&f.label, 42);
     wui_tk_widget_set_action_handler(wui_tk_label_widget(&f.label), action, &f);
     build(&f);
@@ -479,7 +481,7 @@ static void link_hover_and_focus_styles_test(void) {
         ".label-link:hover { color: #0000ff; }"
         ".label-focus { border-color: #ff0000; border-width: 3px; }")) == WUI_TK_OK);
     wui_tk_surface_set_sheet(&f.surface, &f.sheet);
-    assert(wui_tk_label_set_link(&f.label, "https://example.org/docs"));
+    assert(wui_tk_label_set_link(&f.label, "https://example.org/docs") == WUI_TK_OK);
     build(&f);
     assert(wui_tk_color_to_argb32(text_op(&f, 0)->color0) == 0xFF00FF00u);
     assert(rect_count(&f, 0xFF00FF00u, 2) == 1);
@@ -508,7 +510,7 @@ static void link_hover_and_focus_styles_test(void) {
 static void link_drag_shows_no_selection_test(void) {
     struct fixture f;
     init(&f, "Read docs", wui_tk_vec2i_make(160, 16));
-    assert(wui_tk_label_set_link(&f.label, "https://example.org/docs"));
+    assert(wui_tk_label_set_link(&f.label, "https://example.org/docs") == WUI_TK_OK);
     build(&f);
     wui_tk_vec2i start = wui_tk_vec2i_make(12, 8);
     wui_tk_vec2i end = wui_tk_vec2i_make(60, 8);
@@ -592,7 +594,7 @@ static void unselectable_link_focus_test(void) {
     init_tree(&f);
     wui_tk_widget *first = wui_tk_label_widget(&f.label);
     wui_tk_label_set_selectable(&f.label, false);
-    assert(wui_tk_label_set_link(&f.label, "https://example.org/docs"));
+    assert(wui_tk_label_set_link(&f.label, "https://example.org/docs") == WUI_TK_OK);
     wui_tk_vec2i text = wui_tk_vec2i_make(12, 8);
     click(&f, text, 100);
     assert(f.opens == 1 && !strcmp(f.opened, "https://example.org/docs"));

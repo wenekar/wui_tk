@@ -1,3 +1,5 @@
+#include "../../../src/ui/widgets_internal.h"
+
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -82,6 +84,7 @@ static void slider_range_test(void) {
 
 static void slider_keyboard_test(void) {
     wui_tk_slider slider = {0};
+    wui_tk_slider_init(&slider);
     struct fixture f;
     wui_tk_slider_init(&slider);
     wui_tk_slider_set_range(&slider, 0.0f, 1.0f);
@@ -103,6 +106,7 @@ static void slider_keyboard_test(void) {
 
 static void slider_disabled_test(void) {
     wui_tk_slider slider = {0};
+    wui_tk_slider_init(&slider);
     struct fixture f;
     wui_tk_slider_init(&slider);
     wui_tk_slider_set_range(&slider, 0.0f, 1.0f);
@@ -125,6 +129,7 @@ static void slider_disabled_test(void) {
 
 static void progress_value_test(void) {
     wui_tk_progress progress = {0};
+    wui_tk_progress_init(&progress);
     struct fixture f;
     wui_tk_progress_init(&progress);
     assert(wui_tk_progress_value(&progress) == 0.0f);
@@ -144,6 +149,7 @@ static void progress_value_test(void) {
 
 static void spinner_test(void) {
     wui_tk_spinner spinner = {0};
+    wui_tk_spinner_init(&spinner);
     struct fixture f;
     wui_tk_spinner_init(&spinner);
     assert(wui_tk_spinner_is_running(&spinner));
@@ -162,6 +168,7 @@ static void spinner_test(void) {
 static void icon_test(void) {
     static uint32_t pixels[4] = { 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu };
     wui_tk_icon icon = {0};
+    wui_tk_icon_init(&icon);
     struct fixture f;
     wui_tk_icon_set_label(&icon, "X");
     assert(!strcmp(wui_tk_icon_label(&icon), "X"));
@@ -182,6 +189,7 @@ static void icon_test(void) {
 
 static void icon_click_test(void) {
     wui_tk_icon icon = {0};
+    wui_tk_icon_init(&icon);
     struct fixture f;
     int calls = 0;
     wui_tk_icon_set_label(&icon, "X");
@@ -228,6 +236,7 @@ static bool scene_has_color(struct fixture *f, unsigned kind, uint32_t argb) {
 
 static void icon_press_keeps_focus_test(void) {
     wui_tk_icon icon = {0};
+    wui_tk_icon_init(&icon);
     wui_tk_widget other = {0};
     struct fixture f;
     wui_tk_icon_set_label(&icon, "X");
@@ -278,6 +287,7 @@ static void icon_press_keeps_focus_test(void) {
 
 static void icon_action_removal_test(void) {
     wui_tk_icon icon = {0};
+    wui_tk_icon_init(&icon);
     struct fixture f;
     wui_tk_icon_set_label(&icon, "X");
     wui_tk_icon_set_action_id(&icon, 7);

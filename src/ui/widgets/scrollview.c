@@ -5,6 +5,7 @@
 #include "wui_tk/audit.h"
 #include "wui_tk/widgets.h"
 
+#include <stdlib.h>
 #include <limits.h>
 #include <math.h>
 
@@ -557,7 +558,7 @@ static void scrollview_ensure_init(wui_tk_scrollview *sv) {
     wui_tk_widget_set_keeps_press_focus(&sv->bar, true);
     wui_tk_widget_set_accessibility_ignored(&sv->bar, true);
     wui_tk_widget_set_hidden(&sv->bar, true);
-    wui_tk_widget_set_style_identity(&sv->widget, "scrollview", NULL, "scrollview");
+    wui_tk_widget_set_builtin_identity(&sv->widget, "scrollview", "scrollview");
     wui_tk_widget_add_child(&sv->widget, &sv->bar);
 }
 
@@ -567,6 +568,19 @@ void wui_tk_scrollview_init(wui_tk_scrollview *sv) {
     }
     *sv = (wui_tk_scrollview){0};
     scrollview_ensure_init(sv);
+}
+
+wui_tk_widget *wui_tk_scrollview_widget(wui_tk_scrollview *sv) {
+    return sv ? &sv->widget : NULL;
+}
+
+wui_tk_scrollview *wui_tk_scrollview_new(wui_tk_widget *parent) {
+    wui_tk_scrollview *widget = malloc(sizeof(*widget));
+    if (!widget) {
+        return NULL;
+    }
+    wui_tk_scrollview_init(widget);
+    return wui_tk_widget_finish_new(&widget->widget, parent, true) ? widget : NULL;
 }
 
 wui_tk_widget *wui_tk_scrollview_child(const wui_tk_scrollview *sv) {

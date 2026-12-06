@@ -377,7 +377,7 @@ static void label_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint
         paint_line(label, paint, rect, &line, color);
     }
     wui_tk_paint_pop_clip(paint);
-    if (!label->state.disabled && wui_tk_widget_focus_visible(widget)) {
+    if (!wui_tk_widget_is_disabled(&label->widget) && wui_tk_widget_focus_visible(widget)) {
         wui_tk_css_style fs = label_part(label, label_parts_ids()->focus);
         wui_tk_color focus = wui_tk_color_opacity(
             (fs.has_flags & WUI_TK_CSS_HAS_BORDER_COLOR) != 0u ? fs.border_color : (wui_tk_color){0},
@@ -459,7 +459,6 @@ static bool label_hit_test(const wui_tk_widget *widget, wui_tk_vec2i pos) {
 static void update_pseudo(wui_tk_label *label) {
     unsigned pseudo = wui_tk_widget_style_pseudo(&label->widget) & WUI_TK_CSS_PSEUDO_HOVER;
     if (label->state.select.pressed) pseudo |= WUI_TK_CSS_PSEUDO_ACTIVE;
-    if (label->state.disabled) pseudo |= WUI_TK_CSS_PSEUDO_DISABLED;
     if (wui_tk_widget_has_focus(&label->widget)) pseudo |= WUI_TK_CSS_PSEUDO_FOCUS;
     wui_tk_widget_set_style_pseudo(&label->widget, pseudo);
 }
@@ -483,13 +482,13 @@ static bool label_accessibility(
     out->role = label->state.link ? WUI_TK_ACCESSIBILITY_ROLE_LINK
                                   : WUI_TK_ACCESSIBILITY_ROLE_LABEL;
     out->name = text[0] ? text : NULL;
-    if (label->state.disabled) {
+    if (wui_tk_widget_is_disabled(&label->widget)) {
         out->states |= WUI_TK_ACCESSIBILITY_STATE_DISABLED;
     }
-    if (!label->state.disabled && label->state.link) {
+    if (!wui_tk_widget_is_disabled(&label->widget) && label->state.link) {
         out->actions |= WUI_TK_ACCESSIBILITY_ACTION_INVOKE;
     }
-    if (!label->state.disabled && label->state.selectable) {
+    if (!wui_tk_widget_is_disabled(&label->widget) && label->state.selectable) {
         out->value = text;
         out->actions |= WUI_TK_ACCESSIBILITY_ACTION_SET_SELECTION;
         wui_tk_text_select_range(&label->state.select, &out->selection_start, &out->selection_end);
@@ -503,7 +502,7 @@ static bool label_accessibility_action(
     uint64_t node_id,
     const wui_tk_accessibility_action_request *request) {
     wui_tk_label *label = label_of(widget);
-    if (node_id != wui_tk_widget_accessibility_id(widget) || label->state.disabled) {
+    if (node_id != wui_tk_widget_accessibility_id(widget) || wui_tk_widget_is_disabled(&label->widget)) {
         return false;
     }
     if (request->action == WUI_TK_ACCESSIBILITY_ACTION_INVOKE && label->state.link) {
@@ -619,9 +618,6 @@ static bool label_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
         update_pseudo(label);
         return true;
     }
-    if (label->state.disabled) {
-        return false;
-    }
     if (event->kind == WUI_TK_EVENT_SHORTCUT) {
         return label_edit(label, (wui_tk_edit_command)event->data.shortcut.edit, false);
     }
@@ -633,7 +629,7 @@ static bool label_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
     }
     const wui_tk_pointer_event *p = &event->data.pointer;
     if (p->kind == WUI_TK_POINTER_LEAVE || p->kind == WUI_TK_POINTER_MOTION) {
-        unsigned pseudo = wui_tk_widget_style_pseudo(widget) & ~WUI_TK_CSS_PSEUDO_HOVER;
+        unsigned pseudo = widget->impl.style_pseudo & ~WUI_TK_CSS_PSEUDO_HOVER;
         if (p->kind == WUI_TK_POINTER_MOTION && text_hit(label, p->pos)) {
             pseudo |= WUI_TK_CSS_PSEUDO_HOVER;
         }
@@ -696,7 +692,7 @@ static wui_tk_cursor label_cursor(const wui_tk_widget *widget, wui_tk_vec2i pos)
         widget->style.cursor != WUI_TK_CURSOR_AUTO) {
         return (wui_tk_cursor)widget->style.cursor;
     }
-    if (label->state.disabled) return WUI_TK_CURSOR_ARROW;
+    if (wui_tk_widget_is_disabled(&label->widget)) return WUI_TK_CURSOR_ARROW;
     if (label->state.link && text_hit(label, pos)) return WUI_TK_CURSOR_HAND;
     return label->state.selectable ? WUI_TK_CURSOR_TEXT_INPUT : WUI_TK_CURSOR_AUTO;
 }
@@ -713,7 +709,14 @@ static void label_destroy(wui_tk_widget *widget) {
     wui_tk_text_select_clear(&label->state.select);
 }
 
+static void label_cancel_interaction(wui_tk_widget *widget) {
+    wui_tk_label *label = label_of(widget);
+    wui_tk_text_select_end(&label->state.select);
+    update_pseudo(label);
+}
+
 static const wui_tk_widget_ops LABEL_OPS = {
+    .cancel_interaction = label_cancel_interaction,
     .name = "label",
     .width_sensitive = true,
     .measure = label_measure,
@@ -732,7 +735,7 @@ static void label_ensure_init(wui_tk_label *label) {
         return;
     }
     wui_tk_widget_init(&label->widget, &LABEL_OPS, NULL);
-    wui_tk_widget_set_style_identity(&label->widget, "label", NULL, "label");
+    wui_tk_widget_set_builtin_identity(&label->widget, "label", "label");
 }
 
 void wui_tk_label_init(wui_tk_label *label) {
@@ -743,19 +746,23 @@ void wui_tk_label_init(wui_tk_label *label) {
     label_ensure_init(label);
 }
 
+wui_tk_widget *wui_tk_label_widget(wui_tk_label *label) {
+    return label ? &label->widget : NULL;
+}
+
 wui_tk_label *wui_tk_label_new(wui_tk_widget *parent, const char *text) {
     wui_tk_label *label = malloc(sizeof(*label));
     if (!label) {
         return NULL;
     }
     wui_tk_label_init(label);
-    bool initialized = wui_tk_label_set_text(label, text);
+    bool initialized = wui_tk_label_set_text(label, text) == WUI_TK_OK;
     return wui_tk_widget_finish_new(&label->widget, parent, initialized) ? label : NULL;
 }
 
-bool wui_tk_label_set_text(wui_tk_label *label, const char *text) {
-    if (!label) {
-        return false;
+wui_tk_status wui_tk_label_set_text(wui_tk_label *label, const char *text) {
+    if (!label || label->widget.impl.destroyed) {
+        return WUI_TK_ERR_INVALID_ARG;
     }
     label_ensure_init(label);
     if (!text) {
@@ -763,14 +770,14 @@ bool wui_tk_label_set_text(wui_tk_label *label, const char *text) {
     }
     size_t len = strlen(text);
     if (len > (size_t)INT_MAX) {
-        return false;
+        return WUI_TK_ERR_OVERFLOW;
     }
     if (len == label->state.len && memcmp(wui_tk_label_text(label), text, len) == 0) {
-        return true;
+        return WUI_TK_OK;
     }
     char *copy = len > 0u ? label_dup(text) : NULL;
     if (len > 0u && !copy) {
-        return false;
+        return WUI_TK_ERR_OUT_OF_MEMORY;
     }
     free(label->state.text);
     label->state.text = copy;
@@ -780,16 +787,16 @@ bool wui_tk_label_set_text(wui_tk_label *label, const char *text) {
     wui_tk_widget_release_pointer(&label->widget);
     update_pseudo(label);
     wui_tk_widget_invalidate(&label->widget);
-    return true;
+    return WUI_TK_OK;
 }
 
 const char *wui_tk_label_text(const wui_tk_label *label) {
     return (label && label->state.text) ? label->state.text : "";
 }
 
-bool wui_tk_label_set_textf(wui_tk_label *label, const char *format, ...) {
-    if (!label || !format) {
-        return false;
+wui_tk_status wui_tk_label_set_textf(wui_tk_label *label, const char *format, ...) {
+    if (!label || label->widget.impl.destroyed || !format) {
+        return WUI_TK_ERR_INVALID_ARG;
     }
     char buf[256];
     va_list args;
@@ -797,7 +804,7 @@ bool wui_tk_label_set_textf(wui_tk_label *label, const char *format, ...) {
     int length = vsnprintf(buf, sizeof(buf), format, args);
     va_end(args);
     if (length < 0) {
-        return false;
+        return WUI_TK_ERR_VALIDATION;
     }
     if ((size_t)length < sizeof(buf)) {
         return wui_tk_label_set_text(label, buf);
@@ -805,12 +812,13 @@ bool wui_tk_label_set_textf(wui_tk_label *label, const char *format, ...) {
     size_t capacity = (size_t)length + 1u;
     char *text = malloc(capacity);
     if (!text) {
-        return false;
+        return WUI_TK_ERR_OUT_OF_MEMORY;
     }
     va_start(args, format);
     int written = vsnprintf(text, capacity, format, args);
     va_end(args);
-    bool result = written == length && wui_tk_label_set_text(label, text);
+    wui_tk_status result = written == length ? wui_tk_label_set_text(label, text)
+        : WUI_TK_ERR_VALIDATION;
     free(text);
     return result;
 }
@@ -842,7 +850,7 @@ void wui_tk_label_set_align(wui_tk_label *label, wui_tk_label_align align) {
 static void update_focusable(wui_tk_label *label) {
     wui_tk_widget_set_focusable(
         &label->widget,
-        !label->state.disabled && (label->state.selectable || label->state.link));
+        label->state.selectable || label->state.link);
 }
 
 void wui_tk_label_set_selectable(wui_tk_label *label, bool selectable) {
@@ -893,20 +901,20 @@ bool wui_tk_label_copy_selection(wui_tk_label *label) {
     return copied;
 }
 
-bool wui_tk_label_set_link(wui_tk_label *label, const char *target) {
-    if (!label) {
-        return false;
+wui_tk_status wui_tk_label_set_link(wui_tk_label *label, const char *target) {
+    if (!label || label->widget.impl.destroyed) {
+        return WUI_TK_ERR_INVALID_ARG;
     }
     label_ensure_init(label);
     if (!target) {
         target = "";
     }
     if (strcmp(wui_tk_label_link(label), target) == 0) {
-        return true;
+        return WUI_TK_OK;
     }
     char *copy = target[0] ? label_dup(target) : NULL;
     if (target[0] && !copy) {
-        return false;
+        return WUI_TK_ERR_OUT_OF_MEMORY;
     }
     free(label->state.link);
     label->state.link = copy;
@@ -915,7 +923,7 @@ bool wui_tk_label_set_link(wui_tk_label *label, const char *target) {
     update_focusable(label);
     update_pseudo(label);
     wui_tk_widget_invalidate_flags(&label->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
-    return true;
+    return WUI_TK_OK;
 }
 
 const char *wui_tk_label_link(const wui_tk_label *label) {
@@ -931,14 +939,5 @@ void wui_tk_label_set_action_id(wui_tk_label *label, int32_t id) {
 }
 
 void wui_tk_label_set_disabled(wui_tk_label *label, bool disabled) {
-    if (!label) {
-        return;
-    }
-    label_ensure_init(label);
-    label->state.disabled = disabled;
-    wui_tk_text_select_end(&label->state.select);
-    wui_tk_widget_release_pointer(&label->widget);
-    update_focusable(label);
-    update_pseudo(label);
-    wui_tk_widget_invalidate_flags(&label->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+    wui_tk_widget_set_disabled(wui_tk_label_widget(label), disabled);
 }

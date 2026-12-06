@@ -1168,7 +1168,20 @@ void wui_tk_tabbar_init(wui_tk_tabbar *tb) {
     };
     wui_tk_widget_init(&tb->widget, &TABBAR_OPS, NULL);
     tb->state.new_accessibility_id = wui_tk_widget_accessibility_id_allocate();
-    wui_tk_widget_set_style_identity(&tb->widget, NULL, NULL, "tab-bar");
+    wui_tk_widget_set_builtin_identity(&tb->widget, NULL, "tab-bar");
+}
+
+wui_tk_widget *wui_tk_tabbar_widget(wui_tk_tabbar *tb) {
+    return tb ? &tb->widget : NULL;
+}
+
+wui_tk_tabbar *wui_tk_tabbar_new(wui_tk_widget *parent) {
+    wui_tk_tabbar *widget = malloc(sizeof(*widget));
+    if (!widget) {
+        return NULL;
+    }
+    wui_tk_tabbar_init(widget);
+    return wui_tk_widget_finish_new(&widget->widget, parent, true) ? widget : NULL;
 }
 
 void wui_tk_tabbar_set_empty_title(wui_tk_tabbar *tb, const char *text) {

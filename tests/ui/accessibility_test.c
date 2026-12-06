@@ -1,6 +1,8 @@
 #ifndef _POSIX_C_SOURCE
 #  define _POSIX_C_SOURCE 200809L
 #endif
+#include "../../src/ui/widgets_internal.h"
+
 #include "wui_tk/accessibility.h"
 #include "wui_tk/ui.h"
 #include "wui_tk/view.h"
@@ -150,6 +152,11 @@ static void live_actions_and_modal_scope(void) {
     wui_tk_button outside = {0}, inside = {0};
     wui_tk_input input = {0};
     wui_tk_surface surface = {0};
+    wui_tk_box_init(&root);
+    wui_tk_box_init(&dialog);
+    wui_tk_button_init(&outside);
+    wui_tk_button_init(&inside);
+    wui_tk_input_init(&input);
     wui_tk_widget *root_widget = wui_tk_box_widget(&root);
     wui_tk_widget *dialog_widget = wui_tk_box_widget(&dialog);
     wui_tk_widget *outside_widget = wui_tk_button_widget(&outside);
@@ -246,6 +253,8 @@ static void overlay_tree_and_modal_scope(void) {
     wui_tk_button outside = {0}, inside = {0};
     wui_tk_widget overlay = {0};
     wui_tk_surface surface = {0};
+    wui_tk_button_init(&outside);
+    wui_tk_button_init(&inside);
     wui_tk_widget *outside_widget = wui_tk_button_widget(&outside);
     wui_tk_widget *inside_widget = wui_tk_button_widget(&inside);
     wui_tk_widget_init(&overlay, NULL, NULL);

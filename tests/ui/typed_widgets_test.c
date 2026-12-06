@@ -1,3 +1,5 @@
+#include "../../src/ui/widgets_internal.h"
+
 #include <assert.h>
 #include <string.h>
 
@@ -6,6 +8,7 @@
 #include "wui_tk/ui.h"
 #include "wui_tk/view.h"
 #include "wui_tk/widgets.h"
+#include "wui_tk/audit.h"
 
 /* Builds the scene of `root` through a surface, as the app does. */
 static bool build_scene(wui_tk_widget *root, wui_tk_scene *scene) {
@@ -166,7 +169,7 @@ static void button_long_text_test(void) {
     char text[512];
     memset(text, 'x', sizeof(text) - 5);
     memcpy(text + sizeof(text) - 5, "\xF0\x9F\x98\x80", 5);
-    assert(wui_tk_button_set_text(&button, text));
+    assert(wui_tk_button_set_text(&button, text) == WUI_TK_OK);
     text[0] = 'y';
     assert(strlen(wui_tk_button_text(&button)) == sizeof(text) - 1);
     assert(wui_tk_button_text(&button)[0] == 'x');
@@ -183,9 +186,9 @@ static void button_long_text_test(void) {
     wui_tk_accessibility_tree_destroy(&tree);
 
     const char *suffix = wui_tk_button_text(&button) + 1;
-    assert(wui_tk_button_set_text(&button, suffix));
+    assert(wui_tk_button_set_text(&button, suffix) == WUI_TK_OK);
     assert(strlen(wui_tk_button_text(&button)) == sizeof(text) - 2);
-    assert(wui_tk_button_set_text(&button, NULL));
+    assert(wui_tk_button_set_text(&button, NULL) == WUI_TK_OK);
     assert(!wui_tk_button_text(&button)[0]);
     wui_tk_widget_destroy(&button.widget);
 }
@@ -305,25 +308,26 @@ static void label_natural_size_test(void) {
 }
 
 static void label_utf8_storage_test(void) {
+    enum { test_boundary = 256 };
     wui_tk_label label = {0};
     wui_tk_label_init(&label);
 
-    char text[WUI_TK_LABEL_TEXT_CAP + 8];
-    memset(text, 'a', WUI_TK_LABEL_TEXT_CAP - 2);
-    memcpy(text + WUI_TK_LABEL_TEXT_CAP - 2, "\xE4\xB8\xAD", 3);
-    text[WUI_TK_LABEL_TEXT_CAP + 1] = '\0';
+    char text[test_boundary + 8];
+    memset(text, 'a', test_boundary - 2);
+    memcpy(text + test_boundary - 2, "\xE4\xB8\xAD", 3);
+    text[test_boundary + 1] = '\0';
     wui_tk_label_set_text(&label, text);
     assert(strcmp(wui_tk_label_text(&label), text) == 0);
-    for (size_t i = 0; i < WUI_TK_LABEL_TEXT_CAP - 2; i++) {
+    for (size_t i = 0; i < test_boundary - 2; i++) {
         assert(wui_tk_label_text(&label)[i] == 'a');
     }
 
-    memset(text, 'a', WUI_TK_LABEL_TEXT_CAP - 3);
-    memcpy(text + WUI_TK_LABEL_TEXT_CAP - 3, "\xC3\xA9", 2);
-    text[WUI_TK_LABEL_TEXT_CAP - 1] = '\0';
+    memset(text, 'a', test_boundary - 3);
+    memcpy(text + test_boundary - 3, "\xC3\xA9", 2);
+    text[test_boundary - 1] = '\0';
     wui_tk_label_set_text(&label, text);
-    assert(strlen(wui_tk_label_text(&label)) == WUI_TK_LABEL_TEXT_CAP - 1);
-    assert((unsigned char)wui_tk_label_text(&label)[WUI_TK_LABEL_TEXT_CAP - 3] == 0xC3);
+    assert(strlen(wui_tk_label_text(&label)) == test_boundary - 1);
+    assert((unsigned char)wui_tk_label_text(&label)[test_boundary - 3] == 0xC3);
 
     wui_tk_widget_destroy(&label.widget);
 }
@@ -515,54 +519,36 @@ static void button_text_padded_inset_test(void) {
     wui_tk_css_sheet_clear(&sheet);
 }
 
-static void zero_state_test(void) {
-    wui_tk_box panel = {0};
-    wui_tk_label label = {0};
-    wui_tk_button button = {0};
-    wui_tk_input input = {0};
-    wui_tk_scrollview scroll = {0};
+static void public_construction_test(void) {
+    wui_tk_widget *root = wui_tk_column_new(NULL);
+    assert(root);
+    wui_tk_label *label = wui_tk_label_new(root, "Label");
+    wui_tk_button *button = wui_tk_button_new(root, "Button");
+    wui_tk_input *input = wui_tk_input_new(root, "Input");
+    wui_tk_scrollview *scroll = wui_tk_scrollview_new(root);
+    assert(label && button && input && scroll);
+    assert(wui_tk_widget_child_count(root) == 4u);
+    assert(wui_tk_widget_child_at(root, 3u) == wui_tk_scrollview_widget(scroll));
+    assert(wui_tk_input_widget(NULL) == NULL);
 
-    assert(wui_tk_box_widget(&panel) != NULL);
-    assert(panel.widget.ops != NULL);
-
-    assert(wui_tk_label_text(&label)[0] == '\0');
-    wui_tk_label_set_text(&label, "Zero-Init Label");
-    assert(label.widget.ops != NULL);
-    assert(!strcmp(wui_tk_label_text(&label), "Zero-Init Label"));
-
-    assert(wui_tk_button_text(&button)[0] == '\0');
-    assert(!wui_tk_button_is_disabled(&button));
-    assert(!wui_tk_button_is_pressed(&button));
-    wui_tk_button_set_text(&button, "Zero-Init Button");
-    assert(button.widget.ops != NULL);
-    assert(!strcmp(wui_tk_button_text(&button), "Zero-Init Button"));
-
-    wui_tk_input_set_text(&input, "Zero-Init Input");
-    assert(input.widget.ops != NULL);
-    assert(!strcmp(wui_tk_input_text(&input), "Zero-Init Input"));
-
-    wui_tk_scrollview_set_scroll_step(&scroll, 16);
-    assert(scroll.widget.ops != NULL);
-
-    wui_tk_scrollview_flash(&scroll);
-    assert(scroll.widget.ops != NULL);
+    char classes[] = "test-button";
+    assert(wui_tk_widget_set_class(wui_tk_button_widget(button), classes) == WUI_TK_OK);
+    memset(classes, 'x', sizeof(classes) - 1u);
+    assert(wui_tk_debug_find(root, ".button") == wui_tk_button_widget(button));
+    assert(wui_tk_debug_find(root, ".test-button") == wui_tk_button_widget(button));
+    assert(wui_tk_widget_set_class(wui_tk_button_widget(button), NULL) == WUI_TK_OK);
+    assert(wui_tk_debug_find(root, ".button") == wui_tk_button_widget(button));
+    assert(!wui_tk_debug_find(root, ".test-button"));
 
     wui_tk_surface surface = {0};
     wui_tk_scene scene = {0};
     wui_tk_surface_init(&surface, NULL, NULL);
-
-    assert(wui_tk_widget_add_child(WUI_TK_WIDGET(&panel), WUI_TK_WIDGET(&label)));
-    assert(wui_tk_widget_add_child(WUI_TK_WIDGET(&panel), WUI_TK_WIDGET(&button)));
-    assert(wui_tk_widget_add_child(WUI_TK_WIDGET(&panel), wui_tk_input_widget(&input)));
-
-    wui_tk_surface_set_root(&surface, WUI_TK_WIDGET(&panel));
+    assert(wui_tk_surface_set_root(&surface, root));
     wui_tk_surface_resize(&surface, wui_tk_vec2i_make(200, 200));
     assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
-
     wui_tk_surface_destroy(&surface);
     wui_tk_scene_destroy(&scene);
-    wui_tk_widget_destroy(WUI_TK_WIDGET(&panel));
-    wui_tk_widget_destroy(wui_tk_scrollview_widget(&scroll));
+    wui_tk_widget_destroy(root);
 }
 
 int main(void) {
@@ -582,7 +568,7 @@ int main(void) {
     disabled_button_leaves_tab_order_test();
     button_scale_resolves_padding_test();
     button_text_padded_inset_test();
-    zero_state_test();
+    public_construction_test();
     wui_tk_ui_shutdown();
     return 0;
 }

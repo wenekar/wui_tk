@@ -425,13 +425,19 @@ static wui_tk_status yasl_app_pump(wui_tk_app_window *window, int timeout_ms) {
     return result < 0 || state->display_lost ? WUI_TK_ERR_IO : WUI_TK_OK;
 }
 
+#ifndef YASL_HAS_LOOP_WAKE
 static void yasl_app_woken(void *userdata) {
     (void)userdata;
 }
+#endif
 
 static void yasl_app_wake(wui_tk_app_window *window) {
     yasl_app_window *state = window->state;
+#ifdef YASL_HAS_LOOP_WAKE
+    yasl_loop_wake(state->loop);
+#else
     (void)yasl_loop_post(state->loop, yasl_app_woken, NULL);
+#endif
 }
 
 static void yasl_app_cursor(wui_tk_app_window *window, wui_tk_cursor cursor) {

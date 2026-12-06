@@ -1,3 +1,5 @@
+#include "../../../src/ui/widgets_internal.h"
+
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -45,16 +47,19 @@ static void long_choice_label_test(void) {
     char label[300];
     memset(label, 'x', sizeof(label) - 1);
     label[sizeof(label) - 1] = '\0';
-    wui_tk_dropdown dropdown = {0};
+    wui_tk_dropdown dropdown;
+    wui_tk_dropdown_init(&dropdown);
     wui_tk_dropdown_item items[] = {
-        { WUI_TK_LIT("Short"), WUI_TK_LIT("short") },
-        { wui_tk_cstr(label), WUI_TK_LIT("long") },
+        { "Short", "short" },
+        { label, "long" },
     };
-    assert(wui_tk_dropdown_set_items(&dropdown, items, 2));
-    assert(wui_tk_dropdown_set_value(&dropdown, "long"));
-    assert(wui_tk_dropdown_set_value(&dropdown, "missing"));
+    assert(wui_tk_dropdown_set_items(&dropdown, items, 2) == WUI_TK_OK);
+    assert(wui_tk_dropdown_set_value(&dropdown, "long") == WUI_TK_OK);
+    assert(wui_tk_dropdown_set_value(&dropdown, "missing") == WUI_TK_ERR_NOT_FOUND);
+    assert(strcmp(wui_tk_dropdown_value(&dropdown), "long") == 0);
+    assert(wui_tk_dropdown_set_value(&dropdown, NULL) == WUI_TK_OK);
     assert(!strcmp(wui_tk_button_text(&dropdown.button), "Choose  v"));
-    assert(wui_tk_dropdown_set_value(&dropdown, "long"));
+    assert(wui_tk_dropdown_set_value(&dropdown, "long") == WUI_TK_OK);
     const char *display = wui_tk_button_text(&dropdown.button);
     assert(!strncmp(display, label, strlen(label)));
     assert(!strcmp(display + strlen(label), "  v"));
@@ -63,8 +68,8 @@ static void long_choice_label_test(void) {
 
 static void view_dropdown_outside_scroll_test(wui_tk_node_kind root_kind) {
     const wui_tk_dropdown_item items[] = {
-        { WUI_TK_LIT("First"), WUI_TK_LIT("first") },
-        { WUI_TK_LIT("Second"), WUI_TK_LIT("second") },
+        { "First", "first" },
+        { "Second", "second" },
     };
     wui_tk_dropdown *dropdown = NULL;
     wui_tk_scrollview *scroll = NULL;
@@ -205,16 +210,17 @@ static void view_dropdown_outside_scroll_test(wui_tk_node_kind root_kind) {
 static void long_list_bar_test(void) {
     wui_tk_widget root = {0};
     wui_tk_widget_init(&root, &ROOT_OPS, NULL);
-    wui_tk_dropdown dropdown = {0};
+    wui_tk_dropdown dropdown;
+    wui_tk_dropdown_init(&dropdown);
     wui_tk_surface surface = {0};
     for (int i = 0; i < 40; i++) {
         snprintf(many_labels[i], sizeof(many_labels[i]), "item %02d", i);
         many_items[i] = (wui_tk_dropdown_item){
-            .label = wui_tk_cstr(many_labels[i]),
-            .value = wui_tk_cstr(many_labels[i]),
+            .label = many_labels[i],
+            .value = many_labels[i],
         };
     }
-    assert(wui_tk_dropdown_set_items(&dropdown, many_items, 40));
+    assert(wui_tk_dropdown_set_items(&dropdown, many_items, 40) == WUI_TK_OK);
     wui_tk_widget_set_fixed_size(wui_tk_dropdown_widget(&dropdown), wui_tk_vec2i_make(200, 32));
     wui_tk_widget_set_placement(
         &dropdown.widget, (wui_tk_placement){ .kind = WUI_TK_PLACE_AT });
@@ -253,8 +259,8 @@ static void long_list_bar_test(void) {
 
 static void popup_closes_when_scrolled_out_test(void) {
     const wui_tk_dropdown_item items[] = {
-        { WUI_TK_LIT("First"), WUI_TK_LIT("first") },
-        { WUI_TK_LIT("Second"), WUI_TK_LIT("second") },
+        { "First", "first" },
+        { "Second", "second" },
     };
     wui_tk_dropdown *dropdown = NULL;
     wui_tk_scrollview *scroll = NULL;
@@ -302,18 +308,47 @@ static void popup_closes_when_scrolled_out_test(void) {
     wui_tk_css_sheet_clear(&sheet);
 }
 
+static void edit_open_dropdown_test(void) {
+    wui_tk_widget *root = wui_tk_column_new(NULL);
+    assert(root);
+    wui_tk_dropdown *dropdown = wui_tk_dropdown_new(root);
+    assert(dropdown);
+    assert(wui_tk_dropdown_set_items(dropdown, (wui_tk_dropdown_item[]){
+        {.label = "First", .value = "first"},
+        {.label = "Second", .value = "second"},
+    }, 2) == WUI_TK_OK);
+    assert(wui_tk_dropdown_set_value(dropdown, "second") == WUI_TK_OK);
+    wui_tk_surface surface = {0};
+    assert(wui_tk_surface_set_root(&surface, root));
+    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(400, 300));
+    wui_tk_surface_prepare(&surface);
+    assert(wui_tk_dropdown_open(dropdown));
+    assert(wui_tk_dropdown_splice(dropdown, 0, 0, &(wui_tk_dropdown_item){.label = "New"}, 1) == WUI_TK_OK);
+    assert(wui_tk_dropdown_is_open(dropdown));
+    assert(strcmp(wui_tk_dropdown_value(dropdown), "second") == 0);
+    wui_tk_widget_set_disabled(root, true);
+    assert(!wui_tk_dropdown_is_open(dropdown));
+    assert(!wui_tk_dropdown_open(dropdown));
+    wui_tk_widget_set_disabled(root, false);
+    assert(wui_tk_dropdown_open(dropdown));
+    wui_tk_surface_destroy(&surface);
+    wui_tk_widget_destroy(root);
+}
+
 int main(void) {
+    edit_open_dropdown_test();
     wui_tk_widget root = {0};
     wui_tk_widget_init(&root, &ROOT_OPS, NULL);
-    wui_tk_dropdown dropdown = {0};
+    wui_tk_dropdown dropdown;
+    wui_tk_dropdown_init(&dropdown);
     struct changes changes = {0};
     wui_tk_surface surface = {0};
     wui_tk_dropdown_item items[] = {
-        { WUI_TK_LIT("Default"), WUI_TK_LIT("") },
-        { WUI_TK_LIT("Block"), WUI_TK_LIT("block") },
-        { WUI_TK_LIT("Line"), WUI_TK_LIT("line") },
+        { "Default", "" },
+        { "Block", "block" },
+        { "Line", "line" },
     };
-    assert(wui_tk_dropdown_set_items(&dropdown, items, 3));
+    assert(wui_tk_dropdown_set_items(&dropdown, items, 3) == WUI_TK_OK);
     wui_tk_widget_set_fixed_size(wui_tk_dropdown_widget(&dropdown), wui_tk_vec2i_make(200, 32));
     wui_tk_widget_set_placement(
         &dropdown.widget, (wui_tk_placement){ .kind = WUI_TK_PLACE_AT });

@@ -1,3 +1,5 @@
+#include "../../src/ui/widgets_internal.h"
+
 #include <assert.h>
 #include <stdlib.h>
 #include <string.h>
@@ -373,7 +375,7 @@ static void view_children_macro_test(void) {
 }
 
 static void view_dropdown_overlay_test(void) {
-    const wui_tk_dropdown_item items[] = { { WUI_TK_LIT("One"), WUI_TK_LIT("one") } };
+    const wui_tk_dropdown_item items[] = { { "One", "one" } };
     wui_tk_dropdown *dropdown = NULL;
     wui_tk_node_desc child = {
         .kind = WUI_TK_NODE_DROPDOWN,
@@ -551,7 +553,7 @@ static void view_supplied_root_with_popup_test(void) {
     int destroyed = 0;
     struct supplied_control control = { .destroyed = &destroyed };
     wui_tk_widget_init(&control.widget, &SUPPLIED_CONTROL_OPS, NULL);
-    const wui_tk_dropdown_item items[] = { { WUI_TK_LIT("One"), WUI_TK_LIT("one") } };
+    const wui_tk_dropdown_item items[] = { { "One", "one" } };
     wui_tk_dropdown *dropdown = NULL;
     wui_tk_node_desc child = {
         .kind = WUI_TK_NODE_DROPDOWN,

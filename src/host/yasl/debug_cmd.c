@@ -77,9 +77,9 @@ static void write_window_summary(
     wui_tk_json_key(j, "frame");
     wui_tk_json_uint(j, wui_tk_yasl_window_frame_count(w));
     wui_tk_json_key(j, "menu_open");
-    wui_tk_json_bool(j, ui && wui_tk_menu_is_open(&ui->menu));
+    wui_tk_json_bool(j, ui && wui_tk_menu_is_open(ui->menu));
     wui_tk_json_key(j, "menu_levels");
-    wui_tk_json_int(j, ui ? wui_tk_menu_level_count(&ui->menu) : 0);
+    wui_tk_json_int(j, ui ? wui_tk_menu_level_count(ui->menu) : 0);
     wui_tk_json_key(j, "menu_popups");
     wui_tk_json_int(j, ui ? ui->menu_popups : 0);
     if (ui && ui->spec.debug_state) {

@@ -81,9 +81,26 @@ Use `wui_tk_widget_set_event_handler()` for screen-level input handling. The wid
 
 A menu (`wui_tk_menu`) can span multiple native popup surfaces, and its menu actions use the same `wui_tk_action_fn` callback type (`wui_tk_menu_set_action_handler()`). Submenu population uses a separate `wui_tk_menu_submenu_provider_fn` callback (`wui_tk_menu_set_submenu_provider()`) that returns borrowed `wui_tk_menu_item` model data.
 
+## Built-in widget conventions
+
+Use NUL-terminated UTF-8 for widget text and model items. Fallible text and item setters return `wui_tk_status` and preserve the previous value on failure. Void convenience setters accept a NULL handle. Read the declaration for the sentinel a getter returns for NULL.
+
+Use `wui_tk_widget_set_class()` to replace application CSS classes while preserving the built-in classes and tag. The toolkit copies application strings. Use `wui_tk_widget_set_disabled()` on a control or on a container to block user input to its descendants. A disabled widget remains visible and matches `:disabled`.
+
+| Control | Constructor classes |
+|---|---|
+| Button, label, and input | `button`, `label`, and `text-input` |
+| Checkbox, radio button, and switch | `checkbox`, `radio`, and `switch` |
+| Dropdown, list, and scrollview | `dropdown`, `menu-list`, and `scrollview` |
+| Slider, progress indicator, spinner, and icon | `slider`, `progress`, `spinner`, and `icon` |
+| Command palette | `context-menu command-palette` |
+| Tab bar and tab preview | Tags `tab-bar` and `tab-preview` |
+
+Replacing list items keeps the selected item if its key or label remains selectable. Replacing dropdown choices keeps the selected value if it remains present. Use `wui_tk_list_splice()` or `wui_tk_dropdown_splice()` to insert, delete, or replace a range. The toolkit copies the incoming items. An open dropdown retains its search and scroll offset while choices change. A scrollview clamps an offset that exceeds the new content bounds.
+
 ## Buttons
 
-A `wui_tk_button` owns a dynamic copy of its label string. The embedded core stylesheet gives `.button` `0.4em` vertical padding, `1ch` horizontal padding, and a `1px` border. A button without a fixed size measures its text, padding, and border; override `padding` and `border-width` in a later `.button` rule to change the button's dimensions. `wui_tk_button_set_text()` returns `false` if allocation fails or if the string exceeds `INT_MAX` bytes, preserving the previous string on failure. Passing `NULL` clears the button text. Destroy the button widget when its owner closes.
+A `wui_tk_button` owns a dynamic copy of its label string. The embedded core stylesheet gives `.button` `0.4em` vertical padding, `1ch` horizontal padding, and a `1px` border. A button without a fixed size measures its text, padding, and border; override `padding` and `border-width` in a later `.button` rule to change the button's dimensions. `wui_tk_button_set_text()` returns `WUI_TK_ERR_OUT_OF_MEMORY` if allocation fails or `WUI_TK_ERR_OVERFLOW` if the string exceeds `INT_MAX` bytes. A failed call preserves the previous string. Passing `NULL` clears the button text. Destroy the button widget when its owner closes.
 
 ## Inputs
 
@@ -91,7 +108,7 @@ A `wui_tk_input` owns dynamic copies of its value and placeholder strings. `wui_
 
 ## Labels
 
-A `wui_tk_label` owns a dynamic copy of its text. `wui_tk_label_set_text()` does not truncate input; it returns `false` if allocation fails or if the string exceeds `INT_MAX` bytes, preserving the previous text and selection on failure. `wui_tk_label_set_textf()` formats and copies text using `printf` syntax. Passing `NULL` to `wui_tk_label_set_text()` clears the text and frees its buffer. Destroy the label widget when its owner closes.
+A `wui_tk_label` owns a dynamic copy of its text. `wui_tk_label_set_text()` preserves the previous text and selection on `WUI_TK_ERR_OUT_OF_MEMORY` or `WUI_TK_ERR_OVERFLOW`. Text up to `INT_MAX` bytes fits without truncation. `wui_tk_label_set_textf()` formats and copies text using `printf` syntax. Passing `NULL` to `wui_tk_label_set_text()` clears the text and frees its buffer. Destroy the label widget when its owner closes.
 
 Labels wrap text at word boundaries (`WUI_TK_LABEL_WRAP_WORD`) by default. Call `wui_tk_label_set_wrap()` to select character wrapping (`WUI_TK_LABEL_WRAP_CHAR`), clipping (`WUI_TK_LABEL_CLIP`), or end ellipsis (`WUI_TK_LABEL_ELLIPSIS`). Ellipsis applies to each explicit line that exceeds the available width. Blank lines and trailing newlines preserve their height, and CRLF counts as a single line break. Measurement, painting, and pointer hit testing share the same cached line breaks. Call `wui_tk_label_set_align()` to select `WUI_TK_LABEL_LEFT`, `WUI_TK_LABEL_CENTER`, or `WUI_TK_LABEL_RIGHT`, and use CSS `padding` to inset label content. A single visual line centers vertically within the content box, while multi-line content starts at the top. Labels measure and wrap text with monospace cell metrics rather than proportional shaping or full Unicode line breaking (UAX #14).
 
@@ -119,7 +136,7 @@ A checkbox, radio button, or switch (`wui_tk_toggle`) paints its CSS `background
 
 ## Composition
 
-All widgets share the child attachment functions `wui_tk_widget_add_child()`, `wui_tk_widget_add_children()`, `wui_tk_widget_insert_child()`, and `wui_tk_widget_remove_child()`. A `wui_tk_scrollview` enforces `child_limit = 2` (one content child plus its internal scrollbar); attaching a second content child fails and leaves the existing content child unchanged. Updating items in a `wui_tk_list` with `wui_tk_list_set_items()` preserves parent attachments and event or action handlers. A `wui_tk_dropdown` copies its `wui_tk_dropdown_item` entries via `wui_tk_dropdown_set_items()` and opens a searchable popup on the surface overlay layer (`wui_tk_surface_add_overlay()`), allowing the popup to extend outside clipping scrollviews. The popup tracks its anchor when layout changes and closes automatically if a clipping ancestor scrolls the anchor out of sight. `wui_tk_dropdown_set_value()` returns `false` if updating the button label fails, preserving the previous selection. Scrollviews provide an optional draggable scrollbar track (`wui_tk_scrollview_set_scrollbar()`) and scroll focused descendants into view via `wui_tk_widget_ops.reveal`.
+All widgets share the child attachment functions `wui_tk_widget_add_child()`, `wui_tk_widget_add_children()`, `wui_tk_widget_insert_child()`, and `wui_tk_widget_remove_child()`. A `wui_tk_scrollview` enforces `child_limit = 2` (one content child plus its internal scrollbar); attaching a second content child fails and leaves the existing content child unchanged. Updating items in a `wui_tk_list` with `wui_tk_list_set_items()` preserves parent attachments and event or action handlers. A `wui_tk_dropdown` copies its `wui_tk_dropdown_item` entries via `wui_tk_dropdown_set_items()` and opens a searchable popup on the surface overlay layer (`wui_tk_surface_add_overlay()`), allowing the popup to extend outside clipping scrollviews. The popup tracks its anchor when layout changes and closes automatically if a clipping ancestor scrolls the anchor out of sight. `wui_tk_dropdown_set_value()` returns `WUI_TK_ERR_NOT_FOUND` for an unknown value or `WUI_TK_ERR_OUT_OF_MEMORY` if the caption cannot be updated. The previous selection survives failure. Scrollviews provide an optional draggable scrollbar track (`wui_tk_scrollview_set_scrollbar()`) and scroll focused descendants into view via `wui_tk_widget_ops.reveal`.
 
 Child widgets paint in insertion order, so the last child paints on top. Pointer input targets the topmost visible hit region and bubbles upward through ancestors without passing to underlying sibling widgets. Pointer capture (`wui_tk_widget_capture_pointer()`) redirects pointer events to the capturing widget, and each handler receives an event at most once. Clicking blank or passive content clears keyboard focus unless a modal subtree is active, in which case clicks inside the modal keep focus inside that modal.
 
@@ -139,9 +156,9 @@ Report internal hit regions and text lines through `wui_tk_widget_ops.debug_part
 
 ## Lifetime
 
-The caller owns storage passed to a widget `_init` function (such as `wui_tk_box_init()`, `wui_tk_button_init()`, `wui_tk_label_init()`, `wui_tk_input_init()`, or `wui_tk_checkbox_init()`). A `_new` constructor (`wui_tk_row_new()`, `wui_tk_column_new()`, `wui_tk_label_new()`, `wui_tk_button_new()`, `wui_tk_input_new()`, `wui_tk_checkbox_new()`) allocates widget storage and transfers ownership to the parent when it attaches the widget; passing `NULL` for `parent` returns a detached widget owned by the caller, and removing a constructor-owned child with `wui_tk_widget_remove_child()` transfers ownership back to the caller.
+Built-in widgets use opaque typed handles. A `_new(parent, ...)` constructor attaches the widget and gives ownership to the parent. Pass `NULL` for the parent to create a detached widget, and pass the borrowed base widget from the typed `_widget()` accessor to `wui_tk_widget_destroy()` when finished. Removing a child transfers ownership to the caller. A menu layer owns the menu model returned by `wui_tk_menu_layer_menu()`.
 
-`wui_tk_widget_destroy()` releases widget resources and destroys all descendants. It frees constructor-owned storage once active dispatch finishes, while the caller releases storage passed to an `_init` function. Destroy the surface before freeing caller-owned root widget storage. The surface also tracks overlay widgets added with `wui_tk_surface_add_overlay()`, which float over the root and detach during surface teardown.
+Custom widgets can embed `wui_tk_widget` and initialize it with `wui_tk_widget_init()`. The caller owns the enclosing storage. `wui_tk_widget_destroy()` runs destroy callbacks and destroys descendants. The toolkit releases constructor-owned storage after active dispatch. Overlays added with `wui_tk_surface_add_overlay()` detach during surface teardown. The overlay's owner releases its storage.
 
 Detaching a widget cancels its focus, pointer capture, hover, drag-hover, and context-target registrations on the surface. An event or action handler can detach or destroy any widget, including its own widget; use `wui_tk_surface_post()` to release caller-owned widget or surface storage after the busy section ends. `wui_tk_surface_finish()` returns `false` when the surface is `NULL` or busy (`wui_tk_surface_busy()`), and `wui_tk_surface_destroy()` calls `wui_tk_surface_finish()` and frees heap storage allocated by `wui_tk_surface_create()`. Never copy a `wui_tk_widget` struct after initialization or attachment.
 
@@ -196,3 +213,26 @@ Nested rows and columns participate in the same layout pass as their parent. A s
 A custom widget with its own `measure` and `layout` callbacks is treated as a single leaf element by its parent's flex pass. Set `width_sensitive` in `wui_tk_widget_ops` when a widget's height depends on its assigned width (as `wui_tk_label` does for wrapped text); the layout pass re-measures width-sensitive widgets at their assigned width (up to 4 iterations, requesting another frame if measurement still changes).
 
 The flex layout computes widget geometry, while the UI core manages focus, input, actions, clipping, and scene construction. Retained widgets measure and paint text with the monospace cell metrics of the UI font (`wui_tk_grid_font` in `wui_tk_grid_frame.ui_font` or `wui_tk_yasl_ui_frame.font`; see [Font API](font-api.md)), while CSS layout lengths can use logical pixels independently of cell units.
+
+## CSS property reference
+
+The parser ignores unknown properties and invalid declaration values, including unresolved custom properties. Define custom properties in `:root` and use `var(--name)` or `var(--name, fallback)` to reference them. The single-window runner reports CSS diagnostics to stderr unless the descriptor supplies a callback. A syntax error in the application's CSS returns `WUI_TK_ERR_VALIDATION` before the window opens.
+
+| Properties | Accepted values |
+|---|---|
+| `width`, `height`, `min-width`, `min-height`, `max-width`, `max-height`, `gap`, `border-radius`, `border-width`, and `font-size` | Lengths in `px`, `%`, `em`, `rem`, and `ch`. Unitless values use pixels. Sizes accept `auto`, `fit`, and `grow` |
+| `padding` and `margin` | One to four lengths in CSS edge order. Use `-top`, `-right`, `-bottom`, and `-left` suffixes for individual edges |
+| `border` and per-edge `border-*-width` | Border width, color, or shorthand. `none` and `hidden` clear the width. Borders paint solid |
+| `background`, `background-color`, `color`, `border-color`, `ripple`, and `ripple-color` | Colors such as `#RRGGBB`, `#RRGGBBAA`, `transparent`, and `color-mix(in srgb, ...)` |
+| `flex-direction` and `flex-wrap` | `row` or `column`, and `nowrap`, `wrap`, or `wrap-reverse` |
+| `align-items` and `align-self` | `start`, `end`, `flex-start`, `flex-end`, `center`, and `stretch`. `align-self` also accepts `auto` |
+| `justify-content` | `start`, `end`, `flex-start`, `flex-end`, `center`, `space-between`, `space-around`, and `space-evenly` |
+| `opacity`, `flex-grow`, and `flex-shrink` | Numbers. Opacity clamps to [0, 1] and flex weights clamp to a minimum of 0 |
+| `font-family`, `font-weight`, `font-style`, and `line-height` | Family, `normal` or `bold` or a weight from 1 to 1000, `normal` or `italic` or `oblique`, and `normal` or a length or multiplier, respectively |
+| `position`, `z-index`, `top`, `right`, `bottom`, and `left` | `static`, `relative`, or `absolute`, an integer stacking index, and lengths for insets |
+| `overflow` | `visible`, `hidden`, `clip`, `scroll`, or `auto`. Use a scrollview to scroll retained children |
+| `cursor` | `auto`, `default`, `arrow`, `text`, `ibeam`, `pointer`, `clickable`, `link`, `hand`, `none`, `crosshair`, `move`, `grab`, `grabbing`, `ew-resize`, `col-resize`, `ns-resize`, `row-resize`, `nwse-resize`, `se-resize`, `nesw-resize`, and `sw-resize` |
+| `box-shadow` | Horizontal and vertical offsets, optional blur radius, and color |
+| `transition-duration`, `transition`, `animation-duration`, and `ripple-duration` | Time in `ms` or `s`. The first three names share the transition duration |
+
+The parser's property table in `src/ui/css.c` specifies the accepted names and value types. The embedded rules in `assets/ui/core.css` show how built-in controls use them.

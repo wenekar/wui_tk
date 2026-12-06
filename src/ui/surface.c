@@ -332,13 +332,14 @@ static bool sync_state_pseudo(wui_tk_surface *surface, wui_tk_widget *widget) {
     if (!widget || widget->impl.destroyed) {
         return false;
     }
-    unsigned current = wui_tk_widget_style_pseudo(widget);
+    unsigned current = widget->impl.style_pseudo;
     unsigned own = current & ~(unsigned)widget->impl.style_pseudo_auto;
     unsigned bits = 0u;
     /* The stylesheet syntax has no :not(), so a :hover rule cannot exclude
        disabled controls; a disabled widget therefore never takes the hover
        state from the pointer. */
     if (surface->impl.hovered && (own & WUI_TK_CSS_PSEUDO_DISABLED) == 0u &&
+        !wui_tk_widget_is_disabled(widget) &&
         wui_tk_widget_is_ancestor(widget, surface->impl.hovered)) {
         bits |= WUI_TK_CSS_PSEUDO_HOVER;
     }
@@ -1274,7 +1275,7 @@ void wui_tk_surface_focus(wui_tk_surface *surface, wui_tk_widget *widget) {
     if (!surface) {
         return;
     }
-    if (widget && wui_tk_widget_stale(surface, widget)) {
+    if (widget && (wui_tk_widget_stale(surface, widget) || wui_tk_widget_is_disabled(widget))) {
         widget = NULL;
     }
     if (surface->impl.focused == widget) {
@@ -1287,7 +1288,7 @@ void wui_tk_surface_focus(wui_tk_surface *surface, wui_tk_widget *widget) {
     if (surface->impl.focused) {
         return;
     }
-    if (widget && wui_tk_widget_stale(surface, widget)) {
+    if (widget && (wui_tk_widget_stale(surface, widget) || wui_tk_widget_is_disabled(widget))) {
         widget = NULL;
     }
     surface->impl.focused = widget;
@@ -1333,7 +1334,7 @@ typedef struct focus_walk {
 } focus_walk;
 
 static void walk_focusable(wui_tk_widget *widget, focus_walk *fw) {
-    if (!widget || widget->impl.destroyed || widget->impl.hidden) {
+    if (!widget || widget->impl.destroyed || widget->impl.hidden || widget->impl.disabled) {
         return;
     }
     if (widget->impl.focusable) {

@@ -1,5 +1,7 @@
 /* Unit tests for retained UI views, CSS, look, chrome, audits, input scripts, and SDL3 host. */
 
+#include "../../src/ui/widgets_internal.h"
+
 #include "wui_tk/wui_tk.h"
 #include "wui_tk/host_sdl3.h"
 #ifdef WUI_TK_ENABLE_SDL3
@@ -876,7 +878,7 @@ static void test_input_script_retained_surface_replay(void) {
     /* 2. Overlay priority over root: overlay button shares debug_key "shared_btn". */
     wui_tk_button overlay_btn = {0};
     wui_tk_button_init(&overlay_btn);
-    assert(wui_tk_button_set_text(&overlay_btn, "OverlaySave"));
+    assert(wui_tk_button_set_text(&overlay_btn, "OverlaySave") == WUI_TK_OK);
     wui_tk_button_set_action_id(&overlay_btn, 2);
     wui_tk_widget_set_debug_key(&overlay_btn.widget, "shared_btn");
     wui_tk_widget_set_action_handler(&overlay_btn.widget, replay_on_action, &probe);
@@ -1012,7 +1014,7 @@ static void test_input_script_retained_surface_replay(void) {
         wui_tk_surface ml_surface = {0};
         wui_tk_label ml_label = {0};
         wui_tk_label_init(&ml_label);
-        assert(wui_tk_label_set_text(&ml_label, ml_text));
+        assert(wui_tk_label_set_text(&ml_label, ml_text) == WUI_TK_OK);
         wui_tk_label_set_selectable(&ml_label, true);
         wui_tk_widget_set_debug_key(wui_tk_label_widget(&ml_label), "ml_lbl");
         wui_tk_surface_init(&ml_surface, NULL, NULL);

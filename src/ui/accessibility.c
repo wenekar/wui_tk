@@ -417,7 +417,8 @@ static bool widget_visible(const wui_tk_widget *widget) {
 }
 
 static const wui_tk_widget *modal_in_tree(const wui_tk_widget *widget) {
-    if (!widget_visible(widget) || widget->impl.pointer_transparent) {
+    if (!widget_visible(widget) || widget->impl.pointer_transparent ||
+        wui_tk_widget_is_disabled(widget)) {
         return NULL;
     }
     for (const wui_tk_widget *child = widget->last_child; child; child = child->prev_sibling) {
@@ -478,7 +479,7 @@ static bool build_widget(
     if (widget->impl.accessibility_invalid) {
         spec.states |= WUI_TK_ACCESSIBILITY_STATE_INVALID;
     }
-    if (widget->impl.focusable) {
+    if (wui_tk_widget_is_focusable(widget)) {
         spec.states |= WUI_TK_ACCESSIBILITY_STATE_FOCUSABLE;
         spec.actions |= WUI_TK_ACCESSIBILITY_ACTION_FOCUS;
     }
@@ -486,6 +487,12 @@ static bool build_widget(
         spec.states |= WUI_TK_ACCESSIBILITY_STATE_FOCUSED;
     }
     if (modal && !widget_is_ancestor(modal, widget)) {
+        spec.states &= ~(WUI_TK_ACCESSIBILITY_STATE_FOCUSABLE | WUI_TK_ACCESSIBILITY_STATE_FOCUSED);
+        spec.actions = 0u;
+    }
+    bool disabled = wui_tk_widget_is_disabled(widget);
+    if (disabled) {
+        spec.states |= WUI_TK_ACCESSIBILITY_STATE_DISABLED;
         spec.states &= ~(WUI_TK_ACCESSIBILITY_STATE_FOCUSABLE | WUI_TK_ACCESSIBILITY_STATE_FOCUSED);
         spec.actions = 0u;
     }
@@ -523,6 +530,11 @@ static bool build_widget(
             }
             if (!child.id || *child_order == UINT32_MAX) {
                 return false;
+            }
+            if (disabled) {
+                child.states |= WUI_TK_ACCESSIBILITY_STATE_DISABLED;
+                child.states &= ~(WUI_TK_ACCESSIBILITY_STATE_FOCUSABLE | WUI_TK_ACCESSIBILITY_STATE_FOCUSED);
+                child.actions = 0u;
             }
             child.parent_id = child_parent;
             child.order = (*child_order)++;
@@ -588,7 +600,8 @@ static bool dispatch_widget_action(
     wui_tk_widget *widget,
     const wui_tk_accessibility_action_request *request,
     const wui_tk_widget *modal) {
-    if (!widget_visible(widget) || !widget_in_modal_scope(widget, modal)) {
+    if (!widget_visible(widget) || !widget_in_modal_scope(widget, modal) ||
+        wui_tk_widget_is_disabled(widget)) {
         return false;
     }
     const wui_tk_widget_ops *ops = widget->ops;

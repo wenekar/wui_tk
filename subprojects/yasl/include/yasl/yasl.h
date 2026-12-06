@@ -492,6 +492,13 @@ YASL_API void yasl_loop_quit(yasl_loop *loop);
  * timers, which belong to the loop's thread. */
 YASL_API int yasl_loop_post(yasl_loop *loop, void (*callback)(void *userdata),
                             void *userdata);
+
+/* Availability of the allocation-free loop wake function. */
+#define YASL_HAS_LOOP_WAKE 1
+
+/* Interrupts a waiting loop step without allocating or enqueueing a callback. Call from
+ * any thread while loop is alive. Accepts NULL. */
+YASL_API void yasl_loop_wake(yasl_loop *loop);
 /** Calls callback with the poll(2) revents, errors and hangup included; it
  * must consume them or change the watch. Returns an ID above zero. */
 YASL_API int yasl_loop_add_fd(yasl_loop *loop, int fd, short events,

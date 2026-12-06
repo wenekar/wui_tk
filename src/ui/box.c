@@ -97,6 +97,10 @@ void wui_tk_box_init(wui_tk_box *box) {
     box->direction = WUI_TK_BOX_ROW;
 }
 
+wui_tk_widget *wui_tk_box_widget(wui_tk_box *box) {
+    return box ? &box->widget : NULL;
+}
+
 static wui_tk_widget *box_new(wui_tk_widget *parent, wui_tk_box_direction direction) {
     wui_tk_box *box = malloc(sizeof(*box));
     if (!box) {

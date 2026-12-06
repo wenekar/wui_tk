@@ -45,13 +45,12 @@ static const char DEMO_CSS[] =
     ".demo-pad { height: 216px; cursor: crosshair; }";
 
 typedef struct demo {
-    wui_tk_css_sheet sheets[THEME_COUNT];
     wui_tk_theme_preset theme;
     wui_tk_widget *root, *panes[2], *transform, *tile, *target;
     wui_tk_widget stats_line, split, grip, pad;
-    wui_tk_scrollview scroll[2];
-    wui_tk_toggle themes[THEME_COUNT], regions[REGION_COUNT];
-    wui_tk_slider opacity, rotation;
+    wui_tk_scrollview *scroll[2];
+    wui_tk_toggle *themes[THEME_COUNT], *regions[REGION_COUNT];
+    wui_tk_slider *opacity, *rotation;
     wui_tk_label *host, *stats, *status, *opacity_value, *rotation_value, *drops_value, *coords;
     wui_tk_widget *drag;
     wui_tk_vec2f point;
@@ -75,31 +74,15 @@ static const char *renderer_name(wui_tk_app_renderer renderer) {
         : renderer == WUI_TK_APP_RENDERER_METAL ? "Metal" : "CPU";
 }
 
-static wui_tk_status load_styles(demo *ui) {
-    wui_tk_css_sheet layout = {0};
-    wui_tk_status status = wui_tk_css_parse_deferred(&layout, wui_tk_cstr(DEMO_CSS), NULL, NULL);
-    for (int i = 0; status == WUI_TK_OK && i < THEME_COUNT; i++) {
-        wui_tk_palette palette = wui_tk_palette_preset((wui_tk_theme_preset)i);
-        wui_tk_css_sheet theme = {0};
-        status = wui_tk_css_from_palette(&theme, &palette, NULL);
-        wui_tk_css_init_default(&ui->sheets[i]);
-        if (status == WUI_TK_OK) status = wui_tk_css_sheet_append(&ui->sheets[i], &theme);
-        if (status == WUI_TK_OK) status = wui_tk_css_sheet_append(&ui->sheets[i], &layout);
-        wui_tk_css_sheet_destroy(&theme);
-    }
-    wui_tk_css_sheet_destroy(&layout);
-    return status;
-}
-
-static void set_choice(wui_tk_toggle *choices, int count, int chosen) {
+static void set_choice(wui_tk_toggle *const choices[], int count, int chosen) {
     for (int i = 0; i < count; i++) {
-        wui_tk_toggle_set_checked(&choices[i], i == chosen);
+        wui_tk_toggle_set_checked(choices[i], i == chosen);
     }
 }
 
 static void refresh_transform(demo *ui) {
-    (void)wui_tk_label_set_textf(ui->opacity_value, "Opacity: %.0f%%", (double)wui_tk_slider_value(&ui->opacity));
-    (void)wui_tk_label_set_textf(ui->rotation_value, "Rotation: %.0f deg", (double)wui_tk_slider_value(&ui->rotation));
+    (void)wui_tk_label_set_textf(ui->opacity_value, "Opacity: %.0f%%", (double)wui_tk_slider_value(ui->opacity));
+    (void)wui_tk_label_set_textf(ui->rotation_value, "Rotation: %.0f deg", (double)wui_tk_slider_value(ui->rotation));
     wui_tk_widget_invalidate_flags(&ui->pad, WUI_TK_WIDGET_INVALIDATE_PAINT);
 }
 
@@ -111,7 +94,7 @@ static bool demo_action(wui_tk_widget *source, const wui_tk_action *action, void
             refresh_transform(ui);
             (void)wui_tk_label_set_text(ui->status, id == ACT_OPACITY ? "Changed opacity" : "Changed rotation");
         } else if (id == ACT_INPUT) {
-            const wui_tk_input *input = WUI_TK_CONTAINER_OF(source, const wui_tk_input, widget);
+            const wui_tk_input *input = wui_tk_input_of(source);
             (void)wui_tk_label_set_textf(ui->status, "Edited text (%zu bytes)", strlen(wui_tk_input_text(input)));
         } else {
             return false;
@@ -123,12 +106,14 @@ static bool demo_action(wui_tk_widget *source, const wui_tk_action *action, void
     }
     if (id >= ACT_THEME && id < ACT_THEME + THEME_COUNT) {
         int i = id - ACT_THEME;
+        wui_tk_status status = wui_tk_app_set_theme(NULL, (wui_tk_theme_preset)i);
+        if (status != WUI_TK_OK) {
+            set_choice(ui->themes, THEME_COUNT, ui->theme);
+            wui_tk_label_set_text(ui->status, wui_tk_status_string(status));
+            return true;
+        }
         ui->theme = (wui_tk_theme_preset)i;
         set_choice(ui->themes, THEME_COUNT, i);
-        wui_tk_surface *surface = wui_tk_widget_surface(source);
-        wui_tk_palette palette = wui_tk_palette_preset(ui->theme);
-        wui_tk_surface_set_sheet(surface, &ui->sheets[i]);
-        wui_tk_surface_set_theme(surface, &palette, NULL);
         (void)wui_tk_label_set_textf(ui->status, "Theme: %s", THEME_NAMES[i]);
         return true;
     }
@@ -150,8 +135,8 @@ static bool demo_action(wui_tk_widget *source, const wui_tk_action *action, void
         wui_tk_widget_set_hidden(ui->transform, action->index == 0);
         return true;
     case ACT_RESET:
-        wui_tk_slider_set_value(&ui->opacity, 100.0f);
-        wui_tk_slider_set_value(&ui->rotation, 0.0f);
+        wui_tk_slider_set_value(ui->opacity, 100.0f);
+        wui_tk_slider_set_value(ui->rotation, 0.0f);
         refresh_transform(ui);
         (void)wui_tk_label_set_text(ui->status, "Reset opacity and rotation");
         return true;
@@ -231,11 +216,11 @@ static void paint_pad(const wui_tk_widget *widget, wui_tk_paint_context *paint) 
     int32_t x = area.x + (int32_t)lroundf(ui->point.x * (float)area.width);
     int32_t y = area.y + (int32_t)lroundf(ui->point.y * (float)area.height);
     int32_t radius = wui_tk_ctx_px(&widget->style_scale, 8);
-    float angle = wui_tk_slider_value(&ui->rotation) * 0.0174532925f;
+    float angle = wui_tk_slider_value(ui->rotation) * 0.0174532925f;
     int32_t tip_x = x + (int32_t)lroundf(1.6f * (float)radius * cosf(angle));
     int32_t tip_y = y + (int32_t)lroundf(1.6f * (float)radius * sinf(angle));
     wui_tk_color accent = ui->drag == widget ? palette.accent_hover : palette.accent;
-    accent = wui_tk_color_opacity(accent, wui_tk_slider_value(&ui->opacity) / 100.0f);
+    accent = wui_tk_color_opacity(accent, wui_tk_slider_value(ui->opacity) / 100.0f);
     wui_tk_paint_rounded_rect(paint, wui_tk_rect2i_make(x - radius, y - radius, radius * 2, radius * 2), radius, accent);
     int32_t tip = wui_tk_ctx_px(&widget->style_scale, 2);
     wui_tk_paint_rounded_rect(paint, wui_tk_rect2i_make(tip_x - tip, tip_y - tip, tip * 2, tip * 2), tip, accent);
@@ -272,7 +257,7 @@ static void end_drag(demo *ui) {
 }
 
 static bool over_drop_target(const demo *ui, wui_tk_vec2i pos) {
-    return wui_tk_rect2i_contains(wui_tk_rect2i_intersect(ui->target->bounds, ui->scroll[1].widget.bounds), pos);
+    return wui_tk_rect2i_contains(wui_tk_rect2i_intersect(ui->target->bounds, wui_tk_widget_bounds(wui_tk_scrollview_widget(ui->scroll[1]))), pos);
 }
 
 static void drag_to(demo *ui, wui_tk_widget *widget, wui_tk_vec2i pos) {
@@ -411,7 +396,7 @@ static void stats_presented(void *userdata, const wui_tk_host_presentation *info
 static const wui_tk_widget_ops STATS_OPS = { .name = "demo-stats", .tick = stats_tick };
 
 static void identify(wui_tk_widget *widget, const char *class_name, const char *key) {
-    wui_tk_widget_set_style_identity(widget, class_name, NULL, NULL);
+    wui_tk_widget_set_class(widget, class_name);
     if (key) wui_tk_widget_set_debug_key(widget, key);
 }
 
@@ -431,36 +416,28 @@ static bool button(wui_tk_widget *parent, const char *text, const char *help, in
     wui_tk_button *out = wui_tk_button_new(parent, text);
     if (!out) return false;
     wui_tk_button_set_action_id(out, id);
-    identify(wui_tk_button_widget(out), "button demo-flex", NULL);
+    identify(wui_tk_button_widget(out), "demo-flex", NULL);
     return !help || wui_tk_widget_set_accessible_description(wui_tk_button_widget(out), help);
 }
 
-static bool choices(wui_tk_widget *parent, wui_tk_toggle *group, const char *const *names, int count, int first_id) {
+static bool choices(wui_tk_widget *parent, wui_tk_toggle *group[], const char *const *names, int count, int first_id) {
     wui_tk_widget *strip = row(parent);
     if (!strip) return false;
     for (int i = 0; i < count; i++) {
-        wui_tk_radio_init(&group[i]);
-        wui_tk_widget *item = wui_tk_toggle_widget(&group[i]);
-        if (!wui_tk_widget_add_child(strip, item)) {
-            wui_tk_widget_destroy(item);
-            return false;
-        }
-        if (!wui_tk_toggle_set_label(&group[i], names[i])) return false;
-        wui_tk_toggle_set_action_id(&group[i], first_id + i);
+        group[i] = wui_tk_toggle_new(strip, WUI_TK_TOGGLE_RADIO, names[i], i == 0);
+        if (!group[i]) return false;
+        wui_tk_toggle_set_action_id(group[i], first_id + i);
     }
-    set_choice(group, count, 0);
     return true;
 }
 
-static bool slider(wui_tk_widget *parent, wui_tk_slider *control, const char *name,
+static bool slider(wui_tk_widget *parent, wui_tk_slider **acontrol, const char *name,
                    float min, float max, float value, int id) {
-    wui_tk_slider_init(control);
+    wui_tk_slider *control = wui_tk_slider_new(parent);
+    *acontrol = control;
+    if (!control) return false;
     wui_tk_widget *widget = wui_tk_slider_widget(control);
-    if (!wui_tk_widget_add_child(parent, widget)) {
-        wui_tk_widget_destroy(widget);
-        return false;
-    }
-    identify(widget, "slider demo-slider", NULL);
+    identify(widget, "demo-slider", NULL);
     wui_tk_slider_set_range(control, min, max);
     wui_tk_slider_set_step(control, 1.0f);
     wui_tk_slider_set_value(control, value);
@@ -549,12 +526,9 @@ static bool build_demo(demo *ui) {
         ui->panes[i] = wui_tk_column_new(&ui->split);
         if (!ui->panes[i]) return false;
         identify(ui->panes[i], "demo-pane", NULL);
-        wui_tk_scrollview_init(&ui->scroll[i]);
-        wui_tk_widget *scroll = wui_tk_scrollview_widget(&ui->scroll[i]);
-        if (!wui_tk_widget_add_child(ui->panes[i], scroll)) {
-            wui_tk_widget_destroy(scroll);
-            return false;
-        }
+        ui->scroll[i] = wui_tk_scrollview_new(ui->panes[i]);
+        if (!ui->scroll[i]) return false;
+        wui_tk_widget *scroll = wui_tk_scrollview_widget(ui->scroll[i]);
         identify(scroll, "demo-scroll", NULL);
         wui_tk_widget *contents = wui_tk_column_new(scroll);
         if (!contents) return false;
@@ -587,19 +561,15 @@ int main(int argc, char **argv) {
     const wui_tk_host_observer observer = {
         .begin_present = stats_begin_present, .on_presented = stats_presented, .userdata = &ui,
     };
-    wui_tk_status status = load_styles(&ui);
-    if (status == WUI_TK_OK && build_demo(&ui)) {
+    wui_tk_status status = WUI_TK_ERR_OUT_OF_MEMORY;
+    if (build_demo(&ui)) {
         status = wui_tk_app_run(&(wui_tk_app_desc){
             .title = "wui_tk Retained Widgets", .app_id = "org.wui_tk.example.widgets",
-            .size = { .x = 900, .y = 650 }, .renderer = renderer, .sheet = &ui.sheets[0],
+            .size = { .x = 900, .y = 650 }, .renderer = renderer, .css = DEMO_CSS,
             .root = ui.root, .observer = &observer, .userdata = &ui,
         });
     } else {
         wui_tk_widget_destroy(ui.root);
-        if (status == WUI_TK_OK) status = WUI_TK_ERR_OUT_OF_MEMORY;
-    }
-    for (int i = 0; i < THEME_COUNT; i++) {
-        wui_tk_css_sheet_destroy(&ui.sheets[i]);
     }
     if (status != WUI_TK_OK) fprintf(stderr, "Widgets demo: %s\n", wui_tk_status_string(status));
     return status == WUI_TK_OK ? EXIT_SUCCESS : EXIT_FAILURE;

@@ -620,11 +620,24 @@ void wui_tk_tab_preview_init(wui_tk_tab_preview *p) {
     }
     *p = (wui_tk_tab_preview){ .state.index = -1, .state.pending = -1 };
     wui_tk_widget_init(&p->widget, &TAB_PREVIEW_OPS, NULL);
-    wui_tk_widget_set_style_identity(&p->widget, NULL, NULL, "tab-preview");
+    wui_tk_widget_set_builtin_identity(&p->widget, NULL, "tab-preview");
     wui_tk_widget_set_pointer_transparent(&p->widget, true);
     wui_tk_placement place = {0};
     place.kind = WUI_TK_PLACE_AT;
     wui_tk_widget_set_placement(&p->widget, place);
+}
+
+wui_tk_widget *wui_tk_tab_preview_widget(wui_tk_tab_preview *p) {
+    return p ? &p->widget : NULL;
+}
+
+wui_tk_tab_preview *wui_tk_tab_preview_new(wui_tk_widget *parent) {
+    wui_tk_tab_preview *widget = malloc(sizeof(*widget));
+    if (!widget) {
+        return NULL;
+    }
+    wui_tk_tab_preview_init(widget);
+    return wui_tk_widget_finish_new(&widget->widget, parent, true) ? widget : NULL;
 }
 
 void wui_tk_tab_preview_set_source(
