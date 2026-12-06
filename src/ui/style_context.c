@@ -3,6 +3,7 @@
 #include "ui_internal.h"
 #include "wui_tk/platform.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -66,6 +67,7 @@ void wui_tk_style_context_init(wui_tk_style_context *context) {
         return;
     }
     memset(context, 0, sizeof(*context));
+    context->generation = 1u;
     context->scale = wui_tk_css_scale_default();
     rebuild_sheet(context);
 }
@@ -94,7 +96,7 @@ void wui_tk_style_context_set_sheet(
     }
     context->host_sheet = sheet;
     rebuild_sheet(context);
-    context->generation = next_generation(context->generation);
+    context->generation = next_generation(wui_tk_style_context_generation(context));
 }
 
 void wui_tk_style_context_set_overlay_sheet(
@@ -105,7 +107,7 @@ void wui_tk_style_context_set_overlay_sheet(
     }
     context->overlay_sheet = sheet;
     rebuild_sheet(context);
-    context->generation = next_generation(context->generation);
+    context->generation = next_generation(wui_tk_style_context_generation(context));
 }
 
 void wui_tk_style_context_set_scale(
@@ -119,7 +121,7 @@ void wui_tk_style_context_set_scale(
     if (before.dpi_scale != context->scale.dpi_scale ||
         before.cell_w != context->scale.cell_w ||
         before.cell_h != context->scale.cell_h) {
-        context->generation = next_generation(context->generation);
+        context->generation = next_generation(wui_tk_style_context_generation(context));
     }
 }
 
@@ -143,7 +145,10 @@ wui_tk_css_style wui_tk_style_context_style(
 }
 
 uint64_t wui_tk_style_context_generation(const wui_tk_style_context *context) {
-    return context ? context->generation : 0u;
+    if (!context) {
+        return 0u;
+    }
+    return context->generation ? context->generation : 1u;
 }
 
 static void element_from_widget(const wui_tk_widget *widget, wui_tk_css_element *element) {
@@ -178,7 +183,7 @@ static void apply_widget_subtree(
         return;
     }
 
-    uint64_t generation = context ? context->generation : 0u;
+    uint64_t generation = wui_tk_style_context_generation(context);
     wui_tk_css_scale_ctx target_scale = context ? context->scale : (wui_tk_css_scale_ctx){ 0 };
     bool same_sheet = widget->impl.style_generation == generation;
     bool same_scale =
@@ -194,6 +199,7 @@ static void apply_widget_subtree(
      * callback re-sets the bit for the next pass. */
     widget->impl.invalidation &= (uint8_t)~WUI_TK_WIDGET_INVALIDATE_SUBTREE_STYLE;
 
+    bool child_parent_changed = false;
     if (changed) {
         wui_tk_css_style before = widget->style;
         wui_tk_css_element element;
@@ -230,13 +236,36 @@ static void apply_widget_subtree(
         widget->impl.style_valid = true;
         widget->style_scale = target_scale;
 
-        bool layout = !same_sheet || !wui_tk_css_style_layout_eq(&before, &widget->style);
-        wui_tk_widget_invalidate_flags(
-            widget,
-            layout ? WUI_TK_WIDGET_INVALIDATE_MEASURE : WUI_TK_WIDGET_INVALIDATE_PAINT);
-        if (widget->ops && widget->ops->style_changed) {
-            widget->ops->style_changed(widget);
+        bool style_changed = !same_sheet || !wui_tk_css_style_eq(&before, &widget->style);
+        if (!style_changed && widget->impl.style_anim.valid) {
+            const wui_tk_widget_style_anim *a = &widget->impl.style_anim;
+            float opacity = wui_tk_css_effective_opacity(&widget->style);
+            style_changed =
+                !wui_tk_color_eq(a->to[WUI_TK_STYLE_CHANNEL_BG], widget->style.bg_color) ||
+                !wui_tk_color_eq(a->to[WUI_TK_STYLE_CHANNEL_BORDER], widget->style.border_color) ||
+                !wui_tk_color_eq(a->to[WUI_TK_STYLE_CHANNEL_TEXT], widget->style.text_color) ||
+                fabsf(a->opacity_to - opacity) >= 1e-6f;
         }
+        if (style_changed) {
+            bool layout = !same_sheet || !wui_tk_css_style_layout_eq(&before, &widget->style);
+            wui_tk_widget_invalidate_flags(
+                widget,
+                layout ? WUI_TK_WIDGET_INVALIDATE_MEASURE : WUI_TK_WIDGET_INVALIDATE_PAINT);
+            if (widget->ops && widget->ops->style_changed) {
+                widget->ops->style_changed(widget);
+            }
+        }
+        /* Only text_color and opacity inherit across unchanged stylesheets. */
+        bool text_color_changed =
+            ((before.has_flags & WUI_TK_CSS_HAS_TEXT_COLOR) !=
+             (widget->style.has_flags & WUI_TK_CSS_HAS_TEXT_COLOR)) ||
+            ((widget->style.has_flags & WUI_TK_CSS_HAS_TEXT_COLOR) != 0u &&
+             !wui_tk_color_eq(before.text_color, widget->style.text_color));
+        bool opacity_changed =
+            ((before.has_flags & WUI_TK_CSS_HAS_OPACITY) !=
+             (widget->style.has_flags & WUI_TK_CSS_HAS_OPACITY)) ||
+            fabsf(before.opacity - widget->style.opacity) >= 1e-6f;
+        child_parent_changed = !same_sheet || text_color_changed || opacity_changed;
     } else if (!same_scale) {
         widget->style_scale = target_scale;
     }
@@ -251,7 +280,7 @@ static void apply_widget_subtree(
 
     for (wui_tk_widget *c = widget->first_child; c; c = c->next_sibling) {
         if (!c->impl.hidden) {
-            apply_widget_subtree(context, c, changed, depth + 1u);
+            apply_widget_subtree(context, c, child_parent_changed, depth + 1u);
         }
     }
 }

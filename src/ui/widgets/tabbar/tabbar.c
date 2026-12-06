@@ -804,15 +804,6 @@ static bool pressed(
     return true;
 }
 
-static bool over_bar(
-    const wui_tk_tabbar *tb,
-    const wui_tk_widget *widget,
-    wui_tk_vec2i pos) {
-    wui_tk_vec2i local = wui_tk_widget_to_local(widget, pos);
-    int32_t h = tb_bar_height(tb, tb_css_height(tb), tb->state.n_tabs);
-    return local.y >= 0 && local.y < h;
-}
-
 static bool tb_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
     wui_tk_tabbar *tb = tb_of(widget);
     if (event->kind == WUI_TK_EVENT_FOCUS_IN) {
@@ -882,14 +873,14 @@ static bool tb_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
         if (!wui_tk_widget_is_captured(widget)) {
             cancel_drag(tb);
         }
-        return true;
+        return false;
     }
     case WUI_TK_POINTER_MOTION:
         if (tb->state.drag_state != WUI_TK_TAB_DRAG_NONE) {
             return drag_moved(tb, local, pe->pos);
         }
         hover(tb, tb_hit_at(tb, tb->state.n_tabs, tb->state.size, local), event->time_ms);
-        return over_bar(tb, widget, pe->pos);
+        return false;
     case WUI_TK_POINTER_PRESS:
         if (!on_bar) {
             return false;

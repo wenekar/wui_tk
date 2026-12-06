@@ -1,5 +1,6 @@
 /* CSS stylesheet parser, selector compiler/index, var() cascade, and palette bridge. */
 
+#include "ui_internal.h"
 #include "wui_tk/css.h"
 #include "wui_tk_core_css.h"
 
@@ -2832,6 +2833,74 @@ static bool apply_indexed(
     return true;
 }
 
+static bool index_key_has_pseudo(
+    const struct wui_tk_css_sheet_impl *sh,
+    css_key_kind kind,
+    const char *key,
+    size_t len,
+    const wui_tk_css_element *element,
+    uint32_t pseudo_mask) {
+    for (int i = index_lower_bound(sh, kind, key, len);
+         i < sh->index_count && index_cmp_key(kind, key, len, &sh->index[i]) == 0;
+         i++) {
+        const css_rule *r = &sh->rules[sh->index[i].rule];
+        if ((r->pseudo & pseudo_mask) != 0u &&
+            part_matches(r, &r->parts[r->part_count - 1u], element)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool wui_tk_css_sheet_has_pseudo(
+    const wui_tk_css_sheet *sheet,
+    const wui_tk_css_element *element,
+    uint32_t pseudo_mask) {
+    if (!sheet || !sheet->impl || !element || pseudo_mask == 0u) {
+        return false;
+    }
+    const struct wui_tk_css_sheet_impl *sh = sheet->impl;
+    if (!sh->index_ready) {
+        for (int i = 0; i < sh->rule_count; i++) {
+            const css_rule *r = &sh->rules[i];
+            if ((r->pseudo & pseudo_mask) != 0u && r->part_count > 0u &&
+                part_matches(r, &r->parts[r->part_count - 1u], element)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if (element->class_name.data) {
+        if (index_key_has_pseudo(sh, CSS_KEY_CLASS, "", 0u, element, pseudo_mask)) {
+            return true;
+        }
+        const char *end = element->class_name.data + element->class_name.len;
+        for (const char *p = element->class_name.data; p < end;) {
+            while (p < end && isspace((unsigned char)*p)) p++;
+            const char *start = p;
+            while (p < end && !isspace((unsigned char)*p)) p++;
+            if (p == start) {
+                break;
+            }
+            if (index_key_has_pseudo(sh, CSS_KEY_CLASS, start, (size_t)(p - start),
+                                     element, pseudo_mask)) {
+                return true;
+            }
+        }
+    }
+    if (element->id_name.data &&
+        index_key_has_pseudo(sh, CSS_KEY_ID, element->id_name.data, element->id_name.len,
+                             element, pseudo_mask)) {
+        return true;
+    }
+    if (element->tag_name.data &&
+        index_key_has_pseudo(sh, CSS_KEY_TAG, element->tag_name.data, element->tag_name.len,
+                             element, pseudo_mask)) {
+        return true;
+    }
+    return false;
+}
+
 void wui_tk_css_style_resolve_node(
     const wui_tk_css_sheet *sheet,
     const wui_tk_css_element *element,
@@ -2951,7 +3020,8 @@ bool wui_tk_css_style_layout_eq(const wui_tk_css_style *a, const wui_tk_css_styl
     for (int i = 0; i < 4; i++) {
         if (!css_val_eq(a->padding.edges[i], b->padding.edges[i]) ||
             !css_val_eq(a->margin.edges[i], b->margin.edges[i]) ||
-            !css_val_eq(a->border_edges.edges[i], b->border_edges.edges[i])) {
+            !css_val_eq(a->border_edges.edges[i], b->border_edges.edges[i]) ||
+            !css_val_eq(a->inset[i], b->inset[i])) {
             return false;
         }
     }
@@ -2975,6 +3045,33 @@ bool wui_tk_css_style_layout_eq(const wui_tk_css_style *a, const wui_tk_css_styl
            a->overflow == b->overflow &&
            fabsf(a->flex_grow - b->flex_grow) < 1e-6f &&
            fabsf(a->flex_shrink - b->flex_shrink) < 1e-6f;
+}
+
+bool wui_tk_css_style_eq(const wui_tk_css_style *a, const wui_tk_css_style *b) {
+    if (!a || !b) {
+        return a == b;
+    }
+    return a->has_flags == b->has_flags &&
+           wui_tk_css_style_layout_eq(a, b) &&
+           wui_tk_color_eq(a->bg_color, b->bg_color) &&
+           wui_tk_color_eq(a->text_color, b->text_color) &&
+           wui_tk_color_eq(a->border_color, b->border_color) &&
+           wui_tk_color_eq(a->shadow_color, b->shadow_color) &&
+           wui_tk_color_eq(a->ripple_color, b->ripple_color) &&
+           css_val_eq(a->border_radius, b->border_radius) &&
+           fabsf(a->opacity - b->opacity) < 1e-6f &&
+           fabsf(a->transition_duration - b->transition_duration) < 1e-6f &&
+           css_val_eq(a->font_size, b->font_size) &&
+           css_val_eq(a->line_height, b->line_height) &&
+           a->font_weight == b->font_weight &&
+           a->z_index == b->z_index &&
+           strncmp(a->font_family, b->font_family, sizeof(a->font_family)) == 0 &&
+           css_val_eq(a->shadow_x, b->shadow_x) &&
+           css_val_eq(a->shadow_y, b->shadow_y) &&
+           css_val_eq(a->shadow_blur, b->shadow_blur) &&
+           a->cursor == b->cursor &&
+           a->font_style == b->font_style &&
+           a->ripple_duration_ms == b->ripple_duration_ms;
 }
 
 wui_tk_str wui_tk_css_diagnostic_message(wui_tk_css_diagnostic_kind kind) {

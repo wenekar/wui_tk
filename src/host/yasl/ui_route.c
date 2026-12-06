@@ -191,12 +191,18 @@ static enum wui_tk_yasl_input_result ui_input_dispatch(
         }
         return WUI_TK_YASL_INPUT_HANDLED;
     }
-    case WUI_TK_INPUT_KIND_MOUSE:
+    case WUI_TK_INPUT_KIND_MOUSE: {
+        wui_tk_surface *surf = wui_tk_yasl_ui_surface_at(w, ev->mouse.popup);
         event = wui_tk_ui_event_pointer(
             wui_tk_yasl_ui_pointer_from_input(&ev->mouse), now_ms);
-        wui_tk_surface_dispatch(
-            wui_tk_yasl_ui_surface_at(w, ev->mouse.popup), &event);
+        wui_tk_surface_dispatch(surf, &event);
+        if ((ev->mouse.kind == WUI_TK_PTR_MOTION ||
+             ev->mouse.kind == WUI_TK_PTR_LEAVE) &&
+            !wui_tk_surface_take_frame_request(surf)) {
+            return WUI_TK_YASL_INPUT_HANDLED;
+        }
         break;
+    }
     default:
         return WUI_TK_YASL_INPUT_UNHANDLED;
     }

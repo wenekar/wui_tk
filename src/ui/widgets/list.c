@@ -763,7 +763,7 @@ static bool list_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
     case WUI_TK_POINTER_LEAVE:
         set_pressed(l, false);
         set_hovered(l, -1);
-        return true;
+        return false;
     case WUI_TK_POINTER_PRESS:
         if (p->button != 0u) {
             return false;

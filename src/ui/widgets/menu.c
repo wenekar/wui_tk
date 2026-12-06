@@ -138,6 +138,8 @@ static void pointer_moved(
     wui_tk_menu *m,
     wui_tk_menu_level *level,
     wui_tk_vec2i pos) {
+    int32_t prev_pending = m->state.pending_level;
+    int32_t prev_aim = m->state.aim_level;
     int32_t depth = level->depth;
     if (m->state.aim_level != 0 && depth >= m->state.aim_level) {
         m->state.aim_level = 0;
@@ -174,6 +176,12 @@ static void pointer_moved(
     }
     m->state.last_pointer = pos;
     report_highlight(m);
+    if ((prev_pending == 0 && m->state.pending_level != 0) ||
+        (prev_aim == 0 && m->state.aim_level != 0)) {
+        /* A newly armed hover or aim timer needs a tick pass to publish its
+           deadline to the surface even when list hover did not change. */
+        wui_tk_surface_request_frame(wui_tk_widget_surface(&level->widget));
+    }
 }
 
 static void pop_level(wui_tk_menu *m) {
@@ -296,8 +304,14 @@ static bool level_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
         }
         return true;
     case WUI_TK_EVENT_POINTER:
-        if (event->data.pointer.kind == WUI_TK_POINTER_MOTION && m->state.open) {
-            pointer_moved(m, level, event->data.pointer.pos);
+        if (event->data.pointer.kind == WUI_TK_POINTER_MOTION) {
+            if (m->state.open) {
+                pointer_moved(m, level, event->data.pointer.pos);
+            }
+            return false;
+        }
+        if (event->data.pointer.kind == WUI_TK_POINTER_LEAVE) {
+            return false;
         }
         return true;
     case WUI_TK_EVENT_FOCUS_IN:
@@ -529,7 +543,11 @@ static bool layer_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
     if (event->kind != WUI_TK_EVENT_POINTER) {
         return false;
     }
-    if (wui_tk_pointer_is_button_press(&event->data.pointer)) {
+    const wui_tk_pointer_event *ptr = &event->data.pointer;
+    if (ptr->kind == WUI_TK_POINTER_MOTION || ptr->kind == WUI_TK_POINTER_LEAVE) {
+        return false;
+    }
+    if (wui_tk_pointer_is_button_press(ptr)) {
         wui_tk_menu_close(layer_of(widget)->state.menu);
     }
     return true;

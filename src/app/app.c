@@ -92,15 +92,16 @@ struct wui_tk_app {
     uint32_t cpu_outstanding;
     uint32_t present_caps;
     bool x11;
-    /* Damage of the CPU frame since the last frame that the window host committed, and the
-     * pixel size, scale, and clear color of that frame, which repaint every pixel when they
-     * change. */
-    wui_tk_damage_tracker cpu_tracker;
-    wui_tk_damage cpu_damage;
-    wui_tk_vec2i cpu_pixels;
-    float cpu_dpr;
-    wui_tk_color cpu_clear;
 #endif
+    /* Damage since the last presented frame, shared by CPU and GPU paths, and
+     * the pixel size, scale, and clear color of that frame, which repaint every
+     * pixel when they change. */
+    wui_tk_damage_tracker scene_tracker;
+    wui_tk_damage scene_damage;
+    wui_tk_vec2i last_pixels;
+    float last_dpr;
+    wui_tk_color last_clear;
+    bool presented_once;
     uint32_t scale_120;
     uint64_t font_epoch;
     /* The UI asked for a frame that has not been built yet. */
@@ -220,31 +221,6 @@ static void attach_present_hooks(wui_tk_app *app) {
     };
     app->window.drawable.present = &app->present_hook;
     app->window.cpu_present = &app->cpu_hook;
-    wui_tk_damage_tracker_reset(&app->cpu_tracker);
-}
-
-/* Tracks the damage of the CPU frame of scene for window.cpu_damage. Retained drawing records
- * every painted change in the scene scopes, except the contents of CPU images without a
- * generation, which can change under an unchanged scene. */
-static void track_cpu_damage(wui_tk_app *app, const wui_tk_scene *scene,
-                             const wui_tk_app_geometry *geometry, float dpr, wui_tk_color clear) {
-    wui_tk_damage_track(&app->cpu_tracker, scene, &app->cpu_damage);
-    /* A frame without changes still commits, and full damage makes every compositor repaint
-     * the surface and report the frame. */
-    bool repaint = geometry->pixels.x != app->cpu_pixels.x ||
-                   geometry->pixels.y != app->cpu_pixels.y || dpr != app->cpu_dpr ||
-                   !wui_tk_color_eq(clear, app->cpu_clear) ||
-                   wui_tk_damage_is_empty(&app->cpu_damage);
-    for (uint32_t i = 0u; i < scene->cpu_image_count && !repaint; i++) {
-        repaint = !scene->cpu_images[i].gen;
-    }
-    if (repaint) {
-        wui_tk_damage_add_all(&app->cpu_damage);
-    }
-    app->cpu_pixels = geometry->pixels;
-    app->cpu_dpr = dpr;
-    app->cpu_clear = clear;
-    app->window.cpu_damage = wui_tk_damage_is_all(&app->cpu_damage) ? NULL : &app->cpu_damage;
 }
 
 /* Returns the kind of the pending frame, which the loop first saw at app->request_ns.
@@ -299,6 +275,26 @@ static void plan_frame(wui_tk_app *app, uint64_t now_ns, uint32_t kind) {
     app->frame_due_ns = app->plan.start_ns > now_ns ? app->plan.start_ns : 0u;
 }
 #endif
+
+/* Tracks scene damage since the last presented frame. Retained drawing records
+ * every painted change in the scene scopes except CPU images without a
+ * generation, which can change under an unchanged scene. Returns true when
+ * geometry, scale, clear color, or a CPU image without a generation forces a
+ * full repaint. */
+static bool track_scene_damage(
+    wui_tk_app *app, const wui_tk_scene *scene, const wui_tk_app_geometry *geometry,
+    float dpr, wui_tk_color clear) {
+    wui_tk_damage_track(&app->scene_tracker, scene, &app->scene_damage);
+    bool full = !app->presented_once ||
+                geometry->pixels.x != app->last_pixels.x ||
+                geometry->pixels.y != app->last_pixels.y ||
+                dpr != app->last_dpr ||
+                !wui_tk_color_eq(clear, app->last_clear);
+    for (uint32_t i = 0u; i < scene->cpu_image_count && !full; i++) {
+        full = !scene->cpu_images[i].gen;
+    }
+    return full;
+}
 
 typedef struct window_candidate {
     wui_tk_app_surface surface;
@@ -388,9 +384,8 @@ static void close_window(wui_tk_app *app) {
     app->metal_target = NULL;
     wui_tk_damage_tracker_destroy(&app->metal_damage);
 #endif
-#ifdef WUI_TK_APP_PRESENT_HOOKS
-    wui_tk_damage_tracker_destroy(&app->cpu_tracker);
-#endif
+    wui_tk_damage_tracker_destroy(&app->scene_tracker);
+    app->presented_once = false;
     if (app->window.state) {
         app->ops->close(&app->window);
     }
@@ -413,8 +408,13 @@ static wui_tk_status try_window(
         return WUI_TK_ERR_UNSUPPORTED;
     }
 #endif
+#ifdef WUI_TK_ENABLE_CELL_GRID
+    bool fake_gpu = !cpu && g_test_window_ops != NULL && candidate->ops->present_gpu != NULL;
+#else
+    bool fake_gpu = false;
+#endif
     app->window.renderer = wui_tk_renderer_create(&(wui_tk_renderer_desc){
-        .disable_gpu = cpu,
+        .disable_gpu = cpu || fake_gpu,
         .fonts = app->fonts,
     });
     if (!app->window.renderer) {
@@ -422,7 +422,7 @@ static wui_tk_status try_window(
     }
     app->window.fonts = app->fonts;
     wui_tk_gpu_context *gpu = wui_tk_renderer_gpu(app->window.renderer);
-    if (!cpu) {
+    if (!cpu && !fake_gpu) {
         wui_tk_gpu_backend_kind expected = backend == WUI_TK_APP_RENDERER_VULKAN
             ? WUI_TK_GPU_BACKEND_VULKAN : WUI_TK_GPU_BACKEND_METAL;
         if (!gpu || wui_tk_gpu_backend(gpu) != expected) {
@@ -437,12 +437,18 @@ static wui_tk_status try_window(
     app->window.observer = desc->observer ? *desc->observer : (wui_tk_host_observer){0};
     wui_tk_status status = app->ops->open(
         &app->window, title, desc->app_id ? desc->app_id : title, size);
-#ifdef WUI_TK_APP_PRESENT_HOOKS
     if (status == WUI_TK_OK) {
+        wui_tk_damage_tracker_reset(&app->scene_tracker);
+        app->presented_once = false;
+#ifdef WUI_TK_APP_PRESENT_HOOKS
         attach_present_hooks(app);
-    }
 #endif
-    if (status == WUI_TK_OK && gpu) {
+    }
+    if (status == WUI_TK_OK && fake_gpu) {
+#ifdef WUI_TK_ENABLE_CELL_GRID
+        app->use_grid_gpu = true;
+#endif
+    } else if (status == WUI_TK_OK && gpu) {
         if ((backend == WUI_TK_APP_RENDERER_VULKAN || backend == WUI_TK_APP_RENDERER_METAL) &&
             present_immediate) {
             app->window.drawable.allow_tearing = true;
@@ -731,7 +737,14 @@ static wui_tk_status pump(wui_tk_app *app, int wait_ms) {
             wait_ms = ms > INT_MAX ? INT_MAX : (int)ms;
         }
     }
-    return app->ops->pump(&app->window, wait_ms);
+    wui_tk_status status = app->ops->pump(&app->window, wait_ms);
+    /* Sync the pointer cursor right after input even when no frame runs, so
+       widgets with cursor changes (such as inputs or selectable labels) update
+       the OS cursor without drawing. */
+    if (status == WUI_TK_OK && !app->window.closed && app->window.ui && app->ops->cursor) {
+        app->ops->cursor(&app->window, wui_tk_surface_cursor(app->window.ui));
+    }
+    return status;
 }
 
 static void sync_retained_scale(wui_tk_app *app, wui_tk_surface *ui, float dpr) {
@@ -832,18 +845,7 @@ static wui_tk_status present(
         return status;
     }
     app->window.retry_frame = false;
-#ifdef WUI_TK_APP_PRESENT_HOOKS
-    track_cpu_damage(app, scene, geometry, app->info.dpr, clear);
-#endif
-    status = app->ops->present_cpu(&app->window, scene, geometry, app->info.dpr, clear, now_ms);
-#ifdef WUI_TK_APP_PRESENT_HOOKS
-    app->window.cpu_damage = NULL;
-    if (status != WUI_TK_OK) {
-        /* The compositor still shows an older frame than the scene that the tracker saw. */
-        wui_tk_damage_tracker_reset(&app->cpu_tracker);
-    }
-#endif
-    return status;
+    return app->ops->present_cpu(&app->window, scene, geometry, app->info.dpr, clear, now_ms);
 }
 
 #ifdef WUI_TK_APP_ASYNC_METAL
@@ -962,29 +964,76 @@ static wui_tk_status run_loop(wui_tk_app *app, const wui_tk_app_desc *desc) {
         app->request_ns = 0u;
 #endif
         if (drawable && needs_frame) {
-            (void)atomic_exchange_explicit(&app->redraw, false, memory_order_acq_rel);
+            bool redraw_requested =
+                atomic_exchange_explicit(&app->redraw, false, memory_order_acq_rel);
+            bool window_changed = app->window.changed;
             app->window.changed = false;
             app->frame_requested = false;
             app->info.size = geometry.size;
             app->info.pixel_size = geometry.pixels;
             app->info.dpr = (float)geometry.pixels.x / (float)geometry.size.x;
+            bool resized = !wui_tk_vec2i_eq(wui_tk_surface_viewport(ui), geometry.pixels);
+            bool forced_redraw = !app->presented_once || redraw_requested ||
+                                 window_changed || resized;
             ++app->info.frame_index;
             wui_tk_font_begin_frame(app->fonts, app->info.dpr);
             sync_retained_scale(app, ui, app->info.dpr);
-            wui_tk_surface_resize(ui, geometry.pixels);
+            if (resized) {
+                wui_tk_surface_resize(ui, geometry.pixels);
+            }
+            uint64_t prev_frame_start_ns = app->window.frame_start_ns;
             app->window.frame_start_ns = wui_tk_time_now_ns();
             (void)wui_tk_surface_tick(ui, now);
             wui_tk_color clear = ui->impl.palette.background;
             status = wui_tk_surface_build_scene(ui, &scene);
-            app->ops->cursor(&app->window, wui_tk_surface_cursor(ui));
+            if (app->ops->cursor) {
+                app->ops->cursor(&app->window, wui_tk_surface_cursor(ui));
+            }
             deadline = wui_tk_surface_next_deadline(ui);
             (void)wui_tk_surface_take_frame_request(ui);
             if (status != WUI_TK_OK || atomic_load_explicit(&app->quit, memory_order_acquire)) {
                 break;
             }
+            bool full_repaint = track_scene_damage(app, &scene, &geometry, app->info.dpr, clear);
+            if (!forced_redraw && !due && !full_repaint &&
+                wui_tk_damage_is_empty(&app->scene_damage)) {
+                --app->info.frame_index;
+                app->window.frame_start_ns = prev_frame_start_ns;
+#ifdef WUI_TK_APP_ASYNC_METAL
+                if (app->metal_target) {
+                    wui_tk_metal_target_cancel(app->metal_target);
+                }
+#endif
+                status = pump(app, 0);
+                if (status != WUI_TK_OK) {
+                    break;
+                }
+                continue;
+            }
+            /* A forced or deadline frame without scene changes still commits, and
+             * full damage makes every compositor repaint and report the frame. */
+            if (full_repaint || wui_tk_damage_is_empty(&app->scene_damage)) {
+                wui_tk_damage_add_all(&app->scene_damage);
+            }
+            app->last_pixels = geometry.pixels;
+            app->last_dpr = app->info.dpr;
+            app->last_clear = clear;
+#ifdef WUI_TK_APP_PRESENT_HOOKS
+            app->window.cpu_damage =
+                wui_tk_damage_is_all(&app->scene_damage) ? NULL : &app->scene_damage;
+#endif
             uint64_t begin = wui_tk_time_now_ns();
             status = present(app, &scene, &geometry, clear, (uint32_t)now);
             app->info.render_ms = (double)(wui_tk_time_now_ns() - begin) / 1e6;
+#ifdef WUI_TK_APP_PRESENT_HOOKS
+            app->window.cpu_damage = NULL;
+#endif
+            if (status == WUI_TK_OK) {
+                app->presented_once = true;
+            } else {
+                /* The compositor still shows an older frame than the scene that the tracker saw. */
+                wui_tk_damage_tracker_reset(&app->scene_tracker);
+            }
             if (status == WUI_TK_ERR_IO && app->window.retry_frame) {
                 /* A drawable can be temporarily unavailable during a resize. */
                 uint64_t retry = time_ms() + 16u;
@@ -1001,9 +1050,7 @@ static wui_tk_status run_loop(wui_tk_app *app, const wui_tk_app_desc *desc) {
                  * next scene can match this one, whose text lacks the dropped glyphs, so the
                  * next frame repaints every pixel. */
                 atomic_store_explicit(&app->redraw, true, memory_order_release);
-#ifdef WUI_TK_APP_PRESENT_HOOKS
-                wui_tk_damage_tracker_reset(&app->cpu_tracker);
-#endif
+                wui_tk_damage_tracker_reset(&app->scene_tracker);
             }
             status = pump(app, 0);
         } else {

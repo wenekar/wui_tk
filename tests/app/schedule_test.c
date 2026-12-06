@@ -46,6 +46,14 @@ typedef enum fake_mode {
     MODE_DAMAGE_TRIGGERS,
     /* Exercises UI-thread task posts and timers while the window is suspended. */
     MODE_TASKS,
+    /* Exercises idle pointer motion, cursor decoupling, duplicate-resize guard,
+     * and empty-damage present skip on CPU. */
+    MODE_IDLE_HOVER_AND_CURSOR,
+#ifdef WUI_TK_ENABLE_CELL_GRID
+    /* Exercises idle pointer motion, cursor decoupling, and empty-damage present
+     * skip on the GPU presentation path. */
+    MODE_GPU_EMPTY_DAMAGE,
+#endif
 } fake_mode;
 
 typedef struct fake_frame {
@@ -94,6 +102,21 @@ typedef struct fake_host {
     uint64_t cpu_image_gen;
     bool trigger_full[20];
     bool saw_atlas_overflow;
+    /* MODE_IDLE_HOVER_AND_CURSOR and MODE_GPU_EMPTY_DAMAGE state. */
+    wui_tk_app *app;
+    wui_tk_label *plain_a;
+    wui_tk_label *plain_b;
+    wui_tk_widget *empty_box;
+    wui_tk_input *input;
+    wui_tk_label *sel_label;
+    wui_tk_button *button;
+    wui_tk_cursor last_cursor;
+    unsigned script_stage;
+    unsigned root_prepares;
+    unsigned prepares_after_dispatch;
+    uint64_t tick_frame_index;
+    unsigned gpu_presents;
+    bool idle_done;
 } fake_host;
 
 static fake_host g_host;
@@ -169,8 +192,131 @@ static void fake_inject(fake_host *h) {
     h->event_at = 0u;
 }
 
+static void dispatch_fake_motion(wui_tk_surface *surface, int32_t x, int32_t y, uint64_t t) {
+    wui_tk_ui_event ev = wui_tk_ui_event_pointer((wui_tk_pointer_event){
+        .kind = WUI_TK_POINTER_MOTION,
+        .pos = wui_tk_vec2i_make(x, y),
+    }, t);
+    (void)wui_tk_surface_dispatch(surface, &ev);
+}
+
+static void dispatch_fake_leave(wui_tk_surface *surface, uint64_t t) {
+    wui_tk_ui_event ev = wui_tk_ui_event_pointer((wui_tk_pointer_event){
+        .kind = WUI_TK_POINTER_LEAVE,
+    }, t);
+    (void)wui_tk_surface_dispatch(surface, &ev);
+}
+
+static void advance_idle_script(fake_host *h) {
+    wui_tk_surface *ui = h->window->ui;
+    bool gpu = false;
+#ifdef WUI_TK_ENABLE_CELL_GRID
+    gpu = (h->mode == MODE_GPU_EMPTY_DAMAGE);
+#endif
+    unsigned presents = gpu ? h->gpu_presents : h->presents;
+    wui_tk_app_info info = {0};
+    wui_tk_app_get_info(h->app, &info);
+
+    wui_tk_rect2i ba = wui_tk_widget_bounds(wui_tk_label_widget(h->plain_a));
+    wui_tk_rect2i bb = wui_tk_widget_bounds(wui_tk_label_widget(h->plain_b));
+    wui_tk_rect2i be = wui_tk_widget_bounds(h->empty_box);
+    wui_tk_rect2i bi = wui_tk_widget_bounds(wui_tk_input_widget(h->input));
+    wui_tk_rect2i bs = wui_tk_widget_bounds(wui_tk_label_widget(h->sel_label));
+    wui_tk_rect2i bbtn = wui_tk_widget_bounds(wui_tk_button_widget(h->button));
+
+    switch (h->script_stage++) {
+    case 0u: {
+        assert(presents == 1u && info.frame_index == 1u);
+        assert(ba.width >= 200);
+        int32_t ya = ba.y + ba.height / 2;
+        int32_t yb = bb.y + bb.height / 2;
+        int32_t ye = be.y + be.height / 2;
+        for (int i = 0; i < 20; i++) {
+            dispatch_fake_motion(ui, ba.x + 4 + (i % 16), ya, (uint64_t)(i + 1));
+        }
+        for (int i = 0; i < 20; i++) {
+            dispatch_fake_motion(ui, ba.x + ba.width - 10 - (i % 16), ya, (uint64_t)(30 + i));
+        }
+        for (int i = 0; i < 20; i++) {
+            dispatch_fake_motion(ui, ba.x + 8, (i & 1) ? yb : ya, (uint64_t)(60 + i));
+        }
+        for (int i = 0; i < 20; i++) {
+            dispatch_fake_motion(ui, be.x + 8 + (i % 10), (i & 1) ? ye : ya, (uint64_t)(90 + i));
+        }
+        dispatch_fake_leave(ui, 120u);
+        break;
+    }
+    case 1u:
+        assert(presents == 1u && info.frame_index == 1u);
+        dispatch_fake_motion(ui, bi.x + bi.width / 2, bi.y + bi.height / 2, 130u);
+        break;
+    case 2u:
+        assert(presents == 1u && info.frame_index == 1u);
+        assert(h->last_cursor == WUI_TK_CURSOR_TEXT_INPUT);
+        dispatch_fake_motion(ui, ba.x + 8, ba.y + ba.height / 2, 140u);
+        break;
+    case 3u:
+        assert(presents == 1u && info.frame_index == 1u);
+        assert(h->last_cursor == WUI_TK_CURSOR_ARROW);
+        dispatch_fake_motion(ui, bs.x + bs.width / 2, bs.y + bs.height / 2, 150u);
+        break;
+    case 4u:
+        assert(presents == 1u && info.frame_index == 1u);
+        assert(h->last_cursor == WUI_TK_CURSOR_TEXT_INPUT);
+        /* Empty-damage UI frame request #1 must skip present() and keep frame_index. */
+        wui_tk_surface_request_frame(ui);
+        break;
+    case 5u:
+        assert(presents == 1u && info.frame_index == 1u);
+        /* Empty-damage UI frame request #2 must also skip present(). */
+        wui_tk_surface_request_frame(ui);
+        break;
+    case 6u:
+        assert(presents == 1u && info.frame_index == 1u);
+        dispatch_fake_motion(ui, bbtn.x + bbtn.width / 2, bbtn.y + bbtn.height / 2, 160u);
+        h->prepares_after_dispatch = h->root_prepares;
+        break;
+    case 7u:
+        assert(presents == 2u && info.frame_index == 2u);
+        /* The UI-driven hover frame must report frame_index == 2 during tick(). */
+        assert(h->tick_frame_index == 2u);
+        /* Unchanged viewport skips redundant wui_tk_surface_resize(), so build_scene()
+         * runs prepare() once rather than twice. */
+        assert(h->root_prepares == h->prepares_after_dispatch + 1u);
+        /* Explicit wui_tk_app_request_frame() forces a present even with empty damage. */
+        wui_tk_app_request_frame(h->app);
+        break;
+    case 8u:
+        assert(presents == 3u && info.frame_index == 3u);
+        assert(h->tick_frame_index == 3u);
+        h->idle_done = true;
+        wui_tk_app_request_quit(h->app);
+        break;
+    default:
+        wui_tk_app_request_quit(h->app);
+        break;
+    }
+}
+
 static wui_tk_status fake_pump(wui_tk_app_window *window, int timeout_ms) {
     fake_host *h = window->state;
+    bool idle_mode = (h->mode == MODE_IDLE_HOVER_AND_CURSOR);
+#ifdef WUI_TK_ENABLE_CELL_GRID
+    idle_mode = idle_mode || (h->mode == MODE_GPU_EMPTY_DAMAGE);
+#endif
+    if (idle_mode) {
+        for (unsigned i = 0u; i < h->count; i++) {
+            if (!h->frames[i].reported) {
+                deliver(h, &h->frames[i], false);
+            }
+        }
+        if (timeout_ms > 0) {
+            sleep_until(now_ns() + (uint64_t)timeout_ms * MS);
+            return WUI_TK_OK;
+        }
+        advance_idle_script(h);
+        return WUI_TK_OK;
+    }
     uint64_t now = now_ns();
     uint64_t until = timeout_ms < 0 ? UINT64_MAX : now + (uint64_t)timeout_ms * MS;
     for (unsigned i = 0u; i < h->count; i++) {
@@ -208,8 +354,12 @@ static wui_tk_app_geometry fake_geometry(wui_tk_app_window *window) {
     if (h->mode == MODE_DAMAGE_TRIGGERS) {
         return (wui_tk_app_geometry){ .size = h->geom_size, .pixels = h->geom_pixels };
     }
-    wui_tk_vec2i size = h->mode == MODE_DAMAGE ? (wui_tk_vec2i){ DAMAGE_W, DAMAGE_H }
-                                               : (wui_tk_vec2i){ 64, 48 };
+    bool large = h->mode == MODE_DAMAGE || h->mode == MODE_IDLE_HOVER_AND_CURSOR;
+#ifdef WUI_TK_ENABLE_CELL_GRID
+    large = large || h->mode == MODE_GPU_EMPTY_DAMAGE;
+#endif
+    wui_tk_vec2i size = large ? (wui_tk_vec2i){ DAMAGE_W, DAMAGE_H }
+                              : (wui_tk_vec2i){ 64, 48 };
     return (wui_tk_app_geometry){ .size = size, .pixels = size, .suspended = h->mode == MODE_TASKS };
 }
 
@@ -309,8 +459,10 @@ static bool check_damage(fake_host *h, const wui_tk_scene *scene, wui_tk_color c
 }
 
 static void fake_cursor(wui_tk_app_window *window, wui_tk_cursor cursor) {
-    (void)window;
-    (void)cursor;
+    fake_host *h = window->state;
+    if (h) {
+        h->last_cursor = cursor;
+    }
 }
 
 static uint64_t fake_interval(wui_tk_app_window *window) {
@@ -355,6 +507,9 @@ static wui_tk_status fake_present(wui_tk_app_window *window, const wui_tk_scene 
             h->geom_size = wui_tk_vec2i_make(150, 100);
             h->geom_pixels = wui_tk_vec2i_make(300, 200);
         }
+    }
+    if (h->mode == MODE_IDLE_HOVER_AND_CURSOR) {
+        ++h->presents;
     }
     const wui_tk_gpu_present_hook *hook = window->cpu_present;
     assert(hook && h->count < MAX_FRAMES);
@@ -409,6 +564,21 @@ static wui_tk_status fake_present(wui_tk_app_window *window, const wui_tk_scene 
     return WUI_TK_OK;
 }
 
+#ifdef WUI_TK_ENABLE_CELL_GRID
+static wui_tk_grid_result fake_present_gpu(
+    wui_tk_app_window *window,
+    wui_tk_framebuffer_history *history,
+    const wui_tk_grid_frame *frame,
+    const wui_tk_app_geometry *geometry) {
+    (void)history;
+    (void)frame;
+    (void)geometry;
+    fake_host *h = window->state;
+    ++h->gpu_presents;
+    return (wui_tk_grid_result){ .presented = true };
+}
+#endif
+
 static const wui_tk_app_window_ops fake_ops = {
     .open = fake_open,
     .close = fake_close,
@@ -418,6 +588,9 @@ static const wui_tk_app_window_ops fake_ops = {
     .cursor = fake_cursor,
     .frame_interval_ns = fake_interval,
     .present_cpu = fake_present,
+#ifdef WUI_TK_ENABLE_CELL_GRID
+    .present_gpu = fake_present_gpu,
+#endif
 };
 
 static uint64_t schedule_tick(wui_tk_widget *root, uint64_t now_ms) {
@@ -729,6 +902,69 @@ static void invalid_app_css_test(void) {
     assert(errors == 1u && !g_host.window && wui_tk_widget_is_destroyed(&root));
 }
 
+static void idle_start(wui_tk_app *app, void *userdata) {
+    fake_host *h = userdata;
+    h->app = app;
+}
+
+static void idle_prepare(wui_tk_widget *widget) {
+    fake_host *h = widget->userdata;
+    if (h) {
+        ++h->root_prepares;
+    }
+}
+
+static uint64_t idle_tick(wui_tk_widget *widget, uint64_t now_ms) {
+    (void)now_ms;
+    fake_host *h = widget->userdata;
+    if (h) {
+        wui_tk_app_info info = {0};
+        wui_tk_app_get_info(h->app, &info);
+        h->tick_frame_index = info.frame_index;
+    }
+    return 0u;
+}
+
+static void run_idle_hover_and_cursor_test(wui_tk_app_renderer renderer, fake_mode mode) {
+    static const wui_tk_widget_ops ops = {
+        .name = "IdleHoverRoot",
+        .prepare = idle_prepare,
+        .tick = idle_tick,
+    };
+    memset(&g_host, 0, sizeof(g_host));
+    g_host.mode = mode;
+
+    wui_tk_widget root;
+    wui_tk_widget_init(&root, &ops, &g_host);
+    wui_tk_widget *col = wui_tk_column_new(&root);
+    assert(col);
+    assert(wui_tk_widget_set_class(col, "stretch-col") == WUI_TK_OK);
+    wui_tk_widget_set_fixed_size(col, wui_tk_vec2i_make(DAMAGE_W, DAMAGE_H));
+
+    g_host.plain_a = wui_tk_label_new(col, "Alpha");
+    g_host.plain_b = wui_tk_label_new(col, "Beta");
+    g_host.empty_box = wui_tk_column_new(col);
+    g_host.input = wui_tk_input_new(col, "");
+    g_host.sel_label = wui_tk_label_new(col, "Selectable");
+    g_host.button = wui_tk_button_new(col, "Press");
+    assert(g_host.plain_a && g_host.plain_b && g_host.empty_box &&
+           g_host.input && g_host.sel_label && g_host.button);
+    wui_tk_widget_set_fixed_size(g_host.empty_box, wui_tk_vec2i_make(DAMAGE_W, 20));
+    wui_tk_widget_set_fixed_size(wui_tk_input_widget(g_host.input), wui_tk_vec2i_make(160, 24));
+    wui_tk_label_set_selectable(g_host.sel_label, true);
+    wui_tk_widget_set_fixed_size(wui_tk_button_widget(g_host.button), wui_tk_vec2i_make(120, 24));
+
+    assert(wui_tk_app_run(&(wui_tk_app_desc){
+        .title = "Idle hover and empty damage",
+        .root = &root,
+        .renderer = renderer,
+        .css = ".stretch-col { align-items: stretch; }",
+        .start = idle_start,
+        .userdata = &g_host,
+    }) == WUI_TK_OK);
+    assert(g_host.idle_done);
+}
+
 int main(void) {
     wui_tk_app_set_test_window_ops(&fake_ops);
     wui_tk_status status = run_mode(MODE_LATE_REPORTS, 44u * MS);
@@ -748,6 +984,10 @@ int main(void) {
     test_damage_triggers();
     run_tasks_while_suspended();
     invalid_app_css_test();
+    run_idle_hover_and_cursor_test(WUI_TK_APP_RENDERER_CPU, MODE_IDLE_HOVER_AND_CURSOR);
+#ifdef WUI_TK_ENABLE_CELL_GRID
+    run_idle_hover_and_cursor_test(WUI_TK_APP_RENDERER_VULKAN, MODE_GPU_EMPTY_DAMAGE);
+#endif
     wui_tk_app_set_test_window_ops(NULL);
     return 0;
 }

@@ -308,7 +308,9 @@ static void sdl3_app_event(wui_tk_app_window *window, const SDL_Event *event) {
          * and a drawable worker wake must not schedule another frame. */
         return;
     }
-    if (event->type >= SDL_EVENT_WINDOW_FIRST && event->type <= SDL_EVENT_WINDOW_LAST) {
+    if (event->type >= SDL_EVENT_WINDOW_FIRST && event->type <= SDL_EVENT_WINDOW_LAST &&
+        event->type != SDL_EVENT_WINDOW_MOUSE_ENTER &&
+        event->type != SDL_EVENT_WINDOW_MOUSE_LEAVE) {
         window->changed = true;
     }
     if (event->type == SDL_EVENT_WINDOW_RESIZED || event->type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) {

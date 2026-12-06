@@ -605,6 +605,7 @@ ui_unit_tests = [
     ['wui_tk_ui_style_context', 'ui/style_context_test.c'],
     ['wui_tk_ui_paint', 'ui/paint_test.c'],
     ['wui_tk_ui_transition', 'ui/transition_test.c'],
+    ['wui_tk_ui_hover_damage', 'ui/hover_damage_test.c'],
     ['wui_tk_ui_typed_widgets', 'ui/typed_widgets_test.c'],
     ['wui_tk_ui_core_contract', 'ui/core_contract_test.c'],
     ['wui_tk_ui_model_contract', 'ui/model_contract_test.c'],

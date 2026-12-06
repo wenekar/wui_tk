@@ -180,6 +180,9 @@ static bool palette_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
         return false;
     }
     const wui_tk_pointer_event *ptr = &event->data.pointer;
+    if (ptr->kind == WUI_TK_POINTER_MOTION || ptr->kind == WUI_TK_POINTER_LEAVE) {
+        return false;
+    }
     if (wui_tk_pointer_is_button_press(ptr) &&
         !wui_tk_rect2i_contains(widget->bounds, ptr->pos)) {
         wui_tk_cmd_palette_close(p);

@@ -328,40 +328,45 @@ static void measure_and_layout(wui_tk_surface *surface) {
     measure_overlays(surface);
 }
 
-static bool sync_state_pseudo(wui_tk_surface *surface, wui_tk_widget *widget) {
+static bool sync_widget_state_pseudo(wui_tk_surface *surface, wui_tk_widget *widget) {
     if (!widget || widget->impl.destroyed) {
         return false;
     }
     unsigned current = widget->impl.style_pseudo;
     unsigned own = current & ~(unsigned)widget->impl.style_pseudo_auto;
     unsigned bits = 0u;
-    /* The stylesheet syntax has no :not(), so a :hover rule cannot exclude
-       disabled controls; a disabled widget therefore never takes the hover
-       state from the pointer. */
-    if (surface->impl.hovered && (own & WUI_TK_CSS_PSEUDO_DISABLED) == 0u &&
-        !wui_tk_widget_is_disabled(widget) &&
-        wui_tk_widget_is_ancestor(widget, surface->impl.hovered)) {
-        bits |= WUI_TK_CSS_PSEUDO_HOVER;
-    }
-    if (surface->impl.focused && wui_tk_widget_is_ancestor(widget, surface->impl.focused)) {
-        bits |= WUI_TK_CSS_PSEUDO_FOCUS;
-    }
-    if (wui_tk_widget_focus_visible(widget)) {
-        bits |= WUI_TK_CSS_PSEUDO_FOCUS_VISIBLE;
+    if (widget->impl.surface == surface) {
+        /* The stylesheet syntax has no :not(), so a :hover rule cannot exclude
+           disabled controls; a disabled widget therefore never takes the hover
+           state from the pointer. */
+        if (surface->impl.hovered && (own & WUI_TK_CSS_PSEUDO_DISABLED) == 0u &&
+            !wui_tk_widget_is_disabled(widget) &&
+            wui_tk_widget_is_ancestor(widget, surface->impl.hovered)) {
+            bits |= WUI_TK_CSS_PSEUDO_HOVER;
+        }
+        if (surface->impl.focused && wui_tk_widget_is_ancestor(widget, surface->impl.focused)) {
+            bits |= WUI_TK_CSS_PSEUDO_FOCUS;
+        }
+        if (wui_tk_widget_focus_visible(widget)) {
+            bits |= WUI_TK_CSS_PSEUDO_FOCUS_VISIBLE;
+        }
     }
     unsigned next = own | bits;
     widget->impl.style_pseudo_auto = (uint16_t)bits;
-    bool changed = false;
-    if (next != current) {
-        wui_tk_widget_set_style_pseudo(widget, next);
-        changed = true;
+    if (next == current) {
+        return false;
     }
-    for (wui_tk_widget *c = widget->first_child; c; c = c->next_sibling) {
-        if (sync_state_pseudo(surface, c)) {
-            changed = true;
-        }
+    wui_tk_widget_set_style_pseudo(widget, next);
+    return !widget->impl.style_valid;
+}
+
+void wui_tk_surface_sync_pseudo_chain(wui_tk_surface *surface, wui_tk_widget *leaf) {
+    if (!surface) {
+        return;
     }
-    return changed;
+    for (wui_tk_widget *w = leaf; w; w = w->parent) {
+        (void)sync_widget_state_pseudo(surface, w);
+    }
 }
 
 static bool subtree_needs_style_apply(
@@ -370,18 +375,35 @@ static bool subtree_needs_style_apply(
     if (!root) {
         return false;
     }
-    uint64_t generation = ctx ? ctx->generation : 0u;
+    uint64_t generation = wui_tk_style_context_generation(ctx);
     return !root->impl.style_valid ||
            root->impl.style_generation != generation ||
            (root->impl.invalidation & WUI_TK_WIDGET_INVALIDATE_SUBTREE_STYLE) != 0u;
 }
 
+static void apply_dirty_styles(wui_tk_surface *surface) {
+    if (surface->impl.root &&
+        subtree_needs_style_apply(&surface->impl.style, surface->impl.root)) {
+        wui_tk_style_context_apply(&surface->impl.style, surface->impl.root);
+    }
+    for (size_t i = 0u; i < surface->impl.overlay_count; i++) {
+        wui_tk_widget *overlay = surface->impl.overlays[i];
+        if (overlay && !overlay->impl.destroyed &&
+            subtree_needs_style_apply(&surface->impl.style, overlay)) {
+            wui_tk_style_context_apply(&surface->impl.style, overlay);
+        }
+    }
+}
+
 static void animate_styles(wui_tk_surface *surface) {
     uint64_t previous = surface->impl.anim_deadline;
     uint64_t next = 0u;
+    /* Sync only the active hovered and focused ancestor chains rather than
+       walking the entire tree; state transitions already clear retired chains. */
+    wui_tk_surface_sync_pseudo_chain(surface, surface->impl.hovered);
+    wui_tk_surface_sync_pseudo_chain(surface, surface->impl.focused);
     if (surface->impl.root) {
-        bool dirty = sync_state_pseudo(surface, surface->impl.root);
-        if (dirty || subtree_needs_style_apply(&surface->impl.style, surface->impl.root)) {
+        if (subtree_needs_style_apply(&surface->impl.style, surface->impl.root)) {
             wui_tk_style_context_apply(&surface->impl.style, surface->impl.root);
         }
         next = wui_tk_widget_animate_style(surface->impl.root, surface->impl.now_ms);
@@ -391,8 +413,7 @@ static void animate_styles(wui_tk_surface *surface) {
         if (!overlay || overlay->impl.destroyed) {
             continue;
         }
-        bool dirty = sync_state_pseudo(surface, overlay);
-        if (dirty || subtree_needs_style_apply(&surface->impl.style, overlay)) {
+        if (subtree_needs_style_apply(&surface->impl.style, overlay)) {
             wui_tk_style_context_apply(&surface->impl.style, overlay);
         }
         uint64_t child = wui_tk_widget_animate_style(overlay, surface->impl.now_ms);
@@ -634,6 +655,7 @@ static bool destroying(const wui_tk_widget *widget, const wui_tk_widget *subtree
 }
 
 void wui_tk_surface_forget(wui_tk_surface *surface, wui_tk_widget *subtree) {
+    wui_tk_widget_storage_enter();
     drop_overlays_in(surface, subtree);
     wui_tk_widget *captured = surface->impl.captured;
     if (captured && wui_tk_widget_is_ancestor(subtree, captured)) {
@@ -642,6 +664,8 @@ void wui_tk_surface_forget(wui_tk_surface *surface, wui_tk_widget *subtree) {
     wui_tk_widget *hovered = surface->impl.hovered;
     if (hovered && wui_tk_widget_is_ancestor(subtree, hovered)) {
         surface->impl.hovered = NULL;
+        /* Sync before send_leave() while hovered is guaranteed live. */
+        wui_tk_surface_sync_pseudo_chain(surface, hovered);
         if (!destroying(hovered, subtree)) {
             send_leave(hovered);
         }
@@ -668,6 +692,8 @@ void wui_tk_surface_forget(wui_tk_surface *surface, wui_tk_widget *subtree) {
             break;
         }
         surface->impl.focused = NULL;
+        /* Sync before send() while focused is guaranteed live. */
+        wui_tk_surface_sync_pseudo_chain(surface, focused);
         send(focused, wui_tk_ui_event_focus(false, 0u));
     }
     wui_tk_widget **refs[] = {
@@ -679,7 +705,11 @@ void wui_tk_surface_forget(wui_tk_surface *surface, wui_tk_widget *subtree) {
     };
     for (size_t i = 0u; i < sizeof(refs) / sizeof(refs[0]); i++) {
         if (*refs[i] && wui_tk_widget_is_ancestor(subtree, *refs[i])) {
+            wui_tk_widget *old = *refs[i];
             *refs[i] = NULL;
+            if (refs[i] == &surface->impl.focused || refs[i] == &surface->impl.hovered) {
+                wui_tk_surface_sync_pseudo_chain(surface, old);
+            }
         }
     }
     if (!surface->impl.last_press_widget) {
@@ -691,6 +721,7 @@ void wui_tk_surface_forget(wui_tk_surface *surface, wui_tk_widget *subtree) {
             frame->focus = NULL;
         }
     }
+    wui_tk_widget_storage_leave();
 }
 
 static wui_tk_widget *first_focusable(wui_tk_widget *root) {
@@ -820,6 +851,7 @@ void wui_tk_surface_sync_modal(wui_tk_surface *surface) {
         wui_tk_widget *hovered = surface->impl.hovered;
         if (hovered && !wui_tk_widget_is_ancestor(modal, hovered)) {
             surface->impl.hovered = NULL;
+            wui_tk_surface_sync_pseudo_chain(surface, hovered);
             send_leave(hovered);
         }
     } else {
@@ -860,13 +892,17 @@ bool wui_tk_surface_has_modal(const wui_tk_surface *surface) {
 
 static void drop_retired(wui_tk_surface *surface) {
     if (surface->impl.focused && wui_tk_widget_stale(surface, surface->impl.focused)) {
+        wui_tk_widget *focused = surface->impl.focused;
         surface->impl.focused = NULL;
+        wui_tk_surface_sync_pseudo_chain(surface, focused);
     }
     if (surface->impl.captured && wui_tk_widget_stale(surface, surface->impl.captured)) {
         surface->impl.captured = NULL;
     }
     if (surface->impl.hovered && wui_tk_widget_stale(surface, surface->impl.hovered)) {
+        wui_tk_widget *hovered = surface->impl.hovered;
         surface->impl.hovered = NULL;
+        wui_tk_surface_sync_pseudo_chain(surface, hovered);
     }
     if (surface->impl.last_press_widget &&
         wui_tk_widget_stale(surface, surface->impl.last_press_widget)) {
@@ -954,6 +990,7 @@ static void set_pointer_modality(wui_tk_surface *surface, bool pointer) {
     }
     surface->impl.pointer_modality = pointer;
     if (surface->impl.focused) {
+        wui_tk_surface_sync_pseudo_chain(surface, surface->impl.focused);
         wui_tk_widget_invalidate_flags(surface->impl.focused, WUI_TK_WIDGET_INVALIDATE_PAINT);
         wui_tk_surface_request_frame(surface);
     }
@@ -1028,16 +1065,23 @@ static bool dispatch_pointer(wui_tk_surface *surface, const wui_tk_ui_event *eve
             ? surface->impl.captured
             : wui_tk_surface_hit_test(surface, pe->pos);
     }
+    bool hover_changed = false;
     if (pe->kind == WUI_TK_POINTER_MOTION || pe->kind == WUI_TK_POINTER_LEAVE) {
         wui_tk_widget *previous = surface->impl.hovered;
-        surface->impl.hovered = NULL;
-        if (previous && previous != target) {
-            wui_tk_ui_event out = *event;
-            out.data.pointer.kind = WUI_TK_POINTER_LEAVE;
-            send(previous, out);
-        }
-        if (target && !wui_tk_widget_stale(surface, target)) {
-            surface->impl.hovered = target;
+        if (previous != target) {
+            hover_changed = true;
+            surface->impl.hovered = NULL;
+            if (previous) {
+                /* Sync the departing chain before send() while previous is live;
+                   a caller-owned widget might destroy and free itself inside LEAVE. */
+                wui_tk_surface_sync_pseudo_chain(surface, previous);
+                wui_tk_ui_event out = *event;
+                out.data.pointer.kind = WUI_TK_POINTER_LEAVE;
+                send(previous, out);
+            }
+            if (target && !wui_tk_widget_stale(surface, target)) {
+                surface->impl.hovered = target;
+            }
         }
     }
     wui_tk_ui_event dispatched = *event;
@@ -1050,11 +1094,25 @@ static bool dispatch_pointer(wui_tk_surface *surface, const wui_tk_ui_event *eve
         surface->impl.last_press_widget = live;
         surface->impl.last_press_button = pe->button;
     }
-    bool handled = target && !wui_tk_widget_stale(surface, target) &&
-                   wui_tk_widget_bubble(target, &dispatched);
+    bool handled = false;
+    if (target && !wui_tk_widget_stale(surface, target)) {
+        /* Stop pointer bubbling at the active modal so parent-attached modals
+           isolate background widgets even when motion/leave handlers return false. */
+        wui_tk_widget *modal = surface_modal(surface);
+        wui_tk_widget *stop = (modal && wui_tk_widget_is_ancestor(modal, target)) ? modal : NULL;
+        handled = wui_tk_widget_bubble_to(target, stop, &dispatched);
+    }
     if (pe->kind == WUI_TK_POINTER_PRESS && !handled) {
         surface->impl.last_press_widget = NULL;
         surface->impl.last_press_button = pe->button;
+    }
+    if (hover_changed) {
+        /* Sync only surface->impl.hovered (cleared by forget() if destroyed or
+           detached during callbacks) and apply any resulting style updates. */
+        if (surface->impl.hovered) {
+            wui_tk_surface_sync_pseudo_chain(surface, surface->impl.hovered);
+        }
+        apply_dirty_styles(surface);
     }
     return handled;
 }
@@ -1219,7 +1277,10 @@ bool wui_tk_surface_dispatch(wui_tk_surface *surface, const wui_tk_ui_event *raw
         wui_tk_surface_sync_modal(surface);
     }
     surface->impl.busy = false;
-    if (handled && !keyboard_path(event->kind)) {
+    bool passive_pointer = event->kind == WUI_TK_EVENT_POINTER &&
+                           (event->data.pointer.kind == WUI_TK_POINTER_MOTION ||
+                            event->data.pointer.kind == WUI_TK_POINTER_LEAVE);
+    if (handled && !keyboard_path(event->kind) && !passive_pointer) {
         wui_tk_surface_request_frame(surface);
     }
     end_surface_work(surface);
@@ -1282,19 +1343,28 @@ void wui_tk_surface_focus(wui_tk_surface *surface, wui_tk_widget *widget) {
         return;
     }
     wui_tk_surface_request_frame(surface);
+    wui_tk_widget_storage_enter();
     wui_tk_widget *previous = surface->impl.focused;
     surface->impl.focused = NULL;
+    /* Sync before send() while previous is live; a caller-owned widget might
+       destroy and free itself inside FOCUS_OUT. */
+    wui_tk_surface_sync_pseudo_chain(surface, previous);
     send(previous, wui_tk_ui_event_focus(false, 0u));
     if (surface->impl.focused) {
+        wui_tk_widget_storage_leave();
         return;
     }
     if (widget && (wui_tk_widget_stale(surface, widget) || wui_tk_widget_is_disabled(widget))) {
         widget = NULL;
     }
     surface->impl.focused = widget;
+    wui_tk_surface_sync_pseudo_chain(surface, surface->impl.focused);
     send(widget, wui_tk_ui_event_focus(true, 0u));
     if (widget && surface->impl.focused == widget && wui_tk_widget_stale(surface, widget)) {
         surface->impl.focused = NULL;
+    }
+    if (surface->impl.focused) {
+        wui_tk_surface_sync_pseudo_chain(surface, surface->impl.focused);
     }
     if (widget && surface->impl.focused == widget) {
         for (wui_tk_widget *parent = widget->parent; parent; parent = parent->parent) {
@@ -1303,6 +1373,7 @@ void wui_tk_surface_focus(wui_tk_surface *surface, wui_tk_widget *widget) {
             }
         }
     }
+    wui_tk_widget_storage_leave();
 }
 
 wui_tk_widget *wui_tk_surface_focused(const wui_tk_surface *surface) {

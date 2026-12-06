@@ -53,6 +53,7 @@ typedef struct wui_tk_label_state {
     uint8_t wrap;
     uint8_t align;
     bool selectable;
+    bool link_hovered;
 } wui_tk_label_state;
 
 struct wui_tk_label {

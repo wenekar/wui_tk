@@ -237,13 +237,17 @@ static void toggle_paint(const wui_tk_widget *widget, wui_tk_paint_context *pain
         style, fg, wui_tk_str_from(label, len));
 }
 
-static void toggle_sync(wui_tk_toggle *toggle) {
-    unsigned pseudo = 0u;
+static void toggle_sync_pseudo(wui_tk_toggle *toggle) {
+    unsigned pseudo = toggle->widget.impl.style_pseudo & WUI_TK_CSS_PSEUDO_FOCUS_VISIBLE;
     if ((toggle->state.flags & TOGGLE_HOVERED) != 0u) pseudo |= WUI_TK_CSS_PSEUDO_HOVER;
     if ((toggle->state.flags & (TOGGLE_PRESSED | TOGGLE_ENTER_PRESSED | TOGGLE_SPACE_PRESSED)) != 0u) pseudo |= WUI_TK_CSS_PSEUDO_ACTIVE;
     if (toggle->state.focused) pseudo |= WUI_TK_CSS_PSEUDO_FOCUS;
     if (toggle->state.checked) pseudo |= WUI_TK_CSS_PSEUDO_CHECKED;
     wui_tk_widget_set_style_pseudo(&toggle->widget, pseudo);
+}
+
+static void toggle_sync(wui_tk_toggle *toggle) {
+    toggle_sync_pseudo(toggle);
     wui_tk_widget_invalidate_flags(&toggle->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
 }
 
@@ -324,12 +328,15 @@ static bool toggle_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
         toggle->state.flags = hovered
             ? (toggle->state.flags | TOGGLE_HOVERED)
             : (toggle->state.flags & ~TOGGLE_HOVERED);
-        toggle_sync(toggle);
+        toggle_sync_pseudo(toggle);
         return false;
     }
     case WUI_TK_POINTER_LEAVE:
+        if ((toggle->state.flags & TOGGLE_HOVERED) == 0u) {
+            return false;
+        }
         toggle->state.flags &= ~TOGGLE_HOVERED;
-        toggle_sync(toggle);
+        toggle_sync_pseudo(toggle);
         return false;
     case WUI_TK_POINTER_PRESS:
         if (!inside || pointer->button != 0u) {

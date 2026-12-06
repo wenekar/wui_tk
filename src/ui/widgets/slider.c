@@ -136,12 +136,16 @@ static void slider_paint(const wui_tk_widget *widget, wui_tk_paint_context *pain
     }
 }
 
-static void slider_sync(wui_tk_slider *slider) {
-    unsigned pseudo = 0u;
+static void slider_sync_pseudo(wui_tk_slider *slider) {
+    unsigned pseudo = slider->widget.impl.style_pseudo & WUI_TK_CSS_PSEUDO_FOCUS_VISIBLE;
     if ((slider->state.flags & SLIDER_HOVERED) != 0u) pseudo |= WUI_TK_CSS_PSEUDO_HOVER;
     if ((slider->state.flags & SLIDER_PRESSED) != 0u) pseudo |= WUI_TK_CSS_PSEUDO_ACTIVE;
     if (slider->state.focused) pseudo |= WUI_TK_CSS_PSEUDO_FOCUS;
     wui_tk_widget_set_style_pseudo(&slider->widget, pseudo);
+}
+
+static void slider_sync(wui_tk_slider *slider) {
+    slider_sync_pseudo(slider);
     wui_tk_widget_invalidate_flags(&slider->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
 }
 
@@ -227,13 +231,19 @@ static bool slider_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
             slider_set_from_x(slider, pointer->pos.x);
             return true;
         }
+        if (inside == ((slider->state.flags & SLIDER_HOVERED) != 0u)) {
+            return false;
+        }
         if (inside) slider->state.flags |= SLIDER_HOVERED;
         else slider->state.flags &= ~SLIDER_HOVERED;
-        slider_sync(slider);
+        slider_sync_pseudo(slider);
         return false;
     case WUI_TK_POINTER_LEAVE:
+        if ((slider->state.flags & SLIDER_HOVERED) == 0u) {
+            return false;
+        }
         slider->state.flags &= ~SLIDER_HOVERED;
-        slider_sync(slider);
+        slider_sync_pseudo(slider);
         return false;
     case WUI_TK_POINTER_PRESS:
         if (!inside || pointer->button != 0u) {

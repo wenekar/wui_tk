@@ -25,7 +25,21 @@ typedef struct wui_tk_box_params {
  * resolution. Stored in the unused high bit of wui_tk_widget_impl.invalidation. */
 #define WUI_TK_WIDGET_INVALIDATE_SUBTREE_STYLE ((uint8_t)(1u << 7))
 
-/* Style & part-cache internal helpers (src/ui/style_context.c). */
+/* Style & part-cache internal helpers (src/ui/css.c, src/ui/style_context.c). */
+/* Returns true when sheet has any rule whose target part matches element and
+   tests at least one bit in pseudo_mask. */
+bool wui_tk_css_sheet_has_pseudo(
+    const wui_tk_css_sheet *sheet,
+    const wui_tk_css_element *element,
+    uint32_t pseudo_mask);
+/* Returns true when a and b match across every resolved CSS property field. */
+bool wui_tk_css_style_eq(const wui_tk_css_style *a, const wui_tk_css_style *b);
+/* Returns true when widget is a label whose active sub-parts observe any bit in
+   pseudo_mask under sheet. */
+bool wui_tk_label_observes_pseudo(
+    const struct wui_tk_widget *widget,
+    const wui_tk_css_sheet *sheet,
+    uint32_t pseudo_mask);
 const wui_tk_css_sheet *wui_tk_widget_sheet(const struct wui_tk_widget *widget);
 const wui_tk_css_style *wui_tk_widget_part_ptr(
     const struct wui_tk_widget *widget,
@@ -93,6 +107,7 @@ bool wui_tk_widget_append_scene(const struct wui_tk_widget *root, wui_tk_scene *
 void wui_tk_surface_forget(struct wui_tk_surface *surface, struct wui_tk_widget *subtree);
 bool wui_tk_surface_drop_overlay(struct wui_tk_surface *surface, struct wui_tk_widget *overlay);
 void wui_tk_surface_sync_modal(struct wui_tk_surface *surface);
+void wui_tk_surface_sync_pseudo_chain(struct wui_tk_surface *surface, struct wui_tk_widget *leaf);
 
 /* Layout & box internal helpers (src/ui/box.c, src/ui/layout.c). */
 static inline int64_t wui_tk_half_up(int64_t n) {

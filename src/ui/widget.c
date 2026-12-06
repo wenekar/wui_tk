@@ -183,8 +183,39 @@ wui_tk_surface *wui_tk_widget_surface(const wui_tk_widget *widget) {
     return widget ? widget->impl.surface : NULL;
 }
 
-static void identity_changed(wui_tk_widget *widget) {
+static void invalidate_subtree_style(wui_tk_widget *widget, bool reset_generation) {
     widget->impl.style_valid = false;
+    if (reset_generation) {
+        widget->impl.style_generation = 0u;
+    }
+    if (widget->first_child) {
+        widget->impl.invalidation |= WUI_TK_WIDGET_INVALIDATE_SUBTREE_STYLE;
+        for (wui_tk_widget *c = widget->first_child; c; c = c->next_sibling) {
+            invalidate_subtree_style(c, reset_generation);
+        }
+    }
+}
+
+static bool pseudo_affects_widget(const wui_tk_widget *widget, unsigned diff) {
+    if (!widget || diff == 0u) {
+        return false;
+    }
+    const wui_tk_css_sheet *sheet = wui_tk_widget_sheet(widget);
+    wui_tk_css_element element = {
+        .class_name = wui_tk_cstr(widget->impl.style_class),
+        .id_name = wui_tk_cstr(widget->impl.style_id),
+        .tag_name = wui_tk_cstr(widget->impl.style_tag),
+    };
+    if (wui_tk_css_sheet_has_pseudo(sheet, &element, (uint32_t)diff)) {
+        return true;
+    }
+    return wui_tk_label_observes_pseudo(widget, sheet, (uint32_t)diff);
+}
+
+static void identity_changed(wui_tk_widget *widget) {
+    /* Descendant selectors and style_changed hooks depend on ancestor identity,
+       so invalidate the entire subtree and force a fresh style pass. */
+    invalidate_subtree_style(widget, true);
     wui_tk_widget_mark_style_dirty(widget);
     wui_tk_widget_part_cache_stale_subtree(widget);
     wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_MEASURE);
@@ -322,10 +353,14 @@ void wui_tk_widget_set_style_pseudo(wui_tk_widget *widget, unsigned pseudo_flags
     if (!widget || widget->impl.style_pseudo == (uint16_t)pseudo_flags) {
         return;
     }
+    unsigned diff = (unsigned)widget->impl.style_pseudo ^ pseudo_flags;
     widget->impl.style_pseudo = (uint16_t)pseudo_flags;
-    widget->impl.style_valid = false;
-    wui_tk_widget_mark_style_dirty(widget);
-    wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+    if (!widget->impl.surface || !widget->impl.style_valid ||
+        pseudo_affects_widget(widget, diff)) {
+        widget->impl.style_valid = false;
+        wui_tk_widget_mark_style_dirty(widget);
+        wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+    }
 }
 
 unsigned wui_tk_widget_style_pseudo(const wui_tk_widget *widget) {
@@ -338,7 +373,9 @@ unsigned wui_tk_widget_style_pseudo(const wui_tk_widget *widget) {
 
 void wui_tk_widget_restyle(wui_tk_widget *widget) {
     if (widget) {
-        widget->impl.style_valid = false;
+        /* Explicit restyle requests reset style_generation so ops->style_changed
+           runs even when the resolved widget style matches the cached style. */
+        invalidate_subtree_style(widget, true);
         wui_tk_widget_mark_style_dirty(widget);
     }
 }
@@ -443,15 +480,22 @@ void wui_tk_widget_set_hidden(wui_tk_widget *widget, bool hidden) {
         return;
     }
     widget->impl.hidden = hidden;
-    widget->impl.style_valid = false;
+    if (hidden) {
+        widget->impl.style_valid = false;
+    } else {
+        /* Children are skipped while hidden and might have missed inherited updates. */
+        invalidate_subtree_style(widget, false);
+    }
     wui_tk_widget_mark_style_dirty(widget);
+    /* Invalidate before forget() because LEAVE/FOCUS_OUT callbacks might destroy
+       and free a caller-owned widget. */
+    wui_tk_widget_invalidate_flags(
+        widget->parent ? widget->parent : widget,
+        WUI_TK_WIDGET_INVALIDATE_MEASURE);
     wui_tk_surface *surface = widget->impl.surface;
     if (hidden && surface) {
         wui_tk_surface_forget(surface, widget);
     }
-    wui_tk_widget_invalidate_flags(
-        widget->parent ? widget->parent : widget,
-        WUI_TK_WIDGET_INVALIDATE_MEASURE);
     if (surface) {
         wui_tk_surface_sync_modal(surface);
     }
@@ -492,7 +536,8 @@ void wui_tk_widget_set_disabled(wui_tk_widget *widget, bool disabled) {
     }
     wui_tk_widget_storage_enter();
     widget->impl.disabled = disabled;
-    widget->impl.style_valid = false;
+    /* Descendants inherit the disabled state, so their :disabled rules must re-resolve. */
+    invalidate_subtree_style(widget, false);
     wui_tk_widget_mark_style_dirty(widget);
     wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
     wui_tk_surface *surface = widget->impl.surface;
@@ -681,6 +726,7 @@ bool wui_tk_widget_insert_child(
     child->parent = parent;
     link_child(parent, child, before);
     parent->impl.child_count++;
+    invalidate_subtree_style(child, true);
     wui_tk_widget_mark_style_dirty(child);
     wui_tk_widget_part_cache_stale_subtree(child);
 
@@ -733,6 +779,7 @@ bool wui_tk_widget_remove_child(wui_tk_widget *parent, wui_tk_widget *child) {
     wui_tk_widget_detach(child);
     wui_tk_widget_invalidate_flags(parent, WUI_TK_WIDGET_INVALIDATE_MEASURE);
     if (parent->impl.surface) {
+        wui_tk_surface_sync_pseudo_chain(parent->impl.surface, parent);
         wui_tk_surface_sync_modal(parent->impl.surface);
     }
     return true;
@@ -786,6 +833,7 @@ static void clear_surface(wui_tk_widget *widget, wui_tk_surface *origin) {
         widget->impl.surface = NULL;
     }
     widget->impl.style_valid = false;
+    widget->impl.style_generation = 0u;
     widget->impl.invalidation |= WUI_TK_WIDGET_INVALIDATE_SUBTREE_STYLE;
     wui_tk_widget_part_cache_stale(widget);
     for (wui_tk_widget *c = widget->first_child; c; c = c->next_sibling) {
@@ -1094,7 +1142,11 @@ bool wui_tk_widget_route_pointer(wui_tk_widget *root, const wui_tk_ui_event *eve
     if (!root || !event || event->kind != WUI_TK_EVENT_POINTER || !wui_tk_widget_visible(root)) {
         return false;
     }
-    return bubble_to(wui_tk_widget_hit_test_tree(root, event->data.pointer.pos), root, event);
+    wui_tk_widget *modal = wui_tk_widget_modal(root);
+    wui_tk_widget *target = wui_tk_widget_hit_test_tree(root, event->data.pointer.pos);
+    wui_tk_widget *stop = (modal && target && wui_tk_widget_is_ancestor(modal, target))
+        ? modal : root;
+    return bubble_to(target, stop, event);
 }
 
 bool wui_tk_widget_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
@@ -1102,8 +1154,11 @@ bool wui_tk_widget_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
         return false;
     }
     if (event->kind == WUI_TK_EVENT_POINTER) {
-        return wui_tk_widget_bubble(
-            wui_tk_widget_hit_test_tree(widget, event->data.pointer.pos), event);
+        wui_tk_widget *modal = wui_tk_widget_modal(widget);
+        wui_tk_widget *target = wui_tk_widget_hit_test_tree(widget, event->data.pointer.pos);
+        wui_tk_widget *stop = (modal && target && wui_tk_widget_is_ancestor(modal, target))
+            ? modal : NULL;
+        return wui_tk_widget_bubble_to(target, stop, event);
     }
     wui_tk_widget *modal = wui_tk_widget_modal(widget);
     return wui_tk_widget_bubble(modal ? modal : widget, event);

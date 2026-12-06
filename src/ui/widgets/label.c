@@ -53,6 +53,19 @@ static wui_tk_css_style label_part(const wui_tk_label *label, wui_tk_part_id par
     return wui_tk_widget_part(&label->widget, part, wui_tk_widget_style_pseudo(&label->widget));
 }
 
+static wui_tk_css_style label_link_part(const wui_tk_label *label) {
+    unsigned pseudo = wui_tk_widget_style_pseudo(&label->widget);
+    if (label->state.selectable) {
+        /* Selectable labels stay hovered across their full bounds, so only the
+           text glyphs drive .label-link:hover. */
+        pseudo &= ~WUI_TK_CSS_PSEUDO_HOVER;
+        if (label->state.link_hovered && !wui_tk_widget_is_disabled(&label->widget)) {
+            pseudo |= WUI_TK_CSS_PSEUDO_HOVER;
+        }
+    }
+    return wui_tk_widget_part(&label->widget, label_parts_ids()->link, pseudo);
+}
+
 typedef struct label_scan {
     const char *text;
     size_t len;
@@ -327,7 +340,7 @@ static void paint_line(
         wui_tk_paint_text(paint, marker, style, color, wui_tk_str_from("\xE2\x80\xA6", 3u));
     }
     if (label->state.link && rect.width > 0) {
-        wui_tk_css_style link = label_part(label, label_parts_ids()->link);
+        wui_tk_css_style link = label_link_part(label);
         int32_t thickness = wui_tk_css_resolve_int(
             link.border_width, 0.0f, 1.0f, &label->widget.style_scale, true);
         thickness = wui_tk_clamp_i32(thickness, 0, rect.height);
@@ -356,7 +369,7 @@ static void label_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint
     wui_tk_color color = (widget->style.has_flags & WUI_TK_CSS_HAS_TEXT_COLOR) != 0u
         ? widget->style.text_color : (wui_tk_color){0};
     if (label->state.link) {
-        wui_tk_css_style link = label_part(label, label_parts_ids()->link);
+        wui_tk_css_style link = label_link_part(label);
         if ((link.has_flags & WUI_TK_CSS_HAS_TEXT_COLOR) != 0u) {
             color = link.text_color;
         }
@@ -452,12 +465,22 @@ static bool text_hit(const wui_tk_label *label, wui_tk_vec2i surface) {
 
 static bool label_hit_test(const wui_tk_widget *widget, wui_tk_vec2i pos) {
     const wui_tk_label *label = label_of(widget);
-    return (label->state.link && !label->state.selectable)
-        ? text_hit(label, pos) : wui_tk_rect2i_contains(widget->bounds, pos);
+    if (!wui_tk_rect2i_contains(widget->bounds, pos)) {
+        return false;
+    }
+    if (label->state.link && !label->state.selectable) {
+        return text_hit(label, pos);
+    }
+    bool custom_cursor = (widget->style.has_flags & WUI_TK_CSS_HAS_CURSOR) != 0u &&
+                         widget->style.cursor != WUI_TK_CURSOR_AUTO;
+    /* Plain labels pass pointer hits through like decorative icons unless they
+       expose selection, a link, an explicit event handler, or a CSS cursor. */
+    return label->state.selectable || widget->impl.event_fn != NULL || custom_cursor;
 }
 
 static void update_pseudo(wui_tk_label *label) {
-    unsigned pseudo = wui_tk_widget_style_pseudo(&label->widget) & WUI_TK_CSS_PSEUDO_HOVER;
+    unsigned pseudo = label->widget.impl.style_pseudo &
+                      (WUI_TK_CSS_PSEUDO_HOVER | WUI_TK_CSS_PSEUDO_FOCUS_VISIBLE);
     if (label->state.select.pressed) pseudo |= WUI_TK_CSS_PSEUDO_ACTIVE;
     if (wui_tk_widget_has_focus(&label->widget)) pseudo |= WUI_TK_CSS_PSEUDO_FOCUS;
     wui_tk_widget_set_style_pseudo(&label->widget, pseudo);
@@ -628,12 +651,15 @@ static bool label_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
         return false;
     }
     const wui_tk_pointer_event *p = &event->data.pointer;
-    if (p->kind == WUI_TK_POINTER_LEAVE || p->kind == WUI_TK_POINTER_MOTION) {
-        unsigned pseudo = widget->impl.style_pseudo & ~WUI_TK_CSS_PSEUDO_HOVER;
-        if (p->kind == WUI_TK_POINTER_MOTION && text_hit(label, p->pos)) {
-            pseudo |= WUI_TK_CSS_PSEUDO_HOVER;
+    if (label->state.link && label->state.selectable &&
+        (p->kind == WUI_TK_POINTER_LEAVE || p->kind == WUI_TK_POINTER_MOTION)) {
+        bool hovered = p->kind == WUI_TK_POINTER_MOTION &&
+                       !wui_tk_widget_is_disabled(widget) &&
+                       text_hit(label, p->pos);
+        if (hovered != label->state.link_hovered) {
+            label->state.link_hovered = hovered;
+            wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
         }
-        wui_tk_widget_set_style_pseudo(widget, pseudo);
     }
     if (p->kind == WUI_TK_POINTER_PRESS) {
         if (p->button != 0u || (!label->state.selectable && !label->state.link) ||
@@ -711,6 +737,10 @@ static void label_destroy(wui_tk_widget *widget) {
 
 static void label_cancel_interaction(wui_tk_widget *widget) {
     wui_tk_label *label = label_of(widget);
+    if (label->state.link_hovered) {
+        label->state.link_hovered = false;
+        wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+    }
     wui_tk_text_select_end(&label->state.select);
     update_pseudo(label);
 }
@@ -729,6 +759,41 @@ static const wui_tk_widget_ops LABEL_OPS = {
     .accessibility = label_accessibility,
     .accessibility_action = label_accessibility_action
 };
+
+bool wui_tk_label_observes_pseudo(
+    const wui_tk_widget *widget,
+    const wui_tk_css_sheet *sheet,
+    uint32_t pseudo_mask) {
+    if (!widget || widget->ops != &LABEL_OPS || !sheet || pseudo_mask == 0u) {
+        return false;
+    }
+    const wui_tk_label *label = label_of(widget);
+    if (label->state.link) {
+        uint32_t link_mask = label->state.selectable
+            ? (pseudo_mask & ~WUI_TK_CSS_PSEUDO_HOVER)
+            : pseudo_mask;
+        if (link_mask != 0u) {
+            wui_tk_css_element part = { .class_name = WUI_TK_LIT("label-link") };
+            if (wui_tk_css_sheet_has_pseudo(sheet, &part, link_mask)) {
+                return true;
+            }
+        }
+    }
+    if (label->state.selectable && wui_tk_label_selection(label, NULL, NULL)) {
+        wui_tk_css_element part = { .class_name = WUI_TK_LIT("label-selection") };
+        if (wui_tk_css_sheet_has_pseudo(sheet, &part, pseudo_mask)) {
+            return true;
+        }
+    }
+    if (wui_tk_widget_focus_visible(widget) ||
+        (pseudo_mask & WUI_TK_CSS_PSEUDO_FOCUS_VISIBLE) != 0u) {
+        wui_tk_css_element part = { .class_name = WUI_TK_LIT("label-focus") };
+        if (wui_tk_css_sheet_has_pseudo(sheet, &part, pseudo_mask)) {
+            return true;
+        }
+    }
+    return false;
+}
 
 static void label_ensure_init(wui_tk_label *label) {
     if (!label || label->widget.ops) {
@@ -783,6 +848,7 @@ wui_tk_status wui_tk_label_set_text(wui_tk_label *label, const char *text) {
     label->state.text = copy;
     label->state.len = len;
     label->state.text_gen++;
+    label->state.link_hovered = false;
     wui_tk_text_select_clear(&label->state.select);
     wui_tk_widget_release_pointer(&label->widget);
     update_pseudo(label);
@@ -859,6 +925,7 @@ void wui_tk_label_set_selectable(wui_tk_label *label, bool selectable) {
     }
     label_ensure_init(label);
     label->state.selectable = selectable;
+    label->state.link_hovered = false;
     wui_tk_text_select_end(&label->state.select);
     wui_tk_widget_release_pointer(&label->widget);
     if (!selectable) {
@@ -918,6 +985,7 @@ wui_tk_status wui_tk_label_set_link(wui_tk_label *label, const char *target) {
     }
     free(label->state.link);
     label->state.link = copy;
+    label->state.link_hovered = false;
     wui_tk_text_select_end(&label->state.select);
     wui_tk_widget_release_pointer(&label->widget);
     update_focusable(label);
