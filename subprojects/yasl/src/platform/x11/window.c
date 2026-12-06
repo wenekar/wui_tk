@@ -15,9 +15,9 @@
 #include <X11/Xatom.h>
 #include <X11/XKBlib.h>
 #include <X11/Xlib.h>
-/* Xlibint.h supplies the request-building macros (LockDisplay, UnlockDisplay, SyncHandle)
- * and the wire event type that the Present converter requires; those macros do not
- * reference libX11 symbols. presenttokens.h contains only constants. */
+/* Xlibint.h supplies the request-building macros (LockDisplay, UnlockDisplay, SyncHandle,
+ * XAllocID) and the wire event/reply types that Present and XFixes require; those macros do
+ * not reference libX11 symbols. presenttokens.h contains only constants. */
 #include <X11/Xlibint.h>
 #include <X11/Xutil.h>
 #include <X11/cursorfont.h>
@@ -77,6 +77,7 @@ static bool dl_load_table(const char *soname, void **handle_out, void *base,
     X(XCloseDisplay) \
     X(XCloseIM) \
     X(XConvertSelection) \
+    X(XCopyArea) \
     X(XCreateBitmapFromData) \
     X(XCreateColormap) \
     X(XCreateFontCursor) \
@@ -155,6 +156,7 @@ static bool dl_load_table(const char *soname, void **handle_out, void *base,
     X(XkbSelectEvents) \
     X(Xutf8LookupString) \
     X(_XGetRequest) \
+    X(_XReply) \
     X(_XSetLastRequestRead)
 
 #define XI_LIB_SYMS(X) \
@@ -170,9 +172,11 @@ static bool dl_load_table(const char *soname, void **handle_out, void *base,
 #define XEXT_LIB_SYMS(X) \
     X(XShmAttach) \
     X(XShmCreateImage) \
+    X(XShmCreatePixmap) \
     X(XShmDetach) \
     X(XShmPutImage) \
-    X(XShmQueryExtension)
+    X(XShmQueryExtension) \
+    X(XShmQueryVersion)
 
 #if YASL_HAS_XRANDR
 #define XRANDR_LIB_SYMS(X) \
@@ -274,6 +278,9 @@ static inline const struct x11_dl_table *x11_syms(void)
 #endif
 #ifndef XConvertSelection
 #define XConvertSelection (x11_syms()->fn_XConvertSelection)
+#endif
+#ifndef XCopyArea
+#define XCopyArea (x11_syms()->fn_XCopyArea)
 #endif
 #ifndef XCreateBitmapFromData
 #define XCreateBitmapFromData (x11_syms()->fn_XCreateBitmapFromData)
@@ -509,6 +516,9 @@ static inline const struct x11_dl_table *x11_syms(void)
 #ifndef _XGetRequest
 #define _XGetRequest (x11_syms()->fn__XGetRequest)
 #endif
+#ifndef _XReply
+#define _XReply (x11_syms()->fn__XReply)
+#endif
 #ifndef _XSetLastRequestRead
 #define _XSetLastRequestRead (x11_syms()->fn__XSetLastRequestRead)
 #endif
@@ -544,6 +554,9 @@ static inline const struct x11_dl_table *x11_syms(void)
 #ifndef XShmCreateImage
 #define XShmCreateImage (x11_syms()->fn_XShmCreateImage)
 #endif
+#ifndef XShmCreatePixmap
+#define XShmCreatePixmap (x11_syms()->fn_XShmCreatePixmap)
+#endif
 #ifndef XShmDetach
 #define XShmDetach (x11_syms()->fn_XShmDetach)
 #endif
@@ -552,6 +565,9 @@ static inline const struct x11_dl_table *x11_syms(void)
 #endif
 #ifndef XShmQueryExtension
 #define XShmQueryExtension (x11_syms()->fn_XShmQueryExtension)
+#endif
+#ifndef XShmQueryVersion
+#define XShmQueryVersion (x11_syms()->fn_XShmQueryVersion)
 #endif
 
 #if YASL_HAS_XRANDR
@@ -600,6 +616,16 @@ static inline const struct x11_dl_table *x11_syms(void)
 #define XDND_MAX_TYPES 32
 #define PASTE_TIMEOUT_NS YASL_PRIVATE_MS_TO_NS(30000)
 
+/* A shared-memory pixmap buffer for double-buffered CPU PresentPixmap commits. */
+struct x11_shm_buf {
+    XShmSegmentInfo shm_info;
+    Pixmap pixmap;
+    uint32_t *pixels;
+    uint32_t serial;
+    struct yasl_private_damage_list damage;
+    bool busy;
+};
+
 struct x11_surface {
     struct yasl_surface base;
     struct x11_surface *next;
@@ -621,13 +647,22 @@ struct x11_surface {
     struct input_queue input;
     struct yasl_private_frame_clock clock;
     XShmSegmentInfo shm_info;
+    struct x11_shm_buf shm_bufs[2];
+    /* Damage from skipped PresentPixmap commits, folded into the next update region. */
+    struct yasl_private_damage_list skipped_damage;
+    /* Persistent XFixes region updated per CPU commit, or 0 when XFixes < 2. */
+    uint32_t present_region;
     struct yasl_private_vector2i size;
     struct yasl_private_vector2i content_offset;
     struct yasl_private_rect2i ime_caret;
     int visual_depth;
+    int acquired_idx;
+    int last_committed;
+    int last_presented;
 #if YASL_HAS_EGL
-    int swap_interval; /* Applied whenever this surface becomes current. */
-    /* The config's swap interval range, to which EGL clamps swap_interval. */
+    int swap_interval; /* Requested interval; applied when this surface becomes current. */
+    int applied_swap_interval; /* Interval last applied to EGL for this surface. */
+    /* The config's swap interval range, to which EGL clamps applied_swap_interval. */
     EGLint swap_min, swap_max;
 #endif
     int ime_cursor_begin;
@@ -636,22 +671,34 @@ struct x11_surface {
     enum yasl_private_cursor cursor_shape;
     /* Frozen surface position during YASL_PRIVATE_POINTER_RELATIVE. */
     struct yasl_private_vector2i relative_pos;
-    /* Present completions of GL swaps. The presenting thread notes and settles swaps and
-     * the loop thread matches completions, both under present_lock; a thread that holds
-     * present_lock does not take egl_mutex or the Xlib lock. present_eid is the Present
-     * event context, or 0 before the first tagged swap selects one. The loop thread reads
-     * present_outstanding, present_wait_ns, and present_synced without the lock to pace
-     * frame requests; present_synced is true when the newest swap waited for a refresh. */
+    /* Present completions of GL swaps and CPU PresentPixmap commits. GL swaps run on the
+     * presenting thread and CPU commits and completions on the loop thread, serialized by
+     * present_lock; a thread that holds present_lock does not take egl_mutex or the Xlib
+     * lock. present_eid is the Present event context, or 0 before selection. The loop
+     * thread reads the atomic mirrors without the lock to pace frame requests and arm the
+     * no-feedback check; present_synced is true when the newest present waited for a
+     * refresh. */
     struct x11_present_track present;
     pthread_mutex_t present_lock;
     _Atomic uint32_t present_eid;
     atomic_bool present_selected;
     _Atomic uint32_t present_outstanding;
     _Atomic uint64_t present_wait_ns;
+    _Atomic uint64_t present_oldest_ns;
+    atomic_bool present_seen;
+    atomic_bool present_none;
+    atomic_bool present_no_feedback_pending;
     atomic_bool present_synced;
-    /* Answers a frame request that waits on a completion past present_guard_ns(). */
+    /* One-shot timer that answers a frame request waiting on a completion past
+     * present_guard_ns(). */
     yasl_private_timer_id present_guard;
+    /* One-shot timer that resolves waiting tokens UNTRACKED on no-feedback surfaces and
+     * releases hung double-buffered CPU pixmaps if completions stop arriving. */
+    yasl_private_timer_id present_no_feedback;
     bool shm_active;
+    bool shm_present;
+    bool window_valid;
+    bool tearing;
     bool want_draw, presented, destroyed;
     bool direct_acquired, direct_stale;
     bool focused;
@@ -803,6 +850,9 @@ struct x11_display {
     int xi_opcode;
     /* Present major opcode, or zero when the server has no Present extension. */
     int present_opcode;
+    /* XFixes major opcode and negotiated major version; region requests require version 2. */
+    int xfixes_opcode;
+    uint32_t xfixes_major;
     /* The server is Xwayland, whose Present times are frame steps, not display times. */
     bool xwayland;
     /* True once the loop thread resolved every waiting Present token UNTRACKED after the
@@ -815,6 +865,8 @@ struct x11_display {
     bool owns_loop;
     bool xi2;
     bool has_shm;
+    /* True when MIT-SHM supports shared pixmaps (XShmQueryVersion). */
+    bool shm_pixmaps;
     bool has_xkb;
     bool lost;
     bool popup_grab; /* The pointer is grabbed for the topmost popup. */
@@ -906,12 +958,231 @@ static bool present_decoded(const struct x11_display *d, const XEvent *event)
            event->xcookie.extension == d->present_opcode && !event->xcookie.cookie;
 }
 
-/* Copies the tracker state that frame requests read without present_lock. The caller
- * holds present_lock. */
+/* XFixes minor opcodes (fixesproto / xfixeswire.h) built directly over libX11 to avoid
+ * linking libXfixes. */
+enum {
+    YASL_XFIXES_QUERY_VERSION = 0,
+    YASL_XFIXES_CREATE_REGION = 5,
+    YASL_XFIXES_DESTROY_REGION = 10,
+    YASL_XFIXES_SET_REGION = 11,
+};
+
+struct x11_wire_rect {
+    int16_t x, y;
+    uint16_t width, height;
+};
+_Static_assert(sizeof(struct x11_wire_rect) == 8, "xRectangle is 8 bytes");
+
+struct x11_xfixes_query_version_req {
+    uint8_t major, minor;
+    uint16_t length;
+    uint32_t major_version;
+    uint32_t minor_version;
+};
+_Static_assert(sizeof(struct x11_xfixes_query_version_req) == 12,
+               "XFixesQueryVersion request is 12 bytes");
+
+struct x11_xfixes_region_req {
+    uint8_t major, minor;
+    uint16_t length;
+    uint32_t region;
+};
+_Static_assert(sizeof(struct x11_xfixes_region_req) == 8, "XFixes region request is 8 bytes");
+
+/* Wire layout of xPresentPixmapReq (presentproto.h); hand-built because presentproto.h
+ * defines Window as CARD32, which collides with Xlib.h's unsigned long Window. */
+struct x11_present_pixmap_req {
+    uint8_t major, minor;
+    uint16_t length;
+    uint32_t window;
+    uint32_t pixmap;
+    uint32_t serial;
+    uint32_t valid;
+    uint32_t update;
+    int16_t x_off, y_off;
+    uint32_t target_crtc;
+    uint32_t wait_fence;
+    uint32_t idle_fence;
+    uint32_t options;
+    uint32_t pad1;
+    uint64_t target_msc;
+    uint64_t divisor;
+    uint64_t remainder;
+};
+_Static_assert(sizeof(struct x11_present_pixmap_req) == 72, "PresentPixmap request is 72 bytes");
+_Static_assert(offsetof(struct x11_present_pixmap_req, options) == 40, "PresentPixmap options offset");
+_Static_assert(offsetof(struct x11_present_pixmap_req, target_msc) == 48, "PresentPixmap target_msc offset");
+
+/* Negotiates the XFixes protocol version so the server permits Version 2 region requests. */
+static bool xfixes_query_version(Display *dpy, int opcode, uint32_t req_major, uint32_t req_minor,
+                                 uint32_t *out_major, uint32_t *out_minor)
+{
+    if (!dpy || opcode <= 0) return false;
+    struct x11_xfixes_query_version_req *req;
+    xReply rep = {0};
+    LockDisplay(dpy);
+    req = _XGetRequest(dpy, (CARD8)opcode, sizeof(*req));
+    bool ok = false;
+    if (req) {
+        req->minor = YASL_XFIXES_QUERY_VERSION;
+        req->major_version = req_major;
+        req->minor_version = req_minor;
+        ok = _XReply(dpy, &rep, 0, xTrue) != 0;
+    }
+    UnlockDisplay(dpy);
+    SyncHandle();
+    if (!ok) return false;
+    const unsigned char *b = (const unsigned char *)&rep;
+    uint32_t maj = 0, min = 0;
+    memcpy(&maj, b + 8, sizeof(maj));
+    memcpy(&min, b + 12, sizeof(min));
+    if (out_major) *out_major = maj;
+    if (out_minor) *out_minor = min;
+    return true;
+}
+
+/* Creates an empty persistent XFixes region and returns its XID, or 0 on failure. */
+static uint32_t xfixes_create_region(Display *dpy, int opcode)
+{
+    if (!dpy || opcode <= 0) return 0;
+    LockDisplay(dpy);
+    uint32_t region = (uint32_t)XAllocID(dpy);
+    struct x11_xfixes_region_req *req = _XGetRequest(dpy, (CARD8)opcode, sizeof(*req));
+    if (req) {
+        req->minor = YASL_XFIXES_CREATE_REGION;
+        req->region = region;
+    }
+    UnlockDisplay(dpy);
+    SyncHandle();
+    return req ? region : 0;
+}
+
+static void xfixes_destroy_region(Display *dpy, int opcode, uint32_t region)
+{
+    if (!dpy || opcode <= 0 || !region) return;
+    LockDisplay(dpy);
+    struct x11_xfixes_region_req *req = _XGetRequest(dpy, (CARD8)opcode, sizeof(*req));
+    if (req) {
+        req->minor = YASL_XFIXES_DESTROY_REGION;
+        req->region = region;
+    }
+    UnlockDisplay(dpy);
+    SyncHandle();
+}
+
+/* Replaces region with count wire rectangles. Returns false when the request exceeds the
+ * server request limit or Xlib buffer, so callers can fall back to update = None. */
+static bool xfixes_set_region(Display *dpy, int opcode, uint32_t region,
+                              const struct x11_wire_rect *rects, int count)
+{
+    if (!dpy || opcode <= 0 || !region || count < 0 || count > YASL_PRIVATE_DAMAGE_MAX)
+        return false;
+    size_t total_bytes = sizeof(struct x11_xfixes_region_req) +
+                         (size_t)count * sizeof(struct x11_wire_rect);
+    long max_words = XMaxRequestSize(dpy);
+    if (max_words > 0 && total_bytes / 4 > (size_t)max_words)
+        return false;
+    LockDisplay(dpy);
+    unsigned char *raw = NULL;
+    if (!dpy->buffer || !dpy->bufmax || (size_t)(dpy->bufmax - dpy->buffer) >= total_bytes)
+        raw = _XGetRequest(dpy, (CARD8)opcode, total_bytes);
+    if (raw) {
+        raw[1] = YASL_XFIXES_SET_REGION;
+        memcpy(raw + 4, &region, sizeof(region));
+        if (count > 0)
+            memcpy(raw + 8, rects, (size_t)count * sizeof(*rects));
+    }
+    UnlockDisplay(dpy);
+    SyncHandle();
+    return raw != NULL;
+}
+
+/* Selects CompleteNotify on window in a new Present event context and returns its ID, or
+ * 0 when the request could not be queued. libX11 does not export PresentSelectInput, so
+ * the request is built by hand: major opcode, minor opcode, length in words, event context,
+ * window, and event mask. */
+static uint32_t present_select(Display *dpy, Window window)
+{
+    struct { uint8_t major, minor; uint16_t length; uint32_t eid, window, mask; } *req;
+    LockDisplay(dpy);
+    uint32_t eid = (uint32_t)XAllocID(dpy);
+    /* _XGetRequest writes the major opcode and the length. */
+    req = _XGetRequest(dpy, (CARD8)present_wire_opcode, sizeof(*req));
+    if (req) {
+        req->minor = X_PresentSelectInput;
+        req->eid = eid;
+        req->window = (uint32_t)window;
+        req->mask = PresentCompleteNotifyMask;
+    }
+    UnlockDisplay(dpy);
+    SyncHandle();
+    /* Mesa sends its PresentPixmap requests through xcb, so Xlib's buffer must reach the
+     * server before the next swap does. */
+    XFlush(dpy);
+    return req ? eid : 0;
+}
+
+/* Selects the surface's Present event context at creation (CPU) or at its first tagged
+ * swap (GL), so idle and untracked GL surfaces do not receive completions. */
+static void present_listen(struct x11_display *d, struct x11_surface *s)
+{
+    if (atomic_load(&s->present_eid) || atomic_exchange(&s->present_selected, true))
+        return;
+    atomic_store(&s->present_eid, present_select(d->native, s->window));
+}
+
+/* Queues a PresentPixmap request for pixmap onto window with target_msc = 0. */
+static bool present_pixmap(Display *dpy, int opcode, Window window, Pixmap pixmap,
+                           uint32_t serial, uint32_t valid, uint32_t update, uint32_t options)
+{
+    if (!dpy || opcode <= 0) return false;
+    LockDisplay(dpy);
+    unsigned char *raw = _XGetRequest(dpy, (CARD8)opcode,
+                                      sizeof(struct x11_present_pixmap_req));
+    if (raw) {
+        /* _XGetRequest returns Xlib's 4-byte-aligned request buffer, whereas
+         * x11_present_pixmap_req contains 8-byte fields; assemble on the stack and copy
+         * to avoid misaligned member access. */
+        struct x11_present_pixmap_req req = {0};
+        req.major = raw[0];
+        req.minor = X_PresentPixmap;
+        memcpy(&req.length, raw + 2, sizeof(req.length));
+        req.window = (uint32_t)window;
+        req.pixmap = (uint32_t)pixmap;
+        req.serial = serial;
+        req.valid = valid;
+        req.update = update;
+        req.options = options;
+        memcpy(raw, &req, sizeof(req));
+    }
+    UnlockDisplay(dpy);
+    SyncHandle();
+    return raw != NULL;
+}
+
+static void damage_merge(struct yasl_private_damage_list *dst,
+                         const struct yasl_private_damage_list *src)
+{
+    if (dst->n < 0 || src->n == 0) return;
+    if (src->n < 0) {
+        dst->n = -1;
+        return;
+    }
+    yasl_private_damage_union(dst, src->rects, src->n);
+}
+
+/* Copies the tracker state that frame requests and the no-feedback timer read without
+ * present_lock. The caller holds present_lock. */
 static void present_mirror(struct x11_surface *s)
 {
     atomic_store(&s->present_outstanding, x11_present_outstanding(&s->present));
     atomic_store(&s->present_wait_ns, s->present.wait_ns);
+    atomic_store(&s->present_seen, s->present.seen);
+    atomic_store(&s->present_none, s->present.none);
+    bool waiting_nf = !s->present.seen && !s->present.none &&
+                      s->present.unanswered >= X11_PRESENT_UNANSWERED;
+    atomic_store(&s->present_oldest_ns, s->present.oldest_ns);
+    atomic_store(&s->present_no_feedback_pending, waiting_nf);
 }
 
 /* Queues the resolutions as PRESENTED events with the current display refresh, because
@@ -926,13 +1197,24 @@ static void present_push(struct x11_surface *s, const struct x11_present_resolut
                                               r[i].presented_ns, refresh, r[i].flags);
 }
 
-/* Returns the longest wait of a frame request on a swap without a completion, after which
- * the refresh interval paces the request: a swap without new drawing, a stalled server, or
- * another Present converter on the Display can withhold the completion. */
+/* Returns the longest wait of a frame request on a present without a completion, and the
+ * minimum elapsed wait before the tracker declares a surface without feedback: a swap
+ * without new drawing, a stalled server, or another Present converter on the Display can
+ * withhold completions. */
 static uint64_t present_guard_ns(const struct x11_display *d)
 {
     uint64_t guard = 4 * atomic_load(&d->refresh_atomic);
     return guard > YASL_PRIVATE_MS_TO_NS(100) ? guard : YASL_PRIVATE_MS_TO_NS(100);
+}
+
+/* Returns the longest wait before a double-buffered CPU surface that already saw
+ * completions releases two stuck buffers: at least 1100 ms so a 1 Hz occluded fake CRTC
+ * with scheduling jitter is not interrupted early, and at least present_guard_ns(). */
+static uint64_t present_hung_ns(const struct x11_display *d)
+{
+    uint64_t guard = present_guard_ns(d);
+    uint64_t min_hung = YASL_PRIVATE_MS_TO_NS(1100);
+    return guard > min_hung ? guard : min_hung;
 }
 
 static bool present_in_flight(const struct yasl_surface *base);
@@ -947,14 +1229,131 @@ static uint64_t present_guard_done(void *ud, yasl_private_timer_id id, uint64_t 
     return 0;
 }
 
-/* True while a frame request waits for the completion of a GL swap that waited for a
- * refresh, for at most present_guard_ns() from the start of the wait. The refresh interval
- * paces requests before the first completion of the surface, for surfaces without Present
- * feedback, and after a swap that did not wait for a refresh (interval 0, or interval 1
- * under vblank_mode=0), because the server can complete such a swap as soon as it
- * executes the swap. resolve_frame_request() calls present_in_flight() on the
- * loop thread, which owns the guard timer, so the guard is armed through a cast of the
- * const surface. */
+enum x11_present_timeout_kind {
+    X11_PRESENT_TIMEOUT_NONE = 0,
+    X11_PRESENT_TIMEOUT_NO_FEEDBACK,
+    X11_PRESENT_TIMEOUT_CPU_NO_FEEDBACK,
+    X11_PRESENT_TIMEOUT_CPU_HUNG,
+};
+
+static enum x11_present_timeout_kind present_timeout_target(const struct x11_display *d,
+                                                            const struct x11_surface *s,
+                                                            uint64_t *origin_ns,
+                                                            uint64_t *bound_ns)
+{
+    if (atomic_load(&s->present_no_feedback_pending)) {
+        *origin_ns = atomic_load(&s->present_oldest_ns);
+        *bound_ns = present_guard_ns(d);
+        return X11_PRESENT_TIMEOUT_NO_FEEDBACK;
+    }
+    if (s->shm_present && s->shm_bufs[0].busy && s->shm_bufs[1].busy &&
+        !atomic_load(&s->present_none)) {
+        *origin_ns = atomic_load(&s->present_wait_ns);
+        if (!atomic_load(&s->present_seen)) {
+            *bound_ns = present_guard_ns(d);
+            return X11_PRESENT_TIMEOUT_CPU_NO_FEEDBACK;
+        }
+        *bound_ns = present_hung_ns(d);
+        return X11_PRESENT_TIMEOUT_CPU_HUNG;
+    }
+    return X11_PRESENT_TIMEOUT_NONE;
+}
+
+static void present_expire_timeout(struct x11_surface *s,
+                                   enum x11_present_timeout_kind kind, uint64_t now,
+                                   uint64_t bound_ns)
+{
+    struct x11_present_resolution out[X11_PRESENT_RING];
+    int n = 0;
+    bool clear_shm = false;
+    bool notify_shown = false;
+    pthread_mutex_lock(&s->present_lock);
+    if (kind == X11_PRESENT_TIMEOUT_NO_FEEDBACK) {
+        n = x11_present_check_no_feedback(&s->present, now, bound_ns, out);
+        clear_shm = s->present.none && s->shm_present;
+    } else if (kind == X11_PRESENT_TIMEOUT_CPU_NO_FEEDBACK) {
+        n = x11_present_mark_no_feedback(&s->present, out);
+        clear_shm = s->present.none && s->shm_present;
+    } else if (kind == X11_PRESENT_TIMEOUT_CPU_HUNG) {
+        n = x11_present_reset_hung(&s->present, now, out);
+        clear_shm = s->shm_present && s->present.seen && !s->present.none;
+        notify_shown = clear_shm;
+    }
+    present_mirror(s);
+    pthread_mutex_unlock(&s->present_lock);
+    if (clear_shm) {
+        s->shm_bufs[0].busy = false;
+        s->shm_bufs[1].busy = false;
+        s->window_valid = false;
+        s->skipped_damage = (struct yasl_private_damage_list){0};
+    }
+    present_push(s, out, n);
+    if (notify_shown) {
+        if (s->present_guard) {
+            yasl_private_surface_del_timer(&s->base, s->present_guard);
+            s->present_guard = 0;
+        }
+        yasl_private_surface_notify_frame_shown(&s->base);
+    }
+}
+
+static void present_update_no_feedback(struct x11_display *d, struct x11_surface *s);
+
+static uint64_t present_no_feedback_done(void *ud, yasl_private_timer_id id, uint64_t interval_ns)
+{
+    (void)id; (void)interval_ns;
+    struct x11_surface *s = ud;
+    s->present_no_feedback = 0;
+    struct x11_display *d = (struct x11_display *)s->base.display;
+    if (!d || d->lost || s->destroyed) return 0;
+    present_update_no_feedback(d, s);
+    return 0;
+}
+
+static void present_update_no_feedback(struct x11_display *d, struct x11_surface *s)
+{
+    uint64_t origin = 0, bound = 0;
+    enum x11_present_timeout_kind kind = present_timeout_target(d, s, &origin, &bound);
+    if (kind == X11_PRESENT_TIMEOUT_NONE) {
+        if (s->present_no_feedback) {
+            yasl_private_surface_del_timer(&s->base, s->present_no_feedback);
+            s->present_no_feedback = 0;
+        }
+        return;
+    }
+    uint64_t now = yasl_private_loop_now_ns();
+    uint64_t elapsed = now > origin ? now - origin : 0;
+    if (elapsed >= bound) {
+        if (s->present_no_feedback) {
+            yasl_private_surface_del_timer(&s->base, s->present_no_feedback);
+            s->present_no_feedback = 0;
+        }
+        present_expire_timeout(s, kind, now, bound);
+    } else if (!yasl_private_loop_timer_armed(d->loop, s->present_no_feedback)) {
+        s->present_no_feedback = yasl_private_surface_add_timer(
+            &s->base, bound - elapsed, present_no_feedback_done, s);
+    }
+}
+
+/* Arms a one-shot timer on the loop thread only while a surface waits on unanswered
+ * presents (X11_PRESENT_UNANSWERED GL/CPU tagged presents, or both CPU SHM buffers busy),
+ * never while idle. */
+static void present_arm_no_feedback(struct x11_display *d)
+{
+    if (d->lost || !d->loop) return;
+    for (struct x11_surface *s = d->surfaces; s; s = s->next) {
+        if (s->destroyed) continue;
+        present_update_no_feedback(d, s);
+    }
+}
+
+/* True while a frame request waits for the completion of a synced present (GL swap or CPU
+ * PresentPixmap), for at most present_guard_ns() from the start of the wait. The refresh
+ * interval paces requests before the first completion of the surface, for surfaces without
+ * Present feedback, and after an unsynced present (interval 0, vblank_mode=0, or tearing),
+ * because the server can complete such a present as soon as it executes it.
+ * resolve_frame_request() calls present_in_flight() on the loop thread, which owns the
+ * guard timer, so the guard is armed through a cast of the const surface. */
 static bool present_in_flight(const struct yasl_surface *base)
 {
     struct x11_surface *s = (struct x11_surface *)base;
@@ -976,7 +1375,7 @@ static bool present_in_flight(const struct yasl_surface *base)
 
 /* Matches a CompleteNotify on the loop thread after XNextEvent returned, so the Xlib lock
  * is free. NotifyMSC completions, which Mesa requests for its own waits, do not belong to
- * a swap. */
+ * a present. */
 static void present_complete(struct x11_display *d, const struct x11_present_xevent *pe)
 {
     if (pe->header.evtype != PresentCompleteNotify || pe->kind != PresentCompleteKindPixmap ||
@@ -988,8 +1387,9 @@ static void present_complete(struct x11_display *d, const struct x11_present_xev
     struct x11_present_complete c = {.serial = pe->serial, .ust_us = pe->ust, .mode = pe->mode};
     struct x11_present_resolution out[X11_PRESENT_RING];
     bool late;
+    bool estimated = d->xwayland || s->base.presenter == YASL_PRIVATE_PRESENTER_CPU;
     pthread_mutex_lock(&s->present_lock);
-    int n = x11_present_complete(&s->present, &c, d->xwayland, yasl_private_loop_now_ns(),
+    int n = x11_present_complete(&s->present, &c, estimated, yasl_private_loop_now_ns(),
                                  &late, out);
     present_mirror(s);
     pthread_mutex_unlock(&s->present_lock);
@@ -997,35 +1397,80 @@ static void present_complete(struct x11_display *d, const struct x11_present_xev
      * refresh, so it neither moves the frame clock nor answers a frame request. */
     if (late)
         return;
+    if (s->shm_present) {
+        int matched = -1;
+        for (int i = 0; i < 2; i++) {
+            struct x11_shm_buf *b = &s->shm_bufs[i];
+            if (!b->busy) continue;
+            int32_t diff = (int32_t)(b->serial - pe->serial);
+            if (diff == 0) {
+                b->busy = false;
+                matched = i;
+            } else if (diff < 0) {
+                /* Release older in-flight buffers swept past by a newer serial, preserving
+                 * their uncopied damage when the newer completion was a Skip. */
+                b->busy = false;
+                if (pe->mode == PresentCompleteModeSkip)
+                    damage_merge(&s->skipped_damage, &b->damage);
+            }
+        }
+        if (matched >= 0) {
+            if (pe->mode == PresentCompleteModeSkip) {
+                damage_merge(&s->skipped_damage, &s->shm_bufs[matched].damage);
+            } else {
+                s->last_presented = matched;
+                s->window_valid = true;
+                s->skipped_damage = (struct yasl_private_damage_list){0};
+            }
+        }
+    }
     if (pe->ust && pe->mode != PresentCompleteModeSkip) {
         s->clock.last_present_ns = pe->ust * 1000u;
         s->clock.source = YASL_PRIVATE_TIMING_PRESENTATION;
     }
     present_push(s, out, n);
+    if (s->present_no_feedback) {
+        yasl_private_surface_del_timer(&s->base, s->present_no_feedback);
+        s->present_no_feedback = 0;
+    }
     if (s->present_guard) {
         yasl_private_surface_del_timer(&s->base, s->present_guard);
         s->present_guard = 0;
     }
-    /* The completion of a swap that did not wait for a refresh does not mark a refresh. */
+    /* The completion of a present that did not wait for a refresh does not mark a refresh. */
     if (atomic_load(&s->present_synced))
         yasl_private_surface_notify_frame_shown(&s->base);
 }
 
 /* Display loss is final on X11, and display_lost() can run on a GL thread, so the loop
  * thread resolves every waiting token once after it sees the loss. The drain waits for the
- * offline flag, which the presenting thread checks under present_lock before it tags a
- * swap, so a swap that starts after the drain does not claim a token. */
+ * offline flag, which producers check under present_lock before tagging a present, so a
+ * present that starts after the drain does not claim a token. */
 static void present_drain_lost(struct x11_display *d)
 {
     if (d->present_drained || !atomic_load(&d->base.offline)) return;
     d->present_drained = true;
     for (struct x11_surface *s = d->surfaces; s; s = s->next) {
-        if (s->base.presenter != YASL_PRIVATE_PRESENTER_GL) continue;
+        if (s->base.presenter != YASL_PRIVATE_PRESENTER_GL &&
+            s->base.presenter != YASL_PRIVATE_PRESENTER_CPU)
+            continue;
+        if (s->present_no_feedback) {
+            yasl_private_surface_del_timer(&s->base, s->present_no_feedback);
+            s->present_no_feedback = 0;
+        }
+        if (s->present_guard) {
+            yasl_private_surface_del_timer(&s->base, s->present_guard);
+            s->present_guard = 0;
+        }
         struct x11_present_resolution out[X11_PRESENT_RING];
         pthread_mutex_lock(&s->present_lock);
         int n = x11_present_drain(&s->present, YASL_PRESENTED_UNTRACKED, out);
         present_mirror(s);
         pthread_mutex_unlock(&s->present_lock);
+        if (s->shm_present) {
+            s->shm_bufs[0].busy = false;
+            s->shm_bufs[1].busy = false;
+        }
         present_push(s, out, n);
     }
 }
@@ -1121,8 +1566,9 @@ static void drag_drop_hover(struct x11_display *d)
 static struct x11_display *open_displays;
 static XErrorHandler previous_error_handler;
 static XIOErrorHandler previous_io_handler;
-static Display *shm_probe; /* Set while an MIT-SHM attach is awaiting its result. */
+static Display *shm_probe; /* Set while an MIT-SHM attach or pixmap creation awaits its result. */
 static bool shm_probe_failed;
+static unsigned char shm_probe_error;
 static int yasl_private_x11_error_handler(Display *native, XErrorEvent *event);
 static int yasl_private_x11_io_error_handler(Display *native);
 
@@ -1164,7 +1610,10 @@ static int yasl_private_x11_error_handler(Display *native, XErrorEvent *event)
 {
     if (!display_for_native(event->display))
         return previous_error_handler ? previous_error_handler(native, event) : 0;
-    if (event->display == shm_probe) shm_probe_failed = true;
+    if (event->display == shm_probe) {
+        shm_probe_failed = true;
+        shm_probe_error = event->error_code;
+    }
     return 0;
 }
 
@@ -1707,12 +2156,34 @@ static void xi_event(struct x11_display *d, XGenericEventCookie *cookie)
     }
 }
 
+static bool size_valid(struct yasl_private_vector2i size)
+{
+    return size.x > 0 && size.y > 0 && size.x <= 32767 && size.y <= 32767 &&
+           (size_t)size.x <= SIZE_MAX / sizeof(uint32_t) / (size_t)size.y;
+}
+
 /* A shared image is written in place, so only 32-bit TrueColor 0xAARRGGBB layouts
  * qualify; other visuals take the converting XPutImage path. */
 static bool shm_format_direct(const XImage *image, const Visual *visual)
 {
     return visual->class == TrueColor && image->bits_per_pixel == 32 &&
            image->red_mask == 0xff0000 && image->green_mask == 0xff00 && image->blue_mask == 0xff;
+}
+
+/* Checks client-side ZPixmap format and row stride before allocating shared pixmaps. */
+static bool shm_visual_direct(struct x11_display *d, const struct x11_surface *s,
+                              struct yasl_private_vector2i size)
+{
+    if (!d->native || !s->visual || s->visual->class != TrueColor) return false;
+    XShmSegmentInfo probe_info = {0};
+    XImage *probe = XShmCreateImage(d->native, s->visual, (unsigned)s->visual_depth, ZPixmap,
+                                    NULL, &probe_info, (unsigned)size.x, (unsigned)size.y);
+    if (!probe) return false;
+    bool direct = shm_format_direct(probe, s->visual) &&
+                  probe->bytes_per_line == (int)((size_t)size.x * sizeof(uint32_t));
+    probe->data = NULL;
+    XDestroyImage(probe);
+    return direct;
 }
 
 /* XShmAttach only queues the request, so the server's refusal arrives later as an
@@ -1723,41 +2194,120 @@ static bool shm_attach(struct x11_display *d, XShmSegmentInfo *info)
     XSync(d->native, False);
     shm_probe = d->native;
     shm_probe_failed = false;
+    shm_probe_error = 0;
     bool queued = XShmAttach(d->native, info);
     XSync(d->native, False);
     shm_probe = NULL;
-    if (queued && !shm_probe_failed) return true;
-    XShmDetach(d->native, info);
-    XSync(d->native, False);
+    if (queued && !shm_probe_failed && !d->lost) return true;
+    if (!d->lost) {
+        XShmDetach(d->native, info);
+        XSync(d->native, False);
+    }
     d->has_shm = false;
     return false;
 }
 
+static void shm_buf_free(struct x11_display *d, struct x11_shm_buf *buf)
+{
+    /* Free the pixmap before detaching SHM so the server drops its pixmap reference first;
+     * any in-flight PresentPixmap retains its own server-side reference until completion. */
+    if (buf->pixmap && d->native && !d->lost)
+        XFreePixmap(d->native, buf->pixmap);
+    if (buf->shm_info.shmaddr) {
+        if (d->native && !d->lost)
+            XShmDetach(d->native, &buf->shm_info);
+        shmdt(buf->shm_info.shmaddr);
+    }
+    memset(buf, 0, sizeof(*buf));
+    buf->shm_info.shmid = -1;
+}
+
+static bool shm_buf_alloc(struct x11_display *d, Window window, int depth,
+                          struct yasl_private_vector2i size, struct x11_shm_buf *buf)
+{
+    memset(buf, 0, sizeof(*buf));
+    buf->shm_info.shmid = -1;
+    size_t bytes = (size_t)size.x * (size_t)size.y * sizeof(uint32_t);
+    int shmid = shmget(IPC_PRIVATE, bytes, IPC_CREAT | 0600);
+    if (shmid < 0) return false;
+    void *addr = shmat(shmid, NULL, 0);
+    /* Mark for kernel removal immediately so process exit or errors never leak the segment;
+     * on Linux the server can still attach while this process retains its mapping. */
+    shmctl(shmid, IPC_RMID, NULL);
+    if (addr == (void *)-1) return false;
+    buf->shm_info.shmid = shmid;
+    buf->shm_info.shmaddr = (char *)addr;
+    buf->shm_info.readOnly = False;
+    if (!shm_attach(d, &buf->shm_info)) {
+        shmdt(addr);
+        memset(buf, 0, sizeof(*buf));
+        buf->shm_info.shmid = -1;
+        return false;
+    }
+    XSync(d->native, False);
+    shm_probe = d->native;
+    shm_probe_failed = false;
+    shm_probe_error = 0;
+    Pixmap pm = XShmCreatePixmap(d->native, window, buf->shm_info.shmaddr, &buf->shm_info,
+                                 (unsigned)size.x, (unsigned)size.y, (unsigned)depth);
+    XSync(d->native, False);
+    shm_probe = NULL;
+    if (!pm || shm_probe_failed || d->lost) {
+        if (pm && !shm_probe_failed && !d->lost) XFreePixmap(d->native, pm);
+        if (!d->lost) {
+            XShmDetach(d->native, &buf->shm_info);
+            XSync(d->native, False);
+        }
+        shmdt(addr);
+        memset(buf, 0, sizeof(*buf));
+        buf->shm_info.shmid = -1;
+        if (shm_probe_failed && shm_probe_error != BadAlloc)
+            d->shm_pixmaps = false;
+        return false;
+    }
+    memset(addr, 0, bytes);
+    buf->pixmap = pm;
+    buf->pixels = (uint32_t *)addr;
+    return true;
+}
+
 static bool resize(struct x11_surface *s, struct yasl_private_vector2i size)
 {
-    if (size.x <= 0 || size.y <= 0 || size.x > 32767 || size.y > 32767 ||
-        (size_t)size.x > SIZE_MAX / sizeof(uint32_t) / (size_t)size.y)
+    if (!size_valid(size))
         return false;
     if (s->base.presenter != YASL_PRIVATE_PRESENTER_CPU) {
         s->size = size;
         s->base.size = size;
         return true;
     }
-    if (s->image && size.x == s->size.x && size.y == s->size.y) return true;
+    if ((s->shm_present || s->image) && size.x == s->size.x && size.y == s->size.y) return true;
     struct x11_display *d = (struct x11_display *)s->base.display;
-    if (!d->native) {
+    if (!d->native || d->lost) {
         s->size = size;
+        s->base.size = size;
         return true;
     }
     uint64_t start = yasl_private_loop_now_ns();
     /* The presented frame goes with the old pixels. */
     s->presented = false;
+    s->last_committed = -1;
+    s->last_presented = -1;
+    s->window_valid = false;
+    s->skipped_damage = (struct yasl_private_damage_list){0};
     if (s->direct_acquired) {
         s->direct_stale = true;
         s->direct_acquired = false;
+        s->acquired_idx = -1;
     }
 
-    if (s->shm_active) {
+    if (s->shm_present) {
+        for (int i = 0; i < 2; i++) shm_buf_free(d, &s->shm_bufs[i]);
+        s->shm_present = false;
+        if (s->present_no_feedback && !atomic_load(&s->present_no_feedback_pending)) {
+            yasl_private_surface_del_timer(&s->base, s->present_no_feedback);
+            s->present_no_feedback = 0;
+        }
+    } else if (s->shm_active) {
         XShmDetach(d->native, &s->shm_info);
         if (s->image) XDestroyImage(s->image);
         if (s->shm_info.shmaddr) shmdt(s->shm_info.shmaddr);
@@ -1769,6 +2319,25 @@ static bool resize(struct x11_surface *s, struct yasl_private_vector2i size)
         free(s->pixels);
         s->image = NULL;
         s->pixels = NULL;
+    }
+
+    if (d->present_opcode && atomic_load(&s->present_eid) && d->has_shm && d->shm_pixmaps &&
+        s->window && shm_visual_direct(d, s, size)) {
+        struct x11_shm_buf bufs[2];
+        if (shm_buf_alloc(d, s->window, s->visual_depth, size, &bufs[0])) {
+            if (shm_buf_alloc(d, s->window, s->visual_depth, size, &bufs[1])) {
+                s->shm_bufs[0] = bufs[0];
+                s->shm_bufs[1] = bufs[1];
+                s->shm_present = true;
+                s->size = size;
+                s->base.size = size;
+                s->base.scale_120 = d->scale_120;
+                yasl_private_clock_note_resize(&s->clock, yasl_private_loop_now_ns() - start);
+                return true;
+            }
+            shm_buf_free(d, &bufs[0]);
+        }
+        if (d->lost) return false;
     }
 
     XImage *image = NULL;
@@ -2034,7 +2603,17 @@ static void surface_destroy(struct yasl_surface *base)
         pthread_mutex_unlock(&d->egl_mutex);
     }
 #endif
-    if (s->shm_active) {
+    /* Destroy the window before freeing SHM pixmaps so the server immediately aborts
+     * pending PresentPixmap operations and drops its pixmap references before XShmDetach;
+     * the server also frees the Present event context with the window. */
+    if (d->native && !d->lost && s->window) {
+        XDestroyWindow(d->native, s->window);
+        s->window = None;
+    }
+    if (s->shm_present) {
+        for (int i = 0; i < 2; i++) shm_buf_free(d, &s->shm_bufs[i]);
+        s->shm_present = false;
+    } else if (s->shm_active) {
         if (!d->lost) XShmDetach(d->native, &s->shm_info);
         if (s->image) XDestroyImage(s->image);
         if (s->shm_info.shmaddr) shmdt(s->shm_info.shmaddr);
@@ -2048,13 +2627,18 @@ static void surface_destroy(struct yasl_surface *base)
         s->pixels = NULL;
     }
     if (d->native && !d->lost) {
+        if (s->present_region) {
+            xfixes_destroy_region(d->native, d->xfixes_opcode, s->present_region);
+            s->present_region = 0;
+        }
         if (s->gc) XFreeGC(d->native, s->gc);
-        /* The server frees the Present event context with the window. */
-        if (s->window) XDestroyWindow(d->native, s->window);
         if (s->colormap) XFreeColormap(d->native, s->colormap);
     }
+    s->present_region = 0;
     /* The waiting tokens do not yield events, because the common layer unregistered the
      * surface's events before surface_destroy() runs. */
+    if (s->present_no_feedback) yasl_private_surface_del_timer(&s->base, s->present_no_feedback);
+    s->present_no_feedback = 0;
     if (s->present_guard) yasl_private_surface_del_timer(&s->base, s->present_guard);
     s->present_guard = 0;
     pthread_mutex_destroy(&s->present_lock);
@@ -2373,33 +2957,45 @@ static XIC create_ic(struct x11_display *d, struct x11_surface *s)
     return ic;
 }
 
+static void cpu_present_setup(struct x11_display *d, struct x11_surface *s,
+                              struct yasl_private_vector2i px)
+{
+    if (s->base.presenter != YASL_PRIVATE_PRESENTER_CPU || !d->native || !s->window)
+        return;
+    if (!d->present_opcode || !d->has_shm || !d->shm_pixmaps || !shm_visual_direct(d, s, px))
+        return;
+    present_listen(d, s);
+    if (atomic_load(&s->present_eid) && d->xfixes_opcode && d->xfixes_major >= 2)
+        s->present_region = xfixes_create_region(d->native, d->xfixes_opcode);
+}
+
 static struct yasl_surface *create_toplevel_visual(struct yasl_private_display *base,
         const struct yasl_private_window_spec *spec, Visual *visual, int depth,
         enum yasl_private_presenter presenter)
 {
     if (!spec) return NULL;
     struct x11_display *d = (struct x11_display *)base;
-    struct x11_surface *s = calloc(1, sizeof(*s));
-    if (!s) return NULL;
-    if (pthread_mutex_init(&s->present_lock, NULL)) { free(s); return NULL; }
-    s->base.display = base;
-    s->base.creation_flags = spec->flags | (spec->external_gpu ? 0u : YASL_PRIVATE_SURFACE_CPU);
-    s->base.presenter = presenter;
-    s->clock.refresh_ns = d->refresh_ns;
-    s->base.state = (spec->flags & YASL_PRIVATE_SURFACE_UNDECORATED) ? YASL_PRIVATE_STATE_CSD : 0;
-    if (spec->flags & YASL_PRIVATE_SURFACE_HIDDEN) s->base.state |= YASL_PRIVATE_STATE_SUSPENDED;
     /* Logical creation sizes become device pixels. */
     struct yasl_private_vector2i px = {yasl_scale_device_px(spec->size.x, d->scale_120),
                                        yasl_scale_device_px(spec->size.y, d->scale_120)};
+    if (!size_valid(px)) return NULL;
+    struct x11_surface *s = calloc(1, sizeof(*s));
+    if (!s) return NULL;
+    if (pthread_mutex_init(&s->present_lock, NULL)) { free(s); return NULL; }
+    s->acquired_idx = -1;
+    s->last_committed = -1;
+    s->last_presented = -1;
+    s->base.display = base;
+    s->base.creation_flags = spec->flags | (spec->external_gpu ? 0u : YASL_PRIVATE_SURFACE_CPU);
+    s->base.presenter = presenter;
+    s->tearing = spec->tearing;
+    s->clock.refresh_ns = d->refresh_ns;
+    s->base.state = (spec->flags & YASL_PRIVATE_SURFACE_UNDECORATED) ? YASL_PRIVATE_STATE_CSD : 0;
+    if (spec->flags & YASL_PRIVATE_SURFACE_HIDDEN) s->base.state |= YASL_PRIVATE_STATE_SUSPENDED;
     if (!visual) visual = DefaultVisual(d->native, d->screen);
     if (!depth) depth = DefaultDepth(d->native, d->screen);
     s->visual = visual;
     s->visual_depth = depth;
-    if (!resize(s, px)) {
-        pthread_mutex_destroy(&s->present_lock);
-        free(s);
-        return NULL;
-    }
     s->colormap = XCreateColormap(d->native, RootWindow(d->native, d->screen), visual, AllocNone);
     XSetWindowAttributes attrs = {.colormap = s->colormap, .border_pixel = 0, .background_pixel = 0};
     s->window = XCreateWindow(d->native, RootWindow(d->native, d->screen), 0, 0,
@@ -2410,10 +3006,16 @@ static struct yasl_surface *create_toplevel_visual(struct yasl_private_display *
         errno = ENODEV;
         return NULL;
     }
+    cpu_present_setup(d, s, px);
+    if (!resize(s, px)) {
+        surface_destroy(&s->base);
+        return NULL;
+    }
     s->base.native_handle = (void *)(uintptr_t)s->window;
     s->base.size = s->size;
     s->base.scale_120 = d->scale_120;
-    s->gc = XCreateGC(d->native, s->window, 0, NULL);
+    XGCValues gcv = {.graphics_exposures = False};
+    s->gc = XCreateGC(d->native, s->window, GCGraphicsExposures, &gcv);
     XSelectInput(d->native, s->window, ExposureMask | StructureNotifyMask |
             FocusChangeMask | KeyPressMask | KeyReleaseMask | PropertyChangeMask |
             (d->xi2 ? 0 : ButtonPressMask | ButtonReleaseMask |
@@ -2548,8 +3150,10 @@ static struct yasl_surface *create_gl_surface_locked(struct yasl_private_display
     }
     struct x11_surface *s = (struct x11_surface *)base_surface;
     s->gl_options = options;
-    /* Tearing bypasses the refresh, so it asks EGL for immediate swaps. */
+    /* Tearing bypasses the refresh, so it asks EGL for immediate swaps; EGL initializes new
+     * window surfaces to swap interval 1 until gl_make_current() applies s->swap_interval. */
     s->swap_interval = spec->tearing ? 0 : 1;
+    s->applied_swap_interval = 1;
     s->swap_min = 0;
     s->swap_max = INT_MAX;
     yasl_linux_egl_config_swap_range(&d->egl, config, &s->swap_min, &s->swap_max);
@@ -2607,7 +3211,8 @@ static bool gl_make_current(struct yasl_private_display *base, struct yasl_surfa
             errno = EINVAL;
         } else if (yasl_linux_egl_make_current(&d->egl, s->gl_surface, s->gl_context,
                                                &s->gl_options)) {
-            yasl_linux_egl_swap_interval(&d->egl, s->swap_interval);
+            if (yasl_linux_egl_swap_interval(&d->egl, s->swap_interval))
+                s->applied_swap_interval = s->swap_interval;
             ok = true;
         }
     }
@@ -2643,8 +3248,11 @@ static bool gl_swap_interval(struct yasl_private_display *base, struct yasl_surf
     s->swap_interval = interval;
     /* EGL applies the interval to the calling thread's draw surface, so apply it now
      * only when this surface is current here; otherwise gl_make_current applies it. */
-    bool ok = !yasl_linux_egl_is_current_surface(s->gl_surface) ||
-              yasl_linux_egl_swap_interval(&d->egl, interval);
+    bool ok = true;
+    if (yasl_linux_egl_is_current_surface(s->gl_surface)) {
+        ok = yasl_linux_egl_swap_interval(&d->egl, interval);
+        if (ok) s->applied_swap_interval = interval;
+    }
     pthread_mutex_unlock(&d->egl_mutex);
     return ok;
 }
@@ -2658,50 +3266,15 @@ static bool present_trackable(const struct x11_display *d)
     return d->present_opcode && d->egl.mesa_dri;
 }
 
-/* True when a swap of the surface waits for a refresh. EGL applies swap_interval clamped
+/* True when a swap of the surface waits for a refresh. EGL clamps applied_swap_interval
  * to the config's range, so under vblank_mode=0 Mesa sends interval 1 swaps with
  * PresentOptionAsync. The caller holds egl_mutex. */
 static bool swap_synced(const struct x11_surface *s)
 {
-    int interval = s->swap_interval;
+    int interval = s->applied_swap_interval;
     if (interval > s->swap_max) interval = s->swap_max;
     if (interval < s->swap_min) interval = s->swap_min;
     return interval >= 1;
-}
-
-/* Selects CompleteNotify on window in a new Present event context and returns its ID, or
- * 0 when the request could not be queued. libX11 does not export PresentSelectInput, so
- * the request is built by hand: major opcode, minor opcode, length in words, event context,
- * window, and event mask. */
-static uint32_t present_select(Display *dpy, Window window)
-{
-    struct { uint8_t major, minor; uint16_t length; uint32_t eid, window, mask; } *req;
-    LockDisplay(dpy);
-    uint32_t eid = (uint32_t)XAllocID(dpy);
-    /* _XGetRequest writes the major opcode and the length. */
-    req = _XGetRequest(dpy, (CARD8)present_wire_opcode, sizeof(*req));
-    if (req) {
-        req->minor = X_PresentSelectInput;
-        req->eid = eid;
-        req->window = (uint32_t)window;
-        req->mask = PresentCompleteNotifyMask;
-    }
-    UnlockDisplay(dpy);
-    SyncHandle();
-    /* Mesa sends its PresentPixmap requests through xcb, so Xlib's buffer must reach the
-     * server before the next swap does. */
-    XFlush(dpy);
-    return req ? eid : 0;
-}
-
-/* Selects the surface's Present event context at its first tagged swap, so idle and
- * untracked surfaces do not receive completions. Completions of earlier swaps carry serials
- * below every tagged entry, because the tracker counts each swap of the drawable. */
-static void present_listen(struct x11_display *d, struct x11_surface *s)
-{
-    if (atomic_load(&s->present_eid) || atomic_exchange(&s->present_selected, true))
-        return;
-    atomic_store(&s->present_eid, present_select(d->native, s->window));
 }
 
 static bool gl_swap_buffers(struct yasl_private_display *base, struct yasl_surface *surface,
@@ -2729,9 +3302,12 @@ static bool gl_swap_buffers(struct yasl_private_display *base, struct yasl_surfa
         /* The note comes before the swap, because the loop thread can read the completion
          * before eglSwapBuffers returns. Every swap counts toward the serials; a token
          * enters the tracker only while completions can arrive. */
+        uint64_t now = yasl_private_loop_now_ns();
+        uint64_t no_feedback_ns = present_guard_ns(d);
         pthread_mutex_lock(&s->present_lock);
         listening = atomic_load(&s->present_eid) && !atomic_load(&base->offline);
-        n = x11_present_note(&s->present, listening ? token : 0, synced, &tagged, out);
+        n = x11_present_note(&s->present, listening ? token : 0, synced, now, no_feedback_ns,
+                             &tagged, out);
         pthread_mutex_unlock(&s->present_lock);
     }
     bool ok = ready && yasl_linux_egl_swap_buffers(&d->egl, s->gl_surface);
@@ -2750,8 +3326,10 @@ static bool gl_swap_buffers(struct yasl_private_display *base, struct yasl_surfa
         return false;
     }
     *claimed = settled;
-    /* While Mesa's swap waits for an earlier completion, it can read YASL's completion
-     * from the socket into xcb's queue, where the loop's poll does not see it. */
+    /* While Mesa's swap waits for an earlier completion, or when Mesa's DRI3 loader reads
+     * the socket during framebuffer validation (loader_dri3_get_buffers), the loader can
+     * buffer YASL's completion into xcb's queue where the loop's poll does not see it. A
+     * validation-time read waits at most until the next swap's wake or X event. */
     if (listening)
         yasl_private_loop_wake(d->loop);
     /* A rendering thread can call gl_swap_buffers, so the frame clock and presented flag,
@@ -2959,6 +3537,9 @@ static struct yasl_surface *surface_create_popup(struct yasl_surface *parent_bas
     struct x11_surface *s = calloc(1, sizeof(*s));
     if (!s) return NULL;
     if (pthread_mutex_init(&s->present_lock, NULL)) { free(s); return NULL; }
+    s->acquired_idx = -1;
+    s->last_committed = -1;
+    s->last_presented = -1;
     s->base.display = parent_base->display;
     s->base.creation_flags = parent_base->creation_flags;
     s->base.presenter = YASL_PRIVATE_PRESENTER_CPU;
@@ -2979,7 +3560,7 @@ static struct yasl_surface *surface_create_popup(struct yasl_surface *parent_bas
     int root_x = 0, root_y = 0;
     struct yasl_private_vector2i actual_size;
     popup_calculate_position(d, parent, spec, &root_x, &root_y, &actual_size);
-    if (!resize(s, actual_size)) {
+    if (!size_valid(actual_size)) {
         pthread_mutex_destroy(&s->present_lock);
         free(s);
         return NULL;
@@ -3010,9 +3591,15 @@ static struct yasl_surface *surface_create_popup(struct yasl_surface *parent_bas
             surface_destroy(&s->base);
             return NULL;
         }
+        cpu_present_setup(d, s, actual_size);
+        if (!resize(s, actual_size)) {
+            surface_destroy(&s->base);
+            return NULL;
+        }
         s->base.native_handle = (void *)(uintptr_t)s->window;
         s->base.size = s->size;
-        s->gc = XCreateGC(d->native, s->window, 0, NULL);
+        XGCValues gcv = {.graphics_exposures = False};
+        s->gc = XCreateGC(d->native, s->window, GCGraphicsExposures, &gcv);
         XSelectInput(d->native, s->window, ExposureMask | StructureNotifyMask |
                 FocusChangeMask | KeyPressMask | KeyReleaseMask | PropertyChangeMask |
                 (d->xi2 ? 0 : ButtonPressMask | ButtonReleaseMask |
@@ -3033,6 +3620,9 @@ static struct yasl_surface *surface_create_popup(struct yasl_surface *parent_bas
         s->ic = create_ic(d, s);
         XMapRaised(d->native, s->window);
         XFlush(d->native);
+    } else {
+        s->size = actual_size;
+        s->base.size = actual_size;
     }
     s->next = d->surfaces;
     d->surfaces = s;
@@ -3916,29 +4506,43 @@ static void dispatch(struct yasl_private_display *base)
         if (!s) continue;
         switch (event.type) {
         case Expose:
-            if (s->base.presenter == YASL_PRIVATE_PRESENTER_CPU &&
-                s->presented && !s->direct_acquired && s->image && s->gc) {
-                /* Repaint exposed regions directly from the last committed image
-                 * without emitting a spurious REFRESH to the application. */
-                int x = event.xexpose.x > 0 ? event.xexpose.x : 0;
-                int y = event.xexpose.y > 0 ? event.xexpose.y : 0;
-                int64_t right = (int64_t)event.xexpose.x + event.xexpose.width;
-                int64_t bottom = (int64_t)event.xexpose.y + event.xexpose.height;
-                int w = (int)(right < s->size.x ? right : s->size.x) - x;
-                int h = (int)(bottom < s->size.y ? bottom : s->size.y) - y;
-                if (w > 0 && h > 0) {
-                    if (s->shm_active)
-                        XShmPutImage(d->native, s->window, s->gc, s->image,
-                                     x, y, x, y, (unsigned)w, (unsigned)h, False);
-                    else
-                        XPutImage(d->native, s->window, s->gc, s->image,
-                                  x, y, x, y, (unsigned)w, (unsigned)h);
+            if (s->base.presenter == YASL_PRIVATE_PRESENTER_CPU && s->gc) {
+                int shm_idx = s->shm_present
+                    ? (s->last_presented >= 0 ? s->last_presented : s->last_committed)
+                    : -1;
+                bool can_present_copy = shm_idx >= 0 &&
+                    (!s->direct_acquired || shm_idx != s->acquired_idx) &&
+                    s->shm_bufs[shm_idx].pixmap != None;
+                bool can_legacy_copy = !s->shm_present && s->presented &&
+                    !s->direct_acquired && s->image != NULL;
+                if (can_present_copy || can_legacy_copy) {
+                    /* Repaint exposed regions directly from the last presented pixmap or
+                     * legacy image without emitting a spurious REFRESH to the application. */
+                    int x = event.xexpose.x > 0 ? event.xexpose.x : 0;
+                    int y = event.xexpose.y > 0 ? event.xexpose.y : 0;
+                    int64_t right = (int64_t)event.xexpose.x + event.xexpose.width;
+                    int64_t bottom = (int64_t)event.xexpose.y + event.xexpose.height;
+                    int w = (int)(right < s->size.x ? right : s->size.x) - x;
+                    int h = (int)(bottom < s->size.y ? bottom : s->size.y) - y;
+                    if (w > 0 && h > 0) {
+                        if (can_present_copy)
+                            XCopyArea(d->native, s->shm_bufs[shm_idx].pixmap, s->window,
+                                      s->gc, x, y, (unsigned)w, (unsigned)h, x, y);
+                        else if (s->shm_active)
+                            XShmPutImage(d->native, s->window, s->gc, s->image,
+                                         x, y, x, y, (unsigned)w, (unsigned)h, False);
+                        else
+                            XPutImage(d->native, s->window, s->gc, s->image,
+                                      x, y, x, y, (unsigned)w, (unsigned)h);
+                    }
+                    if (event.xexpose.count == 0) {
+                        s->want_draw = false;
+                        XFlush(d->native);
+                    }
+                    break;
                 }
-                if (event.xexpose.count == 0) {
-                    s->want_draw = false;
-                    XFlush(d->native);
-                }
-            } else if (event.xexpose.count == 0) {
+            }
+            if (event.xexpose.count == 0) {
                 s->want_draw = false;
                 yasl_private_surface_notify_refresh(&s->base);
             }
@@ -4136,6 +4740,91 @@ static bool present_damage(struct x11_surface *s, const struct yasl_private_dama
     return true;
 }
 
+static bool present_shm_commit(struct x11_surface *s, int idx,
+                               const struct yasl_private_damage_list *damage)
+{
+    struct x11_display *d = (struct x11_display *)s->base.display;
+    if (d->lost) { errno = ENOTCONN; return false; }
+    struct x11_shm_buf *buf = &s->shm_bufs[idx];
+    struct x11_shm_buf *other = &s->shm_bufs[idx ^ 1];
+    buf->damage = *damage;
+
+    /* Combine this commit's damage with any uncopied damage from a skipped or in-flight
+     * commit so the server never leaves stale pixels on the window; before the first Copy
+     * completion after creation or resize, update the full window. */
+    struct yasl_private_damage_list effective = {0};
+    if (!s->window_valid || damage->n < 0 || s->skipped_damage.n < 0 ||
+        (other->busy && other->damage.n < 0)) {
+        effective.n = -1;
+    } else {
+        damage_merge(&effective, &s->skipped_damage);
+        if (other->busy) damage_merge(&effective, &other->damage);
+        damage_merge(&effective, damage);
+    }
+
+    uint32_t update = None;
+    if (effective.n >= 0 && d->xfixes_opcode && d->xfixes_major >= 2 && s->present_region) {
+        struct x11_wire_rect rects[YASL_PRIVATE_DAMAGE_MAX];
+        int count = effective.n;
+        for (int i = 0; i < count; i++) {
+            struct yasl_private_rect2i r = effective.rects[i];
+            rects[i] = (struct x11_wire_rect){
+                .x = (int16_t)r.x,
+                .y = (int16_t)r.y,
+                .width = (uint16_t)r.width,
+                .height = (uint16_t)r.height,
+            };
+        }
+        if (xfixes_set_region(d->native, d->xfixes_opcode, s->present_region, rects, count))
+            update = s->present_region;
+    }
+
+    uint64_t token = s->base.cpu_token;
+    bool synced = !s->tearing;
+    uint64_t now = yasl_private_loop_now_ns();
+    uint64_t no_feedback_ns = present_guard_ns(d);
+    struct x11_present_resolution out[X11_PRESENT_RING + 1];
+    int n = 0;
+    bool tagged = false, settled = false;
+    pthread_mutex_lock(&s->present_lock);
+    uint32_t serial = s->present.sent + 1;
+    bool listening = atomic_load(&s->present_eid) != 0 && !atomic_load(&d->base.offline);
+    n = x11_present_note(&s->present, listening ? token : 0, synced, now, no_feedback_ns,
+                         &tagged, out);
+    pthread_mutex_unlock(&s->present_lock);
+
+    uint32_t options = PresentOptionCopy | (s->tearing ? PresentOptionAsync : 0u);
+    bool sent = present_pixmap(d->native, d->present_opcode, s->window, buf->pixmap,
+                               serial, None, update, options);
+    if (sent && !d->lost) XFlush(d->native);
+    if (d->lost) sent = false;
+
+    pthread_mutex_lock(&s->present_lock);
+    n += x11_present_settle(&s->present, sent, now, &settled, out + n);
+    bool none = s->present.none;
+    if (sent) atomic_store(&s->present_synced, synced);
+    present_mirror(s);
+    pthread_mutex_unlock(&s->present_lock);
+    present_push(s, out, n);
+
+    if (!sent) {
+        errno = d->lost ? ENOTCONN : EIO;
+        return false;
+    }
+    if (settled)
+        s->base.cpu_token = 0;
+    buf->serial = serial;
+    buf->busy = !none;
+    s->last_committed = idx;
+    if (none) {
+        s->shm_bufs[0].busy = false;
+        s->shm_bufs[1].busy = false;
+    }
+    if (s->clock.source != YASL_PRIVATE_TIMING_PRESENTATION)
+        yasl_private_clock_presented(&s->clock, now, false);
+    return true;
+}
+
 static bool cpu_acquire(struct yasl_surface *base, struct yasl_private_framebuffer *out)
 {
     struct x11_surface *s = (struct x11_surface *)base;
@@ -4146,11 +4835,40 @@ static bool cpu_acquire(struct yasl_surface *base, struct yasl_private_framebuff
     struct x11_display *d = (struct x11_display *)base->display;
     if (!d || d->lost) { errno = ENOTCONN; return false; }
     if (s->direct_acquired) { errno = EBUSY; return false; }
-    if (!s->pixels || s->size.x <= 0 || s->size.y <= 0) { errno = EAGAIN; return false; }
+    if (s->size.x <= 0 || s->size.y <= 0) { errno = EAGAIN; return false; }
+    if (s->shm_present) {
+        /* Rotate away from last_committed so the last presented pixmap stays intact for
+         * Expose repaints and read_pixels whenever the other buffer is free. */
+        int start = s->last_committed >= 0 ? s->last_committed : 1;
+        int idx = -1;
+        for (int step = 1; step <= 2; step++) {
+            int cand = (start + step) & 1;
+            if (!s->shm_bufs[cand].busy && s->shm_bufs[cand].pixels) {
+                idx = cand;
+                break;
+            }
+        }
+        if (idx < 0) { errno = EAGAIN; return false; }
+        if (idx == s->last_presented) s->last_presented = -1;
+        if (idx == s->last_committed) s->last_committed = -1;
+        s->want_draw = false;
+        s->direct_acquired = true;
+        s->direct_stale = false;
+        s->acquired_idx = idx;
+        *out = (struct yasl_private_framebuffer){
+            .generation = yasl_private_frame_begin(base),
+            .pixels = s->shm_bufs[idx].pixels,
+            .size = s->size,
+            .stride_bytes = s->size.x * (int)sizeof(uint32_t),
+        };
+        return true;
+    }
+    if (!s->pixels) { errno = EAGAIN; return false; }
     s->want_draw = false;
     s->presented = false;
     s->direct_acquired = true;
     s->direct_stale = false;
+    s->acquired_idx = -1;
     *out = (struct yasl_private_framebuffer){
         .generation = yasl_private_frame_begin(base),
         .pixels = s->pixels,
@@ -4167,8 +4885,10 @@ static bool cpu_commit(struct yasl_surface *base, const struct yasl_private_fram
     if (!s) { errno = EINVAL; return false; }
     bool was_acquired = s->direct_acquired;
     bool stale = s->direct_stale;
+    int idx = s->acquired_idx;
     s->direct_acquired = false;
     s->direct_stale = false;
+    s->acquired_idx = -1;
     if (stale) { errno = ESTALE; return false; }
     if (!was_acquired || s->destroyed || base->presenter != YASL_PRIVATE_PRESENTER_CPU) {
         errno = EINVAL;
@@ -4176,9 +4896,19 @@ static bool cpu_commit(struct yasl_surface *base, const struct yasl_private_fram
     }
     struct x11_display *d = (struct x11_display *)base->display;
     if (!d || d->lost) { errno = ENOTCONN; return false; }
-    if (!fb || !damage || fb->pixels != s->pixels ||
-        fb->size.x != s->size.x || fb->size.y != s->size.y ||
+    if (!fb || !damage || fb->size.x != s->size.x || fb->size.y != s->size.y ||
         damage->n < -1 || damage->n > YASL_PRIVATE_DAMAGE_MAX) {
+        errno = EINVAL;
+        return false;
+    }
+    if (s->shm_present) {
+        if (idx < 0 || idx > 1 || fb->pixels != s->shm_bufs[idx].pixels) {
+            errno = EINVAL;
+            return false;
+        }
+        return present_shm_commit(s, idx, damage);
+    }
+    if (fb->pixels != s->pixels) {
         errno = EINVAL;
         return false;
     }
@@ -4194,6 +4924,7 @@ static void cpu_discard(struct yasl_surface *base)
     if (!s) return;
     s->direct_acquired = false;
     s->direct_stale = false;
+    s->acquired_idx = -1;
 }
 
 static void flush(struct yasl_private_display *base)
@@ -4232,6 +4963,7 @@ static bool prepare(struct yasl_private_display *base)
     if (!d->lost) {
         dispatch(base);
         flush(base);
+        present_arm_no_feedback(d);
     }
     if (d->lost) {
         drop_watch(d);
@@ -4300,6 +5032,31 @@ static double randr_refresh_ns(struct x11_display *d)
     }
     XRRFreeScreenResources(resources);
     return first;
+}
+
+static bool output_name_is_xwayland(const char *name, int len)
+{
+    return name && len >= 8 && strncmp(name, "XWAYLAND", 8) == 0;
+}
+
+/* Fallback for Xwayland before 23.1, which lacks the XWAYLAND extension but names its
+ * RandR outputs XWAYLAND0, XWAYLAND1, and so on. */
+static bool randr_has_xwayland_output(struct x11_display *d)
+{
+    if (!x11_syms()->xrandr_ready) return false;
+    Window root = RootWindow(d->native, d->screen);
+    XRRScreenResources *resources = XRRGetScreenResourcesCurrent(d->native, root);
+    if (!resources) return false;
+    bool found = false;
+    for (int i = 0; i < resources->noutput && !found; i++) {
+        XRROutputInfo *output = XRRGetOutputInfo(d->native, resources, resources->outputs[i]);
+        if (!output) continue;
+        if (output_name_is_xwayland(output->name, output->nameLen))
+            found = true;
+        XRRFreeOutputInfo(output);
+    }
+    XRRFreeScreenResources(resources);
+    return found;
 }
 #endif
 
@@ -4476,6 +5233,12 @@ static struct yasl_private_display *display_open(struct yasl_loop *loop,
         d->argb_depth = argb.depth;
     }
     d->has_shm = x11_dl.xext_ready && XShmQueryExtension(d->native);
+    if (d->has_shm) {
+        int shm_major = 0, shm_minor = 0;
+        Bool pixmaps = False;
+        if (XShmQueryVersion(d->native, &shm_major, &shm_minor, &pixmaps) && pixmaps)
+            d->shm_pixmaps = true;
+    }
     int xkb_opcode = 0, xkb_event = 0, xkb_error = 0;
     int xkb_major = XkbMajorVersion, xkb_minor = XkbMinorVersion;
     d->has_xkb = XkbQueryExtension(d->native, &xkb_opcode, &xkb_event, &xkb_error, &xkb_major, &xkb_minor);
@@ -4521,9 +5284,21 @@ static struct yasl_private_display *display_open(struct yasl_loop *loop,
     } else {
         d->present_opcode = 0;
     }
+    int xfixes_event, xfixes_error;
+    if (XQueryExtension(d->native, "XFIXES", &d->xfixes_opcode, &xfixes_event, &xfixes_error)) {
+        uint32_t fixes_major = 0, fixes_minor = 0;
+        if (xfixes_query_version(d->native, d->xfixes_opcode, 5, 0, &fixes_major, &fixes_minor))
+            d->xfixes_major = fixes_major;
+    } else {
+        d->xfixes_opcode = 0;
+    }
     int xwayland_opcode, xwayland_event, xwayland_error;
     d->xwayland = XQueryExtension(d->native, "XWAYLAND", &xwayland_opcode, &xwayland_event,
                                   &xwayland_error);
+#if YASL_HAS_XRANDR
+    if (!d->xwayland)
+        d->xwayland = randr_has_xwayland_output(d);
+#endif
     if (!loop) {
         d->loop = yasl_loop_create();
         d->owns_loop = true;
@@ -4966,8 +5741,14 @@ static bool read_pixels(struct yasl_surface *base, uint32_t *out, size_t cap,
                         struct yasl_private_vector2i *size)
 {
     struct x11_surface *s = (struct x11_surface *)base;
+    if (s->destroyed || s->direct_acquired) return false;
+    if (s->shm_present) {
+        int idx = s->last_committed >= 0 ? s->last_committed : s->last_presented;
+        if (idx < 0 || !s->shm_bufs[idx].pixels) return false;
+        return yasl_private_copy_frame(s->shm_bufs[idx].pixels, s->size, out, cap, size);
+    }
     /* presented stays set from the last commit until the next acquisition or resize. */
-    if (s->destroyed || s->direct_acquired || !s->presented || !s->pixels) return false;
+    if (!s->presented || !s->pixels) return false;
     return yasl_private_copy_frame(s->pixels, s->size, out, cap, size);
 }
 

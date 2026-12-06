@@ -898,6 +898,90 @@ static void test_present_native_gpu_pacing(void)
     fixture_done(&f);
     assert(yasl_loop_destroy(loop) == 0);
 }
+
+/* Verifies that configuring the YASL host window pacer for X11 sets
+ * WUI_TK_HOST_PACER_FIXED_RATE_ONLY, lets ESTIMATED CPU reports provide a FIXED-rate
+ * refresh phase, and rewrites X11 renderer reports to FIXED_RATE | ESTIMATED, whereas
+ * non-X11 windows reset with flags 0 and treat ESTIMATED-only reports as phase-less. */
+static void test_present_x11_fixed_rate_only(void)
+{
+    struct present_log log = { .token = 0x200u, .count_tokens = true };
+    struct present_fixture f;
+    fixture_init(&f, NULL);
+    wui_tk_host_observer obs = present_observer(&log);
+    wui_tk_yasl_host_set_observer(&f.host, &obs);
+    const wui_tk_pacer_state *ps = (const wui_tk_pacer_state *)(const void *)&f.w->pacer;
+
+    /* X11 configuration sets w->x11 and resets the pacer with FIXED_RATE_ONLY. */
+    wui_tk_yasl_window_configure_pacer(f.w, true, 16666667u);
+    assert(f.w->x11);
+    assert(ps->flags == WUI_TK_HOST_PACER_FIXED_RATE_ONLY);
+
+    /* An ESTIMATED X11 CPU report feeds the pacer's FIXED-rate phase under FIXED_RATE_ONLY. */
+    uint64_t tok = wui_tk_yasl_window_test_mark_present(f.w);
+    uint64_t now = wui_tk_time_now_ns();
+    fixture_dispatch(&f, presented_event(f.surface, tok, YASL_PRESENTED_SHOWN, now - 1000000u,
+                                         YASL_PRESENT_ESTIMATED));
+    assert(log.reports == 1u && !log.last.discarded);
+    assert(log.last.flags == WUI_TK_HOST_PRESENT_ESTIMATED);
+
+    wui_tk_host_frame_plan plan = {0};
+    wui_tk_host_plan_frame(&f.w->pacer, now, WUI_TK_HOST_FRAME_CONTINUOUS,
+                           WUI_TK_GPU_PRESENT_CAP_FEEDBACK | WUI_TK_GPU_PRESENT_CAP_TARGET,
+                           20000000u, &plan);
+    assert(plan.target_ns != 0u);
+    assert((plan.flags & WUI_TK_GPU_PRESENT_NEAREST) != 0u);
+
+    /* X11 renderer reports rewrite VARIABLE_RATE/VSYNC/HW flags to FIXED_RATE | ESTIMATED
+     * and still produce a FIXED-rate plan. */
+    wui_tk_yasl_window_configure_pacer(f.w, true, 20000000u);
+    wui_tk_gpu_present_info pinfo = {
+        .chain = 1u,
+        .refresh_ns = 20000000u,
+        .rate = WUI_TK_HOST_PRESENT_VARIABLE_RATE,
+        .caps = WUI_TK_GPU_PRESENT_CAP_FEEDBACK | WUI_TK_GPU_PRESENT_CAP_TARGET,
+    };
+    wui_tk_gpu_present_request req = {0};
+    f.w->hook.prepare(f.w->hook.userdata, &pinfo, &req);
+    wui_tk_gpu_present_report vrr_rep = {
+        .info = {
+            .token = req.token,
+            .presented_ns = now - 1000000u,
+            .received_ns = now,
+            .refresh_ns = 20000000u,
+            .flags = WUI_TK_HOST_PRESENT_VARIABLE_RATE | WUI_TK_HOST_PRESENT_VSYNC |
+                     WUI_TK_HOST_PRESENT_HW_CLOCK | WUI_TK_HOST_PRESENT_HW_COMPLETION,
+        },
+        .cookie = req.cookie,
+        .frame_start_ns = now - 3000000u,
+        .submit_ns = now - 2000000u,
+    };
+    f.w->hook.report(f.w->hook.userdata, &vrr_rep);
+    assert(log.reports == 2u && !log.last.discarded);
+    assert(log.last.flags == (WUI_TK_HOST_PRESENT_FIXED_RATE | WUI_TK_HOST_PRESENT_ESTIMATED));
+    plan = (wui_tk_host_frame_plan){0};
+    wui_tk_host_plan_frame(&f.w->pacer, now, WUI_TK_HOST_FRAME_CONTINUOUS,
+                           WUI_TK_GPU_PRESENT_CAP_FEEDBACK | WUI_TK_GPU_PRESENT_CAP_TARGET,
+                           20000000u, &plan);
+    assert(plan.target_ns != 0u);
+    assert((plan.flags & WUI_TK_GPU_PRESENT_NEAREST) != 0u);
+
+    /* Non-X11 configuration resets the pacer without FIXED_RATE_ONLY, so ESTIMATED-only
+     * reports do not establish a grid phase. */
+    wui_tk_yasl_window_configure_pacer(f.w, false, 20000000u);
+    assert(!f.w->x11);
+    assert(ps->flags == 0u);
+    tok = wui_tk_yasl_window_test_mark_present(f.w);
+    fixture_dispatch(&f, presented_event(f.surface, tok, YASL_PRESENTED_SHOWN, now - 1000000u,
+                                         YASL_PRESENT_ESTIMATED));
+    plan = (wui_tk_host_frame_plan){0};
+    wui_tk_host_plan_frame(&f.w->pacer, now, WUI_TK_HOST_FRAME_CONTINUOUS,
+                           WUI_TK_GPU_PRESENT_CAP_FEEDBACK | WUI_TK_GPU_PRESENT_CAP_TARGET,
+                           20000000u, &plan);
+    assert(plan.target_ns == 0u);
+
+    fixture_done(&f);
+}
 #endif /* !__APPLE__ */
 
 int main(void)
@@ -914,6 +998,7 @@ int main(void)
     test_present_failed_commit();
     test_present_stale_plan_cleared();
     test_present_native_gpu_pacing();
+    test_present_x11_fixed_rate_only();
 #endif
     return 0;
 }

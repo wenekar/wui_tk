@@ -198,6 +198,16 @@ static void window_present_report(void *userdata, const wui_tk_gpu_present_repor
     window_present_note(w, r, &info);
 }
 
+void wui_tk_yasl_window_configure_pacer(
+    wui_tk_yasl_window *w,
+    bool x11,
+    uint64_t refresh_hint_ns)
+{
+    w->x11 = x11;
+    wui_tk_host_reset_pacer(&w->pacer, refresh_hint_ns,
+                            x11 ? WUI_TK_HOST_PACER_FIXED_RATE_ONLY : 0u);
+}
+
 void wui_tk_yasl_window_frame_timer_stop(wui_tk_yasl_window *w)
 {
     if (w->frame_timer) {
@@ -977,9 +987,8 @@ wui_tk_yasl_window *wui_tk_yasl_window_open(
         goto fail;
     }
     w->natives[w->native_count - 1].gpu_layer = layer;
-    w->x11 = yasl_get_backend() == YASL_BACKEND_X11;
-    wui_tk_host_reset_pacer(&w->pacer, yasl_surface_frame_interval_ns(w->surface),
-                            w->x11 ? WUI_TK_HOST_PACER_FIXED_RATE_ONLY : 0u);
+    wui_tk_yasl_window_configure_pacer(w, yasl_get_backend() == YASL_BACKEND_X11,
+                                       yasl_surface_frame_interval_ns(w->surface));
     if (w->has_bg) {
         yasl_surface_set_background_color(w->surface, w->bg);
     }

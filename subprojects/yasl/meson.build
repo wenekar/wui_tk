@@ -38,14 +38,16 @@ if system == 'linux'
     xi = dependency('xi', required: get_option('x11'))
     x11_xkb = dependency('xkbcommon', required: get_option('x11'))
     xext = dependency('xext', required: get_option('x11'))
+    presentproto = dependency('presentproto', required: get_option('x11'))
     xrandr = dependency('xrandr', required: false)
-    has_x11 = x11.found() and xi.found() and x11_xkb.found() and xext.found()
+    has_x11 = x11.found() and xi.found() and x11_xkb.found() and xext.found() and presentproto.found()
     if has_x11
         deps += [
             x11.partial_dependency(compile_args: true, includes: true),
             xi.partial_dependency(compile_args: true, includes: true),
             x11_xkb,
             xext.partial_dependency(compile_args: true, includes: true),
+            presentproto.partial_dependency(compile_args: true, includes: true),
         ]
         if xrandr.found()
             deps += [xrandr.partial_dependency(compile_args: true, includes: true)]

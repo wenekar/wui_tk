@@ -17,7 +17,7 @@ On macOS, a drawable that Core Animation releases without running its presented 
 | Frames | Platform | Report | Report thread | VSYNC origin |
 |---|---|---|---|---|
 | YASL CPU frames | Wayland | Presentation time from `wp_presentation`, or discarded | UI thread | The compositor's presentation kind bits; headless Weston and sway set none |
-| YASL CPU frames | X11 | `WUI_TK_HOST_PRESENT_UNTRACKED`, because the X11 CPU path has no presentation source | UI thread | Not set |
+| YASL CPU frames | X11 | Presentation time from X11 Present (`PresentPixmap` with shared pixmaps), marked `WUI_TK_HOST_PRESENT_ESTIMATED`, or discarded on `Skip`; `WUI_TK_HOST_PRESENT_UNTRACKED` when Present, shared pixmaps, or a 32-bit TrueColor direct format is unavailable | UI thread | Not set |
 | YASL CPU frames | macOS | Not tracked | — | — |
 | SDL3 CPU frames | All | Not tracked | — | — |
 | Vulkan frames, YASL and SDL3 hosts | Linux, Windows | Presentation time from `VK_EXT_present_timing`, or discarded; not tracked when the driver lacks `VK_EXT_present_timing`. On X11 and Xwayland, hosts mark shown reports `ESTIMATED` and `FIXED_RATE` | The swapchain target's presentation feedback thread or the UI thread | The swapchain present mode (`FIFO`, `FIFO_LATEST_READY`, and `MAILBOX` with a non-estimated display stage; clear for `IMMEDIATE`, `FIFO_RELAXED`, and `ESTIMATED` stages) |

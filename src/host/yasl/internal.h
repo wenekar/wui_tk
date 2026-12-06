@@ -208,6 +208,12 @@ bool wui_tk_yasl_inject_pop(wui_tk_yasl_window *w, wui_tk_input_event *ev);
 void wui_tk_yasl_host_report_empty(wui_tk_yasl_host *host, wui_tk_yasl_window *last);
 /* Runs the service step of the owner. See wui_tk_yasl_host_hooks.service. */
 void wui_tk_yasl_host_run_service(wui_tk_yasl_host *host, uint64_t now_ms, bool modal);
+/* Configures the window's pacer for the active YASL backend: X11 resets with
+ * WUI_TK_HOST_PACER_FIXED_RATE_ONLY, while other backends use default flags. */
+void wui_tk_yasl_window_configure_pacer(
+    wui_tk_yasl_window *w,
+    bool x11,
+    uint64_t refresh_hint_ns);
 /* Deletes the frame timer of w and discards its pending plan, if any. */
 void wui_tk_yasl_window_frame_timer_stop(wui_tk_yasl_window *w);
 /* Deletes the frame timer of w, discards any pending plan, and reports every

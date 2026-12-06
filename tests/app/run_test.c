@@ -309,6 +309,7 @@ typedef struct presented_test {
     unsigned begins;
     bool wayland;
     bool x11_vulkan;
+    bool x11_cpu;
     atomic_uint reports;
     atomic_uint shown;
     _Atomic uint64_t display_ns;
@@ -345,6 +346,14 @@ static void presented_report(void *userdata, const wui_tk_host_presentation *inf
                                     WUI_TK_HOST_PRESENT_HW_COMPLETION;
             assert((info->flags & want) == want);
             assert((info->flags & forbid) == 0u);
+        } else if (test->x11_cpu) {
+            /* X11 CPU PresentPixmap uses SHM copies, which report ESTIMATED without VSYNC
+             * or hardware timing flags. */
+            const uint32_t forbid = WUI_TK_HOST_PRESENT_VSYNC |
+                                    WUI_TK_HOST_PRESENT_HW_CLOCK |
+                                    WUI_TK_HOST_PRESENT_HW_COMPLETION;
+            assert((info->flags & WUI_TK_HOST_PRESENT_ESTIMATED) != 0u);
+            assert((info->flags & forbid) == 0u);
         }
         atomic_fetch_add(&test->display_ns, info->presented_ns - info->token);
         uint64_t none = 0u;
@@ -369,6 +378,7 @@ static uint64_t presented_tick(wui_tk_widget *root, uint64_t now_ms) {
                    (!memcmp(info.platform.data, "X11", 3u) ||
                     !memcmp(info.platform.data, "x11", 3u));
         test->x11_vulkan = x11 && info.renderer == WUI_TK_APP_RENDERER_VULKAN;
+        test->x11_cpu = x11 && info.renderer == WUI_TK_APP_RENDERER_CPU;
     }
     if (++test->frames >= PRESENTED_FRAMES || atomic_load(&test->shown) >= PRESENTED_SHOWN) {
         wui_tk_app_request_quit(NULL);
@@ -426,8 +436,9 @@ static wui_tk_status run_presented(void) {
              * frame start to display bound. */
             assert(!refresh_ns || interval_ns < 3u * refresh_ns);
             assert(!refresh_ns || display_ns < 3u * refresh_ns);
-        } else if (test.x11_vulkan) {
-            /* Ensures X11 Vulkan U6=a flag checks actually ran on at least one shown frame. */
+        } else if (test.x11_vulkan || test.x11_cpu) {
+            /* Ensures X11 Vulkan U6=a and X11 CPU PresentPixmap flag checks ran on at
+             * least one shown frame. */
             assert(shown > 0u);
         }
     }

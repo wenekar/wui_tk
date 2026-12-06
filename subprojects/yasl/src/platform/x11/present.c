@@ -10,7 +10,8 @@ static struct x11_present_resolution without_time(const struct x11_present_entry
 }
 
 static struct x11_present_resolution resolve(const struct x11_present_entry *e,
-                                             const struct x11_present_complete *c, bool xwayland)
+                                             const struct x11_present_complete *c,
+                                             bool estimated_only)
 {
     struct x11_present_resolution r = without_time(e, YASL_PRESENTED_UNTRACKED);
     if (c->mode == PresentCompleteModeSkip) {
@@ -23,8 +24,9 @@ static struct x11_present_resolution resolve(const struct x11_present_entry *e,
     r.presented_ns = c->ust_us * 1000u;
     /* A Copy completes when the server schedules the copy, which can precede the GPU
      * work, and a compositing manager shows the copy a frame later; Xwayland reports the
-     * time of its own frame step. Only a Flip on Xorg carries the scanout time. */
-    if (!xwayland && c->mode == PresentCompleteModeFlip)
+     * time of its own frame step, and SHM pixmaps never flip. Only a Flip on Xorg carries
+     * the scanout time. */
+    if (!estimated_only && c->mode == PresentCompleteModeFlip)
         r.flags = YASL_PRESENT_HW_CLOCK | YASL_PRESENT_HW_COMPLETION | YASL_PRESENT_ZERO_COPY |
                   (e->synced ? YASL_PRESENT_VSYNC : 0u);
     else
@@ -46,7 +48,8 @@ static int drain_ring(struct x11_present_track *t, uint8_t outcome, struct x11_p
     return n;
 }
 
-int x11_present_note(struct x11_present_track *t, uint64_t token, bool synced, bool *tagged,
+int x11_present_note(struct x11_present_track *t, uint64_t token, bool synced, uint64_t now_ns,
+                     uint64_t no_feedback_ns, bool *tagged,
                      struct x11_present_resolution *out)
 {
     *tagged = false;
@@ -58,17 +61,19 @@ int x11_present_note(struct x11_present_track *t, uint64_t token, bool synced, b
         return 0;
     int n = 0;
     /* Without completions (no DRI3 on the server, or a driver that presents with
-     * PutImage), waiting tokens would never resolve, so they resolve now and later
-     * notes refuse tokens until a completion arrives. */
-    if (!t->seen && t->unanswered < X11_PRESENT_UNANSWERED &&
-        ++t->unanswered == X11_PRESENT_UNANSWERED) {
+     * PutImage), waiting tokens would never resolve. Requiring both X11_PRESENT_UNANSWERED
+     * tagged presents and no_feedback_ns since the first unanswered tagged present avoids
+     * tripping on a fast unthrottled startup burst before the first completion arrives. */
+    if (!t->seen && !t->none && t->unanswered >= X11_PRESENT_UNANSWERED - 1 &&
+        now_ns >= t->oldest_ns && now_ns - t->oldest_ns >= no_feedback_ns) {
+        t->unanswered = X11_PRESENT_UNANSWERED;
         t->none = true;
         n = drain_ring(t, YASL_PRESENTED_UNTRACKED, out);
     }
     if (t->none)
         return n;
     /* The oldest waiting token leaves before the new one enters, so the ring and the swap
-     * slot together never hold more than X11_PRESENT_RING tokens. */
+     * slot together never contain more than X11_PRESENT_RING tokens. */
     if (t->count == X11_PRESENT_RING) {
         out[n++] = without_time(&t->ring[t->head], YASL_PRESENTED_UNTRACKED);
         pop(t);
@@ -97,6 +102,12 @@ int x11_present_settle(struct x11_present_track *t, bool sent, uint64_t now_ns, 
     t->sent++;
     if (!tagged)
         return 0;
+    if (!t->seen && !t->none) {
+        if (t->unanswered == 0)
+            t->oldest_ns = now_ns;
+        if (t->unanswered < X11_PRESENT_UNANSWERED)
+            t->unanswered++;
+    }
     *claimed = true;
     if (t->result_ready) {
         t->result_ready = false;
@@ -108,14 +119,45 @@ int x11_present_settle(struct x11_present_track *t, bool sent, uint64_t now_ns, 
     return 0;
 }
 
+int x11_present_check_no_feedback(struct x11_present_track *t, uint64_t now_ns,
+                                  uint64_t no_feedback_ns,
+                                  struct x11_present_resolution *out)
+{
+    if (t->seen || t->none || t->unanswered < X11_PRESENT_UNANSWERED)
+        return 0;
+    if (now_ns < t->oldest_ns || now_ns - t->oldest_ns < no_feedback_ns)
+        return 0;
+    t->none = true;
+    return x11_present_drain(t, YASL_PRESENTED_UNTRACKED, out);
+}
+
+int x11_present_mark_no_feedback(struct x11_present_track *t,
+                                 struct x11_present_resolution *out)
+{
+    if (t->seen || t->none)
+        return 0;
+    t->none = true;
+    return x11_present_drain(t, YASL_PRESENTED_UNTRACKED, out);
+}
+
+int x11_present_reset_hung(struct x11_present_track *t, uint64_t now_ns,
+                           struct x11_present_resolution *out)
+{
+    if (!t->seen || t->none)
+        return 0;
+    t->last_serial = t->sent;
+    t->wait_ns = now_ns;
+    return x11_present_drain(t, YASL_PRESENTED_UNTRACKED, out);
+}
+
 int x11_present_complete(struct x11_present_track *t, const struct x11_present_complete *c,
-                         bool xwayland, uint64_t now_ns, bool *late,
+                         bool estimated_only, uint64_t now_ns, bool *late,
                          struct x11_present_resolution *out)
 {
     uint32_t serial = c->serial;
     /* Xorg executes a Copy at its target MSC even while the Flip of the previous swap waits
      * for its vblank, so that Flip completes after the Copy. Serials restart only with a
-     * new drawable, which gets a new tracker, so a serial at or below the newest one
+     * new drawable, which requires a new tracker, so a serial at or below the newest one
      * belongs to such a late completion. */
     *late = t->seen && (int32_t)(serial - t->last_serial) <= 0;
     if (*late)
@@ -123,25 +165,26 @@ int x11_present_complete(struct x11_present_track *t, const struct x11_present_c
     t->seen = true;
     t->none = false;
     t->unanswered = 0;
+    t->oldest_ns = 0;
     t->wait_ns = now_ns;
     t->last_serial = serial;
     int n = 0;
-    /* Each sent swap yields exactly one completion, so a waiting entry with a lower serial
-     * either lost its completion or completes late, and the tracker can no longer match
-     * it. */
+    /* Each sent present yields exactly one completion, so a waiting entry with a lower
+     * serial either lost its completion or completes late, and the tracker can no longer
+     * match it. */
     while (t->count && (int32_t)(t->ring[t->head].serial - serial) < 0) {
         out[n++] = without_time(&t->ring[t->head], YASL_PRESENTED_UNTRACKED);
         pop(t);
     }
     if (t->count) {
         if (t->ring[t->head].serial == serial) {
-            out[n++] = resolve(&t->ring[t->head], c, xwayland);
+            out[n++] = resolve(&t->ring[t->head], c, estimated_only);
             pop(t);
         }
     } else if (t->swap_tagged && !t->result_ready && (int32_t)(t->swap.serial - serial) <= 0) {
         /* The completion can overtake the return of the swap that sent it; the settle
          * delivers the result only when that swap succeeded. */
-        t->result = t->swap.serial == serial ? resolve(&t->swap, c, xwayland)
+        t->result = t->swap.serial == serial ? resolve(&t->swap, c, estimated_only)
                                              : without_time(&t->swap, YASL_PRESENTED_UNTRACKED);
         t->result_ready = true;
     }

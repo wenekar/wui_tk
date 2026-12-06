@@ -117,6 +117,9 @@ def main():
                         'display-glamor', x_log, servers), XDG_SESSION_TYPE='x11')
                     glamor.pop('WAYLAND_DISPLAY', None)
                     run_case(contract, ['x11'], glamor, 'x11 glamor')
+                    for binary in x11_only:
+                        if 'cpu-present' in Path(binary).name:
+                            run_case(binary, [], glamor, 'x11 glamor')
                     if gl != '-':
                         run_case(gl, ['x11'], dict(glamor, YASL_TEST_X11_GL_REPORTS='shown'),
                                  'x11 glamor')

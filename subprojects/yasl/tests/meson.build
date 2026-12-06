@@ -142,8 +142,12 @@ if has_x11
 endif
 x11_input_args = []
 if has_x11 and get_option('integration_tests')
-    x11_input_args += [executable('yasl-input-x11-test', 'x11/test_input.c',
-        include_directories: inc, dependencies: [yasl_dep, x11])]
+    x11_input_args += [
+        executable('yasl-input-x11-test', 'x11/test_input.c',
+            include_directories: inc, dependencies: [yasl_dep, x11]),
+        executable('yasl-cpu-present-x11-test', 'x11/test_cpu_present.c',
+            include_directories: inc, dependencies: [yasl_dep, x11]),
+    ]
 endif
 if get_option('integration_tests')
     display_test_sources = has_cocoa ? files('cocoa/display.m') : []

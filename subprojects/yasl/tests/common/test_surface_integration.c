@@ -300,8 +300,8 @@ static yasl_event commit_tagged(yasl_surface *s, uint64_t token, uint64_t *commi
 }
 /* Commits tagged frames one at a time and requires one PRESENTED event per token. On
  * Wayland the compositor shows each frame within four refresh intervals of the commit, at
- * the refresh that YASL_TEST_REFRESH_NS names when set; X11 and Cocoa CPU frames report
- * UNTRACKED. */
+ * the refresh that YASL_TEST_REFRESH_NS names when set; on X11 CPU PresentPixmap shows
+ * each frame ESTIMATED within six refresh intervals; Cocoa CPU frames report UNTRACKED. */
 static void test_presented_tokens(yasl_surface *s, enum yasl_backend backend)
 {
     const char *refresh_env = getenv("YASL_TEST_REFRESH_NS");
@@ -311,11 +311,11 @@ static void test_presented_tokens(yasl_surface *s, enum yasl_backend backend)
      * the report of a tagged frame arrives, the timed frames start on an idle surface. */
     uint64_t committed;
     yasl_event report = commit_tagged(s, 100, &committed);
-    assert(backend != YASL_BACKEND_WAYLAND || report.action == YASL_PRESENTED_SHOWN);
+    assert(backend == YASL_BACKEND_COCOA || report.action == YASL_PRESENTED_SHOWN);
     uint64_t last_shown = report.present.presented_ns;
     for (uint64_t token = 1; token <= 8; token++) {
         report = commit_tagged(s, token, &committed);
-        if (backend != YASL_BACKEND_WAYLAND) {
+        if (backend == YASL_BACKEND_COCOA) {
             assert(report.action == YASL_PRESENTED_UNTRACKED && report.present.presented_ns == 0);
             assert(report.present.refresh_ns == yasl_surface_frame_interval_ns(s));
             continue;
@@ -326,9 +326,18 @@ static void test_presented_tokens(yasl_surface *s, enum yasl_backend backend)
                 (long long)(report.present.presented_ns - committed), (unsigned long long)refresh,
                 report.present.flags);
         assert(report.action == YASL_PRESENTED_SHOWN);
-        assert(!expected_refresh || refresh == expected_refresh);
-        assert(report.present.presented_ns >= committed &&
-               report.present.presented_ns <= committed + 4 * refresh);
+        assert(refresh >= 1000000ull && refresh <= 1000000000ull);
+        if (backend == YASL_BACKEND_WAYLAND) {
+            assert(!expected_refresh || refresh == expected_refresh);
+            assert(report.present.presented_ns >= committed &&
+                   report.present.presented_ns <= committed + 4 * refresh);
+        } else {
+            assert(report.present.flags == YASL_PRESENT_ESTIMATED);
+            /* Xwayland reports the refresh of its own mode, which can be shorter than the
+             * compositor's frame interval that paces its frame steps. */
+            assert(report.present.presented_ns >= committed &&
+                   report.present.presented_ns <= committed + 6 * refresh);
+        }
         assert(report.present.presented_ns > last_shown);
         last_shown = report.present.presented_ns;
     }
