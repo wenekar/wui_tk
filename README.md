@@ -13,7 +13,7 @@
 | `font` | `font.h`, `cell_font.h`, `icons.h` | `scene`, `base` | Per-session (`wui_tk_font_session`) FreeType, HarfBuzz, and Core Text shaping, cell-font metrics and grapheme interning, `5x7` fallback bitmap glyphs, monospace phase caching, `512x512` R8 and lazy RGBA8 glyph atlases, and read-only memory-mapped font files |
 | `render` | `gpu.h`, `render.h`, `grid.h` | `font`, `scene`, `base` | Dynamic Vulkan 1.3 and Metal GPU compositors, runtime-dispatched SIMD CPU rasterizers (including direct XRGB output via `wui_tk_renderer_render_xrgb()`), and cell-grid damage planners |
 | `ui` | `ui.h`, `css.h`, `look.h`, `view.h`, `widgets.h`, `accessibility.h`, `chrome.h`, `audit.h`, `script.h` | `font`, `scene`, `base` | Retained widget trees and built-in controls, CSS stylesheets, theme catalogs with JSON export, accessibility trees, window chrome layout detection, UI audits, and retained input replay scripts |
-| `host` | `host_spi.h` | `ui`, `render`, `font`, `scene`, `base` | Window host adapter operations table (`wui_tk_app_window_ops`) and shared Metal presentation observer bridge |
+| `host` | `host_spi.h` | `ui`, `render`, `font`, `scene`, `base` | Window host adapter operations table (`wui_tk_app_window_ops`), shared frame pacer (`wui_tk_host_common`), and Metal presentation observer bridge |
 | `host/sdl3` | `host_sdl3.h` | `host`, `ui`, `render`, `font`, `scene`, `base` | SDL3 retained event translation, wake latches, resize pacing, clipboard, IME, cursor caching, and Vulkan surface creation |
 | `host/yasl` | `host_yasl.h`, `host_yasl_inspector.h`, `host_yasl_testing.h` | `host`, `ui`, `render`, `font`, `scene`, `base` | YASL multi-window host, input adapter, AccessKit accessibility provider, UI inspector server, and headless test hooks |
 | `app` | `app.h` | Enabled host adapters, `host`, and core toolkit modules | Single-window runner for a retained widget root |
@@ -99,13 +99,13 @@ Enable `-Dexamples=true` in Meson or `-DWUI_TK_BUILD_EXAMPLES=ON` in CMake. Meso
 | `wui_tk_example_counter` | [`examples/counter.c`](examples/counter.c) | Parent-owned widget tree and typed callbacks |
 | `wui_tk_example_widgets` | [`examples/widgets_demo.c`](examples/widgets_demo.c) | Theme switching, radio groups, collapsible sliders, editable single-line and selectable multiline text, and a split-pane drag sandbox |
 
-The widget gallery replaces the former immediate-mode demo. Its divider, sample tile, and drag pad use pointer capture in example-local retained widgets. Its header shows the previous frame's render time from `wui_tk_app_info.render_ms` and the time from frame start to display presentation, which reads `n/a` until the host delivers a `wui_tk_host_observer.on_presented` report with a presentation time, and labels an estimated time as an estimate. As of 2026-12-06, YASL reports CPU and OpenGL frames on Wayland and X11, where X11 CPU frames and copied X11 OpenGL frames carry estimates, Vulkan reports frames on drivers with `VK_EXT_present_timing` (with X11 and Xwayland reports marked as fixed-rate estimates), and Metal reports its frames. [`docs/presentation-feedback.md`](docs/presentation-feedback.md) lists the report sources. On macOS with Metal, the app runner waits for a drawable on a worker while the UI thread handles input; the frame is built once the drawable is available. Neither gallery timer includes that earlier wait. Run `build/examples/wui_tk_example_widgets --cpu` to use CPU rendering unless `WUI_TK_RENDERER` overrides it.
+The widget gallery replaces the former immediate-mode demo. Its divider, sample tile, and drag pad use pointer capture in example-local retained widgets. Its header shows the previous frame's render time from `wui_tk_app_info.render_ms` and the time from frame start to display presentation, which reads `n/a` until the host delivers a `wui_tk_host_observer.on_presented` report with a presentation time, and labels an estimated time as an estimate. As of 2026-12-06, YASL reports CPU and OpenGL frames on Wayland and X11 (where X11 CPU frames, copied X11 OpenGL frames, and Xwayland OpenGL frames carry estimates), Vulkan reports frames on drivers with `VK_EXT_present_timing` (with X11 and Xwayland reports marked as fixed-rate estimates), and Metal reports its frames. [`docs/presentation-feedback.md`](docs/presentation-feedback.md) lists the report sources. On macOS with Metal, the app runner waits for a drawable on a worker while the UI thread handles input; the frame is built once the drawable is available. Neither gallery timer includes that earlier wait. Run `build/examples/wui_tk_example_widgets --cpu` to use CPU rendering unless `WUI_TK_RENDERER` overrides it.
 
 | Launch variable | Values | Default |
 |---|---|---|
 | `WUI_TK_SURFACE` | `auto`, `yasl`, `sdl3` | Try YASL, then SDL3, when built |
 | `WUI_TK_RENDERER` | `auto`, `cpu`, `vulkan`, `metal` (`opengl`, `d3d12`, and `dx12` are recognized as unavailable and return `WUI_TK_ERR_UNSUPPORTED`) | Try the platform's GPU backend, then CPU, when built |
-| `WUI_TK_PRESENT` | `sync`, `immediate` | `sync` |
+| `WUI_TK_PRESENT` | `sync`, `immediate` | `sync` (vsync-paced presentation; `immediate` allows tearing on Vulkan and disables display sync on Metal) |
 
 The runner reads the overrides at launch and tries compatible combinations. An explicit renderer selection requires that backend to initialize and present on the selected host. A retained node constructor appends the node to its parent and transfers ownership to that parent. Pass `NULL` for a detached node, then pass the root to the runner to transfer ownership. To quit from a retained callback, call `wui_tk_app_request_quit(NULL)` on the UI thread.
 
@@ -116,6 +116,7 @@ The runner reads the overrides at launch and tries compatible combinations. An e
 | [UI library](docs/ui-library-state.md) | Widgets, actions, layout, and ownership |
 | [Build a window screen](docs/ui-screen-guide.md) | Screen creation, mounting, styling, and debugging |
 | [Font API](docs/font-api.md) | Glyph ownership, caches, and thread rules |
+| [Presentation feedback](docs/presentation-feedback.md) | Presentation timestamps, report sources, frame pacing, and D3D12 plug-in point |
 
 ## Language usage
 
@@ -193,7 +194,7 @@ revision = main
 depth = 1
 
 [provide]
-dependency_names = wui_tk, wui_tk-base, wui_tk-scene, wui_tk-font, wui_tk-render, wui_tk-ui, wui_tk-host-yasl, wui_tk-host-sdl3, wui_tk-app
+dependency_names = wui_tk, wui_tk-base, wui_tk-scene, wui_tk-font, wui_tk-render, wui_tk-ui, wui_tk-host-common, wui_tk-host-yasl, wui_tk-host-sdl3, wui_tk-app
 ```
 
 `wui_tk/meson.build` registers those names through `meson.override_dependency()` (`wui_tk-host-sdl3` is registered when `host_sdl3` is enabled, and `wui_tk-app` is registered when `host_yasl` or `host_sdl3` is enabled). Reference `dependency('wui_tk')` for the umbrella library, or request individual module dependencies such as `dependency('wui_tk-ui')` or `dependency('wui_tk-app')`, in the parent `meson.build`:
@@ -231,7 +232,7 @@ find_package(wui_tk CONFIG REQUIRED)
 target_link_libraries(my_app PRIVATE wui_tk::wui_tk)
 ```
 
-The installed package also provides the individual targets `wui_tk::base`, `wui_tk::scene`, `wui_tk::font`, `wui_tk::render`, `wui_tk::ui`, and `wui_tk::host_yasl`, plus `wui_tk::host_sdl3` and `wui_tk::app` when the build enables those targets.
+The installed package also provides the individual targets `wui_tk::base`, `wui_tk::scene`, `wui_tk::font`, `wui_tk::render`, `wui_tk::ui`, `wui_tk::host_common`, and `wui_tk::host_yasl`, plus `wui_tk::host_sdl3` and `wui_tk::app` when the build enables those targets.
 
 On Windows, the `directwrite` setting uses FreeType and HarfBuzz for role fonts. The Windows cell-font adapter is a stub.
 
