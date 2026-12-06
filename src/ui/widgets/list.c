@@ -70,52 +70,58 @@ static bool has_selectable_item(const wui_tk_list *l) {
     return false;
 }
 
-static char *shortcut_text(const wui_tk_list_item *it) {
-    const char *check = (it->flags & WUI_TK_LIST_ITEM_CHECKED) ? "\xe2\x9c\x93" : "";
-    const char *arrow = (it->flags & WUI_TK_LIST_ITEM_SUBMENU) ? "\xe2\x80\xba" : "";
-    char *keys = wui_tk_utf8_sanitize_dup(wui_tk_cstr(it->shortcut ? it->shortcut : ""));
+static bool shortcut_text(const wui_tk_list_item *item, const char **atext) {
+    const char *check = (item->flags & WUI_TK_LIST_ITEM_CHECKED) ? "\xe2\x9c\x93" : "";
+    const char *arrow = (item->flags & WUI_TK_LIST_ITEM_SUBMENU) ? "\xe2\x80\xba" : "";
+    const char *shortcut = item->shortcut ? item->shortcut : "";
+    *atext = NULL;
+    if (!*check && !*arrow && !*shortcut) {
+        return true;
+    }
+    char *keys = wui_tk_utf8_sanitize_dup(wui_tk_cstr(shortcut));
     if (!keys) {
-        return NULL;
+        return false;
     }
-    const char *parts[] = { check, keys, arrow };
-    size_t len = 0u;
-    for (size_t i = 0u; i < 3u; i++) {
-        if (parts[i][0]) {
-            len += strlen(parts[i]) + 1u;
-        }
-    }
-    char *out = len > 0u ? (char *)malloc(len) : NULL;
-    if (out) {
-        out[0] = '\0';
-        for (size_t i = 0u; i < 3u; i++) {
-            if (!parts[i][0]) {
-                continue;
-            }
-            if (out[0]) {
-                strcat(out, " ");
-            }
-            strcat(out, parts[i]);
-        }
+    size_t length = strlen(keys);
+    char *text = length <= SIZE_MAX - 9u ? malloc(length + 9u) : NULL;
+    if (text) {
+        snprintf(text, length + 9u, "%s%s%s%s%s", check,
+            *check && *keys ? " " : "", keys, *arrow && (*check || *keys) ? " " : "", arrow);
+        *atext = text;
     }
     free(keys);
-    return out;
+    return text != NULL;
 }
 
-static void free_items(wui_tk_list *l) {
-    for (int32_t i = 0; i < l->state.n; i++) {
-        free((char *)l->state.items[i].label);
-        free((char *)l->state.items[i].shortcut);
-    }
-    free(l->state.items);
-    l->state.items = NULL;
+static void free_item(wui_tk_list_item *item) {
+    free((char *)item->label);
+    free((char *)item->shortcut);
+    free((char *)item->key);
 }
 
-static void free_rows(wui_tk_list *l) {
-    for (int32_t i = 0; i < l->state.n; i++) {
-        wui_tk_widget_destroy(&l->state.rows[i].widget);
+static bool copy_item(wui_tk_list_item *item, const wui_tk_list_item *source) {
+    item->action = source->action;
+    item->flags = source->flags | (source->label ? 0u : WUI_TK_LIST_ITEM_SEPARATOR);
+    if (source->key) {
+        item->key = wui_tk_utf8_sanitize_dup(wui_tk_cstr(source->key));
+        if (!item->key) {
+            return false;
+        }
     }
-    free(l->state.rows);
-    l->state.rows = NULL;
+    if (source->label) {
+        item->label = wui_tk_utf8_sanitize_dup(wui_tk_cstr(source->label));
+        if (!item->label) {
+            return false;
+        }
+    }
+    return (item->flags & WUI_TK_LIST_ITEM_SEPARATOR) || shortcut_text(source, &item->shortcut);
+}
+
+static void destroy_rows(wui_tk_list_row *rows, int32_t count) {
+    /* The first row owns the array so dispatch can defer its release. */
+    for (int32_t i = count; i > 0; i--) {
+        wui_tk_widget_destroy(&rows[i - 1].widget);
+    }
 }
 
 static int32_t edge_or(
@@ -669,11 +675,13 @@ void wui_tk_list_select_edge(wui_tk_list *l, int32_t dir) {
 }
 
 static bool activate(wui_tk_list *l, int32_t index) {
-    if (index < 0 || !selectable(&l->state.items[index])) {
+    if (index < 0 || index >= l->state.n || !selectable(&l->state.items[index])) {
         return false;
     }
+    uint64_t row = wui_tk_widget_accessibility_id(&l->state.rows[index].widget);
     wui_tk_list_select(l, index);
-    if (!wui_tk_widget_is_destroyed(&l->widget)) {
+    if (!wui_tk_widget_is_destroyed(&l->widget) && index < l->state.n &&
+        wui_tk_widget_accessibility_id(&l->state.rows[index].widget) == row) {
         notify(l, WUI_TK_ACTION_ACTIVATE, index);
     }
     return true;
@@ -799,8 +807,13 @@ static wui_tk_cursor list_cursor(const wui_tk_widget *widget, wui_tk_vec2i pos) 
 static void list_destroy(wui_tk_widget *widget) {
     wui_tk_list *l = list_of(widget);
     list_paint_cache_clear(l);
-    free_rows(l);
-    free_items(l);
+    destroy_rows(l->state.rows, l->state.n);
+    for (int32_t i = 0; i < l->state.n; i++) {
+        free_item(&l->state.items[i]);
+    }
+    free(l->state.items);
+    l->state.rows = NULL;
+    l->state.items = NULL;
     l->state.n = 0;
 }
 
@@ -838,7 +851,24 @@ void wui_tk_list_init(wui_tk_list *l) {
     l->state.allow_focus = true;
     wui_tk_widget_init(&l->widget, &LIST_OPS, NULL);
     wui_tk_widget_set_focusable(&l->widget, false);
-    wui_tk_list_set_style_class(l, NULL);
+    wui_tk_widget_set_builtin_identity(&l->widget, "menu-list", NULL);
+}
+
+wui_tk_widget *wui_tk_list_widget(wui_tk_list *l) {
+    return l ? &l->widget : NULL;
+}
+
+wui_tk_list *wui_tk_list_of(wui_tk_widget *widget) {
+    return widget && widget->ops == &LIST_OPS ? list_of(widget) : NULL;
+}
+
+wui_tk_list *wui_tk_list_new(wui_tk_widget *parent) {
+    wui_tk_list *widget = malloc(sizeof(*widget));
+    if (!widget) {
+        return NULL;
+    }
+    wui_tk_list_init(widget);
+    return wui_tk_widget_finish_new(&widget->widget, parent, true) ? widget : NULL;
 }
 
 void wui_tk_list_set_focusable(wui_tk_list *l, bool focusable) {
@@ -849,15 +879,6 @@ void wui_tk_list_set_focusable(wui_tk_list *l, bool focusable) {
     wui_tk_widget_set_focusable(&l->widget, focusable && has_selectable_item(l));
 }
 
-void wui_tk_list_set_style_class(wui_tk_list *l, const char *class_name) {
-    if (!l) {
-        return;
-    }
-    snprintf(l->state.style_class, sizeof(l->state.style_class), "%s%smenu-list",
-             class_name ? class_name : "", class_name ? " " : "");
-    wui_tk_widget_set_style_identity(&l->widget, l->state.style_class, NULL, NULL);
-}
-
 void wui_tk_list_set_wrap_navigation(wui_tk_list *l, bool wrap) {
     if (!l) {
         return;
@@ -865,62 +886,95 @@ void wui_tk_list_set_wrap_navigation(wui_tk_list *l, bool wrap) {
     l->state.stop_at_edges = !wrap;
 }
 
-bool wui_tk_list_set_items(
-    wui_tk_list *l,
-    const wui_tk_list_item *items,
-    int32_t n) {
-    if (!l) {
-        return false;
+static int32_t selected_after_splice(const wui_tk_list *list, const wui_tk_list_item *items,
+                                      int32_t count, int32_t index, int32_t removed, int32_t added) {
+    int32_t selected = list->state.selected;
+    if (selected < index) {
+        return selected;
     }
-    free_rows(l);
-    free_items(l);
-    l->state.n = 0;
-    l->state.hovered = -1;
-    l->state.pressed = false;
-    l->state.selected = -1;
-    drop_clear(l);
-    wui_tk_widget_invalidate(&l->widget);
-    if (!items || n <= 0) {
-        wui_tk_widget_set_focusable(&l->widget, false);
-        return true;
+    if (selected - index >= removed) {
+        return selected - removed + added;
     }
-    l->state.items = (wui_tk_list_item *)calloc((size_t)n, sizeof(*l->state.items));
-    l->state.rows = (wui_tk_list_row *)calloc((size_t)n, sizeof(*l->state.rows));
-    if (!l->state.items || !l->state.rows) {
-        free(l->state.items);
-        free(l->state.rows);
-        l->state.items = NULL;
-        l->state.rows = NULL;
-        wui_tk_widget_set_focusable(&l->widget, false);
-        return false;
-    }
-    for (int32_t i = 0; i < n; i++) {
-        wui_tk_list_item *it = &l->state.items[i];
-        *it = (wui_tk_list_item){
-            .action = items[i].action,
-            .flags = items[i].flags
-        };
-        if (items[i].label) {
-            it->label = wui_tk_utf8_sanitize_dup(wui_tk_cstr(items[i].label));
+    const wui_tk_list_item *previous = &list->state.items[selected];
+    for (int32_t i = 0; i < count; i++) {
+        const char *key = previous->key ? items[i].key : items[i].label;
+        const char *old_key = previous->key ? previous->key : previous->label;
+        if (key && old_key && selectable(&items[i]) && strcmp(key, old_key) == 0) {
+            return i;
         }
-        if (!it->label) {
-            it->flags |= WUI_TK_LIST_ITEM_SEPARATOR;
-        } else if ((it->flags & WUI_TK_LIST_ITEM_SEPARATOR) == 0u) {
-            wui_tk_list_item tmp = {
-                .shortcut = items[i].shortcut,
-                .flags = it->flags
-            };
-            it->shortcut = shortcut_text(&tmp);
-        }
-        wui_tk_list_row *row = &l->state.rows[i];
-        row->list = l;
-        row->index = i;
-        wui_tk_widget_init(&row->widget, &ROW_OPS, NULL);
-        wui_tk_widget_add_child(&l->widget, &row->widget);
-        l->state.n = i + 1;
     }
-    wui_tk_widget_set_focusable(&l->widget, l->state.allow_focus && has_selectable_item(l));
-    return true;
+    return -1;
+}
+
+wui_tk_status wui_tk_list_splice(
+    wui_tk_list *list, int32_t index, int32_t remove_count,
+    const wui_tk_list_item *items, int32_t add_count) {
+    if (!list || list->widget.impl.destroyed || index < 0 || index > list->state.n ||
+        remove_count < 0 || remove_count > list->state.n - index || add_count < 0 ||
+        (add_count && !items)) {
+        return WUI_TK_ERR_INVALID_ARG;
+    }
+    if (!remove_count && !add_count) {
+        return WUI_TK_OK;
+    }
+    int32_t remaining = list->state.n - remove_count;
+    if (add_count > INT32_MAX - remaining) {
+        return WUI_TK_ERR_OVERFLOW;
+    }
+    int32_t count = remaining + add_count;
+    wui_tk_list_item *next = count ? calloc((size_t)count, sizeof(*next)) : NULL;
+    wui_tk_list_row *rows = count ? calloc((size_t)count, sizeof(*rows)) : NULL;
+    if (count && (!next || !rows)) {
+        free(next);
+        free(rows);
+        return WUI_TK_ERR_OUT_OF_MEMORY;
+    }
+    for (int32_t i = 0; i < add_count; i++) {
+        if (!copy_item(&next[index + i], &items[i])) {
+            for (int32_t j = 0; j <= i; j++) {
+                free_item(&next[index + j]);
+            }
+            free(next);
+            free(rows);
+            return WUI_TK_ERR_OUT_OF_MEMORY;
+        }
+    }
+    for (int32_t i = 0; i < index; i++) {
+        next[i] = list->state.items[i];
+    }
+    for (int32_t i = index + remove_count; i < list->state.n; i++) {
+        next[i - remove_count + add_count] = list->state.items[i];
+    }
+
+    int32_t selected = selected_after_splice(list, next, count, index, remove_count, add_count);
+    wui_tk_widget_storage_enter();
+    destroy_rows(list->state.rows, list->state.n);
+    for (int32_t i = 0; i < remove_count; i++) {
+        free_item(&list->state.items[index + i]);
+    }
+    free(list->state.items);
+    list->state.items = next;
+    list->state.rows = rows;
+    list->state.n = count;
+    list->state.hovered = -1;
+    list->state.pressed = false;
+    list->state.selected = selected;
+    drop_clear(list);
+    for (int32_t i = 0; i < count; i++) {
+        rows[i].list = list;
+        rows[i].index = i;
+        wui_tk_widget_init(&rows[i].widget, &ROW_OPS, NULL);
+        rows[i].widget.impl.owns_storage = i == 0;
+        wui_tk_widget_add_child(&list->widget, &rows[i].widget);
+    }
+    wui_tk_widget_invalidate(&list->widget);
+    wui_tk_widget_set_focusable(&list->widget, list->state.allow_focus && has_selectable_item(list));
+    wui_tk_widget_storage_leave();
+    return WUI_TK_OK;
+}
+
+wui_tk_status wui_tk_list_set_items(wui_tk_list *list, const wui_tk_list_item *items, int32_t n) {
+    return wui_tk_list_splice(list, 0, wui_tk_list_count(list), items, n);
 }
 
 void wui_tk_list_pin_metrics(wui_tk_list *l, const wui_tk_list *like) {
@@ -945,7 +999,8 @@ bool wui_tk_list_has_items(
         const wui_tk_list_item *shown = &l->state.items[i];
         const wui_tk_list_item *item = &items[i];
         uint32_t flags = item->flags | (item->label ? 0u : WUI_TK_LIST_ITEM_SEPARATOR);
-        if (shown->action != item->action || shown->flags != flags) {
+        if (shown->action != item->action || shown->flags != flags ||
+            !wui_tk_str_eq(wui_tk_cstr(shown->key), wui_tk_cstr(item->key))) {
             return false;
         }
         if (!item->label || !shown->label) {
@@ -964,11 +1019,14 @@ bool wui_tk_list_has_items(
             .shortcut = item->shortcut,
             .flags = flags
         };
-        char *shortcut = shortcut_text(&tmp);
+        const char *shortcut;
+        if (!shortcut_text(&tmp, &shortcut)) {
+            return false;
+        }
         bool same = (shortcut && shown->shortcut)
             ? (strcmp(shortcut, shown->shortcut) == 0)
             : (!shortcut && !shown->shortcut);
-        free(shortcut);
+        free((char *)shortcut);
         if (!same) {
             return false;
         }

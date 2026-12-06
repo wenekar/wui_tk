@@ -1,4 +1,6 @@
 /* Borrowed length-delimited string and byte slices for wui_tk.
+ * Built-in widget constructors, text setters, and item models accept NUL-terminated UTF-8.
+ * Use wui_tk_str when an API takes a byte count or returns a borrowed slice.
  *
  * Contract: A slice with len == 0 is always empty even when data is non-NULL.
  * No wui_tk function reads or dereferences data when len == 0. */

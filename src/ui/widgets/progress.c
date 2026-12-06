@@ -5,6 +5,7 @@
 #include "wui_tk/accessibility.h"
 #include "wui_tk/widgets.h"
 
+#include <stdlib.h>
 #include <stdio.h>
 
 #define PROGRESS_CELLS 12
@@ -139,7 +140,20 @@ void wui_tk_progress_init(wui_tk_progress *progress) {
     }
     *progress = (wui_tk_progress){0};
     wui_tk_widget_init(&progress->widget, &PROGRESS_OPS, NULL);
-    wui_tk_widget_set_style_identity(&progress->widget, "progress", NULL, "progress");
+    wui_tk_widget_set_builtin_identity(&progress->widget, "progress", "progress");
+}
+
+wui_tk_widget *wui_tk_progress_widget(wui_tk_progress *progress) {
+    return progress ? &progress->widget : NULL;
+}
+
+wui_tk_progress *wui_tk_progress_new(wui_tk_widget *parent) {
+    wui_tk_progress *widget = malloc(sizeof(*widget));
+    if (!widget) {
+        return NULL;
+    }
+    wui_tk_progress_init(widget);
+    return wui_tk_widget_finish_new(&widget->widget, parent, true) ? widget : NULL;
 }
 
 void wui_tk_progress_set_value(wui_tk_progress *progress, float value) {

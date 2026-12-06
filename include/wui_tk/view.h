@@ -949,6 +949,7 @@ WUI_TK_EXPORT const wui_tk_css_style *wui_tk_widget_resolved_style(
     ((type *)((char *)(ptr) - offsetof(type, member)))
 #define WUI_TK_WIDGET(w) (&(w)->widget)
 
+/* Work requested by a widget change. Measurement also invalidates layout. */
 typedef enum wui_tk_widget_invalidation {
     WUI_TK_WIDGET_INVALIDATE_NONE = 0,
     WUI_TK_WIDGET_INVALIDATE_MEASURE = 1 << 0,
@@ -956,16 +957,31 @@ typedef enum wui_tk_widget_invalidation {
     WUI_TK_WIDGET_INVALIDATE_PAINT = 1 << 2
 } wui_tk_widget_invalidation;
 
+/* Callback table borrowed by a custom widget for its lifetime. Callbacks run on the UI
+ * thread. Omit callbacks that use the toolkit defaults. */
 typedef struct wui_tk_widget_ops {
+    /* Static type name used by the inspector. */
     const char *name;
+    /* Updates model-derived state and children before CSS resolution and layout. */
     void (*prepare)(struct wui_tk_widget *widget);
+    /* Returns the preferred size within the given pixel constraints. The default
+     * measures visible, in-flow children as a stack. */
     wui_tk_vec2i (*measure)(const struct wui_tk_widget *widget, wui_tk_constraints constraints);
+    /* Positions children inside bounds, which use surface pixel coordinates. The
+     * default places visible children as a stack and honors explicit placements. */
     void (*layout)(struct wui_tk_widget *widget, wui_tk_rect2i bounds);
+    /* Returns true to consume an event. The event and its data are borrowed for the call. */
     bool (*event)(struct wui_tk_widget *widget, const wui_tk_ui_event *event);
+    /* Reports whether pos hits the widget in surface coordinates. The default tests bounds. */
     bool (*hit_test)(const struct wui_tk_widget *widget, wui_tk_vec2i pos);
+    /* Updates time-dependent state. Returns the next absolute deadline in milliseconds on
+     * the now_ms clock, or 0 when idle. Invalidate any state that changes the scene. */
     uint64_t (*tick)(struct wui_tk_widget *widget, uint64_t now_ms);
+    /* Releases widget resources after its children are destroyed. The owner frees storage. */
     void (*destroy)(struct wui_tk_widget *widget);
+    /* Adds the widget's own paint commands in widget-local pixels after layout. */
     void (*paint)(const struct wui_tk_widget *widget, wui_tk_paint_context *paint);
+    /* Refreshes style-dependent state after CSS resolution and before layout. */
     void (*style_changed)(struct wui_tk_widget *widget);
     void (*reveal)(struct wui_tk_widget *widget, struct wui_tk_widget *descendant);
     wui_tk_cursor (*cursor)(const struct wui_tk_widget *widget, wui_tk_vec2i pos);
@@ -978,6 +994,8 @@ typedef struct wui_tk_widget_ops {
     bool clip_children;
     bool key_release;
     bool width_sensitive;
+    /* Releases widget-specific interaction state when the widget becomes disabled. */
+    void (*cancel_interaction)(struct wui_tk_widget *widget);
 } wui_tk_widget_ops;
 
 typedef enum wui_tk_style_channel {
@@ -1009,6 +1027,7 @@ typedef struct wui_tk_widget_impl {
     bool destroyed;
     bool owns_storage;
     bool hidden;
+    bool disabled;
     bool focusable;
     bool modal;
     bool pointer_transparent;
@@ -1029,6 +1048,8 @@ typedef struct wui_tk_widget_impl {
     const char *style_class;
     const char *style_id;
     const char *style_tag;
+    const char *builtin_class;
+    const char *builtin_tag;
     char *owned_class;
     char *owned_id;
     char *owned_tag;
@@ -1058,6 +1079,8 @@ typedef struct wui_tk_widget {
     wui_tk_css_scale_ctx style_scale;
 } wui_tk_widget;
 
+/* Initializes caller-owned storage for a custom widget. The widget borrows ops and
+ * userdata until destruction. Call on the UI thread before attaching the widget. */
 WUI_TK_EXPORT void wui_tk_widget_init(
     struct wui_tk_widget *widget,
     const wui_tk_widget_ops *ops,
@@ -1086,6 +1109,11 @@ WUI_TK_EXPORT struct wui_tk_surface *wui_tk_widget_surface(const struct wui_tk_w
 
 WUI_TK_EXPORT void wui_tk_widget_set_hidden(struct wui_tk_widget *widget, bool hidden);
 WUI_TK_EXPORT bool wui_tk_widget_is_hidden(const struct wui_tk_widget *widget);
+/* Disables input and applies :disabled to widget and its descendants while the flag
+ * is set. Releases focus and pointer capture in the subtree. Accepts NULL. */
+WUI_TK_EXPORT void wui_tk_widget_set_disabled(struct wui_tk_widget *widget, bool disabled);
+/* Returns true when widget or an ancestor is disabled. Returns false for NULL. */
+WUI_TK_EXPORT bool wui_tk_widget_is_disabled(const struct wui_tk_widget *widget);
 WUI_TK_EXPORT bool wui_tk_widget_is_destroyed(const struct wui_tk_widget *widget);
 WUI_TK_EXPORT void wui_tk_widget_set_placement(struct wui_tk_widget *widget, wui_tk_placement placement);
 WUI_TK_EXPORT wui_tk_placement wui_tk_widget_placement(const struct wui_tk_widget *widget);
@@ -1097,6 +1125,9 @@ WUI_TK_EXPORT bool wui_tk_widget_needs_layout(const struct wui_tk_widget *widget
 WUI_TK_EXPORT bool wui_tk_widget_needs_measure(const struct wui_tk_widget *widget);
 WUI_TK_EXPORT bool wui_tk_widget_is_style_current(const struct wui_tk_widget *widget);
 
+/* Registers the handler that receives actions from widget and its descendants. Return
+ * true to consume an action or false to continue bubbling. The toolkit borrows userdata.
+ * Pass NULL for fn to clear the handler. Accepts NULL widget. */
 WUI_TK_EXPORT void wui_tk_widget_set_action_handler(struct wui_tk_widget *widget, wui_tk_action_fn fn, void *userdata);
 WUI_TK_EXPORT void wui_tk_widget_set_event_handler(struct wui_tk_widget *widget, wui_tk_event_fn fn, void *userdata);
 WUI_TK_EXPORT void wui_tk_widget_set_key_capture(struct wui_tk_widget *widget, wui_tk_capture_fn fn, void *userdata);
@@ -1107,22 +1138,32 @@ WUI_TK_EXPORT void wui_tk_widget_set_destroy_observer(
 
 WUI_TK_EXPORT bool wui_tk_widget_event(struct wui_tk_widget *widget, const wui_tk_ui_event *event);
 
-/* Borrows class/id/tag strings without copying (caller keeps alive). */
-WUI_TK_EXPORT void wui_tk_widget_set_style_identity(
+/* Copies the application classes, ID, and tag, and invalidates CSS matching. Built-in
+ * classes remain active. Pass NULL or an empty string to clear the corresponding
+ * application attribute. A cleared tag uses the built-in tag. Returns WUI_TK_ERR_INVALID_ARG
+ * for a NULL or destroyed widget, or WUI_TK_ERR_OUT_OF_MEMORY on allocation failure.
+ * The previous identity survives failure. */
+WUI_TK_EXPORT wui_tk_status wui_tk_widget_set_style_identity(
     struct wui_tk_widget *widget,
-    const char *class_name,
+    const char *class_names,
     const char *id_name,
     const char *tag_name);
 
-/* Copies class/id/tag slices internally and invalidates style. */
-WUI_TK_EXPORT wui_tk_status wui_tk_widget_set_identity(
-    struct wui_tk_widget *widget,
-    wui_tk_str class_name,
-    wui_tk_str id_name,
-    wui_tk_str tag_name);
+/* Replaces the copied application CSS classes while preserving built-in classes, the
+ * ID, and the tag. Separate class names with spaces. Pass NULL or an empty string to
+ * clear the application classes. Returns WUI_TK_ERR_INVALID_ARG for a NULL or destroyed
+ * widget, or WUI_TK_ERR_OUT_OF_MEMORY on allocation failure. */
+WUI_TK_EXPORT wui_tk_status wui_tk_widget_set_class(
+    struct wui_tk_widget *widget, const char *class_names);
 
+/* Borrows the inspector key until it is replaced or the widget is destroyed. Pass NULL
+ * for key to clear it. Accepts NULL widget. */
 WUI_TK_EXPORT void wui_tk_widget_set_debug_key(struct wui_tk_widget *widget, const char *key);
+/* Requests measurement, layout, and paint after the widget's preferred size changes.
+ * Accepts NULL. */
 WUI_TK_EXPORT void wui_tk_widget_invalidate(struct wui_tk_widget *widget);
+/* Requests a frame on the owning surface and invalidates the specified work.
+ * Measurement invalidation also invalidates layout. Accepts NULL. */
 WUI_TK_EXPORT void wui_tk_widget_invalidate_flags(struct wui_tk_widget *widget, uint32_t flags);
 
 WUI_TK_EXPORT void wui_tk_widget_set_focusable(struct wui_tk_widget *widget, bool focusable);
@@ -1188,13 +1229,9 @@ typedef enum wui_tk_box_direction {
     WUI_TK_BOX_STACK = 2
 } wui_tk_box_direction;
 
-typedef struct wui_tk_box {
-    wui_tk_widget widget;
-    uint8_t direction;
-    uint8_t reserved[3];
-} wui_tk_box;
+/* Flex container handle. */
+typedef struct wui_tk_box wui_tk_box;
 
-WUI_TK_EXPORT void wui_tk_box_init(wui_tk_box *box);
 /* Creates a horizontal box and appends it to parent. Pass NULL
  * for a detached box. Returns NULL on allocation failure or when parent rejects the child. */
 WUI_TK_EXPORT wui_tk_widget *wui_tk_row_new(wui_tk_widget *parent);
@@ -1202,12 +1239,8 @@ WUI_TK_EXPORT wui_tk_widget *wui_tk_row_new(wui_tk_widget *parent);
  * Returns NULL on allocation failure or when parent rejects the child. */
 WUI_TK_EXPORT wui_tk_widget *wui_tk_column_new(wui_tk_widget *parent);
 WUI_TK_EXPORT void wui_tk_box_set_direction(wui_tk_box *box, wui_tk_box_direction direction);
-static inline struct wui_tk_widget *wui_tk_box_widget(wui_tk_box *box) {
-    if (box && !box->widget.ops) {
-        wui_tk_box_init(box);
-    }
-    return box ? &box->widget : NULL;
-}
+/* Returns the base widget borrowed from box, or NULL for a NULL handle. */
+WUI_TK_EXPORT wui_tk_widget *wui_tk_box_widget(wui_tk_box *box);
 
 /* ---------------------------------------------------------------------------
  * Surface, overlays, modal focus stack, DND hover, IME, and post queue
@@ -1507,9 +1540,10 @@ typedef struct wui_tk_node_input_props {
     uint8_t reserved[6];
 } wui_tk_node_input_props;
 
+/* Dropdown choice with NUL-terminated label and value. A NULL value uses the label. */
 typedef struct wui_tk_dropdown_item {
-    wui_tk_str label;
-    wui_tk_str value;
+    const char *label;
+    const char *value;
 } wui_tk_dropdown_item;
 
 typedef struct wui_tk_node_dropdown_props {
@@ -1528,11 +1562,14 @@ typedef struct wui_tk_node_scrollview_props {
     uint8_t reserved[3];
 } wui_tk_node_scrollview_props;
 
+/* List item with NUL-terminated text and an optional stable key. NULL label creates
+ * a separator. When key is NULL, selection follows the label across replacements. */
 typedef struct wui_tk_list_item {
     const char *label;
     const char *shortcut;
     int32_t action;
     uint32_t flags;
+    const char *key;
 } wui_tk_list_item;
 
 typedef wui_tk_list_item wui_tk_menu_item;

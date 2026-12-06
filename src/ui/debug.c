@@ -218,6 +218,19 @@ bool wui_tk_debug_path(
     return true;
 }
 
+static bool matches_class(const char *classes, const char *name) {
+    size_t length = strlen(name);
+    for (const char *p = classes; *p;) {
+        p += strspn(p, " \t\r\n\f");
+        size_t token = strcspn(p, " \t\r\n\f");
+        if (token && token == length && memcmp(p, name, length) == 0) {
+            return true;
+        }
+        p += token;
+    }
+    return false;
+}
+
 static const wui_tk_widget *find_by(
     const wui_tk_widget *w,
     char kind,
@@ -229,7 +242,7 @@ static const wui_tk_widget *find_by(
                      : kind == '#' ? w->impl.style_id
                      : kind == '@' ? w->impl.debug_key
                                    : wui_tk_debug_type_name(w);
-    if (have && strcmp(have, name) == 0) {
+    if (have && (strcmp(have, name) == 0 || (kind == '.' && matches_class(have, name)))) {
         return w;
     }
     for (const wui_tk_widget *c = w->first_child; c; c = c->next_sibling) {

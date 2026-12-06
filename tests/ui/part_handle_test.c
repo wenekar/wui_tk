@@ -1,6 +1,8 @@
 #ifndef _POSIX_C_SOURCE
 #  define _POSIX_C_SOURCE 200809L
 #endif
+#include "../../src/ui/widgets_internal.h"
+
 #include <assert.h>
 #include <signal.h>
 #include <stdint.h>
@@ -315,7 +317,7 @@ static void shutdown_rebuild_test(void) {
     wui_tk_box_init(&root);
     wui_tk_widget_set_style_identity(&root.widget, "panel", NULL, "panel");
     wui_tk_input_init(&input);
-    assert(wui_tk_input_set_text(&input, "after shutdown"));
+    assert(wui_tk_input_set_text(&input, "after shutdown") == WUI_TK_OK);
     assert(wui_tk_widget_add_child(&root.widget, &input.widget));
     assert(wui_tk_surface_set_root(&surface, &root.widget));
     wui_tk_surface_resize(&surface, wui_tk_vec2i_make(200, 40));

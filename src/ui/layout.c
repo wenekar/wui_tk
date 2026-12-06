@@ -836,7 +836,7 @@ wui_tk_vec2i wui_tk_layout_measure(wui_tk_widget *root, wui_tk_constraints const
         pass_destroy(&pass);
         return wui_tk_vec2i_make(0, 0);
     }
-    collect_node(&pass, 0u, root, available, is_layout_container(root, true));
+    collect_node(&pass, 0u, root, available, true);
     for (int attempt = 0; !pass.failed && attempt < 4; attempt++) {
         if (attempt > 0) {
             compute_naturals(&pass);

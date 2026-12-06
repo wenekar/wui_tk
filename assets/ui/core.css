@@ -81,6 +81,8 @@
 .menu-list .menu-separator { height: 1px; margin: 4px 6px; background: var(--border); }
 .text-input { background: var(--surface); border-color: var(--border); border-width: 1px; border-radius: 4px; padding: 2px 1ch; min-width: 20ch; cursor: text; }
 .text-input:focus { border-color: var(--accent); }
+.text-input:disabled { opacity: 0.6; cursor: default; }
+.menu-list:disabled { opacity: 0.6; }
 .text-input-text { color: var(--fg); }
 .text-input-text.empty { color: var(--dim-fg); }
 .text-input-selection { background: var(--selection-bg); }

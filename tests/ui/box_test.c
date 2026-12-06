@@ -1,3 +1,5 @@
+#include "../../src/ui/widgets_internal.h"
+
 #include "wui_tk/audit.h"
 #include "wui_tk/ui.h"
 #include "wui_tk/view.h"
@@ -160,7 +162,7 @@ static void wrapped_label_test(void) {
     wui_tk_box_set_direction(&column, WUI_TK_BOX_COLUMN);
     wui_tk_widget_set_style_identity(&column.widget, "column", NULL, NULL);
     wui_tk_label_init(&label);
-    assert(wui_tk_label_set_text(&label, "aaaaa bbbbb ccccc"));
+    assert(wui_tk_label_set_text(&label, "aaaaa bbbbb ccccc") == WUI_TK_OK);
     wui_tk_button_init(&button);
     wui_tk_button_set_text(&button, "OK");
     assert(wui_tk_css_parse(

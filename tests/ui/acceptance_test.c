@@ -1,3 +1,5 @@
+#include "../../src/ui/widgets_internal.h"
+
 #include "wui_tk/css.h"
 #include "wui_tk/ui.h"
 #include "wui_tk/view.h"
@@ -45,6 +47,8 @@ static bool on_action(
 
 static void screen_init(acceptance_screen *s, wui_tk_surface *surface) {
     memset(s, 0, sizeof(*s));
+    wui_tk_scrollview_init(&s->scroll);
+    wui_tk_input_init(&s->input);
 
     wui_tk_box_set_direction(&s->root, WUI_TK_BOX_COLUMN);
     wui_tk_widget_set_style_identity(WUI_TK_WIDGET(&s->root), "acceptance-root", NULL, "box");

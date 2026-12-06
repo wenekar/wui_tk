@@ -429,6 +429,11 @@ static void wake_write(int fd)
 
 void yasl_private_loop_kick(yasl_loop *l)
 {
+    yasl_loop_wake(l);
+}
+
+void yasl_loop_wake(yasl_loop *l)
+{
     if (l) wake_write(l->wake_wfd);
 }
 

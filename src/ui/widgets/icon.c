@@ -195,8 +195,21 @@ void wui_tk_icon_init(wui_tk_icon *icon) {
     }
     *icon = (wui_tk_icon){0};
     wui_tk_widget_init(&icon->widget, &ICON_OPS, NULL);
-    wui_tk_widget_set_style_identity(&icon->widget, "icon", NULL, "icon");
+    wui_tk_widget_set_builtin_identity(&icon->widget, "icon", "icon");
     wui_tk_widget_set_keeps_press_focus(&icon->widget, true);
+}
+
+wui_tk_widget *wui_tk_icon_widget(wui_tk_icon *icon) {
+    return icon ? &icon->widget : NULL;
+}
+
+wui_tk_icon *wui_tk_icon_new(wui_tk_widget *parent) {
+    wui_tk_icon *widget = malloc(sizeof(*widget));
+    if (!widget) {
+        return NULL;
+    }
+    wui_tk_icon_init(widget);
+    return wui_tk_widget_finish_new(&widget->widget, parent, true) ? widget : NULL;
 }
 
 void wui_tk_icon_set_image(wui_tk_icon *icon, const wui_tk_image_ref *image) {
@@ -217,9 +230,9 @@ bool wui_tk_icon_has_image(const wui_tk_icon *icon) {
            icon->state.image.size.x > 0 && icon->state.image.size.y > 0;
 }
 
-bool wui_tk_icon_set_label(wui_tk_icon *icon, const char *label) {
-    if (!icon) {
-        return false;
+wui_tk_status wui_tk_icon_set_label(wui_tk_icon *icon, const char *label) {
+    if (!icon || icon->widget.impl.destroyed) {
+        return WUI_TK_ERR_INVALID_ARG;
     }
     wui_tk_icon_widget(icon);
     if (!label) {
@@ -227,14 +240,14 @@ bool wui_tk_icon_set_label(wui_tk_icon *icon, const char *label) {
     }
     size_t len = strlen(label);
     if (len > (size_t)INT_MAX) {
-        return false;
+        return WUI_TK_ERR_OVERFLOW;
     }
     if (strcmp(wui_tk_icon_label(icon), label) == 0) {
-        return true;
+        return WUI_TK_OK;
     }
     char *copy = len > 0u ? (char *)malloc(len + 1u) : NULL;
     if (len > 0u && !copy) {
-        return false;
+        return WUI_TK_ERR_OUT_OF_MEMORY;
     }
     if (copy) {
         memcpy(copy, label, len + 1u);
@@ -242,7 +255,7 @@ bool wui_tk_icon_set_label(wui_tk_icon *icon, const char *label) {
     free(icon->state.label);
     icon->state.label = copy;
     wui_tk_widget_invalidate(&icon->widget);
-    return true;
+    return WUI_TK_OK;
 }
 
 const char *wui_tk_icon_label(const wui_tk_icon *icon) {

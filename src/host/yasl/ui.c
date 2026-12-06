@@ -65,7 +65,11 @@ bool wui_tk_yasl_ui_mount(
     if (fonts && wui_tk_grid_get_cell_metrics(fonts, ui->ui_font, &m) != WUI_TK_OK) {
         fprintf(stderr, "wui_tk_yasl_ui: cell font init failed; using fallback metrics\n");
     }
-    wui_tk_yasl_ui_root_init(w);
+    if (!wui_tk_yasl_ui_root_init(w)) {
+        ui->mounted = false;
+        ui->spec = (wui_tk_yasl_ui_spec){0};
+        return false;
+    }
     struct yasl_surface *surface = wui_tk_yasl_window_surface(w);
     if (surface) {
         wui_tk_yasl_ui_relayout(w);
@@ -238,13 +242,13 @@ void *wui_tk_yasl_ui_content(const wui_tk_yasl_window *w)
 wui_tk_menu *wui_tk_yasl_ui_menu(wui_tk_yasl_window *w)
 {
     struct wui_tk_yasl_ui *ui = wui_tk_yasl_ui_of(w);
-    return ui ? &ui->menu : NULL;
+    return ui ? ui->menu : NULL;
 }
 
 wui_tk_menu_layer *wui_tk_yasl_ui_menu_layer(wui_tk_yasl_window *w)
 {
     struct wui_tk_yasl_ui *ui = wui_tk_yasl_ui_of(w);
-    return ui ? &ui->menu_layer : NULL;
+    return ui ? ui->menu_layer : NULL;
 }
 
 int wui_tk_yasl_ui_menu_popups(const wui_tk_yasl_window *w)

@@ -11,7 +11,6 @@
 #include <string.h>
 
 enum {
-    BUTTON_DISABLED = 1u << 0,
     BUTTON_PRESSED  = 1u << 1,
     BUTTON_HOVERED  = 1u << 2,
     BUTTON_FOCUSED  = 1u << 3,
@@ -103,7 +102,6 @@ static bool button_set_state(wui_tk_button *button, unsigned state) {
     if ((state & BUTTON_HOVERED) != 0u) pseudo |= WUI_TK_CSS_PSEUDO_HOVER;
     if ((state & (BUTTON_PRESSED | BUTTON_ENTER_PRESSED | BUTTON_SPACE_PRESSED)) != 0u) pseudo |= WUI_TK_CSS_PSEUDO_ACTIVE;
     if ((state & BUTTON_FOCUSED) != 0u) pseudo |= WUI_TK_CSS_PSEUDO_FOCUS;
-    if ((state & BUTTON_DISABLED) != 0u) pseudo |= WUI_TK_CSS_PSEUDO_DISABLED;
     if ((state & BUTTON_CHECKED) != 0u) pseudo |= WUI_TK_CSS_PSEUDO_CHECKED;
     wui_tk_widget_set_style_pseudo(&button->widget, pseudo);
     wui_tk_widget_invalidate_flags(&button->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
@@ -140,9 +138,6 @@ static bool button_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
         if (!event->data.window_focused) {
             button_set_state(button, button->state.flags & ~(BUTTON_ENTER_PRESSED | BUTTON_SPACE_PRESSED));
         }
-        return false;
-    }
-    if ((button->state.flags & BUTTON_DISABLED) != 0u) {
         return false;
     }
     if (event->kind == WUI_TK_EVENT_FOCUS_IN) {
@@ -218,7 +213,7 @@ static bool button_accessibility(
     out->role = WUI_TK_ACCESSIBILITY_ROLE_BUTTON;
     const char *text = wui_tk_button_text(button);
     out->name = text[0] ? text : NULL;
-    if ((button->state.flags & BUTTON_DISABLED) != 0u) {
+    if (wui_tk_widget_is_disabled(widget)) {
         out->states |= WUI_TK_ACCESSIBILITY_STATE_DISABLED;
     } else {
         out->actions |= WUI_TK_ACCESSIBILITY_ACTION_INVOKE;
@@ -233,7 +228,7 @@ static bool button_accessibility_action(
     wui_tk_button *button = WUI_TK_CONTAINER_OF(widget, wui_tk_button, widget);
     if (node_id != wui_tk_widget_accessibility_id(widget) ||
         request->action != WUI_TK_ACCESSIBILITY_ACTION_INVOKE ||
-        (button->state.flags & BUTTON_DISABLED) != 0u) {
+        wui_tk_widget_is_disabled(widget)) {
         return false;
     }
     button_clicked(button);
@@ -246,7 +241,14 @@ static void button_destroy(wui_tk_widget *widget) {
     button->state.text = NULL;
 }
 
+static void button_cancel_interaction(wui_tk_widget *widget) {
+    wui_tk_button *button = WUI_TK_CONTAINER_OF(widget, wui_tk_button, widget);
+    button_set_state(button, button->state.flags &
+        ~(BUTTON_PRESSED | BUTTON_ENTER_PRESSED | BUTTON_SPACE_PRESSED | BUTTON_HOVERED | BUTTON_FOCUSED));
+}
+
 static const wui_tk_widget_ops BUTTON_OPS = {
+    .cancel_interaction = button_cancel_interaction,
     .name = "button",
     .measure = button_measure,
     .event = button_event,
@@ -263,7 +265,7 @@ static void button_ensure_init(wui_tk_button *button) {
     }
     wui_tk_widget_init(&button->widget, &BUTTON_OPS, NULL);
     wui_tk_widget_set_focusable(&button->widget, true);
-    wui_tk_widget_set_style_identity(&button->widget, "button", NULL, "button");
+    wui_tk_widget_set_builtin_identity(&button->widget, "button", "button");
 }
 
 void wui_tk_button_init(wui_tk_button *button) {
@@ -274,6 +276,10 @@ void wui_tk_button_init(wui_tk_button *button) {
     button_ensure_init(button);
 }
 
+wui_tk_widget *wui_tk_button_widget(wui_tk_button *button) {
+    return button ? &button->widget : NULL;
+}
+
 
 wui_tk_button *wui_tk_button_new(wui_tk_widget *parent, const char *text) {
     wui_tk_button *control = malloc(sizeof(*control));
@@ -281,7 +287,7 @@ wui_tk_button *wui_tk_button_new(wui_tk_widget *parent, const char *text) {
         return NULL;
     }
     wui_tk_button_init(control);
-    bool initialized = wui_tk_button_set_text(control, text);
+    bool initialized = wui_tk_button_set_text(control, text) == WUI_TK_OK;
     return wui_tk_widget_finish_new(&control->widget, parent, initialized) ? control : NULL;
 }
 
@@ -304,9 +310,15 @@ void wui_tk_button_on_click(wui_tk_button *button, wui_tk_button_click_fn fn, vo
     wui_tk_widget_set_action_handler(&button->widget, fn ? button_dispatch_click : NULL, button);
 }
 
-bool wui_tk_button_set_text(wui_tk_button *button, const char *text) {
-    if (!button) {
-        return false;
+void wui_tk_button_take_text(wui_tk_button *button, char *text) {
+    free(button->state.text);
+    button->state.text = text;
+    wui_tk_widget_invalidate(&button->widget);
+}
+
+wui_tk_status wui_tk_button_set_text(wui_tk_button *button, const char *text) {
+    if (!button || button->widget.impl.destroyed) {
+        return WUI_TK_ERR_INVALID_ARG;
     }
     button_ensure_init(button);
     if (!text) {
@@ -314,22 +326,20 @@ bool wui_tk_button_set_text(wui_tk_button *button, const char *text) {
     }
     size_t len = strlen(text);
     if (len > (size_t)INT_MAX) {
-        return false;
+        return WUI_TK_ERR_OVERFLOW;
     }
     if (strcmp(wui_tk_button_text(button), text) == 0) {
-        return true;
+        return WUI_TK_OK;
     }
     char *copy = len > 0u ? (char *)malloc(len + 1u) : NULL;
     if (len > 0u && !copy) {
-        return false;
+        return WUI_TK_ERR_OUT_OF_MEMORY;
     }
     if (copy) {
         memcpy(copy, text, len + 1u);
     }
-    free(button->state.text);
-    button->state.text = copy;
-    wui_tk_widget_invalidate(&button->widget);
-    return true;
+    wui_tk_button_take_text(button, copy);
+    return WUI_TK_OK;
 }
 
 const char *wui_tk_button_text(const wui_tk_button *button) {
@@ -345,25 +355,11 @@ void wui_tk_button_set_action_id(wui_tk_button *button, int32_t id) {
 }
 
 void wui_tk_button_set_disabled(wui_tk_button *button, bool disabled) {
-    if (!button) {
-        return;
-    }
-    button_ensure_init(button);
-    wui_tk_widget_set_focusable(&button->widget, !disabled);
-    if (disabled) {
-        wui_tk_widget_release_pointer(&button->widget);
-    }
-    unsigned state = button->state.flags;
-    if (disabled) {
-        state = (state | BUTTON_DISABLED) & ~(BUTTON_PRESSED | BUTTON_ENTER_PRESSED | BUTTON_SPACE_PRESSED | BUTTON_HOVERED | BUTTON_FOCUSED);
-    } else {
-        state &= ~BUTTON_DISABLED;
-    }
-    button_set_state(button, state);
+    wui_tk_widget_set_disabled(wui_tk_button_widget(button), disabled);
 }
 
 bool wui_tk_button_is_disabled(const wui_tk_button *button) {
-    return button && (button->state.flags & BUTTON_DISABLED) != 0u;
+    return button && wui_tk_widget_is_disabled(&button->widget);
 }
 
 bool wui_tk_button_is_pressed(const wui_tk_button *button) {

@@ -1,3 +1,5 @@
+#include "../../src/ui/widgets_internal.h"
+
 #include <assert.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -486,6 +488,20 @@ static void add_children_test(void) {
     wui_tk_widget_destroy(WUI_TK_WIDGET(&parent_probe));
 }
 
+static void layout_only_widget_measure_test(void) {
+    static const wui_tk_widget_ops layout_ops = {.layout = layout};
+    struct probe probe = {0};
+    wui_tk_widget parent;
+    wui_tk_widget child;
+    wui_tk_widget_init(&parent, &layout_ops, &probe);
+    wui_tk_widget_init(&child, NULL, NULL);
+    wui_tk_widget_set_fixed_size(&child, wui_tk_vec2i_make(31, 17));
+    assert(wui_tk_widget_add_child(&parent, &child));
+    wui_tk_vec2i size = wui_tk_widget_measure(&parent, (wui_tk_constraints){.max = {100, 100}});
+    assert(wui_tk_vec2i_eq(size, wui_tk_vec2i_make(31, 17)));
+    wui_tk_widget_destroy(&parent);
+}
+
 int main(void) {
     widget_lifecycle_test();
     context_clock_test();
@@ -497,6 +513,7 @@ int main(void) {
     zero_init_test();
     paint_invalidation_asks_for_a_frame_test();
     add_children_test();
+    layout_only_widget_measure_test();
     wui_tk_ui_shutdown();
     return 0;
 }

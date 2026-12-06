@@ -218,25 +218,25 @@ static void delete_range(wui_tk_input *in, size_t lo, size_t hi) {
     changed(in);
 }
 
-static bool copy_text(
+static wui_tk_status copy_text(
     const char *text,
     size_t len,
     bool value,
     char **out,
     size_t *out_len) {
     if (len > (size_t)INT_MAX) {
-        return false;
+        return WUI_TK_ERR_OVERFLOW;
     }
     if (len == 0u) {
         *out = NULL;
         if (out_len) {
             *out_len = 0u;
         }
-        return true;
+        return WUI_TK_OK;
     }
     char *copy = (char *)malloc(len + 1u);
     if (!copy) {
-        return false;
+        return WUI_TK_ERR_OUT_OF_MEMORY;
     }
     size_t offset = 0u;
     size_t used = 0u;
@@ -259,7 +259,7 @@ static bool copy_text(
     if (out_len) {
         *out_len = used;
     }
-    return true;
+    return WUI_TK_OK;
 }
 
 static bool reserve_text(wui_tk_input *in, size_t len) {
@@ -320,27 +320,47 @@ wui_tk_input *wui_tk_input_new(wui_tk_widget *parent, const char *text) {
         return NULL;
     }
     wui_tk_input_init(control);
-    bool initialized = wui_tk_input_set_text(control, text);
+    bool initialized = wui_tk_input_set_text(control, text) == WUI_TK_OK;
     return wui_tk_widget_finish_new(&control->widget, parent, initialized) ? control : NULL;
 }
 
-static bool input_dispatch_change(wui_tk_widget *source, const wui_tk_action *action, void *userdata) {
+static bool input_dispatch_action(wui_tk_widget *source, const wui_tk_action *action, void *userdata) {
     wui_tk_input *control = userdata;
-    if (source != &control->widget || action->kind != WUI_TK_ACTION_CHANGE) {
+    if (source != &control->widget) {
         return false;
     }
-    control->state.on_change(control, control->state.change_userdata);
-    return true;
+    if (action->kind == WUI_TK_ACTION_CHANGE && control->state.on_change) {
+        control->state.on_change(control, control->state.change_userdata);
+        return true;
+    }
+    if (action->kind == WUI_TK_ACTION_ACTIVATE && control->state.on_submit) {
+        control->state.on_submit(control, control->state.submit_userdata);
+        return true;
+    }
+    return false;
+}
+
+static void update_input_handler(wui_tk_input *in) {
+    wui_tk_widget_set_action_handler(&in->widget,
+        in->state.on_change || in->state.on_submit ? input_dispatch_action : NULL, in);
 }
 
 void wui_tk_input_on_change(wui_tk_input *in, wui_tk_input_change_fn fn, void *userdata) {
     if (!in || in->widget.impl.destroyed) {
         return;
     }
-    wui_tk_input_widget(in);
     in->state.on_change = fn;
     in->state.change_userdata = userdata;
-    wui_tk_widget_set_action_handler(&in->widget, fn ? input_dispatch_change : NULL, in);
+    update_input_handler(in);
+}
+
+void wui_tk_input_on_submit(wui_tk_input *in, wui_tk_input_submit_fn fn, void *userdata) {
+    if (!in || in->widget.impl.destroyed) {
+        return;
+    }
+    in->state.on_submit = fn;
+    in->state.submit_userdata = userdata;
+    update_input_handler(in);
 }
 
 const char *wui_tk_input_text(const wui_tk_input *in) {
@@ -379,9 +399,9 @@ static const input_parts_ids_s *input_parts(void) {
 
 static void input_ensure_init(wui_tk_input *in);
 
-bool wui_tk_input_set_text(wui_tk_input *in, const char *utf8) {
-    if (!in) {
-        return false;
+wui_tk_status wui_tk_input_set_text(wui_tk_input *in, const char *utf8) {
+    if (!in || in->widget.impl.destroyed) {
+        return WUI_TK_ERR_INVALID_ARG;
     }
     input_ensure_init(in);
     if (!utf8) {
@@ -389,8 +409,9 @@ bool wui_tk_input_set_text(wui_tk_input *in, const char *utf8) {
     }
     char *copy = NULL;
     size_t len = 0u;
-    if (!copy_text(utf8, strlen(utf8), true, &copy, &len)) {
-        return false;
+    wui_tk_status status = copy_text(utf8, strlen(utf8), true, &copy, &len);
+    if (status != WUI_TK_OK) {
+        return status;
     }
     history_drop(in);
     free(in->state.buf);
@@ -400,25 +421,26 @@ bool wui_tk_input_set_text(wui_tk_input *in, const char *utf8) {
     in->state.select.caret = in->state.select.anchor = in->state.len;
     in->state.edit_caret = in->state.select.caret;
     caret_moved(in);
-    return true;
+    return WUI_TK_OK;
 }
 
-bool wui_tk_input_set_placeholder(wui_tk_input *in, const char *utf8) {
-    if (!in) {
-        return false;
+wui_tk_status wui_tk_input_set_placeholder(wui_tk_input *in, const char *utf8) {
+    if (!in || in->widget.impl.destroyed) {
+        return WUI_TK_ERR_INVALID_ARG;
     }
     input_ensure_init(in);
     if (!utf8) {
         utf8 = "";
     }
     char *copy = NULL;
-    if (!copy_text(utf8, strlen(utf8), false, &copy, NULL)) {
-        return false;
+    wui_tk_status status = copy_text(utf8, strlen(utf8), false, &copy, NULL);
+    if (status != WUI_TK_OK) {
+        return status;
     }
     free(in->state.placeholder);
     in->state.placeholder = copy;
     wui_tk_widget_invalidate_flags(&in->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
-    return true;
+    return WUI_TK_OK;
 }
 
 void wui_tk_input_set_action_id(wui_tk_input *in, int32_t id) {
@@ -464,7 +486,7 @@ static bool input_insert_text(
     input_ensure_init(in);
     char *clean = NULL;
     size_t n = 0u;
-    if (!copy_text(utf8, len, true, &clean, &n)) {
+    if (copy_text(utf8, len, true, &clean, &n) != WUI_TK_OK) {
         return false;
     }
     size_t lo = 0u, hi = 0u;
@@ -927,7 +949,7 @@ static bool input_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
         if (ime->data && ime->len > 0u) {
             char *copy = NULL;
             size_t len = 0u;
-            if (copy_text(ime->data, ime->len, true, &copy, &len)) {
+            if (copy_text(ime->data, ime->len, true, &copy, &len) == WUI_TK_OK) {
                 in->state.preedit = copy;
                 in->state.preedit_len = len;
                 in->state.preedit_begin = ime->begin;
@@ -939,8 +961,15 @@ static bool input_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
     }
     case WUI_TK_EVENT_KEY:
         switch (event->data.key.key) {
-        case WUI_TK_UI_KEY_ESCAPE:
         case WUI_TK_UI_KEY_ENTER:
+            if (!in->state.on_submit || event->data.key.action != WUI_TK_UI_KEY_PRESS || event->data.key.repeat ||
+                event->data.key.mods || in->state.preedit_len) {
+                return false;
+            }
+            return wui_tk_widget_notify(widget, (wui_tk_action){
+                .kind = WUI_TK_ACTION_ACTIVATE, .id = in->state.action_id, .index = -1,
+            });
+        case WUI_TK_UI_KEY_ESCAPE:
         case WUI_TK_UI_KEY_TAB:
         case WUI_TK_UI_KEY_UP:
         case WUI_TK_UI_KEY_DOWN:
@@ -993,7 +1022,7 @@ static bool input_accessibility_action(
         return false;
     }
     if (request->action == WUI_TK_ACCESSIBILITY_ACTION_SET_VALUE) {
-        if (!request->value || !wui_tk_input_set_text(in, request->value)) {
+        if (!request->value || wui_tk_input_set_text(in, request->value) != WUI_TK_OK) {
             return false;
         }
         apply_accessible_selection(in, request);
@@ -1190,7 +1219,7 @@ static void input_ensure_init(wui_tk_input *in) {
     }
     in->state.blink_on = true;
     wui_tk_widget_init(&in->widget, &INPUT_OPS, NULL);
-    wui_tk_widget_set_style_identity(&in->widget, "text-input", NULL, "input");
+    wui_tk_widget_set_builtin_identity(&in->widget, "text-input", "input");
     wui_tk_widget_set_focusable(&in->widget, true);
 }
 
@@ -1200,6 +1229,10 @@ void wui_tk_input_init(wui_tk_input *in) {
     }
     *in = (wui_tk_input){0};
     input_ensure_init(in);
+}
+
+wui_tk_widget *wui_tk_input_widget(wui_tk_input *in) {
+    return in ? &in->widget : NULL;
 }
 
 wui_tk_input *wui_tk_input_of(wui_tk_widget *widget) {

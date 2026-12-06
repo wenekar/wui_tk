@@ -5,6 +5,7 @@
 #include "wui_tk/accessibility.h"
 #include "wui_tk/widgets.h"
 
+#include <stdlib.h>
 #include <math.h>
 #include <stdio.h>
 
@@ -122,7 +123,20 @@ void wui_tk_spinner_init(wui_tk_spinner *spinner) {
     spinner->state.running = true;
     spinner->state.cell_span = 1;
     wui_tk_widget_init(&spinner->widget, &SPINNER_OPS, NULL);
-    wui_tk_widget_set_style_identity(&spinner->widget, "spinner", NULL, "spinner");
+    wui_tk_widget_set_builtin_identity(&spinner->widget, "spinner", "spinner");
+}
+
+wui_tk_widget *wui_tk_spinner_widget(wui_tk_spinner *spinner) {
+    return spinner ? &spinner->widget : NULL;
+}
+
+wui_tk_spinner *wui_tk_spinner_new(wui_tk_widget *parent) {
+    wui_tk_spinner *widget = malloc(sizeof(*widget));
+    if (!widget) {
+        return NULL;
+    }
+    wui_tk_spinner_init(widget);
+    return wui_tk_widget_finish_new(&widget->widget, parent, true) ? widget : NULL;
 }
 
 void wui_tk_spinner_set_cell_span(wui_tk_spinner *spinner, int32_t cells) {

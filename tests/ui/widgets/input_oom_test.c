@@ -1,4 +1,6 @@
 #define _GNU_SOURCE
+#include "../../../src/ui/widgets_internal.h"
+
 #include <assert.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -88,7 +90,7 @@ static void setup_history(struct oom_fixture *f) {
     wui_tk_surface_set_scale(
         &f->surface, (wui_tk_css_scale_ctx){ .dpi_scale = 1, .cell_w = 8, .cell_h = 16 });
     wui_tk_input_init(&f->in);
-    assert(wui_tk_input_set_text(&f->in, "aa bb cc"));
+    assert(wui_tk_input_set_text(&f->in, "aa bb cc") == WUI_TK_OK);
     assert(wui_tk_surface_set_root(&f->surface, wui_tk_input_widget(&f->in)));
     wui_tk_surface_resize(&f->surface, wui_tk_vec2i_make(200, 24));
     wui_tk_surface_focus(&f->surface, wui_tk_input_widget(&f->in));
@@ -202,7 +204,7 @@ static void prepare_transpose_test(struct oom_fixture *f) {
     *f = (struct oom_fixture){0};
     wui_tk_surface_init(&f->surface, &(const wui_tk_surface_host){0}, NULL);
     wui_tk_input_init(&f->in);
-    assert(wui_tk_input_set_text(&f->in, "a"));
+    assert(wui_tk_input_set_text(&f->in, "a") == WUI_TK_OK);
     assert(wui_tk_surface_set_root(&f->surface, wui_tk_input_widget(&f->in)));
     assert(wui_tk_input_insert_text(&f->in, "b\xc3\xa9"));
     assert(wui_tk_input_insert_text(&f->in, "c"));

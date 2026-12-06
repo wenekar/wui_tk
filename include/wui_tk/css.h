@@ -263,8 +263,10 @@ WUI_TK_EXPORT wui_tk_status wui_tk_css_parse_deferred(
 /* Appends rules and custom properties from src into dst and resolves deferred var() entries. */
 WUI_TK_EXPORT wui_tk_status wui_tk_css_sheet_append(wui_tk_css_sheet *dst, const wui_tk_css_sheet *src);
 
-/* Populates sheet with the embedded core UI rules from assets/ui/core.css. */
-WUI_TK_EXPORT void wui_tk_css_init_default(wui_tk_css_sheet *sheet);
+/* Replaces the rules in sheet with the embedded core UI stylesheet. Returns
+ * WUI_TK_ERR_INVALID_ARG for a NULL sheet or WUI_TK_ERR_OUT_OF_MEMORY if the
+ * stylesheet cannot be allocated. On failure, sheet retains its previous rules. */
+WUI_TK_EXPORT wui_tk_status wui_tk_css_init_default(wui_tk_css_sheet *sheet);
 
 /* Returns the shared default core stylesheet (lazily initialized, valid until wui_tk_css_shutdown). */
 WUI_TK_EXPORT const wui_tk_css_sheet *wui_tk_css_default_sheet(void);

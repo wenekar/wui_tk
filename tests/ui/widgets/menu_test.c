@@ -1,3 +1,5 @@
+#include "../../../src/ui/widgets_internal.h"
+
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -440,7 +442,6 @@ static void menu_show_desc_test(void) {
     };
 
     assert(wui_tk_menu_show(
-        &f.menu,
         &f.layer,
         &(wui_tk_menu_desc){
             .pos = { .x = 50, .y = 60 },

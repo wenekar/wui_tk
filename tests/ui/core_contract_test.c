@@ -1,3 +1,5 @@
+#include "../../src/ui/widgets_internal.h"
+
 #include <assert.h>
 #include <string.h>
 
@@ -209,7 +211,7 @@ static void unchanged_input_and_list_stay_idle_test(void) {
     wui_tk_box_set_direction(&root, WUI_TK_BOX_COLUMN);
     wui_tk_input_init(&input);
     wui_tk_list_init(&list);
-    assert(wui_tk_list_set_items(&list, items, 2));
+    assert(wui_tk_list_set_items(&list, items, 2) == WUI_TK_OK);
     assert(wui_tk_widget_add_child(&root.widget, &input.widget));
     assert(wui_tk_widget_add_child(&root.widget, wui_tk_list_widget(&list)));
     setup_surface(&surface, &root.widget, wui_tk_vec2i_make(160, 80));

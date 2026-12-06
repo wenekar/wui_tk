@@ -28,9 +28,41 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef _WIN32
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <windows.h>
+typedef SRWLOCK app_mutex;
+#  define APP_MUTEX_INIT SRWLOCK_INIT
+static void lock(app_mutex *mutex) { AcquireSRWLockExclusive(mutex); }
+static void unlock(app_mutex *mutex) { ReleaseSRWLockExclusive(mutex); }
+static void destroy_mutex(app_mutex *mutex) { (void)mutex; }
+#else
+#  include <pthread.h>
+typedef pthread_mutex_t app_mutex;
+#  define APP_MUTEX_INIT PTHREAD_MUTEX_INITIALIZER
+static void lock(app_mutex *mutex) { pthread_mutex_lock(mutex); }
+static void unlock(app_mutex *mutex) { pthread_mutex_unlock(mutex); }
+static void destroy_mutex(app_mutex *mutex) { pthread_mutex_destroy(mutex); }
+#endif
+
+typedef struct app_task {
+    struct app_task *next;
+    wui_tk_app_task_fn fn;
+    void *userdata;
+    uint64_t due_ns;
+    wui_tk_app_timer_id id;
+} app_task;
+
 struct wui_tk_app {
     wui_tk_app_window window;
     const wui_tk_app_window_ops *ops;
+    const wui_tk_app_desc *desc;
+    wui_tk_css_sheet sheet;
+    wui_tk_palette palette;
+    wui_tk_theme_preset theme;
+    bool changing_theme;
     wui_tk_font_session *fonts;
     bool owns_fonts;
 #ifdef WUI_TK_ENABLE_CELL_GRID
@@ -76,6 +108,13 @@ struct wui_tk_app {
     wui_tk_app_info info;
     atomic_bool redraw;
     atomic_bool quit;
+    app_mutex post_mutex;
+    app_task *post_head;
+    app_task *post_tail;
+    atomic_bool post_pending;
+    bool tasks_closed;
+    app_task *timers;
+    wui_tk_app_timer_id last_timer_id;
 };
 
 static atomic_flag g_app_active = ATOMIC_FLAG_INIT;
@@ -548,6 +587,153 @@ void wui_tk_app_request_quit(wui_tk_app *app) {
     }
 }
 
+wui_tk_status wui_tk_app_post(wui_tk_app *app, wui_tk_app_task_fn fn, void *userdata) {
+    app = app ? app : g_current_app;
+    if (!app || !fn || atomic_load_explicit(&app->quit, memory_order_acquire)) {
+        return WUI_TK_ERR_INVALID_ARG;
+    }
+    app_task *task = malloc(sizeof(*task));
+    if (!task) {
+        return WUI_TK_ERR_OUT_OF_MEMORY;
+    }
+    *task = (app_task){.fn = fn, .userdata = userdata};
+    lock(&app->post_mutex);
+    if (app->tasks_closed) {
+        unlock(&app->post_mutex);
+        free(task);
+        return WUI_TK_ERR_INVALID_ARG;
+    }
+    bool wake = !app->post_tail;
+    if (wake) {
+        app->post_head = task;
+    } else {
+        app->post_tail->next = task;
+    }
+    app->post_tail = task;
+    atomic_store_explicit(&app->post_pending, true, memory_order_release);
+    unlock(&app->post_mutex);
+    if (wake && app != g_current_app) {
+        app->ops->wake(&app->window);
+    }
+    return WUI_TK_OK;
+}
+
+wui_tk_status wui_tk_app_timer(wui_tk_app *app, uint32_t delay_ms, wui_tk_app_task_fn fn,
+                              void *userdata, wui_tk_app_timer_id *atimer) {
+    if (atimer) {
+        *atimer = 0;
+    }
+    app = app ? app : g_current_app;
+    if (!app || app != g_current_app || !fn || app->tasks_closed ||
+        atomic_load_explicit(&app->quit, memory_order_relaxed)) {
+        return WUI_TK_ERR_INVALID_ARG;
+    }
+    if (app->last_timer_id == UINT64_MAX) {
+        return WUI_TK_ERR_OVERFLOW;
+    }
+    app_task *task = malloc(sizeof(*task));
+    if (!task) {
+        return WUI_TK_ERR_OUT_OF_MEMORY;
+    }
+    uint64_t now = wui_tk_time_now_ns();
+    uint64_t delay_ns = UINT64_C(1000000) * delay_ms;
+    uint64_t due = delay_ns > UINT64_MAX - now ? UINT64_MAX : now + delay_ns;
+    *task = (app_task){.fn = fn, .userdata = userdata, .due_ns = due, .id = ++app->last_timer_id};
+    app_task **next = &app->timers;
+    while (*next && (*next)->due_ns <= due) {
+        next = &(*next)->next;
+    }
+    task->next = *next;
+    *next = task;
+    if (atimer) {
+        *atimer = task->id;
+    }
+    return WUI_TK_OK;
+}
+
+bool wui_tk_app_cancel_timer(wui_tk_app *app, wui_tk_app_timer_id timer) {
+    app = app ? app : g_current_app;
+    if (!app || app != g_current_app || !timer) {
+        return false;
+    }
+    for (app_task **next = &app->timers; *next; next = &(*next)->next) {
+        app_task *task = *next;
+        if (task->id == timer) {
+            *next = task->next;
+            free(task);
+            return true;
+        }
+    }
+    return false;
+}
+
+static void free_tasks(app_task *task) {
+    while (task) {
+        app_task *next = task->next;
+        free(task);
+        task = next;
+    }
+}
+
+static app_task *take_posts(wui_tk_app *app) {
+    app_task *tasks = app->post_head;
+    app->post_head = NULL;
+    app->post_tail = NULL;
+    atomic_store_explicit(&app->post_pending, false, memory_order_release);
+    return tasks;
+}
+
+static void close_tasks(wui_tk_app *app) {
+    lock(&app->post_mutex);
+    app->tasks_closed = true;
+    app_task *posts = take_posts(app);
+    unlock(&app->post_mutex);
+    free_tasks(posts);
+    free_tasks(app->timers);
+    app->timers = NULL;
+}
+
+static void run_tasks(wui_tk_app *app) {
+    if (atomic_load_explicit(&app->post_pending, memory_order_acquire)) {
+        lock(&app->post_mutex);
+        app_task *task = take_posts(app);
+        unlock(&app->post_mutex);
+        while (task && !atomic_load_explicit(&app->quit, memory_order_acquire)) {
+            app_task *next = task->next;
+            task->fn(app, task->userdata);
+            free(task);
+            task = next;
+        }
+        free_tasks(task);
+    }
+    if (app->timers) {
+        uint64_t now = wui_tk_time_now_ns();
+        wui_tk_app_timer_id last = app->last_timer_id;
+        while (app->timers && app->timers->due_ns <= now && app->timers->id <= last &&
+                !atomic_load_explicit(&app->quit, memory_order_acquire)) {
+            app_task *task = app->timers;
+            app->timers = task->next;
+            task->fn(app, task->userdata);
+            free(task);
+        }
+    }
+}
+
+static wui_tk_status pump(wui_tk_app *app, int wait_ms) {
+    if (atomic_load_explicit(&app->post_pending, memory_order_acquire)) {
+        wait_ms = 0;
+    } else if (wait_ms != 0 && app->timers) {
+        uint64_t now = wui_tk_time_now_ns();
+        uint64_t due = app->timers->due_ns;
+        uint64_t remaining = due > now ? due - now : 0u;
+        uint64_t ms = remaining / UINT64_C(1000000) + (remaining % UINT64_C(1000000) != 0u);
+        if (wait_ms < 0 || ms < (uint64_t)wait_ms) {
+            wait_ms = ms > INT_MAX ? INT_MAX : (int)ms;
+        }
+    }
+    return app->ops->pump(&app->window, wait_ms);
+}
+
 static void sync_retained_scale(wui_tk_app *app, wui_tk_surface *ui, float dpr) {
     float safe_dpr = dpr > 0.0f ? dpr : 1.0f;
     long scaled = lroundf(safe_dpr * 120.0f);
@@ -684,6 +870,10 @@ static wui_tk_status run_loop(wui_tk_app *app, const wui_tk_app_desc *desc) {
             }
             app->window.changed = true;
         }
+        run_tasks(app);
+        if (atomic_load_explicit(&app->quit, memory_order_acquire)) {
+            break;
+        }
         wui_tk_app_geometry geometry = app->ops->geometry(&app->window);
         bool drawable = !geometry.suspended && geometry.size.x > 0 && geometry.size.y > 0 &&
                         geometry.pixels.x > 0 && geometry.pixels.y > 0;
@@ -711,7 +901,7 @@ static wui_tk_status run_loop(wui_tk_app *app, const wui_tk_app_desc *desc) {
             if (metal_pending) {
                 /* Coalesce redraws and dispatch input until the drawable arrives.
                  * The timeout covers a failed worker wake post. */
-                status = app->ops->pump(&app->window, 50);
+                status = pump(app, 50);
                 if (status != WUI_TK_OK) {
                     break;
                 }
@@ -728,7 +918,7 @@ static wui_tk_status run_loop(wui_tk_app *app, const wui_tk_app_desc *desc) {
                  * transient acquisition failure without spinning. */
                 wui_tk_metal_target_cancel(app->metal_target);
                 if (drawable && !resized) {
-                    status = app->ops->pump(&app->window, 16);
+                    status = pump(app, 16);
                     if (status != WUI_TK_OK) {
                         break;
                     }
@@ -748,7 +938,7 @@ static wui_tk_status run_loop(wui_tk_app *app, const wui_tk_app_desc *desc) {
                 uint32_t kind = frame_kind(app, animation);
                 uint64_t wait = report_wait_ms(app, now_ns, kind);
                 if (wait) {
-                    status = app->ops->pump(&app->window, wait > INT_MAX ? INT_MAX : (int)wait);
+                    status = pump(app, wait > INT_MAX ? INT_MAX : (int)wait);
                     if (status != WUI_TK_OK) {
                         break;
                     }
@@ -761,7 +951,7 @@ static wui_tk_status run_loop(wui_tk_app *app, const wui_tk_app_desc *desc) {
              * below 1 ms starts the frame at once instead of polling. */
             if (app->frame_due_ns >= now_ns + UINT64_C(1000000)) {
                 uint64_t wait = (app->frame_due_ns - now_ns) / UINT64_C(1000000);
-                status = app->ops->pump(&app->window, wait > INT_MAX ? INT_MAX : (int)wait);
+                status = pump(app, wait > INT_MAX ? INT_MAX : (int)wait);
                 if (status != WUI_TK_OK) {
                     break;
                 }
@@ -815,14 +1005,14 @@ static wui_tk_status run_loop(wui_tk_app *app, const wui_tk_app_desc *desc) {
                 wui_tk_damage_tracker_reset(&app->cpu_tracker);
 #endif
             }
-            status = app->ops->pump(&app->window, 0);
+            status = pump(app, 0);
         } else {
             int wait = -1;
             if (drawable && deadline) {
                 uint64_t remaining = deadline > now ? deadline - now : 0u;
                 wait = remaining > INT_MAX ? INT_MAX : (int)remaining;
             }
-            status = app->ops->pump(&app->window, wait);
+            status = pump(app, wait);
         }
         if (status != WUI_TK_OK) {
             break;
@@ -830,6 +1020,97 @@ static wui_tk_status run_loop(wui_tk_app *app, const wui_tk_app_desc *desc) {
     }
     wui_tk_scene_destroy(&scene);
     return status;
+}
+
+typedef struct app_css_report {
+    const wui_tk_app_desc *desc;
+    bool syntax_error;
+} app_css_report;
+
+static void report_css(const wui_tk_css_diagnostic *diagnostic, void *userdata) {
+    app_css_report *report = userdata;
+    if (diagnostic->kind == WUI_TK_CSS_DIAG_INVALID_SYNTAX) {
+        report->syntax_error = true;
+    }
+    if (report->desc->css_diagnostic) {
+        report->desc->css_diagnostic(diagnostic, report->desc->userdata);
+        return;
+    }
+    static const char *const reasons[] = {
+        [WUI_TK_CSS_DIAG_UNKNOWN_PROPERTY] = "unknown property",
+        [WUI_TK_CSS_DIAG_INVALID_VALUE] = "invalid value",
+        [WUI_TK_CSS_DIAG_INVALID_SYNTAX] = "invalid syntax",
+        [WUI_TK_CSS_DIAG_UNSUPPORTED_SELECTOR] = "unsupported selector",
+    };
+    const char *reason = diagnostic->kind < sizeof(reasons) / sizeof(reasons[0])
+        ? reasons[diagnostic->kind] : "invalid CSS";
+    fprintf(stderr, "wui_tk_app: CSS %zu:%zu: %s", diagnostic->line, diagnostic->column, reason);
+    if (diagnostic->property.len && diagnostic->property.data) {
+        size_t length = diagnostic->property.len;
+        fprintf(stderr, " (%.*s)", length > INT_MAX ? INT_MAX : (int)length,
+                diagnostic->property.data);
+    }
+    fputc('\n', stderr);
+}
+
+static wui_tk_status build_app_sheet(
+    const wui_tk_app_desc *desc,
+    const wui_tk_palette *palette,
+    const wui_tk_metrics *metrics,
+    wui_tk_css_sheet *sheet) {
+    wui_tk_status status = WUI_TK_OK;
+    if (!wui_tk_css_sheet_has_defaults(desc->sheet)) {
+        status = wui_tk_css_init_default(sheet);
+    }
+    if (status != WUI_TK_OK) {
+        return status;
+    }
+    if (desc->sheet) {
+        status = wui_tk_css_sheet_append(sheet, desc->sheet);
+    } else {
+        wui_tk_css_sheet theme = {0};
+        status = wui_tk_css_from_palette(&theme, palette, metrics);
+        if (status == WUI_TK_OK) {
+            status = wui_tk_css_sheet_append(sheet, &theme);
+        }
+        wui_tk_css_sheet_destroy(&theme);
+    }
+    if (status != WUI_TK_OK || !desc->css) {
+        return status;
+    }
+    app_css_report report = {.desc = desc};
+    status = wui_tk_css_parse_with_diagnostics(sheet, wui_tk_cstr(desc->css), report_css, &report);
+    return status == WUI_TK_OK && report.syntax_error ? WUI_TK_ERR_VALIDATION : status;
+}
+
+wui_tk_status wui_tk_app_set_theme(wui_tk_app *app, wui_tk_theme_preset theme) {
+    app = app ? app : g_current_app;
+    if (!app || app != g_current_app || app->changing_theme ||
+        (unsigned)theme > WUI_TK_THEME_LIGHT) {
+        return WUI_TK_ERR_INVALID_ARG;
+    }
+    if (app->theme == theme) {
+        return WUI_TK_OK;
+    }
+    wui_tk_palette palette = wui_tk_palette_preset(theme);
+    wui_tk_metrics metrics = wui_tk_metrics_default(1.0f);
+    if (!app->desc->sheet || app->desc->css) {
+        wui_tk_css_sheet sheet = {0};
+        app->changing_theme = true;
+        wui_tk_status status = build_app_sheet(app->desc, &palette, &metrics, &sheet);
+        app->changing_theme = false;
+        if (status != WUI_TK_OK) {
+            wui_tk_css_sheet_destroy(&sheet);
+            return status;
+        }
+        wui_tk_css_sheet_destroy(&app->sheet);
+        app->sheet = sheet;
+        wui_tk_surface_set_sheet(app->window.ui, &app->sheet);
+    }
+    app->theme = theme;
+    app->palette = palette;
+    wui_tk_surface_set_theme(app->window.ui, &app->palette, &metrics);
+    return WUI_TK_OK;
 }
 
 wui_tk_status wui_tk_app_run(const wui_tk_app_desc *desc) {
@@ -845,17 +1126,27 @@ wui_tk_status wui_tk_app_run(const wui_tk_app_desc *desc) {
         return WUI_TK_ERR_INVALID_ARG;
     }
 
-    wui_tk_app app = {0};
+    wui_tk_app app = {
+        .desc = desc,
+        .theme = desc->theme,
+        .palette = wui_tk_palette_preset(desc->theme),
+        .post_mutex = APP_MUTEX_INIT,
+    };
     atomic_init(&app.redraw, true);
     atomic_init(&app.quit, false);
+    atomic_init(&app.post_pending, false);
     wui_tk_surface retained = {0};
-    wui_tk_palette palette = wui_tk_palette_preset(desc->theme);
     wui_tk_metrics metrics = wui_tk_metrics_default(1.0f);
     wui_tk_srgb_build_luts();
+    const wui_tk_css_sheet *sheet = desc->sheet;
     wui_tk_status status = WUI_TK_OK;
-    if (desc->fonts) {
+    if (!sheet || desc->css) {
+        status = build_app_sheet(desc, &app.palette, &metrics, &app.sheet);
+        sheet = &app.sheet;
+    }
+    if (status == WUI_TK_OK && desc->fonts) {
         app.fonts = desc->fonts;
-    } else {
+    } else if (status == WUI_TK_OK) {
         status = wui_tk_font_new_session(&app.fonts);
         app.owns_fonts = (status == WUI_TK_OK);
     }
@@ -871,8 +1162,8 @@ wui_tk_status wui_tk_app_run(const wui_tk_app_desc *desc) {
         app.info.dpr = (geometry.size.x > 0 && geometry.pixels.x > 0)
             ? (float)geometry.pixels.x / (float)geometry.size.x : 1.0f;
         wui_tk_surface_init(&retained, &app.window.ui_host, NULL);
-        wui_tk_surface_set_theme(&retained, &palette, &metrics);
-        wui_tk_surface_set_sheet(&retained, desc->sheet);
+        wui_tk_surface_set_theme(&retained, &app.palette, &metrics);
+        wui_tk_surface_set_sheet(&retained, sheet);
         wui_tk_vec2i ui_size = (geometry.pixels.x > 0 && geometry.pixels.y > 0)
             ? geometry.pixels : geometry.size;
         wui_tk_font_begin_frame(app.fonts, app.info.dpr);
@@ -894,6 +1185,7 @@ wui_tk_status wui_tk_app_run(const wui_tk_app_desc *desc) {
             if (!atomic_load_explicit(&app.quit, memory_order_acquire)) {
                 status = run_loop(&app, desc);
             }
+            close_tasks(&app);
             if (desc->stop) {
                 desc->stop(desc->userdata);
             }
@@ -903,6 +1195,7 @@ wui_tk_status wui_tk_app_run(const wui_tk_app_desc *desc) {
 
     wui_tk_widget_destroy(mounted ? wui_tk_surface_root(&retained) : desc->root);
     (void)wui_tk_surface_finish(&retained);
+    wui_tk_css_sheet_destroy(&app.sheet);
     close_window(&app);
 #ifdef WUI_TK_ENABLE_CELL_GRID
     wui_tk_grid_thread_scratch_release();
@@ -911,6 +1204,7 @@ wui_tk_status wui_tk_app_run(const wui_tk_app_desc *desc) {
     if (app.owns_fonts) {
         wui_tk_font_done_session(app.fonts);
     }
+    destroy_mutex(&app.post_mutex);
     atomic_flag_clear_explicit(&g_app_active, memory_order_release);
     return status;
 }

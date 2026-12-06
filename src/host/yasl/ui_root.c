@@ -76,7 +76,7 @@ static bool text_menu_action(
         if (target) {
             wui_tk_surface_focus(&wui_tk_yasl_ui_ptr(w)->screen, target);
             wui_tk_input_command(
-                WUI_TK_CONTAINER_OF(target, wui_tk_input, widget),
+                wui_tk_input_of(target),
                 (wui_tk_edit_command)action->id);
         }
         return true;
@@ -245,17 +245,20 @@ void wui_tk_yasl_ui_arm(wui_tk_yasl_window *w, uint64_t now_ms)
     wui_tk_yasl_window_wake_at(w, next > now_ms ? next : 0);
 }
 
-void wui_tk_yasl_ui_root_init(wui_tk_yasl_window *w)
+bool wui_tk_yasl_ui_root_init(wui_tk_yasl_window *w)
 {
-    wui_tk_widget_init(&wui_tk_yasl_ui_ptr(w)->root, &WINDOW_ROOT_OPS, NULL);
-    wui_tk_widget_set_action_handler(&wui_tk_yasl_ui_ptr(w)->root, root_action, w);
-    wui_tk_menu_init(&wui_tk_yasl_ui_ptr(w)->menu);
-    wui_tk_menu_layer_init(&wui_tk_yasl_ui_ptr(w)->menu_layer, &wui_tk_yasl_ui_ptr(w)->menu);
-    wui_tk_widget_add_child(
-        &wui_tk_yasl_ui_ptr(w)->root,
-        wui_tk_menu_layer_widget(&wui_tk_yasl_ui_ptr(w)->menu_layer));
-    wui_tk_surface_init(&wui_tk_yasl_ui_ptr(w)->screen, &wui_tk_yasl_surface_host, w);
-    wui_tk_surface_set_root(&wui_tk_yasl_ui_ptr(w)->screen, &wui_tk_yasl_ui_ptr(w)->root);
+    struct wui_tk_yasl_ui *ui = wui_tk_yasl_ui_ptr(w);
+    wui_tk_widget_init(&ui->root, &WINDOW_ROOT_OPS, NULL);
+    wui_tk_widget_set_action_handler(&ui->root, root_action, w);
+    ui->menu_layer = wui_tk_menu_layer_new(&ui->root);
+    if (!ui->menu_layer) {
+        wui_tk_widget_destroy(&ui->root);
+        return false;
+    }
+    ui->menu = wui_tk_menu_layer_menu(ui->menu_layer);
+    wui_tk_surface_init(&ui->screen, &wui_tk_yasl_surface_host, w);
+    wui_tk_surface_set_root(&ui->screen, &ui->root);
+    return true;
 }
 
 void wui_tk_yasl_ui_root_destroy(wui_tk_yasl_window *w)

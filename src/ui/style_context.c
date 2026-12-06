@@ -207,7 +207,7 @@ static void apply_widget_subtree(
         wui_tk_css_style_resolve_node(
             wui_tk_style_context_sheet(context),
             &element,
-            widget->impl.style_pseudo,
+            wui_tk_widget_style_pseudo(widget),
             ancestors,
             ancestor_count,
             &widget->style);

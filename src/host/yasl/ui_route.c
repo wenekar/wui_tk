@@ -259,7 +259,7 @@ static enum wui_tk_yasl_input_result menu_input(
     wui_tk_yasl_window *w,
     const wui_tk_input_event *ev)
 {
-    if (!wui_tk_menu_is_open(&wui_tk_yasl_ui_ptr(w)->menu)) {
+    if (!wui_tk_menu_is_open(wui_tk_yasl_ui_ptr(w)->menu)) {
         return WUI_TK_YASL_INPUT_UNHANDLED;
     }
     if (ev->kind == WUI_TK_INPUT_KIND_MOUSE &&

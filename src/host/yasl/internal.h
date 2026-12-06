@@ -94,8 +94,8 @@ struct wui_tk_yasl_ui {
     wui_tk_widget root;
     wui_tk_surface screen;
 
-    wui_tk_menu menu;
-    wui_tk_menu_layer menu_layer;
+    wui_tk_menu *menu;
+    wui_tk_menu_layer *menu_layer;
     struct wui_tk_yasl_menu_popup *menu_popup;
     wui_tk_damage_tracker ui_damage;
 
@@ -270,7 +270,7 @@ wui_tk_surface *wui_tk_yasl_ui_surface_of(
     wui_tk_yasl_window *w,
     const struct yasl_surface *s);
 wui_tk_surface *wui_tk_yasl_ui_surface_at(wui_tk_yasl_window *w, int popup);
-void wui_tk_yasl_ui_root_init(wui_tk_yasl_window *w);
+bool wui_tk_yasl_ui_root_init(wui_tk_yasl_window *w);
 void wui_tk_yasl_ui_arm(wui_tk_yasl_window *w, uint64_t now_ms);
 void wui_tk_yasl_ui_root_destroy(wui_tk_yasl_window *w);
 void wui_tk_yasl_accessibility_create(wui_tk_yasl_window *w);

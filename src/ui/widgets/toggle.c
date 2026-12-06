@@ -180,7 +180,7 @@ static void toggle_paint(const wui_tk_widget *widget, wui_tk_paint_context *pain
     wui_tk_color base_fg = (widget->style.has_flags & WUI_TK_CSS_HAS_TEXT_COLOR) != 0u
         ? widget->style.text_color : wui_tk_rgba(255u, 255u, 255u, 255u);
     wui_tk_color fg = wui_tk_color_opacity(base_fg, wui_tk_css_effective_opacity(&widget->style));
-    if (!toggle->state.disabled && wui_tk_widget_focus_visible(widget)) {
+    if (!wui_tk_widget_is_disabled(&toggle->widget) && wui_tk_widget_focus_visible(widget)) {
         wui_tk_paint_rect_stroke(paint, content, wui_tk_widget_hairline_width(widget), fg);
     }
 
@@ -242,7 +242,6 @@ static void toggle_sync(wui_tk_toggle *toggle) {
     if ((toggle->state.flags & TOGGLE_HOVERED) != 0u) pseudo |= WUI_TK_CSS_PSEUDO_HOVER;
     if ((toggle->state.flags & (TOGGLE_PRESSED | TOGGLE_ENTER_PRESSED | TOGGLE_SPACE_PRESSED)) != 0u) pseudo |= WUI_TK_CSS_PSEUDO_ACTIVE;
     if (toggle->state.focused) pseudo |= WUI_TK_CSS_PSEUDO_FOCUS;
-    if (toggle->state.disabled) pseudo |= WUI_TK_CSS_PSEUDO_DISABLED;
     if (toggle->state.checked) pseudo |= WUI_TK_CSS_PSEUDO_CHECKED;
     wui_tk_widget_set_style_pseudo(&toggle->widget, pseudo);
     wui_tk_widget_invalidate_flags(&toggle->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
@@ -280,9 +279,6 @@ static bool toggle_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
             toggle->state.flags &= ~(TOGGLE_ENTER_PRESSED | TOGGLE_SPACE_PRESSED);
             toggle_sync(toggle);
         }
-        return false;
-    }
-    if (toggle->state.disabled) {
         return false;
     }
     if (event->kind == WUI_TK_EVENT_FOCUS_IN) {
@@ -374,7 +370,7 @@ static bool toggle_accessibility(
     if (toggle->state.checked) {
         out->states |= WUI_TK_ACCESSIBILITY_STATE_CHECKED;
     }
-    if (toggle->state.disabled) {
+    if (wui_tk_widget_is_disabled(&toggle->widget)) {
         out->states |= WUI_TK_ACCESSIBILITY_STATE_DISABLED;
     } else {
         out->actions |= WUI_TK_ACCESSIBILITY_ACTION_INVOKE;
@@ -389,7 +385,7 @@ static bool toggle_accessibility_action(
     wui_tk_toggle *toggle = toggle_of(widget);
     if (node_id != wui_tk_widget_accessibility_id(widget) ||
         request->action != WUI_TK_ACCESSIBILITY_ACTION_INVOKE ||
-        toggle->state.disabled) {
+        wui_tk_widget_is_disabled(&toggle->widget)) {
         return false;
     }
     toggle_flip(toggle);
@@ -402,7 +398,15 @@ static void toggle_destroy(wui_tk_widget *widget) {
     toggle->state.label = NULL;
 }
 
+static void toggle_cancel_interaction(wui_tk_widget *widget) {
+    wui_tk_toggle *toggle = WUI_TK_CONTAINER_OF(widget, wui_tk_toggle, widget);
+    toggle->state.flags &= ~(TOGGLE_HOVERED | TOGGLE_PRESSED | TOGGLE_ENTER_PRESSED | TOGGLE_SPACE_PRESSED);
+    toggle->state.focused = false;
+    toggle_sync(toggle);
+}
+
 static const wui_tk_widget_ops TOGGLE_OPS = {
+    .cancel_interaction = toggle_cancel_interaction,
     .name = "toggle",
     .measure = toggle_measure,
     .event = toggle_event,
@@ -424,9 +428,13 @@ void wui_tk_toggle_init(wui_tk_toggle *toggle, wui_tk_toggle_kind kind) {
     toggle->state.kind = (uint8_t)kind;
     wui_tk_widget_init(&toggle->widget, &TOGGLE_OPS, NULL);
     wui_tk_widget_set_focusable(&toggle->widget, true);
-    wui_tk_widget_set_style_identity(
-        &toggle->widget, TOGGLE_CLASSES[kind], NULL, TOGGLE_CLASSES[kind]);
+    wui_tk_widget_set_builtin_identity(
+        &toggle->widget, TOGGLE_CLASSES[kind], TOGGLE_CLASSES[kind]);
     toggle_sync(toggle);
+}
+
+wui_tk_widget *wui_tk_toggle_widget(wui_tk_toggle *toggle) {
+    return toggle ? &toggle->widget : NULL;
 }
 
 void wui_tk_checkbox_init(wui_tk_toggle *toggle) {
@@ -434,15 +442,23 @@ void wui_tk_checkbox_init(wui_tk_toggle *toggle) {
 }
 
 
-wui_tk_toggle *wui_tk_checkbox_new(wui_tk_widget *parent, const char *label, bool checked) {
+wui_tk_toggle *wui_tk_toggle_new(
+    wui_tk_widget *parent, wui_tk_toggle_kind kind, const char *label, bool checked) {
+    if ((unsigned)kind > WUI_TK_TOGGLE_SWITCH) {
+        return NULL;
+    }
     wui_tk_toggle *control = malloc(sizeof(*control));
     if (!control) {
         return NULL;
     }
-    wui_tk_checkbox_init(control);
+    wui_tk_toggle_init(control, kind);
     wui_tk_toggle_set_checked(control, checked);
-    bool initialized = wui_tk_toggle_set_label(control, label);
+    bool initialized = wui_tk_toggle_set_label(control, label) == WUI_TK_OK;
     return wui_tk_widget_finish_new(&control->widget, parent, initialized) ? control : NULL;
+}
+
+wui_tk_toggle *wui_tk_checkbox_new(wui_tk_widget *parent, const char *label, bool checked) {
+    return wui_tk_toggle_new(parent, WUI_TK_TOGGLE_CHECKBOX, label, checked);
 }
 
 static bool checkbox_dispatch_toggle(wui_tk_widget *source, const wui_tk_action *action, void *userdata) {
@@ -476,9 +492,9 @@ wui_tk_toggle_kind wui_tk_toggle_kind_of(const wui_tk_toggle *toggle) {
     return toggle ? (wui_tk_toggle_kind)toggle->state.kind : WUI_TK_TOGGLE_CHECKBOX;
 }
 
-bool wui_tk_toggle_set_label(wui_tk_toggle *toggle, const char *label) {
-    if (!toggle) {
-        return false;
+wui_tk_status wui_tk_toggle_set_label(wui_tk_toggle *toggle, const char *label) {
+    if (!toggle || toggle->widget.impl.destroyed) {
+        return WUI_TK_ERR_INVALID_ARG;
     }
     wui_tk_toggle_widget(toggle);
     if (!label) {
@@ -486,14 +502,14 @@ bool wui_tk_toggle_set_label(wui_tk_toggle *toggle, const char *label) {
     }
     size_t len = strlen(label);
     if (len > (size_t)INT_MAX) {
-        return false;
+        return WUI_TK_ERR_OVERFLOW;
     }
     if (strcmp(wui_tk_toggle_label(toggle), label) == 0) {
-        return true;
+        return WUI_TK_OK;
     }
     char *copy = len > 0u ? (char *)malloc(len + 1u) : NULL;
     if (len > 0u && !copy) {
-        return false;
+        return WUI_TK_ERR_OUT_OF_MEMORY;
     }
     if (copy) {
         memcpy(copy, label, len + 1u);
@@ -501,7 +517,7 @@ bool wui_tk_toggle_set_label(wui_tk_toggle *toggle, const char *label) {
     free(toggle->state.label);
     toggle->state.label = copy;
     wui_tk_widget_invalidate(&toggle->widget);
-    return true;
+    return WUI_TK_OK;
 }
 
 const char *wui_tk_toggle_label(const wui_tk_toggle *toggle) {
@@ -525,22 +541,11 @@ bool wui_tk_toggle_is_checked(const wui_tk_toggle *toggle) {
 }
 
 void wui_tk_toggle_set_disabled(wui_tk_toggle *toggle, bool disabled) {
-    if (!toggle) {
-        return;
-    }
-    wui_tk_toggle_widget(toggle);
-    toggle->state.disabled = disabled;
-    wui_tk_widget_set_focusable(&toggle->widget, !disabled);
-    if (disabled) {
-        toggle->state.flags &= ~(TOGGLE_HOVERED | TOGGLE_PRESSED | TOGGLE_ENTER_PRESSED | TOGGLE_SPACE_PRESSED);
-        toggle->state.focused = false;
-        wui_tk_widget_release_pointer(&toggle->widget);
-    }
-    toggle_sync(toggle);
+    wui_tk_widget_set_disabled(wui_tk_toggle_widget(toggle), disabled);
 }
 
 bool wui_tk_toggle_is_disabled(const wui_tk_toggle *toggle) {
-    return toggle && toggle->state.disabled;
+    return toggle && wui_tk_widget_is_disabled(&toggle->widget);
 }
 
 void wui_tk_toggle_set_action_id(wui_tk_toggle *toggle, int32_t id) {

@@ -183,7 +183,14 @@ wui_tk_surface *wui_tk_widget_surface(const wui_tk_widget *widget) {
     return widget ? widget->impl.surface : NULL;
 }
 
-void wui_tk_widget_set_style_identity(
+static void identity_changed(wui_tk_widget *widget) {
+    widget->impl.style_valid = false;
+    wui_tk_widget_mark_style_dirty(widget);
+    wui_tk_widget_part_cache_stale_subtree(widget);
+    wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_MEASURE);
+}
+
+void wui_tk_widget_borrow_style_identity(
     wui_tk_widget *widget,
     const char *class_name,
     const char *id_name,
@@ -209,42 +216,99 @@ void wui_tk_widget_set_style_identity(
     if (old_t && old_t != tag_name) free(old_t);
     else if (old_t == tag_name) widget->impl.owned_tag = old_t;
 
-    widget->impl.style_valid = false;
-    wui_tk_widget_mark_style_dirty(widget);
-    wui_tk_widget_part_cache_stale_subtree(widget);
-    wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_MEASURE);
+    identity_changed(widget);
 }
 
-wui_tk_status wui_tk_widget_set_identity(
+void wui_tk_widget_set_builtin_identity(
+    wui_tk_widget *widget, const char *class_name, const char *tag_name) {
+    widget->impl.builtin_class = class_name;
+    widget->impl.builtin_tag = tag_name;
+    wui_tk_widget_borrow_style_identity(widget, class_name, NULL, tag_name);
+}
+
+wui_tk_status wui_tk_widget_copy_classes(const char *builtin, wui_tk_str classes, char **acopy) {
+    *acopy = NULL;
+    size_t base_len = builtin ? strlen(builtin) : 0u;
+    size_t class_len = classes.data ? classes.len : 0u;
+    if (!base_len && !class_len) {
+        return WUI_TK_OK;
+    }
+    if (class_len > SIZE_MAX - base_len - 2u) {
+        return WUI_TK_ERR_OUT_OF_MEMORY;
+    }
+    char *copy = malloc(base_len + class_len + 2u);
+    if (!copy) {
+        return WUI_TK_ERR_OUT_OF_MEMORY;
+    }
+    size_t length = base_len;
+    if (base_len) {
+        memcpy(copy, builtin, base_len);
+    }
+    if (class_len) {
+        if (base_len) {
+            copy[length++] = ' ';
+        }
+        memcpy(copy + length, classes.data, class_len);
+        length += class_len;
+    }
+    copy[length] = '\0';
+    *acopy = copy;
+    return WUI_TK_OK;
+}
+
+wui_tk_status wui_tk_widget_set_style_identity(
     wui_tk_widget *widget,
-    wui_tk_str class_name,
-    wui_tk_str id_name,
-    wui_tk_str tag_name) {
-    if (!widget) {
+    const char *class_names,
+    const char *id_name,
+    const char *tag_name) {
+    if (!widget || widget->impl.destroyed) {
         return WUI_TK_ERR_INVALID_ARG;
     }
-    char *c = !wui_tk_str_is_empty(class_name) ? wdg_dup_str(class_name) : NULL;
-    char *id = !wui_tk_str_is_empty(id_name) ? wdg_dup_str(id_name) : NULL;
-    char *tag = !wui_tk_str_is_empty(tag_name) ? wdg_dup_str(tag_name) : NULL;
-    if ((!wui_tk_str_is_empty(class_name) && !c) ||
-        (!wui_tk_str_is_empty(id_name) && !id) ||
-        (!wui_tk_str_is_empty(tag_name) && !tag)) {
-        free(c);
+    char *classes = NULL;
+    if (class_names && *class_names) {
+        wui_tk_status status = wui_tk_widget_copy_classes(
+            widget->impl.builtin_class, wui_tk_cstr(class_names), &classes);
+        if (status != WUI_TK_OK) {
+            return status;
+        }
+    }
+    const bool has_id = id_name && *id_name;
+    const bool has_tag = tag_name && *tag_name;
+    char *id = has_id ? wdg_strdup(id_name) : NULL;
+    char *tag = has_tag ? wdg_strdup(tag_name) : NULL;
+    if ((has_id && !id) || (has_tag && !tag)) {
+        free(classes);
         free(id);
         free(tag);
         return WUI_TK_ERR_OUT_OF_MEMORY;
     }
     free_owned_identity(widget);
-    widget->impl.owned_class = c;
+    widget->impl.owned_class = classes;
     widget->impl.owned_id = id;
     widget->impl.owned_tag = tag;
-    widget->impl.style_class = c;
+    widget->impl.style_class = classes ? classes : widget->impl.builtin_class;
     widget->impl.style_id = id;
-    widget->impl.style_tag = tag;
-    widget->impl.style_valid = false;
-    wui_tk_widget_mark_style_dirty(widget);
-    wui_tk_widget_part_cache_stale_subtree(widget);
-    wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_MEASURE);
+    widget->impl.style_tag = tag ? tag : widget->impl.builtin_tag;
+    identity_changed(widget);
+    return WUI_TK_OK;
+}
+
+wui_tk_status wui_tk_widget_set_class(wui_tk_widget *widget, const char *class_names) {
+    if (!widget || widget->impl.destroyed) {
+        return WUI_TK_ERR_INVALID_ARG;
+    }
+    char *classes = NULL;
+    if (class_names && *class_names) {
+        wui_tk_status status = wui_tk_widget_copy_classes(
+            widget->impl.builtin_class, wui_tk_cstr(class_names), &classes);
+        if (status != WUI_TK_OK) {
+            return status;
+        }
+    }
+    free(widget->impl.owned_class);
+    widget->impl.owned_class = classes;
+    widget->impl.style_class = classes ? classes : widget->impl.builtin_class;
+    identity_changed(widget);
     return WUI_TK_OK;
 }
 
@@ -265,7 +329,11 @@ void wui_tk_widget_set_style_pseudo(wui_tk_widget *widget, unsigned pseudo_flags
 }
 
 unsigned wui_tk_widget_style_pseudo(const wui_tk_widget *widget) {
-    return widget ? widget->impl.style_pseudo : 0u;
+    if (!widget) {
+        return 0u;
+    }
+    return widget->impl.style_pseudo |
+           (wui_tk_widget_is_disabled(widget) ? WUI_TK_CSS_PSEUDO_DISABLED : 0u);
 }
 
 void wui_tk_widget_restyle(wui_tk_widget *widget) {
@@ -335,7 +403,7 @@ bool wui_tk_widget_notify(wui_tk_widget *widget, wui_tk_action action) {
 }
 
 bool wui_tk_widget_is_focusable(const wui_tk_widget *widget) {
-    return widget && widget->impl.focusable;
+    return widget && widget->impl.focusable && !wui_tk_widget_is_disabled(widget);
 }
 
 void wui_tk_widget_set_focusable(wui_tk_widget *widget, bool focusable) {
@@ -391,6 +459,53 @@ void wui_tk_widget_set_hidden(wui_tk_widget *widget, bool hidden) {
 
 bool wui_tk_widget_is_hidden(const wui_tk_widget *widget) {
     return widget && widget->impl.hidden;
+}
+
+bool wui_tk_widget_is_disabled(const wui_tk_widget *widget) {
+    for (const wui_tk_widget *w = widget; w; w = w->parent) {
+        if (w->impl.disabled) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void cancel_subtree_interaction(wui_tk_widget *widget) {
+    if (widget->impl.destroyed || !wui_tk_widget_is_disabled(widget)) {
+        return;
+    }
+    if (widget->ops && widget->ops->cancel_interaction) {
+        widget->ops->cancel_interaction(widget);
+    }
+    for (wui_tk_widget *child = widget->first_child; child;) {
+        wui_tk_widget *next = child->next_sibling;
+        if (child->parent == widget) {
+            cancel_subtree_interaction(child);
+        }
+        child = next;
+    }
+}
+
+void wui_tk_widget_set_disabled(wui_tk_widget *widget, bool disabled) {
+    if (!widget || widget->impl.destroyed || widget->impl.disabled == disabled) {
+        return;
+    }
+    wui_tk_widget_storage_enter();
+    widget->impl.disabled = disabled;
+    widget->impl.style_valid = false;
+    wui_tk_widget_mark_style_dirty(widget);
+    wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+    wui_tk_surface *surface = widget->impl.surface;
+    if (disabled) {
+        if (surface) {
+            wui_tk_surface_forget(surface, widget);
+        }
+        cancel_subtree_interaction(widget);
+    }
+    if (surface) {
+        wui_tk_surface_sync_modal(surface);
+    }
+    wui_tk_widget_storage_leave();
 }
 
 bool wui_tk_widget_is_destroyed(const wui_tk_widget *widget) {
@@ -469,7 +584,8 @@ int32_t wui_tk_widget_hairline_width(const wui_tk_widget *widget) {
 }
 
 void wui_tk_widget_capture_pointer(wui_tk_widget *widget) {
-    if (widget && widget->impl.surface && wui_tk_widget_visible(widget)) {
+    if (widget && widget->impl.surface && wui_tk_widget_visible(widget) &&
+        !wui_tk_widget_is_disabled(widget)) {
         widget->impl.surface->impl.captured = widget;
     }
 }
@@ -858,7 +974,8 @@ void wui_tk_widget_place(wui_tk_widget *widget, wui_tk_rect2i bounds) {
 }
 
 wui_tk_widget *wui_tk_widget_modal(wui_tk_widget *root) {
-    if (!root || root->impl.destroyed || root->impl.hidden || root->impl.pointer_transparent) {
+    if (!root || root->impl.destroyed || root->impl.hidden || root->impl.pointer_transparent ||
+        wui_tk_widget_is_disabled(root)) {
         return NULL;
     }
     for (wui_tk_widget *c = root->last_child; c; c = c->prev_sibling) {
@@ -911,8 +1028,16 @@ static bool wants(const wui_tk_widget *widget, const wui_tk_ui_event *event) {
            (widget->ops && widget->ops->key_release);
 }
 
+static bool can_deliver(const wui_tk_widget *widget, const wui_tk_ui_event *event) {
+    return event->kind == WUI_TK_EVENT_FOCUS_OUT || event->kind == WUI_TK_EVENT_CAPTURE_LOST ||
+        event->kind == WUI_TK_EVENT_WINDOW_FOCUS || event->kind == WUI_TK_EVENT_DRAG_LEAVE ||
+        (event->kind == WUI_TK_EVENT_POINTER && event->data.pointer.kind == WUI_TK_POINTER_LEAVE) ||
+        !wui_tk_widget_is_disabled(widget);
+}
+
 bool wui_tk_widget_deliver(wui_tk_widget *widget, const wui_tk_ui_event *event) {
-    if (!widget || !event || widget->impl.destroyed || !wants(widget, event)) {
+    if (!widget || !event || widget->impl.destroyed || !wants(widget, event) ||
+        !can_deliver(widget, event)) {
         return false;
     }
     bool key_release = event->kind == WUI_TK_EVENT_KEY &&
@@ -930,7 +1055,7 @@ static bool bubble_to(
     wui_tk_widget *target,
     const wui_tk_widget *last,
     const wui_tk_ui_event *event) {
-    if (!target || !event || target->impl.destroyed) {
+    if (!target || !event || target->impl.destroyed || !can_deliver(target, event)) {
         return false;
     }
     wui_tk_surface *surface = target->impl.surface;

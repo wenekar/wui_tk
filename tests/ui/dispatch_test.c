@@ -1,3 +1,5 @@
+#include "../../src/ui/widgets_internal.h"
+
 #include <assert.h>
 #include <stdbool.h>
 #include <stddef.h>

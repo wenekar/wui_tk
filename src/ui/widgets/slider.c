@@ -131,7 +131,7 @@ static void slider_paint(const wui_tk_widget *widget, wui_tk_paint_context *pain
     wui_tk_paint_rounded_rect(
         paint, thumb, knob / 2,
         (slider->state.flags & SLIDER_PRESSED) != 0u ? accent : fg);
-    if (!slider->state.disabled && wui_tk_widget_focus_visible(widget)) {
+    if (!wui_tk_widget_is_disabled(&slider->widget) && wui_tk_widget_focus_visible(widget)) {
         wui_tk_paint_rect_stroke(paint, bounds, wui_tk_widget_hairline_width(widget), fg);
     }
 }
@@ -141,7 +141,6 @@ static void slider_sync(wui_tk_slider *slider) {
     if ((slider->state.flags & SLIDER_HOVERED) != 0u) pseudo |= WUI_TK_CSS_PSEUDO_HOVER;
     if ((slider->state.flags & SLIDER_PRESSED) != 0u) pseudo |= WUI_TK_CSS_PSEUDO_ACTIVE;
     if (slider->state.focused) pseudo |= WUI_TK_CSS_PSEUDO_FOCUS;
-    if (slider->state.disabled) pseudo |= WUI_TK_CSS_PSEUDO_DISABLED;
     wui_tk_widget_set_style_pseudo(&slider->widget, pseudo);
     wui_tk_widget_invalidate_flags(&slider->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
 }
@@ -181,9 +180,6 @@ static bool slider_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
         slider->state.flags &= ~SLIDER_PRESSED;
         slider_sync(slider);
         return true;
-    }
-    if (slider->state.disabled) {
-        return false;
     }
     if (event->kind == WUI_TK_EVENT_FOCUS_IN) {
         slider->state.focused = true;
@@ -272,7 +268,7 @@ static bool slider_accessibility(
     snprintf(value, sizeof(value), "%g", (double)slider->state.value);
     out->role = WUI_TK_ACCESSIBILITY_ROLE_SLIDER;
     out->value = value;
-    if (slider->state.disabled) {
+    if (wui_tk_widget_is_disabled(&slider->widget)) {
         out->states |= WUI_TK_ACCESSIBILITY_STATE_DISABLED;
     } else {
         out->actions |= WUI_TK_ACCESSIBILITY_ACTION_SET_VALUE |
@@ -288,7 +284,7 @@ static bool slider_accessibility_action(
     const wui_tk_accessibility_action_request *request) {
     wui_tk_slider *slider = slider_of(widget);
     if (node_id != wui_tk_widget_accessibility_id(widget) ||
-        slider->state.disabled) {
+        wui_tk_widget_is_disabled(&slider->widget)) {
         return false;
     }
     float step = slider->state.step > 0.0f ? slider->state.step : 0.01f;
@@ -316,7 +312,15 @@ static bool slider_accessibility_action(
     }
 }
 
+static void slider_cancel_interaction(wui_tk_widget *widget) {
+    wui_tk_slider *slider = WUI_TK_CONTAINER_OF(widget, wui_tk_slider, widget);
+    slider->state.flags &= ~(SLIDER_HOVERED | SLIDER_PRESSED);
+    slider->state.focused = false;
+    slider_sync(slider);
+}
+
 static const wui_tk_widget_ops SLIDER_OPS = {
+    .cancel_interaction = slider_cancel_interaction,
     .name = "slider",
     .measure = slider_measure,
     .event = slider_event,
@@ -335,8 +339,21 @@ void wui_tk_slider_init(wui_tk_slider *slider) {
     slider->state.step = 0.05f;
     wui_tk_widget_init(&slider->widget, &SLIDER_OPS, NULL);
     wui_tk_widget_set_focusable(&slider->widget, true);
-    wui_tk_widget_set_style_identity(&slider->widget, "slider", NULL, "slider");
+    wui_tk_widget_set_builtin_identity(&slider->widget, "slider", "slider");
     slider_sync(slider);
+}
+
+wui_tk_widget *wui_tk_slider_widget(wui_tk_slider *slider) {
+    return slider ? &slider->widget : NULL;
+}
+
+wui_tk_slider *wui_tk_slider_new(wui_tk_widget *parent) {
+    wui_tk_slider *widget = malloc(sizeof(*widget));
+    if (!widget) {
+        return NULL;
+    }
+    wui_tk_slider_init(widget);
+    return wui_tk_widget_finish_new(&widget->widget, parent, true) ? widget : NULL;
 }
 
 void wui_tk_slider_set_range(wui_tk_slider *slider, float min, float max) {
@@ -390,22 +407,11 @@ float wui_tk_slider_max(const wui_tk_slider *slider) {
 }
 
 void wui_tk_slider_set_disabled(wui_tk_slider *slider, bool disabled) {
-    if (!slider) {
-        return;
-    }
-    wui_tk_slider_widget(slider);
-    slider->state.disabled = disabled;
-    wui_tk_widget_set_focusable(&slider->widget, !disabled);
-    if (disabled) {
-        slider->state.flags &= ~(SLIDER_HOVERED | SLIDER_PRESSED);
-        slider->state.focused = false;
-        wui_tk_widget_release_pointer(&slider->widget);
-    }
-    slider_sync(slider);
+    wui_tk_widget_set_disabled(wui_tk_slider_widget(slider), disabled);
 }
 
 bool wui_tk_slider_is_disabled(const wui_tk_slider *slider) {
-    return slider && slider->state.disabled;
+    return slider && wui_tk_widget_is_disabled(&slider->widget);
 }
 
 void wui_tk_slider_set_action_id(wui_tk_slider *slider, int32_t id) {

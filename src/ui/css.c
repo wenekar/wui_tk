@@ -2394,14 +2394,20 @@ wui_tk_status wui_tk_css_sheet_append(wui_tk_css_sheet *dst, const wui_tk_css_sh
     return ok ? WUI_TK_OK : WUI_TK_ERR_OUT_OF_MEMORY;
 }
 
-void wui_tk_css_init_default(wui_tk_css_sheet *sheet) {
+wui_tk_status wui_tk_css_init_default(wui_tk_css_sheet *sheet) {
     if (!sheet) {
-        return;
+        return WUI_TK_ERR_INVALID_ARG;
     }
+    wui_tk_css_sheet defaults = {0};
+    wui_tk_status status = wui_tk_css_parse(&defaults, wui_tk_cstr(kWuiTkCoreCss));
+    if (status != WUI_TK_OK) {
+        wui_tk_css_sheet_clear(&defaults);
+        return status;
+    }
+    defaults.impl->has_defaults = true;
     wui_tk_css_sheet_clear(sheet);
-    if (wui_tk_css_parse(sheet, wui_tk_cstr(kWuiTkCoreCss)) == WUI_TK_OK && sheet->impl) {
-        sheet->impl->has_defaults = true;
-    }
+    *sheet = defaults;
+    return WUI_TK_OK;
 }
 
 static wui_tk_css_sheet g_default_sheet = { 0 };
@@ -2409,8 +2415,7 @@ static bool g_default_sheet_ready = false;
 
 const wui_tk_css_sheet *wui_tk_css_default_sheet(void) {
     if (!g_default_sheet_ready) {
-        wui_tk_css_init_default(&g_default_sheet);
-        g_default_sheet_ready = true;
+        g_default_sheet_ready = wui_tk_css_init_default(&g_default_sheet) == WUI_TK_OK;
     }
     return &g_default_sheet;
 }

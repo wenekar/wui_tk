@@ -2,6 +2,14 @@
 
 Use this guide to build and mount a retained screen inside a YASL host window using the declarative view API (`wui_tk/view.h`, `wui_tk/widgets.h`) and the YASL multi-window host (`wui_tk/host_yasl.h`). The `ui` module never includes `yasl` headers; only host and application code opens windows and mounts window content. For a single-window application that does not require a multi-window YASL host, pass a retained constructor-owned widget tree to `wui_tk_app_run()` (`wui_tk/app.h`), as in `examples/counter.c`.
 
+| Header | Application API |
+|---|---|
+| `wui_tk/app.h` | Single-window runner, built-in widgets, themes, callbacks, and timers |
+| `wui_tk/widgets.h` | Built-in widget constructors, handles, and control state |
+| `wui_tk/view.h` | Widget trees, custom widgets, surfaces, and declarative views |
+| `wui_tk/css.h` | Stylesheets, diagnostics, and resolved styles |
+| `wui_tk/host_yasl.h` | Multi-window hosts and applications with their own event loop |
+
 ## Create and mount the screen
 
 This example mounts a declarative view into an open `wui_tk_yasl_window`. When the application opens the window with `wui_tk_yasl_window_open()`, it supplies a `wui_tk_yasl_frame_composer` callback in `wui_tk_yasl_open_spec.compose`. That composer calls `wui_tk_yasl_ui_build_frame()` to build the UI scene, submits the scene to the renderer, and finishes the frame with `wui_tk_yasl_ui_frame_done()`. Screen code neither renders frames nor dispatches native input directly.
@@ -33,7 +41,7 @@ static bool example_action(wui_tk_widget *source,
     if (action->kind != WUI_TK_ACTION_ACTIVATE || action->id != EXAMPLE_APPLY) {
         return false;
     }
-    if (!wui_tk_label_set_text(screen->result, wui_tk_input_text(screen->name))) {
+    if (wui_tk_label_set_text(screen->result, wui_tk_input_text(screen->name)) != WUI_TK_OK) {
         fprintf(stderr, "example: cannot update the result\n");
     }
     return true;
@@ -175,4 +183,30 @@ const wui_tk_node_desc control = {
 };
 ```
 
-The caller owns the custom widget's backing storage and must keep that storage alive until `wui_tk_view_destroy()` completes. After a successful mount, `wui_tk_view_destroy()` destroys the widget and its descendants without freeing the caller's enclosing struct. If mounting fails, the widget remains detached and the caller destroys it. Look up the widget by key with `wui_tk_view_find_key(view, WUI_TK_LIT("custom"))`. Never copy a `wui_tk_widget` after initialization. Keep strings passed to `wui_tk_widget_set_style_identity()` alive while the widget uses them (or call `wui_tk_widget_set_identity()` to store owned copies of `wui_tk_str` slices). For custom `wui_tk_widget_ops` callbacks covering layout, painting, invalidation, and `debug_parts`, see [Custom widgets](ui-library-state.md#custom-widgets) and [Lifetime](ui-library-state.md#lifetime).
+The caller owns the custom widget's backing storage and keeps it alive through `wui_tk_view_destroy()`. If mounting fails, the caller destroys the detached widget. Look up a mounted widget with `wui_tk_view_find_key(view, WUI_TK_LIT("custom"))`. Pass NUL-terminated class strings to `wui_tk_widget_set_class()` or supply classes, an ID, and a tag with `wui_tk_widget_set_style_identity()`. The toolkit copies the strings and preserves the widget's built-in classes. See [Custom widgets](ui-library-state.md#custom-widgets) and [Lifetime](ui-library-state.md#lifetime).
+
+## Run a single window
+
+Create controls with `_new(parent, ...)` and pass the detached root to `wui_tk_app_run()`. The runner takes ownership of a valid root once it accepts the descriptor, including on startup failure. Supply application CSS as a string and let the runner combine the core rules, the theme, and application rules. Use `wui_tk_app_set_theme()` to switch presets at runtime.
+
+```c
+wui_tk_widget *root = wui_tk_column_new(NULL);
+if (!root) {
+    return WUI_TK_ERR_OUT_OF_MEMORY;
+}
+wui_tk_label *heading = wui_tk_label_new(root, "Available releases");
+if (!heading || wui_tk_widget_set_class(root, "app-root") != WUI_TK_OK) {
+    wui_tk_widget_destroy(root);
+    return WUI_TK_ERR_OUT_OF_MEMORY;
+}
+return wui_tk_app_run(&(wui_tk_app_desc){
+    .title = "Release browser",
+    .root = root,
+    .theme = WUI_TK_THEME_DARK,
+    .css = ".app-root { padding: 12px; background: var(--surface); }",
+});
+```
+
+Use per-control callbacks such as `wui_tk_button_on_click()` and `wui_tk_input_on_submit()` for actions tied to a control. An ancestor action handler can dispatch on the source widget and action kind. List activation reports the current item index, so an application can look up its item directly.
+
+Call widget and appearance APIs on the UI thread. Workers use `wui_tk_app_post()` with the handle from `start` to transfer completed work to the UI thread. Keep callback data alive through the callback or `stop`, and join workers in `stop`. Schedule deferred UI work with `wui_tk_app_timer()`. Callbacks and timers can run while the window is suspended.

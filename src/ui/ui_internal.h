@@ -5,7 +5,7 @@
 
 #include "wui_tk/css.h"
 #include "wui_tk/scene.h"
-#include "wui_tk/view.h"
+#include "widgets_internal.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -54,12 +54,18 @@ size_t wui_tk_utf8_fit_cells_ex(wui_tk_str s, int cap_cells, int32_t *out_cells)
 struct wui_tk_button;
 /* Sets the checked style state while preserving other button states. */
 void wui_tk_button_set_checked_internal(struct wui_tk_button *button, bool checked);
+void wui_tk_button_take_text(struct wui_tk_button *button, char *text);
 
 /* Widget tree internal lifecycle & dispatch helpers (src/ui/widget.c). */
 bool wui_tk_widget_finish_new(struct wui_tk_widget *widget, struct wui_tk_widget *parent, bool initialized);
 void wui_tk_widget_storage_enter(void);
 void wui_tk_widget_storage_leave(void);
 void wui_tk_widget_mark_style_dirty(struct wui_tk_widget *widget);
+void wui_tk_widget_borrow_style_identity(
+    wui_tk_widget *widget, const char *class_name, const char *id_name, const char *tag_name);
+void wui_tk_widget_set_builtin_identity(
+    wui_tk_widget *widget, const char *class_name, const char *tag_name);
+wui_tk_status wui_tk_widget_copy_classes(const char *builtin, wui_tk_str classes, char **acopy);
 void wui_tk_widget_prepare(struct wui_tk_widget *widget);
 void wui_tk_widget_attach(struct wui_tk_widget *widget, struct wui_tk_surface *surface);
 void wui_tk_widget_detach(struct wui_tk_widget *widget);

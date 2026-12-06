@@ -1,4 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
+#include "../../../src/ui/widgets_internal.h"
+
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -370,7 +372,7 @@ static void long_placeholder_test(void) {
     char placeholder[300];
     memset(placeholder, 'p', sizeof(placeholder) - 1);
     placeholder[sizeof(placeholder) - 1] = '\0';
-    assert(wui_tk_input_set_placeholder(&f.in, placeholder));
+    assert(wui_tk_input_set_placeholder(&f.in, placeholder) == WUI_TK_OK);
     assert(wui_tk_surface_build_scene(&f.surface, &f.scene) == WUI_TK_OK);
     assert(scene_has_text(&f.scene, placeholder));
     teardown(&f);
@@ -697,7 +699,7 @@ static void long_clipboard_and_kill_test(void) {
     wui_tk_surface surface = {0};
     wui_tk_surface_init(&surface, &host, &copied);
     wui_tk_input in = {0};
-    assert(wui_tk_input_set_text(&in, value));
+    assert(wui_tk_input_set_text(&in, value) == WUI_TK_OK);
     assert(wui_tk_surface_set_root(&surface, wui_tk_input_widget(&in)));
     wui_tk_input_select_all(&in);
     assert(wui_tk_input_command(&in, WUI_TK_EDIT_COPY));
@@ -708,7 +710,7 @@ static void long_clipboard_and_kill_test(void) {
     assert(!strcmp(wui_tk_input_text(&in), value));
     assert(wui_tk_input_command(&in, WUI_TK_EDIT_REDO));
     assert(!wui_tk_input_text(&in)[0]);
-    assert(wui_tk_input_set_text(&in, value));
+    assert(wui_tk_input_set_text(&in, value) == WUI_TK_OK);
     assert(wui_tk_input_command(&in, WUI_TK_EDIT_KILL_START));
     assert(!wui_tk_input_text(&in)[0]);
     assert(wui_tk_input_command(&in, WUI_TK_EDIT_YANK));
@@ -1095,7 +1097,45 @@ static void ime_text_edit_and_composition_test(void) {
     wui_tk_surface_destroy(&surface);
 }
 
+static void submitted(wui_tk_input *in, void *userdata) {
+    assert(strcmp(wui_tk_input_text(in), "source") == 0);
+    ++*(int *)userdata;
+}
+
+static void submit_and_disable_test(void) {
+    wui_tk_surface surface = {0};
+    wui_tk_widget *root = wui_tk_column_new(NULL);
+    assert(root);
+    wui_tk_input *in = wui_tk_input_new(root, "source");
+    assert(in);
+    wui_tk_widget *widget = wui_tk_input_widget(in);
+    assert(wui_tk_surface_set_root(&surface, root));
+    wui_tk_surface_focus(&surface, widget);
+    int submits = 0;
+    wui_tk_input_on_submit(in, submitted, &submits);
+    wui_tk_ui_event enter = wui_tk_ui_event_key((wui_tk_key_event){
+        .key = WUI_TK_UI_KEY_ENTER, .action = WUI_TK_UI_KEY_PRESS,
+    }, 0u);
+    assert(wui_tk_surface_dispatch(&surface, &enter));
+    assert(submits == 1);
+    wui_tk_ui_event repeat = enter;
+    repeat.data.key.repeat = 1;
+    assert(!wui_tk_surface_dispatch(&surface, &repeat));
+    assert(submits == 1);
+    wui_tk_widget_set_disabled(root, true);
+    assert(wui_tk_surface_focused(&surface) == NULL);
+    assert(wui_tk_widget_is_disabled(widget));
+    assert(!wui_tk_widget_event(widget, &enter));
+    wui_tk_widget_set_disabled(root, false);
+    wui_tk_surface_focus(&surface, widget);
+    assert(wui_tk_surface_dispatch(&surface, &enter));
+    assert(submits == 2);
+    wui_tk_surface_destroy(&surface);
+    wui_tk_widget_destroy(root);
+}
+
 int main(void) {
+    submit_and_disable_test();
     programmatic_text_without_action_test();
     edit_requests_frame_test();
     edit_commands_test();

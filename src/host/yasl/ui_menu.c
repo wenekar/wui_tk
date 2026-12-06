@@ -11,7 +11,7 @@ static bool popup_root_event(wui_tk_widget *widget, const wui_tk_ui_event *event
     wui_tk_yasl_window *w = widget->userdata;
     if (event->kind == WUI_TK_EVENT_POINTER &&
         event->data.pointer.kind == WUI_TK_POINTER_PRESS) {
-        wui_tk_menu_close(&wui_tk_yasl_ui_ptr(w)->menu);
+        wui_tk_menu_close(wui_tk_yasl_ui_ptr(w)->menu);
     }
     return event->kind == WUI_TK_EVENT_POINTER;
 }
@@ -172,9 +172,9 @@ void wui_tk_yasl_menu_reap(wui_tk_yasl_window *w)
 static wui_tk_vec2i measure_popup(wui_tk_yasl_window *w, int depth)
 {
     struct wui_tk_yasl_menu_popup *p = &wui_tk_yasl_ui_ptr(w)->menu_popup[depth];
-    wui_tk_widget *level = wui_tk_menu_level_widget(&wui_tk_yasl_ui_ptr(w)->menu, depth);
+    wui_tk_widget *level = wui_tk_menu_level_widget(wui_tk_yasl_ui_ptr(w)->menu, depth);
     wui_tk_surface_resize(&p->ui, wui_tk_yasl_window_size(w));
-    wui_tk_insets2i shadow = wui_tk_menu_level_shadow(&wui_tk_yasl_ui_ptr(w)->menu, depth);
+    wui_tk_insets2i shadow = wui_tk_menu_level_shadow(wui_tk_yasl_ui_ptr(w)->menu, depth);
     wui_tk_vec2i size = wui_tk_vec2i_add(
         level->measured_size, wui_tk_insets2i_extent(shadow));
     wui_tk_widget_set_placement(level, (wui_tk_placement){
@@ -193,8 +193,8 @@ static struct yasl_popup_options popup_options(
     wui_tk_vec2i size,
     wui_tk_rect2i anchor)
 {
-    wui_tk_widget *level = wui_tk_menu_level_widget(&wui_tk_yasl_ui_ptr(w)->menu, depth);
-    wui_tk_insets2i shadow = wui_tk_menu_level_shadow(&wui_tk_yasl_ui_ptr(w)->menu, depth);
+    wui_tk_widget *level = wui_tk_menu_level_widget(wui_tk_yasl_ui_ptr(w)->menu, depth);
+    wui_tk_insets2i shadow = wui_tk_menu_level_shadow(wui_tk_yasl_ui_ptr(w)->menu, depth);
     wui_tk_yasl_logical_point at = wui_tk_yasl_window_logical(w, wui_tk_rect2i_pos(anchor));
     wui_tk_yasl_logical_point extent = wui_tk_yasl_window_logical(w, wui_tk_rect2i_size(anchor));
     wui_tk_yasl_logical_point logical_size = wui_tk_yasl_window_logical(w, size);
@@ -235,7 +235,7 @@ static bool open_popup(wui_tk_yasl_window *w, int depth, wui_tk_rect2i anchor)
         }
     }
     struct wui_tk_yasl_menu_popup *p = &ui->menu_popup[depth];
-    wui_tk_widget *level = wui_tk_menu_level_widget(&ui->menu, depth);
+    wui_tk_widget *level = wui_tk_menu_level_widget(ui->menu, depth);
     if (level->parent) {
         wui_tk_widget_remove_child(level->parent, level);
     }
@@ -280,7 +280,7 @@ static wui_tk_rect2i level_anchor(wui_tk_yasl_window *w, int depth)
             .width = 1,
             .height = 1,
         }
-        : wui_tk_menu_level_anchor(&wui_tk_yasl_ui_ptr(w)->menu, depth);
+        : wui_tk_menu_level_anchor(wui_tk_yasl_ui_ptr(w)->menu, depth);
 }
 
 void wui_tk_yasl_menu_sync(wui_tk_yasl_window *w)
@@ -288,12 +288,12 @@ void wui_tk_yasl_menu_sync(wui_tk_yasl_window *w)
     if (!wui_tk_yasl_ui_of(w)) {
         return;
     }
-    uint32_t gen = wui_tk_menu_generation(&wui_tk_yasl_ui_ptr(w)->menu);
+    uint32_t gen = wui_tk_menu_generation(wui_tk_yasl_ui_ptr(w)->menu);
     if (wui_tk_yasl_ui_ptr(w)->menu_shown == gen) {
         return;
     }
     wui_tk_yasl_ui_ptr(w)->menu_shown = gen;
-    int levels = wui_tk_menu_level_count(&wui_tk_yasl_ui_ptr(w)->menu);
+    int levels = wui_tk_menu_level_count(wui_tk_yasl_ui_ptr(w)->menu);
     for (int d = 0; d < wui_tk_yasl_ui_ptr(w)->menu_popups; d++) {
         if (d >= levels ||
             !wui_tk_rect2i_eq(wui_tk_yasl_ui_ptr(w)->menu_popup[d].anchor, level_anchor(w, d))) {
@@ -320,7 +320,7 @@ void wui_tk_yasl_menu_sync(wui_tk_yasl_window *w)
         wui_tk_yasl_ui_ptr(w)->menu_popups++;
     }
     wui_tk_menu_layer_set_first_level(
-        &wui_tk_yasl_ui_ptr(w)->menu_layer,
+        wui_tk_yasl_ui_ptr(w)->menu_layer,
         wui_tk_yasl_ui_ptr(w)->menu_popups);
 }
 
@@ -328,10 +328,10 @@ void wui_tk_yasl_menu_relayout(wui_tk_yasl_window *w)
 {
     /* The menu can close a level before the next sync. Close the popups of
      * that level first, so that every open popup has a level to measure. */
-    int levels = wui_tk_menu_level_count(&wui_tk_yasl_ui_ptr(w)->menu);
+    int levels = wui_tk_menu_level_count(wui_tk_yasl_ui_ptr(w)->menu);
     if (wui_tk_yasl_ui_ptr(w)->menu_popups > levels) {
         close_popups_from(w, levels);
-        wui_tk_menu_layer_set_first_level(&wui_tk_yasl_ui_ptr(w)->menu_layer, levels);
+        wui_tk_menu_layer_set_first_level(wui_tk_yasl_ui_ptr(w)->menu_layer, levels);
     }
     for (int d = 0; d < wui_tk_yasl_ui_ptr(w)->menu_popups; d++) {
         struct wui_tk_yasl_menu_popup *p = &wui_tk_yasl_ui_ptr(w)->menu_popup[d];
@@ -341,7 +341,7 @@ void wui_tk_yasl_menu_relayout(wui_tk_yasl_window *w)
         if (yasl_popup_reposition(p->surface, &options) != 0) {
             close_popups_from(w, d);
             wui_tk_yasl_ui_ptr(w)->menu_inline_from = d;
-            wui_tk_menu_layer_set_first_level(&wui_tk_yasl_ui_ptr(w)->menu_layer, d);
+            wui_tk_menu_layer_set_first_level(wui_tk_yasl_ui_ptr(w)->menu_layer, d);
             break;
         }
         p->anchor = anchor;
@@ -353,7 +353,7 @@ void wui_tk_yasl_menu_close(wui_tk_yasl_window *w)
     if (!wui_tk_yasl_ui_of(w)) {
         return;
     }
-    wui_tk_menu_close(&wui_tk_yasl_ui_ptr(w)->menu);
+    wui_tk_menu_close(wui_tk_yasl_ui_ptr(w)->menu);
     wui_tk_yasl_menu_sync(w);
 }
 
@@ -415,8 +415,7 @@ bool wui_tk_yasl_menu_open(
     wui_tk_yasl_ui_ptr(w)->menu_at = at;
     wui_tk_yasl_ui_ptr(w)->menu_inline_from = WUI_TK_MENU_MAX_LEVELS;
     if (!wui_tk_menu_show(
-            &wui_tk_yasl_ui_ptr(w)->menu,
-            &wui_tk_yasl_ui_ptr(w)->menu_layer,
+            wui_tk_yasl_ui_ptr(w)->menu_layer,
             &(wui_tk_menu_desc){
                 .pos = at,
                 .items = items,
@@ -435,16 +434,14 @@ bool wui_tk_yasl_menu_open(
 
 void wui_tk_yasl_menu_destroy(wui_tk_yasl_window *w)
 {
-    wui_tk_menu_close(&wui_tk_yasl_ui_ptr(w)->menu);
+    wui_tk_menu_close(wui_tk_yasl_ui_ptr(w)->menu);
     close_popups_from(w, 0);
     wui_tk_yasl_menu_reap(w);
     free(wui_tk_yasl_ui_ptr(w)->menu_popup);
     wui_tk_yasl_ui_ptr(w)->menu_popup = NULL;
-    wui_tk_widget *layer = wui_tk_menu_layer_widget(&wui_tk_yasl_ui_ptr(w)->menu_layer);
-    while (layer->first_child) {
-        wui_tk_widget_remove_child(layer, layer->first_child);
-    }
-    wui_tk_menu_destroy(&wui_tk_yasl_ui_ptr(w)->menu);
+    wui_tk_widget_destroy(wui_tk_menu_layer_widget(wui_tk_yasl_ui_ptr(w)->menu_layer));
+    wui_tk_yasl_ui_ptr(w)->menu_layer = NULL;
+    wui_tk_yasl_ui_ptr(w)->menu = NULL;
 }
 
 bool wui_tk_yasl_window_test_open_fake_popup(wui_tk_yasl_window *w)

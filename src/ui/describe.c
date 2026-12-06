@@ -191,7 +191,7 @@ static const node_kind_info NODE_KINDS[] = {
     [WUI_TK_NODE_SCROLLVIEW] = NODE_KIND("scrollview", "scrollview", wui_tk_scrollview, NODE_CHILDREN),
     [WUI_TK_NODE_SLICE]      = NODE_KIND("slice", "slice", wui_tk_slice_node, 0),
     [WUI_TK_NODE_WIDGET]     = { .flags = NODE_SUPPORTED | NODE_CHILDREN },
-    [WUI_TK_NODE_LIST]       = NODE_KIND(NULL, NULL, wui_tk_list, 0),
+    [WUI_TK_NODE_LIST]       = NODE_KIND("menu-list", NULL, wui_tk_list, 0),
     [WUI_TK_NODE_MENU]       = NODE_KIND("menu", "menu", wui_tk_menu_node, 0),
     [WUI_TK_NODE_RADIO]      = NODE_KIND("radio", "radio", wui_tk_toggle, 0),
     [WUI_TK_NODE_SWITCH]     = NODE_KIND("switch", "switch", wui_tk_toggle, 0),
@@ -533,23 +533,22 @@ static bool copy_node_strings(wui_tk_view_node *node) {
     const wui_tk_node_desc *desc = node->desc;
     const char *def_class = default_class(desc->kind);
     const char *def_tag = default_tag(desc->kind);
+    if (desc->kind == WUI_TK_NODE_WIDGET && desc->class_name.data && desc->class_name.len) {
+        def_class = desc->props.widget->impl.builtin_class;
+    }
 
     node->key = copy_str_n(desc->key);
-    node->class_name = (desc->class_name.data && desc->class_name.len > 0u)
-        ? copy_str_n(desc->class_name)
-        : copy_cstr(def_class);
+    wui_tk_status classes = wui_tk_widget_copy_classes(def_class, desc->class_name, &node->class_name);
     node->id_name = copy_str_n(desc->id_name);
     node->tag_name = (desc->tag_name.data && desc->tag_name.len > 0u)
         ? copy_str_n(desc->tag_name)
         : copy_cstr(def_tag);
 
     bool need_key = (desc->key.data && desc->key.len > 0u);
-    bool need_class = ((desc->class_name.data && desc->class_name.len > 0u) || def_class);
     bool need_id = (desc->id_name.data && desc->id_name.len > 0u);
     bool need_tag = ((desc->tag_name.data && desc->tag_name.len > 0u) || def_tag);
 
-    return (!need_key || node->key) &&
-           (!need_class || node->class_name) &&
+    return classes == WUI_TK_OK && (!need_key || node->key) &&
            (!need_id || node->id_name) &&
            (!need_tag || node->tag_name);
 }
@@ -620,8 +619,11 @@ static bool node_create(wui_tk_view_node *node, wui_tk_view_error *error) {
     }
     case WUI_TK_NODE_DROPDOWN: {
         wui_tk_dropdown *dropdown = (wui_tk_dropdown *)node->storage;
-        wui_tk_dropdown_init(dropdown);
         node->widget = &dropdown->widget;
+        if (!wui_tk_dropdown_init(dropdown)) {
+            *error = WUI_TK_VIEW_ERR_OUT_OF_MEMORY;
+            return false;
+        }
         break;
     }
     case WUI_TK_NODE_SCROLLVIEW: {
@@ -681,8 +683,11 @@ static bool node_create(wui_tk_view_node *node, wui_tk_view_error *error) {
     }
     case WUI_TK_NODE_PALETTE: {
         wui_tk_cmd_palette *pal = (wui_tk_cmd_palette *)node->storage;
-        wui_tk_cmd_palette_init(pal);
         node->widget = &pal->widget;
+        if (!wui_tk_cmd_palette_init(pal)) {
+            *error = WUI_TK_VIEW_ERR_OUT_OF_MEMORY;
+            return false;
+        }
         break;
     }
     default:
@@ -696,9 +701,8 @@ static bool set_list_props(
     const wui_tk_view_node *node,
     wui_tk_view_error *error) {
     const wui_tk_node_desc *desc = node->desc;
-    wui_tk_list_set_style_class(list, node->class_name);
     wui_tk_list_set_wrap_navigation(list, desc->props.list.wrap_navigation);
-    if (!wui_tk_list_set_items(list, desc->props.list.items, desc->props.list.count)) {
+    if (wui_tk_list_set_items(list, desc->props.list.items, desc->props.list.count) != WUI_TK_OK) {
         *error = WUI_TK_VIEW_ERR_OUT_OF_MEMORY;
         return false;
     }
@@ -741,8 +745,8 @@ static bool set_menu_props(
 
 static bool node_set_props(wui_tk_view_node *node, wui_tk_view_error *error) {
     const wui_tk_node_desc *desc = node->desc;
-    if (node->kind != WUI_TK_NODE_WIDGET && node->kind != WUI_TK_NODE_LIST) {
-        wui_tk_widget_set_style_identity(
+    if (node->kind != WUI_TK_NODE_WIDGET) {
+        wui_tk_widget_borrow_style_identity(
             node->widget, node->class_name, node->id_name, node->tag_name);
     }
     wui_tk_widget_set_debug_key(node->widget, node->key);
@@ -766,8 +770,8 @@ static bool node_set_props(wui_tk_view_node *node, wui_tk_view_error *error) {
         bool failed_alloc = (desc->props.label.text.data && !text) ||
                             (desc->props.label.link.data && !link);
         bool ok = !failed_alloc &&
-                  wui_tk_label_set_text(label, text) &&
-                  (!link || wui_tk_label_set_link(label, link));
+                  wui_tk_label_set_text(label, text) == WUI_TK_OK &&
+                  (!link || wui_tk_label_set_link(label, link) == WUI_TK_OK);
         free(theap);
         free(lheap);
         if (!ok) {
@@ -788,7 +792,7 @@ static bool node_set_props(wui_tk_view_node *node, wui_tk_view_error *error) {
         char *theap = NULL;
         const char *text = str_to_cstr(desc->props.button.text, tbuf, &theap);
         bool ok = !(desc->props.button.text.data && !text) &&
-                  wui_tk_button_set_text(button, text);
+                  wui_tk_button_set_text(button, text) == WUI_TK_OK;
         free(theap);
         if (!ok) {
             *error = WUI_TK_VIEW_ERR_INIT_FAILED;
@@ -807,7 +811,7 @@ static bool node_set_props(wui_tk_view_node *node, wui_tk_view_error *error) {
         char *theap = NULL;
         const char *text = str_to_cstr(desc->props.checkbox.text, tbuf, &theap);
         bool ok = !(desc->props.checkbox.text.data && !text) &&
-                  wui_tk_toggle_set_label(toggle, text);
+                  wui_tk_toggle_set_label(toggle, text) == WUI_TK_OK;
         free(theap);
         if (!ok) {
             *error = WUI_TK_VIEW_ERR_INIT_FAILED;
@@ -829,8 +833,8 @@ static bool node_set_props(wui_tk_view_node *node, wui_tk_view_error *error) {
         bool ok = !(desc->props.input.text.data && !text) &&
                   !(desc->props.input.placeholder.data && !placeholder) &&
                   !(desc->props.input.accessible_name.data && !aname) &&
-                  wui_tk_input_set_text(input, text) &&
-                  wui_tk_input_set_placeholder(input, placeholder) &&
+                  wui_tk_input_set_text(input, text) == WUI_TK_OK &&
+                  wui_tk_input_set_placeholder(input, placeholder) == WUI_TK_OK &&
                   (!aname || wui_tk_widget_set_accessible_name(&input->widget, aname));
         free(theap);
         free(pheap);
@@ -839,14 +843,15 @@ static bool node_set_props(wui_tk_view_node *node, wui_tk_view_error *error) {
             *error = WUI_TK_VIEW_ERR_INIT_FAILED;
             return false;
         }
+        wui_tk_widget_set_disabled(&input->widget, desc->props.input.disabled != 0u);
         wui_tk_input_set_action_id(input, desc->action_id);
         return true;
     }
 
     case WUI_TK_NODE_DROPDOWN: {
         wui_tk_dropdown *dropdown = (wui_tk_dropdown *)node->storage;
-        if (!wui_tk_dropdown_set_items(
-                dropdown, desc->props.dropdown.items, desc->props.dropdown.item_count)) {
+        if (wui_tk_dropdown_set_items(
+                dropdown, desc->props.dropdown.items, desc->props.dropdown.item_count) != WUI_TK_OK) {
             *error = WUI_TK_VIEW_ERR_OUT_OF_MEMORY;
             return false;
         }
@@ -857,18 +862,12 @@ static bool node_set_props(wui_tk_view_node *node, wui_tk_view_error *error) {
         bool ok = !(desc->props.dropdown.selected_value.data && !sel_val) &&
                   !(desc->props.dropdown.accessible_name.data && !aname);
         if (ok && sel_val && sel_val[0] != '\0') {
-            ok = wui_tk_dropdown_set_value(dropdown, sel_val);
+            ok = wui_tk_dropdown_set_value(dropdown, sel_val) == WUI_TK_OK;
         } else if (ok && desc->props.dropdown.selected_index > 0u &&
                    desc->props.dropdown.selected_index < desc->props.dropdown.item_count) {
-            char ibuf[256];
-            char *iheap = NULL;
-            const char *ival = str_to_cstr(
-                desc->props.dropdown.items[desc->props.dropdown.selected_index].value,
-                ibuf, &iheap);
-            if (ival) {
-                ok = wui_tk_dropdown_set_value(dropdown, ival);
-            }
-            free(iheap);
+            const wui_tk_dropdown_item *item = &desc->props.dropdown.items[desc->props.dropdown.selected_index];
+            const char *value = item->value ? item->value : item->label;
+            ok = wui_tk_dropdown_set_value(dropdown, value ? value : "") == WUI_TK_OK;
         }
         if (ok && aname) {
             ok = wui_tk_widget_set_accessible_name(&dropdown->widget, aname);
@@ -879,6 +878,7 @@ static bool node_set_props(wui_tk_view_node *node, wui_tk_view_error *error) {
             *error = WUI_TK_VIEW_ERR_INIT_FAILED;
             return false;
         }
+        wui_tk_widget_set_disabled(&dropdown->widget, desc->props.dropdown.disabled != 0u);
         wui_tk_dropdown_set_action_id(dropdown, desc->action_id);
         return true;
     }
@@ -933,7 +933,7 @@ static bool node_set_props(wui_tk_view_node *node, wui_tk_view_error *error) {
         char *lheap = NULL;
         const char *label = str_to_cstr(desc->props.icon.label, lbuf, &lheap);
         bool ok = !(desc->props.icon.label.data && !label) &&
-                  wui_tk_icon_set_label(icon, label);
+                  wui_tk_icon_set_label(icon, label) == WUI_TK_OK;
         free(lheap);
         if (!ok) {
             *error = WUI_TK_VIEW_ERR_INIT_FAILED;
@@ -1523,11 +1523,23 @@ static void apply_supplied_attributes(struct wui_tk_view *view) {
         bool has_id = desc->id_name.data && desc->id_name.len > 0u;
         bool has_tag = desc->tag_name.data && desc->tag_name.len > 0u;
         if (has_cls || has_id || has_tag) {
-            wui_tk_widget_set_style_identity(
+            wui_tk_widget_borrow_style_identity(
                 widget,
                 has_cls ? node->class_name : widget->impl.style_class,
                 has_id ? node->id_name : widget->impl.style_id,
                 has_tag ? node->tag_name : widget->impl.style_tag);
+            if (has_cls) {
+                widget->impl.owned_class = node->class_name;
+                node->class_name = NULL;
+            }
+            if (has_id) {
+                widget->impl.owned_id = node->id_name;
+                node->id_name = NULL;
+            }
+            if (has_tag) {
+                widget->impl.owned_tag = node->tag_name;
+                node->tag_name = NULL;
+            }
         }
         if (node->key) {
             wui_tk_widget_set_debug_key(widget, node->key);
@@ -1556,10 +1568,8 @@ static void restore_kept_strings(
         if (!held->widget) {
             continue;
         }
-        if (held->kind == WUI_TK_NODE_LIST) {
-            wui_tk_list_set_style_class((wui_tk_list *)held->storage, held->class_name);
-        } else if (held->kind != WUI_TK_NODE_WIDGET) {
-            wui_tk_widget_set_style_identity(
+        if (held->kind != WUI_TK_NODE_WIDGET) {
+            wui_tk_widget_borrow_style_identity(
                 held->widget, held->class_name, held->id_name, held->tag_name);
         }
         wui_tk_widget_set_debug_key(held->widget, held->key);

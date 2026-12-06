@@ -1,3 +1,5 @@
+#include "../../src/ui/widgets_internal.h"
+
 #include <assert.h>
 #include <stdint.h>
 
@@ -117,6 +119,7 @@ static void box_hover_transition_test(void) {
     assert(scene_has_color(&scene, 0xFF202020u));
 
     wui_tk_surface_destroy(&surface);
+    wui_tk_widget_destroy(&box.widget);
     wui_tk_scene_destroy(&scene);
     wui_tk_css_sheet_clear(&sheet);
 }
@@ -152,6 +155,7 @@ static void box_without_transition_test(void) {
     assert(wui_tk_surface_next_deadline(&surface) == 0u);
 
     wui_tk_surface_destroy(&surface);
+    wui_tk_widget_destroy(&box.widget);
     wui_tk_scene_destroy(&scene);
     wui_tk_css_sheet_clear(&sheet);
 }

@@ -1,3 +1,5 @@
+#include "../../src/ui/widgets_internal.h"
+
 #include <assert.h>
 #include <string.h>
 
@@ -133,14 +135,14 @@ static void click_gestures_match_test(void) {
     select_fixture f = {0};
     click_gestures label, input;
     wui_tk_label_init(&f.label);
-    assert(wui_tk_label_set_text(&f.label, "Hello caf\xC3\xA9 world"));
+    assert(wui_tk_label_set_text(&f.label, "Hello caf\xC3\xA9 world") == WUI_TK_OK);
     wui_tk_label_set_selectable(&f.label, true);
     init_fixture(&f, wui_tk_label_widget(&f.label), NULL);
     label = run_clicks(&f, WORD_X, label_of);
     destroy_fixture(&f);
 
     wui_tk_input_init(&f.input);
-    assert(wui_tk_input_set_text(&f.input, "Hello caf\xC3\xA9 world"));
+    assert(wui_tk_input_set_text(&f.input, "Hello caf\xC3\xA9 world") == WUI_TK_OK);
     init_fixture(&f, wui_tk_input_widget(&f.input), NULL);
     input = run_clicks(&f, wui_tk_input_text_inset(&f.input) + WORD_X, input_of);
     destroy_fixture(&f);
@@ -157,7 +159,7 @@ static void single_line_wraps_on_fourth_click_test(void) {
     wui_tk_vec2i word = { .x = WORD_X, .y = 8 };
 
     wui_tk_label_init(&f.label);
-    assert(wui_tk_label_set_text(&f.label, "Hello caf\xC3\xA9 world"));
+    assert(wui_tk_label_set_text(&f.label, "Hello caf\xC3\xA9 world") == WUI_TK_OK);
     wui_tk_label_set_selectable(&f.label, true);
     init_fixture(&f, wui_tk_label_widget(&f.label), NULL);
     click_at(&f, word, 100u);
@@ -171,7 +173,7 @@ static void single_line_wraps_on_fourth_click_test(void) {
     destroy_fixture(&f);
 
     wui_tk_input_init(&f.input);
-    assert(wui_tk_input_set_text(&f.input, "Hello caf\xC3\xA9 world"));
+    assert(wui_tk_input_set_text(&f.input, "Hello caf\xC3\xA9 world") == WUI_TK_OK);
     init_fixture(&f, wui_tk_input_widget(&f.input), NULL);
     wui_tk_vec2i in_word = { .x = wui_tk_input_text_inset(&f.input) + WORD_X, .y = 8 };
     click_at(&f, in_word, 100u);
@@ -189,7 +191,7 @@ static void multiline_label_quad_click_and_drags_test(void) {
     static const char sample[] = "alpha beta\ngamma delta\nepsilon";
     select_fixture f = {0};
     wui_tk_label_init(&f.label);
-    assert(wui_tk_label_set_text(&f.label, sample));
+    assert(wui_tk_label_set_text(&f.label, sample) == WUI_TK_OK);
     wui_tk_label_set_selectable(&f.label, true);
     init_fixture(&f, wui_tk_label_widget(&f.label), NULL);
     wui_tk_surface_resize(&f.surface, wui_tk_vec2i_make(240, 64));
@@ -260,8 +262,8 @@ static void cross_widget_click_guard_test(void) {
     wui_tk_box_set_direction(&root, WUI_TK_BOX_COLUMN);
     wui_tk_label_init(&first);
     wui_tk_label_init(&second);
-    assert(wui_tk_label_set_text(&first, "alpha beta"));
-    assert(wui_tk_label_set_text(&second, "gamma delta"));
+    assert(wui_tk_label_set_text(&first, "alpha beta") == WUI_TK_OK);
+    assert(wui_tk_label_set_text(&second, "gamma delta") == WUI_TK_OK);
     wui_tk_label_set_selectable(&first, true);
     wui_tk_label_set_selectable(&second, true);
     wui_tk_widget_set_fixed_size(wui_tk_label_widget(&first), wui_tk_vec2i_make(200, 24));
@@ -368,7 +370,7 @@ static void timing_click_reset_guards_test(void) {
     wui_tk_box_init(&root);
     wui_tk_box_set_direction(&root, WUI_TK_BOX_COLUMN);
     wui_tk_input_init(&field);
-    assert(wui_tk_input_set_text(&field, "alpha beta"));
+    assert(wui_tk_input_set_text(&field, "alpha beta") == WUI_TK_OK);
     wui_tk_widget_set_fixed_size(wui_tk_input_widget(&field), wui_tk_vec2i_make(200, 24));
     wui_tk_widget_init(&keeper, &KEEPER_OPS, NULL);
     wui_tk_widget_set_keeps_press_focus(&keeper, true);
@@ -451,7 +453,7 @@ static void timing_click_reset_guards_test(void) {
 static void keyboard_reset_and_shift_click_test(void) {
     select_fixture f = {0};
     wui_tk_input_init(&f.input);
-    assert(wui_tk_input_set_text(&f.input, "alpha beta"));
+    assert(wui_tk_input_set_text(&f.input, "alpha beta") == WUI_TK_OK);
     init_fixture(&f, wui_tk_input_widget(&f.input), NULL);
 
     int32_t inset = wui_tk_input_text_inset(&f.input);
@@ -502,7 +504,7 @@ static void keyboard_reset_and_shift_click_test(void) {
     assert(!input_selected(&f.input).empty);
 
     /* Holding Shift and clicking still extends the selection cleanly. */
-    assert(wui_tk_input_set_text(&f.input, "alpha beta"));
+    assert(wui_tk_input_set_text(&f.input, "alpha beta") == WUI_TK_OK);
     surface_click(&f.surface, p_start, 2000u, WUI_TK_POINTER_BUTTON_PRIMARY, 0u, 0u, true);
     assert(input_selected(&f.input).empty);
     wui_tk_ui_event shift_down = wui_tk_ui_event_key((wui_tk_key_event){
@@ -532,7 +534,7 @@ static void drag_selects_a_range_test(void) {
     wui_tk_vec2i start = { .x = 0, .y = 8 };
     wui_tk_vec2i end = { .x = 400, .y = 8 };
     wui_tk_label_init(&f.label);
-    assert(wui_tk_label_set_text(&f.label, "Hello caf\xC3\xA9 world"));
+    assert(wui_tk_label_set_text(&f.label, "Hello caf\xC3\xA9 world") == WUI_TK_OK);
     wui_tk_label_set_selectable(&f.label, true);
     init_fixture(&f, wui_tk_label_widget(&f.label), NULL);
     assert(pointer_ev(&f, WUI_TK_POINTER_PRESS, start, 0u));
@@ -543,7 +545,7 @@ static void drag_selects_a_range_test(void) {
     destroy_fixture(&f);
 
     wui_tk_input_init(&f.input);
-    assert(wui_tk_input_set_text(&f.input, "Hello caf\xC3\xA9 world"));
+    assert(wui_tk_input_set_text(&f.input, "Hello caf\xC3\xA9 world") == WUI_TK_OK);
     init_fixture(&f, wui_tk_input_widget(&f.input), NULL);
     assert(pointer_ev(&f, WUI_TK_POINTER_PRESS, start, 0u));
     assert(pointer_ev(&f, WUI_TK_POINTER_MOTION, end, 1u));
@@ -565,7 +567,7 @@ static void click_interval_comes_from_the_surface_test(void) {
         .double_click_interval_ms = short_interval,
     };
     wui_tk_label_init(&f.label);
-    assert(wui_tk_label_set_text(&f.label, "Hello caf\xC3\xA9 world"));
+    assert(wui_tk_label_set_text(&f.label, "Hello caf\xC3\xA9 world") == WUI_TK_OK);
     wui_tk_label_set_selectable(&f.label, true);
     init_fixture(&f, wui_tk_label_widget(&f.label), &host);
     click_at(&f, word, 100u);
@@ -576,7 +578,7 @@ static void click_interval_comes_from_the_surface_test(void) {
     destroy_fixture(&f);
 
     wui_tk_label_init(&f.label);
-    assert(wui_tk_label_set_text(&f.label, "Hello caf\xC3\xA9 world"));
+    assert(wui_tk_label_set_text(&f.label, "Hello caf\xC3\xA9 world") == WUI_TK_OK);
     wui_tk_label_set_selectable(&f.label, true);
     init_fixture(&f, wui_tk_label_widget(&f.label), NULL);
     click_at(&f, word, 100u);
