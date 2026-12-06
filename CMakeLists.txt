@@ -592,6 +592,7 @@ add_library(wui_tk_ui STATIC
     src/ui/style_context.c
     src/ui/surface.c
     src/ui/text_select.c
+    src/ui/tooltip.c
     src/ui/widget.c
     src/ui/widgets/button.c
     src/ui/widgets/dropdown.c
@@ -1310,6 +1311,7 @@ if(WUI_TK_BUILD_TESTS)
     wui_tk_add_ui_test(wui_tk_ui_widgets_palette tests/ui/widgets/palette_test.c)
     wui_tk_add_ui_test(wui_tk_ui_widgets_scrollview tests/ui/widgets/scrollview_test.c)
     wui_tk_add_ui_test(wui_tk_ui_widgets_toggle tests/ui/widgets/toggle_test.c)
+    wui_tk_add_ui_test(wui_tk_ui_tooltip tests/ui/tooltip_test.c)
 
     if(UNIX)
         wui_tk_add_ui_test(wui_tk_ui_part_handle tests/ui/part_handle_test.c)
@@ -1318,6 +1320,8 @@ if(WUI_TK_BUILD_TESTS)
         # The allocator interposer must not fold its malloc and memset calls into itself.
         target_compile_options(wui_tk_ui_view_oom PRIVATE -fno-builtin-malloc)
         wui_tk_add_ui_test(wui_tk_ui_widgets_input_oom tests/ui/widgets/input_oom_test.c)
+        wui_tk_add_ui_test(wui_tk_ui_tooltip_alloc tests/ui/tooltip_alloc_test.c)
+        target_compile_options(wui_tk_ui_tooltip_alloc PRIVATE -fno-builtin-malloc)
     endif()
 
     if(WUI_TK_ENABLE_CPU_RENDER)

@@ -29,6 +29,7 @@ ui_sources = files(
     'style_context.c',
     'surface.c',
     'text_select.c',
+    'tooltip.c',
     'widget.c',
     'widgets/button.c',
     'widgets/dropdown.c',

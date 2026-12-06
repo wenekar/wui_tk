@@ -140,13 +140,46 @@ All widgets share the child attachment functions `wui_tk_widget_add_child()`, `w
 
 Child widgets paint in insertion order, so the last child paints on top. Pointer input targets the topmost visible hit region and bubbles upward through ancestors without passing to underlying sibling widgets. Pointer capture (`wui_tk_widget_capture_pointer()`) redirects pointer events to the capturing widget, and each handler receives an event at most once. Clicking blank or passive content clears keyboard focus unless a modal subtree is active, in which case clicks inside the modal keep focus inside that modal.
 
-The surface tracks the hovered widget and sends a `WUI_TK_POINTER_LEAVE` event when the hover target changes. A `wui_tk_icon` without a nonzero `action_id` or an event handler acts as passive decoration, leaving hover state and cursor selection to the widget behind it. A modal subtree (`wui_tk_widget_set_modal()`) blocks pointer input outside the modal, confines Tab focus traversal to the modal subtree, and restores the previous focus when the modal closes.
+The surface tracks the hovered widget and sends a `WUI_TK_POINTER_LEAVE` event when the hover target changes. A `wui_tk_icon` without a nonzero `action_id`, an event handler, or a tooltip acts as passive decoration, leaving hover state and cursor selection to the widget behind it. A modal subtree (`wui_tk_widget_set_modal()`) blocks pointer input outside the modal, confines Tab focus traversal to the modal subtree, and restores the previous focus when the modal closes.
 
 Widget bounds (`widget.bounds`) and pointer coordinates use surface coordinates, while paint commands (`wui_tk_paint_*`) use widget-local coordinates. Convert between coordinate spaces with `wui_tk_widget_to_local()` and `wui_tk_widget_rect_to_surface()` in `wui_tk/view.h`, and manipulate points, rectangles, and insets with `wui_tk/geom.h`.
 
+## Tooltips
+
+A tooltip is a short help string that the surface shows near the pointer after the pointer rests on a widget. Set a static tooltip with `wui_tk_widget_set_tooltip()` or the `tooltip` field of `wui_tk_node_desc`, and read it back with `wui_tk_widget_tooltip()`. The toolkit copies the string, and `NULL` or an empty string removes the tooltip. A custom-painted widget that shows a different tooltip per region, such as the clip under the pointer in a timeline, implements `wui_tk_widget_ops.tooltip`. The surface calls that callback with the pointer position on each pointer motion over the widget while the widget has no static tooltip, and moving between regions that return different strings replaces the visible tooltip.
+
+The surface shows the tooltip of the innermost hovered widget that has one: it walks from the hovered widget through its ancestors, and a region callback that returns `NULL` or an empty string passes the walk on to the ancestors. A disabled widget shows its tooltip even though it never matches `:hover`, so a tooltip can explain why a control is disabled. A widget with a static tooltip is a hover target across its whole box, so a plain label or a decorative icon with a tooltip stops passing the pointer through to the widget behind it.
+
+| Timing | Value |
+|---|---|
+| Hover delay | `WUI_TK_TOOLTIP_DELAY_MS` (500 ms). The host overrides it with `wui_tk_surface_host.tooltip_delay_ms`, whose return value 0 selects the default |
+| Grace period | 300 ms after a visible tooltip hides because the pointer moved away. A tooltip that the pointer reaches within this period appears without the hover delay |
+| Clock | Event `time_ms` and the `now_ms` argument of `wui_tk_surface_tick()`. An event with `time_ms` 0 uses the last tick time |
+
+The hover delay runs on the surface deadline machinery. Arming the delay requests a frame, `wui_tk_surface_next_deadline()` then reports the time at which the tooltip appears, and the `wui_tk_surface_tick()` call at that time shows it, so an idle host sleeps until the tooltip is due. Pointer motion that stays on the same owner and region allocates no memory and keeps the armed delay. Hosts must take event timestamps and tick times from the same clock.
+
+| Event | Effect |
+|---|---|
+| The pointer leaves the owner, or a region callback returns no text | Hides the tooltip and starts the grace period |
+| Pointer press, wheel, key press, or pointer capture | Hides the tooltip and keeps it hidden until the pointer reaches another owner or region |
+| Window focus loss, a viewport change (`wui_tk_surface_resize()`), or root replacement | Hides the tooltip |
+| The owner becomes hidden, disabled, removed, or destroyed, or a modal subtree excludes the owner | Hides the tooltip and releases the owner |
+| The static tooltip of the owner changes | Replaces the text during the next prepare pass, or hides the tooltip when the change removes it |
+
+The tooltip is an internal label owned by the surface. It is pointer transparent, never takes focus, matches only `.tooltip` rules, and stays out of the widget tree, the overlay list (`wui_tk_surface_overlay_at()`), and the accessibility tree. Its text wraps at the CSS `max-width` and at explicit line breaks. The surface places the tooltip 16 logical pixels below the pointer hot spot, flips it to end 4 logical pixels above the pointer when it would cross the bottom edge of the viewport, and shifts it horizontally into the viewport (`wui_tk_anchor_place_below()`). The core stylesheet styles `.tooltip` with these theme variables:
+
+| Variables | Defaults |
+|---|---|
+| `--tooltip-bg`, `--tooltip-fg`, and `--tooltip-border` | `var(--surface)`, `var(--fg)`, and `var(--border)` |
+| `--tooltip-radius`, `--tooltip-padding`, and `--tooltip-max-width` | `4px`, `0.2em 0.6em`, and `48ch` |
+
+While a widget has no accessible description, the accessibility tree reports its static tooltip as the description. A `WUI_TK_NODE_WIDGET` descriptor applies a nonempty `tooltip` and otherwise preserves the tooltip that the application set on its widget, while other node kinds reconcile the tooltip on every `wui_tk_view_update()`. The replay command `expect-tooltip REGEX [TIMEOUT]` (`wui_tk/script.h`) waits until the visible tooltip matches `REGEX`, so the commands `hover X Y`, `wait 0.6`, and `expect-tooltip REGEX` verify a tooltip deterministically when the host ticks the surface on the runner clock. Run `wui_tk_ui_tooltip` (`tests/ui/tooltip_test.c`) and, outside Windows, `wui_tk_ui_tooltip_alloc` (`tests/ui/tooltip_alloc_test.c`) to verify this behavior.
+
+**Status:** As of 2026-12-07, list rows, menu items, and tab bar tabs have no per-item tooltips.
+
 ## Custom widgets
 
-Assign a static `name` to every `wui_tk_widget_ops` table. A `paint` callback draws only its own content, because the framework paints child widgets after the parent. Set `clip_children` to clip child painting and pointer hit testing to widget bounds, and provide `hit_test` when the hit region differs from `widget.bounds`.
+Assign a static `name` to every `wui_tk_widget_ops` table. A `paint` callback draws only its own content, because the framework paints child widgets after the parent. Set `clip_children` to clip child painting and pointer hit testing to widget bounds, and provide `hit_test` when the hit region differs from `widget.bounds`. Provide `tooltip` to report a tooltip per painted region (see [Tooltips](#tooltips)).
 
 A container's `measure` callback measures its children, and its `layout` callback positions children with `wui_tk_widget_place()`. Widgets without `measure` and `layout` callbacks receive the default stack layout. Use `prepare` to update internal state and child links before style and layout passes; never modify content or layout inside `paint` callbacks.
 
@@ -164,7 +197,7 @@ Detaching a widget cancels its focus, pointer capture, hover, drag-hover, and co
 
 ## Accessibility
 
-Every initialized widget receives a stable, nonzero 64-bit accessibility ID (`wui_tk_widget_accessibility_id()`). Virtual children allocate IDs with `wui_tk_widget_accessibility_id_allocate()`. The `wui_tk_accessibility_tree` (`wui_tk/accessibility.h`) owns sanitized UTF-8 copies of node names, descriptions, and values alongside roles (`wui_tk_accessibility_role`), state flags (`wui_tk_accessibility_state`), action flags (`wui_tk_accessibility_action`), and device-pixel bounds relative to the top-left corner of the surface. Text offsets count UTF-8 bytes; tree insertion removes invalid UTF-8 bytes before copying strings and adjusts caret and selection offsets to match the sanitized string. Rebuilding a tree reuses unchanged value allocations from the previous tree without copying them again. Widgets can set help descriptions (`wui_tk_widget_set_accessible_description()`) and invalid state (`wui_tk_widget_set_accessible_invalid()`). The tree indexes node IDs in a hash table for O(1) lookup and duplicate rejection.
+Every initialized widget receives a stable, nonzero 64-bit accessibility ID (`wui_tk_widget_accessibility_id()`). Virtual children allocate IDs with `wui_tk_widget_accessibility_id_allocate()`. The `wui_tk_accessibility_tree` (`wui_tk/accessibility.h`) owns sanitized UTF-8 copies of node names, descriptions, and values alongside roles (`wui_tk_accessibility_role`), state flags (`wui_tk_accessibility_state`), action flags (`wui_tk_accessibility_action`), and device-pixel bounds relative to the top-left corner of the surface. Text offsets count UTF-8 bytes; tree insertion removes invalid UTF-8 bytes before copying strings and adjusts caret and selection offsets to match the sanitized string. Rebuilding a tree reuses unchanged value allocations from the previous tree without copying them again. Widgets can set help descriptions (`wui_tk_widget_set_accessible_description()`) and invalid state (`wui_tk_widget_set_accessible_invalid()`). A widget without a help description reports its static tooltip as the description. The tree indexes node IDs in a hash table for O(1) lookup and duplicate rejection.
 
 Platform providers receive the same `wui_tk_accessibility_tree` on every OS through `wui_tk_accessibility_provider_ops`, which wraps an opaque native handle and four callbacks (`attach`, `publish_snapshot`, `detach`, `is_active`). Each `publish_snapshot` call borrows the snapshot only for the duration of the call. Providers send incoming assistive-technology requests through `wui_tk_accessibility_action_sink_fn`, which the host window queues onto the UI thread and dispatches via `wui_tk_accessibility_dispatch_surface_action()` or `wui_tk_accessibility_dispatch_action()`. Dispatch validates the target node before running the action, rejecting hidden, disabled, ignored, out-of-modal, or unsupported targets.
 

@@ -752,6 +752,12 @@ static bool node_set_props(wui_tk_view_node *node, wui_tk_view_error *error) {
     wui_tk_widget_set_debug_key(node->widget, node->key);
     wui_tk_widget_set_action_handler(node->widget, desc->on_action, desc->action_userdata);
     wui_tk_widget_set_event_handler(node->widget, desc->on_event, desc->event_userdata);
+    bool has_tooltip = desc->tooltip.data && desc->tooltip.len > 0u;
+    if ((node->kind != WUI_TK_NODE_WIDGET || has_tooltip) &&
+        wui_tk_widget_set_tooltip_str(node->widget, desc->tooltip) != WUI_TK_OK) {
+        *error = WUI_TK_VIEW_ERR_OUT_OF_MEMORY;
+        return false;
+    }
 
     switch (node->kind) {
     case WUI_TK_NODE_ROW:

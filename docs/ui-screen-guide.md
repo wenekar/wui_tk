@@ -134,6 +134,19 @@ A `wui_tk_input` emits `WUI_TK_ACTION_CHANGE` for user and accessibility edits. 
 
 Call `wui_tk_yasl_host_request_close()` to trigger the host's close hook, or `wui_tk_yasl_window_close()` to close the window directly. Never free the screen struct or its view from inside an input or action callback; keep callback userdata and widgets valid until the callback returns.
 
+## Tooltips
+
+Give a control a tooltip with the descriptor's `tooltip` field, or call `wui_tk_widget_set_tooltip()` on a widget built with a `_new()` constructor. The toolkit copies the string and shows it after the pointer rests on the control for the hover delay. A disabled control also shows its tooltip, so the tooltip can explain why the control is disabled.
+
+```c
+{ .kind = WUI_TK_NODE_BUTTON,
+  .action_id = EXAMPLE_APPLY,
+  .tooltip = WUI_TK_LIT("Copy the name into the result label"),
+  .props.button = { .text = WUI_TK_LIT("Apply") } },
+```
+
+A theme sheet recolors tooltips through `--tooltip-bg`, `--tooltip-fg`, and `--tooltip-border`. See [Tooltips](ui-library-state.md#tooltips) for timing, hide rules, region callbacks for custom-painted widgets, and placement.
+
 ## Style and inspect
 
 Style screens with CSS. The application owns the `wui_tk_css_sheet` instances and passes them to `wui_tk_yasl_ui_set_style(window, sheet, theme_sheet, background)` after mounting and whenever the theme changes, keeping both sheets alive while the window uses them. Resolved CSS properties override C widget defaults:
