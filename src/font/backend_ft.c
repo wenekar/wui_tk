@@ -45,8 +45,10 @@ typedef struct wui_tk_ft_state {
     wui_tk_font_session *session;
     pthread_mutex_t fc_mu;
     FcConfig *fc_cfg;
-    bool fc_tried;
-    bool fc_pinned;
+    uint32_t fc_hold_count;
+    uint32_t fc_batch_depth;
+    bool fc_unavailable;
+    bool fc_warmed;
 #endif
 #ifdef _WIN32
     /* DirectWrite family lookup state, created on first use under the font system mutex. */
@@ -312,21 +314,66 @@ static const WCHAR *dw_generic_family(wui_tk_font_generic generic) {
 #endif
 
 #ifdef WUI_TK_HAVE_FC_DLOPEN
-static FcConfig *ft_fc_ensure_state(wui_tk_ft_state *st) {
+static void ft_fc_release_cfg(wui_tk_font_session *session, FcConfig *cfg) {
+    if (!cfg) {
+        return;
+    }
+    if (session) {
+        wui_tk_ft_fc_release_for_session(session, cfg);
+    } else {
+        wui_tk_fc_release_config(cfg);
+    }
+}
+
+static FcConfig *ft_fc_ensure_locked(wui_tk_ft_state *st) {
+    if (!st->fc_cfg && !st->fc_unavailable) {
+        st->fc_cfg = st->session
+            ? wui_tk_ft_fc_acquire_for_session(st->session)
+            : wui_tk_fc_acquire_config();
+        if (!st->fc_cfg) {
+            st->fc_unavailable = true;
+        }
+    }
+    return st->fc_cfg;
+}
+
+static FcConfig *ft_fc_take_idle_locked(wui_tk_ft_state *st, wui_tk_font_session **out_session) {
+    if (st->fc_hold_count > 0u || st->fc_batch_depth > 0u || st->fc_warmed || !st->fc_cfg) {
+        return NULL;
+    }
+    FcConfig *cfg = st->fc_cfg;
+    st->fc_cfg = NULL;
+    *out_session = st->session;
+    return cfg;
+}
+
+/* Acquires a transient Fontconfig configuration handle unless warmup_system_fonts()
+ * pinned one; pair every non-NULL return with ft_fc_unhold(). */
+static FcConfig *ft_fc_hold(wui_tk_ft_state *st) {
     if (!st) {
         return NULL;
     }
     pthread_mutex_lock(&st->fc_mu);
-    if (!st->fc_cfg && !st->fc_tried) {
-        st->fc_tried = true;
-        st->fc_cfg = st->session
-            ? wui_tk_ft_fc_acquire_for_session(st->session)
-            : wui_tk_fc_acquire_config();
-        st->fc_pinned = (st->fc_cfg != NULL);
+    FcConfig *cfg = ft_fc_ensure_locked(st);
+    if (cfg) {
+        st->fc_hold_count++;
     }
-    FcConfig *cfg = st->fc_cfg;
     pthread_mutex_unlock(&st->fc_mu);
     return cfg;
+}
+
+static void ft_fc_unhold(wui_tk_ft_state *st) {
+    if (!st) {
+        return;
+    }
+    wui_tk_font_session *session = NULL;
+    pthread_mutex_lock(&st->fc_mu);
+    if (st->fc_hold_count > 0u) {
+        st->fc_hold_count--;
+    }
+    FcConfig *release_cfg = ft_fc_take_idle_locked(st, &session);
+    pthread_mutex_unlock(&st->fc_mu);
+    ft_fc_release_cfg(session, release_cfg);
 }
 #endif
 
@@ -497,16 +544,14 @@ static void ft_be_destroy(wui_tk_font_system *sys) {
     }
 #ifdef WUI_TK_HAVE_FC_DLOPEN
     pthread_mutex_lock(&st->fc_mu);
-    if (st->fc_pinned) {
-        if (st->session) {
-            wui_tk_ft_fc_release_for_session(st->session, st->fc_cfg);
-        } else {
-            wui_tk_fc_release_config(st->fc_cfg);
-        }
-        st->fc_cfg = NULL;
-        st->fc_pinned = false;
-    }
+    FcConfig *release_cfg = st->fc_cfg;
+    wui_tk_font_session *session = st->session;
+    st->fc_cfg = NULL;
+    st->fc_hold_count = 0u;
+    st->fc_batch_depth = 0u;
+    st->fc_warmed = false;
     pthread_mutex_unlock(&st->fc_mu);
+    ft_fc_release_cfg(session, release_cfg);
     pthread_mutex_destroy(&st->fc_mu);
 #endif
 #ifdef _WIN32
@@ -745,18 +790,7 @@ static void ft_ensure_os_prefs(wui_tk_ft_state *st) {
     mode = WUI_TK_FONT_AA_GRAYSCALE;
     hint_style = WUI_TK_FONT_HINT_NONE;
 #elif defined(WUI_TK_HAVE_FC_DLOPEN)
-    /* Query an already-open FcConfig if present; otherwise open a temporary one and
-     * release it immediately so OS preference probing never pins Fontconfig heap. */
-    pthread_mutex_lock(&st->fc_mu);
-    FcConfig *cfg = st->fc_cfg;
-    pthread_mutex_unlock(&st->fc_mu);
-    bool own_tmp_cfg = false;
-    if (!cfg) {
-        cfg = st->session
-            ? wui_tk_ft_fc_acquire_for_session(st->session)
-            : wui_tk_fc_acquire_config();
-        own_tmp_cfg = (cfg != NULL);
-    }
+    FcConfig *cfg = ft_fc_hold(st);
     const wui_tk_fc_api *fc = cfg ? wui_tk_fc_get() : NULL;
     if (cfg && fc) {
         wui_tk_fc_query_lock();
@@ -844,12 +878,8 @@ static void ft_ensure_os_prefs(wui_tk_ft_state *st) {
         }
         wui_tk_fc_query_unlock();
     }
-    if (own_tmp_cfg) {
-        if (st->session) {
-            wui_tk_ft_fc_release_for_session(st->session, cfg);
-        } else {
-            wui_tk_fc_release_config(cfg);
-        }
+    if (cfg) {
+        ft_fc_unhold(st);
     }
 #endif
     st->os_aa_mode = mode;
@@ -1143,9 +1173,12 @@ static bool ft_be_find_system_font(wui_tk_font_system *sys, uint32_t cp, uint32_
     }
 #ifdef WUI_TK_HAVE_FC_DLOPEN
     wui_tk_ft_state *st = (wui_tk_ft_state *)sys->backend_state;
-    FcConfig *cfg = ft_fc_ensure_state(st);
+    FcConfig *cfg = ft_fc_hold(st);
     const wui_tk_fc_api *fc = cfg ? wui_tk_fc_get() : NULL;
     if (!cfg || !fc) {
+        if (cfg) {
+            ft_fc_unhold(st);
+        }
         return false;
     }
     wui_tk_fc_query_lock();
@@ -1156,6 +1189,7 @@ static bool ft_be_find_system_font(wui_tk_font_system *sys, uint32_t cp, uint32_
         if (cs) fc->FcCharSetDestroy(cs);
         if (pat) fc->FcPatternDestroy(pat);
         wui_tk_fc_query_unlock();
+        ft_fc_unhold(st);
         return false;
     }
     fc->FcCharSetAddChar(cs, (FcChar32)cp);
@@ -1192,6 +1226,7 @@ static bool ft_be_find_system_font(wui_tk_font_system *sys, uint32_t cp, uint32_
     fc->FcCharSetDestroy(cs);
     fc->FcPatternDestroy(pat);
     wui_tk_fc_query_unlock();
+    ft_fc_unhold(st);
     return ok;
 #elif defined(_WIN32)
     /* DirectWrite offers per-character fallback only through IDWriteFontFallback, which
@@ -1306,9 +1341,12 @@ static bool ft_be_find_family_font(wui_tk_font_system *sys, const char *family, 
     wui_tk_font_generic generic = wui_tk_font_css_generic(family);
 #if defined(WUI_TK_HAVE_FC_DLOPEN)
     wui_tk_ft_state *st = (wui_tk_ft_state *)sys->backend_state;
-    FcConfig *cfg = ft_fc_ensure_state(st);
+    FcConfig *cfg = ft_fc_hold(st);
     const wui_tk_fc_api *fc = cfg ? wui_tk_fc_get() : NULL;
     if (!cfg || !fc) {
+        if (cfg) {
+            ft_fc_unhold(st);
+        }
         return false;
     }
     const char *generic_fc = ft_fc_generic_family(generic);
@@ -1344,6 +1382,7 @@ static bool ft_be_find_family_font(wui_tk_font_system *sys, const char *family, 
         fc->FcPatternDestroy(pat);
     }
     wui_tk_fc_query_unlock();
+    ft_fc_unhold(st);
     return ok;
 #elif defined(_WIN32)
     void *collection = dw_collection((wui_tk_ft_state *)sys->backend_state);
@@ -1368,13 +1407,52 @@ static bool ft_be_find_family_font(wui_tk_font_system *sys, const char *family, 
 #endif
 }
 
+static void ft_be_lookup_begin(wui_tk_font_system *sys) {
+#ifdef WUI_TK_HAVE_FC_DLOPEN
+    if (!sys || !sys->backend_state) {
+        return;
+    }
+    wui_tk_ft_state *st = (wui_tk_ft_state *)sys->backend_state;
+    pthread_mutex_lock(&st->fc_mu);
+    st->fc_batch_depth++;
+    pthread_mutex_unlock(&st->fc_mu);
+#else
+    (void)sys;
+#endif
+}
+
+static void ft_be_lookup_end(wui_tk_font_system *sys) {
+#ifdef WUI_TK_HAVE_FC_DLOPEN
+    if (!sys || !sys->backend_state) {
+        return;
+    }
+    wui_tk_ft_state *st = (wui_tk_ft_state *)sys->backend_state;
+    wui_tk_font_session *session = NULL;
+    pthread_mutex_lock(&st->fc_mu);
+    if (st->fc_batch_depth > 0u) {
+        st->fc_batch_depth--;
+    }
+    FcConfig *release_cfg = ft_fc_take_idle_locked(st, &session);
+    pthread_mutex_unlock(&st->fc_mu);
+    ft_fc_release_cfg(session, release_cfg);
+#else
+    (void)sys;
+#endif
+}
+
 static bool ft_be_warmup_system_fonts(wui_tk_font_system *sys) {
 #ifdef WUI_TK_HAVE_FC_DLOPEN
     if (!sys || !sys->backend_state) {
         return false;
     }
     wui_tk_ft_state *st = (wui_tk_ft_state *)sys->backend_state;
-    return ft_fc_ensure_state(st) != NULL;
+    pthread_mutex_lock(&st->fc_mu);
+    FcConfig *cfg = ft_fc_ensure_locked(st);
+    if (cfg) {
+        st->fc_warmed = true;
+    }
+    pthread_mutex_unlock(&st->fc_mu);
+    return cfg != NULL;
 #else
     (void)sys;
     return false;
@@ -1393,7 +1471,9 @@ static const wui_tk_font_backend g_wui_tk_ft_backend = {
     ft_be_find_system_font,
     ft_be_detect_aa_mode,
     ft_be_warmup_system_fonts,
-    ft_be_find_family_font
+    ft_be_find_family_font,
+    ft_be_lookup_begin,
+    ft_be_lookup_end
 };
 
 const wui_tk_font_backend *wui_tk_font_freetype_backend(void) {

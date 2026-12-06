@@ -702,7 +702,9 @@ static const wui_tk_font_backend g_wui_tk_ct_backend = {
     ct_be_find_system_font,
     NULL, /* detect_aa_mode */
     NULL, /* warmup_system_fonts */
-    ct_be_find_family_font
+    ct_be_find_family_font,
+    NULL, /* lookup_begin */
+    NULL  /* lookup_end */
 };
 
 const wui_tk_font_backend *wui_tk_font_coretext_backend(void) {

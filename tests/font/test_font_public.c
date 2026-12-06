@@ -8,6 +8,7 @@
 #include "wui_tk/font.h"
 #include "font/internal/shared.h"
 #include "font/internal/cell_font.h"
+#include "font/internal/font_system.h"
 #include "wui_tk/unicode.h"
 
 #include <assert.h>
@@ -605,6 +606,19 @@ static bool proc_maps_contains(const char *needle) {
 }
 #endif
 
+static void assert_fc_unmapped(void) {
+#if defined(__linux__) && !defined(WUI_TK_USE_CORETEXT) && !defined(WUI_TK_USE_DIRECTWRITE) && \
+    !defined(__SANITIZE_ADDRESS__)
+#  if defined(__has_feature)
+#    if !__has_feature(address_sanitizer)
+    assert(!proc_maps_contains("libfontconfig.so"));
+#    endif
+#  else
+    assert(!proc_maps_contains("libfontconfig.so"));
+#  endif
+#endif
+}
+
 /* Verifies two full Fontconfig sessions reopen cleanly after wui_tk_font_done_session()
  * and unmap libfontconfig.so on Linux once all Fontconfig references drop to zero. */
 static void test_fc_dlclose_and_reopen(void) {
@@ -624,11 +638,70 @@ static void test_fc_dlclose_and_reopen(void) {
         wui_tk_font_done_family_list(list);
 
         wui_tk_font_done_session(s);
-#if defined(__linux__) && !defined(WUI_TK_USE_CORETEXT) && !defined(WUI_TK_USE_DIRECTWRITE) && \
-    !defined(__SANITIZE_ADDRESS__)
-        assert(!proc_maps_contains("libfontconfig.so"));
-#endif
+        assert_fc_unmapped();
     }
+}
+
+/* Verifies role-based family, fallback, and OS preference queries release Fontconfig
+ * immediately while the session and standalone font system remain live, and reopen on
+ * demand for subsequent uncached queries. */
+static void test_fc_unpins_after_stack_a_queries(void) {
+    assert_fc_unmapped();
+
+    wui_tk_font_session *s = NULL;
+    assert(wui_tk_font_new_session(&s) == WUI_TK_OK);
+    wui_tk_font_begin_frame(s, 1.0f);
+    assert_fc_unmapped();
+
+    wui_tk_font_text_style mono = {
+        .family = "Wui Tk Missing Family, monospace",
+        .size_px = 14.0f,
+        .device_pixel_ratio = 1.0f,
+    };
+    wui_tk_font_text_metrics m = {0};
+    assert(wui_tk_font_get_text_metrics(s, &mono, &m) == WUI_TK_OK);
+    assert(m.line_height_px > 0.0f);
+
+    wui_tk_font_text_extent ext = {0};
+    assert(wui_tk_font_measure_text_px(
+               s, &mono, wui_tk_cstr("Hello \xCD\xB8"), 0.0f, &ext) == WUI_TK_OK);
+    assert(ext.width_px > 0.0f);
+    assert_fc_unmapped();
+
+    /* A subsequent uncached family lookup reopens Fontconfig cleanly and unmaps again. */
+    wui_tk_font_text_style serif = {
+        .family = "serif",
+        .weight = 700u,
+        .italic = true,
+        .size_px = 16.0f,
+        .device_pixel_ratio = 1.0f,
+    };
+    wui_tk_font_text_metrics m2 = {0};
+    assert(wui_tk_font_get_text_metrics(s, &serif, &m2) == WUI_TK_OK);
+    assert(m2.line_height_px > 0.0f);
+    assert_fc_unmapped();
+
+    wui_tk_font_done_session(s);
+    assert_fc_unmapped();
+
+    /* Standalone font systems (session == NULL) also unpin Fontconfig after queries. */
+    wui_tk_font_system *sys = wui_tk_font_system_create(NULL);
+    assert(sys != NULL);
+    wui_tk_font_desc desc = {
+        .size_px = 14.0f,
+        .device_pixel_ratio = 1.0f,
+        .family_list = wui_tk_cstr("sans-serif"),
+    };
+    wui_tk_font_metrics dm = {0};
+    assert(wui_tk_font_get_metrics_desc(sys, &desc, &dm) == WUI_TK_OK);
+    assert(dm.line_height_px > 0.0f);
+    assert(wui_tk_font_enable_system_fallback(sys, WUI_TK_FONT_REGULAR, 400u) == WUI_TK_OK);
+    wui_tk_shaped_glyph g = {0};
+    assert(wui_tk_font_find_glyph(sys, WUI_TK_FONT_REGULAR, 14.0f, 'A', true, &g) == WUI_TK_OK);
+    assert_fc_unmapped();
+
+    wui_tk_font_system_destroy(sys);
+    assert_fc_unmapped();
 }
 
 int main(int argc, char **argv) {
@@ -652,6 +725,7 @@ int main(int argc, char **argv) {
     test_shared_begin_frame(session);
     test_repeated_sessions(&session);
     test_fc_dlclose_and_reopen();
+    test_fc_unpins_after_stack_a_queries();
 
     free(memory_font);
     printf("test_font_public: all assertions passed\n");

@@ -369,6 +369,10 @@ typedef struct wui_tk_font_backend {
     bool (*find_family_font)(wui_tk_font_system *sys, const char *family, uint32_t weight,
                              bool italic, char *out_path, size_t out_path_cap,
                              uint32_t *out_face_index);
+    /* Optional paired hooks bracketing multi-family chain resolution so the backend can
+     * reuse its platform resolver across entries and release it on lookup_end(). */
+    void (*lookup_begin)(wui_tk_font_system *sys);
+    void (*lookup_end)(wui_tk_font_system *sys);
 } wui_tk_font_backend;
 
 /* Concrete font system structure backing opaque wui_tk_font_system handle. */

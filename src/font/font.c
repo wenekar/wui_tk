@@ -1938,6 +1938,12 @@ static void font_dyn_chains_reset_locked(wui_tk_font_system *sys) {
 
 static void font_dyn_chain_resolve_locked(wui_tk_font_system *sys, wui_tk_font_dyn_chain *d,
                                           wui_tk_str list, uint32_t entries) {
+    bool batched = (sys->sys_flags & WUI_TK_FONT_SYS_DISABLE_SYSTEM_FONTS) == 0u &&
+                   entries > 0u && sys->backend &&
+                   sys->backend->lookup_begin && sys->backend->lookup_end;
+    if (batched) {
+        sys->backend->lookup_begin(sys);
+    }
     char name[WUI_TK_FONT_FAMILY_NAME_MAX];
     size_t pos = 0u;
     uint32_t seen = 0u;
@@ -1965,6 +1971,9 @@ static void font_dyn_chain_resolve_locked(wui_tk_font_system *sys, wui_tk_font_d
         if (dup || !add_source_to_chain(&d->chain, idx, false)) {
             font_dyn_source_unref_locked(sys, idx);
         }
+    }
+    if (batched) {
+        sys->backend->lookup_end(sys);
     }
 }
 
