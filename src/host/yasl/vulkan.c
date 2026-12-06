@@ -22,9 +22,7 @@ struct window_vulkan {
     struct yasl_surface *surface;
     VkSurfaceKHR vk_surface;
     wui_tk_gpu_target_desc drawable;
-    wui_tk_yasl_present_watch *presents;
     wui_tk_vec2i last_size;
-    bool watch_sample;
     bool has_size;
 };
 
@@ -120,22 +118,6 @@ void *wui_tk_yasl_vulkan_attachment_surface(void *attachment)
     return wv ? wv->drawable.vk_surface : NULL;
 }
 
-static void *acquire_vulkan_drawable(void *ud)
-{
-    struct window_vulkan *wv = ud;
-    if (!wv) {
-        return NULL;
-    }
-    if (wv->surface) {
-        wui_tk_yasl_window *w =
-            (wui_tk_yasl_window *)yasl_surface_get_userdata(wv->surface);
-        if (w && w->surface == wv->surface) {
-            wv->drawable.allow_tearing = w->unpaced;
-        }
-    }
-    return &wv->drawable;
-}
-
 bool wui_tk_yasl_gpu_draw(
     void *layer,
     struct yasl_surface *s,
@@ -144,6 +126,7 @@ bool wui_tk_yasl_gpu_draw(
     wui_tk_yasl_gpu_draw_fn draw,
     void *ud)
 {
+    (void)watch;
     struct window_vulkan *wv = layer;
     if (!wv || !s || !draw) {
         return false;
@@ -161,14 +144,10 @@ bool wui_tk_yasl_gpu_draw(
     transaction = transaction || (wv->has_size && !wui_tk_vec2i_eq(wv->last_size, size));
     wv->last_size = size;
     wv->has_size = true;
-    wv->presents = watch.presents;
-    wv->watch_sample = watch.sample;
     wui_tk_yasl_gpu_frame frame = {
         .drawable = &wv->drawable,
         .size = size,
         .transaction = transaction,
-        .acquire = acquire_vulkan_drawable,
-        .acquire_ud = wv,
     };
     draw(&frame, ud);
     return true;

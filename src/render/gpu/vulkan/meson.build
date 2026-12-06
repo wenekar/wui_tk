@@ -19,6 +19,8 @@ vulkan_shaders = custom_target(
 render_sources += [vulkan_shaders] + files(
     'device.c',
     'frame.c',
+    'present.c',
+    'present_policy.c',
     'swapchain.c',
 )
 

@@ -494,6 +494,8 @@ elseif(WUI_TK_ENABLE_VULKAN)
         "${WUI_TK_SPV_HDR}"
         src/render/gpu/vulkan/device.c
         src/render/gpu/vulkan/frame.c
+        src/render/gpu/vulkan/present.c
+        src/render/gpu/vulkan/present_policy.c
         src/render/gpu/vulkan/swapchain.c
     )
     if(WUI_TK_ENABLE_CELL_GRID)
@@ -1167,6 +1169,24 @@ if(WUI_TK_BUILD_TESTS)
         target_link_libraries(wui_tk_test_render_text_run_alloc PRIVATE wui_tk::render)
         wui_tk_apply_test_flags(wui_tk_test_render_text_run_alloc)
         add_test(NAME wui_tk_render_text_run_alloc COMMAND wui_tk_test_render_text_run_alloc)
+    endif()
+
+    if(WUI_TK_ENABLE_VULKAN AND NOT APPLE)
+        add_executable(wui_tk_test_vk_present_policy tests/render/vk_present_policy_test.c)
+        target_include_directories(wui_tk_test_vk_present_policy PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+        target_link_libraries(wui_tk_test_vk_present_policy PRIVATE wui_tk::render)
+        wui_tk_apply_test_flags(wui_tk_test_vk_present_policy)
+        add_test(NAME wui_tk_vk_present_policy COMMAND wui_tk_test_vk_present_policy)
+
+        if(WUI_TK_ENABLE_HOST_YASL AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+            add_executable(wui_tk_test_vk_present_live tests/render/vk_present_live_test.c)
+            target_include_directories(wui_tk_test_vk_present_live PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+            target_link_libraries(wui_tk_test_vk_present_live PRIVATE
+                wui_tk::render wui_tk::host_yasl $<BUILD_INTERFACE:wui_tk_vk_headers>)
+            wui_tk_apply_test_flags(wui_tk_test_vk_present_live)
+            add_test(NAME wui_tk_vk_present_live COMMAND wui_tk_test_vk_present_live)
+            set_tests_properties(wui_tk_vk_present_live PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+        endif()
     endif()
 
     if(APPLE)

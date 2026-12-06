@@ -1,11 +1,12 @@
-/* Live Vulkan presentation test. It presents wui_tk swapchain targets and cell-grid surfaces on a
- * YASL window, and stubs in the Vulkan function table of the GPU context inject acquire, present,
- * and wait results, so the renderer handles each result on a real swapchain. The test returns 77
+/* Live Vulkan presentation test. It presents wui_tk swapchain targets and cell-grid surfaces on
+ * YASL windows, and stubs in the Vulkan function table of the GPU context inject acquire, record,
+ * submit, present, and wait results so the renderer exercises every recovery, maintenance1, mode
+ * switching, retirement, and multi-window close path on real swapchains. The test returns 77
  * (the Meson and CTest skip code) without a Wayland or X11 display, a Vulkan device, or a surface
  * that the device can present to; the Meson test setup `weston` supplies a private display. The
  * first argument, when given, selects the YASL backend: wayland or x11. */
 
-/* The checks are asserts, so keep them in release builds. */
+/* The checks are asserts, so preserve them in release builds. */
 #ifdef NDEBUG
 #  undef NDEBUG
 #endif
@@ -36,28 +37,61 @@ static struct {
     PFN_vkAcquireNextImageKHR acquire;
     PFN_vkQueuePresentKHR present;
     PFN_vkCreateSwapchainKHR create_swapchain;
+    PFN_vkReleaseSwapchainImagesKHR release_images;
+    PFN_vkDeviceWaitIdle device_wait_idle;
+    PFN_vkBeginCommandBuffer begin_cmd;
+    PFN_vkEndCommandBuffer end_cmd;
+    PFN_vkQueueSubmit2 queue_submit2;
     PFN_vkGetSemaphoreCounterValue counter_value;
     PFN_vkWaitSemaphores wait_semaphores;
     PFN_vkCmdCopyBufferToImage copy_buffer_to_image;
+    PFN_vkDestroyBuffer destroy_buffer;
 } real;
 
 /* Results that the next matching call returns; VK_SUCCESS and 0 inject nothing. Each stub clears
- * its field when it applies the injection. */
+ * its one-shot field when it applies the injection. */
 static struct {
     VkResult acquire;
     VkResult present;
+    bool fail_begin_cmd;
+    bool fail_end_cmd;
+    bool fail_submit;
+    bool expect_nonblocking_acquire;
     uint64_t failed_wait_serial;
+    uint64_t cap_completed_serial;
+    uint64_t forbid_wait_serial;
+    VkBuffer watch_buffer;
+    uint64_t watch_serial;
 } inject;
 
 static struct {
     unsigned presents;
     unsigned swapchains;
+    unsigned releases;
+    unsigned device_wait_idle;
+    unsigned forbidden_wait_hit;
+    unsigned nonblocking_acquire_hit;
+    unsigned blocking_acquire_hit;
+    bool watched_serial_waited;
+    unsigned watched_buffer_destroyed;
+    unsigned watched_buffer_destroyed_early;
+    bool saw_fence_info;
+    bool saw_mode_info;
+    VkPresentModeKHR last_present_mode;
     uint64_t copied_texels;
 } seen;
 
 static VKAPI_ATTR VkResult VKAPI_CALL stub_acquire(
     VkDevice device, VkSwapchainKHR swapchain, uint64_t timeout, VkSemaphore semaphore,
     VkFence fence, uint32_t *image_index) {
+    if (inject.expect_nonblocking_acquire) {
+        if (timeout == 0u) {
+            seen.nonblocking_acquire_hit++;
+        } else {
+            seen.blocking_acquire_hit++;
+        }
+        inject.expect_nonblocking_acquire = false;
+    }
     VkResult injected = inject.acquire;
     /* An error acquires no image and signals nothing, so the real call does not run. */
     if (injected != VK_SUCCESS && injected != VK_SUBOPTIMAL_KHR) {
@@ -76,9 +110,22 @@ static VKAPI_ATTR VkResult VKAPI_CALL stub_present(VkQueue queue, const VkPresen
     VkResult injected = inject.present;
     inject.present = VK_SUCCESS;
     seen.presents++;
-    /* An enqueue failure leaves the image acquired and the wait semaphore signaled, so the real
-     * call does not run. Every other injected result follows a real present, which consumes the
-     * wait semaphore and releases the image as a rejected present does. */
+    seen.saw_fence_info = false;
+    seen.saw_mode_info = false;
+    for (const VkBaseInStructure *p = (const VkBaseInStructure *)info->pNext; p; p = p->pNext) {
+        if (p->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_KHR) {
+            seen.saw_fence_info = true;
+        } else if (p->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_KHR) {
+            const VkSwapchainPresentModeInfoKHR *mi = (const VkSwapchainPresentModeInfoKHR *)p;
+            seen.saw_mode_info = true;
+            if (mi->swapchainCount > 0u && mi->pPresentModes) {
+                seen.last_present_mode = mi->pPresentModes[0];
+            }
+        }
+    }
+    /* An enqueue failure leaves the image acquired and the wait semaphore with a pending signal,
+     * so the real call does not run. Every other injected result follows a real present, which
+     * consumes the wait semaphore and signals the present fence as a rejected present does. */
     if (injected == VK_ERROR_OUT_OF_HOST_MEMORY || injected == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
         return injected;
     }
@@ -96,26 +143,91 @@ static VKAPI_ATTR VkResult VKAPI_CALL stub_create_swapchain(
     return real.create_swapchain(device, info, allocator, swapchain);
 }
 
-/* While a failed wait is injected, the timeline reports that serial as pending, so
- * wui_tk_gpu_wait_serial() calls vkWaitSemaphores() for it even when the GPU has finished. */
+static VKAPI_ATTR VkResult VKAPI_CALL stub_release_images(
+    VkDevice device, const VkReleaseSwapchainImagesInfoKHR *info) {
+    seen.releases += info ? info->imageIndexCount : 0u;
+    return real.release_images(device, info);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL stub_device_wait_idle(VkDevice device) {
+    seen.device_wait_idle++;
+    return real.device_wait_idle(device);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL stub_begin_cmd(
+    VkCommandBuffer cmd, const VkCommandBufferBeginInfo *info) {
+    if (inject.fail_begin_cmd) {
+        inject.fail_begin_cmd = false;
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    return real.begin_cmd(cmd, info);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL stub_end_cmd(VkCommandBuffer cmd) {
+    if (inject.fail_end_cmd) {
+        inject.fail_end_cmd = false;
+        /* End the real command buffer so the validation layer sees a closed buffer before pool
+         * reset on the next frame, while reporting a failure to the renderer. */
+        (void)real.end_cmd(cmd);
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    return real.end_cmd(cmd);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL stub_queue_submit2(
+    VkQueue queue, uint32_t submit_count, const VkSubmitInfo2 *submits, VkFence fence) {
+    if (inject.fail_submit) {
+        inject.fail_submit = false;
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    return real.queue_submit2(queue, submit_count, submits, fence);
+}
+
+/* While a failed wait or a cap is injected, the timeline reports the capped value so
+ * wui_tk_gpu_wait_serial() calls vkWaitSemaphores() even when the GPU has already finished. */
 static VKAPI_ATTR VkResult VKAPI_CALL stub_counter_value(
     VkDevice device, VkSemaphore semaphore, uint64_t *value) {
     VkResult vr = real.counter_value(device, semaphore, value);
-    if (vr == VK_SUCCESS && inject.failed_wait_serial != 0u &&
-        *value >= inject.failed_wait_serial) {
-        *value = inject.failed_wait_serial - 1u;
+    if (vr == VK_SUCCESS) {
+        if (inject.failed_wait_serial != 0u && *value >= inject.failed_wait_serial) {
+            *value = inject.failed_wait_serial - 1u;
+        }
+        if (inject.cap_completed_serial != 0u && *value > inject.cap_completed_serial) {
+            *value = inject.cap_completed_serial;
+        }
     }
     return vr;
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL stub_wait_semaphores(
     VkDevice device, const VkSemaphoreWaitInfo *info, uint64_t timeout) {
+    if (inject.forbid_wait_serial != 0u && info->semaphoreCount == 1u &&
+        info->pValues[0] >= inject.forbid_wait_serial) {
+        seen.forbidden_wait_hit++;
+        return VK_TIMEOUT;
+    }
     if (inject.failed_wait_serial != 0u && info->semaphoreCount == 1u &&
         info->pValues[0] == inject.failed_wait_serial) {
         inject.failed_wait_serial = 0u;
         return VK_TIMEOUT;
     }
-    return real.wait_semaphores(device, info, timeout);
+    VkResult vr = real.wait_semaphores(device, info, timeout);
+    if (vr == VK_SUCCESS && inject.watch_serial != 0u && info->semaphoreCount == 1u &&
+        info->pValues[0] >= inject.watch_serial) {
+        seen.watched_serial_waited = true;
+    }
+    return vr;
+}
+
+static VKAPI_ATTR void VKAPI_CALL stub_destroy_buffer(
+    VkDevice device, VkBuffer buffer, const VkAllocationCallbacks *allocator) {
+    if (inject.watch_buffer != VK_NULL_HANDLE && buffer == inject.watch_buffer) {
+        if (!seen.watched_serial_waited) {
+            seen.watched_buffer_destroyed_early++;
+        }
+        seen.watched_buffer_destroyed++;
+    }
+    real.destroy_buffer(device, buffer, allocator);
 }
 
 static VKAPI_ATTR void VKAPI_CALL stub_copy_buffer_to_image(
@@ -131,15 +243,32 @@ static void install_stubs(wui_tk_gpu_context *ctx) {
     real.acquire = ctx->vk.AcquireNextImageKHR;
     real.present = ctx->vk.QueuePresentKHR;
     real.create_swapchain = ctx->vk.CreateSwapchainKHR;
+    real.release_images = ctx->vk.ReleaseSwapchainImagesKHR;
+    real.device_wait_idle = ctx->vk.DeviceWaitIdle;
+    real.begin_cmd = ctx->vk.BeginCommandBuffer;
+    real.end_cmd = ctx->vk.EndCommandBuffer;
+    real.queue_submit2 = ctx->vk.QueueSubmit2;
     real.counter_value = ctx->vk.GetSemaphoreCounterValue;
     real.wait_semaphores = ctx->vk.WaitSemaphores;
     real.copy_buffer_to_image = ctx->vk.CmdCopyBufferToImage;
+    real.destroy_buffer = ctx->vk.DestroyBuffer;
+
     ctx->vk.AcquireNextImageKHR = stub_acquire;
     ctx->vk.QueuePresentKHR = stub_present;
     ctx->vk.CreateSwapchainKHR = stub_create_swapchain;
+    if (ctx->vk.ReleaseSwapchainImagesKHR) {
+        ctx->vk.ReleaseSwapchainImagesKHR = stub_release_images;
+    }
+    if (ctx->vk.DeviceWaitIdle) {
+        ctx->vk.DeviceWaitIdle = stub_device_wait_idle;
+    }
+    ctx->vk.BeginCommandBuffer = stub_begin_cmd;
+    ctx->vk.EndCommandBuffer = stub_end_cmd;
+    ctx->vk.QueueSubmit2 = stub_queue_submit2;
     ctx->vk.GetSemaphoreCounterValue = stub_counter_value;
     ctx->vk.WaitSemaphores = stub_wait_semaphores;
     ctx->vk.CmdCopyBufferToImage = stub_copy_buffer_to_image;
+    ctx->vk.DestroyBuffer = stub_destroy_buffer;
 }
 
 /* Dispatches YASL events for up to timeout_ms. Aborts the test when the display connection is
@@ -170,6 +299,10 @@ static const char *result_name(VkResult vr) {
     }
 }
 
+static bool is_enqueue_failure(VkResult vr) {
+    return vr == VK_ERROR_OUT_OF_HOST_MEMORY || vr == VK_ERROR_OUT_OF_DEVICE_MEMORY;
+}
+
 /* vkQueuePresentKHR results that leave the frame unshown. */
 static const VkResult NOT_SHOWN[] = {
     VK_ERROR_OUT_OF_DATE_KHR,
@@ -190,12 +323,12 @@ static wui_tk_status target_present(wui_tk_gpu_target *t, const wui_tk_scene *sc
 static void expect_target_shown(wui_tk_gpu_target *t, const wui_tk_scene *scene, bool rebuilds,
                                 const char *after) {
     unsigned swapchains = seen.swapchains;
-    VkSwapchainKHR before = t->swapchain;
+    VkSwapchainKHR before = t->sc.swapchain;
     unsigned presents = seen.presents;
     wui_tk_status st = target_present(t, scene);
     if (st != WUI_TK_OK || seen.presents != presents + 1u ||
         seen.swapchains != swapchains + (rebuilds ? 1u : 0u) || t->needs_rebuild ||
-        (t->swapchain != before) != rebuilds) {
+        (t->sc.swapchain != before) != rebuilds) {
         fprintf(stderr, "vk_present_live: target frame after %s: status %d, %u presents, "
                 "%u swapchains created, expected a rebuild: %d\n",
                 after, (int)st, seen.presents - presents, seen.swapchains - swapchains,
@@ -205,7 +338,11 @@ static void expect_target_shown(wui_tk_gpu_target *t, const wui_tk_scene *scene,
     assert(seen.presents == presents + 1u);
     assert(seen.swapchains == swapchains + (rebuilds ? 1u : 0u));
     assert(!t->needs_rebuild);
-    assert((t->swapchain != before) == rebuilds);
+    assert((t->sc.swapchain != before) == rebuilds);
+    if (t->sc.uses_maint1) {
+        assert(seen.saw_fence_info);
+        assert(seen.saw_mode_info);
+    }
 }
 
 static void target_cases(wui_tk_gpu_context *ctx, wui_tk_gpu_target *t) {
@@ -215,22 +352,120 @@ static void target_cases(wui_tk_gpu_context *ctx, wui_tk_gpu_target *t) {
                                  wui_tk_rgb(200, 120, 40), 4.0f, wui_tk_rgb(0, 0, 0), 0.0f,
                                  0xFu) == WUI_TK_OK);
 
+    /* With deferred memory allocation, views are created on each image's first acquire rather
+     * than at swapchain creation. */
+    if (t->sc.deferred_alloc) {
+        assert(t->sc.views_ready == 0u);
+        for (uint32_t i = 0u; i < t->sc.image_count; i++) {
+            assert(t->sc.views[i] == VK_NULL_HANDLE);
+        }
+    }
+
     expect_target_shown(t, &scene, false, "creation");
 
-    /* A rejected present returns WUI_TK_ERR_IO, and the next call rebuilds and presents. */
+    if (t->sc.deferred_alloc) {
+        assert(t->sc.views_ready != 0u);
+        bool found_view = false;
+        for (uint32_t i = 0u; i < t->sc.image_count; i++) {
+            if ((t->sc.views_ready & (1u << i)) != 0u) {
+                assert(t->sc.views[i] != VK_NULL_HANDLE);
+                found_view = true;
+            }
+        }
+        assert(found_view);
+    }
+
+    /* Pre-submit drop paths release the acquired image with vkReleaseSwapchainImagesKHR and
+     * do not rebuild the swapchain when maintenance1 is active. */
+    for (int kind = 0; kind < 3; kind++) {
+        VkSwapchainKHR before = t->sc.swapchain;
+        unsigned presents = seen.presents;
+        unsigned releases = seen.releases;
+        if (kind == 0) {
+            inject.fail_begin_cmd = true;
+        } else if (kind == 1) {
+            inject.fail_end_cmd = true;
+        } else {
+            inject.fail_submit = true;
+        }
+        assert(target_present(t, &scene) == WUI_TK_ERR_IO);
+        assert(seen.presents == presents);
+        if (ctx->maint1) {
+            assert(seen.releases == releases + 1u);
+            assert(!t->needs_rebuild);
+            assert(t->sc.swapchain == before);
+            expect_target_shown(t, &scene, false, "a pre-submit drop");
+        } else {
+            assert(t->needs_rebuild);
+            expect_target_shown(t, &scene, true, "a pre-submit drop");
+        }
+    }
+
+    /* Post-enqueue rejections force a rebuild; with maintenance1, enqueue failures recover via
+     * empty-submit semaphore consumption and deferred image release without rebuilding. */
     for (size_t i = 0u; i < sizeof(NOT_SHOWN) / sizeof(NOT_SHOWN[0]); i++) {
         unsigned swapchains = seen.swapchains;
+        unsigned releases = seen.releases;
+        VkSwapchainKHR before = t->sc.swapchain;
+        bool expect_rebuild = !ctx->maint1 || !is_enqueue_failure(NOT_SHOWN[i]);
         inject.present = NOT_SHOWN[i];
         wui_tk_status st = target_present(t, &scene);
-        if (st != WUI_TK_ERR_IO || !t->needs_rebuild) {
-            fprintf(stderr, "vk_present_live: target present %s returned status %d\n",
-                    result_name(NOT_SHOWN[i]), (int)st);
+        if (st != WUI_TK_ERR_IO || t->needs_rebuild != expect_rebuild) {
+            fprintf(stderr, "vk_present_live: target present %s returned status %d (needs_rebuild=%d)\n",
+                    result_name(NOT_SHOWN[i]), (int)st, (int)t->needs_rebuild);
         }
         assert(inject.present == VK_SUCCESS);
         assert(st == WUI_TK_ERR_IO);
-        assert(t->needs_rebuild);
+        assert(t->needs_rebuild == expect_rebuild);
         assert(seen.swapchains == swapchains);
-        expect_target_shown(t, &scene, true, result_name(NOT_SHOWN[i]));
+        assert(t->sc.swapchain == before);
+        if (!expect_rebuild) {
+            /* Wait for the empty consume submit so the next frame's retire pass flushes the
+             * deferred image release deterministically. */
+            assert(wui_tk_gpu_wait_serial(ctx, wui_tk_gpu_submitted_serial(ctx), UINT64_MAX));
+            assert(t->sc.deferred_release_mask != 0u);
+        }
+        expect_target_shown(t, &scene, expect_rebuild, result_name(NOT_SHOWN[i]));
+        if (!expect_rebuild) {
+            assert(seen.releases == releases + 1u);
+            assert(t->sc.deferred_release_mask == 0u);
+        }
+    }
+
+    /* When at least one image has a pending deferred release (fewer than image_count) and every
+     * other image is owned by the presentation engine, a blocking acquire must probe with
+     * timeout 0, flush the earliest deferred release on VK_NOT_READY, and retry without
+     * deadlocking or rebuilding. */
+    if (ctx->maint1) {
+        unsigned releases = seen.releases;
+        inject.present = VK_ERROR_OUT_OF_HOST_MEMORY;
+        assert(target_present(t, &scene) == WUI_TK_ERR_IO);
+        assert(!t->needs_rebuild);
+        assert(t->sc.deferred_release_mask != 0u);
+
+        uint64_t def_serial = 0u;
+        for (uint32_t i = 0u; i < t->sc.image_count && i < WUI_TK_VK_SWAPCHAIN_IMAGES_MAX; i++) {
+            if ((t->sc.deferred_release_mask & (1u << i)) != 0u) {
+                def_serial = t->sc.deferred_release_serial[i];
+                break;
+            }
+        }
+        assert(def_serial > 1u);
+        assert(wui_tk_gpu_wait_serial(ctx, def_serial, UINT64_MAX));
+
+        seen.nonblocking_acquire_hit = 0u;
+        seen.blocking_acquire_hit = 0u;
+        inject.cap_completed_serial = def_serial - 1u;
+        inject.expect_nonblocking_acquire = true;
+        inject.acquire = VK_NOT_READY;
+        expect_target_shown(t, &scene, false, "deferred-release acquire without deadlock");
+        inject.cap_completed_serial = 0u;
+        assert(inject.acquire == VK_SUCCESS);
+        assert(!inject.expect_nonblocking_acquire);
+        assert(seen.blocking_acquire_hit == 0u);
+        assert(seen.nonblocking_acquire_hit == 1u);
+        assert(seen.releases == releases + 1u);
+        assert(t->sc.deferred_release_mask == 0u);
     }
 
     /* A suboptimal present shows the frame, and the next call rebuilds. */
@@ -261,8 +496,39 @@ static void target_cases(wui_tk_gpu_context *ctx, wui_tk_gpu_target *t) {
     assert(t->needs_rebuild);
     expect_target_shown(t, &scene, true, "a SUBOPTIMAL acquire");
 
-    if (t->capture_supported) {
-        size_t bytes = (size_t)t->extent.width * (size_t)t->extent.height * 4u;
+    /* Rapid swapchain turnover (> 4 retirements) with the completed serial pinned exercises
+     * retire-list saturation and oldest-entry eviction without calling vkDeviceWaitIdle. */
+    uint64_t pin_base = wui_tk_gpu_submitted_serial(ctx);
+    assert(pin_base > 1u);
+    assert(wui_tk_gpu_wait_serial(ctx, pin_base, UINT64_MAX));
+    unsigned idle_before_turnover = seen.device_wait_idle;
+    if (ctx->maint1) {
+        inject.cap_completed_serial = pin_base - 1u;
+    }
+    for (unsigned step = 0u; step < WUI_TK_VK_RETIRE_MAX + 2u; step++) {
+        uint32_t w = WIN_W - ((step % 3u) + 1u) * 8u;
+        uint32_t h = WIN_H - ((step % 3u) + 1u) * 4u;
+        assert(wui_tk_gpu_target_resize(t, w, h) == WUI_TK_OK);
+        expect_target_shown(t, &scene, true, "retire-list turnover");
+        assert(t->retire_count <= WUI_TK_VK_RETIRE_MAX);
+        if (ctx->maint1 && step >= WUI_TK_VK_RETIRE_MAX - 1u) {
+            assert(t->retire_count == WUI_TK_VK_RETIRE_MAX);
+            assert(seen.device_wait_idle == idle_before_turnover);
+        }
+    }
+    inject.cap_completed_serial = 0u;
+    assert(wui_tk_gpu_wait_serial(ctx, wui_tk_gpu_submitted_serial(ctx), UINT64_MAX));
+    /* Present a few steady frames so signaled fences reap every retired swapchain. */
+    for (unsigned i = 0u; i < 4u; i++) {
+        expect_target_shown(t, &scene, false, "post-turnover drain");
+    }
+    assert(t->retire_count == 0u);
+    if (ctx->maint1) {
+        assert(seen.device_wait_idle == idle_before_turnover);
+    }
+
+    if (t->sc.capture_supported) {
+        size_t bytes = (size_t)t->sc.extent.width * (size_t)t->sc.extent.height * 4u;
         uint8_t *px = (uint8_t *)malloc(bytes);
         assert(px != NULL);
         uint32_t w = 1u, h = 1u;
@@ -276,9 +542,11 @@ static void target_cases(wui_tk_gpu_context *ctx, wui_tk_gpu_target *t) {
         assert(t->needs_rebuild);
         expect_target_shown(t, &scene, true, "a rejected capture present");
 
-        /* A capture whose readback wait fails drops the frame with its image acquired, and the
-         * next call rebuilds the swapchain, which releases the image. */
+        /* A capture whose readback wait fails drops the frame with its image acquired and a
+         * pending signal on render_sem. With maintenance1, abandoning it consumes render_sem
+         * and releases the image on the next retire pass without rebuilding. */
         presents = seen.presents;
+        unsigned releases = seen.releases;
         inject.failed_wait_serial = ctx->next_serial;
         w = h = 1u;
         assert(wui_tk_gpu_target_capture(t, &scene, 1.0f, wui_tk_rgb(20, 40, 60), 0u,
@@ -287,16 +555,73 @@ static void target_cases(wui_tk_gpu_context *ctx, wui_tk_gpu_target *t) {
         assert(inject.failed_wait_serial == 0u);
         assert(w == 0u && h == 0u);
         assert(seen.presents == presents);
-        assert(t->needs_rebuild);
-        expect_target_shown(t, &scene, true, "a failed capture wait");
+        if (ctx->maint1) {
+            assert(!t->needs_rebuild);
+            assert(wui_tk_gpu_wait_serial(ctx, wui_tk_gpu_submitted_serial(ctx), UINT64_MAX));
+            expect_target_shown(t, &scene, false, "a failed capture wait");
+            assert(seen.releases == releases + 1u);
+        } else {
+            assert(t->needs_rebuild);
+            expect_target_shown(t, &scene, true, "a failed capture wait");
+        }
 
         assert(wui_tk_gpu_target_capture(t, &scene, 1.0f, wui_tk_rgb(20, 40, 60), 0u,
                                          px, bytes, &w, &h) == WUI_TK_OK);
         pump(0);
-        assert(w == t->extent.width && h == t->extent.height);
+        assert(w == t->sc.extent.width && h == t->sc.extent.height);
+        assert(t->capture_last_serial == 0u);
+
+        /* After a failed capture wait, resizing larger and capturing again must wait for the
+         * earlier capture serial before destroying and reallocating capture_readback. */
+        uint64_t failed_cap_serial = ctx->next_serial;
+        assert(failed_cap_serial > 1u);
+        inject.failed_wait_serial = failed_cap_serial;
+        w = h = 1u;
+        assert(wui_tk_gpu_target_capture(t, &scene, 1.0f, wui_tk_rgb(20, 40, 60), 0u,
+                                         px, bytes, &w, &h) == WUI_TK_ERR_IO);
+        pump(0);
+        assert(inject.failed_wait_serial == 0u);
+        assert(t->capture_last_serial == failed_cap_serial);
+
+        VkBuffer old_readback = t->capture_readback.buffer;
+        size_t old_cap = t->capture_readback.capacity;
+        uint64_t old_gen = t->capture_readback.handle_gen;
+        assert(old_readback != VK_NULL_HANDLE);
+        assert(wui_tk_gpu_target_resize(t, WIN_W, WIN_H) == WUI_TK_OK);
+
+        size_t big_bytes = (size_t)WIN_W * (size_t)WIN_H * 4u;
+        uint8_t *big_px = (uint8_t *)malloc(big_bytes);
+        assert(big_px != NULL);
+
+        seen.watched_serial_waited = false;
+        seen.watched_buffer_destroyed = 0u;
+        seen.watched_buffer_destroyed_early = 0u;
+        inject.cap_completed_serial = failed_cap_serial - 1u;
+        inject.watch_buffer = old_readback;
+        inject.watch_serial = failed_cap_serial;
+        w = h = 0u;
+        assert(wui_tk_gpu_target_capture(t, &scene, 1.0f, wui_tk_rgb(20, 40, 60), 0u,
+                                         big_px, big_bytes, &w, &h) == WUI_TK_OK);
+        pump(0);
+        inject.cap_completed_serial = 0u;
+        inject.watch_buffer = VK_NULL_HANDLE;
+        inject.watch_serial = 0u;
+        assert(w == t->sc.extent.width && h == t->sc.extent.height);
+        assert(t->capture_last_serial == 0u);
+        assert(seen.watched_serial_waited);
+        assert(seen.watched_buffer_destroyed_early == 0u);
+        if ((size_t)w * (size_t)h * 4u > old_cap) {
+            assert(seen.watched_buffer_destroyed == 1u);
+            assert(t->capture_readback.capacity > old_cap);
+            assert(t->capture_readback.handle_gen != old_gen);
+        }
+        free(big_px);
         free(px);
     } else {
         puts("vk_present_live: the surface does not support capture; capture cases skipped");
+    }
+    if (ctx->maint1) {
+        assert(seen.device_wait_idle == 0u);
     }
     wui_tk_scene_destroy(&scene);
 }
@@ -310,6 +635,7 @@ struct grid_case {
     /* UI scene of GRID_FRAME frames, or NULL for an empty frame. */
     const wui_tk_scene *ui;
     uint32_t *pixels;
+    bool transaction;
 };
 
 enum grid_kind { GRID_FRAME, GRID_PIXELS };
@@ -322,17 +648,21 @@ static const VkResult REJECTED_AFTER_SUBMIT[] = {
 };
 
 /* Draws one frame per attempt until a frame reaches vkQueuePresentKHR and returns that frame's
- * status. The grid path waits at most a few milliseconds for a swapchain image and drops the frame
- * when none is free, which depends on when the compositor releases buffers, so a frame dropped
- * before its present is not part of the result under test. Waiting for the GPU before each
- * attempt keeps a frame slot free. */
+ * status. The grid path waits at most a few milliseconds for a swapchain image and drops the
+ * frame when none is free, which depends on when the compositor releases buffers, so a frame
+ * dropped before its present is not part of the result under test. Waiting for the GPU before
+ * each attempt leaves a frame slot free. */
 static wui_tk_gpu_grid_status grid_present(struct grid_case *gc, enum grid_kind kind,
                                            wui_tk_vec2i size, const wui_tk_damage *damage) {
     for (int attempt = 0; attempt < FRAME_ATTEMPTS; attempt++) {
         assert(wui_tk_gpu_wait_serial(gc->ctx, wui_tk_gpu_submitted_serial(gc->ctx), UINT64_MAX));
         unsigned presents = seen.presents;
         seen.copied_texels = 0u;
-        wui_tk_framebuffer fb = { .drawable = &gc->drawable, .size = size };
+        wui_tk_framebuffer fb = {
+            .drawable = &gc->drawable,
+            .size = size,
+            .transaction = gc->transaction,
+        };
         wui_tk_gpu_grid_status st;
         if (kind == GRID_FRAME) {
             wui_tk_gpu_grid_frame frame = { .ui = gc->ui, .base = 0xFF204060u, .repaint = true };
@@ -355,6 +685,46 @@ static wui_tk_gpu_grid_status grid_present(struct grid_case *gc, enum grid_kind 
     exit(1);
 }
 
+/* Draws one grid frame with a pre-submit fault injected and verifies that maintenance1 releases
+ * the acquired image without rebuilding the swapchain. */
+static void grid_pre_submit_drop(struct grid_case *gc, enum grid_kind kind, wui_tk_vec2i size,
+                                 bool fail_submit) {
+    assert(wui_tk_gpu_wait_serial(gc->ctx, wui_tk_gpu_submitted_serial(gc->ctx), UINT64_MAX));
+    unsigned swapchains = seen.swapchains;
+    unsigned releases = seen.releases;
+    unsigned presents = seen.presents;
+    if (fail_submit) {
+        inject.fail_submit = true;
+    } else {
+        inject.fail_begin_cmd = true;
+    }
+    wui_tk_framebuffer fb = {
+        .drawable = &gc->drawable,
+        .size = size,
+        .transaction = gc->transaction,
+    };
+    wui_tk_gpu_grid_status st;
+    if (kind == GRID_FRAME) {
+        wui_tk_gpu_grid_frame frame = { .ui = gc->ui, .base = 0xFF204060u, .repaint = true };
+        st = wui_tk_gpu_draw_grid_frame(gc->ctx, &fb, &gc->surface, &frame);
+    } else {
+        fb.pixels = gc->pixels;
+        st = wui_tk_gpu_present_pixels(gc->ctx, &gc->surface, &fb, NULL);
+    }
+    pump(0);
+    assert(st == WUI_TK_GPU_GRID_DROPPED);
+    assert(seen.presents == presents);
+    assert(seen.swapchains == swapchains);
+    if (gc->ctx->maint1) {
+        assert(seen.releases == releases + 1u);
+        assert(grid_present(gc, kind, size, NULL) == WUI_TK_GPU_GRID_PRESENTED);
+        assert(seen.swapchains == swapchains);
+    } else {
+        assert(grid_present(gc, kind, size, NULL) == WUI_TK_GPU_GRID_PRESENTED);
+        assert(seen.swapchains == swapchains + 1u);
+    }
+}
+
 static void expect_grid_shown(struct grid_case *gc, enum grid_kind kind, wui_tk_vec2i size,
                               bool rebuilds, const char *after) {
     unsigned swapchains = seen.swapchains;
@@ -368,7 +738,8 @@ static void expect_grid_shown(struct grid_case *gc, enum grid_kind kind, wui_tk_
     assert(seen.swapchains == swapchains + (rebuilds ? 1u : 0u));
 }
 
-static void grid_cases(wui_tk_gpu_context *ctx, VkSurfaceKHR vk_surface) {
+static void grid_cases(wui_tk_gpu_context *ctx, VkSurfaceKHR vk_surface,
+                       const wui_tk_vk_mode_plan *surface_plan) {
     struct grid_case gc = {
         .ctx = ctx,
         .drawable = { .vk_surface = (void *)vk_surface },
@@ -381,9 +752,48 @@ static void grid_cases(wui_tk_gpu_context *ctx, VkSurfaceKHR vk_surface) {
     assert(seen.swapchains == swapchains + 1u);
     assert(gc.surface.gpu != NULL);
 
-    /* A rejected present drops the frame, and the next frame rebuilds and presents. */
+    /* Tearing and transaction toggles switch present modes per present without rebuilding the
+     * swapchain when maintenance1 makes the modes compatible. */
+    if (ctx->maint1 && surface_plan->untargeted < WUI_TK_VK_MODE_COUNT &&
+        surface_plan->unpaced < WUI_TK_VK_MODE_COUNT) {
+        VkPresentModeKHR expected_untargeted = wui_tk_vk_mode_to_vk(surface_plan->untargeted);
+        VkPresentModeKHR expected_unpaced = wui_tk_vk_mode_to_vk(surface_plan->unpaced);
+        swapchains = seen.swapchains;
+        VkPresentModeKHR initial_mode = seen.last_present_mode;
+        assert(seen.saw_mode_info);
+        assert(initial_mode == expected_untargeted);
+
+        gc.drawable.allow_tearing = true;
+        expect_grid_shown(&gc, GRID_FRAME, size, false, "tearing enabled");
+        VkPresentModeKHR tearing_mode = seen.last_present_mode;
+        assert(tearing_mode == expected_unpaced);
+        if (surface_plan->unpaced != surface_plan->untargeted) {
+            assert(tearing_mode != initial_mode);
+        }
+
+        gc.drawable.allow_tearing = false;
+        expect_grid_shown(&gc, GRID_FRAME, size, false, "tearing disabled");
+        assert(seen.last_present_mode == expected_untargeted);
+
+        gc.transaction = true;
+        expect_grid_shown(&gc, GRID_FRAME, size, false, "transaction enabled");
+        assert(seen.last_present_mode == expected_unpaced);
+
+        gc.transaction = false;
+        expect_grid_shown(&gc, GRID_FRAME, size, false, "transaction disabled");
+        assert(seen.last_present_mode == expected_untargeted);
+        assert(seen.swapchains == swapchains);
+    }
+
+    /* Pre-submit drops on grid draw release without rebuilding under maintenance1. */
+    grid_pre_submit_drop(&gc, GRID_FRAME, size, false);
+    grid_pre_submit_drop(&gc, GRID_FRAME, size, true);
+
+    /* Post-enqueue rejections rebuild; enqueue failures recover without rebuild under maint1. */
     for (size_t i = 0u; i < sizeof(NOT_SHOWN) / sizeof(NOT_SHOWN[0]); i++) {
         swapchains = seen.swapchains;
+        unsigned releases = seen.releases;
+        bool expect_rebuild = !ctx->maint1 || !is_enqueue_failure(NOT_SHOWN[i]);
         inject.present = NOT_SHOWN[i];
         wui_tk_gpu_grid_status st = grid_present(&gc, GRID_FRAME, size, NULL);
         if (st != WUI_TK_GPU_GRID_DROPPED) {
@@ -393,7 +803,10 @@ static void grid_cases(wui_tk_gpu_context *ctx, VkSurfaceKHR vk_surface) {
         assert(inject.present == VK_SUCCESS);
         assert(st == WUI_TK_GPU_GRID_DROPPED);
         assert(seen.swapchains == swapchains);
-        expect_grid_shown(&gc, GRID_FRAME, size, true, result_name(NOT_SHOWN[i]));
+        expect_grid_shown(&gc, GRID_FRAME, size, expect_rebuild, result_name(NOT_SHOWN[i]));
+        if (!expect_rebuild) {
+            assert(seen.releases == releases + 1u);
+        }
     }
 
     inject.present = VK_SUBOPTIMAL_KHR;
@@ -415,8 +828,8 @@ static void grid_cases(wui_tk_gpu_context *ctx, VkSurfaceKHR vk_surface) {
     assert(inject.acquire == VK_SUCCESS);
     expect_grid_shown(&gc, GRID_FRAME, resized, true, "a SUBOPTIMAL acquire");
 
-    /* A rejected present keeps the uploads of the frame, whose command buffer ran: the next frame
-     * draws the same image without uploading it again. */
+    /* A rejected present preserves the frame's uploads, because its command buffer ran: the next
+     * frame draws the same image without uploading it again. */
     enum { IMAGE_W = 16, IMAGE_H = 16 };
     static uint32_t texels[IMAGE_W * IMAGE_H];
     for (size_t i = 0u; i < IMAGE_W * IMAGE_H; i++) {
@@ -430,6 +843,7 @@ static void grid_cases(wui_tk_gpu_context *ctx, VkSurfaceKHR vk_surface) {
         wui_tk_scene ui = {0};
         assert(wui_tk_scene_add_cpu_image_px(&ui, wui_tk_vec2i_make(24, 24), &image) == WUI_TK_OK);
         gc.ui = &ui;
+        bool expect_rebuild = !ctx->maint1 || !is_enqueue_failure(REJECTED_AFTER_SUBMIT[i]);
         inject.present = REJECTED_AFTER_SUBMIT[i];
         assert(grid_present(&gc, GRID_FRAME, resized, NULL) == WUI_TK_GPU_GRID_DROPPED);
         assert(seen.copied_texels == IMAGE_W * IMAGE_H);
@@ -442,12 +856,12 @@ static void grid_cases(wui_tk_gpu_context *ctx, VkSurfaceKHR vk_surface) {
         }
         assert(st == WUI_TK_GPU_GRID_PRESENTED);
         assert(seen.copied_texels == 0u);
-        assert(seen.swapchains == swapchains + 1u);
+        assert(seen.swapchains == swapchains + (expect_rebuild ? 1u : 0u));
         gc.ui = NULL;
         wui_tk_scene_destroy(&ui);
     }
 
-    /* A rejected present keeps the uploaded pixels: the next frame uploads only its damage. */
+    /* A rejected present preserves the uploaded pixels: the next frame uploads only its damage. */
     size_t count = (size_t)resized.x * (size_t)resized.y;
     gc.pixels = (uint32_t *)malloc(count * sizeof(*gc.pixels));
     assert(gc.pixels != NULL);
@@ -456,9 +870,12 @@ static void grid_cases(wui_tk_gpu_context *ctx, VkSurfaceKHR vk_surface) {
     }
     assert(grid_present(&gc, GRID_PIXELS, resized, NULL) == WUI_TK_GPU_GRID_PRESENTED);
     assert(seen.copied_texels == count);
+    grid_pre_submit_drop(&gc, GRID_PIXELS, resized, false);
+    grid_pre_submit_drop(&gc, GRID_PIXELS, resized, true);
     wui_tk_damage damage = {0};
     wui_tk_damage_add(&damage, wui_tk_rect2i_make(8, 8, 8, 8));
     for (size_t i = 0u; i < sizeof(REJECTED_AFTER_SUBMIT) / sizeof(REJECTED_AFTER_SUBMIT[0]); i++) {
+        bool expect_rebuild = !ctx->maint1 || !is_enqueue_failure(REJECTED_AFTER_SUBMIT[i]);
         inject.present = REJECTED_AFTER_SUBMIT[i];
         assert(grid_present(&gc, GRID_PIXELS, resized, &damage) == WUI_TK_GPU_GRID_DROPPED);
         assert(seen.copied_texels == 64u);
@@ -469,14 +886,155 @@ static void grid_cases(wui_tk_gpu_context *ctx, VkSurfaceKHR vk_surface) {
                     result_name(REJECTED_AFTER_SUBMIT[i]), (unsigned long long)seen.copied_texels);
         }
         assert(seen.copied_texels == 64u);
-        assert(seen.swapchains == swapchains + 1u);
+        assert(seen.swapchains == swapchains + (expect_rebuild ? 1u : 0u));
     }
 
     wui_tk_gpu_grid_surface_free(gc.surface.gpu);
     free(gc.pixels);
+    if (ctx->maint1) {
+        assert(seen.device_wait_idle == 0u);
+    }
 }
 
 #endif /* WUI_TK_ENABLE_CELL_GRID */
+
+/* Verifies that closing one of two animating windows waits only on its own present fences and
+ * serial, never calling vkDeviceWaitIdle and never waiting on the other window's serial. */
+static void two_window_close_cases(wui_tk_gpu_context *ctx, VkSurfaceKHR surf_a) {
+    yasl_surface *win_b = yasl_surface_create(&(struct yasl_surface_options){
+        .title = "wui_tk second window", .width = WIN_W, .height = WIN_H,
+        .type = YASL_SURFACE_NATIVE,
+    });
+    assert(win_b != NULL);
+    pump(0);
+
+    wui_tk_gpu_native_handles handles = {0};
+    assert(wui_tk_gpu_get_native_handles(ctx, &handles));
+    VkSurfaceKHR surf_b = VK_NULL_HANDLE;
+    assert(yasl_vulkan_create_surface(win_b, (VkInstance)handles.vk_instance, NULL,
+                                      &surf_b) == VK_SUCCESS);
+
+    wui_tk_scene scene = {0};
+    assert(wui_tk_scene_reset(&scene, wui_tk_rect2f_make(0.0f, 0.0f, WIN_W, WIN_H)) == WUI_TK_OK);
+    assert(wui_tk_scene_add_rect(&scene, wui_tk_rect2f_make(8.0f, 8.0f, 32.0f, 32.0f),
+                                 wui_tk_rgb(80, 180, 120), 0.0f, wui_tk_rgb(0, 0, 0), 0.0f,
+                                 0xFu) == WUI_TK_OK);
+
+    /* Case 1: two swapchain targets on the same GPU context. */
+    wui_tk_gpu_target *ta = wui_tk_gpu_target_create(ctx, &(wui_tk_gpu_target_desc){
+        .vk_surface = (void *)surf_a, .width = WIN_W, .height = WIN_H,
+    });
+    wui_tk_gpu_target *tb = wui_tk_gpu_target_create(ctx, &(wui_tk_gpu_target_desc){
+        .vk_surface = (void *)surf_b, .width = WIN_W, .height = WIN_H,
+    });
+    assert(ta != NULL && tb != NULL);
+
+    assert(target_present(ta, &scene) == WUI_TK_OK);
+    uint64_t serial_a = ta->last_serial;
+    assert(serial_a > 0u);
+    assert(wui_tk_gpu_wait_serial(ctx, serial_a, UINT64_MAX));
+
+    assert(target_present(tb, &scene) == WUI_TK_OK);
+    uint64_t serial_b = tb->last_serial;
+    assert(serial_b > serial_a);
+
+    /* Cap the reported completed serial at serial_a so serial_b appears in flight. Closing ta
+     * must complete without calling vkDeviceWaitIdle or waiting on serial_b. */
+    seen.forbidden_wait_hit = 0u;
+    unsigned idle_before = seen.device_wait_idle;
+    inject.cap_completed_serial = serial_a;
+    inject.forbid_wait_serial = serial_b;
+
+    wui_tk_gpu_target_destroy(ta);
+
+    inject.cap_completed_serial = 0u;
+    inject.forbid_wait_serial = 0u;
+    assert(seen.forbidden_wait_hit == 0u);
+    if (ctx->maint1) {
+        assert(seen.device_wait_idle == idle_before);
+    }
+
+    assert(target_present(tb, &scene) == WUI_TK_OK);
+    wui_tk_gpu_target_destroy(tb);
+    if (ctx->maint1) {
+        assert(seen.device_wait_idle == idle_before);
+    }
+
+#ifdef WUI_TK_ENABLE_CELL_GRID
+    /* Case 2: two cell-grid surfaces on the same GPU context. */
+    struct grid_case ga = {
+        .ctx = ctx,
+        .drawable = { .vk_surface = (void *)surf_a },
+    };
+    struct grid_case gb = {
+        .ctx = ctx,
+        .drawable = { .vk_surface = (void *)surf_b },
+    };
+    const wui_tk_vec2i size = wui_tk_vec2i_make(WIN_W, WIN_H);
+
+    assert(grid_present(&ga, GRID_FRAME, size, NULL) == WUI_TK_GPU_GRID_PRESENTED);
+    uint64_t grid_serial_a = wui_tk_gpu_submitted_serial(ctx);
+    assert(wui_tk_gpu_wait_serial(ctx, grid_serial_a, UINT64_MAX));
+
+    assert(grid_present(&gb, GRID_FRAME, size, NULL) == WUI_TK_GPU_GRID_PRESENTED);
+    uint64_t grid_serial_b = wui_tk_gpu_submitted_serial(ctx);
+    assert(grid_serial_b > grid_serial_a);
+
+    seen.forbidden_wait_hit = 0u;
+    idle_before = seen.device_wait_idle;
+    inject.cap_completed_serial = grid_serial_a;
+    inject.forbid_wait_serial = grid_serial_b;
+
+    wui_tk_gpu_grid_surface_free(ga.surface.gpu);
+    ga.surface.gpu = NULL;
+
+    inject.cap_completed_serial = 0u;
+    inject.forbid_wait_serial = 0u;
+    assert(seen.forbidden_wait_hit == 0u);
+    if (ctx->maint1) {
+        assert(seen.device_wait_idle == idle_before);
+    }
+
+    assert(grid_present(&gb, GRID_FRAME, size, NULL) == WUI_TK_GPU_GRID_PRESENTED);
+    wui_tk_gpu_grid_surface_free(gb.surface.gpu);
+    gb.surface.gpu = NULL;
+    if (ctx->maint1) {
+        assert(seen.device_wait_idle == idle_before);
+    }
+#endif
+
+    wui_tk_scene_destroy(&scene);
+    yasl_vulkan_destroy_surface(win_b);
+    yasl_surface_destroy(win_b);
+}
+
+static void borrowed_device_isolation_case(wui_tk_gpu_context *ctx) {
+    wui_tk_gpu_native_handles handles = {0};
+    assert(wui_tk_gpu_get_native_handles(ctx, &handles));
+    wui_tk_gpu_context *borrowed = wui_tk_gpu_create(&(wui_tk_gpu_desc){
+        .vk_instance = handles.vk_instance,
+        .vk_physical_device = handles.vk_physical_device,
+        .vk_device = handles.vk_device,
+        .vk_graphics_queue = handles.vk_graphics_queue,
+        .graphics_queue_family = handles.graphics_queue_family,
+        .vk_get_instance_proc_addr = handles.vk_get_instance_proc_addr,
+    });
+    assert(borrowed != NULL);
+    assert(!borrowed->owns_instance);
+    assert(!borrowed->owns_device);
+    assert(!borrowed->caps2);
+    assert(!borrowed->surface_maint1);
+    assert(!borrowed->surface_maint1_khr);
+    assert(!borrowed->surface_maint1_ext);
+    assert(!borrowed->maint1);
+    assert(!borrowed->present_id2);
+    assert(!borrowed->present_wait2);
+    assert(!borrowed->timing);
+    assert(!borrowed->calibrated);
+    assert(!borrowed->fifo_latest_ready);
+    assert(borrowed->vk.ReleaseSwapchainImagesKHR == NULL);
+    wui_tk_gpu_destroy(borrowed);
+}
 
 int main(int argc, char **argv) {
     enum yasl_backend backend = YASL_BACKEND_AUTO;
@@ -516,7 +1074,11 @@ int main(int argc, char **argv) {
         return SKIP;
     }
     wui_tk_str device = wui_tk_gpu_description(ctx);
-    printf("vk_present_live: %.*s\n", (int)device.len, device.data);
+    printf("vk_present_live: %.*s (maint1=%d caps2=%d id2=%d wait2=%d timing=%d cal=%d flr=%d)\n",
+           (int)device.len, device.data,
+           (int)ctx->maint1, (int)ctx->caps2, (int)ctx->present_id2,
+           (int)ctx->present_wait2, (int)ctx->timing, (int)ctx->calibrated,
+           (int)ctx->fifo_latest_ready);
 
     struct yasl_vulkan_requirements reqs = {0};
     /* The context already created its instance with every surface extension, as the YASL host
@@ -542,19 +1104,30 @@ int main(int argc, char **argv) {
         return SKIP;
     }
     assert(seen.swapchains == swapchains + 1u);
+#ifdef WUI_TK_ENABLE_CELL_GRID
+    wui_tk_vk_mode_plan surface_plan = target->sc.mode_plan;
+#endif
     target_cases(ctx, target);
-    /* A surface has one swapchain at a time, so the target goes before the grid surface uses
+    /* A surface has one swapchain at a time, so destroy the target before the grid surface uses
      * the same window. */
     wui_tk_gpu_target_destroy(target);
 
 #ifdef WUI_TK_ENABLE_CELL_GRID
-    grid_cases(ctx, vk_surface);
+    grid_cases(ctx, vk_surface, &surface_plan);
 #endif
+
+    two_window_close_cases(ctx, vk_surface);
+    borrowed_device_isolation_case(ctx);
+
+    if (ctx->maint1) {
+        assert(seen.device_wait_idle == 0u);
+    }
 
     yasl_vulkan_destroy_surface(surface);
     wui_tk_gpu_destroy(ctx);
     yasl_surface_destroy(surface);
     yasl_shutdown();
-    printf("vk_present_live: %u presents, %u swapchains\n", seen.presents, seen.swapchains);
+    printf("vk_present_live: %u presents, %u swapchains, %u releases, %u device_wait_idle\n",
+           seen.presents, seen.swapchains, seen.releases, seen.device_wait_idle);
     return 0;
 }

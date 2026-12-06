@@ -334,9 +334,11 @@ static wui_tk_status resolve_options(
 }
 
 static void close_window(wui_tk_app *app) {
-    /* Wait for submitted GPU frames before destroying swapchains or window
-     * surfaces so in-flight Metal or Vulkan commands cannot reference a
-     * torn-down drawable or CAMetalLayer. */
+#ifdef __APPLE__
+    /* Wait for submitted Metal frames before destroying drawables or CAMetalLayer so
+     * in-flight commands cannot reference a torn-down surface. On Vulkan, target destruction
+     * inside wui_tk_framebuffer_history_release() waits only on that target's own fences and
+     * frames. */
     wui_tk_gpu_context *gpu = app->window.renderer ? wui_tk_renderer_gpu(app->window.renderer) : NULL;
     if (gpu) {
         uint64_t submitted = wui_tk_gpu_submitted_serial(gpu);
@@ -344,6 +346,7 @@ static void close_window(wui_tk_app *app) {
             (void)wui_tk_gpu_wait_serial(gpu, submitted, UINT64_MAX);
         }
     }
+#endif
 #ifdef WUI_TK_ENABLE_CELL_GRID
     wui_tk_framebuffer_history_release(&app->grid_history);
     app->use_grid_gpu = false;

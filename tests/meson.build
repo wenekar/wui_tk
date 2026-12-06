@@ -456,6 +456,18 @@ if has_cpu_render
     test('wui_tk_render_text_run_alloc', test_render_text_run_alloc, env: render_test_env)
 endif
 
+if has_vulkan
+    test_vk_present_policy = executable(
+        'wui_tk_test_vk_present_policy',
+        files('render/vk_present_policy_test.c'),
+        c_args: test_assert_args,
+        include_directories: src_inc,
+        dependencies: [wui_tk_render_dep],
+        override_options: ['werror=true'],
+    )
+    test('wui_tk_vk_present_policy', test_vk_present_policy)
+endif
+
 # The live presentation test opens a YASL window and reads the Vulkan context internals; it
 # returns 77 without a display.
 if has_vulkan and has_yasl and system == 'linux'

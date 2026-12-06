@@ -1,9 +1,70 @@
-/* Vulkan 1.3 KHR swapchain target creation, resize, and teardown. */
+/* Vulkan 1.3 KHR swapchain target creation, maintenance1 policy, resize, and retirement. */
 
 #include "render/gpu/vulkan/internal.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+WUI_TK_STATIC_ASSERT(WUI_TK_VK_STAGE_QUEUE_END == VK_PRESENT_STAGE_QUEUE_OPERATIONS_END_BIT_EXT,
+                     "pure stage queue-end bit must match Vulkan");
+WUI_TK_STATIC_ASSERT(WUI_TK_VK_STAGE_DEQUEUED == VK_PRESENT_STAGE_REQUEST_DEQUEUED_BIT_EXT,
+                     "pure stage dequeued bit must match Vulkan");
+WUI_TK_STATIC_ASSERT(WUI_TK_VK_STAGE_PIXEL_OUT == VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT,
+                     "pure stage pixel-out bit must match Vulkan");
+WUI_TK_STATIC_ASSERT(WUI_TK_VK_STAGE_VISIBLE == VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_VISIBLE_BIT_EXT,
+                     "pure stage visible bit must match Vulkan");
+WUI_TK_STATIC_ASSERT(WUI_TK_VK_SCALING_ONE_TO_ONE == VK_PRESENT_SCALING_ONE_TO_ONE_BIT_KHR,
+                     "pure scaling one-to-one bit must match Vulkan");
+WUI_TK_STATIC_ASSERT(WUI_TK_VK_SCALING_ASPECT_RATIO == VK_PRESENT_SCALING_ASPECT_RATIO_STRETCH_BIT_KHR,
+                     "pure scaling aspect-ratio bit must match Vulkan");
+WUI_TK_STATIC_ASSERT(WUI_TK_VK_SCALING_STRETCH == VK_PRESENT_SCALING_STRETCH_BIT_KHR,
+                     "pure scaling stretch bit must match Vulkan");
+WUI_TK_STATIC_ASSERT(WUI_TK_VK_SWAPCHAIN_FLAG_DEFERRED_ALLOC ==
+                         VK_SWAPCHAIN_CREATE_DEFERRED_MEMORY_ALLOCATION_BIT_KHR,
+                     "pure deferred-allocation flag must match Vulkan");
+
+VkPresentModeKHR wui_tk_vk_mode_to_vk(uint32_t mode) {
+    switch (mode) {
+    case WUI_TK_VK_MODE_FIFO:
+        return VK_PRESENT_MODE_FIFO_KHR;
+    case WUI_TK_VK_MODE_FIFO_LATEST_READY:
+        return VK_PRESENT_MODE_FIFO_LATEST_READY_KHR;
+    case WUI_TK_VK_MODE_MAILBOX:
+        return VK_PRESENT_MODE_MAILBOX_KHR;
+    case WUI_TK_VK_MODE_IMMEDIATE:
+        return VK_PRESENT_MODE_IMMEDIATE_KHR;
+    case WUI_TK_VK_MODE_FIFO_RELAXED:
+        return VK_PRESENT_MODE_FIFO_RELAXED_KHR;
+    default:
+        return VK_PRESENT_MODE_FIFO_KHR;
+    }
+}
+
+bool wui_tk_vk_mode_from_vk(VkPresentModeKHR vk_mode, uint32_t *out_mode) {
+    if (!out_mode) {
+        return false;
+    }
+    switch (vk_mode) {
+    case VK_PRESENT_MODE_FIFO_KHR:
+        *out_mode = WUI_TK_VK_MODE_FIFO;
+        return true;
+    case VK_PRESENT_MODE_FIFO_LATEST_READY_KHR:
+        *out_mode = WUI_TK_VK_MODE_FIFO_LATEST_READY;
+        return true;
+    case VK_PRESENT_MODE_MAILBOX_KHR:
+        *out_mode = WUI_TK_VK_MODE_MAILBOX;
+        return true;
+    case VK_PRESENT_MODE_IMMEDIATE_KHR:
+        *out_mode = WUI_TK_VK_MODE_IMMEDIATE;
+        return true;
+    case VK_PRESENT_MODE_FIFO_RELAXED_KHR:
+        *out_mode = WUI_TK_VK_MODE_FIFO_RELAXED;
+        return true;
+    default:
+        return false;
+    }
+}
 
 static bool select_surface_format(wui_tk_gpu_context *ctx, VkSurfaceKHR surface,
                                   VkSurfaceFormatKHR *out) {
@@ -19,18 +80,26 @@ static bool select_surface_format(wui_tk_gpu_context *ctx, VkSurfaceKHR surface,
         count == 0u) {
         return false;
     }
-    VkSurfaceFormatKHR *formats = (VkSurfaceFormatKHR *)calloc(count, sizeof(*formats));
-    if (!formats) {
-        return false;
+    VkSurfaceFormatKHR stack_formats[32];
+    VkSurfaceFormatKHR *formats = stack_formats;
+    if (count > 32u) {
+        formats = (VkSurfaceFormatKHR *)calloc(count, sizeof(*formats));
+        if (!formats) {
+            return false;
+        }
     }
     if (ctx->vk.GetPhysicalDeviceSurfaceFormatsKHR(ctx->physical_device, surface, &count, formats) != VK_SUCCESS ||
         count == 0u) {
-        free(formats);
+        if (formats != stack_formats) {
+            free(formats);
+        }
         return false;
     }
     if (count == 1u && formats[0].format == VK_FORMAT_UNDEFINED) {
         *out = (VkSurfaceFormatKHR){ VK_FORMAT_B8G8R8A8_UNORM, formats[0].colorSpace };
-        free(formats);
+        if (formats != stack_formats) {
+            free(formats);
+        }
         return true;
     }
     for (size_t p = 0; p < sizeof(preferred) / sizeof(preferred[0]); p++) {
@@ -38,51 +107,289 @@ static bool select_surface_format(wui_tk_gpu_context *ctx, VkSurfaceKHR surface,
             if (formats[i].format == preferred[p] &&
                 formats[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
                 *out = formats[i];
-                free(formats);
+                if (formats != stack_formats) {
+                    free(formats);
+                }
                 return true;
             }
         }
     }
     *out = formats[0];
-    free(formats);
+    if (formats != stack_formats) {
+        free(formats);
+    }
     return true;
 }
 
-static VkPresentModeKHR select_present_mode(wui_tk_gpu_context *ctx, VkSurfaceKHR surface,
-                                            bool allow_tearing) {
+static void destroy_swapchain_bundle(wui_tk_gpu_context *ctx, wui_tk_vk_swapchain *sc) {
+    if (!ctx || !ctx->device || !sc) {
+        return;
+    }
+    VkDevice dev = ctx->device;
+
+    /* Destroy image views and synchronization objects before destroying the swapchain. */
+    for (uint32_t i = 0u; i < sc->image_count && i < WUI_TK_VK_SWAPCHAIN_IMAGES_MAX; i++) {
+        if (sc->views[i]) {
+            ctx->vk.DestroyImageView(dev, sc->views[i], NULL);
+            sc->views[i] = VK_NULL_HANDLE;
+        }
+        sc->images[i] = VK_NULL_HANDLE;
+    }
+
+    for (uint32_t i = 0u; i < sc->present_count && i < WUI_TK_VK_PRESENT_SLOTS_MAX; i++) {
+        if (sc->present_slots[i].render_done) {
+            ctx->vk.DestroySemaphore(dev, sc->present_slots[i].render_done, NULL);
+            sc->present_slots[i].render_done = VK_NULL_HANDLE;
+        }
+        if (sc->present_slots[i].fence && ctx->vk.DestroyFence) {
+            ctx->vk.DestroyFence(dev, sc->present_slots[i].fence, NULL);
+            sc->present_slots[i].fence = VK_NULL_HANDLE;
+        }
+    }
+
+    for (uint32_t i = 0u; i < sc->acquire_count && i < WUI_TK_VK_ACQUIRE_SEMS_MAX; i++) {
+        if (sc->acquire_sems[i]) {
+            ctx->vk.DestroySemaphore(dev, sc->acquire_sems[i], NULL);
+            sc->acquire_sems[i] = VK_NULL_HANDLE;
+        }
+    }
+
+    if (sc->swapchain && ctx->vk.DestroySwapchainKHR) {
+        ctx->vk.DestroySwapchainKHR(dev, sc->swapchain, NULL);
+        sc->swapchain = VK_NULL_HANDLE;
+    }
+    memset(sc, 0, sizeof(*sc));
+}
+
+bool wui_tk_vk_swapchain_flush_deferred_releases(wui_tk_gpu_target *target, uint64_t completed) {
+    if (!target || !target->ctx || !target->ctx->device) {
+        return false;
+    }
+    wui_tk_gpu_context *ctx = target->ctx;
+    wui_tk_vk_swapchain *sc = &target->sc;
+    if (sc->deferred_release_mask == 0u || !sc->swapchain || !sc->uses_maint1 ||
+        !ctx->vk.ReleaseSwapchainImagesKHR) {
+        return true;
+    }
+    if (ctx->device_lost) {
+        sc->deferred_release_mask = 0u;
+        return false;
+    }
+
+    uint32_t indices[WUI_TK_VK_SWAPCHAIN_IMAGES_MAX];
     uint32_t count = 0u;
-    if (!ctx->vk.GetPhysicalDeviceSurfacePresentModesKHR ||
-        ctx->vk.GetPhysicalDeviceSurfacePresentModesKHR(ctx->physical_device, surface, &count, NULL) != VK_SUCCESS ||
-        count == 0u) {
-        return VK_PRESENT_MODE_FIFO_KHR;
+    for (uint32_t i = 0u; i < sc->image_count && i < WUI_TK_VK_SWAPCHAIN_IMAGES_MAX; i++) {
+        uint32_t bit = 1u << i;
+        if ((sc->deferred_release_mask & bit) != 0u && completed >= sc->deferred_release_serial[i]) {
+            indices[count++] = i;
+        }
     }
-    VkPresentModeKHR *modes = (VkPresentModeKHR *)calloc(count, sizeof(*modes));
-    if (!modes) {
-        return VK_PRESENT_MODE_FIFO_KHR;
+    if (count == 0u) {
+        return true;
     }
-    if (ctx->vk.GetPhysicalDeviceSurfacePresentModesKHR(ctx->physical_device, surface, &count, modes) != VK_SUCCESS) {
-        free(modes);
-        return VK_PRESENT_MODE_FIFO_KHR;
+
+    VkReleaseSwapchainImagesInfoKHR rel = {
+        .sType = VK_STRUCTURE_TYPE_RELEASE_SWAPCHAIN_IMAGES_INFO_KHR,
+        .swapchain = sc->swapchain,
+        .imageIndexCount = count,
+        .pImageIndices = indices,
+    };
+    VkResult vr = ctx->vk.ReleaseSwapchainImagesKHR(ctx->device, &rel);
+    for (uint32_t i = 0u; i < count; i++) {
+        uint32_t idx = indices[i];
+        sc->deferred_release_serial[idx] = 0u;
+        sc->deferred_release_mask &= ~(1u << idx);
     }
-    VkPresentModeKHR chosen = VK_PRESENT_MODE_FIFO_KHR;
-    if (allow_tearing) {
-        for (uint32_t i = 0; i < count; i++) {
-            if (modes[i] == VK_PRESENT_MODE_IMMEDIATE_KHR) {
-                chosen = VK_PRESENT_MODE_IMMEDIATE_KHR;
-                break;
+    if (vr != VK_SUCCESS) {
+        if (vr == VK_ERROR_DEVICE_LOST) {
+            ctx->device_lost = true;
+        }
+        target->needs_rebuild = true;
+        return false;
+    }
+    return true;
+}
+
+static bool swapchain_is_idle(wui_tk_gpu_context *ctx, wui_tk_vk_swapchain *sc, uint64_t completed) {
+    if (!sc->swapchain) {
+        return true;
+    }
+    if (!ctx->device_lost && sc->last_serial > 0u && completed < sc->last_serial) {
+        return false;
+    }
+    if (!ctx->device_lost) {
+        for (uint32_t i = 0u; i < sc->acquire_count && i < WUI_TK_VK_ACQUIRE_SEMS_MAX; i++) {
+            if (sc->acquire_in_flight[i]) {
+                return false;
             }
         }
     }
-    if (chosen == VK_PRESENT_MODE_FIFO_KHR) {
-        for (uint32_t i = 0; i < count; i++) {
-            if (modes[i] == VK_PRESENT_MODE_MAILBOX_KHR) {
-                chosen = VK_PRESENT_MODE_MAILBOX_KHR;
-                break;
+    if (!sc->uses_maint1) {
+        return false;
+    }
+    for (uint32_t i = 0u; i < sc->present_count && i < WUI_TK_VK_PRESENT_SLOTS_MAX; i++) {
+        wui_tk_vk_present_slot *slot = &sc->present_slots[i];
+        if (slot->state == WUI_TK_VK_PSLOT_PRESENTED) {
+            if (!ctx->vk.GetFenceStatus || !slot->fence) {
+                return false;
+            }
+            VkResult vr = ctx->vk.GetFenceStatus(ctx->device, slot->fence);
+            if (vr == VK_NOT_READY) {
+                return false;
+            }
+            if (vr == VK_ERROR_DEVICE_LOST) {
+                ctx->device_lost = true;
+            }
+            slot->state = WUI_TK_VK_PSLOT_FREE;
+            slot->gate_serial = 0u;
+        } else if (slot->state == WUI_TK_VK_PSLOT_SERIAL) {
+            if (!ctx->device_lost && completed < slot->gate_serial) {
+                return false;
+            }
+            slot->state = WUI_TK_VK_PSLOT_FREE;
+            slot->gate_serial = 0u;
+        } else if (slot->state == WUI_TK_VK_PSLOT_UNUSABLE) {
+            if (!ctx->device_lost) {
+                return false;
             }
         }
     }
-    free(modes);
-    return chosen;
+    return true;
+}
+
+static void wait_swapchain_idle(wui_tk_gpu_context *ctx, wui_tk_vk_swapchain *sc) {
+    if (!ctx || !ctx->device || !sc || !sc->swapchain) {
+        return;
+    }
+    if (!sc->uses_maint1) {
+        if (sc->last_serial > 0u) {
+            (void)wui_tk_gpu_wait_serial(ctx, sc->last_serial, UINT64_MAX);
+        }
+        if (ctx->vk.DeviceWaitIdle) {
+            (void)ctx->vk.DeviceWaitIdle(ctx->device);
+        }
+        return;
+    }
+
+    VkFence fences[WUI_TK_VK_PRESENT_SLOTS_MAX];
+    uint32_t fence_slots[WUI_TK_VK_PRESENT_SLOTS_MAX];
+    uint32_t fence_count = 0u;
+    bool need_device_idle = false;
+
+    for (uint32_t i = 0u; i < sc->present_count && i < WUI_TK_VK_PRESENT_SLOTS_MAX; i++) {
+        wui_tk_vk_present_slot *slot = &sc->present_slots[i];
+        if (slot->state == WUI_TK_VK_PSLOT_PRESENTED && slot->fence) {
+            fences[fence_count] = slot->fence;
+            fence_slots[fence_count] = i;
+            fence_count++;
+        } else if (slot->state == WUI_TK_VK_PSLOT_UNUSABLE) {
+            need_device_idle = true;
+        }
+    }
+    for (uint32_t i = 0u; i < sc->acquire_count && i < WUI_TK_VK_ACQUIRE_SEMS_MAX; i++) {
+        if (sc->acquire_in_flight[i]) {
+            need_device_idle = true;
+        }
+    }
+
+    if (fence_count > 0u) {
+        VkResult vr = ctx->vk.WaitForFences(
+            ctx->device, fence_count, fences, VK_TRUE, WUI_TK_VK_FENCE_TIMEOUT_NS);
+        if (vr == VK_SUCCESS) {
+            for (uint32_t i = 0u; i < fence_count; i++) {
+                sc->present_slots[fence_slots[i]].state = WUI_TK_VK_PSLOT_FREE;
+                sc->present_slots[fence_slots[i]].gate_serial = 0u;
+            }
+        } else {
+            fprintf(stderr,
+                    "wui_tk vulkan: present fence wait failed (%d); falling back to device idle\n",
+                    (int)vr);
+            if (vr == VK_ERROR_DEVICE_LOST) {
+                ctx->device_lost = true;
+            }
+            need_device_idle = true;
+        }
+    }
+
+    if (!need_device_idle && sc->last_serial > 0u) {
+        if (!wui_tk_gpu_wait_serial(ctx, sc->last_serial, WUI_TK_VK_FENCE_TIMEOUT_NS)) {
+            fprintf(stderr,
+                    "wui_tk vulkan: timeline wait timed out during swapchain teardown; "
+                    "falling back to device idle\n");
+            need_device_idle = true;
+        }
+    }
+
+    if (need_device_idle && ctx->vk.DeviceWaitIdle) {
+        (void)ctx->vk.DeviceWaitIdle(ctx->device);
+    }
+}
+
+void wui_tk_vk_target_retire_pass(wui_tk_gpu_target *target) {
+    if (!target || !target->ctx || !target->ctx->device) {
+        return;
+    }
+    if (target->retire_count == 0u && target->sc.deferred_release_mask == 0u) {
+        return;
+    }
+    wui_tk_gpu_context *ctx = target->ctx;
+    uint64_t completed = wui_tk_gpu_completed_serial(ctx);
+
+    if (target->sc.deferred_release_mask != 0u) {
+        (void)wui_tk_vk_swapchain_flush_deferred_releases(target, completed);
+    }
+
+    uint32_t write_idx = 0u;
+    for (uint32_t i = 0u; i < target->retire_count && i < WUI_TK_VK_RETIRE_MAX; i++) {
+        if (swapchain_is_idle(ctx, &target->retired[i], completed)) {
+            destroy_swapchain_bundle(ctx, &target->retired[i]);
+        } else {
+            if (write_idx != i) {
+                target->retired[write_idx] = target->retired[i];
+                memset(&target->retired[i], 0, sizeof(target->retired[i]));
+            }
+            write_idx++;
+        }
+    }
+    target->retire_count = write_idx;
+}
+
+static void evict_oldest_retired(wui_tk_gpu_target *target) {
+    if (!target || target->retire_count == 0u) {
+        return;
+    }
+    wui_tk_gpu_context *ctx = target->ctx;
+    wait_swapchain_idle(ctx, &target->retired[0]);
+    destroy_swapchain_bundle(ctx, &target->retired[0]);
+    if (target->retire_count > 1u) {
+        memmove(&target->retired[0], &target->retired[1],
+                (size_t)(target->retire_count - 1u) * sizeof(target->retired[0]));
+    }
+    memset(&target->retired[target->retire_count - 1u], 0, sizeof(target->retired[0]));
+    target->retire_count--;
+}
+
+static void retire_active_swapchain(wui_tk_gpu_target *target) {
+    if (!target || !target->sc.swapchain) {
+        return;
+    }
+    wui_tk_gpu_context *ctx = target->ctx;
+    /* Any pending deferred releases on this chain are superseded by destroying the swapchain
+     * after last_serial completes; clear the mask so vkReleaseSwapchainImagesKHR never runs
+     * against a retired handle. */
+    target->sc.deferred_release_mask = 0u;
+    memset(target->sc.deferred_release_serial, 0, sizeof(target->sc.deferred_release_serial));
+
+    if (target->sc.uses_maint1) {
+        if (target->retire_count >= WUI_TK_VK_RETIRE_MAX) {
+            evict_oldest_retired(target);
+        }
+        target->retired[target->retire_count++] = target->sc;
+        memset(&target->sc, 0, sizeof(target->sc));
+    } else {
+        wait_swapchain_idle(ctx, &target->sc);
+        destroy_swapchain_bundle(ctx, &target->sc);
+    }
 }
 
 void wui_tk_vk_target_destroy_swapchain(wui_tk_gpu_target *target) {
@@ -90,60 +397,311 @@ void wui_tk_vk_target_destroy_swapchain(wui_tk_gpu_target *target) {
         return;
     }
     wui_tk_gpu_context *ctx = target->ctx;
-    VkDevice dev = ctx->device;
-
-    for (uint32_t i = 0; i < target->image_count; i++) {
-        if (target->views[i]) {
-            ctx->vk.DestroyImageView(dev, target->views[i], NULL);
-            target->views[i] = VK_NULL_HANDLE;
-        }
-        if (target->render_complete[i]) {
-            ctx->vk.DestroySemaphore(dev, target->render_complete[i], NULL);
-            target->render_complete[i] = VK_NULL_HANDLE;
-        }
-        target->images[i] = VK_NULL_HANDLE;
+    for (uint32_t i = 0u; i < target->retire_count && i < WUI_TK_VK_RETIRE_MAX; i++) {
+        wait_swapchain_idle(ctx, &target->retired[i]);
+        destroy_swapchain_bundle(ctx, &target->retired[i]);
     }
-    target->image_count = 0u;
+    target->retire_count = 0u;
 
-    for (uint32_t i = 0; i < target->acquire_count; i++) {
-        if (target->acquire_sems[i]) {
-            ctx->vk.DestroySemaphore(dev, target->acquire_sems[i], NULL);
-            target->acquire_sems[i] = VK_NULL_HANDLE;
-        }
-    }
-    target->acquire_count = 0u;
-    target->acquire_index = 0u;
-
-    if (target->swapchain && ctx->vk.DestroySwapchainKHR) {
-        ctx->vk.DestroySwapchainKHR(dev, target->swapchain, NULL);
-        target->swapchain = VK_NULL_HANDLE;
+    if (target->sc.swapchain) {
+        wait_swapchain_idle(ctx, &target->sc);
+        destroy_swapchain_bundle(ctx, &target->sc);
     }
 }
 
-bool wui_tk_vk_target_ensure_swapchain(wui_tk_gpu_target *target, uint32_t req_w, uint32_t req_h) {
+bool wui_tk_vk_swapchain_ensure_view(wui_tk_gpu_target *target, uint32_t image_index) {
+    if (!target || !target->ctx || !target->ctx->device) {
+        return false;
+    }
+    wui_tk_vk_swapchain *sc = &target->sc;
+    if (image_index >= sc->image_count || image_index >= WUI_TK_VK_SWAPCHAIN_IMAGES_MAX) {
+        return false;
+    }
+    uint32_t bit = 1u << image_index;
+    if ((sc->views_ready & bit) != 0u && sc->views[image_index] != VK_NULL_HANDLE) {
+        return true;
+    }
+    VkImageViewCreateInfo vinfo = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+        .image = sc->images[image_index],
+        .viewType = VK_IMAGE_VIEW_TYPE_2D,
+        .format = sc->surface_format.format,
+        .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u },
+    };
+    if (target->ctx->vk.CreateImageView(
+            target->ctx->device, &vinfo, NULL, &sc->views[image_index]) != VK_SUCCESS) {
+        sc->views[image_index] = VK_NULL_HANDLE;
+        return false;
+    }
+    sc->views_ready |= bit;
+    return true;
+}
+
+typedef struct vk_surface_probe {
+    VkSurfaceCapabilitiesKHR base_caps;
+    VkSurfaceCapabilitiesKHR per_mode_caps[WUI_TK_VK_MODE_COUNT];
+    wui_tk_vk_scaling_caps per_mode_scaling[WUI_TK_VK_MODE_COUNT];
+    uint32_t per_mode_flags[WUI_TK_VK_MODE_COUNT];
+    bool per_mode_valid[WUI_TK_VK_MODE_COUNT];
+    bool has_flags_caps;
+    wui_tk_vk_mode_caps mode_caps;
+} vk_surface_probe;
+
+static bool probe_surface_mode_caps(wui_tk_gpu_target *target, vk_surface_probe *out) {
+    wui_tk_gpu_context *ctx = target->ctx;
+    memset(out, 0, sizeof(*out));
+    out->mode_caps.maint1 = ctx->maint1;
+    out->mode_caps.fifo_latest_ready = ctx->fifo_latest_ready;
+    out->mode_caps.targets = false;
+
+    uint32_t mode_count = 0u;
+    if (ctx->vk.GetPhysicalDeviceSurfacePresentModesKHR &&
+        ctx->vk.GetPhysicalDeviceSurfacePresentModesKHR(
+            ctx->physical_device, target->surface, &mode_count, NULL) == VK_SUCCESS &&
+        mode_count > 0u) {
+        VkPresentModeKHR stack_modes[16];
+        VkPresentModeKHR *modes = stack_modes;
+        if (mode_count > 16u) {
+            modes = (VkPresentModeKHR *)calloc(mode_count, sizeof(*modes));
+            if (!modes) {
+                return false;
+            }
+        }
+        if (ctx->vk.GetPhysicalDeviceSurfacePresentModesKHR(
+                ctx->physical_device, target->surface, &mode_count, modes) == VK_SUCCESS) {
+            for (uint32_t i = 0u; i < mode_count; i++) {
+                uint32_t pm = 0u;
+                if (wui_tk_vk_mode_from_vk(modes[i], &pm)) {
+                    out->mode_caps.available |= WUI_TK_VK_MODE_BIT(pm);
+                }
+            }
+        }
+        if (modes != stack_modes) {
+            free(modes);
+        }
+    }
+    out->mode_caps.available |= WUI_TK_VK_MODE_BIT(WUI_TK_VK_MODE_FIFO);
+
+    if (ctx->caps2 && ctx->surface_maint1 && ctx->vk.GetPhysicalDeviceSurfaceCapabilities2KHR) {
+        bool any_ok = false;
+        for (uint32_t m = 0u; m < WUI_TK_VK_MODE_COUNT; m++) {
+            if ((out->mode_caps.available & WUI_TK_VK_MODE_BIT(m)) == 0u) {
+                continue;
+            }
+            if (m == WUI_TK_VK_MODE_FIFO_LATEST_READY && !ctx->fifo_latest_ready) {
+                continue;
+            }
+            VkSurfacePresentModeKHR pm_info = {
+                .sType = VK_STRUCTURE_TYPE_SURFACE_PRESENT_MODE_KHR,
+                .presentMode = wui_tk_vk_mode_to_vk(m),
+            };
+            VkPhysicalDeviceSurfaceInfo2KHR surf_info = {
+                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SURFACE_INFO_2_KHR,
+                .pNext = &pm_info,
+                .surface = target->surface,
+            };
+            VkSwapchainFlagsSurfaceCapabilitiesEXT flags_caps = {
+                .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_FLAGS_SURFACE_CAPABILITIES_EXT,
+            };
+            VkSurfacePresentModeCompatibilityKHR compat_caps = {
+                .sType = VK_STRUCTURE_TYPE_SURFACE_PRESENT_MODE_COMPATIBILITY_KHR,
+            };
+            VkSurfacePresentScalingCapabilitiesKHR scaling_caps = {
+                .sType = VK_STRUCTURE_TYPE_SURFACE_PRESENT_SCALING_CAPABILITIES_KHR,
+                .pNext = &compat_caps,
+            };
+            VkSurfaceCapabilities2KHR caps2 = {
+                .sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_2_KHR,
+                .pNext = &scaling_caps,
+            };
+            if (ctx->has_swapchain_flags_caps) {
+                compat_caps.pNext = &flags_caps;
+            }
+
+            if (ctx->vk.GetPhysicalDeviceSurfaceCapabilities2KHR(
+                    ctx->physical_device, &surf_info, &caps2) != VK_SUCCESS) {
+                continue;
+            }
+
+            uint32_t compat_mask = WUI_TK_VK_MODE_BIT(m);
+            if (compat_caps.presentModeCount > 0u) {
+                uint32_t ccount = compat_caps.presentModeCount;
+                VkPresentModeKHR stack_compat[16];
+                VkPresentModeKHR *cmodes = stack_compat;
+                if (ccount > 16u) {
+                    cmodes = (VkPresentModeKHR *)calloc(ccount, sizeof(*cmodes));
+                }
+                if (cmodes) {
+                    compat_caps.presentModeCount = ccount;
+                    compat_caps.pPresentModes = cmodes;
+                    if (ctx->vk.GetPhysicalDeviceSurfaceCapabilities2KHR(
+                            ctx->physical_device, &surf_info, &caps2) == VK_SUCCESS) {
+                        for (uint32_t i = 0u; i < compat_caps.presentModeCount; i++) {
+                            uint32_t cm = 0u;
+                            if (wui_tk_vk_mode_from_vk(cmodes[i], &cm)) {
+                                compat_mask |= WUI_TK_VK_MODE_BIT(cm);
+                            }
+                        }
+                    }
+                    if (cmodes != stack_compat) {
+                        free(cmodes);
+                    }
+                }
+            }
+
+            out->per_mode_caps[m] = caps2.surfaceCapabilities;
+            out->per_mode_scaling[m] = (wui_tk_vk_scaling_caps){
+                .supported_scaling = (uint32_t)scaling_caps.supportedPresentScaling,
+                .min_width = scaling_caps.minScaledImageExtent.width,
+                .min_height = scaling_caps.minScaledImageExtent.height,
+                .max_width = scaling_caps.maxScaledImageExtent.width,
+                .max_height = scaling_caps.maxScaledImageExtent.height,
+            };
+            out->per_mode_flags[m] = (uint32_t)flags_caps.swapchainSupportedFlags;
+            out->per_mode_valid[m] = true;
+            out->mode_caps.compatible[m] = compat_mask;
+            if (ctx->has_swapchain_flags_caps) {
+                out->has_flags_caps = true;
+            }
+            if (!any_ok) {
+                out->base_caps = caps2.surfaceCapabilities;
+                any_ok = true;
+            }
+        }
+        if (any_ok) {
+            uint32_t valid_mask = 0u;
+            for (uint32_t m = 0u; m < WUI_TK_VK_MODE_COUNT; m++) {
+                if (out->per_mode_valid[m]) {
+                    valid_mask |= WUI_TK_VK_MODE_BIT(m);
+                }
+            }
+            out->mode_caps.available &= valid_mask;
+            for (uint32_t m = 0u; m < WUI_TK_VK_MODE_COUNT; m++) {
+                out->mode_caps.compatible[m] &= valid_mask;
+            }
+            return true;
+        }
+    }
+
+    if (!ctx->vk.GetPhysicalDeviceSurfaceCapabilitiesKHR ||
+        ctx->vk.GetPhysicalDeviceSurfaceCapabilitiesKHR(
+            ctx->physical_device, target->surface, &out->base_caps) != VK_SUCCESS) {
+        return false;
+    }
+    return true;
+}
+
+static void intersect_switchable_caps(
+    const vk_surface_probe *probe, wui_tk_vk_mode_plan *plan,
+    VkSurfaceCapabilitiesKHR *out_base, wui_tk_vk_scaling_caps *out_scaling,
+    uint32_t *out_flags, uint32_t *out_min_images, uint32_t *out_max_images) {
+    uint32_t cm = plan->create_mode;
+    VkSurfaceCapabilitiesKHR base = probe->per_mode_valid[cm]
+        ? probe->per_mode_caps[cm]
+        : probe->base_caps;
+    *out_base = base;
+
+    uint32_t min_img = base.minImageCount;
+    uint32_t max_img = base.maxImageCount;
+    wui_tk_vk_scaling_caps scaling = probe->per_mode_valid[cm]
+        ? probe->per_mode_scaling[cm]
+        : (wui_tk_vk_scaling_caps){0};
+    uint32_t flags = probe->per_mode_valid[cm] ? probe->per_mode_flags[cm] : 0u;
+
+    /* VUID-VkSwapchainPresentScalingCreateInfoKHR-scalingBehavior-07771 and image-count rules
+     * apply across every mode listed in VkSwapchainPresentModesCreateInfoKHR. */
+    uint32_t sw = plan->switchable;
+    for (uint32_t m = 0u; m < WUI_TK_VK_MODE_COUNT; m++) {
+        if ((sw & WUI_TK_VK_MODE_BIT(m)) == 0u || m == cm || !probe->per_mode_valid[m]) {
+            continue;
+        }
+        const VkSurfaceCapabilitiesKHR *mc = &probe->per_mode_caps[m];
+        if (mc->minImageCount > min_img) {
+            min_img = mc->minImageCount;
+        }
+        if (mc->maxImageCount > 0u && (max_img == 0u || mc->maxImageCount < max_img)) {
+            max_img = mc->maxImageCount;
+        }
+        const wui_tk_vk_scaling_caps *ms = &probe->per_mode_scaling[m];
+        scaling.supported_scaling &= ms->supported_scaling;
+        if (ms->min_width > scaling.min_width) scaling.min_width = ms->min_width;
+        if (ms->min_height > scaling.min_height) scaling.min_height = ms->min_height;
+        if (ms->max_width < scaling.max_width) scaling.max_width = ms->max_width;
+        if (ms->max_height < scaling.max_height) scaling.max_height = ms->max_height;
+        flags &= probe->per_mode_flags[m];
+    }
+
+    if (max_img > 0u && min_img > max_img) {
+        /* Disjoint image-count bounds across modes prevent sharing one swapchain. */
+        plan->switchable = WUI_TK_VK_MODE_BIT(cm);
+        plan->untargeted = (plan->untargeted == cm) ? cm : WUI_TK_VK_MODE_COUNT;
+        plan->targeted = (plan->targeted == cm) ? cm : WUI_TK_VK_MODE_COUNT;
+        plan->unpaced = (plan->unpaced == cm) ? cm : WUI_TK_VK_MODE_COUNT;
+        min_img = base.minImageCount;
+        max_img = base.maxImageCount;
+        scaling = probe->per_mode_valid[cm]
+            ? probe->per_mode_scaling[cm]
+            : (wui_tk_vk_scaling_caps){0};
+        flags = probe->per_mode_valid[cm] ? probe->per_mode_flags[cm] : 0u;
+    }
+
+    *out_scaling = scaling;
+    *out_flags = flags;
+    *out_min_images = min_img;
+    *out_max_images = max_img;
+}
+
+bool wui_tk_vk_target_ensure_swapchain(wui_tk_gpu_target *target, uint32_t req_w, uint32_t req_h,
+                                       bool unpaced, bool transaction) {
     wui_tk_gpu_context *ctx = target->ctx;
     if (!ctx->has_swapchain_ext || !ctx->vk.CreateSwapchainKHR ||
         !ctx->vk.GetPhysicalDeviceSurfaceCapabilitiesKHR) {
         return false;
     }
 
-    if (!target->needs_rebuild && target->swapchain &&
-        target->extent.width == req_w && target->extent.height == req_h) {
-        return true;
+    wui_tk_vk_target_retire_pass(target);
+
+    if (target->sc.swapchain) {
+        uint32_t want_mode = wui_tk_vk_mode_for_present(
+            &target->sc.mode_plan, unpaced, false, transaction);
+        if (want_mode == WUI_TK_VK_MODE_COUNT) {
+            target->needs_rebuild = true;
+        }
     }
 
-    if (target->surface_format.format == VK_FORMAT_UNDEFINED) {
-        if (!select_surface_format(ctx, target->surface, &target->surface_format)) {
+    if (!target->needs_rebuild && target->sc.swapchain) {
+        if (target->sc.extent.width == req_w && target->sc.extent.height == req_h) {
+            return true;
+        }
+        if (wui_tk_vk_can_scale_during_resize(
+                target->sc.stretch_scaling, &target->sc.scaling_caps, transaction,
+                target->sc.extent.width, target->sc.extent.height, req_w, req_h)) {
+            return true;
+        }
+    }
+
+    VkSurfaceFormatKHR surface_format = target->sc.surface_format;
+    if (surface_format.format == VK_FORMAT_UNDEFINED) {
+        if (!select_surface_format(ctx, target->surface, &surface_format)) {
             return false;
         }
-        target->present_mode = select_present_mode(ctx, target->surface, target->allow_tearing);
     }
 
-    VkSurfaceCapabilitiesKHR caps;
-    if (ctx->vk.GetPhysicalDeviceSurfaceCapabilitiesKHR(
-            ctx->physical_device, target->surface, &caps) != VK_SUCCESS) {
+    vk_surface_probe probe;
+    if (!probe_surface_mode_caps(target, &probe)) {
         return false;
     }
+
+    wui_tk_vk_mode_plan plan;
+    wui_tk_vk_plan_modes(&probe.mode_caps, unpaced || transaction, &plan);
+
+    VkSurfaceCapabilitiesKHR caps;
+    wui_tk_vk_scaling_caps scaling_caps;
+    uint32_t supported_flags = 0u;
+    uint32_t cap_min_images = 0u;
+    uint32_t cap_max_images = 0u;
+    intersect_switchable_caps(&probe, &plan, &caps, &scaling_caps, &supported_flags,
+                              &cap_min_images, &cap_max_images);
 
     uint32_t w = caps.currentExtent.width;
     uint32_t h = caps.currentExtent.height;
@@ -159,14 +717,14 @@ bool wui_tk_vk_target_ensure_swapchain(wui_tk_gpu_target *target, uint32_t req_w
         return false;
     }
 
-    if (!target->needs_rebuild && target->swapchain &&
-        target->extent.width == w && target->extent.height == h) {
+    if (!target->needs_rebuild && target->sc.swapchain &&
+        target->sc.extent.width == w && target->sc.extent.height == h) {
         return true;
     }
 
-    uint32_t min_images = caps.minImageCount > 3u ? caps.minImageCount : 3u;
-    if (caps.maxImageCount > 0u && min_images > caps.maxImageCount) {
-        min_images = caps.maxImageCount;
+    uint32_t min_images = cap_min_images > 3u ? cap_min_images : 3u;
+    if (cap_max_images > 0u && min_images > cap_max_images) {
+        min_images = cap_max_images;
     }
 
     VkCompositeAlphaFlagBitsKHR alpha_flag = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
@@ -178,85 +736,176 @@ bool wui_tk_vk_target_ensure_swapchain(wui_tk_gpu_target *target, uint32_t req_w
         }
     }
 
-    target->capture_supported = (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0u;
+    bool capture_supported = (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0u;
+    bool use_stretch = wui_tk_vk_can_use_stretch_scaling(ctx->maint1, &scaling_caps, w, h);
+    bool use_deferred = wui_tk_vk_use_deferred_alloc(
+        ctx->maint1, probe.has_flags_caps, supported_flags);
 
-    VkSwapchainKHR old_swapchain = target->swapchain;
+    /* Guarantee a free slot in the retire list before calling vkCreateSwapchainKHR, which
+     * retires oldSwapchain even if creation fails. */
+    if (ctx->maint1 && target->sc.swapchain && target->retire_count >= WUI_TK_VK_RETIRE_MAX) {
+        evict_oldest_retired(target);
+    }
+
+    VkPresentModeKHR switchable_modes[WUI_TK_VK_MODE_COUNT];
+    uint32_t switchable_count = 0u;
+    VkSwapchainPresentModesCreateInfoKHR modes_ci = {
+        .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODES_CREATE_INFO_KHR,
+    };
+    VkSwapchainPresentScalingCreateInfoKHR scaling_ci = {
+        .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_SCALING_CREATE_INFO_KHR,
+        .scalingBehavior = VK_PRESENT_SCALING_STRETCH_BIT_KHR,
+        .presentGravityX = 0u,
+        .presentGravityY = 0u,
+    };
+
+    VkSwapchainKHR old_swapchain = target->sc.swapchain;
     VkSwapchainCreateInfoKHR scinfo = {
         .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
+        .flags = use_deferred ? VK_SWAPCHAIN_CREATE_DEFERRED_MEMORY_ALLOCATION_BIT_KHR : 0u,
         .surface = target->surface,
         .minImageCount = min_images,
-        .imageFormat = target->surface_format.format,
-        .imageColorSpace = target->surface_format.colorSpace,
+        .imageFormat = surface_format.format,
+        .imageColorSpace = surface_format.colorSpace,
         .imageExtent = { w, h },
         .imageArrayLayers = 1u,
         .imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
-                      (target->capture_supported ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0u),
+                      (capture_supported ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0u),
         .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
         .preTransform = (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR)
             ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR
             : caps.currentTransform,
         .compositeAlpha = alpha_flag,
-        .presentMode = target->present_mode,
+        .presentMode = wui_tk_vk_mode_to_vk(plan.create_mode),
         .clipped = VK_TRUE,
         .oldSwapchain = old_swapchain,
     };
 
+    if (ctx->maint1) {
+        for (uint32_t m = 0u; m < WUI_TK_VK_MODE_COUNT; m++) {
+            if ((plan.switchable & WUI_TK_VK_MODE_BIT(m)) != 0u) {
+                switchable_modes[switchable_count++] = wui_tk_vk_mode_to_vk(m);
+            }
+        }
+        if (switchable_count == 0u) {
+            switchable_modes[switchable_count++] = scinfo.presentMode;
+        }
+        modes_ci.presentModeCount = switchable_count;
+        modes_ci.pPresentModes = switchable_modes;
+        scinfo.pNext = &modes_ci;
+        if (use_stretch) {
+            modes_ci.pNext = &scaling_ci;
+        }
+    }
+
     VkSwapchainKHR next_sc = VK_NULL_HANDLE;
     if (ctx->vk.CreateSwapchainKHR(ctx->device, &scinfo, NULL, &next_sc) != VK_SUCCESS) {
+        /* Calling vkCreateSwapchainKHR with a non-NULL oldSwapchain retires oldSwapchain even
+         * when creation fails, so never pass that handle again. */
+        if (old_swapchain != VK_NULL_HANDLE) {
+            retire_active_swapchain(target);
+        }
+        target->needs_rebuild = true;
         return false;
     }
 
-    if (ctx->submitted_serial > 0u) {
-        (void)wui_tk_gpu_wait_serial(ctx, ctx->submitted_serial, UINT64_MAX);
-    }
-    if (ctx->vk.DeviceWaitIdle) {
-        (void)ctx->vk.DeviceWaitIdle(ctx->device);
-    }
-    target->swapchain = VK_NULL_HANDLE;
-    wui_tk_vk_target_destroy_swapchain(target);
-    if (old_swapchain) {
-        ctx->vk.DestroySwapchainKHR(ctx->device, old_swapchain, NULL);
-    }
-
-    target->swapchain = next_sc;
-    target->extent = (VkExtent2D){ w, h };
+    wui_tk_vk_swapchain next = {0};
+    next.swapchain = next_sc;
+    next.surface_format = surface_format;
+    next.extent = (VkExtent2D){ w, h };
+    next.mode_plan = plan;
+    next.current_mode = plan.create_mode;
+    next.scaling_caps = scaling_caps;
+    next.stretch_scaling = use_stretch;
+    next.deferred_alloc = use_deferred;
+    next.uses_maint1 = ctx->maint1;
+    next.capture_supported = capture_supported;
 
     uint32_t count = WUI_TK_VK_SWAPCHAIN_IMAGES_MAX;
-    if (ctx->vk.GetSwapchainImagesKHR(ctx->device, next_sc, &count, target->images) != VK_SUCCESS ||
-        count == 0u) {
-        wui_tk_vk_target_destroy_swapchain(target);
+    if (ctx->vk.GetSwapchainImagesKHR(ctx->device, next_sc, &count, next.images) != VK_SUCCESS ||
+        count == 0u || count > WUI_TK_VK_SWAPCHAIN_IMAGES_MAX) {
+        destroy_swapchain_bundle(ctx, &next);
+        if (old_swapchain != VK_NULL_HANDLE) {
+            retire_active_swapchain(target);
+        }
+        target->needs_rebuild = true;
         return false;
     }
-    target->image_count = count;
+    next.image_count = count;
 
+    if (!use_deferred) {
+        for (uint32_t i = 0u; i < count; i++) {
+            VkImageViewCreateInfo vinfo = {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+                .image = next.images[i],
+                .viewType = VK_IMAGE_VIEW_TYPE_2D,
+                .format = next.surface_format.format,
+                .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u },
+            };
+            if (ctx->vk.CreateImageView(ctx->device, &vinfo, NULL, &next.views[i]) != VK_SUCCESS) {
+                destroy_swapchain_bundle(ctx, &next);
+                if (old_swapchain != VK_NULL_HANDLE) {
+                    retire_active_swapchain(target);
+                }
+                target->needs_rebuild = true;
+                return false;
+            }
+            next.views_ready |= (1u << i);
+        }
+    }
+
+    uint32_t pslot_count = ctx->maint1 ? (count + 2u) : count;
+    if (pslot_count > WUI_TK_VK_PRESENT_SLOTS_MAX) {
+        pslot_count = WUI_TK_VK_PRESENT_SLOTS_MAX;
+    }
     VkSemaphoreCreateInfo sinfo = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
-    for (uint32_t i = 0; i < count; i++) {
-        VkImageViewCreateInfo vinfo = {
-            .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-            .image = target->images[i],
-            .viewType = VK_IMAGE_VIEW_TYPE_2D,
-            .format = target->surface_format.format,
-            .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u },
-        };
-        if (ctx->vk.CreateImageView(ctx->device, &vinfo, NULL, &target->views[i]) != VK_SUCCESS ||
-            ctx->vk.CreateSemaphore(ctx->device, &sinfo, NULL, &target->render_complete[i]) != VK_SUCCESS) {
-            wui_tk_vk_target_destroy_swapchain(target);
+    VkFenceCreateInfo finfo = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+    next.present_count = pslot_count;
+    for (uint32_t i = 0u; i < pslot_count; i++) {
+        if (ctx->vk.CreateSemaphore(ctx->device, &sinfo, NULL,
+                                    &next.present_slots[i].render_done) != VK_SUCCESS) {
+            destroy_swapchain_bundle(ctx, &next);
+            if (old_swapchain != VK_NULL_HANDLE) {
+                retire_active_swapchain(target);
+            }
+            target->needs_rebuild = true;
+            return false;
+        }
+        if (ctx->maint1) {
+            if (ctx->vk.CreateFence(ctx->device, &finfo, NULL,
+                                    &next.present_slots[i].fence) != VK_SUCCESS) {
+                destroy_swapchain_bundle(ctx, &next);
+                if (old_swapchain != VK_NULL_HANDLE) {
+                    retire_active_swapchain(target);
+                }
+                target->needs_rebuild = true;
+                return false;
+            }
+        }
+        next.present_slots[i].state = WUI_TK_VK_PSLOT_FREE;
+    }
+
+    uint32_t acq_count = count + (ctx->maint1 ? 2u : 1u);
+    if (acq_count > WUI_TK_VK_ACQUIRE_SEMS_MAX) {
+        acq_count = WUI_TK_VK_ACQUIRE_SEMS_MAX;
+    }
+    next.acquire_count = acq_count;
+    for (uint32_t i = 0u; i < acq_count; i++) {
+        if (ctx->vk.CreateSemaphore(ctx->device, &sinfo, NULL, &next.acquire_sems[i]) != VK_SUCCESS) {
+            destroy_swapchain_bundle(ctx, &next);
+            if (old_swapchain != VK_NULL_HANDLE) {
+                retire_active_swapchain(target);
+            }
+            target->needs_rebuild = true;
             return false;
         }
     }
 
-    uint32_t acq_count = count + 1u;
-    if (acq_count > WUI_TK_VK_SWAPCHAIN_IMAGES_MAX + 2u) {
-        acq_count = WUI_TK_VK_SWAPCHAIN_IMAGES_MAX + 2u;
+    if (old_swapchain != VK_NULL_HANDLE) {
+        retire_active_swapchain(target);
     }
-    for (uint32_t i = 0; i < acq_count; i++) {
-        if (ctx->vk.CreateSemaphore(ctx->device, &sinfo, NULL, &target->acquire_sems[i]) != VK_SUCCESS) {
-            wui_tk_vk_target_destroy_swapchain(target);
-            return false;
-        }
-    }
-    target->acquire_count = acq_count;
-    target->acquire_index = 0u;
+    next.generation = ++target->next_chain_gen;
+    target->sc = next;
     target->needs_rebuild = false;
     return true;
 }
@@ -289,7 +938,8 @@ wui_tk_gpu_target *wui_tk_gpu_target_create(
     target->needs_rebuild = true;
 
     if (desc->width > 0u && desc->height > 0u) {
-        if (!wui_tk_vk_target_ensure_swapchain(target, desc->width, desc->height)) {
+        if (!wui_tk_vk_target_ensure_swapchain(target, desc->width, desc->height,
+                                               desc->allow_tearing, false)) {
             wui_tk_gpu_target_destroy(target);
             return NULL;
         }
@@ -303,14 +953,18 @@ void wui_tk_gpu_target_destroy(wui_tk_gpu_target *target) {
     }
     wui_tk_gpu_context *ctx = target->ctx;
     if (ctx && ctx->device) {
-        if (ctx->submitted_serial > 0u) {
-            (void)wui_tk_gpu_wait_serial(ctx, ctx->submitted_serial, UINT64_MAX);
-        }
-        if (ctx->vk.DeviceWaitIdle) {
-            (void)ctx->vk.DeviceWaitIdle(ctx->device);
+        wui_tk_vk_target_destroy_swapchain(target);
+        if (target->last_serial > 0u) {
+            if (!wui_tk_gpu_wait_serial(ctx, target->last_serial, WUI_TK_VK_FENCE_TIMEOUT_NS)) {
+                fprintf(stderr,
+                        "wui_tk vulkan: target timeline wait timed out during destroy; "
+                        "falling back to device idle\n");
+                if (ctx->vk.DeviceWaitIdle) {
+                    (void)ctx->vk.DeviceWaitIdle(ctx->device);
+                }
+            }
         }
         wui_tk_vk_buffer_destroy(ctx, &target->capture_readback);
-        wui_tk_vk_target_destroy_swapchain(target);
     }
     if (ctx && ctx->instance && target->owns_surface && target->surface &&
         ctx->vk.DestroySurfaceKHR) {
@@ -333,10 +987,14 @@ wui_tk_status wui_tk_gpu_target_resize(
 void wui_tk_gpu_target_extent(
     const wui_tk_gpu_target *target, uint32_t *out_width, uint32_t *out_height) {
     if (out_width) {
-        *out_width = target ? (target->extent.width > 0u ? target->extent.width : target->req_width) : 0u;
+        *out_width = target
+            ? (target->sc.extent.width > 0u ? target->sc.extent.width : target->req_width)
+            : 0u;
     }
     if (out_height) {
-        *out_height = target ? (target->extent.height > 0u ? target->extent.height : target->req_height) : 0u;
+        *out_height = target
+            ? (target->sc.extent.height > 0u ? target->sc.extent.height : target->req_height)
+            : 0u;
     }
 }
 
@@ -351,9 +1009,13 @@ bool wui_tk_gpu_surface_supports_mailbox(const wui_tk_gpu_context *ctx, void *vk
         count == 0u) {
         return false;
     }
-    VkPresentModeKHR *modes = (VkPresentModeKHR *)calloc(count, sizeof(*modes));
-    if (!modes) {
-        return false;
+    VkPresentModeKHR stack_modes[16];
+    VkPresentModeKHR *modes = stack_modes;
+    if (count > 16u) {
+        modes = (VkPresentModeKHR *)calloc(count, sizeof(*modes));
+        if (!modes) {
+            return false;
+        }
     }
     bool has_mailbox = false;
     if (ctx->vk.GetPhysicalDeviceSurfacePresentModesKHR(
@@ -365,6 +1027,8 @@ bool wui_tk_gpu_surface_supports_mailbox(const wui_tk_gpu_context *ctx, void *vk
             }
         }
     }
-    free(modes);
+    if (modes != stack_modes) {
+        free(modes);
+    }
     return has_mailbox;
 }

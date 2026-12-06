@@ -7,6 +7,7 @@
 #define VK_NO_PROTOTYPES
 #endif
 
+#include "render/gpu/vulkan/present_policy.h"
 #include "render/internal/gpu_image_resolve.h"
 #include <vulkan/vulkan.h>
 
@@ -20,6 +21,13 @@
 #define WUI_TK_VK_FRAME_SLOTS 3u
 #define WUI_TK_VK_TEXTURE_ARRAY_COUNT 32u
 #define WUI_TK_VK_SWAPCHAIN_IMAGES_MAX 16u
+#define WUI_TK_VK_ACQUIRE_SEMS_MAX (WUI_TK_VK_SWAPCHAIN_IMAGES_MAX + 2u)
+#define WUI_TK_VK_PRESENT_SLOTS_MAX (WUI_TK_VK_SWAPCHAIN_IMAGES_MAX + 2u)
+#define WUI_TK_VK_RETIRE_MAX 4u
+#define WUI_TK_VK_FENCE_TIMEOUT_NS UINT64_C(1000000000)
+
+WUI_TK_STATIC_ASSERT(WUI_TK_VK_SWAPCHAIN_IMAGES_MAX <= 32u,
+                     "views_ready bitmask must cover WUI_TK_VK_SWAPCHAIN_IMAGES_MAX");
 
 typedef struct wui_tk_vk_fns {
     PFN_vkEnumerateInstanceExtensionProperties EnumerateInstanceExtensionProperties;
@@ -39,6 +47,8 @@ typedef struct wui_tk_vk_fns {
     PFN_vkGetPhysicalDeviceSurfacePresentModesKHR GetPhysicalDeviceSurfacePresentModesKHR;
     PFN_vkGetPhysicalDeviceSurfaceFormatsKHR GetPhysicalDeviceSurfaceFormatsKHR;
     PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR GetPhysicalDeviceSurfaceCapabilitiesKHR;
+    PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR GetPhysicalDeviceSurfaceCapabilities2KHR;
+    PFN_vkGetPhysicalDeviceCalibrateableTimeDomainsKHR GetPhysicalDeviceCalibrateableTimeDomainsKHR;
     PFN_vkDestroySurfaceKHR DestroySurfaceKHR;
 
     PFN_vkDestroyDevice DestroyDevice;
@@ -101,12 +111,24 @@ typedef struct wui_tk_vk_fns {
     PFN_vkDestroySemaphore DestroySemaphore;
     PFN_vkGetSemaphoreCounterValue GetSemaphoreCounterValue;
     PFN_vkWaitSemaphores WaitSemaphores;
+    PFN_vkCreateFence CreateFence;
+    PFN_vkDestroyFence DestroyFence;
+    PFN_vkResetFences ResetFences;
+    PFN_vkGetFenceStatus GetFenceStatus;
+    PFN_vkWaitForFences WaitForFences;
 
     PFN_vkCreateSwapchainKHR CreateSwapchainKHR;
     PFN_vkDestroySwapchainKHR DestroySwapchainKHR;
     PFN_vkGetSwapchainImagesKHR GetSwapchainImagesKHR;
     PFN_vkAcquireNextImageKHR AcquireNextImageKHR;
     PFN_vkQueuePresentKHR QueuePresentKHR;
+    PFN_vkReleaseSwapchainImagesKHR ReleaseSwapchainImagesKHR;
+    PFN_vkGetCalibratedTimestampsKHR GetCalibratedTimestampsKHR;
+    PFN_vkWaitForPresent2KHR WaitForPresent2KHR;
+    PFN_vkSetSwapchainPresentTimingQueueSizeEXT SetSwapchainPresentTimingQueueSizeEXT;
+    PFN_vkGetSwapchainTimingPropertiesEXT GetSwapchainTimingPropertiesEXT;
+    PFN_vkGetSwapchainTimeDomainPropertiesEXT GetSwapchainTimeDomainPropertiesEXT;
+    PFN_vkGetPastPresentationTimingEXT GetPastPresentationTimingEXT;
 } wui_tk_vk_fns;
 
 typedef struct wui_tk_vk_buffer {
@@ -221,29 +243,73 @@ typedef struct wui_tk_vk_offscreen {
     wui_tk_vk_buffer readback;
 } wui_tk_vk_offscreen;
 
+enum {
+    WUI_TK_VK_PSLOT_FREE = 0,
+    WUI_TK_VK_PSLOT_PRESENTED = 1,
+    WUI_TK_VK_PSLOT_SERIAL = 2,
+    WUI_TK_VK_PSLOT_UNUSABLE = 3
+};
+
+typedef struct wui_tk_vk_present_slot {
+    VkSemaphore render_done;
+    VkFence fence;
+    uint64_t gate_serial;
+    uint8_t state;
+} wui_tk_vk_present_slot;
+
+typedef struct wui_tk_vk_swapchain {
+    VkSwapchainKHR swapchain;
+    VkSurfaceFormatKHR surface_format;
+    VkExtent2D extent;
+
+    uint32_t image_count;
+    VkImage images[WUI_TK_VK_SWAPCHAIN_IMAGES_MAX];
+    VkImageView views[WUI_TK_VK_SWAPCHAIN_IMAGES_MAX];
+    uint32_t views_ready;
+
+    uint32_t present_count;
+    wui_tk_vk_present_slot present_slots[WUI_TK_VK_PRESENT_SLOTS_MAX];
+    uint32_t present_cursor;
+
+    uint32_t acquire_count;
+    VkSemaphore acquire_sems[WUI_TK_VK_ACQUIRE_SEMS_MAX];
+    uint64_t acquire_gate_serial[WUI_TK_VK_ACQUIRE_SEMS_MAX];
+    bool acquire_in_flight[WUI_TK_VK_ACQUIRE_SEMS_MAX];
+    uint32_t acquire_cursor;
+
+    uint64_t deferred_release_serial[WUI_TK_VK_SWAPCHAIN_IMAGES_MAX];
+    uint32_t deferred_release_mask;
+
+    /* Highest timeline serial submitted against this swapchain (render and abandon submits). */
+    uint64_t last_serial;
+
+    wui_tk_vk_mode_plan mode_plan;
+    uint32_t current_mode;
+    wui_tk_vk_scaling_caps scaling_caps;
+    bool stretch_scaling;
+    bool deferred_alloc;
+    bool uses_maint1;
+    bool capture_supported;
+    uint64_t generation;
+} wui_tk_vk_swapchain;
+
 struct wui_tk_gpu_target {
     wui_tk_gpu_context *ctx;
     VkSurfaceKHR surface;
     bool owns_surface;
     bool allow_tearing;
     bool needs_rebuild;
-    bool capture_supported;
     uint32_t req_width;
     uint32_t req_height;
 
-    VkSwapchainKHR swapchain;
-    VkSurfaceFormatKHR surface_format;
-    VkPresentModeKHR present_mode;
-    VkExtent2D extent;
+    uint64_t last_serial;
+    /* Timeline serial of the last capture copy into capture_readback if its wait did not finish. */
+    uint64_t capture_last_serial;
+    uint64_t next_chain_gen;
 
-    uint32_t image_count;
-    VkImage images[WUI_TK_VK_SWAPCHAIN_IMAGES_MAX];
-    VkImageView views[WUI_TK_VK_SWAPCHAIN_IMAGES_MAX];
-    VkSemaphore render_complete[WUI_TK_VK_SWAPCHAIN_IMAGES_MAX];
-
-    uint32_t acquire_count;
-    VkSemaphore acquire_sems[WUI_TK_VK_SWAPCHAIN_IMAGES_MAX + 2];
-    uint32_t acquire_index;
+    wui_tk_vk_swapchain sc;
+    wui_tk_vk_swapchain retired[WUI_TK_VK_RETIRE_MAX];
+    uint32_t retire_count;
 
     wui_tk_vk_buffer capture_readback;
 };
@@ -265,6 +331,20 @@ struct wui_tk_gpu_context {
     bool has_surface_ext;
     bool has_swapchain_ext;
     bool has_dual_src_blend;
+    bool caps2;
+    bool surface_maint1;
+    bool surface_maint1_khr;
+    bool surface_maint1_ext;
+    bool maint1;
+    bool present_id2;
+    bool present_wait2;
+    bool timing;
+    bool timing_abs;
+    bool timing_rel;
+    bool calibrated;
+    bool fifo_latest_ready;
+    bool has_swapchain_flags_caps;
+    bool device_lost;
     char description[256];
 
     VkPhysicalDeviceMemoryProperties mem_props;
@@ -335,8 +415,34 @@ void wui_tk_vk_record_image_barrier(wui_tk_gpu_context *ctx, VkCommandBuffer cmd
 
 /* ---- swapchain.c helpers ---- */
 
-bool wui_tk_vk_target_ensure_swapchain(wui_tk_gpu_target *target, uint32_t req_w, uint32_t req_h);
+VkPresentModeKHR wui_tk_vk_mode_to_vk(uint32_t mode);
+bool wui_tk_vk_mode_from_vk(VkPresentModeKHR vk_mode, uint32_t *out_mode);
+bool wui_tk_vk_swapchain_flush_deferred_releases(wui_tk_gpu_target *target, uint64_t completed);
+void wui_tk_vk_target_retire_pass(wui_tk_gpu_target *target);
+bool wui_tk_vk_target_ensure_swapchain(wui_tk_gpu_target *target, uint32_t req_w, uint32_t req_h,
+                                       bool unpaced, bool transaction);
+bool wui_tk_vk_swapchain_ensure_view(wui_tk_gpu_target *target, uint32_t image_index);
 void wui_tk_vk_target_destroy_swapchain(wui_tk_gpu_target *target);
+
+/* ---- present.c helpers ---- */
+
+enum wui_tk_vk_present_status {
+    WUI_TK_VK_PRESENT_SHOWN = 0,
+    WUI_TK_VK_PRESENT_NOT_SHOWN = 1
+};
+
+bool wui_tk_vk_acquire_image(wui_tk_gpu_target *target, uint64_t wait_ns,
+                             uint32_t *out_image_index, uint32_t *out_acq_idx, VkResult *out_vr);
+bool wui_tk_vk_acquire_present_slot(wui_tk_gpu_target *target, uint32_t image_index,
+                                    uint32_t *out_pslot_idx);
+void wui_tk_vk_mark_acquire_consumed(wui_tk_gpu_target *target, uint32_t acq_idx, uint64_t serial);
+void wui_tk_vk_abandon_image(wui_tk_gpu_target *target, uint32_t image_index,
+                             uint32_t acq_idx, uint64_t used_serial);
+void wui_tk_vk_abandon_submitted_image(wui_tk_gpu_target *target, uint32_t image_index,
+                                       uint32_t pslot_idx, uint64_t used_serial);
+enum wui_tk_vk_present_status wui_tk_vk_present(wui_tk_gpu_target *target, uint32_t image_index,
+                                                uint32_t pslot_idx, uint64_t submit_serial,
+                                                bool unpaced, bool transaction);
 
 #ifdef WUI_TK_ENABLE_CELL_GRID
 /* ---- grid_frame.c helpers ---- */

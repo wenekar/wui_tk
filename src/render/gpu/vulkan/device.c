@@ -31,8 +31,10 @@
 #include <windows.h>
 /* Win32 aliases this name, which the Vulkan function table also uses. */
 #undef CreateSemaphore
+#define WUI_TK_VK_HOST_TIME_DOMAIN VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR
 #else
 #include <dlfcn.h>
+#define WUI_TK_VK_HOST_TIME_DOMAIN VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR
 #endif
 
 static void *vk_dlopen(const char **out_soname) {
@@ -166,6 +168,8 @@ static bool load_instance_fns(wui_tk_gpu_context *ctx) {
         VK_SYM_OPT(GetPhysicalDeviceSurfacePresentModesKHR),
         VK_SYM_OPT(GetPhysicalDeviceSurfaceFormatsKHR),
         VK_SYM_OPT(GetPhysicalDeviceSurfaceCapabilitiesKHR),
+        VK_SYM_OPT(GetPhysicalDeviceSurfaceCapabilities2KHR),
+        VK_SYM_OPT(GetPhysicalDeviceCalibrateableTimeDomainsKHR),
         VK_SYM_OPT(DestroySurfaceKHR),
     };
     return resolve_instance_syms(ctx, ctx->instance, syms, sizeof(syms) / sizeof(syms[0]));
@@ -233,22 +237,42 @@ static bool load_device_fns(wui_tk_gpu_context *ctx) {
         VK_SYM_REQ(DestroySemaphore),
         VK_SYM_REQ(GetSemaphoreCounterValue),
         VK_SYM_REQ(WaitSemaphores),
+        VK_SYM_OPT(CreateFence),
+        VK_SYM_OPT(DestroyFence),
+        VK_SYM_OPT(ResetFences),
+        VK_SYM_OPT(GetFenceStatus),
+        VK_SYM_OPT(WaitForFences),
         VK_SYM_OPT(CreateSwapchainKHR),
         VK_SYM_OPT(DestroySwapchainKHR),
         VK_SYM_OPT(GetSwapchainImagesKHR),
         VK_SYM_OPT(AcquireNextImageKHR),
         VK_SYM_OPT(QueuePresentKHR),
+        VK_SYM_OPT(ReleaseSwapchainImagesKHR),
+        VK_SYM_OPT(GetCalibratedTimestampsKHR),
+        VK_SYM_OPT(WaitForPresent2KHR),
+        VK_SYM_OPT(SetSwapchainPresentTimingQueueSizeEXT),
+        VK_SYM_OPT(GetSwapchainTimingPropertiesEXT),
+        VK_SYM_OPT(GetSwapchainTimeDomainPropertiesEXT),
+        VK_SYM_OPT(GetPastPresentationTimingEXT),
     };
     return resolve_device_syms(ctx, syms, sizeof(syms) / sizeof(syms[0]));
 }
 
-static bool has_extension(const VkExtensionProperties *list, uint32_t count, const char *name) {
+static bool find_extension(const VkExtensionProperties *list, uint32_t count,
+                           const char *name, uint32_t *out_spec_version) {
     for (uint32_t i = 0; i < count; i++) {
         if (strcmp(list[i].extensionName, name) == 0) {
+            if (out_spec_version) {
+                *out_spec_version = list[i].specVersion;
+            }
             return true;
         }
     }
     return false;
+}
+
+static bool has_extension(const VkExtensionProperties *list, uint32_t count, const char *name) {
+    return find_extension(list, count, name, NULL);
 }
 
 static bool has_layer(const VkLayerProperties *list, uint32_t count, const char *name) {
@@ -299,7 +323,7 @@ static bool create_owned_instance(wui_tk_gpu_context *ctx, const wui_tk_gpu_desc
     };
 
     uint32_t ext_count = 0;
-    const char *enabled_exts[8];
+    const char *enabled_exts[10];
     uint32_t enabled_ext_count = 0;
 
     if (ctx->vk.EnumerateInstanceExtensionProperties(NULL, &ext_count, NULL) == VK_SUCCESS && ext_count > 0) {
@@ -314,6 +338,21 @@ static bool create_owned_instance(wui_tk_gpu_context *ctx, const wui_tk_gpu_desc
                     if (strcmp(surface_exts[i], VK_KHR_SURFACE_EXTENSION_NAME) == 0) {
                         ctx->has_surface_ext = true;
                     }
+                }
+            }
+            if (ctx->has_surface_ext &&
+                has_extension(exts, ext_count, VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME)) {
+                enabled_exts[enabled_ext_count++] = VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME;
+                ctx->caps2 = true;
+                if (has_extension(exts, ext_count, VK_KHR_SURFACE_MAINTENANCE_1_EXTENSION_NAME)) {
+                    enabled_exts[enabled_ext_count++] = VK_KHR_SURFACE_MAINTENANCE_1_EXTENSION_NAME;
+                    ctx->surface_maint1_khr = true;
+                    ctx->surface_maint1 = true;
+                }
+                if (has_extension(exts, ext_count, VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME)) {
+                    enabled_exts[enabled_ext_count++] = VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME;
+                    ctx->surface_maint1_ext = true;
+                    ctx->surface_maint1 = true;
                 }
             }
         }
@@ -357,7 +396,16 @@ static bool create_owned_instance(wui_tk_gpu_context *ctx, const wui_tk_gpu_desc
         return false;
     }
     ctx->owns_instance = true;
-    return load_instance_fns(ctx);
+    if (!load_instance_fns(ctx)) {
+        return false;
+    }
+    if (!ctx->vk.GetPhysicalDeviceSurfaceCapabilities2KHR) {
+        ctx->caps2 = false;
+        ctx->surface_maint1 = false;
+        ctx->surface_maint1_khr = false;
+        ctx->surface_maint1_ext = false;
+    }
+    return true;
 }
 
 typedef struct pd_candidate {
@@ -367,9 +415,55 @@ typedef struct pd_candidate {
     bool has_swapchain;
     bool has_demote;
     bool has_dual_src_blend;
+    bool has_maint1;
+    bool maint1_is_khr;
+    bool has_present_id2;
+    bool has_present_wait2;
+    bool has_calibrated;
+    bool calibrated_is_khr;
+    bool has_timing;
+    bool has_timing_abs;
+    bool has_timing_rel;
+    bool has_fifo_latest_ready;
+    bool fifo_latest_ready_is_khr;
+    bool has_swapchain_flags_caps;
+    PFN_vkGetPhysicalDeviceCalibrateableTimeDomainsKHR cal_domains_fn;
     int score;
     char name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
 } pd_candidate;
+
+static bool probe_calibrateable_host_domain(
+    VkPhysicalDevice pd,
+    PFN_vkGetPhysicalDeviceCalibrateableTimeDomainsKHR fn) {
+    if (!fn) {
+        return false;
+    }
+    uint32_t count = 0u;
+    if (fn(pd, &count, NULL) != VK_SUCCESS || count == 0u) {
+        return false;
+    }
+    VkTimeDomainKHR stack_domains[16];
+    VkTimeDomainKHR *domains = stack_domains;
+    if (count > 16u) {
+        domains = (VkTimeDomainKHR *)calloc(count, sizeof(*domains));
+        if (!domains) {
+            return false;
+        }
+    }
+    bool found = false;
+    if (fn(pd, &count, domains) == VK_SUCCESS) {
+        for (uint32_t i = 0u; i < count; i++) {
+            if (domains[i] == WUI_TK_VK_HOST_TIME_DOMAIN) {
+                found = true;
+                break;
+            }
+        }
+    }
+    if (domains != stack_domains) {
+        free(domains);
+    }
+    return found;
+}
 
 static bool evaluate_physical_device(wui_tk_gpu_context *ctx, VkPhysicalDevice pd,
                                      const wui_tk_gpu_desc *desc, pd_candidate *out) {
@@ -385,22 +479,6 @@ static bool evaluate_physical_device(wui_tk_gpu_context *ctx, VkPhysicalDevice p
     }
     if (!wui_tk_str_is_empty(desc->preferred_device_name) &&
         !str_contains_ascii_ci(props.deviceName, desc->preferred_device_name)) {
-        return false;
-    }
-
-    VkPhysicalDeviceVulkan13Features v13 = {
-        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
-    };
-    VkPhysicalDeviceVulkan12Features v12 = {
-        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
-        .pNext = &v13,
-    };
-    VkPhysicalDeviceFeatures2 features = {
-        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
-        .pNext = &v12,
-    };
-    ctx->vk.GetPhysicalDeviceFeatures2(pd, &features);
-    if (!v12.timelineSemaphore || !v13.synchronization2 || !v13.dynamicRendering) {
         return false;
     }
 
@@ -427,6 +505,17 @@ static bool evaluate_physical_device(wui_tk_gpu_context *ctx, VkPhysicalDevice p
     }
 
     bool has_swap = false;
+    bool ext_maint1_khr = false;
+    bool ext_maint1_ext = false;
+    bool ext_pid2 = false;
+    bool ext_pwait2 = false;
+    bool ext_cal_khr = false;
+    bool ext_cal_ext = false;
+    bool ext_timing_r3 = false;
+    bool ext_flr_khr = false;
+    bool ext_flr_ext = false;
+    bool ext_swapchain_flags = false;
+
     uint32_t ext_count = 0;
     ctx->vk.EnumerateDeviceExtensionProperties(pd, NULL, &ext_count, NULL);
     if (ext_count > 0) {
@@ -434,10 +523,127 @@ static bool evaluate_physical_device(wui_tk_gpu_context *ctx, VkPhysicalDevice p
         if (exts) {
             if (ctx->vk.EnumerateDeviceExtensionProperties(pd, NULL, &ext_count, exts) == VK_SUCCESS) {
                 has_swap = has_extension(exts, ext_count, VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+                if (has_swap && ctx->surface_maint1) {
+                    if (ctx->surface_maint1_khr) {
+                        ext_maint1_khr = has_extension(
+                            exts, ext_count, VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME);
+                    }
+                    if (!ext_maint1_khr && ctx->surface_maint1_ext) {
+                        ext_maint1_ext = has_extension(
+                            exts, ext_count, VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME);
+                    }
+                }
+                if (has_swap && ctx->caps2) {
+                    ext_pid2 = has_extension(exts, ext_count, VK_KHR_PRESENT_ID_2_EXTENSION_NAME);
+                    if (ext_pid2) {
+                        ext_pwait2 = has_extension(
+                            exts, ext_count, VK_KHR_PRESENT_WAIT_2_EXTENSION_NAME);
+                    }
+                }
+                ext_cal_khr = has_extension(
+                    exts, ext_count, VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
+                if (!ext_cal_khr) {
+                    ext_cal_ext = has_extension(
+                        exts, ext_count, VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
+                }
+                uint32_t timing_ver = 0u;
+                if (has_swap && ctx->caps2 && ext_pid2 && ext_cal_khr &&
+                    find_extension(exts, ext_count, VK_EXT_PRESENT_TIMING_EXTENSION_NAME,
+                                   &timing_ver) &&
+                    timing_ver >= 3u) {
+                    ext_timing_r3 = true;
+                }
+                if (has_swap) {
+                    ext_flr_khr = has_extension(
+                        exts, ext_count, VK_KHR_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME);
+                    if (!ext_flr_khr) {
+                        ext_flr_ext = has_extension(
+                            exts, ext_count, VK_EXT_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME);
+                    }
+                    ext_swapchain_flags = has_extension(
+                        exts, ext_count, VK_EXT_MULTISAMPLED_RENDER_TO_SWAPCHAIN_EXTENSION_NAME);
+                }
             }
             free(exts);
         }
     }
+
+    /* Chain only feature structs for extensions this physical device advertises. */
+    VkPhysicalDeviceSwapchainMaintenance1FeaturesKHR maint1_feat = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_KHR,
+    };
+    VkPhysicalDevicePresentId2FeaturesKHR pid2_feat = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_2_FEATURES_KHR,
+    };
+    VkPhysicalDevicePresentWait2FeaturesKHR pwait2_feat = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_2_FEATURES_KHR,
+    };
+    VkPhysicalDevicePresentTimingFeaturesEXT timing_feat = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_TIMING_FEATURES_EXT,
+    };
+    VkPhysicalDevicePresentModeFifoLatestReadyFeaturesKHR flr_feat = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_MODE_FIFO_LATEST_READY_FEATURES_KHR,
+    };
+    VkPhysicalDeviceVulkan13Features v13 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+    };
+    VkPhysicalDeviceVulkan12Features v12 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+        .pNext = &v13,
+    };
+    VkPhysicalDeviceFeatures2 features = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+        .pNext = &v12,
+    };
+
+    void **tail = &v13.pNext;
+    if (ext_maint1_khr || ext_maint1_ext) {
+        *tail = &maint1_feat;
+        tail = &maint1_feat.pNext;
+    }
+    if (ext_pid2) {
+        *tail = &pid2_feat;
+        tail = &pid2_feat.pNext;
+    }
+    if (ext_pwait2) {
+        *tail = &pwait2_feat;
+        tail = &pwait2_feat.pNext;
+    }
+    if (ext_timing_r3) {
+        *tail = &timing_feat;
+        tail = &timing_feat.pNext;
+    }
+    if (ext_flr_khr || ext_flr_ext) {
+        *tail = &flr_feat;
+        tail = &flr_feat.pNext;
+    }
+
+    ctx->vk.GetPhysicalDeviceFeatures2(pd, &features);
+    if (!v12.timelineSemaphore || !v13.synchronization2 || !v13.dynamicRendering) {
+        return false;
+    }
+
+    PFN_vkGetPhysicalDeviceCalibrateableTimeDomainsKHR cal_domains_fn = NULL;
+    bool has_calibrated = false;
+    if (ext_cal_khr || ext_cal_ext) {
+        const char *sym = ext_cal_khr
+            ? "vkGetPhysicalDeviceCalibrateableTimeDomainsKHR"
+            : "vkGetPhysicalDeviceCalibrateableTimeDomainsEXT";
+        cal_domains_fn = (PFN_vkGetPhysicalDeviceCalibrateableTimeDomainsKHR)
+            ctx->get_instance_proc_addr(ctx->instance, sym);
+        has_calibrated = probe_calibrateable_host_domain(pd, cal_domains_fn);
+    }
+
+    bool has_maint1 = (ext_maint1_khr || ext_maint1_ext) &&
+                      maint1_feat.swapchainMaintenance1 == VK_TRUE;
+    bool has_present_id2 = ext_pid2 && pid2_feat.presentId2 == VK_TRUE;
+    bool has_present_wait2 = has_present_id2 && ext_pwait2 && pwait2_feat.presentWait2 == VK_TRUE;
+    bool has_timing = has_present_id2 && has_calibrated && ext_cal_khr && ext_timing_r3 &&
+                      timing_feat.presentTiming == VK_TRUE;
+    bool has_timing_abs = has_timing && timing_feat.presentAtAbsoluteTime == VK_TRUE;
+    bool has_timing_rel = has_timing && timing_feat.presentAtRelativeTime == VK_TRUE;
+    bool has_flr = (ext_flr_khr || ext_flr_ext) &&
+                   flr_feat.presentModeFifoLatestReady == VK_TRUE;
 
     int score = 0;
     if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
@@ -459,6 +665,19 @@ static bool evaluate_physical_device(wui_tk_gpu_context *ctx, VkPhysicalDevice p
     out->has_swapchain = has_swap;
     out->has_demote = v13.shaderDemoteToHelperInvocation == VK_TRUE;
     out->has_dual_src_blend = features.features.dualSrcBlend == VK_TRUE;
+    out->has_maint1 = has_maint1;
+    out->maint1_is_khr = ext_maint1_khr;
+    out->has_present_id2 = has_present_id2;
+    out->has_present_wait2 = has_present_wait2;
+    out->has_calibrated = has_calibrated;
+    out->calibrated_is_khr = ext_cal_khr;
+    out->has_timing = has_timing;
+    out->has_timing_abs = has_timing_abs;
+    out->has_timing_rel = has_timing_rel;
+    out->has_fifo_latest_ready = has_flr;
+    out->fifo_latest_ready_is_khr = ext_flr_khr;
+    out->has_swapchain_flags_caps = ext_swapchain_flags;
+    out->cal_domains_fn = has_calibrated ? cal_domains_fn : NULL;
     out->score = score;
     memcpy(out->name, props.deviceName, sizeof(out->name));
     out->name[sizeof(out->name) - 1] = '\0';
@@ -532,6 +751,28 @@ static bool create_owned_device(wui_tk_gpu_context *ctx, const wui_tk_gpu_desc *
         .pQueuePriorities = &priority,
     };
 
+    VkPhysicalDeviceSwapchainMaintenance1FeaturesKHR maint1_feat = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_KHR,
+        .swapchainMaintenance1 = VK_TRUE,
+    };
+    VkPhysicalDevicePresentId2FeaturesKHR pid2_feat = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_2_FEATURES_KHR,
+        .presentId2 = VK_TRUE,
+    };
+    VkPhysicalDevicePresentWait2FeaturesKHR pwait2_feat = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_2_FEATURES_KHR,
+        .presentWait2 = VK_TRUE,
+    };
+    VkPhysicalDevicePresentTimingFeaturesEXT timing_feat = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_TIMING_FEATURES_EXT,
+        .presentTiming = VK_TRUE,
+        .presentAtAbsoluteTime = best.has_timing_abs ? VK_TRUE : VK_FALSE,
+        .presentAtRelativeTime = best.has_timing_rel ? VK_TRUE : VK_FALSE,
+    };
+    VkPhysicalDevicePresentModeFifoLatestReadyFeaturesKHR flr_feat = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_MODE_FIFO_LATEST_READY_FEATURES_KHR,
+        .presentModeFifoLatestReady = VK_TRUE,
+    };
     VkPhysicalDeviceVulkan13Features v13 = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
         .synchronization2 = VK_TRUE,
@@ -549,14 +790,55 @@ static bool create_owned_device(wui_tk_gpu_context *ctx, const wui_tk_gpu_desc *
     };
     enabled_features.features.dualSrcBlend = best.has_dual_src_blend ? VK_TRUE : VK_FALSE;
 
-    const char *exts[1] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME };
+    const char *exts[7];
+    uint32_t ext_count = 0u;
+    void **tail = &v13.pNext;
+
+    if (best.has_swapchain) {
+        exts[ext_count++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
+    }
+    if (best.has_maint1) {
+        exts[ext_count++] = best.maint1_is_khr
+            ? VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME
+            : VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME;
+        *tail = &maint1_feat;
+        tail = &maint1_feat.pNext;
+    }
+    if (best.has_present_id2) {
+        exts[ext_count++] = VK_KHR_PRESENT_ID_2_EXTENSION_NAME;
+        *tail = &pid2_feat;
+        tail = &pid2_feat.pNext;
+    }
+    if (best.has_present_wait2) {
+        exts[ext_count++] = VK_KHR_PRESENT_WAIT_2_EXTENSION_NAME;
+        *tail = &pwait2_feat;
+        tail = &pwait2_feat.pNext;
+    }
+    if (best.has_calibrated) {
+        exts[ext_count++] = best.calibrated_is_khr
+            ? VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME
+            : VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME;
+    }
+    if (best.has_timing) {
+        exts[ext_count++] = VK_EXT_PRESENT_TIMING_EXTENSION_NAME;
+        *tail = &timing_feat;
+        tail = &timing_feat.pNext;
+    }
+    if (best.has_fifo_latest_ready) {
+        exts[ext_count++] = best.fifo_latest_ready_is_khr
+            ? VK_KHR_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME
+            : VK_EXT_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME;
+        *tail = &flr_feat;
+        tail = &flr_feat.pNext;
+    }
+
     VkDeviceCreateInfo dinfo = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
         .pNext = &enabled_features,
         .queueCreateInfoCount = 1,
         .pQueueCreateInfos = &qinfo,
-        .enabledExtensionCount = best.has_swapchain ? 1u : 0u,
-        .ppEnabledExtensionNames = best.has_swapchain ? exts : NULL,
+        .enabledExtensionCount = ext_count,
+        .ppEnabledExtensionNames = ext_count > 0u ? exts : NULL,
     };
     if (ctx->vk.CreateDevice(ctx->physical_device, &dinfo, NULL, &ctx->device) != VK_SUCCESS) {
         return false;
@@ -571,6 +853,58 @@ static bool create_owned_device(wui_tk_gpu_context *ctx, const wui_tk_gpu_desc *
         ctx->device = VK_NULL_HANDLE;
         return false;
     }
+
+    /* Resolve EXT entry points into the canonical KHR slots when only EXT was enabled. */
+    if (best.has_maint1) {
+        if (!best.maint1_is_khr) {
+            ctx->vk.ReleaseSwapchainImagesKHR = (PFN_vkReleaseSwapchainImagesKHR)
+                ctx->vk.GetDeviceProcAddr(ctx->device, "vkReleaseSwapchainImagesEXT");
+        }
+    } else {
+        ctx->vk.ReleaseSwapchainImagesKHR = NULL;
+    }
+    if (best.has_calibrated) {
+        ctx->vk.GetPhysicalDeviceCalibrateableTimeDomainsKHR = best.cal_domains_fn;
+        if (!best.calibrated_is_khr) {
+            ctx->vk.GetCalibratedTimestampsKHR = (PFN_vkGetCalibratedTimestampsKHR)
+                ctx->vk.GetDeviceProcAddr(ctx->device, "vkGetCalibratedTimestampsEXT");
+        }
+    } else {
+        ctx->vk.GetCalibratedTimestampsKHR = NULL;
+    }
+    if (!best.has_present_wait2) {
+        ctx->vk.WaitForPresent2KHR = NULL;
+    }
+    if (!best.has_timing) {
+        ctx->vk.SetSwapchainPresentTimingQueueSizeEXT = NULL;
+        ctx->vk.GetSwapchainTimingPropertiesEXT = NULL;
+        ctx->vk.GetSwapchainTimeDomainPropertiesEXT = NULL;
+        ctx->vk.GetPastPresentationTimingEXT = NULL;
+    }
+
+    ctx->maint1 = best.has_maint1 && ctx->caps2 && ctx->surface_maint1 &&
+                  ctx->vk.GetPhysicalDeviceSurfaceCapabilities2KHR != NULL &&
+                  ctx->vk.CreateFence != NULL && ctx->vk.DestroyFence != NULL &&
+                  ctx->vk.ResetFences != NULL && ctx->vk.GetFenceStatus != NULL &&
+                  ctx->vk.WaitForFences != NULL && ctx->vk.ReleaseSwapchainImagesKHR != NULL;
+    ctx->calibrated = best.has_calibrated &&
+                      ctx->vk.GetPhysicalDeviceCalibrateableTimeDomainsKHR != NULL &&
+                      ctx->vk.GetCalibratedTimestampsKHR != NULL;
+    ctx->present_id2 = best.has_present_id2 && ctx->caps2 &&
+                       ctx->vk.GetPhysicalDeviceSurfaceCapabilities2KHR != NULL;
+    ctx->present_wait2 = best.has_present_wait2 && ctx->present_id2 &&
+                         ctx->vk.WaitForPresent2KHR != NULL;
+    ctx->timing = best.has_timing && ctx->present_id2 && ctx->calibrated &&
+                  best.calibrated_is_khr &&
+                  ctx->vk.SetSwapchainPresentTimingQueueSizeEXT != NULL &&
+                  ctx->vk.GetSwapchainTimingPropertiesEXT != NULL &&
+                  ctx->vk.GetSwapchainTimeDomainPropertiesEXT != NULL &&
+                  ctx->vk.GetPastPresentationTimingEXT != NULL;
+    ctx->timing_abs = ctx->timing && best.has_timing_abs;
+    ctx->timing_rel = ctx->timing && best.has_timing_rel;
+    ctx->fifo_latest_ready = best.has_fifo_latest_ready;
+    ctx->has_swapchain_flags_caps = best.has_swapchain_flags_caps;
+
     ctx->vk.GetDeviceQueue(ctx->device, ctx->graphics_queue_family, 0, &ctx->graphics_queue);
     return true;
 }
@@ -582,6 +916,22 @@ static bool adopt_borrowed_device(wui_tk_gpu_context *ctx, const wui_tk_gpu_desc
     ctx->owns_device = false;
     ctx->has_swapchain_ext = true;
     ctx->has_dual_src_blend = false;
+
+    /* Borrowed devices use the legacy swapchain path because wui_tk cannot inspect which
+     * extensions or features the embedder enabled on the device. */
+    ctx->caps2 = false;
+    ctx->surface_maint1 = false;
+    ctx->surface_maint1_khr = false;
+    ctx->surface_maint1_ext = false;
+    ctx->maint1 = false;
+    ctx->present_id2 = false;
+    ctx->present_wait2 = false;
+    ctx->timing = false;
+    ctx->timing_abs = false;
+    ctx->timing_rel = false;
+    ctx->calibrated = false;
+    ctx->fifo_latest_ready = false;
+    ctx->has_swapchain_flags_caps = false;
 
     if ((desc->flags & WUI_TK_GPU_FLAG_BORROWED_DUAL_SRC_BLEND) != 0u &&
         ctx->physical_device && ctx->vk.GetPhysicalDeviceFeatures2) {
@@ -595,6 +945,13 @@ static bool adopt_borrowed_device(wui_tk_gpu_context *ctx, const wui_tk_gpu_desc
     if (!load_device_fns(ctx)) {
         return false;
     }
+    ctx->vk.ReleaseSwapchainImagesKHR = NULL;
+    ctx->vk.GetCalibratedTimestampsKHR = NULL;
+    ctx->vk.WaitForPresent2KHR = NULL;
+    ctx->vk.SetSwapchainPresentTimingQueueSizeEXT = NULL;
+    ctx->vk.GetSwapchainTimingPropertiesEXT = NULL;
+    ctx->vk.GetSwapchainTimeDomainPropertiesEXT = NULL;
+    ctx->vk.GetPastPresentationTimingEXT = NULL;
     if (desc->vk_graphics_queue) {
         ctx->graphics_queue = (VkQueue)desc->vk_graphics_queue;
     } else {
