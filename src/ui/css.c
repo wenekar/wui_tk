@@ -705,6 +705,8 @@ typedef enum prop_kind {
     P_FONT_STYLE,
     P_LINE_HEIGHT,
     P_OVERFLOW,
+    P_OVERFLOW_X,
+    P_OVERFLOW_Y,
     P_POSITION,
     P_INT,
     P_PAD_EDGE,
@@ -784,7 +786,9 @@ static const prop_info props[] = {
     PROP_HAS("font-weight",  P_FONT_WEIGHT, font_weight, WUI_TK_CSS_HAS_FONT_WEIGHT),
     PROP_ENUM("font-style",  P_FONT_STYLE,  WUI_TK_CSS_HAS_FONT_STYLE),
     PROP_HAS("line-height",  P_LINE_HEIGHT, line_height, WUI_TK_CSS_HAS_LINE_HEIGHT),
-    PROP_ENUM("overflow",    P_OVERFLOW,    WUI_TK_CSS_HAS_OVERFLOW),
+    PROP_ENUM("overflow",    P_OVERFLOW,    0u),
+    PROP_ENUM("overflow-x",  P_OVERFLOW_X,  WUI_TK_CSS_HAS_OVERFLOW_X),
+    PROP_ENUM("overflow-y",  P_OVERFLOW_Y,  WUI_TK_CSS_HAS_OVERFLOW_Y),
     PROP_ENUM("position",    P_POSITION,    WUI_TK_CSS_HAS_POSITION),
     PROP_HAS("z-index",      P_INT,         z_index,     WUI_TK_CSS_HAS_Z_INDEX),
     PROP_EDGE("padding-top",    P_PAD_EDGE,    padding, 0),
@@ -849,6 +853,51 @@ static bool parse_duration_ms(const char *val, float *out) {
     }
     *out = f;
     return true;
+}
+
+static bool parse_overflow_keyword(const char *val, size_t len, uint8_t *out) {
+    static const struct { const char *name; uint8_t val; } map[] = {
+        { "visible", WUI_TK_CSS_OVERFLOW_VISIBLE },
+        { "hidden", WUI_TK_CSS_OVERFLOW_HIDDEN },
+        { "clip", WUI_TK_CSS_OVERFLOW_CLIP },
+        { "scroll", WUI_TK_CSS_OVERFLOW_SCROLL },
+        { "auto", WUI_TK_CSS_OVERFLOW_AUTO }
+    };
+    for (size_t k = 0u; k < sizeof(map) / sizeof(map[0]); k++) {
+        if (strlen(map[k].name) == len && strncmp(val, map[k].name, len) == 0) {
+            *out = map[k].val;
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Parses one overflow keyword, or two when pair is true, into x and y. A single keyword sets
+   both axes. */
+static bool parse_overflow_pair(const char *val, bool pair, uint8_t *x, uint8_t *y) {
+    const char *words[2] = { NULL, NULL };
+    size_t lens[2] = { 0u, 0u };
+    size_t count = 0u;
+    const char *p = val;
+    while (*p) {
+        while (isspace((unsigned char)*p)) p++;
+        if (!*p) {
+            break;
+        }
+        const char *start = p;
+        while (*p && !isspace((unsigned char)*p)) p++;
+        if (count == (pair ? 2u : 1u)) {
+            return false;
+        }
+        words[count] = start;
+        lens[count] = (size_t)(p - start);
+        count++;
+    }
+    if (count == 0u || !parse_overflow_keyword(words[0], lens[0], x)) {
+        return false;
+    }
+    *y = *x;
+    return count == 1u || parse_overflow_keyword(words[1], lens[1], y);
 }
 
 static css_decl_result apply_prop_at(css_rule *r, size_t idx, const char *val) {
@@ -1069,14 +1118,38 @@ static css_decl_result apply_prop_at(css_rule *r, size_t idx, const char *val) {
         r->style.line_height = v;
         break;
     }
-    case P_OVERFLOW:
-        if (!strcmp(val, "visible")) r->style.overflow = WUI_TK_CSS_OVERFLOW_VISIBLE;
-        else if (!strcmp(val, "hidden")) r->style.overflow = WUI_TK_CSS_OVERFLOW_HIDDEN;
-        else if (!strcmp(val, "clip")) r->style.overflow = WUI_TK_CSS_OVERFLOW_CLIP;
-        else if (!strcmp(val, "scroll")) r->style.overflow = WUI_TK_CSS_OVERFLOW_SCROLL;
-        else if (!strcmp(val, "auto")) r->style.overflow = WUI_TK_CSS_OVERFLOW_AUTO;
-        else return CSS_DECL_INVALID;
+    case P_OVERFLOW: {
+        uint8_t x = 0u;
+        uint8_t y = 0u;
+        if (!parse_overflow_pair(val, true, &x, &y)) {
+            return CSS_DECL_INVALID;
+        }
+        r->style.overflow_x = x;
+        r->style.overflow_y = y;
+        r->style.has_flags |= WUI_TK_CSS_HAS_OVERFLOW_X | WUI_TK_CSS_HAS_OVERFLOW_Y;
+        /* The cascade copies the two axes through the longhand bits. The shorthand also keeps
+           its own bit so that a later overflow declaration in the rule drops an earlier
+           deferred var() value. */
+        int x_idx = find_prop_idx("overflow-x");
+        int y_idx = find_prop_idx("overflow-y");
+        if (x_idx >= 0) r->set_mask |= UINT64_C(1) << (unsigned)x_idx;
+        if (y_idx >= 0) r->set_mask |= UINT64_C(1) << (unsigned)y_idx;
         break;
+    }
+    case P_OVERFLOW_X:
+    case P_OVERFLOW_Y: {
+        uint8_t v = 0u;
+        uint8_t unused = 0u;
+        if (!parse_overflow_pair(val, false, &v, &unused)) {
+            return CSS_DECL_INVALID;
+        }
+        if (p->kind == P_OVERFLOW_X) {
+            r->style.overflow_x = v;
+        } else {
+            r->style.overflow_y = v;
+        }
+        break;
+    }
     case P_POSITION:
         if (!strcmp(val, "static")) r->style.position = WUI_TK_CSS_POSITION_STATIC;
         else if (!strcmp(val, "relative")) r->style.position = WUI_TK_CSS_POSITION_RELATIVE;
@@ -2493,6 +2566,10 @@ wui_tk_status wui_tk_css_from_palette(
         "  --success: #%02X%02X%02X;\n"
         "  --warning: #%02X%02X%02X;\n"
         "  --danger: #%02X%02X%02X;\n"
+        "  --scrollbar-thumb: var(--text-muted);\n"
+        "  --scrollbar-thumb-hover: var(--text-secondary);\n"
+        "  --scrollbar-thumb-active: var(--accent);\n"
+        "  --scrollbar-track-hover: color-mix(in srgb, var(--text-muted) 15%%, transparent);\n"
         "  --frame-height: %.1fpx;\n"
         "  --frame-radius: %.1fpx;\n"
         "  --pad-x: %.1fpx;\n"
@@ -2688,7 +2765,9 @@ static void apply_rule_props(const css_rule *r, wui_tk_css_style *out) {
         case P_WRAP: out->flex_wrap = r->style.flex_wrap; break;
         case P_ALIGN_SELF: out->align_self = r->style.align_self; break;
         case P_FONT_STYLE: out->font_style = r->style.font_style; break;
-        case P_OVERFLOW: out->overflow = r->style.overflow; break;
+        case P_OVERFLOW: break;
+        case P_OVERFLOW_X: out->overflow_x = r->style.overflow_x; break;
+        case P_OVERFLOW_Y: out->overflow_y = r->style.overflow_y; break;
         case P_POSITION: out->position = r->style.position; break;
         case P_FONT_WEIGHT: out->font_weight = r->style.font_weight; break;
         case P_INT: out->z_index = r->style.z_index; break;
@@ -3033,7 +3112,8 @@ bool wui_tk_css_style_layout_eq(const wui_tk_css_style *a, const wui_tk_css_styl
         WUI_TK_CSS_HAS_FLEX_GROW |
         WUI_TK_CSS_HAS_FLEX_SHRINK |
         WUI_TK_CSS_HAS_ALIGN_SELF |
-        WUI_TK_CSS_HAS_OVERFLOW |
+        WUI_TK_CSS_HAS_OVERFLOW_X |
+        WUI_TK_CSS_HAS_OVERFLOW_Y |
         WUI_TK_CSS_HAS_POSITION;
     return (a->has_flags & layout_mask) == (b->has_flags & layout_mask) &&
            a->flex_direction == b->flex_direction &&
@@ -3042,7 +3122,8 @@ bool wui_tk_css_style_layout_eq(const wui_tk_css_style *a, const wui_tk_css_styl
            a->flex_wrap == b->flex_wrap &&
            a->align_self == b->align_self &&
            a->position == b->position &&
-           a->overflow == b->overflow &&
+           a->overflow_x == b->overflow_x &&
+           a->overflow_y == b->overflow_y &&
            fabsf(a->flex_grow - b->flex_grow) < 1e-6f &&
            fabsf(a->flex_shrink - b->flex_shrink) < 1e-6f;
 }

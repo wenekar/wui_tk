@@ -73,7 +73,7 @@ Call `wui_tk_surface_tick()` to advance animations and timers, then call `wui_tk
 
 ## Actions
 
-A `wui_tk_action` contains a kind (`wui_tk_action_kind`), an integer action ID (`id`), an item index (`index`), an extra integer argument (`arg`), and a surface position (`pos`). Buttons, toggles, icons, and links emit `WUI_TK_ACTION_ACTIVATE`. Inputs and sliders emit `WUI_TK_ACTION_CHANGE`. Menus and command palettes emit `WUI_TK_ACTION_ACTIVATE` and `WUI_TK_ACTION_CLOSE`, and menus emit `WUI_TK_ACTION_HIGHLIGHT` for item previews. Dropdowns emit `WUI_TK_ACTION_CHANGE` with the selected item index. Inputs emit `WUI_TK_ACTION_MENU` when a context menu is requested.
+A `wui_tk_action` contains a kind (`wui_tk_action_kind`), an integer action ID (`id`), an item index (`index`), an extra integer argument (`arg`), and a surface position (`pos`). Buttons, toggles, icons, and links emit `WUI_TK_ACTION_ACTIVATE`. Inputs and sliders emit `WUI_TK_ACTION_CHANGE`. Menus and command palettes emit `WUI_TK_ACTION_ACTIVATE` and `WUI_TK_ACTION_CLOSE`, and menus emit `WUI_TK_ACTION_HIGHLIGHT` for item previews. Dropdowns emit `WUI_TK_ACTION_CHANGE` with the selected item index. Inputs emit `WUI_TK_ACTION_MENU` when a context menu is requested. A scroll container emits `WUI_TK_ACTION_SCROLL` when user input moves its scroll offset; see [Scrolling](#scrolling).
 
 Attach an action handler to any widget with `wui_tk_widget_set_action_handler()`. Each action starts at its source control and bubbles upward through ancestors until a handler returns `true`. A single root handler can process actions for every control on a screen, and the handler remains attached if the widget moves to another surface. Controls constructed directly can also attach typed callbacks with `wui_tk_button_on_click()`, `wui_tk_input_on_change()`, and `wui_tk_checkbox_on_toggle()`, which install a widget-level action handler that invokes the typed callback on the UI thread.
 
@@ -96,7 +96,7 @@ Use `wui_tk_widget_set_class()` to replace application CSS classes while preserv
 | Command palette | `context-menu command-palette` |
 | Tab bar and tab preview | Tags `tab-bar` and `tab-preview` |
 
-Replacing list items keeps the selected item if its key or label remains selectable. Replacing dropdown choices keeps the selected value if it remains present. Use `wui_tk_list_splice()` or `wui_tk_dropdown_splice()` to insert, delete, or replace a range. The toolkit copies the incoming items. An open dropdown retains its search and scroll offset while choices change. A scrollview clamps an offset that exceeds the new content bounds.
+Replacing list items keeps the selected item if its key or label remains selectable. Replacing dropdown choices keeps the selected value if it remains present. Use `wui_tk_list_splice()` or `wui_tk_dropdown_splice()` to insert, delete, or replace a range. The toolkit copies the incoming items. An open dropdown retains its search and scroll offset while choices change. A scrollview and a CSS scroll container clamp an offset that exceeds the new content bounds.
 
 ## Buttons
 
@@ -136,23 +136,84 @@ A checkbox, radio button, or switch (`wui_tk_toggle`) paints its CSS `background
 
 ## Composition
 
-All widgets share the child attachment functions `wui_tk_widget_add_child()`, `wui_tk_widget_add_children()`, `wui_tk_widget_insert_child()`, and `wui_tk_widget_remove_child()`. A `wui_tk_scrollview` enforces `child_limit = 2` (one content child plus its internal scrollbar); attaching a second content child fails and leaves the existing content child unchanged. Updating items in a `wui_tk_list` with `wui_tk_list_set_items()` preserves parent attachments and event or action handlers. A `wui_tk_dropdown` copies its `wui_tk_dropdown_item` entries via `wui_tk_dropdown_set_items()` and opens a searchable popup on the surface overlay layer (`wui_tk_surface_add_overlay()`), allowing the popup to extend outside clipping scrollviews. The popup tracks its anchor when layout changes and closes automatically if a clipping ancestor scrolls the anchor out of sight. `wui_tk_dropdown_set_value()` returns `WUI_TK_ERR_NOT_FOUND` for an unknown value or `WUI_TK_ERR_OUT_OF_MEMORY` if the caption cannot be updated. The previous selection survives failure. Scrollviews provide an optional draggable scrollbar track (`wui_tk_scrollview_set_scrollbar()`) and scroll focused descendants into view via `wui_tk_widget_ops.reveal`.
+All widgets share the child attachment functions `wui_tk_widget_add_child()`, `wui_tk_widget_add_children()`, `wui_tk_widget_insert_child()`, and `wui_tk_widget_remove_child()`. A `wui_tk_scrollview` enforces `child_limit = 2` (one content child plus its internal scrollbar); attaching a second content child fails and leaves the existing content child unchanged. Updating items in a `wui_tk_list` with `wui_tk_list_set_items()` preserves parent attachments and event or action handlers. A `wui_tk_dropdown` copies its `wui_tk_dropdown_item` entries via `wui_tk_dropdown_set_items()` and opens a searchable popup on the surface overlay layer (`wui_tk_surface_add_overlay()`), allowing the popup to extend outside clipping scrollviews and scroll containers. The popup tracks its anchor when layout changes or a scroll container moves the anchor, and closes automatically if a clipping ancestor scrolls the anchor out of sight. `wui_tk_dropdown_set_value()` returns `WUI_TK_ERR_NOT_FOUND` for an unknown value or `WUI_TK_ERR_OUT_OF_MEMORY` if the caption cannot be updated. The previous selection survives failure. Scrollviews provide an optional draggable scrollbar track (`wui_tk_scrollview_set_scrollbar()`) and scroll focused descendants into view via `wui_tk_widget_ops.reveal`.
 
 Child widgets paint in insertion order, so the last child paints on top. Pointer input targets the topmost visible hit region and bubbles upward through ancestors without passing to underlying sibling widgets. Pointer capture (`wui_tk_widget_capture_pointer()`) redirects pointer events to the capturing widget, and each handler receives an event at most once. Clicking blank or passive content clears keyboard focus unless a modal subtree is active, in which case clicks inside the modal keep focus inside that modal.
 
 The surface tracks the hovered widget and sends a `WUI_TK_POINTER_LEAVE` event when the hover target changes. A `wui_tk_icon` without a nonzero `action_id` or an event handler acts as passive decoration, leaving hover state and cursor selection to the widget behind it. A modal subtree (`wui_tk_widget_set_modal()`) blocks pointer input outside the modal, confines Tab focus traversal to the modal subtree, and restores the previous focus when the modal closes.
 
-Widget bounds (`widget.bounds`) and pointer coordinates use surface coordinates, while paint commands (`wui_tk_paint_*`) use widget-local coordinates. Convert between coordinate spaces with `wui_tk_widget_to_local()` and `wui_tk_widget_rect_to_surface()` in `wui_tk/view.h`, and manipulate points, rectangles, and insets with `wui_tk/geom.h`.
+Widget bounds (`widget.bounds`) and pointer coordinates use surface coordinates, while paint commands (`wui_tk_paint_*`) use widget-local coordinates. The bounds of a widget inside scroll containers include their scroll offsets, so the bounds are the on-screen rectangle (see [Scrolling](#scrolling)). Convert between coordinate spaces with `wui_tk_widget_to_local()` and `wui_tk_widget_rect_to_surface()` in `wui_tk/view.h`, and manipulate points, rectangles, and insets with `wui_tk/geom.h`.
 
 ## Custom widgets
 
-Assign a static `name` to every `wui_tk_widget_ops` table. A `paint` callback draws only its own content, because the framework paints child widgets after the parent. Set `clip_children` to clip child painting and pointer hit testing to widget bounds, and provide `hit_test` when the hit region differs from `widget.bounds`.
+Assign a static `name` to every `wui_tk_widget_ops` table. A `paint` callback draws only its own content, because the framework paints child widgets after the parent. Set `clip_children` to clip child painting and pointer hit testing to widget bounds, and provide `hit_test` when the hit region differs from `widget.bounds`. A custom widget scrolls like any other widget when its CSS sets `overflow: auto` or `overflow: scroll`; a widget that paints its own large content reports that content through `wui_tk_widget_ops.content_size` (see [Virtual content](#virtual-content)).
 
 A container's `measure` callback measures its children, and its `layout` callback positions children with `wui_tk_widget_place()`. Widgets without `measure` and `layout` callbacks receive the default stack layout. Use `prepare` to update internal state and child links before style and layout passes; never modify content or layout inside `paint` callbacks.
 
 Setters mark dirty state with `wui_tk_widget_invalidate()` (or `wui_tk_widget_invalidate_flags()` with `WUI_TK_WIDGET_INVALIDATE_MEASURE`, `WUI_TK_WIDGET_INVALIDATE_LAYOUT`, or `WUI_TK_WIDGET_INVALIDATE_PAINT`). Invalidating measurement also invalidates layout, and any invalidation requests a frame on the owning surface. The surface runs `prepare`, style resolution, measurement, and layout before dispatching events or building scenes.
 
 Report internal hit regions and text lines through `wui_tk_widget_ops.debug_parts` using `wui_tk_debug_part()` and `wui_tk_debug_part_text()` (`wui_tk/audit.h`). Inspect modified screens with the YASL UI inspector (`wui_tk/host_yasl_inspector.h`) and alignment audits (`wui_tk/audit.h`), ensuring `lint` reports zero findings and verifying visual output with a screenshot.
+
+## Scrolling
+
+Any retained widget scrolls when its CSS sets `overflow`, `overflow-x`, or `overflow-y` to `auto` or `scroll`, as a `div` does on the web. Such a widget is a scroll container on each axis set to `auto` or `scroll`. Applications do not track scroll or scrollbar state: the surface owns the offset, the scrollbars, and the input that moves them. `wui_tk_scrollview` keeps its own scrolling, ignores CSS `overflow`, and remains available for `wsap_term` and `wui_notepad`.
+
+| Overflow value | Effect on its axis |
+|---|---|
+| `visible` | Children paint and take pointer input outside the padding box; the default |
+| `hidden`, `clip` | Clips children to the padding box without scrolling |
+| `auto` | Scrolls; shows the scrollbar while the content overflows |
+| `scroll` | Scrolls; always shows the scrollbar |
+
+A widget clips its children to its padding box (the bounds inside the border) on both axes when either axis is not `visible`, and it scrolls only the axes set to `auto` or `scroll`. CSS instead turns the `visible` axis of such a box into `auto`; wui_tk keeps it unscrolled so that a vertical list (`overflow-y: auto`) still wraps its rows to its width. Write `overflow: auto` for a box that scrolls on both axes; its children then keep their natural width, so labels inside it do not wrap. Clipping applies to painting, hit testing, dropdown anchoring, and inspector hit testing.
+
+### Scroll container layout
+
+On a scrolling axis, the container measures its children without the viewport limit and lays them out over the content extent: the larger of the viewport and the natural size of the children plus the container padding. A label inside `overflow-x: auto` therefore keeps its explicit lines unwrapped, while a percentage size on the scrolling axis still resolves against the viewport. Each scroll container keeps its own scroll offset, initially zero, and after every layout clamps it to [0, content extent − viewport] on each scrolling axis, so content that shrinks keeps a valid view. Children move by the negated offset; the container's own background and border do not move.
+
+`wui_tk_widget_bounds()` of a descendant returns its on-screen surface rectangle with every ancestor's scroll offset applied. Hit testing, focus rings, input method caret rectangles, accessibility bounds, script targets (`wui_tk/script.h`), dropdown popups anchored to a scrolled widget, and drag-and-drop targets use these bounds without application arithmetic. A script command that names a target scrolls the target into view first, as WebDriver does before it clicks an element.
+
+Changing an offset translates the subtree by the difference and runs the `layout` callback of each moved custom widget at its new bounds; it neither measures nor lays out the rest of the tree, and it allocates nothing in steady state. Painting skips children that lie outside the viewport, so a list of a few thousand rows emits scene operations only for the visible rows, and the scope-based damage tracker repaints only the scrolled viewport and the scrollbars (`tests/ui/overflow_test.c`, `tests/ui/overflow_alloc_test.c`).
+
+### Scrollbars
+
+Scrollbars overlay the content edge inside the padding box and never reduce the layout width, so a scrollbar that appears does not move content. The toolkit paints them after the children as parts of the container, styled through the CSS parts below. Each bar resolves its part styles with its own `:hover` (pointer over the bar) and `:active` (pressed or dragged) state, so hovering the vertical bar does not change the horizontal bar.
+
+| Part | Properties read |
+|---|---|
+| `scrollbar` | `width` (vertical bar thickness), `height` (horizontal bar thickness), `padding` (thumb inset), and box painting properties |
+| `scrollbar-thumb` | `width` (vertical thumb thickness), `height` (horizontal thumb thickness), `min-height` and `min-width` (minimum thumb length), and box painting properties |
+| `scrollbar-corner` | Box painting properties of the square where both bars meet |
+
+The core stylesheet (`assets/ui/core.css`) draws an 8 px track with a 3 px thumb that grows to a 12 px track and an 8 px thumb on hover or press, colored by `--scrollbar-thumb`, `--scrollbar-thumb-hover`, `--scrollbar-thumb-active`, `--scrollbar-track-hover`, and `--scrollbar-radius`. The preset theme sheets (`wui_tk_css_from_palette()`) derive these variables from the palette's muted text, secondary text, and accent colors, so the bars stay readable on the dark and light presets.
+
+Pressing the primary button on a thumb captures the pointer for the drag, which scrolls in proportion to the thumb travel until release, even when the pointer leaves the bar. Pressing the track outside the thumb pages one viewport toward the pointer. Presses on a scrollbar do not reach the content below it and do not move keyboard focus. The inspector reports the bars as `scrollbar` and `scrollbar-thumb` parts indexed by axis (0 for x, 1 for y), and the widget JSON carries the offset as `scroll`.
+
+### Scroll input
+
+| Input | Effect |
+|---|---|
+| Vertical wheel | Scrolls y |
+| Horizontal wheel (`wui_tk_pointer_is_horizontal_wheel()`) or Shift with a vertical wheel | Scrolls x |
+| Page Up and Page Down not consumed by a widget | Scrolls the innermost vertically scrolling ancestor of the key target (the focused widget) by one viewport |
+| Focus moving to a widget | Each scrolling ancestor scrolls the minimum distance that reveals the widget, innermost first |
+
+A wheel event first goes to the widget under the pointer and bubbles through its ancestors as for any pointer event. When no widget consumes it, the innermost scroll container under the pointer that can still move in the wheel direction scrolls, and the search chains outward to ancestors that can move; an open modal bounds the chain. A wheel line (`scroll_delta` 1.0, or `scroll_lines` 1 when `scroll_delta` is 0) scrolls three times the container's line height (`line-height`, or the UI cell height when unset). Fractional deltas from precise devices accumulate per container and axis. After a wheel scroll, the surface updates hover state for the content that moved under the resting pointer.
+
+### Scroll API
+
+| Function or value | Contract |
+|---|---|
+| `wui_tk_widget_scroll_offset()` | Returns the offset in pixels (x right, y down); 0 on an axis that does not scroll |
+| `wui_tk_widget_set_scroll_offset()` | Clamps to the scroll range from the latest layout, moves the children, and requests paint; a widget whose layout is pending keeps the request until its next layout clamps it |
+| `wui_tk_widget_scroll_into_view()` | Reveals a widget through every scrolling ancestor, innermost first; waits for the next layout when layout is pending |
+| `WUI_TK_ACTION_SCROLL` | Emitted by the container through normal action bubbling when wheel input, scrollbar dragging or paging, or Page Up and Page Down move the offset; `pos` carries the new offset, and `id`, `index`, and `arg` are 0 |
+
+Setting the offset, scrolling into view, revealing focus, and clamping during layout do not emit `WUI_TK_ACTION_SCROLL`, because the application or the toolkit caused them. Read `source` in the action handler to identify the container.
+
+### Virtual content
+
+A widget that paints its own large content, such as a timeline, terminal scrollback, or long text editor, sets `overflow: auto` or `overflow: scroll` and implements `wui_tk_widget_ops.content_size`. The callback returns the size in pixels of the content the widget paints, measured from the top-left corner of its padding box. During layout, the scroll range covers the larger of this size and the children's extent. The widget's own `paint` callback is not translated: it reads `wui_tk_widget_scroll_offset()` and paints only the visible range, pushing a clip with `wui_tk_paint_push_clip()` when its content can cross the padding box. Its children, if any, move by the offset like the children of any scroll container. When the content size changes, the widget invalidates its layout with `wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_LAYOUT)` so the toolkit clamps the offset again.
 
 ## Lifetime
 
@@ -230,7 +291,8 @@ The parser ignores unknown properties and invalid declaration values, including 
 | `opacity`, `flex-grow`, and `flex-shrink` | Numbers. Opacity clamps to [0, 1] and flex weights clamp to a minimum of 0 |
 | `font-family`, `font-weight`, `font-style`, and `line-height` | Family, `normal` or `bold` or a weight from 1 to 1000, `normal` or `italic` or `oblique`, and `normal` or a length or multiplier, respectively |
 | `position`, `z-index`, `top`, `right`, `bottom`, and `left` | `static`, `relative`, or `absolute`, an integer stacking index, and lengths for insets |
-| `overflow` | `visible`, `hidden`, `clip`, `scroll`, or `auto`. Use a scrollview to scroll retained children |
+| `overflow-x` and `overflow-y` | `visible`, `hidden`, `clip`, `scroll`, or `auto` for one axis; see [Scrolling](#scrolling) |
+| `overflow` | Shorthand for `overflow-x` and `overflow-y`: one value sets both axes, and two values set x and then y |
 | `cursor` | `auto`, `default`, `arrow`, `text`, `ibeam`, `pointer`, `clickable`, `link`, `hand`, `none`, `crosshair`, `move`, `grab`, `grabbing`, `ew-resize`, `col-resize`, `ns-resize`, `row-resize`, `nwse-resize`, `se-resize`, `nesw-resize`, and `sw-resize` |
 | `box-shadow` | Horizontal and vertical offsets, optional blur radius, and color |
 | `transition-duration`, `transition`, `animation-duration`, and `ripple-duration` | Time in `ms` or `s`. The first three names share the transition duration |

@@ -11,6 +11,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+struct wui_tk_scroll_hit;
+
 /* Box layout parameters resolved from widget state and CSS. */
 typedef struct wui_tk_box_params {
     wui_tk_insets2i padding;
@@ -87,6 +89,13 @@ bool wui_tk_widget_bubble(struct wui_tk_widget *target, const wui_tk_ui_event *e
 bool wui_tk_widget_bubble_to(struct wui_tk_widget *target, const struct wui_tk_widget *last, const wui_tk_ui_event *event);
 bool wui_tk_widget_deliver(struct wui_tk_widget *widget, const wui_tk_ui_event *event);
 struct wui_tk_widget *wui_tk_widget_hit_test_tree(struct wui_tk_widget *root, wui_tk_vec2i pos);
+/* Hit tests like wui_tk_widget_hit_test_tree() and reports in bar the scrollbar that is the
+ * topmost element at pos. A scrollbar hit returns its scroll container. */
+struct wui_tk_widget *wui_tk_widget_hit_test_ex(
+    struct wui_tk_widget *root, wui_tk_vec2i pos, struct wui_tk_scroll_hit *bar);
+/* Returns the deepest visible widget under pos inside root, honoring clipping and the open
+ * modal, whether or not the widget takes pointer events. */
+struct wui_tk_widget *wui_tk_widget_deepest_at(struct wui_tk_widget *root, wui_tk_vec2i pos);
 struct wui_tk_widget *wui_tk_widget_modal(struct wui_tk_widget *root);
 bool wui_tk_widget_visible(const struct wui_tk_widget *widget);
 bool wui_tk_widget_is_ancestor(const struct wui_tk_widget *ancestor, const struct wui_tk_widget *widget);
@@ -108,6 +117,82 @@ void wui_tk_surface_forget(struct wui_tk_surface *surface, struct wui_tk_widget 
 bool wui_tk_surface_drop_overlay(struct wui_tk_surface *surface, struct wui_tk_widget *overlay);
 void wui_tk_surface_sync_modal(struct wui_tk_surface *surface);
 void wui_tk_surface_sync_pseudo_chain(struct wui_tk_surface *surface, struct wui_tk_widget *leaf);
+
+/* Overflow scroll containers (src/ui/scroll.c). A scroll container is a widget whose
+ * computed CSS overflow is auto or scroll on at least one axis; axis 0 is x and axis 1 is y. */
+#define WUI_TK_SCROLL_AXIS_X ((uint8_t)1u)
+#define WUI_TK_SCROLL_AXIS_Y ((uint8_t)2u)
+
+/* Scroll state that a widget allocates the first time it lays out as a scroll container or
+ * receives an offset. offset is the requested offset, and applied is the offset by which
+ * the children are currently translated; the two differ only before the first layout. */
+typedef struct wui_tk_widget_scroll {
+    wui_tk_vec2i offset;
+    wui_tk_vec2i applied;
+    wui_tk_vec2i max;
+    float remainder[2];
+    uint8_t bar_state[2];
+    bool laid_out;
+} wui_tk_widget_scroll;
+
+/* Scrollbar under a pointer: the scroll container, the axis of the bar, and whether the
+ * pointer lies on the thumb rather than the track. */
+typedef struct wui_tk_scroll_hit {
+    struct wui_tk_widget *widget;
+    uint8_t axis;
+    bool thumb;
+} wui_tk_scroll_hit;
+
+/* Returns the overflow of widget on axis. Unlike CSS, an axis left visible stays visible when
+ * the other axis scrolls, so a vertical list keeps wrapping its rows to its width. Returns
+ * WUI_TK_CSS_OVERFLOW_VISIBLE for a scrollview, which manages its own scrolling. */
+wui_tk_css_overflow wui_tk_widget_overflow(const struct wui_tk_widget *widget, int axis);
+/* Returns the WUI_TK_SCROLL_AXIS_* bits of the axes on which widget scrolls. */
+uint8_t wui_tk_widget_scroll_axes(const struct wui_tk_widget *widget);
+/* Returns true when widget clips its children: ops->clip_children or a computed overflow
+ * other than visible. */
+bool wui_tk_widget_clips(const struct wui_tk_widget *widget);
+/* Returns the surface rectangle that clips the children of widget: the padding box for CSS
+ * overflow and the bounds for ops->clip_children. */
+wui_tk_rect2i wui_tk_widget_clip_rect(const struct wui_tk_widget *widget);
+bool wui_tk_widget_is_scrollview(const struct wui_tk_widget *widget);
+/* Returns the offset at which the flex layout places the children of a scroll container
+ * with axes and maximum offset max, clamping the requested offset. Stores the result as the
+ * applied offset when commit is true. */
+wui_tk_vec2i wui_tk_scroll_layout_offset(
+    struct wui_tk_widget *widget, uint8_t axes, wui_tk_vec2i max, bool commit);
+/* Runs ops->layout of a widget that is not a flex box (when present), then scrolls the
+ * children it placed by the clamped offset of a scroll container. */
+void wui_tk_scroll_custom_layout(struct wui_tk_widget *widget, wui_tk_rect2i bounds);
+/* Paints the visible scrollbars of widget in widget-local coordinates. */
+void wui_tk_scroll_paint_bars(const struct wui_tk_widget *widget, wui_tk_paint_context *paint);
+/* Reports the visible scrollbar tracks and thumbs of widget as inspector parts named
+ * scrollbar and scrollbar-thumb, indexed by axis. */
+void wui_tk_scroll_debug_parts(const struct wui_tk_widget *widget, struct wui_tk_debug_parts *out);
+/* Returns true and fills out when pos lies on a visible scrollbar of widget. */
+bool wui_tk_scroll_bar_at(const struct wui_tk_widget *widget, wui_tk_vec2i pos, wui_tk_scroll_hit *out);
+/* Moves the scrollbar hover state of surface to the bar in hit, or clears it for NULL. */
+void wui_tk_scroll_set_hover(struct wui_tk_surface *surface, const wui_tk_scroll_hit *hit);
+/* Starts a thumb drag or pages toward pos for a primary press on the bar in hit. */
+void wui_tk_scroll_bar_press(struct wui_tk_surface *surface, const wui_tk_scroll_hit *hit, wui_tk_vec2i pos);
+/* Routes a pointer event to the active scrollbar drag of surface. Returns false when no drag
+ * is active. */
+bool wui_tk_scroll_drag_event(struct wui_tk_surface *surface, const wui_tk_pointer_event *pointer);
+/* Scrolls the innermost scroll container from start up to stop that can move in the wheel
+ * direction of pointer. Returns true when a container scrolled. */
+bool wui_tk_scroll_wheel(
+    struct wui_tk_widget *start, const struct wui_tk_widget *stop, const wui_tk_pointer_event *pointer);
+/* Scrolls the innermost vertical scroll container from start up to stop that can move by
+ * one page in direction (-1 up, 1 down). Returns true when a container scrolled. */
+bool wui_tk_scroll_page(struct wui_tk_widget *start, const struct wui_tk_widget *stop, int direction);
+/* Reveals widget in its scrolling ancestors now when layout is current, and otherwise
+ * records it on surface for wui_tk_scroll_flush_reveal(). */
+void wui_tk_scroll_request_reveal(struct wui_tk_surface *surface, struct wui_tk_widget *widget);
+/* Runs a reveal recorded on surface once layout is current. */
+void wui_tk_scroll_flush_reveal(struct wui_tk_surface *surface);
+/* Clears surface scrollbar hover and drag state that refers to subtree. */
+void wui_tk_scroll_forget(struct wui_tk_surface *surface, const struct wui_tk_widget *subtree);
+void wui_tk_widget_scroll_free(struct wui_tk_widget *widget);
 
 /* Layout & box internal helpers (src/ui/box.c, src/ui/layout.c). */
 static inline int64_t wui_tk_half_up(int64_t n) {

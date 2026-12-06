@@ -176,17 +176,26 @@ static void paint_tree(const struct wui_tk_widget *widget, wui_tk_scene *scene) 
     if (widget->ops && widget->ops->paint) {
         widget->ops->paint(widget, &paint);
     }
-    wui_tk_css_overflow overflow = wui_tk_css_overflow_or(&widget->style, WUI_TK_CSS_OVERFLOW_VISIBLE);
-    bool clip = ((widget->ops && widget->ops->clip_children) ||
-                 overflow == WUI_TK_CSS_OVERFLOW_HIDDEN ||
-                 overflow == WUI_TK_CSS_OVERFLOW_CLIP ||
-                 overflow == WUI_TK_CSS_OVERFLOW_SCROLL ||
-                 overflow == WUI_TK_CSS_OVERFLOW_AUTO) && visible_children(widget);
-    if (clip && !wui_tk_paint_push_clip(&paint, wui_tk_paint_bounds(&paint))) {
+    bool clip = wui_tk_widget_clips(widget) && visible_children(widget);
+    wui_tk_rect2i clip_rect = wui_tk_widget_clip_rect(widget);
+    if (clip && !wui_tk_paint_push_clip(
+            &paint,
+            wui_tk_rect2i_translate(
+                clip_rect, wui_tk_vec2i_sub(wui_tk_vec2i_make(0, 0), wui_tk_rect2i_pos(widget->bounds))))) {
         return;
     }
+    /* A scroll container skips children outside its viewport, so a long scrolled list emits
+       scene operations only for the rows on screen. */
+    bool cull = clip && widget->impl.scroll && wui_tk_widget_scroll_axes(widget) != 0u;
     for (struct wui_tk_widget *c = widget->first_child; c && !scene->overflow; c = c->next_sibling) {
+        if (cull && !wui_tk_rect2i_is_empty(c->bounds) &&
+            !wui_tk_rect2i_overlaps(c->bounds, clip_rect)) {
+            continue;
+        }
         paint_tree(c, scene);
+    }
+    if (widget->impl.scroll && !scene->overflow) {
+        wui_tk_scroll_paint_bars(widget, &paint);
     }
     if (clip) {
         (void)wui_tk_paint_pop_clip(&paint);

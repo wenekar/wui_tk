@@ -1,0 +1,853 @@
+#include "../../src/ui/ui_internal.h"
+
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "wui_tk/audit.h"
+#include "wui_tk/color.h"
+#include "wui_tk/damage.h"
+#include "wui_tk/scene.h"
+#include "wui_tk/ui.h"
+#include "wui_tk/view.h"
+#include "wui_tk/widgets.h"
+
+typedef struct probe {
+    wui_tk_widget widget;
+    wui_tk_vec2i preferred;
+    int measures;
+    int presses;
+    bool consume_wheel;
+} probe;
+
+static wui_tk_vec2i probe_measure(const wui_tk_widget *widget, wui_tk_constraints constraints) {
+    probe *p = WUI_TK_CONTAINER_OF((wui_tk_widget *)widget, probe, widget);
+    p->measures++;
+    return wui_tk_constraints_clamp(constraints, p->preferred);
+}
+
+static bool probe_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
+    probe *p = WUI_TK_CONTAINER_OF(widget, probe, widget);
+    if (event->kind != WUI_TK_EVENT_POINTER) {
+        return false;
+    }
+    if (event->data.pointer.kind == WUI_TK_POINTER_PRESS) {
+        p->presses++;
+    }
+    return event->data.pointer.kind == WUI_TK_POINTER_SCROLL && p->consume_wheel;
+}
+
+static void probe_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint) {
+    (void)widget;
+    (void)wui_tk_paint_rect(paint, wui_tk_paint_bounds(paint), wui_tk_rgba(10u, 20u, 30u, 255u));
+}
+
+static const wui_tk_widget_ops PROBE_OPS = {
+    .name = "probe",
+    .measure = probe_measure,
+    .event = probe_event,
+    .paint = probe_paint,
+};
+
+static void probe_init(probe *p, int w, int h) {
+    memset(p, 0, sizeof(*p));
+    wui_tk_widget_init(&p->widget, &PROBE_OPS, NULL);
+    p->preferred = wui_tk_vec2i_make(w, h);
+    assert(wui_tk_widget_set_class(&p->widget, "row") == WUI_TK_OK);
+}
+
+static wui_tk_widget *column(const char *class_name) {
+    wui_tk_widget *box = wui_tk_column_new(NULL);
+    assert(box);
+    if (class_name) {
+        assert(wui_tk_widget_set_class(box, class_name) == WUI_TK_OK);
+    }
+    return box;
+}
+
+static void show(wui_tk_surface *surface, wui_tk_widget *root, wui_tk_css_sheet *sheet, wui_tk_vec2i size) {
+    wui_tk_surface_init(surface, NULL, NULL);
+    wui_tk_surface_set_sheet(surface, sheet);
+    assert(wui_tk_surface_set_root(surface, root));
+    wui_tk_surface_resize(surface, size);
+}
+
+static void parse(wui_tk_css_sheet *sheet, const char *css) {
+    assert(wui_tk_css_parse(sheet, wui_tk_cstr(css)) == WUI_TK_OK);
+}
+
+static bool pointer(wui_tk_surface *surface, uint32_t kind, int x, int y, uint32_t button) {
+    wui_tk_pointer_event p = { 0 };
+    p.kind = kind;
+    p.pos = wui_tk_vec2i_make(x, y);
+    p.button = button;
+    wui_tk_ui_event ev = wui_tk_ui_event_pointer(p, 0u);
+    return wui_tk_surface_dispatch(surface, &ev);
+}
+
+static bool wheel(wui_tk_surface *surface, int x, int y, uint32_t button, float delta, uint32_t mods) {
+    wui_tk_pointer_event p = { 0 };
+    p.kind = WUI_TK_POINTER_SCROLL;
+    p.pos = wui_tk_vec2i_make(x, y);
+    p.button = button;
+    p.scroll_delta = delta;
+    p.scroll_lines = delta > 0.0f ? 1 : -1;
+    p.mods = mods;
+    wui_tk_ui_event ev = wui_tk_ui_event_pointer(p, 0u);
+    return wui_tk_surface_dispatch(surface, &ev);
+}
+
+static bool key(wui_tk_surface *surface, wui_tk_ui_key k) {
+    wui_tk_key_event e = { 0 };
+    e.key = (uint8_t)k;
+    e.pressed = 1u;
+    e.action = WUI_TK_UI_KEY_PRESS;
+    wui_tk_ui_event ev = wui_tk_ui_event_key(e, 0u);
+    return wui_tk_surface_dispatch(surface, &ev);
+}
+
+typedef struct action_log {
+    int count;
+    wui_tk_widget *source;
+    wui_tk_action last;
+} action_log;
+
+static bool log_action(wui_tk_widget *source, const wui_tk_action *action, void *userdata) {
+    action_log *log = (action_log *)userdata;
+    if (action->kind == WUI_TK_ACTION_SCROLL) {
+        log->count++;
+        log->source = source;
+        log->last = *action;
+    }
+    return false;
+}
+
+static bool vec_eq(wui_tk_vec2i v, int x, int y) {
+    return v.x == x && v.y == y;
+}
+
+static void finish(wui_tk_surface *surface, wui_tk_widget *root, wui_tk_css_sheet *sheet) {
+    wui_tk_surface_destroy(surface);
+    wui_tk_widget_destroy(root);
+    wui_tk_css_sheet_clear(sheet);
+}
+
+/* A scroll container lays its children out at content size, moves them by the negated
+   offset, and clamps the offset to the content after every layout. */
+static void layout_offsets_and_clamping_test(void) {
+    wui_tk_css_sheet sheet = { 0 };
+    parse(&sheet, ".list { overflow-y: auto; padding: 5px; }");
+    wui_tk_widget *list = column("list");
+    probe rows[10];
+    for (int i = 0; i < 10; i++) {
+        probe_init(&rows[i], 50, 30);
+        assert(wui_tk_widget_add_child(list, &rows[i].widget));
+    }
+    assert(wui_tk_widget_set_scroll_offset(list, wui_tk_vec2i_make(0, 40)) == WUI_TK_OK);
+    assert(vec_eq(wui_tk_widget_scroll_offset(list), 0, 40));
+    wui_tk_surface surface = { 0 };
+    show(&surface, list, &sheet, wui_tk_vec2i_make(200, 100));
+    /* The request made before the first layout survives because it fits the range. */
+    assert(vec_eq(wui_tk_widget_scroll_offset(list), 0, 40));
+    assert(rows[0].widget.bounds.y == 5 - 40);
+    assert(rows[0].widget.bounds.height == 30);
+    assert(vec_eq(wui_tk_rect2i_pos(wui_tk_widget_bounds(&rows[9].widget)), 5, 275 - 40));
+
+    assert(wui_tk_widget_set_scroll_offset(list, wui_tk_vec2i_make(0, 50)) == WUI_TK_OK);
+    assert(rows[0].widget.bounds.y == -45);
+    assert(rows[0].widget.layout_bounds.y == -45.0f);
+    /* x does not scroll, and y clamps to content (310) minus viewport (100). */
+    assert(wui_tk_widget_set_scroll_offset(list, wui_tk_vec2i_make(7, 1000)) == WUI_TK_OK);
+    assert(vec_eq(wui_tk_widget_scroll_offset(list), 0, 210));
+    assert(wui_tk_rect2i_end(rows[9].widget.bounds).y == 95);
+    assert(wui_tk_widget_set_scroll_offset(list, wui_tk_vec2i_make(-5, -5)) == WUI_TK_OK);
+    assert(vec_eq(wui_tk_widget_scroll_offset(list), 0, 0));
+    assert(rows[0].widget.bounds.y == 5);
+
+    /* Content that shrinks keeps the view valid. */
+    assert(wui_tk_widget_set_scroll_offset(list, wui_tk_vec2i_make(0, 210)) == WUI_TK_OK);
+    for (int i = 5; i < 10; i++) {
+        wui_tk_widget_set_hidden(&rows[i].widget, true);
+    }
+    wui_tk_surface_prepare(&surface);
+    assert(vec_eq(wui_tk_widget_scroll_offset(list), 0, 60));
+    assert(rows[0].widget.bounds.y == 5 - 60);
+    for (int i = 2; i < 5; i++) {
+        wui_tk_widget_set_hidden(&rows[i].widget, true);
+    }
+    wui_tk_surface_prepare(&surface);
+    assert(vec_eq(wui_tk_widget_scroll_offset(list), 0, 0));
+    assert(rows[0].widget.bounds.y == 5);
+
+    /* A request made while layout is pending waits for the new content size. */
+    for (int i = 2; i < 10; i++) {
+        wui_tk_widget_set_hidden(&rows[i].widget, false);
+    }
+    assert(wui_tk_widget_set_scroll_offset(list, wui_tk_vec2i_make(0, 1000)) == WUI_TK_OK);
+    wui_tk_surface_prepare(&surface);
+    assert(vec_eq(wui_tk_widget_scroll_offset(list), 0, 210));
+
+    assert(wui_tk_widget_set_scroll_offset(NULL, wui_tk_vec2i_make(0, 1)) == WUI_TK_ERR_INVALID_ARG);
+    assert(vec_eq(wui_tk_widget_scroll_offset(NULL), 0, 0));
+    assert(vec_eq(wui_tk_widget_scroll_offset(&rows[0].widget), 0, 0));
+    finish(&surface, list, &sheet);
+}
+
+/* Children of a scroll axis measure without the viewport limit; a percentage on that axis
+   still resolves against the viewport. */
+static void unconstrained_children_test(void) {
+    wui_tk_css_sheet sheet = { 0 };
+    parse(&sheet,
+          ".list { overflow-y: auto; align-items: stretch; }"
+          ".tall { height: 50%; }"
+          ".strip { flex-direction: row; overflow-x: auto; height: 40px; }");
+    wui_tk_widget *list = column("list");
+    probe big, half;
+    probe_init(&big, 50, 500);
+    probe_init(&half, 50, 10);
+    assert(wui_tk_widget_set_class(&half.widget, "tall") == WUI_TK_OK);
+    wui_tk_widget *strip = column("strip");
+    probe cells[3];
+    assert(wui_tk_widget_add_child(list, &big.widget));
+    assert(wui_tk_widget_add_child(list, &half.widget));
+    assert(wui_tk_widget_add_child(list, strip));
+    for (int i = 0; i < 3; i++) {
+        probe_init(&cells[i], 80, 20);
+        assert(wui_tk_widget_add_child(strip, &cells[i].widget));
+    }
+    wui_tk_surface surface = { 0 };
+    show(&surface, list, &sheet, wui_tk_vec2i_make(100, 120));
+    assert(big.widget.bounds.height == 500);
+    assert(half.widget.bounds.height == 60);
+    assert(strip->bounds.width == 100 && strip->bounds.height == 40);
+    assert(cells[2].widget.bounds.x == 160 && cells[2].widget.bounds.width == 80);
+    assert(wui_tk_widget_set_scroll_offset(strip, wui_tk_vec2i_make(1000, 0)) == WUI_TK_OK);
+    assert(vec_eq(wui_tk_widget_scroll_offset(strip), 140, 0));
+    assert(cells[0].widget.bounds.x == -140);
+    assert(wui_tk_widget_set_scroll_offset(list, wui_tk_vec2i_make(0, 1000)) == WUI_TK_OK);
+    assert(vec_eq(wui_tk_widget_scroll_offset(list), 0, 500 + 60 + 40 - 120));
+    /* Scrolling the outer container moves the nested container and its children. */
+    assert(strip->bounds.y == 560 - 480);
+    assert(cells[0].widget.bounds.y == 80 && cells[0].widget.bounds.x == -140);
+    finish(&surface, list, &sheet);
+}
+
+/* Hit testing and clipping follow the scrolled positions, and children scrolled out of the
+   viewport do not take pointer input over neighboring widgets. */
+static void hit_test_scrolled_child_test(void) {
+    wui_tk_css_sheet sheet = { 0 };
+    parse(&sheet, ".list { overflow-y: auto; height: 100px; }");
+    wui_tk_widget *root = column(NULL);
+    probe header;
+    probe_init(&header, 200, 40);
+    wui_tk_widget *list = column("list");
+    probe rows[10];
+    assert(wui_tk_widget_add_child(root, &header.widget));
+    assert(wui_tk_widget_add_child(root, list));
+    for (int i = 0; i < 10; i++) {
+        probe_init(&rows[i], 150, 30);
+        assert(wui_tk_widget_add_child(list, &rows[i].widget));
+    }
+    wui_tk_surface surface = { 0 };
+    show(&surface, root, &sheet, wui_tk_vec2i_make(200, 140));
+    assert(list->bounds.y == 40 && list->bounds.height == 100);
+    assert(wui_tk_surface_hit_test(&surface, wui_tk_vec2i_make(10, 45)) == &rows[0].widget);
+    assert(wui_tk_widget_set_scroll_offset(list, wui_tk_vec2i_make(0, 45)) == WUI_TK_OK);
+    assert(wui_tk_surface_hit_test(&surface, wui_tk_vec2i_make(10, 10)) == &header.widget);
+    assert(wui_tk_surface_hit_test(&surface, wui_tk_vec2i_make(10, 30)) == &header.widget);
+    assert(wui_tk_surface_hit_test(&surface, wui_tk_vec2i_make(10, 60)) == &rows[2].widget);
+    assert(vec_eq(wui_tk_rect2i_pos(wui_tk_widget_bounds(&rows[2].widget)), 0, 55));
+    assert(pointer(&surface, WUI_TK_POINTER_PRESS, 10, 30, 0u) == false);
+    assert(rows[0].presses == 0 && header.presses == 1);
+    assert(pointer(&surface, WUI_TK_POINTER_PRESS, 10, 60, 0u) == false);
+    assert(rows[2].presses == 1);
+    finish(&surface, root, &sheet);
+}
+
+/* The wheel scrolls the innermost container that can still move and chains outward, after
+   widgets under the pointer had the chance to consume it. */
+static void wheel_chaining_test(void) {
+    wui_tk_css_sheet sheet = { 0 };
+    parse(&sheet, ".outer { overflow-y: auto; } .inner { overflow-y: auto; height: 60px; }");
+    wui_tk_widget *outer = column("outer");
+    wui_tk_widget *inner = column("inner");
+    probe inner_rows[5], outer_rows[5];
+    assert(wui_tk_widget_add_child(outer, inner));
+    for (int i = 0; i < 5; i++) {
+        probe_init(&inner_rows[i], 150, 30);
+        probe_init(&outer_rows[i], 150, 30);
+        assert(wui_tk_widget_add_child(inner, &inner_rows[i].widget));
+        assert(wui_tk_widget_add_child(outer, &outer_rows[i].widget));
+    }
+    action_log log = { 0 };
+    wui_tk_widget_set_action_handler(outer, log_action, &log);
+    wui_tk_surface surface = { 0 };
+    show(&surface, outer, &sheet, wui_tk_vec2i_make(200, 100));
+    /* One wheel line scrolls three 16 px line heights. */
+    assert(wheel(&surface, 10, 10, WUI_TK_POINTER_WHEEL_DOWN, -1.0f, 0u));
+    assert(vec_eq(wui_tk_widget_scroll_offset(inner), 0, 48));
+    assert(vec_eq(wui_tk_widget_scroll_offset(outer), 0, 0));
+    assert(log.count == 1 && log.source == inner && vec_eq(log.last.pos, 0, 48));
+    assert(log.last.id == 0 && log.last.index == 0 && log.last.arg == 0);
+    assert(wheel(&surface, 10, 10, WUI_TK_POINTER_WHEEL_DOWN, -1.0f, 0u));
+    assert(vec_eq(wui_tk_widget_scroll_offset(inner), 0, 90));
+    assert(wheel(&surface, 10, 10, WUI_TK_POINTER_WHEEL_DOWN, -1.0f, 0u));
+    assert(vec_eq(wui_tk_widget_scroll_offset(inner), 0, 90));
+    assert(vec_eq(wui_tk_widget_scroll_offset(outer), 0, 48));
+    assert(log.count == 3 && log.source == outer);
+    assert(inner->bounds.y == -48);
+    /* The inner container still sits under the pointer and can move up again. */
+    assert(wheel(&surface, 10, 5, WUI_TK_POINTER_WHEEL_UP, 1.0f, 0u));
+    assert(vec_eq(wui_tk_widget_scroll_offset(inner), 0, 42));
+    assert(vec_eq(wui_tk_widget_scroll_offset(outer), 0, 48));
+    /* Fractional precise deltas accumulate. */
+    int before = wui_tk_widget_scroll_offset(outer).y;
+    for (int i = 0; i < 4; i++) {
+        assert(wheel(&surface, 10, 90, WUI_TK_POINTER_WHEEL_DOWN, -0.125f, 0u));
+    }
+    assert(wui_tk_widget_scroll_offset(outer).y == before + 24);
+    /* A widget that consumes the wheel stops the container fallback. */
+    outer_rows[3].consume_wheel = true;
+    int count = log.count;
+    wui_tk_rect2i last = wui_tk_widget_bounds(&outer_rows[3].widget);
+    assert(last.y + 5 < 100);
+    assert(wheel(&surface, 10, last.y + 5, WUI_TK_POINTER_WHEEL_DOWN, -1.0f, 0u));
+    assert(log.count == count);
+    assert(wui_tk_widget_scroll_offset(outer).y == before + 24);
+    /* At the end of every container the wheel is not handled. */
+    outer_rows[3].consume_wheel = false;
+    assert(wui_tk_widget_set_scroll_offset(outer, wui_tk_vec2i_make(0, 1000)) == WUI_TK_OK);
+    assert(wui_tk_widget_set_scroll_offset(inner, wui_tk_vec2i_make(0, 1000)) == WUI_TK_OK);
+    assert(log.count == count);
+    assert(!wheel(&surface, 10, 95, WUI_TK_POINTER_WHEEL_DOWN, -1.0f, 0u));
+    finish(&surface, outer, &sheet);
+}
+
+/* Shift with a vertical wheel and a horizontal wheel scroll the x axis of a container that
+   scrolls only horizontally. */
+static void horizontal_wheel_test(void) {
+    wui_tk_css_sheet sheet = { 0 };
+    parse(&sheet, ".strip { flex-direction: row; overflow-x: auto; }");
+    wui_tk_widget *strip = column("strip");
+    probe cells[3];
+    for (int i = 0; i < 3; i++) {
+        probe_init(&cells[i], 80, 30);
+        assert(wui_tk_widget_add_child(strip, &cells[i].widget));
+    }
+    wui_tk_surface surface = { 0 };
+    show(&surface, strip, &sheet, wui_tk_vec2i_make(100, 50));
+    assert(wui_tk_widget_scroll_axes(strip) == WUI_TK_SCROLL_AXIS_X);
+    assert(wui_tk_widget_clips(strip));
+    assert(wheel(&surface, 10, 10, WUI_TK_POINTER_WHEEL_DOWN, -1.0f, WUI_TK_UI_MOD_SHIFT));
+    assert(vec_eq(wui_tk_widget_scroll_offset(strip), 48, 0));
+    assert(cells[0].widget.bounds.x == -48);
+    assert(wheel(&surface, 10, 10, WUI_TK_POINTER_WHEEL_RIGHT, 1.0f, 0u));
+    assert(vec_eq(wui_tk_widget_scroll_offset(strip), 96, 0));
+    assert(wheel(&surface, 10, 10, WUI_TK_POINTER_WHEEL_UP, 1.0f, WUI_TK_UI_MOD_SHIFT));
+    assert(vec_eq(wui_tk_widget_scroll_offset(strip), 48, 0));
+    assert(wheel(&surface, 10, 10, WUI_TK_POINTER_WHEEL_LEFT, -1.0f, 0u));
+    assert(vec_eq(wui_tk_widget_scroll_offset(strip), 0, 0));
+    /* The y axis does not scroll, so a plain wheel has nothing to scroll. */
+    assert(!wheel(&surface, 10, 10, WUI_TK_POINTER_WHEEL_DOWN, -1.0f, 0u));
+    finish(&surface, strip, &sheet);
+}
+
+/* Dragging the thumb scrolls proportionally, pressing the track pages toward the pointer,
+   and each bar keeps its own hover and active state. */
+static void scrollbar_drag_and_page_test(void) {
+    wui_tk_css_sheet sheet = { 0 };
+    parse(&sheet, ".list { overflow: scroll; }");
+    wui_tk_widget *list = column("list");
+    probe rows[10];
+    for (int i = 0; i < 10; i++) {
+        probe_init(&rows[i], 50, 30);
+        assert(wui_tk_widget_add_child(list, &rows[i].widget));
+    }
+    action_log log = { 0 };
+    wui_tk_widget_set_action_handler(list, log_action, &log);
+    wui_tk_surface surface = { 0 };
+    show(&surface, list, &sheet, wui_tk_vec2i_make(200, 100));
+    const wui_tk_widget_scroll *st = list->impl.scroll;
+    assert(st && vec_eq(st->max, 0, 200));
+
+    /* overflow: scroll shows both bars; the idle vertical track is 8 px wide. */
+    wui_tk_scroll_hit hit = { 0 };
+    assert(wui_tk_scroll_bar_at(list, wui_tk_vec2i_make(195, 50), &hit));
+    assert(hit.widget == list && hit.axis == 1 && !hit.thumb);
+    assert(wui_tk_scroll_bar_at(list, wui_tk_vec2i_make(195, 5), &hit) && hit.thumb);
+    assert(wui_tk_scroll_bar_at(list, wui_tk_vec2i_make(50, 95), &hit) && hit.axis == 0);
+    assert(!wui_tk_scroll_bar_at(list, wui_tk_vec2i_make(190, 50), &hit));
+
+    assert(!pointer(&surface, WUI_TK_POINTER_MOTION, 195, 50, 0u));
+    assert(st->bar_state[1] == 1u && st->bar_state[0] == 0u);
+    /* The hovered track grows to 12 px, which keeps the pointer on it. */
+    assert(wui_tk_scroll_bar_at(list, wui_tk_vec2i_make(190, 50), &hit) && hit.axis == 1);
+    assert(!pointer(&surface, WUI_TK_POINTER_MOTION, 50, 96, 0u));
+    assert(st->bar_state[1] == 0u && st->bar_state[0] == 1u);
+    assert(!pointer(&surface, WUI_TK_POINTER_MOTION, 50, 50, 0u));
+    assert(st->bar_state[1] == 0u && st->bar_state[0] == 0u);
+
+    /* The track below the thumb pages down by the viewport height. */
+    assert(pointer(&surface, WUI_TK_POINTER_PRESS, 195, 80, 0u));
+    assert(vec_eq(wui_tk_widget_scroll_offset(list), 0, 100));
+    assert(st->bar_state[1] == 2u);
+    assert(log.count == 1 && vec_eq(log.last.pos, 0, 100));
+    assert(pointer(&surface, WUI_TK_POINTER_RELEASE, 195, 80, 0u));
+    assert(st->bar_state[1] == 1u);
+    for (int i = 0; i < 10; i++) {
+        assert(rows[i].presses == 0);
+    }
+    /* The track above the thumb pages up. */
+    assert(pointer(&surface, WUI_TK_POINTER_PRESS, 195, 2, 0u));
+    assert(pointer(&surface, WUI_TK_POINTER_RELEASE, 195, 2, 0u));
+    assert(vec_eq(wui_tk_widget_scroll_offset(list), 0, 0));
+
+    /* The 8 px horizontal bar leaves the vertical track a 92 px run, so the thumb is
+       92 * 100 / 300 = 30 px long and travels 62 px over the 200 px range. */
+    assert(pointer(&surface, WUI_TK_POINTER_PRESS, 195, 10, 0u));
+    assert(surface.impl.scroll_drag == list && surface.impl.scroll_drag_thumb);
+    assert(vec_eq(wui_tk_widget_scroll_offset(list), 0, 0));
+    assert(pointer(&surface, WUI_TK_POINTER_MOTION, 195, 30, 0u));
+    int dragged = wui_tk_widget_scroll_offset(list).y;
+    assert(dragged == (20 * 200 + 31) / 62);
+    assert(rows[0].widget.bounds.y == -dragged);
+    /* The drag keeps the pointer even outside the bar and clamps at the end. */
+    assert(pointer(&surface, WUI_TK_POINTER_MOTION, 20, 500, 0u));
+    assert(vec_eq(wui_tk_widget_scroll_offset(list), 0, 200));
+    assert(pointer(&surface, WUI_TK_POINTER_RELEASE, 20, 500, 0u));
+    assert(surface.impl.scroll_drag == NULL);
+    assert(st->bar_state[1] == 0u);
+    for (int i = 0; i < 10; i++) {
+        assert(rows[i].presses == 0);
+    }
+    /* A primary press during a drag whose release the host lost ends the drag and reaches
+       the content. */
+    assert(pointer(&surface, WUI_TK_POINTER_PRESS, 195, 80, 0u));
+    assert(surface.impl.scroll_drag == list && surface.impl.scroll_drag_thumb);
+    assert(!pointer(&surface, WUI_TK_POINTER_PRESS, 10, 10, 0u));
+    assert(surface.impl.scroll_drag == NULL && st->bar_state[1] == 0u);
+    assert(pointer(&surface, WUI_TK_POINTER_RELEASE, 10, 10, 0u) == false);
+    /* Pointer presses outside the bars reach the content. */
+    assert(!pointer(&surface, WUI_TK_POINTER_PRESS, 10, 10, 0u));
+    assert(pointer(&surface, WUI_TK_POINTER_RELEASE, 10, 10, 0u) == false);
+    int pressed = 0;
+    for (int i = 0; i < 10; i++) {
+        pressed += rows[i].presses;
+    }
+    assert(pressed == 2);
+
+    /* The inspector reports both bars as parts indexed by axis. */
+    wui_tk_debug_parts parts = { 0 };
+    wui_tk_debug_collect_parts(list, &parts);
+    int bars = 0;
+    for (int32_t i = 0; i < parts.n; i++) {
+        if (strcmp(parts.items[i].name, "scrollbar-thumb") == 0 && parts.items[i].index == 1) {
+            assert(parts.items[i].rect.y == 62 && parts.items[i].rect.height == 30);
+            bars++;
+        } else if (strcmp(parts.items[i].name, "scrollbar") == 0) {
+            bars++;
+        }
+    }
+    assert(bars == 3);
+    wui_tk_debug_parts_free(&parts);
+
+    /* The scene draws the bars after the children in part scopes. */
+    wui_tk_scene scene = { 0 };
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    bool thumb = false;
+    for (uint32_t i = 0u; i < scene.op_count; i++) {
+        const wui_tk_scene_op *op = &scene.ops[i];
+        if (op->kind == WUI_TK_OP_RECT) {
+            if (op->bounds_px.x >= 192 && op->bounds_px.height > 20 && op->bounds_px.height < 40) {
+                thumb = true;
+            }
+        }
+    }
+    assert(thumb);
+    wui_tk_scene_destroy(&scene);
+    finish(&surface, list, &sheet);
+}
+
+/* Keyboard focus reveals the focused widget through every scrolling ancestor, and Page Up
+   and Page Down scroll the container around the key target. */
+static void focus_reveal_test(void) {
+    wui_tk_css_sheet sheet = { 0 };
+    parse(&sheet, ".outer { overflow-y: auto; } .inner { overflow-y: auto; height: 90px; }");
+    wui_tk_widget *outer = column("outer");
+    probe top;
+    probe_init(&top, 50, 150);
+    wui_tk_widget *inner = column("inner");
+    probe rows[10];
+    assert(wui_tk_widget_add_child(outer, &top.widget));
+    assert(wui_tk_widget_add_child(outer, inner));
+    for (int i = 0; i < 10; i++) {
+        probe_init(&rows[i], 50, 30);
+        wui_tk_widget_set_focusable(&rows[i].widget, true);
+        assert(wui_tk_widget_add_child(inner, &rows[i].widget));
+    }
+    action_log log = { 0 };
+    wui_tk_widget_set_action_handler(outer, log_action, &log);
+    wui_tk_surface surface = { 0 };
+    show(&surface, outer, &sheet, wui_tk_vec2i_make(200, 100));
+    wui_tk_surface_focus(&surface, &rows[8].widget);
+    /* The inner container scrolls the row into its viewport first, then the outer one
+       scrolls the inner container's view of the row into the window. */
+    assert(vec_eq(wui_tk_widget_scroll_offset(inner), 0, 270 - 90));
+    wui_tk_rect2i r = wui_tk_widget_bounds(&rows[8].widget);
+    assert(r.y >= 0 && wui_tk_rect2i_end(r).y <= 100);
+    assert(wui_tk_rect2i_end(r).y == wui_tk_rect2i_end(inner->bounds).y);
+    assert(log.count == 0);
+    wui_tk_surface_focus(&surface, &rows[0].widget);
+    r = wui_tk_widget_bounds(&rows[0].widget);
+    assert(vec_eq(wui_tk_widget_scroll_offset(inner), 0, 0));
+    assert(r.y >= 0 && wui_tk_rect2i_end(r).y <= 100);
+
+    /* A request made with layout pending applies after the next layout. */
+    probe extra;
+    probe_init(&extra, 50, 30);
+    assert(wui_tk_widget_add_child(inner, &extra.widget));
+    assert(wui_tk_widget_scroll_into_view(&extra.widget) == WUI_TK_OK);
+    assert(surface.impl.reveal == &extra.widget);
+    wui_tk_surface_prepare(&surface);
+    assert(surface.impl.reveal == NULL);
+    r = wui_tk_widget_bounds(&extra.widget);
+    assert(r.y >= 0 && wui_tk_rect2i_end(r).y <= 100);
+    assert(vec_eq(wui_tk_widget_scroll_offset(inner), 0, 330 - 90));
+    assert(log.count == 0);
+    probe detached;
+    probe_init(&detached, 1, 1);
+    assert(wui_tk_widget_scroll_into_view(&detached.widget) == WUI_TK_ERR_INVALID_ARG);
+    assert(wui_tk_widget_scroll_into_view(NULL) == WUI_TK_ERR_INVALID_ARG);
+    wui_tk_widget_destroy(&detached.widget);
+
+    /* Page Down scrolls the innermost container around the focused row that can move. */
+    assert(wui_tk_surface_focused(&surface) == &rows[0].widget);
+    assert(wui_tk_widget_set_scroll_offset(inner, wui_tk_vec2i_make(0, 0)) == WUI_TK_OK);
+    int outer_before = wui_tk_widget_scroll_offset(outer).y;
+    assert(key(&surface, WUI_TK_UI_KEY_PAGE_DOWN));
+    assert(vec_eq(wui_tk_widget_scroll_offset(inner), 0, 90));
+    assert(wui_tk_widget_scroll_offset(outer).y == outer_before);
+    assert(log.count == 1 && log.source == inner);
+    assert(key(&surface, WUI_TK_UI_KEY_PAGE_UP));
+    assert(vec_eq(wui_tk_widget_scroll_offset(inner), 0, 0));
+    assert(log.count == 2);
+    finish(&surface, outer, &sheet);
+}
+
+typedef struct timeline {
+    wui_tk_widget widget;
+    probe marker;
+    wui_tk_vec2i content;
+    wui_tk_vec2i painted_offset;
+    int paints;
+} timeline;
+
+static void timeline_layout(wui_tk_widget *widget, wui_tk_rect2i bounds) {
+    timeline *t = WUI_TK_CONTAINER_OF(widget, timeline, widget);
+    wui_tk_widget_place(&t->marker.widget, wui_tk_rect2i_make(bounds.x + 500, bounds.y + 10, 40, 20));
+}
+
+static wui_tk_vec2i timeline_content(const wui_tk_widget *widget) {
+    const timeline *t = WUI_TK_CONTAINER_OF(widget, const timeline, widget);
+    return t->content;
+}
+
+static void timeline_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint) {
+    timeline *t = WUI_TK_CONTAINER_OF((wui_tk_widget *)widget, timeline, widget);
+    t->painted_offset = wui_tk_widget_scroll_offset(widget);
+    t->paints++;
+    (void)wui_tk_paint_rect(paint, wui_tk_rect2i_make(1, 2, 3, 4), wui_tk_rgba(1u, 2u, 3u, 255u));
+}
+
+static const wui_tk_widget_ops TIMELINE_OPS = {
+    .name = "timeline",
+    .layout = timeline_layout,
+    .paint = timeline_paint,
+    .content_size = timeline_content,
+};
+
+/* A widget that paints its own large content reports its size, reads the offset in paint,
+   and paints the visible range itself; only its children move. */
+static void virtual_content_test(void) {
+    wui_tk_css_sheet sheet = { 0 };
+    parse(&sheet, ".timeline { overflow-x: auto; }");
+    timeline t = { 0 };
+    wui_tk_widget_init(&t.widget, &TIMELINE_OPS, NULL);
+    assert(wui_tk_widget_set_class(&t.widget, "timeline") == WUI_TK_OK);
+    probe_init(&t.marker, 40, 20);
+    assert(wui_tk_widget_add_child(&t.widget, &t.marker.widget));
+    t.content = wui_tk_vec2i_make(2000, 50);
+    wui_tk_surface surface = { 0 };
+    show(&surface, &t.widget, &sheet, wui_tk_vec2i_make(200, 100));
+    assert(t.widget.impl.scroll && vec_eq(t.widget.impl.scroll->max, 1800, 0));
+    assert(t.marker.widget.bounds.x == 500);
+    assert(wui_tk_widget_set_scroll_offset(&t.widget, wui_tk_vec2i_make(300, 0)) == WUI_TK_OK);
+    assert(t.marker.widget.bounds.x == 200 && t.marker.widget.bounds.y == 10);
+    assert(t.widget.bounds.x == 0);
+
+    wui_tk_scene scene = { 0 };
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(vec_eq(t.painted_offset, 300, 0));
+    assert(scene.op_count >= 1u && scene.ops[0].kind == WUI_TK_OP_RECT);
+    assert(scene.ops[0].bounds_px.x == 1 && scene.ops[0].bounds_px.y == 2);
+
+    /* A layout pass keeps the marker scrolled. */
+    wui_tk_widget_invalidate_flags(&t.widget, WUI_TK_WIDGET_INVALIDATE_LAYOUT);
+    wui_tk_surface_prepare(&surface);
+    assert(t.marker.widget.bounds.x == 200);
+    assert(wui_tk_widget_set_scroll_offset(&t.widget, wui_tk_vec2i_make(5000, 9)) == WUI_TK_OK);
+    assert(vec_eq(wui_tk_widget_scroll_offset(&t.widget), 1800, 0));
+    assert(t.marker.widget.bounds.x == 500 - 1800);
+    /* Content that shrinks clamps on the next layout. */
+    t.content = wui_tk_vec2i_make(1000, 50);
+    wui_tk_widget_invalidate_flags(&t.widget, WUI_TK_WIDGET_INVALIDATE_LAYOUT);
+    wui_tk_surface_prepare(&surface);
+    assert(vec_eq(wui_tk_widget_scroll_offset(&t.widget), 800, 0));
+    assert(t.marker.widget.bounds.x == 500 - 800);
+    /* The wheel scrolls the virtual content too. */
+    assert(wheel(&surface, 50, 50, WUI_TK_POINTER_WHEEL_UP, 1.0f, WUI_TK_UI_MOD_SHIFT));
+    assert(vec_eq(wui_tk_widget_scroll_offset(&t.widget), 800 - 48, 0));
+    wui_tk_scene_destroy(&scene);
+    wui_tk_surface_destroy(&surface);
+    wui_tk_widget_destroy(&t.widget);
+    wui_tk_css_sheet_clear(&sheet);
+}
+
+static bool damage_within(const wui_tk_damage *damage, wui_tk_rect2i r) {
+    if (wui_tk_damage_is_all(damage)) {
+        return false;
+    }
+    for (int32_t i = 0; i < damage->count; i++) {
+        wui_tk_rect2i d = damage->rects[i];
+        if (d.x < r.x || d.y < r.y ||
+            wui_tk_rect2i_end(d).x > wui_tk_rect2i_end(r).x ||
+            wui_tk_rect2i_end(d).y > wui_tk_rect2i_end(r).y) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static wui_tk_damage track(wui_tk_damage_tracker *tracker, wui_tk_scene *scene, wui_tk_surface *surface) {
+    assert(wui_tk_surface_build_scene(surface, scene) == WUI_TK_OK);
+    wui_tk_damage damage;
+    wui_tk_damage_track(tracker, scene, &damage);
+    return damage;
+}
+
+/* Scrolling one container damages only its viewport, and its scrolled-out children emit no
+   scene operations. */
+static void damage_on_scroll_test(void) {
+    wui_tk_css_sheet sheet = { 0 };
+    parse(&sheet, ".list { overflow-y: auto; height: 100px; border: 2px #ff0000; }");
+    wui_tk_widget *root = column(NULL);
+    probe header;
+    probe_init(&header, 200, 50);
+    wui_tk_widget *list = column("list");
+    probe rows[20];
+    assert(wui_tk_widget_add_child(root, &header.widget));
+    assert(wui_tk_widget_add_child(root, list));
+    for (int i = 0; i < 20; i++) {
+        probe_init(&rows[i], 150, 30);
+        assert(wui_tk_widget_add_child(list, &rows[i].widget));
+    }
+    wui_tk_surface surface = { 0 };
+    show(&surface, root, &sheet, wui_tk_vec2i_make(200, 200));
+    wui_tk_damage_tracker tracker = { 0 };
+    wui_tk_scene scene = { 0 };
+    wui_tk_damage d = track(&tracker, &scene, &surface);
+    assert(wui_tk_damage_is_all(&d));
+    d = track(&tracker, &scene, &surface);
+    assert(wui_tk_damage_is_empty(&d));
+    /* Four rows overlap the 96 px viewport, so the others emit nothing. */
+    uint32_t rects = 0u;
+    for (uint32_t i = 0u; i < scene.op_count; i++) {
+        if (scene.ops[i].kind == WUI_TK_OP_RECT && scene.ops[i].bounds_px.width == 150) {
+            rects++;
+        }
+    }
+    assert(rects == 4u);
+
+    assert(wui_tk_widget_set_scroll_offset(list, wui_tk_vec2i_make(0, 30)) == WUI_TK_OK);
+    d = track(&tracker, &scene, &surface);
+    assert(!wui_tk_damage_is_empty(&d));
+    wui_tk_rect2i viewport = wui_tk_rect2i_make(2, 52, 196, 96);
+    assert(damage_within(&d, viewport));
+    assert(!wui_tk_damage_intersects(&d, header.widget.bounds));
+    d = track(&tracker, &scene, &surface);
+    assert(wui_tk_damage_is_empty(&d));
+    wui_tk_damage_tracker_destroy(&tracker);
+    wui_tk_scene_destroy(&scene);
+    finish(&surface, root, &sheet);
+}
+
+/* overflow: hidden and overflow: clip clip children to the padding box without scrolling. */
+static void hidden_and_clip_only_clip_test(void) {
+    static const char *const values[2] = { "hidden", "clip" };
+    for (int v = 0; v < 2; v++) {
+        char css[160];
+        snprintf(css, sizeof(css),
+                 ".box { overflow: %s; width: 200px; height: 60px; border: 3px #00ff00; }"
+                 ".row { flex-shrink: 0; }",
+                 values[v]);
+        wui_tk_css_sheet sheet = { 0 };
+        parse(&sheet, css);
+        wui_tk_widget *root = column(NULL);
+        wui_tk_widget *box = column("box");
+        probe rows[5], below;
+        probe_init(&below, 50, 40);
+        assert(wui_tk_widget_add_child(root, box));
+        assert(wui_tk_widget_add_child(root, &below.widget));
+        for (int i = 0; i < 5; i++) {
+            probe_init(&rows[i], 180, 30);
+            assert(wui_tk_widget_add_child(box, &rows[i].widget));
+        }
+        wui_tk_surface surface = { 0 };
+        show(&surface, root, &sheet, wui_tk_vec2i_make(200, 100));
+        assert(wui_tk_widget_scroll_axes(box) == 0u);
+        assert(wui_tk_widget_clips(box));
+        assert(box->bounds.height == 60 && rows[0].widget.bounds.y == 3);
+        assert(wui_tk_widget_set_scroll_offset(box, wui_tk_vec2i_make(0, 20)) == WUI_TK_OK);
+        assert(vec_eq(wui_tk_widget_scroll_offset(box), 0, 0));
+        assert(rows[0].widget.bounds.y == 3);
+        assert(!wheel(&surface, 10, 10, WUI_TK_POINTER_WHEEL_DOWN, -1.0f, 0u));
+        assert(rows[0].widget.bounds.y == 3);
+        /* Rows that overflow the padding box are neither hit nor painted outside it. */
+        assert(wui_tk_surface_hit_test(&surface, wui_tk_vec2i_make(150, 50)) == &rows[1].widget);
+        assert(wui_tk_rect2i_contains(rows[2].widget.bounds, wui_tk_vec2i_make(150, 70)));
+        assert(wui_tk_surface_hit_test(&surface, wui_tk_vec2i_make(150, 70)) == NULL);
+        assert(wui_tk_surface_hit_test(&surface, wui_tk_vec2i_make(10, 70)) == &below.widget);
+        wui_tk_scene scene = { 0 };
+        assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+        bool clipped = false;
+        for (uint32_t i = 0u; i < scene.op_count; i++) {
+            if (scene.ops[i].kind == WUI_TK_OP_PUSH_CLIP) {
+                clipped = wui_tk_rect2i_eq(scene.ops[i].bounds_px, wui_tk_rect2i_make(3, 3, 194, 54));
+            }
+        }
+        assert(clipped);
+        wui_tk_scene_destroy(&scene);
+        finish(&surface, root, &sheet);
+    }
+}
+
+/* Scrolling a long list runs no measure pass, and wheel input refreshes hover for the
+   content that moved under the pointer. */
+static void scrolling_skips_measure_test(void) {
+    enum { ROWS = 3000 };
+    wui_tk_css_sheet sheet = { 0 };
+    parse(&sheet, ".list { overflow-y: auto; }");
+    wui_tk_widget *list = column("list");
+    static probe rows[ROWS];
+    for (int i = 0; i < ROWS; i++) {
+        probe_init(&rows[i], 150, 20);
+        assert(wui_tk_widget_add_child(list, &rows[i].widget));
+    }
+    wui_tk_surface surface = { 0 };
+    show(&surface, list, &sheet, wui_tk_vec2i_make(200, 300));
+    wui_tk_scene scene = { 0 };
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    for (int i = 0; i < ROWS; i++) {
+        rows[i].measures = 0;
+    }
+    for (int step = 0; step < 40; step++) {
+        assert(wheel(&surface, 20, 150, WUI_TK_POINTER_WHEEL_DOWN, -1.0f, 0u));
+        assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+        assert(scene.op_count < 64u);
+    }
+    assert(vec_eq(wui_tk_widget_scroll_offset(list), 0, 40 * 48));
+    int measures = 0;
+    for (int i = 0; i < ROWS; i++) {
+        measures += rows[i].measures;
+    }
+    assert(measures == 0);
+    assert(!wui_tk_widget_needs_layout(list));
+    /* The row now under the pointer became the hovered widget. */
+    int under = (40 * 48 + 150) / 20;
+    assert(surface.impl.hovered == &rows[under].widget);
+    wui_tk_scene_destroy(&scene);
+    finish(&surface, list, &sheet);
+}
+
+/* A dropdown popup follows its anchor when a scroll container moves it and closes when the
+   anchor leaves the container's viewport. */
+static void dropdown_follows_scroll_test(void) {
+    wui_tk_css_sheet sheet = { 0 };
+    parse(&sheet, ".list { overflow-y: auto; }");
+    wui_tk_widget *list = column("list");
+    probe top;
+    probe_init(&top, 50, 60);
+    assert(wui_tk_widget_add_child(list, &top.widget));
+    wui_tk_dropdown *dropdown = wui_tk_dropdown_new(list);
+    assert(dropdown);
+    static const wui_tk_dropdown_item items[] = { { .label = "first" }, { .label = "second" } };
+    assert(wui_tk_dropdown_set_items(dropdown, items, 2u) == WUI_TK_OK);
+    probe rest[20];
+    for (int i = 0; i < 20; i++) {
+        probe_init(&rest[i], 50, 50);
+        assert(wui_tk_widget_add_child(list, &rest[i].widget));
+    }
+    wui_tk_surface surface = { 0 };
+    show(&surface, list, &sheet, wui_tk_vec2i_make(400, 700));
+    assert(wui_tk_dropdown_open(dropdown));
+    wui_tk_surface_prepare(&surface);
+    int before = dropdown->panel.widget.bounds.y;
+    assert(before >= wui_tk_rect2i_end(dropdown->widget.bounds).y);
+    assert(wui_tk_widget_set_scroll_offset(list, wui_tk_vec2i_make(0, 20)) == WUI_TK_OK);
+    wui_tk_surface_prepare(&surface);
+    assert(wui_tk_dropdown_is_open(dropdown));
+    assert(dropdown->panel.widget.bounds.y == before - 20);
+    assert(wui_tk_widget_set_scroll_offset(list, wui_tk_vec2i_make(0, 200)) == WUI_TK_OK);
+    wui_tk_surface_prepare(&surface);
+    assert(!wui_tk_dropdown_is_open(dropdown));
+    finish(&surface, list, &sheet);
+}
+
+/* The scrollview keeps managing its own scrolling even though the theme sheet gives it
+   overflow: auto. */
+static void scrollview_unchanged_test(void) {
+    wui_tk_css_sheet sheet = { 0 };
+    parse(&sheet, "scrollview { overflow: auto; }");
+    wui_tk_scrollview *sv = wui_tk_scrollview_new(NULL);
+    assert(sv);
+    wui_tk_widget *content = column(NULL);
+    probe rows[10];
+    assert(wui_tk_widget_add_child(wui_tk_scrollview_widget(sv), content));
+    for (int i = 0; i < 10; i++) {
+        probe_init(&rows[i], 50, 30);
+        assert(wui_tk_widget_add_child(content, &rows[i].widget));
+    }
+    wui_tk_surface surface = { 0 };
+    show(&surface, wui_tk_scrollview_widget(sv), &sheet, wui_tk_vec2i_make(200, 100));
+    assert(wui_tk_widget_scroll_axes(wui_tk_scrollview_widget(sv)) == 0u);
+    assert(wui_tk_scrollview_content_height(sv) == 300);
+    wui_tk_scrollview_scroll_to(sv, 50);
+    wui_tk_surface_prepare(&surface);
+    assert(wui_tk_scrollview_offset(sv) == 50);
+    assert(rows[0].widget.bounds.y == -50);
+    assert(vec_eq(wui_tk_widget_scroll_offset(wui_tk_scrollview_widget(sv)), 0, 0));
+    wui_tk_surface_destroy(&surface);
+    wui_tk_widget_destroy(wui_tk_scrollview_widget(sv));
+    wui_tk_css_sheet_clear(&sheet);
+}
+
+int main(void) {
+    layout_offsets_and_clamping_test();
+    unconstrained_children_test();
+    hit_test_scrolled_child_test();
+    wheel_chaining_test();
+    horizontal_wheel_test();
+    scrollbar_drag_and_page_test();
+    focus_reveal_test();
+    virtual_content_test();
+    damage_on_scroll_test();
+    hidden_and_clip_only_clip_test();
+    scrolling_skips_measure_test();
+    dropdown_follows_scroll_test();
+    scrollview_unchanged_test();
+    wui_tk_ui_shutdown();
+    printf("PASS: overflow scrolling tests\n");
+    return 0;
+}

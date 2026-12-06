@@ -407,7 +407,7 @@ static void layer_prepare(wui_tk_widget *widget) {
 static bool anchor_visible(const wui_tk_dropdown *d) {
     wui_tk_vec2i at = wui_tk_rect2i_center(d->widget.bounds);
     for (const wui_tk_widget *w = d->widget.parent; w; w = w->parent) {
-        if (w->ops && w->ops->clip_children && !wui_tk_rect2i_contains(w->bounds, at)) {
+        if (wui_tk_widget_clips(w) && !wui_tk_rect2i_contains(wui_tk_widget_clip_rect(w), at)) {
             return false;
         }
     }

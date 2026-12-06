@@ -47,7 +47,7 @@ typedef enum wui_tk_css_position {
     WUI_TK_CSS_POSITION_ABSOLUTE = 2
 } wui_tk_css_position;
 
-/* Overflow clipping and scroll behavior of a widget container. */
+/* Overflow clipping and scroll behavior of a widget container on one axis. */
 typedef enum wui_tk_css_overflow {
     WUI_TK_CSS_OVERFLOW_VISIBLE = 0,
     WUI_TK_CSS_OVERFLOW_HIDDEN = 1,
@@ -121,9 +121,10 @@ typedef enum wui_tk_css_has_flag {
     WUI_TK_CSS_HAS_FONT_WEIGHT = 1u << 18,
     WUI_TK_CSS_HAS_FONT_STYLE = 1u << 19,
     WUI_TK_CSS_HAS_LINE_HEIGHT = 1u << 20,
-    WUI_TK_CSS_HAS_OVERFLOW = 1u << 21,
+    WUI_TK_CSS_HAS_OVERFLOW_X = 1u << 21,
     WUI_TK_CSS_HAS_POSITION = 1u << 22,
-    WUI_TK_CSS_HAS_Z_INDEX = 1u << 23
+    WUI_TK_CSS_HAS_Z_INDEX = 1u << 23,
+    WUI_TK_CSS_HAS_OVERFLOW_Y = 1u << 24
 } wui_tk_css_has_flag;
 
 /* Single CSS length or keyword value. Zero-initialized {0} represents WUI_TK_CSS_UNIT_AUTO. */
@@ -191,10 +192,10 @@ typedef struct wui_tk_css_style {
     uint8_t flex_wrap;
     uint8_t align_self;
     uint8_t cursor;
-    uint8_t overflow;
+    uint8_t overflow_x;
     uint8_t position;
     uint8_t font_style;
-    uint8_t reserved;
+    uint8_t overflow_y;
     uint16_t ripple_duration_ms;
 } wui_tk_css_style;
 
@@ -578,12 +579,23 @@ static inline wui_tk_css_font_style wui_tk_css_font_style_or(
         : fallback;
 }
 
-/* Returns CSS overflow or fallback when unset. */
-static inline wui_tk_css_overflow wui_tk_css_overflow_or(
+/* Returns the specified CSS overflow-x value of style, or fallback when unset. The value
+ * is the declared value; wui_tk computes the used value from both axes as CSS does. */
+static inline wui_tk_css_overflow wui_tk_css_overflow_x_or(
     const wui_tk_css_style *style,
     wui_tk_css_overflow fallback) {
-    return (style && (style->has_flags & WUI_TK_CSS_HAS_OVERFLOW) != 0u)
-        ? (wui_tk_css_overflow)style->overflow
+    return (style && (style->has_flags & WUI_TK_CSS_HAS_OVERFLOW_X) != 0u)
+        ? (wui_tk_css_overflow)style->overflow_x
+        : fallback;
+}
+
+/* Returns the specified CSS overflow-y value of style, or fallback when unset. The value
+ * is the declared value; wui_tk computes the used value from both axes as CSS does. */
+static inline wui_tk_css_overflow wui_tk_css_overflow_y_or(
+    const wui_tk_css_style *style,
+    wui_tk_css_overflow fallback) {
+    return (style && (style->has_flags & WUI_TK_CSS_HAS_OVERFLOW_Y) != 0u)
+        ? (wui_tk_css_overflow)style->overflow_y
         : fallback;
 }
 

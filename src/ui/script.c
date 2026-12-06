@@ -1235,6 +1235,9 @@ static bool runner_resolve_surface_target(
     if (!hit) {
         return false;
     }
+    /* Scroll the target into view first, as WebDriver does before it clicks an element, so
+       that the command acts on the on-screen rectangle. */
+    (void)wui_tk_widget_scroll_into_view((wui_tk_widget *)hit);
     wui_tk_rect2i b = wui_tk_widget_bounds(hit);
     out_target->rect = wui_tk_rect2f_make(
         (float)b.x, (float)b.y, (float)b.width, (float)b.height);

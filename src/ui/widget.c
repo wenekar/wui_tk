@@ -996,12 +996,12 @@ void wui_tk_widget_layout(wui_tk_widget *widget, wui_tk_rect2i bounds) {
     widget->layout_bounds = wui_tk_rect2f_make(
         (float)bounds.x, (float)bounds.y, (float)bounds.width, (float)bounds.height);
     widget->impl.invalidation &= (uint8_t)~WUI_TK_WIDGET_INVALIDATE_LAYOUT;
-    if (widget->ops && widget->ops->layout) {
+    if (wui_tk_widget_is_box(widget)) {
         widget->ops->layout(widget, bounds);
-        return;
-    }
-    if (widget->first_child) {
+    } else if (widget->first_child && (!widget->ops || !widget->ops->layout)) {
         wui_tk_layout_place(widget, bounds);
+    } else {
+        wui_tk_scroll_custom_layout(widget, bounds);
     }
 }
 
@@ -1039,14 +1039,24 @@ static bool takes_pointer(const wui_tk_widget *widget) {
     return (widget->ops && widget->ops->event) || widget->impl.event_fn != NULL;
 }
 
-static wui_tk_widget *hit_tree(wui_tk_widget *widget, wui_tk_vec2i pos) {
+static bool reaches_children(const wui_tk_widget *widget, wui_tk_vec2i pos) {
+    return !wui_tk_widget_clips(widget) ||
+           wui_tk_rect2i_contains(wui_tk_widget_clip_rect(widget), pos);
+}
+
+/* Scrollbars paint above the children of their container, so a bar under pos ends the
+   search with the container as the hit and the bar recorded in bar. */
+static wui_tk_widget *hit_tree(wui_tk_widget *widget, wui_tk_vec2i pos, wui_tk_scroll_hit *bar) {
     if (!widget || widget->impl.destroyed || widget->impl.hidden || widget->impl.pointer_transparent) {
         return NULL;
     }
     bool inside = wui_tk_rect2i_contains(widget->bounds, pos);
-    if (!widget->ops || !widget->ops->clip_children || inside) {
+    if (reaches_children(widget, pos)) {
+        if (widget->impl.scroll && wui_tk_scroll_bar_at(widget, pos, bar)) {
+            return widget;
+        }
         for (wui_tk_widget *c = widget->last_child; c; c = c->prev_sibling) {
-            wui_tk_widget *hit = hit_tree(c, pos);
+            wui_tk_widget *hit = hit_tree(c, pos, bar);
             if (hit) {
                 return hit;
             }
@@ -1060,10 +1070,42 @@ static wui_tk_widget *hit_tree(wui_tk_widget *widget, wui_tk_vec2i pos) {
     return hit ? widget : NULL;
 }
 
-wui_tk_widget *wui_tk_widget_hit_test_tree(wui_tk_widget *root, wui_tk_vec2i pos) {
+wui_tk_widget *wui_tk_widget_hit_test_ex(
+    wui_tk_widget *root,
+    wui_tk_vec2i pos,
+    wui_tk_scroll_hit *bar) {
+    wui_tk_scroll_hit unused = { 0 };
+    if (!bar) {
+        bar = &unused;
+    }
+    *bar = (wui_tk_scroll_hit){ 0 };
     wui_tk_widget *modal = wui_tk_widget_modal(root);
-    wui_tk_widget *hit = hit_tree(modal ? modal : root, pos);
+    wui_tk_widget *hit = hit_tree(modal ? modal : root, pos, bar);
     return hit ? hit : modal;
+}
+
+wui_tk_widget *wui_tk_widget_hit_test_tree(wui_tk_widget *root, wui_tk_vec2i pos) {
+    return wui_tk_widget_hit_test_ex(root, pos, NULL);
+}
+
+static wui_tk_widget *deepest_tree(wui_tk_widget *widget, wui_tk_vec2i pos) {
+    if (!widget || widget->impl.destroyed || widget->impl.hidden || widget->impl.pointer_transparent) {
+        return NULL;
+    }
+    if (reaches_children(widget, pos)) {
+        for (wui_tk_widget *c = widget->last_child; c; c = c->prev_sibling) {
+            wui_tk_widget *hit = deepest_tree(c, pos);
+            if (hit) {
+                return hit;
+            }
+        }
+    }
+    return wui_tk_rect2i_contains(widget->bounds, pos) ? widget : NULL;
+}
+
+wui_tk_widget *wui_tk_widget_deepest_at(wui_tk_widget *root, wui_tk_vec2i pos) {
+    wui_tk_widget *modal = wui_tk_widget_modal(root);
+    return deepest_tree(modal ? modal : root, pos);
 }
 
 static bool wants(const wui_tk_widget *widget, const wui_tk_ui_event *event) {
@@ -1333,6 +1375,7 @@ void wui_tk_widget_destroy(wui_tk_widget *widget) {
         observer(widget, observer_userdata);
     }
     wui_tk_widget_part_cache_free(widget);
+    wui_tk_widget_scroll_free(widget);
     free_owned_identity(widget);
     free(widget->impl.accessible_name);
     widget->impl.accessible_name = NULL;

@@ -589,6 +589,7 @@ add_library(wui_tk_ui STATIC
     src/ui/look.c
     src/ui/paint.c
     src/ui/script.c
+    src/ui/scroll.c
     src/ui/style_context.c
     src/ui/surface.c
     src/ui/text_select.c
@@ -1293,6 +1294,7 @@ if(WUI_TK_BUILD_TESTS)
     wui_tk_add_ui_test(wui_tk_ui_surface tests/ui/surface_test.c)
     wui_tk_add_ui_test(wui_tk_ui_style_context tests/ui/style_context_test.c)
     wui_tk_add_ui_test(wui_tk_ui_paint tests/ui/paint_test.c)
+    wui_tk_add_ui_test(wui_tk_ui_overflow tests/ui/overflow_test.c)
     wui_tk_add_ui_test(wui_tk_ui_transition tests/ui/transition_test.c)
     wui_tk_add_ui_test(wui_tk_ui_hover_damage tests/ui/hover_damage_test.c)
     wui_tk_add_ui_test(wui_tk_ui_typed_widgets tests/ui/typed_widgets_test.c)
@@ -1317,6 +1319,8 @@ if(WUI_TK_BUILD_TESTS)
         wui_tk_add_ui_test(wui_tk_ui_view_oom tests/ui/view_oom_test.c)
         # The allocator interposer must not fold its malloc and memset calls into itself.
         target_compile_options(wui_tk_ui_view_oom PRIVATE -fno-builtin-malloc)
+        wui_tk_add_ui_test(wui_tk_ui_overflow_alloc tests/ui/overflow_alloc_test.c)
+        target_compile_options(wui_tk_ui_overflow_alloc PRIVATE -fno-builtin-malloc)
         wui_tk_add_ui_test(wui_tk_ui_widgets_input_oom tests/ui/widgets/input_oom_test.c)
     endif()
 

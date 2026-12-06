@@ -982,8 +982,10 @@ static void extended_properties_test(void) {
     assert((st.has_flags & WUI_TK_CSS_HAS_LINE_HEIGHT) &&
            st.line_height.unit == WUI_TK_CSS_UNIT_PERCENT &&
            st.line_height.val == 150.0f);
-    assert((st.has_flags & WUI_TK_CSS_HAS_OVERFLOW) &&
-           st.overflow == WUI_TK_CSS_OVERFLOW_HIDDEN);
+    assert((st.has_flags & WUI_TK_CSS_HAS_OVERFLOW_X) &&
+           (st.has_flags & WUI_TK_CSS_HAS_OVERFLOW_Y) &&
+           st.overflow_x == WUI_TK_CSS_OVERFLOW_HIDDEN &&
+           st.overflow_y == WUI_TK_CSS_OVERFLOW_HIDDEN);
     assert((st.has_flags & WUI_TK_CSS_HAS_POSITION) &&
            st.position == WUI_TK_CSS_POSITION_RELATIVE);
     assert((st.has_flags & WUI_TK_CSS_HAS_Z_INDEX) && st.z_index == 7);
@@ -1005,7 +1007,8 @@ static void extended_properties_test(void) {
     assert(wui_tk_css_line_height(&st, &scale, 16.0f) == 21.0f);
     assert(wui_tk_css_font_weight(&st, 400) == 600);
     assert(wui_tk_css_font_style_or(&st, WUI_TK_CSS_FONT_NORMAL) == WUI_TK_CSS_FONT_ITALIC);
-    assert(wui_tk_css_overflow_or(&st, WUI_TK_CSS_OVERFLOW_VISIBLE) == WUI_TK_CSS_OVERFLOW_HIDDEN);
+    assert(wui_tk_css_overflow_x_or(&st, WUI_TK_CSS_OVERFLOW_VISIBLE) == WUI_TK_CSS_OVERFLOW_HIDDEN);
+    assert(wui_tk_css_overflow_y_or(&st, WUI_TK_CSS_OVERFLOW_VISIBLE) == WUI_TK_CSS_OVERFLOW_HIDDEN);
     assert(wui_tk_css_position_or(&st, WUI_TK_CSS_POSITION_STATIC) == WUI_TK_CSS_POSITION_RELATIVE);
     assert(wui_tk_css_inset(&st, 0, &scale, 0) == 2);
     assert(wui_tk_css_z_index(&st, 0) == 7);
@@ -1019,7 +1022,8 @@ static void extended_properties_test(void) {
     assert(wui_tk_css_line_height(&st, &scale, 16.0f) == 16.0f);
     assert(wui_tk_css_font_weight(&st, 400) == 400);
     assert(wui_tk_css_font_style_or(&st, WUI_TK_CSS_FONT_NORMAL) == WUI_TK_CSS_FONT_NORMAL);
-    assert(wui_tk_css_overflow_or(&st, WUI_TK_CSS_OVERFLOW_VISIBLE) == WUI_TK_CSS_OVERFLOW_VISIBLE);
+    assert(wui_tk_css_overflow_x_or(&st, WUI_TK_CSS_OVERFLOW_VISIBLE) == WUI_TK_CSS_OVERFLOW_VISIBLE);
+    assert(wui_tk_css_overflow_y_or(&st, WUI_TK_CSS_OVERFLOW_VISIBLE) == WUI_TK_CSS_OVERFLOW_VISIBLE);
     assert(wui_tk_css_position_or(&st, WUI_TK_CSS_POSITION_STATIC) == WUI_TK_CSS_POSITION_STATIC);
     assert(wui_tk_css_inset(&st, 0, &scale, -1) == -1);
     assert(wui_tk_css_z_index(&st, 0) == 0);
@@ -1027,8 +1031,88 @@ static void extended_properties_test(void) {
     wui_tk_css_sheet_clear(&sheet);
 }
 
+static wui_tk_css_style resolve_class(const wui_tk_css_sheet *sheet, const char *class_name) {
+    wui_tk_css_style st;
+    wui_tk_css_style_resolve(sheet, wui_tk_cstr(class_name), ((wui_tk_str){0}), ((wui_tk_str){0}),
+                             WUI_TK_CSS_PSEUDO_NONE, &st);
+    return st;
+}
+
+static void test_overflow_shorthand_and_longhands(void) {
+    wui_tk_css_sheet sheet = {0};
+    css_messages messages = {0};
+    assert(wui_tk_css_parse_with_diagnostics(&sheet, WUI_TK_LIT(
+        ".one { overflow: auto; }\n"
+        ".two { overflow: hidden scroll; }\n"
+        ".long { overflow-x: clip; overflow-y: auto; }\n"
+        ".mixed { overflow: scroll; overflow-y: visible; }\n"
+        ".later { overflow-x: hidden; overflow: auto clip; }\n"
+        ".bad { overflow: auto; overflow: sideways; overflow: auto auto auto; overflow-x: auto hidden; overflow-y: nope; }\n"
+        ".x { overflow-x: scroll; }\n"
+        ".x.y { overflow-y: hidden; }\n"),
+        record_css_message, &messages) == WUI_TK_OK);
+    assert(messages.count == 4);
+    for (int i = 0; i < messages.count; i++) {
+        assert(messages.kind[i] == WUI_TK_CSS_DIAG_INVALID_VALUE);
+        assert(messages.line[i] == 6u);
+    }
+    assert(strcmp(messages.property[0], "overflow") == 0 && strcmp(messages.value[0], "sideways") == 0);
+    assert(strcmp(messages.property[1], "overflow") == 0);
+    assert(strcmp(messages.property[2], "overflow-x") == 0);
+    assert(strcmp(messages.property[3], "overflow-y") == 0);
+
+    const uint32_t both = WUI_TK_CSS_HAS_OVERFLOW_X | WUI_TK_CSS_HAS_OVERFLOW_Y;
+    wui_tk_css_style st = resolve_class(&sheet, "one");
+    assert((st.has_flags & both) == both);
+    assert(st.overflow_x == WUI_TK_CSS_OVERFLOW_AUTO && st.overflow_y == WUI_TK_CSS_OVERFLOW_AUTO);
+    st = resolve_class(&sheet, "two");
+    assert(st.overflow_x == WUI_TK_CSS_OVERFLOW_HIDDEN && st.overflow_y == WUI_TK_CSS_OVERFLOW_SCROLL);
+    st = resolve_class(&sheet, "long");
+    assert(st.overflow_x == WUI_TK_CSS_OVERFLOW_CLIP && st.overflow_y == WUI_TK_CSS_OVERFLOW_AUTO);
+    st = resolve_class(&sheet, "mixed");
+    assert(st.overflow_x == WUI_TK_CSS_OVERFLOW_SCROLL && st.overflow_y == WUI_TK_CSS_OVERFLOW_VISIBLE);
+    st = resolve_class(&sheet, "later");
+    assert(st.overflow_x == WUI_TK_CSS_OVERFLOW_AUTO && st.overflow_y == WUI_TK_CSS_OVERFLOW_CLIP);
+    /* Invalid declarations keep the earlier valid shorthand. */
+    st = resolve_class(&sheet, "bad");
+    assert((st.has_flags & both) == both);
+    assert(st.overflow_x == WUI_TK_CSS_OVERFLOW_AUTO && st.overflow_y == WUI_TK_CSS_OVERFLOW_AUTO);
+    /* Longhands from separate rules cascade per axis. */
+    st = resolve_class(&sheet, "x y");
+    assert(wui_tk_css_overflow_x_or(&st, WUI_TK_CSS_OVERFLOW_VISIBLE) == WUI_TK_CSS_OVERFLOW_SCROLL);
+    assert(wui_tk_css_overflow_y_or(&st, WUI_TK_CSS_OVERFLOW_VISIBLE) == WUI_TK_CSS_OVERFLOW_HIDDEN);
+    st = resolve_class(&sheet, "x");
+    assert((st.has_flags & WUI_TK_CSS_HAS_OVERFLOW_Y) == 0u);
+    assert(wui_tk_css_overflow_y_or(&st, WUI_TK_CSS_OVERFLOW_CLIP) == WUI_TK_CSS_OVERFLOW_CLIP);
+    wui_tk_css_sheet_clear(&sheet);
+
+    /* A shorthand written through var() resolves once the variable exists. */
+    wui_tk_css_sheet base = {0};
+    wui_tk_css_sheet app = {0};
+    assert(wui_tk_css_parse(&base, WUI_TK_LIT(":root { --scrolling: hidden auto; }")) == WUI_TK_OK);
+    assert(wui_tk_css_parse_deferred(&app, WUI_TK_LIT(".pane { overflow: var(--scrolling); }"),
+                                     NULL, NULL) == WUI_TK_OK);
+    assert(wui_tk_css_sheet_append(&base, &app) == WUI_TK_OK);
+    st = resolve_class(&base, "pane");
+    assert(st.overflow_x == WUI_TK_CSS_OVERFLOW_HIDDEN && st.overflow_y == WUI_TK_CSS_OVERFLOW_AUTO);
+    assert((st.has_flags & both) == both);
+    wui_tk_css_sheet_destroy(&app);
+    wui_tk_css_sheet_destroy(&base);
+
+    /* Overflow takes part in layout equality, axis by axis. */
+    wui_tk_css_style a = {0};
+    wui_tk_css_style b = {0};
+    a.has_flags = b.has_flags = both;
+    a.overflow_x = b.overflow_x = WUI_TK_CSS_OVERFLOW_AUTO;
+    b.overflow_y = WUI_TK_CSS_OVERFLOW_SCROLL;
+    assert(!wui_tk_css_style_layout_eq(&a, &b));
+    b.overflow_y = a.overflow_y;
+    assert(wui_tk_css_style_layout_eq(&a, &b));
+}
+
 int main(void) {
     test_declaration_diagnostics();
+    test_overflow_shorthand_and_longhands();
     test_css_parsing();
     test_insets_and_named_colors();
     test_layout_property_flags();
