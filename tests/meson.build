@@ -231,6 +231,7 @@ if has_yasl
         'translate_event',
         'window_present',
         'ui_input',
+        'ui_root_destroy',
         'text_menu',
         'native_input',
         'key_route',

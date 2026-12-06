@@ -263,10 +263,14 @@ bool wui_tk_yasl_ui_root_init(wui_tk_yasl_window *w)
 
 void wui_tk_yasl_ui_root_destroy(wui_tk_yasl_window *w)
 {
-    wui_tk_widget *content = wui_tk_yasl_ui_ptr(w)->spec.root;
-    if (content && content->parent == &wui_tk_yasl_ui_ptr(w)->root) {
-        wui_tk_widget_remove_child(&wui_tk_yasl_ui_ptr(w)->root, content);
+    struct wui_tk_yasl_ui *ui = wui_tk_yasl_ui_ptr(w);
+    wui_tk_widget *content = ui->spec.root;
+    /* Clear spec.root before detaching so root_prepare() cannot re-insert
+     * caller-owned content if teardown callbacks re-enter the surface. */
+    ui->spec.root = NULL;
+    if (content && content->parent == &ui->root) {
+        wui_tk_widget_remove_child(&ui->root, content);
     }
-    wui_tk_surface_destroy(&wui_tk_yasl_ui_ptr(w)->screen);
-    wui_tk_widget_destroy(&wui_tk_yasl_ui_ptr(w)->root);
+    wui_tk_surface_destroy(&ui->screen);
+    wui_tk_widget_destroy(&ui->root);
 }

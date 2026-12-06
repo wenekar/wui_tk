@@ -270,6 +270,28 @@ bool wui_tk_surface_add_overlay(wui_tk_surface *surface, wui_tk_widget *overlay)
     return true;
 }
 
+static void detach_all_overlays(wui_tk_surface *surface) {
+    while (surface->impl.overlay_count) {
+        wui_tk_widget *overlay = surface->impl.overlays[surface->impl.overlay_count - 1u];
+        (void)wui_tk_surface_drop_overlay(surface, overlay);
+        wui_tk_widget_detach(overlay);
+    }
+}
+
+static void clear_surface_refs(wui_tk_surface *surface) {
+    surface->impl.focused = NULL;
+    surface->impl.captured = NULL;
+    surface->impl.hovered = NULL;
+    surface->impl.drop_hover = (wui_tk_drop_hover){ 0 };
+    surface->impl.modal = NULL;
+    surface->impl.focus_count = 0u;
+    surface->impl.default_focus = NULL;
+    surface->impl.paste_target = NULL;
+    surface->impl.context_target = NULL;
+    surface->impl.last_press_widget = NULL;
+    surface->impl.last_press_button = 0u;
+}
+
 bool wui_tk_surface_remove_overlay(wui_tk_surface *surface, wui_tk_widget *overlay) {
     if (!wui_tk_surface_drop_overlay(surface, overlay)) {
         return false;
@@ -477,21 +499,17 @@ bool wui_tk_surface_set_root(wui_tk_surface *surface, wui_tk_widget *root) {
         return false;
     }
     if (surface->impl.root != root) {
-        while (surface->impl.overlay_count) {
-            (void)wui_tk_surface_remove_overlay(
-                surface, surface->impl.overlays[surface->impl.overlay_count - 1u]);
+        wui_tk_widget_storage_enter();
+        /* Retiring overlays and root must not run prepare() or modal focus
+           restoration against the tree being replaced. */
+        while (surface->impl.overlay_count || surface->impl.root) {
+            detach_all_overlays(surface);
+            if (surface->impl.root) {
+                wui_tk_widget_detach(surface->impl.root);
+            }
         }
-        while (surface->impl.root) {
-            wui_tk_widget_detach(surface->impl.root);
-        }
-        surface->impl.focused = NULL;
-        surface->impl.captured = NULL;
-        surface->impl.hovered = NULL;
-        surface->impl.modal = NULL;
-        surface->impl.focus_count = 0u;
-        surface->impl.default_focus = NULL;
-        surface->impl.last_press_widget = NULL;
-        surface->impl.last_press_button = 0u;
+        clear_surface_refs(surface);
+        wui_tk_widget_storage_leave();
     }
     surface->impl.root = root;
     if (root) {
@@ -1533,13 +1551,19 @@ bool wui_tk_surface_finish(wui_tk_surface *surface) {
     if (surface->impl.busy) {
         return false;
     }
-    while (surface->impl.overlay_count) {
-        (void)wui_tk_surface_remove_overlay(
-            surface, surface->impl.overlays[surface->impl.overlay_count - 1u]);
+    wui_tk_widget_storage_enter();
+    /* Suppress frame requests and re-entrant prepare or dispatch calls while
+       retiring overlays and root; queued posts drain once busy clears. */
+    surface->impl.busy = true;
+    surface->impl.host.request_frame = NULL;
+    while (surface->impl.overlay_count || surface->impl.root) {
+        detach_all_overlays(surface);
+        if (surface->impl.root) {
+            wui_tk_widget_detach(surface->impl.root);
+        }
     }
-    while (surface->impl.root) {
-        wui_tk_widget_detach(surface->impl.root);
-    }
+    clear_surface_refs(surface);
+    surface->impl.busy = false;
     while (surface->impl.post_count) {
         wui_tk_surface_post_entry post = surface->impl.post[0];
         surface->impl.post_count--;
@@ -1547,6 +1571,7 @@ bool wui_tk_surface_finish(wui_tk_surface *surface) {
                 surface->impl.post_count * sizeof(surface->impl.post[0]));
         post.fn(surface, post.userdata);
     }
+    wui_tk_widget_storage_leave();
     free(surface->impl.post);
     free(surface->impl.overlays);
     free(surface->impl.focus_stack);

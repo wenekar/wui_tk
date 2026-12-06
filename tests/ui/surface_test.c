@@ -1282,6 +1282,165 @@ static void deliver_window_focus_test(void) {
     wui_tk_widget_destroy(&overlay.widget);
 }
 
+struct teardown_root_probe {
+    wui_tk_widget *content;
+    int prepares;
+};
+
+static void teardown_root_prepare(wui_tk_widget *widget) {
+    struct teardown_root_probe *probe = widget->userdata;
+    probe->prepares++;
+    if (probe->content && widget->first_child != probe->content) {
+        if (probe->content->parent) {
+            (void)wui_tk_widget_remove_child(probe->content->parent, probe->content);
+        }
+        (void)wui_tk_widget_insert_child(widget, probe->content, widget->first_child);
+    }
+}
+
+static const wui_tk_widget_ops TEARDOWN_ROOT_OPS = {
+    .name = "teardown-root-probe",
+    .prepare = teardown_root_prepare,
+};
+
+static void destroy_with_overlays_skips_prepare_and_frame_request_test(void) {
+    struct host_probe host = {0};
+    const wui_tk_surface_host surface_host = { .request_frame = request_frame };
+    wui_tk_surface surface = {0};
+    wui_tk_surface_init(&surface, &surface_host, &host);
+
+    wui_tk_widget *content = wui_tk_column_new(NULL);
+    assert(content);
+    wui_tk_scrollview *sv = wui_tk_scrollview_new(content);
+    assert(sv);
+
+    struct focus_probe root_focus = {0};
+    wui_tk_widget root_focusable = {0};
+    wui_tk_widget_init(&root_focusable, &FOCUS_OPS, &root_focus);
+    wui_tk_widget_set_focusable(&root_focusable, true);
+    assert(wui_tk_widget_add_child(content, &root_focusable));
+
+    struct teardown_root_probe root_probe = { .content = content };
+    wui_tk_widget root = {0};
+    wui_tk_widget_init(&root, &TEARDOWN_ROOT_OPS, &root_probe);
+
+    struct focus_probe overlay_focus = {0};
+    wui_tk_widget modal_overlay = {0};
+    wui_tk_widget modal_child = {0};
+    wui_tk_widget_init(&modal_overlay, NULL, NULL);
+    wui_tk_widget_set_modal(&modal_overlay, true);
+    wui_tk_widget_init(&modal_child, &FOCUS_OPS, &overlay_focus);
+    wui_tk_widget_set_focusable(&modal_child, true);
+    assert(wui_tk_widget_add_child(&modal_overlay, &modal_child));
+
+    struct pointer_probe hover_probe = {0};
+    wui_tk_widget hover_overlay = {0};
+    wui_tk_widget_init(&hover_overlay, &POINTER_PROBE_OPS, &hover_probe);
+    wui_tk_widget_set_fixed_size(&hover_overlay, wui_tk_vec2i_make(60, 60));
+
+    assert(wui_tk_surface_set_root(&surface, &root));
+    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(120, 80));
+    wui_tk_surface_focus(&surface, &root_focusable);
+    assert(root_focus.focus_in == 1);
+
+    assert(wui_tk_surface_add_overlay(&surface, &modal_overlay));
+    assert(wui_tk_surface_focused(&surface) == &modal_child);
+    assert(overlay_focus.focus_in == 1 && root_focus.focus_out == 1);
+
+    assert(wui_tk_surface_add_overlay(&surface, &hover_overlay));
+    wui_tk_ui_event move = wui_tk_ui_event_pointer(
+        (wui_tk_pointer_event){
+            .kind = WUI_TK_POINTER_MOTION,
+            .pos = { .x = 10, .y = 10 },
+        },
+        0u);
+    wui_tk_surface_dispatch(&surface, &move);
+    assert(hover_probe.motions == 1);
+
+    /* Detach caller-owned content before surface teardown; teardown must not
+       run prepare() on root or request another frame while dropping overlays. */
+    assert(wui_tk_widget_remove_child(&root, content));
+    (void)wui_tk_surface_take_frame_request(&surface);
+    int prepares_before = root_probe.prepares;
+    int requests_before = host.requests;
+    int root_focus_in_before = root_focus.focus_in;
+
+    wui_tk_surface_destroy(&surface);
+
+    assert(root_probe.prepares == prepares_before);
+    assert(host.requests == requests_before);
+    assert(root_focus.focus_in == root_focus_in_before);
+    assert(overlay_focus.focus_out == 1);
+    assert(hover_probe.leaves == 1);
+    assert(wui_tk_surface_overlay_count(&surface) == 0u);
+    assert(wui_tk_surface_root(&surface) == NULL);
+    assert(wui_tk_widget_surface(&root) == NULL);
+    assert(wui_tk_widget_surface(&modal_overlay) == NULL);
+    assert(wui_tk_widget_surface(&hover_overlay) == NULL);
+    assert(content->parent == NULL);
+
+    /* Destroying root must leave detached caller content and its heap child live. */
+    wui_tk_widget_destroy(&root);
+    assert(!wui_tk_widget_is_destroyed(content));
+    assert(!wui_tk_widget_is_destroyed(wui_tk_scrollview_widget(sv)));
+    assert(wui_tk_widget_remove_child(content, wui_tk_scrollview_widget(sv)));
+    wui_tk_widget_destroy(wui_tk_scrollview_widget(sv));
+    assert(wui_tk_widget_remove_child(content, &root_focusable));
+    wui_tk_widget_destroy(&root_focusable);
+    wui_tk_widget_destroy(content);
+    wui_tk_widget_destroy(&modal_overlay);
+    wui_tk_widget_destroy(&hover_overlay);
+}
+
+static void set_root_null_with_overlays_skips_retiring_prepare_test(void) {
+    wui_tk_surface surface = {0};
+    wui_tk_surface_init(&surface, NULL, NULL);
+
+    wui_tk_widget content = {0};
+    wui_tk_widget_init(&content, NULL, NULL);
+    struct focus_probe root_focus = {0};
+    wui_tk_widget root_focusable = {0};
+    wui_tk_widget_init(&root_focusable, &FOCUS_OPS, &root_focus);
+    wui_tk_widget_set_focusable(&root_focusable, true);
+    assert(wui_tk_widget_add_child(&content, &root_focusable));
+
+    struct teardown_root_probe root_probe = { .content = &content };
+    wui_tk_widget root = {0};
+    wui_tk_widget_init(&root, &TEARDOWN_ROOT_OPS, &root_probe);
+
+    struct focus_probe overlay_focus = {0};
+    wui_tk_widget modal_overlay = {0};
+    wui_tk_widget modal_child = {0};
+    wui_tk_widget_init(&modal_overlay, NULL, NULL);
+    wui_tk_widget_set_modal(&modal_overlay, true);
+    wui_tk_widget_init(&modal_child, &FOCUS_OPS, &overlay_focus);
+    wui_tk_widget_set_focusable(&modal_child, true);
+    assert(wui_tk_widget_add_child(&modal_overlay, &modal_child));
+
+    assert(wui_tk_surface_set_root(&surface, &root));
+    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(100, 60));
+    wui_tk_surface_focus(&surface, &root_focusable);
+    assert(wui_tk_surface_add_overlay(&surface, &modal_overlay));
+    assert(wui_tk_surface_focused(&surface) == &modal_child);
+
+    assert(wui_tk_widget_remove_child(&root, &content));
+    int prepares_before = root_probe.prepares;
+    int root_focus_in_before = root_focus.focus_in;
+
+    assert(wui_tk_surface_set_root(&surface, NULL));
+    assert(root_probe.prepares == prepares_before);
+    assert(root_focus.focus_in == root_focus_in_before);
+    assert(overlay_focus.focus_out == 1);
+    assert(content.parent == NULL);
+    assert(wui_tk_surface_overlay_count(&surface) == 0u);
+    assert(wui_tk_widget_surface(&modal_overlay) == NULL);
+
+    wui_tk_surface_destroy(&surface);
+    wui_tk_widget_destroy(&root);
+    wui_tk_widget_destroy(&content);
+    wui_tk_widget_destroy(&modal_overlay);
+}
+
 int main(void) {
     surface_post_runs_after_dispatch_test();
     overlay_layer_test();
@@ -1297,6 +1456,8 @@ int main(void) {
     zero_size_retains_layout_test();
     destroy_releases_focus_capture_test();
     destroy_detaches_external_root_test();
+    destroy_with_overlays_skips_prepare_and_frame_request_test();
+    set_root_null_with_overlays_skips_retiring_prepare_test();
     set_scale_rescales_styled_size_test();
     nested_scale_change_keeps_text_visible_test();
     zero_surface_test();
