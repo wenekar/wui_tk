@@ -1000,11 +1000,18 @@ typedef struct wui_tk_widget_ops {
     /* Releases widget-specific interaction state when the widget becomes disabled. */
     void (*cancel_interaction)(struct wui_tk_widget *widget);
     /* Returns the tooltip for the widget region under pos, in surface coordinates, or NULL
-     * or an empty string when that region has no tooltip. The surface calls the callback on
-     * pointer motion while the widget has no tooltip set with wui_tk_widget_set_tooltip(),
-     * and copies the returned string before it uses the string, so the widget can return a
-     * reused buffer. A different string replaces the visible tooltip. Do not modify the
-     * widget tree inside the callback. */
+     * or an empty string when that region has no tooltip, which passes the query on to the
+     * ancestors. The surface calls the callback while the widget has no static tooltip
+     * (wui_tk_widget_set_tooltip() or wui_tk_node_desc.tooltip) and the pointer rests on the
+     * widget or on a descendant without a tooltip: during pointer dispatch, and during the
+     * next surface prepare pass after a static tooltip on the hovered widget or an ancestor
+     * changes. wui_tk_surface_prepare() runs that pass, and so do wui_tk_surface_dispatch(),
+     * wui_tk_surface_build_scene(), and the surface calls that prepare the tree, such as
+     * wui_tk_surface_resize(). The surface copies the returned string before it uses the
+     * string, so the widget can return a reused buffer. A different string replaces the
+     * visible tooltip. A widget with this callback is a pointer hit target where
+     * ops->hit_test reports a hit, or across its bounds without ops->hit_test. Do not modify
+     * the widget tree inside the callback. */
     const char *(*tooltip)(const struct wui_tk_widget *widget, wui_tk_vec2i pos);
 } wui_tk_widget_ops;
 
@@ -1108,16 +1115,19 @@ WUI_TK_EXPORT bool wui_tk_widget_set_accessible_description(struct wui_tk_widget
 WUI_TK_EXPORT bool wui_tk_widget_set_accessible_invalid(struct wui_tk_widget *widget, bool invalid);
 WUI_TK_EXPORT void wui_tk_widget_set_accessibility_ignored(struct wui_tk_widget *widget, bool ignored);
 
-/* Copies text as the tooltip that the surface shows after the pointer rests on widget, or
- * on a descendant without a tooltip, for the hover delay. A disabled widget shows its
- * tooltip. While widget has no accessible description, accessibility clients read the
- * tooltip as its description. Pass NULL or an empty string to remove the tooltip. Returns
- * WUI_TK_ERR_INVALID_ARG for a NULL or destroyed widget, or WUI_TK_ERR_OUT_OF_MEMORY on
- * allocation failure. The previous tooltip survives failure. */
+/* Copies text as the static tooltip that the surface shows after the pointer rests on
+ * widget, or on a descendant without a tooltip, for the hover delay. A disabled widget shows
+ * its tooltip. A widget with a static tooltip is a pointer hit target across its whole
+ * bounds, even where ops->hit_test reports a miss, so a passive widget such as a plain label
+ * or a decorative icon stops passing pointer input to the widget behind it. While widget has
+ * no accessible description, accessibility clients read the tooltip as its description.
+ * Pass NULL or an empty string to remove the tooltip. Returns WUI_TK_ERR_INVALID_ARG for a
+ * NULL or destroyed widget, or WUI_TK_ERR_OUT_OF_MEMORY on allocation failure. The previous
+ * tooltip survives failure. */
 WUI_TK_EXPORT wui_tk_status wui_tk_widget_set_tooltip(struct wui_tk_widget *widget, const char *text);
-/* Returns the tooltip copied by wui_tk_widget_set_tooltip(), borrowed until the tooltip
- * changes or widget is destroyed. Returns NULL for a NULL widget or a widget without a
- * tooltip. */
+/* Returns the static tooltip of widget, set by wui_tk_widget_set_tooltip() or by a view
+ * descriptor (wui_tk_node_desc.tooltip), borrowed until the tooltip changes or widget is
+ * destroyed. Returns NULL for a NULL widget or a widget without a static tooltip. */
 WUI_TK_EXPORT const char *wui_tk_widget_tooltip(const struct wui_tk_widget *widget);
 
 /* Appends an initialized, detached child. Returns false for invalid widgets, a cycle, or a
@@ -1714,9 +1724,10 @@ typedef struct wui_tk_node_desc {
     struct wui_tk_widget **bind_widget;
     wui_tk_node_props props;
     wui_tk_node_bindings bind;
-    /* Tooltip copied into the widget. An empty slice removes the tooltip, except on a
-     * WUI_TK_NODE_WIDGET node, which applies a nonempty slice and otherwise preserves the
-     * widget's own tooltip. */
+    /* Tooltip copied into the widget. An empty slice removes the tooltip. On a
+     * WUI_TK_NODE_WIDGET node, an empty slice removes the tooltip only when the previous
+     * descriptor of the node applied one, and otherwise preserves the tooltip that the
+     * application set on the widget. */
     wui_tk_str tooltip;
 } wui_tk_node_desc;
 

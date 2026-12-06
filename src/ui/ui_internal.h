@@ -107,8 +107,8 @@ wui_tk_status wui_tk_widget_set_tooltip_str(struct wui_tk_widget *widget, wui_tk
 
 /* Retained tooltip helpers (src/ui/tooltip.c). The surface creates its tooltip state on
    first use and shows the tooltip in an internal label outside the widget tree and the
-   overlay list. A dismissal (pointer press, wheel, key press, pointer capture) keeps the
-   owner suppressed until the pointer reaches another owner or region; a cancellation
+   overlay list. A dismissal (pointer press, wheel, keyboard input, pointer capture) keeps
+   the owner suppressed until the pointer reaches another owner or region; a cancellation
    (window focus loss, viewport change, root replacement) drops the owner. Forgetting a
    subtree runs no application callbacks, and a tooltip change defers evaluation to the
    prepare pass because the setter can run inside an event handler. */

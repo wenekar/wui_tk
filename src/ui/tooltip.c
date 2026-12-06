@@ -67,11 +67,25 @@ static wui_tk_widget *tooltip_find_owner(wui_tk_surface *surface, const char **a
     if (!hovered || wui_tk_widget_stale(surface, hovered)) {
         return NULL;
     }
+    /* Pointer events bubble no further than the active modal, and the hit test reports the
+       modal itself for a position outside it, so a widget that the modal blocks never owns
+       the tooltip, and its region callback never runs. */
+    wui_tk_widget *modal = surface->impl.modal;
+    wui_tk_widget *stop = NULL;
+    if (modal && wui_tk_widget_is_ancestor(modal, hovered)) {
+        if (hovered == modal && !wui_tk_rect2i_contains(modal->bounds, surface->impl.pointer)) {
+            return NULL;
+        }
+        stop = modal;
+    }
     for (wui_tk_widget *w = hovered; w; w = w->parent) {
         const char *text = tooltip_at(w, surface->impl.pointer);
         if (text) {
             *atext = text;
             return w;
+        }
+        if (w == stop) {
+            break;
         }
     }
     return NULL;
@@ -151,7 +165,10 @@ static void tooltip_show(wui_tk_surface *surface, struct wui_tk_surface_tooltip 
     tip->anchor = surface->impl.pointer;
     tip->phase = TOOLTIP_VISIBLE;
     tip->show_at = 0u;
-    wui_tk_widget_invalidate_flags(wui_tk_label_widget(tip->label), WUI_TK_WIDGET_INVALIDATE_LAYOUT);
+    /* Measure on every show: the label keeps its measurement when the text repeats, and
+       viewport, theme, and scale changes since the last show invalidate only the widget tree
+       and the overlays. */
+    wui_tk_widget_invalidate(wui_tk_label_widget(tip->label));
     wui_tk_surface_request_frame(surface);
 }
 
@@ -237,9 +254,7 @@ void wui_tk_surface_tooltip_forget(wui_tk_surface *surface, const wui_tk_widget 
 
 void wui_tk_surface_tooltip_sync_modal(wui_tk_surface *surface, const wui_tk_widget *modal) {
     struct wui_tk_surface_tooltip *tip = surface ? surface->impl.tooltip : NULL;
-    /* An owner that contains the modal stays reachable through the modal content. */
-    if (tip && tip->owner && modal && !wui_tk_widget_is_ancestor(modal, tip->owner) &&
-        !wui_tk_widget_is_ancestor(tip->owner, modal)) {
+    if (tip && tip->owner && modal && !wui_tk_widget_is_ancestor(modal, tip->owner)) {
         tooltip_hide(surface, tip, TOOLTIP_IDLE, false);
     }
 }

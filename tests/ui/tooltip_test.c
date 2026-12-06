@@ -1,6 +1,6 @@
 /* Retained tooltip tests: hover delay and deadline, grace period, hide triggers, disabled
- * owners, region callbacks, owner destruction, placement, view descriptors, accessibility,
- * and script replay. */
+ * owners, region callbacks, owner destruction, placement and remeasurement, owners blocked
+ * by a parent-attached modal, view descriptors, accessibility, and script replay. */
 
 #include "../../src/ui/ui_internal.h"
 
@@ -232,6 +232,9 @@ typedef enum trigger {
     TRIGGER_MOVE_AWAY,
     TRIGGER_PRESS,
     TRIGGER_KEY,
+    TRIGGER_SHORTCUT,
+    TRIGGER_TEXT,
+    TRIGGER_COMPOSITION,
     TRIGGER_WHEEL,
     TRIGGER_FOCUS_LOSS,
     TRIGGER_FOCUS_LOSS_DELIVERED,
@@ -283,6 +286,26 @@ static void hide_trigger_test(trigger which) {
     case TRIGGER_KEY: {
         wui_tk_key_event key = { .key = WUI_TK_UI_KEY_CHAR, .text = 'a', .pressed = 1u };
         wui_tk_ui_event ev = wui_tk_ui_event_key(key, 1600u);
+        (void)wui_tk_surface_dispatch(&f.surface, &ev);
+        suppressed = true;
+        break;
+    }
+    case TRIGGER_SHORTCUT: {
+        /* The YASL host delivers a keymap shortcut such as Ctrl+Z without a key event. */
+        wui_tk_ui_event ev = wui_tk_ui_event_shortcut(WUI_TK_COMMAND_UNDO, WUI_TK_EDIT_UNDO, 1600u);
+        (void)wui_tk_surface_dispatch(&f.surface, &ev);
+        suppressed = true;
+        break;
+    }
+    case TRIGGER_TEXT: {
+        wui_tk_ui_event ev = wui_tk_ui_event_text("x", 1u, 1600u);
+        (void)wui_tk_surface_dispatch(&f.surface, &ev);
+        suppressed = true;
+        break;
+    }
+    case TRIGGER_COMPOSITION: {
+        wui_tk_ime_text_event ime = { .data = "ka", .len = 2u, .begin = 2, .end = 2 };
+        wui_tk_ui_event ev = wui_tk_ui_event_composition(&ime, 1600u);
         (void)wui_tk_surface_dispatch(&f.surface, &ev);
         suppressed = true;
         break;
@@ -606,6 +629,117 @@ static void placement_test(void) {
     fixture_finish(&f);
 }
 
+static void fill_long_text(char *text, size_t len) {
+    for (size_t i = 0u; i < len; i++) {
+        text[i] = (i % 6u == 5u) ? ' ' : 'w';
+    }
+    text[len] = '\0';
+}
+
+/* Returns the tooltip bounds for a long string shown first in a viewport of narrow_w by 600,
+   or first at 1000 by 600 and again, unchanged, after the viewport shrinks to narrow_w. */
+static wui_tk_rect2i long_tooltip_rect(int32_t narrow_w, bool shrink) {
+    char long_text[401];
+    fill_long_text(long_text, 400u);
+    fixture f;
+    fixture_init(&f, wui_tk_vec2i_make(shrink ? 1000 : narrow_w, 600));
+    (void)button_at(&f, long_text, 10, 10);
+    rest(&f, 20, 15, 1000u);
+    assert(shows(&f, long_text));
+    if (shrink) {
+        assert(tooltip_rect(&f).width > narrow_w);
+        wui_tk_surface_resize(&f.surface, wui_tk_vec2i_make(narrow_w, 600));
+        assert(!shown(&f));
+        rest(&f, 20, 15, 3000u);
+        assert(shows(&f, long_text));
+    }
+    wui_tk_rect2i rect = tooltip_rect(&f);
+    /* The bounds hold the whole measured text instead of clipping a stale measurement. */
+    wui_tk_vec2i measured = wui_tk_surface_tooltip_widget(&f.surface)->measured_size;
+    assert(measured.x == rect.width && measured.y == rect.height);
+    fixture_finish(&f);
+    return rect;
+}
+
+static void remeasure_test(void) {
+    wui_tk_rect2i fresh = long_tooltip_rect(150, false);
+    wui_tk_rect2i shrunk = long_tooltip_rect(150, true);
+    assert(fresh.width <= 150);
+    assert(shrunk.width == fresh.width && shrunk.height == fresh.height);
+}
+
+static unsigned panel_calls;
+
+static const char *panel_tooltip(const wui_tk_widget *widget, wui_tk_vec2i pos) {
+    (void)widget;
+    (void)pos;
+    panel_calls++;
+    return "Panel region";
+}
+
+static const wui_tk_widget_ops PANEL_OPS = {
+    .name = "test-panel",
+    .event = modal_event,
+    .tooltip = panel_tooltip,
+};
+
+static void parent_modal_test(void) {
+    fixture f;
+    fixture_init(&f, wui_tk_vec2i_make(400, 300));
+    wui_tk_widget panel = {0};
+    wui_tk_widget_init(&panel, &PANEL_OPS, NULL);
+    assert(wui_tk_widget_add_child(&f.root, place(&panel, 0, 0, 300, 200)));
+    wui_tk_widget modal = {0};
+    wui_tk_widget_init(&modal, &MODAL_OPS, NULL);
+    assert(wui_tk_widget_add_child(&panel, place(&modal, 150, 100, 100, 80)));
+    wui_tk_widget *inner = place(wui_tk_button_widget(wui_tk_button_new(&modal, "I")), 160, 150, 60, 20);
+    assert(wui_tk_widget_set_tooltip(inner, "Inside the modal") == WUI_TK_OK);
+    frame(&f);
+
+    rest(&f, 20, 20, 1000u);
+    assert(shows(&f, "Panel region"));
+
+    /* A child of the owner that becomes modal blocks the owner and hides its tooltip. */
+    wui_tk_widget_set_modal(&modal, true);
+    frame(&f);
+    assert(!shown(&f));
+    unsigned calls = panel_calls;
+
+    /* Inside the modal the walk stops at the modal widget; outside it, the hit test reports
+       the modal itself, and nothing shows. */
+    rest(&f, 160, 110, 2000u);
+    assert(!shown(&f));
+    assert(wui_tk_surface_tooltip_deadline(&f.surface) == 0u);
+    rest(&f, 20, 20, 3000u);
+    assert(!shown(&f));
+    assert(wui_tk_surface_tooltip_deadline(&f.surface) == 0u);
+    assert(panel_calls == calls);
+
+    /* Tooltips inside the modal still show, and the modal owns its tooltip only inside its
+       bounds. */
+    rest(&f, 170, 155, 4000u);
+    assert(shows(&f, "Inside the modal"));
+    assert(wui_tk_widget_set_tooltip(&modal, "Modal") == WUI_TK_OK);
+    move(&f, 160, 110, 4600u);
+    assert(shows(&f, "Modal"));
+    move(&f, 20, 20, 4700u);
+    assert(!shown(&f));
+    tick(&f, 6000u);
+    assert(!shown(&f));
+    assert(panel_calls == calls);
+
+    /* Closing the modal makes the owner reachable again. */
+    wui_tk_widget_set_modal(&modal, false);
+    frame(&f);
+    rest(&f, 21, 21, 7000u);
+    assert(shows(&f, "Panel region"));
+    assert(panel_calls > calls);
+
+    wui_tk_widget_destroy(&panel);
+    assert(!shown(&f));
+    fixture_finish(&f);
+}
+
 static wui_tk_node_desc view_children[2];
 
 static void view_test(void) {
@@ -655,13 +789,27 @@ static void view_test(void) {
     assert(wui_tk_view_update(view, &root, NULL));
     assert(strcmp(wui_tk_widget_tooltip(&custom), "Supplied tooltip") == 0);
 
+    /* A supplied widget loses a tooltip that its descriptor applied once the descriptor
+       drops it. */
     view_children[0].tooltip = WUI_TK_LIT("");
     view_children[1].tooltip = WUI_TK_LIT("");
     assert(wui_tk_view_update(view, &root, NULL));
     assert(wui_tk_widget_tooltip(save) == NULL);
-    assert(strcmp(wui_tk_widget_tooltip(&custom), "Supplied tooltip") == 0);
+    assert(wui_tk_widget_tooltip(&custom) == NULL);
     frame(&f);
     assert(!shown(&f));
+
+    /* A tooltip that the application sets after the descriptor dropped its own survives
+       later updates. */
+    assert(wui_tk_widget_set_tooltip(&custom, "Own again") == WUI_TK_OK);
+    assert(wui_tk_view_update(view, &root, NULL));
+    assert(strcmp(wui_tk_widget_tooltip(&custom), "Own again") == 0);
+    view_children[1].tooltip = WUI_TK_LIT("Supplied again");
+    assert(wui_tk_view_update(view, &root, NULL));
+    assert(strcmp(wui_tk_widget_tooltip(&custom), "Supplied again") == 0);
+    view_children[1].tooltip = (wui_tk_str){0};
+    assert(wui_tk_view_update(view, &root, NULL));
+    assert(wui_tk_widget_tooltip(&custom) == NULL);
 
     assert(wui_tk_widget_remove_child(&f.root, wui_tk_view_root(view)));
     wui_tk_view_destroy(view);
@@ -748,6 +896,8 @@ int main(void) {
     region_callback_test();
     owner_destroyed_test();
     placement_test();
+    remeasure_test();
+    parent_modal_test();
     view_test();
     accessibility_test();
     script_test();

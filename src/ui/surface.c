@@ -1249,7 +1249,11 @@ static bool dispatch_keyboard(wui_tk_surface *surface, const wui_tk_ui_event *ev
     if (event_resets_click_chain(event)) {
         clear_last_press(surface);
     }
-    if (event->kind == WUI_TK_EVENT_KEY && event->data.key.action != WUI_TK_UI_KEY_RELEASE) {
+    /* A host can deliver a keymap shortcut or input-method text without a key press event,
+       so every keyboard input except a key release dismisses the tooltip. */
+    if (event->kind == WUI_TK_EVENT_KEY
+            ? event->data.key.action != WUI_TK_UI_KEY_RELEASE
+            : event->kind != WUI_TK_EVENT_DROP_FILES) {
         wui_tk_surface_tooltip_dismiss(surface);
     }
     if (key_shows_focus(event)) {
