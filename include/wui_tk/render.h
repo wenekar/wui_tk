@@ -128,20 +128,25 @@ WUI_TK_EXPORT wui_tk_status wui_tk_renderer_render_offscreen(
     uint32_t width, uint32_t height, float dpr, wui_tk_color clear,
     uint32_t frame_time_ms, uint8_t *out_rgba8, size_t out_bytes);
 
-/* Renders and presents scene into target when a GPU context is active.
- * Errors: WUI_TK_ERR_UNSUPPORTED when r is NULL or has no active GPU context; WUI_TK_ERR_IO
- * when the presentation engine did not show the frame, as when the surface is out of date,
- * and the next call rebuilds the swapchain. */
+/* Renders and presents scene into target through wui_tk_gpu_target_present() when a GPU
+ * context is active, synchronizing the role-based font atlas first when bound.
+ * Errors include WUI_TK_ERR_UNSUPPORTED when r is NULL or has no active GPU context,
+ * font-atlas synchronization failures, and the errors of wui_tk_gpu_target_present(),
+ * including WUI_TK_ERR_IO when the presentation engine did not show the frame, as when the
+ * surface is out of date, and the next call rebuilds the swapchain. */
 WUI_TK_EXPORT wui_tk_status wui_tk_renderer_present_target(
     wui_tk_renderer *r, wui_tk_gpu_target *target,
     const wui_tk_scene *scene, float dpr, wui_tk_color clear, uint32_t frame_time_ms);
 
 /* Renders, captures, and presents scene on target through wui_tk_gpu_target_capture() when a
- * GPU context is active. Writes 0 to out_width and out_height on failure, and the contents of
- * out_rgba8 are unspecified on failure.
- * Errors: WUI_TK_ERR_UNSUPPORTED when r is NULL or has no active GPU context; WUI_TK_ERR_IO
- * when the copy fails or the presentation engine did not show the frame, as when the surface
- * is out of date, and the next call rebuilds the swapchain. */
+ * GPU context is active, synchronizing the role-based font atlas first when bound. Writes 0
+ * to out_width and out_height on failure, and the contents of out_rgba8 are unspecified on
+ * failure.
+ * Errors include WUI_TK_ERR_UNSUPPORTED when r is NULL or has no active GPU context,
+ * font-atlas synchronization failures, and the errors of wui_tk_gpu_target_present() and
+ * wui_tk_gpu_target_capture(), including WUI_TK_ERR_IO when the copy fails or the
+ * presentation engine did not show the frame, as when the surface is out of date, and the
+ * next call rebuilds the swapchain. */
 WUI_TK_EXPORT wui_tk_status wui_tk_renderer_capture_target(
     wui_tk_renderer *r, wui_tk_gpu_target *target,
     const wui_tk_scene *scene, float dpr, wui_tk_color clear, uint32_t frame_time_ms,

@@ -239,8 +239,7 @@ typedef struct wui_tk_gpu_target_desc {
     void *metal_layer;
     void *userdata;
     /* Optional borrowed present hook, read on every frame by wui_tk_renderer_draw_grid() and
-     * stored at creation by wui_tk_gpu_target_create(); NULL disables it. As of 2026-12-05,
-     * every renderer ignores this field and calls no hook callback. */
+     * stored at creation by wui_tk_gpu_target_create(); NULL disables it. */
     const wui_tk_gpu_present_hook *present;
     uint32_t width;
     uint32_t height;

@@ -7,6 +7,9 @@
  * first argument, when given, selects the YASL backend: wayland or x11. */
 
 /* The checks are asserts, so preserve them in release builds. */
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#  define _POSIX_C_SOURCE 200809L
+#endif
 #ifdef NDEBUG
 #  undef NDEBUG
 #endif
@@ -25,9 +28,12 @@
 
 #include <assert.h>
 #include <errno.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define SKIP 77
 
@@ -77,6 +83,11 @@ static struct {
     unsigned watched_buffer_destroyed_early;
     bool saw_fence_info;
     bool saw_mode_info;
+    bool saw_id2_info;
+    bool saw_timing_info;
+    uint64_t last_present_id;
+    unsigned id2_presents;
+    unsigned timed_presents;
     VkPresentModeKHR last_present_mode;
     uint64_t copied_texels;
 } seen;
@@ -112,6 +123,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL stub_present(VkQueue queue, const VkPresen
     seen.presents++;
     seen.saw_fence_info = false;
     seen.saw_mode_info = false;
+    seen.saw_id2_info = false;
+    seen.saw_timing_info = false;
     for (const VkBaseInStructure *p = (const VkBaseInStructure *)info->pNext; p; p = p->pNext) {
         if (p->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_KHR) {
             seen.saw_fence_info = true;
@@ -121,6 +134,16 @@ static VKAPI_ATTR VkResult VKAPI_CALL stub_present(VkQueue queue, const VkPresen
             if (mi->swapchainCount > 0u && mi->pPresentModes) {
                 seen.last_present_mode = mi->pPresentModes[0];
             }
+        } else if (p->sType == VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR) {
+            const VkPresentId2KHR *id2 = (const VkPresentId2KHR *)p;
+            seen.saw_id2_info = true;
+            seen.id2_presents++;
+            if (id2->swapchainCount > 0u && id2->pPresentIds) {
+                seen.last_present_id = id2->pPresentIds[0];
+            }
+        } else if (p->sType == VK_STRUCTURE_TYPE_PRESENT_TIMINGS_INFO_EXT) {
+            seen.saw_timing_info = true;
+            seen.timed_presents++;
         }
     }
     /* An enqueue failure leaves the image acquired and the wait semaphore with a pending signal,
@@ -419,6 +442,12 @@ static void target_cases(wui_tk_gpu_context *ctx, wui_tk_gpu_target *t) {
         assert(t->needs_rebuild == expect_rebuild);
         assert(seen.swapchains == swapchains);
         assert(t->sc.swapchain == before);
+        if (NOT_SHOWN[i] == VK_ERROR_DEVICE_LOST) {
+            /* Clear the synthetic device-lost flag so later live checks on this context keep
+             * exercising normal maintenance1 release and wait paths. */
+            assert(atomic_load_explicit(&ctx->device_lost, memory_order_acquire));
+            atomic_store_explicit(&ctx->device_lost, false, memory_order_release);
+        }
         if (!expect_rebuild) {
             /* Wait for the empty consume submit so the next frame's retire pass flushes the
              * deferred image release deterministically. */
@@ -803,6 +832,10 @@ static void grid_cases(wui_tk_gpu_context *ctx, VkSurfaceKHR vk_surface,
         assert(inject.present == VK_SUCCESS);
         assert(st == WUI_TK_GPU_GRID_DROPPED);
         assert(seen.swapchains == swapchains);
+        if (NOT_SHOWN[i] == VK_ERROR_DEVICE_LOST) {
+            assert(atomic_load_explicit(&ctx->device_lost, memory_order_acquire));
+            atomic_store_explicit(&ctx->device_lost, false, memory_order_release);
+        }
         expect_grid_shown(&gc, GRID_FRAME, size, expect_rebuild, result_name(NOT_SHOWN[i]));
         if (!expect_rebuild) {
             assert(seen.releases == releases + 1u);
@@ -822,9 +855,12 @@ static void grid_cases(wui_tk_gpu_context *ctx, VkSurfaceKHR vk_surface,
 
     /* A suboptimal acquire across a resize presents the image acquired from the swapchain that
      * the resize built. A rebuild before the present would destroy that image's acquire
-     * semaphore while its signal is pending and drop the frame. */
+     * semaphore while its signal is pending and drop the frame. On X11, VkSurfaceCapabilitiesKHR
+     * fixes currentExtent to the window geometry, so a requested grid size change alone does not
+     * trigger a rebuild until the suboptimal acquire marks needs_rebuild. */
+    bool resize_rebuilds = (yasl_get_backend() != YASL_BACKEND_X11);
     inject.acquire = VK_SUBOPTIMAL_KHR;
-    expect_grid_shown(&gc, GRID_FRAME, resized, true, "a resize");
+    expect_grid_shown(&gc, GRID_FRAME, resized, resize_rebuilds, "a resize");
     assert(inject.acquire == VK_SUCCESS);
     expect_grid_shown(&gc, GRID_FRAME, resized, true, "a SUBOPTIMAL acquire");
 
@@ -1036,15 +1072,281 @@ static void borrowed_device_isolation_case(wui_tk_gpu_context *ctx) {
     wui_tk_gpu_destroy(borrowed);
 }
 
+typedef struct live_timing_state {
+    pthread_mutex_t lock;
+    uint64_t expected_refresh_ns;
+    uint64_t next_token;
+    uint32_t prepares;
+    uint32_t begins;
+    uint32_t last_caps;
+    uint32_t reports;
+    uint32_t shown;
+    uint32_t shown_estimated;
+    uint32_t shown_for_chain1;
+    uint64_t chain1_min_token;
+    uint64_t chain1_max_token;
+    bool track;
+} live_timing_state;
+
+static void live_sleep_ms(uint32_t ms) {
+    struct timespec ts = {
+        .tv_sec = (time_t)(ms / 1000u),
+        .tv_nsec = (long)((ms % 1000u) * 1000000u),
+    };
+    (void)nanosleep(&ts, NULL);
+}
+
+static void live_timing_prepare(void *ud, const wui_tk_gpu_present_info *info,
+                                wui_tk_gpu_present_request *req) {
+    live_timing_state *st = (live_timing_state *)ud;
+    pthread_mutex_lock(&st->lock);
+    st->prepares++;
+    st->last_caps = info->caps;
+    if (st->track && (info->caps & WUI_TK_GPU_PRESENT_CAP_FEEDBACK) != 0u) {
+        req->flags = WUI_TK_GPU_PRESENT_TRACK;
+        req->token = ++st->next_token;
+        req->cookie = (void *)(uintptr_t)(0x8000u + req->token);
+        req->frame_start_ns = wui_tk_time_now_ns();
+        req->refresh_hint_ns = st->expected_refresh_ns ? st->expected_refresh_ns : UINT64_C(20000000);
+        st->begins++;
+    }
+    pthread_mutex_unlock(&st->lock);
+}
+
+static void live_timing_report(void *ud, const wui_tk_gpu_present_report *r) {
+    live_timing_state *st = (live_timing_state *)ud;
+    assert(r->info.token != 0u);
+    assert(r->cookie == (void *)(uintptr_t)(0x8000u + r->info.token));
+    assert(r->info.received_ns != 0u);
+    assert(r->submit_ns != 0u);
+    assert(r->info.discarded == (r->info.presented_ns == 0u));
+    if (!r->info.discarded) {
+        uint64_t period = st->expected_refresh_ns ? st->expected_refresh_ns : UINT64_C(20000000);
+        /* Allow 1 ms for monotonic vs calibrated clock skew on presented_ns bounds. */
+        assert(r->info.presented_ns + UINT64_C(1000000) >= r->frame_start_ns);
+        assert(r->info.presented_ns <= r->submit_ns + 4u * period + UINT64_C(10000000));
+        assert(r->info.received_ns + UINT64_C(1000000) >= r->info.presented_ns);
+        if (st->expected_refresh_ns > 0u) {
+            assert(r->info.refresh_ns == st->expected_refresh_ns);
+        }
+    }
+    pthread_mutex_lock(&st->lock);
+    st->reports++;
+    if (!r->info.discarded) {
+        st->shown++;
+        if ((r->info.flags & WUI_TK_HOST_PRESENT_ESTIMATED) != 0u) {
+            st->shown_estimated++;
+        }
+        if (st->chain1_min_token > 0u && r->info.token >= st->chain1_min_token &&
+            r->info.token <= st->chain1_max_token) {
+            st->shown_for_chain1++;
+        }
+    }
+    pthread_mutex_unlock(&st->lock);
+}
+
+static uint32_t live_timing_wait_shown(live_timing_state *st, uint32_t want, uint32_t timeout_ms) {
+    uint64_t deadline = wui_tk_time_now_ns() + (uint64_t)timeout_ms * UINT64_C(1000000);
+    for (;;) {
+        pthread_mutex_lock(&st->lock);
+        uint32_t cur = st->shown;
+        pthread_mutex_unlock(&st->lock);
+        if (cur >= want || wui_tk_time_now_ns() >= deadline) {
+            return cur;
+        }
+        pump(2);
+        live_sleep_ms(2u);
+    }
+}
+
+static void present_timing_cases(wui_tk_gpu_context *ctx, VkSurfaceKHR vk_surface,
+                                 enum yasl_backend active_backend) {
+    const char *env_refresh = getenv("WUI_TK_TEST_REFRESH_NS");
+    uint64_t expected_refresh_ns = (active_backend == YASL_BACKEND_WAYLAND && env_refresh)
+        ? strtoull(env_refresh, NULL, 10) : 0u;
+
+    live_timing_state st = {
+        .expected_refresh_ns = expected_refresh_ns,
+        .track = true,
+    };
+    assert(pthread_mutex_init(&st.lock, NULL) == 0);
+    wui_tk_gpu_present_hook hook = {
+        .prepare = live_timing_prepare,
+        .report = live_timing_report,
+        .userdata = &st,
+    };
+
+    wui_tk_scene scene = {0};
+    assert(wui_tk_scene_reset(&scene, wui_tk_rect2f_make(0.0f, 0.0f, WIN_W, WIN_H)) == WUI_TK_OK);
+    assert(wui_tk_scene_add_rect(&scene, wui_tk_rect2f_make(20.0f, 20.0f, 80.0f, 40.0f),
+                                 wui_tk_rgb(60, 180, 220), 4.0f, wui_tk_rgb(0, 0, 0), 0.0f,
+                                 0xFu) == WUI_TK_OK);
+
+    unsigned idle_before = seen.device_wait_idle;
+    wui_tk_gpu_target *t = wui_tk_gpu_target_create(ctx, &(wui_tk_gpu_target_desc){
+        .vk_surface = (void *)vk_surface,
+        .width = WIN_W,
+        .height = WIN_H,
+        .present = &hook,
+    });
+    assert(t != NULL);
+
+    bool has_timing = t->sc.uses_timing;
+    uint64_t prev_id = 0u;
+    if (has_timing) {
+        assert(t->sc.uses_present_id2);
+        assert(t->sc.timing_queue_size > 0u);
+        for (unsigned i = 0u; i < 6u; i++) {
+            assert(target_present(t, &scene) == WUI_TK_OK);
+            assert(seen.saw_id2_info);
+            assert(seen.last_present_id > prev_id);
+            prev_id = seen.last_present_id;
+            pump(22);
+            live_sleep_ms(22u);
+        }
+        /* Exercise capture tracking through the stored present hook too. */
+        if (t->sc.capture_supported) {
+            size_t bytes = (size_t)t->sc.extent.width * (size_t)t->sc.extent.height * 4u;
+            uint8_t *px = (uint8_t *)malloc(bytes);
+            assert(px != NULL);
+            uint32_t w = 0u, h = 0u;
+            assert(wui_tk_gpu_target_capture(t, &scene, 1.0f, wui_tk_rgb(20, 40, 60), 0u,
+                                             px, bytes, &w, &h) == WUI_TK_OK);
+            assert(w == t->sc.extent.width && h == t->sc.extent.height);
+            assert(seen.saw_id2_info && seen.last_present_id > prev_id);
+            prev_id = seen.last_present_id;
+            free(px);
+        }
+        if (ctx->test_waiter_mode == WUI_TK_VK_WAITER_INLINE_ONLY) {
+            for (unsigned i = 0u; i < 5u; i++) {
+                live_sleep_ms(22u);
+                pump(0);
+                wui_tk_vk_timing_collect_inline(t);
+            }
+        }
+        uint32_t got_shown = live_timing_wait_shown(&st, 3u, 600u);
+        if (got_shown < 1u) {
+            fprintf(stderr, "vk_present_live: timing target expected SHOWN reports (got %u)\n",
+                    got_shown);
+        }
+        assert(got_shown >= 1u);
+        pthread_mutex_lock(&st.lock);
+        uint32_t last_caps = st.last_caps;
+        uint32_t shown_estimated = st.shown_estimated;
+        uint64_t tok_before = st.next_token;
+        pthread_mutex_unlock(&st.lock);
+        assert((last_caps & WUI_TK_GPU_PRESENT_CAP_FEEDBACK) != 0u);
+        assert((last_caps & WUI_TK_GPU_PRESENT_CAP_TARGET) == 0u);
+        if (t->sc.timing_estimated) {
+            assert((last_caps & WUI_TK_GPU_PRESENT_CAP_ESTIMATED) != 0u);
+            assert(shown_estimated >= 1u);
+        }
+
+        /* Live resize across U5=b grace collection: present IDs stay monotonic across rebuild. */
+        assert(target_present(t, &scene) == WUI_TK_OK);
+        uint64_t id_before_resize = seen.last_present_id;
+        assert(id_before_resize > prev_id);
+        pthread_mutex_lock(&st.lock);
+        st.chain1_min_token = tok_before + 1u;
+        st.chain1_max_token = st.next_token;
+        pthread_mutex_unlock(&st.lock);
+
+        assert(wui_tk_gpu_target_resize(t, WIN_W - 24u, WIN_H - 12u) == WUI_TK_OK);
+        assert(target_present(t, &scene) == WUI_TK_OK);
+        assert(seen.saw_id2_info && seen.last_present_id > id_before_resize);
+        for (unsigned i = 0u; i < 4u; i++) {
+            live_sleep_ms(22u);
+            pump(0);
+            assert(target_present(t, &scene) == WUI_TK_OK);
+        }
+    } else {
+        /* Lavapipe or timing-less surface: no FEEDBACK cap, no tracked reports. */
+        for (unsigned i = 0u; i < 4u; i++) {
+            assert(target_present(t, &scene) == WUI_TK_OK);
+        }
+        assert(st.prepares == 4u);
+        assert((st.last_caps & WUI_TK_GPU_PRESENT_CAP_FEEDBACK) == 0u);
+        assert(st.begins == 0u && st.reports == 0u);
+    }
+
+    wui_tk_gpu_target_destroy(t);
+    pthread_mutex_lock(&st.lock);
+    assert(st.reports == st.begins);
+    uint32_t target_begins = st.begins;
+    uint32_t target_shown = st.shown;
+    uint32_t chain1_grace = st.shown_for_chain1;
+    pthread_mutex_unlock(&st.lock);
+    if (ctx->maint1) {
+        assert(seen.device_wait_idle == idle_before);
+    }
+
+#ifdef WUI_TK_ENABLE_CELL_GRID
+    /* Verify grid path reads td->present per frame (hook attached, then detached). */
+    live_timing_state gst = {
+        .expected_refresh_ns = expected_refresh_ns,
+        .track = true,
+    };
+    assert(pthread_mutex_init(&gst.lock, NULL) == 0);
+    wui_tk_gpu_present_hook ghook = {
+        .prepare = live_timing_prepare,
+        .report = live_timing_report,
+        .userdata = &gst,
+    };
+    struct grid_case gc = {
+        .ctx = ctx,
+        .drawable = { .vk_surface = (void *)vk_surface, .present = &ghook },
+    };
+    const wui_tk_vec2i size = wui_tk_vec2i_make(WIN_W, WIN_H);
+    for (unsigned i = 0u; i < 4u; i++) {
+        assert(grid_present(&gc, GRID_FRAME, size, NULL) == WUI_TK_GPU_GRID_PRESENTED);
+        live_sleep_ms(22u);
+        pump(0);
+    }
+    uint32_t prepares_with_hook = gst.prepares;
+    assert(prepares_with_hook == 4u);
+
+    /* Detach hook per frame without recreating the grid surface. */
+    gc.drawable.present = NULL;
+    assert(grid_present(&gc, GRID_FRAME, size, NULL) == WUI_TK_GPU_GRID_PRESENTED);
+    assert(gst.prepares == prepares_with_hook);
+
+    if (has_timing) {
+        uint32_t gshown = live_timing_wait_shown(&gst, 1u, 600u);
+        assert(gshown >= 1u);
+    } else {
+        assert(gst.begins == 0u && gst.reports == 0u);
+    }
+    wui_tk_gpu_grid_surface_free(gc.surface.gpu);
+    pthread_mutex_lock(&gst.lock);
+    assert(gst.reports == gst.begins);
+    uint32_t grid_shown = gst.shown;
+    pthread_mutex_unlock(&gst.lock);
+    pthread_mutex_destroy(&gst.lock);
+    printf("vk_present_live: timing=%d target(begins=%u shown=%u chain1_grace=%u) grid(shown=%u)\n",
+           (int)has_timing, target_begins, target_shown, chain1_grace, grid_shown);
+#else
+    printf("vk_present_live: timing=%d target(begins=%u shown=%u chain1_grace=%u)\n",
+           (int)has_timing, target_begins, target_shown, chain1_grace);
+#endif
+
+    pthread_mutex_destroy(&st.lock);
+    wui_tk_scene_destroy(&scene);
+}
+
 int main(int argc, char **argv) {
     enum yasl_backend backend = YASL_BACKEND_AUTO;
-    if (argc > 1) {
-        if (strcmp(argv[1], "wayland") == 0) {
+    uint32_t waiter_mode = WUI_TK_VK_WAITER_AUTO;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "wayland") == 0) {
             backend = YASL_BACKEND_WAYLAND;
-        } else if (strcmp(argv[1], "x11") == 0) {
+        } else if (strcmp(argv[i], "x11") == 0) {
             backend = YASL_BACKEND_X11;
+        } else if (strcmp(argv[i], "--fallback") == 0) {
+            waiter_mode = WUI_TK_VK_WAITER_FALLBACK;
+        } else if (strcmp(argv[i], "--inline") == 0) {
+            waiter_mode = WUI_TK_VK_WAITER_INLINE_ONLY;
         } else {
-            fprintf(stderr, "usage: %s [wayland|x11]\n", argv[0]);
+            fprintf(stderr, "usage: %s [wayland|x11] [--fallback|--inline]\n", argv[0]);
             return 2;
         }
     }
@@ -1091,6 +1393,7 @@ int main(int argc, char **argv) {
                                       &vk_surface) == VK_SUCCESS);
 
     install_stubs(ctx);
+    ctx->test_waiter_mode = waiter_mode;
     unsigned swapchains = seen.swapchains;
     wui_tk_gpu_target *target = wui_tk_gpu_target_create(ctx, &(wui_tk_gpu_target_desc){
         .vk_surface = (void *)vk_surface, .width = WIN_W, .height = WIN_H,
@@ -1117,6 +1420,7 @@ int main(int argc, char **argv) {
 #endif
 
     two_window_close_cases(ctx, vk_surface);
+    present_timing_cases(ctx, vk_surface, yasl_get_backend());
     borrowed_device_isolation_case(ctx);
 
     if (ctx->maint1) {

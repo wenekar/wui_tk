@@ -1196,6 +1196,45 @@ static void test_renderer_render_xrgb_parity(void) {
 }
 #endif
 
+static void test_renderer_capture_target_early_zero(void) {
+    wui_tk_scene scene = {0};
+    assert(wui_tk_scene_reset(&scene, wui_tk_rect2f_make(0.0f, 0.0f, 16.0f, 16.0f)) == WUI_TK_OK);
+    uint8_t px[16 * 16 * 4];
+    uint32_t out_w = 0xDEADBEEFu;
+    uint32_t out_h = 0xCAFEBABEu;
+    assert(wui_tk_renderer_capture_target(
+        NULL, NULL, &scene, 1.0f, wui_tk_rgb(0, 0, 0), 0u, px, sizeof(px),
+        &out_w, &out_h) == WUI_TK_ERR_UNSUPPORTED);
+    assert(out_w == 0u && out_h == 0u);
+
+    wui_tk_renderer *cpu_r = wui_tk_renderer_create(&(wui_tk_renderer_desc){
+        .disable_gpu = true,
+    });
+    assert(cpu_r != NULL);
+    out_w = 0x12345678u;
+    out_h = 0x87654321u;
+    assert(wui_tk_renderer_capture_target(
+        cpu_r, NULL, &scene, 1.0f, wui_tk_rgb(0, 0, 0), 0u, px, sizeof(px),
+        &out_w, &out_h) == WUI_TK_ERR_UNSUPPORTED);
+    assert(out_w == 0u && out_h == 0u);
+    wui_tk_renderer_destroy(cpu_r);
+
+    wui_tk_renderer *gpu_r = wui_tk_renderer_create(&(wui_tk_renderer_desc){
+        .gpu = { .allow_software_vulkan = true },
+    });
+    assert(gpu_r != NULL);
+    if (wui_tk_renderer_gpu(gpu_r) != NULL) {
+        out_w = 0x55AA55AAu;
+        out_h = 0xAA55AA55u;
+        assert(wui_tk_renderer_capture_target(
+            gpu_r, NULL, &scene, 1.0f, wui_tk_rgb(0, 0, 0), 0u, px, sizeof(px),
+            &out_w, &out_h) == WUI_TK_ERR_INVALID_ARG);
+        assert(out_w == 0u && out_h == 0u);
+    }
+    wui_tk_renderer_destroy(gpu_r);
+    wui_tk_scene_destroy(&scene);
+}
+
 int main(void) {
 #ifdef WUI_TK_ENABLE_CPU_RENDER
     test_srgb_and_pair_luts();
@@ -1275,6 +1314,7 @@ int main(void) {
 #endif
 
     wui_tk_gpu_destroy(ctx);
+    test_renderer_capture_target_early_zero();
     printf("test_render: all assertions passed\n");
     return 0;
 }

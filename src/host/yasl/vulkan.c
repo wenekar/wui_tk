@@ -139,6 +139,9 @@ bool wui_tk_yasl_gpu_draw(
     wui_tk_yasl_window *w = (wui_tk_yasl_window *)yasl_surface_get_userdata(s);
     if (w && w->surface == s) {
         wv->drawable.allow_tearing = w->unpaced;
+        wv->drawable.present = &w->hook;
+    } else {
+        wv->drawable.present = NULL;
     }
     /* A size change starts a resize transaction. */
     transaction = transaction || (wv->has_size && !wui_tk_vec2i_eq(wv->last_size, size));

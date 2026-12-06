@@ -874,6 +874,7 @@ static bool grid_target_prepare(
         }
     }
     gs->target->allow_tearing = td->allow_tearing;
+    wui_tk_vk_timing_frame_start(gs->target);
     if (!wui_tk_vk_target_ensure_swapchain(
             gs->target, (uint32_t)size.x, (uint32_t)size.y, td->allow_tearing, transaction)) {
         return false;
@@ -1037,7 +1038,8 @@ enum frame_submit_result {
 
 static enum frame_submit_result frame_submit(
     wui_tk_gpu_context *ctx, struct wui_tk_vk_grid_surface *gs, wui_tk_vk_frame_slot *slot,
-    uint32_t image_index, uint32_t acq_idx, bool unpaced, bool transaction) {
+    uint32_t image_index, uint32_t acq_idx, bool unpaced, bool transaction,
+    const wui_tk_gpu_present_hook *hook) {
     wui_tk_gpu_target *t = gs->target;
     ctx->vk.CmdEndRendering(slot->cmd);
     VkImageMemoryBarrier2 to_present = image_barrier(
@@ -1104,7 +1106,7 @@ static enum frame_submit_result frame_submit(
     gs->last_serial = serial;
     wui_tk_vk_mark_acquire_consumed(t, acq_idx, serial);
 
-    if (wui_tk_vk_present(t, image_index, pslot_idx, serial, unpaced, transaction) ==
+    if (wui_tk_vk_present(t, image_index, pslot_idx, serial, unpaced, transaction, hook) ==
         WUI_TK_VK_PRESENT_SHOWN) {
         return SUBMIT_PRESENTED;
     }
@@ -1372,7 +1374,7 @@ static wui_tk_gpu_grid_status draw_built(
     commands_record(ctx, g, slot->cmd, slot_idx, offsets, target_bounds(gs->target, fb->size),
                     target_uses_stretch(gs->target, fb->size), gs->target->sc.extent);
     enum frame_submit_result submit = frame_submit(
-        ctx, gs, slot, image_index, acq_idx, td->allow_tearing, fb->transaction);
+        ctx, gs, slot, image_index, acq_idx, td->allow_tearing, fb->transaction, td->present);
     if (submit == SUBMIT_FAILED) {
         uploads_forget(g);
         return WUI_TK_GPU_GRID_DROPPED;
@@ -1634,7 +1636,7 @@ static bool present_pixels(
     ctx->vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g->pipelines[PIPE_COPY]);
     ctx->vk.CmdDraw(cmd, 6u, 1u, 0u, 0u);
     enum frame_submit_result submit = frame_submit(
-        ctx, gs, slot, image_index, acq_idx, td->allow_tearing, fb->transaction);
+        ctx, gs, slot, image_index, acq_idx, td->allow_tearing, fb->transaction, td->present);
     if (submit == SUBMIT_FAILED) {
         gs->pixels.layout = VK_IMAGE_LAYOUT_UNDEFINED;
         return false;

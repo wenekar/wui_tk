@@ -864,6 +864,7 @@ static wui_tk_status vk_target_render_internal(
         wui_tk_vk_buffer_destroy(ctx, &slot->staging);
     }
     wui_tk_gpu_collect_retirements(ctx);
+    wui_tk_vk_timing_frame_start(target);
     wui_tk_vk_target_retire_pass(target);
 
     uint32_t req_w = target->req_width > 0u ? target->req_width : (uint32_t)scene->viewport.width;
@@ -1070,8 +1071,8 @@ static wui_tk_status vk_target_render_internal(
         }
     }
 
-    if (wui_tk_vk_present(target, image_index, pslot_idx, serial, target->allow_tearing, false) !=
-        WUI_TK_VK_PRESENT_SHOWN) {
+    if (wui_tk_vk_present(target, image_index, pslot_idx, serial, target->allow_tearing, false,
+                          target->present_hook) != WUI_TK_VK_PRESENT_SHOWN) {
         return WUI_TK_ERR_IO;
     }
     if (out_rgba8) {

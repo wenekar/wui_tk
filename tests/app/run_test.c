@@ -1,11 +1,21 @@
 #include "wui_tk/app.h"
 
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#  define _POSIX_C_SOURCE 200809L
+#endif
+
 #include <assert.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <threads.h>
+#ifdef _WIN32
+#  define WIN32_LEAN_AND_MEAN
+#  include <windows.h>
+#else
+#  include <pthread.h>
+#  include <time.h>
+#endif
 #ifdef WUI_TK_TEST_HAS_SDL3
 #include <SDL3/SDL.h>
 #endif
@@ -13,7 +23,11 @@
 typedef struct retained_test {
     wui_tk_app *app;
     wui_tk_button *button;
-    thrd_t worker;
+#ifdef _WIN32
+    HANDLE worker;
+#else
+    pthread_t worker;
+#endif
     atomic_bool woken;
     bool worker_started;
     bool dispatched;
@@ -71,13 +85,24 @@ static void obs_on_key_input(void *userdata) {
     ++test->obs_key_inputs;
 }
 
-static int request_frame(void *userdata) {
+#ifdef _WIN32
+static DWORD WINAPI request_frame(LPVOID userdata) {
     retained_test *test = userdata;
-    thrd_sleep(&(struct timespec){ .tv_nsec = 150000000L }, NULL);
+    Sleep(150);
     atomic_store(&test->woken, true);
     wui_tk_app_request_frame(test->app);
     return 0;
 }
+#else
+static void *request_frame(void *userdata) {
+    retained_test *test = userdata;
+    struct timespec ts = { .tv_sec = 0, .tv_nsec = 150000000L };
+    (void)nanosleep(&ts, NULL);
+    atomic_store(&test->woken, true);
+    wui_tk_app_request_frame(test->app);
+    return NULL;
+}
+#endif
 
 static void retained_start(wui_tk_app *app, void *userdata) {
     retained_test *test = userdata;
@@ -105,7 +130,12 @@ static void retained_start(wui_tk_app *app, void *userdata) {
 static void retained_stop(void *userdata) {
     retained_test *test = userdata;
     if (test->worker_started) {
-        assert(thrd_join(test->worker, NULL) == thrd_success);
+#ifdef _WIN32
+        assert(WaitForSingleObject(test->worker, INFINITE) == WAIT_OBJECT_0);
+        assert(CloseHandle(test->worker));
+#else
+        assert(pthread_join(test->worker, NULL) == 0);
+#endif
     }
     test->stopped = true;
 }
@@ -165,7 +195,12 @@ static uint64_t retained_tick(wui_tk_widget *root, uint64_t now_ms) {
     (void)now_ms;
     retained_test *test = root->userdata;
     if (!test->worker_started) {
-        assert(thrd_create(&test->worker, request_frame, test) == thrd_success);
+#ifdef _WIN32
+        test->worker = CreateThread(NULL, 0, request_frame, test, 0, NULL);
+        assert(test->worker != NULL);
+#else
+        assert(pthread_create(&test->worker, NULL, request_frame, test) == 0);
+#endif
         test->worker_started = true;
     } else if (atomic_load(&test->woken) && !test->dispatched) {
         wui_tk_app_info info = {0};
@@ -273,6 +308,7 @@ typedef struct presented_test {
     unsigned frames;
     unsigned begins;
     bool wayland;
+    bool x11_vulkan;
     atomic_uint reports;
     atomic_uint shown;
     _Atomic uint64_t display_ns;
@@ -299,6 +335,17 @@ static void presented_report(void *userdata, const wui_tk_host_presentation *inf
         assert(info->presented_ns >= info->token);
         assert(info->received_ns + UINT64_C(1000000) >= info->presented_ns);
         assert(!test->refresh_ns || info->refresh_ns == test->refresh_ns);
+        if (test->x11_vulkan) {
+            /* U6=a: X11 hosts rewrite Vulkan reports to ESTIMATED + FIXED_RATE and clear
+             * VSYNC, VARIABLE_RATE, and hardware timing bits. */
+            const uint32_t want = WUI_TK_HOST_PRESENT_ESTIMATED | WUI_TK_HOST_PRESENT_FIXED_RATE;
+            const uint32_t forbid = WUI_TK_HOST_PRESENT_VSYNC |
+                                    WUI_TK_HOST_PRESENT_VARIABLE_RATE |
+                                    WUI_TK_HOST_PRESENT_HW_CLOCK |
+                                    WUI_TK_HOST_PRESENT_HW_COMPLETION;
+            assert((info->flags & want) == want);
+            assert((info->flags & forbid) == 0u);
+        }
         atomic_fetch_add(&test->display_ns, info->presented_ns - info->token);
         uint64_t none = 0u;
         (void)atomic_compare_exchange_strong(&test->first_presented_ns, &none, info->presented_ns);
@@ -315,7 +362,13 @@ static uint64_t presented_tick(wui_tk_widget *root, uint64_t now_ms) {
     if (test->frames == 0u) {
         wui_tk_app_info info = {0};
         wui_tk_app_get_info(NULL, &info);
-        test->wayland = info.platform.len == 7u && !memcmp(info.platform.data, "Wayland", 7u);
+        test->wayland = info.platform.len == 7u &&
+                        (!memcmp(info.platform.data, "Wayland", 7u) ||
+                         !memcmp(info.platform.data, "wayland", 7u));
+        bool x11 = info.platform.len == 3u &&
+                   (!memcmp(info.platform.data, "X11", 3u) ||
+                    !memcmp(info.platform.data, "x11", 3u));
+        test->x11_vulkan = x11 && info.renderer == WUI_TK_APP_RENDERER_VULKAN;
     }
     if (++test->frames >= PRESENTED_FRAMES || atomic_load(&test->shown) >= PRESENTED_SHOWN) {
         wui_tk_app_request_quit(NULL);
@@ -373,6 +426,9 @@ static wui_tk_status run_presented(void) {
              * frame start to display bound. */
             assert(!refresh_ns || interval_ns < 3u * refresh_ns);
             assert(!refresh_ns || display_ns < 3u * refresh_ns);
+        } else if (test.x11_vulkan) {
+            /* Ensures X11 Vulkan U6=a flag checks actually ran on at least one shown frame. */
+            assert(shown > 0u);
         }
     }
     return status;

@@ -31,10 +31,8 @@
 #include <windows.h>
 /* Win32 aliases this name, which the Vulkan function table also uses. */
 #undef CreateSemaphore
-#define WUI_TK_VK_HOST_TIME_DOMAIN VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR
 #else
 #include <dlfcn.h>
-#define WUI_TK_VK_HOST_TIME_DOMAIN VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR
 #endif
 
 static void *vk_dlopen(const char **out_soname) {

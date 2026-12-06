@@ -103,52 +103,51 @@ if has_yasl or has_sdl3
         test('wui_tk_app_schedule', app_schedule_test, timeout: 60)
     endif
 
-    if has_c_threads
-        app_run_test = executable(
-            'wui_tk_test_app_run',
-            files('app/run_test.c'),
-            include_directories: system == 'darwin' ? include_directories('compat') : [],
-            dependencies: wui_tk_app_dep,
-            c_args: test_assert_args + (has_sdl3 ? ['-DWUI_TK_TEST_HAS_SDL3=1'] : []),
-            override_options: ['werror=true'],
-        )
-        app_surfaces = []
-        if has_yasl
-            app_surfaces += 'yasl'
-        endif
-        if has_sdl3
-            app_surfaces += 'sdl3'
-        endif
-        app_renderers = []
-        if has_cpu_render
-            app_renderers += 'cpu'
-        endif
-        if has_vulkan
-            app_renderers += 'vulkan'
-        elif has_metal
-            app_renderers += 'metal'
-        endif
-        foreach surface : app_surfaces
-            foreach renderer : app_renderers
-                # Cocoa gives CPU frames no presentation feedback.
-                presented = 'any'
-                if renderer == 'cpu'
-                    presented = surface == 'yasl' and system != 'darwin' ? 'shown' : 'none'
-                endif
-                test(
-                    'wui_tk_app_' + surface + '_' + renderer,
-                    app_run_test,
-                    env: [
-                        'WUI_TK_SURFACE=' + surface,
-                        'WUI_TK_RENDERER=' + renderer,
-                        'WUI_TK_TEST_PRESENTED=' + presented,
-                    ],
-                    is_parallel: false,
-                    timeout: 15,
-                )
-            endforeach
-        endforeach
+    app_run_test = executable(
+        'wui_tk_test_app_run',
+        files('app/run_test.c'),
+        dependencies: [wui_tk_app_dep, thread_dep],
+        c_args: test_assert_args + (has_sdl3 ? ['-DWUI_TK_TEST_HAS_SDL3=1'] : []),
+        override_options: ['werror=true'],
+    )
+    app_surfaces = []
+    if has_yasl
+        app_surfaces += 'yasl'
     endif
+    if has_sdl3
+        app_surfaces += 'sdl3'
+    endif
+    app_renderers = []
+    if has_cpu_render
+        app_renderers += 'cpu'
+    endif
+    if has_vulkan
+        app_renderers += 'vulkan'
+    elif has_metal
+        app_renderers += 'metal'
+    endif
+    foreach surface : app_surfaces
+        foreach renderer : app_renderers
+            # Cocoa gives CPU frames no presentation feedback.
+            presented = 'any'
+            if renderer == 'cpu'
+                presented = surface == 'yasl' and system != 'darwin' ? 'shown' : 'none'
+            elif renderer == 'vulkan' and system != 'darwin'
+                presented = 'shown'
+            endif
+            test(
+                'wui_tk_app_' + surface + '_' + renderer,
+                app_run_test,
+                env: [
+                    'WUI_TK_SURFACE=' + surface,
+                    'WUI_TK_RENDERER=' + renderer,
+                    'WUI_TK_TEST_PRESENTED=' + presented,
+                ],
+                is_parallel: false,
+                timeout: 15,
+            )
+        endforeach
+    endforeach
 endif
 
 # The pacer test reads the private pacer layout in src/host/pacer.h, and its producer threads
@@ -466,6 +465,16 @@ if has_vulkan
         override_options: ['werror=true'],
     )
     test('wui_tk_vk_present_policy', test_vk_present_policy)
+
+    test_vk_timing_ring = executable(
+        'wui_tk_test_vk_timing_ring',
+        files('render/vk_timing_ring_test.c'),
+        c_args: test_assert_args,
+        include_directories: src_inc,
+        dependencies: [wui_tk_render_dep, thread_dep] + vulkan_headers,
+        override_options: ['werror=true'],
+    )
+    test('wui_tk_vk_timing_ring', test_vk_timing_ring, env: render_test_env, timeout: 30)
 endif
 
 # The live presentation test opens a YASL window and reads the Vulkan context internals; it
@@ -476,7 +485,7 @@ if has_vulkan and has_yasl and system == 'linux'
         files('render/vk_present_live_test.c'),
         c_args: test_assert_args,
         include_directories: src_inc,
-        dependencies: [wui_tk_render_dep, yasl_dep] + vulkan_headers,
+        dependencies: [wui_tk_render_dep, yasl_dep, thread_dep] + vulkan_headers,
         override_options: ['werror=true'],
     )
     test('wui_tk_vk_present_live', test_vk_present_live, env: render_test_env, timeout: 60)

@@ -29,7 +29,7 @@ START_TIMEOUT_S = 12.0
 STOP_TIMEOUT_S = 5.0
 HARNESS_ERROR = 99
 # Without DBUS_SESSION_BUS_ADDRESS, D-Bus clients look for $XDG_RUNTIME_DIR/bus, which the private
-# runtime directory does not contain, and autolaunch needs the unset DISPLAY.
+# runtime directory does not contain, and D-Bus autolaunch requires DISPLAY, which the wrapper unsets.
 SESSION_VARIABLES = (
     "DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "XAUTHORITY",
     "DBUS_SESSION_BUS_ADDRESS", "SESSION_MANAGER", "ICEAUTHORITY", "LD_PRELOAD",

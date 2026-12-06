@@ -496,6 +496,7 @@ elseif(WUI_TK_ENABLE_VULKAN)
         src/render/gpu/vulkan/frame.c
         src/render/gpu/vulkan/present.c
         src/render/gpu/vulkan/present_policy.c
+        src/render/gpu/vulkan/present_timing.c
         src/render/gpu/vulkan/swapchain.c
     )
     if(WUI_TK_ENABLE_CELL_GRID)
@@ -1178,11 +1179,19 @@ if(WUI_TK_BUILD_TESTS)
         wui_tk_apply_test_flags(wui_tk_test_vk_present_policy)
         add_test(NAME wui_tk_vk_present_policy COMMAND wui_tk_test_vk_present_policy)
 
+        add_executable(wui_tk_test_vk_timing_ring tests/render/vk_timing_ring_test.c)
+        target_include_directories(wui_tk_test_vk_timing_ring PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+        target_link_libraries(wui_tk_test_vk_timing_ring PRIVATE
+            wui_tk::render Threads::Threads $<BUILD_INTERFACE:wui_tk_vk_headers>)
+        wui_tk_apply_test_flags(wui_tk_test_vk_timing_ring)
+        add_test(NAME wui_tk_vk_timing_ring COMMAND wui_tk_test_vk_timing_ring)
+        set_tests_properties(wui_tk_vk_timing_ring PROPERTIES TIMEOUT 30)
+
         if(WUI_TK_ENABLE_HOST_YASL AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
             add_executable(wui_tk_test_vk_present_live tests/render/vk_present_live_test.c)
             target_include_directories(wui_tk_test_vk_present_live PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
             target_link_libraries(wui_tk_test_vk_present_live PRIVATE
-                wui_tk::render wui_tk::host_yasl $<BUILD_INTERFACE:wui_tk_vk_headers>)
+                wui_tk::render wui_tk::host_yasl Threads::Threads $<BUILD_INTERFACE:wui_tk_vk_headers>)
             wui_tk_apply_test_flags(wui_tk_test_vk_present_live)
             add_test(NAME wui_tk_vk_present_live COMMAND wui_tk_test_vk_present_live)
             set_tests_properties(wui_tk_vk_present_live PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
@@ -1356,7 +1365,6 @@ if(WUI_TK_BUILD_TESTS)
 
         if(NOT WIN32)
             add_executable(wui_tk_test_app_run tests/app/run_test.c)
-            target_include_directories(wui_tk_test_app_run PRIVATE ${WUI_TK_TEST_THREADS_COMPAT_INC})
             target_link_libraries(wui_tk_test_app_run PRIVATE wui_tk::app Threads::Threads)
             if(WUI_TK_ENABLE_HOST_SDL3)
                 target_compile_definitions(wui_tk_test_app_run PRIVATE WUI_TK_TEST_HAS_SDL3=1)
@@ -1391,6 +1399,8 @@ if(WUI_TK_BUILD_TESTS)
                         else()
                             set(WUI_TK_APP_PRESENTED none)
                         endif()
+                    elseif(WUI_TK_APP_RENDERER STREQUAL "vulkan" AND NOT APPLE)
+                        set(WUI_TK_APP_PRESENTED shown)
                     endif()
                     add_test(NAME "${WUI_TK_APP_TEST_NAME}" COMMAND wui_tk_test_app_run)
                     set_tests_properties("${WUI_TK_APP_TEST_NAME}" PROPERTIES

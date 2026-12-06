@@ -110,6 +110,7 @@ bool wui_tk_vk_acquire_image(wui_tk_gpu_target *target, uint64_t wait_ns,
             target, wui_tk_gpu_completed_serial(ctx));
     }
 
+    uint64_t acq_start_ns = wui_tk_time_now_ns();
     uint32_t acq_idx = 0u;
     if (!acquire_sem_slot(target, wait_ns, &acq_idx)) {
         if (out_vr) {
@@ -138,6 +139,8 @@ bool wui_tk_vk_acquire_image(wui_tk_gpu_target *target, uint64_t wait_ns,
         vr = ctx->vk.AcquireNextImageKHR(
             ctx->device, sc->swapchain, wait_ns, acq_sem, VK_NULL_HANDLE, &image_index);
     }
+    uint64_t acq_end_ns = wui_tk_time_now_ns();
+    target->last_acquire_wait_ns = acq_end_ns >= acq_start_ns ? (acq_end_ns - acq_start_ns) : 0u;
 
     if (out_vr) {
         *out_vr = vr;
@@ -410,7 +413,8 @@ void wui_tk_vk_abandon_submitted_image(wui_tk_gpu_target *target, uint32_t image
 
 enum wui_tk_vk_present_status wui_tk_vk_present(wui_tk_gpu_target *target, uint32_t image_index,
                                                 uint32_t pslot_idx, uint64_t submit_serial,
-                                                bool unpaced, bool transaction) {
+                                                bool unpaced, bool transaction,
+                                                const wui_tk_gpu_present_hook *hook) {
     if (!target || !target->ctx || !target->sc.swapchain ||
         pslot_idx >= target->sc.present_count) {
         return WUI_TK_VK_PRESENT_NOT_SHOWN;
@@ -419,7 +423,55 @@ enum wui_tk_vk_present_status wui_tk_vk_present(wui_tk_gpu_target *target, uint3
     wui_tk_vk_swapchain *sc = &target->sc;
     wui_tk_vk_present_slot *slot = &sc->present_slots[pslot_idx];
 
+    wui_tk_vk_timing_refresh_ui_props(target);
+
+    uint32_t caps = 0u;
+    if (sc->uses_timing && sc->has_target_domain) {
+        caps |= WUI_TK_GPU_PRESENT_CAP_FEEDBACK;
+        if (sc->timing_estimated) {
+            caps |= WUI_TK_GPU_PRESENT_CAP_ESTIMATED;
+        }
+    }
+    uint32_t refresh_ns = 0u;
+    uint32_t rate = 0u;
+    if (sc->has_timing_props && sc->refresh_duration_ns > 0u) {
+        refresh_ns = sc->refresh_duration_ns > UINT32_MAX
+            ? UINT32_MAX : (uint32_t)sc->refresh_duration_ns;
+        if (sc->refresh_interval_ns == sc->refresh_duration_ns) {
+            rate = WUI_TK_HOST_PRESENT_FIXED_RATE;
+        } else if (sc->refresh_interval_ns == UINT64_MAX) {
+            rate = WUI_TK_HOST_PRESENT_VARIABLE_RATE;
+        }
+    }
+    wui_tk_gpu_present_info hook_info = {
+        .chain = sc->generation,
+        .refresh_ns = refresh_ns,
+        .rate = rate,
+        .caps = caps,
+    };
+    wui_tk_gpu_present_request req = {0};
+    if (hook && hook->prepare) {
+        hook->prepare(hook->userdata, &hook_info, &req);
+    }
+
     uint32_t want_mode = sc->current_mode;
+    if (sc->uses_maint1) {
+        uint32_t planned = wui_tk_vk_mode_for_present(
+            &sc->mode_plan, unpaced, false, transaction);
+        if (planned < WUI_TK_VK_MODE_COUNT) {
+            want_mode = planned;
+        }
+    }
+
+    uint64_t present_id = 0u;
+    if (sc->uses_present_id2) {
+        present_id = ++target->timing.next_present_id;
+    }
+
+    bool attach_timing = false;
+    int32_t ring_idx = wui_tk_vk_timing_begin_present(
+        target, present_id, want_mode, hook, &req, target->last_acquire_wait_ns, &attach_timing);
+
     VkPresentModeKHR vk_mode = wui_tk_vk_mode_to_vk(want_mode);
     VkSwapchainPresentModeInfoKHR mode_info = {
         .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_KHR,
@@ -428,9 +480,27 @@ enum wui_tk_vk_present_status wui_tk_vk_present(wui_tk_gpu_target *target, uint3
     };
     VkSwapchainPresentFenceInfoKHR fence_info = {
         .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_KHR,
-        .pNext = &mode_info,
         .swapchainCount = 1u,
         .pFences = &slot->fence,
+    };
+    VkPresentId2KHR id2_info = {
+        .sType = VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR,
+        .swapchainCount = 1u,
+        .pPresentIds = &present_id,
+    };
+    VkPresentTimingInfoEXT timing_entry = {
+        .sType = VK_STRUCTURE_TYPE_PRESENT_TIMING_INFO_EXT,
+        .pNext = NULL,
+        .flags = 0u,
+        .targetTime = 0u,
+        .timeDomainId = sc->target_domain_id,
+        .presentStageQueries = sc->query_stages,
+        .targetTimeDomainPresentStage = sc->target_domain_stage,
+    };
+    VkPresentTimingsInfoEXT timings_info = {
+        .sType = VK_STRUCTURE_TYPE_PRESENT_TIMINGS_INFO_EXT,
+        .swapchainCount = 1u,
+        .pTimingInfos = &timing_entry,
     };
     VkPresentInfoKHR pinfo = {
         .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
@@ -441,35 +511,42 @@ enum wui_tk_vk_present_status wui_tk_vk_present(wui_tk_gpu_target *target, uint3
         .pImageIndices = &image_index,
     };
 
+    const void **pnext_tail = &pinfo.pNext;
     if (sc->uses_maint1) {
-        uint32_t planned = wui_tk_vk_mode_for_present(
-            &sc->mode_plan, unpaced, false, transaction);
-        if (planned < WUI_TK_VK_MODE_COUNT) {
-            want_mode = planned;
-            vk_mode = wui_tk_vk_mode_to_vk(want_mode);
-        }
-        pinfo.pNext = &fence_info;
+        *pnext_tail = &fence_info;
+        pnext_tail = &fence_info.pNext;
+        *pnext_tail = &mode_info;
+        pnext_tail = &mode_info.pNext;
+    }
+    if (sc->uses_present_id2) {
+        *pnext_tail = &id2_info;
+        pnext_tail = &id2_info.pNext;
+    }
+    if (attach_timing) {
+        *pnext_tail = &timings_info;
+        pnext_tail = &timings_info.pNext;
     }
 
     VkResult pres = ctx->vk.QueuePresentKHR(ctx->graphics_queue, &pinfo);
+    uint64_t submit_ns = wui_tk_time_now_ns();
+
+    enum wui_tk_vk_present_status status = WUI_TK_VK_PRESENT_NOT_SHOWN;
     if (pres == VK_SUCCESS) {
         if (sc->uses_maint1) {
             slot->state = WUI_TK_VK_PSLOT_PRESENTED;
             slot->gate_serial = submit_serial;
             sc->current_mode = want_mode;
         }
-        return WUI_TK_VK_PRESENT_SHOWN;
-    }
-    if (pres == VK_SUBOPTIMAL_KHR) {
+        status = WUI_TK_VK_PRESENT_SHOWN;
+    } else if (pres == VK_SUBOPTIMAL_KHR) {
         if (sc->uses_maint1) {
             slot->state = WUI_TK_VK_PSLOT_PRESENTED;
             slot->gate_serial = submit_serial;
             sc->current_mode = want_mode;
         }
         target->needs_rebuild = true;
-        return WUI_TK_VK_PRESENT_SHOWN;
-    }
-    if (pres == VK_ERROR_OUT_OF_HOST_MEMORY || pres == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
+        status = WUI_TK_VK_PRESENT_SHOWN;
+    } else if (pres == VK_ERROR_OUT_OF_HOST_MEMORY || pres == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
         /* An enqueue failure leaves the frame with its image acquired and a pending signal on
          * render_sem, while the present fence stays unsignaled. With maintenance1, reset the
          * fence, consume render_sem via an empty submit, and release the image once that serial
@@ -481,16 +558,23 @@ enum wui_tk_vk_present_status wui_tk_vk_present(wui_tk_gpu_target *target, uint3
         } else {
             target->needs_rebuild = true;
         }
-        return WUI_TK_VK_PRESENT_NOT_SHOWN;
+    } else {
+        /* OUT_OF_DATE, SURFACE_LOST, PRESENT_TIMING_QUEUE_FULL, DEVICE_LOST, and other
+         * post-enqueue rejections consume render_sem and signal the present fence without
+         * showing the image; setting needs_rebuild makes the next call rebuild the swapchain. */
+        if (sc->uses_maint1) {
+            slot->state = WUI_TK_VK_PSLOT_PRESENTED;
+            slot->gate_serial = submit_serial;
+        }
+        if (pres == VK_ERROR_SURFACE_LOST_KHR) {
+            target->surface_lost = true;
+        } else if (pres == VK_ERROR_DEVICE_LOST) {
+            atomic_store_explicit(&ctx->device_lost, true, memory_order_release);
+        }
+        target->needs_rebuild = true;
     }
 
-    /* OUT_OF_DATE, SURFACE_LOST, and other post-enqueue rejections consume render_sem and
-     * signal the present fence without showing the image; setting needs_rebuild makes the next
-     * call rebuild the swapchain. */
-    if (sc->uses_maint1) {
-        slot->state = WUI_TK_VK_PSLOT_PRESENTED;
-        slot->gate_serial = submit_serial;
-    }
-    target->needs_rebuild = true;
-    return WUI_TK_VK_PRESENT_NOT_SHOWN;
+    wui_tk_vk_timing_finish_present(
+        target, ring_idx, present_id, pres, submit_ns, hook, &req, target->last_acquire_wait_ns);
+    return status;
 }

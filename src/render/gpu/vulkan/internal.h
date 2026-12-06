@@ -9,11 +9,32 @@
 
 #include "render/gpu/vulkan/present_policy.h"
 #include "render/internal/gpu_image_resolve.h"
+
+#ifdef _WIN32
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <windows.h>
+/* Win32 aliases this name, which the Vulkan function table also uses. */
+#  undef CreateSemaphore
+#  define WUI_TK_VK_HOST_TIME_DOMAIN VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR
+typedef SRWLOCK wui_tk_vk_mutex;
+typedef CONDITION_VARIABLE wui_tk_vk_cond;
+typedef HANDLE wui_tk_vk_thread;
+#else
+#  include <pthread.h>
+#  define WUI_TK_VK_HOST_TIME_DOMAIN VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR
+typedef pthread_mutex_t wui_tk_vk_mutex;
+typedef pthread_cond_t wui_tk_vk_cond;
+typedef pthread_t wui_tk_vk_thread;
+#endif
+
 #include <vulkan/vulkan.h>
 
 #include "wui_tk/gpu.h"
 #include "wui_tk/handle.h"
 
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -25,6 +46,10 @@
 #define WUI_TK_VK_PRESENT_SLOTS_MAX (WUI_TK_VK_SWAPCHAIN_IMAGES_MAX + 2u)
 #define WUI_TK_VK_RETIRE_MAX 4u
 #define WUI_TK_VK_FENCE_TIMEOUT_NS UINT64_C(1000000000)
+#define WUI_TK_VK_TIMING_RING_CAP 32u
+#define WUI_TK_VK_TIMING_QUEUE_MAX 32u
+#define WUI_TK_VK_TIMING_STAGES_MAX 4u
+#define WUI_TK_VK_TIMING_DEFAULT_REFRESH_NS UINT64_C(16666667)
 
 WUI_TK_STATIC_ASSERT(WUI_TK_VK_SWAPCHAIN_IMAGES_MAX <= 32u,
                      "views_ready bitmask must cover WUI_TK_VK_SWAPCHAIN_IMAGES_MAX");
@@ -291,7 +316,133 @@ typedef struct wui_tk_vk_swapchain {
     bool uses_maint1;
     bool capture_supported;
     uint64_t generation;
+
+    bool uses_present_id2;
+    bool uses_present_wait2;
+    bool uses_timing;
+    bool timing_estimated;
+    bool timing_abs;
+    bool timing_rel;
+    bool timing_retired_failed;
+    uint32_t display_stage;
+    uint32_t query_stages;
+    uint32_t timing_queue_size;
+    uint32_t outstanding_timed;
+
+    bool has_target_domain;
+    VkTimeDomainKHR target_domain;
+    uint64_t target_domain_id;
+    VkPresentStageFlagsEXT target_domain_stage;
+    uint64_t time_domains_counter;
+
+    bool has_timing_props;
+    uint64_t refresh_duration_ns;
+    uint64_t refresh_interval_ns;
+    uint64_t timing_props_counter;
+
+    bool last_cal_valid;
+    int64_t last_cal_offset_ns;
+    uint64_t last_cal_deviation_ns;
+    VkTimeDomainKHR last_cal_domain;
+    uint64_t last_cal_domain_id;
+    uint32_t last_cal_stage;
 } wui_tk_vk_swapchain;
+
+enum {
+    WUI_TK_VK_TRACK_FREE = 0u,
+    WUI_TK_VK_TRACK_SUBMITTING = 1u,
+    WUI_TK_VK_TRACK_PENDING = 2u,
+    WUI_TK_VK_TRACK_DONE = 3u
+};
+
+enum {
+    WUI_TK_VK_WAITER_AUTO = 0u,
+    WUI_TK_VK_WAITER_FALLBACK = 1u,
+    WUI_TK_VK_WAITER_INLINE_ONLY = 2u
+};
+
+typedef struct wui_tk_vk_tracked_present {
+    uint64_t present_id;
+    uint64_t chain;
+    uint64_t submit_ns;
+    uint64_t target_ns;
+    uint64_t frame_start_ns;
+    uint64_t queue_done_ns;
+    uint64_t acquire_wait_ns;
+    uint64_t refresh_hint_ns;
+    uint64_t token;
+    void *cookie;
+    wui_tk_gpu_present_hook hook;
+    _Atomic uint32_t state;
+    uint32_t mode;
+    bool timed;
+    bool report_complete;
+    bool early_resolved;
+    wui_tk_host_presentation early_info;
+} wui_tk_vk_tracked_present;
+
+typedef struct wui_tk_vk_cal_snapshot {
+    int64_t offset_ns;
+    uint64_t max_deviation_ns;
+    VkTimeDomainKHR domain;
+    uint64_t domain_id;
+    uint32_t stage;
+    uint64_t time_domains_counter;
+    bool valid;
+} wui_tk_vk_cal_snapshot;
+
+typedef struct wui_tk_vk_cal_seqlock {
+    _Atomic uint64_t seq;
+    _Atomic int64_t offset_ns;
+    _Atomic uint64_t max_deviation_ns;
+    _Atomic uint32_t domain;
+    _Atomic uint64_t domain_id;
+    _Atomic uint32_t stage;
+    _Atomic uint64_t time_domains_counter;
+    _Atomic bool valid;
+} wui_tk_vk_cal_seqlock;
+
+typedef struct wui_tk_vk_timing_state {
+    bool locks_initialized;
+    wui_tk_vk_mutex collect_lock;
+    wui_tk_vk_mutex waiter_mutex;
+    wui_tk_vk_cond waiter_cond;
+    wui_tk_vk_thread waiter_thread;
+    bool waiter_started;
+    bool waiter_stop;
+    bool waiter_device_lost;
+
+    uint64_t next_present_id;
+    wui_tk_vk_tracked_present ring[WUI_TK_VK_TIMING_RING_CAP];
+
+    VkPastPresentationTimingEXT past_timings[WUI_TK_VK_TIMING_RING_CAP];
+    VkPresentStageTimeEXT past_stages[WUI_TK_VK_TIMING_RING_CAP * WUI_TK_VK_TIMING_STAGES_MAX];
+
+    /* Waiter control state guarded by waiter_mutex. */
+    VkSwapchainKHR active_swapchain;
+    uint64_t active_chain;
+    uint64_t active_tail_id;
+    uint64_t active_tail_submit_ns;
+    uint64_t active_refresh_ns;
+    uint64_t earliest_hung_ns;
+    bool active_use_wait2;
+    bool active_has_pending;
+    bool active_chain_aborted;
+    bool retired_has_pending;
+
+    _Atomic uint64_t waiter_busy_chain;
+    _Atomic bool timing_props_dirty;
+    _Atomic bool time_domains_dirty;
+
+    wui_tk_vk_cal_seqlock cal_seqlock;
+
+    /* White-box test controls (0 selects production defaults). */
+    uint32_t waiter_mode;
+    uint64_t test_slice_ns;
+    uint64_t test_hung_bound_ns;
+    uint64_t test_followup_ns;
+    uint64_t test_qpc_freq;
+} wui_tk_vk_timing_state;
 
 struct wui_tk_gpu_target {
     wui_tk_gpu_context *ctx;
@@ -299,8 +450,12 @@ struct wui_tk_gpu_target {
     bool owns_surface;
     bool allow_tearing;
     bool needs_rebuild;
+    bool surface_lost;
     uint32_t req_width;
     uint32_t req_height;
+
+    const wui_tk_gpu_present_hook *present_hook;
+    uint64_t last_acquire_wait_ns;
 
     uint64_t last_serial;
     /* Timeline serial of the last capture copy into capture_readback if its wait did not finish. */
@@ -311,6 +466,7 @@ struct wui_tk_gpu_target {
     wui_tk_vk_swapchain retired[WUI_TK_VK_RETIRE_MAX];
     uint32_t retire_count;
 
+    wui_tk_vk_timing_state timing;
     wui_tk_vk_buffer capture_readback;
 };
 
@@ -344,7 +500,9 @@ struct wui_tk_gpu_context {
     bool calibrated;
     bool fifo_latest_ready;
     bool has_swapchain_flags_caps;
-    bool device_lost;
+    _Atomic bool device_lost;
+    /* White-box waiter collector mode inherited by newly created targets (WUI_TK_VK_WAITER_*). */
+    uint32_t test_waiter_mode;
     char description[256];
 
     VkPhysicalDeviceMemoryProperties mem_props;
@@ -442,7 +600,46 @@ void wui_tk_vk_abandon_submitted_image(wui_tk_gpu_target *target, uint32_t image
                                        uint32_t pslot_idx, uint64_t used_serial);
 enum wui_tk_vk_present_status wui_tk_vk_present(wui_tk_gpu_target *target, uint32_t image_index,
                                                 uint32_t pslot_idx, uint64_t submit_serial,
-                                                bool unpaced, bool transaction);
+                                                bool unpaced, bool transaction,
+                                                const wui_tk_gpu_present_hook *hook);
+
+/* ---- present_timing.c helpers ---- */
+
+uint64_t wui_tk_vk_qpc_to_ns(uint64_t ticks, uint64_t freq);
+uint64_t wui_tk_vk_timing_slice_ns(uint64_t refresh_ns);
+uint64_t wui_tk_vk_timing_hung_bound_ns(uint64_t refresh_ns);
+void wui_tk_vk_cal_publish(wui_tk_vk_cal_seqlock *sl, const wui_tk_vk_cal_snapshot *snap);
+bool wui_tk_vk_cal_read(const wui_tk_vk_cal_seqlock *sl, wui_tk_vk_cal_snapshot *out);
+bool wui_tk_vk_timing_init(wui_tk_gpu_target *target);
+void wui_tk_vk_timing_destroy(wui_tk_gpu_target *target);
+void wui_tk_vk_timing_lock_collect(wui_tk_gpu_target *target);
+void wui_tk_vk_timing_unlock_collect(wui_tk_gpu_target *target);
+bool wui_tk_vk_timing_trylock_collect(wui_tk_gpu_target *target);
+void wui_tk_vk_timing_setup_swapchain(wui_tk_gpu_target *target, wui_tk_vk_swapchain *sc);
+void wui_tk_vk_timing_refresh_ui_props(wui_tk_gpu_target *target);
+void wui_tk_vk_timing_frame_start(wui_tk_gpu_target *target);
+void wui_tk_vk_timing_collect_inline(wui_tk_gpu_target *target);
+void wui_tk_vk_timing_collect_locked(wui_tk_gpu_target *target, uint64_t now_ns);
+void wui_tk_vk_timing_collect_chain_locked(wui_tk_gpu_target *target, wui_tk_vk_swapchain *sc,
+                                           bool is_retired, uint64_t now_ns);
+void wui_tk_vk_timing_detach_chain_locked(wui_tk_gpu_target *target, uint64_t chain_gen);
+void wui_tk_vk_timing_wait_busy_chain_clear(wui_tk_gpu_target *target, uint64_t chain_gen);
+bool wui_tk_vk_timing_chain_has_pending_locked(const wui_tk_gpu_target *target, uint64_t chain_gen);
+bool wui_tk_vk_timing_chain_is_busy(const wui_tk_gpu_target *target, uint64_t chain_gen);
+void wui_tk_vk_timing_flush_chain_locked(wui_tk_gpu_target *target, uint64_t chain_gen,
+                                         bool untracked);
+void wui_tk_vk_timing_free_chain_entries_locked(wui_tk_gpu_target *target, uint64_t chain_gen);
+void wui_tk_vk_timing_notify_retired_pending(wui_tk_gpu_target *target);
+int32_t wui_tk_vk_timing_begin_present(wui_tk_gpu_target *target, uint64_t present_id,
+                                       uint32_t mode, const wui_tk_gpu_present_hook *hook,
+                                       const wui_tk_gpu_present_request *req,
+                                       uint64_t acquire_wait_ns, bool *out_attach_timing);
+void wui_tk_vk_timing_finish_present(wui_tk_gpu_target *target, int32_t ring_idx,
+                                     uint64_t present_id, VkResult pres, uint64_t submit_ns,
+                                     const wui_tk_gpu_present_hook *hook,
+                                     const wui_tk_gpu_present_request *req,
+                                     uint64_t acquire_wait_ns);
+void wui_tk_vk_timing_stop_and_flush(wui_tk_gpu_target *target);
 
 #ifdef WUI_TK_ENABLE_CELL_GRID
 /* ---- grid_frame.c helpers ---- */

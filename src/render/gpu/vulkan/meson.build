@@ -21,6 +21,7 @@ render_sources += [vulkan_shaders] + files(
     'frame.c',
     'present.c',
     'present_policy.c',
+    'present_timing.c',
     'swapchain.c',
 )
 

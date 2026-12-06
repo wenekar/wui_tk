@@ -338,20 +338,40 @@ void wui_tk_vk_target_retire_pass(wui_tk_gpu_target *target) {
     if (target->sc.deferred_release_mask != 0u) {
         (void)wui_tk_vk_swapchain_flush_deferred_releases(target, completed);
     }
+    if (target->retire_count == 0u) {
+        return;
+    }
 
+    wui_tk_vk_swapchain to_destroy[WUI_TK_VK_RETIRE_MAX];
+    uint32_t destroy_count = 0u;
+
+    wui_tk_vk_timing_lock_collect(target);
+    wui_tk_vk_timing_collect_locked(target, wui_tk_time_now_ns());
     uint32_t write_idx = 0u;
     for (uint32_t i = 0u; i < target->retire_count && i < WUI_TK_VK_RETIRE_MAX; i++) {
-        if (swapchain_is_idle(ctx, &target->retired[i], completed)) {
-            destroy_swapchain_bundle(ctx, &target->retired[i]);
+        wui_tk_vk_swapchain *r = &target->retired[i];
+        bool has_pending = wui_tk_vk_timing_chain_has_pending_locked(target, r->generation);
+        bool busy = wui_tk_vk_timing_chain_is_busy(target, r->generation);
+        if (!has_pending && !busy && swapchain_is_idle(ctx, r, completed)) {
+            wui_tk_vk_timing_free_chain_entries_locked(target, r->generation);
+            r->outstanding_timed = 0u;
+            to_destroy[destroy_count++] = *r;
+            memset(r, 0, sizeof(*r));
         } else {
             if (write_idx != i) {
-                target->retired[write_idx] = target->retired[i];
-                memset(&target->retired[i], 0, sizeof(target->retired[i]));
+                target->retired[write_idx] = *r;
+                memset(r, 0, sizeof(*r));
             }
             write_idx++;
         }
     }
     target->retire_count = write_idx;
+    wui_tk_vk_timing_notify_retired_pending(target);
+    wui_tk_vk_timing_unlock_collect(target);
+
+    for (uint32_t i = 0u; i < destroy_count; i++) {
+        destroy_swapchain_bundle(ctx, &to_destroy[i]);
+    }
 }
 
 static void evict_oldest_retired(wui_tk_gpu_target *target) {
@@ -359,36 +379,58 @@ static void evict_oldest_retired(wui_tk_gpu_target *target) {
         return;
     }
     wui_tk_gpu_context *ctx = target->ctx;
-    wait_swapchain_idle(ctx, &target->retired[0]);
-    destroy_swapchain_bundle(ctx, &target->retired[0]);
-    if (target->retire_count > 1u) {
-        memmove(&target->retired[0], &target->retired[1],
-                (size_t)(target->retire_count - 1u) * sizeof(target->retired[0]));
+    wui_tk_vk_swapchain victim = {0};
+
+    wui_tk_vk_timing_lock_collect(target);
+    if (target->retire_count > 0u) {
+        wui_tk_vk_timing_collect_chain_locked(
+            target, &target->retired[0], true, wui_tk_time_now_ns());
+        wui_tk_vk_timing_flush_chain_locked(target, target->retired[0].generation, true);
+        wui_tk_vk_timing_free_chain_entries_locked(target, target->retired[0].generation);
+        target->retired[0].outstanding_timed = 0u;
+        victim = target->retired[0];
+        if (target->retire_count > 1u) {
+            memmove(&target->retired[0], &target->retired[1],
+                    (size_t)(target->retire_count - 1u) * sizeof(target->retired[0]));
+        }
+        memset(&target->retired[target->retire_count - 1u], 0, sizeof(target->retired[0]));
+        target->retire_count--;
+        wui_tk_vk_timing_notify_retired_pending(target);
     }
-    memset(&target->retired[target->retire_count - 1u], 0, sizeof(target->retired[0]));
-    target->retire_count--;
+    wui_tk_vk_timing_unlock_collect(target);
+
+    if (victim.swapchain) {
+        wui_tk_vk_timing_wait_busy_chain_clear(target, victim.generation);
+        wait_swapchain_idle(ctx, &victim);
+        destroy_swapchain_bundle(ctx, &victim);
+    }
 }
 
-static void retire_active_swapchain(wui_tk_gpu_target *target) {
+static void retire_active_swapchain_locked(wui_tk_gpu_target *target,
+                                           wui_tk_vk_swapchain *out_sync_destroy) {
+    memset(out_sync_destroy, 0, sizeof(*out_sync_destroy));
     if (!target || !target->sc.swapchain) {
         return;
     }
-    wui_tk_gpu_context *ctx = target->ctx;
     /* Any pending deferred releases on this chain are superseded by destroying the swapchain
      * after last_serial completes; clear the mask so vkReleaseSwapchainImagesKHR never runs
      * against a retired handle. */
     target->sc.deferred_release_mask = 0u;
     memset(target->sc.deferred_release_serial, 0, sizeof(target->sc.deferred_release_serial));
 
-    if (target->sc.uses_maint1) {
-        if (target->retire_count >= WUI_TK_VK_RETIRE_MAX) {
-            evict_oldest_retired(target);
-        }
+    if (target->sc.uses_maint1 && target->retire_count < WUI_TK_VK_RETIRE_MAX) {
+        /* U5=b grace collection: move the chain to the retire list without discarding its
+         * pending timing entries; later collect passes continue reading them until completion
+         * or hung bound B. */
         target->retired[target->retire_count++] = target->sc;
         memset(&target->sc, 0, sizeof(target->sc));
+        wui_tk_vk_timing_notify_retired_pending(target);
     } else {
-        wait_swapchain_idle(ctx, &target->sc);
-        destroy_swapchain_bundle(ctx, &target->sc);
+        wui_tk_vk_timing_flush_chain_locked(target, target->sc.generation, true);
+        wui_tk_vk_timing_free_chain_entries_locked(target, target->sc.generation);
+        target->sc.outstanding_timed = 0u;
+        *out_sync_destroy = target->sc;
+        memset(&target->sc, 0, sizeof(target->sc));
     }
 }
 
@@ -442,7 +484,20 @@ typedef struct vk_surface_probe {
     VkSurfaceCapabilitiesKHR per_mode_caps[WUI_TK_VK_MODE_COUNT];
     wui_tk_vk_scaling_caps per_mode_scaling[WUI_TK_VK_MODE_COUNT];
     uint32_t per_mode_flags[WUI_TK_VK_MODE_COUNT];
+    bool per_mode_id2[WUI_TK_VK_MODE_COUNT];
+    bool per_mode_wait2[WUI_TK_VK_MODE_COUNT];
+    bool per_mode_timing[WUI_TK_VK_MODE_COUNT];
+    bool per_mode_timing_abs[WUI_TK_VK_MODE_COUNT];
+    bool per_mode_timing_rel[WUI_TK_VK_MODE_COUNT];
+    uint32_t per_mode_stages[WUI_TK_VK_MODE_COUNT];
     bool per_mode_valid[WUI_TK_VK_MODE_COUNT];
+    bool base_id2;
+    bool base_wait2;
+    bool base_timing;
+    bool base_timing_abs;
+    bool base_timing_rel;
+    uint32_t base_stages;
+    uint32_t base_flags;
     bool has_flags_caps;
     wui_tk_vk_mode_caps mode_caps;
 } vk_surface_probe;
@@ -503,6 +558,15 @@ static bool probe_surface_mode_caps(wui_tk_gpu_target *target, vk_surface_probe 
             VkSwapchainFlagsSurfaceCapabilitiesEXT flags_caps = {
                 .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_FLAGS_SURFACE_CAPABILITIES_EXT,
             };
+            VkSurfaceCapabilitiesPresentId2KHR pid2_caps = {
+                .sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_ID_2_KHR,
+            };
+            VkSurfaceCapabilitiesPresentWait2KHR pwait2_caps = {
+                .sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_WAIT_2_KHR,
+            };
+            VkPresentTimingSurfaceCapabilitiesEXT ptiming_caps = {
+                .sType = VK_STRUCTURE_TYPE_PRESENT_TIMING_SURFACE_CAPABILITIES_EXT,
+            };
             VkSurfacePresentModeCompatibilityKHR compat_caps = {
                 .sType = VK_STRUCTURE_TYPE_SURFACE_PRESENT_MODE_COMPATIBILITY_KHR,
             };
@@ -514,8 +578,22 @@ static bool probe_surface_mode_caps(wui_tk_gpu_target *target, vk_surface_probe 
                 .sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_2_KHR,
                 .pNext = &scaling_caps,
             };
+            void **tail = &compat_caps.pNext;
             if (ctx->has_swapchain_flags_caps) {
-                compat_caps.pNext = &flags_caps;
+                *tail = &flags_caps;
+                tail = &flags_caps.pNext;
+            }
+            if (ctx->present_id2) {
+                *tail = &pid2_caps;
+                tail = &pid2_caps.pNext;
+            }
+            if (ctx->present_wait2) {
+                *tail = &pwait2_caps;
+                tail = &pwait2_caps.pNext;
+            }
+            if (ctx->timing) {
+                *tail = &ptiming_caps;
+                tail = &ptiming_caps.pNext;
             }
 
             if (ctx->vk.GetPhysicalDeviceSurfaceCapabilities2KHR(
@@ -558,6 +636,16 @@ static bool probe_surface_mode_caps(wui_tk_gpu_target *target, vk_surface_probe 
                 .max_height = scaling_caps.maxScaledImageExtent.height,
             };
             out->per_mode_flags[m] = (uint32_t)flags_caps.swapchainSupportedFlags;
+            out->per_mode_id2[m] = ctx->present_id2 && pid2_caps.presentId2Supported == VK_TRUE;
+            out->per_mode_wait2[m] = ctx->present_wait2 &&
+                                     pwait2_caps.presentWait2Supported == VK_TRUE;
+            out->per_mode_timing[m] = ctx->timing &&
+                                      ptiming_caps.presentTimingSupported == VK_TRUE;
+            out->per_mode_timing_abs[m] = ctx->timing_abs &&
+                                          ptiming_caps.presentAtAbsoluteTimeSupported == VK_TRUE;
+            out->per_mode_timing_rel[m] = ctx->timing_rel &&
+                                          ptiming_caps.presentAtRelativeTimeSupported == VK_TRUE;
+            out->per_mode_stages[m] = (uint32_t)ptiming_caps.presentStageQueries;
             out->per_mode_valid[m] = true;
             out->mode_caps.compatible[m] = compat_mask;
             if (ctx->has_swapchain_flags_caps) {
@@ -583,6 +671,60 @@ static bool probe_surface_mode_caps(wui_tk_gpu_target *target, vk_surface_probe 
         }
     }
 
+    if (ctx->caps2 && ctx->vk.GetPhysicalDeviceSurfaceCapabilities2KHR) {
+        VkPhysicalDeviceSurfaceInfo2KHR surf_info = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SURFACE_INFO_2_KHR,
+            .surface = target->surface,
+        };
+        VkSwapchainFlagsSurfaceCapabilitiesEXT flags_caps = {
+            .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_FLAGS_SURFACE_CAPABILITIES_EXT,
+        };
+        VkSurfaceCapabilitiesPresentId2KHR pid2_caps = {
+            .sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_ID_2_KHR,
+        };
+        VkSurfaceCapabilitiesPresentWait2KHR pwait2_caps = {
+            .sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_WAIT_2_KHR,
+        };
+        VkPresentTimingSurfaceCapabilitiesEXT ptiming_caps = {
+            .sType = VK_STRUCTURE_TYPE_PRESENT_TIMING_SURFACE_CAPABILITIES_EXT,
+        };
+        VkSurfaceCapabilities2KHR caps2 = {
+            .sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_2_KHR,
+        };
+        void **tail = &caps2.pNext;
+        if (ctx->has_swapchain_flags_caps) {
+            *tail = &flags_caps;
+            tail = &flags_caps.pNext;
+        }
+        if (ctx->present_id2) {
+            *tail = &pid2_caps;
+            tail = &pid2_caps.pNext;
+        }
+        if (ctx->present_wait2) {
+            *tail = &pwait2_caps;
+            tail = &pwait2_caps.pNext;
+        }
+        if (ctx->timing) {
+            *tail = &ptiming_caps;
+            tail = &ptiming_caps.pNext;
+        }
+        if (ctx->vk.GetPhysicalDeviceSurfaceCapabilities2KHR(
+                ctx->physical_device, &surf_info, &caps2) == VK_SUCCESS) {
+            out->base_caps = caps2.surfaceCapabilities;
+            out->base_flags = (uint32_t)flags_caps.swapchainSupportedFlags;
+            out->has_flags_caps = ctx->has_swapchain_flags_caps;
+            out->base_id2 = ctx->present_id2 && pid2_caps.presentId2Supported == VK_TRUE;
+            out->base_wait2 = ctx->present_wait2 && pwait2_caps.presentWait2Supported == VK_TRUE;
+            out->base_timing = ctx->timing && ptiming_caps.presentTimingSupported == VK_TRUE;
+            out->base_timing_abs = ctx->timing_abs &&
+                                   ptiming_caps.presentAtAbsoluteTimeSupported == VK_TRUE;
+            out->base_timing_rel = ctx->timing_rel &&
+                                   ptiming_caps.presentAtRelativeTimeSupported == VK_TRUE;
+            out->base_stages = (uint32_t)ptiming_caps.presentStageQueries;
+            return true;
+        }
+    }
+
     if (!ctx->vk.GetPhysicalDeviceSurfaceCapabilitiesKHR ||
         ctx->vk.GetPhysicalDeviceSurfaceCapabilitiesKHR(
             ctx->physical_device, target->surface, &out->base_caps) != VK_SUCCESS) {
@@ -591,10 +733,20 @@ static bool probe_surface_mode_caps(wui_tk_gpu_target *target, vk_surface_probe 
     return true;
 }
 
+typedef struct vk_resolved_timing_caps {
+    bool id2;
+    bool wait2;
+    bool timing;
+    bool timing_abs;
+    bool timing_rel;
+    uint32_t stages;
+} vk_resolved_timing_caps;
+
 static void intersect_switchable_caps(
     const vk_surface_probe *probe, wui_tk_vk_mode_plan *plan,
     VkSurfaceCapabilitiesKHR *out_base, wui_tk_vk_scaling_caps *out_scaling,
-    uint32_t *out_flags, uint32_t *out_min_images, uint32_t *out_max_images) {
+    uint32_t *out_flags, uint32_t *out_min_images, uint32_t *out_max_images,
+    vk_resolved_timing_caps *out_timing) {
     uint32_t cm = plan->create_mode;
     VkSurfaceCapabilitiesKHR base = probe->per_mode_valid[cm]
         ? probe->per_mode_caps[cm]
@@ -606,7 +758,17 @@ static void intersect_switchable_caps(
     wui_tk_vk_scaling_caps scaling = probe->per_mode_valid[cm]
         ? probe->per_mode_scaling[cm]
         : (wui_tk_vk_scaling_caps){0};
-    uint32_t flags = probe->per_mode_valid[cm] ? probe->per_mode_flags[cm] : 0u;
+    uint32_t flags = probe->per_mode_valid[cm] ? probe->per_mode_flags[cm] : probe->base_flags;
+    vk_resolved_timing_caps tcaps = {
+        .id2 = probe->per_mode_valid[cm] ? probe->per_mode_id2[cm] : probe->base_id2,
+        .wait2 = probe->per_mode_valid[cm] ? probe->per_mode_wait2[cm] : probe->base_wait2,
+        .timing = probe->per_mode_valid[cm] ? probe->per_mode_timing[cm] : probe->base_timing,
+        .timing_abs = probe->per_mode_valid[cm]
+            ? probe->per_mode_timing_abs[cm] : probe->base_timing_abs,
+        .timing_rel = probe->per_mode_valid[cm]
+            ? probe->per_mode_timing_rel[cm] : probe->base_timing_rel,
+        .stages = probe->per_mode_valid[cm] ? probe->per_mode_stages[cm] : probe->base_stages,
+    };
 
     /* VUID-VkSwapchainPresentScalingCreateInfoKHR-scalingBehavior-07771 and image-count rules
      * apply across every mode listed in VkSwapchainPresentModesCreateInfoKHR. */
@@ -629,6 +791,10 @@ static void intersect_switchable_caps(
         if (ms->max_width < scaling.max_width) scaling.max_width = ms->max_width;
         if (ms->max_height < scaling.max_height) scaling.max_height = ms->max_height;
         flags &= probe->per_mode_flags[m];
+        tcaps.id2 = tcaps.id2 && probe->per_mode_id2[m];
+        tcaps.wait2 = tcaps.wait2 && probe->per_mode_wait2[m];
+        tcaps.timing = tcaps.timing && probe->per_mode_timing[m];
+        tcaps.stages &= probe->per_mode_stages[m];
     }
 
     if (max_img > 0u && min_img > max_img) {
@@ -642,13 +808,24 @@ static void intersect_switchable_caps(
         scaling = probe->per_mode_valid[cm]
             ? probe->per_mode_scaling[cm]
             : (wui_tk_vk_scaling_caps){0};
-        flags = probe->per_mode_valid[cm] ? probe->per_mode_flags[cm] : 0u;
+        flags = probe->per_mode_valid[cm] ? probe->per_mode_flags[cm] : probe->base_flags;
+        tcaps = (vk_resolved_timing_caps){
+            .id2 = probe->per_mode_valid[cm] ? probe->per_mode_id2[cm] : probe->base_id2,
+            .wait2 = probe->per_mode_valid[cm] ? probe->per_mode_wait2[cm] : probe->base_wait2,
+            .timing = probe->per_mode_valid[cm] ? probe->per_mode_timing[cm] : probe->base_timing,
+            .timing_abs = probe->per_mode_valid[cm]
+                ? probe->per_mode_timing_abs[cm] : probe->base_timing_abs,
+            .timing_rel = probe->per_mode_valid[cm]
+                ? probe->per_mode_timing_rel[cm] : probe->base_timing_rel,
+            .stages = probe->per_mode_valid[cm] ? probe->per_mode_stages[cm] : probe->base_stages,
+        };
     }
 
     *out_scaling = scaling;
     *out_flags = flags;
     *out_min_images = min_img;
     *out_max_images = max_img;
+    *out_timing = tcaps;
 }
 
 bool wui_tk_vk_target_ensure_swapchain(wui_tk_gpu_target *target, uint32_t req_w, uint32_t req_h,
@@ -700,8 +877,9 @@ bool wui_tk_vk_target_ensure_swapchain(wui_tk_gpu_target *target, uint32_t req_w
     uint32_t supported_flags = 0u;
     uint32_t cap_min_images = 0u;
     uint32_t cap_max_images = 0u;
+    vk_resolved_timing_caps tcaps = {0};
     intersect_switchable_caps(&probe, &plan, &caps, &scaling_caps, &supported_flags,
-                              &cap_min_images, &cap_max_images);
+                              &cap_min_images, &cap_max_images, &tcaps);
 
     uint32_t w = caps.currentExtent.width;
     uint32_t h = caps.currentExtent.height;
@@ -741,6 +919,21 @@ bool wui_tk_vk_target_ensure_swapchain(wui_tk_gpu_target *target, uint32_t req_w
     bool use_deferred = wui_tk_vk_use_deferred_alloc(
         ctx->maint1, probe.has_flags_caps, supported_flags);
 
+    wui_tk_vk_stage_choice stage_choice = {0};
+    if (ctx->timing && tcaps.timing) {
+        wui_tk_vk_select_present_stages(tcaps.stages, &stage_choice);
+    }
+    bool use_id2 = ctx->present_id2 && tcaps.id2 &&
+                   (!probe.has_flags_caps ||
+                    (supported_flags & VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR) != 0u);
+    bool use_wait2 = use_id2 && ctx->present_wait2 && tcaps.wait2 &&
+                     (!probe.has_flags_caps ||
+                      (supported_flags & VK_SWAPCHAIN_CREATE_PRESENT_WAIT_2_BIT_KHR) != 0u);
+    bool use_timing = use_id2 && ctx->timing && tcaps.timing &&
+                      stage_choice.display_stage != 0u &&
+                      (!probe.has_flags_caps ||
+                       (supported_flags & VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT) != 0u);
+
     /* Guarantee a free slot in the retire list before calling vkCreateSwapchainKHR, which
      * retires oldSwapchain even if creation fails. */
     if (ctx->maint1 && target->sc.swapchain && target->retire_count >= WUI_TK_VK_RETIRE_MAX) {
@@ -759,10 +952,24 @@ bool wui_tk_vk_target_ensure_swapchain(wui_tk_gpu_target *target, uint32_t req_w
         .presentGravityY = 0u,
     };
 
+    VkSwapchainCreateFlagsKHR sc_flags = 0u;
+    if (use_deferred) {
+        sc_flags |= VK_SWAPCHAIN_CREATE_DEFERRED_MEMORY_ALLOCATION_BIT_KHR;
+    }
+    if (use_id2) {
+        sc_flags |= VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR;
+    }
+    if (use_wait2) {
+        sc_flags |= VK_SWAPCHAIN_CREATE_PRESENT_WAIT_2_BIT_KHR;
+    }
+    if (use_timing) {
+        sc_flags |= VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT;
+    }
+
     VkSwapchainKHR old_swapchain = target->sc.swapchain;
     VkSwapchainCreateInfoKHR scinfo = {
         .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
-        .flags = use_deferred ? VK_SWAPCHAIN_CREATE_DEFERRED_MEMORY_ALLOCATION_BIT_KHR : 0u,
+        .flags = sc_flags,
         .surface = target->surface,
         .minImageCount = min_images,
         .imageFormat = surface_format.format,
@@ -798,13 +1005,29 @@ bool wui_tk_vk_target_ensure_swapchain(wui_tk_gpu_target *target, uint32_t req_w
         }
     }
 
+    /* Exclude vkGetPastPresentationTimingEXT on oldSwapchain while vkCreateSwapchainKHR runs
+     * (§4.12.5), without waiting for an active vkWaitForPresent2KHR slice to finish. */
     VkSwapchainKHR next_sc = VK_NULL_HANDLE;
-    if (ctx->vk.CreateSwapchainKHR(ctx->device, &scinfo, NULL, &next_sc) != VK_SUCCESS) {
+    wui_tk_vk_swapchain sync_destroy = {0};
+    wui_tk_vk_timing_lock_collect(target);
+    if (old_swapchain != VK_NULL_HANDLE) {
+        wui_tk_vk_timing_collect_chain_locked(target, &target->sc, false, wui_tk_time_now_ns());
+        wui_tk_vk_timing_detach_chain_locked(target, target->sc.generation);
+    }
+    VkResult create_vr = ctx->vk.CreateSwapchainKHR(ctx->device, &scinfo, NULL, &next_sc);
+    if (old_swapchain != VK_NULL_HANDLE) {
         /* Calling vkCreateSwapchainKHR with a non-NULL oldSwapchain retires oldSwapchain even
-         * when creation fails, so never pass that handle again. */
-        if (old_swapchain != VK_NULL_HANDLE) {
-            retire_active_swapchain(target);
-        }
+         * when creation fails, so move it out of target->sc before releasing collect_lock. */
+        retire_active_swapchain_locked(target, &sync_destroy);
+    }
+    wui_tk_vk_timing_unlock_collect(target);
+
+    if (sync_destroy.swapchain) {
+        wui_tk_vk_timing_wait_busy_chain_clear(target, sync_destroy.generation);
+        wait_swapchain_idle(ctx, &sync_destroy);
+        destroy_swapchain_bundle(ctx, &sync_destroy);
+    }
+    if (create_vr != VK_SUCCESS) {
         target->needs_rebuild = true;
         return false;
     }
@@ -820,14 +1043,19 @@ bool wui_tk_vk_target_ensure_swapchain(wui_tk_gpu_target *target, uint32_t req_w
     next.deferred_alloc = use_deferred;
     next.uses_maint1 = ctx->maint1;
     next.capture_supported = capture_supported;
+    next.uses_present_id2 = use_id2;
+    next.uses_present_wait2 = use_wait2;
+    next.uses_timing = use_timing;
+    next.timing_estimated = stage_choice.estimated;
+    next.timing_abs = ctx->timing_abs && tcaps.timing_abs;
+    next.timing_rel = ctx->timing_rel && tcaps.timing_rel;
+    next.display_stage = stage_choice.display_stage;
+    next.query_stages = stage_choice.query_stages;
 
     uint32_t count = WUI_TK_VK_SWAPCHAIN_IMAGES_MAX;
     if (ctx->vk.GetSwapchainImagesKHR(ctx->device, next_sc, &count, next.images) != VK_SUCCESS ||
         count == 0u || count > WUI_TK_VK_SWAPCHAIN_IMAGES_MAX) {
         destroy_swapchain_bundle(ctx, &next);
-        if (old_swapchain != VK_NULL_HANDLE) {
-            retire_active_swapchain(target);
-        }
         target->needs_rebuild = true;
         return false;
     }
@@ -844,9 +1072,6 @@ bool wui_tk_vk_target_ensure_swapchain(wui_tk_gpu_target *target, uint32_t req_w
             };
             if (ctx->vk.CreateImageView(ctx->device, &vinfo, NULL, &next.views[i]) != VK_SUCCESS) {
                 destroy_swapchain_bundle(ctx, &next);
-                if (old_swapchain != VK_NULL_HANDLE) {
-                    retire_active_swapchain(target);
-                }
                 target->needs_rebuild = true;
                 return false;
             }
@@ -865,9 +1090,6 @@ bool wui_tk_vk_target_ensure_swapchain(wui_tk_gpu_target *target, uint32_t req_w
         if (ctx->vk.CreateSemaphore(ctx->device, &sinfo, NULL,
                                     &next.present_slots[i].render_done) != VK_SUCCESS) {
             destroy_swapchain_bundle(ctx, &next);
-            if (old_swapchain != VK_NULL_HANDLE) {
-                retire_active_swapchain(target);
-            }
             target->needs_rebuild = true;
             return false;
         }
@@ -875,9 +1097,6 @@ bool wui_tk_vk_target_ensure_swapchain(wui_tk_gpu_target *target, uint32_t req_w
             if (ctx->vk.CreateFence(ctx->device, &finfo, NULL,
                                     &next.present_slots[i].fence) != VK_SUCCESS) {
                 destroy_swapchain_bundle(ctx, &next);
-                if (old_swapchain != VK_NULL_HANDLE) {
-                    retire_active_swapchain(target);
-                }
                 target->needs_rebuild = true;
                 return false;
             }
@@ -893,20 +1112,26 @@ bool wui_tk_vk_target_ensure_swapchain(wui_tk_gpu_target *target, uint32_t req_w
     for (uint32_t i = 0u; i < acq_count; i++) {
         if (ctx->vk.CreateSemaphore(ctx->device, &sinfo, NULL, &next.acquire_sems[i]) != VK_SUCCESS) {
             destroy_swapchain_bundle(ctx, &next);
-            if (old_swapchain != VK_NULL_HANDLE) {
-                retire_active_swapchain(target);
-            }
             target->needs_rebuild = true;
             return false;
         }
     }
 
-    if (old_swapchain != VK_NULL_HANDLE) {
-        retire_active_swapchain(target);
+    if (next.uses_timing) {
+        wui_tk_vk_timing_setup_swapchain(target, &next);
     }
+
+    wui_tk_vk_timing_lock_collect(target);
     next.generation = ++target->next_chain_gen;
     target->sc = next;
+    atomic_store_explicit(&target->timing.timing_props_dirty, false, memory_order_release);
+    atomic_store_explicit(&target->timing.time_domains_dirty, false, memory_order_release);
+    wui_tk_vk_cal_snapshot inv = { .valid = false };
+    wui_tk_vk_cal_publish(&target->timing.cal_seqlock, &inv);
+    wui_tk_vk_timing_unlock_collect(target);
+
     target->needs_rebuild = false;
+    target->surface_lost = false;
     return true;
 }
 
@@ -933,9 +1158,15 @@ wui_tk_gpu_target *wui_tk_gpu_target_create(
     target->surface = surf;
     target->owns_surface = desc->owns_vk_surface;
     target->allow_tearing = desc->allow_tearing;
+    target->present_hook = desc->present;
     target->req_width = desc->width;
     target->req_height = desc->height;
     target->needs_rebuild = true;
+
+    if (!wui_tk_vk_timing_init(target)) {
+        free(target);
+        return NULL;
+    }
 
     if (desc->width > 0u && desc->height > 0u) {
         if (!wui_tk_vk_target_ensure_swapchain(target, desc->width, desc->height,
@@ -951,6 +1182,10 @@ void wui_tk_gpu_target_destroy(wui_tk_gpu_target *target) {
     if (!target) {
         return;
     }
+    /* Join the waiter thread and flush all pending timing reports before waiting on fences
+     * or destroying any swapchain or VkSurfaceKHR. */
+    wui_tk_vk_timing_stop_and_flush(target);
+
     wui_tk_gpu_context *ctx = target->ctx;
     if (ctx && ctx->device) {
         wui_tk_vk_target_destroy_swapchain(target);
@@ -970,6 +1205,7 @@ void wui_tk_gpu_target_destroy(wui_tk_gpu_target *target) {
         ctx->vk.DestroySurfaceKHR) {
         ctx->vk.DestroySurfaceKHR(ctx->instance, target->surface, NULL);
     }
+    wui_tk_vk_timing_destroy(target);
     free(target);
 }
 
