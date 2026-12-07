@@ -161,9 +161,12 @@ typedef struct wui_tk_baked_glyph {
     bool occupied;
 } wui_tk_baked_glyph;
 
-/* Per-role, per-quantized-size cached metrics and baked glyph table. */
+/* Per-role, per-quantized-size, per-device-pixel-ratio cached metrics and baked glyph table. */
 typedef struct wui_tk_size_bucket {
     int32_t size_key;
+    /* Device pixel ratio, clamped to [0.5, 8], that the metrics snap to and the glyphs
+     * rasterize at. Only a bucket at the ratio of the font system bakes glyphs. */
+    float dpr;
     float scaled_size_px;
     float primary_baseline;
     float cap_top_offset;
@@ -355,8 +358,12 @@ typedef struct wui_tk_font_backend {
                       uint32_t count, uint32_t style_flags, bool grid_mode,
                       wui_tk_be_shaped_glyph *out_glyphs, uint32_t out_cap,
                       uint32_t *out_count);
+    /* Rasterizes glyph_index at scale_x and scale_y, which already include dpr. dpr is the
+     * device pixel ratio of the size bucket that requests the bitmap, which can differ from
+     * sys->dpr when a measurement calibrates the bucket; a backend that chooses its
+     * antialiasing by ratio reads dpr instead of sys->dpr. */
     bool (*rasterize_glyph)(wui_tk_font_system *sys, void *be_face, uint32_t glyph_index,
-                            float scale_x, float scale_y, uint8_t phase,
+                            float scale_x, float scale_y, float dpr, uint8_t phase,
                             uint32_t style_flags, wui_tk_raster_bitmap *out_bm);
     bool (*find_system_font)(wui_tk_font_system *sys, uint32_t cp, uint32_t weight,
                              bool italic, char *out_path, size_t out_path_cap,
@@ -389,9 +396,10 @@ struct wui_tk_font_system {
     uint64_t epoch;
     uint64_t shape_epoch;
     /* Counts the changes that can change text measurement at a fixed device pixel ratio.
-     * Unlike epoch, it ignores ratio switches, atlas growth, and atlas reclaims, which
-     * re-rasterize glyphs without moving them, so retained surfaces that share a session
-     * across ratios do not measure their text again on every switch. */
+     * Measurement at a ratio reads size buckets of that ratio, whose metrics do not depend on
+     * dpr, so ratio switches, atlas growth, and atlas reclaims, which epoch counts, leave
+     * measurements unchanged. Retained surfaces that share a session across ratios therefore
+     * do not measure their text again on every switch. */
     uint64_t layout_epoch;
     _Atomic uint64_t fallback_epoch;
     bool has_missing_glyphs;
@@ -494,8 +502,13 @@ bool wui_tk_font5x7_rasterize(uint32_t cp, float size_px, float dpr, uint8_t pha
                               float *out_offset_y);
 
 /* Shared internal bucket & glyph lookup helpers (src/font/font.c). The role parameters accept
- * any chain ID: a role below WUI_TK_FONT_ROLE_COUNT or a live family chain above it. */
-wui_tk_size_bucket *wui_tk_font_ensure_bucket_locked(wui_tk_font_system *sys, uint32_t role, float size_px);
+ * any chain ID: a role below WUI_TK_FONT_ROLE_COUNT or a live family chain above it.
+ * wui_tk_font_ensure_bucket_locked() returns the bucket of role at size_px and the device
+ * pixel ratio dpr (clamped to [0.5, 8]), computing its metrics at dpr on first use, so the
+ * metrics do not depend on sys->dpr. wui_tk_font_bake_glyph_locked() requires a bucket at
+ * sys->dpr, because the atlas holds bitmaps of that ratio only. */
+wui_tk_size_bucket *wui_tk_font_ensure_bucket_locked(wui_tk_font_system *sys, uint32_t role,
+                                                     float size_px, float dpr);
 const wui_tk_baked_glyph *wui_tk_font_bake_glyph_locked(
     wui_tk_font_system *sys, uint32_t role, wui_tk_size_bucket *bucket,
     uint32_t source_idx, uint32_t glyph_index, uint32_t codepoint,

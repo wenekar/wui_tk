@@ -84,16 +84,21 @@ typedef struct wui_tk_font_source_desc {
 } wui_tk_font_source_desc;
 
 /* Font query descriptor for wui_tk_font_get_metrics_desc() and the other _desc functions.
- * Zero-initialized {0} selects WUI_TK_FONT_REGULAR at 13 px with weight 400. A nonempty
- * family_list (a CSS font-family list) or WUI_TK_FONT_DESC_ITALIC selects a family chain
- * that resolves the listed families through attached faces and the platform family lookup
- * and falls back to role for code points that no listed family covers. A weight of 600 or
- * more selects the bold variant of role (WUI_TK_FONT_BOLD or WUI_TK_FONT_MONO_BOLD). */
+ * Zero-initialized {0} selects WUI_TK_FONT_REGULAR at 13 px with weight 400 at the device
+ * pixel ratio of the font system. A nonempty family_list (a CSS font-family list) or
+ * WUI_TK_FONT_DESC_ITALIC selects a family chain that resolves the listed families through
+ * attached faces and the platform family lookup and falls back to role for code points that
+ * no listed family covers. A weight of 600 or more selects the bold variant of role
+ * (WUI_TK_FONT_BOLD or WUI_TK_FONT_MONO_BOLD). */
 typedef struct wui_tk_font_desc {
     uint32_t role;
     uint32_t weight;
     uint32_t flags;
     float size_px;
+    /* Device pixel ratio, clamped to [0.5, 8], whose device pixels the measurement functions
+     * snap metrics to, regardless of the ratio of the font system
+     * (wui_tk_font_system_set_dpr()); 0 or less selects the ratio of the font system.
+     * wui_tk_font_shape_run_arena_desc() ignores it. */
     float device_pixel_ratio;
     wui_tk_str family_list;
 } wui_tk_font_desc;
@@ -143,7 +148,9 @@ void wui_tk_font_system_destroy(wui_tk_font_system *sys);
 /* Discards all registered faces, cached glyphs, and atlas pixels while keeping sys alive. */
 void wui_tk_font_system_clear(wui_tk_font_system *sys);
 
-/* Updates the device pixel ratio (clamped to [0.5, 8.0]) and resets cached atlas buckets on change. */
+/* Updates the device pixel ratio (clamped to [0.5, 8.0]) that sys rasterizes glyphs at. A
+ * change empties the glyph atlas, drops the cached metrics of every ratio, and increments the
+ * epoch; measurement at a fixed ratio returns the same results afterward. */
 void wui_tk_font_system_set_dpr(wui_tk_font_system *sys, float dpr);
 
 /* Returns the active device pixel ratio of sys, or 1.0 when sys is NULL. */
@@ -154,7 +161,8 @@ uint64_t wui_tk_font_system_epoch(const wui_tk_font_system *sys);
 
 /* Returns a monotonic counter incremented whenever a change of faces, family chains, system
  * fallback, hinting, or antialiasing can change text measurement at a fixed device pixel
- * ratio. Device pixel ratio switches and atlas growth and reclaims leave it unchanged. */
+ * ratio. Device pixel ratio switches and atlas growth and reclaims leave it unchanged,
+ * because measurement at a ratio does not depend on the ratio of sys. */
 uint64_t wui_tk_font_system_layout_epoch(const wui_tk_font_system *sys);
 
 /* Updates the rasterizer hinting policy and invalidates cached glyphs when the policy changes. */
@@ -205,13 +213,14 @@ wui_tk_status wui_tk_font_get_metrics(
     float size_px,
     wui_tk_font_metrics *out_metrics);
 
-/* Computes vertical and cell metrics for font descriptor desc. */
+/* Computes vertical and cell metrics for font descriptor desc at desc->device_pixel_ratio. */
 wui_tk_status wui_tk_font_get_metrics_desc(
     wui_tk_font_system *sys,
     const wui_tk_font_desc *desc,
     wui_tk_font_metrics *out_metrics);
 
-/* Measures UTF-8 text bounds for font descriptor desc like wui_tk_font_measure_text(). */
+/* Measures UTF-8 text bounds for font descriptor desc like wui_tk_font_measure_text(), at
+ * desc->device_pixel_ratio. */
 wui_tk_status wui_tk_font_measure_text_desc(
     wui_tk_font_system *sys,
     const wui_tk_font_desc *desc,
@@ -252,7 +261,8 @@ wui_tk_status wui_tk_font_fit_text_desc(
     float *out_width);
 
 /* Shapes and places UTF-8 text with font descriptor desc into storage allocated from arena,
- * like wui_tk_font_shape_run_arena() for a role. A nonempty desc->family_list or
+ * like wui_tk_font_shape_run_arena() for a role, at the device pixel ratio of sys, because
+ * the glyph atlas holds bitmaps of that ratio only. A nonempty desc->family_list or
  * WUI_TK_FONT_DESC_ITALIC shapes through a family chain. line_height_px is the distance in
  * logical pixels between the tops of consecutive lines; 0 or less selects desc->size_px, and a
  * larger value adds half of the difference above each line. Returned *out_glyphs stays

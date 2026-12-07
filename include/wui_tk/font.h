@@ -147,8 +147,9 @@ typedef struct wui_tk_font_text_style {
     bool italic;
     /* Font size (em height) in physical pixels. 0 selects 13 logical pixels. */
     float size_px;
-    /* Physical pixels per logical pixel. 0 selects 1. Pass the ratio that the session's
-     * frames use (wui_tk_font_begin_frame()), so that metrics snap to physical pixels. */
+    /* Physical pixels per logical pixel. 0 selects 1. Metrics snap to the physical pixels of
+     * this ratio, regardless of the ratio that the last wui_tk_font_begin_frame() call for
+     * the session applied, so pass the ratio of the window that draws the text. */
     float device_pixel_ratio;
 } wui_tk_font_text_style;
 
@@ -281,12 +282,13 @@ WUI_TK_EXPORT wui_tk_status wui_tk_font_get_epoch(
     const wui_tk_font_session *session, uint64_t *aepoch);
 
 /* Prepares the role-based font system of session before measuring or rendering a frame.
- * Creates the role-based system on demand, applies dpr when positive, polls background
- * system-font scan completion so stale fallback placeholders are discarded, and starts a new
- * frame for the glyph atlas: empties an atlas that ran out of space during the previous
- * frame, which increments the epoch (wui_tk_font_get_epoch()), unless even an empty atlas
- * could not hold the glyphs of the previous frames and the previous frame dropped only
- * glyphs that frames dropped before (docs/font-api.md, "Full glyph atlas"). Call once per
+ * Creates the role-based system on demand, applies dpr when positive as the device pixel ratio
+ * that text runs rasterize at (the text helpers measure at the ratio of their style instead),
+ * polls background system-font scan completion so stale fallback placeholders are discarded,
+ * and starts a new frame for the glyph atlas: empties an atlas that ran out of space during
+ * the previous frame, which increments the epoch (wui_tk_font_get_epoch()), unless even an
+ * empty atlas could not hold the glyphs of the previous frames and the previous frame dropped
+ * only glyphs that frames dropped before (docs/font-api.md, "Full glyph atlas"). Call once per
  * frame on the main thread before frame layout and text measurement. Ignores a NULL session. */
 WUI_TK_EXPORT void wui_tk_font_begin_frame(wui_tk_font_session *session, float dpr);
 

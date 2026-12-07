@@ -463,6 +463,7 @@ static bool font_raster_entry_locked(
     entry->shaped.source_index = (uint8_t)(source_idx > 255u ? 255u : source_idx);
     entry->shaped.phase = p;
 
+    const float dpr = bucket->dpr;
     wui_tk_raster_bitmap *bm = &sys->scratch_bm;
     bm->width = 0u;
     bm->height = 0u;
@@ -470,7 +471,7 @@ static bool font_raster_entry_locked(
     if (source_idx == 0u) {
         float adv_x = 0.0f;
         float off_y = 0.0f;
-        if (!wui_tk_font5x7_rasterize(codepoint, bucket->scaled_size_px, sys->dpr, p, bm, &adv_x, &off_y)) {
+        if (!wui_tk_font5x7_rasterize(codepoint, bucket->scaled_size_px, dpr, p, bm, &adv_x, &off_y)) {
             return false;
         }
         entry->shaped.face = wui_tk_font_face_nil();
@@ -479,11 +480,11 @@ static bool font_raster_entry_locked(
 
         if (bm->width > 0u && bm->height > 0u &&
             (!pack || font_pack_entry_locked(sys, entry, out_no_space))) {
-            float lw = (float)bm->width / sys->dpr;
-            float lh = (float)bm->height / sys->dpr;
+            float lw = (float)bm->width / dpr;
+            float lh = (float)bm->height / dpr;
             entry->shaped.local_ink = wui_tk_atlas_measure_local_ink(bm, lw, lh);
             entry->shaped.flags |= WUI_TK_GLYPH_VISIBLE;
-            entry->shaped.offset_x = (float)bm->left / sys->dpr;
+            entry->shaped.offset_x = (float)bm->left / dpr;
             entry->shaped.offset_y = center_on_line
                 ? bucket->cap_center - wui_tk_rect2f_center(entry->shaped.local_ink).y
                 : off_y;
@@ -504,17 +505,17 @@ static bool font_raster_entry_locked(
 
     float unit_scale = wui_tk_font_unit_scale(sys, role, src, bucket->scaled_size_px);
     float layout_scale = unit_scale * (float)src->units_per_em / (float)WUI_TK_FONT_REF_SIZE_PX;
-    float raster_scale = layout_scale * sys->dpr;
+    float raster_scale = layout_scale * dpr;
 
     if (!sys->backend || !sys->backend->rasterize_glyph ||
         !sys->backend->rasterize_glyph(sys, src->be_face, glyph_index, raster_scale, raster_scale,
-                                       p, style_bits, bm)) {
+                                       dpr, p, style_bits, bm)) {
         entry->shaped.flags |= WUI_TK_GLYPH_MISSING;
         entry->shaped.advance_x = bucket->scaled_size_px * 0.5f;
         return true;
     }
 
-    entry->shaped.advance_x = bm->advance_x_px / sys->dpr;
+    entry->shaped.advance_x = bm->advance_x_px / dpr;
     if (bm->is_color) {
         entry->shaped.flags |= WUI_TK_GLYPH_COLOR;
     } else if (bm->is_subpx) {
@@ -533,22 +534,22 @@ static bool font_raster_entry_locked(
         ? sys->sources[primary_idx - 1u].base_size_px
         : WUI_TK_FONT_DEFAULT_SIZE_PX;
     float offset_scale = primary_base > 0.0f ? (bucket->scaled_size_px / primary_base) : 1.0f;
-    float shift_x = snap_device_px(src->glyph_offset.x * offset_scale, sys->dpr);
-    float shift_y = snap_device_px(src->glyph_offset.y * offset_scale, sys->dpr);
+    float shift_x = snap_device_px(src->glyph_offset.x * offset_scale, dpr);
+    float shift_y = snap_device_px(src->glyph_offset.y * offset_scale, dpr);
 
-    float lw = (float)bm->width / sys->dpr;
-    float lh = (float)bm->height / sys->dpr;
+    float lw = (float)bm->width / dpr;
+    float lh = (float)bm->height / dpr;
     wui_tk_rect2f local_ink = wui_tk_atlas_measure_local_ink(bm, lw, lh);
 
     entry->shaped.flags |= WUI_TK_GLYPH_VISIBLE;
-    entry->shaped.offset_x = (float)bm->left / sys->dpr + shift_x;
+    entry->shaped.offset_x = (float)bm->left / dpr + shift_x;
     if (center_on_line) {
         float ink_mid_y = !wui_tk_rect2f_is_empty(local_ink)
             ? (local_ink.y + local_ink.height * 0.5f)
             : (lh * 0.5f);
         entry->shaped.offset_y = (bucket->cap_center - ink_mid_y) + shift_y;
     } else {
-        entry->shaped.offset_y = (float)(-bm->top) / sys->dpr + shift_y + bucket->primary_baseline;
+        entry->shaped.offset_y = (float)(-bm->top) / dpr + shift_y + bucket->primary_baseline;
     }
     entry->shaped.quad = wui_tk_rect2f_make(entry->shaped.offset_x, entry->shaped.offset_y, lw, lh);
     entry->shaped.local_ink = local_ink;
@@ -634,7 +635,8 @@ static bool font_calibrate_cap_locked(wui_tk_font_system *sys, uint32_t role,
     return true;
 }
 
-wui_tk_size_bucket *wui_tk_font_ensure_bucket_locked(wui_tk_font_system *sys, uint32_t role, float size_px) {
+wui_tk_size_bucket *wui_tk_font_ensure_bucket_locked(wui_tk_font_system *sys, uint32_t role,
+                                                     float size_px, float dpr) {
     wui_tk_role_chain *chain = font_chain_at(sys, role);
     if (!chain) {
         return NULL;
@@ -644,9 +646,10 @@ wui_tk_size_bucket *wui_tk_font_ensure_bucket_locked(wui_tk_font_system *sys, ui
     if (size_key < 16) {
         size_key = 16;
     }
+    const float eff_dpr = clamp_dpr(dpr);
 
     for (uint32_t i = 0u; i < chain->bucket_count; i++) {
-        if (chain->buckets[i].size_key == size_key) {
+        if (chain->buckets[i].size_key == size_key && chain->buckets[i].dpr == eff_dpr) {
             return &chain->buckets[i];
         }
     }
@@ -657,6 +660,7 @@ wui_tk_size_bucket *wui_tk_font_ensure_bucket_locked(wui_tk_font_system *sys, ui
     wui_tk_size_bucket *bucket = &chain->buckets[chain->bucket_count++];
     memset(bucket, 0, sizeof(*bucket));
     bucket->size_key = size_key;
+    bucket->dpr = eff_dpr;
     bucket->scaled_size_px = (float)size_key / 16.0f;
 
     uint32_t primary_idx = chain_primary_source(sys, role);
@@ -668,7 +672,7 @@ wui_tk_size_bucket *wui_tk_font_ensure_bucket_locked(wui_tk_font_system *sys, ui
         primary_idx = wui_tk_font_resolve_source_locked(sys, role, (uint32_t)'H', 0u);
     }
     if (primary_idx == 0u || primary_idx > sys->source_count) {
-        wui_tk_font5x7_metrics(bucket->scaled_size_px, sys->dpr, &bucket->metrics);
+        wui_tk_font5x7_metrics(bucket->scaled_size_px, eff_dpr, &bucket->metrics);
         bucket->primary_baseline = bucket->metrics.baseline_px;
         bucket->cap_top_offset = bucket->metrics.baseline_px - bucket->metrics.cap_height_px;
         bucket->cap_bottom_offset = bucket->metrics.baseline_px;
@@ -682,7 +686,6 @@ wui_tk_size_bucket *wui_tk_font_ensure_bucket_locked(wui_tk_font_system *sys, ui
     }
 
     const wui_tk_font_source *primary = &sys->sources[primary_idx - 1u];
-    float eff_dpr = clamp_dpr(sys->dpr);
     float unit_scale = wui_tk_font_unit_scale(sys, role, primary, bucket->scaled_size_px);
     float ascent = ceilf((float)primary->hhea_ascender * unit_scale * eff_dpr) / eff_dpr;
     float face_ascent = ascent;
@@ -719,7 +722,7 @@ wui_tk_size_bucket *wui_tk_font_ensure_bucket_locked(wui_tk_font_system *sys, ui
             float layout_scale = unit_scale * (float)primary->units_per_em / (float)WUI_TK_FONT_REF_SIZE_PX;
             float adv = ((float)sg.x_advance_26 / 64.0f) * layout_scale;
             if (adv > 0.0f) {
-                cell_w = ceilf(adv * sys->dpr) / sys->dpr;
+                cell_w = ceilf(adv * eff_dpr) / eff_dpr;
             }
         }
     }
@@ -2069,6 +2072,12 @@ static uint32_t font_chain_for_desc_locked(wui_tk_font_system *sys, const wui_tk
     return WUI_TK_FONT_ROLE_COUNT + victim;
 }
 
+/* Returns the device pixel ratio that the measurement functions use for desc: its own ratio
+ * when positive, or the ratio of sys otherwise. */
+static float font_desc_dpr(const wui_tk_font_system *sys, const wui_tk_font_desc *desc) {
+    return desc->device_pixel_ratio > 0.0f ? clamp_dpr(desc->device_pixel_ratio) : sys->dpr;
+}
+
 static void clear_all_sources_locked(wui_tk_font_system *sys) {
     font_dyn_chains_reset_locked(sys);
     font_clear_fallback_misses_locked(sys);
@@ -2217,6 +2226,10 @@ void wui_tk_font_system_set_dpr(wui_tk_font_system *sys, float dpr) {
     if (fabsf(clamped - sys->dpr) > 1e-4f) {
         sys->dpr = clamped;
         wui_tk_grid_cache_clear(sys);
+        /* Resetting the atlas invalidates every baked glyph. Dropping the buckets of every
+         * ratio also bounds the cached metrics to the ratios used since the last switch, and
+         * measurement does not change, because a dropped bucket computes the same metrics
+         * again from its own ratio. */
         font_clear_all_buckets_locked(sys);
         wui_tk_atlas_reset(&sys->atlas);
         sys->epoch++;
@@ -2483,7 +2496,7 @@ wui_tk_status wui_tk_font_get_metrics(wui_tk_font_system *sys, uint32_t role, fl
         return WUI_TK_ERR_INVALID_ARG;
     }
     wui_tk_font_mutex_lock(&sys->mutex);
-    wui_tk_size_bucket *bucket = wui_tk_font_ensure_bucket_locked(sys, role, size_px);
+    wui_tk_size_bucket *bucket = wui_tk_font_ensure_bucket_locked(sys, role, size_px, sys->dpr);
     if (!bucket) {
         wui_tk_font_mutex_unlock(&sys->mutex);
         return WUI_TK_ERR_OUT_OF_MEMORY;
@@ -2500,7 +2513,8 @@ wui_tk_status wui_tk_font_get_metrics_desc(wui_tk_font_system *sys, const wui_tk
     }
     wui_tk_font_mutex_lock(&sys->mutex);
     uint32_t chain = font_chain_for_desc_locked(sys, desc);
-    wui_tk_size_bucket *bucket = wui_tk_font_ensure_bucket_locked(sys, chain, desc->size_px);
+    wui_tk_size_bucket *bucket = wui_tk_font_ensure_bucket_locked(sys, chain, desc->size_px,
+                                                                  font_desc_dpr(sys, desc));
     if (!bucket) {
         wui_tk_font_mutex_unlock(&sys->mutex);
         return WUI_TK_ERR_OUT_OF_MEMORY;
@@ -2535,7 +2549,7 @@ float wui_tk_font_cap_center(wui_tk_font_system *sys, uint32_t role, float size_
         return eff_size * 0.5f;
     }
     wui_tk_font_mutex_lock(&sys->mutex);
-    wui_tk_size_bucket *bucket = wui_tk_font_ensure_bucket_locked(sys, role, eff_size);
+    wui_tk_size_bucket *bucket = wui_tk_font_ensure_bucket_locked(sys, role, eff_size, sys->dpr);
     float center = bucket ? bucket->cap_center : (eff_size * 0.5f);
     wui_tk_font_mutex_unlock(&sys->mutex);
     return center;
@@ -2547,7 +2561,7 @@ float wui_tk_font_baseline(wui_tk_font_system *sys, uint32_t role, float size_px
         return floorf(eff_size * 0.8f + 0.5f);
     }
     wui_tk_font_mutex_lock(&sys->mutex);
-    wui_tk_size_bucket *bucket = wui_tk_font_ensure_bucket_locked(sys, role, eff_size);
+    wui_tk_size_bucket *bucket = wui_tk_font_ensure_bucket_locked(sys, role, eff_size, sys->dpr);
     float base = bucket ? bucket->primary_baseline : floorf(eff_size * 0.8f + 0.5f);
     wui_tk_font_mutex_unlock(&sys->mutex);
     return base;
@@ -2709,7 +2723,7 @@ static void bucket_ensure_space_locked(
         }
     } else {
         wui_tk_font_metrics m5x7;
-        wui_tk_font5x7_metrics(bucket->scaled_size_px, sys->dpr, &m5x7);
+        wui_tk_font5x7_metrics(bucket->scaled_size_px, bucket->dpr, &m5x7);
         if (m5x7.cell_width_px > 0.0f) {
             space_adv = m5x7.cell_width_px;
         }
@@ -2937,7 +2951,7 @@ static bool shape_word_range_locked(
             return false;
         }
         wui_tk_font_metrics m5x7;
-        wui_tk_font5x7_metrics(bucket->scaled_size_px, sys->dpr, &m5x7);
+        wui_tk_font5x7_metrics(bucket->scaled_size_px, bucket->dpr, &m5x7);
         for (uint32_t k = run_start; k < run_end; k++) {
             uint32_t cp = sys->scratch_cps[k];
             wui_tk_word_glyph_tmp *wt = &sys->scratch_word[tmp_count++];
@@ -3006,11 +3020,15 @@ static bool shape_word_range_locked(
 
 /* Lays out utf8 with chain role at size_px. line_height_px is the distance between the tops of
  * consecutive lines; 0 or less selects the font size, and a different value shifts every line
- * by half of the difference (CSS half-leading). */
+ * by half of the difference (CSS half-leading). The measuring modes (LAYOUT_MEASURE_ONLY and
+ * LAYOUT_SCRATCH_METRICS) read the size bucket at the device pixel ratio dpr; the modes that
+ * bake glyphs read the bucket at sys->dpr instead, because the atlas holds bitmaps of that
+ * ratio only. */
 static wui_tk_status font_layout_lh_locked(
     wui_tk_font_system *sys,
     uint32_t role,
     float size_px,
+    float dpr,
     wui_tk_vec2f origin,
     wui_tk_str utf8,
     float wrap_width_px,
@@ -3027,7 +3045,9 @@ static wui_tk_status font_layout_lh_locked(
         memset(out_bounds, 0, sizeof(*out_bounds));
     }
 
-    wui_tk_size_bucket *bucket = wui_tk_font_ensure_bucket_locked(sys, role, size_px);
+    bool skip_bake = (mode == LAYOUT_MEASURE_ONLY || mode == LAYOUT_SCRATCH_METRICS);
+    wui_tk_size_bucket *bucket = wui_tk_font_ensure_bucket_locked(
+        sys, role, size_px, skip_bake ? dpr : sys->dpr);
     if (!bucket) {
         return WUI_TK_ERR_OUT_OF_MEMORY;
     }
@@ -3064,7 +3084,6 @@ static wui_tk_status font_layout_lh_locked(
 
     uint32_t start_atlas_w = sys->atlas.width;
     uint32_t start_atlas_h = sys->atlas.height;
-    bool skip_bake = (mode == LAYOUT_MEASURE_ONLY || mode == LAYOUT_SCRATCH_METRICS);
 
     layout_emit_ctx emit;
     memset(&emit, 0, sizeof(emit));
@@ -3217,15 +3236,15 @@ static wui_tk_status font_layout_lh_locked(
 
             float pen_x = origin.x + cursor_x + wt->x_offset;
             float raw_line_y = origin.y + (float)line_idx * line_adv - wt->y_offset;
-            float line_top = snap_device_px(raw_line_y, sys->dpr);
-            double dev_x = (double)pen_x * (double)sys->dpr;
+            float line_top = snap_device_px(raw_line_y, bucket->dpr);
+            double dev_x = (double)pen_x * (double)bucket->dpr;
             double q_scaled = dev_x * 4.0;
             int64_t q_step = q_scaled >= 0.0
                 ? (int64_t)(q_scaled + 0.5)
                 : -(int64_t)(-q_scaled + 0.5);
             int64_t dev_int = (q_step >= 0) ? (q_step / 4) : -((-q_step + 3) / 4);
             uint8_t phase = (uint8_t)(q_step - dev_int * 4);
-            float aligned_pen_x = (float)dev_int / sys->dpr;
+            float aligned_pen_x = (float)dev_int / bucket->dpr;
 
             const wui_tk_baked_glyph *baked = wui_tk_font_bake_glyph_locked(
                 sys, role, bucket, wt->source_idx, wt->glyph_index, wt->codepoint,
@@ -3249,7 +3268,7 @@ static wui_tk_status font_layout_lh_locked(
 
             if ((sg.flags & WUI_TK_GLYPH_VISIBLE) != 0u) {
                 float quad_y = wt->center_on_line
-                    ? snap_device_px(raw_line_y + sg.offset_y, sys->dpr)
+                    ? snap_device_px(raw_line_y + sg.offset_y, bucket->dpr)
                     : (line_top + sg.offset_y);
                 sg.quad = wui_tk_rect2f_make(
                     aligned_pen_x + sg.offset_x,
@@ -3314,6 +3333,7 @@ static wui_tk_status font_layout_locked(
     wui_tk_font_system *sys,
     uint32_t role,
     float size_px,
+    float dpr,
     wui_tk_vec2f origin,
     wui_tk_str utf8,
     float wrap_width_px,
@@ -3322,8 +3342,8 @@ static wui_tk_status font_layout_locked(
     uint32_t out_cap,
     uint32_t *out_count,
     wui_tk_text_bounds *out_bounds) {
-    return font_layout_lh_locked(sys, role, size_px, origin, utf8, wrap_width_px, 0.0f, mode,
-                                 out_glyphs, out_cap, out_count, out_bounds);
+    return font_layout_lh_locked(sys, role, size_px, dpr, origin, utf8, wrap_width_px, 0.0f,
+                                 mode, out_glyphs, out_cap, out_count, out_bounds);
 }
 
 wui_tk_status wui_tk_font_measure_text(
@@ -3341,7 +3361,7 @@ wui_tk_status wui_tk_font_measure_text(
     }
     wui_tk_font_mutex_lock(&sys->mutex);
     wui_tk_status st = font_layout_locked(
-        sys, role, size_px, wui_tk_vec2f_make(0.0f, 0.0f),
+        sys, role, size_px, sys->dpr, wui_tk_vec2f_make(0.0f, 0.0f),
         utf8, wrap_width_px, LAYOUT_MEASURE_ONLY, NULL, 0u, NULL, out_bounds);
     wui_tk_font_mutex_unlock(&sys->mutex);
     return st;
@@ -3373,7 +3393,7 @@ wui_tk_status wui_tk_font_shape_run(
     wui_tk_font_mutex_lock(&sys->mutex);
     font_layout_mode mode = out_glyphs ? LAYOUT_OUT_BUFFER : LAYOUT_MEASURE_ONLY;
     wui_tk_status st = font_layout_locked(
-        sys, role, size_px, origin, utf8, wrap_width_px,
+        sys, role, size_px, sys->dpr, origin, utf8, wrap_width_px,
         mode, out_glyphs, out_cap, out_count, out_bounds);
     wui_tk_font_mutex_unlock(&sys->mutex);
     return st;
@@ -3397,7 +3417,7 @@ static wui_tk_status font_shape_arena_locked(
     memset(&bounds, 0, sizeof(bounds));
     uint32_t count = 0u;
     wui_tk_status st = font_layout_lh_locked(
-        sys, chain, size_px, origin, utf8, wrap_width_px, line_height_px,
+        sys, chain, size_px, sys->dpr, origin, utf8, wrap_width_px, line_height_px,
         LAYOUT_SCRATCH_BAKED, NULL, 0u, &count, &bounds);
     if (st != WUI_TK_OK) {
         return st;
@@ -3676,7 +3696,7 @@ wui_tk_status wui_tk_font_shape_text_run_px(
      * in one frame would evict the glyphs of the earlier runs, which they need again in the
      * next frame (wui_tk_font_atlas_begin_frame()). */
     const bool full_before = sys->atlas.overflowed;
-    wui_tk_status st = font_layout_lh_locked(sys, chain, rp.desc.size_px,
+    wui_tk_status st = font_layout_lh_locked(sys, chain, rp.desc.size_px, dpr,
                                              wui_tk_vec2f_make(0.0f, 0.0f), utf8, rp.wrap_width,
                                              rp.line_height, LAYOUT_SCRATCH_BAKED, NULL, 0u,
                                              &count, NULL);
@@ -3685,9 +3705,9 @@ wui_tk_status wui_tk_font_shape_text_run_px(
         /* The run has not been drawn yet, so emptying the atlas here loses no bitmap that
          * this run needs. */
         wui_tk_font_reclaim_atlas_locked(sys);
-        st = font_layout_lh_locked(sys, chain, rp.desc.size_px, wui_tk_vec2f_make(0.0f, 0.0f),
-                                   utf8, rp.wrap_width, rp.line_height, LAYOUT_SCRATCH_BAKED,
-                                   NULL, 0u, &count, NULL);
+        st = font_layout_lh_locked(sys, chain, rp.desc.size_px, dpr,
+                                   wui_tk_vec2f_make(0.0f, 0.0f), utf8, rp.wrap_width,
+                                   rp.line_height, LAYOUT_SCRATCH_BAKED, NULL, 0u, &count, NULL);
     }
     if (st == WUI_TK_OK && count > 0u &&
         !WUI_TK_GROW(sys->scratch_run, sys->scratch_run_cap, count)) {
@@ -3774,7 +3794,7 @@ wui_tk_status wui_tk_font_hit_test_x(
     wui_tk_font_mutex_lock(&sys->mutex);
     uint32_t count = 0u;
     wui_tk_status st = font_layout_locked(
-        sys, role, size_px, wui_tk_vec2f_make(0.0f, 0.0f),
+        sys, role, size_px, sys->dpr, wui_tk_vec2f_make(0.0f, 0.0f),
         utf8, 0.0f, LAYOUT_SCRATCH_METRICS, NULL, 0u, &count, NULL);
     if (st != WUI_TK_OK || count == 0u) {
         wui_tk_font_mutex_unlock(&sys->mutex);
@@ -3847,7 +3867,7 @@ wui_tk_status wui_tk_font_word_break(
     wui_tk_font_mutex_lock(&sys->mutex);
     uint32_t count = 0u;
     wui_tk_status st = font_layout_locked(
-        sys, role, size_px, wui_tk_vec2f_make(0.0f, 0.0f),
+        sys, role, size_px, sys->dpr, wui_tk_vec2f_make(0.0f, 0.0f),
         para, 0.0f, LAYOUT_SCRATCH_METRICS, NULL, 0u, &count, NULL);
     if (st != WUI_TK_OK || count == 0u) {
         wui_tk_font_mutex_unlock(&sys->mutex);
@@ -3917,7 +3937,7 @@ wui_tk_status wui_tk_font_measure_text_desc(
     wui_tk_font_mutex_lock(&sys->mutex);
     uint32_t chain = font_chain_for_desc_locked(sys, desc);
     wui_tk_status st = font_layout_locked(
-        sys, chain, desc->size_px, wui_tk_vec2f_make(0.0f, 0.0f),
+        sys, chain, desc->size_px, font_desc_dpr(sys, desc), wui_tk_vec2f_make(0.0f, 0.0f),
         utf8, wrap_width_px, LAYOUT_MEASURE_ONLY, NULL, 0u, NULL, out_bounds);
     wui_tk_font_mutex_unlock(&sys->mutex);
     return st;
@@ -3941,7 +3961,7 @@ static wui_tk_str font_first_line(wui_tk_str utf8) {
  * that covers several grapheme clusters, such as a ligature, shares its advance evenly among
  * their first code points, so a caret can stop inside the ligature. */
 static wui_tk_status font_caret_layout_locked(wui_tk_font_system *sys, uint32_t chain,
-                                              float size_px, wui_tk_str line,
+                                              float size_px, float dpr, wui_tk_str line,
                                               uint32_t *out_cp_count) {
     *out_cp_count = 0u;
     if (wui_tk_str_is_empty(line)) {
@@ -3949,7 +3969,7 @@ static wui_tk_status font_caret_layout_locked(wui_tk_font_system *sys, uint32_t 
     }
     uint32_t glyph_count = 0u;
     wui_tk_status st = font_layout_locked(
-        sys, chain, size_px, wui_tk_vec2f_make(0.0f, 0.0f),
+        sys, chain, size_px, dpr, wui_tk_vec2f_make(0.0f, 0.0f),
         line, 0.0f, LAYOUT_SCRATCH_METRICS, NULL, 0u, &glyph_count, NULL);
     if (st != WUI_TK_OK) {
         return st;
@@ -4036,7 +4056,8 @@ wui_tk_status wui_tk_font_caret_x_desc(
     wui_tk_font_mutex_lock(&sys->mutex);
     uint32_t chain = font_chain_for_desc_locked(sys, desc);
     uint32_t cp_count = 0u;
-    wui_tk_status st = font_caret_layout_locked(sys, chain, desc->size_px, line, &cp_count);
+    wui_tk_status st = font_caret_layout_locked(sys, chain, desc->size_px,
+                                                font_desc_dpr(sys, desc), line, &cp_count);
     if (st != WUI_TK_OK) {
         wui_tk_font_mutex_unlock(&sys->mutex);
         return st;
@@ -4086,7 +4107,8 @@ wui_tk_status wui_tk_font_hit_test_desc(
     wui_tk_font_mutex_lock(&sys->mutex);
     uint32_t chain = font_chain_for_desc_locked(sys, desc);
     uint32_t cp_count = 0u;
-    wui_tk_status st = font_caret_layout_locked(sys, chain, desc->size_px, line, &cp_count);
+    wui_tk_status st = font_caret_layout_locked(sys, chain, desc->size_px,
+                                                font_desc_dpr(sys, desc), line, &cp_count);
     if (st != WUI_TK_OK) {
         wui_tk_font_mutex_unlock(&sys->mutex);
         return st;
@@ -4154,7 +4176,8 @@ wui_tk_status wui_tk_font_fit_text_desc(
     wui_tk_font_mutex_lock(&sys->mutex);
     uint32_t chain = font_chain_for_desc_locked(sys, desc);
     uint32_t cp_count = 0u;
-    wui_tk_status st = font_caret_layout_locked(sys, chain, desc->size_px, line, &cp_count);
+    wui_tk_status st = font_caret_layout_locked(sys, chain, desc->size_px,
+                                                font_desc_dpr(sys, desc), line, &cp_count);
     if (st != WUI_TK_OK) {
         wui_tk_font_mutex_unlock(&sys->mutex);
         return st;
@@ -4466,7 +4489,7 @@ wui_tk_status wui_tk_font_find_glyph(
     wui_tk_shaped_glyph sg = {0};
     uint32_t count = 0u;
     wui_tk_status st = font_layout_locked(
-        sys, role, size_px, wui_tk_vec2f_make(0.0f, 0.0f),
+        sys, role, size_px, sys->dpr, wui_tk_vec2f_make(0.0f, 0.0f),
         utf8, 0.0f, LAYOUT_OUT_BUFFER, &sg, 1u, &count, NULL);
     if (st != WUI_TK_OK || count == 0u) {
         wui_tk_font_mutex_unlock(&sys->mutex);
@@ -4501,7 +4524,7 @@ void wui_tk_font_prepare_cap_metrics(wui_tk_font_system *sys, float scale) {
         }
         for (size_t s = 0u; s < 4u; s++) {
             wui_tk_size_bucket *b = wui_tk_font_ensure_bucket_locked(
-                sys, r, standard_sizes[s] * eff_scale);
+                sys, r, standard_sizes[s] * eff_scale, sys->dpr);
             (void)b;
         }
     }

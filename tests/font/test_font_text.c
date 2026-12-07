@@ -1,9 +1,10 @@
 /* Family chain and session text helper tests: role behavior, family resolution, family chain
  * keys, the family chain LRU and source slot recycling, per-chain cache keying, the system
- * fallback miss cache, device pixel ratio conversion, grapheme-aligned caret helpers on
- * multi-byte UTF-8, and session isolation. Fixture fonts built in memory (fixture_font.h)
- * give attached-family checks a family that no platform installs; checks that need an
- * installed family or a font file skip when the platform does not provide it. */
+ * fallback miss cache, device pixel ratio conversion, measurement that does not depend on the
+ * session's device pixel ratio, grapheme-aligned caret helpers on multi-byte UTF-8, and
+ * session isolation. Fixture fonts built in memory (fixture_font.h) give attached-family
+ * checks a family that no platform installs; checks that need an installed family or a font
+ * file skip when the platform does not provide it. */
 
 #include "fixture_font.h"
 #include "font/internal.h"
@@ -889,12 +890,18 @@ static void test_dpr_conversion(void) {
     const char *text = "Device pixel ratio 123";
     const char *family = "sans-serif";
 
+    /* Shaped advances do not depend on the ratio, so widths and caret positions scale with the
+     * size. The built-in 5x7 font snaps its cell width to the device pixels of the style's
+     * ratio, so a fontless platform skips the checks that compare them across ratios. */
+    const bool shaped = session_family_count(s) > 0u;
     float w1 = style_width(s, family, 13.0f, 1.0f, text);
     float w2 = style_width(s, family, 26.0f, 2.0f, text);
     float w15 = style_width(s, family, 19.5f, 1.5f, text);
-    assert(w1 > 0.0f);
-    assert(approx_eq(w2, 2.0f * w1, 0.5f));
-    assert(approx_eq(w15, 1.5f * w1, 0.5f));
+    assert(w1 > 0.0f && w2 > 0.0f && w15 > 0.0f);
+    if (shaped) {
+        assert(approx_eq(w2, 2.0f * w1, 0.5f));
+        assert(approx_eq(w15, 1.5f * w1, 0.5f));
+    }
     assert(wui_tk_font_system_get_dpr(sys) == 1.0f);
 
     wui_tk_font_text_style s1 = { .family = family, .size_px = 13.0f, .device_pixel_ratio = 1.0f };
@@ -904,25 +911,27 @@ static void test_dpr_conversion(void) {
     assert(wui_tk_font_get_text_metrics(s, &s1, &m1) == WUI_TK_OK);
     assert(wui_tk_font_get_text_metrics(s, &s2, &m2) == WUI_TK_OK);
     assert(approx_eq(m2.line_height_px, 2.0f * m1.line_height_px, 0.01f));
-    assert(approx_eq(m2.baseline_px, 2.0f * m1.baseline_px, 0.01f));
-    assert(approx_eq(m2.ascent_px, 2.0f * m1.ascent_px, 0.01f));
+    /* Each style snaps its baseline and ascent to the device pixels of its own ratio, so the
+     * 2x values are whole physical pixels within one pixel of twice the 1x values. */
+    assert(m2.baseline_px == roundf(m2.baseline_px) && m2.ascent_px == roundf(m2.ascent_px));
+    assert(approx_eq(m2.baseline_px, 2.0f * m1.baseline_px, 1.0f));
+    assert(approx_eq(m2.ascent_px, 2.0f * m1.ascent_px, 1.0f));
     assert(wui_tk_font_system_get_dpr(sys) == 1.0f);
 
-    /* With the frames at 2x, physical results stay within rounding of the 1x results, and
-     * caret queries scale the same way. */
+    /* With the frames at 2x, a style measures the same width as with the frames at 1x,
+     * because measurement uses the style's ratio. The 5x7 font follows the same rule, so
+     * this check also runs on a fontless platform. */
     wui_tk_font_begin_frame(s, 2.0f);
     assert(wui_tk_font_system_get_dpr(sys) == 2.0f);
-    float w2b = style_width(s, family, 26.0f, 2.0f, text);
-    if (session_family_count(s) > 0u) {
-        /* Shaped advances do not depend on the ratio; the built-in 5x7 font snaps its cell
-         * width to device pixels, so a fontless platform skips this check. */
-        assert(approx_eq(w2b, w2, 1.0f));
-    }
+    assert(style_width(s, family, 26.0f, 2.0f, text) == w2);
     float x1 = 0.0f;
     float x2 = 0.0f;
     assert(wui_tk_font_get_caret_x(s, &s1, wui_tk_cstr(text), 6u, &x1) == WUI_TK_OK);
     assert(wui_tk_font_get_caret_x(s, &s2, wui_tk_cstr(text), 6u, &x2) == WUI_TK_OK);
-    assert(x1 > 0.0f && approx_eq(x2, 2.0f * x1, 0.5f));
+    assert(x1 > 0.0f && x2 > 0.0f);
+    if (shaped) {
+        assert(approx_eq(x2, 2.0f * x1, 0.5f));
+    }
     size_t off = 0u;
     assert(wui_tk_font_hit_test_text(s, &s2, wui_tk_cstr(text), x2 + 0.1f, &off, NULL) == WUI_TK_OK);
     assert(off == 6u);
@@ -1253,6 +1262,142 @@ static void test_empty_role_fallback_metrics(void) {
     wui_tk_font_done_session(bare);
 }
 
+/* Every result of the session text helpers for a single style and string. */
+typedef struct helper_results {
+    wui_tk_font_text_metrics metrics;
+    wui_tk_font_text_extent extent;
+    wui_tk_font_text_extent wrapped;
+    float caret_x;
+    size_t hit_offset;
+    float hit_caret_x;
+    size_t fit_len;
+    float fit_width;
+} helper_results;
+
+static const char k_ratio_text[] = "Hamburgefonstiv quick fox";
+
+static void measure_helpers(wui_tk_font_session *s, const wui_tk_font_text_style *style,
+                            helper_results *out) {
+    const wui_tk_str text = wui_tk_cstr(k_ratio_text);
+    const float em = style->size_px;
+    assert(wui_tk_font_get_text_metrics(s, style, &out->metrics) == WUI_TK_OK);
+    assert(wui_tk_font_measure_text_px(s, style, text, 0.0f, &out->extent) == WUI_TK_OK);
+    assert(wui_tk_font_measure_text_px(s, style, text, 6.0f * em, &out->wrapped) == WUI_TK_OK);
+    assert(wui_tk_font_get_caret_x(s, style, text, 9u, &out->caret_x) == WUI_TK_OK);
+    assert(wui_tk_font_hit_test_text(s, style, text, 0.37f * out->extent.width_px,
+                                     &out->hit_offset, &out->hit_caret_x) == WUI_TK_OK);
+    assert(wui_tk_font_fit_text(s, style, text, 0.6f * out->extent.width_px, &out->fit_len,
+                                &out->fit_width) == WUI_TK_OK);
+}
+
+static bool helper_results_eq(const helper_results *a, const helper_results *b) {
+    const wui_tk_font_text_metrics *ma = &a->metrics;
+    const wui_tk_font_text_metrics *mb = &b->metrics;
+    return ma->ascent_px == mb->ascent_px && ma->descent_px == mb->descent_px &&
+           ma->line_height_px == mb->line_height_px && ma->cap_center_px == mb->cap_center_px &&
+           ma->baseline_px == mb->baseline_px && a->extent.width_px == b->extent.width_px &&
+           a->extent.height_px == b->extent.height_px &&
+           a->extent.line_count == b->extent.line_count &&
+           a->wrapped.width_px == b->wrapped.width_px &&
+           a->wrapped.height_px == b->wrapped.height_px &&
+           a->wrapped.line_count == b->wrapped.line_count && a->caret_x == b->caret_x &&
+           a->hit_offset == b->hit_offset && a->hit_caret_x == b->hit_caret_x &&
+           a->fit_len == b->fit_len && a->fit_width == b->fit_width;
+}
+
+#define RATIO_COUNT 4u
+#define RATIO_SIZE_COUNT 4u
+static const float k_ratios[RATIO_COUNT] = { 1.0f, 1.25f, 1.5f, 2.0f };
+/* Logical font sizes that the ratio test measures at every listed ratio. */
+static const float k_ratio_sizes[RATIO_SIZE_COUNT] = { 11.0f, 13.0f, 13.3f, 15.0f };
+
+static wui_tk_font_session *new_ratio_session(const uint8_t *fixture, size_t fixture_len) {
+    wui_tk_font_session *s = NULL;
+    assert(wui_tk_font_new_session(&s) == WUI_TK_OK);
+    if (fixture) {
+        const wui_tk_font_attach_args args = { .role = WUI_TK_FONT_REGULAR };
+        assert(wui_tk_font_attach_memory(s, fixture, fixture_len, &args) == WUI_TK_OK);
+    }
+    return s;
+}
+
+static wui_tk_font_text_style ratio_style(const char *family, size_t si, size_t ri) {
+    return (wui_tk_font_text_style){
+        .family = family,
+        .size_px = k_ratio_sizes[si] * k_ratios[ri],
+        .device_pixel_ratio = k_ratios[ri],
+    };
+}
+
+/* Measures every listed size at every listed ratio in s and asserts that each result equals
+ * the result in ref for that size and ratio. */
+static void expect_ratio_results(wui_tk_font_session *s, const char *family,
+                                 helper_results ref[RATIO_COUNT][RATIO_SIZE_COUNT]) {
+    for (size_t ri = 0u; ri < RATIO_COUNT; ri++) {
+        for (size_t si = 0u; si < RATIO_SIZE_COUNT; si++) {
+            const wui_tk_font_text_style style = ratio_style(family, si, ri);
+            helper_results got;
+            memset(&got, 0, sizeof(got));
+            measure_helpers(s, &style, &got);
+            assert(helper_results_eq(&got, &ref[ri][si]));
+        }
+    }
+}
+
+/* The session text helpers measure a style at the style's own device pixel ratio, so the
+ * results do not depend on the ratio that the last wui_tk_font_begin_frame() call applied to
+ * the session: two windows at different ratios that share a session measure exactly what a
+ * session at their own ratio measures, before the first frame and between frames of the other
+ * window. Ratio switches change the font epoch but not the layout epoch. Covers an attached
+ * face with automatic antialiasing, which selects LCD antialiasing for the cap-height
+ * calibration glyph at a ratio of 1 when the platform prefers it, a family chain, and the
+ * platform faces of the role. */
+static void test_measurement_ignores_session_ratio(void) {
+    uint8_t bytes[FIXTURE_FONT_MAX_BYTES];
+    size_t len = build_fixture(FIXTURE_FAMILY, bytes);
+    struct {
+        const uint8_t *fixture;
+        const char *family;
+    } cases[] = {
+        { bytes, NULL },
+        { bytes, FIXTURE_FAMILY },
+        { NULL, NULL },
+    };
+    static const float k_switches[] = { 2.0f, 1.0f, 1.5f, 2.0f, 1.25f, 1.0f, 2.0f };
+    for (size_t c = 0u; c < sizeof(cases) / sizeof(cases[0]); c++) {
+        helper_results ref[RATIO_COUNT][RATIO_SIZE_COUNT];
+        memset(ref, 0, sizeof(ref));
+        for (size_t ri = 0u; ri < RATIO_COUNT; ri++) {
+            wui_tk_font_session *own = new_ratio_session(cases[c].fixture, len);
+            wui_tk_font_begin_frame(own, k_ratios[ri]);
+            for (size_t si = 0u; si < RATIO_SIZE_COUNT; si++) {
+                const wui_tk_font_text_style style = ratio_style(cases[c].family, si, ri);
+                measure_helpers(own, &style, &ref[ri][si]);
+            }
+            wui_tk_font_done_session(own);
+        }
+
+        /* Before any frame, the role-based font system that the helpers create keeps a
+         * ratio of 1. */
+        wui_tk_font_session *shared = new_ratio_session(cases[c].fixture, len);
+        expect_ratio_results(shared, cases[c].family, ref);
+        uint64_t layout = 0u;
+        uint64_t epoch = 0u;
+        assert(wui_tk_font_get_layout_epoch(shared, &layout) == WUI_TK_OK);
+        assert(wui_tk_font_get_epoch(shared, &epoch) == WUI_TK_OK);
+        for (size_t k = 0u; k < sizeof(k_switches) / sizeof(k_switches[0]); k++) {
+            wui_tk_font_begin_frame(shared, k_switches[k]);
+            expect_ratio_results(shared, cases[c].family, ref);
+            uint64_t now = 0u;
+            assert(wui_tk_font_get_layout_epoch(shared, &now) == WUI_TK_OK && now == layout);
+        }
+        uint64_t after = 0u;
+        assert(wui_tk_font_get_epoch(shared, &after) == WUI_TK_OK && after != epoch);
+        wui_tk_font_done_session(shared);
+    }
+    printf("test_font_text: measurement independent of the session ratio OK\n");
+}
+
 int main(void) {
     test_validation();
     test_empty_role_fallback_metrics();
@@ -1261,6 +1406,7 @@ int main(void) {
     test_slot_recycling_with_fixtures();
     test_fallback_miss_cache();
     test_dpr_conversion();
+    test_measurement_ignores_session_ratio();
     test_caret_helpers_multibyte();
     test_attached_fixture_resolution();
     test_platform_family_resolution();

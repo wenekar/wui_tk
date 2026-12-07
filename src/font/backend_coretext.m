@@ -310,8 +310,10 @@ static bool ct_be_shape_run(wui_tk_font_system *sys, void *be_face, const uint32
 }
 
 static bool ct_be_rasterize_glyph(wui_tk_font_system *sys, void *be_face, uint32_t glyph_index,
-                                  float scale_x, float scale_y, uint8_t phase,
+                                  float scale_x, float scale_y, float dpr, uint8_t phase,
                                   uint32_t style_flags, wui_tk_raster_bitmap *out_bm) {
+    /* Core Text antialiases the same way at every device pixel ratio. */
+    (void)dpr;
     (void)style_flags;
     wui_tk_ct_face *bf = (wui_tk_ct_face *)be_face;
     if (!bf || !bf->ct_font || glyph_index == 0u || !out_bm) {

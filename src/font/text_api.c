@@ -1,7 +1,7 @@
 /* Public session text measurement helpers. Each helper converts physical pixel inputs to the
  * logical pixels of the session's role-based font system, measures through a font
- * descriptor, and scales the results back, so the font system keeps the true device pixel
- * ratio that its rasterizer and antialiasing selection depend on. */
+ * descriptor at the style's device pixel ratio, and scales the results back, so the font
+ * system keeps the device pixel ratio of the frame that its glyph atlas rasterizes for. */
 
 #include "font/internal/font_system.h"
 #include "font/internal/shared.h"
