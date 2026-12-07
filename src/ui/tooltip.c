@@ -44,6 +44,15 @@ static void advance_clock(struct wui_tk_surface_tooltip *tip, uint64_t time_ms) 
     }
 }
 
+/* Returns true during a widget pointer capture or a scrollbar press. A scrollbar press lasts
+   until the primary button is released, for a thumb drag and for track paging alike. The
+   capture or press dismissed the tooltip when it started, and the tooltip code evaluates
+   neither pointer motion nor tooltip changes until it ends, so no tooltip appears before
+   the release. */
+static bool pointer_held(const wui_tk_surface *surface) {
+    return surface->impl.captured || surface->impl.scroll_drag;
+}
+
 static bool may_have_tooltip(const wui_tk_widget *widget) {
     return widget->impl.tooltip || (widget->ops && widget->ops->tooltip);
 }
@@ -167,7 +176,8 @@ static void tooltip_show(wui_tk_surface *surface, struct wui_tk_surface_tooltip 
     tip->show_at = 0u;
     /* Measure on every show: the label keeps its measurement when the text repeats, and
        viewport, theme, and scale changes since the last show invalidate only the widget tree
-       and the overlays. */
+       and the overlays. The surface restyles the visible label in each prepare pass, before
+       it measures, so the label takes up root font changes made while it was hidden. */
     wui_tk_widget_invalidate(wui_tk_label_widget(tip->label));
     wui_tk_surface_request_frame(surface);
 }
@@ -208,8 +218,7 @@ static void tooltip_evaluate(wui_tk_surface *surface, struct wui_tk_surface_tool
 
 void wui_tk_surface_tooltip_pointer(wui_tk_surface *surface, uint64_t time_ms) {
     struct wui_tk_surface_tooltip *tip = surface->impl.tooltip;
-    /* Capture start dismissed the tooltip; the owner stays suppressed through the drag. */
-    if (surface->impl.captured) {
+    if (pointer_held(surface)) {
         return;
     }
     if (!tip) {
@@ -285,7 +294,7 @@ void wui_tk_surface_tooltip_prepare(wui_tk_surface *surface) {
     if (!tip || !tip->refresh) {
         return;
     }
-    if (surface->impl.captured) {
+    if (pointer_held(surface)) {
         tip->refresh = false;
         return;
     }
