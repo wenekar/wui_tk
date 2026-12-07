@@ -716,16 +716,17 @@ static int scrollbar_parts(wui_tk_widget *widget) {
 
 /* overflow: hidden and overflow: clip clip children to the padding box. As in CSS, hidden
    makes a scroll container that the application and reveal scroll but the user does not,
-   while clip never scrolls. */
+   while clip never scrolls. The rows of the hidden box keep their content height as items of
+   a scroll container; the clip box is not one, and outside scroll containers wui_tk lets flex
+   items shrink below their content, so its rows set flex-shrink: 0. */
 static void hidden_and_clip_test(void) {
     static const char *const values[2] = { "hidden", "clip" };
     for (int v = 0; v < 2; v++) {
         bool hidden = v == 0;
         char css[160];
         snprintf(css, sizeof(css),
-                 ".box { overflow: %s; width: 200px; height: 60px; border: 3px #00ff00; }"
-                 ".row { flex-shrink: 0; }",
-                 values[v]);
+                 ".box { overflow: %s; width: 200px; height: 60px; border: 3px #00ff00; }%s",
+                 values[v], hidden ? "" : ".row { flex-shrink: 0; }");
         wui_tk_css_sheet sheet = { 0 };
         parse(&sheet, css);
         wui_tk_widget *root = column(NULL);
@@ -745,6 +746,9 @@ static void hidden_and_clip_test(void) {
         assert(wui_tk_widget_user_scroll_axes(box) == 0u);
         assert(wui_tk_widget_clips(box));
         assert(box->bounds.height == 60 && rows[0].widget.bounds.y == 3);
+        for (int i = 0; i < 5; i++) {
+            assert(rows[i].widget.bounds.height == 30);
+        }
         /* Rows that overflow the padding box are neither hit nor painted outside it. */
         assert(wui_tk_surface_hit_test(&surface, wui_tk_vec2i_make(150, 50)) == &rows[1].widget);
         assert(wui_tk_rect2i_contains(rows[2].widget.bounds, wui_tk_vec2i_make(150, 70)));
@@ -821,6 +825,112 @@ static void computed_overflow_test(void) {
     wui_tk_rect2i clip = wui_tk_widget_clip_rect(box);
     assert(clip.x == 0 && clip.width == 100 && clip.y < -1000000 && clip.height > 2000000);
     finish(&surface, root, &sheet);
+}
+
+typedef struct clipper {
+    wui_tk_widget widget;
+    probe child;
+} clipper;
+
+static wui_tk_vec2i clipper_measure(const wui_tk_widget *widget, wui_tk_constraints constraints) {
+    (void)widget;
+    return wui_tk_constraints_clamp(constraints, wui_tk_vec2i_make(100, 50));
+}
+
+static void clipper_layout(wui_tk_widget *widget, wui_tk_rect2i bounds) {
+    clipper *c = WUI_TK_CONTAINER_OF(widget, clipper, widget);
+    wui_tk_widget_place(&c->child.widget, wui_tk_rect2i_make(
+        bounds.x - 30, bounds.y + bounds.height - 10, bounds.width + 60, 40));
+}
+
+static const wui_tk_widget_ops CLIPPER_OPS = {
+    .name = "clipper",
+    .measure = clipper_measure,
+    .layout = clipper_layout,
+    .clip_children = true,
+};
+
+/* A widget with ops->clip_children keeps clipping its children to its bounds on the axis
+   that overflow: clip leaves visible, while overflow: clip narrows the other axis to the
+   padding box. */
+static void clip_children_with_clip_axis_test(void) {
+    wui_tk_css_sheet sheet = { 0 };
+    parse(&sheet, ".clipper { border: 2px #ff0000; } .axis { overflow-x: clip; }");
+    wui_tk_widget *root = column(NULL);
+    clipper c;
+    memset(&c, 0, sizeof(c));
+    wui_tk_widget_init(&c.widget, &CLIPPER_OPS, NULL);
+    assert(wui_tk_widget_set_class(&c.widget, "clipper") == WUI_TK_OK);
+    probe_init(&c.child, 160, 40);
+    assert(wui_tk_widget_add_child(&c.widget, &c.child.widget));
+    assert(wui_tk_widget_add_child(root, &c.widget));
+    wui_tk_surface surface = { 0 };
+    show(&surface, root, &sheet, wui_tk_vec2i_make(300, 300));
+    wui_tk_surface_prepare(&surface);
+    assert(wui_tk_rect2i_eq(c.widget.bounds, wui_tk_rect2i_make(0, 0, 100, 50)));
+    assert(wui_tk_rect2i_eq(c.child.widget.bounds, wui_tk_rect2i_make(-30, 40, 160, 40)));
+    assert(wui_tk_rect2i_eq(wui_tk_widget_clip_rect(&c.widget), c.widget.bounds));
+    assert(wui_tk_surface_hit_test(&surface, wui_tk_vec2i_make(1, 45)) == &c.child.widget);
+
+    assert(wui_tk_widget_set_class(&c.widget, "clipper axis") == WUI_TK_OK);
+    wui_tk_surface_prepare(&surface);
+    assert(wui_tk_widget_scroll_axes(&c.widget) == 0u);
+    wui_tk_rect2i clip = wui_tk_rect2i_make(2, 0, 96, 50);
+    assert(wui_tk_rect2i_eq(wui_tk_widget_clip_rect(&c.widget), clip));
+    assert(wui_tk_surface_hit_test(&surface, wui_tk_vec2i_make(10, 45)) == &c.child.widget);
+    assert(wui_tk_surface_hit_test(&surface, wui_tk_vec2i_make(10, 70)) != &c.child.widget);
+    assert(wui_tk_surface_hit_test(&surface, wui_tk_vec2i_make(1, 45)) != &c.child.widget);
+    assert(last_clip_is(&surface, clip));
+    wui_tk_surface_destroy(&surface);
+    (void)wui_tk_widget_remove_child(root, &c.widget);
+    wui_tk_widget_destroy(&c.widget);
+    wui_tk_widget_destroy(root);
+    wui_tk_css_sheet_clear(&sheet);
+}
+
+/* overflow: hidden does not take user scrolling: the wheel and Page Down over a hidden box
+   scroll its overflow-y: auto ancestor, while focus reveal scrolls the hidden box first and
+   then the ancestor. */
+static void hidden_inside_auto_test(void) {
+    wui_tk_css_sheet sheet = { 0 };
+    parse(&sheet, ".outer { overflow-y: auto; } .clipbox { overflow: hidden; height: 60px; }");
+    wui_tk_widget *outer = column("outer");
+    probe top, inner[5], after[5];
+    probe_init(&top, 150, 60);
+    assert(wui_tk_widget_add_child(outer, &top.widget));
+    wui_tk_widget *box = column("clipbox");
+    assert(wui_tk_widget_add_child(outer, box));
+    for (int i = 0; i < 5; i++) {
+        probe_init(&inner[i], 150, 30);
+        wui_tk_widget_set_focusable(&inner[i].widget, true);
+        assert(wui_tk_widget_add_child(box, &inner[i].widget));
+        probe_init(&after[i], 150, 30);
+        assert(wui_tk_widget_add_child(outer, &after[i].widget));
+    }
+    wui_tk_surface surface = { 0 };
+    show(&surface, outer, &sheet, wui_tk_vec2i_make(200, 100));
+    assert(box->impl.scroll && vec_eq(box->impl.scroll->max, 0, 150 - 60));
+    assert(outer->impl.scroll && vec_eq(outer->impl.scroll->max, 0, 270 - 100));
+
+    assert(wheel(&surface, 10, 70, WUI_TK_POINTER_WHEEL_DOWN, -1.0f, 0u));
+    assert(vec_eq(wui_tk_widget_scroll_offset(outer), 0, 48));
+    assert(vec_eq(wui_tk_widget_scroll_offset(box), 0, 0));
+    assert(wui_tk_widget_set_scroll_offset(outer, wui_tk_vec2i_make(0, 0)) == WUI_TK_OK);
+
+    wui_tk_surface_focus(&surface, &inner[0].widget);
+    assert(vec_eq(wui_tk_widget_scroll_offset(outer), 0, 0));
+    assert(key(&surface, WUI_TK_UI_KEY_PAGE_DOWN));
+    assert(vec_eq(wui_tk_widget_scroll_offset(outer), 0, 100));
+    assert(vec_eq(wui_tk_widget_scroll_offset(box), 0, 0));
+    assert(wui_tk_widget_set_scroll_offset(outer, wui_tk_vec2i_make(0, 0)) == WUI_TK_OK);
+
+    /* The last row ends at 150 in the box, so the box scrolls by 150 - 60, which moves the
+       row to 90..120, and the outer container then scrolls the row's lower 20 px into view. */
+    wui_tk_surface_focus(&surface, &inner[4].widget);
+    assert(vec_eq(wui_tk_widget_scroll_offset(box), 0, 90));
+    assert(vec_eq(wui_tk_widget_scroll_offset(outer), 0, 20));
+    assert(wui_tk_rect2i_end(inner[4].widget.bounds).y == 100);
+    finish(&surface, outer, &sheet);
 }
 
 /* A vertical list keeps wrapping its rows to the viewport although its x axis computes to
@@ -1161,6 +1271,8 @@ int main(void) {
     damage_on_scroll_test();
     hidden_and_clip_test();
     computed_overflow_test();
+    clip_children_with_clip_axis_test();
+    hidden_inside_auto_test();
     cross_axis_fills_viewport_test();
     scrolling_skips_measure_test();
     dropdown_follows_scroll_test();

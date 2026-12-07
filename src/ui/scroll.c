@@ -152,6 +152,10 @@ wui_tk_rect2i wui_tk_widget_clip_rect(const wui_tk_widget *widget) {
         clip.y = -CLIP_OPEN_EXTENT;
         clip.height = 2 * CLIP_OPEN_EXTENT;
     }
+    /* ops->clip_children keeps clipping to the bounds on the axis that CSS leaves open. */
+    if (widget->ops && widget->ops->clip_children) {
+        clip = wui_tk_rect2i_intersect(clip, widget->bounds);
+    }
     return clip;
 }
 
@@ -191,33 +195,49 @@ static void shift_children(wui_tk_widget *widget, wui_tk_vec2i delta, bool resyn
     }
 }
 
-wui_tk_vec2i wui_tk_scroll_layout_offset(
-    wui_tk_widget *widget,
-    uint8_t axes,
-    wui_tk_vec2i max,
-    bool commit) {
+static wui_tk_vec2i on_axes(wui_tk_vec2i v, uint8_t axes) {
+    if ((axes & WUI_TK_SCROLL_AXIS_X) == 0u) {
+        v.x = 0;
+    }
+    if ((axes & WUI_TK_SCROLL_AXIS_Y) == 0u) {
+        v.y = 0;
+    }
+    return v;
+}
+
+/* Clamps the requested offset of widget to [0, max] on axes, stores the result as both the
+   requested offset and the offset at which the children sit, stores max, and returns the
+   result. */
+static wui_tk_vec2i commit_offset(wui_tk_widget *widget, uint8_t axes, wui_tk_vec2i max) {
     wui_tk_widget_scroll *st = widget->impl.scroll;
-    if (!st && (!axes || !commit)) {
+    if (!st && !axes) {
         return wui_tk_vec2i_make(0, 0);
     }
     if (!st && !(st = scroll_state(widget))) {
         return wui_tk_vec2i_make(0, 0);
     }
-    max = wui_tk_vec2i_max(max, wui_tk_vec2i_make(0, 0));
-    if ((axes & WUI_TK_SCROLL_AXIS_X) == 0u) {
-        max.x = 0;
-    }
-    if ((axes & WUI_TK_SCROLL_AXIS_Y) == 0u) {
-        max.y = 0;
-    }
+    max = on_axes(wui_tk_vec2i_max(max, wui_tk_vec2i_make(0, 0)), axes);
     wui_tk_vec2i offset = wui_tk_vec2i_clamp(st->offset, wui_tk_vec2i_make(0, 0), max);
-    if (commit) {
-        st->offset = offset;
-        st->applied = offset;
-        st->max = max;
-        st->laid_out = true;
-    }
+    st->offset = offset;
+    st->applied = offset;
+    st->max = max;
+    st->laid_out = true;
     return offset;
+}
+
+wui_tk_vec2i wui_tk_scroll_requested_offset(const wui_tk_widget *widget, uint8_t axes) {
+    const wui_tk_widget_scroll *st = widget->impl.scroll;
+    if (!st) {
+        return wui_tk_vec2i_make(0, 0);
+    }
+    return on_axes(wui_tk_vec2i_max(st->offset, wui_tk_vec2i_make(0, 0)), axes);
+}
+
+void wui_tk_scroll_settle(wui_tk_widget *widget, uint8_t axes, wui_tk_vec2i max, wui_tk_vec2i placed) {
+    wui_tk_vec2i offset = commit_offset(widget, axes, max);
+    if (!wui_tk_vec2i_eq(offset, placed)) {
+        shift_children(widget, wui_tk_vec2i_sub(placed, offset), true);
+    }
 }
 
 void wui_tk_scroll_custom_layout(wui_tk_widget *widget, wui_tk_rect2i bounds) {
@@ -252,8 +272,8 @@ void wui_tk_scroll_custom_layout(wui_tk_widget *widget, wui_tk_rect2i bounds) {
             extent = wui_tk_vec2i_max(extent, widget->ops->content_size(widget));
         }
     }
-    wui_tk_vec2i offset = wui_tk_scroll_layout_offset(
-        widget, axes, wui_tk_vec2i_sub(extent, wui_tk_rect2i_size(viewport)), true);
+    wui_tk_vec2i offset = commit_offset(
+        widget, axes, wui_tk_vec2i_sub(extent, wui_tk_rect2i_size(viewport)));
     if (offset.x != 0 || offset.y != 0) {
         shift_children(widget, wui_tk_vec2i_make(-offset.x, -offset.y), true);
     }

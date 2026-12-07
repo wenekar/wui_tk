@@ -1,0 +1,405 @@
+#include "../../src/ui/ui_internal.h"
+
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "wui_tk/audit.h"
+#include "wui_tk/ui.h"
+#include "wui_tk/view.h"
+#include "wui_tk/widgets.h"
+
+typedef struct probe {
+    wui_tk_widget widget;
+    wui_tk_vec2i preferred;
+} probe;
+
+static wui_tk_vec2i probe_measure(const wui_tk_widget *widget, wui_tk_constraints constraints) {
+    probe *p = WUI_TK_CONTAINER_OF((wui_tk_widget *)widget, probe, widget);
+    return wui_tk_constraints_clamp(constraints, p->preferred);
+}
+
+static bool probe_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
+    (void)widget;
+    (void)event;
+    return false;
+}
+
+static const wui_tk_widget_ops PROBE_OPS = {
+    .name = "probe",
+    .measure = probe_measure,
+    .event = probe_event,
+};
+
+static void probe_init(probe *p, int w, int h, const char *class_name) {
+    memset(p, 0, sizeof(*p));
+    wui_tk_widget_init(&p->widget, &PROBE_OPS, NULL);
+    p->preferred = wui_tk_vec2i_make(w, h);
+    assert(wui_tk_widget_set_class(&p->widget, class_name ? class_name : "row") == WUI_TK_OK);
+}
+
+static void add(wui_tk_widget *parent, probe *p, int w, int h, const char *class_name) {
+    probe_init(p, w, h, class_name);
+    assert(wui_tk_widget_add_child(parent, &p->widget));
+}
+
+static wui_tk_widget *column(wui_tk_widget *parent, const char *class_name) {
+    wui_tk_widget *box = wui_tk_column_new(parent);
+    assert(box);
+    if (class_name) {
+        assert(wui_tk_widget_set_class(box, class_name) == WUI_TK_OK);
+    }
+    return box;
+}
+
+static void show(wui_tk_surface *surface, wui_tk_widget *root, wui_tk_css_sheet *sheet, wui_tk_vec2i size) {
+    wui_tk_surface_init(surface, NULL, NULL);
+    wui_tk_surface_set_sheet(surface, sheet);
+    assert(wui_tk_surface_set_root(surface, root));
+    wui_tk_surface_resize(surface, size);
+    wui_tk_surface_prepare(surface);
+}
+
+static void parse(wui_tk_css_sheet *sheet, const char *css) {
+    assert(wui_tk_css_parse(sheet, wui_tk_cstr(css)) == WUI_TK_OK);
+}
+
+static void finish(wui_tk_surface *surface, wui_tk_widget *root, wui_tk_css_sheet *sheet) {
+    wui_tk_surface_destroy(surface);
+    wui_tk_widget_destroy(root);
+    wui_tk_css_sheet_clear(sheet);
+}
+
+static bool wheel_down(wui_tk_surface *surface, int x, int y) {
+    wui_tk_pointer_event p = { 0 };
+    p.kind = WUI_TK_POINTER_SCROLL;
+    p.pos = wui_tk_vec2i_make(x, y);
+    p.button = WUI_TK_POINTER_WHEEL_DOWN;
+    p.scroll_delta = -1.0f;
+    p.scroll_lines = -1;
+    wui_tk_ui_event ev = wui_tk_ui_event_pointer(p, 0u);
+    return wui_tk_surface_dispatch(surface, &ev);
+}
+
+static bool vec_eq(wui_tk_vec2i v, int x, int y) {
+    return v.x == x && v.y == y;
+}
+
+static wui_tk_vec2i range_of(const wui_tk_widget *widget) {
+    assert(widget->impl.scroll && widget->impl.scroll->laid_out);
+    return widget->impl.scroll->max;
+}
+
+static bool rect_is(wui_tk_rect2i r, int x, int y, int w, int h) {
+    return r.x == x && r.y == y && r.width == w && r.height == h;
+}
+
+/* Returns the number of scrollbar parts that the inspector reports for widget on axis. */
+static int bar_parts(wui_tk_widget *widget, int axis) {
+    wui_tk_debug_parts parts = { 0 };
+    wui_tk_debug_collect_parts(widget, &parts);
+    int bars = 0;
+    for (int32_t i = 0; i < parts.n; i++) {
+        if (strncmp(parts.items[i].name, "scrollbar", 9) == 0 && parts.items[i].index == axis) {
+            bars++;
+        }
+    }
+    wui_tk_debug_parts_free(&parts);
+    return bars;
+}
+
+/* A growing scroll pane between fixed rows of a hidden or auto frame shrinks to the free
+   space, because the automatic minimum size of a scroll container is 0, and scrolls its own
+   rows, which keep their content height as ordinary items of a scroll container. With less
+   content the pane grows into the free space of the frame's viewport. */
+static void pane_in_scrolling_frame_test(void) {
+    static const char *const values[2] = { "hidden", "auto" };
+    for (int v = 0; v < 2; v++) {
+        char css[200];
+        snprintf(css, sizeof(css),
+                 ".frame { overflow: %s; width: 200px; height: 200px; }"
+                 ".fixed { flex-shrink: 0; }"
+                 ".pane { flex-grow: 1; height: grow; overflow-y: auto; }",
+                 values[v]);
+        wui_tk_css_sheet sheet = { 0 };
+        parse(&sheet, css);
+        wui_tk_widget *root = column(NULL, NULL);
+        wui_tk_widget *frame = column(root, "frame");
+        probe header, footer, rows[20];
+        add(frame, &header, 200, 30, "fixed");
+        wui_tk_widget *pane = column(frame, "pane");
+        add(frame, &footer, 200, 30, "fixed");
+        for (int i = 0; i < 20; i++) {
+            add(pane, &rows[i], 200, 30, NULL);
+        }
+        wui_tk_surface surface = { 0 };
+        show(&surface, root, &sheet, wui_tk_vec2i_make(400, 400));
+        assert(rect_is(pane->bounds, 0, 30, 200, 140));
+        assert(footer.widget.bounds.y == 170 && footer.widget.bounds.height == 30);
+        for (int i = 0; i < 20; i++) {
+            assert(rows[i].widget.bounds.height == 30);
+        }
+        assert(wui_tk_rect2i_end(rows[19].widget.bounds).y == 30 + 600);
+        assert(vec_eq(range_of(pane), 0, 600 - 140));
+        assert(vec_eq(range_of(frame), 0, 0));
+        assert(wheel_down(&surface, 100, 100));
+        assert(vec_eq(wui_tk_widget_scroll_offset(pane), 0, 48));
+        assert(vec_eq(wui_tk_widget_scroll_offset(frame), 0, 0));
+        assert(rows[0].widget.bounds.y == 30 - 48);
+
+        for (int i = 2; i < 20; i++) {
+            wui_tk_widget_set_hidden(&rows[i].widget, true);
+        }
+        wui_tk_surface_prepare(&surface);
+        assert(rect_is(pane->bounds, 0, 30, 200, 140));
+        assert(footer.widget.bounds.y == 170);
+        assert(vec_eq(range_of(pane), 0, 0) && vec_eq(range_of(frame), 0, 0));
+        assert(rows[0].widget.bounds.y == 30);
+        finish(&surface, root, &sheet);
+    }
+}
+
+/* An explicit min-height replaces the automatic minimum on the main axis of a scroll
+   container: a scroll pane does not shrink below it, and an ordinary item with min-height
+   0 shrinks to the free space. */
+static void explicit_minimum_test(void) {
+    wui_tk_css_sheet sheet = { 0 };
+    parse(&sheet,
+          ".frame { overflow: hidden; width: 200px; height: 200px; }"
+          ".fixed { flex-shrink: 0; }"
+          ".pane { overflow-y: auto; min-height: 160px; }"
+          ".squash { min-height: 0px; }");
+    wui_tk_widget *root = column(NULL, NULL);
+    wui_tk_widget *first = column(root, "frame");
+    probe header, footer, rows[20];
+    add(first, &header, 200, 30, "fixed");
+    wui_tk_widget *pane = column(first, "pane");
+    add(first, &footer, 200, 30, "fixed");
+    for (int i = 0; i < 20; i++) {
+        add(pane, &rows[i], 200, 30, NULL);
+    }
+    wui_tk_widget *second = column(root, "frame");
+    probe top, squash, bottom;
+    add(second, &top, 200, 30, "fixed");
+    add(second, &squash, 200, 600, "squash");
+    add(second, &bottom, 200, 30, "fixed");
+    wui_tk_surface surface = { 0 };
+    show(&surface, root, &sheet, wui_tk_vec2i_make(400, 400));
+    assert(pane->bounds.height == 160 && footer.widget.bounds.y == 190);
+    assert(vec_eq(range_of(first), 0, 20));
+    assert(vec_eq(range_of(pane), 0, 600 - 160));
+    assert(squash.widget.bounds.height == 140);
+    assert(bottom.widget.bounds.y == 200 + 170);
+    assert(vec_eq(range_of(second), 0, 0));
+    finish(&surface, root, &sheet);
+}
+
+/* A wrapping row that scrolls vertically breaks its lines at its own width, also when its
+   parent offers more space, and its lines extend the vertical scroll extent only. With
+   wrap-reverse the lines stack up from the end of their extent, so scrolling reaches every
+   line. */
+static void wrapping_row_test(void) {
+    wui_tk_css_sheet sheet = { 0 };
+    parse(&sheet,
+          ".grid { flex-direction: row; flex-wrap: wrap; overflow-y: auto; width: 200px; height: 70px; }"
+          ".reverse { flex-direction: row; flex-wrap: wrap-reverse; overflow-y: auto; width: 200px; height: 70px; }"
+          ".split { flex-direction: row; height: 70px; align-items: stretch; }"
+          ".side { width: 200px; flex-shrink: 0; }"
+          ".fill { flex-direction: row; flex-wrap: wrap; overflow-y: auto; flex-grow: 1; }"
+          ".cell { flex-shrink: 0; }");
+    wui_tk_widget *root = column(NULL, NULL);
+    wui_tk_widget *grid = column(root, "grid");
+    wui_tk_widget *split = column(root, "split");
+    probe side;
+    add(split, &side, 200, 70, "side");
+    wui_tk_widget *fill = column(split, "fill");
+    wui_tk_widget *reverse = column(root, "reverse");
+    probe cells[10], fill_cells[10], reverse_cells[10];
+    for (int i = 0; i < 10; i++) {
+        add(grid, &cells[i], 50, 30, "cell");
+        add(fill, &fill_cells[i], 50, 30, "cell");
+        add(reverse, &reverse_cells[i], 50, 30, "cell");
+    }
+    wui_tk_surface surface = { 0 };
+    show(&surface, root, &sheet, wui_tk_vec2i_make(400, 400));
+
+    assert(rect_is(grid->bounds, 0, 0, 200, 70));
+    assert(vec_eq(wui_tk_rect2i_pos(cells[3].widget.bounds), 150, 0));
+    assert(vec_eq(wui_tk_rect2i_pos(cells[4].widget.bounds), 0, 30));
+    assert(vec_eq(wui_tk_rect2i_pos(cells[9].widget.bounds), 50, 60));
+    assert(vec_eq(range_of(grid), 0, 90 - 70));
+    assert(bar_parts(grid, 0) == 0 && bar_parts(grid, 1) == 2);
+
+    wui_tk_rect2i area = fill->bounds;
+    assert(area.x == 200 && area.width == 200 && area.height == 70);
+    assert(vec_eq(wui_tk_rect2i_pos(fill_cells[4].widget.bounds), 200, area.y + 30));
+    assert(vec_eq(wui_tk_rect2i_pos(fill_cells[9].widget.bounds), 250, area.y + 60));
+    assert(vec_eq(range_of(fill), 0, 90 - 70));
+    assert(bar_parts(fill, 0) == 0);
+
+    int top = reverse->bounds.y;
+    assert(reverse_cells[0].widget.bounds.y == top + 60);
+    assert(reverse_cells[4].widget.bounds.y == top + 30);
+    assert(reverse_cells[8].widget.bounds.y == top);
+    assert(vec_eq(range_of(reverse), 0, 90 - 70));
+    finish(&surface, root, &sheet);
+}
+
+/* Children of a vertical list receive at most its width, so a flex row that shrinks its
+   items to fit adds no horizontal scroll range and no horizontal scrollbar. */
+static void shrinking_row_in_list_test(void) {
+    wui_tk_css_sheet sheet = { 0 };
+    parse(&sheet,
+          ".list { overflow-y: auto; align-items: stretch; width: 120px; height: 80px; }"
+          ".item { flex-direction: row; }"
+          ".grow { flex-grow: 1; }"
+          ".fixed { flex-shrink: 0; }");
+    wui_tk_widget *root = column(NULL, NULL);
+    wui_tk_widget *list = column(root, "list");
+    wui_tk_widget *first = column(list, "item");
+    probe cells[3];
+    for (int i = 0; i < 3; i++) {
+        add(first, &cells[i], 80, 20, NULL);
+    }
+    wui_tk_widget *second = column(list, "item");
+    wui_tk_label *label = wui_tk_label_new(second, "Some file name.txt");
+    assert(label && wui_tk_widget_set_class(wui_tk_label_widget(label), "grow") == WUI_TK_OK);
+    probe button;
+    add(second, &button, 40, 20, "fixed");
+    wui_tk_surface surface = { 0 };
+    show(&surface, root, &sheet, wui_tk_vec2i_make(400, 400));
+    assert(first->bounds.width == 120 && second->bounds.width == 120);
+    assert(cells[2].widget.bounds.x == 80 && cells[2].widget.bounds.width == 40);
+    assert(wui_tk_rect2i_end(button.widget.bounds).x == 120);
+    assert(wui_tk_rect2i_end(wui_tk_label_widget(label)->bounds).x <= 80);
+    assert(wui_tk_rect2i_end(second->bounds).y <= 80);
+    assert(vec_eq(range_of(list), 0, 0));
+    assert(bar_parts(list, 0) == 0 && bar_parts(list, 1) == 0);
+    assert(wui_tk_widget_set_scroll_offset(list, wui_tk_vec2i_make(50, 0)) == WUI_TK_OK);
+    assert(vec_eq(wui_tk_widget_scroll_offset(list), 0, 0));
+    finish(&surface, root, &sheet);
+}
+
+/* Fixed-width cells that overflow a table-like row inside a vertical list extend the
+   horizontal scroll extent of the list to the margin box of the last cell plus the list's
+   end padding, while the row keeps the list's width. */
+static void table_row_in_list_test(void) {
+    wui_tk_css_sheet sheet = { 0 };
+    parse(&sheet,
+          ".list { overflow-y: auto; align-items: stretch; padding: 4px; width: 120px; height: 80px; }"
+          ".tr { flex-direction: row; }"
+          ".td { width: 80px; }"
+          ".last { width: 80px; margin-right: 6px; }");
+    wui_tk_widget *root = column(NULL, NULL);
+    wui_tk_widget *list = column(root, "list");
+    wui_tk_widget *rows[3];
+    probe cells[3][3];
+    for (int r = 0; r < 3; r++) {
+        rows[r] = column(list, "tr");
+        for (int c = 0; c < 3; c++) {
+            add(rows[r], &cells[r][c], 10, 20, c == 2 ? "last" : "td");
+        }
+    }
+    wui_tk_surface surface = { 0 };
+    show(&surface, root, &sheet, wui_tk_vec2i_make(400, 400));
+    assert(rows[0]->bounds.width == 112);
+    assert(cells[0][2].widget.bounds.x == 164 && cells[0][2].widget.bounds.width == 80);
+    /* The last cell ends at 244, its margin at 250, and the end padding at 254. */
+    assert(vec_eq(range_of(list), 254 - 120, 0));
+    assert(bar_parts(list, 0) == 2 && bar_parts(list, 1) == 0);
+    assert(wui_tk_widget_set_scroll_offset(list, wui_tk_vec2i_make(1000, 0)) == WUI_TK_OK);
+    assert(vec_eq(wui_tk_widget_scroll_offset(list), 134, 0));
+    assert(cells[0][0].widget.bounds.x == 4 - 134);
+    assert(rows[2]->bounds.x == 4 - 134);
+    finish(&surface, root, &sheet);
+}
+
+/* A stack scroll container grows downward: stretched children fill the larger of the
+   viewport and the tallest size that a child requires, a child that is itself a scroll
+   container requires 0 there and scrolls on its own, and children receive the viewport
+   width, so only a wider child extends the horizontal scroll extent. */
+static void stack_scroll_container_test(void) {
+    wui_tk_css_sheet sheet = { 0 };
+    parse(&sheet,
+          ".stack { overflow: auto; width: 100px; height: 100px; align-items: stretch; }"
+          ".inner { overflow-y: auto; }"
+          ".wide { width: 150px; }");
+    wui_tk_widget *root = column(NULL, NULL);
+    wui_tk_widget *stack = column(root, "stack");
+    wui_tk_box_set_direction((wui_tk_box *)stack->userdata, WUI_TK_BOX_STACK);
+    probe back, tall, wide, rows[10];
+    add(stack, &back, 10, 10, NULL);
+    wui_tk_widget *inner = column(stack, "inner");
+    for (int i = 0; i < 10; i++) {
+        add(inner, &rows[i], 50, 50, NULL);
+    }
+    add(stack, &tall, 50, 300, NULL);
+    add(stack, &wide, 10, 10, "wide");
+    wui_tk_widget_set_hidden(&tall.widget, true);
+    wui_tk_widget_set_hidden(&wide.widget, true);
+    wui_tk_surface surface = { 0 };
+    show(&surface, root, &sheet, wui_tk_vec2i_make(400, 400));
+    assert(rect_is(back.widget.bounds, 0, 0, 100, 100));
+    assert(rect_is(inner->bounds, 0, 0, 100, 100));
+    assert(vec_eq(range_of(inner), 0, 500 - 100));
+    assert(vec_eq(range_of(stack), 0, 0));
+
+    wui_tk_widget_set_hidden(&tall.widget, false);
+    wui_tk_surface_prepare(&surface);
+    assert(rect_is(back.widget.bounds, 0, 0, 100, 300));
+    assert(rect_is(inner->bounds, 0, 0, 100, 300));
+    assert(vec_eq(range_of(inner), 0, 500 - 300));
+    assert(vec_eq(range_of(stack), 0, 300 - 100));
+
+    wui_tk_widget_set_hidden(&wide.widget, false);
+    wui_tk_surface_prepare(&surface);
+    assert(back.widget.bounds.width == 100 && wide.widget.bounds.width == 150);
+    assert(vec_eq(range_of(stack), 150 - 100, 300 - 100));
+    finish(&surface, root, &sheet);
+}
+
+/* Shrinking content clamps the offset after placement: the children move back by the
+   difference, and their bounds match a fresh layout at the clamped offset. */
+static void clamp_after_placement_test(void) {
+    wui_tk_css_sheet sheet = { 0 };
+    parse(&sheet, ".list { overflow-y: auto; width: 100px; height: 100px; } .box { flex-direction: row; }");
+    wui_tk_widget *root = column(NULL, NULL);
+    wui_tk_widget *list = column(root, "list");
+    wui_tk_widget *nested = column(list, "box");
+    probe inside, rows[10];
+    add(nested, &inside, 40, 30, NULL);
+    for (int i = 0; i < 10; i++) {
+        add(list, &rows[i], 50, 30, NULL);
+    }
+    wui_tk_surface surface = { 0 };
+    show(&surface, root, &sheet, wui_tk_vec2i_make(400, 400));
+    assert(vec_eq(range_of(list), 0, 330 - 100));
+    assert(wui_tk_widget_set_scroll_offset(list, wui_tk_vec2i_make(0, 200)) == WUI_TK_OK);
+    assert(inside.widget.bounds.y == -200);
+    for (int i = 4; i < 10; i++) {
+        wui_tk_widget_set_hidden(&rows[i].widget, true);
+    }
+    wui_tk_surface_prepare(&surface);
+    assert(vec_eq(range_of(list), 0, 150 - 100));
+    assert(vec_eq(wui_tk_widget_scroll_offset(list), 0, 50));
+    assert(list->impl.scroll->applied.y == 50);
+    assert(nested->bounds.y == -50 && nested->layout_bounds.y == -50.0f);
+    assert(inside.widget.bounds.y == -50 && inside.widget.layout_bounds.y == -50.0f);
+    assert(rows[3].widget.bounds.y == 120 - 50);
+    finish(&surface, root, &sheet);
+}
+
+int main(void) {
+    pane_in_scrolling_frame_test();
+    explicit_minimum_test();
+    wrapping_row_test();
+    shrinking_row_in_list_test();
+    table_row_in_list_test();
+    stack_scroll_container_test();
+    clamp_after_placement_test();
+    wui_tk_ui_shutdown();
+    printf("PASS: overflow layout tests\n");
+    return 0;
+}

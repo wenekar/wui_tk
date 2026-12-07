@@ -620,6 +620,7 @@ ui_unit_tests = [
     ['wui_tk_ui_style_context', 'ui/style_context_test.c'],
     ['wui_tk_ui_paint', 'ui/paint_test.c'],
     ['wui_tk_ui_overflow', 'ui/overflow_test.c'],
+    ['wui_tk_ui_overflow_layout', 'ui/overflow_layout_test.c'],
     ['wui_tk_ui_transition', 'ui/transition_test.c'],
     ['wui_tk_ui_hover_damage', 'ui/hover_damage_test.c'],
     ['wui_tk_ui_typed_widgets', 'ui/typed_widgets_test.c'],

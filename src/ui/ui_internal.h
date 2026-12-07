@@ -292,14 +292,21 @@ uint8_t wui_tk_widget_user_scroll_axes(const struct wui_tk_widget *widget);
 bool wui_tk_widget_clips(const struct wui_tk_widget *widget);
 /* Returns the surface rectangle that clips the children of widget: the padding box for a
  * scroll container, the padding box on the clipped axis only for overflow: clip with
- * visible on the other axis, and the bounds for ops->clip_children. */
+ * visible on the other axis, and the bounds for ops->clip_children. When ops->clip_children
+ * and a CSS overflow clip combine, returns their intersection, so the bounds still clip the
+ * axis that overflow: clip leaves visible. */
 wui_tk_rect2i wui_tk_widget_clip_rect(const struct wui_tk_widget *widget);
 bool wui_tk_widget_is_scrollview(const struct wui_tk_widget *widget);
 /* Returns the offset at which the flex layout places the children of a scroll container
- * with axes and maximum offset max, clamping the requested offset. Stores the result as the
- * applied offset when commit is true. */
-wui_tk_vec2i wui_tk_scroll_layout_offset(
-    struct wui_tk_widget *widget, uint8_t axes, wui_tk_vec2i max, bool commit);
+ * before it knows the scroll range: the requested offset of widget, raised to 0 and zeroed
+ * on the axes outside axes. */
+wui_tk_vec2i wui_tk_scroll_requested_offset(const struct wui_tk_widget *widget, uint8_t axes);
+/* Stores max as the maximum offset of widget on axes, clamps the requested offset to
+ * [0, max], and moves the children from placed, the offset at which layout put them, to the
+ * clamped offset. Pass axes 0 to reset the offset of a widget that stopped being a scroll
+ * container. */
+void wui_tk_scroll_settle(
+    struct wui_tk_widget *widget, uint8_t axes, wui_tk_vec2i max, wui_tk_vec2i placed);
 /* Runs ops->layout of a widget that is not a flex box (when present), then scrolls the
  * children it placed by the clamped offset of a scroll container. */
 void wui_tk_scroll_custom_layout(struct wui_tk_widget *widget, wui_tk_rect2i bounds);
