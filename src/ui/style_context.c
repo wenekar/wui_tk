@@ -202,26 +202,32 @@ static wui_tk_css_value scale_font_length(wui_tk_css_value em, float k) {
     return wui_tk_css_val(em.val * k, em.unit);
 }
 
+/* Returns the factor of the font size that the em or percentage value v specifies, or -1 for
+ * other units. */
+static float font_relative_factor(wui_tk_css_value v) {
+    return v.unit == WUI_TK_CSS_UNIT_EM ? v.val
+         : v.unit == WUI_TK_CSS_UNIT_PERCENT ? v.val / 100.0f : -1.0f;
+}
+
 /* Converts the relative font lengths that style declares to computed lengths, as CSS does
  * before descendants inherit them: em and percentage font sizes scale the font size of
- * parent (NULL for the scale context font size), and em line heights scale the font size of
- * style. Percentage line heights stay multipliers that each descendant applies to its own
- * font size, because the stylesheet parser stores unitless multipliers as percentages. */
+ * parent (NULL for the scale context font size), and em and percentage line heights scale
+ * the font size of style. A unitless line-height (WUI_TK_CSS_UNIT_NUMBER) stays a factor,
+ * which each descendant applies to its own font size. */
 static void compute_font_lengths(wui_tk_css_style *style, const wui_tk_css_style *parent) {
     if ((style->has_flags & WUI_TK_CSS_HAS_FONT_SIZE) != 0u) {
-        wui_tk_css_value v = style->font_size;
-        float k = v.unit == WUI_TK_CSS_UNIT_EM ? v.val
-                : v.unit == WUI_TK_CSS_UNIT_PERCENT ? v.val / 100.0f : -1.0f;
+        float k = font_relative_factor(style->font_size);
         if (isfinite(k) && k > 0.0f) {
             style->font_size = scale_font_length(computed_font_size(parent), k);
         }
     }
-    if ((style->has_flags & WUI_TK_CSS_HAS_LINE_HEIGHT) != 0u &&
-        style->line_height.unit == WUI_TK_CSS_UNIT_EM &&
-        isfinite(style->line_height.val) && style->line_height.val > 0.0f) {
-        const wui_tk_css_style *sized =
-            (style->has_flags & WUI_TK_CSS_HAS_FONT_SIZE) != 0u ? style : parent;
-        style->line_height = scale_font_length(computed_font_size(sized), style->line_height.val);
+    if ((style->has_flags & WUI_TK_CSS_HAS_LINE_HEIGHT) != 0u) {
+        float k = font_relative_factor(style->line_height);
+        if (isfinite(k) && k > 0.0f) {
+            const wui_tk_css_style *sized =
+                (style->has_flags & WUI_TK_CSS_HAS_FONT_SIZE) != 0u ? style : parent;
+            style->line_height = scale_font_length(computed_font_size(sized), k);
+        }
     }
 }
 

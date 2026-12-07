@@ -429,6 +429,212 @@ static void relative_font_lengths_test(void) {
     destroy(&f);
 }
 
+/* A percentage line-height computes to a length on the widget that sets it, which
+ * descendants inherit as CSS specifies, while a unitless line-height inherits as a factor
+ * that each descendant applies to its own font size. */
+static void line_height_percentage_and_number_test(void) {
+    fixture f;
+    init(&f, 1.0f, true,
+         ".label { color: #ffffff; }"
+         ".app { font-family: " CSS_FAMILY "; }"
+         ".pct { font-size: 10px; line-height: 200%; }"
+         ".num { font-size: 10px; line-height: 2; }"
+         ".root-pct { line-height: 150%; }"
+         ".thirty { font-size: 30px; }"
+         ".own { font-size: 30px; line-height: 150%; }"
+         ".rows { font-size: 10px; }"
+         ".menu-item { font-size: 2em; line-height: 150%; }");
+    assert(wui_tk_widget_set_class(f.root, "app") == WUI_TK_OK);
+    const char *const boxes[] = { "pct", "num" };
+    const char *const names[2][4] = {
+        { "Pct", "PctBig", "PctDeep", "PctOwn" },
+        { "Num", "NumBig", "NumDeep", "NumOwn" },
+    };
+    wui_tk_label *big[2] = { NULL, NULL };
+    wui_tk_widget *row = wui_tk_row_new(f.root);
+    assert(row);
+    for (int i = 0; i < 2; i++) {
+        wui_tk_widget *box = wui_tk_column_new(row);
+        assert(box && wui_tk_widget_set_class(box, boxes[i]) == WUI_TK_OK);
+        wui_tk_widget *inner = wui_tk_column_new(box);
+        wui_tk_label *plain = wui_tk_label_new(box, names[i][0]);
+        big[i] = wui_tk_label_new(box, names[i][1]);
+        wui_tk_label *deep = wui_tk_label_new(inner, names[i][2]);
+        wui_tk_label *own = wui_tk_label_new(box, names[i][3]);
+        assert(inner && plain && big[i] && deep && own);
+        assert(wui_tk_widget_set_class(wui_tk_label_widget(big[i]), "thirty") == WUI_TK_OK);
+        assert(wui_tk_widget_set_class(wui_tk_label_widget(deep), "thirty") == WUI_TK_OK);
+        assert(wui_tk_widget_set_class(wui_tk_label_widget(own), "own") == WUI_TK_OK);
+    }
+    wui_tk_widget *root_pct = wui_tk_column_new(row);
+    wui_tk_label *root_pct_label = root_pct ? wui_tk_label_new(root_pct, "RootPct") : NULL;
+    assert(root_pct_label && wui_tk_widget_set_class(root_pct, "root-pct") == WUI_TK_OK);
+    assert(wui_tk_widget_set_class(wui_tk_label_widget(root_pct_label), "thirty") == WUI_TK_OK);
+    wui_tk_list *list = wui_tk_list_new(row);
+    const wui_tk_list_item items[] = { { .label = "Row" } };
+    assert(list && wui_tk_list_set_items(list, items, 1) == WUI_TK_OK);
+    assert(wui_tk_widget_set_class(wui_tk_list_widget(list), "rows") == WUI_TK_OK);
+    show(&f, wui_tk_vec2i_make(800, 400));
+    build(&f);
+
+    wui_tk_scene_text_run_info info;
+    /* 200% of the 10-pixel font of .pct computes to 20 pixels for every descendant. */
+    assert(find_run(&f, "Pct", &info) && info.size_px == 10.0f && info.line_height_px == 20.0f);
+    assert(find_run(&f, "PctBig", &info) && info.size_px == 30.0f &&
+           info.line_height_px == 20.0f);
+    assert(find_run(&f, "PctDeep", &info) && info.size_px == 30.0f &&
+           info.line_height_px == 20.0f);
+    const wui_tk_css_style *style = wui_tk_widget_resolved_style(wui_tk_label_widget(big[0]));
+    assert(style && style->line_height.unit == WUI_TK_CSS_UNIT_PX &&
+           style->line_height.val == 20.0f);
+    /* The factor 2 applies to the font size of each descendant. */
+    assert(find_run(&f, "Num", &info) && info.size_px == 10.0f && info.line_height_px == 20.0f);
+    assert(find_run(&f, "NumBig", &info) && info.size_px == 30.0f &&
+           info.line_height_px == 60.0f);
+    assert(find_run(&f, "NumDeep", &info) && info.size_px == 30.0f &&
+           info.line_height_px == 60.0f);
+    style = wui_tk_widget_resolved_style(wui_tk_label_widget(big[1]));
+    assert(style && style->line_height.unit == WUI_TK_CSS_UNIT_NUMBER &&
+           style->line_height.val == 2.0f);
+    /* A percentage set with the font size scales that font size. */
+    assert(find_run(&f, "PctOwn", &info) && info.line_height_px == 45.0f);
+    assert(find_run(&f, "NumOwn", &info) && info.line_height_px == 45.0f);
+    /* Without a font size, a percentage computes against the default font size: 150% of
+     * 13 pixels is 19.5 pixels, and text rounds the line up to 20. */
+    assert(find_run(&f, "RootPct", &info) && info.size_px == 30.0f &&
+           info.line_height_px == 20.0f);
+    style = wui_tk_widget_resolved_style(root_pct);
+    assert(style && style->line_height.unit == WUI_TK_CSS_UNIT_REM &&
+           style->line_height.val == 1.5f);
+    /* A percentage in a part style scales the font size of the part. */
+    assert(find_run(&f, "Row", &info) && info.size_px == 20.0f && info.line_height_px == 30.0f);
+    destroy(&f);
+}
+
+/* The public CSS font helpers return the font size and line height of the text that a
+ * widget draws: rem scales the default font size instead of the cell height, and a factor
+ * scales the computed font size. */
+static void css_helpers_match_text_test(void) {
+    fixture f;
+    init(&f, 1.0f, true,
+         ".label { color: #ffffff; }"
+         ".app { font-family: " CSS_FAMILY "; }"
+         ".number { font-size: 2em; line-height: 1.5; }"
+         ".percent { font-size: 2em; line-height: 150%; }"
+         ".rem { font-size: 2em; line-height: 1.5rem; }");
+    assert(wui_tk_widget_set_class(f.root, "app") == WUI_TK_OK);
+    const char *const classes[] = { "number", "percent", "rem" };
+    wui_tk_label *labels[3];
+    for (int i = 0; i < 3; i++) {
+        labels[i] = wui_tk_label_new(f.root, classes[i]);
+        assert(labels[i]);
+        assert(wui_tk_widget_set_class(wui_tk_label_widget(labels[i]), classes[i]) == WUI_TK_OK);
+    }
+    show(&f, wui_tk_vec2i_make(400, 300));
+    build(&f);
+
+    const float size = 2.0f * WUI_TK_CSS_DEFAULT_FONT_SIZE;
+    const float lines[] = { 1.5f * size, 1.5f * size, 1.5f * WUI_TK_CSS_DEFAULT_FONT_SIZE };
+    for (int i = 0; i < 3; i++) {
+        const wui_tk_widget *w = wui_tk_label_widget(labels[i]);
+        const wui_tk_css_style *style = wui_tk_widget_resolved_style(w);
+        wui_tk_scene_text_run_info info;
+        assert(style && find_run(&f, classes[i], &info));
+        /* The fixture cell height is 16 pixels, so resolving em or rem against it would
+         * give 32 and 24 pixels instead. */
+        assert(wui_tk_css_font_size(style, &w->style_scale, -1.0f) == size);
+        assert(info.size_px == size);
+        float line = wui_tk_css_line_height(style, &w->style_scale, -1.0f);
+        assert(line == lines[i] && info.line_height_px == ceilf(line));
+    }
+    destroy(&f);
+}
+
+/* Returns the distance that one wheel line scrolls a scroll container with class list under
+ * a root with class app at device pixel ratio dpr, with or without a font session, and
+ * writes the line height of the container's text to aline. */
+static int32_t wheel_line_px(float dpr, bool with_fonts, const char *css, float *aline) {
+    fixture f;
+    init(&f, dpr, with_fonts, css);
+    assert(wui_tk_widget_set_class(f.root, "app") == WUI_TK_OK);
+    wui_tk_widget *list = wui_tk_column_new(f.root);
+    assert(list && wui_tk_widget_set_class(list, "list") == WUI_TK_OK);
+    wui_tk_widget_set_fixed_size(list, wui_tk_vec2i_make(200, 100));
+    for (int i = 0; i < 40; i++) {
+        wui_tk_widget *row = wui_tk_column_new(list);
+        assert(row);
+        wui_tk_widget_set_fixed_size(row, wui_tk_vec2i_make(150, 30));
+    }
+    show(&f, wui_tk_vec2i_make(300, 300));
+    build(&f);
+    *aline = 0.0f;
+    wui_tk_font_text_style style;
+    wui_tk_status status = wui_tk_widget_get_font_style(list, NULL, &style, aline);
+    assert(status == (with_fonts ? WUI_TK_OK : WUI_TK_ERR_UNSUPPORTED));
+    wui_tk_pointer_event p = {
+        .kind = WUI_TK_POINTER_SCROLL,
+        .pos = wui_tk_vec2i_make(10, 10),
+        .button = WUI_TK_POINTER_WHEEL_DOWN,
+        .scroll_delta = -1.0f,
+        .scroll_lines = -1,
+    };
+    wui_tk_ui_event ev = wui_tk_ui_event_pointer(p, 0u);
+    assert(wui_tk_surface_dispatch(&f.surface, &ev));
+    int32_t step = wui_tk_widget_scroll_offset(list).y;
+    destroy(&f);
+    return step;
+}
+
+/* A wheel line scrolls three line heights of the container's text. With a font session, that
+ * line height is the line box of the container's font; without one, the CSS line-height
+ * resolves under the same rules, so a positive line-height scrolls both surfaces by the same
+ * distance, and normal, or a line-height that resolves to 0, selects the cell height. */
+static void wheel_step_follows_text_line_height_test(void) {
+    static const struct {
+        float dpr;
+        const char *css;
+        int32_t step;
+    } cases[] = {
+        /* 1.5 times the 13-pixel default font size is 19.5 pixels, rounded up to 20. */
+        { 1.0f, ".list { overflow-y: auto; line-height: 1.5rem; }", 60 },
+        { 2.0f, ".list { overflow-y: auto; line-height: 1.5rem; }", 117 },
+        { 1.0f, ".app { font-size: 10px; line-height: 1.5em; } .list { overflow-y: auto; }",
+          45 },
+        { 1.0f, ".app { font-size: 150%; line-height: 1; } .list { overflow-y: auto; }", 60 },
+        { 1.0f, ".app { font-size: 10px; line-height: 200%; } "
+                ".list { overflow-y: auto; font-size: 30px; }", 60 },
+        { 1.0f, ".app { font-size: 10px; line-height: 2; } "
+                ".list { overflow-y: auto; font-size: 30px; }", 180 },
+    };
+    for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        float line = 0.0f;
+        assert(wheel_line_px(cases[i].dpr, true, cases[i].css, &line) == cases[i].step);
+        assert(3.0f * line == (float)cases[i].step);
+        assert(wheel_line_px(cases[i].dpr, false, cases[i].css, &line) == cases[i].step);
+    }
+    float line = 0.0f;
+    const char *normal = ".list { overflow-y: auto; font-size: 20px; }";
+    int32_t step = wheel_line_px(1.0f, true, normal, &line);
+    const float normal_line = line;
+    assert(line > 0.0f && step == (int32_t)(3.0f * line));
+    assert(wheel_line_px(1.0f, false, normal, &line) == 3 * 16);
+    assert(step != 3 * 16);
+
+    /* A line-height that resolves to 0 acts as normal on each surface, so it keeps the step
+     * of normal there, and the two surfaces scroll by different distances. */
+    static const char *const zero[] = {
+        ".list { overflow-y: auto; font-size: 20px; line-height: 0; }",
+        ".list { overflow-y: auto; font-size: 20px; line-height: 0px; }",
+        ".list { overflow-y: auto; font-size: 20px; line-height: 0%; }",
+        ".list { overflow-y: auto; font-size: 20px; line-height: 0em; }",
+        ".app { line-height: 0%; } .list { overflow-y: auto; font-size: 20px; }",
+    };
+    for (size_t i = 0u; i < sizeof(zero) / sizeof(zero[0]); i++) {
+        assert(wheel_line_px(1.0f, true, zero[i], &line) == step && line == normal_line);
+        assert(wheel_line_px(1.0f, false, zero[i], &line) == 3 * 16);
+    }
+}
+
 typedef struct probe {
     wui_tk_widget widget;
     int measures;
@@ -941,6 +1147,9 @@ int main(void) {
     input_caret_selection_and_scroll_test(2.0f);
     css_font_properties_inherit_test();
     relative_font_lengths_test();
+    line_height_percentage_and_number_test();
+    css_helpers_match_text_test();
+    wheel_step_follows_text_line_height_test();
     font_epoch_change_invalidates_test();
     shared_session_across_ratios_test();
     ratio_switches_keep_measurements_test();

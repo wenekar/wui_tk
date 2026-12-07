@@ -55,6 +55,22 @@ bool wui_tk_css_sheet_has_pseudo(
     uint32_t pseudo_mask);
 /* Returns true when a and b match across every resolved CSS property field. */
 bool wui_tk_css_style_eq(const wui_tk_css_style *a, const wui_tk_css_style *b);
+/* Returns the font size in physical pixels that rem font lengths scale: scale->font_size
+ * when positive, or WUI_TK_CSS_DEFAULT_FONT_SIZE logical pixels at the DPI scale. */
+float wui_tk_css_root_font_size(const wui_tk_css_scale_ctx *scale);
+/* Resolves font-size value v of an element whose parent has font size parent, clamped to
+ * the sizes that text runs accept. Returns parent for keywords and for sizes that are not
+ * positive. */
+float wui_tk_css_resolve_font_size(
+    wui_tk_css_value v,
+    float parent,
+    const wui_tk_css_scale_ctx *scale);
+/* Resolves line-height value v of an element with font size size, or returns 0 for normal
+ * and for heights that are not positive. */
+float wui_tk_css_resolve_line_height(
+    wui_tk_css_value v,
+    float size,
+    const wui_tk_css_scale_ctx *scale);
 /* Returns true when widget is a label whose active sub-parts observe any bit in
    pseudo_mask under sheet. */
 bool wui_tk_label_observes_pseudo(
@@ -180,6 +196,11 @@ void wui_tk_widget_font(
     const wui_tk_css_style *part,
     uint32_t flags,
     wui_tk_ui_font *afont);
+/* Returns the line height in physical pixels of the text of widget: the line box of its font
+ * on a proportional surface. On a fontless surface, returns the CSS line-height of the
+ * widget style, resolved as for proportional text and rounded up to whole pixels, or the
+ * cell height when line-height is normal, unset, or resolves to 0 or less. */
+int32_t wui_tk_widget_line_height(const struct wui_tk_widget *widget);
 /* Returns the advance width of the first line of text. */
 float wui_tk_ui_text_advance(const wui_tk_ui_font *font, wui_tk_str text);
 /* Returns the advance width of the first line of text rounded up to whole pixels. */
