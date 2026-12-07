@@ -33,8 +33,20 @@ int32_t wui_tk_input_text_inset(const wui_tk_input *in) {
               : 0;
 }
 
-static int32_t cells_to(const wui_tk_input *in, size_t pos) {
-    return wui_tk_utf8_run_cells(wui_tk_str_from(wui_tk_input_text(in), pos));
+static wui_tk_ui_font input_font(const wui_tk_input *in) {
+    wui_tk_ui_font font;
+    wui_tk_widget_font(&in->widget, NULL, 0u, &font);
+    return font;
+}
+
+static int32_t caret_x(const wui_tk_input *in, const wui_tk_ui_font *font, size_t pos) {
+    return wui_tk_ui_text_caret_x(
+        font, wui_tk_str_from(wui_tk_input_text(in), in->state.len), pos);
+}
+
+static int32_t caret_width(const wui_tk_input *in) {
+    int32_t width = wui_tk_ctx_px(&in->widget.style_scale, 2);
+    return width > 0 ? width : 1;
 }
 
 static void sel_range(const wui_tk_input *in, size_t *lo, size_t *hi) {
@@ -110,28 +122,34 @@ static void update_scroll(wui_tk_input *in) {
     if (in->widget.bounds.width == 0) {
         return;
     }
-    int32_t cw = wui_tk_widget_cell_w(&in->widget);
-    int32_t cap = cw > 0 ? (content_rect(in).width / cw) : 1;
-    if (cap < 1) {
-        cap = 1;
+    wui_tk_ui_font font = input_font(in);
+    /* The view keeps room for the caret after the last character: a caret width with
+     * proportional text, and a whole cell with cell metrics, whose scroll offsets stay
+     * multiples of the cell width. */
+    int32_t width = content_rect(in).width;
+    int32_t room = caret_width(in);
+    int32_t view = width;
+    if (!font.session) {
+        room = font.grid.advance > 0 ? font.grid.advance : 1;
+        int32_t cap = width / room;
+        view = (cap < 1 ? 1 : cap) * room;
     }
-    int32_t max_scroll = cells_to(in, in->state.len) - cap + 1;
+    int64_t max_scroll = (int64_t)caret_x(in, &font, in->state.len) - view + room;
     if (max_scroll < 0) {
         max_scroll = 0;
     }
-    if (in->state.scroll_cells > max_scroll) {
-        in->state.scroll_cells = max_scroll;
+    int64_t scroll = in->state.scroll_x;
+    if (scroll > max_scroll) {
+        scroll = max_scroll;
     }
-    int32_t caret = cells_to(in, in->state.select.caret);
-    if (caret - in->state.scroll_cells >= cap) {
-        in->state.scroll_cells = caret - cap + 1;
+    int64_t caret = caret_x(in, &font, in->state.select.caret);
+    if (caret - scroll > (int64_t)view - room) {
+        scroll = caret - view + room;
     }
-    if (caret < in->state.scroll_cells) {
-        in->state.scroll_cells = caret;
+    if (caret < scroll) {
+        scroll = caret;
     }
-    if (in->state.scroll_cells < 0) {
-        in->state.scroll_cells = 0;
-    }
+    in->state.scroll_x = wui_tk_sat_i32(scroll < 0 ? 0 : scroll);
 }
 
 static void clear_preedit(wui_tk_input *in) {
@@ -153,21 +171,17 @@ static void sync_text_input(wui_tk_input *in, bool bump_revision) {
         }
     }
     wui_tk_rect2i content = content_rect(in);
-    int32_t cw = wui_tk_widget_cell_w(&in->widget);
-    int32_t ch = wui_tk_widget_cell_h(&in->widget);
-    int32_t text_y = content.y + (content.height - ch) / 2;
+    wui_tk_ui_font font = input_font(in);
+    int32_t ch = font.line_h;
+    int32_t text_y = wui_tk_ui_text_center_y(&font, content.y, content.height, false);
     int32_t local_x = wui_tk_sat_i32(
-        (int64_t)content.x +
-        ((int64_t)cells_to(in, in->state.select.caret) - in->state.scroll_cells) * cw);
+        (int64_t)content.x + caret_x(in, &font, in->state.select.caret) - in->state.scroll_x);
     if (local_x < content.x) {
         local_x = content.x;
     } else if (local_x > content.x + content.width) {
         local_x = content.x + content.width;
     }
-    int32_t caret_w = wui_tk_ctx_px(input_scale(in), 2);
-    if (caret_w <= 0) {
-        caret_w = 1;
-    }
+    int32_t caret_w = caret_width(in);
     float scale = input_scale(in)->dpi_scale > 0.0f ? input_scale(in)->dpi_scale : 1.0f;
     size_t lo = 0u, hi = 0u;
     sel_range(in, &lo, &hi);
@@ -471,7 +485,7 @@ void wui_tk_input_clear(wui_tk_input *in) {
         in->state.buf[0] = '\0';
     }
     in->state.select.caret = in->state.select.anchor = 0u;
-    in->state.scroll_cells = 0;
+    in->state.scroll_x = 0;
     changed(in);
 }
 
@@ -827,13 +841,12 @@ static bool handle_key(wui_tk_input *in, const wui_tk_key_event *ev) {
 }
 
 static size_t offset_at_x(const wui_tk_input *in, int32_t x) {
-    int32_t cw = wui_tk_widget_cell_w(&in->widget);
-    int64_t rel = (int64_t)x - wui_tk_input_text_inset(in) +
-                  (int64_t)in->state.scroll_cells * cw;
-    return wui_tk_utf8_offset_at_x(
+    wui_tk_ui_font font = input_font(in);
+    int64_t rel = (int64_t)x - wui_tk_input_text_inset(in) + in->state.scroll_x;
+    return wui_tk_ui_text_offset_at(
+        &font,
         wui_tk_str_from(wui_tk_input_text(in), in->state.len),
-        wui_tk_sat_i32(rel),
-        cw);
+        wui_tk_sat_i32(rel));
 }
 
 static bool handle_pointer(
@@ -1061,9 +1074,10 @@ static wui_tk_vec2i input_measure(
     const wui_tk_input *in = input_of(widget);
     wui_tk_insets2i pad = wui_tk_css_ctx_insets(input_scale(in), widget->style.padding, 0);
     int32_t border = wui_tk_widget_border_width(&in->widget);
+    wui_tk_ui_font font = input_font(in);
     wui_tk_vec2i size = wui_tk_vec2i_make(
         8 * wui_tk_widget_cell_w(&in->widget) + pad.left + pad.right + 2 * border,
-        wui_tk_widget_cell_h(&in->widget) + pad.top + pad.bottom + 2 * border);
+        font.line_h + pad.top + pad.bottom + 2 * border);
     return wui_tk_constraints_clamp(constraints, size);
 }
 
@@ -1101,23 +1115,27 @@ static void input_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint
     }
     wui_tk_rect2i content = wui_tk_rect2i_apply_insets(
         fill, wui_tk_css_ctx_insets(scale, rs->padding, 0));
-    if (wui_tk_rect2i_is_empty(content) || !wui_tk_paint_push_clip(paint, content)) {
+    /* The clip follows the content sideways, where the value scrolls, and the fill vertically,
+     * so glyph ink that a face draws outside its line box shows inside the padding. */
+    wui_tk_rect2i clip = { content.x, fill.y, content.width, fill.height };
+    if (wui_tk_rect2i_is_empty(content) || !wui_tk_paint_push_clip(paint, clip)) {
         return;
     }
-    int32_t cw = wui_tk_widget_cell_w(&in->widget);
-    int32_t ch = wui_tk_widget_cell_h(&in->widget);
-    int32_t text_y = content.y + (content.height - ch) / 2;
+    wui_tk_ui_font font = input_font(in);
+    int32_t ch = font.line_h;
+    int32_t text_y = wui_tk_ui_text_center_y(&font, content.y, content.height, false);
+    int64_t scroll = in->state.scroll_x;
     size_t lo = 0u, hi = 0u;
     sel_range(in, &lo, &hi);
     if (lo != hi) {
         wui_tk_color color = part_color(widget, input_parts()->selection, true, (wui_tk_color){0});
+        int32_t lo_x = caret_x(in, &font, lo);
         wui_tk_paint_rect(
             paint,
             wui_tk_rect2i_make(
-                wui_tk_sat_i32((int64_t)content.x +
-                               ((int64_t)cells_to(in, lo) - in->state.scroll_cells) * cw),
+                wui_tk_sat_i32((int64_t)content.x + lo_x - scroll),
                 content.y,
-                wui_tk_sat_i32(((int64_t)cells_to(in, hi) - cells_to(in, lo)) * cw),
+                wui_tk_sat_i32((int64_t)caret_x(in, &font, hi) - lo_x),
                 content.height),
             color);
     }
@@ -1135,31 +1153,26 @@ static void input_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint
         fg = part_color(widget, input_parts()->text, false, base_fg);
     }
     if (len > 0u) {
-        int64_t offset = (int64_t)in->state.scroll_cells * cw;
-        wui_tk_grid_text_style ts = { .advance = cw, .cell_h = ch };
-        wui_tk_paint_text(
-            paint,
+        wui_tk_str value = wui_tk_str_from(text, len);
+        wui_tk_ui_text_draw(
+            &font, paint->scene,
             wui_tk_rect2i_make(
-                wui_tk_sat_i32((int64_t)content.x - offset),
+                wui_tk_sat_i32((int64_t)content.x - scroll),
                 text_y,
-                wui_tk_sat_i32(offset + (int64_t)wui_tk_utf8_run_cells(wui_tk_str_from(text, len)) * cw),
+                wui_tk_sat_i32(scroll + wui_tk_ui_text_width(&font, value)),
                 ch),
-            ts, fg, wui_tk_str_from(text, len));
+            fg, value);
     }
 
     if (wui_tk_widget_has_focus(widget) && in->state.preedit_len > 0u) {
+        wui_tk_str preedit = wui_tk_str_from(in->state.preedit, in->state.preedit_len);
         int32_t pre_x = wui_tk_sat_i32(
-            (int64_t)content.x +
-            ((int64_t)cells_to(in, in->state.select.caret) - in->state.scroll_cells) * cw);
-        int32_t pre_w = wui_tk_sat_i32(
-            (int64_t)wui_tk_utf8_run_cells(wui_tk_str_from(in->state.preedit, in->state.preedit_len)) * cw);
+            (int64_t)content.x + caret_x(in, &font, in->state.select.caret) - scroll);
+        int32_t pre_w = wui_tk_ui_text_width(&font, preedit);
         wui_tk_color sel_bg = part_color(widget, input_parts()->selection, true, (wui_tk_color){0});
         wui_tk_paint_rect(paint, wui_tk_rect2i_make(pre_x, text_y, pre_w, ch), sel_bg);
-        wui_tk_grid_text_style ts = { .advance = cw, .cell_h = ch };
-        wui_tk_paint_text(
-            paint,
-            wui_tk_rect2i_make(pre_x, text_y, pre_w, ch),
-            ts, fg, wui_tk_str_from(in->state.preedit, in->state.preedit_len));
+        wui_tk_ui_text_draw(
+            &font, paint->scene, wui_tk_rect2i_make(pre_x, text_y, pre_w, ch), fg, preedit);
         int32_t ul_h = wui_tk_ctx_px(scale, 1);
         if (ul_h <= 0) {
             ul_h = 1;
@@ -1169,15 +1182,14 @@ static void input_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint
             wui_tk_rect2i_make(pre_x, text_y + ch - ul_h, pre_w, ul_h),
             fg);
     } else if (in->state.blink_on && wui_tk_widget_has_focus(widget)) {
-        int32_t caret_w = wui_tk_ctx_px(scale, 2);
         wui_tk_color color = part_color(widget, input_parts()->caret, true, (wui_tk_color){0});
         wui_tk_paint_rect(
             paint,
             wui_tk_rect2i_make(
-                wui_tk_sat_i32((int64_t)content.x +
-                               ((int64_t)cells_to(in, in->state.select.caret) - in->state.scroll_cells) * cw),
+                wui_tk_sat_i32(
+                    (int64_t)content.x + caret_x(in, &font, in->state.select.caret) - scroll),
                 text_y,
-                caret_w > 0 ? caret_w : 1,
+                caret_width(in),
                 ch),
             color);
     }

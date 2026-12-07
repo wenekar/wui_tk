@@ -42,6 +42,7 @@ wui_tk_css_scale_ctx wui_tk_yasl_ui_scale(const wui_tk_yasl_window *w)
         .dpi_scale = (float)wui_tk_yasl_window_scale(w),
         .cell_w = ok && m.cell_w > 0 ? (float)m.cell_w : 8.0f,
         .cell_h = ok && m.cell_h > 0 ? (float)m.cell_h : 16.0f,
+        .font_size = ok && m.pixel_size > 0 ? (float)m.pixel_size : 0.0f,
     };
     return scale;
 }

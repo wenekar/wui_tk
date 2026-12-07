@@ -388,6 +388,11 @@ struct wui_tk_font_system {
     uint32_t aa_mode;
     uint64_t epoch;
     uint64_t shape_epoch;
+    /* Counts the changes that can change text measurement at a fixed device pixel ratio.
+     * Unlike epoch, it ignores ratio switches, atlas growth, and atlas reclaims, which
+     * re-rasterize glyphs without moving them, so retained surfaces that share a session
+     * across ratios do not measure their text again on every switch. */
+    uint64_t layout_epoch;
     _Atomic uint64_t fallback_epoch;
     bool has_missing_glyphs;
     struct wui_tk_word_shape_cache *word_cache;

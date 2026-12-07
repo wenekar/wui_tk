@@ -67,6 +67,7 @@ static wui_tk_css_style label_link_part(const wui_tk_label *label) {
 }
 
 typedef struct label_scan {
+    const wui_tk_ui_font *font;
     const char *text;
     size_t len;
     size_t off;
@@ -83,26 +84,10 @@ typedef struct label_iter {
     size_t index;
 } label_iter;
 
-static size_t fit_end(
-    const char *text,
-    size_t start,
-    size_t end,
-    int32_t cap,
-    int32_t *cells) {
-    wui_tk_str s = wui_tk_str_from(text, end);
-    size_t pos = start;
-    int32_t used = 0;
-    while (pos < end) {
-        int width = 0;
-        size_t next = wui_tk_utf8_cluster_next(s, pos, &width);
-        if ((int32_t)width > cap - used) {
-            break;
-        }
-        used += (int32_t)width;
-        pos = next;
-    }
-    *cells = used;
-    return pos;
+static wui_tk_ui_font label_font(const wui_tk_label *label) {
+    wui_tk_ui_font font;
+    wui_tk_widget_font(&label->widget, NULL, 0u, &font);
+    return font;
 }
 
 static bool scan_line(label_scan *it, wui_tk_label_line *line) {
@@ -121,27 +106,28 @@ static bool scan_line(label_scan *it, wui_tk_label_line *line) {
         it->segment = true;
     }
     *line = (wui_tk_label_line){ .start = it->off };
+    wui_tk_str rest = wui_tk_str_from(text + it->off, it->end - it->off);
     int32_t used = 0;
-    size_t pos = fit_end(text, it->off, it->end, it->cap, &used);
+    size_t pos = it->off + wui_tk_ui_text_fit(it->font, rest, it->cap, &used);
     wui_tk_label_wrap wrap = it->wrap;
     if (pos < it->end && wrap == WUI_TK_LABEL_WRAP_WORD) {
         size_t wrap_at = wui_tk_utf8_break_before(
             wui_tk_str_from(text, it->end), it->off, pos);
         if (wrap_at > it->off) {
             pos = wrap_at;
-            used = wui_tk_utf8_run_cells(wui_tk_str_from(text + it->off, pos - it->off));
+            used = wui_tk_ui_text_width(it->font, wui_tk_str_from(text + it->off, pos - it->off));
         }
     }
-    if (pos < it->end && wrap == WUI_TK_LABEL_ELLIPSIS && it->cap > 0) {
-        pos = fit_end(text, it->off, it->end, it->cap - 1, &used);
-        line->ellipsis = true;
+    if (pos < it->end && wrap == WUI_TK_LABEL_ELLIPSIS) {
+        int32_t ellipsis = 0;
+        pos = it->off + wui_tk_ui_text_fit_ellipsis(it->font, rest, it->cap, &used, &ellipsis);
+        line->ellipsis = ellipsis;
     } else if (pos == it->off && pos < it->end && wrap <= WUI_TK_LABEL_WRAP_CHAR) {
-        int w = 0;
-        pos = wui_tk_utf8_cluster_next(wui_tk_str_from(text, it->end), pos, &w);
-        used = (int32_t)w;
+        pos = wui_tk_utf8_cluster_next(wui_tk_str_from(text, it->end), pos, NULL);
+        used = wui_tk_ui_text_width(it->font, wui_tk_str_from(text + it->off, pos - it->off));
     }
     line->len = pos - it->off;
-    line->cells = used;
+    line->width = used;
     if (pos == it->end || wrap >= WUI_TK_LABEL_CLIP) {
         it->done = (it->next == len) && (it->end == len || text[len - 1u] != '\n');
         it->off = it->next;
@@ -179,19 +165,22 @@ static bool lines_reserve(wui_tk_label_lines *lines, size_t count) {
     return true;
 }
 
-static const wui_tk_label_lines *lines_for(const wui_tk_label *label, int32_t width) {
+static const wui_tk_label_lines *lines_for(
+    const wui_tk_label *label,
+    const wui_tk_ui_font *font,
+    int32_t width) {
     wui_tk_label_lines *lines = &((wui_tk_label *)label)->state.lines;
-    wui_tk_grid_text_style style = wui_tk_widget_text_style(&label->widget.style_scale);
     if (lines->items && lines->text_gen == label->state.text_gen &&
-        lines->width == width && lines->advance == style.advance &&
-        lines->cell_h == style.cell_h && lines->wrap == label->state.wrap) {
+        lines->width == width && lines->font_key == font->key &&
+        lines->wrap == label->state.wrap) {
         return lines;
     }
     lines->count = 0u;
     label_scan scan = {
+        .font = font,
         .text = wui_tk_label_text(label),
         .len = label->state.len,
-        .cap = (style.advance > 0 && width > 0) ? (width / style.advance) : 0,
+        .cap = width > 0 ? width : 0,
         .wrap = (wui_tk_label_wrap)label->state.wrap
     };
     wui_tk_label_line line = {0};
@@ -205,14 +194,13 @@ static const wui_tk_label_lines *lines_for(const wui_tk_label *label, int32_t wi
     }
     lines->text_gen = label->state.text_gen;
     lines->width = width;
-    lines->advance = style.advance;
-    lines->cell_h = style.cell_h;
+    lines->font_key = font->key;
     lines->wrap = label->state.wrap;
     return lines;
 }
 
-static label_iter line_iter(const wui_tk_label *label, int32_t width) {
-    return (label_iter){ .lines = lines_for(label, width), .index = 0u };
+static label_iter line_iter(const wui_tk_label *label, const wui_tk_ui_font *font, int32_t width) {
+    return (label_iter){ .lines = lines_for(label, font, width), .index = 0u };
 }
 
 static bool next_line(label_iter *it, wui_tk_label_line *line) {
@@ -227,7 +215,7 @@ static wui_tk_vec2i label_measure(
     const wui_tk_widget *widget,
     wui_tk_constraints constraints) {
     const wui_tk_label *label = label_of(widget);
-    wui_tk_grid_text_style style = wui_tk_widget_text_style(&widget->style_scale);
+    wui_tk_ui_font font = label_font(label);
     wui_tk_vec2i pad = wui_tk_insets2i_extent(
         wui_tk_css_ctx_insets(&widget->style_scale, widget->style.padding, 0));
     int32_t border = wui_tk_widget_border_width(widget);
@@ -235,41 +223,37 @@ static wui_tk_vec2i label_measure(
         wui_tk_sat_i32((int64_t)pad.x + 2 * (int64_t)border),
         wui_tk_sat_i32((int64_t)pad.y + 2 * (int64_t)border));
     int32_t content_w = wui_tk_sat_i32((int64_t)constraints.max.x - chrome.x);
-    label_iter it = line_iter(label, content_w);
+    label_iter it = line_iter(label, &font, content_w);
     wui_tk_label_line line = {0};
     int32_t widest = 0;
     int64_t lines = 0;
     while (next_line(&it, &line)) {
-        int32_t cells = line.cells + (line.ellipsis ? 1 : 0);
-        if (cells > widest) widest = cells;
+        int32_t width = wui_tk_sat_i32((int64_t)line.width + line.ellipsis);
+        if (width > widest) widest = width;
         lines++;
     }
     return wui_tk_constraints_clamp(
         constraints,
         wui_tk_vec2i_make(
-            wui_tk_sat_i32((int64_t)widest * style.advance + chrome.x),
-            wui_tk_sat_i32(lines * style.cell_h + chrome.y)));
+            wui_tk_sat_i32((int64_t)widest + chrome.x),
+            wui_tk_sat_i32(lines * font.line_h + chrome.y)));
 }
 
 static wui_tk_rect2i line_rect(
     const wui_tk_label *label,
+    const wui_tk_ui_font *font,
     wui_tk_rect2i content,
     const wui_tk_label_line *line,
     int32_t row) {
-    wui_tk_grid_text_style style = wui_tk_widget_text_style(&label->widget.style_scale);
-    int32_t width = wui_tk_sat_i32((int64_t)(line->cells + (line->ellipsis ? 1 : 0)) * style.advance);
+    int32_t width = wui_tk_sat_i32((int64_t)line->width + line->ellipsis);
     int32_t free_w = content.width > width ? content.width - width : 0;
     int32_t dx = label->state.align == WUI_TK_LABEL_CENTER ? free_w / 2
                : label->state.align == WUI_TK_LABEL_RIGHT  ? free_w : 0;
-    int32_t dy = 0;
-    if (row == 0 && lines_for(label, content.width)->count == 1u) {
-        dy = wui_tk_sat_i32(wui_tk_half_up((int64_t)content.height - style.cell_h));
+    int32_t y = wui_tk_sat_i32((int64_t)content.y + (int64_t)row * font->line_h);
+    if (row == 0 && lines_for(label, font, content.width)->count == 1u) {
+        y = wui_tk_ui_text_center_y(font, content.y, content.height, true);
     }
-    return wui_tk_rect2i_make(
-        content.x + dx,
-        wui_tk_sat_i32((int64_t)content.y + (int64_t)row * style.cell_h + dy),
-        width,
-        style.cell_h);
+    return wui_tk_rect2i_make(content.x + dx, y, width, font->line_h);
 }
 
 bool wui_tk_label_selection(const wui_tk_label *label, size_t *start, size_t *end) {
@@ -281,6 +265,7 @@ bool wui_tk_label_selection(const wui_tk_label *label, size_t *start, size_t *en
 
 static void paint_span(
     const wui_tk_label *label,
+    const wui_tk_ui_font *font,
     wui_tk_paint_context *paint,
     wui_tk_rect2i rect,
     size_t start,
@@ -289,31 +274,28 @@ static void paint_span(
     if (start >= end) {
         return;
     }
-    wui_tk_grid_text_style style = wui_tk_widget_text_style(&label->widget.style_scale);
-    const char *text = wui_tk_label_text(label);
-    rect.width = wui_tk_sat_i32(
-        (int64_t)wui_tk_utf8_run_cells(wui_tk_str_from(text + start, end - start)) * style.advance);
-    wui_tk_paint_text(paint, rect, style, color, wui_tk_str_from(text + start, end - start));
+    wui_tk_str span = wui_tk_str_from(wui_tk_label_text(label) + start, end - start);
+    rect.width = wui_tk_ui_text_width(font, span);
+    wui_tk_ui_text_draw(font, paint->scene, rect, color, span);
 }
 
 static void paint_line(
     const wui_tk_label *label,
+    const wui_tk_ui_font *font,
     wui_tk_paint_context *paint,
     wui_tk_rect2i rect,
     const wui_tk_label_line *line,
     wui_tk_color color) {
-    const char *text = wui_tk_label_text(label);
-    wui_tk_grid_text_style style = wui_tk_widget_text_style(&label->widget.style_scale);
+    wui_tk_str text = wui_tk_str_from(wui_tk_label_text(label) + line->start, line->len);
     float opacity = wui_tk_css_effective_opacity(&label->widget.style);
     size_t lo = 0u, hi = 0u, end = line->start + line->len;
     bool selected = wui_tk_label_selection(label, &lo, &hi) && hi > line->start && lo < end;
     if (selected) {
         if (lo < line->start) lo = line->start;
         if (hi > end) hi = end;
-        int32_t before = wui_tk_sat_i32(
-            (int64_t)wui_tk_utf8_run_cells(wui_tk_str_from(text + line->start, lo - line->start)) * style.advance);
-        int32_t width = wui_tk_sat_i32(
-            (int64_t)wui_tk_utf8_run_cells(wui_tk_str_from(text + lo, hi - lo)) * style.advance);
+        int32_t before = wui_tk_ui_text_caret_x(font, text, lo - line->start);
+        int32_t after = hi == end ? line->width : wui_tk_ui_text_caret_x(font, text, hi - line->start);
+        int32_t width = after > before ? after - before : 0;
         wui_tk_rect2i selection = rect;
         selection.x += before;
         selection.width = width;
@@ -325,19 +307,19 @@ static void paint_line(
         wui_tk_color fg = (sel.has_flags & WUI_TK_CSS_HAS_TEXT_COLOR) != 0u
             ? wui_tk_color_opacity(sel.text_color, sel_opacity) : color;
         wui_tk_paint_rect(paint, selection, bg);
-        paint_span(label, paint, rect, line->start, lo, color);
-        paint_span(label, paint, selection, lo, hi, fg);
-        rect.x += before + width;
-        paint_span(label, paint, rect, hi, end, color);
-        rect.x -= before + width;
+        paint_span(label, font, paint, rect, line->start, lo, color);
+        paint_span(label, font, paint, selection, lo, hi, fg);
+        rect.x += after;
+        paint_span(label, font, paint, rect, hi, end, color);
+        rect.x -= after;
     } else {
-        paint_span(label, paint, rect, line->start, end, color);
+        paint_span(label, font, paint, rect, line->start, end, color);
     }
-    if (line->ellipsis) {
+    if (line->ellipsis > 0) {
         wui_tk_rect2i marker = rect;
-        marker.x += wui_tk_sat_i32((int64_t)line->cells * style.advance);
-        marker.width = style.advance;
-        wui_tk_paint_text(paint, marker, style, color, wui_tk_str_from("\xE2\x80\xA6", 3u));
+        marker.x += line->width;
+        marker.width = line->ellipsis;
+        wui_tk_ui_text_draw(font, paint->scene, marker, color, wui_tk_str_from("\xE2\x80\xA6", 3u));
     }
     if (label->state.link && rect.width > 0) {
         wui_tk_css_style link = label_link_part(label);
@@ -361,8 +343,8 @@ static void label_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint
         return;
     }
     wui_tk_rect2i content = content_rect(label, wui_tk_rect2i_size(bounds));
-    wui_tk_grid_text_style style = wui_tk_widget_text_style(&widget->style_scale);
-    if (content.width <= 0 || content.height < style.cell_h || label->state.len == 0u) {
+    wui_tk_ui_font font = label_font(label);
+    if (content.width <= 0 || content.height < font.line_h || label->state.len == 0u) {
         return;
     }
     float opacity = wui_tk_css_effective_opacity(&widget->style);
@@ -376,18 +358,23 @@ static void label_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint
         opacity *= wui_tk_css_effective_opacity(&link);
     }
     color = wui_tk_color_opacity(color, opacity);
-    if (!wui_tk_paint_push_clip(paint, content)) {
+    /* Only lines that fit the content get painted, so the clip trims fitted text sideways and
+     * leaves room above and below for glyph ink that a face draws outside its line box. */
+    wui_tk_rect2i clip = content;
+    clip.y = wui_tk_sat_i32((int64_t)content.y - font.line_h);
+    clip.height = wui_tk_sat_i32((int64_t)content.height + 2 * (int64_t)font.line_h);
+    if (!wui_tk_paint_push_clip(paint, clip)) {
         return;
     }
-    label_iter it = line_iter(label, content.width);
+    label_iter it = line_iter(label, &font, content.width);
     wui_tk_label_line line = {0};
     int32_t row = 0;
     while (next_line(&it, &line)) {
-        wui_tk_rect2i rect = line_rect(label, content, &line, row++);
+        wui_tk_rect2i rect = line_rect(label, &font, content, &line, row++);
         if ((int64_t)rect.y + rect.height > (int64_t)content.y + content.height) {
             break;
         }
-        paint_line(label, paint, rect, &line, color);
+        paint_line(label, &font, paint, rect, &line, color);
     }
     wui_tk_paint_pop_clip(paint);
     if (!wui_tk_widget_is_disabled(&label->widget) && wui_tk_widget_focus_visible(widget)) {
@@ -408,14 +395,15 @@ static void label_parts_cb(const wui_tk_widget *widget, wui_tk_debug_parts *part
     if (label->state.selectable) {
         wui_tk_debug_part(parts, "selection-area", -1, widget->bounds);
     }
-    if (content.width <= 0 || content.height < wui_tk_widget_text_style(&widget->style_scale).cell_h) {
+    wui_tk_ui_font font = label_font(label);
+    if (content.width <= 0 || content.height < font.line_h) {
         return;
     }
-    label_iter it = line_iter(label, content.width);
+    label_iter it = line_iter(label, &font, content.width);
     wui_tk_label_line line = {0};
     int32_t row = 0;
     while (next_line(&it, &line)) {
-        wui_tk_rect2i rect = line_rect(label, content, &line, row);
+        wui_tk_rect2i rect = line_rect(label, &font, content, &line, row);
         if ((int64_t)rect.y + rect.height > (int64_t)content.y + content.height) {
             break;
         }
@@ -427,20 +415,20 @@ static void label_parts_cb(const wui_tk_widget *widget, wui_tk_debug_parts *part
 
 static size_t offset_at(const wui_tk_label *label, wui_tk_vec2i pos) {
     wui_tk_rect2i content = content_rect(label, wui_tk_rect2i_size(label->widget.bounds));
-    wui_tk_grid_text_style style = wui_tk_widget_text_style(&label->widget.style_scale);
-    label_iter it = line_iter(label, content.width);
+    wui_tk_ui_font font = label_font(label);
+    label_iter it = line_iter(label, &font, content.width);
     wui_tk_label_line line = {0};
     int32_t row = 0;
     while (next_line(&it, &line)) {
-        wui_tk_rect2i rect = line_rect(label, content, &line, row++);
+        wui_tk_rect2i rect = line_rect(label, &font, content, &line, row++);
         if (pos.y >= (int64_t)rect.y + rect.height) {
             continue;
         }
         const char *text = wui_tk_label_text(label) + line.start;
-        return line.start + wui_tk_utf8_offset_at_x(
+        return line.start + wui_tk_ui_text_offset_at(
+            &font,
             wui_tk_str_from(text, line.len),
-            wui_tk_sat_i32((int64_t)pos.x - rect.x),
-            style.advance);
+            wui_tk_sat_i32((int64_t)pos.x - rect.x));
     }
     return label->state.len;
 }
@@ -448,11 +436,12 @@ static size_t offset_at(const wui_tk_label *label, wui_tk_vec2i pos) {
 static bool text_hit(const wui_tk_label *label, wui_tk_vec2i surface) {
     wui_tk_vec2i pos = wui_tk_widget_to_local(&label->widget, surface);
     wui_tk_rect2i content = content_rect(label, wui_tk_rect2i_size(label->widget.bounds));
-    label_iter it = line_iter(label, content.width);
+    wui_tk_ui_font font = label_font(label);
+    label_iter it = line_iter(label, &font, content.width);
     wui_tk_label_line line = {0};
     int32_t row = 0;
     while (next_line(&it, &line)) {
-        wui_tk_rect2i rect = line_rect(label, content, &line, row++);
+        wui_tk_rect2i rect = line_rect(label, &font, content, &line, row++);
         if ((int64_t)rect.y + rect.height > (int64_t)content.y + content.height) {
             break;
         }

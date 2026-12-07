@@ -99,6 +99,15 @@ wui_tk_status wui_tk_font_shape_run_arena(
     uint32_t *out_count,
     wui_tk_text_bounds *out_bounds);
 
+/* Writes to aepoch a counter that changes whenever text measurement with the session text
+ * helpers of wui_tk/font.h can change at a fixed device pixel ratio: a change of settings,
+ * attached faces, family chains, or system fallback faces. Unlike wui_tk_font_get_epoch(),
+ * the counter ignores device pixel ratio switches and glyph atlas growth and reclaims, which
+ * leave measurements at each ratio unchanged. Compare a stored value against the current one
+ * to detect stale measurements.
+ * Errors: WUI_TK_ERR_INVALID_ARG when session or aepoch is NULL. */
+wui_tk_status wui_tk_font_get_layout_epoch(const wui_tk_font_session *session, uint64_t *aepoch);
+
 /* Largest font size in physical pixels that wui_tk_font_shape_text_run_px() accepts, so that
  * the glyphs of common scripts fit the largest glyph atlas (4096 pixels square). */
 #define WUI_TK_FONT_TEXT_RUN_MAX_SIZE_PX 2048.0f

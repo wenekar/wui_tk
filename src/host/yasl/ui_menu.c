@@ -243,6 +243,7 @@ static bool open_popup(wui_tk_yasl_window *w, int depth, wui_tk_rect2i anchor)
     wui_tk_widget_set_modal(&p->root, true);
     wui_tk_widget_add_child(&p->root, level);
     wui_tk_surface_init(&p->ui, &wui_tk_yasl_surface_host, w);
+    wui_tk_surface_set_fonts(&p->ui, wui_tk_surface_fonts(&ui->screen));
     wui_tk_surface_set_sheet(&p->ui, ui->sheet);
     wui_tk_surface_set_overlay_sheet(&p->ui, ui->theme_sheet);
     wui_tk_surface_set_scale(&p->ui, wui_tk_yasl_ui_scale(w));

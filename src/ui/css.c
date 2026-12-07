@@ -3034,7 +3034,12 @@ bool wui_tk_css_style_layout_eq(const wui_tk_css_style *a, const wui_tk_css_styl
         WUI_TK_CSS_HAS_FLEX_SHRINK |
         WUI_TK_CSS_HAS_ALIGN_SELF |
         WUI_TK_CSS_HAS_OVERFLOW |
-        WUI_TK_CSS_HAS_POSITION;
+        WUI_TK_CSS_HAS_POSITION |
+        WUI_TK_CSS_HAS_FONT_FAMILY |
+        WUI_TK_CSS_HAS_FONT_SIZE |
+        WUI_TK_CSS_HAS_FONT_WEIGHT |
+        WUI_TK_CSS_HAS_FONT_STYLE |
+        WUI_TK_CSS_HAS_LINE_HEIGHT;
     return (a->has_flags & layout_mask) == (b->has_flags & layout_mask) &&
            a->flex_direction == b->flex_direction &&
            a->align_items == b->align_items &&
@@ -3044,7 +3049,12 @@ bool wui_tk_css_style_layout_eq(const wui_tk_css_style *a, const wui_tk_css_styl
            a->position == b->position &&
            a->overflow == b->overflow &&
            fabsf(a->flex_grow - b->flex_grow) < 1e-6f &&
-           fabsf(a->flex_shrink - b->flex_shrink) < 1e-6f;
+           fabsf(a->flex_shrink - b->flex_shrink) < 1e-6f &&
+           css_val_eq(a->font_size, b->font_size) &&
+           css_val_eq(a->line_height, b->line_height) &&
+           a->font_weight == b->font_weight &&
+           a->font_style == b->font_style &&
+           strncmp(a->font_family, b->font_family, sizeof(a->font_family)) == 0;
 }
 
 bool wui_tk_css_style_eq(const wui_tk_css_style *a, const wui_tk_css_style *b) {

@@ -26,18 +26,19 @@ struct wui_tk_button {
 typedef struct wui_tk_label_line {
     size_t start;
     size_t len;
-    int32_t cells;
-    bool ellipsis;
+    /* Advance width of the line text in physical pixels. */
+    int32_t width;
+    /* Width of the trailing ellipsis in physical pixels, or 0 for a line without one. */
+    int32_t ellipsis;
 } wui_tk_label_line;
 
 typedef struct wui_tk_label_lines {
     wui_tk_label_line *items;
     size_t count;
     size_t capacity;
+    uint64_t font_key;
     unsigned text_gen;
     int32_t width;
-    int32_t advance;
-    int32_t cell_h;
     uint8_t wrap;
     uint8_t reserved[3];
 } wui_tk_label_lines;
@@ -80,7 +81,8 @@ typedef struct wui_tk_input_state {
     size_t preedit_len;
     int32_t preedit_begin;
     int32_t preedit_end;
-    int32_t scroll_cells;
+    /* Horizontal text scroll offset in physical pixels. */
+    int32_t scroll_x;
     int32_t undo_count;
     int32_t edit_group;
     size_t edit_caret;
@@ -118,8 +120,11 @@ typedef struct wui_tk_list_metrics {
     wui_tk_insets2i item_pad;
     wui_tk_insets2i sep_margin;
     wui_tk_insets2i shadow;
+    /* Key of the row text font (wui_tk_ui_font.key) that line_h belongs to. */
+    uint64_t font_key;
     int32_t cell_w;
-    int32_t cell_h;
+    /* Line box height of row text in physical pixels. */
+    int32_t line_h;
     int32_t min_h;
     int32_t gap;
     int32_t sep_thickness;

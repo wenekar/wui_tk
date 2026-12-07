@@ -58,6 +58,26 @@ static wui_tk_tab_preview *preview_of(const wui_tk_widget *widget) {
     return WUI_TK_CONTAINER_OF((wui_tk_widget *)widget, wui_tk_tab_preview, widget);
 }
 
+/* Resolves the font of the preview title: the .tab-preview-title part, with the preview
+ * style supplying the font properties that the part does not set, in bold unless the part
+ * sets font-weight. Pass the storage of the part style in fallback, which the font borrows
+ * from. */
+static void title_font(
+    const wui_tk_widget *widget,
+    wui_tk_css_style *fallback,
+    wui_tk_ui_font *afont) {
+    const wui_tk_css_style *title =
+        wui_tk_widget_part_ref(widget, tab_preview_parts()->title, 0u, fallback);
+    wui_tk_widget_font(widget, title, WUI_TK_UI_FONT_BOLD, afont);
+}
+
+static int32_t title_line_h(const wui_tk_widget *widget) {
+    wui_tk_css_style fallback;
+    wui_tk_ui_font font;
+    title_font(widget, &fallback, &font);
+    return font.line_h;
+}
+
 static ui_tab_preview_skin skin_of(const wui_tk_widget *widget, bool dragging) {
     const wui_tk_css_scale_ctx *scale = &widget->style_scale;
     wui_tk_css_style card = wui_tk_widget_part(
@@ -164,8 +184,8 @@ static preview_budget compute_budget(
     if (wui_tk_rect2i_is_empty(h.box) || h.max_w <= 0) {
         return (preview_budget){ .box = h.box };
     }
-    int32_t cell_h = wui_tk_widget_text_style(&p->widget.style_scale).cell_h;
-    int32_t title_h = 2 * s->box.border_width + s->pad.top + cell_h + s->pad.bottom;
+    int32_t title_h = 2 * s->box.border_width + s->pad.top + title_line_h(&p->widget) +
+                      s->pad.bottom;
     int32_t avail_h = p->state.dragging ? h.box.height : hover_avail_height(p, h.box);
     if (avail_h < title_h) {
         return (preview_budget){ .box = h.box };
@@ -191,7 +211,7 @@ typedef struct preview_card {
 static preview_card card_layout(
     const wui_tk_tab_preview *p,
     const ui_tab_preview_skin *s) {
-    int32_t cell_h = wui_tk_widget_text_style(&p->widget.style_scale).cell_h;
+    int32_t cell_h = title_line_h(&p->widget);
     int32_t border = s->box.border_width;
     int32_t x = border + s->pad.left;
     int32_t y = border + s->pad.top;
@@ -546,8 +566,9 @@ static void preview_paint(const wui_tk_widget *widget, wui_tk_paint_context *pai
     }
 
     paint_rects r = paint_rects_of(p, &s, fill);
-    wui_tk_grid_text_style text = wui_tk_widget_text_style(&widget->style_scale);
-    text.flags = WUI_TK_GRID_TEXT_BOLD;
+    wui_tk_css_style title_fb;
+    wui_tk_ui_font font;
+    title_font(widget, &title_fb, &font);
     wui_tk_css_style title_style = wui_tk_widget_part(
         widget, tab_preview_parts()->title, 0u);
     wui_tk_color title_fallback = (widget->style.has_flags & WUI_TK_CSS_HAS_TEXT_COLOR) != 0u
@@ -557,9 +578,10 @@ static void preview_paint(const wui_tk_widget *widget, wui_tk_paint_context *pai
             ? title_style.text_color : title_fallback,
         s.opacity * wui_tk_css_effective_opacity(&title_style));
     const char *title = p->state.title;
-    if (title && *title && !wui_tk_rect2i_is_empty(r.title) && text.advance > 0) {
-        size_t len = wui_tk_utf8_fit_cells(wui_tk_cstr(title), r.title.width / text.advance);
-        wui_tk_paint_text(paint, r.title, text, title_color, wui_tk_str_from(title, len));
+    if (title && *title && !wui_tk_rect2i_is_empty(r.title)) {
+        size_t len = wui_tk_ui_text_fit(&font, wui_tk_cstr(title), r.title.width, NULL);
+        wui_tk_ui_text_draw(
+            &font, paint->scene, r.title, title_color, wui_tk_str_from(title, len));
     }
     if (p->state.image.pixels && !wui_tk_rect2i_is_empty(r.image)) {
         wui_tk_paint_image(paint, wui_tk_rect2i_pos(r.card.image), &p->state.image);

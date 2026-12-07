@@ -4,6 +4,7 @@
 #define WUI_TK_UI_INTERNAL_H
 
 #include "wui_tk/css.h"
+#include "wui_tk/font.h"
 #include "wui_tk/scene.h"
 #include "widgets_internal.h"
 
@@ -24,6 +25,24 @@ typedef struct wui_tk_box_params {
 /* Internal invalidation bit tracking whether a widget or any descendant needs CSS style
  * resolution. Stored in the unused high bit of wui_tk_widget_impl.invalidation. */
 #define WUI_TK_WIDGET_INVALIDATE_SUBTREE_STYLE ((uint8_t)(1u << 7))
+
+/* Returns true when a and b resolve CSS values identically. */
+static inline bool wui_tk_css_scale_eq(const wui_tk_css_scale_ctx *a, const wui_tk_css_scale_ctx *b) {
+    return a->dpi_scale == b->dpi_scale && a->cell_w == b->cell_w && a->cell_h == b->cell_h &&
+           a->font_size == b->font_size;
+}
+
+/* Starts a new style generation, so the next style pass resolves every widget again and
+ * invalidates its measurement. */
+void wui_tk_style_context_touch(wui_tk_style_context *context);
+
+/* Resolves the styles of root and its subtree like wui_tk_style_context_apply(). root, which
+ * has no parent, inherits the font properties of font_parent (NULL inherits none), and a
+ * change of those properties restyles the subtree. */
+void wui_tk_style_context_apply_inherit(
+    wui_tk_style_context *context,
+    struct wui_tk_widget *root,
+    const wui_tk_css_style *font_parent);
 
 /* Style & part-cache internal helpers (src/ui/css.c, src/ui/style_context.c). */
 /* Returns true when sheet has any rule whose target part matches element and
@@ -99,6 +118,95 @@ bool wui_tk_widget_focus_visible(const struct wui_tk_widget *widget);
    width, such as a focus ring: one CSS pixel at the widget's DPI scale, and
    at least one device pixel. */
 int32_t wui_tk_widget_hairline_width(const struct wui_tk_widget *widget);
+
+/* Retained widget text (src/ui/text.c). A widget resolves a text font from CSS font
+ * properties. With a font session attached to its surface, the font measures with the
+ * session text helpers and draws pixel-space text runs (WUI_TK_OP_TEXT_RUN); without one,
+ * the font measures with the cell metrics of the scale context and draws cell-grid text
+ * (WUI_TK_OP_GRID_TEXT), so fontless surfaces lay out deterministically. Every length is in
+ * physical pixels. */
+
+/* Flags of wui_tk_ui_font_resolve(). */
+enum {
+    /* Selects bold cell-grid text, and weight 700 unless the style passed to
+     * wui_tk_ui_font_resolve() sets font-weight itself; a weight that the inherit style
+     * supplies does not override it. */
+    WUI_TK_UI_FONT_BOLD = 1u << 0,
+    /* Selects the faces of WUI_TK_FONT_ICON for text without a CSS font-family. */
+    WUI_TK_UI_FONT_ICON = 1u << 1
+};
+
+typedef struct wui_tk_ui_font {
+    /* Font session of proportional text, or NULL for cell metrics. */
+    wui_tk_font_session *session;
+    /* Proportional text style; family borrows the font-family of a resolved CSS style. */
+    wui_tk_font_text_style style;
+    /* Cell metrics and flags of cell-grid text. */
+    wui_tk_grid_text_style grid;
+    /* Height of a line box. */
+    int32_t line_h;
+    /* Distance from the top of a line box to the vertical center of capital letters, or to
+     * the line center for icon faces. */
+    float cap_y;
+    /* Hash of everything that changes measurement: the session, its font epoch, the style,
+     * the line height, and the cell metrics. Caches of measured text compare it. */
+    uint64_t key;
+} wui_tk_ui_font;
+
+/* Resolves the text font of CSS style, reading each font property that style does not set
+ * from inherit (NULL reads none), at scale. session NULL selects cell metrics, and so does a
+ * session whose fonts fail to load. */
+void wui_tk_ui_font_resolve(
+    wui_tk_ui_font *afont,
+    wui_tk_font_session *session,
+    const wui_tk_css_scale_ctx *scale,
+    const wui_tk_css_style *style,
+    const wui_tk_css_style *inherit,
+    uint32_t flags);
+/* Resolves the text font of widget: of part (a sub-part style of widget) when non-NULL, with
+ * the widget style supplying the font properties that part does not set, or of the widget
+ * style. Uses the font session of the widget's surface. */
+void wui_tk_widget_font(
+    const struct wui_tk_widget *widget,
+    const wui_tk_css_style *part,
+    uint32_t flags,
+    wui_tk_ui_font *afont);
+/* Returns the advance width of the first line of text. */
+float wui_tk_ui_text_advance(const wui_tk_ui_font *font, wui_tk_str text);
+/* Returns the advance width of the first line of text rounded up to whole pixels. */
+int32_t wui_tk_ui_text_width(const wui_tk_ui_font *font, wui_tk_str text);
+/* Returns the byte length of the longest prefix of text, ending on a grapheme cluster
+ * boundary, whose width fits max_w, and writes that width to awidth when non-NULL. */
+size_t wui_tk_ui_text_fit(
+    const wui_tk_ui_font *font, wui_tk_str text, int32_t max_w, int32_t *awidth);
+/* Fits text to max_w like wui_tk_ui_text_fit(), leaving room for a trailing U+2026 when the
+ * whole text does not fit. Writes the prefix width to awidth and the width of the ellipsis
+ * to draw after the prefix to aellipsis_w: 0 when the whole text fits or when the ellipsis
+ * alone is wider than max_w. */
+size_t wui_tk_ui_text_fit_ellipsis(
+    const wui_tk_ui_font *font, wui_tk_str text, int32_t max_w,
+    int32_t *awidth, int32_t *aellipsis_w);
+/* Returns the caret x of byte offset on the first line of text, rounded to whole pixels. */
+int32_t wui_tk_ui_text_caret_x(const wui_tk_ui_font *font, wui_tk_str text, size_t offset);
+/* Returns the byte offset of the caret position nearest to x on the first line of text. */
+size_t wui_tk_ui_text_offset_at(const wui_tk_ui_font *font, wui_tk_str text, int32_t x);
+/* Returns the line box top that centers one line of text vertically in the span of height h
+ * that starts at y: proportional text centers its capital letters, and cell-grid text
+ * centers its cell, rounding a half pixel down or, when half_up is true, up. */
+int32_t wui_tk_ui_text_center_y(const wui_tk_ui_font *font, int32_t y, int32_t h, bool half_up);
+/* Records one line of text in scene with its line box at the top-left corner of box. */
+bool wui_tk_ui_text_draw(
+    const wui_tk_ui_font *font,
+    wui_tk_scene *scene,
+    wui_tk_rect2i box,
+    wui_tk_color color,
+    wui_tk_str text);
+/* Returns the font session of the surface that widget is attached to, or NULL. */
+wui_tk_font_session *wui_tk_widget_fonts(const struct wui_tk_widget *widget);
+/* Returns the layout epoch of session (wui_tk_font_get_layout_epoch()), or 0 when session is
+ * NULL. The value changes when text measurement can change, and device pixel ratio switches
+ * and glyph atlas changes leave it unchanged. */
+uint64_t wui_tk_ui_font_epoch(const wui_tk_font_session *session);
 
 /* Scene painting internal entry point (src/ui/paint.c). */
 bool wui_tk_widget_append_scene(const struct wui_tk_widget *root, wui_tk_scene *scene);

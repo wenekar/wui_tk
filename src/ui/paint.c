@@ -2,6 +2,8 @@
 
 #include "ui_internal.h"
 
+#include <string.h>
+
 bool wui_tk_paint_shadow_style_of(
     const wui_tk_css_style *style,
     const wui_tk_css_scale_ctx *scale,
@@ -155,6 +157,49 @@ bool wui_tk_paint_text(
     return paint && wui_tk_scene_add_grid_text_px(paint->scene, local, style, color, text) == WUI_TK_OK;
 }
 
+bool wui_tk_paint_text_run(
+    wui_tk_paint_context *paint,
+    wui_tk_rect2i local,
+    const wui_tk_css_style *style,
+    wui_tk_color color,
+    wui_tk_str text) {
+    if (!paint || (!text.data && text.len > 0u)) {
+        return false;
+    }
+    if (text.len == 0u || wui_tk_rect2i_is_empty(local) || color.a == 0u) {
+        return true;
+    }
+    wui_tk_ui_font font;
+    if (paint->widget) {
+        wui_tk_widget_font(paint->widget, style, 0u, &font);
+    } else {
+        wui_tk_ui_font_resolve(&font, NULL, NULL, style, NULL, 0u);
+    }
+    bool multiline = memchr(text.data, '\n', text.len) != NULL;
+    int32_t y = multiline ? local.y : wui_tk_ui_text_center_y(&font, local.y, local.height, true);
+    size_t start = 0u;
+    while (start <= text.len) {
+        const char *nl = start < text.len
+            ? (const char *)memchr(text.data + start, '\n', text.len - start) : NULL;
+        size_t end = nl ? (size_t)(nl - text.data) : text.len;
+        size_t stop = (end > start && text.data[end - 1u] == '\r') ? end - 1u : end;
+        wui_tk_str line = wui_tk_str_from(text.data + start, stop - start);
+        if (line.len > 0u) {
+            wui_tk_rect2i box = wui_tk_rect2i_make(
+                local.x, y, wui_tk_ui_text_width(&font, line), font.line_h);
+            if (!wui_tk_ui_text_draw(&font, paint->scene, box, color, line)) {
+                return false;
+            }
+        }
+        if (!nl) {
+            break;
+        }
+        y = wui_tk_sat_i32((int64_t)y + font.line_h);
+        start = end + 1u;
+    }
+    return true;
+}
+
 static bool visible_children(const struct wui_tk_widget *widget) {
     for (const struct wui_tk_widget *c = widget->first_child; c; c = c->next_sibling) {
         if (!c->impl.destroyed && !c->impl.hidden) {
@@ -171,7 +216,8 @@ static void paint_tree(const struct wui_tk_widget *widget, wui_tk_scene *scene) 
     }
     wui_tk_paint_context paint = {
         .scene = scene,
-        .size = wui_tk_rect2i_size(widget->bounds)
+        .size = wui_tk_rect2i_size(widget->bounds),
+        .widget = widget
     };
     if (widget->ops && widget->ops->paint) {
         widget->ops->paint(widget, &paint);

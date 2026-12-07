@@ -704,6 +704,8 @@ static void write_style(wui_tk_json_writer *j, const wui_tk_widget *w) {
     wui_tk_json_double(j, scale->cell_w);
     wui_tk_json_key(j, "cell_h");
     wui_tk_json_double(j, scale->cell_h);
+    wui_tk_json_key(j, "font_size");
+    wui_tk_json_double(j, scale->font_size);
     wui_tk_json_obj_end(j);
     wui_tk_json_key(j, "width");
     write_css_value(j, s->width, (float)basis.x, scale);
@@ -757,6 +759,25 @@ static void write_style(wui_tk_json_writer *j, const wui_tk_widget *w) {
         wui_tk_json_key(j, "opacity");
         wui_tk_json_double(j, s->opacity);
     }
+    wui_tk_ui_font font;
+    wui_tk_widget_font(w, NULL, 0u, &font);
+    wui_tk_json_key(j, "font");
+    wui_tk_json_obj_begin(j);
+    wui_tk_json_key(j, "proportional");
+    wui_tk_json_bool(j, font.session != NULL);
+    if (font.session) {
+        wui_tk_json_key(j, "family");
+        wui_tk_json_str(j, font.style.family ? font.style.family : "");
+        wui_tk_json_key(j, "size");
+        wui_tk_json_double(j, font.style.size_px);
+        wui_tk_json_key(j, "weight");
+        wui_tk_json_int(j, (int32_t)font.style.weight);
+        wui_tk_json_key(j, "italic");
+        wui_tk_json_bool(j, font.style.italic);
+    }
+    wui_tk_json_key(j, "line_height");
+    wui_tk_json_int(j, font.line_h);
+    wui_tk_json_obj_end(j);
     wui_tk_json_obj_end(j);
 }
 
