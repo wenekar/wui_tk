@@ -608,33 +608,34 @@ static void place_flow_wrapped(
 
 /* Stores the content origin and the content extent (inner) of a container, its content box,
    which children lay out over and resolve percentages against on both axes, also in a
-   scroll container. In the applying pass, moves the content origin of a scroll container by
-   its requested offset and returns that offset, which settle_scroll() clamps once the
-   placed children determine the scroll extent; returns 0 otherwise. */
-static wui_tk_vec2i content_box(
-    layout_pass *pass,
-    const layout_node *node,
-    float content[2],
-    float inner[2]) {
+   scroll container. */
+static void content_box(const layout_node *node, float content[2], float inner[2]) {
     wui_tk_box_params p = node->params;
     content[0] = node->pos[0] + (float)p.padding.left;
     content[1] = node->pos[1] + (float)p.padding.top;
     inner[0] = node->size[0] - (float)(p.padding.left + p.padding.right);
     inner[1] = node->size[1] - (float)(p.padding.top + p.padding.bottom);
-    wui_tk_widget *widget = node->widget;
-    if (!pass->applying) {
-        return wui_tk_vec2i_make(0, 0);
-    }
-    if (!node->scroll_axes) {
-        if (widget->impl.scroll) {
-            wui_tk_scroll_settle(widget, 0u, wui_tk_vec2i_make(0, 0), wui_tk_vec2i_make(0, 0));
-        }
-        return wui_tk_vec2i_make(0, 0);
-    }
-    wui_tk_vec2i offset = wui_tk_scroll_requested_offset(widget, node->scroll_axes);
-    content[0] -= (float)offset.x;
-    content[1] -= (float)offset.y;
-    return offset;
+}
+
+/* Stores in extent the size that ops->content_size of widget reports (0 without the
+   callback) plus the border of widget, so that the size compares with the border box. */
+static void virtual_extent(const wui_tk_widget *widget, float extent[2]) {
+    wui_tk_vec2i size = (widget->ops && widget->ops->content_size)
+        ? widget->ops->content_size(widget) : wui_tk_vec2i_make(0, 0);
+    wui_tk_insets2i border = wui_tk_css_border_insets(&widget->style, &widget->style_scale);
+    extent[0] = (float)size.x + (float)(border.left + border.right);
+    extent[1] = (float)size.y + (float)(border.top + border.bottom);
+}
+
+/* Returns the offset at which the applying pass places the children of the scroll container
+   node, before their placement determines its scroll range. Estimates the maximum offset
+   from the natural size of node, or from virtual_ext (see virtual_extent()) when larger, and
+   lets wui_tk_scroll_placement_offset() limit the requested offset with that estimate. */
+static wui_tk_vec2i placement_offset(const layout_node *node, const float virtual_ext[2]) {
+    wui_tk_vec2i estimate = wui_tk_vec2i_make(
+        round_edge(fmaxf(node->natural[0], virtual_ext[0]) - node->size[0]),
+        round_edge(fmaxf(node->natural[1], virtual_ext[1]) - node->size[1]));
+    return wui_tk_scroll_placement_offset(node->widget, node->scroll_axes, estimate);
 }
 
 static void grow_end(float end[2], float x, float y) {
@@ -683,32 +684,28 @@ static void node_content_end(const layout_pass *pass, const layout_node *node, f
 
 /* Computes the maximum offset of a scroll container, its scroll extent minus its viewport,
    from the children that layout placed at offset placed. The scroll extent reaches the end
-   of their content plus the end padding, or the size that ops->content_size reports when
-   larger. Then clamps the offset to the maximum and moves the children when the clamped
+   of their content plus the end padding, or virtual_ext (see virtual_extent()) when larger.
+   Then clamps the requested offset to the maximum and moves the children when the clamped
    offset differs from placed. */
-static void settle_scroll(const layout_pass *pass, const layout_node *node, wui_tk_vec2i placed) {
-    wui_tk_widget *widget = node->widget;
+static void settle_scroll(
+    const layout_pass *pass,
+    const layout_node *node,
+    wui_tk_vec2i placed,
+    const float virtual_ext[2]) {
     wui_tk_box_params p = node->params;
-    wui_tk_insets2i border = wui_tk_css_border_insets(&widget->style, &widget->style_scale);
-    wui_tk_vec2i virtual_size = (widget->ops && widget->ops->content_size)
-        ? widget->ops->content_size(widget) : wui_tk_vec2i_make(0, 0);
     float end[2] = { -FLT_MAX, -FLT_MAX };
     node_content_end(pass, node, end);
-    const float virtual_extent[2] = {
-        (float)virtual_size.x + (float)(border.left + border.right),
-        (float)virtual_size.y + (float)(border.top + border.bottom)
-    };
     const float end_inset[2] = { (float)p.padding.right, (float)p.padding.bottom };
     const float start[2] = { node->pos[0] - (float)placed.x, node->pos[1] - (float)placed.y };
     int32_t max[2];
     for (int axis = 0; axis < 2; axis++) {
-        float extent = virtual_extent[axis];
+        float extent = virtual_ext[axis];
         if (end[axis] > -FLT_MAX) {
             extent = fmaxf(extent, end[axis] - start[axis] + end_inset[axis]);
         }
         max[axis] = round_edge(extent - node->size[axis]);
     }
-    wui_tk_scroll_settle(widget, node->scroll_axes, wui_tk_vec2i_make(max[0], max[1]), placed);
+    wui_tk_scroll_settle(node->widget, node->scroll_axes, wui_tk_vec2i_make(max[0], max[1]), placed);
 }
 
 static void place_flow_children(
@@ -750,13 +747,18 @@ static float stack_child_size(
 
 /* Returns the extent that the in-flow children of a stack scroll container stretch to or
    align within on its growth axis: the larger of the content extent inner and the largest
-   size, plus margins, that a child requires there, which is its fixed or percentage size or
-   otherwise its automatic minimum. */
+   size, plus margins, that a child requires there. A child with an automatic size that
+   grows, stretches, or belongs to a stack that is not a box (plain) fills the extent and
+   requires its automatic minimum. Any other child requires its fixed or percentage size, or
+   its clamped natural size when it does not stretch, the size at which a box stack places
+   it, so that center and end alignment never start it above the content origin, which no
+   scroll offset reaches. */
 static float stack_growth_extent(
     const layout_pass *pass,
     const layout_node *node,
     const float inner[2],
-    int axis) {
+    int axis,
+    bool plain) {
     float extent = inner[axis];
     for (size_t i = 0u; i < node->child_count; i++) {
         const layout_node *child = &pass->nodes[node->first_child + i];
@@ -767,18 +769,28 @@ static float stack_growth_extent(
                        WUI_TK_CSS_ALIGN_STRETCH;
         float start = margin_start(&child->margin, axis);
         float end = margin_end(&child->margin, axis);
+        float percent = fmaxf(0.0f, inner[axis] - start - end);
         flex_axis rule = axis_sizing(child->widget, axis, inner[axis], stretch, true);
-        float need;
-        if (rule.kind == FLEX_FIXED) {
-            need = rule.value;
-        } else if (rule.kind == FLEX_PERCENT) {
-            need = axis_clamp(&rule, rule.value * fmaxf(0.0f, inner[axis] - start - end));
-        } else {
-            need = auto_minimum(child, &rule, axis);
-        }
+        bool fills = rule.kind == FLEX_GROW || (rule.kind == FLEX_FIT && (stretch || plain));
+        float need = fills
+            ? auto_minimum(child, &rule, axis)
+            : stack_child_size(&rule, percent, 0.0f, child->natural[axis], false, false);
         extent = fmaxf(extent, need + start + end);
     }
     return extent;
+}
+
+/* Places the out-of-flow children of the stack node by their placement
+   (wui_tk_widget_place_child()) inside its bounds. place_node() calls it after
+   settle_scroll(), so that clamping the scroll offset, which moves every child, does not
+   move them away from their placement. */
+static void place_out_of_flow(const layout_pass *pass, const layout_node *node) {
+    for (size_t i = 0u; i < node->child_count; i++) {
+        const layout_node *child = &pass->nodes[node->first_child + i];
+        if (child->out_of_flow) {
+            wui_tk_widget_place_child(child->widget, node->widget->bounds);
+        }
+    }
 }
 
 static void place_stack_children(
@@ -792,16 +804,13 @@ static void place_stack_children(
     uint8_t growth = scroll_growth_axis(node);
     for (int axis = 0; axis < 2; axis++) {
         if ((growth & axis_bit(axis)) != 0u) {
-            extent[axis] = stack_growth_extent(pass, node, inner, axis);
+            extent[axis] = stack_growth_extent(pass, node, inner, axis, plain);
         }
     }
     for (size_t i = 0u; i < node->child_count; i++) {
         size_t index = node->first_child + i;
         layout_node *child = &pass->nodes[index];
         if (child->out_of_flow) {
-            if (pass->applying) {
-                wui_tk_widget_place_child(child->widget, node->widget->bounds);
-            }
             continue;
         }
         wui_tk_css_align align = child_align(child->widget, (wui_tk_css_align)p.align);
@@ -852,16 +861,31 @@ static void place_node(
     }
     float content[2];
     float inner[2];
-    wui_tk_vec2i offset = content_box(pass, node, content, inner);
+    content_box(node, content, inner);
+    bool scrolls = pass->applying && node->scroll_axes != 0u;
+    float virtual_ext[2] = { 0.0f, 0.0f };
+    wui_tk_vec2i offset = wui_tk_vec2i_make(0, 0);
+    if (scrolls) {
+        virtual_extent(widget, virtual_ext);
+        offset = placement_offset(node, virtual_ext);
+        content[0] -= (float)offset.x;
+        content[1] -= (float)offset.y;
+    } else if (pass->applying && widget->impl.scroll) {
+        wui_tk_scroll_settle(widget, 0u, wui_tk_vec2i_make(0, 0), wui_tk_vec2i_make(0, 0));
+    }
+    bool stack = node->params.direction == WUI_TK_BOX_STACK;
     if (node->child_count > 0u) {
-        if (node->params.direction == WUI_TK_BOX_STACK) {
+        if (stack) {
             place_stack_children(pass, node, content, inner);
         } else {
             place_flow_children(pass, node, content, inner);
         }
     }
-    if (pass->applying && node->scroll_axes) {
-        settle_scroll(pass, &pass->nodes[index], offset);
+    if (scrolls) {
+        settle_scroll(pass, &pass->nodes[index], offset, virtual_ext);
+    }
+    if (pass->applying && stack) {
+        place_out_of_flow(pass, &pass->nodes[index]);
     }
 }
 

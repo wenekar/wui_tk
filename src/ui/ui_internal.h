@@ -298,9 +298,14 @@ bool wui_tk_widget_clips(const struct wui_tk_widget *widget);
 wui_tk_rect2i wui_tk_widget_clip_rect(const struct wui_tk_widget *widget);
 bool wui_tk_widget_is_scrollview(const struct wui_tk_widget *widget);
 /* Returns the offset at which the flex layout places the children of a scroll container
- * before it knows the scroll range: the requested offset of widget, raised to 0 and zeroed
- * on the axes outside axes. */
-wui_tk_vec2i wui_tk_scroll_requested_offset(const struct wui_tk_widget *widget, uint8_t axes);
+ * before it knows the scroll range: the requested offset of widget, clamped on each axis to
+ * [0, bound] and zeroed on the axes outside axes. bound is the larger of estimate (the
+ * maximum offset that the caller expects from the natural content size) and the maximum
+ * offset of the previous layout. The bound keeps a request far past the range, such as
+ * INT32_MAX to scroll to the end, from placing the children at coordinates that float
+ * layout cannot represent exactly; wui_tk_scroll_settle() then clamps to the actual range. */
+wui_tk_vec2i wui_tk_scroll_placement_offset(
+    const struct wui_tk_widget *widget, uint8_t axes, wui_tk_vec2i estimate);
 /* Stores max as the maximum offset of widget on axes, clamps the requested offset to
  * [0, max], and moves the children from placed, the offset at which layout put them, to the
  * clamped offset. Pass axes 0 to reset the offset of a widget that stopped being a scroll

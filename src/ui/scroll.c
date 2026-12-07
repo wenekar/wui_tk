@@ -225,12 +225,17 @@ static wui_tk_vec2i commit_offset(wui_tk_widget *widget, uint8_t axes, wui_tk_ve
     return offset;
 }
 
-wui_tk_vec2i wui_tk_scroll_requested_offset(const wui_tk_widget *widget, uint8_t axes) {
+wui_tk_vec2i wui_tk_scroll_placement_offset(
+    const wui_tk_widget *widget,
+    uint8_t axes,
+    wui_tk_vec2i estimate) {
     const wui_tk_widget_scroll *st = widget->impl.scroll;
     if (!st) {
         return wui_tk_vec2i_make(0, 0);
     }
-    return on_axes(wui_tk_vec2i_max(st->offset, wui_tk_vec2i_make(0, 0)), axes);
+    wui_tk_vec2i lo = wui_tk_vec2i_make(0, 0);
+    wui_tk_vec2i bound = st->laid_out ? wui_tk_vec2i_max(estimate, st->max) : estimate;
+    return on_axes(wui_tk_vec2i_clamp(st->offset, lo, wui_tk_vec2i_max(bound, lo)), axes);
 }
 
 void wui_tk_scroll_settle(wui_tk_widget *widget, uint8_t axes, wui_tk_vec2i max, wui_tk_vec2i placed) {

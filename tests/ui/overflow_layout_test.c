@@ -391,6 +391,154 @@ static void clamp_after_placement_test(void) {
     finish(&surface, root, &sheet);
 }
 
+/* A request far past the range while layout is pending, such as INT32_MAX to scroll to the
+   end after appending rows, places the rows at the end of the range with their exact sizes,
+   including the children of a nested row. A first layout whose natural size underestimates
+   the range still clamps to the actual range and matches a fresh layout at that offset. */
+static void pending_offset_past_range_test(void) {
+    static const int32_t requests[2] = { 100000000, INT32_MAX };
+    for (int r = 0; r < 2; r++) {
+        wui_tk_css_sheet sheet = { 0 };
+        parse(&sheet, ".list { overflow-y: auto; width: 100px; height: 100px; } .box { flex-direction: row; }");
+        wui_tk_widget *root = column(NULL, NULL);
+        wui_tk_widget *list = column(root, "list");
+        probe rows[19], inside;
+        for (int i = 0; i < 19; i++) {
+            add(list, &rows[i], 50, 30, NULL);
+        }
+        wui_tk_widget *nested = column(list, "box");
+        add(nested, &inside, 40, 30, NULL);
+        for (int i = 10; i < 19; i++) {
+            wui_tk_widget_set_hidden(&rows[i].widget, true);
+        }
+        wui_tk_widget_set_hidden(nested, true);
+        wui_tk_surface surface = { 0 };
+        show(&surface, root, &sheet, wui_tk_vec2i_make(400, 400));
+        assert(vec_eq(range_of(list), 0, 300 - 100));
+
+        for (int i = 10; i < 19; i++) {
+            wui_tk_widget_set_hidden(&rows[i].widget, false);
+        }
+        wui_tk_widget_set_hidden(nested, false);
+        assert(wui_tk_widget_set_scroll_offset(list, wui_tk_vec2i_make(0, requests[r])) == WUI_TK_OK);
+        wui_tk_surface_prepare(&surface);
+        assert(vec_eq(range_of(list), 0, 600 - 100));
+        assert(vec_eq(wui_tk_widget_scroll_offset(list), 0, 500));
+        assert(rect_is(rows[16].widget.bounds, 0, -20, 50, 30));
+        assert(rows[16].widget.layout_bounds.y == -20.0f);
+        assert(rect_is(rows[18].widget.bounds, 0, 40, 50, 30));
+        assert(rect_is(nested->bounds, 0, 70, 40, 30));
+        assert(rect_is(inside.widget.bounds, 0, 70, 40, 30));
+        finish(&surface, root, &sheet);
+    }
+
+    /* The grid measures its natural size at the 400 px that its parent offers, so it
+       expects two lines and no range, but it wraps at its own 200 px into three lines. */
+    wui_tk_css_sheet sheet = { 0 };
+    parse(&sheet,
+          ".grid { flex-direction: row; flex-wrap: wrap; overflow-y: auto; width: 200px; height: 70px; }"
+          ".cell { flex-shrink: 0; }");
+    wui_tk_widget *root = column(NULL, NULL);
+    wui_tk_widget *grid = column(root, "grid");
+    probe cells[10];
+    for (int i = 0; i < 10; i++) {
+        add(grid, &cells[i], 50, 30, "cell");
+    }
+    assert(wui_tk_widget_set_scroll_offset(grid, wui_tk_vec2i_make(0, INT32_MAX)) == WUI_TK_OK);
+    wui_tk_surface surface = { 0 };
+    show(&surface, root, &sheet, wui_tk_vec2i_make(400, 400));
+    assert(vec_eq(range_of(grid), 0, 90 - 70));
+    assert(vec_eq(wui_tk_widget_scroll_offset(grid), 0, 20));
+    assert(vec_eq(wui_tk_rect2i_pos(cells[0].widget.bounds), 0, -20));
+    assert(vec_eq(wui_tk_rect2i_pos(cells[9].widget.bounds), 50, 40));
+    wui_tk_widget_invalidate_flags(grid, WUI_TK_WIDGET_INVALIDATE_LAYOUT);
+    wui_tk_surface_prepare(&surface);
+    assert(vec_eq(wui_tk_widget_scroll_offset(grid), 0, 20));
+    assert(vec_eq(wui_tk_rect2i_pos(cells[9].widget.bounds), 50, 40));
+    finish(&surface, root, &sheet);
+}
+
+/* An anchored (out-of-flow) child of a stack scroll container stays at its anchor when
+   layout clamps the offset, after a pending request past the range and after the content
+   shrinks, while the in-flow content moves to the clamped offset. */
+static void anchored_child_in_stack_test(void) {
+    wui_tk_css_sheet sheet = { 0 };
+    parse(&sheet, ".stack { overflow: auto; width: 100px; height: 100px; align-items: start; }");
+    wui_tk_widget *root = column(NULL, NULL);
+    wui_tk_widget *stack = column(root, "stack");
+    wui_tk_box_set_direction((wui_tk_box *)stack->userdata, WUI_TK_BOX_STACK);
+    probe tall, badge;
+    add(stack, &tall, 50, 300, NULL);
+    add(stack, &badge, 20, 20, NULL);
+    wui_tk_placement place = { 0 };
+    place.kind = WUI_TK_PLACE_AT;
+    place.anchor = wui_tk_rect2i_make(70, 10, 20, 20);
+    wui_tk_widget_set_placement(&badge.widget, place);
+    wui_tk_surface surface = { 0 };
+    show(&surface, root, &sheet, wui_tk_vec2i_make(400, 400));
+    assert(rect_is(badge.widget.bounds, 70, 10, 20, 20));
+    assert(vec_eq(range_of(stack), 0, 300 - 100));
+
+    wui_tk_widget_invalidate_flags(stack, WUI_TK_WIDGET_INVALIDATE_LAYOUT);
+    assert(wui_tk_widget_set_scroll_offset(stack, wui_tk_vec2i_make(0, 1000)) == WUI_TK_OK);
+    wui_tk_surface_prepare(&surface);
+    assert(vec_eq(wui_tk_widget_scroll_offset(stack), 0, 200));
+    assert(tall.widget.bounds.y == -200);
+    assert(rect_is(badge.widget.bounds, 70, 10, 20, 20));
+
+    tall.preferred = wui_tk_vec2i_make(50, 150);
+    wui_tk_widget_invalidate_flags(&tall.widget, WUI_TK_WIDGET_INVALIDATE_MEASURE);
+    wui_tk_surface_prepare(&surface);
+    assert(vec_eq(range_of(stack), 0, 150 - 100));
+    assert(vec_eq(wui_tk_widget_scroll_offset(stack), 0, 50));
+    assert(tall.widget.bounds.y == -50);
+    assert(rect_is(badge.widget.bounds, 70, 10, 20, 20));
+    finish(&surface, root, &sheet);
+}
+
+/* In a stack scroll container, a child that does not stretch requires its placed height,
+   also when its automatic minimum is smaller: a child that is itself a scroll container
+   (automatic minimum 0) or one with a smaller min-height. align-items center and end
+   therefore start it at the content origin, where the stack scrolls over all of it, instead
+   of above that origin, where no offset reaches. */
+static void stack_alignment_in_scroll_container_test(void) {
+    static const char *const aligns[3] = { "start", "center", "end" };
+    static const int inner_x[3] = { 0, 25, 50 };
+    for (int a = 0; a < 3; a++) {
+        char css[240];
+        snprintf(css, sizeof(css),
+                 ".stack { overflow: auto; width: 100px; height: 100px; align-items: %s; }"
+                 ".inner { overflow-y: auto; }"
+                 ".floor { min-height: 20px; }",
+                 aligns[a]);
+        wui_tk_css_sheet sheet = { 0 };
+        parse(&sheet, css);
+        wui_tk_widget *root = column(NULL, NULL);
+        wui_tk_widget *stack = column(root, "stack");
+        wui_tk_box_set_direction((wui_tk_box *)stack->userdata, WUI_TK_BOX_STACK);
+        wui_tk_widget *inner = column(stack, "inner");
+        probe rows[10], floored;
+        for (int i = 0; i < 10; i++) {
+            add(inner, &rows[i], 50, 50, NULL);
+        }
+        add(stack, &floored, 50, 300, "floor");
+        wui_tk_surface surface = { 0 };
+        show(&surface, root, &sheet, wui_tk_vec2i_make(400, 400));
+        assert(rect_is(inner->bounds, inner_x[a], 0, 50, 500));
+        assert(vec_eq(range_of(inner), 0, 0));
+        assert(vec_eq(range_of(stack), 0, 500 - 100));
+        /* The floored child aligns within the 500 px that the inner column requires. */
+        int floored_y[3] = { 0, 100, 200 };
+        assert(rect_is(floored.widget.bounds, inner_x[a], floored_y[a], 50, 300));
+
+        wui_tk_widget_set_hidden(inner, true);
+        wui_tk_surface_prepare(&surface);
+        assert(rect_is(floored.widget.bounds, inner_x[a], 0, 50, 300));
+        assert(vec_eq(range_of(stack), 0, 300 - 100));
+        finish(&surface, root, &sheet);
+    }
+}
+
 int main(void) {
     pane_in_scrolling_frame_test();
     explicit_minimum_test();
@@ -399,6 +547,9 @@ int main(void) {
     table_row_in_list_test();
     stack_scroll_container_test();
     clamp_after_placement_test();
+    pending_offset_past_range_test();
+    anchored_child_in_stack_test();
+    stack_alignment_in_scroll_container_test();
     wui_tk_ui_shutdown();
     printf("PASS: overflow layout tests\n");
     return 0;
