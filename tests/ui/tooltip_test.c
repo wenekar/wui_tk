@@ -1,10 +1,12 @@
-/* Retained tooltip tests: hover delay and deadline, grace period, hide triggers, disabled
- * owners, region callbacks, owner destruction, placement and remeasurement, owners blocked
- * by a parent-attached modal, view descriptors, accessibility, and script replay. */
+/* Retained tooltip tests: hover delay and deadline, grace period, hide triggers, scrollbar
+ * drags, disabled owners, region callbacks, owner destruction, placement and remeasurement,
+ * owners blocked by a parent-attached modal, view descriptors, accessibility, and script
+ * replay. Font inheritance from the root is tested in text_font_test.c. */
 
 #include "../../src/ui/ui_internal.h"
 
 #include <assert.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -441,6 +443,96 @@ static void disabled_owner_test(void) {
     move(&f, 220, 15, 1800u);
     assert(shows(&f, "Panel"));
     fixture_finish(&f);
+}
+
+/* Shows the scroll offset as the tooltip of the scroll container, as an application that
+ * labels a scroll position does. */
+static bool show_offset(wui_tk_widget *source, const wui_tk_action *action, void *userdata) {
+    (void)userdata;
+    if (action->kind != WUI_TK_ACTION_SCROLL) {
+        return false;
+    }
+    char text[32];
+    (void)snprintf(text, sizeof(text), "Offset %d", (int)action->pos.y);
+    assert(wui_tk_widget_set_tooltip(source, text) == WUI_TK_OK);
+    return true;
+}
+
+/* A scrollbar press, like a pointer capture, lasts until release, and a tooltip change during
+ * a thumb drag or track paging shows no tooltip before the release. */
+static void scrollbar_drag_test(void) {
+    fixture f;
+    fixture_init(&f, wui_tk_vec2i_make(400, 300));
+    wui_tk_css_sheet sheet = {0};
+    assert(wui_tk_css_parse(&sheet, wui_tk_cstr(".list { overflow: scroll; }")) == WUI_TK_OK);
+    wui_tk_surface_set_sheet(&f.surface, &sheet);
+    wui_tk_widget *list = place(wui_tk_column_new(&f.root), 0, 0, 200, 100);
+    assert(wui_tk_widget_set_class(list, "list") == WUI_TK_OK);
+    for (int i = 0; i < 10; i++) {
+        wui_tk_widget_set_fixed_size(wui_tk_column_new(list), wui_tk_vec2i_make(50, 30));
+    }
+    assert(wui_tk_widget_set_tooltip(list, "Offset 0") == WUI_TK_OK);
+    wui_tk_widget_set_action_handler(list, show_offset, NULL);
+    frame(&f);
+
+    /* Press the thumb at the top of the vertical bar and drag it down. */
+    tick(&f, 1000u);
+    move(&f, 195, 10, 1000u);
+    pointer(&f, WUI_TK_POINTER_PRESS, 195, 10, 1100u);
+    assert(f.surface.impl.scroll_drag == list && f.surface.impl.scroll_drag_thumb);
+    uint64_t now = 1100u;
+    for (int32_t y = 15; y <= 60; y += 5) {
+        now += 50u;
+        tick(&f, now);
+        move(&f, 195, y, now);
+        frame(&f);
+    }
+    assert(wui_tk_widget_scroll_offset(list).y > 0);
+    assert(strcmp(wui_tk_widget_tooltip(list), "Offset 0") != 0);
+    /* Holding the thumb still past the hover delay shows nothing. */
+    now += WUI_TK_TOOLTIP_DELAY_MS + 10u;
+    tick(&f, now);
+    frame(&f);
+    assert(f.surface.impl.scroll_drag == list);
+    assert(!shown(&f) && wui_tk_surface_tooltip_deadline(&f.surface) == 0u);
+
+    /* After the release, resting on the bar shows the latest text. */
+    pointer(&f, WUI_TK_POINTER_RELEASE, 195, 60, now);
+    assert(!f.surface.impl.scroll_drag && !shown(&f));
+    now += 100u;
+    move(&f, 195, 61, now);
+    tick(&f, now + WUI_TK_TOOLTIP_DELAY_MS);
+    assert(shows(&f, wui_tk_widget_tooltip(list)));
+
+    /* A track press that pages lasts until release as well. */
+    now += 1000u;
+    assert(wui_tk_widget_set_scroll_offset(list, wui_tk_vec2i_make(0, 0)) == WUI_TK_OK);
+    frame(&f);
+    pointer(&f, WUI_TK_POINTER_PRESS, 195, 85, now);
+    assert(f.surface.impl.scroll_drag == list && !f.surface.impl.scroll_drag_thumb);
+    assert(wui_tk_widget_scroll_offset(list).y > 0);
+    frame(&f);
+    now += WUI_TK_TOOLTIP_DELAY_MS + 10u;
+    tick(&f, now);
+    frame(&f);
+    assert(!shown(&f) && wui_tk_surface_tooltip_deadline(&f.surface) == 0u);
+    pointer(&f, WUI_TK_POINTER_RELEASE, 195, 85, now);
+    assert(!f.surface.impl.scroll_drag);
+
+    /* A widget pointer capture behaves the same way. */
+    now += 1000u;
+    move(&f, 100, 50, now);
+    wui_tk_widget_capture_pointer(list);
+    assert(wui_tk_widget_set_tooltip(list, "Captured") == WUI_TK_OK);
+    frame(&f);
+    now += WUI_TK_TOOLTIP_DELAY_MS + 10u;
+    tick(&f, now);
+    frame(&f);
+    assert(!shown(&f) && wui_tk_surface_tooltip_deadline(&f.surface) == 0u);
+    wui_tk_widget_release_pointer(list);
+
+    fixture_finish(&f);
+    wui_tk_css_sheet_destroy(&sheet);
 }
 
 typedef struct timeline {
@@ -892,6 +984,7 @@ int main(void) {
     delay_and_deadline_test();
     grace_period_test();
     hide_triggers_test();
+    scrollbar_drag_test();
     disabled_owner_test();
     region_callback_test();
     owner_destroyed_test();

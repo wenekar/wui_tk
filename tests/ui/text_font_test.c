@@ -8,7 +8,7 @@
  * 0.2 em, so its normal line height equals the font size. */
 
 #include "../../src/scene/spi/text_run.h"
-#include "../../src/ui/widgets_internal.h"
+#include "../../src/ui/ui_internal.h"
 #include "../font/fixture_font.h"
 
 #include "wui_tk/audit.h"
@@ -604,6 +604,132 @@ static void overlays_inherit_fonts_test(void) {
     destroy(&f);
 }
 
+static void move_pointer(fixture *f, int32_t x, int32_t y, uint64_t time_ms) {
+    const wui_tk_pointer_event pe = {
+        .kind = WUI_TK_POINTER_MOTION,
+        .pos = wui_tk_vec2i_make(x, y),
+    };
+    const wui_tk_ui_event ev = wui_tk_ui_event_pointer(pe, time_ms);
+    (void)wui_tk_surface_dispatch(&f->surface, &ev);
+}
+
+/* Shows the tooltip of the widget under (x, y) by resting the pointer there from time_ms
+ * past the hover delay, then builds a frame. */
+static void rest_pointer(fixture *f, int32_t x, int32_t y, uint64_t time_ms) {
+    (void)wui_tk_surface_tick(&f->surface, time_ms);
+    move_pointer(f, x, y, time_ms);
+    (void)wui_tk_surface_tick(&f->surface, time_ms + WUI_TK_TOOLTIP_DELAY_MS);
+    build(f);
+}
+
+/* Asserts that the visible tooltip shows text in the CSS family family (empty for unset) at
+ * size_px in its style, and with a font session in its text run as well. */
+static void assert_tooltip_font(
+    const fixture *f, const char *text, const char *family, float size_px) {
+    const wui_tk_widget *tooltip = wui_tk_surface_tooltip_widget(&f->surface);
+    assert(tooltip && strcmp(wui_tk_widget_text(tooltip).data, text) == 0);
+    const wui_tk_css_style *style = &tooltip->style;
+    assert((style->has_flags & WUI_TK_CSS_HAS_FONT_SIZE) != 0u);
+    assert(style->font_size.unit == WUI_TK_CSS_UNIT_PX && style->font_size.val == size_px);
+    if (family[0]) {
+        assert((style->has_flags & WUI_TK_CSS_HAS_FONT_FAMILY) != 0u);
+        assert(strcmp(style->font_family, family) == 0);
+    } else {
+        assert((style->has_flags & WUI_TK_CSS_HAS_FONT_FAMILY) == 0u);
+    }
+    if (f->fonts) {
+        wui_tk_scene_text_run_info info;
+        assert(find_run(f, text, &info) && family_is(&info, family) && info.size_px == size_px);
+    }
+}
+
+/* The tooltip inherits the font properties of the root, and follows root font changes made
+ * through a class or pseudo-class change, both while it is visible and while it is hidden. */
+static void tooltip_follows_root_font_test(bool with_fonts) {
+    fixture f;
+    init(&f, 1.0f, with_fonts,
+         ".app { font-family: " CSS_FAMILY "; font-size: 20px; }"
+         ".big { font-size: 30px; }"
+         ".big:checked { font-size: 24px; }");
+    assert(wui_tk_widget_set_class(f.root, "app") == WUI_TK_OK);
+    wui_tk_button *button = wui_tk_button_new(f.root, "Go");
+    assert(button && wui_tk_widget_set_tooltip(wui_tk_button_widget(button), "Tip") == WUI_TK_OK);
+    show(&f, wui_tk_vec2i_make(400, 300));
+    build(&f);
+    rest_pointer(&f, 5, 5, 1000u);
+    assert_tooltip_font(&f, "Tip", CSS_FAMILY, 20.0f);
+
+    assert(wui_tk_widget_set_class(f.root, "big") == WUI_TK_OK);
+    build(&f);
+    assert_tooltip_font(&f, "Tip", "", 30.0f);
+    wui_tk_widget_set_style_pseudo(f.root, WUI_TK_CSS_PSEUDO_CHECKED);
+    build(&f);
+    assert_tooltip_font(&f, "Tip", "", 24.0f);
+
+    /* Changes made while the tooltip is hidden apply when it shows again. */
+    move_pointer(&f, 300, 250, 2000u);
+    build(&f);
+    assert(!wui_tk_surface_tooltip_widget(&f.surface));
+    wui_tk_widget_set_style_pseudo(f.root, 0u);
+    assert(wui_tk_widget_set_class(f.root, "app") == WUI_TK_OK);
+    build(&f);
+    rest_pointer(&f, 5, 5, 5000u);
+    assert_tooltip_font(&f, "Tip", CSS_FAMILY, 20.0f);
+    destroy(&f);
+}
+
+/* Overlays take a root font change in the pass that makes it: the popup of a dropdown that
+ * sits in an earlier overlay draws a root class change in the first frame, and a hover
+ * change of the root restyles an overlay in the dispatch that changes it. */
+static void overlays_follow_root_font_changes_test(void) {
+    fixture f;
+    init(&f, 1.0f, true,
+         ".label { color: #ffffff; }"
+         ".app { font-family: " CSS_FAMILY "; font-size: 20px; }"
+         ".app:hover { font-size: 24px; }"
+         ".big { font-size: 30px; }");
+    assert(wui_tk_widget_set_class(f.root, "app") == WUI_TK_OK);
+    wui_tk_button *button = wui_tk_button_new(f.root, "Go");
+    assert(button);
+    show(&f, wui_tk_vec2i_make(400, 300));
+    wui_tk_widget *dialog = wui_tk_column_new(NULL);
+    wui_tk_dropdown *dropdown = wui_tk_dropdown_new(dialog);
+    const wui_tk_dropdown_item items[] = { { .label = "Alpha" }, { .label = "Beta" } };
+    assert(dropdown && wui_tk_dropdown_set_items(dropdown, items, 2) == WUI_TK_OK);
+    assert(wui_tk_surface_add_overlay(&f.surface, dialog));
+    assert(wui_tk_dropdown_open(dropdown));
+    build(&f);
+    build(&f);
+    wui_tk_scene_text_run_info info;
+    assert(find_run(&f, "Alpha", &info) && family_is(&info, CSS_FAMILY) && info.size_px == 20.0f);
+    assert(wui_tk_widget_set_class(f.root, "big") == WUI_TK_OK);
+    build(&f);
+    assert(find_run(&f, "Alpha", &info) && info.family.len == 0u && info.size_px == 30.0f);
+    wui_tk_dropdown_close(dropdown);
+    assert(wui_tk_surface_remove_overlay(&f.surface, dialog));
+    wui_tk_widget_destroy(dialog);
+
+    assert(wui_tk_widget_set_class(f.root, "app") == WUI_TK_OK);
+    probe overlay = {0};
+    wui_tk_widget_init(&overlay.widget, &PROBE_OPS, NULL);
+    wui_tk_widget_set_fixed_size(&overlay.widget, wui_tk_vec2i_make(100, 40));
+    wui_tk_widget_set_pointer_transparent(&overlay.widget, true);
+    assert(wui_tk_surface_add_overlay(&f.surface, &overlay.widget));
+    build(&f);
+    wui_tk_font_text_style style;
+    assert(wui_tk_widget_get_font_style(&overlay.widget, NULL, &style, NULL) == WUI_TK_OK);
+    assert(style.size_px == 20.0f);
+    move_pointer(&f, 5, 5, 1000u);
+    assert((wui_tk_widget_style_pseudo(f.root) & WUI_TK_CSS_PSEUDO_HOVER) != 0u);
+    assert(wui_tk_widget_get_font_style(&overlay.widget, NULL, &style, NULL) == WUI_TK_OK);
+    assert(style.size_px == 24.0f);
+    build(&f);
+    assert(find_run(&f, "Hi", &info) && family_is(&info, CSS_FAMILY) && info.size_px == 24.0f);
+    assert(wui_tk_surface_remove_overlay(&f.surface, &overlay.widget));
+    wui_tk_widget_destroy(&overlay.widget);
+    destroy(&f);
+}
+
 static void paint_text_run_helper_test(void) {
     fixture f;
     init(&f, 1.0f, true,
@@ -701,6 +827,9 @@ int main(void) {
     font_epoch_change_invalidates_test();
     shared_session_across_ratios_test();
     overlays_inherit_fonts_test();
+    overlays_follow_root_font_changes_test();
+    tooltip_follows_root_font_test(false);
+    tooltip_follows_root_font_test(true);
     paint_text_run_helper_test();
     icons_and_tab_bars_test();
     wui_tk_ui_shutdown();

@@ -430,10 +430,23 @@ static void apply_overlay_styles(wui_tk_surface *surface, wui_tk_widget *overlay
         &surface->impl.style, overlay, overlay_font_parent(surface, overlay));
 }
 
-/* The tooltip has no owner widget, so it inherits the font properties of the root. */
-static void apply_tooltip_style(wui_tk_surface *surface) {
+/* Restyles each live overlay in the order the overlays were added, then the visible tooltip,
+ * which has no owner widget and so inherits the font properties of the root. The pass has no
+ * subtree_needs_style_apply() guard, because that guard checks only the widget's own style
+ * state and so misses a font change of the owner or root made through a class or
+ * pseudo-class change. apply_widget_subtree() detects that change through the inherited font key, and it
+ * returns early when the key, the style generation, and the scale are unchanged and no
+ * descendant needs a restyle. Styling in adding order lets the popup of a dropdown that sits
+ * in an earlier overlay inherit the font that the dropdown receives in the same pass. */
+static void apply_overlay_and_tooltip_styles(wui_tk_surface *surface) {
+    for (size_t i = 0u; i < surface->impl.overlay_count; i++) {
+        wui_tk_widget *overlay = surface->impl.overlays[i];
+        if (overlay && !overlay->impl.destroyed) {
+            apply_overlay_styles(surface, overlay);
+        }
+    }
     wui_tk_widget *tooltip = wui_tk_surface_tooltip_widget(surface);
-    if (tooltip && subtree_needs_style_apply(&surface->impl.style, tooltip)) {
+    if (tooltip) {
         apply_overlay_styles(surface, tooltip);
     }
 }
@@ -443,14 +456,7 @@ static void apply_dirty_styles(wui_tk_surface *surface) {
         subtree_needs_style_apply(&surface->impl.style, surface->impl.root)) {
         wui_tk_style_context_apply(&surface->impl.style, surface->impl.root);
     }
-    for (size_t i = 0u; i < surface->impl.overlay_count; i++) {
-        wui_tk_widget *overlay = surface->impl.overlays[i];
-        if (overlay && !overlay->impl.destroyed &&
-            subtree_needs_style_apply(&surface->impl.style, overlay)) {
-            apply_overlay_styles(surface, overlay);
-        }
-    }
-    apply_tooltip_style(surface);
+    apply_overlay_and_tooltip_styles(surface);
 }
 
 static void animate_styles(wui_tk_surface *surface) {
@@ -466,13 +472,11 @@ static void animate_styles(wui_tk_surface *surface) {
         }
         next = wui_tk_widget_animate_style(surface->impl.root, surface->impl.now_ms);
     }
+    apply_overlay_and_tooltip_styles(surface);
     for (size_t i = 0u; i < surface->impl.overlay_count; i++) {
         wui_tk_widget *overlay = surface->impl.overlays[i];
         if (!overlay || overlay->impl.destroyed) {
             continue;
-        }
-        if (subtree_needs_style_apply(&surface->impl.style, overlay)) {
-            apply_overlay_styles(surface, overlay);
         }
         uint64_t child = wui_tk_widget_animate_style(overlay, surface->impl.now_ms);
         if (child && (!next || child < next)) {
@@ -481,7 +485,6 @@ static void animate_styles(wui_tk_surface *surface) {
     }
     wui_tk_widget *tooltip = wui_tk_surface_tooltip_widget(surface);
     if (tooltip) {
-        apply_tooltip_style(surface);
         next = sooner(next, wui_tk_widget_animate_style(tooltip, surface->impl.now_ms));
     }
     if (previous && surface->impl.deadline == previous) {
@@ -496,12 +499,15 @@ static void animate_styles(wui_tk_surface *surface) {
 }
 
 static void prepare_overlays(wui_tk_surface *surface) {
+    /* Topmost first, because a prepare callback can remove its own overlay, as the popup of
+       a dropdown that left the tree does. The count check skips slots that a callback
+       emptied by removing more than one overlay. */
     for (size_t i = surface->impl.overlay_count; i > 0u; i--) {
-        wui_tk_widget *overlay = surface->impl.overlays[i - 1u];
-        wui_tk_widget_prepare(overlay);
-        apply_overlay_styles(surface, overlay);
+        if (i <= surface->impl.overlay_count) {
+            wui_tk_widget_prepare(surface->impl.overlays[i - 1u]);
+        }
     }
-    apply_tooltip_style(surface);
+    apply_overlay_and_tooltip_styles(surface);
 }
 
 static void publish_tooltip_deadline(wui_tk_surface *surface) {
