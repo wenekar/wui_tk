@@ -193,8 +193,9 @@ int32_t wui_tk_widget_line_height(const wui_tk_widget *widget) {
         return font.line_h;
     }
     /* Cell-grid text ignores line-height, but scroll containers derive the wheel step from
-     * this line height, so a stylesheet scrolls by the same distance with and without a
-     * font session. */
+     * this line height, so a line-height that resolves to a positive height scrolls by the
+     * same distance with and without a font session. A line height of 0 or less acts as
+     * normal on both, and normal differs between them. */
     float line = wui_tk_css_line_height(&widget->style, &widget->style_scale, 0.0f);
     if (line <= 0.0f) {
         return font.line_h;

@@ -578,9 +578,10 @@ WUI_TK_EXPORT float wui_tk_css_font_size(
  * wui_tk_css_scale_ctx.font_size, or WUI_TK_CSS_DEFAULT_FONT_SIZE logical pixels at
  * dpi_scale when that field is 0 or less. rem lengths scale the font size of scale, and px
  * and ch lengths resolve like other lengths. When the widget style from
- * wui_tk_widget_resolved_style() sets a line-height other than normal, the result at
- * wui_tk_widget.style_scale is the line height of the widget's proportional text before
- * that text rounds it up to whole pixels. */
+ * wui_tk_widget_resolved_style() sets a line-height that resolves to more than 0, the
+ * result at wui_tk_widget.style_scale is the line height of the widget's proportional text
+ * before that text rounds it up to whole pixels; that text uses the normal line height in
+ * the cases that return fallback. */
 WUI_TK_EXPORT float wui_tk_css_line_height(
     const wui_tk_css_style *style,
     const wui_tk_css_scale_ctx *scale,

@@ -199,7 +199,7 @@ void wui_tk_widget_font(
 /* Returns the line height in physical pixels of the text of widget: the line box of its font
  * on a proportional surface. On a fontless surface, returns the CSS line-height of the
  * widget style, resolved as for proportional text and rounded up to whole pixels, or the
- * cell height when line-height is normal or unset. */
+ * cell height when line-height is normal, unset, or resolves to 0 or less. */
 int32_t wui_tk_widget_line_height(const struct wui_tk_widget *widget);
 /* Returns the advance width of the first line of text. */
 float wui_tk_ui_text_advance(const wui_tk_ui_font *font, wui_tk_str text);

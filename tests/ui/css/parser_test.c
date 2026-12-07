@@ -1054,6 +1054,10 @@ static void test_font_lengths_and_helpers(void) {
         ".normal { line-height: normal; }"
         ".var { line-height: var(--lh); }"
         ".negative { line-height: -1; }"
+        ".zero-number { line-height: 0; }"
+        ".zero-percent { font-size: 2rem; line-height: 0%; }"
+        ".zero-em { line-height: 0em; }"
+        ".negative-px { line-height: -2px; }"
         ".rem { font-size: 2rem; }"
         ".rem-number { font-size: 2rem; line-height: 1.5; }"
         ".rem-percent { font-size: 2rem; line-height: 150%; }"
@@ -1102,6 +1106,13 @@ static void test_font_lengths_and_helpers(void) {
     assert(wui_tk_css_line_height(&st, &scale, -1.0f) == 1.5f * root);
     st = resolve_class(&sheet, "normal");
     assert(wui_tk_css_line_height(&st, &scale, -1.0f) == -1.0f);
+    /* A line-height that resolves to 0 or less returns the fallback, as normal does. */
+    const char *const nonpositive[] = { "zero-number", "zero-percent", "zero-em", "negative-px" };
+    for (size_t i = 0u; i < sizeof(nonpositive) / sizeof(nonpositive[0]); i++) {
+        st = resolve_class(&sheet, nonpositive[i]);
+        assert((st.has_flags & WUI_TK_CSS_HAS_LINE_HEIGHT) != 0u);
+        assert(wui_tk_css_line_height(&st, &scale, -1.0f) == -1.0f);
+    }
 
     /* em and percentage font sizes scale the fallback, the font size of the parent. */
     st = resolve_class(&sheet, "em-size");

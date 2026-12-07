@@ -587,8 +587,8 @@ static int32_t wheel_line_px(float dpr, bool with_fonts, const char *css, float 
 
 /* A wheel line scrolls three line heights of the container's text. With a font session, that
  * line height is the line box of the container's font; without one, the CSS line-height
- * resolves under the same rules, so both surfaces scroll by the same distance, and normal
- * selects the cell height. */
+ * resolves under the same rules, so a positive line-height scrolls both surfaces by the same
+ * distance, and normal, or a line-height that resolves to 0, selects the cell height. */
 static void wheel_step_follows_text_line_height_test(void) {
     static const struct {
         float dpr;
@@ -615,8 +615,24 @@ static void wheel_step_follows_text_line_height_test(void) {
     float line = 0.0f;
     const char *normal = ".list { overflow-y: auto; font-size: 20px; }";
     int32_t step = wheel_line_px(1.0f, true, normal, &line);
+    const float normal_line = line;
     assert(line > 0.0f && step == (int32_t)(3.0f * line));
     assert(wheel_line_px(1.0f, false, normal, &line) == 3 * 16);
+    assert(step != 3 * 16);
+
+    /* A line-height that resolves to 0 acts as normal on each surface, so it keeps the step
+     * of normal there, and the two surfaces scroll by different distances. */
+    static const char *const zero[] = {
+        ".list { overflow-y: auto; font-size: 20px; line-height: 0; }",
+        ".list { overflow-y: auto; font-size: 20px; line-height: 0px; }",
+        ".list { overflow-y: auto; font-size: 20px; line-height: 0%; }",
+        ".list { overflow-y: auto; font-size: 20px; line-height: 0em; }",
+        ".app { line-height: 0%; } .list { overflow-y: auto; font-size: 20px; }",
+    };
+    for (size_t i = 0u; i < sizeof(zero) / sizeof(zero[0]); i++) {
+        assert(wheel_line_px(1.0f, true, zero[i], &line) == step && line == normal_line);
+        assert(wheel_line_px(1.0f, false, zero[i], &line) == 3 * 16);
+    }
 }
 
 typedef struct probe {
