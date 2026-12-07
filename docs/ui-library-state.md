@@ -156,20 +156,21 @@ Report internal hit regions and text lines through `wui_tk_widget_ops.debug_part
 
 ## Scrolling
 
-Any retained widget scrolls when its CSS sets `overflow`, `overflow-x`, or `overflow-y` to `auto` or `scroll`, as a `div` does on the web. Such a widget is a scroll container on each axis set to `auto` or `scroll`. Applications do not track scroll or scrollbar state: the surface owns the offset, the scrollbars, and the input that moves them. `wui_tk_scrollview` keeps its own scrolling, ignores CSS `overflow`, and remains available for `wsap_term` and `wui_notepad`.
+Any retained widget scrolls when its CSS sets `overflow`, `overflow-x`, or `overflow-y` to `auto` or `scroll`, as a `div` does on the web. Such a widget, and a widget with `overflow: hidden`, is a scroll container. Applications do not track scroll or scrollbar state: the surface owns the offset, the scrollbars, and the input that moves them. `wui_tk_scrollview` keeps its own scrolling, ignores CSS `overflow`, and remains available for `wsap_term` and `wui_notepad`.
 
 | Overflow value | Effect on its axis |
 |---|---|
 | `visible` | Children paint and take pointer input outside the padding box; the default |
-| `hidden`, `clip` | Clips children to the padding box without scrolling |
+| `clip` | Clips children to the padding box on this axis; never scrolls |
+| `hidden` | Clips children to the padding box; scrolls only through `wui_tk_widget_set_scroll_offset()`, scrolling into view, and focus reveal, and shows no scrollbar |
 | `auto` | Scrolls; shows the scrollbar while the content overflows |
 | `scroll` | Scrolls; always shows the scrollbar |
 
-A widget clips its children to its padding box (the bounds inside the border) on both axes when either axis is not `visible`, and it scrolls only the axes set to `auto` or `scroll`. CSS instead turns the `visible` axis of such a box into `auto`; wui_tk keeps it unscrolled so that a vertical list (`overflow-y: auto`) still wraps its rows to its width. Write `overflow: auto` for a box that scrolls on both axes; its children then keep their natural width, so labels inside it do not wrap. Clipping applies to painting, hit testing, dropdown anchoring, and inspector hit testing.
+wui_tk computes the two axes as CSS does. When either axis is `hidden`, `scroll`, or `auto`, a `visible` axis computes to `auto` and a `clip` axis to `hidden`, so a scroll container scrolls on both axes and clips its children to its padding box (the bounds inside the border). A list with `overflow-y: auto` therefore also scrolls horizontally when a row cannot fit its width, while its other rows still wrap to that width (see the next section). `clip` next to `visible` clips only its own axis and does not make a scroll container. Clipping applies to painting, hit testing, dropdown anchoring, and inspector hit testing.
 
 ### Scroll container layout
 
-On a scrolling axis, the container measures its children without the viewport limit and lays them out over the content extent: the larger of the viewport and the natural size of the children plus the container padding. A label inside `overflow-x: auto` therefore keeps its explicit lines unwrapped, while a percentage size on the scrolling axis still resolves against the viewport. Each scroll container keeps its own scroll offset, initially zero, and after every layout clamps it to [0, content extent − viewport] on each scrolling axis, so content that shrinks keeps a valid view. Children move by the negated offset; the container's own background and border do not move.
+A scroll container gives its children the space a CSS box gives them. On the main axis of a row or column, and on the vertical axis of a stack, children keep their natural size instead of shrinking to the viewport, as CSS flex items keep their content size, and they lay out over the content extent: the larger of the viewport and the natural size of the children plus the container padding. On the other axis, children receive the viewport extent, so a vertical list wraps its labels and stretches its rows to its width; a child that cannot fit, such as one with a fixed width larger than the viewport, extends the scroll range on that axis. Percentage sizes resolve against the viewport on both axes. CSS shrinks a wrapping item in a scrolling row to its longest word before the row overflows; wui_tk has no min-content size, so an item in a scrolling row keeps its unwrapped width unless it sets `width` or `max-width`. Each scroll container keeps its own scroll offset, initially zero, and after every layout clamps it to [0, content extent − viewport] on each scrolling axis, so content that shrinks keeps a valid view. Children move by the negated offset; the container's own background and border do not move.
 
 `wui_tk_widget_bounds()` of a descendant returns its on-screen surface rectangle with every ancestor's scroll offset applied. Hit testing, focus rings, input method caret rectangles, accessibility bounds, script targets (`wui_tk/script.h`), dropdown popups anchored to a scrolled widget, and drag-and-drop targets use these bounds without application arithmetic. A pointer script command that names a surface target scrolls the target into view first, as WebDriver does before it clicks an element. `drag-target` scrolls only its source into view before the press and scrolls its destination into view after the press, as Playwright's `dragTo` does, so a drag reaches a destination outside the viewport without moving the source away from the press point. `wait-target` does not scroll, and the runner does not scroll targets that the host resolves.
 
@@ -195,19 +196,19 @@ Pressing the primary button on a thumb captures the pointer for the drag, which 
 |---|---|
 | Vertical wheel | Scrolls y |
 | Horizontal wheel (`wui_tk_pointer_is_horizontal_wheel()`) or Shift with a vertical wheel | Scrolls x |
-| Page Up and Page Down not consumed by a widget | Scrolls the innermost vertically scrolling ancestor of the key target (the focused widget) by one viewport |
-| Focus moving to a widget | Each scrolling ancestor scrolls the minimum distance that reveals the widget, innermost first |
+| Page Up and Page Down not consumed by a widget | Scrolls the innermost ancestor of the key target (the focused widget) that can scroll vertically with `overflow-y` `auto` or `scroll` by one viewport |
+| Focus moving to a widget | Each scroll container ancestor, `overflow: hidden` included, scrolls the minimum distance that reveals the widget, innermost first |
 | Up, Down, Home, or End in a focused `wui_tk_list` | Reveals the newly selected row through every scrolling ancestor, including the list itself when its CSS makes it a scroll container |
 
-A wheel event first goes to the widget under the pointer and bubbles through its ancestors as for any pointer event. When no widget consumes it, the innermost scroll container under the pointer that can still move in the wheel direction scrolls, and the search chains outward to ancestors that can move; an open modal bounds the chain. A wheel line (`scroll_delta` 1.0, or `scroll_lines` 1 when `scroll_delta` is 0) scrolls three times the container's line height (`line-height`, or the UI cell height when unset). Fractional deltas from precise devices accumulate per container and axis. After a wheel scroll, the surface updates hover state for the content that moved under the resting pointer.
+A wheel event first goes to the widget under the pointer and bubbles through its ancestors as for any pointer event. When no widget consumes it, the innermost scroll container under the pointer whose overflow on that axis is `auto` or `scroll` and that can still move in the wheel direction scrolls, and the search chains outward to ancestors that can move; an open modal bounds the chain. A wheel line (`scroll_delta` 1.0, or `scroll_lines` 1 when `scroll_delta` is 0) scrolls three times the container's line height (`line-height`, or the UI cell height when unset). Fractional deltas from precise devices accumulate per container and axis. After a wheel scroll, the surface updates hover state for the content that moved under the resting pointer.
 
 ### Scroll API
 
 | Function or value | Contract |
 |---|---|
-| `wui_tk_widget_scroll_offset()` | Returns the offset in pixels (x right, y down); 0 on an axis that does not scroll. Before the widget is styled on a surface, or while its restyle is pending, a requested offset reads back unchanged until the next layout clamps it |
-| `wui_tk_widget_set_scroll_offset()` | Clamps to the scroll range from the latest layout, moves the children, and requests paint; a widget whose layout is pending keeps the request until its next layout clamps it |
-| `wui_tk_widget_scroll_into_view()` | Reveals a widget through every scrolling ancestor, innermost first; waits for the next layout when layout is pending |
+| `wui_tk_widget_scroll_offset()` | Returns the offset in pixels (x right, y down); 0 for a widget that is not a scroll container. Before the widget is styled on a surface, or while its restyle is pending, a requested offset reads back unchanged until the next layout clamps it |
+| `wui_tk_widget_set_scroll_offset()` | Clamps to the scroll range from the latest layout, moves the children, and requests paint, also for `overflow: hidden`; a widget whose layout is pending keeps the request until its next layout clamps it |
+| `wui_tk_widget_scroll_into_view()` | Reveals a widget through every scroll container ancestor, `overflow: hidden` included, innermost first; waits for the next layout when layout is pending |
 | `WUI_TK_ACTION_SCROLL` | Emitted by the container through normal action bubbling when wheel input, scrollbar dragging or paging, or Page Up and Page Down move the offset; `pos` carries the new offset, and `id`, `index`, and `arg` are 0 |
 
 Setting the offset, scrolling into view, revealing focus, and clamping during layout do not emit `WUI_TK_ACTION_SCROLL`, because the application or the toolkit caused them. Read `source` in the action handler to identify the container.

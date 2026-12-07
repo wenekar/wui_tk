@@ -14,6 +14,9 @@
 #define WHEEL_LINE_HEIGHTS 3.0f
 /* Wheel pixel sums stay below 2^24, where a float still holds every whole pixel. */
 #define WHEEL_PIXEL_LIMIT 16777216.0f
+/* Half the extent of the open axis of a single-axis clip, far past any surface and small
+   enough that clip edges stay inside int32_t. */
+#define CLIP_OPEN_EXTENT (1 << 28)
 
 enum { BAR_IDLE = 0, BAR_HOVER = 1, BAR_ACTIVE = 2 };
 
@@ -62,25 +65,52 @@ static uint8_t specified_overflow(const wui_tk_css_style *style, int axis) {
         : wui_tk_css_overflow_y_or(style, WUI_TK_CSS_OVERFLOW_VISIBLE));
 }
 
+/* Returns true for the values that make a box a scroll container in CSS. */
+static bool container_value(uint8_t overflow) {
+    return overflow == WUI_TK_CSS_OVERFLOW_HIDDEN ||
+           overflow == WUI_TK_CSS_OVERFLOW_SCROLL ||
+           overflow == WUI_TK_CSS_OVERFLOW_AUTO;
+}
+
 wui_tk_css_overflow wui_tk_widget_overflow(const wui_tk_widget *widget, int axis) {
     const uint32_t flags = WUI_TK_CSS_HAS_OVERFLOW_X | WUI_TK_CSS_HAS_OVERFLOW_Y;
     if (!widget || (widget->style.has_flags & flags) == 0u ||
         wui_tk_widget_is_scrollview(widget)) {
         return WUI_TK_CSS_OVERFLOW_VISIBLE;
     }
-    return (wui_tk_css_overflow)specified_overflow(&widget->style, axis);
+    uint8_t own = specified_overflow(&widget->style, axis);
+    if (container_value(specified_overflow(&widget->style, 1 - axis))) {
+        if (own == WUI_TK_CSS_OVERFLOW_VISIBLE) {
+            return WUI_TK_CSS_OVERFLOW_AUTO;
+        }
+        if (own == WUI_TK_CSS_OVERFLOW_CLIP) {
+            return WUI_TK_CSS_OVERFLOW_HIDDEN;
+        }
+    }
+    return (wui_tk_css_overflow)own;
 }
 
-static bool scrolls(wui_tk_css_overflow overflow) {
+static bool user_scrolls(wui_tk_css_overflow overflow) {
     return overflow == WUI_TK_CSS_OVERFLOW_SCROLL || overflow == WUI_TK_CSS_OVERFLOW_AUTO;
 }
 
 uint8_t wui_tk_widget_scroll_axes(const wui_tk_widget *widget) {
     uint8_t axes = 0u;
-    if (scrolls(wui_tk_widget_overflow(widget, 0))) {
+    if (container_value((uint8_t)wui_tk_widget_overflow(widget, 0))) {
         axes |= WUI_TK_SCROLL_AXIS_X;
     }
-    if (scrolls(wui_tk_widget_overflow(widget, 1))) {
+    if (container_value((uint8_t)wui_tk_widget_overflow(widget, 1))) {
+        axes |= WUI_TK_SCROLL_AXIS_Y;
+    }
+    return axes;
+}
+
+uint8_t wui_tk_widget_user_scroll_axes(const wui_tk_widget *widget) {
+    uint8_t axes = 0u;
+    if (user_scrolls(wui_tk_widget_overflow(widget, 0))) {
+        axes |= WUI_TK_SCROLL_AXIS_X;
+    }
+    if (user_scrolls(wui_tk_widget_overflow(widget, 1))) {
         axes |= WUI_TK_SCROLL_AXIS_Y;
     }
     return axes;
@@ -108,7 +138,21 @@ wui_tk_rect2i wui_tk_widget_clip_rect(const wui_tk_widget *widget) {
     if (!widget) {
         return wui_tk_rect2i_make(0, 0, 0, 0);
     }
-    return overflow_clips(widget) ? padding_box(widget) : widget->bounds;
+    if (!overflow_clips(widget)) {
+        return widget->bounds;
+    }
+    /* Only overflow: clip combined with visible clips a single axis; the computed values of
+       a scroll container are never visible. The open axis spans far past any surface. */
+    wui_tk_rect2i clip = padding_box(widget);
+    if (wui_tk_widget_overflow(widget, 0) == WUI_TK_CSS_OVERFLOW_VISIBLE) {
+        clip.x = -CLIP_OPEN_EXTENT;
+        clip.width = 2 * CLIP_OPEN_EXTENT;
+    }
+    if (wui_tk_widget_overflow(widget, 1) == WUI_TK_CSS_OVERFLOW_VISIBLE) {
+        clip.y = -CLIP_OPEN_EXTENT;
+        clip.height = 2 * CLIP_OPEN_EXTENT;
+    }
+    return clip;
 }
 
 void wui_tk_widget_scroll_free(wui_tk_widget *widget) {
@@ -599,7 +643,7 @@ bool wui_tk_scroll_drag_event(wui_tk_surface *surface, const wui_tk_pointer_even
 
 static bool can_move(const wui_tk_widget *widget, int axis, float direction) {
     const wui_tk_widget_scroll *st = widget->impl.scroll;
-    if (!st || !st->laid_out || (wui_tk_widget_scroll_axes(widget) & axis_bit(axis)) == 0u) {
+    if (!st || !st->laid_out || (wui_tk_widget_user_scroll_axes(widget) & axis_bit(axis)) == 0u) {
         return false;
     }
     int32_t offset = axis_of(st->offset, axis);

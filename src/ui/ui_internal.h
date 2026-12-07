@@ -119,7 +119,8 @@ void wui_tk_surface_sync_modal(struct wui_tk_surface *surface);
 void wui_tk_surface_sync_pseudo_chain(struct wui_tk_surface *surface, struct wui_tk_widget *leaf);
 
 /* Overflow scroll containers (src/ui/scroll.c). A scroll container is a widget whose
- * computed CSS overflow is auto or scroll on at least one axis; axis 0 is x and axis 1 is y. */
+ * computed CSS overflow is hidden, scroll, or auto, which CSS makes true of both axes or of
+ * neither; axis 0 is x and axis 1 is y. */
 #define WUI_TK_SCROLL_AXIS_X ((uint8_t)1u)
 #define WUI_TK_SCROLL_AXIS_Y ((uint8_t)2u)
 
@@ -143,17 +144,24 @@ typedef struct wui_tk_scroll_hit {
     bool thumb;
 } wui_tk_scroll_hit;
 
-/* Returns the overflow of widget on axis. Unlike CSS, an axis left visible stays visible when
- * the other axis scrolls, so a vertical list keeps wrapping its rows to its width. Returns
- * WUI_TK_CSS_OVERFLOW_VISIBLE for a scrollview, which manages its own scrolling. */
+/* Returns the computed overflow of widget on axis. As in CSS, visible computes to auto and
+ * clip to hidden when the other axis is hidden, scroll, or auto, so a scroll container
+ * scrolls on both axes. Returns WUI_TK_CSS_OVERFLOW_VISIBLE for a scrollview, which manages
+ * its own scrolling. */
 wui_tk_css_overflow wui_tk_widget_overflow(const struct wui_tk_widget *widget, int axis);
-/* Returns the WUI_TK_SCROLL_AXIS_* bits of the axes on which widget scrolls. */
+/* Returns the WUI_TK_SCROLL_AXIS_* bits of the axes on which widget is a scroll container
+ * (computed overflow hidden, scroll, or auto): the axes that keep a scroll offset, move
+ * their children, and scroll for wui_tk_widget_set_scroll_offset() and reveal. */
 uint8_t wui_tk_widget_scroll_axes(const struct wui_tk_widget *widget);
+/* Returns the WUI_TK_SCROLL_AXIS_* bits of the axes that the user scrolls with the wheel,
+ * scrollbars, and Page Up and Page Down (computed overflow scroll or auto). */
+uint8_t wui_tk_widget_user_scroll_axes(const struct wui_tk_widget *widget);
 /* Returns true when widget clips its children: ops->clip_children or a computed overflow
  * other than visible. */
 bool wui_tk_widget_clips(const struct wui_tk_widget *widget);
-/* Returns the surface rectangle that clips the children of widget: the padding box for CSS
- * overflow and the bounds for ops->clip_children. */
+/* Returns the surface rectangle that clips the children of widget: the padding box for a
+ * scroll container, the padding box on the clipped axis only for overflow: clip with
+ * visible on the other axis, and the bounds for ops->clip_children. */
 wui_tk_rect2i wui_tk_widget_clip_rect(const struct wui_tk_widget *widget);
 bool wui_tk_widget_is_scrollview(const struct wui_tk_widget *widget);
 /* Returns the offset at which the flex layout places the children of a scroll container

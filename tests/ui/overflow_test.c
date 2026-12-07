@@ -159,7 +159,8 @@ static void layout_offsets_and_clamping_test(void) {
     assert(wui_tk_widget_set_scroll_offset(list, wui_tk_vec2i_make(0, 50)) == WUI_TK_OK);
     assert(rows[0].widget.bounds.y == -45);
     assert(rows[0].widget.layout_bounds.y == -45.0f);
-    /* x does not scroll, and y clamps to content (310) minus viewport (100). */
+    /* x computes to auto as in CSS but has no overflow, and y clamps to content (310) minus
+       viewport (100). */
     assert(wui_tk_widget_set_scroll_offset(list, wui_tk_vec2i_make(7, 1000)) == WUI_TK_OK);
     assert(vec_eq(wui_tk_widget_scroll_offset(list), 0, 210));
     assert(wui_tk_rect2i_end(rows[9].widget.bounds).y == 95);
@@ -326,8 +327,8 @@ static void wheel_chaining_test(void) {
     finish(&surface, outer, &sheet);
 }
 
-/* Shift with a vertical wheel and a horizontal wheel scroll the x axis of a container that
-   scrolls only horizontally. */
+/* Shift with a vertical wheel and a horizontal wheel scroll the x axis of a horizontal
+   strip. */
 static void horizontal_wheel_test(void) {
     wui_tk_css_sheet sheet = { 0 };
     parse(&sheet, ".strip { flex-direction: row; overflow-x: auto; }");
@@ -339,7 +340,9 @@ static void horizontal_wheel_test(void) {
     }
     wui_tk_surface surface = { 0 };
     show(&surface, strip, &sheet, wui_tk_vec2i_make(100, 50));
-    assert(wui_tk_widget_scroll_axes(strip) == WUI_TK_SCROLL_AXIS_X);
+    /* As in CSS, the visible y axis computes to auto. */
+    assert(wui_tk_widget_overflow(strip, 1) == WUI_TK_CSS_OVERFLOW_AUTO);
+    assert(wui_tk_widget_scroll_axes(strip) == (WUI_TK_SCROLL_AXIS_X | WUI_TK_SCROLL_AXIS_Y));
     assert(wui_tk_widget_clips(strip));
     assert(wheel(&surface, 10, 10, WUI_TK_POINTER_WHEEL_DOWN, -1.0f, WUI_TK_UI_MOD_SHIFT));
     assert(vec_eq(wui_tk_widget_scroll_offset(strip), 48, 0));
@@ -350,7 +353,7 @@ static void horizontal_wheel_test(void) {
     assert(vec_eq(wui_tk_widget_scroll_offset(strip), 48, 0));
     assert(wheel(&surface, 10, 10, WUI_TK_POINTER_WHEEL_LEFT, -1.0f, 0u));
     assert(vec_eq(wui_tk_widget_scroll_offset(strip), 0, 0));
-    /* The y axis does not scroll, so a plain wheel has nothing to scroll. */
+    /* The cells fit the y axis, so a plain wheel has nothing to scroll. */
     assert(!wheel(&surface, 10, 10, WUI_TK_POINTER_WHEEL_DOWN, -1.0f, 0u));
     finish(&surface, strip, &sheet);
 }
@@ -684,10 +687,40 @@ static void damage_on_scroll_test(void) {
     finish(&surface, root, &sheet);
 }
 
-/* overflow: hidden and overflow: clip clip children to the padding box without scrolling. */
-static void hidden_and_clip_only_clip_test(void) {
+/* Returns true when the last clip that the scene of surface pushes is rect. */
+static bool last_clip_is(wui_tk_surface *surface, wui_tk_rect2i rect) {
+    wui_tk_scene scene = { 0 };
+    assert(wui_tk_surface_build_scene(surface, &scene) == WUI_TK_OK);
+    bool match = false;
+    for (uint32_t i = 0u; i < scene.op_count; i++) {
+        if (scene.ops[i].kind == WUI_TK_OP_PUSH_CLIP) {
+            match = wui_tk_rect2i_eq(scene.ops[i].bounds_px, rect);
+        }
+    }
+    wui_tk_scene_destroy(&scene);
+    return match;
+}
+
+static int scrollbar_parts(wui_tk_widget *widget) {
+    wui_tk_debug_parts parts = { 0 };
+    wui_tk_debug_collect_parts(widget, &parts);
+    int bars = 0;
+    for (int32_t i = 0; i < parts.n; i++) {
+        if (strncmp(parts.items[i].name, "scrollbar", 9) == 0) {
+            bars++;
+        }
+    }
+    wui_tk_debug_parts_free(&parts);
+    return bars;
+}
+
+/* overflow: hidden and overflow: clip clip children to the padding box. As in CSS, hidden
+   makes a scroll container that the application and reveal scroll but the user does not,
+   while clip never scrolls. */
+static void hidden_and_clip_test(void) {
     static const char *const values[2] = { "hidden", "clip" };
     for (int v = 0; v < 2; v++) {
+        bool hidden = v == 0;
         char css[160];
         snprintf(css, sizeof(css),
                  ".box { overflow: %s; width: 200px; height: 60px; border: 3px #00ff00; }"
@@ -707,31 +740,125 @@ static void hidden_and_clip_only_clip_test(void) {
         }
         wui_tk_surface surface = { 0 };
         show(&surface, root, &sheet, wui_tk_vec2i_make(200, 100));
-        assert(wui_tk_widget_scroll_axes(box) == 0u);
+        assert(wui_tk_widget_scroll_axes(box) ==
+               (hidden ? (WUI_TK_SCROLL_AXIS_X | WUI_TK_SCROLL_AXIS_Y) : 0u));
+        assert(wui_tk_widget_user_scroll_axes(box) == 0u);
         assert(wui_tk_widget_clips(box));
         assert(box->bounds.height == 60 && rows[0].widget.bounds.y == 3);
-        assert(wui_tk_widget_set_scroll_offset(box, wui_tk_vec2i_make(0, 20)) == WUI_TK_OK);
-        assert(vec_eq(wui_tk_widget_scroll_offset(box), 0, 0));
-        assert(rows[0].widget.bounds.y == 3);
-        assert(!wheel(&surface, 10, 10, WUI_TK_POINTER_WHEEL_DOWN, -1.0f, 0u));
-        assert(rows[0].widget.bounds.y == 3);
         /* Rows that overflow the padding box are neither hit nor painted outside it. */
         assert(wui_tk_surface_hit_test(&surface, wui_tk_vec2i_make(150, 50)) == &rows[1].widget);
         assert(wui_tk_rect2i_contains(rows[2].widget.bounds, wui_tk_vec2i_make(150, 70)));
         assert(wui_tk_surface_hit_test(&surface, wui_tk_vec2i_make(150, 70)) == NULL);
         assert(wui_tk_surface_hit_test(&surface, wui_tk_vec2i_make(10, 70)) == &below.widget);
-        wui_tk_scene scene = { 0 };
-        assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
-        bool clipped = false;
-        for (uint32_t i = 0u; i < scene.op_count; i++) {
-            if (scene.ops[i].kind == WUI_TK_OP_PUSH_CLIP) {
-                clipped = wui_tk_rect2i_eq(scene.ops[i].bounds_px, wui_tk_rect2i_make(3, 3, 194, 54));
-            }
+        assert(last_clip_is(&surface, wui_tk_rect2i_make(3, 3, 194, 54)));
+        /* Neither value shows scrollbars or scrolls for the wheel. */
+        assert(scrollbar_parts(box) == 0);
+        assert(!wheel(&surface, 10, 10, WUI_TK_POINTER_WHEEL_DOWN, -1.0f, 0u));
+        assert(rows[0].widget.bounds.y == 3);
+        assert(wui_tk_widget_set_scroll_offset(box, wui_tk_vec2i_make(0, 20)) == WUI_TK_OK);
+        if (hidden) {
+            assert(vec_eq(wui_tk_widget_scroll_offset(box), 0, 20));
+            assert(rows[0].widget.bounds.y == 3 - 20);
+            assert(wui_tk_widget_scroll_into_view(&rows[4].widget) == WUI_TK_OK);
+            assert(wui_tk_rect2i_end(rows[4].widget.bounds).y == 57);
+        } else {
+            assert(vec_eq(wui_tk_widget_scroll_offset(box), 0, 0));
+            assert(rows[0].widget.bounds.y == 3);
+            assert(wui_tk_widget_scroll_into_view(&rows[4].widget) == WUI_TK_OK);
+            assert(rows[0].widget.bounds.y == 3);
         }
-        assert(clipped);
-        wui_tk_scene_destroy(&scene);
         finish(&surface, root, &sheet);
     }
+}
+
+/* As in CSS, visible computes to auto and clip to hidden when the other axis is hidden,
+   scroll, or auto, while clip next to visible clips only its own axis. */
+static void computed_overflow_test(void) {
+    static const struct {
+        const char *css;
+        wui_tk_css_overflow x;
+        wui_tk_css_overflow y;
+    } cases[] = {
+        { "overflow-y: auto;", WUI_TK_CSS_OVERFLOW_AUTO, WUI_TK_CSS_OVERFLOW_AUTO },
+        { "overflow-x: scroll;", WUI_TK_CSS_OVERFLOW_SCROLL, WUI_TK_CSS_OVERFLOW_AUTO },
+        { "overflow-x: hidden;", WUI_TK_CSS_OVERFLOW_HIDDEN, WUI_TK_CSS_OVERFLOW_AUTO },
+        { "overflow: clip auto;", WUI_TK_CSS_OVERFLOW_HIDDEN, WUI_TK_CSS_OVERFLOW_AUTO },
+        { "overflow: visible clip;", WUI_TK_CSS_OVERFLOW_VISIBLE, WUI_TK_CSS_OVERFLOW_CLIP },
+        { "overflow: clip;", WUI_TK_CSS_OVERFLOW_CLIP, WUI_TK_CSS_OVERFLOW_CLIP },
+        { "padding: 0px;", WUI_TK_CSS_OVERFLOW_VISIBLE, WUI_TK_CSS_OVERFLOW_VISIBLE },
+    };
+    for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char css[96];
+        snprintf(css, sizeof(css), ".box { %s }", cases[i].css);
+        wui_tk_css_sheet sheet = { 0 };
+        parse(&sheet, css);
+        wui_tk_widget *box = column("box");
+        wui_tk_surface surface = { 0 };
+        show(&surface, box, &sheet, wui_tk_vec2i_make(100, 100));
+        assert(wui_tk_widget_overflow(box, 0) == cases[i].x);
+        assert(wui_tk_widget_overflow(box, 1) == cases[i].y);
+        finish(&surface, box, &sheet);
+    }
+
+    /* overflow-x: clip with a visible y axis clips horizontally only. */
+    wui_tk_css_sheet sheet = { 0 };
+    parse(&sheet, ".box { overflow-x: clip; width: 100px; height: 40px; } .row { flex-shrink: 0; }");
+    wui_tk_widget *root = column(NULL);
+    wui_tk_widget *box = column("box");
+    probe wide, tall;
+    probe_init(&wide, 150, 20);
+    probe_init(&tall, 50, 60);
+    assert(wui_tk_widget_add_child(root, box));
+    assert(wui_tk_widget_add_child(box, &wide.widget));
+    assert(wui_tk_widget_add_child(box, &tall.widget));
+    wui_tk_surface surface = { 0 };
+    show(&surface, root, &sheet, wui_tk_vec2i_make(200, 200));
+    assert(wui_tk_widget_scroll_axes(box) == 0u && wui_tk_widget_clips(box));
+    assert(wui_tk_surface_hit_test(&surface, wui_tk_vec2i_make(90, 10)) == &wide.widget);
+    assert(wui_tk_surface_hit_test(&surface, wui_tk_vec2i_make(120, 10)) == NULL);
+    assert(tall.widget.bounds.y == 20 && tall.widget.bounds.height == 60);
+    assert(wui_tk_surface_hit_test(&surface, wui_tk_vec2i_make(10, 70)) == &tall.widget);
+    wui_tk_rect2i clip = wui_tk_widget_clip_rect(box);
+    assert(clip.x == 0 && clip.width == 100 && clip.y < -1000000 && clip.height > 2000000);
+    finish(&surface, root, &sheet);
+}
+
+/* A vertical list keeps wrapping its rows to the viewport although its x axis computes to
+   auto, and only a row wider than the viewport makes it scroll horizontally, as in CSS. */
+static void cross_axis_fills_viewport_test(void) {
+    wui_tk_css_sheet sheet = { 0 };
+    parse(&sheet,
+          ".list { overflow-y: auto; align-items: stretch; width: 120px; height: 80px; }"
+          ".wide { width: 300px; }");
+    wui_tk_widget *root = column(NULL);
+    wui_tk_widget *list = column("list");
+    assert(wui_tk_widget_add_child(root, list));
+    wui_tk_label *label = wui_tk_label_new(list, "one two three four five six seven eight nine ten");
+    assert(label);
+    probe rows[4];
+    for (int i = 0; i < 4; i++) {
+        probe_init(&rows[i], 50, 30);
+        assert(wui_tk_widget_add_child(list, &rows[i].widget));
+    }
+    wui_tk_surface surface = { 0 };
+    show(&surface, root, &sheet, wui_tk_vec2i_make(200, 200));
+    wui_tk_rect2i text = wui_tk_widget_bounds(wui_tk_label_widget(label));
+    assert(text.width == 120 && text.height > wui_tk_widget_cell_h(list));
+    assert(rows[0].widget.bounds.width == 120);
+    assert(wui_tk_widget_set_scroll_offset(list, wui_tk_vec2i_make(500, 0)) == WUI_TK_OK);
+    assert(vec_eq(wui_tk_widget_scroll_offset(list), 0, 0));
+    assert(scrollbar_parts(list) == 2);
+
+    /* A row wider than the viewport extends the horizontal scroll range. */
+    assert(wui_tk_widget_set_class(&rows[3].widget, "wide") == WUI_TK_OK);
+    wui_tk_surface_prepare(&surface);
+    assert(rows[3].widget.bounds.width == 300 && rows[0].widget.bounds.width == 120);
+    assert(wui_tk_widget_set_scroll_offset(list, wui_tk_vec2i_make(500, 0)) == WUI_TK_OK);
+    assert(vec_eq(wui_tk_widget_scroll_offset(list), 300 - 120, 0));
+    assert(rows[0].widget.bounds.x == -180);
+    assert(wheel(&surface, 10, 10, WUI_TK_POINTER_WHEEL_LEFT, -1.0f, 0u));
+    assert(wui_tk_widget_scroll_offset(list).x == 180 - 48);
+    finish(&surface, root, &sheet);
 }
 
 /* Scrolling a long list runs no measure pass, and wheel input refreshes hover for the
@@ -1032,7 +1159,9 @@ int main(void) {
     focus_reveal_test();
     virtual_content_test();
     damage_on_scroll_test();
-    hidden_and_clip_only_clip_test();
+    hidden_and_clip_test();
+    computed_overflow_test();
+    cross_axis_fills_viewport_test();
     scrolling_skips_measure_test();
     dropdown_follows_scroll_test();
     scrollview_unchanged_test();

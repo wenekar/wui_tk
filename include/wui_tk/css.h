@@ -579,10 +579,9 @@ static inline wui_tk_css_font_style wui_tk_css_font_style_or(
         : fallback;
 }
 
-/* Returns the specified CSS overflow-x value of style, or fallback when unset. A widget
- * scrolls an axis only when that axis is auto or scroll, and clips both axes to its padding
- * box when either axis is not visible. Unlike CSS, wui_tk does not compute a visible axis to
- * auto when the other axis scrolls. */
+/* Returns the specified CSS overflow-x value of style, or fallback when unset. wui_tk
+ * computes the value as CSS does: visible becomes auto and clip becomes hidden when
+ * overflow-y is hidden, scroll, or auto. */
 static inline wui_tk_css_overflow wui_tk_css_overflow_x_or(
     const wui_tk_css_style *style,
     wui_tk_css_overflow fallback) {
@@ -591,10 +590,9 @@ static inline wui_tk_css_overflow wui_tk_css_overflow_x_or(
         : fallback;
 }
 
-/* Returns the specified CSS overflow-y value of style, or fallback when unset. A widget
- * scrolls an axis only when that axis is auto or scroll, and clips both axes to its padding
- * box when either axis is not visible. Unlike CSS, wui_tk does not compute a visible axis to
- * auto when the other axis scrolls. */
+/* Returns the specified CSS overflow-y value of style, or fallback when unset. wui_tk
+ * computes the value as CSS does: visible becomes auto and clip becomes hidden when
+ * overflow-x is hidden, scroll, or auto. */
 static inline wui_tk_css_overflow wui_tk_css_overflow_y_or(
     const wui_tk_css_style *style,
     wui_tk_css_overflow fallback) {
