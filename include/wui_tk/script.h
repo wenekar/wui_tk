@@ -195,10 +195,13 @@ WUI_TK_EXPORT wui_tk_status wui_tk_script_runner_push_log(
  * resolving surface targets. Supported surface selectors are #style_id, .style_class,
  * @debug_key, /path, ~overlay/path, or a plain debug key, style ID, or accessible name; non-path
  * selectors search surface overlays top-down and then the surface root. Prepares surface layout
- * before reading widget bounds and rejects hidden, empty-bounds, or disabled targets. Invokes
- * optional host->on_event for each synthesized event and drains optional host->take_logs into
- * the runner log buffer. Passing a NULL surface runs coordinate-only, host-driven, and log
- * commands without widget dispatch.
+ * before reading widget bounds and rejects hidden, empty-bounds, or disabled targets. A pointer
+ * command scrolls its surface target into view through every scrolling ancestor before aiming
+ * at it; drag-target scrolls its destination into view after the press, and wait-target does
+ * not scroll. The runner does not scroll host-resolved targets. Invokes optional
+ * host->on_event for each synthesized event and drains optional host->take_logs into the runner
+ * log buffer. Passing a NULL surface runs coordinate-only, host-driven, and log commands without
+ * widget dispatch.
  * Returns WUI_TK_SCRIPT_RUNNING while commands or failure screenshots remain pending,
  * WUI_TK_SCRIPT_DONE once every command completes, or WUI_TK_SCRIPT_FAILED on invalid arguments,
  * timeout, or assertion failure. */

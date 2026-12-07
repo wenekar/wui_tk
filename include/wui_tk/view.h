@@ -55,7 +55,11 @@ struct wui_tk_cmd_palette;
  * Actions
  * --------------------------------------------------------------------------- */
 
-/* Retained widget action kinds emitted by interactive controls. */
+/* Retained widget action kinds emitted by interactive controls. A scroll container emits
+ * WUI_TK_ACTION_SCROLL when wheel input, scrollbar dragging or paging, or Page Up or Page
+ * Down moves its scroll offset; the action carries id 0, index 0, arg 0, and the new offset
+ * in pixels in pos (pos.x horizontal, pos.y vertical). wui_tk_widget_set_scroll_offset(),
+ * wui_tk_widget_scroll_into_view(), focus changes, and layout clamping do not emit it. */
 typedef enum wui_tk_action_kind {
     WUI_TK_ACTION_NONE = 0,
     WUI_TK_ACTION_ACTIVATE = 1,
@@ -63,6 +67,7 @@ typedef enum wui_tk_action_kind {
     WUI_TK_ACTION_HIGHLIGHT = 3,
     WUI_TK_ACTION_CLOSE = 4,
     WUI_TK_ACTION_MENU = 5,
+    WUI_TK_ACTION_SCROLL = 6,
     WUI_TK_ACTION_USER = 64
 } wui_tk_action_kind;
 
@@ -1043,6 +1048,14 @@ typedef struct wui_tk_widget_ops {
     bool width_sensitive;
     /* Releases widget-specific interaction state when the widget becomes disabled. */
     void (*cancel_interaction)(struct wui_tk_widget *widget);
+    /* Returns the size in pixels of content that the widget paints itself, measured from
+     * the top-left corner of its padding box, such as a timeline or a scrollback buffer.
+     * wui_tk calls it during layout of a scroll container (computed overflow hidden, scroll,
+     * or auto) and scrolls over the larger of this size and the children's extent. The widget reads
+     * wui_tk_widget_scroll_offset() in paint and paints the visible range itself, because
+     * wui_tk translates only its children. Invalidate layout with
+     * wui_tk_widget_invalidate_flags() when the returned size changes. */
+    wui_tk_vec2i (*content_size)(const struct wui_tk_widget *widget);
 } wui_tk_widget_ops;
 
 typedef enum wui_tk_style_channel {
@@ -1109,6 +1122,7 @@ typedef struct wui_tk_widget_impl {
     wui_tk_part_slot *part_slots;
     uint64_t deadline;
     size_t child_count;
+    struct wui_tk_widget_scroll *scroll;
     wui_tk_widget_style_anim style_anim;
 } wui_tk_widget_impl;
 
@@ -1238,7 +1252,41 @@ WUI_TK_EXPORT void wui_tk_widget_layout(struct wui_tk_widget *widget, wui_tk_rec
 WUI_TK_EXPORT void wui_tk_widget_place(struct wui_tk_widget *widget, wui_tk_rect2i bounds);
 WUI_TK_EXPORT void wui_tk_widget_place_child(struct wui_tk_widget *child, wui_tk_rect2i parent_bounds);
 
+/* Returns the widget rectangle in surface pixels from the latest layout, including the scroll
+ * offsets of its scrolling ancestors, or an empty rectangle for NULL. */
 WUI_TK_EXPORT wui_tk_rect2i wui_tk_widget_bounds(const struct wui_tk_widget *widget);
+
+/* Returns the scroll offset of widget in pixels; x grows as the view moves right and y as it
+ * moves down. A scroll container, a widget whose computed CSS overflow is hidden, scroll, or
+ * auto, moves its children by the negated offset on both axes; every other widget reports
+ * 0. As in CSS, visible computes to auto and clip to hidden when the other axis is hidden,
+ * scroll, or auto, and hidden scrolls only through this API and reveal. Until widget is
+ * styled on a surface, and while a restyle of widget is pending, its scrolling axes are
+ * unknown, so an offset requested through wui_tk_widget_set_scroll_offset() reads back
+ * unchanged until the next layout clamps it. Returns {0, 0} for NULL. */
+WUI_TK_EXPORT wui_tk_vec2i wui_tk_widget_scroll_offset(const struct wui_tk_widget *widget);
+
+/* Sets the scroll offset of widget in pixels, clamping each axis to [0, content size minus
+ * viewport size] from the latest layout, moves the children, and requests paint. Works on
+ * overflow: hidden, which the user cannot scroll; a widget that is not a scroll container
+ * stays at 0. A widget that has not been laid out, or whose layout is
+ * pending, keeps the requested offset until its next layout clamps it. Does not emit
+ * WUI_TK_ACTION_SCROLL. Call on the UI thread.
+ * Errors: WUI_TK_ERR_INVALID_ARG for a NULL or destroyed widget, and
+ * WUI_TK_ERR_OUT_OF_MEMORY when the scroll state cannot be allocated. */
+WUI_TK_EXPORT wui_tk_status wui_tk_widget_set_scroll_offset(
+    struct wui_tk_widget *widget,
+    wui_tk_vec2i offset);
+
+/* Scrolls every scroll container that contains widget, overflow: hidden included, by the
+ * smallest amount that reveals the widget, innermost ancestor first, as a focus change
+ * does. Takes effect at once when layout is
+ * current, and otherwise after the next layout of the surface; a later request replaces a
+ * pending one. Does not emit WUI_TK_ACTION_SCROLL. Call on the UI thread.
+ * Errors: WUI_TK_ERR_INVALID_ARG for a NULL or destroyed widget or a widget without a
+ * surface. */
+WUI_TK_EXPORT wui_tk_status wui_tk_widget_scroll_into_view(struct wui_tk_widget *widget);
+
 WUI_TK_EXPORT const wui_tk_css_style *wui_tk_widget_style(const struct wui_tk_widget *widget);
 WUI_TK_EXPORT wui_tk_str wui_tk_widget_text(const struct wui_tk_widget *widget);
 
@@ -1405,6 +1453,13 @@ typedef struct wui_tk_surface_impl {
     wui_tk_surface_post_entry *post;
     size_t post_count;
     size_t post_cap;
+    struct wui_tk_widget *scroll_hover;
+    struct wui_tk_widget *scroll_drag;
+    struct wui_tk_widget *reveal;
+    int32_t scroll_grab;
+    uint8_t scroll_hover_axis;
+    uint8_t scroll_drag_axis;
+    bool scroll_drag_thumb;
     bool key_text_kept;
     bool frame_requested;
     bool busy;

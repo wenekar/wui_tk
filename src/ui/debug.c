@@ -79,6 +79,9 @@ void wui_tk_debug_collect_parts(
         widget->ops->debug_parts) {
         widget->ops->debug_parts(widget, out);
     }
+    if (widget && !widget->impl.destroyed) {
+        wui_tk_scroll_debug_parts(widget, out);
+    }
 }
 
 const char *wui_tk_debug_type_name(const wui_tk_widget *widget) {
@@ -374,8 +377,8 @@ const wui_tk_widget *wui_tk_debug_widget_at(
         root->impl.pointer_transparent) {
         return NULL;
     }
-    if (!root->ops || !root->ops->clip_children ||
-        wui_tk_rect2i_contains(root->bounds, p)) {
+    if (!wui_tk_widget_clips(root) ||
+        wui_tk_rect2i_contains(wui_tk_widget_clip_rect(root), p)) {
         for (const wui_tk_widget *c = root->last_child; c; c = c->prev_sibling) {
             const wui_tk_widget *hit = wui_tk_debug_widget_at(c, p);
             if (hit) {
@@ -563,6 +566,10 @@ static void write_widget_head(
     wui_tk_json_obj_end(j);
     wui_tk_json_key(j, "measured");
     wui_tk_json_vec(j, w->measured_size);
+    if (wui_tk_widget_scroll_axes(w) != 0u) {
+        wui_tk_json_key(j, "scroll");
+        wui_tk_json_vec(j, wui_tk_widget_scroll_offset(w));
+    }
 
     wui_tk_json_key(j, "flags");
     wui_tk_json_arr_begin(j);

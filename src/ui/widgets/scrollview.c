@@ -549,6 +549,10 @@ static const wui_tk_widget_ops SCROLLVIEW_OPS = {
     .child_limit = 2u
 };
 
+bool wui_tk_widget_is_scrollview(const wui_tk_widget *widget) {
+    return widget && widget->ops == &SCROLLVIEW_OPS;
+}
+
 static void scrollview_ensure_init(wui_tk_scrollview *sv) {
     if (!sv || sv->widget.ops) {
         return;

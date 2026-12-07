@@ -619,6 +619,7 @@ ui_unit_tests = [
     ['wui_tk_ui_surface', 'ui/surface_test.c'],
     ['wui_tk_ui_style_context', 'ui/style_context_test.c'],
     ['wui_tk_ui_paint', 'ui/paint_test.c'],
+    ['wui_tk_ui_overflow', 'ui/overflow_test.c'],
     ['wui_tk_ui_transition', 'ui/transition_test.c'],
     ['wui_tk_ui_hover_damage', 'ui/hover_damage_test.c'],
     ['wui_tk_ui_typed_widgets', 'ui/typed_widgets_test.c'],
@@ -642,6 +643,7 @@ if system != 'windows'
         ['wui_tk_ui_part_handle', 'ui/part_handle_test.c'],
         ['wui_tk_ui_look_catalog', 'ui/look_catalog_test.c'],
         ['wui_tk_ui_view_oom', 'ui/view_oom_test.c'],
+        ['wui_tk_ui_overflow_alloc', 'ui/overflow_alloc_test.c'],
         ['wui_tk_ui_widgets_input_oom', 'ui/widgets/input_oom_test.c'],
     ]
 endif
@@ -651,7 +653,8 @@ foreach t : ui_unit_tests
         t[0],
         files(t[1]),
         # The allocator interposer must not fold its malloc and memset calls into itself.
-        c_args: test_assert_args + (t[0] == 'wui_tk_ui_view_oom' ? ['-fno-builtin-malloc'] : []),
+        c_args: test_assert_args + (t[0] in ['wui_tk_ui_view_oom', 'wui_tk_ui_overflow_alloc']
+            ? ['-fno-builtin-malloc'] : []),
         dependencies: [wui_tk_ui_dep, m_dep, dl_dep],
         override_options: ['werror=true'],
     )

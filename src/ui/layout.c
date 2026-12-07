@@ -11,6 +11,8 @@
 
 #define LAYOUT_EPSILON 0.01f
 #define LAYOUT_INLINE_CAP 64u
+/* Available extent that the children of a scroll container receive on a scrolling axis. */
+#define LAYOUT_UNBOUNDED ((float)INT32_MAX)
 
 typedef enum flex_kind {
     FLEX_FIXED = 0,
@@ -41,6 +43,7 @@ typedef struct layout_node {
     size_t child_count;
     bool container;
     bool out_of_flow;
+    uint8_t scroll_axes;
 } layout_node;
 
 typedef struct layout_pass {
@@ -235,8 +238,13 @@ static flex_axis axis_sizing(
         return axis_weighted(axis_fixed((float)fixed), style);
     }
     flex_axis out = { 0 };
-    out.min = wui_tk_css_value_resolve(min_v, basis, 0.0f, scale);
-    float max_lim = wui_tk_css_value_resolve(max_v, basis, (float)INT32_MAX, scale);
+    /* A percentage of the unbounded extent inside a scroll container is indefinite, so
+       it behaves as auto, as a percentage of an auto-sized CSS box does. */
+    bool definite = basis < 1e9f;
+    out.min = (definite || min_v.unit != WUI_TK_CSS_UNIT_PERCENT)
+        ? wui_tk_css_value_resolve(min_v, basis, 0.0f, scale) : 0.0f;
+    float max_lim = (definite || max_v.unit != WUI_TK_CSS_UNIT_PERCENT)
+        ? wui_tk_css_value_resolve(max_v, basis, (float)INT32_MAX, scale) : (float)INT32_MAX;
     out.min = fmaxf(0.0f, out.min);
     out.max = fmaxf(out.min, max_lim);
     out = axis_weighted(out, style);
@@ -250,6 +258,10 @@ static flex_axis axis_sizing(
     if (val.unit == WUI_TK_CSS_UNIT_PERCENT && placing) {
         out.kind = FLEX_PERCENT;
         out.value = fminf(1.0f, fmaxf(0.0f, val.val / 100.0f));
+        return out;
+    }
+    if (val.unit == WUI_TK_CSS_UNIT_PERCENT && !definite) {
+        out.kind = FLEX_FIT;
         return out;
     }
     if (val.unit != WUI_TK_CSS_UNIT_AUTO &&
@@ -385,6 +397,7 @@ static void place_flow_line(
     size_t count,
     const float content[2],
     const float inner[2],
+    const float basis[2],
     int main,
     int cross,
     float cross_pos,
@@ -397,9 +410,9 @@ static void place_flow_line(
         wui_tk_css_align align = child_align(child->widget, (wui_tk_css_align)p.align);
         bool stretch = align == WUI_TK_CSS_ALIGN_STRETCH;
         for (int axis = 0; axis < 2; axis++) {
-            float percent_basis = flow_percent_basis(child, axis, inner, axis == main ? gaps : 0.0f);
+            float percent_basis = flow_percent_basis(child, axis, basis, axis == main ? gaps : 0.0f);
             child->axis[axis] = axis_sizing(
-                child->widget, axis, inner[axis], axis == cross && stretch, true);
+                child->widget, axis, basis[axis], axis == cross && stretch, true);
             if (child->axis[axis].kind == FLEX_PERCENT) {
                 float sz = child->axis[axis].value * percent_basis;
                 child->size[axis] = fminf(child->axis[axis].max, fmaxf(child->axis[axis].min, sz));
@@ -488,6 +501,7 @@ static void place_flow_wrapped(
     layout_node *node,
     const float content[2],
     const float inner[2],
+    const float basis[2],
     int main,
     int cross) {
     wui_tk_box_params p = node->params;
@@ -500,20 +514,20 @@ static void place_flow_wrapped(
     for (size_t i = 0u; i < node->child_count; i++) {
         layout_node *child = &pass->nodes[node->first_child + i];
         float child_main =
-            flow_hypothetical(child, main, inner[main],
-                              flow_percent_basis(child, main, inner, 0.0f), true) +
+            flow_hypothetical(child, main, basis[main],
+                              flow_percent_basis(child, main, basis, 0.0f), true) +
             margin_start(&child->margin, main) +
             margin_end(&child->margin, main);
         float child_cross =
-            flow_hypothetical(child, cross, inner[cross],
-                              flow_percent_basis(child, cross, inner, 0.0f), true) +
+            flow_hypothetical(child, cross, basis[cross],
+                              flow_percent_basis(child, cross, basis, 0.0f), true) +
             margin_start(&child->margin, cross) +
             margin_end(&child->margin, cross);
         if (line_count > 0u &&
             extent + (float)p.gap + child_main > inner[main] + LAYOUT_EPSILON) {
             float line_pos = reverse ? cross_cursor - line_cross : cross_cursor;
             place_flow_line(pass, node, node->first_child + first, line_count,
-                            content, inner, main, cross, line_pos, line_cross);
+                            content, inner, basis, main, cross, line_pos, line_cross);
             cross_cursor += reverse ? -(line_cross + (float)p.gap) : (line_cross + (float)p.gap);
             first = i;
             line_count = 0u;
@@ -527,28 +541,89 @@ static void place_flow_wrapped(
     if (line_count > 0u) {
         float line_pos = reverse ? cross_cursor - line_cross : cross_cursor;
         place_flow_line(pass, node, node->first_child + first, line_count,
-                        content, inner, main, cross, line_pos, line_cross);
+                        content, inner, basis, main, cross, line_pos, line_cross);
     }
 }
 
-static void place_flow_children(layout_pass *pass, layout_node *node) {
+/* Returns the scrolling axes on which the children of a scroll container keep their natural
+   size instead of shrinking to the viewport: the main axis of a row or column and the
+   vertical axis of a stack. CSS flex items do not shrink below their content on the main
+   axis, and a block box grows downward with its content. On the other axis children receive
+   the viewport extent, as a CSS box gives its children the width of its content box, so
+   rows wrap to the viewport and only content that cannot fit extends the scroll range. */
+static uint8_t scroll_growth_axes(const layout_node *node) {
+    uint8_t growth = node->params.direction == WUI_TK_BOX_ROW
+        ? WUI_TK_SCROLL_AXIS_X : WUI_TK_SCROLL_AXIS_Y;
+    return (uint8_t)(node->scroll_axes & growth);
+}
+
+/* Computes the content origin, the content extent (inner) that children fill, and the
+   percentage basis of a container. On a scrolling growth axis, inner grows to the content
+   size; on the other scrolling axis children fill the viewport and the content that does not
+   fit extends the scroll range. Content moves by the scroll offset on both axes, while basis
+   keeps the viewport extent as CSS does. */
+static void content_box(
+    layout_pass *pass,
+    const layout_node *node,
+    float content[2],
+    float inner[2],
+    float basis[2]) {
+    wui_tk_box_params p = node->params;
+    content[0] = node->pos[0] + (float)p.padding.left;
+    content[1] = node->pos[1] + (float)p.padding.top;
+    basis[0] = inner[0] = node->size[0] - (float)(p.padding.left + p.padding.right);
+    basis[1] = inner[1] = node->size[1] - (float)(p.padding.top + p.padding.bottom);
+    wui_tk_widget *widget = node->widget;
+    if (!node->scroll_axes) {
+        if (pass->applying && widget->impl.scroll) {
+            (void)wui_tk_scroll_layout_offset(widget, 0u, wui_tk_vec2i_make(0, 0), true);
+        }
+        return;
+    }
+    wui_tk_vec2i virtual_size = (widget->ops && widget->ops->content_size)
+        ? widget->ops->content_size(widget) : wui_tk_vec2i_make(0, 0);
+    wui_tk_insets2i border = wui_tk_css_border_insets(&widget->style, &widget->style_scale);
+    float extent[2] = {
+        fmaxf(fmaxf(node->size[0], node->natural[0]),
+              (float)virtual_size.x + (float)(border.left + border.right)),
+        fmaxf(fmaxf(node->size[1], node->natural[1]),
+              (float)virtual_size.y + (float)(border.top + border.bottom))
+    };
+    uint8_t growth = scroll_growth_axes(node);
+    wui_tk_vec2i max = wui_tk_vec2i_make(0, 0);
+    if ((node->scroll_axes & WUI_TK_SCROLL_AXIS_X) != 0u) {
+        if ((growth & WUI_TK_SCROLL_AXIS_X) != 0u) {
+            inner[0] = extent[0] - (float)(p.padding.left + p.padding.right);
+        }
+        max.x = round_edge(extent[0] - node->size[0]);
+    }
+    if ((node->scroll_axes & WUI_TK_SCROLL_AXIS_Y) != 0u) {
+        if ((growth & WUI_TK_SCROLL_AXIS_Y) != 0u) {
+            inner[1] = extent[1] - (float)(p.padding.top + p.padding.bottom);
+        }
+        max.y = round_edge(extent[1] - node->size[1]);
+    }
+    wui_tk_vec2i offset = wui_tk_scroll_layout_offset(
+        widget, node->scroll_axes, max, pass->applying);
+    content[0] -= (float)offset.x;
+    content[1] -= (float)offset.y;
+}
+
+static void place_flow_children(
+    layout_pass *pass,
+    layout_node *node,
+    const float content[2],
+    const float inner[2],
+    const float basis[2]) {
     wui_tk_box_params p = node->params;
     int main = p.direction == WUI_TK_BOX_COLUMN ? 1 : 0;
     int cross = 1 - main;
-    float content[2] = {
-        node->pos[0] + (float)p.padding.left,
-        node->pos[1] + (float)p.padding.top
-    };
-    float inner[2] = {
-        node->size[0] - (float)(p.padding.left + p.padding.right),
-        node->size[1] - (float)(p.padding.top + p.padding.bottom)
-    };
     if (p.wrap == WUI_TK_CSS_WRAP_NONE) {
         place_flow_line(pass, node, node->first_child, node->child_count,
-                        content, inner, main, cross, content[cross], inner[cross]);
+                        content, inner, basis, main, cross, content[cross], inner[cross]);
         return;
     }
-    place_flow_wrapped(pass, node, content, inner, main, cross);
+    place_flow_wrapped(pass, node, content, inner, basis, main, cross);
 }
 
 static float stack_child_size(
@@ -572,16 +647,13 @@ static float stack_child_size(
     return stretch ? axis_stretch(axis, fill) : size;
 }
 
-static void place_stack_children(layout_pass *pass, layout_node *node) {
+static void place_stack_children(
+    layout_pass *pass,
+    layout_node *node,
+    const float content[2],
+    const float inner[2],
+    const float basis[2]) {
     wui_tk_box_params p = node->params;
-    float content[2] = {
-        node->pos[0] + (float)p.padding.left,
-        node->pos[1] + (float)p.padding.top
-    };
-    float inner[2] = {
-        node->size[0] - (float)(p.padding.left + p.padding.right),
-        node->size[1] - (float)(p.padding.top + p.padding.bottom)
-    };
     bool plain = !wui_tk_widget_is_box(node->widget);
     for (size_t i = 0u; i < node->child_count; i++) {
         size_t index = node->first_child + i;
@@ -600,8 +672,9 @@ static void place_stack_children(layout_pass *pass, layout_node *node) {
             float start = margin_start(&child->margin, axis);
             float end = margin_end(&child->margin, axis);
             float fill = fmaxf(0.0f, inner[axis] - start - end);
-            flex_axis rule = axis_sizing(child->widget, axis, inner[axis], stretch, true);
-            size[axis] = stack_child_size(&rule, fill, fill, child->natural[axis], plain, stretch);
+            float percent = fmaxf(0.0f, basis[axis] - start - end);
+            flex_axis rule = axis_sizing(child->widget, axis, basis[axis], stretch, true);
+            size[axis] = stack_child_size(&rule, percent, fill, child->natural[axis], plain, stretch);
             float free_space = inner[axis] - start - end - size[axis];
             pos[axis] += start;
             if (align == WUI_TK_CSS_ALIGN_CENTER) {
@@ -637,13 +710,17 @@ static void place_node(
         widget->layout_bounds = wui_tk_rect2f_make(pos[0], pos[1], size[0], size[1]);
         widget->impl.invalidation &= (uint8_t)~WUI_TK_WIDGET_INVALIDATE_LAYOUT;
     }
+    float content[2];
+    float inner[2];
+    float basis[2];
+    content_box(pass, node, content, inner, basis);
     if (node->child_count == 0u) {
         return;
     }
     if (node->params.direction == WUI_TK_BOX_STACK) {
-        place_stack_children(pass, node);
+        place_stack_children(pass, node, content, inner, basis);
     } else {
-        place_flow_children(pass, node);
+        place_flow_children(pass, node, content, inner, basis);
     }
 }
 
@@ -743,6 +820,7 @@ static void collect_node(
     }
     wui_tk_vec2i basis = wui_tk_vec2i_make(round_edge(available[0]), round_edge(available[1]));
     node->params = node_params(widget, basis);
+    node->scroll_axes = wui_tk_widget_scroll_axes(widget);
     content_extent(&node->params, available, node->inner);
     bool stack = node->params.direction == WUI_TK_BOX_STACK;
     size_t count = 0u;
@@ -761,6 +839,7 @@ static void collect_node(
     node->child_count = count;
 
     float inner[2] = { node->inner[0], node->inner[1] };
+    uint8_t growth_axes = scroll_growth_axes(node);
     size_t slot = first;
     for (wui_tk_widget *child = widget->first_child; child; child = child->next_sibling) {
         if (child->impl.hidden) {
@@ -772,6 +851,12 @@ static void collect_node(
             fmaxf(0.0f, inner[0] - (float)(entry->margin.left + entry->margin.right)),
             fmaxf(0.0f, inner[1] - (float)(entry->margin.top + entry->margin.bottom))
         };
+        if ((growth_axes & WUI_TK_SCROLL_AXIS_X) != 0u) {
+            child_available[0] = LAYOUT_UNBOUNDED;
+        }
+        if ((growth_axes & WUI_TK_SCROLL_AXIS_Y) != 0u) {
+            child_available[1] = LAYOUT_UNBOUNDED;
+        }
         bool child_container = !stack && is_layout_container(child, false);
         collect_node(pass, slot, child, child_available, child_container);
         if (pass->failed) {

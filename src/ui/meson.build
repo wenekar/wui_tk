@@ -26,6 +26,7 @@ ui_sources = files(
     'look.c',
     'paint.c',
     'script.c',
+    'scroll.c',
     'style_context.c',
     'surface.c',
     'text.c',

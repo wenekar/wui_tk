@@ -730,6 +730,16 @@ static void step_without_wrap(wui_tk_list *l, int32_t dir) {
     }
 }
 
+/* Row widgets are internal, so the list reveals the selected row itself: an application
+   cannot pass a row to wui_tk_widget_scroll_into_view(). A selection-change action handler
+   can destroy the list or replace its items, hence the checks after the selection moved. */
+static void reveal_selected(wui_tk_list *l) {
+    int32_t index = l->state.selected;
+    if (!wui_tk_widget_is_destroyed(&l->widget) && index >= 0 && index < l->state.n) {
+        (void)wui_tk_widget_scroll_into_view(&l->state.rows[index].widget);
+    }
+}
+
 static bool list_key(wui_tk_list *l, const wui_tk_key_event *key) {
     switch (key->key) {
     case WUI_TK_UI_KEY_UP:
@@ -742,10 +752,12 @@ static bool list_key(wui_tk_list *l, const wui_tk_key_event *key) {
         } else {
             wui_tk_list_step(l, key->key == WUI_TK_UI_KEY_DOWN ? 1 : -1);
         }
+        reveal_selected(l);
         return true;
     case WUI_TK_UI_KEY_HOME:
     case WUI_TK_UI_KEY_END:
         wui_tk_list_select_edge(l, key->key == WUI_TK_UI_KEY_HOME ? 1 : -1);
+        reveal_selected(l);
         return true;
     case WUI_TK_UI_KEY_ENTER: {
         if (key->action != WUI_TK_UI_KEY_PRESS) {

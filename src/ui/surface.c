@@ -290,6 +290,9 @@ static void clear_surface_refs(wui_tk_surface *surface) {
     surface->impl.context_target = NULL;
     surface->impl.last_press_widget = NULL;
     surface->impl.last_press_button = 0u;
+    surface->impl.scroll_hover = NULL;
+    surface->impl.scroll_drag = NULL;
+    surface->impl.reveal = NULL;
 }
 
 bool wui_tk_surface_remove_overlay(wui_tk_surface *surface, wui_tk_widget *overlay) {
@@ -527,6 +530,7 @@ static void prepare(wui_tk_surface *surface) {
         return;
     }
     measure_and_layout(surface);
+    wui_tk_scroll_flush_reveal(surface);
     animate_styles(surface);
     wui_tk_surface_sync_modal(surface);
 }
@@ -735,6 +739,7 @@ static bool destroying(const wui_tk_widget *widget, const wui_tk_widget *subtree
 void wui_tk_surface_forget(wui_tk_surface *surface, wui_tk_widget *subtree) {
     wui_tk_widget_storage_enter();
     drop_overlays_in(surface, subtree);
+    wui_tk_scroll_forget(surface, subtree);
     wui_tk_widget *captured = surface->impl.captured;
     if (captured && wui_tk_widget_is_ancestor(subtree, captured)) {
         wui_tk_surface_cancel_capture(surface);
@@ -1014,6 +1019,32 @@ wui_tk_widget *wui_tk_surface_hit_test(wui_tk_surface *surface, wui_tk_vec2i pos
     return surface->impl.root ? wui_tk_widget_hit_test_tree(surface->impl.root, pos) : NULL;
 }
 
+static wui_tk_widget *hit_test_bar(wui_tk_surface *surface, wui_tk_vec2i pos, wui_tk_scroll_hit *bar) {
+    *bar = (wui_tk_scroll_hit){ 0 };
+    for (size_t i = surface->impl.overlay_count; i > 0u; i--) {
+        wui_tk_widget *overlay = surface->impl.overlays[i - 1u];
+        if (!overlay_live(overlay)) {
+            continue;
+        }
+        wui_tk_widget *hit = wui_tk_widget_hit_test_ex(overlay, pos, bar);
+        if (hit) {
+            return hit;
+        }
+    }
+    return surface->impl.root ? wui_tk_widget_hit_test_ex(surface->impl.root, pos, bar) : NULL;
+}
+
+static wui_tk_widget *deepest_at(wui_tk_surface *surface, wui_tk_vec2i pos) {
+    for (size_t i = surface->impl.overlay_count; i > 0u; i--) {
+        wui_tk_widget *overlay = surface->impl.overlays[i - 1u];
+        wui_tk_widget *hit = overlay_live(overlay) ? wui_tk_widget_deepest_at(overlay, pos) : NULL;
+        if (hit) {
+            return hit;
+        }
+    }
+    return surface->impl.root ? wui_tk_widget_deepest_at(surface->impl.root, pos) : NULL;
+}
+
 wui_tk_widget *wui_tk_surface_drop_target(wui_tk_surface *surface, wui_tk_vec2i pos) {
     wui_tk_widget *hit = wui_tk_surface_hit_test(surface, pos);
     wui_tk_widget *modal = hit ? surface_modal(surface) : NULL;
@@ -1121,6 +1152,31 @@ static bool event_resets_click_chain(const wui_tk_ui_event *event) {
     }
 }
 
+/* Scrolls for a wheel event that no widget consumed, starting at the scrollbar under the
+   pointer or at the deepest widget there, and never past an open modal. */
+static bool scroll_wheel(wui_tk_surface *surface, const wui_tk_pointer_event *pe, wui_tk_widget *start) {
+    start = start ? start : deepest_at(surface, pe->pos);
+    wui_tk_widget *modal = surface_modal(surface);
+    return start && !wui_tk_widget_stale(surface, start) &&
+           (!modal || wui_tk_widget_is_ancestor(modal, start)) &&
+           wui_tk_scroll_wheel(start, modal, pe);
+}
+
+static bool dispatch_pointer(wui_tk_surface *surface, const wui_tk_ui_event *event);
+
+/* Content moved under a resting pointer, so a motion at the same position updates hover
+   state the way the web does after a scroll. */
+static void refresh_hover(wui_tk_surface *surface, const wui_tk_ui_event *event) {
+    wui_tk_ui_event motion = *event;
+    motion.data.pointer = (wui_tk_pointer_event){
+        .pos = event->data.pointer.pos,
+        .kind = WUI_TK_POINTER_MOTION,
+        .mods = event->data.pointer.mods,
+        .device = event->data.pointer.device,
+    };
+    (void)dispatch_pointer(surface, &motion);
+}
+
 static bool dispatch_pointer(wui_tk_surface *surface, const wui_tk_ui_event *event) {
     const wui_tk_pointer_event *pe = &event->data.pointer;
     if (pe->kind != WUI_TK_POINTER_LEAVE) {
@@ -1129,11 +1185,25 @@ static bool dispatch_pointer(wui_tk_surface *surface, const wui_tk_ui_event *eve
     if (pe->kind == WUI_TK_POINTER_PRESS) {
         set_pointer_modality(surface, true);
     }
+    if (wui_tk_scroll_drag_event(surface, pe)) {
+        return true;
+    }
+    wui_tk_scroll_hit bar = { 0 };
     wui_tk_widget *target = surface->impl.captured
         ? surface->impl.captured
-        : wui_tk_surface_hit_test(surface, pe->pos);
+        : hit_test_bar(surface, pe->pos, &bar);
     if (pe->kind == WUI_TK_POINTER_LEAVE) {
         target = NULL;
+        bar.widget = NULL;
+    }
+    if (!surface->impl.captured &&
+        (pe->kind == WUI_TK_POINTER_MOTION || pe->kind == WUI_TK_POINTER_LEAVE)) {
+        wui_tk_scroll_set_hover(surface, bar.widget ? &bar : NULL);
+    }
+    if (bar.widget && pe->kind == WUI_TK_POINTER_PRESS && pe->button == 0u) {
+        clear_last_press(surface);
+        wui_tk_scroll_bar_press(surface, &bar, pe->pos);
+        return true;
     }
     if (pe->kind == WUI_TK_POINTER_PRESS && pe->button == 0u &&
         !surface->impl.modal && !is_interactive_widget(target)) {
@@ -1183,6 +1253,11 @@ static bool dispatch_pointer(wui_tk_surface *surface, const wui_tk_ui_event *eve
     if (pe->kind == WUI_TK_POINTER_PRESS && !handled) {
         surface->impl.last_press_widget = NULL;
         surface->impl.last_press_button = pe->button;
+    }
+    if (pe->kind == WUI_TK_POINTER_SCROLL && !handled &&
+        scroll_wheel(surface, pe, bar.widget)) {
+        handled = true;
+        refresh_hover(surface, event);
     }
     if (hover_changed) {
         /* Sync only surface->impl.hovered (cleared by forget() if destroyed or
@@ -1279,6 +1354,15 @@ static bool dispatch_keyboard(wui_tk_surface *surface, const wui_tk_ui_event *ev
         return false;
     }
     const wui_tk_key_event *key = &event->data.key;
+    int page = (key->key == WUI_TK_UI_KEY_PAGE_UP || key->key == WUI_TK_UI_KEY_KP_PAGE_UP) ? -1
+             : (key->key == WUI_TK_UI_KEY_PAGE_DOWN || key->key == WUI_TK_UI_KEY_KP_PAGE_DOWN) ? 1
+             : 0;
+    if (page != 0 && key->action != WUI_TK_UI_KEY_RELEASE &&
+        (key->mods & (WUI_TK_UI_MOD_ALT | WUI_TK_UI_MOD_CTRL | WUI_TK_UI_MOD_SUPER)) == 0u &&
+        target && !wui_tk_widget_stale(surface, target) &&
+        wui_tk_scroll_page(target, surface->impl.modal, page)) {
+        return true;
+    }
     if (key->key != WUI_TK_UI_KEY_TAB || key->action == WUI_TK_UI_KEY_RELEASE ||
         (key->mods & (WUI_TK_UI_MOD_ALT | WUI_TK_UI_MOD_CTRL | WUI_TK_UI_MOD_SUPER)) != 0u) {
         return false;
@@ -1445,11 +1529,7 @@ void wui_tk_surface_focus(wui_tk_surface *surface, wui_tk_widget *widget) {
         wui_tk_surface_sync_pseudo_chain(surface, surface->impl.focused);
     }
     if (widget && surface->impl.focused == widget) {
-        for (wui_tk_widget *parent = widget->parent; parent; parent = parent->parent) {
-            if (parent->ops && parent->ops->reveal) {
-                parent->ops->reveal(parent, widget);
-            }
-        }
+        wui_tk_scroll_request_reveal(surface, widget);
     }
     wui_tk_widget_storage_leave();
 }

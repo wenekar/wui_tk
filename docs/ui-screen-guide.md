@@ -159,7 +159,16 @@ Set the screen font with CSS on the root widget class. The font properties inher
 
 The YASL host attaches the host font session (`wui_tk_yasl_host_set_fonts()`) to every window and popup menu surface and starts a font frame before building each UI frame, so screen text renders proportionally without further setup; a fontless host keeps cell-metric text. `wui_tk_app_run()` attaches its session the same way. An application that drives a `wui_tk_surface` from its own event loop attaches a session with `wui_tk_surface_set_fonts()` and follows the per-frame order in [Text and fonts](ui-library-state.md#text-and-fonts).
 
-See [Flex layout](ui-library-state.md#flex-layout) for sizing, wrapping, alignment, and spacing rules. Parse stylesheets with `wui_tk_css_parse_with_diagnostics()` to receive diagnostics for unknown properties, invalid values, syntax errors, and unsupported selectors via `wui_tk_css_diagnostic_fn`; `wui_tk_css_parse()` ignores non-fatal diagnostics while still returning `WUI_TK_ERR_VALIDATION` when validation errors occur.
+See [Flex layout](ui-library-state.md#flex-layout) for sizing, wrapping, alignment, and spacing rules.
+
+Make any container scroll with CSS instead of a scroll-view widget. A column that grows to the window height and scrolls its rows vertically needs one rule; the toolkit clamps the offset, paints overlay scrollbars, and handles the wheel, scrollbar dragging, Page Up and Page Down, and focus reveal:
+
+```css
+.results { flex-direction: column; height: grow; overflow-y: auto; }
+.results .scrollbar-thumb { background: var(--accent); }
+```
+
+As in CSS, the x axis of that list computes to `auto`: its rows wrap and stretch to the list's width, and the list scrolls horizontally only when a row cannot fit, such as a row with a fixed width wider than the list. Use `overflow: hidden` for a box that clips and that only the application and focus reveal scroll, and `overflow: clip` for a box that never scrolls. Read or set the offset with `wui_tk_widget_scroll_offset()` and `wui_tk_widget_set_scroll_offset()`, reveal a row with `wui_tk_widget_scroll_into_view()`, and handle `WUI_TK_ACTION_SCROLL` in an action handler to follow user scrolling. See [Scrolling](ui-library-state.md#scrolling) for the scrollbar parts, input rules, and the virtual-content hook for widgets that paint their own long content. Parse stylesheets with `wui_tk_css_parse_with_diagnostics()` to receive diagnostics for unknown properties, invalid values, syntax errors, and unsupported selectors via `wui_tk_css_diagnostic_fn`; `wui_tk_css_parse()` ignores non-fatal diagnostics while still returning `WUI_TK_ERR_VALIDATION` when validation errors occur.
 
 To inspect a live YASL host application, start the inspector server in host code with `wui_tk_yasl_debug_server_start(loop, host, socket_path)` (`wui_tk/host_yasl_inspector.h`), or evaluate inspector commands in-process with `wui_tk_yasl_debug_eval()`. Consumer applications such as `wsap_term` expose this socket via a CLI flag and helper script:
 
@@ -178,7 +187,7 @@ wsap-debug lint -w N
 wsap-debug screenshot -w N ./example.png
 ```
 
-`tree` reports widget bounds, flags, and pending invalidation. `widget` reports resolved CSS styles and `debug_parts` sub-regions. Run `lint` on every modified screen and confirm zero findings before finishing. Consumers such as `wsap_term` also document headless inspection, input injection, and scene capture workflows built on `wui_tk/host_yasl_inspector.h`.
+`tree` reports widget bounds, flags, pending invalidation, and the scroll offset of scroll containers. `widget` reports resolved CSS styles and `debug_parts` sub-regions, including the `scrollbar` and `scrollbar-thumb` parts of a scroll container. Run `lint` on every modified screen and confirm zero findings before finishing. Consumers such as `wsap_term` also document headless inspection, input injection, and scene capture workflows built on `wui_tk/host_yasl_inspector.h`.
 
 ## Custom widgets in a view
 
