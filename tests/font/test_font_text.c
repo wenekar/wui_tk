@@ -890,12 +890,18 @@ static void test_dpr_conversion(void) {
     const char *text = "Device pixel ratio 123";
     const char *family = "sans-serif";
 
+    /* Shaped advances do not depend on the ratio, so widths and caret positions scale with the
+     * size. The built-in 5x7 font snaps its cell width to the device pixels of the style's
+     * ratio, so a fontless platform skips the checks that compare them across ratios. */
+    const bool shaped = session_family_count(s) > 0u;
     float w1 = style_width(s, family, 13.0f, 1.0f, text);
     float w2 = style_width(s, family, 26.0f, 2.0f, text);
     float w15 = style_width(s, family, 19.5f, 1.5f, text);
-    assert(w1 > 0.0f);
-    assert(approx_eq(w2, 2.0f * w1, 0.5f));
-    assert(approx_eq(w15, 1.5f * w1, 0.5f));
+    assert(w1 > 0.0f && w2 > 0.0f && w15 > 0.0f);
+    if (shaped) {
+        assert(approx_eq(w2, 2.0f * w1, 0.5f));
+        assert(approx_eq(w15, 1.5f * w1, 0.5f));
+    }
     assert(wui_tk_font_system_get_dpr(sys) == 1.0f);
 
     wui_tk_font_text_style s1 = { .family = family, .size_px = 13.0f, .device_pixel_ratio = 1.0f };
@@ -912,21 +918,20 @@ static void test_dpr_conversion(void) {
     assert(approx_eq(m2.ascent_px, 2.0f * m1.ascent_px, 1.0f));
     assert(wui_tk_font_system_get_dpr(sys) == 1.0f);
 
-    /* With the frames at 2x, physical results stay within rounding of the 1x results, and
-     * caret queries scale the same way. */
+    /* With the frames at 2x, a style measures the same width as with the frames at 1x,
+     * because measurement uses the style's ratio. The 5x7 font follows the same rule, so
+     * this check also runs on a fontless platform. */
     wui_tk_font_begin_frame(s, 2.0f);
     assert(wui_tk_font_system_get_dpr(sys) == 2.0f);
-    float w2b = style_width(s, family, 26.0f, 2.0f, text);
-    if (session_family_count(s) > 0u) {
-        /* Shaped advances do not depend on the ratio; the built-in 5x7 font snaps its cell
-         * width to device pixels, so a fontless platform skips this check. */
-        assert(approx_eq(w2b, w2, 1.0f));
-    }
+    assert(style_width(s, family, 26.0f, 2.0f, text) == w2);
     float x1 = 0.0f;
     float x2 = 0.0f;
     assert(wui_tk_font_get_caret_x(s, &s1, wui_tk_cstr(text), 6u, &x1) == WUI_TK_OK);
     assert(wui_tk_font_get_caret_x(s, &s2, wui_tk_cstr(text), 6u, &x2) == WUI_TK_OK);
-    assert(x1 > 0.0f && approx_eq(x2, 2.0f * x1, 0.5f));
+    assert(x1 > 0.0f && x2 > 0.0f);
+    if (shaped) {
+        assert(approx_eq(x2, 2.0f * x1, 0.5f));
+    }
     size_t off = 0u;
     assert(wui_tk_font_hit_test_text(s, &s2, wui_tk_cstr(text), x2 + 0.1f, &off, NULL) == WUI_TK_OK);
     assert(off == 6u);
