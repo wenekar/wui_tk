@@ -651,9 +651,7 @@ static bool can_move(const wui_tk_widget *widget, int axis, float direction) {
 }
 
 static float wheel_step(const wui_tk_widget *widget) {
-    float cell = (float)wui_tk_widget_cell_h(widget);
-    float line = wui_tk_css_line_height(&widget->style, &widget->style_scale, cell);
-    return WHEEL_LINE_HEIGHTS * (isfinite(line) && line >= 1.0f ? line : cell);
+    return WHEEL_LINE_HEIGHTS * (float)wui_tk_widget_line_height(widget);
 }
 
 static float wheel_lines(const wui_tk_pointer_event *pointer) {

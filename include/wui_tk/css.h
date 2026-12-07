@@ -70,7 +70,11 @@ typedef enum wui_tk_css_flex_wrap {
     WUI_TK_CSS_WRAP_REVERSE = 2
 } wui_tk_css_flex_wrap;
 
-/* Unit discriminant for CSS lengths and sizing keywords. */
+/* Unit discriminant for CSS lengths, sizing keywords, and unitless numbers.
+ * WUI_TK_CSS_UNIT_NONE marks a missing or invalid value. WUI_TK_CSS_UNIT_NUMBER marks a
+ * unitless number in val: the parser produces it for a unitless line-height, which is a
+ * factor of the font size, and length resolution (wui_tk_css_value_resolve()) treats it
+ * like WUI_TK_CSS_UNIT_AUTO. */
 typedef enum wui_tk_css_unit {
     WUI_TK_CSS_UNIT_AUTO = 0,
     WUI_TK_CSS_UNIT_PX = 1,
@@ -79,7 +83,8 @@ typedef enum wui_tk_css_unit {
     WUI_TK_CSS_UNIT_REM = 4,
     WUI_TK_CSS_UNIT_CH = 5,
     WUI_TK_CSS_UNIT_NONE = 6,
-    WUI_TK_CSS_UNIT_GROW = 7
+    WUI_TK_CSS_UNIT_GROW = 7,
+    WUI_TK_CSS_UNIT_NUMBER = 8
 } wui_tk_css_unit;
 
 /* Pseudo-class bit flags tested during CSS selector matching. A selector
@@ -550,29 +555,36 @@ static inline wui_tk_insets2i wui_tk_css_border_insets(
     return out;
 }
 
-/* Resolves font-size in pixels or returns fallback when unset. */
-static inline float wui_tk_css_font_size(
+/* Resolves the font-size of style to physical pixels as retained widget text does, or returns
+ * fallback when style is NULL or does not set font-size. Pass the font size of the parent
+ * element as fallback: em and percentage sizes scale fallback, rem sizes scale the font size
+ * of scale (wui_tk_css_scale_ctx.font_size, or WUI_TK_CSS_DEFAULT_FONT_SIZE logical pixels at
+ * dpi_scale when that field is 0 or less), and px and ch sizes resolve like other lengths.
+ * A size that is 0 or less or not finite returns fallback, and other sizes are clamped to
+ * [1, WUI_TK_SCENE_TEXT_MAX_SIZE_PX]. When a widget or one of its ancestors sets font-size,
+ * the widget style from wui_tk_widget_resolved_style() contains the computed font-size in
+ * px, rem, or ch, and the result at wui_tk_widget.style_scale equals the font size of the
+ * widget's proportional text; otherwise that text uses the font size of the scale context. */
+WUI_TK_EXPORT float wui_tk_css_font_size(
     const wui_tk_css_style *style,
     const wui_tk_css_scale_ctx *scale,
-    float fallback) {
-    return (style && (style->has_flags & WUI_TK_CSS_HAS_FONT_SIZE) != 0u)
-        ? wui_tk_css_value_resolve(style->font_size, 0.0f, fallback, scale)
-        : fallback;
-}
+    float fallback);
 
-/* Resolves line-height in pixels (unitless multipliers use WUI_TK_CSS_UNIT_PERCENT of font-size). */
-static inline float wui_tk_css_line_height(
+/* Resolves the line-height of style to physical pixels as retained widget text does, or
+ * returns fallback when style is NULL, does not set line-height, sets it to normal, or sets
+ * a value that resolves to 0 or less. A unitless number (WUI_TK_CSS_UNIT_NUMBER), a
+ * percentage, and an em length scale the font size of style, which wui_tk_css_font_size()
+ * returns with the font size of scale as its fallback; the font size of scale is
+ * wui_tk_css_scale_ctx.font_size, or WUI_TK_CSS_DEFAULT_FONT_SIZE logical pixels at
+ * dpi_scale when that field is 0 or less. rem lengths scale the font size of scale, and px
+ * and ch lengths resolve like other lengths. When the widget style from
+ * wui_tk_widget_resolved_style() sets a line-height other than normal, the result at
+ * wui_tk_widget.style_scale is the line height of the widget's proportional text before
+ * that text rounds it up to whole pixels. */
+WUI_TK_EXPORT float wui_tk_css_line_height(
     const wui_tk_css_style *style,
     const wui_tk_css_scale_ctx *scale,
-    float fallback) {
-    if (!style || (style->has_flags & WUI_TK_CSS_HAS_LINE_HEIGHT) == 0u) {
-        return fallback;
-    }
-    if (style->line_height.unit == WUI_TK_CSS_UNIT_PERCENT) {
-        return wui_tk_css_font_size(style, scale, fallback) * (style->line_height.val / 100.0f);
-    }
-    return wui_tk_css_value_resolve(style->line_height, 0.0f, fallback, scale);
-}
+    float fallback);
 
 /* Returns CSS font-weight or fallback when unset. */
 static inline int32_t wui_tk_css_font_weight(const wui_tk_css_style *style, int32_t fallback) {

@@ -19,64 +19,6 @@ static float dpi_of(const wui_tk_css_scale_ctx *scale) {
     return wui_tk_css_dpi_scale(scale ? scale->dpi_scale : 0.0f);
 }
 
-static float base_size(const wui_tk_css_scale_ctx *scale) {
-    float size = scale ? scale->font_size : 0.0f;
-    return (isfinite(size) && size > 0.0f) ? size : WUI_TK_CSS_DEFAULT_FONT_SIZE * dpi_of(scale);
-}
-
-/* Resolves font-size v: em and percentages scale parent, the font size of the parent element,
- * and rem scales the base font size of the scale context instead of the cell height that
- * other lengths use. The style pass computes em and percentage sizes of widget styles
- * (src/ui/style_context.c), so only part styles reach this function with them. */
-static float font_size_of(wui_tk_css_value v, float parent, const wui_tk_css_scale_ctx *scale) {
-    float base = base_size(scale);
-    float size = parent;
-    switch (v.unit) {
-    case WUI_TK_CSS_UNIT_EM:
-        size = v.val * parent;
-        break;
-    case WUI_TK_CSS_UNIT_REM:
-        size = v.val * base;
-        break;
-    case WUI_TK_CSS_UNIT_PERCENT:
-        size = v.val * parent / 100.0f;
-        break;
-    case WUI_TK_CSS_UNIT_PX:
-    case WUI_TK_CSS_UNIT_CH:
-        size = wui_tk_css_value_resolve(v, 0.0f, base, scale);
-        break;
-    default:
-        break;
-    }
-    if (!isfinite(size) || size < 1.0f) {
-        return size > 0.0f ? 1.0f : parent;
-    }
-    return size > WUI_TK_SCENE_TEXT_MAX_SIZE_PX ? WUI_TK_SCENE_TEXT_MAX_SIZE_PX : size;
-}
-
-/* Returns the CSS line height of v for text of size px, or 0 for normal. */
-static float line_height_of(wui_tk_css_value v, float size, const wui_tk_css_scale_ctx *scale) {
-    float h = 0.0f;
-    switch (v.unit) {
-    case WUI_TK_CSS_UNIT_PERCENT:
-        h = size * v.val / 100.0f;
-        break;
-    case WUI_TK_CSS_UNIT_EM:
-        h = size * v.val;
-        break;
-    case WUI_TK_CSS_UNIT_REM:
-        h = base_size(scale) * v.val;
-        break;
-    case WUI_TK_CSS_UNIT_PX:
-    case WUI_TK_CSS_UNIT_CH:
-        h = wui_tk_css_value_resolve(v, 0.0f, 0.0f, scale);
-        break;
-    default:
-        break;
-    }
-    return (isfinite(h) && h > 0.0f) ? h : 0.0f;
-}
-
 static const wui_tk_css_style *font_source(
     const wui_tk_css_style *style,
     const wui_tk_css_style *inherit,
@@ -111,13 +53,10 @@ void wui_tk_ui_font_resolve(
     }
 
     float dpi = dpi_of(scale);
-    float size = base_size(scale);
-    if (inherit && (inherit->has_flags & WUI_TK_CSS_HAS_FONT_SIZE) != 0u) {
-        size = font_size_of(inherit->font_size, size, scale);
-    }
-    if (style && (style->has_flags & WUI_TK_CSS_HAS_FONT_SIZE) != 0u) {
-        size = font_size_of(style->font_size, size, scale);
-    }
+    /* The style pass computes em and percentage font sizes of widget styles
+     * (src/ui/style_context.c), so only part styles scale the font size of the widget here. */
+    float size = wui_tk_css_font_size(inherit, scale, wui_tk_css_root_font_size(scale));
+    size = wui_tk_css_font_size(style, scale, size);
     /* Built-in bold, such as the title of the selected tab, yields only to a weight that
      * style itself sets, not to one that it inherits. */
     int32_t weight = 400;
@@ -133,7 +72,7 @@ void wui_tk_ui_font_resolve(
     src = font_source(style, inherit, WUI_TK_CSS_HAS_FONT_FAMILY);
     const char *family = (src && src->font_family[0]) ? src->font_family : NULL;
     src = font_source(style, inherit, WUI_TK_CSS_HAS_LINE_HEIGHT);
-    float line = src ? line_height_of(src->line_height, size, scale) : 0.0f;
+    float line = src ? wui_tk_css_resolve_line_height(src->line_height, size, scale) : 0.0f;
 
     wui_tk_font_text_style text = {
         .family = family,
@@ -245,6 +184,23 @@ static wui_tk_str first_line(const wui_tk_ui_font *font, wui_tk_str text) {
 
 static int32_t px_up(float v) {
     return wui_tk_css_float_to_int(ceilf(v - 1e-3f), true);
+}
+
+int32_t wui_tk_widget_line_height(const wui_tk_widget *widget) {
+    wui_tk_ui_font font;
+    wui_tk_widget_font(widget, NULL, 0u, &font);
+    if (font.session || !widget) {
+        return font.line_h;
+    }
+    /* Cell-grid text ignores line-height, but scroll containers derive the wheel step from
+     * this line height, so a stylesheet scrolls by the same distance with and without a
+     * font session. */
+    float line = wui_tk_css_line_height(&widget->style, &widget->style_scale, 0.0f);
+    if (line <= 0.0f) {
+        return font.line_h;
+    }
+    int32_t line_h = px_up(line);
+    return line_h < 1 ? 1 : line_h;
 }
 
 float wui_tk_ui_text_advance(const wui_tk_ui_font *font, wui_tk_str text) {

@@ -1108,7 +1108,7 @@ static css_decl_result apply_prop_at(css_rule *r, size_t idx, const char *val) {
             if (!isfinite(f) || f < 0.0f) {
                 return CSS_DECL_INVALID;
             }
-            r->style.line_height = wui_tk_css_val(f * 100.0f, WUI_TK_CSS_UNIT_PERCENT);
+            r->style.line_height = wui_tk_css_val(f, WUI_TK_CSS_UNIT_NUMBER);
             break;
         }
         wui_tk_css_value v = parse_value_token(val);
@@ -3043,6 +3043,7 @@ float wui_tk_css_value_resolve(
     case WUI_TK_CSS_UNIT_AUTO:
     case WUI_TK_CSS_UNIT_NONE:
     case WUI_TK_CSS_UNIT_GROW:
+    case WUI_TK_CSS_UNIT_NUMBER:
         return auto_val;
     case WUI_TK_CSS_UNIT_PX:
         return v.val * dpi;
@@ -3056,6 +3057,93 @@ float wui_tk_css_value_resolve(
     default:
         return auto_val;
     }
+}
+
+float wui_tk_css_root_font_size(const wui_tk_css_scale_ctx *scale) {
+    float size = scale ? scale->font_size : 0.0f;
+    if (isfinite(size) && size > 0.0f) {
+        return size;
+    }
+    return WUI_TK_CSS_DEFAULT_FONT_SIZE * wui_tk_css_dpi_scale(scale ? scale->dpi_scale : 0.0f);
+}
+
+float wui_tk_css_resolve_font_size(
+    wui_tk_css_value v,
+    float parent,
+    const wui_tk_css_scale_ctx *scale) {
+    float size = parent;
+    switch (v.unit) {
+    case WUI_TK_CSS_UNIT_EM:
+        size = v.val * parent;
+        break;
+    case WUI_TK_CSS_UNIT_REM:
+        size = v.val * wui_tk_css_root_font_size(scale);
+        break;
+    case WUI_TK_CSS_UNIT_PERCENT:
+        size = v.val * parent / 100.0f;
+        break;
+    case WUI_TK_CSS_UNIT_PX:
+    case WUI_TK_CSS_UNIT_CH:
+        size = wui_tk_css_value_resolve(v, 0.0f, parent, scale);
+        break;
+    default:
+        break;
+    }
+    if (!isfinite(size) || size <= 0.0f) {
+        return parent;
+    }
+    if (size < 1.0f) {
+        return 1.0f;
+    }
+    return size > WUI_TK_SCENE_TEXT_MAX_SIZE_PX ? WUI_TK_SCENE_TEXT_MAX_SIZE_PX : size;
+}
+
+float wui_tk_css_resolve_line_height(
+    wui_tk_css_value v,
+    float size,
+    const wui_tk_css_scale_ctx *scale) {
+    float h = 0.0f;
+    switch (v.unit) {
+    case WUI_TK_CSS_UNIT_NUMBER:
+    case WUI_TK_CSS_UNIT_EM:
+        h = v.val * size;
+        break;
+    case WUI_TK_CSS_UNIT_PERCENT:
+        h = v.val * size / 100.0f;
+        break;
+    case WUI_TK_CSS_UNIT_REM:
+        h = v.val * wui_tk_css_root_font_size(scale);
+        break;
+    case WUI_TK_CSS_UNIT_PX:
+    case WUI_TK_CSS_UNIT_CH:
+        h = wui_tk_css_value_resolve(v, 0.0f, 0.0f, scale);
+        break;
+    default:
+        break;
+    }
+    return (isfinite(h) && h > 0.0f) ? h : 0.0f;
+}
+
+float wui_tk_css_font_size(
+    const wui_tk_css_style *style,
+    const wui_tk_css_scale_ctx *scale,
+    float fallback) {
+    if (!style || (style->has_flags & WUI_TK_CSS_HAS_FONT_SIZE) == 0u) {
+        return fallback;
+    }
+    return wui_tk_css_resolve_font_size(style->font_size, fallback, scale);
+}
+
+float wui_tk_css_line_height(
+    const wui_tk_css_style *style,
+    const wui_tk_css_scale_ctx *scale,
+    float fallback) {
+    if (!style || (style->has_flags & WUI_TK_CSS_HAS_LINE_HEIGHT) == 0u) {
+        return fallback;
+    }
+    float size = wui_tk_css_font_size(style, scale, wui_tk_css_root_font_size(scale));
+    float h = wui_tk_css_resolve_line_height(style->line_height, size, scale);
+    return h > 0.0f ? h : fallback;
 }
 
 int32_t wui_tk_css_resolve_int(

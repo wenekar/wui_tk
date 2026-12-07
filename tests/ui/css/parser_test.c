@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "wui_tk/css.h"
+#include "wui_tk/scene.h"
 
 typedef struct css_messages {
     int count;
@@ -980,8 +981,8 @@ static void extended_properties_test(void) {
     assert((st.has_flags & WUI_TK_CSS_HAS_FONT_STYLE) &&
            st.font_style == WUI_TK_CSS_FONT_ITALIC);
     assert((st.has_flags & WUI_TK_CSS_HAS_LINE_HEIGHT) &&
-           st.line_height.unit == WUI_TK_CSS_UNIT_PERCENT &&
-           st.line_height.val == 150.0f);
+           st.line_height.unit == WUI_TK_CSS_UNIT_NUMBER &&
+           st.line_height.val == 1.5f);
     assert((st.has_flags & WUI_TK_CSS_HAS_OVERFLOW_X) &&
            (st.has_flags & WUI_TK_CSS_HAS_OVERFLOW_Y) &&
            st.overflow_x == WUI_TK_CSS_OVERFLOW_HIDDEN &&
@@ -1036,6 +1037,95 @@ static wui_tk_css_style resolve_class(const wui_tk_css_sheet *sheet, const char 
     wui_tk_css_style_resolve(sheet, wui_tk_cstr(class_name), ((wui_tk_str){0}), ((wui_tk_str){0}),
                              WUI_TK_CSS_PSEUDO_NONE, &st);
     return st;
+}
+
+/* A unitless line-height parses to a factor (WUI_TK_CSS_UNIT_NUMBER) and a percentage stays a
+ * percentage, so the style pass can compute the percentage to a length that descendants
+ * inherit, as CSS specifies, while the factor inherits as a factor. The public font helpers
+ * resolve rem against the font size of the scale context, em and percentage font sizes
+ * against the fallback, and line-height factors against the font size of the style. */
+static void test_font_lengths_and_helpers(void) {
+    wui_tk_css_sheet sheet = {0};
+    assert(wui_tk_css_parse(&sheet, WUI_TK_LIT(
+        ":root { --lh: 1.25; }"
+        ".number { line-height: 1.5; }"
+        ".percent { line-height: 150%; }"
+        ".em { line-height: 1.5em; }"
+        ".normal { line-height: normal; }"
+        ".var { line-height: var(--lh); }"
+        ".negative { line-height: -1; }"
+        ".rem { font-size: 2rem; }"
+        ".rem-number { font-size: 2rem; line-height: 1.5; }"
+        ".rem-percent { font-size: 2rem; line-height: 150%; }"
+        ".rem-em { font-size: 2rem; line-height: 1.5em; }"
+        ".rem-rem { font-size: 2rem; line-height: 1.5rem; }"
+        ".px-line { font-size: 2rem; line-height: 30px; }"
+        ".em-size { font-size: 2em; }"
+        ".percent-size { font-size: 150%; }"
+        ".tiny { font-size: 0.25px; }"
+        ".zero { font-size: 0px; }"
+        ".huge { font-size: 100000px; }")) == WUI_TK_OK);
+
+    wui_tk_css_style st = resolve_class(&sheet, "number");
+    assert(st.line_height.unit == WUI_TK_CSS_UNIT_NUMBER && st.line_height.val == 1.5f);
+    st = resolve_class(&sheet, "percent");
+    assert(st.line_height.unit == WUI_TK_CSS_UNIT_PERCENT && st.line_height.val == 150.0f);
+    st = resolve_class(&sheet, "em");
+    assert(st.line_height.unit == WUI_TK_CSS_UNIT_EM && st.line_height.val == 1.5f);
+    st = resolve_class(&sheet, "normal");
+    assert((st.has_flags & WUI_TK_CSS_HAS_LINE_HEIGHT) &&
+           st.line_height.unit == WUI_TK_CSS_UNIT_AUTO);
+    st = resolve_class(&sheet, "var");
+    assert(st.line_height.unit == WUI_TK_CSS_UNIT_NUMBER && st.line_height.val == 1.25f);
+    st = resolve_class(&sheet, "negative");
+    assert((st.has_flags & WUI_TK_CSS_HAS_LINE_HEIGHT) == 0u);
+
+    /* The cell height (17) differs from the default font size (13), so a helper that resolved
+     * rem or em against the cell height would return different values. */
+    const wui_tk_css_scale_ctx scale = { .dpi_scale = 1.0f, .cell_w = 8.0f, .cell_h = 17.0f };
+    const float root = WUI_TK_CSS_DEFAULT_FONT_SIZE;
+    st = resolve_class(&sheet, "rem");
+    assert(wui_tk_css_font_size(&st, &scale, 10.0f) == 2.0f * root);
+    assert(wui_tk_css_line_height(&st, &scale, -1.0f) == -1.0f);
+    st = resolve_class(&sheet, "rem-number");
+    assert(wui_tk_css_line_height(&st, &scale, -1.0f) == 3.0f * root);
+    st = resolve_class(&sheet, "rem-percent");
+    assert(wui_tk_css_line_height(&st, &scale, -1.0f) == 3.0f * root);
+    st = resolve_class(&sheet, "rem-em");
+    assert(wui_tk_css_line_height(&st, &scale, -1.0f) == 3.0f * root);
+    st = resolve_class(&sheet, "rem-rem");
+    assert(wui_tk_css_line_height(&st, &scale, -1.0f) == 1.5f * root);
+    st = resolve_class(&sheet, "px-line");
+    assert(wui_tk_css_line_height(&st, &scale, -1.0f) == 30.0f);
+    /* Without a font-size, a factor scales the font size of the scale context. */
+    st = resolve_class(&sheet, "number");
+    assert(wui_tk_css_line_height(&st, &scale, -1.0f) == 1.5f * root);
+    st = resolve_class(&sheet, "normal");
+    assert(wui_tk_css_line_height(&st, &scale, -1.0f) == -1.0f);
+
+    /* em and percentage font sizes scale the fallback, the font size of the parent. */
+    st = resolve_class(&sheet, "em-size");
+    assert(wui_tk_css_font_size(&st, &scale, 10.0f) == 20.0f);
+    st = resolve_class(&sheet, "percent-size");
+    assert(wui_tk_css_font_size(&st, &scale, 10.0f) == 15.0f);
+    st = resolve_class(&sheet, "tiny");
+    assert(wui_tk_css_font_size(&st, &scale, 10.0f) == 1.0f);
+    st = resolve_class(&sheet, "zero");
+    assert(wui_tk_css_font_size(&st, &scale, 10.0f) == 10.0f);
+    st = resolve_class(&sheet, "huge");
+    assert(wui_tk_css_font_size(&st, &scale, 10.0f) == WUI_TK_SCENE_TEXT_MAX_SIZE_PX);
+
+    /* rem follows the font size of the scale context, and its DPI scale when that is 0. */
+    st = resolve_class(&sheet, "rem-number");
+    const wui_tk_css_scale_ctx sized = { .dpi_scale = 1.0f, .font_size = 20.0f };
+    assert(wui_tk_css_font_size(&st, &sized, 10.0f) == 40.0f);
+    assert(wui_tk_css_line_height(&st, &sized, -1.0f) == 60.0f);
+    const wui_tk_css_scale_ctx hidpi = { .dpi_scale = 2.0f };
+    assert(wui_tk_css_font_size(&st, &hidpi, 10.0f) == 4.0f * root);
+    assert(wui_tk_css_font_size(&st, NULL, 10.0f) == 2.0f * root);
+    assert(wui_tk_css_font_size(NULL, &scale, 10.0f) == 10.0f);
+    assert(wui_tk_css_line_height(NULL, &scale, 16.0f) == 16.0f);
+    wui_tk_css_sheet_clear(&sheet);
 }
 
 static void test_overflow_shorthand_and_longhands(void) {
@@ -1134,6 +1224,7 @@ int main(void) {
     test_color_mix();
     test_function_colors_in_shorthands();
     extended_properties_test();
+    test_font_lengths_and_helpers();
     test_appended_sheet_holds_app_rules();
     test_core_state_colors_follow_theme();
     wui_tk_css_shutdown();
