@@ -824,9 +824,12 @@ wui_tk_status wui_tk_script_parse(
             }
             cmd->kind = WUI_TK_SCRIPT_DRAG_TARGET;
         } else if (wui_tk_str_eq(word, WUI_TK_LIT("expect-log")) ||
-                   wui_tk_str_eq(word, WUI_TK_LIT("expect-no-log"))) {
-            bool is_expect = wui_tk_str_eq(word, WUI_TK_LIT("expect-log"));
-            cmd->kind = is_expect ? WUI_TK_SCRIPT_EXPECT_LOG : WUI_TK_SCRIPT_EXPECT_NO_LOG;
+                   wui_tk_str_eq(word, WUI_TK_LIT("expect-no-log")) ||
+                   wui_tk_str_eq(word, WUI_TK_LIT("expect-tooltip"))) {
+            bool is_tooltip = wui_tk_str_eq(word, WUI_TK_LIT("expect-tooltip"));
+            bool is_expect = is_tooltip || wui_tk_str_eq(word, WUI_TK_LIT("expect-log"));
+            cmd->kind = is_tooltip ? WUI_TK_SCRIPT_EXPECT_TOOLTIP
+                : (is_expect ? WUI_TK_SCRIPT_EXPECT_LOG : WUI_TK_SCRIPT_EXPECT_NO_LOG);
             double timeout = 30.0;
             wui_tk_str pat = rest;
             if (is_expect) {
@@ -1761,6 +1764,21 @@ wui_tk_script_run_status wui_tk_script_runner_step(
         }
         if (now_seconds - runner->wait_start_sec > cmd->seconds) {
             runner_fail(runner, cmd, "expected log message did not appear", host);
+            return runner->failure_capture_pending ? WUI_TK_SCRIPT_RUNNING : WUI_TK_SCRIPT_FAILED;
+        }
+        break;
+    }
+
+    case WUI_TK_SCRIPT_EXPECT_TOOLTIP: {
+        if (runner->wait_start_sec < 0.0) runner->wait_start_sec = now_seconds;
+        const wui_tk_widget *tooltip = wui_tk_surface_tooltip_widget(surface);
+        wui_tk_str shown = wui_tk_widget_text(tooltip);
+        if (tooltip && shown.data && script_regex_search(cmd->text, shown.data)) {
+            runner_advance(runner);
+            break;
+        }
+        if (now_seconds - runner->wait_start_sec > cmd->seconds) {
+            runner_fail(runner, cmd, "expected tooltip did not appear", host);
             return runner->failure_capture_pending ? WUI_TK_SCRIPT_RUNNING : WUI_TK_SCRIPT_FAILED;
         }
         break;

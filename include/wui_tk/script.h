@@ -45,7 +45,10 @@ typedef enum wui_tk_script_cmd_kind {
     WUI_TK_SCRIPT_TRIPLE_CLICK = 27,
     WUI_TK_SCRIPT_TRIPLE_CLICK_TARGET = 28,
     WUI_TK_SCRIPT_QUAD_CLICK = 29,
-    WUI_TK_SCRIPT_QUAD_CLICK_TARGET = 30
+    WUI_TK_SCRIPT_QUAD_CLICK_TARGET = 30,
+    /* "expect-tooltip REGEX [TIMEOUT]": waits until the surface shows a tooltip that matches
+     * REGEX, failing after TIMEOUT seconds (30 by default). */
+    WUI_TK_SCRIPT_EXPECT_TOOLTIP = 31
 } wui_tk_script_cmd_kind;
 
 /* Resolved UI target geometry and state returned for target-based script commands. */

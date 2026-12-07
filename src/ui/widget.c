@@ -171,6 +171,41 @@ bool wui_tk_widget_set_accessible_invalid(wui_tk_widget *widget, bool invalid) {
     return true;
 }
 
+wui_tk_status wui_tk_widget_set_tooltip_str(wui_tk_widget *widget, wui_tk_str text) {
+    if (!widget || widget->impl.destroyed) {
+        return WUI_TK_ERR_INVALID_ARG;
+    }
+    size_t len = text.data ? text.len : 0u;
+    const char *old = widget->impl.tooltip;
+    if (old ? (strlen(old) == len && memcmp(old, text.data, len) == 0) : len == 0u) {
+        return WUI_TK_OK;
+    }
+    char *copy = NULL;
+    if (len > 0u) {
+        copy = wdg_dup_str(wui_tk_str_from(text.data, len));
+        if (!copy) {
+            return WUI_TK_ERR_OUT_OF_MEMORY;
+        }
+    }
+    free(widget->impl.tooltip);
+    widget->impl.tooltip = copy;
+    /* The accessibility tree reads the tooltip as a fallback description, so a frame
+       republishes it. */
+    wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+    if (widget->impl.surface) {
+        wui_tk_surface_tooltip_changed(widget->impl.surface, widget);
+    }
+    return WUI_TK_OK;
+}
+
+wui_tk_status wui_tk_widget_set_tooltip(wui_tk_widget *widget, const char *text) {
+    return wui_tk_widget_set_tooltip_str(widget, wui_tk_cstr(text));
+}
+
+const char *wui_tk_widget_tooltip(const wui_tk_widget *widget) {
+    return widget ? widget->impl.tooltip : NULL;
+}
+
 void wui_tk_widget_set_accessibility_ignored(wui_tk_widget *widget, bool ignored) {
     if (!widget || widget->impl.destroyed || widget->impl.accessibility_ignored == ignored) {
         return;
@@ -632,6 +667,7 @@ void wui_tk_widget_capture_pointer(wui_tk_widget *widget) {
     if (widget && widget->impl.surface && wui_tk_widget_visible(widget) &&
         !wui_tk_widget_is_disabled(widget)) {
         widget->impl.surface->impl.captured = widget;
+        wui_tk_surface_tooltip_dismiss(widget->impl.surface);
     }
 }
 
@@ -1036,7 +1072,8 @@ wui_tk_widget *wui_tk_widget_modal(wui_tk_widget *root) {
 }
 
 static bool takes_pointer(const wui_tk_widget *widget) {
-    return (widget->ops && widget->ops->event) || widget->impl.event_fn != NULL;
+    return (widget->ops && (widget->ops->event || widget->ops->tooltip)) ||
+           widget->impl.event_fn != NULL || widget->impl.tooltip != NULL;
 }
 
 static bool reaches_children(const wui_tk_widget *widget, wui_tk_vec2i pos) {
@@ -1067,6 +1104,11 @@ static wui_tk_widget *hit_tree(wui_tk_widget *widget, wui_tk_vec2i pos, wui_tk_s
     }
     bool hit = (widget->ops && widget->ops->hit_test)
         ? widget->ops->hit_test(widget, pos) : inside;
+    /* A passive widget, such as a plain label or a decorative icon, lets the pointer through
+       to the widget behind it; a tooltip makes its whole box a hover target instead. */
+    if (!hit && inside && widget->impl.tooltip) {
+        hit = true;
+    }
     return hit ? widget : NULL;
 }
 
@@ -1381,6 +1423,8 @@ void wui_tk_widget_destroy(wui_tk_widget *widget) {
     widget->impl.accessible_name = NULL;
     free(widget->impl.accessible_description);
     widget->impl.accessible_description = NULL;
+    free(widget->impl.tooltip);
+    widget->impl.tooltip = NULL;
     if (widget->impl.owns_storage) {
         /* Reuse the cleared observer slot so dispatch can still inspect the tree links. */
         widget->impl.destroy_observer_userdata = g_widget_storage_retired;

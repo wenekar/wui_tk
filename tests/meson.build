@@ -637,6 +637,7 @@ ui_unit_tests = [
     ['wui_tk_ui_widgets_palette', 'ui/widgets/palette_test.c'],
     ['wui_tk_ui_widgets_scrollview', 'ui/widgets/scrollview_test.c'],
     ['wui_tk_ui_widgets_toggle', 'ui/widgets/toggle_test.c'],
+    ['wui_tk_ui_tooltip', 'ui/tooltip_test.c'],
 ]
 if system != 'windows'
     ui_unit_tests += [
@@ -645,6 +646,7 @@ if system != 'windows'
         ['wui_tk_ui_view_oom', 'ui/view_oom_test.c'],
         ['wui_tk_ui_overflow_alloc', 'ui/overflow_alloc_test.c'],
         ['wui_tk_ui_widgets_input_oom', 'ui/widgets/input_oom_test.c'],
+        ['wui_tk_ui_tooltip_alloc', 'ui/tooltip_alloc_test.c'],
     ]
 endif
 
@@ -653,7 +655,8 @@ foreach t : ui_unit_tests
         t[0],
         files(t[1]),
         # The allocator interposer must not fold its malloc and memset calls into itself.
-        c_args: test_assert_args + (t[0] in ['wui_tk_ui_view_oom', 'wui_tk_ui_overflow_alloc']
+        c_args: test_assert_args + (t[0] in ['wui_tk_ui_view_oom', 'wui_tk_ui_overflow_alloc',
+                                             'wui_tk_ui_tooltip_alloc']
             ? ['-fno-builtin-malloc'] : []),
         dependencies: [wui_tk_ui_dep, m_dep, dl_dep],
         override_options: ['werror=true'],

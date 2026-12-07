@@ -25,12 +25,15 @@ extern "C" {
 #define WUI_TK_DEFAULT_CELL_W 8
 #define WUI_TK_DEFAULT_CELL_H 16
 #define WUI_TK_DOUBLE_CLICK_FALLBACK_MS 400u
+/* Default hover delay in milliseconds before a retained widget tooltip appears. */
+#define WUI_TK_TOOLTIP_DELAY_MS 500u
 #define WUI_TK_TEXT_SELECT_DRAG_PX 4
 #define WUI_TK_DRAG_MIME_MAX 64
 
 struct wui_tk_widget;
 struct wui_tk_widget_ops;
 struct wui_tk_surface;
+struct wui_tk_surface_tooltip;
 struct wui_tk_view;
 struct wui_tk_debug_parts;
 
@@ -1051,11 +1054,25 @@ typedef struct wui_tk_widget_ops {
     /* Returns the size in pixels of content that the widget paints itself, measured from
      * the top-left corner of its padding box, such as a timeline or a scrollback buffer.
      * wui_tk calls it during layout of a scroll container (computed overflow hidden, scroll,
-     * or auto) and scrolls over the larger of this size and the children's extent. The widget reads
-     * wui_tk_widget_scroll_offset() in paint and paints the visible range itself, because
-     * wui_tk translates only its children. Invalidate layout with
+     * or auto) and scrolls over the larger of this size and the children's extent. The
+     * widget reads wui_tk_widget_scroll_offset() in paint and paints the visible range
+     * itself, because wui_tk translates only its children. Invalidate layout with
      * wui_tk_widget_invalidate_flags() when the returned size changes. */
     wui_tk_vec2i (*content_size)(const struct wui_tk_widget *widget);
+    /* Returns the tooltip for the widget region under pos, in surface coordinates, or NULL
+     * or an empty string when that region has no tooltip, which passes the query on to the
+     * ancestors. The surface calls the callback while the widget has no static tooltip
+     * (wui_tk_widget_set_tooltip() or wui_tk_node_desc.tooltip) and the pointer rests on the
+     * widget or on a descendant without a tooltip: during pointer dispatch, and during the
+     * next surface prepare pass after a static tooltip on the hovered widget or an ancestor
+     * changes. wui_tk_surface_prepare() runs that pass, and so do wui_tk_surface_dispatch(),
+     * wui_tk_surface_build_scene(), and the surface calls that prepare the tree, such as
+     * wui_tk_surface_resize(). The surface copies the returned string before it uses the
+     * string, so the widget can return a reused buffer. A different string replaces the
+     * visible tooltip. A widget with this callback is a pointer hit target where
+     * ops->hit_test reports a hit, or across its bounds without ops->hit_test. Do not modify
+     * the widget tree inside the callback. */
+    const char *(*tooltip)(const struct wui_tk_widget *widget, wui_tk_vec2i pos);
 } wui_tk_widget_ops;
 
 typedef enum wui_tk_style_channel {
@@ -1105,6 +1122,7 @@ typedef struct wui_tk_widget_impl {
     uint64_t accessibility_id;
     char *accessible_name;
     char *accessible_description;
+    char *tooltip;
     const char *style_class;
     const char *style_id;
     const char *style_tag;
@@ -1161,6 +1179,21 @@ WUI_TK_EXPORT bool wui_tk_widget_set_accessible_name(struct wui_tk_widget *widge
 WUI_TK_EXPORT bool wui_tk_widget_set_accessible_description(struct wui_tk_widget *widget, const char *description);
 WUI_TK_EXPORT bool wui_tk_widget_set_accessible_invalid(struct wui_tk_widget *widget, bool invalid);
 WUI_TK_EXPORT void wui_tk_widget_set_accessibility_ignored(struct wui_tk_widget *widget, bool ignored);
+
+/* Copies text as the static tooltip that the surface shows after the pointer rests on
+ * widget, or on a descendant without a tooltip, for the hover delay. A disabled widget shows
+ * its tooltip. A widget with a static tooltip is a pointer hit target across its whole
+ * bounds, even where ops->hit_test reports a miss, so a passive widget such as a plain label
+ * or a decorative icon stops passing pointer input to the widget behind it. While widget has
+ * no accessible description, accessibility clients read the tooltip as its description.
+ * Pass NULL or an empty string to remove the tooltip. Returns WUI_TK_ERR_INVALID_ARG for a
+ * NULL or destroyed widget, or WUI_TK_ERR_OUT_OF_MEMORY on allocation failure. The previous
+ * tooltip survives failure. */
+WUI_TK_EXPORT wui_tk_status wui_tk_widget_set_tooltip(struct wui_tk_widget *widget, const char *text);
+/* Returns the static tooltip of widget, set by wui_tk_widget_set_tooltip() or by a view
+ * descriptor (wui_tk_node_desc.tooltip), borrowed until the tooltip changes or widget is
+ * destroyed. Returns NULL for a NULL widget or a widget without a static tooltip. */
+WUI_TK_EXPORT const char *wui_tk_widget_tooltip(const struct wui_tk_widget *widget);
 
 /* Appends an initialized, detached child. Returns false for invalid widgets, a cycle, or a
  * full container. Removing a constructor-owned child transfers ownership to the caller. */
@@ -1398,6 +1431,9 @@ typedef struct wui_tk_surface_host {
     void (*set_text_input)(void *userdata, const wui_tk_text_input *input);
     void (*open_url)(void *userdata, const char *target);
     uint32_t (*double_click_interval_ms)(void *userdata);
+    /* Returns the hover delay in milliseconds before a tooltip appears. A NULL callback or
+     * a return value of 0 selects WUI_TK_TOOLTIP_DELAY_MS. */
+    uint32_t (*tooltip_delay_ms)(void *userdata);
 } wui_tk_surface_host;
 
 typedef void (*wui_tk_post_fn)(struct wui_tk_surface *surface, void *userdata);
@@ -1440,6 +1476,7 @@ typedef struct wui_tk_surface_impl {
     struct wui_tk_widget *context_target;
     struct wui_tk_widget *last_press_widget;
     uint32_t last_press_button;
+    struct wui_tk_surface_tooltip *tooltip;
     wui_tk_vec2i viewport;
     wui_tk_style_context style;
     wui_tk_palette palette;
@@ -1824,6 +1861,11 @@ typedef struct wui_tk_node_desc {
     struct wui_tk_widget **bind_widget;
     wui_tk_node_props props;
     wui_tk_node_bindings bind;
+    /* Tooltip copied into the widget. An empty slice removes the tooltip. On a
+     * WUI_TK_NODE_WIDGET node, an empty slice removes the tooltip only when the previous
+     * descriptor of the node applied one, and otherwise preserves the tooltip that the
+     * application set on the widget. */
+    wui_tk_str tooltip;
 } wui_tk_node_desc;
 
 typedef enum wui_tk_view_error {

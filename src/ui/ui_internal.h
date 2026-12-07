@@ -220,6 +220,29 @@ uint64_t wui_tk_ui_font_epoch(const wui_tk_font_session *session);
 /* Scene painting internal entry point (src/ui/paint.c). */
 bool wui_tk_widget_append_scene(const struct wui_tk_widget *root, wui_tk_scene *scene);
 
+wui_tk_status wui_tk_widget_set_tooltip_str(struct wui_tk_widget *widget, wui_tk_str text);
+
+/* Retained tooltip helpers (src/ui/tooltip.c). The surface creates its tooltip state on
+   first use and shows the tooltip in an internal label outside the widget tree and the
+   overlay list. A dismissal (pointer press, wheel, keyboard input, pointer capture) keeps
+   the owner suppressed until the pointer reaches another owner or region; a cancellation
+   (window focus loss, viewport change, root replacement) drops the owner. Forgetting a
+   subtree runs no application callbacks, and a tooltip change defers evaluation to the
+   prepare pass because the setter can run inside an event handler. */
+void wui_tk_surface_tooltip_pointer(struct wui_tk_surface *surface, uint64_t time_ms);
+void wui_tk_surface_tooltip_dismiss(struct wui_tk_surface *surface);
+void wui_tk_surface_tooltip_cancel(struct wui_tk_surface *surface);
+void wui_tk_surface_tooltip_forget(struct wui_tk_surface *surface, const struct wui_tk_widget *subtree);
+void wui_tk_surface_tooltip_sync_modal(struct wui_tk_surface *surface, const struct wui_tk_widget *modal);
+void wui_tk_surface_tooltip_changed(struct wui_tk_surface *surface, const struct wui_tk_widget *widget);
+void wui_tk_surface_tooltip_prepare(struct wui_tk_surface *surface);
+void wui_tk_surface_tooltip_layout(struct wui_tk_surface *surface);
+uint64_t wui_tk_surface_tooltip_tick(struct wui_tk_surface *surface, uint64_t now_ms);
+uint64_t wui_tk_surface_tooltip_deadline(const struct wui_tk_surface *surface);
+/* Returns NULL while no tooltip is visible. */
+struct wui_tk_widget *wui_tk_surface_tooltip_widget(const struct wui_tk_surface *surface);
+void wui_tk_surface_tooltip_finish(struct wui_tk_surface *surface);
+
 /* Surface internal coordination helpers (src/ui/surface.c). */
 void wui_tk_surface_forget(struct wui_tk_surface *surface, struct wui_tk_widget *subtree);
 bool wui_tk_surface_drop_overlay(struct wui_tk_surface *surface, struct wui_tk_widget *overlay);

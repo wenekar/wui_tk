@@ -11,6 +11,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+static uint64_t sooner(uint64_t a, uint64_t b) {
+    if (!a) return b;
+    if (!b) return a;
+    return a < b ? a : b;
+}
+
 void wui_tk_surface_init(
     wui_tk_surface *surface,
     const wui_tk_surface_host *host,
@@ -329,6 +335,7 @@ static void measure_overlays(wui_tk_surface *surface) {
         }
         wui_tk_widget_place_child(overlay, viewport);
     }
+    wui_tk_surface_tooltip_layout(surface);
 }
 
 static void measure_and_layout(wui_tk_surface *surface) {
@@ -423,6 +430,14 @@ static void apply_overlay_styles(wui_tk_surface *surface, wui_tk_widget *overlay
         &surface->impl.style, overlay, overlay_font_parent(surface, overlay));
 }
 
+/* The tooltip has no owner widget, so it inherits the font properties of the root. */
+static void apply_tooltip_style(wui_tk_surface *surface) {
+    wui_tk_widget *tooltip = wui_tk_surface_tooltip_widget(surface);
+    if (tooltip && subtree_needs_style_apply(&surface->impl.style, tooltip)) {
+        apply_overlay_styles(surface, tooltip);
+    }
+}
+
 static void apply_dirty_styles(wui_tk_surface *surface) {
     if (surface->impl.root &&
         subtree_needs_style_apply(&surface->impl.style, surface->impl.root)) {
@@ -435,6 +450,7 @@ static void apply_dirty_styles(wui_tk_surface *surface) {
             apply_overlay_styles(surface, overlay);
         }
     }
+    apply_tooltip_style(surface);
 }
 
 static void animate_styles(wui_tk_surface *surface) {
@@ -463,6 +479,11 @@ static void animate_styles(wui_tk_surface *surface) {
             next = child;
         }
     }
+    wui_tk_widget *tooltip = wui_tk_surface_tooltip_widget(surface);
+    if (tooltip) {
+        apply_tooltip_style(surface);
+        next = sooner(next, wui_tk_widget_animate_style(tooltip, surface->impl.now_ms));
+    }
     if (previous && surface->impl.deadline == previous) {
         surface->impl.deadline = 0u;
     }
@@ -480,6 +501,11 @@ static void prepare_overlays(wui_tk_surface *surface) {
         wui_tk_widget_prepare(overlay);
         apply_overlay_styles(surface, overlay);
     }
+    apply_tooltip_style(surface);
+}
+
+static void publish_tooltip_deadline(wui_tk_surface *surface) {
+    surface->impl.deadline = sooner(surface->impl.deadline, wui_tk_surface_tooltip_deadline(surface));
 }
 
 static void invalidate_text(wui_tk_surface *surface) {
@@ -489,6 +515,10 @@ static void invalidate_text(wui_tk_surface *surface) {
     }
     for (size_t i = 0u; i < surface->impl.overlay_count; i++) {
         wui_tk_widget_invalidate_flags(surface->impl.overlays[i], WUI_TK_WIDGET_INVALIDATE_MEASURE);
+    }
+    wui_tk_widget *tooltip = wui_tk_surface_tooltip_widget(surface);
+    if (tooltip) {
+        wui_tk_widget_invalidate_flags(tooltip, WUI_TK_WIDGET_INVALIDATE_MEASURE);
     }
     wui_tk_surface_request_frame(surface);
 }
@@ -512,12 +542,14 @@ static void sync_font_epoch(wui_tk_surface *surface) {
 
 static void prepare(wui_tk_surface *surface) {
     sync_font_epoch(surface);
+    wui_tk_surface_tooltip_prepare(surface);
     wui_tk_widget *root = surface->impl.root;
     if (!root) {
         prepare_overlays(surface);
         measure_and_layout(surface);
         animate_styles(surface);
         wui_tk_surface_sync_modal(surface);
+        publish_tooltip_deadline(surface);
         return;
     }
     wui_tk_widget_prepare(root);
@@ -527,12 +559,14 @@ static void prepare(wui_tk_surface *surface) {
     if (!root) {
         measure_and_layout(surface);
         animate_styles(surface);
+        publish_tooltip_deadline(surface);
         return;
     }
     measure_and_layout(surface);
     wui_tk_scroll_flush_reveal(surface);
     animate_styles(surface);
     wui_tk_surface_sync_modal(surface);
+    publish_tooltip_deadline(surface);
 }
 
 void wui_tk_surface_prepare(wui_tk_surface *surface) {
@@ -559,6 +593,7 @@ bool wui_tk_surface_set_root(wui_tk_surface *surface, wui_tk_widget *root) {
             }
         }
         clear_surface_refs(surface);
+        wui_tk_surface_tooltip_cancel(surface);
         wui_tk_widget_storage_leave();
     }
     surface->impl.root = root;
@@ -657,6 +692,7 @@ void wui_tk_surface_resize(wui_tk_surface *surface, wui_tk_vec2i viewport) {
     }
     if (!wui_tk_vec2i_eq(surface->impl.viewport, viewport)) {
         surface->impl.viewport = viewport;
+        wui_tk_surface_tooltip_cancel(surface);
         if (surface->impl.root) {
             wui_tk_widget_invalidate_flags(surface->impl.root, WUI_TK_WIDGET_INVALIDATE_MEASURE);
         }
@@ -738,6 +774,7 @@ static bool destroying(const wui_tk_widget *widget, const wui_tk_widget *subtree
 
 void wui_tk_surface_forget(wui_tk_surface *surface, wui_tk_widget *subtree) {
     wui_tk_widget_storage_enter();
+    wui_tk_surface_tooltip_forget(surface, subtree);
     drop_overlays_in(surface, subtree);
     wui_tk_scroll_forget(surface, subtree);
     wui_tk_widget *captured = surface->impl.captured;
@@ -931,6 +968,7 @@ void wui_tk_surface_sync_modal(wui_tk_surface *surface) {
         if (surface->impl.captured && !wui_tk_widget_is_ancestor(modal, surface->impl.captured)) {
             wui_tk_surface_cancel_capture(surface);
         }
+        wui_tk_surface_tooltip_sync_modal(surface, modal);
         wui_tk_widget *hovered = surface->impl.hovered;
         if (hovered && !wui_tk_widget_is_ancestor(modal, hovered)) {
             surface->impl.hovered = NULL;
@@ -1185,6 +1223,9 @@ static bool dispatch_pointer(wui_tk_surface *surface, const wui_tk_ui_event *eve
     if (pe->kind == WUI_TK_POINTER_PRESS) {
         set_pointer_modality(surface, true);
     }
+    if (pe->kind == WUI_TK_POINTER_PRESS || pe->kind == WUI_TK_POINTER_SCROLL) {
+        wui_tk_surface_tooltip_dismiss(surface);
+    }
     if (wui_tk_scroll_drag_event(surface, pe)) {
         return true;
     }
@@ -1265,6 +1306,11 @@ static bool dispatch_pointer(wui_tk_surface *surface, const wui_tk_ui_event *eve
         if (surface->impl.hovered) {
             wui_tk_surface_sync_pseudo_chain(surface, surface->impl.hovered);
         }
+    }
+    if (pe->kind == WUI_TK_POINTER_MOTION || pe->kind == WUI_TK_POINTER_LEAVE) {
+        wui_tk_surface_tooltip_pointer(surface, event->time_ms);
+    }
+    if (hover_changed) {
         apply_dirty_styles(surface);
     }
     return handled;
@@ -1342,6 +1388,13 @@ static bool capture_keyboard(
 static bool dispatch_keyboard(wui_tk_surface *surface, const wui_tk_ui_event *event) {
     if (event_resets_click_chain(event)) {
         clear_last_press(surface);
+    }
+    /* A host can deliver a keymap shortcut or input-method text without a key press event,
+       so every keyboard input except a key release dismisses the tooltip. */
+    if (event->kind == WUI_TK_EVENT_KEY
+            ? event->data.key.action != WUI_TK_UI_KEY_RELEASE
+            : event->kind != WUI_TK_EVENT_DROP_FILES) {
+        wui_tk_surface_tooltip_dismiss(surface);
     }
     if (key_shows_focus(event)) {
         set_pointer_modality(surface, false);
@@ -1427,6 +1480,7 @@ bool wui_tk_surface_dispatch(wui_tk_surface *surface, const wui_tk_ui_event *raw
         case WUI_TK_EVENT_WINDOW_FOCUS:
             if (!event->data.window_focused) {
                 clear_last_press(surface);
+                wui_tk_surface_tooltip_cancel(surface);
             }
             handled = wui_tk_widget_bubble(
                 surface->impl.focused ? surface->impl.focused : surface->impl.root, event);
@@ -1468,6 +1522,7 @@ void wui_tk_surface_deliver_window_focus(
     }
     if (surface && event->kind == WUI_TK_EVENT_WINDOW_FOCUS && !event->data.window_focused) {
         clear_last_press(surface);
+        wui_tk_surface_tooltip_cancel(surface);
     }
     wui_tk_widget *focused = surface ? wui_tk_surface_focused(surface) : NULL;
     if (focused && !on_window_focus_path(root, focused)) {
@@ -1615,12 +1670,6 @@ bool wui_tk_surface_focus_prev(wui_tk_surface *surface) {
     return focus_step(surface, -1);
 }
 
-static uint64_t sooner(uint64_t a, uint64_t b) {
-    if (!a) return b;
-    if (!b) return a;
-    return a < b ? a : b;
-}
-
 bool wui_tk_surface_tick(wui_tk_surface *surface, uint64_t now_ms) {
     if (!surface || surface->impl.busy) {
         return false;
@@ -1632,6 +1681,7 @@ bool wui_tk_surface_tick(wui_tk_surface *surface, uint64_t now_ms) {
         wui_tk_widget *overlay = surface->impl.overlays[i - 1u];
         deadline = sooner(deadline, wui_tk_widget_tick(overlay, now_ms));
     }
+    deadline = sooner(deadline, wui_tk_surface_tooltip_tick(surface, now_ms));
     if (surface->impl.anim_deadline && (!deadline || surface->impl.anim_deadline < deadline)) {
         deadline = surface->impl.anim_deadline;
     }
@@ -1672,6 +1722,10 @@ wui_tk_status wui_tk_surface_build_scene(wui_tk_surface *surface, wui_tk_scene *
     for (size_t i = 0u; valid && i < surface->impl.overlay_count; i++) {
         valid = wui_tk_widget_append_scene(surface->impl.overlays[i], scene);
     }
+    wui_tk_widget *tooltip = wui_tk_surface_tooltip_widget(surface);
+    if (valid && tooltip) {
+        valid = wui_tk_widget_append_scene(tooltip, scene);
+    }
     end_surface_work(surface);
     if (!valid || !wui_tk_scene_is_valid(scene)) {
         return WUI_TK_ERR_OVERFLOW;
@@ -1702,6 +1756,7 @@ bool wui_tk_surface_finish(wui_tk_surface *surface) {
             wui_tk_widget_detach(surface->impl.root);
         }
     }
+    wui_tk_surface_tooltip_finish(surface);
     clear_surface_refs(surface);
     surface->impl.busy = false;
     while (surface->impl.post_count) {

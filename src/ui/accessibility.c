@@ -475,6 +475,8 @@ static bool build_widget(
     }
     if (widget->impl.accessible_description) {
         spec.description = widget->impl.accessible_description;
+    } else if (!spec.description && widget->impl.tooltip) {
+        spec.description = widget->impl.tooltip;
     }
     if (widget->impl.accessibility_invalid) {
         spec.states |= WUI_TK_ACCESSIBILITY_STATE_INVALID;

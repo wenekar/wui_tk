@@ -49,6 +49,12 @@
     --tab-close-fg: #a6adc8;
     --tab-radius: 4px;
     --tab-close-radius: 0.5em;
+    --tooltip-bg: var(--surface);
+    --tooltip-fg: var(--fg);
+    --tooltip-border: var(--border);
+    --tooltip-radius: 4px;
+    --tooltip-padding: 0.2em 0.6em;
+    --tooltip-max-width: 48ch;
 }
 
 .label-selection { background: var(--selection-bg); color: var(--selection-fg); }
@@ -127,6 +133,9 @@
 .tab-preview { width: 400px; padding: 8px; gap: 6px; background: var(--surface); border-color: var(--border); border-width: 1px; border-radius: 8px; box-shadow: 0 6px 18px #00000073; }
 .tab-preview.dragging { width: 280px; }
 .tab-preview-title { color: var(--fg); }
+/* The surface shows tooltips in an internal label that matches only .tooltip rules. Its text
+   wraps at max-width and at explicit line breaks. */
+.tooltip { background: var(--tooltip-bg); color: var(--tooltip-fg); border-color: var(--tooltip-border); border-width: 1px; border-radius: var(--tooltip-radius); padding: var(--tooltip-padding); max-width: var(--tooltip-max-width); box-shadow: 0 2px 6px #00000059; }
 
 /* Standard controls. Each widget has a C fallback for a value that the
    stylesheet leaves unset. */
