@@ -1559,12 +1559,15 @@ WUI_TK_EXPORT void wui_tk_surface_set_theme(
  * change, and every later change of fonts that can change text measurement (settings,
  * attached faces, or system fallback faces), restyle, measure, lay out, and paint the root
  * and every overlay again in the next frame. Device pixel ratio switches and glyph atlas
- * changes, which also change the font epoch (wui_tk_font_get_epoch()), do not, so the
- * surfaces of windows with different device pixel ratios can share fonts. Keep fonts alive
- * until the surface is finished or the session is detached, and render the scenes of surface
- * with a renderer of the same session. Each frame, call wui_tk_font_begin_frame(fonts, dpr)
- * with the device pixel ratio of the window of surface before wui_tk_surface_tick() and
- * wui_tk_surface_build_scene(), and render another frame when wui_tk_font_needs_frame(fonts)
+ * changes, which also change the font epoch (wui_tk_font_get_epoch()), do not: the widgets
+ * measure their text at the DPI scale of the scale context of surface
+ * (wui_tk_surface_set_scale()), regardless of the ratio of the last wui_tk_font_begin_frame()
+ * call, so the surfaces of windows with different device pixel ratios can share fonts. Keep
+ * fonts alive until the surface is finished or the session is detached, and render the
+ * scenes of surface with a renderer of the same session. Each frame, call
+ * wui_tk_font_begin_frame(fonts, dpr) with the device pixel ratio of the window of surface
+ * before wui_tk_surface_tick() and wui_tk_surface_build_scene(), so that its text runs
+ * rasterize at that ratio, and render another frame when wui_tk_font_needs_frame(fonts)
  * returns true after presenting. Call on the UI thread. Accepts NULL surface as a no-op. */
 WUI_TK_EXPORT void wui_tk_surface_set_fonts(struct wui_tk_surface *surface, wui_tk_font_session *fonts);
 /* Returns the font session borrowed by surface, or NULL when surface is NULL or has no font

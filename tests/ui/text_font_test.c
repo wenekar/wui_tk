@@ -561,6 +561,123 @@ static void shared_session_across_ratios_test(void) {
     wui_tk_font_done_session(fonts);
 }
 
+static wui_tk_vec2i label_size(wui_tk_label *label) {
+    return wui_tk_label_widget(label)->measured_size;
+}
+
+static bool size_eq(wui_tk_vec2i a, wui_tk_vec2i b) {
+    return a.x == b.x && a.y == b.y;
+}
+
+/* Returns the measured size of a label with text and css in a surface at dpr whose own
+ * session started its font frames at dpr before the surface measured anything. */
+static wui_tk_vec2i reference_label_size(float dpr, const char *css, const char *text) {
+    fixture f;
+    init(&f, dpr, true, css);
+    wui_tk_label *label = wui_tk_label_new(f.root, text);
+    assert(label);
+    show(&f, wui_tk_vec2i_make(300, 200));
+    frame(&f, 1000u);
+    const wui_tk_vec2i size = label_size(label);
+    destroy(&f);
+    return size;
+}
+
+/* Windows with different device pixel ratios that share a session measure their text at
+ * their own ratio, regardless of the ratio of the session's last font frame: a window that
+ * mounts before its first font frame, a window that handles an event after the frame of the
+ * other window, and a window that the host rescales to another ratio before its next font
+ * frame measure what a window with a session of its own measures. The pair still goes idle.
+ * The fixture font rounds its baseline differently at ratios 1 and 2 at these sizes. */
+static void ratio_switches_keep_measurements_test(void) {
+    static const char *const sheets[] = {
+        ".label { color: #ffffff; font-size: 13.3px; }",
+        ".label { color: #ffffff; font-size: 15px; }",
+    };
+    const char *text = "Hello World";
+    const wui_tk_vec2i logical = wui_tk_vec2i_make(300, 200);
+    for (size_t k = 0u; k < sizeof(sheets) / sizeof(sheets[0]); k++) {
+        const char *css = sheets[k];
+        const wui_tk_vec2i ref1 = reference_label_size(1.0f, css, text);
+        const wui_tk_vec2i ref2 = reference_label_size(2.0f, css, text);
+
+        /* The last font frame of the session ran at ratio 1 when window b mounts. */
+        wui_tk_font_session *fonts = new_fonts(1.0f);
+        fixture a, b;
+        init_with(&a, 1.0f, fonts, css);
+        init_with(&b, 2.0f, fonts, css);
+        probe pa = {0};
+        probe pb = {0};
+        wui_tk_widget_init(&pa.widget, &PROBE_OPS, NULL);
+        wui_tk_widget_init(&pb.widget, &PROBE_OPS, NULL);
+        assert(wui_tk_widget_add_child(a.root, &pa.widget));
+        assert(wui_tk_widget_add_child(b.root, &pb.widget));
+        wui_tk_label *la = wui_tk_label_new(a.root, text);
+        wui_tk_label *lb = wui_tk_label_new(b.root, text);
+        assert(la && lb);
+        show(&a, logical);
+        show(&b, logical);
+        assert(size_eq(label_size(lb), ref2));
+        uint64_t now = 1000u;
+        for (int i = 0; i < 3; i++, now += 16u) {
+            frame(&a, now);
+            frame(&b, now);
+        }
+        assert(size_eq(label_size(la), ref1) && size_eq(label_size(lb), ref2));
+
+        /* An event for window a arrives after the frame of window b, so the session is at
+         * ratio 2 when window a measures its new label. */
+        wui_tk_label *late = wui_tk_label_new(a.root, text);
+        assert(late);
+        const wui_tk_pointer_event motion = {
+            .pos = wui_tk_vec2i_make(250, 150),
+            .kind = WUI_TK_POINTER_MOTION,
+        };
+        wui_tk_ui_event ev = wui_tk_ui_event_pointer(motion, now);
+        (void)wui_tk_surface_dispatch(&a.surface, &ev);
+        assert(size_eq(label_size(late), ref1));
+
+        /* Once settled, alternating frames neither measure nor request frames. */
+        for (int i = 0; i < 3; i++, now += 16u) {
+            frame(&a, now);
+            frame(&b, now);
+        }
+        const int measures_a = pa.measures;
+        const int measures_b = pb.measures;
+        for (int i = 0; i < 20; i++, now += 16u) {
+            frame(&a, now);
+            assert(!wui_tk_surface_frame_pending(&a.surface));
+            frame(&b, now);
+            assert(!wui_tk_surface_frame_pending(&b.surface));
+        }
+        assert(pa.measures == measures_a && pb.measures == measures_b);
+        assert(size_eq(label_size(la), ref1) && size_eq(label_size(late), ref1));
+        assert(size_eq(label_size(lb), ref2));
+
+        /* Window a moves to ratio 2: the host rescales and resizes it after the last font
+         * frame, which ran at ratio 1, and before its next one. */
+        frame(&b, now);
+        frame(&a, now);
+        now += 16u;
+        a.dpr = 2.0f;
+        wui_tk_surface_set_scale(&a.surface, (wui_tk_css_scale_ctx){
+            .dpi_scale = 2.0f, .cell_w = 16.0f, .cell_h = 32.0f });
+        wui_tk_surface_resize(&a.surface, wui_tk_vec2i_make(2 * logical.x, 2 * logical.y));
+        assert(size_eq(label_size(la), ref2) && size_eq(label_size(late), ref2));
+        for (int i = 0; i < 3; i++, now += 16u) {
+            frame(&a, now);
+            frame(&b, now);
+        }
+        assert(size_eq(label_size(la), ref2) && size_eq(label_size(late), ref2));
+
+        assert(wui_tk_widget_remove_child(a.root, &pa.widget));
+        assert(wui_tk_widget_remove_child(b.root, &pb.widget));
+        destroy(&a);
+        destroy(&b);
+        wui_tk_font_done_session(fonts);
+    }
+}
+
 /* Overlays inherit the font properties of the surface root, and the popup of a dropdown those
  * of its dropdown, so a font rule on the root class sets the font of popups as well. */
 static void overlays_inherit_fonts_test(void) {
@@ -700,6 +817,7 @@ int main(void) {
     relative_font_lengths_test();
     font_epoch_change_invalidates_test();
     shared_session_across_ratios_test();
+    ratio_switches_keep_measurements_test();
     overlays_inherit_fonts_test();
     paint_text_run_helper_test();
     icons_and_tab_bars_test();

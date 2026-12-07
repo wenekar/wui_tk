@@ -900,13 +900,14 @@ static uint32_t ft_query_os_aa_mode(wui_tk_ft_state *st) {
     return st->os_aa_mode;
 }
 
-static uint32_t ft_effective_aa_mode(wui_tk_font_system *sys) {
+/* Returns the antialiasing mode of sys for glyphs rasterized at the device pixel ratio dpr. */
+static uint32_t ft_effective_aa_mode(wui_tk_font_system *sys, float dpr) {
     if (!sys) {
         return WUI_TK_FONT_AA_GRAYSCALE;
     }
     uint32_t mode = sys->aa_mode;
     if (mode == WUI_TK_FONT_AA_AUTO) {
-        if (fabsf(sys->dpr - 1.0f) <= 0.05f && sys->atlas.enable_rgba8) {
+        if (fabsf(dpr - 1.0f) <= 0.05f && sys->atlas.enable_rgba8) {
             mode = ft_query_os_aa_mode((wui_tk_ft_state *)sys->backend_state);
         } else {
             mode = WUI_TK_FONT_AA_GRAYSCALE;
@@ -920,7 +921,7 @@ static uint32_t ft_effective_aa_mode(wui_tk_font_system *sys) {
 }
 
 static uint32_t ft_be_detect_aa_mode(wui_tk_font_system *sys) {
-    return ft_effective_aa_mode(sys);
+    return ft_effective_aa_mode(sys, sys ? sys->dpr : 1.0f);
 }
 
 static void ft_copy_bitmap(const FT_Bitmap *bm, int32_t left, int32_t top,
@@ -1027,7 +1028,7 @@ static void ft_copy_bitmap(const FT_Bitmap *bm, int32_t left, int32_t top,
 }
 
 static bool ft_be_rasterize_glyph(wui_tk_font_system *sys, void *be_face, uint32_t glyph_index,
-                                  float scale_x, float scale_y, uint8_t phase,
+                                  float scale_x, float scale_y, float dpr, uint8_t phase,
                                   uint32_t style_flags, wui_tk_raster_bitmap *out_bm) {
     wui_tk_ft_state *st = (wui_tk_ft_state *)sys->backend_state;
     wui_tk_ft_face *bf = (wui_tk_ft_face *)be_face;
@@ -1042,7 +1043,7 @@ static bool ft_be_rasterize_glyph(wui_tk_font_system *sys, void *be_face, uint32
     FT_Pos hb_adv_26 = (FT_Pos)hb_font_get_glyph_h_advance(bf->hb_font, glyph_index);
     float adv_px = ((float)hb_adv_26 / 64.0f) * scale_x;
 
-    uint32_t aa = ft_effective_aa_mode(sys);
+    uint32_t aa = ft_effective_aa_mode(sys, dpr);
     bool subpx_bgr = (aa == WUI_TK_FONT_AA_BGR);
     FT_Render_Mode render_mode = FT_RENDER_MODE_NORMAL;
     if (aa == WUI_TK_FONT_AA_MONO) {

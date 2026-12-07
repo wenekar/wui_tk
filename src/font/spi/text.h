@@ -103,8 +103,9 @@ wui_tk_status wui_tk_font_shape_run_arena(
  * helpers of wui_tk/font.h can change at a fixed device pixel ratio: a change of settings,
  * attached faces, family chains, or system fallback faces. Unlike wui_tk_font_get_epoch(),
  * the counter ignores device pixel ratio switches and glyph atlas growth and reclaims, which
- * leave measurements at each ratio unchanged. Compare a stored value against the current one
- * to detect stale measurements.
+ * leave measurements at each ratio unchanged, because the helpers measure at the ratio of
+ * their style rather than at the ratio that wui_tk_font_begin_frame() applied. Compare a
+ * stored value against the current one to detect stale measurements.
  * Errors: WUI_TK_ERR_INVALID_ARG when session or aepoch is NULL. */
 wui_tk_status wui_tk_font_get_layout_epoch(const wui_tk_font_session *session, uint64_t *aepoch);
 

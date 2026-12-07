@@ -131,7 +131,7 @@ wui_tk_status wui_tk_font_fetch_grid_glyph(
         }
     }
 
-    wui_tk_size_bucket *bucket = wui_tk_font_ensure_bucket_locked(sys, role, eff_size);
+    wui_tk_size_bucket *bucket = wui_tk_font_ensure_bucket_locked(sys, role, eff_size, sys->dpr);
     if (!bucket) {
         wui_tk_font_mutex_unlock(&sys->mutex);
         return WUI_TK_ERR_OUT_OF_MEMORY;
@@ -239,7 +239,7 @@ wui_tk_status wui_tk_font_shape_grid_run(
     wui_tk_font_mutex_lock(&sys->mutex);
     uint32_t start_atlas_w = sys->atlas.width;
     uint32_t start_atlas_h = sys->atlas.height;
-    wui_tk_size_bucket *bucket = wui_tk_font_ensure_bucket_locked(sys, role, eff_size);
+    wui_tk_size_bucket *bucket = wui_tk_font_ensure_bucket_locked(sys, role, eff_size, sys->dpr);
     if (!bucket) {
         wui_tk_font_mutex_unlock(&sys->mutex);
         return WUI_TK_ERR_OUT_OF_MEMORY;
