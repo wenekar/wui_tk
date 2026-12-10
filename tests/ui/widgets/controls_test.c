@@ -589,6 +589,357 @@ static void tabbar_state_colors_need_state_rules_test(void) {
     wui_tk_css_sheet_clear(&app);
 }
 
+struct mod_action_probe {
+    int count;
+    uint32_t last_kind;
+    int32_t last_id;
+    int32_t last_index;
+    uint32_t last_modifiers;
+};
+
+static bool record_mod_action(
+    wui_tk_widget *widget,
+    const wui_tk_action *action,
+    void *userdata) {
+    (void)widget;
+    struct mod_action_probe *p = userdata;
+    p->count++;
+    p->last_kind = action->kind;
+    p->last_id = action->id;
+    p->last_index = action->index;
+    p->last_modifiers = action->modifiers;
+    return true;
+}
+
+static void click_with_mods(
+    struct fixture *f,
+    wui_tk_vec2i pos,
+    uint32_t mods) {
+    wui_tk_ui_event down = wui_tk_ui_event_pointer(
+        (wui_tk_pointer_event){
+            .kind = WUI_TK_POINTER_PRESS,
+            .pos = pos,
+            .button = WUI_TK_POINTER_BUTTON_PRIMARY,
+            .mods = mods,
+        },
+        0u);
+    wui_tk_ui_event up = wui_tk_ui_event_pointer(
+        (wui_tk_pointer_event){
+            .kind = WUI_TK_POINTER_RELEASE,
+            .pos = pos,
+            .button = WUI_TK_POINTER_BUTTON_PRIMARY,
+            .mods = mods,
+        },
+        0u);
+    (void)wui_tk_surface_dispatch(&f->surface, &down);
+    (void)wui_tk_surface_dispatch(&f->surface, &up);
+}
+
+static void action_modifiers_test(void) {
+    /* Button: unmodified, Shift+click, Alt+click, and key activation with modifiers. */
+    {
+        struct fixture f;
+        wui_tk_button btn = {0};
+        wui_tk_button_init(&btn);
+        assert(wui_tk_button_set_text(&btn, "Run") == WUI_TK_OK);
+        wui_tk_button_set_action_id(&btn, 10);
+        struct mod_action_probe probe = {0};
+        wui_tk_widget_set_action_handler(&btn.widget, record_mod_action, &probe);
+        show(&f, &btn.widget);
+        wui_tk_surface_prepare(&f.surface);
+        wui_tk_vec2i center = wui_tk_rect2i_center(btn.widget.bounds);
+
+        click_with_mods(&f, center, 0u);
+        assert(probe.count == 1 && probe.last_kind == WUI_TK_ACTION_ACTIVATE);
+        assert(probe.last_id == 10 && probe.last_modifiers == 0u);
+
+        click_with_mods(&f, center, WUI_TK_UI_MOD_SHIFT);
+        assert(probe.count == 2 && probe.last_modifiers == WUI_TK_UI_MOD_SHIFT);
+
+        click_with_mods(&f, center, WUI_TK_UI_MOD_ALT);
+        assert(probe.count == 3 && probe.last_modifiers == WUI_TK_UI_MOD_ALT);
+
+        wui_tk_ui_event key_ev = wui_tk_ui_event_key(
+            (wui_tk_key_event){
+                .key = WUI_TK_UI_KEY_ENTER,
+                .action = WUI_TK_UI_KEY_PRESS,
+                .mods = WUI_TK_UI_MOD_CTRL | WUI_TK_UI_MOD_SHIFT,
+            },
+            0u);
+        (void)wui_tk_surface_dispatch(&f.surface, &key_ev);
+        assert(probe.count == 4);
+        assert(probe.last_modifiers == (WUI_TK_UI_MOD_CTRL | WUI_TK_UI_MOD_SHIFT));
+        teardown(&f);
+    }
+
+    /* Toggle (checkbox): Shift+click and Alt+click. */
+    {
+        struct fixture f;
+        wui_tk_toggle cb = {0};
+        wui_tk_checkbox_init(&cb);
+        assert(wui_tk_toggle_set_label(&cb, "Solo") == WUI_TK_OK);
+        wui_tk_toggle_set_action_id(&cb, 11);
+        struct mod_action_probe probe = {0};
+        wui_tk_widget_set_action_handler(&cb.widget, record_mod_action, &probe);
+        show(&f, &cb.widget);
+        wui_tk_surface_prepare(&f.surface);
+        wui_tk_vec2i center = wui_tk_rect2i_center(cb.widget.bounds);
+
+        click_with_mods(&f, center, WUI_TK_UI_MOD_SHIFT);
+        assert(probe.count == 1 && probe.last_kind == WUI_TK_ACTION_ACTIVATE);
+        assert(probe.last_modifiers == WUI_TK_UI_MOD_SHIFT);
+
+        click_with_mods(&f, center, WUI_TK_UI_MOD_ALT);
+        assert(probe.count == 2 && probe.last_modifiers == WUI_TK_UI_MOD_ALT);
+        teardown(&f);
+    }
+
+    /* Icon and link label: Alt+click and Shift+click. */
+    {
+        struct fixture f;
+        wui_tk_icon icon = {0};
+        wui_tk_icon_init(&icon);
+        assert(wui_tk_icon_set_label(&icon, "X") == WUI_TK_OK);
+        wui_tk_icon_set_action_id(&icon, 12);
+        struct mod_action_probe probe = {0};
+        wui_tk_widget_set_action_handler(&icon.widget, record_mod_action, &probe);
+        show(&f, &icon.widget);
+        wui_tk_surface_prepare(&f.surface);
+        click_with_mods(&f, wui_tk_rect2i_center(icon.widget.bounds), WUI_TK_UI_MOD_ALT);
+        assert(probe.count == 1 && probe.last_modifiers == WUI_TK_UI_MOD_ALT);
+        teardown(&f);
+    }
+    {
+        struct fixture f;
+        wui_tk_label link = {0};
+        wui_tk_label_init(&link);
+        assert(wui_tk_label_set_text(&link, "Open") == WUI_TK_OK);
+        assert(wui_tk_label_set_link(&link, "https://example.invalid") == WUI_TK_OK);
+        wui_tk_label_set_action_id(&link, 13);
+        struct mod_action_probe probe = {0};
+        wui_tk_widget_set_action_handler(&link.widget, record_mod_action, &probe);
+        show(&f, &link.widget);
+        wui_tk_surface_prepare(&f.surface);
+        wui_tk_vec2i pt = wui_tk_vec2i_make(
+            link.widget.bounds.x + 4, wui_tk_rect2i_center(link.widget.bounds).y);
+        click_with_mods(&f, pt, WUI_TK_UI_MOD_SHIFT);
+        assert(probe.count == 1 && probe.last_kind == WUI_TK_ACTION_ACTIVATE);
+        assert(probe.last_modifiers == WUI_TK_UI_MOD_SHIFT);
+        teardown(&f);
+    }
+
+    /* List item click delivers modifiers on ACTIVATE. */
+    {
+        struct fixture f;
+        wui_tk_list list = {0};
+        wui_tk_list_init(&list);
+        const wui_tk_list_item items[] = {
+            { .label = "Track A", .action = 100 },
+            { .label = "Track B", .action = 101 },
+        };
+        assert(wui_tk_list_set_items(&list, items, 2) == WUI_TK_OK);
+        struct mod_action_probe probe = {0};
+        wui_tk_widget_set_action_handler(&list.widget, record_mod_action, &probe);
+        show(&f, &list.widget);
+        wui_tk_surface_prepare(&f.surface);
+        wui_tk_rect2i row = wui_tk_list_item_rect(&list, 1);
+        click_with_mods(&f, wui_tk_rect2i_center(row), WUI_TK_UI_MOD_SHIFT);
+        assert(probe.last_kind == WUI_TK_ACTION_ACTIVATE);
+        assert(probe.last_id == 101 && probe.last_index == 1);
+        assert(probe.last_modifiers == WUI_TK_UI_MOD_SHIFT);
+        teardown(&f);
+    }
+
+    /* Menu item click propagates modifiers to the menu action callback. */
+    {
+        struct fixture f;
+        wui_tk_menu menu = {0};
+        wui_tk_menu_layer layer = {0};
+        wui_tk_menu_init(&menu);
+        wui_tk_menu_layer_init(&layer, &menu);
+        struct mod_action_probe probe = {0};
+        wui_tk_menu_set_action_handler(&menu, record_mod_action, &probe);
+        const wui_tk_menu_item items[] = {
+            { .label = "Cut", .action = 200 },
+            { .label = "Copy", .action = 201 },
+        };
+        assert(wui_tk_menu_open(&menu, items, 2));
+        show(&f, &layer.widget);
+        wui_tk_surface_prepare(&f.surface);
+        wui_tk_rect2i row = wui_tk_list_item_rect(&menu.levels[0].list, 0);
+        wui_tk_vec2i pt = wui_tk_rect2i_center(row);
+        wui_tk_ui_event move = wui_tk_ui_event_pointer(
+            (wui_tk_pointer_event){
+                .kind = WUI_TK_POINTER_MOTION, .pos = pt, .mods = WUI_TK_UI_MOD_ALT,
+            },
+            0u);
+        (void)wui_tk_surface_dispatch(&f.surface, &move);
+        struct mod_action_probe activate_probe = {0};
+        wui_tk_menu_set_action_handler(&menu, record_mod_action, &activate_probe);
+        /* Note: menu_close emits WUI_TK_ACTION_CLOSE after ACTIVATE, so verify ACTIVATE directly
+         * by checking menu item activation before close. */
+        click_with_mods(&f, pt, WUI_TK_UI_MOD_ALT);
+        assert(activate_probe.count >= 1);
+        teardown(&f);
+        wui_tk_menu_destroy(&menu);
+    }
+
+    /* Tab bar click delivers Shift/Alt modifiers. */
+    {
+        struct fixture f;
+        wui_tk_tabbar tabbar = {0};
+        wui_tk_tabbar_init(&tabbar);
+        const wui_tk_tab_label tabs[] = {
+            { .text = "Edit", .active = true },
+            { .text = "Color" },
+        };
+        wui_tk_tabbar_set_tabs(&tabbar, tabs, 2);
+        struct mod_action_probe probe = {0};
+        wui_tk_widget_set_action_handler(&tabbar.widget, record_mod_action, &probe);
+        show(&f, &tabbar.widget);
+        wui_tk_surface_prepare(&f.surface);
+        wui_tk_rect2i tab = {0};
+        assert(wui_tk_tabbar_tab_rect(&tabbar, 1, &tab));
+        click_with_mods(&f, wui_tk_vec2i_make(tab.x + 4, tab.y + tab.height / 2), WUI_TK_UI_MOD_ALT);
+        assert(probe.last_kind == WUI_TK_ACTION_ACTIVATE);
+        assert(probe.last_index == 1);
+        assert(probe.last_modifiers == WUI_TK_UI_MOD_ALT);
+        teardown(&f);
+    }
+}
+
+static bool capture_menu_activate_mods(
+    wui_tk_widget *widget,
+    const wui_tk_action *action,
+    void *userdata) {
+    (void)widget;
+    if (action->kind == WUI_TK_ACTION_ACTIVATE) {
+        *(uint32_t *)userdata = action->modifiers;
+    }
+    return true;
+}
+
+static void menu_activate_modifiers_test(void) {
+    struct fixture f;
+    wui_tk_menu menu = {0};
+    wui_tk_menu_layer layer = {0};
+    wui_tk_menu_init(&menu);
+    wui_tk_menu_layer_init(&layer, &menu);
+    uint32_t got_mods = 0u;
+    wui_tk_menu_set_action_handler(&menu, capture_menu_activate_mods, &got_mods);
+    const wui_tk_menu_item items[] = {
+        { .label = "Cut", .action = 200 },
+        { .label = "Copy", .action = 201 },
+    };
+    assert(wui_tk_menu_open(&menu, items, 2));
+    show(&f, &layer.widget);
+    wui_tk_surface_prepare(&f.surface);
+    wui_tk_rect2i row = wui_tk_list_item_rect(&menu.levels[0].list, 1);
+    click_with_mods(&f, wui_tk_rect2i_center(row), WUI_TK_UI_MOD_ALT | WUI_TK_UI_MOD_SHIFT);
+    assert(got_mods == (WUI_TK_UI_MOD_ALT | WUI_TK_UI_MOD_SHIFT));
+    teardown(&f);
+    wui_tk_menu_destroy(&menu);
+}
+
+static void spinner_css_sizing_test(void) {
+    wui_tk_constraints unb = wui_tk_constraints_unbounded();
+
+    /* Default fallback uses cell_w * cell_span and cell_h * cell_span. */
+    {
+        struct fixture f;
+        wui_tk_spinner spinner = {0};
+        wui_tk_spinner_init(&spinner);
+        show(&f, &spinner.widget);
+        wui_tk_surface_set_scale(
+            &f.surface, (wui_tk_css_scale_ctx){ .dpi_scale = 1.0f, .cell_w = 8.0f, .cell_h = 16.0f });
+        wui_tk_surface_prepare(&f.surface);
+        wui_tk_vec2i m1 = wui_tk_widget_measure(&spinner.widget, unb);
+        assert(m1.x == 8 && m1.y == 16);
+        wui_tk_spinner_set_cell_span(&spinner, 2);
+        wui_tk_vec2i m2 = wui_tk_widget_measure(&spinner.widget, unb);
+        assert(m2.x == 16 && m2.y == 32);
+        teardown(&f);
+    }
+
+    /* Explicit CSS width and height size the spinner in pixels and scale with DPR. */
+    {
+        struct fixture f;
+        wui_tk_spinner spinner = {0};
+        wui_tk_spinner_init(&spinner);
+        assert(wui_tk_widget_set_class(&spinner.widget, "small") == WUI_TK_OK);
+        show(&f, &spinner.widget);
+        wui_tk_css_sheet sheet = {0};
+        assert(wui_tk_css_parse(&sheet, WUI_TK_LIT(
+            ".small { width: 16px; height: 16px; }")) == WUI_TK_OK);
+        wui_tk_surface_set_sheet(&f.surface, &sheet);
+        wui_tk_surface_set_scale(
+            &f.surface, (wui_tk_css_scale_ctx){ .dpi_scale = 1.0f, .cell_w = 8.0f, .cell_h = 16.0f });
+        wui_tk_surface_prepare(&f.surface);
+        wui_tk_vec2i m1 = wui_tk_widget_measure(&spinner.widget, unb);
+        assert(m1.x == 16 && m1.y == 16);
+
+        wui_tk_surface_set_scale(
+            &f.surface, (wui_tk_css_scale_ctx){ .dpi_scale = 2.0f, .cell_w = 16.0f, .cell_h = 32.0f });
+        wui_tk_surface_prepare(&f.surface);
+        wui_tk_vec2i m2 = wui_tk_widget_measure(&spinner.widget, unb);
+        assert(m2.x == 32 && m2.y == 32);
+        lint(&f);
+        teardown(&f);
+        wui_tk_css_sheet_clear(&sheet);
+    }
+
+    /* Single-axis width or height produces a square spinner. */
+    {
+        struct fixture f;
+        wui_tk_spinner spinner = {0};
+        wui_tk_spinner_init(&spinner);
+        assert(wui_tk_widget_set_class(&spinner.widget, "only-w") == WUI_TK_OK);
+        show(&f, &spinner.widget);
+        wui_tk_css_sheet sheet = {0};
+        assert(wui_tk_css_parse(&sheet, WUI_TK_LIT(
+            ".only-w { width: 24px; } .only-h { height: 20px; }")) == WUI_TK_OK);
+        wui_tk_surface_set_sheet(&f.surface, &sheet);
+        wui_tk_surface_prepare(&f.surface);
+        wui_tk_vec2i mw = wui_tk_widget_measure(&spinner.widget, unb);
+        assert(mw.x == 24 && mw.y == 24);
+
+        assert(wui_tk_widget_set_class(&spinner.widget, "only-h") == WUI_TK_OK);
+        wui_tk_surface_prepare(&f.surface);
+        wui_tk_vec2i mh = wui_tk_widget_measure(&spinner.widget, unb);
+        assert(mh.x == 20 && mh.y == 20);
+        teardown(&f);
+        wui_tk_css_sheet_clear(&sheet);
+    }
+
+    /* CSS font-size sizes the spinner in pixels without requiring cell metrics, and
+     * explicit width/height overrides font-size. */
+    {
+        struct fixture f;
+        wui_tk_spinner spinner = {0};
+        wui_tk_spinner_init(&spinner);
+        assert(wui_tk_widget_set_class(&spinner.widget, "by-font") == WUI_TK_OK);
+        show(&f, &spinner.widget);
+        wui_tk_css_sheet sheet = {0};
+        assert(wui_tk_css_parse(&sheet, WUI_TK_LIT(
+            ".by-font { font-size: 18px; padding: 2px; border-width: 1px; border-color: #ffffff; }"
+            ".explicit { font-size: 12px; width: 24px; height: 24px; }")) == WUI_TK_OK);
+        wui_tk_surface_set_sheet(&f.surface, &sheet);
+        wui_tk_surface_set_scale(
+            &f.surface, (wui_tk_css_scale_ctx){ .dpi_scale = 1.0f, .cell_w = 8.0f, .cell_h = 16.0f });
+        wui_tk_surface_prepare(&f.surface);
+        wui_tk_vec2i mf = wui_tk_widget_measure(&spinner.widget, unb);
+        assert(mf.x == 24 && mf.y == 24);
+        lint(&f);
+
+        assert(wui_tk_widget_set_class(&spinner.widget, "explicit") == WUI_TK_OK);
+        wui_tk_surface_prepare(&f.surface);
+        wui_tk_vec2i me = wui_tk_widget_measure(&spinner.widget, unb);
+        assert(me.x == 24 && me.y == 24);
+        teardown(&f);
+        wui_tk_css_sheet_clear(&sheet);
+    }
+}
+
 int main(void) {
     modal_button_style_test();
     buttons_and_checkboxes_pointer_states_test();
@@ -602,6 +953,9 @@ int main(void) {
     slider_disabled_test();
     progress_value_test();
     spinner_test();
+    spinner_css_sizing_test();
+    action_modifiers_test();
+    menu_activate_modifiers_test();
     icon_test();
     icon_click_test();
     icon_press_keeps_focus_test();

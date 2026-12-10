@@ -75,15 +75,6 @@ typedef enum wui_tk_cursor {
     WUI_TK_CURSOR_AUTO = 12
 } wui_tk_cursor;
 
-/* Keyboard modifier bit flags combined in input masks. */
-typedef enum wui_tk_mod_flag {
-    WUI_TK_MOD_NONE = 0,
-    WUI_TK_MOD_CTRL = 1 << 0,
-    WUI_TK_MOD_SHIFT = 1 << 1,
-    WUI_TK_MOD_ALT = 1 << 2,
-    WUI_TK_MOD_SUPER = 1 << 3
-} wui_tk_mod_flag;
-
 /* Compositing blend modes defined on 8-bit sRGB channels. */
 typedef enum wui_tk_blend {
     WUI_TK_BLEND_PREMUL = 0,

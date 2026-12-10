@@ -62,7 +62,11 @@ struct wui_tk_cmd_palette;
  * WUI_TK_ACTION_SCROLL when wheel input, scrollbar dragging or paging, or Page Up or Page
  * Down moves its scroll offset; the action carries id 0, index 0, arg 0, and the new offset
  * in pixels in pos (pos.x horizontal, pos.y vertical). wui_tk_widget_set_scroll_offset(),
- * wui_tk_widget_scroll_into_view(), focus changes, and layout clamping do not emit it. */
+ * wui_tk_widget_scroll_into_view(), focus changes, and layout clamping do not emit it.
+ * A wui_tk_input emits WUI_TK_ACTION_COMMIT with its action_id in id and -1 in index when
+ * it loses focus while enabled after its value was edited since gaining focus and not yet
+ * submitted through Enter (WUI_TK_ACTION_ACTIVATE) or replaced with a different value
+ * through wui_tk_input_set_text(). */
 typedef enum wui_tk_action_kind {
     WUI_TK_ACTION_NONE = 0,
     WUI_TK_ACTION_ACTIVATE = 1,
@@ -71,6 +75,7 @@ typedef enum wui_tk_action_kind {
     WUI_TK_ACTION_CLOSE = 4,
     WUI_TK_ACTION_MENU = 5,
     WUI_TK_ACTION_SCROLL = 6,
+    WUI_TK_ACTION_COMMIT = 7,
     WUI_TK_ACTION_USER = 64
 } wui_tk_action_kind;
 
@@ -81,6 +86,11 @@ typedef struct wui_tk_action {
     int32_t index;
     int32_t arg;
     wui_tk_vec2i pos;
+    /* WUI_TK_UI_MOD_* modifier mask from the triggering pointer or key event
+     * (matching the low four bits of wui_tk_input_mod, wui_tk_pointer_event.mods,
+     * and wui_tk_key_event.mods); 0 when a pointer or key event did not trigger
+     * the action. */
+    uint32_t modifiers;
 } wui_tk_action;
 
 /* Callback invoked when a retained widget fires an action. */
@@ -99,7 +109,9 @@ typedef struct wui_tk_action_handler {
  * Keyboard, text edit, drag-and-drop, and pointer events
  * --------------------------------------------------------------------------- */
 
-/* Modifier flags matching WUI_TK_INPUT_MOD_*. */
+/* Four-flag modifier subset (SHIFT, ALT, CTRL, and SUPER) for retained UI pointer, key,
+ * and action payloads. Shares identical bit positions with the low four bits of
+ * wui_tk_input_mod in wui_tk/input.h so host adapters pass modifiers without remapping. */
 typedef enum wui_tk_ui_mod {
     WUI_TK_UI_MOD_SHIFT = 1,
     WUI_TK_UI_MOD_ALT = 2,

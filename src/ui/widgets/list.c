@@ -353,7 +353,8 @@ static wui_tk_rect2i drop_local(const wui_tk_list *l, const wui_tk_list_row *row
     return wui_tk_rect2i_translate(l->state.drop.rect, wui_tk_vec2i_make(-o.x, -o.y));
 }
 
-static bool activate(wui_tk_list *l, int32_t index);
+static bool activate(wui_tk_list *l, int32_t index, uint32_t modifiers);
+static void list_select_mods(wui_tk_list *l, int32_t index, uint32_t modifiers);
 
 static void row_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint) {
     const wui_tk_list_row *row = row_of(widget);
@@ -557,7 +558,7 @@ static bool row_accessibility_action(
         return true;
     }
     if (request->action == WUI_TK_ACCESSIBILITY_ACTION_INVOKE) {
-        return activate(list, index);
+        return activate(list, index, 0u);
     }
     return false;
 }
@@ -570,11 +571,12 @@ static const wui_tk_widget_ops ROW_OPS = {
     .accessibility_action = row_accessibility_action
 };
 
-static void notify(wui_tk_list *l, wui_tk_action_kind kind, int32_t index) {
+static void notify(wui_tk_list *l, wui_tk_action_kind kind, int32_t index, uint32_t modifiers) {
     wui_tk_action act = {0};
     act.kind = kind;
     act.id = index >= 0 ? l->state.items[index].action : -1;
     act.index = index;
+    act.modifiers = modifiers;
     wui_tk_widget_notify(&l->widget, act);
 }
 
@@ -594,13 +596,13 @@ static void set_pressed(wui_tk_list *l, bool pressed) {
     }
 }
 
-static void set_hovered(wui_tk_list *l, int32_t index) {
+static void set_hovered(wui_tk_list *l, int32_t index, uint32_t modifiers) {
     if (l->state.hovered == index) {
         return;
     }
     l->state.hovered = index;
     wui_tk_widget_invalidate_flags(&l->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
-    notify(l, WUI_TK_ACTION_HIGHLIGHT, index);
+    notify(l, WUI_TK_ACTION_HIGHLIGHT, index, modifiers);
 }
 
 static void drop_clear(wui_tk_list *l) {
@@ -690,7 +692,7 @@ static void drop_at(wui_tk_list *l, wui_tk_vec2i pos) {
     wui_tk_widget_invalidate_flags(&l->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
 }
 
-void wui_tk_list_select_edge(wui_tk_list *l, int32_t dir) {
+static void select_edge_mods(wui_tk_list *l, int32_t dir, uint32_t modifiers) {
     if (!l || l->state.n == 0 || dir == 0) {
         return;
     }
@@ -698,36 +700,59 @@ void wui_tk_list_select_edge(wui_tk_list *l, int32_t dir) {
     int32_t start = dir > 0 ? 0 : l->state.n - 1;
     for (int32_t i = start; i >= 0 && i < l->state.n; i += dir) {
         if (selectable(&l->state.items[i])) {
-            wui_tk_list_select(l, i);
+            list_select_mods(l, i, modifiers);
             return;
         }
     }
 }
 
-static bool activate(wui_tk_list *l, int32_t index) {
+void wui_tk_list_select_edge(wui_tk_list *l, int32_t dir) {
+    select_edge_mods(l, dir, 0u);
+}
+
+static bool activate(wui_tk_list *l, int32_t index, uint32_t modifiers) {
     if (index < 0 || index >= l->state.n || !selectable(&l->state.items[index])) {
         return false;
     }
     uint64_t row = wui_tk_widget_accessibility_id(&l->state.rows[index].widget);
-    wui_tk_list_select(l, index);
+    list_select_mods(l, index, modifiers);
     if (!wui_tk_widget_is_destroyed(&l->widget) && index < l->state.n &&
         wui_tk_widget_accessibility_id(&l->state.rows[index].widget) == row) {
-        notify(l, WUI_TK_ACTION_ACTIVATE, index);
+        notify(l, WUI_TK_ACTION_ACTIVATE, index, modifiers);
     }
     return true;
 }
 
-static void step_without_wrap(wui_tk_list *l, int32_t dir) {
+static void step_without_wrap(wui_tk_list *l, int32_t dir, uint32_t modifiers) {
     int32_t index = l->state.selected;
     if (index < 0) {
         index = dir > 0 ? -1 : l->state.n;
     }
     for (index += dir; index >= 0 && index < l->state.n; index += dir) {
         if (selectable(&l->state.items[index])) {
-            wui_tk_list_select(l, index);
+            list_select_mods(l, index, modifiers);
             return;
         }
     }
+}
+
+static int32_t list_step_mods(wui_tk_list *l, int32_t dir, uint32_t modifiers) {
+    if (!l || l->state.n <= 0 || dir == 0) {
+        return -1;
+    }
+    dir = dir > 0 ? 1 : -1;
+    int32_t i = l->state.selected;
+    if (i < 0) {
+        i = dir > 0 ? -1 : 0;
+    }
+    for (int32_t k = 0; k < l->state.n; k++) {
+        i = (i + dir + l->state.n) % l->state.n;
+        if (selectable(&l->state.items[i])) {
+            list_select_mods(l, i, modifiers);
+            return i;
+        }
+    }
+    return -1;
 }
 
 /* Row widgets are internal, so the list reveals the selected row itself: an application
@@ -748,15 +773,15 @@ static bool list_key(wui_tk_list *l, const wui_tk_key_event *key) {
             return true;
         }
         if (l->state.stop_at_edges) {
-            step_without_wrap(l, key->key == WUI_TK_UI_KEY_DOWN ? 1 : -1);
+            step_without_wrap(l, key->key == WUI_TK_UI_KEY_DOWN ? 1 : -1, key->mods);
         } else {
-            wui_tk_list_step(l, key->key == WUI_TK_UI_KEY_DOWN ? 1 : -1);
+            list_step_mods(l, key->key == WUI_TK_UI_KEY_DOWN ? 1 : -1, key->mods);
         }
         reveal_selected(l);
         return true;
     case WUI_TK_UI_KEY_HOME:
     case WUI_TK_UI_KEY_END:
-        wui_tk_list_select_edge(l, key->key == WUI_TK_UI_KEY_HOME ? 1 : -1);
+        select_edge_mods(l, key->key == WUI_TK_UI_KEY_HOME ? 1 : -1, key->mods);
         reveal_selected(l);
         return true;
     case WUI_TK_UI_KEY_ENTER: {
@@ -767,7 +792,7 @@ static bool list_key(wui_tk_list *l, const wui_tk_key_event *key) {
         if (index < 0 || (l->state.items[index].flags & WUI_TK_LIST_ITEM_SUBMENU) != 0u) {
             return false;
         }
-        return activate(l, index);
+        return activate(l, index, key->mods);
     }
     default:
         return false;
@@ -800,17 +825,17 @@ static bool list_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
     const wui_tk_pointer_event *p = &event->data.pointer;
     switch (p->kind) {
     case WUI_TK_POINTER_MOTION:
-        set_hovered(l, row_at(l, p->pos));
+        set_hovered(l, row_at(l, p->pos), p->mods);
         return false;
     case WUI_TK_POINTER_LEAVE:
         set_pressed(l, false);
-        set_hovered(l, -1);
+        set_hovered(l, -1, p->mods);
         return false;
     case WUI_TK_POINTER_PRESS:
         if (p->button != 0u) {
             return false;
         }
-        set_hovered(l, row_at(l, p->pos));
+        set_hovered(l, row_at(l, p->pos), p->mods);
         if (l->state.hovered >= 0 && selectable(&l->state.items[l->state.hovered])) {
             set_pressed(l, true);
             if (l->state.allow_focus) {
@@ -826,7 +851,7 @@ static bool list_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
     case WUI_TK_POINTER_RELEASE:
         if (p->button != 0u) return false;
         set_pressed(l, false);
-        return activate(l, l->state.hovered);
+        return activate(l, l->state.hovered, p->mods);
     default:
         return false;
     }
@@ -1092,7 +1117,7 @@ int32_t wui_tk_list_hovered(const wui_tk_list *l) {
     return l ? l->state.hovered : -1;
 }
 
-void wui_tk_list_select(wui_tk_list *l, int32_t index) {
+static void list_select_mods(wui_tk_list *l, int32_t index, uint32_t modifiers) {
     if (!l) {
         return;
     }
@@ -1104,26 +1129,15 @@ void wui_tk_list_select(wui_tk_list *l, int32_t index) {
     }
     l->state.selected = index;
     wui_tk_widget_invalidate_flags(&l->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
-    notify(l, WUI_TK_ACTION_CHANGE, index);
+    notify(l, WUI_TK_ACTION_CHANGE, index, modifiers);
+}
+
+void wui_tk_list_select(wui_tk_list *l, int32_t index) {
+    list_select_mods(l, index, 0u);
 }
 
 int32_t wui_tk_list_step(wui_tk_list *l, int32_t dir) {
-    if (!l || l->state.n <= 0 || dir == 0) {
-        return -1;
-    }
-    dir = dir > 0 ? 1 : -1;
-    int32_t i = l->state.selected;
-    if (i < 0) {
-        i = dir > 0 ? -1 : 0;
-    }
-    for (int32_t k = 0; k < l->state.n; k++) {
-        i = (i + dir + l->state.n) % l->state.n;
-        if (selectable(&l->state.items[i])) {
-            wui_tk_list_select(l, i);
-            return i;
-        }
-    }
-    return -1;
+    return list_step_mods(l, dir, 0u);
 }
 
 wui_tk_rect2i wui_tk_list_item_rect(const wui_tk_list *l, int32_t index) {

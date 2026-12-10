@@ -87,7 +87,7 @@ static void palette_prepare(wui_tk_widget *widget) {
     }
 }
 
-static void choose(wui_tk_cmd_palette *p, int32_t index) {
+static void choose(wui_tk_cmd_palette *p, int32_t index, uint32_t modifiers) {
     const wui_tk_list_item *item = wui_tk_list_item_at(&p->list, index);
     if (!item) {
         return;
@@ -96,6 +96,7 @@ static void choose(wui_tk_cmd_palette *p, int32_t index) {
     act.kind = WUI_TK_ACTION_ACTIVATE;
     act.id = item->action;
     act.index = index;
+    act.modifiers = modifiers;
     wui_tk_widget_notify(&p->widget, act);
     wui_tk_cmd_palette_close(p);
 }
@@ -106,6 +107,9 @@ static bool input_action(
     void *userdata) {
     (void)source;
     wui_tk_cmd_palette *p = (wui_tk_cmd_palette *)userdata;
+    if (action->kind == WUI_TK_ACTION_COMMIT) {
+        return true;
+    }
     if (action->kind != WUI_TK_ACTION_CHANGE) {
         return false;
     }
@@ -120,7 +124,7 @@ static bool list_action(
     void *userdata) {
     (void)source;
     if (action->kind == WUI_TK_ACTION_ACTIVATE) {
-        choose((wui_tk_cmd_palette *)userdata, action->index);
+        choose((wui_tk_cmd_palette *)userdata, action->index, action->modifiers);
     }
     return true;
 }
@@ -153,7 +157,7 @@ static bool palette_key(wui_tk_cmd_palette *p, const wui_tk_key_event *key) {
         return true;
     case WUI_TK_UI_KEY_ENTER:
         if (key->action == WUI_TK_UI_KEY_PRESS) {
-            choose(p, wui_tk_list_selected(&p->list));
+            choose(p, wui_tk_list_selected(&p->list), key->mods);
         }
         return true;
     case WUI_TK_UI_KEY_CHAR:

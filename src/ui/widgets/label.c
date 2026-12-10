@@ -475,11 +475,12 @@ static void update_pseudo(wui_tk_label *label) {
     wui_tk_widget_set_style_pseudo(&label->widget, pseudo);
 }
 
-static void activate(wui_tk_label *label) {
+static void activate(wui_tk_label *label, uint32_t modifiers) {
     wui_tk_action act = {0};
     act.kind = WUI_TK_ACTION_ACTIVATE;
     act.id = label->state.action_id;
     act.index = -1;
+    act.modifiers = modifiers;
     bool handled = wui_tk_widget_notify(&label->widget, act);
     if (!handled && !wui_tk_widget_is_destroyed(&label->widget) && label->state.link) {
         wui_tk_surface_open_url(wui_tk_widget_surface(&label->widget), label->state.link);
@@ -518,7 +519,7 @@ static bool label_accessibility_action(
         return false;
     }
     if (request->action == WUI_TK_ACCESSIBILITY_ACTION_INVOKE && label->state.link) {
-        activate(label);
+        activate(label, 0u);
         return true;
     }
     if (request->action == WUI_TK_ACCESSIBILITY_ACTION_SET_SELECTION && label->state.selectable) {
@@ -608,7 +609,7 @@ static bool label_key(wui_tk_label *label, const wui_tk_key_event *key) {
     if (label->state.link && key_only &&
         (key->key == WUI_TK_UI_KEY_ENTER || (key->key == WUI_TK_UI_KEY_CHAR && key->text == ' '))) {
         if (key->action == WUI_TK_UI_KEY_PRESS) {
-            activate(label);
+            activate(label, key->mods);
         }
         return true;
     }
@@ -694,7 +695,7 @@ static bool label_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
         wui_tk_widget_release_pointer(widget);
         update_pseudo(label);
         if (open) {
-            activate(label);
+            activate(label, p->mods);
         }
         return true;
     }

@@ -128,9 +128,9 @@ When `wui_tk_view_mount()` or `wui_tk_view_update()` fails with a non-NULL `out_
 
 ## Actions and state
 
-An action originates at its source widget and bubbles up through ancestor widgets until a handler returns `true`. Each `wui_tk_action` carries a kind, an integer `id`, an item `index`, an extra `arg`, and a `pos` coordinate, with each widget populating the fields relevant to its action; see [Actions](ui-library-state.md#actions) for the action kinds.
+An action originates at its source widget and bubbles up through ancestor widgets until a handler returns `true`. Each `wui_tk_action` carries a kind, an integer `id`, an item `index`, an extra `arg`, a `pos` coordinate, and a `WUI_TK_UI_MOD_*` `modifiers` mask, with each widget populating the fields relevant to its action; see [Actions](ui-library-state.md#actions) for the action kinds.
 
-A `wui_tk_input` emits `WUI_TK_ACTION_CHANGE` for user and accessibility edits. `wui_tk_input_set_text()` loads a value without emitting a change action, replacing the text, clearing undo history, and moving the caret to the end. Never set input text on every paint or frame; the screen owns application state and updates controls only when that state changes.
+A `wui_tk_input` emits `WUI_TK_ACTION_CHANGE` for user and accessibility edits and `WUI_TK_ACTION_COMMIT` when an edited, enabled input loses focus without being submitted via Enter. `wui_tk_input_set_text()` loads a value without emitting a change action: unchanged normalized text preserves the caret, selection, undo history, and pending commit, while a different value replaces the text, clears undo history, and moves the caret to the end. Multi-window SDL3 hosts can wire clipboard, IME, and double-click callbacks with `wui_tk_host_sdl3_surface_host()` and forward per-window `SDL_Event` values into a `wui_tk_surface` with `wui_tk_host_sdl3_dispatch_surface_event()` (`wui_tk/host_sdl3.h`).
 
 Call `wui_tk_yasl_host_request_close()` to trigger the host's close hook, or `wui_tk_yasl_window_close()` to close the window directly. Never free the screen struct or its view from inside an input or action callback; keep callback userdata and widgets valid until the callback returns.
 

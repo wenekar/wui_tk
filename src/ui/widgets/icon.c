@@ -169,6 +169,7 @@ static bool icon_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
         act.kind = WUI_TK_ACTION_ACTIVATE;
         act.id = icon->state.action_id;
         act.index = -1;
+        act.modifiers = pointer->mods;
         wui_tk_widget_notify(widget, act);
         return true;
     }

@@ -149,7 +149,7 @@ static void slider_sync(wui_tk_slider *slider) {
     wui_tk_widget_invalidate_flags(&slider->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
 }
 
-static void slider_commit(wui_tk_slider *slider, float value) {
+static void slider_commit(wui_tk_slider *slider, float value, uint32_t modifiers) {
     float next = slider_quantize(slider, value);
     if (next == slider->state.value) {
         return;
@@ -160,10 +160,11 @@ static void slider_commit(wui_tk_slider *slider, float value) {
     act.kind = WUI_TK_ACTION_CHANGE;
     act.id = slider->state.action_id;
     act.arg = (int32_t)lroundf(next * 1000.0f);
+    act.modifiers = modifiers;
     wui_tk_widget_notify(&slider->widget, act);
 }
 
-static void slider_set_from_x(wui_tk_slider *slider, int32_t x) {
+static void slider_set_from_x(wui_tk_slider *slider, int32_t x, uint32_t modifiers) {
     wui_tk_rect2i bounds = slider->widget.bounds;
     if (bounds.width <= 0) {
         return;
@@ -171,7 +172,7 @@ static void slider_set_from_x(wui_tk_slider *slider, int32_t x) {
     float ratio = (float)(x - bounds.x) / (float)bounds.width;
     ratio = clampf(ratio, 0.0f, 1.0f);
     float value = slider->state.min + ratio * (slider->state.max - slider->state.min);
-    slider_commit(slider, value);
+    slider_commit(slider, value, modifiers);
 }
 
 static bool slider_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
@@ -205,16 +206,16 @@ static bool slider_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
         float step = slider->state.step > 0.0f ? slider->state.step : 0.01f;
         switch (key->key) {
         case WUI_TK_UI_KEY_LEFT:
-            slider_commit(slider, slider->state.value - step);
+            slider_commit(slider, slider->state.value - step, key->mods);
             return true;
         case WUI_TK_UI_KEY_RIGHT:
-            slider_commit(slider, slider->state.value + step);
+            slider_commit(slider, slider->state.value + step, key->mods);
             return true;
         case WUI_TK_UI_KEY_HOME:
-            slider_commit(slider, slider->state.min);
+            slider_commit(slider, slider->state.min, key->mods);
             return true;
         case WUI_TK_UI_KEY_END:
-            slider_commit(slider, slider->state.max);
+            slider_commit(slider, slider->state.max, key->mods);
             return true;
         default:
             return false;
@@ -228,7 +229,7 @@ static bool slider_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
     switch (pointer->kind) {
     case WUI_TK_POINTER_MOTION:
         if ((slider->state.flags & SLIDER_PRESSED) != 0u) {
-            slider_set_from_x(slider, pointer->pos.x);
+            slider_set_from_x(slider, pointer->pos.x, pointer->mods);
             return true;
         }
         if (inside == ((slider->state.flags & SLIDER_HOVERED) != 0u)) {
@@ -253,7 +254,7 @@ static bool slider_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
         slider_sync(slider);
         wui_tk_widget_focus(widget);
         wui_tk_widget_capture_pointer(widget);
-        slider_set_from_x(slider, pointer->pos.x);
+        slider_set_from_x(slider, pointer->pos.x, pointer->mods);
         return true;
     case WUI_TK_POINTER_RELEASE: {
         if (pointer->button != 0u) {
@@ -300,10 +301,10 @@ static bool slider_accessibility_action(
     float step = slider->state.step > 0.0f ? slider->state.step : 0.01f;
     switch (request->action) {
     case WUI_TK_ACCESSIBILITY_ACTION_INCREMENT:
-        slider_commit(slider, slider->state.value + step);
+        slider_commit(slider, slider->state.value + step, 0u);
         return true;
     case WUI_TK_ACCESSIBILITY_ACTION_DECREMENT:
-        slider_commit(slider, slider->state.value - step);
+        slider_commit(slider, slider->state.value - step, 0u);
         return true;
     case WUI_TK_ACCESSIBILITY_ACTION_SET_VALUE: {
         if (!request->value) {
@@ -314,7 +315,7 @@ static bool slider_accessibility_action(
         if (end == request->value || !isfinite(value)) {
             return false;
         }
-        slider_commit(slider, value);
+        slider_commit(slider, value, 0u);
         return true;
     }
     default:

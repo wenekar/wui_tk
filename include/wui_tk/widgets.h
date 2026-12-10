@@ -142,13 +142,18 @@ WUI_TK_EXPORT void wui_tk_input_on_submit(wui_tk_input *input, wui_tk_input_subm
 WUI_TK_EXPORT const char *wui_tk_input_text(const wui_tk_input *in);
 WUI_TK_EXPORT size_t wui_tk_input_caret(const wui_tk_input *in);
 WUI_TK_EXPORT bool wui_tk_input_selection(const wui_tk_input *in, size_t *start, size_t *end);
-/* Copies text into a single-line input, moves the caret to the end, and clears edit
- * history. Pass NULL to clear. Returns WUI_TK_ERR_INVALID_ARG for a NULL or destroyed
- * input, WUI_TK_ERR_OVERFLOW for more than INT_MAX bytes, or WUI_TK_ERR_OUT_OF_MEMORY. */
+/* Copies normalized single-line UTF-8 text into the input. When the normalized result
+ * equals the current text, returns WUI_TK_OK without reallocating, moving the caret or
+ * selection, or clearing edit history. Otherwise replaces the text, moves the caret to
+ * the end, clears edit history, and clears any pending focus-out commit without emitting
+ * WUI_TK_ACTION_CHANGE. Pass NULL to clear. Returns WUI_TK_ERR_INVALID_ARG for a NULL or
+ * destroyed input, WUI_TK_ERR_OVERFLOW for more than INT_MAX bytes, or
+ * WUI_TK_ERR_OUT_OF_MEMORY. */
 WUI_TK_EXPORT wui_tk_status wui_tk_input_set_text(wui_tk_input *in, const char *utf8);
-/* Copies text displayed when the input is empty. Pass NULL to clear. Returns
- * WUI_TK_ERR_INVALID_ARG for a NULL or destroyed input, WUI_TK_ERR_OVERFLOW for more
- * than INT_MAX bytes, or WUI_TK_ERR_OUT_OF_MEMORY. */
+/* Copies normalized UTF-8 placeholder text displayed when the input is empty. Returns
+ * WUI_TK_OK without reallocating or invalidating paint when the normalized text is
+ * unchanged. Pass NULL to clear. Returns WUI_TK_ERR_INVALID_ARG for a NULL or destroyed
+ * input, WUI_TK_ERR_OVERFLOW for more than INT_MAX bytes, or WUI_TK_ERR_OUT_OF_MEMORY. */
 WUI_TK_EXPORT wui_tk_status wui_tk_input_set_placeholder(wui_tk_input *in, const char *utf8);
 WUI_TK_EXPORT void wui_tk_input_set_action_id(wui_tk_input *in, int32_t id);
 WUI_TK_EXPORT void wui_tk_input_select_all(wui_tk_input *in);

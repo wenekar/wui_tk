@@ -5,9 +5,8 @@
 #include "wui_tk/accessibility.h"
 #include "wui_tk/widgets.h"
 
-#include <stdlib.h>
 #include <math.h>
-#include <stdio.h>
+#include <stdlib.h>
 
 #define SPINNER_TICK_MS 90u
 #define SPINNER_STEPS 8
@@ -20,6 +19,14 @@ static int32_t spinner_span(const wui_tk_spinner *spinner) {
     return spinner->state.cell_span > 0 ? spinner->state.cell_span : 1;
 }
 
+static bool spinner_definite_size(wui_tk_css_value v, int32_t basis) {
+    return v.unit == WUI_TK_CSS_UNIT_PX ||
+           v.unit == WUI_TK_CSS_UNIT_EM ||
+           v.unit == WUI_TK_CSS_UNIT_REM ||
+           v.unit == WUI_TK_CSS_UNIT_CH ||
+           (v.unit == WUI_TK_CSS_UNIT_PERCENT && basis < INT32_MAX / 2);
+}
+
 static wui_tk_vec2i spinner_measure(
     const wui_tk_widget *widget,
     wui_tk_constraints constraints) {
@@ -28,15 +35,52 @@ static wui_tk_vec2i spinner_measure(
     if (!spinner) {
         return wui_tk_vec2i_make(0, 0);
     }
-    int32_t advance = wui_tk_widget_cell_w(widget);
-    int32_t cell_h = wui_tk_widget_cell_h(widget);
-    wui_tk_insets2i pad = wui_tk_css_ctx_insets(&widget->style_scale, widget->style.padding, 0);
+    const wui_tk_css_style *style = &widget->style;
+    const wui_tk_css_scale_ctx *scale = &widget->style_scale;
+    wui_tk_insets2i pad = wui_tk_css_ctx_insets(scale, style->padding, 0);
     wui_tk_vec2i extent = wui_tk_insets2i_extent(pad);
     int32_t border = wui_tk_widget_border_width(widget);
-    int32_t side = spinner_span(spinner);
-    wui_tk_vec2i natural = wui_tk_vec2i_make(
-        advance * side + extent.x + 2 * border,
-        cell_h * side + extent.y + 2 * border);
+    int64_t chrome_x = (int64_t)extent.x + 2 * (int64_t)border;
+    int64_t chrome_y = (int64_t)extent.y + 2 * (int64_t)border;
+
+    bool has_w = spinner_definite_size(style->width, constraints.max.x);
+    bool has_h = spinner_definite_size(style->height, constraints.max.y);
+    wui_tk_vec2i natural;
+    if (has_w || has_h) {
+        int32_t css_w = has_w
+            ? wui_tk_css_resolve_int(style->width, (float)constraints.max.x, 0.0f, scale, true)
+            : 0;
+        int32_t css_h = has_h
+            ? wui_tk_css_resolve_int(style->height, (float)constraints.max.y, 0.0f, scale, true)
+            : 0;
+        if (has_w && has_h) {
+            natural = wui_tk_vec2i_make(css_w, css_h);
+        } else if (has_w) {
+            int64_t inner = (int64_t)css_w > chrome_x ? (int64_t)css_w - chrome_x : 0;
+            natural = wui_tk_vec2i_make(css_w, wui_tk_sat_i32(inner + chrome_y));
+        } else {
+            int64_t inner = (int64_t)css_h > chrome_y ? (int64_t)css_h - chrome_y : 0;
+            natural = wui_tk_vec2i_make(wui_tk_sat_i32(inner + chrome_x), css_h);
+        }
+    } else {
+        int32_t side = spinner_span(spinner);
+        float font_px = wui_tk_css_font_size(style, scale, 0.0f);
+        if (font_px > 0.0f) {
+            int32_t px = wui_tk_css_float_to_int(font_px, true);
+            if (px < 1) {
+                px = 1;
+            }
+            natural = wui_tk_vec2i_make(
+                wui_tk_sat_i32((int64_t)px * side + chrome_x),
+                wui_tk_sat_i32((int64_t)px * side + chrome_y));
+        } else {
+            int32_t advance = wui_tk_widget_cell_w(widget);
+            int32_t cell_h = wui_tk_widget_cell_h(widget);
+            natural = wui_tk_vec2i_make(
+                wui_tk_sat_i32((int64_t)advance * side + chrome_x),
+                wui_tk_sat_i32((int64_t)cell_h * side + chrome_y));
+        }
+    }
     return wui_tk_constraints_clamp(constraints, natural);
 }
 
@@ -53,6 +97,8 @@ static void spinner_paint(const wui_tk_widget *widget, wui_tk_paint_context *pai
     if (wui_tk_paint_box(paint, bounds, &box, &fill)) {
         content = fill;
     }
+    wui_tk_insets2i pad = wui_tk_css_ctx_insets(&widget->style_scale, widget->style.padding, 0);
+    content = wui_tk_rect2i_apply_insets(content, pad);
     if (wui_tk_rect2i_is_empty(content)) {
         return;
     }
@@ -143,7 +189,6 @@ void wui_tk_spinner_set_cell_span(wui_tk_spinner *spinner, int32_t cells) {
     if (!spinner) {
         return;
     }
-    wui_tk_spinner_widget(spinner);
     if (cells < 1) {
         cells = 1;
     }
@@ -162,7 +207,6 @@ void wui_tk_spinner_set_running(wui_tk_spinner *spinner, bool running) {
     if (!spinner) {
         return;
     }
-    wui_tk_spinner_widget(spinner);
     if (spinner->state.running == running) {
         return;
     }
