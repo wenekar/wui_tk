@@ -8,6 +8,9 @@
 #include "wui_tk/grid.h"
 #include "wui_tk/host_spi.h"
 #include "wui_tk/host_yasl.h"
+#if defined(WUI_TK_ENABLE_SDL3) && WUI_TK_ENABLE_SDL3
+#include "wui_tk/host_sdl3.h"
+#endif
 #include "wui_tk/wui_tk.h"
 
 #include <assert.h>
@@ -89,6 +92,16 @@ int main(void) {
     wui_tk_ui_event focus_ev = wui_tk_ui_event_window_focus(true, 0u);
     wui_tk_surface_deliver_window_focus(NULL, NULL, NULL);
     wui_tk_surface_deliver_window_focus(&surface, &root, &focus_ev);
+    wui_tk_action commit_act = {0};
+    commit_act.kind = WUI_TK_ACTION_COMMIT;
+    commit_act.modifiers = WUI_TK_UI_MOD_SHIFT;
+    assert(commit_act.kind == WUI_TK_ACTION_COMMIT && commit_act.modifiers == WUI_TK_UI_MOD_SHIFT);
+#if defined(WUI_TK_ENABLE_SDL3) && WUI_TK_ENABLE_SDL3
+    wui_tk_host_sdl3_surface_state sdl_state = {0};
+    wui_tk_surface_host sdl_host = wui_tk_host_sdl3_surface_host(&sdl_state, NULL);
+    assert(sdl_host.userdata == &sdl_state);
+    assert(!wui_tk_host_sdl3_dispatch_surface_event(&sdl_state, &surface, NULL));
+#endif
     wui_tk_surface_destroy(&surface);
     wui_tk_widget_destroy(&root);
 

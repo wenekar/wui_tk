@@ -193,7 +193,7 @@ static void step_selection(wui_tk_dropdown *d, int32_t dir) {
     }
 }
 
-static void choose(wui_tk_dropdown *d, int32_t index) {
+static void choose(wui_tk_dropdown *d, int32_t index, uint32_t modifiers) {
     if (index < 0 || (size_t)index >= d->state.count) {
         return;
     }
@@ -209,6 +209,7 @@ static void choose(wui_tk_dropdown *d, int32_t index) {
         act.kind = WUI_TK_ACTION_CHANGE;
         act.id = d->state.action_id;
         act.index = index;
+        act.modifiers = modifiers;
         wui_tk_widget_notify(&d->widget, act);
     }
 }
@@ -218,17 +219,23 @@ static bool popup_action(
     const wui_tk_action *action,
     void *userdata) {
     wui_tk_dropdown *d = (wui_tk_dropdown *)userdata;
-    if (source == wui_tk_input_widget(&d->search) && action->kind == WUI_TK_ACTION_CHANGE) {
-        if (!filter(d)) {
-            wui_tk_dropdown_close(d);
+    if (source == wui_tk_input_widget(&d->search)) {
+        if (action->kind == WUI_TK_ACTION_CHANGE) {
+            if (!filter(d)) {
+                wui_tk_dropdown_close(d);
+            }
+            return true;
         }
-        return true;
+        if (action->kind == WUI_TK_ACTION_COMMIT) {
+            return true;
+        }
+        return false;
     }
     if (source != wui_tk_list_widget(&d->list)) {
         return false;
     }
     if (action->kind == WUI_TK_ACTION_ACTIVATE) {
-        choose(d, action->id);
+        choose(d, action->id, action->modifiers);
     } else if (action->kind == WUI_TK_ACTION_CHANGE) {
         reveal_selection(d);
     }
@@ -288,7 +295,7 @@ static bool layer_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
         if (selected >= 0) {
             const wui_tk_list_item *item = wui_tk_list_item_at(&d->list, selected);
             if (item && (item->flags & (WUI_TK_LIST_ITEM_DISABLED | WUI_TK_LIST_ITEM_SEPARATOR)) == 0u) {
-                choose(d, item->action);
+                choose(d, item->action, event->data.key.mods);
             }
         }
         return true;

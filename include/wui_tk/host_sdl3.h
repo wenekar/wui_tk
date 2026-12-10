@@ -55,6 +55,19 @@ typedef struct wui_tk_host_sdl3_state {
     void *sdl_cursors[9];
 } wui_tk_host_sdl3_state;
 
+/* Per-window state for dispatching SDL3 events into a caller-owned wui_tk_surface.
+ * Zero-initialized {0} is valid and defaults to a device pixel ratio of 1.0 without a bound
+ * SDL_Window. Borrows window and userdata; the caller owns both the window and this struct. */
+typedef struct wui_tk_host_sdl3_surface_state {
+    struct SDL_Window *window;
+    void *userdata;
+    float dpr;
+    uint32_t double_click_ms;
+    bool double_click_queried;
+    bool paste_pending;
+    bool text_input_active;
+} wui_tk_host_sdl3_surface_state;
+
 /* Wayland interactive resize presentation pacer wrapping the SDL property contract.
  * Zero-initialized {0} is valid and inactive until initialization succeeds. */
 struct wui_tk_wayland_resize_impl;
@@ -64,6 +77,34 @@ typedef struct wui_tk_wayland_resize {
 
 /* Releases cached SDL cursor objects in state and resets *state to zero. Ignores NULL. */
 WUI_TK_EXPORT void wui_tk_host_sdl3_destroy(wui_tk_host_sdl3_state *state);
+
+/* Initializes state for window (NULL selects headless operation at a device pixel ratio of
+ * 1.0) and returns a wui_tk_surface_host wired to SDL3 clipboard, IME text-input area, and
+ * platform double-click interval callbacks with userdata set to state. Keep state alive
+ * while the surface uses the returned host; callers that override host callbacks such as
+ * request_frame or open_url can read their own context from state->userdata. Returns a
+ * zeroed host when state is NULL. */
+WUI_TK_EXPORT wui_tk_surface_host wui_tk_host_sdl3_surface_host(
+    wui_tk_host_sdl3_surface_state *state,
+    struct SDL_Window *window);
+
+/* Translates and dispatches a single SDL_Event into surface using per-window state.
+ * Processes pointer motion, mouse buttons (with click counts and modifier flags),
+ * horizontal and vertical mouse wheel scrolling, pointer leave, keyboard and keypad keys
+ * (setting text_deferred while IME text input is active), committed text, IME composition
+ * (SDL_EVENT_TEXT_EDITING), file drops (SDL_EVENT_DROP_FILE), window focus transitions,
+ * and window resize, pixel-size, and display-scale changes. Scales logical SDL pointer and
+ * drop coordinates by the device pixel ratio of state->window (or state->dpr when
+ * state->window is NULL), updates surface viewport and DPI scale on geometry or scale
+ * events, and flushes deferred clipboard paste requests raised through the paste_text
+ * callback of wui_tk_host_sdl3_surface_host(). Multi-window hosts must route events to the
+ * matching window before calling this function. Returns true when event is recognized and
+ * processed for surface, or false when state, surface, or event is NULL or event has no
+ * surface mapping. */
+WUI_TK_EXPORT bool wui_tk_host_sdl3_dispatch_surface_event(
+    wui_tk_host_sdl3_surface_state *state,
+    struct wui_tk_surface *surface,
+    const union SDL_Event *event);
 
 /* Translates a single SDL_Event into a retained wui_tk_ui_event.
  * Returns false when event or out_event is NULL or when event has no retained UI mapping. */

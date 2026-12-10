@@ -316,13 +316,18 @@ static bool apply_offset(wui_tk_widget *widget, wui_tk_widget_scroll *st, wui_tk
     return changed;
 }
 
-static bool scroll_by_user(wui_tk_widget *widget, wui_tk_widget_scroll *st, wui_tk_vec2i target) {
+static bool scroll_by_user(
+    wui_tk_widget *widget,
+    wui_tk_widget_scroll *st,
+    wui_tk_vec2i target,
+    uint32_t modifiers) {
     if (!apply_offset(widget, st, target)) {
         return false;
     }
     wui_tk_action action = { 0 };
     action.kind = WUI_TK_ACTION_SCROLL;
     action.pos = st->offset;
+    action.modifiers = modifiers;
     (void)wui_tk_widget_notify(widget, action);
     return true;
 }
@@ -576,7 +581,11 @@ static int32_t page_size(const wui_tk_widget *widget, int axis) {
     return page > 0 ? page : 1;
 }
 
-void wui_tk_scroll_bar_press(wui_tk_surface *surface, const wui_tk_scroll_hit *hit, wui_tk_vec2i pos) {
+void wui_tk_scroll_bar_press(
+    wui_tk_surface *surface,
+    const wui_tk_scroll_hit *hit,
+    wui_tk_vec2i pos,
+    uint32_t modifiers) {
     wui_tk_widget *widget = hit->widget;
     bar_geom geom;
     if (!widget || !bar_geometry(widget, hit->axis, &geom)) {
@@ -596,7 +605,7 @@ void wui_tk_scroll_bar_press(wui_tk_surface *surface, const wui_tk_scroll_hit *h
         int32_t page = page_size(widget, axis);
         axis_set(&target, axis, wui_tk_sat_i32(
             (int64_t)axis_of(target, axis) + (at < thumb_at ? -(int64_t)page : (int64_t)page)));
-        (void)scroll_by_user(widget, st, target);
+        (void)scroll_by_user(widget, st, target, modifiers);
     }
 }
 
@@ -638,7 +647,7 @@ bool wui_tk_scroll_drag_event(wui_tk_surface *surface, const wui_tk_pointer_even
                 ? wui_tk_sat_i32((moved * max + (moved >= 0 ? geom.travel / 2 : -geom.travel / 2)) /
                                  geom.travel)
                 : 0);
-            (void)scroll_by_user(widget, st, target);
+            (void)scroll_by_user(widget, st, target, pointer->mods);
         }
         return true;
     }
@@ -723,7 +732,7 @@ bool wui_tk_scroll_wheel(
             st->remainder[axis] = pixels - (float)delta;
             wui_tk_vec2i target = st->offset;
             axis_set(&target, axis, wui_tk_sat_i32((int64_t)axis_of(target, axis) + delta));
-            (void)scroll_by_user(w, st, target);
+            (void)scroll_by_user(w, st, target, pointer->mods);
             return true;
         }
         if (w == stop) {
@@ -733,13 +742,17 @@ bool wui_tk_scroll_wheel(
     return false;
 }
 
-bool wui_tk_scroll_page(wui_tk_widget *start, const wui_tk_widget *stop, int direction) {
+bool wui_tk_scroll_page(
+    wui_tk_widget *start,
+    const wui_tk_widget *stop,
+    int direction,
+    uint32_t modifiers) {
     for (wui_tk_widget *w = start; w; w = w->parent) {
         if (!w->impl.destroyed && can_move(w, 1, (float)direction)) {
             wui_tk_widget_scroll *st = w->impl.scroll;
             wui_tk_vec2i target = st->offset;
             target.y = wui_tk_sat_i32((int64_t)target.y + (int64_t)direction * page_size(w, 1));
-            (void)scroll_by_user(w, st, target);
+            (void)scroll_by_user(w, st, target, modifiers);
             return true;
         }
         if (w == stop) {

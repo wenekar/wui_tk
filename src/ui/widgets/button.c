@@ -108,11 +108,12 @@ void wui_tk_button_set_checked_internal(wui_tk_button *button, bool checked) {
     button_set_state(button, checked ? state | BUTTON_CHECKED : state & ~BUTTON_CHECKED);
 }
 
-static void button_clicked(wui_tk_button *button) {
+static void button_clicked(wui_tk_button *button, uint32_t modifiers) {
     wui_tk_action act = {0};
     act.kind = WUI_TK_ACTION_ACTIVATE;
     act.id = button->state.action_id;
     act.index = -1;
+    act.modifiers = modifiers;
     wui_tk_widget_notify(&button->widget, act);
 }
 
@@ -153,7 +154,7 @@ static bool button_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
             ? BUTTON_ENTER_PRESSED : BUTTON_SPACE_PRESSED;
         if (key->action == WUI_TK_UI_KEY_PRESS) {
             button_set_state(button, button->state.flags | key_flag);
-            button_clicked(button);
+            button_clicked(button, key->mods);
         } else if (key->action == WUI_TK_UI_KEY_RELEASE) {
             button_set_state(button, button->state.flags & ~key_flag);
         }
@@ -192,7 +193,7 @@ static bool button_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
         bool activate = inside && (button->state.flags & BUTTON_PRESSED) != 0u;
         button_set_state(button, button->state.flags & ~BUTTON_PRESSED);
         if (activate) {
-            button_clicked(button);
+            button_clicked(button, pointer->mods);
         }
         return activate;
     }
@@ -226,7 +227,7 @@ static bool button_accessibility_action(
         wui_tk_widget_is_disabled(widget)) {
         return false;
     }
-    button_clicked(button);
+    button_clicked(button, 0u);
     return true;
 }
 

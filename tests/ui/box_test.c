@@ -755,8 +755,63 @@ static void align_self_test(void) {
     wui_tk_css_sheet_clear(&sheet);
 }
 
+static void stack_place_at_wrapping_label_test(void) {
+    wui_tk_css_sheet sheet = {0};
+    wui_tk_surface surface = {0};
+    wui_tk_box stack = {0};
+    wui_tk_label badge = {0};
+    wui_tk_label wrapped = {0};
+
+    wui_tk_box_init(&stack);
+    wui_tk_box_set_direction(&stack, WUI_TK_BOX_STACK);
+
+    wui_tk_label_init(&badge);
+    assert(wui_tk_label_set_text(&badge, "00:01:23") == WUI_TK_OK);
+    wui_tk_label_set_wrap(&badge, WUI_TK_LABEL_WRAP_WORD);
+    wui_tk_widget_set_placement(&badge.widget, (wui_tk_placement){
+        .kind = WUI_TK_PLACE_AT,
+        .anchor = wui_tk_rect2i_make(20, 30, 0, 0),
+    });
+
+    wui_tk_label_init(&wrapped);
+    assert(wui_tk_label_set_text(&wrapped, "one two three four five six") == WUI_TK_OK);
+    wui_tk_label_set_wrap(&wrapped, WUI_TK_LABEL_WRAP_WORD);
+    wui_tk_widget_set_placement(&wrapped.widget, (wui_tk_placement){
+        .kind = WUI_TK_PLACE_AT,
+        .anchor = wui_tk_rect2i_make(0, 60, 0, 0),
+    });
+
+    assert(wui_tk_widget_add_child(&stack.widget, &badge.widget));
+    assert(wui_tk_widget_add_child(&stack.widget, &wrapped.widget));
+
+    show(&surface, &stack.widget, &sheet, wui_tk_vec2i_make(300, 200));
+    wui_tk_surface_set_scale(
+        &surface, (wui_tk_css_scale_ctx){ .dpi_scale = 1.0f, .cell_w = 8.0f, .cell_h = 16.0f });
+    wui_tk_surface_prepare(&surface);
+
+    /* Out-of-flow label must retain its natural width and height instead of collapsing to 0. */
+    assert(badge.widget.bounds.x == 20 && badge.widget.bounds.y == 30);
+    assert(badge.widget.bounds.width == 64);
+    assert(badge.widget.bounds.height == 16);
+
+    assert(wrapped.widget.bounds.width == 216);
+    assert(wrapped.widget.bounds.height == 16);
+
+    /* Shrinking the stack narrower than the long label wraps it without collapsing to 0. */
+    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(80, 200));
+    wui_tk_surface_prepare(&surface);
+    assert(badge.widget.bounds.width == 64 && badge.widget.bounds.height == 16);
+    assert(wrapped.widget.bounds.width > 0 && wrapped.widget.bounds.width <= 80);
+    assert(wrapped.widget.bounds.height >= 32);
+
+    wui_tk_surface_destroy(&surface);
+    wui_tk_widget_destroy(&stack.widget);
+    wui_tk_css_sheet_clear(&sheet);
+}
+
 int main(void) {
     stack_keeps_direction_test();
+    stack_place_at_wrapping_label_test();
     percent_margin_and_limits_test();
     flex_wrap_test();
     weighted_flex_test();

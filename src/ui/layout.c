@@ -1059,10 +1059,19 @@ static bool remeasure_width_sensitive(layout_pass *pass) {
         if (node->container || !widget->ops || !widget->ops->width_sensitive) {
             continue;
         }
-        int32_t width = raster_rect(node->pos, node->size).width;
         wui_tk_constraints constraints = { 0 };
-        constraints.min = wui_tk_vec2i_make(width, 0);
-        constraints.max = wui_tk_vec2i_make(width, INT32_MAX);
+        if (node->out_of_flow) {
+            /* Out-of-flow stack children are skipped by place_stack_children(), so node->size
+             * stays 0; only remeasure if place_out_of_flow() clamped their placed width. */
+            if (!pass->applying || widget->bounds.width >= widget->measured_size.x) {
+                continue;
+            }
+            constraints.max = wui_tk_vec2i_make(widget->bounds.width, INT32_MAX);
+        } else {
+            int32_t width = raster_rect(node->pos, node->size).width;
+            constraints.min = wui_tk_vec2i_make(width, 0);
+            constraints.max = wui_tk_vec2i_make(width, INT32_MAX);
+        }
         wui_tk_vec2i natural = wui_tk_widget_measure(widget, constraints);
         if (wui_tk_vec2i_eq(natural, raster_size(node->natural))) {
             continue;

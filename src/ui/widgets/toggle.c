@@ -252,7 +252,7 @@ static void toggle_sync(wui_tk_toggle *toggle) {
     wui_tk_widget_invalidate_flags(&toggle->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
 }
 
-static void toggle_flip(wui_tk_toggle *toggle) {
+static void toggle_flip(wui_tk_toggle *toggle, uint32_t modifiers) {
     bool checked = (toggle->state.kind == WUI_TK_TOGGLE_RADIO) ? true : !toggle->state.checked;
     if (checked != toggle->state.checked) {
         toggle->state.checked = checked;
@@ -262,6 +262,7 @@ static void toggle_flip(wui_tk_toggle *toggle) {
     act.kind = WUI_TK_ACTION_ACTIVATE;
     act.id = toggle->state.action_id;
     act.index = toggle->state.checked ? 1 : 0;
+    act.modifiers = modifiers;
     wui_tk_widget_notify(&toggle->widget, act);
 }
 
@@ -308,7 +309,7 @@ static bool toggle_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
         if (key->action == WUI_TK_UI_KEY_PRESS) {
             toggle->state.flags |= key_flag;
             toggle_sync(toggle);
-            toggle_flip(toggle);
+            toggle_flip(toggle, key->mods);
         } else if (key->action == WUI_TK_UI_KEY_RELEASE) {
             toggle->state.flags &= ~key_flag;
             toggle_sync(toggle);
@@ -357,7 +358,7 @@ static bool toggle_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
         toggle->state.flags &= ~TOGGLE_PRESSED;
         toggle_sync(toggle);
         if (activate) {
-            toggle_flip(toggle);
+            toggle_flip(toggle, pointer->mods);
         }
         return activate;
     }
@@ -396,7 +397,7 @@ static bool toggle_accessibility_action(
         wui_tk_widget_is_disabled(&toggle->widget)) {
         return false;
     }
-    toggle_flip(toggle);
+    toggle_flip(toggle, 0u);
     return true;
 }
 

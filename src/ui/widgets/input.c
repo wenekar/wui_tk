@@ -208,17 +208,19 @@ static void caret_moved(wui_tk_input *in) {
     wui_tk_widget_invalidate_flags(&in->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
 }
 
-static void changed(wui_tk_input *in) {
+static void changed(wui_tk_input *in, uint32_t modifiers) {
     in->state.edit_caret = in->state.select.caret;
+    in->state.dirty = true;
     caret_moved(in);
     wui_tk_action act = {0};
     act.kind = WUI_TK_ACTION_CHANGE;
     act.id = in->state.action_id;
     act.index = -1;
+    act.modifiers = modifiers;
     wui_tk_widget_notify(&in->widget, act);
 }
 
-static void delete_range(wui_tk_input *in, size_t lo, size_t hi) {
+static void delete_range(wui_tk_input *in, size_t lo, size_t hi, uint32_t modifiers) {
     if (hi > in->state.len) {
         hi = in->state.len;
     }
@@ -229,7 +231,35 @@ static void delete_range(wui_tk_input *in, size_t lo, size_t hi) {
     memmove(in->state.buf + lo, in->state.buf + hi, in->state.len - hi + 1u);
     in->state.len -= hi - lo;
     in->state.select.caret = in->state.select.anchor = lo;
-    changed(in);
+    changed(in, modifiers);
+}
+
+static bool normalized_text_eq(
+    const char *text,
+    size_t len,
+    bool value,
+    const char *cur,
+    size_t cur_len) {
+    size_t offset = 0u;
+    size_t used = 0u;
+    while (offset < len && text[offset]) {
+        uint32_t cp = 0u;
+        int n = wui_tk_utf8_decode_one(
+            wui_tk_str_from(text + offset, len - offset), &cp);
+        if (n <= 0) {
+            offset++;
+            continue;
+        }
+        if (!value || (cp >= 0x20u && cp != 0x7fu)) {
+            if ((size_t)n > cur_len - used ||
+                memcmp(cur + used, text + offset, (size_t)n) != 0) {
+                return false;
+            }
+            used += (size_t)n;
+        }
+        offset += (size_t)n;
+    }
+    return used == cur_len;
 }
 
 static wui_tk_status copy_text(
@@ -417,17 +447,28 @@ wui_tk_status wui_tk_input_set_text(wui_tk_input *in, const char *utf8) {
     if (!in || in->widget.impl.destroyed) {
         return WUI_TK_ERR_INVALID_ARG;
     }
+    bool initialized = (in->widget.ops != NULL);
     input_ensure_init(in);
     if (!utf8) {
         utf8 = "";
     }
+    size_t raw_len = strlen(utf8);
+    if (raw_len > (size_t)INT_MAX) {
+        return WUI_TK_ERR_OVERFLOW;
+    }
+    if (initialized &&
+        normalized_text_eq(utf8, raw_len, true, wui_tk_input_text(in), in->state.len)) {
+        return WUI_TK_OK;
+    }
     char *copy = NULL;
     size_t len = 0u;
-    wui_tk_status status = copy_text(utf8, strlen(utf8), true, &copy, &len);
+    wui_tk_status status = copy_text(utf8, raw_len, true, &copy, &len);
     if (status != WUI_TK_OK) {
         return status;
     }
     history_drop(in);
+    clear_preedit(in);
+    in->state.dirty = false;
     free(in->state.buf);
     in->state.buf = copy;
     in->state.len = len;
@@ -446,8 +487,16 @@ wui_tk_status wui_tk_input_set_placeholder(wui_tk_input *in, const char *utf8) {
     if (!utf8) {
         utf8 = "";
     }
+    size_t raw_len = strlen(utf8);
+    if (raw_len > (size_t)INT_MAX) {
+        return WUI_TK_ERR_OVERFLOW;
+    }
+    const char *cur = in->state.placeholder ? in->state.placeholder : "";
+    if (normalized_text_eq(utf8, raw_len, false, cur, strlen(cur))) {
+        return WUI_TK_OK;
+    }
     char *copy = NULL;
-    wui_tk_status status = copy_text(utf8, strlen(utf8), false, &copy, NULL);
+    wui_tk_status status = copy_text(utf8, raw_len, false, &copy, NULL);
     if (status != WUI_TK_OK) {
         return status;
     }
@@ -486,14 +535,15 @@ void wui_tk_input_clear(wui_tk_input *in) {
     }
     in->state.select.caret = in->state.select.anchor = 0u;
     in->state.scroll_x = 0;
-    changed(in);
+    changed(in, 0u);
 }
 
 static bool input_insert_text(
     wui_tk_input *in,
     const char *utf8,
     size_t len,
-    int32_t group) {
+    int32_t group,
+    uint32_t modifiers) {
     if (!in || !utf8) {
         return false;
     }
@@ -518,12 +568,12 @@ static bool input_insert_text(
     free(clean);
     in->state.len = result_len;
     in->state.select.caret = in->state.select.anchor = lo + n;
-    changed(in);
+    changed(in, modifiers);
     return true;
 }
 
 bool wui_tk_input_insert_text(wui_tk_input *in, const char *utf8) {
-    return utf8 && input_insert_text(in, utf8, strlen(utf8), 0);
+    return utf8 && input_insert_text(in, utf8, strlen(utf8), 0, 0u);
 }
 
 static char *dup_slice(const wui_tk_input *in, size_t lo, size_t hi) {
@@ -610,7 +660,7 @@ bool wui_tk_input_can_command(const wui_tk_input *in, wui_tk_edit_command comman
     }
 }
 
-static bool history_restore(wui_tk_input *in, bool redo) {
+static bool history_restore(wui_tk_input *in, bool redo, uint32_t modifiers) {
     struct wui_tk_input_history **from = redo ? &in->state.redo : &in->state.undo;
     struct wui_tk_input_history **to = redo ? &in->state.undo : &in->state.redo;
     if (!*from) {
@@ -635,7 +685,7 @@ static bool history_restore(wui_tk_input *in, bool redo) {
     free(entry);
     in->state.undo_count += redo ? 1 : -1;
     in->state.edit_group = 0;
-    changed(in);
+    changed(in, modifiers);
     return true;
 }
 
@@ -648,23 +698,24 @@ enum input_cmd_flag {
 };
 
 typedef struct input_cmd {
-    bool (*run)(wui_tk_input *in, const struct input_cmd *cmd);
+    bool (*run)(wui_tk_input *in, const struct input_cmd *cmd, uint32_t modifiers);
     wui_tk_edit_command command;
     wui_tk_edit_unit unit;
     uint8_t flags;
 } input_cmd;
 
-static bool cmd_history(wui_tk_input *in, const input_cmd *cmd) {
-    return history_restore(in, (cmd->flags & CMD_REDO) != 0u);
+static bool cmd_history(wui_tk_input *in, const input_cmd *cmd, uint32_t modifiers) {
+    return history_restore(in, (cmd->flags & CMD_REDO) != 0u, modifiers);
 }
 
-static bool cmd_select_all(wui_tk_input *in, const input_cmd *cmd) {
+static bool cmd_select_all(wui_tk_input *in, const input_cmd *cmd, uint32_t modifiers) {
     (void)cmd;
+    (void)modifiers;
     wui_tk_input_select_all(in);
     return true;
 }
 
-static bool cmd_clipboard(wui_tk_input *in, const input_cmd *cmd) {
+static bool cmd_clipboard(wui_tk_input *in, const input_cmd *cmd, uint32_t modifiers) {
     size_t lo = 0u, hi = 0u;
     sel_range(in, &lo, &hi);
     if (lo == hi) {
@@ -677,24 +728,27 @@ static bool cmd_clipboard(wui_tk_input *in, const input_cmd *cmd) {
     bool copied = wui_tk_surface_copy_text(wui_tk_widget_surface(&in->widget), text);
     free(text);
     if (copied && (cmd->flags & CMD_CUT) != 0u) {
-        delete_range(in, lo, hi);
+        delete_range(in, lo, hi, modifiers);
     }
     return true;
 }
 
-static bool cmd_paste(wui_tk_input *in, const input_cmd *cmd) {
+static bool cmd_paste(wui_tk_input *in, const input_cmd *cmd, uint32_t modifiers) {
     (void)cmd;
+    (void)modifiers;
     wui_tk_surface_paste_text(wui_tk_widget_surface(&in->widget));
     return true;
 }
 
-static bool cmd_yank(wui_tk_input *in, const input_cmd *cmd) {
+static bool cmd_yank(wui_tk_input *in, const input_cmd *cmd, uint32_t modifiers) {
     (void)cmd;
-    wui_tk_input_insert_text(in, in->state.kill);
+    if (in->state.kill) {
+        input_insert_text(in, in->state.kill, strlen(in->state.kill), 0, modifiers);
+    }
     return true;
 }
 
-static bool cmd_delete(wui_tk_input *in, const input_cmd *cmd) {
+static bool cmd_delete(wui_tk_input *in, const input_cmd *cmd, uint32_t modifiers) {
     size_t lo = 0u, hi = 0u;
     edit_range(
         in, cmd->unit,
@@ -709,11 +763,11 @@ static bool cmd_delete(wui_tk_input *in, const input_cmd *cmd) {
         free(in->state.kill);
         in->state.kill = kill;
     }
-    delete_range(in, lo, hi);
+    delete_range(in, lo, hi, modifiers);
     return true;
 }
 
-static bool cmd_transpose(wui_tk_input *in, const input_cmd *cmd) {
+static bool cmd_transpose(wui_tk_input *in, const input_cmd *cmd, uint32_t modifiers) {
     (void)cmd;
     size_t lo = 0u, hi = 0u;
     sel_range(in, &lo, &hi);
@@ -740,7 +794,7 @@ static bool cmd_transpose(wui_tk_input *in, const input_cmd *cmd) {
     memcpy(in->state.buf + start + second, text, first);
     free(text);
     in->state.select.caret = in->state.select.anchor = end;
-    changed(in);
+    changed(in, modifiers);
     return true;
 }
 
@@ -765,23 +819,31 @@ static const input_cmd INPUT_CMDS[] = {
     { .command = WUI_TK_EDIT_TRANSPOSE,      .run = cmd_transpose }
 };
 
-bool wui_tk_input_command(wui_tk_input *in, wui_tk_edit_command command) {
+static bool input_command_mods(
+    wui_tk_input *in,
+    wui_tk_edit_command command,
+    uint32_t modifiers) {
     if (!in) {
         return false;
     }
     input_ensure_init(in);
     for (size_t i = 0u; i < sizeof(INPUT_CMDS) / sizeof(INPUT_CMDS[0]); i++) {
         if (INPUT_CMDS[i].command == command) {
-            return INPUT_CMDS[i].run(in, &INPUT_CMDS[i]);
+            return INPUT_CMDS[i].run(in, &INPUT_CMDS[i], modifiers);
         }
     }
     return false;
 }
 
+bool wui_tk_input_command(wui_tk_input *in, wui_tk_edit_command command) {
+    return input_command_mods(in, command, 0u);
+}
+
 static bool input_edit(
     wui_tk_input *in,
     wui_tk_edit_command command,
-    bool extend) {
+    bool extend,
+    uint32_t modifiers) {
     switch (command) {
     case WUI_TK_EDIT_NONE:
         return false;
@@ -796,13 +858,13 @@ static bool input_edit(
         caret_move(in, WUI_TK_EDIT_CHARACTER, command == WUI_TK_EDIT_LEFT, extend);
         return true;
     default:
-        return wui_tk_input_command(in, command);
+        return input_command_mods(in, command, modifiers);
     }
 }
 
 static bool handle_key(wui_tk_input *in, const wui_tk_key_event *ev) {
     bool shift = (ev->mods & WUI_TK_UI_MOD_SHIFT) != 0u;
-    if (input_edit(in, (wui_tk_edit_command)ev->edit_command, shift)) {
+    if (input_edit(in, (wui_tk_edit_command)ev->edit_command, shift, ev->mods)) {
         return true;
     }
     size_t lo = 0u, hi = 0u;
@@ -818,7 +880,7 @@ static bool handle_key(wui_tk_input *in, const wui_tk_key_event *ev) {
     case WUI_TK_UI_KEY_BACKSPACE:
     case WUI_TK_UI_KEY_DELETE:
         edit_range(in, (wui_tk_edit_unit)ev->edit_unit, ev->key == WUI_TK_UI_KEY_BACKSPACE, false, &lo, &hi);
-        delete_range(in, lo, hi);
+        delete_range(in, lo, hi, ev->mods);
         return true;
     case WUI_TK_UI_KEY_CHAR: {
         if ((ev->mods & (WUI_TK_UI_MOD_CTRL | WUI_TK_UI_MOD_ALT | WUI_TK_UI_MOD_SUPER)) != 0u) {
@@ -833,7 +895,7 @@ static bool handle_key(wui_tk_input *in, const wui_tk_key_event *ev) {
             return false;
         }
         enc[n] = '\0';
-        return input_insert_text(in, enc, (size_t)n, 1);
+        return input_insert_text(in, enc, (size_t)n, 1, ev->mods);
     }
     default:
         return false;
@@ -867,6 +929,7 @@ static bool handle_pointer(
             act.kind = WUI_TK_ACTION_MENU;
             act.index = -1;
             act.pos = p->pos;
+            act.modifiers = p->mods;
             wui_tk_widget_notify(widget, act);
             return true;
         }
@@ -912,21 +975,43 @@ static bool handle_pointer(
     }
 }
 
+static bool input_can_commit(const wui_tk_widget *widget) {
+    for (const wui_tk_widget *w = widget; w; w = w->parent) {
+        if (w->impl.destroyed || w->impl.disabled || w->impl.hidden) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool input_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
     wui_tk_input *in = input_of(widget);
     switch (event->kind) {
     case WUI_TK_EVENT_FOCUS_IN:
-    case WUI_TK_EVENT_FOCUS_OUT:
         in->state.edit_group = 0;
+        in->state.dirty = false;
         wui_tk_text_select_end(&in->state.select);
-        wui_tk_widget_set_style_pseudo(
-            widget, event->kind == WUI_TK_EVENT_FOCUS_IN ? WUI_TK_CSS_PSEUDO_FOCUS : 0u);
-        if (event->kind == WUI_TK_EVENT_FOCUS_OUT) {
-            clear_preedit(in);
-            wui_tk_surface_set_text_input(wui_tk_widget_surface(widget), NULL);
-        }
+        wui_tk_widget_set_style_pseudo(widget, WUI_TK_CSS_PSEUDO_FOCUS);
         caret_moved(in);
         return true;
+    case WUI_TK_EVENT_FOCUS_OUT: {
+        bool commit = in->state.dirty && input_can_commit(widget);
+        in->state.edit_group = 0;
+        in->state.dirty = false;
+        wui_tk_text_select_end(&in->state.select);
+        wui_tk_widget_set_style_pseudo(widget, 0u);
+        clear_preedit(in);
+        wui_tk_surface_set_text_input(wui_tk_widget_surface(widget), NULL);
+        caret_moved(in);
+        if (commit) {
+            wui_tk_action act = {0};
+            act.kind = WUI_TK_ACTION_COMMIT;
+            act.id = in->state.action_id;
+            act.index = -1;
+            wui_tk_widget_notify(widget, act);
+        }
+        return true;
+    }
     case WUI_TK_EVENT_CAPTURE_LOST:
         wui_tk_text_select_end(&in->state.select);
         return true;
@@ -939,7 +1024,7 @@ static bool input_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
         clear_preedit(in);
         return input_insert_text(
             in, event->data.text.data, len,
-            event->kind == WUI_TK_EVENT_TEXT ? 1 : 0);
+            event->kind == WUI_TK_EVENT_TEXT ? 1 : 0, 0u);
     }
     case WUI_TK_EVENT_TEXT_EDIT: {
         const wui_tk_ime_text_event *ime = &event->data.ime;
@@ -951,10 +1036,10 @@ static bool input_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
         in->state.select.anchor = (size_t)ime->begin;
         in->state.select.caret = (size_t)ime->end;
         if (ime->len == 0u || !ime->data) {
-            delete_range(in, (size_t)ime->begin, (size_t)ime->end);
+            delete_range(in, (size_t)ime->begin, (size_t)ime->end, 0u);
             return true;
         }
-        return input_insert_text(in, ime->data, ime->len, 1);
+        return input_insert_text(in, ime->data, ime->len, 1, 0u);
     }
     case WUI_TK_EVENT_COMPOSITION: {
         const wui_tk_ime_text_event *ime = &event->data.ime;
@@ -979,8 +1064,12 @@ static bool input_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
                 event->data.key.mods || in->state.preedit_len) {
                 return false;
             }
+            in->state.dirty = false;
             return wui_tk_widget_notify(widget, (wui_tk_action){
-                .kind = WUI_TK_ACTION_ACTIVATE, .id = in->state.action_id, .index = -1,
+                .kind = WUI_TK_ACTION_ACTIVATE,
+                .id = in->state.action_id,
+                .index = -1,
+                .modifiers = event->data.key.mods,
             });
         case WUI_TK_UI_KEY_ESCAPE:
         case WUI_TK_UI_KEY_TAB:
@@ -995,7 +1084,7 @@ static bool input_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
     case WUI_TK_EVENT_POINTER:
         return handle_pointer(in, &event->data.pointer, event->time_ms);
     case WUI_TK_EVENT_SHORTCUT:
-        return input_edit(in, (wui_tk_edit_command)event->data.shortcut.edit, false);
+        return input_edit(in, (wui_tk_edit_command)event->data.shortcut.edit, false, 0u);
     default:
         return false;
     }
@@ -1039,7 +1128,7 @@ static bool input_accessibility_action(
             return false;
         }
         apply_accessible_selection(in, request);
-        changed(in);
+        changed(in, 0u);
         return true;
     }
     if (request->action == WUI_TK_ACCESSIBILITY_ACTION_SET_SELECTION) {

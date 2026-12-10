@@ -1274,6 +1274,11 @@ if(WUI_TK_BUILD_TESTS)
         target_link_libraries(wui_tk_test_ui PRIVATE wui_tk::wui_tk)
         wui_tk_apply_test_flags(wui_tk_test_ui)
         add_test(NAME wui_tk_ui COMMAND wui_tk_test_ui)
+
+        add_executable(wui_tk_test_host_sdl3_surface tests/host_sdl3/surface_dispatch_test.c)
+        target_link_libraries(wui_tk_test_host_sdl3_surface PRIVATE wui_tk::host_sdl3 ${WUI_TK_MATH_LIB})
+        wui_tk_apply_test_flags(wui_tk_test_host_sdl3_surface)
+        add_test(NAME wui_tk_host_sdl3_surface COMMAND wui_tk_test_host_sdl3_surface)
     endif()
 
     function(wui_tk_add_ui_test name src)

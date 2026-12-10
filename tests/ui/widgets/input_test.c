@@ -1134,9 +1134,316 @@ static void submit_and_disable_test(void) {
     wui_tk_widget_destroy(root);
 }
 
+struct commit_probe {
+    int commits;
+    int changes;
+    int submits;
+    int32_t last_commit_id;
+    int32_t last_commit_index;
+    uint32_t last_commit_mods;
+    uint32_t last_change_mods;
+    uint32_t last_menu_mods;
+};
+
+static bool on_commit_probe(wui_tk_widget *source, const wui_tk_action *action, void *userdata) {
+    (void)source;
+    struct commit_probe *p = userdata;
+    if (action->kind == WUI_TK_ACTION_COMMIT) {
+        p->commits++;
+        p->last_commit_id = action->id;
+        p->last_commit_index = action->index;
+        p->last_commit_mods = action->modifiers;
+        return true;
+    }
+    if (action->kind == WUI_TK_ACTION_CHANGE) {
+        p->changes++;
+        p->last_change_mods = action->modifiers;
+    } else if (action->kind == WUI_TK_ACTION_MENU) {
+        p->last_menu_mods = action->modifiers;
+    }
+    return false;
+}
+
+static void on_submit_probe(wui_tk_input *in, void *userdata) {
+    (void)in;
+    struct commit_probe *p = userdata;
+    p->submits++;
+}
+
+static void unchanged_set_text_preserves_state_test(void) {
+    struct fixture f;
+    setup(&f, "hello");
+    assert(ch(&f, '!', 0));
+    assert(!strcmp(text(&f), "hello!"));
+    assert(wui_tk_input_can_command(&f.in, WUI_TK_EDIT_UNDO));
+
+    /* Create a redo entry as well, then move caret and create a selection. */
+    assert(wui_tk_input_insert_text(&f.in, "?"));
+    assert(wui_tk_input_command(&f.in, WUI_TK_EDIT_UNDO));
+    assert(!strcmp(text(&f), "hello!"));
+    assert(wui_tk_input_can_command(&f.in, WUI_TK_EDIT_UNDO));
+    assert(wui_tk_input_can_command(&f.in, WUI_TK_EDIT_REDO));
+
+    assert(key(&f, WUI_TK_UI_KEY_HOME, 0));
+    assert(key(&f, WUI_TK_UI_KEY_RIGHT, 0));
+    assert(key(&f, WUI_TK_UI_KEY_RIGHT, WUI_TK_UI_MOD_SHIFT));
+    assert(key(&f, WUI_TK_UI_KEY_RIGHT, WUI_TK_UI_MOD_SHIFT));
+    size_t sel_s = 0u, sel_e = 0u;
+    assert(wui_tk_input_selection(&f.in, &sel_s, &sel_e) && sel_s == 1u && sel_e == 3u);
+    assert(wui_tk_input_caret(&f.in) == 3u);
+    size_t saved_edit_caret = f.in.state.edit_caret;
+    const char *buf_ptr = f.in.state.buf;
+    wui_tk_surface_take_frame_request(&f.surface);
+
+    /* Identical text preserves buffer, caret, selection, edit_caret, and undo/redo. */
+    assert(wui_tk_input_set_text(&f.in, "hello!") == WUI_TK_OK);
+    assert(f.in.state.buf == buf_ptr);
+    assert(wui_tk_input_caret(&f.in) == 3u);
+    assert(wui_tk_input_selection(&f.in, &sel_s, &sel_e) && sel_s == 1u && sel_e == 3u);
+    assert(f.in.state.edit_caret == saved_edit_caret);
+    assert(wui_tk_input_can_command(&f.in, WUI_TK_EDIT_UNDO));
+    assert(wui_tk_input_can_command(&f.in, WUI_TK_EDIT_REDO));
+    assert(!wui_tk_surface_frame_pending(&f.surface));
+
+    /* Control characters stripped during normalization also compare equal. */
+    assert(wui_tk_input_set_text(&f.in, "hel\nlo!\r\x7f") == WUI_TK_OK);
+    assert(f.in.state.buf == buf_ptr);
+    assert(wui_tk_input_caret(&f.in) == 3u);
+    assert(wui_tk_input_selection(&f.in, &sel_s, &sel_e) && sel_s == 1u && sel_e == 3u);
+    assert(wui_tk_input_can_command(&f.in, WUI_TK_EDIT_UNDO));
+
+    /* Unchanged placeholder skips reallocation and frame invalidation. */
+    assert(wui_tk_input_set_placeholder(&f.in, "Enter value") == WUI_TK_OK);
+    const char *ph_ptr = f.in.state.placeholder;
+    wui_tk_surface_take_frame_request(&f.surface);
+    assert(wui_tk_input_set_placeholder(&f.in, "Enter value") == WUI_TK_OK);
+    assert(f.in.state.placeholder == ph_ptr);
+    assert(!wui_tk_surface_frame_pending(&f.surface));
+
+    /* Undo still works after unchanged set_text calls. */
+    assert(wui_tk_input_command(&f.in, WUI_TK_EDIT_UNDO));
+    assert(!strcmp(text(&f), "hello"));
+
+    /* Different text still resets caret and drops history. */
+    assert(wui_tk_input_set_text(&f.in, "world") == WUI_TK_OK);
+    assert(!strcmp(text(&f), "world"));
+    assert(wui_tk_input_caret(&f.in) == 5u);
+    assert(!wui_tk_input_selection(&f.in, &sel_s, &sel_e));
+    assert(!wui_tk_input_can_command(&f.in, WUI_TK_EDIT_UNDO));
+    assert(!wui_tk_input_can_command(&f.in, WUI_TK_EDIT_REDO));
+    teardown(&f);
+}
+
+static void view_update_controlled_input_preserves_state_test(void) {
+    wui_tk_surface surface = {0};
+    wui_tk_surface_init(&surface, NULL, NULL);
+    wui_tk_surface_set_scale(
+        &surface, (wui_tk_css_scale_ctx){ .dpi_scale = 1, .cell_w = 8, .cell_h = 16 });
+
+    wui_tk_node_desc desc = {
+        .kind = WUI_TK_NODE_INPUT,
+        .key = WUI_TK_LIT("field"),
+        .action_id = 7,
+        .props.input = {
+            .text = WUI_TK_LIT("alpha"),
+            .placeholder = WUI_TK_LIT("Name"),
+        },
+    };
+    struct wui_tk_view *view = wui_tk_view_mount(&desc, NULL);
+    assert(view != NULL);
+    assert(wui_tk_surface_set_root(&surface, wui_tk_view_root(view)));
+    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(200, 24));
+
+    wui_tk_input *in = wui_tk_view_input(view, "field");
+    assert(in != NULL);
+    wui_tk_surface_focus(&surface, wui_tk_input_widget(in));
+
+    /* User types "!" -> "alpha!", then moves caret and selects "ph". */
+    wui_tk_ui_event bang = wui_tk_ui_event_key(
+        (wui_tk_key_event){ .key = WUI_TK_UI_KEY_CHAR, .text = '!' }, 0u);
+    assert(wui_tk_surface_dispatch(&surface, &bang));
+    assert(!strcmp(wui_tk_input_text(in), "alpha!"));
+    assert(wui_tk_input_can_command(in, WUI_TK_EDIT_UNDO));
+
+    wui_tk_ui_event home = wui_tk_ui_event_key(
+        (wui_tk_key_event){ .key = WUI_TK_UI_KEY_HOME }, 0u);
+    wui_tk_ui_event right = wui_tk_ui_event_key(
+        (wui_tk_key_event){ .key = WUI_TK_UI_KEY_RIGHT }, 0u);
+    wui_tk_ui_event shift_right = wui_tk_ui_event_key(
+        (wui_tk_key_event){ .key = WUI_TK_UI_KEY_RIGHT, .mods = WUI_TK_UI_MOD_SHIFT }, 0u);
+    assert(wui_tk_surface_dispatch(&surface, &home));
+    assert(wui_tk_surface_dispatch(&surface, &right));
+    assert(wui_tk_surface_dispatch(&surface, &right));
+    assert(wui_tk_surface_dispatch(&surface, &shift_right));
+    assert(wui_tk_surface_dispatch(&surface, &shift_right));
+    size_t s = 0u, e = 0u;
+    assert(wui_tk_input_selection(in, &s, &e) && s == 2u && e == 4u);
+    assert(wui_tk_input_caret(in) == 4u);
+    const char *ph_before = in->state.placeholder;
+
+    /* Controlled re-render with matching text and placeholder keeps caret, selection, and undo. */
+    desc.props.input.text = WUI_TK_LIT("alpha!");
+    assert(wui_tk_view_update(view, &desc, NULL));
+    assert(wui_tk_view_input(view, "field") == in);
+    assert(wui_tk_surface_focused(&surface) == wui_tk_input_widget(in));
+    assert(wui_tk_input_caret(in) == 4u);
+    assert(wui_tk_input_selection(in, &s, &e) && s == 2u && e == 4u);
+    assert(wui_tk_input_can_command(in, WUI_TK_EDIT_UNDO));
+    assert(in->state.placeholder == ph_before);
+
+    /* Undo still reverts to "alpha". */
+    assert(wui_tk_input_command(in, WUI_TK_EDIT_UNDO));
+    assert(!strcmp(wui_tk_input_text(in), "alpha"));
+
+    /* Updating with new text replaces value and clears history. */
+    desc.props.input.text = WUI_TK_LIT("beta");
+    assert(wui_tk_view_update(view, &desc, NULL));
+    assert(!strcmp(wui_tk_input_text(in), "beta"));
+    assert(wui_tk_input_caret(in) == 4u);
+    assert(!wui_tk_input_can_command(in, WUI_TK_EDIT_UNDO));
+
+    wui_tk_view_destroy(view);
+    wui_tk_surface_destroy(&surface);
+}
+
+static void focus_out_commit_and_modifiers_test(void) {
+    wui_tk_surface surface = {0};
+    wui_tk_surface_init(&surface, NULL, NULL);
+    wui_tk_surface_set_scale(
+        &surface, (wui_tk_css_scale_ctx){ .dpi_scale = 1, .cell_w = 8, .cell_h = 16 });
+    wui_tk_widget *root = wui_tk_column_new(NULL);
+    assert(root != NULL);
+    wui_tk_input *in = wui_tk_input_new(root, "100");
+    wui_tk_button *other = wui_tk_button_new(root, "Other");
+    assert(in != NULL && other != NULL);
+    wui_tk_input_set_action_id(in, 42);
+
+    struct commit_probe probe = {0};
+    wui_tk_widget_set_action_handler(root, on_commit_probe, &probe);
+    assert(wui_tk_surface_set_root(&surface, root));
+    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(200, 80));
+
+    /* Focus and blur without editing emits no commit. */
+    wui_tk_surface_focus(&surface, wui_tk_input_widget(in));
+    wui_tk_surface_focus(&surface, wui_tk_button_widget(other));
+    assert(probe.commits == 0);
+
+    /* Focus, edit with Shift modifier, and blur emits WUI_TK_ACTION_COMMIT. */
+    wui_tk_surface_focus(&surface, wui_tk_input_widget(in));
+    wui_tk_ui_event key_a = wui_tk_ui_event_key(
+        (wui_tk_key_event){ .key = WUI_TK_UI_KEY_CHAR, .text = 'A', .mods = WUI_TK_UI_MOD_SHIFT },
+        0u);
+    assert(wui_tk_surface_dispatch(&surface, &key_a));
+    assert(probe.changes == 1);
+    assert(probe.last_change_mods == WUI_TK_UI_MOD_SHIFT);
+
+    /* Unchanged controlled set_text does not cancel the pending commit. */
+    assert(wui_tk_input_set_text(in, "100A") == WUI_TK_OK);
+    wui_tk_surface_focus(&surface, wui_tk_button_widget(other));
+    assert(probe.commits == 1);
+    assert(probe.last_commit_id == 42);
+    assert(probe.last_commit_index == -1);
+    assert(probe.last_commit_mods == 0u);
+
+    /* Focus and blur again without editing does not re-emit commit. */
+    wui_tk_surface_focus(&surface, wui_tk_input_widget(in));
+    wui_tk_surface_focus(&surface, NULL);
+    assert(probe.commits == 1);
+
+    /* Right-click menu action carries pointer modifiers. */
+    wui_tk_surface_prepare(&surface);
+    wui_tk_rect2i ib = wui_tk_widget_bounds(wui_tk_input_widget(in));
+    wui_tk_ui_event rclick = wui_tk_ui_event_pointer(
+        (wui_tk_pointer_event){
+            .kind = WUI_TK_POINTER_PRESS,
+            .pos = wui_tk_vec2i_make(ib.x + 4, ib.y + 4),
+            .button = 2u,
+            .mods = WUI_TK_UI_MOD_ALT,
+        },
+        0u);
+    assert(wui_tk_surface_dispatch(&surface, &rclick));
+    assert(probe.last_menu_mods == WUI_TK_UI_MOD_ALT);
+
+    /* Programmatic text replacement clears pending commit. */
+    assert(wui_tk_surface_dispatch(&surface, &key_a));
+    assert(wui_tk_input_set_text(in, "reset") == WUI_TK_OK);
+    wui_tk_surface_focus(&surface, NULL);
+    assert(probe.commits == 1);
+
+    /* Enter submit clears pending commit so subsequent blur does not double-commit. */
+    wui_tk_input_on_submit(in, on_submit_probe, &probe);
+    wui_tk_surface_focus(&surface, wui_tk_input_widget(in));
+    assert(wui_tk_surface_dispatch(&surface, &key_a));
+    wui_tk_ui_event enter = wui_tk_ui_event_key(
+        (wui_tk_key_event){ .key = WUI_TK_UI_KEY_ENTER, .action = WUI_TK_UI_KEY_PRESS }, 0u);
+    assert(wui_tk_surface_dispatch(&surface, &enter));
+    assert(probe.submits == 1);
+    wui_tk_surface_focus(&surface, NULL);
+    assert(probe.commits == 1);
+
+    /* Disabling a dirty focused input does not emit a user commit. */
+    wui_tk_surface_focus(&surface, wui_tk_input_widget(in));
+    assert(wui_tk_surface_dispatch(&surface, &key_a));
+    wui_tk_widget_set_disabled(wui_tk_input_widget(in), true);
+    assert(probe.commits == 1);
+
+    /* Keyboard-triggered edit command (Ctrl+Z undo) propagates key modifiers in CHANGE. */
+    wui_tk_widget_set_disabled(wui_tk_input_widget(in), false);
+    wui_tk_surface_focus(&surface, wui_tk_input_widget(in));
+    assert(wui_tk_surface_dispatch(&surface, &key_a));
+    probe.last_change_mods = 0u;
+    wui_tk_ui_event undo_key = wui_tk_ui_event_key(
+        (wui_tk_key_event){
+            .key = WUI_TK_UI_KEY_CHAR,
+            .text = 'z',
+            .mods = WUI_TK_UI_MOD_CTRL,
+            .edit_command = (uint8_t)WUI_TK_EDIT_UNDO,
+        },
+        0u);
+    assert(wui_tk_surface_dispatch(&surface, &undo_key));
+    assert(probe.last_change_mods == WUI_TK_UI_MOD_CTRL);
+
+    /* Unchanged set_text preserves active IME preedit; differing set_text clears it. */
+    wui_tk_ime_text_event comp = { .data = "ni", .len = 2u, .begin = 0, .end = 2 };
+    wui_tk_ui_event comp_ev = wui_tk_ui_event_composition(&comp, 0u);
+    assert(wui_tk_surface_dispatch(&surface, &comp_ev));
+    assert(in->state.preedit != NULL && in->state.preedit_len == 2u);
+    char cur_copy[64];
+    snprintf(cur_copy, sizeof(cur_copy), "%s", wui_tk_input_text(in));
+    assert(wui_tk_input_set_text(in, cur_copy) == WUI_TK_OK);
+    assert(in->state.preedit != NULL && in->state.preedit_len == 2u);
+    assert(wui_tk_input_set_text(in, "replaced") == WUI_TK_OK);
+    assert(in->state.preedit == NULL && in->state.preedit_len == 0u);
+
+    /* Hiding or destroying an ancestor container holding a focused dirty input must not
+     * fire WUI_TK_ACTION_COMMIT. */
+    wui_tk_widget *group = wui_tk_column_new(root);
+    assert(group != NULL);
+    wui_tk_input *nested = wui_tk_input_new(group, "v");
+    assert(nested != NULL);
+    wui_tk_input_set_action_id(nested, 99);
+    wui_tk_surface_focus(&surface, wui_tk_input_widget(nested));
+    assert(wui_tk_surface_dispatch(&surface, &key_a));
+    int commits_before = probe.commits;
+    wui_tk_widget_set_hidden(group, true);
+    assert(probe.commits == commits_before);
+
+    wui_tk_widget_set_hidden(group, false);
+    wui_tk_surface_focus(&surface, wui_tk_input_widget(nested));
+    assert(wui_tk_surface_dispatch(&surface, &key_a));
+    wui_tk_widget_destroy(group);
+    assert(probe.commits == commits_before);
+
+    wui_tk_surface_destroy(&surface);
+    wui_tk_widget_destroy(root);
+}
+
 int main(void) {
     submit_and_disable_test();
     programmatic_text_without_action_test();
+    unchanged_set_text_preserves_state_test();
+    view_update_controlled_input_preserves_state_test();
+    focus_out_commit_and_modifiers_test();
     edit_requests_frame_test();
     edit_commands_test();
     edit_navigation_and_unhandled_commands_test();

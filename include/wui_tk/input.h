@@ -299,6 +299,10 @@ typedef enum wui_tk_key {
     WUI_TK_INPUT_KEY_COUNT
 } wui_tk_key;
 
+/* Modifier bit flags for raw host input events and keybindings, including Hyper, Meta,
+ * Caps Lock, and Num Lock. The low four bits (SHIFT, ALT, CTRL, and SUPER) match
+ * wui_tk_ui_mod in wui_tk/view.h so host adapters pass retained-UI modifiers without
+ * remapping. */
 typedef enum wui_tk_input_mod {
     WUI_TK_INPUT_MOD_SHIFT = 1,
     WUI_TK_INPUT_MOD_ALT   = 2,

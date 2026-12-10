@@ -530,13 +530,15 @@ static void notify(
     int32_t id,
     int32_t index,
     int32_t arg,
-    wui_tk_vec2i pos) {
+    wui_tk_vec2i pos,
+    uint32_t modifiers) {
     wui_tk_action act = {0};
     act.kind = (wui_tk_action_kind)kind;
     act.id = id;
     act.index = index;
     act.arg = arg;
     act.pos = pos;
+    act.modifiers = modifiers;
     wui_tk_widget_notify(&tb->widget, act);
 }
 
@@ -600,7 +602,7 @@ static int32_t active_tab(const wui_tk_tabbar *tb) {
     return 0;
 }
 
-static void focus_item(wui_tk_tabbar *tb, int32_t index, bool activate) {
+static void focus_item(wui_tk_tabbar *tb, int32_t index, bool activate, uint32_t modifiers) {
     int32_t n = tb->state.n_tabs;
     if (n <= 0) {
         return;
@@ -613,9 +615,9 @@ static void focus_item(wui_tk_tabbar *tb, int32_t index, bool activate) {
     }
     if (activate && index == n) {
         notify(tb, WUI_TK_ACTION_ACTIVATE, WUI_TK_TABBAR_NEW_TAB, -1, 0,
-               wui_tk_vec2i_make(0, 0));
+               wui_tk_vec2i_make(0, 0), modifiers);
     } else if (activate) {
-        notify(tb, WUI_TK_ACTION_ACTIVATE, 0, index, 0, wui_tk_vec2i_make(0, 0));
+        notify(tb, WUI_TK_ACTION_ACTIVATE, 0, index, 0, wui_tk_vec2i_make(0, 0), modifiers);
     }
 }
 
@@ -633,32 +635,32 @@ static bool tabbar_key(wui_tk_tabbar *tb, const wui_tk_key_event *key) {
             index = active_tab(tb);
         }
         index = (index + (key->key == WUI_TK_UI_KEY_RIGHT ? 1 : count - 1)) % count;
-        focus_item(tb, index, false);
+        focus_item(tb, index, false, key->mods);
         return true;
     }
     case WUI_TK_UI_KEY_HOME:
         if (key->action != WUI_TK_UI_KEY_PRESS) return true;
-        focus_item(tb, 0, false);
+        focus_item(tb, 0, false, key->mods);
         return true;
     case WUI_TK_UI_KEY_END:
         if (key->action != WUI_TK_UI_KEY_PRESS) return true;
-        focus_item(tb, n - 1, false);
+        focus_item(tb, n - 1, false, key->mods);
         return true;
     case WUI_TK_UI_KEY_ENTER:
         if (key->action != WUI_TK_UI_KEY_PRESS) return true;
-        focus_item(tb, tb->state.keyboard_index, true);
+        focus_item(tb, tb->state.keyboard_index, true, key->mods);
         return true;
     case WUI_TK_UI_KEY_ESCAPE:
         wui_tk_surface_focus(wui_tk_widget_surface(&tb->widget), NULL);
         return true;
     case WUI_TK_UI_KEY_CHAR:
         if (key->text == ' ' && key->action == WUI_TK_UI_KEY_PRESS) {
-            focus_item(tb, tb->state.keyboard_index, true);
+            focus_item(tb, tb->state.keyboard_index, true, key->mods);
             return true;
         }
         if (key->text == '+' && key->action == WUI_TK_UI_KEY_PRESS) {
             notify(tb, WUI_TK_ACTION_ACTIVATE, WUI_TK_TABBAR_NEW_TAB, -1, 0,
-                   wui_tk_vec2i_make(0, 0));
+                   wui_tk_vec2i_make(0, 0), key->mods);
             return true;
         }
         return false;
@@ -667,7 +669,7 @@ static bool tabbar_key(wui_tk_tabbar *tb, const wui_tk_key_event *key) {
             int32_t index = tb->state.keyboard_index;
             if (index == n) return true;
             if (index < 0 || index > n) index = active_tab(tb);
-            notify(tb, WUI_TK_ACTION_CLOSE, 0, index, 0, wui_tk_vec2i_make(0, 0));
+            notify(tb, WUI_TK_ACTION_CLOSE, 0, index, 0, wui_tk_vec2i_make(0, 0), key->mods);
         }
         return true;
     default:
@@ -681,7 +683,7 @@ static wui_tk_vec2i grab_point(const wui_tk_tabbar *tb) {
     return wui_tk_vec2i_make(tb->state.drag_grab_x, tb->state.drag_origin.y - tab.y);
 }
 
-static void hover(wui_tk_tabbar *tb, tb_hit hit, uint64_t now_ms) {
+static void hover(wui_tk_tabbar *tb, tb_hit hit, uint64_t now_ms, uint32_t modifiers) {
     int32_t tab = hit.index;
     int32_t close = hit.on_close ? hit.index : -1;
     if (tab == tb->state.hover_tab && close == tb->state.hover_close &&
@@ -693,7 +695,7 @@ static void hover(wui_tk_tabbar *tb, tb_hit hit, uint64_t now_ms) {
     set_hover_new(tb, hit.on_new, now_ms);
     wui_tk_widget_invalidate_flags(&tb->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
     if (tab_changed) {
-        notify(tb, WUI_TK_ACTION_HIGHLIGHT, 0, tab, 0, wui_tk_vec2i_make(0, 0));
+        notify(tb, WUI_TK_ACTION_HIGHLIGHT, 0, tab, 0, wui_tk_vec2i_make(0, 0), modifiers);
     }
 }
 
@@ -707,14 +709,15 @@ static void cancel_drag(wui_tk_tabbar *tb) {
     wui_tk_widget_invalidate_flags(&tb->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
     if (reported) {
         notify(tb, WUI_TK_TAB_ACTION_DRAG, WUI_TK_TAB_DRAG_NONE, tab, 0,
-               wui_tk_vec2i_make(0, 0));
+               wui_tk_vec2i_make(0, 0), 0u);
     }
 }
 
 static bool drag_moved(
     wui_tk_tabbar *tb,
     wui_tk_vec2i local,
-    wui_tk_vec2i pos) {
+    wui_tk_vec2i pos,
+    uint32_t modifiers) {
     int32_t n = tb->state.n_tabs;
     drag_motion(tb, n, tb->state.size, local);
     wui_tk_widget_invalidate_flags(&tb->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
@@ -728,17 +731,18 @@ static bool drag_moved(
         tear.kind = (wui_tk_action_kind)WUI_TK_TAB_ACTION_TEAR_OFF;
         tear.index = tab;
         tear.pos = grab_point(tb);
+        tear.modifiers = modifiers;
         if (wui_tk_widget_notify(&tb->widget, tear)) {
             drag_cancel(tb);
             wui_tk_widget_release_pointer(&tb->widget);
             return true;
         }
     }
-    notify(tb, WUI_TK_TAB_ACTION_DRAG, (int32_t)state, tab, 0, pos);
+    notify(tb, WUI_TK_TAB_ACTION_DRAG, (int32_t)state, tab, 0, pos, modifiers);
     return true;
 }
 
-static bool drag_released(wui_tk_tabbar *tb) {
+static bool drag_released(wui_tk_tabbar *tb, uint32_t modifiers) {
     int32_t tab = tb->state.drag_tab;
     wui_tk_vec2i grab = grab_point(tb);
     int32_t slot = -1;
@@ -746,9 +750,9 @@ static bool drag_released(wui_tk_tabbar *tb) {
     wui_tk_widget_release_pointer(&tb->widget);
     wui_tk_widget_invalidate_flags(&tb->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
     if (finish == FINISH_REORDER) {
-        notify(tb, WUI_TK_TAB_ACTION_MOVE, 0, tab, slot, wui_tk_vec2i_make(0, 0));
+        notify(tb, WUI_TK_TAB_ACTION_MOVE, 0, tab, slot, wui_tk_vec2i_make(0, 0), modifiers);
     } else if (finish == FINISH_DETACH) {
-        notify(tb, WUI_TK_TAB_ACTION_MOVE, 0, tab, -1, grab);
+        notify(tb, WUI_TK_TAB_ACTION_MOVE, 0, tab, -1, grab, modifiers);
     }
     return true;
 }
@@ -774,7 +778,7 @@ static bool pressed(
             tb->state.pressed_new = true;
             wui_tk_widget_invalidate_flags(&tb->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
             notify(tb, WUI_TK_ACTION_ACTIVATE, WUI_TK_TABBAR_NEW_TAB, -1, 0,
-                   wui_tk_vec2i_make(0, 0));
+                   wui_tk_vec2i_make(0, 0), pe->mods);
         }
         return true;
     }
@@ -786,7 +790,7 @@ static bool pressed(
             tb->state.pressed_close = hit.index;
             wui_tk_widget_invalidate_flags(&tb->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
         }
-        notify(tb, WUI_TK_ACTION_CLOSE, 0, hit.index, 0, wui_tk_vec2i_make(0, 0));
+        notify(tb, WUI_TK_ACTION_CLOSE, 0, hit.index, 0, wui_tk_vec2i_make(0, 0), pe->mods);
         return true;
     }
     if (pe->button != 0u) {
@@ -800,7 +804,7 @@ static bool pressed(
         wui_tk_widget_capture_pointer(&tb->widget);
     }
     ripple(tb, n, size, hit.index, local, now_ms);
-    notify(tb, WUI_TK_ACTION_ACTIVATE, 0, hit.index, 0, wui_tk_vec2i_make(0, 0));
+    notify(tb, WUI_TK_ACTION_ACTIVATE, 0, hit.index, 0, wui_tk_vec2i_make(0, 0), pe->mods);
     return true;
 }
 
@@ -869,7 +873,7 @@ static bool tb_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
     switch (pe->kind) {
     case WUI_TK_POINTER_LEAVE: {
         tb_hit none = { .index = -1 };
-        hover(tb, none, event->time_ms);
+        hover(tb, none, event->time_ms, pe->mods);
         if (!wui_tk_widget_is_captured(widget)) {
             cancel_drag(tb);
         }
@@ -877,9 +881,9 @@ static bool tb_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
     }
     case WUI_TK_POINTER_MOTION:
         if (tb->state.drag_state != WUI_TK_TAB_DRAG_NONE) {
-            return drag_moved(tb, local, pe->pos);
+            return drag_moved(tb, local, pe->pos, pe->mods);
         }
-        hover(tb, tb_hit_at(tb, tb->state.n_tabs, tb->state.size, local), event->time_ms);
+        hover(tb, tb_hit_at(tb, tb->state.n_tabs, tb->state.size, local), event->time_ms, pe->mods);
         return false;
     case WUI_TK_POINTER_PRESS:
         if (!on_bar) {
@@ -888,13 +892,13 @@ static bool tb_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
         {
             tb_hit hit = tb_hit_at(tb, tb->state.n_tabs, tb->state.size, local);
             if (hit.index >= 0 || hit.on_new) {
-                focus_item(tb, hit.on_new ? tb->state.n_tabs : hit.index, false);
+                focus_item(tb, hit.on_new ? tb->state.n_tabs : hit.index, false, pe->mods);
             }
         }
         return pressed(tb, pe, local, event->time_ms);
     case WUI_TK_POINTER_RELEASE:
         if (pe->button == 0u && tb->state.drag_state != WUI_TK_TAB_DRAG_NONE) {
-            return drag_released(tb);
+            return drag_released(tb, pe->mods);
         }
         return on_bar;
     default:
@@ -1091,14 +1095,14 @@ static bool tabbar_accessibility_action(
         if (request->action == WUI_TK_ACCESSIBILITY_ACTION_FOCUS &&
             wui_tk_widget_is_focusable(widget)) {
             wui_tk_widget_focus(widget);
-            focus_item(tb, tb->state.n_tabs, false);
+            focus_item(tb, tb->state.n_tabs, false, 0u);
             return true;
         }
         if (request->action == WUI_TK_ACCESSIBILITY_ACTION_INVOKE) {
             if (wui_tk_widget_is_focusable(widget)) {
                 wui_tk_widget_focus(widget);
             }
-            focus_item(tb, tb->state.n_tabs, true);
+            focus_item(tb, tb->state.n_tabs, true, 0u);
             return true;
         }
         return false;
@@ -1111,14 +1115,14 @@ static bool tabbar_accessibility_action(
         if (request->action == WUI_TK_ACCESSIBILITY_ACTION_FOCUS &&
             wui_tk_widget_is_focusable(widget)) {
             wui_tk_widget_focus(widget);
-            focus_item(tb, i, false);
+            focus_item(tb, i, false, 0u);
             return true;
         }
         if (request->action == WUI_TK_ACCESSIBILITY_ACTION_INVOKE) {
             if (wui_tk_widget_is_focusable(widget)) {
                 wui_tk_widget_focus(widget);
             }
-            focus_item(tb, i, true);
+            focus_item(tb, i, true, 0u);
             return true;
         }
         return false;

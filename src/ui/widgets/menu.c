@@ -25,12 +25,14 @@ static void emit(
     wui_tk_widget *source,
     wui_tk_action_kind kind,
     int32_t id,
-    int32_t index) {
+    int32_t index,
+    uint32_t modifiers) {
     if (m->state.actions.fn) {
         wui_tk_action act = {0};
         act.kind = kind;
         act.id = id;
         act.index = index;
+        act.modifiers = modifiers;
         m->state.actions.fn(source, &act, m->state.actions.userdata);
     }
 }
@@ -59,7 +61,7 @@ static void report_highlight(wui_tk_menu *m) {
     }
     m->state.highlight = action;
     m->state.highlight_known = true;
-    emit(m, top ? &top->widget : NULL, WUI_TK_ACTION_HIGHLIGHT, action, index);
+    emit(m, top ? &top->widget : NULL, WUI_TK_ACTION_HIGHLIGHT, action, index, 0u);
 }
 
 static void close_above(wui_tk_menu *m, int32_t depth) {
@@ -107,7 +109,11 @@ static bool open_submenu(
     return true;
 }
 
-static void activate(wui_tk_menu *m, wui_tk_menu_level *level, int32_t index) {
+static void activate(
+    wui_tk_menu *m,
+    wui_tk_menu_level *level,
+    int32_t index,
+    uint32_t modifiers) {
     const wui_tk_list_item *it = wui_tk_list_item_at(&level->list, index);
     if (!it || (it->flags & (WUI_TK_LIST_ITEM_DISABLED | WUI_TK_LIST_ITEM_SEPARATOR)) != 0u) {
         return;
@@ -116,7 +122,7 @@ static void activate(wui_tk_menu *m, wui_tk_menu_level *level, int32_t index) {
         open_submenu(m, level->depth, index, false);
         return;
     }
-    emit(m, &level->widget, WUI_TK_ACTION_ACTIVATE, it->action, index);
+    emit(m, &level->widget, WUI_TK_ACTION_ACTIVATE, it->action, index, modifiers);
     wui_tk_menu_close(m);
 }
 
@@ -189,7 +195,7 @@ static void pop_level(wui_tk_menu *m) {
     report_highlight(m);
 }
 
-static bool mnemonic(wui_tk_menu *m, wui_tk_menu_level *top, uint32_t ch) {
+static bool mnemonic(wui_tk_menu *m, wui_tk_menu_level *top, uint32_t ch, uint32_t modifiers) {
     int want = tolower((int)ch);
     for (int32_t i = 0; i < wui_tk_list_count(&top->list); i++) {
         const wui_tk_list_item *it = wui_tk_list_item_at(&top->list, i);
@@ -206,7 +212,7 @@ static bool mnemonic(wui_tk_menu *m, wui_tk_menu_level *top, uint32_t ch) {
         if ((it->flags & WUI_TK_LIST_ITEM_SUBMENU) != 0u) {
             open_submenu(m, top->depth, i, true);
         } else {
-            activate(m, top, i);
+            activate(m, top, i, modifiers);
         }
         return true;
     }
@@ -263,7 +269,7 @@ static void menu_key(wui_tk_menu *m, const wui_tk_key_event *key) {
         if (it && (it->flags & WUI_TK_LIST_ITEM_SUBMENU) != 0u) {
             open_submenu(m, top->depth, selected, true);
         } else if (it && key->key == WUI_TK_UI_KEY_ENTER) {
-            activate(m, top, selected);
+            activate(m, top, selected, key->mods);
         }
         return;
     case WUI_TK_UI_KEY_CHAR:
@@ -274,7 +280,7 @@ static void menu_key(wui_tk_menu *m, const wui_tk_key_event *key) {
         }
         if (key->text && key->text <= 0x7fu && isprint((int)key->text) &&
             (key->mods & (WUI_TK_UI_MOD_ALT | WUI_TK_UI_MOD_CTRL | WUI_TK_UI_MOD_SUPER)) == 0u) {
-            mnemonic(m, top, key->text);
+            mnemonic(m, top, key->text, key->mods);
         }
         return;
     default:
@@ -329,7 +335,7 @@ static bool level_action(
     (void)source;
     wui_tk_menu_level *level = (wui_tk_menu_level *)userdata;
     if (action->kind == WUI_TK_ACTION_ACTIVATE) {
-        activate(level->menu, level, action->index);
+        activate(level->menu, level, action->index, action->modifiers);
     }
     return true;
 }
@@ -435,7 +441,7 @@ void wui_tk_menu_close(wui_tk_menu *m) {
     m->state.pending_level = 0;
     m->state.aim_level = 0;
     changed(m);
-    emit(m, source, WUI_TK_ACTION_CLOSE, -1, -1);
+    emit(m, source, WUI_TK_ACTION_CLOSE, -1, -1, 0u);
 }
 
 void wui_tk_menu_close_submenus(wui_tk_menu *m) {
