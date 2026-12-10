@@ -320,7 +320,7 @@ bool wui_tk_host_sdl3_dispatch_surface_event(
             wx = -wx;
             wy = -wy;
         }
-        if (wy != 0.0f) {
+        if (isfinite(wy) && wy != 0.0f) {
             wui_tk_ui_event ev = {
                 .kind = WUI_TK_EVENT_POINTER,
                 .time_ms = now,
@@ -331,7 +331,7 @@ bool wui_tk_host_sdl3_dispatch_surface_event(
                         : (uint32_t)WUI_TK_POINTER_WHEEL_DOWN,
                     .pos = pos,
                     .mods = mods,
-                    .scroll_x = wx,
+                    .scroll_x = 0.0f,
                     .scroll_y = wy,
                     .scroll_delta = hs3_clamp_scroll(wy),
                     .scroll_lines = wy > 0.0f ? 1 : -1,
@@ -339,7 +339,7 @@ bool wui_tk_host_sdl3_dispatch_surface_event(
             };
             (void)wui_tk_surface_dispatch(surface, &ev);
         }
-        if (wx != 0.0f) {
+        if (isfinite(wx) && wx != 0.0f) {
             wui_tk_ui_event ev = {
                 .kind = WUI_TK_EVENT_POINTER,
                 .time_ms = now,
@@ -351,7 +351,7 @@ bool wui_tk_host_sdl3_dispatch_surface_event(
                     .pos = pos,
                     .mods = mods,
                     .scroll_x = wx,
-                    .scroll_y = wy,
+                    .scroll_y = 0.0f,
                     .scroll_delta = hs3_clamp_scroll(wx),
                     .scroll_lines = wx > 0.0f ? 1 : -1,
                 },

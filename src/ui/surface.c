@@ -1249,7 +1249,7 @@ static bool dispatch_pointer(wui_tk_surface *surface, const wui_tk_ui_event *eve
     }
     if (bar.widget && pe->kind == WUI_TK_POINTER_PRESS && pe->button == 0u) {
         clear_last_press(surface);
-        wui_tk_scroll_bar_press(surface, &bar, pe->pos);
+        wui_tk_scroll_bar_press(surface, &bar, pe->pos, pe->mods);
         return true;
     }
     if (pe->kind == WUI_TK_POINTER_PRESS && pe->button == 0u &&
@@ -1419,7 +1419,7 @@ static bool dispatch_keyboard(wui_tk_surface *surface, const wui_tk_ui_event *ev
     if (page != 0 && key->action != WUI_TK_UI_KEY_RELEASE &&
         (key->mods & (WUI_TK_UI_MOD_ALT | WUI_TK_UI_MOD_CTRL | WUI_TK_UI_MOD_SUPER)) == 0u &&
         target && !wui_tk_widget_stale(surface, target) &&
-        wui_tk_scroll_page(target, surface->impl.modal, page)) {
+        wui_tk_scroll_page(target, surface->impl.modal, page, key->mods)) {
         return true;
     }
     if (key->key != WUI_TK_UI_KEY_TAB || key->action == WUI_TK_UI_KEY_RELEASE ||

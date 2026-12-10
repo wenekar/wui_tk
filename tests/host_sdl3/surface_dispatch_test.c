@@ -274,6 +274,80 @@ static void test_mouse_wheel_scrolling(void) {
     wui_tk_css_sheet_clear(&sheet);
 }
 
+struct wheel_capture {
+    int count;
+    wui_tk_pointer_event events[4];
+};
+
+static bool on_wheel_capture(
+    wui_tk_widget *widget,
+    const wui_tk_ui_event *event,
+    void *userdata) {
+    (void)widget;
+    if (event->kind == WUI_TK_EVENT_POINTER &&
+        event->data.pointer.kind == WUI_TK_POINTER_SCROLL) {
+        struct wheel_capture *cap = (struct wheel_capture *)userdata;
+        if (cap->count < 4) {
+            cap->events[cap->count] = event->data.pointer;
+        }
+        cap->count++;
+        return true;
+    }
+    return false;
+}
+
+static void test_mouse_wheel_diagonal_and_nan(void) {
+    wui_tk_host_sdl3_surface_state state = {0};
+    wui_tk_surface_host host = wui_tk_host_sdl3_surface_host(&state, NULL);
+    wui_tk_surface surface = {0};
+    wui_tk_surface_init(&surface, &host, NULL);
+
+    wui_tk_widget root = {0};
+    wui_tk_widget_init(&root, NULL, NULL);
+    struct wheel_capture cap = {0};
+    wui_tk_widget_set_event_handler(&root, on_wheel_capture, &cap);
+    assert(wui_tk_surface_set_root(&surface, &root));
+    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(200, 120));
+    wui_tk_surface_prepare(&surface);
+
+    /* Diagonal wheel emits one vertical event (scroll_x == 0) and one horizontal event
+     * (scroll_y == 0) without duplicating both axes on each event. */
+    SDL_Event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.type = SDL_EVENT_MOUSE_WHEEL;
+    ev.wheel.x = 2.5f;
+    ev.wheel.y = -3.0f;
+    ev.wheel.mouse_x = 50.0f;
+    ev.wheel.mouse_y = 40.0f;
+    assert(wui_tk_host_sdl3_dispatch_surface_event(&state, &surface, &ev));
+    assert(cap.count == 2);
+    assert(cap.events[0].button == (uint32_t)WUI_TK_POINTER_WHEEL_DOWN);
+    assert(cap.events[0].scroll_x == 0.0f && fabsf(cap.events[0].scroll_y - (-3.0f)) < 1e-6f);
+    assert(cap.events[1].button == (uint32_t)WUI_TK_POINTER_WHEEL_RIGHT);
+    assert(fabsf(cap.events[1].scroll_x - 2.5f) < 1e-6f && cap.events[1].scroll_y == 0.0f);
+
+    /* NaN deltas are ignored per axis without dispatching bogus wheel events. */
+    cap.count = 0;
+    memset(&ev, 0, sizeof(ev));
+    ev.type = SDL_EVENT_MOUSE_WHEEL;
+    ev.wheel.x = NAN;
+    ev.wheel.y = NAN;
+    ev.wheel.mouse_x = 50.0f;
+    ev.wheel.mouse_y = 40.0f;
+    assert(wui_tk_host_sdl3_dispatch_surface_event(&state, &surface, &ev));
+    assert(cap.count == 0);
+
+    ev.wheel.x = NAN;
+    ev.wheel.y = 1.5f;
+    assert(wui_tk_host_sdl3_dispatch_surface_event(&state, &surface, &ev));
+    assert(cap.count == 1);
+    assert(cap.events[0].button == (uint32_t)WUI_TK_POINTER_WHEEL_UP);
+    assert(cap.events[0].scroll_x == 0.0f && fabsf(cap.events[0].scroll_y - 1.5f) < 1e-6f);
+
+    wui_tk_surface_destroy(&surface);
+    wui_tk_widget_destroy(&root);
+}
+
 static void test_keyboard_keypad_deferred_text_and_ime(void) {
     wui_tk_host_sdl3_surface_state state = {0};
     wui_tk_surface_host host = wui_tk_host_sdl3_surface_host(&state, NULL);
@@ -424,6 +498,7 @@ int main(void) {
     test_null_and_unmapped_events();
     test_pointer_dpr_clicks_and_modifiers();
     test_mouse_wheel_scrolling();
+    test_mouse_wheel_diagonal_and_nan();
     test_keyboard_keypad_deferred_text_and_ime();
     test_window_focus_resize_scale_and_file_drop();
     wui_tk_ui_shutdown();

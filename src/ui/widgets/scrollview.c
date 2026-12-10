@@ -220,17 +220,18 @@ static void set_scroll(wui_tk_scrollview *sv, int32_t y) {
     wui_tk_widget_invalidate_flags(&sv->widget, WUI_TK_WIDGET_INVALIDATE_LAYOUT);
 }
 
-static void emit_offset(wui_tk_scrollview *sv, int32_t offset) {
+static void emit_offset(wui_tk_scrollview *sv, int32_t offset, uint32_t modifiers) {
     if (offset == sv->state.metrics.view_offset) {
         return;
     }
     wui_tk_action act = {0};
     act.kind = WUI_TK_ACTION_CHANGE;
     act.index = offset;
+    act.modifiers = modifiers;
     wui_tk_widget_notify(&sv->widget, act);
 }
 
-static void bar_drag_to(wui_tk_scrollview *sv, int32_t y) {
+static void bar_drag_to(wui_tk_scrollview *sv, int32_t y, uint32_t modifiers) {
     bar_geom_s g = {0};
     int state = sv->state.bar_state;
     int32_t travel = bar_geometry(sv, state, &g) ? g.travel : 0;
@@ -241,7 +242,10 @@ static void bar_drag_to(wui_tk_scrollview *sv, int32_t y) {
     if (sv->state.has_metrics) {
         int32_t history = sv->state.metrics.history_lines;
         if (travel > 0) {
-            emit_offset(sv, history - (int32_t)(((int64_t)top * history + travel / 2) / travel));
+            emit_offset(
+                sv,
+                history - (int32_t)(((int64_t)top * history + travel / 2) / travel),
+                modifiers);
         }
         return;
     }
@@ -315,7 +319,7 @@ static bool scrollview_event(wui_tk_widget *widget, const wui_tk_ui_event *event
         return false;
     case WUI_TK_POINTER_MOTION:
         if (captured) {
-            bar_drag_to(sv, local.y);
+            bar_drag_to(sv, local.y, p->mods);
             return true;
         }
         if (!over_track(sv, local, hit_state(sv))) {
@@ -336,7 +340,7 @@ static bool scrollview_event(wui_tk_widget *widget, const wui_tk_ui_event *event
         sv->state.grab_y = (local.y >= g.thumb.y && local.y < wui_tk_rect2i_end(g.thumb).y)
             ? local.y - g.thumb.y : g.thumb.height / 2;
         wui_tk_widget_capture_pointer(widget);
-        bar_drag_to(sv, local.y);
+        bar_drag_to(sv, local.y, p->mods);
         return true;
     case WUI_TK_POINTER_RELEASE:
         if (!captured) {

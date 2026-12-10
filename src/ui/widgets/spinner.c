@@ -27,6 +27,18 @@ static bool spinner_definite_size(wui_tk_css_value v, int32_t basis) {
            (v.unit == WUI_TK_CSS_UNIT_PERCENT && basis < INT32_MAX / 2);
 }
 
+static int32_t spinner_axis_px(
+    wui_tk_css_value v,
+    int32_t lo,
+    int32_t hi,
+    const wui_tk_css_scale_ctx *scale) {
+    if (lo == hi) {
+        return hi;
+    }
+    int32_t resolved = wui_tk_css_resolve_int(v, (float)hi, 0.0f, scale, true);
+    return wui_tk_clamp_i32(resolved, lo, wui_tk_max_i32(hi, lo));
+}
+
 static wui_tk_vec2i spinner_measure(
     const wui_tk_widget *widget,
     wui_tk_constraints constraints) {
@@ -48,10 +60,10 @@ static wui_tk_vec2i spinner_measure(
     wui_tk_vec2i natural;
     if (has_w || has_h) {
         int32_t css_w = has_w
-            ? wui_tk_css_resolve_int(style->width, (float)constraints.max.x, 0.0f, scale, true)
+            ? spinner_axis_px(style->width, constraints.min.x, constraints.max.x, scale)
             : 0;
         int32_t css_h = has_h
-            ? wui_tk_css_resolve_int(style->height, (float)constraints.max.y, 0.0f, scale, true)
+            ? spinner_axis_px(style->height, constraints.min.y, constraints.max.y, scale)
             : 0;
         if (has_w && has_h) {
             natural = wui_tk_vec2i_make(css_w, css_h);
@@ -64,8 +76,9 @@ static wui_tk_vec2i spinner_measure(
         }
     } else {
         int32_t side = spinner_span(spinner);
-        float font_px = wui_tk_css_font_size(style, scale, 0.0f);
-        if (font_px > 0.0f) {
+        if ((style->has_flags & WUI_TK_CSS_HAS_FONT_SIZE) != 0u) {
+            float font_px = wui_tk_css_font_size(
+                style, scale, wui_tk_css_root_font_size(scale));
             int32_t px = wui_tk_css_float_to_int(font_px, true);
             if (px < 1) {
                 px = 1;

@@ -581,7 +581,11 @@ static int32_t page_size(const wui_tk_widget *widget, int axis) {
     return page > 0 ? page : 1;
 }
 
-void wui_tk_scroll_bar_press(wui_tk_surface *surface, const wui_tk_scroll_hit *hit, wui_tk_vec2i pos) {
+void wui_tk_scroll_bar_press(
+    wui_tk_surface *surface,
+    const wui_tk_scroll_hit *hit,
+    wui_tk_vec2i pos,
+    uint32_t modifiers) {
     wui_tk_widget *widget = hit->widget;
     bar_geom geom;
     if (!widget || !bar_geometry(widget, hit->axis, &geom)) {
@@ -601,7 +605,7 @@ void wui_tk_scroll_bar_press(wui_tk_surface *surface, const wui_tk_scroll_hit *h
         int32_t page = page_size(widget, axis);
         axis_set(&target, axis, wui_tk_sat_i32(
             (int64_t)axis_of(target, axis) + (at < thumb_at ? -(int64_t)page : (int64_t)page)));
-        (void)scroll_by_user(widget, st, target, 0u);
+        (void)scroll_by_user(widget, st, target, modifiers);
     }
 }
 
@@ -738,13 +742,17 @@ bool wui_tk_scroll_wheel(
     return false;
 }
 
-bool wui_tk_scroll_page(wui_tk_widget *start, const wui_tk_widget *stop, int direction) {
+bool wui_tk_scroll_page(
+    wui_tk_widget *start,
+    const wui_tk_widget *stop,
+    int direction,
+    uint32_t modifiers) {
     for (wui_tk_widget *w = start; w; w = w->parent) {
         if (!w->impl.destroyed && can_move(w, 1, (float)direction)) {
             wui_tk_widget_scroll *st = w->impl.scroll;
             wui_tk_vec2i target = st->offset;
             target.y = wui_tk_sat_i32((int64_t)target.y + (int64_t)direction * page_size(w, 1));
-            (void)scroll_by_user(w, st, target, 0u);
+            (void)scroll_by_user(w, st, target, modifiers);
             return true;
         }
         if (w == stop) {

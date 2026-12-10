@@ -48,7 +48,7 @@ public:
         return wui_tk_host_sdl3_translate_ui_event(event, &out_event);
     }
 
-    static wui_tk_surface_host surface_host(
+    [[nodiscard]] static wui_tk_surface_host surface_host(
         wui_tk_host_sdl3_surface_state &state,
         struct SDL_Window *window) noexcept {
         return wui_tk_host_sdl3_surface_host(&state, window);

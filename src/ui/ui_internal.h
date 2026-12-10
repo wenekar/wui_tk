@@ -347,7 +347,11 @@ bool wui_tk_scroll_bar_at(const struct wui_tk_widget *widget, wui_tk_vec2i pos, 
 /* Moves the scrollbar hover state of surface to the bar in hit, or clears it for NULL. */
 void wui_tk_scroll_set_hover(struct wui_tk_surface *surface, const wui_tk_scroll_hit *hit);
 /* Starts a thumb drag or pages toward pos for a primary press on the bar in hit. */
-void wui_tk_scroll_bar_press(struct wui_tk_surface *surface, const wui_tk_scroll_hit *hit, wui_tk_vec2i pos);
+void wui_tk_scroll_bar_press(
+    struct wui_tk_surface *surface,
+    const wui_tk_scroll_hit *hit,
+    wui_tk_vec2i pos,
+    uint32_t modifiers);
 /* Routes a pointer event to the active scrollbar drag of surface. Returns false when no drag
  * is active. */
 bool wui_tk_scroll_drag_event(struct wui_tk_surface *surface, const wui_tk_pointer_event *pointer);
@@ -357,7 +361,11 @@ bool wui_tk_scroll_wheel(
     struct wui_tk_widget *start, const struct wui_tk_widget *stop, const wui_tk_pointer_event *pointer);
 /* Scrolls the innermost vertical scroll container from start up to stop that can move by
  * one page in direction (-1 up, 1 down). Returns true when a container scrolled. */
-bool wui_tk_scroll_page(struct wui_tk_widget *start, const struct wui_tk_widget *stop, int direction);
+bool wui_tk_scroll_page(
+    struct wui_tk_widget *start,
+    const struct wui_tk_widget *stop,
+    int direction,
+    uint32_t modifiers);
 /* Reveals widget in its scrolling ancestors now when layout is current, and otherwise
  * records it on surface for wui_tk_scroll_flush_reveal(). */
 void wui_tk_scroll_request_reveal(struct wui_tk_surface *surface, struct wui_tk_widget *widget);

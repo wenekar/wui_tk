@@ -1387,6 +1387,53 @@ static void focus_out_commit_and_modifiers_test(void) {
     wui_tk_widget_set_disabled(wui_tk_input_widget(in), true);
     assert(probe.commits == 1);
 
+    /* Keyboard-triggered edit command (Ctrl+Z undo) propagates key modifiers in CHANGE. */
+    wui_tk_widget_set_disabled(wui_tk_input_widget(in), false);
+    wui_tk_surface_focus(&surface, wui_tk_input_widget(in));
+    assert(wui_tk_surface_dispatch(&surface, &key_a));
+    probe.last_change_mods = 0u;
+    wui_tk_ui_event undo_key = wui_tk_ui_event_key(
+        (wui_tk_key_event){
+            .key = WUI_TK_UI_KEY_CHAR,
+            .text = 'z',
+            .mods = WUI_TK_UI_MOD_CTRL,
+            .edit_command = (uint8_t)WUI_TK_EDIT_UNDO,
+        },
+        0u);
+    assert(wui_tk_surface_dispatch(&surface, &undo_key));
+    assert(probe.last_change_mods == WUI_TK_UI_MOD_CTRL);
+
+    /* Unchanged set_text preserves active IME preedit; differing set_text clears it. */
+    wui_tk_ime_text_event comp = { .data = "ni", .len = 2u, .begin = 0, .end = 2 };
+    wui_tk_ui_event comp_ev = wui_tk_ui_event_composition(&comp, 0u);
+    assert(wui_tk_surface_dispatch(&surface, &comp_ev));
+    assert(in->state.preedit != NULL && in->state.preedit_len == 2u);
+    char cur_copy[64];
+    snprintf(cur_copy, sizeof(cur_copy), "%s", wui_tk_input_text(in));
+    assert(wui_tk_input_set_text(in, cur_copy) == WUI_TK_OK);
+    assert(in->state.preedit != NULL && in->state.preedit_len == 2u);
+    assert(wui_tk_input_set_text(in, "replaced") == WUI_TK_OK);
+    assert(in->state.preedit == NULL && in->state.preedit_len == 0u);
+
+    /* Hiding or destroying an ancestor container holding a focused dirty input must not
+     * fire WUI_TK_ACTION_COMMIT. */
+    wui_tk_widget *group = wui_tk_column_new(root);
+    assert(group != NULL);
+    wui_tk_input *nested = wui_tk_input_new(group, "v");
+    assert(nested != NULL);
+    wui_tk_input_set_action_id(nested, 99);
+    wui_tk_surface_focus(&surface, wui_tk_input_widget(nested));
+    assert(wui_tk_surface_dispatch(&surface, &key_a));
+    int commits_before = probe.commits;
+    wui_tk_widget_set_hidden(group, true);
+    assert(probe.commits == commits_before);
+
+    wui_tk_widget_set_hidden(group, false);
+    wui_tk_surface_focus(&surface, wui_tk_input_widget(nested));
+    assert(wui_tk_surface_dispatch(&surface, &key_a));
+    wui_tk_widget_destroy(group);
+    assert(probe.commits == commits_before);
+
     wui_tk_surface_destroy(&surface);
     wui_tk_widget_destroy(root);
 }
