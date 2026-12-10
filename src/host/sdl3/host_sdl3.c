@@ -1,6 +1,7 @@
 /* SDL3 retained event translation, wake latch, resize pacer, clipboard, IME, cursor, and Vulkan host. */
 
 #include "wui_tk/host_sdl3.h"
+#include "wui_tk/unicode.h"
 
 #include <SDL3/SDL.h>
 #if defined(WUI_TK_ENABLE_VULKAN) || (defined(__has_include) && __has_include(<vulkan/vulkan.h>))
@@ -8,6 +9,7 @@
 #  include <SDL3/SDL_vulkan.h>
 #endif
 
+#include <limits.h>
 #include <math.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -87,6 +89,326 @@ void wui_tk_host_sdl3_destroy(wui_tk_host_sdl3_state *state) {
         }
     }
     memset(state, 0, sizeof(*state));
+}
+
+static float hs3_surface_dpr(wui_tk_host_sdl3_surface_state *state) {
+    if (state->window) {
+        wui_tk_vec2f logical = wui_tk_vec2f_make(0.0f, 0.0f);
+        float dpr = 1.0f;
+        wui_tk_host_sdl3_update_display_scale(state->window, &logical, &dpr);
+        state->dpr = dpr;
+        return dpr;
+    }
+    return (isfinite(state->dpr) && state->dpr > 0.0f) ? state->dpr : 1.0f;
+}
+
+static wui_tk_vec2i hs3_window_pixel_size(struct SDL_Window *window) {
+    int pw = 0;
+    int ph = 0;
+    if (window && SDL_GetWindowSizeInPixels(window, &pw, &ph) && pw > 0 && ph > 0) {
+        return wui_tk_vec2i_make(pw, ph);
+    }
+    int lw = 0;
+    int lh = 0;
+    if (window && SDL_GetWindowSize(window, &lw, &lh) && lw > 0 && lh > 0) {
+        return wui_tk_vec2i_make(lw, lh);
+    }
+    return wui_tk_vec2i_make(0, 0);
+}
+
+static void hs3_surface_copy(void *userdata, wui_tk_str text) {
+    (void)userdata;
+    wui_tk_host_sdl3_set_clipboard_text(text);
+}
+
+static void hs3_surface_paste(void *userdata) {
+    wui_tk_host_sdl3_surface_state *state = (wui_tk_host_sdl3_surface_state *)userdata;
+    if (state) {
+        state->paste_pending = true;
+    }
+}
+
+static uint32_t hs3_surface_double_click_interval(void *userdata) {
+    wui_tk_host_sdl3_surface_state *state = (wui_tk_host_sdl3_surface_state *)userdata;
+    if (!state) {
+        return WUI_TK_DOUBLE_CLICK_FALLBACK_MS;
+    }
+    if (!state->double_click_queried) {
+        state->double_click_queried = true;
+        uint32_t ms = wui_tk_platform_double_click_ms();
+        state->double_click_ms = (ms > 0u && ms <= 10000u)
+            ? ms : WUI_TK_DOUBLE_CLICK_FALLBACK_MS;
+    }
+    return state->double_click_ms;
+}
+
+static void hs3_surface_text_input(void *userdata, const wui_tk_text_input *input) {
+    wui_tk_host_sdl3_surface_state *state = (wui_tk_host_sdl3_surface_state *)userdata;
+    if (!state) {
+        return;
+    }
+    if (!input) {
+        state->text_input_active = false;
+        if (state->window && SDL_TextInputActive(state->window)) {
+            (void)SDL_StopTextInput(state->window);
+        }
+        return;
+    }
+    state->text_input_active = true;
+    if (!state->window) {
+        return;
+    }
+    int32_t x = (int32_t)lroundf(input->caret_x);
+    int32_t y = (int32_t)lroundf(input->caret_y);
+    int32_t w = (int32_t)lroundf(input->caret_width);
+    int32_t h = (int32_t)lroundf(input->caret_height);
+    wui_tk_rect2i rect = wui_tk_rect2i_make(x, y, w > 0 ? w : 1, h > 0 ? h : 1);
+    wui_tk_host_sdl3_set_text_input_rect(state->window, rect, 0);
+}
+
+static int32_t hs3_ime_offset(wui_tk_str text, int32_t characters) {
+    size_t offset = 0u;
+    for (int32_t i = 0; i < characters && offset < text.len; ++i) {
+        uint32_t codepoint = 0u;
+        int bytes = wui_tk_utf8_decode_one(
+            wui_tk_str_from(text.data + offset, text.len - offset), &codepoint);
+        offset += bytes > 0 ? (size_t)bytes : 1u;
+    }
+    return offset <= (size_t)INT32_MAX ? (int32_t)offset : INT32_MAX;
+}
+
+static float hs3_clamp_scroll(float lines) {
+    if (!isfinite(lines)) {
+        return 0.0f;
+    }
+    float limit = (float)WUI_TK_INPUT_SCROLL_MAX_LINES;
+    if (lines > limit) {
+        return limit;
+    }
+    if (lines < -limit) {
+        return -limit;
+    }
+    return lines;
+}
+
+static void hs3_map_keypad(SDL_Keycode key, SDL_Keymod mod, wui_tk_key_event *out) {
+    uint32_t ch = 0u;
+    switch (key) {
+        case SDLK_KP_PLUS: ch = '+'; break;
+        case SDLK_KP_MINUS: ch = '-'; break;
+        case SDLK_KP_MULTIPLY: ch = '*'; break;
+        case SDLK_KP_DIVIDE: ch = '/'; break;
+        case SDLK_KP_EQUALS: ch = '='; break;
+        case SDLK_KP_0: ch = '0'; break;
+        case SDLK_KP_1: if ((mod & SDL_KMOD_NUM) != 0) ch = '1'; break;
+        case SDLK_KP_2: if ((mod & SDL_KMOD_NUM) != 0) ch = '2'; break;
+        case SDLK_KP_3: if ((mod & SDL_KMOD_NUM) != 0) ch = '3'; break;
+        case SDLK_KP_4: if ((mod & SDL_KMOD_NUM) != 0) ch = '4'; break;
+        case SDLK_KP_5: if ((mod & SDL_KMOD_NUM) != 0) ch = '5'; break;
+        case SDLK_KP_6: if ((mod & SDL_KMOD_NUM) != 0) ch = '6'; break;
+        case SDLK_KP_7: if ((mod & SDL_KMOD_NUM) != 0) ch = '7'; break;
+        case SDLK_KP_8: if ((mod & SDL_KMOD_NUM) != 0) ch = '8'; break;
+        case SDLK_KP_9: if ((mod & SDL_KMOD_NUM) != 0) ch = '9'; break;
+        case SDLK_KP_PERIOD:
+        case SDLK_KP_DECIMAL:
+            if ((mod & SDL_KMOD_NUM) != 0) ch = '.';
+            break;
+        default: break;
+    }
+    if (ch != 0u) {
+        out->key = (uint8_t)WUI_TK_UI_KEY_CHAR;
+        out->text = ch;
+    }
+}
+
+static void hs3_flush_paste(
+    wui_tk_host_sdl3_surface_state *state,
+    struct wui_tk_surface *surface,
+    uint64_t now) {
+    if (!state->paste_pending) {
+        return;
+    }
+    state->paste_pending = false;
+    char *text = SDL_GetClipboardText();
+    wui_tk_str paste = wui_tk_cstr(text);
+    wui_tk_ui_event ev = wui_tk_ui_event_paste(paste.data, paste.len, now);
+    (void)wui_tk_surface_dispatch(surface, &ev);
+    SDL_free(text);
+}
+
+wui_tk_surface_host wui_tk_host_sdl3_surface_host(
+    wui_tk_host_sdl3_surface_state *state,
+    struct SDL_Window *window) {
+    if (!state) {
+        return (wui_tk_surface_host){0};
+    }
+    memset(state, 0, sizeof(*state));
+    state->window = window;
+    state->dpr = 1.0f;
+    if (window) {
+        (void)hs3_surface_dpr(state);
+    }
+    return (wui_tk_surface_host){
+        .copy_text = hs3_surface_copy,
+        .paste_text = hs3_surface_paste,
+        .set_text_input = hs3_surface_text_input,
+        .double_click_interval_ms = hs3_surface_double_click_interval,
+        .userdata = state,
+    };
+}
+
+bool wui_tk_host_sdl3_dispatch_surface_event(
+    wui_tk_host_sdl3_surface_state *state,
+    struct wui_tk_surface *surface,
+    const union SDL_Event *event) {
+    if (!state || !surface || !event) {
+        return false;
+    }
+    if (event->type == SDL_EVENT_WINDOW_RESIZED ||
+        event->type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED ||
+        event->type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED) {
+        float dpr = hs3_surface_dpr(state);
+        wui_tk_vec2i size = wui_tk_vec2i_make(0, 0);
+        if (state->window) {
+            size = hs3_window_pixel_size(state->window);
+        } else if (event->type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) {
+            size = wui_tk_vec2i_make(event->window.data1, event->window.data2);
+        } else if (event->type == SDL_EVENT_WINDOW_RESIZED) {
+            size = wui_tk_vec2i_make(
+                (int32_t)lroundf((float)event->window.data1 * dpr),
+                (int32_t)lroundf((float)event->window.data2 * dpr));
+        }
+        if (size.x > 0 && size.y > 0) {
+            wui_tk_surface_resize(surface, size);
+        }
+        if (event->type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED) {
+            wui_tk_css_scale_ctx scale = wui_tk_surface_scale(surface);
+            scale.dpi_scale = dpr;
+            wui_tk_surface_set_scale(surface, scale);
+        }
+        return true;
+    }
+
+    uint64_t now = wui_tk_time_now_ns() / UINT64_C(1000000);
+    if (event->type == SDL_EVENT_DROP_FILE) {
+        if (event->drop.data && event->drop.data[0]) {
+            float dpr = hs3_surface_dpr(state);
+            wui_tk_vec2i pos = wui_tk_vec2i_make(
+                (int32_t)lroundf(event->drop.x * dpr),
+                (int32_t)lroundf(event->drop.y * dpr));
+            wui_tk_str path = wui_tk_cstr(event->drop.data);
+            wui_tk_ui_event drop = wui_tk_ui_event_drop_files(path.data, path.len, now);
+            wui_tk_surface_prepare(surface);
+            wui_tk_widget *target = wui_tk_surface_drop_target(surface, pos);
+            if (target) {
+                (void)wui_tk_surface_drop_event(surface, target, &drop);
+            }
+        }
+        hs3_flush_paste(state, surface, now);
+        return true;
+    }
+
+    if (event->type == SDL_EVENT_MOUSE_WHEEL) {
+        float dpr = hs3_surface_dpr(state);
+        wui_tk_vec2i pos = wui_tk_vec2i_make(
+            (int32_t)lroundf(event->wheel.mouse_x * dpr),
+            (int32_t)lroundf(event->wheel.mouse_y * dpr));
+        uint32_t mods = hs3_translate_ui_mods(SDL_GetModState());
+        float wx = event->wheel.x;
+        float wy = event->wheel.y;
+        if (event->wheel.direction == SDL_MOUSEWHEEL_FLIPPED) {
+            wx = -wx;
+            wy = -wy;
+        }
+        if (wy != 0.0f) {
+            wui_tk_ui_event ev = {
+                .kind = WUI_TK_EVENT_POINTER,
+                .time_ms = now,
+                .data.pointer = {
+                    .kind = WUI_TK_POINTER_SCROLL,
+                    .button = wy > 0.0f
+                        ? (uint32_t)WUI_TK_POINTER_WHEEL_UP
+                        : (uint32_t)WUI_TK_POINTER_WHEEL_DOWN,
+                    .pos = pos,
+                    .mods = mods,
+                    .scroll_x = wx,
+                    .scroll_y = wy,
+                    .scroll_delta = hs3_clamp_scroll(wy),
+                    .scroll_lines = wy > 0.0f ? 1 : -1,
+                },
+            };
+            (void)wui_tk_surface_dispatch(surface, &ev);
+        }
+        if (wx != 0.0f) {
+            wui_tk_ui_event ev = {
+                .kind = WUI_TK_EVENT_POINTER,
+                .time_ms = now,
+                .data.pointer = {
+                    .kind = WUI_TK_POINTER_SCROLL,
+                    .button = wx > 0.0f
+                        ? (uint32_t)WUI_TK_POINTER_WHEEL_RIGHT
+                        : (uint32_t)WUI_TK_POINTER_WHEEL_LEFT,
+                    .pos = pos,
+                    .mods = mods,
+                    .scroll_x = wx,
+                    .scroll_y = wy,
+                    .scroll_delta = hs3_clamp_scroll(wx),
+                    .scroll_lines = wx > 0.0f ? 1 : -1,
+                },
+            };
+            (void)wui_tk_surface_dispatch(surface, &ev);
+        }
+        hs3_flush_paste(state, surface, now);
+        return true;
+    }
+
+    wui_tk_ui_event converted;
+    if (event->type == SDL_EVENT_WINDOW_MOUSE_LEAVE) {
+        converted = (wui_tk_ui_event){
+            .kind = WUI_TK_EVENT_POINTER,
+            .time_ms = now,
+            .data.pointer.kind = WUI_TK_POINTER_LEAVE,
+        };
+    } else if (event->type == SDL_EVENT_TEXT_EDITING) {
+        wui_tk_str text = wui_tk_cstr(event->edit.text);
+        int32_t start = event->edit.start > 0 ? event->edit.start : 0;
+        int32_t length = event->edit.length > 0 ? event->edit.length : 0;
+        int32_t end = length > INT32_MAX - start ? INT32_MAX : start + length;
+        wui_tk_ime_text_event ime = {
+            .data = text.data,
+            .len = text.len,
+            .begin = hs3_ime_offset(text, start),
+            .end = hs3_ime_offset(text, end),
+        };
+        converted = wui_tk_ui_event_composition(&ime, now);
+    } else if (!wui_tk_host_sdl3_translate_ui_event(event, &converted)) {
+        return false;
+    } else if (converted.kind == WUI_TK_EVENT_POINTER) {
+        float dpr = hs3_surface_dpr(state);
+        if (event->type == SDL_EVENT_MOUSE_MOTION) {
+            converted.data.pointer.pos = wui_tk_vec2i_make(
+                (int32_t)lroundf(event->motion.x * dpr),
+                (int32_t)lroundf(event->motion.y * dpr));
+        } else if (event->type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
+                   event->type == SDL_EVENT_MOUSE_BUTTON_UP) {
+            converted.data.pointer.pos = wui_tk_vec2i_make(
+                (int32_t)lroundf(event->button.x * dpr),
+                (int32_t)lroundf(event->button.y * dpr));
+        }
+        converted.data.pointer.mods = hs3_translate_ui_mods(SDL_GetModState());
+    } else if (event->type == SDL_EVENT_KEY_DOWN || event->type == SDL_EVENT_KEY_UP) {
+        hs3_map_keypad(event->key.key, event->key.mod, &converted.data.key);
+        bool ime_active = state->window
+            ? SDL_TextInputActive(state->window)
+            : state->text_input_active;
+        if (event->type == SDL_EVENT_KEY_DOWN && ime_active) {
+            converted.data.key.text_deferred = 1u;
+        }
+    }
+    converted.time_ms = now;
+    (void)wui_tk_surface_dispatch(surface, &converted);
+    hs3_flush_paste(state, surface, now);
+    return true;
 }
 
 bool wui_tk_host_sdl3_translate_ui_event(

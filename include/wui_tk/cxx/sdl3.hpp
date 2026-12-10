@@ -48,6 +48,19 @@ public:
         return wui_tk_host_sdl3_translate_ui_event(event, &out_event);
     }
 
+    static wui_tk_surface_host surface_host(
+        wui_tk_host_sdl3_surface_state &state,
+        struct SDL_Window *window) noexcept {
+        return wui_tk_host_sdl3_surface_host(&state, window);
+    }
+
+    static bool dispatch_surface_event(
+        wui_tk_host_sdl3_surface_state &state,
+        struct wui_tk_surface *surface,
+        const union SDL_Event *event) noexcept {
+        return wui_tk_host_sdl3_dispatch_surface_event(&state, surface, event);
+    }
+
     static void observe_event(const wui_tk_host_observer *observer, const union SDL_Event *event) noexcept {
         wui_tk_host_sdl3_observe_event(observer, event);
     }

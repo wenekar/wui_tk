@@ -268,6 +268,10 @@ static void test_v002_cxx_bindings(void) {
            host.raw()->active_cursor == WUI_TK_CURSOR_ARROW);
     wui_tk_ui_event translated{};
     assert(!wui_tk::HostSdl3::translate_ui_event(nullptr, translated));
+    wui_tk_host_sdl3_surface_state surface_state{};
+    wui_tk_surface_host sdl_host = wui_tk::HostSdl3::surface_host(surface_state, nullptr);
+    assert(sdl_host.userdata == &surface_state);
+    assert(!wui_tk::HostSdl3::dispatch_surface_event(surface_state, surface.raw(), nullptr));
     wui_tk::HostSdl3::observe_event(nullptr, nullptr);
     assert(!wui_tk::HostSdl3::consume_wake_event(nullptr));
     wui_tk_vec2f logical = wui_tk_vec2f_make(1.0f, 2.0f);

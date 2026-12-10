@@ -603,6 +603,17 @@ if has_sdl3 and has_c_threads
     test('wui_tk_ui', test_ui)
 endif
 
+if has_sdl3
+    test_host_sdl3_surface = executable(
+        'wui_tk_test_host_sdl3_surface',
+        files('host_sdl3/surface_dispatch_test.c'),
+        c_args: test_assert_args,
+        dependencies: [wui_tk_host_sdl3_dep, m_dep],
+        override_options: ['werror=true'],
+    )
+    test('wui_tk_host_sdl3_surface', test_host_sdl3_surface)
+endif
+
 ui_unit_tests = [
     ['wui_tk_ui_css_parser', 'ui/css/parser_test.c'],
     ['wui_tk_ui_css_selector', 'ui/css/selector_test.c'],
