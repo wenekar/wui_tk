@@ -21,19 +21,43 @@ layout(location = 0) out vec2 out_uv;
 layout(location = 1) flat out vec4 out_geom;
 layout(location = 2) flat out vec4 out_color;
 layout(location = 3) flat out uvec4 out_meta;
+layout(location = 4) out vec2 out_local;
+layout(location = 5) flat out vec2 out_size;
 
-#define MODE_SHAPE_RRECT  6u
-#define MODE_SHAPE_CIRCLE 7u
-#define MODE_SHAPE_SHADOW 8u
+#define MODE_SHAPE_RRECT      6u
+#define MODE_SHAPE_CIRCLE     7u
+#define MODE_SHAPE_SHADOW     8u
+#define MODE_GPU_IMAGE        10u
+#define MODE_GPU_IMAGE_LINEAR 11u
+#define MODE_LINE             12u
+#define MODE_TRIANGLE         13u
+#define MODE_LINEAR_GRAD      14u
+#define MODE_RADIAL_GRAD      15u
 
 void main()
 {
+    uint mode = in_meta.x;
     vec2 corner = vec2(float((0x16u >> gl_VertexIndex) & 1u),
                        float((0x34u >> gl_VertexIndex) & 1u));
-    vec2 pos = in_rect.xy + corner * in_rect.zw;
+    vec2 pos;
+    if (mode == MODE_TRIANGLE) {
+        if (gl_VertexIndex == 0) {
+            pos = in_rect.xy;
+        } else if (gl_VertexIndex == 1) {
+            pos = in_rect.zw;
+        } else if (gl_VertexIndex == 2) {
+            pos = in_params.xy;
+        } else {
+            /* Degenerate second triangle produces zero fragments. */
+            pos = in_rect.xy;
+        }
+    } else {
+        pos = in_rect.xy + corner * in_rect.zw;
+    }
     gl_Position = vec4(pos * push.inv_viewport_size - vec2(1.0), 0.0, 1.0);
 
-    uint mode = in_meta.x;
+    out_local = vec2(0.0);
+    out_size = vec2(0.0);
     if (mode == MODE_SHAPE_RRECT) {
         /* Corner center bounds stay constant across the entire quad.
          * Passing pixel coordinates in out_uv lets the fragment shader avoid gl_FragCoord,
@@ -50,6 +74,14 @@ void main()
     } else if (mode == MODE_SHAPE_SHADOW) {
         out_geom = in_rect;
         out_uv = pos;
+    } else if (mode == MODE_LINE || mode == MODE_LINEAR_GRAD || mode == MODE_RADIAL_GRAD) {
+        out_geom = in_params;
+        out_uv = pos;
+    } else if (mode == MODE_GPU_IMAGE || mode == MODE_GPU_IMAGE_LINEAR) {
+        out_geom = in_params;
+        out_uv = mix(in_params.xy, in_params.zw, corner);
+        out_local = corner * in_rect.zw;
+        out_size = in_rect.zw;
     } else {
         out_geom = in_params;
         out_uv = mix(in_params.xy, in_params.zw, corner);

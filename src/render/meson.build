@@ -1,5 +1,6 @@
 render_sources = files(
     'render.c',
+    'gpu/grid_build.c',
 )
 render_deps = [m_dep, thread_dep]
 
@@ -15,7 +16,6 @@ endif
 if has_cell_grid
     render_sources += files(
         'cpu/decor.c',
-        'gpu/grid_build.c',
         'grid/draw.c',
         'grid/plan.c',
         'grid/scratch.c',

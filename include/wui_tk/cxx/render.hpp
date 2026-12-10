@@ -189,6 +189,12 @@ public:
     wui_tk_status sync_font_atlas(FontSession &fonts) noexcept {
         return wui_tk_gpu_sync_font_atlas(m_ctx, fonts.raw());
     }
+    void set_font_session(wui_tk_font_session *fonts) noexcept {
+        wui_tk_gpu_set_font_session(m_ctx, fonts);
+    }
+    void set_font_session(FontSession &fonts) noexcept {
+        wui_tk_gpu_set_font_session(m_ctx, fonts.raw());
+    }
 
     wui_tk_status render_offscreen(
         const Scene &scene, uint32_t w, uint32_t h, float dpr, wui_tk_color clear,
@@ -232,6 +238,13 @@ public:
     wui_tk_status present_target(
         GpuTarget &target, const Scene &scene, float dpr, wui_tk_color clear, uint32_t ms) noexcept {
         return wui_tk_renderer_present_target(m_renderer, target.raw(), scene.raw(), dpr, clear, ms);
+    }
+    wui_tk_status capture_target(
+        GpuTarget &target, const Scene &scene, float dpr, wui_tk_color clear, uint32_t ms,
+        std::span<uint8_t> out_rgba8, uint32_t *out_w = nullptr, uint32_t *out_h = nullptr) noexcept {
+        return wui_tk_renderer_capture_target(
+            m_renderer, target.raw(), scene.raw(), dpr, clear, ms,
+            out_rgba8.data(), out_rgba8.size(), out_w, out_h);
     }
     wui_tk_status render_offscreen(
         const Scene &scene, uint32_t w, uint32_t h, float dpr, wui_tk_color clear,

@@ -716,6 +716,117 @@ static void scene_text_run_test(void) {
     wui_tk_scene_destroy(&s);
 }
 
+static void scene_gpu_image_px_test(void) {
+    static int owner;
+    wui_tk_scene s = {0};
+    wui_tk_image_handle h1 = { .index = 2u, .generation = 5u };
+    wui_tk_image_handle h2 = { .index = 2u, .generation = 6u };
+
+    /* Invalid / no-op inputs. */
+    assert(wui_tk_scene_add_image_px(
+               NULL, r_at(0, 0, 10, 10), h1, (wui_tk_rect2f){0},
+               wui_tk_rgb(255, 255, 255), 0, true) == WUI_TK_ERR_INVALID_ARG);
+    assert(wui_tk_scene_add_image_px(
+               &s, r_at(0, 0, 10, 10), wui_tk_image_handle_nil(), (wui_tk_rect2f){0},
+               wui_tk_rgb(255, 255, 255), 0, true) == WUI_TK_OK);
+    assert(wui_tk_scene_add_image_px(
+               &s, r_at(0, 0, 0, 10), h1, (wui_tk_rect2f){0},
+               wui_tk_rgb(255, 255, 255), 0, true) == WUI_TK_OK);
+    assert(wui_tk_scene_add_image_px(
+               &s, r_at(0, 0, 10, 10), h1, (wui_tk_rect2f){0},
+               wui_tk_rgba(255, 255, 255, 0), 0, true) == WUI_TK_OK);
+    assert(s.op_count == 0u);
+    assert((s.scene_flags & WUI_TK_SCENE_FLAG_HAS_PIXEL_OPS) == 0u);
+
+    /* Zeroed UV defaults to [0, 0, 1, 1]; radius clamps to half min dimension; origin applies. */
+    assert(wui_tk_scene_begin_node(&s, &owner, wui_tk_vec2i_make(10, 20)) == WUI_TK_OK);
+    assert(wui_tk_scene_add_image_px(
+               &s, r_at(4, 6, 20, 12), h1, (wui_tk_rect2f){0},
+               wui_tk_rgba(255, 200, 150, 220), 99, true) == WUI_TK_OK);
+    assert(wui_tk_scene_end_scope(&s) == WUI_TK_OK);
+    assert(s.op_count == 1u && (s.scene_flags & WUI_TK_SCENE_FLAG_HAS_PIXEL_OPS) != 0u);
+    const wui_tk_scene_op *op = &s.ops[0];
+    assert(op->kind == WUI_TK_OP_IMAGE);
+    assert((op->flags & WUI_TK_OP_FLAG_PIXEL_COORDS) != 0u);
+    assert((op->flags & WUI_TK_OP_FLAG_IMAGE_CPU_PIXELS) == 0u);
+    assert((op->flags & WUI_TK_OP_FLAG_IMAGE_LINEAR) != 0u);
+    assert(wui_tk_rect2i_eq(op->bounds_px, r_at(14, 26, 20, 12)));
+    assert(op->uv.x == 0.0f && op->uv.y == 0.0f && op->uv.width == 1.0f && op->uv.height == 1.0f);
+    assert(op->corner_radii[0] == 6.0f);
+    assert(op->image.index == h1.index && op->image.generation == h1.generation);
+    assert(wui_tk_scene_op_draws(op));
+    assert(wui_tk_scene_op_cpu_image(&s, op) == NULL);
+
+    /* Generation, UV crop, radius, and filter changes all perturb scope hash. */
+    uint64_t h_base = s.scopes[1].hash;
+    assert(wui_tk_scene_reset(&s, (wui_tk_rect2f){0}) == WUI_TK_OK);
+    assert((s.scene_flags & WUI_TK_SCENE_FLAG_HAS_PIXEL_OPS) == 0u);
+    assert(wui_tk_scene_begin_node(&s, &owner, wui_tk_vec2i_make(10, 20)) == WUI_TK_OK);
+    assert(wui_tk_scene_add_image_px(
+               &s, r_at(4, 6, 20, 12), h2, (wui_tk_rect2f){0},
+               wui_tk_rgba(255, 200, 150, 220), 99, true) == WUI_TK_OK);
+    assert(wui_tk_scene_end_scope(&s) == WUI_TK_OK);
+    assert(s.scopes[1].hash != h_base);
+
+    assert(wui_tk_scene_reset(&s, (wui_tk_rect2f){0}) == WUI_TK_OK);
+    assert(wui_tk_scene_begin_node(&s, &owner, wui_tk_vec2i_make(10, 20)) == WUI_TK_OK);
+    assert(wui_tk_scene_add_image_px(
+               &s, r_at(4, 6, 20, 12), h1, wui_tk_rect2f_make(0.25f, 0.0f, 0.5f, 1.0f),
+               wui_tk_rgba(255, 200, 150, 220), 99, false) == WUI_TK_OK);
+    assert(wui_tk_scene_end_scope(&s) == WUI_TK_OK);
+    assert(s.scopes[1].hash != h_base);
+    assert((s.ops[0].flags & WUI_TK_OP_FLAG_IMAGE_LINEAR) == 0u);
+
+    wui_tk_scene copy = {0};
+    assert(wui_tk_scene_copy(&copy, &s) == WUI_TK_OK);
+    assert(copy.op_count == 1u && copy.ops[0].image.index == h1.index &&
+           copy.ops[0].uv.x == 0.25f && copy.ops[0].uv.width == 0.5f);
+    assert((copy.scene_flags & WUI_TK_SCENE_FLAG_HAS_PIXEL_OPS) != 0u);
+    assert((copy.scene_flags & WUI_TK_SCENE_FLAG_PIXEL_OPS_KNOWN) != 0u);
+
+    /* Non-finite and out-of-range UVs sanitize safely. */
+    assert(wui_tk_scene_reset(&s, (wui_tk_rect2f){0}) == WUI_TK_OK);
+    assert((s.scene_flags & WUI_TK_SCENE_FLAG_PIXEL_OPS_KNOWN) != 0u);
+    assert((s.scene_flags & WUI_TK_SCENE_FLAG_HAS_PIXEL_OPS) == 0u);
+    assert(wui_tk_scene_add_image_px(
+               &s, r_at(0, 0, 10, 10), h1,
+               wui_tk_rect2f_make((float)NAN, 0.0f, 0.5f, 0.5f),
+               wui_tk_rgb(255, 255, 255), 0, true) == WUI_TK_OK);
+    assert(s.ops[0].uv.x == 0.0f && s.ops[0].uv.y == 0.0f &&
+           s.ops[0].uv.width == 1.0f && s.ops[0].uv.height == 1.0f);
+    assert(wui_tk_scene_add_image_px(
+               &s, r_at(0, 0, 10, 10), h1,
+               wui_tk_rect2f_make(-0.5f, 0.25f, 2.0f, 1.5f),
+               wui_tk_rgb(255, 255, 255), 0, true) == WUI_TK_OK);
+    assert(s.ops[1].uv.x == 0.0f && s.ops[1].uv.y == 0.25f &&
+           s.ops[1].uv.width == 1.0f && s.ops[1].uv.height == 0.75f);
+    assert(wui_tk_scene_add_image_px(
+               &s, r_at(0, 0, 10, 10), h1,
+               wui_tk_rect2f_make(1.5f, 0.0f, 0.5f, 1.0f),
+               wui_tk_rgb(255, 255, 255), 0, true) == WUI_TK_OK);
+    assert(s.ops[2].uv.x == 0.0f && s.ops[2].uv.y == 0.0f &&
+           s.ops[2].uv.width == 1.0f && s.ops[2].uv.height == 1.0f);
+    assert(wui_tk_scene_add_image_px(
+               &s, r_at(0, 0, 10, 10), h1,
+               wui_tk_rect2f_make(0.0f, 0.0f, (float)INFINITY, 0.5f),
+               wui_tk_rgb(255, 255, 255), 0, true) == WUI_TK_OK);
+    assert(s.ops[3].uv.x == 0.0f && s.ops[3].uv.y == 0.0f &&
+           s.ops[3].uv.width == 1.0f && s.ops[3].uv.height == 1.0f);
+
+    /* Pure-logical scene marks PIXEL_OPS_KNOWN without HAS_PIXEL_OPS. */
+    wui_tk_scene logical = {0};
+    assert(wui_tk_scene_add_rect(
+               &logical, wui_tk_rect2f_make(0.0f, 0.0f, 10.0f, 10.0f),
+               wui_tk_rgb(255, 0, 0), 0.0f, wui_tk_rgba(0, 0, 0, 0), 0.0f,
+               WUI_TK_CORNER_NONE) == WUI_TK_OK);
+    assert((logical.scene_flags & WUI_TK_SCENE_FLAG_PIXEL_OPS_KNOWN) != 0u);
+    assert((logical.scene_flags & WUI_TK_SCENE_FLAG_HAS_PIXEL_OPS) == 0u);
+    wui_tk_scene_destroy(&logical);
+
+    wui_tk_scene_destroy(&copy);
+    wui_tk_scene_destroy(&s);
+}
+
 int main(void) {
     scene_builder_bounds_test();
     scene_copy_test();
@@ -734,6 +845,7 @@ int main(void) {
     scene_damage_many_scopes_test();
     scene_px_misc_ops_test();
     scene_text_run_test();
+    scene_gpu_image_px_test();
     printf("PASS: scene_px tests\n");
     return 0;
 }

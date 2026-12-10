@@ -351,6 +351,14 @@ WUI_TK_EXPORT wui_tk_status wui_tk_gpu_sync_glyph_atlas(
 WUI_TK_EXPORT wui_tk_status wui_tk_gpu_sync_font_atlas(
     wui_tk_gpu_context *ctx, wui_tk_font_session *fonts);
 
+/* Attaches a borrowed font session to ctx for shaping pixel-space text ops
+ * (WUI_TK_OP_TEXT_RUN and WUI_TK_OP_GRID_TEXT) during wui_tk_gpu_target_present(),
+ * wui_tk_gpu_target_capture(), wui_tk_gpu_render_offscreen(), and
+ * wui_tk_gpu_render_offscreen_at(). Passing NULL detaches the session. Keep fonts alive while
+ * attached to ctx. Ignores NULL ctx. */
+WUI_TK_EXPORT void wui_tk_gpu_set_font_session(
+    wui_tk_gpu_context *ctx, wui_tk_font_session *fonts);
+
 /* Creates a swapchain target bound to ctx from desc.
  * Returns NULL when desc is invalid or swapchain creation fails. */
 WUI_TK_EXPORT wui_tk_gpu_target *wui_tk_gpu_target_create(

@@ -293,6 +293,10 @@ static bool stream_ensure_roots(wui_tk_stream_ref s) {
         *s.textured_instance_count = 0u;
         *s.scene_flags |= WUI_TK_SCENE_FLAG_TEX_COUNT_VALID;
     }
+    if ((*s.scene_flags & WUI_TK_SCENE_FLAG_PIXEL_OPS_KNOWN) == 0u &&
+        *s.op_count == 0u) {
+        *s.scene_flags |= WUI_TK_SCENE_FLAG_PIXEL_OPS_KNOWN;
+    }
     if (*s.clip_count == 0u) {
         if (!WUI_TK_GROW(*s.clips, *s.clip_cap, 1u)) {
             *s.overflow = 1u;
@@ -324,7 +328,7 @@ static wui_tk_status stream_reset(wui_tk_stream_ref s) {
     *s.current_clip_slot = 0u;
     *s.current_xform_slot = 0u;
     *s.textured_instance_count = 0u;
-    *s.scene_flags |= WUI_TK_SCENE_FLAG_TEX_COUNT_VALID;
+    *s.scene_flags = WUI_TK_SCENE_FLAG_TEX_COUNT_VALID | WUI_TK_SCENE_FLAG_PIXEL_OPS_KNOWN;
     *s.overflow = 0u;
     wui_tk_damage_reset(s.damage);
     if (!stream_ensure_roots(s)) {
@@ -1680,13 +1684,18 @@ static uint64_t px_hash_op(uint64_t h, const wui_tk_scene *s, const wui_tk_scene
     if (op->kind == WUI_TK_OP_SHADOW) {
         h = px_hash_bytes(h, &op->stroke_width, sizeof(op->stroke_width));
     }
-    if (op->kind == WUI_TK_OP_IMAGE && (op->flags & WUI_TK_OP_FLAG_IMAGE_CPU_PIXELS)) {
-        const wui_tk_image_ref *img = wui_tk_scene_op_cpu_image(s, op);
-        h = px_hash_bytes(h, &op->uv_px, sizeof(op->uv_px));
-        if (img) {
-            h = px_hash_u64(h, (uint64_t)(uintptr_t)img->pixels);
-            h = px_hash_bytes(h, &img->size, sizeof(img->size));
-            h = px_hash_u64(h, img->gen);
+    if (op->kind == WUI_TK_OP_IMAGE) {
+        if (op->flags & WUI_TK_OP_FLAG_IMAGE_CPU_PIXELS) {
+            const wui_tk_image_ref *img = wui_tk_scene_op_cpu_image(s, op);
+            h = px_hash_bytes(h, &op->uv_px, sizeof(op->uv_px));
+            if (img) {
+                h = px_hash_u64(h, (uint64_t)(uintptr_t)img->pixels);
+                h = px_hash_bytes(h, &img->size, sizeof(img->size));
+                h = px_hash_u64(h, img->gen);
+            }
+        } else {
+            h = px_hash_u64(h, ((uint64_t)op->image.index << 32) | (uint64_t)op->image.generation);
+            h = px_hash_bytes(h, &op->uv, sizeof(op->uv));
         }
     }
     if ((op->flags & WUI_TK_OP_FLAG_RECT_F) ||
@@ -1745,6 +1754,7 @@ static wui_tk_status px_commit_op(wui_tk_scene *s, wui_tk_scene_op *op) {
         return WUI_TK_ERR_OUT_OF_MEMORY;
     }
     s->op_count++;
+    s->scene_flags |= WUI_TK_SCENE_FLAG_HAS_PIXEL_OPS | WUI_TK_SCENE_FLAG_PIXEL_OPS_KNOWN;
     wui_tk_rect2i ink = px_op_ink(s, op);
     uint64_t h = sc->hash;
     if (s->pixel_clip_depth > 0u) {
@@ -2178,11 +2188,11 @@ static wui_tk_rect2i px_point_ink(const wui_tk_vec2f *p, uint32_t n, float pad) 
 static bool px_alloc_style_xform(
     wui_tk_scene *s, const wui_tk_scene_style *style, uint16_t *out_slot) {
     *out_slot = 0u;
-    if (!style) {
-        return true;
-    }
+    wui_tk_xform xf = style ? style->xform : wui_tk_xform_identity();
+    xf.dx += (float)s->scope_origin.x;
+    xf.dy += (float)s->scope_origin.y;
     wui_tk_xform id = wui_tk_xform_identity();
-    if (memcmp(&style->xform, &id, sizeof(id)) == 0) {
+    if (memcmp(&xf, &id, sizeof(id)) == 0) {
         return true;
     }
     if (s->xform_count == 0u) {
@@ -2198,7 +2208,7 @@ static bool px_alloc_style_xform(
         return false;
     }
     uint32_t slot = s->xform_count++;
-    s->xforms[slot] = style->xform;
+    s->xforms[slot] = xf;
     *out_slot = (uint16_t)slot;
     return true;
 }
@@ -2268,7 +2278,7 @@ wui_tk_status wui_tk_scene_add_path_px(
     for (uint32_t i = 0u; i < count; i++) {
         tmp[i] = wui_tk_xform_apply(xf, points[i]);
     }
-    float pad = filled ? 1.0f : (width > 0.0f ? width * 0.5f : 0.5f);
+    float pad = filled ? 1.0f : ((width > 0.0f ? width * 0.5f : 0.5f) + 1.0f);
     wui_tk_rect2i ink = px_point_ink(tmp, count, pad);
     if (tmp != local) {
         free(tmp);
@@ -2338,10 +2348,10 @@ static wui_tk_status px_gradient_emit(
     op->color0 = color0;
     op->color1 = color1;
     op->opacity = color0.a;
-    op->param0 = p0.x;
-    op->param1 = p0.y;
-    op->param2 = (kind == WUI_TK_OP_RADIAL_GRADIENT) ? radius : p1.x;
-    op->param3 = (kind == WUI_TK_OP_RADIAL_GRADIENT) ? 0.0f : p1.y;
+    op->param0 = p0.x + (float)scene->scope_origin.x;
+    op->param1 = p0.y + (float)scene->scope_origin.y;
+    op->param2 = (kind == WUI_TK_OP_RADIAL_GRADIENT) ? radius : (p1.x + (float)scene->scope_origin.x);
+    op->param3 = (kind == WUI_TK_OP_RADIAL_GRADIENT) ? 0.0f : (p1.y + (float)scene->scope_origin.y);
     op->xform_slot = xform_slot;
     return px_commit_op(scene, op);
 }
@@ -2505,6 +2515,50 @@ wui_tk_rect2i wui_tk_scene_text_run_ink(const wui_tk_scene_op *op) {
         wui_tk_sat_i32((int64_t)op->bounds_px.y - pad),
         wui_tk_sat_i32((int64_t)op->bounds_px.width + 2 * pad),
         wui_tk_sat_i32((int64_t)op->bounds_px.height + 2 * pad));
+}
+
+wui_tk_status wui_tk_scene_add_image_px(
+    wui_tk_scene *scene, wui_tk_rect2i dst, wui_tk_image_handle image,
+    wui_tk_rect2f uv, wui_tk_color tint, int32_t radius, bool linear_filter) {
+    if (!scene) {
+        return WUI_TK_ERR_INVALID_ARG;
+    }
+    if (scene->overflow) {
+        return WUI_TK_ERR_OVERFLOW;
+    }
+    if (wui_tk_rect2i_is_empty(dst) || tint.a == 0u || wui_tk_image_handle_is_nil(image)) {
+        return WUI_TK_OK;
+    }
+    wui_tk_rect2f norm_uv = wui_tk_rect2f_make(0.0f, 0.0f, 1.0f, 1.0f);
+    if (isfinite(uv.x) && isfinite(uv.y) && isfinite(uv.width) && isfinite(uv.height) &&
+        !wui_tk_rect2f_is_empty(uv)) {
+        float u0 = clamp01(uv.x);
+        float v0 = clamp01(uv.y);
+        float u1 = clamp01(uv.x + uv.width);
+        float v1 = clamp01(uv.y + uv.height);
+        if (u1 > u0 && v1 > v0) {
+            norm_uv = wui_tk_rect2f_make(u0, v0, u1 - u0, v1 - v0);
+        }
+    }
+    int32_t clamped_r = radius > 0
+        ? wui_tk_min_i32(radius, wui_tk_min_i32(dst.width, dst.height) / 2)
+        : 0;
+    wui_tk_scene_op *op = px_alloc_op(scene, WUI_TK_OP_IMAGE, dst);
+    if (!op) {
+        return WUI_TK_ERR_OUT_OF_MEMORY;
+    }
+    op->image = image;
+    op->uv = norm_uv;
+    op->color0 = tint;
+    op->color1 = tint;
+    op->opacity = tint.a;
+    op->corner_radii[0] = (float)clamped_r;
+    op->corner_radii[1] = (float)clamped_r;
+    op->corner_radii[2] = (float)clamped_r;
+    op->corner_radii[3] = (float)clamped_r;
+    op->corner_mask = clamped_r > 0 ? WUI_TK_CORNER_ALL : WUI_TK_CORNER_NONE;
+    op->flags |= (uint16_t)(linear_filter ? WUI_TK_OP_FLAG_IMAGE_LINEAR : 0u);
+    return px_commit_op(scene, op);
 }
 
 wui_tk_status wui_tk_scene_add_cpu_image_rect_px(

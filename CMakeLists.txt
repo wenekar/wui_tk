@@ -397,6 +397,7 @@ wui_tk_apply_strict_flags(wui_tk_font)
 # ---------------------------------------------------------------------------
 set(WUI_TK_RENDER_SOURCES
     src/render/render.c
+    src/render/gpu/grid_build.c
 )
 set(WUI_TK_RENDER_DEPS Threads::Threads ${WUI_TK_MATH_LIB})
 set(WUI_TK_RENDER_PRIVATE_INCLUDES "")
@@ -413,7 +414,6 @@ endif()
 if(WUI_TK_ENABLE_CELL_GRID)
     list(APPEND WUI_TK_RENDER_SOURCES
         src/render/cpu/decor.c
-        src/render/gpu/grid_build.c
         src/render/grid/draw.c
         src/render/grid/plan.c
         src/render/grid/scratch.c
@@ -490,42 +490,38 @@ elseif(WUI_TK_ENABLE_VULKAN)
         COMMENT "Compiling GLSL shaders to SPIR-V header"
         VERBATIM
     )
+    set(WUI_TK_GRID_SPV_HDR "${CMAKE_CURRENT_BINARY_DIR}/generated/render/gpu/vulkan/vulkan_grid_shaders_spv.h")
+    set(WUI_TK_GRID_SPV_WORKDIR "${CMAKE_CURRENT_BINARY_DIR}/spv_grid")
+    add_custom_command(
+        OUTPUT "${WUI_TK_GRID_SPV_HDR}"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/generated/render/gpu/vulkan"
+        COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_spirv.py"
+            --dual-src
+            --fast-premul
+            "${WUI_TK_GLSLC_EXECUTABLE}"
+            "${WUI_TK_GRID_SPV_HDR}"
+            "${WUI_TK_GRID_SPV_WORKDIR}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/render/vulkan_shaders/grid_uber.vert"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/render/vulkan_shaders/grid_uber.frag"
+        DEPENDS
+            "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_spirv.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/render/vulkan_shaders/grid_uber.vert"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/render/vulkan_shaders/grid_uber.frag"
+        COMMENT "Compiling pixel-space/cell-grid GLSL ubershader to SPIR-V header"
+        VERBATIM
+    )
     list(APPEND WUI_TK_RENDER_SOURCES
         "${WUI_TK_SPV_HDR}"
+        "${WUI_TK_GRID_SPV_HDR}"
         src/render/gpu/vulkan/device.c
         src/render/gpu/vulkan/frame.c
+        src/render/gpu/vulkan/grid_frame.c
         src/render/gpu/vulkan/present.c
         src/render/gpu/vulkan/present_policy.c
         src/render/gpu/vulkan/present_timing.c
         src/render/gpu/vulkan/swapchain.c
     )
-    if(WUI_TK_ENABLE_CELL_GRID)
-        set(WUI_TK_GRID_SPV_HDR "${CMAKE_CURRENT_BINARY_DIR}/generated/render/gpu/vulkan/vulkan_grid_shaders_spv.h")
-        set(WUI_TK_GRID_SPV_WORKDIR "${CMAKE_CURRENT_BINARY_DIR}/spv_grid")
-        add_custom_command(
-            OUTPUT "${WUI_TK_GRID_SPV_HDR}"
-            COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/generated/render/gpu/vulkan"
-            COMMAND "${Python3_EXECUTABLE}"
-                "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_spirv.py"
-                --dual-src
-                --fast-premul
-                "${WUI_TK_GLSLC_EXECUTABLE}"
-                "${WUI_TK_GRID_SPV_HDR}"
-                "${WUI_TK_GRID_SPV_WORKDIR}"
-                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/vulkan_shaders/grid_uber.vert"
-                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/vulkan_shaders/grid_uber.frag"
-            DEPENDS
-                "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_spirv.py"
-                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/vulkan_shaders/grid_uber.vert"
-                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/vulkan_shaders/grid_uber.frag"
-            COMMENT "Compiling cell-grid GLSL ubershader to SPIR-V header"
-            VERBATIM
-        )
-        list(APPEND WUI_TK_RENDER_SOURCES
-            "${WUI_TK_GRID_SPV_HDR}"
-            src/render/gpu/vulkan/grid_frame.c
-        )
-    endif()
     list(APPEND WUI_TK_RENDER_PRIVATE_INCLUDES "${CMAKE_CURRENT_BINARY_DIR}/generated")
     # Header-only Vulkan dependency (device.c loads libvulkan dynamically via dlopen/LoadLibrary).
     add_library(wui_tk_vk_headers INTERFACE)
@@ -1175,6 +1171,21 @@ if(WUI_TK_BUILD_TESTS)
         add_test(NAME wui_tk_render_text_run_alloc COMMAND wui_tk_test_render_text_run_alloc)
     endif()
 
+    add_executable(wui_tk_test_render_pixel_scene_gpu tests/render/pixel_scene_gpu_test.c)
+    target_include_directories(wui_tk_test_render_pixel_scene_gpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(wui_tk_test_render_pixel_scene_gpu PRIVATE wui_tk::render ${WUI_TK_MATH_LIB})
+    if(TARGET wui_tk_vk_headers)
+        target_link_libraries(wui_tk_test_render_pixel_scene_gpu PRIVATE $<BUILD_INTERFACE:wui_tk_vk_headers>)
+    endif()
+    wui_tk_apply_test_flags(wui_tk_test_render_pixel_scene_gpu)
+    foreach(pixel_case pixel-ops-offscreen gpu-images external-vk-image paths-and-rect-f vvl-steady-state)
+        string(REPLACE "-" "_" pixel_name "${pixel_case}")
+        add_test(NAME wui_tk_render_pixel_scene_gpu_${pixel_name}
+            COMMAND wui_tk_test_render_pixel_scene_gpu ${pixel_case})
+        set_tests_properties(wui_tk_render_pixel_scene_gpu_${pixel_name} PROPERTIES
+            SKIP_RETURN_CODE 77 TIMEOUT 60)
+    endforeach()
+
     if(WUI_TK_ENABLE_VULKAN AND NOT APPLE)
         add_executable(wui_tk_test_vk_present_policy tests/render/vk_present_policy_test.c)
         target_include_directories(wui_tk_test_vk_present_policy PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -1208,6 +1219,14 @@ if(WUI_TK_BUILD_TESTS)
             wui_tk_apply_test_flags(wui_tk_test_vk_present_live)
             add_test(NAME wui_tk_vk_present_live COMMAND wui_tk_test_vk_present_live)
             set_tests_properties(wui_tk_vk_present_live PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+
+            add_executable(wui_tk_test_vk_pixel_capture_live tests/render/vk_pixel_capture_live_test.c)
+            target_include_directories(wui_tk_test_vk_pixel_capture_live PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+            target_link_libraries(wui_tk_test_vk_pixel_capture_live PRIVATE
+                wui_tk::render wui_tk::host_yasl Threads::Threads $<BUILD_INTERFACE:wui_tk_vk_headers>)
+            wui_tk_apply_test_flags(wui_tk_test_vk_pixel_capture_live)
+            add_test(NAME wui_tk_vk_pixel_capture_live COMMAND wui_tk_test_vk_pixel_capture_live)
+            set_tests_properties(wui_tk_vk_pixel_capture_live PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
         endif()
     endif()
 

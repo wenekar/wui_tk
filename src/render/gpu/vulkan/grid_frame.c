@@ -2,8 +2,6 @@
 
 #include "render/gpu/vulkan/internal.h"
 
-#ifdef WUI_TK_ENABLE_CELL_GRID
-
 #include "render/gpu/grid_build.h"
 #include "render/gpu/vulkan/vulkan_grid_shaders_spv.h"
 #include "wui_tk/damage.h"
@@ -11,6 +9,7 @@
 #include "wui_tk/gpu.h"
 #include "wui_tk/grid.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,6 +18,7 @@
 #define GRID_RESIZE_WAIT_NS 20000000ULL
 #define GRID_TEXEL_FORMAT VK_FORMAT_B8G8R8A8_UNORM
 #define GRID_DESC_POOL_SETS 64u
+#define GRID_PIPE_SETS_MAX 8u
 #define GRID_ALL_CHANNELS \
     (VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | \
      VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT)
@@ -92,6 +92,7 @@ struct wui_tk_vk_grid_texture {
     wui_tk_vec2i size;
 };
 
+#ifdef WUI_TK_ENABLE_CELL_GRID
 struct wui_tk_vk_grid_surface {
     wui_tk_gpu_context *ctx;
     wui_tk_gpu_target *target;
@@ -100,6 +101,20 @@ struct wui_tk_vk_grid_surface {
     /* Highest timeline serial submitted by frames of this grid surface (covers pixels uploads). */
     uint64_t last_serial;
     struct wui_tk_vk_grid_surface *next;
+};
+#endif
+
+struct wui_tk_vk_grid_pipe_set {
+    VkFormat format;
+    bool dual_src;
+    VkPipeline pipelines[PIPE_COUNT];
+};
+
+struct wui_tk_vk_grid_ext_desc {
+    VkDescriptorSet set;
+    VkDescriptorPool pool;
+    VkImageView view;
+    uint64_t gen;
 };
 
 struct wui_tk_vk_grid_state {
@@ -114,9 +129,11 @@ struct wui_tk_vk_grid_state {
     uint32_t cap_desc_pools;
     uint32_t desc_free;
 
-    VkFormat pipeline_format;
-    bool pipelines_dual_src;
-    VkPipeline pipelines[PIPE_COUNT];
+    VkDescriptorSet fallback_white_set;
+    VkDescriptorPool fallback_white_pool;
+
+    struct wui_tk_vk_grid_pipe_set pipe_sets[GRID_PIPE_SETS_MAX];
+    uint32_t n_pipe_sets;
 
     struct wui_tk_vk_grid_texture atlas;
     struct wui_tk_vk_grid_texture *images;
@@ -125,12 +142,19 @@ struct wui_tk_vk_grid_state {
     VkBufferImageCopy *copies;
     uint32_t cap_copies;
 
+    struct wui_tk_vk_grid_ext_desc *gpu_descs[WUI_TK_VK_FRAME_SLOTS];
+    uint32_t gpu_descs_cap[WUI_TK_VK_FRAME_SLOTS];
+    VkDescriptorSet *resolved_gpu_sets;
+    uint32_t resolved_gpu_sets_cap;
+
     wui_tk_vk_buffer grid_instances[WUI_TK_VK_FRAME_SLOTS];
     wui_tk_vk_buffer grid_uploads[WUI_TK_VK_FRAME_SLOTS];
     uint32_t next_slot;
 
     wui_tk_vk_grid_stats last_stats;
+#ifdef WUI_TK_ENABLE_CELL_GRID
     struct wui_tk_vk_grid_surface *surfaces;
+#endif
 };
 
 static void grid_wait_idle(wui_tk_gpu_context *ctx) {
@@ -144,6 +168,7 @@ static void grid_wait_idle(wui_tk_gpu_context *ctx) {
     }
 }
 
+#ifdef WUI_TK_ENABLE_CELL_GRID
 static void grid_surface_wait(wui_tk_gpu_context *ctx, const struct wui_tk_vk_grid_surface *gs) {
     if (!ctx || !ctx->device || !gs || gs->last_serial == 0u) {
         return;
@@ -157,6 +182,7 @@ static void grid_surface_wait(wui_tk_gpu_context *ctx, const struct wui_tk_vk_gr
         }
     }
 }
+#endif
 
 static bool desc_pool_add(wui_tk_gpu_context *ctx, struct wui_tk_vk_grid_state *g) {
     if (g->n_desc_pools == g->cap_desc_pools) {
@@ -319,6 +345,7 @@ static bool texture_make_image(
     return true;
 }
 
+#ifdef WUI_TK_ENABLE_CELL_GRID
 static bool texture_ensure_surface(
     wui_tk_gpu_context *ctx, struct wui_tk_vk_grid_state *g,
     const struct wui_tk_vk_grid_surface *gs, struct wui_tk_vk_grid_texture *t,
@@ -340,11 +367,23 @@ static bool texture_ensure_surface(
     texture_drop_image(ctx, t);
     return false;
 }
+#endif
 
 static bool texture_ensure(
     wui_tk_gpu_context *ctx, struct wui_tk_vk_grid_state *g,
     struct wui_tk_vk_grid_texture *t, wui_tk_vec2i size) {
-    return texture_ensure_surface(ctx, g, NULL, t, size);
+    if (t->image && wui_tk_vec2i_eq(t->size, size)) {
+        return true;
+    }
+    if (t->image) {
+        grid_wait_idle(ctx);
+        texture_drop_image(ctx, t);
+    }
+    if (texture_make_image(ctx, g, t, size)) {
+        return true;
+    }
+    texture_drop_image(ctx, t);
+    return false;
 }
 
 static void texture_destroy(wui_tk_gpu_context *ctx, struct wui_tk_vk_grid_texture *t) {
@@ -400,6 +439,18 @@ static VkPipeline pipeline_make(
     wui_tk_gpu_context *ctx, struct wui_tk_vk_grid_state *g,
     VkShaderModule vert, VkShaderModule frag,
     int blend, bool dual_src, VkColorComponentFlags mask, VkFormat format) {
+    uint32_t srgb_encode = wui_tk_vk_is_srgb_format(format) ? 1u : 0u;
+    VkSpecializationMapEntry spec_entry = {
+        .constantID = 0u,
+        .offset = 0u,
+        .size = sizeof(srgb_encode),
+    };
+    VkSpecializationInfo spec_info = {
+        .mapEntryCount = 1u,
+        .pMapEntries = &spec_entry,
+        .dataSize = sizeof(srgb_encode),
+        .pData = &srgb_encode,
+    };
     VkPipelineShaderStageCreateInfo stages[2] = {
         {
             .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
@@ -412,6 +463,7 @@ static VkPipeline pipeline_make(
             .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
             .module = frag,
             .pName = "main",
+            .pSpecializationInfo = &spec_info,
         },
     };
     VkVertexInputBindingDescription binding = {
@@ -489,27 +541,36 @@ static VkPipeline pipeline_make(
     return pipeline;
 }
 
-static void pipelines_destroy(wui_tk_gpu_context *ctx, struct wui_tk_vk_grid_state *g) {
+static void pipe_set_destroy(wui_tk_gpu_context *ctx, struct wui_tk_vk_grid_pipe_set *ps) {
     for (int i = 0; i < PIPE_COUNT; i++) {
-        if (g->pipelines[i]) {
-            ctx->vk.DestroyPipeline(ctx->device, g->pipelines[i], NULL);
-            g->pipelines[i] = VK_NULL_HANDLE;
+        if (ps->pipelines[i]) {
+            ctx->vk.DestroyPipeline(ctx->device, ps->pipelines[i], NULL);
+            ps->pipelines[i] = VK_NULL_HANDLE;
         }
     }
-    g->pipeline_format = VK_FORMAT_UNDEFINED;
-    g->pipelines_dual_src = false;
+    ps->format = VK_FORMAT_UNDEFINED;
+    ps->dual_src = false;
 }
 
-static bool pipelines_ensure(
+static void pipelines_destroy(wui_tk_gpu_context *ctx, struct wui_tk_vk_grid_state *g) {
+    for (uint32_t i = 0u; i < g->n_pipe_sets; i++) {
+        pipe_set_destroy(ctx, &g->pipe_sets[i]);
+    }
+    g->n_pipe_sets = 0u;
+}
+
+static struct wui_tk_vk_grid_pipe_set *pipelines_ensure(
     wui_tk_gpu_context *ctx, struct wui_tk_vk_grid_state *g, VkFormat format) {
     bool want_dual = ctx->has_dual_src_blend && !ctx->test_disable_dual_src;
-    if (g->pipeline_format == format && g->pipelines_dual_src == want_dual) {
-        return true;
+    for (uint32_t i = 0u; i < g->n_pipe_sets; i++) {
+        if (g->pipe_sets[i].format == format && g->pipe_sets[i].dual_src == want_dual) {
+            return &g->pipe_sets[i];
+        }
     }
-    if (g->pipeline_format != VK_FORMAT_UNDEFINED) {
+    if (g->n_pipe_sets >= GRID_PIPE_SETS_MAX) {
         grid_wait_idle(ctx);
+        pipelines_destroy(ctx, g);
     }
-    pipelines_destroy(ctx, g);
 
     if (ctx->pipeline_cache == VK_NULL_HANDLE && ctx->vk.CreatePipelineCache) {
         VkPipelineCacheCreateInfo pcinfo = {
@@ -550,26 +611,29 @@ static bool pipelines_ensure(
         ok = ctx->vk.CreateShaderModule(ctx->device, &fsinfo, NULL, &frag_single) == VK_SUCCESS;
     }
 
+    struct wui_tk_vk_grid_pipe_set *ps = &g->pipe_sets[g->n_pipe_sets];
+    memset(ps, 0, sizeof(*ps));
+
     if (ok) {
-        g->pipelines[PIPE_COPY] = pipeline_make(
+        ps->pipelines[PIPE_COPY] = pipeline_make(
             ctx, g, vert, frag_fast, -1, false, GRID_ALL_CHANNELS, format);
-        ok = (g->pipelines[PIPE_COPY] != VK_NULL_HANDLE);
+        ok = (ps->pipelines[PIPE_COPY] != VK_NULL_HANDLE);
     }
     if (ok && want_dual) {
-        g->pipelines[PIPE_UBER_DUAL] = pipeline_make(
+        ps->pipelines[PIPE_UBER_DUAL] = pipeline_make(
             ctx, g, vert, frag_dual, WUI_TK_GPU_BLEND_PREMUL, true, GRID_ALL_CHANNELS, format);
         /* Keep a lean single-output PREMUL pipeline (without the Gaussian shadow loop or
          * dual-source outputs) so full-screen fills and premul-only frames run at full ROP
          * rate and register occupancy before lazily promoting to PIPE_UBER_DUAL. */
-        g->pipelines[PIPE_UBER_PREMUL] = pipeline_make(
+        ps->pipelines[PIPE_UBER_PREMUL] = pipeline_make(
             ctx, g, vert, frag_fast, WUI_TK_GPU_BLEND_PREMUL, false, GRID_ALL_CHANNELS, format);
-        ok = (g->pipelines[PIPE_UBER_DUAL] != VK_NULL_HANDLE &&
-              g->pipelines[PIPE_UBER_PREMUL] != VK_NULL_HANDLE);
+        ok = (ps->pipelines[PIPE_UBER_DUAL] != VK_NULL_HANDLE &&
+              ps->pipelines[PIPE_UBER_PREMUL] != VK_NULL_HANDLE);
     } else if (ok) {
         for (int b = 0; b < WUI_TK_GPU_BLEND_COUNT && ok; b++) {
-            g->pipelines[PIPE_FB_BLEND + b] = pipeline_make(
+            ps->pipelines[PIPE_FB_BLEND + b] = pipeline_make(
                 ctx, g, vert, frag_single, b, false, GRID_ALL_CHANNELS, format);
-            ok = (g->pipelines[PIPE_FB_BLEND + b] != VK_NULL_HANDLE);
+            ok = (ps->pipelines[PIPE_FB_BLEND + b] != VK_NULL_HANDLE);
         }
         const VkColorComponentFlags masks[3] = {
             VK_COLOR_COMPONENT_R_BIT,
@@ -577,9 +641,9 @@ static bool pipelines_ensure(
             VK_COLOR_COMPONENT_B_BIT,
         };
         for (int c = 0; c < 3 && ok; c++) {
-            g->pipelines[PIPE_FB_SUBPX + c] = pipeline_make(
+            ps->pipelines[PIPE_FB_SUBPX + c] = pipeline_make(
                 ctx, g, vert, frag_single, WUI_TK_GPU_BLEND_PREMUL, false, masks[c], format);
-            ok = (g->pipelines[PIPE_FB_SUBPX + c] != VK_NULL_HANDLE);
+            ok = (ps->pipelines[PIPE_FB_SUBPX + c] != VK_NULL_HANDLE);
         }
     }
 
@@ -596,12 +660,13 @@ static bool pipelines_ensure(
         ctx->vk.DestroyShaderModule(ctx->device, vert, NULL);
     }
     if (!ok) {
-        pipelines_destroy(ctx, g);
-        return false;
+        pipe_set_destroy(ctx, ps);
+        return NULL;
     }
-    g->pipeline_format = format;
-    g->pipelines_dual_src = want_dual;
-    return true;
+    ps->format = format;
+    ps->dual_src = want_dual;
+    g->n_pipe_sets++;
+    return ps;
 }
 
 static struct wui_tk_vk_grid_state *grid_state_get(wui_tk_gpu_context *ctx) {
@@ -662,10 +727,35 @@ static struct wui_tk_vk_grid_state *grid_state_get(wui_tk_gpu_context *ctx) {
         ctx->vk.CreateSampler(device, &sampler, NULL, &g->sampler) != VK_SUCCESS) {
         goto fail;
     }
+    if (!desc_set_alloc(ctx, g, &g->fallback_white_set, &g->fallback_white_pool)) {
+        goto fail;
+    }
+    {
+        VkDescriptorImageInfo white_info = {
+            .sampler = g->sampler,
+            .imageView = ctx->fallback_white.view,
+            .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        };
+        VkWriteDescriptorSet write = {
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = g->fallback_white_set,
+            .dstBinding = 0u,
+            .descriptorCount = 1u,
+            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            .pImageInfo = &white_info,
+        };
+        ctx->vk.UpdateDescriptorSets(device, 1u, &write, 0u, NULL);
+    }
     ctx->grid = g;
     return g;
 
 fail:
+    for (uint32_t i = 0u; i < g->n_desc_pools; i++) {
+        if (g->desc_pools[i]) {
+            ctx->vk.DestroyDescriptorPool(device, g->desc_pools[i], NULL);
+        }
+    }
+    free(g->desc_pools);
     if (g->sampler) ctx->vk.DestroySampler(device, g->sampler, NULL);
     if (g->pipeline_layout) ctx->vk.DestroyPipelineLayout(device, g->pipeline_layout, NULL);
     if (g->desc_layout) ctx->vk.DestroyDescriptorSetLayout(device, g->desc_layout, NULL);
@@ -674,6 +764,7 @@ fail:
     return NULL;
 }
 
+#ifdef WUI_TK_ENABLE_CELL_GRID
 static struct wui_tk_vk_grid_state *grid_state_ensure(wui_tk_gpu_context *ctx) {
     if (!ctx || !ctx->device || !ctx->has_swapchain_ext ||
         !ctx->vk.AcquireNextImageKHR || !ctx->vk.QueuePresentKHR) {
@@ -704,20 +795,25 @@ static void grid_surface_release_internal(struct wui_tk_vk_grid_surface *gs) {
     }
     *gs = (struct wui_tk_vk_grid_surface){0};
 }
+#endif
 
 void wui_tk_vk_grid_destroy(wui_tk_gpu_context *ctx) {
     if (!ctx || !ctx->grid) {
         return;
     }
     struct wui_tk_vk_grid_state *g = ctx->grid;
+#ifdef WUI_TK_ENABLE_CELL_GRID
     while (g->surfaces) {
         struct wui_tk_vk_grid_surface *gs = g->surfaces;
         grid_surface_release_internal(gs);
     }
+#endif
     for (uint32_t i = 0u; i < WUI_TK_VK_FRAME_SLOTS; i++) {
         wui_tk_vk_buffer_destroy(ctx, &g->grid_instances[i]);
         wui_tk_vk_buffer_destroy(ctx, &g->grid_uploads[i]);
+        free(g->gpu_descs[i]);
     }
+    free(g->resolved_gpu_sets);
     texture_destroy(ctx, &g->atlas);
     for (int i = 0; i < g->n_images; i++) {
         texture_destroy(ctx, &g->images[i]);
@@ -761,6 +857,7 @@ void wui_tk_vk_grid_last_stats(const wui_tk_gpu_context *ctx, wui_tk_vk_grid_sta
     *out = ctx->grid->last_stats;
 }
 
+#ifdef WUI_TK_ENABLE_CELL_GRID
 void wui_tk_gpu_grid_surface_free(void *gpu_state) {
     struct wui_tk_vk_grid_surface *gs = (struct wui_tk_vk_grid_surface *)gpu_state;
     if (!gs) {
@@ -829,6 +926,7 @@ static bool slot_acquire(
     }
     return false;
 }
+#endif /* WUI_TK_ENABLE_CELL_GRID */
 
 struct barriers {
     VkImageMemoryBarrier2 inline_list[4];
@@ -929,6 +1027,36 @@ static bool barriers_flush(
     return true;
 }
 
+static wui_tk_rect2i scale_scissor_to_extent(
+    wui_tk_rect2i r, wui_tk_vec2i canvas, VkExtent2D extent) {
+    if (canvas.x <= 0 || canvas.y <= 0 || extent.width == 0u || extent.height == 0u) {
+        return wui_tk_rect2i_make(0, 0, 0, 0);
+    }
+    int64_t x0 = ((int64_t)r.x * (int64_t)extent.width) / (int64_t)canvas.x;
+    int64_t y0 = ((int64_t)r.y * (int64_t)extent.height) / (int64_t)canvas.y;
+    int64_t x1 = (((int64_t)(r.x + r.width) * (int64_t)extent.width) + (int64_t)canvas.x - 1) /
+                 (int64_t)canvas.x;
+    int64_t y1 = (((int64_t)(r.y + r.height) * (int64_t)extent.height) + (int64_t)canvas.y - 1) /
+                 (int64_t)canvas.y;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > (int64_t)extent.width) x1 = (int64_t)extent.width;
+    if (y1 > (int64_t)extent.height) y1 = (int64_t)extent.height;
+    if (x1 <= x0 || y1 <= y0) {
+        return wui_tk_rect2i_make(0, 0, 0, 0);
+    }
+    return wui_tk_rect2i_make((int32_t)x0, (int32_t)y0, (int32_t)(x1 - x0), (int32_t)(y1 - y0));
+}
+
+static void set_scissor(wui_tk_gpu_context *ctx, VkCommandBuffer cmd, wui_tk_rect2i r) {
+    VkRect2D scissor = {
+        .offset = { r.x, r.y },
+        .extent = { (uint32_t)r.width, (uint32_t)r.height },
+    };
+    ctx->vk.CmdSetScissor(cmd, 0u, 1u, &scissor);
+}
+
+#ifdef WUI_TK_ENABLE_CELL_GRID
 static const wui_tk_gpu_target_desc *frame_drawable_desc(const wui_tk_framebuffer *fb) {
     wui_tk_framebuffer *mfb = (wui_tk_framebuffer *)(void *)fb;
     if (!mfb->drawable && mfb->acquire) {
@@ -1011,35 +1139,6 @@ static wui_tk_vec2i target_bounds(const wui_tk_gpu_target *t, wui_tk_vec2i canva
     return wui_tk_vec2i_make(
         canvas.x < (int32_t)t->sc.extent.width ? canvas.x : (int32_t)t->sc.extent.width,
         canvas.y < (int32_t)t->sc.extent.height ? canvas.y : (int32_t)t->sc.extent.height);
-}
-
-static wui_tk_rect2i scale_scissor_to_extent(
-    wui_tk_rect2i r, wui_tk_vec2i canvas, VkExtent2D extent) {
-    if (canvas.x <= 0 || canvas.y <= 0 || extent.width == 0u || extent.height == 0u) {
-        return wui_tk_rect2i_make(0, 0, 0, 0);
-    }
-    int64_t x0 = ((int64_t)r.x * (int64_t)extent.width) / (int64_t)canvas.x;
-    int64_t y0 = ((int64_t)r.y * (int64_t)extent.height) / (int64_t)canvas.y;
-    int64_t x1 = (((int64_t)(r.x + r.width) * (int64_t)extent.width) + (int64_t)canvas.x - 1) /
-                 (int64_t)canvas.x;
-    int64_t y1 = (((int64_t)(r.y + r.height) * (int64_t)extent.height) + (int64_t)canvas.y - 1) /
-                 (int64_t)canvas.y;
-    if (x0 < 0) x0 = 0;
-    if (y0 < 0) y0 = 0;
-    if (x1 > (int64_t)extent.width) x1 = (int64_t)extent.width;
-    if (y1 > (int64_t)extent.height) y1 = (int64_t)extent.height;
-    if (x1 <= x0 || y1 <= y0) {
-        return wui_tk_rect2i_make(0, 0, 0, 0);
-    }
-    return wui_tk_rect2i_make((int32_t)x0, (int32_t)y0, (int32_t)(x1 - x0), (int32_t)(y1 - y0));
-}
-
-static void set_scissor(wui_tk_gpu_context *ctx, VkCommandBuffer cmd, wui_tk_rect2i r) {
-    VkRect2D scissor = {
-        .offset = { r.x, r.y },
-        .extent = { (uint32_t)r.width, (uint32_t)r.height },
-    };
-    ctx->vk.CmdSetScissor(cmd, 0u, 1u, &scissor);
 }
 
 static bool frame_begin(wui_tk_gpu_context *ctx, wui_tk_vk_frame_slot *slot) {
@@ -1126,6 +1225,7 @@ enum frame_submit_result {
 static enum frame_submit_result frame_submit(
     wui_tk_gpu_context *ctx, struct wui_tk_vk_grid_surface *gs, wui_tk_vk_frame_slot *slot,
     uint32_t image_index, uint32_t acq_idx, uint64_t *observed_completed,
+    const VkSemaphoreSubmitInfo *extra_waits, uint32_t extra_wait_count,
     bool unpaced, bool transaction, const wui_tk_gpu_present_hook *hook) {
     wui_tk_gpu_target *t = gs->target;
     ctx->vk.CmdEndRendering(slot->cmd);
@@ -1157,11 +1257,16 @@ static enum frame_submit_result frame_submit(
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
         .commandBuffer = slot->cmd,
     };
-    VkSemaphoreSubmitInfo wait = {
+    VkSemaphoreSubmitInfo waits[17];
+    waits[0] = (VkSemaphoreSubmitInfo){
         .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
         .semaphore = acq_sem,
         .stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
     };
+    uint32_t n_extra = extra_wait_count > 16u ? 16u : extra_wait_count;
+    if (n_extra > 0u) {
+        memcpy(&waits[1], extra_waits, (size_t)n_extra * sizeof(*extra_waits));
+    }
     VkSemaphoreSubmitInfo sigs[2] = {
         {
             .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
@@ -1177,8 +1282,8 @@ static enum frame_submit_result frame_submit(
     };
     VkSubmitInfo2 sinfo = {
         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
-        .waitSemaphoreInfoCount = 1u,
-        .pWaitSemaphoreInfos = &wait,
+        .waitSemaphoreInfoCount = 1u + n_extra,
+        .pWaitSemaphoreInfos = waits,
         .commandBufferInfoCount = 1u,
         .pCommandBufferInfos = &cinfo,
         .signalSemaphoreInfoCount = 2u,
@@ -1199,6 +1304,7 @@ static enum frame_submit_result frame_submit(
     }
     return SUBMIT_NOT_PRESENTED;
 }
+#endif /* WUI_TK_ENABLE_CELL_GRID */
 
 static bool images_reserve(struct wui_tk_vk_grid_state *g, int n) {
     if (n <= g->n_images) {
@@ -1390,9 +1496,81 @@ static void pack_grid_instances(
     }
 }
 
+static bool resolve_gpu_images(
+    wui_tk_gpu_context *ctx, struct wui_tk_vk_grid_state *g, uint32_t slot_idx,
+    VkSemaphoreSubmitInfo *extra_waits, uint32_t *extra_wait_count, uint32_t max_extra_waits) {
+    int count = g->build.n_gpu_images;
+    if (count <= 0) {
+        return true;
+    }
+    uint32_t need = (uint32_t)count;
+    if (need > g->resolved_gpu_sets_cap) {
+        VkDescriptorSet *sets = (VkDescriptorSet *)realloc(
+            g->resolved_gpu_sets, (size_t)need * sizeof(*sets));
+        if (!sets) {
+            return false;
+        }
+        g->resolved_gpu_sets = sets;
+        g->resolved_gpu_sets_cap = need;
+    }
+    if (need > g->gpu_descs_cap[slot_idx]) {
+        uint32_t old_cap = g->gpu_descs_cap[slot_idx];
+        struct wui_tk_vk_grid_ext_desc *descs = (struct wui_tk_vk_grid_ext_desc *)realloc(
+            g->gpu_descs[slot_idx], (size_t)need * sizeof(*descs));
+        if (!descs) {
+            return false;
+        }
+        memset(descs + old_cap, 0, (size_t)(need - old_cap) * sizeof(*descs));
+        g->gpu_descs[slot_idx] = descs;
+        g->gpu_descs_cap[slot_idx] = need;
+    }
+
+    for (uint32_t k = 0u; k < need; k++) {
+        wui_tk_image_handle handle = g->build.gpu_images[k];
+        if (ctx->image_resolve_fn) {
+            handle = ctx->image_resolve_fn(ctx->image_resolve_user, handle);
+        }
+        uint32_t idx = wui_tk_slot_pool_lookup(
+            &ctx->image_pool, wui_tk_slot_handle_from_image(handle));
+        if (idx == 0u || idx >= ctx->image_slots_cap ||
+            !ctx->image_slots[idx].live || ctx->image_slots[idx].view == VK_NULL_HANDLE) {
+            g->resolved_gpu_sets[k] = g->fallback_white_set;
+            continue;
+        }
+        wui_tk_vk_image_slot *img = &ctx->image_slots[idx];
+        struct wui_tk_vk_grid_ext_desc *entry = &g->gpu_descs[slot_idx][k];
+        if (entry->set == VK_NULL_HANDLE &&
+            !desc_set_alloc(ctx, g, &entry->set, &entry->pool)) {
+            return false;
+        }
+        if (entry->view != img->view || entry->gen != img->handle_gen) {
+            VkDescriptorImageInfo info = {
+                .sampler = g->sampler,
+                .imageView = img->view,
+                .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            };
+            VkWriteDescriptorSet write = {
+                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet = entry->set,
+                .dstBinding = 0u,
+                .descriptorCount = 1u,
+                .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                .pImageInfo = &info,
+            };
+            ctx->vk.UpdateDescriptorSets(ctx->device, 1u, &write, 0u, NULL);
+            entry->view = img->view;
+            entry->gen = img->handle_gen;
+        }
+        wui_tk_vk_queue_image_wait(ctx, idx, extra_waits, extra_wait_count, max_extra_waits);
+        g->resolved_gpu_sets[k] = entry->set;
+    }
+    return true;
+}
+
 struct record_state {
     wui_tk_gpu_context *ctx;
     struct wui_tk_vk_grid_state *g;
+    const struct wui_tk_vk_grid_pipe_set *pset;
     VkCommandBuffer cmd;
     VkPipeline bound_pipeline;
     VkDescriptorSet bound_set;
@@ -1409,6 +1587,7 @@ static void flush_draw_batch(
     }
     wui_tk_gpu_context *ctx = rs->ctx;
     struct wui_tk_vk_grid_state *g = rs->g;
+    const struct wui_tk_vk_grid_pipe_set *pset = rs->pset;
     VkCommandBuffer cmd = rs->cmd;
 
     if (!wui_tk_rect2i_eq(scissor, rs->bound_scissor)) {
@@ -1424,7 +1603,7 @@ static void flush_draw_batch(
         rs->stats.desc_binds++;
     }
     if (!is_subpx) {
-        VkPipeline pipeline = g->pipelines[pipe_idx];
+        VkPipeline pipeline = pset->pipelines[pipe_idx];
         if (pipeline != rs->bound_pipeline) {
             ctx->vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
             rs->bound_pipeline = pipeline;
@@ -1435,7 +1614,7 @@ static void flush_draw_batch(
         return;
     }
     for (uint32_t pass = 0u; pass < 3u; pass++) {
-        VkPipeline pipeline = g->pipelines[PIPE_FB_SUBPX + pass];
+        VkPipeline pipeline = pset->pipelines[PIPE_FB_SUBPX + pass];
         if (pipeline != rs->bound_pipeline) {
             ctx->vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
             rs->bound_pipeline = pipeline;
@@ -1457,7 +1636,7 @@ static void flush_draw_batch(
 
 static bool cmd_needs_dual(
     const struct wui_tk_gpu_build *b, const struct wui_tk_gpu_cmd *c) {
-    if (c->kind == WUI_TK_GPU_CMD_SUBPX) {
+    if (c->kind == WUI_TK_GPU_CMD_SUBPX || c->image < 0) {
         return true;
     }
     uint32_t blend = wui_tk_gpu_stream_blend(
@@ -1475,24 +1654,37 @@ static bool cmd_needs_dual(
                 return true;
             }
         }
+    } else {
+        const struct wui_tk_gpu_glyph_inst *src =
+            (const struct wui_tk_gpu_glyph_inst *)(const void *)(
+                b->streams[c->stream].data +
+                (size_t)c->start * sizeof(struct wui_tk_gpu_glyph_inst));
+        for (uint32_t j = 0u; j < c->count; j++) {
+            uint32_t mode = src[j].mode;
+            if (mode >= WUI_TK_GPU_MODE_GPU_IMAGE && mode != WUI_TK_GPU_MODE_TRIANGLE) {
+                return true;
+            }
+        }
     }
     return false;
 }
 
 static void commands_record(
     wui_tk_gpu_context *ctx, struct wui_tk_vk_grid_state *g,
+    const struct wui_tk_vk_grid_pipe_set *pset,
     VkCommandBuffer cmd, uint32_t slot_idx, uint32_t total_insts,
     wui_tk_vec2i bounds, bool stretch_scale, VkExtent2D extent) {
     const struct wui_tk_gpu_build *b = &g->build;
     struct record_state rs = {
         .ctx = ctx,
         .g = g,
+        .pset = pset,
         .cmd = cmd,
         .stats = {
             .build_cmds = b->n_cmds,
             .instances = total_insts,
             .push_constants = 1u,
-            .used_dual_src = g->pipelines_dual_src,
+            .used_dual_src = pset->dual_src,
         },
     };
     if (!total_insts) {
@@ -1512,7 +1704,7 @@ static void commands_record(
     VkDescriptorSet batch_set = VK_NULL_HANDLE;
     int batch_pipe = -1;
     bool batch_subpx = false;
-    bool dual_src = g->pipelines_dual_src;
+    bool dual_src = pset->dual_src;
     bool promoted_dual = false;
 
     for (uint32_t i = 0u; i < b->n_cmds; i++) {
@@ -1539,9 +1731,16 @@ static void commands_record(
 
         /* Shapes do not sample a texture, so inheriting the open batch's set (or atlas.set)
          * avoids splitting draws across shapes and adjacent text or image quads. */
-        VkDescriptorSet set = (c->kind == WUI_TK_GPU_CMD_SHAPE)
-            ? (batch_count ? batch_set : g->atlas.set)
-            : (c->image ? g->images[c->image - 1].set : g->atlas.set);
+        VkDescriptorSet set;
+        if (c->kind == WUI_TK_GPU_CMD_SHAPE) {
+            set = batch_count ? batch_set : g->atlas.set;
+        } else if (c->image > 0) {
+            set = g->images[c->image - 1].set;
+        } else if (c->image < 0) {
+            set = g->resolved_gpu_sets[(-c->image) - 1];
+        } else {
+            set = g->atlas.set;
+        }
         int pipe_idx;
         bool is_subpx;
         if (dual_src) {
@@ -1591,6 +1790,109 @@ static void commands_record(
     g->last_stats = rs.stats;
 }
 
+wui_tk_status wui_tk_vk_grid_begin_scene(
+    wui_tk_gpu_context *ctx, const wui_tk_scene *scene,
+    uint32_t width, uint32_t height, float dpr, VkFormat format, uint32_t slot_idx,
+    uint32_t *out_total_insts, VkSemaphoreSubmitInfo *extra_waits,
+    uint32_t *extra_wait_count, uint32_t max_extra_waits) {
+    *out_total_insts = 0u;
+    struct wui_tk_vk_grid_state *g = grid_state_get(ctx);
+    if (!g || width == 0u || height == 0u || width > (uint32_t)INT32_MAX ||
+        height > (uint32_t)INT32_MAX) {
+        return WUI_TK_ERR_OUT_OF_MEMORY;
+    }
+    if (!pipelines_ensure(ctx, g, format)) {
+        return WUI_TK_ERR_IO;
+    }
+    long scaled = lroundf((dpr > 0.0f ? dpr : 1.0f) * 120.0f);
+    wui_tk_grid_font ui_font = { .scale_120 = scaled > 0L ? (uint32_t)scaled : 120u };
+    if (!wui_tk_gpu_build_scene(
+            &g->build, scene, ctx->fonts, &ui_font,
+            wui_tk_vec2i_make((int32_t)width, (int32_t)height))) {
+        return WUI_TK_ERR_VALIDATION;
+    }
+    uint64_t total_u64 = count_build_instances(&g->build);
+    if (total_u64 > (uint64_t)UINT32_MAX ||
+        total_u64 > (uint64_t)(SIZE_MAX / sizeof(struct grid_uber_inst))) {
+        wui_tk_gpu_build_abort(&g->build);
+        return WUI_TK_ERR_OUT_OF_MEMORY;
+    }
+    uint32_t total_insts = (uint32_t)total_u64;
+    size_t instance_bytes = (size_t)total_insts * sizeof(struct grid_uber_inst);
+    if (!textures_sync(ctx, g) ||
+        (total_insts && !wui_tk_vk_buffer_ensure(
+            ctx, &g->grid_instances[slot_idx], instance_bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT)) ||
+        !uploads_stage(ctx, g, slot_idx) ||
+        !resolve_gpu_images(ctx, g, slot_idx, extra_waits, extra_wait_count, max_extra_waits)) {
+        wui_tk_gpu_build_abort(&g->build);
+        return WUI_TK_ERR_OUT_OF_MEMORY;
+    }
+    if (total_insts) {
+        pack_grid_instances(&g->build, (struct grid_uber_inst *)g->grid_instances[slot_idx].mapped);
+    }
+    *out_total_insts = total_insts;
+    return WUI_TK_OK;
+}
+
+bool wui_tk_vk_grid_record_uploads(
+    wui_tk_gpu_context *ctx, VkCommandBuffer cmd, uint32_t slot_idx) {
+    if (!ctx || !ctx->grid) {
+        return false;
+    }
+    return uploads_record(ctx, ctx->grid, cmd, slot_idx);
+}
+
+void wui_tk_vk_grid_record_draws(
+    wui_tk_gpu_context *ctx, VkCommandBuffer cmd, VkFormat format,
+    uint32_t width, uint32_t height, uint32_t slot_idx, uint32_t total_insts) {
+    if (!ctx || !ctx->grid || total_insts == 0u) {
+        return;
+    }
+    struct wui_tk_vk_grid_state *g = ctx->grid;
+    const struct wui_tk_vk_grid_pipe_set *pset = pipelines_ensure(ctx, g, format);
+    if (!pset) {
+        return;
+    }
+    VkViewport viewport = {
+        .x = 0.0f,
+        .y = 0.0f,
+        .width = (float)width,
+        .height = (float)height,
+        .minDepth = 0.0f,
+        .maxDepth = 1.0f,
+    };
+    ctx->vk.CmdSetViewport(cmd, 0u, 1u, &viewport);
+    struct grid_push_constants push = {
+        .inv_viewport_size = { 2.0f / (float)width, 2.0f / (float)height },
+        .channel = 0u,
+        .pad = 0u,
+    };
+    ctx->vk.CmdPushConstants(
+        cmd, g->pipeline_layout,
+        VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+        0u, (uint32_t)sizeof(push), &push);
+    const VkExtent2D extent = { width, height };
+    commands_record(ctx, g, pset, cmd, slot_idx, total_insts,
+                    wui_tk_vec2i_make((int32_t)width, (int32_t)height), false, extent);
+}
+
+void wui_tk_vk_grid_commit_scene(wui_tk_gpu_context *ctx) {
+    if (ctx && ctx->grid) {
+        wui_tk_gpu_build_commit(&ctx->grid->build);
+    }
+}
+
+void wui_tk_vk_grid_abort_scene(wui_tk_gpu_context *ctx, bool uploads_recorded) {
+    if (!ctx || !ctx->grid) {
+        return;
+    }
+    if (uploads_recorded) {
+        uploads_forget(ctx->grid);
+    }
+    wui_tk_gpu_build_abort(&ctx->grid->build);
+}
+
+#ifdef WUI_TK_ENABLE_CELL_GRID
 static wui_tk_gpu_grid_status draw_built(
     wui_tk_gpu_context *ctx, struct wui_tk_vk_grid_state *g,
     struct wui_tk_vk_grid_surface *gs, uint32_t slot_idx, uint64_t *observed_completed,
@@ -1602,10 +1904,14 @@ static wui_tk_gpu_grid_status draw_built(
     }
     uint32_t total_insts = (uint32_t)total_u64;
     size_t instance_bytes = (size_t)total_insts * sizeof(struct grid_uber_inst);
+    VkSemaphoreSubmitInfo extra_waits[16];
+    uint32_t extra_wait_count = 0u;
     if (!textures_sync(ctx, g) ||
         (total_insts && !wui_tk_vk_buffer_ensure(
             ctx, &g->grid_instances[slot_idx], instance_bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT)) ||
-        !uploads_stage(ctx, g, slot_idx)) {
+        !uploads_stage(ctx, g, slot_idx) ||
+        !resolve_gpu_images(ctx, g, slot_idx, extra_waits, &extra_wait_count, 16u)) {
+        wui_tk_vk_abort_image_uploads(ctx);
         return WUI_TK_GPU_GRID_UNUSED;
     }
     if (total_insts) {
@@ -1614,6 +1920,13 @@ static wui_tk_gpu_grid_status draw_built(
 
     const wui_tk_gpu_target_desc *td = frame_drawable_desc(fb);
     if (!grid_target_prepare(ctx, g, gs, td, fb->size, fb->transaction)) {
+        wui_tk_vk_abort_image_uploads(ctx);
+        return WUI_TK_GPU_GRID_DROPPED;
+    }
+    const struct wui_tk_vk_grid_pipe_set *pset =
+        pipelines_ensure(ctx, g, gs->target->sc.surface_format.format);
+    if (!pset) {
+        wui_tk_vk_abort_image_uploads(ctx);
         return WUI_TK_GPU_GRID_DROPPED;
     }
 
@@ -1621,34 +1934,48 @@ static wui_tk_gpu_grid_status draw_built(
     uint32_t acq_idx = 0u;
     if (!grid_swapchain_acquire(ctx, g, gs, fb->size, td->allow_tearing, fb->transaction,
                                 wait_ns, observed_completed, &image_index, &acq_idx)) {
+        wui_tk_vk_abort_image_uploads(ctx);
         return WUI_TK_GPU_GRID_DROPPED;
     }
 
     wui_tk_vk_frame_slot *slot = &ctx->slots[slot_idx];
     if (!frame_begin(ctx, slot)) {
+        wui_tk_vk_abort_image_uploads(ctx);
         wui_tk_vk_abandon_image(gs->target, image_index, acq_idx, 0u);
         return WUI_TK_GPU_GRID_DROPPED;
     }
-    if (!uploads_record(ctx, g, slot->cmd, slot_idx)) {
+    if ((g->build.n_gpu_images > 0 && !wui_tk_vk_flush_image_uploads(ctx, slot, slot->cmd)) ||
+        !uploads_record(ctx, g, slot->cmd, slot_idx)) {
         (void)ctx->vk.EndCommandBuffer(slot->cmd);
+        wui_tk_vk_abort_image_uploads(ctx);
         uploads_forget(g);
         wui_tk_vk_abandon_image(gs->target, image_index, acq_idx, 0u);
         return WUI_TK_GPU_GRID_DROPPED;
     }
 
-    float color[4];
-    wui_tk_gpu_color(base, 1.0f, color);
-    const VkClearColorValue clear = { .float32 = { color[0], color[1], color[2], color[3] } };
+    VkClearColorValue clear = {0};
+    if (wui_tk_vk_is_srgb_format(gs->target->sc.surface_format.format)) {
+        wui_tk_color base_c = wui_tk_color_from_argb32(base);
+        clear.float32[0] = wui_tk_srgb_u8_to_linear(base_c.r);
+        clear.float32[1] = wui_tk_srgb_u8_to_linear(base_c.g);
+        clear.float32[2] = wui_tk_srgb_u8_to_linear(base_c.b);
+        clear.float32[3] = (float)base_c.a / 255.0f;
+    } else {
+        wui_tk_gpu_color(base, 1.0f, clear.float32);
+    }
     pass_begin(ctx, g, slot->cmd, gs->target, image_index, fb->size, &clear);
-    commands_record(ctx, g, slot->cmd, slot_idx, total_insts, target_bounds(gs->target, fb->size),
+    commands_record(ctx, g, pset, slot->cmd, slot_idx, total_insts,
+                    target_bounds(gs->target, fb->size),
                     target_uses_stretch(gs->target, fb->size), gs->target->sc.extent);
     enum frame_submit_result submit = frame_submit(
         ctx, gs, slot, image_index, acq_idx, observed_completed,
-        td->allow_tearing, fb->transaction, td->present);
+        extra_waits, extra_wait_count, td->allow_tearing, fb->transaction, td->present);
     if (submit == SUBMIT_FAILED) {
+        wui_tk_vk_abort_image_uploads(ctx);
         uploads_forget(g);
         return WUI_TK_GPU_GRID_DROPPED;
     }
+    wui_tk_vk_commit_image_uploads(ctx);
     *out_submitted = true;
     return submit == SUBMIT_PRESENTED ? WUI_TK_GPU_GRID_PRESENTED : WUI_TK_GPU_GRID_DROPPED;
 }
@@ -1690,7 +2017,8 @@ wui_tk_gpu_grid_status wui_tk_gpu_draw_grid_frame(
  * for the submission. The upload rollback matches draw_built(): a recording or submission
  * failure forgets the atlas layout so that the next frame uploads it again. */
 static wui_tk_status offscreen_draw_built(
-    wui_tk_gpu_context *ctx, struct wui_tk_vk_grid_state *g, uint32_t slot_idx,
+    wui_tk_gpu_context *ctx, struct wui_tk_vk_grid_state *g,
+    const struct wui_tk_vk_grid_pipe_set *pset, uint32_t slot_idx,
     wui_tk_vec2i size, uint32_t base, wui_tk_vk_image_slot *target,
     wui_tk_vk_buffer *readback, uint32_t *out_argb) {
     const size_t bytes = (size_t)size.x * (size_t)size.y * 4u;
@@ -1701,14 +2029,18 @@ static wui_tk_status offscreen_draw_built(
     }
     uint32_t total_insts = (uint32_t)total_u64;
     size_t instance_bytes = (size_t)total_insts * sizeof(struct grid_uber_inst);
+    VkSemaphoreSubmitInfo extra_waits[16];
+    uint32_t extra_wait_count = 0u;
     if (!textures_sync(ctx, g) ||
         (total_insts && !wui_tk_vk_buffer_ensure(
             ctx, &g->grid_instances[slot_idx], instance_bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT)) ||
         !uploads_stage(ctx, g, slot_idx) ||
+        !resolve_gpu_images(ctx, g, slot_idx, extra_waits, &extra_wait_count, 16u) ||
         !wui_tk_vk_create_image_2d(
             ctx, (uint32_t)size.x, (uint32_t)size.y, GRID_TEXEL_FORMAT,
             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, target) ||
         !wui_tk_vk_buffer_ensure_readback(ctx, readback, bytes)) {
+        wui_tk_vk_abort_image_uploads(ctx);
         return WUI_TK_ERR_OUT_OF_MEMORY;
     }
     if (total_insts) {
@@ -1717,11 +2049,14 @@ static wui_tk_status offscreen_draw_built(
 
     wui_tk_vk_frame_slot *slot = &ctx->slots[slot_idx];
     if (!frame_begin(ctx, slot)) {
+        wui_tk_vk_abort_image_uploads(ctx);
         return WUI_TK_ERR_IO;
     }
     VkCommandBuffer cmd = slot->cmd;
-    if (!uploads_record(ctx, g, cmd, slot_idx)) {
+    if ((g->build.n_gpu_images > 0 && !wui_tk_vk_flush_image_uploads(ctx, slot, cmd)) ||
+        !uploads_record(ctx, g, cmd, slot_idx)) {
         (void)ctx->vk.EndCommandBuffer(cmd);
+        wui_tk_vk_abort_image_uploads(ctx);
         uploads_forget(g);
         return WUI_TK_ERR_IO;
     }
@@ -1730,7 +2065,7 @@ static wui_tk_status offscreen_draw_built(
     const VkClearColorValue clear = { .float32 = { color[0], color[1], color[2], color[3] } };
     const VkExtent2D extent = { (uint32_t)size.x, (uint32_t)size.y };
     pass_begin_view(ctx, g, cmd, target->image, target->view, extent, size, false, &clear);
-    commands_record(ctx, g, cmd, slot_idx, total_insts, size, false, extent);
+    commands_record(ctx, g, pset, cmd, slot_idx, total_insts, size, false, extent);
     ctx->vk.CmdEndRendering(cmd);
     wui_tk_vk_record_image_barrier(
         ctx, cmd, target->image,
@@ -1757,6 +2092,7 @@ static wui_tk_status offscreen_draw_built(
     };
     ctx->vk.CmdPipelineBarrier2(cmd, &dep);
     if (ctx->vk.EndCommandBuffer(cmd) != VK_SUCCESS) {
+        wui_tk_vk_abort_image_uploads(ctx);
         uploads_forget(g);
         return WUI_TK_ERR_IO;
     }
@@ -1774,15 +2110,19 @@ static wui_tk_status offscreen_draw_built(
     };
     VkSubmitInfo2 sinfo = {
         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+        .waitSemaphoreInfoCount = extra_wait_count,
+        .pWaitSemaphoreInfos = extra_wait_count > 0u ? extra_waits : NULL,
         .commandBufferInfoCount = 1u,
         .pCommandBufferInfos = &cinfo,
         .signalSemaphoreInfoCount = 1u,
         .pSignalSemaphoreInfos = &sig,
     };
     if (ctx->vk.QueueSubmit2(ctx->graphics_queue, 1u, &sinfo, VK_NULL_HANDLE) != VK_SUCCESS) {
+        wui_tk_vk_abort_image_uploads(ctx);
         uploads_forget(g);
         return WUI_TK_ERR_IO;
     }
+    wui_tk_vk_commit_image_uploads(ctx);
     slot->submitted_serial = serial;
     ctx->submitted_serial = serial;
     if (!wui_tk_gpu_wait_serial(ctx, serial, UINT64_MAX)) {
@@ -1806,8 +2146,9 @@ wui_tk_status wui_tk_gpu_grid_render_offscreen(
         return WUI_TK_ERR_UNSUPPORTED;
     }
     uint32_t slot_idx = 0u;
+    const struct wui_tk_vk_grid_pipe_set *pset = NULL;
     if (!slot_acquire(ctx, g, UINT64_MAX, &slot_idx, NULL) ||
-        !pipelines_ensure(ctx, g, GRID_TEXEL_FORMAT)) {
+        !(pset = pipelines_ensure(ctx, g, GRID_TEXEL_FORMAT))) {
         return WUI_TK_ERR_IO;
     }
     if (!wui_tk_gpu_build_frame(&g->build, frame, size)) {
@@ -1815,7 +2156,7 @@ wui_tk_status wui_tk_gpu_grid_render_offscreen(
     }
     wui_tk_vk_image_slot target = {0};
     wui_tk_vk_buffer readback = {0};
-    wui_tk_status st = offscreen_draw_built(ctx, g, slot_idx, size, frame->base, &target,
+    wui_tk_status st = offscreen_draw_built(ctx, g, pset, slot_idx, size, frame->base, &target,
                                             &readback, out_argb);
     if (st == WUI_TK_OK) {
         wui_tk_gpu_build_commit(&g->build);
@@ -1835,6 +2176,11 @@ static bool present_pixels(
     const wui_tk_framebuffer *fb, const wui_tk_damage *damage, uint64_t wait_ns) {
     const wui_tk_gpu_target_desc *td = frame_drawable_desc(fb);
     if (!grid_target_prepare(ctx, g, gs, td, fb->size, fb->transaction)) {
+        return false;
+    }
+    const struct wui_tk_vk_grid_pipe_set *pset =
+        pipelines_ensure(ctx, g, gs->target->sc.surface_format.format);
+    if (!pset) {
         return false;
     }
 
@@ -1915,11 +2261,11 @@ static bool present_pixels(
         cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g->pipeline_layout,
         0u, 1u, &gs->pixels.set, 0u, NULL);
     ctx->vk.CmdBindVertexBuffers(cmd, 0u, 1u, &g->grid_instances[slot_idx].buffer, &offset);
-    ctx->vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g->pipelines[PIPE_COPY]);
+    ctx->vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pset->pipelines[PIPE_COPY]);
     ctx->vk.CmdDraw(cmd, 6u, 1u, 0u, 0u);
     enum frame_submit_result submit = frame_submit(
         ctx, gs, slot, image_index, acq_idx, observed_completed,
-        td->allow_tearing, fb->transaction, td->present);
+        NULL, 0u, td->allow_tearing, fb->transaction, td->present);
     if (submit == SUBMIT_FAILED) {
         gs->pixels.layout = VK_IMAGE_LAYOUT_UNDEFINED;
         return false;

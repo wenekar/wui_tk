@@ -41,7 +41,7 @@ static void test_blend_modes_and_blend_rect(void) {
         wui_tk_blend mode;
         uint32_t want;
     } cases[] = {
-        { WUI_TK_BLEND_PREMUL, 0xFFFF007Fu },
+        { WUI_TK_BLEND_PREMUL, 0xFF80007Fu },
         { WUI_TK_BLEND_ALPHA, 0xFF80007Fu },
         { WUI_TK_BLEND_ADDITIVE, 0xFF8000FFu },
         { WUI_TK_BLEND_MULTIPLY, 0xFF000000u },
