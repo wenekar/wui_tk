@@ -1793,9 +1793,7 @@ void wui_tk_gpu_destroy(wui_tk_gpu_context *ctx) {
             (void)ctx->vk.DeviceWaitIdle(ctx->device);
         }
 
-#ifdef WUI_TK_ENABLE_CELL_GRID
         wui_tk_vk_grid_destroy(ctx);
-#endif
         for (uint32_t i = 0; i < ctx->retiring_count; i++) {
             wui_tk_vk_retired_image *r = &ctx->retiring[i];
             if (!r->external) {
@@ -1949,9 +1947,7 @@ bool wui_tk_gpu_idle(wui_tk_gpu_context *ctx) {
         wui_tk_vk_buffer_destroy(ctx, &ctx->slots[i].staging);
         ctx->slots[i].staging_used = 0u;
     }
-#ifdef WUI_TK_ENABLE_CELL_GRID
     wui_tk_vk_grid_idle(ctx);
-#endif
 #if defined(__GLIBC__) && !defined(WUI_TK_VK_ASAN_ACTIVE)
     (void)malloc_trim(0);
 #endif
@@ -2459,4 +2455,12 @@ void wui_tk_gpu_set_image_resolver(
     }
     ctx->image_resolve_fn = fn;
     ctx->image_resolve_user = user;
+}
+
+void wui_tk_gpu_set_font_session(
+    wui_tk_gpu_context *ctx, wui_tk_font_session *fonts) {
+    if (!ctx) {
+        return;
+    }
+    ctx->fonts = fonts;
 }

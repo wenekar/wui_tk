@@ -29,6 +29,10 @@ extern "C" {
  * WUI_TK_PRIM_TEXTURED_NEAREST instance. */
 #define WUI_TK_SCENE_FLAG_TEX_COUNT_VALID 1u
 
+/* Bit in wui_tk_scene.scene_flags indicating that scene->ops contains at least one
+ * pixel-space operation (WUI_TK_OP_FLAG_PIXEL_COORDS). */
+#define WUI_TK_SCENE_FLAG_HAS_PIXEL_OPS 2u
+
 /* Analytic or sampled GPU primitive kind packed into wui_tk_instance.kind_and_corners. */
 typedef enum wui_tk_primitive_kind {
     WUI_TK_PRIM_SOLID_RECT = 0,
@@ -790,6 +794,20 @@ WUI_TK_EXPORT wui_tk_status wui_tk_scene_add_grid_text_px(
 WUI_TK_EXPORT wui_tk_status wui_tk_scene_add_text_run_px(
     wui_tk_scene *scene, wui_tk_rect2i bounds, wui_tk_str utf8,
     const wui_tk_scene_text_style *style);
+
+/* Appends a pixel-space draw of image into dst (in current scope coordinates), sampled
+ * bilinearly when linear_filter is true and with the nearest texel otherwise. uv is the
+ * normalized source crop rectangle {x, y, width, height} in [0, 1]; an empty uv (such as {0})
+ * samples the full image [0, 1] x [0, 1]. tint multiplies sampled straight-alpha RGBA (pass
+ * opaque white for unmodified pixels, or wui_tk_rgba(255, 255, 255, opacity) to scale opacity
+ * alone). radius rounds all four corners in physical pixels; values <= 0 draw sharp corners.
+ * Records nothing for a nil handle, empty dst, or zero tint alpha. Stale or unknown handles
+ * fall back to a 1x1 white texture so the draw displays tint.
+ * Errors: WUI_TK_ERR_INVALID_ARG when scene is NULL; WUI_TK_ERR_OVERFLOW when scene has
+ * overflowed; WUI_TK_ERR_OUT_OF_MEMORY when allocation fails, which marks scene overflowed. */
+WUI_TK_EXPORT wui_tk_status wui_tk_scene_add_image_px(
+    wui_tk_scene *scene, wui_tk_rect2i dst, wui_tk_image_handle image,
+    wui_tk_rect2f uv, wui_tk_color tint, int32_t radius, bool linear_filter);
 
 /* Appends a 1:1 CPU pixel image draw at pixel position pos. */
 WUI_TK_EXPORT wui_tk_status wui_tk_scene_add_cpu_image_px(

@@ -118,6 +118,12 @@ void wui_tk_gpu_set_image_resolver(
     (void)user;
 }
 
+void wui_tk_gpu_set_font_session(
+    wui_tk_gpu_context *ctx, wui_tk_font_session *fonts) {
+    (void)ctx;
+    (void)fonts;
+}
+
 wui_tk_gpu_target *wui_tk_gpu_target_create(
     wui_tk_gpu_context *ctx, const wui_tk_gpu_target_desc *desc) {
     (void)ctx;

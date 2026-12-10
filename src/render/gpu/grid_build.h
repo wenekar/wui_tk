@@ -3,6 +3,7 @@
 #ifndef WUI_TK_RENDER_GPU_GRID_BUILD_H
 #define WUI_TK_RENDER_GPU_GRID_BUILD_H
 
+#include "wui_tk/cell_font.h"
 #include "wui_tk/damage.h"
 #include "wui_tk/geom.h"
 #include "wui_tk/gpu.h"
@@ -13,8 +14,8 @@
 #include <stdint.h>
 
 #ifdef WUI_TK_ENABLE_CELL_GRID
-
 struct wui_tk_decor_cache;
+#endif
 
 #define WUI_TK_GPU_ATLAS_START_SIZE 512
 #define WUI_TK_GPU_ATLAS_MAX_SIZE 4096
@@ -36,7 +37,14 @@ enum wui_tk_gpu_glyph_mode {
     WUI_TK_GPU_MODE_COLOR = 2,
     WUI_TK_GPU_MODE_IMAGE = 3,
     WUI_TK_GPU_MODE_SUBPX = 4,
-    WUI_TK_GPU_MODE_IMAGE_LINEAR = 5
+    WUI_TK_GPU_MODE_IMAGE_LINEAR = 5,
+    /* Modes 6..9 are reserved in the Vulkan ubershader for analytic shapes and copy. */
+    WUI_TK_GPU_MODE_GPU_IMAGE = 10,
+    WUI_TK_GPU_MODE_GPU_IMAGE_LINEAR = 11,
+    WUI_TK_GPU_MODE_LINE = 12,
+    WUI_TK_GPU_MODE_TRIANGLE = 13,
+    WUI_TK_GPU_MODE_LINEAR_GRAD = 14,
+    WUI_TK_GPU_MODE_RADIAL_GRAD = 15
 };
 
 enum wui_tk_gpu_shape_mode {
@@ -155,9 +163,14 @@ struct wui_tk_gpu_build {
     struct wui_tk_gpu_image_slot *images;
     int n_images;
     int cap_images;
+    wui_tk_image_handle *gpu_images;
+    int n_gpu_images;
+    int cap_gpu_images;
     uint64_t frame;
 
+#ifdef WUI_TK_ENABLE_CELL_GRID
     struct wui_tk_decor_cache *decor;
+#endif
     wui_tk_rect2i *clips;
     uint64_t image_clock;
     int cap_clips;
@@ -165,6 +178,7 @@ struct wui_tk_gpu_build {
     bool failed;
 };
 
+#ifdef WUI_TK_ENABLE_CELL_GRID
 /* Builds frame for a canvas of size, draws it into an offscreen B8G8R8A8_UNORM image with the
  * pipelines that present grid frames, waits for the GPU, and copies the pixels to out_argb as
  * 0xAARRGGBB words, rows packed without padding. Tests compare GPU and CPU grid frames with it;
@@ -176,12 +190,20 @@ struct wui_tk_gpu_build {
 wui_tk_status wui_tk_gpu_grid_render_offscreen(
     wui_tk_gpu_context *ctx, const wui_tk_gpu_grid_frame *frame, wui_tk_vec2i size,
     uint32_t *out_argb, size_t out_bytes);
+#endif
 
 bool wui_tk_gpu_build_init(struct wui_tk_gpu_build *b);
 void wui_tk_gpu_build_release(struct wui_tk_gpu_build *b);
 
+#ifdef WUI_TK_ENABLE_CELL_GRID
 bool wui_tk_gpu_build_frame(
     struct wui_tk_gpu_build *b, const wui_tk_gpu_grid_frame *frame, wui_tk_vec2i canvas);
+#endif
+
+bool wui_tk_gpu_build_scene(
+    struct wui_tk_gpu_build *b, const wui_tk_scene *scene,
+    wui_tk_font_session *fonts, const wui_tk_grid_font *ui_font, wui_tk_vec2i canvas);
+
 void wui_tk_gpu_build_commit(struct wui_tk_gpu_build *b);
 void wui_tk_gpu_build_abort(struct wui_tk_gpu_build *b);
 
@@ -205,13 +227,28 @@ static inline void wui_tk_gpu_color(uint32_t argb, float opacity, float out[4]) 
     out[3] = ((argb >> 24) & 0xFFu) / 255.0f * opacity;
 }
 
+static inline bool wui_tk_scene_has_pixel_ops(const wui_tk_scene *scene) {
+    if (!scene || scene->op_count == 0u) {
+        return false;
+    }
+    if ((scene->scene_flags & WUI_TK_SCENE_FLAG_HAS_PIXEL_OPS) != 0u) {
+        return true;
+    }
+    for (uint32_t i = 0u; i < scene->op_count; i++) {
+        if ((scene->ops[i].flags & WUI_TK_OP_FLAG_PIXEL_COORDS) != 0u) {
+            return true;
+        }
+    }
+    return false;
+}
+
+#ifdef WUI_TK_ENABLE_CELL_GRID
 int wui_tk_gpu_pixels_rects(
     const wui_tk_framebuffer *fb, const wui_tk_damage *damage, bool whole,
     wui_tk_rect2i *rects, size_t *bytes);
 void wui_tk_gpu_pixels_pack(
     const wui_tk_framebuffer *fb, const wui_tk_rect2i *rects, int n, void *dst);
 void wui_tk_gpu_pixels_quad(wui_tk_vec2i size, struct wui_tk_gpu_glyph_inst *quad);
-
-#endif /* WUI_TK_ENABLE_CELL_GRID */
+#endif
 
 #endif /* WUI_TK_RENDER_GPU_GRID_BUILD_H */

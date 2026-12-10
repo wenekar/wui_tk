@@ -183,9 +183,10 @@ typedef struct wui_tk_vk_image_slot {
     VkSemaphore wait_semaphore;
     uint64_t wait_semaphore_value;
     bool wait_pending;
-    /* An upload or layout transition is recorded in a command buffer that has not been submitted
-     * yet; the slot state changes when the submission succeeds. */
+    /* An upload, layout transition, or timeline wait is recorded in a command buffer that has
+     * not been submitted yet; the slot state changes when the submission succeeds. */
     bool upload_recorded;
+    bool wait_recorded;
 } wui_tk_vk_image_slot;
 
 typedef struct wui_tk_vk_atlas_plane {
@@ -553,12 +554,11 @@ struct wui_tk_gpu_context {
 
     wui_tk_gpu_image_resolve_fn image_resolve_fn;
     void *image_resolve_user;
+    wui_tk_font_session *fonts;
 
     wui_tk_vk_offscreen offscreen;
 
-#ifdef WUI_TK_ENABLE_CELL_GRID
     struct wui_tk_vk_grid_state *grid;
-#endif
 };
 
 /* ---- device.c helpers ---- */
@@ -659,7 +659,16 @@ void wui_tk_vk_timing_finish_present(wui_tk_gpu_target *target, int32_t ring_idx
                                      uint64_t acquire_wait_ns);
 void wui_tk_vk_timing_stop_and_flush(wui_tk_gpu_target *target);
 
-#ifdef WUI_TK_ENABLE_CELL_GRID
+/* ---- frame.c helpers ---- */
+
+bool wui_tk_vk_flush_image_uploads(wui_tk_gpu_context *ctx, wui_tk_vk_frame_slot *slot,
+                                   VkCommandBuffer cmd);
+void wui_tk_vk_commit_image_uploads(wui_tk_gpu_context *ctx);
+void wui_tk_vk_abort_image_uploads(wui_tk_gpu_context *ctx);
+void wui_tk_vk_queue_image_wait(wui_tk_gpu_context *ctx, uint32_t idx,
+                                VkSemaphoreSubmitInfo *extra_waits, uint32_t *extra_wait_count,
+                                uint32_t max_extra_waits);
+
 /* ---- grid_frame.c helpers ---- */
 
 typedef struct wui_tk_vk_grid_stats {
@@ -677,6 +686,17 @@ typedef struct wui_tk_vk_grid_stats {
 void wui_tk_vk_grid_destroy(wui_tk_gpu_context *ctx);
 void wui_tk_vk_grid_idle(wui_tk_gpu_context *ctx);
 void wui_tk_vk_grid_last_stats(const wui_tk_gpu_context *ctx, wui_tk_vk_grid_stats *out);
-#endif
+bool wui_tk_vk_grid_begin_scene(
+    wui_tk_gpu_context *ctx, const wui_tk_scene *scene,
+    uint32_t width, uint32_t height, float dpr, VkFormat format, uint32_t slot_idx,
+    uint32_t *out_total_insts, VkSemaphoreSubmitInfo *extra_waits,
+    uint32_t *extra_wait_count, uint32_t max_extra_waits);
+bool wui_tk_vk_grid_record_uploads(
+    wui_tk_gpu_context *ctx, VkCommandBuffer cmd, uint32_t slot_idx);
+void wui_tk_vk_grid_record_draws(
+    wui_tk_gpu_context *ctx, VkCommandBuffer cmd, VkFormat format,
+    uint32_t width, uint32_t height, uint32_t slot_idx, uint32_t total_insts);
+void wui_tk_vk_grid_commit_scene(wui_tk_gpu_context *ctx);
+void wui_tk_vk_grid_abort_scene(wui_tk_gpu_context *ctx, bool uploads_recorded);
 
 #endif /* WUI_TK_RENDER_GPU_VULKAN_INTERNAL_H */

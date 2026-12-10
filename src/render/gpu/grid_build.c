@@ -3,11 +3,11 @@
 #include "render/gpu/grid_build.h"
 
 #ifdef WUI_TK_ENABLE_CELL_GRID
-
 #include "render/cpu/decor.h"
+#include "render/internal/grid_walk.h"
+#endif
 #include "font/spi/cell.h"
 #include "font/spi/text.h"
-#include "render/internal/grid_walk.h"
 #include "scene/spi/shape_math.h"
 #include "scene/spi/text_run.h"
 #include "wui_tk/str.h"
@@ -15,6 +15,7 @@
 #include "wui_tk/unicode.h"
 
 #include <limits.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -59,9 +60,11 @@ struct wui_tk_gpu_shelf {
     uint16_t x;
 };
 
+#ifdef WUI_TK_ENABLE_CELL_GRID
 static inline void opaque_color_of(uint32_t argb, float opacity, float out[4]) {
     wui_tk_gpu_color(argb | 0xFF000000u, opacity, out);
 }
+#endif
 
 static inline void white_of(float opacity, float out[4]) {
     out[0] = 1.0f;
@@ -162,6 +165,7 @@ static struct wui_tk_gpu_cmd *cmd_open(
     return c;
 }
 
+#ifdef WUI_TK_ENABLE_CELL_GRID
 static void cmd_whole_stream(
     struct wui_tk_gpu_build *b, enum wui_tk_gpu_cmd_kind kind,
     enum wui_tk_gpu_stream_id stream, wui_tk_rect2i scissor) {
@@ -177,12 +181,14 @@ static void cmd_whole_stream(
     c->start = 0u;
     c->count = n;
 }
+#endif
 
 static void begin_build(struct wui_tk_gpu_build *b) {
     for (int i = 0; i < WUI_TK_GPU_ST_COUNT; i++) {
         b->streams[i].n = 0u;
     }
     b->n_cmds = 0u;
+    b->n_gpu_images = 0;
     b->atlas.stage_used = 0u;
     b->atlas.n_uploads = 0u;
     b->atlas.full = false;
@@ -422,6 +428,7 @@ static bool atlas_add_glyph(
     return !cache || atlas_insert(&b->atlas, &e);
 }
 
+#ifdef WUI_TK_ENABLE_CELL_GRID
 static bool atlas_add_mask(
     struct wui_tk_gpu_build *b, uint64_t id, uint64_t version, enum atlas_space space,
     const uint8_t *cov, int w, int rows, int stride, struct wui_tk_gpu_atlas_entry *out) {
@@ -441,6 +448,7 @@ static bool atlas_add_mask(
     *out = e;
     return atlas_insert(&b->atlas, &e);
 }
+#endif
 
 /* Copies the bitmap of a role-based glyph from the atlas snapshot src into the staging
  * buffer. The B8G8R8A8_UNORM texture reads a 0xAARRGGBB word as [B, G, R, A] bytes, so an
@@ -493,6 +501,7 @@ static bool atlas_add_prop_glyph(
     return atlas_insert(&b->atlas, &e);
 }
 
+#ifdef WUI_TK_ENABLE_CELL_GRID
 struct grid_geometry {
     const wui_tk_grid_view *grid;
     wui_tk_font_instance *font;
@@ -828,6 +837,7 @@ static bool build_grid(struct wui_tk_gpu_build *b, const struct grid_geometry *g
     }
     return !b->failed && !b->atlas.full;
 }
+#endif /* WUI_TK_ENABLE_CELL_GRID */
 
 static void emit_solid(
     struct wui_tk_gpu_build *b, wui_tk_rect2i r, const float color[4],
@@ -1034,11 +1044,84 @@ static int image_slot(struct wui_tk_gpu_build *b, const wui_tk_image_ref *image)
     return (int)(victim - b->images);
 }
 
+static int gpu_image_ref(struct wui_tk_gpu_build *b, wui_tk_image_handle image) {
+    for (int i = 0; i < b->n_gpu_images; i++) {
+        if (b->gpu_images[i].index == image.index &&
+            b->gpu_images[i].generation == image.generation) {
+            return -(i + 1);
+        }
+    }
+    if (b->n_gpu_images >= 32767) {
+        return 0;
+    }
+    if (!wui_tk_grow_i32(&b->gpu_images, &b->cap_gpu_images, b->n_gpu_images + 1,
+                         sizeof(*b->gpu_images))) {
+        return 0;
+    }
+    int idx = b->n_gpu_images++;
+    b->gpu_images[idx] = image;
+    return -(idx + 1);
+}
+
+static uint32_t float_to_u32(float v) {
+    uint32_t bits = 0u;
+    memcpy(&bits, &v, sizeof(bits));
+    return bits;
+}
+
+static void scene_gpu_image(
+    struct wui_tk_gpu_build *b, const wui_tk_scene_op *op,
+    wui_tk_rect2i clip, wui_tk_rect2i canvas_rect) {
+    if (wui_tk_image_handle_is_nil(op->image) || op->color0.a == 0u) {
+        return;
+    }
+    wui_tk_rect2i dst = op->bounds_px;
+    if (wui_tk_rect2i_is_empty(dst)) {
+        return;
+    }
+    wui_tk_rect2i vis = wui_tk_rect2i_intersect(dst, clip);
+    wui_tk_vec2i canvas_size = { canvas_rect.width, canvas_rect.height };
+    if (!wui_tk_rect2i_clip(&vis, canvas_size)) {
+        return;
+    }
+    int img_ref = gpu_image_ref(b, op->image);
+    if (img_ref == 0) {
+        b->failed = true;
+        return;
+    }
+    wui_tk_rect2i eff_clip = wui_tk_rect2i_intersect(clip, canvas_rect);
+    wui_tk_rect2i scissor = choose_scissor(b, dst, eff_clip, canvas_rect);
+    struct wui_tk_gpu_cmd *c = cmd_open(
+        b, WUI_TK_GPU_CMD_GLYPH, WUI_TK_GPU_ST_UI, scissor, img_ref, WUI_TK_GPU_BLEND_PREMUL);
+    struct wui_tk_gpu_glyph_inst *in = push_glyph(b, WUI_TK_GPU_ST_UI);
+    if (!c || !in) {
+        return;
+    }
+    c->count++;
+    wui_tk_rect2f uv = wui_tk_rect2f_is_empty(op->uv)
+        ? wui_tk_rect2f_make(0.0f, 0.0f, 1.0f, 1.0f)
+        : op->uv;
+    int32_t r = (int32_t)op->corner_radii[0];
+    int32_t max_r = wui_tk_min_i32(dst.width, dst.height) / 2;
+    if (r > max_r) r = max_r;
+    if (r < 0) r = 0;
+
+    rect2i_to_vec4(dst, in->rect);
+    rect_to_vec4(uv.x, uv.y, uv.x + uv.width, uv.y + uv.height, in->uv);
+    wui_tk_gpu_color(wui_tk_color_to_argb32(op->color0), 1.0f, in->color);
+    in->mode = (op->flags & WUI_TK_OP_FLAG_IMAGE_LINEAR)
+        ? WUI_TK_GPU_MODE_GPU_IMAGE_LINEAR
+        : WUI_TK_GPU_MODE_GPU_IMAGE;
+    in->blend = WUI_TK_GPU_BLEND_PREMUL;
+    in->pad[0] = float_to_u32((float)r);
+    in->pad[1] = 0u;
+}
+
 static void scene_image(
     struct wui_tk_gpu_build *b, const wui_tk_scene *s, const wui_tk_scene_op *op,
     wui_tk_rect2i clip, wui_tk_rect2i canvas_rect) {
     if (!(op->flags & WUI_TK_OP_FLAG_IMAGE_CPU_PIXELS)) {
-        b->failed = true;
+        scene_gpu_image(b, op, clip, canvas_rect);
         return;
     }
     const wui_tk_image_ref *image = wui_tk_scene_op_cpu_image(s, op);
@@ -1291,16 +1374,379 @@ static void scene_rect(
     emit_solid(b, r, c, blend, scissor);
 }
 
+static void emit_triangle(
+    struct wui_tk_gpu_build *b, wui_tk_vec2f v0, wui_tk_vec2f v1, wui_tk_vec2f v2,
+    const float color[4], uint32_t blend, wui_tk_rect2i scissor) {
+    struct wui_tk_gpu_cmd *c =
+        cmd_open(b, WUI_TK_GPU_CMD_GLYPH, WUI_TK_GPU_ST_UI, scissor, 0, blend);
+    struct wui_tk_gpu_glyph_inst *in = push_glyph(b, WUI_TK_GPU_ST_UI);
+    if (!c || !in) {
+        return;
+    }
+    c->count++;
+    rect_to_vec4(v0.x, v0.y, v1.x, v1.y, in->rect);
+    rect_to_vec4(v2.x, v2.y, 0.0f, 0.0f, in->uv);
+    memcpy(in->color, color, sizeof(in->color));
+    in->mode = WUI_TK_GPU_MODE_TRIANGLE;
+    in->blend = blend;
+}
+
+static void scene_rect_f(
+    struct wui_tk_gpu_build *b, const wui_tk_scene *s, const wui_tk_scene_op *op,
+    wui_tk_rect2i clip, wui_tk_rect2i canvas_rect) {
+    wui_tk_rect2i vis = wui_tk_rect2i_intersect(op->bounds_px, clip);
+    wui_tk_vec2i canvas_size = { canvas_rect.width, canvas_rect.height };
+    if (!wui_tk_rect2i_clip(&vis, canvas_size)) {
+        return;
+    }
+    wui_tk_xform xf = (op->xform_slot < s->xform_count)
+        ? s->xforms[op->xform_slot]
+        : wui_tk_xform_identity();
+    float color[4];
+    wui_tk_gpu_color(wui_tk_color_to_argb32(op->color0), wui_tk_xform_opacity(xf), color);
+    uint32_t blend = (uint32_t)op->blend;
+    if (blend >= WUI_TK_GPU_BLEND_COUNT) {
+        blend = WUI_TK_GPU_BLEND_PREMUL;
+    }
+    if (blend != WUI_TK_GPU_BLEND_NONE && color[3] <= 0.0f) {
+        return;
+    }
+    wui_tk_rect2i eff_clip = wui_tk_rect2i_intersect(clip, canvas_rect);
+    wui_tk_rect2i scissor = choose_scissor(b, op->bounds_px, eff_clip, canvas_rect);
+    wui_tk_rect2f br = op->bounds;
+    if (xf.xy == 0.0f && xf.yx == 0.0f) {
+        wui_tk_vec2f p0 = wui_tk_xform_apply(xf, wui_tk_vec2f_make(br.x, br.y));
+        wui_tk_vec2f p1 = wui_tk_xform_apply(
+            xf, wui_tk_vec2f_make(br.x + br.width, br.y + br.height));
+        float x0 = fminf(p0.x, p1.x);
+        float y0 = fminf(p0.y, p1.y);
+        float x1 = fmaxf(p0.x, p1.x);
+        float y1 = fmaxf(p0.y, p1.y);
+        if (!(x1 > x0 && y1 > y0)) {
+            return;
+        }
+        struct wui_tk_gpu_cmd *c =
+            cmd_open(b, WUI_TK_GPU_CMD_GLYPH, WUI_TK_GPU_ST_UI, scissor, 0, blend);
+        struct wui_tk_gpu_glyph_inst *in = push_glyph(b, WUI_TK_GPU_ST_UI);
+        if (!c || !in) {
+            return;
+        }
+        c->count++;
+        rect_to_vec4(x0, y0, x1 - x0, y1 - y0, in->rect);
+        memcpy(in->color, color, sizeof(in->color));
+        in->mode = WUI_TK_GPU_MODE_SOLID;
+        in->blend = blend;
+        return;
+    }
+    wui_tk_vec2f c0 = wui_tk_xform_apply(xf, wui_tk_vec2f_make(br.x, br.y));
+    wui_tk_vec2f c1 = wui_tk_xform_apply(xf, wui_tk_vec2f_make(br.x + br.width, br.y));
+    wui_tk_vec2f c2 = wui_tk_xform_apply(xf, wui_tk_vec2f_make(br.x + br.width, br.y + br.height));
+    wui_tk_vec2f c3 = wui_tk_xform_apply(xf, wui_tk_vec2f_make(br.x, br.y + br.height));
+    emit_triangle(b, c0, c1, c2, color, blend, scissor);
+    emit_triangle(b, c0, c2, c3, color, blend, scissor);
+}
+
+static inline float poly_cross(wui_tk_vec2f a, wui_tk_vec2f b, wui_tk_vec2f c) {
+    return (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+}
+
+static inline bool point_in_ccw_tri(wui_tk_vec2f p, wui_tk_vec2f a, wui_tk_vec2f b, wui_tk_vec2f c) {
+    return poly_cross(a, b, p) >= -1e-5f &&
+           poly_cross(b, c, p) >= -1e-5f &&
+           poly_cross(c, a, p) >= -1e-5f;
+}
+
+static void emit_filled_polygon(
+    struct wui_tk_gpu_build *b, const wui_tk_vec2f *pts, int count,
+    const float color[4], uint32_t blend, wui_tk_rect2i scissor) {
+    /* Deduplicate consecutive vertices and any closing duplicate of pts[0]. */
+    wui_tk_vec2f local_clean[64];
+    wui_tk_vec2f *p = local_clean;
+    if (count > (int)(sizeof(local_clean) / sizeof(local_clean[0]))) {
+        p = (wui_tk_vec2f *)malloc((size_t)count * sizeof(*p));
+        if (!p) {
+            b->failed = true;
+            return;
+        }
+    }
+    int n = 0;
+    for (int i = 0; i < count; i++) {
+        if (n > 0 && fabsf(pts[i].x - p[n - 1].x) <= 1e-5f &&
+            fabsf(pts[i].y - p[n - 1].y) <= 1e-5f) {
+            continue;
+        }
+        p[n++] = pts[i];
+    }
+    while (n > 1 && fabsf(p[n - 1].x - p[0].x) <= 1e-5f &&
+           fabsf(p[n - 1].y - p[0].y) <= 1e-5f) {
+        n--;
+    }
+    if (n < 3) {
+        if (p != local_clean) free(p);
+        return;
+    }
+
+    float area2 = 0.0f;
+    for (int i = 0; i < n; i++) {
+        int j = (i + 1) % n;
+        area2 += p[i].x * p[j].y - p[j].x * p[i].y;
+    }
+    if (fabsf(area2) <= 1e-5f) {
+        if (p != local_clean) free(p);
+        return;
+    }
+
+    bool convex = true;
+    int sign = area2 > 0.0f ? 1 : -1;
+    for (int i = 0; i < n; i++) {
+        float cr = poly_cross(p[i], p[(i + 1) % n], p[(i + 2) % n]);
+        if (cr * (float)sign < -1e-4f) {
+            convex = false;
+            break;
+        }
+    }
+
+    if (convex) {
+        for (int i = 1; i + 1 < n && !b->failed; i++) {
+            emit_triangle(b, p[0], p[i], p[i + 1], color, blend, scissor);
+        }
+        if (p != local_clean) free(p);
+        return;
+    }
+
+    /* Ear-clipping triangulation for concave simple polygons. */
+    int local_idx[64];
+    int *idx = local_idx;
+    if (n > (int)(sizeof(local_idx) / sizeof(local_idx[0]))) {
+        idx = (int *)malloc((size_t)n * sizeof(*idx));
+        if (!idx) {
+            if (p != local_clean) free(p);
+            b->failed = true;
+            return;
+        }
+    }
+    if (area2 > 0.0f) {
+        for (int i = 0; i < n; i++) idx[i] = i;
+    } else {
+        for (int i = 0; i < n; i++) idx[i] = n - 1 - i;
+    }
+
+    int m = n;
+    while (m > 3 && !b->failed) {
+        int ear = -1;
+        for (int i = 0; i < m; i++) {
+            int i_prev = (i + m - 1) % m;
+            int i_next = (i + 1) % m;
+            wui_tk_vec2f a = p[idx[i_prev]];
+            wui_tk_vec2f v = p[idx[i]];
+            wui_tk_vec2f c = p[idx[i_next]];
+            if (poly_cross(a, v, c) <= 1e-5f) {
+                continue;
+            }
+            bool contains_other = false;
+            for (int k = 0; k < m; k++) {
+                if (k == i_prev || k == i || k == i_next) {
+                    continue;
+                }
+                wui_tk_vec2f q = p[idx[k]];
+                if ((fabsf(q.x - a.x) <= 1e-5f && fabsf(q.y - a.y) <= 1e-5f) ||
+                    (fabsf(q.x - v.x) <= 1e-5f && fabsf(q.y - v.y) <= 1e-5f) ||
+                    (fabsf(q.x - c.x) <= 1e-5f && fabsf(q.y - c.y) <= 1e-5f)) {
+                    continue;
+                }
+                if (point_in_ccw_tri(q, a, v, c)) {
+                    contains_other = true;
+                    break;
+                }
+            }
+            if (!contains_other) {
+                ear = i;
+                break;
+            }
+        }
+        if (ear < 0) {
+            /* Degenerate/collinear fallback: clip the most convex vertex to guarantee progress. */
+            float best = -1e30f;
+            ear = 0;
+            for (int i = 0; i < m; i++) {
+                float cr = poly_cross(p[idx[(i + m - 1) % m]], p[idx[i]], p[idx[(i + 1) % m]]);
+                if (cr > best) {
+                    best = cr;
+                    ear = i;
+                }
+            }
+        }
+        wui_tk_vec2f a = p[idx[(ear + m - 1) % m]];
+        wui_tk_vec2f v = p[idx[ear]];
+        wui_tk_vec2f c = p[idx[(ear + 1) % m]];
+        if (fabsf(poly_cross(a, v, c)) > 1e-5f) {
+            emit_triangle(b, a, v, c, color, blend, scissor);
+        }
+        for (int k = ear; k + 1 < m; k++) {
+            idx[k] = idx[k + 1];
+        }
+        m--;
+    }
+    if (m == 3 && !b->failed) {
+        emit_triangle(b, p[idx[0]], p[idx[1]], p[idx[2]], color, blend, scissor);
+    }
+
+    if (idx != local_idx) free(idx);
+    if (p != local_clean) free(p);
+}
+
+static void scene_path(
+    struct wui_tk_gpu_build *b, const wui_tk_scene *s, const wui_tk_scene_op *op,
+    wui_tk_rect2i clip, wui_tk_rect2i canvas_rect) {
+    if (!op->data_count || op->data_offset > s->point_count ||
+        op->data_count > s->point_count - op->data_offset) {
+        return;
+    }
+    wui_tk_rect2i vis = wui_tk_rect2i_intersect(op->bounds_px, clip);
+    wui_tk_vec2i canvas_size = { canvas_rect.width, canvas_rect.height };
+    if (!wui_tk_rect2i_clip(&vis, canvas_size)) {
+        return;
+    }
+    wui_tk_xform xf = (op->xform_slot < s->xform_count)
+        ? s->xforms[op->xform_slot]
+        : wui_tk_xform_identity();
+    float color[4];
+    wui_tk_gpu_color(wui_tk_color_to_argb32(op->color0), wui_tk_xform_opacity(xf), color);
+    uint32_t blend = (uint32_t)op->blend;
+    if (blend >= WUI_TK_GPU_BLEND_COUNT) {
+        blend = WUI_TK_GPU_BLEND_PREMUL;
+    }
+    if (blend != WUI_TK_GPU_BLEND_NONE && color[3] <= 0.0f) {
+        return;
+    }
+
+    int n = (int)op->data_count;
+    wui_tk_vec2f local_pts[64];
+    wui_tk_vec2f *pts = local_pts;
+    if (n > (int)(sizeof(local_pts) / sizeof(local_pts[0]))) {
+        pts = (wui_tk_vec2f *)malloc((size_t)n * sizeof(*pts));
+        if (!pts) {
+            b->failed = true;
+            return;
+        }
+    }
+    for (int i = 0; i < n; i++) {
+        pts[i] = wui_tk_xform_apply(xf, s->points[op->data_offset + (uint32_t)i]);
+    }
+
+    wui_tk_rect2i eff_clip = wui_tk_rect2i_intersect(clip, canvas_rect);
+    bool filled = (op->flags & WUI_TK_OP_FLAG_PATH_FILLED) != 0u;
+    if (filled) {
+        wui_tk_rect2i scissor = choose_scissor(b, op->bounds_px, eff_clip, canvas_rect);
+        emit_filled_polygon(b, pts, n, color, blend, scissor);
+    } else {
+        bool closed = (op->flags & WUI_TK_OP_FLAG_PATH_CLOSED) != 0u;
+        float half = op->stroke_width > 0.0f ? op->stroke_width * 0.5f : 0.5f;
+        float pad = ceilf(half) + 1.0f;
+        uint32_t half_bits = float_to_u32(half);
+        int segs = closed ? n : n - 1;
+        for (int i = 0; i < segs && !b->failed; i++) {
+            wui_tk_vec2f pa = pts[i];
+            wui_tk_vec2f pb = pts[(i + 1) % n];
+            float x0 = fminf(pa.x, pb.x) - pad;
+            float y0 = fminf(pa.y, pb.y) - pad;
+            float x1 = fmaxf(pa.x, pb.x) + pad;
+            float y1 = fmaxf(pa.y, pb.y) + pad;
+            wui_tk_rect2i seg_px = wui_tk_rect2i_make(
+                (int32_t)floorf(x0), (int32_t)floorf(y0),
+                (int32_t)ceilf(x1) - (int32_t)floorf(x0),
+                (int32_t)ceilf(y1) - (int32_t)floorf(y0));
+            if (wui_tk_rect2i_is_empty(wui_tk_rect2i_intersect(seg_px, eff_clip))) {
+                continue;
+            }
+            wui_tk_rect2i scissor = choose_scissor(b, seg_px, eff_clip, canvas_rect);
+            struct wui_tk_gpu_cmd *c =
+                cmd_open(b, WUI_TK_GPU_CMD_GLYPH, WUI_TK_GPU_ST_UI, scissor, 0, blend);
+            struct wui_tk_gpu_glyph_inst *in = push_glyph(b, WUI_TK_GPU_ST_UI);
+            if (!c || !in) {
+                break;
+            }
+            c->count++;
+            rect_to_vec4(x0, y0, x1 - x0, y1 - y0, in->rect);
+            rect_to_vec4(pa.x, pa.y, pb.x, pb.y, in->uv);
+            memcpy(in->color, color, sizeof(in->color));
+            in->mode = WUI_TK_GPU_MODE_LINE;
+            in->blend = blend;
+            in->pad[0] = half_bits;
+            in->pad[1] = 0u;
+        }
+    }
+
+    if (pts != local_pts) {
+        free(pts);
+    }
+}
+
+static void scene_gradient(
+    struct wui_tk_gpu_build *b, const wui_tk_scene *s, const wui_tk_scene_op *op,
+    wui_tk_rect2i clip, wui_tk_rect2i canvas_rect) {
+    wui_tk_rect2i vis = wui_tk_rect2i_intersect(op->bounds_px, clip);
+    wui_tk_vec2i canvas_size = { canvas_rect.width, canvas_rect.height };
+    if (!wui_tk_rect2i_clip(&vis, canvas_size)) {
+        return;
+    }
+    wui_tk_xform xf = (op->xform_slot < s->xform_count)
+        ? s->xforms[op->xform_slot]
+        : wui_tk_xform_identity();
+    if (xf.xy != 0.0f || xf.yx != 0.0f) {
+        b->failed = true;
+        return;
+    }
+    wui_tk_rect2f br = op->bounds;
+    wui_tk_vec2f p0 = wui_tk_xform_apply(xf, wui_tk_vec2f_make(br.x, br.y));
+    wui_tk_vec2f p1 = wui_tk_xform_apply(xf, wui_tk_vec2f_make(br.x + br.width, br.y + br.height));
+    float x0 = fminf(p0.x, p1.x);
+    float y0 = fminf(p0.y, p1.y);
+    float x1 = fmaxf(p0.x, p1.x);
+    float y1 = fmaxf(p0.y, p1.y);
+    if (!(x1 > x0 && y1 > y0)) {
+        return;
+    }
+    uint32_t blend = (uint32_t)op->blend;
+    if (blend >= WUI_TK_GPU_BLEND_COUNT) {
+        blend = WUI_TK_GPU_BLEND_PREMUL;
+    }
+    float opacity = wui_tk_xform_opacity(xf);
+    float color0[4];
+    wui_tk_gpu_color(wui_tk_color_to_argb32(op->color0), opacity, color0);
+    wui_tk_color c1 = wui_tk_color_with_alpha(op->color1, opacity);
+    wui_tk_rect2i eff_clip = wui_tk_rect2i_intersect(clip, canvas_rect);
+    wui_tk_rect2i scissor = choose_scissor(b, op->bounds_px, eff_clip, canvas_rect);
+    struct wui_tk_gpu_cmd *c =
+        cmd_open(b, WUI_TK_GPU_CMD_GLYPH, WUI_TK_GPU_ST_UI, scissor, 0, blend);
+    struct wui_tk_gpu_glyph_inst *in = push_glyph(b, WUI_TK_GPU_ST_UI);
+    if (!c || !in) {
+        return;
+    }
+    c->count++;
+    rect_to_vec4(x0, y0, x1 - x0, y1 - y0, in->rect);
+    rect_to_vec4(op->param0, op->param1, op->param2, op->param3, in->uv);
+    memcpy(in->color, color0, sizeof(in->color));
+    in->mode = (op->kind == WUI_TK_OP_RADIAL_GRADIENT)
+        ? WUI_TK_GPU_MODE_RADIAL_GRAD
+        : WUI_TK_GPU_MODE_LINEAR_GRAD;
+    in->blend = blend;
+    in->pad[0] = wui_tk_color_to_rgba32_le(c1);
+    in->pad[1] = 0u;
+}
+
 static bool build_scene(
     struct wui_tk_gpu_build *b, wui_tk_font_session *fonts, wui_tk_font_instance *ufont,
-    const wui_tk_scene *scene, wui_tk_rect2i canvas_rect, wui_tk_rect2i clip) {
+    const wui_tk_grid_font *ui_font_desc, const wui_tk_scene *scene,
+    wui_tk_rect2i canvas_rect, wui_tk_rect2i clip, bool allow_mixed_instances) {
     wui_tk_rect2i inline_stack[32];
     wui_tk_rect2i *stack = inline_stack;
     int stack_cap = (int)(sizeof(inline_stack) / sizeof(inline_stack[0]));
     int depth = 0;
+    bool ufont_resolved = (ufont != NULL);
     const wui_tk_vec2i canvas_size = { canvas_rect.width, canvas_rect.height };
 
-    if (scene->instance_count > 0u) {
+    if (!allow_mixed_instances && scene->instance_count > 0u) {
         b->failed = true;
         return false;
     }
@@ -1308,14 +1754,9 @@ static bool build_scene(
     for (uint32_t i = 0u; i < scene->op_count && !b->failed && !b->atlas.full; i++) {
         const wui_tk_scene_op *op = &scene->ops[i];
         if (!(op->flags & WUI_TK_OP_FLAG_PIXEL_COORDS)) {
-            b->failed = true;
-            break;
-        }
-        bool is_geom = (op->kind == WUI_TK_OP_PATH ||
-                        op->kind == WUI_TK_OP_LINEAR_GRADIENT ||
-                        op->kind == WUI_TK_OP_RADIAL_GRADIENT ||
-                        (op->flags & WUI_TK_OP_FLAG_RECT_F) != 0u);
-        if (is_geom) {
+            if (allow_mixed_instances) {
+                continue;
+            }
             b->failed = true;
             break;
         }
@@ -1351,6 +1792,10 @@ static bool build_scene(
             if (op_outside_clip(scene, op, clip)) {
                 break;
             }
+            if ((op->flags & WUI_TK_OP_FLAG_RECT_F) != 0u) {
+                scene_rect_f(b, scene, op, clip, canvas_rect);
+                break;
+            }
             uint32_t color = wui_tk_color_to_argb32(op->color0);
             int32_t r = (int32_t)op->corner_radii[0];
             if (r > 0) {
@@ -1383,6 +1828,17 @@ static bool build_scene(
                 scene_rect(b, op->bounds_px, clip,
                            wui_tk_color_to_argb32(op->color0) | 0xFF000000u,
                            (float)op->opacity / 255.0f, (uint32_t)op->blend, canvas_rect);
+            }
+            break;
+        case WUI_TK_OP_PATH:
+            if (!op_outside_clip(scene, op, clip)) {
+                scene_path(b, scene, op, clip, canvas_rect);
+            }
+            break;
+        case WUI_TK_OP_LINEAR_GRADIENT:
+        case WUI_TK_OP_RADIAL_GRADIENT:
+            if (!op_outside_clip(scene, op, clip)) {
+                scene_gradient(b, scene, op, clip, canvas_rect);
             }
             break;
         case WUI_TK_OP_CIRCLE: {
@@ -1433,6 +1889,10 @@ static bool build_scene(
         }
         case WUI_TK_OP_GRID_TEXT:
             if (!op_outside_clip(scene, op, clip)) {
+                if (!ufont_resolved && fonts) {
+                    ufont = wui_tk_grid_font_resolve(fonts, ui_font_desc);
+                    ufont_resolved = true;
+                }
                 scene_text(b, ufont, scene, op, clip, canvas_rect);
             }
             break;
@@ -1453,6 +1913,7 @@ static bool build_scene(
     return !b->failed && !b->atlas.full;
 }
 
+#ifdef WUI_TK_ENABLE_CELL_GRID
 static bool build_frame(
     struct wui_tk_gpu_build *b, const wui_tk_gpu_grid_frame *frame, wui_tk_vec2i canvas) {
     begin_build(b);
@@ -1472,7 +1933,8 @@ static bool build_frame(
             }
             base->start = 0u;
             base->count = 1u;
-            if (!build_scene(b, frame->fonts, geo.font, frame->behind_cells, canvas_rect, geo.rect)) {
+            if (!build_scene(b, frame->fonts, geo.font, NULL, frame->behind_cells,
+                             canvas_rect, geo.rect, false)) {
                 return false;
             }
             if (b->streams[WUI_TK_GPU_ST_BG].n > 1u) {
@@ -1489,7 +1951,8 @@ static bool build_frame(
             cmd_whole_stream(b, WUI_TK_GPU_CMD_GLYPH, WUI_TK_GPU_ST_BG, canvas_rect);
         }
         if (frame->behind_text && wui_tk_scene_is_valid(frame->behind_text) &&
-            !build_scene(b, frame->fonts, geo.font, frame->behind_text, canvas_rect, geo.rect)) {
+            !build_scene(b, frame->fonts, geo.font, NULL, frame->behind_text,
+                         canvas_rect, geo.rect, false)) {
             return false;
         }
         wui_tk_rect2i cell_scissor = wui_tk_rect2i_make(
@@ -1498,14 +1961,29 @@ static bool build_frame(
         cmd_whole_stream(b, WUI_TK_GPU_CMD_SUBPX, WUI_TK_GPU_ST_SUBPX, cell_scissor);
         cmd_whole_stream(b, WUI_TK_GPU_CMD_GLYPH, WUI_TK_GPU_ST_DECO, cell_scissor);
         if (frame->graphics && wui_tk_scene_is_valid(frame->graphics) &&
-            !build_scene(b, frame->fonts, geo.font, frame->graphics, canvas_rect, geo.rect)) {
+            !build_scene(b, frame->fonts, geo.font, NULL, frame->graphics,
+                         canvas_rect, geo.rect, false)) {
             return false;
         }
     }
     const wui_tk_scene *scene = frame->ui;
     if (scene && wui_tk_scene_is_valid(scene)) {
-        wui_tk_font_instance *ufont = wui_tk_grid_font_resolve(frame->fonts, &frame->ui_font);
-        if (!build_scene(b, frame->fonts, ufont, scene, canvas_rect, canvas_rect)) {
+        if (!build_scene(b, frame->fonts, NULL, &frame->ui_font, scene,
+                         canvas_rect, canvas_rect, false)) {
+            return false;
+        }
+    }
+    return !b->failed && !b->atlas.full;
+}
+#endif
+
+static bool build_scene_only(
+    struct wui_tk_gpu_build *b, const wui_tk_scene *scene,
+    wui_tk_font_session *fonts, const wui_tk_grid_font *ui_font, wui_tk_vec2i canvas) {
+    begin_build(b);
+    const wui_tk_rect2i canvas_rect = wui_tk_rect2i_from_pos_size(wui_tk_vec2i_splat(0), canvas);
+    if (scene && wui_tk_scene_is_valid(scene)) {
+        if (!build_scene(b, fonts, NULL, ui_font, scene, canvas_rect, canvas_rect, true)) {
             return false;
         }
     }
@@ -1519,8 +1997,12 @@ bool wui_tk_gpu_build_init(struct wui_tk_gpu_build *b) {
         b->atlas.map_cap, sizeof(*b->atlas.map));
     b->atlas.shelves = (struct wui_tk_gpu_shelf *)calloc(
         WUI_TK_GPU_SHELVES_MAX, sizeof(*b->atlas.shelves));
+#ifdef WUI_TK_ENABLE_CELL_GRID
     b->decor = wui_tk_decor_cache_create();
     return b->atlas.map && b->atlas.shelves && b->decor;
+#else
+    return b->atlas.map && b->atlas.shelves;
+#endif
 }
 
 void wui_tk_gpu_build_release(struct wui_tk_gpu_build *b) {
@@ -1533,14 +2015,18 @@ void wui_tk_gpu_build_release(struct wui_tk_gpu_build *b) {
     free(b->cmds);
     free(b->clips);
     free(b->images);
+    free(b->gpu_images);
     free(b->atlas.map);
     free(b->atlas.shelves);
     free(b->atlas.stage);
     free(b->atlas.uploads);
+#ifdef WUI_TK_ENABLE_CELL_GRID
     wui_tk_decor_cache_destroy(b->decor);
+#endif
     *b = (struct wui_tk_gpu_build){0};
 }
 
+#ifdef WUI_TK_ENABLE_CELL_GRID
 bool wui_tk_gpu_build_frame(
     struct wui_tk_gpu_build *b, const wui_tk_gpu_grid_frame *frame, wui_tk_vec2i canvas) {
     b->frame++;
@@ -1553,6 +2039,28 @@ bool wui_tk_gpu_build_frame(
         built = build_frame(b, frame, canvas);
     }
     wui_tk_glyph_cache_flush_frame(frame->fonts);
+    if (!built) {
+        wui_tk_gpu_build_abort(b);
+    }
+    return built;
+}
+#endif
+
+bool wui_tk_gpu_build_scene(
+    struct wui_tk_gpu_build *b, const wui_tk_scene *scene,
+    wui_tk_font_session *fonts, const wui_tk_grid_font *ui_font, wui_tk_vec2i canvas) {
+    b->frame++;
+    bool built = build_scene_only(b, scene, fonts, ui_font, canvas);
+    if (!built && b->atlas.full) {
+        if (b->atlas.size < WUI_TK_GPU_ATLAS_MAX_SIZE) {
+            b->atlas.size *= 2;
+        }
+        atlas_clear(&b->atlas);
+        built = build_scene_only(b, scene, fonts, ui_font, canvas);
+    }
+    if (fonts) {
+        wui_tk_glyph_cache_flush_frame(fonts);
+    }
     if (!built) {
         wui_tk_gpu_build_abort(b);
     }
@@ -1607,6 +2115,7 @@ uint32_t wui_tk_gpu_stream_blend(
     return ((const struct wui_tk_gpu_glyph_inst *)e)->blend;
 }
 
+#ifdef WUI_TK_ENABLE_CELL_GRID
 int wui_tk_gpu_pixels_rects(
     const wui_tk_framebuffer *fb, const wui_tk_damage *damage, bool whole,
     wui_tk_rect2i *rects, size_t *bytes) {
@@ -1652,5 +2161,4 @@ void wui_tk_gpu_pixels_quad(wui_tk_vec2i size, struct wui_tk_gpu_glyph_inst *qua
     rect_to_vec4(0.0f, 0.0f, (float)size.x, (float)size.y, quad->uv);
     white_of(1.0f, quad->color);
 }
-
 #endif /* WUI_TK_ENABLE_CELL_GRID */

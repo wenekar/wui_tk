@@ -71,6 +71,7 @@ static wui_tk_image_handle renderer_image_resolve(void *user, wui_tk_image_handl
 static void renderer_attach_gpu(wui_tk_renderer *r) {
     if (r->gpu) {
         wui_tk_gpu_set_image_resolver(r->gpu, renderer_image_resolve, r);
+        wui_tk_gpu_set_font_session(r->gpu, r->fonts);
         r->images_need_gpu = wui_tk_slot_pool_count(&r->images) > 0u;
     }
 }

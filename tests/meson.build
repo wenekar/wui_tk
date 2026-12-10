@@ -457,6 +457,24 @@ if has_cpu_render
     test('wui_tk_render_text_run_alloc', test_render_text_run_alloc, env: render_test_env)
 endif
 
+test_render_pixel_scene_gpu = executable(
+    'wui_tk_test_render_pixel_scene_gpu',
+    files('render/pixel_scene_gpu_test.c'),
+    c_args: test_assert_args,
+    include_directories: src_inc,
+    dependencies: [wui_tk_render_dep, m_dep] + (has_vulkan ? vulkan_headers : []),
+    override_options: ['werror=true'],
+)
+foreach pixel_case : ['pixel-ops-offscreen', 'gpu-images', 'external-vk-image', 'paths-and-rect-f', 'vvl-steady-state']
+    test(
+        'wui_tk_render_pixel_scene_gpu_' + pixel_case.replace('-', '_'),
+        test_render_pixel_scene_gpu,
+        args: [pixel_case],
+        env: render_test_env,
+        timeout: 60,
+    )
+endforeach
+
 if has_vulkan
     test_vk_present_policy = executable(
         'wui_tk_test_vk_present_policy',
@@ -503,6 +521,16 @@ if has_vulkan and has_yasl and system == 'linux'
         override_options: ['werror=true'],
     )
     test('wui_tk_vk_present_live', test_vk_present_live, env: render_test_env, timeout: 60)
+
+    test_vk_pixel_capture_live = executable(
+        'wui_tk_test_vk_pixel_capture_live',
+        files('render/vk_pixel_capture_live_test.c'),
+        c_args: test_assert_args,
+        include_directories: src_inc,
+        dependencies: [wui_tk_render_dep, yasl_dep, thread_dep] + vulkan_headers,
+        override_options: ['werror=true'],
+    )
+    test('wui_tk_vk_pixel_capture_live', test_vk_pixel_capture_live, env: render_test_env, timeout: 60)
 endif
 
 if host_machine.system() == 'darwin'

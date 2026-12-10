@@ -15,6 +15,8 @@
  *                     3-pass color-write-mask subpixel text when dualSrcBlend is unavailable.
  */
 
+layout(constant_id = 0) const uint uOutputSrgbEncode = 0u;
+
 layout(push_constant) uniform PushConstants {
     vec2 inv_viewport_size;
     uint channel;
@@ -27,6 +29,8 @@ layout(location = 0) in vec2 in_uv;
 layout(location = 1) flat in vec4 in_geom;
 layout(location = 2) flat in vec4 in_color;
 layout(location = 3) flat in uvec4 in_meta;
+layout(location = 4) in vec2 in_local;
+layout(location = 5) flat in vec2 in_size;
 
 #if defined(DUAL_SRC_BLEND) && DUAL_SRC_BLEND != 0
 layout(location = 0, index = 0) out vec4 out_color;
@@ -35,22 +39,43 @@ layout(location = 0, index = 1) out vec4 out_mask;
 layout(location = 0) out vec4 out_color;
 #endif
 
-#define MODE_SOLID        0u
-#define MODE_ALPHA        1u
-#define MODE_COLOR        2u
-#define MODE_IMAGE        3u
-#define MODE_SUBPX        4u
-#define MODE_IMAGE_LINEAR 5u
-#define MODE_SHAPE_RRECT  6u
-#define MODE_SHAPE_CIRCLE 7u
-#define MODE_SHAPE_SHADOW 8u
-#define MODE_COPY         9u
+#define MODE_SOLID            0u
+#define MODE_ALPHA            1u
+#define MODE_COLOR            2u
+#define MODE_IMAGE            3u
+#define MODE_SUBPX            4u
+#define MODE_IMAGE_LINEAR     5u
+#define MODE_SHAPE_RRECT      6u
+#define MODE_SHAPE_CIRCLE     7u
+#define MODE_SHAPE_SHADOW     8u
+#define MODE_COPY             9u
+#define MODE_GPU_IMAGE        10u
+#define MODE_GPU_IMAGE_LINEAR 11u
+#define MODE_LINE             12u
+#define MODE_TRIANGLE         13u
+#define MODE_LINEAR_GRAD      14u
+#define MODE_RADIAL_GRAD      15u
 
 #define BLEND_PREMUL   0u
 #define BLEND_ALPHA    1u
 #define BLEND_ADDITIVE 2u
 #define BLEND_MULTIPLY 3u
 #define BLEND_NONE     4u
+
+float srgb_channel_to_linear(float c)
+{
+    return (c <= 0.04045) ? (c / 12.92) : pow((c + 0.055) / 1.055, 2.4);
+}
+
+vec3 maybe_srgb_encode(vec3 rgb)
+{
+    if (uOutputSrgbEncode == 0u)
+        return rgb;
+    return vec3(
+        srgb_channel_to_linear(rgb.r),
+        srgb_channel_to_linear(rgb.g),
+        srgb_channel_to_linear(rgb.b));
+}
 
 /* Shape and Gaussian shadow coverage math matching src/scene/spi/shape_math.h. */
 
@@ -222,20 +247,22 @@ void main()
     uint mode = in_meta.x;
 
 #if defined(UBER_FAST_PREMUL) && UBER_FAST_PREMUL != 0
-    if (mode == MODE_SOLID) {
-        out_color = vec4(in_color.rgb * in_color.a, in_color.a);
+    if (mode == MODE_SOLID || mode == MODE_TRIANGLE) {
+        vec3 rgb = maybe_srgb_encode(in_color.rgb);
+        out_color = vec4(rgb * in_color.a, in_color.a);
         return;
     }
 
     if (mode == MODE_COPY) {
-        out_color = texelFetch(tex, ivec2(in_uv), 0);
+        vec4 px = texelFetch(tex, ivec2(in_uv), 0);
+        out_color = vec4(maybe_srgb_encode(px.rgb), px.a);
         return;
     }
 
     if (in_color.a <= 0.0)
         discard;
 
-    if (mode >= MODE_SHAPE_RRECT) {
+    if (mode >= MODE_SHAPE_RRECT && mode <= MODE_SHAPE_SHADOW) {
         vec2 p = floor(in_uv);
         float radius = uintBitsToFloat(in_meta.w);
         float cov;
@@ -250,7 +277,7 @@ void main()
         if (cov <= 0.0)
             discard;
         float a = in_color.a * cov;
-        out_color = vec4(in_color.rgb * a, a);
+        out_color = vec4(maybe_srgb_encode(in_color.rgb) * a, a);
         return;
     }
 
@@ -259,7 +286,12 @@ void main()
         float a = t.a * in_color.a;
         if (a <= 0.0)
             discard;
-        out_color = vec4(t.rgb * in_color.rgb * in_color.a, a);
+        vec3 rgb = t.rgb * in_color.rgb * in_color.a;
+        if (uOutputSrgbEncode != 0u) {
+            vec3 straight = rgb / a;
+            rgb = maybe_srgb_encode(straight) * a;
+        }
+        out_color = vec4(rgb, a);
         return;
     }
 
@@ -268,19 +300,25 @@ void main()
         float a = t.a * in_color.a;
         if (a <= 0.0)
             discard;
-        out_color = t * in_color.a;
+        vec3 rgb = t.rgb * in_color.a;
+        if (uOutputSrgbEncode != 0u) {
+            vec3 straight = rgb / a;
+            rgb = maybe_srgb_encode(straight) * a;
+        }
+        out_color = vec4(rgb, a);
         return;
     }
 
     float a = in_color.a * t.a;
     if (a <= 0.0)
         discard;
-    out_color = vec4(in_color.rgb * a, a);
+    out_color = vec4(maybe_srgb_encode(in_color.rgb) * a, a);
 #else
     uint blend = in_meta.y;
 
     if (mode == MODE_COPY) {
         vec4 px = texelFetch(tex, ivec2(in_uv), 0);
+        px.rgb = maybe_srgb_encode(px.rgb);
 #if defined(DUAL_SRC_BLEND) && DUAL_SRC_BLEND != 0
         out_color = px;
         out_mask = vec4(1.0);
@@ -290,16 +328,92 @@ void main()
         return;
     }
 
-    if (mode == MODE_SOLID) {
+    if (mode == MODE_SOLID || mode == MODE_TRIANGLE) {
         float dim = (blend == BLEND_NONE) ? 1.0 : in_color.a;
-        emit_blended(vec4(in_color.rgb * dim, in_color.a), blend);
+        emit_blended(vec4(maybe_srgb_encode(in_color.rgb) * dim, in_color.a), blend);
         return;
     }
 
-    if (in_color.a <= 0.0)
+    if (mode == MODE_LINEAR_GRAD || mode == MODE_RADIAL_GRAD) {
+        float t;
+        if (mode == MODE_RADIAL_GRAD) {
+            float radius = in_geom.z;
+            t = radius > 0.0 ? length(in_uv - in_geom.xy) / radius : 1.0;
+        } else {
+            vec2 v = in_geom.zw - in_geom.xy;
+            float len2 = dot(v, v);
+            t = len2 > 0.0 ? dot(in_uv - in_geom.xy, v) / len2 : 0.0;
+        }
+        t = clamp(t, 0.0, 1.0);
+        vec4 c1 = unpackUnorm4x8(in_meta.z);
+        vec4 g = mix(in_color, c1, t);
+        if (blend != BLEND_NONE && g.a <= 0.0)
+            discard;
+        float dim = (blend == BLEND_NONE) ? 1.0 : g.a;
+        emit_blended(vec4(maybe_srgb_encode(g.rgb) * dim, g.a), blend);
+        return;
+    }
+
+    if (in_color.a <= 0.0 && blend != BLEND_NONE)
         discard;
 
-    if (mode >= MODE_SHAPE_RRECT) {
+    if (mode == MODE_LINE) {
+        float half_w = uintBitsToFloat(in_meta.z);
+        vec2 pa = in_uv - in_geom.xy;
+        vec2 ba = in_geom.zw - in_geom.xy;
+        float denom = dot(ba, ba);
+        float h = (denom > 1e-6) ? clamp(dot(pa, ba) / denom, 0.0, 1.0) : 0.0;
+        float dist = length(pa - ba * h);
+        float cov = clamp(half_w + 0.5 - dist, 0.0, 1.0);
+        if (cov <= 0.0)
+            discard;
+        float a = in_color.a * cov;
+        if (blend != BLEND_NONE && a <= 0.0)
+            discard;
+        float dim = (blend == BLEND_NONE) ? 1.0 : a;
+        emit_blended(vec4(maybe_srgb_encode(in_color.rgb) * dim, a), blend);
+        return;
+    }
+
+    if (mode == MODE_GPU_IMAGE || mode == MODE_GPU_IMAGE_LINEAR) {
+        float cov = 1.0;
+        float radius = uintBitsToFloat(in_meta.z);
+        if (radius > 0.0) {
+            vec2 p = floor(in_local);
+            vec2 first = vec2(radius);
+            vec2 last = in_size - vec2(radius + 1.0);
+            vec2 d = p - clamp(p, min(first, last), max(first, last));
+            cov = (d.x == 0.0 || d.y == 0.0)
+                ? 1.0
+                : float(shape_corner_cov(d.x, d.y, radius)) / 255.0;
+            if (cov <= 0.0)
+                discard;
+        }
+        ivec2 tex_sz = max(textureSize(tex, 0), ivec2(1));
+        vec2 tex_sz_f = vec2(tex_sz);
+        ivec2 lo = clamp(ivec2(floor(in_geom.xy * tex_sz_f)), ivec2(0), tex_sz - ivec2(1));
+        ivec2 hi = clamp(ivec2(ceil(in_geom.zw * tex_sz_f)) - ivec2(1), lo, tex_sz - ivec2(1));
+        vec4 t;
+        if (mode == MODE_GPU_IMAGE) {
+            t = texel_in(ivec2(floor(in_uv * tex_sz_f)), lo, hi);
+        } else {
+            vec2 p = clamp(in_uv * tex_sz_f - 0.5, vec2(lo), vec2(hi));
+            vec2 f = fract(p);
+            ivec2 i = ivec2(floor(p));
+            vec4 top = mix(texel_in(i, lo, hi), texel_in(i + ivec2(1, 0), lo, hi), f.x);
+            vec4 bot = mix(texel_in(i + ivec2(0, 1), lo, hi), texel_in(i + ivec2(1, 1), lo, hi), f.x);
+            t = mix(top, bot, f.y);
+        }
+        float a = t.a * in_color.a * cov;
+        if (a <= 0.0)
+            discard;
+        vec3 rgb = maybe_srgb_encode(t.rgb * in_color.rgb);
+        float dim_a = (blend == BLEND_NONE) ? 1.0 : a;
+        emit_blended(vec4(rgb * dim_a, a), blend);
+        return;
+    }
+
+    if (mode >= MODE_SHAPE_RRECT && mode <= MODE_SHAPE_SHADOW) {
         vec2 p = floor(in_uv);
         float radius = uintBitsToFloat(in_meta.w);
         float cov;
@@ -316,7 +430,7 @@ void main()
         if (cov <= 0.0)
             discard;
         float a = in_color.a * cov;
-        emit_blended(vec4(in_color.rgb * a, a), blend);
+        emit_blended(vec4(maybe_srgb_encode(in_color.rgb) * a, a), blend);
         return;
     }
 
@@ -327,7 +441,12 @@ void main()
         float a = t.a * in_color.a;
         if (a <= 0.0)
             discard;
-        emit_blended(vec4(t.rgb * in_color.rgb * dim, a), blend);
+        vec3 rgb = t.rgb * in_color.rgb * dim;
+        if (uOutputSrgbEncode != 0u) {
+            vec3 straight = rgb / a;
+            rgb = maybe_srgb_encode(straight) * a;
+        }
+        emit_blended(vec4(rgb, a), blend);
         return;
     }
 
@@ -336,7 +455,12 @@ void main()
         float a = t.a * in_color.a;
         if (a <= 0.0)
             discard;
-        emit_blended(t * dim, blend);
+        vec3 rgb = t.rgb * dim;
+        if (uOutputSrgbEncode != 0u) {
+            vec3 straight = rgb / a;
+            rgb = maybe_srgb_encode(straight) * a;
+        }
+        emit_blended(vec4(rgb, a), blend);
         return;
     }
 
@@ -344,22 +468,23 @@ void main()
         float a = in_color.a * t.a;
         if (a <= 0.0)
             discard;
-        emit_blended(vec4(in_color.rgb * a, a), blend);
+        emit_blended(vec4(maybe_srgb_encode(in_color.rgb) * a, a), blend);
         return;
     }
 
     /* MODE_SUBPX: per-channel LCD coverage. */
+    vec3 fg_rgb = maybe_srgb_encode(in_color.rgb);
 #if defined(DUAL_SRC_BLEND) && DUAL_SRC_BLEND != 0
     vec3 mask_rgb = in_color.a * t.rgb;
     if (max(mask_rgb.r, max(mask_rgb.g, mask_rgb.b)) <= 0.0)
         discard;
-    out_color = vec4(in_color.rgb * mask_rgb, 0.0);
+    out_color = vec4(fg_rgb * mask_rgb, 0.0);
     out_mask = vec4(mask_rgb, 0.0);
 #else
     float a = in_color.a * t[push.channel];
     if (a <= 0.0)
         discard;
-    out_color = vec4(in_color.rgb * a, a);
+    out_color = vec4(fg_rgb * a, a);
 #endif
 #endif
 }

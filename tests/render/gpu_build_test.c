@@ -68,10 +68,24 @@ static void test_scene_kinds_build(wui_tk_font_session *fonts) {
     puts("PASS: a GPU grid frame with text, shadow, and image builds");
 }
 
-static void test_float_rect_still_fails(wui_tk_font_session *fonts) {
+static void test_float_rect_paths_and_gpu_images_build(wui_tk_font_session *fonts) {
     wui_tk_scene scene = {0};
+    wui_tk_scene_style st = {
+        .color = wui_tk_rgba(240, 120, 40, 255),
+        .blend = WUI_TK_BLEND_ALPHA,
+    };
     assert(wui_tk_scene_add_rect_f_px(
-               &scene, wui_tk_rect2f_make(4.0f, 4.0f, 10.0f, 10.0f), NULL) == WUI_TK_OK);
+               &scene, wui_tk_rect2f_make(4.5f, 4.5f, 10.5f, 10.5f), &st) == WUI_TK_OK);
+    const wui_tk_vec2f poly[5] = {
+        { 20.0f, 10.0f }, { 30.0f, 10.0f }, { 30.0f, 20.0f }, { 25.0f, 28.0f }, { 20.0f, 20.0f },
+    };
+    assert(wui_tk_scene_add_path_px(&scene, poly, 5u, true, true, 1.0f, &st) == WUI_TK_OK);
+    assert(wui_tk_scene_add_path_px(&scene, poly, 5u, false, false, 2.0f, &st) == WUI_TK_OK);
+    wui_tk_image_handle fake_gpu_img = { .index = 3u, .generation = 1u };
+    assert(wui_tk_scene_add_image_px(
+               &scene, wui_tk_rect2i_make(40, 10, 24, 24), fake_gpu_img,
+               wui_tk_rect2f_make(0.25f, 0.25f, 0.5f, 0.5f),
+               wui_tk_rgba(255, 255, 255, 200), 6, true) == WUI_TK_OK);
 
     struct wui_tk_gpu_build b = {0};
     assert(wui_tk_gpu_build_init(&b));
@@ -80,10 +94,30 @@ static void test_float_rect_still_fails(wui_tk_font_session *fonts) {
         .ui = &scene,
         .ui_font = {0},
     };
+    assert(wui_tk_gpu_build_frame(&b, &frame, wui_tk_vec2i_make(CANVAS_W, CANVAS_H)));
+    assert(b.n_gpu_images == 1);
+    assert(b.gpu_images[0].index == 3u && b.gpu_images[0].generation == 1u);
+    assert(b.streams[WUI_TK_GPU_ST_UI].n >= 1u + 3u + 4u + 1u);
+    wui_tk_gpu_build_commit(&b);
+
+    /* Rotated gradient still falls back cleanly from GPU build. */
+    wui_tk_scene grad_rot = {0};
+    wui_tk_scene_style rot = {
+        .color = wui_tk_rgba(255, 255, 255, 255),
+        .blend = WUI_TK_BLEND_ALPHA,
+        .xform = { .xx = 0.0f, .xy = 0.5f, .yx = -0.5f, .yy = 0.0f },
+    };
+    assert(wui_tk_scene_add_linear_gradient_px(
+               &grad_rot, wui_tk_rect2f_make(4.0f, 4.0f, 16.0f, 16.0f),
+               wui_tk_vec2f_make(4.0f, 4.0f), wui_tk_vec2f_make(20.0f, 4.0f),
+               wui_tk_rgba(255, 0, 0, 255), wui_tk_rgba(0, 0, 255, 255), &rot) == WUI_TK_OK);
+    frame.ui = &grad_rot;
     assert(!wui_tk_gpu_build_frame(&b, &frame, wui_tk_vec2i_make(CANVAS_W, CANVAS_H)));
+
     wui_tk_gpu_build_release(&b);
+    wui_tk_scene_destroy(&grad_rot);
     wui_tk_scene_destroy(&scene);
-    puts("PASS: float rect falls back cleanly from GPU grid build");
+    puts("PASS: float rect, paths, and GPU images build; rotated gradient falls back cleanly");
 }
 
 static void test_text_rows(wui_tk_font_session *fonts) {
@@ -152,7 +186,7 @@ int main(void) {
     assert(wui_tk_cell_font_init(fonts));
     assert(wui_tk_font_instance_default(fonts) != NULL);
     test_scene_kinds_build(fonts);
-    test_float_rect_still_fails(fonts);
+    test_float_rect_paths_and_gpu_images_build(fonts);
     test_text_rows(fonts);
     test_pixels_rects_and_pack();
     wui_tk_font_done_session(fonts);
