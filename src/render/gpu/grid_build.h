@@ -172,8 +172,14 @@ struct wui_tk_gpu_build {
     struct wui_tk_decor_cache *decor;
 #endif
     wui_tk_rect2i *clips;
+    wui_tk_vec2f *path_pts;
+    wui_tk_vec2f *poly_pts;
+    int *poly_idx;
     uint64_t image_clock;
     int cap_clips;
+    int cap_path_pts;
+    int cap_poly_pts;
+    int cap_poly_idx;
     bool cache_shape_masks;
     bool failed;
 };
@@ -233,6 +239,9 @@ static inline bool wui_tk_scene_has_pixel_ops(const wui_tk_scene *scene) {
     }
     if ((scene->scene_flags & WUI_TK_SCENE_FLAG_HAS_PIXEL_OPS) != 0u) {
         return true;
+    }
+    if ((scene->scene_flags & WUI_TK_SCENE_FLAG_PIXEL_OPS_KNOWN) != 0u) {
+        return false;
     }
     for (uint32_t i = 0u; i < scene->op_count; i++) {
         if ((scene->ops[i].flags & WUI_TK_OP_FLAG_PIXEL_COORDS) != 0u) {

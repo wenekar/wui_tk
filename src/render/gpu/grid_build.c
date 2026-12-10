@@ -1463,11 +1463,11 @@ static void emit_filled_polygon(
     wui_tk_vec2f local_clean[64];
     wui_tk_vec2f *p = local_clean;
     if (count > (int)(sizeof(local_clean) / sizeof(local_clean[0]))) {
-        p = (wui_tk_vec2f *)malloc((size_t)count * sizeof(*p));
-        if (!p) {
+        if (!wui_tk_grow_i32(&b->poly_pts, &b->cap_poly_pts, count, sizeof(*b->poly_pts))) {
             b->failed = true;
             return;
         }
+        p = b->poly_pts;
     }
     int n = 0;
     for (int i = 0; i < count; i++) {
@@ -1482,7 +1482,6 @@ static void emit_filled_polygon(
         n--;
     }
     if (n < 3) {
-        if (p != local_clean) free(p);
         return;
     }
 
@@ -1492,7 +1491,6 @@ static void emit_filled_polygon(
         area2 += p[i].x * p[j].y - p[j].x * p[i].y;
     }
     if (fabsf(area2) <= 1e-5f) {
-        if (p != local_clean) free(p);
         return;
     }
 
@@ -1510,7 +1508,6 @@ static void emit_filled_polygon(
         for (int i = 1; i + 1 < n && !b->failed; i++) {
             emit_triangle(b, p[0], p[i], p[i + 1], color, blend, scissor);
         }
-        if (p != local_clean) free(p);
         return;
     }
 
@@ -1518,12 +1515,11 @@ static void emit_filled_polygon(
     int local_idx[64];
     int *idx = local_idx;
     if (n > (int)(sizeof(local_idx) / sizeof(local_idx[0]))) {
-        idx = (int *)malloc((size_t)n * sizeof(*idx));
-        if (!idx) {
-            if (p != local_clean) free(p);
+        if (!wui_tk_grow_i32(&b->poly_idx, &b->cap_poly_idx, n, sizeof(*b->poly_idx))) {
             b->failed = true;
             return;
         }
+        idx = b->poly_idx;
     }
     if (area2 > 0.0f) {
         for (int i = 0; i < n; i++) idx[i] = i;
@@ -1590,9 +1586,6 @@ static void emit_filled_polygon(
     if (m == 3 && !b->failed) {
         emit_triangle(b, p[idx[0]], p[idx[1]], p[idx[2]], color, blend, scissor);
     }
-
-    if (idx != local_idx) free(idx);
-    if (p != local_clean) free(p);
 }
 
 static void scene_path(
@@ -1624,11 +1617,11 @@ static void scene_path(
     wui_tk_vec2f local_pts[64];
     wui_tk_vec2f *pts = local_pts;
     if (n > (int)(sizeof(local_pts) / sizeof(local_pts[0]))) {
-        pts = (wui_tk_vec2f *)malloc((size_t)n * sizeof(*pts));
-        if (!pts) {
+        if (!wui_tk_grow_i32(&b->path_pts, &b->cap_path_pts, n, sizeof(*b->path_pts))) {
             b->failed = true;
             return;
         }
+        pts = b->path_pts;
     }
     for (int i = 0; i < n; i++) {
         pts[i] = wui_tk_xform_apply(xf, s->points[op->data_offset + (uint32_t)i]);
@@ -1675,10 +1668,6 @@ static void scene_path(
             in->pad[0] = half_bits;
             in->pad[1] = 0u;
         }
-    }
-
-    if (pts != local_pts) {
-        free(pts);
     }
 }
 
@@ -2014,6 +2003,9 @@ void wui_tk_gpu_build_release(struct wui_tk_gpu_build *b) {
     }
     free(b->cmds);
     free(b->clips);
+    free(b->path_pts);
+    free(b->poly_pts);
+    free(b->poly_idx);
     free(b->images);
     free(b->gpu_images);
     free(b->atlas.map);

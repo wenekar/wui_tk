@@ -100,6 +100,7 @@ static bool rect_has_bright_pixel(
     return false;
 }
 
+#if defined(WUI_TK_ENABLE_VULKAN) || defined(WUI_TK_ENABLE_CPU_RENDER)
 static void assert_buffers_close(
     const uint8_t *a, const uint8_t *b, uint32_t w, uint32_t h,
     int max_channel_tol, uint32_t max_diff_pixels, const char *label) {
@@ -135,6 +136,7 @@ static void assert_buffers_close(
         assert(false);
     }
 }
+#endif
 
 #ifdef WUI_TK_ENABLE_CPU_RENDER
 static void render_cpu_rgba(
@@ -540,6 +542,31 @@ static int case_external_vk_image(void) {
     assert(!wui_tk_image_handle_is_nil(handle));
     assert(wui_tk_gpu_is_image_valid(ctx, handle));
 
+    /* Register a SECOND unreferenced external image whose producer timeline semaphore has NOT
+     * been signaled yet. Rendering a frame that does not sample it must NOT transition its
+     * layout prematurely or trigger any SyncVal hazard. */
+    wui_tk_vk_image_slot ext_unref = {0};
+    assert(wui_tk_vk_create_image_2d(
+        ctx, 4u, 4u, VK_FORMAT_R8G8B8A8_UNORM,
+        VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, &ext_unref));
+    VkSemaphore unref_sem = VK_NULL_HANDLE;
+    assert(ctx->vk.CreateSemaphore(ctx->device, &sinfo, NULL, &unref_sem) == VK_SUCCESS);
+    wui_tk_external_image_desc unref_desc = {
+        .image = (void *)ext_unref.image,
+        .view = (void *)ext_unref.view,
+        .layout = (uint32_t)VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        .format = (uint32_t)VK_FORMAT_R8G8B8A8_UNORM,
+        .width = 4u,
+        .height = 4u,
+        .wait = (void *)unref_sem,
+        .wait_value = 1u,
+    };
+    wui_tk_image_handle unref_handle = wui_tk_gpu_register_external(ctx, &unref_desc);
+    assert(!wui_tk_image_handle_is_nil(unref_handle));
+    uint32_t unref_idx = wui_tk_slot_pool_lookup(
+        &ctx->image_pool, wui_tk_slot_handle_from_image(unref_handle));
+    assert(unref_idx != 0u);
+
     wui_tk_scene scene = {0};
     assert(wui_tk_scene_reset(&scene, wui_tk_rect2f_make(0.0f, 0.0f, (float)W, (float)H)) == WUI_TK_OK);
     /* Full monitor frame with rounded corners at (8, 8, 40, 40). */
@@ -557,26 +584,89 @@ static int case_external_vk_image(void) {
     const wui_tk_color clear = wui_tk_rgb(12, 14, 18);
     assert(wui_tk_gpu_render_offscreen(ctx, &scene, W, H, 1.0f, clear, gpu, BYTES) == WUI_TK_OK);
 
+    /* Unreferenced external image must remain untouched in TRANSFER_DST_OPTIMAL with wait pending. */
+    assert(ctx->image_slots[unref_idx].layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    assert(ctx->image_slots[unref_idx].wait_pending);
+
     assert_rgba_near(gpu, W, 8u, 8u, 12, 14, 18, 255, 1, "ext rounded corner");
     assert_rgba_near(gpu, W, 18u, 28u, 240, 80, 30, 255, 1, "ext left half orange");
     assert_rgba_near(gpu, W, 38u, 28u, 40, 180, 240, 255, 1, "ext right half blue");
     assert_rgba_near(gpu, W, 72u, 28u, 40, 180, 240, 255, 1, "ext cropped right half");
 
-    /* Render a second frame (wait semaphore must not stall or double-wait, layout already transitioned). */
+    /* Now produce ext_unref (solid magenta) and signal unref_sem=1, then sample it. */
+    uint8_t mag_px[4 * 4 * 4];
+    for (int i = 0; i < 16; i++) {
+        mag_px[i * 4 + 0] = 220u;
+        mag_px[i * 4 + 1] = 40u;
+        mag_px[i * 4 + 2] = 200u;
+        mag_px[i * 4 + 3] = 255u;
+    }
+    wui_tk_vk_buffer stage2 = {0};
+    assert(wui_tk_vk_buffer_ensure_staging(ctx, &stage2, sizeof(mag_px)));
+    memcpy(stage2.mapped, mag_px, sizeof(mag_px));
+    VkCommandBuffer cmd2 = VK_NULL_HANDLE;
+    assert(ctx->vk.AllocateCommandBuffers(ctx->device, &cbinfo, &cmd2) == VK_SUCCESS);
+    assert(ctx->vk.BeginCommandBuffer(cmd2, &binfo) == VK_SUCCESS);
+    wui_tk_vk_record_image_barrier(
+        ctx, cmd2, ext_unref.image,
+        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+        VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    VkBufferImageCopy copy2 = {
+        .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u },
+        .imageExtent = { 4u, 4u, 1u },
+    };
+    ctx->vk.CmdCopyBufferToImage(
+        cmd2, stage2.buffer, ext_unref.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &copy2);
+    assert(ctx->vk.EndCommandBuffer(cmd2) == VK_SUCCESS);
+    VkCommandBufferSubmitInfo csub2 = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+        .commandBuffer = cmd2,
+    };
+    VkSemaphoreSubmitInfo ssig2 = {
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+        .semaphore = unref_sem,
+        .value = 1u,
+        .stageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+    };
+    VkSubmitInfo2 sub2 = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+        .commandBufferInfoCount = 1u,
+        .pCommandBufferInfos = &csub2,
+        .signalSemaphoreInfoCount = 1u,
+        .pSignalSemaphoreInfos = &ssig2,
+    };
+    assert(ctx->vk.QueueSubmit2(ctx->graphics_queue, 1u, &sub2, VK_NULL_HANDLE) == VK_SUCCESS);
+
+    /* Sample ext_unref via logical instance AND pixel-space op to verify both paths order the
+     * semaphore wait before the layout transition. */
+    assert(wui_tk_scene_add_image_px(
+               &scene, wui_tk_rect2i_make(8, 56, 32, 32), unref_handle,
+               (wui_tk_rect2f){0}, wui_tk_rgb(255, 255, 255), 0, false) == WUI_TK_OK);
     assert(wui_tk_gpu_render_offscreen(ctx, &scene, W, H, 1.0f, clear, gpu, BYTES) == WUI_TK_OK);
-    assert_rgba_near(gpu, W, 18u, 28u, 240, 80, 30, 255, 1, "ext frame 2 orange");
+    assert(ctx->image_slots[unref_idx].layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    assert(!ctx->image_slots[unref_idx].wait_pending);
+    assert_rgba_near(gpu, W, 24u, 72u, 220, 40, 200, 255, 1, "deferred ext magenta");
+
+    /* Render another frame (wait semaphores must not stall or double-wait, layouts already transitioned). */
+    assert(wui_tk_gpu_render_offscreen(ctx, &scene, W, H, 1.0f, clear, gpu, BYTES) == WUI_TK_OK);
+    assert_rgba_near(gpu, W, 18u, 28u, 240, 80, 30, 255, 1, "ext frame 3 orange");
 
     /* Retire and wait before freeing external resources (per wui_tk_gpu_register_external contract). */
     wui_tk_gpu_retire_image(ctx, handle);
+    wui_tk_gpu_retire_image(ctx, unref_handle);
     uint64_t retire_serial = wui_tk_gpu_submitted_serial(ctx);
     assert(wui_tk_gpu_wait_serial(ctx, retire_serial, UINT64_MAX));
     wui_tk_gpu_collect_retirements(ctx);
 
-    /* Stale handle renders white fallback cleanly after external image is destroyed. */
+    /* Stale handle renders white fallback cleanly after external images are destroyed. */
     ctx->vk.DestroyCommandPool(ctx->device, pool, NULL);
     ctx->vk.DestroySemaphore(ctx->device, ext_sem, NULL);
+    ctx->vk.DestroySemaphore(ctx->device, unref_sem, NULL);
     wui_tk_vk_buffer_destroy(ctx, &stage);
+    wui_tk_vk_buffer_destroy(ctx, &stage2);
     wui_tk_vk_destroy_image_slot(ctx, &ext);
+    wui_tk_vk_destroy_image_slot(ctx, &ext_unref);
 
     assert(wui_tk_gpu_render_offscreen(ctx, &scene, W, H, 1.0f, clear, gpu, BYTES) == WUI_TK_OK);
     assert_rgba_near(gpu, W, 18u, 28u, 255, 255, 255, 255, 1, "ext stale white fallback");
@@ -705,8 +795,45 @@ static int case_paths_and_rect_f(void) {
     assert_rgba_near(cpu, W, 50u, 80u, 250, 210, 40, 255, 2, "cpu polyline vertex");
     /* Most pixels match tightly; allow small edge differences on diagonal rasterization. */
     assert_buffers_close(gpu, cpu, W, H, 8, 80u, "paths CPU vs GPU parity");
+
+    /* Semi-transparent default-blend (WUI_TK_BLEND_PREMUL) float rect, filled path, and gradient
+     * with xf.fade must match closely between CPU and Vulkan. */
+    assert(wui_tk_scene_reset(&scene, wui_tk_rect2f_make(0.0f, 0.0f, (float)W, (float)H)) == WUI_TK_OK);
+    wui_tk_scene_style semi_premul = {
+        .color = wui_tk_rgba(240, 60, 40, 128),
+        .blend = WUI_TK_BLEND_PREMUL,
+    };
+    assert(wui_tk_scene_add_rect_f_px(
+               &scene, wui_tk_rect2f_make(8.0f, 8.0f, 40.0f, 30.0f), &semi_premul) == WUI_TK_OK);
+    const wui_tk_vec2f tri[3] = { { 60.0f, 8.0f }, { 100.0f, 8.0f }, { 80.0f, 38.0f } };
+    assert(wui_tk_scene_add_path_px(
+               &scene, tri, 3u, true, true, 1.0f, &semi_premul) == WUI_TK_OK);
+    wui_tk_scene_style fade_grad = {
+        .blend = WUI_TK_BLEND_PREMUL,
+        .xform = { .fade = 0.5f },
+    };
+    assert(wui_tk_scene_add_linear_gradient_px(
+               &scene, wui_tk_rect2f_make(8.0f, 50.0f, 92.0f, 24.0f),
+               wui_tk_vec2f_make(8.0f, 50.0f), wui_tk_vec2f_make(100.0f, 50.0f),
+               wui_tk_rgb(240, 40, 40), wui_tk_rgb(40, 40, 240), &fade_grad) == WUI_TK_OK);
+    assert(wui_tk_renderer_render_offscreen(r, &scene, W, H, 1.0f, clear, 0u, gpu, BYTES) == WUI_TK_OK);
+    render_cpu_rgba(r, &scene, W, H, clear, cpu);
+    assert_buffers_close(gpu, cpu, W, H, 2, 16u, "semi-transparent PREMUL + fade gradient CPU vs GPU");
     free(cpu);
 #endif
+
+    /* Unsupported rotated gradient reports WUI_TK_ERR_VALIDATION consistently on GPU. */
+    assert(wui_tk_scene_reset(&scene, wui_tk_rect2f_make(0.0f, 0.0f, (float)W, (float)H)) == WUI_TK_OK);
+    wui_tk_scene_style rot_grad = {
+        .blend = WUI_TK_BLEND_ALPHA,
+        .xform = { .xy = 0.25f, .yx = -0.25f },
+    };
+    assert(wui_tk_scene_add_linear_gradient_px(
+               &scene, wui_tk_rect2f_make(10.0f, 10.0f, 30.0f, 20.0f),
+               wui_tk_vec2f_make(10.0f, 10.0f), wui_tk_vec2f_make(40.0f, 10.0f),
+               wui_tk_rgb(255, 0, 0), wui_tk_rgb(0, 0, 255), &rot_grad) == WUI_TK_OK);
+    assert(wui_tk_renderer_render_offscreen(r, &scene, W, H, 1.0f, clear, 0u, gpu, BYTES) ==
+           WUI_TK_ERR_VALIDATION);
 
     free(gpu);
     wui_tk_scene_destroy(&scene);
@@ -747,6 +874,15 @@ static int case_vvl_steady_state(void) {
     const wui_tk_vec2f line[2] = { { 52.0f, 14.0f }, { 114.0f, 44.0f } };
     wui_tk_scene_style lst = { .color = wui_tk_rgb(255, 200, 60), .blend = WUI_TK_BLEND_ALPHA };
     assert(wui_tk_scene_add_path_px(&scene, line, 2u, false, false, 2.0f, &lst) == WUI_TK_OK);
+    /* Exercise >64-vertex polygon path using reusable builder scratch buffers. */
+    wui_tk_vec2f big_poly[80];
+    for (int i = 0; i < 80; i++) {
+        float ang = (float)i * (6.2831853f / 80.0f);
+        float rad = (i % 2 == 0) ? 14.0f : 10.0f;
+        big_poly[i] = wui_tk_vec2f_make(96.0f + cosf(ang) * rad, 66.0f + sinf(ang) * rad);
+    }
+    wui_tk_scene_style pst = { .color = wui_tk_rgb(80, 180, 240), .blend = WUI_TK_BLEND_PREMUL };
+    assert(wui_tk_scene_add_path_px(&scene, big_poly, 80u, true, true, 1.0f, &pst) == WUI_TK_OK);
     wui_tk_scene_text_style tst = { .size_px = 16.0f, .color = wui_tk_rgb(240, 240, 245) };
     assert(wui_tk_scene_add_text_run_px(
                &scene, wui_tk_rect2i_make(12, 54, 100, 24), WUI_TK_LIT("OK"), &tst) == WUI_TK_OK);

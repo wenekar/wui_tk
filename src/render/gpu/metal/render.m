@@ -1551,9 +1551,6 @@ static wui_tk_status render_into_texture(
         dispatch_semaphore_signal(slot->ready);
         return WUI_TK_ERR_IO;
     }
-    if (has_atlas_uploads) {
-        encode_mtl_atlas_uploads(ctx, slot, cb, atlas_r8_off, atlas_rgba_off);
-    }
     if (has_px && px_up_bytes > 0u) {
         if (!mtl_encode_grid_uploads(g, cb, slot_idx)) {
             wui_tk_gpu_build_abort(&g->build);
@@ -1561,10 +1558,12 @@ static wui_tk_status render_into_texture(
             return WUI_TK_ERR_IO;
         }
     }
+    if (has_atlas_uploads) {
+        encode_mtl_atlas_uploads(ctx, slot, cb, atlas_r8_off, atlas_rgba_off);
+    }
     for (uint32_t w = 0u; w < wait_count; w++) {
         wui_tk_mtl_image_slot *img = &ctx->image_slots[ctx->scratch_waits[w]];
         [cb encodeWaitForEvent:img->wait_event value:img->wait_event_value];
-        img->wait_pending = false;
     }
     id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
     if (inst_count > 0u) {
@@ -1624,6 +1623,9 @@ static wui_tk_status render_into_texture(
     }
     [cb commit];
     ctx->submitted_serial = serial;
+    for (uint32_t w = 0u; w < wait_count; w++) {
+        ctx->image_slots[ctx->scratch_waits[w]].wait_pending = false;
+    }
     if (has_px) {
         wui_tk_gpu_build_commit(&g->build);
     }
@@ -2467,7 +2469,6 @@ static wui_tk_gpu_grid_status mtl_draw_grid_frame(
     for (uint32_t w = 0u; w < wait_count; w++) {
         wui_tk_mtl_image_slot *img = &ctx->image_slots[ctx->scratch_waits[w]];
         [cb encodeWaitForEvent:img->wait_event value:img->wait_event_value];
-        img->wait_pending = false;
     }
 
     wui_tk_rect2i canvas = { 0, 0, fb->size.x, fb->size.y };
@@ -2569,6 +2570,9 @@ static wui_tk_gpu_grid_status mtl_draw_grid_frame(
     }
     slot->submitted_serial = serial;
     ctx->submitted_serial = serial;
+    for (uint32_t w = 0u; w < wait_count; w++) {
+        ctx->image_slots[ctx->scratch_waits[w]].wait_pending = false;
+    }
     wui_tk_gpu_build_commit(&g->build);
     return WUI_TK_GPU_GRID_PRESENTED;
 }

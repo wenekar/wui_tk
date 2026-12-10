@@ -2592,18 +2592,16 @@ static void px_paint_float_op(
             return;
         }
     }
+    /* Straight-alpha wui_tk_color matches integer WUI_TK_OP_RECT and both GPU shaders when
+     * op->blend is WUI_TK_BLEND_PREMUL. */
+    uint8_t blend_mode = (op->blend == WUI_TK_BLEND_PREMUL)
+        ? (uint8_t)WUI_TK_BLEND_ALPHA
+        : op->blend;
+    float fade_op = xf.fade > 0.0f ? wui_tk_xform_opacity(xf) : 1.0f;
     uint32_t solid_color = wui_tk_color_to_argb32(op->color0);
     if (xf.fade > 0.0f) {
-        float op_f = wui_tk_xform_opacity(xf);
-        uint32_t a = (uint32_t)lroundf((float)(solid_color >> 24) * op_f);
-        if (op->blend == WUI_TK_BLEND_PREMUL) {
-            uint32_t r_ch = (uint32_t)lroundf((float)((solid_color >> 16) & 0xFFu) * op_f);
-            uint32_t g_ch = (uint32_t)lroundf((float)((solid_color >> 8) & 0xFFu) * op_f);
-            uint32_t b_ch = (uint32_t)lroundf((float)(solid_color & 0xFFu) * op_f);
-            solid_color = (a << 24) | (r_ch << 16) | (g_ch << 8) | b_ch;
-        } else {
-            solid_color = (solid_color & 0x00FFFFFFu) | (a << 24);
-        }
+        uint32_t a = (uint32_t)lroundf((float)(solid_color >> 24) * fade_op);
+        solid_color = (solid_color & 0x00FFFFFFu) | (a << 24);
     }
     for (int32_t y = r.y; y < r.y + r.height; y++) {
         float fy = (float)y + 0.5f;
@@ -2635,18 +2633,15 @@ static void px_paint_float_op(
             uint32_t color = is_grad
                 ? px_gradient_color(op, (float)(r.x + x) + 0.5f, fy)
                 : solid_color;
+            if (is_grad && xf.fade > 0.0f) {
+                uint32_t a = (uint32_t)lroundf((float)(color >> 24) * fade_op);
+                color = (color & 0x00FFFFFFu) | (a << 24);
+            }
             if (c < 255u) {
                 uint32_t sa = ((color >> 24) * (uint32_t)c + 127u) / 255u;
-                if (op->blend == WUI_TK_BLEND_PREMUL) {
-                    uint32_t sr = (((color >> 16) & 0xFFu) * (uint32_t)c + 127u) / 255u;
-                    uint32_t sg = (((color >> 8) & 0xFFu) * (uint32_t)c + 127u) / 255u;
-                    uint32_t sb = ((color & 0xFFu) * (uint32_t)c + 127u) / 255u;
-                    color = (sa << 24) | (sr << 16) | (sg << 8) | sb;
-                } else {
-                    color = (color & 0x00FFFFFFu) | (sa << 24);
-                }
+                color = (color & 0x00FFFFFFu) | (sa << 24);
             }
-            row[x] = px_blend_mode_word(op->blend, color, row[x]);
+            row[x] = px_blend_mode_word(blend_mode, color, row[x]);
         }
     }
     if (cov != inline_cov) {

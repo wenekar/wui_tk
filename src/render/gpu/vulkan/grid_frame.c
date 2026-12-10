@@ -1790,7 +1790,7 @@ static void commands_record(
     g->last_stats = rs.stats;
 }
 
-bool wui_tk_vk_grid_begin_scene(
+wui_tk_status wui_tk_vk_grid_begin_scene(
     wui_tk_gpu_context *ctx, const wui_tk_scene *scene,
     uint32_t width, uint32_t height, float dpr, VkFormat format, uint32_t slot_idx,
     uint32_t *out_total_insts, VkSemaphoreSubmitInfo *extra_waits,
@@ -1799,23 +1799,23 @@ bool wui_tk_vk_grid_begin_scene(
     struct wui_tk_vk_grid_state *g = grid_state_get(ctx);
     if (!g || width == 0u || height == 0u || width > (uint32_t)INT32_MAX ||
         height > (uint32_t)INT32_MAX) {
-        return false;
+        return WUI_TK_ERR_OUT_OF_MEMORY;
     }
     if (!pipelines_ensure(ctx, g, format)) {
-        return false;
+        return WUI_TK_ERR_IO;
     }
     long scaled = lroundf((dpr > 0.0f ? dpr : 1.0f) * 120.0f);
     wui_tk_grid_font ui_font = { .scale_120 = scaled > 0L ? (uint32_t)scaled : 120u };
     if (!wui_tk_gpu_build_scene(
             &g->build, scene, ctx->fonts, &ui_font,
             wui_tk_vec2i_make((int32_t)width, (int32_t)height))) {
-        return false;
+        return WUI_TK_ERR_VALIDATION;
     }
     uint64_t total_u64 = count_build_instances(&g->build);
     if (total_u64 > (uint64_t)UINT32_MAX ||
         total_u64 > (uint64_t)(SIZE_MAX / sizeof(struct grid_uber_inst))) {
         wui_tk_gpu_build_abort(&g->build);
-        return false;
+        return WUI_TK_ERR_OUT_OF_MEMORY;
     }
     uint32_t total_insts = (uint32_t)total_u64;
     size_t instance_bytes = (size_t)total_insts * sizeof(struct grid_uber_inst);
@@ -1825,13 +1825,13 @@ bool wui_tk_vk_grid_begin_scene(
         !uploads_stage(ctx, g, slot_idx) ||
         !resolve_gpu_images(ctx, g, slot_idx, extra_waits, extra_wait_count, max_extra_waits)) {
         wui_tk_gpu_build_abort(&g->build);
-        return false;
+        return WUI_TK_ERR_OUT_OF_MEMORY;
     }
     if (total_insts) {
         pack_grid_instances(&g->build, (struct grid_uber_inst *)g->grid_instances[slot_idx].mapped);
     }
     *out_total_insts = total_insts;
-    return true;
+    return WUI_TK_OK;
 }
 
 bool wui_tk_vk_grid_record_uploads(
@@ -1953,9 +1953,16 @@ static wui_tk_gpu_grid_status draw_built(
         return WUI_TK_GPU_GRID_DROPPED;
     }
 
-    float color[4];
-    wui_tk_gpu_color(base, 1.0f, color);
-    const VkClearColorValue clear = { .float32 = { color[0], color[1], color[2], color[3] } };
+    VkClearColorValue clear = {0};
+    if (wui_tk_vk_is_srgb_format(gs->target->sc.surface_format.format)) {
+        wui_tk_color base_c = wui_tk_color_from_argb32(base);
+        clear.float32[0] = wui_tk_srgb_u8_to_linear(base_c.r);
+        clear.float32[1] = wui_tk_srgb_u8_to_linear(base_c.g);
+        clear.float32[2] = wui_tk_srgb_u8_to_linear(base_c.b);
+        clear.float32[3] = (float)base_c.a / 255.0f;
+    } else {
+        wui_tk_gpu_color(base, 1.0f, clear.float32);
+    }
     pass_begin(ctx, g, slot->cmd, gs->target, image_index, fb->size, &clear);
     commands_record(ctx, g, pset, slot->cmd, slot_idx, total_insts,
                     target_bounds(gs->target, fb->size),

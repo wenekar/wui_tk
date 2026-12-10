@@ -286,10 +286,12 @@ void main()
         float a = t.a * in_color.a;
         if (a <= 0.0)
             discard;
-        vec3 rgb = t.rgb * in_color.rgb * in_color.a;
+        vec3 rgb;
         if (uOutputSrgbEncode != 0u) {
-            vec3 straight = rgb / a;
+            vec3 straight = (t.rgb / max(t.a, 1e-6)) * in_color.rgb;
             rgb = maybe_srgb_encode(straight) * a;
+        } else {
+            rgb = t.rgb * in_color.rgb * in_color.a;
         }
         out_color = vec4(rgb, a);
         return;
@@ -300,10 +302,12 @@ void main()
         float a = t.a * in_color.a;
         if (a <= 0.0)
             discard;
-        vec3 rgb = t.rgb * in_color.a;
+        vec3 rgb;
         if (uOutputSrgbEncode != 0u) {
-            vec3 straight = rgb / a;
+            vec3 straight = t.rgb / max(t.a, 1e-6);
             rgb = maybe_srgb_encode(straight) * a;
+        } else {
+            rgb = t.rgb * in_color.a;
         }
         out_color = vec4(rgb, a);
         return;
@@ -441,10 +445,12 @@ void main()
         float a = t.a * in_color.a;
         if (a <= 0.0)
             discard;
-        vec3 rgb = t.rgb * in_color.rgb * dim;
+        vec3 rgb;
         if (uOutputSrgbEncode != 0u) {
-            vec3 straight = rgb / a;
-            rgb = maybe_srgb_encode(straight) * a;
+            vec3 straight = (t.rgb / max(t.a, 1e-6)) * in_color.rgb;
+            rgb = maybe_srgb_encode(straight) * (t.a * dim);
+        } else {
+            rgb = t.rgb * in_color.rgb * dim;
         }
         emit_blended(vec4(rgb, a), blend);
         return;
@@ -455,10 +461,12 @@ void main()
         float a = t.a * in_color.a;
         if (a <= 0.0)
             discard;
-        vec3 rgb = t.rgb * dim;
+        vec3 rgb;
         if (uOutputSrgbEncode != 0u) {
-            vec3 straight = rgb / a;
-            rgb = maybe_srgb_encode(straight) * a;
+            vec3 straight = t.rgb / max(t.a, 1e-6);
+            rgb = maybe_srgb_encode(straight) * (t.a * dim);
+        } else {
+            rgb = t.rgb * dim;
         }
         emit_blended(vec4(rgb, a), blend);
         return;

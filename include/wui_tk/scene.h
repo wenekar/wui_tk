@@ -33,6 +33,10 @@ extern "C" {
  * pixel-space operation (WUI_TK_OP_FLAG_PIXEL_COORDS). */
 #define WUI_TK_SCENE_FLAG_HAS_PIXEL_OPS 2u
 
+/* Bit in wui_tk_scene.scene_flags indicating that WUI_TK_SCENE_FLAG_HAS_PIXEL_OPS
+ * accurately reflects whether scene->ops contains any pixel-space operation. */
+#define WUI_TK_SCENE_FLAG_PIXEL_OPS_KNOWN 4u
+
 /* Analytic or sampled GPU primitive kind packed into wui_tk_instance.kind_and_corners. */
 typedef enum wui_tk_primitive_kind {
     WUI_TK_PRIM_SOLID_RECT = 0,

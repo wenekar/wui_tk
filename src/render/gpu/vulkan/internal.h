@@ -686,7 +686,7 @@ typedef struct wui_tk_vk_grid_stats {
 void wui_tk_vk_grid_destroy(wui_tk_gpu_context *ctx);
 void wui_tk_vk_grid_idle(wui_tk_gpu_context *ctx);
 void wui_tk_vk_grid_last_stats(const wui_tk_gpu_context *ctx, wui_tk_vk_grid_stats *out);
-bool wui_tk_vk_grid_begin_scene(
+wui_tk_status wui_tk_vk_grid_begin_scene(
     wui_tk_gpu_context *ctx, const wui_tk_scene *scene,
     uint32_t width, uint32_t height, float dpr, VkFormat format, uint32_t slot_idx,
     uint32_t *out_total_insts, VkSemaphoreSubmitInfo *extra_waits,

@@ -293,6 +293,10 @@ static bool stream_ensure_roots(wui_tk_stream_ref s) {
         *s.textured_instance_count = 0u;
         *s.scene_flags |= WUI_TK_SCENE_FLAG_TEX_COUNT_VALID;
     }
+    if ((*s.scene_flags & WUI_TK_SCENE_FLAG_PIXEL_OPS_KNOWN) == 0u &&
+        *s.op_count == 0u) {
+        *s.scene_flags |= WUI_TK_SCENE_FLAG_PIXEL_OPS_KNOWN;
+    }
     if (*s.clip_count == 0u) {
         if (!WUI_TK_GROW(*s.clips, *s.clip_cap, 1u)) {
             *s.overflow = 1u;
@@ -324,7 +328,7 @@ static wui_tk_status stream_reset(wui_tk_stream_ref s) {
     *s.current_clip_slot = 0u;
     *s.current_xform_slot = 0u;
     *s.textured_instance_count = 0u;
-    *s.scene_flags = WUI_TK_SCENE_FLAG_TEX_COUNT_VALID;
+    *s.scene_flags = WUI_TK_SCENE_FLAG_TEX_COUNT_VALID | WUI_TK_SCENE_FLAG_PIXEL_OPS_KNOWN;
     *s.overflow = 0u;
     wui_tk_damage_reset(s.damage);
     if (!stream_ensure_roots(s)) {
@@ -1750,7 +1754,7 @@ static wui_tk_status px_commit_op(wui_tk_scene *s, wui_tk_scene_op *op) {
         return WUI_TK_ERR_OUT_OF_MEMORY;
     }
     s->op_count++;
-    s->scene_flags |= WUI_TK_SCENE_FLAG_HAS_PIXEL_OPS;
+    s->scene_flags |= WUI_TK_SCENE_FLAG_HAS_PIXEL_OPS | WUI_TK_SCENE_FLAG_PIXEL_OPS_KNOWN;
     wui_tk_rect2i ink = px_op_ink(s, op);
     uint64_t h = sc->hash;
     if (s->pixel_clip_depth > 0u) {
@@ -2525,9 +2529,17 @@ wui_tk_status wui_tk_scene_add_image_px(
     if (wui_tk_rect2i_is_empty(dst) || tint.a == 0u || wui_tk_image_handle_is_nil(image)) {
         return WUI_TK_OK;
     }
-    wui_tk_rect2f norm_uv = wui_tk_rect2f_is_empty(uv)
-        ? wui_tk_rect2f_make(0.0f, 0.0f, 1.0f, 1.0f)
-        : uv;
+    wui_tk_rect2f norm_uv = wui_tk_rect2f_make(0.0f, 0.0f, 1.0f, 1.0f);
+    if (isfinite(uv.x) && isfinite(uv.y) && isfinite(uv.width) && isfinite(uv.height) &&
+        !wui_tk_rect2f_is_empty(uv)) {
+        float u0 = clamp01(uv.x);
+        float v0 = clamp01(uv.y);
+        float u1 = clamp01(uv.x + uv.width);
+        float v1 = clamp01(uv.y + uv.height);
+        if (u1 > u0 && v1 > v0) {
+            norm_uv = wui_tk_rect2f_make(u0, v0, u1 - u0, v1 - v0);
+        }
+    }
     int32_t clamped_r = radius > 0
         ? wui_tk_min_i32(radius, wui_tk_min_i32(dst.width, dst.height) / 2)
         : 0;

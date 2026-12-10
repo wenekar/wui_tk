@@ -246,7 +246,8 @@ static bool record_image_slot_uploads(wui_tk_gpu_context *ctx, wui_tk_vk_frame_s
                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
             img->upload_recorded = true;
         } else if (img->external && img->image &&
-                   img->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+                   img->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
+                   (!img->wait_pending || img->wait_recorded)) {
             wui_tk_vk_record_image_barrier(
                 ctx, cmd, img->image,
                 img->layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
@@ -282,8 +283,7 @@ bool wui_tk_vk_flush_image_uploads(wui_tk_gpu_context *ctx, wui_tk_vk_frame_slot
     return record_image_slot_uploads(ctx, slot, cmd);
 }
 
-static bool flush_pending_uploads(wui_tk_gpu_context *ctx, wui_tk_vk_frame_slot *slot,
-                                  VkCommandBuffer cmd, uint64_t serial) {
+static bool prepare_pending_staging(wui_tk_gpu_context *ctx, wui_tk_vk_frame_slot *slot) {
     size_t align = staging_align(ctx);
     size_t total_staging = 0u;
     if (ctx->glyph_atlas.dirty && ctx->glyph_atlas.pending_buf && ctx->glyph_atlas.pending_bytes > 0u) {
@@ -319,14 +319,15 @@ static bool flush_pending_uploads(wui_tk_gpu_context *ctx, wui_tk_vk_frame_slot 
         }
     }
     slot->staging_used = 0u;
+    return true;
+}
 
+static bool record_pending_atlas_uploads(wui_tk_gpu_context *ctx, wui_tk_vk_frame_slot *slot,
+                                         VkCommandBuffer cmd, uint64_t serial) {
     if (!flush_atlas_slot(ctx, slot, cmd, serial, &ctx->glyph_atlas)) {
         return false;
     }
-    if (!flush_atlas_slot(ctx, slot, cmd, serial, &ctx->glyph_atlas_rgba)) {
-        return false;
-    }
-    return record_image_slot_uploads(ctx, slot, cmd);
+    return flush_atlas_slot(ctx, slot, cmd, serial, &ctx->glyph_atlas_rgba);
 }
 
 /* Adds image idx's one-shot timeline wait to this submit when one is pending. */
@@ -342,7 +343,9 @@ void wui_tk_vk_queue_image_wait(wui_tk_gpu_context *ctx, uint32_t idx,
         .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
         .semaphore = img->wait_semaphore,
         .value = img->wait_semaphore_value,
-        .stageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+        .stageMask = (img->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+            ? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT
+            : VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
     };
     img->wait_recorded = true;
 }
@@ -780,11 +783,14 @@ wui_tk_status wui_tk_gpu_render_offscreen_at(
     uint32_t extra_wait_count = 0u;
     uint32_t px_insts = 0u;
     bool px_uploads_recorded = false;
-    if (has_px && !wui_tk_vk_grid_begin_scene(
+    if (has_px) {
+        wui_tk_status px_st = wui_tk_vk_grid_begin_scene(
             ctx, scene, width, height, dpr, VK_FORMAT_R8G8B8A8_UNORM, slot_idx,
-            &px_insts, extra_waits, &extra_wait_count, 16u)) {
-        abort_pending_uploads(ctx, serial);
-        return WUI_TK_ERR_OUT_OF_MEMORY;
+            &px_insts, extra_waits, &extra_wait_count, 16u);
+        if (px_st != WUI_TK_OK) {
+            abort_pending_uploads(ctx, serial);
+            return px_st;
+        }
     }
 
     if (ctx->vk.ResetCommandPool(ctx->device, slot->cmd_pool, 0u) != VK_SUCCESS) {
@@ -804,7 +810,24 @@ wui_tk_status wui_tk_gpu_render_offscreen_at(
         return WUI_TK_ERR_IO;
     }
 
-    if (!flush_pending_uploads(ctx, slot, cmd, serial)) {
+    if (!prepare_pending_staging(ctx, slot) ||
+        !record_pending_atlas_uploads(ctx, slot, cmd, serial)) {
+        (void)ctx->vk.EndCommandBuffer(cmd);
+        abort_pending_uploads(ctx, serial);
+        if (has_px) wui_tk_vk_grid_abort_scene(ctx, false);
+        return WUI_TK_ERR_OUT_OF_MEMORY;
+    }
+
+    uint32_t instance_count = 0u;
+    if (has_insts && !prepare_scene_buffers(ctx, slot, scene, &instance_count,
+                                            extra_waits, &extra_wait_count, 16u)) {
+        (void)ctx->vk.EndCommandBuffer(cmd);
+        abort_pending_uploads(ctx, serial);
+        if (has_px) wui_tk_vk_grid_abort_scene(ctx, false);
+        return WUI_TK_ERR_OUT_OF_MEMORY;
+    }
+
+    if (!record_image_slot_uploads(ctx, slot, cmd)) {
         (void)ctx->vk.EndCommandBuffer(cmd);
         abort_pending_uploads(ctx, serial);
         if (has_px) wui_tk_vk_grid_abort_scene(ctx, false);
@@ -819,15 +842,6 @@ wui_tk_status wui_tk_gpu_render_offscreen_at(
             return WUI_TK_ERR_OUT_OF_MEMORY;
         }
         px_uploads_recorded = true;
-    }
-
-    uint32_t instance_count = 0u;
-    if (has_insts && !prepare_scene_buffers(ctx, slot, scene, &instance_count,
-                                            extra_waits, &extra_wait_count, 16u)) {
-        (void)ctx->vk.EndCommandBuffer(cmd);
-        abort_pending_uploads(ctx, serial);
-        if (has_px) wui_tk_vk_grid_abort_scene(ctx, px_uploads_recorded);
-        return WUI_TK_ERR_OUT_OF_MEMORY;
     }
 
     wui_tk_vk_record_image_barrier(
@@ -999,12 +1013,15 @@ static wui_tk_status vk_target_render_internal(
     uint32_t extra_wait_count = 0u;
     uint32_t px_insts = 0u;
     bool px_uploads_recorded = false;
-    if (has_px && !wui_tk_vk_grid_begin_scene(
+    if (has_px) {
+        wui_tk_status px_st = wui_tk_vk_grid_begin_scene(
             ctx, scene, target->sc.extent.width, target->sc.extent.height,
             dpr, target->sc.surface_format.format, slot_idx,
-            &px_insts, waits + 1, &extra_wait_count, 16u)) {
-        abort_pending_uploads(ctx, serial);
-        return WUI_TK_ERR_OUT_OF_MEMORY;
+            &px_insts, waits + 1, &extra_wait_count, 16u);
+        if (px_st != WUI_TK_OK) {
+            abort_pending_uploads(ctx, serial);
+            return px_st;
+        }
     }
 
     uint32_t image_index = 0u;
@@ -1037,7 +1054,31 @@ static wui_tk_status vk_target_render_internal(
         return WUI_TK_ERR_IO;
     }
 
-    if (!flush_pending_uploads(ctx, slot, cmd, serial)) {
+    if (!prepare_pending_staging(ctx, slot) ||
+        !record_pending_atlas_uploads(ctx, slot, cmd, serial)) {
+        (void)ctx->vk.EndCommandBuffer(cmd);
+        abort_pending_uploads(ctx, serial);
+        if (has_px) wui_tk_vk_grid_abort_scene(ctx, false);
+        wui_tk_vk_abandon_image(target, image_index, acq_idx, 0u);
+        return WUI_TK_ERR_OUT_OF_MEMORY;
+    }
+
+    uint32_t instance_count = 0u;
+    waits[0] = (VkSemaphoreSubmitInfo){
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+        .semaphore = acq_sem,
+        .stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+    };
+    if (has_insts && !prepare_scene_buffers(ctx, slot, scene, &instance_count,
+                                            waits + 1, &extra_wait_count, 16u)) {
+        (void)ctx->vk.EndCommandBuffer(cmd);
+        abort_pending_uploads(ctx, serial);
+        if (has_px) wui_tk_vk_grid_abort_scene(ctx, false);
+        wui_tk_vk_abandon_image(target, image_index, acq_idx, 0u);
+        return WUI_TK_ERR_OUT_OF_MEMORY;
+    }
+
+    if (!record_image_slot_uploads(ctx, slot, cmd)) {
         (void)ctx->vk.EndCommandBuffer(cmd);
         abort_pending_uploads(ctx, serial);
         if (has_px) wui_tk_vk_grid_abort_scene(ctx, false);
@@ -1054,21 +1095,6 @@ static wui_tk_status vk_target_render_internal(
             return WUI_TK_ERR_OUT_OF_MEMORY;
         }
         px_uploads_recorded = true;
-    }
-
-    uint32_t instance_count = 0u;
-    waits[0] = (VkSemaphoreSubmitInfo){
-        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
-        .semaphore = acq_sem,
-        .stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-    };
-    if (has_insts && !prepare_scene_buffers(ctx, slot, scene, &instance_count,
-                                            waits + 1, &extra_wait_count, 16u)) {
-        (void)ctx->vk.EndCommandBuffer(cmd);
-        abort_pending_uploads(ctx, serial);
-        if (has_px) wui_tk_vk_grid_abort_scene(ctx, px_uploads_recorded);
-        wui_tk_vk_abandon_image(target, image_index, acq_idx, 0u);
-        return WUI_TK_ERR_OUT_OF_MEMORY;
     }
 
     wui_tk_vk_record_image_barrier(

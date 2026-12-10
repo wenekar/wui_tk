@@ -782,6 +782,47 @@ static void scene_gpu_image_px_test(void) {
     assert(copy.op_count == 1u && copy.ops[0].image.index == h1.index &&
            copy.ops[0].uv.x == 0.25f && copy.ops[0].uv.width == 0.5f);
     assert((copy.scene_flags & WUI_TK_SCENE_FLAG_HAS_PIXEL_OPS) != 0u);
+    assert((copy.scene_flags & WUI_TK_SCENE_FLAG_PIXEL_OPS_KNOWN) != 0u);
+
+    /* Non-finite and out-of-range UVs sanitize safely. */
+    assert(wui_tk_scene_reset(&s, (wui_tk_rect2f){0}) == WUI_TK_OK);
+    assert((s.scene_flags & WUI_TK_SCENE_FLAG_PIXEL_OPS_KNOWN) != 0u);
+    assert((s.scene_flags & WUI_TK_SCENE_FLAG_HAS_PIXEL_OPS) == 0u);
+    assert(wui_tk_scene_add_image_px(
+               &s, r_at(0, 0, 10, 10), h1,
+               wui_tk_rect2f_make((float)NAN, 0.0f, 0.5f, 0.5f),
+               wui_tk_rgb(255, 255, 255), 0, true) == WUI_TK_OK);
+    assert(s.ops[0].uv.x == 0.0f && s.ops[0].uv.y == 0.0f &&
+           s.ops[0].uv.width == 1.0f && s.ops[0].uv.height == 1.0f);
+    assert(wui_tk_scene_add_image_px(
+               &s, r_at(0, 0, 10, 10), h1,
+               wui_tk_rect2f_make(-0.5f, 0.25f, 2.0f, 1.5f),
+               wui_tk_rgb(255, 255, 255), 0, true) == WUI_TK_OK);
+    assert(s.ops[1].uv.x == 0.0f && s.ops[1].uv.y == 0.25f &&
+           s.ops[1].uv.width == 1.0f && s.ops[1].uv.height == 0.75f);
+    assert(wui_tk_scene_add_image_px(
+               &s, r_at(0, 0, 10, 10), h1,
+               wui_tk_rect2f_make(1.5f, 0.0f, 0.5f, 1.0f),
+               wui_tk_rgb(255, 255, 255), 0, true) == WUI_TK_OK);
+    assert(s.ops[2].uv.x == 0.0f && s.ops[2].uv.y == 0.0f &&
+           s.ops[2].uv.width == 1.0f && s.ops[2].uv.height == 1.0f);
+    assert(wui_tk_scene_add_image_px(
+               &s, r_at(0, 0, 10, 10), h1,
+               wui_tk_rect2f_make(0.0f, 0.0f, (float)INFINITY, 0.5f),
+               wui_tk_rgb(255, 255, 255), 0, true) == WUI_TK_OK);
+    assert(s.ops[3].uv.x == 0.0f && s.ops[3].uv.y == 0.0f &&
+           s.ops[3].uv.width == 1.0f && s.ops[3].uv.height == 1.0f);
+
+    /* Pure-logical scene marks PIXEL_OPS_KNOWN without HAS_PIXEL_OPS. */
+    wui_tk_scene logical = {0};
+    assert(wui_tk_scene_add_rect(
+               &logical, wui_tk_rect2f_make(0.0f, 0.0f, 10.0f, 10.0f),
+               wui_tk_rgb(255, 0, 0), 0.0f, wui_tk_rgba(0, 0, 0, 0), 0.0f,
+               WUI_TK_CORNER_NONE) == WUI_TK_OK);
+    assert((logical.scene_flags & WUI_TK_SCENE_FLAG_PIXEL_OPS_KNOWN) != 0u);
+    assert((logical.scene_flags & WUI_TK_SCENE_FLAG_HAS_PIXEL_OPS) == 0u);
+    wui_tk_scene_destroy(&logical);
+
     wui_tk_scene_destroy(&copy);
     wui_tk_scene_destroy(&s);
 }
