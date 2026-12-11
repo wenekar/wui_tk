@@ -24,16 +24,10 @@ typedef intptr_t wui_tk_pid_t;
 extern "C" {
 #endif
 
-/* ---------------------------------------------------------------------------
- * Text limits
- * --------------------------------------------------------------------------- */
 
 #define WUI_TK_TEXT_LIMIT_INPUT (16u * 1024u * 1024u)
 #define WUI_TK_TEXT_LIMIT_INPUT_MAX WUI_TK_TEXT_LIMIT_INPUT
 
-/* ---------------------------------------------------------------------------
- * Application identity
- * --------------------------------------------------------------------------- */
 
 #define WUI_TK_APP_IDENTITY_PATH_MAX 4096
 
@@ -76,9 +70,6 @@ WUI_TK_EXPORT void wui_tk_app_identity_set_current(const wui_tk_app_identity *id
 /* Returns the current borrowed application identity, or NULL if unset. */
 WUI_TK_EXPORT const wui_tk_app_identity *wui_tk_app_identity_current(void);
 
-/* ---------------------------------------------------------------------------
- * File, filesystem, path, and flat key=value config helpers
- * --------------------------------------------------------------------------- */
 
 /* Reads a regular file (< 1 MiB) into a heap-allocated NUL-terminated buffer; caller frees. */
 WUI_TK_EXPORT char *wui_tk_file_read(const char *path, const char *what);
@@ -109,9 +100,6 @@ typedef void (*wui_tk_config_kv_fn)(
 /* Parses a flat key=value config file, invoking fn for each entry. */
 WUI_TK_EXPORT bool wui_tk_config_parse_file(const char *path, wui_tk_config_kv_fn fn, void *ctx);
 
-/* ---------------------------------------------------------------------------
- * Typed options parser & config persistence
- * --------------------------------------------------------------------------- */
 
 struct wui_tk_opt;
 
@@ -143,11 +131,19 @@ typedef struct wui_tk_opt {
     bool unlisted;
 } wui_tk_opt;
 
+/* Option type for a const char * field: parsing copies the value string into the field and release frees the copy. */
 WUI_TK_EXPORT extern const wui_tk_opt_type WUI_TK_OPT_TYPE_TEXT;
+/* Option type for an int field: parsing accepts a decimal integer within the option minimum and maximum. */
 WUI_TK_EXPORT extern const wui_tk_opt_type WUI_TK_OPT_TYPE_INT;
+/* Option type for a size field stored as int: parsing accepts 0 regardless of range and any other decimal integer
+ * within the option minimum and maximum. */
 WUI_TK_EXPORT extern const wui_tk_opt_type WUI_TK_OPT_TYPE_SIZE;
+/* Option type for a bool field: parsing accepts true, yes, on, and 1 as true and false, no, off, and 0 as false. */
 WUI_TK_EXPORT extern const wui_tk_opt_type WUI_TK_OPT_TYPE_BOOL;
+/* Option type for a bool field storing the negation of the parsed boolean word, formatted as the opposite word. */
 WUI_TK_EXPORT extern const wui_tk_opt_type WUI_TK_OPT_TYPE_NOT_BOOL;
+/* Option type for an int field: parsing matches a name in the option names table case-insensitively and stores
+ * the associated value. */
 WUI_TK_EXPORT extern const wui_tk_opt_type WUI_TK_OPT_TYPE_ENUM;
 
 typedef struct wui_tk_opts_spec {
@@ -235,9 +231,6 @@ WUI_TK_EXPORT const char *wui_tk_options_choice_at(
     const char *key,
     size_t index);
 
-/* ---------------------------------------------------------------------------
- * Incremental RFC 8259 JSON writer (built-in when WUI_TK_ENABLE_JSON is enabled)
- * --------------------------------------------------------------------------- */
 
 /* Incremental JSON document writer. Zero-initialized {0} is valid. */
 typedef struct wui_tk_json_writer {
@@ -252,24 +245,44 @@ typedef struct wui_tk_json_writer {
     bool failed;
 } wui_tk_json_writer;
 
+/* Appends the start of a JSON object as the next value in j. */
 WUI_TK_EXPORT void wui_tk_json_obj_begin(wui_tk_json_writer *j);
+/* Appends the end of the current JSON object in j. */
 WUI_TK_EXPORT void wui_tk_json_obj_end(wui_tk_json_writer *j);
+/* Appends the start of a JSON array as the next value in j. */
 WUI_TK_EXPORT void wui_tk_json_arr_begin(wui_tk_json_writer *j);
+/* Appends the end of the current JSON array in j. */
 WUI_TK_EXPORT void wui_tk_json_arr_end(wui_tk_json_writer *j);
+/* Appends the escaped member name key and ':' to the current object in j in preparation for a member value.
+ * A NULL key is written as an empty string. */
 WUI_TK_EXPORT void wui_tk_json_key(wui_tk_json_writer *j, const char *key);
 
+/* Appends s as an escaped JSON string value in j. A NULL s appends a JSON null. */
 WUI_TK_EXPORT void wui_tk_json_str(wui_tk_json_writer *j, const char *s);
+/* Appends len bytes of s as an escaped JSON string value in j. A NULL s appends a JSON null.
+ * Invalid UTF-8 in s marks j as failed. */
 WUI_TK_EXPORT void wui_tk_json_strn(wui_tk_json_writer *j, const char *s, size_t len);
+/* Appends v as a decimal JSON number in j. */
 WUI_TK_EXPORT void wui_tk_json_int(wui_tk_json_writer *j, int64_t v);
+/* Appends v as a decimal JSON number in j. */
 WUI_TK_EXPORT void wui_tk_json_uint(wui_tk_json_writer *j, uint64_t v);
+/* Appends v as a JSON string containing '0x' followed by the lowercase hexadecimal digits of v in j. */
 WUI_TK_EXPORT void wui_tk_json_hex(wui_tk_json_writer *j, uint64_t v);
+/* Appends a finite v as a JSON number in j and a non-finite v as a JSON null. */
 WUI_TK_EXPORT void wui_tk_json_double(wui_tk_json_writer *j, double v);
+/* Appends true or false as a JSON boolean value in j according to v. */
 WUI_TK_EXPORT void wui_tk_json_bool(wui_tk_json_writer *j, bool v);
+/* Appends a JSON null value in j. */
 WUI_TK_EXPORT void wui_tk_json_null(wui_tk_json_writer *j);
+/* Appends the completed document in source as the next value in j and resets source to empty.
+ * Appends a JSON null when source has no root value. */
 WUI_TK_EXPORT void wui_tk_json_append(wui_tk_json_writer *j, wui_tk_json_writer *source);
 
+/* Appends r as a JSON array [x, y, width, height] in j. */
 WUI_TK_EXPORT void wui_tk_json_rect(wui_tk_json_writer *j, wui_tk_rect2i r);
+/* Appends v as a JSON array [x, y] in j. */
 WUI_TK_EXPORT void wui_tk_json_vec(wui_tk_json_writer *j, wui_tk_vec2i v);
+/* Appends i as a JSON object with keys 't', 'r', 'b', and 'l' holding top, right, bottom, and left in j. */
 WUI_TK_EXPORT void wui_tk_json_insets(wui_tk_json_writer *j, wui_tk_insets2i i);
 
 /* Serializes the completed JSON document into a heap string (caller frees) and resets j. */
@@ -278,14 +291,20 @@ WUI_TK_EXPORT char *wui_tk_json_take(wui_tk_json_writer *j, size_t *len);
 /* Frees all resources owned by j and resets it to {0}. */
 WUI_TK_EXPORT void wui_tk_json_reset(wui_tk_json_writer *j);
 
-/* ---------------------------------------------------------------------------
- * Child process & pipe utilities
- * --------------------------------------------------------------------------- */
 
+/* On POSIX platforms, clears the signal mask of the calling thread and restores the default dispositions
+ * of SIGPIPE and SIGHUP. */
 WUI_TK_EXPORT void wui_tk_proc_child_unblock_signals(void);
+/* On POSIX platforms, runs argv[0] with arguments argv in a new session detached from the caller.
+ * Does nothing when argv or argv[0] is NULL. */
 WUI_TK_EXPORT void wui_tk_proc_spawn_detached(char *const argv[]);
+/* Creates a pipe in fds with close-on-exec and nonblocking flags on both ends. Returns 0 on success and -1 on
+ * failure. */
 WUI_TK_EXPORT int wui_tk_proc_nonblocking_pipe(int fds[2]);
+/* Closes rd_fd and wr_fd when nonnegative, closing a shared descriptor only once. */
 WUI_TK_EXPORT void wui_tk_proc_eventfd_close(int rd_fd, int wr_fd);
+/* Returns the home directory path from the environment, falling back to the password entry on POSIX platforms.
+ * The returned pointer is borrowed and must not be freed. Returns NULL when no home directory is available. */
 WUI_TK_EXPORT const char *wui_tk_proc_home_dir(void);
 
 /* Child process with nonblocking close-on-exec standard stream pipes. Zero-initialized {0} is empty. */
@@ -296,14 +315,21 @@ typedef struct wui_tk_proc_child {
     int err_fd;
 } wui_tk_proc_child;
 
+/* On POSIX platforms, spawns argv[0] with arguments argv with pipes for the standard streams of the child and
+ * stores the child pid and the parent ends of the pipes in child. Returns 0 on success and -1 with errno set on
+ * failure. */
 WUI_TK_EXPORT int wui_tk_proc_spawn(char *const argv[], wui_tk_proc_child *child);
+/* Waits for the child process in child to terminate, storing the wait status in *status when status is not NULL.
+ * Returns 0 when the child is reaped and -1 on failure. */
 WUI_TK_EXPORT int wui_tk_proc_wait(wui_tk_proc_child *child, int *status);
+/* Polls the child process in child without blocking, storing the wait status in *status when status is not NULL
+ * and the child has terminated. Returns 1 when the child is reaped, 0 while the child is still running, and -1
+ * on failure. */
 WUI_TK_EXPORT int wui_tk_proc_reap(wui_tk_proc_child *child, int *status);
+/* Closes the standard-stream pipe descriptors held in child and sets them to -1, without waiting for or
+ * terminating the child process. Does nothing when child is NULL or holds no valid pid. */
 WUI_TK_EXPORT void wui_tk_proc_child_close(wui_tk_proc_child *child);
 
-/* ---------------------------------------------------------------------------
- * OS platform helpers
- * --------------------------------------------------------------------------- */
 
 #ifdef __linux__
 #  define wui_tk_platform_madv_dontfork(p, n) madvise((p), (n), MADV_DONTFORK)
@@ -325,18 +351,36 @@ WUI_TK_EXPORT void wui_tk_proc_child_close(wui_tk_proc_child *child);
 #  define WUI_TK_MAP_ANONYMOUS MAP_ANONYMOUS
 #endif
 
+/* Creates a nonblocking wakeup descriptor, returns the readable descriptor, and stores the writable descriptor
+ * in *wr_fd when wr_fd is not NULL. Returns -1 and stores -1 in *wr_fd when wr_fd is not NULL and creation fails. */
 WUI_TK_EXPORT int wui_tk_platform_eventfd(int *wr_fd);
+/* Writes the NUL-terminated path of the running executable into out with size n. Returns 0 on success and -1
+ * when out is NULL, n is 0, the path is unavailable, or n is too small. */
 WUI_TK_EXPORT int wui_tk_platform_exe_path(char *out, size_t n);
+/* Writes the NUL-terminated platform resource directory into out with size n. Returns 0 on success and -1 when
+ * out is NULL, n is 0, no resource directory is available, or n is too small. */
 WUI_TK_EXPORT int wui_tk_platform_resource_dir(char *out, size_t n);
+/* Writes the platform default locale name into out with size n, truncating to fit when n is too small for the name. */
 WUI_TK_EXPORT void wui_tk_platform_locale_default(char *out, size_t n);
+/* Returns true when loc is a nonempty locale name accepted by the platform locale lookup. */
 WUI_TK_EXPORT bool wui_tk_platform_locale_valid(const char *loc);
+/* Returns a heap array of heap locale name strings and stores the count in *count when count is not NULL.
+ * The caller frees each string and then the array. Returns NULL when count is NULL or no list can be built. */
 WUI_TK_EXPORT char **wui_tk_platform_locales_list(size_t *count);
+/* Closes every file descriptor numbered at least first that the platform can close. */
 WUI_TK_EXPORT void wui_tk_platform_close_fds_from(int first);
+/* Requests platform-specific reservation of high-numbered file descriptors. */
 WUI_TK_EXPORT void wui_tk_platform_reserve_fds(void);
+/* Marks the calling thread interactive on platforms that support a thread priority hint. */
 WUI_TK_EXPORT void wui_tk_platform_thread_interactive(void);
+/* Opens url with the platform default handler when the scheme of url is http, https, ftp, or mailto.
+ * Does nothing when url is NULL or has any other scheme. */
 WUI_TK_EXPORT void wui_tk_platform_open_url(const char *url);
+/* Posts a platform desktop notification with title title and body body. */
 WUI_TK_EXPORT void wui_tk_platform_notify(const char *title, const char *body);
+/* Plays the platform system bell sound where the platform provides one. */
 WUI_TK_EXPORT void wui_tk_platform_bell(void);
+/* Returns true when the platform reports a high-contrast preference and false when no such preference is reported. */
 WUI_TK_EXPORT bool wui_tk_platform_prefers_high_contrast(void);
 
 /* Returns the operating system double-click interval in milliseconds, within
@@ -344,9 +388,6 @@ WUI_TK_EXPORT bool wui_tk_platform_prefers_high_contrast(void);
  * unavailable or outside that range. */
 WUI_TK_EXPORT uint32_t wui_tk_platform_double_click_ms(void);
 
-/* ---------------------------------------------------------------------------
- * Signal disposition helpers
- * --------------------------------------------------------------------------- */
 
 struct sigaction;
 
@@ -356,9 +397,6 @@ WUI_TK_EXPORT bool wui_tk_signal_ignore(int signo, struct sigaction *old);
 /* Restores signal disposition from *old. */
 WUI_TK_EXPORT void wui_tk_signal_restore(int signo, const struct sigaction *old);
 
-/* ---------------------------------------------------------------------------
- * Host telemetry observer
- * --------------------------------------------------------------------------- */
 
 /* Presentation synchronized to the display vertical blanking interval: presented_ns is a
  * vertical-blank-aligned display time, and the frame did not tear. */

@@ -81,6 +81,7 @@ WUI_TK_EXPORT float wui_tk_contrast_ratio(wui_tk_color a, wui_tk_color b);
 
 /* Global IEC 61966-2-1 sRGB/linear lookup tables initialized by wui_tk_srgb_build_luts(). */
 WUI_TK_EXPORT extern uint16_t wui_tk_srgb_to_linear[258];
+/* Global table mapping 16-bit linear-light values to sRGB bytes, initialized by wui_tk_srgb_build_luts(). */
 WUI_TK_EXPORT extern uint8_t wui_tk_srgb_from_linear[65540];
 
 /* Initializes the global IEC 61966-2-1 sRGB/linear lookup tables idempotently and thread-safely. */

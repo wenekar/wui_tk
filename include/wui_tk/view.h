@@ -54,9 +54,6 @@ struct wui_tk_icon;
 struct wui_tk_tabbar;
 struct wui_tk_cmd_palette;
 
-/* ---------------------------------------------------------------------------
- * Actions
- * --------------------------------------------------------------------------- */
 
 /* Retained widget action kinds emitted by interactive controls. A scroll container emits
  * WUI_TK_ACTION_SCROLL when wheel input, scrollbar dragging or paging, or Page Up or Page
@@ -105,9 +102,6 @@ typedef struct wui_tk_action_handler {
     void *userdata;
 } wui_tk_action_handler;
 
-/* ---------------------------------------------------------------------------
- * Keyboard, text edit, drag-and-drop, and pointer events
- * --------------------------------------------------------------------------- */
 
 /* Four-flag modifier subset (SHIFT, ALT, CTRL, and SUPER) for retained UI pointer, key,
  * and action payloads. Shares identical bit positions with the low four bits of
@@ -718,9 +712,6 @@ typedef bool (*wui_tk_capture_fn)(
     const wui_tk_ui_event *event,
     void *userdata);
 
-/* ---------------------------------------------------------------------------
- * Layout constraints, overlay placement, anchor helpers, and paint context
- * --------------------------------------------------------------------------- */
 
 /* Measure min/max bounds passed during two-pass layout. */
 typedef struct wui_tk_constraints {
@@ -794,35 +785,64 @@ typedef struct wui_tk_paint_box_style {
     int32_t shadow_blur;
 } wui_tk_paint_box_style;
 
+/* Writes the shadow offset, blur, and color resolved from style at scale into out; the
+ * radius argument does not affect the result. Returns false when style or out is NULL, when
+ * style sets no shadow, or when the resolved shadow color is transparent. */
 WUI_TK_EXPORT bool wui_tk_paint_shadow_style_of(
     const wui_tk_css_style *style,
     const wui_tk_css_scale_ctx *scale,
     int32_t radius,
     wui_tk_paint_box_style *out);
 
+/* Paints the shadow of style, translated by its shadow offset, over local. Returns true
+ * without painting when paint or style is NULL or the shadow color is transparent. */
 WUI_TK_EXPORT bool wui_tk_paint_box_shadow(
     wui_tk_paint_context *paint,
     wui_tk_rect2i local,
     const wui_tk_paint_box_style *style);
 
+/* Returns the paint box style resolved from style at scale, with the effective opacity
+ * applied to the background, border, and shadow colors. Returns a zeroed style when style
+ * is NULL. */
 WUI_TK_EXPORT wui_tk_paint_box_style wui_tk_paint_box_style_of(
     const wui_tk_css_style *style,
     const wui_tk_css_scale_ctx *scale);
 
+/* Paints the border and background of style inside local and, on success, writes the inset
+ * fill rectangle to out_fill when out_fill is non-NULL. Returns false when paint, style, or
+ * the paint scene is NULL or the scene overflows. */
 WUI_TK_EXPORT bool wui_tk_paint_box(
     wui_tk_paint_context *paint,
     wui_tk_rect2i local,
     const wui_tk_paint_box_style *style,
     wui_tk_rect2i *out_fill);
 
+/* Returns the paint bounds rectangle with its origin at (0, 0) and the size of paint.
+ * Returns an empty rectangle when paint is NULL. */
 WUI_TK_EXPORT wui_tk_rect2i wui_tk_paint_bounds(const wui_tk_paint_context *paint);
+/* Pushes local as the current clip rectangle on the paint scene. Returns false when paint
+ * is NULL or the scene rejects the clip. */
 WUI_TK_EXPORT bool wui_tk_paint_push_clip(wui_tk_paint_context *paint, wui_tk_rect2i local);
+/* Pops the most recently pushed clip rectangle from the paint scene. Returns false when
+ * paint is NULL or the scene has no clip to pop. */
 WUI_TK_EXPORT bool wui_tk_paint_pop_clip(wui_tk_paint_context *paint);
+/* Records a filled rectangle at local with color in the paint scene. Returns false when
+ * paint is NULL or the scene fails to record the rectangle. */
 WUI_TK_EXPORT bool wui_tk_paint_rect(wui_tk_paint_context *paint, wui_tk_rect2i local, wui_tk_color color);
+/* Records a rectangle outline at local with the given stroke width and color in the paint
+ * scene. Returns false when paint is NULL or the scene fails to record the outline. */
 WUI_TK_EXPORT bool wui_tk_paint_rect_stroke(wui_tk_paint_context *paint, wui_tk_rect2i local, int32_t width, wui_tk_color color);
+/* Records a rounded rectangle at local with the given corner radius and color in the paint
+ * scene. Returns false when paint is NULL or the scene fails to record the rectangle. */
 WUI_TK_EXPORT bool wui_tk_paint_rounded_rect(wui_tk_paint_context *paint, wui_tk_rect2i local, int32_t radius, wui_tk_color color);
+/* Records a shadow for local with the given corner radius and blur and with color in the
+ * paint scene. Returns false when paint is NULL or the scene fails to record the shadow. */
 WUI_TK_EXPORT bool wui_tk_paint_shadow(wui_tk_paint_context *paint, wui_tk_rect2i local, int32_t radius, int32_t blur, wui_tk_color color);
+/* Records image at position local in the paint scene. Returns false when paint is NULL or
+ * the scene fails to record the image. */
 WUI_TK_EXPORT bool wui_tk_paint_image(wui_tk_paint_context *paint, wui_tk_vec2i local, const wui_tk_image_ref *image);
+/* Records cell-grid text over local with the given grid text style and color in the paint
+ * scene. Returns false when paint is NULL or the scene fails to record the text. */
 WUI_TK_EXPORT bool wui_tk_paint_text(wui_tk_paint_context *paint, wui_tk_rect2i local, wui_tk_grid_text_style style, wui_tk_color color, wui_tk_str text);
 
 /* Records UTF-8 text in widget-local pixels with the font that the CSS font properties
@@ -848,9 +868,6 @@ WUI_TK_EXPORT bool wui_tk_paint_text_run(
     wui_tk_color color,
     wui_tk_str text);
 
-/* ---------------------------------------------------------------------------
- * Shared text caret & multi-click selection model
- * --------------------------------------------------------------------------- */
 
 typedef struct wui_tk_text_select {
     size_t caret;
@@ -881,9 +898,18 @@ typedef struct wui_tk_text_select_click {
     bool multiline;
 } wui_tk_text_select_click;
 
+/* Zeroes sel, clearing the caret, the anchor, and the gesture and click state. Accepts NULL
+ * sel as a no-op. */
 WUI_TK_EXPORT void wui_tk_text_select_clear(wui_tk_text_select *sel);
+/* Ends the current press gesture in sel by clearing the pressed and dragged flags and the
+ * click count, while preserving the caret and the anchor. Accepts NULL sel as a no-op. */
 WUI_TK_EXPORT void wui_tk_text_select_end(wui_tk_text_select *sel);
+/* Sets the caret of sel to offset and, unless extend is true, sets the anchor to the same
+ * offset. Accepts NULL sel as a no-op. */
 WUI_TK_EXPORT void wui_tk_text_select_to(wui_tk_text_select *sel, size_t offset, bool extend);
+/* Moves the caret of sel through text by one edit unit in the backward or forward direction
+ * and updates the anchor unless extend is true; without extend, a character move collapses
+ * an existing selection to its start or end. Accepts NULL sel as a no-op. */
 WUI_TK_EXPORT void wui_tk_text_select_move(
     wui_tk_text_select *sel,
     const char *text,
@@ -891,7 +917,12 @@ WUI_TK_EXPORT void wui_tk_text_select_move(
     wui_tk_edit_unit unit,
     bool backward,
     bool extend);
+/* Selects the whole range of length len by setting the anchor of sel to 0 and the caret to
+ * len. Accepts NULL sel as a no-op. */
 WUI_TK_EXPORT void wui_tk_text_select_all(wui_tk_text_select *sel, size_t len);
+/* Sets the anchor and caret of sel from start and end, clamped to UTF-8 boundaries in text
+ * of length len; when start equals end, sets both to the clamped caret. Accepts NULL sel as
+ * a no-op. */
 WUI_TK_EXPORT void wui_tk_text_select_apply(
     wui_tk_text_select *sel,
     const char *text,
@@ -899,11 +930,19 @@ WUI_TK_EXPORT void wui_tk_text_select_apply(
     size_t start,
     size_t end,
     size_t caret);
+/* Starts a selection press in sel from click, deriving the click count from click->clicks
+ * or from timing and distance and selecting the clicked unit on repeated selecting clicks.
+ * A single selecting click moves the caret to the clamped click offset, extending the
+ * selection when Shift is held, and a non-selecting click collapses the caret and anchor to
+ * that offset; accepts NULL sel or click as a no-op. */
 WUI_TK_EXPORT void wui_tk_text_select_press(
     wui_tk_text_select *sel,
     const char *text,
     size_t len,
     const wui_tk_text_select_click *click);
+/* Continues the press gesture in sel to offset at pos, updating the selection once the
+ * pointer moves beyond threshold_px from the press position. Returns false when sel is NULL
+ * or not pressed, when the threshold is not crossed, or when the gesture does not select. */
 WUI_TK_EXPORT bool wui_tk_text_select_drag(
     wui_tk_text_select *sel,
     const char *text,
@@ -911,21 +950,29 @@ WUI_TK_EXPORT bool wui_tk_text_select_drag(
     size_t offset,
     wui_tk_vec2i pos,
     int32_t threshold_px);
+/* Ends the pressed state of sel while preserving the caret, the anchor, and the click
+ * count. Accepts NULL sel as a no-op. */
 WUI_TK_EXPORT void wui_tk_text_select_release(wui_tk_text_select *sel);
+/* Writes the selected range of sel in order to start and end when those pointers are
+ * non-NULL. Returns false when sel is NULL or the anchor equals the caret. */
 WUI_TK_EXPORT bool wui_tk_text_select_range(
     const wui_tk_text_select *sel,
     size_t *start,
     size_t *end);
 
-/* ---------------------------------------------------------------------------
- * Style context & interned widget sub-part styles
- * --------------------------------------------------------------------------- */
 
 typedef uint32_t wui_tk_part_id;
 
+/* Returns the interned part ID for name, copying name into the part table on first use.
+ * Returns 0 when name is NULL or empty or allocation fails. */
 WUI_TK_EXPORT wui_tk_part_id wui_tk_part_intern(const char *name);
+/* Returns the borrowed interned name for part, valid until wui_tk_part_shutdown(). Returns
+ * NULL when part is 0. */
 WUI_TK_EXPORT const char *wui_tk_part_name(wui_tk_part_id part);
+/* Returns the current part table epoch, which wui_tk_part_shutdown() increments when it
+ * releases the table. */
 WUI_TK_EXPORT uint32_t wui_tk_part_epoch(void);
+/* Releases the interned part name table and increments the part epoch. */
 WUI_TK_EXPORT void wui_tk_part_shutdown(void);
 
 typedef struct wui_tk_part_slot {
@@ -950,25 +997,43 @@ typedef struct wui_tk_style_context {
     size_t path_cap;
 } wui_tk_style_context;
 
+/* Initializes context as an empty style context with the default CSS scale and generation
+ * 1. Accepts NULL context as a no-op. */
 WUI_TK_EXPORT void wui_tk_style_context_init(wui_tk_style_context *context);
+/* Releases the owned sheet and the element path owned by context and clears its sheet
+ * pointers. Accepts NULL context as a no-op. */
 WUI_TK_EXPORT void wui_tk_style_context_destroy(wui_tk_style_context *context);
+/* Sets the borrowed host sheet of context, rebuilds the merged sheet, and increments the
+ * context generation. Accepts NULL context as a no-op. */
 WUI_TK_EXPORT void wui_tk_style_context_set_sheet(
     wui_tk_style_context *context,
     const wui_tk_css_sheet *sheet);
+/* Sets the borrowed overlay sheet of context, rebuilds the merged sheet, and increments the
+ * context generation. Accepts NULL context as a no-op. */
 WUI_TK_EXPORT void wui_tk_style_context_set_overlay_sheet(
     wui_tk_style_context *context,
     const wui_tk_css_sheet *sheet);
+/* Stores the finite positive dpi_scale, cell_w, and cell_h values of scale in context and
+ * clears a nonpositive or nonfinite font_size; increments the generation when the stored
+ * scale changes. Accepts NULL context as a no-op. */
 WUI_TK_EXPORT void wui_tk_style_context_set_scale(
     wui_tk_style_context *context,
     wui_tk_css_scale_ctx scale);
+/* Returns the merged sheet of context. Returns the default sheet when context or its merged
+ * sheet is NULL. */
 WUI_TK_EXPORT const wui_tk_css_sheet *wui_tk_style_context_sheet(
     const wui_tk_style_context *context);
+/* Resolves the style for class_name and pseudo_flags in the sheet of context and returns
+ * the resolved style by value. */
 WUI_TK_EXPORT wui_tk_css_style wui_tk_style_context_style(
     const wui_tk_style_context *context,
     const char *class_name,
     unsigned pseudo_flags);
+/* Returns the generation of context, reporting a stored generation of 0 as 1. Returns 0
+ * when context is NULL. */
 WUI_TK_EXPORT uint64_t wui_tk_style_context_generation(
     const wui_tk_style_context *context);
+/* Applies the styles of context to the subtree rooted at root, without a font parent. */
 WUI_TK_EXPORT void wui_tk_style_context_apply(
     wui_tk_style_context *context,
     struct wui_tk_widget *root);
@@ -1008,9 +1073,6 @@ WUI_TK_EXPORT wui_tk_status wui_tk_widget_get_font_style(
     wui_tk_font_text_style *astyle,
     float *aline_height_px);
 
-/* ---------------------------------------------------------------------------
- * Retained widget base, vtable, CSS style transitions, and containers
- * --------------------------------------------------------------------------- */
 
 #define WUI_TK_CONTAINER_OF(ptr, type, member) \
     ((type *)((char *)(ptr) - offsetof(type, member)))
@@ -1183,13 +1245,25 @@ WUI_TK_EXPORT void wui_tk_widget_init(
 /* Destroys a widget and its descendants. Releases constructor-owned storage after active
  * dispatch completes. The caller releases storage passed to an init function. Accepts NULL. */
 WUI_TK_EXPORT void wui_tk_widget_destroy(struct wui_tk_widget *widget);
+/* Returns the accessibility ID assigned to widget. Returns 0 for a NULL widget. */
 WUI_TK_EXPORT uint64_t wui_tk_widget_accessibility_id(const struct wui_tk_widget *widget);
+/* Allocates and returns a new nonzero accessibility ID from the process-wide counter. */
 WUI_TK_EXPORT uint64_t wui_tk_widget_accessibility_id_allocate(void);
+/* Resets the process-wide accessibility ID counter to 1. */
 WUI_TK_EXPORT void wui_tk_widget_shutdown(void);
 
+/* Copies name as the accessible name of widget, clearing the accessible name when name is
+ * NULL. Returns false when widget is NULL or destroyed or copying name fails. */
 WUI_TK_EXPORT bool wui_tk_widget_set_accessible_name(struct wui_tk_widget *widget, const char *name);
+/* Copies description as the accessible description of widget, clearing the accessible
+ * description when description is NULL. Returns false when widget is NULL or destroyed or
+ * copying description fails. */
 WUI_TK_EXPORT bool wui_tk_widget_set_accessible_description(struct wui_tk_widget *widget, const char *description);
+/* Sets the accessibility invalid flag of widget. Returns false when widget is NULL or
+ * destroyed. */
 WUI_TK_EXPORT bool wui_tk_widget_set_accessible_invalid(struct wui_tk_widget *widget, bool invalid);
+/* Sets whether accessibility ignores widget. Does nothing when widget is NULL or destroyed
+ * or the flag is unchanged. */
 WUI_TK_EXPORT void wui_tk_widget_set_accessibility_ignored(struct wui_tk_widget *widget, bool ignored);
 
 /* Copies text as the static tooltip that the surface shows after the pointer rests on
@@ -1210,42 +1284,87 @@ WUI_TK_EXPORT const char *wui_tk_widget_tooltip(const struct wui_tk_widget *widg
 /* Appends an initialized, detached child. Returns false for invalid widgets, a cycle, or a
  * full container. Removing a constructor-owned child transfers ownership to the caller. */
 WUI_TK_EXPORT bool wui_tk_widget_add_child(struct wui_tk_widget *parent, struct wui_tk_widget *child);
+/* Appends count detached children from children to parent in order, rejecting the whole
+ * batch when a child is invalid, attached, duplicated, cyclic, or over the child limit.
+ * Returns false for an invalid parent or batch and adds no child on failure. */
 WUI_TK_EXPORT bool wui_tk_widget_add_children(struct wui_tk_widget *parent, struct wui_tk_widget *const children[], size_t count);
+/* Inserts the detached child into parent directly before before, appends child when before
+ * is NULL, and moves child within parent when child already belongs to parent. Returns
+ * false for invalid widgets, a cycle, a before widget outside parent, or a full container. */
 WUI_TK_EXPORT bool wui_tk_widget_insert_child(struct wui_tk_widget *parent, struct wui_tk_widget *child, struct wui_tk_widget *before);
+/* Detaches child from parent and transfers ownership of child storage to the caller.
+ * Returns false when parent or child is NULL or child is not a child of parent. */
 WUI_TK_EXPORT bool wui_tk_widget_remove_child(struct wui_tk_widget *parent, struct wui_tk_widget *child);
+/* Returns the number of children of widget. Returns 0 for a NULL widget. */
 WUI_TK_EXPORT size_t wui_tk_widget_child_count(const struct wui_tk_widget *widget);
+/* Returns the borrowed child of widget at index in child order. Returns NULL when widget is
+ * NULL or index is out of range. */
 WUI_TK_EXPORT struct wui_tk_widget *wui_tk_widget_child_at(const struct wui_tk_widget *widget, size_t index);
+/* Returns the surface that owns widget. Returns NULL for a NULL widget or a widget without
+ * a surface. */
 WUI_TK_EXPORT struct wui_tk_surface *wui_tk_widget_surface(const struct wui_tk_widget *widget);
 
+/* Sets the hidden flag of widget and invalidates measurement of its parent, or of widget
+ * when widget has no parent. Does nothing when widget is NULL or destroyed or the flag is
+ * unchanged. */
 WUI_TK_EXPORT void wui_tk_widget_set_hidden(struct wui_tk_widget *widget, bool hidden);
+/* Returns true when widget is hidden. Returns false for a NULL widget. */
 WUI_TK_EXPORT bool wui_tk_widget_is_hidden(const struct wui_tk_widget *widget);
 /* Disables input and applies :disabled to widget and its descendants while the flag
  * is set. Releases focus and pointer capture in the subtree. Accepts NULL. */
 WUI_TK_EXPORT void wui_tk_widget_set_disabled(struct wui_tk_widget *widget, bool disabled);
 /* Returns true when widget or an ancestor is disabled. Returns false for NULL. */
 WUI_TK_EXPORT bool wui_tk_widget_is_disabled(const struct wui_tk_widget *widget);
+/* Returns true when widget is destroyed. Returns false for a NULL widget. */
 WUI_TK_EXPORT bool wui_tk_widget_is_destroyed(const struct wui_tk_widget *widget);
+/* Sets the explicit placement of widget and invalidates layout of its parent, or of widget
+ * when widget has no parent. Does nothing for a NULL widget or when the placement is
+ * unchanged. */
 WUI_TK_EXPORT void wui_tk_widget_set_placement(struct wui_tk_widget *widget, wui_tk_placement placement);
+/* Returns the explicit placement of widget. Returns a zeroed placement for a NULL widget. */
 WUI_TK_EXPORT wui_tk_placement wui_tk_widget_placement(const struct wui_tk_widget *widget);
+/* Sets the fixed size of widget with each dimension clamped to at least 0 and invalidates
+ * measurement when the size changes. Accepts NULL widget as a no-op. */
 WUI_TK_EXPORT void wui_tk_widget_set_fixed_size(struct wui_tk_widget *widget, wui_tk_vec2i size);
+/* Sets the modal flag of widget and resyncs the modal widget of its surface. Does nothing
+ * for a NULL widget or when the flag is unchanged. */
 WUI_TK_EXPORT void wui_tk_widget_set_modal(struct wui_tk_widget *widget, bool modal);
+/* Sets the pointer-transparent flag of widget. Accepts NULL widget as a no-op. */
 WUI_TK_EXPORT void wui_tk_widget_set_pointer_transparent(struct wui_tk_widget *widget, bool transparent);
 
+/* Returns true when measurement or layout invalidation is pending on widget. Returns false
+ * for a NULL widget. */
 WUI_TK_EXPORT bool wui_tk_widget_needs_layout(const struct wui_tk_widget *widget);
+/* Returns true when measurement invalidation is pending on widget. Returns false for a NULL
+ * widget. */
 WUI_TK_EXPORT bool wui_tk_widget_needs_measure(const struct wui_tk_widget *widget);
+/* Returns true when the resolved style of widget is valid and matches the generation of the
+ * style context of its surface. Returns false for a NULL widget or an invalid style. */
 WUI_TK_EXPORT bool wui_tk_widget_is_style_current(const struct wui_tk_widget *widget);
 
 /* Registers the handler that receives actions from widget and its descendants. Return
  * true to consume an action or false to continue bubbling. The toolkit borrows userdata.
  * Pass NULL for fn to clear the handler. Accepts NULL widget. */
 WUI_TK_EXPORT void wui_tk_widget_set_action_handler(struct wui_tk_widget *widget, wui_tk_action_fn fn, void *userdata);
+/* Registers fn and userdata as the direct event handler of widget, replacing any previous
+ * handler. Pass NULL for fn to clear the handler. Does nothing for a NULL or destroyed
+ * widget. */
 WUI_TK_EXPORT void wui_tk_widget_set_event_handler(struct wui_tk_widget *widget, wui_tk_event_fn fn, void *userdata);
+/* Registers fn and userdata as the top-down key-capture callback of widget, replacing any
+ * previous callback. Pass NULL for fn to clear the callback. Does nothing for a NULL or
+ * destroyed widget. */
 WUI_TK_EXPORT void wui_tk_widget_set_key_capture(struct wui_tk_widget *widget, wui_tk_capture_fn fn, void *userdata);
+/* Registers fn and userdata as the destroy observer of widget, replacing any previous
+ * observer. Pass NULL for fn to clear the observer. Does nothing for a NULL or destroyed
+ * widget. */
 WUI_TK_EXPORT void wui_tk_widget_set_destroy_observer(
     struct wui_tk_widget *widget,
     void (*fn)(struct wui_tk_widget *widget, void *userdata),
     void *userdata);
 
+/* Dispatches event through widget and its descendants, including hit testing for pointer
+ * events. Returns false when widget or event is NULL, when widget is destroyed, or when no
+ * widget consumes the event. */
 WUI_TK_EXPORT bool wui_tk_widget_event(struct wui_tk_widget *widget, const wui_tk_ui_event *event);
 
 /* Copies the application classes, ID, and tag, and invalidates CSS matching. Built-in
@@ -1276,25 +1395,63 @@ WUI_TK_EXPORT void wui_tk_widget_invalidate(struct wui_tk_widget *widget);
  * Measurement invalidation also invalidates layout. Accepts NULL. */
 WUI_TK_EXPORT void wui_tk_widget_invalidate_flags(struct wui_tk_widget *widget, uint32_t flags);
 
+/* Sets the focusable flag of widget, releasing surface focus when clearing the flag on the
+ * focused widget. Does nothing for a NULL widget or when the flag is unchanged. */
 WUI_TK_EXPORT void wui_tk_widget_set_focusable(struct wui_tk_widget *widget, bool focusable);
+/* Returns true when widget is focusable and not disabled. Returns false for a NULL widget. */
 WUI_TK_EXPORT bool wui_tk_widget_is_focusable(const struct wui_tk_widget *widget);
+/* Sets the keeps-press-focus flag of widget. Accepts NULL widget as a no-op. */
 WUI_TK_EXPORT void wui_tk_widget_set_keeps_press_focus(struct wui_tk_widget *widget, bool keeps);
+/* Replaces the style pseudo-class flags of widget and invalidates the style when the change
+ * can affect CSS matching. Does nothing for a NULL widget or when the flags are unchanged. */
 WUI_TK_EXPORT void wui_tk_widget_set_style_pseudo(struct wui_tk_widget *widget, unsigned pseudo_flags);
+/* Returns the style pseudo-class flags of widget, including the disabled flag derived from
+ * the disabled state of widget. Returns 0 for a NULL widget. */
 WUI_TK_EXPORT unsigned wui_tk_widget_style_pseudo(const struct wui_tk_widget *widget);
+/* Invalidates the resolved style of widget and its descendants and marks the subtree
+ * style-dirty. Accepts NULL widget as a no-op. */
 WUI_TK_EXPORT void wui_tk_widget_restyle(struct wui_tk_widget *widget);
+/* Delivers action to the action handlers of source and its ancestors until a handler
+ * consumes the action. Returns true when a handler consumes the action and false for a NULL
+ * or destroyed source or when no handler consumes it. */
 WUI_TK_EXPORT bool wui_tk_widget_notify(struct wui_tk_widget *source, wui_tk_action action);
 
+/* Gives keyboard focus to widget on its surface. Does nothing when widget is NULL or has no
+ * surface. */
 WUI_TK_EXPORT void wui_tk_widget_focus(struct wui_tk_widget *widget);
+/* Returns true when widget is the focused widget of its surface. Returns false for a NULL
+ * widget or a widget without a surface. */
 WUI_TK_EXPORT bool wui_tk_widget_has_focus(const struct wui_tk_widget *widget);
+/* Captures the pointer for widget on its surface and dismisses the surface tooltip. Does
+ * nothing unless widget has a surface, is visible, and is not disabled. */
 WUI_TK_EXPORT void wui_tk_widget_capture_pointer(struct wui_tk_widget *widget);
+/* Releases pointer capture from widget when widget currently captures the pointer. Does
+ * nothing otherwise. */
 WUI_TK_EXPORT void wui_tk_widget_release_pointer(struct wui_tk_widget *widget);
+/* Returns true when widget captures the pointer on its surface. Returns false for a NULL
+ * widget or a widget without a surface. */
 WUI_TK_EXPORT bool wui_tk_widget_is_captured(const struct wui_tk_widget *widget);
+/* Returns true when widget is NULL, destroyed, owned by a surface other than surface, or
+ * not visible. */
 WUI_TK_EXPORT bool wui_tk_widget_stale(const struct wui_tk_surface *surface, const struct wui_tk_widget *widget);
+/* Routes a pointer event through the tree rooted at root to the hit widget, stopping
+ * bubbling at the modal widget when applicable. Returns false when root or event is NULL,
+ * when event is not a pointer event, when root is not visible, or when no widget consumes
+ * the event. */
 WUI_TK_EXPORT bool wui_tk_widget_route_pointer(struct wui_tk_widget *root, const wui_tk_ui_event *event);
 
+/* Measures widget within constraints through the measure callback of widget or the default
+ * stack measurement, stores the size clamped to constraints, and clears measurement
+ * invalidation. Returns a zero size for a NULL or destroyed widget. */
 WUI_TK_EXPORT wui_tk_vec2i wui_tk_widget_measure(struct wui_tk_widget *widget, wui_tk_constraints constraints);
+/* Lays out widget and its children inside bounds in surface coordinates and clears layout
+ * invalidation. Does nothing for a NULL or destroyed widget. */
 WUI_TK_EXPORT void wui_tk_widget_layout(struct wui_tk_widget *widget, wui_tk_rect2i bounds);
+/* Places widget at bounds, laying out widget when bounds changed or layout invalidation is
+ * pending. Does nothing for a NULL or destroyed widget. */
 WUI_TK_EXPORT void wui_tk_widget_place(struct wui_tk_widget *widget, wui_tk_rect2i bounds);
+/* Places child inside parent_bounds according to the placement of child. Does nothing when
+ * child is NULL or hidden. */
 WUI_TK_EXPORT void wui_tk_widget_place_child(struct wui_tk_widget *child, wui_tk_rect2i parent_bounds);
 
 /* Returns the widget rectangle in surface pixels from the latest layout, including the scroll
@@ -1332,7 +1489,12 @@ WUI_TK_EXPORT wui_tk_status wui_tk_widget_set_scroll_offset(
  * surface. */
 WUI_TK_EXPORT wui_tk_status wui_tk_widget_scroll_into_view(struct wui_tk_widget *widget);
 
+/* Returns a borrowed pointer to the resolved CSS style of widget. Returns NULL for a NULL
+ * widget. */
 WUI_TK_EXPORT const wui_tk_css_style *wui_tk_widget_style(const struct wui_tk_widget *widget);
+/* Returns the text of widget as a borrowed string for label, button, input, dropdown,
+ * toggle, and icon widgets, selected by the name in widget->ops. Returns an empty string
+ * for a NULL or destroyed widget and for widgets without text. */
 WUI_TK_EXPORT wui_tk_str wui_tk_widget_text(const struct wui_tk_widget *widget);
 
 static inline wui_tk_vec2i wui_tk_widget_to_local(const struct wui_tk_widget *widget, wui_tk_vec2i surface) {
@@ -1382,13 +1544,12 @@ WUI_TK_EXPORT wui_tk_widget *wui_tk_row_new(wui_tk_widget *parent);
 /* Creates a vertical box and appends it to parent. Pass NULL for a detached box.
  * Returns NULL on allocation failure or when parent rejects the child. */
 WUI_TK_EXPORT wui_tk_widget *wui_tk_column_new(wui_tk_widget *parent);
+/* Sets the layout direction of box and invalidates measurement when the direction changes.
+ * Accepts NULL box as a no-op. */
 WUI_TK_EXPORT void wui_tk_box_set_direction(wui_tk_box *box, wui_tk_box_direction direction);
 /* Returns the base widget borrowed from box, or NULL for a NULL handle. */
 WUI_TK_EXPORT wui_tk_widget *wui_tk_box_widget(wui_tk_box *box);
 
-/* ---------------------------------------------------------------------------
- * Surface, overlays, modal focus stack, DND hover, IME, and post queue
- * --------------------------------------------------------------------------- */
 
 typedef enum wui_tk_drop_mark {
     WUI_TK_DROP_MARK_NONE = 0,
@@ -1536,28 +1697,58 @@ WUI_TK_EXPORT bool wui_tk_surface_finish(struct wui_tk_surface *surface);
 /* Destroys surface (and frees storage if allocated by wui_tk_surface_create). Accepts NULL. */
 WUI_TK_EXPORT void wui_tk_surface_destroy(struct wui_tk_surface *surface);
 
+/* Runs fn with userdata at once when surface is NULL or not busy, or queues fn on surface
+ * to run after the current surface work finishes. Returns false when fn is NULL or queuing
+ * fails. */
 WUI_TK_EXPORT bool wui_tk_surface_post(
     struct wui_tk_surface *surface,
     wui_tk_post_fn fn,
     void *userdata);
+/* Returns true when surface is executing widget work. Returns false for a NULL surface. */
 WUI_TK_EXPORT bool wui_tk_surface_busy(const struct wui_tk_surface *surface);
 
+/* Updates the drag-hover state of surface for target and writes the enter flag for target
+ * through enter when enter is non-NULL. Returns the previous hover target that the drag
+ * left, or NULL. */
 WUI_TK_EXPORT struct wui_tk_widget *wui_tk_surface_drag_hover(
     struct wui_tk_surface *surface,
     struct wui_tk_widget *target,
     bool *enter);
+/* Returns the current drag-hover target of surface. Returns NULL for a NULL surface or when
+ * no drag-hover target is set. */
 WUI_TK_EXPORT struct wui_tk_widget *wui_tk_surface_drag_target(const struct wui_tk_surface *surface);
 
+/* Sets root as the root widget of surface, detaching the previous root and all overlays
+ * when root changes. Returns false when surface is NULL or root is destroyed or already has
+ * a parent. */
 WUI_TK_EXPORT bool wui_tk_surface_set_root(struct wui_tk_surface *surface, struct wui_tk_widget *root);
+/* Returns the root widget of surface. Returns NULL for a NULL surface or a surface without
+ * a root. */
 WUI_TK_EXPORT struct wui_tk_widget *wui_tk_surface_root(const struct wui_tk_surface *surface);
 
+/* Adds overlay to the overlays of surface and attaches overlay to surface. Returns false
+ * when surface or overlay is NULL, when overlay is destroyed or has a parent, when overlay
+ * belongs to another surface, or when the overlay list cannot grow. */
 WUI_TK_EXPORT bool wui_tk_surface_add_overlay(struct wui_tk_surface *surface, struct wui_tk_widget *overlay);
+/* Removes overlay from the overlays of surface and detaches overlay from surface. Returns
+ * false when overlay is not an overlay of surface. */
 WUI_TK_EXPORT bool wui_tk_surface_remove_overlay(struct wui_tk_surface *surface, struct wui_tk_widget *overlay);
+/* Returns the number of overlays on surface. Returns 0 for a NULL surface. */
 WUI_TK_EXPORT size_t wui_tk_surface_overlay_count(const struct wui_tk_surface *surface);
+/* Returns the overlay of surface at index in overlay order. Returns NULL for a NULL surface
+ * or an out-of-range index. */
 WUI_TK_EXPORT struct wui_tk_widget *wui_tk_surface_overlay_at(const struct wui_tk_surface *surface, size_t index);
 
+/* Sets the borrowed host CSS sheet of surface, rebuilds the merged sheet in the style
+ * context of surface, and invalidates measurement of the root. Accepts NULL surface as a
+ * no-op. */
 WUI_TK_EXPORT void wui_tk_surface_set_sheet(struct wui_tk_surface *surface, const wui_tk_css_sheet *sheet);
+/* Sets the borrowed overlay CSS sheet of surface and rebuilds the merged sheet in the style
+ * context of surface. Accepts NULL surface as a no-op. */
 WUI_TK_EXPORT void wui_tk_surface_set_overlay_sheet(struct wui_tk_surface *surface, const wui_tk_css_sheet *sheet);
+/* Copies palette and metrics into surface, using the dark palette preset for a NULL palette
+ * and default metrics for NULL or invalid metrics, and invalidates measurement of the root.
+ * Accepts NULL surface as a no-op. */
 WUI_TK_EXPORT void wui_tk_surface_set_theme(
     struct wui_tk_surface *surface,
     const wui_tk_palette *palette,
@@ -1596,9 +1787,17 @@ WUI_TK_EXPORT void wui_tk_surface_set_scale(struct wui_tk_surface *surface, wui_
  * values that are not positive; font_size is 0 when the default font size applies. Returns a
  * zeroed scale context when surface is NULL. */
 WUI_TK_EXPORT wui_tk_css_scale_ctx wui_tk_surface_scale(const struct wui_tk_surface *surface);
+/* Sets the viewport size of surface, cancelling the tooltip and invalidating measurement of
+ * the root and overlays when the size changes, and prepares surface. Accepts NULL surface
+ * as a no-op. */
 WUI_TK_EXPORT void wui_tk_surface_resize(struct wui_tk_surface *surface, wui_tk_vec2i viewport);
+/* Returns the viewport size of surface. Returns a zero size for a NULL surface. */
 WUI_TK_EXPORT wui_tk_vec2i wui_tk_surface_viewport(const struct wui_tk_surface *surface);
 
+/* Dispatches event to the widgets of surface according to the kind of event, including
+ * overlays, the modal widget, and the focused widget. Returns true when a widget consumes
+ * event and false when surface or event is NULL, when surface is busy, or when no widget
+ * consumes event. */
 WUI_TK_EXPORT bool wui_tk_surface_dispatch(struct wui_tk_surface *surface, const wui_tk_ui_event *event);
 /* Delivers a window focus change event to root and, when the focused widget on surface
  * does not lie on the path from the open modal or root to its ancestors, to the focused
@@ -1608,52 +1807,131 @@ WUI_TK_EXPORT void wui_tk_surface_deliver_window_focus(
     struct wui_tk_surface *surface,
     struct wui_tk_widget *root,
     const wui_tk_ui_event *event);
+/* Sets the default focus widget of surface, used as the key target when no widget is
+ * focused. Accepts NULL surface as a no-op, and a NULL widget clears the default focus
+ * widget. */
 WUI_TK_EXPORT void wui_tk_surface_set_default_focus(struct wui_tk_surface *surface, struct wui_tk_widget *widget);
+/* Returns the widget that receives key and text events on surface: the focused widget,
+ * otherwise the modal widget, otherwise a nonstale default focus widget, otherwise the
+ * root. Returns NULL for a NULL surface. */
 WUI_TK_EXPORT struct wui_tk_widget *wui_tk_surface_key_target(const struct wui_tk_surface *surface);
+/* Returns the command scope declared closest to the key target of surface, walking from the
+ * key target to its ancestors. Returns the app command scope when no ancestor declares a
+ * scope or surface is NULL. */
 WUI_TK_EXPORT uint8_t wui_tk_surface_command_scope(const struct wui_tk_surface *surface);
+/* Marks deferred key text on surface as kept for the current key dispatch so that a host
+ * adapter retains the text instead of replacing it. Accepts NULL surface as a no-op. */
 WUI_TK_EXPORT void wui_tk_surface_keep_key_text(struct wui_tk_surface *surface);
+/* Returns true when deferred key text is marked kept on surface for the current dispatch.
+ * Returns false for a NULL surface. */
 WUI_TK_EXPORT bool wui_tk_surface_key_text_kept(const struct wui_tk_surface *surface);
 
+/* Moves keyboard focus on surface to widget, sending focus-out and focus-in events, or
+ * clears focus when widget is NULL. A stale or disabled widget does not take focus, and a
+ * NULL surface is a no-op. */
 WUI_TK_EXPORT void wui_tk_surface_focus(struct wui_tk_surface *surface, struct wui_tk_widget *widget);
+/* Returns the focused widget of surface. Returns NULL for a NULL surface or when no widget
+ * is focused. */
 WUI_TK_EXPORT struct wui_tk_widget *wui_tk_surface_focused(const struct wui_tk_surface *surface);
+/* Returns the pointer-capturing widget of surface. Returns NULL for a NULL surface or when
+ * no widget captures the pointer. */
 WUI_TK_EXPORT struct wui_tk_widget *wui_tk_surface_captured(const struct wui_tk_surface *surface);
+/* Returns the context target widget of surface. Returns NULL for a NULL surface. */
 WUI_TK_EXPORT struct wui_tk_widget *wui_tk_surface_context_target(const struct wui_tk_surface *surface);
+/* Sets the context target of surface to target when target belongs to surface and clears
+ * the context target otherwise. Accepts NULL surface as a no-op. */
 WUI_TK_EXPORT void wui_tk_surface_set_context_target(struct wui_tk_surface *surface, struct wui_tk_widget *target);
+/* Moves focus on surface to the next focusable widget after the focused widget in the modal
+ * or root tree, wrapping to the first focusable widget. Returns false when surface or the
+ * root of surface is NULL or no widget is focusable. */
 WUI_TK_EXPORT bool wui_tk_surface_focus_next(struct wui_tk_surface *surface);
+/* Moves focus on surface to the previous focusable widget before the focused widget in the
+ * modal or root tree, wrapping to the last focusable widget. Returns false when surface or
+ * the root of surface is NULL or no widget is focusable. */
 WUI_TK_EXPORT bool wui_tk_surface_focus_prev(struct wui_tk_surface *surface);
+/* Clears pointer capture on surface and sends a capture-lost event to the captured widget.
+ * Accepts NULL surface as a no-op. */
 WUI_TK_EXPORT void wui_tk_surface_cancel_capture(struct wui_tk_surface *surface);
+/* Returns true when surface has a modal widget. Returns false for a NULL surface. */
 WUI_TK_EXPORT bool wui_tk_surface_has_modal(const struct wui_tk_surface *surface);
 
+/* Returns the topmost widget on surface at pos, testing overlays from last to first before
+ * the root. Returns NULL for a NULL surface or when no widget contains pos. */
 WUI_TK_EXPORT struct wui_tk_widget *wui_tk_surface_hit_test(struct wui_tk_surface *surface, wui_tk_vec2i pos);
+/* Returns the drop target widget on surface at pos. Returns NULL when no widget is hit or
+ * the hit widget lies outside the modal widget of surface. */
 WUI_TK_EXPORT struct wui_tk_widget *wui_tk_surface_drop_target(struct wui_tk_surface *surface, wui_tk_vec2i pos);
+/* Dispatches event to target on surface, stopping bubbling at the modal widget when target
+ * lies in the modal subtree. Returns false when surface, target, or event is NULL or no
+ * widget consumes event. */
 WUI_TK_EXPORT bool wui_tk_surface_drop_event(struct wui_tk_surface *surface, struct wui_tk_widget *target, const wui_tk_ui_event *event);
 
+/* Returns the cursor for the pointer position of surface from the captured or hovered
+ * widget chain, falling back to the arrow cursor. Returns the arrow cursor for a NULL
+ * surface. */
 WUI_TK_EXPORT wui_tk_cursor wui_tk_surface_cursor(const struct wui_tk_surface *surface);
+/* Advances time-dependent state on surface to now_ms by ticking the root, the overlays, and
+ * the tooltip of surface. Returns true when a frame is due at now_ms and false for a NULL
+ * or busy surface. */
 WUI_TK_EXPORT bool wui_tk_surface_tick(struct wui_tk_surface *surface, uint64_t now_ms);
+/* Returns the next tick deadline in milliseconds stored on surface. Returns 0 for a NULL
+ * surface or when surface is idle. */
 WUI_TK_EXPORT uint64_t wui_tk_surface_next_deadline(const struct wui_tk_surface *surface);
 
+/* Returns true when the host of surface provides a copy-text callback. Returns false for a
+ * NULL surface. */
 WUI_TK_EXPORT bool wui_tk_surface_can_copy(const struct wui_tk_surface *surface);
+/* Returns true when the host of surface provides a paste-text callback. Returns false for a
+ * NULL surface. */
 WUI_TK_EXPORT bool wui_tk_surface_can_paste(const struct wui_tk_surface *surface);
+/* Copies text through the copy-text host callback of surface. Returns false when surface,
+ * text, or the copy-text callback is NULL. */
 WUI_TK_EXPORT bool wui_tk_surface_copy_text(struct wui_tk_surface *surface, const char *text);
+/* Requests text through the paste-text host callback of surface for delivery to the focused
+ * widget. Returns false when surface, the focused widget, or the paste-text callback is
+ * NULL. */
 WUI_TK_EXPORT bool wui_tk_surface_paste_text(struct wui_tk_surface *surface);
+/* Returns true when the host of surface provides a copy-primary callback. Returns false for
+ * a NULL surface. */
 WUI_TK_EXPORT bool wui_tk_surface_can_copy_primary(const struct wui_tk_surface *surface);
+/* Returns true when the host of surface provides a paste-primary callback. Returns false
+ * for a NULL surface. */
 WUI_TK_EXPORT bool wui_tk_surface_can_paste_primary(const struct wui_tk_surface *surface);
+/* Copies text through the copy-primary host callback of surface. Returns false when
+ * surface, text, or the copy-primary callback is NULL. */
 WUI_TK_EXPORT bool wui_tk_surface_copy_primary(struct wui_tk_surface *surface, const char *text);
+/* Requests text through the paste-primary host callback of surface. Returns false when
+ * surface or the paste-primary callback is NULL. */
 WUI_TK_EXPORT bool wui_tk_surface_paste_primary(struct wui_tk_surface *surface);
+/* Reports input through the set-text-input host callback of surface. Returns false when
+ * surface or the set-text-input callback is NULL. */
 WUI_TK_EXPORT bool wui_tk_surface_set_text_input(struct wui_tk_surface *surface, const wui_tk_text_input *input);
+/* Opens target through the open-url host callback of surface. Returns false when surface or
+ * the open-url callback is NULL, when target is NULL, or when target is empty. */
 WUI_TK_EXPORT bool wui_tk_surface_open_url(struct wui_tk_surface *surface, const char *target);
+/* Returns the double-click interval in milliseconds reported by the host callback of
+ * surface. Returns WUI_TK_DOUBLE_CLICK_FALLBACK_MS for a NULL surface or a NULL callback. */
 WUI_TK_EXPORT uint32_t wui_tk_surface_double_click_interval_ms(const struct wui_tk_surface *surface);
 
+/* Requests a frame on surface, invoking the request-frame host callback when no frame
+ * request is pending. Accepts NULL surface as a no-op. */
 WUI_TK_EXPORT void wui_tk_surface_request_frame(struct wui_tk_surface *surface);
+/* Returns true when a frame request is pending on surface. Returns false for a NULL
+ * surface. */
 WUI_TK_EXPORT bool wui_tk_surface_frame_pending(const struct wui_tk_surface *surface);
+/* Clears a pending frame request on surface and returns whether a request was pending.
+ * Returns false for a NULL surface. */
 WUI_TK_EXPORT bool wui_tk_surface_take_frame_request(struct wui_tk_surface *surface);
 
+/* Prepares the widget tree of surface by preparing widgets, applying styles, and measuring
+ * and laying out the root and overlays. Does nothing for a NULL or busy surface. */
 WUI_TK_EXPORT void wui_tk_surface_prepare(struct wui_tk_surface *surface);
+/* Builds the scene of surface into scene from the root, overlays, and tooltip widget of
+ * surface; a NULL surface resets scene to an empty scene. Returns WUI_TK_ERR_INVALID_ARG
+ * when scene is NULL or surface is busy, WUI_TK_ERR_OUT_OF_MEMORY when the scene cannot
+ * reset, and WUI_TK_ERR_OVERFLOW when a widget cannot append a valid scene. */
 WUI_TK_EXPORT wui_tk_status wui_tk_surface_build_scene(struct wui_tk_surface *surface, wui_tk_scene *scene);
 
-/* ---------------------------------------------------------------------------
- * Declarative node descriptors and view reconciliation
- * --------------------------------------------------------------------------- */
 
 /* Declarative node kind discriminant for wui_tk_node_desc.
  * Values 0..10 remain stable; 11..20 extend with retained widgets. */
@@ -1901,40 +2179,85 @@ typedef struct wui_tk_view_diagnostic {
     wui_tk_str detail;
 } wui_tk_view_diagnostic;
 
+/* Returns a static message describing error. Returns the unknown-error message for an
+ * unrecognized error value. */
 WUI_TK_EXPORT const char *wui_tk_view_error_message(wui_tk_view_error error);
 
+/* Mounts root as a new declarative view and returns the view. Writes a diagnostic to
+ * out_diag when out_diag is non-NULL and returns NULL on failure. */
 WUI_TK_EXPORT struct wui_tk_view *wui_tk_view_mount(
     const wui_tk_node_desc *root,
     wui_tk_view_diagnostic *out_diag);
 
+/* Updates view to match root, reconciling the mounted widget tree of view against root.
+ * Returns false on failure and writes a diagnostic to out_diag when out_diag is non-NULL. */
 WUI_TK_EXPORT bool wui_tk_view_update(
     struct wui_tk_view *view,
     const wui_tk_node_desc *root,
     wui_tk_view_diagnostic *out_diag);
 
+/* Destroys view and the widgets owned by view and releases the storage of view. Accepts
+ * NULL view as a no-op; destroying view during an update defers destruction until the
+ * update finishes. */
 WUI_TK_EXPORT void wui_tk_view_destroy(struct wui_tk_view *view);
+/* Returns the root widget of view. Returns NULL for a NULL view or a view without a root. */
 WUI_TK_EXPORT struct wui_tk_widget *wui_tk_view_root(const struct wui_tk_view *view);
+/* Returns the widget mounted in view under key. Returns NULL for a NULL view, an empty key,
+ * or a key with no widget in view. */
 WUI_TK_EXPORT struct wui_tk_widget *wui_tk_view_find_key(
     const struct wui_tk_view *view,
     wui_tk_str key);
 
+/* Returns the box handle of the widget mounted in view under key for a row, column, or
+ * stack node. Returns NULL when view or key does not identify such a widget. */
 WUI_TK_EXPORT struct wui_tk_box *wui_tk_view_box(struct wui_tk_view *view, const char *key);
+/* Returns the label handle of the widget mounted in view under key for a label node.
+ * Returns NULL when view or key does not identify such a widget. */
 WUI_TK_EXPORT struct wui_tk_label *wui_tk_view_label(struct wui_tk_view *view, const char *key);
+/* Returns the button handle of the widget mounted in view under key for a button node.
+ * Returns NULL when view or key does not identify such a widget. */
 WUI_TK_EXPORT struct wui_tk_button *wui_tk_view_button(struct wui_tk_view *view, const char *key);
+/* Returns the input handle of the widget mounted in view under key for an input node.
+ * Returns NULL when view or key does not identify such a widget. */
 WUI_TK_EXPORT struct wui_tk_input *wui_tk_view_input(struct wui_tk_view *view, const char *key);
+/* Returns the dropdown handle of the widget mounted in view under key for a dropdown node.
+ * Returns NULL when view or key does not identify such a widget. */
 WUI_TK_EXPORT struct wui_tk_dropdown *wui_tk_view_dropdown(struct wui_tk_view *view, const char *key);
+/* Returns the scrollview handle of the widget mounted in view under key for a scrollview
+ * node. Returns NULL when view or key does not identify such a widget. */
 WUI_TK_EXPORT struct wui_tk_scrollview *wui_tk_view_scrollview(struct wui_tk_view *view, const char *key);
+/* Returns the list handle of the widget mounted in view under key for a list node. Returns
+ * NULL when view or key does not identify such a widget. */
 WUI_TK_EXPORT struct wui_tk_list *wui_tk_view_list(struct wui_tk_view *view, const char *key);
+/* Returns the menu handle of the widget mounted in view under key for a menu node. Returns
+ * NULL when view or key does not identify such a widget. */
 WUI_TK_EXPORT struct wui_tk_menu *wui_tk_view_menu(struct wui_tk_view *view, const char *key);
+/* Returns the toggle handle of the widget mounted in view under key for a checkbox, radio,
+ * or switch node. Returns NULL when view or key does not identify such a widget. */
 WUI_TK_EXPORT struct wui_tk_toggle *wui_tk_view_toggle(struct wui_tk_view *view, const char *key);
+/* Returns the slider handle of the widget mounted in view under key for a slider node.
+ * Returns NULL when view or key does not identify such a widget. */
 WUI_TK_EXPORT struct wui_tk_slider *wui_tk_view_slider(struct wui_tk_view *view, const char *key);
+/* Returns the progress handle of the widget mounted in view under key for a progress node.
+ * Returns NULL when view or key does not identify such a widget. */
 WUI_TK_EXPORT struct wui_tk_progress *wui_tk_view_progress(struct wui_tk_view *view, const char *key);
+/* Returns the spinner handle of the widget mounted in view under key for a spinner node.
+ * Returns NULL when view or key does not identify such a widget. */
 WUI_TK_EXPORT struct wui_tk_spinner *wui_tk_view_spinner(struct wui_tk_view *view, const char *key);
+/* Returns the icon handle of the widget mounted in view under key for an icon node. Returns
+ * NULL when view or key does not identify such a widget. */
 WUI_TK_EXPORT struct wui_tk_icon *wui_tk_view_icon(struct wui_tk_view *view, const char *key);
+/* Returns the tabbar handle of the widget mounted in view under key for a tabbar node.
+ * Returns NULL when view or key does not identify such a widget. */
 WUI_TK_EXPORT struct wui_tk_tabbar *wui_tk_view_tabbar(struct wui_tk_view *view, const char *key);
+/* Returns the command palette handle of the widget mounted in view under key for a palette
+ * node. Returns NULL when view or key does not identify such a widget. */
 WUI_TK_EXPORT struct wui_tk_cmd_palette *wui_tk_view_cmd_palette(struct wui_tk_view *view, const char *key);
 
 #ifdef WUI_TK_ENABLE_JSON
+/* Serializes the widget tree rooted at the root of surface as a JSON string allocated in
+ * scratch_arena. Returns an empty string when surface, the root of surface, or
+ * scratch_arena is NULL or serialization fails. */
 WUI_TK_EXPORT wui_tk_str wui_tk_view_inspect_json(
     const struct wui_tk_surface *surface,
     wui_tk_arena *scratch_arena);

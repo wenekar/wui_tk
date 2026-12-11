@@ -178,9 +178,10 @@ if get_option('install')
         install_headers('include/yasl/vulkan.h', subdir: 'yasl')
     endif
     pkgconfig = import('pkgconfig')
-    # yasl calls no Vulkan entry point. The application supplies the loader and
-    # links it. A consumer of <yasl/vulkan.h> still needs <vulkan/vulkan.h>, so the
-    # private pkg-config requirement supplies the Vulkan Cflags.
+    # yasl never links the Vulkan loader; it calls entry points obtained
+    # through the application-supplied loader. A consumer of <yasl/vulkan.h>
+    # still needs <vulkan/vulkan.h>, so the private pkg-config requirement
+    # supplies the Vulkan Cflags.
     vulkan_pc_requirement = (has_vulkan and vulkan_dep.type_name() == 'pkgconfig') ? 'vulkan' : []
     pkgconfig.generate(yasl_lib, name: 'yasl',
         description: 'Desktop surfaces for application-owned rendering',

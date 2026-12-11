@@ -15,9 +15,6 @@
 extern "C" {
 #endif
 
-/* ---------------------------------------------------------------------------
- * Commands and command scopes
- * --------------------------------------------------------------------------- */
 
 /* Command identifier. WUI_TK_COMMAND_NONE (0) runs no command.
  * App command IDs are stable; widget commands receive IDs via wui_tk_command_add(). */
@@ -113,35 +110,53 @@ typedef struct wui_tk_command_registry {
     size_t cap;
 } wui_tk_command_registry;
 
+/* Initializes reg to an empty command registry. Does nothing when reg is NULL. */
 WUI_TK_EXPORT void wui_tk_command_registry_init(wui_tk_command_registry *reg);
+/* Frees the command array owned by reg and resets reg to an empty registry. Does nothing when reg is NULL. */
 WUI_TK_EXPORT void wui_tk_command_registry_free(wui_tk_command_registry *reg);
+/* Allocates and returns the lowest unused command scope below WUI_TK_COMMAND_SCOPE_COUNT.
+ * Returns WUI_TK_COMMAND_SCOPE_APP when no scope remains available. */
 WUI_TK_EXPORT uint8_t wui_tk_command_scope_new(void);
+/* Releases scope for reuse and detaches any registry registered for scope.
+ * Does nothing for WUI_TK_COMMAND_SCOPE_APP or a scope at or above WUI_TK_COMMAND_SCOPE_COUNT. */
 WUI_TK_EXPORT void wui_tk_command_scope_release(uint8_t scope);
+/* Adds a command named name with label label in scope to reg and returns the new command ID.
+ * Stores name and label without copying either string, so name and label must stay valid while reg is in use.
+ * Returns WUI_TK_COMMAND_NONE when reg or name is NULL or empty, scope is WUI_TK_COMMAND_SCOPE_APP,
+ * out of range, or unallocated, scope belongs to another registry, or no command ID or memory remains. */
 WUI_TK_EXPORT wui_tk_command_id wui_tk_command_add(
     wui_tk_command_registry *reg,
     uint8_t scope,
     const char *name,
     const char *label);
+/* Returns the command with id in scope from reg, falling back to the WUI_TK_COMMAND_SCOPE_APP scope.
+ * Returns NULL when reg is NULL, id is WUI_TK_COMMAND_NONE, or no command matches. */
 WUI_TK_EXPORT const wui_tk_command *wui_tk_command_find(
     const wui_tk_command_registry *reg,
     uint8_t scope,
     wui_tk_command_id id);
+/* Returns the command named name in reg by case-insensitive ASCII match, preferring a non-APP-scope command over
+ * an APP-scope command with the same name. Returns NULL when reg is NULL, name is NULL or empty, or no command matches. */
 WUI_TK_EXPORT const wui_tk_command *wui_tk_command_find_name(
     const wui_tk_command_registry *reg,
     const char *name);
+/* Returns the command named name in scope from reg, falling back to the WUI_TK_COMMAND_SCOPE_APP scope, by
+ * case-insensitive ASCII match. Returns NULL when reg is NULL, name is NULL or empty, scope is out of range,
+ * or no command matches. */
 WUI_TK_EXPORT const wui_tk_command *wui_tk_command_find_name_scoped(
     const wui_tk_command_registry *reg,
     uint8_t scope,
     const char *name);
+/* Returns the label of the command with id in scope from reg. Returns an empty string when no command matches
+ * or the matching command has no label. */
 WUI_TK_EXPORT const char *wui_tk_command_label(
     const wui_tk_command_registry *reg,
     uint8_t scope,
     wui_tk_command_id id);
+/* Returns the process-wide built-in registry of application commands, initialized on the first call.
+ * The returned registry has static storage duration and must not be freed by the caller. */
 WUI_TK_EXPORT const wui_tk_command_registry *wui_tk_command_builtin(void);
 
-/* ---------------------------------------------------------------------------
- * Pointer events and tablet pen metadata
- * --------------------------------------------------------------------------- */
 
 typedef enum wui_tk_pointer_button {
     WUI_TK_POINTER_BUTTON_PRIMARY = 0,
@@ -207,9 +222,6 @@ static inline bool wui_tk_pointer_wheel_is_horizontal(int button) {
     return button == WUI_TK_POINTER_WHEEL_LEFT || button == WUI_TK_POINTER_WHEEL_RIGHT;
 }
 
-/* ---------------------------------------------------------------------------
- * Keyboard, text, IME, drop, and event queue
- * --------------------------------------------------------------------------- */
 
 struct wui_tk_keymap;
 
@@ -446,22 +458,34 @@ typedef enum wui_tk_input_push_result {
     WUI_TK_INPUT_PUSH_EVICTED_MOTION
 } wui_tk_input_push_result;
 
+/* Adds ev to q, merging a motion or compatible scroll event into the preceding queued event when one applies.
+ * Returns WUI_TK_INPUT_PUSH_OK when ev is queued or merged, WUI_TK_INPUT_PUSH_EVICTED_MOTION when a queued motion
+ * event was evicted to make room, and WUI_TK_INPUT_PUSH_DROPPED when q or ev is NULL, ev has kind NONE, a paste,
+ * drop-files, or key text payload exceeds the remaining input text limit, or q is full with a non-motion head. */
 WUI_TK_EXPORT wui_tk_input_push_result wui_tk_input_queue_add(
     wui_tk_input_queue *q,
     const wui_tk_input_event *ev);
 
+/* Copies len bytes from uris into a drop-files event at pos in q. Returns len on success and 0 when q or uris is
+ * NULL, len is 0, the payload exceeds the remaining input text limit, allocation fails, or q drops the event. */
 WUI_TK_EXPORT size_t wui_tk_input_queue_push_drop_files(
     wui_tk_input_queue *q,
     const char *uris,
     size_t len,
     wui_tk_vec2i pos);
 
+/* Copies len bytes from data into a paste event marked as dropped at pos in q. Returns len on success and 0 when
+ * q or data is NULL, len is 0, the payload exceeds the remaining input text limit, allocation fails, or q drops
+ * the event. */
 WUI_TK_EXPORT size_t wui_tk_input_queue_push_drop_text(
     wui_tk_input_queue *q,
     const char *data,
     size_t len,
     wui_tk_vec2i pos);
 
+/* Copies mime and len bytes from data into a typed drop event at pos in q. Returns len on success and 0 when q,
+ * mime, or data is NULL, mime or len is empty, the payload exceeds the remaining input text limit, allocation
+ * fails, or q drops the event. */
 WUI_TK_EXPORT size_t wui_tk_input_queue_push_drop(
     wui_tk_input_queue *q,
     const char *mime,
@@ -469,11 +493,16 @@ WUI_TK_EXPORT size_t wui_tk_input_queue_push_drop(
     size_t len,
     wui_tk_vec2i pos);
 
+/* Queues a drag event for mime at pos in q, or a drag-leave event when mime is empty. Returns strlen(mime) for a
+ * drag event, 1 for a drag-leave event, and 0 when q or mime is NULL, allocation fails, or q drops the event. */
 WUI_TK_EXPORT size_t wui_tk_input_queue_push_drag(
     wui_tk_input_queue *q,
     const char *mime,
     wui_tk_vec2i pos);
 
+/* Copies len bytes from data into an IME event with begin, end, revision, and edit in q. Returns len on success
+ * and 0 when data is NULL with a nonzero len, the payload exceeds the remaining input text limit, allocation
+ * fails, or q drops the event. */
 WUI_TK_EXPORT size_t wui_tk_input_queue_push_ime(
     wui_tk_input_queue *q,
     const char *data,
@@ -483,6 +512,8 @@ WUI_TK_EXPORT size_t wui_tk_input_queue_push_ime(
     uint64_t revision,
     bool edit);
 
+/* Copies len bytes from data into a paste event in q. Returns len on success and 0 when q or data is NULL, len is 0,
+ * the payload exceeds the remaining input text limit, allocation fails, or q drops the event. */
 WUI_TK_EXPORT size_t wui_tk_input_queue_push_paste(
     wui_tk_input_queue *q,
     const char *data,
@@ -500,21 +531,32 @@ static inline int wui_tk_input_scroll_clamp(int lines) {
     return lines;
 }
 
+/* Splits len bytes of text at UTF-8 sequence boundaries into text events tagged with source and queues each event
+ * in q. Returns the number of bytes queued, which is less than len when q drops an event. */
 WUI_TK_EXPORT size_t wui_tk_input_queue_push_text(
     wui_tk_input_queue *q,
     const char *text,
     size_t len,
     wui_tk_input_text_source source);
 
+/* Removes the oldest event from q into out, merging following compatible scroll events into out.
+ * The caller owns payload pointers in out and releases them with wui_tk_input_event_release().
+ * Returns false when q or out is NULL or q is empty. */
 WUI_TK_EXPORT bool wui_tk_input_queue_take(wui_tk_input_queue *q, wui_tk_input_event *out);
+/* Releases the payload of every queued event and empties q. Does nothing when q is NULL. */
 WUI_TK_EXPORT void wui_tk_input_queue_reset(wui_tk_input_queue *q);
+/* Frees the payload owned by ev according to the kind of ev and clears the payload fields in ev.
+ * Does nothing when ev is NULL or the kind of ev owns no payload. */
 WUI_TK_EXPORT void wui_tk_input_event_release(wui_tk_input_event *ev);
 
 typedef struct wui_tk_input_keyboard_state {
     uint64_t down[(WUI_TK_INPUT_KEY_COUNT + 63) / 64];
 } wui_tk_input_keyboard_state;
 
+/* Clears every key-down bit in s. Does nothing when s is NULL. */
 WUI_TK_EXPORT void wui_tk_input_keyboard_reset(wui_tk_input_keyboard_state *s);
+/* Sets the key-down bit for ev->key in s on press or repeat and clears the bit on release.
+ * Ignores a NULL s or ev and a key outside the wui_tk_key range. */
 WUI_TK_EXPORT void wui_tk_input_keyboard_update(
     wui_tk_input_keyboard_state *s,
     const wui_tk_input_key_event *ev);
@@ -533,6 +575,7 @@ typedef struct wui_tk_shortcut_policy {
     unsigned tab_accel;
 } wui_tk_shortcut_policy;
 
+/* Shortcut modifier policy for the build platform: the accel, accel_alt, zoom, and tab_accel modifier masks. */
 WUI_TK_EXPORT extern const wui_tk_shortcut_policy wui_tk_platform_shortcuts;
 
 #define WUI_TK_INPUT_SHORTCUT_KEY_COUNT 768
@@ -548,11 +591,17 @@ typedef enum wui_tk_input_key_route {
     WUI_TK_INPUT_KEY_DROPPED
 } wui_tk_input_key_route;
 
+/* Returns the shortcut-routing numeric ID for the key in ev: ev->key when set, otherwise 512 plus ev->base when
+ * ev->base is below 256. Returns 0 when ev is NULL. */
 WUI_TK_EXPORT unsigned wui_tk_input_key_id(const wui_tk_input_key_event *ev);
+/* Returns true when a binding in the WUI_TK_COMMAND_SCOPE_APP scope of km matches ev. */
 WUI_TK_EXPORT bool wui_tk_keymap_match(
     const struct wui_tk_keymap *km,
     const wui_tk_input_key_event *ev);
 
+/* Routes the key event key with routing ID key_id through shortcut routing in the WUI_TK_COMMAND_SCOPE_APP
+ * scope of km, queueing a shortcut event in q on a match and writing the matched command to *out_sc when
+ * out_sc is not NULL. Returns the route in wui_tk_input_key_route for the key event. */
 WUI_TK_EXPORT wui_tk_input_key_route wui_tk_shortcut_route_key(
     const struct wui_tk_keymap *km,
     wui_tk_input_queue *q,
@@ -561,6 +610,9 @@ WUI_TK_EXPORT wui_tk_input_key_route wui_tk_shortcut_route_key(
     unsigned key_id,
     wui_tk_command_id *out_sc);
 
+/* Routes the key event key with routing ID key_id through shortcut routing in scope of km, falling back to the
+ * WUI_TK_COMMAND_SCOPE_APP scope, queueing a shortcut event in q on a match and writing the matched command to
+ * *out_sc when out_sc is not NULL. Returns the route in wui_tk_input_key_route for the key event. */
 WUI_TK_EXPORT wui_tk_input_key_route wui_tk_shortcut_route_key_scoped(
     const struct wui_tk_keymap *km,
     wui_tk_input_queue *q,
@@ -570,9 +622,6 @@ WUI_TK_EXPORT wui_tk_input_key_route wui_tk_shortcut_route_key_scoped(
     uint8_t scope,
     wui_tk_command_id *out_sc);
 
-/* ---------------------------------------------------------------------------
- * Keybindings, keymaps, and input config
- * --------------------------------------------------------------------------- */
 
 #define WUI_TK_KEYMAP_INITIAL_CAP 8
 
@@ -599,62 +648,106 @@ typedef struct wui_tk_keymap {
     bool hash_valid;
 } wui_tk_keymap;
 
+/* Initializes km to an empty keymap. Release any previous keymap contents with wui_tk_keymap_free() first.
+ * Does nothing when km is NULL. */
 WUI_TK_EXPORT void wui_tk_keymap_init(wui_tk_keymap *km);
+/* Frees the hash tables and bind array owned by km and resets km to an empty keymap. Does nothing when km is NULL. */
 WUI_TK_EXPORT void wui_tk_keymap_free(wui_tk_keymap *km);
+/* Removes every binding from km and invalidates the lookup hash, retaining the allocated arrays.
+ * Does nothing when km is NULL. */
 WUI_TK_EXPORT void wui_tk_keymap_clear(wui_tk_keymap *km);
+/* Replaces the bindings in scope in dst with the bindings in scope from src. Returns false when dst or src is
+ * NULL, scope is out of range, or allocation fails while copying. */
 WUI_TK_EXPORT bool wui_tk_keymap_copy_scope(
     wui_tk_keymap *dst,
     const wui_tk_keymap *src,
     uint8_t scope);
+/* Removes every binding in scope from km and invalidates the lookup hash. Does nothing when km is NULL. */
 WUI_TK_EXPORT void wui_tk_keymap_clear_scope(wui_tk_keymap *km, uint8_t scope);
+/* Replaces the contents of km with the default bindings derived from policy p for style.
+ * Release any previous keymap contents with wui_tk_keymap_free() before calling. Does nothing when km or p is NULL. */
 WUI_TK_EXPORT void wui_tk_keymap_defaults(
     wui_tk_keymap *km,
     const wui_tk_shortcut_policy *p,
     wui_tk_keybind_style style);
+/* Applies a 'chord = action' spec, or 'clear', to km in the WUI_TK_COMMAND_SCOPE_APP scope, resolving action
+ * names in the built-in command registry. Returns false when km or spec is NULL, spec is malformed, the chord or
+ * action is unrecognized, or allocation fails. */
 WUI_TK_EXPORT bool wui_tk_keymap_apply_spec(wui_tk_keymap *km, const char *spec);
+/* Applies a 'chord = action' spec, or 'clear', to km in scope, resolving action names in the built-in command
+ * registry with fallback to the WUI_TK_COMMAND_SCOPE_APP scope. Returns false when km or spec is NULL, scope is
+ * out of range, spec is malformed, the chord or action is unrecognized, or allocation fails. */
 WUI_TK_EXPORT bool wui_tk_keymap_apply_spec_scoped(
     wui_tk_keymap *km,
     uint8_t scope,
     const char *spec);
+/* Applies a 'chord = action' spec, or 'clear', to km in scope, resolving action names in reg with fallback to the
+ * built-in registry. Returns false when km, spec, or reg is NULL, scope is out of range, spec is malformed, the
+ * chord or action is unrecognized, or allocation fails. */
 WUI_TK_EXPORT bool wui_tk_keymap_apply_spec_registry(
     wui_tk_keymap *km,
     const wui_tk_command_registry *reg,
     uint8_t scope,
     const char *spec);
+/* Returns the command bound to ev in the WUI_TK_COMMAND_SCOPE_APP scope of km.
+ * Returns WUI_TK_COMMAND_NONE when km or ev is NULL or no binding matches ev. */
 WUI_TK_EXPORT wui_tk_command_id wui_tk_keymap_lookup(
     const wui_tk_keymap *km,
     const wui_tk_input_key_event *ev);
+/* Returns the command bound to ev in scope of km, falling back to the WUI_TK_COMMAND_SCOPE_APP scope.
+ * Returns WUI_TK_COMMAND_NONE when km or ev is NULL, scope is out of range, or no binding matches ev. */
 WUI_TK_EXPORT wui_tk_command_id wui_tk_keymap_lookup_scoped(
     const wui_tk_keymap *km,
     const wui_tk_input_key_event *ev,
     uint8_t scope);
+/* Formats the chord mods, codepoint, and key as a display string into out with size sz, NUL-terminated.
+ * Returns false when out is NULL, sz is 0, the chord has no recognized key, or the formatted string does not fit. */
 WUI_TK_EXPORT bool wui_tk_input_format_chord(
     unsigned mods,
     uint32_t codepoint,
     uint16_t key,
     char *out,
     size_t sz);
+/* Formats the first chord bound to action in the WUI_TK_COMMAND_SCOPE_APP scope of km into out with size sz.
+ * Returns false when km or out is NULL, sz is 0, action is WUI_TK_COMMAND_NONE, no binding for action formats, or
+ * the formatted string does not fit. */
 WUI_TK_EXPORT bool wui_tk_keymap_format_action_chord(
     const wui_tk_keymap *km,
     wui_tk_command_id action,
     char *out,
     size_t sz);
+/* Formats the first chord bound to action in scope of km into out with size sz. Returns false when km or out is
+ * NULL, sz is 0, action is WUI_TK_COMMAND_NONE, scope is out of range, no binding for action in scope formats, or
+ * the formatted string does not fit. */
 WUI_TK_EXPORT bool wui_tk_keymap_format_action_chord_scoped(
     const wui_tk_keymap *km,
     wui_tk_command_id action,
     uint8_t scope,
     char *out,
     size_t sz);
+/* Parses s case-insensitively as 'legacy' or 'modern' into *out. Returns false when s or out is NULL or s names
+ * neither style. */
 WUI_TK_EXPORT bool wui_tk_input_parse_keybind_style(const char *s, wui_tk_keybind_style *out);
+/* Parses s as '+'-separated modifier names followed by a key token into *mods, *codepoint, and *key.
+ * Returns false when s, mods, codepoint, or key is NULL, or s is empty, too long, or names an unrecognized
+ * modifier or key. */
 WUI_TK_EXPORT bool wui_tk_input_parse_chord(
     const char *s,
     unsigned *mods,
     uint32_t *codepoint,
     uint16_t *key);
+/* Parses s as a command name in the built-in registry, case-insensitively, into *out; 'none' parses as
+ * WUI_TK_COMMAND_NONE. Returns false when s or out is NULL or s names no built-in command. */
 WUI_TK_EXPORT bool wui_tk_input_parse_action(const char *s, wui_tk_command_id *out);
+/* Replaces the WUI_TK_COMMAND_SCOPE_APP bindings in km with the default bindings for style from the platform
+ * shortcut policy, preserving bindings in other scopes. Does nothing when km is NULL. */
 WUI_TK_EXPORT void wui_tk_keymap_reset(wui_tk_keymap *km, wui_tk_keybind_style style);
 
+/* Selects the input configuration file for identity, or the file named by WUI_TK_INPUT_CONFIG when set, and
+ * writes a commented default configuration file when the selected file does not exist. */
 WUI_TK_EXPORT void wui_tk_input_config_init(const wui_tk_app_identity *identity);
+/* Resets km to the default bindings for the configured keybind style, then applies bindings from the input
+ * configuration file selected by wui_tk_input_config_init(). Does nothing when km is NULL. */
 WUI_TK_EXPORT void wui_tk_input_config_load(wui_tk_keymap *km);
 
 #ifdef __cplusplus

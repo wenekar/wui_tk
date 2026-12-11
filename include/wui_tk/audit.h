@@ -303,9 +303,6 @@ WUI_TK_EXPORT wui_tk_str wui_tk_audit_scene_lint_to_json(
     const wui_tk_scene_lint_report *report,
     wui_tk_arena *arena);
 
-/* ---------------------------------------------------------------------------
- * Retained widget tree inspection, sub-parts, selector queries, and overlays
- * --------------------------------------------------------------------------- */
 
 /* One named sub-rectangle reported by widget debug_parts for hit/lint inspection. */
 typedef struct wui_tk_debug_part_item {
@@ -322,12 +319,19 @@ typedef struct wui_tk_debug_parts {
     int32_t cap;
 } wui_tk_debug_parts;
 
+/* Frees the text copies and the item array owned by parts and resets parts to an empty collection.
+ * Does nothing when parts is NULL. */
 WUI_TK_EXPORT void wui_tk_debug_parts_free(wui_tk_debug_parts *parts);
+/* Appends a named sub-rectangle part with index and rect to out, without text. Stores name without copying it.
+ * Does nothing when out is NULL or allocation for the new part fails. */
 WUI_TK_EXPORT void wui_tk_debug_part(
     wui_tk_debug_parts *out,
     const char *name,
     int32_t index,
     wui_tk_rect2i rect);
+/* Appends a named sub-rectangle part with index and rect to out, copying len bytes of text into an owned
+ * NUL-terminated string when text is not NULL and len is greater than 0. Stores name without copying it.
+ * Does nothing when out is NULL or allocation for the new part fails. */
 WUI_TK_EXPORT void wui_tk_debug_part_text(
     wui_tk_debug_parts *out,
     const char *name,
@@ -335,6 +339,8 @@ WUI_TK_EXPORT void wui_tk_debug_part_text(
     wui_tk_rect2i rect,
     const char *text,
     size_t len);
+/* Clears the existing parts in out, freeing their text copies, then collects the debug parts reported by widget
+ * and widget scroll parts. Does nothing when out is NULL and collects nothing for a NULL or destroyed widget. */
 WUI_TK_EXPORT void wui_tk_debug_collect_parts(
     const struct wui_tk_widget *widget,
     wui_tk_debug_parts *out);
@@ -347,18 +353,30 @@ typedef struct wui_tk_debug_view {
     const wui_tk_scene *scene;
 } wui_tk_debug_view;
 
+/* Returns the type name of widget, or 'widget' when widget, widget->ops, or the type name is NULL. */
 WUI_TK_EXPORT const char *wui_tk_debug_type_name(const struct wui_tk_widget *widget);
+/* Finds the first widget under root matching selector. Selector forms are a '/'-separated child-index path from
+ * root, a '~' overlay path, a '0x' hexadecimal address, and a '.class', '#id', '@debug_key', or bare type-name
+ * selector searched in root and overlays. Returns NULL when root or selector is NULL, selector is empty, or no
+ * widget matches. */
 WUI_TK_EXPORT const struct wui_tk_widget *wui_tk_debug_find(
     const struct wui_tk_widget *root,
     const char *selector);
+/* Writes the debug path of widget relative to root into buf with capacity cap as '/'-separated child indices, or
+ * as '~overlay_index' followed by child indices for a widget in an overlay. Returns false when buf is NULL, cap
+ * is below 2, widget is not in the tree of root, or the path does not fit in buf. */
 WUI_TK_EXPORT bool wui_tk_debug_path(
     const struct wui_tk_widget *root,
     const struct wui_tk_widget *widget,
     char *buf,
     size_t cap);
+/* Returns the frontmost widget under root containing point p, considering child order, clipping, hidden and
+ * pointer-transparent state, and widget debug parts. Returns NULL when no widget under root contains p. */
 WUI_TK_EXPORT const struct wui_tk_widget *wui_tk_debug_widget_at(
     const struct wui_tk_widget *root,
     wui_tk_vec2i p);
+/* Returns the widget in the tree of view->root that owns scene operation op_index of view->scene.
+ * Returns NULL when view or view->scene is NULL, op_index belongs to no scope, or the owner is not in the tree. */
 WUI_TK_EXPORT const struct wui_tk_widget *wui_tk_debug_op_owner(
     const wui_tk_debug_view *view,
     int32_t op_index);
@@ -369,19 +387,29 @@ WUI_TK_EXPORT wui_tk_rect2i wui_tk_debug_text_box(
     const wui_tk_scene *scene,
     const wui_tk_scene_op *op);
 
+/* Writes the widget tree starting at start as JSON into j, using view->root when start is NULL and including
+ * surface overlays at the root. A negative max_depth means no depth limit. Writes a JSON null when view or start
+ * is NULL or start is not in the tree of view->root. */
 WUI_TK_EXPORT void wui_tk_debug_write_tree(
     wui_tk_json_writer *j,
     const wui_tk_debug_view *view,
     const struct wui_tk_widget *start,
     int32_t max_depth);
+/* Writes a JSON description of widget, including style, parts, and pixel text operations owned by widget, into j.
+ * Writes a JSON null when view or widget is NULL or widget is not in the tree of view->root. */
 WUI_TK_EXPORT void wui_tk_debug_write_widget(
     wui_tk_json_writer *j,
     const wui_tk_debug_view *view,
     const struct wui_tk_widget *widget);
+/* Writes a JSON hit report for point p in view into j: the point, the target widget at p, the ancestor stack of
+ * the target with the parts containing p, and up to 8 scene operations under p. Writes a JSON null when view or
+ * view->root is NULL. */
 WUI_TK_EXPORT void wui_tk_debug_write_hit(
     wui_tk_json_writer *j,
     const wui_tk_debug_view *view,
     wui_tk_vec2i p);
+/* Writes a JSON summary and the operations of view->scene into j, restricted to operations owned by filter when
+ * filter is not NULL. Writes a JSON null when view or view->scene is NULL. */
 WUI_TK_EXPORT void wui_tk_debug_write_scene(
     wui_tk_json_writer *j,
     const wui_tk_debug_view *view,
@@ -403,10 +431,14 @@ typedef struct wui_tk_debug_lint {
     int32_t offset;
 } wui_tk_debug_lint;
 
+/* Collects scene lint findings of view->scene for vertical centering, overflow, and row alignment.
+ * Returns the total number of findings and stores the first cap findings in out when out is not NULL.
+ * Returns 0 when view or view->scene is NULL. */
 WUI_TK_EXPORT int32_t wui_tk_debug_lint_scene(
     const wui_tk_debug_view *view,
     wui_tk_debug_lint *out,
     int32_t cap);
+/* Writes a JSON object with the count and findings collected by wui_tk_debug_lint_scene(view) into j. */
 WUI_TK_EXPORT void wui_tk_debug_write_lint(
     wui_tk_json_writer *j,
     const wui_tk_debug_view *view);
@@ -432,6 +464,10 @@ typedef struct wui_tk_debug_overlay {
     bool has_pointer;
 } wui_tk_debug_overlay;
 
+/* Appends debug overlay drawing selected by overlay->flags, including the highlighted focused or selected widget
+ * and the part under overlay->pointer, to scene using view. Returns false when the appended operations overflow
+ * scene and true otherwise, including when scene, view, view->root, or overlay is NULL, overlay->flags is 0, or
+ * scene is invalid. */
 WUI_TK_EXPORT bool wui_tk_debug_overlay_append(
     wui_tk_scene *scene,
     const wui_tk_debug_view *view,

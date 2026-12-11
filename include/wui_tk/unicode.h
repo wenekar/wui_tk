@@ -129,7 +129,6 @@ typedef bool (*wui_tk_utf8_grapheme_fn)(size_t start, size_t end, void *userdata
  * Return true to continue iteration or false to stop early. */
 typedef bool (*wui_tk_utf8_word_fn)(size_t start, size_t end, bool is_word, void *userdata);
 
-/* ---- UTF-8 codec & cell-width predicates (src/base/unicode/scan.c) ---- */
 
 /* Advances a streaming DFA UTF-8 decoder by one byte. Returns WUI_TK_UTF8_ACCEPT,
  * WUI_TK_UTF8_REJECT, or an intermediate state. */
@@ -171,7 +170,6 @@ WUI_TK_EXPORT bool wui_tk_unicode_emoji_presentation(uint32_t cp);
 /* Returns true when cp is a spacing combining mark. */
 WUI_TK_EXPORT bool wui_tk_unicode_spacing_mark(uint32_t cp);
 
-/* ---- UAX#29 property lookup & steppers (src/base/unicode/uax29.c) ---- */
 
 /* Looks up Unicode 17.0.0 UAX#29 properties for code point cp in O(1) time. */
 WUI_TK_EXPORT wui_tk_uax29_prop wui_tk_uax29_prop_for(uint32_t cp);
