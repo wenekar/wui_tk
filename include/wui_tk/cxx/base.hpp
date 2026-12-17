@@ -116,59 +116,11 @@ public:
         return wui_tk_arena_dup_str(&m_arena, to_str(sv));
     }
 
-    wui_tk_bytes dup_bytes(std::span<const uint8_t> bytes) noexcept {
-        return wui_tk_arena_dup_bytes(&m_arena, to_bytes(bytes));
-    }
-
     wui_tk_arena *raw() noexcept { return &m_arena; }
     const wui_tk_arena *raw() const noexcept { return &m_arena; }
 
 private:
     wui_tk_arena m_arena{};
-};
-
-/* Owning RAII wrapper around wui_tk_frame_arenas. */
-class FrameArenas {
-public:
-    FrameArenas() noexcept = default;
-
-    explicit FrameArenas(size_t block_size) noexcept {
-        (void)wui_tk_frame_arenas_init(&m_arenas, block_size);
-    }
-
-    ~FrameArenas() noexcept {
-        wui_tk_frame_arenas_destroy(&m_arenas);
-    }
-
-    FrameArenas(const FrameArenas&) = delete;
-    FrameArenas& operator=(const FrameArenas&) = delete;
-
-    FrameArenas(FrameArenas&& other) noexcept : m_arenas(other.m_arenas) {
-        other.m_arenas = wui_tk_frame_arenas{};
-    }
-
-    FrameArenas& operator=(FrameArenas&& other) noexcept {
-        if (this != &other) {
-            wui_tk_frame_arenas_destroy(&m_arenas);
-            m_arenas = other.m_arenas;
-            other.m_arenas = wui_tk_frame_arenas{};
-        }
-        return *this;
-    }
-
-    wui_tk_arena *begin(uint64_t frame_index) noexcept {
-        return wui_tk_frame_arenas_begin(&m_arenas, frame_index);
-    }
-
-    wui_tk_arena *current() noexcept {
-        return wui_tk_frame_arenas_current(&m_arenas);
-    }
-
-    wui_tk_frame_arenas *raw() noexcept { return &m_arenas; }
-    const wui_tk_frame_arenas *raw() const noexcept { return &m_arenas; }
-
-private:
-    wui_tk_frame_arenas m_arenas{};
 };
 
 /* Owning RAII wrapper around wui_tk_slot_pool. */

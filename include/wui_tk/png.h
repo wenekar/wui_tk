@@ -27,7 +27,10 @@ WUI_TK_EXPORT bool wui_tk_png_write_xrgb(
     int32_t stride_pixels);
 
 /* Writes a straight-alpha RGBA8 byte buffer as a 32-bit RGBA PNG file at path.
- * Returns true on success or false on invalid arguments or I/O failure. */
+ * Requires non-NULL path and rgba, a width of 1 to 2^22 pixels, a height of 1 to
+ * 2^24 pixels, and stride_bytes >= 4 * size.x. Returns false without opening the
+ * file if any check fails. Encoding or I/O failure returns false and can leave
+ * a truncated file. */
 WUI_TK_EXPORT bool wui_tk_png_write_rgba8(
     const char *path,
     const uint8_t *rgba,
@@ -43,15 +46,6 @@ WUI_TK_EXPORT bool wui_tk_png_encode_rgba8(
     int32_t stride_bytes,
     wui_tk_png_write_fn write_fn,
     void *userdata);
-
-/* Encodes a straight-alpha RGBA8 byte buffer into a heap-allocated PNG byte buffer.
- * Caller owns *out_bytes and must release the allocation with free(). */
-WUI_TK_EXPORT bool wui_tk_png_encode_rgba8_alloc(
-    const uint8_t *rgba,
-    wui_tk_vec2i size,
-    int32_t stride_bytes,
-    uint8_t **out_bytes,
-    size_t *out_size);
 
 #ifdef __cplusplus
 }

@@ -1,4 +1,4 @@
-/* Chunked linear bump arena and ping-pong frame arena implementations. */
+/* Chunked linear bump arena implementation. */
 
 #include "wui_tk/arena.h"
 
@@ -224,68 +224,4 @@ wui_tk_str wui_tk_arena_dup_str(wui_tk_arena *arena, wui_tk_str s) {
     }
     buf[len] = '\0';
     return wui_tk_str_from(buf, len);
-}
-
-wui_tk_bytes wui_tk_arena_dup_bytes(wui_tk_arena *arena, wui_tk_bytes b) {
-    if (!arena) {
-        return wui_tk_bytes_from(NULL, 0);
-    }
-    size_t len = wui_tk_bytes_is_empty(b) ? 0u : b.len;
-    uint8_t *buf = (uint8_t *)wui_tk_arena_alloc(arena, len > 0 ? len : 1u, 1u);
-    if (!buf) {
-        return wui_tk_bytes_from(NULL, 0);
-    }
-    if (len > 0) {
-        memcpy(buf, b.data, len);
-    }
-    return wui_tk_bytes_from(len > 0 ? buf : NULL, len);
-}
-
-wui_tk_status wui_tk_frame_arenas_init(wui_tk_frame_arenas *fa, size_t block_size) {
-    if (!fa) {
-        return WUI_TK_ERR_INVALID_ARG;
-    }
-    memset(fa, 0, sizeof(*fa));
-    wui_tk_status st0 = wui_tk_arena_init(&fa->arenas[0], block_size);
-    if (st0 != WUI_TK_OK) {
-        return st0;
-    }
-    wui_tk_status st1 = wui_tk_arena_init(&fa->arenas[1], block_size);
-    if (st1 != WUI_TK_OK) {
-        wui_tk_arena_destroy(&fa->arenas[0]);
-        return st1;
-    }
-    fa->initialized = 1u;
-    return WUI_TK_OK;
-}
-
-void wui_tk_frame_arenas_destroy(wui_tk_frame_arenas *fa) {
-    if (!fa) {
-        return;
-    }
-    wui_tk_arena_destroy(&fa->arenas[0]);
-    wui_tk_arena_destroy(&fa->arenas[1]);
-    memset(fa, 0, sizeof(*fa));
-}
-
-wui_tk_arena *wui_tk_frame_arenas_begin(wui_tk_frame_arenas *fa, uint64_t frame_index) {
-    if (!fa) {
-        return NULL;
-    }
-    if (!fa->initialized) {
-        if (wui_tk_frame_arenas_init(fa, 0) != WUI_TK_OK) {
-            return NULL;
-        }
-    }
-    fa->current_index = (uint32_t)(frame_index & 1u);
-    wui_tk_arena *active = &fa->arenas[fa->current_index];
-    wui_tk_arena_reset(active);
-    return active;
-}
-
-wui_tk_arena *wui_tk_frame_arenas_current(wui_tk_frame_arenas *fa) {
-    if (!fa) {
-        return NULL;
-    }
-    return &fa->arenas[fa->current_index & 1u];
 }

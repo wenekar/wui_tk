@@ -50,14 +50,6 @@ typedef enum wui_tk_status {
 /* Stable 64-bit widget identifier; zero represents no widget. */
 typedef uint64_t wui_tk_id;
 
-/* Mouse button identifiers indexed in pointer input arrays. */
-typedef enum wui_tk_mouse_button {
-    WUI_TK_MOUSE_LEFT = 0,
-    WUI_TK_MOUSE_RIGHT = 1,
-    WUI_TK_MOUSE_MIDDLE = 2,
-    WUI_TK_MOUSE_COUNT = 3
-} wui_tk_mouse_button;
-
 /* Logical cursor shapes requested by interactive hit regions. */
 typedef enum wui_tk_cursor {
     WUI_TK_CURSOR_ARROW = 0,

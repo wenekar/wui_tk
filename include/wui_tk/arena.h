@@ -1,4 +1,4 @@
-/* Chunked linear bump arena and ping-pong frame arenas for transient allocations. */
+/* Chunked linear bump arena for transient allocations. */
 
 #ifndef WUI_TK_ARENA_H
 #define WUI_TK_ARENA_H
@@ -29,14 +29,6 @@ typedef struct wui_tk_arena_mark {
     size_t used;
 } wui_tk_arena_mark;
 
-/* Double-buffered frame arenas for alternating per-frame scratch allocations.
- * Zero-initialized {0} is valid and initializes blocks lazily on first use. */
-typedef struct wui_tk_frame_arenas {
-    wui_tk_arena arenas[2];
-    uint32_t current_index;
-    uint32_t initialized;
-} wui_tk_frame_arenas;
-
 /* Initializes arena with block_size bytes per chunk (0 selects 64 KiB).
  * Caller must pass a zero-initialized or previously destroyed arena. */
 WUI_TK_EXPORT wui_tk_status wui_tk_arena_init(wui_tk_arena *arena, size_t block_size);
@@ -66,23 +58,6 @@ WUI_TK_EXPORT void *wui_tk_arena_alloc_zero(wui_tk_arena *arena, size_t size, si
 /* Copies s into arena with a trailing null byte and returns the copied slice.
  * Never reads s.data when s.len == 0. Returns an empty slice on allocation failure. */
 WUI_TK_EXPORT wui_tk_str wui_tk_arena_dup_str(wui_tk_arena *arena, wui_tk_str s);
-
-/* Copies b into arena and returns the copied byte slice.
- * Never reads b.data when b.len == 0. Returns an empty slice on allocation failure. */
-WUI_TK_EXPORT wui_tk_bytes wui_tk_arena_dup_bytes(wui_tk_arena *arena, wui_tk_bytes b);
-
-/* Initializes both ping-pong frame arenas with block_size bytes per chunk. */
-WUI_TK_EXPORT wui_tk_status wui_tk_frame_arenas_init(wui_tk_frame_arenas *fa, size_t block_size);
-
-/* Frees all heap memory held by both frame arenas and resets *fa to zero. */
-WUI_TK_EXPORT void wui_tk_frame_arenas_destroy(wui_tk_frame_arenas *fa);
-
-/* Selects arena (frame_index & 1), resets that arena, and returns its pointer.
- * Returns NULL when fa is NULL. */
-WUI_TK_EXPORT wui_tk_arena *wui_tk_frame_arenas_begin(wui_tk_frame_arenas *fa, uint64_t frame_index);
-
-/* Returns the active frame arena, or NULL when fa is NULL. */
-WUI_TK_EXPORT wui_tk_arena *wui_tk_frame_arenas_current(wui_tk_frame_arenas *fa);
 
 #ifdef __cplusplus
 }

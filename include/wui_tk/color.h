@@ -70,9 +70,6 @@ WUI_TK_EXPORT wui_tk_color wui_tk_color_scale_alpha(wui_tk_color c, float opacit
 /* Moves RGB channels of c toward white by amount clamped to [0, 1], preserving alpha. */
 WUI_TK_EXPORT wui_tk_color wui_tk_color_lighten(wui_tk_color c, float amount);
 
-/* Premultiplies RGB channels of straight-alpha color c by its alpha channel. */
-WUI_TK_EXPORT wui_tk_color wui_tk_color_premul(wui_tk_color straight);
-
 /* Returns WCAG 2.1 relative luminance in [0, 1] for the RGB channels of c. */
 WUI_TK_EXPORT float wui_tk_relative_luminance(wui_tk_color c);
 

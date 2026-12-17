@@ -140,42 +140,6 @@ static bool png_file_write_cb(void *userdata, const void *bytes, size_t size) {
     return f != NULL && (size == 0u || fwrite(bytes, 1u, size, f) == size);
 }
 
-typedef struct wui_tk_png_mem_sink {
-    uint8_t *data;
-    size_t len;
-    size_t cap;
-} wui_tk_png_mem_sink;
-
-static bool png_mem_write_cb(void *userdata, const void *bytes, size_t size) {
-    wui_tk_png_mem_sink *sink = (wui_tk_png_mem_sink *)userdata;
-    if (size == 0u) {
-        return true;
-    }
-    if (size > SIZE_MAX - sink->len) {
-        return false;
-    }
-    size_t needed = sink->len + size;
-    if (needed > sink->cap) {
-        size_t next_cap = sink->cap > 0u ? sink->cap : 4096u;
-        while (next_cap < needed) {
-            if (next_cap > SIZE_MAX / 2u) {
-                next_cap = needed;
-                break;
-            }
-            next_cap *= 2u;
-        }
-        uint8_t *grown = (uint8_t *)realloc(sink->data, next_cap);
-        if (!grown) {
-            return false;
-        }
-        sink->data = grown;
-        sink->cap = next_cap;
-    }
-    memcpy(sink->data + sink->len, bytes, size);
-    sink->len = needed;
-    return true;
-}
-
 bool wui_tk_png_write_xrgb(const char *path, const uint32_t *px,
                            wui_tk_vec2i size, int32_t stride_pixels) {
     int32_t width = size.x;
@@ -212,14 +176,17 @@ bool wui_tk_png_write_xrgb(const char *path, const uint32_t *px,
     return ok;
 }
 
+static bool png_valid_rgba8(const uint8_t *rgba, wui_tk_vec2i size, int32_t stride_bytes) {
+    return rgba && size.x > 0 && size.x <= (1 << 24) / 4 &&
+           size.y > 0 && size.y <= (1 << 24) && stride_bytes >= size.x * 4;
+}
+
 bool wui_tk_png_encode_rgba8(const uint8_t *rgba, wui_tk_vec2i size,
                              int32_t stride_bytes,
                              wui_tk_png_write_fn write_fn, void *userdata) {
     int32_t width = size.x;
     int32_t height = size.y;
-    if (!rgba || !write_fn || width <= 0 || height <= 0 ||
-        width > (1 << 24) / 4 || height > (1 << 24) ||
-        stride_bytes < width * 4) {
+    if (!write_fn || !png_valid_rgba8(rgba, size, stride_bytes)) {
         return false;
     }
 
@@ -244,7 +211,7 @@ bool wui_tk_png_encode_rgba8(const uint8_t *rgba, wui_tk_vec2i size,
 
 bool wui_tk_png_write_rgba8(const char *path, const uint8_t *rgba,
                             wui_tk_vec2i size, int32_t stride_bytes) {
-    if (!path) {
+    if (!path || !png_valid_rgba8(rgba, size, stride_bytes)) {
         return false;
     }
     FILE *f = fopen(path, "wb");
@@ -256,22 +223,4 @@ bool wui_tk_png_write_rgba8(const char *path, const uint8_t *rgba,
         ok = false;
     }
     return ok;
-}
-
-bool wui_tk_png_encode_rgba8_alloc(const uint8_t *rgba, wui_tk_vec2i size,
-                                   int32_t stride_bytes,
-                                   uint8_t **out_bytes, size_t *out_size) {
-    if (!out_bytes || !out_size) {
-        return false;
-    }
-    *out_bytes = NULL;
-    *out_size = 0u;
-    wui_tk_png_mem_sink sink = {0};
-    if (!wui_tk_png_encode_rgba8(rgba, size, stride_bytes, png_mem_write_cb, &sink)) {
-        free(sink.data);
-        return false;
-    }
-    *out_bytes = sink.data;
-    *out_size = sink.len;
-    return true;
 }

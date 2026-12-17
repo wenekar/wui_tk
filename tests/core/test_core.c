@@ -16,7 +16,6 @@
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 
 static uint32_t read_be32(const uint8_t *p) {
@@ -65,17 +64,9 @@ static void test_poisoned_empty_slices(void) {
     assert(wui_tk_str_eq_ignore_case(empty_poison, empty_null));
     assert(!wui_tk_str_eq_ignore_case(empty_poison, hello));
 
-    assert(wui_tk_str_cmp(empty_poison, empty_null) == 0);
-    assert(wui_tk_str_cmp(empty_poison, hello) < 0);
-    assert(wui_tk_str_cmp(hello, empty_poison) > 0);
-
     assert(wui_tk_str_starts_with(empty_poison, empty_poison));
     assert(wui_tk_str_starts_with(hello, empty_poison));
     assert(!wui_tk_str_starts_with(empty_poison, hello));
-
-    assert(wui_tk_str_ends_with(empty_poison, empty_poison));
-    assert(wui_tk_str_ends_with(hello, empty_poison));
-    assert(!wui_tk_str_ends_with(empty_poison, hello));
 
     wui_tk_str sliced = wui_tk_str_slice(empty_poison, 0, 10);
     assert(wui_tk_str_is_empty(sliced));
@@ -90,14 +81,9 @@ static void test_poisoned_empty_slices(void) {
     assert(wui_tk_str_find(hello, empty_poison, &idx));
     assert(idx == 0u);
 
-    assert(wui_tk_str_hash64(empty_poison) == wui_tk_str_hash64(empty_null));
-    assert(wui_tk_str_hash64_seed(empty_poison, 42u) == 42u);
-    assert(wui_tk_id_hash_str(empty_poison, 0u) != 0u);
-
     assert(wui_tk_bytes_is_empty(bytes_poison));
-    assert(wui_tk_bytes_eq(bytes_poison, bytes_null));
-    assert(wui_tk_bytes_is_empty(wui_tk_bytes_slice(bytes_poison, 0, 5)));
-    assert(wui_tk_bytes_hash64(bytes_poison) == wui_tk_bytes_hash64(bytes_null));
+    assert(wui_tk_bytes_is_empty(bytes_null));
+    assert(wui_tk_fnv1a64_bytes(poison_b, 0u, 42u) == 42u);
 
     /* Unicode helpers on poisoned empty string */
     uint32_t cp = 0;
@@ -112,7 +98,6 @@ static void test_poisoned_empty_slices(void) {
     wui_tk_str padded = WUI_TK_LIT("  AbC  ");
     assert(wui_tk_str_eq_ignore_case(wui_tk_str_trim(padded), WUI_TK_LIT("abc")));
     assert(wui_tk_str_starts_with(hello, WUI_TK_LIT("he")));
-    assert(wui_tk_str_ends_with(hello, WUI_TK_LIT("llo")));
     assert(wui_tk_str_eq(wui_tk_str_slice(hello, 1, 4), WUI_TK_LIT("ell")));
     assert(wui_tk_str_find(hello, WUI_TK_LIT("ll"), &idx) && idx == 2u);
     assert(wui_tk_str_eq(wui_tk_cstr("abc"), WUI_TK_LIT("abc")));
@@ -193,17 +178,6 @@ static void test_arena(void) {
     assert(p3 != NULL);
     wui_tk_arena_destroy(&arena);
     assert(arena.current == NULL && arena.free_list == NULL && arena.total_allocated == 0u);
-
-    /* Ping-pong frame arenas */
-    wui_tk_frame_arenas fa = {0};
-    for (uint64_t f = 0; f < 6u; f++) {
-        wui_tk_arena *cur = wui_tk_frame_arenas_begin(&fa, f);
-        assert(cur != NULL);
-        assert(cur->total_used == 0u);
-        wui_tk_str s = wui_tk_arena_dup_str(cur, WUI_TK_LIT("frame-scratch"));
-        assert(wui_tk_str_eq(s, WUI_TK_LIT("frame-scratch")));
-    }
-    wui_tk_frame_arenas_destroy(&fa);
 }
 
 static void test_handle_pool(void) {
@@ -276,9 +250,26 @@ static void test_damage(void) {
     assert(wui_tk_damage_intersects(&d, wui_tk_rect2i_make(0, 50, 5, 5)));
 }
 
+typedef struct test_png_mem_buf {
+    uint8_t data[1024];
+    size_t len;
+    bool overflow;
+} test_png_mem_buf;
+
+static bool test_png_write_cb(void *userdata, const void *bytes, size_t len) {
+    test_png_mem_buf *b = (test_png_mem_buf *)userdata;
+    if (!b || b->len + len > sizeof(b->data)) {
+        if (b) b->overflow = true;
+        return false;
+    }
+    memcpy(b->data + b->len, bytes, len);
+    b->len += len;
+    return true;
+}
+
 static void test_png_writer(void) {
-    const char *path_rgb = "/tmp/wui_tk_test_rgb.png";
-    const char *path_rgba = "/tmp/wui_tk_test_rgba.png";
+    const char *path_rgb = "wui_tk_test_rgb.png";
+    const char *path_rgba = "wui_tk_test_rgba.png";
     uint32_t px[4] = { 0x00FF0000u, 0x0000FF00u, 0x000000FFu, 0x00FFFFFFu };
     assert(wui_tk_png_write_xrgb(path_rgb, px, wui_tk_vec2i_make(2, 2), 2));
 
@@ -286,14 +277,31 @@ static void test_png_writer(void) {
         255, 0, 0, 255,  0, 255, 0, 128,
         0, 0, 255, 255,  255, 255, 255, 255
     };
-    assert(wui_tk_png_write_rgba8(path_rgba, rgba, wui_tk_vec2i_make(2, 2), 8));
+    wui_tk_vec2i size = wui_tk_vec2i_make(2, 2);
+    test_png_mem_buf cb_buf = {0};
+    assert(!wui_tk_png_encode_rgba8(rgba, wui_tk_vec2i_make(0, 2), 8, test_png_write_cb, &cb_buf));
+    assert(cb_buf.len == 0u);
+    assert(wui_tk_png_encode_rgba8(rgba, size, 8, test_png_write_cb, &cb_buf));
+    assert(!cb_buf.overflow);
+    assert(cb_buf.len > 33u);
+
+    assert(!wui_tk_png_write_rgba8(NULL, rgba, size, 8));
+    assert(wui_tk_png_write_rgba8(path_rgba, rgba, size, 8));
+
+    assert(!wui_tk_png_write_rgba8(path_rgba, NULL, size, 8));
+    assert(!wui_tk_png_write_rgba8(path_rgba, rgba, wui_tk_vec2i_make(0, 2), 8));
+    assert(!wui_tk_png_write_rgba8(path_rgba, rgba, wui_tk_vec2i_make(2, -1), 8));
+    assert(!wui_tk_png_write_rgba8(path_rgba, rgba, wui_tk_vec2i_make(INT32_MAX, 1), 8));
+    assert(!wui_tk_png_write_rgba8(path_rgba, rgba, wui_tk_vec2i_make(2, INT32_MAX), 8));
+    assert(!wui_tk_png_write_rgba8(path_rgba, rgba, size, 7));
 
     FILE *f = fopen(path_rgba, "rb");
     assert(f != NULL);
     uint8_t buf[512];
     size_t n = fread(buf, 1, sizeof(buf), f);
     fclose(f);
-    assert(n > 33u);
+    assert(n == cb_buf.len);
+    assert(memcmp(buf, cb_buf.data, n) == 0);
 
     static const uint8_t png_sig[8] = { 0x89u, 'P', 'N', 'G', '\r', '\n', 0x1Au, '\n' };
     assert(memcmp(buf, png_sig, 8) == 0);
@@ -345,46 +353,6 @@ static void test_unicode_and_time(void) {
     assert(t1 >= t0);
     assert(WUI_TK_MS_TO_NS(5) == UINT64_C(5000000));
     assert(wui_tk_hash64_finish(wui_tk_hash64_step(WUI_TK_HASH64_BASIS, 123u)) != 0u);
-}
-
-typedef struct test_png_mem_buf {
-    uint8_t data[1024];
-    size_t len;
-    bool overflow;
-} test_png_mem_buf;
-
-static bool test_png_write_cb(void *userdata, const void *bytes, size_t len) {
-    test_png_mem_buf *b = (test_png_mem_buf *)userdata;
-    if (!b || b->len + len > sizeof(b->data)) {
-        if (b) b->overflow = true;
-        return false;
-    }
-    memcpy(b->data + b->len, bytes, len);
-    b->len += len;
-    return true;
-}
-
-static void test_png_encode_callbacks_and_alloc(void) {
-    uint8_t rgba[16] = {
-        255, 0, 0, 255,  0, 255, 0, 128,
-        0, 0, 255, 255,  255, 255, 255, 255
-    };
-    test_png_mem_buf cb_buf = {0};
-    assert(wui_tk_png_encode_rgba8(rgba, wui_tk_vec2i_make(2, 2), 8, test_png_write_cb, &cb_buf));
-    assert(!cb_buf.overflow);
-    assert(cb_buf.len > 33u);
-
-    uint8_t *alloc_buf = NULL;
-    size_t alloc_len = 0u;
-    assert(wui_tk_png_encode_rgba8_alloc(rgba, wui_tk_vec2i_make(2, 2), 8, &alloc_buf, &alloc_len));
-    assert(alloc_buf != NULL);
-    assert(alloc_len == cb_buf.len);
-    assert(memcmp(alloc_buf, cb_buf.data, alloc_len) == 0);
-    free(alloc_buf);
-
-    /* Zero/negative dimensions must fail cleanly without allocating. */
-    assert(!wui_tk_png_encode_rgba8_alloc(rgba, wui_tk_vec2i_make(0, 2), 8, &alloc_buf, &alloc_len));
-    assert(!wui_tk_png_write_rgba8(NULL, rgba, wui_tk_vec2i_make(2, 2), 8));
 }
 
 static bool count_graphemes_cb(size_t start, size_t end, void *userdata) {
@@ -445,7 +413,6 @@ int main(void) {
     test_handle_pool();
     test_damage();
     test_png_writer();
-    test_png_encode_callbacks_and_alloc();
     test_unicode_and_time();
     test_uax29_grapheme_and_word();
     printf("test_core: all assertions passed\n");

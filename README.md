@@ -8,7 +8,7 @@
 
 | Module | Public headers | Depends on | Responsibility |
 |---|---|---|---|
-| `base` | `version.h`, `types.h`, `str.h`, `color.h`, `geom.h`, `arena.h`, `handle.h`, `damage.h`, `png.h`, `unicode.h`, `platform.h`, `file_dialog.h`, `input.h` | — | Length-delimited slices, sRGB color math, chunked and ping-pong arenas, generational slot pools, damage tracking, PNG encoding, UTF-8 and UAX #29 segmentation, built-in RFC 8259 JSON serialization, input queues and keybindings, and native file dialogs |
+| `base` | `version.h`, `types.h`, `str.h`, `color.h`, `geom.h`, `arena.h`, `handle.h`, `damage.h`, `png.h`, `unicode.h`, `platform.h`, `file_dialog.h`, `input.h` | — | Length-delimited slices, sRGB color math, chunked arenas, generational slot pools, damage tracking, PNG encoding, UTF-8 and UAX #29 segmentation, built-in RFC 8259 JSON serialization, input queues and keybindings, and native file dialogs |
 | `scene` | `palette.h`, `anim.h`, `scene.h` | `base` | Theme palettes, animation easing, analytical Gaussian shadows, retained slices, textured-instance tracking (`WUI_TK_SCENE_FLAG_TEX_COUNT_VALID`), and 64-byte GPU primitive instances |
 | `font` | `font.h`, `cell_font.h`, `icons.h` | `scene`, `base` | Per-session (`wui_tk_font_session`) FreeType, HarfBuzz, and Core Text shaping, cell-font metrics and grapheme interning, `5x7` fallback bitmap glyphs, monospace phase caching, `512x512` R8 and lazy RGBA8 glyph atlases, and read-only memory-mapped font files |
 | `render` | `gpu.h`, `render.h`, `grid.h` | `font`, `scene`, `base` | Dynamic Vulkan 1.3 and Metal GPU compositors, runtime-dispatched SIMD CPU rasterizers (including direct XRGB output via `wui_tk_renderer_render_xrgb()`), and cell-grid damage planners |
@@ -24,7 +24,7 @@ Include `wui_tk/wui_tk.h` for the umbrella C header covering `base`, `scene`, `u
 
 1. **Zero-is-initialization (ZII):** Zero-initialized structs (`{0}` or `memset(..., 0, ...)`) represent valid empty, identity, or default states across every public descriptor, handle, transform (`wui_tk_xform`), slice (`wui_tk_str`, `wui_tk_bytes`), arena (`wui_tk_arena`), and scene (`wui_tk_scene`).
 2. **Explicit-length slices:** `wui_tk_str` and `wui_tk_bytes` encode length in `.len`. Every function treats `len == 0` as empty and never reads `.data` when `len == 0`.
-3. **Bulk-reset and ping-pong arenas:** `wui_tk_arena` allocates in linear chunks and reuses freed blocks across `wui_tk_arena_reset()` calls. `wui_tk_frame_arenas` alternates two arenas by frame parity (`frame_index & 1`) so per-frame scratch allocations release in bulk without per-widget heap frees.
+3. **Bulk-reset arenas:** `wui_tk_arena` allocates memory in chunks. `wui_tk_arena_reset()` invalidates all allocations and retains the blocks for reuse.
 4. **Generational handles and nil sentinels:** `wui_tk_slot_pool` and `wui_tk_image_handle` pair a slot index with a generation counter. Slot `0` maps to a permanent fallback sentinel (`1x1` white RGBA8 texture for invalid images), preventing null-pointer dereferences or dangling container pointers after vector growth.
 5. **Timeline-semaphore GPU retirement:** `wui_tk_gpu_retire_image()` queues replaced GPU images against the current submission serial and frees Vulkan/Metal allocations only after `completed_serial >= retire_after_serial`.
 

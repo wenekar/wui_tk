@@ -117,21 +117,6 @@ wui_tk_color wui_tk_color_lighten(wui_tk_color c, float amount) {
     return wui_tk_rgba(float_to_u8(r), float_to_u8(g), float_to_u8(b), c.a);
 }
 
-wui_tk_color wui_tk_color_premul(wui_tk_color straight) {
-    if (straight.a == 255u) {
-        return straight;
-    }
-    if (straight.a == 0u) {
-        return wui_tk_rgba(0u, 0u, 0u, 0u);
-    }
-    uint32_t a = straight.a;
-    return wui_tk_rgba(
-        (uint8_t)(((uint32_t)straight.r * a + 127u) / 255u),
-        (uint8_t)(((uint32_t)straight.g * a + 127u) / 255u),
-        (uint8_t)(((uint32_t)straight.b * a + 127u) / 255u),
-        straight.a);
-}
-
 float wui_tk_relative_luminance(wui_tk_color c) {
     return 0.2126f * wui_tk_srgb_u8_to_linear(c.r) +
            0.7152f * wui_tk_srgb_u8_to_linear(c.g) +

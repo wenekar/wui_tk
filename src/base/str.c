@@ -46,25 +46,6 @@ bool wui_tk_str_eq_ignore_case(wui_tk_str a, wui_tk_str b) {
     return true;
 }
 
-int wui_tk_str_cmp(wui_tk_str a, wui_tk_str b) {
-    size_t len_a = wui_tk_str_is_empty(a) ? 0u : a.len;
-    size_t len_b = wui_tk_str_is_empty(b) ? 0u : b.len;
-    size_t min_len = len_a < len_b ? len_a : len_b;
-    if (min_len > 0) {
-        int cmp = memcmp(a.data, b.data, min_len);
-        if (cmp != 0) {
-            return cmp < 0 ? -1 : 1;
-        }
-    }
-    if (len_a < len_b) {
-        return -1;
-    }
-    if (len_a > len_b) {
-        return 1;
-    }
-    return 0;
-}
-
 bool wui_tk_str_starts_with(wui_tk_str s, wui_tk_str prefix) {
     if (wui_tk_str_is_empty(prefix)) {
         return true;
@@ -73,16 +54,6 @@ bool wui_tk_str_starts_with(wui_tk_str s, wui_tk_str prefix) {
         return false;
     }
     return memcmp(s.data, prefix.data, prefix.len) == 0;
-}
-
-bool wui_tk_str_ends_with(wui_tk_str s, wui_tk_str suffix) {
-    if (wui_tk_str_is_empty(suffix)) {
-        return true;
-    }
-    if (wui_tk_str_is_empty(s) || s.len < suffix.len) {
-        return false;
-    }
-    return memcmp(s.data + (s.len - suffix.len), suffix.data, suffix.len) == 0;
 }
 
 wui_tk_str wui_tk_str_slice(wui_tk_str s, size_t start, size_t end) {
@@ -153,69 +124,8 @@ bool wui_tk_str_find(wui_tk_str haystack, wui_tk_str needle, size_t *out_index) 
     return false;
 }
 
-uint64_t wui_tk_str_hash64(wui_tk_str s) {
-    return wui_tk_str_hash64_seed(s, WUI_TK_FNV1A64_BASIS);
-}
-
-uint64_t wui_tk_str_hash64_seed(wui_tk_str s, uint64_t seed) {
-    if (wui_tk_str_is_empty(s)) {
-        return seed;
-    }
-    return wui_tk_fnv1a64_bytes((const uint8_t *)s.data, s.len, seed);
-}
-
-wui_tk_id wui_tk_id_hash_str(wui_tk_str s, wui_tk_id seed) {
-    uint64_t h = seed == 0 ? WUI_TK_FNV1A64_BASIS : seed;
-    if (!wui_tk_str_is_empty(s)) {
-        h = wui_tk_fnv1a64_bytes((const uint8_t *)s.data, s.len, h);
-    }
-    return h == 0 ? 1u : h;
-}
-
-wui_tk_id wui_tk_id_hash_i64(int64_t value, wui_tk_id seed) {
-    uint64_t bits = (uint64_t)value;
-    uint64_t h = seed == 0 ? WUI_TK_FNV1A64_BASIS : seed;
-    for (int i = 0; i < 8; i++) {
-        h ^= (bits >> (i * 8)) & 0xFFu;
-        h *= WUI_TK_FNV1A64_PRIME;
-    }
-    return h == 0 ? 1u : h;
-}
-
 bool wui_tk_bytes_is_empty(wui_tk_bytes b) {
     return b.len == 0 || b.data == NULL;
-}
-
-bool wui_tk_bytes_eq(wui_tk_bytes a, wui_tk_bytes b) {
-    bool empty_a = wui_tk_bytes_is_empty(a);
-    bool empty_b = wui_tk_bytes_is_empty(b);
-    if (empty_a || empty_b) {
-        return empty_a && empty_b;
-    }
-    if (a.len != b.len) {
-        return false;
-    }
-    return memcmp(a.data, b.data, a.len) == 0;
-}
-
-wui_tk_bytes wui_tk_bytes_slice(wui_tk_bytes b, size_t start, size_t end) {
-    if (wui_tk_bytes_is_empty(b) || start >= b.len) {
-        return wui_tk_bytes_from(NULL, 0);
-    }
-    if (end > b.len) {
-        end = b.len;
-    }
-    if (start >= end) {
-        return wui_tk_bytes_from(NULL, 0);
-    }
-    return wui_tk_bytes_from(b.data + start, end - start);
-}
-
-uint64_t wui_tk_bytes_hash64(wui_tk_bytes b) {
-    if (wui_tk_bytes_is_empty(b)) {
-        return WUI_TK_FNV1A64_BASIS;
-    }
-    return wui_tk_fnv1a64_bytes(b.data, b.len, WUI_TK_FNV1A64_BASIS);
 }
 
 bool wui_tk_str_url_scheme_allowed(const char *url) {

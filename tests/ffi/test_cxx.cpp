@@ -54,11 +54,6 @@ static void test_raii_arena_and_pool(void) {
     wui_tk::Arena moved = std::move(arena);
     assert(moved.raw()->current != nullptr);
 
-    wui_tk::FrameArenas frames(2048u);
-    wui_tk_arena *f0 = frames.begin(0u);
-    wui_tk_arena *f1 = frames.begin(1u);
-    assert(f0 != nullptr && f1 != nullptr && f0 != f1);
-
     wui_tk::SlotPool pool(8u);
     const wui_tk_slot_handle h = pool.alloc();
     assert(pool.is_valid(h));
