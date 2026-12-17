@@ -214,6 +214,13 @@ static void choose(wui_tk_dropdown *d, int32_t index, uint32_t modifiers) {
     }
 }
 
+static void choose_selected(wui_tk_dropdown *d, uint32_t modifiers) {
+    const wui_tk_list_item *item = wui_tk_list_item_at(&d->list, wui_tk_list_selected(&d->list));
+    if (item && (item->flags & (WUI_TK_LIST_ITEM_DISABLED | WUI_TK_LIST_ITEM_SEPARATOR)) == 0u) {
+        choose(d, item->action, modifiers);
+    }
+}
+
 static bool popup_action(
     wui_tk_widget *source,
     const wui_tk_action *action,
@@ -226,10 +233,11 @@ static bool popup_action(
             }
             return true;
         }
-        if (action->kind == WUI_TK_ACTION_COMMIT) {
+        if (action->kind == WUI_TK_ACTION_ACTIVATE) {
+            choose_selected(d, action->modifiers);
             return true;
         }
-        return false;
+        return action->kind == WUI_TK_ACTION_COMMIT;
     }
     if (source != wui_tk_list_widget(&d->list)) {
         return false;
@@ -287,19 +295,11 @@ static bool layer_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
         step_page(d, event->data.key.key == WUI_TK_UI_KEY_PAGE_DOWN ? 1 : -1);
         reveal_selection(d);
         return true;
-    case WUI_TK_UI_KEY_ENTER: {
-        if (event->data.key.action != WUI_TK_UI_KEY_PRESS) {
-            return true;
-        }
-        int32_t selected = wui_tk_list_selected(&d->list);
-        if (selected >= 0) {
-            const wui_tk_list_item *item = wui_tk_list_item_at(&d->list, selected);
-            if (item && (item->flags & (WUI_TK_LIST_ITEM_DISABLED | WUI_TK_LIST_ITEM_SEPARATOR)) == 0u) {
-                choose(d, item->action, event->data.key.mods);
-            }
+    case WUI_TK_UI_KEY_ENTER:
+        if (event->data.key.action == WUI_TK_UI_KEY_PRESS) {
+            choose_selected(d, event->data.key.mods);
         }
         return true;
-    }
     default:
         return false;
     }

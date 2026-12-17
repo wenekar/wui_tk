@@ -88,7 +88,7 @@ typedef struct wui_tk_input_state {
     size_t edit_caret;
     int32_t action_id;
     bool blink_on;
-    bool dirty;
+    uint8_t commit_state;
 } wui_tk_input_state;
 
 struct wui_tk_input {

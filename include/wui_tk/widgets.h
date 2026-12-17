@@ -57,8 +57,9 @@ typedef void (*wui_tk_button_click_fn)(struct wui_tk_button *button, void *userd
 /* Creates a button with copied text and appends it to parent.
  * Pass NULL for a detached widget. Returns NULL on allocation failure or when parent rejects it. */
 WUI_TK_EXPORT wui_tk_button *wui_tk_button_new(wui_tk_widget *parent, const char *text);
-/* Sets the click callback and its borrowed userdata in the widget's action handler.
- * Pass NULL fn to clear the handler. The callback runs synchronously on the UI thread. */
+/* Registers a synchronous UI-thread click callback with borrowed userdata. The callback
+ * consumes the button's activation if the generic source handler does not. Pass NULL for
+ * fn to clear only the click callback. */
 WUI_TK_EXPORT void wui_tk_button_on_click(wui_tk_button *button, wui_tk_button_click_fn fn, void *userdata);
 /* Copies NUL-terminated text. Pass NULL to clear. Returns WUI_TK_ERR_INVALID_ARG
  * for a NULL or destroyed button, WUI_TK_ERR_OVERFLOW for text longer than INT_MAX
@@ -142,11 +143,15 @@ typedef void (*wui_tk_input_submit_fn)(wui_tk_input *input, void *userdata);
 /* Creates a text input with copied text and appends it to parent.
  * Pass NULL for a detached widget. Returns NULL on allocation failure or when parent rejects it. */
 WUI_TK_EXPORT wui_tk_input *wui_tk_input_new(wui_tk_widget *parent, const char *text);
-/* Sets the change callback and its borrowed userdata in the widget's action handler.
- * Pass NULL fn to clear the handler. The callback runs synchronously on the UI thread. */
+/* Registers a synchronous UI-thread change callback with borrowed userdata. The callback
+ * consumes the input's change if the generic source handler does not. Pass NULL for
+ * fn to clear only the change callback. */
 WUI_TK_EXPORT void wui_tk_input_on_change(wui_tk_input *in, wui_tk_input_change_fn fn, void *userdata);
-/* Registers a callback for an unmodified Enter press outside IME composition. Pass NULL
- * for fn to clear the callback. The toolkit borrows userdata and accepts a NULL input. */
+/* Registers a synchronous UI-thread callback that consumes the input's activation if
+ * the generic source handler does not. An enabled input emits WUI_TK_ACTION_ACTIVATE
+ * on an initial, unmodified Enter press outside IME composition even without this callback.
+ * Pass NULL for fn to clear only the submit callback. The toolkit borrows userdata and
+ * accepts a NULL input. */
 WUI_TK_EXPORT void wui_tk_input_on_submit(wui_tk_input *input, wui_tk_input_submit_fn fn, void *userdata);
 /* Returns text borrowed until the next edit, text assignment, or destruction.
  * Returns an empty string for a NULL input. */
@@ -472,8 +477,9 @@ typedef void (*wui_tk_checkbox_toggle_fn)(struct wui_tk_toggle *toggle, bool che
 /* Creates a checkbox with a copied label and appends it to parent.
  * Pass NULL for a detached widget. Returns NULL on allocation failure or when parent rejects it. */
 WUI_TK_EXPORT wui_tk_toggle *wui_tk_checkbox_new(wui_tk_widget *parent, const char *label, bool checked);
-/* Sets the toggle callback and its borrowed userdata in the widget's action handler.
- * Pass NULL fn to clear the handler. The callback runs synchronously on the UI thread. */
+/* Registers a synchronous UI-thread toggle callback with borrowed userdata. The callback
+ * consumes the checkbox's activation if the generic source handler does not. Pass NULL for
+ * fn to clear only the toggle callback. */
 WUI_TK_EXPORT void wui_tk_checkbox_on_toggle(wui_tk_toggle *toggle, wui_tk_checkbox_toggle_fn fn, void *userdata);
 /* Creates a toggle of kind with a copied label. Pass NULL for a detached toggle.
  * Returns NULL for an invalid kind, on allocation failure, or when parent rejects the child. */

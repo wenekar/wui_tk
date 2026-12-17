@@ -109,6 +109,10 @@ void wui_tk_button_take_text(struct wui_tk_button *button, char *text);
 
 /* Widget tree internal lifecycle & dispatch helpers (src/ui/widget.c). */
 bool wui_tk_widget_finish_new(struct wui_tk_widget *widget, struct wui_tk_widget *parent, bool initialized);
+bool wui_tk_widget_notify_with_fallback(
+    wui_tk_widget *source,
+    wui_tk_action action,
+    bool (*fallback)(wui_tk_widget *source, const wui_tk_action *action));
 void wui_tk_widget_storage_enter(void);
 void wui_tk_widget_storage_leave(void);
 void wui_tk_widget_mark_style_dirty(struct wui_tk_widget *widget);

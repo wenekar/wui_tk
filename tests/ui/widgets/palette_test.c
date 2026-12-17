@@ -26,6 +26,8 @@ struct fixture {
     wui_tk_cmd_palette palette;
     wui_tk_scene scene;
     int activated;
+    int activations;
+    uint32_t modifiers;
     int closed;
     int menu_opened;
 };
@@ -41,13 +43,15 @@ static bool on_root_action(wui_tk_widget *source, const wui_tk_action *action, v
 }
 
 static bool on_action(wui_tk_widget *source, const wui_tk_action *action, void *userdata) {
-    (void)source;
     struct fixture *f = userdata;
     if (action->kind == WUI_TK_ACTION_MENU) {
         return false;
     }
     if (action->kind == WUI_TK_ACTION_ACTIVATE) {
+        assert(source == wui_tk_cmd_palette_widget(&f->palette));
+        f->activations++;
         f->activated = action->id;
+        f->modifiers = action->modifiers;
     } else if (action->kind == WUI_TK_ACTION_CLOSE) {
         f->closed++;
     }
@@ -137,7 +141,7 @@ static void filter_and_activate_test(void) {
     assert(wui_tk_list_count(&f.palette.list) == 1);
     assert(!strcmp(row_label(&f, 0), "New Window"));
     assert(key(&f, WUI_TK_UI_KEY_ENTER, 0, 0));
-    assert(f.activated == 3 && f.closed == 1);
+    assert(f.activations == 1 && f.activated == 3 && f.closed == 1 && f.modifiers == 0);
     assert(!wui_tk_cmd_palette_is_open(&f.palette));
     assert(wui_tk_surface_focused(&f.surface) == wui_tk_button_widget(&f.behind));
     teardown(&f);
@@ -191,8 +195,12 @@ static void keys_move_the_selection_test(void) {
     assert(wui_tk_surface_focused(&f.surface) == wui_tk_input_widget(&f.palette.input));
     key(&f, WUI_TK_UI_KEY_PAGE_DOWN, 0, 0);
     key(&f, WUI_TK_UI_KEY_DOWN, 0, 0);
-    assert(key(&f, WUI_TK_UI_KEY_ENTER, 0, 0));
-    assert(f.activated != -1);
+    wui_tk_ui_event repeat = wui_tk_ui_event_key((wui_tk_key_event){
+        .key = WUI_TK_UI_KEY_ENTER, .action = WUI_TK_UI_KEY_REPEAT }, 0);
+    assert(wui_tk_surface_dispatch(&f.surface, &repeat));
+    assert(f.activations == 0 && wui_tk_cmd_palette_is_open(&f.palette));
+    assert(key(&f, WUI_TK_UI_KEY_ENTER, WUI_TK_UI_MOD_SHIFT, 0));
+    assert(f.activations == 1 && f.activated != -1 && f.modifiers == WUI_TK_UI_MOD_SHIFT);
     teardown(&f);
 }
 

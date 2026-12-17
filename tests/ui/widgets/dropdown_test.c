@@ -14,16 +14,20 @@ static const wui_tk_widget_ops ROOT_OPS = { .name = "test-overlay" };
 struct changes {
     int count;
     int index;
+    uint32_t modifiers;
+    wui_tk_widget *source;
 };
 
 static bool changed(wui_tk_widget *source, const wui_tk_action *action, void *ud) {
-    (void)source;
     struct changes *changes = ud;
+    assert(action->kind != WUI_TK_ACTION_ACTIVATE);
     if (action->kind != WUI_TK_ACTION_CHANGE) {
         return false;
     }
     changes->count++;
     changes->index = action->index;
+    changes->modifiers = action->modifiers;
+    changes->source = source;
     return true;
 }
 
@@ -370,9 +374,14 @@ int main(void) {
 
     wui_tk_ui_event text = wui_tk_ui_event_text("line", 4, 0);
     assert(wui_tk_surface_dispatch(&surface, &text));
+    wui_tk_ui_event repeat = wui_tk_ui_event_key((wui_tk_key_event){
+        .key = WUI_TK_UI_KEY_ENTER, .action = WUI_TK_UI_KEY_REPEAT }, 0);
+    assert(wui_tk_surface_dispatch(&surface, &repeat));
+    assert(wui_tk_dropdown_is_open(&dropdown) && changes.count == 0);
     key(&surface, WUI_TK_UI_KEY_ENTER);
     assert(!strcmp(wui_tk_dropdown_value(&dropdown), "line"));
     assert(changes.count == 1 && changes.index == 2);
+    assert(changes.source == wui_tk_dropdown_widget(&dropdown) && changes.modifiers == 0);
     assert(!wui_tk_surface_has_modal(&surface));
     assert(wui_tk_surface_focused(&surface) == wui_tk_button_widget(&dropdown.button));
 
@@ -384,6 +393,14 @@ int main(void) {
     key(&surface, WUI_TK_UI_KEY_ESCAPE);
     assert(!strcmp(wui_tk_dropdown_value(&dropdown), "line"));
     assert(changes.count == 1);
+
+    assert(wui_tk_dropdown_open(&dropdown));
+    text = wui_tk_ui_event_text("block", 5, 0);
+    assert(wui_tk_surface_dispatch(&surface, &text));
+    wui_tk_ui_event modified = wui_tk_ui_event_key((wui_tk_key_event){
+        .key = WUI_TK_UI_KEY_ENTER, .mods = WUI_TK_UI_MOD_SHIFT }, 0);
+    assert(wui_tk_surface_dispatch(&surface, &modified));
+    assert(changes.count == 2 && changes.index == 1 && changes.modifiers == WUI_TK_UI_MOD_SHIFT);
 
     assert(wui_tk_dropdown_open(&dropdown));
     wui_tk_ui_event wheel = wui_tk_ui_event_pointer(

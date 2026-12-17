@@ -107,6 +107,10 @@ static bool input_action(
     void *userdata) {
     (void)source;
     wui_tk_cmd_palette *p = (wui_tk_cmd_palette *)userdata;
+    if (action->kind == WUI_TK_ACTION_ACTIVATE) {
+        choose(p, wui_tk_list_selected(&p->list), action->modifiers);
+        return true;
+    }
     if (action->kind == WUI_TK_ACTION_COMMIT) {
         return true;
     }

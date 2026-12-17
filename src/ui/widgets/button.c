@@ -108,13 +108,23 @@ void wui_tk_button_set_checked_internal(wui_tk_button *button, bool checked) {
     button_set_state(button, checked ? state | BUTTON_CHECKED : state & ~BUTTON_CHECKED);
 }
 
+static bool button_dispatch_click(wui_tk_widget *source, const wui_tk_action *action) {
+    (void)action;
+    wui_tk_button *button = WUI_TK_CONTAINER_OF(source, wui_tk_button, widget);
+    if (!button->state.on_click) {
+        return false;
+    }
+    button->state.on_click(button, button->state.click_userdata);
+    return true;
+}
+
 static void button_clicked(wui_tk_button *button, uint32_t modifiers) {
     wui_tk_action act = {0};
     act.kind = WUI_TK_ACTION_ACTIVATE;
     act.id = button->state.action_id;
     act.index = -1;
     act.modifiers = modifiers;
-    wui_tk_widget_notify(&button->widget, act);
+    wui_tk_widget_notify_with_fallback(&button->widget, act, button_dispatch_click);
 }
 
 static bool button_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
@@ -287,23 +297,12 @@ wui_tk_button *wui_tk_button_new(wui_tk_widget *parent, const char *text) {
     return wui_tk_widget_finish_new(&control->widget, parent, initialized) ? control : NULL;
 }
 
-static bool button_dispatch_click(wui_tk_widget *source, const wui_tk_action *action, void *userdata) {
-    wui_tk_button *control = userdata;
-    if (source != &control->widget || action->kind != WUI_TK_ACTION_ACTIVATE) {
-        return false;
-    }
-    control->state.on_click(control, control->state.click_userdata);
-    return true;
-}
-
 void wui_tk_button_on_click(wui_tk_button *button, wui_tk_button_click_fn fn, void *userdata) {
     if (!button || button->widget.impl.destroyed) {
         return;
     }
-    wui_tk_button_widget(button);
     button->state.on_click = fn;
     button->state.click_userdata = userdata;
-    wui_tk_widget_set_action_handler(&button->widget, fn ? button_dispatch_click : NULL, button);
 }
 
 void wui_tk_button_take_text(wui_tk_button *button, char *text) {

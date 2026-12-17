@@ -11,6 +11,13 @@
 #include <stdlib.h>
 #include <string.h>
 
+enum {
+    INPUT_CLEAN,
+    INPUT_DIRTY,
+    INPUT_SUBMITTING,
+    INPUT_COMMIT_DEFERRED
+};
+
 static wui_tk_input *input_of(const wui_tk_widget *widget) {
     return WUI_TK_CONTAINER_OF((wui_tk_widget *)widget, wui_tk_input, widget);
 }
@@ -208,16 +215,29 @@ static void caret_moved(wui_tk_input *in) {
     wui_tk_widget_invalidate_flags(&in->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
 }
 
+static bool input_dispatch_action(wui_tk_widget *source, const wui_tk_action *action) {
+    wui_tk_input *in = input_of(source);
+    if (action->kind == WUI_TK_ACTION_CHANGE && in->state.on_change) {
+        in->state.on_change(in, in->state.change_userdata);
+        return true;
+    }
+    if (action->kind == WUI_TK_ACTION_ACTIVATE && in->state.on_submit) {
+        in->state.on_submit(in, in->state.submit_userdata);
+        return true;
+    }
+    return false;
+}
+
 static void changed(wui_tk_input *in, uint32_t modifiers) {
     in->state.edit_caret = in->state.select.caret;
-    in->state.dirty = true;
+    in->state.commit_state = INPUT_DIRTY;
     caret_moved(in);
     wui_tk_action act = {0};
     act.kind = WUI_TK_ACTION_CHANGE;
     act.id = in->state.action_id;
     act.index = -1;
     act.modifiers = modifiers;
-    wui_tk_widget_notify(&in->widget, act);
+    wui_tk_widget_notify_with_fallback(&in->widget, act, input_dispatch_action);
 }
 
 static void delete_range(wui_tk_input *in, size_t lo, size_t hi, uint32_t modifiers) {
@@ -368,34 +388,12 @@ wui_tk_input *wui_tk_input_new(wui_tk_widget *parent, const char *text) {
     return wui_tk_widget_finish_new(&control->widget, parent, initialized) ? control : NULL;
 }
 
-static bool input_dispatch_action(wui_tk_widget *source, const wui_tk_action *action, void *userdata) {
-    wui_tk_input *control = userdata;
-    if (source != &control->widget) {
-        return false;
-    }
-    if (action->kind == WUI_TK_ACTION_CHANGE && control->state.on_change) {
-        control->state.on_change(control, control->state.change_userdata);
-        return true;
-    }
-    if (action->kind == WUI_TK_ACTION_ACTIVATE && control->state.on_submit) {
-        control->state.on_submit(control, control->state.submit_userdata);
-        return true;
-    }
-    return false;
-}
-
-static void update_input_handler(wui_tk_input *in) {
-    wui_tk_widget_set_action_handler(&in->widget,
-        in->state.on_change || in->state.on_submit ? input_dispatch_action : NULL, in);
-}
-
 void wui_tk_input_on_change(wui_tk_input *in, wui_tk_input_change_fn fn, void *userdata) {
     if (!in || in->widget.impl.destroyed) {
         return;
     }
     in->state.on_change = fn;
     in->state.change_userdata = userdata;
-    update_input_handler(in);
 }
 
 void wui_tk_input_on_submit(wui_tk_input *in, wui_tk_input_submit_fn fn, void *userdata) {
@@ -404,7 +402,6 @@ void wui_tk_input_on_submit(wui_tk_input *in, wui_tk_input_submit_fn fn, void *u
     }
     in->state.on_submit = fn;
     in->state.submit_userdata = userdata;
-    update_input_handler(in);
 }
 
 const char *wui_tk_input_text(const wui_tk_input *in) {
@@ -468,7 +465,7 @@ wui_tk_status wui_tk_input_set_text(wui_tk_input *in, const char *utf8) {
     }
     history_drop(in);
     clear_preedit(in);
-    in->state.dirty = false;
+    in->state.commit_state = INPUT_CLEAN;
     free(in->state.buf);
     in->state.buf = copy;
     in->state.len = len;
@@ -984,31 +981,69 @@ static bool input_can_commit(const wui_tk_widget *widget) {
     return true;
 }
 
+static void input_commit(wui_tk_input *in) {
+    wui_tk_widget_notify(&in->widget, (wui_tk_action){
+        .kind = WUI_TK_ACTION_COMMIT,
+        .id = in->state.action_id,
+        .index = -1,
+    });
+}
+
+static bool input_submit(wui_tk_input *in, const wui_tk_key_event *key) {
+    if (key->action != WUI_TK_UI_KEY_PRESS || key->repeat || key->mods || in->state.preedit_len) {
+        return false;
+    }
+    /* A handler can move focus before the submission result is known. A new edit or
+     * replacement supersedes the pending commit, even if the handler returns false. */
+    uint8_t previous = in->state.commit_state;
+    if (previous == INPUT_DIRTY) {
+        in->state.commit_state = INPUT_SUBMITTING;
+    }
+    bool handled = wui_tk_widget_notify_with_fallback(&in->widget, (wui_tk_action){
+        .kind = WUI_TK_ACTION_ACTIVATE,
+        .id = in->state.action_id,
+        .index = -1,
+        .modifiers = key->mods,
+    }, input_dispatch_action);
+    if (in->widget.impl.destroyed) {
+        return handled;
+    }
+    if (in->state.commit_state == INPUT_SUBMITTING) {
+        in->state.commit_state = handled ? INPUT_CLEAN : previous;
+    } else if (in->state.commit_state == INPUT_COMMIT_DEFERRED && (handled || previous == INPUT_DIRTY)) {
+        /* An unhandled nested Enter must wait for the outer submission result. */
+        in->state.commit_state = INPUT_CLEAN;
+        if (!handled && input_can_commit(&in->widget)) {
+            input_commit(in);
+        }
+    }
+    return handled;
+}
+
 static bool input_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
     wui_tk_input *in = input_of(widget);
     switch (event->kind) {
     case WUI_TK_EVENT_FOCUS_IN:
         in->state.edit_group = 0;
-        in->state.dirty = false;
+        if (in->state.commit_state != INPUT_COMMIT_DEFERRED) {
+            in->state.commit_state = INPUT_CLEAN;
+        }
         wui_tk_text_select_end(&in->state.select);
         wui_tk_widget_set_style_pseudo(widget, WUI_TK_CSS_PSEUDO_FOCUS);
         caret_moved(in);
         return true;
     case WUI_TK_EVENT_FOCUS_OUT: {
-        bool commit = in->state.dirty && input_can_commit(widget);
+        uint8_t pending = in->state.commit_state;
+        bool eligible = pending != INPUT_CLEAN && input_can_commit(widget);
         in->state.edit_group = 0;
-        in->state.dirty = false;
+        in->state.commit_state = eligible && pending != INPUT_DIRTY ? INPUT_COMMIT_DEFERRED : INPUT_CLEAN;
         wui_tk_text_select_end(&in->state.select);
         wui_tk_widget_set_style_pseudo(widget, 0u);
         clear_preedit(in);
         wui_tk_surface_set_text_input(wui_tk_widget_surface(widget), NULL);
         caret_moved(in);
-        if (commit) {
-            wui_tk_action act = {0};
-            act.kind = WUI_TK_ACTION_COMMIT;
-            act.id = in->state.action_id;
-            act.index = -1;
-            wui_tk_widget_notify(widget, act);
+        if (eligible && pending == INPUT_DIRTY) {
+            input_commit(in);
         }
         return true;
     }
@@ -1060,17 +1095,7 @@ static bool input_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
     case WUI_TK_EVENT_KEY:
         switch (event->data.key.key) {
         case WUI_TK_UI_KEY_ENTER:
-            if (!in->state.on_submit || event->data.key.action != WUI_TK_UI_KEY_PRESS || event->data.key.repeat ||
-                event->data.key.mods || in->state.preedit_len) {
-                return false;
-            }
-            in->state.dirty = false;
-            return wui_tk_widget_notify(widget, (wui_tk_action){
-                .kind = WUI_TK_ACTION_ACTIVATE,
-                .id = in->state.action_id,
-                .index = -1,
-                .modifiers = event->data.key.mods,
-            });
+            return input_submit(in, &event->data.key);
         case WUI_TK_UI_KEY_ESCAPE:
         case WUI_TK_UI_KEY_TAB:
         case WUI_TK_UI_KEY_UP:

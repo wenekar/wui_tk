@@ -60,10 +60,13 @@ struct wui_tk_cmd_palette;
  * Down moves its scroll offset; the action carries id 0, index 0, arg 0, and the new offset
  * in pixels in pos (pos.x horizontal, pos.y vertical). wui_tk_widget_set_scroll_offset(),
  * wui_tk_widget_scroll_into_view(), focus changes, and layout clamping do not emit it.
- * A wui_tk_input emits WUI_TK_ACTION_COMMIT with its action_id in id and -1 in index when
- * it loses focus while enabled after its value was edited since gaining focus and not yet
- * submitted through Enter (WUI_TK_ACTION_ACTIVATE) or replaced with a different value
- * through wui_tk_input_set_text(). */
+ * An enabled input emits WUI_TK_ACTION_ACTIVATE on an initial, unmodified Enter press
+ * outside IME composition, even without a submit callback. If no handler consumes the
+ * action, the key can bubble and the unchanged edit remains pending. An enabled, visible
+ * input emits WUI_TK_ACTION_COMMIT on focus loss for edits since gaining focus unless a
+ * handler consumed the submission or wui_tk_input_set_text() replaced the value. If a
+ * handler moves focus during submission, the input waits for the activation result before
+ * committing. Both actions carry the input's action ID (including 0) in id and -1 in index. */
 typedef enum wui_tk_action_kind {
     WUI_TK_ACTION_NONE = 0,
     WUI_TK_ACTION_ACTIVATE = 1,
@@ -1342,9 +1345,12 @@ WUI_TK_EXPORT bool wui_tk_widget_needs_measure(const struct wui_tk_widget *widge
  * style context of its surface. Returns false for a NULL widget or an invalid style. */
 WUI_TK_EXPORT bool wui_tk_widget_is_style_current(const struct wui_tk_widget *widget);
 
-/* Registers the handler that receives actions from widget and its descendants. Return
- * true to consume an action or false to continue bubbling. The toolkit borrows userdata.
- * Pass NULL for fn to clear the handler. Accepts NULL widget. */
+/* Registers a generic handler for actions from widget and its descendants. Return true
+ * to consume an action. If the source handler is absent or returns false, the source's
+ * matching typed callback consumes the control-generated action. If neither consumes it,
+ * the action bubbles through generic ancestor handlers. Destroying the source stops
+ * delivery. Pass NULL for fn to clear only the generic handler. The toolkit borrows
+ * userdata and accepts a NULL widget. */
 WUI_TK_EXPORT void wui_tk_widget_set_action_handler(struct wui_tk_widget *widget, wui_tk_action_fn fn, void *userdata);
 /* Registers fn and userdata as the direct event handler of widget, replacing any previous
  * handler. Pass NULL for fn to clear the handler. Does nothing for a NULL or destroyed
@@ -1411,9 +1417,10 @@ WUI_TK_EXPORT unsigned wui_tk_widget_style_pseudo(const struct wui_tk_widget *wi
 /* Invalidates the resolved style of widget and its descendants and marks the subtree
  * style-dirty. Accepts NULL widget as a no-op. */
 WUI_TK_EXPORT void wui_tk_widget_restyle(struct wui_tk_widget *widget);
-/* Delivers action to the action handlers of source and its ancestors until a handler
- * consumes the action. Returns true when a handler consumes the action and false for a NULL
- * or destroyed source or when no handler consumes it. */
+/* Delivers action to the generic handlers of source and its ancestors without invoking
+ * typed control callbacks. Stops when a handler consumes the action or destroys source.
+ * Returns true if a handler consumed the action and false otherwise, including for a NULL
+ * or already destroyed source. */
 WUI_TK_EXPORT bool wui_tk_widget_notify(struct wui_tk_widget *source, wui_tk_action action);
 
 /* Gives keyboard focus to widget on its surface. Does nothing when widget is NULL or has no

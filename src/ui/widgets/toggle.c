@@ -252,6 +252,15 @@ static void toggle_sync(wui_tk_toggle *toggle) {
     wui_tk_widget_invalidate_flags(&toggle->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
 }
 
+static bool checkbox_dispatch_toggle(wui_tk_widget *source, const wui_tk_action *action) {
+    wui_tk_toggle *toggle = toggle_of(source);
+    if (!toggle->state.on_toggle) {
+        return false;
+    }
+    toggle->state.on_toggle(toggle, action->index != 0, toggle->state.toggle_userdata);
+    return true;
+}
+
 static void toggle_flip(wui_tk_toggle *toggle, uint32_t modifiers) {
     bool checked = (toggle->state.kind == WUI_TK_TOGGLE_RADIO) ? true : !toggle->state.checked;
     if (checked != toggle->state.checked) {
@@ -263,7 +272,7 @@ static void toggle_flip(wui_tk_toggle *toggle, uint32_t modifiers) {
     act.id = toggle->state.action_id;
     act.index = toggle->state.checked ? 1 : 0;
     act.modifiers = modifiers;
-    wui_tk_widget_notify(&toggle->widget, act);
+    wui_tk_widget_notify_with_fallback(&toggle->widget, act, checkbox_dispatch_toggle);
 }
 
 static bool toggle_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
@@ -470,23 +479,12 @@ wui_tk_toggle *wui_tk_checkbox_new(wui_tk_widget *parent, const char *label, boo
     return wui_tk_toggle_new(parent, WUI_TK_TOGGLE_CHECKBOX, label, checked);
 }
 
-static bool checkbox_dispatch_toggle(wui_tk_widget *source, const wui_tk_action *action, void *userdata) {
-    wui_tk_toggle *control = userdata;
-    if (source != &control->widget || action->kind != WUI_TK_ACTION_ACTIVATE) {
-        return false;
-    }
-    control->state.on_toggle(control, wui_tk_toggle_is_checked(control), control->state.toggle_userdata);
-    return true;
-}
-
 void wui_tk_checkbox_on_toggle(wui_tk_toggle *toggle, wui_tk_checkbox_toggle_fn fn, void *userdata) {
     if (!toggle || toggle->widget.impl.destroyed || wui_tk_toggle_kind_of(toggle) != WUI_TK_TOGGLE_CHECKBOX) {
         return;
     }
-    wui_tk_toggle_widget(toggle);
     toggle->state.on_toggle = fn;
     toggle->state.toggle_userdata = userdata;
-    wui_tk_widget_set_action_handler(&toggle->widget, fn ? checkbox_dispatch_toggle : NULL, toggle);
 }
 
 void wui_tk_radio_init(wui_tk_toggle *toggle) {
@@ -505,7 +503,6 @@ wui_tk_status wui_tk_toggle_set_label(wui_tk_toggle *toggle, const char *label) 
     if (!toggle || toggle->widget.impl.destroyed) {
         return WUI_TK_ERR_INVALID_ARG;
     }
-    wui_tk_toggle_widget(toggle);
     if (!label) {
         label = "";
     }
@@ -537,7 +534,6 @@ void wui_tk_toggle_set_checked(wui_tk_toggle *toggle, bool checked) {
     if (!toggle) {
         return;
     }
-    wui_tk_toggle_widget(toggle);
     if (toggle->state.checked == checked) {
         return;
     }
@@ -561,6 +557,5 @@ void wui_tk_toggle_set_action_id(wui_tk_toggle *toggle, int32_t id) {
     if (!toggle) {
         return;
     }
-    wui_tk_toggle_widget(toggle);
     toggle->state.action_id = id;
 }

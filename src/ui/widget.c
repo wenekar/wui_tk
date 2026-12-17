@@ -456,6 +456,13 @@ void wui_tk_widget_set_destroy_observer(
 }
 
 bool wui_tk_widget_notify(wui_tk_widget *widget, wui_tk_action action) {
+    return wui_tk_widget_notify_with_fallback(widget, action, NULL);
+}
+
+bool wui_tk_widget_notify_with_fallback(
+    wui_tk_widget *widget,
+    wui_tk_action action,
+    bool (*fallback)(wui_tk_widget *source, const wui_tk_action *action)) {
     if (!widget || widget->impl.destroyed) {
         return false;
     }
@@ -465,6 +472,10 @@ bool wui_tk_widget_notify(wui_tk_widget *widget, wui_tk_action action) {
         wui_tk_widget *parent = w->parent;
         if (!w->impl.destroyed && w->impl.actions.fn &&
             w->impl.actions.fn(widget, &action, w->impl.actions.userdata)) {
+            handled = true;
+            break;
+        }
+        if (w == widget && fallback && !widget->impl.destroyed && fallback(widget, &action)) {
             handled = true;
             break;
         }

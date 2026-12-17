@@ -519,6 +519,96 @@ static void button_text_padded_inset_test(void) {
     wui_tk_css_sheet_clear(&sheet);
 }
 
+static void clicked(wui_tk_button *button, void *userdata) {
+    assert(button);
+    ++*(int *)userdata;
+}
+
+static void toggled(wui_tk_toggle *toggle, bool checked, void *userdata) {
+    assert(checked && wui_tk_toggle_is_checked(toggle));
+    ++*(int *)userdata;
+}
+
+static void input_callback(wui_tk_input *input, void *userdata) {
+    assert(input);
+    ++*(int *)userdata;
+}
+
+static bool consume_action(wui_tk_widget *source, const wui_tk_action *action, void *userdata) {
+    activated(source, action, userdata);
+    return true;
+}
+
+static bool destroy_source(wui_tk_widget *source, const wui_tk_action *action, void *userdata) {
+    assert(action->kind == WUI_TK_ACTION_ACTIVATE);
+    ++*(int *)userdata;
+    wui_tk_widget_destroy(source);
+    return false;
+}
+
+static void typed_action_fallback_test(void) {
+    wui_tk_widget *root = wui_tk_column_new(NULL);
+    wui_tk_button *button = wui_tk_button_new(root, "Accept");
+    wui_tk_widget *b = wui_tk_button_widget(button);
+    wui_tk_toggle *toggle = wui_tk_checkbox_new(b, "Enable", false);
+    wui_tk_widget *t = wui_tk_toggle_widget(toggle);
+    assert(root && b && t);
+    int ancestors = 0, generic = 0, clicks = 0, toggles = 0;
+    wui_tk_widget_set_action_handler(root, activated, &ancestors);
+    wui_tk_widget_set_action_handler(b, activated, &generic);
+    wui_tk_button_on_click(button, clicked, &clicks);
+    wui_tk_ui_event enter = wui_tk_ui_event_key((wui_tk_key_event){ .key = WUI_TK_UI_KEY_ENTER }, 0);
+    assert(wui_tk_widget_event(b, &enter));
+    assert(generic == 1 && clicks == 1 && ancestors == 0);
+    assert(!wui_tk_widget_notify(b, (wui_tk_action){ .kind = WUI_TK_ACTION_ACTIVATE }));
+    assert(generic == 2 && clicks == 1 && ancestors == 1);
+
+    wui_tk_checkbox_on_toggle(toggle, toggled, &toggles);
+    wui_tk_widget_set_action_handler(t, activated, &generic);
+    assert(wui_tk_widget_event(t, &enter));
+    assert(generic == 3 && toggles == 1 && ancestors == 1);
+    wui_tk_checkbox_on_toggle(toggle, NULL, NULL);
+    assert(wui_tk_widget_event(t, &enter));
+    assert(generic == 5 && toggles == 1 && clicks == 1 && ancestors == 2);
+
+    wui_tk_widget_set_action_handler(b, consume_action, &generic);
+    assert(wui_tk_widget_event(b, &enter));
+    assert(generic == 6 && clicks == 1 && ancestors == 2);
+    wui_tk_widget_set_action_handler(b, NULL, NULL);
+    assert(wui_tk_widget_event(b, &enter));
+    assert(generic == 6 && clicks == 2 && ancestors == 2);
+    wui_tk_widget_destroy(root);
+}
+
+static void input_action_fallback_test(void) {
+    wui_tk_widget *root = wui_tk_column_new(NULL);
+    wui_tk_input *input = wui_tk_input_new(root, "");
+    wui_tk_widget *widget = wui_tk_input_widget(input);
+    assert(root && widget);
+    int ancestors = 0, generic = 0, changes = 0, submits = 0;
+    wui_tk_widget_set_action_handler(root, activated, &ancestors);
+    wui_tk_input_on_change(input, input_callback, &changes);
+    wui_tk_widget_set_action_handler(widget, activated, &generic);
+    wui_tk_input_on_submit(input, input_callback, &submits);
+    assert(wui_tk_input_insert_text(input, "a"));
+    assert(generic == 1 && changes == 1 && submits == 0 && ancestors == 0);
+    wui_tk_ui_event enter = wui_tk_ui_event_key((wui_tk_key_event){ .key = WUI_TK_UI_KEY_ENTER }, 0);
+    assert(wui_tk_widget_event(widget, &enter));
+    assert(generic == 2 && changes == 1 && submits == 1 && ancestors == 0);
+    wui_tk_input_on_change(input, NULL, NULL);
+    assert(wui_tk_input_insert_text(input, "b"));
+    assert(generic == 3 && changes == 1 && ancestors == 1);
+    assert(wui_tk_widget_event(widget, &enter));
+    assert(generic == 4 && submits == 2 && ancestors == 1);
+    wui_tk_input_on_change(input, input_callback, &changes);
+    assert(wui_tk_input_insert_text(input, "c"));
+    wui_tk_widget_set_action_handler(widget, destroy_source, &generic);
+    assert(!wui_tk_widget_event(widget, &enter));
+    assert(generic == 6 && changes == 2 && submits == 2 && ancestors == 1);
+    assert(wui_tk_widget_child_count(root) == 0);
+    wui_tk_widget_destroy(root);
+}
+
 static void public_construction_test(void) {
     wui_tk_widget *root = wui_tk_column_new(NULL);
     assert(root);
@@ -568,6 +658,8 @@ int main(void) {
     disabled_button_leaves_tab_order_test();
     button_scale_resolves_padding_test();
     button_text_padded_inset_test();
+    typed_action_fallback_test();
+    input_action_fallback_test();
     public_construction_test();
     wui_tk_ui_shutdown();
     return 0;

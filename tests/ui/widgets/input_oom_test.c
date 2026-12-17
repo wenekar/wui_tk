@@ -127,6 +127,23 @@ static unsigned long disarm(void) {
     return atomic_load_explicit(&alloc_count, memory_order_relaxed);
 }
 
+static void submitted(wui_tk_input *input, void *userdata) {
+    assert(input);
+    ++*(int *)userdata;
+}
+
+static void submit_without_allocation_test(void) {
+    struct oom_fixture f;
+    setup_history(&f);
+    int submits = 0;
+    wui_tk_input_on_submit(&f.in, submitted, &submits);
+    wui_tk_ui_event enter = wui_tk_ui_event_key((wui_tk_key_event){ .key = WUI_TK_UI_KEY_ENTER }, 0);
+    arm_and_measure();
+    assert(wui_tk_widget_event(wui_tk_input_widget(&f.in), &enter));
+    assert(disarm() == 0 && submits == 1);
+    teardown(&f);
+}
+
 static void verify_dropped_history_sweep(
     void (*prepare)(struct oom_fixture *f),
     bool (*run)(struct oom_fixture *f),
@@ -289,6 +306,7 @@ int main(void) {
     assert(real_malloc && real_realloc);
 #endif
 
+    submit_without_allocation_test();
     verify_dropped_history_sweep(setup_history, op_insert_bang, "aa bb cc 1", "aa bb cc 1!");
     verify_dropped_history_sweep(setup_history, op_delete_back, "aa bb cc 1", "aa bb cc ");
     verify_dropped_history_sweep(setup_history, op_clear, "aa bb cc 1", "");

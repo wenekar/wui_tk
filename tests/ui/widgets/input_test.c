@@ -1121,6 +1121,14 @@ static void submit_and_disable_test(void) {
     wui_tk_ui_event repeat = enter;
     repeat.data.key.repeat = 1;
     assert(!wui_tk_surface_dispatch(&surface, &repeat));
+    repeat.data.key.repeat = 0;
+    repeat.data.key.action = WUI_TK_UI_KEY_REPEAT;
+    assert(!wui_tk_surface_dispatch(&surface, &repeat));
+    repeat.data.key.action = WUI_TK_UI_KEY_RELEASE;
+    assert(!wui_tk_surface_dispatch(&surface, &repeat));
+    wui_tk_ui_event modified = enter;
+    modified.data.key.mods = WUI_TK_UI_MOD_SHIFT;
+    assert(!wui_tk_surface_dispatch(&surface, &modified));
     assert(submits == 1);
     wui_tk_widget_set_disabled(root, true);
     assert(wui_tk_surface_focused(&surface) == NULL);
@@ -1168,6 +1176,119 @@ static void on_submit_probe(wui_tk_input *in, void *userdata) {
     (void)in;
     struct commit_probe *p = userdata;
     p->submits++;
+}
+
+struct enter_probe {
+    wui_tk_input *input;
+    wui_tk_widget *focus;
+    int activations;
+    int keys;
+    int commits;
+    int keys_at_commit;
+    int32_t id;
+    bool consume;
+    bool replace;
+    bool edit;
+};
+
+static bool form_action(wui_tk_widget *source, const wui_tk_action *action, void *userdata) {
+    struct enter_probe *p = userdata;
+    assert(source == wui_tk_input_widget(p->input));
+    if (action->kind == WUI_TK_ACTION_COMMIT) {
+        assert(action->id == p->id && action->index == -1);
+        p->commits++;
+        p->keys_at_commit = p->keys;
+        return true;
+    }
+    if (action->kind != WUI_TK_ACTION_ACTIVATE) {
+        return false;
+    }
+    assert(action->id == p->id && action->index == -1 && action->modifiers == 0);
+    p->activations++;
+    if (p->focus) {
+        int commits = p->commits;
+        wui_tk_widget_focus(p->focus);
+        assert(p->commits == commits);
+    }
+    if (p->replace) {
+        assert(wui_tk_input_set_text(p->input, "replacement") == WUI_TK_OK);
+    }
+    if (p->edit) {
+        assert(wui_tk_input_insert_text(p->input, "!"));
+    }
+    return p->consume;
+}
+
+static bool form_event(wui_tk_widget *widget, const wui_tk_ui_event *event, void *userdata) {
+    (void)widget;
+    struct enter_probe *p = userdata;
+    if (event->kind == WUI_TK_EVENT_KEY && event->data.key.key == WUI_TK_UI_KEY_ENTER) {
+        p->keys++;
+    }
+    return false;
+}
+
+static void ancestor_submit_test(void) {
+    wui_tk_surface surface = {0};
+    wui_tk_widget *root = wui_tk_column_new(NULL);
+    wui_tk_input *in = wui_tk_input_new(root, "");
+    wui_tk_widget *widget = wui_tk_input_widget(in);
+    wui_tk_widget *other = wui_tk_button_widget(wui_tk_button_new(root, "Other"));
+    assert(root && widget && other);
+    struct enter_probe probe = { .input = in };
+    wui_tk_widget_set_action_handler(root, form_action, &probe);
+    wui_tk_widget_set_event_handler(root, form_event, &probe);
+    assert(wui_tk_surface_set_root(&surface, root));
+    wui_tk_ui_event enter = wui_tk_ui_event_key((wui_tk_key_event){ .key = WUI_TK_UI_KEY_ENTER }, 0);
+    wui_tk_widget_focus(widget);
+    assert(wui_tk_input_insert_text(in, "a"));
+    assert(!wui_tk_surface_dispatch(&surface, &enter));
+    assert(probe.activations == 1 && probe.keys == 1);
+    wui_tk_widget_focus(other);
+    assert(probe.commits == 1);
+
+    probe.id = 42;
+    wui_tk_input_set_action_id(in, probe.id);
+    probe.consume = true;
+    probe.focus = other;
+    wui_tk_widget_focus(widget);
+    assert(wui_tk_input_insert_text(in, "b"));
+    assert(wui_tk_surface_dispatch(&surface, &enter));
+    assert(wui_tk_widget_has_focus(other));
+    assert(probe.activations == 2 && probe.keys == 1 && probe.commits == 1);
+
+    probe.consume = false;
+    wui_tk_widget_focus(widget);
+    assert(wui_tk_input_insert_text(in, "c"));
+    assert(!wui_tk_surface_dispatch(&surface, &enter));
+    assert(wui_tk_widget_has_focus(other));
+    assert(probe.activations == 3 && probe.keys == 2 && probe.commits == 2);
+    assert(probe.keys_at_commit == 1);
+
+    probe.replace = true;
+    wui_tk_widget_focus(widget);
+    assert(wui_tk_input_insert_text(in, "d"));
+    assert(!wui_tk_surface_dispatch(&surface, &enter));
+    assert(wui_tk_widget_has_focus(other));
+    assert(probe.activations == 4 && probe.keys == 3 && probe.commits == 2);
+
+    probe.focus = NULL;
+    wui_tk_widget_focus(widget);
+    assert(wui_tk_input_insert_text(in, "e"));
+    assert(!wui_tk_surface_dispatch(&surface, &enter));
+    wui_tk_widget_focus(other);
+    assert(probe.activations == 5 && probe.keys == 4 && probe.commits == 2);
+
+    probe.consume = true;
+    probe.replace = false;
+    probe.edit = true;
+    wui_tk_widget_focus(widget);
+    assert(wui_tk_input_insert_text(in, "f"));
+    assert(wui_tk_surface_dispatch(&surface, &enter));
+    wui_tk_widget_focus(other);
+    assert(probe.activations == 6 && probe.keys == 4 && probe.commits == 3);
+    wui_tk_surface_destroy(&surface);
+    wui_tk_widget_destroy(root);
 }
 
 static void unchanged_set_text_preserves_state_test(void) {
@@ -1413,13 +1534,15 @@ static void focus_out_commit_and_modifiers_test(void) {
     wui_tk_ime_text_event comp = { .data = "ni", .len = 2u, .begin = 0, .end = 2 };
     wui_tk_ui_event comp_ev = wui_tk_ui_event_composition(&comp, 0u);
     assert(wui_tk_surface_dispatch(&surface, &comp_ev));
-    assert(in->state.preedit != NULL && in->state.preedit_len == 2u);
+    assert(!wui_tk_surface_dispatch(&surface, &enter));
     char cur_copy[64];
     snprintf(cur_copy, sizeof(cur_copy), "%s", wui_tk_input_text(in));
     assert(wui_tk_input_set_text(in, cur_copy) == WUI_TK_OK);
-    assert(in->state.preedit != NULL && in->state.preedit_len == 2u);
+    assert(!wui_tk_surface_dispatch(&surface, &enter));
+    assert(probe.submits == 1);
     assert(wui_tk_input_set_text(in, "replaced") == WUI_TK_OK);
-    assert(in->state.preedit == NULL && in->state.preedit_len == 0u);
+    assert(wui_tk_surface_dispatch(&surface, &enter));
+    assert(probe.submits == 2);
 
     /* Hiding or destroying an ancestor container holding a focused dirty input must not
      * fire WUI_TK_ACTION_COMMIT. */
@@ -1446,6 +1569,7 @@ static void focus_out_commit_and_modifiers_test(void) {
 
 int main(void) {
     submit_and_disable_test();
+    ancestor_submit_test();
     programmatic_text_without_action_test();
     unchanged_set_text_preserves_state_test();
     view_update_controlled_input_preserves_state_test();
