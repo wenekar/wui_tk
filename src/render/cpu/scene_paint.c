@@ -3528,6 +3528,29 @@ static void px_paint_gpu_image(
     }
 }
 
+/* The clipped painter cannot report allocation failure. If the stack cannot grow,
+ * reconstruct the parent from unmatched pixel clip pushes rather than widening the clip. */
+static wui_tk_rect2i px_clip_after_pop(
+    const wui_tk_scene *scene, uint32_t pop_index, wui_tk_rect2i target) {
+    uint32_t closed = 1u;
+    while (pop_index > 0u) {
+        const wui_tk_scene_op *op = &scene->ops[--pop_index];
+        if (!(op->flags & WUI_TK_OP_FLAG_PIXEL_COORDS)) {
+            continue;
+        }
+        if (op->kind == WUI_TK_OP_POP_CLIP) {
+            closed++;
+        } else if (op->kind == WUI_TK_OP_PUSH_CLIP) {
+            if (closed > 0u) {
+                closed--;
+            } else {
+                target = wui_tk_rect2i_intersect(target, op->bounds_px);
+            }
+        }
+    }
+    return target;
+}
+
 static bool px_op_outside_clip(const wui_tk_scene_op *op, wui_tk_rect2i clip) {
     return wui_tk_rect2i_is_empty(wui_tk_rect2i_intersect(op->bounds_px, clip));
 }
@@ -3560,8 +3583,11 @@ static void render_scene_cpu_clipped_images(
     const struct wui_tk_render_kernels *k = px_scene_kernels();
     wui_tk_srgb_ensure_luts();
 
-    wui_tk_rect2i clip_stack[32];
-    int clip_n = 0;
+    const wui_tk_rect2i target = active;
+    wui_tk_rect2i inline_stack[32];
+    wui_tk_rect2i *stack = inline_stack;
+    uint32_t stack_cap = sizeof(inline_stack) / sizeof(inline_stack[0]);
+    uint32_t depth = 0u;
 
     for (uint32_t i = 0u; i < scene->op_count; i++) {
         const wui_tk_scene_op *op = &scene->ops[i];
@@ -3570,14 +3596,26 @@ static void render_scene_cpu_clipped_images(
         }
         switch (op->kind) {
         case WUI_TK_OP_PUSH_CLIP:
-            if (clip_n < (int)(sizeof(clip_stack) / sizeof(clip_stack[0]))) {
-                clip_stack[clip_n++] = active;
+            if (depth == stack_cap) {
+                bool was_inline = stack == inline_stack;
+                wui_tk_rect2i *heap = was_inline ? NULL : stack;
+                if (WUI_TK_GROW(heap, stack_cap, depth + 1u)) {
+                    if (was_inline) {
+                        memcpy(heap, inline_stack, sizeof(inline_stack));
+                    }
+                    stack = heap;
+                }
             }
+            if (depth < stack_cap) {
+                stack[depth] = active;
+            }
+            depth++;
             active = wui_tk_rect2i_intersect(active, op->bounds_px);
             break;
         case WUI_TK_OP_POP_CLIP:
-            if (clip_n > 0) {
-                active = clip_stack[--clip_n];
+            if (depth > 0u) {
+                depth--;
+                active = depth < stack_cap ? stack[depth] : px_clip_after_pop(scene, i, target);
             }
             break;
         case WUI_TK_OP_RECT:
@@ -3679,6 +3717,9 @@ static void render_scene_cpu_clipped_images(
         default:
             break;
         }
+    }
+    if (stack != inline_stack) {
+        free(stack);
     }
 }
 

@@ -14,7 +14,7 @@ static uint32_t damage_key_hash(uint64_t key) {
 }
 
 static int32_t damage_slot_find(const wui_tk_damage_tracker *t, uint64_t key) {
-    if (!t->slot_cap) {
+    if (!t->count) {
         return -1;
     }
     uint32_t mask = (uint32_t)t->slot_cap - 1u;
@@ -60,9 +60,7 @@ static void damage_remember(wui_tk_damage_tracker *t, const wui_tk_scene *s) {
         return;
     }
     t->count = n;
-    /* An empty scene has no records. Skipping the clear keeps a tracker that
-     * never saw a record from clearing an unallocated table. */
-    if (t->count > 0) {
+    if (t->slot_cap > 0) {
         memset(t->slots, 0, (size_t)t->slot_cap * sizeof(*t->slots));
     }
     for (int32_t i = 0; i < n; i++) {

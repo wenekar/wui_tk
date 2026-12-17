@@ -465,7 +465,10 @@ test_render_pixel_scene_gpu = executable(
     dependencies: [wui_tk_render_dep, m_dep] + (has_vulkan ? vulkan_headers : []),
     override_options: ['werror=true'],
 )
-foreach pixel_case : ['pixel-ops-offscreen', 'gpu-images', 'external-vk-image', 'paths-and-rect-f', 'vvl-steady-state']
+foreach pixel_case : [
+    'cpu-deep-clips', 'gpu-deep-clips', 'pixel-ops-offscreen', 'gpu-images',
+    'external-vk-image', 'paths-and-rect-f', 'vvl-steady-state',
+]
     test(
         'wui_tk_render_pixel_scene_gpu_' + pixel_case.replace('-', '_'),
         test_render_pixel_scene_gpu,

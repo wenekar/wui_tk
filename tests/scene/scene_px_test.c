@@ -231,6 +231,12 @@ static void scene_damage_empty_scene_test(void) {
     assert(wui_tk_scene_end_scope(&s) == WUI_TK_OK);
     wui_tk_damage_track(&t, &s, &d);
     assert(!wui_tk_damage_is_all(&d) && damage_covers(&d, r_at(0, 0, 4, 4)));
+
+    const wui_tk_scene empty = {0};
+    wui_tk_damage_track(&t, &empty, &d);
+    assert(!wui_tk_damage_is_all(&d) && damage_covers(&d, r_at(0, 0, 4, 4)));
+    wui_tk_damage_track(&t, &s, &d);
+    assert(!wui_tk_damage_is_all(&d) && damage_covers(&d, r_at(0, 0, 4, 4)));
     wui_tk_damage_tracker_destroy(&t);
     wui_tk_scene_destroy(&s);
 }

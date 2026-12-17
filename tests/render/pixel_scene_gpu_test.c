@@ -157,6 +157,57 @@ static void render_cpu_rgba(
 }
 #endif
 
+static int case_deep_clips(bool gpu) {
+    enum { DEPTH = 100, W = DEPTH + 4, H = DEPTH + 1 };
+    wui_tk_gpu_context *ctx = NULL;
+    if (gpu) {
+        ctx = wui_tk_gpu_create(&(wui_tk_gpu_desc){ .allow_software_vulkan = true });
+        if (!ctx) {
+            return SKIP;
+        }
+    }
+    wui_tk_scene scene = {0};
+    const wui_tk_color clear = wui_tk_rgb(0, 0, 0);
+    uint8_t pixels[W * H * 4];
+    for (int frame = 0; frame < 2; frame++) {
+        assert(wui_tk_scene_reset(&scene, wui_tk_rect2f_make(0, 0, W, H)) == WUI_TK_OK);
+        for (int depth = 1; depth <= DEPTH; depth++) {
+            int left = depth + frame;
+            assert(wui_tk_scene_push_clip_px(
+                       &scene, wui_tk_rect2i_make(left, 0, W - left, H)) == WUI_TK_OK);
+        }
+        /* Give each depth its own row so later draws cannot hide a wrong parent clip. */
+        for (int depth = DEPTH; depth >= 0; depth--) {
+            assert(wui_tk_scene_add_rect_px(
+                       &scene, wui_tk_rect2i_make(0, depth, W, 1), wui_tk_rgb(255, 0, 0)) == WUI_TK_OK);
+            if (depth > 0) {
+                assert(wui_tk_scene_pop_clip_px(&scene) == WUI_TK_OK);
+            }
+        }
+        if (gpu) {
+            assert(wui_tk_gpu_render_offscreen(
+                       ctx, &scene, W, H, 1.0f, clear, pixels, sizeof(pixels)) == WUI_TK_OK);
+        } else {
+#ifdef WUI_TK_ENABLE_CPU_RENDER
+            assert(wui_tk_render_scene_cpu_rgba8(
+                       &scene, NULL, pixels, W, H, W * 4, (wui_tk_rect2i){0}, clear, 1.0f, 0u) == WUI_TK_OK);
+#else
+            wui_tk_scene_destroy(&scene);
+            return SKIP;
+#endif
+        }
+        for (int depth = DEPTH; depth >= 0; depth--) {
+            int left = depth ? depth + frame : 0;
+            for (int x = 0; x < W; x++) {
+                assert_rgba_near(pixels, W, x, depth, x < left ? 0 : 255, 0, 0, 255, 0, "deep clip");
+            }
+        }
+    }
+    wui_tk_scene_destroy(&scene);
+    wui_tk_gpu_destroy(ctx);
+    return 0;
+}
+
 static int case_pixel_ops_offscreen(void) {
     enum { W = 160, H = 120, BYTES = W * H * 4 };
     wui_tk_font_session *fonts = make_font_session(1.0f);
@@ -914,6 +965,10 @@ static int case_vvl_steady_state(void) {
 int main(int argc, char **argv) {
     if (argc < 2) {
         int rc = 0;
+#ifdef WUI_TK_ENABLE_CPU_RENDER
+        rc |= case_deep_clips(false);
+#endif
+        rc |= case_deep_clips(true);
         rc |= case_pixel_ops_offscreen();
         rc |= case_gpu_images();
         rc |= case_external_vk_image();
@@ -921,6 +976,8 @@ int main(int argc, char **argv) {
         rc |= case_vvl_steady_state();
         return rc;
     }
+    if (strcmp(argv[1], "cpu-deep-clips") == 0) return case_deep_clips(false);
+    if (strcmp(argv[1], "gpu-deep-clips") == 0) return case_deep_clips(true);
     if (strcmp(argv[1], "pixel-ops-offscreen") == 0) return case_pixel_ops_offscreen();
     if (strcmp(argv[1], "gpu-images") == 0) return case_gpu_images();
     if (strcmp(argv[1], "external-vk-image") == 0) return case_external_vk_image();

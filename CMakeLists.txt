@@ -1178,7 +1178,8 @@ if(WUI_TK_BUILD_TESTS)
         target_link_libraries(wui_tk_test_render_pixel_scene_gpu PRIVATE $<BUILD_INTERFACE:wui_tk_vk_headers>)
     endif()
     wui_tk_apply_test_flags(wui_tk_test_render_pixel_scene_gpu)
-    foreach(pixel_case pixel-ops-offscreen gpu-images external-vk-image paths-and-rect-f vvl-steady-state)
+    foreach(pixel_case cpu-deep-clips gpu-deep-clips pixel-ops-offscreen gpu-images
+                       external-vk-image paths-and-rect-f vvl-steady-state)
         string(REPLACE "-" "_" pixel_name "${pixel_case}")
         add_test(NAME wui_tk_render_pixel_scene_gpu_${pixel_name}
             COMMAND wui_tk_test_render_pixel_scene_gpu ${pixel_case})

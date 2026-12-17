@@ -1729,8 +1729,8 @@ static bool build_scene(
     const wui_tk_grid_font *ui_font_desc, const wui_tk_scene *scene,
     wui_tk_rect2i canvas_rect, wui_tk_rect2i clip, bool allow_mixed_instances) {
     wui_tk_rect2i inline_stack[32];
-    wui_tk_rect2i *stack = inline_stack;
-    int stack_cap = (int)(sizeof(inline_stack) / sizeof(inline_stack[0]));
+    wui_tk_rect2i *stack = b->clips ? b->clips : inline_stack;
+    int stack_cap = b->clips ? b->cap_clips : (int)(sizeof(inline_stack) / sizeof(inline_stack[0]));
     int depth = 0;
     bool ufont_resolved = (ufont != NULL);
     const wui_tk_vec2i canvas_size = { canvas_rect.width, canvas_rect.height };
@@ -1752,19 +1752,13 @@ static bool build_scene(
         switch (op->kind) {
         case WUI_TK_OP_PUSH_CLIP:
             if (depth == stack_cap) {
-                if (stack_cap >= b->cap_clips) {
-                    int new_cap = stack_cap * 2;
-                    wui_tk_rect2i *p = (wui_tk_rect2i *)realloc(
-                        b->clips, (size_t)new_cap * sizeof(*p));
-                    if (!p) {
-                        b->failed = true;
-                        return false;
-                    }
-                    if (stack == inline_stack) {
-                        memcpy(p, inline_stack, sizeof(inline_stack));
-                    }
-                    b->clips = p;
-                    b->cap_clips = new_cap;
+                bool was_inline = stack == inline_stack;
+                if (depth == INT_MAX || !WUI_TK_GROW_I32(b->clips, b->cap_clips, depth + 1)) {
+                    b->failed = true;
+                    return false;
+                }
+                if (was_inline) {
+                    memcpy(b->clips, inline_stack, sizeof(inline_stack));
                 }
                 stack = b->clips;
                 stack_cap = b->cap_clips;
