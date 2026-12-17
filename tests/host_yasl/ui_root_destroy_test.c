@@ -139,8 +139,39 @@ static void destroy_with_overlays_released_after_window_test(void)
     wui_tk_yasl_host_test_cleanup(&host);
 }
 
+static void mount_rejects_attached_content_test(void)
+{
+    static const wui_tk_yasl_config config = { .size = { .x = 480, .y = 320 } };
+    wui_tk_yasl_host host = {0};
+    wui_tk_yasl_host_init(&host, NULL, &config, NULL);
+    wui_tk_yasl_window *w = wui_tk_yasl_window_create(&host, &(wui_tk_yasl_open_spec){0});
+    assert(w);
+    wui_tk_surface surface = {0};
+    wui_tk_widget *root = wui_tk_column_new(NULL);
+    wui_tk_widget *child = wui_tk_column_new(root);
+    assert(root && child && wui_tk_surface_set_root(&surface, root));
+    assert(!wui_tk_yasl_ui_mount(w, &(wui_tk_yasl_ui_spec){ .root = root }));
+    assert(!wui_tk_yasl_ui_mount(w, &(wui_tk_yasl_ui_spec){ .root = child }));
+    assert(!wui_tk_yasl_ui_of(w));
+    assert(wui_tk_surface_root(&surface) == root && !root->parent);
+    assert(wui_tk_widget_surface(root) == &surface && wui_tk_widget_surface(child) == &surface);
+    assert(child->parent == root && root->first_child == child);
+    wui_tk_surface_destroy(&surface);
+    assert(!wui_tk_yasl_ui_mount(w, &(wui_tk_yasl_ui_spec){ .root = child }));
+    assert(child->parent == root);
+    wui_tk_widget invalid = {0};
+    assert(!wui_tk_yasl_ui_mount(w, &(wui_tk_yasl_ui_spec){ .root = &invalid }));
+    assert(!wui_tk_yasl_ui_of(w));
+    assert(wui_tk_yasl_ui_mount(w, &(wui_tk_yasl_ui_spec){ .root = root }));
+    assert(root->parent == wui_tk_yasl_ui_root(w));
+    wui_tk_yasl_window_destroy(w);
+    wui_tk_widget_destroy(root);
+    wui_tk_yasl_host_test_cleanup(&host);
+}
+
 int main(void)
 {
+    mount_rejects_attached_content_test();
     destroy_with_overlays_in_spec_destroy_test(false);
     destroy_with_overlays_in_spec_destroy_test(true);
     destroy_with_overlays_released_after_window_test();

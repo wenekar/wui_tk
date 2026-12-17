@@ -15,6 +15,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <span>
 #include <string>
 #include <string_view>
@@ -255,13 +256,15 @@ private:
     struct wui_tk_view *m_view = nullptr;
 };
 
-/* Move-only RAII wrapper around retained wui_tk_surface. */
+/* Move-only owner of a retained surface. Destroy a Surface or assign to it only
+ * when its current surface is idle. Releasing a busy surface calls std::terminate().
+ * A callback can transfer ownership to an object that outlives the operation. */
 class Surface {
 public:
     Surface() noexcept = default;
     explicit Surface(const wui_tk_surface_host *host) noexcept
         : m_surface(wui_tk_surface_create(host)) {}
-    ~Surface() noexcept { wui_tk_surface_destroy(m_surface); }
+    ~Surface() noexcept { destroy_owned(); }
 
     Surface(const Surface &) = delete;
     Surface &operator=(const Surface &) = delete;
@@ -270,7 +273,7 @@ public:
 
     Surface &operator=(Surface &&other) noexcept {
         if (this != &other) {
-            wui_tk_surface_destroy(m_surface);
+            destroy_owned();
             m_surface = std::exchange(other.m_surface, nullptr);
         }
         return *this;
@@ -307,6 +310,13 @@ public:
     [[nodiscard]] struct wui_tk_surface *raw() const noexcept { return m_surface; }
 
 private:
+    void destroy_owned() noexcept {
+        if (wui_tk_surface_busy(m_surface)) {
+            std::terminate();
+        }
+        wui_tk_surface_destroy(m_surface);
+    }
+
     struct wui_tk_surface *m_surface = nullptr;
 };
 

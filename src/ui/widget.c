@@ -11,20 +11,38 @@
 static _Atomic uint_fast64_t g_next_accessibility_id = 1u;
 static _Thread_local unsigned g_widget_storage_depth;
 static _Thread_local wui_tk_widget *g_widget_storage_retired;
+static _Thread_local struct wui_tk_retired_storage *g_retired_storage;
+
+void wui_tk_widget_storage_retire(struct wui_tk_retired_storage *storage) {
+    if (!g_widget_storage_depth) {
+        storage->release(storage);
+        return;
+    }
+    storage->next = g_retired_storage;
+    g_retired_storage = storage;
+}
 
 void wui_tk_widget_storage_enter(void) {
     g_widget_storage_depth++;
 }
 
 void wui_tk_widget_storage_leave(void) {
-    if (--g_widget_storage_depth != 0u) {
+    if (g_widget_storage_depth > 1u) {
+        g_widget_storage_depth--;
         return;
+    }
+    /* Releasing a view can destroy menu widgets and reenter this function. */
+    while (g_retired_storage) {
+        struct wui_tk_retired_storage *storage = g_retired_storage;
+        g_retired_storage = storage->next;
+        storage->release(storage);
     }
     while (g_widget_storage_retired) {
         wui_tk_widget *widget = g_widget_storage_retired;
         g_widget_storage_retired = widget->impl.destroy_observer_userdata;
         free(widget);
     }
+    g_widget_storage_depth = 0u;
 }
 
 bool wui_tk_widget_finish_new(wui_tk_widget *widget, wui_tk_widget *parent, bool initialized) {
@@ -757,17 +775,11 @@ bool wui_tk_widget_insert_child(
         wui_tk_widget_invalidate_flags(parent, WUI_TK_WIDGET_INVALIDATE_LAYOUT);
         return true;
     }
-    if (child->parent || wui_tk_widget_is_ancestor(child, parent)) {
+    if (child->parent || child->impl.surface || wui_tk_widget_is_ancestor(child, parent)) {
         return false;
     }
     if (parent->ops && parent->ops->child_limit &&
         parent->impl.child_count >= parent->ops->child_limit) {
-        return false;
-    }
-    if (child->impl.surface && child->impl.surface != parent->impl.surface) {
-        wui_tk_widget_detach(child);
-    }
-    if (child->parent || child->impl.destroyed) {
         return false;
     }
     child->parent = parent;
@@ -793,24 +805,13 @@ bool wui_tk_widget_add_child(wui_tk_widget *parent, wui_tk_widget *child) {
 }
 
 void wui_tk_widget_attach(wui_tk_widget *widget, wui_tk_surface *surface) {
-    if (!widget) {
+    if (!widget || widget->impl.surface == surface) {
         return;
     }
-    if (widget->impl.surface && widget->impl.surface != surface) {
-        wui_tk_widget_detach(widget);
-        if (widget->impl.surface) {
-            return;
-        }
-    }
-    if (widget->impl.surface != surface) {
-        wui_tk_widget_part_cache_stale(widget);
-    }
+    wui_tk_widget_part_cache_stale(widget);
     widget->impl.surface = surface;
-    wui_tk_widget *c = widget->first_child;
-    while (c) {
-        wui_tk_widget *next = c->next_sibling;
+    for (wui_tk_widget *c = widget->first_child; c; c = c->next_sibling) {
         wui_tk_widget_attach(c, surface);
-        c = next;
     }
 }
 
@@ -853,9 +854,8 @@ bool wui_tk_widget_add_children(
     }
     for (size_t i = 0u; i < count; i++) {
         wui_tk_widget *child = children[i];
-        if (!child || !child->impl.accessibility_id || child == parent || child->parent ||
-            child->impl.destroyed ||
-            wui_tk_widget_is_ancestor(child, parent)) {
+        if (!child || !child->impl.accessibility_id || child->impl.destroyed || child->parent ||
+            child->impl.surface || wui_tk_widget_is_ancestor(child, parent)) {
             return false;
         }
         for (size_t j = 0u; j < i; j++) {

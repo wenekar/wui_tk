@@ -630,7 +630,9 @@ WUI_TK_EXPORT bool wui_tk_yasl_window_has_popup(const wui_tk_yasl_window *w);
  * of w. */
 WUI_TK_EXPORT void wui_tk_yasl_window_wake_at(wui_tk_yasl_window *w, uint64_t at_ms);
 
-/* Mounted UI tree & popup menu API */
+/* Mounts a UI on w and borrows the optional, detached spec->root until window teardown.
+ * Returns false for a NULL argument, an already mounted window, or a failure to create
+ * or attach the tree. Rejected content stays with its caller and retains its attachments. */
 WUI_TK_EXPORT bool wui_tk_yasl_ui_mount(
     wui_tk_yasl_window *w,
     const wui_tk_yasl_ui_spec *spec);

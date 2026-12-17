@@ -10,19 +10,6 @@ static wui_tk_yasl_window *root_window(const wui_tk_widget *widget)
     return WUI_TK_CONTAINER_OF((wui_tk_widget *)widget, wui_tk_yasl_window, ui.root);
 }
 
-static void root_prepare(wui_tk_widget *widget)
-{
-    wui_tk_yasl_window *w = root_window(widget);
-    wui_tk_widget *content = wui_tk_yasl_ui_ptr(w)->spec.root;
-    if (!content || widget->first_child == content) {
-        return;
-    }
-    if (content->parent) {
-        wui_tk_widget_remove_child(content->parent, content);
-    }
-    wui_tk_widget_insert_child(widget, content, widget->first_child);
-}
-
 static bool root_accessibility(
     const wui_tk_widget *widget,
     wui_tk_accessibility_node_spec *out)
@@ -37,7 +24,6 @@ static bool root_accessibility(
 
 static const wui_tk_widget_ops WINDOW_ROOT_OPS = {
     .name = "window-root",
-    .prepare = root_prepare,
     .accessibility = root_accessibility,
 };
 
@@ -250,15 +236,20 @@ bool wui_tk_yasl_ui_root_init(wui_tk_yasl_window *w)
     struct wui_tk_yasl_ui *ui = wui_tk_yasl_ui_ptr(w);
     wui_tk_widget_init(&ui->root, &WINDOW_ROOT_OPS, NULL);
     wui_tk_widget_set_action_handler(&ui->root, root_action, w);
-    ui->menu_layer = wui_tk_menu_layer_new(&ui->root);
-    if (!ui->menu_layer) {
+    wui_tk_menu_layer *menu_layer = wui_tk_menu_layer_new(&ui->root);
+    if (!menu_layer || (ui->spec.root &&
+        !wui_tk_widget_insert_child(&ui->root, ui->spec.root, ui->root.first_child))) {
         wui_tk_widget_destroy(&ui->root);
         return false;
     }
-    ui->menu = wui_tk_menu_layer_menu(ui->menu_layer);
+    ui->menu_layer = menu_layer;
+    ui->menu = wui_tk_menu_layer_menu(menu_layer);
     wui_tk_surface_init(&ui->screen, &wui_tk_yasl_surface_host, w);
     wui_tk_surface_set_fonts(&ui->screen, wui_tk_yasl_host_fonts(wui_tk_yasl_window_host(w)));
-    wui_tk_surface_set_root(&ui->screen, &ui->root);
+    if (!wui_tk_surface_set_root(&ui->screen, &ui->root)) {
+        wui_tk_yasl_ui_root_destroy(w);
+        return false;
+    }
     return true;
 }
 
@@ -266,8 +257,6 @@ void wui_tk_yasl_ui_root_destroy(wui_tk_yasl_window *w)
 {
     struct wui_tk_yasl_ui *ui = wui_tk_yasl_ui_ptr(w);
     wui_tk_widget *content = ui->spec.root;
-    /* Clear spec.root before detaching so root_prepare() cannot re-insert
-     * caller-owned content if teardown callbacks re-enter the surface. */
     ui->spec.root = NULL;
     if (content && content->parent == &ui->root) {
         wui_tk_widget_remove_child(&ui->root, content);

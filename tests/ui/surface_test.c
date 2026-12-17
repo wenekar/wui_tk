@@ -952,6 +952,363 @@ static void surface_post_runs_after_dispatch_test(void) {
     wui_tk_widget_destroy(&probe.widget);
 }
 
+static bool destroy_while_busy(wui_tk_widget *widget, const wui_tk_ui_event *event) {
+    if (event->kind != WUI_TK_EVENT_KEY) {
+        return false;
+    }
+    wui_tk_surface *surface = wui_tk_widget_surface(widget);
+    assert(wui_tk_surface_busy(surface));
+    wui_tk_surface_destroy(surface);
+    assert(!wui_tk_surface_finish(surface));
+    return true;
+}
+
+static void busy_heap_surface_destroy_test(void) {
+    static const wui_tk_widget_ops ops = { .event = destroy_while_busy };
+    wui_tk_widget root = {0};
+    wui_tk_widget_init(&root, &ops, NULL);
+    wui_tk_surface *surface = wui_tk_surface_create(NULL);
+    assert(wui_tk_surface_set_root(surface, &root));
+    wui_tk_ui_event key = wui_tk_ui_event_key((wui_tk_key_event){0}, 0);
+    assert(wui_tk_surface_dispatch(surface, &key));
+    assert(wui_tk_surface_root(surface) == &root);
+    assert(wui_tk_surface_finish(surface));
+    assert(!wui_tk_widget_surface(&root));
+    wui_tk_surface_destroy(surface);
+    wui_tk_widget_destroy(&root);
+}
+
+static void destroy_post(wui_tk_surface *surface, void *userdata) {
+    post_run(surface, userdata);
+    wui_tk_surface_destroy(surface);
+}
+
+static void dispatch_post(wui_tk_surface *surface, void *userdata) {
+    (void)userdata;
+    wui_tk_ui_event key = wui_tk_ui_event_key((wui_tk_key_event){0}, 0);
+    assert(wui_tk_surface_dispatch(surface, &key));
+}
+
+static bool queue_destroy(wui_tk_widget *widget, const wui_tk_ui_event *event) {
+    wui_tk_surface *surface = wui_tk_widget_surface(widget);
+    if (event->kind == WUI_TK_EVENT_WINDOW_FOCUS) {
+        assert(wui_tk_surface_post(surface, dispatch_post, NULL));
+    } else if (event->kind == WUI_TK_EVENT_KEY || event->kind == WUI_TK_EVENT_FOCUS_OUT) {
+        assert(wui_tk_surface_post(surface, destroy_post, widget->userdata));
+    } else {
+        return false;
+    }
+    assert(wui_tk_surface_post(surface, post_run, widget->userdata));
+    return true;
+}
+
+static void destroy_during_post_drain_test(void) {
+    static const wui_tk_widget_ops ops = { .event = queue_destroy };
+    struct post_probe probe = {0};
+    wui_tk_widget_init(&probe.widget, &ops, &probe);
+    wui_tk_surface *surface = wui_tk_surface_create(NULL);
+    assert(wui_tk_surface_set_root(surface, &probe.widget));
+    wui_tk_ui_event focus = wui_tk_ui_event_window_focus(true, 0);
+    assert(wui_tk_surface_dispatch(surface, &focus));
+    assert(probe.runs == 1 && !probe.ran_busy);
+    assert(!wui_tk_widget_surface(&probe.widget));
+
+    /* Detaching a focused root can queue another destroy during teardown. */
+    surface = wui_tk_surface_create(NULL);
+    assert(wui_tk_surface_set_root(surface, &probe.widget));
+    wui_tk_surface_focus(surface, &probe.widget);
+    wui_tk_surface_destroy(surface);
+    assert(probe.runs == 2 && !probe.ran_busy);
+    assert(!wui_tk_widget_surface(&probe.widget));
+
+    surface = wui_tk_surface_create(NULL);
+    assert(wui_tk_surface_set_root(surface, &probe.widget));
+    wui_tk_surface_focus(surface, &probe.widget);
+    assert(wui_tk_surface_set_root(surface, NULL));
+    assert(probe.runs == 3 && !probe.ran_busy);
+    assert(!wui_tk_widget_surface(&probe.widget));
+    wui_tk_widget_destroy(&probe.widget);
+}
+
+static void direct_focus_posts_destroy_test(void) {
+    static const wui_tk_widget_ops ops = { .event = queue_destroy };
+    struct post_probe probe = {0};
+    wui_tk_widget_init(&probe.widget, &ops, &probe);
+    wui_tk_surface *surface = wui_tk_surface_create(NULL);
+    assert(wui_tk_surface_set_root(surface, &probe.widget));
+    wui_tk_surface_focus(surface, &probe.widget);
+    wui_tk_surface_focus(surface, NULL);
+    assert(probe.runs == 1 && !probe.ran_busy);
+    assert(!wui_tk_widget_surface(&probe.widget));
+    wui_tk_widget_destroy(&probe.widget);
+}
+
+static bool destroy_surface_on_blur(
+    wui_tk_widget *widget, const wui_tk_ui_event *event, void *userdata) {
+    if (event->kind != WUI_TK_EVENT_FOCUS_OUT) {
+        return false;
+    }
+    wui_tk_surface *surface = wui_tk_widget_surface(widget);
+    assert(wui_tk_surface_busy(surface));
+    assert(wui_tk_surface_post(surface, destroy_post, userdata));
+    return true;
+}
+
+static void destroy_focused_view_posts_destroy_test(void) {
+    struct post_probe probe = {0};
+    wui_tk_widget *root = NULL;
+    struct wui_tk_view *view = wui_tk_view_mount(&(wui_tk_node_desc){
+        .kind = WUI_TK_NODE_COLUMN,
+        .bind_widget = &root,
+        .on_event = destroy_surface_on_blur,
+        .event_userdata = &probe,
+    }, NULL);
+    assert(view && root);
+    wui_tk_surface *surface = wui_tk_surface_create(NULL);
+    assert(wui_tk_surface_set_root(surface, root));
+    wui_tk_surface_focus(surface, root);
+    wui_tk_view_destroy(view);
+    assert(!root && probe.runs == 1 && !probe.ran_busy);
+}
+
+struct retiring_view {
+    struct wui_tk_view *view;
+    struct post_probe posts;
+};
+
+static void reinit_post(wui_tk_surface *surface, void *userdata) {
+    post_run(surface, userdata);
+    assert(wui_tk_surface_finish(surface));
+    wui_tk_surface_init(surface, NULL, NULL);
+}
+
+static bool retire_view_on_blur(
+    wui_tk_widget *widget, const wui_tk_ui_event *event, void *userdata) {
+    if (event->kind != WUI_TK_EVENT_FOCUS_OUT) {
+        return false;
+    }
+    struct retiring_view *probe = userdata;
+    wui_tk_surface *surface = wui_tk_widget_surface(widget);
+    assert(wui_tk_surface_busy(surface));
+    assert(wui_tk_surface_post(surface, reinit_post, &probe->posts));
+    /* Finishing cancels the ordinary post but must reclaim both generations of nodes. */
+    assert(wui_tk_view_update(probe->view, &(wui_tk_node_desc){ .kind = WUI_TK_NODE_COLUMN }, NULL));
+    wui_tk_view_destroy(probe->view);
+    probe->view = NULL;
+    assert(wui_tk_surface_post(surface, post_run, &probe->posts));
+    return true;
+}
+
+static void canceled_posts_reclaim_view_storage_test(void) {
+    struct retiring_view probe = {0};
+    wui_tk_node_desc label = { .kind = WUI_TK_NODE_LABEL, .key = WUI_TK_LIT("retired") };
+    probe.view = wui_tk_view_mount(&(wui_tk_node_desc){
+        .kind = WUI_TK_NODE_COLUMN,
+        .children = &label,
+        .child_count = 1,
+        .on_event = retire_view_on_blur,
+        .event_userdata = &probe,
+    }, NULL);
+    assert(probe.view);
+    wui_tk_surface surface = {0};
+    wui_tk_widget next = {0};
+    wui_tk_widget_init(&next, NULL, NULL);
+    assert(wui_tk_surface_set_root(&surface, wui_tk_view_root(probe.view)));
+    wui_tk_surface_focus(&surface, wui_tk_view_root(probe.view));
+    assert(wui_tk_surface_set_root(&surface, &next));
+    assert(!probe.view && probe.posts.runs == 1 && !probe.posts.ran_busy);
+    assert(!wui_tk_widget_surface(&next) && !wui_tk_surface_root(&surface));
+    wui_tk_surface_destroy(&surface);
+    wui_tk_widget_destroy(&next);
+}
+
+struct post_window {
+    wui_tk_scene scene;
+    wui_tk_surface surface;
+    bool close_on_request;
+};
+
+static void close_window_post(wui_tk_surface *surface, void *userdata) {
+    struct post_window *window = userdata;
+    assert(wui_tk_surface_finish(surface));
+    wui_tk_scene_destroy(&window->scene);
+    free(window);
+}
+
+static void queue_window_close(wui_tk_widget *widget) {
+    if (widget->userdata) {
+        wui_tk_surface *surface = wui_tk_widget_surface(widget);
+        assert(wui_tk_surface_busy(surface));
+        assert(wui_tk_surface_post(surface, close_window_post, widget->userdata));
+    }
+}
+
+static bool close_from_focus_out(wui_tk_widget *widget, const wui_tk_ui_event *event) {
+    if (event->kind != WUI_TK_EVENT_FOCUS_OUT) {
+        return false;
+    }
+    queue_window_close(widget);
+    return true;
+}
+
+static void close_on_frame_request(void *userdata) {
+    struct post_window *window = userdata;
+    assert(wui_tk_surface_busy(&window->surface));
+    if (!window->close_on_request) {
+        return;
+    }
+    assert(wui_tk_surface_post(&window->surface, close_window_post, window));
+    /* Finishing the embedded surface must cancel the second close. */
+    assert(wui_tk_surface_post(&window->surface, close_window_post, window));
+}
+
+static bool handle_window_focus(wui_tk_widget *widget, const wui_tk_ui_event *event) {
+    (void)widget;
+    return event->kind == WUI_TK_EVENT_WINDOW_FOCUS;
+}
+
+static uint64_t request_next_frame(wui_tk_widget *widget, uint64_t now_ms) {
+    (void)widget;
+    return now_ms;
+}
+
+static void post_closes_window_after_frame_request_test(void) {
+    static const wui_tk_widget_ops ops = { .event = handle_window_focus, .tick = request_next_frame };
+    const wui_tk_surface_host host = { .request_frame = close_on_frame_request };
+    for (int tick = 0; tick < 2; tick++) {
+        struct post_window *window = calloc(1, sizeof(*window));
+        assert(window);
+        wui_tk_widget root = {0};
+        wui_tk_widget_init(&root, &ops, NULL);
+        wui_tk_surface_init(&window->surface, &host, window);
+        assert(wui_tk_surface_set_root(&window->surface, &root));
+        assert(wui_tk_surface_take_frame_request(&window->surface));
+        window->close_on_request = true;
+        if (tick) {
+            assert(wui_tk_surface_tick(&window->surface, 1));
+        } else {
+            wui_tk_ui_event focus = wui_tk_ui_event_window_focus(true, 0);
+            assert(wui_tk_surface_dispatch(&window->surface, &focus));
+        }
+        assert(!wui_tk_widget_surface(&root));
+        wui_tk_widget_destroy(&root);
+    }
+}
+
+static void post_releases_enclosing_window_test(void) {
+    static const wui_tk_widget_ops ops = {
+        .prepare = queue_window_close,
+        .event = close_from_focus_out,
+    };
+    wui_tk_widget root = {0};
+    struct post_window *window = calloc(1, sizeof(*window));
+    assert(window);
+    wui_tk_widget_init(&root, &ops, window);
+    assert(wui_tk_surface_set_root(&window->surface, &root));
+    assert(!wui_tk_widget_surface(&root));
+
+    window = calloc(1, sizeof(*window));
+    assert(window);
+    root.userdata = NULL;
+    assert(wui_tk_surface_set_root(&window->surface, &root));
+    root.userdata = window;
+    assert(wui_tk_surface_build_scene(&window->surface, &window->scene) == WUI_TK_OK);
+    assert(!wui_tk_widget_surface(&root));
+
+    window = calloc(1, sizeof(*window));
+    assert(window);
+    root.userdata = NULL;
+    assert(wui_tk_surface_set_root(&window->surface, &root));
+    root.userdata = window;
+    wui_tk_surface_focus(&window->surface, &root);
+    assert(wui_tk_surface_finish(&window->surface));
+    assert(!wui_tk_widget_surface(&root));
+    wui_tk_widget_destroy(&root);
+}
+
+static bool attach_on_focus_out(wui_tk_widget *widget, const wui_tk_ui_event *event) {
+    if (event->kind != WUI_TK_EVENT_FOCUS_OUT) {
+        return false;
+    }
+    assert(wui_tk_widget_add_child(widget, widget->userdata));
+    return true;
+}
+
+static void root_attached_during_replacement_test(void) {
+    static const wui_tk_widget_ops ops = { .event = attach_on_focus_out };
+    wui_tk_surface surface = {0};
+    wui_tk_widget old = {0}, next = {0};
+    wui_tk_widget_init(&next, NULL, NULL);
+    wui_tk_widget_init(&old, &ops, &next);
+    assert(wui_tk_surface_set_root(&surface, &old));
+    wui_tk_surface_focus(&surface, &old);
+    assert(!wui_tk_surface_set_root(&surface, &next));
+    assert(!wui_tk_surface_root(&surface));
+    assert(next.parent == &old && !wui_tk_widget_surface(&next));
+    wui_tk_surface_destroy(&surface);
+    wui_tk_widget_destroy(&old);
+}
+
+static void exclusive_surface_attachment_test(void) {
+    wui_tk_surface first = {0}, second = {0};
+    wui_tk_widget root = {0}, other = {0}, child = {0};
+    wui_tk_widget *overlay = wui_tk_column_new(NULL);
+    assert(overlay);
+    wui_tk_widget_init(&root, NULL, NULL);
+    wui_tk_widget_init(&other, NULL, NULL);
+    wui_tk_widget_init(&child, NULL, NULL);
+    assert(wui_tk_surface_set_root(&first, &root));
+    assert(wui_tk_surface_set_root(&second, &other));
+    assert(wui_tk_surface_add_overlay(&first, overlay));
+    assert(!wui_tk_surface_add_overlay(&first, overlay));
+    assert(!wui_tk_surface_add_overlay(&first, &root));
+    assert(!wui_tk_surface_set_root(&first, overlay));
+    assert(!wui_tk_surface_set_root(&second, overlay));
+    assert(!wui_tk_surface_set_root(&second, &root));
+    assert(!wui_tk_widget_add_child(&root, overlay));
+    assert(!wui_tk_widget_insert_child(overlay, &root, NULL));
+    assert(!wui_tk_widget_add_child(&other, &root));
+    assert(!wui_tk_surface_add_overlay(&second, overlay));
+    wui_tk_widget *batch[] = { &child, overlay };
+    assert(!wui_tk_widget_add_children(&other, batch, 2));
+    assert(!child.parent && !wui_tk_widget_surface(&child));
+    assert(wui_tk_surface_root(&second) == &other);
+    assert(wui_tk_widget_surface(&other) == &second && !other.first_child);
+    assert(wui_tk_surface_overlay_count(&second) == 0);
+    assert(wui_tk_surface_root(&first) == &root);
+    assert(wui_tk_widget_surface(&root) == &first && !root.parent && !root.first_child);
+    assert(wui_tk_surface_set_root(&first, &root));
+    assert(wui_tk_surface_overlay_count(&first) == 1);
+    assert(wui_tk_surface_overlay_at(&first, 0) == overlay);
+    assert(wui_tk_widget_surface(overlay) == &first && !overlay->parent);
+
+    assert(wui_tk_surface_remove_overlay(&first, overlay));
+    assert(wui_tk_surface_set_root(&first, overlay));
+    assert(wui_tk_surface_add_overlay(&first, &root));
+    assert(wui_tk_surface_remove_overlay(&first, &root));
+    assert(wui_tk_surface_set_root(&first, NULL));
+    assert(wui_tk_surface_set_root(&second, overlay));
+    assert(!wui_tk_widget_surface(&other));
+    assert(wui_tk_widget_add_child(overlay, &root));
+    assert(wui_tk_widget_add_child(overlay, &child));
+    assert(wui_tk_widget_insert_child(overlay, &child, &root));
+    assert(overlay->first_child == &child && overlay->last_child == &root);
+    assert(wui_tk_widget_remove_child(overlay, &root));
+    assert(wui_tk_widget_remove_child(overlay, &child));
+    assert(wui_tk_surface_set_root(&second, &root));
+    assert(wui_tk_surface_add_overlay(&second, overlay));
+    wui_tk_widget_destroy(overlay);
+    assert(wui_tk_surface_overlay_count(&second) == 0);
+    wui_tk_scene scene = {0};
+    assert(wui_tk_surface_build_scene(&second, &scene) == WUI_TK_OK);
+    wui_tk_scene_destroy(&scene);
+    wui_tk_surface_destroy(&first);
+    wui_tk_surface_destroy(&second);
+    wui_tk_widget_destroy(&root);
+    wui_tk_widget_destroy(&other);
+    wui_tk_widget_destroy(&child);
+}
+
 static bool drop_over_event(wui_tk_widget *widget, const wui_tk_ui_event *event, void *userdata) {
     (void)widget;
     (void)userdata;
@@ -1443,6 +1800,15 @@ static void set_root_null_with_overlays_skips_retiring_prepare_test(void) {
 
 int main(void) {
     surface_post_runs_after_dispatch_test();
+    busy_heap_surface_destroy_test();
+    destroy_during_post_drain_test();
+    direct_focus_posts_destroy_test();
+    destroy_focused_view_posts_destroy_test();
+    canceled_posts_reclaim_view_storage_test();
+    post_releases_enclosing_window_test();
+    post_closes_window_after_frame_request_test();
+    exclusive_surface_attachment_test();
+    root_attached_during_replacement_test();
     overlay_layer_test();
     overlay_growth_test();
     overlay_modal_focus_test();

@@ -113,6 +113,12 @@ bool wui_tk_widget_notify_with_fallback(
     wui_tk_widget *source,
     wui_tk_action action,
     bool (*fallback)(wui_tk_widget *source, const wui_tk_action *action));
+struct wui_tk_retired_storage {
+    struct wui_tk_retired_storage *next;
+    void (*release)(struct wui_tk_retired_storage *storage);
+};
+/* Releases storage when the outermost widget operation ends, or immediately if idle. */
+void wui_tk_widget_storage_retire(struct wui_tk_retired_storage *storage);
 void wui_tk_widget_storage_enter(void);
 void wui_tk_widget_storage_leave(void);
 void wui_tk_widget_mark_style_dirty(struct wui_tk_widget *widget);
@@ -270,6 +276,10 @@ struct wui_tk_widget *wui_tk_surface_tooltip_widget(const struct wui_tk_surface 
 void wui_tk_surface_tooltip_finish(struct wui_tk_surface *surface);
 
 /* Surface internal coordination helpers (src/ui/surface.c). */
+/* Returns true if the caller must end the operation. Nested work shares the outer guard. */
+bool wui_tk_surface_begin_work(struct wui_tk_surface *surface);
+/* Drains posts that can destroy surface before this call returns. */
+void wui_tk_surface_end_work(struct wui_tk_surface *surface);
 void wui_tk_surface_forget(struct wui_tk_surface *surface, struct wui_tk_widget *subtree);
 bool wui_tk_surface_drop_overlay(struct wui_tk_surface *surface, struct wui_tk_widget *overlay);
 void wui_tk_surface_sync_modal(struct wui_tk_surface *surface);

@@ -1284,16 +1284,18 @@ WUI_TK_EXPORT wui_tk_status wui_tk_widget_set_tooltip(struct wui_tk_widget *widg
  * destroyed. Returns NULL for a NULL widget or a widget without a static tooltip. */
 WUI_TK_EXPORT const char *wui_tk_widget_tooltip(const struct wui_tk_widget *widget);
 
-/* Appends an initialized, detached child. Returns false for invalid widgets, a cycle, or a
- * full container. Removing a constructor-owned child transfers ownership to the caller. */
+/* Appends an initialized child that has neither a parent nor a surface. Returns false for
+ * an attached child, invalid widgets, a cycle, or a full container. Removing a
+ * constructor-owned child transfers ownership to the caller. */
 WUI_TK_EXPORT bool wui_tk_widget_add_child(struct wui_tk_widget *parent, struct wui_tk_widget *child);
-/* Appends count detached children from children to parent in order, rejecting the whole
- * batch when a child is invalid, attached, duplicated, cyclic, or over the child limit.
- * Returns false for an invalid parent or batch and adds no child on failure. */
+/* Appends count children in order. Returns false without adding children for an invalid
+ * parent or child, a child with a parent or surface, a duplicate, a cycle, or a batch
+ * that exceeds the child limit. */
 WUI_TK_EXPORT bool wui_tk_widget_add_children(struct wui_tk_widget *parent, struct wui_tk_widget *const children[], size_t count);
-/* Inserts the detached child into parent directly before before, appends child when before
- * is NULL, and moves child within parent when child already belongs to parent. Returns
- * false for invalid widgets, a cycle, a before widget outside parent, or a full container. */
+/* Inserts child before the specified sibling, or appends child when before is NULL.
+ * Allows reordering within parent. Otherwise, child must have neither a parent nor a
+ * surface. Returns false for conflicting attachments, invalid widgets, a cycle, an
+ * invalid sibling (including child itself), or a new child in a full container. */
 WUI_TK_EXPORT bool wui_tk_widget_insert_child(struct wui_tk_widget *parent, struct wui_tk_widget *child, struct wui_tk_widget *before);
 /* Detaches child from parent and transfers ownership of child storage to the caller.
  * Returns false when parent or child is NULL or child is not a child of parent. */
@@ -1303,8 +1305,7 @@ WUI_TK_EXPORT size_t wui_tk_widget_child_count(const struct wui_tk_widget *widge
 /* Returns the borrowed child of widget at index in child order. Returns NULL when widget is
  * NULL or index is out of range. */
 WUI_TK_EXPORT struct wui_tk_widget *wui_tk_widget_child_at(const struct wui_tk_widget *widget, size_t index);
-/* Returns the surface that owns widget. Returns NULL for a NULL widget or a widget without
- * a surface. */
+/* Returns the surface to which widget is attached, or NULL for a NULL or detached widget. */
 WUI_TK_EXPORT struct wui_tk_surface *wui_tk_widget_surface(const struct wui_tk_widget *widget);
 
 /* Sets the hidden flag of widget and invalidates measurement of its parent, or of widget
@@ -1695,23 +1696,35 @@ WUI_TK_EXPORT void wui_tk_surface_init(
     const wui_tk_surface_host *host,
     void *host_userdata);
 
-/* Allocates and initializes a retained widget surface. */
+/* Allocates a surface or returns NULL on allocation failure. Release the surface with
+ * wui_tk_surface_destroy(), even after a successful wui_tk_surface_finish(). */
 WUI_TK_EXPORT struct wui_tk_surface *wui_tk_surface_create(const wui_tk_surface_host *host);
 
-/* Tears down a caller-owned or heap surface, returning false when surface is NULL or busy. */
+/* Detaches the root and overlays and releases surface resources without freeing surface
+ * storage. Returns false without changes for a NULL or busy surface. On success, the
+ * caller can release its own storage or call wui_tk_surface_destroy() for a surface
+ * allocated by wui_tk_surface_create(). */
 WUI_TK_EXPORT bool wui_tk_surface_finish(struct wui_tk_surface *surface);
 
-/* Destroys surface (and frees storage if allocated by wui_tk_surface_create). Accepts NULL. */
+/* Tears down surface and frees storage allocated by wui_tk_surface_create(). Does nothing
+ * for a NULL or busy surface. If busy, retry after the operation, for example by calling
+ * wui_tk_surface_destroy() from a callback queued with wui_tk_surface_post(). */
 WUI_TK_EXPORT void wui_tk_surface_destroy(struct wui_tk_surface *surface);
 
-/* Runs fn with userdata at once when surface is NULL or not busy, or queues fn on surface
- * to run after the current surface work finishes. Returns false when fn is NULL or queuing
- * fails. */
+/* Runs fn immediately if surface is NULL or idle. Call on the UI thread. A busy surface
+ * runs queued callbacks in posting order after clearing the busy flag, before returning.
+ * A callback can finish or destroy surface, canceling remaining callbacks for that surface
+ * even in nested dispatches. Finish or destroy an embedded surface before releasing its
+ * enclosing storage. Posts queued during teardown run after the surface resets; use them
+ * for cleanup, not to reattach widgets. Keep the borrowed userdata valid until the
+ * callback runs or is canceled. Returns false if fn is NULL or the queue cannot grow. */
 WUI_TK_EXPORT bool wui_tk_surface_post(
     struct wui_tk_surface *surface,
     wui_tk_post_fn fn,
     void *userdata);
-/* Returns true when surface is executing widget work. Returns false for a NULL surface. */
+/* Returns true during dispatch, focus changes, preparation, ticks, scene building,
+ * root and overlay changes, attached view destruction, and teardown. Returns false
+ * for NULL and while running queued callbacks. */
 WUI_TK_EXPORT bool wui_tk_surface_busy(const struct wui_tk_surface *surface);
 
 /* Updates the drag-hover state of surface for target and writes the enter flag for target
@@ -1725,17 +1738,20 @@ WUI_TK_EXPORT struct wui_tk_widget *wui_tk_surface_drag_hover(
  * no drag-hover target is set. */
 WUI_TK_EXPORT struct wui_tk_widget *wui_tk_surface_drag_target(const struct wui_tk_surface *surface);
 
-/* Sets root as the root widget of surface, detaching the previous root and all overlays
- * when root changes. Returns false when surface is NULL or root is destroyed or already has
- * a parent. */
+/* Borrows root as the surface root. Changing the root detaches the old root and all
+ * overlays. Pass NULL to clear the root before moving it to another surface. Setting
+ * the current root again preserves its overlays. Returns false for a NULL surface or
+ * a destroyed widget, a child, an overlay, or another surface's root. If a callback
+ * attaches or destroys the new root during detachment, returns false with the old
+ * tree detached. */
 WUI_TK_EXPORT bool wui_tk_surface_set_root(struct wui_tk_surface *surface, struct wui_tk_widget *root);
 /* Returns the root widget of surface. Returns NULL for a NULL surface or a surface without
  * a root. */
 WUI_TK_EXPORT struct wui_tk_widget *wui_tk_surface_root(const struct wui_tk_surface *surface);
 
-/* Adds overlay to the overlays of surface and attaches overlay to surface. Returns false
- * when surface or overlay is NULL, when overlay is destroyed or has a parent, when overlay
- * belongs to another surface, or when the overlay list cannot grow. */
+/* Borrows overlay as the topmost overlay. Returns false for a NULL argument, a destroyed
+ * widget, a widget with a parent or surface (including an existing overlay or root on
+ * this surface), or an allocation failure. Detach the widget before changing its role. */
 WUI_TK_EXPORT bool wui_tk_surface_add_overlay(struct wui_tk_surface *surface, struct wui_tk_widget *overlay);
 /* Removes overlay from the overlays of surface and detaches overlay from surface. Returns
  * false when overlay is not an overlay of surface. */
@@ -1804,7 +1820,7 @@ WUI_TK_EXPORT wui_tk_vec2i wui_tk_surface_viewport(const struct wui_tk_surface *
 /* Dispatches event to the widgets of surface according to the kind of event, including
  * overlays, the modal widget, and the focused widget. Returns true when a widget consumes
  * event and false when surface or event is NULL, when surface is busy, or when no widget
- * consumes event. */
+ * consumes event. Posted callbacks can destroy surface before dispatch returns. */
 WUI_TK_EXPORT bool wui_tk_surface_dispatch(struct wui_tk_surface *surface, const wui_tk_ui_event *event);
 /* Delivers a window focus change event to root and, when the focused widget on surface
  * does not lie on the path from the open modal or root to its ancestors, to the focused
@@ -1835,7 +1851,7 @@ WUI_TK_EXPORT bool wui_tk_surface_key_text_kept(const struct wui_tk_surface *sur
 
 /* Moves keyboard focus on surface to widget, sending focus-out and focus-in events, or
  * clears focus when widget is NULL. A stale or disabled widget does not take focus, and a
- * NULL surface is a no-op. */
+ * NULL surface is a no-op. Posted callbacks can destroy surface before focus returns. */
 WUI_TK_EXPORT void wui_tk_surface_focus(struct wui_tk_surface *surface, struct wui_tk_widget *widget);
 /* Returns the focused widget of surface. Returns NULL for a NULL surface or when no widget
  * is focused. */
@@ -2207,9 +2223,9 @@ WUI_TK_EXPORT bool wui_tk_view_update(
     const wui_tk_node_desc *root,
     wui_tk_view_diagnostic *out_diag);
 
-/* Destroys view and the widgets owned by view and releases the storage of view. Accepts
- * NULL view as a no-op; destroying view during an update defers destruction until the
- * update finishes. */
+/* Destroys view and the widgets it owns. Accepts NULL as a no-op. During an update,
+ * defers destruction until the update finishes. Callbacks posted while detaching the
+ * view can destroy its surface before this call returns. */
 WUI_TK_EXPORT void wui_tk_view_destroy(struct wui_tk_view *view);
 /* Returns the root widget of view. Returns NULL for a NULL view or a view without a root. */
 WUI_TK_EXPORT struct wui_tk_widget *wui_tk_view_root(const struct wui_tk_view *view);

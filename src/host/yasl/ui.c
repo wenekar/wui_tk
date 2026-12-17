@@ -51,7 +51,8 @@ bool wui_tk_yasl_ui_mount(
     wui_tk_yasl_window *w,
     const wui_tk_yasl_ui_spec *spec)
 {
-    if (!w || !spec || wui_tk_yasl_ui_of(w)) {
+    if (!w || !spec || wui_tk_yasl_ui_of(w) ||
+        (spec->root && (spec->root->parent || wui_tk_widget_surface(spec->root)))) {
         return false;
     }
     struct wui_tk_yasl_ui *ui = wui_tk_yasl_ui_ptr(w);

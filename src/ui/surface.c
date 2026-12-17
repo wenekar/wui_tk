@@ -5,7 +5,6 @@
 #include "wui_tk/input.h"
 #include "wui_tk/scene.h"
 
-#include <assert.h>
 #include <math.h>
 #include <stddef.h>
 #include <stdlib.h>
@@ -165,33 +164,45 @@ bool wui_tk_surface_post(wui_tk_surface *surface, wui_tk_post_fn fn, void *userd
     return post_push(surface, fn, userdata);
 }
 
-static void flush_posts(wui_tk_surface *surface) {
-    size_t count = surface->impl.post_count;
+/* A post can finish a surface and free its enclosing window. Keep cancellation
+ * state on the UI thread's stack, including across nested dispatches. */
+struct post_drain {
+    wui_tk_surface *surface;
+    struct post_drain *previous;
+};
+
+static _Thread_local struct post_drain *g_post_drain;
+
+static void run_posts(wui_tk_surface *surface, wui_tk_surface_post_entry *posts, size_t count) {
     if (!count) {
         return;
     }
-    wui_tk_surface_post_entry *posts = surface->impl.post;
-    surface->impl.post = NULL;
-    surface->impl.post_count = 0u;
-    surface->impl.post_cap = 0u;
-    uint64_t generation = surface->impl.generation;
-    for (size_t i = 0u; i < count; i++) {
-        posts[i].fn(surface, posts[i].userdata);
-        if (surface->impl.generation != generation) {
-            break;
-        }
+    struct post_drain drain = { surface, g_post_drain };
+    g_post_drain = &drain;
+    for (size_t i = 0u; i < count && drain.surface; i++) {
+        posts[i].fn(drain.surface, posts[i].userdata);
     }
+    g_post_drain = drain.previous;
     free(posts);
 }
 
-static void begin_surface_work(wui_tk_surface *surface) {
+bool wui_tk_surface_begin_work(wui_tk_surface *surface) {
+    if (!surface || surface->impl.busy) {
+        return false;
+    }
     surface->impl.busy = true;
     wui_tk_widget_storage_enter();
+    return true;
 }
 
-static void end_surface_work(wui_tk_surface *surface) {
+void wui_tk_surface_end_work(wui_tk_surface *surface) {
     surface->impl.busy = false;
-    flush_posts(surface);
+    wui_tk_surface_post_entry *posts = surface->impl.post;
+    size_t count = surface->impl.post_count;
+    surface->impl.post = NULL;
+    surface->impl.post_count = 0u;
+    surface->impl.post_cap = 0u;
+    run_posts(surface, posts, count);
     wui_tk_widget_storage_leave();
 }
 
@@ -225,15 +236,6 @@ static void drop_overlay_at(wui_tk_surface *surface, size_t index) {
     surface->impl.overlays[surface->impl.overlay_count] = NULL;
 }
 
-static void drop_overlays_in(wui_tk_surface *surface, wui_tk_widget *subtree) {
-    for (size_t i = surface->impl.overlay_count; i > 0u; i--) {
-        wui_tk_widget *overlay = surface->impl.overlays[i - 1u];
-        if (overlay != subtree && wui_tk_widget_is_ancestor(subtree, overlay)) {
-            drop_overlay_at(surface, i - 1u);
-        }
-    }
-}
-
 bool wui_tk_surface_drop_overlay(wui_tk_surface *surface, wui_tk_widget *overlay) {
     if (!surface || !overlay) {
         return false;
@@ -262,25 +264,42 @@ static bool overlay_push(wui_tk_surface *surface, wui_tk_widget *overlay) {
     return true;
 }
 
+static void prepare(wui_tk_surface *surface);
+
+/* Focus and frame callbacks can post a window close. A nested change leaves
+ * preparation and the post queue to the outer operation. */
+static void end_attachment_change(wui_tk_surface *surface, bool outer, bool needs_prepare) {
+    if (outer && needs_prepare) {
+        prepare(surface);
+    }
+    wui_tk_surface_request_frame(surface);
+    if (outer) {
+        wui_tk_surface_end_work(surface);
+    }
+}
+
+static bool can_attach(const wui_tk_widget *widget) {
+    return widget && !widget->impl.destroyed && !widget->parent && !widget->impl.surface;
+}
+
 bool wui_tk_surface_add_overlay(wui_tk_surface *surface, wui_tk_widget *overlay) {
-    if (!surface || !overlay || overlay->impl.destroyed || overlay->parent ||
-        (overlay->impl.surface && overlay->impl.surface != surface) ||
-        !overlay_push(surface, overlay)) {
+    if (!surface || !can_attach(overlay) || !overlay_push(surface, overlay)) {
         return false;
     }
+    bool outer = wui_tk_surface_begin_work(surface);
     wui_tk_widget_attach(overlay, surface);
     wui_tk_widget_invalidate_flags(overlay, WUI_TK_WIDGET_INVALIDATE_MEASURE);
     wui_tk_surface_sync_modal(surface);
-    wui_tk_surface_prepare(surface);
-    wui_tk_surface_request_frame(surface);
+    end_attachment_change(surface, outer, true);
     return true;
 }
 
-static void detach_all_overlays(wui_tk_surface *surface) {
-    while (surface->impl.overlay_count) {
-        wui_tk_widget *overlay = surface->impl.overlays[surface->impl.overlay_count - 1u];
-        (void)wui_tk_surface_drop_overlay(surface, overlay);
-        wui_tk_widget_detach(overlay);
+static void detach_tree(wui_tk_surface *surface) {
+    while (surface->impl.overlay_count || surface->impl.root) {
+        wui_tk_widget *top = surface->impl.overlay_count
+            ? surface->impl.overlays[surface->impl.overlay_count - 1u]
+            : surface->impl.root;
+        wui_tk_widget_detach(top);
     }
 }
 
@@ -305,10 +324,10 @@ bool wui_tk_surface_remove_overlay(wui_tk_surface *surface, wui_tk_widget *overl
     if (!wui_tk_surface_drop_overlay(surface, overlay)) {
         return false;
     }
+    bool outer = wui_tk_surface_begin_work(surface);
     wui_tk_widget_detach(overlay);
     wui_tk_surface_sync_modal(surface);
-    wui_tk_surface_prepare(surface);
-    wui_tk_surface_request_frame(surface);
+    end_attachment_change(surface, outer, true);
     return true;
 }
 
@@ -576,39 +595,34 @@ static void prepare(wui_tk_surface *surface) {
 }
 
 void wui_tk_surface_prepare(wui_tk_surface *surface) {
-    if (!surface || surface->impl.busy) {
+    if (!wui_tk_surface_begin_work(surface)) {
         return;
     }
-    begin_surface_work(surface);
     prepare(surface);
-    end_surface_work(surface);
+    wui_tk_surface_end_work(surface);
 }
 
 bool wui_tk_surface_set_root(wui_tk_surface *surface, wui_tk_widget *root) {
-    if (!surface || (root && (root->impl.destroyed || root->parent))) {
+    if (!surface || (root && surface->impl.root != root && !can_attach(root))) {
         return false;
     }
+    bool outer = wui_tk_surface_begin_work(surface);
     if (surface->impl.root != root) {
-        wui_tk_widget_storage_enter();
-        /* Retiring overlays and root must not run prepare() or modal focus
-           restoration against the tree being replaced. */
-        while (surface->impl.overlay_count || surface->impl.root) {
-            detach_all_overlays(surface);
-            if (surface->impl.root) {
-                wui_tk_widget_detach(surface->impl.root);
-            }
-        }
+        detach_tree(surface);
         clear_surface_refs(surface);
         wui_tk_surface_tooltip_cancel(surface);
-        wui_tk_widget_storage_leave();
+        /* A focus callback on the retiring tree can attach or destroy the new root. */
+        if (root && !can_attach(root)) {
+            end_attachment_change(surface, outer, false);
+            return false;
+        }
     }
     surface->impl.root = root;
     if (root) {
         wui_tk_widget_attach(root, surface);
         wui_tk_widget_invalidate_flags(root, WUI_TK_WIDGET_INVALIDATE_MEASURE);
-        wui_tk_surface_prepare(surface);
     }
-    wui_tk_surface_request_frame(surface);
+    end_attachment_change(surface, outer, root != NULL);
     return true;
 }
 
@@ -781,7 +795,6 @@ static bool destroying(const wui_tk_widget *widget, const wui_tk_widget *subtree
 void wui_tk_surface_forget(wui_tk_surface *surface, wui_tk_widget *subtree) {
     wui_tk_widget_storage_enter();
     wui_tk_surface_tooltip_forget(surface, subtree);
-    drop_overlays_in(surface, subtree);
     wui_tk_scroll_forget(surface, subtree);
     wui_tk_widget *captured = surface->impl.captured;
     if (captured && wui_tk_widget_is_ancestor(subtree, captured)) {
@@ -1447,13 +1460,12 @@ static bool keyboard_path(uint32_t kind) {
 }
 
 bool wui_tk_surface_dispatch(wui_tk_surface *surface, const wui_tk_ui_event *raw_event) {
-    if (!surface || !raw_event || surface->impl.busy) {
+    if (!raw_event || !wui_tk_surface_begin_work(surface)) {
         return false;
     }
     wui_tk_ui_event normalized = normalize_event(raw_event);
     const wui_tk_ui_event *event = &normalized;
 
-    begin_surface_work(surface);
     surface->impl.key_text_kept = false;
     prepare(surface);
     bool handled = false;
@@ -1498,14 +1510,13 @@ bool wui_tk_surface_dispatch(wui_tk_surface *surface, const wui_tk_ui_event *raw
         }
         wui_tk_surface_sync_modal(surface);
     }
-    surface->impl.busy = false;
     bool passive_pointer = event->kind == WUI_TK_EVENT_POINTER &&
                            (event->data.pointer.kind == WUI_TK_POINTER_MOTION ||
                             event->data.pointer.kind == WUI_TK_POINTER_LEAVE);
     if (handled && !keyboard_path(event->kind) && !passive_pointer) {
         wui_tk_surface_request_frame(surface);
     }
-    end_surface_work(surface);
+    wui_tk_surface_end_work(surface);
     return handled;
 }
 
@@ -1526,6 +1537,7 @@ void wui_tk_surface_deliver_window_focus(
     if (!event) {
         return;
     }
+    bool outer = wui_tk_surface_begin_work(surface);
     if (surface && event->kind == WUI_TK_EVENT_WINDOW_FOCUS && !event->data.window_focused) {
         clear_last_press(surface);
         wui_tk_surface_tooltip_cancel(surface);
@@ -1536,6 +1548,9 @@ void wui_tk_surface_deliver_window_focus(
     }
     if (root) {
         (void)wui_tk_widget_event(root, event);
+    }
+    if (outer) {
+        wui_tk_surface_end_work(surface);
     }
 }
 
@@ -1565,8 +1580,8 @@ void wui_tk_surface_focus(wui_tk_surface *surface, wui_tk_widget *widget) {
     if (surface->impl.focused == widget) {
         return;
     }
+    bool outer = wui_tk_surface_begin_work(surface);
     wui_tk_surface_request_frame(surface);
-    wui_tk_widget_storage_enter();
     wui_tk_widget *previous = surface->impl.focused;
     surface->impl.focused = NULL;
     /* Sync before send() while previous is live; a caller-owned widget might
@@ -1574,8 +1589,7 @@ void wui_tk_surface_focus(wui_tk_surface *surface, wui_tk_widget *widget) {
     wui_tk_surface_sync_pseudo_chain(surface, previous);
     send(previous, wui_tk_ui_event_focus(false, 0u));
     if (surface->impl.focused) {
-        wui_tk_widget_storage_leave();
-        return;
+        goto done;
     }
     if (widget && (wui_tk_widget_stale(surface, widget) || wui_tk_widget_is_disabled(widget))) {
         widget = NULL;
@@ -1592,7 +1606,10 @@ void wui_tk_surface_focus(wui_tk_surface *surface, wui_tk_widget *widget) {
     if (widget && surface->impl.focused == widget) {
         wui_tk_scroll_request_reveal(surface, widget);
     }
-    wui_tk_widget_storage_leave();
+done:
+    if (outer) {
+        wui_tk_surface_end_work(surface);
+    }
 }
 
 wui_tk_widget *wui_tk_surface_focused(const wui_tk_surface *surface) {
@@ -1649,13 +1666,11 @@ static bool focus_step(wui_tk_surface *surface, int direction) {
     if (!surface || !surface->impl.root) {
         return false;
     }
+    bool outer = wui_tk_surface_begin_work(surface);
     wui_tk_surface_sync_modal(surface);
     focus_walk fw = { 0 };
     fw.focused = surface->impl.focused;
     walk_focusable(surface->impl.modal ? surface->impl.modal : surface->impl.root, &fw);
-    if (!fw.first) {
-        return false;
-    }
     wui_tk_widget *next = NULL;
     if (!fw.seen) {
         next = direction > 0 ? fw.first : fw.last;
@@ -1664,8 +1679,14 @@ static bool focus_step(wui_tk_surface *surface, int direction) {
     } else {
         next = fw.before ? fw.before : fw.last;
     }
-    wui_tk_surface_focus(surface, next);
-    return true;
+    bool found = next != NULL;
+    if (found) {
+        wui_tk_surface_focus(surface, next);
+    }
+    if (outer) {
+        wui_tk_surface_end_work(surface);
+    }
+    return found;
 }
 
 bool wui_tk_surface_focus_next(wui_tk_surface *surface) {
@@ -1677,10 +1698,9 @@ bool wui_tk_surface_focus_prev(wui_tk_surface *surface) {
 }
 
 bool wui_tk_surface_tick(wui_tk_surface *surface, uint64_t now_ms) {
-    if (!surface || surface->impl.busy) {
+    if (!wui_tk_surface_begin_work(surface)) {
         return false;
     }
-    begin_surface_work(surface);
     surface->impl.now_ms = now_ms;
     uint64_t deadline = surface->impl.root ? wui_tk_widget_tick(surface->impl.root, now_ms) : 0u;
     for (size_t i = surface->impl.overlay_count; i > 0u; i--) {
@@ -1692,12 +1712,11 @@ bool wui_tk_surface_tick(wui_tk_surface *surface, uint64_t now_ms) {
         deadline = surface->impl.anim_deadline;
     }
     surface->impl.deadline = deadline;
-    surface->impl.busy = false;
     bool next_frame = surface->impl.deadline && surface->impl.deadline <= now_ms;
     if (next_frame) {
         wui_tk_surface_request_frame(surface);
     }
-    end_surface_work(surface);
+    wui_tk_surface_end_work(surface);
     return next_frame;
 }
 
@@ -1712,13 +1731,12 @@ wui_tk_status wui_tk_surface_build_scene(wui_tk_surface *surface, wui_tk_scene *
     if (!surface) {
         return wui_tk_scene_reset(scene, wui_tk_rect2f_make(0.0f, 0.0f, 0.0f, 0.0f));
     }
-    if (surface->impl.busy) {
+    if (!wui_tk_surface_begin_work(surface)) {
         return WUI_TK_ERR_INVALID_ARG;
     }
-    begin_surface_work(surface);
     prepare(surface);
     if (wui_tk_scene_reset(scene, wui_tk_rect2f_make(0.0f, 0.0f, 0.0f, 0.0f)) != WUI_TK_OK) {
-        end_surface_work(surface);
+        wui_tk_surface_end_work(surface);
         return WUI_TK_ERR_OUT_OF_MEMORY;
     }
     bool valid = true;
@@ -1732,66 +1750,52 @@ wui_tk_status wui_tk_surface_build_scene(wui_tk_surface *surface, wui_tk_scene *
     if (valid && tooltip) {
         valid = wui_tk_widget_append_scene(tooltip, scene);
     }
-    end_surface_work(surface);
-    if (!valid || !wui_tk_scene_is_valid(scene)) {
-        return WUI_TK_ERR_OVERFLOW;
-    }
-    return WUI_TK_OK;
+    valid = valid && wui_tk_scene_is_valid(scene);
+    wui_tk_surface_end_work(surface);
+    return valid ? WUI_TK_OK : WUI_TK_ERR_OVERFLOW;
 }
 
 bool wui_tk_surface_busy(const wui_tk_surface *surface) {
     return surface && surface->impl.busy;
 }
 
-bool wui_tk_surface_finish(wui_tk_surface *surface) {
-    if (!surface) {
+static bool finish_surface(wui_tk_surface *surface, bool destroy) {
+    if (!wui_tk_surface_begin_work(surface)) {
         return false;
     }
-    assert(!surface->impl.busy);
-    if (surface->impl.busy) {
-        return false;
-    }
-    wui_tk_widget_storage_enter();
-    /* Suppress frame requests and re-entrant prepare or dispatch calls while
-       retiring overlays and root; queued posts drain once busy clears. */
-    surface->impl.busy = true;
-    surface->impl.host.request_frame = NULL;
-    while (surface->impl.overlay_count || surface->impl.root) {
-        detach_all_overlays(surface);
-        if (surface->impl.root) {
-            wui_tk_widget_detach(surface->impl.root);
+    for (struct post_drain *drain = g_post_drain; drain; drain = drain->previous) {
+        if (drain->surface == surface) {
+            drain->surface = NULL;
         }
     }
+    surface->impl.host.request_frame = NULL;
+    detach_tree(surface);
     wui_tk_surface_tooltip_finish(surface);
-    clear_surface_refs(surface);
-    surface->impl.busy = false;
-    while (surface->impl.post_count) {
-        wui_tk_surface_post_entry post = surface->impl.post[0];
-        surface->impl.post_count--;
-        memmove(&surface->impl.post[0], &surface->impl.post[1],
-                surface->impl.post_count * sizeof(surface->impl.post[0]));
-        post.fn(surface, post.userdata);
-    }
-    wui_tk_widget_storage_leave();
-    free(surface->impl.post);
     free(surface->impl.overlays);
     free(surface->impl.focus_stack);
-    uint64_t generation = surface->impl.generation;
     wui_tk_style_context_destroy(&surface->impl.style);
+    uint64_t generation = surface->impl.generation;
+    bool heap = surface->impl.owns_storage;
+    wui_tk_surface_post_entry *posts = surface->impl.post;
+    size_t count = surface->impl.post_count;
     memset(surface, 0, sizeof(*surface));
     surface->impl.generation = generation + 1u;
+    /* A teardown post can call destroy again. Only the outer destroy frees storage. */
+    surface->impl.owns_storage = heap && !destroy;
+    run_posts(surface, posts, count);
+    wui_tk_widget_storage_leave();
+    if (destroy && heap) {
+        free(surface);
+    }
     return true;
 }
 
+bool wui_tk_surface_finish(wui_tk_surface *surface) {
+    return finish_surface(surface, false);
+}
+
 void wui_tk_surface_destroy(wui_tk_surface *surface) {
-    if (!surface) {
-        return;
-    }
-    bool heap = surface->impl.owns_storage;
-    (void)wui_tk_surface_finish(surface);
-    if (heap) {
-        free(surface);
-    }
+    (void)finish_surface(surface, true);
 }
 
 void wui_tk_ui_shutdown(void) {

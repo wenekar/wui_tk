@@ -13,11 +13,17 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <string>
 #include <string_view>
 #include <type_traits>
 #include <utility>
 #include <vector>
+
+#if defined(__unix__) || defined(__APPLE__)
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 static_assert(std::is_trivially_copyable_v<wui_tk_host_pacer>);
 static_assert(std::is_trivially_copyable_v<wui_tk_host_pacer_sample>);
@@ -287,7 +293,44 @@ static void test_v002_cxx_bindings(void) {
 #endif
 }
 
+#if defined(__unix__) || defined(__APPLE__)
+static void test_busy_surface_release(bool assign) {
+    const pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        std::set_terminate([] { _exit(42); });
+        struct Probe {
+            wui_tk::Surface owner;
+            bool assign;
+        } probe{{}, assign};
+        wui_tk_surface_host host{};
+        host.userdata = &probe;
+        host.request_frame = [](void *userdata) {
+            auto &p = *static_cast<Probe *>(userdata);
+            assert(wui_tk_surface_busy(p.owner.raw()));
+            if (p.assign) {
+                p.owner = wui_tk::Surface{};
+            } else {
+                wui_tk::Surface moved(std::move(p.owner));
+            }
+        };
+        probe.owner = wui_tk::Surface(&host);
+        wui_tk_widget root{};
+        wui_tk_widget_init(&root, nullptr, nullptr);
+        assert(probe.owner.set_root(&root));
+        _exit(1);
+    }
+    int status = 0;
+    assert(waitpid(pid, &status, 0) == pid);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 42);
+}
+#endif
+
 int main(void) {
+#if defined(__unix__) || defined(__APPLE__)
+    test_busy_surface_release(false);
+    test_busy_surface_release(true);
+#endif
     test_slice_conversions();
     test_raii_arena_and_pool();
     test_scene_slice_and_c_umbrella();

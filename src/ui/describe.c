@@ -2,19 +2,15 @@
 
 #include "ui_internal.h"
 
-#include "wui_tk/platform.h"
 #include "wui_tk/widgets.h"
 
 #include <limits.h>
 #include <math.h>
 #include <stdint.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #define UI_VIEW_MAX_DEPTH 128
-
-static void log_out_of_memory(void);
 
 struct place_log;
 
@@ -1009,53 +1005,48 @@ static void write_bind_slots(const wui_tk_view_node *node) {
     if (bind->palette) *bind->palette = (wui_tk_cmd_palette *)node->storage;
 }
 
-typedef struct wui_tk_view_garbage {
-    wui_tk_view_node *nodes;
+/* Retired widgets can still be on the dispatch stack after a post destroys the
+ * surface. Allocate the retirement link with the nodes so cleanup cannot fail. */
+struct view_storage {
+    struct wui_tk_retired_storage retired;
+    struct wui_tk_view *view;
     size_t count;
-} wui_tk_view_garbage;
+    wui_tk_view_node nodes[];
+};
 
-static void free_garbage(struct wui_tk_surface *surface, void *userdata) {
-    (void)surface;
-    wui_tk_view_garbage *garbage = (wui_tk_view_garbage *)userdata;
-    for (size_t i = 0u; i < garbage->count; i++) {
-        free_node(&garbage->nodes[i]);
+static void free_view_storage(struct wui_tk_retired_storage *retired) {
+    struct view_storage *storage = WUI_TK_CONTAINER_OF(retired, struct view_storage, retired);
+    for (size_t i = 0u; i < storage->count; i++) {
+        free_node(&storage->nodes[i]);
     }
-    free(garbage->nodes);
-    free(garbage);
+    free(storage->view);
+    free(storage);
 }
 
-static void dispose_nodes(
-    struct wui_tk_surface *surface,
-    wui_tk_view_node *nodes,
-    size_t count) {
-    if (!surface || !wui_tk_surface_busy(surface)) {
-        for (size_t i = 0u; i < count; i++) {
-            free_node(&nodes[i]);
-        }
-        free(nodes);
+static struct view_storage *allocate_view_storage(size_t count) {
+    if (count > (SIZE_MAX - sizeof(struct view_storage)) / sizeof(wui_tk_view_node)) {
+        return NULL;
+    }
+    struct view_storage *storage = calloc(1u, sizeof(*storage) + count * sizeof(*storage->nodes));
+    if (storage) {
+        storage->retired.release = free_view_storage;
+        storage->count = count;
+    }
+    return storage;
+}
+
+static void dispose_nodes(wui_tk_view_node *nodes, struct wui_tk_view *destroyed_view) {
+    if (!nodes) {
+        free(destroyed_view);
         return;
     }
-    wui_tk_view_garbage *garbage = (wui_tk_view_garbage *)calloc(1u, sizeof(*garbage));
-    if (garbage) {
-        garbage->nodes = nodes;
-        garbage->count = count;
-        if (wui_tk_surface_post(surface, free_garbage, garbage)) {
-            return;
-        }
-        free(garbage);
-    }
-    log_out_of_memory();
-}
-
-static void log_out_of_memory(void) {
-    const wui_tk_app_identity *identity = wui_tk_app_identity_current();
-    fprintf(stderr, "%s: view storage stays: out of memory\n",
-            identity ? identity->id : "ui");
+    struct view_storage *storage = WUI_TK_CONTAINER_OF(nodes, struct view_storage, nodes);
+    storage->view = destroyed_view;
+    wui_tk_widget_storage_retire(&storage->retired);
 }
 
 static void discard_nodes(
     const struct wui_tk_view *view,
-    struct wui_tk_surface *surface,
     wui_tk_view_node *nodes,
     size_t count,
     const size_t *match) {
@@ -1083,12 +1074,11 @@ static void discard_nodes(
         }
         nodes[i].widget = NULL;
     }
-    dispose_nodes(surface, nodes, count);
+    dispose_nodes(nodes, NULL);
 }
 
 static void retire_nodes(
     const struct wui_tk_view *view,
-    struct wui_tk_surface *surface,
     wui_tk_view_node *nodes,
     size_t count,
     const bool *kept) {
@@ -1106,7 +1096,7 @@ static void retire_nodes(
         }
         nodes[i].widget = NULL;
     }
-    dispose_nodes(surface, nodes, count);
+    dispose_nodes(nodes, NULL);
 }
 
 static void forget_logged_widget(struct place_log *log, const wui_tk_widget *widget);
@@ -1164,16 +1154,6 @@ static void observe_widgets(struct wui_tk_view *view) {
     }
 }
 
-static void free_view(struct wui_tk_surface *surface, void *userdata) {
-    (void)surface;
-    struct wui_tk_view *view = (struct wui_tk_view *)userdata;
-    for (size_t i = 0u; i < view->count; i++) {
-        free_node(&view->nodes[i]);
-    }
-    free(view->nodes);
-    free(view);
-}
-
 void wui_tk_view_destroy(struct wui_tk_view *view) {
     if (!view) {
         return;
@@ -1186,12 +1166,10 @@ void wui_tk_view_destroy(struct wui_tk_view *view) {
         return;
     }
     view->destroying = true;
-    struct wui_tk_surface *surface = NULL;
-    if (view->root) {
-        surface = wui_tk_widget_surface(view->root);
-        if (surface && wui_tk_surface_root(surface) == view->root) {
-            wui_tk_surface_set_root(surface, NULL);
-        }
+    struct wui_tk_surface *surface = wui_tk_widget_surface(view->root);
+    bool outer = wui_tk_surface_begin_work(surface);
+    if (surface && wui_tk_surface_root(surface) == view->root) {
+        wui_tk_surface_set_root(surface, NULL);
     }
     if (!view->committed) {
         for (size_t i = 0u; i < view->count; i++) {
@@ -1214,14 +1192,10 @@ void wui_tk_view_destroy(struct wui_tk_view *view) {
         }
         node->widget = NULL;
     }
-    if (surface && wui_tk_surface_busy(surface)) {
-        if (wui_tk_surface_post(surface, free_view, view)) {
-            return;
-        }
-        log_out_of_memory();
-        return;
+    dispose_nodes(view->nodes, view);
+    if (outer) {
+        wui_tk_surface_end_work(surface);
     }
-    free_view(surface, view);
 }
 
 const char *wui_tk_view_error_message(wui_tk_view_error error) {
@@ -1594,10 +1568,10 @@ static bool view_update(
         return false;
     }
 
-    struct wui_tk_surface *surface = view->root ? wui_tk_widget_surface(view->root) : NULL;
     size_t *match = (size_t *)malloc(count * sizeof(*match));
     bool *taken = (bool *)calloc(view->count ? view->count : 1u, sizeof(*taken));
-    wui_tk_view_node *next = (wui_tk_view_node *)calloc(count ? count : 1u, sizeof(*next));
+    struct view_storage *storage = allocate_view_storage(count);
+    wui_tk_view_node *next = storage ? storage->nodes : NULL;
     wui_tk_widget **before = (wui_tk_widget **)calloc(count ? count : 1u, sizeof(*before));
     struct place_log log = {
         .steps = (count <= (SIZE_MAX / sizeof(place_step) - view->count) / 2u)
@@ -1612,7 +1586,7 @@ static bool view_update(
         }
         free(match);
         free(taken);
-        free(next);
+        free(storage);
         free(before);
         free(log.steps);
         free(plan);
@@ -1693,7 +1667,7 @@ static bool view_update(
     for (size_t i = 0u; i < count; i++) {
         view->nodes[i].desc = NULL;
     }
-    retire_nodes(view, surface, old, old_count, taken);
+    retire_nodes(view, old, old_count, taken);
     free(match);
     free(taken);
     free(before);
@@ -1716,7 +1690,7 @@ fail:
     view->pending = NULL;
     view->pending_count = 0u;
     view->pending_log = NULL;
-    discard_nodes(view, surface, next, count, match);
+    discard_nodes(view, next, count, match);
     free(match);
     free(taken);
     free(before);
