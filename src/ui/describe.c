@@ -491,18 +491,6 @@ static wui_tk_view_node *plan_nodes(
     return plan.nodes;
 }
 
-static wui_tk_view_node *find_node(struct wui_tk_view *view, const char *key) {
-    if (!view || !key) {
-        return NULL;
-    }
-    for (size_t i = 0u; i < view->count; i++) {
-        if (view->nodes[i].key && strcmp(view->nodes[i].key, key) == 0) {
-            return &view->nodes[i];
-        }
-    }
-    return NULL;
-}
-
 static const char *default_class(uint32_t kind) {
     const node_kind_info *info = get_node_kind_info(kind);
     return info ? info->class_name : NULL;
@@ -1822,53 +1810,6 @@ struct wui_tk_widget *wui_tk_view_find_key(
         }
     }
     return NULL;
-}
-
-#define UI_VIEW_TYPED_LOOKUP(name, type, expected) \
-    type *name(struct wui_tk_view *view, const char *key) { \
-        wui_tk_view_node *node = find_node(view, key); \
-        return (node && node->widget && (expected)) ? (type *)node->storage : NULL; \
-    }
-
-UI_VIEW_TYPED_LOOKUP(wui_tk_view_box, wui_tk_box,
-                     node->kind == WUI_TK_NODE_ROW ||
-                     node->kind == WUI_TK_NODE_COLUMN ||
-                     node->kind == WUI_TK_NODE_STACK)
-UI_VIEW_TYPED_LOOKUP(wui_tk_view_label, wui_tk_label,
-                     node->kind == WUI_TK_NODE_LABEL)
-UI_VIEW_TYPED_LOOKUP(wui_tk_view_button, wui_tk_button,
-                     node->kind == WUI_TK_NODE_BUTTON)
-UI_VIEW_TYPED_LOOKUP(wui_tk_view_input, wui_tk_input,
-                     node->kind == WUI_TK_NODE_INPUT)
-UI_VIEW_TYPED_LOOKUP(wui_tk_view_dropdown, wui_tk_dropdown,
-                     node->kind == WUI_TK_NODE_DROPDOWN)
-UI_VIEW_TYPED_LOOKUP(wui_tk_view_scrollview, wui_tk_scrollview,
-                     node->kind == WUI_TK_NODE_SCROLLVIEW)
-UI_VIEW_TYPED_LOOKUP(wui_tk_view_list, wui_tk_list,
-                     node->kind == WUI_TK_NODE_LIST)
-UI_VIEW_TYPED_LOOKUP(wui_tk_view_toggle, wui_tk_toggle,
-                     node_is_toggle(node->kind))
-UI_VIEW_TYPED_LOOKUP(wui_tk_view_slider, wui_tk_slider,
-                     node->kind == WUI_TK_NODE_SLIDER)
-UI_VIEW_TYPED_LOOKUP(wui_tk_view_progress, wui_tk_progress,
-                     node->kind == WUI_TK_NODE_PROGRESS)
-UI_VIEW_TYPED_LOOKUP(wui_tk_view_spinner, wui_tk_spinner,
-                     node->kind == WUI_TK_NODE_SPINNER)
-UI_VIEW_TYPED_LOOKUP(wui_tk_view_icon, wui_tk_icon,
-                     node->kind == WUI_TK_NODE_ICON)
-UI_VIEW_TYPED_LOOKUP(wui_tk_view_tabbar, wui_tk_tabbar,
-                     node->kind == WUI_TK_NODE_TABBAR)
-UI_VIEW_TYPED_LOOKUP(wui_tk_view_cmd_palette, wui_tk_cmd_palette,
-                     node->kind == WUI_TK_NODE_PALETTE)
-
-#undef UI_VIEW_TYPED_LOOKUP
-
-wui_tk_menu *wui_tk_view_menu(struct wui_tk_view *view, const char *key) {
-    wui_tk_view_node *node = find_node(view, key);
-    if (!node || node->kind != WUI_TK_NODE_MENU || !node->storage || !node->widget) {
-        return NULL;
-    }
-    return &((wui_tk_menu_node *)node->storage)->menu;
 }
 
 wui_tk_str wui_tk_widget_text(const struct wui_tk_widget *widget) {

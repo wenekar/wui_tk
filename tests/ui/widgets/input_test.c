@@ -1240,9 +1240,11 @@ static void view_update_controlled_input_preserves_state_test(void) {
     wui_tk_surface_set_scale(
         &surface, (wui_tk_css_scale_ctx){ .dpi_scale = 1, .cell_w = 8, .cell_h = 16 });
 
+    wui_tk_input *bound = NULL;
     wui_tk_node_desc desc = {
         .kind = WUI_TK_NODE_INPUT,
         .key = WUI_TK_LIT("field"),
+        .bind.input = &bound,
         .action_id = 7,
         .props.input = {
             .text = WUI_TK_LIT("alpha"),
@@ -1254,8 +1256,9 @@ static void view_update_controlled_input_preserves_state_test(void) {
     assert(wui_tk_surface_set_root(&surface, wui_tk_view_root(view)));
     wui_tk_surface_resize(&surface, wui_tk_vec2i_make(200, 24));
 
-    wui_tk_input *in = wui_tk_view_input(view, "field");
+    wui_tk_input *in = bound;
     assert(in != NULL);
+    assert(wui_tk_view_find_key(view, WUI_TK_LIT("field")) == wui_tk_input_widget(in));
     wui_tk_surface_focus(&surface, wui_tk_input_widget(in));
 
     /* User types "!" -> "alpha!", then moves caret and selects "ph". */
@@ -1284,7 +1287,8 @@ static void view_update_controlled_input_preserves_state_test(void) {
     /* Controlled re-render with matching text and placeholder keeps caret, selection, and undo. */
     desc.props.input.text = WUI_TK_LIT("alpha!");
     assert(wui_tk_view_update(view, &desc, NULL));
-    assert(wui_tk_view_input(view, "field") == in);
+    assert(bound == in);
+    assert(wui_tk_view_find_key(view, WUI_TK_LIT("field")) == wui_tk_input_widget(in));
     assert(wui_tk_surface_focused(&surface) == wui_tk_input_widget(in));
     assert(wui_tk_input_caret(in) == 4u);
     assert(wui_tk_input_selection(in, &s, &e) && s == 2u && e == 4u);
@@ -1298,11 +1302,13 @@ static void view_update_controlled_input_preserves_state_test(void) {
     /* Updating with new text replaces value and clears history. */
     desc.props.input.text = WUI_TK_LIT("beta");
     assert(wui_tk_view_update(view, &desc, NULL));
+    assert(bound == in);
     assert(!strcmp(wui_tk_input_text(in), "beta"));
     assert(wui_tk_input_caret(in) == 4u);
     assert(!wui_tk_input_can_command(in, WUI_TK_EDIT_UNDO));
 
     wui_tk_view_destroy(view);
+    assert(bound == NULL);
     wui_tk_surface_destroy(&surface);
 }
 

@@ -12,6 +12,7 @@ Describe a retained widget tree with `wui_tk_node_desc` values and mount the tre
 
 struct settings_screen {
     struct wui_tk_view *view;
+    wui_tk_input *search;
 };
 
 static bool action(wui_tk_widget *source,
@@ -32,6 +33,7 @@ static bool settings_init(struct settings_screen *screen,
     const wui_tk_node_desc children[] = {
         { .kind = WUI_TK_NODE_INPUT,
           .key = WUI_TK_LIT("search"),
+          .bind.input = &screen->search,
           .props.input = { .placeholder = WUI_TK_LIT("Search"),
                            .accessible_name = WUI_TK_LIT("Search") } },
         { .kind = WUI_TK_NODE_BUTTON,
@@ -63,7 +65,11 @@ static bool settings_init(struct settings_screen *screen,
 
 Descriptor arrays and string slices must remain valid during `wui_tk_view_mount()`, after which the caller can discard them. `wui_tk_view_update()` reconciles a mounted view against a new descriptor tree and reuses each widget matched by key or child index; see [Build a window screen](ui-screen-guide.md) for the matching rules. Pass a non-NULL `wui_tk_view_diagnostic` pointer to `wui_tk_view_mount()` or `wui_tk_view_update()` to inspect the error code, detail slice, and failing descriptor node. The diagnostic `node` pointer is borrowed from the input descriptor tree, so read it before the descriptor tree leaves scope.
 
-Label descriptors can specify a link target in `props.label.link`, which `wui_tk_view_mount()` copies into the label widget. Set `bind.input`, `bind.label`, or another typed slot in `wui_tk_node_desc.bind` to receive a typed widget handle; the view writes those slots when mounting or updating succeeds (leaving them unchanged on failure), and the handles stay valid until the view is destroyed or the node is removed. Applications can also look up controls by key with `wui_tk_view_input()`, `wui_tk_view_label()`, or the other typed lookup functions in `wui_tk/view.h`. Call setters on those handles when application state changes so mounted controls preserve focus and editing state. Destroying the view with `wui_tk_view_destroy()` detaches and destroys its widget tree; call `wui_tk_view_destroy()` after event or action dispatch returns.
+Use the `.bind` field that matches the node kind to receive a borrowed control handle. In the example, the view writes `screen->search` on a successful mount or update. Keep the slot alive while bound and supply it again on updates. Removing the node or destroying the view clears the current slot if it still contains that handle. Call setters on the handle to preserve focus and editing state.
+
+For a base widget, call the control's accessor or look up its key. In the example, `wui_tk_input_widget(screen->search)` and `wui_tk_view_find_key(screen->view, WUI_TK_LIT("search"))` return the same `wui_tk_widget *` while the input is mounted. The lookup returns `NULL` if the key is empty or no mounted widget matches.
+
+Label descriptors can specify a link target in `props.label.link`, which `wui_tk_view_mount()` copies into the label widget. Call `wui_tk_view_destroy()` after event or action dispatch returns to detach and destroy the widget tree.
 
 Initialize the surface with `wui_tk_surface_init()` or `wui_tk_surface_create()` before mounting the view. Set the viewport size with `wui_tk_surface_resize()`, the scale context with `wui_tk_surface_set_scale()`, and the stylesheet with `wui_tk_surface_set_sheet()` (plus `wui_tk_surface_set_overlay_sheet()` for a theme overlay sheet). Use CSS for gaps, padding, alignment, colors, and control sizes. Rows, columns, and stacks read `flex-direction`, `align-items`, `justify-content`, `flex-wrap`, `gap`, and `padding` from CSS. A selector can combine pseudo-classes, such as `.tab:checked:hover`, and matches when every listed pseudo-class applies. The CSS cascade sorts rules by selector tier (tag, class, ID), class count, and source position; pseudo-classes do not raise a rule higher than a later rule in the same tier and rank. A disabled control does not receive `:hover`, because the stylesheet syntax omits `:not()`. `color-mix(in srgb, <color> [<percentage>], <color> [<percentage>])` mixes two colors (nested up to 8 calls deep). The embedded core stylesheet (`assets/ui/core.css`) derives pressed colors with `color-mix()` from theme variables such as `--control-hover-bg` and `--fg`, so a theme that sets base colors receives matching pressed colors automatically. Override `--control-active-bg`, `--tab-active-hover-bg`, or `--tab-pressed-bg` in a theme sheet to specify those colors directly.
 

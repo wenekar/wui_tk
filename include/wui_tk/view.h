@@ -2119,7 +2119,11 @@ typedef union wui_tk_node_props {
     wui_tk_node_icon_props icon;
 } wui_tk_node_props;
 
-/* Typed pointer bindings written when mounting/updating a view. */
+/* Caller-owned slots for borrowed control handles. Set the field that matches the node
+ * kind, such as .bind.input for WUI_TK_NODE_INPUT. Keep the slot alive while bound.
+ * A successful mount or update writes the handle. Removing the node or destroying the
+ * view clears the current slot if it still contains that handle. Use the control's
+ * widget accessor, such as wui_tk_input_widget(), to obtain its base widget. */
 typedef struct wui_tk_node_bindings {
     struct wui_tk_box **box;
     struct wui_tk_label **label;
@@ -2202,57 +2206,13 @@ WUI_TK_EXPORT bool wui_tk_view_update(
 WUI_TK_EXPORT void wui_tk_view_destroy(struct wui_tk_view *view);
 /* Returns the root widget of view. Returns NULL for a NULL view or a view without a root. */
 WUI_TK_EXPORT struct wui_tk_widget *wui_tk_view_root(const struct wui_tk_view *view);
-/* Returns the widget mounted in view under key. Returns NULL for a NULL view, an empty key,
- * or a key with no widget in view. */
+/* Returns the borrowed widget mounted under key, regardless of node kind. Returns NULL
+ * for a NULL view, NULL key.data, an empty key, or a key without a mounted widget.
+ * The result is valid while the widget remains mounted. For a typed handle, set the
+ * matching .bind field in wui_tk_node_desc instead of casting the result. */
 WUI_TK_EXPORT struct wui_tk_widget *wui_tk_view_find_key(
     const struct wui_tk_view *view,
     wui_tk_str key);
-
-/* Returns the box handle of the widget mounted in view under key for a row, column, or
- * stack node. Returns NULL when view or key does not identify such a widget. */
-WUI_TK_EXPORT struct wui_tk_box *wui_tk_view_box(struct wui_tk_view *view, const char *key);
-/* Returns the label handle of the widget mounted in view under key for a label node.
- * Returns NULL when view or key does not identify such a widget. */
-WUI_TK_EXPORT struct wui_tk_label *wui_tk_view_label(struct wui_tk_view *view, const char *key);
-/* Returns the button handle of the widget mounted in view under key for a button node.
- * Returns NULL when view or key does not identify such a widget. */
-WUI_TK_EXPORT struct wui_tk_button *wui_tk_view_button(struct wui_tk_view *view, const char *key);
-/* Returns the input handle of the widget mounted in view under key for an input node.
- * Returns NULL when view or key does not identify such a widget. */
-WUI_TK_EXPORT struct wui_tk_input *wui_tk_view_input(struct wui_tk_view *view, const char *key);
-/* Returns the dropdown handle of the widget mounted in view under key for a dropdown node.
- * Returns NULL when view or key does not identify such a widget. */
-WUI_TK_EXPORT struct wui_tk_dropdown *wui_tk_view_dropdown(struct wui_tk_view *view, const char *key);
-/* Returns the scrollview handle of the widget mounted in view under key for a scrollview
- * node. Returns NULL when view or key does not identify such a widget. */
-WUI_TK_EXPORT struct wui_tk_scrollview *wui_tk_view_scrollview(struct wui_tk_view *view, const char *key);
-/* Returns the list handle of the widget mounted in view under key for a list node. Returns
- * NULL when view or key does not identify such a widget. */
-WUI_TK_EXPORT struct wui_tk_list *wui_tk_view_list(struct wui_tk_view *view, const char *key);
-/* Returns the menu handle of the widget mounted in view under key for a menu node. Returns
- * NULL when view or key does not identify such a widget. */
-WUI_TK_EXPORT struct wui_tk_menu *wui_tk_view_menu(struct wui_tk_view *view, const char *key);
-/* Returns the toggle handle of the widget mounted in view under key for a checkbox, radio,
- * or switch node. Returns NULL when view or key does not identify such a widget. */
-WUI_TK_EXPORT struct wui_tk_toggle *wui_tk_view_toggle(struct wui_tk_view *view, const char *key);
-/* Returns the slider handle of the widget mounted in view under key for a slider node.
- * Returns NULL when view or key does not identify such a widget. */
-WUI_TK_EXPORT struct wui_tk_slider *wui_tk_view_slider(struct wui_tk_view *view, const char *key);
-/* Returns the progress handle of the widget mounted in view under key for a progress node.
- * Returns NULL when view or key does not identify such a widget. */
-WUI_TK_EXPORT struct wui_tk_progress *wui_tk_view_progress(struct wui_tk_view *view, const char *key);
-/* Returns the spinner handle of the widget mounted in view under key for a spinner node.
- * Returns NULL when view or key does not identify such a widget. */
-WUI_TK_EXPORT struct wui_tk_spinner *wui_tk_view_spinner(struct wui_tk_view *view, const char *key);
-/* Returns the icon handle of the widget mounted in view under key for an icon node. Returns
- * NULL when view or key does not identify such a widget. */
-WUI_TK_EXPORT struct wui_tk_icon *wui_tk_view_icon(struct wui_tk_view *view, const char *key);
-/* Returns the tabbar handle of the widget mounted in view under key for a tabbar node.
- * Returns NULL when view or key does not identify such a widget. */
-WUI_TK_EXPORT struct wui_tk_tabbar *wui_tk_view_tabbar(struct wui_tk_view *view, const char *key);
-/* Returns the command palette handle of the widget mounted in view under key for a palette
- * node. Returns NULL when view or key does not identify such a widget. */
-WUI_TK_EXPORT struct wui_tk_cmd_palette *wui_tk_view_cmd_palette(struct wui_tk_view *view, const char *key);
 
 #ifdef WUI_TK_ENABLE_JSON
 /* Serializes the widget tree rooted at the root of surface as a JSON string allocated in

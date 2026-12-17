@@ -71,6 +71,8 @@ static void view_dropdown_outside_scroll_test(wui_tk_node_kind root_kind) {
         { "First", "first" },
         { "Second", "second" },
     };
+    wui_tk_box *box = NULL;
+    wui_tk_label *heading = NULL;
     wui_tk_dropdown *dropdown = NULL;
     wui_tk_scrollview *scroll = NULL;
     struct changes changes = {0};
@@ -94,12 +96,14 @@ static void view_dropdown_outside_scroll_test(wui_tk_node_kind root_kind) {
     wui_tk_node_desc children[] = {
         { .kind = WUI_TK_NODE_LABEL,
           .key = WUI_TK_LIT("heading"),
+          .bind.label = &heading,
           .props.label.text = WUI_TK_LIT("Heading") },
         scroll_node,
     };
     wui_tk_node_desc root = {
         .kind = root_kind,
         .key = WUI_TK_LIT("form"),
+        .bind.box = &box,
         .class_name = WUI_TK_LIT("test-form"),
         .children = children,
         .child_count = 2,
@@ -108,15 +112,14 @@ static void view_dropdown_outside_scroll_test(wui_tk_node_kind root_kind) {
     };
     wui_tk_view_diagnostic diagnostic = {0};
     struct wui_tk_view *view = wui_tk_view_mount(&root, &diagnostic);
-    assert(view && dropdown && scroll);
+    assert(view && box && heading && dropdown && scroll);
     wui_tk_widget *view_root = wui_tk_view_root(view);
+    assert(view_root == wui_tk_box_widget(box));
     assert(wui_tk_debug_find(view_root, "@choice") == wui_tk_dropdown_widget(dropdown));
-    assert(wui_tk_debug_find(view_root, "@form") ==
-           wui_tk_box_widget(wui_tk_view_box(view, "form")));
+    assert(wui_tk_debug_find(view_root, "@form") == view_root);
+    assert(wui_tk_view_find_key(view, WUI_TK_LIT("heading")) == wui_tk_label_widget(heading));
     wui_tk_widget_set_fixed_size(wui_tk_scrollview_widget(scroll), wui_tk_vec2i_make(220, 42));
     wui_tk_widget_set_fixed_size(wui_tk_dropdown_widget(dropdown), wui_tk_vec2i_make(200, 32));
-    wui_tk_label *heading = wui_tk_view_label(view, "heading");
-    assert(heading);
     wui_tk_widget_set_fixed_size(wui_tk_label_widget(heading), wui_tk_vec2i_make(200, 20));
     wui_tk_surface surface = {0};
     wui_tk_css_sheet sheet = {0};
@@ -127,7 +130,8 @@ static void view_dropdown_outside_scroll_test(wui_tk_node_kind root_kind) {
     wui_tk_surface_set_root(&surface, view_root);
     wui_tk_surface_resize(&surface, wui_tk_vec2i_make(480, 360));
     wui_tk_widget *form = wui_tk_view_find_key(view, WUI_TK_LIT("form"));
-    assert(form && (form->style.has_flags & WUI_TK_CSS_HAS_BG_COLOR) != 0 &&
+    assert(form && form == view_root);
+    assert((form->style.has_flags & WUI_TK_CSS_HAS_BG_COLOR) != 0 &&
            wui_tk_color_to_argb32(form->style.bg_color) == 0xff123456u);
     assert(form->bounds.width == 480 && form->bounds.height == 360);
     wui_tk_debug_parts parts = {0};
@@ -201,6 +205,7 @@ static void view_dropdown_outside_scroll_test(wui_tk_node_kind root_kind) {
     wui_tk_surface_prepare(&surface);
     assert(wui_tk_dropdown_open(dropdown));
     wui_tk_view_destroy(view);
+    assert(!box && !heading && !dropdown && !scroll);
     assert(!wui_tk_surface_root(&surface));
     assert(!wui_tk_surface_has_modal(&surface));
     wui_tk_surface_destroy(&surface);

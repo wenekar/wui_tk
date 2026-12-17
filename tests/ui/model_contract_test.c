@@ -348,9 +348,11 @@ static void view_diagnostic_test(void) {
     children[1].bind.input = NULL;
     struct wui_tk_view *view = wui_tk_view_mount(&root, &diagnostic);
     assert(view && diagnostic.error == WUI_TK_VIEW_OK && !diagnostic.node);
-    assert(bound == wui_tk_view_input(view, "name"));
+    assert(bound != NULL);
+    assert(wui_tk_view_find_key(view, WUI_TK_LIT("name")) == wui_tk_input_widget(bound));
     assert(wui_tk_debug_find(wui_tk_view_root(view), "@name") == wui_tk_input_widget(bound));
     wui_tk_view_destroy(view);
+    assert(bound == NULL);
 
     wui_tk_view_diagnostic null_diag = {0};
     assert(!wui_tk_view_mount(NULL, &null_diag));
@@ -853,12 +855,16 @@ static void view_list_and_menu_node_test(void) {
     };
     struct wui_tk_view *view = wui_tk_view_mount(&root, NULL);
     assert(view && list && menu);
-    assert(wui_tk_view_list(view, "choices") == list);
-    assert(wui_tk_view_menu(view, "commands") == menu);
+    assert(wui_tk_view_find_key(view, WUI_TK_LIT("choices")) == wui_tk_list_widget(list));
+    wui_tk_widget *layer = wui_tk_view_find_key(view, WUI_TK_LIT("commands"));
+    assert(layer && layer == wui_tk_widget_child_at(wui_tk_view_root(view), 1));
     assert(wui_tk_list_count(list) == 2);
     assert(wui_tk_list_selected(list) == 1);
     assert(wui_tk_menu_is_open(menu));
     assert(wui_tk_menu_level_count(menu) == 1);
+    wui_tk_surface surface = {0};
+    show(&surface, wui_tk_view_root(view), wui_tk_vec2i_make(300, 200));
+    assert(wui_tk_widget_child_at(layer, 0) == wui_tk_menu_level_widget(menu, 0));
 
     wui_tk_node_desc shrunk = {
         .kind = WUI_TK_NODE_LIST,
@@ -870,8 +876,11 @@ static void view_list_and_menu_node_test(void) {
     children[1].props.menu.count = 0;
     assert(wui_tk_view_update(view, &root, NULL));
     assert(wui_tk_list_count(list) == 1);
-    assert(!wui_tk_menu_is_open(menu));
+    assert(menu && !wui_tk_menu_is_open(menu));
+    assert(wui_tk_view_find_key(view, WUI_TK_LIT("commands")) == layer);
+    wui_tk_surface_destroy(&surface);
     wui_tk_view_destroy(view);
+    assert(!list && !menu);
 }
 
 static void view_menu_node_frees_its_items_test(void) {
@@ -898,6 +907,7 @@ static void view_menu_node_frees_its_items_test(void) {
     assert(view && menu && wui_tk_menu_is_open(menu));
     assert(wui_tk_view_update(view, &empty, NULL));
     assert(menu == NULL);
+    assert(wui_tk_view_find_key(view, WUI_TK_LIT("commands")) == NULL);
     assert(wui_tk_view_update(view, &root, NULL));
     assert(menu && wui_tk_menu_is_open(menu));
     wui_tk_view_destroy(view);
@@ -1062,6 +1072,9 @@ static void view_update_from_an_update_test(void) {
     wui_tk_surface surface = {0};
     show(&surface, wui_tk_view_root(view), wui_tk_vec2i_make(300, 200));
     wui_tk_surface_prepare(&surface);
+    wui_tk_menu *original_menu = menu;
+    wui_tk_widget *layer = wui_tk_view_find_key(view, WUI_TK_LIT("commands"));
+    assert(layer && wui_tk_widget_child_at(layer, 0) == wui_tk_menu_level_widget(menu, 0));
     probe.view = view;
     probe.next = &other;
 
@@ -1071,7 +1084,8 @@ static void view_update_from_an_update_test(void) {
     assert(!probe.nested_ok);
     assert(probe.nested.error == WUI_TK_VIEW_ERR_BUSY);
     assert(menu && !wui_tk_menu_is_open(menu));
-    assert(wui_tk_view_menu(view, "commands") == menu);
+    assert(menu == original_menu);
+    assert(wui_tk_view_find_key(view, WUI_TK_LIT("commands")) == layer);
     assert(wui_tk_view_find_key(view, WUI_TK_LIT("status")) == NULL);
     wui_tk_surface_prepare(&surface);
     wui_tk_surface_destroy(&surface);
@@ -1800,19 +1814,21 @@ static void view_update_drops_a_widget_that_a_handler_destroys_test(void) {
     wui_tk_surface surface = {0};
     show(&surface, wui_tk_view_root(view), wui_tk_vec2i_make(200, 100));
 
-    probe.victim = &label->widget;
+    probe.victim = wui_tk_label_widget(label);
+    assert(wui_tk_view_find_key(view, WUI_TK_LIT("l")) == probe.victim);
+    assert(wui_tk_debug_find(wui_tk_view_root(view), "@l") == probe.victim);
     kids[0].props.label.text = WUI_TK_LIT("Busy");
     kids[1].props.menu.count = 0;
     assert(wui_tk_view_update(view, &root, NULL));
     assert(label == NULL);
     assert(wui_tk_view_find_key(view, WUI_TK_LIT("l")) == NULL);
-    assert(wui_tk_view_label(view, "l") == NULL);
+    assert(wui_tk_debug_find(wui_tk_view_root(view), "@l") == NULL);
     assert(wui_tk_widget_child_count(wui_tk_view_root(view)) == 1);
     wui_tk_surface_prepare(&surface);
 
     kids[1].props.menu.count = 1;
     assert(wui_tk_view_update(view, &root, NULL));
-    assert(label && wui_tk_view_find_key(view, WUI_TK_LIT("l")) == &label->widget);
+    assert(label && wui_tk_view_find_key(view, WUI_TK_LIT("l")) == wui_tk_label_widget(label));
     assert(label->widget.parent == wui_tk_view_root(view));
     assert(!strcmp(wui_tk_label_text(label), "Busy"));
     assert(wui_tk_view_update(view, &root, NULL));
