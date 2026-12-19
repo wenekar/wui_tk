@@ -24,6 +24,7 @@ struct wui_tk_scene_text_run {
     float size_px;
     float line_height_px;
     float wrap_width_px;
+    float center_y_offset_px;
     wui_tk_color color;
     bool italic;
 };
@@ -1726,6 +1727,7 @@ static uint64_t px_hash_op(uint64_t h, const wui_tk_scene *s, const wui_tk_scene
             h = px_hash_bytes(h, &r->size_px, sizeof(r->size_px));
             h = px_hash_bytes(h, &r->line_height_px, sizeof(r->line_height_px));
             h = px_hash_bytes(h, &r->wrap_width_px, sizeof(r->wrap_width_px));
+            h = px_hash_bytes(h, &r->center_y_offset_px, sizeof(r->center_y_offset_px));
             h = px_hash_bytes(h, &r->color, sizeof(r->color));
             h = px_hash_u64(h, (uint64_t)r->family_len);
             h = px_hash_bytes(h, s->text_buf + r->family_offset, r->family_len);
@@ -2412,16 +2414,17 @@ static bool px_text_length_valid(float v, float max) {
     return isfinite(v) && v >= 0.0f && v <= max;
 }
 
-wui_tk_status wui_tk_scene_add_text_run_px(
+wui_tk_status wui_tk_scene_add_text_run_px_aligned(
     wui_tk_scene *scene, wui_tk_rect2i bounds, wui_tk_str utf8,
-    const wui_tk_scene_text_style *style) {
+    const wui_tk_scene_text_style *style, float center_y_offset_px) {
     const wui_tk_scene_text_style *st = style;
     if (!scene || !st || (!utf8.data && utf8.len > 0u) ||
         (uint32_t)st->role >= (uint32_t)WUI_TK_FONT_ROLE_COUNT || st->weight > 1000u ||
         !px_text_length_valid(st->size_px, WUI_TK_SCENE_TEXT_MAX_SIZE_PX) ||
         !(st->size_px > 0.0f) ||
         !px_text_length_valid(st->line_height_px, 16.0f * WUI_TK_SCENE_TEXT_MAX_SIZE_PX) ||
-        !px_text_length_valid(st->wrap_width_px, FLT_MAX)) {
+        !px_text_length_valid(st->wrap_width_px, FLT_MAX) ||
+        !isfinite(center_y_offset_px)) {
         return WUI_TK_ERR_INVALID_ARG;
     }
     if (scene->overflow) {
@@ -2453,6 +2456,7 @@ wui_tk_status wui_tk_scene_add_text_run_px(
         .size_px = st->size_px,
         .line_height_px = st->line_height_px,
         .wrap_width_px = st->wrap_width_px,
+        .center_y_offset_px = center_y_offset_px,
         .color = st->color,
         .italic = st->italic,
     };
@@ -2479,6 +2483,12 @@ wui_tk_status wui_tk_scene_add_text_run_px(
     return px_commit_op(scene, op);
 }
 
+wui_tk_status wui_tk_scene_add_text_run_px(
+    wui_tk_scene *scene, wui_tk_rect2i bounds, wui_tk_str utf8,
+    const wui_tk_scene_text_style *style) {
+    return wui_tk_scene_add_text_run_px_aligned(scene, bounds, utf8, style, 0.0f);
+}
+
 bool wui_tk_scene_op_is_text_run_px(const wui_tk_scene_op *op) {
     return op && op->kind == WUI_TK_OP_TEXT_RUN && (op->flags & WUI_TK_OP_FLAG_PIXEL_COORDS) != 0u;
 }
@@ -2501,6 +2511,7 @@ bool wui_tk_scene_text_run_get(
     ainfo->size_px = r->size_px;
     ainfo->line_height_px = r->line_height_px;
     ainfo->wrap_width_px = r->wrap_width_px;
+    ainfo->center_y_offset_px = r->center_y_offset_px;
     ainfo->color = r->color;
     return true;
 }

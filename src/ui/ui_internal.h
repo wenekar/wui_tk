@@ -234,6 +234,11 @@ size_t wui_tk_ui_text_offset_at(const wui_tk_ui_font *font, wui_tk_str text, int
  * that starts at y: proportional text centers its capital letters, and cell-grid text
  * centers its cell, rounding a half pixel down or, when half_up is true, up. */
 int32_t wui_tk_ui_text_center_y(const wui_tk_ui_font *font, int32_t y, int32_t h, bool half_up);
+/* Like wui_tk_ui_text_center_y(), and writes the fractional residual (ideal unrounded top
+ * minus the returned integer top) to acenter_y_offset when non-NULL so line-centered icon
+ * glyphs snap once to the span center. */
+int32_t wui_tk_ui_text_center_y_offset(
+    const wui_tk_ui_font *font, int32_t y, int32_t h, bool half_up, float *acenter_y_offset);
 /* Records one line of text in scene with its line box at the top-left corner of box. */
 bool wui_tk_ui_text_draw(
     const wui_tk_ui_font *font,
@@ -241,6 +246,15 @@ bool wui_tk_ui_text_draw(
     wui_tk_rect2i box,
     wui_tk_color color,
     wui_tk_str text);
+/* Like wui_tk_ui_text_draw(), passing center_y_offset_px from
+ * wui_tk_ui_text_center_y_offset() for line-centered icon glyphs. */
+bool wui_tk_ui_text_draw_offset(
+    const wui_tk_ui_font *font,
+    wui_tk_scene *scene,
+    wui_tk_rect2i box,
+    wui_tk_color color,
+    wui_tk_str text,
+    float center_y_offset_px);
 /* Returns the font session of the surface that widget is attached to, or NULL. */
 wui_tk_font_session *wui_tk_widget_fonts(const struct wui_tk_widget *widget);
 /* Returns the layout epoch of session (wui_tk_font_get_layout_epoch()), or 0 when session is

@@ -80,12 +80,13 @@ static void button_paint(const wui_tk_widget *widget, wui_tk_paint_context *pain
     if (len == 0u) {
         return;
     }
+    float y_off = 0.0f;
     wui_tk_rect2i trect = wui_tk_rect2i_make(
         wui_tk_sat_i32((int64_t)content.x + wui_tk_half_up((int64_t)content.width - width)),
-        wui_tk_ui_text_center_y(&font, content.y, content.height, true),
+        wui_tk_ui_text_center_y_offset(&font, content.y, content.height, true, &y_off),
         width,
         font.line_h);
-    wui_tk_ui_text_draw(&font, paint->scene, trect, fg, wui_tk_str_from(text, len));
+    wui_tk_ui_text_draw_offset(&font, paint->scene, trect, fg, wui_tk_str_from(text, len), y_off);
 }
 
 static bool button_set_state(wui_tk_button *button, unsigned state) {

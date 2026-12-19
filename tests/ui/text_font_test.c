@@ -1137,6 +1137,169 @@ static void icons_and_tab_bars_test(void) {
     wui_tk_css_sheet_destroy(&active_sheet);
 }
 
+static void centered_icon_single_snap_test(void) {
+    static const float scales[] = { 1.0f, 1.25f, 1.5f, 2.0f };
+    static const wui_tk_font_hint_style hints[] = {
+        WUI_TK_FONT_HINT_NONE,
+        WUI_TK_FONT_HINT_SLIGHT,
+    };
+    static const int32_t extra_heights[] = { 0, 1, 2, 7, 8, 9, 10 };
+
+    for (size_t hi = 0u; hi < sizeof(hints) / sizeof(hints[0]); hi++) {
+        for (size_t si = 0u; si < sizeof(scales) / sizeof(scales[0]); si++) {
+            const float dpr = scales[si];
+            wui_tk_font_session *fonts = NULL;
+            assert(wui_tk_font_new_session(&fonts) == WUI_TK_OK && fonts);
+            const wui_tk_font_settings settings = {
+                .hinting = hints[hi],
+                .antialias = WUI_TK_FONT_AA_GRAYSCALE,
+            };
+            assert(wui_tk_font_set_settings(fonts, &settings) == WUI_TK_OK);
+            const wui_tk_font_attach_args reg_args = { .role = WUI_TK_FONT_REGULAR };
+            assert(wui_tk_font_attach_memory(fonts, g_font, g_font_len, &reg_args) == WUI_TK_OK);
+            const wui_tk_font_attach_args icon_args = {
+                .role = WUI_TK_FONT_ICON,
+                .flags = WUI_TK_FONT_ATTACH_CENTER_ON_LINE,
+            };
+            assert(wui_tk_font_attach_memory(fonts, g_font, g_font_len, &icon_args) == WUI_TK_OK);
+            wui_tk_font_begin_frame(fonts, dpr);
+
+            wui_tk_css_scale_ctx scale = {
+                .dpi_scale = dpr,
+                .font_size = 13.0f,
+            };
+            wui_tk_ui_font icon_font;
+            wui_tk_ui_font_resolve(&icon_font, fonts, &scale, NULL, NULL, WUI_TK_UI_FONT_ICON);
+            assert(icon_font.session == fonts && icon_font.style.role == WUI_TK_FONT_ICON);
+
+            for (size_t ei = 0u; ei < sizeof(extra_heights) / sizeof(extra_heights[0]); ei++) {
+                const int32_t box_h = icon_font.line_h + extra_heights[ei];
+                const int32_t box_y = 10;
+                float y_off = 0.0f;
+                int32_t run_y = wui_tk_ui_text_center_y_offset(
+                    &icon_font, box_y, box_h, true, &y_off);
+
+                wui_tk_scene scene = {0};
+                assert(wui_tk_scene_reset(&scene, wui_tk_rect2f_make(0.0f, 0.0f, 0.0f, 0.0f)) ==
+                       WUI_TK_OK);
+                assert(wui_tk_scene_add_rect_px(
+                    &scene, wui_tk_rect2i_make(0, box_y, 64, box_h),
+                    wui_tk_color_from_argb32(0xFF202020u)) == WUI_TK_OK);
+                wui_tk_rect2i box = wui_tk_rect2i_make(10, run_y, 32, icon_font.line_h);
+                assert(wui_tk_ui_text_draw_offset(
+                    &icon_font, &scene, box, wui_tk_color_from_argb32(0xFFFFFFFFu),
+                    WUI_TK_LIT("A"), y_off));
+                assert(scene.op_count == 2u);
+
+                wui_tk_scene_text_run_info info;
+                assert(wui_tk_scene_text_run_get(&scene, &scene.ops[1], &info));
+                assert(fabsf(info.center_y_offset_px - y_off) < 1e-5f);
+
+                wui_tk_centering_audit ca = {0};
+                assert(wui_tk_audit_centering(&scene, fonts, dpr, NULL, &ca) == WUI_TK_OK);
+                assert(ca.item_count == 1u && ca.off_center_count == 0u);
+                assert(fabsf(ca.items[0].measurement.offset_y) <= 0.501f);
+                wui_tk_centering_audit_destroy(&ca);
+                wui_tk_scene_destroy(&scene);
+            }
+
+            /* Normal text runs ignore center_y_offset_px so baselines stay aligned. */
+            wui_tk_ui_font text_font;
+            wui_tk_ui_font_resolve(&text_font, fonts, &scale, NULL, NULL, 0u);
+            wui_tk_scene ts0 = {0}, ts1 = {0};
+            assert(wui_tk_scene_reset(&ts0, wui_tk_rect2f_make(0.0f, 0.0f, 0.0f, 0.0f)) == WUI_TK_OK);
+            assert(wui_tk_scene_reset(&ts1, wui_tk_rect2f_make(0.0f, 0.0f, 0.0f, 0.0f)) == WUI_TK_OK);
+            assert(wui_tk_scene_add_rect_px(
+                &ts0, wui_tk_rect2i_make(0, 0, 64, 40),
+                wui_tk_color_from_argb32(0xFF202020u)) == WUI_TK_OK);
+            assert(wui_tk_scene_add_rect_px(
+                &ts1, wui_tk_rect2i_make(0, 0, 64, 40),
+                wui_tk_color_from_argb32(0xFF202020u)) == WUI_TK_OK);
+            assert(wui_tk_ui_text_draw_offset(
+                &text_font, &ts0, wui_tk_rect2i_make(10, 10, 32, text_font.line_h),
+                wui_tk_color_from_argb32(0xFFFFFFFFu), WUI_TK_LIT("H"), 0.0f));
+            assert(wui_tk_ui_text_draw_offset(
+                &text_font, &ts1, wui_tk_rect2i_make(10, 10, 32, text_font.line_h),
+                wui_tk_color_from_argb32(0xFFFFFFFFu), WUI_TK_LIT("H"), 1.0f));
+            wui_tk_centering_audit ca0 = {0}, ca1 = {0};
+            assert(wui_tk_audit_centering(&ts0, fonts, dpr, NULL, &ca0) == WUI_TK_OK);
+            assert(wui_tk_audit_centering(&ts1, fonts, dpr, NULL, &ca1) == WUI_TK_OK);
+            assert(ca0.item_count == 1u && ca1.item_count == 1u);
+            assert(fabsf(ca0.items[0].measurement.offset_y - ca1.items[0].measurement.offset_y) < 1e-5f);
+            wui_tk_centering_audit_destroy(&ca0);
+            wui_tk_centering_audit_destroy(&ca1);
+            wui_tk_scene_destroy(&ts0);
+            wui_tk_scene_destroy(&ts1);
+
+            /* Icon runs honor center_y_offset_px by shifting by the rounded residual. */
+            wui_tk_scene is0 = {0}, is1 = {0};
+            assert(wui_tk_scene_reset(&is0, wui_tk_rect2f_make(0.0f, 0.0f, 0.0f, 0.0f)) == WUI_TK_OK);
+            assert(wui_tk_scene_reset(&is1, wui_tk_rect2f_make(0.0f, 0.0f, 0.0f, 0.0f)) == WUI_TK_OK);
+            assert(wui_tk_scene_add_rect_px(
+                &is0, wui_tk_rect2i_make(0, 0, 64, 40),
+                wui_tk_color_from_argb32(0xFF202020u)) == WUI_TK_OK);
+            assert(wui_tk_scene_add_rect_px(
+                &is1, wui_tk_rect2i_make(0, 0, 64, 40),
+                wui_tk_color_from_argb32(0xFF202020u)) == WUI_TK_OK);
+            assert(wui_tk_ui_text_draw_offset(
+                &icon_font, &is0, wui_tk_rect2i_make(10, 10, 32, icon_font.line_h),
+                wui_tk_color_from_argb32(0xFFFFFFFFu), WUI_TK_LIT("A"), 0.0f));
+            assert(wui_tk_ui_text_draw_offset(
+                &icon_font, &is1, wui_tk_rect2i_make(10, 10, 32, icon_font.line_h),
+                wui_tk_color_from_argb32(0xFFFFFFFFu), WUI_TK_LIT("A"), 1.0f));
+            assert(wui_tk_audit_centering(&is0, fonts, dpr, NULL, &ca0) == WUI_TK_OK);
+            assert(wui_tk_audit_centering(&is1, fonts, dpr, NULL, &ca1) == WUI_TK_OK);
+            assert(ca0.item_count == 1u && ca1.item_count == 1u);
+            assert(fabsf((ca1.items[0].measurement.offset_y - ca0.items[0].measurement.offset_y) - 1.0f) < 1e-4f);
+            wui_tk_centering_audit_destroy(&ca0);
+            wui_tk_centering_audit_destroy(&ca1);
+            wui_tk_scene_destroy(&is0);
+            wui_tk_scene_destroy(&is1);
+
+            /* Scene scope hashes distinguish different centering residuals. */
+            wui_tk_scene s0 = {0}, s1 = {0};
+            assert(wui_tk_scene_reset(&s0, wui_tk_rect2f_make(0.0f, 0.0f, 0.0f, 0.0f)) == WUI_TK_OK);
+            assert(wui_tk_scene_reset(&s1, wui_tk_rect2f_make(0.0f, 0.0f, 0.0f, 0.0f)) == WUI_TK_OK);
+            const wui_tk_scene_text_style st = {
+                .role = WUI_TK_FONT_ICON,
+                .size_px = 13.0f * dpr,
+                .line_height_px = 17.0f * dpr,
+                .color = wui_tk_color_from_argb32(0xFFFFFFFFu),
+            };
+            const void *owner = &st;
+            assert(wui_tk_scene_begin_node(&s0, owner, wui_tk_vec2i_make(0, 0)) == WUI_TK_OK);
+            assert(wui_tk_scene_add_text_run_px_aligned(
+                &s0, wui_tk_rect2i_make(0, 0, 20, 20), WUI_TK_LIT("A"), &st, 0.0f) == WUI_TK_OK);
+            assert(wui_tk_scene_end_scope(&s0) == WUI_TK_OK);
+            assert(wui_tk_scene_begin_node(&s1, owner, wui_tk_vec2i_make(0, 0)) == WUI_TK_OK);
+            assert(wui_tk_scene_add_text_run_px_aligned(
+                &s1, wui_tk_rect2i_make(0, 0, 20, 20), WUI_TK_LIT("A"), &st, 0.5f) == WUI_TK_OK);
+            assert(wui_tk_scene_end_scope(&s1) == WUI_TK_OK);
+            assert(s0.scope_count >= 1u && s0.scope_count == s1.scope_count);
+            assert(s0.scopes[s0.scope_count - 1u].hash != s1.scopes[s1.scope_count - 1u].hash);
+            wui_tk_scene_destroy(&s0);
+            wui_tk_scene_destroy(&s1);
+
+            wui_tk_font_done_session(fonts);
+        }
+    }
+
+    /* Multiline paint_text_run leaves center_y_offset_px at 0. */
+    fixture f;
+    init(&f, 1.0f, true, ".probe { font-family: " CSS_FAMILY "; font-size: 20px; }");
+    probe p = {0};
+    wui_tk_widget_init(&p.widget, &PROBE_OPS, NULL);
+    assert(wui_tk_widget_set_class(&p.widget, "probe") == WUI_TK_OK);
+    wui_tk_widget_set_fixed_size(&p.widget, wui_tk_vec2i_make(100, 40));
+    assert(wui_tk_widget_add_child(f.root, &p.widget));
+    show(&f, wui_tk_vec2i_make(200, 100));
+    build(&f);
+    wui_tk_scene_text_run_info info;
+    assert(find_run(&f, "A", &info) && info.center_y_offset_px == 0.0f);
+    assert(find_run(&f, "B", &info) && info.center_y_offset_px == 0.0f);
+    destroy(&f);
+}
+
 int main(void) {
     g_font_len = fixture_font_build(FAMILY, g_font, sizeof(g_font));
     assert(g_font_len > 0u);
@@ -1159,6 +1322,7 @@ int main(void) {
     tooltip_follows_root_font_test(true);
     paint_text_run_helper_test();
     icons_and_tab_bars_test();
+    centered_icon_single_snap_test();
     wui_tk_ui_shutdown();
     puts("wui_tk_ui_text_font: OK");
     return 0;

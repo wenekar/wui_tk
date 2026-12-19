@@ -176,7 +176,10 @@ bool wui_tk_paint_text_run(
         wui_tk_ui_font_resolve(&font, NULL, NULL, style, NULL, 0u);
     }
     bool multiline = memchr(text.data, '\n', text.len) != NULL;
-    int32_t y = multiline ? local.y : wui_tk_ui_text_center_y(&font, local.y, local.height, true);
+    float y_off = 0.0f;
+    int32_t y = multiline
+        ? local.y
+        : wui_tk_ui_text_center_y_offset(&font, local.y, local.height, true, &y_off);
     size_t start = 0u;
     while (start <= text.len) {
         const char *nl = start < text.len
@@ -187,7 +190,7 @@ bool wui_tk_paint_text_run(
         if (line.len > 0u) {
             wui_tk_rect2i box = wui_tk_rect2i_make(
                 local.x, y, wui_tk_ui_text_width(&font, line), font.line_h);
-            if (!wui_tk_ui_text_draw(&font, paint->scene, box, color, line)) {
+            if (!wui_tk_ui_text_draw_offset(&font, paint->scene, box, color, line, y_off)) {
                 return false;
             }
         }

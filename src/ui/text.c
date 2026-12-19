@@ -4,6 +4,7 @@
 #include "ui_internal.h"
 
 #include "font/spi/text.h"
+#include "scene/spi/text_run.h"
 #include "wui_tk/unicode.h"
 
 #include <math.h>
@@ -118,11 +119,9 @@ void wui_tk_ui_font_resolve(
     afont->session = session;
     afont->style = text;
     afont->line_h = line_h;
-    /* Text runs place half of the extra leading above each line (CSS half-leading), and
-     * icon faces center each glyph on the line instead of on the capital letters. */
-    afont->cap_y = text.role == WUI_TK_FONT_ICON
-        ? (float)line_h * 0.5f
-        : ((float)line_h - metrics.line_height_px) * 0.5f + metrics.cap_center_px;
+    /* Text runs and line-centered icon faces both place half of the extra leading above each
+     * line and anchor glyphs on metrics.cap_center_px. */
+    afont->cap_y = ((float)line_h - metrics.line_height_px) * 0.5f + metrics.cap_center_px;
     key = key_mix(key, &session, sizeof(session));
     key = key_mix(key, &epoch, sizeof(epoch));
     key = key_mix(key, &text.role, sizeof(text.role));
@@ -310,26 +309,40 @@ size_t wui_tk_ui_text_offset_at(const wui_tk_ui_font *font, wui_tk_str text, int
     return wui_tk_utf8_offset_at_x(text, x, font->grid.advance);
 }
 
-int32_t wui_tk_ui_text_center_y(const wui_tk_ui_font *font, int32_t y, int32_t h, bool half_up) {
+int32_t wui_tk_ui_text_center_y_offset(
+    const wui_tk_ui_font *font, int32_t y, int32_t h, bool half_up, float *acenter_y_offset) {
     if (font->session) {
-        int64_t top = (int64_t)y + (int64_t)lroundf((float)h * 0.5f - font->cap_y);
+        float ideal_rel = (float)h * 0.5f - font->cap_y;
+        int64_t rel = (int64_t)lroundf(ideal_rel);
         /* Rounding the cap center must not move a line that fits the span out of it. */
         if (h >= font->line_h) {
-            int64_t last = (int64_t)y + h - font->line_h;
-            top = top < y ? y : (top > last ? last : top);
+            int64_t last = (int64_t)h - font->line_h;
+            rel = rel < 0 ? 0 : (rel > last ? last : rel);
         }
-        return wui_tk_sat_i32(top);
+        if (acenter_y_offset) {
+            float offset = ideal_rel - (float)rel;
+            *acenter_y_offset = isfinite(offset) ? offset : 0.0f;
+        }
+        return wui_tk_sat_i32((int64_t)y + rel);
+    }
+    if (acenter_y_offset) {
+        *acenter_y_offset = 0.0f;
     }
     int64_t free_h = (int64_t)h - font->grid.cell_h;
     return wui_tk_sat_i32((int64_t)y + (half_up ? wui_tk_half_up(free_h) : free_h / 2));
 }
 
-bool wui_tk_ui_text_draw(
+int32_t wui_tk_ui_text_center_y(const wui_tk_ui_font *font, int32_t y, int32_t h, bool half_up) {
+    return wui_tk_ui_text_center_y_offset(font, y, h, half_up, NULL);
+}
+
+bool wui_tk_ui_text_draw_offset(
     const wui_tk_ui_font *font,
     wui_tk_scene *scene,
     wui_tk_rect2i box,
     wui_tk_color color,
-    wui_tk_str text) {
+    wui_tk_str text,
+    float center_y_offset_px) {
     if (!scene) {
         return false;
     }
@@ -352,7 +365,17 @@ bool wui_tk_ui_text_draw(
         .line_height_px = (float)font->line_h,
         .color = color,
     };
-    return wui_tk_scene_add_text_run_px(scene, box, text, &style) == WUI_TK_OK;
+    return wui_tk_scene_add_text_run_px_aligned(
+        scene, box, text, &style, center_y_offset_px) == WUI_TK_OK;
+}
+
+bool wui_tk_ui_text_draw(
+    const wui_tk_ui_font *font,
+    wui_tk_scene *scene,
+    wui_tk_rect2i box,
+    wui_tk_color color,
+    wui_tk_str text) {
+    return wui_tk_ui_text_draw_offset(font, scene, box, color, text, 0.0f);
 }
 
 wui_tk_status wui_tk_widget_get_font_style(

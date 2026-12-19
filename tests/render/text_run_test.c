@@ -18,6 +18,7 @@
 #include "font/internal/session.h"
 #include "font/internal/shared.h"
 #include "font/spi/text.h"
+#include "scene/spi/text_run.h"
 #include "wui_tk/font.h"
 #include "wui_tk/render.h"
 #include "wui_tk/scene.h"
@@ -1354,6 +1355,15 @@ static int case_vulkan_parity(void) {
     st.family = "WUI TK RUN FIXTURE";
     assert(wui_tk_scene_add_text_run_px(&scene, wui_tk_rect2i_make(200, 10, 100, 30),
                                         WUI_TK_LIT("HH"), &st) == WUI_TK_OK);
+    const wui_tk_font_attach_args icon_args = {
+        .role = WUI_TK_FONT_ICON,
+        .flags = WUI_TK_FONT_ATTACH_CENTER_ON_LINE,
+    };
+    assert(wui_tk_font_attach_memory(s, g_fixture, g_fixture_len, &icon_args) == WUI_TK_OK);
+    wui_tk_scene_text_style icon_st = run_style(20.0f);
+    icon_st.role = WUI_TK_FONT_ICON;
+    assert(wui_tk_scene_add_text_run_px_aligned(&scene, wui_tk_rect2i_make(200, 60, 40, 20),
+                                                WUI_TK_LIT("A"), &icon_st, 1.0f) == WUI_TK_OK);
 
     const wui_tk_gpu_grid_frame frame = { .fonts = s, .ui = &scene, .base = BG };
     wui_tk_status vst = wui_tk_gpu_grid_render_offscreen(
@@ -1369,6 +1379,7 @@ static int case_vulkan_parity(void) {
     render_cpu(s, &scene, cpu);
     assert(!wui_tk_rect2i_is_empty(ink_box(cpu, whole_canvas(), BG)));
     expect_parity(gpu, cpu, wui_tk_rect2i_make(0, 0, 180, 42), "alpha runs");
+    expect_parity(gpu, cpu, wui_tk_rect2i_make(195, 50, 40, 40), "offset icon run");
 
     /* The GPU clips glyphs to the ink box like the CPU: the bounds end 8 pixels after their
      * start, so ink stops at 10 + 8 + 20 pixels. */

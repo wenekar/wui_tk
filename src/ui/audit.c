@@ -627,6 +627,7 @@ static wui_tk_status audit_shape_px_run(
         .size_px = info.size_px,
         .line_height_px = info.line_height_px,
         .wrap_width_px = info.wrap_width_px,
+        .center_y_offset_px = info.center_y_offset_px,
     };
     wui_tk_shaped_glyph *sg = NULL;
     uint32_t sg_count = 0u;

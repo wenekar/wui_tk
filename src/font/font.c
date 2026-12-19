@@ -3033,6 +3033,7 @@ static wui_tk_status font_layout_lh_locked(
     wui_tk_str utf8,
     float wrap_width_px,
     float line_height_px,
+    float icon_y_offset,
     font_layout_mode mode,
     wui_tk_shaped_glyph *out_glyphs,
     uint32_t out_cap,
@@ -3268,7 +3269,7 @@ static wui_tk_status font_layout_lh_locked(
 
             if ((sg.flags & WUI_TK_GLYPH_VISIBLE) != 0u) {
                 float quad_y = wt->center_on_line
-                    ? snap_device_px(raw_line_y + sg.offset_y, bucket->dpr)
+                    ? snap_device_px(raw_line_y + sg.offset_y + icon_y_offset, bucket->dpr)
                     : (line_top + sg.offset_y);
                 sg.quad = wui_tk_rect2f_make(
                     aligned_pen_x + sg.offset_x,
@@ -3342,7 +3343,7 @@ static wui_tk_status font_layout_locked(
     uint32_t out_cap,
     uint32_t *out_count,
     wui_tk_text_bounds *out_bounds) {
-    return font_layout_lh_locked(sys, role, size_px, dpr, origin, utf8, wrap_width_px, 0.0f,
+    return font_layout_lh_locked(sys, role, size_px, dpr, origin, utf8, wrap_width_px, 0.0f, 0.0f,
                                  mode, out_glyphs, out_cap, out_count, out_bounds);
 }
 
@@ -3409,6 +3410,7 @@ static wui_tk_status font_shape_arena_locked(
     wui_tk_str utf8,
     float wrap_width_px,
     float line_height_px,
+    float icon_y_offset,
     wui_tk_arena *arena,
     wui_tk_shaped_glyph **out_glyphs,
     uint32_t *out_count,
@@ -3417,7 +3419,7 @@ static wui_tk_status font_shape_arena_locked(
     memset(&bounds, 0, sizeof(bounds));
     uint32_t count = 0u;
     wui_tk_status st = font_layout_lh_locked(
-        sys, chain, size_px, sys->dpr, origin, utf8, wrap_width_px, line_height_px,
+        sys, chain, size_px, sys->dpr, origin, utf8, wrap_width_px, line_height_px, icon_y_offset,
         LAYOUT_SCRATCH_BAKED, NULL, 0u, &count, &bounds);
     if (st != WUI_TK_OK) {
         return st;
@@ -3469,7 +3471,7 @@ wui_tk_status wui_tk_font_shape_run_arena(
 
     wui_tk_font_mutex_lock(&sys->mutex);
     wui_tk_status st = font_shape_arena_locked(sys, role, size_px, origin, utf8, wrap_width_px,
-                                               0.0f, arena, out_glyphs, out_count, out_bounds);
+                                               0.0f, 0.0f, arena, out_glyphs, out_count, out_bounds);
     wui_tk_font_mutex_unlock(&sys->mutex);
     return st;
 }
@@ -3501,7 +3503,7 @@ wui_tk_status wui_tk_font_shape_run_arena_desc(
     wui_tk_font_mutex_lock(&sys->mutex);
     uint32_t chain = font_chain_for_desc_locked(sys, desc);
     wui_tk_status st = font_shape_arena_locked(sys, chain, desc->size_px, origin, utf8,
-                                               wrap_width_px, line_height_px, arena,
+                                               wrap_width_px, line_height_px, 0.0f, arena,
                                                out_glyphs, out_count, out_bounds);
     wui_tk_font_mutex_unlock(&sys->mutex);
     return st;
@@ -3607,7 +3609,8 @@ static bool font_text_run_desc_valid(const wui_tk_font_text_run_desc *desc) {
            desc->size_px <= WUI_TK_FONT_TEXT_RUN_MAX_SIZE_PX &&
            isfinite(desc->line_height_px) && desc->line_height_px >= 0.0f &&
            desc->line_height_px <= 16.0f * WUI_TK_FONT_TEXT_RUN_MAX_SIZE_PX &&
-           isfinite(desc->wrap_width_px);
+           isfinite(desc->wrap_width_px) &&
+           isfinite(desc->center_y_offset_px);
 }
 
 /* Logical layout parameters of a pixel-space text run: desc with its physical lengths divided
@@ -3616,6 +3619,7 @@ typedef struct font_run_params {
     wui_tk_font_desc desc;
     float wrap_width;
     float line_height;
+    float icon_y_offset;
 } font_run_params;
 
 /* Converts desc with the device pixel ratio of sys, which stays unchanged. Caller holds
@@ -3634,6 +3638,7 @@ static font_run_params font_run_params_of(const wui_tk_font_system *sys,
         },
         .wrap_width = desc->wrap_width_px > 0.0f ? desc->wrap_width_px / dpr : 0.0f,
         .line_height = desc->line_height_px / dpr,
+        .icon_y_offset = desc->center_y_offset_px / dpr,
     };
 }
 
@@ -3663,7 +3668,7 @@ wui_tk_status wui_tk_font_shape_text_run_arena(
     const uint32_t chain = font_chain_for_desc_locked(sys, &rp.desc);
     wui_tk_status st = font_shape_arena_locked(
         sys, chain, rp.desc.size_px, wui_tk_vec2f_make(0.0f, 0.0f), utf8, rp.wrap_width,
-        rp.line_height, arena, out_glyphs, out_count, NULL);
+        rp.line_height, rp.icon_y_offset, arena, out_glyphs, out_count, NULL);
     *out_scale = sys->dpr;
     wui_tk_font_mutex_unlock(&sys->mutex);
     return st;
@@ -3698,8 +3703,8 @@ wui_tk_status wui_tk_font_shape_text_run_px(
     const bool full_before = sys->atlas.overflowed;
     wui_tk_status st = font_layout_lh_locked(sys, chain, rp.desc.size_px, dpr,
                                              wui_tk_vec2f_make(0.0f, 0.0f), utf8, rp.wrap_width,
-                                             rp.line_height, LAYOUT_SCRATCH_BAKED, NULL, 0u,
-                                             &count, NULL);
+                                             rp.line_height, rp.icon_y_offset,
+                                             LAYOUT_SCRATCH_BAKED, NULL, 0u, &count, NULL);
     if (st == WUI_TK_OK && !full_before && sys->atlas.overflowed &&
         !sys->atlas.frame_reclaimed) {
         /* The run has not been drawn yet, so emptying the atlas here loses no bitmap that
@@ -3707,7 +3712,8 @@ wui_tk_status wui_tk_font_shape_text_run_px(
         wui_tk_font_reclaim_atlas_locked(sys);
         st = font_layout_lh_locked(sys, chain, rp.desc.size_px, dpr,
                                    wui_tk_vec2f_make(0.0f, 0.0f), utf8, rp.wrap_width,
-                                   rp.line_height, LAYOUT_SCRATCH_BAKED, NULL, 0u, &count, NULL);
+                                   rp.line_height, rp.icon_y_offset, LAYOUT_SCRATCH_BAKED,
+                                   NULL, 0u, &count, NULL);
     }
     if (st == WUI_TK_OK && count > 0u &&
         !WUI_TK_GROW(sys->scratch_run, sys->scratch_run_cap, count)) {

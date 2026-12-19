@@ -22,8 +22,15 @@ typedef struct wui_tk_scene_text_run_info {
     float size_px;
     float line_height_px;
     float wrap_width_px;
+    float center_y_offset_px;
     wui_tk_color color;
 } wui_tk_scene_text_run_info;
+
+/* Records a pixel-space text run like wui_tk_scene_add_text_run_px() with an optional
+ * center_y_offset_px residual for line-centered icon glyphs. */
+wui_tk_status wui_tk_scene_add_text_run_px_aligned(
+    wui_tk_scene *scene, wui_tk_rect2i bounds, wui_tk_str utf8,
+    const wui_tk_scene_text_style *style, float center_y_offset_px);
 
 /* Returns true when op is a pixel-space text run of scene. */
 bool wui_tk_scene_op_is_text_run_px(const wui_tk_scene_op *op);

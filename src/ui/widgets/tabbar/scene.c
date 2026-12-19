@@ -52,22 +52,23 @@ static bool tb_title(
     wui_tk_vec2i at,
     wui_tk_color color,
     const char *label,
-    int32_t max_w) {
+    int32_t max_w,
+    float y_off) {
     int32_t width = 0;
     int32_t ellipsis = 0;
     size_t len = wui_tk_ui_text_fit_ellipsis(font, wui_tk_cstr(label), max_w, &width, &ellipsis);
     if (len > 0u &&
-        !wui_tk_ui_text_draw(
+        !wui_tk_ui_text_draw_offset(
             font, scene, wui_tk_rect2i_make(at.x, at.y, width, font->line_h),
-            color, wui_tk_str_from(label, len))) {
+            color, wui_tk_str_from(label, len), y_off)) {
         return false;
     }
     if (ellipsis <= 0) {
         return true;
     }
-    return wui_tk_ui_text_draw(
+    return wui_tk_ui_text_draw_offset(
         font, scene, wui_tk_rect2i_make(at.x + width, at.y, ellipsis, font->line_h),
-        color, wui_tk_str_from("\xE2\x80\xA6", 3u));
+        color, wui_tk_str_from("\xE2\x80\xA6", 3u), y_off);
 }
 
 /* Records mark centered in box. */
@@ -78,14 +79,16 @@ static bool tb_mark(
     wui_tk_color color,
     wui_tk_str mark) {
     int32_t width = wui_tk_ui_text_width(font, mark);
-    return wui_tk_ui_text_draw(
+    float y_off = 0.0f;
+    int32_t y = wui_tk_ui_text_center_y_offset(font, box.y, box.height, false, &y_off);
+    return wui_tk_ui_text_draw_offset(
         font, scene,
         wui_tk_rect2i_make(
             box.x + (box.width - width) / 2,
-            wui_tk_ui_text_center_y(font, box.y, box.height, false),
+            y,
             width,
             font->line_h),
-        color, mark);
+        color, mark, y_off);
 }
 
 static float tb_open_fade(float open) {
@@ -197,9 +200,10 @@ bool wui_tk_tabbar_build_drag_scene(
     int32_t text_x = l.tab_pad;
     int32_t avail = close_box.x - l.close_gap - text_x;
     const char *label = tb_tab_text(tb, tabs[index].text);
-    if (!tb_title(scene, &fonts.bold,
-                  wui_tk_vec2i_make(text_x, wui_tk_ui_text_center_y(&fonts.bold, 0, r.height, false)),
-                  tb_text_color(tb, active), label, avail)) {
+    float drag_y_off = 0.0f;
+    int32_t drag_y = wui_tk_ui_text_center_y_offset(&fonts.bold, 0, r.height, false, &drag_y_off);
+    if (!tb_title(scene, &fonts.bold, wui_tk_vec2i_make(text_x, drag_y),
+                  tb_text_color(tb, active), label, avail, drag_y_off)) {
         goto fail;
     }
     if (!tb_mark(scene, &fonts.plain, close_box, tb_text_color(tb, close),
@@ -510,10 +514,15 @@ bool tb_scene_emit(
             txt_c = wui_tk_color_opacity(txt_c, fade);
         }
         const wui_tk_ui_font *title_font = tabs[i].active ? &fonts.bold : &fonts.plain;
-        int32_t title_y = wui_tk_ui_text_center_y(title_font, r.y, r.height, false);
-        if (title_y < r.y) title_y = r.y;
+        float title_y_off = 0.0f;
+        int32_t title_y = wui_tk_ui_text_center_y_offset(
+            title_font, r.y, r.height, false, &title_y_off);
+        if (title_y < r.y) {
+            title_y_off += (float)(title_y - r.y);
+            title_y = r.y;
+        }
         if (!tb_title(scene, title_font, wui_tk_vec2i_make(text_x, title_y),
-                      txt_c, label, avail)) {
+                      txt_c, label, avail, title_y_off)) {
             return false;
         }
 
@@ -585,15 +594,15 @@ bool tb_scene_emit(
                     if (bx + b_w > wui_tk_rect2i_end(r).x) {
                         bx = wui_tk_rect2i_end(r).x - b_w;
                     }
-                    wui_tk_rect2i br = wui_tk_rect2i_make(
-                        bx,
-                        wui_tk_ui_text_center_y(&fonts.plain, close_box.y, close_box.height, false),
-                        b_w,
-                        fonts.plain.line_h);
+                    float badge_y_off = 0.0f;
+                    int32_t badge_y = wui_tk_ui_text_center_y_offset(
+                        &fonts.plain, close_box.y, close_box.height, false, &badge_y_off);
+                    wui_tk_rect2i br = wui_tk_rect2i_make(bx, badge_y, b_w, fonts.plain.line_h);
                     wui_tk_color badge_c = badge_alpha < 1.0f
                         ? wui_tk_color_opacity(close_text, badge_alpha) : close_text;
-                    if (!wui_tk_ui_text_draw(
-                            &fonts.plain, scene, br, badge_c, wui_tk_str_from(badge, blen))) {
+                    if (!wui_tk_ui_text_draw_offset(
+                            &fonts.plain, scene, br, badge_c,
+                            wui_tk_str_from(badge, blen), badge_y_off)) {
                         return false;
                     }
                 }
@@ -763,10 +772,11 @@ bool tb_scene_emit(
         wui_tk_rect2i close_box = tb_close_box(r, l.close_w, l.close_h, l.close_pad);
         int32_t text_x = r.x + l.tab_pad;
         int32_t avail = close_box.x - l.close_gap - text_x;
-        if (!tb_title(scene, &fonts.bold,
-                      wui_tk_vec2i_make(
-                          text_x, wui_tk_ui_text_center_y(&fonts.bold, r.y, r.height, false)),
-                      active_text, label, avail)) {
+        float drag_title_y_off = 0.0f;
+        int32_t drag_title_y = wui_tk_ui_text_center_y_offset(
+            &fonts.bold, r.y, r.height, false, &drag_title_y_off);
+        if (!tb_title(scene, &fonts.bold, wui_tk_vec2i_make(text_x, drag_title_y),
+                      active_text, label, avail, drag_title_y_off)) {
             return false;
         }
 

@@ -239,21 +239,34 @@ static wui_tk_vec2i label_measure(
             wui_tk_sat_i32(lines * font.line_h + chrome.y)));
 }
 
+static wui_tk_rect2i line_rect_offset(
+    const wui_tk_label *label,
+    const wui_tk_ui_font *font,
+    wui_tk_rect2i content,
+    const wui_tk_label_line *line,
+    int32_t row,
+    float *acenter_y_offset) {
+    int32_t width = wui_tk_sat_i32((int64_t)line->width + line->ellipsis);
+    int32_t free_w = content.width > width ? content.width - width : 0;
+    int32_t dx = label->state.align == WUI_TK_LABEL_CENTER ? free_w / 2
+               : label->state.align == WUI_TK_LABEL_RIGHT  ? free_w : 0;
+    if (acenter_y_offset) {
+        *acenter_y_offset = 0.0f;
+    }
+    int32_t y = wui_tk_sat_i32((int64_t)content.y + (int64_t)row * font->line_h);
+    if (row == 0 && lines_for(label, font, content.width)->count == 1u) {
+        y = wui_tk_ui_text_center_y_offset(font, content.y, content.height, true, acenter_y_offset);
+    }
+    return wui_tk_rect2i_make(content.x + dx, y, width, font->line_h);
+}
+
 static wui_tk_rect2i line_rect(
     const wui_tk_label *label,
     const wui_tk_ui_font *font,
     wui_tk_rect2i content,
     const wui_tk_label_line *line,
     int32_t row) {
-    int32_t width = wui_tk_sat_i32((int64_t)line->width + line->ellipsis);
-    int32_t free_w = content.width > width ? content.width - width : 0;
-    int32_t dx = label->state.align == WUI_TK_LABEL_CENTER ? free_w / 2
-               : label->state.align == WUI_TK_LABEL_RIGHT  ? free_w : 0;
-    int32_t y = wui_tk_sat_i32((int64_t)content.y + (int64_t)row * font->line_h);
-    if (row == 0 && lines_for(label, font, content.width)->count == 1u) {
-        y = wui_tk_ui_text_center_y(font, content.y, content.height, true);
-    }
-    return wui_tk_rect2i_make(content.x + dx, y, width, font->line_h);
+    return line_rect_offset(label, font, content, line, row, NULL);
 }
 
 bool wui_tk_label_selection(const wui_tk_label *label, size_t *start, size_t *end) {
@@ -270,13 +283,14 @@ static void paint_span(
     wui_tk_rect2i rect,
     size_t start,
     size_t end,
-    wui_tk_color color) {
+    wui_tk_color color,
+    float y_off) {
     if (start >= end) {
         return;
     }
     wui_tk_str span = wui_tk_str_from(wui_tk_label_text(label) + start, end - start);
     rect.width = wui_tk_ui_text_width(font, span);
-    wui_tk_ui_text_draw(font, paint->scene, rect, color, span);
+    wui_tk_ui_text_draw_offset(font, paint->scene, rect, color, span, y_off);
 }
 
 static void paint_line(
@@ -285,7 +299,8 @@ static void paint_line(
     wui_tk_paint_context *paint,
     wui_tk_rect2i rect,
     const wui_tk_label_line *line,
-    wui_tk_color color) {
+    wui_tk_color color,
+    float y_off) {
     wui_tk_str text = wui_tk_str_from(wui_tk_label_text(label) + line->start, line->len);
     float opacity = wui_tk_css_effective_opacity(&label->widget.style);
     size_t lo = 0u, hi = 0u, end = line->start + line->len;
@@ -307,19 +322,20 @@ static void paint_line(
         wui_tk_color fg = (sel.has_flags & WUI_TK_CSS_HAS_TEXT_COLOR) != 0u
             ? wui_tk_color_opacity(sel.text_color, sel_opacity) : color;
         wui_tk_paint_rect(paint, selection, bg);
-        paint_span(label, font, paint, rect, line->start, lo, color);
-        paint_span(label, font, paint, selection, lo, hi, fg);
+        paint_span(label, font, paint, rect, line->start, lo, color, y_off);
+        paint_span(label, font, paint, selection, lo, hi, fg, y_off);
         rect.x += after;
-        paint_span(label, font, paint, rect, hi, end, color);
+        paint_span(label, font, paint, rect, hi, end, color, y_off);
         rect.x -= after;
     } else {
-        paint_span(label, font, paint, rect, line->start, end, color);
+        paint_span(label, font, paint, rect, line->start, end, color, y_off);
     }
     if (line->ellipsis > 0) {
         wui_tk_rect2i marker = rect;
         marker.x += line->width;
         marker.width = line->ellipsis;
-        wui_tk_ui_text_draw(font, paint->scene, marker, color, wui_tk_str_from("\xE2\x80\xA6", 3u));
+        wui_tk_ui_text_draw_offset(
+            font, paint->scene, marker, color, wui_tk_str_from("\xE2\x80\xA6", 3u), y_off);
     }
     if (label->state.link && rect.width > 0) {
         wui_tk_css_style link = label_link_part(label);
@@ -370,11 +386,12 @@ static void label_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint
     wui_tk_label_line line = {0};
     int32_t row = 0;
     while (next_line(&it, &line)) {
-        wui_tk_rect2i rect = line_rect(label, &font, content, &line, row++);
+        float y_off = 0.0f;
+        wui_tk_rect2i rect = line_rect_offset(label, &font, content, &line, row++, &y_off);
         if ((int64_t)rect.y + rect.height > (int64_t)content.y + content.height) {
             break;
         }
-        paint_line(label, &font, paint, rect, &line, color);
+        paint_line(label, &font, paint, rect, &line, color, y_off);
     }
     wui_tk_paint_pop_clip(paint);
     if (!wui_tk_widget_is_disabled(&label->widget) && wui_tk_widget_focus_visible(widget)) {

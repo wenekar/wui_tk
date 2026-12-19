@@ -1270,6 +1270,7 @@ static void scene_text_run(
         .size_px = info.size_px,
         .line_height_px = info.line_height_px,
         .wrap_width_px = info.wrap_width_px,
+        .center_y_offset_px = info.center_y_offset_px,
     };
     wui_tk_font_text_run_layout layout;
     wui_tk_status st = wui_tk_font_shape_text_run_px(fonts, &desc, info.text, &layout);

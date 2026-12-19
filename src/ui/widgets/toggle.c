@@ -228,14 +228,16 @@ static void toggle_paint(const wui_tk_widget *widget, wui_tk_paint_context *pain
     if (len == 0u) {
         return;
     }
-    int32_t y = wui_tk_ui_text_center_y(&font, content.y, content.height, true);
+    float y_off = 0.0f;
+    int32_t y = wui_tk_ui_text_center_y_offset(&font, content.y, content.height, true, &y_off);
     if (y < inner.y) {
+        y_off += (float)(y - inner.y);
         y = inner.y;
     }
-    wui_tk_ui_text_draw(
+    wui_tk_ui_text_draw_offset(
         &font, paint->scene,
         wui_tk_rect2i_make(origin.x, y, width, font.line_h),
-        fg, wui_tk_str_from(label, len));
+        fg, wui_tk_str_from(label, len), y_off);
 }
 
 static void toggle_sync_pseudo(wui_tk_toggle *toggle) {

@@ -424,7 +424,8 @@ static void row_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint) 
         row_font(l, &font_style_fb, &font_fb);
         font = &font_fb;
     }
-    int32_t text_y = wui_tk_ui_text_center_y(font, box.y, box.height, false);
+    float text_y_off = 0.0f;
+    int32_t text_y = wui_tk_ui_text_center_y_offset(font, box.y, box.height, false, &text_y_off);
     wui_tk_css_style label_fb;
     const wui_tk_css_style *label = cache_hit
         ? g_list_paint_cache.label0
@@ -446,14 +447,14 @@ static void row_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint) 
     wui_tk_rect2i label_box = wui_tk_rect2i_make(
         box.x + m->item_pad.left, text_y, label_w, font->line_h);
     if (label_len > 0u) {
-        wui_tk_ui_text_draw(
-            font, paint->scene, label_box, fg, wui_tk_str_from(it->label, label_len));
+        wui_tk_ui_text_draw_offset(
+            font, paint->scene, label_box, fg, wui_tk_str_from(it->label, label_len), text_y_off);
     }
     if (ellipsis_w > 0) {
         label_box.x += label_w;
         label_box.width = ellipsis_w;
-        wui_tk_ui_text_draw(
-            font, paint->scene, label_box, fg, wui_tk_str_from("\xE2\x80\xA6", 3u));
+        wui_tk_ui_text_draw_offset(
+            font, paint->scene, label_box, fg, wui_tk_str_from("\xE2\x80\xA6", 3u), text_y_off);
     }
     if (wui_tk_drop_indicator_active(&l->state.drop) && l->state.drop_into < 0) {
         wui_tk_rect2i vis = wui_tk_rect2i_intersect(drop_local(l, row), box);
@@ -482,13 +483,13 @@ static void row_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint) 
     } else {
         sc = wui_tk_widget_part_ref(&l->widget, parts->shortcut, pseudo, &sc_fb);
     }
-    wui_tk_ui_text_draw(
+    wui_tk_ui_text_draw_offset(
         font, paint->scene,
         wui_tk_rect2i_make(
             box.x + box.width - m->item_pad.right - shortcut_text_w,
             text_y, shortcut_text_w, font->line_h),
         (sc->has_flags & WUI_TK_CSS_HAS_TEXT_COLOR) != 0u ? sc->text_color : fg,
-        shortcut_s);
+        shortcut_s, text_y_off);
 }
 
 static void row_debug_parts(const wui_tk_widget *widget, wui_tk_debug_parts *out) {

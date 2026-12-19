@@ -1237,7 +1237,9 @@ static void input_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint
     }
     wui_tk_ui_font font = input_font(in);
     int32_t ch = font.line_h;
-    int32_t text_y = wui_tk_ui_text_center_y(&font, content.y, content.height, false);
+    float text_y_off = 0.0f;
+    int32_t text_y = wui_tk_ui_text_center_y_offset(
+        &font, content.y, content.height, false, &text_y_off);
     int64_t scroll = in->state.scroll_x;
     size_t lo = 0u, hi = 0u;
     sel_range(in, &lo, &hi);
@@ -1268,14 +1270,14 @@ static void input_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint
     }
     if (len > 0u) {
         wui_tk_str value = wui_tk_str_from(text, len);
-        wui_tk_ui_text_draw(
+        wui_tk_ui_text_draw_offset(
             &font, paint->scene,
             wui_tk_rect2i_make(
                 wui_tk_sat_i32((int64_t)content.x - scroll),
                 text_y,
                 wui_tk_sat_i32(scroll + wui_tk_ui_text_width(&font, value)),
                 ch),
-            fg, value);
+            fg, value, text_y_off);
     }
 
     if (wui_tk_widget_has_focus(widget) && in->state.preedit_len > 0u) {
@@ -1285,8 +1287,9 @@ static void input_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint
         int32_t pre_w = wui_tk_ui_text_width(&font, preedit);
         wui_tk_color sel_bg = part_color(widget, input_parts()->selection, true, (wui_tk_color){0});
         wui_tk_paint_rect(paint, wui_tk_rect2i_make(pre_x, text_y, pre_w, ch), sel_bg);
-        wui_tk_ui_text_draw(
-            &font, paint->scene, wui_tk_rect2i_make(pre_x, text_y, pre_w, ch), fg, preedit);
+        wui_tk_ui_text_draw_offset(
+            &font, paint->scene, wui_tk_rect2i_make(pre_x, text_y, pre_w, ch),
+            fg, preedit, text_y_off);
         int32_t ul_h = wui_tk_ctx_px(scale, 1);
         if (ul_h <= 0) {
             ul_h = 1;

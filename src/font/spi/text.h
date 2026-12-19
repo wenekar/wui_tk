@@ -134,6 +134,10 @@ typedef struct wui_tk_font_text_run_desc {
     float line_height_px;
     /* Wrap width; 0 or less disables wrapping. */
     float wrap_width_px;
+    /* Vertical residual (ideal unrounded line top minus the run's integer top) for single-line
+     * centered runs, so line-centered icon glyphs snap once to the box center instead of
+     * inheriting the line top's rounding error. */
+    float center_y_offset_px;
 } wui_tk_font_text_run_desc;
 
 /* Visible glyph of a laid-out pixel-space text run: the position of its bitmap in physical
