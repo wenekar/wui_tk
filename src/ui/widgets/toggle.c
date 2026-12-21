@@ -34,12 +34,28 @@ static wui_tk_grid_text_style toggle_text_style(const wui_tk_toggle *toggle) {
     return wui_tk_widget_text_style(&toggle->widget.style_scale);
 }
 
+static uint32_t color_luma255(wui_tk_color c) {
+    return ((uint32_t)c.r * 77u + (uint32_t)c.g * 150u + (uint32_t)c.b * 29u) >> 8;
+}
+
 static wui_tk_vec2i toggle_indicator_size(const wui_tk_toggle *toggle) {
     wui_tk_grid_text_style style = toggle_text_style(toggle);
     int32_t side = style.cell_h > 0 ? style.cell_h : WUI_TK_DEFAULT_CELL_H;
     if (toggle->state.kind == WUI_TK_TOGGLE_SWITCH) {
-        int32_t width = side + (style.advance > 0 ? style.advance : 1);
-        return wui_tk_vec2i_make(width, side);
+        int32_t cap = wui_tk_ctx_px(&toggle->widget.style_scale, 16);
+        if (cap > 0 && side > cap) {
+            side = cap;
+        }
+        int32_t extra = style.advance > 0 ? style.advance : 1;
+        int32_t min_extra = (side * 3) / 4;
+        if (extra < min_extra) {
+            extra = min_extra;
+        }
+        return wui_tk_vec2i_make(side + extra, side);
+    }
+    int32_t cap = wui_tk_ctx_px(&toggle->widget.style_scale, 15);
+    if (cap > 0 && side > cap) {
+        side = cap;
     }
     return wui_tk_vec2i_make(side, side);
 }
@@ -80,27 +96,71 @@ static void toggle_paint_checkbox(
     int32_t border,
     wui_tk_color fg) {
     const wui_tk_widget *widget = &toggle->widget;
-    wui_tk_color fill = (widget->style.has_flags & WUI_TK_CSS_HAS_BG_COLOR) != 0u
-        ? widget->style.bg_color : wui_tk_rgba(32u, 36u, 46u, 255u);
-    wui_tk_color edge = (widget->style.has_flags & WUI_TK_CSS_HAS_BORDER_COLOR) != 0u
-        ? widget->style.border_color : fg;
+    float opacity = wui_tk_css_effective_opacity(&widget->style);
+    bool dark_theme = color_luma255(fg) >= 120u;
+    int32_t stroke_w = border > 0 ? border : wui_tk_widget_hairline_width(widget);
+    int32_t default_r = wui_tk_ctx_px(&widget->style_scale, 3);
+    if (default_r < 1) {
+        default_r = 1;
+    }
     int32_t radius = wui_tk_css_resolve_int(
         widget->style.border_radius, 0.0f, 0.0f, &widget->style_scale, true);
     if (radius <= 0) {
-        radius = 3;
+        radius = default_r;
     }
-    wui_tk_paint_rounded_rect(paint, box, radius, fill);
-    wui_tk_paint_rect_stroke(paint, box, border > 0 ? border : wui_tk_widget_hairline_width(widget), edge);
+    /* Cap indicator rounding to 3 logical px even when the outer row sets a larger radius,
+       so checkboxes always stay distinct rounded squares rather than radio-like circles. */
+    if (radius > default_r) {
+        radius = default_r;
+    }
+    wui_tk_color edge = (widget->style.has_flags & WUI_TK_CSS_HAS_BORDER_COLOR) != 0u
+        ? wui_tk_color_opacity(widget->style.border_color, opacity)
+        : wui_tk_rgba(fg.r, fg.g, fg.b, (uint8_t)(((uint32_t)fg.a * 165u) / 255u));
+
     if (!toggle->state.checked) {
+        wui_tk_color fill = (widget->style.has_flags & WUI_TK_CSS_HAS_BG_COLOR) != 0u
+            ? wui_tk_color_opacity(widget->style.bg_color, opacity)
+            : wui_tk_color_opacity(
+                  dark_theme ? wui_tk_rgba(28u, 28u, 32u, 255u)
+                             : wui_tk_rgba(248u, 248u, 250u, 255u),
+                  opacity);
+        wui_tk_rect2i inner = wui_tk_rect2i_inset(box, stroke_w);
+        if (!wui_tk_rect2i_is_empty(inner)) {
+            wui_tk_paint_rounded_rect(
+                paint, inner, radius > stroke_w ? radius - stroke_w : 0, fill);
+        }
+        (void)wui_tk_scene_add_rounded_rect_stroke_px(
+            paint->scene, box, radius, stroke_w, edge);
         return;
     }
-    int32_t inset = box.width / 3;
-    if (inset < 1) {
-        inset = 1;
+
+    wui_tk_color accent = (widget->style.has_flags & WUI_TK_CSS_HAS_BORDER_COLOR) != 0u
+        ? edge
+        : wui_tk_color_opacity(wui_tk_rgba(20u, 115u, 230u, 255u), opacity);
+    wui_tk_paint_rounded_rect(paint, box, radius, accent);
+
+    wui_tk_color mark_color = color_luma255(accent) > 205u
+        ? wui_tk_rgba(17u, 17u, 27u, fg.a)
+        : wui_tk_rgba(255u, 255u, 255u, fg.a);
+    float bx = (float)box.x;
+    float by = (float)box.y;
+    float bs = (float)box.width;
+    wui_tk_vec2f check[3] = {
+        wui_tk_vec2f_make(bx + bs * 0.22f, by + bs * 0.52f),
+        wui_tk_vec2f_make(bx + bs * 0.42f, by + bs * 0.72f),
+        wui_tk_vec2f_make(bx + bs * 0.78f, by + bs * 0.28f),
+    };
+    wui_tk_scene_style check_style = {
+        .color = mark_color,
+        .blend = WUI_TK_BLEND_PREMUL,
+        .xform = wui_tk_xform_identity(),
+    };
+    float dpr = widget->style_scale.dpi_scale > 0.0f ? widget->style_scale.dpi_scale : 1.0f;
+    float check_w = dpr * 1.85f;
+    if (check_w < 1.5f) {
+        check_w = 1.5f;
     }
-    wui_tk_rect2i mark = wui_tk_rect2i_inset(box, inset);
-    wui_tk_paint_rounded_rect(
-        paint, mark, radius > inset ? radius - inset : 0, fg);
+    (void)wui_tk_scene_add_path_px(paint->scene, check, 3u, false, false, check_w, &check_style);
 }
 
 static void toggle_paint_radio(
@@ -110,13 +170,25 @@ static void toggle_paint_radio(
     int32_t border,
     wui_tk_color fg) {
     const wui_tk_widget *widget = &toggle->widget;
+    float opacity = wui_tk_css_effective_opacity(&widget->style);
+    bool dark_theme = color_luma255(fg) >= 120u;
+    int32_t stroke_w = border > 0 ? border : wui_tk_widget_hairline_width(widget);
     wui_tk_color fill = (widget->style.has_flags & WUI_TK_CSS_HAS_BG_COLOR) != 0u
-        ? widget->style.bg_color : wui_tk_rgba(32u, 36u, 46u, 255u);
+        ? wui_tk_color_opacity(widget->style.bg_color, opacity)
+        : wui_tk_color_opacity(
+              dark_theme ? wui_tk_rgba(28u, 28u, 32u, 255u)
+                         : wui_tk_rgba(248u, 248u, 250u, 255u),
+              opacity);
     wui_tk_color edge = (widget->style.has_flags & WUI_TK_CSS_HAS_BORDER_COLOR) != 0u
-        ? widget->style.border_color : fg;
+        ? wui_tk_color_opacity(widget->style.border_color, opacity)
+        : wui_tk_rgba(fg.r, fg.g, fg.b, (uint8_t)(((uint32_t)fg.a * 165u) / 255u));
     int32_t radius = box.height / 2;
-    wui_tk_paint_rounded_rect(paint, box, radius, fill);
-    wui_tk_paint_rect_stroke(paint, box, border > 0 ? border : wui_tk_widget_hairline_width(widget), edge);
+    wui_tk_rect2i inner = wui_tk_rect2i_inset(box, stroke_w);
+    if (!wui_tk_rect2i_is_empty(inner)) {
+        wui_tk_paint_rounded_rect(
+            paint, inner, radius > stroke_w ? radius - stroke_w : 0, fill);
+    }
+    (void)wui_tk_scene_add_rounded_rect_stroke_px(paint->scene, box, radius, stroke_w, edge);
     if (!toggle->state.checked) {
         return;
     }
@@ -136,34 +208,70 @@ static void toggle_paint_switch(
     wui_tk_color fg) {
     const wui_tk_widget *widget = &toggle->widget;
     bool on = toggle->state.checked;
-    wui_tk_color off = (widget->style.has_flags & WUI_TK_CSS_HAS_BG_COLOR) != 0u
-        ? widget->style.bg_color : wui_tk_rgba(58u, 64u, 78u, 255u);
+    float opacity = wui_tk_css_effective_opacity(&widget->style);
+    bool dark_theme = color_luma255(fg) >= 120u;
     wui_tk_color accent = (widget->style.has_flags & WUI_TK_CSS_HAS_BORDER_COLOR) != 0u
-        ? widget->style.border_color : wui_tk_rgba(76u, 141u, 255u, 255u);
+        ? wui_tk_color_opacity(widget->style.border_color, opacity)
+        : wui_tk_color_opacity(wui_tk_rgba(20u, 115u, 230u, 255u), opacity);
     int32_t radius = track.height / 2;
-    if (!on && (widget->style.has_flags & WUI_TK_CSS_HAS_BG_COLOR) != 0u) {
+    int32_t edge = wui_tk_widget_hairline_width(widget);
+    if (on) {
+        wui_tk_paint_rounded_rect(paint, track, radius, accent);
+    } else if ((widget->style.has_flags & WUI_TK_CSS_HAS_BG_COLOR) != 0u) {
         /* The CSS background also fills the row behind the label, so an
            outline keeps the off track visible against it. */
-        int32_t edge = wui_tk_widget_hairline_width(widget);
-        wui_tk_paint_rounded_rect(paint, track, radius, fg);
-        wui_tk_paint_rounded_rect(
-            paint, wui_tk_rect2i_inset(track, edge), radius > edge ? radius - edge : 0, off);
+        wui_tk_color off = wui_tk_color_opacity(widget->style.bg_color, opacity);
+        wui_tk_rect2i inner = wui_tk_rect2i_inset(track, edge);
+        if (!wui_tk_rect2i_is_empty(inner)) {
+            wui_tk_paint_rounded_rect(
+                paint, inner, radius > edge ? radius - edge : 0, off);
+        }
+        (void)wui_tk_scene_add_rounded_rect_stroke_px(paint->scene, track, radius, edge, fg);
     } else {
-        wui_tk_paint_rounded_rect(paint, track, radius, on ? accent : off);
+        wui_tk_color off_fill = wui_tk_color_opacity(
+            dark_theme ? wui_tk_rgba(44u, 44u, 48u, 255u)
+                       : wui_tk_rgba(214u, 216u, 222u, 255u),
+            opacity);
+        wui_tk_color off_stroke = wui_tk_color_opacity(
+            dark_theme ? wui_tk_rgba(86u, 86u, 92u, 255u)
+                       : wui_tk_rgba(142u, 146u, 155u, 255u),
+            opacity);
+        wui_tk_rect2i inner = wui_tk_rect2i_inset(track, edge);
+        if (!wui_tk_rect2i_is_empty(inner)) {
+            wui_tk_paint_rounded_rect(
+                paint, inner, radius > edge ? radius - edge : 0, off_fill);
+        }
+        (void)wui_tk_scene_add_rounded_rect_stroke_px(paint->scene, track, radius, edge, off_stroke);
     }
     if (track.height <= 0) {
         return;
     }
-    int32_t knob = track.height - 4;
+    int32_t pad = wui_tk_ctx_px(&widget->style_scale, 2);
+    if (pad < 1) {
+        pad = 1;
+    }
+    int32_t knob = track.height - 2 * pad;
     if (knob < 2) {
         knob = track.height;
+        pad = 0;
     }
     wui_tk_rect2i thumb = wui_tk_rect2i_make(
-        on ? track.x + track.width - knob - 2 : track.x + 2,
+        on ? track.x + track.width - knob - pad : track.x + pad,
         track.y + (track.height - knob) / 2,
         knob,
         knob);
-    wui_tk_paint_rounded_rect(paint, thumb, knob / 2, fg);
+    wui_tk_color knob_color;
+    if (on) {
+        knob_color = color_luma255(accent) > 205u
+            ? wui_tk_rgba(17u, 17u, 27u, fg.a)
+            : wui_tk_rgba(255u, 255u, 255u, fg.a);
+    } else {
+        knob_color = wui_tk_color_opacity(
+            dark_theme ? wui_tk_rgba(180u, 180u, 184u, 255u)
+                       : wui_tk_rgba(255u, 255u, 255u, 255u),
+            opacity);
+    }
+    wui_tk_paint_rounded_rect(paint, thumb, knob / 2, knob_color);
 }
 
 static void toggle_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint) {

@@ -185,35 +185,91 @@ static bool scene_has_rect_color(const wui_tk_scene *scene, uint32_t argb) {
     return false;
 }
 
-/* A stylesheet colors the box background and border distinctly from the text
- * color; the checked mark (or radio dot) must paint in the text color, never
- * in the background color, so it stays visible. */
-static void checked_mark_color_test(wui_tk_toggle_kind kind) {
+/* Returns true when a scene rounded-rect stroke op paints with the given 0xAARRGGBB color. */
+static bool scene_has_rounded_stroke_color(const wui_tk_scene *scene, uint32_t argb) {
+    for (uint32_t i = 0; i < scene->op_count; i++) {
+        const wui_tk_scene_op *op = &scene->ops[i];
+        if (op->kind == WUI_TK_OP_RECT && op->stroke_width > 0.0f &&
+            op->corner_radii[0] > 0.0f &&
+            wui_tk_color_to_argb32(op->color0) == argb) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Returns true when a scene 3-point checkmark path op paints with the given 0xAARRGGBB color. */
+static bool scene_has_check_path_color(const wui_tk_scene *scene, uint32_t argb) {
+    for (uint32_t i = 0; i < scene->op_count; i++) {
+        const wui_tk_scene_op *op = &scene->ops[i];
+        if (op->kind == WUI_TK_OP_PATH && op->data_count == 3u &&
+            wui_tk_color_to_argb32(op->color0) == argb) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* An unchecked checkbox draws a rounded outline over its fill; when checked it fills
+ * solidly with the accent/border color and paints a contrasting 3-point checkmark path. */
+static void checkbox_mark_color_test(void) {
     struct fixture f;
-    show(&f, kind);
+    show(&f, WUI_TK_TOGGLE_CHECKBOX);
     wui_tk_css_sheet sheet = {0};
     assert(wui_tk_css_parse(&sheet, WUI_TK_LIT(
-        ".checkbox { background: #101010; border-color: #808080; color: #00ccff; }"
+        ".checkbox { background: #101010; border-color: #808080; color: #00ccff; }")) ==
+        WUI_TK_OK);
+    wui_tk_surface_set_sheet(&f.surface, &sheet);
+    wui_tk_scene scene = {0};
+    assert(wui_tk_surface_build_scene(&f.surface, &scene) == WUI_TK_OK);
+    assert(scene_has_rect_color(&scene, 0xFF101010u));           /* unchecked fill */
+    assert(scene_has_rounded_stroke_color(&scene, 0xFF808080u)); /* rounded outline */
+    assert(!scene_has_check_path_color(&scene, 0xFFFFFFFFu));
+
+    wui_tk_toggle_set_checked(&f.toggle, true);
+    assert(wui_tk_surface_build_scene(&f.surface, &scene) == WUI_TK_OK);
+    assert(scene_has_rect_color(&scene, 0xFF808080u));           /* solid accent fill */
+    assert(scene_has_check_path_color(&scene, 0xFFFFFFFFu));     /* crisp white checkmark */
+    /* A large row border-radius must not turn the 15x15 checkbox box into a circle. */
+    wui_tk_css_sheet pill = {0};
+    assert(wui_tk_css_parse(&pill, WUI_TK_LIT(
+        ".checkbox { border-color: #1473E6; border-radius: 999px; }")) == WUI_TK_OK);
+    wui_tk_surface_set_sheet(&f.surface, &pill);
+    assert(wui_tk_surface_build_scene(&f.surface, &scene) == WUI_TK_OK);
+    bool checked_square = false;
+    for (uint32_t i = 0u; i < scene.op_count; i++) {
+        const wui_tk_scene_op *op = &scene.ops[i];
+        if (op->kind == WUI_TK_OP_RECT && wui_tk_color_to_argb32(op->color0) == 0xFF1473E6u) {
+            assert(op->corner_radii[0] <= 3.0f);
+            checked_square = true;
+        }
+    }
+    assert(checked_square);
+    wui_tk_css_sheet_clear(&pill);
+    wui_tk_scene_destroy(&scene);
+    teardown(&f);
+    wui_tk_css_sheet_clear(&sheet);
+}
+
+/* A radio button draws a circular rounded outline over its fill and paints its checked dot
+ * in the text color so it stays visible against the background. */
+static void radio_mark_color_test(void) {
+    struct fixture f;
+    show(&f, WUI_TK_TOGGLE_RADIO);
+    wui_tk_css_sheet sheet = {0};
+    assert(wui_tk_css_parse(&sheet, WUI_TK_LIT(
         ".radio { background: #101010; border-color: #808080; color: #00ccff; }")) ==
         WUI_TK_OK);
     wui_tk_surface_set_sheet(&f.surface, &sheet);
     wui_tk_toggle_set_checked(&f.toggle, true);
     wui_tk_scene scene = {0};
     assert(wui_tk_surface_build_scene(&f.surface, &scene) == WUI_TK_OK);
-    assert(scene_has_rect_color(&scene, 0xFF101010u)); /* box fill */
-    assert(scene_has_rect_color(&scene, 0xFF808080u)); /* box border */
-    assert(scene_has_rect_color(&scene, 0xFF00CCFFu)); /* mark = text color */
+    assert(scene_has_rect_color(&scene, 0xFF101010u));           /* inner circular fill */
+    assert(scene_has_rounded_stroke_color(&scene, 0xFF808080u)); /* circular border */
+    assert(scene_has_rect_color(&scene, 0xFF00CCFFu));           /* checked dot = text color */
     wui_tk_scene_destroy(&scene);
     teardown(&f);
     wui_tk_css_sheet_clear(&sheet);
-}
-
-static void checkbox_mark_color_test(void) {
-    checked_mark_color_test(WUI_TK_TOGGLE_CHECKBOX);
-}
-
-static void radio_mark_color_test(void) {
-    checked_mark_color_test(WUI_TK_TOGGLE_RADIO);
 }
 
 static void toggle_pointer_style_test(wui_tk_toggle_kind kind) {

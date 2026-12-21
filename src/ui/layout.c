@@ -477,12 +477,14 @@ static void place_flow_line(
         float content_cross = cross_size - margin_start(&child->margin, cross) -
                               margin_end(&child->margin, cross);
         float sz = child->size[cross];
-        if (axis_resizable(axis)) {
+        if (axis->kind != FLEX_FIXED && axis->kind != FLEX_PERCENT) {
+            /* Per CSS Flexbox, flex-shrink applies only on the main axis; an auto cross
+               size stretches regardless of flex-shrink: 0. */
             if (child_align(child->widget, (wui_tk_css_align)p.align) == WUI_TK_CSS_ALIGN_STRETCH) {
-                sz = fminf(content_cross, axis->max);
+                child->size[cross] = axis_stretch(axis, content_cross);
+            } else if (axis->shrink > 0.0f) {
+                child->size[cross] = fminf(axis->max, fmaxf(axis->min, fminf(sz, content_cross)));
             }
-            sz = fminf(axis->max, fmaxf(axis->min, fminf(sz, content_cross)));
-            child->size[cross] = sz;
         }
         total += child->size[main] + margin_start(&child->margin, main) +
                  margin_end(&child->margin, main);

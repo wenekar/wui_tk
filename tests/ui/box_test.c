@@ -809,9 +809,41 @@ static void stack_place_at_wrapping_label_test(void) {
     wui_tk_css_sheet_clear(&sheet);
 }
 
+static void cross_axis_stretch_ignores_flex_shrink_test(void) {
+    wui_tk_css_sheet sheet = {0};
+    assert(wui_tk_css_parse(&sheet, WUI_TK_LIT(
+        ".col { flex-direction: column; align-items: stretch; padding: 4px 10px; }"
+        ".bar { height: 3px; flex-shrink: 0; }"
+        ".fixed-bar { width: 40px; height: 3px; flex-shrink: 0; }")) == WUI_TK_OK);
+
+    wui_tk_box col = {0};
+    struct probe bar = {0}, fixed_bar = {0};
+    wui_tk_box_init(&col);
+    wui_tk_box_set_direction(&col, WUI_TK_BOX_COLUMN);
+    wui_tk_widget_set_style_identity(&col.widget, "col", NULL, NULL);
+    probe_init(&bar, "bar", wui_tk_vec2i_make(0, 3));
+    probe_init(&fixed_bar, "fixed-bar", wui_tk_vec2i_make(0, 3));
+    assert(wui_tk_widget_add_children(
+        &col.widget, (wui_tk_widget *[]){ &bar.widget, &fixed_bar.widget }, 2u));
+
+    wui_tk_surface surface = {0};
+    show(&surface, &col.widget, &sheet, wui_tk_vec2i_make(200, 60));
+
+    /* Auto-width child with flex-shrink: 0 stretches to inner width (200 - 20 = 180). */
+    assert(bar.widget.bounds.x == 10 && bar.widget.bounds.width == 180 && bar.widget.bounds.height == 3);
+    /* Explicit cross-axis width stays 40 even under align-items: stretch. */
+    assert(fixed_bar.widget.bounds.x == 10 && fixed_bar.widget.bounds.width == 40 &&
+           fixed_bar.widget.bounds.height == 3);
+
+    wui_tk_surface_destroy(&surface);
+    wui_tk_widget_destroy(&col.widget);
+    wui_tk_css_sheet_clear(&sheet);
+}
+
 int main(void) {
     stack_keeps_direction_test();
     stack_place_at_wrapping_label_test();
+    cross_axis_stretch_ignores_flex_shrink_test();
     percent_margin_and_limits_test();
     flex_wrap_test();
     weighted_flex_test();
