@@ -782,6 +782,7 @@ typedef struct wui_tk_paint_box_style {
     wui_tk_color bg_color;
     wui_tk_color border_color;
     int32_t border_width;
+    wui_tk_insets2i border_insets;
     int32_t radius;
     wui_tk_color shadow_color;
     wui_tk_vec2i shadow_offset;
@@ -1552,6 +1553,9 @@ WUI_TK_EXPORT wui_tk_widget *wui_tk_row_new(wui_tk_widget *parent);
 /* Creates a vertical box and appends it to parent. Pass NULL for a detached box.
  * Returns NULL on allocation failure or when parent rejects the child. */
 WUI_TK_EXPORT wui_tk_widget *wui_tk_column_new(wui_tk_widget *parent);
+/* Creates a stack box and appends it to parent. Pass NULL for a detached box.
+ * Returns NULL on allocation failure or when parent rejects the child. */
+WUI_TK_EXPORT wui_tk_widget *wui_tk_stack_new(wui_tk_widget *parent);
 /* Sets the layout direction of box and invalidates measurement when the direction changes.
  * Accepts NULL box as a no-op. */
 WUI_TK_EXPORT void wui_tk_box_set_direction(wui_tk_box *box, wui_tk_box_direction direction);

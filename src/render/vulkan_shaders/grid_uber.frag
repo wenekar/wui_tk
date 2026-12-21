@@ -20,7 +20,11 @@ layout(constant_id = 0) const uint uOutputSrgbEncode = 0u;
 layout(push_constant) uniform PushConstants {
     vec2 inv_viewport_size;
     uint channel;
-    uint pad;
+    uint rclip_count;
+    vec4 rclip0_rect;
+    vec4 rclip0_radii;
+    vec4 rclip1_rect;
+    vec4 rclip1_radii;
 } push;
 
 layout(set = 0, binding = 0) uniform sampler2D tex;
@@ -31,6 +35,9 @@ layout(location = 2) flat in vec4 in_color;
 layout(location = 3) flat in uvec4 in_meta;
 layout(location = 4) in vec2 in_local;
 layout(location = 5) flat in vec2 in_size;
+#if !defined(UBER_FAST_PREMUL) || UBER_FAST_PREMUL == 0
+layout(location = 6) in vec2 in_pos;
+#endif
 
 #if defined(DUAL_SRC_BLEND) && DUAL_SRC_BLEND != 0
 layout(location = 0, index = 0) out vec4 out_color;
@@ -104,6 +111,93 @@ int shape_circle_cov(float x, float y, float cx, float cy, float r)
 {
     return shape_corner_cov(x - cx, y - cy, r);
 }
+
+int shape_rrect_cov_eval(vec2 p, vec4 geom, float radius, uint stroke_u, vec2 local_p, vec2 box_size)
+{
+    vec2 d = p - clamp(p, geom.xy, geom.zw);
+    int outer_c = (d.x == 0.0 || d.y == 0.0) ? 255 : shape_corner_cov(d.x, d.y, radius);
+    if (stroke_u != 0u && outer_c > 0) {
+        float stroke = float(stroke_u);
+        if (local_p.x >= stroke && local_p.x < box_size.x - stroke &&
+            local_p.y >= stroke && local_p.y < box_size.y - stroke) {
+            float ir = radius - stroke;
+            int inner_c = (ir > 0.0)
+                ? ((d.x == 0.0 || d.y == 0.0) ? 255 : shape_corner_cov(d.x, d.y, ir))
+                : 255;
+            outer_c = max(outer_c - inner_c, 0);
+        }
+    }
+    return outer_c;
+}
+
+float image_corner_cov(vec2 local_pos, vec2 box_size, float radius)
+{
+    if (!(radius > 0.0))
+        return 1.0;
+    vec2 p = floor(local_pos);
+    vec2 first = vec2(radius);
+    vec2 last = box_size - vec2(radius + 1.0);
+    vec2 d = p - clamp(p, min(first, last), max(first, last));
+    return (d.x == 0.0 || d.y == 0.0)
+        ? 1.0
+        : float(shape_corner_cov(d.x, d.y, radius)) / 255.0;
+}
+
+#if !defined(UBER_FAST_PREMUL) || UBER_FAST_PREMUL == 0
+int shape_rrect_radii_cov(vec2 p, vec4 rect, vec4 radii)
+{
+    if (p.x < rect.x || p.x >= rect.x + rect.z ||
+        p.y < rect.y || p.y >= rect.y + rect.w)
+        return 0;
+    float x0 = rect.x;
+    float y0 = rect.y;
+    float x1 = rect.x + rect.z - 1.0;
+    float y1 = rect.y + rect.w - 1.0;
+    float tl = radii.x;
+    if (tl > 0.0) {
+        float cx = min(x0 + tl, x1 - tl);
+        float cy = min(y0 + tl, y1 - tl);
+        if (p.x < cx && p.y < cy)
+            return shape_corner_cov(p.x - cx, p.y - cy, tl);
+    }
+    float tr = radii.y;
+    if (tr > 0.0) {
+        float cx = max(x1 - tr, x0 + tr);
+        float cy = min(y0 + tr, y1 - tr);
+        if (p.x > cx && p.y < cy)
+            return shape_corner_cov(p.x - cx, p.y - cy, tr);
+    }
+    float br = radii.z;
+    if (br > 0.0) {
+        float cx = max(x1 - br, x0 + br);
+        float cy = max(y1 - br, y0 + br);
+        if (p.x > cx && p.y > cy)
+            return shape_corner_cov(p.x - cx, p.y - cy, br);
+    }
+    float bl = radii.w;
+    if (bl > 0.0) {
+        float cx = min(x0 + bl, x1 - bl);
+        float cy = max(y1 - bl, y0 + bl);
+        if (p.x < cx && p.y > cy)
+            return shape_corner_cov(p.x - cx, p.y - cy, bl);
+    }
+    return 255;
+}
+
+float eval_rclip(vec2 p)
+{
+    if (push.rclip_count == 0u)
+        return 1.0;
+    int c = shape_rrect_radii_cov(p, push.rclip0_rect, push.rclip0_radii);
+    if (c <= 0)
+        return 0.0;
+    if (push.rclip_count > 1u) {
+        int c2 = shape_rrect_radii_cov(p, push.rclip1_rect, push.rclip1_radii);
+        c = (c * c2 + 127) / 255;
+    }
+    return float(c) / 255.0;
+}
+#endif
 
 #if !defined(UBER_FAST_PREMUL) || UBER_FAST_PREMUL == 0
 float shape_phi(float z)
@@ -221,24 +315,28 @@ vec4 image_sample(vec2 uv, bool linear, vec4 uv_rect)
     return mix(top, bottom, f.y);
 }
 
-void emit_blended(vec4 src, uint blend)
+void emit_blended(vec4 src, uint blend, float rclip_cov)
 {
 #if defined(DUAL_SRC_BLEND) && DUAL_SRC_BLEND != 0
     if (blend == BLEND_NONE) {
-        out_color = src;
-        out_mask = vec4(1.0);
+        out_color = src * rclip_cov;
+        out_mask = vec4(rclip_cov);
     } else if (blend == BLEND_ADDITIVE) {
-        out_color = src;
+        out_color = src * rclip_cov;
         out_mask = vec4(0.0);
     } else if (blend == BLEND_MULTIPLY) {
-        out_color = vec4(0.0, 0.0, 0.0, src.a);
-        out_mask = vec4(vec3(1.0) - src.rgb, src.a);
+        out_color = vec4(0.0, 0.0, 0.0, src.a * rclip_cov);
+        out_mask = vec4((vec3(1.0) - src.rgb) * rclip_cov, src.a * rclip_cov);
     } else {
-        out_color = src;
-        out_mask = vec4(src.a);
+        out_color = src * rclip_cov;
+        out_mask = vec4(src.a * rclip_cov);
     }
 #else
-    out_color = src;
+    if (blend == BLEND_MULTIPLY) {
+        out_color = mix(vec4(1.0, 1.0, 1.0, 0.0), src, rclip_cov);
+    } else {
+        out_color = src * rclip_cov;
+    }
 #endif
 }
 
@@ -267,10 +365,7 @@ void main()
         float radius = uintBitsToFloat(in_meta.w);
         float cov;
         if (mode == MODE_SHAPE_RRECT) {
-            vec2 d = p - clamp(p, in_geom.xy, in_geom.zw);
-            cov = (d.x == 0.0 || d.y == 0.0)
-                ? 1.0
-                : float(shape_corner_cov(d.x, d.y, radius)) / 255.0;
+            cov = float(shape_rrect_cov_eval(p, in_geom, radius, in_meta.z, floor(in_local), in_size)) / 255.0;
         } else {
             cov = float(shape_circle_cov(p.x, p.y, in_geom.x, in_geom.y, radius)) / 255.0;
         }
@@ -282,8 +377,11 @@ void main()
     }
 
     if (mode == MODE_IMAGE || mode == MODE_IMAGE_LINEAR) {
+        float cov = image_corner_cov(in_local, in_size, uintBitsToFloat(in_meta.z));
+        if (cov <= 0.0)
+            discard;
         vec4 t = image_sample(in_uv, mode == MODE_IMAGE_LINEAR, in_geom);
-        float a = t.a * in_color.a;
+        float a = t.a * in_color.a * cov;
         if (a <= 0.0)
             discard;
         vec3 rgb;
@@ -291,7 +389,7 @@ void main()
             vec3 straight = (t.rgb / max(t.a, 1e-6)) * in_color.rgb;
             rgb = maybe_srgb_encode(straight) * a;
         } else {
-            rgb = t.rgb * in_color.rgb * in_color.a;
+            rgb = t.rgb * in_color.rgb * (in_color.a * cov);
         }
         out_color = vec4(rgb, a);
         return;
@@ -332,9 +430,13 @@ void main()
         return;
     }
 
+    float rclip_cov = eval_rclip(floor(in_pos));
+    if (rclip_cov <= 0.0)
+        discard;
+
     if (mode == MODE_SOLID || mode == MODE_TRIANGLE) {
         float dim = (blend == BLEND_NONE) ? 1.0 : in_color.a;
-        emit_blended(vec4(maybe_srgb_encode(in_color.rgb) * dim, in_color.a), blend);
+        emit_blended(vec4(maybe_srgb_encode(in_color.rgb) * dim, in_color.a), blend, rclip_cov);
         return;
     }
 
@@ -354,7 +456,7 @@ void main()
         if (blend != BLEND_NONE && g.a <= 0.0)
             discard;
         float dim = (blend == BLEND_NONE) ? 1.0 : g.a;
-        emit_blended(vec4(maybe_srgb_encode(g.rgb) * dim, g.a), blend);
+        emit_blended(vec4(maybe_srgb_encode(g.rgb) * dim, g.a), blend, rclip_cov);
         return;
     }
 
@@ -375,24 +477,14 @@ void main()
         if (blend != BLEND_NONE && a <= 0.0)
             discard;
         float dim = (blend == BLEND_NONE) ? 1.0 : a;
-        emit_blended(vec4(maybe_srgb_encode(in_color.rgb) * dim, a), blend);
+        emit_blended(vec4(maybe_srgb_encode(in_color.rgb) * dim, a), blend, rclip_cov);
         return;
     }
 
     if (mode == MODE_GPU_IMAGE || mode == MODE_GPU_IMAGE_LINEAR) {
-        float cov = 1.0;
-        float radius = uintBitsToFloat(in_meta.z);
-        if (radius > 0.0) {
-            vec2 p = floor(in_local);
-            vec2 first = vec2(radius);
-            vec2 last = in_size - vec2(radius + 1.0);
-            vec2 d = p - clamp(p, min(first, last), max(first, last));
-            cov = (d.x == 0.0 || d.y == 0.0)
-                ? 1.0
-                : float(shape_corner_cov(d.x, d.y, radius)) / 255.0;
-            if (cov <= 0.0)
-                discard;
-        }
+        float cov = image_corner_cov(in_local, in_size, uintBitsToFloat(in_meta.z));
+        if (cov <= 0.0)
+            discard;
         ivec2 tex_sz = max(textureSize(tex, 0), ivec2(1));
         vec2 tex_sz_f = vec2(tex_sz);
         ivec2 lo = clamp(ivec2(floor(in_geom.xy * tex_sz_f)), ivec2(0), tex_sz - ivec2(1));
@@ -413,7 +505,7 @@ void main()
             discard;
         vec3 rgb = maybe_srgb_encode(t.rgb * in_color.rgb);
         float dim_a = (blend == BLEND_NONE) ? 1.0 : a;
-        emit_blended(vec4(rgb * dim_a, a), blend);
+        emit_blended(vec4(rgb * dim_a, a), blend, rclip_cov);
         return;
     }
 
@@ -422,10 +514,7 @@ void main()
         float radius = uintBitsToFloat(in_meta.w);
         float cov;
         if (mode == MODE_SHAPE_RRECT) {
-            vec2 d = p - clamp(p, in_geom.xy, in_geom.zw);
-            cov = (d.x == 0.0 || d.y == 0.0)
-                ? 1.0
-                : float(shape_corner_cov(d.x, d.y, radius)) / 255.0;
+            cov = float(shape_rrect_cov_eval(p, in_geom, radius, in_meta.z, floor(in_local), in_size)) / 255.0;
         } else if (mode == MODE_SHAPE_CIRCLE) {
             cov = float(shape_circle_cov(p.x, p.y, in_geom.x, in_geom.y, radius)) / 255.0;
         } else {
@@ -434,25 +523,28 @@ void main()
         if (cov <= 0.0)
             discard;
         float a = in_color.a * cov;
-        emit_blended(vec4(maybe_srgb_encode(in_color.rgb) * a, a), blend);
+        emit_blended(vec4(maybe_srgb_encode(in_color.rgb) * a, a), blend, rclip_cov);
         return;
     }
 
     float dim = (blend == BLEND_NONE) ? 1.0 : in_color.a;
 
     if (mode == MODE_IMAGE || mode == MODE_IMAGE_LINEAR) {
+        float cov = image_corner_cov(in_local, in_size, uintBitsToFloat(in_meta.z));
+        if (cov <= 0.0)
+            discard;
         vec4 t = image_sample(in_uv, mode == MODE_IMAGE_LINEAR, in_geom);
-        float a = t.a * in_color.a;
+        float a = t.a * in_color.a * cov;
         if (a <= 0.0)
             discard;
         vec3 rgb;
         if (uOutputSrgbEncode != 0u) {
             vec3 straight = (t.rgb / max(t.a, 1e-6)) * in_color.rgb;
-            rgb = maybe_srgb_encode(straight) * (t.a * dim);
+            rgb = maybe_srgb_encode(straight) * (t.a * dim * cov);
         } else {
-            rgb = t.rgb * in_color.rgb * dim;
+            rgb = t.rgb * in_color.rgb * (dim * cov);
         }
-        emit_blended(vec4(rgb, a), blend);
+        emit_blended(vec4(rgb, a), blend, rclip_cov);
         return;
     }
 
@@ -468,7 +560,7 @@ void main()
         } else {
             rgb = t.rgb * dim;
         }
-        emit_blended(vec4(rgb, a), blend);
+        emit_blended(vec4(rgb, a), blend, rclip_cov);
         return;
     }
 
@@ -476,20 +568,20 @@ void main()
         float a = in_color.a * t.a;
         if (a <= 0.0)
             discard;
-        emit_blended(vec4(maybe_srgb_encode(in_color.rgb) * a, a), blend);
+        emit_blended(vec4(maybe_srgb_encode(in_color.rgb) * a, a), blend, rclip_cov);
         return;
     }
 
     /* MODE_SUBPX: per-channel LCD coverage. */
     vec3 fg_rgb = maybe_srgb_encode(in_color.rgb);
 #if defined(DUAL_SRC_BLEND) && DUAL_SRC_BLEND != 0
-    vec3 mask_rgb = in_color.a * t.rgb;
+    vec3 mask_rgb = in_color.a * rclip_cov * t.rgb;
     if (max(mask_rgb.r, max(mask_rgb.g, mask_rgb.b)) <= 0.0)
         discard;
     out_color = vec4(fg_rgb * mask_rgb, 0.0);
     out_mask = vec4(mask_rgb, 0.0);
 #else
-    float a = in_color.a * t[push.channel];
+    float a = in_color.a * rclip_cov * t[push.channel];
     if (a <= 0.0)
         discard;
     out_color = vec4(fg_rgb * a, a);

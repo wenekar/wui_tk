@@ -502,6 +502,78 @@ static void layout_only_widget_measure_test(void) {
     wui_tk_widget_destroy(&parent);
 }
 
+static void hidden_widget_invalidation_skips_frame_request_test(void) {
+    wui_tk_widget root = {0}, branch = {0}, leaf = {0};
+    wui_tk_widget_init(&root, NULL, NULL);
+    wui_tk_widget_init(&branch, NULL, NULL);
+    wui_tk_widget_init(&leaf, NULL, NULL);
+    assert(wui_tk_widget_add_child(&root, &branch));
+    assert(wui_tk_widget_add_child(&branch, &leaf));
+
+    wui_tk_surface surface = {0};
+    wui_tk_surface_init(&surface, NULL, NULL);
+    assert(wui_tk_surface_set_root(&surface, &root));
+    wui_tk_widget_set_hidden(&branch, true);
+    wui_tk_surface_prepare(&surface);
+    wui_tk_surface_take_frame_request(&surface);
+
+    /* Invalidating a hidden subtree must not wake the host loop. */
+    wui_tk_widget_invalidate(&leaf);
+    wui_tk_widget_invalidate(&branch);
+    assert(!wui_tk_surface_frame_pending(&surface));
+
+    /* Showing the branch requests a frame and restores visible invalidation. */
+    wui_tk_widget_set_hidden(&branch, false);
+    assert(wui_tk_surface_frame_pending(&surface));
+    wui_tk_surface_take_frame_request(&surface);
+    wui_tk_widget_invalidate(&leaf);
+    assert(wui_tk_surface_frame_pending(&surface));
+
+    /* Hiding a visible root still schedules one frame so the host clears it. */
+    wui_tk_surface_take_frame_request(&surface);
+    wui_tk_widget_set_hidden(&root, true);
+    assert(wui_tk_surface_frame_pending(&surface));
+
+    wui_tk_surface_destroy(&surface);
+    wui_tk_widget_destroy(&root);
+}
+
+static void set_class_unchanged_is_noop_test(void) {
+    wui_tk_css_sheet sheet = {0};
+    assert(wui_tk_css_parse(&sheet, WUI_TK_LIT(
+        ".alpha { width: 40px; } .beta { height: 20px; }")) == WUI_TK_OK);
+
+    wui_tk_widget root = {0};
+    wui_tk_widget_init(&root, NULL, NULL);
+    wui_tk_surface surface = {0};
+    wui_tk_surface_init(&surface, NULL, NULL);
+    wui_tk_surface_set_sheet(&surface, &sheet);
+    assert(wui_tk_surface_set_root(&surface, &root));
+
+    assert(wui_tk_widget_set_class(&root, "alpha beta") == WUI_TK_OK);
+    wui_tk_surface_prepare(&surface);
+    wui_tk_surface_take_frame_request(&surface);
+    assert(wui_tk_widget_is_style_current(&root));
+
+    /* Reapplying the identical class list must neither dirty style nor request a frame. */
+    assert(wui_tk_widget_set_class(&root, "alpha beta") == WUI_TK_OK);
+    assert(wui_tk_widget_is_style_current(&root));
+    assert(!wui_tk_surface_frame_pending(&surface));
+
+    /* Clearing twice also stays a no-op on the second call. */
+    assert(wui_tk_widget_set_class(&root, NULL) == WUI_TK_OK);
+    wui_tk_surface_prepare(&surface);
+    wui_tk_surface_take_frame_request(&surface);
+    assert(wui_tk_widget_set_class(&root, NULL) == WUI_TK_OK);
+    assert(wui_tk_widget_set_class(&root, "") == WUI_TK_OK);
+    assert(wui_tk_widget_is_style_current(&root));
+    assert(!wui_tk_surface_frame_pending(&surface));
+
+    wui_tk_surface_destroy(&surface);
+    wui_tk_widget_destroy(&root);
+    wui_tk_css_sheet_clear(&sheet);
+}
+
 int main(void) {
     widget_lifecycle_test();
     context_clock_test();
@@ -514,6 +586,8 @@ int main(void) {
     paint_invalidation_asks_for_a_frame_test();
     add_children_test();
     layout_only_widget_measure_test();
+    hidden_widget_invalidation_skips_frame_request_test();
+    set_class_unchanged_is_noop_test();
     wui_tk_ui_shutdown();
     return 0;
 }

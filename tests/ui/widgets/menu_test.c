@@ -460,6 +460,139 @@ static void menu_show_desc_test(void) {
     teardown(&f);
 }
 
+struct escape_probe {
+    struct fixture *f;
+    int count;
+    int32_t last_dir;
+};
+
+static void on_menu_escape(wui_tk_menu *menu, int32_t direction, void *userdata) {
+    (void)menu;
+    struct escape_probe *p = (struct escape_probe *)userdata;
+    p->count++;
+    p->last_dir = direction;
+}
+
+static void horizontal_escape_test(void) {
+    struct fixture f;
+    setup(&f, NULL);
+    struct escape_probe probe = { .f = &f, .count = 0, .last_dir = 0 };
+
+    assert(wui_tk_menu_show(
+        &f.layer,
+        &(wui_tk_menu_desc){
+            .pos = { .x = 20, .y = 20 },
+            .items = ITEMS,
+            .count = N_ITEMS,
+            .on_action = on_action,
+            .on_submenu = on_submenu,
+            .on_escape = on_menu_escape,
+            .userdata = &f,
+        }));
+    wui_tk_menu_set_escape_handler(&f.menu, on_menu_escape, &probe);
+    wui_tk_surface_prepare(&f.surface);
+
+    /* Left at root depth escapes with -1. */
+    key(&f, WUI_TK_UI_KEY_LEFT);
+    assert(probe.count == 1 && probe.last_dir == -1);
+
+    /* Right on non-submenu item at root depth escapes with +1. */
+    key(&f, WUI_TK_UI_KEY_DOWN); /* Copy */
+    key(&f, WUI_TK_UI_KEY_RIGHT);
+    assert(probe.count == 2 && probe.last_dir == 1);
+
+    /* Right on submenu item opens submenu instead of escaping. */
+    key(&f, WUI_TK_UI_KEY_DOWN); /* Theme (submenu) */
+    key(&f, WUI_TK_UI_KEY_RIGHT);
+    assert(wui_tk_menu_level_count(&f.menu) == 2);
+    assert(probe.count == 2);
+
+    /* Left inside submenu pops submenu instead of escaping. */
+    key(&f, WUI_TK_UI_KEY_LEFT);
+    assert(wui_tk_menu_level_count(&f.menu) == 1);
+    assert(probe.count == 2);
+
+    /* Right on non-submenu leaf inside submenu escapes with +1. */
+    key(&f, WUI_TK_UI_KEY_RIGHT);
+    assert(wui_tk_menu_level_count(&f.menu) == 2);
+    key(&f, WUI_TK_UI_KEY_RIGHT);
+    assert(probe.count == 3 && probe.last_dir == 1);
+
+    /* Re-showing without on_escape clears any prior escape handler. */
+    assert(wui_tk_menu_show(
+        &f.layer,
+        &(wui_tk_menu_desc){
+            .pos = { .x = 20, .y = 20 },
+            .items = ITEMS,
+            .count = N_ITEMS,
+            .on_action = on_action,
+            .userdata = &f,
+        }));
+    wui_tk_surface_prepare(&f.surface);
+    key(&f, WUI_TK_UI_KEY_LEFT);
+    assert(probe.count == 3);
+
+    teardown(&f);
+}
+
+static void dispatch_utf8_text(struct fixture *f, const char *utf8) {
+    wui_tk_ui_event ev = wui_tk_ui_event_text(utf8, strlen(utf8), 0);
+    wui_tk_surface_dispatch(&f->surface, &ev);
+    wui_tk_surface_prepare(&f->surface);
+}
+
+static void utf8_turkish_mnemonic_test(void) {
+    static const wui_tk_menu_item TR_ITEMS[] = {
+        { .label = "&I\xC5\x9F\xC4\xB1k", .action = 1 },            /* &Işık */
+        { .label = "&\xC4\xB0\xC3\xA7" "e Aktar", .action = 2 },    /* &İçe Aktar */
+        { .label = "&\xC3\x96nizleme", .action = 3 },               /* &Önizleme */
+        { .label = "&\xC3\x9Cst", .action = 4 },                    /* &Üst */
+        { .label = "&\xC3\x87\xC4\xB1k\xC4\xB1\xC5\x9F", .action = 5 }, /* &Çıkış */
+        { .label = "&\xC5\x9E" "ablon", .action = 6 },              /* &Şablon */
+    };
+    const int n_tr = (int)(sizeof(TR_ITEMS) / sizeof(TR_ITEMS[0]));
+    struct fixture f;
+    setup(&f, NULL);
+
+    /* Dotted lowercase 'i' prefers '&İçe Aktar' over '&Işık'. */
+    open_menu(&f, TR_ITEMS, n_tr);
+    dispatch_utf8_text(&f, "i");
+    assert(f.activated == 2);
+
+    /* Dotless lowercase 'ı' matches '&Işık'. */
+    open_menu(&f, TR_ITEMS, n_tr);
+    dispatch_utf8_text(&f, "\xC4\xB1");
+    assert(f.activated == 1);
+
+    /* 'ö', 'ü', 'ç', 'ş' match uppercase Turkish mnemonics. */
+    open_menu(&f, TR_ITEMS, n_tr);
+    dispatch_utf8_text(&f, "\xC3\xB6");
+    assert(f.activated == 3);
+
+    open_menu(&f, TR_ITEMS, n_tr);
+    dispatch_utf8_text(&f, "\xC3\xBC");
+    assert(f.activated == 4);
+
+    open_menu(&f, TR_ITEMS, n_tr);
+    dispatch_utf8_text(&f, "\xC3\xA7");
+    assert(f.activated == 5);
+
+    open_menu(&f, TR_ITEMS, n_tr);
+    dispatch_utf8_text(&f, "\xC5\x9F");
+    assert(f.activated == 6);
+
+    /* English menu still matches 'i' -> '&Import' via general fallback, and skips '&&'. */
+    static const wui_tk_menu_item EN_ITEMS[] = {
+        { .label = "Save && &Import", .action = 42 },
+        { .label = "&Export", .action = 43 },
+    };
+    open_menu(&f, EN_ITEMS, 2);
+    dispatch_utf8_text(&f, "i");
+    assert(f.activated == 42);
+
+    teardown(&f);
+}
+
 int main(void) {
     close_handler_can_close_again_test();
     closed_menu_does_nothing_test();
@@ -473,6 +606,8 @@ int main(void) {
     open_menu_keeps_its_geometry_test();
     panel_decoration_test();
     menu_show_desc_test();
+    horizontal_escape_test();
+    utf8_turkish_mnemonic_test();
     wui_tk_ui_shutdown();
     puts("PASS: menu tests");
     return 0;

@@ -51,9 +51,9 @@ static wui_tk_vec2i spinner_measure(
     const wui_tk_css_scale_ctx *scale = &widget->style_scale;
     wui_tk_insets2i pad = wui_tk_css_ctx_insets(scale, style->padding, 0);
     wui_tk_vec2i extent = wui_tk_insets2i_extent(pad);
-    int32_t border = wui_tk_widget_border_width(widget);
-    int64_t chrome_x = (int64_t)extent.x + 2 * (int64_t)border;
-    int64_t chrome_y = (int64_t)extent.y + 2 * (int64_t)border;
+    wui_tk_vec2i border = wui_tk_insets2i_extent(wui_tk_widget_border_insets(widget));
+    int64_t chrome_x = (int64_t)extent.x + border.x;
+    int64_t chrome_y = (int64_t)extent.y + border.y;
 
     bool has_w = spinner_definite_size(style->width, constraints.max.x);
     bool has_h = spinner_definite_size(style->height, constraints.max.y);

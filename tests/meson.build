@@ -656,6 +656,7 @@ ui_unit_tests = [
     ['wui_tk_ui_text_font_alloc', 'ui/text_font_alloc_test.c'],
     ['wui_tk_ui_widget', 'ui/widget_test.c'],
     ['wui_tk_ui_box', 'ui/box_test.c'],
+    ['wui_tk_ui_stack', 'ui/stack_test.c'],
     ['wui_tk_ui_focus', 'ui/focus_test.c'],
     ['wui_tk_ui_dispatch', 'ui/dispatch_test.c'],
     ['wui_tk_ui_surface', 'ui/surface_test.c'],

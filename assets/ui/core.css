@@ -74,8 +74,8 @@
 .context-menu { background: var(--surface); border-color: var(--border); border-radius: var(--menu-radius); box-shadow: var(--menu-shadow); }
 .menu-item { color: var(--fg); }
 .menu-item:hover { background: var(--menu-hover-bg); color: var(--menu-hover-fg); }
-.menu-item.disabled { color: var(--disabled-fg); cursor: default; }
-.menu-item:disabled { color: var(--disabled-fg); cursor: default; }
+.menu-item.disabled { background: transparent; color: var(--disabled-fg); cursor: default; }
+.menu-item:disabled { background: transparent; color: var(--disabled-fg); cursor: default; }
 .menu-item:checked { color: var(--fg); }
 .menu-item.submenu { color: var(--fg); }
 .menu-label:disabled { cursor: default; }
@@ -86,7 +86,7 @@
 .menu-list .menu-item { min-height: 1.25em; padding: 0.15em 0.8em; gap: 2ch; border-radius: 4px; }
 .menu-list .menu-item:focus { background: var(--menu-hover-bg); color: var(--control-hover-fg); }
 .menu-list .menu-item:active { background: var(--control-active-bg); color: var(--control-hover-fg); }
-.menu-list .menu-item:disabled { color: var(--disabled-fg); cursor: default; }
+.menu-list .menu-item:disabled { background: transparent; color: var(--disabled-fg); cursor: default; }
 .menu-list .menu-shortcut { color: var(--muted); }
 .menu-list .menu-separator { height: 1px; margin: 4px 6px; background: var(--border); }
 .text-input { background: var(--surface); border-color: var(--border); border-width: 1px; border-radius: 4px; padding: 2px 1ch; min-width: 20ch; cursor: text; }

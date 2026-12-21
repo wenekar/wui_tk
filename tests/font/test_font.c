@@ -1509,6 +1509,52 @@ static void test_word_shape_cache_hit_invalidation_and_filter(void) {
     wui_tk_font_system_destroy(sys);
 }
 
+static void test_icon_font_forces_grayscale_aa(void) {
+    bool is_inter = false;
+    const char *reg_path = inter_regular_path(&is_inter);
+    if (!reg_path) {
+        return;
+    }
+
+    wui_tk_font_system *sys = wui_tk_font_system_create(NULL);
+    assert(sys != NULL);
+    wui_tk_font_set_aa_mode(sys, WUI_TK_FONT_AA_RGB);
+
+    assert(wui_tk_font_add_file(
+        sys, WUI_TK_FONT_REGULAR, wui_tk_cstr(reg_path), NULL, NULL) == WUI_TK_OK);
+    assert(wui_tk_font_add_file(
+        sys, WUI_TK_FONT_ICON, wui_tk_cstr(reg_path), NULL, NULL) == WUI_TK_OK);
+
+    wui_tk_font_source_desc centered = {0};
+    centered.flags = WUI_TK_FONT_SOURCE_CENTER_ON_LINE;
+    assert(wui_tk_font_add_file(
+        sys, WUI_TK_FONT_BOLD, wui_tk_cstr(reg_path), &centered, NULL) == WUI_TK_OK);
+
+    wui_tk_shaped_glyph g_reg = {0}, g_icon = {0}, g_center = {0};
+    uint32_t n = 0u;
+    assert(wui_tk_font_shape_run(
+        sys, WUI_TK_FONT_REGULAR, 16.0f, wui_tk_vec2f_make(0.0f, 0.0f),
+        WUI_TK_LIT("A"), 0.0f, &g_reg, 1u, &n, NULL) == WUI_TK_OK && n == 1u);
+    assert((g_reg.flags & WUI_TK_GLYPH_VISIBLE) != 0u);
+#ifndef __APPLE__
+    assert((g_reg.flags & WUI_TK_GLYPH_SUBPX) != 0u);
+#endif
+
+    assert(wui_tk_font_shape_run(
+        sys, WUI_TK_FONT_ICON, 16.0f, wui_tk_vec2f_make(0.0f, 0.0f),
+        WUI_TK_LIT("A"), 0.0f, &g_icon, 1u, &n, NULL) == WUI_TK_OK && n == 1u);
+    assert((g_icon.flags & WUI_TK_GLYPH_VISIBLE) != 0u);
+    assert((g_icon.flags & WUI_TK_GLYPH_SUBPX) == 0u);
+
+    assert(wui_tk_font_shape_run(
+        sys, WUI_TK_FONT_BOLD, 16.0f, wui_tk_vec2f_make(0.0f, 0.0f),
+        WUI_TK_LIT("A"), 0.0f, &g_center, 1u, &n, NULL) == WUI_TK_OK && n == 1u);
+    assert((g_center.flags & WUI_TK_GLYPH_VISIBLE) != 0u);
+    assert((g_center.flags & WUI_TK_GLYPH_SUBPX) == 0u);
+
+    wui_tk_font_system_destroy(sys);
+}
+
 int main(void) {
     test_font5x7_zero_ttf_fallback();
     test_poisoned_empty_slices();
@@ -1523,6 +1569,7 @@ int main(void) {
     test_mmap_and_face_deduplication();
     test_measure_text_does_not_pack_atlas();
     test_word_shape_cache_hit_invalidation_and_filter();
+    test_icon_font_forces_grayscale_aa();
     test_glyph_intern_expand_and_epoch();
     test_cell_font_settings_and_size();
     test_cell_font_instance_cache_and_draw();

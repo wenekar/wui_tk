@@ -29,15 +29,15 @@ static wui_tk_vec2i progress_measure(
     int32_t cell_h = wui_tk_widget_cell_h(widget);
     wui_tk_insets2i pad = wui_tk_css_ctx_insets(&widget->style_scale, widget->style.padding, 0);
     wui_tk_vec2i extent = wui_tk_insets2i_extent(pad);
-    int32_t border = wui_tk_widget_border_width(widget);
+    wui_tk_vec2i border = wui_tk_insets2i_extent(wui_tk_widget_border_insets(widget));
     int32_t width = advance > 0 ? PROGRESS_CELLS * advance : 160;
     int32_t height = cell_h > 0 ? cell_h / 2 : PROGRESS_H;
     if (height < PROGRESS_H) {
         height = PROGRESS_H;
     }
     wui_tk_vec2i natural = wui_tk_vec2i_make(
-        width + extent.x + 2 * border,
-        height + extent.y + 2 * border);
+        width + extent.x + border.x,
+        height + extent.y + border.y);
     return wui_tk_constraints_clamp(constraints, natural);
 }
 

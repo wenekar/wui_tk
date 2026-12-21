@@ -234,11 +234,11 @@ static wui_tk_vec2i palette_measure(
     const wui_tk_widget *widget,
     wui_tk_constraints constraints) {
     wui_tk_cmd_palette *p = palette_of(widget);
-    int32_t border = wui_tk_widget_border_width(&p->widget);
+    wui_tk_vec2i border = wui_tk_insets2i_extent(wui_tk_widget_border_insets(&p->widget));
     int32_t width = panel_width(p, constraints.max.x);
-    int32_t inner = wui_tk_max_i32(0, width - 2 * border);
+    int32_t inner = wui_tk_max_i32(0, width - border.x);
     wui_tk_constraints child = { .max = wui_tk_vec2i_make(inner, constraints.max.y) };
-    int32_t height = 2 * border + separator_height(p) +
+    int32_t height = border.y + separator_height(p) +
                      wui_tk_widget_measure(&p->input.widget, child).y;
     if (!wui_tk_widget_is_hidden(&p->list.widget)) {
         height += wui_tk_widget_measure(&p->list.widget, child).y;
@@ -252,7 +252,7 @@ static wui_tk_vec2i palette_measure(
 
 static void palette_layout(wui_tk_widget *widget, wui_tk_rect2i bounds) {
     wui_tk_cmd_palette *p = palette_of(widget);
-    wui_tk_rect2i inner = wui_tk_rect2i_inset(bounds, wui_tk_widget_border_width(&p->widget));
+    wui_tk_rect2i inner = wui_tk_rect2i_apply_insets(bounds, wui_tk_widget_border_insets(&p->widget));
     int32_t offset = wui_tk_max_i32(
         0, wui_tk_list_label_inset(&p->list) - wui_tk_input_text_inset(&p->input));
     int32_t input_h = p->input.widget.measured_size.y;

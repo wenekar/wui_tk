@@ -139,9 +139,9 @@ static bool scan_line(label_scan *it, wui_tk_label_line *line) {
 }
 
 static wui_tk_rect2i content_rect(const wui_tk_label *label, wui_tk_vec2i size) {
-    wui_tk_rect2i fill = wui_tk_rect2i_inset(
+    wui_tk_rect2i fill = wui_tk_rect2i_apply_insets(
         wui_tk_rect2i_make(0, 0, size.x, size.y),
-        wui_tk_widget_border_width(&label->widget));
+        wui_tk_widget_border_insets(&label->widget));
     return wui_tk_rect2i_apply_insets(
         fill,
         wui_tk_css_ctx_insets(&label->widget.style_scale, label->widget.style.padding, 0));
@@ -218,10 +218,10 @@ static wui_tk_vec2i label_measure(
     wui_tk_ui_font font = label_font(label);
     wui_tk_vec2i pad = wui_tk_insets2i_extent(
         wui_tk_css_ctx_insets(&widget->style_scale, widget->style.padding, 0));
-    int32_t border = wui_tk_widget_border_width(widget);
+    wui_tk_vec2i border = wui_tk_insets2i_extent(wui_tk_widget_border_insets(widget));
     wui_tk_vec2i chrome = wui_tk_vec2i_make(
-        wui_tk_sat_i32((int64_t)pad.x + 2 * (int64_t)border),
-        wui_tk_sat_i32((int64_t)pad.y + 2 * (int64_t)border));
+        wui_tk_sat_i32((int64_t)pad.x + border.x),
+        wui_tk_sat_i32((int64_t)pad.y + border.y));
     int32_t content_w = wui_tk_sat_i32((int64_t)constraints.max.x - chrome.x);
     label_iter it = line_iter(label, &font, content_w);
     wui_tk_label_line line = {0};

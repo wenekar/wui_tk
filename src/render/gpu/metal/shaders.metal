@@ -458,6 +458,49 @@ struct GridGlyphInstance {
     uint pad1;
 };
 
+struct GridFragUniforms {
+    uint channel;
+    uint rclip_count;
+    uint pad0;
+    uint pad1;
+    float4 rclip0_rect;
+    float4 rclip0_radii;
+    float4 rclip1_rect;
+    float4 rclip1_radii;
+};
+
+static inline float grid_eval_rclip(float2 p, constant GridFragUniforms &u) {
+    if (u.rclip_count == 0u) {
+        return 1.0f;
+    }
+    int c = wui_tk_shape_rrect_radii_cov(
+        p.x, p.y, u.rclip0_rect.x, u.rclip0_rect.y, u.rclip0_rect.z, u.rclip0_rect.w,
+        u.rclip0_radii.x, u.rclip0_radii.y, u.rclip0_radii.z, u.rclip0_radii.w);
+    if (c <= 0) {
+        return 0.0f;
+    }
+    if (u.rclip_count > 1u) {
+        int c2 = wui_tk_shape_rrect_radii_cov(
+            p.x, p.y, u.rclip1_rect.x, u.rclip1_rect.y, u.rclip1_rect.z, u.rclip1_rect.w,
+            u.rclip1_radii.x, u.rclip1_radii.y, u.rclip1_radii.z, u.rclip1_radii.w);
+        c = (c * c2 + 127) / 255;
+    }
+    return float(c) / 255.0f;
+}
+
+static inline float grid_image_corner_cov(float2 local_px, float2 box_size, float radius) {
+    if (!(radius > 0.0f)) {
+        return 1.0f;
+    }
+    float2 p = floor(local_px);
+    float2 first = float2(radius);
+    float2 last = box_size - float2(radius + 1.0f);
+    float2 d = p - clamp(p, min(first, last), max(first, last));
+    return any(d == 0.0f)
+        ? 1.0f
+        : float(wui_tk_shape_corner_cov(d.x, d.y, radius)) / 255.0f;
+}
+
 struct GridGlyphVertexOut {
     float4 position [[position]];
     float2 uv;
@@ -465,6 +508,7 @@ struct GridGlyphVertexOut {
     float4 color [[flat]];
     float2 local_px;
     float2 box_size [[flat]];
+    float2 frag_pos;
     uint mode [[flat]];
     uint blend [[flat]];
     uint extra0 [[flat]];
@@ -495,11 +539,13 @@ vertex GridGlyphVertexOut grid_glyph_vertex(
     out.position = grid_pixel_to_ndc(pos, uniforms.viewport_size);
     out.local_px = float2(0.0f);
     out.box_size = float2(0.0f);
+    out.frag_pos = pos;
     if (in.mode == GRID_MODE_LINE || in.mode == GRID_MODE_LINEAR_GRAD ||
         in.mode == GRID_MODE_RADIAL_GRAD) {
         out.uv = pos;
         out.uv_rect = in.uv;
-    } else if (in.mode == GRID_MODE_GPU_IMAGE || in.mode == GRID_MODE_GPU_IMAGE_LINEAR) {
+    } else if (in.mode == GRID_MODE_GPU_IMAGE || in.mode == GRID_MODE_GPU_IMAGE_LINEAR ||
+               in.mode == GRID_MODE_IMAGE || in.mode == GRID_MODE_IMAGE_LINEAR) {
         out.uv = mix(in.uv.xy, in.uv.zw, corner);
         out.uv_rect = in.uv;
         out.local_px = corner * in.rect.zw;
@@ -532,11 +578,15 @@ fragment float4 grid_glyph_fragment(
     GridGlyphVertexOut in [[stage_in]],
     texture2d<float, access::read> atlas [[texture(0)]],
     texture2d<float> image [[texture(1)]],
-    constant uint &channel [[buffer(0)]]) {
+    constant GridFragUniforms &u [[buffer(0)]]) {
+    float rclip_cov = grid_eval_rclip(floor(in.frag_pos), u);
+    if (rclip_cov <= 0.0f) {
+        discard_fragment();
+    }
     float4 c = in.color;
     float dim = (in.blend == GRID_BLEND_NONE) ? 1.0f : c.a;
     if (in.mode == GRID_MODE_SOLID || in.mode == GRID_MODE_TRIANGLE) {
-        return float4(c.rgb * dim, c.a);
+        return float4(c.rgb * dim, c.a) * rclip_cov;
     }
     if (in.mode == GRID_MODE_LINEAR_GRAD || in.mode == GRID_MODE_RADIAL_GRAD) {
         float t;
@@ -555,7 +605,7 @@ fragment float4 grid_glyph_fragment(
             discard_fragment();
         }
         float dim_g = (in.blend == GRID_BLEND_NONE) ? 1.0f : g.a;
-        return float4(g.rgb * dim_g, g.a);
+        return float4(g.rgb * dim_g, g.a) * rclip_cov;
     }
     if (in.mode == GRID_MODE_LINE) {
         float half_w = as_type<float>(in.extra0);
@@ -569,22 +619,12 @@ fragment float4 grid_glyph_fragment(
             discard_fragment();
         }
         float dim_a = (in.blend == GRID_BLEND_NONE) ? 1.0f : a;
-        return float4(c.rgb * dim_a, a);
+        return float4(c.rgb * dim_a, a) * rclip_cov;
     }
     if (in.mode == GRID_MODE_GPU_IMAGE || in.mode == GRID_MODE_GPU_IMAGE_LINEAR) {
-        float cov = 1.0f;
-        float radius = as_type<float>(in.extra0);
-        if (radius > 0.0f) {
-            float2 p = floor(in.local_px);
-            float2 first = float2(radius);
-            float2 last = in.box_size - float2(radius + 1.0f);
-            float2 d = p - clamp(p, min(first, last), max(first, last));
-            cov = any(d == 0.0f)
-                ? 1.0f
-                : float(wui_tk_shape_corner_cov(d.x, d.y, radius)) / 255.0f;
-            if (cov <= 0.0f) {
-                discard_fragment();
-            }
+        float cov = grid_image_corner_cov(in.local_px, in.box_size, as_type<float>(in.extra0));
+        if (cov <= 0.0f) {
+            discard_fragment();
         }
         int2 tex_sz = max(int2(image.get_width(), image.get_height()), int2(1));
         float2 tex_sz_f = float2(tex_sz);
@@ -602,22 +642,26 @@ fragment float4 grid_glyph_fragment(
             discard_fragment();
         }
         float dim_a = (in.blend == GRID_BLEND_NONE) ? 1.0f : a;
-        return float4(t.rgb * c.rgb * dim_a, a);
+        return float4(t.rgb * c.rgb * dim_a, a) * rclip_cov;
     }
     if (in.mode == GRID_MODE_ALPHA) {
-        float a = c.a * atlas.read(uint2(in.uv)).a;
+        float a = c.a * atlas.read(uint2(in.uv)).a * rclip_cov;
         return float4(c.rgb * a, a);
     }
     if (in.mode == GRID_MODE_COLOR) {
-        return atlas.read(uint2(in.uv)) * dim;
+        return atlas.read(uint2(in.uv)) * (dim * rclip_cov);
     }
     if (in.mode == GRID_MODE_IMAGE || in.mode == GRID_MODE_IMAGE_LINEAR) {
+        float cov = grid_image_corner_cov(in.local_px, in.box_size, as_type<float>(in.extra0));
+        if (cov <= 0.0f) {
+            discard_fragment();
+        }
         float4 t = grid_image_sample(image, in.uv, in.mode == GRID_MODE_IMAGE_LINEAR, in.uv_rect);
-        float a = t.a * c.a;
-        return float4(t.rgb * c.rgb * dim, a);
+        float a = t.a * c.a * cov * rclip_cov;
+        return float4(t.rgb * c.rgb * (dim * cov * rclip_cov), a);
     }
     float3 cov = atlas.read(uint2(in.uv)).rgb;
-    float a = c.a * cov[channel];
+    float a = c.a * cov[u.channel] * rclip_cov;
     return float4(c.rgb * a, a);
 }
 
@@ -641,6 +685,9 @@ struct GridShapeVertexOut {
     // Rounded rect: inner bounds. Circle: center in xy. Shadow: painted rect.
     float4 bounds [[flat]];
     float4 color [[flat]];
+    float2 local_px;
+    float2 box_size [[flat]];
+    float2 frag_pos;
     float radius [[flat]];
     uint mode [[flat]];
     uint blur [[flat]];
@@ -652,10 +699,14 @@ vertex GridShapeVertexOut grid_shape_vertex(
     const device GridShapeInstance *instances [[buffer(0)]],
     constant GridUniforms &uniforms [[buffer(1)]]) {
     GridShapeInstance in = instances[instance_id];
+    float2 corner = grid_quad_corner(vertex_id);
+    float2 pos = in.rect.xy + corner * in.rect.zw;
     GridShapeVertexOut out;
-    out.position = grid_pixel_to_ndc(
-        in.rect.xy + grid_quad_corner(vertex_id) * in.rect.zw, uniforms.viewport_size);
+    out.position = grid_pixel_to_ndc(pos, uniforms.viewport_size);
     out.bounds = in.rect;
+    out.local_px = corner * in.rect.zw;
+    out.box_size = in.rect.zw;
+    out.frag_pos = pos;
     if (in.mode == GRID_SHAPE_ROUNDED) {
         /* Opposite corner centers are constant across the whole quad. */
         float2 first = in.rect.xy + in.radius;
@@ -714,18 +765,37 @@ static inline int grid_shadow_coverage(int2 pixel, float4 painted, int radius, i
     return (sx * sy + 127) / 255;
 }
 
-fragment float4 grid_shape_fragment(GridShapeVertexOut in [[stage_in]]) {
-    float2 p = floor(in.position.xy);
+fragment float4 grid_shape_fragment(
+    GridShapeVertexOut in [[stage_in]],
+    constant GridFragUniforms &u [[buffer(0)]]) {
+    float rclip_cov = grid_eval_rclip(floor(in.frag_pos), u);
+    if (rclip_cov <= 0.0f) {
+        discard_fragment();
+    }
+    float2 p = floor(in.frag_pos);
     float cov;
     if (in.mode == GRID_SHAPE_ROUNDED) {
         float2 d = p - clamp(p, in.bounds.xy, in.bounds.zw);
-        cov = any(d == 0.0f)
-            ? 1.0f : float(wui_tk_shape_corner_cov(d.x, d.y, in.radius)) / 255.0f;
+        int outer_c = any(d == 0.0f)
+            ? 255 : wui_tk_shape_corner_cov(d.x, d.y, in.radius);
+        if (in.blur != 0u && outer_c > 0) {
+            float stroke = float(in.blur);
+            float2 lp = floor(in.local_px);
+            if (lp.x >= stroke && lp.x < in.box_size.x - stroke &&
+                lp.y >= stroke && lp.y < in.box_size.y - stroke) {
+                float ir = in.radius - stroke;
+                int inner_c = (ir > 0.0f)
+                    ? (any(d == 0.0f) ? 255 : wui_tk_shape_corner_cov(d.x, d.y, ir))
+                    : 255;
+                outer_c = max(outer_c - inner_c, 0);
+            }
+        }
+        cov = float(outer_c) / 255.0f;
     } else if (in.mode == GRID_SHAPE_CIRCLE) {
         cov = float(wui_tk_shape_circle_cov(p.x, p.y, in.bounds.x, in.bounds.y, in.radius)) / 255.0f;
     } else {
         cov = float(grid_shadow_coverage(int2(p), in.bounds, int(in.radius), int(in.blur))) / 255.0f;
     }
-    float a = in.color.a * cov;
+    float a = in.color.a * cov * rclip_cov;
     return float4(in.color.rgb * a, a);
 }

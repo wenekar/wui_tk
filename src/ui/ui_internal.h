@@ -22,6 +22,7 @@ typedef struct wui_tk_box_params {
     uint8_t align;
     uint8_t justify;
     uint8_t wrap;
+    bool has_justify;
 } wui_tk_box_params;
 
 /* Internal invalidation bit tracking whether a widget or any descendant needs CSS style
@@ -406,6 +407,11 @@ void wui_tk_widget_scroll_free(struct wui_tk_widget *widget);
 /* Layout & box internal helpers (src/ui/box.c, src/ui/layout.c). */
 static inline int64_t wui_tk_half_up(int64_t n) {
     return (n >= 0) ? (n + 1) / 2 : n / 2;
+}
+
+static inline wui_tk_insets2i wui_tk_widget_border_insets(const struct wui_tk_widget *widget) {
+    return widget ? wui_tk_css_border_insets(&widget->style, &widget->style_scale)
+                  : (wui_tk_insets2i){ 0 };
 }
 
 wui_tk_box_params wui_tk_box_params_resolve(const struct wui_tk_box *box, wui_tk_vec2i basis);

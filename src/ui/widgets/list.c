@@ -378,9 +378,9 @@ static void row_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint) 
         return;
     }
     unsigned pseudo = 0u;
-    if (l->state.hovered == row->index) {
+    if (l->state.hovered == row->index && selectable(it)) {
         pseudo |= WUI_TK_CSS_PSEUDO_HOVER;
-        if (l->state.pressed && selectable(it)) pseudo |= WUI_TK_CSS_PSEUDO_ACTIVE;
+        if (l->state.pressed) pseudo |= WUI_TK_CSS_PSEUDO_ACTIVE;
     }
     if (l->state.selected == row->index) pseudo |= WUI_TK_CSS_PSEUDO_FOCUS;
     if ((it->flags & WUI_TK_LIST_ITEM_DISABLED) != 0u) pseudo |= WUI_TK_CSS_PSEUDO_DISABLED;

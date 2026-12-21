@@ -9,7 +9,11 @@
 layout(push_constant) uniform PushConstants {
     vec2 inv_viewport_size;
     uint channel;
-    uint pad;
+    uint rclip_count;
+    vec4 rclip0_rect;
+    vec4 rclip0_radii;
+    vec4 rclip1_rect;
+    vec4 rclip1_radii;
 } push;
 
 layout(location = 0) in vec4 in_rect;
@@ -23,7 +27,10 @@ layout(location = 2) flat out vec4 out_color;
 layout(location = 3) flat out uvec4 out_meta;
 layout(location = 4) out vec2 out_local;
 layout(location = 5) flat out vec2 out_size;
+layout(location = 6) out vec2 out_pos;
 
+#define MODE_IMAGE            3u
+#define MODE_IMAGE_LINEAR     5u
 #define MODE_SHAPE_RRECT      6u
 #define MODE_SHAPE_CIRCLE     7u
 #define MODE_SHAPE_SHADOW     8u
@@ -58,6 +65,7 @@ void main()
 
     out_local = vec2(0.0);
     out_size = vec2(0.0);
+    out_pos = pos;
     if (mode == MODE_SHAPE_RRECT) {
         /* Corner center bounds stay constant across the entire quad.
          * Passing pixel coordinates in out_uv lets the fragment shader avoid gl_FragCoord,
@@ -67,6 +75,8 @@ void main()
         vec2 last = in_rect.xy + in_rect.zw - vec2(r + 1.0);
         out_geom = vec4(min(first, last), max(first, last));
         out_uv = pos;
+        out_local = corner * in_rect.zw;
+        out_size = in_rect.zw;
     } else if (mode == MODE_SHAPE_CIRCLE) {
         float r = in_params.x;
         out_geom = vec4(in_rect.xy + vec2(r - 0.5), r, 0.0);
@@ -77,7 +87,8 @@ void main()
     } else if (mode == MODE_LINE || mode == MODE_LINEAR_GRAD || mode == MODE_RADIAL_GRAD) {
         out_geom = in_params;
         out_uv = pos;
-    } else if (mode == MODE_GPU_IMAGE || mode == MODE_GPU_IMAGE_LINEAR) {
+    } else if (mode == MODE_GPU_IMAGE || mode == MODE_GPU_IMAGE_LINEAR ||
+               mode == MODE_IMAGE || mode == MODE_IMAGE_LINEAR) {
         out_geom = in_params;
         out_uv = mix(in_params.xy, in_params.zw, corner);
         out_local = corner * in_rect.zw;

@@ -27,6 +27,7 @@ wui_tk_box_params wui_tk_box_params_resolve(const wui_tk_box *box, wui_tk_vec2i 
     }
     if ((style->has_flags & WUI_TK_CSS_HAS_JUSTIFY_CONTENT) != 0u) {
         out.justify = style->justify_content;
+        out.has_justify = true;
     }
     if ((style->has_flags & WUI_TK_CSS_HAS_FLEX_WRAP) != 0u) {
         out.wrap = style->flex_wrap;
@@ -117,6 +118,10 @@ wui_tk_widget *wui_tk_row_new(wui_tk_widget *parent) {
 
 wui_tk_widget *wui_tk_column_new(wui_tk_widget *parent) {
     return box_new(parent, WUI_TK_BOX_COLUMN);
+}
+
+wui_tk_widget *wui_tk_stack_new(wui_tk_widget *parent) {
+    return box_new(parent, WUI_TK_BOX_STACK);
 }
 
 void wui_tk_box_set_direction(wui_tk_box *box, wui_tk_box_direction direction) {

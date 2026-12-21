@@ -765,8 +765,10 @@ static float stack_growth_extent(
         if (child->out_of_flow) {
             continue;
         }
-        bool stretch = child_align(child->widget, (wui_tk_css_align)node->params.align) ==
-                       WUI_TK_CSS_ALIGN_STRETCH;
+        bool stretch = (axis == 0 && node->params.has_justify)
+            ? false
+            : child_align(child->widget, (wui_tk_css_align)node->params.align) ==
+              WUI_TK_CSS_ALIGN_STRETCH;
         float start = margin_start(&child->margin, axis);
         float end = margin_end(&child->margin, axis);
         float percent = fmaxf(0.0f, inner[axis] - start - end);
@@ -814,10 +816,11 @@ static void place_stack_children(
             continue;
         }
         wui_tk_css_align align = child_align(child->widget, (wui_tk_css_align)p.align);
-        bool stretch = align == WUI_TK_CSS_ALIGN_STRETCH;
         float size[2];
         float pos[2] = { content[0], content[1] };
         for (int axis = 0; axis < 2; axis++) {
+            bool use_justify = (axis == 0 && p.has_justify);
+            bool stretch = !use_justify && align == WUI_TK_CSS_ALIGN_STRETCH;
             float start = margin_start(&child->margin, axis);
             float end = margin_end(&child->margin, axis);
             float fill = fmaxf(0.0f, extent[axis] - start - end);
@@ -826,7 +829,22 @@ static void place_stack_children(
             size[axis] = stack_child_size(&rule, percent, fill, child->natural[axis], plain, stretch);
             float free_space = extent[axis] - start - end - size[axis];
             pos[axis] += start;
-            if (align == WUI_TK_CSS_ALIGN_CENTER) {
+            if (use_justify) {
+                switch ((wui_tk_css_justify)p.justify) {
+                case WUI_TK_CSS_JUSTIFY_CENTER:
+                case WUI_TK_CSS_JUSTIFY_SPACE_AROUND:
+                case WUI_TK_CSS_JUSTIFY_SPACE_EVENLY:
+                    pos[axis] += free_space / 2.0f;
+                    break;
+                case WUI_TK_CSS_JUSTIFY_END:
+                    pos[axis] += free_space;
+                    break;
+                case WUI_TK_CSS_JUSTIFY_START:
+                case WUI_TK_CSS_JUSTIFY_SPACE_BETWEEN:
+                default:
+                    break;
+                }
+            } else if (align == WUI_TK_CSS_ALIGN_CENTER) {
                 pos[axis] += free_space / 2.0f;
             } else if (align == WUI_TK_CSS_ALIGN_END) {
                 pos[axis] += free_space;
@@ -942,6 +960,7 @@ static wui_tk_vec2f flow_natural(layout_pass *pass, layout_node *node) {
 }
 
 static wui_tk_vec2f stack_natural(layout_pass *pass, layout_node *node) {
+    const float *inner = node->inner;
     wui_tk_box_params p = node->params;
     wui_tk_vec2f extent = wui_tk_vec2f_make(0.0f, 0.0f);
     for (size_t i = 0u; i < node->child_count; i++) {
@@ -949,8 +968,15 @@ static wui_tk_vec2f stack_natural(layout_pass *pass, layout_node *node) {
         if (child->out_of_flow) {
             continue;
         }
-        extent.x = fmaxf(extent.x, child->natural[0] + (float)(child->margin.left + child->margin.right));
-        extent.y = fmaxf(extent.y, child->natural[1] + (float)(child->margin.top + child->margin.bottom));
+        for (int axis = 0; axis < 2; axis++) {
+            child->axis[axis] = axis_sizing(child->widget, axis, inner[axis], false, false);
+            child->size[axis] = axis_clamp(&child->axis[axis], child->natural[axis]);
+        }
+        if (child->container) {
+            child->widget->measured_size = raster_size(child->size);
+        }
+        extent.x = fmaxf(extent.x, child->size[0] + (float)(child->margin.left + child->margin.right));
+        extent.y = fmaxf(extent.y, child->size[1] + (float)(child->margin.top + child->margin.bottom));
     }
     return wui_tk_vec2f_make(
         extent.x + (float)(p.padding.left + p.padding.right),

@@ -287,6 +287,97 @@ static int case_pixel_ops_offscreen(void) {
     free(cpu);
 #endif
 
+    /* Rounded border ring (DL-02), rounded clip + nested rounded clips (DL-01),
+     * and CPU image corner radius (DL-05) on GPU, dual-src fallback, and CPU. */
+    {
+        uint32_t yellow_px[16 * 16];
+        for (size_t i = 0u; i < 16u * 16u; i++) {
+            yellow_px[i] = 0xFFE6D228u; /* ARGB32 premul yellow (230, 210, 40, 255) */
+        }
+        wui_tk_image_ref cpu_img = {
+            .pixels = yellow_px,
+            .size = wui_tk_vec2i_make(16, 16),
+            .gen = 1u,
+        };
+        assert(wui_tk_scene_reset(&scene, wui_tk_rect2f_make(0.0f, 0.0f, (float)W, (float)H)) == WUI_TK_OK);
+        /* 1. Rounded border ring: hollow center, rounded outer & inner corners. */
+        assert(wui_tk_scene_add_rounded_rect_stroke_px(
+                   &scene, wui_tk_rect2i_make(4, 4, 48, 48), 12, 4,
+                   wui_tk_rgb(240, 80, 40)) == WUI_TK_OK);
+        /* 2. Rounded clip masking a full-bleed green rect. */
+        assert(wui_tk_scene_push_rounded_clip_px(
+                   &scene, wui_tk_rect2i_make(60, 4, 48, 48), 14) == WUI_TK_OK);
+        assert(wui_tk_scene_add_rect_px(
+                   &scene, wui_tk_rect2i_make(60, 4, 48, 48),
+                   wui_tk_rgb(40, 200, 60)) == WUI_TK_OK);
+        assert(wui_tk_scene_pop_clip_px(&scene) == WUI_TK_OK);
+        /* 3. Nested rounded clips masking a blue rect. */
+        assert(wui_tk_scene_push_rounded_clip_px(
+                   &scene, wui_tk_rect2i_make(4, 60, 56, 36), 12) == WUI_TK_OK);
+        assert(wui_tk_scene_push_rounded_clip_px(
+                   &scene, wui_tk_rect2i_make(12, 60, 48, 36), 12) == WUI_TK_OK);
+        assert(wui_tk_scene_add_rect_px(
+                   &scene, wui_tk_rect2i_make(4, 60, 56, 36),
+                   wui_tk_rgb(50, 120, 240)) == WUI_TK_OK);
+        assert(wui_tk_scene_pop_clip_px(&scene) == WUI_TK_OK);
+        assert(wui_tk_scene_pop_clip_px(&scene) == WUI_TK_OK);
+        /* 4. CPU image with corner_radius_px = 12. */
+        wui_tk_cpu_image_options img_opt = { .corner_radius_px = 12 };
+        assert(wui_tk_scene_add_cpu_image_rect_px(
+                   &scene, wui_tk_rect2i_make(68, 60, 36, 36), &cpu_img, &img_opt) == WUI_TK_OK);
+
+        assert(wui_tk_renderer_render_offscreen(r, &scene, W, H, 1.0f, clear, 0u, gpu, BYTES) == WUI_TK_OK);
+        /* Check GPU rounded ring. */
+        assert_rgba_near(gpu, W, 4u, 4u, 16, 20, 28, 255, 1, "gpu ring outer corner");
+        assert_rgba_near(gpu, W, 28u, 5u, 240, 80, 40, 255, 1, "gpu ring top stroke");
+        assert_rgba_near(gpu, W, 5u, 28u, 240, 80, 40, 255, 1, "gpu ring left stroke");
+        assert_rgba_near(gpu, W, 28u, 28u, 16, 20, 28, 255, 1, "gpu ring hollow center");
+        assert_rgba_near(gpu, W, 12u, 12u, 16, 20, 28, 255, 1, "gpu ring inner corner hollow");
+        /* Check GPU rounded clip. */
+        assert_rgba_near(gpu, W, 60u, 4u, 16, 20, 28, 255, 1, "gpu rclip TL outside");
+        assert_rgba_near(gpu, W, 107u, 51u, 16, 20, 28, 255, 1, "gpu rclip BR outside");
+        assert_rgba_near(gpu, W, 84u, 28u, 40, 200, 60, 255, 1, "gpu rclip center");
+        /* Check GPU nested rounded clips. */
+        assert_rgba_near(gpu, W, 12u, 60u, 16, 20, 28, 255, 1, "gpu nested rclip inner TL");
+        assert_rgba_near(gpu, W, 59u, 60u, 16, 20, 28, 255, 1, "gpu nested rclip TR");
+        assert_rgba_near(gpu, W, 36u, 78u, 50, 120, 240, 255, 1, "gpu nested rclip center");
+        /* Check GPU rounded CPU image. */
+        assert_rgba_near(gpu, W, 68u, 60u, 16, 20, 28, 255, 1, "gpu cpu_img TL corner");
+        assert_rgba_near(gpu, W, 103u, 95u, 16, 20, 28, 255, 1, "gpu cpu_img BR corner");
+        assert_rgba_near(gpu, W, 86u, 78u, 230, 210, 40, 255, 1, "gpu cpu_img center");
+
+#ifdef WUI_TK_ENABLE_VULKAN
+        if (wui_tk_gpu_backend(ctx) == WUI_TK_GPU_BACKEND_VULKAN) {
+            uint8_t *gpu_fb = (uint8_t *)calloc(BYTES, 1u);
+            assert(gpu_fb);
+            ctx->test_disable_dual_src = true;
+            assert(wui_tk_renderer_render_offscreen(r, &scene, W, H, 1.0f, clear, 0u, gpu_fb, BYTES) == WUI_TK_OK);
+            ctx->test_disable_dual_src = false;
+            assert_buffers_close(gpu, gpu_fb, W, H, 1, 0u, "rounded primitives dual vs fallback");
+            free(gpu_fb);
+        }
+#endif
+
+#ifdef WUI_TK_ENABLE_CPU_RENDER
+        uint8_t *cpu_r = (uint8_t *)calloc(BYTES, 1u);
+        assert(cpu_r);
+        render_cpu_rgba(r, &scene, W, H, clear, cpu_r);
+        assert_rgba_near(cpu_r, W, 4u, 4u, 16, 20, 28, 255, 1, "cpu ring outer corner");
+        assert_rgba_near(cpu_r, W, 28u, 5u, 240, 80, 40, 255, 1, "cpu ring top stroke");
+        assert_rgba_near(cpu_r, W, 28u, 28u, 16, 20, 28, 255, 1, "cpu ring hollow center");
+        assert_rgba_near(cpu_r, W, 12u, 12u, 16, 20, 28, 255, 1, "cpu ring inner corner hollow");
+        assert_rgba_near(cpu_r, W, 60u, 4u, 16, 20, 28, 255, 1, "cpu rclip TL outside");
+        assert_rgba_near(cpu_r, W, 107u, 51u, 16, 20, 28, 255, 1, "cpu rclip BR outside");
+        assert_rgba_near(cpu_r, W, 84u, 28u, 40, 200, 60, 255, 1, "cpu rclip center");
+        assert_rgba_near(cpu_r, W, 12u, 60u, 16, 20, 28, 255, 1, "cpu nested rclip inner TL");
+        assert_rgba_near(cpu_r, W, 36u, 78u, 50, 120, 240, 255, 1, "cpu nested rclip center");
+        assert_rgba_near(cpu_r, W, 68u, 60u, 16, 20, 28, 255, 1, "cpu cpu_img TL corner");
+        assert_rgba_near(cpu_r, W, 103u, 95u, 16, 20, 28, 255, 1, "cpu cpu_img BR corner");
+        assert_rgba_near(cpu_r, W, 86u, 78u, 230, 210, 40, 255, 1, "cpu cpu_img center");
+        free(cpu_r);
+#endif
+    }
+
     /* Mixed scene: logical instance + pixel-space op overlay in a single render pass. */
     assert(wui_tk_scene_reset(&scene, wui_tk_rect2f_make(0.0f, 0.0f, (float)W, (float)H)) == WUI_TK_OK);
     assert(wui_tk_scene_add_rect(

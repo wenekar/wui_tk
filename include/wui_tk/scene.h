@@ -174,12 +174,14 @@ typedef struct wui_tk_image_ref {
 } wui_tk_image_ref;
 
 /* Options for pixel-space CPU image draws.
- * Zero-initialized {0} samples the whole image with nearest filter, full opacity, and no tint. */
+ * Zero-initialized {0} samples the whole image with nearest filter, full opacity, sharp
+ * corners, and no tint. */
 typedef struct wui_tk_cpu_image_options {
     wui_tk_rect2i uv;
     wui_tk_color tint;
     uint8_t opacity;
     uint16_t flags;
+    int32_t corner_radius_px;
 } wui_tk_cpu_image_options;
 
 /* Style for floating-point pixel-space scene operations.
@@ -719,6 +721,21 @@ WUI_TK_EXPORT wui_tk_status wui_tk_scene_end_scope(wui_tk_scene *scene);
 /* Pushes an integer pixel-space clip rectangle onto scene (intersected with active pixel clip). */
 WUI_TK_EXPORT wui_tk_status wui_tk_scene_push_clip_px(wui_tk_scene *scene, wui_tk_rect2i rect);
 
+/* Pushes an integer pixel-space rounded clip rectangle with uniform corner radius in physical
+ * pixels onto scene. Delegates to wui_tk_scene_push_clip_px() when radius <= 0.
+ * Errors: WUI_TK_ERR_INVALID_ARG when scene is NULL; WUI_TK_ERR_OVERFLOW when scene has
+ * overflowed; WUI_TK_ERR_OUT_OF_MEMORY when allocation fails, which marks scene overflowed. */
+WUI_TK_EXPORT wui_tk_status wui_tk_scene_push_rounded_clip_px(
+    wui_tk_scene *scene, wui_tk_rect2i rect, int32_t radius);
+
+/* Pushes an integer pixel-space rounded clip rectangle with per-corner radii {tl, tr, br, bl}
+ * in physical pixels onto scene. Delegates to wui_tk_scene_push_clip_px() when radii is NULL
+ * or every entry is <= 0.
+ * Errors: WUI_TK_ERR_INVALID_ARG when scene is NULL; WUI_TK_ERR_OVERFLOW when scene has
+ * overflowed; WUI_TK_ERR_OUT_OF_MEMORY when allocation fails, which marks scene overflowed. */
+WUI_TK_EXPORT wui_tk_status wui_tk_scene_push_rounded_clip_radii_px(
+    wui_tk_scene *scene, wui_tk_rect2i rect, const int32_t radii[4]);
+
 /* Pops the top pixel-space clip rectangle from scene. */
 WUI_TK_EXPORT wui_tk_status wui_tk_scene_pop_clip_px(wui_tk_scene *scene);
 
@@ -746,6 +763,15 @@ WUI_TK_EXPORT wui_tk_status wui_tk_scene_add_blend_rect_px(
 /* Appends a pixel-space uniform-rounded rectangle (delegates to rect_px when radius <= 0). */
 WUI_TK_EXPORT wui_tk_status wui_tk_scene_add_rounded_rect_px(
     wui_tk_scene *scene, wui_tk_rect2i rect, int32_t radius, wui_tk_color color);
+
+/* Appends a pixel-space uniform-rounded rectangle border ring inside box with corner radius
+ * and inward stroke width in physical pixels. Delegates to wui_tk_scene_add_rect_stroke_px()
+ * when radius <= 0, and fills a rounded rectangle when 2 * width covers box. Records nothing
+ * when width <= 0, box is empty, or color is transparent.
+ * Errors: WUI_TK_ERR_INVALID_ARG when scene is NULL; WUI_TK_ERR_OVERFLOW when scene has
+ * overflowed; WUI_TK_ERR_OUT_OF_MEMORY when allocation fails, which marks scene overflowed. */
+WUI_TK_EXPORT wui_tk_status wui_tk_scene_add_rounded_rect_stroke_px(
+    wui_tk_scene *scene, wui_tk_rect2i box, int32_t radius, int32_t width, wui_tk_color color);
 
 /* Appends a pixel-space filled circle centered at center with radius and alpha override. */
 WUI_TK_EXPORT wui_tk_status wui_tk_scene_add_circle_px(

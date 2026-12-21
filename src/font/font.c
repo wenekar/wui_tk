@@ -507,9 +507,15 @@ static bool font_raster_entry_locked(
     float layout_scale = unit_scale * (float)src->units_per_em / (float)WUI_TK_FONT_REF_SIZE_PX;
     float raster_scale = layout_scale * dpr;
 
+    uint32_t raster_style = style_bits;
+    if (src->role == (uint32_t)WUI_TK_FONT_ICON ||
+        (src->flags & WUI_TK_FONT_SOURCE_CENTER_ON_LINE) != 0u) {
+        raster_style |= WUI_TK_FONT_RASTER_NO_SUBPX;
+    }
+
     if (!sys->backend || !sys->backend->rasterize_glyph ||
         !sys->backend->rasterize_glyph(sys, src->be_face, glyph_index, raster_scale, raster_scale,
-                                       dpr, p, style_bits, bm)) {
+                                       dpr, p, raster_style, bm)) {
         entry->shaped.flags |= WUI_TK_GLYPH_MISSING;
         entry->shaped.advance_x = bucket->scaled_size_px * 0.5f;
         return true;

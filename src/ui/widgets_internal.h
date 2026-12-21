@@ -197,6 +197,8 @@ typedef struct wui_tk_menu_state {
     wui_tk_action_handler actions;
     wui_tk_menu_submenu_provider_fn submenu;
     void *submenu_userdata;
+    wui_tk_menu_escape_fn on_escape;
+    void *escape_userdata;
     uint64_t hover_deadline;
     uint64_t aim_deadline;
     uint64_t now_ms;

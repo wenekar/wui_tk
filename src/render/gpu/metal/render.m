@@ -2163,6 +2163,17 @@ static bool mtl_encode_grid_uploads(
     return true;
 }
 
+struct grid_frag_uniforms {
+    uint32_t channel;
+    uint32_t rclip_count;
+    uint32_t pad0;
+    uint32_t pad1;
+    float rclip0_rect[4];
+    float rclip0_radii[4];
+    float rclip1_rect[4];
+    float rclip1_radii[4];
+};
+
 static void mtl_encode_grid_draws(
     struct wui_tk_mtl_grid_state *g, MTLPixelFormat target_fmt,
     id<MTLRenderCommandEncoder> enc, uint32_t slot_idx,
@@ -2202,13 +2213,24 @@ static void mtl_encode_grid_draws(
         if (blend >= WUI_TK_GPU_BLEND_COUNT) {
             blend = WUI_TK_GPU_BLEND_PREMUL;
         }
+        struct grid_frag_uniforms fu = {0};
+        if (c->rclip >= 0 && c->rclip < b->n_rclips) {
+            const struct wui_tk_gpu_rclip *rc = &b->rclips[c->rclip];
+            fu.rclip_count = rc->count;
+            memcpy(fu.rclip0_rect, rc->rect[0], sizeof(fu.rclip0_rect));
+            memcpy(fu.rclip0_radii, rc->radii[0], sizeof(fu.rclip0_radii));
+            if (rc->count > 1u) {
+                memcpy(fu.rclip1_rect, rc->rect[1], sizeof(fu.rclip1_rect));
+                memcpy(fu.rclip1_radii, rc->radii[1], sizeof(fu.rclip1_radii));
+            }
+        }
         for (int p = 0; p < passes; p++) {
             id<MTLRenderPipelineState> pipe = (c->kind == WUI_TK_GPU_CMD_SHAPE) ? pipes->shape_pipeline
                 : (c->kind == WUI_TK_GPU_CMD_SUBPX) ? pipes->subpx_pipeline[p]
                 : pipes->glyph_pipeline[blend];
             [enc setRenderPipelineState:pipe];
-            uint32_t ch = (uint32_t)p;
-            [enc setFragmentBytes:&ch length:sizeof(ch) atIndex:0u];
+            fu.channel = (uint32_t)p;
+            [enc setFragmentBytes:&fu length:sizeof(fu) atIndex:0u];
             [enc drawPrimitives:MTLPrimitiveTypeTriangle
                     vertexStart:0u
                     vertexCount:6u
@@ -2336,7 +2358,7 @@ static void mtl_grid_cull(struct wui_tk_gpu_build *b, wui_tk_vec2i size) {
                 }
             }
         }
-        if (!glyph || !cmd->count) {
+        if (!glyph || !cmd->count || cmd->rclip >= 0) {
             continue;
         }
         for (uint32_t i = 0u; i < cmd->count; i++) {
@@ -2520,7 +2542,7 @@ static wui_tk_gpu_grid_status mtl_draw_grid_frame(
         clear.mode = WUI_TK_GPU_MODE_SOLID;
         clear.blend = WUI_TK_GPU_BLEND_NONE;
         memcpy(clear.color, cc, sizeof(cc));
-        uint32_t channel = 0u;
+        struct grid_frag_uniforms clear_fu = {0};
         [enc setVertexBytes:&u length:sizeof(u) atIndex:1u];
         [enc setFragmentTexture:g->atlas atIndex:0u];
         [enc setScissorRect:(MTLScissorRect){ (NSUInteger)paint.x, (NSUInteger)paint.y,
@@ -2528,7 +2550,7 @@ static wui_tk_gpu_grid_status mtl_draw_grid_frame(
         [enc setRenderPipelineState:g->bgra.glyph_pipeline[WUI_TK_GPU_BLEND_NONE]];
         [enc setVertexBytes:&clear length:sizeof(clear) atIndex:0u];
         [enc setFragmentTexture:g->atlas atIndex:1u];
-        [enc setFragmentBytes:&channel length:sizeof(channel) atIndex:0u];
+        [enc setFragmentBytes:&clear_fu length:sizeof(clear_fu) atIndex:0u];
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0u vertexCount:6u instanceCount:1u];
     }
     if (enc) {

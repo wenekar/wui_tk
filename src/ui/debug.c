@@ -1367,9 +1367,9 @@ static wui_tk_rect2i widget_content(
     }
     wui_tk_insets2i pad = wui_tk_css_resolve_insets(
         w->style.padding, wui_tk_rect2i_size(w->bounds), &w->style_scale, true);
-    return wui_tk_rect2i_inset(
+    return wui_tk_rect2i_apply_insets(
         wui_tk_rect2i_apply_insets(w->bounds, pad),
-        wui_tk_widget_border_width(w));
+        wui_tk_widget_border_insets(w));
 }
 
 static void ov_box(

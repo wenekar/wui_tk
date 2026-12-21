@@ -515,7 +515,7 @@ static bool ft_be_init(wui_tk_font_system *sys) {
     FT_Property_Set(st->ft_lib, "type1", "no-stem-darkening", &no_darken);
     FT_Property_Set(st->ft_lib, "t1cid", "no-stem-darkening", &no_darken);
     FT_Property_Set(st->ft_lib, "autofit", "no-stem-darkening", &no_darken);
-    st->os_aa_mode = WUI_TK_FONT_AA_RGB;
+    st->os_aa_mode = WUI_TK_FONT_AA_GRAYSCALE;
     st->os_hint_style = WUI_TK_FONT_HINT_SLIGHT;
     st->os_lcd_filter = FT_LCD_FILTER_DEFAULT;
     FT_Library_SetLcdFilter(st->ft_lib, st->os_lcd_filter);
@@ -764,7 +764,7 @@ static void ft_ensure_os_prefs(wui_tk_ft_state *st) {
     if (!st || st->os_prefs_cached) {
         return;
     }
-    uint32_t mode = WUI_TK_FONT_AA_RGB;
+    uint32_t mode = WUI_TK_FONT_AA_GRAYSCALE;
     uint32_t hint_style = WUI_TK_FONT_HINT_SLIGHT;
     bool autohint = false;
     FT_LcdFilter lcd_filter = FT_LCD_FILTER_DEFAULT;
@@ -813,15 +813,15 @@ static void ft_ensure_os_prefs(wui_tk_ft_state *st) {
                         case WUI_TK_FC_RGBA_BGR:
                             mode = WUI_TK_FONT_AA_BGR;
                             break;
+                        case WUI_TK_FC_RGBA_RGB:
+                            mode = WUI_TK_FONT_AA_RGB;
+                            break;
                         case WUI_TK_FC_RGBA_NONE:
                         case WUI_TK_FC_RGBA_VRGB:
                         case WUI_TK_FC_RGBA_VBGR:
-                            mode = WUI_TK_FONT_AA_GRAYSCALE;
-                            break;
-                        case WUI_TK_FC_RGBA_RGB:
                         case WUI_TK_FC_RGBA_UNKNOWN:
                         default:
-                            mode = WUI_TK_FONT_AA_RGB;
+                            mode = WUI_TK_FONT_AA_GRAYSCALE;
                             break;
                         }
                     }
@@ -894,7 +894,7 @@ static void ft_ensure_os_prefs(wui_tk_ft_state *st) {
 
 static uint32_t ft_query_os_aa_mode(wui_tk_ft_state *st) {
     if (!st) {
-        return WUI_TK_FONT_AA_RGB;
+        return WUI_TK_FONT_AA_GRAYSCALE;
     }
     ft_ensure_os_prefs(st);
     return st->os_aa_mode;
@@ -1044,6 +1044,10 @@ static bool ft_be_rasterize_glyph(wui_tk_font_system *sys, void *be_face, uint32
     float adv_px = ((float)hb_adv_26 / 64.0f) * scale_x;
 
     uint32_t aa = ft_effective_aa_mode(sys, dpr);
+    if ((style_flags & WUI_TK_FONT_RASTER_NO_SUBPX) != 0u &&
+        (aa == WUI_TK_FONT_AA_RGB || aa == WUI_TK_FONT_AA_BGR)) {
+        aa = WUI_TK_FONT_AA_GRAYSCALE;
+    }
     bool subpx_bgr = (aa == WUI_TK_FONT_AA_BGR);
     FT_Render_Mode render_mode = FT_RENDER_MODE_NORMAL;
     if (aa == WUI_TK_FONT_AA_MONO) {

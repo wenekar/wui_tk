@@ -2032,23 +2032,25 @@ static bool sheet_build_index(struct wui_tk_css_sheet_impl *sh) {
 
 /* --- Diagnostics & var re-resolution --- */
 
-static void source_line_col(
-    const char *source,
-    const char *position,
-    size_t *out_line,
-    size_t *out_col) {
-    size_t line = 1u;
-    size_t col = 1u;
-    for (const char *p = source; p < position; p++) {
+typedef struct css_cursor {
+    const char *at;
+    size_t line;
+    size_t col;
+} css_cursor;
+
+static void css_cursor_advance(css_cursor *c, const char *target) {
+    if (target < c->at) {
+        return;
+    }
+    for (const char *p = c->at; p < target; p++) {
         if (*p == '\n') {
-            line++;
-            col = 1u;
+            c->line++;
+            c->col = 1u;
         } else {
-            col++;
+            c->col++;
         }
     }
-    *out_line = line;
-    *out_col = col;
+    c->at = target;
 }
 
 static void report_at(
@@ -2073,23 +2075,6 @@ static void report_at(
     d.property = wui_tk_cstr(key);
     d.value = wui_tk_cstr(val);
     report(&d, userdata);
-}
-
-static void report_decl(
-    wui_tk_css_diagnostic_fn report,
-    void *userdata,
-    css_decl_result result,
-    const char *source,
-    const char *position,
-    const char *key,
-    const char *val) {
-    if (!report || result == CSS_DECL_OK) {
-        return;
-    }
-    size_t line = 1u;
-    size_t col = 1u;
-    source_line_col(source, position, &line, &col);
-    report_at(report, userdata, result, line, col, key, val);
 }
 
 static bool try_expand_and_apply(
@@ -2151,38 +2136,35 @@ static bool sheet_resolve_vars(
 
 static bool handle_root_decl(
     struct wui_tk_css_sheet_impl *sh,
-    const char *source,
-    const char *k_start,
+    size_t line,
+    size_t col,
     const char *key,
     const char *val,
     wui_tk_css_diagnostic_fn report,
     void *userdata) {
     if (key[0] != '-' || key[1] != '-') {
-        report_decl(report, userdata, CSS_DECL_UNKNOWN, source, k_start, key, val);
+        report_at(report, userdata, CSS_DECL_UNKNOWN, line, col, key, val);
         return true;
     }
     if (!is_valid_var_name(key, strlen(key)) || val[0] == '\0') {
-        report_decl(report, userdata, CSS_DECL_INVALID, source, k_start, key, val);
+        report_at(report, userdata, CSS_DECL_INVALID, line, col, key, val);
         return true;
     }
-    size_t line = 1u;
-    size_t col = 1u;
-    source_line_col(source, k_start, &line, &col);
     return sheet_set_var(sh, key, val, line, col);
 }
 
 static bool handle_rule_decl(
     const struct wui_tk_css_sheet_impl *sh,
     css_rule *proto,
-    const char *source,
-    const char *k_start,
+    size_t line,
+    size_t col,
     const char *key,
     const char *val,
     wui_tk_css_diagnostic_fn report,
     void *userdata) {
     int idx = find_prop_idx(key);
     if (idx < 0) {
-        report_decl(report, userdata, CSS_DECL_UNKNOWN, source, k_start, key, val);
+        report_at(report, userdata, CSS_DECL_UNKNOWN, line, col, key, val);
         return true;
     }
     if (!find_var_call(val, val)) {
@@ -2190,12 +2172,9 @@ static bool handle_rule_decl(
         if (res == CSS_DECL_OK && ((proto->set_mask >> (unsigned)idx) & UINT64_C(1)) != 0u) {
             (void)rule_drop_matching_var_props(proto, proto->var_prop_count, (size_t)idx);
         }
-        report_decl(report, userdata, res, source, k_start, key, val);
+        report_at(report, userdata, res, line, col, key, val);
         return true;
     }
-    size_t line = 1u;
-    size_t col = 1u;
-    source_line_col(source, k_start, &line, &col);
     css_var_status st = CSS_VAR_OK;
     css_decl_result res = CSS_DECL_OK;
     bool resolved = try_expand_and_apply(sh, proto, (size_t)idx, val, &st, &res);
@@ -2212,11 +2191,15 @@ static bool parse_rules(
     void *userdata) {
     bool ok = true;
     css_rule proto = { 0 };
+    css_cursor cur = { .at = source, .line = 1u, .col = 1u };
     const char *p = source;
     while (*p) {
         p = skip_ws_and_comments(p);
         if (!*p) break;
         const char *s_start = p;
+        css_cursor_advance(&cur, s_start);
+        size_t s_line = cur.line;
+        size_t s_col = cur.col;
         while (*p && *p != '{') {
             if (p[0] == '/' && p[1] == '*') {
                 p += 2;
@@ -2227,7 +2210,7 @@ static bool parse_rules(
             }
         }
         if (!*p) {
-            report_decl(report, userdata, CSS_DECL_SYNTAX, source, s_start, "rule", "missing '{'");
+            report_at(report, userdata, CSS_DECL_SYNTAX, s_line, s_col, "rule", "missing '{'");
             break;
         }
         const char *s_end = p;
@@ -2239,9 +2222,10 @@ static bool parse_rules(
             p = skip_ws_and_comments(p);
             if (!*p || *p == '}') break;
             const char *k_start = p;
+            css_cursor_advance(&cur, k_start);
             while (*p && *p != ':' && *p != ';' && *p != '}') p++;
             if (*p != ':') {
-                report_decl(report, userdata, CSS_DECL_SYNTAX, source, k_start, "declaration", "missing ':'");
+                report_at(report, userdata, CSS_DECL_SYNTAX, cur.line, cur.col, "declaration", "missing ':'");
                 if (*p == ';') {
                     p++;
                     continue;
@@ -2267,8 +2251,8 @@ static bool parse_rules(
                 goto done;
             }
             bool decl_ok = is_root
-                ? handle_root_decl(sh, source, k_start, key, val, report, userdata)
-                : handle_rule_decl(sh, &proto, source, k_start, key, val, report, userdata);
+                ? handle_root_decl(sh, cur.line, cur.col, key, val, report, userdata)
+                : handle_rule_decl(sh, &proto, cur.line, cur.col, key, val, report, userdata);
             free(key);
             free(val);
             if (!decl_ok) {
@@ -2279,7 +2263,7 @@ static bool parse_rules(
         if (*p == '}') {
             p++;
         } else {
-            report_decl(report, userdata, CSS_DECL_SYNTAX, source, s_start, "rule", "missing '}'");
+            report_at(report, userdata, CSS_DECL_SYNTAX, s_line, s_col, "rule", "missing '}'");
         }
 
         if (is_root) {
@@ -2287,6 +2271,7 @@ static bool parse_rules(
             continue;
         }
 
+        css_cursor sel_cur = { .at = s_start, .line = s_line, .col = s_col };
         const char *sel_ptr = s_start;
         while (sel_ptr < s_end) {
             sel_ptr = skip_ws_and_comments(sel_ptr);
@@ -2317,8 +2302,9 @@ static bool parse_rules(
                         ok = false;
                         goto done;
                     }
-                    report_decl(report, userdata, CSS_DECL_SELECTOR, source, sel_ptr,
-                                sel_copy, "unsupported pseudo-class");
+                    css_cursor_advance(&sel_cur, sel_ptr);
+                    report_at(report, userdata, CSS_DECL_SELECTOR, sel_cur.line, sel_cur.col,
+                              sel_copy, "unsupported pseudo-class");
                     free(sel_copy);
                 }
             }

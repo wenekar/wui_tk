@@ -36,12 +36,12 @@ static wui_tk_vec2i button_measure(
     const wui_tk_css_scale_ctx *ctx = button_scale_ctx(button);
     wui_tk_insets2i pad = wui_tk_css_ctx_insets(ctx, widget->style.padding, 0);
     wui_tk_vec2i extent = wui_tk_insets2i_extent(pad);
-    int32_t border = wui_tk_widget_border_width(widget);
+    wui_tk_vec2i border = wui_tk_insets2i_extent(wui_tk_widget_border_insets(widget));
     const char *text = wui_tk_button_text(button);
     wui_tk_vec2i natural = wui_tk_vec2i_make(
         wui_tk_sat_i32((int64_t)wui_tk_ui_text_width(&font, wui_tk_cstr(text)) +
-                       extent.x + 2 * (int64_t)border),
-        wui_tk_sat_i32((int64_t)font.line_h + extent.y + 2 * (int64_t)border));
+                       extent.x + border.x),
+        wui_tk_sat_i32((int64_t)font.line_h + extent.y + border.y));
     return wui_tk_constraints_clamp(constraints, natural);
 }
 

@@ -79,8 +79,16 @@ enum grid_pipe_id {
 struct grid_push_constants {
     float inv_viewport_size[2];
     uint32_t channel;
-    uint32_t pad;
+    uint32_t rclip_count;
+    float rclip0_rect[4];
+    float rclip0_radii[4];
+    float rclip1_rect[4];
+    float rclip1_radii[4];
 };
+
+WUI_TK_STATIC_ASSERT(sizeof(struct grid_push_constants) == 80 &&
+                     offsetof(struct grid_push_constants, rclip0_rect) == 16,
+                     "grid_push_constants must match grid_uber shader layout");
 
 struct wui_tk_vk_grid_texture {
     VkImage image;
@@ -1198,7 +1206,7 @@ static void pass_begin_view(
     struct grid_push_constants push = {
         .inv_viewport_size = { 2.0f / (float)canvas.x, 2.0f / (float)canvas.y },
         .channel = 0u,
-        .pad = 0u,
+        .rclip_count = 0u,
     };
     ctx->vk.CmdPushConstants(
         cmd, g->pipeline_layout,
@@ -1576,12 +1584,13 @@ struct record_state {
     VkDescriptorSet bound_set;
     wui_tk_rect2i bound_scissor;
     uint32_t bound_channel;
+    int16_t bound_rclip;
     wui_tk_vk_grid_stats stats;
 };
 
 static void flush_draw_batch(
     struct record_state *rs, wui_tk_rect2i scissor, VkDescriptorSet set,
-    int pipe_idx, bool is_subpx, uint32_t first, uint32_t count) {
+    int pipe_idx, bool is_subpx, int16_t rclip, uint32_t first, uint32_t count) {
     if (!count) {
         return;
     }
@@ -1594,6 +1603,27 @@ static void flush_draw_batch(
         set_scissor(ctx, cmd, scissor);
         rs->bound_scissor = scissor;
         rs->stats.scissor_sets++;
+    }
+    if (rclip != rs->bound_rclip) {
+        struct grid_push_constants pc = {0};
+        if (rclip >= 0 && rclip < g->build.n_rclips) {
+            const struct wui_tk_gpu_rclip *rc = &g->build.rclips[rclip];
+            pc.rclip_count = rc->count;
+            memcpy(pc.rclip0_rect, rc->rect[0], sizeof(pc.rclip0_rect));
+            memcpy(pc.rclip0_radii, rc->radii[0], sizeof(pc.rclip0_radii));
+            if (rc->count > 1u) {
+                memcpy(pc.rclip1_rect, rc->rect[1], sizeof(pc.rclip1_rect));
+                memcpy(pc.rclip1_radii, rc->radii[1], sizeof(pc.rclip1_radii));
+            }
+        }
+        ctx->vk.CmdPushConstants(
+            cmd, g->pipeline_layout,
+            VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+            (uint32_t)offsetof(struct grid_push_constants, rclip_count),
+            (uint32_t)(sizeof(pc) - offsetof(struct grid_push_constants, rclip_count)),
+            &pc.rclip_count);
+        rs->bound_rclip = rclip;
+        rs->stats.push_constants++;
     }
     if (set != rs->bound_set) {
         ctx->vk.CmdBindDescriptorSets(
@@ -1636,7 +1666,7 @@ static void flush_draw_batch(
 
 static bool cmd_needs_dual(
     const struct wui_tk_gpu_build *b, const struct wui_tk_gpu_cmd *c) {
-    if (c->kind == WUI_TK_GPU_CMD_SUBPX || c->image < 0) {
+    if (c->kind == WUI_TK_GPU_CMD_SUBPX || c->image < 0 || c->rclip >= 0) {
         return true;
     }
     uint32_t blend = wui_tk_gpu_stream_blend(
@@ -1680,6 +1710,7 @@ static void commands_record(
         .g = g,
         .pset = pset,
         .cmd = cmd,
+        .bound_rclip = -1,
         .stats = {
             .build_cmds = b->n_cmds,
             .instances = total_insts,
@@ -1704,6 +1735,7 @@ static void commands_record(
     VkDescriptorSet batch_set = VK_NULL_HANDLE;
     int batch_pipe = -1;
     bool batch_subpx = false;
+    int16_t batch_rclip = -1;
     bool dual_src = pset->dual_src;
     bool promoted_dual = false;
 
@@ -1721,7 +1753,7 @@ static void commands_record(
         if (!visible) {
             if (batch_count) {
                 flush_draw_batch(
-                    &rs, batch_scissor, batch_set, batch_pipe, batch_subpx,
+                    &rs, batch_scissor, batch_set, batch_pipe, batch_subpx, batch_rclip,
                     batch_first, batch_count);
                 batch_count = 0u;
             }
@@ -1764,12 +1796,13 @@ static void commands_record(
 
         if (batch_count && batch_first + batch_count == cursor &&
             batch_pipe == pipe_idx && batch_subpx == is_subpx &&
-            batch_set == set && wui_tk_rect2i_eq(batch_scissor, scissor)) {
+            batch_rclip == c->rclip && batch_set == set &&
+            wui_tk_rect2i_eq(batch_scissor, scissor)) {
             batch_count += c->count;
         } else {
             if (batch_count) {
                 flush_draw_batch(
-                    &rs, batch_scissor, batch_set, batch_pipe, batch_subpx,
+                    &rs, batch_scissor, batch_set, batch_pipe, batch_subpx, batch_rclip,
                     batch_first, batch_count);
             }
             batch_first = cursor;
@@ -1778,13 +1811,14 @@ static void commands_record(
             batch_set = set;
             batch_pipe = pipe_idx;
             batch_subpx = is_subpx;
+            batch_rclip = c->rclip;
         }
         cursor += c->count;
     }
 
     if (batch_count) {
         flush_draw_batch(
-            &rs, batch_scissor, batch_set, batch_pipe, batch_subpx,
+            &rs, batch_scissor, batch_set, batch_pipe, batch_subpx, batch_rclip,
             batch_first, batch_count);
     }
     g->last_stats = rs.stats;
@@ -1865,7 +1899,7 @@ void wui_tk_vk_grid_record_draws(
     struct grid_push_constants push = {
         .inv_viewport_size = { 2.0f / (float)width, 2.0f / (float)height },
         .channel = 0u,
-        .pad = 0u,
+        .rclip_count = 0u,
     };
     ctx->vk.CmdPushConstants(
         cmd, g->pipeline_layout,

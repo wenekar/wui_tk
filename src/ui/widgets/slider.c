@@ -66,11 +66,11 @@ static wui_tk_vec2i slider_measure(
     int32_t cell_h = wui_tk_widget_cell_h(widget);
     wui_tk_insets2i pad = wui_tk_css_ctx_insets(&widget->style_scale, widget->style.padding, 0);
     wui_tk_vec2i extent = wui_tk_insets2i_extent(pad);
-    int32_t border = wui_tk_widget_border_width(widget);
+    wui_tk_vec2i border = wui_tk_insets2i_extent(wui_tk_widget_border_insets(widget));
     int32_t track = advance > 0 ? SLIDER_TRACK_CELLS * advance : 120;
     wui_tk_vec2i natural = wui_tk_vec2i_make(
-        track + extent.x + 2 * border,
-        cell_h + extent.y + 2 * border);
+        track + extent.x + border.x,
+        cell_h + extent.y + border.y);
     return wui_tk_constraints_clamp(constraints, natural);
 }
 

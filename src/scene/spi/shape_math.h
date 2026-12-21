@@ -54,6 +54,67 @@ WUI_TK_SHAPE_FN int wui_tk_shape_rrect_cov(float x, float y, float x0, float y0,
     return wui_tk_shape_corner_cov(x - cx, y - cy, r);
 }
 
+WUI_TK_SHAPE_FN int wui_tk_shape_rrect_radii_cov(
+    float x, float y, float x0, float y0, float w, float h,
+    float tl, float tr, float br, float bl) {
+    if (x < x0 || x >= x0 + w || y < y0 || y >= y0 + h) {
+        return 0;
+    }
+    float x1 = x0 + w - 1.0f;
+    float y1 = y0 + h - 1.0f;
+    if (tl > 0.0f) {
+        float cx = x0 + tl <= x1 - tl ? x0 + tl : x1 - tl;
+        float cy = y0 + tl <= y1 - tl ? y0 + tl : y1 - tl;
+        if (x < cx && y < cy) {
+            return wui_tk_shape_corner_cov(x - cx, y - cy, tl);
+        }
+    }
+    if (tr > 0.0f) {
+        float cx = x1 - tr >= x0 + tr ? x1 - tr : x0 + tr;
+        float cy = y0 + tr <= y1 - tr ? y0 + tr : y1 - tr;
+        if (x > cx && y < cy) {
+            return wui_tk_shape_corner_cov(x - cx, y - cy, tr);
+        }
+    }
+    if (br > 0.0f) {
+        float cx = x1 - br >= x0 + br ? x1 - br : x0 + br;
+        float cy = y1 - br >= y0 + br ? y1 - br : y0 + br;
+        if (x > cx && y > cy) {
+            return wui_tk_shape_corner_cov(x - cx, y - cy, br);
+        }
+    }
+    if (bl > 0.0f) {
+        float cx = x0 + bl <= x1 - bl ? x0 + bl : x1 - bl;
+        float cy = y1 - bl >= y0 + bl ? y1 - bl : y0 + bl;
+        if (x < cx && y > cy) {
+            return wui_tk_shape_corner_cov(x - cx, y - cy, bl);
+        }
+    }
+    return 255;
+}
+
+WUI_TK_SHAPE_FN int wui_tk_shape_rrect_ring_cov(
+    float x, float y, float x0, float y0, float w, float h, float r, float stroke) {
+    int outer = wui_tk_shape_rrect_cov(x, y, x0, y0, w, h, r);
+    if (outer <= 0) {
+        return 0;
+    }
+    float ix0 = x0 + stroke;
+    float iy0 = y0 + stroke;
+    float iw = w - 2.0f * stroke;
+    float ih = h - 2.0f * stroke;
+    if (iw <= 0.0f || ih <= 0.0f) {
+        return outer;
+    }
+    if (x < ix0 || x >= ix0 + iw || y < iy0 || y >= iy0 + ih) {
+        return outer;
+    }
+    float ir = r - stroke;
+    int inner = ir > 0.0f ? wui_tk_shape_rrect_cov(x, y, ix0, iy0, iw, ih, ir) : 255;
+    int diff = outer - inner;
+    return diff > 0 ? diff : 0;
+}
+
 WUI_TK_SHAPE_FN int wui_tk_shape_circle_cov(float x, float y, float cx, float cy, float r) {
     return wui_tk_shape_corner_cov(x - cx, y - cy, r);
 }

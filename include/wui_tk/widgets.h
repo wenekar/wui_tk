@@ -370,6 +370,10 @@ WUI_TK_EXPORT wui_tk_widget *wui_tk_dropdown_widget(wui_tk_dropdown *dropdown);
 
 #define WUI_TK_MENU_MAX_LEVELS 8
 
+/* Callback invoked on the UI thread when Left at root depth (direction -1) or Right on a
+ * non-submenu item (direction +1) escapes an open menu horizontally. */
+typedef void (*wui_tk_menu_escape_fn)(wui_tk_menu *menu, int32_t direction, void *userdata);
+
 typedef struct wui_tk_menu_desc {
     const wui_tk_menu_item *items;
     wui_tk_action_fn on_action;
@@ -378,6 +382,7 @@ typedef struct wui_tk_menu_desc {
     wui_tk_vec2i pos;
     int32_t count;
     uint32_t hover_delay_ms;
+    wui_tk_menu_escape_fn on_escape;
 } wui_tk_menu_desc;
 
 /* Opens the layer's menu from desc. Returns false for a NULL layer, invalid descriptor,
@@ -389,6 +394,10 @@ WUI_TK_EXPORT void wui_tk_menu_set_action_handler(wui_tk_menu *m, wui_tk_action_
 /* Registers the callback that provides submenu items for a menu item, with its borrowed
  * userdata. Pass NULL fn to clear the provider. Accepts a NULL menu. */
 WUI_TK_EXPORT void wui_tk_menu_set_submenu_provider(wui_tk_menu *m, wui_tk_menu_submenu_provider_fn fn, void *userdata);
+/* Registers the horizontal-escape callback and its borrowed userdata invoked when Left at
+ * root depth (direction -1) or Right on a non-submenu item (direction +1) is pressed. Pass
+ * NULL fn to clear the handler. Accepts a NULL menu. */
+WUI_TK_EXPORT void wui_tk_menu_set_escape_handler(wui_tk_menu *m, wui_tk_menu_escape_fn fn, void *userdata);
 /* Sets the hover delay in milliseconds before a submenu opens. Accepts a NULL menu. */
 WUI_TK_EXPORT void wui_tk_menu_set_hover_delay(wui_tk_menu *m, uint32_t ms);
 /* Opens the menu at the first level with copies of n items. Returns false for a NULL menu,

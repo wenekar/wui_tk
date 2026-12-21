@@ -241,10 +241,12 @@ static void paint_box_and_stroke_test(void) {
     assert(scene.op_count == 6u);
     assert(scene.ops[0].kind == WUI_TK_OP_RECT &&
            scene.ops[0].corner_radii[0] == 6.0f &&
+           scene.ops[0].stroke_width == 2.0f &&
            wui_tk_color_to_argb32(scene.ops[0].color0) == 0xFF112233u &&
            wui_tk_rect2i_eq(scene.ops[0].bounds_px, wui_tk_rect2i_make(10, 20, 40, 24)));
     assert(scene.ops[1].kind == WUI_TK_OP_RECT &&
            scene.ops[1].corner_radii[0] == 4.0f &&
+           scene.ops[1].stroke_width == 0.0f &&
            wui_tk_color_to_argb32(scene.ops[1].color0) == 0xFF445566u &&
            wui_tk_rect2i_eq(scene.ops[1].bounds_px, wui_tk_rect2i_make(12, 22, 36, 20)));
     for (int i = 2; i < 6; i++) {
@@ -318,12 +320,163 @@ static void paint_box_and_stroke_test(void) {
     wui_tk_widget_destroy(&widget);
 }
 
+static void per_edge_border_box_test(void) {
+    wui_tk_css_sheet sheet = {0};
+    assert(wui_tk_css_parse(&sheet, WUI_TK_LIT(
+        ".bottom-only { background: #223344; border-color: #AABBCC; "
+        "border-top-width: 0; border-right-width: 0; border-bottom-width: 2px; border-left-width: 0; }"
+        ".sides { background: #223344; border-color: #AABBCC; "
+        "border-top-width: 0; border-right-width: 1px; border-bottom-width: 0; border-left-width: 3px; }"
+        ".transparent-border { background: #223344; border-color: transparent; border-width: 2px; border-radius: 6px; }")) == WUI_TK_OK);
+
+    wui_tk_css_style st = {0};
+    wui_tk_css_style_resolve(&sheet, WUI_TK_LIT("bottom-only"), (wui_tk_str){0}, (wui_tk_str){0}, 0u, &st);
+    box_probe probe = { .box = wui_tk_paint_box_style_of(&st, NULL) };
+    assert(probe.box.border_insets.top == 0 && probe.box.border_insets.right == 0 &&
+           probe.box.border_insets.bottom == 2 && probe.box.border_insets.left == 0);
+
+    wui_tk_widget w = {0};
+    wui_tk_widget_init(&w, &BOX_PROBE_OPS, &probe);
+    wui_tk_widget_place(&w, wui_tk_rect2i_make(0, 0, 50, 20));
+    wui_tk_scene scene = {0};
+    assert(build_scene(&w, &scene));
+    assert(wui_tk_rect2i_eq(probe.fill, wui_tk_rect2i_make(0, 0, 50, 18)));
+    assert(scene.op_count == 2u);
+    assert(scene.ops[0].kind == WUI_TK_OP_RECT &&
+           wui_tk_color_to_argb32(scene.ops[0].color0) == 0xFFAABBCCu &&
+           wui_tk_rect2i_eq(scene.ops[0].bounds_px, wui_tk_rect2i_make(0, 18, 50, 2)));
+    assert(scene.ops[1].kind == WUI_TK_OP_RECT &&
+           wui_tk_color_to_argb32(scene.ops[1].color0) == 0xFF223344u &&
+           wui_tk_rect2i_eq(scene.ops[1].bounds_px, wui_tk_rect2i_make(0, 0, 50, 18)));
+
+    wui_tk_css_style_resolve(&sheet, WUI_TK_LIT("sides"), (wui_tk_str){0}, (wui_tk_str){0}, 0u, &st);
+    probe.box = wui_tk_paint_box_style_of(&st, NULL);
+    assert(probe.box.border_insets.left == 3 && probe.box.border_insets.right == 1);
+    assert(build_scene(&w, &scene));
+    assert(wui_tk_rect2i_eq(probe.fill, wui_tk_rect2i_make(3, 0, 46, 20)));
+    assert(scene.op_count == 3u);
+    assert(wui_tk_rect2i_eq(scene.ops[0].bounds_px, wui_tk_rect2i_make(0, 0, 3, 20)));
+    assert(wui_tk_rect2i_eq(scene.ops[1].bounds_px, wui_tk_rect2i_make(49, 0, 1, 20)));
+    assert(wui_tk_rect2i_eq(scene.ops[2].bounds_px, wui_tk_rect2i_make(3, 0, 46, 20)));
+
+    wui_tk_css_style_resolve(&sheet, WUI_TK_LIT("transparent-border"), (wui_tk_str){0}, (wui_tk_str){0}, 0u, &st);
+    probe.box = wui_tk_paint_box_style_of(&st, NULL);
+    assert(build_scene(&w, &scene));
+    assert(wui_tk_rect2i_eq(probe.fill, wui_tk_rect2i_make(0, 0, 50, 20)));
+    assert(scene.op_count == 1u && scene.ops[0].corner_radii[0] == 6.0f);
+
+    wui_tk_css_sheet_clear(&sheet);
+    wui_tk_scene_destroy(&scene);
+    wui_tk_widget_destroy(&w);
+}
+
+static void per_edge_border_label_centering_test(void) {
+    wui_tk_css_sheet sheet = {0};
+    assert(wui_tk_css_parse(&sheet, WUI_TK_LIT(
+        ".hint { padding: 3px 8px; background: #1e1e1e; border-color: #3a3a3a; "
+        "border-top-width: 1px; }")) == WUI_TK_OK);
+
+    wui_tk_label label = {0};
+    wui_tk_label_init(&label);
+    wui_tk_label_set_text(&label, "Empty hint");
+    assert(wui_tk_widget_set_class(&label.widget, "hint") == WUI_TK_OK);
+
+    wui_tk_surface surface = {0};
+    wui_tk_surface_init(&surface, NULL, NULL);
+    wui_tk_surface_set_sheet(&surface, &sheet);
+    wui_tk_surface_set_scale(
+        &surface, (wui_tk_css_scale_ctx){ .dpi_scale = 1, .cell_w = 8, .cell_h = 16 });
+    assert(wui_tk_surface_set_root(&surface, &label.widget));
+
+    /* Natural height = 16 (line_h) + 6 (padding) + 1 (top border only) = 23. */
+    wui_tk_vec2i nat = wui_tk_widget_measure(
+        &label.widget, (wui_tk_constraints){ .max = { .x = 400, .y = 100 } });
+    assert(nat.y == 23);
+    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(200, nat.y));
+
+    wui_tk_scene scene = {0};
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    wui_tk_rect2i fill = {0}, text = {0};
+    for (uint32_t i = 0u; i < scene.op_count; i++) {
+        const wui_tk_scene_op *op = &scene.ops[i];
+        if (op->kind == WUI_TK_OP_RECT &&
+            wui_tk_color_to_argb32(op->color0) == 0xFF1E1E1Eu) {
+            fill = op->bounds_px;
+        } else if (op->kind == WUI_TK_OP_GRID_TEXT) {
+            text = wui_tk_scene_grid_text_box(&scene, op);
+        }
+    }
+    /* Fill spans [y=1, y=23) (height 22); text box (height 16) sits symmetrically at [4, 20). */
+    assert(wui_tk_rect2i_eq(fill, wui_tk_rect2i_make(0, 1, 200, 22)));
+    assert(text.y - fill.y == (fill.y + fill.height) - (text.y + text.height));
+
+    wui_tk_scene_destroy(&scene);
+    wui_tk_surface_destroy(&surface);
+    wui_tk_widget_destroy(&label.widget);
+    wui_tk_css_sheet_clear(&sheet);
+}
+
+static void rounded_clip_and_border_layering_test(void) {
+    wui_tk_css_sheet sheet = {0};
+    assert(wui_tk_css_parse(&sheet, WUI_TK_LIT(
+        ".card { background: #112233; border-color: #FF0000; border-width: 2px; "
+        "border-radius: 10px; overflow: hidden; }"
+        ".child { background: #00FF00; width: 100%; height: 100%; }")) == WUI_TK_OK);
+
+    wui_tk_widget *card = wui_tk_column_new(NULL);
+    wui_tk_widget *child = wui_tk_column_new(card);
+    assert(card && child);
+    assert(wui_tk_widget_set_class(card, "card") == WUI_TK_OK);
+    assert(wui_tk_widget_set_class(child, "child") == WUI_TK_OK);
+
+    wui_tk_surface surface = {0};
+    wui_tk_surface_init(&surface, NULL, NULL);
+    wui_tk_surface_set_sheet(&surface, &sheet);
+    assert(wui_tk_surface_set_root(&surface, card));
+    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(80, 60));
+
+    wui_tk_scene scene = {0};
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(scene.op_count == 5u);
+    /* 0: inner container fill */
+    assert(scene.ops[0].kind == WUI_TK_OP_RECT &&
+           wui_tk_color_to_argb32(scene.ops[0].color0) == 0xFF112233u &&
+           scene.ops[0].corner_radii[0] == 8.0f &&
+           scene.ops[0].stroke_width == 0.0f);
+    /* 1: rounded inner clip */
+    assert(scene.ops[1].kind == WUI_TK_OP_PUSH_CLIP &&
+           wui_tk_rect2i_eq(scene.ops[1].bounds_px, wui_tk_rect2i_make(2, 2, 76, 56)) &&
+           scene.ops[1].corner_radii[0] == 8.0f &&
+           scene.ops[1].corner_radii[1] == 8.0f &&
+           scene.ops[1].corner_radii[2] == 8.0f &&
+           scene.ops[1].corner_radii[3] == 8.0f);
+    /* 2: child fill */
+    assert(scene.ops[2].kind == WUI_TK_OP_RECT &&
+           wui_tk_color_to_argb32(scene.ops[2].color0) == 0xFF00FF00u);
+    /* 3: pop clip */
+    assert(scene.ops[3].kind == WUI_TK_OP_POP_CLIP);
+    /* 4: deferred container border ring drawn cleanly over clipped children */
+    assert(scene.ops[4].kind == WUI_TK_OP_RECT &&
+           wui_tk_color_to_argb32(scene.ops[4].color0) == 0xFFFF0000u &&
+           wui_tk_rect2i_eq(scene.ops[4].bounds_px, wui_tk_rect2i_make(0, 0, 80, 60)) &&
+           scene.ops[4].corner_radii[0] == 10.0f &&
+           scene.ops[4].stroke_width == 2.0f);
+
+    wui_tk_scene_destroy(&scene);
+    wui_tk_surface_destroy(&surface);
+    wui_tk_widget_destroy(card);
+    wui_tk_css_sheet_clear(&sheet);
+}
+
 int main(void) {
     paint_order_translation_test();
     clipping_and_zero_test();
     label_text_damage_test();
     moved_widget_damage_test();
     paint_box_and_stroke_test();
+    per_edge_border_box_test();
+    per_edge_border_label_centering_test();
+    rounded_clip_and_border_layering_test();
     wui_tk_ui_shutdown();
     return 0;
 }

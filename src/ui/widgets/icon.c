@@ -45,7 +45,7 @@ static wui_tk_vec2i icon_measure(
     }
     wui_tk_insets2i pad = wui_tk_css_ctx_insets(&widget->style_scale, widget->style.padding, 0);
     wui_tk_vec2i extent = wui_tk_insets2i_extent(pad);
-    int32_t border = wui_tk_widget_border_width(widget);
+    wui_tk_vec2i border = wui_tk_insets2i_extent(wui_tk_widget_border_insets(widget));
     int64_t width = 0;
     int64_t height = 0;
     if (icon->state.image.pixels && icon->state.image.size.x > 0 && icon->state.image.size.y > 0) {
@@ -58,8 +58,8 @@ static wui_tk_vec2i icon_measure(
         height = font.line_h;
     }
     wui_tk_vec2i natural = wui_tk_vec2i_make(
-        wui_tk_sat_i32(width + extent.x + 2 * (int64_t)border),
-        wui_tk_sat_i32(height + extent.y + 2 * (int64_t)border));
+        wui_tk_sat_i32(width + extent.x + border.x),
+        wui_tk_sat_i32(height + extent.y + border.y));
     return wui_tk_constraints_clamp(constraints, natural);
 }
 

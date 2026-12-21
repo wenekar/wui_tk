@@ -27,15 +27,15 @@ static const wui_tk_css_scale_ctx *input_scale(const wui_tk_input *in) {
 }
 
 static wui_tk_rect2i content_rect(const wui_tk_input *in) {
-    wui_tk_rect2i fill = wui_tk_rect2i_inset(
+    wui_tk_rect2i fill = wui_tk_rect2i_apply_insets(
         wui_tk_rect2i_make(0, 0, in->widget.bounds.width, in->widget.bounds.height),
-        wui_tk_widget_border_width(&in->widget));
+        wui_tk_widget_border_insets(&in->widget));
     return wui_tk_rect2i_apply_insets(
         fill, wui_tk_css_ctx_insets(input_scale(in), in->widget.style.padding, 0));
 }
 
 int32_t wui_tk_input_text_inset(const wui_tk_input *in) {
-    return in ? wui_tk_widget_border_width(&in->widget) +
+    return in ? wui_tk_widget_border_insets(&in->widget).left +
                 wui_tk_css_ctx_inset(input_scale(in), in->widget.style.padding.edges[3], 0)
               : 0;
 }
@@ -1187,11 +1187,11 @@ static wui_tk_vec2i input_measure(
     wui_tk_constraints constraints) {
     const wui_tk_input *in = input_of(widget);
     wui_tk_insets2i pad = wui_tk_css_ctx_insets(input_scale(in), widget->style.padding, 0);
-    int32_t border = wui_tk_widget_border_width(&in->widget);
+    wui_tk_vec2i border = wui_tk_insets2i_extent(wui_tk_widget_border_insets(&in->widget));
     wui_tk_ui_font font = input_font(in);
     wui_tk_vec2i size = wui_tk_vec2i_make(
-        8 * wui_tk_widget_cell_w(&in->widget) + pad.left + pad.right + 2 * border,
-        font.line_h + pad.top + pad.bottom + 2 * border);
+        8 * wui_tk_widget_cell_w(&in->widget) + pad.left + pad.right + border.x,
+        font.line_h + pad.top + pad.bottom + border.y);
     return wui_tk_constraints_clamp(constraints, size);
 }
 

@@ -2,6 +2,7 @@
 
 #include "ui/ui_internal.h"
 
+#include "wui_tk/unicode.h"
 #include "wui_tk/widgets.h"
 #include <stdlib.h>
 
@@ -195,26 +196,123 @@ static void pop_level(wui_tk_menu *m) {
     report_highlight(m);
 }
 
+static uint32_t fold_unicode(uint32_t cp) {
+    if (cp >= 'A' && cp <= 'Z') {
+        return cp + 32u;
+    }
+    if ((cp >= 0x00C0u && cp <= 0x00D6u) || (cp >= 0x00D8u && cp <= 0x00DEu)) {
+        return cp + 32u;
+    }
+    if (cp >= 0x0100u && cp <= 0x012Eu) {
+        return (cp & 1u) == 0u ? cp + 1u : cp;
+    }
+    if (cp >= 0x0132u && cp <= 0x0136u) {
+        return (cp & 1u) == 0u ? cp + 1u : cp;
+    }
+    if (cp >= 0x0139u && cp <= 0x0147u) {
+        return (cp & 1u) != 0u ? cp + 1u : cp;
+    }
+    if (cp >= 0x014Au && cp <= 0x0176u) {
+        return (cp & 1u) == 0u ? cp + 1u : cp;
+    }
+    if (cp == 0x0178u) {
+        return 0x00FFu;
+    }
+    if (cp >= 0x0179u && cp <= 0x017Du) {
+        return (cp & 1u) != 0u ? cp + 1u : cp;
+    }
+    if ((cp >= 0x0391u && cp <= 0x03A1u) || (cp >= 0x03A3u && cp <= 0x03ABu)) {
+        return cp + 32u;
+    }
+    if (cp >= 0x0410u && cp <= 0x042Fu) {
+        return cp + 32u;
+    }
+    if (cp >= 0x0400u && cp <= 0x040Fu) {
+        return cp + 0x50u;
+    }
+    return cp;
+}
+
+static uint32_t fold_turkish(uint32_t cp) {
+    if (cp == 0x0130u) {
+        return 'i';
+    }
+    if (cp == 'I') {
+        return 0x0131u;
+    }
+    return fold_unicode(cp);
+}
+
+static uint32_t fold_general(uint32_t cp) {
+    if (cp == 0x0130u || cp == 0x0131u) {
+        return 'i';
+    }
+    return fold_unicode(cp);
+}
+
+static uint32_t label_mnemonic_cp(const char *label) {
+    if (!label || label[0] == '\0') {
+        return 0u;
+    }
+    const char *key = NULL;
+    for (const char *p = label; *p; p++) {
+        if (*p == '&') {
+            if (p[1] == '&') {
+                p++;
+                continue;
+            }
+            if (p[1] != '\0') {
+                key = p + 1;
+                break;
+            }
+        }
+    }
+    if (!key) {
+        key = label;
+    }
+    uint32_t cp = 0u;
+    int step = wui_tk_utf8_decode_one(wui_tk_cstr(key), &cp);
+    if (step <= 0) {
+        return (unsigned char)key[0];
+    }
+    /* Normalize NFD 'I' + COMBINING DOT ABOVE (U+0307) to Turkish dotted capital 'İ'. */
+    if (cp == 'I' && key[step] != '\0') {
+        uint32_t next_cp = 0u;
+        if (wui_tk_utf8_decode_one(wui_tk_cstr(key + step), &next_cp) > 0 &&
+            next_cp == 0x0307u) {
+            return 0x0130u;
+        }
+    }
+    return cp;
+}
+
 static bool mnemonic(wui_tk_menu *m, wui_tk_menu_level *top, uint32_t ch, uint32_t modifiers) {
-    int want = tolower((int)ch);
-    for (int32_t i = 0; i < wui_tk_list_count(&top->list); i++) {
-        const wui_tk_list_item *it = wui_tk_list_item_at(&top->list, i);
-        if (!it->label || (it->flags & (WUI_TK_LIST_ITEM_DISABLED | WUI_TK_LIST_ITEM_SEPARATOR)) != 0u) {
-            continue;
+    uint32_t want_tr = fold_turkish(ch);
+    uint32_t want_gen = fold_general(ch);
+    int32_t count = wui_tk_list_count(&top->list);
+    /* Pass 0 prefers Turkish dotted/dotless-I exact matches (i/İ vs ı/I); pass 1 falls
+       back to general case folding so English 'i' matches 'I'. */
+    for (int pass = 0; pass < 2; pass++) {
+        uint32_t want = pass == 0 ? want_tr : want_gen;
+        for (int32_t i = 0; i < count; i++) {
+            const wui_tk_list_item *it = wui_tk_list_item_at(&top->list, i);
+            if (!it->label || (it->flags & (WUI_TK_LIST_ITEM_DISABLED | WUI_TK_LIST_ITEM_SEPARATOR)) != 0u) {
+                continue;
+            }
+            uint32_t cp = label_mnemonic_cp(it->label);
+            uint32_t got = pass == 0 ? fold_turkish(cp) : fold_general(cp);
+            if (got != want) {
+                continue;
+            }
+            wui_tk_list_select(&top->list, i);
+            report_highlight(m);
+            if ((it->flags & WUI_TK_LIST_ITEM_SUBMENU) != 0u) {
+                open_submenu(m, top->depth, i, true);
+            } else {
+                activate(m, top, i, modifiers);
+            }
+            return true;
         }
-        const char *amp = strchr(it->label, '&');
-        const char *key = (amp && amp[1]) ? amp + 1 : it->label;
-        if (tolower((unsigned char)key[0]) != want) {
-            continue;
-        }
-        wui_tk_list_select(&top->list, i);
-        report_highlight(m);
-        if ((it->flags & WUI_TK_LIST_ITEM_SUBMENU) != 0u) {
-            open_submenu(m, top->depth, i, true);
-        } else {
-            activate(m, top, i, modifiers);
-        }
-        return true;
     }
     return false;
 }
@@ -236,6 +334,12 @@ static void menu_key(wui_tk_menu *m, const wui_tk_key_event *key) {
         else wui_tk_menu_close(m);
         return;
     case WUI_TK_UI_KEY_LEFT:
+        if (m->state.n_levels > 1) {
+            pop_level(m);
+        } else if (m->state.on_escape) {
+            m->state.on_escape(m, -1, m->state.escape_userdata);
+        }
+        return;
     case WUI_TK_UI_KEY_BACKSPACE:
         if (m->state.n_levels > 1) pop_level(m);
         return;
@@ -265,10 +369,16 @@ static void menu_key(wui_tk_menu *m, const wui_tk_key_event *key) {
         return;
     }
     case WUI_TK_UI_KEY_RIGHT:
+        if (it && (it->flags & WUI_TK_LIST_ITEM_SUBMENU) != 0u) {
+            open_submenu(m, top->depth, selected, true);
+        } else if (m->state.on_escape) {
+            m->state.on_escape(m, 1, m->state.escape_userdata);
+        }
+        return;
     case WUI_TK_UI_KEY_ENTER:
         if (it && (it->flags & WUI_TK_LIST_ITEM_SUBMENU) != 0u) {
             open_submenu(m, top->depth, selected, true);
-        } else if (it && key->key == WUI_TK_UI_KEY_ENTER) {
+        } else if (it) {
             activate(m, top, selected, key->mods);
         }
         return;
@@ -278,7 +388,9 @@ static void menu_key(wui_tk_menu *m, const wui_tk_key_event *key) {
             else wui_tk_menu_close(m);
             return;
         }
-        if (key->text && key->text <= 0x7fu && isprint((int)key->text) &&
+        if (key->text &&
+            ((key->text <= 0x7fu && isprint((int)key->text)) ||
+             (key->text >= 0x80u && key->text <= 0x10FFFFu)) &&
             (key->mods & (WUI_TK_UI_MOD_ALT | WUI_TK_UI_MOD_CTRL | WUI_TK_UI_MOD_SUPER)) == 0u) {
             mnemonic(m, top, key->text, key->mods);
         }
@@ -298,17 +410,27 @@ static bool level_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
     case WUI_TK_EVENT_KEY:
         menu_key(m, &event->data.key);
         return true;
-    case WUI_TK_EVENT_TEXT:
-        for (size_t i = 0u; m->state.open && i < event->data.text.len; i++) {
-            unsigned char c = (unsigned char)event->data.text.data[i];
-            if (c < 0x80u) {
+    case WUI_TK_EVENT_TEXT: {
+        size_t i = 0u;
+        while (m->state.open && i < event->data.text.len) {
+            uint32_t cp = 0u;
+            wui_tk_str rem = wui_tk_str_from(
+                event->data.text.data + i, event->data.text.len - i);
+            int step = wui_tk_utf8_decode_one(rem, &cp);
+            if (step <= 0) {
+                i++;
+                continue;
+            }
+            i += (size_t)step;
+            if (cp >= 0x20u && cp != 0x7fu) {
                 wui_tk_key_event kev = {0};
                 kev.key = WUI_TK_UI_KEY_CHAR;
-                kev.text = c;
+                kev.text = cp;
                 menu_key(m, &kev);
             }
         }
         return true;
+    }
     case WUI_TK_EVENT_POINTER:
         if (event->data.pointer.kind == WUI_TK_POINTER_MOTION) {
             if (m->state.open) {
@@ -399,6 +521,17 @@ void wui_tk_menu_set_submenu_provider(
     }
     m->state.submenu = fn;
     m->state.submenu_userdata = userdata;
+}
+
+void wui_tk_menu_set_escape_handler(
+    wui_tk_menu *m,
+    wui_tk_menu_escape_fn fn,
+    void *userdata) {
+    if (!m) {
+        return;
+    }
+    m->state.on_escape = fn;
+    m->state.escape_userdata = userdata;
 }
 
 void wui_tk_menu_set_hover_delay(wui_tk_menu *m, uint32_t ms) {
@@ -637,6 +770,7 @@ bool wui_tk_menu_show(wui_tk_menu_layer *layer, const wui_tk_menu_desc *desc) {
     wui_tk_menu_close(menu);
     wui_tk_menu_set_action_handler(menu, desc->on_action, desc->userdata);
     wui_tk_menu_set_submenu_provider(menu, desc->on_submenu, desc->userdata);
+    wui_tk_menu_set_escape_handler(menu, desc->on_escape, desc->userdata);
     wui_tk_menu_set_hover_delay(menu, desc->hover_delay_ms);
     if (!wui_tk_menu_open(menu, desc->items, desc->count)) {
         return false;

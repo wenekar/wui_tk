@@ -1211,8 +1211,30 @@ static void test_overflow_shorthand_and_longhands(void) {
     assert(wui_tk_css_style_layout_eq(&a, &b));
 }
 
+static void test_incremental_line_col_accuracy(void) {
+    wui_tk_css_sheet sheet = {0};
+    css_messages messages = {0};
+    const char *css =
+        ".a {\n"
+        "    color: #112233;\n"
+        "    bogus-one: 1;\n"
+        "}\r\n"
+        "/* multi-line\n"
+        "   comment */\n"
+        ".b { width: 10px; bogus-two: 2; }\n";
+    assert(wui_tk_css_parse_with_diagnostics(
+        &sheet, wui_tk_cstr(css), record_css_message, &messages) == WUI_TK_OK);
+    assert(messages.count == 2);
+    assert(strcmp(messages.property[0], "bogus-one") == 0);
+    assert(messages.line[0] == 3u && messages.column[0] == 5u);
+    assert(strcmp(messages.property[1], "bogus-two") == 0);
+    assert(messages.line[1] == 7u && messages.column[1] == 19u);
+    wui_tk_css_sheet_clear(&sheet);
+}
+
 int main(void) {
     test_declaration_diagnostics();
+    test_incremental_line_col_accuracy();
     test_overflow_shorthand_and_longhands();
     test_css_parsing();
     test_insets_and_named_colors();

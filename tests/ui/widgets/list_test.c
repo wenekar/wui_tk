@@ -585,8 +585,36 @@ static void splice_preserves_selection_test(void) {
     wui_tk_widget_destroy(wui_tk_list_widget(list));
 }
 
+static void disabled_item_does_not_paint_hover_test(void) {
+    const wui_tk_list_item items[] = {
+        { .label = "Enabled", .action = 1 },
+        { .label = "Disabled", .action = 2, .flags = WUI_TK_LIST_ITEM_DISABLED },
+    };
+    wui_tk_css_sheet sheet = {0};
+    assert(wui_tk_css_parse(&sheet, WUI_TK_LIT(
+        ".menu-item:hover { background: #11EE22; }")) == WUI_TK_OK);
+    struct fixture f;
+    show(
+        &f,
+        items,
+        2,
+        &sheet,
+        (wui_tk_css_scale_ctx){ .dpi_scale = 1, .cell_w = 8, .cell_h = 16 });
+    pointer(&f.surface, WUI_TK_POINTER_MOTION, row_center(&f.list, 1));
+    build(&f);
+    assert(!row_filled_with(&f, 1, 0x11EE22u));
+
+    pointer(&f.surface, WUI_TK_POINTER_MOTION, row_center(&f.list, 0));
+    build(&f);
+    assert(row_filled_with(&f, 0, 0x11EE22u));
+
+    teardown(&f);
+    wui_tk_css_sheet_clear(&sheet);
+}
+
 int main(void) {
     splice_preserves_selection_test();
+    disabled_item_does_not_paint_hover_test();
     label_and_shortcut_do_not_overlap_test();
     click_activates_item_test();
     hover_follows_pointer_test();

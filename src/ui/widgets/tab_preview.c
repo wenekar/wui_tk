@@ -132,7 +132,8 @@ typedef struct horiz_fit {
 } horiz_fit;
 
 static horiz_fit fit_horiz(const wui_tk_tab_preview *p, const ui_tab_preview_skin *s) {
-    int32_t chrome_w = 2 * s->box.border_width + s->pad.left + s->pad.right;
+    wui_tk_vec2i be = wui_tk_insets2i_extent(s->box.border_insets);
+    int32_t chrome_w = be.x + s->pad.left + s->pad.right;
     int32_t want = s->width - chrome_w;
     if (want < 1) {
         want = 1;
@@ -184,7 +185,8 @@ static preview_budget compute_budget(
     if (wui_tk_rect2i_is_empty(h.box) || h.max_w <= 0) {
         return (preview_budget){ .box = h.box };
     }
-    int32_t title_h = 2 * s->box.border_width + s->pad.top + title_line_h(&p->widget) +
+    wui_tk_vec2i be = wui_tk_insets2i_extent(s->box.border_insets);
+    int32_t title_h = be.y + s->pad.top + title_line_h(&p->widget) +
                       s->pad.bottom;
     int32_t avail_h = p->state.dragging ? h.box.height : hover_avail_height(p, h.box);
     if (avail_h < title_h) {
@@ -212,9 +214,9 @@ static preview_card card_layout(
     const wui_tk_tab_preview *p,
     const ui_tab_preview_skin *s) {
     int32_t cell_h = title_line_h(&p->widget);
-    int32_t border = s->box.border_width;
-    int32_t x = border + s->pad.left;
-    int32_t y = border + s->pad.top;
+    wui_tk_insets2i b = s->box.border_insets;
+    int32_t x = b.left + s->pad.left;
+    int32_t y = b.top + s->pad.top;
     int32_t want_w = fit_horiz(p, s).width;
     wui_tk_vec2i img = p->state.image.size;
     int32_t content_w = want_w > img.x ? want_w : img.x;
@@ -224,7 +226,7 @@ static preview_card card_layout(
     y += cell_h + (img.y > 0 ? s->gap : 0);
     l.image = wui_tk_rect2i_make(x, y, img.x, img.y);
     y += img.y;
-    l.size = wui_tk_vec2i_make(x + content_w + s->pad.right + border, y + s->pad.bottom + border);
+    l.size = wui_tk_vec2i_make(x + content_w + s->pad.right + b.right, y + s->pad.bottom + b.bottom);
     return l;
 }
 
@@ -598,8 +600,7 @@ static void preview_debug_parts(
     }
     ui_tab_preview_skin s = skin_of(widget, p->state.dragging);
     wui_tk_rect2i box = wui_tk_rect2i_make(0, 0, widget->bounds.width, widget->bounds.height);
-    wui_tk_rect2i fill = s.box.border_width > 0
-        ? wui_tk_rect2i_inset(box, s.box.border_width) : box;
+    wui_tk_rect2i fill = wui_tk_rect2i_apply_insets(box, s.box.border_insets);
     if (wui_tk_rect2i_is_empty(fill)) {
         return;
     }

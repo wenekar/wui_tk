@@ -57,7 +57,7 @@ static wui_tk_vec2i toggle_measure(
     wui_tk_widget_font(widget, NULL, 0u, &font);
     wui_tk_insets2i pad = wui_tk_css_ctx_insets(&widget->style_scale, widget->style.padding, 0);
     wui_tk_vec2i extent = wui_tk_insets2i_extent(pad);
-    int32_t border = wui_tk_widget_border_width(widget);
+    wui_tk_vec2i border = wui_tk_insets2i_extent(wui_tk_widget_border_insets(widget));
     wui_tk_vec2i indicator = toggle_indicator_size(toggle);
     const char *label = wui_tk_toggle_label(toggle);
     int64_t gap = 0;
@@ -68,8 +68,8 @@ static wui_tk_vec2i toggle_measure(
     }
     int64_t row_h = indicator.y > font.line_h ? indicator.y : font.line_h;
     wui_tk_vec2i natural = wui_tk_vec2i_make(
-        wui_tk_sat_i32((int64_t)indicator.x + gap + label_w + extent.x + 2 * (int64_t)border),
-        wui_tk_sat_i32(row_h + extent.y + 2 * (int64_t)border));
+        wui_tk_sat_i32((int64_t)indicator.x + gap + label_w + extent.x + border.x),
+        wui_tk_sat_i32(row_h + extent.y + border.y));
     return wui_tk_constraints_clamp(constraints, natural);
 }
 

@@ -36,6 +36,79 @@ bool wui_tk_paint_box_shadow(
         style->shadow_color);
 }
 
+static wui_tk_insets2i resolved_border_insets(const wui_tk_paint_box_style *style) {
+    wui_tk_insets2i b = style->border_insets;
+    if (b.top < 0) b.top = 0;
+    if (b.right < 0) b.right = 0;
+    if (b.bottom < 0) b.bottom = 0;
+    if (b.left < 0) b.left = 0;
+    if (b.top == 0 && b.right == 0 && b.bottom == 0 && b.left == 0 && style->border_width > 0) {
+        b.top = b.right = b.bottom = b.left = style->border_width;
+    }
+    return b;
+}
+
+static bool border_insets_has_any(wui_tk_insets2i b) {
+    return b.top > 0 || b.right > 0 || b.bottom > 0 || b.left > 0;
+}
+
+static bool border_insets_uniform(wui_tk_insets2i b) {
+    return b.top == b.right && b.top == b.bottom && b.top == b.left;
+}
+
+static int32_t border_insets_max(wui_tk_insets2i b) {
+    int32_t m = b.top > b.right ? b.top : b.right;
+    if (b.bottom > m) m = b.bottom;
+    if (b.left > m) m = b.left;
+    return m;
+}
+
+static bool paint_box_border(
+    wui_tk_paint_context *paint,
+    wui_tk_rect2i local,
+    const wui_tk_paint_box_style *style) {
+    wui_tk_insets2i b = resolved_border_insets(style);
+    if (!border_insets_has_any(b) || style->border_color.a == 0u) {
+        return true;
+    }
+    int32_t radius = style->radius > 0 ? style->radius : 0;
+    if (border_insets_uniform(b)) {
+        if (radius > 0) {
+            return wui_tk_scene_add_rounded_rect_stroke_px(
+                paint->scene, local, radius, b.top, style->border_color) == WUI_TK_OK;
+        }
+        return wui_tk_paint_rect_stroke(paint, local, b.top, style->border_color);
+    }
+    return wui_tk_scene_add_rect_border_px(paint->scene, local, b, style->border_color) == WUI_TK_OK;
+}
+
+static bool paint_box_fill(
+    wui_tk_paint_context *paint,
+    wui_tk_rect2i local,
+    const wui_tk_paint_box_style *style,
+    wui_tk_rect2i *out_fill) {
+    wui_tk_insets2i b = resolved_border_insets(style);
+    bool has_border = border_insets_has_any(b) && style->border_color.a > 0u;
+    int32_t radius = style->radius > 0 ? style->radius : 0;
+    wui_tk_rect2i fill = has_border
+        ? wui_tk_rect2i_apply_insets(local, b)
+        : local;
+    if (wui_tk_rect2i_is_empty(fill)) {
+        return true;
+    }
+    if (style->bg_color.a > 0u) {
+        int32_t max_b = has_border ? border_insets_max(b) : 0;
+        int32_t fill_radius = radius > max_b ? radius - max_b : 0;
+        if (!wui_tk_paint_rounded_rect(paint, fill, fill_radius, style->bg_color)) {
+            return false;
+        }
+    }
+    if (out_fill) {
+        *out_fill = fill;
+    }
+    return true;
+}
+
 wui_tk_paint_box_style wui_tk_paint_box_style_of(
     const wui_tk_css_style *style,
     const wui_tk_css_scale_ctx *scale) {
@@ -50,6 +123,7 @@ wui_tk_paint_box_style wui_tk_paint_box_style_of(
     if ((style->has_flags & WUI_TK_CSS_HAS_BORDER_COLOR) != 0u) {
         out.border_color = wui_tk_color_opacity(style->border_color, opacity);
     }
+    out.border_insets = wui_tk_css_border_insets(style, scale);
     out.border_width = wui_tk_css_border_width(style, scale);
     out.radius = wui_tk_css_resolve_int(style->border_radius, 0.0f, 0.0f, scale, true);
     (void)wui_tk_paint_shadow_style_of(style, scale, out.radius, &out);
@@ -71,30 +145,10 @@ bool wui_tk_paint_box(
     if (wui_tk_rect2i_is_empty(local)) {
         return true;
     }
-    int32_t border = style->border_width > 0 ? style->border_width : 0;
-    int32_t radius = style->radius > 0 ? style->radius : 0;
-    if (border > 0 && style->border_color.a > 0u) {
-        bool ok = radius > 0
-            ? wui_tk_paint_rounded_rect(paint, local, radius, style->border_color)
-            : wui_tk_paint_rect_stroke(paint, local, border, style->border_color);
-        if (!ok) {
-            return false;
-        }
+    if (!paint_box_border(paint, local, style)) {
+        return false;
     }
-    wui_tk_rect2i fill = border > 0 ? wui_tk_rect2i_inset(local, border) : local;
-    if (wui_tk_rect2i_is_empty(fill)) {
-        return true;
-    }
-    if (style->bg_color.a > 0u) {
-        int32_t fill_radius = radius > border ? radius - border : 0;
-        if (!wui_tk_paint_rounded_rect(paint, fill, fill_radius, style->bg_color)) {
-            return false;
-        }
-    }
-    if (out_fill) {
-        *out_fill = fill;
-    }
-    return true;
+    return paint_box_fill(paint, local, style, out_fill);
 }
 
 wui_tk_rect2i wui_tk_paint_bounds(const wui_tk_paint_context *paint) {
@@ -222,16 +276,57 @@ static void paint_tree(const struct wui_tk_widget *widget, wui_tk_scene *scene) 
         .size = wui_tk_rect2i_size(widget->bounds),
         .widget = widget
     };
-    if (widget->ops && widget->ops->paint) {
+    bool clip = wui_tk_widget_clips(widget) && visible_children(widget);
+    wui_tk_paint_box_style box_style = { 0 };
+    wui_tk_insets2i border_insets = { 0 };
+    bool defer_box_border = false;
+    if (clip) {
+        box_style = wui_tk_paint_box_style_of(&widget->style, &widget->style_scale);
+        border_insets = resolved_border_insets(&box_style);
+        bool has_border = border_insets_has_any(border_insets) && box_style.border_color.a > 0u;
+        defer_box_border = wui_tk_widget_is_box(widget) && has_border && box_style.radius > 0;
+    }
+    if (defer_box_border) {
+        (void)paint_box_fill(&paint, wui_tk_paint_bounds(&paint), &box_style, NULL);
+    } else if (widget->ops && widget->ops->paint) {
         widget->ops->paint(widget, &paint);
     }
-    bool clip = wui_tk_widget_clips(widget) && visible_children(widget);
     wui_tk_rect2i clip_rect = wui_tk_widget_clip_rect(widget);
-    if (clip && !wui_tk_paint_push_clip(
-            &paint,
-            wui_tk_rect2i_translate(
-                clip_rect, wui_tk_vec2i_sub(wui_tk_vec2i_make(0, 0), wui_tk_rect2i_pos(widget->bounds))))) {
-        return;
+    if (clip) {
+        wui_tk_rect2i local_clip = wui_tk_rect2i_translate(
+            clip_rect,
+            wui_tk_vec2i_sub(wui_tk_vec2i_make(0, 0), wui_tk_rect2i_pos(widget->bounds)));
+        bool pushed = false;
+        bool ov_x = wui_tk_widget_overflow(widget, 0) != WUI_TK_CSS_OVERFLOW_VISIBLE;
+        bool ov_y = wui_tk_widget_overflow(widget, 1) != WUI_TK_CSS_OVERFLOW_VISIBLE;
+        bool ops_clip = widget->ops && widget->ops->clip_children;
+        if (box_style.radius > 0 && (ov_x || ops_clip) && (ov_y || ops_clip)) {
+            int32_t r = box_style.radius;
+            int32_t radii[4] = { r, r, r, r };
+            if (ov_x || ov_y) {
+                /* Overflow clips already inset to the padding box; subtract adjacent border
+                   widths so child corners follow the inner edge of the rounded border. */
+                int32_t tl = wui_tk_max_i32(border_insets.top, border_insets.left);
+                int32_t tr = wui_tk_max_i32(border_insets.top, border_insets.right);
+                int32_t br = wui_tk_max_i32(border_insets.bottom, border_insets.right);
+                int32_t bl = wui_tk_max_i32(border_insets.bottom, border_insets.left);
+                radii[0] = r > tl ? r - tl : 0;
+                radii[1] = r > tr ? r - tr : 0;
+                radii[2] = r > br ? r - br : 0;
+                radii[3] = r > bl ? r - bl : 0;
+            }
+            if (radii[0] > 0 || radii[1] > 0 || radii[2] > 0 || radii[3] > 0) {
+                pushed = wui_tk_scene_push_rounded_clip_radii_px(
+                    paint.scene, local_clip, radii) == WUI_TK_OK;
+            } else {
+                pushed = wui_tk_paint_push_clip(&paint, local_clip);
+            }
+        } else {
+            pushed = wui_tk_paint_push_clip(&paint, local_clip);
+        }
+        if (!pushed) {
+            return;
+        }
     }
     /* A scroll container skips children outside its viewport, so a long scrolled list emits
        scene operations only for the rows on screen. */
@@ -248,6 +343,9 @@ static void paint_tree(const struct wui_tk_widget *widget, wui_tk_scene *scene) 
     }
     if (clip) {
         (void)wui_tk_paint_pop_clip(&paint);
+    }
+    if (defer_box_border && !scene->overflow) {
+        (void)paint_box_border(&paint, wui_tk_paint_bounds(&paint), &box_style);
     }
     wui_tk_scene_end_scope(scene);
 }

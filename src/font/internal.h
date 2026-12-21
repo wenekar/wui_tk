@@ -18,6 +18,9 @@
 #include <stdint.h>
 
 #define WUI_TK_FONT_REF_SIZE_PX 64
+/* Internal rasterizer flag: suppress subpixel LCD antialiasing for icon and symbol faces
+ * so thin geometric strokes never exhibit RGB color fringing on dark or colored backgrounds. */
+#define WUI_TK_FONT_RASTER_NO_SUBPX (1u << 17)
 #define WUI_TK_FONT_ATLAS_DEFAULT_INIT 512u
 #define WUI_TK_FONT_ATLAS_DEFAULT_MAX 4096u
 /* Slots of the set of dropped glyph keys in wui_tk_atlas_storage (a power of two). The set

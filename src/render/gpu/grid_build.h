@@ -104,6 +104,12 @@ enum wui_tk_gpu_cmd_kind {
     WUI_TK_GPU_CMD_SHAPE = 2
 };
 
+struct wui_tk_gpu_rclip {
+    uint32_t count;
+    float rect[2][4];
+    float radii[2][4];
+};
+
 struct wui_tk_gpu_cmd {
     wui_tk_rect2i scissor;
     uint32_t start;
@@ -111,10 +117,12 @@ struct wui_tk_gpu_cmd {
     uint8_t kind;
     uint8_t stream;
     int16_t image;
+    int16_t rclip;
+    uint16_t pad;
 };
 
-WUI_TK_STATIC_ASSERT(sizeof(struct wui_tk_gpu_cmd) == 28,
-                     "wui_tk_gpu_cmd packs to 28 bytes");
+WUI_TK_STATIC_ASSERT(sizeof(struct wui_tk_gpu_cmd) == 32,
+                     "wui_tk_gpu_cmd packs to 32 bytes");
 
 struct wui_tk_gpu_upload {
     uint16_t x;
@@ -166,6 +174,10 @@ struct wui_tk_gpu_build {
     wui_tk_image_handle *gpu_images;
     int n_gpu_images;
     int cap_gpu_images;
+    struct wui_tk_gpu_rclip *rclips;
+    int n_rclips;
+    int cap_rclips;
+    int16_t active_rclip;
     uint64_t frame;
 
 #ifdef WUI_TK_ENABLE_CELL_GRID

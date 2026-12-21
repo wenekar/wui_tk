@@ -381,17 +381,39 @@ wui_tk_status wui_tk_widget_set_class(wui_tk_widget *widget, const char *class_n
     if (!widget || widget->impl.destroyed) {
         return WUI_TK_ERR_INVALID_ARG;
     }
+    const char *builtin = widget->impl.builtin_class;
+    const char *current = widget->impl.style_class;
+    bool has_extra = class_names && *class_names;
+    if (!has_extra) {
+        if (current == builtin || (current && builtin && strcmp(current, builtin) == 0)) {
+            return WUI_TK_OK;
+        }
+    } else if (current) {
+        size_t base_len = builtin ? strlen(builtin) : 0u;
+        size_t extra_len = strlen(class_names);
+        size_t cur_len = strlen(current);
+        if (base_len == 0u) {
+            if (cur_len == extra_len && memcmp(current, class_names, extra_len) == 0) {
+                return WUI_TK_OK;
+            }
+        } else if (cur_len == base_len + 1u + extra_len &&
+                   memcmp(current, builtin, base_len) == 0 &&
+                   current[base_len] == ' ' &&
+                   memcmp(current + base_len + 1u, class_names, extra_len) == 0) {
+            return WUI_TK_OK;
+        }
+    }
     char *classes = NULL;
-    if (class_names && *class_names) {
+    if (has_extra) {
         wui_tk_status status = wui_tk_widget_copy_classes(
-            widget->impl.builtin_class, wui_tk_cstr(class_names), &classes);
+            builtin, wui_tk_cstr(class_names), &classes);
         if (status != WUI_TK_OK) {
             return status;
         }
     }
     free(widget->impl.owned_class);
     widget->impl.owned_class = classes;
-    widget->impl.style_class = classes ? classes : widget->impl.builtin_class;
+    widget->impl.style_class = classes ? classes : builtin;
     identity_changed(widget);
     return WUI_TK_OK;
 }
@@ -557,6 +579,11 @@ void wui_tk_widget_set_hidden(wui_tk_widget *widget, bool hidden) {
         widget->parent ? widget->parent : widget,
         WUI_TK_WIDGET_INVALIDATE_MEASURE);
     wui_tk_surface *surface = widget->impl.surface;
+    if (hidden && !widget->parent && surface) {
+        /* Hiding a visible root or overlay skips request_frame inside invalidate_flags
+           because widget->impl.hidden is already set; schedule one frame to clear it. */
+        wui_tk_surface_request_frame(surface);
+    }
     if (hidden && surface) {
         wui_tk_surface_forget(surface, widget);
     }
@@ -1383,10 +1410,14 @@ void wui_tk_widget_invalidate_flags(wui_tk_widget *widget, uint32_t flags) {
         flags |= WUI_TK_WIDGET_INVALIDATE_LAYOUT;
     }
     uint8_t mask = (uint8_t)(flags & (WUI_TK_WIDGET_INVALIDATE_MEASURE | WUI_TK_WIDGET_INVALIDATE_LAYOUT));
+    bool visible = true;
     for (wui_tk_widget *p = widget; p; p = p->parent) {
         p->impl.invalidation |= mask;
+        if (p->impl.hidden) {
+            visible = false;
+        }
     }
-    if (widget->impl.surface) {
+    if (visible && widget->impl.surface) {
         wui_tk_surface_request_frame(widget->impl.surface);
     }
 }
