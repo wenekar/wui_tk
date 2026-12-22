@@ -1,4 +1,4 @@
-ui_css_headers = [
+ui_generated_headers = [
     custom_target(
         'wui-tk-core-css',
         input: files('../../assets/ui/core.css'),
@@ -9,6 +9,23 @@ ui_css_headers = [
             'kWuiTkCoreCss',
             '@INPUT@',
             '@OUTPUT@',
+        ],
+    ),
+    custom_target(
+        'wui-tk-svg-icons',
+        input: files(
+            '../../assets/ui/icons/check.svg',
+            '../../assets/ui/icons/chevron-down.svg',
+            '../../assets/ui/icons/chevron-right.svg',
+            '../../assets/ui/icons/close.svg',
+            '../../assets/ui/icons/plus.svg',
+        ),
+        output: 'wui_tk_svg_icons.h',
+        command: [
+            python,
+            files('../../tools/embed_svg.py'),
+            '@OUTPUT@',
+            '@INPUT@',
         ],
     ),
 ]
@@ -29,6 +46,7 @@ ui_sources = files(
     'scroll.c',
     'style_context.c',
     'surface.c',
+    'svg_icon.c',
     'text.c',
     'text_select.c',
     'tooltip.c',
@@ -51,7 +69,7 @@ ui_sources = files(
     'widgets/tabbar/scene.c',
     'widgets/tabbar/style.c',
     'widgets/tabbar/tabbar.c',
-) + ui_css_headers
+) + ui_generated_headers
 
 ui_deps = [m_dep]
 

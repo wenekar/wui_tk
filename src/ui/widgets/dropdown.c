@@ -62,15 +62,9 @@ static void free_items(wui_tk_dropdown_item_owned *items, size_t count) {
 }
 
 static char *make_caption(const char *text) {
-    size_t length = strlen(text ? text : "");
-    char *caption = length <= SIZE_MAX - 4u ? malloc(length + 4u) : NULL;
-    if (caption) {
-        if (length) {
-            memcpy(caption, text, length);
-        }
-        memcpy(caption + length, "  v", 4u);
-    }
-    return caption;
+    size_t size = strlen(text) + 1u;
+    char *caption = malloc(size);
+    return caption ? memcpy(caption, text, size) : NULL;
 }
 
 static bool show_label(wui_tk_dropdown *d, const char *text) {
@@ -451,6 +445,7 @@ bool wui_tk_dropdown_init(wui_tk_dropdown *d) {
     wui_tk_widget_init(&d->widget, &DROPDOWN_OPS, d);
     wui_tk_widget_set_builtin_identity(&d->widget, "dropdown", "dropdown");
     wui_tk_button_init(&d->button);
+    d->button.state.trailing_icon = WUI_TK_SVG_CHEVRON_DOWN;
     wui_tk_widget_set_accessibility_ignored(&d->button.widget, true);
     wui_tk_widget_set_builtin_identity(&d->button.widget, "button dropdown-button", "button");
     wui_tk_widget_set_action_handler(&d->button.widget, button_action, d);

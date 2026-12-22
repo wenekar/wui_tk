@@ -456,6 +456,12 @@ static const char *op_kind_name(const wui_tk_scene_op *op) {
         return "shadow";
     case WUI_TK_OP_IMAGE:
         return "image";
+    case WUI_TK_OP_PATH:
+        return "path";
+    case WUI_TK_OP_LINEAR_GRADIENT:
+        return "linear_gradient";
+    case WUI_TK_OP_RADIAL_GRADIENT:
+        return "radial_gradient";
     case WUI_TK_OP_GRID_TEXT:
     case WUI_TK_OP_TEXT_RUN:
         return "text";

@@ -102,6 +102,8 @@ Use `wui_tk_widget_set_class()` to replace application CSS classes while preserv
 | Command palette | `context-menu command-palette` |
 | Tab bar and tab preview | Tags `tab-bar` and `tab-preview` |
 
+The check marks, submenu arrows, dropdown chevrons, and tab bar buttons are SVG files in `assets/ui/icons/`. During the build, `tools/embed_svg.py` converts each file to polylines, and the widgets draw them as anti-aliased strokes in the CSS text color. These marks do not depend on the font. The converter rejects an icon that uses an unsupported SVG feature or whose ink is not centered in its view box.
+
 Replacing list items keeps the selected item if its key or label remains selectable. Replacing dropdown choices keeps the selected value if it remains present. Use `wui_tk_list_splice()` or `wui_tk_dropdown_splice()` to insert, delete, or replace a range. The toolkit copies the incoming items. An open dropdown retains its search and scroll offset while choices change. A scrollview and a CSS scroll container clamp an offset that exceeds the new content bounds.
 
 ## Text and fonts

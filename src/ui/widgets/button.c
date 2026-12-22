@@ -23,6 +23,16 @@ static const wui_tk_css_scale_ctx *button_scale_ctx(const wui_tk_button *button)
     return &button->widget.style_scale;
 }
 
+/* Writes the width of the trailing icon and its distance from the text, or 0 for a button
+ * without one. */
+static int32_t trailing_icon_width(
+    const wui_tk_button *button, const wui_tk_ui_font *font, int32_t *agap) {
+    int32_t width = wui_tk_svg_icon_width(
+        (wui_tk_svg_icon_id)button->state.trailing_icon, font->line_h);
+    *agap = width > 0 ? (font->line_h + 1) / 2 : 0;
+    return width;
+}
+
 static wui_tk_vec2i button_measure(
     const wui_tk_widget *widget,
     wui_tk_constraints constraints) {
@@ -38,8 +48,11 @@ static wui_tk_vec2i button_measure(
     wui_tk_vec2i extent = wui_tk_insets2i_extent(pad);
     wui_tk_vec2i border = wui_tk_insets2i_extent(wui_tk_widget_border_insets(widget));
     const char *text = wui_tk_button_text(button);
+    int32_t icon_gap = 0;
+    int32_t icon_w = trailing_icon_width(button, &font, &icon_gap);
     wui_tk_vec2i natural = wui_tk_vec2i_make(
         wui_tk_sat_i32((int64_t)wui_tk_ui_text_width(&font, wui_tk_cstr(text)) +
+                       icon_gap + icon_w +
                        extent.x + border.x),
         wui_tk_sat_i32((int64_t)font.line_h + extent.y + border.y));
     return wui_tk_constraints_clamp(constraints, natural);
@@ -68,21 +81,32 @@ static void button_paint(const wui_tk_widget *widget, wui_tk_paint_context *pain
     }
 
     const char *text = wui_tk_button_text(button);
-    if (!text[0] || wui_tk_rect2i_is_empty(fill)) {
+    if ((!text[0] && !button->state.trailing_icon) || wui_tk_rect2i_is_empty(fill)) {
         return;
     }
     wui_tk_ui_font font;
     wui_tk_widget_font(widget, NULL, 0u, &font);
     wui_tk_insets2i pad = wui_tk_css_ctx_insets(ctx, widget->style.padding, 0);
     wui_tk_rect2i content = wui_tk_rect2i_apply_insets(fill, pad);
+    int32_t icon_gap = 0;
+    int32_t icon_w = trailing_icon_width(button, &font, &icon_gap);
+    if (icon_w > 0) {
+        wui_tk_rect2i icon = wui_tk_rect2i_make(
+            wui_tk_rect2i_end(content).x - icon_w, fill.y, icon_w, fill.height);
+        wui_tk_svg_icon_draw(
+            paint->scene, (wui_tk_svg_icon_id)button->state.trailing_icon, icon, font.line_h, fg);
+        content.width = content.width > icon_w + icon_gap ? content.width - icon_w - icon_gap : 0;
+    }
     int32_t width = 0;
     size_t len = wui_tk_ui_text_fit(&font, wui_tk_cstr(text), content.width, &width);
     if (len == 0u) {
         return;
     }
     float y_off = 0.0f;
+    /* Text beside an icon starts at the left edge, like the text of an input field. */
+    int32_t indent = icon_w > 0 ? 0 : wui_tk_half_up((int64_t)content.width - width);
     wui_tk_rect2i trect = wui_tk_rect2i_make(
-        wui_tk_sat_i32((int64_t)content.x + wui_tk_half_up((int64_t)content.width - width)),
+        wui_tk_sat_i32((int64_t)content.x + indent),
         wui_tk_ui_text_center_y_offset(&font, content.y, content.height, true, &y_off),
         width,
         font.line_h);

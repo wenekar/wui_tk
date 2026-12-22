@@ -62,11 +62,9 @@ static void long_choice_label_test(void) {
     assert(wui_tk_dropdown_set_value(&dropdown, "missing") == WUI_TK_ERR_NOT_FOUND);
     assert(strcmp(wui_tk_dropdown_value(&dropdown), "long") == 0);
     assert(wui_tk_dropdown_set_value(&dropdown, NULL) == WUI_TK_OK);
-    assert(!strcmp(wui_tk_button_text(&dropdown.button), "Choose  v"));
+    assert(!strcmp(wui_tk_button_text(&dropdown.button), "Choose"));
     assert(wui_tk_dropdown_set_value(&dropdown, "long") == WUI_TK_OK);
-    const char *display = wui_tk_button_text(&dropdown.button);
-    assert(!strncmp(display, label, strlen(label)));
-    assert(!strcmp(display + strlen(label), "  v"));
+    assert(!strcmp(wui_tk_button_text(&dropdown.button), label));
     wui_tk_widget_destroy(wui_tk_dropdown_widget(&dropdown));
 }
 

@@ -10,8 +10,6 @@
 #include <string.h>
 
 #define TB_BADGE_TABS 8
-#define TB_CLOSE_MARK "\xc3\x97"
-#define TB_NEW_MARK   "+"
 
 #define TB_PART_TAB(i)    ((uint64_t)(unsigned)(i))
 #define TB_PART_NEW       (1ULL << 32)
@@ -71,24 +69,25 @@ static bool tb_title(
         color, wui_tk_str_from("\xE2\x80\xA6", 3u), y_off);
 }
 
-/* Records mark centered in box. */
-static bool tb_mark(
+/* Records icon id centered in box, with its view box limited to the shorter side of box. */
+static bool tb_icon(
+    wui_tk_scene *scene, wui_tk_svg_icon_id id, wui_tk_rect2i box, int32_t size, wui_tk_color color) {
+    if (size > box.width) size = box.width;
+    if (size > box.height) size = box.height;
+    return wui_tk_svg_icon_draw(scene, id, box, size, color);
+}
+
+/* Records the background of the close or new-tab button. */
+static bool tb_button_bg(
+    const wui_tk_tabbar *tb,
     wui_tk_scene *scene,
-    const wui_tk_ui_font *font,
     wui_tk_rect2i box,
-    wui_tk_color color,
-    wui_tk_str mark) {
-    int32_t width = wui_tk_ui_text_width(font, mark);
-    float y_off = 0.0f;
-    int32_t y = wui_tk_ui_text_center_y_offset(font, box.y, box.height, false, &y_off);
-    return wui_tk_ui_text_draw_offset(
-        font, scene,
-        wui_tk_rect2i_make(
-            box.x + (box.width - width) / 2,
-            y,
-            width,
-            font->line_h),
-        color, mark, y_off);
+    const wui_tk_css_style *part,
+    wui_tk_color color) {
+    int32_t radius = wui_tk_css_ctx_size(tb_ctx(tb), part->border_radius, 0.0f);
+    int32_t limit = (box.width < box.height ? box.width : box.height) / 2;
+    return wui_tk_scene_add_rounded_rect_px(
+               scene, box, radius < limit ? radius : limit, color) == WUI_TK_OK;
 }
 
 static float tb_open_fade(float open) {
@@ -206,8 +205,7 @@ bool wui_tk_tabbar_build_drag_scene(
                   tb_text_color(tb, active), label, avail, drag_y_off)) {
         goto fail;
     }
-    if (!tb_mark(scene, &fonts.plain, close_box, tb_text_color(tb, close),
-                 wui_tk_str_from(TB_CLOSE_MARK, sizeof(TB_CLOSE_MARK) - 1u))) {
+    if (!tb_icon(scene, WUI_TK_SVG_CLOSE, close_box, l.close_w, tb_text_color(tb, close))) {
         goto fail;
     }
 
@@ -532,11 +530,6 @@ bool tb_scene_emit(
             if (progress < 0.0f) progress = 0.0f;
             if (progress > 1.0f) progress = 1.0f;
 
-            int32_t crad = close_box.height < close_box.width
-                ? close_box.height / 2 : close_box.width / 2;
-            wui_tk_vec2i cc = wui_tk_vec2i_make(
-                close_box.x + close_box.width / 2,
-                close_box.y + close_box.height / 2);
             bool close_pressed = tb->state.pressed_close == i;
             if (close_pressed) progress = 1.0f;
             const wui_tk_css_style *hot = NULL;
@@ -556,13 +549,13 @@ bool tb_scene_emit(
                     float hot_opacity = wui_tk_css_effective_opacity(hot);
                     wui_tk_color c = wui_tk_color_opacity(
                         hot->bg_color, hot_opacity * progress * fade);
-                    if (wui_tk_scene_add_circle_px(scene, cc, crad, c, c.a) != WUI_TK_OK) {
+                    if (!tb_button_bg(tb, scene, close_box, hot, c)) {
                         return false;
                     }
                 } else if ((close->has_flags & WUI_TK_CSS_HAS_BG_COLOR) != 0u) {
                     wui_tk_color c = wui_tk_color_opacity(
                         close->bg_color, close_opacity * (1.0f - progress) * fade);
-                    if (wui_tk_scene_add_circle_px(scene, cc, crad, c, c.a) != WUI_TK_OK) {
+                    if (!tb_button_bg(tb, scene, close_box, close, c)) {
                         return false;
                     }
                 }
@@ -570,7 +563,7 @@ bool tb_scene_emit(
                 float alpha_c = close_opacity * fade;
                 wui_tk_color c = alpha_c < 1.0f
                     ? wui_tk_color_opacity(close->bg_color, alpha_c) : close->bg_color;
-                if (wui_tk_scene_add_circle_px(scene, cc, crad, c, c.a) != WUI_TK_OK) {
+                if (!tb_button_bg(tb, scene, close_box, close, c)) {
                     return false;
                 }
             }
@@ -614,8 +607,7 @@ bool tb_scene_emit(
                 if (close_alpha < 1.0f) {
                     mark_c = wui_tk_color_opacity(mark_c, close_alpha);
                 }
-                if (!tb_mark(scene, &fonts.plain, close_box, mark_c,
-                             wui_tk_str_from(TB_CLOSE_MARK, sizeof(TB_CLOSE_MARK) - 1u))) {
+                if (!tb_icon(scene, WUI_TK_SVG_CLOSE, close_box, l.close_w, mark_c)) {
                     return false;
                 }
             }
@@ -711,17 +703,14 @@ bool tb_scene_emit(
             }
             float alpha = wui_tk_css_effective_opacity(hot) * progress;
             wui_tk_color hbg = alpha < 1.0f ? wui_tk_color_opacity(hover_bg, alpha) : hover_bg;
-            int32_t crad = nr.height < nr.width ? nr.height / 2 : nr.width / 2;
-            wui_tk_vec2i cc = wui_tk_vec2i_make(nr.x + nr.width / 2, nr.y + nr.height / 2);
-            if (wui_tk_scene_add_circle_px(scene, cc, crad, hbg, hbg.a) != WUI_TK_OK) {
+            if (!tb_button_bg(tb, scene, nr, hot, hbg)) {
                 return false;
             }
         }
         wui_tk_color n_color = progress > 0.001f
             ? ((hot->has_flags & WUI_TK_CSS_HAS_TEXT_COLOR) != 0u ? hot->text_color : active_text)
             : ((fresh->has_flags & WUI_TK_CSS_HAS_TEXT_COLOR) != 0u ? fresh->text_color : text_color);
-        if (!tb_mark(scene, &fonts.plain, nr, n_color,
-                     wui_tk_str_from(TB_NEW_MARK, sizeof(TB_NEW_MARK) - 1u))) {
+        if (!tb_icon(scene, WUI_TK_SVG_PLUS, nr, fonts.plain.line_h, n_color)) {
             return false;
         }
         if (focus_visible &&
@@ -783,8 +772,7 @@ bool tb_scene_emit(
         if (!close_h) {
             close_h = tb_style_ptr(tb, p->tab_close, WUI_TK_CSS_PSEUDO_HOVER, &close_h_fb);
         }
-        if (!tb_mark(scene, &fonts.plain, close_box, tb_text_color(tb, close_h),
-                     wui_tk_str_from(TB_CLOSE_MARK, sizeof(TB_CLOSE_MARK) - 1u)) ||
+        if (!tb_icon(scene, WUI_TK_SVG_CLOSE, close_box, l.close_w, tb_text_color(tb, close_h)) ||
             wui_tk_scene_end_scope(scene) != WUI_TK_OK) {
             return false;
         }

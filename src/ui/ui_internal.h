@@ -259,6 +259,28 @@ bool wui_tk_ui_text_draw_offset(
     wui_tk_color color,
     wui_tk_str text,
     float center_y_offset_px);
+
+/* Built-in icons (src/ui/svg_icon.c). tools/embed_svg.py converts each file of
+ * assets/ui/icons/ at build time, and the entry name is the upper-case file name. */
+typedef enum wui_tk_svg_icon_id {
+    WUI_TK_SVG_NONE = 0,
+    WUI_TK_SVG_CHECK,
+    WUI_TK_SVG_CHEVRON_DOWN,
+    WUI_TK_SVG_CHEVRON_RIGHT,
+    WUI_TK_SVG_CLOSE,
+    WUI_TK_SVG_PLUS,
+    WUI_TK_SVG_COUNT
+} wui_tk_svg_icon_id;
+/* Returns the ink width of icon id in physical pixels, rounded up, for a view box of size
+ * pixels, or 0 for WUI_TK_SVG_NONE. */
+int32_t wui_tk_svg_icon_width(wui_tk_svg_icon_id id, int32_t size);
+/* Records icon id in scene with its view box scaled to size pixels and centered in box,
+ * including a half pixel when the box has an odd extent. Records nothing for
+ * WUI_TK_SVG_NONE. Returns false when scene rejects an op. */
+bool wui_tk_svg_icon_draw(
+    wui_tk_scene *scene, wui_tk_svg_icon_id id, wui_tk_rect2i box, int32_t size,
+    wui_tk_color color);
+
 /* Returns the font session of the surface that widget is attached to, or NULL. */
 wui_tk_font_session *wui_tk_widget_fonts(const struct wui_tk_widget *widget);
 /* Returns the layout epoch of session (wui_tk_font_get_layout_epoch()), or 0 when session is

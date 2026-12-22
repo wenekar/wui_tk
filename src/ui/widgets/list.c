@@ -7,7 +7,6 @@
 #include "wui_tk/unicode.h"
 #include "wui_tk/widgets.h"
 
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -70,27 +69,14 @@ static bool has_selectable_item(const wui_tk_list *l) {
     return false;
 }
 
-static bool shortcut_text(const wui_tk_list_item *item, const char **atext) {
-    const char *check = (item->flags & WUI_TK_LIST_ITEM_CHECKED) ? "\xe2\x9c\x93" : "";
-    const char *arrow = (item->flags & WUI_TK_LIST_ITEM_SUBMENU) ? "\xe2\x80\xba" : "";
-    const char *shortcut = item->shortcut ? item->shortcut : "";
+/* Stores a valid UTF-8 copy of shortcut in atext, or NULL when shortcut is empty. */
+static bool copy_shortcut(const char *shortcut, const char **atext) {
     *atext = NULL;
-    if (!*check && !*arrow && !*shortcut) {
+    if (!shortcut || !shortcut[0]) {
         return true;
     }
-    char *keys = wui_tk_utf8_sanitize_dup(wui_tk_cstr(shortcut));
-    if (!keys) {
-        return false;
-    }
-    size_t length = strlen(keys);
-    char *text = length <= SIZE_MAX - 9u ? malloc(length + 9u) : NULL;
-    if (text) {
-        snprintf(text, length + 9u, "%s%s%s%s%s", check,
-            *check && *keys ? " " : "", keys, *arrow && (*check || *keys) ? " " : "", arrow);
-        *atext = text;
-    }
-    free(keys);
-    return text != NULL;
+    *atext = wui_tk_utf8_sanitize_dup(wui_tk_cstr(shortcut));
+    return *atext != NULL;
 }
 
 static void free_item(wui_tk_list_item *item) {
@@ -114,7 +100,7 @@ static bool copy_item(wui_tk_list_item *item, const wui_tk_list_item *source) {
             return false;
         }
     }
-    return (item->flags & WUI_TK_LIST_ITEM_SEPARATOR) || shortcut_text(source, &item->shortcut);
+    return (item->flags & WUI_TK_LIST_ITEM_SEPARATOR) || copy_shortcut(source->shortcut, &item->shortcut);
 }
 
 static void destroy_rows(wui_tk_list_row *rows, int32_t count) {
@@ -256,6 +242,33 @@ static int32_t separator_height(const wui_tk_list_metrics *m) {
     return m->sep_margin.top + m->sep_thickness + m->sep_margin.bottom;
 }
 
+/* Widths in physical pixels of the marks at the right edge of a row, in drawing order from
+ * left to right. A width is 0 for a mark that the row does not show. */
+typedef struct row_marks {
+    int32_t check;
+    int32_t shortcut;
+    int32_t arrow;
+    /* Space between two marks. */
+    int32_t space;
+    /* Width of all marks and the spaces between them. */
+    int32_t total;
+} row_marks;
+
+static row_marks row_marks_of(const wui_tk_list_item *item, const wui_tk_ui_font *font) {
+    row_marks marks = {
+        .check = (item->flags & WUI_TK_LIST_ITEM_CHECKED) != 0u
+            ? wui_tk_svg_icon_width(WUI_TK_SVG_CHECK, font->line_h) : 0,
+        .shortcut = item->shortcut ? wui_tk_ui_text_width(font, wui_tk_cstr(item->shortcut)) : 0,
+        .arrow = (item->flags & WUI_TK_LIST_ITEM_SUBMENU) != 0u
+            ? wui_tk_svg_icon_width(WUI_TK_SVG_CHEVRON_RIGHT, font->line_h) : 0,
+        .space = (font->line_h + 2) / 4,
+    };
+    int32_t shown = (marks.check > 0) + (marks.shortcut > 0) + (marks.arrow > 0);
+    marks.total = marks.check + marks.shortcut + marks.arrow +
+                  (shown > 1 ? (shown - 1) * marks.space : 0);
+    return marks;
+}
+
 static wui_tk_vec2i row_size(const wui_tk_list *l, const wui_tk_ui_font *font, int32_t i) {
     const wui_tk_list_metrics *m = &l->state.metrics;
     const wui_tk_list_item *it = &l->state.items[i];
@@ -264,8 +277,9 @@ static wui_tk_vec2i row_size(const wui_tk_list *l, const wui_tk_ui_font *font, i
     }
     int32_t w = m->item_pad.left + m->item_pad.right +
                 wui_tk_ui_text_width(font, wui_tk_cstr(it->label));
-    if (it->shortcut) {
-        w += m->gap + wui_tk_ui_text_width(font, wui_tk_cstr(it->shortcut));
+    int32_t marks = row_marks_of(it, font).total;
+    if (marks > 0) {
+        w += m->gap + marks;
     }
     return wui_tk_vec2i_make(w, wui_tk_list_row_height(l));
 }
@@ -435,11 +449,9 @@ static void row_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint) 
         : ((item->has_flags & WUI_TK_CSS_HAS_TEXT_COLOR) != 0u
                ? item->text_color
                : wui_tk_rgba(255u, 255u, 255u, 255u));
-    bool has_shortcut = it->shortcut != NULL && it->shortcut[0] != '\0';
-    wui_tk_str shortcut_s = has_shortcut ? wui_tk_cstr(it->shortcut) : wui_tk_str_from(NULL, 0u);
-    int32_t shortcut_text_w = has_shortcut ? wui_tk_ui_text_width(font, shortcut_s) : 0;
-    int32_t shortcut_w = has_shortcut ? m->gap + shortcut_text_w : 0;
-    int32_t avail = box.width - m->item_pad.left - m->item_pad.right - shortcut_w;
+    row_marks marks = row_marks_of(it, font);
+    int32_t avail = box.width - m->item_pad.left - m->item_pad.right -
+                    (marks.total > 0 ? m->gap + marks.total : 0);
     wui_tk_str label_s = wui_tk_cstr(it->label);
     int32_t label_w = 0;
     int32_t ellipsis_w = 0;
@@ -468,7 +480,7 @@ static void row_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint) 
             wui_tk_paint_rect(paint, vis, color);
         }
     }
-    if (!has_shortcut) {
+    if (marks.total <= 0) {
         return;
     }
     wui_tk_css_style sc_fb;
@@ -483,13 +495,25 @@ static void row_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint) 
     } else {
         sc = wui_tk_widget_part_ref(&l->widget, parts->shortcut, pseudo, &sc_fb);
     }
-    wui_tk_ui_text_draw_offset(
-        font, paint->scene,
-        wui_tk_rect2i_make(
-            box.x + box.width - m->item_pad.right - shortcut_text_w,
-            text_y, shortcut_text_w, font->line_h),
-        (sc->has_flags & WUI_TK_CSS_HAS_TEXT_COLOR) != 0u ? sc->text_color : fg,
-        shortcut_s, text_y_off);
+    wui_tk_color mark_fg = (sc->has_flags & WUI_TK_CSS_HAS_TEXT_COLOR) != 0u ? sc->text_color : fg;
+    int32_t x = box.x + box.width - m->item_pad.right - marks.total;
+    if (marks.check > 0) {
+        wui_tk_svg_icon_draw(
+            paint->scene, WUI_TK_SVG_CHECK, wui_tk_rect2i_make(x, box.y, marks.check, box.height),
+            font->line_h, mark_fg);
+        x += marks.check + marks.space;
+    }
+    if (marks.shortcut > 0) {
+        wui_tk_ui_text_draw_offset(
+            font, paint->scene, wui_tk_rect2i_make(x, text_y, marks.shortcut, font->line_h),
+            mark_fg, wui_tk_cstr(it->shortcut), text_y_off);
+        x += marks.shortcut + marks.space;
+    }
+    if (marks.arrow > 0) {
+        wui_tk_svg_icon_draw(
+            paint->scene, WUI_TK_SVG_CHEVRON_RIGHT,
+            wui_tk_rect2i_make(x, box.y, marks.arrow, box.height), font->line_h, mark_fg);
+    }
 }
 
 static void row_debug_parts(const wui_tk_widget *widget, wui_tk_debug_parts *out) {
@@ -518,7 +542,7 @@ static bool row_accessibility(
     }
     out->role = WUI_TK_ACCESSIBILITY_ROLE_LIST_ITEM;
     out->name = item->label;
-    out->description = (item->shortcut && item->shortcut[0]) ? item->shortcut : NULL;
+    out->description = item->shortcut;
     if (row->index == list->state.selected) {
         out->states |= WUI_TK_ACCESSIBILITY_STATE_SELECTED;
         if (wui_tk_widget_has_focus(&list->widget)) {
@@ -1083,17 +1107,11 @@ bool wui_tk_list_has_items(
         if ((flags & WUI_TK_LIST_ITEM_SEPARATOR) != 0u) {
             continue;
         }
-        wui_tk_list_item tmp = {
-            .shortcut = item->shortcut,
-            .flags = flags
-        };
         const char *shortcut;
-        if (!shortcut_text(&tmp, &shortcut)) {
+        if (!copy_shortcut(item->shortcut, &shortcut)) {
             return false;
         }
-        bool same = (shortcut && shown->shortcut)
-            ? (strcmp(shortcut, shown->shortcut) == 0)
-            : (!shortcut && !shown->shortcut);
+        bool same = wui_tk_str_eq(wui_tk_cstr(shortcut), wui_tk_cstr(shown->shortcut));
         free((char *)shortcut);
         if (!same) {
             return false;

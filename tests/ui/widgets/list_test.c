@@ -362,6 +362,58 @@ static void long_label_stays_inside_its_row_test(void) {
     teardown(&f);
 }
 
+/* Returns the first path in the scene, or NULL. */
+static const wui_tk_scene_op *find_path(const wui_tk_scene *s) {
+    for (uint32_t i = 0; i < s->op_count; i++) {
+        if (s->ops[i].kind == WUI_TK_OP_PATH) {
+            return &s->ops[i];
+        }
+    }
+    return NULL;
+}
+
+/* The arrow of a submenu row ends at the right edge of the shortcuts, and the check mark of
+ * a row stands before its shortcut. */
+static void marks_align_with_shortcuts_test(void) {
+    const wui_tk_list_item items[] = {
+        { .label = "Copy", .shortcut = "Ctrl+C", .action = 1 },
+        { .label = "Wrap", .shortcut = "Alt+Z", .action = 2, .flags = WUI_TK_LIST_ITEM_CHECKED },
+        { .label = "Theme", .action = 3, .flags = WUI_TK_LIST_ITEM_SUBMENU },
+    };
+    struct fixture f;
+    show(&f, items, 3, NULL, (wui_tk_css_scale_ctx){0});
+    build(&f);
+    int right = wui_tk_rect2i_end(
+        wui_tk_debug_text_box(&f.scene, find_text(&f.scene, "Ctrl+C"))).x;
+    wui_tk_rect2i shortcut = wui_tk_debug_text_box(&f.scene, find_text(&f.scene, "Alt+Z"));
+    assert(wui_tk_rect2i_end(shortcut).x == right);
+    int checks = 0, arrows = 0;
+    for (uint32_t i = 0; i < f.scene.op_count; i++) {
+        const wui_tk_scene_op *op = &f.scene.ops[i];
+        if (op->kind != WUI_TK_OP_PATH) {
+            continue;
+        }
+        float ink_right = 0.0f;
+        for (uint32_t j = 0; j < op->data_count; j++) {
+            wui_tk_vec2f p = wui_tk_xform_apply(
+                f.scene.xforms[op->xform_slot], f.scene.points[op->data_offset + j]);
+            float x = p.x + op->stroke_width * 0.5f;
+            ink_right = x > ink_right ? x : ink_right;
+        }
+        wui_tk_vec2i at = wui_tk_rect2i_center(op->bounds_px);
+        if (wui_tk_rect2i_contains(wui_tk_list_item_rect(&f.list, 1), at)) {
+            assert(ink_right <= (float)shortcut.x);
+            checks++;
+        } else {
+            assert(wui_tk_rect2i_contains(wui_tk_list_item_rect(&f.list, 2), at));
+            assert(ink_right <= (float)right && ink_right > (float)right - 1.0f);
+            arrows++;
+        }
+    }
+    assert(checks == 1 && arrows == 1);
+    teardown(&f);
+}
+
 static void check_mark_does_not_outlive_its_item_test(void) {
     const wui_tk_list_item checked[] = {
         { .label = "Alpha", .action = 1, .flags = WUI_TK_LIST_ITEM_CHECKED },
@@ -370,10 +422,10 @@ static void check_mark_does_not_outlive_its_item_test(void) {
     struct fixture f;
     show(&f, checked, 1, NULL, (wui_tk_css_scale_ctx){0});
     build(&f);
-    assert(find_text(&f.scene, "\xe2\x9c\x93"));
+    assert(find_path(&f.scene));
     assert(wui_tk_list_set_items(&f.list, plain, 1) == WUI_TK_OK);
     build(&f);
-    assert(!find_text(&f.scene, "\xe2\x9c\x93"));
+    assert(!find_path(&f.scene));
     teardown(&f);
 }
 
@@ -626,6 +678,7 @@ int main(void) {
     hover_fill_stays_inside_rounded_corner_test();
     rows_center_and_inset_text_test();
     long_label_stays_inside_its_row_test();
+    marks_align_with_shortcuts_test();
     check_mark_does_not_outlive_its_item_test();
     many_long_items_are_kept_test();
     pinned_geometry_survives_theme_change_test();

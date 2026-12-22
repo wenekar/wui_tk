@@ -1,6 +1,7 @@
 #include "../../../src/ui/widgets_internal.h"
 
 #include <assert.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -382,9 +383,9 @@ static void tabbar_auxiliary_press_test(void) {
         const wui_tk_rect2i r = controls[i];
         wui_tk_vec2i center = wui_tk_vec2i_make(r.x + r.width / 2, r.y + r.height / 2);
         pointer(&f, WUI_TK_POINTER_PRESS, center);
-        assert(scene_has_color(&f, WUI_TK_OP_CIRCLE, colors[i]));
+        assert(scene_has_color(&f, WUI_TK_OP_RECT, colors[i]));
         pointer(&f, WUI_TK_POINTER_RELEASE, center);
-        assert(!scene_has_color(&f, WUI_TK_OP_CIRCLE, colors[i]));
+        assert(!scene_has_color(&f, WUI_TK_OP_RECT, colors[i]));
     }
     wui_tk_rect2i tab;
     assert(wui_tk_tabbar_tab_rect(&tabbar, 0, &tab));
@@ -416,6 +417,77 @@ static void tabbar_auxiliary_press_test(void) {
     wui_tk_scene_destroy(&scene);
     pointer(&f, WUI_TK_POINTER_RELEASE, tab_body);
     teardown(&f);
+}
+
+/* Returns twice the center of the points of every path that scene records inside box. The
+ * doubled value is a whole number for a path centered on a whole or half pixel. */
+static wui_tk_vec2f path_center_x2(const wui_tk_scene *scene, wui_tk_rect2i box) {
+    wui_tk_vec2f min = {1e9f, 1e9f}, max = {-1e9f, -1e9f};
+    for (uint32_t i = 0; i < scene->op_count; ++i) {
+        const wui_tk_scene_op *op = &scene->ops[i];
+        if (op->kind != WUI_TK_OP_PATH ||
+            !wui_tk_rect2i_contains(box, wui_tk_rect2i_center(op->bounds_px))) {
+            continue;
+        }
+        for (uint32_t j = 0; j < op->data_count; ++j) {
+            wui_tk_vec2f p = wui_tk_xform_apply(
+                scene->xforms[op->xform_slot], scene->points[op->data_offset + j]);
+            min.x = fminf(min.x, p.x);
+            min.y = fminf(min.y, p.y);
+            max.x = fmaxf(max.x, p.x);
+            max.y = fmaxf(max.y, p.y);
+        }
+    }
+    assert(max.x > min.x && max.y > min.y);
+    return (wui_tk_vec2f){min.x + max.x, min.y + max.y};
+}
+
+static bool has_center_x2(wui_tk_rect2i box, wui_tk_vec2f center) {
+    return fabsf((float)(2 * box.x + box.width) - center.x) < 0.01f &&
+           fabsf((float)(2 * box.y + box.height) - center.y) < 0.01f;
+}
+
+/* The close and new-tab icons share their center with the button that the pointer
+ * highlights, and the close button shares its vertical center with the tab. */
+static void tabbar_icons_are_centered_test(void) {
+    static const float scales[] = {1.0f, 1.25f, 1.5f, 1.75f, 2.0f, 3.0f};
+    for (int cell = 14; cell <= 24; ++cell) {
+        for (size_t s = 0; s < sizeof(scales) / sizeof(scales[0]); ++s) {
+            struct fixture f;
+            wui_tk_tabbar tabbar;
+            wui_tk_tabbar_init(&tabbar);
+            const wui_tk_tab_label tabs[] = {{.text = "One", .active = true}, {.text = "Two"}};
+            wui_tk_tabbar_set_tabs(&tabbar, tabs, 2);
+            show(&f, &tabbar.widget);
+            wui_tk_surface_set_scale(&f.surface, (wui_tk_css_scale_ctx){
+                .dpi_scale = scales[s],
+                .cell_w = roundf((float)cell * 0.5f * scales[s]),
+                .cell_h = roundf((float)cell * scales[s]),
+            });
+            wui_tk_surface_resize(&f.surface, wui_tk_vec2i_make(1600, 300));
+            wui_tk_surface_prepare(&f.surface);
+            wui_tk_rect2i tab, close, fresh;
+            assert(wui_tk_tabbar_tab_rect(&tabbar, 0, &tab));
+            assert(wui_tk_tabbar_close_rect(&tabbar, 0, &close));
+            assert(wui_tk_tabbar_new_tab_rect(&tabbar, &fresh));
+            assert(2 * tab.y + tab.height == 2 * close.y + close.height);
+            assert(close.width == close.height);
+            assert(((fresh.width ^ fresh.height) & 1) == 0);
+            pointer(&f, WUI_TK_POINTER_PRESS, wui_tk_rect2i_center(close));
+            wui_tk_scene scene = {0};
+            assert(wui_tk_surface_build_scene(&f.surface, &scene) == WUI_TK_OK);
+            assert(has_center_x2(close, path_center_x2(&scene, close)));
+            assert(has_center_x2(fresh, path_center_x2(&scene, fresh)));
+            bool highlighted = false;
+            for (uint32_t i = 0; i < scene.op_count; ++i) {
+                highlighted |= scene.ops[i].kind == WUI_TK_OP_RECT &&
+                               wui_tk_rect2i_eq(scene.ops[i].bounds_px, close);
+            }
+            assert(highlighted);
+            wui_tk_scene_destroy(&scene);
+            teardown(&f);
+        }
+    }
 }
 
 static void assert_control_fill(struct fixture *f, wui_tk_vec2i center, uint32_t argb) {
@@ -1046,6 +1118,7 @@ int main(void) {
     modal_button_style_test();
     buttons_and_checkboxes_pointer_states_test();
     tabbar_auxiliary_press_test();
+    tabbar_icons_are_centered_test();
     tabbar_overlapping_ripples_test();
     tabbar_state_colors_need_state_rules_test();
     window_focus_loss_releases_keys_test();

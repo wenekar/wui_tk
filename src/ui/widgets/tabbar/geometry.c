@@ -101,6 +101,11 @@ tb_layout tb_layout_for_styles(
         tab_height = inner_h;
     }
     l.tab_height = tab_height;
+    /* A close button centers on whole pixels only when both heights are odd or both even. */
+    if (l.close_h > 0 && l.close_h < tab_height && ((tab_height - l.close_h) & 1) != 0) {
+        l.close_w++;
+        l.close_h++;
+    }
 
     int32_t new_pad_l = wui_tk_css_ctx_inset(ctx, fresh->padding.edges[3], 0);
     int32_t new_pad_r = wui_tk_css_ctx_inset(ctx, fresh->padding.edges[1], 0);
@@ -110,6 +115,9 @@ tb_layout tb_layout_for_styles(
         new_tab_height = tab_height;
     }
     l.new_tab_height = new_tab_height;
+    /* The two strokes of the plus icon look equally sharp only when the width and the height are
+     * both odd or both even. */
+    l.new_tab_width += (l.new_tab_width ^ new_tab_height) & 1;
 
     int32_t avail_full = size.x - l.pad.left - l.pad.right - l.new_tab_width;
 

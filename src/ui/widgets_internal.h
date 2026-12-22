@@ -16,6 +16,8 @@ typedef struct wui_tk_button_state {
     char *text;
     unsigned flags;
     int32_t action_id;
+    /* Icon (wui_tk_svg_icon_id) after the text, or 0 for none. */
+    uint8_t trailing_icon;
 } wui_tk_button_state;
 
 struct wui_tk_button {

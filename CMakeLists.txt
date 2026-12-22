@@ -571,8 +571,27 @@ add_custom_command(
     VERBATIM
 )
 
+set(WUI_TK_SVG_ICONS_HDR "${CMAKE_CURRENT_BINARY_DIR}/generated/ui/wui_tk_svg_icons.h")
+set(WUI_TK_SVG_ICONS check chevron-down chevron-right close plus)
+list(TRANSFORM WUI_TK_SVG_ICONS PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/assets/ui/icons/")
+list(TRANSFORM WUI_TK_SVG_ICONS APPEND ".svg")
+add_custom_command(
+    OUTPUT "${WUI_TK_SVG_ICONS_HDR}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/generated/ui"
+    COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_svg.py"
+        "${WUI_TK_SVG_ICONS_HDR}"
+        ${WUI_TK_SVG_ICONS}
+    DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_svg.py"
+        ${WUI_TK_SVG_ICONS}
+    COMMENT "Embedding built-in SVG icons"
+    VERBATIM
+)
+
 add_library(wui_tk_ui STATIC
     "${WUI_TK_CORE_CSS_HDR}"
+    "${WUI_TK_SVG_ICONS_HDR}"
     src/ui/accessibility.c
     src/ui/anchor.c
     src/ui/audit.c
@@ -588,6 +607,7 @@ add_library(wui_tk_ui STATIC
     src/ui/scroll.c
     src/ui/style_context.c
     src/ui/surface.c
+    src/ui/svg_icon.c
     src/ui/text.c
     src/ui/text_select.c
     src/ui/tooltip.c
