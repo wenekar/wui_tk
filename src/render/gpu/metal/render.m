@@ -379,6 +379,27 @@ wui_tk_gpu_context *wui_tk_gpu_create(const wui_tk_gpu_desc *desc) {
     }
 }
 
+struct wui_tk_mtl_grid_pipelines {
+    id<MTLRenderPipelineState> glyph_pipeline[WUI_TK_GPU_BLEND_COUNT];
+    id<MTLRenderPipelineState> subpx_pipeline[3];
+    id<MTLRenderPipelineState> shape_pipeline;
+    id<MTLRenderPipelineState> copy_pipeline;
+};
+
+struct wui_tk_mtl_grid_state {
+    struct wui_tk_gpu_build build;
+    struct wui_tk_mtl_grid_pipelines bgra;
+    struct wui_tk_mtl_grid_pipelines rgba;
+    id<MTLTexture> atlas;
+    id<MTLTexture> __strong *images;
+    int images_cap;
+    id<MTLTexture> *resolved_gpu_textures;
+    uint32_t resolved_gpu_textures_cap;
+    id<MTLBuffer> grid_instances[WUI_TK_MTL_FRAME_SLOTS];
+    id<MTLBuffer> grid_upload[WUI_TK_MTL_FRAME_SLOTS];
+    size_t *image_offsets;
+};
+
 static void mtl_grid_destroy(wui_tk_gpu_context *ctx);
 static void mtl_grid_idle(wui_tk_gpu_context *ctx);
 static struct wui_tk_mtl_grid_state *mtl_grid_ensure(wui_tk_gpu_context *ctx);
@@ -1823,27 +1844,6 @@ struct wui_tk_mtl_grid_surface {
     bool retained_valid;
 };
 #endif
-
-struct wui_tk_mtl_grid_pipelines {
-    id<MTLRenderPipelineState> glyph_pipeline[WUI_TK_GPU_BLEND_COUNT];
-    id<MTLRenderPipelineState> subpx_pipeline[3];
-    id<MTLRenderPipelineState> shape_pipeline;
-    id<MTLRenderPipelineState> copy_pipeline;
-};
-
-struct wui_tk_mtl_grid_state {
-    struct wui_tk_gpu_build build;
-    struct wui_tk_mtl_grid_pipelines bgra;
-    struct wui_tk_mtl_grid_pipelines rgba;
-    id<MTLTexture> atlas;
-    id<MTLTexture> __strong *images;
-    int images_cap;
-    id<MTLTexture> *resolved_gpu_textures;
-    uint32_t resolved_gpu_textures_cap;
-    id<MTLBuffer> grid_instances[WUI_TK_MTL_FRAME_SLOTS];
-    id<MTLBuffer> grid_upload[WUI_TK_MTL_FRAME_SLOTS];
-    size_t *image_offsets;
-};
 
 static id<MTLTexture> mtl_make_texture(id<MTLDevice> device, wui_tk_vec2i size) {
     if (size.x <= 0 || size.y <= 0) {
