@@ -127,9 +127,11 @@ has_vulkan = false
 vulkan_headers = []
 glslc = disabler()
 if vulkan_opt.allowed() and system != 'darwin'
-    vulkan_dep = dependency('VulkanHeaders', version: '>=1.3.0', method: 'cmake', modules: 'Vulkan::Headers', required: false)
+    # VK_EXT_multisampled_render_to_swapchain first appears in the headers of this version.
+    vulkan_headers_version = '>=1.4.353'
+    vulkan_dep = dependency('VulkanHeaders', version: vulkan_headers_version, method: 'cmake', modules: 'Vulkan::Headers', required: false)
     if not vulkan_dep.found()
-        vulkan_dep = dependency('vulkan', version: '>=1.3.0', required: vulkan_opt)
+        vulkan_dep = dependency('vulkan', version: vulkan_headers_version, required: vulkan_opt)
     endif
     vulkan_sdk = run_command(python, '-c', 'import os; print(os.getenv("VULKAN_SDK", ""))', check: true).stdout().strip()
     glslc_dirs = vulkan_sdk == '' ? [] : [vulkan_sdk / 'bin', vulkan_sdk / 'Bin']

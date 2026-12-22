@@ -36,7 +36,7 @@ Use Meson to develop and test `wui_tk`. The CMake project exposes library target
 
 | Option | Type | Default | Effect |
 |---|---|---|---|
-| `vulkan_render` | feature | `auto` | Enables the dynamic Vulkan 1.3 backend and compiles GLSL shaders with `glslc` |
+| `vulkan_render` | feature | `auto` | Enables the dynamic Vulkan 1.3 backend and compiles GLSL shaders with `glslc`. Requires Vulkan headers 1.4.353 or later; `auto` builds without the backend if they are missing. |
 | `cpu_render` | feature | `auto` | Enables runtime-dispatched Scalar/AVX2/AVX-512/NEON CPU rasterization |
 | `cell_grid` | feature | `auto` | Enables incremental row-diff planning and persistent grid surface tracking |
 | `host_sdl3` | feature | `auto` | Builds `wui_tk_host_sdl3` using system SDL3 (`sdl3`/`SDL3`) or the `subprojects/sdl3.wrap` fallback |
@@ -53,7 +53,7 @@ Use Meson to develop and test `wui_tk`. The CMake project exposes library target
 
 | Option | Default | Effect |
 |---|---|---|
-| `WUI_TK_ENABLE_VULKAN` | `ON` (Linux/Windows), `OFF` (macOS) | Builds the Vulkan 1.3 GPU backend and embeds SPIR-V via `tools/embed_spirv.py` |
+| `WUI_TK_ENABLE_VULKAN` | `ON` (Linux/Windows), `OFF` (macOS) | Builds the Vulkan 1.3 GPU backend and embeds SPIR-V via `tools/embed_spirv.py`. Requires Vulkan headers 1.4.353 or later. |
 | `WUI_TK_ENABLE_CPU_RENDER` | `ON` | Builds the SIMD CPU scene rasterizer |
 | `WUI_TK_ENABLE_CELL_GRID` | `ON` | Builds the incremental cell-grid planner |
 | `WUI_TK_ENABLE_HOST_SDL3` | `ON` | Builds `wui_tk::host_sdl3` |

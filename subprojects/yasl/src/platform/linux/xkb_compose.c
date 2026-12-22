@@ -5,6 +5,20 @@
 #include <string.h>
 #include <xkbcommon/xkbcommon-keysyms.h>
 
+/* libxkbcommon 1.6 and earlier do not name these keysyms. */
+#ifndef XKB_KEY_dead_lowline
+#define XKB_KEY_dead_lowline 0xfe90
+#endif
+#ifndef XKB_KEY_dead_aboveverticalline
+#define XKB_KEY_dead_aboveverticalline 0xfe91
+#endif
+#ifndef XKB_KEY_dead_belowverticalline
+#define XKB_KEY_dead_belowverticalline 0xfe92
+#endif
+#ifndef XKB_KEY_dead_longsolidusoverlay
+#define XKB_KEY_dead_longsolidusoverlay 0xfe93
+#endif
+
 static const char *resolve_compose_locale(void)
 {
     const char *locale = getenv("LC_ALL");
