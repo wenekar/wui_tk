@@ -1120,8 +1120,11 @@ static bool reaches_children(const wui_tk_widget *widget, wui_tk_vec2i pos) {
 }
 
 /* Scrollbars paint above the children of their container, so a bar under pos ends the
-   search with the container as the hit and the bar recorded in bar. */
-static wui_tk_widget *hit_tree(wui_tk_widget *widget, wui_tk_vec2i pos, wui_tk_scroll_hit *bar) {
+   search with the container as the hit and the bar recorded in bar. A wheel search also
+   ends at a container that the user scrolls, because such a container needs no event
+   handler to use the wheel. */
+static wui_tk_widget *hit_tree(
+    wui_tk_widget *widget, wui_tk_vec2i pos, bool wheel, wui_tk_scroll_hit *bar) {
     if (!widget || widget->impl.destroyed || widget->impl.hidden || widget->impl.pointer_transparent) {
         return NULL;
     }
@@ -1131,11 +1134,14 @@ static wui_tk_widget *hit_tree(wui_tk_widget *widget, wui_tk_vec2i pos, wui_tk_s
             return widget;
         }
         for (wui_tk_widget *c = widget->last_child; c; c = c->prev_sibling) {
-            wui_tk_widget *hit = hit_tree(c, pos, bar);
+            wui_tk_widget *hit = hit_tree(c, pos, wheel, bar);
             if (hit) {
                 return hit;
             }
         }
+    }
+    if (wheel && inside && wui_tk_widget_user_scroll_axes(widget) != 0u) {
+        return widget;
     }
     if (!takes_pointer(widget)) {
         return NULL;
@@ -1154,13 +1160,11 @@ wui_tk_widget *wui_tk_widget_hit_test_ex(
     wui_tk_widget *root,
     wui_tk_vec2i pos,
     wui_tk_scroll_hit *bar) {
-    wui_tk_scroll_hit unused = { 0 };
-    if (!bar) {
-        bar = &unused;
+    if (bar) {
+        *bar = (wui_tk_scroll_hit){ 0 };
     }
-    *bar = (wui_tk_scroll_hit){ 0 };
     wui_tk_widget *modal = wui_tk_widget_modal(root);
-    wui_tk_widget *hit = hit_tree(modal ? modal : root, pos, bar);
+    wui_tk_widget *hit = hit_tree(modal ? modal : root, pos, false, bar);
     return hit ? hit : modal;
 }
 
@@ -1168,24 +1172,9 @@ wui_tk_widget *wui_tk_widget_hit_test_tree(wui_tk_widget *root, wui_tk_vec2i pos
     return wui_tk_widget_hit_test_ex(root, pos, NULL);
 }
 
-static wui_tk_widget *deepest_tree(wui_tk_widget *widget, wui_tk_vec2i pos) {
-    if (!widget || widget->impl.destroyed || widget->impl.hidden || widget->impl.pointer_transparent) {
-        return NULL;
-    }
-    if (reaches_children(widget, pos)) {
-        for (wui_tk_widget *c = widget->last_child; c; c = c->prev_sibling) {
-            wui_tk_widget *hit = deepest_tree(c, pos);
-            if (hit) {
-                return hit;
-            }
-        }
-    }
-    return wui_tk_rect2i_contains(widget->bounds, pos) ? widget : NULL;
-}
-
-wui_tk_widget *wui_tk_widget_deepest_at(wui_tk_widget *root, wui_tk_vec2i pos) {
+wui_tk_widget *wui_tk_widget_wheel_target(wui_tk_widget *root, wui_tk_vec2i pos) {
     wui_tk_widget *modal = wui_tk_widget_modal(root);
-    return deepest_tree(modal ? modal : root, pos);
+    return hit_tree(modal ? modal : root, pos, true, NULL);
 }
 
 static bool wants(const wui_tk_widget *widget, const wui_tk_ui_event *event) {

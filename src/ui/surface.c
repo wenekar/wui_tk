@@ -1059,25 +1059,7 @@ static bool is_interactive_widget(const wui_tk_widget *widget) {
     return false;
 }
 
-wui_tk_widget *wui_tk_surface_hit_test(wui_tk_surface *surface, wui_tk_vec2i pos) {
-    if (!surface) {
-        return NULL;
-    }
-    for (size_t i = surface->impl.overlay_count; i > 0u; i--) {
-        wui_tk_widget *overlay = surface->impl.overlays[i - 1u];
-        if (!overlay_live(overlay)) {
-            continue;
-        }
-        wui_tk_widget *hit = wui_tk_widget_hit_test_tree(overlay, pos);
-        if (hit) {
-            return hit;
-        }
-    }
-    return surface->impl.root ? wui_tk_widget_hit_test_tree(surface->impl.root, pos) : NULL;
-}
-
 static wui_tk_widget *hit_test_bar(wui_tk_surface *surface, wui_tk_vec2i pos, wui_tk_scroll_hit *bar) {
-    *bar = (wui_tk_scroll_hit){ 0 };
     for (size_t i = surface->impl.overlay_count; i > 0u; i--) {
         wui_tk_widget *overlay = surface->impl.overlays[i - 1u];
         if (!overlay_live(overlay)) {
@@ -1091,15 +1073,19 @@ static wui_tk_widget *hit_test_bar(wui_tk_surface *surface, wui_tk_vec2i pos, wu
     return surface->impl.root ? wui_tk_widget_hit_test_ex(surface->impl.root, pos, bar) : NULL;
 }
 
-static wui_tk_widget *deepest_at(wui_tk_surface *surface, wui_tk_vec2i pos) {
+wui_tk_widget *wui_tk_surface_hit_test(wui_tk_surface *surface, wui_tk_vec2i pos) {
+    return surface ? hit_test_bar(surface, pos, NULL) : NULL;
+}
+
+static wui_tk_widget *wheel_target(wui_tk_surface *surface, wui_tk_vec2i pos) {
     for (size_t i = surface->impl.overlay_count; i > 0u; i--) {
         wui_tk_widget *overlay = surface->impl.overlays[i - 1u];
-        wui_tk_widget *hit = overlay_live(overlay) ? wui_tk_widget_deepest_at(overlay, pos) : NULL;
+        wui_tk_widget *hit = overlay_live(overlay) ? wui_tk_widget_wheel_target(overlay, pos) : NULL;
         if (hit) {
             return hit;
         }
     }
-    return surface->impl.root ? wui_tk_widget_deepest_at(surface->impl.root, pos) : NULL;
+    return surface->impl.root ? wui_tk_widget_wheel_target(surface->impl.root, pos) : NULL;
 }
 
 wui_tk_widget *wui_tk_surface_drop_target(wui_tk_surface *surface, wui_tk_vec2i pos) {
@@ -1209,10 +1195,10 @@ static bool event_resets_click_chain(const wui_tk_ui_event *event) {
     }
 }
 
-/* Scrolls for a wheel event that no widget consumed, starting at the scrollbar under the
-   pointer or at the deepest widget there, and never past an open modal. */
-static bool scroll_wheel(wui_tk_surface *surface, const wui_tk_pointer_event *pe, wui_tk_widget *start) {
-    start = start ? start : deepest_at(surface, pe->pos);
+/* Scrolls for a wheel event that no widget consumed, never past an open modal. The search
+   runs after event delivery because a handler can change the tree. */
+static bool scroll_wheel(wui_tk_surface *surface, const wui_tk_pointer_event *pe) {
+    wui_tk_widget *start = wheel_target(surface, pe->pos);
     wui_tk_widget *modal = surface_modal(surface);
     return start && !wui_tk_widget_stale(surface, start) &&
            (!modal || wui_tk_widget_is_ancestor(modal, start)) &&
@@ -1314,8 +1300,7 @@ static bool dispatch_pointer(wui_tk_surface *surface, const wui_tk_ui_event *eve
         surface->impl.last_press_widget = NULL;
         surface->impl.last_press_button = pe->button;
     }
-    if (pe->kind == WUI_TK_POINTER_SCROLL && !handled &&
-        scroll_wheel(surface, pe, bar.widget)) {
+    if (pe->kind == WUI_TK_POINTER_SCROLL && !handled && scroll_wheel(surface, pe)) {
         handled = true;
         refresh_hover(surface, event);
     }

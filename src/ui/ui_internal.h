@@ -135,13 +135,16 @@ bool wui_tk_widget_bubble(struct wui_tk_widget *target, const wui_tk_ui_event *e
 bool wui_tk_widget_bubble_to(struct wui_tk_widget *target, const struct wui_tk_widget *last, const wui_tk_ui_event *event);
 bool wui_tk_widget_deliver(struct wui_tk_widget *widget, const wui_tk_ui_event *event);
 struct wui_tk_widget *wui_tk_widget_hit_test_tree(struct wui_tk_widget *root, wui_tk_vec2i pos);
-/* Hit tests like wui_tk_widget_hit_test_tree() and reports in bar the scrollbar that is the
- * topmost element at pos. A scrollbar hit returns its scroll container. */
+/* Hit tests like wui_tk_widget_hit_test_tree() and reports in bar, unless it is NULL, the
+ * scrollbar that is the topmost element at pos. A scrollbar hit returns its scroll
+ * container. */
 struct wui_tk_widget *wui_tk_widget_hit_test_ex(
     struct wui_tk_widget *root, wui_tk_vec2i pos, struct wui_tk_scroll_hit *bar);
-/* Returns the deepest visible widget under pos inside root, honoring clipping and the open
- * modal, whether or not the widget takes pointer events. */
-struct wui_tk_widget *wui_tk_widget_deepest_at(struct wui_tk_widget *root, wui_tk_vec2i pos);
+/* Returns the widget inside root, or inside its open modal, at which an unconsumed wheel
+ * event at pos starts scrolling: the topmost widget that wui_tk_widget_hit_test_tree() can
+ * hit or that is a container with user scroll axes. Returns NULL when neither lies under
+ * pos, also inside an open modal. */
+struct wui_tk_widget *wui_tk_widget_wheel_target(struct wui_tk_widget *root, wui_tk_vec2i pos);
 struct wui_tk_widget *wui_tk_widget_modal(struct wui_tk_widget *root);
 bool wui_tk_widget_visible(const struct wui_tk_widget *widget);
 bool wui_tk_widget_is_ancestor(const struct wui_tk_widget *ancestor, const struct wui_tk_widget *widget);

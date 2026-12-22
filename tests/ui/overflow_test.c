@@ -327,6 +327,173 @@ static void wheel_chaining_test(void) {
     finish(&surface, outer, &sheet);
 }
 
+/* A 200 x 100 surface whose root stacks a list of ten 30 px labels, which take no pointer
+   input, under the widgets that a test adds. */
+typedef struct covered_list {
+    wui_tk_css_sheet sheet;
+    wui_tk_surface surface;
+    wui_tk_widget *root;
+    wui_tk_widget *list;
+} covered_list;
+
+static void covered_list_init(covered_list *c) {
+    memset(c, 0, sizeof(*c));
+    parse(&c->sheet,
+          ".list { overflow-y: auto; } .label { height: 30px; } .clipbox { overflow: hidden; }"
+          ".fixed { height: 40px; } .layers { align-items: stretch; }");
+    c->root = wui_tk_stack_new(NULL);
+    c->list = column("list");
+    assert(c->root && wui_tk_widget_set_class(c->root, "layers") == WUI_TK_OK);
+    assert(wui_tk_widget_add_child(c->root, c->list));
+    for (int i = 0; i < 10; i++) {
+        wui_tk_label *label = wui_tk_label_new(c->list, "row");
+        assert(label && wui_tk_widget_set_class(wui_tk_label_widget(label), "label") == WUI_TK_OK);
+    }
+    show(&c->surface, c->root, &c->sheet, wui_tk_vec2i_make(200, 100));
+}
+
+/* Sends a wheel-down event at (x, y) and returns the distance that the list scrolled, after
+   which the list returns to its start. */
+static int covered_list_wheel(covered_list *c, int x, int y) {
+    wui_tk_surface_prepare(&c->surface);
+    bool handled = wheel(&c->surface, x, y, WUI_TK_POINTER_WHEEL_DOWN, -1.0f, 0u);
+    int moved = wui_tk_widget_scroll_offset(c->list).y;
+    assert(handled == (moved != 0));
+    assert(wui_tk_widget_set_scroll_offset(c->list, wui_tk_vec2i_make(0, 0)) == WUI_TK_OK);
+    return moved;
+}
+
+static bool top_half_hit(const wui_tk_widget *widget, wui_tk_vec2i pos) {
+    return pos.y < widget->bounds.y + widget->bounds.height / 2;
+}
+
+static const wui_tk_widget_ops TOP_HALF_OPS = {
+    .name = "top_half",
+    .measure = probe_measure,
+    .event = probe_event,
+    .hit_test = top_half_hit,
+};
+
+/* The wheel passes through the widgets that a click passes through and stops at the widgets
+   that take the click, whether they cover the list as an overlay or as a sibling. */
+static void wheel_passes_through_passive_cover_test(bool overlay) {
+    covered_list c;
+    covered_list_init(&c);
+    assert(covered_list_wheel(&c, 10, 10) == 48);
+
+    wui_tk_widget *cover = column(NULL);
+    probe card;
+    probe_init(&card, 200, 40);
+    assert(wui_tk_widget_set_class(&card.widget, "fixed") == WUI_TK_OK);
+    assert(wui_tk_widget_add_child(cover, &card.widget));
+    wui_tk_label *caption = wui_tk_label_new(cover, "caption");
+    assert(caption);
+    assert(overlay ? wui_tk_surface_add_overlay(&c.surface, cover)
+                   : wui_tk_widget_add_child(c.root, cover));
+    wui_tk_surface_prepare(&c.surface);
+    assert(wui_tk_rect2i_eq(cover->bounds, wui_tk_rect2i_make(0, 0, 200, 100)));
+    wui_tk_rect2i text = wui_tk_widget_bounds(wui_tk_label_widget(caption));
+    assert(text.y == 40 && text.height > 0);
+
+    /* The card takes the pointer; the caption and the empty area of the cover do not. */
+    assert(wui_tk_surface_hit_test(&c.surface, wui_tk_vec2i_make(10, 10)) == &card.widget);
+    assert(covered_list_wheel(&c, 10, 10) == 0);
+    assert(covered_list_wheel(&c, text.x + 1, text.y + 1) == 48);
+    assert(covered_list_wheel(&c, 10, 90) == 48);
+    assert(wui_tk_scroll_bar_at(c.list, wui_tk_vec2i_make(198, 90), NULL));
+    assert(covered_list_wheel(&c, 198, 90) == 48);
+
+    /* A cover that clips but gives the user nothing to scroll is passive too. */
+    assert(wui_tk_widget_set_class(cover, "clipbox") == WUI_TK_OK);
+    assert(covered_list_wheel(&c, 10, 90) == 48);
+
+    /* A scroll container takes the wheel without an event handler. */
+    assert(wui_tk_widget_set_class(cover, "list") == WUI_TK_OK);
+    assert(covered_list_wheel(&c, 10, 90) == 0);
+    assert(wui_tk_widget_set_class(cover, NULL) == WUI_TK_OK);
+
+    /* A tooltip makes the whole box of its widget take the pointer. */
+    assert(wui_tk_widget_set_tooltip(cover, "tip") == WUI_TK_OK);
+    assert(covered_list_wheel(&c, 10, 90) == 0);
+    assert(wui_tk_widget_set_tooltip(cover, NULL) == WUI_TK_OK);
+
+    /* A custom hit region blocks the wheel only inside the region. */
+    assert(wui_tk_widget_remove_child(cover, &card.widget));
+    wui_tk_widget_destroy(&card.widget);
+    memset(&card, 0, sizeof(card));
+    wui_tk_widget_init(&card.widget, &TOP_HALF_OPS, NULL);
+    card.preferred = wui_tk_vec2i_make(200, 40);
+    assert(wui_tk_widget_set_class(&card.widget, "fixed") == WUI_TK_OK);
+    assert(wui_tk_widget_insert_child(cover, &card.widget, wui_tk_label_widget(caption)));
+    wui_tk_surface_prepare(&c.surface);
+    assert(card.widget.bounds.y == 0 && card.widget.bounds.height == 40);
+    assert(covered_list_wheel(&c, 10, 10) == 0);
+    assert(covered_list_wheel(&c, 10, 30) == 48);
+
+    if (overlay) {
+        assert(wui_tk_surface_remove_overlay(&c.surface, cover));
+        wui_tk_widget_destroy(cover);
+    }
+    finish(&c.surface, c.root, &c.sheet);
+}
+
+/* An open modal without an event handler or scrolling overflow keeps the wheel away from the
+   content behind it, inside and outside its bounds, and still scrolls its own content. */
+static void wheel_stays_inside_passive_modal_test(bool overlay) {
+    covered_list c;
+    covered_list_init(&c);
+    wui_tk_widget *modal = column("fixed");
+    wui_tk_widget *pane = column("list");
+    wui_tk_widget_set_modal(modal, true);
+    wui_tk_widget_set_placement(
+        modal, (wui_tk_placement){ .kind = WUI_TK_PLACE_CENTER, .y_fraction = 0.5f });
+    wui_tk_widget_set_fixed_size(modal, wui_tk_vec2i_make(100, 40));
+    wui_tk_widget_set_fixed_size(pane, wui_tk_vec2i_make(50, 40));
+    for (int i = 0; i < 4; i++) {
+        wui_tk_label *label = wui_tk_label_new(pane, "row");
+        assert(label && wui_tk_widget_set_class(wui_tk_label_widget(label), "label") == WUI_TK_OK);
+    }
+    assert(wui_tk_widget_add_child(modal, pane));
+    assert(overlay ? wui_tk_surface_add_overlay(&c.surface, modal)
+                   : wui_tk_widget_add_child(c.root, modal));
+    wui_tk_surface_prepare(&c.surface);
+    assert(wui_tk_surface_has_modal(&c.surface));
+    assert(wui_tk_rect2i_eq(modal->bounds, wui_tk_rect2i_make(50, 30, 100, 40)));
+    assert(wui_tk_rect2i_eq(pane->bounds, wui_tk_rect2i_make(50, 30, 50, 40)));
+
+    assert(covered_list_wheel(&c, 10, 10) == 0);
+    assert(covered_list_wheel(&c, 140, 50) == 0);
+    assert(wheel(&c.surface, 60, 50, WUI_TK_POINTER_WHEEL_DOWN, -1.0f, 0u));
+    assert(vec_eq(wui_tk_widget_scroll_offset(pane), 0, 48));
+    assert(vec_eq(wui_tk_widget_scroll_offset(c.list), 0, 0));
+
+    if (overlay) {
+        assert(wui_tk_surface_remove_overlay(&c.surface, modal));
+        wui_tk_widget_destroy(modal);
+    }
+    finish(&c.surface, c.root, &c.sheet);
+}
+
+/* A captured pointer sends the wheel to the capturing widget first; when that widget does not
+   consume it, the container under the pointer scrolls. */
+static void wheel_with_captured_pointer_test(void) {
+    covered_list c;
+    covered_list_init(&c);
+    probe owner;
+    probe_init(&owner, 200, 20);
+    wui_tk_widget_set_placement(
+        &owner.widget, (wui_tk_placement){ .kind = WUI_TK_PLACE_AT });
+    assert(wui_tk_widget_add_child(c.root, &owner.widget));
+    wui_tk_surface_prepare(&c.surface);
+    wui_tk_widget_capture_pointer(&owner.widget);
+    assert(covered_list_wheel(&c, 10, 60) == 48);
+    owner.consume_wheel = true;
+    assert(wheel(&c.surface, 10, 60, WUI_TK_POINTER_WHEEL_DOWN, -1.0f, 0u));
+    assert(vec_eq(wui_tk_widget_scroll_offset(c.list), 0, 0));
+    wui_tk_widget_release_pointer(&owner.widget);
+    finish(&c.surface, c.root, &c.sheet);
+}
+
 /* Shift with a vertical wheel and a horizontal wheel scroll the x axis of a horizontal
    strip. */
 static void horizontal_wheel_test(void) {
@@ -1264,6 +1431,11 @@ int main(void) {
     unconstrained_children_test();
     hit_test_scrolled_child_test();
     wheel_chaining_test();
+    wheel_passes_through_passive_cover_test(true);
+    wheel_passes_through_passive_cover_test(false);
+    wheel_stays_inside_passive_modal_test(true);
+    wheel_stays_inside_passive_modal_test(false);
+    wheel_with_captured_pointer_test();
     horizontal_wheel_test();
     scrollbar_drag_and_page_test();
     focus_reveal_test();

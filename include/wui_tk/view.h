@@ -1334,7 +1334,10 @@ WUI_TK_EXPORT void wui_tk_widget_set_fixed_size(struct wui_tk_widget *widget, wu
 /* Sets the modal flag of widget and resyncs the modal widget of its surface. Does nothing
  * for a NULL widget or when the flag is unchanged. */
 WUI_TK_EXPORT void wui_tk_widget_set_modal(struct wui_tk_widget *widget, bool modal);
-/* Sets the pointer-transparent flag of widget. Accepts NULL widget as a no-op. */
+/* Sets the pointer-transparent flag of widget. Pointer input, including the wheel, passes
+ * through a pointer-transparent widget and all of its descendants to the content behind
+ * them, even when they have event handlers, tooltips, or scrolling overflow. Accepts NULL
+ * widget as a no-op. */
 WUI_TK_EXPORT void wui_tk_widget_set_pointer_transparent(struct wui_tk_widget *widget, bool transparent);
 
 /* Returns true when measurement or layout invalidation is pending on widget. Returns false
