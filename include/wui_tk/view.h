@@ -594,11 +594,16 @@ typedef union wui_tk_event_payload {
     wui_tk_shortcut_event shortcut;
 } wui_tk_event_payload;
 
-/* Input or lifecycle event dispatched to a retained surface and widget subtree. */
+/* Flag of a WUI_TK_EVENT_PASTE event whose text lists the absolute paths of copied files, one per line, without
+ * quotes. A widget that ignores the flag pastes the paths as text. */
+#define WUI_TK_PASTE_FILE_PATHS (1u << 0)
+
+/* Input or lifecycle event dispatched to a retained surface and widget subtree. flags contains WUI_TK_PASTE_* bits
+ * for WUI_TK_EVENT_PASTE and is 0 for every other kind. */
 typedef struct wui_tk_ui_event {
     uint64_t time_ms;
     uint32_t kind;
-    uint32_t reserved;
+    uint32_t flags;
     wui_tk_event_payload data;
 } wui_tk_ui_event;
 

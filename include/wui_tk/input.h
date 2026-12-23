@@ -386,6 +386,8 @@ typedef struct wui_tk_input_data {
     size_t len;
     wui_tk_vec2i pos;
     bool dropped;
+    /* The paste lists absolute file paths, one per line, without quotes. */
+    bool file_paths;
 } wui_tk_input_data;
 
 /* Payload structs for the input_event union. They live outside the union on
@@ -517,6 +519,13 @@ WUI_TK_EXPORT size_t wui_tk_input_queue_push_ime(
 WUI_TK_EXPORT size_t wui_tk_input_queue_push_paste(
     wui_tk_input_queue *q,
     const char *data,
+    size_t len);
+
+/* Queues a paste of copied files as wui_tk_input_queue_push_paste() does and marks the event with file_paths. paths
+ * lists absolute paths, one per line, without quotes. */
+WUI_TK_EXPORT size_t wui_tk_input_queue_push_paste_files(
+    wui_tk_input_queue *q,
+    const char *paths,
     size_t len);
 
 #define WUI_TK_INPUT_SCROLL_MAX_LINES 15

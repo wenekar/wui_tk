@@ -494,6 +494,26 @@ static void pointer_click_count_test(void)
     assert(m.kind == WUI_TK_PTR_MOTION && m.clicks == 0u);
 }
 
+/* A paste of copied files keeps its content type. Copied text has none. */
+static void file_paste_keeps_type_test(void)
+{
+    static const char paths[] = "/tmp/a b\n/tmp/c";
+    for (int files = 0; files < 2; files++) {
+        struct yasl_event event = {
+            .type = YASL_EVENT_CLIPBOARD, .action = YASL_TRANSFER_OK,
+            .text = paths, .length = sizeof paths - 1,
+            .clipboard.content = files ? YASL_CLIPBOARD_FILE_PATHS : YASL_CLIPBOARD_TEXT,
+        };
+        wui_tk_yasl_window_native_input(w, &event);
+        wui_tk_input_event out;
+        assert(wui_tk_input_queue_take(wui_tk_yasl_window_input_queue(w), &out));
+        assert(out.kind == WUI_TK_INPUT_KIND_PASTE && !out.paste.dropped);
+        assert(out.paste.file_paths == (files != 0));
+        assert(out.paste.len == sizeof paths - 1 && !memcmp(out.paste.data, paths, out.paste.len));
+        wui_tk_input_event_release(&out);
+    }
+}
+
 int main(void)
 {
     drag_survives_second_button_test();
@@ -507,6 +527,7 @@ int main(void)
     keypad_clear_test();
     image_drop_writes_no_file_test();
     text_drop_pastes_test();
+    file_paste_keeps_type_test();
     web_uri_list_stays_a_uri_list_test();
     local_uri_list_drops_files_test();
     other_drops_keep_their_type_test();

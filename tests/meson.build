@@ -103,6 +103,20 @@ if has_yasl or has_sdl3
         test('wui_tk_app_schedule', app_schedule_test, timeout: 60)
     endif
 
+    # The test compiles src/host/yasl/app_window.c with a fake YASL loop, so it requires no
+    # display.
+    if has_yasl
+        app_window_yasl_test = executable(
+            'wui_tk_test_app_window_yasl',
+            files('host_yasl/app_window_test.c'),
+            c_args: test_assert_args,
+            include_directories: src_inc,
+            dependencies: [wui_tk_app_dep, yasl_dep],
+            override_options: ['werror=true'],
+        )
+        test('wui_tk_app_window_yasl', app_window_yasl_test)
+    endif
+
     app_run_test = executable(
         'wui_tk_test_app_run',
         files('app/run_test.c'),

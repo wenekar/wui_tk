@@ -127,11 +127,13 @@ static size_t push_data(
     wui_tk_input_kind kind,
     const char *data,
     size_t len,
-    const wui_tk_vec2i *drop_pos) {
+    const wui_tk_vec2i *drop_pos,
+    bool file_paths) {
     if (!q || !data || !len || len > WUI_TK_TEXT_LIMIT_INPUT - q->text_bytes) {
         return 0u;
     }
     wui_tk_input_event ev = { .kind = kind };
+    ev.paste.file_paths = file_paths;
     if (drop_pos) {
         ev.paste.pos = *drop_pos;
         ev.paste.dropped = true;
@@ -153,7 +155,14 @@ size_t wui_tk_input_queue_push_paste(
     wui_tk_input_queue *q,
     const char *data,
     size_t len) {
-    return push_data(q, WUI_TK_INPUT_KIND_PASTE, data, len, NULL);
+    return push_data(q, WUI_TK_INPUT_KIND_PASTE, data, len, NULL, false);
+}
+
+size_t wui_tk_input_queue_push_paste_files(
+    wui_tk_input_queue *q,
+    const char *paths,
+    size_t len) {
+    return push_data(q, WUI_TK_INPUT_KIND_PASTE, paths, len, NULL, true);
 }
 
 size_t wui_tk_input_queue_push_drop_text(
@@ -161,7 +170,7 @@ size_t wui_tk_input_queue_push_drop_text(
     const char *data,
     size_t len,
     wui_tk_vec2i pos) {
-    return push_data(q, WUI_TK_INPUT_KIND_PASTE, data, len, &pos);
+    return push_data(q, WUI_TK_INPUT_KIND_PASTE, data, len, &pos, false);
 }
 
 size_t wui_tk_input_queue_push_drop_files(
@@ -169,7 +178,7 @@ size_t wui_tk_input_queue_push_drop_files(
     const char *uris,
     size_t len,
     wui_tk_vec2i pos) {
-    return push_data(q, WUI_TK_INPUT_KIND_DROP_FILES, uris, len, &pos);
+    return push_data(q, WUI_TK_INPUT_KIND_DROP_FILES, uris, len, &pos, false);
 }
 
 size_t wui_tk_input_queue_push_drop(

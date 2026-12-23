@@ -108,6 +108,7 @@ static enum wui_tk_yasl_input_result ui_input_dispatch(
         return WUI_TK_YASL_INPUT_HANDLED;
     case WUI_TK_INPUT_KIND_PASTE:
         event = wui_tk_ui_event_paste(ev->paste.data, ev->paste.len, now_ms);
+        event.flags = ev->paste.file_paths ? WUI_TK_PASTE_FILE_PATHS : 0u;
         /* A paste goes to the focused widget. The release of a text drop
          * goes only to its drop location. */
         if (ev->paste.dropped) {

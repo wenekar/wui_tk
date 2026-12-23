@@ -65,6 +65,15 @@ typedef struct wui_tk_app_window {
     bool close_requested;
     bool closed;
     bool retry_frame;
+    /* Draws a frame from inside ops->pump() while the system blocks its return, as a macOS live
+     * resize or an open menu does. wui_tk_app sets the callback for the duration of the run
+     * loop, and an adapter whose pump() always returns ignores it. Call it on the run-loop
+     * thread, and not from inside an event callback. It builds and presents a frame when force
+     * is true or a frame is needed, without frame pacing, and calls ops->geometry() and
+     * ops->present_cpu() or ops->present_gpu(). Returns the milliseconds until the next frame
+     * is due, or -1 when none is scheduled. Posted tasks and wui_tk_app timers do not run.
+     * After a frame fails, wui_tk_app ends the run loop when ops->pump() returns. */
+    int (*draw)(struct wui_tk_app_window *window, bool force);
 } wui_tk_app_window;
 
 /* Current logical size, backing pixel size, and suspension state of an application window. */

@@ -44,7 +44,61 @@ typedef struct yasl_app_window {
     /* The opacity that the surface declares, and whether it declared one. */
     bool opaque;
     bool opaque_set;
+    /* An event callback is on the stack, so a frame would re-enter the UI. */
+    bool dispatching;
+    /* The loop timer that draws while the system blocks the pump, or 0, and how often it fired
+     * during the current pump. */
+    uint64_t frame_timer;
+    unsigned frame_ticks;
 } yasl_app_window;
+
+static void cancel_frame_timer(yasl_app_window *state) {
+    if (state->frame_timer) {
+        (void)yasl_loop_del_timer(state->loop, state->frame_timer);
+        state->frame_timer = 0u;
+    }
+}
+
+/* A loop step calls its due timers once, after the wait. A second call during one pump means
+ * that the system blocks the wait, as an open menu does on macOS, and YASL services the loop
+ * from inside it. Only then does the timer draw. Otherwise the pump returns, and the runner
+ * draws. */
+static uint64_t frame_timer_due(void *userdata, uint64_t id, uint64_t interval_ns) {
+    (void)id;
+    (void)interval_ns;
+    wui_tk_app_window *window = userdata;
+    yasl_app_window *state = window->state;
+    int wait_ms = 0;
+    if (state->frame_ticks++ > 0u) {
+        wait_ms = window->draw ? window->draw(window, false) : -1;
+    }
+    if (wait_ms < 0) {
+        state->frame_timer = 0u;
+        return 0u;
+    }
+    return UINT64_C(1000000) * (uint64_t)(wait_ms > 0 ? wait_ms : 1);
+}
+
+/* Arms the frame timer to fire after wait_ms, or cancels it when wait_ms is negative. */
+static void schedule_frame(wui_tk_app_window *window, int wait_ms) {
+    yasl_app_window *state = window->state;
+    cancel_frame_timer(state);
+    if (wait_ms >= 0) {
+        state->frame_timer = yasl_loop_add_timer(
+            state->loop, UINT64_C(1000000) * (uint64_t)wait_ms, frame_timer_due, window);
+    }
+}
+
+/* YASL calls it when the frame must show together with a new size or scale. */
+static void yasl_app_refresh(yasl_surface *surface) {
+    wui_tk_app_window *window = yasl_surface_get_userdata(surface);
+    yasl_app_window *state = window->state;
+    if (!window->draw || state->dispatching) {
+        window->changed = true;
+        return;
+    }
+    schedule_frame(window, window->draw(window, true));
+}
 
 static wui_tk_app_geometry yasl_app_geometry(wui_tk_app_window *window) {
     yasl_app_window *state = window->state;
@@ -105,6 +159,8 @@ static void yasl_app_dispatch(wui_tk_app_window *window, const yasl_event *event
                 return;
             }
             converted = wui_tk_ui_event_paste(event->text, event->length, now);
+            converted.flags = event->clipboard.content == YASL_CLIPBOARD_FILE_PATHS
+                ? WUI_TK_PASTE_FILE_PATHS : 0u;
             break;
         case YASL_EVENT_COMPOSITION:
         case YASL_EVENT_TEXT_EDIT: {
@@ -220,8 +276,7 @@ static void yasl_app_dispatch(wui_tk_app_window *window, const yasl_event *event
     (void)wui_tk_surface_dispatch(ui, &converted);
 }
 
-static void yasl_app_on_event(void *userdata, const yasl_event *event) {
-    wui_tk_app_window *window = userdata;
+static void handle_event(wui_tk_app_window *window, const yasl_event *event) {
     yasl_app_window *state = window->state;
     if (event->type == YASL_EVENT_DISPLAY_LOST) {
         state->display_lost = true;
@@ -270,6 +325,15 @@ static void yasl_app_on_event(void *userdata, const yasl_event *event) {
             yasl_app_dispatch(window, event, now);
             break;
     }
+}
+
+static void yasl_app_on_event(void *userdata, const yasl_event *event) {
+    wui_tk_app_window *window = userdata;
+    yasl_app_window *state = window->state;
+    state->dispatching = true;
+    handle_event(window, event);
+    state->dispatching = false;
+    schedule_frame(window, 0);
 }
 
 static void yasl_app_copy(void *userdata, wui_tk_str text) {
@@ -351,6 +415,7 @@ static wui_tk_status yasl_app_open(
     state->surface = yasl_surface_create(&(struct yasl_surface_options){
         .title = title, .width = size.x, .height = size.y,
         .type = gpu ? YASL_SURFACE_NATIVE : YASL_SURFACE_CPU,
+        .userdata = window, .refresh = yasl_app_refresh,
     });
     if (!state->surface) {
         return errno == ENOMEM ? WUI_TK_ERR_OUT_OF_MEMORY : WUI_TK_ERR_UNSUPPORTED;
@@ -421,7 +486,10 @@ static void yasl_app_close(wui_tk_app_window *window) {
 
 static wui_tk_status yasl_app_pump(wui_tk_app_window *window, int timeout_ms) {
     yasl_app_window *state = window->state;
+    state->frame_ticks = 0u;
+    schedule_frame(window, timeout_ms > 0 ? timeout_ms : -1);
     int result = yasl_loop_step(state->loop, timeout_ms);
+    cancel_frame_timer(state);
     return result < 0 || state->display_lost ? WUI_TK_ERR_IO : WUI_TK_OK;
 }
 

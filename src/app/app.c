@@ -47,6 +47,9 @@ static void unlock(app_mutex *mutex) { pthread_mutex_unlock(mutex); }
 static void destroy_mutex(app_mutex *mutex) { pthread_mutex_destroy(mutex); }
 #endif
 
+/* Delay before the runner retries a frame that found no drawable or buffer. */
+#define FRAME_RETRY_MS 16
+
 typedef struct app_task {
     struct app_task *next;
     wui_tk_app_task_fn fn;
@@ -106,6 +109,18 @@ struct wui_tk_app {
     uint64_t font_epoch;
     /* The UI asked for a frame that has not been built yet. */
     bool frame_requested;
+    /* Scene storage that every frame reuses. */
+    wui_tk_scene scene;
+    /* time_ms() value when the UI or a retry needs the next frame, or 0 for none. */
+    uint64_t deadline;
+    /* A frame is being built or presented. */
+    bool drawing;
+    /* Error of a frame that draw_in_pump() drew. It ends the run after pump() returns. */
+    wui_tk_status draw_status;
+#ifdef WUI_TK_APP_ASYNC_METAL
+    /* A worker acquires the next drawable of metal_target. */
+    bool metal_pending;
+#endif
     wui_tk_app_info info;
     atomic_bool redraw;
     atomic_bool quit;
@@ -738,6 +753,9 @@ static wui_tk_status pump(wui_tk_app *app, int wait_ms) {
         }
     }
     wui_tk_status status = app->ops->pump(&app->window, wait_ms);
+    if (status == WUI_TK_OK) {
+        status = app->draw_status;
+    }
     /* Sync the pointer cursor right after input even when no frame runs, so
        widgets with cursor changes (such as inputs or selectable labels) update
        the OS cursor without drawing. */
@@ -851,15 +869,187 @@ static void wake_for_metal_drawable(void *userdata) {
     wui_tk_app *app = userdata;
     app->ops->wake(&app->window);
 }
+
+/* Returns true when metal_target does not have the pixel size of geometry. */
+static bool metal_target_differs(const wui_tk_app *app, const wui_tk_app_geometry *geometry) {
+    uint32_t width, height;
+    wui_tk_gpu_target_extent(app->metal_target, &width, &height);
+    return width != (uint32_t)geometry->pixels.x || height != (uint32_t)geometry->pixels.y;
+}
+
+static void resize_metal_target(wui_tk_app *app, const wui_tk_app_geometry *geometry) {
+    (void)wui_tk_gpu_target_resize(app->metal_target, (uint32_t)geometry->pixels.x,
+                                   (uint32_t)geometry->pixels.y);
+}
 #endif
 
-static wui_tk_status run_loop(wui_tk_app *app, const wui_tk_app_desc *desc) {
-    wui_tk_scene scene = {0};
+/* Builds a frame and presents it, unless nothing changed since the last presented frame. due
+ * is true when the deadline of the UI triggered the frame. Returns WUI_TK_OK after a skipped
+ * frame and after a transient failure, which schedules a retry; any other status ends the run. */
+static wui_tk_status build_and_present(
+    wui_tk_app *app, const wui_tk_app_geometry *geometry, uint64_t now, bool due) {
     wui_tk_surface *ui = app->window.ui;
+    bool redraw_requested =
+        atomic_exchange_explicit(&app->redraw, false, memory_order_acq_rel);
+    bool window_changed = app->window.changed;
+    app->window.changed = false;
+    app->frame_requested = false;
+    app->info.size = geometry->size;
+    app->info.pixel_size = geometry->pixels;
+    app->info.dpr = (float)geometry->pixels.x / (float)geometry->size.x;
+    bool resized = !wui_tk_vec2i_eq(wui_tk_surface_viewport(ui), geometry->pixels);
+    bool forced_redraw = !app->presented_once || redraw_requested ||
+                         window_changed || resized;
+    ++app->info.frame_index;
+    wui_tk_font_begin_frame(app->fonts, app->info.dpr);
+    sync_retained_scale(app, ui, app->info.dpr);
+    if (resized) {
+        wui_tk_surface_resize(ui, geometry->pixels);
+    }
+    uint64_t prev_frame_start_ns = app->window.frame_start_ns;
+    app->window.frame_start_ns = wui_tk_time_now_ns();
+    (void)wui_tk_surface_tick(ui, now);
+    wui_tk_color clear = ui->impl.palette.background;
+    wui_tk_status status = wui_tk_surface_build_scene(ui, &app->scene);
+    if (app->ops->cursor) {
+        app->ops->cursor(&app->window, wui_tk_surface_cursor(ui));
+    }
+    app->deadline = wui_tk_surface_next_deadline(ui);
+    (void)wui_tk_surface_take_frame_request(ui);
+    if (status != WUI_TK_OK || atomic_load_explicit(&app->quit, memory_order_acquire)) {
+        return status;
+    }
+    bool full_repaint = track_scene_damage(app, &app->scene, geometry, app->info.dpr, clear);
+    if (!forced_redraw && !due && !full_repaint &&
+        wui_tk_damage_is_empty(&app->scene_damage)) {
+        --app->info.frame_index;
+        app->window.frame_start_ns = prev_frame_start_ns;
 #ifdef WUI_TK_APP_ASYNC_METAL
-    bool metal_pending = false;
+        if (app->metal_target) {
+            wui_tk_metal_target_cancel(app->metal_target);
+        }
 #endif
-    uint64_t deadline = 0u;
+        return WUI_TK_OK;
+    }
+    /* A forced or deadline frame without scene changes still commits, and
+     * full damage makes every compositor repaint and report the frame. */
+    if (full_repaint || wui_tk_damage_is_empty(&app->scene_damage)) {
+        wui_tk_damage_add_all(&app->scene_damage);
+    }
+    app->last_pixels = geometry->pixels;
+    app->last_dpr = app->info.dpr;
+    app->last_clear = clear;
+#ifdef WUI_TK_APP_PRESENT_HOOKS
+    app->window.cpu_damage =
+        wui_tk_damage_is_all(&app->scene_damage) ? NULL : &app->scene_damage;
+#endif
+    uint64_t begin = wui_tk_time_now_ns();
+    status = present(app, &app->scene, geometry, clear, (uint32_t)now);
+    app->info.render_ms = (double)(wui_tk_time_now_ns() - begin) / 1e6;
+#ifdef WUI_TK_APP_PRESENT_HOOKS
+    app->window.cpu_damage = NULL;
+#endif
+    if (status == WUI_TK_OK) {
+        app->presented_once = true;
+    } else {
+        /* The compositor still shows an older frame than the scene that the tracker saw. */
+        wui_tk_damage_tracker_reset(&app->scene_tracker);
+    }
+    if (status == WUI_TK_ERR_IO && app->window.retry_frame) {
+        /* A drawable can be temporarily unavailable during a resize. */
+        uint64_t retry = time_ms() + FRAME_RETRY_MS;
+        if (!app->deadline || retry < app->deadline) {
+            app->deadline = retry;
+        }
+    } else if (status != WUI_TK_OK) {
+        return status;
+    }
+    if (wui_tk_font_needs_frame(app->fonts)) {
+        /* The frame dropped glyphs because the glyph atlas was full, and the next
+         * frame start empties the atlas, so a frame without other changes draws
+         * them. The caller reads redraw before it waits, so no wake-up is needed. The
+         * next scene can match this one, whose text lacks the dropped glyphs, so the
+         * next frame repaints every pixel. */
+        atomic_store_explicit(&app->redraw, true, memory_order_release);
+        wui_tk_damage_tracker_reset(&app->scene_tracker);
+    }
+    return WUI_TK_OK;
+}
+
+static wui_tk_status draw_frame(
+    wui_tk_app *app, const wui_tk_app_geometry *geometry, uint64_t now, bool due) {
+    app->drawing = true;
+    wui_tk_status status = build_and_present(app, geometry, now, due);
+    app->drawing = false;
+    return status;
+}
+
+static bool is_drawable(const wui_tk_app_geometry *geometry) {
+    return !geometry->suspended && geometry->size.x > 0 && geometry->size.y > 0 &&
+           geometry->pixels.x > 0 && geometry->pixels.y > 0;
+}
+
+/* Implements wui_tk_app_window.draw. The frame acquires its drawable synchronously, because a
+ * worker wake cannot end the blocked pump, and it skips frame pacing. */
+static int draw_in_pump(wui_tk_app_window *window, bool force) {
+    wui_tk_app *app = g_current_app;
+    if (!app || window != &app->window || app->drawing || window->closed ||
+        app->draw_status != WUI_TK_OK || atomic_load_explicit(&app->quit, memory_order_acquire)) {
+        return -1;
+    }
+    if (force) {
+        window->changed = true;
+    }
+    wui_tk_app_geometry geometry = app->ops->geometry(window);
+    if (!is_drawable(&geometry)) {
+        return -1;
+    }
+    uint64_t now = time_ms();
+    bool due = app->deadline && app->deadline <= now;
+    if (wui_tk_surface_take_frame_request(window->ui)) {
+        app->frame_requested = true;
+    }
+    if (window->changed || due || app->frame_requested ||
+        atomic_load_explicit(&app->redraw, memory_order_acquire)) {
+#ifdef WUI_TK_APP_ASYNC_METAL
+        if (app->metal_target) {
+            /* The layer must not change while the worker acquires a drawable from it. */
+            wui_tk_metal_drawable_result acquired;
+            if (app->metal_pending &&
+                !wui_tk_metal_target_prepare(app->metal_target, wake_for_metal_drawable, app,
+                                             &acquired)) {
+                return FRAME_RETRY_MS;
+            }
+            app->metal_pending = false;
+            wui_tk_metal_target_cancel(app->metal_target);
+            if (metal_target_differs(app, &geometry)) {
+                resize_metal_target(app, &geometry);
+            }
+        }
+#endif
+#ifdef WUI_TK_APP_PRESENT_HOOKS
+        app->frame_due_ns = 0u;
+        app->request_ns = 0u;
+#endif
+        app->draw_status = draw_frame(app, &geometry, now, due);
+        if (app->draw_status != WUI_TK_OK) {
+            return -1;
+        }
+        if (atomic_load_explicit(&app->redraw, memory_order_acquire)) {
+            return 0;
+        }
+        now = time_ms();
+    }
+    if (!app->deadline) {
+        return -1;
+    }
+    uint64_t wait = app->deadline > now ? app->deadline - now : 0u;
+    return wait > INT_MAX ? INT_MAX : (int)wait;
+}
+
+static wui_tk_status run_loop(wui_tk_app *app, const wui_tk_app_desc *desc) {
+    wui_tk_surface *ui = app->window.ui;
+    app->window.draw = draw_in_pump;
     wui_tk_status status = WUI_TK_OK;
     while (!app->window.closed && !atomic_load_explicit(&app->quit, memory_order_acquire)) {
         if (app->window.close_requested) {
@@ -875,10 +1065,9 @@ static wui_tk_status run_loop(wui_tk_app *app, const wui_tk_app_desc *desc) {
             break;
         }
         wui_tk_app_geometry geometry = app->ops->geometry(&app->window);
-        bool drawable = !geometry.suspended && geometry.size.x > 0 && geometry.size.y > 0 &&
-                        geometry.pixels.x > 0 && geometry.pixels.y > 0;
+        bool drawable = is_drawable(&geometry);
         uint64_t now = time_ms();
-        bool due = deadline && deadline <= now;
+        bool due = app->deadline && app->deadline <= now;
         bool on_demand = app->window.changed ||
             atomic_load_explicit(&app->redraw, memory_order_acquire);
         if (wui_tk_surface_take_frame_request(ui)) {
@@ -886,19 +1075,15 @@ static wui_tk_status run_loop(wui_tk_app *app, const wui_tk_app_desc *desc) {
         }
         bool needs_frame = on_demand || due || app->frame_requested;
 #ifdef WUI_TK_APP_ASYNC_METAL
-        if (app->metal_target && (metal_pending || (drawable && needs_frame))) {
-            uint32_t width, height;
-            wui_tk_gpu_target_extent(app->metal_target, &width, &height);
-            bool resized = drawable && (width != (uint32_t)geometry.pixels.x ||
-                                        height != (uint32_t)geometry.pixels.y);
-            if (!metal_pending && resized) {
-                (void)wui_tk_gpu_target_resize(app->metal_target, (uint32_t)geometry.pixels.x,
-                                               (uint32_t)geometry.pixels.y);
+        if (app->metal_target && (app->metal_pending || (drawable && needs_frame))) {
+            bool resized = drawable && metal_target_differs(app, &geometry);
+            if (!app->metal_pending && resized) {
+                resize_metal_target(app, &geometry);
             }
             wui_tk_metal_drawable_result acquired;
-            metal_pending = !wui_tk_metal_target_prepare(app->metal_target, wake_for_metal_drawable,
-                                                          app, &acquired);
-            if (metal_pending) {
+            app->metal_pending = !wui_tk_metal_target_prepare(
+                app->metal_target, wake_for_metal_drawable, app, &acquired);
+            if (app->metal_pending) {
                 /* Coalesce redraws and dispatch input until the drawable arrives.
                  * The timeout covers a failed worker wake post. */
                 status = pump(app, 50);
@@ -918,7 +1103,7 @@ static wui_tk_status run_loop(wui_tk_app *app, const wui_tk_app_desc *desc) {
                  * transient acquisition failure without spinning. */
                 wui_tk_metal_target_cancel(app->metal_target);
                 if (drawable && !resized) {
-                    status = pump(app, 16);
+                    status = pump(app, FRAME_RETRY_MS);
                     if (status != WUI_TK_OK) {
                         break;
                     }
@@ -962,99 +1147,15 @@ static wui_tk_status run_loop(wui_tk_app *app, const wui_tk_app_desc *desc) {
         app->request_ns = 0u;
 #endif
         if (drawable && needs_frame) {
-            bool redraw_requested =
-                atomic_exchange_explicit(&app->redraw, false, memory_order_acq_rel);
-            bool window_changed = app->window.changed;
-            app->window.changed = false;
-            app->frame_requested = false;
-            app->info.size = geometry.size;
-            app->info.pixel_size = geometry.pixels;
-            app->info.dpr = (float)geometry.pixels.x / (float)geometry.size.x;
-            bool resized = !wui_tk_vec2i_eq(wui_tk_surface_viewport(ui), geometry.pixels);
-            bool forced_redraw = !app->presented_once || redraw_requested ||
-                                 window_changed || resized;
-            ++app->info.frame_index;
-            wui_tk_font_begin_frame(app->fonts, app->info.dpr);
-            sync_retained_scale(app, ui, app->info.dpr);
-            if (resized) {
-                wui_tk_surface_resize(ui, geometry.pixels);
-            }
-            uint64_t prev_frame_start_ns = app->window.frame_start_ns;
-            app->window.frame_start_ns = wui_tk_time_now_ns();
-            (void)wui_tk_surface_tick(ui, now);
-            wui_tk_color clear = ui->impl.palette.background;
-            status = wui_tk_surface_build_scene(ui, &scene);
-            if (app->ops->cursor) {
-                app->ops->cursor(&app->window, wui_tk_surface_cursor(ui));
-            }
-            deadline = wui_tk_surface_next_deadline(ui);
-            (void)wui_tk_surface_take_frame_request(ui);
+            status = draw_frame(app, &geometry, now, due);
             if (status != WUI_TK_OK || atomic_load_explicit(&app->quit, memory_order_acquire)) {
                 break;
-            }
-            bool full_repaint = track_scene_damage(app, &scene, &geometry, app->info.dpr, clear);
-            if (!forced_redraw && !due && !full_repaint &&
-                wui_tk_damage_is_empty(&app->scene_damage)) {
-                --app->info.frame_index;
-                app->window.frame_start_ns = prev_frame_start_ns;
-#ifdef WUI_TK_APP_ASYNC_METAL
-                if (app->metal_target) {
-                    wui_tk_metal_target_cancel(app->metal_target);
-                }
-#endif
-                status = pump(app, 0);
-                if (status != WUI_TK_OK) {
-                    break;
-                }
-                continue;
-            }
-            /* A forced or deadline frame without scene changes still commits, and
-             * full damage makes every compositor repaint and report the frame. */
-            if (full_repaint || wui_tk_damage_is_empty(&app->scene_damage)) {
-                wui_tk_damage_add_all(&app->scene_damage);
-            }
-            app->last_pixels = geometry.pixels;
-            app->last_dpr = app->info.dpr;
-            app->last_clear = clear;
-#ifdef WUI_TK_APP_PRESENT_HOOKS
-            app->window.cpu_damage =
-                wui_tk_damage_is_all(&app->scene_damage) ? NULL : &app->scene_damage;
-#endif
-            uint64_t begin = wui_tk_time_now_ns();
-            status = present(app, &scene, &geometry, clear, (uint32_t)now);
-            app->info.render_ms = (double)(wui_tk_time_now_ns() - begin) / 1e6;
-#ifdef WUI_TK_APP_PRESENT_HOOKS
-            app->window.cpu_damage = NULL;
-#endif
-            if (status == WUI_TK_OK) {
-                app->presented_once = true;
-            } else {
-                /* The compositor still shows an older frame than the scene that the tracker saw. */
-                wui_tk_damage_tracker_reset(&app->scene_tracker);
-            }
-            if (status == WUI_TK_ERR_IO && app->window.retry_frame) {
-                /* A drawable can be temporarily unavailable during a resize. */
-                uint64_t retry = time_ms() + 16u;
-                if (!deadline || retry < deadline) {
-                    deadline = retry;
-                }
-            } else if (status != WUI_TK_OK) {
-                break;
-            }
-            if (wui_tk_font_needs_frame(app->fonts)) {
-                /* The frame dropped glyphs because the glyph atlas was full, and the next
-                 * frame start empties the atlas, so a frame without other changes draws
-                 * them. The loop reads redraw after this pump, so no wake-up is needed. The
-                 * next scene can match this one, whose text lacks the dropped glyphs, so the
-                 * next frame repaints every pixel. */
-                atomic_store_explicit(&app->redraw, true, memory_order_release);
-                wui_tk_damage_tracker_reset(&app->scene_tracker);
             }
             status = pump(app, 0);
         } else {
             int wait = -1;
-            if (drawable && deadline) {
-                uint64_t remaining = deadline > now ? deadline - now : 0u;
+            if (drawable && app->deadline) {
+                uint64_t remaining = app->deadline > now ? app->deadline - now : 0u;
                 wait = remaining > INT_MAX ? INT_MAX : (int)remaining;
             }
             status = pump(app, wait);
@@ -1063,7 +1164,8 @@ static wui_tk_status run_loop(wui_tk_app *app, const wui_tk_app_desc *desc) {
             break;
         }
     }
-    wui_tk_scene_destroy(&scene);
+    app->window.draw = NULL;
+    wui_tk_scene_destroy(&app->scene);
     return status;
 }
 

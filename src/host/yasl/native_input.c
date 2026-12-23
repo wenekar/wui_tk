@@ -537,7 +537,11 @@ void wui_tk_yasl_window_native_input(
     }
     case YASL_EVENT_CLIPBOARD:
         if (in->action == YASL_TRANSFER_OK && in->text) {
-            wui_tk_input_queue_push_paste(&w->input, in->text, in->length);
+            if (in->clipboard.content == YASL_CLIPBOARD_FILE_PATHS) {
+                wui_tk_input_queue_push_paste_files(&w->input, in->text, in->length);
+            } else {
+                wui_tk_input_queue_push_paste(&w->input, in->text, in->length);
+            }
         }
         break;
     case YASL_EVENT_DROP: {

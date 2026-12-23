@@ -49,6 +49,8 @@ typedef enum fake_mode {
     /* Exercises idle pointer motion, cursor decoupling, duplicate-resize guard,
      * and empty-damage present skip on CPU. */
     MODE_IDLE_HOVER_AND_CURSOR,
+    /* Draws from inside pump(), as a host does while the system blocks the pump. */
+    MODE_BLOCKED_PUMP,
 #ifdef WUI_TK_ENABLE_CELL_GRID
     /* Exercises idle pointer motion, cursor decoupling, and empty-damage present
      * skip on the GPU presentation path. */
@@ -117,6 +119,12 @@ typedef struct fake_host {
     uint64_t tick_frame_index;
     unsigned gpu_presents;
     bool idle_done;
+    /* MODE_BLOCKED_PUMP: the result of the next present, whether the UI animates, and the
+     * size of the newest frame. */
+    wui_tk_status present_status;
+    bool animate;
+    bool blocked_done;
+    wui_tk_vec2i presented_size;
 } fake_host;
 
 static fake_host g_host;
@@ -298,8 +306,53 @@ static void advance_idle_script(fake_host *h) {
     }
 }
 
+/* Draws from inside pump() in every case that wui_tk_app_window.draw describes. */
+static void run_blocked_pump(fake_host *h) {
+    wui_tk_app_window *w = h->window;
+    assert(w->draw);
+    assert(w->draw(w, false) == -1 && h->count == 1u);
+    assert(w->draw(w, true) == -1 && h->count == 2u);
+
+    h->geom_size = h->geom_pixels = wui_tk_vec2i_make(200, 100);
+    assert(w->draw(w, true) == -1 && h->count == 3u);
+    assert(h->presented_size.x == 200 && h->presented_size.y == 100);
+
+    w->changed = true;
+    assert(w->draw(w, false) == -1 && h->count == 4u && !w->changed);
+    wui_tk_app_request_frame(h->app);
+    assert(w->draw(w, false) == -1 && h->count == 5u);
+
+    /* The return value is the time until the deadline of the UI. */
+    h->animate = true;
+    int wait = w->draw(w, true);
+    assert(wait > 0 && wait <= 40 && h->count == 6u);
+    assert(w->draw(w, false) >= 0 && h->count == 6u);
+    sleep_until(now_ns() + 45u * MS);
+    h->animate = false;
+    assert(w->draw(w, false) == -1 && h->count == 7u);
+
+    h->geom_pixels.x = 0;
+    assert(w->draw(w, true) == -1 && h->count == 7u);
+    h->geom_pixels.x = 200;
+
+    /* A transient failure retries. Any other failure ends the run after this pump. */
+    h->present_status = WUI_TK_ERR_IO;
+    wait = w->draw(w, true);
+    assert(wait > 0 && wait <= 16 && h->count == 7u);
+    sleep_until(now_ns() + 20u * MS);
+    assert(w->draw(w, false) == -1 && h->count == 8u);
+    h->present_status = WUI_TK_ERR_OUT_OF_MEMORY;
+    assert(w->draw(w, true) == -1 && w->draw(w, true) == -1 && h->count == 8u);
+    h->blocked_done = true;
+}
+
 static wui_tk_status fake_pump(wui_tk_app_window *window, int timeout_ms) {
     fake_host *h = window->state;
+    if (h->mode == MODE_BLOCKED_PUMP) {
+        assert(!h->blocked_done);
+        run_blocked_pump(h);
+        return WUI_TK_OK;
+    }
     bool idle_mode = (h->mode == MODE_IDLE_HOVER_AND_CURSOR);
 #ifdef WUI_TK_ENABLE_CELL_GRID
     idle_mode = idle_mode || (h->mode == MODE_GPU_EMPTY_DAMAGE);
@@ -351,7 +404,7 @@ static void fake_wake(wui_tk_app_window *window) {
 
 static wui_tk_app_geometry fake_geometry(wui_tk_app_window *window) {
     fake_host *h = window->state;
-    if (h->mode == MODE_DAMAGE_TRIGGERS) {
+    if (h->mode == MODE_DAMAGE_TRIGGERS || h->mode == MODE_BLOCKED_PUMP) {
         return (wui_tk_app_geometry){ .size = h->geom_size, .pixels = h->geom_pixels };
     }
     bool large = h->mode == MODE_DAMAGE || h->mode == MODE_IDLE_HOVER_AND_CURSOR;
@@ -511,6 +564,18 @@ static wui_tk_status fake_present(wui_tk_app_window *window, const wui_tk_scene 
     if (h->mode == MODE_IDLE_HOVER_AND_CURSOR) {
         ++h->presents;
     }
+    if (h->mode == MODE_BLOCKED_PUMP) {
+        /* A frame inside a frame does nothing. */
+        assert(window->draw(window, true) == -1);
+        window->changed = false;
+        wui_tk_status status = h->present_status;
+        h->present_status = WUI_TK_OK;
+        if (status != WUI_TK_OK) {
+            window->retry_frame = status == WUI_TK_ERR_IO;
+            return status;
+        }
+        h->presented_size = geometry->pixels;
+    }
     const wui_tk_gpu_present_hook *hook = window->cpu_present;
     assert(hook && h->count < MAX_FRAMES);
     wui_tk_gpu_present_info info = {
@@ -634,6 +699,9 @@ static uint64_t schedule_tick(wui_tk_widget *root, uint64_t now_ms) {
         }
         return now_ms + 1u;
     }
+    if (h->mode == MODE_BLOCKED_PUMP) {
+        return h->animate ? now_ms + 40u : 0u;
+    }
     if (h->mode != MODE_LATE_REPORTS) {
         return 0u;
     }
@@ -666,6 +734,11 @@ static void paint_block(const wui_tk_widget *widget, wui_tk_paint_context *paint
     }
 }
 
+static void store_app(wui_tk_app *app, void *userdata) {
+    fake_host *h = userdata;
+    h->app = app;
+}
+
 static wui_tk_status run_mode(fake_mode mode, uint64_t report_delay) {
     static const wui_tk_widget_ops ops = { .name = "ScheduleRoot", .tick = schedule_tick };
     static const wui_tk_widget_ops block_ops = {
@@ -688,6 +761,8 @@ static wui_tk_status run_mode(fake_mode mode, uint64_t report_delay) {
     return wui_tk_app_run(&(wui_tk_app_desc){
         .title = "Frame scheduling",
         .root = &root,
+        .start = store_app,
+        .userdata = &g_host,
         .renderer = WUI_TK_APP_RENDERER_CPU,
     });
 }
@@ -902,11 +977,6 @@ static void invalid_app_css_test(void) {
     assert(errors == 1u && !g_host.window && wui_tk_widget_is_destroyed(&root));
 }
 
-static void idle_start(wui_tk_app *app, void *userdata) {
-    fake_host *h = userdata;
-    h->app = app;
-}
-
 static void idle_prepare(wui_tk_widget *widget) {
     fake_host *h = widget->userdata;
     if (h) {
@@ -959,7 +1029,7 @@ static void run_idle_hover_and_cursor_test(wui_tk_app_renderer renderer, fake_mo
         .root = &root,
         .renderer = renderer,
         .css = ".stretch-col { align-items: stretch; }",
-        .start = idle_start,
+        .start = store_app,
         .userdata = &g_host,
     }) == WUI_TK_OK);
     assert(g_host.idle_done);
@@ -982,6 +1052,7 @@ int main(void) {
     test_damage();
     assert(run_mode(MODE_DAMAGE_TRIGGERS, 2u * MS) == WUI_TK_OK);
     test_damage_triggers();
+    assert(run_mode(MODE_BLOCKED_PUMP, 0u) == WUI_TK_ERR_OUT_OF_MEMORY && g_host.blocked_done);
     run_tasks_while_suspended();
     invalid_app_css_test();
     run_idle_hover_and_cursor_test(WUI_TK_APP_RENDERER_CPU, MODE_IDLE_HOVER_AND_CURSOR);
