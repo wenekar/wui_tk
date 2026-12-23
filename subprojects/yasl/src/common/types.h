@@ -348,7 +348,7 @@ enum yasl_private_event_type {
     YASL_PRIVATE_EVENT_POINTER_LEAVE, /**< .pointer — last known pos/device; cancel hover state. */
     YASL_PRIVATE_EVENT_FOCUS, /**< .focus — keyboard focus changed; cancel held state on loss. */
     YASL_PRIVATE_EVENT_PASTE, /**< .paste — clipboard request completion. */
-    YASL_PRIVATE_EVENT_DROP, /**< .text — dropped text/uri-list: CRLF-separated file URLs, not paths. */
+    YASL_PRIVATE_EVENT_DROP, /**< .text — dropped text/uri-list: CRLF-separated URLs, not paths. */
     YASL_PRIVATE_EVENT_INPUT_RESET, /**< No payload. Input stream interrupted; clear held keys, buttons, strokes, IME. */
 
     /* Window and application notifications in the display FIFO. */
@@ -467,6 +467,7 @@ struct yasl_private_paste_event {
     size_t len; /**< Byte length excluding NUL. */
     uint64_t request_id; /**< Nonzero clipboard request identity. */
     enum yasl_private_transfer_status status; /**< Completion outcome. */
+    bool file_paths; /**< data lists absolute file paths, one per line. */
 };
 
 /** Borrowed UTF-8 preedit snapshot, valid until the next successful display poll. */

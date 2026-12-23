@@ -193,6 +193,13 @@ struct cocoa_surface {
     struct yasl_private_frame_clock clock;
 };
 
+/* A run loop source that ends an AppKit wait when a descriptor of the loop is
+ * ready. */
+struct loop_wake {
+    CFFileDescriptorRef fd;
+    CFRunLoopSourceRef source;
+};
+
 struct cocoa_display {
     struct yasl_private_display base;
     struct cocoa_surface **windows;
@@ -221,6 +228,17 @@ struct cocoa_display {
         NSWindow *image_window;
         NSPoint image_hotspot;
     } drag;
+    /* An event tracking loop of AppKit, such as a live resize or an open menu,
+     * blocks the wait. The first observer services the YASL loop before each
+     * sleep of the tracking loop, and the wake source and the timer end that
+     * sleep. The second observer ends the wait after such a service. */
+    struct {
+        CFRunLoopObserverRef service;
+        CFRunLoopObserverRef resume;
+        struct loop_wake wake;
+        CFRunLoopTimerRef timer;
+        bool serviced;
+    } tracking;
     int depth;
     bool open;
     bool pumping;
@@ -851,7 +869,7 @@ static uint32_t cocoa_key_label(NSString *characters)
 static struct yasl_private_key_event cocoa_key_event(NSEvent *ev, enum yasl_key_action action)
 {
     struct yasl_private_key_event k = {
-        .key = yasl_private_key_from_cocoa(ev.keyCode),
+        .key = yasl_private_key_from_cocoa(ev.keyCode, yasl_private_cocoa_keyboard_is_iso()),
         .action = action,
         .mods = cocoa_mods(ev.modifierFlags),
         .native_code = ev.keyCode,
@@ -923,12 +941,27 @@ static struct yasl_private_vector2i event_pos(struct cocoa_surface *w, NSEvent *
     };
 }
 
-/* The device movement of a locked pointer event, in device pixels. AppKit gives
- * the deltas in points with y up; the surface y grows down. */
-static struct yasl_private_vector2d locked_delta(struct cocoa_surface *w, NSEvent *ev)
+/* Returns true while the lock of a relative pointer is in effect. The lock requires
+ * key focus, and the pointer moves freely without it. */
+static bool pointer_lock_active(const struct cocoa_surface *w)
+{
+    return w->pointer_locked && w->window.isKeyWindow;
+}
+
+/* Stores the device movement of a locked pointer event. AppKit deltas are
+ * accelerated points, and their y grows down, unlike AppKit coordinates. The
+ * unaccelerated movement is zero for an event that no device sent. */
+static void set_locked_motion(struct cocoa_surface *w, NSEvent *ev,
+                              struct yasl_private_pointer_event *out)
 {
     CGFloat scale = surface_scale(w);
-    return (struct yasl_private_vector2d){ .x = ev.deltaX * scale, .y = -ev.deltaY * scale };
+    out->delta = (struct yasl_private_vector2d){ .x = ev.deltaX * scale, .y = ev.deltaY * scale };
+    CGEventRef source = ev.CGEvent;
+    if (source)
+        out->unaccel = (struct yasl_private_vector2d){
+            .x = CGEventGetIntegerValueField(source, kCGEventUnacceleratedPointerMovementX),
+            .y = CGEventGetIntegerValueField(source, kCGEventUnacceleratedPointerMovementY),
+        };
 }
 
 /* The source of a scroll. A precise device scrolls with a finger; a wheel
@@ -1162,7 +1195,8 @@ static void push_pointer(struct cocoa_surface *w, NSEvent *ev, enum yasl_private
         type = YASL_PRIVATE_EVENT_POINTER_LEAVE;
     }
     w->mods = cocoa_mods(ev.modifierFlags);
-    if (type != YASL_PRIVATE_EVENT_POINTER_LEAVE && !w->pointer_locked)
+    bool locked = pointer_lock_active(w);
+    if (type != YASL_PRIVATE_EVENT_POINTER_LEAVE && !locked)
         w->pointer = event_pos(w, ev);
 
     enum yasl_private_pointer_device device = YASL_PRIVATE_PTR_DEV_MOUSE;
@@ -1219,8 +1253,8 @@ static void push_pointer(struct cocoa_surface *w, NSEvent *ev, enum yasl_private
             .pen = pen,
         },
     };
-    if (w->pointer_locked && type == YASL_PRIVATE_EVENT_POINTER_MOTION)
-        input_ev.pointer.delta = locked_delta(w, ev);
+    if (locked && type == YASL_PRIVATE_EVENT_POINTER_MOTION)
+        set_locked_motion(w, ev, &input_ev.pointer);
     input_queue_push(&w->input, &input_ev);
     if (type == YASL_PRIVATE_EVENT_POINTER_LEAVE && device != YASL_PRIVATE_PTR_DEV_MOUSE) {
         push_pen(w, ev, YASL_PRIVATE_PEN_LEAVE, false);
@@ -1305,7 +1339,7 @@ static void apply_cursor(struct cocoa_surface *w)
 {
     if (!w || w->closed || w->destroyed || !w->window)
         return;
-    [cocoa_cursor(w->pointer_locked ? YASL_PRIVATE_CURSOR_HIDDEN : w->cursor) set];
+    [cocoa_cursor(pointer_lock_active(w) ? YASL_PRIVATE_CURSOR_HIDDEN : w->cursor) set];
 }
 
 /* A locked surface hides the cursor and disconnects it from the mouse, so the
@@ -1315,19 +1349,43 @@ static void apply_pointer_lock(struct cocoa_surface *w)
 {
     if (!w || w->closed || w->destroyed || !w->window)
         return;
-    bool locked = w->pointer_locked && w->window.isKeyWindow;
+    bool locked = pointer_lock_active(w);
+    w->input.relative = locked;
     CGAssociateMouseAndMouseCursorPosition(locked ? 0 : 1);
     if (!locked && !w->window.isKeyWindow)
         return;
     apply_cursor(w);
 }
 
+/* Returns true when the login window asks the application to quit for a logout,
+ * restart, or shutdown. It adds a reason attribute, 'why?', to the Quit Apple
+ * event. A quit from a menu, the Dock, or a script has no such attribute. */
+static bool session_is_ending(void)
+{
+    const AEKeyword reason = 0x7768793F;
+    NSAppleEventDescriptor *event = NSAppleEventManager.sharedAppleEventManager.currentAppleEvent;
+    return [event attributeDescriptorForKeyword:reason] != nil;
+}
+
 @implementation YaslAppDelegate
+/* YASL runs the application loop itself, so a termination by AppKit, which calls
+ * exit(), would skip the cleanup of the application. A refusal at a logout
+ * cancels the logout, so an application with nothing to save permits the exit. */
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender
 {
     (void)sender;
+    if (yasl_private_quit_ready() && session_is_ending())
+        return NSTerminateNow;
     yasl_private_display_notify_event(&darwin_ctx.base, YASL_PRIVATE_EVENT_DISPLAY_QUIT);
     return NSTerminateCancel;
+}
+/* A process that starts outside an application bundle is not active after its
+ * launch, so its first window can open behind other windows. The system can
+ * deny the request when the user moved to another application. */
+- (void)applicationDidFinishLaunching:(NSNotification *)notification
+{
+    (void)notification;
+    [NSApp activate];
 }
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)visible
 {
@@ -1451,18 +1509,24 @@ static bool drop_pick(struct cocoa_surface *w, NSPasteboard *pb, NSString **type
 }
 
 /* Delivers the data of a picked drop type as a DROP event. A URI list arrives
- * as CRLF-separated file URLs; any other type arrives as its bytes. The event
- * carries the surface-relative device-pixel position of the release. */
+ * as CRLF-separated URLs, in which every file URL contains a path; any other
+ * type arrives as its bytes. The event carries the surface-relative
+ * device-pixel position of the release. */
 static bool push_drop(struct cocoa_surface *w, NSPasteboard *pb, NSString *type,
                       const char *mime, struct yasl_private_vector2i pos)
 {
     NSData *data = nil;
     if (!strcmp(mime, "text/uri-list")) {
-        NSArray<NSURL *> *urls = [pb readObjectsForClasses:@[[NSURL class]]
-            options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
+        NSArray<NSURL *> *urls = [pb readObjectsForClasses:@[[NSURL class]] options:nil];
         NSMutableString *list = [NSMutableString string];
         for (NSURL *url in urls) {
-            [list appendString:url.absoluteString];
+            /* Finder can offer a file reference URL (file:///.file/id=...),
+             * which contains no path. The conversion returns nil when the file
+             * no longer exists. */
+            NSURL *entry = url.isFileURL ? url.filePathURL : url;
+            if (!entry)
+                continue;
+            [list appendString:entry.absoluteString];
             [list appendString:@"\r\n"];
         }
         data = [list dataUsingEncoding:NSUTF8StringEncoding];
@@ -1762,9 +1826,12 @@ static bool push_drop(struct cocoa_surface *w, NSPasteboard *pb, NSString *type,
 {
     [self.window makeFirstResponder:self];
     struct cocoa_surface *w = self.surface;
-    if (w && event.type == NSEventTypeLeftMouseDown)
+    bool primary = event.type == NSEventTypeLeftMouseDown;
+    if (w && primary)
         w->titlebar_press = is_titlebar_press(w, event);
-    if (w && w->titlebar_press) {
+    /* AppKit might not send the release that ends a window drag, so the flag of
+     * an earlier press can still be set when another button goes down. */
+    if (w && primary && w->titlebar_press) {
         /* Start the drag while AppKit dispatches the press. It is the only
          * drag, because the view keeps the window server out of the band. */
         if (event.clickCount == 2) {
@@ -2206,6 +2273,13 @@ static void end_preedit(struct cocoa_surface *w)
 
 @end
 
+/* Returns true when the user or the application zoomed `window`. AppKit also
+ * reports a window that cannot be resized as zoomed. */
+static bool window_is_zoomed(NSWindow *window)
+{
+    return (window.styleMask & NSWindowStyleMaskResizable) && window.isZoomed;
+}
+
 @implementation YaslWindowDelegate
 
 - (void)windowDidBecomeKey:(NSNotification *)notification
@@ -2273,7 +2347,7 @@ static void end_preedit(struct cocoa_surface *w)
     darwin_ctx.depth++;
     bool fullscreen = (self.window.styleMask & NSWindowStyleMaskFullScreen) != 0;
     set_state(w, YASL_PRIVATE_STATE_FULLSCREEN, fullscreen);
-    set_state(w, YASL_PRIVATE_STATE_MAXIMIZED, !fullscreen && self.window.isZoomed);
+    set_state(w, YASL_PRIVATE_STATE_MAXIMIZED, !fullscreen && window_is_zoomed(self.window));
     set_state(w, YASL_PRIVATE_STATE_CSD, !(self.window.styleMask & NSWindowStyleMaskTitled));
     sync_size(w, false);
     darwin_ctx.depth--;
@@ -2361,11 +2435,8 @@ static void end_preedit(struct cocoa_surface *w)
 
 @end
 
-static void loop_ready(CFFileDescriptorRef fd, CFOptionFlags flags, void *info)
+static void post_loop_wake(void)
 {
-    (void)fd;
-    (void)flags;
-    (void)info;
     NSEvent *wake = [NSEvent otherEventWithType:NSEventTypeApplicationDefined
                                        location:NSZeroPoint
                                   modifierFlags:0
@@ -2376,6 +2447,14 @@ static void loop_ready(CFFileDescriptorRef fd, CFOptionFlags flags, void *info)
                                           data1:0
                                           data2:0];
     [NSApp postEvent:wake atStart:YES];
+}
+
+static void loop_ready(CFFileDescriptorRef fd, CFOptionFlags flags, void *info)
+{
+    (void)fd;
+    (void)flags;
+    (void)info;
+    post_loop_wake();
 }
 
 /* A kqueue mirroring the loop's poll set, or -1. complete is false when some
@@ -2404,6 +2483,133 @@ static int loop_kqueue(struct yasl_loop *loop, bool *complete)
     return kq;
 }
 
+/* Adds a wake source for the descriptors of `loop` to a mode of the current run
+ * loop. Returns false when a ready descriptor might not end the wait, so the
+ * caller must bound the wait. Release `wake` in both cases. */
+static bool loop_wake_add(struct loop_wake *wake, struct yasl_loop *loop, CFRunLoopMode mode,
+                          CFFileDescriptorCallBack ready)
+{
+    bool complete;
+    int kq = loop_kqueue(loop, &complete);
+    if (kq < 0)
+        return false;
+    wake->fd = CFFileDescriptorCreate(kCFAllocatorDefault, kq, true, ready, NULL);
+    if (!wake->fd) {
+        close(kq);
+        return false;
+    }
+    CFFileDescriptorEnableCallBacks(wake->fd, kCFFileDescriptorReadCallBack);
+    wake->source = CFFileDescriptorCreateRunLoopSource(kCFAllocatorDefault, wake->fd, 0);
+    if (!wake->source)
+        return false;
+    CFRunLoopAddSource(CFRunLoopGetCurrent(), wake->source, mode);
+    return complete;
+}
+
+static void loop_wake_release(struct loop_wake *wake)
+{
+    if (wake->source) {
+        CFRunLoopSourceInvalidate(wake->source);
+        CFRelease(wake->source);
+    }
+    if (wake->fd) {
+        CFFileDescriptorInvalidate(wake->fd);
+        CFRelease(wake->fd);
+    }
+    *wake = (struct loop_wake){0};
+}
+
+/* A source or timer that fires ends the sleep of the tracking loop. The observer
+ * then services the YASL loop before the next sleep. */
+static void tracking_ready(CFFileDescriptorRef fd, CFOptionFlags flags, void *info)
+{
+    (void)fd;
+    (void)flags;
+    (void)info;
+}
+
+static void tracking_due(CFRunLoopTimerRef timer, void *info)
+{
+    (void)timer;
+    (void)info;
+}
+
+static void tracking_disarm(struct cocoa_display *d)
+{
+    loop_wake_release(&d->tracking.wake);
+    if (d->tracking.timer) {
+        CFRunLoopTimerInvalidate(d->tracking.timer);
+        CFRelease(d->tracking.timer);
+        d->tracking.timer = NULL;
+    }
+}
+
+/* Runs before each sleep of an event tracking loop. */
+static void tracking_service(CFRunLoopObserverRef observer, CFRunLoopActivity activity, void *info)
+{
+    (void)observer;
+    (void)activity;
+    (void)info;
+    struct cocoa_display *d = &darwin_ctx;
+    @autoreleasepool {
+        /* A modal window or a refresh callback means that the application is on
+         * the call stack, so another callback would re-enter it. */
+        if (!d->pumping || NSApp.modalWindow || yasl_private_surface_refreshing())
+            return;
+        tracking_disarm(d);
+        int timeout_ms;
+        if (!yasl_private_loop_service(d->loop, &timeout_ms))
+            return;
+        d->tracking.serviced = true;
+        /* The callbacks can change the watches and the timers, so build the
+         * sources again. */
+        CFRunLoopMode mode = (__bridge CFRunLoopMode)NSEventTrackingRunLoopMode;
+        if (!loop_wake_add(&d->tracking.wake, d->loop, mode, tracking_ready) &&
+            (timeout_ms < 0 || timeout_ms > LOOP_FALLBACK_MS))
+            timeout_ms = LOOP_FALLBACK_MS;
+        if (timeout_ms < 0)
+            return;
+        d->tracking.timer = CFRunLoopTimerCreate(kCFAllocatorDefault,
+            CFAbsoluteTimeGetCurrent() + timeout_ms / 1000.0, 0, 0, 0, tracking_due, NULL);
+        if (d->tracking.timer)
+            CFRunLoopAddTimer(CFRunLoopGetCurrent(), d->tracking.timer, mode);
+    }
+}
+
+/* Runs before each sleep of the wait. AppKit can run a tracking loop inside
+ * nextEventMatchingMask:. The wait that continues after it has the deadline and
+ * the watches from before the service, and the service took the wakes of posted
+ * functions and signals, so the wait must end. */
+static void tracking_resume(CFRunLoopObserverRef observer, CFRunLoopActivity activity, void *info)
+{
+    (void)observer;
+    (void)activity;
+    (void)info;
+    if (!darwin_ctx.tracking.serviced)
+        return;
+    darwin_ctx.tracking.serviced = false;
+    @autoreleasepool {
+        post_loop_wake();
+    }
+}
+
+static CFRunLoopObserverRef add_sleep_observer(CFRunLoopMode mode, CFRunLoopObserverCallBack callback)
+{
+    CFRunLoopObserverRef observer = CFRunLoopObserverCreate(kCFAllocatorDefault,
+        kCFRunLoopBeforeWaiting, true, 0, callback, NULL);
+    if (observer)
+        CFRunLoopAddObserver(CFRunLoopGetMain(), observer, mode);
+    return observer;
+}
+
+static void remove_observer(CFRunLoopObserverRef observer)
+{
+    if (!observer)
+        return;
+    CFRunLoopObserverInvalidate(observer);
+    CFRelease(observer);
+}
+
 static bool is_loop_wake(NSEvent *ev)
 {
     return ev.type == NSEventTypeApplicationDefined && ev.subtype == LOOP_WAKE_SUBTYPE;
@@ -2425,53 +2631,31 @@ int cocoa_display_wait(struct cocoa_display *d, int timeout_ms)
         return -EBUSY;
     d->pumping = true;
     d->depth++;
+    d->tracking.serviced = false;
+    struct loop_wake wake = {0};
     int count = 0;
     @try {
         /* AppKit waits on Mach ports, not on loop descriptors. While waiting,
          * a run loop source on a kqueue of the loop's descriptors posts a wake
          * event, so kicks, posts, signals, and watches end the wait. */
-        CFFileDescriptorRef wake_fd = NULL;
-        CFRunLoopSourceRef wake_source = NULL;
-        if (timeout_ms != 0 && d->loop) {
-            bool complete;
-            int kq = loop_kqueue(d->loop, &complete);
-            if (kq >= 0) {
-                wake_fd = CFFileDescriptorCreate(kCFAllocatorDefault, kq, true, loop_ready, NULL);
-                if (!wake_fd) close(kq);
-            }
-            if (wake_fd) {
-                CFFileDescriptorEnableCallBacks(wake_fd, kCFFileDescriptorReadCallBack);
-                wake_source = CFFileDescriptorCreateRunLoopSource(kCFAllocatorDefault, wake_fd, 0);
-            }
-            if (wake_source)
-                CFRunLoopAddSource(CFRunLoopGetCurrent(), wake_source, kCFRunLoopDefaultMode);
-            else
-                complete = false;
-            if (!complete && (timeout_ms < 0 || timeout_ms > LOOP_FALLBACK_MS))
-                timeout_ms = LOOP_FALLBACK_MS;
-        }
-
-        NSDate *limitDate;
-        if (timeout_ms == 0)
-            limitDate = [NSDate distantPast];
-        else if (timeout_ms < 0)
-            limitDate = [NSDate distantFuture];
-        else
-            limitDate = [NSDate dateWithTimeIntervalSinceNow:(double)timeout_ms / 1000.0];
+        if (timeout_ms != 0 && d->loop &&
+            !loop_wake_add(&wake, d->loop, kCFRunLoopDefaultMode, loop_ready) &&
+            (timeout_ms < 0 || timeout_ms > LOOP_FALLBACK_MS))
+            timeout_ms = LOOP_FALLBACK_MS;
 
         @autoreleasepool {
+            NSDate *limitDate;
+            if (timeout_ms == 0)
+                limitDate = [NSDate distantPast];
+            else if (timeout_ms < 0)
+                limitDate = [NSDate distantFuture];
+            else
+                limitDate = [NSDate dateWithTimeIntervalSinceNow:(double)timeout_ms / 1000.0];
             NSEvent *ev = [NSApp nextEventMatchingMask:NSEventMaskAny
                                             untilDate:limitDate
                                                inMode:NSDefaultRunLoopMode
                                               dequeue:YES];
-            if (wake_source) {
-                CFRunLoopRemoveSource(CFRunLoopGetCurrent(), wake_source, kCFRunLoopDefaultMode);
-                CFRelease(wake_source);
-            }
-            if (wake_fd) {
-                CFFileDescriptorInvalidate(wake_fd);
-                CFRelease(wake_fd);
-            }
+            loop_wake_release(&wake);
             while (ev) {
                 if (!is_loop_wake(ev)) {
                     count++;
@@ -2485,6 +2669,8 @@ int cocoa_display_wait(struct cocoa_display *d, int timeout_ms)
             }
         }
     } @finally {
+        loop_wake_release(&wake);
+        tracking_disarm(d);
         d->depth--;
         d->pumping = false;
     }
@@ -2495,12 +2681,12 @@ void cocoa_display_flush(struct cocoa_display *d)
 {
     assert([NSThread isMainThread]);
     if (!d) return;
-    d->depth++;
     @autoreleasepool {
+        d->depth++;
         [NSApp updateWindows];
+        if (--d->depth == 0)
+            reap_dead(d);
     }
-    if (--d->depth == 0)
-        reap_dead(d);
 }
 
 void cocoa_surface_schedule_redraw(struct cocoa_surface *w)
@@ -2693,6 +2879,86 @@ static void install_move_hooks(void)
                     method_getTypeEncoding(adjust));
 }
 
+/* The delegate of each default menu. */
+@interface YaslMenuDelegate : NSObject <NSMenuDelegate>
+@end
+
+@implementation YaslMenuDelegate
+/* AppKit calls this before it shows a menu and before it looks for a key
+ * equivalent. A YASL window receives these shortcuts as key presses, because the
+ * application can bind them. Another window, such as a file dialog, takes them
+ * from the menu. */
+- (void)menuNeedsUpdate:(NSMenu *)menu
+{
+    bool bound = ![NSApp.keyWindow isKindOfClass:[YaslWindow class]];
+    for (NSMenuItem *item in menu.itemArray)
+        /* AppKit adds items of its own, which have no represented object. */
+        if ([item.representedObject isKindOfClass:[NSString class]])
+            item.keyEquivalent = bound ? item.representedObject : @"";
+}
+@end
+
+static NSMenu *add_menu(NSMenu *bar, NSString *title)
+{
+    static YaslMenuDelegate *delegate;
+    if (!delegate)
+        delegate = [[YaslMenuDelegate alloc] init];
+    NSMenu *menu = [[[NSMenu alloc] initWithTitle:title] autorelease];
+    menu.delegate = delegate;
+    [bar addItemWithTitle:title action:NULL keyEquivalent:@""].submenu = menu;
+    return menu;
+}
+
+/* Adds an item whose Command shortcut `key` stays with a focused YASL window. */
+static NSMenuItem *add_menu_item(NSMenu *menu, NSString *title, SEL action, NSString *key)
+{
+    NSMenuItem *item = [menu addItemWithTitle:title action:action keyEquivalent:@""];
+    item.representedObject = key;
+    return item;
+}
+
+/* Installs a main menu unless the application has one. */
+static void install_default_menu(NSString *name)
+{
+    static NSMenu *installed;
+    if (NSApp.mainMenu.numberOfItems > 0 && NSApp.mainMenu != installed)
+        return;
+    NSMenu *bar = [[NSMenu alloc] initWithTitle:@""];
+
+    NSMenu *app = add_menu(bar, name);
+    add_menu_item(app, [NSString stringWithFormat:@"About %@", name],
+                  @selector(orderFrontStandardAboutPanel:), nil);
+    [app addItem:[NSMenuItem separatorItem]];
+    add_menu_item(app, [NSString stringWithFormat:@"Hide %@", name], @selector(hide:), @"h");
+    add_menu_item(app, @"Hide Others", @selector(hideOtherApplications:), @"h")
+        .keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagOption;
+    add_menu_item(app, @"Show All", @selector(unhideAllApplications:), nil);
+    [app addItem:[NSMenuItem separatorItem]];
+    [app addItemWithTitle:[NSString stringWithFormat:@"Quit %@", name]
+                   action:@selector(terminate:)
+            keyEquivalent:@"q"];
+
+    NSMenu *edit = add_menu(bar, @"Edit");
+    add_menu_item(edit, @"Undo", @selector(undo:), @"z");
+    add_menu_item(edit, @"Redo", @selector(redo:), @"Z");
+    [edit addItem:[NSMenuItem separatorItem]];
+    add_menu_item(edit, @"Cut", @selector(cut:), @"x");
+    add_menu_item(edit, @"Copy", @selector(copy:), @"c");
+    add_menu_item(edit, @"Paste", @selector(paste:), @"v");
+    add_menu_item(edit, @"Select All", @selector(selectAll:), @"a");
+
+    NSMenu *window = add_menu(bar, @"Window");
+    add_menu_item(window, @"Minimize", @selector(performMiniaturize:), @"m");
+    add_menu_item(window, @"Zoom", @selector(performZoom:), nil);
+    [window addItem:[NSMenuItem separatorItem]];
+    add_menu_item(window, @"Bring All to Front", @selector(arrangeInFront:), nil);
+
+    NSApp.mainMenu = bar;
+    NSApp.windowsMenu = window;
+    [installed release];
+    installed = bar;
+}
+
 static void app_init(const char *app_name)
 {
     /* finishLaunching runs once per process, even when the display reopens. */
@@ -2704,23 +2970,7 @@ static void app_init(const char *app_name)
     darwin_ctx.delegate = [[YaslAppDelegate alloc] init];
     NSApp.delegate = darwin_ctx.delegate;
 
-    NSString *ns_name = app_name ? [NSString stringWithUTF8String:app_name] : @"YASL";
-    NSMenu *menu = [[NSMenu alloc] init];
-    NSMenuItem *app_item = [[NSMenuItem alloc] init];
-    NSMenu *app_menu = [[NSMenu alloc] initWithTitle:ns_name];
-    [app_menu addItemWithTitle:[NSString stringWithFormat:@"About %@", ns_name]
-                        action:@selector(orderFrontStandardAboutPanel:)
-                 keyEquivalent:@""];
-    [app_menu addItem:[NSMenuItem separatorItem]];
-    [app_menu addItemWithTitle:[NSString stringWithFormat:@"Quit %@", ns_name]
-                        action:@selector(terminate:)
-                 keyEquivalent:@"q"];
-    app_item.submenu = app_menu;
-    [menu addItem:app_item];
-    [app_menu release];
-    [app_item release];
-    NSApp.mainMenu = menu;
-    [menu release];
+    install_default_menu(app_name ? [NSString stringWithUTF8String:app_name] : @"YASL");
 
     darwin_ctx.event_monitor = [NSEvent addLocalMonitorForEventsMatchingMask:
         NSEventMaskKeyUp handler:^NSEvent *(NSEvent *event) {
@@ -2766,6 +3016,9 @@ struct cocoa_display *cocoa_display_open(struct yasl_loop *loop, const struct ya
         darwin_ctx.owns_loop = false;
     }
     darwin_ctx.base.loop = darwin_ctx.loop;
+    darwin_ctx.tracking.service = add_sleep_observer(
+        (__bridge CFRunLoopMode)NSEventTrackingRunLoopMode, tracking_service);
+    darwin_ctx.tracking.resume = add_sleep_observer(kCFRunLoopDefaultMode, tracking_resume);
     if (spec) {
         if (spec->app_id) darwin_ctx.app_id = strdup(spec->app_id);
         darwin_ctx.base.app_id = darwin_ctx.app_id;
@@ -2783,6 +3036,8 @@ void cocoa_display_close(struct cocoa_display *d)
         [NSEvent removeMonitor:d->event_monitor];
         d->event_monitor = nil;
     }
+    remove_observer(d->tracking.service);
+    remove_observer(d->tracking.resume);
     if (d->owns_loop && d->loop) {
         yasl_loop_destroy(d->loop);
         d->loop = NULL;
@@ -2996,7 +3251,7 @@ struct cocoa_surface *cocoa_surface_create_toplevel(struct cocoa_display *d,
         }
         if (spec->fullscreen)
             [w->window toggleFullScreen:nil];
-        if (spec->maximized)
+        if (spec->maximized && (style & NSWindowStyleMaskResizable))
             [w->window zoom:nil];
         return w;
     }
@@ -3118,8 +3373,10 @@ static bool impl_surface_set_size(struct yasl_surface *surface, struct yasl_priv
         errno = EINVAL;
         return false;
     }
-    trace_window_move(w, "app-resize", NULL);
-    [w->window setContentSize:NSMakeSize(size.x, size.y)];
+    @autoreleasepool {
+        trace_window_move(w, "app-resize", NULL);
+        [w->window setContentSize:NSMakeSize(size.x, size.y)];
+    }
     errno = 0;
     return true;
 }
@@ -3131,9 +3388,11 @@ static bool impl_surface_set_fullscreen(struct yasl_surface *surface, bool enabl
         errno = EINVAL;
         return false;
     }
-    bool fullscreen = (w->window.styleMask & NSWindowStyleMaskFullScreen) != 0;
-    if (fullscreen != enabled)
-        [w->window toggleFullScreen:nil];
+    @autoreleasepool {
+        bool fullscreen = (w->window.styleMask & NSWindowStyleMaskFullScreen) != 0;
+        if (fullscreen != enabled)
+            [w->window toggleFullScreen:nil];
+    }
     errno = 0;
     return true;
 }
@@ -3145,8 +3404,10 @@ static bool impl_surface_set_maximized(struct yasl_surface *surface, bool enable
         errno = EINVAL;
         return false;
     }
-    if (w->window.isZoomed != enabled)
-        [w->window zoom:nil];
+    @autoreleasepool {
+        if ((w->window.styleMask & NSWindowStyleMaskResizable) && w->window.isZoomed != enabled)
+            [w->window zoom:nil];
+    }
     errno = 0;
     return true;
 }
@@ -3158,7 +3419,9 @@ static bool impl_surface_minimize(struct yasl_surface *surface)
         errno = EINVAL;
         return false;
     }
-    [w->window miniaturize:nil];
+    @autoreleasepool {
+        [w->window miniaturize:nil];
+    }
     errno = 0;
     return true;
 }
@@ -3257,6 +3520,24 @@ static bool cocoa_display_copy_text(struct cocoa_display *d, enum yasl_private_s
     return true;
 }
 
+/* Returns the paths of the files on `pb`, one per line, or nil when it contains
+ * no file. A path that contains a line break is left out, because it would read
+ * as two paths. A file copied in Finder also offers text, which is the bare
+ * file name. */
+static NSString *pasteboard_file_paths(NSPasteboard *pb)
+{
+    NSArray<NSURL *> *urls = [pb readObjectsForClasses:@[[NSURL class]]
+        options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
+    NSMutableArray<NSString *> *paths = [NSMutableArray array];
+    for (NSURL *url in urls) {
+        NSString *path = url.filePathURL.path;
+        if (path && [path rangeOfCharacterFromSet:NSCharacterSet.newlineCharacterSet].location
+                        == NSNotFound)
+            [paths addObject:path];
+    }
+    return paths.count ? [paths componentsJoinedByString:@"\n"] : nil;
+}
+
 static bool cocoa_display_request_paste(struct cocoa_display *d, enum yasl_private_selection sel,
                                         struct cocoa_surface *target, uint64_t id)
 {
@@ -3268,6 +3549,12 @@ static bool cocoa_display_request_paste(struct cocoa_display *d, enum yasl_priva
     }
     NSPasteboard *pb = pasteboard_for_selection(sel);
     if (!pb) { errno = sel == YASL_PRIVATE_PRIMARY ? ENOTSUP : EINVAL; return false; }
+    const char *files = pasteboard_file_paths(pb).UTF8String;
+    if (files) {
+        yasl_private_surface_complete_paste_files(&target->base, id, files, strlen(files));
+        errno = 0;
+        return true;
+    }
     NSString *s = [pb stringForType:NSPasteboardTypeString];
     const char *utf8 = s ? s.UTF8String : NULL;
     enum yasl_private_transfer_status status = !s ? YASL_PRIVATE_TRANSFER_UNAVAILABLE :
@@ -3652,9 +3939,15 @@ static struct yasl_private_display *impl_display_open(struct yasl_loop *loop, co
     return result ? &result->base : NULL;
 }
 
+/* YASL does not run the event loop of NSApplication, so loop callbacks run
+ * outside every autorelease pool, and an application can call YASL from one. Each
+ * backend function that can make AppKit autorelease an object drains its own
+ * pool. */
 static void impl_display_close(struct yasl_private_display *d)
 {
-    cocoa_display_close((struct cocoa_display *)d);
+    @autoreleasepool {
+        cocoa_display_close((struct cocoa_display *)d);
+    }
 }
 
 static uint32_t impl_display_caps(const struct yasl_private_display *d)
@@ -3680,29 +3973,39 @@ static void impl_display_check(struct yasl_private_display *d)
 static int impl_display_double_click_ms(const struct yasl_private_display *d)
 {
     (void)d;
-    return (int)lround([NSEvent doubleClickInterval] * 1000.0);
+    @autoreleasepool {
+        return (int)lround([NSEvent doubleClickInterval] * 1000.0);
+    }
 }
 
 static bool impl_display_copy_text(struct yasl_private_display *d, enum yasl_private_selection sel, const char *text)
 {
-    return cocoa_display_copy_text((struct cocoa_display *)d, sel, text);
+    @autoreleasepool {
+        return cocoa_display_copy_text((struct cocoa_display *)d, sel, text);
+    }
 }
 
 static bool impl_display_request_paste(struct yasl_private_display *d, enum yasl_private_selection sel,
                                        struct yasl_surface *target, uint64_t request_id)
 {
-    return cocoa_display_request_paste((struct cocoa_display *)d, sel,
-                                       (struct cocoa_surface *)target, request_id);
+    @autoreleasepool {
+        return cocoa_display_request_paste((struct cocoa_display *)d, sel,
+                                           (struct cocoa_surface *)target, request_id);
+    }
 }
 
 static bool impl_display_drag_start(struct yasl_private_display *d, struct yasl_surface *origin, const struct yasl_private_drag_image *image, const struct yasl_private_drag_listener *l, void *ud)
 {
-    return cocoa_display_drag_start((struct cocoa_display *)d, (struct cocoa_surface *)origin, image, l, ud);
+    @autoreleasepool {
+        return cocoa_display_drag_start((struct cocoa_display *)d, (struct cocoa_surface *)origin, image, l, ud);
+    }
 }
 
 static void impl_display_drag_cancel(struct yasl_private_display *d)
 {
-    drag_end((struct cocoa_display *)d, YASL_PRIVATE_DRAG_CANCELLED);
+    @autoreleasepool {
+        drag_end((struct cocoa_display *)d, YASL_PRIVATE_DRAG_CANCELLED);
+    }
 }
 
 static struct yasl_surface *impl_surface_create_toplevel(struct yasl_private_display *d,
@@ -3725,7 +4028,9 @@ static bool impl_surface_popup_reposition(struct yasl_surface *popup, const stru
 
 static void impl_surface_destroy(struct yasl_surface *s)
 {
-    cocoa_surface_destroy((struct cocoa_surface *)s);
+    @autoreleasepool {
+        cocoa_surface_destroy((struct cocoa_surface *)s);
+    }
 }
 
 static struct input_queue *impl_surface_input_queue(struct yasl_surface *s)
@@ -3736,7 +4041,9 @@ static struct input_queue *impl_surface_input_queue(struct yasl_surface *s)
 
 static void impl_surface_set_title(struct yasl_surface *s, const char *title)
 {
-    cocoa_surface_set_title((struct cocoa_surface *)s, title);
+    @autoreleasepool {
+        cocoa_surface_set_title((struct cocoa_surface *)s, title);
+    }
 }
 
 static void impl_surface_schedule_redraw(struct yasl_surface *s)
@@ -3772,7 +4079,9 @@ static struct yasl_private_timing impl_surface_timing(const struct yasl_surface 
 
 static void impl_surface_set_cursor(struct yasl_surface *s, enum yasl_private_cursor cursor)
 {
-    cocoa_surface_set_cursor((struct cocoa_surface *)s, cursor);
+    @autoreleasepool {
+        cocoa_surface_set_cursor((struct cocoa_surface *)s, cursor);
+    }
 }
 
 static bool impl_surface_set_pointer_mode(struct yasl_surface *s, enum yasl_private_pointer_mode mode)
@@ -3783,8 +4092,9 @@ static bool impl_surface_set_pointer_mode(struct yasl_surface *s, enum yasl_priv
         return false;
     }
     w->pointer_locked = mode == YASL_PRIVATE_POINTER_RELATIVE;
-    w->input.relative = w->pointer_locked;
-    apply_pointer_lock(w);
+    @autoreleasepool {
+        apply_pointer_lock(w);
+    }
     errno = 0;
     return true;
 }
@@ -3798,14 +4108,18 @@ static bool impl_surface_set_titlebar_style(struct yasl_surface *s,
     if (w->titlebar_style == style)
         return true;
     w->titlebar_style = style;
-    if (w->window && !w->closed && !w->destroyed)
-        apply_titlebar_style(w);
+    @autoreleasepool {
+        if (w->window && !w->closed && !w->destroyed)
+            apply_titlebar_style(w);
+    }
     return true;
 }
 
 static void impl_surface_set_background_color(struct yasl_surface *s, uint32_t bg)
 {
-    cocoa_surface_set_background_color((struct cocoa_surface *)s, bg);
+    @autoreleasepool {
+        cocoa_surface_set_background_color((struct cocoa_surface *)s, bg);
+    }
 }
 
 static const char *impl_surface_ime_preedit(const struct yasl_surface *s)
@@ -3826,12 +4140,16 @@ static void impl_surface_set_ime_caret(struct yasl_surface *s, struct yasl_priva
 
 static bool impl_surface_drag_carry(struct yasl_surface *s, struct yasl_private_vector2i offset)
 {
-    return cocoa_surface_drag_carry((struct cocoa_surface *)s, offset);
+    @autoreleasepool {
+        return cocoa_surface_drag_carry((struct cocoa_surface *)s, offset);
+    }
 }
 
 static bool impl_surface_place_under_pointer(struct yasl_surface *s, struct yasl_private_vector2i at)
 {
-    return cocoa_surface_place_under_pointer((struct cocoa_surface *)s, at);
+    @autoreleasepool {
+        return cocoa_surface_place_under_pointer((struct cocoa_surface *)s, at);
+    }
 }
 
 static void *impl_surface_get_metal_layer(struct yasl_surface *surface)
@@ -4061,11 +4379,13 @@ static bool impl_surface_update_text_input(struct yasl_surface *surface)
 {
     struct cocoa_surface *w = (struct cocoa_surface *)surface;
     if (!w || w->closed || w->destroyed || !w->view) return false;
-    if (w->base.text_input_active) {
-        [w->window makeFirstResponder:w->view];
-    } else {
-        [w->view.inputContext discardMarkedText];
-        if (w->preedit) [w->view unmarkText];
+    @autoreleasepool {
+        if (w->base.text_input_active) {
+            [w->window makeFirstResponder:w->view];
+        } else {
+            [w->view.inputContext discardMarkedText];
+            if (w->preedit) [w->view unmarkText];
+        }
     }
     return true;
 }
@@ -4120,18 +4440,20 @@ static bool impl_surface_get_position(const struct yasl_surface *s,
                                      struct yasl_private_vector2i *pos)
 {
     const struct cocoa_surface *w = (const struct cocoa_surface *)s;
-    NSScreen *primary = NSScreen.screens.firstObject;
-    if (!w->window || !w->view || !primary)
-        return false;
-    NSRect bounds = w->view.bounds;
-    NSPoint origin = [w->view convertPoint:NSMakePoint(NSMinX(bounds), NSMaxY(bounds))
-                                    toView:nil];
-    origin = [w->window convertPointToScreen:origin];
-    *pos = (struct yasl_private_vector2i){
-        .x = (int)lround(origin.x),
-        .y = (int)lround(NSMaxY(primary.frame) - origin.y),
-    };
-    return true;
+    @autoreleasepool {
+        NSScreen *primary = NSScreen.screens.firstObject;
+        if (!w->window || !w->view || !primary)
+            return false;
+        NSRect bounds = w->view.bounds;
+        NSPoint origin = [w->view convertPoint:NSMakePoint(NSMinX(bounds), NSMaxY(bounds))
+                                        toView:nil];
+        origin = [w->window convertPointToScreen:origin];
+        *pos = (struct yasl_private_vector2i){
+            .x = (int)lround(origin.x),
+            .y = (int)lround(NSMaxY(primary.frame) - origin.y),
+        };
+        return true;
+    }
 }
 
 static bool impl_surface_get_native_frame(struct yasl_surface *s,

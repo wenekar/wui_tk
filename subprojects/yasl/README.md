@@ -80,7 +80,7 @@ Project options from `meson.options`:
 | Linux D-Bus | `dbus-1` |
 | Linux and macOS Vulkan headers (optional) | `vulkan` |
 | Linux system libraries (optional) | `m`, `rt`, `dl` |
-| macOS Cocoa frameworks | `AppKit`, `IOSurface`, `Metal`, `QuartzCore` |
+| macOS frameworks | `AppKit`, `Carbon`, `IOSurface`, `Metal`, `QuartzCore` |
 
 ## Tests
 

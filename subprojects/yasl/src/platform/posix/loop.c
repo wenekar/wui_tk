@@ -92,6 +92,8 @@ struct yasl_loop {
     /* Set by yasl_loop_quit and cleared by yasl_loop_run before it returns. */
     bool quit;
     bool stepping;
+    /* The driver waits, and no callback runs, so the loop can be serviced. */
+    bool waiting;
     bool has_driver;
 };
 
@@ -785,6 +787,15 @@ static int fire_timers(struct yasl_loop *l)
     return handled;
 }
 
+/* Delivers events, then runs ready descriptor callbacks and due timers. Returns
+ * the number of descriptor and timer callbacks, or a negative errno. */
+static int run_ready(struct yasl_loop *l)
+{
+    if (l->has_driver && l->driver.deliver) l->driver.deliver(l->driver.ud);
+    int fds = dispatch_fds(l);
+    return fds < 0 ? fds : fds + fire_timers(l);
+}
+
 static int step(struct yasl_loop *l, int timeout_ms)
 {
     /* A driver cannot change during a step: yasl_shutdown() refuses to close a
@@ -797,7 +808,9 @@ static int step(struct yasl_loop *l, int timeout_ms)
         timeout_ms = timer_to;
     int r;
     if (d && d->wait) {
+        l->waiting = true;
         r = d->wait(d->ud, timeout_ms);
+        l->waiting = false;
         /* The platform wait does not fill pollfds[].revents, so read
          * readiness now. */
         if (r >= 0) r = poll_all(l, 0);
@@ -808,16 +821,26 @@ static int step(struct yasl_loop *l, int timeout_ms)
      * returned. */
     if (d) d->check(d->ud);
     if (r < 0) return r;
-    if (d && d->deliver) d->deliver(d->ud);
-    int fds = dispatch_fds(l);
-    if (fds < 0) return fds;
-    int timers = fire_timers(l);
+    int handled = run_ready(l);
+    if (handled < 0) return handled;
     /* Posts and signals run after descriptor callbacks and timers, so a signal
      * sees what came with it: a child's final output is read before its exit
      * is handled. */
     run_posts(l);
     run_signals(l);
-    return fds + timers;
+    return handled;
+}
+
+bool yasl_private_loop_service(yasl_loop *l, int *timeout_ms)
+{
+    if (!l || !l->waiting || poll_all(l, 0) < 0) return false;
+    l->waiting = false;
+    int handled = run_ready(l);
+    l->waiting = true;
+    if (handled < 0) return false;
+    bool more = l->driver.resume && l->driver.resume(l->driver.ud);
+    *timeout_ms = more ? 0 : yasl_private_loop_next_timeout_ms(l);
+    return true;
 }
 
 int yasl_loop_step(yasl_loop *l, int timeout_ms)

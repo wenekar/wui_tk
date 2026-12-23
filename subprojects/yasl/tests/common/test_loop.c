@@ -506,6 +506,133 @@ static void test_interrupted_wait(void)
     sigaction(SIGUSR2, &old, NULL);
 }
 
+/* A driver whose wait runs an event loop of the platform, as AppKit does during a
+ * live resize. */
+struct blocked_wait {
+    yasl_loop *loop;
+    int pipe[2];
+    int delivered, resumed, read, fired, posted, signaled;
+    int timeout_ms;
+    bool more;
+    bool in_wait;
+    /* What the last callback saw of the calls that it must not make. */
+    int step, destroy;
+    bool nested;
+};
+
+static bool blocked_prepare(void *ud)
+{
+    (void)ud;
+    return false;
+}
+
+static void blocked_check(void *ud)
+{
+    (void)ud;
+}
+
+static void blocked_deliver(void *ud)
+{
+    struct blocked_wait *b = ud;
+    b->delivered++;
+}
+
+static bool blocked_resume(void *ud)
+{
+    struct blocked_wait *b = ud;
+    b->resumed++;
+    return b->more;
+}
+
+static void blocked_read(void *ud, int fd, short revents)
+{
+    struct blocked_wait *b = ud;
+    char byte;
+    assert((revents & POLLIN) && read(fd, &byte, 1) == 1);
+    b->read++;
+    int timeout_ms;
+    b->nested = yasl_private_loop_service(b->loop, &timeout_ms);
+    b->step = yasl_loop_step(b->loop, 0);
+    b->destroy = yasl_loop_destroy(b->loop);
+}
+
+static uint64_t blocked_timer(void *ud, uint64_t id, uint64_t delay_ns)
+{
+    (void)id;
+    (void)delay_ns;
+    struct blocked_wait *b = ud;
+    assert(b->in_wait);
+    b->fired++;
+    return 0;
+}
+
+static void blocked_post(void *ud)
+{
+    struct blocked_wait *b = ud;
+    assert(!b->in_wait);
+    b->posted++;
+}
+
+static void blocked_signal(void *ud, int signo)
+{
+    struct blocked_wait *b = ud;
+    assert(signo == SIGUSR1 && !b->in_wait);
+    b->signaled++;
+}
+
+static int blocked_wait(void *ud, int timeout_ms)
+{
+    (void)timeout_ms;
+    struct blocked_wait *b = ud;
+    b->in_wait = true;
+    assert(yasl_loop_add_timer(b->loop, 0, blocked_timer, b));
+    assert(yasl_loop_add_timer(b->loop, YASL_PRIVATE_MS_TO_NS(60000), blocked_timer, b));
+    assert(yasl_loop_post(b->loop, blocked_post, b) == 0);
+    raise(SIGUSR1);
+    assert(write(b->pipe[1], "x", 1) == 1);
+
+    assert(yasl_private_loop_service(b->loop, &b->timeout_ms));
+    assert(b->delivered == 1 && b->resumed == 1 && b->read == 1 && b->fired == 1);
+    assert(!b->nested && b->step == -EBUSY && b->destroy == -EBUSY);
+    /* A queued post or signal must not make the platform loop spin. */
+    assert(b->timeout_ms > 1000 && b->timeout_ms <= 60000);
+
+    b->more = true;
+    assert(yasl_private_loop_service(b->loop, &b->timeout_ms));
+    assert(b->delivered == 2 && b->read == 1 && b->fired == 1 && b->timeout_ms == 0);
+    b->in_wait = false;
+    return 0;
+}
+
+static void test_blocked_wait(void)
+{
+    struct blocked_wait b = {.loop = yasl_loop_create()};
+    assert(b.loop && pipe(b.pipe) == 0);
+    int signo = SIGUSR1;
+    assert(yasl_loop_watch_signals(b.loop, &signo, 1, blocked_signal, &b) == 0);
+    assert(yasl_loop_add_fd(b.loop, b.pipe[0], POLLIN, blocked_read, &b) > 0);
+    struct yasl_private_loop_driver driver = {
+        .prepare = blocked_prepare,
+        .wait = blocked_wait,
+        .check = blocked_check,
+        .deliver = blocked_deliver,
+        .resume = blocked_resume,
+        .ud = &b,
+    };
+    int timeout_ms;
+    assert(!yasl_private_loop_service(b.loop, &timeout_ms));
+    assert(yasl_private_loop_set_driver(b.loop, &driver));
+    assert(!yasl_private_loop_service(b.loop, &timeout_ms));
+    assert(yasl_loop_step(b.loop, -1) == 0);
+    assert(b.delivered == 3 && b.posted == 1 && b.signaled == 1);
+    assert(!yasl_private_loop_service(b.loop, &timeout_ms));
+
+    assert(yasl_private_loop_set_driver(b.loop, NULL));
+    assert(yasl_loop_destroy(b.loop) == 0);
+    close(b.pipe[0]);
+    close(b.pipe[1]);
+}
+
 int main(void)
 {
     signal(SIGALRM, on_alarm);
@@ -519,6 +646,7 @@ int main(void)
     test_many_fds();
     test_reentry_and_quit();
     test_interrupted_wait();
+    test_blocked_wait();
     printf("Loop tests passed.\n");
     return 0;
 }

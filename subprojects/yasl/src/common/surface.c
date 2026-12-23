@@ -26,6 +26,7 @@ static void drop_types_clear(yasl_surface *s)
 static struct yasl_private_display *display;
 static pthread_t owner;
 static unsigned refresh_depth;
+static bool quit_ready;
 static char *delivered_text; /* Text of the last returned event; freed by the next wait. */
 /* The options of the open display; on_event set means callback mode. */
 static struct yasl_options active;
@@ -645,12 +646,28 @@ static bool refresh_now(yasl_surface *s)
     return true;
 }
 
+void yasl_set_quit_ready(bool ready)
+{
+    quit_ready = ready;
+}
+
+bool yasl_private_quit_ready(void)
+{
+    return quit_ready;
+}
+
+bool yasl_private_surface_refreshing(void)
+{
+    return refresh_depth != 0;
+}
+
 void yasl_private_surface_notify_refresh(yasl_surface *s)
 {
     if (!s || !s->display)
         return;
-    /* A modal system loop runs no loop step, so the REFRESH cannot wait in the
-     * queue: call the application callback now. */
+    /* The frame must show together with the new window size, so the REFRESH of
+     * a live resize cannot wait in the queue: call the application callback
+     * now. */
     if (s->display->modal && refresh_now(s))
         return;
     struct yasl_private_event ev = {.type = YASL_PRIVATE_EVENT_REFRESH, .surface = s};
@@ -1092,6 +1109,8 @@ static bool convert_event(const struct yasl_private_event *p, yasl_event *e)
     case YASL_PRIVATE_EVENT_PASTE:
         e->type = YASL_EVENT_CLIPBOARD;
         e->action = (unsigned)p->paste.status;
+        e->clipboard.content = p->paste.file_paths ? YASL_CLIPBOARD_FILE_PATHS
+                                                   : YASL_CLIPBOARD_TEXT;
         return with_text(e, p->paste.data, p->paste.len);
     case YASL_PRIVATE_EVENT_COMPOSITION:
         e->type = YASL_EVENT_COMPOSITION;

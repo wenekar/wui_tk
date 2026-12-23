@@ -2,6 +2,7 @@
 #include <common/private_native.h>
 #include <common/private_native_cocoa.h>
 #include <common/backend.h>
+#import <objc/runtime.h>
 #include <assert.h>
 #include <math.h>
 
@@ -13,10 +14,22 @@
 @property NSPoint locationInWindow;
 @property CGFloat deltaX;
 @property CGFloat deltaY;
+@property CGEventRef CGEvent;
 @end
 
 @implementation MotionSample
 @end
+
+static BOOL key_window;
+
+/* Replaces -[NSWindow isKeyWindow], because a test process cannot rely on
+ * becoming the active application. */
+static BOOL is_key_window(id window, SEL selector)
+{
+    (void)window;
+    (void)selector;
+    return key_window;
+}
 
 static struct yasl_private_event next_motion(struct yasl_surface *surface)
 {
@@ -85,6 +98,9 @@ int main(void)
          * yasl_private_display_open made, so it uses the private call. The
          * public call needs a display from yasl_init, and it reports ENODEV
          * without one. */
+        Method method = class_getInstanceMethod([window class], @selector(isKeyWindow));
+        IMP saved = method_setImplementation(method, (IMP)is_key_window);
+        key_window = YES;
         assert(yasl_private_surface_set_pointer_mode(surface, YASL_PRIVATE_POINTER_RELATIVE));
         assert(yasl_private_display_caps(display) & YASL_PRIVATE_CAP_RELATIVE_POINTER);
         [view cursorUpdate:cursor];
@@ -101,7 +117,50 @@ int main(void)
         event = next_motion(surface);
         assert(event.pointer.pos.x == start.x && event.pointer.pos.y == start.y);
         assert(fabs(event.pointer.delta.x - 3.5 * scale) < 1e-9);
-        assert(fabs(event.pointer.delta.y + 2.0 * scale) < 1e-9);
+        assert(fabs(event.pointer.delta.y - 2.0 * scale) < 1e-9);
+        assert(event.pointer.unaccel.x == 0 && event.pointer.unaccel.y == 0);
+
+        /* An event of a device also reports the unaccelerated movement. */
+        CGEventRef device = CGEventCreateMouseEvent(NULL, kCGEventMouseMoved,
+            CGPointMake(100, 120), kCGMouseButtonLeft);
+        assert(device);
+        CGEventSetIntegerValueField(device, kCGEventUnacceleratedPointerMovementX, 7);
+        CGEventSetIntegerValueField(device, kCGEventUnacceleratedPointerMovementY, -4);
+        sample.CGEvent = device;
+        [view mouseMoved:(NSEvent *)sample];
+        event = next_motion(surface);
+        assert(fabs(event.pointer.delta.y - 2.0 * scale) < 1e-9);
+        assert(event.pointer.unaccel.x == 7 && event.pointer.unaccel.y == -4);
+
+        /* The lock is released while another window has key focus: the cursor
+         * is visible, and motion follows it. */
+        key_window = NO;
+        [NSNotificationCenter.defaultCenter
+            postNotificationName:NSWindowDidResignKeyNotification object:window];
+        [view cursorUpdate:cursor];
+        assert([NSCursor currentCursor] == [NSCursor arrowCursor]);
+        sample.locationInWindow = NSMakePoint(110, 120);
+        [view mouseMoved:(NSEvent *)sample];
+        event = next_motion(surface);
+        assert(event.pointer.pos.x == start.x + (int)lround(10 * scale));
+        assert(event.pointer.pos.y == start.y);
+        assert(event.pointer.unaccel.x == 0 && event.pointer.unaccel.y == 0);
+        sample.CGEvent = NULL;
+        CFRelease(device);
+
+        /* The lock returns with key focus. */
+        key_window = YES;
+        [NSNotificationCenter.defaultCenter
+            postNotificationName:NSWindowDidBecomeKeyNotification object:window];
+        assert([NSCursor currentCursor] == hidden);
+        struct yasl_private_vector2i held = event.pointer.pos;
+        sample.locationInWindow = NSMakePoint(150, 90);
+        [view mouseMoved:(NSEvent *)sample];
+        event = next_motion(surface);
+        assert(event.pointer.pos.x == held.x && event.pointer.pos.y == held.y);
+        assert(fabs(event.pointer.delta.x - 3.5 * scale) < 1e-9);
+        method_setImplementation(method, saved);
+        start = held;
 
         /* Unlocked motion reports the change of position again. */
         assert(yasl_private_surface_set_pointer_mode(surface, YASL_PRIVATE_POINTER_NORMAL));

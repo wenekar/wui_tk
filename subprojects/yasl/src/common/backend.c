@@ -57,6 +57,15 @@ static void driver_deliver(void *ud)
         d->deliver(d);
 }
 
+/* An application that polls for events takes them after the step, so queued
+ * events are no reason to service the loop again. */
+static bool driver_resume(void *ud)
+{
+    struct yasl_private_display *d = ud;
+    resolve_frame_requests(d);
+    return d->deliver && (yasl_private_events_pending(d) || (d->pending && d->pending(d)));
+}
+
 static struct yasl_private_display *open_backend(enum yasl_private_backend backend,
         struct yasl_loop *loop, const struct yasl_private_display_spec *spec)
 {
@@ -75,6 +84,7 @@ static struct yasl_private_display *open_backend(enum yasl_private_backend backe
         .wait = ops->display_wait ? driver_wait : NULL,
         .check = driver_check,
         .deliver = driver_deliver,
+        .resume = driver_resume,
         .ud = d,
     };
     if (!yasl_private_events_open(d) || !yasl_private_loop_set_driver(d->loop, &driver)) {

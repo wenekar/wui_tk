@@ -2,9 +2,15 @@
 #include <common/private_native.h>
 #include <common/private_native_cocoa.h>
 #include <common/backend.h>
+#include <yasl/yasl.h>
 #include <assert.h>
+#include <limits.h>
 #include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 /* A drag that carries one pasteboard. The view reads only these methods. */
 @interface DragSample : NSObject
@@ -50,6 +56,69 @@ static void set_types(struct yasl_surface *surface, const char *const *types, si
      * made, so it uses the private call. The public call needs a display from
      * yasl_init, and it reports ENODEV without one. */
     assert(yasl_private_surface_set_drop_types(surface, types, count));
+}
+
+/* Requires a surface with the default drop types and an empty event queue. */
+static void test_file_reference_url(struct yasl_surface *surface, NSView *view,
+                                    DragSample *sample)
+{
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/yasl drop XXXXXX",
+             NSTemporaryDirectory().fileSystemRepresentation);
+    int fd = mkstemp(path);
+    assert(fd >= 0);
+    struct stat created;
+    assert(!fstat(fd, &created));
+    close(fd);
+
+    NSURL *reference = [NSURL fileURLWithPath:@(path)].fileReferenceURL;
+    assert(reference.isFileReferenceURL);
+    NSPasteboard *files = [NSPasteboard pasteboardWithUniqueName];
+    [files declareTypes:@[NSPasteboardTypeFileURL] owner:nil];
+    assert([files setString:reference.absoluteString forType:NSPasteboardTypeFileURL]);
+    sample.pasteboard = files;
+
+    assert([view performDragOperation:sample]);
+    struct yasl_private_event event = next(surface, YASL_PRIVATE_EVENT_DROP);
+    assert(!strcmp(event.text.mime, "text/uri-list"));
+    const char *cursor = event.text.data;
+    char dropped[PATH_MAX];
+    assert(yasl_drop_next_path(&cursor, dropped, sizeof(dropped)));
+    /* The kernel also resolves /.file/id=... paths, so the file identity alone
+     * does not prove the conversion. */
+    assert(strncmp(dropped, "/.file/", strlen("/.file/")));
+    struct stat found;
+    assert(!stat(dropped, &found));
+    assert(found.st_dev == created.st_dev && found.st_ino == created.st_ino);
+    assert(!yasl_drop_next_path(&cursor, dropped, sizeof(dropped)));
+    event = next(surface, YASL_PRIVATE_EVENT_DROP_HOVER);
+    assert(event.drop.action == YASL_PRIVATE_DROP_LEAVE);
+    empty(surface);
+    unlink(path);
+}
+
+/* Requires a surface with the default drop types and an empty event queue. */
+static void test_web_url(struct yasl_surface *surface, NSView *view, DragSample *sample)
+{
+    static const char link[] = "https://example.com/a%20b?c=d#e";
+    NSPasteboard *links = [NSPasteboard pasteboardWithUniqueName];
+    [links declareTypes:@[NSPasteboardTypeURL] owner:nil];
+    assert([links setString:@(link) forType:NSPasteboardTypeURL]);
+    sample.pasteboard = links;
+
+    assert([view draggingEntered:sample] == NSDragOperationCopy);
+    struct yasl_private_event event = next(surface, YASL_PRIVATE_EVENT_DROP_HOVER);
+    assert(event.drop.action == YASL_PRIVATE_DROP_OVER);
+    assert(!strcmp(event.drop.mime, "text/uri-list"));
+    assert([view performDragOperation:sample]);
+    event = next(surface, YASL_PRIVATE_EVENT_DROP);
+    assert(!strcmp(event.text.mime, "text/uri-list"));
+    assert(event.text.len == strlen(link) + 2);
+    assert(!strncmp(event.text.data, link, strlen(link)));
+    assert(!strcmp(event.text.data + strlen(link), "\r\n"));
+    event = next(surface, YASL_PRIVATE_EVENT_DROP_HOVER);
+    assert(event.drop.action == YASL_PRIVATE_DROP_LEAVE);
+    empty(surface);
 }
 
 int main(void)
@@ -118,6 +187,8 @@ int main(void)
         empty(surface);
 
         set_types(surface, NULL, 0);
+        test_file_reference_url(surface, view, sample);
+        test_web_url(surface, view, sample);
         [sample release];
         yasl_private_surface_destroy(surface);
         yasl_private_display_close(display);

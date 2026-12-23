@@ -1,7 +1,7 @@
 #include "keymap.h"
 #include "keycodes.h"
 
-enum yasl_key yasl_private_key_from_cocoa(uint32_t code)
+enum yasl_key yasl_private_key_from_cocoa(uint32_t code, bool iso)
 {
     switch (code) {
     case kVK_ANSI_A: return YASL_KEY_A;
@@ -68,7 +68,7 @@ enum yasl_key yasl_private_key_from_cocoa(uint32_t code)
     case kVK_VolumeUp: return YASL_KEY_VOLUME_UP;
     case kVK_VolumeDown: return YASL_KEY_VOLUME_DOWN;
     case kVK_Mute: return YASL_KEY_MUTE;
-    case kVK_ISO_Section: return YASL_KEY_ISO_BACKSLASH;
+    case kVK_ISO_Section: return iso ? YASL_KEY_GRAVE : YASL_KEY_ISO_BACKSLASH;
     case kVK_JIS_Yen: return YASL_KEY_YEN;
     case kVK_JIS_Underscore: return YASL_KEY_RO;
     case kVK_JIS_Eisu: return YASL_KEY_EISU;
@@ -84,7 +84,7 @@ enum yasl_key yasl_private_key_from_cocoa(uint32_t code)
     case kVK_ANSI_Comma: return YASL_KEY_COMMA;
     case kVK_ANSI_Slash: return YASL_KEY_SLASH;
     case kVK_ANSI_Period: return YASL_KEY_PERIOD;
-    case kVK_ANSI_Grave: return YASL_KEY_GRAVE;
+    case kVK_ANSI_Grave: return iso ? YASL_KEY_ISO_BACKSLASH : YASL_KEY_GRAVE;
     case kVK_F1: return YASL_KEY_F1;
     case kVK_F2: return YASL_KEY_F2;
     case kVK_F3: return YASL_KEY_F3;

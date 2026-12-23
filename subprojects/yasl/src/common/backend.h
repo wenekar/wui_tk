@@ -146,6 +146,11 @@ void yasl_private_surface_notify_refresh(struct yasl_surface *s);
  * or inside one, it queues a REFRESH. Call it only while the application
  * waits for events: the callback must not run inside an application call. */
 void yasl_private_surface_draw_now(struct yasl_surface *s);
+/* Returns true while the refresh callback of a surface runs. The application
+ * cannot create or destroy a surface then, so no other callback can run. */
+bool yasl_private_surface_refreshing(void);
+/* The value of the last yasl_set_quit_ready() call. */
+bool yasl_private_quit_ready(void);
 /* The system showed the surface's last frame; answers a pending frame request. */
 void yasl_private_surface_notify_frame_shown(struct yasl_surface *s);
 /* Queues a PRESENTED event that resolves token with outcome, a yasl_presented.
@@ -174,6 +179,9 @@ void yasl_private_surface_notify_composition_at(struct yasl_surface *s, const ch
 void yasl_private_display_notify_event(struct yasl_private_display *d, enum yasl_private_event_type type);
 void yasl_private_surface_complete_paste(struct yasl_surface *s, uint64_t request_id,
         enum yasl_private_transfer_status status, const char *text, size_t len);
+/* Completes a paste of copied files. `paths` lists absolute paths, one per line. */
+void yasl_private_surface_complete_paste_files(struct yasl_surface *s, uint64_t request_id,
+        const char *paths, size_t len);
 uint64_t yasl_private_events_request_id(struct yasl_private_display *d);
 
 /* Reports a presented CPU frame's extent and copies pixels when out fits them. */

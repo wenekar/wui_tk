@@ -183,7 +183,8 @@ if get_option('integration_tests')
             test('picker-cocoa', picker, timeout: 30, is_parallel: false)
         endif
         test('surface-cocoa', integration, args: ['cocoa'], timeout: 30, is_parallel: false)
-        foreach unit : ['native', 'ownership', 'keyboard', 'tablet', 'cursor', 'pacing', 'software-stage', 'drop', 'mixed_scale']
+        foreach unit : ['native', 'ownership', 'keyboard', 'tablet', 'cursor', 'pacing', 'software-stage', 'drop', 'mixed_scale',
+                        'menu', 'event_tracking']
             extension = unit == 'native' ? '.c' : '.m'
             exe = executable('yasl-' + unit + '-cocoa-test', 'cocoa/test_' + unit + extension,
                 include_directories: inc, dependencies: yasl_dep)

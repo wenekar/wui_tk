@@ -1,1 +1,1 @@
-sources += files('window.m', 'desktop.m', 'keymap.c', 'software_stage.m')
+sources += files('window.m', 'desktop.m', 'keyboard_layout.c', 'keymap.c', 'software_stage.m')

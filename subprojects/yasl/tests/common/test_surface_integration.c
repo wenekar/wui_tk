@@ -544,6 +544,13 @@ int main(int argc, char **argv)
                 .paste = {.data = "", .request_id = 1, .status = YASL_PRIVATE_TRANSFER_UNAVAILABLE}});
     assert(yasl_wait_event(&e, 0) == 1 && e.type == YASL_EVENT_CLIPBOARD &&
            e.action == YASL_TRANSFER_UNAVAILABLE && e.length == 0);
+    yasl_private_surface_complete_paste_files(s, 2, "/a b\n/c", 7);
+    yasl_private_surface_complete_paste(s, 3, YASL_PRIVATE_TRANSFER_OK, "/a b", 4);
+    assert(yasl_wait_event(&e, 0) == 1 && e.type == YASL_EVENT_CLIPBOARD &&
+           e.action == YASL_TRANSFER_OK && e.clipboard.content == YASL_CLIPBOARD_FILE_PATHS &&
+           e.length == 7 && !strcmp(e.text, "/a b\n/c"));
+    assert(yasl_wait_event(&e, 0) == 1 && e.type == YASL_EVENT_CLIPBOARD &&
+           e.clipboard.content == YASL_CLIPBOARD_TEXT && !strcmp(e.text, "/a b"));
     /* Losing focus releases held input; activation itself comes from the window state. */
     push(s, (struct yasl_private_event){.type = YASL_PRIVATE_EVENT_FOCUS, .focus = {.focused = false}});
     assert(yasl_wait_event(&e, 0) == 1 && e.type == YASL_EVENT_INPUT_RESET);

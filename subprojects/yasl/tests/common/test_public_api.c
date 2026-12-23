@@ -15,6 +15,8 @@ int main(void)
     assert(!yasl_has_feature(YASL_FEATURE_POPUPS) && !yasl_has_feature(YASL_FEATURE_OPENGL));
     assert(!yasl_has_feature((enum yasl_feature)0));
     assert(yasl_get_appearance() == 0 && yasl_get_double_click_ms() == 400);
+    yasl_set_quit_ready(true);
+    yasl_set_quit_ready(false);
 
     /* Invalid constructor arguments fail before any display is opened. */
     assert(!yasl_surface_create(&(struct yasl_surface_options){.width = 32767, .height = 32767}) &&

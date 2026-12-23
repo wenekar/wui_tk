@@ -371,16 +371,30 @@ void yasl_private_surface_notify_composition(struct yasl_surface *s, const char 
     yasl_private_surface_notify_composition_at(s, text, begin, end, s->text_revision, s->text_generation);
 }
 
-void yasl_private_surface_complete_paste(struct yasl_surface *s, uint64_t id,
-        enum yasl_private_transfer_status status, const char *text, size_t len)
+static void push_paste(struct yasl_surface *s, struct yasl_private_paste_event paste)
 {
     struct yasl_private_event event = {.type = YASL_PRIVATE_EVENT_PASTE, .surface = s,
-        .paste = {.data = text ? text : "", .len = text ? len : 0, .request_id = id, .status = status}};
+                                       .paste = paste};
     if (!s->display->events) {
         struct input_queue *q = s->display->ops->surface_input_queue
             ? s->display->ops->surface_input_queue(s) : &s->input;
         input_queue_push(q, &event);
     } else yasl_private_events_push(s->display, s, &event);
+}
+
+void yasl_private_surface_complete_paste(struct yasl_surface *s, uint64_t id,
+        enum yasl_private_transfer_status status, const char *text, size_t len)
+{
+    push_paste(s, (struct yasl_private_paste_event){.data = text ? text : "", .len = text ? len : 0,
+                                                    .request_id = id, .status = status});
+}
+
+void yasl_private_surface_complete_paste_files(struct yasl_surface *s, uint64_t id,
+        const char *paths, size_t len)
+{
+    push_paste(s, (struct yasl_private_paste_event){.data = paths, .len = len, .request_id = id,
+                                                    .status = YASL_PRIVATE_TRANSFER_OK,
+                                                    .file_paths = true});
 }
 
 void yasl_private_display_notify_event(struct yasl_private_display *d, enum yasl_private_event_type type)

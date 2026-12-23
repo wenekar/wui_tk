@@ -67,6 +67,15 @@ YASL_API unsigned yasl_get_features(void);
  * loader on the first call, and the result is cached. A caller that does not
  * ask maps no graphics library. False before initialization. */
 YASL_API bool yasl_has_feature(enum yasl_feature feature);
+/** Tells the system whether it can end the process at a logout, restart, or
+ * shutdown without asking the application. While ready is false, the initial
+ * value, macOS gets a refusal, which cancels the logout, and a QUIT event
+ * follows. While ready is true, macOS ends the process with exit(), so no QUIT
+ * event arrives and yasl_loop_run() does not return. Set it to false while the
+ * application contains unsaved work. A quit that the user requests from a menu
+ * or the Dock always sends QUIT. Callable before initialization, and the value
+ * outlives yasl_shutdown(). Has no effect on Linux. Main thread only. */
+YASL_API void yasl_set_quit_ready(bool ready);
 
 /* Surfaces */
 enum yasl_surface_type {
@@ -318,7 +327,7 @@ enum yasl_event_type {
     YASL_EVENT_SCROLL,      /**< scroll, x, y. */
     YASL_EVENT_PEN,         /**< pen, x, y; action is a yasl_pen_action. */
     YASL_EVENT_INPUT_RESET, /**< Forget held keys, buttons and strokes. */
-    YASL_EVENT_CLIPBOARD,   /**< text; action is a yasl_transfer. */
+    YASL_EVENT_CLIPBOARD,   /**< text, clipboard; action is a yasl_transfer. */
     YASL_EVENT_DROP,        /**< External data: x, y; action is a yasl_drop_action;
                              * drop.mime on OVER and RELEASE; text on RELEASE holds
                              * length bytes of that type, which can include NULs. */
@@ -409,6 +418,14 @@ struct yasl_ime_event {
     uint64_t key_id; /**< Zero for input method commits without a physical key. */
 };
 #define YASL_DROP_MIME_MAX 64
+/** TEXT: text is the copied text. FILE_PATHS: the user copied files, and text
+ * lists their absolute paths, one per line, without quotes or a final line
+ * break. A path that contains a line break is left out. Only macOS reports
+ * FILE_PATHS; on Linux, copied files arrive as the text that their source offers. */
+enum yasl_clipboard_content { YASL_CLIPBOARD_TEXT, YASL_CLIPBOARD_FILE_PATHS };
+struct yasl_clipboard_event {
+    enum yasl_clipboard_content content;
+};
 struct yasl_drop_event {
     /** The offered type that this drop delivers, from yasl_surface_set_drop_types.
      * Empty on LEAVE and CANCEL. A type that does not fit is never picked. */
@@ -459,6 +476,7 @@ struct yasl_event {
         struct yasl_pen_event pen;
         struct yasl_ime_event ime;
         struct yasl_drop_event drop;
+        struct yasl_clipboard_event clipboard;
         struct yasl_present_event present;
     };
 };
@@ -480,7 +498,9 @@ YASL_API int yasl_loop_destroy(yasl_loop *loop);
 /** Waits at most timeout_ms (0 polls, -1 waits) and runs what is ready:
  * display events, then descriptors, then due timers, then signals. Returns
  * how many descriptor and timer callbacks ran. EBUSY inside a step; EPERM off
- * the loop's thread. */
+ * the loop's thread. On macOS, a live resize or an open menu blocks the step.
+ * Display events, descriptors, and timers then run during the step, and posted
+ * callbacks and signals run at its end. */
 YASL_API int yasl_loop_step(yasl_loop *loop, int timeout_ms);
 /** Steps until yasl_loop_quit. A quit made before the run ends it at once. */
 YASL_API int yasl_loop_run(yasl_loop *loop);

@@ -124,6 +124,15 @@ int main(void)
         while (yasl_private_display_poll_event(d, &event))
             assert(event.surface != overlay || (event.type != YASL_PRIVATE_EVENT_POINTER_DOWN &&
                                                 event.type != YASL_PRIVATE_EVENT_POINTER_UP));
+
+        /* AppKit can omit the release after a window drag. A later press of
+         * another button still reaches the application. */
+        [overlay_view mouseDown:inside];
+        NSEvent *secondary = [NSEvent mouseEventWithType:NSEventTypeRightMouseDown
+            location:NSMakePoint(150, 40) modifierFlags:0 timestamp:0
+            windowNumber:overlay_window.windowNumber context:nil eventNumber:0 clickCount:1 pressure:1];
+        [overlay_view rightMouseDown:secondary];
+        assert(has_event(d, YASL_PRIVATE_EVENT_POINTER_DOWN, overlay));
     }
     overlay->titlebar_areas = NULL;
     overlay->titlebar_area_count = 0;
@@ -148,6 +157,16 @@ int main(void)
      * none, so the application draws the frame. */
     assert(!(s->state & YASL_PRIVATE_STATE_CSD));
     assert(gpu->state & YASL_PRIVATE_STATE_CSD);
+    /* AppKit reports a window that cannot be resized as zoomed. It is not
+     * maximized, and a request to maximize it leaves its frame unchanged. */
+    [NSNotificationCenter.defaultCenter postNotificationName:NSWindowDidResizeNotification
+                                                      object:hidden];
+    assert(!(gpu->state & YASL_PRIVATE_STATE_MAXIMIZED));
+    NSRect fixed = hidden.frame;
+    assert(yasl_private_surface_set_maximized(gpu, true));
+    assert(yasl_private_surface_set_maximized(gpu, false));
+    assert(NSEqualRects(hidden.frame, fixed));
+    assert(!(gpu->state & YASL_PRIVATE_STATE_MAXIMIZED));
     yasl_private_surface_destroy(gpu);
 
     assert(!d->ops->surface_create_gl && !d->ops->gl_make_current &&
@@ -249,6 +268,33 @@ int main(void)
     assert(empty_id && yasl_private_display_poll_event(d, &event));
     assert(event.type == YASL_PRIVATE_EVENT_PASTE && event.paste.request_id == empty_id);
     assert(event.paste.status == YASL_PRIVATE_TRANSFER_OK && !event.paste.len && !event.paste.data[0]);
+    /* Files copied in Finder paste as paths, although Finder also offers their
+     * names as text. A web link pastes as its text. */
+    @autoreleasepool {
+        NSPasteboard *general = NSPasteboard.generalPasteboard;
+        NSPasteboardItem *first = [[[NSPasteboardItem alloc] init] autorelease];
+        [first setString:@"file:///tmp/first%20file" forType:NSPasteboardTypeFileURL];
+        [first setString:@"first file" forType:NSPasteboardTypeString];
+        NSPasteboardItem *second = [[[NSPasteboardItem alloc] init] autorelease];
+        [second setString:@"file:///tmp/second" forType:NSPasteboardTypeFileURL];
+        [general clearContents];
+        assert(([general writeObjects:@[first, second]]));
+        uint64_t files_id = yasl_private_clipboard_request(s, YASL_PRIVATE_CLIPBOARD);
+        assert(files_id && yasl_private_display_poll_event(d, &event));
+        assert(event.type == YASL_PRIVATE_EVENT_PASTE && event.paste.request_id == files_id);
+        assert(strcmp(event.paste.data, "/tmp/first file\n/tmp/second") == 0);
+        assert(event.paste.file_paths);
+
+        NSPasteboardItem *link = [[[NSPasteboardItem alloc] init] autorelease];
+        [link setString:@"https://example.com/" forType:NSPasteboardTypeURL];
+        [link setString:@"Example" forType:NSPasteboardTypeString];
+        [general clearContents];
+        assert([general writeObjects:@[link]]);
+        assert(yasl_private_clipboard_request(s, YASL_PRIVATE_CLIPBOARD));
+        assert(yasl_private_display_poll_event(d, &event));
+        assert(event.type == YASL_PRIVATE_EVENT_PASTE && strcmp(event.paste.data, "Example") == 0);
+        assert(!event.paste.file_paths);
+    }
     [NSPasteboard.generalPasteboard clearContents];
     uint64_t unavailable_id = yasl_private_clipboard_request(s, YASL_PRIVATE_CLIPBOARD);
     assert(unavailable_id && yasl_private_display_poll_event(d, &event));
