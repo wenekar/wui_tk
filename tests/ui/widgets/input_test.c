@@ -37,19 +37,31 @@ static bool on_change(wui_tk_widget *source, const wui_tk_action *action, void *
     return false;
 }
 
-static void setup_scaled(
+static void setup_host_scaled(
     struct fixture *f,
+    const wui_tk_surface_host *host,
+    void *host_ud,
     const char *text,
     wui_tk_css_scale_ctx scale) {
     *f = (struct fixture){0};
+    if (host) {
+        wui_tk_surface_init(&f->surface, host, host_ud);
+    }
     wui_tk_input_init(&f->in);
-    wui_tk_input_set_text(&f->in, text);
+    assert(wui_tk_input_set_text(&f->in, text) == WUI_TK_OK);
     wui_tk_widget_set_action_handler(wui_tk_input_widget(&f->in), on_change, f);
     wui_tk_surface_set_scale(&f->surface, scale);
     wui_tk_surface_set_root(&f->surface, wui_tk_input_widget(&f->in));
     wui_tk_surface_resize(&f->surface, wui_tk_vec2i_make(200, 24));
     wui_tk_surface_focus(&f->surface, wui_tk_input_widget(&f->in));
     f->changes = 0;
+}
+
+static void setup_scaled(
+    struct fixture *f,
+    const char *text,
+    wui_tk_css_scale_ctx scale) {
+    setup_host_scaled(f, NULL, NULL, text, scale);
 }
 
 static void setup(struct fixture *f, const char *text) {
@@ -63,41 +75,54 @@ static void teardown(struct fixture *f) {
     wui_tk_scene_destroy(&f->scene);
 }
 
-static bool key(struct fixture *f, wui_tk_ui_key k, unsigned mods) {
+static bool dispatch_key(
+    struct fixture *f,
+    wui_tk_ui_key k,
+    uint32_t cp,
+    unsigned mods,
+    wui_tk_edit_bindings bindings) {
     wui_tk_ui_event e = wui_tk_ui_event_key(
         (wui_tk_key_event){
             .key = (uint8_t)k,
+            .text = cp,
             .mods = mods,
-            .edit_unit = wui_tk_edit_unit_for_mods(mods, WUI_TK_EDIT_BINDINGS_DEFAULT),
-            .edit_command = wui_tk_edit_command_for_key(
-                k, 0, mods, WUI_TK_EDIT_BINDINGS_DEFAULT),
+            .edit_unit = wui_tk_edit_unit_for_mods(mods, bindings),
+            .edit_command = wui_tk_edit_command_for_key(k, cp, mods, bindings),
         },
         0);
     return wui_tk_surface_dispatch(&f->surface, &e);
+}
+
+static bool key(struct fixture *f, wui_tk_ui_key k, unsigned mods) {
+    return dispatch_key(f, k, 0u, mods, WUI_TK_EDIT_BINDINGS_DEFAULT);
 }
 
 static bool ch(struct fixture *f, uint32_t cp, unsigned mods) {
-    wui_tk_ui_event e = wui_tk_ui_event_key(
-        (wui_tk_key_event){
-            .key = WUI_TK_UI_KEY_CHAR,
-            .text = cp,
-            .mods = mods,
-            .edit_command = wui_tk_edit_command_for_key(
-                WUI_TK_UI_KEY_CHAR, cp, mods, WUI_TK_EDIT_BINDINGS_DEFAULT),
-        },
-        0);
-    return wui_tk_surface_dispatch(&f->surface, &e);
+    return dispatch_key(f, WUI_TK_UI_KEY_CHAR, cp, mods, WUI_TK_EDIT_BINDINGS_DEFAULT);
 }
 
-static bool pointer(struct fixture *f, wui_tk_pointer_kind kind, int x, int button) {
+static bool mac_key(struct fixture *f, wui_tk_ui_key key_code, unsigned mods) {
+    return dispatch_key(f, key_code, 0u, mods, WUI_TK_EDIT_BINDINGS_MACOS);
+}
+
+static bool pointer_ev(
+    struct fixture *f,
+    wui_tk_pointer_kind kind,
+    int x,
+    int button,
+    uint64_t time) {
     wui_tk_ui_event e = wui_tk_ui_event_pointer(
         (wui_tk_pointer_event){
             .kind = kind,
             .pos = { .x = x, .y = 12 },
             .button = (uint32_t)button,
         },
-        0);
+        time);
     return wui_tk_surface_dispatch(&f->surface, &e);
+}
+
+static bool pointer(struct fixture *f, wui_tk_pointer_kind kind, int x, int button) {
+    return pointer_ev(f, kind, x, button, 0u);
 }
 
 static bool pointer_at_time(
@@ -105,29 +130,51 @@ static bool pointer_at_time(
     wui_tk_pointer_kind kind,
     int x,
     uint64_t time) {
-    wui_tk_ui_event e = wui_tk_ui_event_pointer(
-        (wui_tk_pointer_event){
-            .kind = kind,
-            .pos = { .x = x, .y = 12 },
-        },
-        time);
+    return pointer_ev(f, kind, x, 0, time);
+}
+
+static bool paste(struct fixture *f, const char *bytes, size_t len) {
+    wui_tk_ui_event e = wui_tk_ui_event_paste(bytes, len, 0);
     return wui_tk_surface_dispatch(&f->surface, &e);
+}
+
+static void build(struct fixture *f) {
+    assert(wui_tk_surface_build_scene(&f->surface, &f->scene) == WUI_TK_OK);
+}
+
+static void expect_sel(struct fixture *f, size_t want_s, size_t want_e) {
+    size_t s = 0u, e = 0u;
+    assert(wui_tk_input_selection(&f->in, &s, &e) && s == want_s && e == want_e);
 }
 
 static const char *text(const struct fixture *f) {
     return wui_tk_input_text(&f->in);
 }
 
-static bool scene_has_text(const wui_tk_scene *s, const char *t) {
+static bool scene_has_text_match(
+    const wui_tk_scene *s,
+    const char *t,
+    bool check_color,
+    uint32_t color) {
+    size_t len = strlen(t);
     for (uint32_t i = 0; i < s->op_count; i++) {
         const wui_tk_scene_op *op = &s->ops[i];
         wui_tk_str txt = wui_tk_scene_op_text(s, op);
-        if (op->kind == WUI_TK_OP_GRID_TEXT && txt.len == strlen(t) &&
-            !memcmp(txt.data, t, txt.len)) {
+        if (op->kind == WUI_TK_OP_GRID_TEXT && txt.len == len &&
+            !memcmp(txt.data, t, len) &&
+            (!check_color || wui_tk_color_to_argb32(op->color0) == color)) {
             return true;
         }
     }
     return false;
+}
+
+static bool scene_has_text(const wui_tk_scene *s, const char *t) {
+    return scene_has_text_match(s, t, false, 0u);
+}
+
+static bool scene_has_text_color(const wui_tk_scene *s, const char *t, uint32_t color) {
+    return scene_has_text_match(s, t, true, color);
 }
 
 static void insert_at_caret_test(void) {
@@ -180,11 +227,10 @@ static void selection_replace_test(void) {
     setup(&f, "hello");
     key(&f, WUI_TK_UI_KEY_LEFT, WUI_TK_UI_MOD_SHIFT);
     key(&f, WUI_TK_UI_KEY_LEFT, WUI_TK_UI_MOD_SHIFT);
-    size_t s, e;
-    assert(wui_tk_input_selection(&f.in, &s, &e) && s == 3 && e == 5);
+    expect_sel(&f, 3u, 5u);
     assert(ch(&f, 'y', 0));
     assert(!strcmp(text(&f), "hely"));
-    assert(!wui_tk_input_selection(&f.in, &s, &e));
+    assert(!wui_tk_input_selection(&f.in, NULL, NULL));
     assert(wui_tk_input_caret(&f.in) == 4);
     teardown(&f);
 }
@@ -193,9 +239,7 @@ static void select_all_type_test(void) {
     struct fixture f;
     setup(&f, "old");
     assert(ch(&f, 'a', WUI_TK_UI_MOD_CTRL));
-    size_t s, e;
-    assert(wui_tk_input_selection(&f.in, &s, &e));
-    assert(s == 0 && e == 3);
+    expect_sel(&f, 0u, 3u);
     assert(ch(&f, 'x', 0));
     assert(!strcmp(text(&f), "x"));
     teardown(&f);
@@ -207,10 +251,9 @@ static void shift_extend_test(void) {
     key(&f, WUI_TK_UI_KEY_HOME, 0);
     key(&f, WUI_TK_UI_KEY_RIGHT, WUI_TK_UI_MOD_SHIFT);
     key(&f, WUI_TK_UI_KEY_RIGHT, WUI_TK_UI_MOD_SHIFT);
-    size_t s, e;
-    assert(wui_tk_input_selection(&f.in, &s, &e) && s == 0 && e == 2);
+    expect_sel(&f, 0u, 2u);
     key(&f, WUI_TK_UI_KEY_RIGHT, 0);
-    assert(!wui_tk_input_selection(&f.in, &s, &e));
+    assert(!wui_tk_input_selection(&f.in, NULL, NULL));
     assert(wui_tk_input_caret(&f.in) == 2);
     key(&f, WUI_TK_UI_KEY_RIGHT, 0);
     assert(wui_tk_input_caret(&f.in) == 3);
@@ -282,8 +325,7 @@ static void long_paste_undo_and_alias_test(void) {
     char bytes[4096];
     memset(bytes, 'x', sizeof(bytes));
     memcpy(bytes + sizeof(bytes) - 4, "\xF0\x9F\x98\x80", 4);
-    wui_tk_ui_event event = wui_tk_ui_event_paste(bytes, sizeof(bytes), 0);
-    assert(wui_tk_surface_dispatch(&f.surface, &event));
+    assert(paste(&f, bytes, sizeof(bytes)));
     assert(strlen(text(&f)) == sizeof(bytes) + 5);
     assert(!memcmp(text(&f), "start", 5));
     assert(!memcmp(text(&f) + 5, bytes, sizeof(bytes)));
@@ -298,15 +340,12 @@ static void long_paste_undo_and_alias_test(void) {
     assert(!memcmp(text(&f), text(&f) + sizeof(bytes) + 5, sizeof(bytes) + 5));
 
     wui_tk_input_select_all(&f.in);
-    size_t start, end;
-    assert(wui_tk_input_selection(&f.in, &start, &end));
-    event = wui_tk_ui_event_paste("x", SIZE_MAX, 0);
-    assert(!wui_tk_surface_dispatch(&f.surface, &event));
+    assert(wui_tk_input_selection(&f.in, NULL, NULL));
+    assert(!paste(&f, "x", SIZE_MAX));
     assert(wui_tk_input_selection(&f.in, NULL, NULL));
     assert(strlen(text(&f)) == 2 * (sizeof(bytes) + 5));
     int before = f.changes;
-    event = wui_tk_ui_event_paste("new", 3, 0);
-    assert(wui_tk_surface_dispatch(&f.surface, &event));
+    assert(paste(&f, "new", 3));
     assert(!strcmp(text(&f), "new"));
     assert(f.changes == before + 1);
     assert(wui_tk_input_command(&f.in, WUI_TK_EDIT_UNDO));
@@ -346,10 +385,8 @@ static void text_and_paste_insert_clean_text_test(void) {
     wui_tk_ui_event e = wui_tk_ui_event_text("X\nY\tZ", 5, 0);
     assert(wui_tk_surface_dispatch(&f.surface, &e));
     assert(!strcmp(text(&f), "aXYZb") && wui_tk_input_caret(&f.in) == 4);
-    e = wui_tk_ui_event_paste("\x01\x02", 2, 0);
-    assert(!wui_tk_surface_dispatch(&f.surface, &e));
-    e = wui_tk_ui_event_paste("12", 2, 0);
-    assert(wui_tk_surface_dispatch(&f.surface, &e));
+    assert(!paste(&f, "\x01\x02", 2));
+    assert(paste(&f, "12", 2));
     assert(!strcmp(text(&f), "aXYZ12b"));
     teardown(&f);
 }
@@ -358,10 +395,10 @@ static void placeholder_test(void) {
     struct fixture f;
     setup(&f, "");
     wui_tk_input_set_placeholder(&f.in, "Search...");
-    assert(wui_tk_surface_build_scene(&f.surface, &f.scene) == WUI_TK_OK);
+    build(&f);
     assert(scene_has_text(&f.scene, "Search..."));
     ch(&f, 'q', 0);
-    assert(wui_tk_surface_build_scene(&f.surface, &f.scene) == WUI_TK_OK);
+    build(&f);
     assert(!scene_has_text(&f.scene, "Search..."));
     teardown(&f);
 }
@@ -373,7 +410,7 @@ static void long_placeholder_test(void) {
     memset(placeholder, 'p', sizeof(placeholder) - 1);
     placeholder[sizeof(placeholder) - 1] = '\0';
     assert(wui_tk_input_set_placeholder(&f.in, placeholder) == WUI_TK_OK);
-    assert(wui_tk_surface_build_scene(&f.surface, &f.scene) == WUI_TK_OK);
+    build(&f);
     assert(scene_has_text(&f.scene, placeholder));
     teardown(&f);
 }
@@ -407,10 +444,10 @@ static bool scene_has_caret(const wui_tk_scene *s) {
 static void caret_shows_only_with_focus_test(void) {
     struct fixture f;
     setup(&f, "edit me");
-    assert(wui_tk_surface_build_scene(&f.surface, &f.scene) == WUI_TK_OK);
+    build(&f);
     assert(scene_has_text(&f.scene, "edit me") && scene_has_caret(&f.scene));
     wui_tk_surface_focus(&f.surface, NULL);
-    assert(wui_tk_surface_build_scene(&f.surface, &f.scene) == WUI_TK_OK);
+    build(&f);
     assert(!scene_has_caret(&f.scene));
     teardown(&f);
 }
@@ -437,47 +474,42 @@ static bool scene_has_rect_color(const wui_tk_scene *s, uint32_t color) {
     return false;
 }
 
-static bool scene_has_text_color(const wui_tk_scene *s, const char *t, uint32_t color) {
-    for (uint32_t i = 0; i < s->op_count; i++) {
-        const wui_tk_scene_op *op = &s->ops[i];
-        wui_tk_str txt = wui_tk_scene_op_text(s, op);
-        if (op->kind == WUI_TK_OP_GRID_TEXT && txt.len == strlen(t) &&
-            !memcmp(txt.data, t, txt.len) && wui_tk_color_to_argb32(op->color0) == color) {
-            return true;
-        }
+static void parse_sheet(wui_tk_css_sheet *sheet, const char *css, bool has_defaults) {
+    *sheet = (wui_tk_css_sheet){0};
+    if (has_defaults) {
+        wui_tk_css_sheet_set_has_defaults(sheet, true);
     }
-    return false;
+    assert(wui_tk_css_parse(sheet, wui_tk_cstr(css)) == WUI_TK_OK);
 }
 
 static void part_colors_test(void) {
-    wui_tk_css_sheet sheet_a = {0};
-    wui_tk_css_sheet sheet_b = {0};
-    assert(wui_tk_css_parse(&sheet_a, WUI_TK_LIT(PART_SHEET_A)) == WUI_TK_OK);
-    assert(wui_tk_css_parse(&sheet_b, WUI_TK_LIT(PART_SHEET_B)) == WUI_TK_OK);
+    wui_tk_css_sheet sheet_a, sheet_b;
+    parse_sheet(&sheet_a, PART_SHEET_A, false);
+    parse_sheet(&sheet_b, PART_SHEET_B, false);
 
     struct fixture f;
     setup(&f, "edit");
     wui_tk_input_set_placeholder(&f.in, "Search");
     wui_tk_surface_set_sheet(&f.surface, &sheet_a);
     wui_tk_input_select_all(&f.in);
-    assert(wui_tk_surface_build_scene(&f.surface, &f.scene) == WUI_TK_OK);
+    build(&f);
     assert(scene_has_text_color(&f.scene, "edit", 0xFF112233u));
     assert(scene_has_rect_color(&f.scene, 0xFF556677u));
     assert(scene_has_rect_color(&f.scene, 0xFF8899AAu));
 
     wui_tk_input_clear(&f.in);
-    assert(wui_tk_surface_build_scene(&f.surface, &f.scene) == WUI_TK_OK);
+    build(&f);
     assert(scene_has_text_color(&f.scene, "Search", 0xFF334455u));
     assert(!scene_has_rect_color(&f.scene, 0xFF556677u));
 
     wui_tk_surface_set_sheet(&f.surface, &sheet_b);
-    assert(wui_tk_surface_build_scene(&f.surface, &f.scene) == WUI_TK_OK);
+    build(&f);
     assert(scene_has_text_color(&f.scene, "Search", 0xFFDDEEFFu));
     assert(scene_has_rect_color(&f.scene, 0xFF405060u));
 
     wui_tk_input_set_text(&f.in, "edit");
     wui_tk_input_select_all(&f.in);
-    assert(wui_tk_surface_build_scene(&f.surface, &f.scene) == WUI_TK_OK);
+    build(&f);
     assert(scene_has_text_color(&f.scene, "edit", 0xFFAABBCCu));
     assert(scene_has_rect_color(&f.scene, 0xFF102030u));
     teardown(&f);
@@ -493,8 +525,7 @@ static void pointer_test(void) {
     assert(pointer(&f, WUI_TK_POINTER_PRESS, inset + 20, 0));
     assert(wui_tk_input_caret(&f.in) == 2);
     assert(pointer(&f, WUI_TK_POINTER_MOTION, inset - 5, 0));
-    size_t s, e;
-    assert(wui_tk_input_selection(&f.in, &s, &e) && s == 0 && e == 2);
+    expect_sel(&f, 0u, 2u);
     assert(pointer(&f, WUI_TK_POINTER_RELEASE, inset - 5, 0));
     size_t caret = wui_tk_input_caret(&f.in);
     assert(!pointer(&f, WUI_TK_POINTER_MOTION, inset + 30, 0));
@@ -527,12 +558,14 @@ static void wide_cluster_click_test(void) {
 }
 
 static void keys_for_the_parent_pass_through_test(void) {
+    static const wui_tk_ui_key pass_keys[] = {
+        WUI_TK_UI_KEY_ENTER, WUI_TK_UI_KEY_ESCAPE, WUI_TK_UI_KEY_UP, WUI_TK_UI_KEY_PAGE_DOWN,
+    };
     struct fixture f;
     setup(&f, "x");
-    assert(!key(&f, WUI_TK_UI_KEY_ENTER, 0));
-    assert(!key(&f, WUI_TK_UI_KEY_ESCAPE, 0));
-    assert(!key(&f, WUI_TK_UI_KEY_UP, 0));
-    assert(!key(&f, WUI_TK_UI_KEY_PAGE_DOWN, 0));
+    for (size_t i = 0; i < sizeof(pass_keys) / sizeof(pass_keys[0]); i++) {
+        assert(!key(&f, pass_keys[i], 0));
+    }
     assert(!ch(&f, 'q', WUI_TK_UI_MOD_ALT));
     assert(!strcmp(text(&f), "x"));
     teardown(&f);
@@ -590,7 +623,7 @@ static void attached_layout_is_stable_test(void) {
 }
 
 static void assert_text_at_start(struct fixture *f) {
-    assert(wui_tk_surface_build_scene(&f->surface, &f->scene) == WUI_TK_OK);
+    build(f);
     for (uint32_t i = 0; i < f->scene.op_count; i++) {
         const wui_tk_scene_op *op = &f->scene.ops[i];
         wui_tk_str txt = wui_tk_scene_op_text(&f->scene, op);
@@ -613,7 +646,7 @@ static void text_fits_after_layout_test(void) {
     wui_tk_surface_resize(&f.surface, wui_tk_vec2i_make(600, 48));
     assert_text_at_start(&f);
     wui_tk_surface_resize(&f.surface, wui_tk_vec2i_make(120, 48));
-    assert(wui_tk_surface_build_scene(&f.surface, &f.scene) == WUI_TK_OK);
+    build(&f);
     wui_tk_surface_resize(&f.surface, wui_tk_vec2i_make(600, 48));
     assert_text_at_start(&f);
     wui_tk_surface_resize(&f.surface, wui_tk_vec2i_make(120, 48));
@@ -632,19 +665,6 @@ static void text_cursor_test(void) {
     teardown(&f);
 }
 
-static bool mac_key(struct fixture *f, wui_tk_ui_key key_code, unsigned mods) {
-    wui_tk_ui_event event = wui_tk_ui_event_key(
-        (wui_tk_key_event){
-            .key = (uint8_t)key_code,
-            .mods = mods,
-            .edit_unit = wui_tk_edit_unit_for_mods(mods, WUI_TK_EDIT_BINDINGS_MACOS),
-            .edit_command = wui_tk_edit_command_for_key(
-                key_code, 0, mods, WUI_TK_EDIT_BINDINGS_MACOS),
-        },
-        0);
-    return wui_tk_surface_dispatch(&f->surface, &event);
-}
-
 static void mac_editing_test(void) {
     struct fixture f;
     setup(&f, "foo  bar baz");
@@ -652,13 +672,11 @@ static void mac_editing_test(void) {
     assert(mac_key(&f, WUI_TK_UI_KEY_RIGHT, WUI_TK_UI_MOD_ALT));
     assert(wui_tk_input_caret(&f.in) == 3);
     assert(mac_key(&f, WUI_TK_UI_KEY_RIGHT, WUI_TK_UI_MOD_ALT | WUI_TK_UI_MOD_SHIFT));
-    size_t start, end;
-    assert(wui_tk_input_selection(&f.in, &start, &end) && start == 3 && end == 8);
+    expect_sel(&f, 3u, 8u);
     assert(mac_key(&f, WUI_TK_UI_KEY_RIGHT, WUI_TK_UI_MOD_SUPER));
-    assert(wui_tk_input_caret(&f.in) == 12);
-    assert(!wui_tk_input_selection(&f.in, NULL, NULL));
+    assert(wui_tk_input_caret(&f.in) == 12 && !wui_tk_input_selection(&f.in, NULL, NULL));
     assert(mac_key(&f, WUI_TK_UI_KEY_LEFT, WUI_TK_UI_MOD_SUPER | WUI_TK_UI_MOD_SHIFT));
-    assert(wui_tk_input_selection(&f.in, &start, &end) && start == 0 && end == 12);
+    expect_sel(&f, 0u, 12u);
     assert(mac_key(&f, WUI_TK_UI_KEY_RIGHT, WUI_TK_UI_MOD_SUPER));
     assert(mac_key(&f, WUI_TK_UI_KEY_BACKSPACE, WUI_TK_UI_MOD_ALT));
     assert(!strcmp(text(&f), "foo  bar "));
@@ -696,27 +714,18 @@ static void long_clipboard_and_kill_test(void) {
     memcpy(value + sizeof(value) - 5, "\xF0\x9F\x98\x80", 5);
     char *copied = NULL;
     const wui_tk_surface_host host = { .copy_text = keep_copied };
-    wui_tk_surface surface = {0};
-    wui_tk_surface_init(&surface, &host, &copied);
-    wui_tk_input in = {0};
-    assert(wui_tk_input_set_text(&in, value) == WUI_TK_OK);
-    assert(wui_tk_surface_set_root(&surface, wui_tk_input_widget(&in)));
-    wui_tk_input_select_all(&in);
-    assert(wui_tk_input_command(&in, WUI_TK_EDIT_COPY));
+    struct fixture f;
+    setup_host_scaled(&f, &host, &copied, value, (wui_tk_css_scale_ctx){0});
+    wui_tk_input_select_all(&f.in);
+    assert(wui_tk_input_command(&f.in, WUI_TK_EDIT_COPY));
     assert(copied && !strcmp(copied, value));
-    assert(wui_tk_input_command(&in, WUI_TK_EDIT_CUT));
-    assert(!wui_tk_input_text(&in)[0]);
-    assert(wui_tk_input_command(&in, WUI_TK_EDIT_UNDO));
-    assert(!strcmp(wui_tk_input_text(&in), value));
-    assert(wui_tk_input_command(&in, WUI_TK_EDIT_REDO));
-    assert(!wui_tk_input_text(&in)[0]);
-    assert(wui_tk_input_set_text(&in, value) == WUI_TK_OK);
-    assert(wui_tk_input_command(&in, WUI_TK_EDIT_KILL_START));
-    assert(!wui_tk_input_text(&in)[0]);
-    assert(wui_tk_input_command(&in, WUI_TK_EDIT_YANK));
-    assert(!strcmp(wui_tk_input_text(&in), value));
-    wui_tk_surface_destroy(&surface);
-    wui_tk_widget_destroy(wui_tk_input_widget(&in));
+    assert(wui_tk_input_command(&f.in, WUI_TK_EDIT_CUT) && !text(&f)[0]);
+    assert(wui_tk_input_command(&f.in, WUI_TK_EDIT_UNDO) && !strcmp(text(&f), value));
+    assert(wui_tk_input_command(&f.in, WUI_TK_EDIT_REDO) && !text(&f)[0]);
+    assert(wui_tk_input_set_text(&f.in, value) == WUI_TK_OK);
+    assert(wui_tk_input_command(&f.in, WUI_TK_EDIT_KILL_START) && !text(&f)[0]);
+    assert(wui_tk_input_command(&f.in, WUI_TK_EDIT_YANK) && !strcmp(text(&f), value));
+    teardown(&f);
     free(copied);
 }
 
@@ -761,25 +770,24 @@ static void undo_history_keeps_the_last_steps_test(void) {
     teardown(&f);
 }
 
-static void long_paste_stops_at_nul_test(void) {
+static void check_paste_stops_at_nul(size_t buf_len, size_t nul_at) {
     struct fixture f;
     setup(&f, "");
     char bytes[2048];
-    memset(bytes, 'a', sizeof(bytes));
-    bytes[1000] = '\0';
-    wui_tk_ui_event e = wui_tk_ui_event_paste(bytes, sizeof(bytes), 0);
-    assert(wui_tk_surface_dispatch(&f.surface, &e));
-    assert(strlen(text(&f)) == 1000);
+    assert(buf_len <= sizeof(bytes) && nul_at < buf_len);
+    memset(bytes, 'a', buf_len);
+    bytes[nul_at] = '\0';
+    assert(paste(&f, bytes, buf_len));
+    assert(strlen(text(&f)) == nul_at);
     teardown(&f);
 }
 
+static void long_paste_stops_at_nul_test(void) {
+    check_paste_stops_at_nul(2048u, 1000u);
+}
+
 static void paste_stops_at_nul_test(void) {
-    struct fixture f;
-    setup(&f, "");
-    wui_tk_ui_event e = wui_tk_ui_event_paste("a\0b", 3, 0);
-    assert(wui_tk_surface_dispatch(&f.surface, &e));
-    assert(!strcmp(text(&f), "a"));
-    teardown(&f);
+    check_paste_stops_at_nul(3u, 1u);
 }
 
 static void clipboard_commands_follow_the_host_test(void) {
@@ -812,33 +820,16 @@ static void clipboard_commands_follow_the_host_test(void) {
 static void copy_shortcut_test(void) {
     char *copied = NULL;
     const wui_tk_surface_host host = { .copy_text = keep_copied };
-    wui_tk_surface surface = {0};
-    wui_tk_surface_init(&surface, &host, &copied);
-    wui_tk_surface_set_scale(
-        &surface, (wui_tk_css_scale_ctx){ .dpi_scale = 1, .cell_w = 8, .cell_h = 16 });
-    wui_tk_input in = {0};
-    wui_tk_input_init(&in);
-    wui_tk_input_set_text(&in, "hello world");
-    wui_tk_surface_set_root(&surface, wui_tk_input_widget(&in));
-    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(200, 24));
-    wui_tk_surface_focus(&surface, wui_tk_input_widget(&in));
-
+    struct fixture f;
+    setup_host_scaled(&f, &host, &copied, "hello world",
+                      (wui_tk_css_scale_ctx){ .dpi_scale = 1, .cell_w = 8, .cell_h = 16 });
     for (int i = 0; i < 5; i++) {
-        wui_tk_ui_event left = wui_tk_ui_event_key(
-            (wui_tk_key_event){
-                .key = WUI_TK_UI_KEY_LEFT,
-                .mods = WUI_TK_UI_MOD_SHIFT,
-            },
-            0);
-        assert(wui_tk_surface_dispatch(&surface, &left));
+        assert(key(&f, WUI_TK_UI_KEY_LEFT, WUI_TK_UI_MOD_SHIFT));
     }
     wui_tk_ui_event copy_ev = wui_tk_ui_event_shortcut(0, WUI_TK_EDIT_COPY, 0);
-    assert(wui_tk_surface_dispatch(&surface, &copy_ev));
-    assert(copied && !strcmp(copied, "world"));
-    assert(!strcmp(wui_tk_input_text(&in), "hello world"));
-
-    wui_tk_surface_destroy(&surface);
-    wui_tk_widget_destroy(wui_tk_input_widget(&in));
+    assert(wui_tk_surface_dispatch(&f.surface, &copy_ev));
+    assert(copied && !strcmp(copied, "world") && !strcmp(text(&f), "hello world"));
+    teardown(&f);
     free(copied);
 }
 
@@ -904,37 +895,29 @@ static void edit_commands_test(void) {
 }
 
 static void edit_navigation_and_unhandled_commands_test(void) {
+    static const wui_tk_edit_command unhandled[] = {
+        WUI_TK_EDIT_NONE, WUI_TK_EDIT_START, WUI_TK_EDIT_END, WUI_TK_EDIT_LEFT, WUI_TK_EDIT_RIGHT,
+    };
     struct fixture f;
     setup(&f, "abcd");
-    assert(!wui_tk_input_command(&f.in, WUI_TK_EDIT_NONE));
-    assert(!wui_tk_input_command(&f.in, WUI_TK_EDIT_START));
-    assert(!wui_tk_input_command(&f.in, WUI_TK_EDIT_END));
-    assert(!wui_tk_input_command(&f.in, WUI_TK_EDIT_LEFT));
-    assert(!wui_tk_input_command(&f.in, WUI_TK_EDIT_RIGHT));
+    for (size_t i = 0; i < sizeof(unhandled) / sizeof(unhandled[0]); i++) {
+        assert(!wui_tk_input_command(&f.in, unhandled[i]));
+    }
 
-    wui_tk_ui_event e = wui_tk_ui_event_key(
-        (wui_tk_key_event){ .edit_command = WUI_TK_EDIT_START }, 0);
-    assert(wui_tk_surface_dispatch(&f.surface, &e));
-    assert(wui_tk_input_caret(&f.in) == 0);
+    wui_tk_ui_event e = wui_tk_ui_event_key((wui_tk_key_event){ .edit_command = WUI_TK_EDIT_START }, 0);
+    assert(wui_tk_surface_dispatch(&f.surface, &e) && wui_tk_input_caret(&f.in) == 0);
 
     e = wui_tk_ui_event_key(
-        (wui_tk_key_event){
-            .edit_command = WUI_TK_EDIT_RIGHT,
-            .mods = WUI_TK_UI_MOD_SHIFT,
-        },
-        0);
+        (wui_tk_key_event){ .edit_command = WUI_TK_EDIT_RIGHT, .mods = WUI_TK_UI_MOD_SHIFT }, 0);
     assert(wui_tk_surface_dispatch(&f.surface, &e));
-    size_t s, end;
-    assert(wui_tk_input_selection(&f.in, &s, &end) && s == 0 && end == 1);
+    expect_sel(&f, 0u, 1u);
 
     e = wui_tk_ui_event_key((wui_tk_key_event){ .edit_command = WUI_TK_EDIT_END }, 0);
-    assert(wui_tk_surface_dispatch(&f.surface, &e));
-    assert(wui_tk_input_caret(&f.in) == 4);
-    assert(!wui_tk_input_selection(&f.in, NULL, NULL));
+    assert(wui_tk_surface_dispatch(&f.surface, &e) && wui_tk_input_caret(&f.in) == 4 &&
+           !wui_tk_input_selection(&f.in, NULL, NULL));
 
     e = wui_tk_ui_event_key((wui_tk_key_event){ .edit_command = WUI_TK_EDIT_LEFT }, 0);
-    assert(wui_tk_surface_dispatch(&f.surface, &e));
-    assert(wui_tk_input_caret(&f.in) == 3);
+    assert(wui_tk_surface_dispatch(&f.surface, &e) && wui_tk_input_caret(&f.in) == 3);
     teardown(&f);
 }
 
@@ -956,8 +939,7 @@ static void accessibility_selection_actions_test(void) {
         .selection_end = 99,
     };
     assert(wui_tk_accessibility_dispatch_action(wui_tk_input_widget(&f.in), &req));
-    size_t s, e;
-    assert(wui_tk_input_selection(&f.in, &s, &e) && s == 1 && e == 5);
+    expect_sel(&f, 1u, 5u);
     assert(wui_tk_input_caret(&f.in) == 5);
 
     req = (wui_tk_accessibility_action_request){
@@ -976,43 +958,37 @@ static void accessibility_selection_actions_test(void) {
         .selection_end = 4,
     };
     assert(wui_tk_accessibility_dispatch_action(wui_tk_input_widget(&f.in), &req));
-    assert(wui_tk_input_selection(&f.in, &s, &e) && s == 1 && e == 4);
+    expect_sel(&f, 1u, 4u);
     assert(wui_tk_input_caret(&f.in) == 4);
     teardown(&f);
 }
 
 static void fallback_part_colors_test(void) {
-    wui_tk_css_sheet widget_only = {0};
-    wui_tk_css_sheet empty_sheet = {0};
-    wui_tk_css_sheet half_opacity = {0};
-    wui_tk_css_sheet_set_has_defaults(&widget_only, true);
-    wui_tk_css_sheet_set_has_defaults(&empty_sheet, true);
-    wui_tk_css_sheet_set_has_defaults(&half_opacity, true);
-    assert(wui_tk_css_parse(&widget_only, WUI_TK_LIT(".text-input { color: #224466; }")) ==
-           WUI_TK_OK);
-    assert(wui_tk_css_parse(&half_opacity, WUI_TK_LIT(".text-input { opacity: 0.5; }")) ==
-           WUI_TK_OK);
+    wui_tk_css_sheet widget_only, empty_sheet, half_opacity;
+    parse_sheet(&widget_only, ".text-input { color: #224466; }", true);
+    parse_sheet(&empty_sheet, "", true);
+    parse_sheet(&half_opacity, ".text-input { opacity: 0.5; }", true);
 
     struct fixture f;
     setup(&f, "text");
     wui_tk_input_set_placeholder(&f.in, "Hint");
     wui_tk_surface_set_sheet(&f.surface, &widget_only);
     wui_tk_input_select_all(&f.in);
-    assert(wui_tk_surface_build_scene(&f.surface, &f.scene) == WUI_TK_OK);
+    build(&f);
     assert(scene_has_text_color(&f.scene, "text", 0xFF224466u));
     assert(scene_has_rect_color(&f.scene, 0));
 
     wui_tk_surface_set_sheet(&f.surface, &empty_sheet);
-    assert(wui_tk_surface_build_scene(&f.surface, &f.scene) == WUI_TK_OK);
+    build(&f);
     assert(scene_has_text_color(&f.scene, "text", 0));
 
     wui_tk_surface_set_sheet(&f.surface, &half_opacity);
-    assert(wui_tk_surface_build_scene(&f.surface, &f.scene) == WUI_TK_OK);
+    build(&f);
     assert(scene_has_text_color(&f.scene, "text", 0));
     assert(scene_has_rect_color(&f.scene, 0));
 
     wui_tk_input_clear(&f.in);
-    assert(wui_tk_surface_build_scene(&f.surface, &f.scene) == WUI_TK_OK);
+    build(&f);
     assert(scene_has_text_color(&f.scene, "Hint", 0));
     teardown(&f);
     wui_tk_css_sheet_clear(&widget_only);
@@ -1049,20 +1025,15 @@ static void ime_host_set_text_input(void *userdata, const wui_tk_text_input *inp
 static void ime_text_edit_and_composition_test(void) {
     struct ime_host_probe probe = {0};
     wui_tk_surface_host host = { .set_text_input = ime_host_set_text_input };
-    wui_tk_surface surface = {0};
-    wui_tk_surface_init(&surface, &host, &probe);
-    wui_tk_input in = {0};
-    wui_tk_input_init(&in);
-    assert(wui_tk_surface_set_root(&surface, wui_tk_input_widget(&in)));
-    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(240, 32));
-    wui_tk_surface_prepare(&surface);
-    wui_tk_surface_focus(&surface, wui_tk_input_widget(&in));
+    struct fixture f;
+    setup_host_scaled(&f, &host, &probe, "", (wui_tk_css_scale_ctx){0});
+    wui_tk_surface_resize(&f.surface, wui_tk_vec2i_make(240, 32));
+    wui_tk_surface_prepare(&f.surface);
     assert(probe.active_calls > 0 && probe.revision != 0u);
 
     wui_tk_ui_event ev = wui_tk_ui_event_text("\xc4\x9f", 2u, 0u);
-    assert(wui_tk_surface_dispatch(&surface, &ev));
-    assert(strcmp(wui_tk_input_text(&in), "\xc4\x9f") == 0);
-    assert(strcmp(probe.text, "\xc4\x9f") == 0);
+    assert(wui_tk_surface_dispatch(&f.surface, &ev));
+    assert(!strcmp(text(&f), "\xc4\x9f") && !strcmp(probe.text, "\xc4\x9f"));
     assert(probe.sel_begin == 2u && probe.sel_end == 2u);
 
     /* Press-and-Hold replaces "ğ" (bytes 0..2) with "g" using the matching revision. */
@@ -1070,31 +1041,25 @@ static void ime_text_edit_and_composition_test(void) {
         .data = "g", .len = 1u, .begin = 0, .end = 2, .revision = probe.revision,
     };
     ev = wui_tk_ui_event_text_edit(&edit, 0u);
-    assert(wui_tk_surface_dispatch(&surface, &ev));
-    assert(strcmp(wui_tk_input_text(&in), "g") == 0);
+    assert(wui_tk_surface_dispatch(&f.surface, &ev) && !strcmp(text(&f), "g"));
 
     /* A stale revision is rejected so the host can fall back cleanly. */
     edit.revision = probe.revision - 1u;
     ev = wui_tk_ui_event_text_edit(&edit, 0u);
-    assert(!wui_tk_surface_dispatch(&surface, &ev));
+    assert(!wui_tk_surface_dispatch(&f.surface, &ev));
 
     /* Composition preedit updates and renders without mutating the committed text. */
     wui_tk_ime_text_event comp = {
         .data = "\xc2\xb4", .len = 2u, .begin = 2, .end = 2, .revision = probe.revision,
     };
     ev = wui_tk_ui_event_composition(&comp, 0u);
-    assert(wui_tk_surface_dispatch(&surface, &ev));
-    wui_tk_scene scene = {0};
-    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
-    assert(scene_has_text(&scene, "\xc2\xb4"));
-    wui_tk_scene_destroy(&scene);
+    assert(wui_tk_surface_dispatch(&f.surface, &ev));
+    build(&f);
+    assert(scene_has_text(&f.scene, "\xc2\xb4"));
 
-    wui_tk_surface_focus(&surface, NULL);
+    wui_tk_surface_focus(&f.surface, NULL);
     assert(probe.clear_calls >= 1);
-
-    wui_tk_surface_set_root(&surface, NULL);
-    wui_tk_widget_destroy(wui_tk_input_widget(&in));
-    wui_tk_surface_destroy(&surface);
+    teardown(&f);
 }
 
 static void submitted(wui_tk_input *in, void *userdata) {
@@ -1118,17 +1083,16 @@ static void submit_and_disable_test(void) {
     }, 0u);
     assert(wui_tk_surface_dispatch(&surface, &enter));
     assert(submits == 1);
-    wui_tk_ui_event repeat = enter;
-    repeat.data.key.repeat = 1;
-    assert(!wui_tk_surface_dispatch(&surface, &repeat));
-    repeat.data.key.repeat = 0;
-    repeat.data.key.action = WUI_TK_UI_KEY_REPEAT;
-    assert(!wui_tk_surface_dispatch(&surface, &repeat));
-    repeat.data.key.action = WUI_TK_UI_KEY_RELEASE;
-    assert(!wui_tk_surface_dispatch(&surface, &repeat));
-    wui_tk_ui_event modified = enter;
-    modified.data.key.mods = WUI_TK_UI_MOD_SHIFT;
-    assert(!wui_tk_surface_dispatch(&surface, &modified));
+    static const wui_tk_key_event ignored_enters[] = {
+        { .key = WUI_TK_UI_KEY_ENTER, .action = WUI_TK_UI_KEY_PRESS, .repeat = 1 },
+        { .key = WUI_TK_UI_KEY_ENTER, .action = WUI_TK_UI_KEY_REPEAT },
+        { .key = WUI_TK_UI_KEY_ENTER, .action = WUI_TK_UI_KEY_RELEASE },
+        { .key = WUI_TK_UI_KEY_ENTER, .action = WUI_TK_UI_KEY_PRESS, .mods = WUI_TK_UI_MOD_SHIFT },
+    };
+    for (size_t i = 0; i < sizeof(ignored_enters) / sizeof(ignored_enters[0]); i++) {
+        wui_tk_ui_event ev = wui_tk_ui_event_key(ignored_enters[i], 0u);
+        assert(!wui_tk_surface_dispatch(&surface, &ev));
+    }
     assert(submits == 1);
     wui_tk_widget_set_disabled(root, true);
     assert(wui_tk_surface_focused(&surface) == NULL);
@@ -1309,8 +1273,7 @@ static void unchanged_set_text_preserves_state_test(void) {
     assert(key(&f, WUI_TK_UI_KEY_RIGHT, 0));
     assert(key(&f, WUI_TK_UI_KEY_RIGHT, WUI_TK_UI_MOD_SHIFT));
     assert(key(&f, WUI_TK_UI_KEY_RIGHT, WUI_TK_UI_MOD_SHIFT));
-    size_t sel_s = 0u, sel_e = 0u;
-    assert(wui_tk_input_selection(&f.in, &sel_s, &sel_e) && sel_s == 1u && sel_e == 3u);
+    expect_sel(&f, 1u, 3u);
     assert(wui_tk_input_caret(&f.in) == 3u);
     size_t saved_edit_caret = f.in.state.edit_caret;
     const char *buf_ptr = f.in.state.buf;
@@ -1320,7 +1283,7 @@ static void unchanged_set_text_preserves_state_test(void) {
     assert(wui_tk_input_set_text(&f.in, "hello!") == WUI_TK_OK);
     assert(f.in.state.buf == buf_ptr);
     assert(wui_tk_input_caret(&f.in) == 3u);
-    assert(wui_tk_input_selection(&f.in, &sel_s, &sel_e) && sel_s == 1u && sel_e == 3u);
+    expect_sel(&f, 1u, 3u);
     assert(f.in.state.edit_caret == saved_edit_caret);
     assert(wui_tk_input_can_command(&f.in, WUI_TK_EDIT_UNDO));
     assert(wui_tk_input_can_command(&f.in, WUI_TK_EDIT_REDO));
@@ -1330,7 +1293,7 @@ static void unchanged_set_text_preserves_state_test(void) {
     assert(wui_tk_input_set_text(&f.in, "hel\nlo!\r\x7f") == WUI_TK_OK);
     assert(f.in.state.buf == buf_ptr);
     assert(wui_tk_input_caret(&f.in) == 3u);
-    assert(wui_tk_input_selection(&f.in, &sel_s, &sel_e) && sel_s == 1u && sel_e == 3u);
+    expect_sel(&f, 1u, 3u);
     assert(wui_tk_input_can_command(&f.in, WUI_TK_EDIT_UNDO));
 
     /* Unchanged placeholder skips reallocation and frame invalidation. */
@@ -1349,7 +1312,7 @@ static void unchanged_set_text_preserves_state_test(void) {
     assert(wui_tk_input_set_text(&f.in, "world") == WUI_TK_OK);
     assert(!strcmp(text(&f), "world"));
     assert(wui_tk_input_caret(&f.in) == 5u);
-    assert(!wui_tk_input_selection(&f.in, &sel_s, &sel_e));
+    assert(!wui_tk_input_selection(&f.in, NULL, NULL));
     assert(!wui_tk_input_can_command(&f.in, WUI_TK_EDIT_UNDO));
     assert(!wui_tk_input_can_command(&f.in, WUI_TK_EDIT_REDO));
     teardown(&f);

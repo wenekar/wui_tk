@@ -372,31 +372,28 @@ static void test_estimated(void) {
  * the refreshDuration interval; a fixed-rate-only pacer plans a FIXED grid at that interval. */
 static void test_x11_fixed_rate_only(void) {
     uint32_t caps = WUI_TK_GPU_PRESENT_CAP_FEEDBACK | WUI_TK_GPU_PRESENT_CAP_TARGET;
-    wui_tk_host_pacer pacer;
-    wui_tk_host_reset_pacer(&pacer, P60, WUI_TK_HOST_PACER_FIXED_RATE_ONLY);
-    for (uint64_t i = 0u; i < 4u; i++) {
-        wui_tk_host_pacer_sample s = shown(T0 + i * P144, 2u * MS, 5u * MS, (uint32_t)P144,
-                                           WUI_TK_HOST_PRESENT_VARIABLE_RATE |
-                                               WUI_TK_HOST_PRESENT_ESTIMATED);
-        wui_tk_host_note_presentation(&pacer, &s);
+    static const uint32_t flags[] = { WUI_TK_HOST_PACER_FIXED_RATE_ONLY, 0u };
+    for (size_t f = 0u; f < sizeof(flags) / sizeof(*flags); f++) {
+        wui_tk_host_pacer pacer;
+        wui_tk_host_reset_pacer(&pacer, P60, flags[f]);
+        for (uint64_t i = 0u; i < 4u; i++) {
+            wui_tk_host_pacer_sample s = shown(T0 + i * P144, 2u * MS, 5u * MS, (uint32_t)P144,
+                                               WUI_TK_HOST_PRESENT_VARIABLE_RATE |
+                                                   WUI_TK_HOST_PRESENT_ESTIMATED);
+            wui_tk_host_note_presentation(&pacer, &s);
+        }
+        wui_tk_host_frame_plan p = plan(&pacer, T0 + 3u * P144 + 1u * MS,
+                                        WUI_TK_HOST_FRAME_CONTINUOUS, caps);
+        if (flags[f]) {
+            assert(!state(&pacer)->variable);
+            assert(p.flags == WUI_TK_GPU_PRESENT_NEAREST);
+            assert(on_grid(p.target_ns, T0, P144));
+            assert(p.target_ns > T0 + 3u * P144 + 1u * MS);
+        } else {
+            /* Without FIXED_RATE_ONLY, ESTIMATED samples give no phase. */
+            assert(p.target_ns == 0u);
+        }
     }
-    wui_tk_host_frame_plan p = plan(&pacer, T0 + 3u * P144 + 1u * MS,
-                                    WUI_TK_HOST_FRAME_CONTINUOUS, caps);
-    assert(!state(&pacer)->variable);
-    assert(p.flags == WUI_TK_GPU_PRESENT_NEAREST);
-    assert(on_grid(p.target_ns, T0, P144));
-    assert(p.target_ns > T0 + 3u * P144 + 1u * MS);
-
-    /* The same samples without FIXED_RATE_ONLY give no phase (ESTIMATED). */
-    wui_tk_host_reset_pacer(&pacer, P60, 0u);
-    for (uint64_t i = 0u; i < 4u; i++) {
-        wui_tk_host_pacer_sample s = shown(T0 + i * P144, 2u * MS, 5u * MS, (uint32_t)P144,
-                                           WUI_TK_HOST_PRESENT_VARIABLE_RATE |
-                                               WUI_TK_HOST_PRESENT_ESTIMATED);
-        wui_tk_host_note_presentation(&pacer, &s);
-    }
-    p = plan(&pacer, T0 + 3u * P144 + 1u * MS, WUI_TK_HOST_FRAME_CONTINUOUS, caps);
-    assert(p.target_ns == 0u);
 }
 
 static void test_stale_and_discarded(void) {
@@ -482,6 +479,30 @@ static wui_tk_host_pacer_sample targeted(uint64_t target_ns, uint64_t end_ns,
         .refresh_ns = refresh_ns,
         .flags = flags,
     };
+}
+
+static void feed_hit(wui_tk_host_pacer *pacer, uint64_t *t, uint64_t refresh,
+                     uint64_t lead, uint32_t flags) {
+    *t += refresh;
+    wui_tk_host_pacer_sample s = targeted(*t, *t - lead, *t, (uint32_t)refresh, flags);
+    feed(pacer, &s);
+}
+
+static void feed_hits(wui_tk_host_pacer *pacer, uint64_t *t, uint64_t refresh,
+                      uint64_t lead, unsigned count, uint32_t flags) {
+    for (unsigned i = 0u; i < count; i++) {
+        feed_hit(pacer, t, refresh, lead, flags);
+    }
+}
+
+static unsigned feed_hits_until(wui_tk_host_pacer *pacer, uint64_t *t, uint64_t refresh,
+                                uint64_t lead, uint64_t stop_at, uint32_t flags) {
+    unsigned n = 0u;
+    while (*t + refresh < stop_at) {
+        feed_hit(pacer, t, refresh, lead, flags);
+        n++;
+    }
+    return n;
 }
 
 static void test_allowance_rules(void) {
@@ -575,27 +596,15 @@ static void test_allowance_rules(void) {
     feed(&pacer, &s);
     assert(st->allow_ns == (int64_t)(550u * US));
     uint64_t t = T0;
-    for (unsigned i = 0u; i < 240u; i++) {
-        t += P60;
-        s = targeted(t, t - 5u * MS, t, (uint32_t)P60, fixed);
-        feed(&pacer, &s);
-    }
+    feed_hits(&pacer, &t, P60, 5u * MS, 240u, fixed);
     assert(st->allow_ns == (int64_t)(500u * US) && st->hits == 0u);
-    for (unsigned i = 0u; i < 240u; i++) {
-        t += P60;
-        s = targeted(t, t - 5u * MS, t, (uint32_t)P60, fixed);
-        feed(&pacer, &s);
-    }
+    feed_hits(&pacer, &t, P60, 5u * MS, 240u, fixed);
     assert(st->allow_ns == (int64_t)(500u * US));
     s = shown(t + P60, 2u * MS, 0u, (uint32_t)P60, fixed);
     feed(&pacer, &s);
     assert(st->allow_ns == (int64_t)(250u * US));
     t += P60;
-    for (unsigned i = 0u; i < 240u; i++) {
-        t += P60;
-        s = targeted(t, t - 5u * MS, t, (uint32_t)P60, fixed);
-        feed(&pacer, &s);
-    }
+    feed_hits(&pacer, &t, P60, 5u * MS, 240u, fixed);
     assert(st->allow_ns == (int64_t)(250u * US));
 
     /* After a miss, probing waits until 8 s passed, even after 240 hits. */
@@ -607,17 +616,9 @@ static void test_allowance_rules(void) {
     assert(raised == (int64_t)(P60 / 2u));
     uint64_t miss_at = t + P60;
     t = miss_at;
-    unsigned hits = 0u;
-    while (t + P60 < miss_at + 8000u * MS) {
-        t += P60;
-        s = targeted(t, t - 12u * MS, t, (uint32_t)P60, fixed);
-        feed(&pacer, &s);
-        hits++;
-    }
+    unsigned hits = feed_hits_until(&pacer, &t, P60, 12u * MS, miss_at + 8000u * MS, fixed);
     assert(hits > 240u && st->hits == hits && st->allow_ns == raised);
-    t += P60;
-    s = targeted(t, t - 12u * MS, t, (uint32_t)P60, fixed);
-    feed(&pacer, &s);
+    feed_hit(&pacer, &t, P60, 12u * MS, fixed);
     assert(st->hits == 0u && st->allow_ns == raised - raised / 16);
 
     /* Above one refresh interval, probes start 128 hits and 2 s after the last miss and repeat
@@ -630,21 +631,13 @@ static void test_allowance_rules(void) {
     assert(st->allow_ns == raised);
     miss_at = t + P60;
     t = miss_at;
-    for (unsigned i = 0u; i < 127u; i++) {
-        t += P60;
-        s = targeted(t, t - 25u * MS, t, (uint32_t)P60, fixed);
-        feed(&pacer, &s);
-    }
+    feed_hits(&pacer, &t, P60, 25u * MS, 127u, fixed);
     assert(t >= miss_at + 2000u * MS && st->hits == 127u && st->allow_ns == raised);
-    t += P60;
-    s = targeted(t, t - 25u * MS, t, (uint32_t)P60, fixed);
-    feed(&pacer, &s);
+    feed_hit(&pacer, &t, P60, 25u * MS, fixed);
     assert(st->hits == 128u && st->allow_ns == raised - (int64_t)(P60 / 16u));
     for (unsigned i = 0u; i < 16u; i++) {
         assert(st->allow_ns == raised - (int64_t)(P60 / 16u));
-        t += P60;
-        s = targeted(t, t - 25u * MS, t, (uint32_t)P60, fixed);
-        feed(&pacer, &s);
+        feed_hit(&pacer, &t, P60, 25u * MS, fixed);
     }
     assert(st->hits == 144u && st->allow_ns == raised - 2 * (int64_t)(P60 / 16u));
     /* 128 hits within 2 s of the last miss do not probe: at 144 Hz they take 0.9 s. */
@@ -656,16 +649,10 @@ static void test_allowance_rules(void) {
     assert(raised144 == (int64_t)(9u * MS + P144 / 16u) && raised144 > (int64_t)P144);
     miss_at = t + P144;
     t = miss_at;
-    while (t + P144 < miss_at + 2000u * MS) {
-        t += P144;
-        s = targeted(t, t - 12u * MS, t, (uint32_t)P144, fixed);
-        feed(&pacer, &s);
-    }
+    (void)feed_hits_until(&pacer, &t, P144, 12u * MS, miss_at + 2000u * MS, fixed);
     assert(st->hits > 128u && st->allow_ns == raised144);
     while (st->allow_ns == raised144) {
-        t += P144;
-        s = targeted(t, t - 12u * MS, t, (uint32_t)P144, fixed);
-        feed(&pacer, &s);
+        feed_hit(&pacer, &t, P144, 12u * MS, fixed);
     }
     assert(st->hits % 16u == 0u && t >= miss_at + 2000u * MS);
     assert(t < miss_at + 2000u * MS + 16u * P144);
@@ -678,20 +665,12 @@ static void test_allowance_rules(void) {
     t = miss_at;
     /* At one refresh interval or below, probing returns to 240 hits and 8 s. */
     while (st->allow_ns > (int64_t)P60) {
-        t += P60;
-        s = targeted(t, t - 25u * MS, t, (uint32_t)P60, fixed);
-        feed(&pacer, &s);
+        feed_hit(&pacer, &t, P60, 25u * MS, fixed);
     }
     int64_t settled = st->allow_ns;
-    while (t + P60 < miss_at + 8000u * MS) {
-        t += P60;
-        s = targeted(t, t - 25u * MS, t, (uint32_t)P60, fixed);
-        feed(&pacer, &s);
-    }
+    (void)feed_hits_until(&pacer, &t, P60, 25u * MS, miss_at + 8000u * MS, fixed);
     assert(st->allow_ns == settled && st->hits >= 240u);
-    t += P60;
-    s = targeted(t, t - 25u * MS, t, (uint32_t)P60, fixed);
-    feed(&pacer, &s);
+    feed_hit(&pacer, &t, P60, 25u * MS, fixed);
     assert(st->hits == 0u && st->allow_ns == settled - settled / 16);
 
     /* Fast-probe exponential backoff: a miss that raises the allowance back above one refresh
@@ -707,16 +686,10 @@ static void test_allowance_rules(void) {
         uint64_t want_quiet = (2000u * MS) << (step < 2u ? step : 2u);
         miss_at = st->last_miss_ns;
         t = miss_at;
-        while (t + P144 < miss_at + want_quiet) {
-            t += P144;
-            s = targeted(t, t - 12u * MS, t, (uint32_t)P144, fixed);
-            feed(&pacer, &s);
-        }
+        (void)feed_hits_until(&pacer, &t, P144, 12u * MS, miss_at + want_quiet, fixed);
         assert(st->allow_ns == raised144);
         while (st->allow_ns == raised144) {
-            t += P144;
-            s = targeted(t, t - 12u * MS, t, (uint32_t)P144, fixed);
-            feed(&pacer, &s);
+            feed_hit(&pacer, &t, P144, 12u * MS, fixed);
         }
         assert(t >= miss_at + want_quiet && st->fast_probe_steps == 1u);
         /* The probe misses and raises the allowance back up, doubling the backoff up to 2. */
@@ -730,9 +703,7 @@ static void test_allowance_rules(void) {
     miss_at = st->last_miss_ns;
     t = miss_at;
     while (st->fast_probe_steps < 3u) {
-        t += P144;
-        s = targeted(t, t - 12u * MS, t, (uint32_t)P144, fixed);
-        feed(&pacer, &s);
+        feed_hit(&pacer, &t, P144, 12u * MS, fixed);
     }
     assert(st->fast_probe_backoff == 0u);
     /* A latch bound at or below one refresh also resets backoff. */

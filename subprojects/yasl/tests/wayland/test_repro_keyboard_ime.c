@@ -88,16 +88,7 @@ static bool wait_ime_commits(struct mc *mc, yasl_surface *surf, uint32_t count)
 
 static bool wait_non_refresh(yasl_event *out)
 {
-    uint64_t deadline = yasl_time_ns() + (uint64_t)MC_DEFAULT_TIMEOUT_MS * 1000000ull;
-    for (;;) {
-        uint64_t now = yasl_time_ns();
-        int rem = now >= deadline ? 0 : (int)((deadline - now + 999999ull) / 1000000ull);
-        int rc = yasl_wait_event(out, rem);
-        if (rc <= 0)
-            return false;
-        if (out->type != YASL_EVENT_REFRESH)
-            return true;
-    }
+    return mc_wait_non_refresh(out, NULL, YASL_EVENT_NONE, 0);
 }
 
 /* Case 1: An older zwp_text_input_v3.done serial must not stall later commits. */
@@ -394,7 +385,7 @@ static bool test_dead_key_repeat_compose(void)
 
     CHECK(ctx_setup(&ctx, MC_SEAT_HAS_KEYBOARD));
     CHECK(mc_send_keyboard_keymap_rmlvo(ctx.mc, 0, NULL, NULL, "us", "intl", NULL));
-    CHECK(mc_send_keyboard_repeat_info(ctx.mc, 0, 50, 20));
+    CHECK(mc_send_keyboard_repeat_info(ctx.mc, 0, 50, 10));
     CHECK(mc_send_keyboard_enter(ctx.mc, 0, mc_next_serial(ctx.mc), ctx.surf_id, NULL, 0));
 
     CHECK(mc_send_keyboard_key(ctx.mc, 0, mc_next_serial(ctx.mc), 10,

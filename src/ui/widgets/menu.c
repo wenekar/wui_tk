@@ -99,6 +99,7 @@ static bool open_submenu(
     if (wui_tk_list_set_items(&child->list, items, n) != WUI_TK_OK) {
         return false;
     }
+    wui_tk_list_select(&child->list, -1);
     wui_tk_list_pin_metrics(&child->list, &m->levels[0].list);
     child->parent_item = index;
     m->state.n_levels = depth + 2;
@@ -552,6 +553,7 @@ bool wui_tk_menu_open(
     if (wui_tk_list_set_items(&root->list, items, n) != WUI_TK_OK) {
         return false;
     }
+    wui_tk_list_select(&root->list, -1);
     root->list.state.metrics.valid = false;
     wui_tk_widget_restyle(&root->list.widget);
     wui_tk_list_pin_metrics(&root->list, NULL);

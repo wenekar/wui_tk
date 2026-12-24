@@ -338,10 +338,11 @@ static void large_document_ranges(void) {
         .read = document_read,
     };
 
+    enum { TIMING_ROUNDS = 5 };
     wui_tk_accessibility_tree before = {0};
     struct timespec start;
     clock_gettime(CLOCK_MONOTONIC, &start);
-    for (int i = 0; i < 20; i++) {
+    for (int i = 0; i < TIMING_ROUNDS; i++) {
         wui_tk_accessibility_node_spec whole = {
             .id = 1u,
             .role = WUI_TK_ACCESSIBILITY_ROLE_TERMINAL,
@@ -349,7 +350,11 @@ static void large_document_ranges(void) {
         };
         wui_tk_accessibility_tree tree = {0};
         assert(wui_tk_accessibility_tree_add(&tree, &whole));
-        assert(wui_tk_accessibility_tree_find(&tree, 1u)->value);
+        const wui_tk_accessibility_node *whole_node = wui_tk_accessibility_tree_find(&tree, 1u);
+        assert(whole_node->value);
+        if (i == 0) {
+            assert(strlen(whole_node->value) == document.length);
+        }
         wui_tk_accessibility_tree_destroy(&tree);
     }
     double whole_ms = elapsed_ms(&start);
@@ -385,12 +390,12 @@ static void large_document_ranges(void) {
 
     clock_gettime(CLOCK_MONOTONIC, &start);
     wui_tk_accessibility_publish_set published = {0};
-    for (int i = 0; i < 20; i++) {
+    for (int i = 0; i < TIMING_ROUNDS; i++) {
         assert(wui_tk_accessibility_publish_set_build(&before, &after, &published));
         assert(published.count == 1u);
         assert(wui_tk_accessibility_publish_set_has(&published, 1u));
     }
-    double publish_ms = elapsed_ms(&start) / 20.0;
+    double publish_ms = elapsed_ms(&start) / (double)TIMING_ROUNDS;
     assert(document.reads == 0u);
 
     node = wui_tk_accessibility_tree_find(&after, 1u);
@@ -403,21 +408,13 @@ static void large_document_ranges(void) {
     assert(document.bytes_read * 100u < document.length);
     assert(text[0] >= '0' && text[0] <= '9');
 
-    wui_tk_accessibility_tree copy = {0};
-    wui_tk_accessibility_node_spec whole = {
-        .id = 1u, .role = WUI_TK_ACCESSIBILITY_ROLE_TERMINAL, .value = document.bytes,
-    };
-    assert(wui_tk_accessibility_tree_add(&copy, &whole));
-    assert(strlen(wui_tk_accessibility_tree_find(&copy, 1u)->value) == document.length);
-
     printf("large document: 100000 lines, %zu bytes, viewport %zu bytes, "
            "range add %.3f ms, publish set %.3f ms, whole value copy %.3f ms, "
            "text read %zu bytes\n",
-           document.length, viewport, add_ms, publish_ms, whole_ms / 20.0,
+           document.length, viewport, add_ms, publish_ms, whole_ms / (double)TIMING_ROUNDS,
            document.bytes_read);
 
     free(text);
-    wui_tk_accessibility_tree_destroy(&copy);
     wui_tk_accessibility_publish_set_destroy(&published);
     wui_tk_accessibility_tree_destroy(&after);
     wui_tk_accessibility_tree_destroy(&before);

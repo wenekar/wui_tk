@@ -1186,4 +1186,33 @@ bool mc_wait_event_matching(yasl_event *out, bool (*pred)(const yasl_event *ev, 
 bool mc_read_fd_pumping(int fd, yasl_loop *loop, void *buf, size_t cap,
                         size_t *len_out, int timeout_ms);
 
+/* Waits up to timeout_ms (defaulting to MC_DEFAULT_TIMEOUT_MS when <= 0) until all queued
+ * mc_feed_fd() and mc_offer_feed() writes complete and close their pipe descriptors. Returns
+ * false on timeout or shutdown. */
+bool mc_wait_feeds_idle(struct mc *mc, int timeout_ms);
+
+/* Runs two wl_display_roundtrip() calls on surface's display so pending compositor events are
+ * dispatched and any client requests queued by those callbacks reach mc. Aborts on failure. */
+void mc_sync_wire(const yasl_surface *surface);
+
+/* Fills every pixel in frame with pixel. Requires non-NULL pixels, positive dimensions, and a
+ * 4-byte-aligned stride covering pixel_width. */
+void mc_fill_cpu_frame(const struct yasl_cpu_frame *frame, uint32_t pixel);
+
+/* Creates a data or primary offer on seat_idx and advertises mimes[0..count-1]. Returns the
+ * offer ID, or 0 if offer creation or any MIME event fails. */
+uint32_t mc_send_offer_mimes(struct mc *mc, size_t seat_idx, bool is_primary,
+                             const char *const *mimes, size_t count);
+
+/* Waits up to timeout_ms (defaulting to MC_DEFAULT_TIMEOUT_MS when <= 0) for the next public
+ * YASL event that is not YASL_EVENT_REFRESH. Writes the event to out and returns false on
+ * timeout, error, or when type != YASL_EVENT_NONE (or surface != NULL) does not match. */
+bool mc_wait_non_refresh(yasl_event *out, const yasl_surface *surface,
+                         enum yasl_event_type type, int timeout_ms);
+
+/* Waits up to timeout_ms (defaulting to MC_DEFAULT_TIMEOUT_MS when <= 0) for a
+ * YASL_EVENT_WINDOW on surface whose scale matches scale within 1e-6. Returns false on
+ * timeout or error. */
+bool mc_wait_window_scale(const yasl_surface *surface, double scale, int timeout_ms);
+
 #endif

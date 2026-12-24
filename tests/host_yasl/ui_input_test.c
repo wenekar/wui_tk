@@ -8,63 +8,48 @@ static void key_test(void)
     assert(wui_tk_yasl_ui_key_from_input(NULL).key == WUI_TK_UI_KEY_NONE);
     assert(wui_tk_yasl_ui_key_from_input(&ev).key == WUI_TK_UI_KEY_NONE);
 
-    ev.key = WUI_TK_INPUT_KEY_RETURN;
-    assert(wui_tk_yasl_ui_key_from_input(&ev).key == WUI_TK_UI_KEY_ENTER);
-    ev.key = WUI_TK_INPUT_KEY_ESCAPE;
-    assert(wui_tk_yasl_ui_key_from_input(&ev).key == WUI_TK_UI_KEY_ESCAPE);
-    ev.key = WUI_TK_INPUT_KEY_BACKSPACE;
-    assert(wui_tk_yasl_ui_key_from_input(&ev).key == WUI_TK_UI_KEY_BACKSPACE);
-    ev.key = WUI_TK_INPUT_KEY_DELETE;
-    assert(wui_tk_yasl_ui_key_from_input(&ev).key == WUI_TK_UI_KEY_DELETE);
-    ev.key = WUI_TK_INPUT_KEY_TAB;
-    assert(wui_tk_yasl_ui_key_from_input(&ev).key == WUI_TK_UI_KEY_TAB);
-    ev.key = WUI_TK_INPUT_KEY_LEFT;
-    assert(wui_tk_yasl_ui_key_from_input(&ev).key == WUI_TK_UI_KEY_LEFT);
-    ev.key = WUI_TK_INPUT_KEY_RIGHT;
-    assert(wui_tk_yasl_ui_key_from_input(&ev).key == WUI_TK_UI_KEY_RIGHT);
-    ev.key = WUI_TK_INPUT_KEY_UP;
-    assert(wui_tk_yasl_ui_key_from_input(&ev).key == WUI_TK_UI_KEY_UP);
-    ev.key = WUI_TK_INPUT_KEY_DOWN;
-    assert(wui_tk_yasl_ui_key_from_input(&ev).key == WUI_TK_UI_KEY_DOWN);
-    ev.key = WUI_TK_INPUT_KEY_HOME;
-    assert(wui_tk_yasl_ui_key_from_input(&ev).key == WUI_TK_UI_KEY_HOME);
-    ev.key = WUI_TK_INPUT_KEY_END;
-    assert(wui_tk_yasl_ui_key_from_input(&ev).key == WUI_TK_UI_KEY_END);
-    ev.key = WUI_TK_INPUT_KEY_PAGE_UP;
-    assert(wui_tk_yasl_ui_key_from_input(&ev).key == WUI_TK_UI_KEY_PAGE_UP);
-    ev.key = WUI_TK_INPUT_KEY_PAGE_DOWN;
-    assert(wui_tk_yasl_ui_key_from_input(&ev).key == WUI_TK_UI_KEY_PAGE_DOWN);
+    static const struct { wui_tk_key in; wui_tk_ui_key out; } key_cases[] = {
+        { WUI_TK_INPUT_KEY_RETURN, WUI_TK_UI_KEY_ENTER },
+        { WUI_TK_INPUT_KEY_ESCAPE, WUI_TK_UI_KEY_ESCAPE },
+        { WUI_TK_INPUT_KEY_BACKSPACE, WUI_TK_UI_KEY_BACKSPACE },
+        { WUI_TK_INPUT_KEY_DELETE, WUI_TK_UI_KEY_DELETE },
+        { WUI_TK_INPUT_KEY_TAB, WUI_TK_UI_KEY_TAB },
+        { WUI_TK_INPUT_KEY_LEFT, WUI_TK_UI_KEY_LEFT },
+        { WUI_TK_INPUT_KEY_RIGHT, WUI_TK_UI_KEY_RIGHT },
+        { WUI_TK_INPUT_KEY_UP, WUI_TK_UI_KEY_UP },
+        { WUI_TK_INPUT_KEY_DOWN, WUI_TK_UI_KEY_DOWN },
+        { WUI_TK_INPUT_KEY_HOME, WUI_TK_UI_KEY_HOME },
+        { WUI_TK_INPUT_KEY_END, WUI_TK_UI_KEY_END },
+        { WUI_TK_INPUT_KEY_PAGE_UP, WUI_TK_UI_KEY_PAGE_UP },
+        { WUI_TK_INPUT_KEY_PAGE_DOWN, WUI_TK_UI_KEY_PAGE_DOWN },
+        { WUI_TK_INPUT_KEY_F5, WUI_TK_UI_KEY_F5 },
+        { WUI_TK_INPUT_KEY_F35, WUI_TK_UI_KEY_F35 },
+        { WUI_TK_INPUT_KEY_INSERT, WUI_TK_UI_KEY_INSERT },
+        { WUI_TK_INPUT_KEY_KP_BEGIN, WUI_TK_UI_KEY_KP_BEGIN },
+        { WUI_TK_INPUT_KEY_MEDIA_PLAY, WUI_TK_UI_KEY_MEDIA_PLAY },
+        { WUI_TK_INPUT_KEY_LSUPER, WUI_TK_UI_KEY_LSUPER },
+        { WUI_TK_INPUT_KEY_RALT, WUI_TK_UI_KEY_RALT },
+    };
+    for (size_t i = 0; i < sizeof(key_cases) / sizeof(key_cases[0]); i++) {
+        ev = (wui_tk_input_key_event){ .key = key_cases[i].in };
+        assert(wui_tk_yasl_ui_key_from_input(&ev).key == key_cases[i].out);
+    }
 
-    ev.key = WUI_TK_INPUT_KEY_NONE;
-    ev.codepoint = 'q';
-    ev.mods = WUI_TK_INPUT_MOD_SHIFT;
+    ev = (wui_tk_input_key_event){ .codepoint = 'q', .mods = WUI_TK_INPUT_MOD_SHIFT };
     wui_tk_key_event uk = wui_tk_yasl_ui_key_from_input(&ev);
     assert(uk.key == WUI_TK_UI_KEY_CHAR && uk.text == 'q' &&
            uk.mods == WUI_TK_INPUT_MOD_SHIFT);
 
-    ev.key = WUI_TK_INPUT_KEY_F5;
-    ev.codepoint = 0;
-    assert(wui_tk_yasl_ui_key_from_input(&ev).key == WUI_TK_UI_KEY_F5);
-    ev.key = WUI_TK_INPUT_KEY_F35;
-    assert(wui_tk_yasl_ui_key_from_input(&ev).key == WUI_TK_UI_KEY_F35);
-    ev.key = WUI_TK_INPUT_KEY_INSERT;
-    assert(wui_tk_yasl_ui_key_from_input(&ev).key == WUI_TK_UI_KEY_INSERT);
-    ev.key = WUI_TK_INPUT_KEY_KP_BEGIN;
-    assert(wui_tk_yasl_ui_key_from_input(&ev).key == WUI_TK_UI_KEY_KP_BEGIN);
-    ev.key = WUI_TK_INPUT_KEY_MEDIA_PLAY;
-    assert(wui_tk_yasl_ui_key_from_input(&ev).key == WUI_TK_UI_KEY_MEDIA_PLAY);
-    ev.key = WUI_TK_INPUT_KEY_LSUPER;
-    assert(wui_tk_yasl_ui_key_from_input(&ev).key == WUI_TK_UI_KEY_LSUPER);
-    ev.key = WUI_TK_INPUT_KEY_RALT;
-    assert(wui_tk_yasl_ui_key_from_input(&ev).key == WUI_TK_UI_KEY_RALT);
-
-    ev.action = WUI_TK_INPUT_RELEASE;
-    uk = wui_tk_yasl_ui_key_from_input(&ev);
-    assert(uk.action == WUI_TK_UI_KEY_RELEASE && uk.native == &ev);
-    ev.action = WUI_TK_INPUT_REPEAT;
-    assert(wui_tk_yasl_ui_key_from_input(&ev).action == WUI_TK_UI_KEY_REPEAT);
-    ev.action = WUI_TK_INPUT_PRESS;
-    assert(wui_tk_yasl_ui_key_from_input(&ev).action == WUI_TK_UI_KEY_PRESS);
+    static const struct { wui_tk_input_action in; wui_tk_ui_key_action out; } action_cases[] = {
+        { WUI_TK_INPUT_RELEASE, WUI_TK_UI_KEY_RELEASE },
+        { WUI_TK_INPUT_REPEAT, WUI_TK_UI_KEY_REPEAT },
+        { WUI_TK_INPUT_PRESS, WUI_TK_UI_KEY_PRESS },
+    };
+    for (size_t i = 0; i < sizeof(action_cases) / sizeof(action_cases[0]); i++) {
+        ev = (wui_tk_input_key_event){ .key = WUI_TK_INPUT_KEY_RALT, .action = action_cases[i].in };
+        uk = wui_tk_yasl_ui_key_from_input(&ev);
+        assert(uk.action == action_cases[i].out && uk.native == &ev);
+    }
 }
 
 static void editing_bindings_test(void)
@@ -116,59 +101,34 @@ static void pointer_test(void)
 /* Caps Lock changes letter keys only. Shift and Caps Lock cancel on letters. */
 static void caps_lock_test(void)
 {
-    wui_tk_input_key_event ev = {
-        .key = WUI_TK_INPUT_KEY_NONE,
-        .action = WUI_TK_INPUT_PRESS,
-        .base = '1',
-        .codepoint = '1',
-        .shifted = '!',
-        .mods = WUI_TK_INPUT_MOD_CAPS,
+    static const struct {
+        uint32_t base, codepoint, shifted;
+        unsigned mods;
+        uint32_t want;
+    } cases[] = {
+        { '1', '1', '!', WUI_TK_INPUT_MOD_CAPS, '1' },
+        { '1', '1', '!', WUI_TK_INPUT_MOD_CAPS | WUI_TK_INPUT_MOD_SHIFT, '!' },
+        { '1', '1', '!', WUI_TK_INPUT_MOD_SHIFT, '!' },
+        { 'a', 'a', 'A', WUI_TK_INPUT_MOD_CAPS, 'A' },
+        { 'a', 'a', 'A', WUI_TK_INPUT_MOD_CAPS | WUI_TK_INPUT_MOD_SHIFT, 'a' },
+        { 'a', 'a', 'A', WUI_TK_INPUT_MOD_SHIFT, 'A' },
+        { 'a', 'a', 'A', 0u, 'a' },
+        /* s-cedilla on a Turkish layout sits on the US ';' key. */
+        { ';', 0x15Fu, 0x15Eu, WUI_TK_INPUT_MOD_CAPS, 0x15Eu },
+        { ';', 0x15Fu, 0x15Eu, WUI_TK_INPUT_MOD_CAPS | WUI_TK_INPUT_MOD_SHIFT, 0x15Fu },
+        /* e-acute on an AZERTY layout has an ASCII shifted label: not a letter. */
+        { '2', 0xE9u, '2', WUI_TK_INPUT_MOD_CAPS, 0xE9u },
     };
-    assert(wui_tk_yasl_ui_key_from_input(&ev).text == '1');
-    ev.mods = WUI_TK_INPUT_MOD_CAPS | WUI_TK_INPUT_MOD_SHIFT;
-    assert(wui_tk_yasl_ui_key_from_input(&ev).text == '!');
-    ev.mods = WUI_TK_INPUT_MOD_SHIFT;
-    assert(wui_tk_yasl_ui_key_from_input(&ev).text == '!');
-
-    ev = (wui_tk_input_key_event){
-        .key = WUI_TK_INPUT_KEY_NONE,
-        .action = WUI_TK_INPUT_PRESS,
-        .base = 'a',
-        .codepoint = 'a',
-        .shifted = 'A',
-        .mods = WUI_TK_INPUT_MOD_CAPS,
-    };
-    assert(wui_tk_yasl_ui_key_from_input(&ev).text == 'A');
-    ev.mods = WUI_TK_INPUT_MOD_CAPS | WUI_TK_INPUT_MOD_SHIFT;
-    assert(wui_tk_yasl_ui_key_from_input(&ev).text == 'a');
-    ev.mods = WUI_TK_INPUT_MOD_SHIFT;
-    assert(wui_tk_yasl_ui_key_from_input(&ev).text == 'A');
-    ev.mods = 0;
-    assert(wui_tk_yasl_ui_key_from_input(&ev).text == 'a');
-
-    /* s-cedilla on a Turkish layout sits on the US ';' key. */
-    ev = (wui_tk_input_key_event){
-        .key = WUI_TK_INPUT_KEY_NONE,
-        .action = WUI_TK_INPUT_PRESS,
-        .base = ';',
-        .codepoint = 0x15F,
-        .shifted = 0x15E,
-        .mods = WUI_TK_INPUT_MOD_CAPS,
-    };
-    assert(wui_tk_yasl_ui_key_from_input(&ev).text == 0x15E);
-    ev.mods = WUI_TK_INPUT_MOD_CAPS | WUI_TK_INPUT_MOD_SHIFT;
-    assert(wui_tk_yasl_ui_key_from_input(&ev).text == 0x15F);
-
-    /* e-acute on an AZERTY layout has an ASCII shifted label: not a letter. */
-    ev = (wui_tk_input_key_event){
-        .key = WUI_TK_INPUT_KEY_NONE,
-        .action = WUI_TK_INPUT_PRESS,
-        .base = '2',
-        .codepoint = 0xE9,
-        .shifted = '2',
-        .mods = WUI_TK_INPUT_MOD_CAPS,
-    };
-    assert(wui_tk_yasl_ui_key_from_input(&ev).text == 0xE9);
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        wui_tk_input_key_event ev = {
+            .action = WUI_TK_INPUT_PRESS,
+            .base = cases[i].base,
+            .codepoint = cases[i].codepoint,
+            .shifted = cases[i].shifted,
+            .mods = cases[i].mods,
+        };
+        assert(wui_tk_yasl_ui_key_from_input(&ev).text == cases[i].want);
+    }
 }
 
 int main(void)

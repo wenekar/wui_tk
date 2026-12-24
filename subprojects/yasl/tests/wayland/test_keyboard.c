@@ -78,15 +78,8 @@ static void send_mods(struct mc *mc, uint32_t depressed, uint32_t locked)
 static yasl_event next_input(yasl_surface *surf, enum yasl_event_type expected)
 {
     yasl_event ev;
-    for (;;) {
-        int rc = yasl_wait_event(&ev, MC_DEFAULT_TIMEOUT_MS);
-        assert(rc == 1);
-        /* text-input preedit updates schedule a CPU redraw alongside composition events. */
-        if (ev.type == YASL_EVENT_REFRESH)
-            continue;
-        assert(ev.type == expected && ev.surface == surf);
-        return ev;
-    }
+    assert(mc_wait_non_refresh(&ev, surf, expected, 0));
+    return ev;
 }
 
 static void expect_no_input(yasl_surface *surf)
@@ -278,7 +271,7 @@ int main(void)
     ev = next_input(surf, YASL_EVENT_KEY);
     assert(ev.action == YASL_KEY_RELEASE && ev.key.text_input == YASL_KEY_TEXT_COMPOSITION);
 
-    assert(mc_send_keyboard_repeat_info(mc, 0, 50, 20));
+    assert(mc_send_keyboard_repeat_info(mc, 0, 50, 10));
     send_key(mc, KEY_E, true);
     ev = next_input(surf, YASL_EVENT_KEY);
     assert(ev.action == YASL_KEY_PRESS && ev.key.text_input == YASL_KEY_TEXT_COMMIT);

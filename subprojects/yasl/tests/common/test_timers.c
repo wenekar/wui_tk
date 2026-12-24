@@ -68,10 +68,10 @@ static uint64_t reschedule_cb(void *ud, yasl_private_timer_id id, uint64_t inter
     assert(id == ctx->id);
     ctx->count++;
     if (ctx->count == 1) {
-        assert(interval_ns == 2000000ull);
-        return 5000000ull;
+        assert(interval_ns == 1000000ull);
+        return 2000000ull;
     } else if (ctx->count == 2) {
-        assert(interval_ns == 5000000ull);
+        assert(interval_ns == 2000000ull);
         ctx->done = true;
         return 0;
     }
@@ -118,13 +118,25 @@ static uint64_t ms_timer_cb(void *ud, yasl_private_timer_id id, uint64_t interva
 {
     struct test_ctx *ctx = ud;
     assert(id == ctx->id);
-    assert(interval_ns == YASL_PRIVATE_MS_TO_NS(5));
+    assert(interval_ns == YASL_PRIVATE_MS_TO_NS(2));
     ctx->count++;
     if (ctx->count >= 3) {
         ctx->done = true;
         return 0;
     }
     return interval_ns;
+}
+
+static void step_until_count(struct yasl_loop *loop, const int *count, int want)
+{
+    while (*count < want)
+        assert(yasl_loop_step(loop, 50) >= 0);
+}
+
+static void step_until_done(struct yasl_loop *loop, const bool *done)
+{
+    while (!*done)
+        assert(yasl_loop_step(loop, 50) >= 0);
 }
 
 static void test_loop_timers(void)
@@ -142,63 +154,51 @@ static void test_loop_timers(void)
 
     /* A single-shot timer fires once and retires. */
     struct test_ctx ctx1 = { .loop = l };
-    ctx1.id = yasl_loop_add_timer(l, 5000000ull, oneshot_cb, &ctx1);
+    ctx1.id = yasl_loop_add_timer(l, 1000000ull, oneshot_cb, &ctx1);
     assert(ctx1.id > 0);
     assert(yasl_private_loop_next_timeout_ms(l) >= 0);
-
-    while (ctx1.count == 0) {
-        int handled = yasl_loop_step(l, 50);
-        assert(handled >= 0);
-    }
+    step_until_count(l, &ctx1.count, 1);
     assert(ctx1.count == 1);
     assert(!yasl_loop_del_timer(l, ctx1.id));
     assert(yasl_private_loop_next_timeout_ms(l) == -1);
 
     /* A repeating timer reschedules itself until it returns zero. */
     struct test_ctx ctx2 = { .loop = l };
-    ctx2.id = yasl_loop_add_timer(l, 2000000ull, repeat_cb, &ctx2);
+    ctx2.id = yasl_loop_add_timer(l, 1000000ull, repeat_cb, &ctx2);
     assert(ctx2.id > 0);
-    while (!ctx2.done) {
-        yasl_loop_step(l, 50);
-    }
+    step_until_done(l, &ctx2.done);
     assert(ctx2.count == 5);
     assert(!yasl_loop_del_timer(l, ctx2.id));
 
     /* A callback can change its own interval. */
     struct test_ctx ctx3 = { .loop = l };
-    ctx3.id = yasl_loop_add_timer(l, 2000000ull, reschedule_cb, &ctx3);
+    ctx3.id = yasl_loop_add_timer(l, 1000000ull, reschedule_cb, &ctx3);
     assert(ctx3.id > 0);
-    while (!ctx3.done) {
-        yasl_loop_step(l, 50);
-    }
+    step_until_done(l, &ctx3.done);
     assert(ctx3.count == 2);
 
     /* A canceled timer never fires. */
     struct test_ctx ctx4 = { .loop = l };
-    yasl_private_timer_id cancel_id = yasl_loop_add_timer(l, 5000000ull, oneshot_cb, &ctx4);
+    yasl_private_timer_id cancel_id = yasl_loop_add_timer(l, 1000000ull, oneshot_cb, &ctx4);
     assert(cancel_id > 0);
     assert(yasl_loop_del_timer(l, cancel_id));
     assert(!yasl_loop_del_timer(l, cancel_id));
-    yasl_loop_step(l, 10);
+    yasl_loop_step(l, 3);
     assert(ctx4.count == 0);
 
     /* A callback can add a timer, which runs in a later step. */
     struct test_ctx ctx5 = { .loop = l };
-    ctx5.id = yasl_loop_add_timer(l, 2000000ull, parent_timer_cb, &ctx5);
-    while (ctx5.count < 11) {
-        yasl_loop_step(l, 50);
-    }
+    ctx5.id = yasl_loop_add_timer(l, 1000000ull, parent_timer_cb, &ctx5);
+    step_until_count(l, &ctx5.count, 11);
     assert(ctx5.count == 11);
 
     /* A callback can cancel another timer before it fires. */
     struct test_ctx ctx6 = { .loop = l };
     ctx6.id = yasl_loop_add_timer(l, 1000000ull, killer_timer_cb, &ctx6);
-    ctx6.other_id = yasl_loop_add_timer(l, 10000000ull, victim_timer_cb, &ctx6);
-    while (ctx6.count == 0) {
-        yasl_loop_step(l, 50);
-    }
+    ctx6.other_id = yasl_loop_add_timer(l, 3000000ull, victim_timer_cb, &ctx6);
+    step_until_count(l, &ctx6.count, 1);
     assert(ctx6.count == 1);
-    yasl_loop_step(l, 20);
+    yasl_loop_step(l, 5);
 
     /* Zero delay runs in the next step without waiting, and IDs are never
      * handed out again. */
@@ -215,18 +215,15 @@ static void test_loop_timers(void)
     assert(grown);
     struct test_ctx ctx9 = { .loop = grown };
     ctx9.id = yasl_loop_add_timer(grown, 0, grow_cb, &ctx9);
-    while (ctx9.count < 2)
-        assert(yasl_loop_step(grown, 50) >= 0);
+    step_until_count(grown, &ctx9.count, 2);
     assert(!yasl_private_loop_timer_armed(grown, ctx9.id));
     assert(yasl_loop_destroy(grown) == 0);
 
     /* The millisecond conversion macro yields the interval the callback receives. */
     struct test_ctx ctx7 = { .loop = l };
-    ctx7.id = yasl_loop_add_timer(l, YASL_PRIVATE_MS_TO_NS(5), ms_timer_cb, &ctx7);
+    ctx7.id = yasl_loop_add_timer(l, YASL_PRIVATE_MS_TO_NS(2), ms_timer_cb, &ctx7);
     assert(ctx7.id > 0);
-    while (!ctx7.done) {
-        yasl_loop_step(l, 50);
-    }
+    step_until_done(l, &ctx7.done);
     assert(ctx7.count == 3);
 
     yasl_loop_destroy(l);
@@ -277,54 +274,47 @@ static void test_surface_timers(void)
 
     /* Application timers use the display's loop. */
     struct test_ctx dctx = {0};
-    dctx.id = yasl_loop_add_timer(yasl_private_display_loop(d), 2000000ull, oneshot_cb, &dctx);
+    dctx.id = yasl_loop_add_timer(yasl_private_display_loop(d), 1000000ull, oneshot_cb, &dctx);
     assert(dctx.id > 0);
-    while (dctx.count == 0) {
-        yasl_loop_step(loop, 50);
-    }
+    step_until_count(loop, &dctx.count, 1);
     assert(dctx.count == 1);
 
     /* Surface timer basic repeat & manual delete */
     struct test_ctx sctx = {0};
-    sctx.id = yasl_private_surface_add_timer(s, 2000000ull, surface_timer_repeat_cb, &sctx);
+    sctx.id = yasl_private_surface_add_timer(s, 1000000ull, surface_timer_repeat_cb, &sctx);
     assert(sctx.id > 0);
-    while (sctx.count < 3) {
-        yasl_loop_step(loop, 50);
-    }
+    step_until_count(loop, &sctx.count, 3);
     assert(sctx.count >= 3);
     assert(yasl_private_surface_del_timer(s, sctx.id));
     int count_before = sctx.count;
-    yasl_loop_step(loop, 10);
+    yasl_loop_step(loop, 3);
     assert(sctx.count == count_before);
 
     /* A fired one-shot surface timer is retired, as a loop timer is. Many
      * of them stay retired after the surface's id list compacts. */
     for (int i = 0; i < 64; i++) {
         struct test_ctx octx = {0};
-        octx.id = yasl_private_surface_add_timer(s, 1000000ull, oneshot_cb, &octx);
+        octx.id = yasl_private_surface_add_timer(s, 0, oneshot_cb, &octx);
         assert(octx.id > 0);
-        while (octx.count == 0)
-            yasl_loop_step(loop, 50);
+        step_until_count(loop, &octx.count, 1);
         assert(!yasl_private_surface_del_timer(s, octx.id));
     }
 
     /* Surface timer auto-cleanup on surface destruction */
     struct test_ctx sctx2 = {0};
-    sctx2.id = yasl_private_surface_add_timer(s, 2000000ull, surface_timer_repeat_cb, &sctx2);
+    sctx2.id = yasl_private_surface_add_timer(s, 1000000ull, surface_timer_repeat_cb, &sctx2);
     assert(sctx2.id > 0);
     yasl_private_surface_destroy(s);
-    yasl_loop_step(loop, 10);
+    yasl_loop_step(loop, 3);
     assert(sctx2.count == 0);
 
     /* Surface suicide from timer callback */
     s = yasl_private_surface_create_toplevel(d, &sspec);
     assert(s);
     struct test_ctx sctx3 = { .surface = s };
-    sctx3.id = yasl_private_surface_add_timer(s, 2000000ull, surface_suicide_cb, &sctx3);
+    sctx3.id = yasl_private_surface_add_timer(s, 1000000ull, surface_suicide_cb, &sctx3);
     assert(sctx3.id > 0);
-    while (sctx3.count == 0) {
-        yasl_loop_step(loop, 50);
-    }
+    step_until_count(loop, &sctx3.count, 1);
     assert(sctx3.count == 1);
     assert(sctx3.surface == NULL);
 

@@ -130,16 +130,21 @@ static void render_both_paths(
     ctx->test_disable_dual_src = false;
 }
 
+static void init_test_sheet(wui_tk_css_sheet *sheet) {
+    *sheet = (wui_tk_css_sheet){0};
+    assert(wui_tk_css_init_default(sheet) == WUI_TK_OK);
+    wui_tk_css_sheet theme = {0};
+    assert(wui_tk_css_from_palette(&theme, NULL, NULL) == WUI_TK_OK);
+    assert(wui_tk_css_sheet_append(sheet, &theme) == WUI_TK_OK);
+    wui_tk_css_sheet_destroy(&theme);
+    assert(wui_tk_css_parse(sheet, wui_tk_cstr(TEST_CSS)) == WUI_TK_OK);
+}
+
 static void paint_widget_tree(
     wui_tk_font_session *fonts, wui_tk_widget *root, int32_t w, int32_t h,
     wui_tk_scene *out_scene) {
-    wui_tk_css_sheet sheet = {0};
-    assert(wui_tk_css_init_default(&sheet) == WUI_TK_OK);
-    wui_tk_css_sheet theme = {0};
-    assert(wui_tk_css_from_palette(&theme, NULL, NULL) == WUI_TK_OK);
-    assert(wui_tk_css_sheet_append(&sheet, &theme) == WUI_TK_OK);
-    wui_tk_css_sheet_destroy(&theme);
-    assert(wui_tk_css_parse(&sheet, wui_tk_cstr(TEST_CSS)) == WUI_TK_OK);
+    wui_tk_css_sheet sheet;
+    init_test_sheet(&sheet);
 
     wui_tk_font_instance *fi = wui_tk_grid_font_resolve(fonts, NULL);
     assert(fi);
@@ -537,13 +542,8 @@ static void test_clipped_scrollview_batching_and_parity(
         wui_tk_widget_set_class(wui_tk_label_widget(lbl), "card-label");
     }
 
-    wui_tk_css_sheet sheet = {0};
-    assert(wui_tk_css_init_default(&sheet) == WUI_TK_OK);
-    wui_tk_css_sheet theme = {0};
-    assert(wui_tk_css_from_palette(&theme, NULL, NULL) == WUI_TK_OK);
-    assert(wui_tk_css_sheet_append(&sheet, &theme) == WUI_TK_OK);
-    wui_tk_css_sheet_destroy(&theme);
-    assert(wui_tk_css_parse(&sheet, wui_tk_cstr(TEST_CSS)) == WUI_TK_OK);
+    wui_tk_css_sheet sheet;
+    init_test_sheet(&sheet);
 
     wui_tk_font_instance *fi = wui_tk_grid_font_resolve(fonts, NULL);
     assert(fi);

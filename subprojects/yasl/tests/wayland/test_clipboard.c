@@ -14,20 +14,13 @@
 #include <time.h>
 #include <unistd.h>
 
-static void sync_wire(const yasl_surface *surface)
-{
-    assert(mc_display_roundtrip(surface) == 0);
-    assert(mc_display_roundtrip(surface) == 0);
-}
-
 static yasl_surface *create_test_surface(struct mc *mc)
 {
-    struct yasl_surface_options opts = {
+    yasl_surface *surface = yasl_surface_create(&(struct yasl_surface_options){
         .title = "clipboard-test",
         .width = 320,
         .height = 240,
-    };
-    yasl_surface *surface = yasl_surface_create(&opts);
+    });
     assert(surface);
     assert(mc_wait_seat(mc, 0, MC_SEAT_HAS_KEYBOARD | MC_SEAT_HAS_DATA_DEVICE, 0, NULL));
     mc_drain_events(NULL, 0, 0);
@@ -39,8 +32,27 @@ static void focus_surface(struct mc *mc, const yasl_surface *surface)
     uint32_t sid = mc_surface_id(surface);
     assert(sid != 0);
     assert(mc_send_keyboard_enter(mc, 0, mc_next_serial(mc), sid, NULL, 0));
-    sync_wire(surface);
+    mc_sync_wire(surface);
     mc_drain_events(NULL, 0, 0);
+}
+
+static uint32_t set_and_wait_source(struct mc *mc, const yasl_surface *surface,
+                                    enum yasl_selection sel, const char *text)
+{
+    bool is_primary = (sel == YASL_PRIMARY);
+    uint64_t seq = mc_req_seq(mc);
+    assert(yasl_clipboard_set(sel, text) == 0);
+    mc_display_flush(surface);
+    assert(mc_wait_request(mc,
+                           is_primary ? MC_OBJ_PRIMARY_DEVICE : MC_OBJ_DATA_DEVICE,
+                           is_primary ? MC_OP_PRIMARY_DEVICE_SET_SELECTION
+                                      : MC_OP_DATA_DEVICE_SET_SELECTION,
+                           seq, 0, NULL));
+    struct mc_seat_info seat = {0};
+    assert(mc_get_seat(mc, 0, &seat));
+    uint32_t source = is_primary ? seat.primary_source_id : seat.selection_source_id;
+    assert(source != 0);
+    return source;
 }
 
 struct closing_receiver {
@@ -96,15 +108,9 @@ static void test_closed_receiver(bool pending_signal)
         uint32_t sid = mc_surface_id(surface);
         assert(sid != 0);
         assert(mc_send_keyboard_enter(mc, 0, mc_next_serial(mc), sid, NULL, 0));
-        sync_wire(surface);
+        mc_sync_wire(surface);
 
-        uint64_t seq = mc_req_seq(mc);
-        assert(yasl_clipboard_set(YASL_CLIPBOARD, "copy") == 0);
-        mc_display_flush(surface);
-        assert(mc_wait_request(mc, MC_OBJ_DATA_DEVICE, MC_OP_DATA_DEVICE_SET_SELECTION,
-                               seq, 0, NULL));
-        struct mc_seat_info seat = {0};
-        assert(mc_get_seat(mc, 0, &seat) && seat.selection_source_id != 0);
+        uint32_t source = set_and_wait_source(mc, surface, YASL_CLIPBOARD, "copy");
 
         int pipe_fds[2];
         assert(pipe(pipe_fds) == 0);
@@ -112,7 +118,7 @@ static void test_closed_receiver(bool pending_signal)
         receiver.watch = yasl_loop_add_fd(loop, pipe_fds[1], POLLOUT, close_receiver, &receiver);
         assert(receiver.watch > 0);
 
-        assert(mc_send_data_source_send(mc, seat.selection_source_id, "text/plain", pipe_fds[1]));
+        assert(mc_send_data_source_send(mc, source, "text/plain", pipe_fds[1]));
         assert(mc_display_roundtrip(surface) == 0);
 
         struct sigaction action = {.sa_handler = SIG_DFL};
@@ -180,14 +186,7 @@ static void test_copy_text_targets(void)
     static const char latin1[] = "caf\xe9 \xa3";
     char out[64];
 
-    uint64_t seq = mc_req_seq(mc);
-    assert(yasl_clipboard_set(YASL_CLIPBOARD, utf8) == 0);
-    mc_display_flush(surface);
-    assert(mc_wait_request(mc, MC_OBJ_DATA_DEVICE, MC_OP_DATA_DEVICE_SET_SELECTION, seq, 0, NULL));
-
-    struct mc_seat_info seat = {0};
-    assert(mc_get_seat(mc, 0, &seat) && seat.selection_source_id != 0);
-    uint32_t source = seat.selection_source_id;
+    uint32_t source = set_and_wait_source(mc, surface, YASL_CLIPBOARD, utf8);
     assert(mc_source_has_mime(mc, source, "text/plain;charset=utf-8"));
     assert(mc_source_has_mime(mc, source, "text/plain"));
     assert(mc_source_has_mime(mc, source, "UTF8_STRING"));
@@ -208,12 +207,7 @@ static void test_copy_text_targets(void)
 
     /* Text with characters outside Latin-1 omits STRING and TEXT targets because Latin-1 cannot represent them. */
     static const char cjk[] = "\xe5\xad\x97";
-    seq = mc_req_seq(mc);
-    assert(yasl_clipboard_set(YASL_CLIPBOARD, cjk) == 0);
-    mc_display_flush(surface);
-    assert(mc_wait_request(mc, MC_OBJ_DATA_DEVICE, MC_OP_DATA_DEVICE_SET_SELECTION, seq, 0, NULL));
-    assert(mc_get_seat(mc, 0, &seat) && seat.selection_source_id != 0);
-    source = seat.selection_source_id;
+    source = set_and_wait_source(mc, surface, YASL_CLIPBOARD, cjk);
     assert(mc_source_has_mime(mc, source, "UTF8_STRING"));
     assert(!mc_source_has_mime(mc, source, "STRING"));
     assert(!mc_source_has_mime(mc, source, "TEXT"));
@@ -222,29 +216,18 @@ static void test_copy_text_targets(void)
     n = read_source_target(mc, source, false, "STRING", out, sizeof(out));
     assert(n == 0);
 
-    seq = mc_req_seq(mc);
-    assert(yasl_clipboard_set(YASL_CLIPBOARD, "") == 0);
-    mc_display_flush(surface);
-    assert(mc_wait_request(mc, MC_OBJ_DATA_DEVICE, MC_OP_DATA_DEVICE_SET_SELECTION, seq, 0, NULL));
-    assert(mc_get_seat(mc, 0, &seat) && seat.selection_source_id != 0);
-    source = seat.selection_source_id;
+    source = set_and_wait_source(mc, surface, YASL_CLIPBOARD, "");
     assert(mc_source_has_mime(mc, source, "STRING"));
     n = read_source_target(mc, source, false, "text/plain;charset=utf-8", out, sizeof(out));
     assert(n == 0);
 
-    seq = mc_req_seq(mc);
+    uint64_t seq = mc_req_seq(mc);
     assert(mc_send_data_source_cancelled(mc, source));
-    sync_wire(surface);
+    mc_sync_wire(surface);
     assert(mc_wait_obj_request(mc, source, MC_OP_DATA_SOURCE_DESTROY, seq, 0, NULL));
 
     /* Primary selection enforces the same UTF-8 and Latin-1 rules. */
-    seq = mc_req_seq(mc);
-    assert(yasl_clipboard_set(YASL_PRIMARY, utf8) == 0);
-    mc_display_flush(surface);
-    assert(mc_wait_request(mc, MC_OBJ_PRIMARY_DEVICE, MC_OP_PRIMARY_DEVICE_SET_SELECTION,
-                           seq, 0, NULL));
-    assert(mc_get_seat(mc, 0, &seat) && seat.primary_source_id != 0);
-    uint32_t psource = seat.primary_source_id;
+    uint32_t psource = set_and_wait_source(mc, surface, YASL_PRIMARY, utf8);
     assert(mc_source_has_mime(mc, psource, "STRING"));
     assert(mc_source_has_mime(mc, psource, "TEXT"));
     assert(mc_source_has_mime(mc, psource, "UTF8_STRING"));
@@ -253,30 +236,18 @@ static void test_copy_text_targets(void)
     n = read_source_target(mc, psource, true, "UTF8_STRING", out, sizeof(out));
     assert(n == sizeof(utf8) - 1 && memcmp(out, utf8, n) == 0);
 
-    seq = mc_req_seq(mc);
-    assert(yasl_clipboard_set(YASL_PRIMARY, cjk) == 0);
-    mc_display_flush(surface);
-    assert(mc_wait_request(mc, MC_OBJ_PRIMARY_DEVICE, MC_OP_PRIMARY_DEVICE_SET_SELECTION,
-                           seq, 0, NULL));
-    assert(mc_get_seat(mc, 0, &seat) && seat.primary_source_id != 0);
-    psource = seat.primary_source_id;
+    psource = set_and_wait_source(mc, surface, YASL_PRIMARY, cjk);
     assert(mc_source_has_mime(mc, psource, "UTF8_STRING"));
     assert(!mc_source_has_mime(mc, psource, "STRING"));
     assert(!mc_source_has_mime(mc, psource, "TEXT"));
 
-    seq = mc_req_seq(mc);
-    assert(yasl_clipboard_set(YASL_PRIMARY, "") == 0);
-    mc_display_flush(surface);
-    assert(mc_wait_request(mc, MC_OBJ_PRIMARY_DEVICE, MC_OP_PRIMARY_DEVICE_SET_SELECTION,
-                           seq, 0, NULL));
-    assert(mc_get_seat(mc, 0, &seat) && seat.primary_source_id != 0);
-    psource = seat.primary_source_id;
+    psource = set_and_wait_source(mc, surface, YASL_PRIMARY, "");
     n = read_source_target(mc, psource, true, "UTF8_STRING", out, sizeof(out));
     assert(n == 0);
 
     seq = mc_req_seq(mc);
     assert(mc_send_primary_source_cancelled(mc, psource));
-    sync_wire(surface);
+    mc_sync_wire(surface);
     assert(mc_wait_obj_request(mc, psource, MC_OP_PRIMARY_SOURCE_DESTROY, seq, 0, NULL));
 
     assert(yasl_surface_destroy(surface) == 0);
@@ -302,28 +273,27 @@ static void test_no_primary_selection(void)
     mc_stop(mc);
 }
 
+static uint32_t set_selection_offer(struct mc *mc, const yasl_surface *surface,
+                                    bool is_primary, const char *const *mimes, size_t count)
+{
+    uint32_t offer = mc_send_offer_mimes(mc, 0, is_primary, mimes, count);
+    assert(offer != 0);
+    assert(is_primary ? mc_send_primary_selection(mc, 0, offer)
+                      : mc_send_data_device_selection(mc, 0, offer));
+    mc_sync_wire(surface);
+    return offer;
+}
+
 static uint32_t set_clipboard_offer(struct mc *mc, const yasl_surface *surface,
                                     const char *const *mimes, size_t count)
 {
-    uint32_t offer = mc_send_data_offer_new(mc, 0);
-    assert(offer != 0);
-    for (size_t i = 0; i < count; i++)
-        assert(mc_send_data_offer_offer(mc, offer, mimes[i]));
-    assert(mc_send_data_device_selection(mc, 0, offer));
-    sync_wire(surface);
-    return offer;
+    return set_selection_offer(mc, surface, false, mimes, count);
 }
 
 static uint32_t set_primary_offer(struct mc *mc, const yasl_surface *surface,
                                   const char *const *mimes, size_t count)
 {
-    uint32_t offer = mc_send_primary_offer_new(mc, 0);
-    assert(offer != 0);
-    for (size_t i = 0; i < count; i++)
-        assert(mc_send_primary_offer_offer(mc, offer, mimes[i]));
-    assert(mc_send_primary_selection(mc, 0, offer));
-    sync_wire(surface);
-    return offer;
+    return set_selection_offer(mc, surface, true, mimes, count);
 }
 
 static void test_paste_validation_and_ordering(void)
@@ -431,7 +401,7 @@ static void test_paste_validation_and_ordering(void)
     assert(ev.length == 6 && ev.text && memcmp(ev.text, "second", 6) == 0);
 
     assert(mc_send_primary_selection(mc, 0, 0));
-    sync_wire(surface);
+    mc_sync_wire(surface);
     uint32_t o2 = set_clipboard_offer(mc, surface, utf8_mime, 1);
     assert(mc_offer_feed(mc, o2, "after-empty", 11));
     assert(yasl_clipboard_request(surface, YASL_PRIMARY) == 0);

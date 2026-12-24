@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 
+#include "ui_test_helpers.h"
 #include "wui_tk/audit.h"
 #include "wui_tk/ui.h"
 #include "wui_tk/view.h"
@@ -177,12 +178,7 @@ static void style_application_grow_test(void) {
 }
 
 static bool scene_has_color(const wui_tk_scene *scene, uint32_t color) {
-    for (uint32_t i = 0; i < scene->op_count; i++) {
-        if (wui_tk_color_to_argb32(scene->ops[i].color0) == color) {
-            return true;
-        }
-    }
-    return false;
+    return ui_test_scene_has_color(scene, color);
 }
 
 static void hover_restyle_test(void) {
@@ -800,6 +796,20 @@ static const wui_tk_widget_ops MODAL_OPS = {
     .event = modal_event,
 };
 
+static void open_two_modals(
+    wui_tk_surface *surface,
+    wui_tk_widget *first_modal,
+    wui_tk_widget *first_row,
+    wui_tk_widget *last_row,
+    wui_tk_widget *second_modal,
+    wui_tk_widget *second_row) {
+    assert(wui_tk_surface_add_overlay(surface, first_modal));
+    assert(wui_tk_surface_focused(surface) == first_row);
+    wui_tk_surface_focus(surface, last_row);
+    assert(wui_tk_surface_add_overlay(surface, second_modal));
+    assert(wui_tk_surface_focused(surface) == second_row);
+}
+
 static void nested_modal_focus_test(void) {
     struct modal_probe button = {0}, first_row = {0}, last_row = {0};
     struct modal_probe second_row = {0};
@@ -824,24 +834,14 @@ static void nested_modal_focus_test(void) {
     wui_tk_widget_set_modal(&second_modal, true);
 
     wui_tk_surface surface = {0};
-    wui_tk_surface_init(&surface, NULL, NULL);
-    wui_tk_surface_set_root(&surface, &root.widget);
-    wui_tk_surface_set_scale(&surface, (wui_tk_css_scale_ctx){
-        .dpi_scale = 1.0f,
-        .cell_w = 8.0f,
-        .cell_h = 16.0f,
-    });
-    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(100, 80));
+    ui_test_show(&surface, &root.widget, NULL, wui_tk_vec2i_make(100, 80));
     wui_tk_surface_prepare(&surface);
     wui_tk_surface_focus(&surface, &button.widget);
     assert(button.focus_in == 1);
 
-    /* Each modal takes the focus, and it gives the focus back in reverse order. */
-    assert(wui_tk_surface_add_overlay(&surface, &first_modal));
-    assert(wui_tk_surface_focused(&surface) == &first_row.widget);
-    wui_tk_surface_focus(&surface, &last_row.widget);
-    assert(wui_tk_surface_add_overlay(&surface, &second_modal));
-    assert(wui_tk_surface_focused(&surface) == &second_row.widget);
+    /* Each modal takes focus and restores it in reverse order. */
+    open_two_modals(&surface, &first_modal, &first_row.widget, &last_row.widget,
+                    &second_modal, &second_row.widget);
     assert(button.focus_out == 1 && last_row.focus_out == 1);
 
     /* The top modal gives the focus back to the widget that it took it from,
@@ -854,11 +854,8 @@ static void nested_modal_focus_test(void) {
     assert(!wui_tk_surface_has_modal(&surface));
 
     /* A modal can close below the top one. */
-    assert(wui_tk_surface_add_overlay(&surface, &first_modal));
-    assert(wui_tk_surface_focused(&surface) == &first_row.widget);
-    wui_tk_surface_focus(&surface, &last_row.widget);
-    assert(wui_tk_surface_add_overlay(&surface, &second_modal));
-    assert(wui_tk_surface_focused(&surface) == &second_row.widget);
+    open_two_modals(&surface, &first_modal, &first_row.widget, &last_row.widget,
+                    &second_modal, &second_row.widget);
     assert(wui_tk_surface_remove_overlay(&surface, &first_modal));
     assert(wui_tk_surface_has_modal(&surface));
     assert(wui_tk_surface_focused(&surface) == &second_row.widget);
@@ -867,11 +864,8 @@ static void nested_modal_focus_test(void) {
     assert(wui_tk_surface_focused(&surface) == &button.widget);
 
     /* Dialogs that stop being modal give the focus back in the same way. */
-    assert(wui_tk_surface_add_overlay(&surface, &first_modal));
-    assert(wui_tk_surface_focused(&surface) == &first_row.widget);
-    wui_tk_surface_focus(&surface, &last_row.widget);
-    assert(wui_tk_surface_add_overlay(&surface, &second_modal));
-    assert(wui_tk_surface_focused(&surface) == &second_row.widget);
+    open_two_modals(&surface, &first_modal, &first_row.widget, &last_row.widget,
+                    &second_modal, &second_row.widget);
     wui_tk_widget_set_modal(&first_modal, false);
     assert(wui_tk_surface_focused(&surface) == &second_row.widget);
     wui_tk_widget_set_modal(&second_modal, false);
@@ -1454,36 +1448,33 @@ static void scroll_delta_preserves_sign_test(void) {
     wui_tk_widget root = {0};
     struct scroll_probe probe = {0};
     wui_tk_widget_init(&root, &SCROLL_PROBE_OPS, &probe);
-    wui_tk_surface_init(&surface, NULL, NULL);
-    assert(wui_tk_surface_set_root(&surface, &root));
-    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(100, 100));
+    ui_test_show(&surface, &root, NULL, wui_tk_vec2i_make(100, 100));
     wui_tk_surface_prepare(&surface);
 
-    wui_tk_ui_event ev = wui_tk_ui_event_pointer(
-        (wui_tk_pointer_event){
-            .kind = WUI_TK_POINTER_SCROLL,
-            .pos = { .x = 20, .y = 20 },
-            .scroll_y = 2.0f,
-        }, 0u);
-    assert(wui_tk_surface_dispatch(&surface, &ev));
-    assert(probe.count == 1 && probe.last_delta > 1.5f && probe.last_lines == 1 &&
-           probe.last_button == (uint32_t)WUI_TK_POINTER_WHEEL_UP);
-
-    ev.data.pointer.scroll_y = -3.0f;
-    assert(wui_tk_surface_dispatch(&surface, &ev));
-    assert(probe.count == 2 && probe.last_delta < -2.5f && probe.last_lines == -1 &&
-           probe.last_button == (uint32_t)WUI_TK_POINTER_WHEEL_DOWN);
-
-    ev.data.pointer.scroll_y = 0.0f;
-    ev.data.pointer.scroll_x = 1.5f;
-    assert(wui_tk_surface_dispatch(&surface, &ev));
-    assert(probe.count == 3 && probe.last_delta > 1.0f && probe.last_lines == 1 &&
-           probe.last_button == (uint32_t)WUI_TK_POINTER_WHEEL_RIGHT);
-
-    ev.data.pointer.scroll_x = -2.5f;
-    assert(wui_tk_surface_dispatch(&surface, &ev));
-    assert(probe.count == 4 && probe.last_delta < -2.0f && probe.last_lines == -1 &&
-           probe.last_button == (uint32_t)WUI_TK_POINTER_WHEEL_LEFT);
+    static const struct {
+        float sx, sy;
+        float lo, hi;
+        int32_t lines;
+        uint32_t button;
+    } cases[] = {
+        { 0.0f, 2.0f, 1.5f, 2.5f, 1, (uint32_t)WUI_TK_POINTER_WHEEL_UP },
+        { 0.0f, -3.0f, -3.5f, -2.5f, -1, (uint32_t)WUI_TK_POINTER_WHEEL_DOWN },
+        { 1.5f, 0.0f, 1.0f, 2.0f, 1, (uint32_t)WUI_TK_POINTER_WHEEL_RIGHT },
+        { -2.5f, 0.0f, -3.0f, -2.0f, -1, (uint32_t)WUI_TK_POINTER_WHEEL_LEFT },
+    };
+    for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        wui_tk_ui_event ev = wui_tk_ui_event_pointer(
+            (wui_tk_pointer_event){
+                .kind = WUI_TK_POINTER_SCROLL,
+                .pos = { .x = 20, .y = 20 },
+                .scroll_x = cases[i].sx,
+                .scroll_y = cases[i].sy,
+            }, 0u);
+        assert(wui_tk_surface_dispatch(&surface, &ev));
+        assert(probe.count == (int)(i + 1u));
+        assert(probe.last_delta > cases[i].lo && probe.last_delta < cases[i].hi);
+        assert(probe.last_lines == cases[i].lines && probe.last_button == cases[i].button);
+    }
 
     wui_tk_surface_destroy(&surface);
     wui_tk_widget_destroy(&root);
@@ -1517,6 +1508,25 @@ static const wui_tk_widget_ops WINDOW_FOCUS_OPS = {
     .event = window_focus_event,
 };
 
+static void check_focus_delivery(
+    struct window_focus_log *log,
+    wui_tk_surface *surface,
+    wui_tk_widget *focus_target,
+    wui_tk_widget *root,
+    const wui_tk_ui_event *ev,
+    wui_tk_widget *const *want_order,
+    int want_count) {
+    if (focus_target) {
+        wui_tk_surface_focus(surface, focus_target);
+    }
+    *log = (struct window_focus_log){0};
+    wui_tk_surface_deliver_window_focus(surface, root, ev);
+    assert(log->count == want_count && log->last_focused == ev->data.window_focused);
+    for (int i = 0; i < want_count; i++) {
+        assert(log->order[i] == want_order[i]);
+    }
+}
+
 static void deliver_window_focus_test(void) {
     struct window_focus_log log = {0};
     struct window_focus_node outer = { .log = &log };
@@ -1525,19 +1535,11 @@ static void deliver_window_focus_test(void) {
     struct window_focus_node modal = { .log = &log };
     struct window_focus_node modal_child = { .log = &log };
     struct window_focus_node overlay = { .log = &log };
-
-    wui_tk_widget_init(&outer.widget, &WINDOW_FOCUS_OPS, &outer);
-    wui_tk_widget_init(&root.widget, &WINDOW_FOCUS_OPS, &root);
-    wui_tk_widget_init(&child.widget, &WINDOW_FOCUS_OPS, &child);
-    wui_tk_widget_init(&modal.widget, &WINDOW_FOCUS_OPS, &modal);
-    wui_tk_widget_init(&modal_child.widget, &WINDOW_FOCUS_OPS, &modal_child);
-    wui_tk_widget_init(&overlay.widget, &WINDOW_FOCUS_OPS, &overlay);
-    wui_tk_widget_set_focusable(&outer.widget, true);
-    wui_tk_widget_set_focusable(&root.widget, true);
-    wui_tk_widget_set_focusable(&child.widget, true);
-    wui_tk_widget_set_focusable(&modal.widget, true);
-    wui_tk_widget_set_focusable(&modal_child.widget, true);
-    wui_tk_widget_set_focusable(&overlay.widget, true);
+    struct window_focus_node *nodes[] = { &outer, &root, &child, &modal, &modal_child, &overlay };
+    for (size_t i = 0u; i < sizeof(nodes) / sizeof(nodes[0]); i++) {
+        wui_tk_widget_init(&nodes[i]->widget, &WINDOW_FOCUS_OPS, nodes[i]);
+        wui_tk_widget_set_focusable(&nodes[i]->widget, true);
+    }
 
     assert(wui_tk_widget_add_child(&outer.widget, &root.widget));
     assert(wui_tk_widget_add_child(&root.widget, &child.widget));
@@ -1545,10 +1547,8 @@ static void deliver_window_focus_test(void) {
     assert(wui_tk_widget_add_child(&modal.widget, &modal_child.widget));
 
     wui_tk_surface surface = {0};
-    wui_tk_surface_init(&surface, NULL, NULL);
-    assert(wui_tk_surface_set_root(&surface, &outer.widget));
+    ui_test_show(&surface, &outer.widget, NULL, wui_tk_vec2i_make(100, 100));
     assert(wui_tk_surface_add_overlay(&surface, &overlay.widget));
-    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(100, 100));
     wui_tk_surface_prepare(&surface);
 
     const wui_tk_ui_event ev_true = wui_tk_ui_event_window_focus(true, 1u);
@@ -1560,79 +1560,34 @@ static void deliver_window_focus_test(void) {
     wui_tk_surface_deliver_window_focus(&surface, &root.widget, NULL);
     assert(log.count == 0);
 
-    wui_tk_surface_deliver_window_focus(NULL, &root.widget, &ev_false);
-    assert(log.count == 2);
-    assert(log.order[0] == &root.widget && log.order[1] == &outer.widget);
-    assert(log.last_focused == 0u);
+    wui_tk_widget *ro[] = { &root.widget, &outer.widget };
+    wui_tk_widget *ch[] = { &child.widget };
+    wui_tk_widget *oro[] = { &overlay.widget, &root.widget, &outer.widget };
+    wui_tk_widget *cro[] = { &child.widget, &root.widget, &outer.widget };
+    wui_tk_widget *mro[] = { &modal.widget, &root.widget, &outer.widget };
+    wui_tk_widget *mcro[] = { &modal_child.widget, &modal.widget, &root.widget, &outer.widget };
+    wui_tk_widget *cmro[] = { &child.widget, &modal.widget, &root.widget, &outer.widget };
+    wui_tk_widget *mo[] = { &modal.widget };
 
-    log = (struct window_focus_log){0};
-    wui_tk_surface_deliver_window_focus(&surface, NULL, &ev_true);
-    assert(log.count == 1 && log.order[0] == &child.widget && log.last_focused == 1u);
+    check_focus_delivery(&log, NULL, NULL, &root.widget, &ev_false, ro, 2);
+    check_focus_delivery(&log, &surface, NULL, NULL, &ev_true, ch, 1);
 
     /* A focused widget outside the upward path from root receives the event before root. */
-    log = (struct window_focus_log){0};
-    wui_tk_surface_focus(&surface, &overlay.widget);
-    wui_tk_surface_deliver_window_focus(&surface, &root.widget, &ev_false);
-    assert(log.count == 3);
-    assert(log.order[0] == &overlay.widget);
-    assert(log.order[1] == &root.widget);
-    assert(log.order[2] == &outer.widget);
-
-    log = (struct window_focus_log){0};
-    wui_tk_surface_focus(&surface, &child.widget);
-    wui_tk_surface_deliver_window_focus(&surface, &root.widget, &ev_true);
-    assert(log.count == 3);
-    assert(log.order[0] == &child.widget);
-    assert(log.order[1] == &root.widget);
-    assert(log.order[2] == &outer.widget);
+    check_focus_delivery(&log, &surface, &overlay.widget, &root.widget, &ev_false, oro, 3);
+    check_focus_delivery(&log, &surface, &child.widget, &root.widget, &ev_true, cro, 3);
 
     /* A focused widget on the root delivery path receives the event once without duplication. */
-    log = (struct window_focus_log){0};
-    wui_tk_surface_focus(&surface, &root.widget);
-    wui_tk_surface_deliver_window_focus(&surface, &root.widget, &ev_false);
-    assert(log.count == 2);
-    assert(log.order[0] == &root.widget && log.order[1] == &outer.widget);
-
-    log = (struct window_focus_log){0};
-    wui_tk_surface_focus(&surface, &outer.widget);
-    wui_tk_surface_deliver_window_focus(&surface, &root.widget, &ev_true);
-    assert(log.count == 2);
-    assert(log.order[0] == &root.widget && log.order[1] == &outer.widget);
+    check_focus_delivery(&log, &surface, &root.widget, &root.widget, &ev_false, ro, 2);
+    check_focus_delivery(&log, &surface, &outer.widget, &root.widget, &ev_true, ro, 2);
 
     /* Active modal scopes the root delivery path to modal -> root -> outer. */
     wui_tk_widget_set_modal(&modal.widget, true);
+    check_focus_delivery(&log, &surface, &modal.widget, &root.widget, &ev_false, mro, 3);
+    check_focus_delivery(&log, &surface, &modal_child.widget, &root.widget, &ev_true, mcro, 4);
+    check_focus_delivery(&log, &surface, &child.widget, &root.widget, &ev_false, cmro, 4);
 
-    log = (struct window_focus_log){0};
-    wui_tk_surface_focus(&surface, &modal.widget);
-    wui_tk_surface_deliver_window_focus(&surface, &root.widget, &ev_false);
-    assert(log.count == 3);
-    assert(log.order[0] == &modal.widget);
-    assert(log.order[1] == &root.widget);
-    assert(log.order[2] == &outer.widget);
-
-    log = (struct window_focus_log){0};
-    wui_tk_surface_focus(&surface, &modal_child.widget);
-    wui_tk_surface_deliver_window_focus(&surface, &root.widget, &ev_true);
-    assert(log.count == 4);
-    assert(log.order[0] == &modal_child.widget);
-    assert(log.order[1] == &modal.widget);
-    assert(log.order[2] == &root.widget);
-    assert(log.order[3] == &outer.widget);
-
-    log = (struct window_focus_log){0};
-    wui_tk_surface_focus(&surface, &child.widget);
-    wui_tk_surface_deliver_window_focus(&surface, &root.widget, &ev_false);
-    assert(log.count == 4);
-    assert(log.order[0] == &child.widget);
-    assert(log.order[1] == &modal.widget);
-    assert(log.order[2] == &root.widget);
-    assert(log.order[3] == &outer.widget);
-
-    log = (struct window_focus_log){0};
     modal.consume = true;
-    wui_tk_surface_focus(&surface, &root.widget);
-    wui_tk_surface_deliver_window_focus(&surface, &root.widget, &ev_true);
-    assert(log.count == 1 && log.order[0] == &modal.widget);
+    check_focus_delivery(&log, &surface, &root.widget, &root.widget, &ev_true, mo, 1);
 
     wui_tk_surface_destroy(&surface);
     wui_tk_widget_destroy(&outer.widget);

@@ -53,26 +53,26 @@ static void parse(wui_tk_css_sheet *sheet, const char *text) {
 }
 
 static void tag_class_id_tiers_test(void) {
+    static const struct { const char *cls, *id, *tag; uint32_t c; } cases[] = {
+        { "a", "main", "div", 3u }, { "a", NULL, "div", 2u }, { NULL, NULL, "div", 1u },
+        { NULL, "main", NULL, 3u }, { "b", "other", "span", 0u },
+    };
     wui_tk_css_sheet s;
     parse(&s, "#main { color: #000003; } .a { color: #000002; } div { color: #000001; }");
-    assert(color(&s, "a", "main", "div") == 3u);
-    assert(color(&s, "a", NULL, "div") == 2u);
-    assert(color(&s, NULL, NULL, "div") == 1u);
-    assert(color(&s, NULL, "main", NULL) == 3u);
-    assert(color(&s, "b", "other", "span") == 0u);
+    for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); i++)
+        assert(color(&s, cases[i].cls, cases[i].id, cases[i].tag) == cases[i].c);
     wui_tk_css_sheet_clear(&s);
 }
 
 static void class_rank_and_source_order_test(void) {
+    static const struct { const char *cls; uint32_t c; } cases[] = {
+        { "a b", 2u }, { "b a", 2u }, { "a", 1u }, { "a a", 1u }, { "a c", 3u }, { "c a", 3u },
+    };
     wui_tk_css_sheet s;
     parse(&s, ".a.b { color: #000002; } .a { color: #000001; }"
               ".c { color: #000003; } .b { gap: 4px; }");
-    assert(color(&s, "a b", NULL, NULL) == 2u);
-    assert(color(&s, "b a", NULL, NULL) == 2u);
-    assert(color(&s, "a", NULL, NULL) == 1u);
-    assert(color(&s, "a a", NULL, NULL) == 1u);
-    assert(color(&s, "a c", NULL, NULL) == 3u);
-    assert(color(&s, "c a", NULL, NULL) == 3u);
+    for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); i++)
+        assert(color(&s, cases[i].cls, NULL, NULL) == cases[i].c);
     wui_tk_css_style st = resolve(&s, "b", NULL, NULL, 0u, NULL);
     assert(!(st.has_flags & WUI_TK_CSS_HAS_TEXT_COLOR) && px(st.gap, 4.0f));
     wui_tk_css_sheet_clear(&s);

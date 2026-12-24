@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "ui_test_helpers.h"
 #include "wui_tk/audit.h"
 #include "wui_tk/ui.h"
 #include "wui_tk/view.h"
@@ -55,36 +56,24 @@ static wui_tk_widget *column(wui_tk_widget *parent, const char *class_name) {
 }
 
 static void show(wui_tk_surface *surface, wui_tk_widget *root, wui_tk_css_sheet *sheet, wui_tk_vec2i size) {
-    wui_tk_surface_init(surface, NULL, NULL);
-    wui_tk_surface_set_sheet(surface, sheet);
-    assert(wui_tk_surface_set_root(surface, root));
-    wui_tk_surface_resize(surface, size);
+    ui_test_show(surface, root, sheet, size);
     wui_tk_surface_prepare(surface);
 }
 
 static void parse(wui_tk_css_sheet *sheet, const char *css) {
-    assert(wui_tk_css_parse(sheet, wui_tk_cstr(css)) == WUI_TK_OK);
+    ui_test_parse_css(sheet, css);
 }
 
 static void finish(wui_tk_surface *surface, wui_tk_widget *root, wui_tk_css_sheet *sheet) {
-    wui_tk_surface_destroy(surface);
-    wui_tk_widget_destroy(root);
-    wui_tk_css_sheet_clear(sheet);
+    ui_test_finish(surface, root, sheet);
 }
 
 static bool wheel_down(wui_tk_surface *surface, int x, int y) {
-    wui_tk_pointer_event p = { 0 };
-    p.kind = WUI_TK_POINTER_SCROLL;
-    p.pos = wui_tk_vec2i_make(x, y);
-    p.button = WUI_TK_POINTER_WHEEL_DOWN;
-    p.scroll_delta = -1.0f;
-    p.scroll_lines = -1;
-    wui_tk_ui_event ev = wui_tk_ui_event_pointer(p, 0u);
-    return wui_tk_surface_dispatch(surface, &ev);
+    return ui_test_wheel(surface, x, y, WUI_TK_POINTER_WHEEL_DOWN, -1.0f, 0u);
 }
 
 static bool vec_eq(wui_tk_vec2i v, int x, int y) {
-    return v.x == x && v.y == y;
+    return ui_test_vec_is(v, x, y);
 }
 
 static wui_tk_vec2i range_of(const wui_tk_widget *widget) {
@@ -93,7 +82,7 @@ static wui_tk_vec2i range_of(const wui_tk_widget *widget) {
 }
 
 static bool rect_is(wui_tk_rect2i r, int x, int y, int w, int h) {
-    return r.x == x && r.y == y && r.width == w && r.height == h;
+    return ui_test_rect_is(r, x, y, w, h);
 }
 
 /* Returns the number of scrollbar parts that the inspector reports for widget on axis. */

@@ -148,21 +148,7 @@ static void click(struct fixture *f, wui_tk_vec2i pos, uint64_t time) {
     assert(pointer(f, WUI_TK_POINTER_RELEASE, pos, 0, time + 1));
 }
 
-static wui_tk_ui_key to_ui_key(wui_tk_ui_key k) {
-    if (k == WUI_TK_UI_KEY_CHAR) {
-        return WUI_TK_UI_KEY_CHAR;
-    }
-    if (k == WUI_TK_UI_KEY_UP) {
-        return WUI_TK_UI_KEY_UP;
-    }
-    if (k == WUI_TK_UI_KEY_DOWN) {
-        return WUI_TK_UI_KEY_DOWN;
-    }
-    return (wui_tk_ui_key)k;
-}
-
 static bool key(struct fixture *f, wui_tk_ui_key k, uint32_t text, unsigned mods) {
-    wui_tk_ui_key uk = to_ui_key(k);
     wui_tk_ui_event event = wui_tk_ui_event_key(
         (wui_tk_key_event){
             .key = k,
@@ -170,7 +156,7 @@ static bool key(struct fixture *f, wui_tk_ui_key k, uint32_t text, unsigned mods
             .mods = mods,
             .edit_unit = wui_tk_edit_unit_for_mods(mods, WUI_TK_EDIT_BINDINGS_DEFAULT),
             .edit_command = wui_tk_edit_command_for_key(
-                uk, text, mods, WUI_TK_EDIT_BINDINGS_DEFAULT),
+                k, text, mods, WUI_TK_EDIT_BINDINGS_DEFAULT),
         },
         1000);
     return wui_tk_surface_dispatch(&f->surface, &event);

@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include <stdio.h>
 
+#include "ui_test_helpers.h"
 #include "wui_tk/ui.h"
 #include "wui_tk/view.h"
 #include "wui_tk/widgets.h"
@@ -127,10 +128,7 @@ static void set_root_200x100(wui_tk_surface *s, wui_tk_widget *root) {
 }
 
 static void key_press(wui_tk_surface *s) {
-    wui_tk_ui_event key = wui_tk_ui_event_key((wui_tk_key_event){
-        .key = WUI_TK_UI_KEY_CHAR, .text = 'k',
-    }, 0u);
-    wui_tk_surface_dispatch(s, &key);
+    (void)ui_test_key_ex(s, WUI_TK_UI_KEY_CHAR, 'k', 0u);
 }
 
 static void default_focus_test(void) {

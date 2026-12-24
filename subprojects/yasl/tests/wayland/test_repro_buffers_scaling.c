@@ -85,38 +85,25 @@ int memfd_create(const char *name, unsigned int flags)
     return real_fn.fn(name, flags);
 }
 
-static void fill_cpu_frame(const struct yasl_cpu_frame *frame, uint32_t pixel)
+static uint32_t commit_cpu_frame(struct mc *mc, yasl_surface *s, uint32_t surf_id,
+                                 uint32_t pixel, struct yasl_cpu_frame *out)
 {
-    assert(frame->pixels && frame->pixel_width > 0 && frame->pixel_height > 0);
-    assert(frame->stride_bytes >= frame->pixel_width * (int)sizeof(uint32_t));
-    assert(frame->stride_bytes % (int)sizeof(uint32_t) == 0);
-    size_t stride = (size_t)frame->stride_bytes / sizeof(uint32_t);
-    for (int y = 0; y < frame->pixel_height; y++) {
-        uint32_t *row = frame->pixels + (size_t)y * stride;
-        for (int x = 0; x < frame->pixel_width; x++)
-            row[x] = pixel;
-    }
-}
-
-struct scale_match {
-    yasl_surface *surface;
-    double scale;
-};
-
-static bool match_window_scale(const yasl_event *ev, void *ud)
-{
-    const struct scale_match *m = ud;
-    return ev->type == YASL_EVENT_WINDOW &&
-           ev->surface == m->surface &&
-           ev->window.scale > m->scale - 1e-6 &&
-           ev->window.scale < m->scale + 1e-6;
+    struct yasl_cpu_frame frame = {0};
+    assert(yasl_cpu_acquire(s, &frame) == 0);
+    mc_fill_cpu_frame(&frame, pixel);
+    uint64_t seq = mc_req_seq(mc);
+    assert(yasl_cpu_commit(s, NULL, 0, 0) == 0);
+    assert(mc_wait_obj_request(mc, surf_id, MC_OP_SURFACE_COMMIT, seq, 0, NULL));
+    struct mc_surface_info si = {0};
+    assert(mc_get_surface(mc, surf_id, &si));
+    if (out)
+        *out = frame;
+    return si.last_buffer_id;
 }
 
 static bool wait_window_scale(yasl_surface *surface, double scale)
 {
-    struct scale_match m = {.surface = surface, .scale = scale};
-    yasl_event ev;
-    return mc_wait_event_matching(&ev, match_window_scale, &m, 0);
+    return mc_wait_window_scale(surface, scale, 0);
 }
 
 struct ptr_match {
@@ -203,42 +190,20 @@ static int test_finding_1(void)
     assert(surf_id != 0);
     mc_drain_events(NULL, 0, 0);
 
-    /* Frame 1 commits into buffer A, which stays busy under manual_buffer_release. */
-    struct yasl_cpu_frame f1 = {0};
-    assert(yasl_cpu_acquire(s, &f1) == 0);
-    assert(f1.pixel_width == 100 && f1.pixel_height == 100);
-    fill_cpu_frame(&f1, 0x11223344u);
-    uint64_t seq = mc_req_seq(mc);
-    assert(yasl_cpu_commit(s, NULL, 0, 0) == 0);
-    assert(mc_wait_obj_request(mc, surf_id, MC_OP_SURFACE_COMMIT, seq, 0, NULL));
+    /* F1a: 3-buffer SHM rotation succeeds on frame 3 while buffers A and B stay busy. */
+    struct yasl_cpu_frame f1 = {0}, f2 = {0}, f3 = {0};
+    uint32_t buf_a = commit_cpu_frame(mc, s, surf_id, 0x11223344u, &f1);
+    assert(f1.pixel_width == 100 && f1.pixel_height == 100 && buf_a != 0);
+
+    uint32_t buf_b = commit_cpu_frame(mc, s, surf_id, 0x55667788u, &f2);
+    assert(f2.pixels != f1.pixels && buf_b != 0 && buf_b != buf_a);
+
+    uint32_t buf_c = commit_cpu_frame(mc, s, surf_id, 0xaabbccddu, &f3);
+    assert(f3.pixels != f1.pixels && f3.pixels != f2.pixels);
+    assert(buf_c != 0 && buf_c != buf_a && buf_c != buf_b);
 
     struct mc_surface_info si = {0};
     assert(mc_get_surface(mc, surf_id, &si));
-    uint32_t buf_a = si.last_buffer_id;
-    assert(buf_a != 0);
-
-    /* F1a: 3-buffer SHM rotation succeeds on frame 3 while buffers A and B stay busy. */
-    struct yasl_cpu_frame f2 = {0};
-    assert(yasl_cpu_acquire(s, &f2) == 0);
-    assert(f2.pixels != f1.pixels);
-    fill_cpu_frame(&f2, 0x55667788u);
-    seq = mc_req_seq(mc);
-    assert(yasl_cpu_commit(s, NULL, 0, 0) == 0);
-    assert(mc_wait_obj_request(mc, surf_id, MC_OP_SURFACE_COMMIT, seq, 0, NULL));
-    assert(mc_get_surface(mc, surf_id, &si));
-    uint32_t buf_b = si.last_buffer_id;
-    assert(buf_b != 0 && buf_b != buf_a);
-
-    struct yasl_cpu_frame f3 = {0};
-    assert(yasl_cpu_acquire(s, &f3) == 0);
-    assert(f3.pixels != f1.pixels && f3.pixels != f2.pixels);
-    fill_cpu_frame(&f3, 0xaabbccddu);
-    seq = mc_req_seq(mc);
-    assert(yasl_cpu_commit(s, NULL, 0, 0) == 0);
-    assert(mc_wait_obj_request(mc, surf_id, MC_OP_SURFACE_COMMIT, seq, 0, NULL));
-    assert(mc_get_surface(mc, surf_id, &si));
-    uint32_t buf_c = si.last_buffer_id;
-    assert(buf_c != 0 && buf_c != buf_a && buf_c != buf_b);
 
     /* All three SHM slots are busy, so a fourth acquire must return -EAGAIN. */
     struct yasl_cpu_frame f_busy = {0};
@@ -280,8 +245,8 @@ static int test_finding_1(void)
                 "(pixel=0x%08x)\n", f5.pixels[0]);
         failures++;
     }
-    fill_cpu_frame(&f5, 0xdeadbeefu);
-    seq = mc_req_seq(mc);
+    mc_fill_cpu_frame(&f5, 0xdeadbeefu);
+    uint64_t seq = mc_req_seq(mc);
     assert(yasl_cpu_commit(s, NULL, 0, 0) == 0);
     assert(mc_wait_obj_request(mc, surf_id, MC_OP_SURFACE_COMMIT, seq, 0, NULL));
     assert(mc_get_surface(mc, surf_id, &si));
@@ -323,12 +288,8 @@ static int test_finding_1(void)
     /* Confirm allocation succeeds once memfd fault injection is disabled. */
     assert(yasl_surface_request_size(s, 200, 200) == 0);
     struct yasl_cpu_frame f_big = {0};
-    assert(yasl_cpu_acquire(s, &f_big) == 0);
+    (void)commit_cpu_frame(mc, s, surf_id, 0x22334455u, &f_big);
     assert(f_big.pixel_width == 200 && f_big.pixel_height == 200);
-    fill_cpu_frame(&f_big, 0x22334455u);
-    seq = mc_req_seq(mc);
-    assert(yasl_cpu_commit(s, NULL, 0, 0) == 0);
-    assert(mc_wait_obj_request(mc, surf_id, MC_OP_SURFACE_COMMIT, seq, 0, NULL));
 
     assert(yasl_surface_destroy(s) == 0);
     assert(yasl_shutdown() == 0);
@@ -423,13 +384,7 @@ static int test_finding_4(void)
     mc_drain_events(NULL, 0, 0);
 
     /* Commit frame 1 to create presentation feedback and commit timer objects. */
-    struct yasl_cpu_frame frame = {0};
-    assert(yasl_cpu_acquire(s, &frame) == 0);
-    fill_cpu_frame(&frame, 0x01020304u);
-    uint64_t seq = mc_req_seq(mc);
-    assert(yasl_cpu_commit(s, NULL, 0, 0) == 0);
-    assert(mc_wait_obj_request(mc, surf_id, MC_OP_SURFACE_COMMIT, seq, 0, NULL));
-
+    (void)commit_cpu_frame(mc, s, surf_id, 0x01020304u, NULL);
     struct mc_surface_info si = {0};
     assert(mc_get_surface(mc, surf_id, &si));
     assert(si.last_pres_fb_id != 0 && si.commit_timer_id != 0);
@@ -446,11 +401,7 @@ static int test_finding_4(void)
     assert(mc_display_roundtrip(s) == 0);
 
     /* Baseline frame 2 confirms wp_commit_timer_v1 pacing is active. */
-    assert(yasl_cpu_acquire(s, &frame) == 0);
-    fill_cpu_frame(&frame, 0x05060708u);
-    seq = mc_req_seq(mc);
-    assert(yasl_cpu_commit(s, NULL, 0, 0) == 0);
-    assert(mc_wait_obj_request(mc, surf_id, MC_OP_SURFACE_COMMIT, seq, 0, NULL));
+    (void)commit_cpu_frame(mc, s, surf_id, 0x05060708u, NULL);
     assert(mc_get_surface(mc, surf_id, &si));
     assert(si.commit_timer_set_count == 1);
     assert(si.last_commit_timer_ns > 0 && si.last_commit_timer_ns < (1ull << 62));
@@ -463,10 +414,11 @@ static int test_finding_4(void)
     assert(mc_display_roundtrip(s) == 0);
 
     /* Frame 3 commits while clock_gettime(pres_clock) fails with EINVAL. */
+    struct yasl_cpu_frame frame = {0};
     assert(yasl_cpu_acquire(s, &frame) == 0);
-    fill_cpu_frame(&frame, 0x090a0b0cu);
+    mc_fill_cpu_frame(&frame, 0x090a0b0cu);
     uint32_t timer_sets_before = si.commit_timer_set_count;
-    seq = mc_req_seq(mc);
+    uint64_t seq = mc_req_seq(mc);
 
     atomic_store(&g_fail_pres_clk_id, (int)pres_clock);
     atomic_store(&g_fail_pres_hits, 0);
@@ -621,7 +573,7 @@ static uint32_t commit_checked(struct mc *mc, yasl_surface *s, uint32_t surf_id,
 {
     struct yasl_cpu_frame f = {0};
     assert(yasl_cpu_acquire(s, &f) == 0);
-    fill_cpu_frame(&f, 0xff336699u);
+    mc_fill_cpu_frame(&f, 0xff336699u);
     uint64_t seq = mc_req_seq(mc);
     assert(yasl_cpu_commit(s, rect, rect ? 1 : 0, 0) == 0);
     assert(mc_wait_obj_request(mc, surf_id, MC_OP_SURFACE_COMMIT, seq, 0, NULL));

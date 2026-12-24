@@ -3,6 +3,7 @@
 #include <assert.h>
 #include <string.h>
 
+#include "ui_test_helpers.h"
 #include "wui_tk/accessibility.h"
 #include "wui_tk/css.h"
 #include "wui_tk/ui.h"
@@ -12,12 +13,7 @@
 
 /* Builds the scene of `root` through a surface, as the app does. */
 static bool build_scene(wui_tk_widget *root, wui_tk_scene *scene) {
-    wui_tk_surface surface = {0};
-    wui_tk_surface_init(&surface, NULL, NULL);
-    bool ok = wui_tk_surface_set_root(&surface, root);
-    bool valid = ok && wui_tk_surface_build_scene(&surface, scene) == WUI_TK_OK;
-    wui_tk_surface_destroy(&surface);
-    return valid;
+    return ui_test_build_scene(root, scene);
 }
 
 static void panel_init(wui_tk_box *panel) {
@@ -42,11 +38,7 @@ static void button_in_surface(
 }
 
 static void size_200x60(wui_tk_surface *surface) {
-    wui_tk_surface_set_scale(surface, (wui_tk_css_scale_ctx){
-        .dpi_scale = 1.0f,
-        .cell_w = 8.0f,
-        .cell_h = 16.0f,
-    });
+    wui_tk_surface_set_scale(surface, UI_TEST_SCALE_1X);
     wui_tk_surface_resize(surface, wui_tk_vec2i_make(200, 60));
 }
 
@@ -89,16 +81,7 @@ static void label_paint_produces_text_op_test(void) {
 
     wui_tk_scene scene = {0};
     assert(build_scene(&label.widget, &scene));
-
-    bool found = false;
-    for (uint32_t i = 0; i < scene.op_count; i++) {
-        const wui_tk_scene_op *op = &scene.ops[i];
-        wui_tk_str t = wui_tk_scene_op_text(&scene, op);
-        if (op->kind == WUI_TK_OP_GRID_TEXT && t.len == 2 && !memcmp(t.data, "Hi", 2)) {
-            found = true;
-        }
-    }
-    assert(found);
+    assert(ui_test_scene_has_text(&scene, "Hi"));
     wui_tk_widget_destroy(&label.widget);
     wui_tk_scene_destroy(&scene);
 }
@@ -286,11 +269,7 @@ static void label_natural_size_test(void) {
     assert(wui_tk_widget_add_child(&box.widget, &label.widget));
     wui_tk_surface_init(&surface, NULL, NULL);
     wui_tk_surface_set_root(&surface, &box.widget);
-    wui_tk_surface_set_scale(&surface, (wui_tk_css_scale_ctx){
-        .dpi_scale = 1.0f,
-        .cell_w = 8.0f,
-        .cell_h = 16.0f,
-    });
+    wui_tk_surface_set_scale(&surface, UI_TEST_SCALE_1X);
     wui_tk_surface_resize(&surface, wui_tk_vec2i_make(400, 200));
     wui_tk_scene scene = {0};
     assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
@@ -502,17 +481,10 @@ static void button_text_padded_inset_test(void) {
 
     wui_tk_scene scene = {0};
     assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
-    bool found = false;
-    for (uint32_t i = 0; i < scene.op_count; i++) {
-        const wui_tk_scene_op *op = &scene.ops[i];
-        wui_tk_str t = wui_tk_scene_op_text(&scene, op);
-        if (op->kind == WUI_TK_OP_GRID_TEXT && t.len == 2 && !memcmp(t.data, "OK", 2)) {
-            found = true;
-            assert(op->bounds_px.x == 20 && op->bounds_px.y == 2);
-            assert(op->bounds_px.width == 16 && op->bounds_px.height == 16);
-        }
-    }
-    assert(found);
+    const wui_tk_scene_op *op = ui_test_find_grid_text(&scene, "OK");
+    assert(op);
+    assert(op->bounds_px.x == 20 && op->bounds_px.y == 2);
+    assert(op->bounds_px.width == 16 && op->bounds_px.height == 16);
     wui_tk_widget_destroy(&box.widget);
     wui_tk_surface_destroy(&surface);
     wui_tk_scene_destroy(&scene);

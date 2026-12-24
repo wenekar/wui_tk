@@ -32,20 +32,13 @@
         }                                                                         \
     } while (0)
 
-static void sync_wire(const yasl_surface *surface)
-{
-    PRECONDITION(mc_display_roundtrip(surface) == 0, "first roundtrip failed");
-    PRECONDITION(mc_display_roundtrip(surface) == 0, "second roundtrip failed");
-}
-
 static yasl_surface *create_toplevel(struct mc *mc, const char *title)
 {
-    struct yasl_surface_options opts = {
+    yasl_surface *s = yasl_surface_create(&(struct yasl_surface_options){
         .title = title,
         .width = 320,
         .height = 240,
-    };
-    yasl_surface *s = yasl_surface_create(&opts);
+    });
     PRECONDITION(s != NULL, "yasl_surface_create(%s) failed", title);
     PRECONDITION(mc_wait_seat(mc, 0, MC_SEAT_HAS_POINTER | MC_SEAT_HAS_DATA_DEVICE |
                                      MC_SEAT_HAS_PRIMARY_DEVICE, 0, NULL),
@@ -56,47 +49,43 @@ static yasl_surface *create_toplevel(struct mc *mc, const char *title)
 
 static uint32_t send_offer_mimes(struct mc *mc, const char *const *mimes, size_t count)
 {
-    uint32_t offer = mc_send_data_offer_new(mc, 0);
-    PRECONDITION(offer != 0, "mc_send_data_offer_new failed");
-    for (size_t i = 0; i < count; i++)
-        PRECONDITION(mc_send_data_offer_offer(mc, offer, mimes[i]),
-                     "mc_send_data_offer_offer(%s) failed", mimes[i]);
+    uint32_t offer = mc_send_offer_mimes(mc, 0, false, mimes, count);
+    PRECONDITION(offer != 0, "mc_send_offer_mimes failed");
     return offer;
+}
+
+static void pointer_button_wait(struct mc *mc, const yasl_surface *surface,
+                                bool send_enter, bool press)
+{
+    if (send_enter) {
+        uint32_t sid = mc_surface_id(surface);
+        PRECONDITION(sid != 0, "surface id missing");
+        PRECONDITION(mc_send_pointer_enter(mc, 0, mc_next_serial(mc), sid, 10.0, 10.0),
+                     "mc_send_pointer_enter failed");
+    }
+    PRECONDITION(mc_send_pointer_button(mc, 0, mc_next_serial(mc), press ? 100 : 110, BTN_LEFT,
+                                        press ? WL_POINTER_BUTTON_STATE_PRESSED
+                                              : WL_POINTER_BUTTON_STATE_RELEASED),
+                 "mc_send_pointer_button failed");
+    PRECONDITION(mc_send_pointer_frame(mc, 0), "mc_send_pointer_frame failed");
+
+    unsigned want = press ? YASL_POINTER_DOWN : YASL_POINTER_UP;
+    yasl_event ev;
+    for (;;) {
+        PRECONDITION(mc_wait_event(&ev, YASL_EVENT_POINTER, 0), "missing pointer button event");
+        if (ev.surface == surface && ev.action == want)
+            break;
+    }
 }
 
 static void press_pointer(struct mc *mc, const yasl_surface *surface, bool send_enter)
 {
-    uint32_t sid = mc_surface_id(surface);
-    PRECONDITION(sid != 0, "surface id missing");
-    if (send_enter)
-        PRECONDITION(mc_send_pointer_enter(mc, 0, mc_next_serial(mc), sid, 10.0, 10.0),
-                     "mc_send_pointer_enter failed");
-    PRECONDITION(mc_send_pointer_button(mc, 0, mc_next_serial(mc), 100,
-                                        BTN_LEFT, WL_POINTER_BUTTON_STATE_PRESSED),
-                 "mc_send_pointer_button press failed");
-    PRECONDITION(mc_send_pointer_frame(mc, 0), "mc_send_pointer_frame failed");
-
-    yasl_event ev;
-    for (;;) {
-        PRECONDITION(mc_wait_event(&ev, YASL_EVENT_POINTER, 0), "missing POINTER_DOWN");
-        if (ev.surface == surface && ev.action == YASL_POINTER_DOWN)
-            break;
-    }
+    pointer_button_wait(mc, surface, send_enter, true);
 }
 
 static void release_pointer(struct mc *mc, const yasl_surface *surface)
 {
-    PRECONDITION(mc_send_pointer_button(mc, 0, mc_next_serial(mc), 110,
-                                        BTN_LEFT, WL_POINTER_BUTTON_STATE_RELEASED),
-                 "mc_send_pointer_button release failed");
-    PRECONDITION(mc_send_pointer_frame(mc, 0), "mc_send_pointer_frame failed");
-
-    yasl_event ev;
-    for (;;) {
-        PRECONDITION(mc_wait_event(&ev, YASL_EVENT_POINTER, 0), "missing POINTER_UP");
-        if (ev.surface == surface && ev.action == YASL_POINTER_UP)
-            break;
-    }
+    pointer_button_wait(mc, surface, false, false);
 }
 
 /* Verifies that a wl_data_offer carrying more than 32 MIME types retains and
@@ -127,7 +116,7 @@ static void case_offer_mime_limit(void)
                  ev.surface == surface && ev.action == YASL_DROP_OVER &&
                  strcmp(ev.drop.mime, "text/uri-list") == 0,
                  "32nd MIME type did not emit DROP OVER");
-    sync_wire(surface);
+    mc_sync_wire(surface);
     struct mc_offer_info oi = {0};
     PRECONDITION(mc_get_offer(mc, offer1, &oi) && oi.accepted &&
                  strcmp(oi.accept_mime, "text/uri-list") == 0,
@@ -151,7 +140,7 @@ static void case_offer_mime_limit(void)
     uint32_t offer2 = send_offer_mimes(mc, mimes_34, 34);
     PRECONDITION(mc_send_data_device_enter(mc, 0, mc_next_serial(mc), sid, 5.0, 6.0, offer2),
                  "enter offer2 failed");
-    sync_wire(surface);
+    mc_sync_wire(surface);
 
     oi = (struct mc_offer_info){0};
     PRECONDITION(mc_get_offer(mc, offer2, &oi), "mc_get_offer(offer2) failed");
@@ -291,7 +280,7 @@ static void case_tab_drag_on_popup(void)
     };
     yasl_surface *popup = yasl_popup_create(parent, &popts);
     PRECONDITION(popup != NULL, "yasl_popup_create failed");
-    sync_wire(parent);
+    mc_sync_wire(parent);
     PRECONDITION(mc_wait_popup(mc, 0, 0, NULL), "popup not created on wire");
     uint32_t popup_sid = mc_surface_id(popup);
     PRECONDITION(popup_sid != 0, "popup surface id missing");
@@ -314,7 +303,9 @@ static void case_tab_drag_on_popup(void)
     const char *offered = wire_get_nullable_string(offer_req.args, offer_req.args_len, &off);
     PRECONDITION(offered && offered[0] != '\0', "empty drag MIME");
     char tab_mime[128];
-    snprintf(tab_mime, sizeof(tab_mime), "%s", offered);
+    size_t mime_len = strlen(offered);
+    PRECONDITION(mime_len < sizeof(tab_mime), "drag MIME too long");
+    memcpy(tab_mime, offered, mime_len + 1);
     const char *const mimes[] = {tab_mime};
 
     /* Precondition: tab drag entering the parent toplevel accepts tab_mime and emits DRAG OVER. */
@@ -325,7 +316,7 @@ static void case_tab_drag_on_popup(void)
     PRECONDITION(mc_wait_event(&ev, YASL_EVENT_DRAG, 0) &&
                  ev.surface == parent && ev.action == YASL_DROP_OVER,
                  "parent did not emit DRAG OVER");
-    sync_wire(parent);
+    mc_sync_wire(parent);
     struct mc_offer_info oi = {0};
     PRECONDITION(mc_get_offer(mc, offer1, &oi) && oi.accepted &&
                  strcmp(oi.accept_mime, tab_mime) == 0,
@@ -340,7 +331,7 @@ static void case_tab_drag_on_popup(void)
     uint32_t offer2 = send_offer_mimes(mc, mimes, 1);
     PRECONDITION(mc_send_data_device_enter(mc, 0, mc_next_serial(mc), popup_sid, 5.0, 6.0, offer2),
                  "enter popup failed");
-    sync_wire(parent);
+    mc_sync_wire(parent);
 
     while (yasl_wait_event(&ev, 0) > 0) {
         PRECONDITION(!(ev.type == YASL_EVENT_DRAG && ev.action == YASL_DROP_OVER),
@@ -355,7 +346,7 @@ static void case_tab_drag_on_popup(void)
 
     PRECONDITION(mc_send_data_device_leave(mc, 0), "leave popup failed");
     PRECONDITION(yasl_drag_cancel() == 0, "yasl_drag_cancel failed");
-    sync_wire(parent);
+    mc_sync_wire(parent);
 
     PRECONDITION(yasl_surface_destroy(popup) == 0, "popup destroy failed");
     PRECONDITION(yasl_surface_destroy(parent) == 0, "parent destroy failed");
@@ -390,17 +381,17 @@ static void case_orphaned_pending_offers(void)
     /* Precondition: active selection offers are destroyed when replaced or cleared. */
     uint32_t o1 = send_offer_mimes(mc, text_mimes, 1);
     PRECONDITION(mc_send_data_device_selection(mc, 0, o1), "selection(o1) failed");
-    sync_wire(surface);
+    mc_sync_wire(surface);
 
     uint32_t o2 = send_offer_mimes(mc, text_mimes, 1);
     PRECONDITION(mc_send_data_device_selection(mc, 0, o2), "selection(o2) failed");
-    sync_wire(surface);
+    mc_sync_wire(surface);
     struct mc_offer_info oi = {0};
     PRECONDITION(mc_get_offer(mc, o1, &oi) && oi.destroy_count >= 1,
                  "replaced selection offer o1 was not destroyed");
 
     PRECONDITION(mc_send_data_device_selection(mc, 0, 0), "selection(NULL) failed");
-    sync_wire(surface);
+    mc_sync_wire(surface);
     PRECONDITION(mc_get_offer(mc, o2, &oi) && oi.destroy_count >= 1,
                  "cleared selection offer o2 was not destroyed");
 
@@ -409,7 +400,7 @@ static void case_orphaned_pending_offers(void)
     /* 5a: data_offer(o3) followed by selection(NULL). */
     uint32_t o3 = send_offer_mimes(mc, text_mimes, 1);
     PRECONDITION(mc_send_data_device_selection(mc, 0, 0), "selection(NULL) after o3 failed");
-    sync_wire(surface);
+    mc_sync_wire(surface);
     if (!check_offer_destroyed(mc, o3, "5a:selection(NULL)"))
         ok = false;
 
@@ -417,27 +408,27 @@ static void case_orphaned_pending_offers(void)
     uint32_t o4 = send_offer_mimes(mc, text_mimes, 1);
     uint32_t o5 = send_offer_mimes(mc, text_mimes, 1);
     PRECONDITION(mc_send_data_device_selection(mc, 0, o5), "selection(o5) failed");
-    sync_wire(surface);
+    mc_sync_wire(surface);
     if (!check_offer_destroyed(mc, o4, "5b:selection(o5)"))
         ok = false;
     PRECONDITION(mc_send_data_device_selection(mc, 0, 0), "clear o5 failed");
-    sync_wire(surface);
+    mc_sync_wire(surface);
 
     /* 5c: data_offer(o6) superseded by data_offer(o7) + enter(o7), and o8 before enter(NULL). */
     uint32_t o6 = send_offer_mimes(mc, uri_mimes, 1);
     uint32_t o7 = send_offer_mimes(mc, uri_mimes, 1);
     PRECONDITION(mc_send_data_device_enter(mc, 0, mc_next_serial(mc), sid, 5.0, 6.0, o7),
                  "enter(o7) failed");
-    sync_wire(surface);
+    mc_sync_wire(surface);
     if (!check_offer_destroyed(mc, o6, "5c:enter(o7)"))
         ok = false;
     PRECONDITION(mc_send_data_device_leave(mc, 0), "leave(o7) failed");
-    sync_wire(surface);
+    mc_sync_wire(surface);
 
     uint32_t o8 = send_offer_mimes(mc, uri_mimes, 1);
     PRECONDITION(mc_send_data_device_enter(mc, 0, mc_next_serial(mc), sid, 5.0, 6.0, 0),
                  "enter(NULL) failed");
-    sync_wire(surface);
+    mc_sync_wire(surface);
     if (!check_offer_destroyed(mc, o8, "5c:enter(NULL)"))
         ok = false;
 
@@ -445,7 +436,7 @@ static void case_orphaned_pending_offers(void)
     uint32_t p1 = mc_send_primary_offer_new(mc, 0);
     PRECONDITION(p1 != 0 && mc_send_primary_offer_offer(mc, p1, "text/plain"), "p1 failed");
     PRECONDITION(mc_send_primary_selection(mc, 0, 0), "primary_selection(NULL) failed");
-    sync_wire(surface);
+    mc_sync_wire(surface);
     if (!check_offer_destroyed(mc, p1, "5d:primary_selection(NULL)"))
         ok = false;
 
@@ -454,11 +445,11 @@ static void case_orphaned_pending_offers(void)
     PRECONDITION(p2 != 0 && mc_send_primary_offer_offer(mc, p2, "text/plain"), "p2 failed");
     PRECONDITION(p3 != 0 && mc_send_primary_offer_offer(mc, p3, "text/plain"), "p3 failed");
     PRECONDITION(mc_send_primary_selection(mc, 0, p3), "primary_selection(p3) failed");
-    sync_wire(surface);
+    mc_sync_wire(surface);
     if (!check_offer_destroyed(mc, p2, "5d:primary_selection(p3)"))
         ok = false;
     PRECONDITION(mc_send_primary_selection(mc, 0, 0), "clear p3 failed");
-    sync_wire(surface);
+    mc_sync_wire(surface);
 
     PRECONDITION(yasl_surface_destroy(surface) == 0, "surface destroy failed");
     PRECONDITION(yasl_shutdown() == 0, "yasl_shutdown failed");

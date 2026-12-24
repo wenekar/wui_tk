@@ -143,6 +143,22 @@ static void init_plain(wui_tk_scrollview *sv) {
     wui_tk_scrollview_set_scrollbar(sv, false);
 }
 
+struct plain_fixture {
+    wui_tk_scrollview sv;
+    struct probe_child child;
+};
+
+static void plain_init(struct plain_fixture *p, wui_tk_vec2i child_size) {
+    *p = (struct plain_fixture){0};
+    init_plain(&p->sv);
+    probe_init(&p->child, child_size);
+    assert(replace_child(&p->sv, &p->child.widget));
+}
+
+static void plain_destroy(struct plain_fixture *p) {
+    wui_tk_widget_destroy(&p->sv.widget);
+}
+
 static void test_zero(void) {
     wui_tk_scrollview sv = {0};
     assert(wui_tk_scrollview_offset(&sv) == 0);
@@ -153,7 +169,6 @@ static void test_zero(void) {
     assert(wui_tk_scrollview_offset(&sv) == 0);
 
     wui_tk_scene scene = {0};
-    assert(wui_tk_scene_reset(&scene, wui_tk_rect2f_make(0, 0, 0, 0)) == WUI_TK_OK);
     assert(build_scene(&sv.widget, &scene));
     assert(scene.op_count == 0);
     wui_tk_scene_destroy(&scene);
@@ -161,69 +176,59 @@ static void test_zero(void) {
 }
 
 static void test_measure_layout(void) {
-    wui_tk_scrollview sv = {0};
-    init_plain(&sv);
-    struct probe_child child = {0};
-    probe_init(&child, wui_tk_vec2i_make(40, 200));
-    assert(replace_child(&sv, &child.widget));
-    assert(wui_tk_scrollview_child(&sv) == &child.widget);
-    assert(child.widget.parent == &sv.widget);
+    struct plain_fixture p;
+    plain_init(&p, wui_tk_vec2i_make(40, 200));
+    assert(wui_tk_scrollview_child(&p.sv) == &p.child.widget);
+    assert(p.child.widget.parent == &p.sv.widget);
 
     wui_tk_vec2i measured = wui_tk_widget_measure(
-        &sv.widget,
-        (wui_tk_constraints){ .min = { .x = 0, .y = 0 }, .max = { .x = 100, .y = 50 } });
+        &p.sv.widget, (wui_tk_constraints){ .max = { .x = 100, .y = 50 } });
     assert(measured.x == 40 && measured.y == 50);
-    assert(wui_tk_scrollview_content_height(&sv) == 200);
+    assert(wui_tk_scrollview_content_height(&p.sv) == 200);
 
-    layout_at(&sv.widget, wui_tk_rect2i_make(10, 20, 100, 50));
-    assert(wui_tk_scrollview_viewport_height(&sv) == 50);
-    assert(child.widget.bounds.x == 10);
-    assert(child.widget.bounds.y == 20);
-    assert(child.widget.bounds.width == 100);
-    assert(child.widget.bounds.height == 200);
-    wui_tk_widget_destroy(&sv.widget);
+    layout_at(&p.sv.widget, wui_tk_rect2i_make(10, 20, 100, 50));
+    assert(wui_tk_scrollview_viewport_height(&p.sv) == 50);
+    assert(wui_tk_rect2i_eq(p.child.widget.bounds, wui_tk_rect2i_make(10, 20, 100, 200)));
+    plain_destroy(&p);
 }
 
 static void test_scroll_and_forward(void) {
-    wui_tk_scrollview sv = {0};
-    init_plain(&sv);
-    struct probe_child child = {0};
-    probe_init(&child, wui_tk_vec2i_make(100, 200));
-    replace_child(&sv, &child.widget);
-    fit(&sv, wui_tk_rect2i_make(0, 0, 100, 50));
+    struct plain_fixture p;
+    plain_init(&p, wui_tk_vec2i_make(100, 200));
+    fit(&p.sv, wui_tk_rect2i_make(0, 0, 100, 50));
 
     wui_tk_ui_event ev = scroll_event(wui_tk_vec2i_make(5, 5), -1);
-    assert(wui_tk_widget_event(&sv.widget, &ev));
-    assert(wui_tk_scrollview_offset(&sv) == 48);
-    layout_at(&sv.widget, sv.widget.bounds);
-    assert(child.widget.bounds.y == -48);
+    assert(wui_tk_widget_event(&p.sv.widget, &ev));
+    assert(wui_tk_scrollview_offset(&p.sv) == 48);
+    layout_at(&p.sv.widget, p.sv.widget.bounds);
+    assert(p.child.widget.bounds.y == -48);
 
     ev = scroll_event(wui_tk_vec2i_make(5, 5), -100);
-    assert(wui_tk_widget_event(&sv.widget, &ev));
-    assert(wui_tk_scrollview_offset(&sv) == 150);
+    assert(wui_tk_widget_event(&p.sv.widget, &ev));
+    assert(wui_tk_scrollview_offset(&p.sv) == 150);
     ev = scroll_event(wui_tk_vec2i_make(5, 5), 100);
-    assert(wui_tk_widget_event(&sv.widget, &ev));
-    assert(wui_tk_scrollview_offset(&sv) == 0);
-    layout_at(&sv.widget, sv.widget.bounds);
-    assert(child.widget.bounds.y == 0);
+    assert(wui_tk_widget_event(&p.sv.widget, &ev));
+    assert(wui_tk_scrollview_offset(&p.sv) == 0);
+    layout_at(&p.sv.widget, p.sv.widget.bounds);
+    assert(p.child.widget.bounds.y == 0);
 
     ev = scroll_event(wui_tk_vec2i_make(200, 5), -1);
-    assert(!wui_tk_widget_event(&sv.widget, &ev));
-    assert(wui_tk_scrollview_offset(&sv) == 0);
+    assert(!wui_tk_widget_event(&p.sv.widget, &ev));
+    assert(wui_tk_scrollview_offset(&p.sv) == 0);
 
     ev = scroll_event(wui_tk_vec2i_make(5, 5), -1);
     ev.data.pointer.button = WUI_TK_POINTER_WHEEL_UP + 3;
-    assert(!wui_tk_widget_event(&sv.widget, &ev));
-    assert(wui_tk_scrollview_offset(&sv) == 0);
+    assert(!wui_tk_widget_event(&p.sv.widget, &ev));
+    assert(wui_tk_scrollview_offset(&p.sv) == 0);
 
     wui_tk_ui_event press = press_event(wui_tk_vec2i_make(10, 10), 0);
-    assert(wui_tk_widget_event(&sv.widget, &press));
-    assert(child.presses == 1 && child.last_press.y == 10);
+    assert(wui_tk_widget_event(&p.sv.widget, &press));
+    assert(p.child.presses == 1 && p.child.last_press.y == 10);
 
     press.data.pointer.pos = wui_tk_vec2i_make(10, 60);
-    assert(!wui_tk_widget_event(&sv.widget, &press));
-    assert(child.presses == 1);
-    wui_tk_widget_destroy(&sv.widget);
+    assert(!wui_tk_widget_event(&p.sv.widget, &press));
+    assert(p.child.presses == 1);
+    plain_destroy(&p);
 }
 
 static wui_tk_ui_event smooth_scroll_event(float delta) {
@@ -237,204 +242,158 @@ static wui_tk_ui_event smooth_scroll_event(float delta) {
 }
 
 static void test_extreme_scroll_deltas(void) {
-    wui_tk_scrollview sv = {0};
-    init_plain(&sv);
-    struct probe_child child = {0};
-    probe_init(&child, wui_tk_vec2i_make(100, 200));
-    replace_child(&sv, &child.widget);
-    fit(&sv, wui_tk_rect2i_make(0, 0, 100, 50));
+    struct plain_fixture p;
+    plain_init(&p, wui_tk_vec2i_make(100, 200));
+    fit(&p.sv, wui_tk_rect2i_make(0, 0, 100, 50));
 
     wui_tk_ui_event ev = smooth_scroll_event(-1e30f);
-    wui_tk_widget_event(&sv.widget, &ev);
-    assert(wui_tk_scrollview_offset(&sv) == 150);
+    wui_tk_widget_event(&p.sv.widget, &ev);
+    assert(wui_tk_scrollview_offset(&p.sv) == 150);
     ev = smooth_scroll_event(1e30f);
-    wui_tk_widget_event(&sv.widget, &ev);
-    assert(wui_tk_scrollview_offset(&sv) == 0);
+    wui_tk_widget_event(&p.sv.widget, &ev);
+    assert(wui_tk_scrollview_offset(&p.sv) == 0);
 
     ev = smooth_scroll_event(NAN);
-    wui_tk_widget_event(&sv.widget, &ev);
-    assert(wui_tk_scrollview_offset(&sv) == 0);
+    wui_tk_widget_event(&p.sv.widget, &ev);
+    assert(wui_tk_scrollview_offset(&p.sv) == 0);
     ev = scroll_event(wui_tk_vec2i_make(5, 5), -1);
-    assert(wui_tk_widget_event(&sv.widget, &ev));
-    assert(wui_tk_scrollview_offset(&sv) == 48);
-    wui_tk_widget_destroy(&sv.widget);
+    assert(wui_tk_widget_event(&p.sv.widget, &ev));
+    assert(wui_tk_scrollview_offset(&p.sv) == 48);
+    plain_destroy(&p);
 }
 
 static void test_press_hits_scrolled_child(void) {
-    wui_tk_scrollview sv = {0};
-    init_plain(&sv);
-    struct probe_child child = {0};
-    probe_init(&child, wui_tk_vec2i_make(100, 200));
-    replace_child(&sv, &child.widget);
-    fit(&sv, wui_tk_rect2i_make(10, 20, 100, 50));
-    wui_tk_scrollview_scroll_to(&sv, 48);
-    layout_at(&sv.widget, sv.widget.bounds);
-    assert(child.widget.bounds.y == -28);
+    struct plain_fixture p;
+    plain_init(&p, wui_tk_vec2i_make(100, 200));
+    fit(&p.sv, wui_tk_rect2i_make(10, 20, 100, 50));
+    wui_tk_scrollview_scroll_to(&p.sv, 48);
+    layout_at(&p.sv.widget, p.sv.widget.bounds);
+    assert(p.child.widget.bounds.y == -28);
 
     wui_tk_ui_event press = press_event(wui_tk_vec2i_make(15, 50), 0);
-    assert(wui_tk_widget_event(&sv.widget, &press));
-    assert(child.presses == 1);
-    assert(child.last_press.y - child.widget.bounds.y == 78);
-    wui_tk_widget_destroy(&sv.widget);
+    assert(wui_tk_widget_event(&p.sv.widget, &press));
+    assert(p.child.presses == 1 && p.child.last_press.y - p.child.widget.bounds.y == 78);
+    plain_destroy(&p);
 }
 
 static void test_paint_clips_viewport(void) {
-    wui_tk_scrollview sv = {0};
-    init_plain(&sv);
-    struct probe_child child = {0};
-    probe_init(&child, wui_tk_vec2i_make(40, 80));
-    replace_child(&sv, &child.widget);
+    struct plain_fixture p;
+    plain_init(&p, wui_tk_vec2i_make(40, 80));
     wui_tk_widget_measure(
-        &sv.widget,
-        (wui_tk_constraints){ .min = { .x = 0, .y = 0 }, .max = { .x = 100, .y = 30 } });
-    layout_at(&sv.widget, wui_tk_rect2i_make(100, 50, 20, 30));
-    wui_tk_scrollview_scroll_to(&sv, 10);
-    layout_at(&sv.widget, sv.widget.bounds);
+        &p.sv.widget, (wui_tk_constraints){ .max = { .x = 100, .y = 30 } });
+    layout_at(&p.sv.widget, wui_tk_rect2i_make(100, 50, 20, 30));
+    wui_tk_scrollview_scroll_to(&p.sv, 10);
+    layout_at(&p.sv.widget, p.sv.widget.bounds);
 
     wui_tk_scene scene = {0};
-    assert(build_scene(&sv.widget, &scene));
+    assert(build_scene(&p.sv.widget, &scene));
     assert(scene.op_count == 3);
     assert(scene.ops[0].kind == WUI_TK_OP_PUSH_CLIP);
-    assert(scene.ops[0].bounds_px.x == 100 && scene.ops[0].bounds_px.y == 50);
-    assert(scene.ops[0].bounds_px.width == 20 && scene.ops[0].bounds_px.height == 30);
+    assert(wui_tk_rect2i_eq(scene.ops[0].bounds_px, wui_tk_rect2i_make(100, 50, 20, 30)));
     assert(scene.ops[1].kind == WUI_TK_OP_RECT);
-    assert(scene.ops[1].bounds_px.x == 100 && scene.ops[1].bounds_px.y == 40);
-    assert(scene.ops[1].bounds_px.width == 20 && scene.ops[1].bounds_px.height == 80);
-    assert(scene.ops[2].kind == WUI_TK_OP_POP_CLIP);
-    assert(scene.clip_depth == 0);
-    wui_tk_widget_destroy(&sv.widget);
+    assert(wui_tk_rect2i_eq(scene.ops[1].bounds_px, wui_tk_rect2i_make(100, 40, 20, 80)));
+    assert(scene.ops[2].kind == WUI_TK_OP_POP_CLIP && scene.clip_depth == 0);
+    plain_destroy(&p);
     wui_tk_scene_destroy(&scene);
 }
 
 static void test_offset_clamps_when_emptied(void) {
-    wui_tk_scrollview sv = {0};
-    init_plain(&sv);
-    struct probe_child child = {0};
-    probe_init(&child, wui_tk_vec2i_make(100, 200));
-    replace_child(&sv, &child.widget);
-    fit(&sv, wui_tk_rect2i_make(0, 0, 100, 50));
-    wui_tk_scrollview_scroll_to(&sv, 48);
-    assert(wui_tk_scrollview_offset(&sv) == 48);
-
-    assert(replace_child(&sv, NULL));
-    layout_at(&sv.widget, sv.widget.bounds);
-    assert(wui_tk_scrollview_offset(&sv) == 0);
-    wui_tk_widget_destroy(&sv.widget);
+    struct plain_fixture p;
+    plain_init(&p, wui_tk_vec2i_make(100, 200));
+    fit(&p.sv, wui_tk_rect2i_make(0, 0, 100, 50));
+    wui_tk_scrollview_scroll_to(&p.sv, 48);
+    assert(wui_tk_scrollview_offset(&p.sv) == 48);
+    assert(replace_child(&p.sv, NULL));
+    layout_at(&p.sv.widget, p.sv.widget.bounds);
+    assert(wui_tk_scrollview_offset(&p.sv) == 0);
+    plain_destroy(&p);
 }
 
 static void test_captured_child_declines_once(void) {
     wui_tk_surface ctx = {0};
-    wui_tk_scrollview sv = {0};
-    init_plain(&sv);
-    struct probe_child child = {0};
-    probe_init(&child, wui_tk_vec2i_make(100, 200));
-    child.capture_on_press = true;
-    child.handle_press = false;
-    replace_child(&sv, &child.widget);
-    set_root_100x50(&ctx, &sv.widget);
+    struct plain_fixture p;
+    plain_init(&p, wui_tk_vec2i_make(100, 200));
+    p.child.capture_on_press = true;
+    p.child.handle_press = false;
+    set_root_100x50(&ctx, &p.sv.widget);
 
     wui_tk_ui_event press = press_event(wui_tk_vec2i_make(10, 10), 1);
     assert(wui_tk_surface_dispatch(&ctx, &press));
-    assert(child.presses == 1);
-    assert(wui_tk_surface_captured(&ctx) == &child.widget);
+    assert(p.child.presses == 1 && wui_tk_surface_captured(&ctx) == &p.child.widget);
 
     press.data.pointer.pos = wui_tk_vec2i_make(20, 20);
     assert(!wui_tk_surface_dispatch(&ctx, &press));
-    assert(child.presses == 2);
-    wui_tk_widget_destroy(&sv.widget);
+    assert(p.child.presses == 2);
+    plain_destroy(&p);
     wui_tk_surface_destroy(&ctx);
 }
 
 static void test_captured_scrollview_skips_children(void) {
     wui_tk_surface ctx = {0};
-    wui_tk_scrollview sv = {0};
-    init_plain(&sv);
-    struct probe_child child = {0};
-    probe_init(&child, wui_tk_vec2i_make(100, 200));
-    child.handle_press = false;
-    replace_child(&sv, &child.widget);
-    set_root_100x50(&ctx, &sv.widget);
-    wui_tk_widget_capture_pointer(&sv.widget);
+    struct plain_fixture p;
+    plain_init(&p, wui_tk_vec2i_make(100, 200));
+    p.child.handle_press = false;
+    set_root_100x50(&ctx, &p.sv.widget);
+    wui_tk_widget_capture_pointer(&p.sv.widget);
 
     wui_tk_ui_event press = press_event(wui_tk_vec2i_make(10, 10), 1);
     assert(!wui_tk_surface_dispatch(&ctx, &press));
-    assert(child.presses == 0);
-    wui_tk_widget_destroy(&sv.widget);
+    assert(p.child.presses == 0);
+    plain_destroy(&p);
     wui_tk_surface_destroy(&ctx);
 }
 
 static void test_focused_child_key_bubbles_once(void) {
     wui_tk_surface ctx = {0};
-    wui_tk_scrollview sv = {0};
-    init_plain(&sv);
-    struct probe_child child = {0};
-    probe_init(&child, wui_tk_vec2i_make(100, 200));
-    wui_tk_widget_set_focusable(&child.widget, true);
-    replace_child(&sv, &child.widget);
-    set_root_100x50(&ctx, &sv.widget);
-    wui_tk_surface_focus(&ctx, &child.widget);
-    assert(wui_tk_surface_focused(&ctx) == &child.widget);
+    struct plain_fixture p;
+    plain_init(&p, wui_tk_vec2i_make(100, 200));
+    wui_tk_widget_set_focusable(&p.child.widget, true);
+    set_root_100x50(&ctx, &p.sv.widget);
+    wui_tk_surface_focus(&ctx, &p.child.widget);
+    assert(wui_tk_surface_focused(&ctx) == &p.child.widget);
 
     wui_tk_ui_event key = wui_tk_ui_event_key((wui_tk_key_event){ .key = WUI_TK_UI_KEY_LEFT }, 1);
     assert(!wui_tk_surface_dispatch(&ctx, &key));
-    assert(child.keys == 1);
-    wui_tk_widget_destroy(&sv.widget);
+    assert(p.child.keys == 1);
+    plain_destroy(&p);
     wui_tk_surface_destroy(&ctx);
 }
 
 static void test_key_bubble_stays_on_ancestor_chain(void) {
     wui_tk_surface ctx = {0};
-    wui_tk_scrollview sv = {0};
-    init_plain(&sv);
-    struct probe_child container = {0};
-    probe_init(&container, wui_tk_vec2i_make(100, 200));
-    struct probe_child leaf = {0};
-    struct probe_child sibling = {0};
+    struct plain_fixture p;
+    plain_init(&p, wui_tk_vec2i_make(100, 200));
+    struct probe_child leaf = {0}, sibling = {0};
     probe_init(&leaf, wui_tk_vec2i_make(50, 50));
     probe_init(&sibling, wui_tk_vec2i_make(50, 50));
     wui_tk_widget_set_focusable(&leaf.widget, true);
-    assert(wui_tk_widget_add_child(&container.widget, &leaf.widget));
-    assert(wui_tk_widget_add_child(&container.widget, &sibling.widget));
-    replace_child(&sv, &container.widget);
-    set_root_100x50(&ctx, &sv.widget);
+    assert(wui_tk_widget_add_child(&p.child.widget, &leaf.widget));
+    assert(wui_tk_widget_add_child(&p.child.widget, &sibling.widget));
+    set_root_100x50(&ctx, &p.sv.widget);
     wui_tk_surface_focus(&ctx, &leaf.widget);
 
     wui_tk_ui_event key = wui_tk_ui_event_key((wui_tk_key_event){ .key = WUI_TK_UI_KEY_LEFT }, 1);
     assert(!wui_tk_surface_dispatch(&ctx, &key));
-    assert(leaf.keys == 1);
-    assert(container.keys == 1);
-    assert(sibling.keys == 0);
-    wui_tk_widget_destroy(&sv.widget);
+    assert(leaf.keys == 1 && p.child.keys == 1 && sibling.keys == 0);
+    plain_destroy(&p);
     wui_tk_surface_destroy(&ctx);
 }
 
 static void test_motion_and_leave_respect_viewport_clip(void) {
     wui_tk_surface ctx = {0};
-    wui_tk_scrollview sv = {0};
-    init_plain(&sv);
-    struct probe_child child = {0};
-    probe_init(&child, wui_tk_vec2i_make(100, 200));
-    replace_child(&sv, &child.widget);
-    set_root_100x50(&ctx, &sv.widget);
+    struct plain_fixture p;
+    plain_init(&p, wui_tk_vec2i_make(100, 200));
+    set_root_100x50(&ctx, &p.sv.widget);
 
     wui_tk_ui_event motion = wui_tk_ui_event_pointer(
-        (wui_tk_pointer_event){
-            .kind = WUI_TK_POINTER_MOTION,
-            .pos = { .x = 500, .y = 500 },
-        },
-        1);
+        (wui_tk_pointer_event){ .kind = WUI_TK_POINTER_MOTION, .pos = { .x = 500, .y = 500 } }, 1);
     assert(!wui_tk_surface_dispatch(&ctx, &motion));
-    assert(child.motions == 0);
+    assert(p.child.motions == 0);
 
-    wui_tk_ui_event leave = wui_tk_ui_event_pointer(
-        (wui_tk_pointer_event){
-            .kind = WUI_TK_POINTER_LEAVE,
-            .pos = { .x = 500, .y = 500 },
-        },
-        2);
-    assert(!wui_tk_surface_dispatch(&ctx, &leave));
-    assert(child.leaves == 0);
-    wui_tk_widget_destroy(&sv.widget);
+    motion.data.pointer.kind = WUI_TK_POINTER_LEAVE;
+    assert(!wui_tk_surface_dispatch(&ctx, &motion));
+    assert(p.child.leaves == 0);
+    plain_destroy(&p);
     wui_tk_surface_destroy(&ctx);
 }
 
@@ -644,6 +603,14 @@ static wui_tk_rect2i part(struct fixture *f, const char *name) {
     return wui_tk_rect2i_is_empty(r) ? named_part(&f->sv.widget, name) : r;
 }
 
+static wui_tk_rect2i track_rect(struct fixture *f) {
+    return part(f, "scroll-track");
+}
+
+static wui_tk_rect2i thumb_rect(struct fixture *f) {
+    return part(f, "scroll-thumb");
+}
+
 static const wui_tk_scene *paint(struct fixture *f) {
     wui_tk_scene_destroy(&f->scene);
     assert(wui_tk_surface_build_scene(&f->surface, &f->scene) == WUI_TK_OK);
@@ -708,15 +675,15 @@ static void css_drives_track_and_thumb_test(void) {
     wui_tk_scrollview_set_overlay(&f.sv, true);
     set_metrics(&f, 300, 30, 150);
 
-    assert(wui_tk_rect2i_is_empty(part(&f, "scroll-track")));
-    assert(wui_tk_rect2i_is_empty(part(&f, "scroll-thumb")));
+    assert(wui_tk_rect2i_is_empty(track_rect(&f)));
+    assert(wui_tk_rect2i_is_empty(thumb_rect(&f)));
 
     wui_tk_scrollview_flash(&f.sv);
-    wui_tk_rect2i track = part(&f, "scroll-track");
+    wui_tk_rect2i track = track_rect(&f);
     assert(track.width == 10 && track.x == W - 2 - 10);
     assert(track.y == 4 && wui_tk_rect2i_end(track).y == H - 6);
     const wui_tk_scene *s = paint(&f);
-    wui_tk_rect2i thumb = part(&f, "scroll-thumb");
+    wui_tk_rect2i thumb = thumb_rect(&f);
     assert(thumb.width == 4 && thumb.x == W - 2 - 10 + 3);
     assert(thumb.height >= 30);
     assert(thumb.y >= 4 && wui_tk_rect2i_end(thumb).y <= H - 6);
@@ -727,14 +694,14 @@ static void css_drives_track_and_thumb_test(void) {
 
     assert(!pointer(&f, WUI_TK_POINTER_MOTION, center(track), 0, 0));
     s = paint(&f);
-    track = part(&f, "scroll-track");
+    track = track_rect(&f);
     assert(track.width == 16 && track.x == W - 2 - 16);
-    thumb = part(&f, "scroll-thumb");
+    thumb = thumb_rect(&f);
     int hover = fill_index(s, 0xFF445566u);
     assert(hover >= 0 && wui_tk_rect2i_eq(s->ops[hover].bounds_px, thumb));
     assert(s->ops[hover].bounds_px.width == 10 && s->ops[hover].bounds_px.x == W - 2 - 16 + 3);
 
-    assert(pointer(&f, WUI_TK_POINTER_PRESS, center(part(&f, "scroll-thumb")), 0, 0));
+    assert(pointer(&f, WUI_TK_POINTER_PRESS, center(thumb_rect(&f)), 0, 0));
     s = paint(&f);
     int active = fill_index(s, 0xFF778899u);
     assert(active >= 0 && s->ops[active].bounds_px.x == W - 16 + 3);
@@ -757,27 +724,49 @@ static void css_drives_track_and_thumb_test(void) {
     teardown(&f);
 }
 
+static bool click(struct fixture *f, wui_tk_vec2i pos, int button, unsigned mods) {
+    bool handled = pointer(f, WUI_TK_POINTER_PRESS, pos, button, mods);
+    pointer(f, WUI_TK_POINTER_RELEASE, pos, button, mods);
+    return handled;
+}
+
+static void add_focusable_sibling(struct fixture *f, struct probe_child *other) {
+    *other = (struct probe_child){0};
+    probe_init(other, wui_tk_vec2i_make(10, 10));
+    wui_tk_widget_set_focusable(&other->widget, true);
+    assert(wui_tk_widget_add_child(&f->root, &other->widget));
+    wui_tk_widget_set_placement(
+        &other->widget,
+        (wui_tk_placement){
+            .kind = WUI_TK_PLACE_AT,
+            .anchor = wui_tk_rect2i_make(400, 400, 0, 0),
+        });
+    wui_tk_widget_set_fixed_size(&other->widget, wui_tk_vec2i_make(10, 10));
+    wui_tk_surface_prepare(&f->surface);
+    wui_tk_surface_focus(&f->surface, &other->widget);
+}
+
 static void thumb_size_follows_metrics_test(void) {
+    static const struct { int history, visible, expected_h; } cases[] = {
+        { 100, 100, 100 }, { 300, 100, 50 }, { 10000, 1, 24 },
+    };
     struct fixture f;
     setup(&f, NULL, (wui_tk_vec2i){0}, wui_tk_vec2i_make(100, 200), 200);
     wui_tk_scrollview_set_overlay(&f.sv, true);
     wui_tk_scrollview_flash(&f.sv);
-
-    set_metrics(&f, 100, 100, 0);
-    assert(part(&f, "scroll-thumb").height == 100);
-    set_metrics(&f, 300, 100, 0);
-    assert(part(&f, "scroll-thumb").height == 50);
-    set_metrics(&f, 10000, 1, 0);
-    assert(part(&f, "scroll-thumb").height == 24);
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        set_metrics(&f, cases[i].history, cases[i].visible, 0);
+        assert(thumb_rect(&f).height == cases[i].expected_h);
+    }
     set_metrics(&f, 0, 30, 0);
-    assert(wui_tk_rect2i_is_empty(part(&f, "scroll-track")));
+    assert(wui_tk_rect2i_is_empty(track_rect(&f)));
     teardown(&f);
 
     setup(&f, NULL, (wui_tk_vec2i){0}, wui_tk_vec2i_make(100, 10), 10);
     wui_tk_scrollview_set_overlay(&f.sv, true);
     wui_tk_scrollview_flash(&f.sv);
     set_metrics(&f, 10000, 1, 0);
-    assert(part(&f, "scroll-thumb").height == 10);
+    assert(thumb_rect(&f).height == 10);
     teardown(&f);
 }
 
@@ -787,7 +776,7 @@ static void drag_reports_offsets_test(void) {
     set_metrics(&f, 40, 10, 20);
     wui_tk_scrollview_flash(&f.sv);
 
-    wui_tk_rect2i thumb = part(&f, "scroll-thumb");
+    wui_tk_rect2i thumb = thumb_rect(&f);
     assert(pointer(&f, WUI_TK_POINTER_PRESS, center(thumb), 0, 0));
     assert(f.changes == 0 || (f.offset >= 19 && f.offset <= 21));
 
@@ -809,7 +798,7 @@ static void line_mode_press_reports_offset_test(void) {
     set_metrics(&f, 300, 30, 150);
     wui_tk_scrollview_flash(&f.sv);
 
-    wui_tk_rect2i track = part(&f, "scroll-track");
+    wui_tk_rect2i track = track_rect(&f);
     wui_tk_vec2i bottom =
         wui_tk_vec2i_make(track.x + track.width / 2, wui_tk_rect2i_end(track).y - 1);
     assert(pointer(&f, WUI_TK_POINTER_PRESS, bottom, 0, 0));
@@ -850,10 +839,10 @@ static void paints_where_it_hits_test(void) {
     set_metrics(&f, 300, 30, 100);
     wui_tk_scrollview_flash(&f.sv);
 
-    wui_tk_rect2i track = part(&f, "scroll-track");
+    wui_tk_rect2i track = track_rect(&f);
     assert(track.y >= BAR_H && wui_tk_rect2i_end(track).y <= BAR_H + 300);
     const wui_tk_scene *s = paint(&f);
-    wui_tk_rect2i thumb = part(&f, "scroll-thumb");
+    wui_tk_rect2i thumb = thumb_rect(&f);
     assert(has_fill_op(s, thumb, 0xFF445566u));
     assert(pointer(&f, WUI_TK_POINTER_PRESS, center(thumb), 0, 0));
     assert(f.changes == 0 || (f.offset >= 99 && f.offset <= 101));
@@ -864,28 +853,20 @@ static void declined_press_reaches_parent_test(void) {
     struct fixture f;
     setup(&f, NULL, (wui_tk_vec2i){0}, wui_tk_vec2i_make(100, 200), 200);
     show_overlay_bar(&f);
-    wui_tk_vec2i on_track = center(part(&f, "scroll-track"));
+    wui_tk_vec2i on_track = center(track_rect(&f));
 
-    assert(pointer(&f, WUI_TK_POINTER_PRESS, on_track, 0, WUI_TK_UI_MOD_SHIFT));
+    assert(click(&f, on_track, 0, WUI_TK_UI_MOD_SHIFT));
     assert(f.content.presses == 1 && f.frame_presses == 0 && f.changes == 0);
-    pointer(&f, WUI_TK_POINTER_RELEASE, on_track, 0, WUI_TK_UI_MOD_SHIFT);
-
-    assert(pointer(&f, WUI_TK_POINTER_PRESS, on_track, 1, 0));
+    assert(click(&f, on_track, 1, 0));
     assert(f.content.presses == 2 && f.frame_presses == 0 && f.changes == 0);
-    pointer(&f, WUI_TK_POINTER_RELEASE, on_track, 1, 0);
-
-    assert(pointer(&f, WUI_TK_POINTER_PRESS, wui_tk_vec2i_make(10, 10), 0, 0));
+    assert(click(&f, wui_tk_vec2i_make(10, 10), 0, 0));
     assert(f.content.presses == 3 && f.frame_presses == 0);
-    pointer(&f, WUI_TK_POINTER_RELEASE, wui_tk_vec2i_make(10, 10), 0, 0);
-
-    assert(pointer(&f, WUI_TK_POINTER_PRESS, on_track, 0, 0));
+    assert(click(&f, on_track, 0, 0));
     assert(f.content.presses == 3 && f.changes == 1);
-    pointer(&f, WUI_TK_POINTER_RELEASE, on_track, 0, 0);
 
     f.content.handle_press = false;
-    assert(pointer(&f, WUI_TK_POINTER_PRESS, on_track, 0, WUI_TK_UI_MOD_SHIFT));
+    assert(click(&f, on_track, 0, WUI_TK_UI_MOD_SHIFT));
     assert(f.content.presses == 4 && f.frame_presses == 1);
-    pointer(&f, WUI_TK_POINTER_RELEASE, on_track, 0, WUI_TK_UI_MOD_SHIFT);
     teardown(&f);
 }
 
@@ -893,13 +874,12 @@ static void hidden_bar_takes_no_press_test(void) {
     struct fixture f;
     setup(&f, NULL, (wui_tk_vec2i){0}, wui_tk_vec2i_make(100, 200), 200);
     show_overlay_bar(&f);
-    wui_tk_vec2i on_track = center(part(&f, "scroll-track"));
+    wui_tk_vec2i on_track = center(track_rect(&f));
     wui_tk_scrollview_hide(&f.sv);
 
     assert(!wui_tk_scrollview_is_shown(&f.sv));
-    assert(pointer(&f, WUI_TK_POINTER_PRESS, on_track, 0, 0));
+    assert(click(&f, on_track, 0, 0));
     assert(f.content.presses == 1 && f.frame_presses == 0 && f.changes == 0);
-    pointer(&f, WUI_TK_POINTER_RELEASE, on_track, 0, 0);
 
     pointer(&f, WUI_TK_POINTER_MOTION, on_track, 0, 0);
     assert(wui_tk_scrollview_is_shown(&f.sv));
@@ -911,16 +891,14 @@ static void idle_bar_leaves_child_columns_test(void) {
     setup(&f, NULL, (wui_tk_vec2i){0}, wui_tk_vec2i_make(100, 200), 1000);
     wui_tk_scrollview_set_overlay(&f.sv, false);
     wui_tk_surface_prepare(&f.surface);
-    wui_tk_rect2i track = part(&f, "scroll-track");
-    assert(track.width == 8 && track.x == 92);
-    assert(f.content.widget.bounds.width == 92);
+    wui_tk_rect2i track = track_rect(&f);
+    assert(track.width == 8 && track.x == 92 && f.content.widget.bounds.width == 92);
 
     wui_tk_vec2i edge = wui_tk_vec2i_make(90, 10);
     pointer(&f, WUI_TK_POINTER_MOTION, edge, 0, 0);
-    assert(part(&f, "scroll-track").width == 8);
-    assert(pointer(&f, WUI_TK_POINTER_PRESS, edge, 0, 0));
+    assert(track_rect(&f).width == 8);
+    assert(click(&f, edge, 0, 0));
     assert(f.content.presses == 1 && f.changes == 0);
-    pointer(&f, WUI_TK_POINTER_RELEASE, edge, 0, 0);
     teardown(&f);
 }
 
@@ -928,22 +906,11 @@ static void bar_press_keeps_focus_test(void) {
     struct fixture f;
     setup(&f, NULL, (wui_tk_vec2i){0}, wui_tk_vec2i_make(100, 200), 1000);
     wui_tk_scrollview_flash(&f.sv);
-    struct probe_child other = {0};
-    probe_init(&other, wui_tk_vec2i_make(10, 10));
-    wui_tk_widget_set_focusable(&other.widget, true);
-    assert(wui_tk_widget_add_child(&f.root, &other.widget));
-    wui_tk_widget_set_placement(
-        &other.widget,
-        (wui_tk_placement){
-            .kind = WUI_TK_PLACE_AT,
-            .anchor = wui_tk_rect2i_make(400, 400, 0, 0),
-        });
-    wui_tk_widget_set_fixed_size(&other.widget, wui_tk_vec2i_make(10, 10));
-    wui_tk_surface_prepare(&f.surface);
-    wui_tk_surface_focus(&f.surface, &other.widget);
+    struct probe_child other;
+    add_focusable_sibling(&f, &other);
     assert(wui_tk_surface_focused(&f.surface) == &other.widget);
 
-    wui_tk_vec2i on_track = center(part(&f, "scroll-track"));
+    wui_tk_vec2i on_track = center(track_rect(&f));
     assert(pointer(&f, WUI_TK_POINTER_PRESS, on_track, 0, 0));
     assert(wui_tk_surface_focused(&f.surface) == &other.widget);
     int before = wui_tk_scrollview_offset(&f.sv);
@@ -953,21 +920,16 @@ static void bar_press_keeps_focus_test(void) {
     pointer(&f, WUI_TK_POINTER_RELEASE, wui_tk_vec2i_make(on_track.x, 190), 0, 0);
     assert(wui_tk_surface_focused(&f.surface) == &other.widget);
 
-    assert(pointer(&f, WUI_TK_POINTER_PRESS, wui_tk_vec2i_make(10, 10), 0, 0));
-    assert(f.content.presses == 1);
-    assert(wui_tk_surface_focused(&f.surface) == NULL);
-    pointer(&f, WUI_TK_POINTER_RELEASE, wui_tk_vec2i_make(10, 10), 0, 0);
+    assert(click(&f, wui_tk_vec2i_make(10, 10), 0, 0));
+    assert(f.content.presses == 1 && wui_tk_surface_focused(&f.surface) == NULL);
     teardown(&f);
 }
 
 static void bar_paints_after_content_test(void) {
     struct fixture f;
     setup(
-        &f,
-        ".scrollbar-thumb { background: #445566; }",
-        (wui_tk_vec2i){0},
-        wui_tk_vec2i_make(100, 200),
-        300);
+        &f, ".scrollbar-thumb { background: #445566; }",
+        (wui_tk_vec2i){0}, wui_tk_vec2i_make(100, 200), 300);
     wui_tk_scrollview_set_overlay(&f.sv, true);
     set_metrics(&f, 300, 30, 100);
     wui_tk_scrollview_flash(&f.sv);
@@ -975,9 +937,7 @@ static void bar_paints_after_content_test(void) {
     int content = fill_index(s, PROBE_COLOR);
     int thumb = fill_index(s, 0xFF445566u);
     assert(content >= 0 && thumb >= 0 && thumb > content);
-
-    assert(pointer(&f, WUI_TK_POINTER_PRESS, center(part(&f, "scroll-track")), 0, 0));
-    pointer(&f, WUI_TK_POINTER_RELEASE, center(part(&f, "scroll-track")), 0, 0);
+    assert(click(&f, center(track_rect(&f)), 0, 0));
     assert(f.content.presses == 0);
     teardown(&f);
 }
@@ -985,26 +945,13 @@ static void bar_paints_after_content_test(void) {
 static void blank_press_clears_focus_test(void) {
     struct fixture f;
     setup(&f, NULL, (wui_tk_vec2i){0}, wui_tk_vec2i_make(100, 200), 50);
-    struct probe_child other = {0};
-    probe_init(&other, wui_tk_vec2i_make(10, 10));
-    wui_tk_widget_set_focusable(&other.widget, true);
-    assert(wui_tk_widget_add_child(&f.root, &other.widget));
-    wui_tk_widget_set_placement(
-        &other.widget,
-        (wui_tk_placement){
-            .kind = WUI_TK_PLACE_AT,
-            .anchor = wui_tk_rect2i_make(400, 400, 0, 0),
-        });
-    wui_tk_widget_set_fixed_size(&other.widget, wui_tk_vec2i_make(10, 10));
-    wui_tk_surface_prepare(&f.surface);
-    wui_tk_surface_focus(&f.surface, &other.widget);
-
+    struct probe_child other;
+    add_focusable_sibling(&f, &other);
     wui_tk_vec2i blank = wui_tk_vec2i_make(10, 150);
     assert(!wui_tk_rect2i_contains(f.content.widget.bounds, blank));
     assert(wui_tk_rect2i_contains(f.sv.widget.bounds, blank));
-    pointer(&f, WUI_TK_POINTER_PRESS, blank, 0, 0);
+    click(&f, blank, 0, 0);
     assert(wui_tk_surface_focused(&f.surface) == NULL);
-    pointer(&f, WUI_TK_POINTER_RELEASE, blank, 0, 0);
     teardown(&f);
 }
 
@@ -1020,11 +967,11 @@ static void hover_shows_bar_when_child_consumes_motion_test(void) {
     pointer(&f, WUI_TK_POINTER_MOTION, on_track, 0, 0);
     assert(wui_tk_scrollview_is_shown(&f.sv));
     assert(f.content.motions == 1);
-    assert(part(&f, "scroll-track").width == 12);
+    assert(track_rect(&f).width == 12);
 
     pointer(&f, WUI_TK_POINTER_MOTION, wui_tk_vec2i_make(10, 10), 0, 0);
     assert(f.content.motions == 2);
-    assert(part(&f, "scroll-track").width == 8);
+    assert(track_rect(&f).width == 8);
     teardown(&f);
 }
 
@@ -1033,18 +980,18 @@ static void debug_track_reports_drawn_bar_test(void) {
     setup(&f, NULL, (wui_tk_vec2i){0}, wui_tk_vec2i_make(100, 200), 200);
     wui_tk_scrollview_set_overlay(&f.sv, true);
     set_metrics(&f, 300, 30, 0);
-    assert(wui_tk_rect2i_is_empty(part(&f, "scroll-track")));
+    assert(wui_tk_rect2i_is_empty(track_rect(&f)));
 
     wui_tk_scrollview_flash(&f.sv);
-    assert(part(&f, "scroll-track").width == 8);
-    assert(!wui_tk_rect2i_is_empty(part(&f, "scroll-thumb")));
+    assert(track_rect(&f).width == 8);
+    assert(!wui_tk_rect2i_is_empty(thumb_rect(&f)));
 
-    pointer(&f, WUI_TK_POINTER_MOTION, center(part(&f, "scroll-track")), 0, 0);
-    assert(part(&f, "scroll-track").width == 12);
+    pointer(&f, WUI_TK_POINTER_MOTION, center(track_rect(&f)), 0, 0);
+    assert(track_rect(&f).width == 12);
 
     wui_tk_scrollview_hide(&f.sv);
-    assert(wui_tk_rect2i_is_empty(part(&f, "scroll-track")));
-    assert(wui_tk_rect2i_is_empty(part(&f, "scroll-thumb")));
+    assert(wui_tk_rect2i_is_empty(track_rect(&f)));
+    assert(wui_tk_rect2i_is_empty(thumb_rect(&f)));
     teardown(&f);
 }
 
@@ -1122,8 +1069,8 @@ static void clear_metrics_returns_to_pixel_mode_test(void) {
     wui_tk_surface_prepare(&f.surface);
     assert(f.content.widget.bounds.y == -48);
 
-    wui_tk_rect2i thumb = part(&f, "scroll-thumb");
-    wui_tk_rect2i track = part(&f, "scroll-track");
+    wui_tk_rect2i thumb = thumb_rect(&f);
+    wui_tk_rect2i track = track_rect(&f);
     assert(pointer(&f, WUI_TK_POINTER_PRESS, center(thumb), 0, 0));
     assert(pointer(&f, WUI_TK_POINTER_MOTION, wui_tk_rect2i_end(track), 0, 0));
     assert(wui_tk_scrollview_offset(&f.sv) == max_offset(&f.sv));
@@ -1136,7 +1083,7 @@ static void hides_after_idle_test(void) {
     struct fixture f;
     setup(&f, NULL, (wui_tk_vec2i){0}, wui_tk_vec2i_make(100, 200), 200);
     show_overlay_bar(&f);
-    wui_tk_vec2i on_track = center(part(&f, "scroll-track"));
+    wui_tk_vec2i on_track = center(track_rect(&f));
     wui_tk_scrollview_hide(&f.sv);
 
     assert(!wui_tk_scrollview_is_shown(&f.sv));
@@ -1166,7 +1113,7 @@ static void overlay_gates_bar_test(void) {
     struct fixture f;
     setup(&f, NULL, (wui_tk_vec2i){0}, wui_tk_vec2i_make(100, 200), 1000);
     assert(!wui_tk_scrollview_is_shown(&f.sv));
-    assert(wui_tk_rect2i_is_empty(part(&f, "scroll-thumb")));
+    assert(wui_tk_rect2i_is_empty(thumb_rect(&f)));
     assert(bar_fills(paint(&f)) == 0);
 
     wui_tk_scrollview_flash(&f.sv);
@@ -1175,11 +1122,11 @@ static void overlay_gates_bar_test(void) {
 
     wui_tk_scrollview_set_overlay(&f.sv, false);
     assert(wui_tk_scrollview_is_shown(&f.sv));
-    assert(!wui_tk_rect2i_is_empty(part(&f, "scroll-thumb")));
+    assert(!wui_tk_rect2i_is_empty(thumb_rect(&f)));
 
     wui_tk_scrollview_set_overlay(&f.sv, true);
     assert(!wui_tk_scrollview_is_shown(&f.sv));
-    assert(wui_tk_rect2i_is_empty(part(&f, "scroll-thumb")));
+    assert(wui_tk_rect2i_is_empty(thumb_rect(&f)));
     teardown(&f);
 }
 
@@ -1200,7 +1147,7 @@ static void hide_ends_drag_test(void) {
     struct fixture f;
     setup(&f, NULL, (wui_tk_vec2i){0}, wui_tk_vec2i_make(100, 200), 200);
     show_overlay_bar(&f);
-    assert(pointer(&f, WUI_TK_POINTER_PRESS, center(part(&f, "scroll-thumb")), 0, 0));
+    assert(pointer(&f, WUI_TK_POINTER_PRESS, center(thumb_rect(&f)), 0, 0));
     wui_tk_scrollview_hide(&f.sv);
     int changes = f.changes;
     pointer(&f, WUI_TK_POINTER_MOTION, wui_tk_vec2i_make(10, 0), 0, 0);
@@ -1215,18 +1162,16 @@ static void set_scrollbar_off_test(void) {
     wui_tk_scrollview_set_overlay(&f.sv, false);
     wui_tk_surface_prepare(&f.surface);
     f.content.handle_press = false;
-    wui_tk_vec2i on_track = center(part(&f, "scroll-track"));
+    wui_tk_vec2i on_track = center(track_rect(&f));
 
     wui_tk_scrollview_set_scrollbar(&f.sv, false);
-    assert(!wui_tk_scrollview_is_shown(&f.sv));
-    assert(wui_tk_rect2i_is_empty(part(&f, "scroll-track")));
-    assert(pointer(&f, WUI_TK_POINTER_PRESS, on_track, 0, 0));
+    assert(!wui_tk_scrollview_is_shown(&f.sv) && wui_tk_rect2i_is_empty(track_rect(&f)));
+    assert(click(&f, on_track, 0, 0));
     assert(f.frame_presses == 1 && f.changes == 0);
-    pointer(&f, WUI_TK_POINTER_RELEASE, on_track, 0, 0);
 
     wui_tk_scrollview_set_scrollbar(&f.sv, true);
     assert(wui_tk_scrollview_is_shown(&f.sv));
-    assert(!wui_tk_rect2i_is_empty(part(&f, "scroll-track")));
+    assert(!wui_tk_rect2i_is_empty(track_rect(&f)));
     teardown(&f);
 }
 
@@ -1235,8 +1180,8 @@ static void pixel_drag_scrolls_child_test(void) {
     setup(&f, NULL, (wui_tk_vec2i){0}, wui_tk_vec2i_make(240, 200), 1000);
     wui_tk_scrollview_flash(&f.sv);
     assert(wui_tk_scrollview_is_shown(&f.sv));
-    wui_tk_rect2i thumb = part(&f, "scroll-thumb");
-    wui_tk_rect2i track = part(&f, "scroll-track");
+    wui_tk_rect2i thumb = thumb_rect(&f);
+    wui_tk_rect2i track = track_rect(&f);
     assert(!wui_tk_rect2i_is_empty(thumb) && !wui_tk_rect2i_is_empty(track));
 
     wui_tk_ui_event event = press_event(wui_tk_vec2i_make(thumb.x, thumb.y), 0);
@@ -1276,8 +1221,8 @@ static void part_sheet_drives_bar_test(void) {
         ".scrollbar { width: 3px; padding: 0; }"
         ".scrollbar-thumb { width: 3px; min-height: 90px; background: #778899; }")) == WUI_TK_OK);
 
-    wui_tk_rect2i track = part(&f, "scroll-track");
-    wui_tk_rect2i thumb = part(&f, "scroll-thumb");
+    wui_tk_rect2i track = track_rect(&f);
+    wui_tk_rect2i thumb = thumb_rect(&f);
     assert(track.width == 12 && track.x == 228);
     assert(thumb.width == 12 && thumb.height == 40);
     assert(f.content.widget.bounds.width == 228);
@@ -1287,8 +1232,8 @@ static void part_sheet_drives_bar_test(void) {
 
     wui_tk_surface_set_sheet(&f.surface, &narrow);
     wui_tk_surface_prepare(&f.surface);
-    track = part(&f, "scroll-track");
-    thumb = part(&f, "scroll-thumb");
+    track = track_rect(&f);
+    thumb = thumb_rect(&f);
     assert(track.width == 3 && track.x == 237);
     assert(thumb.width == 3 && thumb.height == 90);
     assert(f.content.widget.bounds.width == 237);
@@ -1314,17 +1259,16 @@ static void overlay_default_test(void) {
     struct fixture f;
     setup(&f, NULL, (wui_tk_vec2i){0}, wui_tk_vec2i_make(100, 200), 1000);
     assert(!wui_tk_scrollview_is_shown(&f.sv));
-    assert(wui_tk_rect2i_is_empty(part(&f, "scroll-track")));
+    assert(wui_tk_rect2i_is_empty(track_rect(&f)));
     assert(bar_fills(paint(&f)) == 0);
 
     wui_tk_vec2i on_track = wui_tk_vec2i_make(96, 50);
-    assert(pointer(&f, WUI_TK_POINTER_PRESS, on_track, 0, 0));
+    assert(click(&f, on_track, 0, 0));
     assert(f.content.presses == 1 && f.changes == 0);
-    pointer(&f, WUI_TK_POINTER_RELEASE, on_track, 0, 0);
 
     pointer(&f, WUI_TK_POINTER_MOTION, on_track, 0, 0);
     assert(wui_tk_scrollview_is_shown(&f.sv));
-    assert(!wui_tk_rect2i_is_empty(part(&f, "scroll-track")));
+    assert(!wui_tk_rect2i_is_empty(track_rect(&f)));
 
     pointer(&f, WUI_TK_POINTER_MOTION, wui_tk_vec2i_make(10, 10), 0, 0);
     run_to_hide(&f, 1000);
@@ -1338,11 +1282,11 @@ static void hover_widens_without_moving_child_test(void) {
     wui_tk_scrollview_flash(&f.sv);
     wui_tk_rect2i child = f.content.widget.bounds;
     assert(child.width == 100);
-    wui_tk_rect2i track = part(&f, "scroll-track");
+    wui_tk_rect2i track = track_rect(&f);
     assert(track.width == 8 && wui_tk_rect2i_end(track).x == 100);
 
     pointer(&f, WUI_TK_POINTER_MOTION, center(track), 0, 0);
-    track = part(&f, "scroll-track");
+    track = track_rect(&f);
     assert(track.width == 12 && wui_tk_rect2i_end(track).x == 100);
     assert(wui_tk_rect2i_eq(f.content.widget.bounds, child));
     teardown(&f);
@@ -1353,13 +1297,13 @@ static void track_hover_color_test(void) {
     setup(&f, NULL, (wui_tk_vec2i){0}, wui_tk_vec2i_make(100, 200), 1000);
     wui_tk_scrollview_flash(&f.sv);
     const wui_tk_scene *s = paint(&f);
-    assert(fill_color_at(s, part(&f, "scroll-track")) == 0);
-    assert(has_fill_op(s, part(&f, "scroll-thumb"), 0xFFA6ADC8u));
+    assert(fill_color_at(s, track_rect(&f)) == 0);
+    assert(has_fill_op(s, thumb_rect(&f), 0xFFA6ADC8u));
 
-    pointer(&f, WUI_TK_POINTER_MOTION, center(part(&f, "scroll-track")), 0, 0);
+    pointer(&f, WUI_TK_POINTER_MOTION, center(track_rect(&f)), 0, 0);
     s = paint(&f);
-    assert(fill_color_at(s, part(&f, "scroll-track")) == 0x26BAC2DEu);
-    assert(has_fill_op(s, part(&f, "scroll-thumb"), 0xFFBAC2DEu));
+    assert(fill_color_at(s, track_rect(&f)) == 0x26BAC2DEu);
+    assert(has_fill_op(s, thumb_rect(&f), 0xFFBAC2DEu));
     teardown(&f);
 }
 
@@ -1374,7 +1318,7 @@ static void wheel_flashes_bar_test(void) {
     assert(wui_tk_surface_dispatch(&f.surface, &down));
     assert(wui_tk_scrollview_offset(&f.sv) == 48);
     assert(wui_tk_scrollview_is_shown(&f.sv));
-    assert(!wui_tk_rect2i_is_empty(part(&f, "scroll-thumb")));
+    assert(!wui_tk_rect2i_is_empty(thumb_rect(&f)));
 
     wui_tk_scrollview_hide(&f.sv);
     wui_tk_widget_set_focusable(&f.content.widget, true);
@@ -1394,8 +1338,8 @@ static void wheel_flash_keeps_drag_test(void) {
     assert(wui_tk_surface_dispatch(&f.surface, &wheel));
     assert(wui_tk_scrollview_is_shown(&f.sv));
 
-    wui_tk_rect2i track = part(&f, "scroll-track");
-    assert(pointer(&f, WUI_TK_POINTER_PRESS, center(part(&f, "scroll-thumb")), 0, 0));
+    wui_tk_rect2i track = track_rect(&f);
+    assert(pointer(&f, WUI_TK_POINTER_PRESS, center(thumb_rect(&f)), 0, 0));
     assert(f.content.presses == 0);
     assert(pointer(&f, WUI_TK_POINTER_MOTION, wui_tk_rect2i_end(track), 0, 0));
     int bottom = max_offset(&f.sv);

@@ -36,6 +36,21 @@ static void key(wui_tk_surface *surface, wui_tk_ui_key key_code) {
     assert(wui_tk_surface_dispatch(surface, &event));
 }
 
+static bool send_text(wui_tk_surface *surface, const char *text) {
+    wui_tk_ui_event event = wui_tk_ui_event_text(text, strlen(text), 0);
+    return wui_tk_surface_dispatch(surface, &event);
+}
+
+static bool send_pointer(
+    wui_tk_surface *surface,
+    wui_tk_pointer_kind kind,
+    wui_tk_vec2i pos,
+    uint32_t button) {
+    wui_tk_ui_event event = wui_tk_ui_event_pointer(
+        (wui_tk_pointer_event){ .kind = kind, .pos = pos, .button = button }, 0);
+    return wui_tk_surface_dispatch(surface, &event);
+}
+
 static void lint(wui_tk_surface *surface, wui_tk_widget *root) {
     wui_tk_scene scene = {0};
     assert(wui_tk_surface_build_scene(surface, &scene) == WUI_TK_OK);
@@ -178,11 +193,8 @@ static void view_dropdown_outside_scroll_test(wui_tk_node_kind root_kind) {
     assert(item.y >= clip.y + clip.height);
     lint(&surface, view_root);
     wui_tk_vec2i pos = wui_tk_vec2i_make(item.x + item.width / 2, item.y + item.height / 2);
-    wui_tk_ui_event pointer = wui_tk_ui_event_pointer(
-        (wui_tk_pointer_event){ .kind = WUI_TK_POINTER_PRESS, .pos = pos }, 0);
-    assert(wui_tk_surface_dispatch(&surface, &pointer));
-    pointer.data.pointer.kind = WUI_TK_POINTER_RELEASE;
-    wui_tk_surface_dispatch(&surface, &pointer);
+    assert(send_pointer(&surface, WUI_TK_POINTER_PRESS, pos, 0));
+    send_pointer(&surface, WUI_TK_POINTER_RELEASE, pos, 0);
     assert(!strcmp(wui_tk_dropdown_value(dropdown), "second"));
     assert(changes.count == 1 && changes.index == 1);
     assert(!wui_tk_surface_has_modal(&surface));
@@ -370,8 +382,7 @@ int main(void) {
     assert(wui_tk_surface_has_modal(&surface));
     lint(&surface, &root);
 
-    wui_tk_ui_event text = wui_tk_ui_event_text("line", 4, 0);
-    assert(wui_tk_surface_dispatch(&surface, &text));
+    assert(send_text(&surface, "line"));
     wui_tk_ui_event repeat = wui_tk_ui_event_key((wui_tk_key_event){
         .key = WUI_TK_UI_KEY_ENTER, .action = WUI_TK_UI_KEY_REPEAT }, 0);
     assert(wui_tk_surface_dispatch(&surface, &repeat));
@@ -384,8 +395,7 @@ int main(void) {
     assert(wui_tk_surface_focused(&surface) == wui_tk_button_widget(&dropdown.button));
 
     assert(wui_tk_dropdown_open(&dropdown));
-    text = wui_tk_ui_event_text("no match", 8, 0);
-    assert(wui_tk_surface_dispatch(&surface, &text));
+    assert(send_text(&surface, "no match"));
     key(&surface, WUI_TK_UI_KEY_ENTER);
     assert(wui_tk_dropdown_is_open(&dropdown));
     key(&surface, WUI_TK_UI_KEY_ESCAPE);
@@ -393,30 +403,17 @@ int main(void) {
     assert(changes.count == 1);
 
     assert(wui_tk_dropdown_open(&dropdown));
-    text = wui_tk_ui_event_text("block", 5, 0);
-    assert(wui_tk_surface_dispatch(&surface, &text));
+    assert(send_text(&surface, "block"));
     wui_tk_ui_event modified = wui_tk_ui_event_key((wui_tk_key_event){
         .key = WUI_TK_UI_KEY_ENTER, .mods = WUI_TK_UI_MOD_SHIFT }, 0);
     assert(wui_tk_surface_dispatch(&surface, &modified));
     assert(changes.count == 2 && changes.index == 1 && changes.modifiers == WUI_TK_UI_MOD_SHIFT);
 
     assert(wui_tk_dropdown_open(&dropdown));
-    wui_tk_ui_event wheel = wui_tk_ui_event_pointer(
-        (wui_tk_pointer_event){
-            .kind = WUI_TK_POINTER_PRESS,
-            .pos = { .x = 470, .y = 350 },
-            .button = WUI_TK_POINTER_WHEEL_UP + 2,
-        },
-        0);
-    wui_tk_surface_dispatch(&surface, &wheel);
+    wui_tk_vec2i corner = { .x = 470, .y = 350 };
+    send_pointer(&surface, WUI_TK_POINTER_PRESS, corner, WUI_TK_POINTER_WHEEL_UP + 2);
     assert(wui_tk_dropdown_is_open(&dropdown));
-    wui_tk_ui_event outside = wui_tk_ui_event_pointer(
-        (wui_tk_pointer_event){
-            .kind = WUI_TK_POINTER_PRESS,
-            .pos = { .x = 470, .y = 350 },
-        },
-        0);
-    assert(wui_tk_surface_dispatch(&surface, &outside));
+    assert(send_pointer(&surface, WUI_TK_POINTER_PRESS, corner, 0));
     assert(!wui_tk_dropdown_is_open(&dropdown));
     lint(&surface, &root);
     assert(wui_tk_dropdown_open(&dropdown));

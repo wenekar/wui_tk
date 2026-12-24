@@ -1,5 +1,6 @@
 #include "../../src/ui/widgets_internal.h"
 
+#include "ui_test_helpers.h"
 #include "wui_tk/css.h"
 #include "wui_tk/ui.h"
 #include "wui_tk/view.h"
@@ -112,21 +113,11 @@ static void dispatch_key(
     wui_tk_surface *surface,
     wui_tk_ui_key key,
     uint32_t text) {
-    wui_tk_ui_event ev = wui_tk_ui_event_key((wui_tk_key_event){
-        .key = (uint32_t)key, .text = text,
-    }, 0u);
-    wui_tk_surface_dispatch(surface, &ev);
+    (void)ui_test_key_ex(surface, key, text, 0u);
 }
 
 static void click_at(wui_tk_surface *surface, wui_tk_vec2i pos) {
-    wui_tk_ui_event press = wui_tk_ui_event_pointer((wui_tk_pointer_event){
-        .kind = WUI_TK_POINTER_PRESS, .pos = pos, .button = 0u,
-    }, 0u);
-    wui_tk_ui_event release = wui_tk_ui_event_pointer((wui_tk_pointer_event){
-        .kind = WUI_TK_POINTER_RELEASE, .pos = pos, .button = 0u,
-    }, 1u);
-    wui_tk_surface_dispatch(surface, &press);
-    wui_tk_surface_dispatch(surface, &release);
+    ui_test_click(surface, pos);
 }
 
 static wui_tk_vec2i center(const wui_tk_widget *w) {
@@ -332,12 +323,7 @@ static void test_click_moves_keyboard_focus(void) {
 }
 
 static bool scene_has_color(const wui_tk_scene *scene, uint32_t color) {
-    for (uint32_t i = 0u; i < scene->op_count; i++) {
-        if (wui_tk_color_to_argb32(scene->ops[i].color0) == color) {
-            return true;
-        }
-    }
-    return false;
+    return ui_test_scene_has_color(scene, color);
 }
 
 static void test_input_surface_theme_and_scale(void) {

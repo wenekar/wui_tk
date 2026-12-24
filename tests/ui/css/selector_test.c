@@ -4,188 +4,157 @@
 
 #include "wui_tk/css.h"
 
-static void test_compound_beats_single_both_orders(void) {
-    wui_tk_css_sheet s1 = {0}, s2 = {0};
-    assert(wui_tk_css_parse(&s1, WUI_TK_LIT(
-        ".menu-item.disabled { color: #111111; }.menu-item { color: #222222; }")) == WUI_TK_OK);
-    assert(wui_tk_css_parse(&s2, WUI_TK_LIT(
-        ".menu-item { color: #222222; }.menu-item.disabled { color: #111111; }")) == WUI_TK_OK);
-    wui_tk_css_style st;
-    wui_tk_css_style_resolve(
-        &s1, WUI_TK_LIT("menu-item disabled"), ((wui_tk_str){0}), ((wui_tk_str){0}),
-        WUI_TK_CSS_PSEUDO_NONE, &st);
-    assert((st.has_flags & WUI_TK_CSS_HAS_TEXT_COLOR) &&
-           wui_tk_color_to_argb32(st.text_color) == 0xFF111111u);
-    wui_tk_css_style_resolve(
-        &s2, WUI_TK_LIT("menu-item disabled"), ((wui_tk_str){0}), ((wui_tk_str){0}),
-        WUI_TK_CSS_PSEUDO_NONE, &st);
-    assert((st.has_flags & WUI_TK_CSS_HAS_TEXT_COLOR) &&
-           wui_tk_color_to_argb32(st.text_color) == 0xFF111111u);
-    wui_tk_css_style_resolve(
-        &s2, WUI_TK_LIT("menu-item"), ((wui_tk_str){0}), ((wui_tk_str){0}),
-        WUI_TK_CSS_PSEUDO_NONE, &st);
-    assert(wui_tk_color_to_argb32(st.text_color) == 0xFF222222u);
-    wui_tk_css_sheet s3 = {0};
-    assert(wui_tk_css_parse(&s3, WUI_TK_LIT(
-        ".a { color: #111111; } .b { color: #333333; }")) == WUI_TK_OK);
-    wui_tk_css_style_resolve(
-        &s3, WUI_TK_LIT("a b"), ((wui_tk_str){0}), ((wui_tk_str){0}),
-        WUI_TK_CSS_PSEUDO_NONE, &st);
-    assert(wui_tk_color_to_argb32(st.text_color) == 0xFF333333u);
-    wui_tk_css_sheet_clear(&s3);
-    wui_tk_css_sheet_clear(&s2);
-    wui_tk_css_sheet_clear(&s1);
+static void parse_css(wui_tk_css_sheet *sheet, const char *css) {
+    *sheet = (wui_tk_css_sheet){0};
+    assert(wui_tk_css_parse(sheet, wui_tk_cstr(css)) == WUI_TK_OK);
 }
 
-static void test_disabled_checked_pseudo(void) {
-    wui_tk_css_sheet s = {0};
-    assert(wui_tk_css_parse(&s, WUI_TK_LIT(
-        ".item { color: #ffffff; }"
-        ".item:disabled { color: #555555; }"
-        ".item:checked { color: #00ff00; }")) == WUI_TK_OK);
-    wui_tk_css_style st;
-    wui_tk_css_style_resolve(&s, WUI_TK_LIT("item"), ((wui_tk_str){0}), ((wui_tk_str){0}), WUI_TK_CSS_PSEUDO_NONE, &st);
-    assert(wui_tk_color_to_argb32(st.text_color) == 0xFFFFFFFFu);
-    wui_tk_css_style_resolve(&s, WUI_TK_LIT("item"), ((wui_tk_str){0}), ((wui_tk_str){0}), WUI_TK_CSS_PSEUDO_DISABLED, &st);
-    assert(wui_tk_color_to_argb32(st.text_color) == 0xFF555555u);
-    wui_tk_css_style_resolve(&s, WUI_TK_LIT("item"), ((wui_tk_str){0}), ((wui_tk_str){0}), WUI_TK_CSS_PSEUDO_CHECKED, &st);
-    assert(wui_tk_color_to_argb32(st.text_color) == 0xFF00FF00u);
-    wui_tk_css_style_resolve(&s, WUI_TK_LIT("item"), ((wui_tk_str){0}), ((wui_tk_str){0}), WUI_TK_CSS_PSEUDO_HOVER, &st);
-    assert(wui_tk_color_to_argb32(st.text_color) == 0xFFFFFFFFu);
-    wui_tk_css_sheet_clear(&s);
-}
-
-static wui_tk_css_style resolve_with_ancestors(
+static wui_tk_css_style resolve_at(
     const wui_tk_css_sheet *sheet,
     const char *cls,
-    const char *id,
-    const char *tag,
     unsigned pseudo,
-    const char *const *ancestor_classes,
+    const wui_tk_css_element *ancestors,
     size_t ancestor_count) {
-    wui_tk_css_element element = {
-        .class_name = wui_tk_cstr(cls),
-        .id_name = wui_tk_cstr(id),
-        .tag_name = wui_tk_cstr(tag),
-    };
-    wui_tk_css_element ancestors[8] = {0};
-    assert(ancestor_count <= 8u);
-    for (size_t i = 0u; i < ancestor_count; i++) {
-        ancestors[i].class_name = wui_tk_cstr(ancestor_classes[i]);
-    }
+    const wui_tk_css_element element = { .class_name = wui_tk_cstr(cls) };
     wui_tk_css_style st;
     wui_tk_css_style_resolve_node(sheet, &element, pseudo, ancestors, ancestor_count, &st);
     return st;
 }
 
-static void test_descendant_selectors(void) {
-    wui_tk_css_sheet s = {0};
-    assert(wui_tk_css_parse(&s, WUI_TK_LIT(
-        ".menu-item { color: #aaaaaa; }"
-        ".context-menu .menu-item { color: #bbbbbb; }")) == WUI_TK_OK);
-    wui_tk_css_style st;
-    wui_tk_css_style_resolve(&s, WUI_TK_LIT("menu-item"), ((wui_tk_str){0}), ((wui_tk_str){0}), WUI_TK_CSS_PSEUDO_NONE, &st);
-    assert(wui_tk_color_to_argb32(st.text_color) == 0xFFAAAAAAu);
-    const char *const menu[] = { "context-menu" };
-    st = resolve_with_ancestors(&s, "menu-item", NULL, NULL, WUI_TK_CSS_PSEUDO_NONE, menu, 1u);
-    assert(wui_tk_color_to_argb32(st.text_color) == 0xFFBBBBBBu);
-    const char *const other[] = { "other-root" };
-    st = resolve_with_ancestors(&s, "menu-item", NULL, NULL, WUI_TK_CSS_PSEUDO_NONE, other, 1u);
-    assert(wui_tk_color_to_argb32(st.text_color) == 0xFFAAAAAAu);
+static wui_tk_css_style resolve_with_ancestors(
+    const wui_tk_css_sheet *sheet,
+    const char *cls,
+    const char *const *ancestor_classes,
+    size_t ancestor_count) {
+    wui_tk_css_element ancestors[8] = {0};
+    assert(ancestor_count <= 8u);
+    for (size_t i = 0u; i < ancestor_count; i++) {
+        ancestors[i].class_name = wui_tk_cstr(ancestor_classes[i]);
+    }
+    return resolve_at(sheet, cls, WUI_TK_CSS_PSEUDO_NONE, ancestors, ancestor_count);
+}
 
-    wui_tk_css_sheet s2 = {0};
-    assert(wui_tk_css_parse(&s2, WUI_TK_LIT(".c { width: 1px; } .a .b .c { width: 9px; }")) == WUI_TK_OK);
-    const char *const near_nested[] = { "a", "b" };
-    st = resolve_with_ancestors(&s2, "c", NULL, NULL, WUI_TK_CSS_PSEUDO_NONE, near_nested, 2u);
-    assert(st.width.val == 9.0f);
-    const char *const wrong_order[] = { "b", "a" };
-    st = resolve_with_ancestors(&s2, "c", NULL, NULL, WUI_TK_CSS_PSEUDO_NONE, wrong_order, 2u);
-    assert(st.width.val == 1.0f);
-    const char *const spaced[] = { "a", "x", "b" };
-    st = resolve_with_ancestors(&s2, "c", NULL, NULL, WUI_TK_CSS_PSEUDO_NONE, spaced, 3u);
-    assert(st.width.val == 9.0f);
-    wui_tk_css_sheet_clear(&s2);
+static void assert_text_color(const wui_tk_css_style *st, uint32_t argb) {
+    assert((st->has_flags & WUI_TK_CSS_HAS_TEXT_COLOR) &&
+           wui_tk_color_to_argb32(st->text_color) == argb);
+}
+
+static void test_compound_beats_single_both_orders(void) {
+    static const struct { const char *css, *cls; uint32_t argb; } cases[] = {
+        { ".menu-item.disabled { color: #111111; }.menu-item { color: #222222; }", "menu-item disabled", 0xFF111111u },
+        { ".menu-item { color: #222222; }.menu-item.disabled { color: #111111; }", "menu-item disabled", 0xFF111111u },
+        { ".menu-item { color: #222222; }.menu-item.disabled { color: #111111; }", "menu-item", 0xFF222222u },
+        { ".a { color: #111111; } .b { color: #333333; }", "a b", 0xFF333333u },
+    };
+    for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        wui_tk_css_sheet s;
+        parse_css(&s, cases[i].css);
+        wui_tk_css_style st = resolve_at(&s, cases[i].cls, WUI_TK_CSS_PSEUDO_NONE, NULL, 0u);
+        assert_text_color(&st, cases[i].argb);
+        wui_tk_css_sheet_clear(&s);
+    }
+}
+
+static void test_disabled_checked_pseudo(void) {
+    static const struct { unsigned pseudo; uint32_t argb; } cases[] = {
+        { WUI_TK_CSS_PSEUDO_NONE, 0xFFFFFFFFu }, { WUI_TK_CSS_PSEUDO_DISABLED, 0xFF555555u },
+        { WUI_TK_CSS_PSEUDO_CHECKED, 0xFF00FF00u }, { WUI_TK_CSS_PSEUDO_HOVER, 0xFFFFFFFFu },
+    };
+    wui_tk_css_sheet s;
+    parse_css(&s, ".item { color: #ffffff; }.item:disabled { color: #555555; }.item:checked { color: #00ff00; }");
+    for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        wui_tk_css_style st = resolve_at(&s, "item", cases[i].pseudo, NULL, 0u);
+        assert_text_color(&st, cases[i].argb);
+    }
+    wui_tk_css_sheet_clear(&s);
+}
+
+static void test_descendant_selectors(void) {
+    wui_tk_css_sheet s;
+    parse_css(&s, ".menu-item { color: #aaaaaa; }.context-menu .menu-item { color: #bbbbbb; }");
+    const char *const menu[] = { "context-menu" };
+    const char *const other[] = { "other-root" };
+    wui_tk_css_style st = resolve_at(&s, "menu-item", WUI_TK_CSS_PSEUDO_NONE, NULL, 0u);
+    assert_text_color(&st, 0xFFAAAAAAu);
+    st = resolve_with_ancestors(&s, "menu-item", menu, 1u);
+    assert_text_color(&st, 0xFFBBBBBBu);
+    st = resolve_with_ancestors(&s, "menu-item", other, 1u);
+    assert_text_color(&st, 0xFFAAAAAAu);
+    wui_tk_css_sheet_clear(&s);
+
+    parse_css(&s, ".c { width: 1px; } .a .b .c { width: 9px; }");
+    static const struct { const char *const chain[3]; size_t len; float width; } chains[] = {
+        { { "a", "b" }, 2u, 9.0f }, { { "b", "a" }, 2u, 1.0f }, { { "a", "x", "b" }, 3u, 9.0f },
+    };
+    for (size_t i = 0u; i < sizeof(chains) / sizeof(chains[0]); i++)
+        assert(resolve_with_ancestors(&s, "c", chains[i].chain, chains[i].len).width.val == chains[i].width);
     wui_tk_css_sheet_clear(&s);
 }
 
 static void test_ancestor_id_and_tag_match(void) {
-    wui_tk_css_sheet s = {0};
-    assert(wui_tk_css_parse(&s, WUI_TK_LIT(
-        ".x { color: #111111; }"
-        "#panel .x { color: #222222; }"
-        "row .x { color: #333333; }"
-        "#panel row .x { color: #444444; }")) == WUI_TK_OK);
-
-    wui_tk_css_element element = { .class_name = WUI_TK_LIT("x") };
-    wui_tk_css_style st;
+    wui_tk_css_sheet s;
+    parse_css(&s, ".x { color: #111111; }#panel .x { color: #222222; }"
+                  "row .x { color: #333333; }#panel row .x { color: #444444; }");
     const wui_tk_css_element panel = { .id_name = WUI_TK_LIT("panel") };
     const wui_tk_css_element row = { .tag_name = WUI_TK_LIT("row") };
-    const wui_tk_css_element both[] = { panel, row };
-    wui_tk_css_style_resolve_node(&s, &element, WUI_TK_CSS_PSEUDO_NONE, both, 2u, &st);
-    assert(wui_tk_color_to_argb32(st.text_color) == 0xFF444444u);
-    wui_tk_css_style_resolve_node(&s, &element, WUI_TK_CSS_PSEUDO_NONE, &panel, 1u, &st);
-    assert(wui_tk_color_to_argb32(st.text_color) == 0xFF222222u);
-    wui_tk_css_style_resolve_node(&s, &element, WUI_TK_CSS_PSEUDO_NONE, &row, 1u, &st);
-    assert(wui_tk_color_to_argb32(st.text_color) == 0xFF333333u);
     const wui_tk_css_element column = { .tag_name = WUI_TK_LIT("column") };
-    wui_tk_css_style_resolve_node(&s, &element, WUI_TK_CSS_PSEUDO_NONE, &column, 1u, &st);
-    assert(wui_tk_color_to_argb32(st.text_color) == 0xFF111111u);
-    wui_tk_css_style_resolve_node(&s, &element, WUI_TK_CSS_PSEUDO_NONE, NULL, 0u, &st);
-    assert(wui_tk_color_to_argb32(st.text_color) == 0xFF111111u);
+    const wui_tk_css_element both[] = { panel, row };
+    const struct { const wui_tk_css_element *anc; size_t n; uint32_t argb; } cases[] = {
+        { both, 2u, 0xFF444444u }, { &panel, 1u, 0xFF222222u }, { &row, 1u, 0xFF333333u },
+        { &column, 1u, 0xFF111111u }, { NULL, 0u, 0xFF111111u },
+    };
+    for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        wui_tk_css_style st = resolve_at(&s, "x", WUI_TK_CSS_PSEUDO_NONE, cases[i].anc, cases[i].n);
+        assert_text_color(&st, cases[i].argb);
+    }
     wui_tk_css_sheet_clear(&s);
 }
 
 static void test_deep_tree_matches_root_selector(void) {
-    wui_tk_css_sheet s = {0};
-    assert(wui_tk_css_parse(&s, WUI_TK_LIT(
-        "#root .leaf { width: 7px; } .mid .leaf { height: 3px; }")) == WUI_TK_OK);
+    wui_tk_css_sheet s;
+    parse_css(&s, "#root .leaf { width: 7px; } .mid .leaf { height: 3px; }");
 
     enum { DEPTH = 200 };
     static wui_tk_css_element ancestors[DEPTH];
     for (int i = 0; i < DEPTH; i++) {
         ancestors[i].class_name = WUI_TK_LIT("mid");
     }
-    ancestors[DEPTH - 1].class_name = ((wui_tk_str){0});
+    ancestors[DEPTH - 1].class_name = (wui_tk_str){0};
     ancestors[0].id_name = WUI_TK_LIT("root");
 
-    wui_tk_css_element leaf = { .class_name = WUI_TK_LIT("leaf") };
-    wui_tk_css_style st;
-    wui_tk_css_style_resolve_node(&s, &leaf, WUI_TK_CSS_PSEUDO_NONE, ancestors, DEPTH, &st);
+    wui_tk_css_style st = resolve_at(&s, "leaf", WUI_TK_CSS_PSEUDO_NONE, ancestors, DEPTH);
     assert(st.width.unit == WUI_TK_CSS_UNIT_PX && st.width.val == 7.0f);
     assert(st.height.unit == WUI_TK_CSS_UNIT_PX && st.height.val == 3.0f);
 
-    ancestors[0].id_name = ((wui_tk_str){0});
-    wui_tk_css_style_resolve_node(&s, &leaf, WUI_TK_CSS_PSEUDO_NONE, ancestors, DEPTH, &st);
+    ancestors[0].id_name = (wui_tk_str){0};
+    st = resolve_at(&s, "leaf", WUI_TK_CSS_PSEUDO_NONE, ancestors, DEPTH);
     assert(st.width.unit != WUI_TK_CSS_UNIT_PX);
     assert(st.height.unit == WUI_TK_CSS_UNIT_PX && st.height.val == 3.0f);
     wui_tk_css_sheet_clear(&s);
 }
 
 static void test_named_colors(void) {
-    wui_tk_css_sheet s = {0};
-    assert(wui_tk_css_parse(&s, WUI_TK_LIT(
+    wui_tk_css_sheet s;
+    parse_css(&s,
         ".a { background: transparent; color: white; border-color: grey; }"
-        ".b { background: darkgray; }")) == WUI_TK_OK);
-    wui_tk_css_style st;
-    wui_tk_css_style_resolve(&s, WUI_TK_LIT("a"), ((wui_tk_str){0}), ((wui_tk_str){0}), WUI_TK_CSS_PSEUDO_NONE, &st);
+        ".b { background: darkgray; }");
+    wui_tk_css_style st = resolve_at(&s, "a", WUI_TK_CSS_PSEUDO_NONE, NULL, 0u);
     assert((st.has_flags & WUI_TK_CSS_HAS_BG_COLOR) && wui_tk_color_to_argb32(st.bg_color) == 0x00000000u);
-    assert((st.has_flags & WUI_TK_CSS_HAS_TEXT_COLOR) && wui_tk_color_to_argb32(st.text_color) == 0xFFFFFFFFu);
+    assert_text_color(&st, 0xFFFFFFFFu);
     assert((st.has_flags & WUI_TK_CSS_HAS_BORDER_COLOR) && wui_tk_color_to_argb32(st.border_color) == 0xFF808080u);
-    wui_tk_css_style_resolve(&s, WUI_TK_LIT("b"), ((wui_tk_str){0}), ((wui_tk_str){0}), WUI_TK_CSS_PSEUDO_NONE, &st);
+    st = resolve_at(&s, "b", WUI_TK_CSS_PSEUDO_NONE, NULL, 0u);
     assert((st.has_flags & WUI_TK_CSS_HAS_BG_COLOR) && wui_tk_color_to_argb32(st.bg_color) == 0xFFA9A9A9u);
     wui_tk_css_sheet_clear(&s);
 }
 
 static void test_truncation_and_overflow_warn_but_survive(void) {
-    wui_tk_css_sheet s = {0};
-    assert(wui_tk_css_parse(&s, WUI_TK_LIT(
+    wui_tk_css_sheet s;
+    parse_css(&s,
         ".this-selector-name-is-way-too-long-to-fit { width: 10px; }"
         ".ok { a-property-name-that-is-far-too-long: 1px; unknown-prop: 2px;"
         " color: #123456789012345678901234567890123456789012345678901234567890;"
-        " width: 7px; }")) == WUI_TK_OK);
-    wui_tk_css_style st;
-    wui_tk_css_style_resolve(&s, WUI_TK_LIT("ok"), ((wui_tk_str){0}), ((wui_tk_str){0}), WUI_TK_CSS_PSEUDO_NONE, &st);
-    assert(st.width.val == 7.0f);
+        " width: 7px; }");
+    assert(resolve_at(&s, "ok", WUI_TK_CSS_PSEUDO_NONE, NULL, 0u).width.val == 7.0f);
 
     enum { RULES = 1000 };
     static char buf[RULES * 32];
@@ -197,8 +166,7 @@ static void test_truncation_and_overflow_warn_but_survive(void) {
     }
     wui_tk_css_sheet big = {0};
     assert(wui_tk_css_parse(&big, wui_tk_str_from(buf, pos)) == WUI_TK_OK);
-    wui_tk_css_style_resolve(&big, WUI_TK_LIT("r0999"), ((wui_tk_str){0}), ((wui_tk_str){0}), WUI_TK_CSS_PSEUDO_NONE, &st);
-    assert(st.width.val == 999.0f);
+    assert(resolve_at(&big, "r0999", WUI_TK_CSS_PSEUDO_NONE, NULL, 0u).width.val == 999.0f);
 
     char sel[256];
     memset(sel, 'x', sizeof(sel));
@@ -208,50 +176,49 @@ static void test_truncation_and_overflow_warn_but_survive(void) {
     int rlen = snprintf(rule, sizeof(rule), "%s { width: 3px; }", sel);
     assert(rlen > 0);
     assert(wui_tk_css_parse(&big, wui_tk_str_from(rule, (size_t)rlen)) == WUI_TK_OK);
-    wui_tk_css_style_resolve(&big, wui_tk_cstr(sel + 1), ((wui_tk_str){0}), ((wui_tk_str){0}), WUI_TK_CSS_PSEUDO_NONE, &st);
-    assert(st.width.val == 3.0f);
+    assert(resolve_at(&big, sel + 1, WUI_TK_CSS_PSEUDO_NONE, NULL, 0u).width.val == 3.0f);
     wui_tk_css_sheet_clear(&big);
     wui_tk_css_sheet_clear(&s);
 }
 
+static void assert_pseudo_widths(
+    const char *css,
+    const char *cls,
+    const unsigned *states,
+    size_t count) {
+    wui_tk_css_sheet sheet;
+    parse_css(&sheet, css);
+    for (size_t i = 0u; i < count; i++) {
+        wui_tk_css_style st = resolve_at(&sheet, cls, states[i], NULL, 0u);
+        assert(st.width.val == (float)(i + 1u));
+    }
+    wui_tk_css_sheet_clear(&sheet);
+}
+
 static void test_combined_radio_states(void) {
-    wui_tk_css_sheet sheet = {0};
-    assert(wui_tk_css_parse(&sheet, WUI_TK_LIT(
-        ".radio { width: 1px; } .radio:hover { width: 2px; } "
-        ".radio:checked { width: 3px; } .radio:checked:hover { width: 4px; } "
-        ".radio:active { width: 5px; }")) == WUI_TK_OK);
-    const unsigned states[] = {
+    static const unsigned states[] = {
         WUI_TK_CSS_PSEUDO_NONE,
         WUI_TK_CSS_PSEUDO_HOVER,
         WUI_TK_CSS_PSEUDO_CHECKED,
         WUI_TK_CSS_PSEUDO_CHECKED | WUI_TK_CSS_PSEUDO_HOVER,
         WUI_TK_CSS_PSEUDO_CHECKED | WUI_TK_CSS_PSEUDO_HOVER | WUI_TK_CSS_PSEUDO_ACTIVE,
     };
-    for (size_t i = 0; i < sizeof(states) / sizeof(states[0]); ++i) {
-        wui_tk_css_style style;
-        wui_tk_css_style_resolve(&sheet, WUI_TK_LIT("radio"), (wui_tk_str){0},
-            (wui_tk_str){0}, states[i], &style);
-        assert(style.width.val == (float)(i + 1));
-    }
-    wui_tk_css_sheet_clear(&sheet);
+    assert_pseudo_widths(
+        ".radio { width: 1px; } .radio:hover { width: 2px; } "
+        ".radio:checked { width: 3px; } .radio:checked:hover { width: 4px; } "
+        ".radio:active { width: 5px; }",
+        "radio", states, sizeof(states) / sizeof(states[0]));
 }
 
 static void test_focus_visible_pseudo(void) {
-    wui_tk_css_sheet sheet = {0};
-    assert(wui_tk_css_parse(&sheet, WUI_TK_LIT(
-        ".x { width: 1px; } .x:focus { width: 2px; } .x:focus-visible { width: 3px; }")) == WUI_TK_OK);
-    const unsigned states[] = {
+    static const unsigned states[] = {
         WUI_TK_CSS_PSEUDO_NONE,
         WUI_TK_CSS_PSEUDO_FOCUS,
         WUI_TK_CSS_PSEUDO_FOCUS | WUI_TK_CSS_PSEUDO_FOCUS_VISIBLE,
     };
-    for (size_t i = 0; i < sizeof(states) / sizeof(states[0]); ++i) {
-        wui_tk_css_style style;
-        wui_tk_css_style_resolve(&sheet, WUI_TK_LIT("x"), (wui_tk_str){0},
-            (wui_tk_str){0}, states[i], &style);
-        assert(style.width.val == (float)(i + 1));
-    }
-    wui_tk_css_sheet_clear(&sheet);
+    assert_pseudo_widths(
+        ".x { width: 1px; } .x:focus { width: 2px; } .x:focus-visible { width: 3px; }",
+        "x", states, sizeof(states) / sizeof(states[0]));
 }
 
 static void test_palette_button_states(void) {

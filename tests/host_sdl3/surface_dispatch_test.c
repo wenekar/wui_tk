@@ -85,6 +85,32 @@ static bool on_event_probe(
     return false;
 }
 
+static void click_left(wui_tk_host_sdl3_surface_state *state, wui_tk_surface *surface,
+                       float x, float y, uint8_t clicks) {
+    SDL_Event ev = { .button = {
+        .type = SDL_EVENT_MOUSE_BUTTON_DOWN, .button = SDL_BUTTON_LEFT,
+        .clicks = clicks, .x = x, .y = y,
+    } };
+    assert(wui_tk_host_sdl3_dispatch_surface_event(state, surface, &ev));
+    ev.type = SDL_EVENT_MOUSE_BUTTON_UP;
+    assert(wui_tk_host_sdl3_dispatch_surface_event(state, surface, &ev));
+}
+
+static void dispatch_wheel(wui_tk_host_sdl3_surface_state *state, wui_tk_surface *surface,
+                           float x, float y, float mx, float my, SDL_MouseWheelDirection dir) {
+    SDL_Event ev = { .wheel = {
+        .type = SDL_EVENT_MOUSE_WHEEL, .x = x, .y = y,
+        .mouse_x = mx, .mouse_y = my, .direction = dir,
+    } };
+    assert(wui_tk_host_sdl3_dispatch_surface_event(state, surface, &ev));
+}
+
+static void dispatch_keydown(wui_tk_host_sdl3_surface_state *state, wui_tk_surface *surface,
+                             SDL_Keycode key, SDL_Keymod mod) {
+    SDL_Event ev = { .key = { .type = SDL_EVENT_KEY_DOWN, .key = key, .mod = mod } };
+    assert(wui_tk_host_sdl3_dispatch_surface_event(state, surface, &ev));
+}
+
 static void test_null_and_unmapped_events(void) {
     wui_tk_surface_host zero_host = wui_tk_host_sdl3_surface_host(NULL, NULL);
     assert(zero_host.copy_text == NULL && zero_host.paste_text == NULL);
@@ -149,59 +175,32 @@ static void test_pointer_dpr_clicks_and_modifiers(void) {
 
     /* Button is 200x80 physical px (100x40 logical at 2x DPR). Motion at logical (50, 20)
      * lands at physical (100, 40) inside the button and sets :hover. */
-    SDL_Event ev;
-    memset(&ev, 0, sizeof(ev));
-    ev.type = SDL_EVENT_MOUSE_MOTION;
-    ev.motion.x = 50.0f;
-    ev.motion.y = 20.0f;
+    SDL_Event ev = { .motion = { .type = SDL_EVENT_MOUSE_MOTION, .x = 50.0f, .y = 20.0f } };
     assert(wui_tk_host_sdl3_dispatch_surface_event(&state, &surface, &ev));
     assert((wui_tk_widget_style_pseudo(wui_tk_button_widget(btn)) & WUI_TK_CSS_PSEUDO_HOVER) != 0u);
 
     /* Mouse leave clears hover. */
-    memset(&ev, 0, sizeof(ev));
-    ev.type = SDL_EVENT_WINDOW_MOUSE_LEAVE;
+    ev = (SDL_Event){ .type = SDL_EVENT_WINDOW_MOUSE_LEAVE };
     assert(wui_tk_host_sdl3_dispatch_surface_event(&state, &surface, &ev));
     assert((wui_tk_widget_style_pseudo(wui_tk_button_widget(btn)) & WUI_TK_CSS_PSEUDO_HOVER) == 0u);
 
-    /* Shift+click delivers WUI_TK_UI_MOD_SHIFT in the dispatched wui_tk_action. */
+    /* Shift+click delivers WUI_TK_UI_MOD_SHIFT; Alt+click delivers WUI_TK_UI_MOD_ALT. */
     SDL_SetModState(SDL_KMOD_LSHIFT);
-    memset(&ev, 0, sizeof(ev));
-    ev.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
-    ev.button.button = SDL_BUTTON_LEFT;
-    ev.button.clicks = 1;
-    ev.button.x = 50.0f;
-    ev.button.y = 20.0f;
-    assert(wui_tk_host_sdl3_dispatch_surface_event(&state, &surface, &ev));
-    ev.type = SDL_EVENT_MOUSE_BUTTON_UP;
-    assert(wui_tk_host_sdl3_dispatch_surface_event(&state, &surface, &ev));
+    click_left(&state, &surface, 50.0f, 20.0f, 1u);
     assert(probe.count == 1 && probe.last_kind == WUI_TK_ACTION_ACTIVATE);
     assert(probe.last_id == 7 && probe.last_modifiers == WUI_TK_UI_MOD_SHIFT);
 
-    /* Alt+click delivers WUI_TK_UI_MOD_ALT. */
     SDL_SetModState(SDL_KMOD_LALT);
-    ev.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
-    assert(wui_tk_host_sdl3_dispatch_surface_event(&state, &surface, &ev));
-    ev.type = SDL_EVENT_MOUSE_BUTTON_UP;
-    assert(wui_tk_host_sdl3_dispatch_surface_event(&state, &surface, &ev));
+    click_left(&state, &surface, 50.0f, 20.0f, 1u);
     assert(probe.count == 2 && probe.last_modifiers == WUI_TK_UI_MOD_ALT);
 
     /* Double-click (clicks 1 then clicks 2) on the input selects the word under the pointer. */
     SDL_SetModState(SDL_KMOD_NONE);
     wui_tk_rect2i ib = wui_tk_widget_bounds(wui_tk_input_widget(in));
-    memset(&ev, 0, sizeof(ev));
-    ev.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
-    ev.button.button = SDL_BUTTON_LEFT;
-    ev.button.clicks = 1;
-    ev.button.x = (float)(ib.x + wui_tk_input_text_inset(in) + 24) / 2.0f;
-    ev.button.y = (float)(ib.y + ib.height / 2) / 2.0f;
-    assert(wui_tk_host_sdl3_dispatch_surface_event(&state, &surface, &ev));
-    ev.type = SDL_EVENT_MOUSE_BUTTON_UP;
-    assert(wui_tk_host_sdl3_dispatch_surface_event(&state, &surface, &ev));
-    ev.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
-    ev.button.clicks = 2;
-    assert(wui_tk_host_sdl3_dispatch_surface_event(&state, &surface, &ev));
-    ev.type = SDL_EVENT_MOUSE_BUTTON_UP;
-    assert(wui_tk_host_sdl3_dispatch_surface_event(&state, &surface, &ev));
+    float ix = (float)(ib.x + wui_tk_input_text_inset(in) + 24) / 2.0f;
+    float iy = (float)(ib.y + ib.height / 2) / 2.0f;
+    click_left(&state, &surface, ix, iy, 1u);
+    click_left(&state, &surface, ix, iy, 2u);
     size_t sel_s = 0u, sel_e = 0u;
     assert(wui_tk_input_selection(in, &sel_s, &sel_e) && sel_s == 0u && sel_e == 5u);
 
@@ -237,37 +236,16 @@ static void test_mouse_wheel_scrolling(void) {
     wui_tk_surface_resize(&surface, wui_tk_vec2i_make(200, 120));
     wui_tk_surface_prepare(&surface);
 
-    /* Scroll down (negative y in SDL3). */
-    SDL_Event ev;
-    memset(&ev, 0, sizeof(ev));
-    ev.type = SDL_EVENT_MOUSE_WHEEL;
-    ev.wheel.y = -2.0f;
-    ev.wheel.mouse_x = 40.0f;
-    ev.wheel.mouse_y = 30.0f;
-    assert(wui_tk_host_sdl3_dispatch_surface_event(&state, &surface, &ev));
+    /* Scroll down (negative y in SDL3), right (positive x), and flipped up. */
+    dispatch_wheel(&state, &surface, 0.0f, -2.0f, 40.0f, 30.0f, SDL_MOUSEWHEEL_NORMAL);
     wui_tk_vec2i off1 = wui_tk_widget_scroll_offset(scroller);
     assert(off1.y > 0 && probe.last_kind == WUI_TK_ACTION_SCROLL);
 
-    /* Scroll right (positive x in SDL3). */
-    memset(&ev, 0, sizeof(ev));
-    ev.type = SDL_EVENT_MOUSE_WHEEL;
-    ev.wheel.x = 2.0f;
-    ev.wheel.mouse_x = 40.0f;
-    ev.wheel.mouse_y = 30.0f;
-    assert(wui_tk_host_sdl3_dispatch_surface_event(&state, &surface, &ev));
-    wui_tk_vec2i off2 = wui_tk_widget_scroll_offset(scroller);
-    assert(off2.x > 0);
+    dispatch_wheel(&state, &surface, 2.0f, 0.0f, 40.0f, 30.0f, SDL_MOUSEWHEEL_NORMAL);
+    assert(wui_tk_widget_scroll_offset(scroller).x > 0);
 
-    /* Flipped vertical wheel with negative y scrolls back up. */
-    memset(&ev, 0, sizeof(ev));
-    ev.type = SDL_EVENT_MOUSE_WHEEL;
-    ev.wheel.y = -2.0f;
-    ev.wheel.direction = SDL_MOUSEWHEEL_FLIPPED;
-    ev.wheel.mouse_x = 40.0f;
-    ev.wheel.mouse_y = 30.0f;
-    assert(wui_tk_host_sdl3_dispatch_surface_event(&state, &surface, &ev));
-    wui_tk_vec2i off3 = wui_tk_widget_scroll_offset(scroller);
-    assert(off3.y < off1.y);
+    dispatch_wheel(&state, &surface, 0.0f, -2.0f, 40.0f, 30.0f, SDL_MOUSEWHEEL_FLIPPED);
+    assert(wui_tk_widget_scroll_offset(scroller).y < off1.y);
 
     wui_tk_surface_destroy(&surface);
     wui_tk_widget_destroy(scroller);
@@ -312,14 +290,7 @@ static void test_mouse_wheel_diagonal_and_nan(void) {
 
     /* Diagonal wheel emits one vertical event (scroll_x == 0) and one horizontal event
      * (scroll_y == 0) without duplicating both axes on each event. */
-    SDL_Event ev;
-    memset(&ev, 0, sizeof(ev));
-    ev.type = SDL_EVENT_MOUSE_WHEEL;
-    ev.wheel.x = 2.5f;
-    ev.wheel.y = -3.0f;
-    ev.wheel.mouse_x = 50.0f;
-    ev.wheel.mouse_y = 40.0f;
-    assert(wui_tk_host_sdl3_dispatch_surface_event(&state, &surface, &ev));
+    dispatch_wheel(&state, &surface, 2.5f, -3.0f, 50.0f, 40.0f, SDL_MOUSEWHEEL_NORMAL);
     assert(cap.count == 2);
     assert(cap.events[0].button == (uint32_t)WUI_TK_POINTER_WHEEL_DOWN);
     assert(cap.events[0].scroll_x == 0.0f && fabsf(cap.events[0].scroll_y - (-3.0f)) < 1e-6f);
@@ -328,18 +299,10 @@ static void test_mouse_wheel_diagonal_and_nan(void) {
 
     /* NaN deltas are ignored per axis without dispatching bogus wheel events. */
     cap.count = 0;
-    memset(&ev, 0, sizeof(ev));
-    ev.type = SDL_EVENT_MOUSE_WHEEL;
-    ev.wheel.x = NAN;
-    ev.wheel.y = NAN;
-    ev.wheel.mouse_x = 50.0f;
-    ev.wheel.mouse_y = 40.0f;
-    assert(wui_tk_host_sdl3_dispatch_surface_event(&state, &surface, &ev));
+    dispatch_wheel(&state, &surface, NAN, NAN, 50.0f, 40.0f, SDL_MOUSEWHEEL_NORMAL);
     assert(cap.count == 0);
 
-    ev.wheel.x = NAN;
-    ev.wheel.y = 1.5f;
-    assert(wui_tk_host_sdl3_dispatch_surface_event(&state, &surface, &ev));
+    dispatch_wheel(&state, &surface, NAN, 1.5f, 50.0f, 40.0f, SDL_MOUSEWHEEL_NORMAL);
     assert(cap.count == 1);
     assert(cap.events[0].button == (uint32_t)WUI_TK_POINTER_WHEEL_UP);
     assert(cap.events[0].scroll_x == 0.0f && fabsf(cap.events[0].scroll_y - 1.5f) < 1e-6f);
@@ -367,16 +330,10 @@ static void test_keyboard_keypad_deferred_text_and_ime(void) {
 
     /* Keydown while IME text input is active marks text_deferred = 1 so the input waits
      * for SDL_EVENT_TEXT_INPUT instead of double-inserting the character. */
-    SDL_Event ev;
-    memset(&ev, 0, sizeof(ev));
-    ev.type = SDL_EVENT_KEY_DOWN;
-    ev.key.key = SDLK_A;
-    assert(wui_tk_host_sdl3_dispatch_surface_event(&state, &surface, &ev));
+    dispatch_keydown(&state, &surface, SDLK_A, SDL_KMOD_NONE);
     assert(strcmp(wui_tk_input_text(in), "") == 0);
 
-    memset(&ev, 0, sizeof(ev));
-    ev.type = SDL_EVENT_TEXT_INPUT;
-    ev.text.text = "a";
+    SDL_Event ev = { .text = { .type = SDL_EVENT_TEXT_INPUT, .text = "a" } };
     assert(wui_tk_host_sdl3_dispatch_surface_event(&state, &surface, &ev));
     assert(strcmp(wui_tk_input_text(in), "a") == 0);
 
@@ -394,36 +351,29 @@ static void test_keyboard_keypad_deferred_text_and_ime(void) {
     wui_tk_surface_focus(&surface, &custom);
 
     /* Keypad operators and digits. */
-    memset(&ev, 0, sizeof(ev));
-    ev.type = SDL_EVENT_KEY_DOWN;
-    ev.key.key = SDLK_KP_PLUS;
-    assert(wui_tk_host_sdl3_dispatch_surface_event(&state, &surface, &ev));
-    assert(ep.last_key == WUI_TK_UI_KEY_CHAR && ep.last_key_text == '+');
-    assert(ep.last_text_deferred == 0u);
-
-    ev.key.key = SDLK_KP_MINUS;
-    assert(wui_tk_host_sdl3_dispatch_surface_event(&state, &surface, &ev));
-    assert(ep.last_key == WUI_TK_UI_KEY_CHAR && ep.last_key_text == '-');
-
-    ev.key.key = SDLK_KP_0;
-    assert(wui_tk_host_sdl3_dispatch_surface_event(&state, &surface, &ev));
-    assert(ep.last_key == WUI_TK_UI_KEY_CHAR && ep.last_key_text == '0');
-
-    ev.key.key = SDLK_KP_5;
-    ev.key.mod = SDL_KMOD_NUM;
-    assert(wui_tk_host_sdl3_dispatch_surface_event(&state, &surface, &ev));
-    assert(ep.last_key == WUI_TK_UI_KEY_CHAR && ep.last_key_text == '5');
-
-    ev.key.mod = SDL_KMOD_NONE;
-    assert(wui_tk_host_sdl3_dispatch_surface_event(&state, &surface, &ev));
-    assert(ep.last_key == WUI_TK_UI_KEY_NONE && ep.last_key_text == 0u);
+    static const struct {
+        SDL_Keycode key;
+        SDL_Keymod mod;
+        uint8_t want_key;
+        uint32_t want_text;
+    } keypad_cases[] = {
+        { SDLK_KP_PLUS, SDL_KMOD_NONE, WUI_TK_UI_KEY_CHAR, '+' },
+        { SDLK_KP_MINUS, SDL_KMOD_NONE, WUI_TK_UI_KEY_CHAR, '-' },
+        { SDLK_KP_0, SDL_KMOD_NONE, WUI_TK_UI_KEY_CHAR, '0' },
+        { SDLK_KP_5, SDL_KMOD_NUM, WUI_TK_UI_KEY_CHAR, '5' },
+        { SDLK_KP_5, SDL_KMOD_NONE, WUI_TK_UI_KEY_NONE, 0u },
+    };
+    for (size_t i = 0u; i < sizeof(keypad_cases) / sizeof(keypad_cases[0]); i++) {
+        dispatch_keydown(&state, &surface, keypad_cases[i].key, keypad_cases[i].mod);
+        assert(ep.last_key == keypad_cases[i].want_key);
+        assert(ep.last_key_text == keypad_cases[i].want_text);
+        assert(ep.last_text_deferred == 0u);
+    }
 
     /* IME composition converts UTF-8 character offsets to byte offsets ("café": 4 chars, 5 bytes). */
-    memset(&ev, 0, sizeof(ev));
-    ev.type = SDL_EVENT_TEXT_EDITING;
-    ev.edit.text = "caf\xC3\xA9";
-    ev.edit.start = 3;
-    ev.edit.length = 1;
+    ev = (SDL_Event){ .edit = {
+        .type = SDL_EVENT_TEXT_EDITING, .text = "caf\xC3\xA9", .start = 3, .length = 1,
+    } };
     assert(wui_tk_host_sdl3_dispatch_surface_event(&state, &surface, &ev));
     assert(ep.composition_count == 1);
     assert(ep.comp_len == 5u && ep.comp_begin == 3 && ep.comp_end == 5);
@@ -446,34 +396,25 @@ static void test_window_focus_resize_scale_and_file_drop(void) {
     assert(wui_tk_surface_set_root(&surface, &root));
 
     /* Window resize scales logical size by DPR when window is NULL. */
-    SDL_Event ev;
-    memset(&ev, 0, sizeof(ev));
-    ev.type = SDL_EVENT_WINDOW_RESIZED;
-    ev.window.data1 = 400;
-    ev.window.data2 = 300;
+    SDL_Event ev = { .window = { .type = SDL_EVENT_WINDOW_RESIZED, .data1 = 400, .data2 = 300 } };
     assert(wui_tk_host_sdl3_dispatch_surface_event(&state, &surface, &ev));
     wui_tk_vec2i vp = wui_tk_surface_viewport(&surface);
     assert(vp.x == 800 && vp.y == 600);
 
     /* Pixel size change applies physical pixels directly. */
-    memset(&ev, 0, sizeof(ev));
-    ev.type = SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED;
-    ev.window.data1 = 640;
-    ev.window.data2 = 480;
+    ev = (SDL_Event){ .window = { .type = SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED, .data1 = 640, .data2 = 480 } };
     assert(wui_tk_host_sdl3_dispatch_surface_event(&state, &surface, &ev));
     vp = wui_tk_surface_viewport(&surface);
     assert(vp.x == 640 && vp.y == 480);
 
     /* Display scale change updates surface DPI scale. */
     state.dpr = 1.5f;
-    memset(&ev, 0, sizeof(ev));
-    ev.type = SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED;
+    ev = (SDL_Event){ .type = SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED };
     assert(wui_tk_host_sdl3_dispatch_surface_event(&state, &surface, &ev));
     assert(fabsf(wui_tk_surface_scale(&surface).dpi_scale - 1.5f) < 1e-5f);
 
     /* Window focus gained and lost. */
-    memset(&ev, 0, sizeof(ev));
-    ev.type = SDL_EVENT_WINDOW_FOCUS_GAINED;
+    ev = (SDL_Event){ .type = SDL_EVENT_WINDOW_FOCUS_GAINED };
     assert(wui_tk_host_sdl3_dispatch_surface_event(&state, &surface, &ev));
     assert(ep.window_focus_count == 1 && ep.last_window_focused == 1u);
 
@@ -482,11 +423,9 @@ static void test_window_focus_resize_scale_and_file_drop(void) {
     assert(ep.window_focus_count == 2 && ep.last_window_focused == 0u);
 
     /* File drop scales logical coordinates by DPR and delivers WUI_TK_EVENT_DROP_FILES. */
-    memset(&ev, 0, sizeof(ev));
-    ev.type = SDL_EVENT_DROP_FILE;
-    ev.drop.data = "/media/clip.mp4";
-    ev.drop.x = 100.0f;
-    ev.drop.y = 80.0f;
+    ev = (SDL_Event){ .drop = {
+        .type = SDL_EVENT_DROP_FILE, .data = "/media/clip.mp4", .x = 100.0f, .y = 80.0f,
+    } };
     assert(wui_tk_host_sdl3_dispatch_surface_event(&state, &surface, &ev));
     assert(ep.drop_count == 1 && strcmp(ep.drop_path, "/media/clip.mp4") == 0);
 

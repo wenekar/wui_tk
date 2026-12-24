@@ -49,6 +49,19 @@ static void fill_all(const struct yasl_cpu_frame *cf, uint32_t argb)
     fill_rect(cf, 0, 0, cf->pixel_width, cf->pixel_height, argb);
 }
 
+struct color_rect {
+    int x, y, w, h;
+    uint32_t color;
+};
+
+static void paint_scene(const struct yasl_cpu_frame *cf, uint32_t bg,
+                        const struct color_rect *rects, size_t count)
+{
+    fill_all(cf, bg);
+    for (size_t i = 0; i < count; i++)
+        fill_rect(cf, rects[i].x, rects[i].y, rects[i].w, rects[i].h, rects[i].color);
+}
+
 static void acquire_retry(yasl_surface *s, struct yasl_cpu_frame *cf)
 {
     int rc = yasl_cpu_acquire(s, cf);
@@ -193,7 +206,7 @@ int main(void)
         XSetWindowBackground(dpy, win, 0);
         XClearArea(dpy, win, 0, 0, 0, 0, True);
         XFlush(dpy);
-        uint64_t end = yasl_time_ns() + 150000000ull;
+        uint64_t end = yasl_time_ns() + 80000000ull;
         while (yasl_time_ns() < end) {
             yasl_event e;
             int rc = yasl_wait_event(&e, 20);
@@ -214,29 +227,31 @@ int main(void)
         const uint32_t c4 = 0xffffff00u;
         const uint32_t c5 = 0xff00ffffu;
 
+        const struct color_rect patches[] = {
+            {10, 10, 16, 16, c1},
+            {34, 10, 16, 16, c2},
+            {58, 10, 16, 16, c3},
+            {10, 40, 16, 16, c4},
+            {34, 40, 16, 16, c5},
+        };
+
         /* Frame A: full scene with R1. */
         struct yasl_cpu_frame cf = {0};
         acquire_retry(s, &cf);
-        fill_all(&cf, bg);
-        fill_rect(&cf, 10, 10, 16, 16, c1);
+        paint_scene(&cf, bg, patches, 1);
         assert(yasl_cpu_commit(s, NULL, 0, 20) == 0);
         assert(wait_presented(s, 20).action == YASL_PRESENTED_SHOWN);
 
         /* Frame B (other SHM buffer): full scene + R2, partial damage {R2}. */
         acquire_retry(s, &cf);
-        fill_all(&cf, bg);
-        fill_rect(&cf, 10, 10, 16, 16, c1);
-        fill_rect(&cf, 34, 10, 16, 16, c2);
+        paint_scene(&cf, bg, patches, 2);
         struct yasl_damage d2 = {34, 10, 16, 16};
         assert(yasl_cpu_commit(s, &d2, 1, 21) == 0);
         assert(wait_presented(s, 21).action == YASL_PRESENTED_SHOWN);
 
         /* Frame C (first SHM buffer): full scene + R3, partial damage {R3}. */
         acquire_retry(s, &cf);
-        fill_all(&cf, bg);
-        fill_rect(&cf, 10, 10, 16, 16, c1);
-        fill_rect(&cf, 34, 10, 16, 16, c2);
-        fill_rect(&cf, 58, 10, 16, 16, c3);
+        paint_scene(&cf, bg, patches, 3);
         struct yasl_damage d3 = {58, 10, 16, 16};
         assert(yasl_cpu_commit(s, &d3, 1, 22) == 0);
         assert(wait_presented(s, 22).action == YASL_PRESENTED_SHOWN);
@@ -244,22 +259,13 @@ int main(void)
         /* Frames D and E pipelined back-to-back with disjoint partial damages:
          * even if D is skipped by Present, E's update region must carry D's damage too. */
         acquire_retry(s, &cf);
-        fill_all(&cf, bg);
-        fill_rect(&cf, 10, 10, 16, 16, c1);
-        fill_rect(&cf, 34, 10, 16, 16, c2);
-        fill_rect(&cf, 58, 10, 16, 16, c3);
-        fill_rect(&cf, 10, 40, 16, 16, c4);
+        paint_scene(&cf, bg, patches, 4);
         struct yasl_damage d4 = {10, 40, 16, 16};
         assert(yasl_cpu_commit(s, &d4, 1, 23) == 0);
 
         struct yasl_cpu_frame cf2 = {0};
         assert(yasl_cpu_acquire(s, &cf2) == 0);
-        fill_all(&cf2, bg);
-        fill_rect(&cf2, 10, 10, 16, 16, c1);
-        fill_rect(&cf2, 34, 10, 16, 16, c2);
-        fill_rect(&cf2, 58, 10, 16, 16, c3);
-        fill_rect(&cf2, 10, 40, 16, 16, c4);
-        fill_rect(&cf2, 34, 40, 16, 16, c5);
+        paint_scene(&cf2, bg, patches, 5);
         struct yasl_damage d5 = {34, 40, 16, 16};
         assert(yasl_cpu_commit(s, &d5, 1, 24) == 0);
 

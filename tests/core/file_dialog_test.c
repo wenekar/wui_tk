@@ -21,36 +21,19 @@ static void unused_done(void *userdata, const wui_tk_file_dialog_result *result)
 
 static void validation_test(void) {
     int calls = 0;
-
     assert(wui_tk_file_dialog_show(NULL) == WUI_TK_ERR_INVALID_ARG);
 
-    wui_tk_file_dialog_request req = {0};
-    assert(wui_tk_file_dialog_show(&req) == WUI_TK_ERR_INVALID_ARG);
-
-    req.done = unused_done;
-    req.userdata = &calls;
-
-    req.kind = (wui_tk_file_dialog_kind)99;
-    assert(wui_tk_file_dialog_show(&req) == WUI_TK_ERR_INVALID_ARG);
-
-    req.kind = WUI_TK_FILE_DIALOG_OPEN;
-    req.flags = 1u << 7;
-    assert(wui_tk_file_dialog_show(&req) == WUI_TK_ERR_INVALID_ARG);
-
-    req.kind = WUI_TK_FILE_DIALOG_SAVE;
-    req.flags = WUI_TK_FILE_DIALOG_MULTIPLE;
-    assert(wui_tk_file_dialog_show(&req) == WUI_TK_ERR_INVALID_ARG);
-
-    req.kind = WUI_TK_FILE_DIALOG_OPEN;
-    req.flags = 0u;
-    req.parent.kind = (wui_tk_native_window_kind)99;
-    assert(wui_tk_file_dialog_show(&req) == WUI_TK_ERR_INVALID_ARG);
-
-    req.parent.kind = WUI_TK_NATIVE_WINDOW_NONE;
-    req.filter_count = 1u;
-    req.filters = NULL;
-    assert(wui_tk_file_dialog_show(&req) == WUI_TK_ERR_INVALID_ARG);
-
+    const wui_tk_file_dialog_request invalid[] = {
+        { 0 },
+        { .kind = (wui_tk_file_dialog_kind)99, .done = unused_done, .userdata = &calls },
+        { .kind = WUI_TK_FILE_DIALOG_OPEN, .flags = 1u << 7, .done = unused_done, .userdata = &calls },
+        { .kind = WUI_TK_FILE_DIALOG_SAVE, .flags = WUI_TK_FILE_DIALOG_MULTIPLE, .done = unused_done, .userdata = &calls },
+        { .kind = WUI_TK_FILE_DIALOG_OPEN, .parent = { .kind = (wui_tk_native_window_kind)99 }, .done = unused_done, .userdata = &calls },
+        { .kind = WUI_TK_FILE_DIALOG_OPEN, .filter_count = 1u, .done = unused_done, .userdata = &calls },
+    };
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+        assert(wui_tk_file_dialog_show(&invalid[i]) == WUI_TK_ERR_INVALID_ARG);
+    }
     assert(calls == 0);
 }
 
@@ -520,6 +503,21 @@ static void linux_no_bus_test(void) {
     }
 }
 
+static void portal_run(mock_portal *m, done_capture *cap,
+                       uint32_t code, const char *u0, const char *u1,
+                       wui_tk_file_dialog_request req) {
+    pthread_mutex_lock(&m->lock);
+    m->response_code = code;
+    m->uris[0] = u0;
+    m->uris[1] = u1;
+    m->uri_count = (u0 != NULL) + (u1 != NULL);
+    pthread_mutex_unlock(&m->lock);
+    req.done = capture_done;
+    req.userdata = cap;
+    assert(wui_tk_file_dialog_show(&req) == WUI_TK_OK);
+    capture_wait(cap);
+}
+
 static void linux_portal_mock_test(void) {
     mock_portal portal = {0};
     assert(load_mock_dbus(&portal.dbus));
@@ -544,58 +542,36 @@ static void linux_portal_mock_test(void) {
         { .name = "Text files", .patterns = "*.txt; *.md" },
         { .name = "All files", .patterns = "*" },
     };
-    pthread_mutex_lock(&portal.lock);
-    portal.response_code = 0u;
-    portal.uris[0] = "file:///tmp/notlar/%C4%9F_%C4%B1.txt";
-    portal.uri_count = 1u;
-    pthread_mutex_unlock(&portal.lock);
-
-    wui_tk_file_dialog_request req = {
-        .kind = WUI_TK_FILE_DIALOG_OPEN,
-        .parent = { .kind = WUI_TK_NATIVE_WINDOW_X11, .handle = 0x1a2bu },
-        .title = "Open Note",
-        .accept_label = "Open",
-        .default_dir = "/tmp/notlar",
-        .filters = filters,
-        .filter_count = 2u,
-        .done = capture_done,
-        .userdata = &cap,
-    };
-    assert(wui_tk_file_dialog_show(&req) == WUI_TK_OK);
-    capture_wait(&cap);
-    assert(cap.status == WUI_TK_OK);
-    assert(cap.count == 1u);
+    portal_run(&portal, &cap, 0u, "file:///tmp/notlar/%C4%9F_%C4%B1.txt", NULL,
+               (wui_tk_file_dialog_request){
+                   .kind = WUI_TK_FILE_DIALOG_OPEN,
+                   .parent = { .kind = WUI_TK_NATIVE_WINDOW_X11, .handle = 0x1a2bu },
+                   .title = "Open Note",
+                   .accept_label = "Open",
+                   .default_dir = "/tmp/notlar",
+                   .filters = filters,
+                   .filter_count = 2u,
+               });
+    assert(cap.status == WUI_TK_OK && cap.count == 1u);
     assert(strcmp(cap.paths[0], "/tmp/notlar/\xc4\x9f_\xc4\xb1.txt") == 0);
     assert(strcmp(portal.method, "OpenFile") == 0);
     assert(strcmp(portal.parent, "x11:1a2b") == 0);
     assert(strcmp(portal.title, "Open Note") == 0);
     assert(strcmp(portal.accept_label, "Open") == 0);
-    assert(strcmp(portal.current_folder, "/tmp/notlar") == 0);
-    assert(portal.current_folder_nul);
-    assert(!portal.multiple && !portal.directory);
-    assert(portal.filter_count == 2);
+    assert(strcmp(portal.current_folder, "/tmp/notlar") == 0 && portal.current_folder_nul);
+    assert(!portal.multiple && !portal.directory && portal.filter_count == 2);
     assert(strcmp(portal.first_filter_name, "Text files") == 0);
     assert(strcmp(portal.first_pattern, "*.txt") == 0);
     assert(strcmp(portal.second_pattern, "*.md") == 0);
     capture_reset(&cap);
 
     /* 2. Multi-select OpenFile with Wayland foreign handle and file://localhost/ URI. */
-    pthread_mutex_lock(&portal.lock);
-    portal.response_code = 0u;
-    portal.uris[0] = "file://localhost/tmp/a%20b.txt";
-    portal.uris[1] = "file:///tmp/c.txt";
-    portal.uri_count = 2u;
-    pthread_mutex_unlock(&portal.lock);
-
-    req = (wui_tk_file_dialog_request){
-        .kind = WUI_TK_FILE_DIALOG_OPEN,
-        .flags = WUI_TK_FILE_DIALOG_MULTIPLE,
-        .parent = { .kind = WUI_TK_NATIVE_WINDOW_WAYLAND, .ptr = "tok-7" },
-        .done = capture_done,
-        .userdata = &cap,
-    };
-    assert(wui_tk_file_dialog_show(&req) == WUI_TK_OK);
-    capture_wait(&cap);
+    portal_run(&portal, &cap, 0u, "file://localhost/tmp/a%20b.txt", "file:///tmp/c.txt",
+               (wui_tk_file_dialog_request){
+                   .kind = WUI_TK_FILE_DIALOG_OPEN,
+                   .flags = WUI_TK_FILE_DIALOG_MULTIPLE,
+                   .parent = { .kind = WUI_TK_NATIVE_WINDOW_WAYLAND, .ptr = "tok-7" },
+               });
     assert(cap.status == WUI_TK_OK && cap.count == 2u);
     assert(strcmp(cap.paths[0], "/tmp/a b.txt") == 0);
     assert(strcmp(cap.paths[1], "/tmp/c.txt") == 0);
@@ -604,66 +580,34 @@ static void linux_portal_mock_test(void) {
     capture_reset(&cap);
 
     /* 3. OpenFolder sets directory = true. */
-    pthread_mutex_lock(&portal.lock);
-    portal.response_code = 0u;
-    portal.uris[0] = "file:///tmp/project";
-    portal.uri_count = 1u;
-    pthread_mutex_unlock(&portal.lock);
-
-    req = (wui_tk_file_dialog_request){
-        .kind = WUI_TK_FILE_DIALOG_OPEN_FOLDER,
-        .done = capture_done,
-        .userdata = &cap,
-    };
-    assert(wui_tk_file_dialog_show(&req) == WUI_TK_OK);
-    capture_wait(&cap);
+    portal_run(&portal, &cap, 0u, "file:///tmp/project", NULL,
+               (wui_tk_file_dialog_request){ .kind = WUI_TK_FILE_DIALOG_OPEN_FOLDER });
     assert(cap.status == WUI_TK_OK && cap.count == 1u);
     assert(strcmp(cap.paths[0], "/tmp/project") == 0);
-    assert(strcmp(portal.method, "OpenFile") == 0);
-    assert(portal.directory);
+    assert(strcmp(portal.method, "OpenFile") == 0 && portal.directory);
     capture_reset(&cap);
 
     /* 4. SaveFile sends current_name, current_folder, and filters. */
-    pthread_mutex_lock(&portal.lock);
-    portal.response_code = 0u;
-    portal.uris[0] = "file:///tmp/saved.txt";
-    portal.uri_count = 1u;
-    pthread_mutex_unlock(&portal.lock);
-
-    req = (wui_tk_file_dialog_request){
-        .kind = WUI_TK_FILE_DIALOG_SAVE,
-        .title = "Save As",
-        .accept_label = "Save",
-        .default_dir = "/tmp",
-        .default_name = "Untitled.txt",
-        .filters = filters,
-        .filter_count = 2u,
-        .done = capture_done,
-        .userdata = &cap,
-    };
-    assert(wui_tk_file_dialog_show(&req) == WUI_TK_OK);
-    capture_wait(&cap);
+    portal_run(&portal, &cap, 0u, "file:///tmp/saved.txt", NULL,
+               (wui_tk_file_dialog_request){
+                   .kind = WUI_TK_FILE_DIALOG_SAVE,
+                   .title = "Save As",
+                   .accept_label = "Save",
+                   .default_dir = "/tmp",
+                   .default_name = "Untitled.txt",
+                   .filters = filters,
+                   .filter_count = 2u,
+               });
     assert(cap.status == WUI_TK_OK && cap.count == 1u);
     assert(strcmp(cap.paths[0], "/tmp/saved.txt") == 0);
     assert(strcmp(portal.method, "SaveFile") == 0);
     assert(strcmp(portal.current_name, "Untitled.txt") == 0);
-    assert(strcmp(portal.current_folder, "/tmp") == 0);
-    assert(portal.current_folder_nul);
+    assert(strcmp(portal.current_folder, "/tmp") == 0 && portal.current_folder_nul);
     capture_reset(&cap);
 
     /* 5. Cancel response (code = 1) maps to WUI_TK_ERR_NOT_FOUND. */
-    pthread_mutex_lock(&portal.lock);
-    portal.response_code = 1u;
-    portal.uri_count = 0u;
-    pthread_mutex_unlock(&portal.lock);
-
-    req = (wui_tk_file_dialog_request){
-        .kind = WUI_TK_FILE_DIALOG_OPEN,
-        .done = capture_done,
-        .userdata = &cap,
-    };
-    assert(wui_tk_file_dialog_show(&req) == WUI_TK_OK);
-    capture_wait(&cap);
+    portal_run(&portal, &cap, 1u, NULL, NULL,
+               (wui_tk_file_dialog_request){ .kind = WUI_TK_FILE_DIALOG_OPEN });
     assert(cap.status == WUI_TK_ERR_NOT_FOUND && cap.count == 0u);
     capture_reset(&cap);
 
@@ -675,7 +619,7 @@ static void linux_portal_mock_test(void) {
     pthread_join(tid, NULL);
 
     int calls = 0;
-    req = (wui_tk_file_dialog_request){
+    wui_tk_file_dialog_request req = {
         .kind = WUI_TK_FILE_DIALOG_OPEN,
         .done = unused_done,
         .userdata = &calls,

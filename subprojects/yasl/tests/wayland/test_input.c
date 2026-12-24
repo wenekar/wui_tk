@@ -28,14 +28,6 @@ static yasl_surface *create_window(int width, int height)
     return surf;
 }
 
-static void sync_client_and_server(const yasl_surface *surf)
-{
-    /* First roundtrip dispatches pending server events; second ensures any
-     * requests queued by those callbacks reach the mock compositor. */
-    assert(mc_display_roundtrip(surf) == 0);
-    assert(mc_display_roundtrip(surf) == 0);
-}
-
 static void assert_no_event_of_type(const yasl_surface *surf, enum yasl_event_type forbidden)
 {
     assert(mc_display_roundtrip(surf) == 0);
@@ -86,7 +78,7 @@ static void test_ime_capability(void)
     assert(!si.ime_enabled && si.ime_commit_count == 0);
 
     assert(mc_send_text_input_enter(mc, 0, surf_id));
-    sync_client_and_server(surf);
+    mc_sync_wire(surf);
     assert(mc_get_seat(mc, 0, &si));
     assert(si.ime_enabled);
     assert(si.ime_enable_count == 1);
@@ -110,7 +102,7 @@ static void test_ime_forward_delete_at_window_end(void)
     uint32_t surf_id = mc_surface_id(surf);
     assert(surf_id != 0);
     assert(mc_send_text_input_enter(mc, 0, surf_id));
-    sync_client_and_server(surf);
+    mc_sync_wire(surf);
 
     /* With the caret at the end of a 3000-byte document, the surrounding window
      * spans bytes 1000..3000, placing the cursor at the window end (2000). */
@@ -196,7 +188,7 @@ static void test_ime_commits_edits_and_barrier(void)
     };
     assert(yasl_surface_set_text_input(surf, &init_in) == 0);
     assert(mc_send_text_input_enter(mc, 0, surf_id));
-    sync_client_and_server(surf);
+    mc_sync_wire(surf);
     mc_drain_events(NULL, 0, 0);
 
     /* Serial 0 matches no recorded commit snapshot, so commit_string produces
@@ -232,7 +224,7 @@ static void test_ime_commits_edits_and_barrier(void)
     assert(ev.text != NULL && ev.text[0] == '\0');
 
     assert(mc_send_text_input_enter(mc, 0, surf_id));
-    sync_client_and_server(surf);
+    mc_sync_wire(surf);
     mc_drain_events(NULL, 0, 0);
 
     /* Deletion offsets that land inside a 4-byte UTF-8 sequence must expand to
@@ -331,7 +323,7 @@ static void test_ime_commits_edits_and_barrier(void)
         in.revision = 100 + (uint64_t)i;
         assert(yasl_surface_set_text_input(surf, &in) == 0);
     }
-    sync_client_and_server(surf);
+    mc_sync_wire(surf);
     assert(mc_get_seat(mc, 0, &si));
     assert(si.ime_commit_count > commits_before);
     assert(si.ime_commit_count < commits_before + 80);
@@ -539,14 +531,14 @@ static void test_pointer_touch_and_seat_capabilities(void)
 
     /* Seat capability removal drops pointer and touch; re-adding restores them. */
     assert(mc_send_seat_capabilities(mc, 0, WL_SEAT_CAPABILITY_KEYBOARD));
-    sync_client_and_server(surf);
+    mc_sync_wire(surf);
     assert(mc_get_seat(mc, 0, &si));
     assert(si.pointer_id == 0 && si.touch_id == 0 && si.keyboard_id != 0);
 
     assert(mc_send_seat_capabilities(mc, 0, WL_SEAT_CAPABILITY_POINTER |
                                             WL_SEAT_CAPABILITY_KEYBOARD |
                                             WL_SEAT_CAPABILITY_TOUCH));
-    sync_client_and_server(surf);
+    mc_sync_wire(surf);
     assert(mc_wait_seat(mc, 0, MC_SEAT_HAS_POINTER | MC_SEAT_HAS_KEYBOARD | MC_SEAT_HAS_TOUCH,
                         0, &si));
     assert(mc_send_pointer_enter(mc, 0, mc_next_serial(mc), surf_id, 30.0, 40.0));

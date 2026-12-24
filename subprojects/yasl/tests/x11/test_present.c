@@ -873,6 +873,27 @@ static void test_converter(void)
     assert(foreign_conversions == 1);
 }
 
+static uint16_t read_u16(const unsigned char *p)
+{
+    uint16_t v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+static uint32_t read_u32(const unsigned char *p)
+{
+    uint32_t v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+static uint64_t read_u64(const unsigned char *p)
+{
+    uint64_t v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
 /* PresentSelectInput carries the major opcode, minor opcode 3, a length of 4 words, the
  * new event context, the window, and CompleteNotify alone, and is flushed at once. */
 static void test_select_request(void)
@@ -881,14 +902,9 @@ static void test_select_request(void)
     flushes = 0;
     assert(present_select(&fake_display, WINDOW) == EID);
     assert(request_size == 16 && flushes == 1);
-    uint16_t length;
-    uint32_t eid, window, mask;
-    memcpy(&length, request + 2, 2);
-    memcpy(&eid, request + 4, 4);
-    memcpy(&window, request + 8, 4);
-    memcpy(&mask, request + 12, 4);
     assert(request[0] == OPCODE && request[1] == X_PresentSelectInput);
-    assert(length == 4 && eid == EID && window == WINDOW && mask == PresentCompleteNotifyMask);
+    assert(read_u16(request + 2) == 4 && read_u32(request + 4) == EID);
+    assert(read_u32(request + 8) == WINDOW && read_u32(request + 12) == PresentCompleteNotifyMask);
     request_fails = true;
     assert(present_select(&fake_display, WINDOW) == 0);
     request_fails = false;
@@ -1461,6 +1477,19 @@ static void test_stress(void)
     fixture_close();
 }
 
+static void check_present_pixmap_wire(const unsigned char *b)
+{
+    assert(b[0] == OPCODE && b[1] == X_PresentPixmap);
+    assert(read_u16(b + 2) == 18 && read_u32(b + 4) == WINDOW && read_u32(b + 8) == PIXMAP_A);
+    assert(read_u32(b + 12) == 0x0a0b0c0du && read_u32(b + 16) == None);
+    assert(read_u32(b + 20) == REGION_ID);
+    /* x_off, y_off, target_crtc, wait_fence, idle_fence, and pad1 must all be 0. */
+    for (size_t i = 24; i < 40; i++) assert(b[i] == 0);
+    assert(read_u32(b + 40) == (PresentOptionCopy | PresentOptionAsync));
+    assert(read_u32(b + 44) == 0);
+    assert(read_u64(b + 48) == 0 && read_u64(b + 56) == 0 && read_u64(b + 64) == 0);
+}
+
 /* Verifies exact wire bytes of PresentPixmap (72 bytes), XFixesQueryVersion (12 bytes +
  * reply parsing), XFixesCreateRegion (8 bytes), XFixesDestroyRegion (8 bytes), and
  * XFixesSetRegion (8 + 8 * n bytes), plus max-request-size fallback. */
@@ -1471,24 +1500,7 @@ static void test_wire_requests(void)
     assert(present_pixmap(&fake_display, OPCODE, WINDOW, PIXMAP_A, 0x0a0b0c0du,
                           None, REGION_ID, PresentOptionCopy | PresentOptionAsync));
     assert(req_log_count == 1 && req_log[0].len == 72);
-    const unsigned char *b = req_log[0].data;
-    uint16_t len16 = 0;
-    uint32_t u32 = 0;
-    uint64_t u64 = 0;
-    assert(b[0] == OPCODE && b[1] == X_PresentPixmap);
-    memcpy(&len16, b + 2, 2); assert(len16 == 18);
-    memcpy(&u32, b + 4, 4); assert(u32 == WINDOW);
-    memcpy(&u32, b + 8, 4); assert(u32 == PIXMAP_A);
-    memcpy(&u32, b + 12, 4); assert(u32 == 0x0a0b0c0du);
-    memcpy(&u32, b + 16, 4); assert(u32 == None);
-    memcpy(&u32, b + 20, 4); assert(u32 == REGION_ID);
-    /* x_off, y_off, target_crtc, wait_fence, idle_fence, pad1 must all be 0. */
-    for (size_t i = 24; i < 40; i++) assert(b[i] == 0);
-    memcpy(&u32, b + 40, 4); assert(u32 == (PresentOptionCopy | PresentOptionAsync));
-    memcpy(&u32, b + 44, 4); assert(u32 == 0);
-    memcpy(&u64, b + 48, 8); assert(u64 == 0);
-    memcpy(&u64, b + 56, 8); assert(u64 == 0);
-    memcpy(&u64, b + 64, 8); assert(u64 == 0);
+    check_present_pixmap_wire(req_log[0].data);
 
     /* _XGetRequest returns Xlib's 4-byte-aligned dpy->bufptr, which lands at 4 mod 8 after
      * any odd-word request (such as XDefineCursor). Verify PresentPixmap produces identical
@@ -1499,21 +1511,9 @@ static void test_wire_requests(void)
                           PresentOptionCopy | PresentOptionAsync));
     request_align_offset = 0;
     assert(req_log_count == 1 && req_log[0].len == 72 && req_log[0].offset == 4);
-    b = req_log[0].data + req_log[0].offset;
+    const unsigned char *b = req_log[0].data + req_log[0].offset;
     assert(((uintptr_t)b % 8u) == 4u);
-    assert(b[0] == OPCODE && b[1] == X_PresentPixmap);
-    memcpy(&len16, b + 2, 2); assert(len16 == 18);
-    memcpy(&u32, b + 4, 4); assert(u32 == WINDOW);
-    memcpy(&u32, b + 8, 4); assert(u32 == PIXMAP_A);
-    memcpy(&u32, b + 12, 4); assert(u32 == 0x0a0b0c0du);
-    memcpy(&u32, b + 16, 4); assert(u32 == None);
-    memcpy(&u32, b + 20, 4); assert(u32 == REGION_ID);
-    for (size_t i = 24; i < 40; i++) assert(b[i] == 0);
-    memcpy(&u32, b + 40, 4); assert(u32 == (PresentOptionCopy | PresentOptionAsync));
-    memcpy(&u32, b + 44, 4); assert(u32 == 0);
-    memcpy(&u64, b + 48, 8); assert(u64 == 0);
-    memcpy(&u64, b + 56, 8); assert(u64 == 0);
-    memcpy(&u64, b + 64, 8); assert(u64 == 0);
+    check_present_pixmap_wire(b);
 
     request_fails = true;
     assert(!present_pixmap(&fake_display, OPCODE, WINDOW, PIXMAP_A, 1, None, None,
@@ -1533,9 +1533,7 @@ static void test_wire_requests(void)
     assert(req_log_count == 1 && req_log[0].len == 12);
     b = req_log[0].data;
     assert(b[0] == XFIXES_OPCODE && b[1] == YASL_XFIXES_QUERY_VERSION);
-    memcpy(&len16, b + 2, 2); assert(len16 == 3);
-    memcpy(&u32, b + 4, 4); assert(u32 == 5);
-    memcpy(&u32, b + 8, 4); assert(u32 == 0);
+    assert(read_u16(b + 2) == 3 && read_u32(b + 4) == 5 && read_u32(b + 8) == 0);
 
     stub_reply_ok = false;
     assert(!xfixes_query_version(&fake_display, XFIXES_OPCODE, 5, 0, &out_maj, &out_min));
@@ -1548,16 +1546,14 @@ static void test_wire_requests(void)
     assert(req_log_count == 1 && req_log[0].len == 8);
     b = req_log[0].data;
     assert(b[0] == XFIXES_OPCODE && b[1] == YASL_XFIXES_CREATE_REGION);
-    memcpy(&len16, b + 2, 2); assert(len16 == 2);
-    memcpy(&u32, b + 4, 4); assert(u32 == REGION_ID);
+    assert(read_u16(b + 2) == 2 && read_u32(b + 4) == REGION_ID);
 
     req_log_reset();
     xfixes_destroy_region(&fake_display, XFIXES_OPCODE, REGION_ID);
     assert(req_log_count == 1 && req_log[0].len == 8);
     b = req_log[0].data;
     assert(b[0] == XFIXES_OPCODE && b[1] == YASL_XFIXES_DESTROY_REGION);
-    memcpy(&len16, b + 2, 2); assert(len16 == 2);
-    memcpy(&u32, b + 4, 4); assert(u32 == REGION_ID);
+    assert(read_u16(b + 2) == 2 && read_u32(b + 4) == REGION_ID);
 
     /* XFixesSetRegion: 8 + 8 * count bytes, minor 11, packed int16/uint16 rectangles. */
     req_log_reset();
@@ -1569,8 +1565,7 @@ static void test_wire_requests(void)
     assert(req_log_count == 1 && req_log[0].len == 24);
     b = req_log[0].data;
     assert(b[0] == XFIXES_OPCODE && b[1] == YASL_XFIXES_SET_REGION);
-    memcpy(&len16, b + 2, 2); assert(len16 == 6);
-    memcpy(&u32, b + 4, 4); assert(u32 == REGION_ID);
+    assert(read_u16(b + 2) == 6 && read_u32(b + 4) == REGION_ID);
     struct x11_wire_rect unpacked[2];
     memcpy(unpacked, b + 8, sizeof(unpacked));
     assert(unpacked[0].x == 10 && unpacked[0].y == 20 &&
@@ -1583,8 +1578,7 @@ static void test_wire_requests(void)
     assert(xfixes_set_region(&fake_display, XFIXES_OPCODE, REGION_ID, NULL, 0));
     assert(req_log_count == 1 && req_log[0].len == 8);
     b = req_log[0].data;
-    assert(b[0] == XFIXES_OPCODE && b[1] == YASL_XFIXES_SET_REGION);
-    memcpy(&len16, b + 2, 2); assert(len16 == 2);
+    assert(b[0] == XFIXES_OPCODE && b[1] == YASL_XFIXES_SET_REGION && read_u16(b + 2) == 2);
 
     /* Exceeding XMaxRequestSize returns false so callers fall back to update = None. */
     req_log_reset();
@@ -1732,12 +1726,8 @@ static void test_cpu_present_pixmap(void)
     assert(s->base.cpu_token == 0); /* Claimed. */
     assert(s->shm_bufs[0].busy && s->shm_bufs[0].serial == 1);
     assert(req_log_count == 1 && req_log[0].len == 72);
-    uint32_t upd = 0, opts = 0, pm = 0, ser = 0;
-    memcpy(&pm, req_log[0].data + 8, 4);
-    memcpy(&ser, req_log[0].data + 12, 4);
-    memcpy(&upd, req_log[0].data + 20, 4);
-    memcpy(&opts, req_log[0].data + 40, 4);
-    assert(pm == PIXMAP_A && ser == 1 && upd == None && opts == PresentOptionCopy);
+    assert(read_u32(req_log[0].data + 8) == PIXMAP_A && read_u32(req_log[0].data + 12) == 1);
+    assert(read_u32(req_log[0].data + 20) == None && read_u32(req_log[0].data + 40) == PresentOptionCopy);
 
     /* read_pixels immediately reads the committed buffer. */
     assert(read_pixels(&s->base, rb, 256, &rb_size) && rb[0] == 0xff112233u);
@@ -1782,8 +1772,7 @@ static void test_cpu_present_pixmap(void)
     assert(cpu_commit_damage(&fb0, &r2, 1, 103));
     assert(req_log_count == 2 && req_log[0].len == 16 && req_log[1].len == 72);
     assert(req_log[0].data[0] == XFIXES_OPCODE && req_log[0].data[1] == YASL_XFIXES_SET_REGION);
-    memcpy(&upd, req_log[1].data + 20, 4);
-    assert(upd == REGION_ID);
+    assert(read_u32(req_log[1].data + 20) == REGION_ID);
 
     /* Pipelined commit while buf 0 (r2) is still in flight must union r2 and r3 into SetRegion. */
     assert(cpu_acquire(&s->base, &fb1) && fb1.pixels == cpu_buf1);
@@ -1860,13 +1849,27 @@ static void test_cpu_present_pixmap(void)
     req_log_reset();
     assert(cpu_commit_damage(&fb0, &r2, 1, 201));
     assert(req_log_count == 1 && req_log[0].len == 72);
-    memcpy(&upd, req_log[0].data + 20, 4);
-    memcpy(&opts, req_log[0].data + 40, 4);
-    assert(upd == None && opts == (PresentOptionCopy | PresentOptionAsync));
+    assert(read_u32(req_log[0].data + 20) == None);
+    assert(read_u32(req_log[0].data + 40) == (PresentOptionCopy | PresentOptionAsync));
     assert(!atomic_load(&s->present_synced));
     complete(1, 1000, PresentCompleteModeCopy);
     expect_report(201, SHOWN, 1000000u, YASL_PRESENT_ESTIMATED);
     fixture_close();
+}
+
+static void set_present_wait_ns(struct x11_surface *s, uint64_t wait_ns)
+{
+    pthread_mutex_lock(&s->present_lock);
+    s->present.wait_ns = wait_ns;
+    present_mirror(s);
+    pthread_mutex_unlock(&s->present_lock);
+}
+
+static void fire_no_feedback_timer(struct x11_surface *s)
+{
+    yasl_private_timer_id old_timer = s->present_no_feedback;
+    yasl_private_surface_del_timer(&s->base, old_timer);
+    present_no_feedback_done(s, old_timer, 0);
 }
 
 /* Exercises CPU double-buffered recovery when CompleteNotify stops arriving:
@@ -1908,9 +1911,7 @@ static void test_cpu_no_feedback_and_hung_recovery(void)
     /* If RRScreenChangeNotify lengthens d->refresh_atomic while the timer is armed, an
      * early callback re-arms the timer for the remaining interval instead of dropping it. */
     atomic_store(&d->refresh_atomic, YASL_PRIVATE_MS_TO_NS(100)); /* guard = 400 ms */
-    yasl_private_timer_id old_timer = s->present_no_feedback;
-    yasl_private_surface_del_timer(&s->base, old_timer);
-    present_no_feedback_done(s, old_timer, 0);
+    fire_no_feedback_timer(s);
     assert(s->present_no_feedback != 0);
     assert(!s->present.none && s->shm_bufs[0].busy && s->shm_bufs[1].busy);
     expect_no_report();
@@ -1918,14 +1919,8 @@ static void test_cpu_no_feedback_and_hung_recovery(void)
     /* Once present_guard_ns() elapses, the callback marks none = true, drains both tokens
      * UNTRACKED, clears both busy flags, and unblocks cpu_acquire(). */
     uint64_t guard = present_guard_ns(d);
-    uint64_t expired_origin = yasl_private_loop_now_ns() - guard - YASL_PRIVATE_MS_TO_NS(5);
-    pthread_mutex_lock(&s->present_lock);
-    s->present.wait_ns = expired_origin;
-    present_mirror(s);
-    pthread_mutex_unlock(&s->present_lock);
-    old_timer = s->present_no_feedback;
-    yasl_private_surface_del_timer(&s->base, old_timer);
-    present_no_feedback_done(s, old_timer, 0);
+    set_present_wait_ns(s, yasl_private_loop_now_ns() - guard - YASL_PRIVATE_MS_TO_NS(5));
+    fire_no_feedback_timer(s);
     assert(s->present_no_feedback == 0);
     assert(s->present.none && !s->shm_bufs[0].busy && !s->shm_bufs[1].busy && !s->window_valid);
     struct yasl_private_present_event p;
@@ -1942,9 +1937,7 @@ static void test_cpu_no_feedback_and_hung_recovery(void)
     assert(s->base.cpu_token == 303);
     assert(!s->shm_bufs[0].busy && !s->shm_bufs[1].busy);
     assert(req_log_count == 1 && req_log[0].len == 72);
-    uint32_t upd = 0;
-    memcpy(&upd, req_log[0].data + 20, 4);
-    assert(upd == None);
+    assert(read_u32(req_log[0].data + 20) == None);
 
     /* A real completion later recovers tracking back to seen = true, none = false. */
     complete(3, 3000, PresentCompleteModeCopy);
@@ -1976,13 +1969,8 @@ static void test_cpu_no_feedback_and_hung_recovery(void)
 
     /* After present_guard_ns() (200 ms < 1100 ms), hung recovery must NOT trigger yet so a
      * 1 Hz occluded fake CRTC is not interrupted early. */
-    pthread_mutex_lock(&s->present_lock);
-    s->present.wait_ns = yasl_private_loop_now_ns() - YASL_PRIVATE_MS_TO_NS(200);
-    present_mirror(s);
-    pthread_mutex_unlock(&s->present_lock);
-    old_timer = s->present_no_feedback;
-    yasl_private_surface_del_timer(&s->base, old_timer);
-    present_no_feedback_done(s, old_timer, 0);
+    set_present_wait_ns(s, yasl_private_loop_now_ns() - YASL_PRIVATE_MS_TO_NS(200));
+    fire_no_feedback_timer(s);
     assert(s->present_no_feedback != 0);
     assert(s->shm_bufs[0].busy && s->shm_bufs[1].busy && s->window_valid);
     expect_no_report();
@@ -1991,13 +1979,8 @@ static void test_cpu_no_feedback_and_hung_recovery(void)
      * waiting tokens UNTRACKED, advances last_serial, clears window_valid, and wakes any
      * waiting frame request. */
     s->base.frame_requested = true;
-    pthread_mutex_lock(&s->present_lock);
-    s->present.wait_ns = yasl_private_loop_now_ns() - present_hung_ns(d) - YASL_PRIVATE_MS_TO_NS(5);
-    present_mirror(s);
-    pthread_mutex_unlock(&s->present_lock);
-    old_timer = s->present_no_feedback;
-    yasl_private_surface_del_timer(&s->base, old_timer);
-    present_no_feedback_done(s, old_timer, 0);
+    set_present_wait_ns(s, yasl_private_loop_now_ns() - present_hung_ns(d) - YASL_PRIVATE_MS_TO_NS(5));
+    fire_no_feedback_timer(s);
     assert(s->present_no_feedback == 0);
     assert(!s->shm_bufs[0].busy && !s->shm_bufs[1].busy);
     assert(!s->window_valid && s->skipped_damage.n == 0);
@@ -2012,8 +1995,7 @@ static void test_cpu_no_feedback_and_hung_recovery(void)
     req_log_reset();
     assert(cpu_commit_damage(&fb1, &r1, 1, 404));
     assert(req_log_count == 1 && req_log[0].len == 72);
-    memcpy(&upd, req_log[0].data + 20, 4);
-    assert(upd == None);
+    assert(read_u32(req_log[0].data + 20) == None);
 
     /* A late completion for abandoned serial 2 is ignored and does not free serial 4's
      * buffer or emit a duplicate report; serial 4's completion restores SHOWN and

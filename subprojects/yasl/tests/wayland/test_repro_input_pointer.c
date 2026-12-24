@@ -108,14 +108,19 @@ __attribute__((visibility("hidden"))) NO_SAN
 void *dlsym(void *handle, const char *symbol)
 {
     if (handle == &g_mock_wl_cursor_handle) {
-        if (raw_streq(symbol, "wl_cursor_theme_load"))
-            return (void *)(uintptr_t)mock_wl_cursor_theme_load;
-        if (raw_streq(symbol, "wl_cursor_theme_destroy"))
-            return (void *)(uintptr_t)mock_wl_cursor_theme_destroy;
-        if (raw_streq(symbol, "wl_cursor_theme_get_cursor"))
-            return (void *)(uintptr_t)mock_wl_cursor_theme_get_cursor;
-        if (raw_streq(symbol, "wl_cursor_image_get_buffer"))
-            return (void *)(uintptr_t)mock_wl_cursor_image_get_buffer;
+        static const struct {
+            const char *name;
+            void *fn;
+        } syms[] = {
+            {"wl_cursor_theme_load", (void *)(uintptr_t)mock_wl_cursor_theme_load},
+            {"wl_cursor_theme_destroy", (void *)(uintptr_t)mock_wl_cursor_theme_destroy},
+            {"wl_cursor_theme_get_cursor", (void *)(uintptr_t)mock_wl_cursor_theme_get_cursor},
+            {"wl_cursor_image_get_buffer", (void *)(uintptr_t)mock_wl_cursor_image_get_buffer},
+        };
+        for (size_t i = 0; i < sizeof(syms) / sizeof(syms[0]); i++) {
+            if (raw_streq(symbol, syms[i].name))
+                return syms[i].fn;
+        }
         return NULL;
     }
     union {
@@ -186,31 +191,29 @@ static bool wait_event_on(yasl_surface *surface, enum yasl_event_type type,
     return mc_wait_event_matching(out, match_event, &m, 0);
 }
 
-struct scale_match {
-    yasl_surface *surface;
-    double scale;
-};
-
-static bool match_window_scale(const yasl_event *ev, void *ud)
-{
-    const struct scale_match *m = ud;
-    return ev->type == YASL_EVENT_WINDOW &&
-           ev->surface == m->surface &&
-           ev->window.scale > m->scale - 1e-6 &&
-           ev->window.scale < m->scale + 1e-6;
-}
-
 static yasl_surface *create_cpu_surface(const char *title, int w, int h)
 {
-    struct yasl_surface_options opts = {
+    yasl_surface *s = yasl_surface_create(&(struct yasl_surface_options){
         .title = title,
         .width = w,
         .height = h,
         .type = YASL_SURFACE_CPU,
-    };
-    yasl_surface *s = yasl_surface_create(&opts);
+    });
     PRECOND(s != NULL);
     return s;
+}
+
+static yasl_event send_btn_wait(struct mc *mc, yasl_surface *surface, uint32_t time_ms,
+                                uint32_t code, bool press)
+{
+    PRECOND(mc_send_pointer_button(mc, 0, mc_next_serial(mc), time_ms, code,
+                                   press ? WL_POINTER_BUTTON_STATE_PRESSED
+                                         : WL_POINTER_BUTTON_STATE_RELEASED));
+    PRECOND(mc_send_pointer_frame(mc, 0));
+    yasl_event ev;
+    PRECOND(wait_event_on(surface, YASL_EVENT_POINTER, true,
+                          press ? YASL_POINTER_DOWN : YASL_POINTER_UP, &ev));
+    return ev;
 }
 
 /* Finding 1a: BTN_SIDE (0x113) vs BTN_BACK (0x116) and BTN_EXTRA (0x114) vs
@@ -231,75 +234,30 @@ static void test_finding1_button_aliasing(void)
     yasl_event ev;
     PRECOND(wait_event_on(surface, YASL_EVENT_POINTER, true, YASL_POINTER_MOVE, &ev));
 
-    /* Pair 1: BTN_SIDE (0x113) and BTN_BACK (0x116). */
-    PRECOND(mc_send_pointer_button(mc, 0, mc_next_serial(mc), 100, BTN_SIDE,
-                                   WL_POINTER_BUTTON_STATE_PRESSED));
-    PRECOND(mc_send_pointer_frame(mc, 0));
-    yasl_event down_side;
-    PRECOND(wait_event_on(surface, YASL_EVENT_POINTER, true, YASL_POINTER_DOWN, &down_side));
-
-    PRECOND(mc_send_pointer_button(mc, 0, mc_next_serial(mc), 110, BTN_BACK,
-                                   WL_POINTER_BUTTON_STATE_PRESSED));
-    PRECOND(mc_send_pointer_frame(mc, 0));
-    yasl_event down_back;
-    PRECOND(wait_event_on(surface, YASL_EVENT_POINTER, true, YASL_POINTER_DOWN, &down_back));
-
-    PRECOND(mc_send_pointer_button(mc, 0, mc_next_serial(mc), 120, BTN_SIDE,
-                                   WL_POINTER_BUTTON_STATE_RELEASED));
-    PRECOND(mc_send_pointer_frame(mc, 0));
-    yasl_event up_side;
-    PRECOND(wait_event_on(surface, YASL_EVENT_POINTER, true, YASL_POINTER_UP, &up_side));
-
-    CHECK(down_side.pointer.button != down_back.pointer.button &&
-          up_side.pointer.buttons != 0 &&
-          (up_side.pointer.buttons & YASL_BUTTON_BIT(down_back.pointer.button)) != 0 &&
-          (up_side.pointer.buttons & YASL_BUTTON_BIT(down_side.pointer.button)) == 0,
-          "BTN_SIDE (btn=%u) and BTN_BACK (btn=%u) aliased; up_side.buttons=0x%x",
-          down_side.pointer.button, down_back.pointer.button, up_side.pointer.buttons);
-
-    PRECOND(mc_send_pointer_button(mc, 0, mc_next_serial(mc), 125, BTN_BACK,
-                                   WL_POINTER_BUTTON_STATE_RELEASED));
-    PRECOND(mc_send_pointer_frame(mc, 0));
-    yasl_event up_back;
-    PRECOND(wait_event_on(surface, YASL_EVENT_POINTER, true, YASL_POINTER_UP, &up_back));
-    CHECK(up_back.pointer.buttons == 0,
-          "expected zero held buttons after releasing BTN_BACK, got 0x%x",
-          up_back.pointer.buttons);
-
-    /* Pair 2: BTN_EXTRA (0x114) and BTN_FORWARD (0x115). */
-    PRECOND(mc_send_pointer_button(mc, 0, mc_next_serial(mc), 130, BTN_EXTRA,
-                                   WL_POINTER_BUTTON_STATE_PRESSED));
-    PRECOND(mc_send_pointer_frame(mc, 0));
-    yasl_event down_extra;
-    PRECOND(wait_event_on(surface, YASL_EVENT_POINTER, true, YASL_POINTER_DOWN, &down_extra));
-
-    PRECOND(mc_send_pointer_button(mc, 0, mc_next_serial(mc), 140, BTN_FORWARD,
-                                   WL_POINTER_BUTTON_STATE_PRESSED));
-    PRECOND(mc_send_pointer_frame(mc, 0));
-    yasl_event down_fwd;
-    PRECOND(wait_event_on(surface, YASL_EVENT_POINTER, true, YASL_POINTER_DOWN, &down_fwd));
-
-    PRECOND(mc_send_pointer_button(mc, 0, mc_next_serial(mc), 150, BTN_EXTRA,
-                                   WL_POINTER_BUTTON_STATE_RELEASED));
-    PRECOND(mc_send_pointer_frame(mc, 0));
-    yasl_event up_extra;
-    PRECOND(wait_event_on(surface, YASL_EVENT_POINTER, true, YASL_POINTER_UP, &up_extra));
-
-    CHECK(down_extra.pointer.button != down_fwd.pointer.button &&
-          up_extra.pointer.buttons != 0 &&
-          (up_extra.pointer.buttons & YASL_BUTTON_BIT(down_fwd.pointer.button)) != 0 &&
-          (up_extra.pointer.buttons & YASL_BUTTON_BIT(down_extra.pointer.button)) == 0,
-          "BTN_EXTRA (btn=%u) and BTN_FORWARD (btn=%u) aliased; up_extra.buttons=0x%x",
-          down_extra.pointer.button, down_fwd.pointer.button, up_extra.pointer.buttons);
-
-    PRECOND(mc_send_pointer_button(mc, 0, mc_next_serial(mc), 155, BTN_FORWARD,
-                                   WL_POINTER_BUTTON_STATE_RELEASED));
-    PRECOND(mc_send_pointer_frame(mc, 0));
-    yasl_event up_fwd;
-    PRECOND(wait_event_on(surface, YASL_EVENT_POINTER, true, YASL_POINTER_UP, &up_fwd));
-    CHECK(up_fwd.pointer.buttons == 0,
-          "expected zero held buttons after releasing BTN_FORWARD, got 0x%x",
-          up_fwd.pointer.buttons);
+    static const struct {
+        uint32_t a, b;
+        const char *name_a, *name_b;
+    } pairs[] = {
+        {BTN_SIDE, BTN_BACK, "BTN_SIDE", "BTN_BACK"},
+        {BTN_EXTRA, BTN_FORWARD, "BTN_EXTRA", "BTN_FORWARD"},
+    };
+    for (size_t i = 0; i < sizeof(pairs) / sizeof(pairs[0]); i++) {
+        uint32_t t = 100 + (uint32_t)i * 30;
+        yasl_event down_a = send_btn_wait(mc, surface, t, pairs[i].a, true);
+        yasl_event down_b = send_btn_wait(mc, surface, t + 10, pairs[i].b, true);
+        yasl_event up_a = send_btn_wait(mc, surface, t + 20, pairs[i].a, false);
+        CHECK(down_a.pointer.button != down_b.pointer.button &&
+              up_a.pointer.buttons != 0 &&
+              (up_a.pointer.buttons & YASL_BUTTON_BIT(down_b.pointer.button)) != 0 &&
+              (up_a.pointer.buttons & YASL_BUTTON_BIT(down_a.pointer.button)) == 0,
+              "%s (btn=%u) and %s (btn=%u) aliased; up.buttons=0x%x",
+              pairs[i].name_a, down_a.pointer.button,
+              pairs[i].name_b, down_b.pointer.button, up_a.pointer.buttons);
+        yasl_event up_b = send_btn_wait(mc, surface, t + 25, pairs[i].b, false);
+        CHECK(up_b.pointer.buttons == 0,
+              "expected zero held buttons after releasing %s, got 0x%x",
+              pairs[i].name_b, up_b.pointer.buttons);
+    }
 
     PRECOND(yasl_surface_destroy(surface) == 0);
     PRECOND(yasl_shutdown() == 0);
@@ -681,8 +639,7 @@ static void test_finding6_xcursor_theme_getenv_not_duped(void)
     /* Mutate the putenv buffer before rescaling to 2x forces a theme reload. */
     snprintf(env_buf, sizeof(env_buf), "XCURSOR_THEME=mutated_cursor_theme");
     PRECOND(mc_send_fractional_scale(mc, si.frac_scale_id, 240));
-    struct scale_match sm = {.surface = surface, .scale = 2.0};
-    PRECOND(mc_wait_event_matching(&ev, match_window_scale, &sm, 0));
+    PRECOND(mc_wait_window_scale(surface, 2.0, 0));
 
     bool ok = g_load_theme_calls >= 2 &&
               g_last_loaded_size == g_first_loaded_size * 2 &&

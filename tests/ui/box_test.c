@@ -1,5 +1,6 @@
 #include "../../src/ui/widgets_internal.h"
 
+#include "ui_test_helpers.h"
 #include "wui_tk/audit.h"
 #include "wui_tk/ui.h"
 #include "wui_tk/view.h"
@@ -33,10 +34,7 @@ static void show(
     wui_tk_widget *root,
     wui_tk_css_sheet *sheet,
     wui_tk_vec2i size) {
-    wui_tk_surface_init(surface, NULL, NULL);
-    wui_tk_surface_set_sheet(surface, sheet);
-    wui_tk_surface_set_root(surface, root);
-    wui_tk_surface_resize(surface, size);
+    ui_test_show(surface, root, sheet, size);
 }
 
 static void row_sizing_test(void) {
@@ -785,8 +783,6 @@ static void stack_place_at_wrapping_label_test(void) {
     assert(wui_tk_widget_add_child(&stack.widget, &wrapped.widget));
 
     show(&surface, &stack.widget, &sheet, wui_tk_vec2i_make(300, 200));
-    wui_tk_surface_set_scale(
-        &surface, (wui_tk_css_scale_ctx){ .dpi_scale = 1.0f, .cell_w = 8.0f, .cell_h = 16.0f });
     wui_tk_surface_prepare(&surface);
 
     /* Out-of-flow label must retain its natural width and height instead of collapsing to 0. */

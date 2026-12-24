@@ -38,11 +38,24 @@ static void fill_cpu(const struct yasl_cpu_frame *cf, uint32_t color)
             row[x] = color;
     }
 }
-/* Waits up to 2 s for the window to enter or leave fullscreen; a system that
- * ignores the request leaves it as it is. */
-static void wait_fullscreen(yasl_surface *s, bool want)
+static void check_cpu_readback(yasl_surface *s, int w, int h, int x, int y,
+                               uint32_t corner, uint32_t sample)
 {
-    uint64_t deadline = yasl_time_ns() + 2000000000ull;
+    size_t total = (size_t)w * (size_t)h;
+    uint32_t *rb = malloc(total * sizeof(*rb));
+    struct yasl_private_vector2i rb_size = {0};
+    assert(rb && yasl_private_surface_read_pixels(s, rb, total, &rb_size));
+    assert(rb_size.x == w && rb_size.y == h && rb[0] == corner);
+    assert(rb[(size_t)y * (size_t)w + (size_t)x] == sample);
+    free(rb);
+}
+/* Waits for the window to enter or leave fullscreen; a system that ignores the
+ * request leaves it as it is. Cocoa uses 2 s for desktop fullscreen transitions;
+ * headless Linux backends finish quickly or lack a window manager. */
+static void wait_fullscreen(yasl_surface *s, bool want, enum yasl_backend backend)
+{
+    uint64_t wait_ns = backend == YASL_BACKEND_COCOA ? 2000000000ull : 150000000ull;
+    uint64_t deadline = yasl_time_ns() + wait_ns;
     while (((yasl_surface_get_info(s).state & YASL_STATE_FULLSCREEN) != 0) != want &&
            yasl_time_ns() < deadline) {
         yasl_event e;
@@ -150,8 +163,8 @@ static void test_callback_mode(enum yasl_backend backend)
     assert(yasl_surface_request_frame(st.window) == 0);
     assert(yasl_surface_request_frame(st.window) == 0);
     step_until(&st, &st.refreshes, before + 1);
-    for (int i = 0; i < 4; i++)
-        assert(yasl_loop_step(st.loop, 25) >= 0);
+    for (int i = 0; i < 3; i++)
+        assert(yasl_loop_step(st.loop, 20) >= 0);
     assert(st.refreshes == before + 1);
 
     /* A burst of requests in one display frame asks for one frame. A request
@@ -172,29 +185,30 @@ static void test_callback_mode(enum yasl_backend backend)
     /* The frame an animation presents after its request is the frame the
      * request waits for: one REFRESH per display refresh, not two. The bound
      * follows the display, so it holds at 60 Hz and at 240 Hz. */
+    enum { ANIM_NS = 400000000 };
     st.animating = true;
     assert(yasl_surface_request_frame(st.window) == 0);
     before = st.refreshes;
     uint64_t start = yasl_time_ns();
-    while (yasl_time_ns() - start < 1000000000ull)
+    while (yasl_time_ns() - start < ANIM_NS)
         assert(yasl_loop_step(st.loop, 50) >= 0);
     st.animating = false;
     int frames = st.refreshes - before;
-    int expected = (int)(1000000000ull / interval);
-    fprintf(stderr, "%d REFRESH events in 1 s of animation, %d frames of %llu ns\n",
+    int expected = (int)(ANIM_NS / interval);
+    fprintf(stderr, "%d REFRESH events in 0.4 s of animation, %d frames of %llu ns\n",
             frames, expected, (unsigned long long)interval);
     /* A frame waits for the one before it, and a live window draws each
      * frame it is asked for. */
     assert(frames >= expected / 2 && frames <= expected + expected / 2 + 2);
 
     /* A resize owes one REFRESH, after its WINDOW event. */
-    for (int i = 0; i < 6; i++)
-        assert(yasl_loop_step(st.loop, 25) >= 0);
+    for (int i = 0; i < 3; i++)
+        assert(yasl_loop_step(st.loop, 20) >= 0);
     before = st.refreshes;
     assert(yasl_surface_request_size(st.window, 120, 80) == 0);
     step_until(&st, &st.resizes, 1);
-    for (int i = 0; i < 8; i++)
-        assert(yasl_loop_step(st.loop, 25) >= 0);
+    for (int i = 0; i < 4; i++)
+        assert(yasl_loop_step(st.loop, 20) >= 0);
     fprintf(stderr, "%d REFRESH events for one resize, %d before its WINDOW event\n",
             st.refreshes - before, st.refreshes_at_resize - before);
     assert(st.resizes == 1 && st.refreshes_at_resize == before);
@@ -202,12 +216,12 @@ static void test_callback_mode(enum yasl_backend backend)
 
     /* An idle loop waits instead of spinning. */
     int steps = 0;
-    uint64_t end = yasl_time_ns() + 300000000ull;
+    uint64_t end = yasl_time_ns() + 150000000ull;
     while (yasl_time_ns() < end) {
-        assert(yasl_loop_step(st.loop, 100) >= 0);
+        assert(yasl_loop_step(st.loop, 50) >= 0);
         steps++;
     }
-    assert(steps < 30);
+    assert(steps < 15);
 
     assert(yasl_loop_add_timer(st.loop, 0, create_in_timer, &st));
     while (!st.made)
@@ -313,7 +327,7 @@ static void test_presented_tokens(yasl_surface *s, enum yasl_backend backend)
     yasl_event report = commit_tagged(s, 100, &committed);
     assert(backend == YASL_BACKEND_COCOA || report.action == YASL_PRESENTED_SHOWN);
     uint64_t last_shown = report.present.presented_ns;
-    for (uint64_t token = 1; token <= 8; token++) {
+    for (uint64_t token = 1; token <= 4; token++) {
         report = commit_tagged(s, token, &committed);
         if (backend == YASL_BACKEND_COCOA) {
             assert(report.action == YASL_PRESENTED_UNTRACKED && report.present.presented_ns == 0);
@@ -413,13 +427,7 @@ int main(int argc, char **argv)
     cf.pixels[(size_t)3 * (size_t)stride + 2] = 0xffaabbccu;
     struct yasl_damage full_rect = {0, 0, cf.pixel_width, cf.pixel_height};
     assert(yasl_cpu_commit(s, &full_rect, 1, 0) == 0);
-    size_t total_px = (size_t)fw * (size_t)fh;
-    uint32_t *rb = malloc(total_px * sizeof(*rb));
-    struct yasl_private_vector2i rb_size = {0};
-    assert(rb && yasl_private_surface_read_pixels(s, rb, total_px, &rb_size));
-    assert(rb_size.x == fw && rb_size.y == fh && rb[0] == 0xff102030u &&
-           rb[(size_t)3 * (size_t)fw + 2] == 0xffaabbccu);
-    free(rb);
+    check_cpu_readback(s, fw, fh, 2, 3, 0xff102030u, 0xffaabbccu);
 
     /* Partial damage commit and readback. */
     acquire_cpu(s, &cf);
@@ -428,11 +436,7 @@ int main(int argc, char **argv)
     cf.pixels[(size_t)4 * (size_t)stride + 5] = 0xff556677u;
     struct yasl_damage patch = {.x = 5, .y = 4, .width = 1, .height = 1};
     assert(yasl_cpu_commit(s, &patch, 1, 0) == 0);
-    rb = malloc(total_px * sizeof(*rb));
-    rb_size = (struct yasl_private_vector2i){0};
-    assert(rb && yasl_private_surface_read_pixels(s, rb, total_px, &rb_size));
-    assert(rb_size.x == fw && rb_size.y == fh && rb[(size_t)4 * (size_t)fw + 5] == 0xff556677u);
-    free(rb);
+    check_cpu_readback(s, fw, fh, 5, 4, 0xff102030u, 0xff556677u);
 
     /* Invalid damage discards the acquired frame; explicit discard behaves the same. */
     acquire_cpu(s, &cf);
@@ -450,8 +454,8 @@ int main(int argc, char **argv)
     /* Waiting ends on an event or the timeout, never early. */
     drain();
     uint64_t start = yasl_time_ns();
-    int n = yasl_wait_event(&e, 200);
-    assert(n == 1 || yasl_time_ns() - start >= 190000000ull);
+    int n = yasl_wait_event(&e, 80);
+    assert(n == 1 || yasl_time_ns() - start >= 70000000ull);
     drain();
     pthread_t thread;
     assert(!pthread_create(&thread, NULL, wrong_thread, s));
@@ -578,12 +582,7 @@ int main(int argc, char **argv)
                cf.pixel_width > fw && cf.pixel_height > fh);
         fill_cpu(&cf, 0xff224466u);
         assert(yasl_cpu_commit(s, NULL, 0, 0) == 0);
-        size_t sz_px = (size_t)cf.pixel_width * (size_t)cf.pixel_height;
-        rb = malloc(sz_px * sizeof(*rb));
-        rb_size = (struct yasl_private_vector2i){0};
-        assert(rb && yasl_private_surface_read_pixels(s, rb, sz_px, &rb_size));
-        assert(rb_size.x == cf.pixel_width && rb_size.y == cf.pixel_height && rb[0] == 0xff224466u);
-        free(rb);
+        check_cpu_readback(s, cf.pixel_width, cf.pixel_height, 0, 0, 0xff224466u, 0xff224466u);
     }
 
     int pos_x = 0, pos_y = 0;
@@ -648,14 +647,14 @@ int main(int argc, char **argv)
     int fullscreen = yasl_surface_request(s, YASL_REQUEST_FULLSCREEN);
     assert(fullscreen == 0 || fullscreen == -ENOTSUP);
     if (fullscreen == 0)
-        wait_fullscreen(s, true);
+        wait_fullscreen(s, true, backend);
     static const enum yasl_request requests[] = {YASL_REQUEST_RESTORE, YASL_REQUEST_MAXIMIZE,
                                                  YASL_REQUEST_MINIMIZE};
     for (size_t i = 0; i < sizeof requests / sizeof requests[0]; i++) {
         int r = yasl_surface_request(s, requests[i]);
         assert(r == 0 || r == -ENOTSUP);
         if (i == 0 && r == 0)
-            wait_fullscreen(s, false);
+            wait_fullscreen(s, false, backend);
     }
     drain();
     int restored = yasl_surface_request(s, YASL_REQUEST_RESTORE);

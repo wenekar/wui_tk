@@ -157,16 +157,27 @@ static void cursor_names_the_hovered_row_test(void) {
     teardown(&f);
 }
 
+static void show_sheet(
+    struct fixture *f,
+    const wui_tk_list_item *items,
+    int n,
+    wui_tk_css_sheet *sheet,
+    const char *css) {
+    *sheet = (wui_tk_css_sheet){0};
+    assert(wui_tk_css_parse(sheet, wui_tk_cstr(css)) == WUI_TK_OK);
+    show(f, items, n, sheet, (wui_tk_css_scale_ctx){ .dpi_scale = 1, .cell_w = 8, .cell_h = 16 });
+}
+
+static void lint(struct fixture *f) {
+    build(f);
+    wui_tk_debug_view view = { .root = &f->root, .scene = &f->scene, .surface = &f->surface };
+    assert(wui_tk_debug_lint_scene(&view, NULL, 0) == 0);
+}
+
 static void cursor_follows_the_sheet_test(void) {
-    wui_tk_css_sheet sheet = {0};
-    assert(wui_tk_css_parse(&sheet, WUI_TK_LIT(".menu-item { cursor: text; }")) == WUI_TK_OK);
+    wui_tk_css_sheet sheet;
     struct fixture f;
-    show(
-        &f,
-        ITEMS,
-        N_ITEMS,
-        &sheet,
-        (wui_tk_css_scale_ctx){ .dpi_scale = 1, .cell_w = 8, .cell_h = 16 });
+    show_sheet(&f, ITEMS, N_ITEMS, &sheet, ".menu-item { cursor: text; }");
     pointer(&f.surface, WUI_TK_POINTER_MOTION, row_center(&f.list, 1));
     assert(wui_tk_surface_cursor(&f.surface) == WUI_TK_CURSOR_TEXT_INPUT);
     teardown(&f);
@@ -284,9 +295,7 @@ static void rows_center_and_inset_text(wui_tk_css_scale_ctx scale) {
     };
     struct fixture f;
     show(&f, items, 3, NULL, scale);
-    build(&f);
-    wui_tk_debug_view view = { .root = &f.root, .scene = &f.scene, .surface = &f.surface };
-    assert(wui_tk_debug_lint_scene(&view, NULL, 0) == 0);
+    lint(&f);
 
     wui_tk_rect2i row = wui_tk_list_item_rect(&f.list, 0);
     wui_tk_rect2i label = wui_tk_debug_text_box(&f.scene, find_text(&f.scene, "Copy"));
@@ -332,9 +341,7 @@ static void long_label_stays_inside_its_row_test(void) {
         NULL,
         (wui_tk_css_scale_ctx){ .dpi_scale = 1, .cell_w = 8, .cell_h = 16 });
     wui_tk_widget_set_fixed_size(wui_tk_list_widget(&f.list), wui_tk_vec2i_make(260, 40));
-    build(&f);
-    wui_tk_debug_view view = { .root = &f.root, .scene = &f.scene, .surface = &f.surface };
-    assert(wui_tk_debug_lint_scene(&view, NULL, 0) == 0);
+    lint(&f);
 
     wui_tk_rect2i row = wui_tk_list_item_rect(&f.list, 0);
     wui_tk_rect2i shortcut =
@@ -355,8 +362,7 @@ static void long_label_stays_inside_its_row_test(void) {
     assert(wui_tk_rect2i_end(row).x >= wui_tk_rect2i_end(shortcut).x);
 
     wui_tk_widget_set_fixed_size(wui_tk_list_widget(&f.list), wui_tk_vec2i_make(140, 40));
-    build(&f);
-    assert(wui_tk_debug_lint_scene(&view, NULL, 0) == 0);
+    lint(&f);
     assert(!find_text(&f.scene, "\xE2\x80\xA6"));
     assert(find_text(&f.scene, "Ctrl+Shift+T"));
     teardown(&f);
@@ -501,18 +507,13 @@ static void item_flags_pick_their_class_rule_test(void) {
           .action = 4,
           .flags = WUI_TK_LIST_ITEM_SUBMENU | WUI_TK_LIST_ITEM_DISABLED },
     };
-    wui_tk_css_sheet sheet = {0};
-    assert(wui_tk_css_parse(&sheet, WUI_TK_LIT(
+    wui_tk_css_sheet sheet;
+    struct fixture f;
+    show_sheet(
+        &f, items, 4, &sheet,
         ".menu-item.submenu { background: #AA0001; }"
         ".menu-item.disabled { background: #0000BB; }"
-        ".menu-item.submenu.disabled { background: #00AA00; }")) == WUI_TK_OK);
-    struct fixture f;
-    show(
-        &f,
-        items,
-        4,
-        &sheet,
-        (wui_tk_css_scale_ctx){ .dpi_scale = 1, .cell_w = 8, .cell_h = 16 });
+        ".menu-item.submenu.disabled { background: #00AA00; }");
     build(&f);
     assert(!row_filled_with(&f, 0, 0xAA0001u));
     assert(!row_filled_with(&f, 0, 0x0000BBu));
@@ -642,16 +643,9 @@ static void disabled_item_does_not_paint_hover_test(void) {
         { .label = "Enabled", .action = 1 },
         { .label = "Disabled", .action = 2, .flags = WUI_TK_LIST_ITEM_DISABLED },
     };
-    wui_tk_css_sheet sheet = {0};
-    assert(wui_tk_css_parse(&sheet, WUI_TK_LIT(
-        ".menu-item:hover { background: #11EE22; }")) == WUI_TK_OK);
+    wui_tk_css_sheet sheet;
     struct fixture f;
-    show(
-        &f,
-        items,
-        2,
-        &sheet,
-        (wui_tk_css_scale_ctx){ .dpi_scale = 1, .cell_w = 8, .cell_h = 16 });
+    show_sheet(&f, items, 2, &sheet, ".menu-item:hover { background: #11EE22; }");
     pointer(&f.surface, WUI_TK_POINTER_MOTION, row_center(&f.list, 1));
     build(&f);
     assert(!row_filled_with(&f, 1, 0x11EE22u));

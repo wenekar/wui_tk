@@ -327,6 +327,16 @@ if not meson.is_subproject()
             'LSAN_OPTIONS': 'report_objects=1',
         },
     )
+    tsan_options = sanitizer_common + ':history_size=7:second_deadlock_stack=1'
+    if system == 'linux'
+        tsan_options += ':suppressions=' + meson.current_source_dir() / 'tests' / 'sanitizers' / 'tsan.supp'
+    endif
+    add_test_setup(
+        'tsan',
+        env: {
+            'TSAN_OPTIONS': tsan_options,
+        },
+    )
 endif
 
 if get_option('tests')

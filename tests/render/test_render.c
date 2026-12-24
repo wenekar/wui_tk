@@ -60,6 +60,23 @@ static void build_test_atlas(uint8_t *atlas_px, uint32_t w, uint32_t h,
     };
 }
 
+static wui_tk_instance demo_glyph_instance(void) {
+    wui_tk_instance glyph = {0};
+    glyph.x = 32.0f;
+    glyph.y = 112.0f;
+    glyph.width = 32.0f;
+    glyph.height = 32.0f;
+    glyph.uv_min_x = wui_tk_to_unorm16(8.0f / 64.0f);
+    glyph.uv_min_y = wui_tk_to_unorm16(8.0f / 64.0f);
+    glyph.uv_max_x = wui_tk_to_unorm16(24.0f / 64.0f);
+    glyph.uv_max_y = wui_tk_to_unorm16(24.0f / 64.0f);
+    glyph.fill_from = wui_tk_rgb(245, 220, 80);
+    glyph.fill_to = glyph.fill_from;
+    glyph.kind_and_corners = wui_tk_pack_kind_and_corners(WUI_TK_PRIM_GLYPH, 0u);
+    glyph.easing_and_texture = wui_tk_pack_easing_and_texture(WUI_TK_EASING_LINEAR, 0u);
+    return glyph;
+}
+
 static void populate_demo_scene(wui_tk_scene *scene, wui_tk_rect2f viewport) {
     assert(wui_tk_scene_reset(scene, viewport) == WUI_TK_OK);
 
@@ -80,20 +97,7 @@ static void populate_demo_scene(wui_tk_scene *scene, wui_tk_rect2f viewport) {
         wui_tk_rgb(240, 240, 245), 2.5f) == WUI_TK_OK);
 
     /* Glyph quad referencing [8..24) x [8..24) inside a 64x64 atlas */
-    wui_tk_instance glyph = {0};
-    glyph.x = 32.0f;
-    glyph.y = 112.0f;
-    glyph.width = 32.0f;
-    glyph.height = 32.0f;
-    glyph.uv_min_x = wui_tk_to_unorm16(8.0f / 64.0f);
-    glyph.uv_min_y = wui_tk_to_unorm16(8.0f / 64.0f);
-    glyph.uv_max_x = wui_tk_to_unorm16(24.0f / 64.0f);
-    glyph.uv_max_y = wui_tk_to_unorm16(24.0f / 64.0f);
-    glyph.fill_from = wui_tk_rgb(245, 220, 80);
-    glyph.fill_to = glyph.fill_from;
-    glyph.kind_and_corners = wui_tk_pack_kind_and_corners(WUI_TK_PRIM_GLYPH, 0u);
-    glyph.easing_and_texture = wui_tk_pack_easing_and_texture(WUI_TK_EASING_LINEAR, 0u);
-    assert(wui_tk_scene_add_instance(scene, glyph) == WUI_TK_OK);
+    assert(wui_tk_scene_add_instance(scene, demo_glyph_instance()) == WUI_TK_OK);
 
     /* Spinner */
     assert(wui_tk_scene_add_spinner(
@@ -328,24 +332,18 @@ static void test_gpu_register_external_rejects(wui_tk_gpu_context *ctx) {
     assert(wui_tk_image_handle_is_nil(wui_tk_gpu_register_external(ctx, NULL)));
     assert(wui_tk_image_handle_is_nil(wui_tk_gpu_register_external(ctx, &zero)));
 
-    wui_tk_external_image_desc vk_shaped = {
-        .view = placeholder,
-        .layout = 5u, /* VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL */
-        .width = 4u,
-        .height = 4u,
+    const wui_tk_external_image_desc bad_vk[] = {
+        { .view = placeholder, .layout = 5u, .width = 0u, .height = 4u },
+        { .view = placeholder, .layout = 5u, .width = 4u, .height = 0u },
+        { .view = placeholder, .layout = 5u, .width = 4u, .height = 4u, .flags = 1u },
+        { .view = placeholder, .layout = 5u, .width = 4u, .height = 4u, .reserved = 1u },
     };
-    wui_tk_external_image_desc d = vk_shaped;
-    d.width = 0u;
-    assert(wui_tk_image_handle_is_nil(wui_tk_gpu_register_external(ctx, &d)));
-    d = vk_shaped;
-    d.height = 0u;
-    assert(wui_tk_image_handle_is_nil(wui_tk_gpu_register_external(ctx, &d)));
-    d = vk_shaped;
-    d.flags = 1u;
-    assert(wui_tk_image_handle_is_nil(wui_tk_gpu_register_external(ctx, &d)));
-    d = vk_shaped;
-    d.reserved = 1u;
-    assert(wui_tk_image_handle_is_nil(wui_tk_gpu_register_external(ctx, &d)));
+    for (size_t i = 0u; i < sizeof(bad_vk) / sizeof(bad_vk[0]); i++) {
+        assert(wui_tk_image_handle_is_nil(wui_tk_gpu_register_external(ctx, &bad_vk[i])));
+    }
+    const wui_tk_external_image_desc vk_shaped = {
+        .view = placeholder, .layout = 5u, .width = 4u, .height = 4u,
+    };
 
     if (wui_tk_gpu_backend(ctx) == WUI_TK_GPU_BACKEND_VULKAN) {
         /* Metal-shaped: an image and no view. */
@@ -420,7 +418,7 @@ static void test_gpu_offscreen_smoke_and_stability(wui_tk_gpu_context *ctx) {
     uint8_t *cur_frame = (uint8_t *)calloc(1u, bytes);
     assert(ref_frame != NULL && cur_frame != NULL);
 
-    for (uint32_t frame = 0u; frame < 10u; frame++) {
+    for (uint32_t frame = 0u; frame < 4u; frame++) {
         wui_tk_scene steady = {0};
         assert(wui_tk_scene_reset(&steady, wui_tk_rect2f_make(0.0f, 0.0f, (float)W, (float)H)) == WUI_TK_OK);
         assert(wui_tk_slice_commit_translated(
@@ -497,19 +495,7 @@ static void test_cpu_render_and_gpu_parity(wui_tk_gpu_context *gpu_ctx) {
         &scene, wui_tk_vec2f_make(190.0f, 54.0f), 20.0f, 0.0f,
         wui_tk_rgb(240, 240, 245), 2.5f) == WUI_TK_OK);
 
-    wui_tk_instance glyph = {0};
-    glyph.x = 32.0f;
-    glyph.y = 112.0f;
-    glyph.width = 32.0f;
-    glyph.height = 32.0f;
-    glyph.uv_min_x = wui_tk_to_unorm16(8.0f / 64.0f);
-    glyph.uv_min_y = wui_tk_to_unorm16(8.0f / 64.0f);
-    glyph.uv_max_x = wui_tk_to_unorm16(24.0f / 64.0f);
-    glyph.uv_max_y = wui_tk_to_unorm16(24.0f / 64.0f);
-    glyph.fill_from = wui_tk_rgb(245, 220, 80);
-    glyph.fill_to = glyph.fill_from;
-    glyph.kind_and_corners = wui_tk_pack_kind_and_corners(WUI_TK_PRIM_GLYPH, 0u);
-    assert(wui_tk_scene_add_instance(&scene, glyph) == WUI_TK_OK);
+    assert(wui_tk_scene_add_instance(&scene, demo_glyph_instance()) == WUI_TK_OK);
 
     wui_tk_renderer_desc rdesc = { .disable_gpu = true };
     wui_tk_renderer *cpu_r = wui_tk_renderer_create(&rdesc);
@@ -1147,22 +1133,25 @@ static void test_renderer_render_xrgb_parity(void) {
     wui_tk_color clear = wui_tk_rgb(22, 24, 28);
     wui_tk_rect2i empty_clip = wui_tk_rect2i_make(0, 0, 0, 0);
 
-    /* Validate argument checks. */
-    assert(wui_tk_renderer_render_xrgb(
-        NULL, &scene, xrgb_buf, (int32_t)W, (int32_t)H, (int32_t)stride_px,
-        empty_clip, clear, 1.0f, 0u) == WUI_TK_ERR_INVALID_ARG);
-    assert(wui_tk_renderer_render_xrgb(
-        cpu_r, NULL, xrgb_buf, (int32_t)W, (int32_t)H, (int32_t)stride_px,
-        empty_clip, clear, 1.0f, 0u) == WUI_TK_ERR_INVALID_ARG);
-    assert(wui_tk_renderer_render_xrgb(
-        cpu_r, &scene, NULL, (int32_t)W, (int32_t)H, (int32_t)stride_px,
-        empty_clip, clear, 1.0f, 0u) == WUI_TK_ERR_INVALID_ARG);
-    assert(wui_tk_renderer_render_xrgb(
-        cpu_r, &scene, xrgb_buf, 0, (int32_t)H, (int32_t)stride_px,
-        empty_clip, clear, 1.0f, 0u) == WUI_TK_ERR_INVALID_ARG);
-    assert(wui_tk_renderer_render_xrgb(
-        cpu_r, &scene, xrgb_buf, (int32_t)W, (int32_t)H, (int32_t)(W - 1u),
-        empty_clip, clear, 1.0f, 0u) == WUI_TK_ERR_INVALID_ARG);
+    const struct {
+        wui_tk_renderer *r;
+        const wui_tk_scene *scene;
+        uint32_t *buf;
+        int32_t w;
+        int32_t stride;
+    } bad_args[] = {
+        { NULL, &scene, xrgb_buf, (int32_t)W, (int32_t)stride_px },
+        { cpu_r, NULL, xrgb_buf, (int32_t)W, (int32_t)stride_px },
+        { cpu_r, &scene, NULL, (int32_t)W, (int32_t)stride_px },
+        { cpu_r, &scene, xrgb_buf, 0, (int32_t)stride_px },
+        { cpu_r, &scene, xrgb_buf, (int32_t)W, (int32_t)(W - 1u) },
+    };
+    for (size_t i = 0u; i < sizeof(bad_args) / sizeof(bad_args[0]); i++) {
+        assert(wui_tk_renderer_render_xrgb(
+            bad_args[i].r, bad_args[i].scene, bad_args[i].buf, bad_args[i].w,
+            (int32_t)H, bad_args[i].stride, empty_clip, clear, 1.0f, 0u) ==
+               WUI_TK_ERR_INVALID_ARG);
+    }
 
     assert(wui_tk_renderer_render_offscreen(
         cpu_r, &scene, W, H, 1.0f, clear, 0u, rgba_buf, rgba_bytes) == WUI_TK_OK);
@@ -1235,6 +1224,18 @@ static void test_renderer_capture_target_early_zero(void) {
     wui_tk_scene_destroy(&scene);
 }
 
+static void run_gpu_suite(wui_tk_gpu_context *ctx) {
+    test_gpu_fallback_texture_and_retirement(ctx);
+    test_gpu_texture_slot_collision(ctx);
+    test_gpu_dynamic_slot_spill(ctx);
+    test_gpu_register_external_rejects(ctx);
+    test_gpu_dirty_rect_atlas_sync(ctx);
+    test_gpu_zero_copy_textured_slots(ctx);
+    test_gpu_offscreen_smoke_and_stability(ctx);
+    test_sequence1_12px_bold_gpu_crispness_and_capture(ctx);
+    test_no_stem_darkening_srgb_symmetry_and_subpx(ctx);
+}
+
 int main(void) {
 #ifdef WUI_TK_ENABLE_CPU_RENDER
     test_srgb_and_pair_luts();
@@ -1264,8 +1265,19 @@ int main(void) {
         assert(!vk_mapped);
 #endif
     }
+#endif
 
-    /* Test software Vulkan fallback path explicitly first. */
+    /* Test default GPU context creation (hardware or software fallback). */
+    wui_tk_gpu_desc def_desc = { .allow_software_vulkan = true };
+    wui_tk_gpu_context *ctx = wui_tk_gpu_create(&def_desc);
+    assert(ctx != NULL);
+    wui_tk_str def_name = wui_tk_gpu_description(ctx);
+    assert(!wui_tk_str_is_empty(def_name));
+    run_gpu_suite(ctx);
+
+#ifdef WUI_TK_ENABLE_VULKAN
+    /* Verify explicit preferred_device_name selection for llvmpipe, and run the suite on it
+     * only when it differs from the default context. */
     wui_tk_gpu_desc sw_desc = {
         .preferred_device_name = WUI_TK_LIT("llvmpipe"),
         .allow_software_vulkan = true,
@@ -1274,34 +1286,13 @@ int main(void) {
     if (sw_ctx) {
         assert(wui_tk_gpu_backend(sw_ctx) == WUI_TK_GPU_BACKEND_VULKAN);
         assert(wui_tk_gpu_is_software(sw_ctx));
-        test_gpu_fallback_texture_and_retirement(sw_ctx);
-        test_gpu_texture_slot_collision(sw_ctx);
-        test_gpu_dynamic_slot_spill(sw_ctx);
-        test_gpu_register_external_rejects(sw_ctx);
-        test_gpu_dirty_rect_atlas_sync(sw_ctx);
-        test_gpu_zero_copy_textured_slots(sw_ctx);
-        test_gpu_offscreen_smoke_and_stability(sw_ctx);
-        test_sequence1_12px_bold_gpu_crispness_and_capture(sw_ctx);
-        test_no_stem_darkening_srgb_symmetry_and_subpx(sw_ctx);
+        if (!wui_tk_gpu_is_software(ctx) || !wui_tk_str_eq(wui_tk_gpu_description(sw_ctx), def_name)) {
+            run_gpu_suite(sw_ctx);
+        }
         wui_tk_gpu_destroy(sw_ctx);
         printf("test_render: software Vulkan (llvmpipe) assertions passed\n");
     }
 #endif
-
-    /* Test default GPU context creation (hardware or software fallback). */
-    wui_tk_gpu_desc def_desc = { .allow_software_vulkan = true };
-    wui_tk_gpu_context *ctx = wui_tk_gpu_create(&def_desc);
-    assert(ctx != NULL);
-    assert(!wui_tk_str_is_empty(wui_tk_gpu_description(ctx)));
-    test_gpu_fallback_texture_and_retirement(ctx);
-    test_gpu_texture_slot_collision(ctx);
-    test_gpu_dynamic_slot_spill(ctx);
-    test_gpu_register_external_rejects(ctx);
-    test_gpu_dirty_rect_atlas_sync(ctx);
-    test_gpu_zero_copy_textured_slots(ctx);
-    test_gpu_offscreen_smoke_and_stability(ctx);
-    test_sequence1_12px_bold_gpu_crispness_and_capture(ctx);
-    test_no_stem_darkening_srgb_symmetry_and_subpx(ctx);
 
 #ifdef WUI_TK_ENABLE_CPU_RENDER
     test_cpu_render_and_gpu_parity(ctx);

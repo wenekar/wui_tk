@@ -1,0 +1,6 @@
+# Mesa's uninstrumented Vulkan ICDs and lavapipe's LLVM JIT race internally on unload/JIT.
+called_from_lib:libvulkan_radeon.so
+called_from_lib:libvulkan_lvp.so
+called_from_lib:libLLVM.so
+# AccessKit's Rust zbus async-io teardown races inside the uninstrumented shared library.
+called_from_lib:libaccesskit-c-0.23.so.0

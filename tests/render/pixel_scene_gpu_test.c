@@ -138,6 +138,25 @@ static void assert_buffers_close(
 }
 #endif
 
+#ifdef WUI_TK_ENABLE_VULKAN
+static void check_dual_fallback_parity(
+    wui_tk_gpu_context *ctx, wui_tk_renderer *r, const wui_tk_scene *scene,
+    uint32_t w, uint32_t h, wui_tk_color clear, const uint8_t *ref_gpu, const char *label) {
+    if (wui_tk_gpu_backend(ctx) != WUI_TK_GPU_BACKEND_VULKAN) {
+        return;
+    }
+    const size_t bytes = (size_t)w * (size_t)h * 4u;
+    uint8_t *gpu_fb = (uint8_t *)calloc(bytes, 1u);
+    assert(gpu_fb);
+    ctx->test_disable_dual_src = true;
+    assert(wui_tk_renderer_render_offscreen(r, scene, w, h, 1.0f, clear, 0u, gpu_fb, bytes) ==
+           WUI_TK_OK);
+    ctx->test_disable_dual_src = false;
+    assert_buffers_close(ref_gpu, gpu_fb, w, h, 1, 0u, label);
+    free(gpu_fb);
+}
+#endif
+
 #ifdef WUI_TK_ENABLE_CPU_RENDER
 static void render_cpu_rgba(
     wui_tk_renderer *r, const wui_tk_scene *scene, uint32_t w, uint32_t h,
@@ -265,15 +284,7 @@ static int case_pixel_ops_offscreen(void) {
 #ifdef WUI_TK_ENABLE_VULKAN
     /* Dual-source vs single-output fallback parity on Vulkan. */
     wui_tk_gpu_context *ctx = wui_tk_renderer_gpu(r);
-    if (wui_tk_gpu_backend(ctx) == WUI_TK_GPU_BACKEND_VULKAN) {
-        uint8_t *gpu_fb = (uint8_t *)calloc(BYTES, 1u);
-        assert(gpu_fb);
-        ctx->test_disable_dual_src = true;
-        assert(wui_tk_renderer_render_offscreen(r, &scene, W, H, 1.0f, clear, 0u, gpu_fb, BYTES) == WUI_TK_OK);
-        ctx->test_disable_dual_src = false;
-        assert_buffers_close(gpu, gpu_fb, W, H, 1, 0u, "pixel-ops dual vs fallback");
-        free(gpu_fb);
-    }
+    check_dual_fallback_parity(ctx, r, &scene, W, H, clear, gpu, "pixel-ops dual vs fallback");
 #endif
 
 #ifdef WUI_TK_ENABLE_CPU_RENDER
@@ -347,15 +358,8 @@ static int case_pixel_ops_offscreen(void) {
         assert_rgba_near(gpu, W, 86u, 78u, 230, 210, 40, 255, 1, "gpu cpu_img center");
 
 #ifdef WUI_TK_ENABLE_VULKAN
-        if (wui_tk_gpu_backend(ctx) == WUI_TK_GPU_BACKEND_VULKAN) {
-            uint8_t *gpu_fb = (uint8_t *)calloc(BYTES, 1u);
-            assert(gpu_fb);
-            ctx->test_disable_dual_src = true;
-            assert(wui_tk_renderer_render_offscreen(r, &scene, W, H, 1.0f, clear, 0u, gpu_fb, BYTES) == WUI_TK_OK);
-            ctx->test_disable_dual_src = false;
-            assert_buffers_close(gpu, gpu_fb, W, H, 1, 0u, "rounded primitives dual vs fallback");
-            free(gpu_fb);
-        }
+        check_dual_fallback_parity(
+            ctx, r, &scene, W, H, clear, gpu, "rounded primitives dual vs fallback");
 #endif
 
 #ifdef WUI_TK_ENABLE_CPU_RENDER
@@ -570,6 +574,60 @@ static int case_gpu_images(void) {
     return 0;
 }
 
+#ifdef WUI_TK_ENABLE_VULKAN
+static void upload_ext_image_and_signal(
+    wui_tk_gpu_context *ctx, VkCommandPool pool, VkImage image, uint32_t w, uint32_t h,
+    const void *pixels, size_t byte_len, wui_tk_vk_buffer *stage, VkSemaphore sem) {
+    assert(wui_tk_vk_buffer_ensure_staging(ctx, stage, byte_len));
+    memcpy(stage->mapped, pixels, byte_len);
+
+    VkCommandBufferAllocateInfo cbinfo = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = pool,
+        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        .commandBufferCount = 1u,
+    };
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    assert(ctx->vk.AllocateCommandBuffers(ctx->device, &cbinfo, &cmd) == VK_SUCCESS);
+    VkCommandBufferBeginInfo binfo = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+    };
+    assert(ctx->vk.BeginCommandBuffer(cmd, &binfo) == VK_SUCCESS);
+    wui_tk_vk_record_image_barrier(
+        ctx, cmd, image,
+        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+        VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    VkBufferImageCopy copy = {
+        .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u },
+        .imageExtent = { w, h, 1u },
+    };
+    ctx->vk.CmdCopyBufferToImage(
+        cmd, stage->buffer, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &copy);
+    assert(ctx->vk.EndCommandBuffer(cmd) == VK_SUCCESS);
+
+    VkCommandBufferSubmitInfo csub = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+        .commandBuffer = cmd,
+    };
+    VkSemaphoreSubmitInfo ssig = {
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+        .semaphore = sem,
+        .value = 1u,
+        .stageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+    };
+    VkSubmitInfo2 sub = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+        .commandBufferInfoCount = 1u,
+        .pCommandBufferInfos = &csub,
+        .signalSemaphoreInfoCount = 1u,
+        .pSignalSemaphoreInfos = &ssig,
+    };
+    assert(ctx->vk.QueueSubmit2(ctx->graphics_queue, 1u, &sub, VK_NULL_HANDLE) == VK_SUCCESS);
+}
+#endif
+
 static int case_external_vk_image(void) {
 #ifndef WUI_TK_ENABLE_VULKAN
     return SKIP;
@@ -602,10 +660,6 @@ static int case_external_vk_image(void) {
             p[3] = 255u;
         }
     }
-    wui_tk_vk_buffer stage = {0};
-    assert(wui_tk_vk_buffer_ensure_staging(ctx, &stage, sizeof(frame_px)));
-    memcpy(stage.mapped, frame_px, sizeof(frame_px));
-
     VkSemaphoreTypeCreateInfo tinfo = {
         .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
         .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE,
@@ -624,50 +678,9 @@ static int case_external_vk_image(void) {
     };
     VkCommandPool pool = VK_NULL_HANDLE;
     assert(ctx->vk.CreateCommandPool(ctx->device, &cpinfo, NULL, &pool) == VK_SUCCESS);
-    VkCommandBufferAllocateInfo cbinfo = {
-        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-        .commandPool = pool,
-        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-        .commandBufferCount = 1u,
-    };
-    VkCommandBuffer cmd = VK_NULL_HANDLE;
-    assert(ctx->vk.AllocateCommandBuffers(ctx->device, &cbinfo, &cmd) == VK_SUCCESS);
-    VkCommandBufferBeginInfo binfo = {
-        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
-    };
-    assert(ctx->vk.BeginCommandBuffer(cmd, &binfo) == VK_SUCCESS);
-    wui_tk_vk_record_image_barrier(
-        ctx, cmd, ext.image,
-        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-        VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
-        VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-    VkBufferImageCopy copy = {
-        .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u },
-        .imageExtent = { 8u, 8u, 1u },
-    };
-    ctx->vk.CmdCopyBufferToImage(
-        cmd, stage.buffer, ext.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &copy);
-    assert(ctx->vk.EndCommandBuffer(cmd) == VK_SUCCESS);
-
-    VkCommandBufferSubmitInfo csub = {
-        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
-        .commandBuffer = cmd,
-    };
-    VkSemaphoreSubmitInfo ssig = {
-        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
-        .semaphore = ext_sem,
-        .value = 1u,
-        .stageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
-    };
-    VkSubmitInfo2 sub = {
-        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
-        .commandBufferInfoCount = 1u,
-        .pCommandBufferInfos = &csub,
-        .signalSemaphoreInfoCount = 1u,
-        .pSignalSemaphoreInfos = &ssig,
-    };
-    assert(ctx->vk.QueueSubmit2(ctx->graphics_queue, 1u, &sub, VK_NULL_HANDLE) == VK_SUCCESS);
+    wui_tk_vk_buffer stage = {0};
+    upload_ext_image_and_signal(
+        ctx, pool, ext.image, 8u, 8u, frame_px, sizeof(frame_px), &stage, ext_sem);
 
     /* Register external image with layout=TRANSFER_DST_OPTIMAL and wait=ext_sem@1. */
     wui_tk_external_image_desc edesc = {
@@ -744,41 +757,8 @@ static int case_external_vk_image(void) {
         mag_px[i * 4 + 3] = 255u;
     }
     wui_tk_vk_buffer stage2 = {0};
-    assert(wui_tk_vk_buffer_ensure_staging(ctx, &stage2, sizeof(mag_px)));
-    memcpy(stage2.mapped, mag_px, sizeof(mag_px));
-    VkCommandBuffer cmd2 = VK_NULL_HANDLE;
-    assert(ctx->vk.AllocateCommandBuffers(ctx->device, &cbinfo, &cmd2) == VK_SUCCESS);
-    assert(ctx->vk.BeginCommandBuffer(cmd2, &binfo) == VK_SUCCESS);
-    wui_tk_vk_record_image_barrier(
-        ctx, cmd2, ext_unref.image,
-        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-        VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
-        VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-    VkBufferImageCopy copy2 = {
-        .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u },
-        .imageExtent = { 4u, 4u, 1u },
-    };
-    ctx->vk.CmdCopyBufferToImage(
-        cmd2, stage2.buffer, ext_unref.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &copy2);
-    assert(ctx->vk.EndCommandBuffer(cmd2) == VK_SUCCESS);
-    VkCommandBufferSubmitInfo csub2 = {
-        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
-        .commandBuffer = cmd2,
-    };
-    VkSemaphoreSubmitInfo ssig2 = {
-        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
-        .semaphore = unref_sem,
-        .value = 1u,
-        .stageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
-    };
-    VkSubmitInfo2 sub2 = {
-        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
-        .commandBufferInfoCount = 1u,
-        .pCommandBufferInfos = &csub2,
-        .signalSemaphoreInfoCount = 1u,
-        .pSignalSemaphoreInfos = &ssig2,
-    };
-    assert(ctx->vk.QueueSubmit2(ctx->graphics_queue, 1u, &sub2, VK_NULL_HANDLE) == VK_SUCCESS);
+    upload_ext_image_and_signal(
+        ctx, pool, ext_unref.image, 4u, 4u, mag_px, sizeof(mag_px), &stage2, unref_sem);
 
     /* Sample ext_unref via logical instance AND pixel-space op to verify both paths order the
      * semaphore wait before the layout transition. */
@@ -915,15 +895,7 @@ static int case_paths_and_rect_f(void) {
 
 #ifdef WUI_TK_ENABLE_VULKAN
     wui_tk_gpu_context *ctx = wui_tk_renderer_gpu(r);
-    if (wui_tk_gpu_backend(ctx) == WUI_TK_GPU_BACKEND_VULKAN) {
-        uint8_t *gpu_fb = (uint8_t *)calloc(BYTES, 1u);
-        assert(gpu_fb);
-        ctx->test_disable_dual_src = true;
-        assert(wui_tk_renderer_render_offscreen(r, &scene, W, H, 1.0f, clear, 0u, gpu_fb, BYTES) == WUI_TK_OK);
-        ctx->test_disable_dual_src = false;
-        assert_buffers_close(gpu, gpu_fb, W, H, 1, 0u, "paths dual vs fallback");
-        free(gpu_fb);
-    }
+    check_dual_fallback_parity(ctx, r, &scene, W, H, clear, gpu, "paths dual vs fallback");
 #endif
 
 #ifdef WUI_TK_ENABLE_CPU_RENDER

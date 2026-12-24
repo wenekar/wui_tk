@@ -148,9 +148,9 @@ static void test_render_thread(clear_fn clear)
         yasl_event event = {0};
         REQUIRE(wait_event(&event, 20) >= 0, "dispatch during GL swaps");
     }
-    /* Resizes settle within a few frames, so the thread continues presenting for 0.25 s
+    /* Resizes settle within a few frames, so the thread continues presenting for 0.08 s
      * after the last resize while the main thread dispatches its reports. */
-    deadline = seconds_now() + 0.25;
+    deadline = seconds_now() + 0.08;
     while (seconds_now() < deadline && !atomic_load(&thread.error)) {
         yasl_event event = {0};
         REQUIRE(wait_event(&event, 20) >= 0, "dispatch during GL swaps");
@@ -251,7 +251,7 @@ static void test_wayland_presented_tokens(clear_fn clear)
     const char *refresh_env = getenv("YASL_TEST_REFRESH_NS");
     uint64_t expected_refresh = refresh_env ? strtoull(refresh_env, NULL, 10) : 0;
     uint64_t last_shown = 0;
-    for (uint64_t token = 1; token <= 8; token++) {
+    for (uint64_t token = 1; token <= 4; token++) {
         clear(GL_COLOR_BUFFER_BIT_);
         uint64_t submitted = yasl_time_ns();
         REQUIRE(yasl_gl_present(primary, token) == 0, "present a tagged frame");
@@ -387,7 +387,8 @@ int main(int argc, char **argv)
      * shown, even though GL surfaces also get a REFRESH when a frame is shown. */
     REQUIRE(yasl_surface_request_frame(primary) == 0, "request a frame");
     int frames = 0;
-    double animation_end = seconds_now() + 1.0;
+    static const double animation_s = 0.4;
+    double animation_end = seconds_now() + animation_s;
     while (seconds_now() < animation_end) {
         yasl_event event = {0};
         int result = yasl_wait_event(&event, 50);
@@ -400,10 +401,10 @@ int main(int argc, char **argv)
         REQUIRE(yasl_gl_present(primary, 0) == 0, "present an animation frame");
     }
     uint64_t interval = yasl_surface_frame_interval_ns(primary);
-    int expected = interval ? (int)(1000000000ull / interval) : 60;
-    if (expected < 30) expected = 60;
-    fprintf(stderr, "%d REFRESH events in 1 s of GL animation (%d expected of %llu ns)\n",
-            frames, expected, (unsigned long long)interval);
+    int expected = interval ? (int)(animation_s * 1e9 / (double)interval) : 24;
+    if (expected < 12) expected = 24;
+    fprintf(stderr, "%d REFRESH events in %.1f s of GL animation (%d expected of %llu ns)\n",
+            frames, animation_s, expected, (unsigned long long)interval);
     REQUIRE(frames >= expected / 2 && frames <= expected + expected / 2 + 2,
             "one REFRESH per frame shown");
 

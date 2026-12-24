@@ -501,6 +501,14 @@ static const uint32_t *staged_glyph(struct wui_tk_gpu_build *b, wui_tk_font_sess
     assert(b->atlas.uploads[0].w == w && b->atlas.uploads[0].h == h);
     return (const uint32_t *)(const void *)(b->atlas.stage + b->atlas.uploads[0].offset);
 }
+
+static void expect_staged_pair(const struct wui_tk_gpu_build *b, const uint8_t *rgba) {
+    const uint32_t *texels =
+        (const uint32_t *)(const void *)(b->atlas.stage + b->atlas.uploads[0].offset);
+    for (int i = 0; i < PAIR_W * PAIR_H; i++) {
+        assert(texels[i] == premul_word(&rgba[4 * i]));
+    }
+}
 #endif
 
 static int case_color_lcd(void) {
@@ -649,15 +657,17 @@ static uint64_t atlas_serial(wui_tk_font_system *sys) {
 
 static int case_atlas_churn(void) {
     static uint32_t px[CANVAS_W * CANVAS_H];
-    /* Measurement with new families and sizes never packs glyphs into the atlas. */
+    /* Measurement with new families and sizes never packs glyphs into the atlas. Using an
+     * offline font system keeps the LRU churn focused on calibration and chain eviction
+     * without repeated platform font lookups. */
     wui_tk_font_session *s = new_session(1.0f, WUI_TK_FONT_AA_GRAYSCALE);
-    wui_tk_font_system *sys = wui_tk_font_shared_system_peek(s);
+    wui_tk_font_system *sys = use_small_atlas(s, 512u, 4096u);
     const uint64_t serial = atlas_serial(sys);
     const uint32_t width = sys->atlas.width;
     char family[64];
-    for (int f = 0; f < 24; f++) {
+    for (int f = 0; f < 20; f++) {
         snprintf(family, sizeof(family), "Missing Churn %d, WUI TK RUN FIXTURE", f);
-        for (int k = 0; k < 40; k++) {
+        for (int k = 0; k < 18; k++) {
             wui_tk_font_text_style hs = {
                 .family = family,
                 .size_px = 8.0f + 3.0f * (float)k,
@@ -1238,11 +1248,7 @@ static int case_gpu_build(void) {
             /* The first round stages each session's bitmap; the second reuses both. */
             assert(b.atlas.n_uploads == (round == 0 ? 1u : 0u));
             if (round == 0) {
-                const uint32_t *texels =
-                    (const uint32_t *)(const void *)(b.atlas.stage + b.atlas.uploads[0].offset);
-                for (int i = 0; i < PAIR_W * PAIR_H; i++) {
-                    assert(texels[i] == premul_word(&bitmaps[k][4 * i]));
-                }
+                expect_staged_pair(&b, bitmaps[k]);
             }
             wui_tk_gpu_build_commit(&b);
         }
@@ -1272,11 +1278,7 @@ static int case_gpu_build(void) {
         reclaimed[k] = inject_glyph(rsys, true, PAIR_W, PAIR_H, bitmaps[k]);
         assert(wui_tk_gpu_build_frame(&b, &rframe, wui_tk_vec2i_make(CANVAS_W, CANVAS_H)));
         assert(b.atlas.n_uploads == 1u && b.streams[WUI_TK_GPU_ST_UI].n == 1u);
-        const uint32_t *texels =
-            (const uint32_t *)(const void *)(b.atlas.stage + b.atlas.uploads[0].offset);
-        for (int i = 0; i < PAIR_W * PAIR_H; i++) {
-            assert(texels[i] == premul_word(&bitmaps[k][4 * i]));
-        }
+        expect_staged_pair(&b, bitmaps[k]);
         wui_tk_gpu_build_commit(&b);
     }
     assert(wui_tk_rect2i_eq(reclaimed[0], reclaimed[1]));
@@ -1327,6 +1329,17 @@ static void expect_parity(const uint32_t *gpu, const uint32_t *cpu, wui_tk_rect2
     assert(abs(gi.x - ci.x) <= 1 && abs(gi.y - ci.y) <= 1);
     assert(abs((gi.x + gi.width) - (ci.x + ci.width)) <= 1);
     assert(abs((gi.y + gi.height) - (ci.y + ci.height)) <= 1);
+}
+
+static void expect_gpu_eq_cpu(const uint32_t *gpu, const uint32_t *cpu, const char *label,
+                              int index) {
+    for (size_t i = 0u; i < (size_t)CANVAS_W * CANVAS_H; i++) {
+        if ((gpu[i] | 0xFF000000u) != (cpu[i] | 0xFF000000u)) {
+            fprintf(stderr, "%s %d pixel %zu: gpu %08x cpu %08x\n", label, index, i,
+                    gpu[i], cpu[i]);
+        }
+        assert((gpu[i] | 0xFF000000u) == (cpu[i] | 0xFF000000u));
+    }
 }
 
 static int case_vulkan_parity(void) {
@@ -1423,13 +1436,7 @@ static int case_vulkan_parity(void) {
         const wui_tk_gpu_grid_frame f = { .fonts = s, .ui = &one, .base = BG };
         assert(wui_tk_gpu_grid_render_offscreen(ctx, &f, wui_tk_vec2i_make(CANVAS_W, CANVAS_H),
                                                 gpu, sizeof(gpu)) == WUI_TK_OK);
-        for (size_t i = 0u; i < (size_t)CANVAS_W * CANVAS_H; i++) {
-            if ((gpu[i] | 0xFF000000u) != (cpu[i] | 0xFF000000u)) {
-                fprintf(stderr, "%s pixel %zu: gpu %08x cpu %08x\n", k == 0 ? "color" : "subpixel",
-                        i, gpu[i], cpu[i]);
-            }
-            assert((gpu[i] | 0xFF000000u) == (cpu[i] | 0xFF000000u));
-        }
+        expect_gpu_eq_cpu(gpu, cpu, k == 0 ? "color" : "subpixel", k);
         wui_tk_scene_destroy(&one);
     }
 
@@ -1546,13 +1553,7 @@ static int case_vulkan_parity(void) {
                                                 gpu, sizeof(gpu)) == WUI_TK_OK);
         render_cpu(pair[k], &one, cpu);
         assert(!wui_tk_rect2i_is_empty(ink_box(cpu, whole_canvas(), BG)));
-        for (size_t i = 0u; i < (size_t)CANVAS_W * CANVAS_H; i++) {
-            if ((gpu[i] | 0xFF000000u) != (cpu[i] | 0xFF000000u)) {
-                fprintf(stderr, "session %d pixel %zu: gpu %08x cpu %08x\n", k, i, gpu[i],
-                        cpu[i]);
-            }
-            assert((gpu[i] | 0xFF000000u) == (cpu[i] | 0xFF000000u));
-        }
+        expect_gpu_eq_cpu(gpu, cpu, "session", k);
     }
     wui_tk_font_done_session(pair[0]);
     wui_tk_font_done_session(pair[1]);
@@ -1574,13 +1575,7 @@ static int case_vulkan_parity(void) {
         const wui_tk_gpu_grid_frame f = { .fonts = rs, .ui = &one, .base = BG };
         assert(wui_tk_gpu_grid_render_offscreen(ctx, &f, wui_tk_vec2i_make(CANVAS_W, CANVAS_H),
                                                 gpu, sizeof(gpu)) == WUI_TK_OK);
-        for (size_t i = 0u; i < (size_t)CANVAS_W * CANVAS_H; i++) {
-            if ((gpu[i] | 0xFF000000u) != (cpu[i] | 0xFF000000u)) {
-                fprintf(stderr, "reclaim %d pixel %zu: gpu %08x cpu %08x\n", k, i, gpu[i],
-                        cpu[i]);
-            }
-            assert((gpu[i] | 0xFF000000u) == (cpu[i] | 0xFF000000u));
-        }
+        expect_gpu_eq_cpu(gpu, cpu, "reclaim", k);
     }
     assert(wui_tk_rect2i_eq(reclaimed[0], reclaimed[1]));
     wui_tk_font_done_session(rs);

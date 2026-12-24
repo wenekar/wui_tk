@@ -135,32 +135,25 @@ static void test_dynamic_outputs_and_transforms(void)
     assert(sync_count_monitor_events(sync_surf) == 0);
 
     /* Exercise all four orientations and verify quarter-turn dimension swapping. */
-    assert(mc_send_output_geometry(mc, idx0, 1920, 100, 600, 340,
-                                   WL_OUTPUT_SUBPIXEL_UNKNOWN, "Mock", "Display",
-                                   WL_OUTPUT_TRANSFORM_180));
-    assert(mc_send_output_done(mc, idx0));
-    assert(sync_count_monitor_events(sync_surf) == 1);
-    assert(yasl_get_monitor(0, &m) == 0);
-    assert(m.orientation == YASL_ORIENTATION_180);
-    assert(m.width == 1920 && m.height == 1080);
-
-    assert(mc_send_output_geometry(mc, idx0, 1920, 100, 600, 340,
-                                   WL_OUTPUT_SUBPIXEL_UNKNOWN, "Mock", "Display",
-                                   WL_OUTPUT_TRANSFORM_270));
-    assert(mc_send_output_done(mc, idx0));
-    assert(sync_count_monitor_events(sync_surf) == 1);
-    assert(yasl_get_monitor(0, &m) == 0);
-    assert(m.orientation == YASL_ORIENTATION_270);
-    assert(m.width == 1080 && m.height == 1920);
-
-    assert(mc_send_output_geometry(mc, idx0, 1920, 100, 600, 340,
-                                   WL_OUTPUT_SUBPIXEL_UNKNOWN, "Mock", "Display",
-                                   WL_OUTPUT_TRANSFORM_NORMAL));
-    assert(mc_send_output_done(mc, idx0));
-    assert(sync_count_monitor_events(sync_surf) == 1);
-    assert(yasl_get_monitor(0, &m) == 0);
-    assert(m.orientation == YASL_ORIENTATION_0);
-    assert(m.width == 1920 && m.height == 1080);
+    static const struct {
+        int32_t transform;
+        enum yasl_orientation orientation;
+        int width, height;
+    } transforms[] = {
+        {WL_OUTPUT_TRANSFORM_180, YASL_ORIENTATION_180, 1920, 1080},
+        {WL_OUTPUT_TRANSFORM_270, YASL_ORIENTATION_270, 1080, 1920},
+        {WL_OUTPUT_TRANSFORM_NORMAL, YASL_ORIENTATION_0, 1920, 1080},
+    };
+    for (size_t i = 0; i < sizeof(transforms) / sizeof(transforms[0]); i++) {
+        assert(mc_send_output_geometry(mc, idx0, 1920, 100, 600, 340,
+                                       WL_OUTPUT_SUBPIXEL_UNKNOWN, "Mock", "Display",
+                                       transforms[i].transform));
+        assert(mc_send_output_done(mc, idx0));
+        assert(sync_count_monitor_events(sync_surf) == 1);
+        assert(yasl_get_monitor(0, &m) == 0);
+        assert(m.orientation == transforms[i].orientation);
+        assert(m.width == transforms[i].width && m.height == transforms[i].height);
+    }
 
     /* Modify scale, mode, position, physical mm (0 -> unknown DPI), and name atomically. */
     assert(mc_send_output_scale(mc, idx1, 2));

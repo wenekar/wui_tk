@@ -12,7 +12,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* ThreadSanitizer intercepts pthread_create but not glibc's thrd_create, so POSIX builds use
+ * pthreads for the concurrent interning workers. */
+#ifdef _WIN32
 #include <threads.h>
+typedef thrd_t test_thread;
+#else
+#include <pthread.h>
+typedef pthread_t test_thread;
+#endif
 
 /* Queries the default metrics before any explicit initialization: the resolver
  * initializes the cell-font backend on demand. */
@@ -78,8 +87,7 @@ struct intern_worker_ctx {
     uint32_t shared_id;
 };
 
-static int intern_worker(void *ud) {
-    struct intern_worker_ctx *ctx = (struct intern_worker_ctx *)ud;
+static void intern_worker_run(struct intern_worker_ctx *ctx) {
     /* The shared sequence interns to the same ID on every thread. */
     if (wui_tk_grid_intern_grapheme(ctx->session, ctx->shared, 2) != ctx->shared_id) {
         atomic_fetch_add(&ctx->mismatches, 1u);
@@ -104,12 +112,23 @@ static int intern_worker(void *ud) {
             atomic_fetch_add(&ctx->mismatches, 1u);
         }
     }
+}
+
+#ifdef _WIN32
+static int intern_worker(void *ud) {
+    intern_worker_run((struct intern_worker_ctx *)ud);
     return 0;
 }
+#else
+static void *intern_worker(void *ud) {
+    intern_worker_run((struct intern_worker_ctx *)ud);
+    return NULL;
+}
+#endif
 
 /* Interning runs concurrently, keeps IDs stable, and expands every ID. */
 static void test_concurrent_interning(wui_tk_font_session *session) {
-    thrd_t threads[INTERN_THREADS];
+    test_thread threads[INTERN_THREADS];
     struct intern_worker_ctx ctx[INTERN_THREADS];
     const uint32_t shared[2] = { 'e', 0x0301u };
     assert(wui_tk_grid_intern_grapheme(NULL, shared, 2) == shared[0]);
@@ -119,11 +138,19 @@ static void test_concurrent_interning(wui_tk_font_session *session) {
         ctx[i].session = session;
         memcpy(ctx[i].shared, shared, sizeof(shared));
         ctx[i].shared_id = shared_id;
+#ifdef _WIN32
         assert(thrd_create(&threads[i], intern_worker, &ctx[i]) == thrd_success);
+#else
+        assert(pthread_create(&threads[i], NULL, intern_worker, &ctx[i]) == 0);
+#endif
     }
     for (int i = 0; i < INTERN_THREADS; i++) {
+#ifdef _WIN32
         int r = 0;
         assert(thrd_join(threads[i], &r) == thrd_success);
+#else
+        assert(pthread_join(threads[i], NULL) == 0);
+#endif
         assert(atomic_load(&ctx[i].mismatches) == 0u);
     }
 }

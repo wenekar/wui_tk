@@ -3,6 +3,7 @@
 #include <assert.h>
 #include <string.h>
 
+#include "ui_test_helpers.h"
 #include "wui_tk/view.h"
 #include "wui_tk/widgets.h"
 
@@ -30,9 +31,7 @@ static void init_fixture(
     wui_tk_widget *root,
     const wui_tk_surface_host *host) {
     wui_tk_surface_init(&f->surface, host, NULL);
-    wui_tk_surface_set_scale(&f->surface, (wui_tk_css_scale_ctx){
-        .dpi_scale = 1.0f, .cell_w = 8.0f, .cell_h = 16.0f,
-    });
+    wui_tk_surface_set_scale(&f->surface, UI_TEST_SCALE_1X);
     assert(wui_tk_surface_set_root(&f->surface, root));
     wui_tk_surface_resize(&f->surface, wui_tk_vec2i_make(240, 48));
 }
@@ -77,13 +76,7 @@ static bool pointer_ev_ex(
     uint64_t time,
     uint32_t button,
     uint8_t clicks) {
-    wui_tk_ui_event event = wui_tk_ui_event_pointer((wui_tk_pointer_event){
-        .kind = (uint32_t)kind,
-        .pos = pos,
-        .button = button,
-        .clicks = clicks,
-    }, time);
-    return wui_tk_surface_dispatch(&f->surface, &event);
+    return ui_test_pointer_ex(&f->surface, (uint32_t)kind, pos, button, 0u, clicks, time);
 }
 
 static bool pointer_ev(
@@ -252,6 +245,21 @@ static void multiline_label_quad_click_and_drags_test(void) {
     destroy_fixture(&f);
 }
 
+static void surface_click(
+    wui_tk_surface *surface,
+    wui_tk_vec2i pos,
+    uint64_t time_ms,
+    uint32_t button,
+    uint32_t mods,
+    uint8_t clicks,
+    bool expect_handled) {
+    bool handled = ui_test_pointer_ex(
+        surface, WUI_TK_POINTER_PRESS, pos, button, mods, clicks, time_ms);
+    assert(handled == expect_handled);
+    (void)ui_test_pointer_ex(
+        surface, WUI_TK_POINTER_RELEASE, pos, button, mods, clicks, time_ms + 1u);
+}
+
 static void cross_widget_click_guard_test(void) {
     wui_tk_surface surface;
     wui_tk_box root;
@@ -271,12 +279,7 @@ static void cross_widget_click_guard_test(void) {
     assert(wui_tk_widget_add_child(wui_tk_box_widget(&root), wui_tk_label_widget(&first)));
     assert(wui_tk_widget_add_child(wui_tk_box_widget(&root), wui_tk_label_widget(&second)));
 
-    wui_tk_surface_init(&surface, NULL, NULL);
-    wui_tk_surface_set_scale(&surface, (wui_tk_css_scale_ctx){
-        .dpi_scale = 1.0f, .cell_w = 8.0f, .cell_h = 16.0f,
-    });
-    assert(wui_tk_surface_set_root(&surface, wui_tk_box_widget(&root)));
-    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(240, 80));
+    ui_test_show(&surface, wui_tk_box_widget(&root), NULL, wui_tk_vec2i_make(240, 80));
     wui_tk_surface_prepare(&surface);
 
     wui_tk_rect2i b1 = wui_tk_widget_bounds(wui_tk_label_widget(&first));
@@ -286,39 +289,18 @@ static void cross_widget_click_guard_test(void) {
 
     /* Press on first widget with clicks=1, then rapidly press second with host clicks=2:
      * the surface clamps clicks to 1 so second does not select a word. */
-    wui_tk_ui_event ev = wui_tk_ui_event_pointer((wui_tk_pointer_event){
-        .kind = WUI_TK_POINTER_PRESS, .pos = p1, .button = WUI_TK_POINTER_BUTTON_PRIMARY, .clicks = 1u,
-    }, 100u);
-    assert(wui_tk_surface_dispatch(&surface, &ev));
-    ev.data.pointer.kind = WUI_TK_POINTER_RELEASE;
-    assert(wui_tk_surface_dispatch(&surface, &ev));
-
-    ev = wui_tk_ui_event_pointer((wui_tk_pointer_event){
-        .kind = WUI_TK_POINTER_PRESS, .pos = p2, .button = WUI_TK_POINTER_BUTTON_PRIMARY, .clicks = 2u,
-    }, 150u);
-    assert(wui_tk_surface_dispatch(&surface, &ev));
-    ev.data.pointer.kind = WUI_TK_POINTER_RELEASE;
-    assert(wui_tk_surface_dispatch(&surface, &ev));
+    surface_click(&surface, p1, 100u, WUI_TK_POINTER_BUTTON_PRIMARY, 0u, 1u, true);
+    surface_click(&surface, p2, 150u, WUI_TK_POINTER_BUTTON_PRIMARY, 0u, 2u, true);
     assert(label_selected(&second).empty);
 
     /* A subsequent press on the same widget with clicks=2 now succeeds. */
-    ev = wui_tk_ui_event_pointer((wui_tk_pointer_event){
-        .kind = WUI_TK_POINTER_PRESS, .pos = p2, .button = WUI_TK_POINTER_BUTTON_PRIMARY, .clicks = 2u,
-    }, 200u);
-    assert(wui_tk_surface_dispatch(&surface, &ev));
-    ev.data.pointer.kind = WUI_TK_POINTER_RELEASE;
-    assert(wui_tk_surface_dispatch(&surface, &ev));
+    surface_click(&surface, p2, 200u, WUI_TK_POINTER_BUTTON_PRIMARY, 0u, 2u, true);
     assert(strcmp(label_selected(&second).text, "gamma") == 0);
 
     /* Window focus loss clears last_press_widget so the next press with clicks=2 clamps to 1. */
     wui_tk_ui_event blur = wui_tk_ui_event_window_focus(false, 220u);
     (void)wui_tk_surface_dispatch(&surface, &blur);
-    ev = wui_tk_ui_event_pointer((wui_tk_pointer_event){
-        .kind = WUI_TK_POINTER_PRESS, .pos = p2, .button = WUI_TK_POINTER_BUTTON_PRIMARY, .clicks = 2u,
-    }, 250u);
-    assert(wui_tk_surface_dispatch(&surface, &ev));
-    ev.data.pointer.kind = WUI_TK_POINTER_RELEASE;
-    assert(wui_tk_surface_dispatch(&surface, &ev));
+    surface_click(&surface, p2, 250u, WUI_TK_POINTER_BUTTON_PRIMARY, 0u, 2u, true);
     assert(label_selected(&second).empty);
 
     wui_tk_surface_set_root(&surface, NULL);
@@ -338,28 +320,6 @@ static const wui_tk_widget_ops KEEPER_OPS = {
     .event = consume_press_event,
 };
 
-static void surface_click(
-    wui_tk_surface *surface,
-    wui_tk_vec2i pos,
-    uint64_t time_ms,
-    uint32_t button,
-    uint32_t mods,
-    uint8_t clicks,
-    bool expect_handled) {
-    wui_tk_ui_event ev = wui_tk_ui_event_pointer((wui_tk_pointer_event){
-        .kind = WUI_TK_POINTER_PRESS,
-        .pos = pos,
-        .button = button,
-        .mods = mods,
-        .clicks = clicks,
-    }, time_ms);
-    bool handled = wui_tk_surface_dispatch(surface, &ev);
-    assert(handled == expect_handled);
-    ev.data.pointer.kind = WUI_TK_POINTER_RELEASE;
-    ev.time_ms = time_ms + 1u;
-    (void)wui_tk_surface_dispatch(surface, &ev);
-}
-
 static void timing_click_reset_guards_test(void) {
     wui_tk_surface surface;
     wui_tk_box root;
@@ -378,12 +338,7 @@ static void timing_click_reset_guards_test(void) {
     assert(wui_tk_widget_add_child(wui_tk_box_widget(&root), wui_tk_input_widget(&field)));
     assert(wui_tk_widget_add_child(wui_tk_box_widget(&root), &keeper));
 
-    wui_tk_surface_init(&surface, NULL, NULL);
-    wui_tk_surface_set_scale(&surface, (wui_tk_css_scale_ctx){
-        .dpi_scale = 1.0f, .cell_w = 8.0f, .cell_h = 16.0f,
-    });
-    assert(wui_tk_surface_set_root(&surface, wui_tk_box_widget(&root)));
-    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(240, 96));
+    ui_test_show(&surface, wui_tk_box_widget(&root), NULL, wui_tk_vec2i_make(240, 96));
     wui_tk_surface_prepare(&surface);
 
     wui_tk_rect2i bf = wui_tk_widget_bounds(wui_tk_input_widget(&field));

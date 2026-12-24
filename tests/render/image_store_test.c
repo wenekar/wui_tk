@@ -348,21 +348,26 @@ static void check_updates(wui_tk_renderer *r, bool gpu, const char *backend) {
     wui_tk_scene_destroy(&scene);
 }
 
-/* An update, including one that changes the image size, changes what later renders draw on both
- * paths. */
-static int test_update(void) {
+static int run_cpu_and_optional_gpu(
+    const char *name, void (*check)(wui_tk_renderer *r, bool gpu, const char *backend)) {
     wui_tk_renderer *cpu = create_cpu_renderer();
-    check_updates(cpu, false, "CPU renderer");
+    check(cpu, false, "CPU renderer");
     wui_tk_renderer_destroy(cpu);
 
     wui_tk_renderer *gpu = create_gpu_renderer();
     if (!gpu) {
-        fprintf(stderr, "update: GPU part skipped, no GPU context\n");
+        fprintf(stderr, "%s: GPU part skipped, no GPU context\n", name);
         return 0;
     }
-    check_updates(gpu, true, "GPU renderer");
+    check(gpu, true, "GPU renderer");
     wui_tk_renderer_destroy(gpu);
     return 0;
+}
+
+/* An update, including one that changes the image size, changes what later renders draw on both
+ * paths. */
+static int test_update(void) {
+    return run_cpu_and_optional_gpu("update", check_updates);
 }
 
 static void check_retire(wui_tk_renderer *r, bool gpu, const char *backend) {
@@ -420,18 +425,7 @@ static void check_retire(wui_tk_renderer *r, bool gpu, const char *backend) {
  * before and after a new image reuses the retired index, because retained scenes outlive the
  * images they name. */
 static int test_retire(void) {
-    wui_tk_renderer *cpu = create_cpu_renderer();
-    check_retire(cpu, false, "CPU renderer");
-    wui_tk_renderer_destroy(cpu);
-
-    wui_tk_renderer *gpu = create_gpu_renderer();
-    if (!gpu) {
-        fprintf(stderr, "retire: GPU part skipped, no GPU context\n");
-        return 0;
-    }
-    check_retire(gpu, true, "GPU renderer");
-    wui_tk_renderer_destroy(gpu);
-    return 0;
+    return run_cpu_and_optional_gpu("retire", check_retire);
 }
 
 /* Renderer images outlive the GPU context: an image created with a GPU keeps drawing on the CPU
@@ -558,18 +552,7 @@ static void check_formats(wui_tk_renderer *r, bool gpu, const char *backend) {
 /* Renderer images accept RGBA8 and BGRA8 with the stride and channel order of
  * wui_tk_gpu_create_image() and reject single-channel formats that the CPU path cannot draw. */
 static int test_formats(void) {
-    wui_tk_renderer *cpu = create_cpu_renderer();
-    check_formats(cpu, false, "CPU renderer");
-    wui_tk_renderer_destroy(cpu);
-
-    wui_tk_renderer *gpu = create_gpu_renderer();
-    if (!gpu) {
-        fprintf(stderr, "formats: GPU part skipped, no GPU context\n");
-        return 0;
-    }
-    check_formats(gpu, true, "GPU renderer");
-    wui_tk_renderer_destroy(gpu);
-    return 0;
+    return run_cpu_and_optional_gpu("formats", check_formats);
 }
 
 int main(int argc, char **argv) {

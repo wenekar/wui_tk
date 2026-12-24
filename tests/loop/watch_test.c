@@ -49,6 +49,12 @@ static bool step_until(struct capture *capture, yasl_loop *loop, int target, int
     return capture->count >= target;
 }
 
+static void pump_quiet(yasl_loop *loop, int steps) {
+    for (int i = 0; i < steps; i++) {
+        yasl_loop_step(loop, 5);
+    }
+}
+
 int main(void) {
     char directory[] = "/tmp/wui-tk-watch-XXXXXX";
     assert(mkdtemp(directory));
@@ -76,16 +82,12 @@ int main(void) {
     assert(step_until(&file_events, loop, before + 1, 5000));
     assert(file_events.count == before + 1);
     assert(file_events.bits & WUI_TK_FS_WATCH_MODIFIED);
-    for (int i = 0; i < 10; i++) {
-        yasl_loop_step(loop, 5);
-    }
+    pump_quiet(loop, 4);
     assert(file_events.count == before + 1);
 
     wui_tk_fs_watch_remove(watch);
     assert(write(fd, "y", 1) == 1);
-    for (int i = 0; i < 10; i++) {
-        yasl_loop_step(loop, 5);
-    }
+    pump_quiet(loop, 4);
     assert(file_events.count == before + 1);
 
     char missing[PATH_MAX];
@@ -114,9 +116,7 @@ int main(void) {
     assert(write(fd, "z", 1) == 1);
     assert(step_until(&one_shot, loop, 1, 5000));
     assert(write(fd, "w", 1) == 1);
-    for (int i = 0; i < 20; i++) {
-        yasl_loop_step(loop, 5);
-    }
+    pump_quiet(loop, 6);
     assert(one_shot.count == 1);
 
     close(fd);

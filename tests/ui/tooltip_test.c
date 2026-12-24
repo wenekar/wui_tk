@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "ui_test_helpers.h"
 #include "wui_tk/accessibility.h"
 #include "wui_tk/scene.h"
 #include "wui_tk/script.h"
@@ -85,16 +86,17 @@ static void frame(fixture *f) {
 }
 
 static void pointer(fixture *f, uint32_t kind, int32_t x, int32_t y, uint64_t time_ms) {
-    wui_tk_pointer_event pe = { .kind = kind, .pos = wui_tk_vec2i_make(x, y) };
-    if (kind == WUI_TK_POINTER_SCROLL) {
-        pe.scroll_y = -1.0f;
-    }
+    wui_tk_pointer_event pe = {
+        .kind = kind,
+        .pos = wui_tk_vec2i_make(x, y),
+        .scroll_y = kind == WUI_TK_POINTER_SCROLL ? -1.0f : 0.0f,
+    };
     wui_tk_ui_event ev = wui_tk_ui_event_pointer(pe, time_ms);
     (void)wui_tk_surface_dispatch(&f->surface, &ev);
 }
 
 static void move(fixture *f, int32_t x, int32_t y, uint64_t time_ms) {
-    pointer(f, WUI_TK_POINTER_MOTION, x, y, time_ms);
+    (void)ui_test_motion(&f->surface, x, y, time_ms);
 }
 
 static void tick(fixture *f, uint64_t now_ms) {
@@ -672,6 +674,13 @@ static void owner_destroyed_test(void) {
     fixture_finish(&f);
 }
 
+static void fill_long_text(char *text, size_t len) {
+    for (size_t i = 0u; i < len; i++) {
+        text[i] = (i % 6u == 5u) ? ' ' : 'w';
+    }
+    text[len] = '\0';
+}
+
 static void placement_test(void) {
     fixture f;
     fixture_init(&f, wui_tk_vec2i_make(200, 100));
@@ -706,10 +715,7 @@ static void placement_test(void) {
     assert(two_lines == one_line + cell_h);
 
     char long_text[401];
-    for (size_t i = 0u; i < 400u; i++) {
-        long_text[i] = (i % 6u == 5u) ? ' ' : 'w';
-    }
-    long_text[400] = '\0';
+    fill_long_text(long_text, 400u);
     assert(wui_tk_widget_set_tooltip(one, long_text) == WUI_TK_OK);
     frame(&f);
     const wui_tk_widget *tooltip = wui_tk_surface_tooltip_widget(&f.surface);
@@ -719,13 +725,6 @@ static void placement_test(void) {
     assert(wrapped.width > 30 * cell_w);
     assert(wrapped.height >= one_line + 6 * cell_h);
     fixture_finish(&f);
-}
-
-static void fill_long_text(char *text, size_t len) {
-    for (size_t i = 0u; i < len; i++) {
-        text[i] = (i % 6u == 5u) ? ' ' : 'w';
-    }
-    text[len] = '\0';
 }
 
 /* Returns the tooltip bounds for a long string shown first in a viewport of narrow_w by 600,

@@ -18,12 +18,6 @@ static yasl_surface *create_window(void)
     return surf;
 }
 
-static void sync_client_and_server(const yasl_surface *surf)
-{
-    assert(mc_display_roundtrip(surf) == 0);
-    assert(mc_display_roundtrip(surf) == 0);
-}
-
 static void test_cursor_without_shape_protocol(void)
 {
     struct mc_config cfg = {.no_cursor_shape = true};
@@ -57,7 +51,7 @@ static void test_cursor_without_shape_protocol(void)
 
     assert(mc_send_pointer_enter(mc, 0, 10, surf_id, 0.0, 0.0));
     assert(mc_send_tablet_proximity_in(mc, tool_id, 11, tab_id, surf_id));
-    sync_client_and_server(surf);
+    mc_sync_wire(surf);
 
     assert(mc_get_seat(mc, 0, &si) && mc_get_tool(mc, tool_id, &ti));
     assert(si.cursor_hide_count == 1 && si.last_cursor_serial == 10 &&
@@ -96,7 +90,7 @@ static void test_cursor_without_shape_protocol(void)
     assert(mc_send_tablet_tool_type(mc, tool_id, MC_TABLET_TOOL_ERASER));
     assert(mc_send_tablet_proximity_in(mc, tool_id, 14, tab_id, surf_id));
     assert(mc_send_tablet_frame(mc, tool_id, 200));
-    sync_client_and_server(surf);
+    mc_sync_wire(surf);
     mc_drain_events(NULL, 0, 0);
 
     assert(mc_get_seat(mc, 0, &si) && mc_get_tool(mc, tool_id, &ti));
@@ -153,7 +147,7 @@ static void test_cursor_with_shape_protocol(void)
     assert(mc_send_pointer_frame(mc, 0));
     assert(mc_send_tablet_proximity_in(mc, tool_id, 21, tab_id, surf_id));
     assert(mc_send_tablet_frame(mc, tool_id, 100));
-    sync_client_and_server(surf);
+    mc_sync_wire(surf);
     mc_drain_events(NULL, 0, 0);
 
     struct mc_tool_info ti;
@@ -170,7 +164,7 @@ static void test_cursor_with_shape_protocol(void)
     assert(mc_send_pointer_frame(mc, 0));
     assert(mc_send_tablet_proximity_in(mc, tool_id, 24, tab_id, surf_id));
     assert(mc_send_tablet_frame(mc, tool_id, 200));
-    sync_client_and_server(surf);
+    mc_sync_wire(surf);
     mc_drain_events(NULL, 0, 0);
 
     assert(mc_get_seat(mc, 0, &si) && mc_get_tool(mc, tool_id, &ti));
@@ -245,7 +239,7 @@ static void test_cursor_with_shape_protocol(void)
     assert(mc_send_tablet_proximity_out(mc, tool_id));
     assert(mc_send_tablet_proximity_in(mc, tool_id, 27, tab_id, other_id));
     assert(mc_send_tablet_frame(mc, tool_id, 300));
-    sync_client_and_server(surf);
+    mc_sync_wire(surf);
     mc_drain_events(NULL, 0, 0);
 
     assert(mc_get_seat(mc, 0, &si) && mc_get_tool(mc, tool_id, &ti));

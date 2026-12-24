@@ -3,31 +3,20 @@
 #include <assert.h>
 #include <string.h>
 
+#include "ui_test_helpers.h"
 #include "wui_tk/ui.h"
 #include "wui_tk/view.h"
 #include "wui_tk/widgets.h"
 
 static void click(wui_tk_surface *surface, wui_tk_vec2i pos) {
-    wui_tk_ui_event press = wui_tk_ui_event_pointer((wui_tk_pointer_event){
-        .kind = WUI_TK_POINTER_PRESS, .pos = pos, .button = 0u,
-    }, 0u);
-    wui_tk_ui_event release = wui_tk_ui_event_pointer((wui_tk_pointer_event){
-        .kind = WUI_TK_POINTER_RELEASE, .pos = pos, .button = 0u,
-    }, 1u);
-    wui_tk_surface_dispatch(surface, &press);
-    wui_tk_surface_dispatch(surface, &release);
+    ui_test_click(surface, pos);
 }
 
 static void setup_surface(
     wui_tk_surface *surface,
     wui_tk_widget *root,
     wui_tk_vec2i size) {
-    wui_tk_surface_init(surface, NULL, NULL);
-    assert(wui_tk_surface_set_root(surface, root));
-    wui_tk_surface_set_scale(surface, (wui_tk_css_scale_ctx){
-        .dpi_scale = 1.0f, .cell_w = 8.0f, .cell_h = 16.0f,
-    });
-    wui_tk_surface_resize(surface, size);
+    ui_test_show(surface, root, NULL, size);
 }
 
 static bool count_action(
@@ -181,16 +170,7 @@ static void content_change_appears_on_next_frame_test(void) {
     wui_tk_label_set_text(&label, "next frame");
     assert(wui_tk_surface_frame_pending(&surface));
     assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
-    bool found = false;
-    for (uint32_t i = 0u; i < scene.op_count; i++) {
-        const wui_tk_scene_op *op = &scene.ops[i];
-        wui_tk_str t = wui_tk_scene_op_text(&scene, op);
-        if (op->kind == WUI_TK_OP_GRID_TEXT && t.len == 10u &&
-            memcmp(t.data, "next frame", 10u) == 0) {
-            found = true;
-        }
-    }
-    assert(found);
+    assert(ui_test_scene_has_text(&scene, "next frame"));
 
     wui_tk_surface_destroy(&surface);
     wui_tk_widget_destroy(&root.widget);
@@ -259,16 +239,7 @@ static const wui_tk_widget_ops RESPONSIVE_OPS = {
 };
 
 static bool scene_has_text(const wui_tk_scene *scene, const char *text) {
-    size_t len = strlen(text);
-    for (uint32_t i = 0u; i < scene->op_count; i++) {
-        const wui_tk_scene_op *op = &scene->ops[i];
-        wui_tk_str t = wui_tk_scene_op_text(scene, op);
-        if (op->kind == WUI_TK_OP_GRID_TEXT && t.len == len &&
-            memcmp(t.data, text, len) == 0) {
-            return true;
-        }
-    }
-    return false;
+    return ui_test_scene_has_text(scene, text);
 }
 
 static void resize_prepares_current_content_before_layout_test(void) {

@@ -3,6 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "ui_test_helpers.h"
 #include "wui_tk/ui.h"
 #include "wui_tk/view.h"
 
@@ -496,9 +497,7 @@ static void invalid_targets_rejected_test(void) {
 }
 
 static void dispatch_key(wui_tk_surface *surface, wui_tk_ui_key key, uint32_t mods) {
-    wui_tk_ui_event event = wui_tk_ui_event_key(
-        (wui_tk_key_event){ .key = key, .mods = mods, .action = WUI_TK_UI_KEY_PRESS }, 0);
-    (void)wui_tk_surface_dispatch(surface, &event);
+    (void)ui_test_key_ex(surface, key, 0u, mods);
 }
 
 static bool focus_visible(wui_tk_surface *surface, const wui_tk_widget *widget) {

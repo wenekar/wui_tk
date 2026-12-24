@@ -42,10 +42,15 @@ static size_t read_all(int fd, char *out, size_t capacity) {
     return used;
 }
 
+static void spawn_sh(const char *cmd, wui_tk_proc_child *child) {
+    char *argv[] = {(char *)"sh", (char *)"-c", (char *)cmd, NULL};
+    *child = (wui_tk_proc_child){0};
+    assert(wui_tk_proc_spawn(argv, child) == 0);
+}
+
 static void test_exit_code(void) {
-    char *argv[] = {(char *)"sh", (char *)"-c", (char *)"exit 7", NULL};
-    wui_tk_proc_child child = {0};
-    assert(wui_tk_proc_spawn(argv, &child) == 0);
+    wui_tk_proc_child child;
+    spawn_sh("exit 7", &child);
     assert(child.pid > 0);
     int status = 0;
     assert(wui_tk_proc_wait(&child, &status) == 0);
@@ -55,9 +60,8 @@ static void test_exit_code(void) {
 }
 
 static void test_killed(void) {
-    char *argv[] = {(char *)"sh", (char *)"-c", (char *)"kill -KILL $$", NULL};
-    wui_tk_proc_child child = {0};
-    assert(wui_tk_proc_spawn(argv, &child) == 0);
+    wui_tk_proc_child child;
+    spawn_sh("kill -KILL $$", &child);
     int status = 0;
     assert(wui_tk_proc_wait(&child, &status) == 0);
     assert(WIFSIGNALED(status));
@@ -66,10 +70,8 @@ static void test_killed(void) {
 }
 
 static void test_pipe_close_early(void) {
-    char *argv[] = {(char *)"sh", (char *)"-c",
-                    (char *)"printf hello; printf oops >&2; exit 3", NULL};
-    wui_tk_proc_child child = {0};
-    assert(wui_tk_proc_spawn(argv, &child) == 0);
+    wui_tk_proc_child child;
+    spawn_sh("printf hello; printf oops >&2; exit 3", &child);
     char out[64];
     char err[64];
     assert(read_all(child.out_fd, out, sizeof(out)) == 5);
@@ -83,10 +85,8 @@ static void test_pipe_close_early(void) {
 }
 
 static void test_bidirectional(void) {
-    char *argv[] = {(char *)"sh", (char *)"-c",
-                    (char *)"IFS= read -r line; printf '%s' \"$line\"", NULL};
-    wui_tk_proc_child child = {0};
-    assert(wui_tk_proc_spawn(argv, &child) == 0);
+    wui_tk_proc_child child;
+    spawn_sh("IFS= read -r line; printf '%s' \"$line\"", &child);
     assert(write(child.in_fd, "ping\n", 5) == 5);
     close(child.in_fd);
     child.in_fd = -1;
@@ -100,18 +100,20 @@ static void test_bidirectional(void) {
 }
 
 static void test_reap(void) {
-    char *argv[] = {(char *)"sh", (char *)"-c", (char *)"sleep 0.2", NULL};
-    wui_tk_proc_child child = {0};
-    assert(wui_tk_proc_spawn(argv, &child) == 0);
+    /* Wait on stdin EOF instead of a timed sleep so the reap test stays deterministic and fast. */
+    wui_tk_proc_child child;
+    spawn_sh("cat", &child);
     int status = 0;
     assert(wui_tk_proc_reap(&child, &status) == 0);
+    close(child.in_fd);
+    child.in_fd = -1;
     uint64_t deadline = wui_tk_time_now_ms() + 5000u;
     int reaped = 0;
     while (!reaped && wui_tk_time_now_ms() < deadline) {
         reaped = wui_tk_proc_reap(&child, &status);
         assert(reaped >= 0);
         if (!reaped) {
-            usleep(1000);
+            usleep(500);
         }
     }
     assert(reaped == 1);

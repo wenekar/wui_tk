@@ -506,54 +506,53 @@ void *dlopen(const char *filename, int flags)
     return real_fn.fn(filename, flags);
 }
 
+struct mock_sym {
+    const char *name;
+    void *fn;
+};
+
+NO_SAN
+static void *lookup_mock_sym(const struct mock_sym *table, size_t count, const char *symbol)
+{
+    for (size_t i = 0; i < count; i++) {
+        if (raw_streq(symbol, table[i].name))
+            return table[i].fn;
+    }
+    return NULL;
+}
+
 __attribute__((visibility("hidden"))) NO_SAN
 void *dlsym(void *handle, const char *symbol)
 {
     if (handle == &g_mock_egl_handle) {
-        if (raw_streq(symbol, "eglGetDisplay"))
-            return (void *)(uintptr_t)mock_egl_get_display;
-        if (raw_streq(symbol, "eglInitialize"))
-            return (void *)(uintptr_t)mock_egl_initialize;
-        if (raw_streq(symbol, "eglTerminate"))
-            return (void *)(uintptr_t)mock_egl_terminate;
-        if (raw_streq(symbol, "eglQueryString"))
-            return (void *)(uintptr_t)mock_egl_query_string;
-        if (raw_streq(symbol, "eglChooseConfig"))
-            return (void *)(uintptr_t)mock_egl_choose_config;
-        if (raw_streq(symbol, "eglBindAPI"))
-            return (void *)(uintptr_t)mock_egl_bind_api;
-        if (raw_streq(symbol, "eglCreateContext"))
-            return (void *)(uintptr_t)mock_egl_create_context;
-        if (raw_streq(symbol, "eglCreateWindowSurface"))
-            return (void *)(uintptr_t)mock_egl_create_window_surface;
-        if (raw_streq(symbol, "eglDestroyContext"))
-            return (void *)(uintptr_t)mock_egl_destroy_context;
-        if (raw_streq(symbol, "eglDestroySurface"))
-            return (void *)(uintptr_t)mock_egl_destroy_surface;
-        if (raw_streq(symbol, "eglGetError"))
-            return (void *)(uintptr_t)mock_egl_get_error;
-        if (raw_streq(symbol, "eglGetCurrentContext"))
-            return (void *)(uintptr_t)mock_egl_get_current_context;
-        if (raw_streq(symbol, "eglGetCurrentSurface"))
-            return (void *)(uintptr_t)mock_egl_get_current_surface;
-        if (raw_streq(symbol, "eglMakeCurrent"))
-            return (void *)(uintptr_t)mock_egl_make_current;
-        if (raw_streq(symbol, "eglGetProcAddress"))
-            return (void *)(uintptr_t)mock_egl_get_proc_address;
-        if (raw_streq(symbol, "eglSwapInterval"))
-            return (void *)(uintptr_t)mock_egl_swap_interval;
-        if (raw_streq(symbol, "eglSwapBuffers"))
-            return (void *)(uintptr_t)mock_egl_swap_buffers;
-        return NULL;
+        static const struct mock_sym egl_syms[] = {
+            {"eglGetDisplay", (void *)(uintptr_t)mock_egl_get_display},
+            {"eglInitialize", (void *)(uintptr_t)mock_egl_initialize},
+            {"eglTerminate", (void *)(uintptr_t)mock_egl_terminate},
+            {"eglQueryString", (void *)(uintptr_t)mock_egl_query_string},
+            {"eglChooseConfig", (void *)(uintptr_t)mock_egl_choose_config},
+            {"eglBindAPI", (void *)(uintptr_t)mock_egl_bind_api},
+            {"eglCreateContext", (void *)(uintptr_t)mock_egl_create_context},
+            {"eglCreateWindowSurface", (void *)(uintptr_t)mock_egl_create_window_surface},
+            {"eglDestroyContext", (void *)(uintptr_t)mock_egl_destroy_context},
+            {"eglDestroySurface", (void *)(uintptr_t)mock_egl_destroy_surface},
+            {"eglGetError", (void *)(uintptr_t)mock_egl_get_error},
+            {"eglGetCurrentContext", (void *)(uintptr_t)mock_egl_get_current_context},
+            {"eglGetCurrentSurface", (void *)(uintptr_t)mock_egl_get_current_surface},
+            {"eglMakeCurrent", (void *)(uintptr_t)mock_egl_make_current},
+            {"eglGetProcAddress", (void *)(uintptr_t)mock_egl_get_proc_address},
+            {"eglSwapInterval", (void *)(uintptr_t)mock_egl_swap_interval},
+            {"eglSwapBuffers", (void *)(uintptr_t)mock_egl_swap_buffers},
+        };
+        return lookup_mock_sym(egl_syms, sizeof(egl_syms) / sizeof(egl_syms[0]), symbol);
     }
     if (handle == &g_mock_wl_egl_handle) {
-        if (raw_streq(symbol, "wl_egl_window_create"))
-            return (void *)(uintptr_t)mock_wl_egl_window_create;
-        if (raw_streq(symbol, "wl_egl_window_destroy"))
-            return (void *)(uintptr_t)mock_wl_egl_window_destroy;
-        if (raw_streq(symbol, "wl_egl_window_resize"))
-            return (void *)(uintptr_t)mock_wl_egl_window_resize;
-        return NULL;
+        static const struct mock_sym wl_egl_syms[] = {
+            {"wl_egl_window_create", (void *)(uintptr_t)mock_wl_egl_window_create},
+            {"wl_egl_window_destroy", (void *)(uintptr_t)mock_wl_egl_window_destroy},
+            {"wl_egl_window_resize", (void *)(uintptr_t)mock_wl_egl_window_resize},
+        };
+        return lookup_mock_sym(wl_egl_syms, sizeof(wl_egl_syms) / sizeof(wl_egl_syms[0]), symbol);
     }
     union {
         void *p;

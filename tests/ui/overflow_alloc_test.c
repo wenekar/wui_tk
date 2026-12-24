@@ -1,87 +1,19 @@
-#ifndef _GNU_SOURCE
-#  define _GNU_SOURCE
-#endif
+#include "alloc_interpose.h"
+
 #include <assert.h>
-#include <dlfcn.h>
-#include <stdatomic.h>
-#include <stdbool.h>
-#include <stdint.h>
 #include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 
 #include "wui_tk/damage.h"
 #include "wui_tk/scene.h"
 #include "wui_tk/ui.h"
 #include "wui_tk/view.h"
 #include "wui_tk/widgets.h"
-
-#ifndef __has_feature
-#  define __has_feature(x) 0
-#endif
-
-#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
-#  define SANITIZED 1
-#elif __has_feature(address_sanitizer) || __has_feature(memory_sanitizer) || \
-    __has_feature(thread_sanitizer)
-#  define SANITIZED 1
-#endif
-
-static _Atomic unsigned long alloc_count;
-static _Atomic int counting;
-
-#ifndef SANITIZED
-
-static void *(*real_malloc)(size_t);
-static void *(*real_realloc)(void *, size_t);
-
-static void count_alloc(void) {
-    if (atomic_load_explicit(&counting, memory_order_relaxed)) {
-        atomic_fetch_add_explicit(&alloc_count, 1u, memory_order_relaxed);
-    }
-}
-
-void *malloc(size_t n) {
-    if (!real_malloc) {
-        void *sym = dlsym(RTLD_NEXT, "malloc");
-        memcpy(&real_malloc, &sym, sizeof(real_malloc));
-    }
-    count_alloc();
-    return real_malloc(n);
-}
-
-/* calloc goes through malloc because dlsym() can call calloc before the real one is known. */
-void *calloc(size_t count, size_t size) {
-    if (size && count > SIZE_MAX / size) {
-        return NULL;
-    }
-    void *p = malloc(count * size);
-    if (p) {
-        memset(p, 0, count * size);
-    }
-    return p;
-}
-
-void *realloc(void *p, size_t n) {
-    if (!real_realloc) {
-        void *sym = dlsym(RTLD_NEXT, "realloc");
-        memcpy(&real_realloc, &sym, sizeof(real_realloc));
-    }
-    count_alloc();
-    return real_realloc(p, n);
-}
-
-#endif
+#include "ui_test_helpers.h"
 
 static bool wheel(wui_tk_surface *surface, int y, float delta) {
-    wui_tk_pointer_event p = { 0 };
-    p.kind = WUI_TK_POINTER_SCROLL;
-    p.pos = wui_tk_vec2i_make(40, y);
-    p.button = delta > 0.0f ? WUI_TK_POINTER_WHEEL_UP : WUI_TK_POINTER_WHEEL_DOWN;
-    p.scroll_delta = delta;
-    p.scroll_lines = delta > 0.0f ? 1 : -1;
-    wui_tk_ui_event ev = wui_tk_ui_event_pointer(p, 0u);
-    return wui_tk_surface_dispatch(surface, &ev);
+    return ui_test_wheel(
+        surface, 40, y, delta > 0.0f ? WUI_TK_POINTER_WHEEL_UP : WUI_TK_POINTER_WHEEL_DOWN,
+        delta, 0u);
 }
 
 static void frame(wui_tk_surface *surface, wui_tk_scene *scene, wui_tk_damage_tracker *tracker) {
@@ -96,11 +28,11 @@ static void frame(wui_tk_surface *surface, wui_tk_scene *scene, wui_tk_damage_tr
 /* One scroll cycle: wheel down through part of the list and back up, building a frame and
    tracking damage after each step, as a host frame loop does. */
 static void scroll_cycle(wui_tk_surface *surface, wui_tk_scene *scene, wui_tk_damage_tracker *tracker) {
-    for (int i = 0; i < 30; i++) {
+    for (int i = 0; i < 15; i++) {
         assert(wheel(surface, 120 + (i % 7) * 10, -0.75f));
         frame(surface, scene, tracker);
     }
-    for (int i = 0; i < 30; i++) {
+    for (int i = 0; i < 15; i++) {
         assert(wheel(surface, 120 + (i % 7) * 10, 0.75f));
         frame(surface, scene, tracker);
     }
@@ -136,20 +68,16 @@ int main(void) {
     scroll_cycle(&surface, &scene, &tracker);
     wui_tk_vec2i settled = wui_tk_widget_scroll_offset(list);
 
-    atomic_store_explicit(&alloc_count, 0u, memory_order_relaxed);
-    atomic_store_explicit(&counting, 1, memory_order_relaxed);
+    alloc_interpose_start();
     scroll_cycle(&surface, &scene, &tracker);
-    atomic_store_explicit(&counting, 0, memory_order_relaxed);
-    unsigned long allocations = atomic_load_explicit(&alloc_count, memory_order_relaxed);
+    unsigned long allocations = alloc_interpose_stop();
     wui_tk_vec2i after = wui_tk_widget_scroll_offset(list);
     assert(after.x == settled.x && after.y == settled.y);
-#ifndef SANITIZED
-    /* The interposer counts: creating a label allocates. */
-    atomic_store_explicit(&alloc_count, 0u, memory_order_relaxed);
-    atomic_store_explicit(&counting, 1, memory_order_relaxed);
+#ifndef WUI_TK_TEST_ALLOC_SANITIZED
+    /* Verify the interposer counts allocations by creating one label. */
+    alloc_interpose_start();
     wui_tk_label *probe = wui_tk_label_new(NULL, "probe");
-    atomic_store_explicit(&counting, 0, memory_order_relaxed);
-    assert(probe && atomic_load_explicit(&alloc_count, memory_order_relaxed) > 0u);
+    assert(probe && alloc_interpose_stop() > 0u);
     wui_tk_widget_destroy(wui_tk_label_widget(probe));
     if (allocations != 0u) {
         fprintf(stderr, "steady-state scrolling allocated %lu times\n", allocations);

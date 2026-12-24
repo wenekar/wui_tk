@@ -11,19 +11,7 @@ import sys
 import tempfile
 import time
 
-from graphics import graphics_env
-
-
-def start_weston(weston, root, env, log):
-    process = subprocess.Popen([weston, '--backend=headless', '--renderer=gl', '--socket=yasl-test',
-                                '--idle-time=0', '--no-config', '--width=1024', '--height=768'],
-                               env=env, stdout=log, stderr=log)
-    deadline = time.monotonic() + 12
-    while not (root/'yasl-test').is_socket():
-        if process.poll() is not None or time.monotonic() > deadline:
-            raise RuntimeError('Weston did not start')
-        time.sleep(0.02)
-    return process
+from graphics import dump_logs, graphics_env, start_weston, stop_servers
 
 
 def expect(client, word):
@@ -42,7 +30,8 @@ def main():
         env.update(XDG_RUNTIME_DIR=directory, WAYLAND_DISPLAY='yasl-test')
         env.update(graphics_env(env))
         with (root/'weston.log').open('w+') as log:
-            servers = [start_weston(weston, root, env, log)]
+            servers = []
+            start_weston(weston, root, env, log, servers)
             client = subprocess.Popen([binary], env=env, stdin=subprocess.PIPE,
                                       stdout=subprocess.PIPE, text=True)
             try:
@@ -54,22 +43,19 @@ def main():
                 servers[0].send_signal(signal.SIGKILL)
                 servers[0].wait()
                 expect(client, 'lost')
-                time.sleep(0.5)
-                servers.append(start_weston(weston, root, env, log))
+                # Keep the socket absent past the initial 100 ms reconnect retry, then
+                # bring Weston back before the 200 ms retry fires.
+                time.sleep(0.15)
+                start_weston(weston, root, env, log, servers)
                 expect(client, 'restored')
                 if client.wait(timeout=15) != 0:
                     raise RuntimeError(f'client exited with {client.returncode}')
             except BaseException:
                 client.kill()
-                log.flush(); log.seek(0); print(log.read(), file=sys.stderr)
+                dump_logs(log)
                 raise
             finally:
-                for server in servers:
-                    if server.poll() is None:
-                        # A stopped server does not act on SIGTERM until it resumes.
-                        server.send_signal(signal.SIGCONT)
-                        server.terminate()
-                        server.wait(timeout=5)
+                stop_servers(servers, resume=True)
 
 
 if __name__ == '__main__':

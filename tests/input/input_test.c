@@ -351,16 +351,40 @@ static void widget_scope_binds_app_command_test(void) {
     wui_tk_command_scope_release(scope);
 }
 
-static void config_style_order_test(void) {
-    char path[] = "/tmp/wui-tk-input-config-XXXXXX";
-    int fd = mkstemp(path);
-    assert(fd >= 0);
-    FILE *f = fdopen(fd, "w");
+static void write_input_config(const char *path, const char *text) {
+    FILE *f = fopen(path, "w");
     assert(f);
-    fputs("ctrl+alt+k = new_tab\nstyle = legacy\n", f);
+    fputs(text, f);
     assert(fclose(f) == 0);
+}
+
+static void temp_cfg_open(char path[40], const char *text) {
+    strcpy(path, "/tmp/wui-tk-input-config-XXXXXX");
+    int fd = mkstemp(path);
+    assert(fd >= 0 && close(fd) == 0);
+    write_input_config(path, text);
     assert(setenv("WUI_TK_INPUT_CONFIG", path, 1) == 0);
     wui_tk_input_config_init(NULL);
+}
+
+static void temp_cfg_close(const char *path) {
+    unlink(path);
+    unsetenv("WUI_TK_INPUT_CONFIG");
+}
+
+static void fill_queue_keys(wui_tk_input_queue *q, int count) {
+    wui_tk_input_event key_ev = {
+        .kind = WUI_TK_INPUT_KIND_KEY,
+        .key = { .key = WUI_TK_INPUT_KEY_RETURN, .action = WUI_TK_INPUT_PRESS },
+    };
+    for (int i = 0; i < count; i++) {
+        assert(wui_tk_input_queue_add(q, &key_ev) == WUI_TK_INPUT_PUSH_OK);
+    }
+}
+
+static void config_style_order_test(void) {
+    char path[40];
+    temp_cfg_open(path, "ctrl+alt+k = new_tab\nstyle = legacy\n");
     wui_tk_keymap km;
     wui_tk_keymap_init(&km);
     wui_tk_input_config_load(&km);
@@ -373,25 +397,12 @@ static void config_style_order_test(void) {
     assert(wui_tk_keymap_lookup(&km, &ctrl_c) == WUI_TK_COMMAND_NONE);
     assert(wui_tk_keymap_lookup(&km, &plain_c) == WUI_TK_COMMAND_NONE);
     wui_tk_keymap_free(&km);
-    unlink(path);
-    unsetenv("WUI_TK_INPUT_CONFIG");
-}
-
-static void write_input_config(const char *path, const char *text) {
-    FILE *f = fopen(path, "w");
-    assert(f);
-    fputs(text, f);
-    assert(fclose(f) == 0);
+    temp_cfg_close(path);
 }
 
 static void config_reload_style_test(void) {
-    char path[] = "/tmp/wui-tk-input-config-XXXXXX";
-    int fd = mkstemp(path);
-    assert(fd >= 0);
-    assert(close(fd) == 0);
-    write_input_config(path, "style = modern\n");
-    assert(setenv("WUI_TK_INPUT_CONFIG", path, 1) == 0);
-    wui_tk_input_config_init(NULL);
+    char path[40];
+    temp_cfg_open(path, "style = modern\n");
 
     wui_tk_keymap km;
     wui_tk_keymap_init(&km);
@@ -402,38 +413,29 @@ static void config_reload_style_test(void) {
 #else
     wui_tk_input_key_event copy_chord = { .codepoint = 'c', .mods = WUI_TK_INPUT_MOD_CTRL };
 #endif
-    wui_tk_input_config_load(&km);
-    assert(wui_tk_keymap_lookup(&km, &copy_chord) == WUI_TK_COMMAND_COPY);
-
-    write_input_config(path, "style = legacy\n");
-    wui_tk_input_config_load(&km);
+    static const struct { const char *cfg; wui_tk_command_id want; } cases[] = {
+        { "style = modern\n", WUI_TK_COMMAND_COPY },
 #ifdef __APPLE__
-    assert(wui_tk_keymap_lookup(&km, &copy_chord) == WUI_TK_COMMAND_COPY);
+        { "style = legacy\n", WUI_TK_COMMAND_COPY },
 #else
-    assert(wui_tk_keymap_lookup(&km, &copy_chord) == WUI_TK_COMMAND_NONE);
+        { "style = legacy\n", WUI_TK_COMMAND_NONE },
 #endif
-
-    write_input_config(path, "clear\nstyle = modern\n");
-    wui_tk_input_config_load(&km);
-    assert(wui_tk_keymap_lookup(&km, &copy_chord) == WUI_TK_COMMAND_NONE);
-
-    write_input_config(path, "style = legacy\nclear\n");
-    wui_tk_input_config_load(&km);
-    assert(wui_tk_keymap_lookup(&km, &copy_chord) == WUI_TK_COMMAND_NONE);
+        { "clear\nstyle = modern\n", WUI_TK_COMMAND_NONE },
+        { "style = legacy\nclear\n", WUI_TK_COMMAND_NONE },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        write_input_config(path, cases[i].cfg);
+        wui_tk_input_config_load(&km);
+        assert(wui_tk_keymap_lookup(&km, &copy_chord) == cases[i].want);
+    }
 
     wui_tk_keymap_free(&km);
-    unlink(path);
-    unsetenv("WUI_TK_INPUT_CONFIG");
+    temp_cfg_close(path);
 }
 
 static void config_reload_keeps_widget_scope_test(void) {
-    char path[] = "/tmp/wui-tk-input-config-XXXXXX";
-    int fd = mkstemp(path);
-    assert(fd >= 0);
-    assert(close(fd) == 0);
-    write_input_config(path, "ctrl+k = new_tab\n");
-    assert(setenv("WUI_TK_INPUT_CONFIG", path, 1) == 0);
-    wui_tk_input_config_init(NULL);
+    char path[40];
+    temp_cfg_open(path, "ctrl+k = new_tab\n");
 
     uint8_t scope = wui_tk_command_scope_new();
     assert(scope != WUI_TK_COMMAND_SCOPE_APP);
@@ -467,8 +469,7 @@ static void config_reload_keeps_widget_scope_test(void) {
     wui_tk_keymap_free(&km);
     wui_tk_command_registry_free(&own);
     wui_tk_command_scope_release(scope);
-    unlink(path);
-    unsetenv("WUI_TK_INPUT_CONFIG");
+    temp_cfg_close(path);
 }
 
 static void clear_scope_test(void) {
@@ -494,13 +495,8 @@ static void clear_scope_test(void) {
     assert(wui_tk_keymap_lookup(&km, &ctrl_w) == WUI_TK_COMMAND_NONE);
     assert(wui_tk_keymap_lookup_scoped(&km, &ctrl_e, 7) == WUI_TK_COMMAND_COMMAND_PALETTE);
 
-    char path[] = "/tmp/wui-tk-input-config-XXXXXX";
-    int fd = mkstemp(path);
-    assert(fd >= 0);
-    assert(close(fd) == 0);
-    write_input_config(path, "clear\nctrl+k = new_tab\n");
-    assert(setenv("WUI_TK_INPUT_CONFIG", path, 1) == 0);
-    wui_tk_input_config_init(NULL);
+    char path[40];
+    temp_cfg_open(path, "clear\nctrl+k = new_tab\n");
     wui_tk_input_config_load(&km);
     wui_tk_input_key_event ctrl_k = { .codepoint = 'k', .mods = WUI_TK_INPUT_MOD_CTRL };
     wui_tk_input_key_event ctrl_shift_c = {
@@ -511,8 +507,7 @@ static void clear_scope_test(void) {
     assert(wui_tk_keymap_lookup_scoped(&km, &ctrl_e, 7) == WUI_TK_COMMAND_COMMAND_PALETTE);
 
     wui_tk_keymap_free(&km);
-    unlink(path);
-    unsetenv("WUI_TK_INPUT_CONFIG");
+    temp_cfg_close(path);
 }
 
 int main(void) {
@@ -653,12 +648,7 @@ int main(void) {
         }
         assert(got == sizeof(big));
 
-        for (int i = 0; i < WUI_TK_INPUT_QUEUE_SIZE - 1; i++) {
-            wui_tk_input_queue_add(&q, &(wui_tk_input_event){
-                .kind = WUI_TK_INPUT_KIND_KEY,
-                .key = { .key = WUI_TK_INPUT_KEY_RETURN, .action = WUI_TK_INPUT_PRESS },
-            });
-        }
+        fill_queue_keys(&q, WUI_TK_INPUT_QUEUE_SIZE - 1);
         assert(wui_tk_input_queue_push_paste(&q, big, sizeof(big)) == 0u);
 
         wui_tk_input_event dev;
@@ -716,18 +706,14 @@ int main(void) {
             .mouse = { .kind = WUI_TK_PTR_MOTION, .button = 3 },
         };
 
-        for (int i = 0; i < WUI_TK_INPUT_QUEUE_SIZE - 1; i++) {
-            assert(wui_tk_input_queue_add(&q, &key_ev) == WUI_TK_INPUT_PUSH_OK);
-        }
+        fill_queue_keys(&q, WUI_TK_INPUT_QUEUE_SIZE - 1);
         assert(wui_tk_input_queue_add(&q, &key_ev) == WUI_TK_INPUT_PUSH_DROPPED);
         assert(wui_tk_input_queue_add(&q, &mot_ev) == WUI_TK_INPUT_PUSH_DROPPED);
 
         wui_tk_input_queue_reset(&q);
         mot_ev.mouse.pos.x = 42;
         assert(wui_tk_input_queue_add(&q, &mot_ev) == WUI_TK_INPUT_PUSH_OK);
-        for (int i = 0; i < WUI_TK_INPUT_QUEUE_SIZE - 2; i++) {
-            assert(wui_tk_input_queue_add(&q, &key_ev) == WUI_TK_INPUT_PUSH_OK);
-        }
+        fill_queue_keys(&q, WUI_TK_INPUT_QUEUE_SIZE - 2);
         assert(wui_tk_input_queue_add(&q, &key_ev) == WUI_TK_INPUT_PUSH_EVICTED_MOTION);
         wui_tk_input_event first;
         assert(wui_tk_input_queue_take(&q, &first));
@@ -762,20 +748,23 @@ int main(void) {
     }
 
     {
+        static const struct {
+            unsigned mods;
+            uint32_t cp;
+            wui_tk_key key;
+            const char *want;
+        } fmt_cases[] = {
+            { WUI_TK_INPUT_MOD_CTRL, 'c', WUI_TK_INPUT_KEY_NONE, "Ctrl+C" },
+            { WUI_TK_INPUT_MOD_CTRL | WUI_TK_INPUT_MOD_SHIFT, 'c', WUI_TK_INPUT_KEY_NONE, "Ctrl+Shift+C" },
+            { WUI_TK_INPUT_MOD_SHIFT, 0u, WUI_TK_INPUT_KEY_INSERT, "Shift+Insert" },
+            { WUI_TK_INPUT_MOD_HYPER, 'k', WUI_TK_INPUT_KEY_NONE, "Hyper+K" },
+        };
         char sc[64];
-        assert(wui_tk_input_format_chord(WUI_TK_INPUT_MOD_CTRL, 'c', WUI_TK_INPUT_KEY_NONE, sc, sizeof(sc)));
-        assert(!strcmp(sc, "Ctrl+C"));
-
-        assert(wui_tk_input_format_chord(
-            WUI_TK_INPUT_MOD_CTRL | WUI_TK_INPUT_MOD_SHIFT, 'c', WUI_TK_INPUT_KEY_NONE, sc, sizeof(sc)));
-        assert(!strcmp(sc, "Ctrl+Shift+C"));
-
-        assert(wui_tk_input_format_chord(
-            WUI_TK_INPUT_MOD_SHIFT, 0, WUI_TK_INPUT_KEY_INSERT, sc, sizeof(sc)));
-        assert(!strcmp(sc, "Shift+Insert"));
-
-        assert(wui_tk_input_format_chord(WUI_TK_INPUT_MOD_HYPER, 'k', WUI_TK_INPUT_KEY_NONE, sc, sizeof(sc)));
-        assert(!strcmp(sc, "Hyper+K"));
+        for (size_t i = 0; i < sizeof(fmt_cases) / sizeof(fmt_cases[0]); i++) {
+            assert(wui_tk_input_format_chord(
+                fmt_cases[i].mods, fmt_cases[i].cp, fmt_cases[i].key, sc, sizeof(sc)));
+            assert(!strcmp(sc, fmt_cases[i].want));
+        }
 
         wui_tk_keymap km;
         wui_tk_keymap_init(&km);
@@ -829,13 +818,7 @@ int main(void) {
 
     {
         wui_tk_input_queue queue = {0};
-        wui_tk_input_event key = {
-            .kind = WUI_TK_INPUT_KIND_KEY,
-            .key = { .key = WUI_TK_INPUT_KEY_RETURN, .action = WUI_TK_INPUT_PRESS },
-        };
-        for (int i = 0; i < WUI_TK_INPUT_QUEUE_SIZE - 1; i++) {
-            assert(wui_tk_input_queue_add(&queue, &key) == WUI_TK_INPUT_PUSH_OK);
-        }
+        fill_queue_keys(&queue, WUI_TK_INPUT_QUEUE_SIZE - 1);
         char text[100];
         memset(text, 'x', sizeof(text));
         assert(wui_tk_input_queue_push_text(&queue, text, sizeof(text),

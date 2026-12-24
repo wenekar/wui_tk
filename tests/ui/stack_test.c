@@ -1,3 +1,4 @@
+#include "ui_test_helpers.h"
 #include "wui_tk/audit.h"
 #include "wui_tk/css.h"
 #include "wui_tk/icons.h"
@@ -124,10 +125,7 @@ static void stack_overlap_layout_test(void) {
         stack, (wui_tk_widget *[]){ &lower.widget, &upper.widget }, 2u));
 
     wui_tk_surface surface = {0};
-    wui_tk_surface_init(&surface, NULL, NULL);
-    wui_tk_surface_set_sheet(&surface, &sheet);
-    assert(wui_tk_surface_set_root(&surface, stack));
-    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(200, 120));
+    ui_test_show(&surface, stack, &sheet, wui_tk_vec2i_make(200, 120));
 
     wui_tk_vec2i natural = wui_tk_widget_measure(
         stack, (wui_tk_constraints){ .max = { .x = 400, .y = 400 } });
@@ -182,10 +180,7 @@ static void stack_sizing_and_justify_test(void) {
         stack, (wui_tk_widget *[]){ &a.widget, &b.widget }, 2u));
 
     wui_tk_surface surface = {0};
-    wui_tk_surface_init(&surface, NULL, NULL);
-    wui_tk_surface_set_sheet(&surface, &sheet);
-    assert(wui_tk_surface_set_root(&surface, stack));
-    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(200, 100));
+    ui_test_show(&surface, stack, &sheet, wui_tk_vec2i_make(200, 100));
 
     wui_tk_vec2i natural = wui_tk_widget_measure(
         stack, (wui_tk_constraints){ .max = { .x = 400, .y = 400 } });

@@ -16,26 +16,6 @@ struct drained_events {
     yasl_surface *last_close_surface;
 };
 
-static struct drained_events sync_and_drain(yasl_surface *surface)
-{
-    assert(mc_display_roundtrip(surface) == 0);
-    struct drained_events out = {0};
-    yasl_event ev;
-    while (yasl_wait_event(&ev, 0) > 0) {
-        if (ev.type == YASL_EVENT_WINDOW) {
-            out.window_count++;
-            out.last_window = ev.window;
-            out.last_window_surface = ev.surface;
-        } else if (ev.type == YASL_EVENT_REFRESH) {
-            out.refresh_count++;
-        } else if (ev.type == YASL_EVENT_CLOSE) {
-            out.close_count++;
-            out.last_close_surface = ev.surface;
-        }
-    }
-    return out;
-}
-
 static void drain_all_local(struct drained_events *out)
 {
     *out = (struct drained_events){0};
@@ -52,6 +32,14 @@ static void drain_all_local(struct drained_events *out)
             out->last_close_surface = ev.surface;
         }
     }
+}
+
+static struct drained_events sync_and_drain(yasl_surface *surface)
+{
+    assert(mc_display_roundtrip(surface) == 0);
+    struct drained_events out;
+    drain_all_local(&out);
+    return out;
 }
 
 static void test_toplevel_states_decor_and_close(void)

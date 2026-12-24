@@ -14,6 +14,14 @@ static int fail_vk(const char *what, VkResult result)
     return 1;
 }
 
+static bool has_extension(const VkExtensionProperties *extensions, uint32_t count,
+                          const char *name)
+{
+    for (uint32_t i = 0; i < count; i++)
+        if (strcmp(extensions[i].extensionName, name) == 0) return true;
+    return false;
+}
+
 static bool has_device_extension(VkPhysicalDevice device, const char *name)
 {
     uint32_t count = 0;
@@ -21,10 +29,8 @@ static bool has_device_extension(VkPhysicalDevice device, const char *name)
         return false;
     VkExtensionProperties *extensions = count ? calloc(count, sizeof(*extensions)) : NULL;
     if (count && !extensions) return false;
-    bool found = false;
-    if (vkEnumerateDeviceExtensionProperties(device, NULL, &count, extensions) == VK_SUCCESS)
-        for (uint32_t i = 0; i < count; i++)
-            if (strcmp(extensions[i].extensionName, name) == 0) found = true;
+    bool found = vkEnumerateDeviceExtensionProperties(device, NULL, &count, extensions) == VK_SUCCESS &&
+        has_extension(extensions, count, name);
     free(extensions);
     return found;
 }
@@ -45,6 +51,52 @@ struct frame_context {
     PFN_vkQueueSubmit2 queue_submit2;
 };
 
+static void image_barrier(const struct frame_context *f, VkImage image,
+                          VkImageSubresourceRange range, bool to_present)
+{
+    VkImageLayout old_layout = to_present ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
+    VkImageLayout new_layout = to_present ? VK_IMAGE_LAYOUT_PRESENT_SRC_KHR : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    if (f->cmd_pipeline_barrier2) {
+        VkImageMemoryBarrier2 barrier = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask = to_present ? VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT
+                                       : VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            .srcAccessMask = to_present ? VK_ACCESS_2_TRANSFER_WRITE_BIT : 0,
+            .dstStageMask = to_present ? VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT
+                                       : VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+            .dstAccessMask = to_present ? 0 : VK_ACCESS_2_TRANSFER_WRITE_BIT,
+            .oldLayout = old_layout,
+            .newLayout = new_layout,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = image,
+            .subresourceRange = range,
+        };
+        VkDependencyInfo dep = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .imageMemoryBarrierCount = 1,
+            .pImageMemoryBarriers = &barrier,
+        };
+        f->cmd_pipeline_barrier2(f->command, &dep);
+    } else {
+        VkImageMemoryBarrier barrier = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .srcAccessMask = to_present ? VK_ACCESS_TRANSFER_WRITE_BIT : 0,
+            .dstAccessMask = to_present ? 0 : VK_ACCESS_TRANSFER_WRITE_BIT,
+            .oldLayout = old_layout,
+            .newLayout = new_layout,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = image,
+            .subresourceRange = range,
+        };
+        vkCmdPipelineBarrier(f->command,
+            to_present ? VK_PIPELINE_STAGE_TRANSFER_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+            to_present ? VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT : VK_PIPELINE_STAGE_TRANSFER_BIT,
+            0, 0, NULL, 0, NULL, 1, &barrier);
+    }
+}
+
 static VkResult present_frame(const struct frame_context *f, float shade, const char **what)
 {
     uint32_t image_index = 0;
@@ -60,74 +112,10 @@ static VkResult present_frame(const struct frame_context *f, float shade, const 
     vr = vkBeginCommandBuffer(command, &begin);
     if (vr != VK_SUCCESS) { *what = "vkBeginCommandBuffer"; return vr; }
     VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    if (f->cmd_pipeline_barrier2) {
-        VkImageMemoryBarrier2 to_clear = {
-            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-            .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-            .dstStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
-            .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
-            .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-            .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .image = image,
-            .subresourceRange = range,
-        };
-        VkDependencyInfo dep_clear = {
-            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-            .imageMemoryBarrierCount = 1,
-            .pImageMemoryBarriers = &to_clear,
-        };
-        f->cmd_pipeline_barrier2(command, &dep_clear);
-    } else {
-        VkImageMemoryBarrier to_clear = {
-            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-            .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-            .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-            .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .image = image,
-            .subresourceRange = range,
-        };
-        vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-            VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &to_clear);
-    }
+    image_barrier(f, image, range, false);
     VkClearColorValue color = {.float32 = {0.08f, 0.18f + 0.5f * shade, 0.32f, 1.0f}};
     vkCmdClearColorImage(command, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &color, 1, &range);
-    if (f->cmd_pipeline_barrier2) {
-        VkImageMemoryBarrier2 to_present = {
-            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-            .srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
-            .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
-            .dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-            .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-            .newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .image = image,
-            .subresourceRange = range,
-        };
-        VkDependencyInfo dep_present = {
-            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-            .imageMemoryBarrierCount = 1,
-            .pImageMemoryBarriers = &to_present,
-        };
-        f->cmd_pipeline_barrier2(command, &dep_present);
-    } else {
-        VkImageMemoryBarrier to_present = {
-            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-            .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-            .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-            .newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .image = image,
-            .subresourceRange = range,
-        };
-        vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT,
-            VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL, 0, NULL, 1, &to_present);
-    }
+    image_barrier(f, image, range, true);
     vr = vkEndCommandBuffer(command);
     if (vr != VK_SUCCESS) { *what = "vkEndCommandBuffer"; return vr; }
     if (f->queue_submit2) {
@@ -258,10 +246,7 @@ static int run_test(enum yasl_backend backend, bool immediate)
         free(available); status = fail_vk("vkEnumerateInstanceExtensionProperties", vr); goto cleanup;
     }
     for (uint32_t i = 0; i < extension_count; i++) {
-        bool found = false;
-        for (uint32_t j = 0; j < available_count; j++)
-            if (strcmp(required[i], available[j].extensionName) == 0) found = true;
-        if (!found) {
+        if (!has_extension(available, available_count, required[i])) {
             fprintf(stderr, "vulkan integration: required instance extension unavailable: %s\n", required[i]);
             free(available); goto cleanup;
         }

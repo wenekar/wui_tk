@@ -8,20 +8,13 @@
 #include <stdint.h>
 #include <string.h>
 
-static void sync_wire(const yasl_surface *surface)
-{
-    assert(mc_display_roundtrip(surface) == 0);
-    assert(mc_display_roundtrip(surface) == 0);
-}
-
 static yasl_surface *create_toplevel(struct mc *mc, const char *title)
 {
-    struct yasl_surface_options opts = {
+    yasl_surface *s = yasl_surface_create(&(struct yasl_surface_options){
         .title = title,
         .width = 320,
         .height = 240,
-    };
-    yasl_surface *s = yasl_surface_create(&opts);
+    });
     assert(s);
     assert(mc_wait_seat(mc, 0, MC_SEAT_HAS_POINTER | MC_SEAT_HAS_DATA_DEVICE |
                                MC_SEAT_HAS_PRIMARY_DEVICE, 0, NULL));
@@ -36,16 +29,33 @@ static bool offer_is_destroyed(struct mc *mc, void *ud)
     return mc_get_offer(mc, offer_id, &oi) && oi.destroy_count >= 1 && oi.destroyed;
 }
 
-static void assert_no_events_for(const yasl_surface *dead, enum yasl_event_type forbidden,
-                                 const yasl_surface *keeper)
+static void assert_no_events_for(struct mc *mc, const yasl_surface *dead,
+                                 enum yasl_event_type forbidden, const yasl_surface *keeper)
 {
-    sync_wire(keeper);
+    mc_sync_wire(keeper);
+    assert(mc_wait_feeds_idle(mc, 0));
     yasl_event ev;
-    while (yasl_wait_event(&ev, 20) > 0) {
-        assert(ev.surface != dead);
-        if (forbidden != YASL_EVENT_NONE)
-            assert(ev.type != forbidden);
+    /* transfer_io performs one read() per poll cycle, so drain across multiple
+     * idle cycles until the pipe payload, EOF, and offer cleanup all finish. */
+    for (int idle = 0; idle < 3; ) {
+        if (yasl_wait_event(&ev, 0) > 0) {
+            assert(ev.surface != dead);
+            if (forbidden != YASL_EVENT_NONE)
+                assert(ev.type != forbidden);
+            idle = 0;
+        } else {
+            idle++;
+        }
     }
+    mc_display_flush(keeper);
+}
+
+static uint32_t send_single_offer(struct mc *mc, bool is_primary, const char *mime)
+{
+    const char *const mimes[] = {mime};
+    uint32_t offer = mc_send_offer_mimes(mc, 0, is_primary, mimes, 1);
+    assert(offer != 0);
+    return offer;
 }
 
 static void test_pending_paste(bool destroy, enum yasl_selection sel)
@@ -56,19 +66,11 @@ static void test_pending_paste(bool destroy, enum yasl_selection sel)
     yasl_surface *keeper = create_toplevel(mc, "paste-keeper");
     yasl_surface *target = create_toplevel(mc, "paste-target");
 
-    uint32_t offer = 0;
-    if (sel == YASL_PRIMARY) {
-        offer = mc_send_primary_offer_new(mc, 0);
-        assert(offer != 0);
-        assert(mc_send_primary_offer_offer(mc, offer, "text/plain;charset=utf-8"));
-        assert(mc_send_primary_selection(mc, 0, offer));
-    } else {
-        offer = mc_send_data_offer_new(mc, 0);
-        assert(offer != 0);
-        assert(mc_send_data_offer_offer(mc, offer, "text/plain;charset=utf-8"));
-        assert(mc_send_data_device_selection(mc, 0, offer));
-    }
-    sync_wire(keeper);
+    bool is_primary = (sel == YASL_PRIMARY);
+    uint32_t offer = send_single_offer(mc, is_primary, "text/plain;charset=utf-8");
+    assert(is_primary ? mc_send_primary_selection(mc, 0, offer)
+                      : mc_send_data_device_selection(mc, 0, offer));
+    mc_sync_wire(keeper);
 
     assert(yasl_clipboard_request(target, sel) == 0);
     assert(mc_wait_offer_receive(mc, offer, 0, NULL));
@@ -89,7 +91,7 @@ static void test_pending_paste(bool destroy, enum yasl_selection sel)
         assert(ev.length == 7 && ev.text && memcmp(ev.text, "payload", 7) == 0);
         assert(yasl_surface_destroy(target) == 0);
     } else {
-        assert_no_events_for(target, YASL_EVENT_CLIPBOARD, keeper);
+        assert_no_events_for(mc, target, YASL_EVENT_CLIPBOARD, keeper);
     }
 
     assert(yasl_surface_destroy(keeper) == 0);
@@ -108,11 +110,9 @@ static void test_queued_paste_dropped_on_destroy(void)
     yasl_surface *target = create_toplevel(mc, "queued-target");
     uint32_t keeper_sid = mc_surface_id(keeper);
 
-    uint32_t offer = mc_send_data_offer_new(mc, 0);
-    assert(offer != 0);
-    assert(mc_send_data_offer_offer(mc, offer, "text/plain;charset=utf-8"));
+    uint32_t offer = send_single_offer(mc, false, "text/plain;charset=utf-8");
     assert(mc_send_data_device_selection(mc, 0, offer));
-    sync_wire(keeper);
+    mc_sync_wire(keeper);
 
     assert(yasl_clipboard_request(target, YASL_CLIPBOARD) == 0);
     assert(mc_wait_offer_receive(mc, offer, 0, NULL));
@@ -129,7 +129,7 @@ static void test_queued_paste_dropped_on_destroy(void)
     assert(ev.surface == keeper);
 
     assert(yasl_surface_destroy(target) == 0);
-    assert_no_events_for(target, YASL_EVENT_CLIPBOARD, keeper);
+    assert_no_events_for(mc, target, YASL_EVENT_CLIPBOARD, keeper);
 
     assert(yasl_surface_destroy(keeper) == 0);
     assert(yasl_shutdown() == 0);
@@ -147,9 +147,7 @@ static void test_destroy_during_external_drop_transfer(void)
     yasl_surface *target = create_toplevel(mc, "drop-xfer-target");
     uint32_t target_sid = mc_surface_id(target);
 
-    uint32_t offer = mc_send_data_offer_new(mc, 0);
-    assert(offer != 0);
-    assert(mc_send_data_offer_offer(mc, offer, "text/uri-list"));
+    uint32_t offer = send_single_offer(mc, false, "text/uri-list");
     assert(mc_send_data_device_enter(mc, 0, mc_next_serial(mc), target_sid, 10.0, 20.0, offer));
 
     yasl_event ev;
@@ -172,7 +170,7 @@ static void test_destroy_during_external_drop_transfer(void)
     assert(oi.destroy_count >= 1 && oi.finish_count == 0);
 
     assert(mc_feed_fd(mc, fd, "file:///tmp/canceled.txt\r\n", 26));
-    assert_no_events_for(target, YASL_EVENT_DROP, keeper);
+    assert_no_events_for(mc, target, YASL_EVENT_DROP, keeper);
 
     assert(yasl_surface_destroy(keeper) == 0);
     assert(yasl_shutdown() == 0);
@@ -192,9 +190,7 @@ static void test_destroy_during_external_drop_hover(void)
     /* Case 1: destroy during hover, followed by motion and leave. */
     yasl_surface *target1 = create_toplevel(mc, "hover-target-1");
     uint32_t sid1 = mc_surface_id(target1);
-    uint32_t offer1 = mc_send_data_offer_new(mc, 0);
-    assert(offer1 != 0);
-    assert(mc_send_data_offer_offer(mc, offer1, "text/uri-list"));
+    uint32_t offer1 = send_single_offer(mc, false, "text/uri-list");
     assert(mc_send_data_device_enter(mc, 0, mc_next_serial(mc), sid1, 12.0, 18.0, offer1));
 
     yasl_event ev;
@@ -204,15 +200,13 @@ static void test_destroy_during_external_drop_hover(void)
     assert(yasl_surface_destroy(target1) == 0);
     assert(mc_send_data_device_motion(mc, 0, 10, 20.0, 30.0));
     assert(mc_send_data_device_leave(mc, 0));
-    assert_no_events_for(target1, YASL_EVENT_DROP, keeper);
+    assert_no_events_for(mc, target1, YASL_EVENT_DROP, keeper);
     assert(mc_wait_until(mc, offer_is_destroyed, &offer1, 0));
 
     /* Case 2: destroy during hover, followed by drop with payload. */
     yasl_surface *target2 = create_toplevel(mc, "hover-target-2");
     uint32_t sid2 = mc_surface_id(target2);
-    uint32_t offer2 = mc_send_data_offer_new(mc, 0);
-    assert(offer2 != 0);
-    assert(mc_send_data_offer_offer(mc, offer2, "text/uri-list"));
+    uint32_t offer2 = send_single_offer(mc, false, "text/uri-list");
     assert(mc_send_data_device_enter(mc, 0, mc_next_serial(mc), sid2, 14.0, 16.0, offer2));
     assert(mc_wait_event(&ev, YASL_EVENT_DROP, 0));
     assert(ev.surface == target2 && ev.action == YASL_DROP_OVER);
@@ -220,13 +214,11 @@ static void test_destroy_during_external_drop_hover(void)
     assert(yasl_surface_destroy(target2) == 0);
     assert(mc_offer_feed(mc, offer2, "file:///tmp/late.txt\r\n", 22));
     assert(mc_send_data_device_drop(mc, 0));
-    assert_no_events_for(target2, YASL_EVENT_DROP, keeper);
+    assert_no_events_for(mc, target2, YASL_EVENT_DROP, keeper);
     assert(mc_wait_until(mc, offer_is_destroyed, &offer2, 0));
 
     /* Surviving surface still receives external drops cleanly. */
-    uint32_t offer3 = mc_send_data_offer_new(mc, 0);
-    assert(offer3 != 0);
-    assert(mc_send_data_offer_offer(mc, offer3, "text/uri-list"));
+    uint32_t offer3 = send_single_offer(mc, false, "text/uri-list");
     assert(mc_send_data_device_enter(mc, 0, mc_next_serial(mc), keeper_sid, 5.0, 7.0, offer3));
     assert(mc_wait_event(&ev, YASL_EVENT_DROP, 0));
     assert(ev.surface == keeper && ev.action == YASL_DROP_OVER);
@@ -294,9 +286,7 @@ static void test_destroy_during_internal_drag(void)
     char drag_mime[128];
     press_and_start_drag(mc, origin, true, &src1, NULL, drag_mime, sizeof(drag_mime));
 
-    uint32_t offer = mc_send_data_offer_new(mc, 0);
-    assert(offer != 0);
-    assert(mc_send_data_offer_offer(mc, offer, drag_mime));
+    uint32_t offer = send_single_offer(mc, false, drag_mime);
     assert(mc_send_data_device_enter(mc, 0, mc_next_serial(mc), target_sid, 8.0, 9.0, offer));
 
     yasl_event ev;
@@ -306,7 +296,7 @@ static void test_destroy_during_internal_drag(void)
     assert(yasl_surface_destroy(target) == 0);
     assert(mc_send_data_device_motion(mc, 0, 20, 12.0, 14.0));
     assert(mc_send_data_device_leave(mc, 0));
-    assert_no_events_for(target, YASL_EVENT_DRAG, origin);
+    assert_no_events_for(mc, target, YASL_EVENT_DRAG, origin);
     assert(mc_wait_until(mc, offer_is_destroyed, &offer, 0));
 
     assert(yasl_drag_cancel() == 0);
@@ -318,7 +308,7 @@ static void test_destroy_during_internal_drag(void)
                                   BTN_LEFT, WL_POINTER_BUTTON_STATE_RELEASED));
     assert(mc_send_pointer_frame(mc, 0));
     assert(mc_send_pointer_leave(mc, 0, mc_next_serial(mc), mc_surface_id(origin)));
-    sync_wire(origin);
+    mc_sync_wire(origin);
     mc_drain_events(NULL, 0, 0);
 
     /* Case 2: destroy drag origin while drag is active, then compositor cancels drag. */
@@ -328,7 +318,7 @@ static void test_destroy_during_internal_drag(void)
 
     uint64_t seq = mc_req_seq(mc);
     assert(mc_send_data_source_cancelled(mc, src2));
-    assert_no_events_for(origin, YASL_EVENT_DRAG, keeper);
+    assert_no_events_for(mc, origin, YASL_EVENT_DRAG, keeper);
     assert(mc_wait_obj_request(mc, src2, MC_OP_DATA_SOURCE_DESTROY, seq, 0, NULL));
     if (td2 != 0)
         assert(mc_wait_obj_request(mc, td2, MC_OP_TOPLEVEL_DRAG_DESTROY, seq, 0, NULL));

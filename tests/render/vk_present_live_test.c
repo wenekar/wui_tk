@@ -1487,6 +1487,27 @@ static void live_pacing_sleep_until(wui_tk_gpu_context *ctx, wui_tk_gpu_target *
     }
 }
 
+static void pacing_set_req(live_pacing_state *st, uint64_t target_ns, uint32_t flags) {
+    pthread_mutex_lock(&st->lock);
+    st->next_target_ns = target_ns;
+    st->next_req_flags = flags;
+    pthread_mutex_unlock(&st->lock);
+}
+
+static uint32_t pacing_begins(live_pacing_state *st) {
+    pthread_mutex_lock(&st->lock);
+    uint32_t begins = st->begins;
+    pthread_mutex_unlock(&st->lock);
+    return begins;
+}
+
+static uint64_t pacing_token(live_pacing_state *st) {
+    pthread_mutex_lock(&st->lock);
+    uint64_t tok = st->next_token;
+    pthread_mutex_unlock(&st->lock);
+    return tok;
+}
+
 static const pacing_rec *find_pacing_rec(const live_pacing_state *st, uint64_t token) {
     for (uint32_t i = 0u; i < st->rec_count; i++) {
         if (st->records[i].token == token) {
@@ -1574,15 +1595,10 @@ static void present_pacing_cases(wui_tk_gpu_context *ctx, VkSurfaceKHR vk_surfac
         VkPresentModeKHR vk_targeted = wui_tk_vk_mode_to_vk(t->sc.mode_plan.targeted);
         for (unsigned i = 0u; i < 6u; i++) {
             bool switching = (t->sc.current_mode != t->sc.mode_plan.targeted);
-            pthread_mutex_lock(&st.lock);
-            st.next_target_ns = v0 + (k0 + i) * period;
-            st.next_req_flags = WUI_TK_GPU_PRESENT_NEAREST;
-            pthread_mutex_unlock(&st.lock);
+            pacing_set_req(&st, v0 + (k0 + i) * period, WUI_TK_GPU_PRESENT_NEAREST);
 
             assert(target_present(t, &scene) == WUI_TK_OK);
-            pthread_mutex_lock(&st.lock);
-            target_tokens[i] = st.next_token;
-            pthread_mutex_unlock(&st.lock);
+            target_tokens[i] = pacing_token(&st);
 
             if (t->sc.uses_maint1) {
                 assert(seen.last_present_mode == vk_targeted);
@@ -1598,10 +1614,7 @@ static void present_pacing_cases(wui_tk_gpu_context *ctx, VkSurfaceKHR vk_surfac
                         VK_PRESENT_TIMING_INFO_PRESENT_AT_RELATIVE_TIME_BIT_EXT) == 0u);
             }
         }
-        uint32_t want_a = 0u;
-        pthread_mutex_lock(&st.lock);
-        want_a = st.begins;
-        pthread_mutex_unlock(&st.lock);
+        uint32_t want_a = pacing_begins(&st);
         assert(live_pacing_wait_reports(ctx, t, &st, want_a, 1500u) == want_a);
 
         pthread_mutex_lock(&st.lock);
@@ -1640,10 +1653,7 @@ static void present_pacing_cases(wui_tk_gpu_context *ctx, VkSurfaceKHR vk_surfac
             assert(seen.last_timing_target_time == 0u);
         }
         uint64_t burst_end = wui_tk_time_now_ns();
-        uint32_t want_b = 0u;
-        pthread_mutex_lock(&st.lock);
-        want_b = st.begins;
-        pthread_mutex_unlock(&st.lock);
+        uint32_t want_b = pacing_begins(&st);
         assert(live_pacing_wait_reports(ctx, t, &st, want_b, 1000u) == want_b);
 
         uint32_t burst_shown = 0u, burst_discarded = 0u;
@@ -1689,10 +1699,7 @@ static void present_pacing_cases(wui_tk_gpu_context *ctx, VkSurfaceKHR vk_surfac
 
         /* Seed the pacer with one untargeted frame so it has fresh phase. */
         assert(target_present(t, &scene) == WUI_TK_OK);
-        uint32_t want_seed = 0u;
-        pthread_mutex_lock(&st.lock);
-        want_seed = st.begins;
-        pthread_mutex_unlock(&st.lock);
+        uint32_t want_seed = pacing_begins(&st);
         assert(live_pacing_wait_reports(ctx, t, &st, want_seed, 800u) == want_seed);
 
         const uint32_t loop_frames = 120u;
@@ -1714,10 +1721,7 @@ static void present_pacing_cases(wui_tk_gpu_context *ctx, VkSurfaceKHR vk_surfac
 
             assert(target_present(t, &scene) == WUI_TK_OK);
         }
-        uint32_t want_c = 0u;
-        pthread_mutex_lock(&st.lock);
-        want_c = st.begins;
-        pthread_mutex_unlock(&st.lock);
+        uint32_t want_c = pacing_begins(&st);
         assert(live_pacing_wait_reports(ctx, t, &st, want_c, 2000u) == want_c);
 
         pthread_mutex_lock(&st.lock);
@@ -1768,10 +1772,7 @@ static void present_pacing_cases(wui_tk_gpu_context *ctx, VkSurfaceKHR vk_surfac
 
         /* D. Alternating MAILBOX <-> FIFO switch cycles remain clean under VVL + SyncVal. */
         for (unsigned cyc = 0u; cyc < 3u; cyc++) {
-            pthread_mutex_lock(&st.lock);
-            st.next_target_ns = 0u;
-            st.next_req_flags = 0u;
-            pthread_mutex_unlock(&st.lock);
+            pacing_set_req(&st, 0u, 0u);
             for (unsigned j = 0u; j < 2u; j++) {
                 assert(target_present(t, &scene) == WUI_TK_OK);
                 assert(seen.last_timing_target_time == 0u);
@@ -1779,10 +1780,7 @@ static void present_pacing_cases(wui_tk_gpu_context *ctx, VkSurfaceKHR vk_surfac
             uint64_t base = wui_tk_time_now_ns() + 2u * period;
             for (unsigned j = 0u; j < 3u; j++) {
                 bool switching = (t->sc.current_mode != t->sc.mode_plan.targeted);
-                pthread_mutex_lock(&st.lock);
-                st.next_target_ns = base + j * period;
-                st.next_req_flags = WUI_TK_GPU_PRESENT_NEAREST;
-                pthread_mutex_unlock(&st.lock);
+                pacing_set_req(&st, base + j * period, WUI_TK_GPU_PRESENT_NEAREST);
                 assert(target_present(t, &scene) == WUI_TK_OK);
                 if (switching) {
                     assert(seen.last_timing_target_time == 0u);
@@ -1799,15 +1797,10 @@ static void present_pacing_cases(wui_tk_gpu_context *ctx, VkSurfaceKHR vk_surfac
 
         for (unsigned i = 0u; i < 7u; i++) {
             bool switching = (t->sc.current_mode != t->sc.mode_plan.targeted);
-            pthread_mutex_lock(&st.lock);
-            st.next_target_ns = base + (uint64_t)i * period;
-            st.next_req_flags = WUI_TK_GPU_PRESENT_NEAREST;
-            pthread_mutex_unlock(&st.lock);
+            pacing_set_req(&st, base + (uint64_t)i * period, WUI_TK_GPU_PRESENT_NEAREST);
 
             assert(target_present(t, &scene) == WUI_TK_OK);
-            pthread_mutex_lock(&st.lock);
-            rel_tokens[i] = st.next_token;
-            pthread_mutex_unlock(&st.lock);
+            rel_tokens[i] = pacing_token(&st);
 
             if (t->sc.uses_maint1) {
                 assert(seen.last_present_mode == vk_targeted);
@@ -1822,10 +1815,7 @@ static void present_pacing_cases(wui_tk_gpu_context *ctx, VkSurfaceKHR vk_surfac
                         VK_PRESENT_TIMING_INFO_PRESENT_AT_NEAREST_REFRESH_CYCLE_BIT_EXT) != 0u);
             }
         }
-        uint32_t want_rel = 0u;
-        pthread_mutex_lock(&st.lock);
-        want_rel = st.begins;
-        pthread_mutex_unlock(&st.lock);
+        uint32_t want_rel = pacing_begins(&st);
         assert(live_pacing_wait_reports(ctx, t, &st, want_rel, 1500u) == want_rel);
 
         uint32_t rel_shown = 0u;
@@ -1855,10 +1845,7 @@ static void present_pacing_cases(wui_tk_gpu_context *ctx, VkSurfaceKHR vk_surfac
                rel_shown, (double)min_delta / 1e6, (double)period / 1e6);
 
         /* Switch back to untargeted mode to exercise FIFO -> MAILBOX transition under VVL. */
-        pthread_mutex_lock(&st.lock);
-        st.next_target_ns = 0u;
-        st.next_req_flags = 0u;
-        pthread_mutex_unlock(&st.lock);
+        pacing_set_req(&st, 0u, 0u);
         for (unsigned i = 0u; i < 2u; i++) {
             assert(target_present(t, &scene) == WUI_TK_OK);
             assert(seen.last_timing_target_time == 0u);

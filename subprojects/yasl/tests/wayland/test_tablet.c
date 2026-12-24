@@ -91,9 +91,7 @@ static void test_tablet_tool_and_scroll(void)
     assert(sinfo.frac_scale_id != 0);
     assert(mc_send_fractional_scale(mc, sinfo.frac_scale_id, 180));
     yasl_event ev;
-    do {
-        assert(mc_wait_event(&ev, YASL_EVENT_WINDOW, 0));
-    } while (fabs(ev.window.scale - 1.5) > 1e-6);
+    assert(mc_wait_window_scale(surf, 1.5, 0));
     mc_drain_events(NULL, 0, 0);
 
     uint32_t tab_id = mc_send_tablet_added(mc, 0, "Test Stylus Tablet", 0x056a, 0x0357,

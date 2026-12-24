@@ -1,8 +1,77 @@
-"""Select the graphics drivers of the display tests."""
+"""Select graphics drivers and manage private display servers for tests."""
 import json
 import os
 from pathlib import Path
+import signal
 import struct
+import subprocess
+import sys
+import time
+
+
+def wait_for(process, ready, what='Display server', timeout=12, interval=0.005):
+    """Polls ready() until it returns true, the process exits, or timeout elapses."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            raise RuntimeError(f'{what} stopped before readiness')
+        if ready():
+            return
+        time.sleep(interval)
+    raise TimeoutError(f'{what} readiness')
+
+
+def start_weston(weston, root, env, log, servers, *, socket='yasl-test', renderer='gl',
+                 refresh_rate=None, width=1024, height=768):
+    """Starts a private headless Weston compositor and waits for its socket."""
+    cmd = [weston, '--backend=headless', f'--renderer={renderer}', f'--socket={socket}',
+           '--idle-time=0', '--no-config', f'--width={width}', f'--height={height}']
+    if refresh_rate is not None:
+        cmd.append(f'--refresh-rate={refresh_rate}')
+    process = subprocess.Popen(cmd, env=env, stdout=log, stderr=log)
+    servers.append(process)
+    wait_for(process, lambda: (root / socket).is_socket(), 'Weston')
+    return process
+
+
+def start_xwayland(xwayland, args, env, root, name, log, servers):
+    """Starts Xwayland on the running compositor and returns its DISPLAY value."""
+    display_file = root / name
+    with display_file.open('w') as fd:
+        process = subprocess.Popen(
+            [xwayland, '-displayfd', str(fd.fileno()), *args, '-noreset', '-nolisten', 'tcp'],
+            env=env, pass_fds=(fd.fileno(),), stdout=log, stderr=log)
+    servers.append(process)
+    wait_for(process, lambda: bool(display_file.read_text().strip()), 'Xwayland')
+    return ':' + display_file.read_text().strip()
+
+
+def dump_logs(*logs, tail=None):
+    """Flushes and writes each log file to stderr, optionally keeping the last tail bytes."""
+    for log in logs:
+        log.flush()
+        if tail is None:
+            log.seek(0)
+        else:
+            log.seek(0, 2)
+            log.seek(max(0, log.tell() - tail))
+        print(log.read(), file=sys.stderr)
+
+
+def stop_servers(servers, *, resume=False):
+    """Stops display servers in reverse startup order, resuming stopped processes if requested."""
+    for server in reversed(servers):
+        if server.poll() is not None:
+            continue
+        if resume:
+            # A stopped server does not act on SIGTERM until it resumes.
+            server.send_signal(signal.SIGCONT)
+        server.terminate()
+        try:
+            server.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            server.kill()
+            server.wait()
 
 
 def lavapipe_icd():

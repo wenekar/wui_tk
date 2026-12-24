@@ -101,18 +101,25 @@ static uint8_t *read_entire_file(const char *path, size_t *out_len) {
     return buf;
 }
 
+static uint8_t glyph_max_alpha(const wui_tk_font_system *sys, const wui_tk_shaped_glyph *g) {
+    uint8_t max_cov = 0u;
+    for (uint16_t py = 0u; py < g->atlas_height; py++) {
+        for (uint16_t px = 0u; px < g->atlas_width; px++) {
+            uint8_t a = wui_tk_font_atlas_sample(sys, g->atlas_x + (int32_t)px,
+                                                 g->atlas_y + (int32_t)py);
+            if (a > max_cov) {
+                max_cov = a;
+            }
+        }
+    }
+    return max_cov;
+}
+
 static bool atlas_region_has_nonzero(const wui_tk_font_system *sys, const wui_tk_shaped_glyph *g) {
     if ((g->flags & WUI_TK_GLYPH_VISIBLE) == 0u || g->atlas_width == 0u || g->atlas_height == 0u) {
         return false;
     }
-    for (uint16_t y = 0u; y < g->atlas_height; y++) {
-        for (uint16_t x = 0u; x < g->atlas_width; x++) {
-            if (wui_tk_font_atlas_sample(sys, g->atlas_x + (int32_t)x, g->atlas_y + (int32_t)y) > 0u) {
-                return true;
-            }
-        }
-    }
-    return false;
+    return glyph_max_alpha(sys, g) > 0u;
 }
 
 static void test_font5x7_zero_ttf_fallback(void) {
@@ -511,12 +518,8 @@ static void test_sequence1_bold_12px_crispness_and_subpx(void) {
             if (g->quad.y < e_top_min) e_top_min = g->quad.y;
             if (g->quad.y > e_top_max) e_top_max = g->quad.y;
         }
-        for (uint16_t py = 0u; py < g->atlas_height; py++) {
-            for (uint16_t px = 0u; px < g->atlas_width; px++) {
-                uint8_t a = wui_tk_font_atlas_sample(sys, g->atlas_x + (int32_t)px, g->atlas_y + (int32_t)py);
-                if (a > max_cov) max_cov = a;
-            }
-        }
+        uint8_t cov = glyph_max_alpha(sys, g);
+        if (cov > max_cov) max_cov = cov;
     }
     assert(visible == 9u);
     assert(max_cov >= 200u);
@@ -620,12 +623,8 @@ static void test_sequence1_bold_12px_crispness_and_subpx(void) {
                 if (g->quad.y < h_emin) h_emin = g->quad.y;
                 if (g->quad.y > h_emax) h_emax = g->quad.y;
             }
-            for (uint16_t py = 0u; py < g->atlas_height; py++) {
-                for (uint16_t px = 0u; px < g->atlas_width; px++) {
-                    uint8_t a = wui_tk_font_atlas_sample(sys, g->atlas_x + (int32_t)px, g->atlas_y + (int32_t)py);
-                    if (a > h_max) h_max = a;
-                }
-            }
+            uint8_t cov = glyph_max_alpha(sys, g);
+            if (cov > h_max) h_max = cov;
         }
         assert(h_max >= 200u);
         assert((h_emax - h_emin) <= 1.0f);

@@ -50,27 +50,38 @@ static bool match_window_event(const yasl_event *ev, void *ud)
     return true;
 }
 
-static void fill_cpu_frame(const struct yasl_cpu_frame *frame, uint32_t pixel)
-{
-    assert(frame->pixels && frame->pixel_width > 0 && frame->pixel_height > 0);
-    size_t stride = (size_t)frame->stride_bytes / sizeof(uint32_t);
-    for (int y = 0; y < frame->pixel_height; y++) {
-        uint32_t *row = frame->pixels + (size_t)y * stride;
-        for (int x = 0; x < frame->pixel_width; x++)
-            row[x] = pixel;
-    }
-}
-
 static yasl_event wait_non_refresh(yasl_surface *surf, enum yasl_event_type expected)
 {
     yasl_event ev;
-    for (;;) {
-        assert(yasl_wait_event(&ev, MC_DEFAULT_TIMEOUT_MS) == 1);
-        if (ev.type == YASL_EVENT_REFRESH)
-            continue;
-        assert(ev.type == expected && ev.surface == surf);
-        return ev;
-    }
+    assert(mc_wait_non_refresh(&ev, surf, expected, 0));
+    return ev;
+}
+
+static void assert_mock_egl_balanced(void)
+{
+#if !defined(YASL_HAS_WAYLAND_EGL) || YASL_HAS_WAYLAND_EGL
+    assert(mock_egl.window_creates == mock_egl.window_destroys);
+    assert(mock_egl.context_creates == mock_egl.context_destroys);
+    assert(mock_egl.surface_creates == mock_egl.surface_destroys);
+#endif
+}
+
+static struct mc *start_session(const struct mc_config *cfg)
+{
+#if !defined(YASL_HAS_WAYLAND_EGL) || YASL_HAS_WAYLAND_EGL
+    mock_egl_reset();
+#endif
+    struct mc *mc = mc_start(cfg);
+    assert(mc != NULL);
+    assert(mc_init_yasl(mc, NULL) == 0);
+    return mc;
+}
+
+static void stop_session(struct mc *mc)
+{
+    assert(yasl_shutdown() == 0);
+    mc_stop(mc);
+    assert_mock_egl_balanced();
 }
 
 /* Upstream protocol: wayland.xml (wl_buffer.release, wl_surface.attach, wl_surface.commit).
@@ -104,7 +115,7 @@ static void test_triple_buffer_shm_rotation(void)
         assert(frames[i].pixel_width == 120 && frames[i].pixel_height == 80);
         for (int j = 0; j < i; j++)
             assert(frames[i].pixels != frames[j].pixels);
-        fill_cpu_frame(&frames[i], colors[i]);
+        mc_fill_cpu_frame(&frames[i], colors[i]);
 
         uint64_t seq = mc_req_seq(mc);
         assert(yasl_cpu_commit(s, NULL, 0, 0) == 0);
@@ -127,7 +138,7 @@ static void test_triple_buffer_shm_rotation(void)
     struct yasl_cpu_frame reused = {0};
     assert(yasl_cpu_acquire(s, &reused) == 0);
     assert(reused.pixels == frames[0].pixels);
-    fill_cpu_frame(&reused, 0xffaabbccu);
+    mc_fill_cpu_frame(&reused, 0xffaabbccu);
 
     uint64_t seq = mc_req_seq(mc);
     assert(yasl_cpu_commit(s, NULL, 0, 0) == 0);
@@ -176,12 +187,7 @@ static void test_deferred_gl_ack_and_pacing(void)
         assert(mock_egl.create_surface_calls >= 1);
         assert(!mock_egl.last_surface_had_colorspace);
         assert(yasl_surface_destroy(s_lin) == 0);
-
-        assert(yasl_shutdown() == 0);
-        mc_stop(mc);
-        assert(mock_egl.window_creates == mock_egl.window_destroys);
-        assert(mock_egl.context_creates == mock_egl.context_destroys);
-        assert(mock_egl.surface_creates == mock_egl.surface_destroys);
+        stop_session(mc);
     }
 
     {
@@ -204,21 +210,13 @@ static void test_deferred_gl_ack_and_pacing(void)
         assert(mock_egl.last_surface_had_colorspace);
         assert(mock_egl.last_surface_colorspace == EGL_GL_COLORSPACE_SRGB_KHR);
         assert(yasl_surface_destroy(s_srgb) == 0);
-
-        assert(yasl_shutdown() == 0);
-        mc_stop(mc);
-        assert(mock_egl.window_creates == mock_egl.window_destroys);
-        assert(mock_egl.context_creates == mock_egl.context_destroys);
-        assert(mock_egl.surface_creates == mock_egl.surface_destroys);
+        stop_session(mc);
     }
 
     /* Subtest B: Deferred GL xdg_surface.ack_configure, wl_egl_window_resize,
      * wp_fifo_v1 barriers, and wp_commit_timer_v1 timestamp pacing. */
     {
-        mock_egl_reset();
-        struct mc *mc = mc_start(NULL);
-        assert(mc != NULL);
-        assert(mc_init_yasl(mc, NULL) == 0);
+        struct mc *mc = start_session(NULL);
 
         yasl_surface *gl_surf = yasl_surface_create(&(struct yasl_surface_options){
             .title = "gl-paced",
@@ -312,11 +310,7 @@ static void test_deferred_gl_ack_and_pacing(void)
 
         assert(yasl_gl_make_current(NULL) == 0);
         assert(yasl_surface_destroy(gl_surf) == 0);
-        assert(yasl_shutdown() == 0);
-        mc_stop(mc);
-        assert(mock_egl.window_creates == mock_egl.window_destroys);
-        assert(mock_egl.context_creates == mock_egl.context_destroys);
-        assert(mock_egl.surface_creates == mock_egl.surface_destroys);
+        stop_session(mc);
     }
 #endif
 
@@ -326,12 +320,7 @@ static void test_deferred_gl_ack_and_pacing(void)
      * Mesa's Vulkan WSI creates its own tearing control for IMMEDIATE, and a second one on
      * the same wl_surface is the fatal tearing_control_exists protocol error. */
     {
-#if !defined(YASL_HAS_WAYLAND_EGL) || YASL_HAS_WAYLAND_EGL
-        mock_egl_reset();
-#endif
-        struct mc *mc = mc_start(NULL);
-        assert(mc != NULL);
-        assert(mc_init_yasl(mc, NULL) == 0);
+        struct mc *mc = start_session(NULL);
 
         size_t next_tl_idx = 0;
 #if !defined(YASL_HAS_WAYLAND_EGL) || YASL_HAS_WAYLAND_EGL
@@ -377,7 +366,7 @@ static void test_deferred_gl_ack_and_pacing(void)
         mc_drain_events(NULL, 0, 0);
         struct yasl_cpu_frame cpu_frame = {0};
         assert(yasl_cpu_acquire(cpu_tear, &cpu_frame) == 0);
-        fill_cpu_frame(&cpu_frame, 0xff336699u);
+        mc_fill_cpu_frame(&cpu_frame, 0xff336699u);
         uint64_t cpu_seq = mc_req_seq(mc);
         assert(yasl_cpu_commit(cpu_tear, NULL, 0, 0) == 0);
         assert(mc_wait_obj_request(mc, cpu_id, MC_OP_SURFACE_COMMIT, cpu_seq, 0, NULL));
@@ -414,13 +403,7 @@ static void test_deferred_gl_ack_and_pacing(void)
         assert(yasl_gl_make_current(NULL) == 0);
         assert(yasl_surface_destroy(gl_tear) == 0);
 #endif
-        assert(yasl_shutdown() == 0);
-        mc_stop(mc);
-#if !defined(YASL_HAS_WAYLAND_EGL) || YASL_HAS_WAYLAND_EGL
-        assert(mock_egl.window_creates == mock_egl.window_destroys);
-        assert(mock_egl.context_creates == mock_egl.context_destroys);
-        assert(mock_egl.surface_creates == mock_egl.surface_destroys);
-#endif
+        stop_session(mc);
     }
 }
 
@@ -593,11 +576,7 @@ static void test_gl_pacing_driver_allowlist(void)
         assert(yasl_gl_make_current(NULL) == 0);
         assert(yasl_surface_destroy(tear) == 0);
         assert(yasl_surface_destroy(paced) == 0);
-        assert(yasl_shutdown() == 0);
-        mc_stop(mc);
-        assert(mock_egl.window_creates == mock_egl.window_destroys);
-        assert(mock_egl.context_creates == mock_egl.context_destroys);
-        assert(mock_egl.surface_creates == mock_egl.surface_destroys);
+        stop_session(mc);
     }
 
     /* Subtest B: zink, an EGL without EGL_MESA_query_driver, and a display that advertises
@@ -661,11 +640,7 @@ static void test_gl_pacing_driver_allowlist(void)
         assert(yasl_surface_destroy(cpu) == 0);
         assert(yasl_surface_destroy(tear) == 0);
         assert(yasl_surface_destroy(paced) == 0);
-        assert(yasl_shutdown() == 0);
-        mc_stop(mc);
-        assert(mock_egl.window_creates == mock_egl.window_destroys);
-        assert(mock_egl.context_creates == mock_egl.context_destroys);
-        assert(mock_egl.surface_creates == mock_egl.surface_destroys);
+        stop_session(mc);
     }
 #endif
 }
@@ -690,7 +665,7 @@ static void present_paced_frame(struct mc *mc, yasl_surface *surface, bool gl, u
     assert(!gl);
     struct yasl_cpu_frame frame = {0};
     assert(yasl_cpu_acquire(surface, &frame) == 0);
-    fill_cpu_frame(&frame, 0xff446688u);
+    mc_fill_cpu_frame(&frame, 0xff446688u);
     uint64_t seq = mc_req_seq(mc);
     assert(yasl_cpu_commit(surface, NULL, 0, token) == 0);
     assert(mc_wait_obj_request(mc, mc_surface_id(surface), MC_OP_SURFACE_COMMIT, seq, 0, NULL));
@@ -773,8 +748,7 @@ static void test_presentation_global_remove(void)
         uint32_t name = mc_global_name(mc, MC_OBJ_PRESENTATION);
         assert(name != 0 && mc_send_global_remove(mc, name));
         /* The first roundtrip dispatches global_remove; the second flushes the destroy. */
-        assert(mc_display_roundtrip(s) == 0);
-        assert(mc_display_roundtrip(s) == 0);
+        mc_sync_wire(s);
         assert(mc_global_destroy_count(mc, name) == 1);
 
         /* The second frame's feedback still converts. Its time puts the next refresh 80 ms
@@ -826,13 +800,7 @@ static void test_presentation_global_remove(void)
         if (gl)
             assert(yasl_gl_make_current(NULL) == 0);
         assert(yasl_surface_destroy(s) == 0);
-        assert(yasl_shutdown() == 0);
-        mc_stop(mc);
-#if !defined(YASL_HAS_WAYLAND_EGL) || YASL_HAS_WAYLAND_EGL
-        assert(mock_egl.window_creates == mock_egl.window_destroys);
-        assert(mock_egl.context_creates == mock_egl.context_destroys);
-        assert(mock_egl.surface_creates == mock_egl.surface_destroys);
-#endif
+        stop_session(mc);
     }
 }
 
@@ -950,8 +918,7 @@ static void test_global_remove_singleton_cleanup(void)
     }
 
     /* First roundtrip dispatches global_remove and queues destroys; second flushes them. */
-    assert(mc_display_roundtrip(s1) == 0);
-    assert(mc_display_roundtrip(s1) == 0);
+    mc_sync_wire(s1);
     mc_drain_events(NULL, 0, 0);
 
     for (size_t i = 0; i < N_SINGLETONS; i++) {
@@ -973,7 +940,7 @@ static void test_global_remove_singleton_cleanup(void)
 
     struct yasl_cpu_frame frame = {0};
     assert(yasl_cpu_acquire(s2, &frame) == 0);
-    fill_cpu_frame(&frame, 0xff224466u);
+    mc_fill_cpu_frame(&frame, 0xff224466u);
     uint64_t commit_seq = mc_req_seq(mc);
     assert(yasl_cpu_commit(s2, NULL, 0, 0) == 0);
     assert(mc_wait_obj_request(mc, s2_id, MC_OP_SURFACE_COMMIT, commit_seq, 0, NULL));
@@ -1061,8 +1028,7 @@ static void test_ime_dynamic_snapshot_stress(void)
         assert(yasl_surface_set_text_input(s, &ti) == 0);
     }
 
-    assert(mc_display_roundtrip(s) == 0);
-    assert(mc_display_roundtrip(s) == 0);
+    mc_sync_wire(s);
 
     struct mc_seat_info seat = {0};
     assert(mc_get_seat(mc, 0, &seat));
@@ -1084,8 +1050,7 @@ static void test_ime_dynamic_snapshot_stress(void)
     large_ti.selection_end = 3500;
     large_ti.revision = 200;
     assert(yasl_surface_set_text_input(s, &large_ti) == 0);
-    assert(mc_display_roundtrip(s) == 0);
-    assert(mc_display_roundtrip(s) == 0);
+    mc_sync_wire(s);
 
     assert(mc_get_seat(mc, 0, &seat));
     assert(mc_send_text_input_delete_surrounding(mc, 0, 10, 0));
@@ -1121,8 +1086,7 @@ static void test_clipboard_single_pass_latin1(void)
     assert(surf_id != 0);
 
     assert(mc_send_keyboard_enter(mc, 0, mc_next_serial(mc), surf_id, NULL, 0));
-    assert(mc_display_roundtrip(s) == 0);
-    assert(mc_display_roundtrip(s) == 0);
+    mc_sync_wire(s);
     mc_drain_events(NULL, 0, 0);
 
     uint64_t seq = mc_req_seq(mc);

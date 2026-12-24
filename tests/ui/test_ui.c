@@ -754,6 +754,43 @@ static wui_tk_script_run_status run_script_to_completion(
     return st;
 }
 
+typedef struct script_stats {
+    uint32_t clicks;
+    uint32_t drags;
+    uint32_t wheels;
+    uint8_t failed;
+    int32_t failure_line;
+    bool has_failure_reason;
+} script_stats;
+
+static void eval_script_expect(
+    const char *src,
+    wui_tk_surface *surface,
+    const wui_tk_script_host *host,
+    double start_t,
+    double step_dt,
+    int max_steps,
+    wui_tk_script_run_status expected,
+    script_stats *out_stats) {
+    wui_tk_script script = {0};
+    assert(wui_tk_script_parse(wui_tk_cstr(src), &script, NULL) == WUI_TK_OK);
+    wui_tk_script_runner runner = {0};
+    wui_tk_script_runner_init(&runner, &script);
+    assert(run_script_to_completion(&runner, surface, host, start_t, step_dt, max_steps) == expected);
+    if (out_stats) {
+        *out_stats = (script_stats){
+            .clicks = runner.clicks,
+            .drags = runner.drags,
+            .wheels = runner.wheels,
+            .failed = runner.failed,
+            .failure_line = runner.failure_line,
+            .has_failure_reason = !wui_tk_str_is_empty(runner.failure_reason),
+        };
+    }
+    wui_tk_script_runner_destroy(&runner);
+    wui_tk_script_destroy(&script);
+}
+
 static void test_input_script_retained_surface_replay(void) {
     wui_tk_look look = {0};
     wui_tk_metrics metrics = wui_tk_metrics_default(1.0f);
@@ -773,78 +810,48 @@ static void test_input_script_retained_surface_replay(void) {
     wui_tk_widget *probe_box_w = NULL;
     wui_tk_widget *delayed_w = NULL;
 
-    wui_tk_node_desc tall_child = {0};
-    tall_child.kind = WUI_TK_NODE_LABEL;
-    tall_child.key = WUI_TK_LIT("tall_lbl");
-    tall_child.id_name = WUI_TK_LIT("tall_content");
-    tall_child.props.label.text = WUI_TK_LIT("Scrollable content");
-
-    wui_tk_node_desc children[6];
-    memset(children, 0, sizeof(children));
-
-    /* 0: Enabled button with debug_key, style_id, and accessible name ("Save") */
-    children[0].kind = WUI_TK_NODE_BUTTON;
-    children[0].key = WUI_TK_LIT("shared_btn");
-    children[0].id_name = WUI_TK_LIT("save_id");
-    children[0].class_name = WUI_TK_LIT("primary");
-    children[0].action_id = 1;
-    children[0].on_action = replay_on_action;
-    children[0].action_userdata = &probe;
-    children[0].props.button.text = WUI_TK_LIT("Save");
-    children[0].bind.button = &ok_btn;
-
-    /* 1: Disabled button */
-    children[1].kind = WUI_TK_NODE_BUTTON;
-    children[1].key = WUI_TK_LIT("disabled_btn");
-    children[1].action_id = 3;
-    children[1].on_action = replay_on_action;
-    children[1].action_userdata = &probe;
-    children[1].props.button.text = WUI_TK_LIT("Locked");
-    children[1].props.button.disabled = 1u;
-    children[1].bind.button = &disabled_btn;
-
-    /* 2: Text input for doubleclick, rightclick, type, and key editing */
-    children[2].kind = WUI_TK_NODE_INPUT;
-    children[2].key = WUI_TK_LIT("name_input");
-    children[2].on_action = replay_on_action;
-    children[2].action_userdata = &probe;
-    children[2].props.input.text = WUI_TK_LIT("alpha beta");
-    children[2].props.input.accessible_name = WUI_TK_LIT("ProjectTitle");
-    children[2].bind.input = &text_input;
-
-    /* 3: Interactive probe box for @fx,fy, drag, hold, alt, release, hover */
-    children[3].kind = WUI_TK_NODE_ROW;
-    children[3].key = WUI_TK_LIT("probe_box");
-    children[3].id_name = WUI_TK_LIT("probe_box");
-    children[3].on_event = replay_on_probe_box_event;
-    children[3].event_userdata = &probe;
-    children[3].bind_widget = &probe_box_w;
-
-    /* 4: Scrollview for wheel-target */
-    children[4].kind = WUI_TK_NODE_SCROLLVIEW;
-    children[4].key = WUI_TK_LIT("scroll_area");
-    children[4].id_name = WUI_TK_LIT("scroll_area");
-    children[4].props.scrollview.scroll_step = 24;
-    children[4].children = &tall_child;
-    children[4].child_count = 1u;
-    children[4].bind.scrollview = &scroll_view;
-
-    /* 5: Initially hidden button for wait-target */
-    children[5].kind = WUI_TK_NODE_BUTTON;
-    children[5].key = WUI_TK_LIT("delayed_btn");
-    children[5].action_id = 1;
-    children[5].on_action = replay_on_action;
-    children[5].action_userdata = &probe;
-    children[5].props.button.text = WUI_TK_LIT("Delayed");
-    children[5].bind_widget = &delayed_w;
-
-    wui_tk_node_desc root_desc = {0};
-    root_desc.kind = WUI_TK_NODE_COLUMN;
-    root_desc.key = WUI_TK_LIT("root");
-    root_desc.children = children;
-    root_desc.child_count = 6u;
-    root_desc.on_event = replay_on_root_event;
-    root_desc.event_userdata = &probe;
+    wui_tk_node_desc tall_child = {
+        .kind = WUI_TK_NODE_LABEL,
+        .key = WUI_TK_LIT("tall_lbl"),
+        .id_name = WUI_TK_LIT("tall_content"),
+        .props.label.text = WUI_TK_LIT("Scrollable content"),
+    };
+    wui_tk_node_desc children[6] = {
+        /* 0: Enabled button with debug_key, style_id, and accessible name ("Save") */
+        { .kind = WUI_TK_NODE_BUTTON, .key = WUI_TK_LIT("shared_btn"),
+          .id_name = WUI_TK_LIT("save_id"), .class_name = WUI_TK_LIT("primary"),
+          .action_id = 1, .on_action = replay_on_action, .action_userdata = &probe,
+          .props.button.text = WUI_TK_LIT("Save"), .bind.button = &ok_btn },
+        /* 1: Disabled button */
+        { .kind = WUI_TK_NODE_BUTTON, .key = WUI_TK_LIT("disabled_btn"),
+          .action_id = 3, .on_action = replay_on_action, .action_userdata = &probe,
+          .props.button = { .text = WUI_TK_LIT("Locked"), .disabled = 1u },
+          .bind.button = &disabled_btn },
+        /* 2: Text input for doubleclick, rightclick, type, and key editing */
+        { .kind = WUI_TK_NODE_INPUT, .key = WUI_TK_LIT("name_input"),
+          .on_action = replay_on_action, .action_userdata = &probe,
+          .props.input = { .text = WUI_TK_LIT("alpha beta"), .accessible_name = WUI_TK_LIT("ProjectTitle") },
+          .bind.input = &text_input },
+        /* 3: Interactive probe box for @fx,fy, drag, hold, alt, release, hover */
+        { .kind = WUI_TK_NODE_ROW, .key = WUI_TK_LIT("probe_box"),
+          .id_name = WUI_TK_LIT("probe_box"),
+          .on_event = replay_on_probe_box_event, .event_userdata = &probe,
+          .bind_widget = &probe_box_w },
+        /* 4: Scrollview for wheel-target */
+        { .kind = WUI_TK_NODE_SCROLLVIEW, .key = WUI_TK_LIT("scroll_area"),
+          .id_name = WUI_TK_LIT("scroll_area"),
+          .props.scrollview.scroll_step = 24,
+          .children = &tall_child, .child_count = 1u, .bind.scrollview = &scroll_view },
+        /* 5: Initially hidden button for wait-target */
+        { .kind = WUI_TK_NODE_BUTTON, .key = WUI_TK_LIT("delayed_btn"),
+          .action_id = 1, .on_action = replay_on_action, .action_userdata = &probe,
+          .props.button.text = WUI_TK_LIT("Delayed"), .bind_widget = &delayed_w },
+    };
+    wui_tk_node_desc root_desc = {
+        .kind = WUI_TK_NODE_COLUMN, .key = WUI_TK_LIT("root"),
+        .children = children, .child_count = 6u,
+        .on_event = replay_on_root_event, .event_userdata = &probe,
+    };
 
     struct wui_tk_view *view = wui_tk_view_mount(&root_desc, NULL);
     assert(view && ok_btn && disabled_btn && text_input && scroll_view && probe_box_w && delayed_w);
@@ -859,21 +866,17 @@ static void test_input_script_retained_surface_replay(void) {
     assert(wui_tk_surface_set_root(surface, wui_tk_view_root(view)));
 
     /* 1. Target resolution by debug_key, style_id, accessible.name, and #/./@// selectors. */
-    wui_tk_script s1 = {0};
-    assert(wui_tk_script_parse(WUI_TK_LIT(
+    script_stats stats = {0};
+    eval_script_expect(
         "click-target shared_btn\n"
         "click-target save_id\n"
         "click-target Save\n"
         "click-target #save_id\n"
         "click-target .primary\n"
         "click-target @shared_btn\n"
-        "click-target /0\n"), &s1, NULL) == WUI_TK_OK);
-    wui_tk_script_runner r1 = {0};
-    wui_tk_script_runner_init(&r1, &s1);
-    assert(run_script_to_completion(&r1, surface, NULL, 0.0, 0.02, 40) == WUI_TK_SCRIPT_DONE);
-    assert(probe.ok_clicks == 7 && r1.clicks == 7u);
-    wui_tk_script_runner_destroy(&r1);
-    wui_tk_script_destroy(&s1);
+        "click-target /0\n",
+        surface, NULL, 0.0, 0.02, 40, WUI_TK_SCRIPT_DONE, &stats);
+    assert(probe.ok_clicks == 7 && stats.clicks == 7u);
 
     /* 2. Overlay priority over root: overlay button shares debug_key "shared_btn". */
     wui_tk_button overlay_btn = {0};
@@ -883,66 +886,45 @@ static void test_input_script_retained_surface_replay(void) {
     wui_tk_widget_set_debug_key(&overlay_btn.widget, "shared_btn");
     wui_tk_widget_set_action_handler(&overlay_btn.widget, replay_on_action, &probe);
     wui_tk_widget_set_fixed_size(&overlay_btn.widget, wui_tk_vec2i_make(120, 32));
-    wui_tk_placement ov_place = {0};
-    ov_place.kind = WUI_TK_PLACE_AT;
-    ov_place.anchor = wui_tk_rect2i_make(360, 40, 120, 32);
-    wui_tk_widget_set_placement(&overlay_btn.widget, ov_place);
+    wui_tk_widget_set_placement(&overlay_btn.widget, (wui_tk_placement){
+        .kind = WUI_TK_PLACE_AT,
+        .anchor = wui_tk_rect2i_make(360, 40, 120, 32),
+    });
     assert(wui_tk_surface_add_overlay(surface, &overlay_btn.widget));
 
-    wui_tk_script s_ov = {0};
-    assert(wui_tk_script_parse(WUI_TK_LIT(
+    eval_script_expect(
         "click-target shared_btn\n"
-        "click-target ~0\n"), &s_ov, NULL) == WUI_TK_OK);
-    wui_tk_script_runner r_ov = {0};
-    wui_tk_script_runner_init(&r_ov, &s_ov);
-    assert(run_script_to_completion(&r_ov, surface, NULL, 1.0, 0.02, 20) == WUI_TK_SCRIPT_DONE);
+        "click-target ~0\n",
+        surface, NULL, 1.0, 0.02, 20, WUI_TK_SCRIPT_DONE, NULL);
     assert(probe.overlay_clicks == 2 && probe.ok_clicks == 7);
-    wui_tk_script_runner_destroy(&r_ov);
-    wui_tk_script_destroy(&s_ov);
 
     assert(wui_tk_surface_remove_overlay(surface, &overlay_btn.widget));
     wui_tk_widget_destroy(&overlay_btn.widget);
 
-    wui_tk_script s_root_after = {0};
-    assert(wui_tk_script_parse(WUI_TK_LIT("click-target shared_btn\n"), &s_root_after, NULL) == WUI_TK_OK);
-    wui_tk_script_runner r_root_after = {0};
-    wui_tk_script_runner_init(&r_root_after, &s_root_after);
-    assert(run_script_to_completion(&r_root_after, surface, NULL, 1.5, 0.02, 10) == WUI_TK_SCRIPT_DONE);
+    eval_script_expect(
+        "click-target shared_btn\n", surface, NULL, 1.5, 0.02, 10, WUI_TK_SCRIPT_DONE, NULL);
     assert(probe.ok_clicks == 8);
-    wui_tk_script_runner_destroy(&r_root_after);
-    wui_tk_script_destroy(&s_root_after);
 
     /* 3. Disabled target rejection: times out and never activates disabled_btn. */
-    wui_tk_script s_dis = {0};
-    assert(wui_tk_script_parse(WUI_TK_LIT("click-target disabled_btn 0.1\n"), &s_dis, NULL) == WUI_TK_OK);
     recorded_events fail_rec = {0};
-    wui_tk_script_host fail_host = {0};
-    fail_host.userdata = &fail_rec;
-    fail_host.on_failure = on_script_failure_record;
-    wui_tk_script_runner r_dis = {0};
-    wui_tk_script_runner_init(&r_dis, &s_dis);
-    assert(run_script_to_completion(&r_dis, surface, &fail_host, 2.0, 0.05, 10) == WUI_TK_SCRIPT_FAILED);
+    wui_tk_script_host fail_host = { .userdata = &fail_rec, .on_failure = on_script_failure_record };
+    eval_script_expect(
+        "click-target disabled_btn 0.1\n",
+        surface, &fail_host, 2.0, 0.05, 10, WUI_TK_SCRIPT_FAILED, &stats);
     assert(probe.disabled_clicks == 0);
-    assert(r_dis.failed == 1u && r_dis.failure_line == 1);
-    assert(!wui_tk_str_is_empty(r_dis.failure_reason));
+    assert(stats.failed == 1u && stats.failure_line == 1);
+    assert(stats.has_failure_reason);
     assert(fail_rec.failure_count == 1 && fail_rec.last_failure_line == 1);
-    wui_tk_script_runner_destroy(&r_dis);
-    wui_tk_script_destroy(&s_dis);
 
     /* 4. doubleclick-target on wui_tk_input selects word even with slow 0.6s steps
      * and preserves monotonic timestamps across all four pointer events,
      * followed by type, key editing, and rightclick-target context menu. */
     recorded_events dbl_rec = {0};
-    wui_tk_script_host dbl_host = {0};
-    dbl_host.userdata = &dbl_rec;
-    dbl_host.on_event = on_script_event_record;
-    wui_tk_script s_inp = {0};
-    assert(wui_tk_script_parse(WUI_TK_LIT(
-        "doubleclick-target ProjectTitle@0.05,0.5\n"), &s_inp, NULL) == WUI_TK_OK);
-    wui_tk_script_runner r_inp = {0};
-    wui_tk_script_runner_init(&r_inp, &s_inp);
+    wui_tk_script_host dbl_host = { .userdata = &dbl_rec, .on_event = on_script_event_record };
     /* Step by 0.6s (> 400ms fallback interval) to verify clamping keeps double-click intact. */
-    assert(run_script_to_completion(&r_inp, surface, &dbl_host, 3.0, 0.6, 10) == WUI_TK_SCRIPT_DONE);
+    eval_script_expect(
+        "doubleclick-target ProjectTitle@0.05,0.5\n",
+        surface, &dbl_host, 3.0, 0.6, 10, WUI_TK_SCRIPT_DONE, NULL);
     assert(dbl_rec.count == 4u);
     assert(dbl_rec.items[0].kind == WUI_TK_EVENT_POINTER &&
            dbl_rec.items[0].data.pointer.kind == WUI_TK_POINTER_PRESS);
@@ -964,20 +946,13 @@ static void test_input_script_retained_surface_replay(void) {
            dbl_rec.items[1].data.pointer.clicks == 1u &&
            dbl_rec.items[2].data.pointer.clicks == 2u &&
            dbl_rec.items[3].data.pointer.clicks == 2u);
-    wui_tk_script_runner_destroy(&r_inp);
-    wui_tk_script_destroy(&s_inp);
 
     /* 4b. tripleclick-target on wui_tk_input selects the full line even with slow 0.6s steps. */
     recorded_events tri_rec = {0};
-    wui_tk_script_host tri_host = {0};
-    tri_host.userdata = &tri_rec;
-    tri_host.on_event = on_script_event_record;
-    wui_tk_script s_tri = {0};
-    assert(wui_tk_script_parse(WUI_TK_LIT(
-        "tripleclick-target ProjectTitle@0.05,0.5\n"), &s_tri, NULL) == WUI_TK_OK);
-    wui_tk_script_runner r_tri = {0};
-    wui_tk_script_runner_init(&r_tri, &s_tri);
-    assert(run_script_to_completion(&r_tri, surface, &tri_host, 4.0, 0.6, 12) == WUI_TK_SCRIPT_DONE);
+    wui_tk_script_host tri_host = { .userdata = &tri_rec, .on_event = on_script_event_record };
+    eval_script_expect(
+        "tripleclick-target ProjectTitle@0.05,0.5\n",
+        surface, &tri_host, 4.0, 0.6, 12, WUI_TK_SCRIPT_DONE, NULL);
     assert(tri_rec.count == 6u);
     for (size_t i = 0u; i < 6u; i++) {
         assert(tri_rec.items[i].kind == WUI_TK_EVENT_POINTER);
@@ -993,20 +968,13 @@ static void test_input_script_retained_surface_replay(void) {
     assert(tri_rec.items[4].time_ms - tri_rec.items[2].time_ms <= surface_interval);
     assert(wui_tk_input_selection(text_input, &sel_start, &sel_end));
     assert(sel_start == 0u && sel_end == strlen("alpha beta"));
-    wui_tk_script_runner_destroy(&r_tri);
-    wui_tk_script_destroy(&s_tri);
 
     /* Restore word selection on input before the subsequent edit sequence. */
-    wui_tk_script s_reselect = {0};
-    assert(wui_tk_script_parse(WUI_TK_LIT(
-        "doubleclick-target ProjectTitle@0.05,0.5\n"), &s_reselect, NULL) == WUI_TK_OK);
-    wui_tk_script_runner r_reselect = {0};
-    wui_tk_script_runner_init(&r_reselect, &s_reselect);
-    assert(run_script_to_completion(&r_reselect, surface, NULL, 5.5, 0.02, 10) == WUI_TK_SCRIPT_DONE);
+    eval_script_expect(
+        "doubleclick-target ProjectTitle@0.05,0.5\n",
+        surface, NULL, 5.5, 0.02, 10, WUI_TK_SCRIPT_DONE, NULL);
     assert(wui_tk_input_selection(text_input, &sel_start, &sel_end));
     assert(sel_start == 0u && sel_end == 5u);
-    wui_tk_script_runner_destroy(&r_reselect);
-    wui_tk_script_destroy(&s_reselect);
 
     /* 4c. tripleclick / quadclick / tripleclick-target / quadclick-target on multi-line label. */
     {
@@ -1026,28 +994,18 @@ static void test_input_script_retained_surface_replay(void) {
         wui_tk_surface_prepare(&ml_surface);
 
         recorded_events ml_rec = {0};
-        wui_tk_script_host ml_host = {0};
-        ml_host.userdata = &ml_rec;
-        ml_host.on_event = on_script_event_record;
+        wui_tk_script_host ml_host = { .userdata = &ml_rec, .on_event = on_script_event_record };
 
-        wui_tk_script s_ml_tri = {0};
-        assert(wui_tk_script_parse(WUI_TK_LIT("tripleclick 16 24\n"), &s_ml_tri, NULL) == WUI_TK_OK);
-        wui_tk_script_runner r_ml_tri = {0};
-        wui_tk_script_runner_init(&r_ml_tri, &s_ml_tri);
-        assert(run_script_to_completion(&r_ml_tri, &ml_surface, &ml_host, 1.0, 0.6, 12) == WUI_TK_SCRIPT_DONE);
+        eval_script_expect(
+            "tripleclick 16 24\n", &ml_surface, &ml_host, 1.0, 0.6, 12, WUI_TK_SCRIPT_DONE, NULL);
         assert(ml_rec.count == 6u);
         assert(wui_tk_label_selection(&ml_label, &sel_start, &sel_end));
         assert(sel_start == 11u && sel_end == 23u);
         assert(memcmp(ml_text + sel_start, "second line\n", 12u) == 0);
-        wui_tk_script_runner_destroy(&r_ml_tri);
-        wui_tk_script_destroy(&s_ml_tri);
 
         memset(&ml_rec, 0, sizeof(ml_rec));
-        wui_tk_script s_ml_quad = {0};
-        assert(wui_tk_script_parse(WUI_TK_LIT("quadclick 16 24\n"), &s_ml_quad, NULL) == WUI_TK_OK);
-        wui_tk_script_runner r_ml_quad = {0};
-        wui_tk_script_runner_init(&r_ml_quad, &s_ml_quad);
-        assert(run_script_to_completion(&r_ml_quad, &ml_surface, &ml_host, 5.0, 0.6, 16) == WUI_TK_SCRIPT_DONE);
+        eval_script_expect(
+            "quadclick 16 24\n", &ml_surface, &ml_host, 5.0, 0.6, 16, WUI_TK_SCRIPT_DONE, NULL);
         assert(ml_rec.count == 8u);
         uint64_t ml_interval = (uint64_t)wui_tk_surface_double_click_interval_ms(&ml_surface);
         for (size_t i = 0u; i < 8u; i++) {
@@ -1062,27 +1020,20 @@ static void test_input_script_retained_surface_replay(void) {
         assert(ml_rec.items[6].time_ms - ml_rec.items[4].time_ms <= ml_interval);
         assert(wui_tk_label_selection(&ml_label, &sel_start, &sel_end));
         assert(sel_start == 0u && sel_end == strlen(ml_text));
-        wui_tk_script_runner_destroy(&r_ml_quad);
-        wui_tk_script_destroy(&s_ml_quad);
 
         wui_tk_label_clear_selection(&ml_label);
-        wui_tk_script s_ml_qtgt = {0};
-        assert(wui_tk_script_parse(WUI_TK_LIT("quadclick-target ml_lbl@0.1,0.4\n"), &s_ml_qtgt, NULL) == WUI_TK_OK);
-        wui_tk_script_runner r_ml_qtgt = {0};
-        wui_tk_script_runner_init(&r_ml_qtgt, &s_ml_qtgt);
-        assert(run_script_to_completion(&r_ml_qtgt, &ml_surface, NULL, 10.0, 0.6, 16) == WUI_TK_SCRIPT_DONE);
+        eval_script_expect(
+            "quadclick-target ml_lbl@0.1,0.4\n",
+            &ml_surface, NULL, 10.0, 0.6, 16, WUI_TK_SCRIPT_DONE, NULL);
         assert(wui_tk_label_selection(&ml_label, &sel_start, &sel_end));
         assert(sel_start == 0u && sel_end == strlen(ml_text));
-        wui_tk_script_runner_destroy(&r_ml_qtgt);
-        wui_tk_script_destroy(&s_ml_qtgt);
 
         wui_tk_surface_set_root(&ml_surface, NULL);
         wui_tk_surface_destroy(&ml_surface);
         wui_tk_widget_destroy(wui_tk_label_widget(&ml_label));
     }
 
-    wui_tk_script s_edit = {0};
-    assert(wui_tk_script_parse(WUI_TK_LIT(
+    eval_script_expect(
         "type gamma\n"
         "key end\n"
         "key backspace\n"
@@ -1091,30 +1042,23 @@ static void test_input_script_retained_surface_replay(void) {
         "key up\n"
         "key down\n"
         "key f5\n"
-        "rightclick-target name_input\n"), &s_edit, NULL) == WUI_TK_OK);
-    wui_tk_script_runner r_edit = {0};
-    wui_tk_script_runner_init(&r_edit, &s_edit);
-    assert(run_script_to_completion(&r_edit, surface, NULL, 6.0, 0.02, 30) == WUI_TK_SCRIPT_DONE);
+        "rightclick-target name_input\n",
+        surface, NULL, 6.0, 0.02, 30, WUI_TK_SCRIPT_DONE, NULL);
     assert(strcmp(wui_tk_input_text(text_input), "gamma bet!") == 0);
     assert(probe.right_menu_count == 1);
     assert(probe.key_presses >= 3 && probe.last_key == WUI_TK_UI_KEY_F5);
-    wui_tk_script_runner_destroy(&r_edit);
-    wui_tk_script_destroy(&s_edit);
 
     /* 5. @fx,fy offset, drag-target (normal + hold alt + release), and hover-target. */
     wui_tk_surface_prepare(surface);
     wui_tk_rect2i pb = wui_tk_widget_bounds(probe_box_w);
     assert(!wui_tk_rect2i_is_empty(pb));
 
-    wui_tk_script s_drag = {0};
-    assert(wui_tk_script_parse(WUI_TK_LIT(
+    eval_script_expect(
         "hover-target @probe_box@0.75,0.25\n"
         "drag-target probe_box@0.25,0.75 probe_box@0.8,0.5 hold alt\n"
-        "release\n"), &s_drag, NULL) == WUI_TK_OK);
-    wui_tk_script_runner r_drag = {0};
-    wui_tk_script_runner_init(&r_drag, &s_drag);
-    assert(run_script_to_completion(&r_drag, surface, NULL, 7.0, 0.02, 20) == WUI_TK_SCRIPT_DONE);
-    assert(r_drag.drags == 1u);
+        "release\n",
+        surface, NULL, 7.0, 0.02, 20, WUI_TK_SCRIPT_DONE, &stats);
+    assert(stats.drags == 1u);
     assert(probe.pointer_presses == 1 && probe.pointer_motions == 2 && probe.pointer_releases == 1);
     assert(probe.last_press_mods == WUI_TK_UI_MOD_ALT);
     assert(probe.last_press_pos.x == (int32_t)floorf((float)pb.x + (float)pb.width * 0.25f));
@@ -1122,28 +1066,20 @@ static void test_input_script_retained_surface_replay(void) {
     assert(probe.last_motion_pos.x == (int32_t)floorf((float)pb.x + (float)pb.width * 0.8f));
     assert(probe.last_motion_pos.y == (int32_t)floorf((float)pb.y + (float)pb.height * 0.5f));
     assert(probe.last_release_pos.x == probe.last_motion_pos.x);
-    wui_tk_script_runner_destroy(&r_drag);
-    wui_tk_script_destroy(&s_drag);
 
     /* 6. wheel-target scrolls wui_tk_scrollview and populates scroll_delta + scroll_lines. */
     recorded_events wheel_rec = {0};
-    wui_tk_script_host wheel_host = {0};
-    wheel_host.userdata = &wheel_rec;
-    wheel_host.on_event = on_script_event_record;
-    wui_tk_script s_wheel = {0};
-    assert(wui_tk_script_parse(WUI_TK_LIT("wheel-target scroll_area -2.5\n"), &s_wheel, NULL) == WUI_TK_OK);
-    wui_tk_script_runner r_wheel = {0};
-    wui_tk_script_runner_init(&r_wheel, &s_wheel);
+    wui_tk_script_host wheel_host = { .userdata = &wheel_rec, .on_event = on_script_event_record };
     assert(wui_tk_scrollview_offset(scroll_view) == 0);
-    assert(run_script_to_completion(&r_wheel, surface, &wheel_host, 8.0, 0.02, 10) == WUI_TK_SCRIPT_DONE);
-    assert(r_wheel.wheels == 1u);
+    eval_script_expect(
+        "wheel-target scroll_area -2.5\n",
+        surface, &wheel_host, 8.0, 0.02, 10, WUI_TK_SCRIPT_DONE, &stats);
+    assert(stats.wheels == 1u);
     assert(wui_tk_scrollview_offset(scroll_view) > 0);
     assert(wheel_rec.count == 1u);
     assert(wheel_rec.items[0].data.pointer.kind == WUI_TK_POINTER_SCROLL);
     assert(fabsf(wheel_rec.items[0].data.pointer.scroll_delta - (-2.5f)) < 1e-4f);
     assert(wheel_rec.items[0].data.pointer.scroll_lines == -3);
-    wui_tk_script_runner_destroy(&r_wheel);
-    wui_tk_script_destroy(&s_wheel);
 
     /* 7. wait-target waits until delayed_btn becomes visible, then clicks it. */
     wui_tk_script s_wait = {0};
@@ -1162,26 +1098,17 @@ static void test_input_script_retained_surface_replay(void) {
 
     /* 8. drop dispatches WUI_TK_EVENT_DROP_FILES with '\n'-joined paths when on_drop_files is NULL,
      * and invokes host->on_drop_files when provided. */
-    wui_tk_script s_drop = {0};
-    assert(wui_tk_script_parse(WUI_TK_LIT("drop /a/one.txt /b/two.txt\n"), &s_drop, NULL) == WUI_TK_OK);
-    wui_tk_script_runner r_drop_surf = {0};
-    wui_tk_script_runner_init(&r_drop_surf, &s_drop);
-    assert(run_script_to_completion(&r_drop_surf, surface, NULL, 10.0, 0.02, 5) == WUI_TK_SCRIPT_DONE);
+    eval_script_expect(
+        "drop /a/one.txt /b/two.txt\n", surface, NULL, 10.0, 0.02, 5, WUI_TK_SCRIPT_DONE, NULL);
     assert(probe.drop_events == 1);
     assert(strcmp(probe.dropped, "/a/one.txt\n/b/two.txt") == 0);
-    wui_tk_script_runner_destroy(&r_drop_surf);
 
     recorded_events drop_cb_rec = {0};
-    wui_tk_script_host drop_host = {0};
-    drop_host.userdata = &drop_cb_rec;
-    drop_host.on_drop_files = on_script_drop_cb_record;
-    wui_tk_script_runner r_drop_cb = {0};
-    wui_tk_script_runner_init(&r_drop_cb, &s_drop);
-    assert(run_script_to_completion(&r_drop_cb, surface, &drop_host, 10.5, 0.02, 5) == WUI_TK_SCRIPT_DONE);
+    wui_tk_script_host drop_host = { .userdata = &drop_cb_rec, .on_drop_files = on_script_drop_cb_record };
+    eval_script_expect(
+        "drop /a/one.txt /b/two.txt\n", surface, &drop_host, 10.5, 0.02, 5, WUI_TK_SCRIPT_DONE, NULL);
     assert(drop_cb_rec.drop_cb_count == 1 && drop_cb_rec.drop_cb_paths == 2u);
     assert(probe.drop_events == 1);
-    wui_tk_script_runner_destroy(&r_drop_cb);
-    wui_tk_script_destroy(&s_drop);
 
     /* 9. Per-runner log isolation: two runners hold independent log buffers. */
     wui_tk_script s_log_a = {0};
@@ -1462,77 +1389,42 @@ static void test_host_sdl3_translate_ui_event(void) {
     assert(out.data.key.pressed == 0u && out.data.key.repeat == 0u);
 
     /* Platform-aware edit_unit and edit_command derivation. */
-    memset(&ev, 0, sizeof(ev));
-    ev.type = SDL_EVENT_KEY_DOWN;
-    ev.key.key = SDLK_RIGHT;
+    static const struct {
+        SDL_Keycode key;
+        SDL_Keymod mod;
+        wui_tk_edit_unit unit;
+        wui_tk_edit_command cmd;
+    } edit_cases[] = {
 #ifdef __APPLE__
-    ev.key.mod = SDL_KMOD_LALT;
-    assert(wui_tk_host_sdl3_translate_ui_event(&ev, &out));
-    assert(out.data.key.edit_unit == (uint8_t)WUI_TK_EDIT_WORD_END);
-    assert(out.data.key.edit_command == (uint8_t)WUI_TK_EDIT_NONE);
-
-    ev.key.mod = SDL_KMOD_LGUI;
-    assert(wui_tk_host_sdl3_translate_ui_event(&ev, &out));
-    assert(out.data.key.edit_unit == (uint8_t)WUI_TK_EDIT_LINE);
-
-    ev.key.key = SDLK_C;
-    ev.key.mod = SDL_KMOD_LGUI;
-    assert(wui_tk_host_sdl3_translate_ui_event(&ev, &out));
-    assert(out.data.key.edit_command == (uint8_t)WUI_TK_EDIT_COPY);
-
-    ev.key.key = SDLK_Z;
-    ev.key.mod = SDL_KMOD_LGUI;
-    assert(wui_tk_host_sdl3_translate_ui_event(&ev, &out));
-    assert(out.data.key.edit_command == (uint8_t)WUI_TK_EDIT_UNDO);
-
-    ev.key.mod = SDL_KMOD_LGUI | SDL_KMOD_LSHIFT;
-    assert(wui_tk_host_sdl3_translate_ui_event(&ev, &out));
-    assert(out.data.key.edit_command == (uint8_t)WUI_TK_EDIT_REDO);
-
-    ev.key.key = SDLK_K;
-    ev.key.mod = SDL_KMOD_LCTRL;
-    assert(wui_tk_host_sdl3_translate_ui_event(&ev, &out));
-    assert(out.data.key.edit_command == (uint8_t)WUI_TK_EDIT_KILL_END);
+        { SDLK_RIGHT, SDL_KMOD_LALT, WUI_TK_EDIT_WORD_END, WUI_TK_EDIT_NONE },
+        { SDLK_RIGHT, SDL_KMOD_LGUI, WUI_TK_EDIT_LINE, WUI_TK_EDIT_NONE },
+        { SDLK_C, SDL_KMOD_LGUI, WUI_TK_EDIT_CHARACTER, WUI_TK_EDIT_COPY },
+        { SDLK_Z, SDL_KMOD_LGUI, WUI_TK_EDIT_CHARACTER, WUI_TK_EDIT_UNDO },
+        { SDLK_Z, SDL_KMOD_LGUI | SDL_KMOD_LSHIFT, WUI_TK_EDIT_CHARACTER, WUI_TK_EDIT_REDO },
+        { SDLK_K, SDL_KMOD_LCTRL, WUI_TK_EDIT_CHARACTER, WUI_TK_EDIT_KILL_END },
 #else
-    ev.key.mod = SDL_KMOD_LCTRL;
-    assert(wui_tk_host_sdl3_translate_ui_event(&ev, &out));
-    assert(out.data.key.edit_unit == (uint8_t)WUI_TK_EDIT_WORD);
-    assert(out.data.key.edit_command == (uint8_t)WUI_TK_EDIT_NONE);
-
-    ev.key.mod = SDL_KMOD_LGUI;
-    assert(wui_tk_host_sdl3_translate_ui_event(&ev, &out));
-    assert(out.data.key.edit_unit == (uint8_t)WUI_TK_EDIT_CHARACTER);
-
-    ev.key.key = SDLK_A;
-    ev.key.mod = SDL_KMOD_LCTRL;
-    assert(wui_tk_host_sdl3_translate_ui_event(&ev, &out));
-    assert(out.data.key.edit_command == (uint8_t)WUI_TK_EDIT_SELECT_ALL);
-
-    ev.key.key = SDLK_C;
-    assert(wui_tk_host_sdl3_translate_ui_event(&ev, &out));
-    assert(out.data.key.edit_command == (uint8_t)WUI_TK_EDIT_COPY);
-
-    ev.key.key = SDLK_X;
-    assert(wui_tk_host_sdl3_translate_ui_event(&ev, &out));
-    assert(out.data.key.edit_command == (uint8_t)WUI_TK_EDIT_CUT);
-
-    ev.key.key = SDLK_V;
-    assert(wui_tk_host_sdl3_translate_ui_event(&ev, &out));
-    assert(out.data.key.edit_command == (uint8_t)WUI_TK_EDIT_PASTE);
-
-    ev.key.key = SDLK_Z;
-    assert(wui_tk_host_sdl3_translate_ui_event(&ev, &out));
-    assert(out.data.key.edit_command == (uint8_t)WUI_TK_EDIT_UNDO);
-
-    ev.key.mod = SDL_KMOD_LCTRL | SDL_KMOD_LSHIFT;
-    assert(wui_tk_host_sdl3_translate_ui_event(&ev, &out));
-    assert(out.data.key.edit_command == (uint8_t)WUI_TK_EDIT_REDO);
-
-    ev.key.key = SDLK_Y;
-    ev.key.mod = SDL_KMOD_LCTRL;
-    assert(wui_tk_host_sdl3_translate_ui_event(&ev, &out));
-    assert(out.data.key.edit_command == (uint8_t)WUI_TK_EDIT_REDO);
+        { SDLK_RIGHT, SDL_KMOD_LCTRL, WUI_TK_EDIT_WORD, WUI_TK_EDIT_NONE },
+        { SDLK_RIGHT, SDL_KMOD_LGUI, WUI_TK_EDIT_CHARACTER, WUI_TK_EDIT_NONE },
+        { SDLK_A, SDL_KMOD_LCTRL, WUI_TK_EDIT_CHARACTER, WUI_TK_EDIT_SELECT_ALL },
+        { SDLK_C, SDL_KMOD_LCTRL, WUI_TK_EDIT_CHARACTER, WUI_TK_EDIT_COPY },
+        { SDLK_X, SDL_KMOD_LCTRL, WUI_TK_EDIT_CHARACTER, WUI_TK_EDIT_CUT },
+        { SDLK_V, SDL_KMOD_LCTRL, WUI_TK_EDIT_CHARACTER, WUI_TK_EDIT_PASTE },
+        { SDLK_Z, SDL_KMOD_LCTRL, WUI_TK_EDIT_CHARACTER, WUI_TK_EDIT_UNDO },
+        { SDLK_Z, SDL_KMOD_LCTRL | SDL_KMOD_LSHIFT, WUI_TK_EDIT_CHARACTER, WUI_TK_EDIT_REDO },
+        { SDLK_Y, SDL_KMOD_LCTRL, WUI_TK_EDIT_CHARACTER, WUI_TK_EDIT_REDO },
 #endif
+    };
+    for (size_t i = 0u; i < sizeof(edit_cases) / sizeof(edit_cases[0]); i++) {
+        memset(&ev, 0, sizeof(ev));
+        ev.type = SDL_EVENT_KEY_DOWN;
+        ev.key.key = edit_cases[i].key;
+        ev.key.mod = edit_cases[i].mod;
+        assert(wui_tk_host_sdl3_translate_ui_event(&ev, &out));
+        if (edit_cases[i].cmd == WUI_TK_EDIT_NONE) {
+            assert(out.data.key.edit_unit == (uint8_t)edit_cases[i].unit);
+        }
+        assert(out.data.key.edit_command == (uint8_t)edit_cases[i].cmd);
+    }
 
     /* Text input event (UTF-8 and NULL text). */
     memset(&ev, 0, sizeof(ev));

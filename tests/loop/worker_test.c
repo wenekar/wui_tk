@@ -89,6 +89,14 @@ static wui_tk_loop_work work_for(struct gate *gate, wui_tk_loop_work_fn run) {
     };
 }
 
+static void wait_flag(_Atomic int *flag, uint32_t timeout_ms) {
+    uint32_t deadline = wui_tk_time_now_ms() + timeout_ms;
+    while (!atomic_load(flag) && (int32_t)(deadline - wui_tk_time_now_ms()) > 0) {
+        usleep(200);
+    }
+    assert(atomic_load(flag));
+}
+
 static void test_submit_does_not_block(void) {
     yasl_loop *loop = yasl_loop_create();
     assert(loop);
@@ -103,16 +111,16 @@ static void test_submit_does_not_block(void) {
     uint32_t elapsed = wui_tk_time_now_ms() - start;
     assert(elapsed < 300u);
 
-    struct release_arg release = {.gate = &gate, .delay_us = 400000};
-    pthread_t helper;
-    assert(pthread_create(&helper, NULL, release_thread, &release) == 0);
+    wait_flag(&gate.started, 2000u);
+    assert(!atomic_load(&gate.done));
+    atomic_store(&gate.release, 1);
+
     uint32_t deadline = wui_tk_time_now_ms() + 5000u;
     while (!atomic_load(&gate.done) && (int32_t)(deadline - wui_tk_time_now_ms()) > 0) {
         yasl_loop_step(loop, 5);
     }
     assert(atomic_load(&gate.done));
     assert(atomic_load(&gate.started));
-    pthread_join(helper, NULL);
     wui_tk_loop_worker_destroy(worker);
     yasl_loop_destroy(loop);
 }
@@ -130,14 +138,10 @@ static void test_cancel_at_shutdown(void) {
     wui_tk_loop_work first = work_for(&running, blocking_run);
     wui_tk_loop_work second = work_for(&queued, quick_run);
     assert(wui_tk_loop_worker_submit(worker, &first) == 0);
-    uint32_t deadline = wui_tk_time_now_ms() + 2000u;
-    while (!atomic_load(&running.started) && (int32_t)(deadline - wui_tk_time_now_ms()) > 0) {
-        usleep(1000);
-    }
-    assert(atomic_load(&running.started));
+    wait_flag(&running.started, 2000u);
     assert(wui_tk_loop_worker_submit(worker, &second) == 0);
 
-    struct release_arg release = {.gate = &running, .delay_us = 50000};
+    struct release_arg release = {.gate = &running, .delay_us = 10000};
     pthread_t helper;
     assert(pthread_create(&helper, NULL, release_thread, &release) == 0);
     wui_tk_loop_worker_destroy(worker);

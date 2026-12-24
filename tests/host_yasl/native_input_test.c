@@ -57,76 +57,60 @@ static wui_tk_input_mouse_event feed(const struct yasl_event *e)
 static const unsigned primary = YASL_BUTTON_BIT(YASL_BUTTON_PRIMARY);
 static const unsigned secondary = YASL_BUTTON_BIT(YASL_BUTTON_SECONDARY);
 
+static void expect_ptr(unsigned action, unsigned button, unsigned buttons,
+                       enum wui_tk_ptr_kind want_kind, int want_button)
+{
+    struct yasl_event e = yasl_pointer(action, button, buttons);
+    wui_tk_input_mouse_event m = feed(&e);
+    assert(m.kind == want_kind && m.button == want_button);
+}
+
 /* A left drag keeps the left button held after a right press and release. */
 static void drag_survives_second_button_test(void)
 {
     fresh_window();
-    struct yasl_event e = yasl_pointer(YASL_POINTER_DOWN, YASL_BUTTON_PRIMARY, primary);
-    wui_tk_input_mouse_event m = feed(&e);
-    assert(m.kind == WUI_TK_PTR_PRESS && m.button == WUI_TK_POINTER_BUTTON_PRIMARY);
-
-    e = yasl_pointer(YASL_POINTER_DOWN, YASL_BUTTON_SECONDARY, primary | secondary);
-    m = feed(&e);
-    assert(m.kind == WUI_TK_PTR_PRESS && m.button == WUI_TK_POINTER_BUTTON_SECONDARY);
-
-    e = yasl_pointer(YASL_POINTER_UP, YASL_BUTTON_SECONDARY, primary);
-    m = feed(&e);
-    assert(m.kind == WUI_TK_PTR_RELEASE && m.button == WUI_TK_POINTER_BUTTON_SECONDARY);
-
-    e = yasl_pointer(YASL_POINTER_MOVE, 0, primary);
-    m = feed(&e);
-    assert(m.kind == WUI_TK_PTR_MOTION && m.button == WUI_TK_POINTER_BUTTON_PRIMARY);
-
-    e = yasl_pointer(YASL_POINTER_UP, YASL_BUTTON_PRIMARY, 0);
-    m = feed(&e);
-    assert(m.kind == WUI_TK_PTR_RELEASE && m.button == WUI_TK_POINTER_BUTTON_PRIMARY);
-
-    e = yasl_pointer(YASL_POINTER_MOVE, 0, 0);
-    m = feed(&e);
-    assert(m.kind == WUI_TK_PTR_MOTION && m.button == WUI_TK_POINTER_BUTTON_NONE);
+    expect_ptr(YASL_POINTER_DOWN, YASL_BUTTON_PRIMARY, primary,
+               WUI_TK_PTR_PRESS, WUI_TK_POINTER_BUTTON_PRIMARY);
+    expect_ptr(YASL_POINTER_DOWN, YASL_BUTTON_SECONDARY, primary | secondary,
+               WUI_TK_PTR_PRESS, WUI_TK_POINTER_BUTTON_SECONDARY);
+    expect_ptr(YASL_POINTER_UP, YASL_BUTTON_SECONDARY, primary,
+               WUI_TK_PTR_RELEASE, WUI_TK_POINTER_BUTTON_SECONDARY);
+    expect_ptr(YASL_POINTER_MOVE, 0, primary,
+               WUI_TK_PTR_MOTION, WUI_TK_POINTER_BUTTON_PRIMARY);
+    expect_ptr(YASL_POINTER_UP, YASL_BUTTON_PRIMARY, 0,
+               WUI_TK_PTR_RELEASE, WUI_TK_POINTER_BUTTON_PRIMARY);
+    expect_ptr(YASL_POINTER_MOVE, 0, 0,
+               WUI_TK_PTR_MOTION, WUI_TK_POINTER_BUTTON_NONE);
 }
 
 /* When the drag button goes up, the other button still held takes the drag. */
 static void drag_moves_to_other_held_button_test(void)
 {
     fresh_window();
-    struct yasl_event e = yasl_pointer(YASL_POINTER_DOWN, YASL_BUTTON_PRIMARY, primary);
-    feed(&e);
-    e = yasl_pointer(YASL_POINTER_DOWN, YASL_BUTTON_SECONDARY, primary | secondary);
-    feed(&e);
-
-    e = yasl_pointer(YASL_POINTER_UP, YASL_BUTTON_PRIMARY, secondary);
-    wui_tk_input_mouse_event m = feed(&e);
-    assert(m.kind == WUI_TK_PTR_RELEASE && m.button == WUI_TK_POINTER_BUTTON_PRIMARY);
-
-    e = yasl_pointer(YASL_POINTER_MOVE, 0, secondary);
-    m = feed(&e);
-    assert(m.kind == WUI_TK_PTR_MOTION && m.button == WUI_TK_POINTER_BUTTON_SECONDARY);
-
-    e = yasl_pointer(YASL_POINTER_UP, YASL_BUTTON_SECONDARY, 0);
-    m = feed(&e);
-    assert(m.kind == WUI_TK_PTR_RELEASE && m.button == WUI_TK_POINTER_BUTTON_SECONDARY);
-
-    e = yasl_pointer(YASL_POINTER_MOVE, 0, 0);
-    m = feed(&e);
-    assert(m.kind == WUI_TK_PTR_MOTION && m.button == WUI_TK_POINTER_BUTTON_NONE);
+    expect_ptr(YASL_POINTER_DOWN, YASL_BUTTON_PRIMARY, primary,
+               WUI_TK_PTR_PRESS, WUI_TK_POINTER_BUTTON_PRIMARY);
+    expect_ptr(YASL_POINTER_DOWN, YASL_BUTTON_SECONDARY, primary | secondary,
+               WUI_TK_PTR_PRESS, WUI_TK_POINTER_BUTTON_SECONDARY);
+    expect_ptr(YASL_POINTER_UP, YASL_BUTTON_PRIMARY, secondary,
+               WUI_TK_PTR_RELEASE, WUI_TK_POINTER_BUTTON_PRIMARY);
+    expect_ptr(YASL_POINTER_MOVE, 0, secondary,
+               WUI_TK_PTR_MOTION, WUI_TK_POINTER_BUTTON_SECONDARY);
+    expect_ptr(YASL_POINTER_UP, YASL_BUTTON_SECONDARY, 0,
+               WUI_TK_PTR_RELEASE, WUI_TK_POINTER_BUTTON_SECONDARY);
+    expect_ptr(YASL_POINTER_MOVE, 0, 0,
+               WUI_TK_PTR_MOTION, WUI_TK_POINTER_BUTTON_NONE);
 }
 
 /* A drag keeps the button that started it while another button is held. */
 static void drag_keeps_starting_button_test(void)
 {
     fresh_window();
-    struct yasl_event e = yasl_pointer(YASL_POINTER_DOWN, YASL_BUTTON_SECONDARY, secondary);
-    wui_tk_input_mouse_event m = feed(&e);
-    assert(m.kind == WUI_TK_PTR_PRESS && m.button == WUI_TK_POINTER_BUTTON_SECONDARY);
-
-    e = yasl_pointer(YASL_POINTER_DOWN, YASL_BUTTON_PRIMARY, primary | secondary);
-    m = feed(&e);
-    assert(m.kind == WUI_TK_PTR_PRESS && m.button == WUI_TK_POINTER_BUTTON_PRIMARY);
-
-    e = yasl_pointer(YASL_POINTER_MOVE, 0, primary | secondary);
-    m = feed(&e);
-    assert(m.kind == WUI_TK_PTR_MOTION && m.button == WUI_TK_POINTER_BUTTON_SECONDARY);
+    expect_ptr(YASL_POINTER_DOWN, YASL_BUTTON_SECONDARY, secondary,
+               WUI_TK_PTR_PRESS, WUI_TK_POINTER_BUTTON_SECONDARY);
+    expect_ptr(YASL_POINTER_DOWN, YASL_BUTTON_PRIMARY, primary | secondary,
+               WUI_TK_PTR_PRESS, WUI_TK_POINTER_BUTTON_PRIMARY);
+    expect_ptr(YASL_POINTER_MOVE, 0, primary | secondary,
+               WUI_TK_PTR_MOTION, WUI_TK_POINTER_BUTTON_SECONDARY);
 }
 
 /* Pen contact reports the primary button until the pen lifts. */
@@ -260,31 +244,26 @@ static void keypad_clear_test(void)
 static void caps_lock_key_text_test(void)
 {
     fresh_window();
-    wui_tk_input_key_event k = feed_key(YASL_KEY_1, '1', '!', YASL_MOD_CAPS);
-    assert(k.text == '1');
-    assert(wui_tk_yasl_ui_key_from_input(&k).text == '1');
-
-    k = feed_key(YASL_KEY_A, 'a', 'A', YASL_MOD_CAPS);
-    assert(k.text == 'A');
-    assert(wui_tk_yasl_ui_key_from_input(&k).text == 'A');
-
-    k = feed_key(YASL_KEY_A, 'a', 'A', YASL_MOD_CAPS | YASL_MOD_SHIFT);
-    assert(k.text == 'a');
-    assert(wui_tk_yasl_ui_key_from_input(&k).text == 'a');
-
-    /* s-cedilla on a Turkish layout sits on the US ';' key. */
-    k = feed_key(YASL_KEY_SEMICOLON, 0x15F, 0x15E, YASL_MOD_CAPS);
-    assert(k.text == 0x15E);
-    assert(wui_tk_yasl_ui_key_from_input(&k).text == 0x15E);
-
-    k = feed_key(YASL_KEY_SEMICOLON, 0x15F, 0x15E, YASL_MOD_CAPS | YASL_MOD_SHIFT);
-    assert(k.text == 0x15F);
-    assert(wui_tk_yasl_ui_key_from_input(&k).text == 0x15F);
-
-    /* e-acute on an AZERTY layout sits on the '2' key. Its shifted label is ASCII. */
-    k = feed_key(YASL_KEY_2, 0xE9, '2', YASL_MOD_CAPS);
-    assert(k.text == 0xE9);
-    assert(wui_tk_yasl_ui_key_from_input(&k).text == 0xE9);
+    static const struct {
+        enum yasl_key key;
+        uint32_t cp, shifted;
+        unsigned mods;
+        uint32_t want;
+    } cases[] = {
+        { YASL_KEY_1, '1', '!', YASL_MOD_CAPS, '1' },
+        { YASL_KEY_A, 'a', 'A', YASL_MOD_CAPS, 'A' },
+        { YASL_KEY_A, 'a', 'A', YASL_MOD_CAPS | YASL_MOD_SHIFT, 'a' },
+        /* s-cedilla on a Turkish layout sits on the US ';' key. */
+        { YASL_KEY_SEMICOLON, 0x15Fu, 0x15Eu, YASL_MOD_CAPS, 0x15Eu },
+        { YASL_KEY_SEMICOLON, 0x15Fu, 0x15Eu, YASL_MOD_CAPS | YASL_MOD_SHIFT, 0x15Fu },
+        /* e-acute on an AZERTY layout sits on the '2' key. Its shifted label is ASCII. */
+        { YASL_KEY_2, 0xE9u, '2', YASL_MOD_CAPS, 0xE9u },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        wui_tk_input_key_event k = feed_key(cases[i].key, cases[i].cp, cases[i].shifted, cases[i].mods);
+        assert(k.text == cases[i].want);
+        assert(wui_tk_yasl_ui_key_from_input(&k).text == cases[i].want);
+    }
 }
 
 /* Builds a DROP RELEASE event with `length` bytes of `text` and type `mime`. */

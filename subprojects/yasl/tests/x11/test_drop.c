@@ -145,6 +145,7 @@ static void next_chunk(struct source *src, const XPropertyEvent *event)
     }
     size_t left = src->length - src->offset;
     size_t n = left < CHUNK_SIZE ? left : CHUNK_SIZE;
+    if (n) assert(src->data);
     XChangeProperty(src->dpy, src->requestor, src->property, src->served_type, 8,
                     PropModeReplace, src->data + src->offset, (int)n);
     src->offset += n;
@@ -271,8 +272,22 @@ static void offer(struct harness *h, const char *type, const void *data, size_t 
 static void fill(unsigned char *data, size_t length, unsigned salt)
 {
     /* Yields many NUL bytes and bytes above 0x7f, which are not valid UTF-8. */
-    for (size_t i = 0; i < length; i++)
+    size_t seed = length < CHUNK_SIZE ? length : CHUNK_SIZE;
+    for (size_t i = 0; i < seed; i++)
         data[i] = (unsigned char)(i * 131u + (i >> 8) * 7u + salt);
+    for (size_t off = seed; off < length; off += seed) {
+        size_t n = length - off < seed ? length - off : seed;
+        memcpy(data + off, data, n);
+    }
+}
+
+static void expect_release(const struct harness *h, const char *mime,
+                           const void *data, size_t length)
+{
+    const struct drop_record *release = find_action(&h->log, YASL_DROP_RELEASE);
+    assert(h->src.finished_ok && release && !strcmp(release->mime, mime));
+    assert(release->length == length && release->bytes);
+    assert(memcmp(release->bytes, data, length) == 0);
 }
 
 static void check_refused(struct harness *h, yasl_surface *surface)
@@ -304,11 +319,7 @@ static void check_incr_image(struct harness *h, yasl_surface *surface)
     assert(find_action(&h->log, YASL_DROP_OVER) &&
            !strcmp(find_action(&h->log, YASL_DROP_OVER)->mime, "image/png"));
     finish_drag(h);
-    assert(h->src.finished_ok);
-    const struct drop_record *release = find_action(&h->log, YASL_DROP_RELEASE);
-    assert(release && !strcmp(release->mime, "image/png"));
-    assert(release->length == PAYLOAD_SIZE && release->bytes);
-    assert(memcmp(release->bytes, payload, PAYLOAD_SIZE) == 0);
+    expect_release(h, "image/png", payload, PAYLOAD_SIZE);
     free(payload);
 }
 
@@ -322,9 +333,7 @@ static void check_text(struct harness *h, yasl_surface *surface)
     begin_drag(h, offered, 1);
     assert(h->src.accepted);
     finish_drag(h);
-    const struct drop_record *release = find_action(&h->log, YASL_DROP_RELEASE);
-    assert(h->src.finished_ok && release && !strcmp(release->mime, "UTF8_STRING"));
-    assert(release->length == sizeof(text) - 1 && !memcmp(release->bytes, text, release->length));
+    expect_release(h, "UTF8_STRING", text, sizeof(text) - 1);
 }
 
 static void check_type_list(struct harness *h, yasl_surface *surface)
@@ -340,9 +349,7 @@ static void check_type_list(struct harness *h, yasl_surface *surface)
     assert(find_action(&h->log, YASL_DROP_OVER) &&
            !strcmp(find_action(&h->log, YASL_DROP_OVER)->mime, "image/jpeg"));
     finish_drag(h);
-    const struct drop_record *release = find_action(&h->log, YASL_DROP_RELEASE);
-    assert(h->src.finished_ok && release && !strcmp(release->mime, "image/jpeg"));
-    assert(release->length == sizeof(bytes) && !memcmp(release->bytes, bytes, sizeof(bytes)));
+    expect_release(h, "image/jpeg", bytes, sizeof(bytes));
 }
 
 static void check_invalid_text(struct harness *h, yasl_surface *surface)
@@ -374,29 +381,22 @@ static void check_large(struct harness *h, yasl_surface *surface)
     begin_drag(h, offered, 1);
     assert(h->src.accepted);
     finish_drag(h);
-    const struct drop_record *release = find_action(&h->log, YASL_DROP_RELEASE);
-    assert(h->src.finished_ok && release && release->length == length);
-    assert(memcmp(release->bytes, payload, length) == 0);
+    expect_release(h, "image/png", payload, length);
     free(payload);
 }
 
 static void check_oversize(struct harness *h, yasl_surface *surface)
 {
-    /* A drop above the 64 MiB cap fails. */
+    /* A drop above the 64 MiB cap fails at the INCR size marker, so no bytes are sent. */
     const char *types[] = {"image/*"};
     assert(yasl_surface_set_drop_types(surface, types, 1) == 0);
-    size_t length = (size_t)OVERSIZE_LIMIT + 1;
-    unsigned char *payload = malloc(length);
-    assert(payload);
-    fill(payload, length, 2);
-    offer(h, "image/png", payload, length);
+    offer(h, "image/png", NULL, (size_t)OVERSIZE_LIMIT + 1);
     const char *offered[] = {"image/png"};
     begin_drag(h, offered, 1);
     assert(h->src.accepted);
     finish_drag(h);
     assert(h->src.finished_seen && !h->src.finished_ok);
     assert(!find_action(&h->log, YASL_DROP_RELEASE));
-    free(payload);
 }
 
 int main(void)

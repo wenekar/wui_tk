@@ -317,8 +317,7 @@ static void hover_delay_and_aim_test(void) {
     pointer(&f, WUI_TK_POINTER_MOTION, center(trigger), 2520);
     pointer(&f, WUI_TK_POINTER_MOTION, center(item_rect(&f, 0, 0)), 2530);
     assert(wui_tk_menu_level_count(&f.menu) == 1);
-    assert(wui_tk_surface_next_deadline(&f.surface) == 0 ||
-           wui_tk_menu_level_count(&f.menu) == 1);
+    assert(wui_tk_surface_next_deadline(&f.surface) == 0);
     teardown(&f);
 }
 
@@ -348,7 +347,7 @@ static void sibling_submenu_replaces_the_level_test(void) {
 }
 
 static void open_menu_keeps_its_geometry_test(void) {
-    static wui_tk_css_sheet roomy;
+    wui_tk_css_sheet roomy = {0};
     assert(wui_tk_css_parse(&roomy, WUI_TK_LIT(
         ".menu-item { padding: 12px 20px; }"
         ".menu-list { padding: 10px; }"
@@ -551,35 +550,21 @@ static void utf8_turkish_mnemonic_test(void) {
         { .label = "&\xC5\x9E" "ablon", .action = 6 },              /* &Şablon */
     };
     const int n_tr = (int)(sizeof(TR_ITEMS) / sizeof(TR_ITEMS[0]));
+    static const struct { const char *utf8; int action; } cases[] = {
+        { "i", 2 },           /* dotted 'i' prefers '&İçe Aktar' over '&Işık' */
+        { "\xC4\xB1", 1 },    /* dotless 'ı' matches '&Işık' */
+        { "\xC3\xB6", 3 },    /* 'ö' -> '&Önizleme' */
+        { "\xC3\xBC", 4 },    /* 'ü' -> '&Üst' */
+        { "\xC3\xA7", 5 },    /* 'ç' -> '&Çıkış' */
+        { "\xC5\x9F", 6 },    /* 'ş' -> '&Şablon' */
+    };
     struct fixture f;
     setup(&f, NULL);
-
-    /* Dotted lowercase 'i' prefers '&İçe Aktar' over '&Işık'. */
-    open_menu(&f, TR_ITEMS, n_tr);
-    dispatch_utf8_text(&f, "i");
-    assert(f.activated == 2);
-
-    /* Dotless lowercase 'ı' matches '&Işık'. */
-    open_menu(&f, TR_ITEMS, n_tr);
-    dispatch_utf8_text(&f, "\xC4\xB1");
-    assert(f.activated == 1);
-
-    /* 'ö', 'ü', 'ç', 'ş' match uppercase Turkish mnemonics. */
-    open_menu(&f, TR_ITEMS, n_tr);
-    dispatch_utf8_text(&f, "\xC3\xB6");
-    assert(f.activated == 3);
-
-    open_menu(&f, TR_ITEMS, n_tr);
-    dispatch_utf8_text(&f, "\xC3\xBC");
-    assert(f.activated == 4);
-
-    open_menu(&f, TR_ITEMS, n_tr);
-    dispatch_utf8_text(&f, "\xC3\xA7");
-    assert(f.activated == 5);
-
-    open_menu(&f, TR_ITEMS, n_tr);
-    dispatch_utf8_text(&f, "\xC5\x9F");
-    assert(f.activated == 6);
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        open_menu(&f, TR_ITEMS, n_tr);
+        dispatch_utf8_text(&f, cases[i].utf8);
+        assert(f.activated == cases[i].action);
+    }
 
     /* English menu still matches 'i' -> '&Import' via general fallback, and skips '&&'. */
     static const wui_tk_menu_item EN_ITEMS[] = {
@@ -593,6 +578,29 @@ static void utf8_turkish_mnemonic_test(void) {
     teardown(&f);
 }
 
+static void reopening_menu_and_submenu_resets_selection_test(void) {
+    struct fixture f;
+    setup(&f, NULL);
+    open_menu(&f, ITEMS, N_ITEMS);
+    key(&f, WUI_TK_UI_KEY_DOWN);
+    key(&f, WUI_TK_UI_KEY_DOWN);
+    assert(wui_tk_list_selected(level_list(&f, 0)) == 3);
+    key(&f, WUI_TK_UI_KEY_RIGHT);
+    assert(wui_tk_list_selected(level_list(&f, 1)) == 0);
+    wui_tk_menu_close(&f.menu);
+
+    open_menu(&f, ITEMS, N_ITEMS);
+    assert(wui_tk_list_selected(level_list(&f, 0)) == -1);
+    key(&f, WUI_TK_UI_KEY_DOWN);
+    assert(wui_tk_list_selected(level_list(&f, 0)) == 0);
+    key(&f, WUI_TK_UI_KEY_DOWN);
+    key(&f, WUI_TK_UI_KEY_RIGHT);
+    assert(wui_tk_list_selected(level_list(&f, 1)) == 0);
+    key(&f, WUI_TK_UI_KEY_DOWN);
+    assert(wui_tk_list_selected(level_list(&f, 1)) == 1);
+    teardown(&f);
+}
+
 int main(void) {
     close_handler_can_close_again_test();
     closed_menu_does_nothing_test();
@@ -603,6 +611,7 @@ int main(void) {
     pointer_test();
     hover_delay_and_aim_test();
     sibling_submenu_replaces_the_level_test();
+    reopening_menu_and_submenu_resets_selection_test();
     open_menu_keeps_its_geometry_test();
     panel_decoration_test();
     menu_show_desc_test();

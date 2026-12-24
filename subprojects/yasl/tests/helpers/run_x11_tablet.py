@@ -6,7 +6,8 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
-import time
+
+from graphics import dump_logs, stop_servers, wait_for
 
 
 def main():
@@ -94,30 +95,19 @@ EndSection
                 "-novtswitch", "-sharevts", "-seat", f"yasl-tablet-test-{os.getpid()}",
             ], pass_fds=(display_fd.fileno(),), stdout=log, stderr=log)
             try:
-                deadline = time.monotonic() + 10
-                while not (display_file.read_text().strip() and pen.is_socket() and eraser.is_socket()):
-                    if server.poll() is not None:
-                        raise RuntimeError("The virtual X server stopped")
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError("The virtual X server did not start")
-                    time.sleep(0.02)
+                wait_for(
+                    server,
+                    lambda: bool(display_file.read_text().strip()) and pen.is_socket() and eraser.is_socket(),
+                    'The virtual X server', timeout=10)
                 env = os.environ.copy()
                 env["DISPLAY"] = ":" + display_file.read_text().strip()
                 env.pop("XAUTHORITY", None)
                 subprocess.run([test, str(pen), str(eraser)], env=env, check=True, timeout=10)
             except BaseException:
-                log.flush()
-                log.seek(0, 2)
-                log.seek(max(0, log.tell() - 8000))
-                print(log.read(), file=sys.stderr)
+                dump_logs(log, tail=8000)
                 raise
             finally:
-                server.terminate()
-                try:
-                    server.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    server.kill()
-                    server.wait()
+                stop_servers([server])
 
 
 if __name__ == "__main__":

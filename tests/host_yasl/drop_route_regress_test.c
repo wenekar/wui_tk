@@ -74,39 +74,66 @@ struct fixture {
 static const wui_tk_vec2i over_top = { .x = 40, .y = 20 };
 static const wui_tk_vec2i over_bottom = { .x = 40, .y = 150 };
 
-static void show(struct fixture *f)
+/* Sets up `p` as a probe at `r` in the frame of the window. */
+static void probe_at(struct probe *p, wui_tk_rect2i r)
 {
-    *f = (struct fixture){0};
+    *p = (struct probe){0};
+    wui_tk_widget_init(&p->widget, &PROBE_OPS, p);
+    wui_tk_widget_set_fixed_size(&p->widget, wui_tk_rect2i_size(r));
+    wui_tk_widget_set_placement(&p->widget, (wui_tk_placement){
+        .kind = WUI_TK_PLACE_AT,
+        .anchor = { .x = r.x, .y = r.y },
+    });
+}
+
+/* Opens a window that shows `root`. */
+static wui_tk_yasl_window *open_tree(wui_tk_widget *root)
+{
     /* The host borrows the config, so it must outlive the host. */
     static const wui_tk_yasl_config config = { .size = { .x = 320, .y = 200 } };
     wui_tk_yasl_host_init(&host, NULL, &config, NULL);
-    f->window = wui_tk_yasl_window_create(&host, &(wui_tk_yasl_open_spec){0});
-    assert(f->window);
+    wui_tk_yasl_window *w = wui_tk_yasl_window_create(&host, &(wui_tk_yasl_open_spec){0});
+    assert(w);
+    assert(wui_tk_yasl_ui_mount(w, &(wui_tk_yasl_ui_spec){ .root = root }));
+    /* A window with no native surface gets no relayout, so the test sizes the
+     * screen itself. */
+    wui_tk_surface_resize(
+        wui_tk_yasl_ui_key_surface(w), (wui_tk_vec2i){ .x = 320, .y = 200 });
+    wui_tk_surface_prepare(wui_tk_yasl_ui_key_surface(w));
+    return w;
+}
+
+static void close_tree(wui_tk_yasl_window *w)
+{
+    if (w) {
+        wui_tk_yasl_window_destroy(w);
+    }
+    wui_tk_yasl_host_test_cleanup(&host);
+    host = (wui_tk_yasl_host){0};
+}
+
+static void drain_routed(wui_tk_yasl_window *w)
+{
+    wui_tk_input_event ev;
+    while (wui_tk_input_queue_take(wui_tk_yasl_window_input_queue(w), &ev)) {
+        wui_tk_yasl_ui_test_route(w, &ev);
+        wui_tk_input_event_release(&ev);
+    }
+}
+
+static void show(struct fixture *f)
+{
+    *f = (struct fixture){0};
     f->bottom = calloc(1, sizeof(*f->bottom));
     assert(f->bottom);
     wui_tk_widget_init(&f->root, NULL, NULL);
-    wui_tk_widget_init(&f->top.widget, &PROBE_OPS, &f->top);
-    wui_tk_widget_init(&f->bottom->widget, &PROBE_OPS, f->bottom);
-    wui_tk_widget_set_fixed_size(&f->top.widget, (wui_tk_vec2i){ .x = 320, .y = 100 });
-    wui_tk_widget_set_fixed_size(&f->bottom->widget, (wui_tk_vec2i){ .x = 320, .y = 100 });
-    wui_tk_widget_set_placement(&f->top.widget, (wui_tk_placement){
-        .kind = WUI_TK_PLACE_AT,
-    });
-    wui_tk_widget_set_placement(&f->bottom->widget, (wui_tk_placement){
-        .kind = WUI_TK_PLACE_AT,
-        .anchor = { .y = 100 },
-    });
+    probe_at(&f->top, (wui_tk_rect2i){ .width = 320, .height = 100 });
+    probe_at(f->bottom, (wui_tk_rect2i){ .y = 100, .width = 320, .height = 100 });
     wui_tk_widget_set_focusable(&f->top.widget, true);
     wui_tk_widget_set_focusable(&f->bottom->widget, true);
     assert(wui_tk_widget_add_child(&f->root, &f->top.widget));
     assert(wui_tk_widget_add_child(&f->root, &f->bottom->widget));
-    assert(wui_tk_yasl_ui_mount(
-        f->window, &(wui_tk_yasl_ui_spec){ .root = &f->root }));
-    /* A window with no native surface gets no relayout, so the test sizes the
-     * screen itself. */
-    wui_tk_surface_resize(
-        wui_tk_yasl_ui_key_surface(f->window),
-        (wui_tk_vec2i){ .x = 320, .y = 200 });
+    f->window = open_tree(&f->root);
 }
 
 static void free_bottom(struct fixture *f)
@@ -121,11 +148,7 @@ static void free_bottom(struct fixture *f)
 
 static void teardown(struct fixture *f)
 {
-    if (f->window) {
-        wui_tk_yasl_window_destroy(f->window);
-    }
-    wui_tk_yasl_host_test_cleanup(&host);
-    host = (wui_tk_yasl_host){0};
+    close_tree(f->window);
     free_bottom(f);
     wui_tk_widget_destroy(&f->root);
 }
@@ -139,11 +162,7 @@ static void focus(struct fixture *f, wui_tk_widget *widget)
 static void native(struct fixture *f, const struct yasl_event *e)
 {
     wui_tk_yasl_window_native_input(f->window, e);
-    wui_tk_input_event ev;
-    while (wui_tk_input_queue_take(wui_tk_yasl_window_input_queue(f->window), &ev)) {
-        wui_tk_yasl_ui_test_route(f->window, &ev);
-        wui_tk_input_event_release(&ev);
-    }
+    drain_routed(f->window);
 }
 
 static void hover(struct fixture *f, const char *mime, wui_tk_vec2i pos)
@@ -420,11 +439,7 @@ static void native_on(
     wui_tk_yasl_window_native_input(f->window, &e);
     wui_tk_yasl_window_native_remove(f->window, FAKE_POPUP);
     wui_tk_yasl_window_native_remove(f->window, FAKE_ROOT);
-    wui_tk_input_event ev;
-    while (wui_tk_input_queue_take(wui_tk_yasl_window_input_queue(f->window), &ev)) {
-        wui_tk_yasl_ui_test_route(f->window, &ev);
-        wui_tk_input_event_release(&ev);
-    }
+    drain_routed(f->window);
 }
 
 /* 13. A drop event on a menu popup has popup coordinates. The popup takes no
@@ -518,39 +533,6 @@ static void refused_release_ends_the_drag_test(void)
     teardown(&f);
 }
 
-/* Sets up `p` as a probe at `r` in the frame of the window. */
-static void probe_at(struct probe *p, wui_tk_rect2i r)
-{
-    *p = (struct probe){0};
-    wui_tk_widget_init(&p->widget, &PROBE_OPS, p);
-    wui_tk_widget_set_fixed_size(&p->widget, wui_tk_rect2i_size(r));
-    wui_tk_widget_set_placement(&p->widget, (wui_tk_placement){
-        .kind = WUI_TK_PLACE_AT,
-        .anchor = { .x = r.x, .y = r.y },
-    });
-}
-
-/* Opens a window that shows `root`. */
-static wui_tk_yasl_window *open_tree(wui_tk_widget *root)
-{
-    static const wui_tk_yasl_config config = { .size = { .x = 320, .y = 200 } };
-    wui_tk_yasl_host_init(&host, NULL, &config, NULL);
-    wui_tk_yasl_window *w = wui_tk_yasl_window_create(&host, &(wui_tk_yasl_open_spec){0});
-    assert(w);
-    assert(wui_tk_yasl_ui_mount(w, &(wui_tk_yasl_ui_spec){ .root = root }));
-    wui_tk_surface_resize(
-        wui_tk_yasl_ui_key_surface(w), (wui_tk_vec2i){ .x = 320, .y = 200 });
-    wui_tk_surface_prepare(wui_tk_yasl_ui_key_surface(w));
-    return w;
-}
-
-static void close_tree(wui_tk_yasl_window *w)
-{
-    wui_tk_yasl_window_destroy(w);
-    wui_tk_yasl_host_test_cleanup(&host);
-    host = (wui_tk_yasl_host){0};
-}
-
 /* Sends one native drop event to `w`, then routes what it queued. */
 static void drop_on(
     wui_tk_yasl_window *w,
@@ -571,11 +553,7 @@ static void drop_on(
         snprintf(e.drop.mime, sizeof(e.drop.mime), "%s", mime);
     }
     wui_tk_yasl_window_native_input(w, &e);
-    wui_tk_input_event ev;
-    while (wui_tk_input_queue_take(wui_tk_yasl_window_input_queue(w), &ev)) {
-        wui_tk_yasl_ui_test_route(w, &ev);
-        wui_tk_input_event_release(&ev);
-    }
+    drain_routed(w);
 }
 
 /* 16. A modal closes during a drag over a widget in it. That widget gets

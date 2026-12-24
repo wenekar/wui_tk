@@ -171,20 +171,12 @@ static size_t last_commit(struct mc *mc, yasl_surface *s)
     return si.commit_count - 1;
 }
 
-static void fill(const struct yasl_cpu_frame *frame)
-{
-    size_t stride = (size_t)frame->stride_bytes / sizeof(uint32_t);
-    for (int y = 0; y < frame->pixel_height; y++)
-        for (int x = 0; x < frame->pixel_width; x++)
-            frame->pixels[(size_t)y * stride + (size_t)x] = 0xff204060u;
-}
-
 /* Commits a CPU frame with token and returns the feedback ID of its commit, or 0. */
 static uint32_t commit_cpu(struct mc *mc, yasl_surface *s, uint64_t token)
 {
     struct yasl_cpu_frame frame = {0};
     assert(yasl_cpu_acquire(s, &frame) == 0);
-    fill(&frame);
+    mc_fill_cpu_frame(&frame, 0xff204060u);
     uint64_t seq = mc_req_seq(mc);
     assert(yasl_cpu_commit(s, NULL, 0, token) == 0);
     assert(mc_wait_obj_request(mc, mc_surface_id(s), MC_OP_SURFACE_COMMIT, seq, 0, NULL));
@@ -501,7 +493,7 @@ static void test_pool_eviction(void)
 #endif
     int acquired = yasl_cpu_acquire(s, &frame);
     if (acquired == 0) {
-        fill(&frame);
+        mc_fill_cpu_frame(&frame, 0xff204060u);
         acquired = yasl_cpu_commit(s, NULL, 0, 117);
     }
 #if COUNT_ALLOCATIONS
@@ -563,21 +555,6 @@ static void *render_frames(void *arg)
 /* The time that the owner thread sends for the frame of token index idx, as presented_ns. */
 static uint64_t frame_time_ns(uint64_t idx) { return 1000000000ull + idx; }
 
-/* Records the rendering-thread reports in out; each token must report once, with the
- * outcome and, when shown, the time that the owner thread sent for its frame. */
-static int note_reports(const struct render_job *job, const yasl_event *out, size_t n, bool *seen)
-{
-    for (size_t k = 0; k < n; k++) {
-        uint64_t idx = out[k].present.token - job->first_token;
-        assert(idx < (uint64_t)job->frames && !seen[idx]);
-        assert(out[k].action == (idx % 3 == 2 ? YASL_PRESENTED_DISCARDED : YASL_PRESENTED_SHOWN));
-        assert(out[k].action != YASL_PRESENTED_SHOWN ||
-               out[k].present.presented_ns == frame_time_ns(idx));
-        seen[idx] = true;
-    }
-    return (int)n;
-}
-
 struct feedback_wait {
     uint32_t surface_id;
     size_t commit;
@@ -589,17 +566,18 @@ static bool feedback_ready(struct mc *mc, void *ud)
     return mc_surface_feedback_at(mc, w->surface_id, w->commit) != 0;
 }
 
-/* Records the reports of a rendering thread that runs ahead; each token must report once,
- * SHOWN with the time that the owner thread sent for its frame, or UNTRACKED when a later swap
- * evicted its entry. A handler that put an evicted frame's outcome on the entry that reused
- * its slot would report the wrong time. */
-static int note_evicting_reports(const struct render_job *job, const yasl_event *out, size_t n,
-                                 bool *seen)
+/* Records rendering-thread reports in out; each token must report once with the expected
+ * outcome and, when shown, the time that the owner thread sent for its frame. */
+static int note_reports(const struct render_job *job, const yasl_event *out, size_t n,
+                        bool *seen, bool evicting)
 {
     for (size_t k = 0; k < n; k++) {
         uint64_t idx = out[k].present.token - job->first_token;
         assert(idx < (uint64_t)job->frames && !seen[idx]);
-        assert(out[k].action == YASL_PRESENTED_SHOWN || out[k].action == YASL_PRESENTED_UNTRACKED);
+        unsigned expected = evicting ? YASL_PRESENTED_UNTRACKED
+                                     : (idx % 3 == 2 ? YASL_PRESENTED_DISCARDED
+                                                     : YASL_PRESENTED_SHOWN);
+        assert(out[k].action == YASL_PRESENTED_SHOWN || out[k].action == expected);
         assert(out[k].action != YASL_PRESENTED_SHOWN ||
                out[k].present.presented_ns == frame_time_ns(idx));
         seen[idx] = true;
@@ -607,35 +585,45 @@ static int note_evicting_reports(const struct render_job *job, const yasl_event 
     return (int)n;
 }
 
+static void drive_render_job(struct mc *mc, yasl_surface *s, struct render_job *job,
+                             bool evicting)
+{
+    enum { MAX_FRAMES = 96 };
+    assert(job->frames <= MAX_FRAMES);
+    size_t base = last_commit(mc, s) + 1;
+    pthread_t thread;
+    assert(pthread_create(&thread, NULL, render_frames, job) == 0);
+    bool seen[MAX_FRAMES] = {false};
+    yasl_event out[MAX_FRAMES];
+    int reports = 0;
+    for (int i = 0; i < job->frames; i++) {
+        struct feedback_wait w = {mc_surface_id(s), base + (size_t)i};
+        assert(mc_wait_until(mc, feedback_ready, &w, 5000));
+        uint32_t fb = mc_surface_feedback_at(mc, w.surface_id, w.commit);
+        if (!evicting && i % 3 == 2)
+            assert(mc_send_presentation_discarded(mc, fb));
+        else
+            assert(mc_send_presentation_presented(mc, fb, 1, (uint32_t)i, 16666667u, 1, 0));
+        atomic_fetch_add(&job->answered, 1);
+        reports += note_reports(job, out, take_presented(out, MAX_FRAMES), seen, evicting);
+    }
+    assert(pthread_join(thread, NULL) == 0);
+    assert(job->status == 0 && atomic_load(&job->presented) == job->frames);
+    for (int tries = 0; reports < job->frames && tries < 200; tries++) {
+        assert(mc_display_roundtrip(s) == 0);
+        reports += note_reports(job, out, take_presented(out, MAX_FRAMES), seen, evicting);
+    }
+    assert(reports == job->frames);
+}
+
 /* P9: a rendering thread that runs more frames ahead of the outcomes than the feedback pool
  * has slots evicts entries while the owner thread dispatches outcomes for them, which TSan
  * checks for races on the pool slots; each token still reports once. */
 static void test_gl_thread_eviction(struct mc *mc, yasl_surface *s)
 {
-    enum { FRAMES = 96 };
     struct render_job job = {
-        .surface = s, .first_token = 1001, .frames = FRAMES, .interval = 0, .ahead = 20};
-    size_t base = last_commit(mc, s) + 1;
-    pthread_t thread;
-    assert(pthread_create(&thread, NULL, render_frames, &job) == 0);
-    bool seen[FRAMES] = {false};
-    yasl_event out[FRAMES];
-    int reports = 0;
-    for (int i = 0; i < FRAMES; i++) {
-        struct feedback_wait w = {mc_surface_id(s), base + (size_t)i};
-        assert(mc_wait_until(mc, feedback_ready, &w, 5000));
-        uint32_t fb = mc_surface_feedback_at(mc, w.surface_id, w.commit);
-        assert(mc_send_presentation_presented(mc, fb, 1, (uint32_t)i, 16666667u, 1, 0));
-        atomic_fetch_add(&job.answered, 1);
-        reports += note_evicting_reports(&job, out, take_presented(out, FRAMES), seen);
-    }
-    assert(pthread_join(thread, NULL) == 0);
-    assert(job.status == 0 && atomic_load(&job.presented) == FRAMES);
-    for (int tries = 0; reports < FRAMES && tries < 200; tries++) {
-        assert(mc_display_roundtrip(s) == 0);
-        reports += note_evicting_reports(&job, out, take_presented(out, FRAMES), seen);
-    }
-    assert(reports == FRAMES);
+        .surface = s, .first_token = 1001, .frames = 96, .interval = 0, .ahead = 20};
+    drive_render_job(mc, s, &job, true);
 }
 
 /* P9: GL tokens report at intervals 1 and 0; a failed swap reports nothing and its
@@ -676,33 +664,9 @@ static void test_gl_tokens(void)
 
     /* The owner thread sends each frame's outcome while the next swaps run. */
     assert(yasl_gl_make_current(NULL) == 0);
-    enum { FRAMES = 24 };
     struct render_job job = {
-        .surface = s, .first_token = 301, .frames = FRAMES, .interval = 1, .ahead = 2};
-    size_t base = last_commit(mc, s) + 1;
-    pthread_t thread;
-    assert(pthread_create(&thread, NULL, render_frames, &job) == 0);
-    bool seen[FRAMES] = {false};
-    yasl_event out[FRAMES];
-    int reports = 0;
-    for (int i = 0; i < FRAMES; i++) {
-        struct feedback_wait w = {mc_surface_id(s), base + (size_t)i};
-        assert(mc_wait_until(mc, feedback_ready, &w, 5000));
-        uint32_t fb = mc_surface_feedback_at(mc, w.surface_id, w.commit);
-        if (i % 3 == 2)
-            assert(mc_send_presentation_discarded(mc, fb));
-        else
-            assert(mc_send_presentation_presented(mc, fb, 1, (uint32_t)i, 16666667u, 1, 0));
-        atomic_fetch_add(&job.answered, 1);
-        reports += note_reports(&job, out, take_presented(out, FRAMES), seen);
-    }
-    assert(pthread_join(thread, NULL) == 0);
-    assert(job.status == 0 && atomic_load(&job.presented) == FRAMES);
-    for (int tries = 0; reports < FRAMES && tries < 200; tries++) {
-        assert(mc_display_roundtrip(s) == 0);
-        reports += note_reports(&job, out, take_presented(out, FRAMES), seen);
-    }
-    assert(reports == FRAMES);
+        .surface = s, .first_token = 301, .frames = 24, .interval = 1, .ahead = 2};
+    drive_render_job(mc, s, &job, false);
 
     test_gl_thread_eviction(mc, s);
     assert(yasl_surface_destroy(s) == 0);

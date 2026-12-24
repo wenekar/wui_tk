@@ -293,15 +293,27 @@ static void follows_parent_resize_test(void) {
     teardown(&f);
 }
 
+static void setup_sheet(
+    struct fixture *f,
+    wui_tk_css_sheet *sheet,
+    bool init_default,
+    const char *css,
+    wui_tk_css_scale_ctx scale) {
+    *sheet = (wui_tk_css_sheet){0};
+    if (init_default) {
+        wui_tk_css_init_default(sheet);
+    }
+    assert(wui_tk_css_parse(sheet, wui_tk_cstr(css)) == WUI_TK_OK);
+    setup(f, sheet, scale);
+}
+
 static void themed_scaled_and_empty_query_test(void) {
-    wui_tk_css_sheet sheet = {0};
-    assert(wui_tk_css_parse(&sheet, WUI_TK_LIT(
-        ".command-palette { background: #112233; border-color: #445566; }"
-        ".menu-item { padding: 4px 1ch; }")) == WUI_TK_OK);
+    wui_tk_css_sheet sheet;
     struct fixture f;
-    setup(
-        &f,
-        &sheet,
+    setup_sheet(
+        &f, &sheet, false,
+        ".command-palette { background: #112233; border-color: #445566; }"
+        ".menu-item { padding: 4px 1ch; }",
         (wui_tk_css_scale_ctx){ .dpi_scale = 1.5f, .cell_w = 10, .cell_h = 20 });
     assert(wui_tk_surface_build_scene(&f.surface, &f.scene) == WUI_TK_OK);
     bool themed = false;
@@ -348,15 +360,12 @@ static void query_lines_up_with_labels_test(void) {
 }
 
 static void sheet_colors_follow_opacity_test(void) {
-    wui_tk_css_sheet sheet = {0};
-    wui_tk_css_init_default(&sheet);
-    assert(wui_tk_css_parse(&sheet, WUI_TK_LIT(
-        ".command-palette { opacity: 0.5; background: #1e1e2e;"
-        " border-color: #45475a; }")) == WUI_TK_OK);
+    wui_tk_css_sheet sheet;
     struct fixture f;
-    setup(
-        &f,
-        &sheet,
+    setup_sheet(
+        &f, &sheet, true,
+        ".command-palette { opacity: 0.5; background: #1e1e2e;"
+        " border-color: #45475a; }",
         (wui_tk_css_scale_ctx){ .dpi_scale = 1, .cell_w = 8, .cell_h = 16 });
     assert(wui_tk_surface_build_scene(&f.surface, &f.scene) == WUI_TK_OK);
     bool saw_bg = false, saw_sep = false;
@@ -405,6 +414,14 @@ static bool scene_paints_panel(struct fixture *f) {
     return false;
 }
 
+static void assert_overlay_open(struct fixture *f) {
+    assert(wui_tk_cmd_palette_is_open(&f->palette));
+    assert(wui_tk_surface_overlay_count(&f->surface) == 1);
+    assert(wui_tk_surface_focused(&f->surface) == wui_tk_input_widget(&f->palette.input));
+    assert(wui_tk_list_count(&f->palette.list) == N_CMDS);
+    assert(scene_paints_panel(f));
+}
+
 static void overlay_open_close_open_test(void) {
     struct fixture f;
     setup_overlay(&f);
@@ -412,10 +429,7 @@ static void overlay_open_close_open_test(void) {
 
     assert(wui_tk_cmd_palette_open(&f.palette, CMDS, N_CMDS));
     wui_tk_surface_prepare(&f.surface);
-    assert(wui_tk_surface_overlay_count(&f.surface) == 1);
-    assert(wui_tk_surface_focused(&f.surface) == wui_tk_input_widget(&f.palette.input));
-    assert(wui_tk_list_count(&f.palette.list) == N_CMDS);
-    assert(scene_paints_panel(&f));
+    assert_overlay_open(&f);
 
     wui_tk_cmd_palette_close(&f.palette);
     wui_tk_surface_prepare(&f.surface);
@@ -425,11 +439,7 @@ static void overlay_open_close_open_test(void) {
 
     assert(wui_tk_cmd_palette_open(&f.palette, CMDS, N_CMDS));
     wui_tk_surface_prepare(&f.surface);
-    assert(wui_tk_cmd_palette_is_open(&f.palette));
-    assert(wui_tk_surface_overlay_count(&f.surface) == 1);
-    assert(wui_tk_surface_focused(&f.surface) == wui_tk_input_widget(&f.palette.input));
-    assert(wui_tk_list_count(&f.palette.list) == N_CMDS);
-    assert(scene_paints_panel(&f));
+    assert_overlay_open(&f);
 
     wui_tk_ui_event press = wui_tk_ui_event_pointer(
         (wui_tk_pointer_event){

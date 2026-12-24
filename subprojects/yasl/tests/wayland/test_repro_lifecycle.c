@@ -36,12 +36,13 @@ static void assert_ping_pong(struct mc *mc, yasl_loop *loop, uint32_t serial)
     uint64_t seq = mc_req_seq(mc);
     assert(mc_send_wm_ping(mc, serial));
 
-    /* One loop step reads and dispatches xdg_wm_base.ping (queueing pong); the
-     * following prepare phase flushes the queued pong to the compositor. */
+    /* One loop step reads and dispatches xdg_wm_base.ping (queueing pong); a
+     * following zero-timeout prepare step flushes the queued pong immediately. */
     for (int i = 0; i < 10 && mc_last_pong_serial(mc) != serial; i++) {
         assert(yasl_loop_step(loop, i == 0 ? 200 : 10) >= 0);
         if (mc_last_pong_serial(mc) == serial)
             break;
+        assert(yasl_loop_step(loop, 0) >= 0);
         if (mc_wait_request(mc, MC_OBJ_XDG_WM_BASE, MC_OP_XDG_WM_BASE_PONG, seq, 20, NULL))
             break;
     }

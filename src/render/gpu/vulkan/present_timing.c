@@ -462,19 +462,33 @@ bool wui_tk_vk_timing_encode_target(const wui_tk_gpu_target *target,
     return false;
 }
 
+#if defined(__SANITIZE_THREAD__)
+#define WUI_TK_CAL_TSAN 1
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define WUI_TK_CAL_TSAN 1
+#endif
+#endif
+
 void wui_tk_vk_cal_publish(wui_tk_vk_cal_seqlock *sl, const wui_tk_vk_cal_snapshot *snap) {
     uint64_t s = atomic_load_explicit(&sl->seq, memory_order_relaxed);
+#ifdef WUI_TK_CAL_TSAN
+    /* ThreadSanitizer rejects standalone atomic_thread_fence(); use per-field ordering instead. */
+    atomic_store_explicit(&sl->seq, s + 1u, memory_order_release);
+    const memory_order payload_order = memory_order_release;
+#else
     atomic_store_explicit(&sl->seq, s + 1u, memory_order_relaxed);
     /* Release fence orders the odd sequence counter before payload updates. */
     atomic_thread_fence(memory_order_release);
-    atomic_store_explicit(&sl->offset_ns, snap->offset_ns, memory_order_relaxed);
-    atomic_store_explicit(&sl->max_deviation_ns, snap->max_deviation_ns, memory_order_relaxed);
-    atomic_store_explicit(&sl->domain, (uint32_t)snap->domain, memory_order_relaxed);
-    atomic_store_explicit(&sl->domain_id, snap->domain_id, memory_order_relaxed);
-    atomic_store_explicit(&sl->stage, snap->stage, memory_order_relaxed);
-    atomic_store_explicit(&sl->time_domains_counter, snap->time_domains_counter,
-                          memory_order_relaxed);
-    atomic_store_explicit(&sl->valid, snap->valid, memory_order_relaxed);
+    const memory_order payload_order = memory_order_relaxed;
+#endif
+    atomic_store_explicit(&sl->offset_ns, snap->offset_ns, payload_order);
+    atomic_store_explicit(&sl->max_deviation_ns, snap->max_deviation_ns, payload_order);
+    atomic_store_explicit(&sl->domain, (uint32_t)snap->domain, payload_order);
+    atomic_store_explicit(&sl->domain_id, snap->domain_id, payload_order);
+    atomic_store_explicit(&sl->stage, snap->stage, payload_order);
+    atomic_store_explicit(&sl->time_domains_counter, snap->time_domains_counter, payload_order);
+    atomic_store_explicit(&sl->valid, snap->valid, payload_order);
     atomic_store_explicit(&sl->seq, s + 2u, memory_order_release);
 }
 
@@ -482,6 +496,11 @@ bool wui_tk_vk_cal_read(const wui_tk_vk_cal_seqlock *sl, wui_tk_vk_cal_snapshot 
     if (!sl || !out) {
         return false;
     }
+#ifdef WUI_TK_CAL_TSAN
+    const memory_order payload_order = memory_order_acquire;
+#else
+    const memory_order payload_order = memory_order_relaxed;
+#endif
     for (unsigned attempt = 0u; attempt < 4096u; attempt++) {
         uint64_t s1 = atomic_load_explicit(&sl->seq, memory_order_acquire);
         if ((s1 & 1u) != 0u) {
@@ -491,18 +510,21 @@ bool wui_tk_vk_cal_read(const wui_tk_vk_cal_seqlock *sl, wui_tk_vk_cal_snapshot 
             continue;
         }
         wui_tk_vk_cal_snapshot snap = {
-            .offset_ns = atomic_load_explicit(&sl->offset_ns, memory_order_relaxed),
-            .max_deviation_ns = atomic_load_explicit(&sl->max_deviation_ns, memory_order_relaxed),
-            .domain = (VkTimeDomainKHR)atomic_load_explicit(&sl->domain, memory_order_relaxed),
-            .domain_id = atomic_load_explicit(&sl->domain_id, memory_order_relaxed),
-            .stage = atomic_load_explicit(&sl->stage, memory_order_relaxed),
-            .time_domains_counter = atomic_load_explicit(&sl->time_domains_counter,
-                                                         memory_order_relaxed),
-            .valid = atomic_load_explicit(&sl->valid, memory_order_relaxed),
+            .offset_ns = atomic_load_explicit(&sl->offset_ns, payload_order),
+            .max_deviation_ns = atomic_load_explicit(&sl->max_deviation_ns, payload_order),
+            .domain = (VkTimeDomainKHR)atomic_load_explicit(&sl->domain, payload_order),
+            .domain_id = atomic_load_explicit(&sl->domain_id, payload_order),
+            .stage = atomic_load_explicit(&sl->stage, payload_order),
+            .time_domains_counter = atomic_load_explicit(&sl->time_domains_counter, payload_order),
+            .valid = atomic_load_explicit(&sl->valid, payload_order),
         };
+#ifdef WUI_TK_CAL_TSAN
+        uint64_t s2 = atomic_load_explicit(&sl->seq, memory_order_acquire);
+#else
         /* Acquire fence orders payload reads before the closing sequence check. */
         atomic_thread_fence(memory_order_acquire);
         uint64_t s2 = atomic_load_explicit(&sl->seq, memory_order_relaxed);
+#endif
         if (s1 == s2) {
             *out = snap;
             return snap.valid;

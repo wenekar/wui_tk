@@ -9,8 +9,8 @@
 #include <string.h>
 #include <unistd.h>
 
-#define SPIKE_NS 40000000ull
-#define QUIET_LIMIT_US 20000.0
+#define SPIKE_NS 10000000ull
+#define QUIET_LIMIT_US 5000.0
 
 static void frame(wui_tk_yasl_frame_stats *st, uint64_t hold_ns)
 {

@@ -108,13 +108,6 @@ static void teardown(struct oom_fixture *f) {
     wui_tk_widget_destroy(wui_tk_input_widget(&f->in));
 }
 
-static unsigned long arm_and_measure(void) {
-    atomic_store_explicit(&alloc_count, 0, memory_order_relaxed);
-    atomic_store_explicit(&fail_on, 0, memory_order_relaxed);
-    atomic_store_explicit(&armed, 1, memory_order_relaxed);
-    return 0;
-}
-
 static void arm_fail_at(unsigned long k) {
     atomic_store_explicit(&alloc_count, 0, memory_order_relaxed);
     atomic_store_explicit(&fail_on, k, memory_order_relaxed);
@@ -138,7 +131,7 @@ static void submit_without_allocation_test(void) {
     int submits = 0;
     wui_tk_input_on_submit(&f.in, submitted, &submits);
     wui_tk_ui_event enter = wui_tk_ui_event_key((wui_tk_key_event){ .key = WUI_TK_UI_KEY_ENTER }, 0);
-    arm_and_measure();
+    arm_fail_at(0);
     assert(wui_tk_widget_event(wui_tk_input_widget(&f.in), &enter));
     assert(disarm() == 0 && submits == 1);
     teardown(&f);
@@ -151,7 +144,7 @@ static void verify_dropped_history_sweep(
     const char *after_text) {
     struct oom_fixture base;
     prepare(&base);
-    arm_and_measure();
+    arm_fail_at(0);
     bool base_ok = run(&base);
     unsigned long total = disarm();
     assert(base_ok);

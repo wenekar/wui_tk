@@ -226,17 +226,27 @@ static void test_raster_modes(void) {
     assert(strcmp(modes.antialias[2].name, "mono") == 0);
     assert(modes.antialias[3].name == NULL);
 #else
-    expect_alias_after(modes.hinting, "none", "off");
-    expect_alias_after(modes.hinting, "slight", "light");
-    expect_alias_after(modes.hinting, "medium", "medium hinting");
-    expect_alias_after(modes.hinting, "full", "normal");
-    expect_alias_after(modes.antialias, "grayscale", "gray");
-    expect_alias_after(modes.antialias, "rgb", "subpixel");
-    expect_alias_after(modes.antialias, "rgb", "lcd");
-    expect_alias_after(modes.antialias, "vrgb", "vertical-rgb");
-    expect_alias_after(modes.antialias, "vbgr", "vertical-bgr");
-    expect_alias_after(modes.antialias, "mono", "monochrome");
-    expect_alias_after(modes.antialias, "mono", "aliased");
+    static const char *const hint_aliases[][2] = {
+        { "none", "off" },
+        { "slight", "light" },
+        { "medium", "medium hinting" },
+        { "full", "normal" },
+    };
+    static const char *const aa_aliases[][2] = {
+        { "grayscale", "gray" },
+        { "rgb", "subpixel" },
+        { "rgb", "lcd" },
+        { "vrgb", "vertical-rgb" },
+        { "vbgr", "vertical-bgr" },
+        { "mono", "monochrome" },
+        { "mono", "aliased" },
+    };
+    for (size_t i = 0u; i < sizeof(hint_aliases) / sizeof(hint_aliases[0]); i++) {
+        expect_alias_after(modes.hinting, hint_aliases[i][0], hint_aliases[i][1]);
+    }
+    for (size_t i = 0u; i < sizeof(aa_aliases) / sizeof(aa_aliases[0]); i++) {
+        expect_alias_after(modes.antialias, aa_aliases[i][0], aa_aliases[i][1]);
+    }
 #endif
 
     /* Every entry names a declared enum value, and no name repeats in a table even with
@@ -440,20 +450,16 @@ static void test_attach_validation(wui_tk_font_session *session) {
     assert(wui_tk_font_attach_file(session, NULL, NULL) == WUI_TK_ERR_INVALID_ARG);
     assert(wui_tk_font_attach_file(session, "", NULL) == WUI_TK_ERR_INVALID_ARG);
     assert(wui_tk_font_attach_file(session, "/nonexistent/wui_tk/missing.ttf", NULL) == WUI_TK_ERR_IO);
-    assert(wui_tk_font_attach_file(session, "/nonexistent/wui_tk/missing.ttf",
-                                   &(wui_tk_font_attach_args){ .role = (wui_tk_font_role)99 }) ==
-           WUI_TK_ERR_INVALID_ARG);
-    assert(wui_tk_font_attach_file(session, "/nonexistent/wui_tk/missing.ttf",
-                                   &(wui_tk_font_attach_args){ .face_index = -1 }) ==
-           WUI_TK_ERR_INVALID_ARG);
-    assert(wui_tk_font_attach_file(session, "/nonexistent/wui_tk/missing.ttf",
-                                   &(wui_tk_font_attach_args){ .flags = 1u << 5 }) ==
-           WUI_TK_ERR_INVALID_ARG);
-    assert(wui_tk_font_attach_file(session, "/nonexistent/wui_tk/missing.ttf",
-                                   &(wui_tk_font_attach_args){
-                                       .exclude_ranges = no_ranges,
-                                       .exclude_range_count = 1u,
-                                   }) == WUI_TK_ERR_INVALID_ARG);
+    const wui_tk_font_attach_args bad_args[] = {
+        { .role = (wui_tk_font_role)99 },
+        { .face_index = -1 },
+        { .flags = 1u << 5 },
+        { .exclude_ranges = no_ranges, .exclude_range_count = 1u },
+    };
+    for (size_t i = 0u; i < sizeof(bad_args) / sizeof(bad_args[0]); i++) {
+        assert(wui_tk_font_attach_file(session, "/nonexistent/wui_tk/missing.ttf", &bad_args[i]) ==
+               WUI_TK_ERR_INVALID_ARG);
+    }
     assert(wui_tk_font_attach_memory(NULL, junk, sizeof junk, NULL) == WUI_TK_ERR_INVALID_ARG);
     assert(wui_tk_font_attach_memory(session, NULL, sizeof junk, NULL) == WUI_TK_ERR_INVALID_ARG);
     assert(wui_tk_font_attach_memory(session, junk, 0u, NULL) == WUI_TK_ERR_INVALID_ARG);
@@ -523,8 +529,8 @@ static void test_shared_begin_frame(wui_tk_font_session *session) {
 
     /* Explicit opt-in scan invokes the registered session wake function once complete. */
     wui_tk_font_start_system_scan(sys, NULL, NULL);
-    for (int i = 0; i < 1000 && atomic_load(&wake_calls) == 0; i++) {
-        thrd_sleep(&(struct timespec){ .tv_nsec = 10 * 1000 * 1000 }, NULL);
+    for (int i = 0; i < 10000 && atomic_load(&wake_calls) == 0; i++) {
+        thrd_sleep(&(struct timespec){ .tv_nsec = 1 * 1000 * 1000 }, NULL);
     }
     assert(atomic_load(&wake_calls) == 1);
     assert(wui_tk_font_system_scan_is_ready(sys));

@@ -8,20 +8,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import time
+
+from graphics import dump_logs, start_weston, start_xwayland, stop_servers
 
 SKIP = 77
-
-
-def wait_for(process, ready, what):
-    deadline = time.monotonic() + 12
-    while time.monotonic() < deadline:
-        if process.poll() is not None:
-            raise RuntimeError(f'{what} stopped before it was ready')
-        if ready():
-            return
-        time.sleep(0.02)
-    raise TimeoutError(f'{what} readiness')
 
 
 def main():
@@ -43,35 +33,16 @@ def main():
                    WAYLAND_DISPLAY=socket)
         with (root / 'weston.log').open('w+') as wl_log, (root / 'xwayland.log').open('w+') as x_log:
             try:
-                wl = subprocess.Popen([weston, '--backend=headless', '--renderer=pixman',
-                    f'--socket={socket}', '--idle-time=0', '--no-config',
-                    '--width=1024', '--height=768'], env=env, stdout=wl_log, stderr=wl_log)
-                servers.append(wl)
-                wait_for(wl, lambda: (root / socket).is_socket(), 'weston')
-                display_file = root / 'display'
-                with display_file.open('w') as fd:
-                    x = subprocess.Popen([xwayland, '-displayfd', str(fd.fileno()),
-                        '-shm', '-noreset', '-nolisten', 'tcp'], env=env,
-                        pass_fds=(fd.fileno(),), stdout=x_log, stderr=x_log)
-                servers.append(x)
-                wait_for(x, lambda: bool(display_file.read_text().strip()), 'Xwayland')
-                env['DISPLAY'] = ':' + display_file.read_text().strip()
+                start_weston(weston, root, env, wl_log, servers, socket=socket, renderer='pixman')
+                env['DISPLAY'] = start_xwayland(xwayland, ['-shm'], env, root, 'display',
+                                                x_log, servers)
                 env.pop('WAYLAND_DISPLAY', None)
                 code = subprocess.run([test], env=env, timeout=240).returncode
             except BaseException:
-                for log in (wl_log, x_log):
-                    log.flush()
-                    log.seek(0)
-                    print(log.read(), file=sys.stderr)
+                dump_logs(wl_log, x_log)
                 raise
             finally:
-                for server in reversed(servers):
-                    server.terminate()
-                    try:
-                        server.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        server.kill()
-                        server.wait()
+                stop_servers(servers)
     if code:
         raise SystemExit(code)
 

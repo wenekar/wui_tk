@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "ui_test_helpers.h"
 #include "wui_tk/color.h"
 #include "wui_tk/damage.h"
 #include "wui_tk/font.h"
@@ -38,12 +39,7 @@ static const wui_tk_widget_ops PAINT_OPS = {
 };
 
 static bool build_scene(wui_tk_widget *root, wui_tk_scene *scene) {
-    wui_tk_surface surface = {0};
-    wui_tk_surface_init(&surface, NULL, NULL);
-    wui_tk_surface_set_root(&surface, root);
-    bool valid = wui_tk_surface_build_scene(&surface, scene) == WUI_TK_OK;
-    wui_tk_surface_destroy(&surface);
-    return valid;
+    return ui_test_build_scene(root, scene);
 }
 
 static void paint_order_translation_test(void) {

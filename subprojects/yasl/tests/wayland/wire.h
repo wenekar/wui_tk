@@ -159,28 +159,12 @@ static inline bool wire_event_try(int sock, uint32_t object, uint16_t opcode,
     return sent == expected;
 }
 
-/* Sends one event to the client. When fd is not negative, it travels with the event. */
+/* Sends one event to the client and aborts on failure. When fd is not negative, it travels
+ * with the event. */
 static inline void wire_event(int sock, uint32_t object, uint16_t opcode,
                               const uint8_t *args, size_t args_len, int fd)
 {
-    uint32_t header[2] = {object, ((uint32_t)(8 + args_len) << 16) | opcode};
-    struct iovec iov[2] = {
-        {.iov_base = header, .iov_len = sizeof(header)},
-        {.iov_base = (void *)args, .iov_len = args_len},
-    };
-    char control[CMSG_SPACE(sizeof(int))];
-    struct msghdr msg = {.msg_iov = iov, .msg_iovlen = args_len ? 2 : 1};
-    if (fd >= 0) {
-        memset(control, 0, sizeof(control));
-        msg.msg_control = control;
-        msg.msg_controllen = sizeof(control);
-        struct cmsghdr *cm = CMSG_FIRSTHDR(&msg);
-        cm->cmsg_level = SOL_SOCKET;
-        cm->cmsg_type = SCM_RIGHTS;
-        cm->cmsg_len = CMSG_LEN(sizeof(int));
-        memcpy(CMSG_DATA(cm), &fd, sizeof(int));
-    }
-    assert(sendmsg(sock, &msg, MSG_NOSIGNAL) == (ssize_t)(sizeof(header) + args_len));
+    assert(wire_event_try(sock, object, opcode, args, args_len, fd));
 }
 
 /* Appends every request that the client has flushed. Never blocks. */

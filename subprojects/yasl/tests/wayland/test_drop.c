@@ -28,20 +28,13 @@ static void fill_image(void)
     assert(memchr(image_payload, 0, sizeof(image_payload)) != NULL);
 }
 
-static void sync_wire(const yasl_surface *surface)
-{
-    assert(mc_display_roundtrip(surface) == 0);
-    assert(mc_display_roundtrip(surface) == 0);
-}
-
 static yasl_surface *create_toplevel(struct mc *mc, const char *title)
 {
-    struct yasl_surface_options opts = {
+    yasl_surface *s = yasl_surface_create(&(struct yasl_surface_options){
         .title = title,
         .width = 320,
         .height = 240,
-    };
-    yasl_surface *s = yasl_surface_create(&opts);
+    });
     assert(s);
     assert(mc_wait_seat(mc, 0, MC_SEAT_HAS_POINTER | MC_SEAT_HAS_DATA_DEVICE, 0, NULL));
     mc_drain_events(NULL, 0, 0);
@@ -50,10 +43,8 @@ static yasl_surface *create_toplevel(struct mc *mc, const char *title)
 
 static uint32_t send_offer_mimes(struct mc *mc, const char *const *mimes, size_t count)
 {
-    uint32_t offer = mc_send_data_offer_new(mc, 0);
+    uint32_t offer = mc_send_offer_mimes(mc, 0, false, mimes, count);
     assert(offer != 0);
-    for (size_t i = 0; i < count; i++)
-        assert(mc_send_data_offer_offer(mc, offer, mimes[i]));
     return offer;
 }
 
@@ -78,34 +69,35 @@ static void expect_drop_hover(const yasl_surface *surface, enum yasl_drop_action
     assert(strcmp(ev.drop.mime, mime ? mime : "") == 0);
 }
 
-static void press_pointer(struct mc *mc, const yasl_surface *surface, bool send_enter)
+static void pointer_button_wait(struct mc *mc, const yasl_surface *surface,
+                                bool send_enter, bool press)
 {
-    uint32_t sid = mc_surface_id(surface);
-    assert(sid != 0);
-    if (send_enter)
+    if (send_enter) {
+        uint32_t sid = mc_surface_id(surface);
+        assert(sid != 0);
         assert(mc_send_pointer_enter(mc, 0, mc_next_serial(mc), sid, 10.0, 10.0));
-    assert(mc_send_pointer_button(mc, 0, mc_next_serial(mc), 100,
-                                  BTN_LEFT, WL_POINTER_BUTTON_STATE_PRESSED));
+    }
+    assert(mc_send_pointer_button(mc, 0, mc_next_serial(mc), press ? 100 : 110, BTN_LEFT,
+                                  press ? WL_POINTER_BUTTON_STATE_PRESSED
+                                        : WL_POINTER_BUTTON_STATE_RELEASED));
     assert(mc_send_pointer_frame(mc, 0));
+    unsigned want = press ? YASL_POINTER_DOWN : YASL_POINTER_UP;
     yasl_event ev;
     for (;;) {
         assert(mc_wait_event(&ev, YASL_EVENT_POINTER, 0));
-        if (ev.surface == surface && ev.action == YASL_POINTER_DOWN)
+        if (ev.surface == surface && ev.action == want)
             break;
     }
 }
 
+static void press_pointer(struct mc *mc, const yasl_surface *surface, bool send_enter)
+{
+    pointer_button_wait(mc, surface, send_enter, true);
+}
+
 static void release_pointer(struct mc *mc, const yasl_surface *surface)
 {
-    assert(mc_send_pointer_button(mc, 0, mc_next_serial(mc), 110,
-                                  BTN_LEFT, WL_POINTER_BUTTON_STATE_RELEASED));
-    assert(mc_send_pointer_frame(mc, 0));
-    yasl_event ev;
-    for (;;) {
-        assert(mc_wait_event(&ev, YASL_EVENT_POINTER, 0));
-        if (ev.surface == surface && ev.action == YASL_POINTER_UP)
-            break;
-    }
+    pointer_button_wait(mc, surface, false, false);
 }
 
 static void read_source_first_mime(struct mc *mc, uint32_t source_id, uint64_t after_seq,
@@ -130,11 +122,11 @@ static void test_unlisted_drag_is_refused(void)
     const char *const mimes[] = {"text/plain;charset=utf-8"};
     uint32_t offer = send_offer_mimes(mc, mimes, 1);
     assert(mc_send_data_device_enter(mc, 0, mc_next_serial(mc), sid, 3.0, 4.0, offer));
-    sync_wire(surface);
+    mc_sync_wire(surface);
     assert(has_no_drop_or_drag_events());
 
     assert(mc_send_data_device_drop(mc, 0));
-    sync_wire(surface);
+    mc_sync_wire(surface);
     struct mc_offer_info oi = {0};
     assert(mc_get_offer(mc, offer, &oi));
     assert(oi.accept_called && !oi.accepted && oi.accept_mime[0] == '\0');
@@ -173,7 +165,7 @@ static void test_image_drop_keeps_bytes(void)
     assert(ev.text && memcmp(ev.text, image_payload, sizeof(image_payload)) == 0);
     assert(has_no_drop_or_drag_events());
 
-    sync_wire(surface);
+    mc_sync_wire(surface);
     struct mc_offer_info oi = {0};
     assert(mc_get_offer(mc, offer, &oi));
     assert(oi.accepted && strcmp(oi.accept_mime, "image/png") == 0);
@@ -216,7 +208,7 @@ static void test_text_drop_delivers_text(void)
     assert(ev.text && memcmp(ev.text, text, ev.length) == 0);
     assert(has_no_drop_or_drag_events());
 
-    sync_wire(surface);
+    mc_sync_wire(surface);
     struct mc_offer_info oi = {0};
     assert(mc_get_offer(mc, offer, &oi));
     assert(oi.accepted && strcmp(oi.accept_mime, "text/plain;charset=utf-8") == 0);
@@ -276,20 +268,20 @@ static void test_uri_list_default_and_reset(void)
     assert(yasl_surface_set_drop_types(surface, only_text, 1) == 0);
     uint32_t offer2 = send_offer_mimes(mc, uri_mimes, 1);
     assert(mc_send_data_device_enter(mc, 0, mc_next_serial(mc), sid, 3.0, 4.0, offer2));
-    sync_wire(surface);
+    mc_sync_wire(surface);
     struct mc_offer_info oi = {0};
     assert(mc_get_offer(mc, offer2, &oi) && oi.accept_called && !oi.accepted);
     assert(has_no_drop_or_drag_events());
     assert(mc_send_data_device_leave(mc, 0));
-    sync_wire(surface);
+    mc_sync_wire(surface);
 
     assert(yasl_surface_set_drop_types(surface, NULL, 0) == 0);
     uint32_t offer3 = send_offer_mimes(mc, only_text, 1);
     assert(mc_send_data_device_enter(mc, 0, mc_next_serial(mc), sid, 3.0, 4.0, offer3));
-    sync_wire(surface);
+    mc_sync_wire(surface);
     assert(mc_get_offer(mc, offer3, &oi) && oi.accept_called && !oi.accepted);
     assert(mc_send_data_device_leave(mc, 0));
-    sync_wire(surface);
+    mc_sync_wire(surface);
 
     uint32_t offer4 = send_offer_mimes(mc, uri_mimes, 1);
     assert(mc_send_data_device_enter(mc, 0, mc_next_serial(mc), sid, 3.0, 4.0, offer4));
@@ -322,7 +314,7 @@ static void test_popup_refuses_the_drag(void)
     };
     yasl_surface *popup = yasl_popup_create(parent, &popts);
     assert(popup);
-    sync_wire(parent);
+    mc_sync_wire(parent);
     assert(mc_wait_popup(mc, 0, 0, NULL));
     uint32_t popup_sid = mc_surface_id(popup);
     assert(popup_sid != 0);
@@ -337,11 +329,11 @@ static void test_popup_refuses_the_drag(void)
 
     uint32_t offer2 = send_offer_mimes(mc, mimes, 1);
     assert(mc_send_data_device_enter(mc, 0, mc_next_serial(mc), popup_sid, 5.0, 6.0, offer2));
-    sync_wire(parent);
+    mc_sync_wire(parent);
     assert(has_no_drop_or_drag_events());
 
     assert(mc_send_data_device_drop(mc, 0));
-    sync_wire(parent);
+    mc_sync_wire(parent);
     struct mc_offer_info oi = {0};
     assert(mc_get_offer(mc, offer2, &oi));
     assert(oi.accept_called && !oi.accepted && oi.accept_mime[0] == '\0');
@@ -422,13 +414,13 @@ static void test_internal_drag_lifecycle(void)
     assert(mc_wait_event(&ev, YASL_EVENT_DRAG, 0));
     assert(ev.surface == target && ev.action == YASL_DROP_RELEASE);
     assert(ev.x == 50.0 && ev.y == 60.0);
-    sync_wire(origin);
+    mc_sync_wire(origin);
     struct mc_offer_info oi = {0};
     assert(mc_get_offer(mc, offer2, &oi) && oi.finish_count >= 1 && oi.destroyed);
 
     assert(mc_send_data_source_dnd_drop_performed(mc, seat.drag_source_id));
     assert(mc_send_data_source_dnd_finished(mc, seat.drag_source_id));
-    sync_wire(origin);
+    mc_sync_wire(origin);
     assert(has_no_drop_or_drag_events());
     release_pointer(mc, origin);
 

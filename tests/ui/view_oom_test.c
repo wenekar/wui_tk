@@ -1,97 +1,10 @@
-#ifndef _GNU_SOURCE
-#  define _GNU_SOURCE
-#endif
+#include "alloc_interpose.h"
+
 #include <assert.h>
-#include <dlfcn.h>
-#include <errno.h>
-#include <stdatomic.h>
-#include <stdbool.h>
-#include <stdint.h>
-#include <stdlib.h>
-#include <string.h>
 
 #include "wui_tk/audit.h"
 #include "wui_tk/ui.h"
 #include "wui_tk/view.h"
-
-#ifndef __has_feature
-#  define __has_feature(x) 0
-#endif
-
-#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
-#  define SANITIZED 1
-#elif __has_feature(address_sanitizer) || __has_feature(memory_sanitizer) || \
-    __has_feature(thread_sanitizer)
-#  define SANITIZED 1
-#endif
-
-static _Atomic unsigned long alloc_count;
-static _Atomic unsigned long fail_on;
-static _Atomic int armed;
-
-#ifndef SANITIZED
-
-static void *(*real_malloc)(size_t);
-static void *(*real_realloc)(void *, size_t);
-
-static bool consume_alloc(void) {
-    if (!atomic_load_explicit(&armed, memory_order_relaxed)) {
-        return false;
-    }
-    unsigned long n =
-        atomic_fetch_add_explicit(&alloc_count, 1u, memory_order_relaxed) + 1u;
-    return atomic_load_explicit(&fail_on, memory_order_relaxed) == n;
-}
-
-void *malloc(size_t n) {
-    if (!real_malloc) {
-        void *sym = dlsym(RTLD_NEXT, "malloc");
-        memcpy(&real_malloc, &sym, sizeof(real_malloc));
-    }
-    if (consume_alloc()) {
-        errno = ENOMEM;
-        return NULL;
-    }
-    return real_malloc(n);
-}
-
-void *calloc(size_t count, size_t size) {
-    if (size && count > SIZE_MAX / size) {
-        errno = ENOMEM;
-        return NULL;
-    }
-    void *p = malloc(count * size);
-    if (p) {
-        memset(p, 0, count * size);
-    }
-    return p;
-}
-
-void *realloc(void *p, size_t n) {
-    if (!real_realloc) {
-        void *sym = dlsym(RTLD_NEXT, "realloc");
-        memcpy(&real_realloc, &sym, sizeof(real_realloc));
-    }
-    if (consume_alloc()) {
-        errno = ENOMEM;
-        return NULL;
-    }
-    return real_realloc(p, n);
-}
-
-#endif
-
-static void arm(unsigned long k) {
-    atomic_store_explicit(&alloc_count, 0u, memory_order_relaxed);
-    atomic_store_explicit(&fail_on, k, memory_order_relaxed);
-    atomic_store_explicit(&armed, 1, memory_order_relaxed);
-}
-
-static unsigned long disarm(void) {
-    atomic_store_explicit(&armed, 0, memory_order_relaxed);
-    atomic_store_explicit(&fail_on, 0u, memory_order_relaxed);
-    return atomic_load_explicit(&alloc_count, memory_order_relaxed);
-}
 
 static const wui_tk_list_item ITEMS[] = {
     { .label = "One", .action = 1 },
@@ -161,24 +74,24 @@ static void failed_update_restores_style_identity_test(void) {
     fixture_init(&f);
     struct wui_tk_view *view = wui_tk_view_mount(&f.root, NULL);
     assert(view && identity_is_old(view));
-    arm(0u);
+    alloc_interpose_arm(0u);
     bool ok = wui_tk_view_update(view, &f.next, NULL);
-    unsigned long total = disarm();
+    unsigned long total = alloc_interpose_stop();
     assert(ok);
     const wui_tk_widget *root = wui_tk_view_root(view);
     assert(wui_tk_debug_find(root, ".list-b") == wui_tk_view_find_key(view, WUI_TK_LIT("choices")));
     wui_tk_view_destroy(view);
 
-#ifndef SANITIZED
+#ifndef WUI_TK_TEST_ALLOC_SANITIZED
     assert(total > 0u);
     int failures = 0;
     for (unsigned long k = 1u; k <= total; k++) {
         fixture_init(&f);
         view = wui_tk_view_mount(&f.root, NULL);
         assert(view);
-        arm(k);
+        alloc_interpose_arm(k);
         ok = wui_tk_view_update(view, &f.next, NULL);
-        disarm();
+        (void)alloc_interpose_stop();
         if (!ok) {
             failures++;
             assert(identity_is_old(view));

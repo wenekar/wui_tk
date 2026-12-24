@@ -19,12 +19,6 @@ static yasl_surface *create_window(void)
     return surf;
 }
 
-static void sync_client_and_server(const yasl_surface *surf)
-{
-    assert(mc_display_roundtrip(surf) == 0);
-    assert(mc_display_roundtrip(surf) == 0);
-}
-
 static void test_missing_protocols(void)
 {
     struct mc_config configs[2] = {
@@ -73,9 +67,7 @@ static void test_relative_lock_lifecycle(void)
     assert(sinfo.frac_scale_id != 0);
     assert(mc_send_fractional_scale(mc, sinfo.frac_scale_id, 240));
     yasl_event ev;
-    do {
-        assert(mc_wait_event(&ev, YASL_EVENT_WINDOW, 0));
-    } while (fabs(ev.window.scale - 2.0) > 1e-6);
+    assert(mc_wait_window_scale(surf, 2.0, 0));
     assert(fabs(yasl_surface_get_info(surf).scale - 2.0) < 1e-6);
     mc_drain_events(NULL, 0, 0);
 
@@ -240,7 +232,7 @@ static void test_two_seat_lock_transfer(void)
 
     /* Removing seat 0's pointer destroys its lock and transfers locking to seat 1. */
     assert(mc_send_seat_capabilities(mc, 0, WL_SEAT_CAPABILITY_KEYBOARD));
-    sync_client_and_server(surf);
+    mc_sync_wire(surf);
 
     assert(mc_get_seat(mc, 0, &s0) && mc_get_seat(mc, 1, &s1));
     assert(s0.pointer_id == 0 && s0.lock_destroy_count == 1 && s0.active_lock_id == 0);
@@ -300,9 +292,7 @@ static void test_fractional_scale_unaccel_exact(void)
     assert(mc_send_fractional_scale(mc, sinfo.frac_scale_id, 160));
     yasl_event ev;
     double expected_scale = 160.0 / 120.0;
-    do {
-        assert(mc_wait_event(&ev, YASL_EVENT_WINDOW, 0));
-    } while (fabs(ev.window.scale - expected_scale) > 1e-6);
+    assert(mc_wait_window_scale(surf, expected_scale, 0));
     assert(fabs(yasl_surface_get_info(surf).scale - expected_scale) < 1e-6);
     mc_drain_events(NULL, 0, 0);
 

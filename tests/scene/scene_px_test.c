@@ -646,48 +646,35 @@ static void scene_text_run_test(void) {
     const uint64_t h0 = text_run_hash(&s, "Hello", &base);
     assert(text_run_hash(&s, "Hello", &base) == h0);
     assert(text_run_hash(&s, "Hellp", &base) != h0);
+    wui_tk_scene_text_style variants[] = {
+        base, base, base, base, base, base, base, base, base,
+    };
+    variants[0].family = "Inter, serif";
+    variants[1].family = NULL;
+    variants[2].weight = 700u;
+    variants[3].italic = true;
+    variants[4].size_px = 17.0f;
+    variants[5].color = argb(0xFFE0E0E1u);
+    variants[6].role = WUI_TK_FONT_MONO;
+    variants[7].line_height_px = 24.0f;
+    variants[8].wrap_width_px = 40.0f;
+    for (size_t i = 0u; i < sizeof(variants) / sizeof(variants[0]); i++) {
+        assert(text_run_hash(&s, "Hello", &variants[i]) != h0);
+    }
+    /* The family's bytes reach the hash, not only its length. */
     wui_tk_scene_text_style v = base;
-    v.family = "Inter, serif";
-    assert(text_run_hash(&s, "Hello", &v) != h0);
-    v = base;
-    v.family = NULL;
-    assert(text_run_hash(&s, "Hello", &v) != h0);
-    /* The family's bytes reach the hash, not only its length: two families of equal length
-     * hash apart. */
-    v = base;
     v.family = "Inter";
     const uint64_t h_inter = text_run_hash(&s, "Hello", &v);
     v.family = "Arial";
     assert(text_run_hash(&s, "Hello", &v) != h_inter);
-    v = base;
-    v.weight = 700u;
-    assert(text_run_hash(&s, "Hello", &v) != h0);
-    v = base;
-    v.italic = true;
-    assert(text_run_hash(&s, "Hello", &v) != h0);
-    v = base;
-    v.size_px = 17.0f;
-    assert(text_run_hash(&s, "Hello", &v) != h0);
-    v = base;
-    v.color = argb(0xFFE0E0E1u);
-    assert(text_run_hash(&s, "Hello", &v) != h0);
-    v = base;
-    v.role = WUI_TK_FONT_MONO;
-    assert(text_run_hash(&s, "Hello", &v) != h0);
-    v = base;
-    v.line_height_px = 24.0f;
-    const uint64_t h_line = text_run_hash(&s, "Hello", &v);
-    assert(h_line != h0);
-    v.line_height_px = 30.0f;
-    assert(text_run_hash(&s, "Hello", &v) != h_line);
-    /* Any nonzero wrap width sets the wrap flag of the op, so two nonzero widths show that the
-     * width itself reaches the hash. */
-    v = base;
-    v.wrap_width_px = 40.0f;
-    const uint64_t h_wrap = text_run_hash(&s, "Hello", &v);
-    assert(h_wrap != h0);
-    v.wrap_width_px = 50.0f;
-    assert(text_run_hash(&s, "Hello", &v) != h_wrap);
+    const uint64_t h_line = text_run_hash(&s, "Hello", &variants[7]);
+    variants[7].line_height_px = 30.0f;
+    assert(text_run_hash(&s, "Hello", &variants[7]) != h_line);
+    /* Any nonzero wrap width sets the wrap flag, so two nonzero widths prove the width itself
+     * reaches the hash. */
+    const uint64_t h_wrap = text_run_hash(&s, "Hello", &variants[8]);
+    variants[8].wrap_width_px = 50.0f;
+    assert(text_run_hash(&s, "Hello", &variants[8]) != h_wrap);
     /* The family and the text hash with their lengths, so moving a byte between them changes
      * the hash. */
     v = base;
@@ -794,30 +781,24 @@ static void scene_gpu_image_px_test(void) {
     assert(wui_tk_scene_reset(&s, (wui_tk_rect2f){0}) == WUI_TK_OK);
     assert((s.scene_flags & WUI_TK_SCENE_FLAG_PIXEL_OPS_KNOWN) != 0u);
     assert((s.scene_flags & WUI_TK_SCENE_FLAG_HAS_PIXEL_OPS) == 0u);
-    assert(wui_tk_scene_add_image_px(
-               &s, r_at(0, 0, 10, 10), h1,
-               wui_tk_rect2f_make((float)NAN, 0.0f, 0.5f, 0.5f),
-               wui_tk_rgb(255, 255, 255), 0, true) == WUI_TK_OK);
-    assert(s.ops[0].uv.x == 0.0f && s.ops[0].uv.y == 0.0f &&
-           s.ops[0].uv.width == 1.0f && s.ops[0].uv.height == 1.0f);
-    assert(wui_tk_scene_add_image_px(
-               &s, r_at(0, 0, 10, 10), h1,
-               wui_tk_rect2f_make(-0.5f, 0.25f, 2.0f, 1.5f),
-               wui_tk_rgb(255, 255, 255), 0, true) == WUI_TK_OK);
-    assert(s.ops[1].uv.x == 0.0f && s.ops[1].uv.y == 0.25f &&
-           s.ops[1].uv.width == 1.0f && s.ops[1].uv.height == 0.75f);
-    assert(wui_tk_scene_add_image_px(
-               &s, r_at(0, 0, 10, 10), h1,
-               wui_tk_rect2f_make(1.5f, 0.0f, 0.5f, 1.0f),
-               wui_tk_rgb(255, 255, 255), 0, true) == WUI_TK_OK);
-    assert(s.ops[2].uv.x == 0.0f && s.ops[2].uv.y == 0.0f &&
-           s.ops[2].uv.width == 1.0f && s.ops[2].uv.height == 1.0f);
-    assert(wui_tk_scene_add_image_px(
-               &s, r_at(0, 0, 10, 10), h1,
-               wui_tk_rect2f_make(0.0f, 0.0f, (float)INFINITY, 0.5f),
-               wui_tk_rgb(255, 255, 255), 0, true) == WUI_TK_OK);
-    assert(s.ops[3].uv.x == 0.0f && s.ops[3].uv.y == 0.0f &&
-           s.ops[3].uv.width == 1.0f && s.ops[3].uv.height == 1.0f);
+    const struct {
+        wui_tk_rect2f in;
+        wui_tk_rect2f want;
+    } uv_cases[] = {
+        { { (float)NAN, 0.0f, 0.5f, 0.5f }, { 0.0f, 0.0f, 1.0f, 1.0f } },
+        { { -0.5f, 0.25f, 2.0f, 1.5f }, { 0.0f, 0.25f, 1.0f, 0.75f } },
+        { { 1.5f, 0.0f, 0.5f, 1.0f }, { 0.0f, 0.0f, 1.0f, 1.0f } },
+        { { 0.0f, 0.0f, (float)INFINITY, 0.5f }, { 0.0f, 0.0f, 1.0f, 1.0f } },
+    };
+    for (size_t i = 0u; i < sizeof(uv_cases) / sizeof(uv_cases[0]); i++) {
+        assert(wui_tk_scene_add_image_px(
+                   &s, r_at(0, 0, 10, 10), h1, uv_cases[i].in,
+                   wui_tk_rgb(255, 255, 255), 0, true) == WUI_TK_OK);
+        assert(s.ops[i].uv.x == uv_cases[i].want.x &&
+               s.ops[i].uv.y == uv_cases[i].want.y &&
+               s.ops[i].uv.width == uv_cases[i].want.width &&
+               s.ops[i].uv.height == uv_cases[i].want.height);
+    }
 
     /* Pure-logical scene marks PIXEL_OPS_KNOWN without HAS_PIXEL_OPS. */
     wui_tk_scene logical = {0};

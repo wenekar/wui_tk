@@ -210,32 +210,37 @@ static bool scene_has_check_path_color(const wui_tk_scene *scene, uint32_t argb)
     return false;
 }
 
+static void apply_sheet(struct fixture *f, wui_tk_css_sheet *sheet, const char *css) {
+    *sheet = (wui_tk_css_sheet){0};
+    assert(wui_tk_css_parse(sheet, wui_tk_cstr(css)) == WUI_TK_OK);
+    wui_tk_surface_set_sheet(&f->surface, sheet);
+}
+
+static void build_scene(struct fixture *f, wui_tk_scene *scene) {
+    assert(wui_tk_surface_build_scene(&f->surface, scene) == WUI_TK_OK);
+}
+
 /* An unchecked checkbox draws a rounded outline over its fill; when checked it fills
  * solidly with the accent/border color and paints a contrasting 3-point checkmark path. */
 static void checkbox_mark_color_test(void) {
     struct fixture f;
     show(&f, WUI_TK_TOGGLE_CHECKBOX);
-    wui_tk_css_sheet sheet = {0};
-    assert(wui_tk_css_parse(&sheet, WUI_TK_LIT(
-        ".checkbox { background: #101010; border-color: #808080; color: #00ccff; }")) ==
-        WUI_TK_OK);
-    wui_tk_surface_set_sheet(&f.surface, &sheet);
+    wui_tk_css_sheet sheet, pill;
+    apply_sheet(&f, &sheet,
+        ".checkbox { background: #101010; border-color: #808080; color: #00ccff; }");
     wui_tk_scene scene = {0};
-    assert(wui_tk_surface_build_scene(&f.surface, &scene) == WUI_TK_OK);
+    build_scene(&f, &scene);
     assert(scene_has_rect_color(&scene, 0xFF101010u));           /* unchecked fill */
     assert(scene_has_rounded_stroke_color(&scene, 0xFF808080u)); /* rounded outline */
     assert(!scene_has_check_path_color(&scene, 0xFFFFFFFFu));
 
     wui_tk_toggle_set_checked(&f.toggle, true);
-    assert(wui_tk_surface_build_scene(&f.surface, &scene) == WUI_TK_OK);
+    build_scene(&f, &scene);
     assert(scene_has_rect_color(&scene, 0xFF808080u));           /* solid accent fill */
     assert(scene_has_check_path_color(&scene, 0xFFFFFFFFu));     /* crisp white checkmark */
     /* A large row border-radius must not turn the 15x15 checkbox box into a circle. */
-    wui_tk_css_sheet pill = {0};
-    assert(wui_tk_css_parse(&pill, WUI_TK_LIT(
-        ".checkbox { border-color: #1473E6; border-radius: 999px; }")) == WUI_TK_OK);
-    wui_tk_surface_set_sheet(&f.surface, &pill);
-    assert(wui_tk_surface_build_scene(&f.surface, &scene) == WUI_TK_OK);
+    apply_sheet(&f, &pill, ".checkbox { border-color: #1473E6; border-radius: 999px; }");
+    build_scene(&f, &scene);
     bool checked_square = false;
     for (uint32_t i = 0u; i < scene.op_count; i++) {
         const wui_tk_scene_op *op = &scene.ops[i];
@@ -256,14 +261,12 @@ static void checkbox_mark_color_test(void) {
 static void radio_mark_color_test(void) {
     struct fixture f;
     show(&f, WUI_TK_TOGGLE_RADIO);
-    wui_tk_css_sheet sheet = {0};
-    assert(wui_tk_css_parse(&sheet, WUI_TK_LIT(
-        ".radio { background: #101010; border-color: #808080; color: #00ccff; }")) ==
-        WUI_TK_OK);
-    wui_tk_surface_set_sheet(&f.surface, &sheet);
+    wui_tk_css_sheet sheet;
+    apply_sheet(&f, &sheet,
+        ".radio { background: #101010; border-color: #808080; color: #00ccff; }");
     wui_tk_toggle_set_checked(&f.toggle, true);
     wui_tk_scene scene = {0};
-    assert(wui_tk_surface_build_scene(&f.surface, &scene) == WUI_TK_OK);
+    build_scene(&f, &scene);
     assert(scene_has_rect_color(&scene, 0xFF101010u));           /* inner circular fill */
     assert(scene_has_rounded_stroke_color(&scene, 0xFF808080u)); /* circular border */
     assert(scene_has_rect_color(&scene, 0xFF00CCFFu));           /* checked dot = text color */
@@ -310,7 +313,7 @@ static void toggle_pointer_style_test(wui_tk_toggle_kind kind) {
         (void)wui_tk_surface_dispatch(&f.surface, &event);
         assert(wui_tk_widget_style_pseudo(widget) == (states[i] | WUI_TK_CSS_PSEUDO_CHECKED));
         wui_tk_scene scene = {0};
-        assert(wui_tk_surface_build_scene(&f.surface, &scene) == WUI_TK_OK);
+        build_scene(&f, &scene);
         assert(scene_has_rect_color(&scene, colors[i]));
         wui_tk_scene_destroy(&scene);
     }

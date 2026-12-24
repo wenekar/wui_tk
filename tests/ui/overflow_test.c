@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "ui_test_helpers.h"
 #include "wui_tk/audit.h"
 #include "wui_tk/color.h"
 #include "wui_tk/damage.h"
@@ -69,44 +70,23 @@ static wui_tk_widget *column(const char *class_name) {
 }
 
 static void show(wui_tk_surface *surface, wui_tk_widget *root, wui_tk_css_sheet *sheet, wui_tk_vec2i size) {
-    wui_tk_surface_init(surface, NULL, NULL);
-    wui_tk_surface_set_sheet(surface, sheet);
-    assert(wui_tk_surface_set_root(surface, root));
-    wui_tk_surface_resize(surface, size);
+    ui_test_show(surface, root, sheet, size);
 }
 
 static void parse(wui_tk_css_sheet *sheet, const char *css) {
-    assert(wui_tk_css_parse(sheet, wui_tk_cstr(css)) == WUI_TK_OK);
+    ui_test_parse_css(sheet, css);
 }
 
 static bool pointer(wui_tk_surface *surface, uint32_t kind, int x, int y, uint32_t button) {
-    wui_tk_pointer_event p = { 0 };
-    p.kind = kind;
-    p.pos = wui_tk_vec2i_make(x, y);
-    p.button = button;
-    wui_tk_ui_event ev = wui_tk_ui_event_pointer(p, 0u);
-    return wui_tk_surface_dispatch(surface, &ev);
+    return ui_test_pointer(surface, kind, x, y, button);
 }
 
 static bool wheel(wui_tk_surface *surface, int x, int y, uint32_t button, float delta, uint32_t mods) {
-    wui_tk_pointer_event p = { 0 };
-    p.kind = WUI_TK_POINTER_SCROLL;
-    p.pos = wui_tk_vec2i_make(x, y);
-    p.button = button;
-    p.scroll_delta = delta;
-    p.scroll_lines = delta > 0.0f ? 1 : -1;
-    p.mods = mods;
-    wui_tk_ui_event ev = wui_tk_ui_event_pointer(p, 0u);
-    return wui_tk_surface_dispatch(surface, &ev);
+    return ui_test_wheel(surface, x, y, button, delta, mods);
 }
 
 static bool key(wui_tk_surface *surface, wui_tk_ui_key k) {
-    wui_tk_key_event e = { 0 };
-    e.key = (uint8_t)k;
-    e.pressed = 1u;
-    e.action = WUI_TK_UI_KEY_PRESS;
-    wui_tk_ui_event ev = wui_tk_ui_event_key(e, 0u);
-    return wui_tk_surface_dispatch(surface, &ev);
+    return ui_test_key(surface, k);
 }
 
 typedef struct action_log {
@@ -126,13 +106,11 @@ static bool log_action(wui_tk_widget *source, const wui_tk_action *action, void 
 }
 
 static bool vec_eq(wui_tk_vec2i v, int x, int y) {
-    return v.x == x && v.y == y;
+    return ui_test_vec_is(v, x, y);
 }
 
 static void finish(wui_tk_surface *surface, wui_tk_widget *root, wui_tk_css_sheet *sheet) {
-    wui_tk_surface_destroy(surface);
-    wui_tk_widget_destroy(root);
-    wui_tk_css_sheet_clear(sheet);
+    ui_test_finish(surface, root, sheet);
 }
 
 /* A scroll container lays its children out at content size, moves them by the negated

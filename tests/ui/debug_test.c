@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "../font/fixture_font.h"
+#include "ui_test_helpers.h"
 #include "wui_tk/audit.h"
 #include "wui_tk/color.h"
 #include "wui_tk/font.h"
@@ -64,12 +65,7 @@ typedef struct traced {
 } traced;
 
 static bool build_scene(wui_tk_widget *root, wui_tk_scene *scene) {
-    wui_tk_surface surface = {0};
-    wui_tk_surface_init(&surface, NULL, NULL);
-    bool ok = wui_tk_surface_set_root(&surface, root);
-    bool valid = ok && wui_tk_surface_build_scene(&surface, scene) == WUI_TK_OK;
-    wui_tk_surface_destroy(&surface);
-    return valid;
+    return ui_test_build_scene(root, scene);
 }
 
 static wui_tk_debug_view build(traced *t, wui_tk_widget *root) {

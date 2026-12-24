@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "ui_test_helpers.h"
 #include "wui_tk/audit.h"
 #include "wui_tk/ui.h"
 #include "wui_tk/view.h"
@@ -14,34 +15,16 @@
     .children = WUI_TK_TEST_NODES(__VA_ARGS__), \
     .child_count = sizeof((const wui_tk_node_desc[]){ __VA_ARGS__ }) / sizeof(wui_tk_node_desc)
 
-static const wui_tk_css_scale_ctx SCALE = {
-    .dpi_scale = 1,
-    .cell_w = 8,
-    .cell_h = 16,
-};
+#define NODE_W(k, wp) { .kind = WUI_TK_NODE_WIDGET, .key = WUI_TK_LIT(k), .props.widget = (wp) }
+#define NODE_LBL(k, txt) { .kind = WUI_TK_NODE_LABEL, .key = WUI_TK_LIT(k), .props.label.text = WUI_TK_LIT(txt) }
+#define NODE_BOX(knd, k, kids, n) { .kind = (knd), .key = WUI_TK_LIT(k), .children = (kids), .child_count = (n) }
 
 static void show(wui_tk_surface *surface, wui_tk_widget *root, wui_tk_vec2i size) {
-    wui_tk_surface_init(surface, NULL, NULL);
-    wui_tk_surface_set_root(surface, root);
-    wui_tk_surface_set_scale(surface, SCALE);
-    wui_tk_surface_resize(surface, size);
+    ui_test_show(surface, root, NULL, size);
 }
 
 static void click(wui_tk_surface *surface, wui_tk_vec2i pos) {
-    wui_tk_ui_event press = wui_tk_ui_event_pointer(
-        (wui_tk_pointer_event){
-            .kind = WUI_TK_POINTER_PRESS,
-            .pos = pos,
-        },
-        0);
-    wui_tk_ui_event release = wui_tk_ui_event_pointer(
-        (wui_tk_pointer_event){
-            .kind = WUI_TK_POINTER_RELEASE,
-            .pos = pos,
-        },
-        1);
-    wui_tk_surface_dispatch(surface, &press);
-    wui_tk_surface_dispatch(surface, &release);
+    ui_test_click(surface, pos);
 }
 
 static bool record_id(wui_tk_widget *source, const wui_tk_action *action, void *userdata) {
@@ -514,6 +497,19 @@ static const wui_tk_widget_ops SINGLE_CHILD_OPS = {
     .child_limit = 1,
 };
 
+static void supplied_init(struct supplied_control *control, int *destroyed) {
+    *control = (struct supplied_control){ .destroyed = destroyed };
+    wui_tk_widget_init(&control->widget, &SUPPLIED_CONTROL_OPS, NULL);
+}
+
+static void init_full_box(wui_tk_widget *full, wui_tk_widget *old_child) {
+    *full = (wui_tk_widget){0};
+    *old_child = (wui_tk_widget){0};
+    wui_tk_widget_init(full, &SINGLE_CHILD_OPS, NULL);
+    wui_tk_widget_init(old_child, NULL, NULL);
+    assert(wui_tk_widget_add_child(full, old_child));
+}
+
 static void view_supplied_container_test(void) {
     wui_tk_widget container = {0};
     wui_tk_widget_init(&container, &SINGLE_CHILD_OPS, NULL);
@@ -959,15 +955,9 @@ static void view_failed_update_keeps_widgets_test(void) {
     show(&surface, wui_tk_view_root(view), wui_tk_vec2i_make(200, 100));
     wui_tk_surface_prepare(&surface);
 
-    wui_tk_widget full = {0}, old_child = {0};
-    wui_tk_widget_init(&full, &SINGLE_CHILD_OPS, NULL);
-    wui_tk_widget_init(&old_child, NULL, NULL);
-    assert(wui_tk_widget_add_child(&full, &old_child));
-    wui_tk_node_desc inner = {
-        .kind = WUI_TK_NODE_LABEL,
-        .key = WUI_TK_LIT("inner"),
-        .props.label = { .text = WUI_TK_LIT("y") },
-    };
+    wui_tk_widget full, old_child;
+    init_full_box(&full, &old_child);
+    wui_tk_node_desc inner = NODE_LBL("inner", "y");
     wui_tk_node_desc changed = status;
     changed.class_name = WUI_TK_LIT("changed-label");
     changed.props.label.text = WUI_TK_LIT("changed");
@@ -1181,26 +1171,14 @@ static void view_update_keeps_an_open_menu_test(void) {
 
 static void view_update_keeps_a_supplied_widget_test(void) {
     int destroyed = 0;
-    struct supplied_control control = { .destroyed = &destroyed };
-    wui_tk_widget_init(&control.widget, &SUPPLIED_CONTROL_OPS, NULL);
-    wui_tk_node_desc custom = {
-        .kind = WUI_TK_NODE_WIDGET,
-        .key = WUI_TK_LIT("custom"),
-        .props.widget = &control.widget,
-    };
+    struct supplied_control control;
+    supplied_init(&control, &destroyed);
+    wui_tk_node_desc custom = NODE_W("custom", &control.widget);
     wui_tk_node_desc boxes[] = {
-        { .kind = WUI_TK_NODE_ROW,
-          .key = WUI_TK_LIT("a"),
-          .children = &custom,
-          .child_count = 1 },
-        { .kind = WUI_TK_NODE_ROW, .key = WUI_TK_LIT("b") },
+        NODE_BOX(WUI_TK_NODE_ROW, "a", &custom, 1),
+        NODE_BOX(WUI_TK_NODE_ROW, "b", NULL, 0),
     };
-    wui_tk_node_desc root = {
-        .kind = WUI_TK_NODE_COLUMN,
-        .key = WUI_TK_LIT("root"),
-        .children = boxes,
-        .child_count = 2,
-    };
+    wui_tk_node_desc root = NODE_BOX(WUI_TK_NODE_COLUMN, "root", boxes, 2);
     struct wui_tk_view *view = wui_tk_view_mount(&root, NULL);
     assert(view);
     wui_tk_widget *a = wui_tk_view_find_key(view, WUI_TK_LIT("a"));
@@ -1213,17 +1191,12 @@ static void view_update_keeps_a_supplied_widget_test(void) {
     assert(control.widget.parent == a);
     assert(wui_tk_view_find_key(view, WUI_TK_LIT("custom")) == &control.widget);
 
-    wui_tk_widget full = {0}, old_child = {0};
-    wui_tk_widget_init(&full, &SINGLE_CHILD_OPS, NULL);
-    wui_tk_widget_init(&old_child, NULL, NULL);
-    assert(wui_tk_widget_add_child(&full, &old_child));
+    wui_tk_widget full, old_child;
+    init_full_box(&full, &old_child);
     wui_tk_node_desc inner = { .kind = WUI_TK_NODE_LABEL, .key = WUI_TK_LIT("inner") };
     wui_tk_node_desc moved[] = {
-        { .kind = WUI_TK_NODE_ROW, .key = WUI_TK_LIT("a") },
-        { .kind = WUI_TK_NODE_ROW,
-          .key = WUI_TK_LIT("b"),
-          .children = &custom,
-          .child_count = 1 },
+        NODE_BOX(WUI_TK_NODE_ROW, "a", NULL, 0),
+        NODE_BOX(WUI_TK_NODE_ROW, "b", &custom, 1),
         { .kind = WUI_TK_NODE_WIDGET,
           .key = WUI_TK_LIT("full"),
           .props.widget = &full,
@@ -1270,8 +1243,7 @@ struct supplied_set {
 static void supplied_set_init(struct supplied_set *set) {
     for (int i = 0; i < 4; i++) {
         set->destroyed[i] = 0;
-        set->w[i] = (struct supplied_control){ .destroyed = &set->destroyed[i] };
-        wui_tk_widget_init(&set->w[i].widget, &SUPPLIED_CONTROL_OPS, NULL);
+        supplied_init(&set->w[i], &set->destroyed[i]);
     }
 }
 
@@ -1290,57 +1262,33 @@ static void view_update_rearranges_supplied_widgets_test(void) {
     wui_tk_widget *c = &set.w[1].widget;
     wui_tk_widget *q = &set.w[2].widget;
 
-    wui_tk_node_desc p0 = { .kind = WUI_TK_NODE_WIDGET, .key = WUI_TK_LIT("p"), .props.widget = p };
+    wui_tk_node_desc p0 = NODE_W("p", p);
     wui_tk_node_desc k0[] = {
-        { .kind = WUI_TK_NODE_WIDGET,
-          .key = WUI_TK_LIT("q"),
-          .props.widget = q,
-          .children = &p0,
-          .child_count = 1 },
-        { .kind = WUI_TK_NODE_WIDGET, .key = WUI_TK_LIT("c"), .props.widget = c },
+        { .kind = WUI_TK_NODE_WIDGET, .key = WUI_TK_LIT("q"), .props.widget = q,
+          .children = &p0, .child_count = 1 },
+        NODE_W("c", c),
     };
-    wui_tk_node_desc root = {
-        .kind = WUI_TK_NODE_COLUMN,
-        .key = WUI_TK_LIT("root"),
-        .children = k0,
-        .child_count = 2,
-    };
+    wui_tk_node_desc root = NODE_BOX(WUI_TK_NODE_COLUMN, "root", k0, 2);
     struct wui_tk_view *view = wui_tk_view_mount(&root, NULL);
     assert(view);
     wui_tk_widget *top = wui_tk_view_root(view);
     wui_tk_surface surface = {0};
     show(&surface, top, wui_tk_vec2i_make(200, 100));
 
-    wui_tk_node_desc q1 = { .kind = WUI_TK_NODE_WIDGET, .key = WUI_TK_LIT("q"), .props.widget = q };
-    wui_tk_node_desc n1 = {
-        .kind = WUI_TK_NODE_ROW,
-        .key = WUI_TK_LIT("n"),
-        .children = &q1,
-        .child_count = 1,
-    };
+    wui_tk_node_desc q1 = NODE_W("q", q);
+    wui_tk_node_desc n1 = NODE_BOX(WUI_TK_NODE_ROW, "n", &q1, 1);
     wui_tk_node_desc c1 = {
-        .kind = WUI_TK_NODE_WIDGET,
-        .key = WUI_TK_LIT("c"),
-        .props.widget = c,
-        .children = &n1,
-        .child_count = 1,
+        .kind = WUI_TK_NODE_WIDGET, .key = WUI_TK_LIT("c"), .props.widget = c,
+        .children = &n1, .child_count = 1,
     };
-    wui_tk_widget full = {0}, old_child = {0};
-    wui_tk_widget_init(&full, &SINGLE_CHILD_OPS, NULL);
-    wui_tk_widget_init(&old_child, NULL, NULL);
-    assert(wui_tk_widget_add_child(&full, &old_child));
+    wui_tk_widget full, old_child;
+    init_full_box(&full, &old_child);
     wui_tk_node_desc inner = { .kind = WUI_TK_NODE_LABEL, .key = WUI_TK_LIT("inner") };
     wui_tk_node_desc k1[] = {
-        { .kind = WUI_TK_NODE_WIDGET,
-          .key = WUI_TK_LIT("p"),
-          .props.widget = p,
-          .children = &c1,
-          .child_count = 1 },
-        { .kind = WUI_TK_NODE_WIDGET,
-          .key = WUI_TK_LIT("full"),
-          .props.widget = &full,
-          .children = &inner,
-          .child_count = 1 },
+        { .kind = WUI_TK_NODE_WIDGET, .key = WUI_TK_LIT("p"), .props.widget = p,
+          .children = &c1, .child_count = 1 },
+        { .kind = WUI_TK_NODE_WIDGET, .key = WUI_TK_LIT("full"), .props.widget = &full,
+          .children = &inner, .child_count = 1 },
     };
     wui_tk_node_desc next = root;
     next.children = k1;
@@ -1358,37 +1306,23 @@ static void view_update_rearranges_supplied_widgets_test(void) {
     assert(p->parent == top && c->parent == p && n->parent == c && q->parent == n);
     assert(supplied_set_destroyed(&set) == 0);
 
-    wui_tk_node_desc d3 = { .kind = WUI_TK_NODE_WIDGET, .key = WUI_TK_LIT("w3"), .props.widget = q };
+    wui_tk_node_desc d3 = NODE_W("w3", q);
     wui_tk_node_desc d2 = {
-        .kind = WUI_TK_NODE_WIDGET,
-        .key = WUI_TK_LIT("w2"),
-        .props.widget = c,
-        .children = &d3,
-        .child_count = 1,
+        .kind = WUI_TK_NODE_WIDGET, .key = WUI_TK_LIT("w2"), .props.widget = c,
+        .children = &d3, .child_count = 1,
     };
     wui_tk_node_desc d1 = {
-        .kind = WUI_TK_NODE_WIDGET,
-        .key = WUI_TK_LIT("w1"),
-        .props.widget = p,
-        .children = &d2,
-        .child_count = 1,
+        .kind = WUI_TK_NODE_WIDGET, .key = WUI_TK_LIT("w1"), .props.widget = p,
+        .children = &d2, .child_count = 1,
     };
-    root = (wui_tk_node_desc){
-        .kind = WUI_TK_NODE_COLUMN,
-        .key = WUI_TK_LIT("root"),
-        .children = &d1,
-        .child_count = 1,
-    };
+    root = (wui_tk_node_desc)NODE_BOX(WUI_TK_NODE_COLUMN, "root", &d1, 1);
     assert(wui_tk_view_update(view, &root, NULL));
     assert(p->parent == top && c->parent == p && q->parent == c);
-    wui_tk_node_desc e1 = { .kind = WUI_TK_NODE_WIDGET, .key = WUI_TK_LIT("w1"), .props.widget = p };
+    wui_tk_node_desc e1 = NODE_W("w1", p);
     wui_tk_node_desc e[] = {
-        { .kind = WUI_TK_NODE_WIDGET,
-          .key = WUI_TK_LIT("w3"),
-          .props.widget = q,
-          .children = &e1,
-          .child_count = 1 },
-        { .kind = WUI_TK_NODE_WIDGET, .key = WUI_TK_LIT("w2"), .props.widget = c },
+        { .kind = WUI_TK_NODE_WIDGET, .key = WUI_TK_LIT("w3"), .props.widget = q,
+          .children = &e1, .child_count = 1 },
+        NODE_W("w2", c),
     };
     root.children = e;
     root.child_count = 2;
@@ -1598,34 +1532,17 @@ static void view_update_fails_when_a_handler_fills_a_container_test(void) {
     wui_tk_widget_init(&box, &SINGLE_CHILD_OPS, NULL);
     wui_tk_widget_init(&foreign, NULL, NULL);
     wui_tk_label *status = NULL;
-    wui_tk_node_desc w = {
-        .kind = WUI_TK_NODE_WIDGET,
-        .key = WUI_TK_LIT("w"),
-        .props.widget = &control.widget,
-    };
-    wui_tk_node_desc a_kids[] = {
-        { .kind = WUI_TK_NODE_LABEL,
-          .key = WUI_TK_LIT("l1"),
-          .props.label = { .text = WUI_TK_LIT("1") } },
-        w,
-    };
+    wui_tk_node_desc w = NODE_W("w", &control.widget);
+    wui_tk_node_desc a_kids[] = { NODE_LBL("l1", "1"), w };
     wui_tk_node_desc kids[] = {
-        { .kind = WUI_TK_NODE_ROW,
-          .key = WUI_TK_LIT("a"),
-          .children = a_kids,
-          .child_count = 2 },
+        NODE_BOX(WUI_TK_NODE_ROW, "a", a_kids, 2),
         { .kind = WUI_TK_NODE_LABEL,
           .key = WUI_TK_LIT("status"),
           .bind.label = &status,
           .props.label = { .text = WUI_TK_LIT("Idle") } },
-        { .kind = WUI_TK_NODE_WIDGET, .key = WUI_TK_LIT("box"), .props.widget = &box },
+        NODE_W("box", &box),
     };
-    wui_tk_node_desc root = {
-        .kind = WUI_TK_NODE_COLUMN,
-        .key = WUI_TK_LIT("root"),
-        .children = kids,
-        .child_count = 3,
-    };
+    wui_tk_node_desc root = NODE_BOX(WUI_TK_NODE_COLUMN, "root", kids, 3);
     struct wui_tk_view *view = wui_tk_view_mount(&root, NULL);
     assert(view && status);
     wui_tk_widget *a = wui_tk_view_find_key(view, WUI_TK_LIT("a"));
@@ -1679,33 +1596,24 @@ static bool fill_on_close_action(wui_tk_widget *source, const wui_tk_action *act
 
 static void view_update_places_before_handlers_run_test(void) {
     int destroyed = 0;
-    struct supplied_control control = { .destroyed = &destroyed };
-    wui_tk_widget_init(&control.widget, &SUPPLIED_CONTROL_OPS, NULL);
+    struct supplied_control control;
+    supplied_init(&control, &destroyed);
     wui_tk_widget box = {0}, foreign = {0};
     wui_tk_widget_init(&box, &SINGLE_CHILD_OPS, NULL);
     wui_tk_widget_init(&foreign, NULL, NULL);
     struct fill_on_close probe = { .container = &box, .child = &foreign };
     static const wui_tk_menu_item items[] = { { .label = "Open", .action = 1 } };
-    wui_tk_node_desc w = {
-        .kind = WUI_TK_NODE_WIDGET,
-        .key = WUI_TK_LIT("w"),
-        .props.widget = &control.widget,
-    };
+    wui_tk_node_desc w = NODE_W("w", &control.widget);
     wui_tk_node_desc kids[] = {
         w,
-        { .kind = WUI_TK_NODE_WIDGET, .key = WUI_TK_LIT("box"), .props.widget = &box },
+        NODE_W("box", &box),
         { .kind = WUI_TK_NODE_MENU,
           .key = WUI_TK_LIT("m"),
           .on_action = fill_on_close_action,
           .action_userdata = &probe,
           .props.menu = { .items = items, .count = 1 } },
     };
-    wui_tk_node_desc root = {
-        .kind = WUI_TK_NODE_COLUMN,
-        .key = WUI_TK_LIT("root"),
-        .children = kids,
-        .child_count = 3,
-    };
+    wui_tk_node_desc root = NODE_BOX(WUI_TK_NODE_COLUMN, "root", kids, 3);
     struct wui_tk_view *view = wui_tk_view_mount(&root, NULL);
     assert(view);
 
@@ -1725,28 +1633,13 @@ static void view_update_places_before_handlers_run_test(void) {
 }
 
 static void view_update_reorders_parents_with_children_test(void) {
-    wui_tk_node_desc a_kids[] = {
-        { .kind = WUI_TK_NODE_LABEL,
-          .key = WUI_TK_LIT("l1"),
-          .props.label = { .text = WUI_TK_LIT("1") } },
-        { .kind = WUI_TK_NODE_LABEL,
-          .key = WUI_TK_LIT("l2"),
-          .props.label = { .text = WUI_TK_LIT("2") } },
-    };
+    wui_tk_node_desc a_kids[] = { NODE_LBL("l1", "1"), NODE_LBL("l2", "2") };
     wui_tk_node_desc kids[] = {
-        { .kind = WUI_TK_NODE_ROW,
-          .key = WUI_TK_LIT("a"),
-          .children = a_kids,
-          .child_count = 2 },
-        { .kind = WUI_TK_NODE_ROW, .key = WUI_TK_LIT("b") },
-        { .kind = WUI_TK_NODE_ROW, .key = WUI_TK_LIT("c") },
+        NODE_BOX(WUI_TK_NODE_ROW, "a", a_kids, 2),
+        NODE_BOX(WUI_TK_NODE_ROW, "b", NULL, 0),
+        NODE_BOX(WUI_TK_NODE_ROW, "c", NULL, 0),
     };
-    wui_tk_node_desc root = {
-        .kind = WUI_TK_NODE_COLUMN,
-        .key = WUI_TK_LIT("root"),
-        .children = kids,
-        .child_count = 3,
-    };
+    wui_tk_node_desc root = NODE_BOX(WUI_TK_NODE_COLUMN, "root", kids, 3);
     struct wui_tk_view *view = wui_tk_view_mount(&root, NULL);
     assert(view);
     wui_tk_widget *a = wui_tk_view_find_key(view, WUI_TK_LIT("a"));
@@ -1916,25 +1809,13 @@ static void view_rollback_survives_a_freed_foreign_sibling_test(void) {
     wui_tk_widget_init(&box, &SINGLE_CHILD_OPS, NULL);
     wui_tk_widget_init(&before, NULL, NULL);
     wui_tk_widget_init(&filler, NULL, NULL);
-    wui_tk_node_desc xd = {
-        .kind = WUI_TK_NODE_WIDGET,
-        .key = WUI_TK_LIT("x"),
-        .props.widget = &x.widget,
-    };
+    wui_tk_node_desc xd = NODE_W("x", &x.widget);
     wui_tk_node_desc kids[] = {
-        { .kind = WUI_TK_NODE_WIDGET,
-          .key = WUI_TK_LIT("owner"),
-          .props.widget = &owner,
-          .children = &xd,
-          .child_count = 1 },
-        { .kind = WUI_TK_NODE_WIDGET, .key = WUI_TK_LIT("box"), .props.widget = &box },
+        { .kind = WUI_TK_NODE_WIDGET, .key = WUI_TK_LIT("owner"), .props.widget = &owner,
+          .children = &xd, .child_count = 1 },
+        NODE_W("box", &box),
     };
-    wui_tk_node_desc root = {
-        .kind = WUI_TK_NODE_COLUMN,
-        .key = WUI_TK_LIT("root"),
-        .children = kids,
-        .child_count = 2,
-    };
+    wui_tk_node_desc root = NODE_BOX(WUI_TK_NODE_COLUMN, "root", kids, 2);
     struct wui_tk_view *view = wui_tk_view_mount(&root, NULL);
     assert(view);
     wui_tk_widget *after = calloc(1, sizeof(*after));
@@ -2030,38 +1911,22 @@ static void count_destroy(wui_tk_widget *widget, void *userdata) {
 
 static void view_failed_update_keeps_the_caller_observer_test(void) {
     int destroyed = 0, observed = 0;
-    struct supplied_control control = { .destroyed = &destroyed };
-    wui_tk_widget_init(&control.widget, &SUPPLIED_CONTROL_OPS, NULL);
+    struct supplied_control control;
+    supplied_init(&control, &destroyed);
     wui_tk_widget_set_destroy_observer(&control.widget, count_destroy, &observed);
-    wui_tk_widget full = {0}, own = {0};
-    wui_tk_widget_init(&full, &SINGLE_CHILD_OPS, NULL);
-    wui_tk_widget_init(&own, NULL, NULL);
-    assert(wui_tk_widget_add_child(&full, &own));
-    wui_tk_node_desc kids[] = {
-        { .kind = WUI_TK_NODE_LABEL,
-          .key = WUI_TK_LIT("l"),
-          .props.label = { .text = WUI_TK_LIT("1") } },
-    };
-    wui_tk_node_desc root = {
-        .kind = WUI_TK_NODE_COLUMN,
-        .key = WUI_TK_LIT("root"),
-        .children = kids,
-        .child_count = 1,
-    };
+    wui_tk_widget full, own;
+    init_full_box(&full, &own);
+    wui_tk_node_desc kids[] = { NODE_LBL("l", "1") };
+    wui_tk_node_desc root = NODE_BOX(WUI_TK_NODE_COLUMN, "root", kids, 1);
     struct wui_tk_view *view = wui_tk_view_mount(&root, NULL);
     assert(view);
 
     wui_tk_node_desc inner = { .kind = WUI_TK_NODE_LABEL, .key = WUI_TK_LIT("inner") };
     wui_tk_node_desc k2[] = {
         kids[0],
-        { .kind = WUI_TK_NODE_WIDGET,
-          .key = WUI_TK_LIT("w"),
-          .props.widget = &control.widget },
-        { .kind = WUI_TK_NODE_WIDGET,
-          .key = WUI_TK_LIT("full"),
-          .props.widget = &full,
-          .children = &inner,
-          .child_count = 1 },
+        NODE_W("w", &control.widget),
+        { .kind = WUI_TK_NODE_WIDGET, .key = WUI_TK_LIT("full"), .props.widget = &full,
+          .children = &inner, .child_count = 1 },
     };
     wui_tk_node_desc next = root;
     next.children = k2;

@@ -86,43 +86,57 @@ struct fixture {
     wui_tk_yasl_window *window;
 };
 
-static void show(struct fixture *f)
+/* Places `p` at `r` in the frame of its parent. */
+static void probe_place(struct probe *p, wui_tk_rect2i r)
 {
-    *f = (struct fixture){0};
+    *p = (struct probe){0};
+    wui_tk_widget_init(&p->widget, &PROBE_OPS, p);
+    wui_tk_widget_set_fixed_size(&p->widget, wui_tk_rect2i_size(r));
+    wui_tk_widget_set_placement(&p->widget, (wui_tk_placement){
+        .kind = WUI_TK_PLACE_AT,
+        .anchor = { .x = r.x, .y = r.y },
+    });
+}
+
+/* Opens a window that shows `root`. */
+static wui_tk_yasl_window *open_tree(wui_tk_widget *root)
+{
     /* The host borrows the config, so it must outlive the host. */
     static const wui_tk_yasl_config config = { .size = { .x = 320, .y = 200 } };
     wui_tk_yasl_host_init(&host, NULL, &config, NULL);
-    f->window = wui_tk_yasl_window_create(&host, &(wui_tk_yasl_open_spec){0});
-    assert(f->window);
-    wui_tk_widget_init(&f->root, NULL, NULL);
-    wui_tk_widget_init(&f->pane.widget, &PROBE_OPS, &f->pane);
-    wui_tk_widget_init(&f->mark.widget, &PROBE_OPS, &f->mark);
-    /* The pane owns the top half of the window, and the mark the bottom. */
-    wui_tk_widget_set_fixed_size(&f->pane.widget, (wui_tk_vec2i){ .x = 320, .y = 100 });
-    wui_tk_widget_set_fixed_size(&f->mark.widget, (wui_tk_vec2i){ .x = 320, .y = 100 });
-    wui_tk_widget_set_placement(&f->pane.widget, (wui_tk_placement){
-        .kind = WUI_TK_PLACE_AT,
-    });
-    wui_tk_widget_set_placement(&f->mark.widget, (wui_tk_placement){
-        .kind = WUI_TK_PLACE_AT,
-        .anchor = { .y = 100 },
-    });
-    wui_tk_widget_set_focusable(&f->pane.widget, true);
-    assert(wui_tk_widget_add_child(&f->root, &f->pane.widget));
-    assert(wui_tk_widget_add_child(&f->root, &f->mark.widget));
-    assert(wui_tk_yasl_ui_mount(
-        f->window, &(wui_tk_yasl_ui_spec){ .root = &f->root }));
+    wui_tk_yasl_window *w = wui_tk_yasl_window_create(&host, &(wui_tk_yasl_open_spec){0});
+    assert(w);
+    assert(wui_tk_yasl_ui_mount(w, &(wui_tk_yasl_ui_spec){ .root = root }));
     /* A window with no native surface gets no relayout, so the test sizes the
      * screen itself. */
     wui_tk_surface_resize(
-        wui_tk_yasl_ui_key_surface(f->window),
-        (wui_tk_vec2i){ .x = 320, .y = 200 });
+        wui_tk_yasl_ui_key_surface(w), (wui_tk_vec2i){ .x = 320, .y = 200 });
+    wui_tk_surface_prepare(wui_tk_yasl_ui_key_surface(w));
+    return w;
+}
+
+static void close_tree(wui_tk_yasl_window *w)
+{
+    wui_tk_yasl_window_destroy(w);
+    wui_tk_yasl_host_test_cleanup(&host);
+}
+
+static void show(struct fixture *f)
+{
+    *f = (struct fixture){0};
+    wui_tk_widget_init(&f->root, NULL, NULL);
+    /* The pane owns the top half of the window, and the mark the bottom. */
+    probe_place(&f->pane, (wui_tk_rect2i){ .width = 320, .height = 100 });
+    probe_place(&f->mark, (wui_tk_rect2i){ .y = 100, .width = 320, .height = 100 });
+    wui_tk_widget_set_focusable(&f->pane.widget, true);
+    assert(wui_tk_widget_add_child(&f->root, &f->pane.widget));
+    assert(wui_tk_widget_add_child(&f->root, &f->mark.widget));
+    f->window = open_tree(&f->root);
 }
 
 static void teardown(struct fixture *f)
 {
-    wui_tk_yasl_window_destroy(f->window);
-    wui_tk_yasl_host_test_cleanup(&host);
+    close_tree(f->window);
     wui_tk_widget_destroy(&f->root);
 }
 
@@ -346,13 +360,7 @@ static void text_release_ignores_the_default_focus_test(void)
 /* Opens a modal dialog over the pane, at x 200..299 and y 20..69. */
 static void open_dialog(struct fixture *f, struct probe *dialog)
 {
-    *dialog = (struct probe){0};
-    wui_tk_widget_init(&dialog->widget, &PROBE_OPS, dialog);
-    wui_tk_widget_set_fixed_size(&dialog->widget, (wui_tk_vec2i){ .x = 100, .y = 50 });
-    wui_tk_widget_set_placement(&dialog->widget, (wui_tk_placement){
-        .kind = WUI_TK_PLACE_AT,
-        .anchor = { .x = 200, .y = 20 },
-    });
+    probe_place(dialog, (wui_tk_rect2i){ .x = 200, .y = 20, .width = 100, .height = 50 });
     wui_tk_widget_set_modal(&dialog->widget, true);
     assert(wui_tk_widget_add_child(&f->root, &dialog->widget));
     wui_tk_surface_prepare(wui_tk_yasl_ui_key_surface(f->window));
@@ -382,38 +390,6 @@ static void release_outside_a_modal_reaches_nothing_test(void)
     assert(f.mark.drop == 0 && f.pane.drop == 0);
     wui_tk_widget_destroy(&dialog.widget);
     teardown(&f);
-}
-
-/* Places `p` at `r` in the frame of its parent. */
-static void probe_place(struct probe *p, wui_tk_rect2i r)
-{
-    *p = (struct probe){0};
-    wui_tk_widget_init(&p->widget, &PROBE_OPS, p);
-    wui_tk_widget_set_fixed_size(&p->widget, wui_tk_rect2i_size(r));
-    wui_tk_widget_set_placement(&p->widget, (wui_tk_placement){
-        .kind = WUI_TK_PLACE_AT,
-        .anchor = { .x = r.x, .y = r.y },
-    });
-}
-
-/* Opens a window that shows `root`. */
-static wui_tk_yasl_window *open_tree(wui_tk_widget *root)
-{
-    static const wui_tk_yasl_config config = { .size = { .x = 320, .y = 200 } };
-    wui_tk_yasl_host_init(&host, NULL, &config, NULL);
-    wui_tk_yasl_window *w = wui_tk_yasl_window_create(&host, &(wui_tk_yasl_open_spec){0});
-    assert(w);
-    assert(wui_tk_yasl_ui_mount(w, &(wui_tk_yasl_ui_spec){ .root = root }));
-    wui_tk_surface_resize(
-        wui_tk_yasl_ui_key_surface(w), (wui_tk_vec2i){ .x = 320, .y = 200 });
-    wui_tk_surface_prepare(wui_tk_yasl_ui_key_surface(w));
-    return w;
-}
-
-static void close_tree(wui_tk_yasl_window *w)
-{
-    wui_tk_yasl_window_destroy(w);
-    wui_tk_yasl_host_test_cleanup(&host);
 }
 
 static void route(wui_tk_yasl_window *w, wui_tk_input_event ev)

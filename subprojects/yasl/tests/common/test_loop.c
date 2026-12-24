@@ -97,7 +97,7 @@ static void mark_ran(void *ud)
 static void *wake_thread(void *ud)
 {
     struct thread_ctx *ctx = ud;
-    sleep_ms(30);
+    sleep_ms(10);
     if (ctx->signo)
         kill(getpid(), ctx->signo);
     else if (ctx->kick)
@@ -153,6 +153,13 @@ static void previous_handler(int signo)
     previous_handler_hits++;
 }
 
+static void set_sigusr2(void (*handler)(int), struct sigaction *old)
+{
+    struct sigaction sa = {.sa_handler = handler};
+    sigemptyset(&sa.sa_mask);
+    assert(sigaction(SIGUSR2, &sa, old) == 0);
+}
+
 static void step_until(struct yasl_loop *l, const int *counter, int want)
 {
     while (*counter < want)
@@ -161,9 +168,7 @@ static void step_until(struct yasl_loop *l, const int *counter, int want)
 
 static void test_signals(void)
 {
-    struct sigaction prev = {.sa_handler = previous_handler};
-    sigemptyset(&prev.sa_mask);
-    assert(sigaction(SIGUSR2, &prev, NULL) == 0);
+    set_sigusr2(previous_handler, NULL);
 
     struct yasl_loop *l = yasl_loop_create();
     struct yasl_loop *other = yasl_loop_create();
@@ -230,19 +235,14 @@ static void test_signals(void)
     assert(sigaction(SIGUSR1, NULL, &now) == 0);
     assert(now.sa_handler == SIG_DFL);
     yasl_loop_destroy(other);
-
-    struct sigaction dfl = {.sa_handler = SIG_DFL};
-    sigemptyset(&dfl.sa_mask);
-    sigaction(SIGUSR2, &dfl, NULL);
+    set_sigusr2(SIG_DFL, NULL);
 }
 
 /* Several loops can watch one signal. Each gets its own delivery, and the
  * previous action returns when the last loop stops. */
 static void test_two_loops_signals(void)
 {
-    struct sigaction prev = {.sa_handler = previous_handler};
-    sigemptyset(&prev.sa_mask);
-    assert(sigaction(SIGUSR2, &prev, NULL) == 0);
+    set_sigusr2(previous_handler, NULL);
     previous_handler_hits = 0;
 
     struct yasl_loop *a = yasl_loop_create();
@@ -277,10 +277,7 @@ static void test_two_loops_signals(void)
     assert(previous_handler_hits == 1);
     assert(yasl_loop_destroy(a) == 0);
     assert(yasl_loop_destroy(b) == 0);
-
-    struct sigaction dfl = {.sa_handler = SIG_DFL};
-    sigemptyset(&dfl.sa_mask);
-    sigaction(SIGUSR2, &dfl, NULL);
+    set_sigusr2(SIG_DFL, NULL);
 }
 
 struct order_log {
@@ -487,21 +484,19 @@ static void *interrupt_thread(void *ud)
 /* An interrupted wait resumes with the time left, not the whole timeout. */
 static void test_interrupted_wait(void)
 {
-    struct sigaction sa = {.sa_handler = on_interrupt};
-    sigemptyset(&sa.sa_mask);
     struct sigaction old;
-    assert(sigaction(SIGUSR2, &sa, &old) == 0);
+    set_sigusr2(on_interrupt, &old);
     yasl_loop *l = yasl_loop_create();
     assert(l);
-    struct interrupter i = {.target = pthread_self(), .delay_ms = 60};
+    struct interrupter i = {.target = pthread_self(), .delay_ms = 25};
     pthread_t t;
     uint64_t start = yasl_time_ns();
     assert(pthread_create(&t, NULL, interrupt_thread, &i) == 0);
-    assert(yasl_loop_step(l, 100) == 0);
+    assert(yasl_loop_step(l, 50) == 0);
     uint64_t elapsed_ms = (yasl_time_ns() - start) / 1000000u;
     pthread_join(t, NULL);
     /* Lateness under load is not the bug; an early return is. */
-    assert(elapsed_ms >= 90 && elapsed_ms < 1000);
+    assert(elapsed_ms >= 45 && elapsed_ms < 1000);
     assert(yasl_loop_destroy(l) == 0);
     sigaction(SIGUSR2, &old, NULL);
 }

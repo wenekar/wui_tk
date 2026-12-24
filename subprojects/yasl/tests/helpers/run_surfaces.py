@@ -5,19 +5,8 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
-import time
 
-from graphics import graphics_env
-
-def wait_for(process, ready):
-    deadline = time.monotonic() + 12
-    while time.monotonic() < deadline:
-        if process.poll() is not None:
-            raise RuntimeError('Display server stopped before readiness')
-        if ready():
-            return
-        time.sleep(0.02)
-    raise TimeoutError('Display server readiness')
+from graphics import dump_logs, graphics_env, start_weston, start_xwayland, stop_servers
 
 def run_case(binary, args, env, label, allow_skip=False, check_leaks=True):
     print('Testing', Path(binary).name, *args, 'on', label, flush=True)
@@ -34,17 +23,6 @@ def run_case(binary, args, env, label, allow_skip=False, check_leaks=True):
     elif result.returncode:
         raise subprocess.CalledProcessError(result.returncode, [binary, *args])
 
-def start_xwayland(xwayland, args, env, root, name, log, servers):
-    """Starts Xwayland on the running compositor and returns its DISPLAY value."""
-    display_file = root/name
-    with display_file.open('w') as fd:
-        x = subprocess.Popen([xwayland, '-displayfd', str(fd.fileno()), *args,
-            '-noreset', '-nolisten', 'tcp'], env=env,
-            pass_fds=(fd.fileno(),), stdout=log, stderr=log)
-    servers.append(x)
-    wait_for(x, lambda: bool(display_file.read_text().strip()))
-    return ':' + display_file.read_text().strip()
-
 def main():
     # Optional trailing binaries run only in the X11 phase.
     weston, xwayland, contract, hello, tablet, gl, vulkan, notepad, *x11_only = sys.argv[1:]
@@ -60,12 +38,7 @@ def main():
         env.update(drivers)
         with (root/'weston.log').open('w+') as wl_log, (root/'xwayland.log').open('w+') as x_log:
             try:
-                wl = subprocess.Popen([weston, '--backend=headless', '--renderer=gl',
-                    '--socket=yasl-test', '--idle-time=0', '--no-config',
-                    '--width=1024', '--height=768', '--refresh-rate=50000'],
-                    env=env, stdout=wl_log, stderr=wl_log)
-                servers.append(wl)
-                wait_for(wl, lambda: (root/'yasl-test').is_socket())
+                start_weston(weston, root, env, wl_log, servers, refresh_rate=50000)
                 # Xwayland -shm has no DRI3, so Mesa presents GL frames with PutImage
                 # instead of Present, and YASL reports them UNTRACKED.
                 env['DISPLAY'] = start_xwayland(xwayland, ['-shm'], env, root, 'display',
@@ -88,13 +61,13 @@ def main():
                         if binary != '-':
                             run_case(binary, args, case, backend, allow_skip,
                                      check_leaks=binary != vulkan)
-                    # hello runs until closed: it must survive its first frames.
+                    # hello runs until closed: it must survive its first frames (~12 at 50 Hz).
                     if hello == '-':
                         continue
                     print('Testing', Path(hello).name, backend, flush=True)
                     process = subprocess.Popen([hello], env=case)
                     try:
-                        process.wait(timeout=1)
+                        process.wait(timeout=0.25)
                         raise RuntimeError(f'{Path(hello).name} exited with {process.returncode}')
                     except subprocess.TimeoutExpired:
                         process.terminate()
@@ -129,15 +102,9 @@ def main():
                         run_case(gl, ['x11'], case, 'x11 glamor zink', allow_skip=True,
                                  check_leaks=False)
             except BaseException:
-                for log in (wl_log,x_log):
-                    log.flush();log.seek(0);print(log.read(), file=sys.stderr)
+                dump_logs(wl_log, x_log)
                 raise
             finally:
-                for server in reversed(servers):
-                    server.terminate()
-                    try:
-                        server.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        server.kill();server.wait()
+                stop_servers(servers)
 if __name__ == '__main__':
     main()

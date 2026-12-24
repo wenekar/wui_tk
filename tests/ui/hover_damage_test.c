@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "ui_test_helpers.h"
 #include "wui_tk/color.h"
 #include "wui_tk/css.h"
 #include "wui_tk/scene.h"
@@ -85,27 +86,50 @@ static void init_surface(
 }
 
 static bool dispatch_motion(wui_tk_surface *surface, int32_t x, int32_t y, uint64_t t) {
-    wui_tk_ui_event ev = wui_tk_ui_event_pointer((wui_tk_pointer_event){
-        .kind = WUI_TK_POINTER_MOTION,
-        .pos = wui_tk_vec2i_make(x, y),
-    }, t);
-    return wui_tk_surface_dispatch(surface, &ev);
+    return ui_test_motion(surface, x, y, t);
 }
 
 static bool dispatch_leave(wui_tk_surface *surface, uint64_t t) {
-    wui_tk_ui_event ev = wui_tk_ui_event_pointer((wui_tk_pointer_event){
-        .kind = WUI_TK_POINTER_LEAVE,
-    }, t);
-    return wui_tk_surface_dispatch(surface, &ev);
+    return ui_test_leave(surface, t);
 }
 
 static bool scene_has_color(const wui_tk_scene *scene, uint32_t argb) {
-    for (uint32_t i = 0u; i < scene->op_count; i++) {
-        if (wui_tk_color_to_argb32(scene->ops[i].color0) == argb) {
-            return true;
-        }
+    return ui_test_scene_has_color(scene, argb);
+}
+
+static void reset_frames(wui_tk_surface *surface, host_counter *host) {
+    (void)wui_tk_surface_take_frame_request(surface);
+    host->frame_requests = 0u;
+}
+
+static void assert_steady_motion(
+    wui_tk_surface *surface,
+    host_counter *host,
+    int32_t x,
+    int32_t y,
+    int32_t x_span,
+    uint64_t t0,
+    int count) {
+    reset_frames(surface, host);
+    for (int i = 0; i < count; i++) {
+        assert(!dispatch_motion(surface, x + (x_span ? (i % x_span) : 0), y, t0 + (uint64_t)i));
     }
-    return false;
+    assert(host->frame_requests == 0u);
+    assert(!wui_tk_surface_frame_pending(surface));
+}
+
+static void init_passive_box(
+    wui_tk_box *box, const char *cls, const char *id, int32_t w, int32_t h) {
+    wui_tk_box_init(box);
+    if (id) {
+        assert(wui_tk_widget_set_style_identity(&box->widget, cls, id, NULL) == WUI_TK_OK);
+    } else if (cls) {
+        assert(wui_tk_widget_set_class(&box->widget, cls) == WUI_TK_OK);
+    }
+    wui_tk_widget_set_event_handler(&box->widget, quiet_event, NULL);
+    if (w > 0 || h > 0) {
+        wui_tk_widget_set_fixed_size(&box->widget, wui_tk_vec2i_make(w, h));
+    }
 }
 
 /* Moving 20x across plain label text, stretched trailing label space, between
@@ -261,13 +285,7 @@ static void secondary_widgets_motion_leave_hygiene_test(void) {
         assert(!dispatch_motion(&surface, slider.widget.bounds.x + 20, sy, 70u));
         assert(wui_tk_surface_frame_pending(&surface));
         assert(wui_tk_color_to_argb32(slider.widget.style.border_color) == 0xFFFF8800u);
-        (void)wui_tk_surface_take_frame_request(&surface);
-        host.frame_requests = 0u;
-        for (int i = 0; i < 20; i++) {
-            assert(!dispatch_motion(&surface, slider.widget.bounds.x + 22 + i, sy, (uint64_t)(80 + i)));
-        }
-        assert(host.frame_requests == 0u);
-        assert(!wui_tk_surface_frame_pending(&surface));
+        assert_steady_motion(&surface, &host, slider.widget.bounds.x + 22, sy, 20, 80u, 20);
 
         wui_tk_surface_destroy(&surface);
         wui_tk_widget_destroy(&root.widget);
@@ -294,19 +312,13 @@ static void secondary_widgets_motion_leave_hygiene_test(void) {
 
         /* Enter tab 0 once (requests frame for hover state), then move 20x within it. */
         assert(!dispatch_motion(&surface, tab.x + 4, ty, 1u));
-        assert(wui_tk_surface_take_frame_request(&surface));
-        host.frame_requests = 0u;
-
-        for (int i = 0; i < 20; i++) {
-            assert(!dispatch_motion(&surface, tab.x + 4 + (i % 12), ty, (uint64_t)(10 + i)));
-        }
-        assert(host.frame_requests == 0u);
-        assert(!wui_tk_surface_frame_pending(&surface));
+        assert(wui_tk_surface_frame_pending(&surface));
+        assert_steady_motion(&surface, &host, tab.x + 4, ty, 12, 10u, 20);
 
         /* Leave clears hover once; subsequent LEAVE is a no-op with 0 frames. */
         assert(!dispatch_leave(&surface, 40u));
-        assert(wui_tk_surface_take_frame_request(&surface));
-        host.frame_requests = 0u;
+        assert(wui_tk_surface_frame_pending(&surface));
+        reset_frames(&surface, &host);
         assert(!dispatch_leave(&surface, 41u));
         assert(host.frame_requests == 0u);
         assert(!wui_tk_surface_frame_pending(&surface));
@@ -344,21 +356,12 @@ static void secondary_widgets_motion_leave_hygiene_test(void) {
 
         /* First hover onto row 0 requests a frame; 20x moves inside row 0 request 0. */
         assert(!dispatch_motion(&surface, center.x, center.y, 1u));
-        assert(wui_tk_surface_take_frame_request(&surface));
-        host.frame_requests = 0u;
-        for (int i = 0; i < 20; i++) {
-            assert(!dispatch_motion(&surface, center.x + (i % 8) - 4, center.y, (uint64_t)(10 + i)));
-        }
-        assert(host.frame_requests == 0u);
-        assert(!wui_tk_surface_frame_pending(&surface));
+        assert(wui_tk_surface_frame_pending(&surface));
+        assert_steady_motion(&surface, &host, center.x - 4, center.y, 8, 10u, 20);
 
         /* Move onto modal layer outside the menu popup, clear hover once, then 20x motion + LEAVE. */
         assert(!dispatch_motion(&surface, 300, 220, 40u));
-        (void)wui_tk_surface_take_frame_request(&surface);
-        host.frame_requests = 0u;
-        for (int i = 0; i < 20; i++) {
-            assert(!dispatch_motion(&surface, 290 + (i % 10), 220, (uint64_t)(50 + i)));
-        }
+        assert_steady_motion(&surface, &host, 290, 220, 10, 50u, 20);
         assert(!dispatch_leave(&surface, 80u));
         assert(host.frame_requests == 0u);
         assert(!wui_tk_surface_frame_pending(&surface));
@@ -431,18 +434,13 @@ static void secondary_widgets_motion_leave_hygiene_test(void) {
         assert(!wui_tk_rect2i_is_empty(r0));
         wui_tk_vec2i c0 = wui_tk_rect2i_center(r0);
         assert(!dispatch_motion(&surface, c0.x, c0.y, 2u));
-        assert(wui_tk_surface_take_frame_request(&surface));
-        host.frame_requests = 0u;
-        for (int i = 0; i < 20; i++) {
-            assert(!dispatch_motion(&surface, c0.x + (i % 10) - 5, c0.y, (uint64_t)(10 + i)));
-        }
-        assert(host.frame_requests == 0u);
-        assert(!wui_tk_surface_frame_pending(&surface));
+        assert(wui_tk_surface_frame_pending(&surface));
+        assert_steady_motion(&surface, &host, c0.x - 5, c0.y, 10, 10u, 20);
 
         /* Leave clears hovered row once; repeated LEAVE produces 0 frames. */
         assert(!dispatch_leave(&surface, 40u));
-        assert(wui_tk_surface_take_frame_request(&surface));
-        host.frame_requests = 0u;
+        assert(wui_tk_surface_frame_pending(&surface));
+        reset_frames(&surface, &host);
         assert(!dispatch_leave(&surface, 41u));
         assert(host.frame_requests == 0u);
         assert(!wui_tk_surface_frame_pending(&surface));
@@ -497,41 +495,27 @@ static void interactive_hover_and_style_pruning_test(void) {
     assert(wui_tk_label_set_link(&sel_link, "https://example.org/sel") == WUI_TK_OK);
     wui_tk_label_set_selectable(&sel_link, true);
 
-    wui_tk_box tile = {0};
-    wui_tk_box_init(&tile);
-    assert(wui_tk_widget_set_class(&tile.widget, "demo-tile") == WUI_TK_OK);
-    wui_tk_widget_set_event_handler(&tile.widget, quiet_event, NULL);
-    wui_tk_widget_set_fixed_size(&tile.widget, wui_tk_vec2i_make(120, 24));
-
-    wui_tk_box anim_tile = {0};
-    wui_tk_box_init(&anim_tile);
-    assert(wui_tk_widget_set_class(&anim_tile.widget, "anim-tile") == WUI_TK_OK);
-    wui_tk_widget_set_event_handler(&anim_tile.widget, quiet_event, NULL);
-    wui_tk_widget_set_fixed_size(&anim_tile.widget, wui_tk_vec2i_make(120, 24));
+    wui_tk_box tile = {0}, anim_tile = {0};
+    init_passive_box(&tile, "demo-tile", NULL, 120, 24);
+    init_passive_box(&anim_tile, "anim-tile", NULL, 120, 24);
 
     /* Parent with non-inherited hover bg and bystander child. */
     wui_tk_box card_bg = {0};
-    wui_tk_box_init(&card_bg);
-    assert(wui_tk_widget_set_class(&card_bg.widget, "card-bg") == WUI_TK_OK);
-    wui_tk_widget_set_event_handler(&card_bg.widget, quiet_event, NULL);
+    init_passive_box(&card_bg, "card-bg", NULL, 0, 0);
     style_probe bg_child = {0};
     wui_tk_widget_init(&bg_child.widget, &STYLE_PROBE_OPS, &bg_child);
     assert(wui_tk_widget_add_child(&card_bg.widget, &bg_child.widget));
 
     /* Parent with inherited hover color and child. */
     wui_tk_box card_color = {0};
-    wui_tk_box_init(&card_color);
-    assert(wui_tk_widget_set_class(&card_color.widget, "card-color") == WUI_TK_OK);
-    wui_tk_widget_set_event_handler(&card_color.widget, quiet_event, NULL);
+    init_passive_box(&card_color, "card-color", NULL, 0, 0);
     style_probe color_child = {0};
     wui_tk_widget_init(&color_child.widget, &STYLE_PROBE_OPS, &color_child);
     assert(wui_tk_widget_add_child(&card_color.widget, &color_child.widget));
 
     /* Parent with inherited hover opacity and child. */
     wui_tk_box card_fade = {0};
-    wui_tk_box_init(&card_fade);
-    assert(wui_tk_widget_set_class(&card_fade.widget, "card-fade") == WUI_TK_OK);
-    wui_tk_widget_set_event_handler(&card_fade.widget, quiet_event, NULL);
+    init_passive_box(&card_fade, "card-fade", NULL, 0, 0);
     style_probe fade_child = {0};
     wui_tk_widget_init(&fade_child.widget, &STYLE_PROBE_OPS, &fade_child);
     assert(wui_tk_widget_add_child(&card_fade.widget, &fade_child.widget));
@@ -543,17 +527,9 @@ static void interactive_hover_and_style_pruning_test(void) {
     wui_tk_widget_set_event_handler(&noop.widget, quiet_event, NULL);
 
     /* Compound class (.a.b:hover with reversed token order) and #id:hover. */
-    wui_tk_box compound = {0};
-    wui_tk_box_init(&compound);
-    assert(wui_tk_widget_set_class(&compound.widget, "b a") == WUI_TK_OK);
-    wui_tk_widget_set_event_handler(&compound.widget, quiet_event, NULL);
-    wui_tk_widget_set_fixed_size(&compound.widget, wui_tk_vec2i_make(80, 16));
-
-    wui_tk_box id_box = {0};
-    wui_tk_box_init(&id_box);
-    assert(wui_tk_widget_set_style_identity(&id_box.widget, NULL, "only-id", NULL) == WUI_TK_OK);
-    wui_tk_widget_set_event_handler(&id_box.widget, quiet_event, NULL);
-    wui_tk_widget_set_fixed_size(&id_box.widget, wui_tk_vec2i_make(80, 16));
+    wui_tk_box compound = {0}, id_box = {0};
+    init_passive_box(&compound, "b a", NULL, 80, 16);
+    init_passive_box(&id_box, NULL, "only-id", 80, 16);
 
     style_probe bystander = {0};
     wui_tk_widget_init(&bystander.widget, &STYLE_PROBE_OPS, &bystander);
@@ -587,18 +563,12 @@ static void interactive_hover_and_style_pruning_test(void) {
     assert(wui_tk_surface_frame_pending(&surface));
     assert(!wui_tk_color_eq(btn.widget.style.bg_color, btn_base));
     assert(bystander.style_changes == 0u);
-    (void)wui_tk_surface_take_frame_request(&surface);
-    host.frame_requests = 0u;
-    for (int i = 0; i < 20; i++) {
-        assert(!dispatch_motion(&surface, btn_pt.x + (i % 6) - 3, btn_pt.y, (uint64_t)(10 + i)));
-    }
-    assert(host.frame_requests == 0u);
+    assert_steady_motion(&surface, &host, btn_pt.x - 3, btn_pt.y, 6, 10u, 20);
     assert(!dispatch_leave(&surface, 40u));
     assert(wui_tk_surface_frame_pending(&surface));
     assert(wui_tk_color_eq(btn.widget.style.bg_color, btn_base));
     assert(bystander.style_changes == 0u);
-    (void)wui_tk_surface_take_frame_request(&surface);
-    host.frame_requests = 0u;
+    reset_frames(&surface, &host);
 
     /* 2. Link-only label (!selectable && link): hover text hits; trailing space misses. */
     int32_t link_y = link.widget.bounds.y + link.widget.bounds.height / 2;
@@ -608,22 +578,12 @@ static void interactive_hover_and_style_pruning_test(void) {
     wui_tk_scene scene = {0};
     assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
     assert(scene_has_color(&scene, 0xFF0044FFu));
-    (void)wui_tk_surface_take_frame_request(&surface);
-    host.frame_requests = 0u;
-    for (int i = 0; i < 20; i++) {
-        assert(!dispatch_motion(&surface, link.widget.bounds.x + 4 + (i % 12), link_y, (uint64_t)(60 + i)));
-    }
-    assert(host.frame_requests == 0u);
+    assert_steady_motion(&surface, &host, link.widget.bounds.x + 4, link_y, 12, 60u, 20);
     assert(!dispatch_motion(&surface, link.widget.bounds.x + link.widget.bounds.width - 10, link_y, 90u));
     assert(wui_tk_surface_frame_pending(&surface));
     assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
     assert(scene_has_color(&scene, 0xFF00CC00u));
-    (void)wui_tk_surface_take_frame_request(&surface);
-    host.frame_requests = 0u;
-    for (int i = 0; i < 20; i++) {
-        assert(!dispatch_motion(&surface, link.widget.bounds.x + link.widget.bounds.width - 10 - (i % 10), link_y, (uint64_t)(100 + i)));
-    }
-    assert(host.frame_requests == 0u);
+    assert_steady_motion(&surface, &host, link.widget.bounds.x + link.widget.bounds.width - 20, link_y, 10, 100u, 20);
 
     /* 3. Selectable + link label: trailing space gives TEXT cursor with 0 frames;
      * text glyphs flip link_hovered and render hover link color once. */
@@ -638,19 +598,13 @@ static void interactive_hover_and_style_pruning_test(void) {
     assert(wui_tk_surface_frame_pending(&surface));
     assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
     assert(scene_has_color(&scene, 0xFF0044FFu));
-    (void)wui_tk_surface_take_frame_request(&surface);
-    host.frame_requests = 0u;
-    for (int i = 0; i < 20; i++) {
-        assert(!dispatch_motion(&surface, sel_link.widget.bounds.x + 4 + (i % 20), sel_y, (uint64_t)(140 + i)));
-    }
-    assert(host.frame_requests == 0u);
+    assert_steady_motion(&surface, &host, sel_link.widget.bounds.x + 4, sel_y, 20, 140u, 20);
     assert(!dispatch_motion(&surface, sel_trail_x, sel_y, 170u));
     assert(wui_tk_surface_cursor(&surface) == WUI_TK_CURSOR_TEXT_INPUT);
     assert(wui_tk_surface_frame_pending(&surface));
     assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
     assert(scene_has_color(&scene, 0xFF00CC00u));
-    (void)wui_tk_surface_take_frame_request(&surface);
-    host.frame_requests = 0u;
+    reset_frames(&surface, &host);
     assert(!dispatch_leave(&surface, 175u));
     assert(host.frame_requests == 0u);
 
@@ -660,17 +614,11 @@ static void interactive_hover_and_style_pruning_test(void) {
     assert(wui_tk_surface_frame_pending(&surface));
     assert(wui_tk_color_to_argb32(tile.widget.style.bg_color) == 0xFF405060u);
     assert(bystander.style_changes == 0u);
-    (void)wui_tk_surface_take_frame_request(&surface);
-    host.frame_requests = 0u;
-    for (int i = 0; i < 20; i++) {
-        assert(!dispatch_motion(&surface, tile_pt.x + (i % 6) - 3, tile_pt.y, (uint64_t)(190 + i)));
-    }
-    assert(host.frame_requests == 0u);
+    assert_steady_motion(&surface, &host, tile_pt.x - 3, tile_pt.y, 6, 190u, 20);
     assert(!dispatch_leave(&surface, 220u));
     assert(wui_tk_surface_frame_pending(&surface));
     assert(wui_tk_color_to_argb32(tile.widget.style.bg_color) == 0xFF202020u);
-    (void)wui_tk_surface_take_frame_request(&surface);
-    host.frame_requests = 0u;
+    reset_frames(&surface, &host);
 
     /* 5. CSS transition-duration starts smoothly on tick after immediate hover sync. */
     wui_tk_vec2i anim_pt = wui_tk_rect2i_center(anim_tile.widget.bounds);
@@ -765,14 +713,30 @@ static bool free_on_focus_out(
     return false;
 }
 
+static wui_tk_box *new_victim_box(
+    wui_tk_widget *parent, bool focusable, wui_tk_event_fn handler, self_free_probe *probe) {
+    wui_tk_box *victim = calloc(1u, sizeof(*victim));
+    assert(victim);
+    wui_tk_box_init(victim);
+    assert(!victim->widget.impl.owns_storage);
+    if (focusable) {
+        wui_tk_widget_set_focusable(&victim->widget, true);
+    }
+    wui_tk_widget_set_fixed_size(&victim->widget, wui_tk_vec2i_make(80, 24));
+    probe->victim = victim;
+    wui_tk_widget_set_event_handler(&victim->widget, handler, probe);
+    assert(wui_tk_widget_add_child(parent, &victim->widget));
+    return victim;
+}
+
 /* Caller-owned widgets freed inside LEAVE or FOCUS_OUT must not trigger UAF,
  * and removing a hovered child must clear :hover on its surviving parent. */
 static void caller_owned_self_free_and_child_removal_test(void) {
     wui_tk_css_sheet sheet = {0};
-    assert(wui_tk_css_parse(&sheet, WUI_TK_LIT(
+    ui_test_parse_css(&sheet,
         ".hover-parent { background: #101010; }"
         ".hover-parent:hover { background: #204060; }"
-        ".hover-parent:focus { border-color: #306090; }")) == WUI_TK_OK);
+        ".hover-parent:focus { border-color: #306090; }");
 
     wui_tk_box root = {0};
     wui_tk_box_init(&root);
@@ -785,14 +749,8 @@ static void caller_owned_self_free_and_child_removal_test(void) {
     assert(wui_tk_widget_add_child(&root.widget, &parent.widget));
 
     /* 1. Caller-owned widget freed inside POINTER_LEAVE during dispatch_pointer(). */
-    wui_tk_box *leave_victim = calloc(1u, sizeof(*leave_victim));
-    assert(leave_victim);
-    wui_tk_box_init(leave_victim);
-    assert(!leave_victim->widget.impl.owns_storage);
-    wui_tk_widget_set_fixed_size(&leave_victim->widget, wui_tk_vec2i_make(80, 24));
-    self_free_probe leave_probe = { .victim = leave_victim };
-    wui_tk_widget_set_event_handler(&leave_victim->widget, free_on_leave, &leave_probe);
-    assert(wui_tk_widget_add_child(&parent.widget, &leave_victim->widget));
+    self_free_probe leave_probe = {0};
+    wui_tk_box *leave_victim = new_victim_box(&parent.widget, false, free_on_leave, &leave_probe);
 
     host_counter host = {0};
     wui_tk_surface surface = {0};
@@ -810,15 +768,8 @@ static void caller_owned_self_free_and_child_removal_test(void) {
     assert(wui_tk_color_to_argb32(parent.widget.style.bg_color) == 0xFF101010u);
 
     /* 2. Caller-owned focusable widget freed inside FOCUS_OUT during wui_tk_surface_focus(). */
-    wui_tk_box *focus_victim = calloc(1u, sizeof(*focus_victim));
-    assert(focus_victim);
-    wui_tk_box_init(focus_victim);
-    assert(!focus_victim->widget.impl.owns_storage);
-    wui_tk_widget_set_focusable(&focus_victim->widget, true);
-    wui_tk_widget_set_fixed_size(&focus_victim->widget, wui_tk_vec2i_make(80, 24));
-    self_free_probe focus_probe = { .victim = focus_victim };
-    wui_tk_widget_set_event_handler(&focus_victim->widget, free_on_focus_out, &focus_probe);
-    assert(wui_tk_widget_add_child(&parent.widget, &focus_victim->widget));
+    self_free_probe focus_probe = {0};
+    wui_tk_box *focus_victim = new_victim_box(&parent.widget, true, free_on_focus_out, &focus_probe);
     wui_tk_surface_prepare(&surface);
 
     wui_tk_surface_focus(&surface, &focus_victim->widget);
@@ -828,13 +779,8 @@ static void caller_owned_self_free_and_child_removal_test(void) {
     assert((wui_tk_widget_style_pseudo(&parent.widget) & WUI_TK_CSS_PSEUDO_FOCUS) == 0u);
 
     /* 3. Caller-owned hovered widget freed inside LEAVE triggered by wui_tk_surface_forget(). */
-    wui_tk_box *forget_victim = calloc(1u, sizeof(*forget_victim));
-    assert(forget_victim);
-    wui_tk_box_init(forget_victim);
-    wui_tk_widget_set_fixed_size(&forget_victim->widget, wui_tk_vec2i_make(80, 24));
-    self_free_probe forget_probe = { .victim = forget_victim };
-    wui_tk_widget_set_event_handler(&forget_victim->widget, free_on_leave, &forget_probe);
-    assert(wui_tk_widget_add_child(&parent.widget, &forget_victim->widget));
+    self_free_probe forget_probe = {0};
+    wui_tk_box *forget_victim = new_victim_box(&parent.widget, false, free_on_leave, &forget_probe);
     wui_tk_surface_prepare(&surface);
 
     pt = wui_tk_rect2i_center(forget_victim->widget.bounds);
@@ -1054,13 +1000,7 @@ static void menu_submenu_reopen_after_keyboard_close_test(void) {
     assert(dl2 > t_rearm);
 
     /* Steady motion while already armed produces 0 extra frame requests. */
-    (void)wui_tk_surface_take_frame_request(&surface);
-    host.frame_requests = 0u;
-    for (int i = 0; i < 10; i++) {
-        assert(!dispatch_motion(&surface, c.x + (i % 4), c.y, t_rearm + 1u + (uint64_t)i));
-    }
-    assert(host.frame_requests == 0u);
-    assert(!wui_tk_surface_frame_pending(&surface));
+    assert_steady_motion(&surface, &host, c.x, c.y, 4, t_rearm + 1u, 10);
 
     /* Advancing to dl2 refreshes the debounced deadline; advancing to that
      * deadline re-opens the submenu. */

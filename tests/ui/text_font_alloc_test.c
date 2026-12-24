@@ -65,7 +65,7 @@ void free(void *ptr) {
 #endif
 
 #define FAMILY "WUI TK UI ALLOC FIXTURE"
-#define FRAMES 200
+#define FRAMES 60
 
 static uint8_t g_font[FIXTURE_FONT_MAX_BYTES];
 

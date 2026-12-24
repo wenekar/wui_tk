@@ -4,6 +4,24 @@
 #include <locale.h>
 #include "../../src/platform/x11/window.c"
 
+static struct paste_request *add_paste_request(struct x11_display *d, struct x11_surface *s,
+                                               uint64_t id, bool with_timer)
+{
+    struct paste_request *r = calloc(1, sizeof(*r));
+    assert(r);
+    r->display = d;
+    r->window = XCreateSimpleWindow(d->native, DefaultRootWindow(d->native), 0, 0, 1, 1, 0, 0, 0);
+    r->target = s;
+    r->id = id;
+    if (with_timer) {
+        r->timeout = yasl_loop_add_timer(d->loop, PASTE_TIMEOUT_NS, paste_timeout, r);
+        assert(r->timeout);
+    }
+    r->next = d->pastes;
+    d->pastes = r;
+    return r;
+}
+
 static void check_selection_encoding(struct x11_display *d, struct x11_surface *s)
 {
     struct yasl_private_event queued;
@@ -55,18 +73,7 @@ static void check_selection_encoding(struct x11_display *d, struct x11_surface *
         {d->utf8, "\xff", 1, 8, NULL, YASL_PRIVATE_TRANSFER_FAILED},
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
-        struct paste_request *pending = calloc(1, sizeof(*pending));
-        assert(pending);
-        pending->display = d;
-        pending->window = XCreateSimpleWindow(d->native, DefaultRootWindow(d->native),
-            0, 0, 1, 1, 0, 0, 0);
-        pending->target = s;
-        pending->id = (uint64_t)i + 1;
-        pending->timeout = yasl_loop_add_timer(d->loop, PASTE_TIMEOUT_NS,
-                paste_timeout, pending);
-        assert(pending->timeout);
-        pending->next = d->pastes;
-        d->pastes = pending;
+        struct paste_request *pending = add_paste_request(d, s, (uint64_t)i + 1, true);
         XChangeProperty(d->native, pending->window, property, cases[i].type,
             cases[i].format, PropModeReplace, cases[i].bytes, (int)cases[i].len);
         XSelectionEvent reply = {.requestor = pending->window, .property = property};
@@ -83,16 +90,7 @@ static void check_selection_encoding(struct x11_display *d, struct x11_surface *
     }
 
     /* INCR: the owner announces a size, then writes chunks until an empty one. */
-    struct paste_request *incr = calloc(1, sizeof(*incr));
-    assert(incr);
-    incr->display = d;
-    incr->window = XCreateSimpleWindow(d->native, DefaultRootWindow(d->native), 0, 0, 1, 1, 0, 0, 0);
-    incr->target = s;
-    incr->id = 9;
-    incr->timeout = yasl_loop_add_timer(d->loop, PASTE_TIMEOUT_NS, paste_timeout, incr);
-    assert(incr->timeout);
-    incr->next = d->pastes;
-    d->pastes = incr;
+    struct paste_request *incr = add_paste_request(d, s, 9, true);
     unsigned long incr_bytes = 5;
     XChangeProperty(d->native, incr->window, d->paste_property, d->incr, 32, PropModeReplace,
         (const unsigned char *)&incr_bytes, 1);
@@ -110,15 +108,8 @@ static void check_selection_encoding(struct x11_display *d, struct x11_surface *
     assert(event.type == YASL_PRIVATE_EVENT_PASTE && event.paste.request_id == 9 &&
            event.paste.status == YASL_PRIVATE_TRANSFER_OK && !strcmp(event.paste.data, "incr\xc3\xa9"));
 
-    struct paste_request *rejected = calloc(1, sizeof(*rejected));
-    assert(rejected);
-    rejected->window = XCreateSimpleWindow(d->native, DefaultRootWindow(d->native),
-        0, 0, 1, 1, 0, 0, 0);
-    rejected->target = s;
+    struct paste_request *rejected = add_paste_request(d, s, 99, false);
     rejected->selection = d->clipboard;
-    rejected->id = 99;
-    rejected->next = d->pastes;
-    d->pastes = rejected;
     XSelectionEvent no_property = {.requestor = rejected->window, .property = None};
     selection_notify(d, &no_property);
     assert(yasl_private_display_poll_event(&d->base, &event));
@@ -221,16 +212,6 @@ static void check_request_completion(struct x11_display *d, struct x11_surface *
     XSync(d->native, False);
 }
 
-static struct yasl_private_event next_composition(struct yasl_private_display *display)
-{
-    struct yasl_private_event event;
-    for (int i = 0; i < 256 && yasl_private_display_poll_event(display, &event); i++)
-        if (event.type == YASL_PRIVATE_EVENT_COMPOSITION)
-            return event;
-    assert(!"expected composition snapshot was not queued");
-    return (struct yasl_private_event){0};
-}
-
 static void drain_display_events(struct yasl_private_display *display)
 {
     struct yasl_private_event event;
@@ -245,6 +226,11 @@ static struct yasl_private_event next_type(struct yasl_private_display *display,
         if (event.type == type) return event;
     assert(!"expected event type was not queued");
     return (struct yasl_private_event){0};
+}
+
+static struct yasl_private_event next_composition(struct yasl_private_display *display)
+{
+    return next_type(display, YASL_PRIVATE_EVENT_COMPOSITION);
 }
 
 static void key_press(struct x11_surface *s, unsigned code, unsigned state, bool release)

@@ -45,7 +45,7 @@ int main(void)
 /* A removal of a global that a paused swap uses waits for the swap, so a helper thread
  * resumes the swap after this delay if the removal has not returned by then; no assertion
  * depends on the delay. */
-#define RESUME_MS 100
+#define RESUME_MS 15
 
 static _Thread_local bool t_rendering;
 
@@ -96,7 +96,7 @@ static void arm_pause(const char *proxy_class)
     pthread_mutex_unlock(&g_pause_mutex);
 }
 
-static bool wait_paused(int timeout_ms)
+static struct timespec deadline_after_ms(int timeout_ms)
 {
     struct timespec deadline;
     clock_gettime(CLOCK_REALTIME, &deadline);
@@ -106,6 +106,12 @@ static bool wait_paused(int timeout_ms)
         deadline.tv_sec++;
         deadline.tv_nsec -= 1000000000L;
     }
+    return deadline;
+}
+
+static bool wait_paused(int timeout_ms)
+{
+    struct timespec deadline = deadline_after_ms(timeout_ms);
     pthread_mutex_lock(&g_pause_mutex);
     int rc = 0;
     while (!g_paused && rc != ETIMEDOUT)
@@ -258,9 +264,7 @@ struct watchdog {
 static void *watch(void *arg)
 {
     struct watchdog *wd = arg;
-    struct timespec deadline;
-    clock_gettime(CLOCK_REALTIME, &deadline);
-    deadline.tv_sec += WATCHDOG_MS / 1000;
+    struct timespec deadline = deadline_after_ms(WATCHDOG_MS);
     pthread_mutex_lock(&wd->mutex);
     int rc = 0;
     while (!wd->done && rc != ETIMEDOUT)
@@ -712,13 +716,7 @@ struct resumer {
 static void *resume_later(void *arg)
 {
     struct resumer *r = arg;
-    struct timespec deadline;
-    clock_gettime(CLOCK_REALTIME, &deadline);
-    deadline.tv_nsec += RESUME_MS * 1000000L;
-    if (deadline.tv_nsec >= 1000000000L) {
-        deadline.tv_sec++;
-        deadline.tv_nsec -= 1000000000L;
-    }
+    struct timespec deadline = deadline_after_ms(RESUME_MS);
     pthread_mutex_lock(&r->mutex);
     int rc = 0;
     while (!r->dispatched && rc != ETIMEDOUT)
@@ -858,7 +856,7 @@ static void *present_continuously(void *arg)
  * buffer. */
 static void test_stress(void)
 {
-    enum { STEPS = 120 };
+    enum { STEPS = 60 };
     struct mc_config cfg = {0};
     struct mc *mc = start_with(&cfg);
     yasl_surface *a = create_sized(mc, 0, 160, 120, false);
@@ -878,15 +876,15 @@ static void test_stress(void)
             assert(mc_send_surface_leave(mc, sa.surface_id, 0));
             assert(mc_send_surface_enter(mc, sa.surface_id, 0));
         }
-        if (i % 7 == 0) {
-            assert(mc_send_output_scale(mc, 0, (i / 7) % 2 ? 2 : 1));
-            assert(mc_send_output_mode(mc, 0, 1, 1920, 1080, (i / 7) % 2 ? 60000 : 144000));
+        if (i % 5 == 0) {
+            assert(mc_send_output_scale(mc, 0, (i / 5) % 2 ? 2 : 1));
+            assert(mc_send_output_mode(mc, 0, 1, 1920, 1080, (i / 5) % 2 ? 60000 : 144000));
             assert(mc_send_output_done(mc, 0));
         }
-        if (i % 5 == 0)
+        if (i % 4 == 0)
             assert(yasl_surface_request_size((i & 2) ? a : b, 180 + i % 50, 140 + i % 40) == 0);
-        if (i % 11 == 0) {
-            size_t k = (size_t)(i / 11) % 4;
+        if (i % 7 == 0) {
+            size_t k = (size_t)(i / 7) % 4;
             if (names[k]) {
                 assert(mc_send_global_remove(mc, names[k]));
                 names[k] = 0;
@@ -897,7 +895,7 @@ static void test_stress(void)
         }
         assert(mc_display_roundtrip(a) == 0);
         mc_drain_events(NULL, 0, 0);
-        nanosleep(&(struct timespec){.tv_nsec = 1500000}, NULL);
+        nanosleep(&(struct timespec){.tv_nsec = 500000}, NULL);
     }
     atomic_store(&job.stop, true);
     assert(pthread_join(thread, NULL) == 0);

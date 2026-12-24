@@ -10,6 +10,7 @@
 #include <errno.h>
 #include <poll.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -278,89 +279,76 @@ static bool read_method_call(int fd, struct parsed_call *out)
     return true;
 }
 
+static void buf_msg_begin(struct buf *b, uint8_t type, uint32_t serial, bool be)
+{
+    buf_u8(b, (uint8_t)(be ? 'B' : 'l'));
+    buf_u8(b, type);
+    buf_u8(b, 0u);
+    buf_u8(b, 1u);
+    buf_u32(b, 0u, be);
+    buf_u32(b, serial, be);
+    buf_u32(b, 0u, be);
+}
+
+static size_t buf_msg_body(struct buf *b, bool be)
+{
+    put_u32_at(b->data + 12, (uint32_t)(b->len - 16u), be);
+    buf_align(b, 8u);
+    return b->len;
+}
+
+static void buf_msg_send(int fd, struct buf *b, size_t body_start, bool be)
+{
+    put_u32_at(b->data + 4, (uint32_t)(b->len - body_start), be);
+    write_all(fd, b->data, b->len);
+    free(b->data);
+}
+
 static void send_reply_string(int fd, uint32_t reply_serial, uint32_t serial,
                               const char *str, bool be)
 {
     struct buf b = {0};
-    buf_u8(&b, (uint8_t)(be ? 'B' : 'l'));
-    buf_u8(&b, 2u); /* METHOD_RETURN */
-    buf_u8(&b, 0u);
-    buf_u8(&b, 1u);
-    buf_u32(&b, 0u, be);
-    buf_u32(&b, serial, be);
-    buf_u32(&b, 0u, be);
+    buf_msg_begin(&b, 2u, serial, be);
     buf_hdr_u32(&b, 5u, reply_serial, be);
     buf_hdr_sig(&b, "s");
-    put_u32_at(b.data + 12, (uint32_t)(b.len - 16u), be);
-    buf_align(&b, 8u);
-    size_t body_start = b.len;
+    size_t body_start = buf_msg_body(&b, be);
     buf_str(&b, str, be);
-    put_u32_at(b.data + 4, (uint32_t)(b.len - body_start), be);
-    write_all(fd, b.data, b.len);
-    free(b.data);
+    buf_msg_send(fd, &b, body_start, be);
 }
 
 static void send_reply_empty(int fd, uint32_t reply_serial, uint32_t serial)
 {
     struct buf b = {0};
-    buf_u8(&b, (uint8_t)'l');
-    buf_u8(&b, 2u);
-    buf_u8(&b, 0u);
-    buf_u8(&b, 1u);
-    buf_u32(&b, 0u, false);
-    buf_u32(&b, serial, false);
-    buf_u32(&b, 0u, false);
+    buf_msg_begin(&b, 2u, serial, false);
     buf_hdr_u32(&b, 5u, reply_serial, false);
-    put_u32_at(b.data + 12, (uint32_t)(b.len - 16u), false);
-    buf_align(&b, 8u);
-    write_all(fd, b.data, b.len);
-    free(b.data);
+    size_t body_start = buf_msg_body(&b, false);
+    buf_msg_send(fd, &b, body_start, false);
 }
 
 static void send_reply_variant_bool(int fd, uint32_t reply_serial,
                                     uint32_t serial, bool value, bool be)
 {
     struct buf b = {0};
-    buf_u8(&b, (uint8_t)(be ? 'B' : 'l'));
-    buf_u8(&b, 2u);
-    buf_u8(&b, 0u);
-    buf_u8(&b, 1u);
-    buf_u32(&b, 0u, be);
-    buf_u32(&b, serial, be);
-    buf_u32(&b, 0u, be);
+    buf_msg_begin(&b, 2u, serial, be);
     buf_hdr_u32(&b, 5u, reply_serial, be);
     buf_hdr_sig(&b, "v");
-    put_u32_at(b.data + 12, (uint32_t)(b.len - 16u), be);
-    buf_align(&b, 8u);
-    size_t body_start = b.len;
+    size_t body_start = buf_msg_body(&b, be);
     buf_sig(&b, "b");
     buf_u32(&b, value ? 1u : 0u, be);
-    put_u32_at(b.data + 4, (uint32_t)(b.len - body_start), be);
-    write_all(fd, b.data, b.len);
-    free(b.data);
+    buf_msg_send(fd, &b, body_start, be);
 }
 
 static void send_reply_error(int fd, uint32_t reply_serial, uint32_t serial,
                              const char *err_name, const char *err_msg)
 {
     struct buf b = {0};
-    buf_u8(&b, (uint8_t)'l');
-    buf_u8(&b, 3u); /* ERROR */
-    buf_u8(&b, 0u);
-    buf_u8(&b, 1u);
-    buf_u32(&b, 0u, false);
-    buf_u32(&b, serial, false);
-    buf_u32(&b, 0u, false);
+    buf_msg_begin(&b, 3u, serial, false);
     buf_hdr_str(&b, 4u, 's', err_name, false);
     buf_hdr_u32(&b, 5u, reply_serial, false);
     buf_hdr_sig(&b, "s");
-    put_u32_at(b.data + 12, (uint32_t)(b.len - 16u), false);
-    buf_align(&b, 8u);
-    size_t body_start = b.len;
+    size_t body_start = buf_msg_body(&b, false);
     buf_str(&b, err_msg, false);
-    put_u32_at(b.data + 4, (uint32_t)(b.len - body_start), false);
-    write_all(fd, b.data, b.len);
-    free(b.data);
+    buf_msg_send(fd, &b, body_start, false);
 }
 
 /* Sends PropertiesChanged with non-boolean variant entries before
@@ -370,20 +358,12 @@ static void send_props_changed_rich(int fd, uint32_t serial,
                                     bool be)
 {
     struct buf b = {0};
-    buf_u8(&b, (uint8_t)(be ? 'B' : 'l'));
-    buf_u8(&b, 4u); /* SIGNAL */
-    buf_u8(&b, 0u);
-    buf_u8(&b, 1u);
-    buf_u32(&b, 0u, be);
-    buf_u32(&b, serial, be);
-    buf_u32(&b, 0u, be);
+    buf_msg_begin(&b, 4u, serial, be);
     buf_hdr_str(&b, 1u, 'o', "/org/a11y/bus", be);
     buf_hdr_str(&b, 2u, 's', "org.freedesktop.DBus.Properties", be);
     buf_hdr_str(&b, 3u, 's', "PropertiesChanged", be);
     buf_hdr_sig(&b, "sa{sv}as");
-    put_u32_at(b.data + 12, (uint32_t)(b.len - 16u), be);
-    buf_align(&b, 8u);
-    size_t body_start = b.len;
+    size_t body_start = buf_msg_body(&b, be);
 
     buf_str(&b, "org.a11y.Status", be);
 
@@ -440,9 +420,7 @@ static void send_props_changed_rich(int fd, uint32_t serial,
     /* invalidated_properties: empty as */
     buf_u32(&b, 0u, be);
 
-    put_u32_at(b.data + 4, (uint32_t)(b.len - body_start), be);
-    write_all(fd, b.data, b.len);
-    free(b.data);
+    buf_msg_send(fd, &b, body_start, be);
 }
 
 /* -------------------------------------------------------------------------
@@ -498,6 +476,7 @@ struct mock_server {
     int ctrl_pipe[2];
     enum mock_mode mode;
     pthread_t thread;
+    _Atomic bool initial_done;
     bool accepted_any;
     bool saw_hello;
     bool saw_add_match;
@@ -645,6 +624,7 @@ static void *mock_server_main(void *arg)
             }
         }
     }
+    atomic_store(&s->initial_done, true);
 
     /* Drive phase commands from the main thread while also rejecting any extra
      * connections from accesskit_unix's background zbus thread immediately so
@@ -693,6 +673,7 @@ static void mock_server_start(struct mock_server *s, const char *abs_name,
                               enum mock_mode mode)
 {
     memset(s, 0, sizeof(*s));
+    atomic_init(&s->initial_done, false);
     s->mode = mode;
     s->listen_fd = make_abstract_listener(abs_name);
     assert(pipe(s->ctrl_pipe) == 0);
@@ -732,20 +713,56 @@ static void test_action_sink(void *userdata,
 
 static void pump_loop_ms(yasl_loop *loop, int total_ms)
 {
-    for (int elapsed = 0; elapsed < total_ms; elapsed += 10)
-        yasl_loop_step(loop, 10);
+    for (int elapsed = 0; elapsed < total_ms; elapsed += 5)
+        yasl_loop_step(loop, 5);
+}
+
+static void wait_initial_settled(yasl_loop *loop, struct mock_server *srv)
+{
+    for (int elapsed = 0; elapsed < 2000 && !atomic_load(&srv->initial_done); elapsed += 5)
+        yasl_loop_step(loop, 5);
+    assert(atomic_load(&srv->initial_done));
+    pump_loop_ms(loop, 15);
 }
 
 static bool wait_for_active(yasl_loop *loop,
                             wui_tk_accessibility_provider *provider,
                             bool want_active, int timeout_ms)
 {
-    for (int elapsed = 0; elapsed < timeout_ms; elapsed += 10) {
+    for (int elapsed = 0; elapsed < timeout_ms; elapsed += 5) {
         if (wui_tk_accessibility_provider_is_active(provider) == want_active)
             return true;
-        yasl_loop_step(loop, 10);
+        yasl_loop_step(loop, 5);
     }
     return wui_tk_accessibility_provider_is_active(provider) == want_active;
+}
+
+struct a11y_ctx {
+    struct mock_server srv;
+    yasl_loop *loop;
+    int dummy_surface;
+    struct sink_state sink;
+    wui_tk_accessibility_provider provider;
+};
+
+static void a11y_ctx_start(struct a11y_ctx *ctx, const char *abs_name,
+                           enum mock_mode mode)
+{
+    memset(ctx, 0, sizeof(*ctx));
+    mock_server_start(&ctx->srv, abs_name, mode);
+    ctx->loop = yasl_loop_create();
+    assert(ctx->loop != NULL);
+    wui_tk_yasl_accessibility_set_loop(ctx->loop);
+    assert(wui_tk_accessibility_provider_attach(
+        &ctx->provider, wui_tk_yasl_accessibility_provider_ops(),
+        &ctx->dummy_surface, test_action_sink, &ctx->sink));
+}
+
+static void a11y_ctx_stop(struct a11y_ctx *ctx)
+{
+    wui_tk_accessibility_provider_detach(&ctx->provider);
+    mock_server_stop(&ctx->srv);
+    assert(yasl_loop_destroy(ctx->loop) == 0);
 }
 
 static void test_env_disabled(unsigned long pid)
@@ -757,28 +774,13 @@ static void test_env_disabled(unsigned long pid)
     assert(setenv("DBUS_SESSION_BUS_ADDRESS", addr, 1) == 0);
     assert(setenv("WUI_TK_ACCESSIBILITY", "0", 1) == 0);
 
-    struct mock_server srv;
-    mock_server_start(&srv, abs_name, MOCK_MODE_EXPECT_NO_CONNECT);
-
-    yasl_loop *loop = yasl_loop_create();
-    assert(loop != NULL);
-    wui_tk_yasl_accessibility_set_loop(loop);
-
-    int dummy_surface = 0;
-    struct sink_state sink = {0};
-    wui_tk_accessibility_provider provider = {0};
-    assert(wui_tk_accessibility_provider_attach(
-        &provider, wui_tk_yasl_accessibility_provider_ops(),
-        &dummy_surface, test_action_sink, &sink));
-
-    pump_loop_ms(loop, 50);
-    assert(!wui_tk_accessibility_provider_is_active(&provider));
+    struct a11y_ctx ctx;
+    a11y_ctx_start(&ctx, abs_name, MOCK_MODE_EXPECT_NO_CONNECT);
+    pump_loop_ms(ctx.loop, 25);
+    assert(!wui_tk_accessibility_provider_is_active(&ctx.provider));
     assert_zero_unwanted_libs(false);
-
-    wui_tk_accessibility_provider_detach(&provider);
-    mock_server_stop(&srv);
-    assert(!srv.accepted_any);
-    assert(yasl_loop_destroy(loop) == 0);
+    a11y_ctx_stop(&ctx);
+    assert(!ctx.srv.accepted_any);
     unsetenv("WUI_TK_ACCESSIBILITY");
 }
 
@@ -795,30 +797,15 @@ static void test_error_replies_and_addr_fallback(unsigned long pid)
     assert(setenv("DBUS_SESSION_BUS_ADDRESS", addr, 1) == 0);
     unsetenv("WUI_TK_ACCESSIBILITY");
 
-    struct mock_server srv;
-    mock_server_start(&srv, abs_name, MOCK_MODE_ERROR_REPLIES);
-
-    yasl_loop *loop = yasl_loop_create();
-    assert(loop != NULL);
-    wui_tk_yasl_accessibility_set_loop(loop);
-
-    int dummy_surface = 0;
-    struct sink_state sink = {0};
-    wui_tk_accessibility_provider provider = {0};
-    assert(wui_tk_accessibility_provider_attach(
-        &provider, wui_tk_yasl_accessibility_provider_ops(),
-        &dummy_surface, test_action_sink, &sink));
-
-    pump_loop_ms(loop, 120);
-    assert(!wui_tk_accessibility_provider_is_active(&provider));
-    assert(sink.refresh_count == 0);
+    struct a11y_ctx ctx;
+    a11y_ctx_start(&ctx, abs_name, MOCK_MODE_ERROR_REPLIES);
+    wait_initial_settled(ctx.loop, &ctx.srv);
+    assert(!wui_tk_accessibility_provider_is_active(&ctx.provider));
+    assert(ctx.sink.refresh_count == 0);
     assert_zero_unwanted_libs(false);
-
-    wui_tk_accessibility_provider_detach(&provider);
-    mock_server_stop(&srv);
-    assert(srv.accepted_any && srv.saw_hello && srv.saw_add_match &&
-           srv.saw_get_enabled && srv.saw_get_screen_reader);
-    assert(yasl_loop_destroy(loop) == 0);
+    a11y_ctx_stop(&ctx);
+    assert(ctx.srv.accepted_any && ctx.srv.saw_hello && ctx.srv.saw_add_match &&
+           ctx.srv.saw_get_enabled && ctx.srv.saw_get_screen_reader);
 }
 
 #ifdef WUI_TK_TEST_ACCESSKIT_DLOPEN
@@ -833,28 +820,13 @@ static void test_missing_sidecar_fails_gracefully(unsigned long pid)
                   "/nonexistent/libaccesskit-c-0.23.so", 1) == 0);
     unsetenv("WUI_TK_ACCESSIBILITY");
 
-    struct mock_server srv;
-    mock_server_start(&srv, abs_name, MOCK_MODE_TRUE_IMMEDIATE);
-
-    yasl_loop *loop = yasl_loop_create();
-    assert(loop != NULL);
-    wui_tk_yasl_accessibility_set_loop(loop);
-
-    int dummy_surface = 0;
-    struct sink_state sink = {0};
-    wui_tk_accessibility_provider provider = {0};
-    assert(wui_tk_accessibility_provider_attach(
-        &provider, wui_tk_yasl_accessibility_provider_ops(),
-        &dummy_surface, test_action_sink, &sink));
-
-    pump_loop_ms(loop, 120);
-    assert(!wui_tk_accessibility_provider_is_active(&provider));
+    struct a11y_ctx ctx;
+    a11y_ctx_start(&ctx, abs_name, MOCK_MODE_TRUE_IMMEDIATE);
+    wait_initial_settled(ctx.loop, &ctx.srv);
+    assert(!wui_tk_accessibility_provider_is_active(&ctx.provider));
     assert_zero_unwanted_libs(false);
-
-    wui_tk_accessibility_provider_detach(&provider);
-    mock_server_stop(&srv);
-    assert(srv.saw_get_enabled);
-    assert(yasl_loop_destroy(loop) == 0);
+    a11y_ctx_stop(&ctx);
+    assert(ctx.srv.saw_get_enabled);
     unsetenv("WUI_TK_ACCESSKIT_LIB");
 }
 #endif
@@ -869,32 +841,21 @@ static void test_full_lazy_dlopen_lifecycle(unsigned long pid)
     unsetenv("WUI_TK_ACCESSKIT_LIB");
     unsetenv("WUI_TK_ACCESSIBILITY");
 
-    struct mock_server srv;
-    mock_server_start(&srv, abs_name, MOCK_MODE_FULL_LIFECYCLE);
-
-    yasl_loop *loop = yasl_loop_create();
-    assert(loop != NULL);
-    wui_tk_yasl_accessibility_set_loop(loop);
-
-    int dummy_surface = 0;
-    struct sink_state sink = {0};
-    wui_tk_accessibility_provider provider = {0};
-    assert(wui_tk_accessibility_provider_attach(
-        &provider, wui_tk_yasl_accessibility_provider_ops(),
-        &dummy_surface, test_action_sink, &sink));
+    struct a11y_ctx ctx;
+    a11y_ctx_start(&ctx, abs_name, MOCK_MODE_FULL_LIFECYCLE);
 
     /* Both IsEnabled and ScreenReaderEnabled returned false: stay inactive and
      * do not map libaccesskit-c, libdbus-1, or libsystemd. */
-    pump_loop_ms(loop, 120);
-    assert(!wui_tk_accessibility_provider_is_active(&provider));
-    assert(sink.refresh_count == 0);
+    wait_initial_settled(ctx.loop, &ctx.srv);
+    assert(!wui_tk_accessibility_provider_is_active(&ctx.provider));
+    assert(ctx.sink.refresh_count == 0);
     assert_zero_unwanted_libs(false);
 
     /* Send PropertiesChanged with extra non-boolean variants and
      * ScreenReaderEnabled=true: triggers lazy dlopen and activates adapter. */
-    mock_server_cmd(&srv, '1');
-    assert(wait_for_active(loop, &provider, true, 3000));
-    assert(sink.refresh_count >= 1);
+    mock_server_cmd(&ctx.srv, '1');
+    assert(wait_for_active(ctx.loop, &ctx.provider, true, 3000));
+    assert(ctx.sink.refresh_count >= 1);
     assert_zero_unwanted_libs(true);
 
     /* Publish a snapshot through the dynamically loaded AccessKit API. */
@@ -919,18 +880,16 @@ static void test_full_lazy_dlopen_lifecycle(unsigned long pid)
         .caret_offset = 5u,
         .bounds = { .x = 10, .y = 10, .width = 200, .height = 30 },
     }));
-    assert(wui_tk_accessibility_provider_publish_snapshot(&provider, &tree));
+    assert(wui_tk_accessibility_provider_publish_snapshot(&ctx.provider, &tree));
     wui_tk_accessibility_tree_destroy(&tree);
 
     /* Send PropertiesChanged flipping ScreenReaderEnabled back to false. */
-    mock_server_cmd(&srv, '0');
-    assert(wait_for_active(loop, &provider, false, 3000));
+    mock_server_cmd(&ctx.srv, '0');
+    assert(wait_for_active(ctx.loop, &ctx.provider, false, 3000));
 
-    wui_tk_accessibility_provider_detach(&provider);
-    mock_server_stop(&srv);
-    assert(srv.saw_hello && srv.saw_add_match &&
-           srv.saw_get_enabled && srv.saw_get_screen_reader);
-    assert(yasl_loop_destroy(loop) == 0);
+    a11y_ctx_stop(&ctx);
+    assert(ctx.srv.saw_hello && ctx.srv.saw_add_match &&
+           ctx.srv.saw_get_enabled && ctx.srv.saw_get_screen_reader);
 }
 
 int main(void)

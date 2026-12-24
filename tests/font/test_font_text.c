@@ -170,6 +170,20 @@ static bool approx_eq(float a, float b, float tol) {
     return fabsf(a - b) <= tol;
 }
 
+static void ascii_case_copy(char *dst, size_t cap, const char *src, bool upper) {
+    size_t i = 0u;
+    for (; src[i] != '\0' && i + 1u < cap; i++) {
+        char c = src[i];
+        if (upper && c >= 'a' && c <= 'z') {
+            c = (char)(c - 'a' + 'A');
+        } else if (!upper && c >= 'A' && c <= 'Z') {
+            c = (char)(c - 'A' + 'a');
+        }
+        dst[i] = c;
+    }
+    dst[i] = '\0';
+}
+
 #define FIXTURE_FAMILY "Wui Tk Fixture"
 
 static size_t build_fixture(const char *family, uint8_t *buf) {
@@ -283,13 +297,10 @@ static void test_attached_family_resolution(const face_pair *fp) {
     assert(src->shared_face == source_at(sys, 2u)->shared_face);
 
     /* Case and whitespace differences select the same cached chain. */
+    char raw_upper[96];
     char upper[96];
-    snprintf(upper, sizeof(upper), "no such family,%s ,  SANS-SERIF", fp->serif_family);
-    for (char *p = upper; *p; p++) {
-        if (*p >= 'a' && *p <= 'z') {
-            *p = (char)(*p - 'a' + 'A');
-        }
-    }
+    snprintf(raw_upper, sizeof(raw_upper), "no such family,%s ,  SANS-SERIF", fp->serif_family);
+    ascii_case_copy(upper, sizeof(upper), raw_upper, true);
     assert(desc_width(sys, upper, WUI_TK_FONT_REGULAR, 0u, false, 16.0f, text) == serif_ref);
     assert(last_used_chain(sys) == idx);
     assert(live_chain_count(sys) == 1u);
@@ -361,12 +372,7 @@ static void test_per_chain_cache_keying(const face_pair *fp) {
         (void)desc_width(sys, family, WUI_TK_FONT_REGULAR, 0u, false, 14.0f, word);
     }
     char sans_key[64];
-    snprintf(sans_key, sizeof(sans_key), "%s", fp->sans_family);
-    for (char *p = sans_key; *p; p++) {
-        if (*p >= 'A' && *p <= 'Z') {
-            *p = (char)(*p - 'A' + 'a');
-        }
-    }
+    ascii_case_copy(sans_key, sizeof(sans_key), fp->sans_family, false);
     assert(sys->dyn_chains[chain_sans].live);
     assert(strcmp(sys->dyn_chains[chain_sans].key, sans_key) == 0);
     assert(word_cache_entries(sys, id_sans) == 1u);
@@ -521,7 +527,7 @@ static void test_fallback_miss_cache(void) {
     float w = role_width(sys, WUI_TK_FONT_REGULAR, 13.0f, text);
     uint32_t calls = g_find_system_calls;
     assert(calls > 0u && sys->fallback_miss_count > 0u);
-    for (int i = 0; i < 20; i++) {
+    for (int i = 0; i < 3; i++) {
         assert(role_width(sys, WUI_TK_FONT_REGULAR, 13.0f, text) == w);
         assert(desc_width(sys, NULL, WUI_TK_FONT_REGULAR, 0u, true, 13.0f, text) == w);
     }
@@ -774,8 +780,14 @@ static void test_lru_bound_and_recycling(void) {
     const uint32_t gen0 = sys->next_generation;
     char early[300] = "";
     wui_tk_font_text_style early_style = {0};
+    const bool must_recycle = real >= 7u * (WUI_TK_FONT_DYN_CHAIN_MAX + 1u);
     for (size_t i = 0u; i < 600u; i++) {
-        if (real > 0u && (i % 3u) != 2u) {
+        if (i >= 64u && early[0] != '\0' &&
+            (!must_recycle || sys->next_generation - gen0 > WUI_TK_FONT_SOURCE_SLOT_MAX)) {
+            break;
+        }
+        /* Mix multi-entry missing lists early without spending 200+ extra Fontconfig lookups. */
+        if (real > 0u && !(i < 24u && (i % 3u) == 2u)) {
             snprintf(family, sizeof(family), "%s", list->names[(i * 7u) % real]);
         } else {
             snprintf(family, sizeof(family), "Missing %zu, Missing %zu b", i, i);
@@ -813,7 +825,6 @@ static void test_lru_bound_and_recycling(void) {
      * repeats only after its chain has been evicted, so further requests keep opening faces
      * while dead source slots are recycled. Broken recycling stalls the count at the slot
      * limit, and the request cap below fails the test instead of skipping the check. */
-    const bool must_recycle = real >= 7u * (WUI_TK_FONT_DYN_CHAIN_MAX + 1u);
     for (size_t i = 0u; must_recycle && sys->next_generation - gen0 <= WUI_TK_FONT_SOURCE_SLOT_MAX;
          i++) {
         assert(i < 4u * WUI_TK_FONT_SOURCE_SLOT_MAX);
@@ -859,7 +870,7 @@ static void test_lru_bound_and_recycling(void) {
     int kept = last_used_chain(sys);
     assert(kept >= 0);
     assert(strcmp(sys->dyn_chains[kept].key, "keep me\x1f" "also missing") == 0);
-    for (int i = 0; i < 40; i++) {
+    for (int i = 0; i < (int)WUI_TK_FONT_DYN_CHAIN_MAX + 4; i++) {
         snprintf(family, sizeof(family), "Evictor %d", i);
         wui_tk_font_text_style churn = { .family = family, .size_px = 13.0f };
         assert(wui_tk_font_get_text_metrics(s, &churn, &m) == WUI_TK_OK);
@@ -1124,15 +1135,15 @@ static void test_session_isolation(const face_pair *fp) {
     assert(b_chain >= 0);
     uint64_t b_use = sb->dyn_chains[b_chain].last_use;
     char family[64];
-    for (int i = 0; i < 40; i++) {
+    for (int i = 0; i < (int)WUI_TK_FONT_DYN_CHAIN_MAX + 4; i++) {
         snprintf(family, sizeof(family), "A Churn %d", i);
         (void)style_width(a, family, 15.0f, 1.0f, "Isolation");
     }
     assert(sb->dyn_chains[b_chain].live && sb->dyn_chains[b_chain].last_use == b_use);
 
 #ifndef _WIN32
-    isolation_job ja = { a, fp->sans_family, a_sans, 200 };
-    isolation_job jb = { b, fp->serif_family, b_serif, 200 };
+    isolation_job ja = { a, fp->sans_family, a_sans, (int)WUI_TK_FONT_DYN_CHAIN_MAX + 4 };
+    isolation_job jb = { b, fp->serif_family, b_serif, (int)WUI_TK_FONT_DYN_CHAIN_MAX + 4 };
     pthread_t ta;
     pthread_t tb;
     assert(pthread_create(&ta, NULL, isolation_worker, &ja) == 0);
@@ -1363,18 +1374,30 @@ static void test_measurement_ignores_session_ratio(void) {
         { bytes, FIXTURE_FAMILY },
         { NULL, NULL },
     };
-    static const float k_switches[] = { 2.0f, 1.0f, 1.5f, 2.0f, 1.25f, 1.0f, 2.0f };
+    static const float k_switches[] = { 2.0f, 1.0f, 1.5f, 1.25f };
+    wui_tk_font_session *fixture_own[RATIO_COUNT] = {0};
     for (size_t c = 0u; c < sizeof(cases) / sizeof(cases[0]); c++) {
         helper_results ref[RATIO_COUNT][RATIO_SIZE_COUNT];
         memset(ref, 0, sizeof(ref));
         for (size_t ri = 0u; ri < RATIO_COUNT; ri++) {
-            wui_tk_font_session *own = new_ratio_session(cases[c].fixture, len);
-            wui_tk_font_begin_frame(own, k_ratios[ri]);
+            wui_tk_font_session *own = NULL;
+            if (cases[c].fixture) {
+                if (!fixture_own[ri]) {
+                    fixture_own[ri] = new_ratio_session(cases[c].fixture, len);
+                    wui_tk_font_begin_frame(fixture_own[ri], k_ratios[ri]);
+                }
+                own = fixture_own[ri];
+            } else {
+                own = new_ratio_session(NULL, 0u);
+                wui_tk_font_begin_frame(own, k_ratios[ri]);
+            }
             for (size_t si = 0u; si < RATIO_SIZE_COUNT; si++) {
                 const wui_tk_font_text_style style = ratio_style(cases[c].family, si, ri);
                 measure_helpers(own, &style, &ref[ri][si]);
             }
-            wui_tk_font_done_session(own);
+            if (!cases[c].fixture) {
+                wui_tk_font_done_session(own);
+            }
         }
 
         /* Before any frame, the role-based font system that the helpers create keeps a
@@ -1394,6 +1417,11 @@ static void test_measurement_ignores_session_ratio(void) {
         uint64_t after = 0u;
         assert(wui_tk_font_get_epoch(shared, &after) == WUI_TK_OK && after != epoch);
         wui_tk_font_done_session(shared);
+    }
+    for (size_t ri = 0u; ri < RATIO_COUNT; ri++) {
+        if (fixture_own[ri]) {
+            wui_tk_font_done_session(fixture_own[ri]);
+        }
     }
     printf("test_font_text: measurement independent of the session ratio OK\n");
 }

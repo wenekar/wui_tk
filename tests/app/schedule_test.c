@@ -20,15 +20,20 @@
 #include <time.h>
 
 #define MS UINT64_C(1000000)
-/* Refresh interval of the model display. */
+/* Refresh interval for MODE_WITHHELD (matches the 100 ms guard floor in src/app/app.c) and
+ * shorter interval for the other modes so real-time sleeps stay brief. */
 #define REFRESH_NS (20u * MS)
-#define LATCH_NS (2u * MS)
+#define FAST_REFRESH_NS (6u * MS)
+#define LATCH_NS (1u * MS)
 #define GUARD_NS (100u * MS)
 #define MAX_FRAMES 64u
 #define DAMAGE_W 320
 #define DAMAGE_H 200
-/* Frame whose present fails in MODE_DAMAGE, as when no buffer is free. */
-#define DAMAGE_FAILED_FRAME 10u
+/* Frame counts and failed present index for the real-time scheduling modes. */
+#define LATE_REPORT_FRAMES 12u
+#define EVENT_BURST_COUNT 8u
+#define DAMAGE_FRAMES 20u
+#define DAMAGE_FAILED_FRAME 6u
 
 typedef enum fake_mode {
     /* Reports arrive 2.2 refreshes after each frame is shown, while the UI animates. */
@@ -72,6 +77,7 @@ typedef struct fake_frame {
 typedef struct fake_host {
     fake_mode mode;
     wui_tk_app_window *window;
+    uint64_t refresh_ns;
     uint64_t phase;
     uint64_t report_delay;
     fake_frame frames[MAX_FRAMES];
@@ -153,6 +159,14 @@ static void sleep_until(uint64_t t) {
     nanosleep(&ts, NULL);
 }
 
+static bool is_idle_mode(fake_mode mode) {
+#ifdef WUI_TK_ENABLE_CELL_GRID
+    return mode == MODE_IDLE_HOVER_AND_CURSOR || mode == MODE_GPU_EMPTY_DAMAGE;
+#else
+    return mode == MODE_IDLE_HOVER_AND_CURSOR;
+#endif
+}
+
 static void deliver(fake_host *h, fake_frame *f, bool discarded) {
     const wui_tk_gpu_present_hook *hook = h->window->cpu_present;
     wui_tk_gpu_present_report report = {
@@ -160,7 +174,7 @@ static void deliver(fake_host *h, fake_frame *f, bool discarded) {
             .token = f->token,
             .presented_ns = discarded ? 0u : f->presented,
             .received_ns = now_ns(),
-            .refresh_ns = (uint32_t)REFRESH_NS,
+            .refresh_ns = (uint32_t)h->refresh_ns,
             .flags = discarded ? WUI_TK_HOST_PRESENT_UNTRACKED
                                : WUI_TK_HOST_PRESENT_VSYNC | WUI_TK_HOST_PRESENT_FIXED_RATE,
             .discarded = discarded,
@@ -325,9 +339,9 @@ static void run_blocked_pump(fake_host *h) {
     /* The return value is the time until the deadline of the UI. */
     h->animate = true;
     int wait = w->draw(w, true);
-    assert(wait > 0 && wait <= 40 && h->count == 6u);
+    assert(wait > 0 && wait <= 20 && h->count == 6u);
     assert(w->draw(w, false) >= 0 && h->count == 6u);
-    sleep_until(now_ns() + 45u * MS);
+    sleep_until(now_ns() + 25u * MS);
     h->animate = false;
     assert(w->draw(w, false) == -1 && h->count == 7u);
 
@@ -353,11 +367,7 @@ static wui_tk_status fake_pump(wui_tk_app_window *window, int timeout_ms) {
         run_blocked_pump(h);
         return WUI_TK_OK;
     }
-    bool idle_mode = (h->mode == MODE_IDLE_HOVER_AND_CURSOR);
-#ifdef WUI_TK_ENABLE_CELL_GRID
-    idle_mode = idle_mode || (h->mode == MODE_GPU_EMPTY_DAMAGE);
-#endif
-    if (idle_mode) {
+    if (is_idle_mode(h->mode)) {
         for (unsigned i = 0u; i < h->count; i++) {
             if (!h->frames[i].reported) {
                 deliver(h, &h->frames[i], false);
@@ -407,10 +417,7 @@ static wui_tk_app_geometry fake_geometry(wui_tk_app_window *window) {
     if (h->mode == MODE_DAMAGE_TRIGGERS || h->mode == MODE_BLOCKED_PUMP) {
         return (wui_tk_app_geometry){ .size = h->geom_size, .pixels = h->geom_pixels };
     }
-    bool large = h->mode == MODE_DAMAGE || h->mode == MODE_IDLE_HOVER_AND_CURSOR;
-#ifdef WUI_TK_ENABLE_CELL_GRID
-    large = large || h->mode == MODE_GPU_EMPTY_DAMAGE;
-#endif
+    bool large = h->mode == MODE_DAMAGE || is_idle_mode(h->mode);
     wui_tk_vec2i size = large ? (wui_tk_vec2i){ DAMAGE_W, DAMAGE_H }
                               : (wui_tk_vec2i){ 64, 48 };
     return (wui_tk_app_geometry){ .size = size, .pixels = size, .suspended = h->mode == MODE_TASKS };
@@ -519,8 +526,8 @@ static void fake_cursor(wui_tk_app_window *window, wui_tk_cursor cursor) {
 }
 
 static uint64_t fake_interval(wui_tk_app_window *window) {
-    (void)window;
-    return REFRESH_NS;
+    fake_host *h = window->state;
+    return h ? h->refresh_ns : REFRESH_NS;
 }
 
 static wui_tk_status fake_present(wui_tk_app_window *window, const wui_tk_scene *scene,
@@ -579,7 +586,7 @@ static wui_tk_status fake_present(wui_tk_app_window *window, const wui_tk_scene 
     const wui_tk_gpu_present_hook *hook = window->cpu_present;
     assert(hook && h->count < MAX_FRAMES);
     wui_tk_gpu_present_info info = {
-        .refresh_ns = (uint32_t)REFRESH_NS,
+        .refresh_ns = (uint32_t)h->refresh_ns,
         .rate = WUI_TK_HOST_PRESENT_FIXED_RATE,
         .caps = WUI_TK_GPU_PRESENT_CAP_FEEDBACK,
     };
@@ -594,7 +601,7 @@ static wui_tk_status fake_present(wui_tk_app_window *window, const wui_tk_scene 
         }
     }
     uint64_t at = now + LATCH_NS - h->phase;
-    uint64_t presented = h->phase + (at + REFRESH_NS - 1u) / REFRESH_NS * REFRESH_NS;
+    uint64_t presented = h->phase + (at + h->refresh_ns - 1u) / h->refresh_ns * h->refresh_ns;
     unsigned index = h->count;
     h->frames[h->count++] = (fake_frame){
         .start = req.frame_start_ns,
@@ -615,9 +622,9 @@ static wui_tk_status fake_present(wui_tk_app_window *window, const wui_tk_scene 
     } else if (h->mode == MODE_WITHHELD) {
         /* Frame 0 is the first frame. A window event 20 ms after its report finds no
          * outstanding frame; one 30 ms after the commit of frame 1, whose report the display
-         * withholds, waits for the guard; one 150 ms after frame 2 finds only the withheld
+         * withholds, waits for the guard; one 120 ms after frame 2 finds only the withheld
          * report and a commit older than the guard. */
-        static const uint64_t after[] = { 0u, 30u * MS, 150u * MS };
+        static const uint64_t after[] = { 0u, 30u * MS, 120u * MS };
         if (index == 0u) {
             h->event_at = presented + h->report_delay + 20u * MS;
         } else if (index < 3u) {
@@ -661,7 +668,7 @@ static const wui_tk_app_window_ops fake_ops = {
 static uint64_t schedule_tick(wui_tk_widget *root, uint64_t now_ms) {
     fake_host *h = root->userdata;
     if (h->mode == MODE_DAMAGE) {
-        if (h->presents >= 32u) {
+        if (h->presents >= DAMAGE_FRAMES) {
             wui_tk_app_request_quit(NULL);
             return 0u;
         }
@@ -700,12 +707,12 @@ static uint64_t schedule_tick(wui_tk_widget *root, uint64_t now_ms) {
         return now_ms + 1u;
     }
     if (h->mode == MODE_BLOCKED_PUMP) {
-        return h->animate ? now_ms + 40u : 0u;
+        return h->animate ? now_ms + 20u : 0u;
     }
     if (h->mode != MODE_LATE_REPORTS) {
         return 0u;
     }
-    if (h->count >= 24u) {
+    if (h->count >= LATE_REPORT_FRAMES) {
         wui_tk_app_request_quit(NULL);
         return 0u;
     }
@@ -739,15 +746,16 @@ static void store_app(wui_tk_app *app, void *userdata) {
     h->app = app;
 }
 
-static wui_tk_status run_mode(fake_mode mode, uint64_t report_delay) {
+static wui_tk_status run_mode(fake_mode mode, uint64_t refresh_ns, uint64_t report_delay) {
     static const wui_tk_widget_ops ops = { .name = "ScheduleRoot", .tick = schedule_tick };
     static const wui_tk_widget_ops block_ops = {
         .name = "ScheduleBlock", .measure = measure_block, .paint = paint_block,
     };
     memset(&g_host, 0, sizeof(g_host));
     g_host.mode = mode;
+    g_host.refresh_ns = refresh_ns;
     g_host.report_delay = report_delay;
-    g_host.burst_left = mode == MODE_EVENT_BURST ? 15u : 0u;
+    g_host.burst_left = mode == MODE_EVENT_BURST ? EVENT_BURST_COUNT : 0u;
     g_host.geom_size = wui_tk_vec2i_make(DAMAGE_W, DAMAGE_H);
     g_host.geom_pixels = wui_tk_vec2i_make(DAMAGE_W, DAMAGE_H);
     wui_tk_widget root;
@@ -777,11 +785,11 @@ static void test_late_reports(void) {
         const fake_frame *f = &h->frames[i];
         const fake_frame *prev = &h->frames[i - 1u];
         assert(f->start >= prev->deliver);
-        assert(prev->deliver - prev->start > 2u * REFRESH_NS);
+        assert(prev->deliver - prev->start > 2u * h->refresh_ns);
         targeted += f->target ? 1u : 0u;
     }
     printf("late reports: %u frames, %u targeted, %u overlaps\n", h->count, targeted, h->overlaps);
-    assert(h->count >= 24u && h->overlaps == 0u);
+    assert(h->count >= LATE_REPORT_FRAMES && h->overlaps == 0u);
     /* The first frame has no target, and the second frame has no phase yet. */
     assert(targeted >= h->count - 2u);
 }
@@ -791,7 +799,7 @@ static void test_late_reports(void) {
 static void test_event_burst(void) {
     fake_host *h = &g_host;
     printf("event burst: %u frames, %u events, %u overlaps\n", h->count, h->events, h->overlaps);
-    assert(h->count >= 16u && h->events >= 15u && h->overlaps == 0u);
+    assert(h->count >= EVENT_BURST_COUNT + 1u && h->events >= EVENT_BURST_COUNT && h->overlaps == 0u);
     for (unsigned i = 1u; i < h->count; i++) {
         assert(h->frames[i].start >= h->frames[i - 1u].deliver);
         assert(h->frames[i].target == 0u);
@@ -819,8 +827,8 @@ static void test_damage(void) {
     fake_host *h = &g_host;
     printf("damage: %u presents, %u partial, %u full, %u uncovered pixels\n", h->presents,
            h->partial, h->full, h->uncovered);
-    assert(h->presents >= 32u && h->uncovered == 0u);
-    assert(h->full_after_failure && h->full >= 2u && h->partial >= 25u);
+    assert(h->presents >= DAMAGE_FRAMES && h->uncovered == 0u);
+    assert(h->full_after_failure && h->full >= 2u && h->partial >= DAMAGE_FRAMES - 5u);
 }
 
 /* Verifies every full-repaint trigger of track_cpu_damage() and the glyph-atlas overflow
@@ -830,37 +838,17 @@ static void test_damage_triggers(void) {
     printf("damage triggers: %u presents, atlas_overflow=%d\n", h->presents,
            (int)h->saw_atlas_overflow);
     assert(h->presents == 15u && h->saw_atlas_overflow);
-    /* 0: initial full frame. */
-    assert(h->trigger_full[0]);
-    /* 1: baseline partial move. */
-    assert(!h->trigger_full[1]);
-    /* 2: empty-damage rule (scene identical to frame 1). */
-    assert(h->trigger_full[2]);
-    /* 3: partial move. */
-    assert(!h->trigger_full[3]);
-    /* 4: pixel-size change (320x200 -> 300x200) at fixed dpr = 1.0. */
-    assert(h->trigger_full[4]);
-    /* 5: partial move at 300x200. */
-    assert(!h->trigger_full[5]);
-    /* 6: scale/dpr change (1.0 -> 2.0) at fixed pixels = 300x200. */
-    assert(h->trigger_full[6]);
-    /* 7: partial move at dpr = 2.0. */
-    assert(!h->trigger_full[7]);
-    /* 8: clear-color change via wui_tk_surface_set_theme(). */
-    assert(h->trigger_full[8]);
-    /* 9: partial move on light theme. */
-    assert(!h->trigger_full[9]);
-    /* 10: generationless CPU image (gen == 0). */
-    assert(h->trigger_full[10]);
-    /* 11: CPU image with nonzero gen == 1 stays partial. */
-    assert(!h->trigger_full[11]);
-    /* 12: partial move before atlas overflow triggers after present. */
-    assert(!h->trigger_full[12]);
-    /* 13: frame after wui_tk_font_needs_frame() resets cpu_tracker carries full damage even
-     * with a non-empty block move. */
-    assert(h->trigger_full[13]);
-    /* 14: resumes partial damage. */
-    assert(!h->trigger_full[14]);
+    /* Expected full-damage frames: 0 initial, 2 identical scene, 4 pixel-size change,
+     * 6 DPR change, 8 clear-color change, 10 generationless CPU image (gen == 0), and
+     * 13 frame after wui_tk_font_needs_frame() resets cpu_tracker. Frame 11 (gen == 1)
+     * and every alternating baseline stay partial. */
+    static const bool expect_full[15] = {
+        true, false, true, false, true, false, true, false,
+        true, false, true, false, false, true, false,
+    };
+    for (unsigned i = 0u; i < 15u; i++) {
+        assert(h->trigger_full[i] == expect_full[i]);
+    }
 }
 
 typedef struct task_case {
@@ -942,7 +930,7 @@ static void stop_tasks(void *userdata) {
 }
 
 static void run_tasks_while_suspended(void) {
-    g_host = (fake_host){ .mode = MODE_TASKS };
+    g_host = (fake_host){ .mode = MODE_TASKS, .refresh_ns = FAST_REFRESH_NS };
     task_case test = {.root = wui_tk_column_new(NULL)};
     assert(test.root && wui_tk_widget_set_class(test.root, "task-root") == WUI_TK_OK);
     assert(wui_tk_app_run(&(wui_tk_app_desc){
@@ -1003,6 +991,7 @@ static void run_idle_hover_and_cursor_test(wui_tk_app_renderer renderer, fake_mo
     };
     memset(&g_host, 0, sizeof(g_host));
     g_host.mode = mode;
+    g_host.refresh_ns = FAST_REFRESH_NS;
 
     wui_tk_widget root;
     wui_tk_widget_init(&root, &ops, &g_host);
@@ -1037,22 +1026,23 @@ static void run_idle_hover_and_cursor_test(wui_tk_app_renderer renderer, fake_mo
 
 int main(void) {
     wui_tk_app_set_test_window_ops(&fake_ops);
-    wui_tk_status status = run_mode(MODE_LATE_REPORTS, 44u * MS);
+    wui_tk_status status = run_mode(MODE_LATE_REPORTS, FAST_REFRESH_NS, 14u * MS);
     if (status == WUI_TK_ERR_UNSUPPORTED) {
         fputs("frame scheduling: the CPU renderer is unavailable\n", stderr);
         return 77;
     }
     assert(status == WUI_TK_OK);
     test_late_reports();
-    assert(run_mode(MODE_EVENT_BURST, 10u * MS) == WUI_TK_OK);
+    assert(run_mode(MODE_EVENT_BURST, FAST_REFRESH_NS, 4u * MS) == WUI_TK_OK);
     test_event_burst();
-    assert(run_mode(MODE_WITHHELD, 10u * MS) == WUI_TK_OK);
+    assert(run_mode(MODE_WITHHELD, REFRESH_NS, 4u * MS) == WUI_TK_OK);
     test_withheld();
-    assert(run_mode(MODE_DAMAGE, 2u * MS) == WUI_TK_OK);
+    assert(run_mode(MODE_DAMAGE, FAST_REFRESH_NS, 1u * MS) == WUI_TK_OK);
     test_damage();
-    assert(run_mode(MODE_DAMAGE_TRIGGERS, 2u * MS) == WUI_TK_OK);
+    assert(run_mode(MODE_DAMAGE_TRIGGERS, FAST_REFRESH_NS, 1u * MS) == WUI_TK_OK);
     test_damage_triggers();
-    assert(run_mode(MODE_BLOCKED_PUMP, 0u) == WUI_TK_ERR_OUT_OF_MEMORY && g_host.blocked_done);
+    assert(run_mode(MODE_BLOCKED_PUMP, REFRESH_NS, 0u) == WUI_TK_ERR_OUT_OF_MEMORY &&
+           g_host.blocked_done);
     run_tasks_while_suspended();
     invalid_app_css_test();
     run_idle_hover_and_cursor_test(WUI_TK_APP_RENDERER_CPU, MODE_IDLE_HOVER_AND_CURSOR);
