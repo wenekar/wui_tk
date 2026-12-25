@@ -681,6 +681,12 @@ bool mc_wait_until(struct mc *mc, bool (*pred)(struct mc *mc, void *ud), void *u
 /* Copies the snapshot of surface_id into out. Returns false if surface_id is unknown. */
 bool mc_get_surface(struct mc *mc, uint32_t surface_id, struct mc_surface_info *out);
 
+/* Copies up to cap - 1 bytes of the full title last received via xdg_toplevel.set_title for
+ * surface_id into out (NUL-terminated when cap > 0) and writes the full byte length to len_out
+ * when len_out is not NULL. Returns false if surface_id is unknown or has not received a title. */
+bool mc_get_surface_title(struct mc *mc, uint32_t surface_id,
+                          char *out, size_t cap, size_t *len_out);
+
 /* Waits up to timeout_ms for the index-th (0-based) toplevel to be created and writes
  * its snapshot to out when non-NULL. */
 bool mc_wait_toplevel(struct mc *mc, size_t index, int timeout_ms, struct mc_surface_info *out);

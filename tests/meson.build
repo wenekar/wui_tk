@@ -208,6 +208,17 @@ if system != 'windows'
     )
     test('wui_tk_proc', test_proc)
 
+    if system == 'linux'
+        test_notify = executable(
+            'wui_tk_test_notify',
+            files('util/notify_test.c'),
+            c_args: test_assert_args,
+            dependencies: [wui_tk_base_dep],
+            override_options: ['werror=true'],
+        )
+        test('wui_tk_notify', test_notify)
+    endif
+
     test_input = executable(
         'wui_tk_test_input',
         files('input/input_test.c'),
@@ -548,6 +559,31 @@ if has_vulkan and has_yasl and system == 'linux'
         override_options: ['werror=true'],
     )
     test('wui_tk_vk_pixel_capture_live', test_vk_pixel_capture_live, env: render_test_env, timeout: 60)
+
+    if has_cell_grid
+        wayland_client_dep = dependency('wayland-client', required: false)
+        if wayland_client_dep.found()
+            test_vk_display_loss_live = executable(
+                'wui_tk_test_vk_display_loss_live',
+                files('render/vk_display_loss_live_test.c'),
+                c_args: test_assert_args,
+                dependencies: [
+                    wui_tk_render_dep,
+                    wui_tk_host_yasl_dep,
+                    yasl_dep,
+                    wayland_client_dep,
+                    thread_dep,
+                ] + vulkan_headers,
+                override_options: ['werror=true'],
+            )
+            test(
+                'wui_tk_vk_display_loss_live',
+                test_vk_display_loss_live,
+                env: render_test_env,
+                timeout: 60,
+            )
+        endif
+    endif
 endif
 
 if host_machine.system() == 'darwin'

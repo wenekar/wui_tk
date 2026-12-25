@@ -238,6 +238,8 @@ struct mc_surface {
     struct mc_reposition *repositions;
     size_t n_repositions;
     size_t cap_repositions;
+    char *full_title;
+    size_t full_title_len;
 };
 
 struct mc_positioner_rec {
@@ -1450,8 +1452,16 @@ static void mc_handle_message_locked(struct mc *mc, uint32_t obj_id, uint16_t op
             if (opcode == MC_OP_XDG_TOPLEVEL_SET_TITLE) {
                 size_t off = 0;
                 const char *t = wire_get_nullable_string(args, args_len, &off);
-                if (t)
+                if (t) {
+                    size_t tlen = strlen(t);
+                    char *copy = malloc(tlen + 1);
+                    assert(copy);
+                    memcpy(copy, t, tlen + 1);
+                    free(s->full_title);
+                    s->full_title = copy;
+                    s->full_title_len = tlen;
                     snprintf(s->info.title, sizeof(s->info.title), "%s", t);
+                }
             } else if (opcode == MC_OP_XDG_TOPLEVEL_SET_APP_ID) {
                 size_t off = 0;
                 const char *a = wire_get_nullable_string(args, args_len, &off);
@@ -2235,10 +2245,28 @@ static void *mc_thread_main(void *arg)
                 mc->rx_len += (size_t)n;
 
                 size_t pos = 0;
+                bool fatal = false;
                 while (mc->rx_len - pos >= 8) {
                     uint32_t hdr[2];
                     memcpy(hdr, mc->rx_buf + pos, sizeof(hdr));
                     size_t size = hdr[1] >> 16;
+                    /* Enforce libwayland-server's WL_MAX_MESSAGE_SIZE framing limit so oversized
+                     * client requests trigger the same fatal display error as a real compositor. */
+                    if (size > WL_MAX_MESSAGE_SIZE) {
+                        pthread_mutex_lock(&mc->mu);
+                        char msg[64];
+                        snprintf(msg, sizeof(msg), "message length %zu exceeds %u",
+                                 size, (unsigned)WL_MAX_MESSAGE_SIZE);
+                        mc_post_error_locked(mc, 1, WL_DISPLAY_ERROR_INVALID_METHOD, msg);
+                        mc_retire_sock_locked(mc);
+                        mc->sock_eof = true;
+                        mc_bump_locked(mc);
+                        pthread_mutex_unlock(&mc->mu);
+                        mc_rx_clear(mc);
+                        pos = 0;
+                        fatal = true;
+                        break;
+                    }
                     if (size < 8 || size > mc->rx_len - pos)
                         break;
                     uint32_t obj_id = hdr[0];
@@ -2253,6 +2281,8 @@ static void *mc_thread_main(void *arg)
                     pthread_mutex_unlock(&mc->mu);
                     pos += size;
                 }
+                if (fatal)
+                    break;
                 if (pos > 0) {
                     if (pos < mc->rx_len)
                         memmove(mc->rx_buf, mc->rx_buf + pos, mc->rx_len - pos);
@@ -2390,6 +2420,7 @@ void mc_stop(struct mc *mc)
         free(mc->surfaces[i].configure_serials);
         free(mc->surfaces[i].repositions);
         free(mc->surfaces[i].feedbacks);
+        free(mc->surfaces[i].full_title);
     }
     free(mc->surfaces);
 
@@ -2707,6 +2738,27 @@ static bool mc_wait_surface_role(struct mc *mc, size_t index, size_t id_off,
             return false;
         }
     }
+}
+
+bool mc_get_surface_title(struct mc *mc, uint32_t surface_id,
+                          char *out, size_t cap, size_t *len_out)
+{
+    if (!mc || !surface_id)
+        return false;
+    pthread_mutex_lock(&mc->mu);
+    struct mc_surface *s = mc_find_surface_locked(mc, surface_id);
+    bool ok = s && s->full_title != NULL;
+    if (ok) {
+        if (len_out)
+            *len_out = s->full_title_len;
+        if (out && cap > 0) {
+            size_t copy_len = s->full_title_len < cap - 1 ? s->full_title_len : cap - 1;
+            memcpy(out, s->full_title, copy_len);
+            out[copy_len] = '\0';
+        }
+    }
+    pthread_mutex_unlock(&mc->mu);
+    return ok;
 }
 
 bool mc_wait_toplevel(struct mc *mc, size_t index, int timeout_ms, struct mc_surface_info *out)

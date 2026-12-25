@@ -5,6 +5,7 @@
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 struct drained_events {
@@ -488,6 +489,172 @@ static void test_state_only_configure_no_spurious_refresh(void)
     mc_stop(mc);
 }
 
+static bool is_valid_utf8(const char *s, size_t len)
+{
+    const unsigned char *p = (const unsigned char *)s;
+    const unsigned char *end = p + len;
+    while (p < end) {
+        if (*p < 0x80) {
+            p++;
+        } else if ((*p & 0xe0) == 0xc0) {
+            if (end - p < 2 || (p[1] & 0xc0) != 0x80 || (*p & 0x1e) == 0)
+                return false;
+            p += 2;
+        } else if ((*p & 0xf0) == 0xe0) {
+            if (end - p < 3 || (p[1] & 0xc0) != 0x80 || (p[2] & 0xc0) != 0x80)
+                return false;
+            uint32_t cp = ((uint32_t)(p[0] & 0x0f) << 12) |
+                          ((uint32_t)(p[1] & 0x3f) << 6) |
+                          (uint32_t)(p[2] & 0x3f);
+            if (cp < 0x800 || (cp >= 0xd800 && cp <= 0xdfff))
+                return false;
+            p += 3;
+        } else if ((*p & 0xf8) == 0xf0) {
+            if (end - p < 4 || (p[1] & 0xc0) != 0x80 || (p[2] & 0xc0) != 0x80 ||
+                (p[3] & 0xc0) != 0x80)
+                return false;
+            uint32_t cp = ((uint32_t)(p[0] & 0x07) << 18) |
+                          ((uint32_t)(p[1] & 0x3f) << 12) |
+                          ((uint32_t)(p[2] & 0x3f) << 6) |
+                          (uint32_t)(p[3] & 0x3f);
+            if (cp < 0x10000 || cp > 0x10ffff)
+                return false;
+            p += 4;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void assert_title_roundtrip(struct mc *mc, yasl_surface *s, uint32_t sid,
+                                   char *got, size_t got_cap, size_t *got_len)
+{
+    assert(mc_display_roundtrip(s) == 0);
+    struct yasl_native nat = {0};
+    assert(yasl_surface_get_native(s, &nat) == 0 && nat.wl_display != NULL);
+    assert(wl_display_get_error(nat.wl_display) == 0);
+    assert(mc_protocol_errors(mc) == 0);
+    assert(mc_get_surface_title(mc, sid, got, got_cap, got_len));
+    assert(*got_len > 0 && *got_len <= 4083);
+    assert(is_valid_utf8(got, *got_len));
+}
+
+static void test_title_length_cap(void)
+{
+    /* An xdg_toplevel.set_title request has 8 bytes of header, a 4-byte length prefix,
+     * and a trailing NUL byte, leaving 4,083 payload bytes inside WL_MAX_MESSAGE_SIZE. */
+    enum { MAX_TITLE = 4083, HUGE_TITLE = 100000 };
+
+    struct mc *mc = mc_start(NULL);
+    assert(mc != NULL);
+    assert(mc_init_yasl(mc, NULL) == 0);
+
+    yasl_surface *s = yasl_surface_create(&(struct yasl_surface_options){
+        .title = "title-cap-init",
+        .width = 320,
+        .height = 240,
+        .type = YASL_SURFACE_CPU,
+    });
+    assert(s != NULL);
+    struct mc_surface_info si = {0};
+    assert(mc_wait_toplevel(mc, 0, 0, &si));
+    uint32_t sid = mc_surface_id(s);
+    assert(sid != 0);
+    (void)sync_and_drain(s);
+
+    char *buf = malloc(HUGE_TITLE + 1);
+    assert(buf != NULL);
+    char got[MAX_TITLE + 64];
+    size_t got_len = 0;
+
+    memset(buf, 'A', MAX_TITLE);
+    buf[MAX_TITLE] = '\0';
+    assert(yasl_surface_set_title(s, buf) == 0);
+    assert_title_roundtrip(mc, s, sid, got, sizeof(got), &got_len);
+    assert(got_len == MAX_TITLE);
+    assert(memcmp(got, buf, MAX_TITLE) == 0);
+
+    memset(buf, 'B', MAX_TITLE + 1);
+    buf[MAX_TITLE + 1] = '\0';
+    assert(yasl_surface_set_title(s, buf) == 0);
+    assert_title_roundtrip(mc, s, sid, got, sizeof(got), &got_len);
+    assert(got_len == MAX_TITLE);
+    assert(memcmp(got, buf, MAX_TITLE) == 0);
+
+    memset(buf, 'C', HUGE_TITLE);
+    buf[HUGE_TITLE] = '\0';
+    assert(yasl_surface_set_title(s, buf) == 0);
+    assert_title_roundtrip(mc, s, sid, got, sizeof(got), &got_len);
+    assert(got_len == MAX_TITLE);
+    assert(memcmp(got, buf, MAX_TITLE) == 0);
+
+    /* Multi-byte UTF-8 sequences straddling byte 4,083 must truncate at the preceding
+     * codepoint boundary rather than splitting a sequence. */
+    static const struct {
+        size_t prefix_len;
+        const char *seq;
+        size_t seq_len;
+        char fill;
+    } boundary_cases[] = {
+        { MAX_TITLE - 1, "\xc3\xa9", 2, 'd' },
+        { MAX_TITLE - 2, "\xe2\x82\xac", 3, 'e' },
+        { MAX_TITLE - 3, "\xf0\x9f\x98\x80", 4, 'f' },
+        { MAX_TITLE - 1, "\xf0\x9f\x98\x80", 4, 'g' },
+    };
+    for (size_t i = 0; i < sizeof(boundary_cases) / sizeof(boundary_cases[0]); i++) {
+        size_t n = boundary_cases[i].prefix_len;
+        memset(buf, boundary_cases[i].fill, n);
+        memcpy(buf + n, boundary_cases[i].seq, boundary_cases[i].seq_len);
+        buf[n + boundary_cases[i].seq_len] = '\0';
+        assert(yasl_surface_set_title(s, buf) == 0);
+        assert_title_roundtrip(mc, s, sid, got, sizeof(got), &got_len);
+        assert(got_len == n);
+        assert(memcmp(got, buf, n) == 0);
+    }
+
+    /* Invalid UTF-8 bytes remain valid UTF-8 and within the wire limit whether the sanitizer
+     * replaces each byte with a 1-byte fallback or a 3-byte replacement character. */
+    buf[0] = 'h';
+    memset(buf + 1, 0xff, 2000);
+    buf[2001] = '\0';
+    assert(yasl_surface_set_title(s, buf) == 0);
+    assert_title_roundtrip(mc, s, sid, got, sizeof(got), &got_len);
+    assert(got[0] == 'h');
+
+    memset(buf, 'i', MAX_TITLE - 3);
+    memset(buf + (MAX_TITLE - 3), 0xff, 20);
+    buf[MAX_TITLE - 3 + 20] = '\0';
+    assert(yasl_surface_set_title(s, buf) == 0);
+    assert_title_roundtrip(mc, s, sid, got, sizeof(got), &got_len);
+    assert(got_len >= MAX_TITLE - 3);
+    assert(memcmp(got, buf, MAX_TITLE - 3) == 0);
+
+    /* Initial titles passed to yasl_surface_create() must respect the same wire limit. */
+    memset(buf, 'J', MAX_TITLE + 50);
+    buf[MAX_TITLE + 50] = '\0';
+    yasl_surface *s2 = yasl_surface_create(&(struct yasl_surface_options){
+        .title = buf,
+        .width = 200,
+        .height = 150,
+        .type = YASL_SURFACE_CPU,
+    });
+    assert(s2 != NULL);
+    struct mc_surface_info si2 = {0};
+    assert(mc_wait_toplevel(mc, 1, 0, &si2));
+    uint32_t sid2 = mc_surface_id(s2);
+    assert(sid2 != 0);
+    assert_title_roundtrip(mc, s2, sid2, got, sizeof(got), &got_len);
+    assert(got_len == MAX_TITLE);
+    assert(memcmp(got, buf, MAX_TITLE) == 0);
+
+    free(buf);
+    assert(yasl_surface_destroy(s2) == 0);
+    assert(yasl_surface_destroy(s) == 0);
+    assert(yasl_shutdown() == 0);
+    mc_stop(mc);
+}
+
 int main(void)
 {
     test_toplevel_states_decor_and_close();
@@ -496,5 +663,6 @@ int main(void)
     test_output_v1_mode_timing();
     test_vulkan_feature_globals();
     test_state_only_configure_no_spurious_refresh();
+    test_title_length_cap();
     return 0;
 }
