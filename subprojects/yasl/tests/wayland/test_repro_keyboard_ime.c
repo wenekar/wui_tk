@@ -284,6 +284,7 @@ static bool test_xkb_virtual_modifiers(void)
     CHECK(mc_send_keyboard_keymap_rmlvo(ctx.mc, 0, NULL, NULL, "us", NULL, NULL));
     CHECK(mc_send_keyboard_enter(ctx.mc, 0, mc_next_serial(ctx.mc), ctx.surf_id, NULL, 0));
 
+    uint32_t super_mask = mc_seat_mod_mask(ctx.mc, 0, "Mod4");
     uint32_t hyper_mask = mc_seat_mod_mask(ctx.mc, 0, "Hyper");
     uint32_t scroll_mask = mc_seat_mod_mask(ctx.mc, 0, "ScrollLock");
     CHECK(hyper_mask != 0 && scroll_mask != 0);
@@ -295,7 +296,12 @@ static bool test_xkb_virtual_modifiers(void)
 
     yasl_event ev;
     CHECK(mc_wait_event(&ev, YASL_EVENT_KEY, MC_DEFAULT_TIMEOUT_MS));
-    CHECK((ev.mods & YASL_MOD_HYPER) != 0);
+    /* Older xkeyboard-config releases alias Hyper to Mod4, which deduplicates
+     * to YASL_MOD_SUPER; verify YASL_MOD_HYPER only when Hyper has its own bit. */
+    if ((hyper_mask & super_mask) == 0)
+        CHECK((ev.mods & YASL_MOD_HYPER) != 0);
+    else
+        CHECK((ev.mods & YASL_MOD_SUPER) != 0);
     CHECK((ev.mods & YASL_MOD_SCROLL_LOCK) != 0);
 
     CHECK(mc_send_keyboard_key(ctx.mc, 0, mc_next_serial(ctx.mc), 20,

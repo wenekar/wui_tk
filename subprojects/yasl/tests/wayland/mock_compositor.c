@@ -4020,10 +4020,21 @@ uint32_t mc_seat_mod_mask(struct mc *mc, size_t seat_idx, const char *mod_name)
     uint32_t mask = 0;
     if (seat_idx < mc->nseats && mc->seats[seat_idx].last_keymap) {
         struct xkb_keymap *km = mc->seats[seat_idx].last_keymap;
-        mask = xkb_keymap_mod_get_mask(km, mod_name);
-        if (mask == 0) {
-            xkb_mod_index_t idx = xkb_keymap_mod_get_index(km, mod_name);
-            if (idx != XKB_MOD_INVALID && idx < 32)
+        xkb_mod_index_t idx = xkb_keymap_mod_get_index(km, mod_name);
+        if (idx != XKB_MOD_INVALID && idx < 32) {
+            /* Resolve virtual modifier mappings via xkb_state_serialize_mods()
+             * so tests build against libxkbcommon < 1.10, which lacks
+             * xkb_keymap_mod_get_mask(). */
+            struct xkb_state *st = xkb_state_new(km);
+            if (st) {
+                xkb_mod_mask_t bit = (xkb_mod_mask_t)1u << idx;
+                xkb_state_update_mask(st, bit, 0, 0, 0, 0, 0);
+                xkb_mod_mask_t ser = xkb_state_serialize_mods(st, XKB_STATE_MODS_EFFECTIVE);
+                xkb_mod_mask_t mapped = ser & ~bit;
+                mask = mapped ? mapped : (ser ? ser : bit);
+                xkb_state_unref(st);
+            }
+            if (mask == 0)
                 mask = 1u << idx;
         }
     }
