@@ -153,6 +153,7 @@ enum yasl_key {
     YASL_KEY_MEDIA_REWIND = 0x17a,
     YASL_KEY_MEDIA_FAST_FORWARD = 0x17b,
     YASL_KEY_MEDIA_EJECT = 0x17c,
+    YASL_KEY_ISO_LEVEL3_SHIFT = 0x17d, /**< Level-3 shift (AltGr), reported when the layout maps the key to ISO_Level3_Shift. */
 };
 
 #endif /* YASL_KEYCODES_H */

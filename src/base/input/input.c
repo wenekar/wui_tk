@@ -61,6 +61,7 @@ static bool scrolls_merge(const wui_tk_input_event *a, const wui_tk_input_event 
            b->kind == WUI_TK_INPUT_KIND_MOUSE && b->mouse.kind == WUI_TK_PTR_SCROLL &&
            a->mouse.mods == b->mouse.mods &&
            a->mouse.popup == b->mouse.popup &&
+           a->mouse.notches == b->mouse.notches &&
            wui_tk_pointer_wheel_is_horizontal(a->mouse.button) ==
                wui_tk_pointer_wheel_is_horizontal(b->mouse.button);
 }

@@ -149,8 +149,10 @@ static bool dl_load_table(const char *soname, void **handle_out, void *base,
     X(XUnsetICFocus) \
     X(XVaCreateNestedList) \
     X(XkbFreeKeyboard) \
-    X(XkbGetKeyboard) \
+    X(XkbGetMap) \
+    X(XkbGetNames) \
     X(XkbKeycodeToKeysym) \
+    X(XkbLookupKeySym) \
     X(XkbRefreshKeyboardMapping) \
     X(XkbQueryExtension) \
     X(XkbSelectEvents) \
@@ -495,11 +497,17 @@ static inline const struct x11_dl_table *x11_syms(void)
 #ifndef XkbFreeKeyboard
 #define XkbFreeKeyboard (x11_syms()->fn_XkbFreeKeyboard)
 #endif
-#ifndef XkbGetKeyboard
-#define XkbGetKeyboard (x11_syms()->fn_XkbGetKeyboard)
+#ifndef XkbGetMap
+#define XkbGetMap (x11_syms()->fn_XkbGetMap)
+#endif
+#ifndef XkbGetNames
+#define XkbGetNames (x11_syms()->fn_XkbGetNames)
 #endif
 #ifndef XkbKeycodeToKeysym
 #define XkbKeycodeToKeysym (x11_syms()->fn_XkbKeycodeToKeysym)
+#endif
+#ifndef XkbLookupKeySym
+#define XkbLookupKeySym (x11_syms()->fn_XkbLookupKeySym)
 #endif
 #ifndef XkbRefreshKeyboardMapping
 #define XkbRefreshKeyboardMapping (x11_syms()->fn_XkbRefreshKeyboardMapping)
@@ -1741,7 +1749,8 @@ static uint32_t modifiers(unsigned state)
            ((state & ControlMask) ? YASL_PRIVATE_MOD_CTRL : 0) |
            ((state & Mod1Mask) ? YASL_PRIVATE_MOD_ALT : 0) |
            ((state & Mod4Mask) ? YASL_PRIVATE_MOD_SUPER : 0) |
-           ((state & LockMask) ? YASL_PRIVATE_MOD_CAPS : 0);
+           ((state & LockMask) ? YASL_PRIVATE_MOD_CAPS : 0) |
+           ((state & Mod2Mask) ? YASL_PRIVATE_MOD_NUM_LOCK : 0);
 }
 
 static void pointer_info(struct x11_display *d, struct x11_pointer *p,
@@ -4071,9 +4080,10 @@ static void refresh_keyboard(struct x11_display *d)
     compose_reset(d, true);
     memset(d->keys, 0, sizeof(d->keys));
     if (!d->has_xkb) return;
-    XkbDescPtr keyboard = XkbGetKeyboard(d->native, XkbAllComponentsMask, XkbUseCoreKbd);
+    XkbDescPtr keyboard = XkbGetMap(d->native, 0, XkbUseCoreKbd);
     if (!keyboard) return;
-    if (keyboard->names && keyboard->names->keys) {
+    if (XkbGetNames(d->native, XkbKeyNamesMask, keyboard) == Success &&
+        keyboard->names && keyboard->names->keys) {
         for (unsigned code = keyboard->min_key_code; code <= keyboard->max_key_code; code++)
             d->keys[code] = (uint16_t)yasl_private_key_from_xkb_name(keyboard->names->keys[code].name);
     }
@@ -4178,11 +4188,27 @@ static void key_event(struct x11_surface *s, XKeyEvent *key, bool repeat)
     unsigned clean_state = key->state & ~(Mod2Mask | LockMask);
     KeySym sym = NoSymbol, base = NoSymbol, shifted = NoSymbol;
 
+    enum yasl_key phys_key =
+        key->keycode < 256 ? (enum yasl_key)d->keys[key->keycode] : YASL_KEY_UNKNOWN;
     int group = XkbGroupForCoreState(key->state);
+    KeySym active_sym = NoSymbol;
     if (d->has_xkb) {
         sym = XkbKeycodeToKeysym(d->native, key->keycode, group, (clean_state & ShiftMask) ? 1 : 0);
-        base = XkbKeycodeToKeysym(d->native, key->keycode, group, 0);
-        shifted = XkbKeycodeToKeysym(d->native, key->keycode, group, 1);
+        /* Mod5 (AltGr) selects the third and fourth level of a non-keypad key. */
+        int level = (key->state & Mod5Mask) ? 2 : 0;
+        base = XkbKeycodeToKeysym(d->native, key->keycode, group, level);
+        shifted = XkbKeycodeToKeysym(d->native, key->keycode, group, level + 1);
+        if (base == NoSymbol) {
+            base = XkbKeycodeToKeysym(d->native, key->keycode, group, 0);
+            shifted = XkbKeycodeToKeysym(d->native, key->keycode, group, 1);
+        }
+        unsigned consumed;
+        if (XkbLookupKeySym(d->native, (KeyCode)key->keycode, key->state, &consumed, &active_sym) &&
+            yasl_private_key_is_keypad(phys_key)) {
+            /* The lock state selects the single label of a keypad key. */
+            base = active_sym;
+            shifted = active_sym;
+        }
     }
     if (sym == NoSymbol) {
         XKeyEvent clean_key = *key;
@@ -4191,6 +4217,8 @@ static void key_event(struct x11_surface *s, XKeyEvent *key, bool repeat)
         base = XLookupKeysym(&clean_key, 0);
         shifted = XLookupKeysym(&clean_key, 1);
     }
+    if (active_sym == XK_ISO_Level3_Shift || sym == XK_ISO_Level3_Shift)
+        phys_key = YASL_KEY_ISO_LEVEL3_SHIFT;
     uint64_t key_id = 0;
     enum yasl_key_text text_input = YASL_KEY_TEXT_NONE;
     uint32_t consumed_mods = 0;
@@ -4272,7 +4300,7 @@ static void key_event(struct x11_surface *s, XKeyEvent *key, bool repeat)
     uint32_t cp = xkb_keysym_to_utf32((xkb_keysym_t)base);
     push(s, (struct yasl_private_event){
         .type = YASL_PRIVATE_EVENT_KEY,
-        .key = {.key = key->keycode < 256 ? (enum yasl_key)d->keys[key->keycode] : YASL_KEY_UNKNOWN,
+        .key = {.key = phys_key,
                 .codepoint = yasl_private_key_label(cp), .native_code = key->keycode,
                 .shifted = yasl_private_key_label(xkb_keysym_to_utf32((xkb_keysym_t)shifted)),
                 .mods = d->mods,

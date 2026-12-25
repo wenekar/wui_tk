@@ -156,6 +156,27 @@ static void check_ctrl_altgr_label(struct mc *mc, yasl_surface *surf)
     assert(ev.action == YASL_KEY_RELEASE);
 }
 
+static void check_iso_level3_shift(struct mc *mc, yasl_surface *surf)
+{
+    assert(mc_send_keyboard_keymap_rmlvo(mc, 0, NULL, NULL, "tr", NULL, NULL));
+    uint32_t mod5_mask = mc_seat_mod_mask(mc, 0, "Mod5");
+    assert(mod5_mask != 0);
+
+    send_mods(mc, 0, 0);
+    send_key(mc, KEY_RIGHTALT, true);
+    yasl_event ev = next_input(surf, YASL_EVENT_KEY);
+    assert(ev.action == YASL_KEY_PRESS && ev.key.key == YASL_KEY_ISO_LEVEL3_SHIFT);
+    assert((ev.mods & YASL_MOD_ALT) == 0 && ev.mods == 0);
+    assert(ev.key.codepoint == 0 && ev.key.text_input == YASL_KEY_TEXT_NONE);
+    expect_no_input(surf);
+
+    send_mods(mc, mod5_mask, 0);
+    send_key(mc, KEY_RIGHTALT, false);
+    ev = next_input(surf, YASL_EVENT_KEY);
+    assert(ev.action == YASL_KEY_RELEASE && ev.key.key == YASL_KEY_ISO_LEVEL3_SHIFT);
+    assert((ev.mods & YASL_MOD_ALT) == 0 && ev.mods == 0);
+}
+
 static void check_dead_key_cancel(struct mc *mc, yasl_surface *surf)
 {
     static const uint32_t cancel_keys[] = { KEY_BACKSPACE, KEY_ESC };
@@ -494,6 +515,7 @@ int main(void)
 
     check_keypad_num_lock(mc, surf);
     check_ctrl_altgr_label(mc, surf);
+    check_iso_level3_shift(mc, surf);
     check_dead_key_cancel(mc, surf);
 
     assert(yasl_surface_destroy(surf) == 0);

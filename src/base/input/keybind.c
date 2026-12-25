@@ -586,7 +586,7 @@ static bool lookup_scope(
         hash_lookup(km, make_chord(scope, mods, chord_token(ev->shifted, WUI_TK_INPUT_KEY_NONE)), out)) {
         return true;
     }
-    if (ev->base && lower_cp(ev->base) != lower_cp(ev->codepoint) &&
+    if (ev->base && (!ev->codepoint || ev->codepoint >= 0x80) &&
         hash_lookup(km, make_chord(scope, mods, chord_token(ev->base, WUI_TK_INPUT_KEY_NONE)), out)) {
         return true;
     }

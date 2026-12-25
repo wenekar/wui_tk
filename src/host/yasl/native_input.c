@@ -70,11 +70,31 @@ static wui_tk_key native_key(enum yasl_key key)
     case YASL_KEY_LEFT_SUPER:    return WUI_TK_INPUT_KEY_LSUPER;
     case YASL_KEY_RIGHT_SHIFT:   return WUI_TK_INPUT_KEY_RSHIFT;
     case YASL_KEY_RIGHT_CONTROL: return WUI_TK_INPUT_KEY_RCTRL;
-    case YASL_KEY_RIGHT_ALT:     return WUI_TK_INPUT_KEY_RALT;
-    case YASL_KEY_RIGHT_SUPER:   return WUI_TK_INPUT_KEY_RSUPER;
+    case YASL_KEY_RIGHT_ALT:        return WUI_TK_INPUT_KEY_RALT;
+    case YASL_KEY_RIGHT_SUPER:      return WUI_TK_INPUT_KEY_RSUPER;
+    case YASL_KEY_ISO_LEVEL3_SHIFT: return WUI_TK_INPUT_KEY_ISO_LEVEL3_SHIFT;
 
     default: return WUI_TK_INPUT_KEY_NONE;
     }
+}
+
+/* Returns the navigation key for a keypad digit or decimal key when codepoint
+ * is 0, or key when the keypad key produces a character label. */
+static wui_tk_key keypad_key(const struct yasl_event *in, wui_tk_key key)
+{
+    static const uint16_t navigation[] = {
+        WUI_TK_INPUT_KEY_KP_INSERT, WUI_TK_INPUT_KEY_KP_END,
+        WUI_TK_INPUT_KEY_KP_DOWN, WUI_TK_INPUT_KEY_KP_PAGE_DOWN,
+        WUI_TK_INPUT_KEY_KP_LEFT, WUI_TK_INPUT_KEY_KP_BEGIN,
+        WUI_TK_INPUT_KEY_KP_RIGHT, WUI_TK_INPUT_KEY_KP_HOME,
+        WUI_TK_INPUT_KEY_KP_UP, WUI_TK_INPUT_KEY_KP_PAGE_UP,
+        WUI_TK_INPUT_KEY_KP_DELETE,
+    };
+    if (in->key.key < YASL_KEY_KP_0 || in->key.key > YASL_KEY_KP_DECIMAL ||
+        in->key.codepoint) {
+        return key;
+    }
+    return (wui_tk_key)navigation[in->key.key - YASL_KEY_KP_0];
 }
 
 static bool is_keypad(enum yasl_key key)
@@ -131,6 +151,9 @@ int wui_tk_yasl_input_modifiers_from_yasl(uint32_t mods)
     unsigned out = mods & (YASL_MOD_SHIFT | YASL_MOD_ALT | YASL_MOD_CTRL | YASL_MOD_SUPER);
     if (mods & YASL_MOD_CAPS) {
         out |= WUI_TK_INPUT_MOD_CAPS;
+    }
+    if (mods & YASL_MOD_NUM_LOCK) {
+        out |= WUI_TK_INPUT_MOD_NUM;
     }
     return (int)out;
 }
@@ -221,10 +244,11 @@ static wui_tk_input_key_route queue_key(
     size_t len)
 {
     bool text_event = key_text_from_event(in);
+    wui_tk_key key = keypad_key(in, native_key(in->key.key));
     uint32_t label = text_event ? 0 : fallback_key_text(in);
     wui_tk_input_key_event ev = {
-        .key = native_key(in->key.key),
-        .keypad = is_keypad(in->key.key) ? native_key(in->key.key) : WUI_TK_INPUT_KEY_NONE,
+        .key = key,
+        .keypad = is_keypad(in->key.key) ? key : WUI_TK_INPUT_KEY_NONE,
         .action = action_of(in->action),
         .mods = (unsigned)wui_tk_yasl_input_modifiers_from_yasl(in->mods),
         .codepoint = in->key.codepoint,
@@ -382,6 +406,7 @@ static void queue_wheel(
             .scroll_delta = lines,
             .kind = WUI_TK_PTR_SCROLL,
             .device = WUI_TK_POINTER_DEVICE_MOUSE,
+            .notches = in->scroll.source == YASL_SCROLL_WHEEL,
             .popup = popup_of(w, in->surface),
         },
     });

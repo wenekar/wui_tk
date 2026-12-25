@@ -385,7 +385,9 @@ typedef struct wui_tk_pointer_event {
     uint8_t device;
     /* Host-reported consecutive click count on press or release; 0 when unreported. */
     uint8_t clicks;
-    uint8_t reserved[2];
+    /* True when a scroll event counts wheel notches rather than a distance. */
+    bool notches;
+    uint8_t reserved[1];
 } wui_tk_pointer_event;
 
 static inline bool wui_tk_pointer_is_button_press(const wui_tk_pointer_event *p) {

@@ -284,6 +284,45 @@ static void num_lock_modifier_test(void)
     assert(k.mods == WUI_TK_INPUT_MOD_NUM);
 }
 
+/* YASL_KEY_ISO_LEVEL3_SHIFT maps to WUI_TK_INPUT_KEY_ISO_LEVEL3_SHIFT without Alt. */
+static void iso_level3_shift_test(void)
+{
+    fresh_window();
+    wui_tk_input_key_event k = feed_key(YASL_KEY_ISO_LEVEL3_SHIFT, 0, 0, 0);
+    assert(k.key == WUI_TK_INPUT_KEY_ISO_LEVEL3_SHIFT);
+    assert(k.keypad == WUI_TK_INPUT_KEY_NONE);
+    assert((k.mods & WUI_TK_INPUT_MOD_ALT) == 0);
+}
+
+/* Scroll source determines whether notches is set on input and pointer events. */
+static void scroll_notches_test(void)
+{
+    static const struct {
+        enum yasl_scroll_source source;
+        bool want;
+    } cases[] = {
+        { YASL_SCROLL_WHEEL, true },
+        { YASL_SCROLL_FINGER, false },
+        { YASL_SCROLL_CONTINUOUS, false },
+        { YASL_SCROLL_UNKNOWN, false },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        fresh_window();
+        struct yasl_event event = {
+            .type = YASL_EVENT_SCROLL,
+            .scroll = { .lines_y = 1.0, .source = cases[i].source },
+        };
+        wui_tk_yasl_window_native_input(w, &event);
+        wui_tk_input_event out;
+        assert(wui_tk_input_queue_take(wui_tk_yasl_window_input_queue(w), &out));
+        assert(out.kind == WUI_TK_INPUT_KIND_MOUSE && out.mouse.kind == WUI_TK_PTR_SCROLL);
+        assert(out.mouse.notches == cases[i].want);
+        wui_tk_pointer_event ptr = wui_tk_yasl_ui_pointer_from_input(&out.mouse);
+        assert(ptr.notches == cases[i].want);
+        wui_tk_input_event_release(&out);
+    }
+}
+
 /* Caps Lock changes letter keys only. Shift cancels it on letters. */
 static void caps_lock_key_text_test(void)
 {
@@ -558,6 +597,8 @@ int main(void)
     pointer_click_count_test();
     keypad_navigation_test();
     num_lock_modifier_test();
+    iso_level3_shift_test();
+    scroll_notches_test();
     if (w) {
         wui_tk_yasl_window_destroy(w);
         w = NULL;
