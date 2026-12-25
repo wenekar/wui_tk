@@ -42,8 +42,10 @@ typedef struct wui_tk_pacer_state {
     uint64_t latch_min_ns;
     uint64_t latch_prev_min_ns;
     uint64_t last_target_ns;
+    uint64_t prev_target_ns;
     uint64_t miss_drain_target_ns;
     uint64_t last_start_ns;
+    uint64_t prev_start_ns;
     uint8_t work_count;
     uint8_t work_next;
     uint8_t fast_probe_backoff;

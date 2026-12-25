@@ -1249,6 +1249,75 @@ static void test_no_allocation(void) {
     assert(rs.targeted > 0u && p.target_ns == 0u);
 }
 
+static void test_cancel_plan_no_runaway(void) {
+    uint32_t caps = WUI_TK_GPU_PRESENT_CAP_FEEDBACK | WUI_TK_GPU_PRESENT_CAP_TARGET;
+    wui_tk_host_pacer pacer;
+    wui_tk_host_reset_pacer(&pacer, P50, 0u);
+    wui_tk_pacer_state *st = state(&pacer);
+
+    /* Fixed-rate: cancelling an unbuilt CONTINUOUS plan restores last_target_ns so
+     * repeated cancel -> ON_DEMAND -> CONTINUOUS cycles never ratchet ahead. */
+    wui_tk_host_pacer_sample s = shown(
+        T0, 2u * MS, 3u * MS, (uint32_t)P50,
+        WUI_TK_HOST_PRESENT_VSYNC | WUI_TK_HOST_PRESENT_FIXED_RATE);
+    wui_tk_host_note_presentation(&pacer, &s);
+
+    uint64_t now = T0 + 1u * MS;
+    wui_tk_host_frame_plan p0 = plan(&pacer, now, WUI_TK_HOST_FRAME_CONTINUOUS, caps);
+    assert(p0.target_ns != 0u);
+
+    wui_tk_host_frame_plan cur = p0;
+    for (unsigned i = 0u; i < 50u; i++) {
+        wui_tk_host_cancel_frame_plan(&pacer, &cur);
+        /* A second cancel in a row is a no-op. */
+        wui_tk_host_cancel_frame_plan(&pacer, &cur);
+        (void)plan(&pacer, now, WUI_TK_HOST_FRAME_ON_DEMAND, caps);
+        cur = plan(&pacer, now, WUI_TK_HOST_FRAME_CONTINUOUS, caps);
+        assert(cur.target_ns == p0.target_ns);
+        assert(cur.start_ns == p0.start_ns);
+    }
+
+    /* Without cancelling, the next CONTINUOUS plan reserves the following refresh. */
+    wui_tk_host_frame_plan p_next = plan(&pacer, now, WUI_TK_HOST_FRAME_CONTINUOUS, caps);
+    assert(p_next.target_ns == p0.target_ns + P50);
+
+    /* Cancelling rolls back only the latest unbuilt plan, keeping p0 reserved. */
+    wui_tk_host_cancel_frame_plan(&pacer, &p_next);
+    assert(st->last_target_ns == p0.target_ns);
+
+    /* Variable-rate: repeated cancellations do not ratchet target_ns ahead. */
+    wui_tk_host_reset_pacer(&pacer, P60, 0u);
+    s = shown(T0, 500u * US, 1u * MS, (uint32_t)P60, WUI_TK_HOST_PRESENT_VARIABLE_RATE);
+    wui_tk_host_note_presentation(&pacer, &s);
+    p0 = plan(&pacer, now, WUI_TK_HOST_FRAME_CONTINUOUS, caps);
+    assert(p0.target_ns == T0 + P60 && p0.flags == 0u && p0.start_ns > now);
+    cur = p0;
+    for (unsigned i = 0u; i < 50u; i++) {
+        wui_tk_host_cancel_frame_plan(&pacer, &cur);
+        (void)plan(&pacer, now, WUI_TK_HOST_FRAME_ON_DEMAND, caps);
+        cur = plan(&pacer, now, WUI_TK_HOST_FRAME_CONTINUOUS, caps);
+        assert(cur.target_ns == p0.target_ns && cur.start_ns == p0.start_ns);
+    }
+
+    /* Phase-less CONTINUOUS: cancelling restores last_start_ns, so repeated cancel ->
+     * ON_DEMAND -> CONTINUOUS cycles stay at later + P60 instead of ratcheting ahead. */
+    wui_tk_host_reset_pacer(&pacer, P60, 0u);
+    (void)plan(&pacer, now, WUI_TK_HOST_FRAME_CONTINUOUS, 0u);
+    uint64_t later = now + 1u * MS;
+    p0 = plan(&pacer, later, WUI_TK_HOST_FRAME_CONTINUOUS, 0u);
+    assert(p0.target_ns == 0u && p0.start_ns == now + P60);
+    wui_tk_host_cancel_frame_plan(&pacer, &p0);
+    assert(st->last_start_ns == now);
+    cur = plan(&pacer, later, WUI_TK_HOST_FRAME_CONTINUOUS, 0u);
+    assert(cur.start_ns == p0.start_ns);
+    for (unsigned i = 0u; i < 50u; i++) {
+        wui_tk_host_cancel_frame_plan(&pacer, &cur);
+        (void)plan(&pacer, later, WUI_TK_HOST_FRAME_ON_DEMAND, 0u);
+        cur = plan(&pacer, later, WUI_TK_HOST_FRAME_CONTINUOUS, 0u);
+        assert(cur.start_ns == later + P60);
+    }
+}
+
 int main(void) {
     test_storage();
     test_on_demand_and_unpaced();
@@ -1269,6 +1338,7 @@ int main(void) {
     test_ring_overflow();
     test_concurrent_producers();
     test_no_allocation();
+    test_cancel_plan_no_runaway();
     printf("pacer: all tests passed\n");
     return 0;
 }

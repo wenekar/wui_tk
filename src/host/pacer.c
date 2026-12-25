@@ -373,6 +373,7 @@ void wui_tk_host_plan_frame(wui_tk_host_pacer *pacer, uint64_t now_ns, uint32_t 
             start_ns = max_u64(start_ns, st->last_start_ns + refresh_ns);
         }
         start_ns = start_or_now(start_ns, now_ns);
+        st->prev_start_ns = st->last_start_ns;
         st->last_start_ns = start_ns;
         aplan->start_ns = start_ns;
         return;
@@ -401,8 +402,24 @@ void wui_tk_host_plan_frame(wui_tk_host_pacer *pacer, uint64_t now_ns, uint32_t 
         }
     }
     uint64_t start_ns = start_or_now(target_ns - lead_ns, now_ns);
+    st->prev_target_ns = st->last_target_ns;
+    st->prev_start_ns = st->last_start_ns;
     st->last_target_ns = target_ns;
     st->last_start_ns = start_ns;
     aplan->start_ns = start_ns;
     aplan->target_ns = target_ns;
+}
+
+void wui_tk_host_cancel_frame_plan(wui_tk_host_pacer *pacer,
+                                   const wui_tk_host_frame_plan *plan) {
+    if (!pacer || !plan) {
+        return;
+    }
+    wui_tk_pacer_state *st = pacer_state(pacer);
+    if (plan->target_ns != 0u && st->last_target_ns == plan->target_ns) {
+        st->last_target_ns = st->prev_target_ns;
+    }
+    if (plan->start_ns != 0u && st->last_start_ns == plan->start_ns) {
+        st->last_start_ns = st->prev_start_ns;
+    }
 }

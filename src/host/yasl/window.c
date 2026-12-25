@@ -208,12 +208,20 @@ void wui_tk_yasl_window_configure_pacer(
                             x11 ? WUI_TK_HOST_PACER_FIXED_RATE_ONLY : 0u);
 }
 
+void wui_tk_yasl_window_plan_discard(wui_tk_yasl_window *w)
+{
+    if (w->plan_fresh) {
+        wui_tk_host_cancel_frame_plan(&w->pacer, &w->plan);
+        w->plan_fresh = false;
+    }
+}
+
 void wui_tk_yasl_window_frame_timer_stop(wui_tk_yasl_window *w)
 {
     if (w->frame_timer) {
         yasl_loop_del_timer(w->host->loop, w->frame_timer);
         w->frame_timer = 0;
-        w->plan_fresh = false;
+        wui_tk_yasl_window_plan_discard(w);
     }
 }
 
@@ -335,7 +343,7 @@ bool wui_tk_yasl_window_defer_refresh(wui_tk_yasl_window *w)
 void wui_tk_yasl_window_present_stop(wui_tk_yasl_window *w)
 {
     wui_tk_yasl_window_frame_timer_stop(w);
-    w->plan_fresh = false;
+    wui_tk_yasl_window_plan_discard(w);
     wui_tk_yasl_present_flush(&w->present);
 }
 
@@ -846,7 +854,16 @@ void wui_tk_yasl_window_native_draw(
      * output of the window is unpaced, so a busy GPU cannot spin. A closed or
      * suspended window asks for nothing. */
     if (n->frame_drawable && !n->frame_submitted && !w->suspended) {
-        window_retry(w, s);
+#ifndef __APPLE__
+        if (is_main && n->gpu_layer && !w->unpaced) {
+            if (!w->frame_timer && !n->needs_draw) {
+                window_schedule_native_draw(w, n);
+            }
+        } else
+#endif
+        {
+            window_retry(w, s);
+        }
     }
     if (is_main) {
         /* A pass that the layer could not start is neither submitted nor

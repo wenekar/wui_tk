@@ -44,7 +44,6 @@
     --tab-hover-fg: var(--fg);
     --tab-active-bg: #45475a;
     --tab-active-hover-bg: color-mix(in srgb, var(--tab-active-bg), var(--fg) 14%);
-    --tab-pressed-bg: color-mix(in srgb, var(--tab-active-hover-bg), var(--fg) 17%);
     --tab-active-fg: #ffffff;
     --tab-close-fg: #a6adc8;
     --tab-radius: 4px;
@@ -116,7 +115,6 @@
 .tab:hover { background: var(--tab-hover-bg); color: var(--tab-hover-fg); }
 .tab:focus-visible { border-color: var(--accent); border-width: 2px; }
 .tab:checked:hover { background: var(--tab-active-hover-bg); }
-.tab:active { background: var(--tab-pressed-bg); }
 .tab.active { background: var(--tab-active-bg); color: var(--tab-active-fg); }
 .tab.drop-preview { background: var(--accent); opacity: 0.45; border-width: 1px; box-shadow: 0 2px 5px #00000066; }
 /* The tab bar reads the right padding of the close button, and it reads its

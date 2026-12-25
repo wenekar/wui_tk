@@ -11,6 +11,7 @@
 #include "wui_tk/host_yasl_testing.h"
 #include "wui_tk/platform.h"
 #include "wui_tk/types.h"
+#include "wui_tk/view.h"
 
 struct observer_log {
     unsigned focus_calls;
@@ -964,6 +965,71 @@ static void test_present_x11_fixed_rate_only(void)
 
     fixture_done(&f);
 }
+static uint64_t anim_test_tick(wui_tk_widget *widget, uint64_t now_ms)
+{
+    wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+    return now_ms;
+}
+
+static const wui_tk_widget_ops ANIM_TEST_OPS = {
+    .name = "anim-test",
+    .tick = anim_test_tick,
+};
+
+/* Verifies that cancelling an armed native GPU frame_timer on input does not ratchet
+ * w->plan.target_ns across repeated input bursts, and that wui_tk_yasl_ui_prepare_frame()
+ * clears surface frame_requested after an animating tick so passive input does not force
+ * unpaced ON_DEMAND draws. */
+static void test_present_native_gpu_cancel_and_ui_frame_request(void)
+{
+    struct yasl_loop *loop = yasl_loop_create();
+    assert(loop != NULL);
+    struct present_log log = { .token = 0x300u };
+    struct present_fixture f;
+    fixture_init(&f, loop);
+    wui_tk_host_observer obs = present_observer(&log);
+    wui_tk_yasl_host_set_observer(&f.host, &obs);
+
+    int gpu_sentinel = 1;
+    assert(f.w->native_count == 1 && f.w->natives[0].surface == f.surface);
+    f.w->natives[0].gpu_layer = &gpu_sentinel;
+    f.w->present_caps = WUI_TK_GPU_PRESENT_CAP_FEEDBACK | WUI_TK_GPU_PRESENT_CAP_TARGET;
+
+    /* Repeated input cancelling an armed frame_timer must not push target_ns far ahead. */
+    seed_continuous_report(&f);
+    wui_tk_yasl_window_redraw(f.w);
+    assert(f.w->frame_timer != 0u && f.w->plan.target_ns != 0u);
+
+    for (unsigned i = 0u; i < 25u; i++) {
+        fixture_dispatch(&f, key_event(f.surface, YASL_KEY_PRESS));
+        assert(f.w->input_since_frame);
+        wui_tk_yasl_window_redraw(f.w);
+        assert(f.w->frame_timer == 0u && f.w->natives[0].needs_draw);
+        int waited = wait_for_frame(loop, f.w, 50);
+        assert(waited >= 0 && waited <= 25);
+        wui_tk_yasl_window_redraw(f.w);
+        assert(f.w->frame_timer != 0u && f.w->plan.target_ns != 0u);
+    }
+    uint64_t now = wui_tk_time_now_ns();
+    assert(f.w->plan.target_ns <= now + 80000000u);
+
+    /* prepare_frame() drains frame_requested produced by surface_tick() while animating. */
+    wui_tk_surface *screen = &f.w->ui.screen;
+    wui_tk_widget root = {0};
+    wui_tk_widget_init(&root, &ANIM_TEST_OPS, NULL);
+    wui_tk_surface_set_root(screen, &root);
+    wui_tk_yasl_ui_prepare_frame(f.w, 1000u);
+    assert(wui_tk_surface_next_deadline(screen) == 1000u);
+    assert(!wui_tk_surface_take_frame_request(screen));
+    wui_tk_surface_set_root(screen, NULL);
+    wui_tk_widget_destroy(&root);
+    wui_tk_surface_destroy(screen);
+
+    wui_tk_yasl_window_frame_timer_stop(f.w);
+    f.w->natives[0].gpu_layer = NULL;
+    fixture_done(&f);
+    assert(yasl_loop_destroy(loop) == 0);
+}
 #endif /* !__APPLE__ */
 
 int main(void)
@@ -980,6 +1046,7 @@ int main(void)
     test_present_failed_commit();
     test_present_stale_plan_cleared();
     test_present_native_gpu_pacing();
+    test_present_native_gpu_cancel_and_ui_frame_request();
     test_present_x11_fixed_rate_only();
 #endif
     return 0;

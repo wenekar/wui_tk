@@ -2,6 +2,7 @@
 
 #include "wui_tk/damage.h"
 #include "wui_tk/scene.h"
+#include "wui_tk/ui.h"
 
 #include <assert.h>
 #include <math.h>
@@ -814,6 +815,46 @@ static void scene_gpu_image_px_test(void) {
     wui_tk_scene_destroy(&s);
 }
 
+static void scene_px_circle_and_ripple_test(void) {
+    wui_tk_scene s = {0};
+    assert(wui_tk_scene_add_circle_px(&s, wui_tk_vec2i_make(20, 20), 10,
+                                      argb(0xFFFFFFFFu), 0u) == WUI_TK_OK);
+    assert(s.op_count == 0u);
+
+    /* Circle radius (op->param0) contributes to the scope hash. */
+    int owner = 1;
+    assert(wui_tk_scene_begin_node(&s, &owner, wui_tk_vec2i_make(0, 0)) == WUI_TK_OK);
+    assert(wui_tk_scene_add_circle_px(&s, wui_tk_vec2i_make(20, 20), 10,
+                                      argb(0xFFFFFFFFu), 128u) == WUI_TK_OK);
+    assert(wui_tk_scene_end_scope(&s) == WUI_TK_OK);
+    uint64_t h10 = s.scopes[1].hash;
+
+    assert(wui_tk_scene_reset(&s, (wui_tk_rect2f){0}) == WUI_TK_OK);
+    assert(wui_tk_scene_begin_node(&s, &owner, wui_tk_vec2i_make(0, 0)) == WUI_TK_OK);
+    assert(wui_tk_scene_add_circle_px(&s, wui_tk_vec2i_make(20, 20), 14,
+                                      argb(0xFFFFFFFFu), 128u) == WUI_TK_OK);
+    assert(wui_tk_scene_end_scope(&s) == WUI_TK_OK);
+    assert(s.scopes[1].hash != h10);
+
+    /* wui_tk_scene_ripple skips zero-radius frames and uses rounded clips when active. */
+    wui_tk_ripple rip = {0};
+    wui_tk_rect2i box = r_at(10, 4, 120, 26);
+    wui_tk_ripple_start(&rip, box, wui_tk_vec2i_make(50, 17),
+                        wui_tk_rgba(255u, 255u, 255u, 48u), 1000u, 200u);
+    assert(wui_tk_scene_reset(&s, (wui_tk_rect2f){0}) == WUI_TK_OK);
+    assert(wui_tk_scene_ripple(&s, box, 6, &rip, 1000u));
+    assert(s.op_count == 0u);
+
+    assert(wui_tk_scene_ripple(&s, box, 6, &rip, 1100u));
+    assert(s.op_count == 3u);
+    assert(s.ops[0].kind == WUI_TK_OP_PUSH_CLIP);
+    assert(wui_tk_rect2i_eq(s.ops[0].bounds_px, box));
+    assert(s.ops[0].corner_radii[0] == 6.0f && s.ops[0].corner_radii[3] == 6.0f);
+    assert(s.ops[1].kind == WUI_TK_OP_CIRCLE);
+    assert(s.ops[2].kind == WUI_TK_OP_POP_CLIP);
+    wui_tk_scene_destroy(&s);
+}
+
 int main(void) {
     scene_builder_bounds_test();
     scene_copy_test();
@@ -831,6 +872,7 @@ int main(void) {
     scene_damage_reordered_groups_test();
     scene_damage_many_scopes_test();
     scene_px_misc_ops_test();
+    scene_px_circle_and_ripple_test();
     scene_text_run_test();
     scene_gpu_image_px_test();
     printf("PASS: scene_px tests\n");

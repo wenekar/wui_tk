@@ -57,13 +57,18 @@ void wui_tk_yasl_ui_prepare_frame(wui_tk_yasl_window *w, uint64_t now_ms)
     begin_font_frame(w);
     wui_tk_surface *ui = &wui_tk_yasl_ui_ptr(w)->screen;
     (void)wui_tk_surface_take_frame_request(ui);
-    bool animating = wui_tk_surface_tick(&wui_tk_yasl_ui_ptr(w)->screen, now_ms);
+    bool animating = wui_tk_surface_tick(ui, now_ms);
+    /* Animation ticks request the next frame through wui_tk_yasl_window_redraw() below; clear
+     * the surface flag so passive pointer motion before that frame does not trigger an extra
+     * on-demand redraw and cancel the paced frame timer. */
+    (void)wui_tk_surface_take_frame_request(ui);
     for (int i = 0; i < wui_tk_yasl_ui_ptr(w)->menu_popups; i++) {
         wui_tk_surface *p_ui = &wui_tk_yasl_ui_ptr(w)->menu_popup[i].ui;
         (void)wui_tk_surface_take_frame_request(p_ui);
         if (wui_tk_surface_tick(p_ui, now_ms)) {
             animating = true;
         }
+        (void)wui_tk_surface_take_frame_request(p_ui);
     }
     wui_tk_yasl_menu_reap(w);
     wui_tk_yasl_menu_sync(w);
@@ -104,6 +109,7 @@ bool wui_tk_yasl_ui_build_frame(
         }
         (void)wui_tk_surface_take_frame_request(ui);
         (void)wui_tk_surface_tick(ui, now_ms);
+        (void)wui_tk_surface_take_frame_request(ui);
     }
     out->font = wui_tk_yasl_ui_of(w)->ui_font;
     out->background = is_main ? wui_tk_yasl_ui_of(w)->background : 0;

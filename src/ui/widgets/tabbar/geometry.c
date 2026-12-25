@@ -409,6 +409,9 @@ tb_hit tb_hit_at(
         if (tw < 0) tw = 0;
         int32_t cur_x = (int32_t)roundf(base_x);
         base_x += tw_f + (float)l.gap * open;
+        if (i < tb->state.tab_cap && tb->state.tabs[i].closing) {
+            continue;
+        }
 
         int32_t tx = cur_x + (int32_t)roundf(tb_tab_offset(tb, i));
         if (tx >= size.x) {

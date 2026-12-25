@@ -388,6 +388,25 @@ static void modal_button_style_test(void) {
     wui_tk_css_sheet_clear(&theme);
 }
 
+static int ripple_circles(struct fixture *f, uint32_t argb,
+                          int32_t radii[WUI_TK_TAB_RIPPLE_SLOTS]) {
+    wui_tk_scene scene = {0};
+    assert(wui_tk_surface_build_scene(&f->surface, &scene) == WUI_TK_OK);
+    int count = 0;
+    for (uint32_t i = 0; i < scene.op_count; ++i) {
+        const wui_tk_scene_op *op = &scene.ops[i];
+        if (op->kind == WUI_TK_OP_CIRCLE &&
+            wui_tk_color_to_argb32(op->color0) == argb) {
+            if (radii && count < WUI_TK_TAB_RIPPLE_SLOTS) {
+                radii[count] = (int32_t)op->param0;
+            }
+            count++;
+        }
+    }
+    wui_tk_scene_destroy(&scene);
+    return count;
+}
+
 static void tabbar_auxiliary_press_test(void) {
     struct fixture f;
     wui_tk_tabbar tabbar;
@@ -406,21 +425,31 @@ static void tabbar_auxiliary_press_test(void) {
         pointer(&f, WUI_TK_POINTER_RELEASE, center);
         assert(!scene_has_color(&f, WUI_TK_OP_RECT, colors[i]));
     }
+    /* Under core.css, pressing a tab starts its ripple without changing its background color. */
     wui_tk_rect2i tab;
     assert(wui_tk_tabbar_tab_rect(&tabbar, 0, &tab));
     wui_tk_vec2i tab_body = wui_tk_vec2i_make(tab.x + 2, tab.y + tab.height / 2);
     assert(scene_has_color(&f, WUI_TK_OP_RECT, 0xFF45475Au));
-    pointer(&f, WUI_TK_POINTER_PRESS, tab_body);
-    assert(scene_has_color(&f, WUI_TK_OP_RECT, 0xFF6C7086u));
-    pointer(&f, WUI_TK_POINTER_RELEASE, tab_body);
+    pointer_at(&f, WUI_TK_POINTER_PRESS, tab_body, 1000u);
+    assert(scene_has_color(&f, WUI_TK_OP_RECT, 0xFF45475Au));
     assert(!scene_has_color(&f, WUI_TK_OP_RECT, 0xFF6C7086u));
+    (void)wui_tk_surface_tick(&f.surface, 1050u);
+    assert(ripple_circles(&f, 0x30ffffffu, NULL) == 1);
+    pointer_at(&f, WUI_TK_POINTER_RELEASE, tab_body, 1060u);
+    assert(scene_has_color(&f, WUI_TK_OP_RECT, 0xFF45475Au));
 
-    /* A pressed tab paints its title in the selected-tab text color, which
-       pairs with the pressed background. */
+    /* An explicit .tab:active rule still colors a pressed tab and pairs its
+       title with the selected-tab text color. */
+    wui_tk_css_sheet pressed_sheet = {0};
+    assert(wui_tk_css_parse(&pressed_sheet, WUI_TK_LIT(".tab:active { background: #6c7086; }"))
+           == WUI_TK_OK);
+    wui_tk_surface_set_overlay_sheet(&f.surface, &pressed_sheet);
+    wui_tk_surface_prepare(&f.surface);
     assert(wui_tk_tabbar_tab_rect(&tabbar, 1, &tab));
     tab_body = wui_tk_vec2i_make(tab.x + 2, tab.y + tab.height / 2);
     pointer(&f, WUI_TK_POINTER_MOTION, tab_body);
     pointer(&f, WUI_TK_POINTER_PRESS, tab_body);
+    assert(scene_has_color(&f, WUI_TK_OP_RECT, 0xFF6C7086u));
     wui_tk_scene scene = {0};
     assert(wui_tk_surface_build_scene(&f.surface, &scene) == WUI_TK_OK);
     bool title = false;
@@ -435,7 +464,9 @@ static void tabbar_auxiliary_press_test(void) {
     assert(title);
     wui_tk_scene_destroy(&scene);
     pointer(&f, WUI_TK_POINTER_RELEASE, tab_body);
+    assert(!scene_has_color(&f, WUI_TK_OP_RECT, 0xFF6C7086u));
     teardown(&f);
+    wui_tk_css_sheet_clear(&pressed_sheet);
 }
 
 /* Returns twice the center of the points of every path that scene records inside box. The
@@ -603,25 +634,6 @@ static void window_focus_loss_releases_keys_test(void) {
     teardown(&f);
 }
 
-static int ripple_circles(struct fixture *f, uint32_t argb,
-                          int32_t radii[WUI_TK_TAB_RIPPLE_SLOTS]) {
-    wui_tk_scene scene = {0};
-    assert(wui_tk_surface_build_scene(&f->surface, &scene) == WUI_TK_OK);
-    int count = 0;
-    for (uint32_t i = 0; i < scene.op_count; ++i) {
-        const wui_tk_scene_op *op = &scene.ops[i];
-        if (op->kind == WUI_TK_OP_CIRCLE &&
-            wui_tk_color_to_argb32(op->color0) == argb) {
-            if (radii && count < WUI_TK_TAB_RIPPLE_SLOTS) {
-                radii[count] = (int32_t)op->param0;
-            }
-            count++;
-        }
-    }
-    wui_tk_scene_destroy(&scene);
-    return count;
-}
-
 static void tabbar_overlapping_ripples_test(void) {
     struct fixture f;
     wui_tk_tabbar tabbar;
@@ -648,6 +660,95 @@ static void tabbar_overlapping_ripples_test(void) {
     (void)wui_tk_surface_tick(&f.surface, 1370u);
     assert(ripple_circles(&f, 0x30ffffffu, radii) == 0);
     teardown(&f);
+}
+
+static void tabbar_ripple_rounded_clip_and_lifecycle_test(void) {
+    struct fixture f;
+    wui_tk_tabbar tabbar;
+    init_tabbar(&f, &tabbar);
+    wui_tk_css_sheet app = {0};
+    assert(wui_tk_css_parse(&app, WUI_TK_LIT(
+        ".tab { border-radius: 6px; ripple-color: #ffffff30; ripple-duration: 200ms; }"))
+           == WUI_TK_OK);
+    wui_tk_surface_set_overlay_sheet(&f.surface, &app);
+    wui_tk_surface_prepare(&f.surface);
+
+    wui_tk_rect2i tab0 = {0};
+    assert(wui_tk_tabbar_tab_rect(&tabbar, 0, &tab0));
+    wui_tk_vec2i click_pos = wui_tk_vec2i_make(tab0.x + 12, tab0.y + tab0.height / 2);
+
+    pointer_at(&f, WUI_TK_POINTER_PRESS, click_pos, 1000u);
+    pointer_at(&f, WUI_TK_POINTER_RELEASE, click_pos, 1000u);
+
+    /* At t == start_ms (radius 0), no empty rounded clip or circle op is emitted. */
+    assert(wui_tk_surface_tick(&f.surface, 1000u));
+    wui_tk_scene scene = {0};
+    assert(wui_tk_surface_build_scene(&f.surface, &scene) == WUI_TK_OK);
+    for (uint32_t i = 0; i < scene.op_count; i++) {
+        assert(scene.ops[i].kind != WUI_TK_OP_CIRCLE);
+        if (scene.ops[i].kind == WUI_TK_OP_PUSH_CLIP) {
+            assert(scene.ops[i].corner_radii[0] == 0.0f);
+        }
+    }
+
+    /* Mid-ripple: circle is wrapped in a rounded clip matching the tab's corner radius. */
+    assert(wui_tk_surface_tick(&f.surface, 1050u));
+    assert(wui_tk_surface_build_scene(&f.surface, &scene) == WUI_TK_OK);
+    int32_t center_x_before = -1;
+    bool saw_rounded_clip = false;
+    for (uint32_t i = 1; i < scene.op_count; i++) {
+        if (scene.ops[i].kind == WUI_TK_OP_CIRCLE) {
+            const wui_tk_scene_op *clip = &scene.ops[i - 1];
+            assert(clip->kind == WUI_TK_OP_PUSH_CLIP);
+            assert(clip->corner_radii[0] == 6.0f && clip->corner_radii[3] == 6.0f);
+            assert(wui_tk_rect2i_eq(clip->bounds_px, tab0));
+            center_x_before = scene.ops[i].bounds_px.x + scene.ops[i].bounds_px.width / 2;
+            saw_rounded_clip = true;
+        }
+    }
+    assert(saw_rounded_clip);
+
+    /* Inserting a tab before the rippled tab shifts the tab; the ripple follows it. */
+    assert(wui_tk_tabbar_insert_tab(&tabbar, 0));
+    static const wui_tk_tab_label three[] = {
+        {.text = "Zero"}, {.text = "One", .active = true}, {.text = "Two"}
+    };
+    wui_tk_tabbar_set_tabs(&tabbar, three, 3);
+    wui_tk_surface_prepare(&f.surface);
+    wui_tk_rect2i tab1 = {0};
+    assert(wui_tk_tabbar_tab_rect(&tabbar, 1, &tab1));
+    assert(tab1.x > tab0.x);
+    assert(wui_tk_surface_tick(&f.surface, 1080u));
+    assert(wui_tk_surface_build_scene(&f.surface, &scene) == WUI_TK_OK);
+    int32_t center_x_after = -1;
+    for (uint32_t i = 0; i < scene.op_count; i++) {
+        if (scene.ops[i].kind == WUI_TK_OP_CIRCLE) {
+            center_x_after = scene.ops[i].bounds_px.x + scene.ops[i].bounds_px.width / 2;
+        }
+    }
+    assert(center_x_after == center_x_before + (tab1.x - tab0.x));
+
+    /* Final expiry tick returns false but invalidates paint so the clearing frame draws. */
+    (void)wui_tk_surface_take_frame_request(&f.surface);
+    assert(!wui_tk_surface_tick(&f.surface, 1250u));
+    assert(wui_tk_surface_take_frame_request(&f.surface));
+    assert(ripple_circles(&f, 0x30ffffffu, NULL) == 0);
+
+    /* Starting a drag clears active ripples on the dragged tab so they do not pop back. */
+    wui_tk_rect2i cur0 = {0};
+    assert(wui_tk_tabbar_tab_rect(&tabbar, 0, &cur0));
+    wui_tk_vec2i start = wui_tk_vec2i_make(cur0.x + 8, cur0.y + cur0.height / 2);
+    pointer_at(&f, WUI_TK_POINTER_PRESS, start, 2000u);
+    assert(wui_tk_surface_tick(&f.surface, 2020u));
+    assert(ripple_circles(&f, 0x30ffffffu, NULL) == 1);
+    pointer_at(&f, WUI_TK_POINTER_MOTION, wui_tk_vec2i_make(start.x + 20, start.y), 2030u);
+    pointer_at(&f, WUI_TK_POINTER_RELEASE, wui_tk_vec2i_make(start.x + 20, start.y), 2040u);
+    (void)wui_tk_surface_tick(&f.surface, 2050u);
+    assert(ripple_circles(&f, 0x30ffffffu, NULL) == 0);
+
+    wui_tk_scene_destroy(&scene);
+    teardown(&f);
+    wui_tk_css_sheet_clear(&app);
 }
 
 static void tabbar_state_colors_need_state_rules_test(void) {
@@ -995,6 +1096,7 @@ int main(void) {
     tabbar_auxiliary_press_test();
     tabbar_icons_are_centered_test();
     tabbar_overlapping_ripples_test();
+    tabbar_ripple_rounded_clip_and_lifecycle_test();
     tabbar_state_colors_need_state_rules_test();
     window_focus_loss_releases_keys_test();
     icon_action_removal_test();

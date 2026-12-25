@@ -224,6 +224,7 @@ void wui_tk_yasl_window_configure_pacer(
     bool x11,
     uint64_t refresh_hint_ns);
 /* Deletes the frame timer of w and discards its pending plan, if any. */
+void wui_tk_yasl_window_plan_discard(wui_tk_yasl_window *w);
 void wui_tk_yasl_window_frame_timer_stop(wui_tk_yasl_window *w);
 /* Deletes the frame timer of w, discards any pending plan, and reports every
  * tracked frame of w that has no report yet as untracked. */

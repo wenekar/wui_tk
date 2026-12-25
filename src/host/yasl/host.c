@@ -509,7 +509,7 @@ static void window_geometry_event(
         w->suspended = suspended;
         if (w->suspended) {
             wui_tk_yasl_window_frame_timer_stop(w);
-            w->plan_fresh = false;
+            wui_tk_yasl_window_plan_discard(w);
         } else {
             wui_tk_yasl_window_redraw(w);
         }

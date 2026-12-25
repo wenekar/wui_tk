@@ -1685,6 +1685,9 @@ static uint64_t px_hash_op(uint64_t h, const wui_tk_scene *s, const wui_tk_scene
     if (op->kind == WUI_TK_OP_SHADOW || (op->kind == WUI_TK_OP_RECT && op->stroke_width > 0.0f)) {
         h = px_hash_bytes(h, &op->stroke_width, sizeof(op->stroke_width));
     }
+    if (op->kind == WUI_TK_OP_CIRCLE) {
+        h = px_hash_bytes(h, &op->param0, sizeof(op->param0));
+    }
     if (op->kind == WUI_TK_OP_IMAGE) {
         if (op->flags & WUI_TK_OP_FLAG_IMAGE_CPU_PIXELS) {
             const wui_tk_image_ref *img = wui_tk_scene_op_cpu_image(s, op);
@@ -2174,7 +2177,7 @@ wui_tk_status wui_tk_scene_add_circle_px(
     if (scene->overflow) {
         return WUI_TK_ERR_OVERFLOW;
     }
-    if (radius <= 0) {
+    if (radius <= 0 || alpha == 0u) {
         return WUI_TK_OK;
     }
     wui_tk_rect2i box = wui_tk_rect2i_make(

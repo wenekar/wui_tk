@@ -690,12 +690,16 @@ static void test_core_state_colors_follow_theme(void) {
     assert(wui_tk_color_to_argb32(resolve_full(&sheet, "button", NULL, "button", pressed).bg_color) == 0xFF585B70u);
     assert(wui_tk_color_to_argb32(resolve_full(&sheet, "button", NULL, "button", WUI_TK_CSS_PSEUDO_FOCUS).border_color) == 0xFF45475Au);
     assert(wui_tk_color_to_argb32(resolve_full(&sheet, "button", NULL, "button", WUI_TK_CSS_PSEUDO_FOCUS | WUI_TK_CSS_PSEUDO_FOCUS_VISIBLE).border_color) == 0xFF89B4FAu);
-    assert(wui_tk_color_to_argb32(resolve_full(&sheet, "tab", NULL, NULL, WUI_TK_CSS_PSEUDO_ACTIVE).bg_color) == 0xFF6C7086u);
+    const uint32_t tab_active_hover = WUI_TK_CSS_PSEUDO_CHECKED | WUI_TK_CSS_PSEUDO_HOVER;
+    assert(wui_tk_color_to_argb32(resolve_full(&sheet, "tab", NULL, NULL, tab_active_hover).bg_color) == 0xFF585B70u);
+    /* Tabs ripple on press and keep their idle background without a .tab:active rule in core.css. */
+    assert(wui_tk_color_to_argb32(resolve_full(&sheet, "tab", NULL, NULL, WUI_TK_CSS_PSEUDO_ACTIVE).bg_color) ==
+           wui_tk_color_to_argb32(resolve_full(&sheet, "tab", NULL, NULL, 0u).bg_color));
 
-    /* A theme that sets only base colors derives pressed colors from them. */
+    /* A theme that sets only base colors derives pressed and active-hover colors from them. */
     assert(wui_tk_css_parse(&sheet, WUI_TK_LIT(":root { --control-hover-bg: #000000; --fg: #ffffff; }")) == WUI_TK_OK);
     assert(wui_tk_color_to_argb32(resolve_full(&sheet, "button", NULL, "button", pressed).bg_color) == 0xFF242424u);
-    assert(wui_tk_color_to_argb32(resolve_full(&sheet, "tab", NULL, NULL, WUI_TK_CSS_PSEUDO_ACTIVE).bg_color) != 0xFF6C7086u);
+    assert(wui_tk_color_to_argb32(resolve_full(&sheet, "tab", NULL, NULL, tab_active_hover).bg_color) != 0xFF585B70u);
     wui_tk_css_sheet_clear(&sheet);
 }
 

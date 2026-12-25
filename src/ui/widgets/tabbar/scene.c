@@ -463,8 +463,12 @@ bool tb_scene_emit(
 
         if (i < tb->state.tab_cap) {
             for (int slot = 0; slot < WUI_TK_TAB_RIPPLE_SLOTS; slot++) {
-                if (!wui_tk_scene_ripple(
-                        scene, r, &tb->state.tabs[i].ripples[slot], now_ms)) {
+                wui_tk_ripple draw = tb->state.tabs[i].ripples[slot];
+                if (!draw.active) {
+                    continue;
+                }
+                draw.origin = wui_tk_vec2i_add(draw.origin, wui_tk_rect2i_pos(r));
+                if (!wui_tk_scene_ripple(scene, r, l.radius, &draw, now_ms)) {
                     return false;
                 }
             }

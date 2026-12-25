@@ -248,6 +248,13 @@ WUI_TK_EXPORT void wui_tk_host_plan_frame(wui_tk_host_pacer *pacer, uint64_t now
                                           uint32_t kind, uint32_t caps, uint64_t refresh_hint_ns,
                                           wui_tk_host_frame_plan *aplan);
 
+/* Rolls back a pending CONTINUOUS frame plan returned by wui_tk_host_plan_frame() when the
+ * host cancels the frame before building or submitting it, so its reserved target or start
+ * slot does not advance subsequent CONTINUOUS plans. Call on the UI thread; ignores NULL
+ * arguments and plans that no longer match the latest reservation. */
+WUI_TK_EXPORT void wui_tk_host_cancel_frame_plan(wui_tk_host_pacer *pacer,
+                                                 const wui_tk_host_frame_plan *plan);
+
 /* Reference-counted synchronization box bridging host presentation callbacks to Metal
  * display threads. Created by wui_tk_host_metal_observer_new() and detached by
  * wui_tk_host_metal_observer_detach(). */

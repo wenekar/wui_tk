@@ -110,7 +110,9 @@ static void ripple(
         if (!target) {
             target = &slots[oldest];
         }
-        wui_tk_ripple_start(target, r, click_pos, color, now_ms, duration);
+        wui_tk_rect2i local_r = wui_tk_rect2i_make(0, 0, r.width, r.height);
+        wui_tk_vec2i local_origin = wui_tk_vec2i_sub(click_pos, wui_tk_rect2i_pos(r));
+        wui_tk_ripple_start(target, local_r, local_origin, color, now_ms, duration);
         wui_tk_widget_invalidate_flags(&tb->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
     }
 }
@@ -145,21 +147,54 @@ static void set_hover_new(wui_tk_tabbar *tb, bool hover_new, uint64_t now_ms) {
     wui_tk_hover_anim_set_target(&tb->state.new_hover, hover_new ? 1.0f : 0.0f, now_ms);
 }
 
+static void hover_anim_snap(wui_tk_hover_anim *a, float value) {
+    a->value = value;
+    a->from = value;
+    a->to = value;
+    a->start_ms = 0u;
+}
+
+static bool hover_anim_step(
+    wui_tk_hover_anim *a,
+    uint64_t now_ms,
+    uint32_t duration_ms,
+    wui_tk_easing easing,
+    bool *changed) {
+    float before = a->value;
+    bool active = wui_tk_hover_anim_tick(a, now_ms, duration_ms, easing);
+    if (a->value != before) {
+        *changed = true;
+    }
+    return active;
+}
+
 static void clear_hover(wui_tk_tabbar *tb, uint64_t now_ms) {
     if (!tb) {
+        return;
+    }
+    if (now_ms == 0u) {
+        tb->state.hover_tab = -1;
+        tb->state.hover_close = -1;
+        tb->state.hover_new = false;
+        for (int32_t i = 0; i < tb->state.tab_cap; i++) {
+            hover_anim_snap(&tb->state.tabs[i].close_hover, 0.0f);
+            hover_anim_snap(&tb->state.tabs[i].hover_bg, 0.0f);
+        }
+        hover_anim_snap(&tb->state.new_hover, 0.0f);
         return;
     }
     set_hover(tb, -1, -1, now_ms);
     set_hover_new(tb, false, now_ms);
 }
 
-static bool bar_tick(wui_tk_tabbar *tb, wui_tk_vec2i size, uint64_t now_ms) {
+static bool bar_tick(wui_tk_tabbar *tb, wui_tk_vec2i size, uint64_t now_ms, bool *out_changed) {
     (void)size;
     if (!tb) {
         return false;
     }
     tb->state.last_tick_ms = now_ms;
     bool animating = false;
+    bool changed = false;
 
     wui_tk_css_style tab_fb;
     const wui_tk_css_style *tab = tb_style_ptr(tb, tb_part()->tab, WUI_TK_CSS_PSEUDO_NONE, &tab_fb);
@@ -167,15 +202,16 @@ static bool bar_tick(wui_tk_tabbar *tb, wui_tk_vec2i size, uint64_t now_ms) {
                         tab->transition_duration >= 1.0f)
         ? (uint32_t)tab->transition_duration : 0u;
     int32_t live_tabs = 0;
-    for (int32_t i = 0; i < tb->state.tab_cap; i++) {
+    int32_t count = tb->state.n_tabs < tb->state.tab_cap ? tb->state.n_tabs : tb->state.tab_cap;
+    for (int32_t i = 0; i < count; i++) {
         wui_tk_tab_state *tab_st = &tb->state.tabs[i];
-        if (wui_tk_hover_anim_tick(&tab_st->close_hover, now_ms,
-                                   WUI_TK_TABBAR_ANIM_DURATION_MS,
-                                   WUI_TK_EASING_EASE_OUT_CUBIC)) {
+        if (hover_anim_step(&tab_st->close_hover, now_ms,
+                            WUI_TK_TABBAR_ANIM_DURATION_MS,
+                            WUI_TK_EASING_EASE_OUT_CUBIC, &changed)) {
             animating = true;
         }
-        if (wui_tk_hover_anim_tick(&tab_st->hover_bg, now_ms, fade_ms,
-                                   WUI_TK_EASING_EASE_OUT_CUBIC)) {
+        if (hover_anim_step(&tab_st->hover_bg, now_ms, fade_ms,
+                            WUI_TK_EASING_EASE_OUT_CUBIC, &changed)) {
             animating = true;
         }
         for (int slot = 0; slot < WUI_TK_TAB_RIPPLE_SLOTS; slot++) {
@@ -187,11 +223,12 @@ static bool bar_tick(wui_tk_tabbar *tb, wui_tk_vec2i size, uint64_t now_ms) {
                 animating = true;
             } else {
                 ripple->active = false;
+                changed = true;
             }
         }
-        if (wui_tk_hover_anim_tick(&tab_st->slide, now_ms,
-                                   WUI_TK_TABBAR_SLIDE_ANIM_MS,
-                                   WUI_TK_EASING_EASE_OUT_CUBIC)) {
+        if (hover_anim_step(&tab_st->slide, now_ms,
+                            WUI_TK_TABBAR_SLIDE_ANIM_MS,
+                            WUI_TK_EASING_EASE_OUT_CUBIC, &changed)) {
             animating = true;
         }
         if (!tab_st->closing) {
@@ -199,26 +236,27 @@ static bool bar_tick(wui_tk_tabbar *tb, wui_tk_vec2i size, uint64_t now_ms) {
             if (tab_st->open.value <= 0.0f && tab_st->open.to <= 0.0f) {
                 tab_st->open.value = 1.0f;
                 tab_st->open.to = 1.0f;
+                changed = true;
             } else {
                 if (tab_st->open.to != 1.0f) {
                     wui_tk_hover_anim_set_target(&tab_st->open, 1.0f, now_ms);
                 }
-                if (wui_tk_hover_anim_tick(&tab_st->open, now_ms,
-                                           WUI_TK_TABBAR_RESIZE_ANIM_MS,
-                                           WUI_TK_EASING_IN_OUT_CUBIC)) {
+                if (hover_anim_step(&tab_st->open, now_ms,
+                                    WUI_TK_TABBAR_RESIZE_ANIM_MS,
+                                    WUI_TK_EASING_IN_OUT_CUBIC, &changed)) {
                     animating = true;
                 }
             }
-        } else if (wui_tk_hover_anim_tick(&tab_st->open, now_ms,
-                                          WUI_TK_TABBAR_RESIZE_ANIM_MS,
-                                          WUI_TK_EASING_IN_OUT_CUBIC)) {
+        } else if (hover_anim_step(&tab_st->open, now_ms,
+                                   WUI_TK_TABBAR_RESIZE_ANIM_MS,
+                                   WUI_TK_EASING_IN_OUT_CUBIC, &changed)) {
             animating = true;
         }
     }
 
-    if (wui_tk_hover_anim_tick(&tb->state.new_hover, now_ms,
-                               WUI_TK_TABBAR_ANIM_DURATION_MS,
-                               WUI_TK_EASING_EASE_OUT_CUBIC)) {
+    if (hover_anim_step(&tb->state.new_hover, now_ms,
+                        WUI_TK_TABBAR_ANIM_DURATION_MS,
+                        WUI_TK_EASING_EASE_OUT_CUBIC, &changed)) {
         animating = true;
     }
 
@@ -227,17 +265,22 @@ static bool bar_tick(wui_tk_tabbar *tb, wui_tk_vec2i size, uint64_t now_ms) {
         if (tb->state.reveal.to != want) {
             wui_tk_hover_anim_set_target(&tb->state.reveal, want, now_ms);
         }
-        if (wui_tk_hover_anim_tick(&tb->state.reveal, now_ms,
-                                   WUI_TK_TABBAR_RESIZE_ANIM_MS,
-                                   WUI_TK_EASING_IN_OUT_CUBIC)) {
+        if (hover_anim_step(&tb->state.reveal, now_ms,
+                            WUI_TK_TABBAR_RESIZE_ANIM_MS,
+                            WUI_TK_EASING_IN_OUT_CUBIC, &changed)) {
             animating = true;
         }
         if (tb->state.reveal.value == tb->state.reveal.to) {
             tb->state.reveal.start_ms = 0u;
         }
     }
+    if (out_changed) {
+        *out_changed = changed;
+    }
     return animating;
 }
+
+static void cancel_drag(wui_tk_tabbar *tb);
 
 bool wui_tk_tabbar_begin_close(wui_tk_tabbar *tb, int32_t index, uint64_t now_ms) {
     if (!tb || index < 0 || index >= tb->state.tab_cap) {
@@ -248,6 +291,16 @@ bool wui_tk_tabbar_begin_close(wui_tk_tabbar *tb, int32_t index, uint64_t now_ms
         return true;
     }
     tab->closing = true;
+    if (tb->state.pressed_tab == index) {
+        tb->state.pressed_tab = -1;
+    }
+    if (tb->state.pressed_close == index) {
+        tb->state.pressed_close = -1;
+    }
+    if (tb->state.drag_state != WUI_TK_TAB_DRAG_NONE && tb->state.drag_tab == index) {
+        cancel_drag(tb);
+        wui_tk_widget_release_pointer(&tb->widget);
+    }
     if (tb->state.hover_tab == index || tb->state.hover_close == index) {
         set_hover(tb, -1, -1, now_ms);
     }
@@ -256,7 +309,8 @@ bool wui_tk_tabbar_begin_close(wui_tk_tabbar *tb, int32_t index, uint64_t now_ms
     }
     wui_tk_hover_anim_set_target(&tab->open, 0.0f, now_ms);
 
-    if (tb_live_tabs(tb, tb->state.tab_cap) <= 1) {
+    int32_t count = tb->state.n_tabs < tb->state.tab_cap ? tb->state.n_tabs : tb->state.tab_cap;
+    if (tb_live_tabs(tb, count > 0 ? count : tb->state.tab_cap) <= 1) {
         if (tb->state.reveal.start_ms == 0u) {
             tb->state.reveal.value = 1.0f;
             tb->state.reveal.to = 1.0f;
@@ -322,16 +376,21 @@ static void tb_slide_reset(wui_tk_tab_state *t) {
     t->slide.start_ms = 0u;
 }
 
+static void tb_clear_ripples(wui_tk_tab_state *t) {
+    memset(t->ripples, 0, sizeof(t->ripples));
+}
+
 static void tb_slide_tabs_to(
     wui_tk_tabbar *tb,
     int32_t n_tabs,
     int32_t lo,
     int32_t hi,
-    float disp) {
+    float disp,
+    uint64_t now_ms) {
     if (!tb_ensure_tabs(tb, n_tabs)) {
         return;
     }
-    uint64_t now = tb->state.last_tick_ms ? tb->state.last_tick_ms : 1u;
+    uint64_t now = now_ms ? now_ms : (tb->state.last_tick_ms ? tb->state.last_tick_ms : 1u);
     for (int32_t i = 0; i < n_tabs; i++) {
         wui_tk_hover_anim_set_target(
             &tb->state.tabs[i].slide, (i >= lo && i < hi) ? disp : 0.0f, now);
@@ -361,35 +420,49 @@ static bool drag_motion(
     wui_tk_tabbar *tb,
     int32_t n_tabs,
     wui_tk_vec2i size,
-    wui_tk_vec2i p) {
+    wui_tk_vec2i p,
+    uint64_t now_ms) {
     if (!tb || tb->state.drag_state == WUI_TK_TAB_DRAG_NONE || n_tabs < 1) {
         return false;
     }
     tb->state.drag_pos = p;
     int32_t dx = p.x - tb->state.drag_origin.x;
     int32_t dy = p.y - tb->state.drag_origin.y;
+    const wui_tk_css_scale_ctx *ctx = tb_ctx(tb);
+    int32_t slop = wui_tk_ctx_px(ctx, 5);
+    if (slop < 1) {
+        slop = 1;
+    }
 
     if (tb->state.drag_state == WUI_TK_TAB_DRAG_PENDING) {
-        if (dx * dx + dy * dy < 25) {
+        if ((int64_t)dx * dx + (int64_t)dy * dy < (int64_t)slop * slop) {
             return false;
         }
         tb->state.drag_state = WUI_TK_TAB_DRAG_REORDER;
+        if (tb->state.drag_tab >= 0 && tb->state.drag_tab < tb->state.tab_cap) {
+            tb_clear_ripples(&tb->state.tabs[tb->state.drag_tab]);
+        }
     }
 
     int32_t h = tb_bar_height(tb, tb_css_height(tb), n_tabs);
-    if (p.y > h + 25 || p.y < -25 || p.x > size.x + 25 || p.x < -25) {
+    int32_t margin = wui_tk_ctx_px(ctx, 25);
+    if (p.y > h + margin || p.y < -margin || p.x > size.x + margin || p.x < -margin) {
         tb->state.drag_state = WUI_TK_TAB_DRAG_DETACH;
     } else {
         tb->state.drag_state = WUI_TK_TAB_DRAG_REORDER;
     }
 
     tb_layout l = tb_layout_for(tb, n_tabs, size);
-    int32_t stride = l.tab_width + l.gap;
+    float stride_f = l.share > 0.0f ? l.share + (float)l.gap : (float)(l.tab_width + l.gap);
 
     if (tb->state.drag_state == WUI_TK_TAB_DRAG_REORDER) {
-        int32_t tab_center_x = p.x - tb->state.drag_grab_x + l.tab_width / 2;
-        int32_t rel_x = tab_center_x - l.pad.left;
-        int32_t slot = stride > 0 ? (rel_x + stride / 2) / stride : 0;
+        /* tab_x is the dragged tab's left edge; adding half a stride rounds
+         * symmetrically to the nearest slot once the tab crosses a midpoint. */
+        int32_t tab_x = p.x - tb->state.drag_grab_x;
+        int32_t rel_x = tab_x - l.pad.left;
+        int32_t slot = stride_f > 0.0f
+            ? (int32_t)floorf(((float)rel_x + stride_f * 0.5f) / stride_f)
+            : 0;
         if (slot < 0) slot = 0;
         if (slot >= n_tabs) slot = n_tabs - 1;
         tb->state.drag_target_slot = slot;
@@ -399,15 +472,15 @@ static bool drag_motion(
         if (tb->state.drag_tab < slot) {
             lo = tb->state.drag_tab + 1;
             hi = slot + 1;
-            disp = -(float)stride;
+            disp = -stride_f;
         } else if (tb->state.drag_tab > slot) {
             lo = slot;
             hi = tb->state.drag_tab;
-            disp = +(float)stride;
+            disp = +stride_f;
         }
-        tb_slide_tabs_to(tb, n_tabs, lo, hi, disp);
+        tb_slide_tabs_to(tb, n_tabs, lo, hi, disp, now_ms);
     } else if (tb->state.drag_state == WUI_TK_TAB_DRAG_DETACH) {
-        tb_slide_tabs_to(tb, n_tabs, tb->state.drag_tab + 1, n_tabs, -(float)stride);
+        tb_slide_tabs_to(tb, n_tabs, tb->state.drag_tab + 1, n_tabs, -stride_f, now_ms);
     }
     return true;
 }
@@ -517,7 +590,8 @@ static void external_drag_at(
         slot = 0;
     }
     tb->state.external_slot = slot;
-    tb_slide_tabs_to(tb, n_tabs, slot, n_tabs, (float)(l.tab_width + l.gap));
+    float stride_f = l.share > 0.0f ? l.share + (float)l.gap : (float)(l.tab_width + l.gap);
+    tb_slide_tabs_to(tb, n_tabs, slot, n_tabs, stride_f, 0u);
 }
 
 static wui_tk_tabbar *tb_of(const wui_tk_widget *widget) {
@@ -717,9 +791,12 @@ static bool drag_moved(
     wui_tk_tabbar *tb,
     wui_tk_vec2i local,
     wui_tk_vec2i pos,
+    uint64_t now_ms,
     uint32_t modifiers) {
     int32_t n = tb->state.n_tabs;
-    drag_motion(tb, n, tb->state.size, local);
+    if (!drag_motion(tb, n, tb->state.size, local, now_ms)) {
+        return true;
+    }
     wui_tk_widget_invalidate_flags(&tb->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
     int32_t tab = tb->state.drag_tab;
     wui_tk_tab_drag_state state = (wui_tk_tab_drag_state)tb->state.drag_state;
@@ -734,6 +811,8 @@ static bool drag_moved(
         tear.modifiers = modifiers;
         if (wui_tk_widget_notify(&tb->widget, tear)) {
             drag_cancel(tb);
+            tb->state.pressed_tab = -1;
+            wui_tk_widget_invalidate_flags(&tb->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
             wui_tk_widget_release_pointer(&tb->widget);
             return true;
         }
@@ -863,7 +942,7 @@ static bool tb_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
         (pe->kind == WUI_TK_POINTER_RELEASE && pe->button == 0u)) {
         clear_auxiliary_press(tb);
     }
-    if (pe->kind == WUI_TK_POINTER_RELEASE && tb->state.pressed_tab >= 0) {
+    if (pe->kind == WUI_TK_POINTER_RELEASE && pe->button == 0u && tb->state.pressed_tab >= 0) {
         tb->state.pressed_tab = -1;
         wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
     }
@@ -881,24 +960,47 @@ static bool tb_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
     }
     case WUI_TK_POINTER_MOTION:
         if (tb->state.drag_state != WUI_TK_TAB_DRAG_NONE) {
-            return drag_moved(tb, local, pe->pos, pe->mods);
+            return drag_moved(tb, local, pe->pos, event->time_ms, pe->mods);
         }
-        hover(tb, tb_hit_at(tb, tb->state.n_tabs, tb->state.size, local), event->time_ms, pe->mods);
+        {
+            tb_hit hit = tb_hit_at(tb, tb->state.n_tabs, tb->state.size, local);
+            if (tb->state.pressed_new && !hit.on_new) {
+                tb->state.pressed_new = false;
+                wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+            }
+            if (tb->state.pressed_close >= 0 &&
+                (!hit.on_close || hit.index != tb->state.pressed_close)) {
+                tb->state.pressed_close = -1;
+                wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+            }
+            hover(tb, hit, event->time_ms, pe->mods);
+        }
         return false;
     case WUI_TK_POINTER_PRESS:
+        if (tb->state.drag_state != WUI_TK_TAB_DRAG_NONE) {
+            return true;
+        }
         if (!on_bar) {
             return false;
         }
         {
             tb_hit hit = tb_hit_at(tb, tb->state.n_tabs, tb->state.size, local);
-            if (hit.index >= 0 || hit.on_new) {
+            if (pe->button == 0u && (hit.index >= 0 || hit.on_new)) {
                 focus_item(tb, hit.on_new ? tb->state.n_tabs : hit.index, false, pe->mods);
             }
         }
         return pressed(tb, pe, local, event->time_ms);
     case WUI_TK_POINTER_RELEASE:
         if (pe->button == 0u && tb->state.drag_state != WUI_TK_TAB_DRAG_NONE) {
-            return drag_released(tb, pe->mods);
+            bool was_dragging = wui_tk_tabbar_is_dragging(tb);
+            bool had_hover = tb->state.hover_tab >= 0 || tb->state.hover_close >= 0 ||
+                tb->state.hover_new;
+            bool handled = drag_released(tb, pe->mods);
+            if (!widget->impl.destroyed && (was_dragging || had_hover)) {
+                hover(tb, tb_hit_at(tb, tb->state.n_tabs, tb->state.size, local),
+                      event->time_ms, pe->mods);
+            }
+            return handled;
         }
         return on_bar;
     default:
@@ -930,10 +1032,11 @@ static uint64_t tb_tick(wui_tk_widget *widget, uint64_t now_ms) {
     wui_tk_tabbar *tb = tb_of(widget);
     int32_t css_height = tb_css_height(tb);
     int32_t before = tb_bar_height(tb, css_height, tb->state.n_tabs);
-    bool animating = bar_tick(tb, tb->state.size, now_ms);
+    bool changed = false;
+    bool animating = bar_tick(tb, tb->state.size, now_ms, &changed);
     if (tb_bar_height(tb, css_height, tb->state.n_tabs) != before) {
         wui_tk_widget_invalidate(widget);
-    } else if (animating) {
+    } else if (animating || changed) {
         wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
     }
     return animating ? now_ms : 0u;
@@ -1275,6 +1378,20 @@ void wui_tk_tabbar_set_tabs(
     bool count_changed = (prev_n != n);
     tb->state.n_tabs = n;
     tb_ensure_tabs(tb, n);
+    if (count_changed && tb->state.pressed_new) {
+        tb->state.pressed_new = false;
+    }
+    if (tb->state.pressed_tab >= n ||
+        (tb->state.pressed_tab >= 0 && tb->state.pressed_tab < tb->state.tab_cap &&
+         tb->state.tabs[tb->state.pressed_tab].closing)) {
+        tb->state.pressed_tab = -1;
+    }
+    if (tb->state.drag_state != WUI_TK_TAB_DRAG_NONE &&
+        (tb->state.drag_tab < 0 || tb->state.drag_tab >= n ||
+         (tb->state.drag_tab < tb->state.tab_cap && tb->state.tabs[tb->state.drag_tab].closing))) {
+        drag_cancel(tb);
+        wui_tk_widget_release_pointer(&tb->widget);
+    }
     if (n < prev_n) {
         clear_hover(tb, 0u);
     }
@@ -1315,6 +1432,7 @@ bool wui_tk_tabbar_insert_tab(wui_tk_tabbar *tb, int32_t slot) {
     if (slot <= tb->state.keyboard_index) {
         tb->state.keyboard_index++;
     }
+    tb->state.pressed_tab = -1;
     clear_hover(tb, 0u);
     wui_tk_widget_invalidate_flags(&tb->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
     return true;
@@ -1328,6 +1446,8 @@ bool wui_tk_tabbar_remove_tab(wui_tk_tabbar *tb, int32_t index) {
         drag_cancel(tb);
         wui_tk_widget_release_pointer(&tb->widget);
     }
+    tb->state.pressed_tab = -1;
+    tb->state.pressed_close = -1;
     memmove(&tb->state.tabs[index], &tb->state.tabs[index + 1],
             (size_t)(tb->state.tab_cap - index - 1) * sizeof(*tb->state.tabs));
     tb->state.tab_cap--;
@@ -1367,6 +1487,7 @@ void wui_tk_tabbar_move_tab(wui_tk_tabbar *tb, int32_t from, int32_t to) {
     } else if (from > to && tb->state.keyboard_index >= to && tb->state.keyboard_index < from) {
         tb->state.keyboard_index++;
     }
+    tb->state.pressed_tab = -1;
     clear_hover(tb, 0u);
     wui_tk_widget_invalidate_flags(&tb->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
 }
