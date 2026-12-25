@@ -68,6 +68,10 @@ static uint64_t frame_timer_due(void *userdata, uint64_t id, uint64_t interval_n
     (void)interval_ns;
     wui_tk_app_window *window = userdata;
     yasl_app_window *state = window->state;
+    if (state->display_lost) {
+        state->frame_timer = 0u;
+        return 0u;
+    }
     int wait_ms = 0;
     if (state->frame_ticks++ > 0u) {
         wait_ms = window->draw ? window->draw(window, false) : -1;
@@ -93,6 +97,9 @@ static void schedule_frame(wui_tk_app_window *window, int wait_ms) {
 static void yasl_app_refresh(yasl_surface *surface) {
     wui_tk_app_window *window = yasl_surface_get_userdata(surface);
     yasl_app_window *state = window->state;
+    if (state->display_lost) {
+        return;
+    }
     if (!window->draw || state->dispatching) {
         window->changed = true;
         return;
@@ -280,7 +287,11 @@ static void handle_event(wui_tk_app_window *window, const yasl_event *event) {
     yasl_app_window *state = window->state;
     if (event->type == YASL_EVENT_DISPLAY_LOST) {
         state->display_lost = true;
+        cancel_frame_timer(state);
         wui_tk_yasl_present_flush(&state->present);
+        return;
+    }
+    if (state->display_lost) {
         return;
     }
     if (event->surface && event->surface != state->surface) {
@@ -333,7 +344,11 @@ static void yasl_app_on_event(void *userdata, const yasl_event *event) {
     state->dispatching = true;
     handle_event(window, event);
     state->dispatching = false;
-    schedule_frame(window, 0);
+    if (state->display_lost) {
+        cancel_frame_timer(state);
+    } else {
+        schedule_frame(window, 0);
+    }
 }
 
 static void yasl_app_copy(void *userdata, wui_tk_str text) {
@@ -468,12 +483,15 @@ static void yasl_app_close(wui_tk_app_window *window) {
     wui_tk_host_metal_observer_detach(state->metal_observer);
     state->metal_observer = NULL;
 #endif
+    cancel_frame_timer(state);
     wui_tk_yasl_present_flush(&state->present);
     if (state->surface) {
         if (state->gpu_attachment) {
             wui_tk_yasl_gpu_detach(state->gpu_attachment, state->surface);
+            state->gpu_attachment = NULL;
         }
         (void)yasl_surface_destroy(state->surface);
+        state->surface = NULL;
     }
     if (state->initialized) {
         (void)yasl_shutdown();
@@ -486,6 +504,9 @@ static void yasl_app_close(wui_tk_app_window *window) {
 
 static wui_tk_status yasl_app_pump(wui_tk_app_window *window, int timeout_ms) {
     yasl_app_window *state = window->state;
+    if (state->display_lost) {
+        return WUI_TK_ERR_IO;
+    }
     state->frame_ticks = 0u;
     schedule_frame(window, timeout_ms > 0 ? timeout_ms : -1);
     int result = yasl_loop_step(state->loop, timeout_ms);
@@ -552,6 +573,10 @@ static wui_tk_status yasl_app_present_cpu(
     (void)geometry;
 #ifdef WUI_TK_ENABLE_CPU_RENDER
     yasl_app_window *state = window->state;
+    if (state->display_lost) {
+        window->retry_frame = false;
+        return WUI_TK_ERR_IO;
+    }
     /* An opaque clear color covers every pixel, so the compositor can skip what lies under
      * the window and, with an XRGB8888 buffer, blending. */
     bool opaque = clear.a == 255u;

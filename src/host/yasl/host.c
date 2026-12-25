@@ -307,7 +307,8 @@ static void draw_windows(wui_tk_yasl_host *host)
 {
     for (int i = 0; i < host->count; i++) {
         wui_tk_yasl_window *w = host->windows[i];
-        if (!w->surface || w->closed || w->suspended) {
+        if (!w->surface || w->closed || w->suspended ||
+            (w->display_lost && wui_tk_yasl_surface_offline(w->surface))) {
             continue;
         }
         /* The main surface first, then the popups that are due. Take the intent
@@ -535,10 +536,13 @@ static bool dispatch_event(wui_tk_yasl_host *host, const struct yasl_event *ev)
         }
         return true;
     case YASL_EVENT_DISPLAY_LOST:
-        /* No frame shows until the display returns, so the tracked frames
-         * resolve now and no frame waits for its start. */
+        /* Release renderer targets and GPU surfaces while YASL still keeps the
+         * old display open, and stop frame pacing until the display returns. */
         for (int i = 0; i < host->count; i++) {
-            wui_tk_yasl_window_present_stop(host->windows[i]);
+            wui_tk_yasl_window_display_lost(host->windows[i]);
+        }
+        for (wui_tk_yasl_window *cw = host->closing; cw; cw = cw->next_closing) {
+            wui_tk_yasl_window_display_lost(cw);
         }
         if (ev->action == YASL_LOST_FINAL &&
             wui_tk_yasl_host_request_quit(host) && host->hooks.quit) {
@@ -546,13 +550,10 @@ static bool dispatch_event(wui_tk_yasl_host *host, const struct yasl_event *ev)
         }
         return true;
     case YASL_EVENT_DISPLAY_RESTORED:
-        /* The platform lost every surface, so each one draws again at once. */
+        /* Rebuild detached GPU surfaces and request a fresh draw for every
+         * live surface on the restored display. */
         for (int i = 0; i < host->count; i++) {
-            wui_tk_yasl_window *w = host->windows[i];
-            wui_tk_yasl_window_repaint_all(w);
-            for (int j = 0; j < w->native_count; j++) {
-                wui_tk_yasl_window_native_request_draw(w, w->natives[j].surface);
-            }
+            wui_tk_yasl_window_display_restored(host->windows[i]);
         }
         return true;
     default:
@@ -586,6 +587,10 @@ static bool dispatch_event(wui_tk_yasl_host *host, const struct yasl_event *ev)
         }
         break;
     case YASL_EVENT_REFRESH:
+        if ((w->display_lost && wui_tk_yasl_surface_offline(ev->surface)) ||
+            wui_tk_yasl_window_native_gpu_detached(w, ev->surface)) {
+            return false;
+        }
         /* A refresh is the paced answer to a redraw request. It names one
          * surface, so only that surface draws. An unpaced window draws from
          * its own intent instead. A main surface frame that the pacer plans

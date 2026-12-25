@@ -394,14 +394,27 @@ bool wayland_surface_minimize(struct yasl_surface *s)
     return true;
 }
 
+/* Wayland wire messages are limited to 4,096 bytes (WL_MAX_MESSAGE_SIZE);
+ * xdg_toplevel.set_title uses an 8-byte header, a 4-byte string length, and
+ * a trailing NUL byte, leaving 4,083 payload bytes. */
+enum { WAYLAND_TITLE_MAX_BYTES = 4083 };
+
 void wayland_surface_set_title(struct yasl_surface *s, const char *title)
 {
     struct wayland_surface *w = (struct wayland_surface *)s;
     if (!w || !title) return;
     char *copy = yasl_private_utf8_sanitize_dup(title);
     if (!copy) return;
+    size_t len = strlen(copy);
+    if (len > WAYLAND_TITLE_MAX_BYTES) {
+        size_t cut = WAYLAND_TITLE_MAX_BYTES;
+        while (cut > 0 && ((unsigned char)copy[cut] & 0xc0u) == 0x80u) cut--;
+        copy[cut] = '\0';
+        char *shrunk = realloc(copy, cut + 1);
+        if (shrunk) copy = shrunk;
+    }
     free(w->title); w->title = copy;
-    if (w->toplevel) xdg_toplevel_set_title(w->toplevel, copy);
+    if (w->toplevel && (!w->conn || !w->conn->lost)) xdg_toplevel_set_title(w->toplevel, copy);
 }
 
 void wayland_surface_schedule_redraw(struct yasl_surface *s)

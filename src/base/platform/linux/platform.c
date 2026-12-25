@@ -131,9 +131,82 @@ void wui_tk_platform_open_url(const char *url) {
     wui_tk_proc_spawn_detached(argv);
 }
 
+static void format_notify_app_arg(char *out, size_t out_cap) {
+    const wui_tk_app_identity *identity = wui_tk_app_identity_current();
+    const char *start = NULL;
+    size_t len = 0u;
+    if (identity) {
+        const char *id = identity->id;
+        size_t max_len = sizeof(identity->id) - 1u;
+        size_t i = 0u;
+        while (i < max_len && id[i] != '\0' && (id[i] == ' ' || id[i] == '\t')) {
+            i++;
+        }
+        size_t end = i;
+        while (end < max_len && id[end] != '\0') {
+            end++;
+        }
+        while (end > i && (id[end - 1u] == ' ' || id[end - 1u] == '\t')) {
+            end--;
+        }
+        if (end > i) {
+            start = id + i;
+            len = end - i;
+        }
+    }
+    if (!start) {
+        start = "wui_tk";
+        len = sizeof("wui_tk") - 1u;
+    }
+    snprintf(out, out_cap, "--app-name=%.*s", (int)len, start);
+}
+
 void wui_tk_platform_notify(const char *title, const char *body) {
-    char *const argv[] = { "notify-send", (char *)title, (char *)body, NULL };
+    const char *safe_title = title ? title : "";
+    const char *safe_body = body ? body : "";
+    /* Use the '=' form so leading dashes in the application ID stay inside the
+     * option value rather than starting another flag. */
+    char app_arg[sizeof("--app-name=") + sizeof(((wui_tk_app_identity *)0)->id)];
+    format_notify_app_arg(app_arg, sizeof(app_arg));
+
+    /* Insert U+200C after '<' and '&' so notification daemons that interpret
+     * body text as Pango markup display tags and entities as literal text. */
+    char *escaped_alloc = NULL;
+    const char *escaped_body = safe_body;
+    size_t body_len = strlen(safe_body);
+    size_t markup_chars = 0u;
+    for (size_t i = 0u; i < body_len; i++) {
+        if (safe_body[i] == '<' || safe_body[i] == '&') {
+            markup_chars++;
+        }
+    }
+    if (markup_chars > 0u) {
+        if (markup_chars > (SIZE_MAX - 1u - body_len) / 3u) {
+            return;
+        }
+        escaped_alloc = malloc(body_len + markup_chars * 3u + 1u);
+        if (!escaped_alloc) {
+            return;
+        }
+        size_t pos = 0u;
+        for (size_t i = 0u; i < body_len; i++) {
+            char c = safe_body[i];
+            escaped_alloc[pos++] = c;
+            if (c == '<' || c == '&') {
+                escaped_alloc[pos++] = '\xe2';
+                escaped_alloc[pos++] = '\x80';
+                escaped_alloc[pos++] = '\x8c';
+            }
+        }
+        escaped_alloc[pos] = '\0';
+        escaped_body = escaped_alloc;
+    }
+
+    char *const argv[] = {
+        "notify-send", app_arg, "--", (char *)safe_title, (char *)escaped_body, NULL,
+    };
     wui_tk_proc_spawn_detached(argv);
+    free(escaped_alloc);
 }
 
 void wui_tk_platform_bell(void) {

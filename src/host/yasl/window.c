@@ -250,6 +250,9 @@ static uint64_t window_frame_due(void *userdata, uint64_t id, uint64_t interval_
     (void)interval_ns;
     wui_tk_yasl_window *w = userdata;
     w->frame_timer = 0;
+    if (w->closed || (w->display_lost && wui_tk_yasl_surface_offline(w->surface))) {
+        return 0;
+    }
     wui_tk_yasl_window_native_request_draw(w, w->surface);
     wui_tk_yasl_host_schedule(w->host);
     return 0;
@@ -336,6 +339,105 @@ void wui_tk_yasl_window_present_stop(wui_tk_yasl_window *w)
     wui_tk_yasl_present_flush(&w->present);
 }
 
+bool wui_tk_yasl_surface_offline(const struct yasl_surface *s)
+{
+    struct yasl_native nat = {0};
+    return s && yasl_surface_get_native(s, &nat) == -ENOTCONN;
+}
+
+bool wui_tk_yasl_window_native_gpu_detached(
+    const wui_tk_yasl_window *w,
+    const struct yasl_surface *s)
+{
+    for (int i = 0; w && s && i < w->native_count; i++) {
+        if (w->natives[i].surface == s) {
+            return w->natives[i].gpu_detached;
+        }
+    }
+    return false;
+}
+
+static void native_release_gpu(
+    wui_tk_yasl_window *w,
+    struct wui_tk_yasl_native *n,
+    bool mark_detached)
+{
+    if (n->surface) {
+        wui_tk_yasl_gpu_clear_cursor(n->surface);
+        if (n->surface == w->surface) {
+            w->cursor_overlay_active = false;
+        }
+    }
+    /* Destroy renderer targets (VkSwapchainKHR) before detaching the GPU
+     * surface (VkSurfaceKHR), while YASL still keeps the display open. */
+    wui_tk_framebuffer_history_release(&n->history);
+    if (n->gpu_layer) {
+        wui_tk_yasl_gpu_detach(n->gpu_layer, n->surface);
+        n->gpu_layer = NULL;
+        if (mark_detached) {
+            n->gpu_detached = true;
+        }
+    }
+}
+
+void wui_tk_yasl_window_display_lost(wui_tk_yasl_window *w)
+{
+    if (!w) {
+        return;
+    }
+    w->display_lost = true;
+    wui_tk_yasl_window_present_stop(w);
+    for (int i = 0; i < w->native_count; i++) {
+        struct wui_tk_yasl_native *n = &w->natives[i];
+        n->needs_draw = false;
+        n->repaint = true;
+        native_release_gpu(w, n, true);
+    }
+}
+
+void wui_tk_yasl_window_display_restored(wui_tk_yasl_window *w)
+{
+    if (!w || w->closed) {
+        return;
+    }
+    /* A second disconnect can occur before this event is delivered; wait for
+     * the matching DISPLAY_LOST and the subsequent reconnect. */
+    if (w->surface && wui_tk_yasl_surface_offline(w->surface)) {
+        return;
+    }
+    w->display_lost = false;
+    wui_tk_yasl_window_repaint_all(w);
+    for (int i = 0; i < w->native_count; i++) {
+        struct wui_tk_yasl_native *n = &w->natives[i];
+        if (!n->surface) {
+            continue;
+        }
+        if (n->gpu_detached) {
+            if (!w->has_gpu_device) {
+                continue;
+            }
+#if !defined(__APPLE__)
+            if (!yasl_has_feature(YASL_FEATURE_VULKAN)) {
+                fprintf(stderr, "window: Vulkan unavailable after display restore\n");
+                continue;
+            }
+#endif
+            void *layer = wui_tk_yasl_gpu_attach(n->surface, &w->gpu_device);
+            if (!layer) {
+                fprintf(stderr,
+                        "window: failed to re-attach GPU surface after display restore: %s\n",
+                        strerror(errno));
+                continue;
+            }
+            n->gpu_layer = layer;
+            n->gpu_detached = false;
+            n->failing = false;
+        }
+        n->repaint = true;
+        wui_tk_yasl_window_native_request_draw(w, n->surface);
+    }
+}
+
 uint64_t wui_tk_yasl_window_test_mark_present(wui_tk_yasl_window *w)
 {
     if (!w || !w->surface) {
@@ -360,7 +462,7 @@ static bool window_main_native_add(wui_tk_yasl_window *w, struct yasl_surface *s
 
 void wui_tk_yasl_window_redraw(wui_tk_yasl_window *w)
 {
-    if (!w || !w->surface || w->closed || w->suspended) {
+    if (!w || !w->surface || w->closed || w->suspended || w->display_lost) {
         return;
     }
     if (w->unpaced) {
@@ -527,15 +629,7 @@ void wui_tk_yasl_window_native_remove(
     if (!n) {
         return;
     }
-    wui_tk_yasl_gpu_clear_cursor(s);
-    if (s == w->surface) {
-        w->cursor_overlay_active = false;
-    }
-    wui_tk_framebuffer_history_release(&n->history);
-    if (n->gpu_layer) {
-        wui_tk_yasl_gpu_detach(n->gpu_layer, n->surface);
-        n->gpu_layer = NULL;
-    }
+    native_release_gpu(w, n, false);
     wui_tk_yasl_present_watch_unref(n->watch);
     free(n->pixels);
     *n = w->natives[--w->native_count];
@@ -630,7 +724,7 @@ struct gpu_draw {
  * when the window draws unpaced, so a failing draw cannot spin. */
 static void window_retry(wui_tk_yasl_window *w, struct yasl_surface *s)
 {
-    if (w && !w->closed && s) {
+    if (w && !w->closed && !w->display_lost && s) {
         yasl_surface_request_frame(s);
     }
 }
@@ -667,7 +761,8 @@ void wui_tk_yasl_window_native_draw(
     struct yasl_surface *s)
 {
     struct wui_tk_yasl_native *n = native_find(w, s);
-    if (!n || w->closed) {
+    if (!n || w->closed || n->gpu_detached ||
+        (w->display_lost && wui_tk_yasl_surface_offline(s))) {
         return;
     }
     bool is_main = (s == w->surface);
@@ -785,7 +880,7 @@ static void host_on_event(void *userdata, const struct yasl_event *ev)
 static void on_refresh(struct yasl_surface *s)
 {
     wui_tk_yasl_window *w = yasl_surface_get_userdata(s);
-    if (!w || w->closed || w->suspended) {
+    if (!w || w->closed || w->suspended || w->display_lost) {
         return;
     }
     wui_tk_yasl_host *host = w->host;
@@ -984,9 +1079,16 @@ wui_tk_yasl_window *wui_tk_yasl_window_open(
         w->surface = window_surface_create(&options);
     }
     if (!w->surface || !window_main_native_add(w, w->surface)) {
+        if (layer && w->surface) {
+            wui_tk_yasl_gpu_detach(layer, w->surface);
+        }
         goto fail;
     }
     w->natives[w->native_count - 1].gpu_layer = layer;
+    if (layer && device) {
+        w->gpu_device = *(const wui_tk_gpu_native_handles *)device;
+        w->has_gpu_device = true;
+    }
     wui_tk_yasl_window_configure_pacer(w, yasl_get_backend() == YASL_BACKEND_X11,
                                        yasl_surface_frame_interval_ns(w->surface));
     if (w->has_bg) {

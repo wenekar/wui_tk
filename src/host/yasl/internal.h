@@ -7,6 +7,7 @@
 #include <yasl/yasl.h>
 #include "host/yasl/present.h"
 #include "wui_tk/damage.h"
+#include "wui_tk/gpu.h"
 #include "wui_tk/grid.h"
 #include "wui_tk/host_spi.h"
 #include "wui_tk/host_yasl.h"
@@ -55,6 +56,9 @@ struct wui_tk_yasl_native {
      * surface paints every pixel. */
     bool repaint;
     bool failing;
+    /* The GPU layer was detached on display loss and awaits re-attachment on
+     * display restore; never fall back to CPU draws on this native surface. */
+    bool gpu_detached;
 };
 
 struct wui_tk_yasl_fifo {
@@ -186,6 +190,11 @@ struct wui_tk_yasl_window {
     uint32_t scale_120;
     int modifiers;
 
+    /* Retained copy of the GPU device handles passed when opening this window,
+     * used to re-attach GPU surfaces after YASL_EVENT_DISPLAY_RESTORED. */
+    wui_tk_gpu_native_handles gpu_device;
+    bool has_gpu_device;
+    bool display_lost;
     bool key_text_pending;
     /* The pen tip touches the surface. Pen events carry no button mask. */
     bool pen_contact;
@@ -219,6 +228,14 @@ void wui_tk_yasl_window_frame_timer_stop(wui_tk_yasl_window *w);
 /* Deletes the frame timer of w, discards any pending plan, and reports every
  * tracked frame of w that has no report yet as untracked. */
 void wui_tk_yasl_window_present_stop(wui_tk_yasl_window *w);
+bool wui_tk_yasl_surface_offline(const struct yasl_surface *s);
+bool wui_tk_yasl_window_native_gpu_detached(
+    const wui_tk_yasl_window *w,
+    const struct yasl_surface *s);
+/* Tears down renderer targets and GPU surfaces of w while YASL still keeps the
+ * lost display open, before reconnect disconnects the display. */
+void wui_tk_yasl_window_display_lost(wui_tk_yasl_window *w);
+void wui_tk_yasl_window_display_restored(wui_tk_yasl_window *w);
 /* Plans the frame that a REFRESH of the main surface of w answers, unless a draw
  * of the main surface is already due. Returns true when the frame timer of w
  * starts the draw later. */
