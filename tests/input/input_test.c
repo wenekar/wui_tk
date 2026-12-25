@@ -571,6 +571,12 @@ int main(void) {
            WUI_TK_COMMAND_FONT_SMALLER);
     assert(SC(&lin, .codepoint = '=', .shifted = '+', .base = '=',
               .mods = ctrl_shift) == WUI_TK_COMMAND_NONE);
+    /* An ASCII label skips the US-position fallback so keys such as Turkish Q
+     * '*' do not match Ctrl+'-'. A non-ASCII label keeps the fallback. */
+    assert(SC(&lin, .codepoint = '*', .shifted = '?', .base = '-',
+              .mods = WUI_TK_INPUT_MOD_CTRL) == WUI_TK_COMMAND_NONE);
+    assert(SC(&lin, .codepoint = 0x441u, .base = 'c',
+              .mods = ctrl_shift) == WUI_TK_COMMAND_COPY);
 #endif
 #ifdef __APPLE__
     assert(SC(&mac, .codepoint = '4', .shifted = '+', .base = '4',

@@ -2,6 +2,10 @@
  * deliberately exercises text insertion when no input method is available. */
 #define _POSIX_C_SOURCE 200809L
 #include <locale.h>
+#include <X11/XKBlib.h>
+/* Simulate an X server whose keymap omits xkb_geometry, where XkbGetKeyboard returns NULL. */
+#define XkbGetKeyboard(dpy, which, dev) \
+    ((void)(dpy), (void)(which), (void)(dev), (XkbDescPtr)NULL)
 #include "../../src/platform/x11/window.c"
 
 static struct paste_request *add_paste_request(struct x11_display *d, struct x11_surface *s,
@@ -452,6 +456,23 @@ static void check_xim_callbacks(struct yasl_private_display *display, struct x11
     }
 }
 
+/* With XkbGetKeyboard returning NULL, refresh_keyboard() must still load key names. */
+static void check_keymap_without_geometry(struct yasl_private_display *display,
+                                          struct x11_surface *s)
+{
+    struct x11_display *d = (struct x11_display *)display;
+    refresh_keyboard(d);
+
+    unsigned esc = XKeysymToKeycode(d->native, XK_Escape);
+    assert(esc != 0);
+    drain_display_events(display);
+    key_press(s, esc, 0, false);
+    struct yasl_private_event key = next_type(display, YASL_PRIVATE_EVENT_KEY);
+    assert(key.key.key == YASL_KEY_ESCAPE);
+    key_press(s, esc, 0, true);
+    (void)next_type(display, YASL_PRIVATE_EVENT_KEY);
+}
+
 int main(void)
 {
     struct yasl_private_display_spec ds = {.backend = YASL_PRIVATE_BACKEND_X11};
@@ -462,6 +483,7 @@ int main(void)
     struct yasl_surface *surface = yasl_private_surface_create_toplevel(base, &spec);
     assert(surface);
     struct x11_surface *s = (struct x11_surface *)surface;
+    check_keymap_without_geometry(base, s);
     XIC saved_ic = s->ic;
     s->ic = NULL;
     unsigned code = XKeysymToKeycode(d->native, XK_a);

@@ -98,6 +98,94 @@ static void sync_ime_commit(struct mc *mc, yasl_surface *surf, uint64_t after_se
                            after_seq, MC_DEFAULT_TIMEOUT_MS, NULL));
 }
 
+static void expect_no_text(yasl_surface *surf)
+{
+    assert(mc_display_roundtrip(surf) == 0);
+    yasl_event ev;
+    while (yasl_wait_event(&ev, 0) > 0)
+        assert(ev.type != YASL_EVENT_TEXT);
+}
+
+static void check_keypad_num_lock(struct mc *mc, yasl_surface *surf)
+{
+    assert(mc_send_keyboard_keymap_rmlvo(mc, 0, NULL, NULL, "us", NULL, NULL));
+    uint32_t num_mask = mc_seat_mod_mask(mc, 0, "NumLock");
+    assert(num_mask != 0);
+
+    send_mods(mc, 0, 0);
+    send_key(mc, KEY_KP4, true);
+    yasl_event ev = next_input(surf, YASL_EVENT_KEY);
+    assert(ev.action == YASL_KEY_PRESS && ev.key.key == YASL_KEY_KP_4);
+    assert(ev.key.codepoint == 0 && ev.mods == 0);
+    assert(ev.key.text_input == YASL_KEY_TEXT_NONE);
+    expect_no_input(surf);
+    send_key(mc, KEY_KP4, false);
+    ev = next_input(surf, YASL_EVENT_KEY);
+    assert(ev.action == YASL_KEY_RELEASE);
+
+    send_mods(mc, 0, num_mask);
+    send_key(mc, KEY_KP4, true);
+    ev = next_input(surf, YASL_EVENT_KEY);
+    assert(ev.action == YASL_KEY_PRESS && ev.key.key == YASL_KEY_KP_4);
+    assert(ev.key.codepoint == '4' && ev.mods == YASL_MOD_NUM_LOCK);
+    assert(ev.key.text_input == YASL_KEY_TEXT_COMMIT && ev.key.text_id != 0);
+    uint64_t key_id = ev.key.text_id;
+    yasl_event text = next_input(surf, YASL_EVENT_TEXT);
+    assert(text.ime.key_id == key_id && strcmp(text.text, "4") == 0);
+    send_key(mc, KEY_KP4, false);
+    ev = next_input(surf, YASL_EVENT_KEY);
+    assert(ev.action == YASL_KEY_RELEASE);
+}
+
+static void check_ctrl_altgr_label(struct mc *mc, yasl_surface *surf)
+{
+    assert(mc_send_keyboard_keymap_rmlvo(mc, 0, NULL, NULL, "tr", NULL, NULL));
+    uint32_t ctrl_mask = mc_seat_mod_mask(mc, 0, "Control");
+    uint32_t mod5_mask = mc_seat_mod_mask(mc, 0, "Mod5");
+    assert(ctrl_mask != 0 && mod5_mask != 0);
+
+    send_mods(mc, ctrl_mask | mod5_mask, 0);
+    send_key(mc, KEY_9, true);
+    yasl_event ev = next_input(surf, YASL_EVENT_KEY);
+    assert(ev.action == YASL_KEY_PRESS && ev.key.key == YASL_KEY_9);
+    assert(ev.mods == YASL_MOD_CTRL && ev.key.codepoint == ']');
+    assert(ev.key.text_input == YASL_KEY_TEXT_NONE);
+    expect_no_input(surf);
+    send_key(mc, KEY_9, false);
+    ev = next_input(surf, YASL_EVENT_KEY);
+    assert(ev.action == YASL_KEY_RELEASE);
+}
+
+static void check_dead_key_cancel(struct mc *mc, yasl_surface *surf)
+{
+    static const uint32_t cancel_keys[] = { KEY_BACKSPACE, KEY_ESC };
+    static const enum yasl_key cancel_names[] = { YASL_KEY_BACKSPACE, YASL_KEY_ESCAPE };
+
+    assert(mc_send_keyboard_keymap_rmlvo(mc, 0, NULL, NULL, "us", "intl", NULL));
+    send_mods(mc, 0, 0);
+    for (size_t i = 0; i < sizeof(cancel_keys) / sizeof(cancel_keys[0]); i++) {
+        send_key(mc, KEY_APOSTROPHE, true);
+        yasl_event ev = next_input(surf, YASL_EVENT_KEY);
+        assert(ev.key.text_input == YASL_KEY_TEXT_COMPOSITION);
+        ev = next_input(surf, YASL_EVENT_COMPOSITION);
+        assert(strcmp(ev.text, "\xc2\xb4") == 0);
+        send_key(mc, KEY_APOSTROPHE, false);
+        ev = next_input(surf, YASL_EVENT_KEY);
+        assert(ev.action == YASL_KEY_RELEASE && ev.key.text_input == YASL_KEY_TEXT_COMPOSITION);
+
+        send_key(mc, cancel_keys[i], true);
+        ev = next_input(surf, YASL_EVENT_KEY);
+        assert(ev.action == YASL_KEY_PRESS && ev.key.key == cancel_names[i]);
+        assert(ev.key.text_input == YASL_KEY_TEXT_COMPOSITION && ev.key.text_id == 0);
+        expect_no_text(surf);
+
+        send_key(mc, cancel_keys[i], false);
+        ev = next_input(surf, YASL_EVENT_KEY);
+        assert(ev.action == YASL_KEY_RELEASE && ev.key.text_input == YASL_KEY_TEXT_COMPOSITION);
+        expect_no_text(surf);
+    }
+}
+
 int main(void)
 {
     struct compose_env cenv;
@@ -403,6 +491,10 @@ int main(void)
 
     assert(yasl_surface_set_text_input(surf, NULL) == 0);
     expect_no_input(surf);
+
+    check_keypad_num_lock(mc, surf);
+    check_ctrl_altgr_label(mc, surf);
+    check_dead_key_cancel(mc, surf);
 
     assert(yasl_surface_destroy(surf) == 0);
     assert(yasl_shutdown() == 0);

@@ -240,6 +240,50 @@ static void keypad_clear_test(void)
     assert(k.keypad == WUI_TK_INPUT_KEY_KP_BEGIN);
 }
 
+/* Without a character label, keypad digits and decimal navigate. With a label,
+ * each key preserves its digit or decimal identity. */
+static void keypad_navigation_test(void)
+{
+    static const struct {
+        enum yasl_key native;
+        uint32_t digit;
+        wui_tk_key nav;
+        wui_tk_key num;
+    } cases[] = {
+        { YASL_KEY_KP_0, '0', WUI_TK_INPUT_KEY_KP_INSERT,    WUI_TK_INPUT_KEY_KP_0 },
+        { YASL_KEY_KP_1, '1', WUI_TK_INPUT_KEY_KP_END,       WUI_TK_INPUT_KEY_KP_1 },
+        { YASL_KEY_KP_2, '2', WUI_TK_INPUT_KEY_KP_DOWN,      WUI_TK_INPUT_KEY_KP_2 },
+        { YASL_KEY_KP_3, '3', WUI_TK_INPUT_KEY_KP_PAGE_DOWN, WUI_TK_INPUT_KEY_KP_3 },
+        { YASL_KEY_KP_4, '4', WUI_TK_INPUT_KEY_KP_LEFT,      WUI_TK_INPUT_KEY_KP_4 },
+        { YASL_KEY_KP_5, '5', WUI_TK_INPUT_KEY_KP_BEGIN,     WUI_TK_INPUT_KEY_KP_5 },
+        { YASL_KEY_KP_6, '6', WUI_TK_INPUT_KEY_KP_RIGHT,     WUI_TK_INPUT_KEY_KP_6 },
+        { YASL_KEY_KP_7, '7', WUI_TK_INPUT_KEY_KP_HOME,      WUI_TK_INPUT_KEY_KP_7 },
+        { YASL_KEY_KP_8, '8', WUI_TK_INPUT_KEY_KP_UP,        WUI_TK_INPUT_KEY_KP_8 },
+        { YASL_KEY_KP_9, '9', WUI_TK_INPUT_KEY_KP_PAGE_UP,   WUI_TK_INPUT_KEY_KP_9 },
+        { YASL_KEY_KP_DECIMAL, '.', WUI_TK_INPUT_KEY_KP_DELETE, WUI_TK_INPUT_KEY_KP_DECIMAL },
+    };
+    fresh_window();
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        wui_tk_input_key_event k = feed_key(cases[i].native, 0, 0, 0);
+        assert(k.key == cases[i].nav);
+        assert(k.keypad == cases[i].nav);
+        assert(k.text == 0 && k.text_len == 0);
+
+        k = feed_key(cases[i].native, cases[i].digit, 0, 0);
+        assert(k.key == cases[i].num);
+        assert(k.keypad == cases[i].num);
+        assert(k.text == cases[i].digit);
+    }
+}
+
+/* The Num Lock modifier reaches the queued key event as WUI_TK_INPUT_MOD_NUM. */
+static void num_lock_modifier_test(void)
+{
+    fresh_window();
+    wui_tk_input_key_event k = feed_key(YASL_KEY_KP_1, '1', 0, YASL_MOD_NUM_LOCK);
+    assert(k.mods == WUI_TK_INPUT_MOD_NUM);
+}
+
 /* Caps Lock changes letter keys only. Shift cancels it on letters. */
 static void caps_lock_key_text_test(void)
 {
@@ -512,6 +556,8 @@ int main(void)
     other_drops_keep_their_type_test();
     composition_keeps_revision_test();
     pointer_click_count_test();
+    keypad_navigation_test();
+    num_lock_modifier_test();
     if (w) {
         wui_tk_yasl_window_destroy(w);
         w = NULL;
