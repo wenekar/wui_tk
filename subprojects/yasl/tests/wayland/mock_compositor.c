@@ -17,6 +17,12 @@
 #include <unistd.h>
 #include <xkbcommon/xkbcommon.h>
 
+/* libwayland added WL_MAX_MESSAGE_SIZE to public headers in 1.24; earlier
+ * releases enforce the same 4,096-byte wire limit internally. */
+#ifndef WL_MAX_MESSAGE_SIZE
+#define WL_MAX_MESSAGE_SIZE 4096u
+#endif
+
 /* Core and extension event opcodes emitted from compositor to client. */
 enum {
     EV_DISPLAY_ERROR = 0,
