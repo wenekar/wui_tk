@@ -97,8 +97,17 @@ static inline void fixture_font_name_string(fixture_font_buf *b, const char *s, 
 }
 
 /* Builds the font of family (printable ASCII, at most 63 bytes) into out and returns its byte
- * length, or 0 when family fails validation or the font does not fit out_cap bytes. */
-static inline size_t fixture_font_build(const char *family, uint8_t *out, size_t out_cap) {
+ * length, or 0 when family fails validation or the font does not fit out_cap bytes. When
+ * extra_lo > 0x007E and extra_lo <= extra_hi < 0xFFFF (at most 64 code points), also maps
+ * [extra_lo, extra_hi] to the box glyph. */
+static inline size_t fixture_font_build_extra_range(const char *family, uint32_t extra_lo,
+                                                    uint32_t extra_hi, uint8_t *out,
+                                                    size_t out_cap) {
+    bool has_extra = extra_lo > 0x007Eu && extra_lo <= extra_hi && extra_hi < 0xFFFFu;
+    uint32_t extra_count = has_extra ? (extra_hi - extra_lo + 1u) : 0u;
+    if (extra_count > 64u) {
+        return 0u;
+    }
     size_t family_len = family ? strlen(family) : 0u;
     if (family_len == 0u || family_len > 63u) {
         return 0u;
@@ -144,7 +153,7 @@ static inline size_t fixture_font_build(const char *family, uint8_t *out, size_t
     fixture_font_name_string(&t, "NONE", false);
     fixture_font_u16(&t, 0x0040u);
     fixture_font_u16(&t, 0x0020u);
-    fixture_font_u16(&t, 0x007Eu);
+    fixture_font_u16(&t, has_extra ? extra_hi : 0x007Eu);
     fixture_font_i16(&t, 800);
     fixture_font_i16(&t, -200);
     fixture_font_i16(&t, 0);
@@ -160,8 +169,10 @@ static inline size_t fixture_font_build(const char *family, uint8_t *out, size_t
     lens[T_OS2] = t.len;
     bool ok = t.ok;
 
-    /* A format 4 subtable maps U+0020-U+007E through a glyph ID array: the space to glyph 1
-     * and every other code point to glyph 2. */
+    /* A format 4 subtable maps U+0020-U+007E (and optional [extra_lo, extra_hi]) through a
+     * glyph ID array: the space to glyph 1 and every other code point to glyph 2. */
+    uint32_t seg_count = has_extra ? 3u : 2u;
+    uint32_t seg_count_x2 = 2u * seg_count;
     t = (fixture_font_buf){ tables[T_CMAP], 0u, sizeof(tables[0]), true };
     fixture_font_u16(&t, 0u);
     fixture_font_u16(&t, 1u);
@@ -169,23 +180,39 @@ static inline size_t fixture_font_build(const char *family, uint8_t *out, size_t
     fixture_font_u16(&t, 1u);
     fixture_font_u32(&t, 12u);
     fixture_font_u16(&t, 4u);
-    fixture_font_u16(&t, 14u + 2u * 2u + 2u + 2u * 2u * 3u + 2u * 95u);
+    fixture_font_u16(&t, 14u + 2u * seg_count + 2u + 2u * seg_count * 3u +
+                         2u * (95u + extra_count));
     fixture_font_u16(&t, 0u);
-    fixture_font_u16(&t, 4u);
+    fixture_font_u16(&t, seg_count_x2);
     fixture_font_u16(&t, 4u);
     fixture_font_u16(&t, 1u);
-    fixture_font_u16(&t, 0u);
+    fixture_font_u16(&t, seg_count_x2 - 4u);
     fixture_font_u16(&t, 0x007Eu);
+    if (has_extra) {
+        fixture_font_u16(&t, extra_hi);
+    }
     fixture_font_u16(&t, 0xFFFFu);
     fixture_font_u16(&t, 0u);
     fixture_font_u16(&t, 0x0020u);
+    if (has_extra) {
+        fixture_font_u16(&t, extra_lo);
+    }
     fixture_font_u16(&t, 0xFFFFu);
     fixture_font_u16(&t, 0u);
+    if (has_extra) {
+        fixture_font_u16(&t, 0u);
+    }
     fixture_font_u16(&t, 1u);
-    fixture_font_u16(&t, 4u);
+    fixture_font_u16(&t, seg_count_x2);
+    if (has_extra) {
+        fixture_font_u16(&t, 2u * (seg_count - 1u) + 2u * 95u);
+    }
     fixture_font_u16(&t, 0u);
     for (uint32_t cp = 0x20u; cp <= 0x7Eu; cp++) {
         fixture_font_u16(&t, cp == 0x20u ? 1u : 2u);
+    }
+    for (uint32_t i = 0u; i < extra_count; i++) {
+        fixture_font_u16(&t, 2u);
     }
     lens[T_CMAP] = t.len;
     ok = ok && t.ok;
@@ -349,6 +376,10 @@ static inline size_t fixture_font_build(const char *family, uint8_t *out, size_t
     out[head_offset + 10u] = (uint8_t)(adjust >> 8);
     out[head_offset + 11u] = (uint8_t)adjust;
     return f.len;
+}
+
+static inline size_t fixture_font_build(const char *family, uint8_t *out, size_t out_cap) {
+    return fixture_font_build_extra_range(family, 0u, 0u, out, out_cap);
 }
 
 #endif /* WUI_TK_TESTS_FONT_FIXTURE_FONT_H */

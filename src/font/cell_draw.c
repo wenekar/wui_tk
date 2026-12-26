@@ -1,4 +1,5 @@
-/* Cell-aligned box drawing, block elements, legacy computing symbols, and 5x7 / box fallbacks. */
+/* Cell-aligned box drawing, block elements, legacy computing symbols, Powerline symbols,
+ * and 5x7 / box fallbacks. */
 
 #include "font/font5x7.h"
 #include "font/internal/cell_font.h"
@@ -578,8 +579,173 @@ void wui_tk_glyph_render_unknown_box(wui_tk_glyph *g) {
                      (x0 + x1) / 2 - 1, (x0 + x1) / 2, 255u);
 }
 
+enum {
+    PL_TRI = 0,
+    PL_TRI_THIN = 1,
+    PL_CIRCLE = 2,
+    PL_CIRCLE_THIN = 3,
+    PL_LOWER_TRI = 4,
+    PL_UPPER_TRI = 5,
+    PL_DIAG_THIN = 6,
+    PL_TRI_INV = 7
+};
+
+static bool is_powerline_symbol(uint32_t cp) {
+    return (cp >= 0xE0B0u && cp <= 0xE0BFu) || cp == 0xE0D6u || cp == 0xE0D7u;
+}
+
+static bool draw_powerline(uint32_t cp, wui_tk_glyph *g) {
+    int kind;
+    bool mirror = false;
+
+    switch (cp) {
+    case 0xE0B0u: kind = PL_TRI; break;
+    case 0xE0B2u: kind = PL_TRI; mirror = true; break;
+    case 0xE0B1u: kind = PL_TRI_THIN; break;
+    case 0xE0B3u: kind = PL_TRI_THIN; mirror = true; break;
+    case 0xE0B4u: kind = PL_CIRCLE; break;
+    case 0xE0B6u: kind = PL_CIRCLE; mirror = true; break;
+    case 0xE0B5u: kind = PL_CIRCLE_THIN; break;
+    case 0xE0B7u: kind = PL_CIRCLE_THIN; mirror = true; break;
+    case 0xE0B8u: kind = PL_LOWER_TRI; break;
+    case 0xE0BAu: kind = PL_LOWER_TRI; mirror = true; break;
+    case 0xE0BCu: kind = PL_UPPER_TRI; break;
+    case 0xE0BEu: kind = PL_UPPER_TRI; mirror = true; break;
+    case 0xE0B9u:
+    case 0xE0BFu: kind = PL_DIAG_THIN; break;
+    case 0xE0BBu:
+    case 0xE0BDu: kind = PL_DIAG_THIN; mirror = true; break;
+    case 0xE0D7u: kind = PL_TRI_INV; break;
+    case 0xE0D6u: kind = PL_TRI_INV; mirror = true; break;
+    default: return false;
+    }
+
+    int W = cell_w(), H = cell_h();
+    if (W <= 0 || H <= 0) {
+        return true;
+    }
+    if (!g->alpha && !wui_tk_glyph_prepare(g, g->width ? g->width : (unsigned)W, (unsigned)H)) {
+        return true;
+    }
+
+    enum { SUBSAMPLES = 16 };
+    const double dw = (double)W;
+    const double dh = (double)H;
+    const double ry = 0.5 * dh;
+    const double t = dh / 16.0 > 1.0 ? dh / 16.0 : 1.0;
+    const double tri_dx = t * hypot(2.0 * dw, dh) / dh;
+    const double diag_hdx = 0.5 * t * hypot(dw, dh) / dh;
+    const double rx_in = dw > t ? dw - t : 0.0;
+    const double ry_in = ry > t ? ry - t : 0.0;
+    const int draw_w = W < (int)g->width ? W : (int)g->width;
+    const int draw_h = H < wui_tk_glyph_rows(g) ? H : wui_tk_glyph_rows(g);
+    const bool v_sym = (kind == PL_TRI || kind == PL_TRI_THIN || kind == PL_CIRCLE ||
+                        kind == PL_CIRCLE_THIN || kind == PL_TRI_INV) && draw_h == H;
+    const int row_limit = v_sym ? (H + 1) / 2 : draw_h;
+
+    for (int y = 0; y < row_limit; y++) {
+        double x0s[SUBSAMPLES];
+        double x1s[SUBSAMPLES];
+        for (int s = 0; s < SUBSAMPLES; s++) {
+            double ys = (double)y + ((double)s + 0.5) / (double)SUBSAMPLES;
+            double dy = fabs(ys - ry);
+            double x0 = 0.0, x1 = 0.0;
+            switch (kind) {
+            case PL_TRI:
+                x0 = 0.0;
+                x1 = dw * (1.0 - 2.0 * dy / dh);
+                break;
+            case PL_TRI_THIN: {
+                double tri = dw * (1.0 - 2.0 * dy / dh);
+                x0 = tri - tri_dx;
+                x1 = tri;
+                break;
+            }
+            case PL_CIRCLE: {
+                double u = dy / ry;
+                double disc = 1.0 - u * u;
+                x0 = 0.0;
+                x1 = disc > 0.0 ? dw * sqrt(disc) : 0.0;
+                break;
+            }
+            case PL_CIRCLE_THIN: {
+                double u = dy / ry;
+                double disc = 1.0 - u * u;
+                double ell = disc > 0.0 ? dw * sqrt(disc) : 0.0;
+                double ell_in = 0.0;
+                if (ry_in > 0.0 && dy < ry_in) {
+                    double ui = dy / ry_in;
+                    double di = 1.0 - ui * ui;
+                    ell_in = di > 0.0 ? rx_in * sqrt(di) : 0.0;
+                }
+                x0 = ell_in;
+                x1 = ell;
+                break;
+            }
+            case PL_LOWER_TRI:
+                x0 = 0.0;
+                x1 = dw * ys / dh;
+                break;
+            case PL_UPPER_TRI:
+                x0 = 0.0;
+                x1 = dw * (1.0 - ys / dh);
+                break;
+            case PL_DIAG_THIN: {
+                double xm = dw * ys / dh;
+                x0 = xm - diag_hdx;
+                x1 = xm + diag_hdx;
+                break;
+            }
+            case PL_TRI_INV:
+                x0 = dw * (1.0 - 2.0 * dy / dh);
+                x1 = dw;
+                break;
+            default:
+                break;
+            }
+            if (x0 < 0.0) x0 = 0.0;
+            if (x1 > dw) x1 = dw;
+            if (x1 < x0) x1 = x0;
+            x0s[s] = x0;
+            x1s[s] = x1;
+        }
+
+        const int mirror_y = v_sym ? (H - 1 - y) : y;
+        for (int x = 0; x < draw_w; x++) {
+            double px0 = (double)x;
+            double px1 = (double)(x + 1);
+            double cov = 0.0;
+            for (int s = 0; s < SUBSAMPLES; s++) {
+                double lo = x0s[s] > px0 ? x0s[s] : px0;
+                double hi = x1s[s] < px1 ? x1s[s] : px1;
+                if (hi > lo) {
+                    cov += hi - lo;
+                }
+            }
+            int a = (int)(cov * (255.0 / (double)SUBSAMPLES) + 0.5);
+            if (a <= 0) {
+                continue;
+            }
+            if (a > 255) {
+                a = 255;
+            }
+            int dst_x = mirror ? (W - 1 - x) : x;
+            if (dst_x >= 0 && dst_x < (int)g->width) {
+                g->alpha[y][dst_x] = (uint8_t)a;
+                wui_tk_glyph_mark(g, y, dst_x);
+                if (mirror_y != y) {
+                    g->alpha[mirror_y][dst_x] = (uint8_t)a;
+                    wui_tk_glyph_mark(g, mirror_y, dst_x);
+                }
+            }
+        }
+    }
+    return true;
+}
+
 bool wui_tk_is_cell_aligned_symbol(uint32_t cp) {
     return (cp >= 0x2500u && cp <= 0x259Fu) ||
+           is_powerline_symbol(cp) ||
            (cp >= 0x1FB00u && cp <= 0x1FB3Bu) ||
            (cp >= 0x1FB68u && cp <= 0x1FB9Fu && cp != 0x1FB93u) ||
            (cp >= 0x1CC21u && cp <= 0x1CC2Fu) ||
@@ -596,6 +762,9 @@ bool wui_tk_draw_cell_aligned_symbol(uint32_t cp, wui_tk_glyph *g) {
     }
     if (cp >= 0x2580u && cp <= 0x259Fu) {
         return draw_block(cp, g);
+    }
+    if (is_powerline_symbol(cp)) {
+        return draw_powerline(cp, g);
     }
     if (cp >= 0x1FB00u && cp <= 0x1FB9Fu) {
         return draw_legacy_computing_symbol(cp, g);

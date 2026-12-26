@@ -275,7 +275,7 @@ int wui_tk_glyph_intern_expand(
     uint32_t *out,
     size_t out_cap);
 
-/* Cell-aligned box/block/legacy-computing symbol drawing and 5x7 / unknown-box fallbacks. */
+/* Cell-aligned box, block, legacy-computing, and Powerline symbol drawing, plus 5x7 and unknown-box fallbacks. */
 bool wui_tk_draw_cell_aligned_symbol(uint32_t cp, wui_tk_glyph *g);
 void wui_tk_glyph_render_5x7(uint32_t cp, wui_tk_glyph *g);
 void wui_tk_glyph_render_unknown_box(wui_tk_glyph *g);

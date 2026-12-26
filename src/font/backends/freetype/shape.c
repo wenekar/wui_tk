@@ -36,7 +36,8 @@ static bool raster_cache_rehash(wui_tk_ft_tls_slot *ts, unsigned new_cap) {
             }
             continue;
         }
-        unsigned key = (unsigned)src->style ^ ((unsigned)src->px << 4);
+        unsigned key = (unsigned)src->style ^ ((unsigned)src->px << 5) ^
+                       ((unsigned)src->phase << 24);
         unsigned idx = raster_hash(src->slot, src->gid, key, new_cap);
         while (next[idx].valid) {
             idx = (idx + 1u) & mask;
@@ -105,15 +106,17 @@ void wui_tk_ft_shape_slot_reset(wui_tk_ft_tls_slot *ts) {
     ts->raster_count = 0u;
 }
 
-enum { RASTER_OBLIQUE = 4, RASTER_EMBOLDEN = 8 };
-_Static_assert((WUI_TK_FONT_STYLE_VARIANT_MASK & (RASTER_OBLIQUE | RASTER_EMBOLDEN)) == 0,
+enum { RASTER_OBLIQUE = 4, RASTER_EMBOLDEN = 8, RASTER_NO_SUBPX = 16 };
+_Static_assert((WUI_TK_FONT_STYLE_VARIANT_MASK &
+                (RASTER_OBLIQUE | RASTER_EMBOLDEN | RASTER_NO_SUBPX)) == 0,
                "the synthesis bits sit above the variant bits");
 
 static const struct wui_tk_ft_raster_entry *raster_fetch(const wui_tk_font_session *session,
                                                          wui_tk_ft_tls_slot *ts, int slot,
                                                          wui_tk_font_variant variant,
                                                          uint32_t gid, bool oblique,
-                                                         bool embolden, uint8_t phase) {
+                                                         bool embolden, bool no_subpx,
+                                                         uint8_t phase) {
     if (!ts || slot < 0 || slot >= ts->num_faces ||
         (unsigned)variant >= WUI_TK_FONT_VARIANT_COUNT || !gid) {
         return NULL;
@@ -127,10 +130,11 @@ static const struct wui_tk_ft_raster_entry *raster_fetch(const wui_tk_font_sessi
     }
 
     unsigned bits = (unsigned)variant | (oblique ? RASTER_OBLIQUE : 0u) |
-                    (embolden ? RASTER_EMBOLDEN : 0u);
+                    (embolden ? RASTER_EMBOLDEN : 0u) |
+                    (no_subpx ? RASTER_NO_SUBPX : 0u);
     unsigned px = (unsigned)ts->faces[slot].applied_px;
     unsigned mask = ts->raster_cap - 1u;
-    unsigned key = bits ^ (px << 4) ^ ((unsigned)phase << 24);
+    unsigned key = bits ^ (px << 5) ^ ((unsigned)phase << 24);
     unsigned idx = raster_hash(slot, gid, key, ts->raster_cap);
     uint8_t hint_key = wui_tk_raster_hint_key(session);
     struct wui_tk_ft_raster_entry *e = &ts->raster_cache[idx];
@@ -152,8 +156,16 @@ static const struct wui_tk_ft_raster_entry *raster_fetch(const wui_tk_font_sessi
         return NULL;
     }
 
-    int load_flags = wui_tk_font_ft_load_flags(session);
+    FT_Int32 load_flags = (FT_Int32)wui_tk_font_ft_load_flags(session);
     FT_Render_Mode render_mode = wui_tk_font_ft_render_mode(session);
+    /* Powerline extras rely on flush vertical cell edges that horizontal LCD
+     * subpixel filtering turns into color seams; rasterize them in grayscale. */
+    if (no_subpx && render_mode == FT_RENDER_MODE_LCD) {
+        render_mode = FT_RENDER_MODE_NORMAL;
+        if (FT_LOAD_TARGET_MODE(load_flags) == FT_RENDER_MODE_LCD) {
+            load_flags = (load_flags & ~FT_LOAD_TARGET_(15)) | FT_LOAD_TARGET_NORMAL;
+        }
+    }
 
     FT_Vector delta = { .x = (FT_Pos)phase * 16, .y = 0 };
     FT_Set_Transform(face, NULL, &delta);
@@ -313,8 +325,12 @@ wui_tk_font_shape_result wui_tk_ft_shape(wui_tk_font_session *session,
     out->embolden = embolden;
     out->count = (int)count;
     for (unsigned k = 0u; k < count; k++) {
+        uint32_t cluster = info[k].cluster;
+        uint32_t cp = cluster < (unsigned)len ? cps[cluster] : 0u;
         out->glyphs[k].gid = info[k].codepoint;
-        out->glyphs[k].cluster = (uint16_t)info[k].cluster;
+        out->glyphs[k].cluster = (uint16_t)cluster;
+        out->glyphs[k].no_subpx =
+            (wui_tk_ft_cell_aligned && cp >= 0xE0B0u && cp <= 0xE0D7u) ? 1u : 0u;
         out->glyphs[k].x_off = pos[k].x_offset;
         out->glyphs[k].y_off = pos[k].y_offset;
         out->glyphs[k].x_adv = pos[k].x_advance;
@@ -383,7 +399,7 @@ static bool collect_run_ink(const wui_tk_font_session *session, wui_tk_ft_tls_sl
         const wui_tk_ft_shaped_glyph *sg = &run->glyphs[i];
         const struct wui_tk_ft_raster_entry *e = raster_fetch(
             session, ts, run->slot, (wui_tk_font_variant)run->variant,
-            sg->gid, run->oblique, run->embolden, phase);
+            sg->gid, run->oblique, run->embolden, sg->no_subpx != 0u, phase);
         if (!e || !wui_tk_ft_supported_pixel_mode(&e->glyph->bitmap)) {
             return false;
         }

@@ -363,6 +363,7 @@ typedef struct wui_tk_ft_shaped_glyph {
     int32_t x_adv;
     int32_t y_adv;
     uint16_t cluster;
+    uint8_t no_subpx;
 } wui_tk_ft_shaped_glyph;
 
 _Static_assert(WUI_TK_FONT_RUN_MAX <= UINT16_MAX, "cluster index truncation");

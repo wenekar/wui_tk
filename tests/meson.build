@@ -671,6 +671,16 @@ if has_cell_grid and has_cpu_render
         override_options: ['werror=true'],
     )
     test('wui_tk_render_scene', test_render_scene, env: render_test_env)
+
+    test_render_powerline = executable(
+        'wui_tk_test_render_powerline',
+        files('render/powerline_test.c'),
+        c_args: test_assert_args,
+        include_directories: src_inc,
+        dependencies: [wui_tk_render_dep],
+        override_options: ['werror=true'],
+    )
+    test('wui_tk_render_powerline', test_render_powerline, env: render_test_env)
 endif
 
 if has_sdl3 and has_c_threads

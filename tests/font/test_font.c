@@ -800,12 +800,20 @@ static void test_cell_font_instance_cache_and_draw(void) {
     wui_tk_cell_metrics tm = wui_tk_font_thread_cell_metrics();
     assert(tm.cell_w == m->cell_w && tm.cell_h == m->cell_h);
 
-    /* Box-drawing cell-aligned symbol + 5x7 fallback + unknown box. */
+    /* Box-drawing and Powerline cell-aligned symbols + 5x7 fallback + unknown box. */
     assert(wui_tk_is_cell_aligned_symbol(0x2500u));
     wui_tk_glyph sym = {0};
     assert(wui_tk_draw_cell_aligned_symbol(0x2500u, &sym));
     assert(sym.width == (uint16_t)m->cell_w && sym.height == (uint16_t)m->cell_h);
     wui_tk_glyph_release(&sym);
+
+    assert(wui_tk_is_cell_aligned_symbol(0xE0B4u));
+    assert(wui_tk_is_cell_aligned_symbol(0xE0B6u));
+    wui_tk_glyph pl_sym = {0};
+    assert(wui_tk_draw_cell_aligned_symbol(0xE0B4u, &pl_sym));
+    assert(pl_sym.width == (uint16_t)m->cell_w && pl_sym.height == (uint16_t)m->cell_h);
+    assert(!pl_sym.has_subpx_ink);
+    wui_tk_glyph_release(&pl_sym);
 
     wui_tk_glyph g5x7 = {0};
     assert(wui_tk_glyph_prepare(&g5x7, (unsigned)m->cell_w, (unsigned)m->cell_h));
