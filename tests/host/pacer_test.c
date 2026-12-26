@@ -4,13 +4,12 @@
  * and allocation-free operation. On glibc builds without a sanitizer, the test replaces
  * malloc, calloc, and realloc to count calls. */
 
-#include <stdlib.h>
+#include "../common/alloc_count.h"
 
 #include "host/pacer.h"
 #include "wui_tk/host_spi.h"
 
 #include <assert.h>
-#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -22,52 +21,6 @@ typedef thrd_t test_thread;
 #else
 #  include <pthread.h>
 typedef pthread_t test_thread;
-#endif
-
-#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
-#  define PACER_TEST_SANITIZED 1
-#elif defined(__has_feature)
-#  if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer) || \
-      __has_feature(memory_sanitizer)
-#    define PACER_TEST_SANITIZED 1
-#  endif
-#endif
-
-#if defined(__GLIBC__) && !defined(PACER_TEST_SANITIZED)
-#  define PACER_TEST_COUNTING 1
-
-extern void *__libc_malloc(size_t size);
-extern void *__libc_calloc(size_t count, size_t size);
-extern void *__libc_realloc(void *ptr, size_t size);
-extern void __libc_free(void *ptr);
-
-static _Atomic int g_counting = 0;
-static _Atomic unsigned long g_allocs = 0u;
-
-static void count_alloc(void) {
-    if (atomic_load_explicit(&g_counting, memory_order_relaxed)) {
-        atomic_fetch_add_explicit(&g_allocs, 1u, memory_order_relaxed);
-    }
-}
-
-void *malloc(size_t size) {
-    count_alloc();
-    return __libc_malloc(size);
-}
-
-void *calloc(size_t count, size_t size) {
-    count_alloc();
-    return __libc_calloc(count, size);
-}
-
-void *realloc(void *ptr, size_t size) {
-    count_alloc();
-    return __libc_realloc(ptr, size);
-}
-
-void free(void *ptr) {
-    __libc_free(ptr);
-}
 #endif
 
 _Static_assert(sizeof(wui_tk_pacer_state) <= sizeof(wui_tk_host_pacer),
@@ -1226,10 +1179,7 @@ static void test_concurrent_producers(void) {
 
 static void test_no_allocation(void) {
     wui_tk_host_pacer pacer;
-#ifdef PACER_TEST_COUNTING
-    atomic_store(&g_allocs, 0u);
-    atomic_store(&g_counting, 1);
-#endif
+    wui_tk_test_alloc_count_start();
     wui_tk_host_reset_pacer(&pacer, P60, 0u);
     model m = { .phase = T0, .refresh = P60, .allowance = 4u * MS, .work = 3u * MS };
     run_stats rs = run_model(&m, &pacer, 200u, 0u, WUI_TK_GPU_PRESENT_CAP_TARGET);
@@ -1238,12 +1188,12 @@ static void test_no_allocation(void) {
         wui_tk_host_note_presentation(&pacer, &s);
     }
     wui_tk_host_frame_plan p = plan(&pacer, T0 + 64u * P60, WUI_TK_HOST_FRAME_UNPACED, 0u);
-#ifdef PACER_TEST_COUNTING
-    atomic_store(&g_counting, 0);
-    unsigned long allocs = atomic_load(&g_allocs);
+    unsigned long allocs = wui_tk_test_alloc_count_stop();
+#ifdef WUI_TK_TEST_ALLOC_COUNTING
     printf("no-allocation: %lu allocations\n", allocs);
     assert(allocs == 0u);
 #else
+    (void)allocs;
     printf("no-allocation: counting unavailable in this build\n");
 #endif
     assert(rs.targeted > 0u && p.target_ns == 0u);

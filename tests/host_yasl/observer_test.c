@@ -255,8 +255,11 @@ static wui_tk_host_observer present_observer(struct present_log *log)
     };
 }
 
-static struct yasl_event presented_event(struct yasl_surface *surface, uint64_t token,
-                                         unsigned action, uint64_t presented_ns, unsigned flags)
+#define TIMER_REFRESH_NS 10000000u
+
+static struct yasl_event presented_event_with_refresh(
+    struct yasl_surface *surface, uint64_t token, unsigned action,
+    uint64_t presented_ns, uint32_t refresh_ns, unsigned flags)
 {
     return (struct yasl_event){
         .type = YASL_EVENT_PRESENTED,
@@ -266,10 +269,16 @@ static struct yasl_event presented_event(struct yasl_surface *surface, uint64_t 
         .present = {
             .token = token,
             .presented_ns = action == YASL_PRESENTED_SHOWN ? presented_ns : 0u,
-            .refresh_ns = 20000000u,
+            .refresh_ns = refresh_ns,
             .flags = action == YASL_PRESENTED_SHOWN ? flags : 0u,
         },
     };
+}
+
+static struct yasl_event presented_event(struct yasl_surface *surface, uint64_t token,
+                                         unsigned action, uint64_t presented_ns, unsigned flags)
+{
+    return presented_event_with_refresh(surface, token, action, presented_ns, 20000000u, flags);
 }
 
 /* A host and a window with a stand-in main surface. Without a loop, the host schedules no pass.
@@ -535,12 +544,13 @@ static int wait_for_frame(struct yasl_loop *loop, wui_tk_yasl_window *w, int tim
 
 /* Gives the pacer of the fixture window a refresh phase 1 ms in the past from a shown frame,
  * then dispatches a REFRESH that the window answers with a continuous frame, which targets the
- * refresh 20 ms after the phase. */
+ * refresh TIMER_REFRESH_NS after the phase. */
 static void arm_frame_timer(struct present_fixture *f)
 {
     uint64_t token = wui_tk_yasl_window_test_mark_present(f->w);
     uint64_t now = wui_tk_time_now_ns();
-    fixture_dispatch(f, presented_event(f->surface, token, YASL_PRESENTED_SHOWN, now - 1000000u, 0u));
+    fixture_dispatch(f, presented_event_with_refresh(
+        f->surface, token, YASL_PRESENTED_SHOWN, now - 1000000u, TIMER_REFRESH_NS, 0u));
     fixture_dispatch(f, (struct yasl_event){ .type = YASL_EVENT_REFRESH, .surface = f->surface });
 }
 
@@ -561,15 +571,15 @@ static void test_present_frame_timer(void)
 
     uint64_t token = wui_tk_yasl_window_test_mark_present(f.w);
     assert(f.host.service == 0u);
-    fixture_dispatch(&f, presented_event(f.surface, token, YASL_PRESENTED_SHOWN,
-                                         wui_tk_time_now_ns(), 0u));
+    fixture_dispatch(&f, presented_event_with_refresh(
+        f.surface, token, YASL_PRESENTED_SHOWN, wui_tk_time_now_ns(), TIMER_REFRESH_NS, 0u));
     assert(log.reports == 1u && f.host.service == 0u);
 
-    /* The frame starts about 18 ms after the REFRESH, just in time for its refresh. */
+    /* The frame starts about 8 ms after the REFRESH, just in time for its 10 ms refresh. */
     arm_frame_timer(&f);
     assert(f.host.service != 0u);
     int waited = wait_for_frame(loop, f.w, 200);
-    assert(waited >= 10 && waited <= 40);
+    assert(waited >= 3 && waited <= 40);
 
     /* The frame timer is gone after DISPLAY_LOST, so no frame draws. */
     arm_frame_timer(&f);
@@ -578,14 +588,15 @@ static void test_present_frame_timer(void)
     fixture_dispatch(&f, (struct yasl_event){
         .type = YASL_EVENT_DISPLAY_LOST, .action = YASL_LOST_RECONNECTING,
     });
-    assert(wait_for_frame(loop, f.w, 35) == -1);
+    assert(f.w->frame_timer == 0u && wait_for_frame(loop, f.w, 20) == -1);
 
     /* Input since the last frame starts the next frame at once. */
     fixture_dispatch(&f, (struct yasl_event){ .type = YASL_EVENT_DISPLAY_RESTORED });
     assert(wait_for_frame(loop, f.w, 20) >= 0);
     token = wui_tk_yasl_window_test_mark_present(f.w);
-    fixture_dispatch(&f, presented_event(f.surface, token, YASL_PRESENTED_SHOWN,
-                                         wui_tk_time_now_ns() - 1000000u, 0u));
+    fixture_dispatch(&f, presented_event_with_refresh(
+        f.surface, token, YASL_PRESENTED_SHOWN, wui_tk_time_now_ns() - 1000000u,
+        TIMER_REFRESH_NS, 0u));
     fixture_dispatch(&f, key_event(f.surface, YASL_KEY_PRESS));
     fixture_dispatch(&f, (struct yasl_event){ .type = YASL_EVENT_REFRESH, .surface = f.surface });
     waited = wait_for_frame(loop, f.w, 200);
@@ -599,17 +610,18 @@ static void test_present_frame_timer(void)
     assert(wui_tk_yasl_window_stats(f.w)->frames_drawn == drawn);
     fixture_dispatch(&f, (struct yasl_event){ .type = YASL_EVENT_DISPLAY_RESTORED });
     assert(wait_for_frame(loop, f.w, 20) >= 0);
-    assert(wait_for_frame(loop, f.w, 35) == -1);
+    assert(f.w->frame_timer == 0u && wait_for_frame(loop, f.w, 20) == -1);
     assert(wui_tk_yasl_window_stats(f.w)->frames_drawn == drawn + 1u);
 
     /* A REFRESH that arrives while a draw is due adds no later frame. */
     token = wui_tk_yasl_window_test_mark_present(f.w);
-    fixture_dispatch(&f, presented_event(f.surface, token, YASL_PRESENTED_SHOWN,
-                                         wui_tk_time_now_ns() - 1000000u, 0u));
+    fixture_dispatch(&f, presented_event_with_refresh(
+        f.surface, token, YASL_PRESENTED_SHOWN, wui_tk_time_now_ns() - 1000000u,
+        TIMER_REFRESH_NS, 0u));
     fixture_dispatch(&f, (struct yasl_event){ .type = YASL_EVENT_DISPLAY_RESTORED });
     fixture_dispatch(&f, (struct yasl_event){ .type = YASL_EVENT_REFRESH, .surface = f.surface });
     assert(wait_for_frame(loop, f.w, 20) >= 0);
-    assert(wait_for_frame(loop, f.w, 35) == -1);
+    assert(f.w->frame_timer == 0u && wait_for_frame(loop, f.w, 20) == -1);
 
     /* Closing the window deletes its frame timer: with the reap held back, nothing runs at the
      * time the timer would have started the frame. */
@@ -620,7 +632,7 @@ static void test_present_frame_timer(void)
     wui_tk_yasl_host_test_set_destroying(&f.host, true);
     wui_tk_yasl_window_close(f.w);
     assert(f.host.closing == f.w);
-    assert(yasl_loop_step(loop, 35) == 0);
+    assert(f.w->frame_timer == 0u && yasl_loop_step(loop, 20) == 0);
     wui_tk_yasl_host_test_set_destroying(&f.host, false);
     wui_tk_yasl_host_reap(&f.host);
     f.w = NULL;
@@ -665,7 +677,7 @@ static void seed_continuous_report(struct present_fixture *f)
             .token = 1u,
             .presented_ns = now - 1000000u,
             .received_ns = now,
-            .refresh_ns = 20000000u,
+            .refresh_ns = TIMER_REFRESH_NS,
             .flags = WUI_TK_HOST_PRESENT_VSYNC | WUI_TK_HOST_PRESENT_FIXED_RATE,
         },
         .frame_start_ns = now - 3000000u,
@@ -682,12 +694,13 @@ static void assert_replanned_after_recovery(struct yasl_loop *loop, struct prese
     uint64_t tok = wui_tk_yasl_window_test_mark_present(f->w);
     assert(f->w->active_plan.target_ns == 0u);
     uint64_t now = wui_tk_time_now_ns();
-    fixture_dispatch(f, presented_event(f->surface, tok, YASL_PRESENTED_SHOWN, now - 1000000u,
-                                        YASL_PRESENT_FIXED_RATE));
+    fixture_dispatch(f, presented_event_with_refresh(
+        f->surface, tok, YASL_PRESENTED_SHOWN, now - 1000000u, TIMER_REFRESH_NS,
+        YASL_PRESENT_FIXED_RATE));
     fixture_dispatch(f, (struct yasl_event){ .type = YASL_EVENT_REFRESH, .surface = f->surface });
     assert(ps->last_miss_ns == 0u);
     int waited = wait_for_frame(loop, f->w, 200);
-    assert(waited >= 6 && waited <= 45);
+    assert(waited >= 3 && waited <= 45);
 }
 
 /* Verifies that DISPLAY_LOST and YASL_STATE_SUSPENDED delete a pending frame timer and clear
@@ -711,7 +724,7 @@ static void test_present_stale_plan_cleared(void)
         .type = YASL_EVENT_DISPLAY_LOST, .action = YASL_LOST_RECONNECTING,
     });
     assert(!f.w->plan_fresh && f.w->frame_timer == 0u);
-    assert(wait_for_frame(loop, f.w, 35) == -1);
+    assert(wait_for_frame(loop, f.w, 20) == -1);
     assert_replanned_after_recovery(loop, &f, ps);
 
     /* Case 1b: DISPLAY_LOST also clears a pending plan when no frame_timer was armed. */
@@ -736,7 +749,7 @@ static void test_present_stale_plan_cleared(void)
     assert(!f.w->plan_fresh && f.w->frame_timer == 0u);
     wui_tk_yasl_window_redraw(f.w);
     assert(!f.w->plan_fresh && f.w->frame_timer == 0u);
-    assert(wait_for_frame(loop, f.w, 35) == -1);
+    assert(wait_for_frame(loop, f.w, 20) == -1);
     fixture_dispatch(&f, (struct yasl_event){
         .type = YASL_EVENT_WINDOW,
         .surface = f.surface,
@@ -798,7 +811,7 @@ static void test_present_native_gpu_pacing(void)
     assert(f.w->frame_timer == armed_timer && f.w->plan.target_ns == planned_target);
 
     waited = wait_for_frame(loop, f.w, 120);
-    assert(waited >= 6 && waited <= 45);
+    assert(waited >= 3 && waited <= 45);
     assert(f.w->frame_timer == 0u);
     assert(f.w->active_plan.target_ns == planned_target);
     assert((f.w->active_plan.flags & WUI_TK_GPU_PRESENT_NEAREST) != 0u);
@@ -834,13 +847,13 @@ static void test_present_native_gpu_pacing(void)
     assert(f.w->frame_timer == 0u && !f.w->plan_fresh);
 
     /* (e) Mid-draw redraw updates w->plan while preserving w->active_plan for hook.prepare(). */
-    wui_tk_host_reset_pacer(&f.w->pacer, 20000000u, 0u);
+    wui_tk_host_reset_pacer(&f.w->pacer, TIMER_REFRESH_NS, 0u);
     seed_continuous_report(&f);
     wui_tk_yasl_window_redraw(f.w);
     assert(f.w->frame_timer != 0u && f.w->plan.target_ns != 0u);
     uint64_t active_target = f.w->plan.target_ns;
     waited = wait_for_frame(loop, f.w, 120);
-    assert(waited >= 6 && waited <= 45);
+    assert(waited >= 3 && waited <= 45);
     assert(f.w->active_plan.target_ns == active_target);
 
     /* Trigger a mid-compose redraw before prepare runs: plan advances, active_plan stays intact. */

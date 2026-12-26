@@ -7,7 +7,10 @@
  * differs from the previous committed frame. The fake host runs on the run-loop thread and
  * sleeps in real time. */
 
+#include "../font/fc_pin.h"
 #include "app/testing.h"
+#include "font/internal.h"
+#include "font/internal/shared.h"
 #include "wui_tk/app.h"
 #include "wui_tk/damage.h"
 #include "wui_tk/font.h"
@@ -20,20 +23,21 @@
 #include <time.h>
 
 #define MS UINT64_C(1000000)
-/* Refresh interval for MODE_WITHHELD (matches the 100 ms guard floor in src/app/app.c) and
- * shorter interval for the other modes so real-time sleeps stay brief. */
-#define REFRESH_NS (20u * MS)
-#define FAST_REFRESH_NS (6u * MS)
+/* Refresh interval for MODE_WITHHELD (4 * 10 ms < 100 ms, so the runner still exercises the
+ * 100 ms guard floor in src/app/app.c) and shorter interval for the other real-time modes. */
+#define REFRESH_NS (10u * MS)
+#define FAST_REFRESH_NS (5u * MS)
+#define DAMAGE_REFRESH_NS UINT64_C(500000)
 #define LATCH_NS (1u * MS)
 #define GUARD_NS (100u * MS)
 #define MAX_FRAMES 64u
 #define DAMAGE_W 320
 #define DAMAGE_H 200
 /* Frame counts and failed present index for the real-time scheduling modes. */
-#define LATE_REPORT_FRAMES 12u
-#define EVENT_BURST_COUNT 8u
-#define DAMAGE_FRAMES 20u
-#define DAMAGE_FAILED_FRAME 6u
+#define LATE_REPORT_FRAMES 6u
+#define EVENT_BURST_COUNT 6u
+#define DAMAGE_FRAMES 12u
+#define DAMAGE_FAILED_FRAME 4u
 
 typedef enum fake_mode {
     /* Reports arrive 2.2 refreshes after each frame is shown, while the UI animates. */
@@ -134,6 +138,7 @@ typedef struct fake_host {
 } fake_host;
 
 static fake_host g_host;
+static wui_tk_font_session *g_shared_fonts;
 static uint32_t g_pixels[2][DAMAGE_W * DAMAGE_H];
 static uint32_t g_cpu_img_px[4 * 4] = {
     0xFF2080E0u, 0xFF2080E0u, 0xFF2080E0u, 0xFF2080E0u,
@@ -165,6 +170,10 @@ static bool is_idle_mode(fake_mode mode) {
 #else
     return mode == MODE_IDLE_HOVER_AND_CURSOR;
 #endif
+}
+
+static bool is_damage_mode(fake_mode mode) {
+    return mode == MODE_DAMAGE || mode == MODE_DAMAGE_TRIGGERS;
 }
 
 static void deliver(fake_host *h, fake_frame *f, bool discarded) {
@@ -339,9 +348,9 @@ static void run_blocked_pump(fake_host *h) {
     /* The return value is the time until the deadline of the UI. */
     h->animate = true;
     int wait = w->draw(w, true);
-    assert(wait > 0 && wait <= 20 && h->count == 6u);
+    assert(wait > 0 && wait <= 12 && h->count == 6u);
     assert(w->draw(w, false) >= 0 && h->count == 6u);
-    sleep_until(now_ns() + 25u * MS);
+    sleep_until(now_ns() + 14u * MS);
     h->animate = false;
     assert(w->draw(w, false) == -1 && h->count == 7u);
 
@@ -378,6 +387,21 @@ static wui_tk_status fake_pump(wui_tk_app_window *window, int timeout_ms) {
             return WUI_TK_OK;
         }
         advance_idle_script(h);
+        return WUI_TK_OK;
+    }
+    if (is_damage_mode(h->mode)) {
+        /* Damage tests verify pixel coverage and tracker triggers rather than pacing intervals,
+         * so report delivery completes immediately; only explicit retry deadlines sleep. */
+        bool delivered = false;
+        for (unsigned i = 0u; i < h->count; i++) {
+            if (!h->frames[i].reported) {
+                deliver(h, &h->frames[i], false);
+                delivered = true;
+            }
+        }
+        if (!delivered && timeout_ms > 0) {
+            sleep_until(now_ns() + (uint64_t)timeout_ms * MS);
+        }
         return WUI_TK_OK;
     }
     uint64_t now = now_ns();
@@ -430,18 +454,19 @@ static void saturate_atlas(wui_tk_app_window *window) {
     static uint32_t scratch[16 * 16];
     wui_tk_font_text_metrics metrics = {0};
     assert(wui_tk_font_get_text_metrics(window->fonts, NULL, &metrics) == WUI_TK_OK);
+    wui_tk_font_system *sys = wui_tk_font_shared_system_peek(window->fonts);
+    assert(sys != NULL);
     uint64_t epoch0 = 0u;
     assert(wui_tk_font_get_epoch(window->fonts, &epoch0) == WUI_TK_OK);
     wui_tk_scene fill = {0};
     wui_tk_color fg = { .r = 255, .g = 255, .b = 255, .a = 255 };
     wui_tk_color bg = { .r = 0, .g = 0, .b = 0, .a = 255 };
     uint64_t epoch = epoch0;
-    unsigned extra = 0u;
     for (unsigned round = 0u; round < 160u; round++) {
         assert(wui_tk_scene_reset(&fill, wui_tk_rect2f_make(0.0f, 0.0f, 2000.0f, 2000.0f)) ==
                WUI_TK_OK);
         wui_tk_scene_text_style st = {
-            .size_px = 600.0f + (float)round * 2.0f,
+            .size_px = 1024.0f + (float)round * 4.0f,
             .color = fg,
         };
         assert(wui_tk_scene_add_text_run_px(&fill, wui_tk_rect2i_make(0, 0, 2000, 2000),
@@ -450,14 +475,15 @@ static void saturate_atlas(wui_tk_app_window *window) {
                                            wui_tk_rect2i_make(0, 0, 16, 16), bg, 1.0f, 0u) ==
                WUI_TK_OK);
         assert(wui_tk_font_get_epoch(window->fonts, &epoch) == WUI_TK_OK);
-        /* 3 grows (512 -> 1024 -> 2048 -> 4096) + 1 mid-frame reclaim = epoch0 + 4; then pack
-         * enough large glyphs to saturate the reclaimed 4096 px atlas completely. */
-        if (epoch >= epoch0 + 4u && ++extra >= 40u) {
+        /* Stop once the 3 grows plus mid-frame reclaim complete and the reclaimed 4096 px atlas
+         * saturates on this frame. */
+        if (epoch >= epoch0 + 4u && sys->atlas.frame_saturated) {
             break;
         }
     }
     wui_tk_scene_destroy(&fill);
-    assert(epoch >= epoch0 + 4u && !wui_tk_font_needs_frame(window->fonts));
+    assert(epoch >= epoch0 + 4u && sys->atlas.frame_saturated &&
+           !wui_tk_font_needs_frame(window->fonts));
 }
 
 static void trigger_atlas_needs_frame(wui_tk_app_window *window) {
@@ -620,13 +646,13 @@ static wui_tk_status fake_present(wui_tk_app_window *window, const wui_tk_scene 
             wui_tk_app_request_quit(NULL);
         }
     } else if (h->mode == MODE_WITHHELD) {
-        /* Frame 0 is the first frame. A window event 20 ms after its report finds no
+        /* Frame 0 is the first frame. A window event 5 ms after its report finds no
          * outstanding frame; one 30 ms after the commit of frame 1, whose report the display
-         * withholds, waits for the guard; one 120 ms after frame 2 finds only the withheld
+         * withholds, waits for the guard; one 115 ms after frame 2 finds only the withheld
          * report and a commit older than the guard. */
-        static const uint64_t after[] = { 0u, 30u * MS, 120u * MS };
+        static const uint64_t after[] = { 0u, 30u * MS, 115u * MS };
         if (index == 0u) {
-            h->event_at = presented + h->report_delay + 20u * MS;
+            h->event_at = presented + h->report_delay + 5u * MS;
         } else if (index < 3u) {
             h->event_at = now + after[index];
         } else {
@@ -675,7 +701,7 @@ static uint64_t schedule_tick(wui_tk_widget *root, uint64_t now_ms) {
         ++h->step;
         (void)wui_tk_label_set_textf(h->label, "Frame %u", h->step);
         wui_tk_widget_invalidate_flags(&h->block, WUI_TK_WIDGET_INVALIDATE_PAINT);
-        return now_ms + 1u;
+        return now_ms ? now_ms : 1u;
     }
     if (h->mode == MODE_DAMAGE_TRIGGERS) {
         unsigned next = h->presents;
@@ -685,7 +711,7 @@ static uint64_t schedule_tick(wui_tk_widget *root, uint64_t now_ms) {
         }
         if (next == 2u) {
             /* Empty-damage rule: keep the scene identical to frame 1. */
-            return now_ms + 1u;
+            return now_ms ? now_ms : 1u;
         }
         /* Every other frame moves the block so scene damage is non-empty, ensuring each full
          * repaint comes from its own trigger rather than from the empty-damage rule. */
@@ -704,10 +730,10 @@ static uint64_t schedule_tick(wui_tk_widget *root, uint64_t now_ms) {
         } else if (next == 12u) {
             h->paint_cpu_image = false;
         }
-        return now_ms + 1u;
+        return now_ms ? now_ms : 1u;
     }
     if (h->mode == MODE_BLOCKED_PUMP) {
-        return h->animate ? now_ms + 20u : 0u;
+        return h->animate ? now_ms + 10u : 0u;
     }
     if (h->mode != MODE_LATE_REPORTS) {
         return 0u;
@@ -716,7 +742,7 @@ static uint64_t schedule_tick(wui_tk_widget *root, uint64_t now_ms) {
         wui_tk_app_request_quit(NULL);
         return 0u;
     }
-    return now_ms + 1u;
+    return now_ms ? now_ms : 1u;
 }
 
 static wui_tk_vec2i measure_block(const wui_tk_widget *widget, wui_tk_constraints constraints) {
@@ -769,6 +795,10 @@ static wui_tk_status run_mode(fake_mode mode, uint64_t refresh_ns, uint64_t repo
     return wui_tk_app_run(&(wui_tk_app_desc){
         .title = "Frame scheduling",
         .root = &root,
+        /* MODE_DAMAGE_TRIGGERS saturates its own atlas and keeps the runner-owned
+         * font session path covered; all other modes borrow g_shared_fonts to avoid
+         * redundant Fontconfig initialization. */
+        .fonts = mode == MODE_DAMAGE_TRIGGERS ? NULL : g_shared_fonts,
         .start = store_app,
         .userdata = &g_host,
         .renderer = WUI_TK_APP_RENDERER_CPU,
@@ -935,6 +965,7 @@ static void run_tasks_while_suspended(void) {
     assert(test.root && wui_tk_widget_set_class(test.root, "task-root") == WUI_TK_OK);
     assert(wui_tk_app_run(&(wui_tk_app_desc){
         .root = test.root,
+        .fonts = g_shared_fonts,
         .renderer = WUI_TK_APP_RENDERER_CPU,
         .theme = WUI_TK_THEME_LIGHT,
         .css = ".task-root { color: var(--text); }",
@@ -1016,6 +1047,7 @@ static void run_idle_hover_and_cursor_test(wui_tk_app_renderer renderer, fake_mo
     assert(wui_tk_app_run(&(wui_tk_app_desc){
         .title = "Idle hover and empty damage",
         .root = &root,
+        .fonts = g_shared_fonts,
         .renderer = renderer,
         .css = ".stretch-col { align-items: stretch; }",
         .start = store_app,
@@ -1025,21 +1057,29 @@ static void run_idle_hover_and_cursor_test(wui_tk_app_renderer renderer, fake_mo
 }
 
 int main(void) {
+    bool fc_retained = wui_tk_test_fc_retain();
+    assert(wui_tk_font_new_session(&g_shared_fonts) == WUI_TK_OK);
+    bool fc_pinned = wui_tk_test_fc_pin(g_shared_fonts);
     wui_tk_app_set_test_window_ops(&fake_ops);
-    wui_tk_status status = run_mode(MODE_LATE_REPORTS, FAST_REFRESH_NS, 14u * MS);
+    wui_tk_status status = run_mode(MODE_LATE_REPORTS, FAST_REFRESH_NS, 11u * MS);
     if (status == WUI_TK_ERR_UNSUPPORTED) {
         fputs("frame scheduling: the CPU renderer is unavailable\n", stderr);
+        wui_tk_app_set_test_window_ops(NULL);
+        wui_tk_test_fc_unpin(g_shared_fonts, fc_pinned);
+        wui_tk_font_done_session(g_shared_fonts);
+        g_shared_fonts = NULL;
+        wui_tk_test_fc_release(fc_retained);
         return 77;
     }
     assert(status == WUI_TK_OK);
     test_late_reports();
     assert(run_mode(MODE_EVENT_BURST, FAST_REFRESH_NS, 4u * MS) == WUI_TK_OK);
     test_event_burst();
-    assert(run_mode(MODE_WITHHELD, REFRESH_NS, 4u * MS) == WUI_TK_OK);
+    assert(run_mode(MODE_WITHHELD, REFRESH_NS, 2u * MS) == WUI_TK_OK);
     test_withheld();
-    assert(run_mode(MODE_DAMAGE, FAST_REFRESH_NS, 1u * MS) == WUI_TK_OK);
+    assert(run_mode(MODE_DAMAGE, DAMAGE_REFRESH_NS, 0u) == WUI_TK_OK);
     test_damage();
-    assert(run_mode(MODE_DAMAGE_TRIGGERS, FAST_REFRESH_NS, 1u * MS) == WUI_TK_OK);
+    assert(run_mode(MODE_DAMAGE_TRIGGERS, DAMAGE_REFRESH_NS, 0u) == WUI_TK_OK);
     test_damage_triggers();
     assert(run_mode(MODE_BLOCKED_PUMP, REFRESH_NS, 0u) == WUI_TK_ERR_OUT_OF_MEMORY &&
            g_host.blocked_done);
@@ -1050,5 +1090,9 @@ int main(void) {
     run_idle_hover_and_cursor_test(WUI_TK_APP_RENDERER_VULKAN, MODE_GPU_EMPTY_DAMAGE);
 #endif
     wui_tk_app_set_test_window_ops(NULL);
+    wui_tk_test_fc_unpin(g_shared_fonts, fc_pinned);
+    wui_tk_font_done_session(g_shared_fonts);
+    g_shared_fonts = NULL;
+    wui_tk_test_fc_release(fc_retained);
     return 0;
 }

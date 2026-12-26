@@ -2,6 +2,7 @@
  * aliases ("JetBrains Mono Thin") must resolve to their own italic face, not
  * to the base family's italic file. */
 
+#include "fc_pin.h"
 #include "font/internal/cell_font.h"
 
 #include <assert.h>
@@ -45,6 +46,7 @@ static void test_variant_face_selection(void) {
     wui_tk_font_session *session = NULL;
     assert(wui_tk_font_new_session(&session) == WUI_TK_OK);
     assert(wui_tk_cell_font_init(session));
+    bool fc_pinned = wui_tk_test_fc_pin(session);
 
     double ink[2][2];
     run_probe_sequence(session, ink);
@@ -55,6 +57,7 @@ static void test_variant_face_selection(void) {
      * then falls back to the same face and all four inks come out identical. */
     if (base_reg == thin_reg || base_reg == 0.0 || thin_reg == 0.0) {
         printf("test_font_variant: skipping variant-face test (JetBrains Mono weights not found)\n");
+        wui_tk_test_fc_unpin(session, fc_pinned);
         wui_tk_font_done_session(session);
         return;
     }
@@ -74,6 +77,7 @@ static void test_variant_face_selection(void) {
     assert(again[1][0] == thin_reg);
     assert(again[1][1] == thin_italic);
 
+    wui_tk_test_fc_unpin(session, fc_pinned);
     wui_tk_font_done_session(session);
 }
 

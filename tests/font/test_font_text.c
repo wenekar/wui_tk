@@ -6,7 +6,9 @@
  * checks a family that no platform installs; checks that need an installed family or a font
  * file skip when the platform does not provide it. */
 
+#include "fc_pin.h"
 #include "fixture_font.h"
+#include "font_test_helpers.h"
 #include "font/internal.h"
 #include "font/internal/shared.h"
 #include "wui_tk/font.h"
@@ -21,15 +23,12 @@
 #  include <pthread.h>
 #endif
 
-static const char *first_existing(const char *const *paths, size_t count) {
-    for (size_t i = 0u; i < count; i++) {
-        FILE *fp = fopen(paths[i], "rb");
-        if (fp) {
-            fclose(fp);
-            return paths[i];
-        }
-    }
-    return NULL;
+static bool pin_session_fc(wui_tk_font_session *s) {
+    return wui_tk_test_fc_pin(s);
+}
+
+static void unpin_session_fc(wui_tk_font_session *s, bool pinned) {
+    wui_tk_test_fc_unpin(s, pinned);
 }
 
 /* A sans-serif face and a serif face from the same foundry, with their family names. */
@@ -65,20 +64,20 @@ static bool find_face_pair(face_pair *out) {
     };
     static const char *const win_sans[] = { "C:/Windows/Fonts/arial.ttf" };
     static const char *const win_serif[] = { "C:/Windows/Fonts/times.ttf" };
-    const char *sans = first_existing(dejavu_sans, sizeof(dejavu_sans) / sizeof(dejavu_sans[0]));
-    const char *serif = first_existing(dejavu_serif, sizeof(dejavu_serif) / sizeof(dejavu_serif[0]));
+    const char *sans = wui_tk_test_first_existing(dejavu_sans, sizeof(dejavu_sans) / sizeof(dejavu_sans[0]));
+    const char *serif = wui_tk_test_first_existing(dejavu_serif, sizeof(dejavu_serif) / sizeof(dejavu_serif[0]));
     if (sans && serif) {
         *out = (face_pair){ sans, serif, "DejaVu Sans", "DejaVu Serif" };
         return true;
     }
-    sans = first_existing(liberation_sans, sizeof(liberation_sans) / sizeof(liberation_sans[0]));
-    serif = first_existing(liberation_serif, sizeof(liberation_serif) / sizeof(liberation_serif[0]));
+    sans = wui_tk_test_first_existing(liberation_sans, sizeof(liberation_sans) / sizeof(liberation_sans[0]));
+    serif = wui_tk_test_first_existing(liberation_serif, sizeof(liberation_serif) / sizeof(liberation_serif[0]));
     if (sans && serif) {
         *out = (face_pair){ sans, serif, "Liberation Sans", "Liberation Serif" };
         return true;
     }
-    sans = first_existing(win_sans, 1u);
-    serif = first_existing(win_serif, 1u);
+    sans = wui_tk_test_first_existing(win_sans, 1u);
+    serif = wui_tk_test_first_existing(win_serif, 1u);
     if (sans && serif) {
         *out = (face_pair){ sans, serif, "Arial", "Times New Roman" };
         return true;
@@ -606,6 +605,7 @@ static bool family_resolves(wui_tk_font_session *s, wui_tk_font_system *sys, con
 static void test_platform_family_resolution(void) {
     wui_tk_font_session *s = NULL;
     assert(wui_tk_font_new_session(&s) == WUI_TK_OK);
+    bool pinned = pin_session_fc(s);
 #ifdef _WIN32
     /* DirectWrite ships with every supported Windows version, although the Windows cell-font
      * stack does not enumerate families. */
@@ -615,6 +615,7 @@ static void test_platform_family_resolution(void) {
 #endif
     if (!platform_lookup) {
         printf("test_font_text: no platform family list; skipping platform family lookup\n");
+        unpin_session_fc(s, pinned);
         wui_tk_font_done_session(s);
         return;
     }
@@ -722,6 +723,7 @@ static void test_platform_family_resolution(void) {
         wui_tk_font_done_family_list(after);
         wui_tk_font_done_family_list(before);
     }
+    unpin_session_fc(s, pinned);
     wui_tk_font_done_session(s);
     printf("test_font_text: platform family resolution OK\n");
 }
@@ -733,6 +735,7 @@ static void test_attached_fixture_resolution(void) {
     size_t len = build_fixture(FIXTURE_FAMILY, bytes);
     wui_tk_font_session *s = NULL;
     assert(wui_tk_font_new_session(&s) == WUI_TK_OK);
+    bool pinned = pin_session_fc(s);
     wui_tk_font_system *sys = wui_tk_font_shared_system(s);
     assert(sys != NULL);
     const char *text = "Hamburgefonstiv";
@@ -759,6 +762,7 @@ static void test_attached_fixture_resolution(void) {
     assert(src->shared_face == source_at(sys, attached)->shared_face);
     /* Physical sizes scale with the ratio. */
     assert(approx_eq(style_width(s, FIXTURE_FAMILY, 32.0f, 2.0f, text), 2.0f * w, 0.5f));
+    unpin_session_fc(s, pinned);
     wui_tk_font_done_session(s);
     printf("test_font_text: attached fixture family resolution OK\n");
 }
@@ -769,6 +773,9 @@ static void test_attached_fixture_resolution(void) {
 static void test_lru_bound_and_recycling(void) {
     wui_tk_font_session *s = NULL;
     assert(wui_tk_font_new_session(&s) == WUI_TK_OK);
+    /* Pin Fontconfig for this session so hundreds of family lookups reuse one configuration
+     * instead of reloading and unmapping libfontconfig per query. */
+    bool pinned = pin_session_fc(s);
     wui_tk_font_system *sys = wui_tk_font_shared_system(s);
     assert(sys != NULL);
 
@@ -888,6 +895,7 @@ static void test_lru_bound_and_recycling(void) {
     }
     printf("test_font_text: LRU bound OK (%zu installed families, %u family faces opened, peak "
            "%u source slots)\n", real, opened, max_sources);
+    unpin_session_fc(s, pinned);
     wui_tk_font_done_session(s);
 }
 
@@ -896,6 +904,7 @@ static void test_lru_bound_and_recycling(void) {
 static void test_dpr_conversion(void) {
     wui_tk_font_session *s = NULL;
     assert(wui_tk_font_new_session(&s) == WUI_TK_OK);
+    bool pinned = pin_session_fc(s);
     wui_tk_font_system *sys = wui_tk_font_shared_system(s);
     assert(sys != NULL);
     const char *text = "Device pixel ratio 123";
@@ -955,6 +964,7 @@ static void test_dpr_conversion(void) {
     assert(mz.line_height_px == 13.0f);
     assert(wui_tk_font_get_text_metrics(s, NULL, &mz) == WUI_TK_OK);
     assert(mz.line_height_px == 13.0f);
+    unpin_session_fc(s, pinned);
     wui_tk_font_done_session(s);
     printf("test_font_text: DPR conversion OK\n");
 }
@@ -972,6 +982,7 @@ static bool is_boundary(size_t off, const size_t *bounds, size_t count) {
 static void test_caret_helpers_multibyte(void) {
     wui_tk_font_session *s = NULL;
     assert(wui_tk_font_new_session(&s) == WUI_TK_OK);
+    bool pinned = pin_session_fc(s);
     /* a, e-acute (2 bytes), euro sign (3), U+1F600 (4), e + combining acute (1 + 2), x. */
     static const char text[] = "a\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80" "e\xCC\x81" "x";
     static const size_t bounds[] = { 0u, 1u, 3u, 6u, 10u, 13u, 14u };
@@ -1055,6 +1066,7 @@ static void test_caret_helpers_multibyte(void) {
     assert(wui_tk_font_hit_test_text(s, &style, empty, 50.0f, &off, NULL) == WUI_TK_OK && off == 0u);
     assert(wui_tk_font_fit_text(s, &style, empty, 50.0f, &len, NULL) == WUI_TK_OK && len == 0u);
     assert(wui_tk_font_get_caret_x(s, &style, empty, 3u, &x) == WUI_TK_OK && x == 0.0f);
+    unpin_session_fc(s, pinned);
     wui_tk_font_done_session(s);
     printf("test_font_text: caret helpers on multi-byte UTF-8 OK\n");
 }
@@ -1115,6 +1127,8 @@ static void test_session_isolation(const face_pair *fp) {
     wui_tk_font_session *b = NULL;
     assert(wui_tk_font_new_session(&a) == WUI_TK_OK);
     assert(wui_tk_font_new_session(&b) == WUI_TK_OK);
+    bool pin_a = pin_session_fc(a);
+    bool pin_b = pin_session_fc(b);
     wui_tk_font_attach_args args = { .role = WUI_TK_FONT_REGULAR };
     assert(wui_tk_font_attach_file(a, fp->sans_path, &args) == WUI_TK_OK);
     assert(wui_tk_font_attach_file(b, fp->serif_path, &args) == WUI_TK_OK);
@@ -1153,8 +1167,10 @@ static void test_session_isolation(const face_pair *fp) {
 #else
     (void)isolation_worker;
 #endif
+    unpin_session_fc(a, pin_a);
     wui_tk_font_done_session(a);
     assert(style_width(b, fp->serif_family, 15.0f, 1.0f, "Isolation") == b_serif);
+    unpin_session_fc(b, pin_b);
     wui_tk_font_done_session(b);
     printf("test_font_text: session isolation OK\n");
 }
@@ -1376,19 +1392,23 @@ static void test_measurement_ignores_session_ratio(void) {
     };
     static const float k_switches[] = { 2.0f, 1.0f, 1.5f, 1.25f };
     wui_tk_font_session *fixture_own[RATIO_COUNT] = {0};
+    bool fixture_own_pin[RATIO_COUNT] = {0};
     for (size_t c = 0u; c < sizeof(cases) / sizeof(cases[0]); c++) {
         helper_results ref[RATIO_COUNT][RATIO_SIZE_COUNT];
         memset(ref, 0, sizeof(ref));
         for (size_t ri = 0u; ri < RATIO_COUNT; ri++) {
             wui_tk_font_session *own = NULL;
+            bool own_pin = false;
             if (cases[c].fixture) {
                 if (!fixture_own[ri]) {
                     fixture_own[ri] = new_ratio_session(cases[c].fixture, len);
+                    fixture_own_pin[ri] = pin_session_fc(fixture_own[ri]);
                     wui_tk_font_begin_frame(fixture_own[ri], k_ratios[ri]);
                 }
                 own = fixture_own[ri];
             } else {
                 own = new_ratio_session(NULL, 0u);
+                own_pin = pin_session_fc(own);
                 wui_tk_font_begin_frame(own, k_ratios[ri]);
             }
             for (size_t si = 0u; si < RATIO_SIZE_COUNT; si++) {
@@ -1396,6 +1416,7 @@ static void test_measurement_ignores_session_ratio(void) {
                 measure_helpers(own, &style, &ref[ri][si]);
             }
             if (!cases[c].fixture) {
+                unpin_session_fc(own, own_pin);
                 wui_tk_font_done_session(own);
             }
         }
@@ -1403,6 +1424,7 @@ static void test_measurement_ignores_session_ratio(void) {
         /* Before any frame, the role-based font system that the helpers create keeps a
          * ratio of 1. */
         wui_tk_font_session *shared = new_ratio_session(cases[c].fixture, len);
+        bool shared_pin = pin_session_fc(shared);
         expect_ratio_results(shared, cases[c].family, ref);
         uint64_t layout = 0u;
         uint64_t epoch = 0u;
@@ -1416,10 +1438,12 @@ static void test_measurement_ignores_session_ratio(void) {
         }
         uint64_t after = 0u;
         assert(wui_tk_font_get_epoch(shared, &after) == WUI_TK_OK && after != epoch);
+        unpin_session_fc(shared, shared_pin);
         wui_tk_font_done_session(shared);
     }
     for (size_t ri = 0u; ri < RATIO_COUNT; ri++) {
         if (fixture_own[ri]) {
+            unpin_session_fc(fixture_own[ri], fixture_own_pin[ri]);
             wui_tk_font_done_session(fixture_own[ri]);
         }
     }
@@ -1427,6 +1451,8 @@ static void test_measurement_ignores_session_ratio(void) {
 }
 
 int main(void) {
+    /* Keep libfontconfig mapped across subtests to avoid repeated dlopen/FcFini churn. */
+    bool fc_retained = wui_tk_test_fc_retain();
     test_validation();
     test_empty_role_fallback_metrics();
     test_shape_arena_desc_and_calibration();
@@ -1448,6 +1474,7 @@ int main(void) {
     } else {
         printf("test_font_text: no sans and serif font files found; skipping attached-face tests\n");
     }
+    wui_tk_test_fc_release(fc_retained);
     printf("test_font_text: all tests passed\n");
     return 0;
 }

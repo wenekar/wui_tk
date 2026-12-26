@@ -95,7 +95,7 @@ static struct guarded dst_mem, cov_mem, src_mem;
 static uint32_t snap[DST_WORDS];
 static uint32_t *win_lo, *win_hi;
 
-static uint32_t *dst_place(size_t words, bool at_end) {
+static uint32_t *dst_place_ex(size_t words, bool at_end, bool fill_body) {
     uint32_t *base = (uint32_t *)(void *)dst_mem.mem;
     size_t total = dst_mem.len / 4u;
     CHECK(words + 2u * GUARD_WORDS + 16u <= total, "case too large: %zu", words);
@@ -106,30 +106,62 @@ static uint32_t *dst_place(size_t words, bool at_end) {
     if (win_hi > base + total) {
         win_hi = base + total;
     }
-    for (uint32_t *p = win_lo; p < win_hi; p++) {
-        *p = rnd32();
+    if (fill_body) {
+        for (uint32_t *p = win_lo; p < win_hi; p++) {
+            *p = rnd32();
+        }
+    } else {
+        for (uint32_t *p = win_lo; p < dst; p++) {
+            *p = rnd32();
+        }
+        for (uint32_t *p = dst + words; p < win_hi; p++) {
+            *p = rnd32();
+        }
     }
     return dst;
+}
+
+static uint32_t *dst_place(size_t words, bool at_end) {
+    return dst_place_ex(words, at_end, true);
+}
+
+static void dst_snapshot_guards(const uint32_t *dst, size_t span) {
+    size_t pre = (size_t)(dst - win_lo);
+    memcpy(snap, win_lo, pre * 4u);
+    const uint32_t *after = dst + span;
+    if (after < win_hi) {
+        memcpy(snap + (after - win_lo), after, (size_t)(win_hi - after) * 4u);
+    }
 }
 
 static void dst_snapshot(void) {
     memcpy(snap, win_lo, (size_t)(win_hi - win_lo) * 4u);
 }
 
+static void dst_check_range(const char *what, int isa, const uint32_t *dst,
+                            const uint32_t *lo, const uint32_t *hi) {
+    for (const uint32_t *p = lo; p < hi; p++) {
+        CHECK(*p == snap[p - win_lo], "%s [%s]: word at offset %td changed",
+              what, wui_tk_render_isa_name(isa).data, p - dst);
+    }
+}
+
 static void dst_check_guards(const char *what, int isa, const uint32_t *dst, size_t stride,
                              int cw, int ch) {
-    for (const uint32_t *p = win_lo; p < win_hi; p++) {
-        ptrdiff_t off = p - dst;
-        bool inside = false;
-        if (off >= 0 && cw > 0 && stride > 0u) {
-            size_t y = (size_t)off / stride;
-            size_t x = (size_t)off % stride;
-            inside = y < (size_t)ch && x < (size_t)cw;
+    if (cw <= 0 || ch <= 0 || stride == 0u) {
+        dst_check_range(what, isa, dst, win_lo, win_hi);
+        return;
+    }
+    dst_check_range(what, isa, dst, win_lo, dst);
+    if (stride > (size_t)cw) {
+        for (int y = 0; y < ch - 1; y++) {
+            const uint32_t *gap = dst + (size_t)y * stride + (size_t)cw;
+            dst_check_range(what, isa, dst, gap, gap + (stride - (size_t)cw));
         }
-        if (!inside) {
-            CHECK(*p == snap[p - win_lo], "%s [%s]: word at offset %td changed",
-                  what, wui_tk_render_isa_name(isa).data, off);
-        }
+    }
+    size_t span = stride * (size_t)(ch - 1) + (size_t)cw;
+    if (dst + span < win_hi) {
+        dst_check_range(what, isa, dst, dst + span, win_hi);
     }
 }
 
@@ -259,7 +291,7 @@ static void corpus_fill(void) {
             bool at_end = (r & 1) != 0;
             for (int l = 0; l < level_count; l++) {
                 uint32_t *dst = dst_place((size_t)n, at_end);
-                dst_snapshot();
+                dst_snapshot_guards(dst, (size_t)n);
                 wui_tk_render_kernels_for(levels[l])->fill(dst, n, color);
                 check_row("fill", levels[l], dst, n);
                 dst_check_guards("fill", levels[l], dst, (size_t)n, n, 1);
@@ -329,11 +361,11 @@ static void corpus_alpha_lut(void) {
             }
             const uint8_t *cov = in_place(&cov_mem, cov_buf, (size_t)n, (r & 2) != 0, 1u);
             for (int l = 0; l < level_count; l++) {
-                uint32_t *dst = dst_place((size_t)n, (r & 1) != 0);
+                uint32_t *dst = dst_place_ex((size_t)n, (r & 1) != 0, false);
                 for (int i = 0; i < n; i++) {
                     dst[i] = init_px[i] = rnd32();
                 }
-                dst_snapshot();
+                dst_snapshot_guards(dst, (size_t)n);
                 wui_tk_render_kernels_for(levels[l])->compose_alpha_lut(dst, cov, n, lut);
                 check_row("compose_alpha_lut", levels[l], dst, n);
                 dst_check_guards("compose_alpha_lut", levels[l], dst, (size_t)n, n, 1);
@@ -378,11 +410,11 @@ static void corpus_subpx_lut(void) {
             }
             const uint8_t *cov = in_place(&cov_mem, cov_buf, (size_t)n * 3u, (r & 2) != 0, 1u);
             for (int l = 0; l < level_count; l++) {
-                uint32_t *dst = dst_place((size_t)n, (r & 1) != 0);
+                uint32_t *dst = dst_place_ex((size_t)n, (r & 1) != 0, false);
                 for (int i = 0; i < n; i++) {
                     dst[i] = init_px[i] = rnd32();
                 }
-                dst_snapshot();
+                dst_snapshot_guards(dst, (size_t)n);
                 wui_tk_render_kernels_for(levels[l])->compose_subpx_lut(dst, cov, n, &lut, bg);
                 check_row("compose_subpx_lut", levels[l], dst, n);
                 dst_check_guards("compose_subpx_lut", levels[l], dst, (size_t)n, n, 1);
@@ -424,9 +456,9 @@ static void corpus_color(void) {
             const uint32_t *premul = (const uint32_t *)(const void *)in_place(
                 &src_mem, src_px, (size_t)n * 4u, (r & 2) != 0, 4u);
             for (int l = 0; l < level_count; l++) {
-                uint32_t *dst = dst_place((size_t)n, (r & 1) != 0);
+                uint32_t *dst = dst_place_ex((size_t)n, (r & 1) != 0, false);
                 memcpy(dst, init_px, (size_t)n * 4u);
-                dst_snapshot();
+                dst_snapshot_guards(dst, (size_t)n);
                 wui_tk_render_kernels_for(levels[l])->compose_color(dst, premul, n, faint);
                 check_row("compose_color", levels[l], dst, n);
                 dst_check_guards("compose_color", levels[l], dst, (size_t)n, n, 1);
@@ -458,9 +490,9 @@ static void corpus_blend_any(bool subpx) {
             }
             const uint8_t *cov = in_place(&cov_mem, cov_buf, bytes, (r & 2) != 0, 1u);
             for (int l = 0; l < level_count; l++) {
-                uint32_t *dst = dst_place((size_t)n, (r & 1) != 0);
+                uint32_t *dst = dst_place_ex((size_t)n, (r & 1) != 0, false);
                 memcpy(dst, init_px, (size_t)n * 4u);
-                dst_snapshot();
+                dst_snapshot_guards(dst, (size_t)n);
                 const struct wui_tk_render_kernels *k = wui_tk_render_kernels_for(levels[l]);
                 if (subpx) {
                     k->blend_any_subpx(dst, cov, n, fg);
@@ -489,9 +521,9 @@ static void corpus_blend_rect(void) {
                 want_px[i] = wui_tk_blend_px(color, init_px[i], a);
             }
             for (int l = 0; l < level_count; l++) {
-                uint32_t *dst = dst_place((size_t)n, (r & 1) != 0);
+                uint32_t *dst = dst_place_ex((size_t)n, (r & 1) != 0, false);
                 memcpy(dst, init_px, (size_t)n * 4u);
-                dst_snapshot();
+                dst_snapshot_guards(dst, (size_t)n);
                 wui_tk_render_kernels_for(levels[l])->blend_rect(dst, n, color, a);
                 check_row("blend_rect", levels[l], dst, n);
                 dst_check_guards("blend_rect", levels[l], dst, (size_t)n, n, 1);

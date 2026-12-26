@@ -1,6 +1,8 @@
 /* Multi-session isolation, TLS eviction, concurrency, and NULL-session degradation tests
  * exercising the public wui_tk_font_session API end-to-end. */
 
+#include "../common/proc_maps.h"
+#include "font_test_helpers.h"
 #include "wui_tk/audit.h"
 #include "wui_tk/cell_font.h"
 #include "wui_tk/color.h"
@@ -38,44 +40,12 @@ static bool family_list_has(const wui_tk_font_family_list *list, const char *nam
 }
 
 static const char *system_ttf_path(void) {
-    static const char *const paths[] = {
-        "/usr/share/fonts/TTF/DejaVuSans.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
-        "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-        "/usr/share/fonts/noto/NotoSans-Regular.ttf",
-        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
-        "/System/Library/Fonts/Supplemental/Arial.ttf",
-        "C:/Windows/Fonts/arial.ttf"
-    };
-    for (size_t i = 0u; i < sizeof(paths) / sizeof(paths[0]); i++) {
-        FILE *fp = fopen(paths[i], "rb");
-        if (fp) {
-            fclose(fp);
-            return paths[i];
-        }
-    }
-    return NULL;
+    return wui_tk_test_system_ttf(false);
 }
 
 static const char *uninstalled_fixture_dir(void) {
     static char dir[PATH_MAX];
-    const char *ttf = getenv("WUI_TK_TEST_UNINSTALLED_TTF");
-    if (!ttf || ttf[0] == '\0') {
-        return NULL;
-    }
-    const char *slash = strrchr(ttf, '/');
-    if (!slash || slash == ttf) {
-        return NULL;
-    }
-    size_t len = (size_t)(slash - ttf);
-    if (len >= sizeof(dir)) {
-        return NULL;
-    }
-    memcpy(dir, ttf, len);
-    dir[len] = '\0';
-    return dir;
+    return wui_tk_test_uninstalled_fixture_dir(dir, sizeof(dir));
 }
 
 static void test_concurrent_settings_and_metrics(void) {
@@ -688,26 +658,6 @@ static void test_null_fonts_degradation(void) {
     wui_tk_scene_destroy(&scene);
 }
 
-#if defined(__linux__) && !defined(WUI_TK_USE_CORETEXT) && !defined(WUI_TK_USE_DIRECTWRITE) && \
-    !defined(__SANITIZE_ADDRESS__)
-static bool proc_maps_contains(const char *needle) {
-    FILE *fp = fopen("/proc/self/maps", "r");
-    if (!fp) {
-        return false;
-    }
-    char line[1024];
-    bool found = false;
-    while (fgets(line, sizeof(line), fp)) {
-        if (strstr(line, needle) != NULL) {
-            found = true;
-            break;
-        }
-    }
-    fclose(fp);
-    return found;
-}
-#endif
-
 int main(void) {
     wui_tk_srgb_build_luts();
     test_concurrent_settings_and_metrics();
@@ -721,7 +671,7 @@ int main(void) {
 
 #if defined(__linux__) && !defined(WUI_TK_USE_CORETEXT) && !defined(WUI_TK_USE_DIRECTWRITE) && \
     !defined(__SANITIZE_ADDRESS__)
-    assert(!proc_maps_contains("libfontconfig.so"));
+    assert(!wui_tk_test_proc_maps_contains("libfontconfig.so"));
 #endif
     printf("test_font_sessions: all assertions passed\n");
     return 0;

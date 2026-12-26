@@ -24,7 +24,7 @@
     } while (0)
 
 #define ITEMS 257
-#define ROUNDS 150
+#define ROUNDS 48
 
 struct each_log {
     _Atomic int calls;

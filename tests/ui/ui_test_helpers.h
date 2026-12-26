@@ -1,4 +1,4 @@
-/* Shared surface, event, scene, and geometry helpers for top-level tests/ui/ tests. */
+/* Shared surface, event, scene, and geometry helpers for tests/ui/ tests. */
 
 #ifndef WUI_TK_UI_TEST_HELPERS_H
 #define WUI_TK_UI_TEST_HELPERS_H
@@ -8,6 +8,7 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "wui_tk/audit.h"
 #include "wui_tk/color.h"
 #include "wui_tk/view.h"
 
@@ -177,6 +178,27 @@ static inline bool ui_test_key_ex(
 
 static inline bool ui_test_key(wui_tk_surface *surface, wui_tk_ui_key key) {
     return ui_test_key_ex(surface, key, 0u, 0u);
+}
+
+static inline bool ui_test_text(wui_tk_surface *surface, const char *text) {
+    wui_tk_ui_event ev = wui_tk_ui_event_text(text, strlen(text), 0u);
+    return wui_tk_surface_dispatch(surface, &ev);
+}
+
+static inline wui_tk_vec2i ui_test_rect_center(wui_tk_rect2i r) {
+    return wui_tk_vec2i_make(r.x + r.width / 2, r.y + r.height / 2);
+}
+
+static inline void ui_test_lint_scene(wui_tk_surface *surface, wui_tk_widget *root) {
+    wui_tk_scene scene = {0};
+    assert(wui_tk_surface_build_scene(surface, &scene) == WUI_TK_OK);
+    wui_tk_debug_view view = {
+        .root = root,
+        .surface = surface,
+        .scene = &scene,
+    };
+    assert(wui_tk_debug_lint_scene(&view, NULL, 0) == 0);
+    wui_tk_scene_destroy(&scene);
 }
 
 #endif

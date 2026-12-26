@@ -198,31 +198,10 @@ static int test_nearest_filter(void) {
 }
 
 #ifdef WUI_TK_ENABLE_CPU_RENDER
+#include "../font/font_test_helpers.h"
+
 static const char *find_test_font(void) {
-    const char *env = getenv("WUI_TK_TEST_INTER_REGULAR_TTF");
-    if (env != NULL && env[0] != '\0') {
-        return env;
-    }
-    static const char *const paths[] = {
-        "/usr/share/fonts/TTF/DejaVuSans.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
-        "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-        "/usr/share/fonts/noto/NotoSans-Regular.ttf",
-        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
-        "/System/Library/Fonts/Supplemental/Arial.ttf",
-        "C:/Windows/Fonts/segoeui.ttf",
-        "C:/Windows/Fonts/arial.ttf",
-    };
-    for (size_t i = 0u; i < sizeof(paths) / sizeof(paths[0]); i++) {
-        FILE *fp = fopen(paths[i], "rb");
-        if (fp != NULL) {
-            fclose(fp);
-            return paths[i];
-        }
-    }
-    return NULL;
+    return wui_tk_test_resolve_ttf_env("WUI_TK_TEST_INTER_REGULAR_TTF", false, NULL);
 }
 
 static uint32_t atlas_width(wui_tk_font_system *fonts) {

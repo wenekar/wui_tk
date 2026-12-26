@@ -59,6 +59,7 @@ void *malloc(size_t n) {
     return g_real_malloc(n);
 }
 
+#ifndef WUI_TK_TEST_ALLOC_INTERPOSE_NO_CALLOC
 /* Route calloc through malloc because dlsym() can call calloc before the real one resolves. */
 void *calloc(size_t count, size_t size) {
     if (size && count > SIZE_MAX / size) {
@@ -71,6 +72,7 @@ void *calloc(size_t count, size_t size) {
     }
     return p;
 }
+#endif
 
 void *realloc(void *p, size_t n) {
     if (!g_real_realloc) {

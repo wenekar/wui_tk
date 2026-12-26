@@ -1256,7 +1256,7 @@ static inline WUI_TK_ALWAYS_INLINE void compose_double_w_body(
             const uint32_t *lut = (!preserve && ink->kind == KIND_ALPHA)
                 ? wui_tk_pair_lut_alpha(&c->w->lut, fg, bg, faint)
                 : NULL;
-            struct wui_tk_blend_pair_ctx pctx;
+            struct wui_tk_blend_pair_ctx pctx = {0};
             bool use_const_bg = !preserve && !lut && ink->kind == KIND_ALPHA;
             if (use_const_bg) {
                 wui_tk_srgb_ensure_luts();

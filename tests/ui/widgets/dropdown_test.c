@@ -8,6 +8,7 @@
 #include "wui_tk/ui.h"
 #include "wui_tk/view.h"
 #include "wui_tk/widgets.h"
+#include "../ui_test_helpers.h"
 
 static const wui_tk_widget_ops ROOT_OPS = { .name = "test-overlay" };
 
@@ -32,13 +33,11 @@ static bool changed(wui_tk_widget *source, const wui_tk_action *action, void *ud
 }
 
 static void key(wui_tk_surface *surface, wui_tk_ui_key key_code) {
-    wui_tk_ui_event event = wui_tk_ui_event_key((wui_tk_key_event){ .key = key_code }, 0);
-    assert(wui_tk_surface_dispatch(surface, &event));
+    assert(ui_test_key(surface, key_code));
 }
 
 static bool send_text(wui_tk_surface *surface, const char *text) {
-    wui_tk_ui_event event = wui_tk_ui_event_text(text, strlen(text), 0);
-    return wui_tk_surface_dispatch(surface, &event);
+    return ui_test_text(surface, text);
 }
 
 static bool send_pointer(
@@ -46,17 +45,11 @@ static bool send_pointer(
     wui_tk_pointer_kind kind,
     wui_tk_vec2i pos,
     uint32_t button) {
-    wui_tk_ui_event event = wui_tk_ui_event_pointer(
-        (wui_tk_pointer_event){ .kind = kind, .pos = pos, .button = button }, 0);
-    return wui_tk_surface_dispatch(surface, &event);
+    return ui_test_pointer_ex(surface, kind, pos, button, 0u, 0u, 0u);
 }
 
 static void lint(wui_tk_surface *surface, wui_tk_widget *root) {
-    wui_tk_scene scene = {0};
-    assert(wui_tk_surface_build_scene(surface, &scene) == WUI_TK_OK);
-    wui_tk_debug_view view = { .root = root, .surface = surface, .scene = &scene };
-    assert(wui_tk_debug_lint_scene(&view, NULL, 0) == 0);
-    wui_tk_scene_destroy(&scene);
+    ui_test_lint_scene(surface, root);
 }
 
 static wui_tk_dropdown_item many_items[40];

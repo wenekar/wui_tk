@@ -1,72 +1,16 @@
-#define _GNU_SOURCE
+#define WUI_TK_TEST_ALLOC_INTERPOSE_NO_CALLOC 1
+#include "../alloc_interpose.h"
 #include "../../../src/ui/widgets_internal.h"
 
 #include <assert.h>
-#include <dlfcn.h>
-#include <errno.h>
-#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 
 #include "wui_tk/ui.h"
 #include "wui_tk/view.h"
 #include "wui_tk/widgets.h"
-
-#ifndef __has_feature
-#define __has_feature(x) 0
-#endif
-
-#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
-#define SANITIZED 1
-#elif __has_feature(address_sanitizer) || __has_feature(memory_sanitizer) || \
-    __has_feature(thread_sanitizer)
-#define SANITIZED 1
-#endif
-
-static _Atomic unsigned long alloc_count;
-static _Atomic unsigned long fail_on;
-static _Atomic int armed;
-
-#ifndef SANITIZED
-
-static void *(*real_malloc)(size_t);
-static void *(*real_realloc)(void *, size_t);
-
-static bool consume_alloc(void) {
-    if (!atomic_load_explicit(&armed, memory_order_relaxed)) {
-        return false;
-    }
-    unsigned long n = atomic_fetch_add_explicit(&alloc_count, 1, memory_order_relaxed) + 1;
-    return atomic_load_explicit(&fail_on, memory_order_relaxed) == n;
-}
-
-void *malloc(size_t n) {
-    if (!real_malloc) {
-        void *sym = dlsym(RTLD_NEXT, "malloc");
-        memcpy(&real_malloc, &sym, sizeof(real_malloc));
-    }
-    if (consume_alloc()) {
-        errno = ENOMEM;
-        return NULL;
-    }
-    return real_malloc(n);
-}
-
-void *realloc(void *p, size_t n) {
-    if (!real_realloc) {
-        void *sym = dlsym(RTLD_NEXT, "realloc");
-        memcpy(&real_realloc, &sym, sizeof(real_realloc));
-    }
-    if (consume_alloc()) {
-        errno = ENOMEM;
-        return NULL;
-    }
-    return real_realloc(p, n);
-}
-
-#endif
+#include "../ui_test_helpers.h"
 
 struct oom_fixture {
     wui_tk_surface surface;
@@ -109,15 +53,11 @@ static void teardown(struct oom_fixture *f) {
 }
 
 static void arm_fail_at(unsigned long k) {
-    atomic_store_explicit(&alloc_count, 0, memory_order_relaxed);
-    atomic_store_explicit(&fail_on, k, memory_order_relaxed);
-    atomic_store_explicit(&armed, 1, memory_order_relaxed);
+    alloc_interpose_arm(k);
 }
 
 static unsigned long disarm(void) {
-    atomic_store_explicit(&armed, 0, memory_order_relaxed);
-    atomic_store_explicit(&fail_on, 0, memory_order_relaxed);
-    return atomic_load_explicit(&alloc_count, memory_order_relaxed);
+    return alloc_interpose_stop();
 }
 
 static void submitted(wui_tk_input *input, void *userdata) {
@@ -151,7 +91,7 @@ static void verify_dropped_history_sweep(
     assert(!strcmp(wui_tk_input_text(&base.in), after_text));
     teardown(&base);
 
-#ifndef SANITIZED
+#ifndef WUI_TK_TEST_ALLOC_SANITIZED
     assert(total > 0);
     bool saw_dropped = false;
     for (unsigned long k = 1; k <= total; k++) {
@@ -244,7 +184,7 @@ static void undo_redo_oom_keeps_history_test(void) {
     bool undo_ok = wui_tk_input_command(&f.in, WUI_TK_EDIT_UNDO);
     disarm();
 
-#ifndef SANITIZED
+#ifndef WUI_TK_TEST_ALLOC_SANITIZED
     assert(!undo_ok);
     assert(!strcmp(wui_tk_input_text(&f.in), "aa bb cc 1"));
     assert(wui_tk_input_can_command(&f.in, WUI_TK_EDIT_UNDO));
@@ -279,7 +219,7 @@ static void kill_oom_keeps_kill_buffer_test(void) {
     assert(wui_tk_input_command(&f.in, WUI_TK_EDIT_KILL_WORD));
     disarm();
 
-#ifndef SANITIZED
+#ifndef WUI_TK_TEST_ALLOC_SANITIZED
     assert(!strcmp(wui_tk_input_text(&f.in), "aa bb cc "));
     assert(wui_tk_input_command(&f.in, WUI_TK_EDIT_YANK));
     assert(!strcmp(wui_tk_input_text(&f.in), "aa bb cc 1"));
@@ -289,14 +229,14 @@ static void kill_oom_keeps_kill_buffer_test(void) {
 
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
-#ifndef SANITIZED
+#ifndef WUI_TK_TEST_ALLOC_SANITIZED
     {
         void *sym = dlsym(RTLD_NEXT, "malloc");
-        memcpy(&real_malloc, &sym, sizeof(real_malloc));
+        memcpy(&g_real_malloc, &sym, sizeof(g_real_malloc));
         sym = dlsym(RTLD_NEXT, "realloc");
-        memcpy(&real_realloc, &sym, sizeof(real_realloc));
+        memcpy(&g_real_realloc, &sym, sizeof(g_real_realloc));
     }
-    assert(real_malloc && real_realloc);
+    assert(g_real_malloc && g_real_realloc);
 #endif
 
     submit_without_allocation_test();
@@ -310,7 +250,7 @@ int main(void) {
     kill_oom_keeps_kill_buffer_test();
     wui_tk_ui_shutdown();
 
-#ifdef SANITIZED
+#ifdef WUI_TK_TEST_ALLOC_SANITIZED
     puts("PASS: input OOM tests (fault injection skipped under sanitizer)");
 #else
     puts("PASS: input OOM tests");

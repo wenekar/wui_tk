@@ -10,6 +10,7 @@
 #include "wui_tk/ui.h"
 #include "wui_tk/view.h"
 #include "wui_tk/widgets.h"
+#include "../ui_test_helpers.h"
 
 static const wui_tk_palette_cmd CMDS[] = {
     { .label = "New Tab", .shortcut = "Ctrl+Shift+T", .action = 1 },
@@ -82,7 +83,7 @@ static void setup(
 }
 
 static void open_palette(struct fixture *f) {
-    setup(f, NULL, (wui_tk_css_scale_ctx){ .dpi_scale = 1, .cell_w = 8, .cell_h = 16 });
+    setup(f, NULL, UI_TEST_SCALE_1X);
 }
 
 static void teardown(struct fixture *f) {
@@ -93,26 +94,18 @@ static void teardown(struct fixture *f) {
 }
 
 static void type_text(struct fixture *f, const char *text) {
-    wui_tk_ui_event e = wui_tk_ui_event_text(text, strlen(text), 0);
-    wui_tk_surface_dispatch(&f->surface, &e);
+    (void)ui_test_text(&f->surface, text);
     wui_tk_surface_prepare(&f->surface);
 }
 
 static bool key(struct fixture *f, wui_tk_ui_key k, unsigned mods, uint32_t ch) {
-    wui_tk_ui_event e = wui_tk_ui_event_key(
-        (wui_tk_key_event){ .key = k, .mods = mods, .text = ch }, 0);
-    bool handled = wui_tk_surface_dispatch(&f->surface, &e);
+    bool handled = ui_test_key_ex(&f->surface, k, ch, mods);
     wui_tk_surface_prepare(&f->surface);
     return handled;
 }
 
 static void click(struct fixture *f, wui_tk_vec2i pos) {
-    wui_tk_ui_event press = wui_tk_ui_event_pointer(
-        (wui_tk_pointer_event){ .kind = WUI_TK_POINTER_PRESS, .pos = pos }, 0);
-    wui_tk_ui_event release = wui_tk_ui_event_pointer(
-        (wui_tk_pointer_event){ .kind = WUI_TK_POINTER_RELEASE, .pos = pos }, 0);
-    wui_tk_surface_dispatch(&f->surface, &press);
-    wui_tk_surface_dispatch(&f->surface, &release);
+    ui_test_click(&f->surface, pos);
     wui_tk_surface_prepare(&f->surface);
 }
 
@@ -121,15 +114,7 @@ static const char *row_label(struct fixture *f, int index) {
 }
 
 static const wui_tk_scene_op *find_text(const wui_tk_scene *s, const char *t) {
-    size_t len = strlen(t);
-    for (uint32_t i = 0; i < s->op_count; i++) {
-        const wui_tk_scene_op *op = &s->ops[i];
-        wui_tk_str txt = wui_tk_scene_op_text(s, op);
-        if (op->kind == WUI_TK_OP_GRID_TEXT && txt.len == len && !memcmp(txt.data, t, len)) {
-            return op;
-        }
-    }
-    return NULL;
+    return ui_test_find_grid_text(s, t);
 }
 
 static void filter_and_activate_test(void) {

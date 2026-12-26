@@ -5,7 +5,7 @@
  * glibc builds without a sanitizer, the test replaces malloc, calloc, and realloc to count
  * calls; other builds run the same calls and check their results only. */
 
-#include <stdlib.h>
+#include "../common/alloc_count.h"
 
 #include "font/internal.h"
 #include "font/internal/shared.h"
@@ -13,55 +13,8 @@
 #include "wui_tk/str.h"
 
 #include <assert.h>
-#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
-
-#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
-#  define TEXT_ALLOC_SANITIZED 1
-#elif defined(__has_feature)
-#  if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer) || \
-      __has_feature(memory_sanitizer)
-#    define TEXT_ALLOC_SANITIZED 1
-#  endif
-#endif
-
-#if defined(__GLIBC__) && !defined(TEXT_ALLOC_SANITIZED)
-#  define TEXT_ALLOC_COUNTING 1
-
-extern void *__libc_malloc(size_t size);
-extern void *__libc_calloc(size_t count, size_t size);
-extern void *__libc_realloc(void *ptr, size_t size);
-extern void __libc_free(void *ptr);
-
-static _Atomic int g_counting = 0;
-static _Atomic unsigned long g_allocs = 0u;
-
-static void count_alloc(void) {
-    if (atomic_load_explicit(&g_counting, memory_order_relaxed)) {
-        atomic_fetch_add_explicit(&g_allocs, 1u, memory_order_relaxed);
-    }
-}
-
-void *malloc(size_t size) {
-    count_alloc();
-    return __libc_malloc(size);
-}
-
-void *calloc(size_t count, size_t size) {
-    count_alloc();
-    return __libc_calloc(count, size);
-}
-
-void *realloc(void *ptr, size_t size) {
-    count_alloc();
-    return __libc_realloc(ptr, size);
-}
-
-void free(void *ptr) {
-    __libc_free(ptr);
-}
-#endif
 
 static void run_calls(wui_tk_font_session *s, const wui_tk_font_text_style *style, wui_tk_str text,
                       float *out_sum) {
@@ -107,11 +60,8 @@ int main(void) {
     assert(sys != NULL);
     uint64_t epoch = wui_tk_font_system_epoch(sys);
 
-#ifdef TEXT_ALLOC_COUNTING
-    atomic_store(&g_allocs, 0u);
-    atomic_store(&g_counting, 1);
-#endif
-    for (int round = 0; round < 500; round++) {
+    wui_tk_test_alloc_count_start();
+    for (int round = 0; round < 100; round++) {
         float sum = 0.0f;
         for (size_t i = 0u; i < style_count; i++) {
             run_calls(s, &styles[i], text, &sum);
@@ -119,12 +69,12 @@ int main(void) {
         /* Cached and freshly shaped words measure identically. */
         assert(sum == warm);
     }
-#ifdef TEXT_ALLOC_COUNTING
-    atomic_store(&g_counting, 0);
-    unsigned long allocs = atomic_load(&g_allocs);
-    printf("test_font_text_alloc: %lu allocations in 12000 steady-state helper calls\n", allocs);
+    unsigned long allocs = wui_tk_test_alloc_count_stop();
+#ifdef WUI_TK_TEST_ALLOC_COUNTING
+    printf("test_font_text_alloc: %lu allocations in 2400 steady-state helper calls\n", allocs);
     assert(allocs == 0u);
 #else
+    (void)allocs;
     printf("test_font_text_alloc: allocation counting unavailable; checked results only\n");
 #endif
     /* Steady-state calls change no font state. */

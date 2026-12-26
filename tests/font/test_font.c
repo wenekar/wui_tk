@@ -3,6 +3,8 @@
 #include "wui_tk/arena.h"
 #include "font/internal.h"
 #include "font/internal/cell_font.h"
+#include "fc_pin.h"
+#include "font_test_helpers.h"
 #include "wui_tk/icons.h"
 #include "wui_tk/unicode.h"
 
@@ -15,60 +17,15 @@
 #include <threads.h>
 
 static const char *resolve_system_ttf(bool bold) {
-    static const char *const k_reg[] = {
-        "/usr/share/fonts/TTF/DejaVuSans.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
-        "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-        "/usr/share/fonts/noto/NotoSans-Regular.ttf",
-        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
-        "/System/Library/Fonts/Supplemental/Arial.ttf",
-        "C:/Windows/Fonts/segoeui.ttf",
-        "C:/Windows/Fonts/arial.ttf"
-    };
-    static const char *const k_bold[] = {
-        "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-        "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Bold.ttf",
-        "/usr/share/fonts/liberation/LiberationSans-Bold.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
-        "/usr/share/fonts/noto/NotoSans-Bold.ttf",
-        "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
-        "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
-        "C:/Windows/Fonts/segoeuib.ttf",
-        "C:/Windows/Fonts/arialbd.ttf"
-    };
-    const char *const *list = bold ? k_bold : k_reg;
-    size_t count = bold ? (sizeof(k_bold) / sizeof(k_bold[0])) : (sizeof(k_reg) / sizeof(k_reg[0]));
-    for (size_t i = 0u; i < count; i++) {
-        FILE *fp = fopen(list[i], "rb");
-        if (fp != NULL) {
-            fclose(fp);
-            return list[i];
-        }
-    }
-    return NULL;
+    return wui_tk_test_system_ttf(bold);
 }
 
 static const char *inter_regular_path(bool *out_is_inter) {
-    const char *v = getenv("WUI_TK_TEST_INTER_TTF");
-    if (v != NULL && v[0] != '\0') {
-        if (out_is_inter) *out_is_inter = true;
-        return v;
-    }
-    if (out_is_inter) *out_is_inter = false;
-    return resolve_system_ttf(false);
+    return wui_tk_test_resolve_ttf_env("WUI_TK_TEST_INTER_TTF", false, out_is_inter);
 }
 
 static const char *inter_bold_path(bool *out_is_inter) {
-    const char *v = getenv("WUI_TK_TEST_INTER_BOLD_TTF");
-    if (v != NULL && v[0] != '\0') {
-        if (out_is_inter) *out_is_inter = true;
-        return v;
-    }
-    if (out_is_inter) *out_is_inter = false;
-    return resolve_system_ttf(true);
+    return wui_tk_test_resolve_ttf_env("WUI_TK_TEST_INTER_BOLD_TTF", true, out_is_inter);
 }
 
 static const char *lucide_path(void) {
@@ -76,29 +33,11 @@ static const char *lucide_path(void) {
     if (env == NULL || env[0] == '\0') {
         return NULL;
     }
-    FILE *fp = fopen(env, "rb");
-    if (fp == NULL) {
-        return NULL;
-    }
-    fclose(fp);
-    return env;
+    return wui_tk_test_first_existing(&env, 1u);
 }
 
 static uint8_t *read_entire_file(const char *path, size_t *out_len) {
-    *out_len = 0u;
-    FILE *fp = fopen(path, "rb");
-    assert(fp != NULL);
-    assert(fseek(fp, 0, SEEK_END) == 0);
-    long sz = ftell(fp);
-    assert(sz > 0);
-    assert(fseek(fp, 0, SEEK_SET) == 0);
-    uint8_t *buf = (uint8_t *)malloc((size_t)sz);
-    assert(buf != NULL);
-    size_t got = fread(buf, 1u, (size_t)sz, fp);
-    fclose(fp);
-    assert(got == (size_t)sz);
-    *out_len = got;
-    return buf;
+    return wui_tk_test_read_file(path, out_len);
 }
 
 static uint8_t glyph_max_alpha(const wui_tk_font_system *sys, const wui_tk_shaped_glyph *g) {
@@ -686,8 +625,8 @@ static void test_find_glyph_prepare_and_async_scan(void) {
     font_scan_wake_state wake = {0};
     uint64_t ep_before = wui_tk_font_fallback_epoch(async_sys);
     wui_tk_font_start_system_scan(async_sys, on_font_scan_wake, &wake);
-    struct timespec ts = { .tv_sec = 0, .tv_nsec = 2000000L };
-    for (int spin = 0; spin < 1000 && !wui_tk_font_system_scan_is_ready(async_sys); spin++) {
+    struct timespec ts = { .tv_sec = 0, .tv_nsec = 500000L };
+    for (int spin = 0; spin < 4000 && !wui_tk_font_system_scan_is_ready(async_sys); spin++) {
         (void)thrd_sleep(&ts, NULL);
     }
     assert(wui_tk_font_system_scan_is_ready(async_sys));
@@ -1555,6 +1494,7 @@ static void test_icon_font_forces_grayscale_aa(void) {
 }
 
 int main(void) {
+    bool fc_retained = wui_tk_test_fc_retain();
     test_font5x7_zero_ttf_fallback();
     test_poisoned_empty_slices();
     test_inter_and_lucide_shaping_and_metrics();
@@ -1572,6 +1512,7 @@ int main(void) {
     test_glyph_intern_expand_and_epoch();
     test_cell_font_settings_and_size();
     test_cell_font_instance_cache_and_draw();
+    wui_tk_test_fc_release(fc_retained);
     printf("test_font: all assertions passed\n");
     return 0;
 }

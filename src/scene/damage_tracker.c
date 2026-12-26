@@ -181,10 +181,12 @@ static WUI_TK_DT_COLD void damage_track_scan_large(
     const wui_tk_scene *scene,
     struct wui_tk_damage *out,
     int32_t n) {
+#if defined(__aarch64__)
     const uint8_t *rp = (const uint8_t *)tracker->records;
     const uint8_t *sp = (const uint8_t *)scene->scopes;
     const size_t rstride = sizeof(wui_tk_damage_record);
     const size_t sstride = sizeof(wui_tk_scene_scope);
+#endif
     int32_t i = 0;
     while (i < n) {
         int32_t chunk_start = i;
@@ -266,11 +268,11 @@ void wui_tk_damage_track(
         damage_track_scan_large(tracker, scene, out, n);
         return;
     }
+#if defined(__aarch64__)
     const uint8_t *rp = (const uint8_t *)tracker->records;
     const uint8_t *sp = (const uint8_t *)scene->scopes;
     const size_t rstride = sizeof(wui_tk_damage_record);
     const size_t sstride = sizeof(wui_tk_scene_scope);
-#if defined(__aarch64__)
     uint8x16_t d0 = vdupq_n_u8(0);
     uint8x16_t d1 = vdupq_n_u8(0);
     uint8x16_t d2 = vdupq_n_u8(0);

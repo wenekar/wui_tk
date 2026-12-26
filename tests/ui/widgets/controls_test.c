@@ -9,6 +9,7 @@
 #include "wui_tk/ui.h"
 #include "wui_tk/view.h"
 #include "wui_tk/widgets.h"
+#include "../ui_test_helpers.h"
 
 struct fixture {
     wui_tk_surface surface;
@@ -45,15 +46,7 @@ static void key(struct fixture *f, wui_tk_ui_key code) {
 }
 
 static void lint(struct fixture *f) {
-    wui_tk_scene scene = {0};
-    assert(wui_tk_surface_build_scene(&f->surface, &scene) == WUI_TK_OK);
-    wui_tk_debug_view view = {
-        .root = &f->root,
-        .surface = &f->surface,
-        .scene = &scene,
-    };
-    assert(wui_tk_debug_lint_scene(&view, NULL, 0) == 0);
-    wui_tk_scene_destroy(&scene);
+    ui_test_lint_scene(&f->surface, &f->root);
 }
 
 static void pointer_ev(
@@ -62,15 +55,8 @@ static void pointer_ev(
     wui_tk_vec2i pos,
     uint32_t mods,
     uint64_t time_ms) {
-    wui_tk_ui_event event = wui_tk_ui_event_pointer(
-        (wui_tk_pointer_event){
-            .kind = kind,
-            .pos = pos,
-            .button = WUI_TK_POINTER_BUTTON_PRIMARY,
-            .mods = mods,
-        },
-        time_ms);
-    (void)wui_tk_surface_dispatch(&f->surface, &event);
+    (void)ui_test_pointer_ex(
+        &f->surface, kind, pos, WUI_TK_POINTER_BUTTON_PRIMARY, mods, 0u, time_ms);
 }
 
 static void pointer_at(struct fixture *f, wui_tk_pointer_kind kind, wui_tk_vec2i pos,

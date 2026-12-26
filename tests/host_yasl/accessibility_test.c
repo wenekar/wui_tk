@@ -2,6 +2,7 @@
 
 #include "host/yasl/accessibility_internal.h"
 
+#include "../common/proc_maps.h"
 #include <wui_tk/accessibility.h>
 #include <yasl/yasl.h>
 
@@ -423,35 +424,15 @@ static void send_props_changed_rich(int fd, uint32_t serial,
     buf_msg_send(fd, &b, body_start, be);
 }
 
-/* -------------------------------------------------------------------------
- * /proc/self/maps inspection helper.
- * ------------------------------------------------------------------------- */
-
-static bool maps_contains(const char *needle)
-{
-    FILE *f = fopen("/proc/self/maps", "r");
-    assert(f != NULL);
-    char line[1024];
-    bool found = false;
-    while (fgets(line, sizeof(line), f)) {
-        if (strstr(line, needle)) {
-            found = true;
-            break;
-        }
-    }
-    fclose(f);
-    return found;
-}
-
 static void assert_zero_unwanted_libs(bool expect_accesskit_loaded)
 {
-    assert(!maps_contains("libdbus-1"));
-    assert(!maps_contains("libsystemd"));
+    assert(!wui_tk_test_proc_maps_contains("libdbus-1"));
+    assert(!wui_tk_test_proc_maps_contains("libsystemd"));
 #ifdef WUI_TK_TEST_ACCESSKIT_DLOPEN
     if (expect_accesskit_loaded) {
-        assert(maps_contains("libaccesskit-c"));
+        assert(wui_tk_test_proc_maps_contains("libaccesskit-c"));
     } else {
-        assert(!maps_contains("libaccesskit-c"));
+        assert(!wui_tk_test_proc_maps_contains("libaccesskit-c"));
         assert(dlopen("libaccesskit-c-0.23.so", RTLD_NOLOAD) == NULL);
         assert(dlopen("libaccesskit-c-0.23.so.0", RTLD_NOLOAD) == NULL);
     }
@@ -713,26 +694,26 @@ static void test_action_sink(void *userdata,
 
 static void pump_loop_ms(yasl_loop *loop, int total_ms)
 {
-    for (int elapsed = 0; elapsed < total_ms; elapsed += 5)
-        yasl_loop_step(loop, 5);
+    for (int elapsed = 0; elapsed < total_ms; elapsed += 2)
+        yasl_loop_step(loop, 2);
 }
 
 static void wait_initial_settled(yasl_loop *loop, struct mock_server *srv)
 {
-    for (int elapsed = 0; elapsed < 2000 && !atomic_load(&srv->initial_done); elapsed += 5)
-        yasl_loop_step(loop, 5);
+    for (int elapsed = 0; elapsed < 2000 && !atomic_load(&srv->initial_done); elapsed += 1)
+        yasl_loop_step(loop, 1);
     assert(atomic_load(&srv->initial_done));
-    pump_loop_ms(loop, 15);
+    pump_loop_ms(loop, 6);
 }
 
 static bool wait_for_active(yasl_loop *loop,
                             wui_tk_accessibility_provider *provider,
                             bool want_active, int timeout_ms)
 {
-    for (int elapsed = 0; elapsed < timeout_ms; elapsed += 5) {
+    for (int elapsed = 0; elapsed < timeout_ms; elapsed += 1) {
         if (wui_tk_accessibility_provider_is_active(provider) == want_active)
             return true;
-        yasl_loop_step(loop, 5);
+        yasl_loop_step(loop, 1);
     }
     return wui_tk_accessibility_provider_is_active(provider) == want_active;
 }
@@ -776,7 +757,7 @@ static void test_env_disabled(unsigned long pid)
 
     struct a11y_ctx ctx;
     a11y_ctx_start(&ctx, abs_name, MOCK_MODE_EXPECT_NO_CONNECT);
-    pump_loop_ms(ctx.loop, 25);
+    pump_loop_ms(ctx.loop, 10);
     assert(!wui_tk_accessibility_provider_is_active(&ctx.provider));
     assert_zero_unwanted_libs(false);
     a11y_ctx_stop(&ctx);

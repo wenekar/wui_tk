@@ -11,6 +11,7 @@
 #include "wui_tk/ui.h"
 #include "wui_tk/view.h"
 #include "wui_tk/widgets.h"
+#include "../ui_test_helpers.h"
 
 static const wui_tk_list_item ITEMS[] = {
     { .label = "Copy", .shortcut = "Ctrl+C", .action = 1 },
@@ -47,12 +48,7 @@ static void show(
 }
 
 static void show_default(struct fixture *f) {
-    show(
-        f,
-        ITEMS,
-        N_ITEMS,
-        NULL,
-        (wui_tk_css_scale_ctx){ .dpi_scale = 1, .cell_w = 8, .cell_h = 16 });
+    show(f, ITEMS, N_ITEMS, NULL, UI_TEST_SCALE_1X);
 }
 
 static void teardown(struct fixture *f) {
@@ -67,31 +63,19 @@ static const wui_tk_scene_op *build(struct fixture *f) {
 }
 
 static const wui_tk_scene_op *find_text(const wui_tk_scene *s, const char *t) {
-    size_t len = strlen(t);
-    for (uint32_t i = 0; i < s->op_count; i++) {
-        const wui_tk_scene_op *op = &s->ops[i];
-        wui_tk_str txt = wui_tk_scene_op_text(s, op);
-        if (op->kind == WUI_TK_OP_GRID_TEXT && txt.len == len && !memcmp(txt.data, t, len)) {
-            return op;
-        }
-    }
-    return NULL;
+    return ui_test_find_grid_text(s, t);
 }
 
 static wui_tk_vec2i row_center(const wui_tk_list *l, int index) {
-    wui_tk_rect2i r = wui_tk_list_item_rect(l, index);
-    return wui_tk_vec2i_make(r.x + r.width / 2, r.y + r.height / 2);
+    return ui_test_rect_center(wui_tk_list_item_rect(l, index));
 }
 
 static bool pointer(wui_tk_surface *s, wui_tk_pointer_kind kind, wui_tk_vec2i pos) {
-    wui_tk_ui_event e = wui_tk_ui_event_pointer(
-        (wui_tk_pointer_event){ .kind = kind, .pos = pos }, 0);
-    return wui_tk_surface_dispatch(s, &e);
+    return ui_test_pointer_ex(s, kind, pos, 0u, 0u, 0u, 0u);
 }
 
 static bool key(wui_tk_surface *s, wui_tk_ui_key k) {
-    wui_tk_ui_event e = wui_tk_ui_event_key((wui_tk_key_event){ .key = k }, 0);
-    return wui_tk_surface_dispatch(s, &e);
+    return ui_test_key(s, k);
 }
 
 static int action_count;

@@ -5,6 +5,8 @@
 #  undef NDEBUG
 #endif
 
+#include "../common/proc_maps.h"
+#include "../font/font_test_helpers.h"
 #include "wui_tk/arena.h"
 #include "wui_tk/font.h"
 #include "wui_tk/gpu.h"
@@ -578,46 +580,7 @@ static void test_cell_grid_planner(void) {
 #endif
 
 static const char *resolve_render_ttf(const char *env_name, bool bold, bool *out_is_inter) {
-    const char *env = getenv(env_name);
-    if (env != NULL && env[0] != '\0') {
-        if (out_is_inter) *out_is_inter = true;
-        return env;
-    }
-    if (out_is_inter) *out_is_inter = false;
-    static const char *const k_reg[] = {
-        "/usr/share/fonts/TTF/DejaVuSans.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
-        "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-        "/usr/share/fonts/noto/NotoSans-Regular.ttf",
-        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
-        "/System/Library/Fonts/Supplemental/Arial.ttf",
-        "C:/Windows/Fonts/segoeui.ttf",
-        "C:/Windows/Fonts/arial.ttf"
-    };
-    static const char *const k_bold[] = {
-        "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-        "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Bold.ttf",
-        "/usr/share/fonts/liberation/LiberationSans-Bold.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
-        "/usr/share/fonts/noto/NotoSans-Bold.ttf",
-        "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
-        "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
-        "C:/Windows/Fonts/segoeuib.ttf",
-        "C:/Windows/Fonts/arialbd.ttf"
-    };
-    const char *const *list = bold ? k_bold : k_reg;
-    size_t count = bold ? (sizeof(k_bold) / sizeof(k_bold[0])) : (sizeof(k_reg) / sizeof(k_reg[0]));
-    for (size_t i = 0u; i < count; i++) {
-        FILE *fp = fopen(list[i], "rb");
-        if (fp != NULL) {
-            fclose(fp);
-            return list[i];
-        }
-    }
-    return NULL;
+    return wui_tk_test_resolve_ttf_env(env_name, bold, out_is_inter);
 }
 
 /* Creates a fresh font session with a cleared role font system (no faces or system fallback). */
@@ -1251,18 +1214,7 @@ int main(void) {
         };
         assert(wui_tk_gpu_create(&bad_desc) == NULL);
 #if defined(__linux__) && !defined(__SANITIZE_ADDRESS__)
-        FILE *fp = fopen("/proc/self/maps", "r");
-        assert(fp != NULL);
-        char line[1024];
-        bool vk_mapped = false;
-        while (fgets(line, sizeof(line), fp)) {
-            if (strstr(line, "libvulkan.so") != NULL) {
-                vk_mapped = true;
-                break;
-            }
-        }
-        fclose(fp);
-        assert(!vk_mapped);
+        assert(!wui_tk_test_proc_maps_contains("libvulkan.so"));
 #endif
     }
 #endif

@@ -9,6 +9,7 @@
 #include "wui_tk/ui.h"
 #include "wui_tk/view.h"
 #include "wui_tk/widgets.h"
+#include "../ui_test_helpers.h"
 
 static const wui_tk_menu_item SUB_ITEMS[] = {
     { .label = "Dark", .action = 100 },
@@ -77,8 +78,7 @@ static void setup(struct fixture *f, const wui_tk_css_sheet *sheet) {
     wui_tk_menu_layer_set_origin(&f->layer, wui_tk_vec2i_make(20, 20));
     assert(wui_tk_widget_add_child(&f->root, wui_tk_menu_layer_widget(&f->layer)));
     wui_tk_surface_set_sheet(&f->surface, sheet);
-    wui_tk_surface_set_scale(
-        &f->surface, (wui_tk_css_scale_ctx){ .dpi_scale = 1, .cell_w = 8, .cell_h = 16 });
+    wui_tk_surface_set_scale(&f->surface, UI_TEST_SCALE_1X);
     wui_tk_surface_set_root(&f->surface, &f->root);
     wui_tk_surface_resize(&f->surface, wui_tk_vec2i_make(800, 600));
 }
@@ -96,8 +96,7 @@ static void teardown(struct fixture *f) {
 }
 
 static void key(struct fixture *f, wui_tk_ui_key k) {
-    wui_tk_ui_event e = wui_tk_ui_event_key((wui_tk_key_event){ .key = k }, 0);
-    wui_tk_surface_dispatch(&f->surface, &e);
+    (void)ui_test_key(&f->surface, k);
     wui_tk_surface_prepare(&f->surface);
 }
 
@@ -106,9 +105,7 @@ static void pointer(
     wui_tk_pointer_kind kind,
     wui_tk_vec2i pos,
     uint64_t time_ms) {
-    wui_tk_ui_event e = wui_tk_ui_event_pointer(
-        (wui_tk_pointer_event){ .kind = kind, .pos = pos }, time_ms);
-    wui_tk_surface_dispatch(&f->surface, &e);
+    (void)ui_test_pointer_ex(&f->surface, kind, pos, 0u, 0u, 0u, time_ms);
     wui_tk_surface_prepare(&f->surface);
 }
 
@@ -126,7 +123,7 @@ static wui_tk_rect2i item_rect(struct fixture *f, int depth, int index) {
 }
 
 static wui_tk_vec2i center(wui_tk_rect2i r) {
-    return wui_tk_vec2i_make(r.x + r.width / 2, r.y + r.height / 2);
+    return ui_test_rect_center(r);
 }
 
 static bool close_again(wui_tk_widget *source, const wui_tk_action *action, void *userdata) {

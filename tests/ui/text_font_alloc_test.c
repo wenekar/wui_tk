@@ -4,7 +4,7 @@
  * On glibc builds without a sanitizer, the test replaces malloc, calloc, and realloc to count
  * calls; other builds run the same frames and check their results only. */
 
-#include <stdlib.h>
+#include "../common/alloc_count.h"
 
 #include "../font/fixture_font.h"
 #include "wui_tk/font.h"
@@ -14,55 +14,8 @@
 #include "wui_tk/widgets.h"
 
 #include <assert.h>
-#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
-
-#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
-#  define TEXT_ALLOC_SANITIZED 1
-#elif defined(__has_feature)
-#  if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer) || \
-      __has_feature(memory_sanitizer)
-#    define TEXT_ALLOC_SANITIZED 1
-#  endif
-#endif
-
-#if defined(__GLIBC__) && !defined(TEXT_ALLOC_SANITIZED)
-#  define TEXT_ALLOC_COUNTING 1
-
-extern void *__libc_malloc(size_t size);
-extern void *__libc_calloc(size_t count, size_t size);
-extern void *__libc_realloc(void *ptr, size_t size);
-extern void __libc_free(void *ptr);
-
-static _Atomic int g_counting = 0;
-static _Atomic unsigned long g_allocs = 0u;
-
-static void count_alloc(void) {
-    if (atomic_load_explicit(&g_counting, memory_order_relaxed)) {
-        atomic_fetch_add_explicit(&g_allocs, 1u, memory_order_relaxed);
-    }
-}
-
-void *malloc(size_t size) {
-    count_alloc();
-    return __libc_malloc(size);
-}
-
-void *calloc(size_t count, size_t size) {
-    count_alloc();
-    return __libc_calloc(count, size);
-}
-
-void *realloc(void *ptr, size_t size) {
-    count_alloc();
-    return __libc_realloc(ptr, size);
-}
-
-void free(void *ptr) {
-    __libc_free(ptr);
-}
-#endif
 
 #define FAMILY "WUI TK UI ALLOC FIXTURE"
 #define FRAMES 60
@@ -137,22 +90,19 @@ int main(void) {
     uint64_t epoch = 0u;
     assert(wui_tk_font_get_epoch(fonts, &epoch) == WUI_TK_OK);
 
-#ifdef TEXT_ALLOC_COUNTING
-    atomic_store(&g_allocs, 0u);
-    atomic_store(&g_counting, 1);
-#endif
+    wui_tk_test_alloc_count_start();
     for (int frame = 0; frame < FRAMES; frame++) {
         wui_tk_font_begin_frame(fonts, 1.5f);
         assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
         assert(count_runs(&scene) == runs);
     }
-#ifdef TEXT_ALLOC_COUNTING
-    atomic_store(&g_counting, 0);
-    unsigned long allocs = atomic_load(&g_allocs);
+    unsigned long allocs = wui_tk_test_alloc_count_stop();
+#ifdef WUI_TK_TEST_ALLOC_COUNTING
     printf("wui_tk_ui_text_font_alloc: %lu allocations in %d steady-state frames\n",
            allocs, FRAMES);
     assert(allocs == 0u);
 #else
+    (void)allocs;
     printf("wui_tk_ui_text_font_alloc: allocation counting unavailable; checked results only\n");
 #endif
     uint64_t after = 0u;

@@ -5,6 +5,8 @@
  * system; the tests then check that attaching the file's directory adds the family to
  * the family list and that a configured family resolves to the file after the
  * attachment. The Lucide.ttf fixture declares the family "lucide". */
+#include "../common/proc_maps.h"
+#include "font_test_helpers.h"
 #include "wui_tk/font.h"
 #include "font/internal/shared.h"
 #include "font/internal/cell_font.h"
@@ -35,40 +37,11 @@ static void count_wake(void) {
 }
 
 static const char *system_ttf(void) {
-    static const char *const paths[] = {
-        "/usr/share/fonts/TTF/DejaVuSans.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
-        "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-        "/usr/share/fonts/noto/NotoSans-Regular.ttf",
-        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
-        "/System/Library/Fonts/Supplemental/Arial.ttf",
-        "C:/Windows/Fonts/arial.ttf"
-    };
-    for (size_t i = 0u; i < sizeof(paths) / sizeof(paths[0]); i++) {
-        FILE *fp = fopen(paths[i], "rb");
-        if (fp) {
-            fclose(fp);
-            return paths[i];
-        }
-    }
-    return NULL;
+    return wui_tk_test_system_ttf(false);
 }
 
 static unsigned char *read_file(const char *path, size_t *out_len) {
-    FILE *fp = fopen(path, "rb");
-    assert(fp);
-    assert(fseek(fp, 0, SEEK_END) == 0);
-    long len = ftell(fp);
-    assert(len > 0);
-    assert(fseek(fp, 0, SEEK_SET) == 0);
-    unsigned char *bytes = (unsigned char *)malloc((size_t)len);
-    assert(bytes);
-    assert(fread(bytes, 1u, (size_t)len, fp) == (size_t)len);
-    fclose(fp);
-    *out_len = (size_t)len;
-    return bytes;
+    return (unsigned char *)wui_tk_test_read_file(path, out_len);
 }
 
 static uint64_t epoch_now(const wui_tk_font_session *session) {
@@ -90,21 +63,7 @@ static bool list_contains(const wui_tk_font_family_list *list, const char *name)
  * when the variable is unset or names a bare file name. */
 static const char *fixture_dir(void) {
     static char dir[PATH_MAX];
-    const char *ttf = getenv("WUI_TK_TEST_UNINSTALLED_TTF");
-    if (!ttf || ttf[0] == '\0') {
-        return NULL;
-    }
-    const char *slash = strrchr(ttf, '/');
-    if (!slash || slash == ttf) {
-        return NULL;
-    }
-    size_t len = (size_t)(slash - ttf);
-    if (len >= sizeof dir) {
-        return NULL;
-    }
-    memcpy(dir, ttf, len);
-    dir[len] = '\0';
-    return dir;
+    return wui_tk_test_uninstalled_fixture_dir(dir, sizeof dir);
 }
 
 static void test_done_before_init(void) {
@@ -592,35 +551,15 @@ static void test_repeated_sessions(wui_tk_font_session **session_slot) {
     wui_tk_font_done_session(next);
 }
 
-#if defined(__linux__) && !defined(WUI_TK_USE_CORETEXT) && !defined(WUI_TK_USE_DIRECTWRITE) && \
-    !defined(__SANITIZE_ADDRESS__)
-static bool proc_maps_contains(const char *needle) {
-    FILE *fp = fopen("/proc/self/maps", "r");
-    if (!fp) {
-        return false;
-    }
-    char line[1024];
-    bool found = false;
-    while (fgets(line, sizeof(line), fp)) {
-        if (strstr(line, needle) != NULL) {
-            found = true;
-            break;
-        }
-    }
-    fclose(fp);
-    return found;
-}
-#endif
-
 static void assert_fc_unmapped(void) {
 #if defined(__linux__) && !defined(WUI_TK_USE_CORETEXT) && !defined(WUI_TK_USE_DIRECTWRITE) && \
     !defined(__SANITIZE_ADDRESS__)
 #  if defined(__has_feature)
 #    if !__has_feature(address_sanitizer)
-    assert(!proc_maps_contains("libfontconfig.so"));
+    assert(!wui_tk_test_proc_maps_contains("libfontconfig.so"));
 #    endif
 #  else
-    assert(!proc_maps_contains("libfontconfig.so"));
+    assert(!wui_tk_test_proc_maps_contains("libfontconfig.so"));
 #  endif
 #endif
 }
