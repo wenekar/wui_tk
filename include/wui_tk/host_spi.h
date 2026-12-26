@@ -274,15 +274,16 @@ typedef struct wui_tk_host_metal_observer_box wui_tk_host_metal_observer_box;
 WUI_TK_EXPORT wui_tk_host_metal_observer_box *wui_tk_host_metal_observer_new(
     const wui_tk_host_observer *observer);
 
-/* Detaches observer callbacks under the box mutex and consumes the single caller ownership
+/* Delivers a discarded WUI_TK_HOST_PRESENT_UNTRACKED report for each pending tracked frame,
+ * detaches observer callbacks under the box mutex, and consumes the caller's single
  * reference to box. Accepts NULL as a no-op. Call at most once per non-NULL box returned by
  * wui_tk_host_metal_observer_new(), and never call re-entrantly from observer->on_presented
- * (which executes under the box mutex and would deadlock). When
- * wui_tk_host_metal_observer_detach() returns, every in-flight on_presented callback has
- * completed and no subsequent display callback accesses observer->userdata, so the caller can
- * release observer->userdata immediately; in-flight Metal handlers observe the detached state
- * and free box when the last reference drops. Compiled only into the wui_tk-app (Meson) /
- * wui_tk::app (CMake) target on Apple platforms. */
+ * (which runs under the box mutex and would deadlock). When
+ * wui_tk_host_metal_observer_detach() returns, every tracked frame has reported once, every
+ * in-flight on_presented callback has completed, and no subsequent display callback accesses
+ * observer->userdata, so the caller can release observer->userdata immediately; in-flight
+ * Metal handlers observe the detached state and free box when the last reference drops.
+ * Compiled only into the wui_tk-app (Meson) / wui_tk::app (CMake) target on Apple platforms. */
 WUI_TK_EXPORT void wui_tk_host_metal_observer_detach(wui_tk_host_metal_observer_box *box);
 
 #ifdef WUI_TK_ENABLE_CELL_GRID

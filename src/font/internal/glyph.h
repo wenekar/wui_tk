@@ -15,7 +15,12 @@
 #include <stdint.h>
 
 #define WUI_TK_LATIN_CACHE_SIZE 4096
-#define WUI_TK_CJK_CACHE_SIZE 4096
+#define WUI_TK_CJK_CACHE_SETS_BITS 13
+#define WUI_TK_CJK_CACHE_SETS (1 << WUI_TK_CJK_CACHE_SETS_BITS)
+#define WUI_TK_CJK_CACHE_WAYS 2
+#define WUI_TK_CJK_CACHE_SIZE (WUI_TK_CJK_CACHE_SETS * WUI_TK_CJK_CACHE_WAYS)
+#define WUI_TK_CLUSTER_CACHE_BITS 11
+#define WUI_TK_CLUSTER_CACHE_SIZE (1 << WUI_TK_CLUSTER_CACHE_BITS)
 #define WUI_TK_RUN_CACHE_SETS_BITS 8
 #define WUI_TK_RUN_CACHE_WAYS 4
 #define WUI_TK_RUN_CACHE_SIZE ((1 << WUI_TK_RUN_CACHE_SETS_BITS) * WUI_TK_RUN_CACHE_WAYS)
@@ -102,7 +107,13 @@ typedef struct wui_tk_run_data {
     uint8_t count;
     uint8_t core;
     uint8_t core_len;
+    bool self_contained;
 } wui_tk_run_data;
+
+/* Set by a backend's shape_run() when the shaped core fits strictly within
+ * [0, core_len * cell_w] x [0, cell_h] without scaling, vertical clamping,
+ * or cross-cell horizontal bleed. Cleared before each shape_run() call. */
+extern _Thread_local bool wui_tk_run_last_self_contained;
 
 typedef struct wui_tk_run_slot {
     _Atomic(wui_tk_run_data *) data;
@@ -131,9 +142,9 @@ struct wui_tk_font_instance {
     _Atomic(struct wui_tk_font_layout *) layouts[WUI_TK_FONT_VARIANT_COUNT];
     _Atomic uint32_t built_bg;
 
-    _Alignas(64) wui_tk_cache_slot ascii[128];
-    wui_tk_cache_slot ascii_italic[128];
+    _Alignas(64) wui_tk_cache_slot ascii[WUI_TK_FONT_VARIANT_COUNT][128];
     _Atomic(wui_tk_cache_slot *) latin;
+    _Atomic(wui_tk_cache_slot *) clusters;
     _Atomic(wui_tk_cache_slot *) tiles;
     _Alignas(64) wui_tk_run_slot runs[WUI_TK_RUN_CACHE_SIZE];
 };
@@ -175,5 +186,10 @@ void wui_tk_glyph_cache_tls_register(void);
 void wui_tk_release_glyphs(wui_tk_glyph *gs, int n);
 const wui_tk_glyph *wui_tk_glyph_scratch_fill(const wui_tk_font_instance *fi,
                                               uint32_t cp, uint16_t style);
+
+#if defined(__APPLE__) && defined(WUI_TK_USE_CORETEXT)
+uint64_t wui_tk_ct_scan_run_face(wui_tk_cell_font_handle *face, const uint32_t *cps, int len,
+                                 uint16_t style, uint64_t *hash, int *dead_at);
+#endif
 
 #endif /* WUI_TK_FONT_INTERNAL_GLYPH_H */

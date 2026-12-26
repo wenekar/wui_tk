@@ -10,7 +10,10 @@
 extern "C" {
 #endif
 
-#define WUI_TK_PAIR_LUT_SLOTS 16
+#define WUI_TK_PAIR_LUT_SETS 32
+#define WUI_TK_PAIR_LUT_WAYS 2
+#define WUI_TK_PAIR_LUT_SLOTS (WUI_TK_PAIR_LUT_SETS * WUI_TK_PAIR_LUT_WAYS)
+#define WUI_TK_PAIR_LUT_PROMOTE_HITS 8u
 
 typedef struct wui_tk_subpx_lut {
     uint32_t r[256];
@@ -23,15 +26,18 @@ typedef struct wui_tk_pair_lut_tag {
     uint32_t bg;
     bool faint;
     bool used;
+    uint8_t hits;
 } wui_tk_pair_lut_tag;
 
 typedef struct wui_tk_pair_lut {
     uint32_t alpha[WUI_TK_PAIR_LUT_SLOTS][256];
     wui_tk_subpx_lut *subpx;
     wui_tk_pair_lut_tag alpha_tags[WUI_TK_PAIR_LUT_SLOTS];
-    wui_tk_pair_lut_tag alpha_pending[WUI_TK_PAIR_LUT_SLOTS];
+    wui_tk_pair_lut_tag alpha_pending[WUI_TK_PAIR_LUT_SETS];
     wui_tk_pair_lut_tag subpx_tags[WUI_TK_PAIR_LUT_SLOTS];
-    wui_tk_pair_lut_tag subpx_pending[WUI_TK_PAIR_LUT_SLOTS];
+    wui_tk_pair_lut_tag subpx_pending[WUI_TK_PAIR_LUT_SETS];
+    uint8_t alpha_next[WUI_TK_PAIR_LUT_SETS];
+    uint8_t subpx_next[WUI_TK_PAIR_LUT_SETS];
 } wui_tk_pair_lut;
 
 const uint32_t *wui_tk_pair_lut_alpha(

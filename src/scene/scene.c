@@ -2469,8 +2469,17 @@ wui_tk_status wui_tk_scene_add_grid_text_px(
     op->color1 = color;
     op->opacity = color.a;
     op->grid_text = style;
+    op->grid_text.reserved = 0u;
     op->data_offset = off;
     op->data_count = len32;
+    /* Cache short run cell counts as cells + 1 (0 means uncached) so ink queries
+     * during recording and rendering avoid repeating the UTF-8 scan. */
+    if (style.advance > 0 && style.cell_h > 0 && len32 < UINT16_MAX) {
+        int32_t cells = wui_tk_utf8_run_cells(utf8);
+        if (cells >= 0 && cells < UINT16_MAX) {
+            op->grid_text.reserved = (uint16_t)(cells + 1);
+        }
+    }
     return px_commit_op(scene, op);
 }
 
@@ -2719,7 +2728,9 @@ wui_tk_rect2i wui_tk_scene_grid_text_box(
         op->grid_text.advance <= 0 || op->grid_text.cell_h <= 0) {
         return wui_tk_rect2i_make(0, 0, 0, 0);
     }
-    int64_t cells = (int64_t)wui_tk_utf8_run_cells(text);
+    int64_t cells = op->grid_text.reserved != 0u
+        ? (int64_t)(op->grid_text.reserved - 1u)
+        : (int64_t)wui_tk_utf8_run_cells(text);
     return wui_tk_rect2i_make(
         op->bounds_px.x,
         op->bounds_px.y,

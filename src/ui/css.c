@@ -10,6 +10,21 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+
+#if defined(__GNUC__) || defined(__clang__)
+#  define WUI_TK_CSS_LIKELY(x) __builtin_expect(!!(x), 1)
+#  define WUI_TK_CSS_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#  define WUI_TK_CSS_NOINLINE __attribute__((noinline))
+#  define WUI_TK_CSS_ALWAYS_INLINE static inline __attribute__((always_inline))
+#else
+#  define WUI_TK_CSS_LIKELY(x) (x)
+#  define WUI_TK_CSS_UNLIKELY(x) (x)
+#  define WUI_TK_CSS_NOINLINE
+#  define WUI_TK_CSS_ALWAYS_INLINE static inline
+#endif
 
 typedef enum css_key_kind {
     CSS_KEY_CLASS = 0,
@@ -51,6 +66,7 @@ typedef struct css_rule {
     char *selector;
     uint64_t set_mask;
     uint32_t pseudo;
+    uint32_t clear_has_flags;
     css_sel_part *parts;
     uint16_t part_count;
     uint16_t part_cap;
@@ -60,6 +76,7 @@ typedef struct css_rule {
     css_var_prop *var_props;
     int var_prop_count;
     int var_prop_cap;
+    bool simple_single_class;
     wui_tk_css_style style;
 } css_rule;
 
@@ -71,18 +88,64 @@ typedef struct css_index_entry {
     uint8_t reserved;
 } css_index_entry;
 
+#define CSS_STYLE_IDX_NONE   UINT32_MAX
+#define CSS_STYLE_IDX_EMPTY  (UINT32_MAX - 1u)
+#define CSS_STYLE_IDX_MERGED UINT32_C(0x80000000)
+
+#define CSS_BUCKET_SINGLE_READY 1u
+#define CSS_BUCKET_HAS_DESC     2u
+#define CSS_BUCKET_ALL_SIMPLE   4u
+#define CSS_BUCKET_COMPOUND     8u
+#define CSS_BUCKET_OCCUPIED     0x80u
+
+typedef struct css_aligned_style {
+    _Alignas(64) wui_tk_css_style style;
+} css_aligned_style;
+
+typedef struct css_hash_bucket {
+    uint64_t hash;
+    const wui_tk_css_style *base_style;
+    const wui_tk_css_style *hover_style;
+    const char *key;
+    uint64_t key_lo;
+    uint64_t key_hi;
+    uint32_t rule_start;
+    uint32_t rule_count;
+    uint32_t kind_len;
+    uint8_t pseudo_mask;
+    uint8_t single_pseudo_mask;
+    uint8_t flags;
+    uint8_t pad;
+} css_hash_bucket;
+
+_Static_assert(sizeof(css_hash_bucket) == 64u, "css_hash_bucket must be 64 bytes");
+
 struct wui_tk_css_sheet_impl {
     css_rule *rules;
     int rule_count;
     int rule_cap;
-    css_index_entry *index;
-    int index_count;
+    css_hash_bucket *buckets;
+    uint32_t bucket_mask;
+    uint32_t *rule_ids;
+    css_aligned_style *premerged;
+    uint32_t premerged_count;
+    char *compound_keys;
     css_var *vars;
     int var_count;
     int var_cap;
     bool index_ready;
     bool has_defaults;
+    bool has_empty_class_rule;
+    bool has_empty_id_rule;
 };
+
+static _Alignas(64) const wui_tk_css_style k_empty_css_style = {
+    .opacity = 1.0f
+};
+
+static inline bool css_is_space(unsigned char c) {
+    return c == ' ' || (unsigned)(c - '\t') <= (unsigned)('\r' - '\t');
+}
 
 static char *css_dup_range(const char *s, size_t n) {
     char *out = (char *)malloc(n + 1u);
@@ -101,7 +164,7 @@ static char *css_strdup(const char *s) {
 }
 
 static const char *skip_ws_and_comments(const char *p) {
-    while (*p && (isspace((unsigned char)*p) || *p == '/')) {
+    while (*p && (css_is_space((unsigned char)*p) || *p == '/')) {
         if (p[0] == '/' && p[1] == '*') {
             p += 2;
             while (*p && !(p[0] == '*' && p[1] == '/')) {
@@ -176,7 +239,7 @@ static bool css_parse_rgb_color(const char *s, wui_tk_color *out) {
     int parts[4] = { 0, 0, 0, 255 };
     int count = has_alpha ? 4 : 3;
     for (int i = 0; i < count; i++) {
-        while (isspace((unsigned char)*p)) p++;
+        while (css_is_space((unsigned char)*p)) p++;
         char *end = NULL;
         if (i == 3 && strchr(p, '.') != NULL) {
             float af = strtof(p, &end);
@@ -192,7 +255,7 @@ static bool css_parse_rgb_color(const char *s, wui_tk_color *out) {
             parts[i] = (int)v;
         }
         p = end;
-        while (isspace((unsigned char)*p)) p++;
+        while (css_is_space((unsigned char)*p)) p++;
         if (i + 1 < count) {
             if (*p != ',') {
                 return false;
@@ -204,7 +267,7 @@ static bool css_parse_rgb_color(const char *s, wui_tk_color *out) {
         return false;
     }
     p++;
-    while (isspace((unsigned char)*p)) p++;
+    while (css_is_space((unsigned char)*p)) p++;
     if (*p != '\0') {
         return false;
     }
@@ -246,7 +309,7 @@ static size_t css_token_len(const char *s) {
             level++;
         } else if (c == ')' && level > 0) {
             level--;
-        } else if (level == 0 && (isspace((unsigned char)c) || c == ';')) {
+        } else if (level == 0 && (css_is_space((unsigned char)c) || c == ';')) {
             break;
         }
     }
@@ -259,11 +322,11 @@ static size_t css_token_len(const char *s) {
 static bool parse_color_depth(const char *s, wui_tk_color *out, int depth);
 
 static void css_trim_range(const char **s, size_t *n) {
-    while (*n > 0u && isspace((unsigned char)**s)) {
+    while (*n > 0u && css_is_space((unsigned char)**s)) {
         (*s)++;
         (*n)--;
     }
-    while (*n > 0u && isspace((unsigned char)(*s)[*n - 1u])) {
+    while (*n > 0u && css_is_space((unsigned char)(*s)[*n - 1u])) {
         (*n)--;
     }
 }
@@ -316,7 +379,7 @@ static bool parse_mix_stop(const char *s, size_t n, css_mix_stop *out, int depth
             level++;
         } else if (s[i] == ')' && level > 0) {
             level--;
-        } else if (level == 0 && isspace((unsigned char)s[i])) {
+        } else if (level == 0 && css_is_space((unsigned char)s[i])) {
             if (first_space == n) {
                 first_space = i;
             }
@@ -336,20 +399,20 @@ static bool parse_mix_stop(const char *s, size_t n, css_mix_stop *out, int depth
 }
 
 static bool is_srgb_interpolation(const char *s, const char *end) {
-    while (s < end && isspace((unsigned char)*s)) s++;
+    while (s < end && css_is_space((unsigned char)*s)) s++;
     if (end - s < 2 || memcmp(s, "in", 2) != 0) {
         return false;
     }
     s += 2;
-    if (s >= end || !isspace((unsigned char)*s)) {
+    if (s >= end || !css_is_space((unsigned char)*s)) {
         return false;
     }
-    while (s < end && isspace((unsigned char)*s)) s++;
+    while (s < end && css_is_space((unsigned char)*s)) s++;
     if (end - s < 4 || memcmp(s, "srgb", 4) != 0) {
         return false;
     }
     s += 4;
-    while (s < end && isspace((unsigned char)*s)) s++;
+    while (s < end && css_is_space((unsigned char)*s)) s++;
     return s == end;
 }
 
@@ -391,7 +454,7 @@ static bool css_parse_color_mix(const char *s, wui_tk_color *out, int depth) {
     }
     const char *close = p;
     for (p++; *p; p++) {
-        if (!isspace((unsigned char)*p)) {
+        if (!css_is_space((unsigned char)*p)) {
             return false;
         }
     }
@@ -490,7 +553,7 @@ static wui_tk_css_value parse_value_len(const char *s, size_t len) {
 
     wui_tk_css_value out = wui_tk_css_val(0.0f, WUI_TK_CSS_UNIT_NONE);
     const char *p = buf;
-    while (isspace((unsigned char)*p)) p++;
+    while (css_is_space((unsigned char)*p)) p++;
     if (strcmp(p, "auto") == 0 || strcmp(p, "fit") == 0) {
         out = wui_tk_css_val(0.0f, WUI_TK_CSS_UNIT_AUTO);
     } else if (strcmp(p, "grow") == 0) {
@@ -499,7 +562,7 @@ static wui_tk_css_value parse_value_len(const char *s, size_t len) {
         char *end = NULL;
         float val = strtof(p, &end);
         if (end && end != p && isfinite(val)) {
-            while (isspace((unsigned char)*end)) end++;
+            while (css_is_space((unsigned char)*end)) end++;
             if (*end == '\0' || strcmp(end, "px") == 0) {
                 out = wui_tk_css_val(val, WUI_TK_CSS_UNIT_PX);
             } else if (strcmp(end, "%") == 0) {
@@ -523,9 +586,9 @@ static wui_tk_css_value parse_value_token(const char *s) {
     if (!s) {
         return wui_tk_css_val(0.0f, WUI_TK_CSS_UNIT_NONE);
     }
-    while (isspace((unsigned char)*s)) s++;
+    while (css_is_space((unsigned char)*s)) s++;
     size_t len = 0u;
-    while (s[len] && s[len] != ';' && !isspace((unsigned char)s[len])) {
+    while (s[len] && s[len] != ';' && !css_is_space((unsigned char)s[len])) {
         len++;
     }
     return parse_value_len(s, len);
@@ -541,7 +604,7 @@ static bool parse_insets(const char *s, wui_tk_css_box *out) {
         if (vals[count - 1].unit == WUI_TK_CSS_UNIT_NONE) {
             return false;
         }
-        while (*s && !isspace((unsigned char)*s) && *s != ';') s++;
+        while (*s && !css_is_space((unsigned char)*s) && *s != ';') s++;
     }
     s = skip_ws_and_comments(s);
     if (*s && *s != ';') {
@@ -822,7 +885,7 @@ typedef enum css_decl_result {
 } css_decl_result;
 
 static int find_prop_idx(const char *key) {
-    while (isspace((unsigned char)*key)) key++;
+    while (css_is_space((unsigned char)*key)) key++;
     for (size_t i = 0u; i < prop_count; i++) {
         if (strcmp(key, props[i].name) == 0) {
             return (int)i;
@@ -841,7 +904,7 @@ static bool parse_duration_ms(const char *val, float *out) {
     if (!end || end == s || !isfinite(f)) {
         return false;
     }
-    while (isspace((unsigned char)*end)) end++;
+    while (css_is_space((unsigned char)*end)) end++;
     if (strncmp(end, "s", 1) == 0 && strncmp(end, "ms", 2) != 0) {
         f *= 1000.0f;
     }
@@ -880,12 +943,12 @@ static bool parse_overflow_pair(const char *val, bool pair, uint8_t *x, uint8_t 
     size_t count = 0u;
     const char *p = val;
     while (*p) {
-        while (isspace((unsigned char)*p)) p++;
+        while (css_is_space((unsigned char)*p)) p++;
         if (!*p) {
             break;
         }
         const char *start = p;
-        while (*p && !isspace((unsigned char)*p)) p++;
+        while (*p && !css_is_space((unsigned char)*p)) p++;
         if (count == (pair ? 2u : 1u)) {
             return false;
         }
@@ -901,7 +964,7 @@ static bool parse_overflow_pair(const char *val, bool pair, uint8_t *x, uint8_t 
 }
 
 static css_decl_result apply_prop_at(css_rule *r, size_t idx, const char *val) {
-    while (isspace((unsigned char)*val)) val++;
+    while (css_is_space((unsigned char)*val)) val++;
     const prop_info *p = &props[idx];
     char *dst = (char *)&r->style + p->offset;
     bool sets_field = true;
@@ -914,8 +977,8 @@ static css_decl_result apply_prop_at(css_rule *r, size_t idx, const char *val) {
             return CSS_DECL_INVALID;
         }
         const char *end = val;
-        while (*end && !isspace((unsigned char)*end)) end++;
-        while (isspace((unsigned char)*end)) end++;
+        while (*end && !css_is_space((unsigned char)*end)) end++;
+        while (css_is_space((unsigned char)*end)) end++;
         if (*end) {
             return CSS_DECL_INVALID;
         }
@@ -938,7 +1001,7 @@ static css_decl_result apply_prop_at(css_rule *r, size_t idx, const char *val) {
     case P_FLOAT: {
         char *end = NULL;
         float f = strtof(val, &end);
-        while (end && isspace((unsigned char)*end)) end++;
+        while (end && css_is_space((unsigned char)*end)) end++;
         if (!end || end == val || *end != '\0' || !isfinite(f)) {
             return CSS_DECL_INVALID;
         }
@@ -1103,7 +1166,7 @@ static css_decl_result apply_prop_at(css_rule *r, size_t idx, const char *val) {
         }
         char *end = NULL;
         float f = strtof(val, &end);
-        while (end && isspace((unsigned char)*end)) end++;
+        while (end && css_is_space((unsigned char)*end)) end++;
         if (end && end != val && *end == '\0') {
             if (!isfinite(f) || f < 0.0f) {
                 return CSS_DECL_INVALID;
@@ -1340,10 +1403,10 @@ static bool rule_compile_selector(css_rule *r, bool *supported) {
     size_t n = strlen(s);
     size_t i = 0u;
     while (i < n) {
-        while (i < n && isspace((unsigned char)s[i])) i++;
+        while (i < n && css_is_space((unsigned char)s[i])) i++;
         if (i == n) break;
         size_t start = i;
-        while (i < n && !isspace((unsigned char)s[i])) i++;
+        while (i < n && !css_is_space((unsigned char)s[i])) i++;
         if (!rule_add_part(r, (uint32_t)start, (uint16_t)(i - start))) {
             return false;
         }
@@ -1405,8 +1468,8 @@ static void rule_clear_selector(css_rule *r) {
 }
 
 static bool parse_single_selector(css_rule *r, const char *s, size_t len, bool *supported) {
-    while (len && isspace((unsigned char)*s)) { s++; len--; }
-    while (len && isspace((unsigned char)s[len - 1u])) { len--; }
+    while (len && css_is_space((unsigned char)*s)) { s++; len--; }
+    while (len && css_is_space((unsigned char)s[len - 1u])) { len--; }
     r->selector = css_dup_range(s, len);
     if (!r->selector) {
         return false;
@@ -1637,7 +1700,7 @@ static bool selector_is_root(const char *s, const char *e) {
     const char *tok = NULL;
     size_t tok_len = 0u;
     while (p < e) {
-        if (isspace((unsigned char)*p)) {
+        if (css_is_space((unsigned char)*p)) {
             p++;
             continue;
         }
@@ -1651,7 +1714,7 @@ static bool selector_is_root(const char *s, const char *e) {
             return false;
         }
         tok = p;
-        while (p < e && !isspace((unsigned char)*p) &&
+        while (p < e && !css_is_space((unsigned char)*p) &&
                !(p + 1 < e && p[0] == '/' && p[1] == '*')) {
             p++;
         }
@@ -1704,8 +1767,8 @@ static bool parse_var_call(
     }
     const char *n_start = start + 4;
     const char *n_end = comma ? comma : p;
-    while (n_start < n_end && isspace((unsigned char)*n_start)) n_start++;
-    while (n_end > n_start && isspace((unsigned char)n_end[-1])) n_end--;
+    while (n_start < n_end && css_is_space((unsigned char)*n_start)) n_start++;
+    while (n_end > n_start && css_is_space((unsigned char)n_end[-1])) n_end--;
     size_t n_len = (size_t)(n_end - n_start);
     if (!is_valid_var_name(n_start, n_len)) {
         return false;
@@ -1717,8 +1780,8 @@ static bool parse_var_call(
     if (comma) {
         const char *f_start = comma + 1;
         const char *f_end = p;
-        while (f_start < f_end && isspace((unsigned char)*f_start)) f_start++;
-        while (f_end > f_start && isspace((unsigned char)f_end[-1])) f_end--;
+        while (f_start < f_end && css_is_space((unsigned char)*f_start)) f_start++;
+        while (f_end > f_start && css_is_space((unsigned char)f_end[-1])) f_end--;
         *out_fb = f_start;
         *out_flen = (size_t)(f_end - f_start);
     } else {
@@ -1934,20 +1997,365 @@ static bool sheet_sort_rules(struct wui_tk_css_sheet_impl *sh) {
     return true;
 }
 
-static int index_cmp_key(css_key_kind kind, const char *key, size_t len,
-                         const css_index_entry *entry) {
-    if ((uint8_t)kind != entry->kind) {
-        return (uint8_t)kind < entry->kind ? -1 : 1;
+static inline uint64_t css_read_u64(const char *p) {
+    uint64_t v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+static inline uint32_t css_read_u32(const char *p) {
+    uint32_t v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+static inline bool css_word_has_le_space(uint64_t v) {
+    return ((v - UINT64_C(0x2121212121212121)) & ~v & UINT64_C(0x8080808080808080)) != 0u;
+}
+
+static inline bool css_u32_has_le_space(uint32_t v) {
+    return ((v - UINT32_C(0x21212121)) & ~v & UINT32_C(0x80808080)) != 0u;
+}
+
+WUI_TK_CSS_ALWAYS_INLINE bool css_bytes_eq(const char *a, const char *b, size_t len) {
+    if (len >= 8u) {
+        if (WUI_TK_CSS_LIKELY(len <= 16u)) {
+            return ((css_read_u64(a) ^ css_read_u64(b)) |
+                    (css_read_u64(a + len - 8u) ^ css_read_u64(b + len - 8u))) == 0u;
+        }
+        size_t i = 0u;
+        for (; i + 8u <= len; i += 8u) {
+            if (css_read_u64(a + i) != css_read_u64(b + i)) {
+                return false;
+            }
+        }
+        return css_read_u64(a + len - 8u) == css_read_u64(b + len - 8u);
     }
-    size_t n = entry->key_len < len ? entry->key_len : len;
-    int c = memcmp(key, entry->key, n);
-    if (c) {
-        return c < 0 ? -1 : 1;
+    if (len >= 4u) {
+        return ((css_read_u32(a) ^ css_read_u32(b)) |
+                (css_read_u32(a + len - 4u) ^ css_read_u32(b + len - 4u))) == 0u;
     }
-    if (len == entry->key_len) {
-        return 0;
+    if (len > 0u) {
+        return a[0] == b[0] && a[len >> 1] == b[len >> 1] && a[len - 1u] == b[len - 1u];
     }
-    return len < entry->key_len ? -1 : 1;
+    return true;
+}
+
+WUI_TK_CSS_ALWAYS_INLINE bool css_str_has_le_space(const char *s, size_t len) {
+    if (len >= 8u) {
+        if (WUI_TK_CSS_LIKELY(len <= 16u)) {
+            return css_word_has_le_space(css_read_u64(s)) ||
+                   css_word_has_le_space(css_read_u64(s + len - 8u));
+        }
+        for (size_t i = 0u; i + 8u <= len; i += 8u) {
+            if (css_word_has_le_space(css_read_u64(s + i))) {
+                return true;
+            }
+        }
+        return css_word_has_le_space(css_read_u64(s + len - 8u));
+    }
+    if (len >= 4u) {
+        return css_u32_has_le_space(css_read_u32(s)) ||
+               css_u32_has_le_space(css_read_u32(s + len - 4u));
+    }
+    if (len > 0u) {
+        return (unsigned char)s[0] <= ' ' ||
+               (unsigned char)s[len >> 1] <= ' ' ||
+               (unsigned char)s[len - 1u] <= ' ';
+    }
+    return false;
+}
+
+WUI_TK_CSS_ALWAYS_INLINE void css_copy_style(
+    wui_tk_css_style * restrict dst,
+    const wui_tk_css_style * restrict src) {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    const uint8_t *s = (const uint8_t *)src;
+    uint8_t *d = (uint8_t *)dst;
+    const size_t n = sizeof(*dst);
+    size_t off = 0u;
+    for (; off + 64u <= n; off += 64u) {
+        uint8x16_t v0 = vld1q_u8(s + off);
+        uint8x16_t v1 = vld1q_u8(s + off + 16u);
+        uint8x16_t v2 = vld1q_u8(s + off + 32u);
+        uint8x16_t v3 = vld1q_u8(s + off + 48u);
+        vst1q_u8(d + off, v0);
+        vst1q_u8(d + off + 16u, v1);
+        vst1q_u8(d + off + 32u, v2);
+        vst1q_u8(d + off + 48u, v3);
+    }
+    for (; off + 16u <= n; off += 16u) {
+        vst1q_u8(d + off, vld1q_u8(s + off));
+    }
+    if (off < n) {
+        vst1q_u8(d + (n - 16u), vld1q_u8(s + (n - 16u)));
+    }
+#else
+    *dst = *src;
+#endif
+}
+
+static inline uint64_t css_hash_mix64(uint64_t h) {
+    h ^= h >> 33;
+    h *= UINT64_C(0xff51afd7ed558ccd);
+    h ^= h >> 33;
+    return h;
+}
+
+WUI_TK_CSS_ALWAYS_INLINE uint64_t css_bytes_hash_pack(
+    uint64_t seed,
+    const char *key,
+    size_t len,
+    uint64_t *out_lo,
+    uint64_t *out_hi) {
+    uint64_t h = seed ^ ((uint64_t)len * UINT64_C(0x9e3779b97f4a7c15));
+    if (len >= 8u) {
+        if (WUI_TK_CSS_LIKELY(len <= 16u)) {
+            uint64_t a = css_read_u64(key);
+            uint64_t b = css_read_u64(key + len - 8u);
+            *out_lo = a;
+            *out_hi = b;
+            h = (h ^ a) * UINT64_C(0xbf58476d1ce4e5b9);
+            h = (h ^ b) * UINT64_C(0x94d049bb133111eb);
+            return h ^ (h >> 32);
+        }
+        *out_lo = 0u;
+        *out_hi = 0u;
+        size_t i = 0u;
+        for (; i + 8u <= len; i += 8u) {
+            h = (h ^ css_read_u64(key + i)) * UINT64_C(0xbf58476d1ce4e5b9);
+        }
+        h = (h ^ css_read_u64(key + len - 8u)) * UINT64_C(0x94d049bb133111eb);
+        return h ^ (h >> 32);
+    }
+    if (len >= 4u) {
+        uint64_t a = css_read_u32(key);
+        uint64_t b = css_read_u32(key + len - 4u);
+        uint64_t w0 = a | (b << 32);
+        *out_lo = w0;
+        *out_hi = 0u;
+        h = (h ^ w0) * UINT64_C(0xbf58476d1ce4e5b9);
+        return h ^ (h >> 32);
+    }
+    if (len > 0u) {
+        uint64_t v = ((uint64_t)(unsigned char)key[0]) |
+                     ((uint64_t)(unsigned char)key[len >> 1] << 8) |
+                     ((uint64_t)(unsigned char)key[len - 1u] << 16);
+        *out_lo = v;
+        *out_hi = 0u;
+        h = (h ^ v) * UINT64_C(0xbf58476d1ce4e5b9);
+        return h ^ (h >> 32);
+    }
+    *out_lo = 0u;
+    *out_hi = 0u;
+    return css_hash_mix64(h);
+}
+
+WUI_TK_CSS_ALWAYS_INLINE uint64_t css_bytes_hash(uint64_t seed, const char *key, size_t len) {
+    uint64_t lo, hi;
+    return css_bytes_hash_pack(seed, key, len, &lo, &hi);
+}
+
+static inline uint32_t css_make_kind_len(css_key_kind kind, size_t len) {
+    return ((uint32_t)(uint8_t)kind << 16) | (uint32_t)(uint16_t)len;
+}
+
+static inline uint64_t css_key_hash(css_key_kind kind, const char *key, size_t len) {
+    return css_bytes_hash(UINT64_C(0x517cc1b727220a95) ^ ((uint64_t)(uint8_t)kind * UINT64_C(0x9e3779b97f4a7c15)),
+                          key, len);
+}
+
+WUI_TK_CSS_ALWAYS_INLINE const css_hash_bucket *sheet_hash_find_hashed(
+    const struct wui_tk_css_sheet_impl *sh,
+    css_key_kind kind,
+    uint64_t hash,
+    const char *key,
+    size_t len) {
+    if (!sh->buckets || len > UINT16_MAX) {
+        return NULL;
+    }
+    uint32_t kl = css_make_kind_len(kind, len);
+    uint32_t mask = sh->bucket_mask;
+    uint32_t slot = (uint32_t)(hash & mask);
+    for (;;) {
+        const css_hash_bucket *b = &sh->buckets[slot];
+        if ((b->flags & CSS_BUCKET_OCCUPIED) == 0u) {
+            return NULL;
+        }
+        if (b->hash == hash && b->kind_len == kl &&
+            (len == 0u || css_bytes_eq(b->key, key, len))) {
+            return b;
+        }
+        slot = (slot + 1u) & mask;
+    }
+}
+
+WUI_TK_CSS_ALWAYS_INLINE const css_hash_bucket *sheet_hash_find_class_short(
+    const struct wui_tk_css_sheet_impl *sh,
+    const char *key,
+    size_t len) {
+    uint64_t w0, w1;
+    uint64_t hash = css_bytes_hash_pack(UINT64_C(0x517cc1b727220a95), key, len, &w0, &w1);
+    uint32_t mask = sh->bucket_mask;
+    uint32_t slot = (uint32_t)(hash & mask);
+    uint32_t kl = (uint32_t)len; /* CSS_KEY_CLASS == 0 */
+    for (;;) {
+        const css_hash_bucket *b = &sh->buckets[slot];
+        if ((b->flags & CSS_BUCKET_OCCUPIED) == 0u) {
+            return NULL;
+        }
+        if (b->kind_len == kl && ((b->key_lo ^ w0) | (b->key_hi ^ w1)) == 0u) {
+            return b;
+        }
+        slot = (slot + 1u) & mask;
+    }
+}
+
+static inline const css_hash_bucket *sheet_hash_find(
+    const struct wui_tk_css_sheet_impl *sh,
+    css_key_kind kind,
+    const char *key,
+    size_t len) {
+    return sheet_hash_find_hashed(sh, kind, css_key_hash(kind, key, len), key, len);
+}
+
+static void apply_rule_props(const css_rule *r, wui_tk_css_style *out);
+static bool part_matches(
+    const css_rule *r,
+    const css_sel_part *part,
+    const wui_tk_css_element *element);
+
+static uint32_t premerge_alloc_slot(
+    css_aligned_style **premerged,
+    uint32_t *premerged_count,
+    uint32_t *premerged_cap) {
+    if (*premerged_count == *premerged_cap) {
+        uint32_t next_cap = *premerged_cap ? (*premerged_cap * 2u) : 64u;
+        if (next_cap > UINT32_C(0x7fffffff)) {
+            return CSS_STYLE_IDX_NONE;
+        }
+        size_t bytes = (size_t)next_cap * sizeof(css_aligned_style);
+        css_aligned_style *grown = NULL;
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && !defined(_WIN32)
+        grown = (css_aligned_style *)aligned_alloc(64u, bytes);
+#else
+        grown = (css_aligned_style *)malloc(bytes);
+#endif
+        if (!grown) {
+            return CSS_STYLE_IDX_NONE;
+        }
+        if (*premerged && *premerged_count > 0u) {
+            memcpy(grown, *premerged, (size_t)(*premerged_count) * sizeof(css_aligned_style));
+        }
+        free(*premerged);
+        *premerged = grown;
+        *premerged_cap = next_cap;
+    }
+    uint32_t slot = *premerged_count;
+    *premerged_count = slot + 1u;
+    return slot;
+}
+
+static uint32_t premerge_rule_list(
+    const css_rule *rules,
+    const uint32_t *ids,
+    uint32_t id_count,
+    uint32_t pseudo_flags,
+    css_aligned_style **premerged,
+    uint32_t *premerged_count,
+    uint32_t *premerged_cap) {
+    uint32_t matches = 0u;
+    for (uint32_t i = 0u; i < id_count; i++) {
+        uint32_t rid = ids[i];
+        if ((pseudo_flags & rules[rid].pseudo) == rules[rid].pseudo) {
+            matches++;
+        }
+    }
+    if (matches == 0u) {
+        return CSS_STYLE_IDX_EMPTY;
+    }
+    uint32_t slot = premerge_alloc_slot(premerged, premerged_count, premerged_cap);
+    if (slot == CSS_STYLE_IDX_NONE) {
+        return CSS_STYLE_IDX_NONE;
+    }
+    wui_tk_css_style *dst = &(*premerged)[slot].style;
+    bool first = true;
+    for (uint32_t i = 0u; i < id_count; i++) {
+        const css_rule *r = &rules[ids[i]];
+        if ((pseudo_flags & r->pseudo) == r->pseudo) {
+            if (first) {
+                *dst = r->style;
+                first = false;
+            } else {
+                apply_rule_props(r, dst);
+            }
+        }
+    }
+    return CSS_STYLE_IDX_MERGED | slot;
+}
+
+static uint32_t premerge_bucket_state(
+    const css_rule *rules,
+    const uint32_t *ids,
+    uint32_t rule_count,
+    uint32_t pseudo_flags,
+    css_aligned_style **premerged,
+    uint32_t *premerged_count,
+    uint32_t *premerged_cap) {
+    uint32_t matches = 0u;
+    for (uint32_t i = 0u; i < rule_count; i++) {
+        uint32_t rid = ids[i];
+        if (rules[rid].simple_single_class &&
+            (pseudo_flags & rules[rid].pseudo) == rules[rid].pseudo) {
+            matches++;
+        }
+    }
+    if (matches == 0u) {
+        return CSS_STYLE_IDX_EMPTY;
+    }
+    uint32_t slot = premerge_alloc_slot(premerged, premerged_count, premerged_cap);
+    if (slot == CSS_STYLE_IDX_NONE) {
+        return CSS_STYLE_IDX_NONE;
+    }
+    wui_tk_css_style *dst = &(*premerged)[slot].style;
+    bool first = true;
+    for (uint32_t i = 0u; i < rule_count; i++) {
+        const css_rule *r = &rules[ids[i]];
+        if (r->simple_single_class && (pseudo_flags & r->pseudo) == r->pseudo) {
+            if (first) {
+                *dst = r->style;
+                first = false;
+            } else {
+                apply_rule_props(r, dst);
+            }
+        }
+    }
+    return CSS_STYLE_IDX_MERGED | slot;
+}
+
+typedef struct css_compound_pair {
+    const char *a;
+    uint16_t alen;
+    const char *b;
+    uint16_t blen;
+} css_compound_pair;
+
+#define CSS_MAX_COMPOUND_PAIRS 256u
+
+static const wui_tk_css_style *resolve_style_idx_ptr(
+    const css_rule *rules,
+    const css_aligned_style *premerged,
+    uint32_t idx) {
+    if (idx == CSS_STYLE_IDX_NONE) {
+        return NULL;
+    }
+    if (idx == CSS_STYLE_IDX_EMPTY) {
+        return &k_empty_css_style;
+    }
+    if ((idx & CSS_STYLE_IDX_MERGED) != 0u) {
+        return &premerged[idx & ~CSS_STYLE_IDX_MERGED].style;
+    }
+    return &rules[idx].style;
 }
 
 static int cmp_index_entry(const void *pa, const void *pb) {
@@ -1968,27 +2376,75 @@ static int cmp_index_entry(const void *pa, const void *pb) {
 }
 
 static bool sheet_build_index(struct wui_tk_css_sheet_impl *sh) {
-    free(sh->index);
-    sh->index = NULL;
-    sh->index_count = 0;
+    free(sh->buckets);
+    free(sh->rule_ids);
+    free(sh->premerged);
+    free(sh->compound_keys);
+    sh->buckets = NULL;
+    sh->bucket_mask = 0u;
+    sh->rule_ids = NULL;
+    sh->premerged = NULL;
+    sh->premerged_count = 0u;
+    sh->compound_keys = NULL;
     sh->index_ready = false;
+    sh->has_empty_class_rule = false;
+    sh->has_empty_id_rule = false;
 
     int count = 0;
     for (int i = 0; i < sh->rule_count; i++) {
-        const css_rule *r = &sh->rules[i];
+        css_rule *r = &sh->rules[i];
+        if ((r->style.has_flags & WUI_TK_CSS_HAS_OPACITY) == 0u) {
+            r->style.opacity = 1.0f;
+        }
+        uint32_t clear_flags = 0u;
+        uint64_t sm = r->set_mask;
+        while (sm) {
+            int bit = css_ctz64(sm);
+            sm &= sm - 1u;
+            if ((size_t)bit < prop_count) {
+                uint32_t hf = props[bit].has_flag;
+                if (hf != 0u && (r->style.has_flags & hf) == 0u) {
+                    clear_flags |= hf;
+                }
+            }
+        }
+        r->clear_has_flags = clear_flags;
+        bool simple_single = (r->part_count == 1u &&
+                              r->parts[0].kind == CSS_KEY_CLASS &&
+                              r->parts[0].class_count >= 1u);
+        if (simple_single && r->parts[0].class_count > 1u) {
+            const css_class_tok *first_tok = &r->classes[r->parts[0].class_first];
+            for (uint16_t ci = 1u; ci < r->parts[0].class_count; ci++) {
+                const css_class_tok *tok = &r->classes[r->parts[0].class_first + ci];
+                if (tok->length != first_tok->length ||
+                    (tok->length > 0u &&
+                     memcmp(r->selector + tok->offset,
+                            r->selector + first_tok->offset, tok->length) != 0)) {
+                    simple_single = false;
+                    break;
+                }
+            }
+        }
+        r->simple_single_class = simple_single;
         if (r->part_count == 0u) {
             continue;
         }
-        if (r->parts[r->part_count - 1u].kind != CSS_KEY_NONE) {
+        const css_sel_part *last = &r->parts[r->part_count - 1u];
+        if (last->kind != CSS_KEY_NONE) {
             count++;
+            if (last->kind == CSS_KEY_CLASS && last->class_count == 0u) {
+                sh->has_empty_class_rule = true;
+            } else if (last->kind == CSS_KEY_ID && last->length <= 1u) {
+                sh->has_empty_id_rule = true;
+            }
         }
     }
     if (count == 0) {
         sh->index_ready = true;
         return true;
     }
-    css_index_entry *index = (css_index_entry *)malloc((size_t)count * sizeof(*index));
-    if (!index) {
+    css_index_entry *entries = (css_index_entry *)malloc((size_t)count * sizeof(*entries));
+    if (!entries) {
         return false;
     }
     int at = 0;
@@ -2002,7 +2458,7 @@ static bool sheet_build_index(struct wui_tk_css_sheet_impl *sh) {
             continue;
         }
         const char *text = r->selector + last->offset;
-        css_index_entry *entry = &index[at++];
+        css_index_entry *entry = &entries[at++];
         entry->kind = last->kind;
         entry->reserved = 0u;
         entry->rule = (uint32_t)i;
@@ -2023,9 +2479,301 @@ static bool sheet_build_index(struct wui_tk_css_sheet_impl *sh) {
             entry->key_len = last->length;
         }
     }
-    qsort(index, (size_t)count, sizeof(*index), cmp_index_entry);
-    sh->index = index;
-    sh->index_count = count;
+    qsort(entries, (size_t)count, sizeof(*entries), cmp_index_entry);
+
+    uint32_t unique_keys = 0u;
+    for (int i = 0; i < count; i++) {
+        if (i == 0 ||
+            entries[i].kind != entries[i - 1].kind ||
+            entries[i].key_len != entries[i - 1].key_len ||
+            (entries[i].key_len != 0u &&
+             memcmp(entries[i].key, entries[i - 1].key, entries[i].key_len) != 0)) {
+            unique_keys++;
+        }
+    }
+
+    /* Collect unique 2-class compound selector pairs (e.g. .tab.active) to premerge
+     * both "a b" and "b a" orders directly into the immutable bucket table. */
+    css_compound_pair pairs[CSS_MAX_COMPOUND_PAIRS];
+    uint32_t pair_count = 0u;
+    size_t compound_bytes = 0u;
+    if (!sh->has_empty_class_rule) {
+        for (int i = 0; i < sh->rule_count && pair_count < CSS_MAX_COMPOUND_PAIRS; i++) {
+            const css_rule *r = &sh->rules[i];
+            if (r->part_count != 1u || r->parts[0].kind != CSS_KEY_CLASS ||
+                r->parts[0].class_count != 2u) {
+                continue;
+            }
+            const css_class_tok *t0 = &r->classes[r->parts[0].class_first];
+            const css_class_tok *t1 = &r->classes[r->parts[0].class_first + 1u];
+            if (t0->length == 0u || t1->length == 0u) {
+                continue;
+            }
+            const char *a = r->selector + t0->offset;
+            const char *b = r->selector + t1->offset;
+            if (t0->length == t1->length && memcmp(a, b, t0->length) == 0) {
+                continue;
+            }
+            if ((size_t)t0->length + (size_t)t1->length + 1u > UINT16_MAX) {
+                continue;
+            }
+            bool dup = false;
+            for (uint32_t p = 0u; p < pair_count; p++) {
+                bool eq_ab = (pairs[p].alen == t0->length && pairs[p].blen == t1->length &&
+                              memcmp(pairs[p].a, a, t0->length) == 0 &&
+                              memcmp(pairs[p].b, b, t1->length) == 0);
+                bool eq_ba = (pairs[p].alen == t1->length && pairs[p].blen == t0->length &&
+                              memcmp(pairs[p].a, b, t1->length) == 0 &&
+                              memcmp(pairs[p].b, a, t0->length) == 0);
+                if (eq_ab || eq_ba) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                pairs[pair_count].a = a;
+                pairs[pair_count].alen = t0->length;
+                pairs[pair_count].b = b;
+                pairs[pair_count].blen = t1->length;
+                pair_count++;
+                compound_bytes += 2u * ((size_t)t0->length + (size_t)t1->length + 2u);
+            }
+        }
+    }
+
+    uint32_t total_keys = unique_keys + pair_count * 2u;
+    uint32_t cap = 8u;
+    while (cap / 2u < total_keys) {
+        if (cap > UINT32_MAX / 2u) {
+            free(entries);
+            return false;
+        }
+        cap *= 2u;
+    }
+
+    css_hash_bucket *buckets = NULL;
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && !defined(_WIN32)
+    buckets = (css_hash_bucket *)aligned_alloc(64u, (size_t)cap * sizeof(*buckets));
+    if (buckets) {
+        memset(buckets, 0, (size_t)cap * sizeof(*buckets));
+    }
+#else
+    buckets = (css_hash_bucket *)calloc(cap, sizeof(*buckets));
+#endif
+    uint32_t *rule_ids = (uint32_t *)malloc((size_t)count * sizeof(*rule_ids));
+    uint32_t *base_idxs = (uint32_t *)malloc((size_t)cap * sizeof(*base_idxs));
+    uint32_t *hover_idxs = (uint32_t *)malloc((size_t)cap * sizeof(*hover_idxs));
+    if (!buckets || !rule_ids || !base_idxs || !hover_idxs) {
+        free(buckets);
+        free(rule_ids);
+        free(base_idxs);
+        free(hover_idxs);
+        free(entries);
+        return false;
+    }
+    for (uint32_t s = 0u; s < cap; s++) {
+        base_idxs[s] = CSS_STYLE_IDX_NONE;
+        hover_idxs[s] = CSS_STYLE_IDX_NONE;
+    }
+
+    css_aligned_style *premerged = NULL;
+    uint32_t premerged_count = 0u;
+    uint32_t premerged_cap = 0u;
+
+    uint32_t mask = cap - 1u;
+    int i = 0;
+    while (i < count) {
+        int start = i;
+        uint8_t kind = entries[start].kind;
+        const char *key = entries[start].key;
+        uint16_t key_len = entries[start].key_len;
+        rule_ids[start] = entries[start].rule;
+        i++;
+        while (i < count &&
+               entries[i].kind == kind &&
+               entries[i].key_len == key_len &&
+               (key_len == 0u || memcmp(entries[i].key, key, key_len) == 0)) {
+            rule_ids[i] = entries[i].rule;
+            i++;
+        }
+        uint32_t bcount = (uint32_t)(i - start);
+        uint64_t klo = 0u, khi = 0u;
+        uint64_t hash = css_bytes_hash_pack(
+            UINT64_C(0x517cc1b727220a95) ^ ((uint64_t)kind * UINT64_C(0x9e3779b97f4a7c15)),
+            key, key_len, &klo, &khi);
+        uint32_t slot = (uint32_t)(hash & mask);
+        while ((buckets[slot].flags & CSS_BUCKET_OCCUPIED) != 0u) {
+            slot = (slot + 1u) & mask;
+        }
+        uint32_t pseudo_mask = 0u;
+        uint32_t single_pseudo_mask = 0u;
+        bool is_class = (kind == CSS_KEY_CLASS && key_len > 0u);
+        bool all_simple = is_class;
+        bool has_desc = false;
+        for (uint32_t k = 0u; k < bcount; k++) {
+            const css_rule *r = &sh->rules[rule_ids[(uint32_t)start + k]];
+            pseudo_mask |= r->pseudo;
+            if (r->simple_single_class) {
+                single_pseudo_mask |= r->pseudo;
+            } else {
+                all_simple = false;
+                if (r->part_count > 1u) {
+                    has_desc = true;
+                }
+            }
+        }
+        uint32_t base_idx = CSS_STYLE_IDX_NONE;
+        uint32_t hover_idx = CSS_STYLE_IDX_NONE;
+        if (is_class) {
+            base_idx = premerge_bucket_state(
+                sh->rules, rule_ids + start, bcount, 0u,
+                &premerged, &premerged_count, &premerged_cap);
+            if ((single_pseudo_mask & WUI_TK_CSS_PSEUDO_HOVER) != 0u) {
+                hover_idx = premerge_bucket_state(
+                    sh->rules, rule_ids + start, bcount, WUI_TK_CSS_PSEUDO_HOVER,
+                    &premerged, &premerged_count, &premerged_cap);
+            } else {
+                hover_idx = base_idx;
+            }
+        }
+        uint8_t bflags = CSS_BUCKET_OCCUPIED;
+        if (is_class) {
+            bflags |= CSS_BUCKET_SINGLE_READY;
+        }
+        if (has_desc) {
+            bflags |= CSS_BUCKET_HAS_DESC;
+        }
+        if (all_simple) {
+            bflags |= CSS_BUCKET_ALL_SIMPLE;
+        }
+        buckets[slot].key = key;
+        buckets[slot].hash = hash;
+        buckets[slot].key_lo = klo;
+        buckets[slot].key_hi = khi;
+        buckets[slot].rule_start = (uint32_t)start;
+        buckets[slot].rule_count = bcount;
+        buckets[slot].kind_len = css_make_kind_len((css_key_kind)kind, key_len);
+        buckets[slot].pseudo_mask = (uint8_t)pseudo_mask;
+        buckets[slot].single_pseudo_mask = (uint8_t)single_pseudo_mask;
+        buckets[slot].flags = bflags;
+        base_idxs[slot] = base_idx;
+        hover_idxs[slot] = hover_idx;
+    }
+
+    sh->buckets = buckets;
+    sh->bucket_mask = mask;
+    sh->rule_ids = rule_ids;
+
+    /* Populate compound 2-class buckets (both "a b" and "b a"). */
+    char *compound_keys = NULL;
+    if (pair_count > 0u) {
+        compound_keys = (char *)malloc(compound_bytes);
+        if (compound_keys) {
+            char *kp = compound_keys;
+            uint32_t merged_ids[256];
+            for (uint32_t p = 0u; p < pair_count; p++) {
+                const css_compound_pair *pr = &pairs[p];
+                const css_hash_bucket *ba = sheet_hash_find(sh, CSS_KEY_CLASS, pr->a, pr->alen);
+                const css_hash_bucket *bb = sheet_hash_find(sh, CSS_KEY_CLASS, pr->b, pr->blen);
+                size_t klen = (size_t)pr->alen + 1u + (size_t)pr->blen;
+                char *key_ab = kp;
+                memcpy(kp, pr->a, pr->alen);
+                kp[pr->alen] = ' ';
+                memcpy(kp + pr->alen + 1u, pr->b, pr->blen);
+                kp[klen] = '\0';
+                kp += klen + 1u;
+
+                char *key_ba = kp;
+                memcpy(kp, pr->b, pr->blen);
+                kp[pr->blen] = ' ';
+                memcpy(kp + pr->blen + 1u, pr->a, pr->alen);
+                kp[klen] = '\0';
+                kp += klen + 1u;
+
+                wui_tk_css_element synth = { 0 };
+                synth.class_name = wui_tk_str_from(key_ab, klen);
+
+                /* Merge sorted unique rule IDs from ba and bb, filtering part_count==1 matches. */
+                uint32_t na = ba ? ba->rule_count : 0u;
+                uint32_t nb = bb ? bb->rule_count : 0u;
+                const uint32_t *ra = ba ? (rule_ids + ba->rule_start) : NULL;
+                const uint32_t *rb = bb ? (rule_ids + bb->rule_start) : NULL;
+                if (na + nb > 256u) {
+                    continue;
+                }
+                uint32_t ia = 0u, ib = 0u, mcount = 0u;
+                uint32_t last_rid = UINT32_MAX;
+                uint32_t c_pseudo_mask = 0u;
+                bool c_has_desc = false;
+                while (ia < na || ib < nb) {
+                    uint32_t rid;
+                    if (ib >= nb || (ia < na && ra[ia] <= rb[ib])) {
+                        rid = ra[ia++];
+                    } else {
+                        rid = rb[ib++];
+                    }
+                    if (rid == last_rid) {
+                        continue;
+                    }
+                    last_rid = rid;
+                    const css_rule *r = &sh->rules[rid];
+                    if (r->part_count > 1u) {
+                        c_has_desc = true;
+                    } else if (r->part_count == 1u && part_matches(r, &r->parts[0], &synth)) {
+                        merged_ids[mcount++] = rid;
+                        c_pseudo_mask |= r->pseudo;
+                    }
+                }
+                uint32_t c_base = premerge_rule_list(
+                    sh->rules, merged_ids, mcount, 0u,
+                    &premerged, &premerged_count, &premerged_cap);
+                uint32_t c_hover = ((c_pseudo_mask & WUI_TK_CSS_PSEUDO_HOVER) != 0u)
+                    ? premerge_rule_list(
+                          sh->rules, merged_ids, mcount, WUI_TK_CSS_PSEUDO_HOVER,
+                          &premerged, &premerged_count, &premerged_cap)
+                    : c_base;
+                uint8_t cflags = CSS_BUCKET_OCCUPIED | CSS_BUCKET_SINGLE_READY | CSS_BUCKET_COMPOUND;
+                if (c_has_desc) {
+                    cflags |= CSS_BUCKET_HAS_DESC;
+                }
+                const char *both[2] = { key_ab, key_ba };
+                for (int ord = 0; ord < 2; ord++) {
+                    uint64_t clo = 0u, chi = 0u;
+                    uint64_t ch = css_bytes_hash_pack(
+                        UINT64_C(0x517cc1b727220a95), both[ord], klen, &clo, &chi);
+                    uint32_t cslot = (uint32_t)(ch & mask);
+                    while ((buckets[cslot].flags & CSS_BUCKET_OCCUPIED) != 0u) {
+                        cslot = (cslot + 1u) & mask;
+                    }
+                    buckets[cslot].key = both[ord];
+                    buckets[cslot].hash = ch;
+                    buckets[cslot].key_lo = clo;
+                    buckets[cslot].key_hi = chi;
+                    buckets[cslot].rule_start = 0u;
+                    buckets[cslot].rule_count = 0u;
+                    buckets[cslot].kind_len = css_make_kind_len(CSS_KEY_CLASS, klen);
+                    buckets[cslot].pseudo_mask = (uint8_t)c_pseudo_mask;
+                    buckets[cslot].single_pseudo_mask = (uint8_t)c_pseudo_mask;
+                    buckets[cslot].flags = cflags;
+                    base_idxs[cslot] = c_base;
+                    hover_idxs[cslot] = c_hover;
+                }
+            }
+        }
+    }
+
+    /* Resolve final premerged style pointers now that premerged[] will not be reallocated. */
+    for (uint32_t s = 0u; s < cap; s++) {
+        buckets[s].base_style = resolve_style_idx_ptr(sh->rules, premerged, base_idxs[s]);
+        buckets[s].hover_style = resolve_style_idx_ptr(sh->rules, premerged, hover_idxs[s]);
+    }
+
+    free(base_idxs);
+    free(hover_idxs);
+    free(entries);
+    sh->premerged = premerged;
+    sh->premerged_count = premerged_count;
+    sh->compound_keys = compound_keys;
     sh->index_ready = true;
     return true;
 }
@@ -2238,9 +2986,9 @@ static bool parse_rules(
             const char *v_end = p;
             if (*p == ';') p++;
 
-            while (k_end > k_start && isspace((unsigned char)k_end[-1])) k_end--;
-            while (v_start < v_end && isspace((unsigned char)*v_start)) v_start++;
-            while (v_end > v_start && isspace((unsigned char)v_end[-1])) v_end--;
+            while (k_end > k_start && css_is_space((unsigned char)k_end[-1])) k_end--;
+            while (v_start < v_end && css_is_space((unsigned char)*v_start)) v_start++;
+            while (v_end > v_start && css_is_space((unsigned char)v_end[-1])) v_end--;
 
             char *key = css_dup_range(k_start, (size_t)(k_end - k_start));
             char *val = css_dup_range(v_start, (size_t)(v_end - v_start));
@@ -2340,7 +3088,10 @@ void wui_tk_css_sheet_clear(wui_tk_css_sheet *sheet) {
         rule_clear_vars(&sh->rules[i]);
     }
     free(sh->rules);
-    free(sh->index);
+    free(sh->buckets);
+    free(sh->rule_ids);
+    free(sh->premerged);
+    free(sh->compound_keys);
     for (int i = 0; i < sh->var_count; i++) {
         free(sh->vars[i].name);
         free(sh->vars[i].value);
@@ -2366,6 +3117,7 @@ static wui_tk_status css_parse_internal(
     if (!css_ensure_sheet(sheet)) {
         return WUI_TK_ERR_OUT_OF_MEMORY;
     }
+    sheet->impl->index_ready = false;
     if (css_text.len == 0u) {
         (void)sheet_build_index(sheet->impl);
         return WUI_TK_OK;
@@ -2440,6 +3192,7 @@ wui_tk_status wui_tk_css_sheet_append(wui_tk_css_sheet *dst, const wui_tk_css_sh
     if (!src->impl) {
         return WUI_TK_OK;
     }
+    dst->impl->index_ready = false;
     bool ok = append_vars(dst->impl, src->impl) && append_rules(dst->impl, src->impl);
     dst->impl->has_defaults = dst->impl->has_defaults || src->impl->has_defaults;
     if (!sheet_sort_rules(dst->impl)) {
@@ -2473,9 +3226,14 @@ wui_tk_status wui_tk_css_init_default(wui_tk_css_sheet *sheet) {
 static wui_tk_css_sheet g_default_sheet = { 0 };
 static bool g_default_sheet_ready = false;
 
+static WUI_TK_CSS_NOINLINE const wui_tk_css_sheet *css_default_sheet_init_slow(void) {
+    g_default_sheet_ready = wui_tk_css_init_default(&g_default_sheet) == WUI_TK_OK;
+    return &g_default_sheet;
+}
+
 const wui_tk_css_sheet *wui_tk_css_default_sheet(void) {
-    if (!g_default_sheet_ready) {
-        g_default_sheet_ready = wui_tk_css_init_default(&g_default_sheet) == WUI_TK_OK;
+    if (WUI_TK_CSS_UNLIKELY(!g_default_sheet_ready)) {
+        return css_default_sheet_init_slow();
     }
     return &g_default_sheet;
 }
@@ -2617,9 +3375,9 @@ static bool class_list_has(wui_tk_str list, const char *tok, size_t tlen) {
     }
     const char *end = list.data + list.len;
     for (const char *p = list.data; p < end;) {
-        while (p < end && isspace((unsigned char)*p)) p++;
+        while (p < end && css_is_space((unsigned char)*p)) p++;
         const char *start = p;
-        while (p < end && !isspace((unsigned char)*p)) p++;
+        while (p < end && !css_is_space((unsigned char)*p)) p++;
         if ((size_t)(p - start) == tlen && memcmp(start, tok, tlen) == 0) {
             return true;
         }
@@ -2710,7 +3468,7 @@ static void apply_rule_props(const css_rule *r, wui_tk_css_style *out) {
     uint64_t mask = r->set_mask;
     while (mask) {
         int bit = css_ctz64(mask);
-        mask &= ~(UINT64_C(1) << (unsigned)bit);
+        mask &= mask - 1u;
         size_t index = (size_t)bit;
         if (index >= prop_count) {
             continue;
@@ -2719,6 +3477,21 @@ static void apply_rule_props(const css_rule *r, wui_tk_css_style *out) {
         char *dst = (char *)out + p->offset;
         const char *src = (const char *)&r->style + p->offset;
         switch ((prop_kind)p->kind) {
+        case P_VAL:
+        case P_BORDER:
+        case P_LINE_HEIGHT:
+            memcpy(dst, src, sizeof(wui_tk_css_value));
+            break;
+        case P_COLOR:
+            memcpy(dst, src, sizeof(wui_tk_color));
+            break;
+        case P_FLOAT:
+        case P_DURATION:
+            memcpy(dst, src, sizeof(float));
+            break;
+        case P_FAMILY:
+            memcpy(out->font_family, r->style.font_family, sizeof(out->font_family));
+            break;
         case P_INSETS: {
             const wui_tk_css_value *srcv = (const wui_tk_css_value *)src;
             wui_tk_css_value *dstv = (wui_tk_css_value *)dst;
@@ -2758,85 +3531,140 @@ static void apply_rule_props(const css_rule *r, wui_tk_css_style *out) {
         case P_FONT_WEIGHT: out->font_weight = r->style.font_weight; break;
         case P_INT: out->z_index = r->style.z_index; break;
         case P_RIPPLE_DURATION: out->ripple_duration_ms = r->style.ripple_duration_ms; break;
-        default:
-            memcpy(dst, src, p->size);
-            break;
-        }
-        if (p->has_flag != 0u) {
-            if ((r->style.has_flags & p->has_flag) != 0u) {
-                out->has_flags |= p->has_flag;
-            } else {
-                out->has_flags &= ~p->has_flag;
-            }
         }
     }
-}
-
-static int index_lower_bound(
-    const struct wui_tk_css_sheet_impl *sh,
-    css_key_kind kind,
-    const char *key,
-    size_t len) {
-    int lo = 0;
-    int hi = sh->index_count;
-    while (lo < hi) {
-        int mid = lo + (hi - lo) / 2;
-        if (index_cmp_key(kind, key, len, &sh->index[mid]) > 0) {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
-    }
-    return lo;
+    out->has_flags = (out->has_flags & ~r->clear_has_flags) | r->style.has_flags;
 }
 
 #define CANDIDATE_INLINE 128
 
-static bool candidates_add_key(
+static void apply_bucket_rules(
     const struct wui_tk_css_sheet_impl *sh,
-    css_key_kind kind,
-    const char *key,
-    size_t len,
+    const css_hash_bucket *bucket,
+    const wui_tk_css_element *element,
+    uint32_t pseudo_flags,
+    const wui_tk_css_element *ancestors,
+    size_t ancestor_count,
+    wui_tk_css_style *out) {
+    if ((bucket->flags & CSS_BUCKET_ALL_SIMPLE) != 0u) {
+        uint32_t eff = pseudo_flags & (uint32_t)bucket->single_pseudo_mask;
+        if ((eff & ~WUI_TK_CSS_PSEUDO_HOVER) == 0u) {
+            const wui_tk_css_style *src = (eff != 0u) ? bucket->hover_style : bucket->base_style;
+            if (src != NULL) {
+                css_copy_style(out, src);
+                return;
+            }
+        }
+    }
+    const uint32_t *rules = sh->rule_ids + bucket->rule_start;
+    uint32_t n = bucket->rule_count;
+    bool first = true;
+    for (uint32_t i = 0u; i < n; i++) {
+        const css_rule *r = &sh->rules[rules[i]];
+        bool matched = r->simple_single_class
+            ? ((pseudo_flags & r->pseudo) == r->pseudo)
+            : rule_matches(r, element, pseudo_flags, ancestors, ancestor_count);
+        if (matched) {
+            if (first) {
+                css_copy_style(out, &r->style);
+                first = false;
+            } else {
+                apply_rule_props(r, out);
+            }
+        }
+    }
+    if (first) {
+        css_copy_style(out, &k_empty_css_style);
+    }
+}
+
+static bool candidates_add_bucket(
+    const struct wui_tk_css_sheet_impl *sh,
+    const css_hash_bucket *b,
     uint32_t *candidates,
     size_t *count,
     size_t cap) {
-    for (int i = index_lower_bound(sh, kind, key, len);
-         i < sh->index_count && index_cmp_key(kind, key, len, &sh->index[i]) == 0;
-         i++) {
-        uint32_t rule = sh->index[i].rule;
-        if (*count == cap) {
-            return false;
+    uint32_t n = b->rule_count;
+    if (n > cap - *count) {
+        return false;
+    }
+    const uint32_t *src = sh->rule_ids + b->rule_start;
+    if (*count == 0u) {
+        memcpy(candidates, src, (size_t)n * sizeof(*candidates));
+        *count = n;
+        return true;
+    }
+    /* Both candidates[0..*count) and src[0..n) are sorted ascending; merge backwards in place. */
+    size_t i = *count;
+    size_t j = n;
+    size_t dst = i + j;
+    *count = dst;
+    while (i > 0u && j > 0u) {
+        if (candidates[i - 1u] >= src[j - 1u]) {
+            candidates[--dst] = candidates[--i];
+        } else {
+            candidates[--dst] = src[--j];
         }
-        size_t at = *count;
-        while (at > 0u && candidates[at - 1u] > rule) {
-            candidates[at] = candidates[at - 1u];
-            at--;
-        }
-        candidates[at] = rule;
-        (*count)++;
+    }
+    if (j > 0u) {
+        memcpy(candidates, src, j * sizeof(*candidates));
     }
     return true;
+}
+
+typedef struct candidate_acc {
+    const css_hash_bucket *first;
+    uint32_t *buf;
+    size_t count;
+    size_t cap;
+    bool multi;
+} candidate_acc;
+
+static bool candidate_acc_add(
+    const struct wui_tk_css_sheet_impl *sh,
+    candidate_acc *acc,
+    const css_hash_bucket *b) {
+    if (!b) {
+        return true;
+    }
+    if (!acc->multi) {
+        if (!acc->first) {
+            acc->first = b;
+            return true;
+        }
+        if (acc->first == b) {
+            return true;
+        }
+        if (acc->first->rule_count > acc->cap) {
+            return false;
+        }
+        memcpy(acc->buf, sh->rule_ids + acc->first->rule_start,
+               (size_t)acc->first->rule_count * sizeof(*acc->buf));
+        acc->count = acc->first->rule_count;
+        acc->multi = true;
+    }
+    return candidates_add_bucket(sh, b, acc->buf, &acc->count, acc->cap);
 }
 
 static bool candidates_add_classes(
     const struct wui_tk_css_sheet_impl *sh,
     wui_tk_str list,
-    uint32_t *candidates,
-    size_t *count,
-    size_t cap) {
+    candidate_acc *acc) {
     if (!list.data || list.len == 0u) {
         return true;
     }
     const char *end = list.data + list.len;
     for (const char *p = list.data; p < end;) {
-        while (p < end && isspace((unsigned char)*p)) p++;
+        while (p < end && css_is_space((unsigned char)*p)) p++;
         const char *start = p;
-        while (p < end && !isspace((unsigned char)*p)) p++;
+        while (p < end && !css_is_space((unsigned char)*p)) p++;
         if (p == start) {
             break;
         }
-        if (!candidates_add_key(sh, CSS_KEY_CLASS, start, (size_t)(p - start),
-                                candidates, count, cap)) {
+        size_t tlen = (size_t)(p - start);
+        if (!candidate_acc_add(
+                sh, acc, sheet_hash_find_hashed(
+                    sh, CSS_KEY_CLASS, css_key_hash(CSS_KEY_CLASS, start, tlen), start, tlen))) {
             return false;
         }
     }
@@ -2853,6 +3681,7 @@ static void apply_candidates(
     size_t count,
     wui_tk_css_style *out) {
     uint32_t previous = UINT32_MAX;
+    bool first = true;
     for (size_t i = 0u; i < count; i++) {
         uint32_t rule = candidates[i];
         if (rule == previous) {
@@ -2860,9 +3689,20 @@ static void apply_candidates(
         }
         previous = rule;
         const css_rule *r = &sh->rules[rule];
-        if (rule_matches(r, element, pseudo_flags, ancestors, ancestor_count)) {
-            apply_rule_props(r, out);
+        bool matched = r->simple_single_class
+            ? ((pseudo_flags & r->pseudo) == r->pseudo)
+            : rule_matches(r, element, pseudo_flags, ancestors, ancestor_count);
+        if (matched) {
+            if (first) {
+                *out = r->style;
+                first = false;
+            } else {
+                apply_rule_props(r, out);
+            }
         }
+    }
+    if (first) {
+        *out = k_empty_css_style;
     }
 }
 
@@ -2874,43 +3714,66 @@ static bool apply_indexed(
     size_t ancestor_count,
     wui_tk_css_style *out) {
     uint32_t stack_candidates[CANDIDATE_INLINE];
-    size_t count = 0u;
+    candidate_acc acc = {
+        .first = NULL,
+        .buf = stack_candidates,
+        .count = 0u,
+        .cap = CANDIDATE_INLINE,
+        .multi = false,
+    };
     bool fits = true;
     if (element->class_name.data) {
-        fits = candidates_add_key(sh, CSS_KEY_CLASS, "", 0u, stack_candidates, &count, CANDIDATE_INLINE);
+        if (sh->has_empty_class_rule) {
+            fits = candidate_acc_add(sh, &acc, sheet_hash_find(sh, CSS_KEY_CLASS, "", 0u));
+        }
         if (fits) {
-            fits = candidates_add_classes(sh, element->class_name, stack_candidates, &count, CANDIDATE_INLINE);
+            fits = candidates_add_classes(sh, element->class_name, &acc);
         }
     }
-    if (fits && element->id_name.data) {
-        fits = candidates_add_key(sh, CSS_KEY_ID, element->id_name.data, element->id_name.len,
-                                  stack_candidates, &count, CANDIDATE_INLINE);
+    if (fits && element->id_name.data &&
+        (element->id_name.len > 0u || sh->has_empty_id_rule)) {
+        fits = candidate_acc_add(
+            sh, &acc, sheet_hash_find(sh, CSS_KEY_ID, element->id_name.data, element->id_name.len));
     }
-    if (fits && element->tag_name.data) {
-        fits = candidates_add_key(sh, CSS_KEY_TAG, element->tag_name.data, element->tag_name.len,
-                                  stack_candidates, &count, CANDIDATE_INLINE);
+    if (fits && element->tag_name.data && element->tag_name.len > 0u) {
+        fits = candidate_acc_add(
+            sh, &acc, sheet_hash_find(sh, CSS_KEY_TAG, element->tag_name.data, element->tag_name.len));
     }
     if (!fits) {
         return false;
     }
+    if (!acc.multi) {
+        if (acc.first) {
+            apply_bucket_rules(sh, acc.first, element, pseudo_flags,
+                               ancestors, ancestor_count, out);
+        } else {
+            *out = k_empty_css_style;
+        }
+        return true;
+    }
     apply_candidates(sh, element, pseudo_flags, ancestors, ancestor_count,
-                     stack_candidates, count, out);
+                     stack_candidates, acc.count, out);
     return true;
 }
 
-static bool index_key_has_pseudo(
+static bool bucket_has_pseudo(
     const struct wui_tk_css_sheet_impl *sh,
-    css_key_kind kind,
-    const char *key,
-    size_t len,
+    const css_hash_bucket *b,
     const wui_tk_css_element *element,
     uint32_t pseudo_mask) {
-    for (int i = index_lower_bound(sh, kind, key, len);
-         i < sh->index_count && index_cmp_key(kind, key, len, &sh->index[i]) == 0;
-         i++) {
-        const css_rule *r = &sh->rules[sh->index[i].rule];
+    if (!b || ((uint32_t)b->pseudo_mask & pseudo_mask) == 0u) {
+        return false;
+    }
+    if ((b->flags & CSS_BUCKET_ALL_SIMPLE) != 0u) {
+        return true;
+    }
+    const uint32_t *rules = sh->rule_ids + b->rule_start;
+    uint32_t n = b->rule_count;
+    for (uint32_t i = 0u; i < n; i++) {
+        const css_rule *r = &sh->rules[rules[i]];
         if ((r->pseudo & pseudo_mask) != 0u &&
-            part_matches(r, &r->parts[r->part_count - 1u], element)) {
+            (r->simple_single_class ||
+             part_matches(r, &r->parts[r->part_count - 1u], element))) {
             return true;
         }
     }
@@ -2935,35 +3798,166 @@ bool wui_tk_css_sheet_has_pseudo(
         }
         return false;
     }
+    if (!sh->buckets) {
+        return false;
+    }
     if (element->class_name.data) {
-        if (index_key_has_pseudo(sh, CSS_KEY_CLASS, "", 0u, element, pseudo_mask)) {
+        if (sh->has_empty_class_rule &&
+            bucket_has_pseudo(sh, sheet_hash_find(sh, CSS_KEY_CLASS, "", 0u),
+                              element, pseudo_mask)) {
             return true;
         }
         const char *end = element->class_name.data + element->class_name.len;
         for (const char *p = element->class_name.data; p < end;) {
-            while (p < end && isspace((unsigned char)*p)) p++;
+            while (p < end && css_is_space((unsigned char)*p)) p++;
             const char *start = p;
-            while (p < end && !isspace((unsigned char)*p)) p++;
+            while (p < end && !css_is_space((unsigned char)*p)) p++;
             if (p == start) {
                 break;
             }
-            if (index_key_has_pseudo(sh, CSS_KEY_CLASS, start, (size_t)(p - start),
-                                     element, pseudo_mask)) {
+            size_t tlen = (size_t)(p - start);
+            if (bucket_has_pseudo(
+                    sh, sheet_hash_find_hashed(
+                        sh, CSS_KEY_CLASS, css_key_hash(CSS_KEY_CLASS, start, tlen), start, tlen),
+                    element, pseudo_mask)) {
                 return true;
             }
         }
     }
     if (element->id_name.data &&
-        index_key_has_pseudo(sh, CSS_KEY_ID, element->id_name.data, element->id_name.len,
-                             element, pseudo_mask)) {
+        (element->id_name.len > 0u || sh->has_empty_id_rule) &&
+        bucket_has_pseudo(sh, sheet_hash_find(sh, CSS_KEY_ID, element->id_name.data, element->id_name.len),
+                          element, pseudo_mask)) {
         return true;
     }
-    if (element->tag_name.data &&
-        index_key_has_pseudo(sh, CSS_KEY_TAG, element->tag_name.data, element->tag_name.len,
-                             element, pseudo_mask)) {
+    if (element->tag_name.data && element->tag_name.len > 0u &&
+        bucket_has_pseudo(sh, sheet_hash_find(sh, CSS_KEY_TAG, element->tag_name.data, element->tag_name.len),
+                          element, pseudo_mask)) {
         return true;
     }
     return false;
+}
+
+static WUI_TK_CSS_NOINLINE void css_resolve_bucket_single_slow(
+    const struct wui_tk_css_sheet_impl *sh,
+    const css_hash_bucket *b,
+    const wui_tk_css_element *element,
+    uint32_t pseudo_flags,
+    const wui_tk_css_element *ancestors,
+    size_t ancestor_count,
+    wui_tk_css_style *out_style) {
+    /* If any descendant rule exists and ancestors are present, check if any matches.
+     * If none match, we can still return the premerged single-class style. */
+    const uint32_t *rules = sh->rule_ids + b->rule_start;
+    uint32_t n = b->rule_count;
+    if (ancestor_count > 0u && (b->flags & CSS_BUCKET_HAS_DESC) != 0u) {
+        bool any_desc = false;
+        for (uint32_t i = 0u; i < n; i++) {
+            const css_rule *r = &sh->rules[rules[i]];
+            if (r->part_count > 1u &&
+                rule_matches(r, element, pseudo_flags, ancestors, ancestor_count)) {
+                any_desc = true;
+                break;
+            }
+        }
+        if (!any_desc) {
+            uint32_t eff = pseudo_flags & (uint32_t)b->single_pseudo_mask;
+            if ((eff & ~WUI_TK_CSS_PSEUDO_HOVER) == 0u) {
+                const wui_tk_css_style *src = (eff != 0u) ? b->hover_style : b->base_style;
+                if (src != NULL) {
+                    css_copy_style(out_style, src);
+                    return;
+                }
+            }
+        }
+    }
+    bool first = true;
+    for (uint32_t i = 0u; i < n; i++) {
+        const css_rule *r = &sh->rules[rules[i]];
+        bool matched;
+        if (r->simple_single_class) {
+            matched = (pseudo_flags & r->pseudo) == r->pseudo;
+        } else if (r->part_count == 1u) {
+            /* Single-class element cannot match a multi-class rule with distinct classes. */
+            matched = false;
+        } else {
+            matched = rule_matches(r, element, pseudo_flags, ancestors, ancestor_count);
+        }
+        if (matched) {
+            if (first) {
+                css_copy_style(out_style, &r->style);
+                first = false;
+            } else {
+                apply_rule_props(r, out_style);
+            }
+        }
+    }
+    if (first) {
+        css_copy_style(out_style, &k_empty_css_style);
+    }
+}
+
+static WUI_TK_CSS_NOINLINE void css_resolve_node_slow(
+    const struct wui_tk_css_sheet_impl *sh,
+    const wui_tk_css_element *element,
+    uint32_t pseudo_flags,
+    const wui_tk_css_element *ancestors,
+    size_t ancestor_count,
+    wui_tk_css_style *out_style) {
+    if (WUI_TK_CSS_LIKELY(sh->index_ready)) {
+        if (WUI_TK_CSS_UNLIKELY(!sh->buckets)) {
+            css_copy_style(out_style, &k_empty_css_style);
+            return;
+        }
+        if (!sh->has_empty_class_rule &&
+            element->tag_name.len == 0u &&
+            (!element->id_name.data ||
+             (element->id_name.len == 0u && !sh->has_empty_id_rule)) &&
+            element->class_name.data != NULL &&
+            element->class_name.len > 16u) {
+            const char *cls = element->class_name.data;
+            size_t cls_len = element->class_name.len;
+            const css_hash_bucket *b = sheet_hash_find(sh, CSS_KEY_CLASS, cls, cls_len);
+            if (b) {
+                if (ancestor_count == 0u || (b->flags & CSS_BUCKET_HAS_DESC) == 0u) {
+                    uint32_t eff = pseudo_flags & (uint32_t)b->single_pseudo_mask;
+                    if ((eff & ~WUI_TK_CSS_PSEUDO_HOVER) == 0u) {
+                        const wui_tk_css_style *src = (eff != 0u) ? b->hover_style : b->base_style;
+                        if (src != NULL) {
+                            css_copy_style(out_style, src);
+                            return;
+                        }
+                    }
+                }
+                if ((b->flags & CSS_BUCKET_COMPOUND) == 0u) {
+                    css_resolve_bucket_single_slow(
+                        sh, b, element, pseudo_flags, ancestors, ancestor_count, out_style);
+                    return;
+                }
+            } else if (!css_str_has_le_space(cls, cls_len)) {
+                css_copy_style(out_style, &k_empty_css_style);
+                return;
+            }
+        }
+        if (apply_indexed(sh, element, pseudo_flags, ancestors, ancestor_count, out_style)) {
+            return;
+        }
+    }
+    bool first = true;
+    for (int i = 0; i < sh->rule_count; i++) {
+        const css_rule *r = &sh->rules[i];
+        if (rule_matches(r, element, pseudo_flags, ancestors, ancestor_count)) {
+            if (first) {
+                css_copy_style(out_style, &r->style);
+                first = false;
+            } else {
+                apply_rule_props(r, out_style);
+            }
+        }
+    }
+    if (first) {
+        css_copy_style(out_style, &k_empty_css_style);
+    }
 }
 
 void wui_tk_css_style_resolve_node(
@@ -2973,27 +3967,57 @@ void wui_tk_css_style_resolve_node(
     const wui_tk_css_element *ancestors,
     size_t ancestor_count,
     wui_tk_css_style *out_style) {
-    if (!out_style) {
+    if (WUI_TK_CSS_UNLIKELY(!out_style)) {
         return;
     }
-    memset(out_style, 0, sizeof(*out_style));
-    out_style->opacity = 1.0f;
-    if (!sheet || !sheet->impl || !element) {
+    if (WUI_TK_CSS_UNLIKELY(!sheet || !sheet->impl || !element)) {
+        css_copy_style(out_style, &k_empty_css_style);
         return;
     }
     const struct wui_tk_css_sheet_impl *sh = sheet->impl;
-    if (sh->index_ready &&
-        apply_indexed(sh, element, pseudo_flags, ancestors, ancestor_count, out_style)) {
-        return;
-    }
-    memset(out_style, 0, sizeof(*out_style));
-    out_style->opacity = 1.0f;
-    for (int i = 0; i < sh->rule_count; i++) {
-        const css_rule *r = &sh->rules[i];
-        if (rule_matches(r, element, pseudo_flags, ancestors, ancestor_count)) {
-            apply_rule_props(r, out_style);
+    if (WUI_TK_CSS_LIKELY(sh->index_ready &&
+                          sh->buckets != NULL &&
+                          !sh->has_empty_class_rule &&
+                          element->tag_name.len == 0u &&
+                          (!element->id_name.data ||
+                           (element->id_name.len == 0u && !sh->has_empty_id_rule)))) {
+        const char *cls = element->class_name.data;
+        size_t cls_len = element->class_name.len;
+        if (WUI_TK_CSS_UNLIKELY(!cls || cls_len == 0u)) {
+            css_copy_style(out_style, &k_empty_css_style);
+            return;
+        }
+        if (WUI_TK_CSS_LIKELY(cls_len <= 16u)) {
+            const css_hash_bucket *b = sheet_hash_find_class_short(sh, cls, cls_len);
+            if (!b) {
+                if (WUI_TK_CSS_LIKELY(!css_str_has_le_space(cls, cls_len))) {
+                    css_copy_style(out_style, &k_empty_css_style);
+                    return;
+                }
+                css_resolve_node_slow(sh, element, pseudo_flags, ancestors, ancestor_count, out_style);
+                return;
+            }
+            if (WUI_TK_CSS_LIKELY(ancestor_count == 0u ||
+                                  (b->flags & CSS_BUCKET_HAS_DESC) == 0u)) {
+                uint32_t eff = pseudo_flags & (uint32_t)b->single_pseudo_mask;
+                if (WUI_TK_CSS_LIKELY((eff & ~WUI_TK_CSS_PSEUDO_HOVER) == 0u)) {
+                    const wui_tk_css_style *src = (eff != 0u) ? b->hover_style : b->base_style;
+                    if (WUI_TK_CSS_LIKELY(src != NULL)) {
+                        css_copy_style(out_style, src);
+                        return;
+                    }
+                }
+            }
+            if ((b->flags & CSS_BUCKET_COMPOUND) != 0u) {
+                css_resolve_node_slow(sh, element, pseudo_flags, ancestors, ancestor_count, out_style);
+                return;
+            }
+            css_resolve_bucket_single_slow(
+                sh, b, element, pseudo_flags, ancestors, ancestor_count, out_style);
+            return;
         }
     }
+    css_resolve_node_slow(sh, element, pseudo_flags, ancestors, ancestor_count, out_style);
 }
 
 void wui_tk_css_style_resolve(
@@ -3015,33 +4039,58 @@ float wui_tk_css_value_resolve(
     float parent_dim,
     float auto_val,
     const wui_tk_css_scale_ctx *ctx) {
-    if (!isfinite(v.val) || !isfinite(parent_dim) || !isfinite(auto_val)) {
-        return isfinite(auto_val) ? auto_val : 0.0f;
-    }
-    if (v.unit == WUI_TK_CSS_UNIT_PERCENT && parent_dim >= 1e9f) {
-        return auto_val;
-    }
-    float dpi = (ctx && isfinite(ctx->dpi_scale) && ctx->dpi_scale > 0.0f) ? ctx->dpi_scale : 1.0f;
-    float cw = (ctx && isfinite(ctx->cell_w) && ctx->cell_w > 0.0f) ? ctx->cell_w : 8.0f * dpi;
-    float ch = (ctx && isfinite(ctx->cell_h) && ctx->cell_h > 0.0f) ? ctx->cell_h : 16.0f * dpi;
-
     switch (v.unit) {
     case WUI_TK_CSS_UNIT_AUTO:
     case WUI_TK_CSS_UNIT_NONE:
     case WUI_TK_CSS_UNIT_GROW:
     case WUI_TK_CSS_UNIT_NUMBER:
-        return auto_val;
-    case WUI_TK_CSS_UNIT_PX:
+    default:
+        return isfinite(auto_val) ? auto_val : 0.0f;
+    case WUI_TK_CSS_UNIT_PX: {
+        if (!isfinite(v.val) || !isfinite(parent_dim) || !isfinite(auto_val)) {
+            return isfinite(auto_val) ? auto_val : 0.0f;
+        }
+        float dpi = (ctx && isfinite(ctx->dpi_scale) && ctx->dpi_scale > 0.0f)
+            ? ctx->dpi_scale : 1.0f;
         return v.val * dpi;
+    }
     case WUI_TK_CSS_UNIT_PERCENT:
+        if (!isfinite(v.val) || !isfinite(parent_dim) || !isfinite(auto_val)) {
+            return isfinite(auto_val) ? auto_val : 0.0f;
+        }
+        if (parent_dim >= 1e9f) {
+            return auto_val;
+        }
         return parent_dim * (v.val / 100.0f);
     case WUI_TK_CSS_UNIT_EM:
-    case WUI_TK_CSS_UNIT_REM:
+    case WUI_TK_CSS_UNIT_REM: {
+        if (!isfinite(v.val) || !isfinite(parent_dim) || !isfinite(auto_val)) {
+            return isfinite(auto_val) ? auto_val : 0.0f;
+        }
+        float ch;
+        if (ctx && isfinite(ctx->cell_h) && ctx->cell_h > 0.0f) {
+            ch = ctx->cell_h;
+        } else {
+            float dpi = (ctx && isfinite(ctx->dpi_scale) && ctx->dpi_scale > 0.0f)
+                ? ctx->dpi_scale : 1.0f;
+            ch = 16.0f * dpi;
+        }
         return v.val * ch;
-    case WUI_TK_CSS_UNIT_CH:
+    }
+    case WUI_TK_CSS_UNIT_CH: {
+        if (!isfinite(v.val) || !isfinite(parent_dim) || !isfinite(auto_val)) {
+            return isfinite(auto_val) ? auto_val : 0.0f;
+        }
+        float cw;
+        if (ctx && isfinite(ctx->cell_w) && ctx->cell_w > 0.0f) {
+            cw = ctx->cell_w;
+        } else {
+            float dpi = (ctx && isfinite(ctx->dpi_scale) && ctx->dpi_scale > 0.0f)
+                ? ctx->dpi_scale : 1.0f;
+            cw = 8.0f * dpi;
+        }
         return v.val * cw;
-    default:
-        return auto_val;
+    }
     }
 }
 
@@ -3148,11 +4197,18 @@ wui_tk_insets2i wui_tk_css_resolve_insets(
     wui_tk_vec2i basis,
     const wui_tk_css_scale_ctx *ctx,
     bool nonnegative) {
+    if ((box.edges[0].unit | box.edges[1].unit | box.edges[2].unit | box.edges[3].unit) == 0u) {
+        return (wui_tk_insets2i){ 0, 0, 0, 0 };
+    }
     wui_tk_insets2i out;
-    out.top = wui_tk_css_resolve_int(box.edges[0], (float)basis.y, 0.0f, ctx, nonnegative);
-    out.right = wui_tk_css_resolve_int(box.edges[1], (float)basis.x, 0.0f, ctx, nonnegative);
-    out.bottom = wui_tk_css_resolve_int(box.edges[2], (float)basis.y, 0.0f, ctx, nonnegative);
-    out.left = wui_tk_css_resolve_int(box.edges[3], (float)basis.x, 0.0f, ctx, nonnegative);
+    out.top = box.edges[0].unit != WUI_TK_CSS_UNIT_AUTO
+        ? wui_tk_css_resolve_int(box.edges[0], (float)basis.y, 0.0f, ctx, nonnegative) : 0;
+    out.right = box.edges[1].unit != WUI_TK_CSS_UNIT_AUTO
+        ? wui_tk_css_resolve_int(box.edges[1], (float)basis.x, 0.0f, ctx, nonnegative) : 0;
+    out.bottom = box.edges[2].unit != WUI_TK_CSS_UNIT_AUTO
+        ? wui_tk_css_resolve_int(box.edges[2], (float)basis.y, 0.0f, ctx, nonnegative) : 0;
+    out.left = box.edges[3].unit != WUI_TK_CSS_UNIT_AUTO
+        ? wui_tk_css_resolve_int(box.edges[3], (float)basis.x, 0.0f, ctx, nonnegative) : 0;
     return out;
 }
 

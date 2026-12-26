@@ -15,12 +15,20 @@
 #include <stdlib.h>
 #include <string.h>
 
+enum { WUI_TK_CT_SCALED_CACHE = 4 };
+
 typedef struct wui_tk_ct_state {
     hb_buffer_t *hb_buf;
+    CGColorSpaceRef rgb_space;
+    CGColorSpaceRef gray_space;
 } wui_tk_ct_state;
 
 typedef struct wui_tk_ct_face {
     CTFontRef ct_font;
+    CTFontRef scaled_fonts[WUI_TK_CT_SCALED_CACHE];
+    CGFloat scaled_sizes[WUI_TK_CT_SCALED_CACHE];
+    uint8_t scaled_next;
+    bool is_color;
     hb_blob_t *hb_blob;
     hb_face_t *hb_face;
     hb_font_t *hb_font;
@@ -122,6 +130,8 @@ static bool ct_be_init(wui_tk_font_system *sys) {
         free(st);
         return false;
     }
+    st->rgb_space = CGColorSpaceCreateDeviceRGB();
+    st->gray_space = CGColorSpaceCreateDeviceGray();
     sys->backend_state = st;
     return true;
 }
@@ -133,6 +143,12 @@ static void ct_be_destroy(wui_tk_font_system *sys) {
     }
     if (st->hb_buf) {
         hb_buffer_destroy(st->hb_buf);
+    }
+    if (st->rgb_space) {
+        CGColorSpaceRelease(st->rgb_space);
+    }
+    if (st->gray_space) {
+        CGColorSpaceRelease(st->gray_space);
     }
     free(st);
     sys->backend_state = NULL;
@@ -232,6 +248,7 @@ static void *ct_be_open_memory_face(wui_tk_font_system *sys, const uint8_t *byte
         return NULL;
     }
     bf->ct_font = ct_font;
+    bf->is_color = (CTFontGetSymbolicTraits(ct_font) & kCTFontTraitColorGlyphs) != 0;
     bf->hb_blob = blob;
     bf->hb_face = hb_face;
     bf->hb_font = hb_font;
@@ -247,6 +264,11 @@ static void ct_be_close_face(wui_tk_font_system *sys, void *be_face) {
     wui_tk_ct_face *bf = (wui_tk_ct_face *)be_face;
     if (!bf) {
         return;
+    }
+    for (int i = 0; i < WUI_TK_CT_SCALED_CACHE; i++) {
+        if (bf->scaled_fonts[i]) {
+            CFRelease(bf->scaled_fonts[i]);
+        }
     }
     if (bf->hb_font) hb_font_destroy(bf->hb_font);
     if (bf->hb_face) hb_face_destroy(bf->hb_face);
@@ -309,20 +331,91 @@ static bool ct_be_shape_run(wui_tk_font_system *sys, void *be_face, const uint32
     return true;
 }
 
+static CTFontRef ct_be_scaled_font(wui_tk_ct_face *bf, CGFloat want_size) {
+    for (int i = 0; i < WUI_TK_CT_SCALED_CACHE; i++) {
+        if (bf->scaled_fonts[i] && bf->scaled_sizes[i] == want_size) {
+            return bf->scaled_fonts[i];
+        }
+    }
+    CTFontRef scaled = CTFontCreateCopyWithAttributes(bf->ct_font, want_size, NULL, NULL);
+    if (!scaled) {
+        return NULL;
+    }
+    int slot = bf->scaled_next % WUI_TK_CT_SCALED_CACHE;
+    bf->scaled_next = (uint8_t)((slot + 1) % WUI_TK_CT_SCALED_CACHE);
+    if (bf->scaled_fonts[slot]) {
+        CFRelease(bf->scaled_fonts[slot]);
+    }
+    bf->scaled_fonts[slot] = scaled;
+    bf->scaled_sizes[slot] = want_size;
+    return scaled;
+}
+
+static void ct_trim_bitmap(wui_tk_raster_bitmap *bm, bool color) {
+    if (!bm || bm->width == 0u || bm->height == 0u || !bm->alpha) {
+        return;
+    }
+    uint32_t w = bm->width;
+    uint32_t h = bm->height;
+    uint32_t min_x = w;
+    uint32_t min_y = h;
+    uint32_t max_x = 0u;
+    uint32_t max_y = 0u;
+
+    for (uint32_t y = 0u; y < h; y++) {
+        const uint8_t *row = bm->alpha + (size_t)y * (size_t)w;
+        for (uint32_t x = 0u; x < w; x++) {
+            if (row[x] != 0u) {
+                if (x < min_x) min_x = x;
+                if (x > max_x) max_x = x;
+                if (y < min_y) min_y = y;
+                if (y > max_y) max_y = y;
+            }
+        }
+    }
+    if (min_x > max_x || min_y > max_y) {
+        bm->width = 0u;
+        bm->height = 0u;
+        bm->left = 0;
+        bm->top = 0;
+        return;
+    }
+    uint32_t tw = max_x - min_x + 1u;
+    uint32_t th = max_y - min_y + 1u;
+    if (tw == w && th == h) {
+        return;
+    }
+    for (uint32_t r = 0u; r < th; r++) {
+        memmove(bm->alpha + (size_t)r * (size_t)tw,
+                bm->alpha + (size_t)(min_y + r) * (size_t)w + min_x,
+                tw);
+        if (color && bm->rgba8) {
+            memmove(bm->rgba8 + (size_t)r * (size_t)tw * 4u,
+                    bm->rgba8 + ((size_t)(min_y + r) * (size_t)w + min_x) * 4u,
+                    (size_t)tw * 4u);
+        }
+    }
+    bm->left += (int32_t)min_x;
+    bm->top -= (int32_t)min_y;
+    bm->width = tw;
+    bm->height = th;
+}
+
 static bool ct_be_rasterize_glyph(wui_tk_font_system *sys, void *be_face, uint32_t glyph_index,
                                   float scale_x, float scale_y, float dpr, uint8_t phase,
                                   uint32_t style_flags, wui_tk_raster_bitmap *out_bm) {
     /* Core Text antialiases the same way at every device pixel ratio. */
     (void)dpr;
-    (void)style_flags;
     wui_tk_ct_face *bf = (wui_tk_ct_face *)be_face;
-    if (!bf || !bf->ct_font || glyph_index == 0u || !out_bm) {
+    if (!bf || !bf->ct_font || glyph_index == 0u || !out_bm ||
+        !(scale_x > 0.0f) || !(scale_y > 0.0f)) {
         return false;
     }
 
+    wui_tk_ct_state *st = sys ? (wui_tk_ct_state *)sys->backend_state : NULL;
     CGGlyph gid = (CGGlyph)glyph_index;
-    CTFontRef scaled_font = CTFontCreateCopyWithAttributes(
-        bf->ct_font, (CGFloat)bf->ref_size_px * (CGFloat)scale_y, NULL, NULL);
+    CGFloat font_size = (CGFloat)bf->ref_size_px * (CGFloat)scale_y;
+    CTFontRef scaled_font = ct_be_scaled_font(bf, font_size);
     if (!scaled_font) {
         return false;
     }
@@ -330,52 +423,77 @@ static bool ct_be_rasterize_glyph(wui_tk_font_system *sys, void *be_face, uint32
     CGRect bbox = CTFontGetBoundingRectsForGlyphs(scaled_font, kCTFontOrientationHorizontal, &gid, NULL, 1);
     CGSize adv = { 0.0, 0.0 };
     CTFontGetAdvancesForGlyphs(scaled_font, kCTFontOrientationHorizontal, &gid, &adv, 1);
+    CGFloat sx = (CGFloat)(scale_x / scale_y);
 
     if (CGRectIsEmpty(bbox)) {
         wui_tk_raster_bitmap_alloc(out_bm, 0u, 0u, false);
         out_bm->left = 0;
         out_bm->top = 0;
-        out_bm->advance_x_px = (float)adv.width * (scale_x / scale_y);
-        CFRelease(scaled_font);
+        out_bm->advance_x_px = (float)(adv.width * sx);
         return true;
     }
-
-    CGFloat subpx = (CGFloat)(phase & 3u) * 0.25;
-    int32_t left = (int32_t)floor(bbox.origin.x + subpx) - 1;
-    int32_t bottom = (int32_t)floor(bbox.origin.y) - 1;
-    int32_t right = (int32_t)ceil(bbox.origin.x + subpx + bbox.size.width) + 1;
-    int32_t top = (int32_t)ceil(bbox.origin.y + bbox.size.height) + 1;
-    uint32_t w = (uint32_t)(right - left);
-    uint32_t h = (uint32_t)(top - bottom);
 
     /* Color glyphs (sbix bitmaps, COLR layers) draw into a premultiplied RGBA context and
      * enter the atlas as straight-alpha RGBA8; without an RGBA8 atlas they keep their
      * coverage as grayscale. */
-    bool color = (CTFontGetSymbolicTraits(scaled_font) & kCTFontTraitColorGlyphs) != 0 &&
-                 sys && sys->atlas.enable_rgba8;
+    bool color = bf->is_color && sys && sys->atlas.enable_rgba8;
+    bool synth_bold = !color && (style_flags & WUI_TK_GRID_BOLD) != 0u;
+    bool synth_italic = !color && (style_flags & WUI_TK_GRID_ITALIC) != 0u;
+    /* A 12-degree shear matches FreeType's FT_GlyphSlot_Oblique (0x0366A / 65536). */
+    CGFloat shear = synth_italic ? tan(12.0 * M_PI / 180.0) : 0.0;
+    CGAffineTransform glyph_xf = CGAffineTransformMake(sx, 0.0, sx * shear, 1.0, 0.0, 0.0);
+    bool has_xf = synth_italic || fabs(sx - 1.0) > 1e-4;
+    if (has_xf) {
+        bbox = CGRectApplyAffineTransform(bbox, glyph_xf);
+    }
+    CGFloat stroke_w = synth_bold ? fmax(0.5, font_size * 0.04) : 0.0;
+    int32_t pad = 1 + (synth_bold ? (int32_t)ceil(stroke_w * 0.5) : 0);
+
+    CGFloat subpx = (CGFloat)(phase & 3u) * 0.25;
+    int32_t left = (int32_t)floor(bbox.origin.x + subpx) - pad;
+    int32_t bottom = (int32_t)floor(bbox.origin.y) - pad;
+    int32_t right = (int32_t)ceil(bbox.origin.x + subpx + bbox.size.width) + pad;
+    int32_t top = (int32_t)ceil(bbox.origin.y + bbox.size.height) + pad;
+    uint32_t w = (uint32_t)(right - left);
+    uint32_t h = (uint32_t)(top - bottom);
+
     if (!wui_tk_raster_bitmap_alloc(out_bm, w, h, color)) {
-        CFRelease(scaled_font);
         return false;
     }
     out_bm->left = left;
     out_bm->top = top;
-    out_bm->advance_x_px = (float)adv.width * (scale_x / scale_y);
+    out_bm->advance_x_px = (float)(adv.width * sx);
 
     if (color) {
-        CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
+        CGColorSpaceRef rgb = (st && st->rgb_space) ? st->rgb_space : CGColorSpaceCreateDeviceRGB();
+        bool owned_rgb = !(st && st->rgb_space);
         CGContextRef cctx = CGBitmapContextCreate(
             out_bm->rgba8, w, h, 8, (size_t)w * 4u, rgb,
             (CGBitmapInfo)kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
-        CGColorSpaceRelease(rgb);
+        if (owned_rgb && rgb) {
+            CGColorSpaceRelease(rgb);
+        }
         if (!cctx) {
-            CFRelease(scaled_font);
             return false;
         }
+        CGContextSetAllowsFontSmoothing(cctx, false);
+        CGContextSetShouldSmoothFonts(cctx, false);
         CGContextSetAllowsAntialiasing(cctx, true);
         CGContextSetShouldAntialias(cctx, true);
+        CGContextSetAllowsFontSubpixelPositioning(cctx, true);
+        CGContextSetShouldSubpixelPositionFonts(cctx, true);
+        CGContextSetAllowsFontSubpixelQuantization(cctx, false);
+        CGContextSetShouldSubpixelQuantizeFonts(cctx, false);
         CGContextSetRGBFillColor(cctx, 1.0, 1.0, 1.0, 1.0);
-        CGPoint cpt = CGPointMake(-(CGFloat)left + subpx, -(CGFloat)bottom);
-        CTFontDrawGlyphs(scaled_font, &gid, &cpt, 1, cctx);
+        if (has_xf) {
+            CGContextTranslateCTM(cctx, -(CGFloat)left + subpx, -(CGFloat)bottom);
+            CGContextConcatCTM(cctx, glyph_xf);
+            CGPoint zero = CGPointZero;
+            CTFontDrawGlyphs(scaled_font, &gid, &zero, 1, cctx);
+        } else {
+            CGPoint cpt = CGPointMake(-(CGFloat)left + subpx, -(CGFloat)bottom);
+            CTFontDrawGlyphs(scaled_font, &gid, &cpt, 1, cctx);
+        }
         CGContextRelease(cctx);
         size_t pixels = (size_t)w * (size_t)h;
         for (size_t i = 0u; i < pixels; i++) {
@@ -389,24 +507,47 @@ static bool ct_be_rasterize_glyph(wui_tk_font_system *sys, void *be_face, uint32
             }
             out_bm->alpha[i] = a;
         }
-        CFRelease(scaled_font);
+        ct_trim_bitmap(out_bm, true);
         return true;
     }
 
-    CGColorSpaceRef cs = CGColorSpaceCreateDeviceGray();
+    CGColorSpaceRef cs = (st && st->gray_space) ? st->gray_space : CGColorSpaceCreateDeviceGray();
+    bool owned_cs = !(st && st->gray_space);
     CGContextRef ctx = CGBitmapContextCreate(out_bm->alpha, w, h, 8, w, cs, (CGBitmapInfo)kCGImageAlphaOnly);
-    CGColorSpaceRelease(cs);
+    if (owned_cs && cs) {
+        CGColorSpaceRelease(cs);
+    }
     if (!ctx) {
-        CFRelease(scaled_font);
         return false;
     }
-    CGContextSetAllowsAntialiasing(ctx, true);
-    CGContextSetShouldAntialias(ctx, true);
+    bool aa = !(sys && sys->aa_mode == WUI_TK_FONT_AA_MONO);
+    /* Disable font smoothing so Core Graphics does not dilate stems beyond the outline,
+     * and disable subpixel quantization so Core Graphics honors the caller's quarter-pixel phase. */
+    CGContextSetAllowsFontSmoothing(ctx, false);
+    CGContextSetShouldSmoothFonts(ctx, false);
+    CGContextSetAllowsAntialiasing(ctx, aa);
+    CGContextSetShouldAntialias(ctx, aa);
+    CGContextSetAllowsFontSubpixelPositioning(ctx, aa);
+    CGContextSetShouldSubpixelPositionFonts(ctx, aa);
+    CGContextSetAllowsFontSubpixelQuantization(ctx, false);
+    CGContextSetShouldSubpixelQuantizeFonts(ctx, false);
     CGContextSetGrayFillColor(ctx, 1.0, 1.0);
-    CGPoint pt = CGPointMake(-(CGFloat)left + subpx, -(CGFloat)bottom);
-    CTFontDrawGlyphs(scaled_font, &gid, &pt, 1, ctx);
+    if (synth_bold) {
+        CGContextSetGrayStrokeColor(ctx, 1.0, 1.0);
+        CGContextSetTextDrawingMode(ctx, kCGTextFillStroke);
+        CGContextSetLineWidth(ctx, stroke_w);
+    }
+    if (has_xf) {
+        CGContextTranslateCTM(ctx, -(CGFloat)left + subpx, -(CGFloat)bottom);
+        CGContextConcatCTM(ctx, glyph_xf);
+        CGPoint zero = CGPointZero;
+        CTFontDrawGlyphs(scaled_font, &gid, &zero, 1, ctx);
+    } else {
+        CGPoint pt = CGPointMake(-(CGFloat)left + subpx, -(CGFloat)bottom);
+        CTFontDrawGlyphs(scaled_font, &gid, &pt, 1, ctx);
+    }
     CGContextRelease(ctx);
-    CFRelease(scaled_font);
+    ct_trim_bitmap(out_bm, false);
     return true;
 }
 

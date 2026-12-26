@@ -26,6 +26,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 /* Compiles the embedded shader source into a library that the caller owns.
  * This file uses manual reference counting and its callers hold no
@@ -135,6 +138,7 @@ struct wui_tk_gpu_target {
 struct wui_tk_gpu_context {
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
+    id<MTLLibrary> shader_lib;
     id<MTLRenderPipelineState> pipeline_rgba8;
     id<MTLRenderPipelineState> pipeline_bgra8;
     id<MTLSamplerState> linear_sampler;
@@ -306,16 +310,15 @@ static wui_tk_gpu_context *mtl_gpu_create(const wui_tk_gpu_desc *desc) {
     }
 
     NSError *err = nil;
-    id<MTLLibrary> lib = mtl_new_shader_library(ctx->device, &err);
-    if (!lib) {
+    ctx->shader_lib = mtl_new_shader_library(ctx->device, &err);
+    if (!ctx->shader_lib) {
         (void)err;
         wui_tk_gpu_destroy(ctx);
         return NULL;
     }
 
-    ctx->pipeline_rgba8 = make_pipeline(ctx->device, lib, MTLPixelFormatRGBA8Unorm);
-    ctx->pipeline_bgra8 = make_pipeline(ctx->device, lib, MTLPixelFormatBGRA8Unorm);
-    [lib release];
+    ctx->pipeline_rgba8 = make_pipeline(ctx->device, ctx->shader_lib, MTLPixelFormatRGBA8Unorm);
+    ctx->pipeline_bgra8 = make_pipeline(ctx->device, ctx->shader_lib, MTLPixelFormatBGRA8Unorm);
     if (!ctx->pipeline_rgba8 || !ctx->pipeline_bgra8) {
         wui_tk_gpu_destroy(ctx);
         return NULL;
@@ -455,6 +458,7 @@ static void mtl_gpu_destroy(wui_tk_gpu_context *ctx) {
     [ctx->linear_sampler release];
     [ctx->pipeline_rgba8 release];
     [ctx->pipeline_bgra8 release];
+    [ctx->shader_lib release];
     [ctx->queue release];
     [ctx->device release];
 
@@ -1731,7 +1735,30 @@ static wui_tk_status mtl_target_capture(
                     fromRegion:MTLRegionMake2D(0u, 0u, w, h)
                    mipmapLevel:0u];
     size_t px_count = (size_t)w * (size_t)h;
-    for (size_t p = 0u; p < px_count; p++) {
+    size_t p = 0u;
+#if defined(__aarch64__)
+    static const uint8_t swz_idx[16] = {
+        2u, 1u, 0u, 3u,   6u, 5u, 4u, 7u,
+        10u, 9u, 8u, 11u, 14u, 13u, 12u, 15u,
+    };
+    const uint8x16_t idx = vld1q_u8(swz_idx);
+    for (; p + 16u <= px_count; p += 16u) {
+        uint8_t *q = out_rgba8 + p * 4u;
+        uint8x16_t v0 = vqtbl1q_u8(vld1q_u8(q + 0u), idx);
+        uint8x16_t v1 = vqtbl1q_u8(vld1q_u8(q + 16u), idx);
+        uint8x16_t v2 = vqtbl1q_u8(vld1q_u8(q + 32u), idx);
+        uint8x16_t v3 = vqtbl1q_u8(vld1q_u8(q + 48u), idx);
+        vst1q_u8(q + 0u, v0);
+        vst1q_u8(q + 16u, v1);
+        vst1q_u8(q + 32u, v2);
+        vst1q_u8(q + 48u, v3);
+    }
+    for (; p + 4u <= px_count; p += 4u) {
+        uint8_t *q = out_rgba8 + p * 4u;
+        vst1q_u8(q, vqtbl1q_u8(vld1q_u8(q), idx));
+    }
+#endif
+    for (; p < px_count; p++) {
         uint8_t b = out_rgba8[p * 4u + 0u];
         out_rgba8[p * 4u + 0u] = out_rgba8[p * 4u + 2u];
         out_rgba8[p * 4u + 2u] = b;
@@ -1963,16 +1990,20 @@ static struct wui_tk_mtl_grid_state *mtl_grid_ensure(wui_tk_gpu_context *ctx) {
         return NULL;
     }
     g->build.cache_shape_masks = true;
-    NSError *err = nil;
-    id<MTLLibrary> lib = mtl_new_shader_library(ctx->device, &err);
+    id<MTLLibrary> lib = ctx->shader_lib;
     if (!lib) {
-        wui_tk_gpu_build_release(&g->build);
-        free(g);
-        return NULL;
+        NSError *err = nil;
+        lib = mtl_new_shader_library(ctx->device, &err);
+        if (!lib) {
+            (void)err;
+            wui_tk_gpu_build_release(&g->build);
+            free(g);
+            return NULL;
+        }
+        ctx->shader_lib = lib;
     }
     bool ok = mtl_init_grid_pipelines(ctx->device, lib, MTLPixelFormatBGRA8Unorm, &g->bgra) &&
               mtl_init_grid_pipelines(ctx->device, lib, MTLPixelFormatRGBA8Unorm, &g->rgba);
-    [lib release];
     ok = ok && mtl_ensure_texture(ctx->device, &g->atlas,
                                   wui_tk_vec2i_make(g->build.atlas.size, g->build.atlas.size));
     ctx->grid = g;
@@ -2186,14 +2217,33 @@ static void mtl_encode_grid_draws(
     };
     [enc setVertexBytes:&u length:sizeof(u) atIndex:1u];
     [enc setFragmentTexture:g->atlas atIndex:0u];
+
+    /* Deduplicate redundant Metal encoder state transitions across commands.
+     * Sentinels force the first emitted draw to bind every slot because the
+     * caller may have drawn a scene pass or partial clear on the same encoder. */
+    bool has_scissor = false;
+    wui_tk_rect2i cur_scissor = {0};
+    id<MTLTexture> cur_tex1 = nil;
+    id<MTLRenderPipelineState> cur_pipe = nil;
+    bool cur_vb_bound = false;
+    size_t cur_vb_offset = 0u;
+    bool has_fu = false;
+    int16_t cur_rclip = -2;
+    uint32_t cur_channel = UINT32_MAX;
+    struct grid_frag_uniforms fu = {0};
+
     for (uint32_t i = 0u; i < b->n_cmds; i++) {
         const struct wui_tk_gpu_cmd *c = &b->cmds[i];
         wui_tk_rect2i sc = wui_tk_rect2i_intersect(c->scissor, paint);
         if (!c->count || wui_tk_rect2i_is_empty(sc)) {
             continue;
         }
-        [enc setScissorRect:(MTLScissorRect){
-            (NSUInteger)sc.x, (NSUInteger)sc.y, (NSUInteger)sc.width, (NSUInteger)sc.height }];
+        if (!has_scissor || !wui_tk_rect2i_eq(cur_scissor, sc)) {
+            [enc setScissorRect:(MTLScissorRect){
+                (NSUInteger)sc.x, (NSUInteger)sc.y, (NSUInteger)sc.width, (NSUInteger)sc.height }];
+            cur_scissor = sc;
+            has_scissor = true;
+        }
         id<MTLTexture> tex1;
         if (c->image > 0) {
             tex1 = g->images[c->image - 1];
@@ -2202,35 +2252,55 @@ static void mtl_encode_grid_draws(
         } else {
             tex1 = g->atlas;
         }
-        [enc setFragmentTexture:tex1 atIndex:1u];
-        [enc setVertexBuffer:g->grid_instances[slot_idx]
-                      offset:offsets[c->stream] +
-                             (size_t)c->start * wui_tk_gpu_stream_stride((enum wui_tk_gpu_stream_id)c->stream)
-                     atIndex:0u];
+        if (tex1 != cur_tex1) {
+            [enc setFragmentTexture:tex1 atIndex:1u];
+            cur_tex1 = tex1;
+        }
+        size_t vb_offset = offsets[c->stream] +
+            (size_t)c->start * wui_tk_gpu_stream_stride((enum wui_tk_gpu_stream_id)c->stream);
+        if (!cur_vb_bound) {
+            [enc setVertexBuffer:g->grid_instances[slot_idx] offset:vb_offset atIndex:0u];
+            cur_vb_bound = true;
+            cur_vb_offset = vb_offset;
+        } else if (vb_offset != cur_vb_offset) {
+            [enc setVertexBufferOffset:vb_offset atIndex:0u];
+            cur_vb_offset = vb_offset;
+        }
         int passes = (c->kind == WUI_TK_GPU_CMD_SUBPX) ? 3 : 1;
         uint32_t blend = wui_tk_gpu_stream_blend(
             b, (enum wui_tk_gpu_stream_id)c->stream, c->start);
         if (blend >= WUI_TK_GPU_BLEND_COUNT) {
             blend = WUI_TK_GPU_BLEND_PREMUL;
         }
-        struct grid_frag_uniforms fu = {0};
-        if (c->rclip >= 0 && c->rclip < b->n_rclips) {
-            const struct wui_tk_gpu_rclip *rc = &b->rclips[c->rclip];
-            fu.rclip_count = rc->count;
-            memcpy(fu.rclip0_rect, rc->rect[0], sizeof(fu.rclip0_rect));
-            memcpy(fu.rclip0_radii, rc->radii[0], sizeof(fu.rclip0_radii));
-            if (rc->count > 1u) {
-                memcpy(fu.rclip1_rect, rc->rect[1], sizeof(fu.rclip1_rect));
-                memcpy(fu.rclip1_radii, rc->radii[1], sizeof(fu.rclip1_radii));
+        int16_t eff_rclip = (c->rclip >= 0 && c->rclip < b->n_rclips) ? c->rclip : -1;
+        if (!has_fu || eff_rclip != cur_rclip) {
+            memset(&fu, 0, sizeof(fu));
+            if (eff_rclip >= 0) {
+                const struct wui_tk_gpu_rclip *rc = &b->rclips[eff_rclip];
+                fu.rclip_count = rc->count;
+                memcpy(fu.rclip0_rect, rc->rect[0], sizeof(fu.rclip0_rect));
+                memcpy(fu.rclip0_radii, rc->radii[0], sizeof(fu.rclip0_radii));
+                if (rc->count > 1u) {
+                    memcpy(fu.rclip1_rect, rc->rect[1], sizeof(fu.rclip1_rect));
+                    memcpy(fu.rclip1_radii, rc->radii[1], sizeof(fu.rclip1_radii));
+                }
             }
         }
         for (int p = 0; p < passes; p++) {
             id<MTLRenderPipelineState> pipe = (c->kind == WUI_TK_GPU_CMD_SHAPE) ? pipes->shape_pipeline
                 : (c->kind == WUI_TK_GPU_CMD_SUBPX) ? pipes->subpx_pipeline[p]
                 : pipes->glyph_pipeline[blend];
-            [enc setRenderPipelineState:pipe];
-            fu.channel = (uint32_t)p;
-            [enc setFragmentBytes:&fu length:sizeof(fu) atIndex:0u];
+            if (pipe != cur_pipe) {
+                [enc setRenderPipelineState:pipe];
+                cur_pipe = pipe;
+            }
+            if (!has_fu || eff_rclip != cur_rclip || (uint32_t)p != cur_channel) {
+                fu.channel = (uint32_t)p;
+                [enc setFragmentBytes:&fu length:sizeof(fu) atIndex:0u];
+                cur_rclip = eff_rclip;
+                cur_channel = (uint32_t)p;
+                has_fu = true;
+            }
             [enc drawPrimitives:MTLPrimitiveTypeTriangle
                     vertexStart:0u
                     vertexCount:6u

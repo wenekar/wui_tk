@@ -134,6 +134,10 @@ struct wui_tk_gpu_upload {
 
 struct wui_tk_gpu_atlas_entry;
 struct wui_tk_gpu_shelf;
+#ifdef WUI_TK_ENABLE_CELL_GRID
+struct wui_tk_gpu_ascii_l0;
+struct wui_tk_gpu_row_cache;
+#endif
 
 struct wui_tk_gpu_atlas {
     uint8_t *stage;
@@ -144,6 +148,10 @@ struct wui_tk_gpu_atlas {
     uint32_t cap_uploads;
     struct wui_tk_gpu_atlas_entry *map;
     struct wui_tk_gpu_shelf *shelves;
+#ifdef WUI_TK_ENABLE_CELL_GRID
+    struct wui_tk_gpu_ascii_l0 *ascii_l0;
+#endif
+    uint64_t gen;
     uint32_t map_cap;
     uint32_t count;
     int n_shelves;
@@ -182,6 +190,7 @@ struct wui_tk_gpu_build {
 
 #ifdef WUI_TK_ENABLE_CELL_GRID
     struct wui_tk_decor_cache *decor;
+    struct wui_tk_gpu_row_cache *row_cache;
 #endif
     wui_tk_rect2i *clips;
     wui_tk_vec2f *path_pts;

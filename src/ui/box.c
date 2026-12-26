@@ -6,40 +6,103 @@
 #include <limits.h>
 #include <stdlib.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#  define WUI_TK_BOX_NOINLINE __attribute__((noinline))
+#  define WUI_TK_BOX_LIKELY(x) __builtin_expect(!!(x), 1)
+#  define WUI_TK_BOX_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
+#  define WUI_TK_BOX_NOINLINE
+#  define WUI_TK_BOX_LIKELY(x) (x)
+#  define WUI_TK_BOX_UNLIKELY(x) (x)
+#endif
+
+static WUI_TK_BOX_NOINLINE void box_params_resolve_padding_slow(
+    const wui_tk_css_style *style,
+    wui_tk_vec2i basis,
+    const wui_tk_css_scale_ctx *scale,
+    wui_tk_box_params *out) {
+    out->padding = wui_tk_css_resolve_insets(style->padding, basis, scale, true);
+}
+
+static WUI_TK_BOX_NOINLINE void box_params_add_border_slow(
+    const wui_tk_css_style *style,
+    const wui_tk_css_scale_ctx *scale,
+    wui_tk_box_params *out) {
+    wui_tk_insets2i border = wui_tk_css_border_insets(style, scale);
+    out->padding.top = wui_tk_sat_i32((int64_t)out->padding.top + border.top);
+    out->padding.right = wui_tk_sat_i32((int64_t)out->padding.right + border.right);
+    out->padding.bottom = wui_tk_sat_i32((int64_t)out->padding.bottom + border.bottom);
+    out->padding.left = wui_tk_sat_i32((int64_t)out->padding.left + border.left);
+}
+
+static WUI_TK_BOX_NOINLINE int32_t box_params_resolve_gap_slow(
+    const wui_tk_css_style *style,
+    wui_tk_vec2i basis,
+    const wui_tk_css_scale_ctx *scale,
+    uint8_t direction) {
+    float main_basis = (float)(direction == WUI_TK_BOX_COLUMN ? basis.y : basis.x);
+    return wui_tk_css_resolve_int(style->gap, main_basis, 0.0f, scale, true);
+}
+
 wui_tk_box_params wui_tk_box_params_resolve(const wui_tk_box *box, wui_tk_vec2i basis) {
     wui_tk_box_params out = { 0 };
     out.direction = box ? box->direction : (uint8_t)WUI_TK_BOX_ROW;
     out.align = WUI_TK_CSS_ALIGN_START;
     out.justify = WUI_TK_CSS_JUSTIFY_START;
-    if (!box) {
+    if (WUI_TK_BOX_UNLIKELY(!box)) {
         return out;
     }
     const wui_tk_css_style *style = &box->widget.style;
     const wui_tk_css_scale_ctx *scale = &box->widget.style_scale;
-    if ((style->has_flags & WUI_TK_CSS_HAS_FLEX_DIRECTION) != 0u &&
-        out.direction != WUI_TK_BOX_STACK) {
-        out.direction = (style->flex_direction == WUI_TK_CSS_FLEX_COLUMN)
-            ? (uint8_t)WUI_TK_BOX_COLUMN
-            : (uint8_t)WUI_TK_BOX_ROW;
+    uint32_t flags = style->has_flags;
+    if (WUI_TK_BOX_UNLIKELY((flags & (WUI_TK_CSS_HAS_FLEX_DIRECTION |
+                                      WUI_TK_CSS_HAS_ALIGN_ITEMS |
+                                      WUI_TK_CSS_HAS_JUSTIFY_CONTENT |
+                                      WUI_TK_CSS_HAS_FLEX_WRAP)) != 0u)) {
+        if ((flags & WUI_TK_CSS_HAS_FLEX_DIRECTION) != 0u &&
+            out.direction != WUI_TK_BOX_STACK) {
+            out.direction = (style->flex_direction == WUI_TK_CSS_FLEX_COLUMN)
+                ? (uint8_t)WUI_TK_BOX_COLUMN
+                : (uint8_t)WUI_TK_BOX_ROW;
+        }
+        if ((flags & WUI_TK_CSS_HAS_ALIGN_ITEMS) != 0u) {
+            out.align = style->align_items;
+        }
+        if ((flags & WUI_TK_CSS_HAS_JUSTIFY_CONTENT) != 0u) {
+            out.justify = style->justify_content;
+            out.has_justify = true;
+        }
+        if ((flags & WUI_TK_CSS_HAS_FLEX_WRAP) != 0u) {
+            out.wrap = style->flex_wrap;
+        }
     }
-    if ((style->has_flags & WUI_TK_CSS_HAS_ALIGN_ITEMS) != 0u) {
-        out.align = style->align_items;
+    float dpi = wui_tk_css_dpi_scale(scale->dpi_scale);
+    const wui_tk_css_box *pad = &style->padding;
+    uint32_t pad_units = pad->edges[0].unit | pad->edges[1].unit |
+                         pad->edges[2].unit | pad->edges[3].unit;
+    if (pad_units != 0u) {
+        if (WUI_TK_BOX_LIKELY(pad_units == WUI_TK_CSS_UNIT_PX)) {
+            out.padding.top = pad->edges[0].unit == WUI_TK_CSS_UNIT_PX
+                ? wui_tk_css_float_to_int(pad->edges[0].val * dpi, true) : 0;
+            out.padding.right = pad->edges[1].unit == WUI_TK_CSS_UNIT_PX
+                ? wui_tk_css_float_to_int(pad->edges[1].val * dpi, true) : 0;
+            out.padding.bottom = pad->edges[2].unit == WUI_TK_CSS_UNIT_PX
+                ? wui_tk_css_float_to_int(pad->edges[2].val * dpi, true) : 0;
+            out.padding.left = pad->edges[3].unit == WUI_TK_CSS_UNIT_PX
+                ? wui_tk_css_float_to_int(pad->edges[3].val * dpi, true) : 0;
+        } else {
+            box_params_resolve_padding_slow(style, basis, scale, &out);
+        }
     }
-    if ((style->has_flags & WUI_TK_CSS_HAS_JUSTIFY_CONTENT) != 0u) {
-        out.justify = style->justify_content;
-        out.has_justify = true;
+    if (WUI_TK_BOX_UNLIKELY((flags & WUI_TK_CSS_HAS_BORDER_COLOR) != 0u)) {
+        box_params_add_border_slow(style, scale, &out);
     }
-    if ((style->has_flags & WUI_TK_CSS_HAS_FLEX_WRAP) != 0u) {
-        out.wrap = style->flex_wrap;
+    uint32_t gap_unit = style->gap.unit;
+    if (gap_unit == WUI_TK_CSS_UNIT_PX) {
+        out.gap = wui_tk_css_float_to_int(style->gap.val * dpi, true);
+    } else if (WUI_TK_BOX_UNLIKELY(gap_unit != WUI_TK_CSS_UNIT_AUTO)) {
+        out.gap = box_params_resolve_gap_slow(style, basis, scale, out.direction);
     }
-    out.padding = wui_tk_css_resolve_insets(style->padding, basis, scale, true);
-    wui_tk_insets2i border = wui_tk_css_border_insets(style, scale);
-    out.padding.top = wui_tk_sat_i32((int64_t)out.padding.top + border.top);
-    out.padding.right = wui_tk_sat_i32((int64_t)out.padding.right + border.right);
-    out.padding.bottom = wui_tk_sat_i32((int64_t)out.padding.bottom + border.bottom);
-    out.padding.left = wui_tk_sat_i32((int64_t)out.padding.left + border.left);
-    float main_basis = (float)(out.direction == WUI_TK_BOX_COLUMN ? basis.y : basis.x);
-    out.gap = wui_tk_css_resolve_int(style->gap, main_basis, 0.0f, scale, true);
     return out;
 }
 

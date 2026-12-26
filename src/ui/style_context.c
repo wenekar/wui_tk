@@ -135,17 +135,31 @@ const wui_tk_css_sheet *wui_tk_style_context_sheet(const wui_tk_style_context *c
     return (context && context->sheet) ? context->sheet : wui_tk_css_default_sheet();
 }
 
+static inline size_t style_cstr_len(const char *s) {
+    if (!s) {
+        return 0u;
+    }
+    for (size_t i = 0u; i < 24u; i++) {
+        if (s[i] == '\0') {
+            return i;
+        }
+    }
+    return 24u + strlen(s + 24u);
+}
+
 wui_tk_css_style wui_tk_style_context_style(
     const wui_tk_style_context *context,
     const char *class_name,
     unsigned pseudo_flags) {
-    wui_tk_css_style style = { 0 };
-    wui_tk_css_style_resolve(
+    wui_tk_css_style style;
+    wui_tk_css_element el = { 0 };
+    el.class_name = wui_tk_str_from(class_name, style_cstr_len(class_name));
+    wui_tk_css_style_resolve_node(
         wui_tk_style_context_sheet(context),
-        wui_tk_cstr(class_name),
-        wui_tk_str_from(NULL, 0u),
-        wui_tk_str_from(NULL, 0u),
+        &el,
         (uint32_t)pseudo_flags,
+        NULL,
+        0u,
         &style);
     return style;
 }
@@ -508,7 +522,7 @@ wui_tk_css_style wui_tk_widget_part_style(
     const wui_tk_widget *widget,
     const char *class_name,
     unsigned pseudo_flags) {
-    wui_tk_css_style style = { 0 };
+    wui_tk_css_style style;
     resolve_part_style(widget, class_name, pseudo_flags, &style);
     return style;
 }
@@ -693,9 +707,11 @@ wui_tk_css_style wui_tk_widget_part(
     if (cached) {
         return *cached;
     }
-    wui_tk_css_style out = { 0 };
+    wui_tk_css_style out;
     if (widget) {
         resolve_part_style(widget, wui_tk_part_name(part), pseudo_flags, &out);
+    } else {
+        memset(&out, 0, sizeof(out));
     }
     return out;
 }

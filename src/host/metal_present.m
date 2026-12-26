@@ -11,12 +11,44 @@
 #include "wui_tk/host_spi.h"
 #include "wui_tk/types.h"
 
+struct metal_pending_present {
+    struct metal_pending_present *prev;
+    struct metal_pending_present *next;
+    uint64_t token;
+    uint32_t refresh_ns;
+    bool linked;
+};
+
 struct wui_tk_host_metal_observer_box {
     pthread_mutex_t lock;
     _Atomic unsigned refs;
     bool active;
     wui_tk_host_observer observer;
+    struct metal_pending_present *pending_head;
+    struct metal_pending_present *pending_tail;
 };
+
+static void pending_unlink_locked(
+    wui_tk_host_metal_observer_box *box,
+    struct metal_pending_present *node)
+{
+    if (!node->linked) {
+        return;
+    }
+    if (node->prev) {
+        node->prev->next = node->next;
+    } else {
+        box->pending_head = node->next;
+    }
+    if (node->next) {
+        node->next->prev = node->prev;
+    } else {
+        box->pending_tail = node->prev;
+    }
+    node->prev = NULL;
+    node->next = NULL;
+    node->linked = false;
+}
 
 static void observer_box_unref(wui_tk_host_metal_observer_box *box)
 {
@@ -51,9 +83,27 @@ void wui_tk_host_metal_observer_detach(wui_tk_host_metal_observer_box *box)
     if (!box) {
         return;
     }
-    /* Synchronize with display-thread presented handlers so caller userdata can
-     * be released as soon as the window closes. */
+    /* Synchronize with display-thread presented handlers, flush any pending tracked
+     * frames as WUI_TK_HOST_PRESENT_UNTRACKED, and clear the observer so the caller
+     * can release observer->userdata as soon as the window closes. */
     pthread_mutex_lock(&box->lock);
+    while (box->pending_head) {
+        struct metal_pending_present *node = box->pending_head;
+        uint64_t token = node->token;
+        uint32_t refresh_ns = node->refresh_ns;
+        pending_unlink_locked(box, node);
+        if (box->active && box->observer.on_presented) {
+            wui_tk_host_presentation info = {
+                .token = token,
+                .presented_ns = 0u,
+                .received_ns = wui_tk_time_now_ns(),
+                .refresh_ns = refresh_ns,
+                .flags = WUI_TK_HOST_PRESENT_UNTRACKED,
+                .discarded = true,
+            };
+            box->observer.on_presented(box->observer.userdata, &info);
+        }
+    }
     box->active = false;
     box->observer = (wui_tk_host_observer){0};
     pthread_mutex_unlock(&box->lock);
@@ -61,6 +111,25 @@ void wui_tk_host_metal_observer_detach(wui_tk_host_metal_observer_box *box)
 }
 
 #ifdef WUI_TK_ENABLE_CELL_GRID
+
+static void pending_link_locked(
+    wui_tk_host_metal_observer_box *box,
+    struct metal_pending_present *node,
+    uint64_t token,
+    uint32_t refresh_ns)
+{
+    node->token = token;
+    node->refresh_ns = refresh_ns;
+    node->prev = box->pending_tail;
+    node->next = NULL;
+    node->linked = true;
+    if (box->pending_tail) {
+        box->pending_tail->next = node;
+    } else {
+        box->pending_head = node;
+    }
+    box->pending_tail = node;
+}
 
 static wui_tk_host_metal_observer_box *observer_box_ref(
     wui_tk_host_metal_observer_box *box)
@@ -71,40 +140,81 @@ static wui_tk_host_metal_observer_box *observer_box_ref(
     return box;
 }
 
-static uint64_t observer_box_begin_present(wui_tk_host_metal_observer_box *box)
+static bool observer_box_begin_present(
+    wui_tk_host_metal_observer_box *box,
+    uint64_t *out_token)
 {
     if (!box) {
-        return 0u;
+        return false;
     }
     pthread_mutex_lock(&box->lock);
-    uint64_t (*fn)(void *) = box->active ? box->observer.begin_present : NULL;
+    bool active = box->active;
+    uint64_t (*fn)(void *) = active ? box->observer.begin_present : NULL;
     void *ud = box->observer.userdata;
     pthread_mutex_unlock(&box->lock);
-    return fn ? fn(ud) : 0u;
+    if (!active) {
+        return false;
+    }
+    *out_token = fn ? fn(ud) : 0u;
+    return true;
 }
 
-static void observer_box_on_presented(
+static void observer_box_report_pending(
     wui_tk_host_metal_observer_box *box,
+    struct metal_pending_present *node,
     const wui_tk_host_presentation *info)
 {
-    if (!box || !info) {
+    if (!box || !node || !info) {
         return;
     }
     pthread_mutex_lock(&box->lock);
-    if (box->active && box->observer.on_presented) {
-        box->observer.on_presented(box->observer.userdata, info);
+    if (node->linked) {
+        pending_unlink_locked(box, node);
+        if (box->active && box->observer.on_presented) {
+            box->observer.on_presented(box->observer.userdata, info);
+        }
+    }
+    pthread_mutex_unlock(&box->lock);
+}
+
+static void observer_box_report_untracked(
+    wui_tk_host_metal_observer_box *box,
+    struct metal_pending_present *node)
+{
+    if (!box || !node) {
+        return;
+    }
+    pthread_mutex_lock(&box->lock);
+    if (node->linked) {
+        uint64_t token = node->token;
+        uint32_t refresh_ns = node->refresh_ns;
+        pending_unlink_locked(box, node);
+        if (box->active && box->observer.on_presented) {
+            wui_tk_host_presentation info = {
+                .token = token,
+                .presented_ns = 0u,
+                .received_ns = wui_tk_time_now_ns(),
+                .refresh_ns = refresh_ns,
+                .flags = WUI_TK_HOST_PRESENT_UNTRACKED,
+                .discarded = true,
+            };
+            box->observer.on_presented(box->observer.userdata, &info);
+        }
     }
     pthread_mutex_unlock(&box->lock);
 }
 
 /* Retains one observer-box reference for the lifetime of a Metal presented
- * handler block so late display callbacks never touch freed window state. */
+ * handler block so late display callbacks never touch freed window state.
+ * Embeds the pending-list node for that tracked frame. */
 @interface WuiTkAppMetalObserverRef : NSObject
 {
     wui_tk_host_metal_observer_box *box;
+    struct metal_pending_present pending;
 }
 - (instancetype)initWithBox:(wui_tk_host_metal_observer_box *)observerBox;
 - (wui_tk_host_metal_observer_box *)observerBox;
+- (struct metal_pending_present *)pendingNode;
 @end
 
 @implementation WuiTkAppMetalObserverRef
@@ -120,8 +230,16 @@ static void observer_box_on_presented(
 {
     return box;
 }
+- (struct metal_pending_present *)pendingNode
+{
+    return &pending;
+}
 - (void)dealloc
 {
+    /* Acquire box->lock before [super dealloc] frees self so detach() never reads a
+     * freed node, and report WUI_TK_HOST_PRESENT_UNTRACKED if Core Animation releases
+     * the drawable without running its presented handler. */
+    observer_box_report_untracked(box, &pending);
     observer_box_unref(box);
     [super dealloc];
 }
@@ -140,6 +258,7 @@ struct app_metal_acquire_state {
     uint32_t refresh_ns;
     wui_tk_host_metal_observer_box *observer;
     id<CAMetalDrawable> drawable;
+    WuiTkAppMetalObserverRef *pending_ref;
     wui_tk_gpu_target_desc target_desc;
 };
 
@@ -157,7 +276,7 @@ static inline uint64_t darwin_host_time_ns(double seconds, double offset_ns)
 }
 
 static void report_app_presented(
-    wui_tk_host_metal_observer_box *box,
+    WuiTkAppMetalObserverRef *ref,
     struct app_metal_present_report report,
     id<MTLDrawable> drawable)
 {
@@ -172,7 +291,7 @@ static void report_app_presented(
         .flags = report.flags,
         .discarded = presented_ns == 0u,
     };
-    observer_box_on_presented(box, &info);
+    observer_box_report_pending([ref observerBox], [ref pendingNode], &info);
 }
 
 static void *acquire_app_metal_drawable(void *ud)
@@ -216,15 +335,28 @@ static void *acquire_app_metal_drawable(void *ud)
                 [[WuiTkAppMetalObserverRef alloc] initWithBox:state->observer];
             if (ref) {
                 wui_tk_host_metal_observer_box *held = [ref observerBox];
-                struct app_metal_present_report report = {
-                    .token = observer_box_begin_present(held),
-                    .refresh_ns = state->refresh_ns,
-                    .flags = layer.displaySyncEnabled ? WUI_TK_HOST_PRESENT_VSYNC : 0u,
-                };
-                id<MTLDrawable> drawable = state->drawable;
-                [drawable addPresentedHandler:^(id<MTLDrawable> presented) {
-                    report_app_presented([ref observerBox], report, presented);
-                }];
+                uint64_t token = 0u;
+                if (observer_box_begin_present(held, &token)) {
+                    bool tracked = false;
+                    pthread_mutex_lock(&held->lock);
+                    if (held->active) {
+                        pending_link_locked(held, [ref pendingNode], token, state->refresh_ns);
+                        tracked = true;
+                    }
+                    pthread_mutex_unlock(&held->lock);
+                    if (tracked) {
+                        struct app_metal_present_report report = {
+                            .token = token,
+                            .refresh_ns = state->refresh_ns,
+                            .flags = layer.displaySyncEnabled ? WUI_TK_HOST_PRESENT_VSYNC : 0u,
+                        };
+                        id<MTLDrawable> drawable = state->drawable;
+                        [drawable addPresentedHandler:^(id<MTLDrawable> presented) {
+                            report_app_presented(ref, report, presented);
+                        }];
+                        state->pending_ref = [ref retain];
+                    }
+                }
                 [ref release];
             }
         }
@@ -266,6 +398,12 @@ wui_tk_grid_result wui_tk_host_metal_draw_grid(
             .acquire_ud = &state,
         };
         result = wui_tk_renderer_draw_grid(renderer, &fb, frame);
+        if (!result.presented && state.pending_ref) {
+            observer_box_report_untracked([state.pending_ref observerBox],
+                                          [state.pending_ref pendingNode]);
+        }
+        [state.pending_ref release];
+        state.pending_ref = nil;
         [state.drawable release];
         state.drawable = nil;
     }

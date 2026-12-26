@@ -2,8 +2,6 @@
 
 #include "wui_tk/damage.h"
 
-#include <string.h>
-
 static int64_t rect_area(wui_tk_rect2i r) {
     return (int64_t)r.width * (int64_t)r.height;
 }
@@ -12,7 +10,8 @@ void wui_tk_damage_reset(wui_tk_damage *damage) {
     if (!damage) {
         return;
     }
-    memset(damage, 0, sizeof(*damage));
+    damage->count = 0;
+    damage->flags = 0u;
 }
 
 void wui_tk_damage_add(wui_tk_damage *damage, wui_tk_rect2i rect) {

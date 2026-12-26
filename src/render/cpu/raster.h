@@ -42,8 +42,14 @@ struct wui_tk_raster_spill_list {
     size_t used, size;
 };
 
+#if defined(__aarch64__)
+#define WUI_TK_RASTER_WORKER_ALIGN 128
+#else
+#define WUI_TK_RASTER_WORKER_ALIGN 64
+#endif
+
 struct wui_tk_raster_worker {
-    _Alignas(64) wui_tk_pair_lut lut;
+    _Alignas(WUI_TK_RASTER_WORKER_ALIGN) wui_tk_pair_lut lut;
     struct wui_tk_cell_cache_worker *cache;
     struct wui_tk_subpx_ch_cache *subpx_ch;
     struct wui_tk_raster_spill_list spill;
@@ -51,8 +57,8 @@ struct wui_tk_raster_worker {
     size_t scratch_px;
 };
 
-WUI_TK_STATIC_ASSERT(sizeof(struct wui_tk_raster_worker) % 64 == 0,
-                     "wui_tk_raster_worker stride stays a multiple of 64 bytes");
+WUI_TK_STATIC_ASSERT(sizeof(struct wui_tk_raster_worker) % WUI_TK_RASTER_WORKER_ALIGN == 0,
+                     "wui_tk_raster_worker stride stays a multiple of cache-line alignment");
 
 bool wui_tk_raster_worker_init(
     struct wui_tk_raster_worker *w, struct wui_tk_cell_cache *cache);

@@ -136,6 +136,35 @@ static WUI_TK_NOINLINE void subpx_ch_fill_avx512(uint8_t out[256], unsigned fg_c
 }
 #endif
 
+#if defined(WUI_TK_KERNEL_NEON)
+static WUI_TK_NOINLINE void subpx_ch_fill_neon(uint8_t out[256], unsigned fg_c, unsigned bg_c) {
+    if (fg_c == bg_c) {
+        memset(out, (int)bg_c, 256u);
+        return;
+    }
+    uint32_t fg_l = wui_tk_srgb_to_linear[fg_c];
+    uint32_t bg_l = wui_tk_srgb_to_linear[bg_c];
+    int diff = (int)fg_l - (int)bg_l;
+    uint32_t adiff = (uint32_t)(diff > 0 ? diff : -diff);
+    bool far = adiff >= 66u;
+    uint32_t half = adiff >> 1;
+    uint64_t inv = far ? wui_tk_blend_inv_u40(adiff) : 0u;
+    static const uint32_t init_c[4] = { 0u, 1u, 2u, 3u };
+    uint32x4_t c = vld1q_u32(init_c);
+    uint32x4_t step = vdupq_n_u32(4u);
+    for (int base = 0; base < 256; base += 4, c = vaddq_u32(c, step)) {
+        uint32x4_t res = wui_tk_subpx_ch_4_neon(
+            fg_c, fg_l, bg_c, bg_l, diff, half, inv, far, c);
+        out[base] = (uint8_t)vgetq_lane_u32(res, 0);
+        out[base + 1] = (uint8_t)vgetq_lane_u32(res, 1);
+        out[base + 2] = (uint8_t)vgetq_lane_u32(res, 2);
+        out[base + 3] = (uint8_t)vgetq_lane_u32(res, 3);
+    }
+    out[0] = (uint8_t)bg_c;
+    out[255] = (uint8_t)fg_c;
+}
+#endif
+
 static inline void subpx_ch_fill(int isa, uint8_t out[256], unsigned fg_c, unsigned bg_c) {
 #if defined(WUI_TK_KERNEL_X86)
     if (isa == WUI_TK_ISA_AVX512) {
@@ -144,6 +173,11 @@ static inline void subpx_ch_fill(int isa, uint8_t out[256], unsigned fg_c, unsig
     }
     if (isa == WUI_TK_ISA_AVX2) {
         subpx_ch_fill_avx2(out, fg_c, bg_c);
+        return;
+    }
+#elif defined(WUI_TK_KERNEL_NEON)
+    if (isa == WUI_TK_ISA_NEON) {
+        subpx_ch_fill_neon(out, fg_c, bg_c);
         return;
     }
 #endif
@@ -265,6 +299,9 @@ struct row_ctx {
     uint32_t l0_fg, l0_bg;
     uint32_t margin;
     uint32_t cursor;
+    const uint32_t *batch_ptrs[8];
+    int batch_x0;
+    int batch_k;
 
     _Alignas(64) uint8_t tmp[3 * COV_CHUNK];
     bool double_w;
@@ -434,6 +471,59 @@ static inline void run_fill_short_avx512(
 }
 #endif
 
+#if defined(WUI_TK_KERNEL_NEON)
+static inline void run_fill_short_neon(
+    uint32_t *p, size_t stride, int n, int ch, uint32_t bg) {
+    if (n < 4) {
+        run_fill_short_scalar(p, stride, n, ch, bg);
+        return;
+    }
+    uint32x4_t v = vdupq_n_u32(bg);
+    if (n == 8) {
+        for (int y = 0; y < ch; y++, p += stride) {
+            vst1q_u32(p, v);
+            vst1q_u32(p + 4, v);
+        }
+        return;
+    }
+    if (n == 16) {
+        for (int y = 0; y < ch; y++, p += stride) {
+            vst1q_u32(p, v);
+            vst1q_u32(p + 4, v);
+            vst1q_u32(p + 8, v);
+            vst1q_u32(p + 12, v);
+        }
+        return;
+    }
+    if (n > 12) {
+        int tail = n - 4;
+        for (int y = 0; y < ch; y++, p += stride) {
+            vst1q_u32(p, v);
+            vst1q_u32(p + 4, v);
+            vst1q_u32(p + 8, v);
+            vst1q_u32(p + tail, v);
+        }
+        return;
+    }
+    if (n > 8) {
+        int tail = n - 4;
+        for (int y = 0; y < ch; y++, p += stride) {
+            vst1q_u32(p, v);
+            vst1q_u32(p + 4, v);
+            vst1q_u32(p + tail, v);
+        }
+        return;
+    }
+    int tail = n - 4;
+    for (int y = 0; y < ch; y++, p += stride) {
+        vst1q_u32(p, v);
+        if (tail) {
+            vst1q_u32(p + tail, v);
+        }
+    }
+}
+#endif
+
 static inline WUI_TK_ALWAYS_INLINE void run_fill_short(
     int isa, uint32_t *p, size_t stride, int n, int ch, uint32_t bg) {
 #if defined(WUI_TK_KERNEL_X86)
@@ -443,6 +533,11 @@ static inline WUI_TK_ALWAYS_INLINE void run_fill_short(
     }
     if (isa == WUI_TK_ISA_AVX2) {
         run_fill_short_avx2(p, stride, n, ch, bg);
+        return;
+    }
+#elif defined(WUI_TK_KERNEL_NEON)
+    if (isa == WUI_TK_ISA_NEON) {
+        run_fill_short_neon(p, stride, n, ch, bg);
         return;
     }
 #endif
@@ -601,6 +696,144 @@ static inline void tile_blit_batch_9_16_avx2(
 }
 #endif
 
+#if defined(WUI_TK_KERNEL_NEON)
+static inline void tile_blit_batch_8_neon(
+    uint32_t *dst, size_t ds, const uint32_t *const *ptrs, int k, int ch) {
+    if (k == 8) {
+        const uint32_t *p0 = ptrs[0];
+        const uint32_t *p1 = ptrs[1];
+        const uint32_t *p2 = ptrs[2];
+        const uint32_t *p3 = ptrs[3];
+        const uint32_t *p4 = ptrs[4];
+        const uint32_t *p5 = ptrs[5];
+        const uint32_t *p6 = ptrs[6];
+        const uint32_t *p7 = ptrs[7];
+        for (int y = 0; y < ch; y++, dst += ds) {
+            size_t off = (size_t)y * 8u;
+            uint32x4_t a0 = vld1q_u32(p0 + off), b0 = vld1q_u32(p0 + off + 4);
+            uint32x4_t a1 = vld1q_u32(p1 + off), b1 = vld1q_u32(p1 + off + 4);
+            vst1q_u32(dst, a0);      vst1q_u32(dst + 4, b0);
+            vst1q_u32(dst + 8, a1);  vst1q_u32(dst + 12, b1);
+            uint32x4_t a2 = vld1q_u32(p2 + off), b2 = vld1q_u32(p2 + off + 4);
+            uint32x4_t a3 = vld1q_u32(p3 + off), b3 = vld1q_u32(p3 + off + 4);
+            vst1q_u32(dst + 16, a2); vst1q_u32(dst + 20, b2);
+            vst1q_u32(dst + 24, a3); vst1q_u32(dst + 28, b3);
+            uint32x4_t a4 = vld1q_u32(p4 + off), b4 = vld1q_u32(p4 + off + 4);
+            uint32x4_t a5 = vld1q_u32(p5 + off), b5 = vld1q_u32(p5 + off + 4);
+            vst1q_u32(dst + 32, a4); vst1q_u32(dst + 36, b4);
+            vst1q_u32(dst + 40, a5); vst1q_u32(dst + 44, b5);
+            uint32x4_t a6 = vld1q_u32(p6 + off), b6 = vld1q_u32(p6 + off + 4);
+            uint32x4_t a7 = vld1q_u32(p7 + off), b7 = vld1q_u32(p7 + off + 4);
+            vst1q_u32(dst + 48, a6); vst1q_u32(dst + 52, b6);
+            vst1q_u32(dst + 56, a7); vst1q_u32(dst + 60, b7);
+        }
+        return;
+    }
+    for (int y = 0; y < ch; y++, dst += ds) {
+        size_t off = (size_t)y * 8u;
+        for (int j = 0; j < k; j++) {
+            const uint32_t *s = ptrs[j] + off;
+            uint32x4_t a = vld1q_u32(s);
+            uint32x4_t b = vld1q_u32(s + 4);
+            vst1q_u32(dst + j * 8, a);
+            vst1q_u32(dst + j * 8 + 4, b);
+        }
+    }
+}
+
+static inline void tile_blit_batch_9_16_neon(
+    uint32_t *dst, size_t ds, const uint32_t *const *ptrs, int k, int cw, int ch) {
+    if (cw == 16) {
+        if (k == 8) {
+            const uint32_t *p0 = ptrs[0], *p1 = ptrs[1], *p2 = ptrs[2], *p3 = ptrs[3];
+            const uint32_t *p4 = ptrs[4], *p5 = ptrs[5], *p6 = ptrs[6], *p7 = ptrs[7];
+            for (int y = 0; y < ch; y++, dst += ds) {
+                size_t off = (size_t)y * 16u;
+                const uint32_t *sp[8] = {
+                    p0 + off, p1 + off, p2 + off, p3 + off,
+                    p4 + off, p5 + off, p6 + off, p7 + off
+                };
+                for (int j = 0; j < 8; j++) {
+                    const uint32_t *s = sp[j];
+                    uint32_t *d = dst + j * 16;
+                    vst1q_u32(d, vld1q_u32(s));
+                    vst1q_u32(d + 4, vld1q_u32(s + 4));
+                    vst1q_u32(d + 8, vld1q_u32(s + 8));
+                    vst1q_u32(d + 12, vld1q_u32(s + 12));
+                }
+            }
+            return;
+        }
+        for (int y = 0; y < ch; y++, dst += ds) {
+            size_t off = (size_t)y * 16u;
+            for (int j = 0; j < k; j++) {
+                const uint32_t *s = ptrs[j] + off;
+                uint32_t *d = dst + j * 16;
+                vst1q_u32(d, vld1q_u32(s));
+                vst1q_u32(d + 4, vld1q_u32(s + 4));
+                vst1q_u32(d + 8, vld1q_u32(s + 8));
+                vst1q_u32(d + 12, vld1q_u32(s + 12));
+            }
+        }
+        return;
+    }
+    int tail = cw - 4;
+    if (cw <= 12) {
+        if (k == 8) {
+            const uint32_t *p0 = ptrs[0], *p1 = ptrs[1], *p2 = ptrs[2], *p3 = ptrs[3];
+            const uint32_t *p4 = ptrs[4], *p5 = ptrs[5], *p6 = ptrs[6], *p7 = ptrs[7];
+            for (int y = 0; y < ch; y++, dst += ds) {
+                size_t off = (size_t)y * (size_t)cw;
+                const uint32_t *sp[8] = {
+                    p0 + off, p1 + off, p2 + off, p3 + off,
+                    p4 + off, p5 + off, p6 + off, p7 + off
+                };
+                uint32_t *d = dst;
+                for (int j = 0; j < 8; j++, d += cw) {
+                    const uint32_t *s = sp[j];
+                    uint32x4_t a = vld1q_u32(s);
+                    uint32x4_t b = vld1q_u32(s + 4);
+                    uint32x4_t c = vld1q_u32(s + tail);
+                    vst1q_u32(d, a);
+                    vst1q_u32(d + 4, b);
+                    vst1q_u32(d + tail, c);
+                }
+            }
+            return;
+        }
+        for (int y = 0; y < ch; y++, dst += ds) {
+            size_t off = (size_t)y * (size_t)cw;
+            uint32_t *d = dst;
+            for (int j = 0; j < k; j++, d += cw) {
+                const uint32_t *s = ptrs[j] + off;
+                uint32x4_t a = vld1q_u32(s);
+                uint32x4_t b = vld1q_u32(s + 4);
+                uint32x4_t c = vld1q_u32(s + tail);
+                vst1q_u32(d, a);
+                vst1q_u32(d + 4, b);
+                vst1q_u32(d + tail, c);
+            }
+        }
+        return;
+    }
+    for (int y = 0; y < ch; y++, dst += ds) {
+        size_t off = (size_t)y * (size_t)cw;
+        uint32_t *d = dst;
+        for (int j = 0; j < k; j++, d += cw) {
+            const uint32_t *s = ptrs[j] + off;
+            uint32x4_t a = vld1q_u32(s);
+            uint32x4_t b = vld1q_u32(s + 4);
+            uint32x4_t c = vld1q_u32(s + 8);
+            uint32x4_t e = vld1q_u32(s + tail);
+            vst1q_u32(d, a);
+            vst1q_u32(d + 4, b);
+            vst1q_u32(d + 8, c);
+            vst1q_u32(d + tail, e);
+        }
+    }
+}
+#endif
+
 static inline WUI_TK_ALWAYS_INLINE void tile_blit_batch_8(
     int isa, uint32_t *dst, size_t ds, const uint32_t *const *ptrs, int k, int ch) {
 #if defined(WUI_TK_KERNEL_X86)
@@ -610,6 +843,11 @@ static inline WUI_TK_ALWAYS_INLINE void tile_blit_batch_8(
     }
     if (isa == WUI_TK_ISA_AVX2) {
         tile_blit_batch_8_avx2(dst, ds, ptrs, k, ch);
+        return;
+    }
+#elif defined(WUI_TK_KERNEL_NEON)
+    if (isa == WUI_TK_ISA_NEON) {
+        tile_blit_batch_8_neon(dst, ds, ptrs, k, ch);
         return;
     }
 #endif
@@ -631,6 +869,11 @@ static inline WUI_TK_ALWAYS_INLINE void tile_blit_batch_9_16(
     }
     if (isa == WUI_TK_ISA_AVX2) {
         tile_blit_batch_9_16_avx2(dst, ds, ptrs, k, cw, ch);
+        return;
+    }
+#elif defined(WUI_TK_KERNEL_NEON)
+    if (isa == WUI_TK_ISA_NEON) {
+        tile_blit_batch_9_16_neon(dst, ds, ptrs, k, cw, ch);
         return;
     }
 #endif
@@ -656,8 +899,15 @@ static inline WUI_TK_ALWAYS_INLINE void tile_blit_batch_gen(
             uint32_t *d = dst;
             for (int j = 0; j < k; j++, d += cw) {
                 const uint32_t *s = ptrs[j] + off;
+#if defined(WUI_TK_KERNEL_NEON)
+                uint32x4_t a = vld1q_u32(s);
+                uint32x4_t b = vld1q_u32(s + tail);
+                vst1q_u32(d, a);
+                vst1q_u32(d + tail, b);
+#else
                 memcpy(d, s, 16);
                 memcpy(d + tail, s + tail, 16);
+#endif
             }
         }
         return;
@@ -670,6 +920,42 @@ static inline WUI_TK_ALWAYS_INLINE void tile_blit_batch_gen(
             memcpy(d, ptrs[j] + off, row_bytes);
         }
     }
+}
+
+static inline WUI_TK_ALWAYS_INLINE void batch_flush(int isa, struct row_ctx *c) {
+    int k = c->batch_k;
+    if (!k) {
+        return;
+    }
+    c->batch_k = 0;
+    uint32_t *dst = c->row + c->batch_x0;
+    int cw = c->cw, ch = c->ch;
+    if (k == 1) {
+        tile_blit(isa, dst, c->stride, c->batch_ptrs[0], cw, ch);
+    } else if (cw == 8) {
+        tile_blit_batch_8(isa, dst, c->stride, c->batch_ptrs, k, ch);
+    } else if (cw > 8 && cw <= 16) {
+        tile_blit_batch_9_16(isa, dst, c->stride, c->batch_ptrs, k, cw, ch);
+    } else {
+        tile_blit_batch_gen(dst, c->stride, c->batch_ptrs, k, cw, ch);
+    }
+}
+
+static inline WUI_TK_ALWAYS_INLINE void batch_add(
+    int isa, struct row_ctx *c, int sx0, const uint32_t *tile) {
+    if (c->batch_k > 0 && c->batch_x0 + c->batch_k * c->cw == sx0) {
+        c->batch_ptrs[c->batch_k++] = tile;
+        if (c->batch_k == 8) {
+            batch_flush(isa, c);
+        }
+        return;
+    }
+    if (c->batch_k > 0) {
+        batch_flush(isa, c);
+    }
+    c->batch_x0 = sx0;
+    c->batch_ptrs[0] = tile;
+    c->batch_k = 1;
 }
 
 static inline WUI_TK_ALWAYS_INLINE void put_tile_w(
@@ -813,7 +1099,70 @@ static inline WUI_TK_ALWAYS_INLINE void compose_single(
                     : wui_tk_pair_lut_alpha(&c->w->lut, fg, bg, faint);
                 if (lut) {
                     for (int y = ink->y0; y < ink->y1; y++, d += ds) {
-                        wui_tk_kernel_compose_alpha_lut(isa, d, g->alpha[y] + lo, n, lut);
+                        const uint8_t *cov = g->alpha[y] + lo;
+#if defined(WUI_TK_KERNEL_NEON)
+                        if (isa == WUI_TK_ISA_NEON) {
+                            /* dst already holds bg == lut[0], so all-zero coverage words skip writes. */
+                            int i = 0;
+                            for (; i + 8 <= n; i += 8) {
+                                uint64_t w64;
+                                memcpy(&w64, cov + i, 8);
+                                if (!w64) {
+                                    continue;
+                                }
+                                uint32_t p0[4] = {
+                                    lut[w64 & 255u],
+                                    lut[(w64 >> 8) & 255u],
+                                    lut[(w64 >> 16) & 255u],
+                                    lut[(w64 >> 24) & 255u],
+                                };
+                                uint32_t p1[4] = {
+                                    lut[(w64 >> 32) & 255u],
+                                    lut[(w64 >> 40) & 255u],
+                                    lut[(w64 >> 48) & 255u],
+                                    lut[w64 >> 56],
+                                };
+                                vst1q_u32(d + i, vld1q_u32(p0));
+                                vst1q_u32(d + i + 4, vld1q_u32(p1));
+                            }
+                            for (; i + 4 <= n; i += 4) {
+                                uint32_t w32;
+                                memcpy(&w32, cov + i, 4);
+                                if (!w32) {
+                                    continue;
+                                }
+                                uint32_t p[4] = {
+                                    lut[w32 & 255u],
+                                    lut[(w32 >> 8) & 255u],
+                                    lut[(w32 >> 16) & 255u],
+                                    lut[w32 >> 24],
+                                };
+                                vst1q_u32(d + i, vld1q_u32(p));
+                            }
+                            for (; i < n; i++) {
+                                d[i] = lut[cov[i]];
+                            }
+                        } else
+#endif
+                        {
+                            wui_tk_kernel_compose_alpha_lut(isa, d, cov, n, lut);
+                        }
+                    }
+                } else if (!preserve) {
+                    wui_tk_srgb_ensure_luts();
+                    struct wui_tk_blend_pair_ctx pctx;
+                    wui_tk_blend_pair_init(&pctx, fg, bg);
+#if defined(WUI_TK_KERNEL_NEON)
+                    if (isa == WUI_TK_ISA_NEON) {
+                        for (int y = ink->y0; y < ink->y1; y++, d += ds) {
+                            wui_tk_blend_const_bg_neon(d, g->alpha[y] + lo, n, &pctx, faint);
+                        }
+                    } else
+#endif
+                    {
+                        for (int y = ink->y0; y < ink->y1; y++, d += ds) {
+                            wui_tk_blend_const_bg_scalar(d, g->alpha[y] + lo, n, &pctx, faint);
+                        }
                     }
                 } else {
                     for (int y = ink->y0; y < ink->y1; y++, d += ds) {
@@ -907,6 +1256,12 @@ static inline WUI_TK_ALWAYS_INLINE void compose_double_w_body(
             const uint32_t *lut = (!preserve && ink->kind == KIND_ALPHA)
                 ? wui_tk_pair_lut_alpha(&c->w->lut, fg, bg, faint)
                 : NULL;
+            struct wui_tk_blend_pair_ctx pctx;
+            bool use_const_bg = !preserve && !lut && ink->kind == KIND_ALPHA;
+            if (use_const_bg) {
+                wui_tk_srgb_ensure_luts();
+                wui_tk_blend_pair_init(&pctx, fg, bg);
+            }
             const uint8_t *tr = NULL, *tg = NULL, *tb = NULL;
             bool have_subpx_ch = (!preserve && ink->kind == KIND_SUBPX) &&
                                  subpx_ch_resolve(isa, c->w, fg, bg, &tr, &tg, &tb);
@@ -929,6 +1284,15 @@ static inline WUI_TK_ALWAYS_INLINE void compose_double_w_body(
                     }
                     if (lut) {
                         wui_tk_kernel_compose_alpha_lut(isa, row_dst, a_exp, 2 * m, lut);
+                    } else if (use_const_bg) {
+#if defined(WUI_TK_KERNEL_NEON)
+                        if (isa == WUI_TK_ISA_NEON) {
+                            wui_tk_blend_const_bg_neon(row_dst, a_exp, 2 * m, &pctx, faint);
+                        } else
+#endif
+                        {
+                            wui_tk_blend_const_bg_scalar(row_dst, a_exp, 2 * m, &pctx, faint);
+                        }
                     } else {
                         blend_alpha_cov(isa, c->tmp, row_dst, a_exp, 2 * m, fg, faint);
                     }
@@ -1210,12 +1574,58 @@ static inline WUI_TK_ALWAYS_INLINE void spill_blend(int isa, const struct row_ct
         int n = s->x1 - s->x0;
         const uint8_t *cov = l->cov + s->offset;
         uint32_t *d = c->row + (size_t)s->y0 * c->stride + s->x0;
+        if (s->kind == WUI_TK_RASTER_SPILL_ALPHA) {
+            /* Faint coverage was already scaled when copying into l->cov. */
+            const uint32_t *lut = NULL;
+            uint32_t lut_bg = 0u;
+            bool l0_probed = false;
+            struct wui_tk_blend_pair_ctx pctx;
+            bool have_pctx = false;
+            int fg_l = 0;
+            bool have_fg_l = false;
+            uint32_t fg = s->fg;
+            uint32_t l0_bg = c->l0_bg;
+            for (int y = s->y0; y < s->y1; y++, d += c->stride, cov += n) {
+                for (int j = 0; j < n; j++) {
+                    uint8_t a = cov[j];
+                    if (!a) {
+                        continue;
+                    }
+                    if (a == 255u) {
+                        d[j] = fg;
+                        continue;
+                    }
+                    uint32_t bg = d[j];
+                    if (lut && bg == lut_bg) {
+                        d[j] = lut[a];
+                        continue;
+                    }
+                    if (!l0_probed && bg == l0_bg) {
+                        l0_probed = true;
+                        const uint32_t *cand = wui_tk_pair_lut_alpha(&c->w->lut, fg, bg, false);
+                        if (cand) {
+                            lut = cand;
+                            lut_bg = bg;
+                            d[j] = cand[a];
+                            continue;
+                        }
+                    }
+                    if (!have_pctx || pctx.bg != bg) {
+                        if (!have_fg_l) {
+                            wui_tk_srgb_ensure_luts();
+                            fg_l = (int)wui_tk_blend_lum16_raw(fg);
+                            have_fg_l = true;
+                        }
+                        wui_tk_blend_pair_init_fg_lum(&pctx, fg, fg_l, bg);
+                        have_pctx = true;
+                    }
+                    d[j] = wui_tk_blend_pair_eval(&pctx, a);
+                }
+            }
+            continue;
+        }
         for (int y = s->y0; y < s->y1; y++, d += c->stride) {
             switch (s->kind) {
-            case WUI_TK_RASTER_SPILL_ALPHA:
-                wui_tk_kernel_blend_any(isa, d, cov, n, s->fg);
-                cov += n;
-                break;
             case WUI_TK_RASTER_SPILL_SUBPX:
                 wui_tk_kernel_blend_any_subpx(isa, d, cov, n, s->fg);
                 cov += (size_t)n * 3u;
@@ -1289,13 +1699,19 @@ static inline WUI_TK_ALWAYS_INLINE void cell_slow(
             (uint16_t)(fl & WUI_TK_CELL_PIXEL_MASK), (uint8_t)half);
         struct wui_tk_cell_tile t = wui_tk_cell_cache_find_hashed(c->klass, c->cache, &key, key_h);
         if (t.px) {
-            put_tile(isa, c, sx0, t.px);
+            if (sx0 >= c->x0 && sx0 + cw <= c->x1) {
+                batch_add(isa, c, sx0, t.px);
+            } else {
+                batch_flush(isa, c);
+                put_tile(isa, c, sx0, t.px);
+            }
             if (t.spill) {
                 cell_queue_spill_ref(c, sx0, cell, ref, half);
             }
             return;
         }
     }
+    batch_flush(isa, c);
 
     const wui_tk_glyph *g = blank ? NULL : wui_tk_grid_glyph_ref_get(ref);
     struct ink ink = glyph_ink(g, c->ch);
@@ -1353,6 +1769,7 @@ typedef void (*cell_slow_fn)(
 static inline WUI_TK_ALWAYS_INLINE void run_body(
     int isa, void *ctx, int32_t c0, int32_t c1, uint32_t bg, run_fill_fn fill) {
     struct row_ctx *c = (struct row_ctx *)ctx;
+    batch_flush(isa, c);
     run_add(isa, c, c0 * c->cell_w, c1 * c->cell_w, bg, fill);
 }
 
@@ -1402,6 +1819,7 @@ static inline WUI_TK_ALWAYS_INLINE int32_t text_body(
     if (c->double_w || !c->klass || fg != c->l0_fg || bg != c->l0_bg) {
         return -1;
     }
+    batch_flush(isa, c);
     run_flush(isa, c, fill);
     const int cw = c->cw, ch = c->ch;
     if (c0 * cw < c->x0) {
@@ -1467,6 +1885,7 @@ static inline WUI_TK_ALWAYS_INLINE int32_t span_body(
     if (c->double_w || !c->klass || fg != c->l0_fg || bg != c->l0_bg) {
         return -1;
     }
+    batch_flush(isa, c);
     run_flush(isa, c, fill);
     const int cw = c->cw, ch = c->ch;
     if (c0 * cw < c->x0) {
@@ -1497,6 +1916,7 @@ static inline WUI_TK_ALWAYS_INLINE void cell_body(
     const uint16_t fl = cell->flags;
     if ((fl & (WUI_TK_CELL_BLANK | WUI_TK_CELL_DECOR_MASK | WUI_TK_CELL_CURSOR_MASK)) ==
         WUI_TK_CELL_BLANK) {
+        batch_flush(isa, c);
         run_add(isa, c, sx0, sx0 + cell_w, cell->bg, fill);
         return;
     }
@@ -1514,8 +1934,7 @@ static inline WUI_TK_ALWAYS_INLINE void cell_body(
             raw = wui_tk_cell_l0_find_id_raw(c->l0, ref->id | WUI_TK_CELL_L0_HALF_BIT);
         }
         if (raw) {
-            tile_blit(isa, c->row + sx0, c->stride,
-                      (const uint32_t *)(raw & ~WUI_TK_CELL_L0_SPILL), c->cw, c->ch);
+            batch_add(isa, c, sx0, (const uint32_t *)(raw & ~WUI_TK_CELL_L0_SPILL));
             if (raw & WUI_TK_CELL_L0_SPILL) {
                 cell_queue_spill_ref(c, sx0, cell, ref, half);
             }
@@ -1621,8 +2040,10 @@ static inline WUI_TK_ALWAYS_INLINE int row_body(
     }
 
     if (c.width > c.area) {
+        batch_flush(isa, &c);
         run_add(isa, &c, c.area, c.width, c.margin, fill);
     }
+    batch_flush(isa, &c);
     run_flush(isa, &c, fill);
     spill_blend(isa, &c);
     return c.reach;

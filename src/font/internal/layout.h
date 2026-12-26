@@ -38,10 +38,19 @@ typedef struct wui_tk_font_layout {
     bool opaque;
     uint8_t reach_back;
     uint8_t reach_ahead;
+    bool ascii_links_valid;
     _Alignas(64) uint32_t ascii[128];
+    /* Nonzero when the ASCII code point has role INPUT or COMPLEX; kept compact
+     * for 16-wide SIMD lookup in shape_segment_impl(). */
+    _Alignas(64) uint8_t ascii_is_input[128];
     /* Interleaved ASCII pair and chain bitsets keep both lookups in a single
      * 32-byte entry and fit the ASCII table within 4 KiB of L1d. */
     _Alignas(64) wui_tk_layout_ascii_pair ascii_pairs[128];
+    /* Reach-closure boundary adjacency for pure-ASCII runs: bit (a, b) is set
+     * whenever any reachable GSUB/GPOS lookup (including ignore rules and
+     * cascaded substitutions) can span across the boundary between a and b. */
+    _Alignas(64) uint64_t ascii_links[128][2];
+    uint64_t pair_links[WUI_TK_LAYOUT_PAIR_CPS][WUI_TK_LAYOUT_PAIR_CPS / 64];
     uint64_t pairs[WUI_TK_LAYOUT_PAIR_CPS][WUI_TK_LAYOUT_PAIR_CPS / 64];
     uint64_t chain_pairs[WUI_TK_LAYOUT_PAIR_CPS][WUI_TK_LAYOUT_PAIR_CPS / 64];
 } wui_tk_font_layout;
@@ -57,7 +66,10 @@ void wui_tk_font_layout_free(wui_tk_font_layout *l);
 uint32_t wui_tk_font_layout_entry_slow(const wui_tk_font_layout *l, uint32_t cp);
 
 static inline void wui_tk_font_layout_pack_ascii(wui_tk_font_layout *l) {
+    const uint32_t input_thresh =
+        (uint32_t)WUI_TK_LAYOUT_INPUT << WUI_TK_LAYOUT_ROLE_SHIFT;
     for (unsigned a = 0u; a < 128u; a++) {
+        l->ascii_is_input[a] = l->ascii[a] >= input_thresh ? 1u : 0u;
         l->ascii_pairs[a].pair[0] = l->pairs[a][0];
         l->ascii_pairs[a].pair[1] = l->pairs[a][1];
         l->ascii_pairs[a].chain[0] = l->chain_pairs[a][0];
@@ -126,6 +138,16 @@ static inline bool wui_tk_font_layout_may_change(const wui_tk_font_layout *l,
         chain = link;
     }
     return false;
+}
+
+static inline bool wui_tk_font_layout_ascii_linked(const wui_tk_font_layout *l,
+                                                   uint32_t a, uint32_t b) {
+    return ((l->ascii_links[a][b >> 6] >> (b & 63u)) & 1u) != 0u;
+}
+
+static inline bool wui_tk_font_layout_pair_linked(const wui_tk_font_layout *l,
+                                                  uint32_t a, uint32_t b) {
+    return ((l->pair_links[a][b >> 6] >> (b & 63u)) & 1u) != 0u;
 }
 
 static inline enum wui_tk_layout_role wui_tk_font_layout_entry_role(uint32_t entry) {

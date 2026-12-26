@@ -241,9 +241,11 @@ size_t wui_tk_ui_text_fit(
             len = 0u;
         }
     } else if (font->grid.advance > 0 && max_w > 0) {
-        len = wui_tk_utf8_fit_cells(text, max_w / font->grid.advance);
-        width = wui_tk_sat_i32(
-            (int64_t)wui_tk_utf8_run_cells(wui_tk_str_from(text.data, len)) * font->grid.advance);
+        int32_t cells = 0;
+        len = wui_tk_utf8_fit_cells_ex(text, max_w / font->grid.advance, awidth ? &cells : NULL);
+        if (awidth) {
+            width = wui_tk_sat_i32((int64_t)cells * font->grid.advance);
+        }
     }
     if (awidth) {
         *awidth = width;

@@ -6,10 +6,10 @@
 #include <stdlib.h>
 #include <string.h>
 
-static unsigned pair_slot(uint32_t fg, uint32_t bg, bool faint) {
+static unsigned pair_set(uint32_t fg, uint32_t bg, bool faint) {
     uint64_t tag = ((uint64_t)fg << 32) | bg;
     tag ^= faint ? UINT64_C(0xA5A5A5A5DEADBEEF) : 0u;
-    return (unsigned)((tag * UINT64_C(0x9E3779B97F4A7C15)) >> 60) & (WUI_TK_PAIR_LUT_SLOTS - 1);
+    return (unsigned)((tag * UINT64_C(0x9E3779B97F4A7C15)) >> 59) & (WUI_TK_PAIR_LUT_SETS - 1u);
 }
 
 static bool tag_is(const struct wui_tk_pair_lut_tag *t, uint32_t fg, uint32_t bg, bool faint) {
@@ -24,65 +24,81 @@ static void faint_channel(uint32_t *t) {
 
 const uint32_t *wui_tk_pair_lut_alpha(
     struct wui_tk_pair_lut *c, uint32_t fg, uint32_t bg, bool faint) {
-    unsigned slot = pair_slot(fg, bg, faint);
-    struct wui_tk_pair_lut_tag *tag = &c->alpha_tags[slot];
-    uint32_t *lut = c->alpha[slot];
-    if (tag_is(tag, fg, bg, faint)) {
-        return lut;
+    unsigned set = pair_set(fg, bg, faint);
+    unsigned base = set * WUI_TK_PAIR_LUT_WAYS;
+    if (tag_is(&c->alpha_tags[base], fg, bg, faint)) {
+        return c->alpha[base];
     }
-    struct wui_tk_pair_lut_tag *pending = &c->alpha_pending[slot];
+    if (tag_is(&c->alpha_tags[base + 1u], fg, bg, faint)) {
+        return c->alpha[base + 1u];
+    }
+    struct wui_tk_pair_lut_tag *pending = &c->alpha_pending[set];
     if (!tag_is(pending, fg, bg, faint)) {
-        *pending = (struct wui_tk_pair_lut_tag){ .fg = fg, .bg = bg, .faint = faint, .used = true };
+        *pending = (struct wui_tk_pair_lut_tag){
+            .fg = fg, .bg = bg, .faint = faint, .used = true, .hits = 1u
+        };
         return NULL;
     }
-    wui_tk_srgb_ensure_luts();
-    int fg_l = (int)wui_tk_blend_lum16_raw(fg);
-    int bg_l = (int)wui_tk_blend_lum16_raw(bg);
-    int diff_l = fg_l - bg_l;
-    bool far = diff_l <= -66 || diff_l >= 66;
-    int fg_s = 0, bg_s = 0, s_bg_l = 0, s_diff = 0;
-    uint64_t inv = 0u;
-    if (far) {
-        fg_s = wui_tk_srgb_from_linear[fg_l];
-        bg_s = wui_tk_srgb_from_linear[bg_l];
-        s_bg_l = wui_tk_srgb_to_linear[bg_s];
-        s_diff = (int)wui_tk_srgb_to_linear[fg_s] - s_bg_l;
-        if (s_diff) {
-            uint32_t adiff = (uint32_t)(s_diff > 0 ? s_diff : -s_diff);
-            inv = wui_tk_blend_inv_u40(adiff);
-        } else {
-            far = false;
-        }
+    if (++pending->hits < WUI_TK_PAIR_LUT_PROMOTE_HITS) {
+        return NULL;
     }
-    uint32_t lfg_r = wui_tk_srgb_to_linear[(fg >> 16) & 0xFFu];
-    uint32_t lfg_g = wui_tk_srgb_to_linear[(fg >> 8) & 0xFFu];
-    uint32_t lfg_b = wui_tk_srgb_to_linear[fg & 0xFFu];
-    uint32_t lbg_r = wui_tk_srgb_to_linear[(bg >> 16) & 0xFFu];
-    uint32_t lbg_g = wui_tk_srgb_to_linear[(bg >> 8) & 0xFFu];
-    uint32_t lbg_b = wui_tk_srgb_to_linear[bg & 0xFFu];
-    uint32_t bg_a = bg >> 24;
-    unsigned limit = faint ? 128u : 254u;
-    lut[0] = bg;
-    for (unsigned i = 1u; i <= limit; i++) {
-        uint8_t a = far
-            ? wui_tk_srgb_coverage_inv(fg_s, bg_s, s_bg_l, s_diff, inv, (uint8_t)i)
-            : (uint8_t)i;
-        if (!a) {
-            lut[i] = bg;
-        } else if (a == 255u) {
-            lut[i] = fg;
-        } else {
-            uint32_t r = wui_tk_blend_channel_lin_raw(lfg_r, lbg_r, a);
-            uint32_t g = wui_tk_blend_channel_lin_raw(lfg_g, lbg_g, a);
-            uint32_t b = wui_tk_blend_channel_lin_raw(lfg_b, lbg_b, a);
-            uint32_t oa = wui_tk_blend_out_alpha(bg_a, a);
-            lut[i] = (oa << 24) | (r << 16) | (g << 8) | b;
-        }
-    }
-    if (faint) {
-        faint_channel(lut);
+    unsigned way;
+    if (!c->alpha_tags[base].used) {
+        way = 0u;
+    } else if (!c->alpha_tags[base + 1u].used) {
+        way = 1u;
     } else {
-        lut[255] = fg;
+        way = c->alpha_next[set] & 1u;
+        c->alpha_next[set] = (uint8_t)(way ^ 1u);
+    }
+    unsigned slot = base + way;
+    struct wui_tk_pair_lut_tag *tag = &c->alpha_tags[slot];
+    uint32_t *lut = c->alpha[slot];
+    if (fg == bg && (bg >> 24) == 255u) {
+#if defined(__aarch64__)
+        uint32x4_t vbg = vdupq_n_u32(bg);
+        for (unsigned i = 0u; i < 256u; i += 16u) {
+            vst1q_u32(lut + i, vbg);
+            vst1q_u32(lut + i + 4u, vbg);
+            vst1q_u32(lut + i + 8u, vbg);
+            vst1q_u32(lut + i + 12u, vbg);
+        }
+#else
+        for (unsigned i = 0u; i < 256u; i++) {
+            lut[i] = bg;
+        }
+#endif
+    } else {
+        wui_tk_srgb_ensure_luts();
+        struct wui_tk_blend_pair_ctx ctx;
+        wui_tk_blend_pair_init(&ctx, fg, bg);
+#if defined(__aarch64__)
+        static const uint32_t init_a[4] = { 0u, 1u, 2u, 3u };
+        uint32x4_t a = vld1q_u32(init_a);
+        uint32x4_t step = vdupq_n_u32(4u);
+        if (faint) {
+            for (unsigned i = 0u; i < 128u; i += 4u, a = vaddq_u32(a, step)) {
+                wui_tk_blend_const_bg_4_neon(lut + i, a, &ctx);
+            }
+            lut[128] = wui_tk_blend_pair_eval(&ctx, 128u);
+            faint_channel(lut);
+        } else {
+            for (unsigned i = 0u; i < 256u; i += 4u, a = vaddq_u32(a, step)) {
+                wui_tk_blend_const_bg_4_neon(lut + i, a, &ctx);
+            }
+        }
+#else
+        unsigned limit = faint ? 128u : 254u;
+        lut[0] = bg;
+        for (unsigned i = 1u; i <= limit; i++) {
+            lut[i] = wui_tk_blend_pair_eval(&ctx, (uint8_t)i);
+        }
+        if (faint) {
+            faint_channel(lut);
+        } else {
+            lut[255] = fg;
+        }
+#endif
     }
     *tag = *pending;
     memset(pending, 0, sizeof(*pending));
@@ -97,17 +113,31 @@ const struct wui_tk_subpx_lut *wui_tk_pair_lut_subpx(
             return NULL;
         }
     }
-    unsigned slot = pair_slot(fg, bg, faint);
-    struct wui_tk_pair_lut_tag *tag = &c->subpx_tags[slot];
-    struct wui_tk_subpx_lut *lut = &c->subpx[slot];
-    if (tag_is(tag, fg, bg, faint)) {
-        return lut;
+    unsigned set = pair_set(fg, bg, faint);
+    unsigned base = set * WUI_TK_PAIR_LUT_WAYS;
+    if (tag_is(&c->subpx_tags[base], fg, bg, faint)) {
+        return &c->subpx[base];
     }
-    struct wui_tk_pair_lut_tag *pending = &c->subpx_pending[slot];
+    if (tag_is(&c->subpx_tags[base + 1u], fg, bg, faint)) {
+        return &c->subpx[base + 1u];
+    }
+    struct wui_tk_pair_lut_tag *pending = &c->subpx_pending[set];
     if (!tag_is(pending, fg, bg, faint)) {
         *pending = (struct wui_tk_pair_lut_tag){ .fg = fg, .bg = bg, .faint = faint, .used = true };
         return NULL;
     }
+    unsigned way;
+    if (!c->subpx_tags[base].used) {
+        way = 0u;
+    } else if (!c->subpx_tags[base + 1u].used) {
+        way = 1u;
+    } else {
+        way = c->subpx_next[set] & 1u;
+        c->subpx_next[set] = (uint8_t)(way ^ 1u);
+    }
+    unsigned slot = base + way;
+    struct wui_tk_pair_lut_tag *tag = &c->subpx_tags[slot];
+    struct wui_tk_subpx_lut *lut = &c->subpx[slot];
     wui_tk_srgb_ensure_luts();
     int limit = faint ? 128 : 255;
     wui_tk_blend_build_subpx_channel_range_raw(
@@ -134,4 +164,5 @@ void wui_tk_pair_lut_destroy(struct wui_tk_pair_lut *c) {
     c->subpx = NULL;
     memset(c->subpx_tags, 0, sizeof(c->subpx_tags));
     memset(c->subpx_pending, 0, sizeof(c->subpx_pending));
+    memset(c->subpx_next, 0, sizeof(c->subpx_next));
 }

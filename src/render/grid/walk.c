@@ -90,9 +90,7 @@ static inline bool l0_match(const struct walk *w, uint32_t fg, uint32_t bg) {
 
 static inline void read_slice(const wui_tk_grid_view *grid, wui_tk_font_session *fonts,
                               int32_t row, int32_t a, int32_t b, wui_tk_grid_cell *cells) {
-    /* A conforming adapter fills [a, b); zeroing only the requested slice keeps
-     * a short row harmless without touching unread columns. */
-    memset(cells + a, 0, (size_t)(b - a) * sizeof(*cells));
+    /* wui_tk_grid_ops.read_row guarantees every cell in [a, b) is written. */
     grid->ops->read_row(grid->source, fonts, row, a, b, cells + a);
 }
 

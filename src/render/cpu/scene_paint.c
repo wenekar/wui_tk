@@ -212,21 +212,65 @@ struct px_text_lut_cache {
     bool luts_failed;
 };
 
+static inline WUI_TK_ALWAYS_INLINE unsigned px_div255_round(unsigned x) {
+    unsigned u = x + 128u;
+    return (u + (u >> 8)) >> 8;
+}
+
 static inline bool px_uniform(const uint32_t *dst, int32_t n) {
+    if (n <= 1) {
+        return true;
+    }
     uint32_t c = dst[0];
+    if (n <= 8) {
+        uint64_t c64 = ((uint64_t)c << 32) | c;
+        uint64_t diff = 0u;
+        int32_t i = 0;
+        for (; i + 2 <= n; i += 2) {
+            uint64_t v;
+            memcpy(&v, dst + i, 8);
+            diff |= v ^ c64;
+        }
+        if (i < n) {
+            diff |= (uint32_t)(dst[i] ^ c);
+        }
+        return diff == 0u;
+    }
+#if defined(WUI_TK_KERNEL_NEON)
+    int32_t i = 0;
+    uint32x4_t ref = vdupq_n_u32(c);
+    for (; i + 16 <= n; i += 16) {
+        uint32x4_t d0 = vorrq_u32(
+            veorq_u32(vld1q_u32(dst + i), ref), veorq_u32(vld1q_u32(dst + i + 4), ref));
+        uint32x4_t d1 = vorrq_u32(
+            veorq_u32(vld1q_u32(dst + i + 8), ref), veorq_u32(vld1q_u32(dst + i + 12), ref));
+        if (vmaxvq_u32(vorrq_u32(d0, d1)) != 0u) {
+            return false;
+        }
+    }
+    for (; i + 4 <= n; i += 4) {
+        if (vmaxvq_u32(veorq_u32(vld1q_u32(dst + i), ref)) != 0u) {
+            return false;
+        }
+    }
+    for (; i < n; i++) {
+        if (dst[i] != c) {
+            return false;
+        }
+    }
+    return true;
+#else
     for (int32_t i = 1; i < n; i++) {
         if (dst[i] != c) {
             return false;
         }
     }
     return true;
+#endif
 }
 
-static inline const uint32_t *px_lut_lookup_alpha(
+static WUI_TK_NOINLINE const uint32_t *px_lut_lookup_alpha_slow(
     struct px_text_lut_cache *cache, uint32_t fg, uint32_t bg) {
-    if (cache->alpha_lut && cache->alpha_fg == fg && cache->alpha_bg == bg) {
-        return cache->alpha_lut;
-    }
     if (!cache->luts) {
         if (cache->luts_failed) {
             return NULL;
@@ -246,6 +290,80 @@ static inline const uint32_t *px_lut_lookup_alpha(
     return lut;
 }
 
+static inline WUI_TK_ALWAYS_INLINE const uint32_t *px_lut_lookup_alpha(
+    struct px_text_lut_cache *cache, uint32_t fg, uint32_t bg) {
+    if (WUI_TK_EXPECT(cache->alpha_lut && cache->alpha_fg == fg && cache->alpha_bg == bg, 1)) {
+        return cache->alpha_lut;
+    }
+    return px_lut_lookup_alpha_slow(cache, fg, bg);
+}
+
+static inline WUI_TK_ALWAYS_INLINE void px_compose_alpha_lut_inline(
+    const struct wui_tk_render_kernels *k, uint32_t *dst, const uint8_t *cov,
+    int32_t n, const uint32_t *lut) {
+    if (n <= 16) {
+        int32_t i = 0;
+        for (; i + 4 <= n; i += 4) {
+            uint32_t c;
+            memcpy(&c, cov + i, 4);
+            dst[i] = lut[c & 255u];
+            dst[i + 1] = lut[(c >> 8) & 255u];
+            dst[i + 2] = lut[(c >> 16) & 255u];
+            dst[i + 3] = lut[c >> 24];
+        }
+        for (; i < n; i++) {
+            dst[i] = lut[cov[i]];
+        }
+        return;
+    }
+#if defined(WUI_TK_KERNEL_NEON)
+    if (k->isa == WUI_TK_ISA_NEON) {
+        /* Callers ensure dst already holds bg == lut[0], so zero coverage words skip stores. */
+        int32_t i = 0;
+        for (; i + 8 <= n; i += 8) {
+            uint64_t c;
+            memcpy(&c, cov + i, 8);
+            if (!c) {
+                continue;
+            }
+            uint32_t p0[4] = {
+                lut[c & 255u],
+                lut[(c >> 8) & 255u],
+                lut[(c >> 16) & 255u],
+                lut[(c >> 24) & 255u],
+            };
+            uint32_t p1[4] = {
+                lut[(c >> 32) & 255u],
+                lut[(c >> 40) & 255u],
+                lut[(c >> 48) & 255u],
+                lut[c >> 56],
+            };
+            vst1q_u32(dst + i, vld1q_u32(p0));
+            vst1q_u32(dst + i + 4, vld1q_u32(p1));
+        }
+        for (; i + 4 <= n; i += 4) {
+            uint32_t c;
+            memcpy(&c, cov + i, 4);
+            if (!c) {
+                continue;
+            }
+            uint32_t p[4] = {
+                lut[c & 255u],
+                lut[(c >> 8) & 255u],
+                lut[(c >> 16) & 255u],
+                lut[c >> 24],
+            };
+            vst1q_u32(dst + i, vld1q_u32(p));
+        }
+        for (; i < n; i++) {
+            dst[i] = lut[cov[i]];
+        }
+        return;
+    }
+#endif
+    k->compose_alpha_lut(dst, cov, n, lut);
+}
+
 static inline void px_blend_alpha_span(
     const struct wui_tk_render_kernels *k, struct px_text_lut_cache *cache,
     uint32_t *dst, const uint8_t *cov, int32_t n, uint32_t fg) {
@@ -255,7 +373,7 @@ static inline void px_blend_alpha_span(
     if (px_uniform(dst, n)) {
         const uint32_t *lut = px_lut_lookup_alpha(cache, fg, dst[0]);
         if (lut) {
-            k->compose_alpha_lut(dst, cov, n, lut);
+            px_compose_alpha_lut_inline(k, dst, cov, n, lut);
             return;
         }
     }
@@ -1579,9 +1697,21 @@ static void paint_cpu_instance(
                 wui_tk_rect2i_make(rx0, ry0, rx1 - rx0, ry1 - ry0), target_clip);
             if (!wui_tk_rect2i_is_empty(r)) {
                 uint32_t opaque_argb = color_to_argb32(fill) | 0xFF000000u;
+                struct wui_tk_blend_rect_cache rc;
+                wui_tk_blend_rect_cache_init(&rc);
                 for (int32_t y = r.y; y < r.y + r.height; y++) {
-                    k->blend_rect(px + (size_t)y * (size_t)stride_px + r.x,
-                                  r.width, opaque_argb, fill.a);
+                    uint32_t *row = px + (size_t)y * (size_t)stride_px + r.x;
+                    if (fill.a == 255u) {
+                        k->fill(row, r.width, opaque_argb);
+#if defined(WUI_TK_KERNEL_NEON)
+                    } else if (k->isa == WUI_TK_ISA_NEON) {
+                        wui_tk_blend_rect_row_cached_neon(row, r.width, opaque_argb, fill.a, &rc);
+#endif
+                    } else if (k->isa == WUI_TK_ISA_SCALAR) {
+                        wui_tk_blend_rect_row_cached_scalar(row, r.width, opaque_argb, fill.a, &rc);
+                    } else {
+                        k->blend_rect(row, r.width, opaque_argb, fill.a);
+                    }
                 }
                 return;
             }
@@ -2046,118 +2176,386 @@ wui_tk_status wui_tk_render_scene_cpu_images(
 
 /* ---- Pixel-space scene painting (wsap-framework parity) ---- */
 
-struct px_rect_cache {
-    int fg_l;
-    uint32_t last_bg;
-    uint32_t last_out;
-    bool fg_ready;
-    bool bg_ready;
-};
+static inline void px_fill_span(
+    const struct wui_tk_render_kernels *k, uint32_t *dst, int32_t n, uint32_t color) {
+#if defined(WUI_TK_KERNEL_NEON)
+    if (k->isa == WUI_TK_ISA_NEON) {
+        wui_tk_fill_neon(dst, n, color);
+        return;
+    }
+#endif
+    k->fill(dst, n, color);
+}
 
 static inline void px_blend_rect_row_cached(
     const struct wui_tk_render_kernels *k, uint32_t *row, int32_t w,
-    uint32_t color, uint8_t a, struct px_rect_cache *cache) {
+    uint32_t color, uint8_t a, struct wui_tk_blend_rect_cache *cache) {
     if (w <= 0 || !a) {
         return;
     }
     if (a == 255u) {
-        k->fill(row, w, color | 0xFF000000u);
+        px_fill_span(k, row, w, color | 0xFF000000u);
         return;
     }
-    if (w <= 8) {
-        if (!cache->fg_ready) {
-            cache->fg_l = (int)wui_tk_blend_lum16(color);
-            cache->fg_ready = true;
-        }
-        for (int32_t x = 0; x < w; x++) {
-            uint32_t bg = row[x];
-            if (!cache->bg_ready || bg != cache->last_bg) {
-                cache->last_bg = bg;
-                cache->last_out = wui_tk_blend_px_lum(
-                    color, bg, cache->fg_l, (int)wui_tk_blend_lum16(bg), a);
-                cache->bg_ready = true;
-            }
-            row[x] = cache->last_out;
-        }
+#if defined(WUI_TK_KERNEL_NEON)
+    if (k->isa == WUI_TK_ISA_NEON) {
+        wui_tk_blend_rect_row_cached_neon(row, w, color, a, cache);
         return;
     }
-    if (w <= 128) {
+#endif
+    if (w <= 8 || k->isa == WUI_TK_ISA_SCALAR) {
+        wui_tk_blend_rect_row_cached_scalar(row, w, color, a, cache);
+        return;
+    }
+    if (px_uniform(row, w)) {
+        wui_tk_srgb_ensure_luts();
         uint32_t bg0 = row[0];
-        bool uniform = true;
-        for (int32_t x = 1; x < w; x++) {
-            if (row[x] != bg0) {
-                uniform = false;
-                break;
-            }
+        if (!cache->have_last || bg0 != cache->last_bg) {
+            cache->last_bg = bg0;
+            cache->last_out = wui_tk_blend_rect_cache_lookup(cache, color, a, bg0);
+            cache->have_last = true;
         }
-        if (uniform) {
-            if (!cache->fg_ready) {
-                cache->fg_l = (int)wui_tk_blend_lum16(color);
-                cache->fg_ready = true;
-            }
-            if (!cache->bg_ready || bg0 != cache->last_bg) {
-                cache->last_bg = bg0;
-                cache->last_out = wui_tk_blend_px_lum(
-                    color, bg0, cache->fg_l, (int)wui_tk_blend_lum16(bg0), a);
-                cache->bg_ready = true;
-            }
+        if (cache->last_out != bg0) {
             k->fill(row, w, cache->last_out);
-            return;
         }
+        return;
     }
     k->blend_rect(row, w, color, a);
 }
 
 static void px_blend_rect_2d(
     const struct wui_tk_render_kernels *k, uint32_t *dst, int32_t stride,
-    int32_t w, int32_t h, uint32_t color, uint8_t a, struct px_rect_cache *cache) {
+    int32_t w, int32_t h, uint32_t color, uint8_t a, struct wui_tk_blend_rect_cache *cache) {
     if (w <= 0 || h <= 0 || !a) {
         return;
     }
     if (a == 255u) {
         uint32_t opaque = color | 0xFF000000u;
+        if (w == stride && (size_t)w * (size_t)h <= ((size_t)1u << 30)) {
+            px_fill_span(k, dst, (int32_t)((size_t)w * (size_t)h), opaque);
+            return;
+        }
+#if defined(WUI_TK_KERNEL_NEON)
+        if (k->isa == WUI_TK_ISA_NEON) {
+            for (int32_t y = 0; y < h; y++) {
+                wui_tk_fill_neon(dst + (size_t)y * (size_t)stride, w, opaque);
+            }
+            return;
+        }
+#endif
         for (int32_t y = 0; y < h; y++) {
             k->fill(dst + (size_t)y * (size_t)stride, w, opaque);
         }
         return;
     }
-    struct px_rect_cache local_cache = {0};
-    struct px_rect_cache *c = cache ? cache : &local_cache;
-    if (w <= 8) {
-        if (!c->fg_ready) {
-            c->fg_l = (int)wui_tk_blend_lum16(color);
-            c->fg_ready = true;
-        }
+    struct wui_tk_blend_rect_cache local_cache;
+    struct wui_tk_blend_rect_cache *c = cache;
+    if (!c) {
+        wui_tk_blend_rect_cache_init(&local_cache);
+        c = &local_cache;
+    }
+#if defined(WUI_TK_KERNEL_NEON)
+    if (k->isa == WUI_TK_ISA_NEON) {
         for (int32_t y = 0; y < h; y++) {
-            uint32_t *row = dst + (size_t)y * (size_t)stride;
-            for (int32_t x = 0; x < w; x++) {
-                uint32_t bg = row[x];
-                if (!c->bg_ready || bg != c->last_bg) {
-                    c->last_bg = bg;
-                    c->last_out = wui_tk_blend_px_lum(
-                        color, bg, c->fg_l, (int)wui_tk_blend_lum16(bg), a);
-                    c->bg_ready = true;
-                }
-                row[x] = c->last_out;
-            }
+            wui_tk_blend_rect_row_cached_neon(
+                dst + (size_t)y * (size_t)stride, w, color, a, c);
         }
         return;
     }
-    if (w <= 128) {
+#endif
+    if (w <= 8 || k->isa == WUI_TK_ISA_SCALAR) {
         for (int32_t y = 0; y < h; y++) {
-            px_blend_rect_row_cached(k, dst + (size_t)y * (size_t)stride, w, color, a, c);
+            wui_tk_blend_rect_row_cached_scalar(
+                dst + (size_t)y * (size_t)stride, w, color, a, c);
         }
         return;
     }
     for (int32_t y = 0; y < h; y++) {
-        k->blend_rect(dst + (size_t)y * (size_t)stride, w, color, a);
+        px_blend_rect_row_cached(k, dst + (size_t)y * (size_t)stride, w, color, a, c);
+    }
+}
+
+#define PX_BLEND_RECT_BATCH_MAX 32
+
+struct px_batch_rect {
+    int32_t x0, y0, x1, y1;
+    uint32_t color;
+    int fg_l;
+    uint8_t a;
+};
+
+struct px_multi_blend_cache {
+    uint32_t bg[16];
+    uint32_t out[16];
+    uint16_t valid_mask;
+    bool have_last;
+};
+
+static WUI_TK_NOINLINE uint32_t px_multi_lookup_miss(
+    struct px_multi_blend_cache *mc, const struct px_batch_rect *rects,
+    const int *idx, int cnt, uint32_t bg, unsigned slot) {
+    uint32_t cur = bg;
+    for (int t = 0; t < cnt; t++) {
+        const struct px_batch_rect *r = &rects[idx[t]];
+        if (((cur ^ r->color) & 0x00FFFFFFu) != 0u || (cur >> 24) != 255u) {
+            cur = wui_tk_blend_px_lum_raw(
+                r->color, cur, r->fg_l, (int)wui_tk_blend_lum16_raw(cur), r->a);
+        }
+    }
+    mc->bg[slot] = bg;
+    mc->out[slot] = cur;
+    mc->valid_mask |= (uint16_t)(1u << slot);
+    return cur;
+}
+
+static inline WUI_TK_ALWAYS_INLINE uint32_t px_multi_lookup_fast(
+    struct px_multi_blend_cache *mc, const struct px_batch_rect *rects,
+    const int *idx, int cnt, uint32_t bg) {
+    unsigned slot = (unsigned)((bg * 2654435761u) >> 28);
+    uint16_t bit = (uint16_t)(1u << slot);
+    if (WUI_TK_EXPECT((mc->valid_mask & bit) != 0u && mc->bg[slot] == bg, 1)) {
+        return mc->out[slot];
+    }
+    return px_multi_lookup_miss(mc, rects, idx, cnt, bg, slot);
+}
+
+#if defined(WUI_TK_KERNEL_NEON)
+static inline WUI_TK_ALWAYS_INLINE void px_multi_vec4_neon(
+    uint32_t *d, uint32x4_t v, const struct px_batch_rect *rects,
+    const int *idx, int cnt, struct px_multi_blend_cache *mc,
+    uint32_t *last_bg, uint32_t *last_out) {
+    uint32_t b0 = vgetq_lane_u32(v, 0);
+    if (vmaxvq_u32(veorq_u32(v, vdupq_n_u32(b0))) == 0u) {
+        if (b0 != *last_bg) {
+            *last_bg = b0;
+            *last_out = px_multi_lookup_fast(mc, rects, idx, cnt, b0);
+        }
+        if (*last_out != b0) {
+            vst1q_u32(d, vdupq_n_u32(*last_out));
+        }
+        return;
+    }
+    uint32_t b[4], o[4];
+    vst1q_u32(b, v);
+    uint32_t lb = *last_bg;
+    uint32_t lo = *last_out;
+    for (int j = 0; j < 4; j++) {
+        uint32_t bg = b[j];
+        if (bg != lb) {
+            lb = bg;
+            lo = px_multi_lookup_fast(mc, rects, idx, cnt, bg);
+        }
+        o[j] = lo;
+    }
+    *last_bg = lb;
+    *last_out = lo;
+    vst1q_u32(d, vld1q_u32(o));
+}
+#endif
+
+static void px_multi_apply_span_2d(
+    const struct wui_tk_render_kernels *k, uint32_t *px, int32_t stride,
+    int32_t x0, int32_t w, int32_t y0, int32_t y1,
+    const struct px_batch_rect *rects, const int *idx, int cnt) {
+    struct px_multi_blend_cache mc;
+    mc.valid_mask = 0u;
+    mc.have_last = false;
+    uint32_t last_bg = 0u, last_out = 0u;
+#if defined(WUI_TK_KERNEL_NEON)
+    if (k->isa == WUI_TK_ISA_NEON) {
+        for (int32_t y = y0; y < y1; y++) {
+            uint32_t *dst = px + (size_t)y * (size_t)stride + x0;
+            uint32_t first_bg = dst[0];
+            if (!mc.have_last || first_bg != last_bg) {
+                last_bg = first_bg;
+                last_out = px_multi_lookup_fast(&mc, rects, idx, cnt, first_bg);
+                mc.have_last = true;
+            }
+            int32_t i = 0;
+            while (i + 16 <= w) {
+                if (last_out == last_bg) {
+                    uint32x4_t vref = vdupq_n_u32(last_bg);
+                    for (; i + 32 <= w; i += 32) {
+                        uint32_t *p = dst + i;
+                        uint32x4_t d0 = vorrq_u32(
+                            veorq_u32(vld1q_u32(p), vref), veorq_u32(vld1q_u32(p + 4), vref));
+                        uint32x4_t d1 = vorrq_u32(
+                            veorq_u32(vld1q_u32(p + 8), vref), veorq_u32(vld1q_u32(p + 12), vref));
+                        uint32x4_t d2 = vorrq_u32(
+                            veorq_u32(vld1q_u32(p + 16), vref), veorq_u32(vld1q_u32(p + 20), vref));
+                        uint32x4_t d3 = vorrq_u32(
+                            veorq_u32(vld1q_u32(p + 24), vref), veorq_u32(vld1q_u32(p + 28), vref));
+                        if (WUI_TK_EXPECT(
+                                vmaxvq_u32(vorrq_u32(vorrq_u32(d0, d1), vorrq_u32(d2, d3))) != 0u,
+                                0)) {
+                            break;
+                        }
+                    }
+                }
+                for (; i + 16 <= w; i += 16) {
+                    uint32_t *p = dst + i;
+                    uint32x4_t v0 = vld1q_u32(p);
+                    uint32x4_t v1 = vld1q_u32(p + 4);
+                    uint32x4_t v2 = vld1q_u32(p + 8);
+                    uint32x4_t v3 = vld1q_u32(p + 12);
+                    uint32_t bg0 = vgetq_lane_u32(v0, 0);
+                    uint32x4_t ref = vdupq_n_u32(bg0);
+                    uint32x4_t diff = vorrq_u32(
+                        vorrq_u32(veorq_u32(v0, ref), veorq_u32(v1, ref)),
+                        vorrq_u32(veorq_u32(v2, ref), veorq_u32(v3, ref)));
+                    if (vmaxvq_u32(diff) == 0u) {
+                        if (bg0 != last_bg) {
+                            last_bg = bg0;
+                            last_out = px_multi_lookup_fast(&mc, rects, idx, cnt, bg0);
+                        }
+                        if (last_out == bg0) {
+                            i += 16;
+                            break;
+                        }
+                        uint32x4_t ov = vdupq_n_u32(last_out);
+                        vst1q_u32(p, ov);
+                        vst1q_u32(p + 4, ov);
+                        vst1q_u32(p + 8, ov);
+                        vst1q_u32(p + 12, ov);
+                        continue;
+                    }
+                    px_multi_vec4_neon(p, v0, rects, idx, cnt, &mc, &last_bg, &last_out);
+                    px_multi_vec4_neon(p + 4, v1, rects, idx, cnt, &mc, &last_bg, &last_out);
+                    px_multi_vec4_neon(p + 8, v2, rects, idx, cnt, &mc, &last_bg, &last_out);
+                    px_multi_vec4_neon(p + 12, v3, rects, idx, cnt, &mc, &last_bg, &last_out);
+                    if (last_out == last_bg) {
+                        i += 16;
+                        break;
+                    }
+                }
+            }
+            for (; i + 4 <= w; i += 4) {
+                px_multi_vec4_neon(
+                    dst + i, vld1q_u32(dst + i), rects, idx, cnt, &mc, &last_bg, &last_out);
+            }
+            for (; i < w; i++) {
+                uint32_t bg = dst[i];
+                if (bg != last_bg) {
+                    last_bg = bg;
+                    last_out = px_multi_lookup_fast(&mc, rects, idx, cnt, bg);
+                }
+                dst[i] = last_out;
+            }
+        }
+        return;
+    }
+#endif
+    (void)k;
+    for (int32_t y = y0; y < y1; y++) {
+        uint32_t *dst = px + (size_t)y * (size_t)stride + x0;
+        for (int32_t i = 0; i < w; i++) {
+            uint32_t bg = dst[i];
+            if (!mc.have_last || bg != last_bg) {
+                last_bg = bg;
+                last_out = px_multi_lookup_fast(&mc, rects, idx, cnt, bg);
+                mc.have_last = true;
+            }
+            if (last_out != bg) {
+                dst[i] = last_out;
+            }
+        }
+    }
+}
+
+static int px_sort_unique_i32(int32_t *arr, int n) {
+    for (int i = 1; i < n; i++) {
+        int32_t v = arr[i];
+        int j = i - 1;
+        while (j >= 0 && arr[j] > v) {
+            arr[j + 1] = arr[j];
+            j--;
+        }
+        arr[j + 1] = v;
+    }
+    int u = 0;
+    for (int i = 0; i < n; i++) {
+        if (u == 0 || arr[i] != arr[u - 1]) {
+            arr[u++] = arr[i];
+        }
+    }
+    return u;
+}
+
+/* Composites k consecutive overlapping translucent premul rects in exact scene order
+ * via X/Y span partitioning so each covered pixel is read and written only once. */
+static void px_blend_rect_batch(
+    const struct wui_tk_render_kernels *k, uint32_t *px, int32_t stride,
+    const struct px_batch_rect *rects, int count) {
+    int32_t ys[2 * PX_BLEND_RECT_BATCH_MAX];
+    int32_t xs[2 * PX_BLEND_RECT_BATCH_MAX];
+    int active_y[PX_BLEND_RECT_BATCH_MAX];
+    int active_x[PX_BLEND_RECT_BATCH_MAX];
+    for (int i = 0; i < count; i++) {
+        ys[2 * i] = rects[i].y0;
+        ys[2 * i + 1] = rects[i].y1;
+    }
+    int ny = px_sort_unique_i32(ys, 2 * count);
+    for (int b = 0; b + 1 < ny; b++) {
+        int32_t y0 = ys[b];
+        int32_t y1 = ys[b + 1];
+        int na = 0;
+        for (int i = 0; i < count; i++) {
+            if (rects[i].y0 <= y0 && rects[i].y1 >= y1) {
+                active_y[na++] = i;
+            }
+        }
+        if (na == 0) {
+            continue;
+        }
+        if (na == 1) {
+            const struct px_batch_rect *r = &rects[active_y[0]];
+            px_blend_rect_2d(k, px + (size_t)y0 * (size_t)stride + r->x0, stride,
+                             r->x1 - r->x0, y1 - y0, r->color, r->a, NULL);
+            continue;
+        }
+        for (int j = 0; j < na; j++) {
+            const struct px_batch_rect *r = &rects[active_y[j]];
+            xs[2 * j] = r->x0;
+            xs[2 * j + 1] = r->x1;
+        }
+        int nx = px_sort_unique_i32(xs, 2 * na);
+        for (int s = 0; s + 1 < nx; s++) {
+            int32_t x0 = xs[s];
+            int32_t x1 = xs[s + 1];
+            int nc = 0;
+            for (int j = 0; j < na; j++) {
+                int ri = active_y[j];
+                if (rects[ri].x0 <= x0 && rects[ri].x1 >= x1) {
+                    active_x[nc++] = ri;
+                }
+            }
+            if (nc == 0) {
+                continue;
+            }
+            if (nc == 1) {
+                const struct px_batch_rect *r = &rects[active_x[0]];
+                px_blend_rect_2d(k, px + (size_t)y0 * (size_t)stride + x0, stride,
+                                 x1 - x0, y1 - y0, r->color, r->a, NULL);
+            } else {
+                px_multi_apply_span_2d(
+                    k, px, stride, x0, x1 - x0, y0, y1, rects, active_x, nc);
+            }
+        }
     }
 }
 
 static inline uint32_t px_blend_mode_word(uint8_t mode, uint32_t src, uint32_t dst) {
-    unsigned sa = src >> 24;
     if (mode == WUI_TK_BLEND_NONE) {
         return src;
+    }
+    unsigned sa = src >> 24;
+    if (sa == 0u) {
+        if (mode == WUI_TK_BLEND_ALPHA || mode == WUI_TK_BLEND_ADDITIVE) {
+            return dst;
+        }
+        if (mode == WUI_TK_BLEND_PREMUL && src == 0u) {
+            return dst;
+        }
     }
     unsigned sr = (src >> 16) & 0xFFu;
     unsigned sg = (src >> 8) & 0xFFu;
@@ -2169,9 +2567,9 @@ static inline uint32_t px_blend_mode_word(uint8_t mode, uint32_t src, uint32_t d
     unsigned pr = sr, pg = sg, pb = sb;
     if (mode == WUI_TK_BLEND_ALPHA || mode == WUI_TK_BLEND_ADDITIVE ||
         mode == WUI_TK_BLEND_MULTIPLY) {
-        pr = (sr * sa + 127u) / 255u;
-        pg = (sg * sa + 127u) / 255u;
-        pb = (sb * sa + 127u) / 255u;
+        pr = px_div255_round(sr * sa);
+        pg = px_div255_round(sg * sa);
+        pb = px_div255_round(sb * sa);
     }
     unsigned r, g, b, a;
     switch (mode) {
@@ -2182,19 +2580,19 @@ static inline uint32_t px_blend_mode_word(uint8_t mode, uint32_t src, uint32_t d
         a = sa + da; if (a > 255u) a = 255u;
         break;
     case WUI_TK_BLEND_MULTIPLY:
-        r = (pr * dr + 127u) / 255u;
-        g = (pg * dg + 127u) / 255u;
-        b = (pb * db + 127u) / 255u;
-        a = sa + (da * (255u - sa) + 127u) / 255u;
+        r = px_div255_round(pr * dr);
+        g = px_div255_round(pg * dg);
+        b = px_div255_round(pb * db);
+        a = sa + px_div255_round(da * (255u - sa));
         break;
     case WUI_TK_BLEND_PREMUL:
     case WUI_TK_BLEND_ALPHA:
     default: {
         unsigned inv = 255u - sa;
-        r = pr + (dr * inv + 127u) / 255u; if (r > 255u) r = 255u;
-        g = pg + (dg * inv + 127u) / 255u; if (g > 255u) g = 255u;
-        b = pb + (db * inv + 127u) / 255u; if (b > 255u) b = 255u;
-        a = sa + (da * inv + 127u) / 255u;
+        r = pr + px_div255_round(dr * inv); if (r > 255u) r = 255u;
+        g = pg + px_div255_round(dg * inv); if (g > 255u) g = 255u;
+        b = pb + px_div255_round(db * inv); if (b > 255u) b = 255u;
+        a = sa + px_div255_round(da * inv);
         break;
     }
     }
@@ -2239,35 +2637,165 @@ static void px_paint_rect_mode(
     }
 }
 
+#define PX_RRECT_CORNER_CACHE_SLOTS 8u
+
+struct px_rrect_corner_entry {
+    int32_t radius;
+    unsigned alpha;
+    uint8_t cov[33][33];
+    uint8_t full_end[33];
+    uint8_t nz_end[33];
+    uint8_t row_ready[33];
+    bool valid;
+};
+
+struct px_rrect_corner_cache {
+    struct px_rrect_corner_entry entries[PX_RRECT_CORNER_CACHE_SLOTS];
+    uint32_t next;
+};
+
+static _Thread_local struct px_rrect_corner_cache g_px_rrect_cache_tls;
+
+static inline struct px_rrect_corner_entry *px_rrect_corner_cache_get(
+    struct px_rrect_corner_cache *c, int32_t radius, unsigned alpha) {
+    for (uint32_t i = 0u; i < PX_RRECT_CORNER_CACHE_SLOTS; i++) {
+        if (c->entries[i].valid && c->entries[i].radius == radius &&
+            c->entries[i].alpha == alpha) {
+            return &c->entries[i];
+        }
+    }
+    uint32_t slot = c->next & (PX_RRECT_CORNER_CACHE_SLOTS - 1u);
+    c->next = slot + 1u;
+    struct px_rrect_corner_entry *e = &c->entries[slot];
+    e->radius = radius;
+    e->alpha = alpha;
+    memset(e->row_ready, 0, (size_t)(radius + 1));
+    e->valid = true;
+    return e;
+}
+
 static inline uint8_t px_scale_cov(unsigned alpha, int cov) {
     return cov == 255 ? (uint8_t)alpha
-                      : (uint8_t)((alpha * (unsigned)cov + 127u) / 255u);
+                      : (uint8_t)px_div255_round(alpha * (unsigned)cov);
+}
+
+static WUI_TK_NOINLINE void px_blend_px_opaque_slow(
+    struct px_text_lut_cache *lut_cache, uint32_t *dst, uint8_t a,
+    uint32_t fg, uint32_t bg, int *fg_l, bool *have_fg_l,
+    const uint32_t **lut_io, uint32_t *lut_bg_io,
+    uint32_t *miss_bg_io, bool *have_miss_bg_io,
+    struct wui_tk_blend_pair_ctx *pctx, bool *have_pctx) {
+    if (!*have_pctx || pctx->bg != bg) {
+        if (lut_cache && (!*have_miss_bg_io || bg != *miss_bg_io)) {
+            const uint32_t *nlut = px_lut_lookup_alpha(lut_cache, fg, bg);
+            if (nlut) {
+                *lut_io = nlut;
+                *lut_bg_io = bg;
+                *dst = nlut[a];
+                return;
+            }
+            *miss_bg_io = bg;
+            *have_miss_bg_io = true;
+        }
+        if (!*have_fg_l) {
+            *fg_l = (int)wui_tk_blend_lum16_raw(fg);
+            *have_fg_l = true;
+        }
+        wui_tk_blend_pair_init_fg_lum(pctx, fg, *fg_l, bg);
+        *have_pctx = true;
+    }
+    *dst = wui_tk_blend_pair_eval(pctx, a);
+}
+
+static inline WUI_TK_ALWAYS_INLINE void px_blend_px_opaque_cached(
+    struct px_text_lut_cache *lut_cache, uint32_t *dst, uint8_t a,
+    uint32_t fg, int *fg_l, bool *have_fg_l,
+    const uint32_t **lut_io, uint32_t *lut_bg_io,
+    uint32_t *miss_bg_io, bool *have_miss_bg_io,
+    struct wui_tk_blend_pair_ctx *pctx, bool *have_pctx) {
+    if (!a) {
+        return;
+    }
+    if (a == 255u) {
+        *dst = fg;
+        return;
+    }
+    uint32_t bg = *dst;
+    if (bg == fg) {
+        return;
+    }
+    const uint32_t *lut = *lut_io;
+    if (WUI_TK_EXPECT(lut && bg == *lut_bg_io, 1)) {
+        *dst = lut[a];
+        return;
+    }
+    px_blend_px_opaque_slow(
+        lut_cache, dst, a, fg, bg, fg_l, have_fg_l,
+        lut_io, lut_bg_io, miss_bg_io, have_miss_bg_io, pctx, have_pctx);
 }
 
 static inline void px_blend_any_small(
+    struct px_text_lut_cache *lut_cache,
     uint32_t *dst, const uint8_t *cov, int32_t n,
-    uint32_t fg, int fg_l, uint32_t *last_bg, int *last_bg_l, bool *have_bg) {
+    uint32_t fg, int fg_l,
+    const uint32_t **lut_io, uint32_t *lut_bg_io,
+    struct wui_tk_blend_pair_ctx *pctx, bool *have_pctx) {
+    const uint32_t *lut = *lut_io;
+    uint32_t lut_bg = *lut_bg_io;
+    uint32_t miss_bg = 0u;
+    bool have_miss_bg = false;
+    bool have_fg_l = true;
     for (int32_t j = 0; j < n; j++) {
-        uint8_t a = cov[j];
-        if (!a) {
-            continue;
+        px_blend_px_opaque_cached(
+            lut_cache, &dst[j], cov[j], fg, &fg_l, &have_fg_l,
+            &lut, &lut_bg, &miss_bg, &have_miss_bg, pctx, have_pctx);
+    }
+    *lut_io = lut;
+    *lut_bg_io = lut_bg;
+}
+
+static WUI_TK_NOINLINE void px_paint_rounded_rect_large_row(
+    const struct wui_tk_render_kernels *k, struct px_text_lut_cache *lut_cache,
+    uint32_t *row, int32_t y, wui_tk_rect2i r, int32_t radius,
+    int32_t x0, int32_t left_end, int32_t band_start, int32_t band_end,
+    int32_t right_start, int32_t x1, uint32_t color, uint32_t opaque, unsigned alpha,
+    int *opaque_fg_l, bool *have_opaque_fg_l,
+    const uint32_t **corner_lut, uint32_t *corner_lut_bg,
+    struct wui_tk_blend_pair_ctx *corner_pctx, bool *have_corner_pctx,
+    struct wui_tk_blend_rect_cache *rect_cache) {
+    uint8_t cov[WUI_TK_CPU_CHUNK];
+    if (!*have_opaque_fg_l) {
+        *opaque_fg_l = (int)wui_tk_blend_lum16_raw(opaque);
+        *have_opaque_fg_l = true;
+    }
+    for (int i = 0; i < 2; i++) {
+        int32_t s = i ? right_start : x0;
+        int32_t e = i ? x1 : left_end;
+        while (s < e) {
+            int32_t n = e - s < WUI_TK_CPU_CHUNK ? e - s : WUI_TK_CPU_CHUNK;
+            for (int32_t j = 0; j < n; j++) {
+                cov[j] = px_scale_cov(alpha, wui_tk_shape_rrect_cov(
+                    (float)(s + j), (float)y, (float)r.x, (float)r.y,
+                    (float)r.width, (float)r.height, (float)radius));
+            }
+            if (n <= 32) {
+                px_blend_any_small(lut_cache, row + s, cov, n, opaque, *opaque_fg_l,
+                                   corner_lut, corner_lut_bg, corner_pctx, have_corner_pctx);
+            } else {
+                k->blend_any(row + s, cov, n, opaque);
+            }
+            s += n;
         }
-        if (a == 255u) {
-            dst[j] = fg;
-            continue;
-        }
-        uint32_t bg = dst[j];
-        if (!*have_bg || bg != *last_bg) {
-            *last_bg = bg;
-            *last_bg_l = (int)wui_tk_blend_lum16(bg);
-            *have_bg = true;
-        }
-        dst[j] = wui_tk_blend_px_lum(fg, bg, fg_l, *last_bg_l, a);
+    }
+    if (band_end > band_start) {
+        px_blend_rect_row_cached(k, row + band_start, band_end - band_start,
+                                 color, (uint8_t)alpha, rect_cache);
     }
 }
 
 static void px_paint_rounded_rect(
-    const struct wui_tk_render_kernels *k, uint32_t *px, int32_t stride,
+    const struct wui_tk_render_kernels *k, struct px_text_lut_cache *lut_cache,
+    struct px_rrect_corner_cache *rrect_cache, uint32_t *px, int32_t stride,
     int32_t width, int32_t height, wui_tk_rect2i r, int32_t radius,
     wui_tk_rect2i clip, uint32_t color) {
     if (radius <= 0) {
@@ -2309,12 +2837,20 @@ static void px_paint_rounded_rect(
     int32_t band_end = (int32_t)band_end64;
     int32_t right_start = (int32_t)right_start64;
     uint32_t opaque = color | 0xFF000000u;
-    int opaque_fg_l = (int)wui_tk_blend_lum16(opaque);
-    uint32_t corner_last_bg = 0u;
-    int corner_last_bg_l = 0;
-    bool have_corner_bg = false;
-    struct px_rect_cache rect_cache = {0};
-    uint8_t cov[WUI_TK_CPU_CHUNK];
+    int opaque_fg_l = 0;
+    bool have_opaque_fg_l = false;
+    const uint32_t *corner_lut = (lut_cache && lut_cache->alpha_lut && lut_cache->alpha_fg == opaque)
+        ? lut_cache->alpha_lut
+        : NULL;
+    uint32_t corner_lut_bg = corner_lut ? lut_cache->alpha_bg : 0u;
+    uint32_t corner_miss_bg = 0u;
+    bool have_corner_miss_bg = false;
+    struct wui_tk_blend_pair_ctx corner_pctx;
+    bool have_corner_pctx = false;
+    struct wui_tk_blend_rect_cache rect_cache;
+    wui_tk_blend_rect_cache_init(&rect_cache);
+    struct wui_tk_blend_rect_cache corner_rect_cache;
+    wui_tk_blend_rect_cache_init(&corner_rect_cache);
 
     /* Integer coordinates within +-2^23 convert to float exactly, so corner coverage
      * depends only on (|dx|, |dy|) and is identical across all four symmetric quadrants. */
@@ -2322,10 +2858,15 @@ static void px_paint_rounded_rect(
     bool use_corner_cache = radius <= 32 &&
         r.x >= -exact_lim && r.y >= -exact_lim &&
         (int64_t)r.x + r.width <= exact_lim && (int64_t)r.y + r.height <= exact_lim;
-    uint8_t corner_cov[33][33];
-    uint8_t corner_row_ready[33];
+    struct px_rrect_corner_entry local_corner;
+    struct px_rrect_corner_entry *corner_entry = NULL;
     if (use_corner_cache) {
-        memset(corner_row_ready, 0, (size_t)(radius + 1));
+        if (rrect_cache) {
+            corner_entry = px_rrect_corner_cache_get(rrect_cache, radius, alpha);
+        } else {
+            memset(local_corner.row_ready, 0, (size_t)(radius + 1));
+            corner_entry = &local_corner;
+        }
     }
 
     int32_t y_end = visible.y + visible.height;
@@ -2340,71 +2881,124 @@ static void px_paint_rounded_rect(
             continue;
         }
         uint32_t *row = px + (size_t)y * (size_t)stride;
-        int32_t dy_abs = 0;
         if (use_corner_cache) {
+            int32_t dy_abs = 0;
             if (y < lo_y) {
                 dy_abs = (int32_t)(lo_y - y);
             } else if (y > hi_y) {
                 dy_abs = (int32_t)(y - hi_y);
             }
-            if (dy_abs > 0 && !corner_row_ready[dy_abs]) {
+            if (dy_abs == 0) {
+                if (alpha == 255u) {
+                    px_fill_span(k, row + x0, x1 - x0, opaque);
+                } else {
+                    if (left_end > x0) {
+                        px_blend_rect_row_cached(k, row + x0, left_end - x0,
+                                                 opaque, (uint8_t)alpha, &corner_rect_cache);
+                    }
+                    if (band_end > band_start) {
+                        px_blend_rect_row_cached(k, row + band_start, band_end - band_start,
+                                                 color, (uint8_t)alpha, &rect_cache);
+                    }
+                    if (x1 > right_start) {
+                        px_blend_rect_row_cached(k, row + right_start, x1 - right_start,
+                                                 opaque, (uint8_t)alpha, &corner_rect_cache);
+                    }
+                }
+                y++;
+                continue;
+            }
+            if (!corner_entry->row_ready[dy_abs]) {
                 float dyf = (float)dy_abs;
                 float rf = (float)radius;
-                corner_cov[dy_abs][0] = (uint8_t)alpha;
+                uint8_t *crow_w = corner_entry->cov[dy_abs];
+                crow_w[0] = (uint8_t)alpha;
+                int32_t fe = 1;
+                bool all_full = true;
+                int32_t ne = 1;
                 for (int32_t d = 1; d <= radius; d++) {
-                    corner_cov[dy_abs][d] = px_scale_cov(
+                    uint8_t cv = px_scale_cov(
                         alpha, wui_tk_shape_corner_cov((float)d, dyf, rf));
-                }
-                corner_row_ready[dy_abs] = 1u;
-            }
-        }
-        for (int i = 0; i < 2; i++) {
-            int32_t s = i ? right_start : x0;
-            int32_t e = i ? x1 : left_end;
-            while (s < e) {
-                int32_t n = e - s < WUI_TK_CPU_CHUNK ? e - s : WUI_TK_CPU_CHUNK;
-                if (use_corner_cache) {
-                    if (dy_abs == 0) {
-                        memset(cov, (int)alpha, (size_t)n);
-                    } else {
-                        const uint8_t *crow = corner_cov[dy_abs];
-                        for (int32_t j = 0; j < n; j++) {
-                            int64_t x = (int64_t)(s + j);
-                            if (x < lo_x) {
-                                cov[j] = crow[lo_x - x];
-                            } else if (x > hi_x) {
-                                cov[j] = crow[x - hi_x];
-                            } else {
-                                cov[j] = (uint8_t)alpha;
-                            }
+                    crow_w[d] = cv;
+                    if (all_full) {
+                        if (cv == (uint8_t)alpha) {
+                            fe = d + 1;
+                        } else {
+                            all_full = false;
                         }
                     }
-                } else {
-                    for (int32_t j = 0; j < n; j++) {
-                        cov[j] = px_scale_cov(alpha, wui_tk_shape_rrect_cov(
-                            (float)(s + j), (float)y, (float)r.x, (float)r.y,
-                            (float)r.width, (float)r.height, (float)radius));
+                    if (cv != 0u) {
+                        ne = d + 1;
                     }
                 }
-                if (n <= 8) {
-                    px_blend_any_small(row + s, cov, n, opaque, opaque_fg_l,
-                                       &corner_last_bg, &corner_last_bg_l, &have_corner_bg);
-                } else {
-                    k->blend_any(row + s, cov, n, opaque);
-                }
-                s += n;
+                corner_entry->full_end[dy_abs] = (uint8_t)fe;
+                corner_entry->nz_end[dy_abs] = (uint8_t)ne;
+                corner_entry->row_ready[dy_abs] = 1u;
             }
+            const uint8_t *crow = corner_entry->cov[dy_abs];
+            int32_t fe = corner_entry->full_end[dy_abs];
+            int32_t ne = corner_entry->nz_end[dy_abs];
+            int64_t la0 = lo_x - ne + 1;
+            int64_t la1 = lo_x - fe + 1;
+            if (la0 < x0) la0 = x0;
+            if (la1 > x1) la1 = x1;
+            for (int32_t x = (int32_t)la0; x < (int32_t)la1; x++) {
+                px_blend_px_opaque_cached(
+                    lut_cache, &row[x], crow[lo_x - x], opaque, &opaque_fg_l, &have_opaque_fg_l,
+                    &corner_lut, &corner_lut_bg, &corner_miss_bg, &have_corner_miss_bg,
+                    &corner_pctx, &have_corner_pctx);
+            }
+            if (alpha == 255u) {
+                int64_t s0 = lo_x - fe + 1;
+                int64_t s1 = hi_x + fe;
+                if (s0 < x0) s0 = x0;
+                if (s1 > x1) s1 = x1;
+                if (s1 > s0) {
+                    px_fill_span(k, row + s0, (int32_t)(s1 - s0), opaque);
+                }
+            } else {
+                int64_t ls0 = lo_x - fe + 1;
+                if (ls0 < x0) ls0 = x0;
+                if (left_end > ls0) {
+                    px_blend_rect_row_cached(k, row + ls0, (int32_t)(left_end - ls0),
+                                             opaque, (uint8_t)alpha, &corner_rect_cache);
+                }
+                if (band_end > band_start) {
+                    px_blend_rect_row_cached(k, row + band_start, band_end - band_start,
+                                             color, (uint8_t)alpha, &rect_cache);
+                }
+                int64_t rs1 = hi_x + fe;
+                if (rs1 > x1) rs1 = x1;
+                if (rs1 > right_start) {
+                    px_blend_rect_row_cached(k, row + right_start, (int32_t)(rs1 - right_start),
+                                             opaque, (uint8_t)alpha, &corner_rect_cache);
+                }
+            }
+            int64_t ra0 = hi_x + fe;
+            int64_t ra1 = hi_x + ne;
+            if (ra0 < x0) ra0 = x0;
+            if (ra1 > x1) ra1 = x1;
+            for (int32_t x = (int32_t)ra0; x < (int32_t)ra1; x++) {
+                px_blend_px_opaque_cached(
+                    lut_cache, &row[x], crow[x - hi_x], opaque, &opaque_fg_l, &have_opaque_fg_l,
+                    &corner_lut, &corner_lut_bg, &corner_miss_bg, &have_corner_miss_bg,
+                    &corner_pctx, &have_corner_pctx);
+            }
+            y++;
+            continue;
         }
-        if (band_end > band_start) {
-            px_blend_rect_row_cached(k, row + band_start, band_end - band_start,
-                                     color, (uint8_t)alpha, &rect_cache);
-        }
+        px_paint_rounded_rect_large_row(
+            k, lut_cache, row, y, r, radius,
+            x0, left_end, band_start, band_end, right_start, x1,
+            color, opaque, alpha, &opaque_fg_l, &have_opaque_fg_l,
+            &corner_lut, &corner_lut_bg, &corner_pctx, &have_corner_pctx, &rect_cache);
         y++;
     }
 }
 
 static void px_paint_rounded_rect_stroke(
-    const struct wui_tk_render_kernels *k, uint32_t *px, int32_t stride,
+    const struct wui_tk_render_kernels *k, struct px_text_lut_cache *lut_cache,
+    struct px_rrect_corner_cache *rrect_cache, uint32_t *px, int32_t stride,
     int32_t width, int32_t height, wui_tk_rect2i r, int32_t radius, int32_t stroke,
     wui_tk_rect2i clip, uint32_t color) {
     if (stroke <= 0) {
@@ -2416,7 +3010,8 @@ static void px_paint_rounded_rect_stroke(
     }
     wui_tk_rect2i inner = wui_tk_rect2i_inset(r, stroke);
     if (wui_tk_rect2i_is_empty(inner)) {
-        px_paint_rounded_rect(k, px, stride, width, height, r, radius, clip, color);
+        px_paint_rounded_rect(k, lut_cache, rrect_cache, px, stride, width, height,
+                              r, radius, clip, color);
         return;
     }
     wui_tk_rect2i visible = wui_tk_rect2i_intersect(r, clip);
@@ -2447,11 +3042,15 @@ static void px_paint_rounded_rect_stroke(
     int32_t r_s = (int32_t)(right_x0 > x0 ? right_x0 : x0);
     int32_t r_e = x1;
     uint32_t opaque = color | 0xFF000000u;
-    int opaque_fg_l = (int)wui_tk_blend_lum16(opaque);
-    uint32_t corner_last_bg = 0u;
-    int corner_last_bg_l = 0;
-    bool have_corner_bg = false;
-    struct px_rect_cache rect_cache = {0};
+    int opaque_fg_l = (int)wui_tk_blend_lum16_raw(opaque);
+    const uint32_t *corner_lut = (lut_cache && lut_cache->alpha_lut && lut_cache->alpha_fg == opaque)
+        ? lut_cache->alpha_lut
+        : NULL;
+    uint32_t corner_lut_bg = corner_lut ? lut_cache->alpha_bg : 0u;
+    struct wui_tk_blend_pair_ctx corner_pctx;
+    bool have_corner_pctx = false;
+    struct wui_tk_blend_rect_cache rect_cache;
+    wui_tk_blend_rect_cache_init(&rect_cache);
     uint8_t cov[WUI_TK_CPU_CHUNK];
 
     int32_t y = visible.y;
@@ -2484,9 +3083,10 @@ static void px_paint_rounded_rect_stroke(
                 }
             }
             if (any) {
-                if (n <= 8) {
-                    px_blend_any_small(row + s, cov, n, opaque, opaque_fg_l,
-                                       &corner_last_bg, &corner_last_bg_l, &have_corner_bg);
+                if (n <= 32) {
+                    px_blend_any_small(lut_cache, row + s, cov, n, opaque, opaque_fg_l,
+                                       &corner_lut, &corner_lut_bg,
+                                       &corner_pctx, &have_corner_pctx);
                 } else {
                     k->blend_any(row + s, cov, n, opaque);
                 }
@@ -2530,7 +3130,8 @@ static void px_paint_circle(
 }
 
 static void px_paint_shadow(
-    const struct wui_tk_render_kernels *k, uint32_t *px, int32_t stride,
+    const struct wui_tk_render_kernels *k, struct px_text_lut_cache *lut_cache,
+    uint32_t *px, int32_t stride,
     int32_t width, int32_t height, wui_tk_rect2i painted, int32_t radius,
     int32_t blur, wui_tk_rect2i clip, uint32_t color) {
     uint8_t base = (uint8_t)(color >> 24);
@@ -2548,6 +3149,10 @@ static void px_paint_shadow(
         return;
     }
     uint32_t opaque = color | 0xFF000000u;
+    const uint32_t *lut = (lut_cache && lut_cache->alpha_lut && lut_cache->alpha_fg == opaque)
+        ? lut_cache->alpha_lut
+        : NULL;
+    uint32_t lut_bg = lut ? lut_cache->alpha_bg : 0u;
     uint8_t cov[WUI_TK_CPU_CHUNK];
     for (int32_t y = visible.y; y < visible.y + visible.height; y++) {
         uint32_t *row = px + (size_t)y * (size_t)stride;
@@ -2556,12 +3161,80 @@ static void px_paint_shadow(
                 ? (visible.x + visible.width) - s
                 : WUI_TK_CPU_CHUNK;
             wui_tk_shadow_box_row(box, radius, blur, y, s, n, cov);
+            bool any = false;
             if (base != 255u) {
-                for (int32_t j = 0; j < n; j++) {
-                    cov[j] = px_scale_cov(base, cov[j]);
+                int32_t j = 0;
+#if defined(WUI_TK_KERNEL_NEON)
+                if (k->isa == WUI_TK_ISA_NEON) {
+                    uint8x8_t vbase = vdup_n_u8(base);
+                    uint16x8_t v128 = vdupq_n_u16(128u);
+                    uint8x16_t vacc = vdupq_n_u8(0u);
+                    for (; j + 16 <= n; j += 16) {
+                        uint8x16_t v = vld1q_u8(cov + j);
+                        uint16x8_t u0 = vmlal_u8(v128, vget_low_u8(v), vbase);
+                        uint16x8_t u1 = vmlal_high_u8(v128, v, vdupq_n_u8(base));
+                        uint8x8_t r0 = vshrn_n_u16(vaddq_u16(u0, vshrq_n_u16(u0, 8)), 8);
+                        uint8x8_t r1 = vshrn_n_u16(vaddq_u16(u1, vshrq_n_u16(u1, 8)), 8);
+                        uint8x16_t res = vcombine_u8(r0, r1);
+                        vst1q_u8(cov + j, res);
+                        vacc = vorrq_u8(vacc, res);
+                    }
+                    if (vmaxvq_u8(vacc) != 0u) {
+                        any = true;
+                    }
+                }
+#endif
+                for (; j < n; j++) {
+                    uint8_t sc = px_scale_cov(base, cov[j]);
+                    cov[j] = sc;
+                    if (sc) {
+                        any = true;
+                    }
+                }
+            } else {
+                int32_t j = 0;
+#if defined(WUI_TK_KERNEL_NEON)
+                if (k->isa == WUI_TK_ISA_NEON) {
+                    uint8x16_t vacc = vdupq_n_u8(0u);
+                    for (; j + 16 <= n; j += 16) {
+                        vacc = vorrq_u8(vacc, vld1q_u8(cov + j));
+                    }
+                    if (vmaxvq_u8(vacc) != 0u) {
+                        any = true;
+                    }
+                }
+#endif
+                for (; !any && j < n; j++) {
+                    if (cov[j]) {
+                        any = true;
+                    }
                 }
             }
-            k->blend_any(row + s, cov, n, opaque);
+            if (any) {
+                uint32_t *dst = row + s;
+                if (px_uniform(dst, n)) {
+                    uint32_t bg = dst[0];
+                    if (bg == opaque) {
+                        s += n;
+                        continue;
+                    }
+                    if (!lut || bg != lut_bg) {
+                        if (lut_cache) {
+                            const uint32_t *nlut = px_lut_lookup_alpha(lut_cache, opaque, bg);
+                            if (nlut) {
+                                lut = nlut;
+                                lut_bg = bg;
+                            }
+                        }
+                    }
+                    if (lut && bg == lut_bg) {
+                        px_compose_alpha_lut_inline(k, dst, cov, n, lut);
+                        s += n;
+                        continue;
+                    }
+                }
+                k->blend_any(dst, cov, n, opaque);
+            }
             s += n;
         }
     }
@@ -2607,10 +3280,11 @@ static uint32_t px_gradient_color(const wui_tk_scene_op *op, float x, float y) {
     uint32_t c0 = wui_tk_color_to_argb32(op->color0);
     uint32_t c1 = wui_tk_color_to_argb32(op->color1);
     unsigned q = (unsigned)(t * 255.0f + 0.5f);
-    unsigned r = (((c0 >> 16) & 0xFFu) * (255u - q) + ((c1 >> 16) & 0xFFu) * q + 127u) / 255u;
-    unsigned g = (((c0 >> 8) & 0xFFu) * (255u - q) + ((c1 >> 8) & 0xFFu) * q + 127u) / 255u;
-    unsigned b = ((c0 & 0xFFu) * (255u - q) + (c1 & 0xFFu) * q + 127u) / 255u;
-    unsigned a = (((c0 >> 24) & 0xFFu) * (255u - q) + ((c1 >> 24) & 0xFFu) * q + 127u) / 255u;
+    unsigned iq = 255u - q;
+    unsigned r = px_div255_round(((c0 >> 16) & 0xFFu) * iq + ((c1 >> 16) & 0xFFu) * q);
+    unsigned g = px_div255_round(((c0 >> 8) & 0xFFu) * iq + ((c1 >> 8) & 0xFFu) * q);
+    unsigned b = px_div255_round((c0 & 0xFFu) * iq + (c1 & 0xFFu) * q);
+    unsigned a = px_div255_round(((c0 >> 24) & 0xFFu) * iq + ((c1 >> 24) & 0xFFu) * q);
     return (a << 24) | (r << 16) | (g << 8) | b;
 }
 
@@ -2675,17 +3349,6 @@ static void px_paint_float_op(
         n = 4;
     }
 
-    uint8_t inline_cov[1024];
-    uint8_t *cov = inline_cov;
-    if (r.width > (int32_t)sizeof(inline_cov)) {
-        cov = (uint8_t *)malloc((size_t)r.width);
-        if (!cov) {
-            if (heap) {
-                free(p);
-            }
-            return;
-        }
-    }
     /* Straight-alpha wui_tk_color matches integer WUI_TK_OP_RECT and both GPU shaders when
      * op->blend is WUI_TK_BLEND_PREMUL. */
     uint8_t blend_mode = (op->blend == WUI_TK_BLEND_PREMUL)
@@ -2697,15 +3360,64 @@ static void px_paint_float_op(
         uint32_t a = (uint32_t)lroundf((float)(solid_color >> 24) * fade_op);
         solid_color = (solid_color & 0x00FFFFFFu) | (a << 24);
     }
+    float max_d = half + 0.5f;
+    float max_d2 = max_d * max_d;
+    int segments = closed ? n : n - 1;
+
+    struct px_seg {
+        float ax, ay, vx, vy, len;
+        float min_x, max_x, min_y, max_y;
+    } segs[64];
+    bool use_segs = !filled && segments > 0 && segments <= 64;
+    if (use_segs) {
+        for (int i = 0; i < segments; i++) {
+            wui_tk_vec2f a = p[i];
+            wui_tk_vec2f b = p[(i + 1) % n];
+            float vx = b.x - a.x;
+            float vy = b.y - a.y;
+            float lo_x = a.x < b.x ? a.x : b.x;
+            float hi_x = a.x > b.x ? a.x : b.x;
+            float lo_y = a.y < b.y ? a.y : b.y;
+            float hi_y = a.y > b.y ? a.y : b.y;
+            segs[i] = (struct px_seg){
+                .ax = a.x, .ay = a.y, .vx = vx, .vy = vy,
+                .len = vx * vx + vy * vy,
+                .min_x = lo_x - max_d, .max_x = hi_x + max_d,
+                .min_y = lo_y - max_d, .max_y = hi_y + max_d,
+            };
+        }
+    }
+
     for (int32_t y = r.y; y < r.y + r.height; y++) {
         float fy = (float)y + 0.5f;
+        uint32_t *row = px + (size_t)y * (size_t)stride + r.x;
         for (int32_t x = 0; x < r.width; x++) {
             float fx = (float)(r.x + x) + 0.5f;
+            uint8_t c;
             if (filled) {
-                cov[x] = px_polygon_inside(p, n, fx, fy) ? 255u : 0u;
+                c = px_polygon_inside(p, n, fx, fy) ? 255u : 0u;
+            } else if (use_segs) {
+                float min_d2 = max_d2;
+                for (int i = 0; i < segments; i++) {
+                    const struct px_seg *sg = &segs[i];
+                    if (fy < sg->min_y || fy > sg->max_y || fx < sg->min_x || fx > sg->max_x) {
+                        continue;
+                    }
+                    float wx = fx - sg->ax;
+                    float wy = fy - sg->ay;
+                    float t = sg->len > 0.0f ? (wx * sg->vx + wy * sg->vy) / sg->len : 0.0f;
+                    if (t < 0.0f) t = 0.0f;
+                    if (t > 1.0f) t = 1.0f;
+                    float dx = wx - t * sg->vx;
+                    float dy = wy - t * sg->vy;
+                    float d2 = dx * dx + dy * dy;
+                    if (d2 < min_d2) {
+                        min_d2 = d2;
+                    }
+                }
+                c = (min_d2 >= max_d2) ? 0u : quantize_cov_f(clampf01(max_d - sqrtf(min_d2)));
             } else {
-                int segments = closed ? n : n - 1;
-                float min_d2 = (half + 1.5f) * (half + 1.5f);
+                float min_d2 = max_d2;
                 for (int i = 0; i < segments; i++) {
                     wui_tk_vec2f a = p[i];
                     wui_tk_vec2f b = p[(i + 1) % n];
@@ -2714,32 +3426,22 @@ static void px_paint_float_op(
                         min_d2 = d2;
                     }
                 }
-                float dist = sqrtf(min_d2);
-                cov[x] = quantize_cov_f(clampf01(half + 0.5f - dist));
+                c = (min_d2 >= max_d2) ? 0u : quantize_cov_f(clampf01(max_d - sqrtf(min_d2)));
             }
-        }
-        uint32_t *row = px + (size_t)y * (size_t)stride + r.x;
-        for (int32_t x = 0; x < r.width; x++) {
-            uint8_t c = cov[x];
             if (!c) {
                 continue;
             }
-            uint32_t color = is_grad
-                ? px_gradient_color(op, (float)(r.x + x) + 0.5f, fy)
-                : solid_color;
+            uint32_t color = is_grad ? px_gradient_color(op, fx, fy) : solid_color;
             if (is_grad && xf.fade > 0.0f) {
                 uint32_t a = (uint32_t)lroundf((float)(color >> 24) * fade_op);
                 color = (color & 0x00FFFFFFu) | (a << 24);
             }
             if (c < 255u) {
-                uint32_t sa = ((color >> 24) * (uint32_t)c + 127u) / 255u;
+                uint32_t sa = px_div255_round((color >> 24) * (uint32_t)c);
                 color = (color & 0x00FFFFFFu) | (sa << 24);
             }
             row[x] = px_blend_mode_word(blend_mode, color, row[x]);
         }
-    }
-    if (cov != inline_cov) {
-        free(cov);
     }
     if (heap) {
         free(p);
@@ -2747,7 +3449,7 @@ static void px_paint_float_op(
 }
 
 static inline uint8_t px_scale_opacity(uint8_t c, unsigned opacity) {
-    return (uint8_t)(((unsigned)c * opacity + 127u) / 255u);
+    return (uint8_t)px_div255_round((unsigned)c * opacity);
 }
 
 static inline bool px_glyph_row_bounds_wide(
@@ -2793,8 +3495,130 @@ static inline bool px_glyph_row_bounds_wide(
     return true;
 }
 
+struct px_glyph_blend_state {
+    const uint32_t *lut;
+    uint32_t lut_bg;
+    uint32_t miss_bg;
+    bool have_miss_bg;
+    struct wui_tk_blend_pair_ctx pctx;
+    bool have_pctx;
+    int fg_l;
+    bool have_fg_l;
+};
+
+static WUI_TK_NOINLINE void px_paint_glyph_color(
+    const struct wui_tk_render_kernels *k, uint32_t *px, int32_t stride,
+    int64_t sx, int32_t y0, int32_t off, int32_t n, int32_t y_start, int32_t y_end,
+    const wui_tk_glyph *g, bool has_single_mask, bool has_wide_mask, uint64_t vis_mask) {
+    for (int32_t y = y_start; y < y_end; y++) {
+        int32_t lo = off;
+        int32_t hi = off + n;
+        if (has_single_mask) {
+            uint64_t m = g->row_masks[y] & vis_mask;
+            if (!m) {
+                continue;
+            }
+            lo = wui_tk_trailing_zeros64(m);
+            hi = 64 - wui_tk_leading_zeros64(m);
+        } else if (has_wide_mask) {
+            if (!px_glyph_row_bounds_wide(g, y, off, n, &lo, &hi)) {
+                continue;
+            }
+        }
+        uint32_t *row = px + (size_t)((int64_t)y0 + y) * (size_t)stride + (sx + (lo - off));
+        k->compose_color(row, g->color + (size_t)y * (size_t)g->width + lo, hi - lo, false);
+    }
+}
+
+static WUI_TK_NOINLINE void px_paint_glyph_subpx(
+    const struct wui_tk_render_kernels *k, struct px_text_lut_cache *lut_cache,
+    uint32_t *px, int32_t stride, int64_t sx, int32_t y0, int32_t off, int32_t n,
+    int32_t y_start, int32_t y_end, const wui_tk_glyph *g, uint32_t fg,
+    bool has_single_mask, bool has_wide_mask, uint64_t vis_mask) {
+    for (int32_t y = y_start; y < y_end; y++) {
+        int32_t lo = off;
+        int32_t hi = off + n;
+        if (has_single_mask) {
+            uint64_t m = g->row_masks[y] & vis_mask;
+            if (!m) {
+                continue;
+            }
+            lo = wui_tk_trailing_zeros64(m);
+            hi = 64 - wui_tk_leading_zeros64(m);
+        } else if (has_wide_mask) {
+            if (!px_glyph_row_bounds_wide(g, y, off, n, &lo, &hi)) {
+                continue;
+            }
+        }
+        uint32_t *row = px + (size_t)((int64_t)y0 + y) * (size_t)stride + (sx + (lo - off));
+        px_blend_subpx_span(k, lut_cache, row, g->subpx[y] + (size_t)lo * 3u, hi - lo, fg);
+    }
+}
+
+static WUI_TK_NOINLINE void px_paint_glyph_faded(
+    const struct wui_tk_render_kernels *k, struct px_text_lut_cache *lut_cache,
+    uint32_t *px, int32_t stride, int64_t sx, int32_t y0, int32_t off, int32_t n,
+    int32_t y_start, int32_t y_end, const wui_tk_glyph *g, uint32_t fg,
+    unsigned opacity, bool subpx,
+    bool has_single_mask, bool has_wide_mask, uint64_t vis_mask) {
+    int32_t cstride = subpx ? 3 : 1;
+    uint8_t buf[WUI_TK_CPU_CHUNK * 3];
+    for (int32_t y = y_start; y < y_end; y++) {
+        int32_t lo = off;
+        int32_t hi = off + n;
+        if (has_single_mask) {
+            uint64_t m = g->row_masks[y] & vis_mask;
+            if (!m) {
+                continue;
+            }
+            lo = wui_tk_trailing_zeros64(m);
+            hi = 64 - wui_tk_leading_zeros64(m);
+        } else if (has_wide_mask) {
+            if (!px_glyph_row_bounds_wide(g, y, off, n, &lo, &hi)) {
+                continue;
+            }
+        }
+        int32_t trim_n = hi - lo;
+        uint32_t *row = px + (size_t)((int64_t)y0 + y) * (size_t)stride + (sx + (lo - off));
+        const uint8_t *src = (subpx ? g->subpx[y] : g->alpha[y]) + (size_t)lo * (size_t)cstride;
+        for (int32_t s = 0; s < trim_n; s += WUI_TK_CPU_CHUNK) {
+            int32_t m = trim_n - s < WUI_TK_CPU_CHUNK ? trim_n - s : WUI_TK_CPU_CHUNK;
+            for (int32_t j = 0; j < m * cstride; j++) {
+                buf[j] = px_scale_opacity(src[(size_t)s * (size_t)cstride + (size_t)j], opacity);
+            }
+            if (subpx) {
+                px_blend_subpx_span(k, lut_cache, row + s, buf, m, fg);
+            } else {
+                px_blend_alpha_span(k, lut_cache, row + s, buf, m, fg);
+            }
+        }
+    }
+}
+
+static WUI_TK_NOINLINE void px_glyph_blend_unpromoted_uniform(
+    const struct wui_tk_render_kernels *k, struct px_glyph_blend_state *st,
+    uint32_t *row, const uint8_t *src, int32_t n, uint32_t fg, uint32_t bg) {
+    if (!st->have_pctx || st->pctx.bg != bg) {
+        if (!st->have_fg_l) {
+            st->fg_l = (int)wui_tk_blend_lum16_raw(fg);
+            st->have_fg_l = true;
+        }
+        wui_tk_blend_pair_init_fg_lum(&st->pctx, fg, st->fg_l, bg);
+        st->have_pctx = true;
+    }
+#if defined(WUI_TK_KERNEL_NEON)
+    if (k->isa == WUI_TK_ISA_NEON) {
+        wui_tk_blend_const_bg_neon(row, src, n, &st->pctx, false);
+        return;
+    }
+#endif
+    (void)k;
+    wui_tk_blend_const_bg_scalar(row, src, n, &st->pctx, false);
+}
+
 static void px_paint_glyph(
     const struct wui_tk_render_kernels *k, struct px_text_lut_cache *lut_cache,
+    struct px_glyph_blend_state *st,
     uint32_t *px, int32_t stride, int32_t width, int32_t height,
     int32_t x0, int32_t y0, const wui_tk_glyph *g, uint32_t fg,
     int32_t cell_h, int32_t glyph_rows, wui_tk_rect2i clip) {
@@ -2839,33 +3663,30 @@ static void px_paint_glyph(
         ? (((UINT64_C(1) << n) - 1u) << off)
         : ~UINT64_C(0);
 
-    if (g->has_color && g->color) {
-        for (int32_t y = y_start; y < y_end; y++) {
-            int32_t lo = off;
-            int32_t hi = off + n;
-            if (has_single_mask) {
-                uint64_t m = g->row_masks[y] & vis_mask;
-                if (!m) {
-                    continue;
-                }
-                lo = wui_tk_trailing_zeros64(m);
-                hi = 64 - wui_tk_leading_zeros64(m);
-            } else if (has_wide_mask) {
-                if (!px_glyph_row_bounds_wide(g, y, off, n, &lo, &hi)) {
-                    continue;
-                }
-            }
-            uint32_t *row = px + (size_t)((int64_t)y0 + y) * (size_t)stride + (sx + (lo - off));
-            k->compose_color(row, g->color + (size_t)y * (size_t)g->width + lo, hi - lo, false);
-        }
+    if (WUI_TK_EXPECT(g->has_color && g->color, 0)) {
+        px_paint_glyph_color(
+            k, px, stride, sx, y0, off, n, y_start, y_end, g,
+            has_single_mask, has_wide_mask, vis_mask);
         return;
     }
     unsigned opacity = fg >> 24;
     if (!opacity) {
         return;
     }
-    int32_t cstride = subpx ? 3 : 1;
-    uint8_t buf[WUI_TK_CPU_CHUNK * 3];
+    if (WUI_TK_EXPECT(opacity != 255u, 0)) {
+        px_paint_glyph_faded(
+            k, lut_cache, px, stride, sx, y0, off, n, y_start, y_end, g, fg,
+            opacity, subpx, has_single_mask, has_wide_mask, vis_mask);
+        return;
+    }
+    if (WUI_TK_EXPECT(subpx, 0)) {
+        px_paint_glyph_subpx(
+            k, lut_cache, px, stride, sx, y0, off, n, y_start, y_end, g, fg,
+            has_single_mask, has_wide_mask, vis_mask);
+        return;
+    }
+
+    st->have_miss_bg = false;
     for (int32_t y = y_start; y < y_end; y++) {
         int32_t lo = off;
         int32_t hi = off + n;
@@ -2883,26 +3704,40 @@ static void px_paint_glyph(
         }
         int32_t trim_n = hi - lo;
         uint32_t *row = px + (size_t)((int64_t)y0 + y) * (size_t)stride + (sx + (lo - off));
-        const uint8_t *src = (subpx ? g->subpx[y] : g->alpha[y]) + (size_t)lo * (size_t)cstride;
-        if (opacity == 255u) {
-            if (subpx) {
-                px_blend_subpx_span(k, lut_cache, row, src, trim_n, fg);
-            } else {
-                px_blend_alpha_span(k, lut_cache, row, src, trim_n, fg);
+        const uint8_t *src = g->alpha[y] + lo;
+        if (px_uniform(row, trim_n)) {
+            uint32_t bg = row[0];
+            if (bg == fg) {
+                continue;
+            }
+            if (st->lut && bg == st->lut_bg) {
+                px_compose_alpha_lut_inline(k, row, src, trim_n, st->lut);
+                continue;
+            }
+            if (!st->have_miss_bg || bg != st->miss_bg) {
+                const uint32_t *nlut = px_lut_lookup_alpha(lut_cache, fg, bg);
+                if (nlut) {
+                    st->lut = nlut;
+                    st->lut_bg = bg;
+                    px_compose_alpha_lut_inline(k, row, src, trim_n, nlut);
+                    continue;
+                }
+                st->miss_bg = bg;
+                st->have_miss_bg = true;
+            }
+            px_glyph_blend_unpromoted_uniform(k, st, row, src, trim_n, fg, bg);
+            continue;
+        }
+        if (trim_n <= 32) {
+            for (int32_t j = 0; j < trim_n; j++) {
+                px_blend_px_opaque_cached(
+                    lut_cache, &row[j], src[j], fg, &st->fg_l, &st->have_fg_l,
+                    &st->lut, &st->lut_bg, &st->miss_bg, &st->have_miss_bg,
+                    &st->pctx, &st->have_pctx);
             }
             continue;
         }
-        for (int32_t s = 0; s < trim_n; s += WUI_TK_CPU_CHUNK) {
-            int32_t m = trim_n - s < WUI_TK_CPU_CHUNK ? trim_n - s : WUI_TK_CPU_CHUNK;
-            for (int32_t j = 0; j < m * cstride; j++) {
-                buf[j] = px_scale_opacity(src[(size_t)s * (size_t)cstride + (size_t)j], opacity);
-            }
-            if (subpx) {
-                px_blend_subpx_span(k, lut_cache, row + s, buf, m, fg);
-            } else {
-                px_blend_alpha_span(k, lut_cache, row + s, buf, m, fg);
-            }
-        }
+        k->blend_any(row, src, trim_n, fg);
     }
 }
 
@@ -2921,6 +3756,14 @@ static void px_paint_text(
     int32_t glyph_rows = (int32_t)wui_tk_font_instance_metrics(fi)->cell_h;
     uint16_t flags = wui_tk_font_style_of_grid_text(op->grid_text.flags);
     uint32_t fg = wui_tk_color_to_argb32(op->color0);
+    struct px_glyph_blend_state st;
+    st.lut = (lut_cache->alpha_lut && lut_cache->alpha_fg == fg) ? lut_cache->alpha_lut : NULL;
+    st.lut_bg = st.lut ? lut_cache->alpha_bg : 0u;
+    st.miss_bg = 0u;
+    st.have_miss_bg = false;
+    st.have_pctx = false;
+    st.fg_l = 0;
+    st.have_fg_l = false;
     int64_t tx = op->bounds_px.x;
     int64_t clip_right = (int64_t)text_clip.x + text_clip.width + 128;
     for (size_t i = 0u; i < text.len;) {
@@ -2941,7 +3784,7 @@ static void px_paint_text(
         if (tx + 382 > text_clip.x) {
             const wui_tk_glyph *g = wui_tk_glyph_cache_fetch(fi, cp, flags);
             int32_t gx = tx > INT32_MAX ? INT32_MAX : (tx < INT32_MIN ? INT32_MIN : (int32_t)tx);
-            px_paint_glyph(k, lut_cache, px, stride, width, height, gx, op->bounds_px.y,
+            px_paint_glyph(k, lut_cache, &st, px, stride, width, height, gx, op->bounds_px.y,
                            g, fg, op->grid_text.cell_h, glyph_rows, text_clip);
         }
         tx += (int64_t)cells * op->grid_text.advance;
@@ -2954,10 +3797,10 @@ static void px_paint_text(
 /* Converts a straight-alpha RGBA8 texel to a premultiplied 0xAARRGGBB word whose alpha is
  * scaled by opacity. */
 static inline uint32_t px_premul_rgba8(const uint8_t *p, unsigned opacity) {
-    unsigned a = ((unsigned)p[3] * opacity + 127u) / 255u;
-    unsigned r = ((unsigned)p[0] * a + 127u) / 255u;
-    unsigned g = ((unsigned)p[1] * a + 127u) / 255u;
-    unsigned b = ((unsigned)p[2] * a + 127u) / 255u;
+    unsigned a = px_div255_round((unsigned)p[3] * opacity);
+    unsigned r = px_div255_round((unsigned)p[0] * a);
+    unsigned g = px_div255_round((unsigned)p[1] * a);
+    unsigned b = px_div255_round((unsigned)p[2] * a);
     return ((uint32_t)a << 24) | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
 }
 
@@ -2989,6 +3832,11 @@ static void px_blit_atlas_glyph(
     const uint32_t fg_opaque = fg | 0xFF000000u;
     const bool color = (g->flags & WUI_TK_GLYPH_COLOR) != 0u && atlas->rgba8_pixels;
     const bool subpx = !color && (g->flags & WUI_TK_GLYPH_SUBPX) != 0u && atlas->rgba8_pixels;
+    const uint32_t *lut = (!color && !subpx && lut_cache->alpha_lut &&
+                           lut_cache->alpha_fg == fg_opaque)
+        ? lut_cache->alpha_lut
+        : NULL;
+    uint32_t lut_bg = lut ? lut_cache->alpha_bg : 0u;
     for (int64_t y = y0; y < y1; y++) {
         size_t atlas_row = (size_t)g->atlas_y + (size_t)(y - gy);
         uint32_t *row = px + (size_t)y * (size_t)stride + (size_t)x0;
@@ -3018,7 +3866,21 @@ static void px_blit_atlas_glyph(
         } else {
             const uint8_t *src = atlas->r8_pixels + atlas_row * atlas->r8_stride + col;
             if (opacity == 255u) {
-                px_blend_alpha_span(k, lut_cache, row, src, n, fg_opaque);
+                if (px_uniform(row, n)) {
+                    uint32_t bg = row[0];
+                    if (!lut || bg != lut_bg) {
+                        const uint32_t *nlut = px_lut_lookup_alpha(lut_cache, fg_opaque, bg);
+                        if (nlut) {
+                            lut = nlut;
+                            lut_bg = bg;
+                        }
+                    }
+                    if (lut && bg == lut_bg) {
+                        px_compose_alpha_lut_inline(k, row, src, n, lut);
+                        continue;
+                    }
+                }
+                k->blend_any(row, src, n, fg_opaque);
                 continue;
             }
             uint8_t buf[WUI_TK_CPU_CHUNK];
@@ -3097,7 +3959,7 @@ static inline uint32_t px_image_scaled(uint32_t value, int32_t scale) {
 }
 
 static inline uint32_t px_image_over_channel(uint32_t src, uint32_t bg, uint32_t inv) {
-    uint32_t v = src + (bg * inv + 127u) / 255u;
+    uint32_t v = src + px_div255_round(bg * inv);
     return v > 255u ? 255u : v;
 }
 
@@ -3292,6 +4154,29 @@ static void px_blit_image_over_1to1_avx512(
 
 #elif defined(WUI_TK_KERNEL_NEON)
 
+static inline WUI_TK_ALWAYS_INLINE void px_blit_image_over_4_neon(
+    uint32_t *d, uint32x4_t sv, uint8x16_t a_tbl, uint16x8_t c128) {
+    if (vminvq_u32(sv) >= 0xFF000000u) {
+        vst1q_u32(d, sv);
+        return;
+    }
+    if (vmaxvq_u32(sv) < 0x01000000u) {
+        return;
+    }
+    uint8x16_t sb = vreinterpretq_u8_u32(sv);
+    uint8x16_t bgb = vreinterpretq_u8_u32(vld1q_u32(d));
+    uint8x16_t ab = vqtbl1q_u8(sb, a_tbl);
+    uint8x16_t nz = vtstq_u8(ab, ab);
+    uint8x16_t s_clean = vandq_u8(sb, nz);
+    uint8x16_t inv_b = vmvnq_u8(ab);
+    uint16x8_t u_lo = vmlal_u8(c128, vget_low_u8(bgb), vget_low_u8(inv_b));
+    uint16x8_t u_hi = vmlal_high_u8(c128, bgb, inv_b);
+    uint8x8_t q_lo = vshrn_n_u16(vaddq_u16(u_lo, vshrq_n_u16(u_lo, 8)), 8);
+    uint8x8_t q_hi = vshrn_n_u16(vaddq_u16(u_hi, vshrq_n_u16(u_hi, 8)), 8);
+    uint8x16_t q = vcombine_u8(q_lo, q_hi);
+    vst1q_u32(d, vreinterpretq_u32_u8(vqaddq_u8(s_clean, q)));
+}
+
 static void px_blit_image_over_1to1_neon(
     uint32_t *dst, int32_t dst_stride, const uint32_t *src, int32_t src_stride,
     int32_t w, int32_t h) {
@@ -3299,35 +4184,36 @@ static void px_blit_image_over_1to1_neon(
         3, 3, 3, 3, 7, 7, 7, 7, 11, 11, 11, 11, 15, 15, 15, 15
     };
     uint8x16_t a_tbl = vld1q_u8(a_idx);
-    uint32x4_t alpha_mask = vdupq_n_u32(0xFF000000u);
     uint16x8_t c128 = vdupq_n_u16(128u);
 
     for (int32_t y = 0; y < h; y++) {
         uint32_t *d = dst + (size_t)y * (size_t)dst_stride;
         const uint32_t *s = src + (size_t)y * (size_t)src_stride;
         int32_t x = 0;
+        for (; x + 16 <= w; x += 16) {
+            uint32x4_t s0 = vld1q_u32(s + x);
+            uint32x4_t s1 = vld1q_u32(s + x + 4);
+            uint32x4_t s2 = vld1q_u32(s + x + 8);
+            uint32x4_t s3 = vld1q_u32(s + x + 12);
+            uint32x4_t all_and = vandq_u32(vandq_u32(s0, s1), vandq_u32(s2, s3));
+            if (vminvq_u32(all_and) >= 0xFF000000u) {
+                vst1q_u32(d + x, s0);
+                vst1q_u32(d + x + 4, s1);
+                vst1q_u32(d + x + 8, s2);
+                vst1q_u32(d + x + 12, s3);
+                continue;
+            }
+            uint32x4_t all_or = vorrq_u32(vorrq_u32(s0, s1), vorrq_u32(s2, s3));
+            if (vmaxvq_u32(all_or) < 0x01000000u) {
+                continue;
+            }
+            px_blit_image_over_4_neon(d + x, s0, a_tbl, c128);
+            px_blit_image_over_4_neon(d + x + 4, s1, a_tbl, c128);
+            px_blit_image_over_4_neon(d + x + 8, s2, a_tbl, c128);
+            px_blit_image_over_4_neon(d + x + 12, s3, a_tbl, c128);
+        }
         for (; x + 4 <= w; x += 4) {
-            uint32x4_t sv = vld1q_u32(s + x);
-            uint32x4_t sa = vandq_u32(sv, alpha_mask);
-            if (vmaxvq_u32(sa) == 0u) {
-                continue;
-            }
-            if (vminvq_u32(sa) == 0xFF000000u) {
-                vst1q_u32(d + x, sv);
-                continue;
-            }
-            uint8x16_t sb = vreinterpretq_u8_u32(sv);
-            uint8x16_t bgb = vreinterpretq_u8_u32(vld1q_u32(d + x));
-            uint8x16_t ab = vqtbl1q_u8(sb, a_tbl);
-            uint8x16_t nz = vtstq_u8(ab, ab);
-            uint8x16_t s_clean = vandq_u8(sb, nz);
-            uint8x16_t inv_b = vmvnq_u8(ab);
-            uint16x8_t u_lo = vmlal_u8(c128, vget_low_u8(bgb), vget_low_u8(inv_b));
-            uint16x8_t u_hi = vmlal_high_u8(c128, bgb, inv_b);
-            uint8x8_t q_lo = vshrn_n_u16(vaddq_u16(u_lo, vshrq_n_u16(u_lo, 8)), 8);
-            uint8x8_t q_hi = vshrn_n_u16(vaddq_u16(u_hi, vshrq_n_u16(u_hi, 8)), 8);
-            uint8x16_t q = vcombine_u8(q_lo, q_hi);
-            vst1q_u32(d + x, vreinterpretq_u32_u8(vqaddq_u8(s_clean, q)));
+            px_blit_image_over_4_neon(d + x, vld1q_u32(s + x), a_tbl, c128);
         }
         for (; x < w; x++) {
             d[x] = px_image_over(s[x], d[x]);
@@ -3394,10 +4280,10 @@ static inline uint32_t px_image_scale_cov(uint32_t premul, uint32_t cov) {
     if (cov == 0u) {
         return 0u;
     }
-    uint32_t a = ((premul >> 24) * cov + 127u) / 255u;
-    uint32_t r = (((premul >> 16) & 0xFFu) * cov + 127u) / 255u;
-    uint32_t g = (((premul >> 8) & 0xFFu) * cov + 127u) / 255u;
-    uint32_t b = ((premul & 0xFFu) * cov + 127u) / 255u;
+    uint32_t a = px_div255_round((premul >> 24) * cov);
+    uint32_t r = px_div255_round(((premul >> 16) & 0xFFu) * cov);
+    uint32_t g = px_div255_round(((premul >> 8) & 0xFFu) * cov);
+    uint32_t b = px_div255_round((premul & 0xFFu) * cov);
     return (a << 24) | (r << 16) | (g << 8) | b;
 }
 
@@ -3738,10 +4624,10 @@ static inline uint32_t px_lerp_argb(uint32_t fg, uint32_t bg, uint8_t m) {
         return fg;
     }
     unsigned inv = 255u - (unsigned)m;
-    unsigned a = (((fg >> 24) * (unsigned)m) + ((bg >> 24) * inv) + 127u) / 255u;
-    unsigned r = ((((fg >> 16) & 0xFFu) * (unsigned)m) + (((bg >> 16) & 0xFFu) * inv) + 127u) / 255u;
-    unsigned g = ((((fg >> 8) & 0xFFu) * (unsigned)m) + (((bg >> 8) & 0xFFu) * inv) + 127u) / 255u;
-    unsigned b = (((fg & 0xFFu) * (unsigned)m) + ((bg & 0xFFu) * inv) + 127u) / 255u;
+    unsigned a = px_div255_round((fg >> 24) * (unsigned)m + (bg >> 24) * inv);
+    unsigned r = px_div255_round(((fg >> 16) & 0xFFu) * (unsigned)m + ((bg >> 16) & 0xFFu) * inv);
+    unsigned g = px_div255_round(((fg >> 8) & 0xFFu) * (unsigned)m + ((bg >> 8) & 0xFFu) * inv);
+    unsigned b = px_div255_round((fg & 0xFFu) * (unsigned)m + (bg & 0xFFu) * inv);
     return (a << 24) | (r << 16) | (g << 8) | b;
 }
 
@@ -3887,6 +4773,7 @@ static void render_scene_cpu_clipped_images(
     wui_tk_font_instance *fi = NULL;
     bool fi_resolved = false;
     struct px_text_lut_cache lut_cache = {0};
+    struct px_rrect_corner_cache *rrect_cache = &g_px_rrect_cache_tls;
     const struct wui_tk_render_kernels *k = px_scene_kernels();
     wui_tk_srgb_ensure_luts();
 
@@ -3900,7 +4787,8 @@ static void render_scene_cpu_clipped_images(
     struct px_rclip *rclips = inline_rclips;
     uint32_t rclip_cap = sizeof(inline_rclips) / sizeof(inline_rclips[0]);
     uint32_t rclip_count = 0u;
-    struct px_rclip_save rclip_save = {0};
+    struct px_rclip_save rclip_save;
+    rclip_save.count = 0;
     rclip_save.buf = rclip_save.inline_buf;
     rclip_save.cap = sizeof(rclip_save.inline_buf) / sizeof(rclip_save.inline_buf[0]);
 
@@ -3972,9 +4860,79 @@ static void render_scene_cpu_clipped_images(
             if (px_op_outside_clip(op, active)) {
                 break;
             }
-            wui_tk_rect2i vis = wui_tk_rect2i_intersect(op->bounds_px, active);
-            bool masked = px_rclips_save_bg(
-                &rclip_save, rclips, rclip_count, vis, out_xrgb, stride_pixels);
+            if (rclip_count == 0u && op->blend == WUI_TK_BLEND_PREMUL &&
+                !(op->flags & WUI_TK_OP_FLAG_RECT_F) &&
+                (op->kind == WUI_TK_OP_BLEND_RECT || (int32_t)op->corner_radii[0] <= 0)) {
+                uint32_t col0 = wui_tk_color_to_argb32(op->color0);
+                uint8_t a0 = (op->kind == WUI_TK_OP_BLEND_RECT)
+                    ? op->opacity
+                    : (uint8_t)(col0 >> 24);
+                if (a0 > 0u && a0 < 255u && i + 1u < scene->op_count) {
+                    struct px_batch_rect batch[PX_BLEND_RECT_BATCH_MAX];
+                    int nb = 0;
+                    uint32_t j = i;
+                    wui_tk_rect2i fb_rect = wui_tk_rect2i_make(0, 0, width, height);
+                    for (; j < scene->op_count && nb < PX_BLEND_RECT_BATCH_MAX; j++) {
+                        const wui_tk_scene_op *nop = &scene->ops[j];
+                        if (!(nop->flags & WUI_TK_OP_FLAG_PIXEL_COORDS)) {
+                            continue;
+                        }
+                        if ((nop->kind != WUI_TK_OP_BLEND_RECT && nop->kind != WUI_TK_OP_RECT) ||
+                            nop->blend != WUI_TK_BLEND_PREMUL ||
+                            (nop->flags & WUI_TK_OP_FLAG_RECT_F) != 0u ||
+                            (nop->kind == WUI_TK_OP_RECT && (int32_t)nop->corner_radii[0] > 0)) {
+                            break;
+                        }
+                        uint32_t c = wui_tk_color_to_argb32(nop->color0);
+                        uint8_t a = (nop->kind == WUI_TK_OP_BLEND_RECT)
+                            ? nop->opacity
+                            : (uint8_t)(c >> 24);
+                        if (a == 255u) {
+                            break;
+                        }
+                        if (!a) {
+                            continue;
+                        }
+                        wui_tk_rect2i cr = wui_tk_rect2i_intersect(
+                            wui_tk_rect2i_intersect(nop->bounds_px, active), fb_rect);
+                        if (wui_tk_rect2i_is_empty(cr)) {
+                            continue;
+                        }
+                        if (nop->kind == WUI_TK_OP_BLEND_RECT) {
+                            c |= 0xFF000000u;
+                        }
+                        batch[nb++] = (struct px_batch_rect){
+                            .x0 = cr.x,
+                            .y0 = cr.y,
+                            .x1 = cr.x + cr.width,
+                            .y1 = cr.y + cr.height,
+                            .color = c,
+                            .fg_l = (int)wui_tk_blend_lum16_raw(c),
+                            .a = a,
+                        };
+                    }
+                    if (nb >= 2) {
+                        bool overlap = false;
+                        for (int a = 0; a < nb && !overlap; a++) {
+                            for (int b = a + 1; b < nb; b++) {
+                                if (batch[a].x0 < batch[b].x1 && batch[b].x0 < batch[a].x1 &&
+                                    batch[a].y0 < batch[b].y1 && batch[b].y0 < batch[a].y1) {
+                                    overlap = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (overlap) {
+                            px_blend_rect_batch(k, out_xrgb, stride_pixels, batch, nb);
+                            i = j - 1u;
+                            break;
+                        }
+                    }
+                }
+            }
+            bool masked = rclip_count != 0u && px_rclips_save_bg(
+                &rclip_save, rclips, rclip_count,
+                wui_tk_rect2i_intersect(op->bounds_px, active), out_xrgb, stride_pixels);
             if ((op->flags & WUI_TK_OP_FLAG_RECT_F) != 0u) {
                 px_paint_float_op(out_xrgb, stride_pixels, width, height, scene, op, active);
             } else {
@@ -3985,11 +4943,12 @@ static void render_scene_cpu_clipped_images(
                     op->blend == WUI_TK_BLEND_PREMUL) {
                     if (stroke > 0) {
                         px_paint_rounded_rect_stroke(
-                            k, out_xrgb, stride_pixels, width, height,
+                            k, &lut_cache, rrect_cache, out_xrgb, stride_pixels, width, height,
                             op->bounds_px, radius, stroke, active, col);
                     } else {
-                        px_paint_rounded_rect(k, out_xrgb, stride_pixels, width, height,
-                                              op->bounds_px, radius, active, col);
+                        px_paint_rounded_rect(
+                            k, &lut_cache, rrect_cache, out_xrgb, stride_pixels, width, height,
+                            op->bounds_px, radius, active, col);
                     }
                 } else {
                     int alpha = (op->kind == WUI_TK_OP_BLEND_RECT) ? (int)op->opacity : -1;
@@ -4011,9 +4970,9 @@ static void render_scene_cpu_clipped_images(
         case WUI_TK_OP_LINEAR_GRADIENT:
         case WUI_TK_OP_RADIAL_GRADIENT:
             if (!px_op_outside_clip(op, active)) {
-                wui_tk_rect2i vis = wui_tk_rect2i_intersect(op->bounds_px, active);
-                bool masked = px_rclips_save_bg(
-                    &rclip_save, rclips, rclip_count, vis, out_xrgb, stride_pixels);
+                bool masked = rclip_count != 0u && px_rclips_save_bg(
+                    &rclip_save, rclips, rclip_count,
+                    wui_tk_rect2i_intersect(op->bounds_px, active), out_xrgb, stride_pixels);
                 px_paint_float_op(out_xrgb, stride_pixels, width, height, scene, op, active);
                 if (masked) {
                     px_rclips_apply_mask(&rclip_save, rclips, rclip_count, out_xrgb, stride_pixels);
@@ -4022,9 +4981,9 @@ static void render_scene_cpu_clipped_images(
             break;
         case WUI_TK_OP_CIRCLE:
             if (!px_op_outside_clip(op, active)) {
-                wui_tk_rect2i vis = wui_tk_rect2i_intersect(op->bounds_px, active);
-                bool masked = px_rclips_save_bg(
-                    &rclip_save, rclips, rclip_count, vis, out_xrgb, stride_pixels);
+                bool masked = rclip_count != 0u && px_rclips_save_bg(
+                    &rclip_save, rclips, rclip_count,
+                    wui_tk_rect2i_intersect(op->bounds_px, active), out_xrgb, stride_pixels);
                 px_paint_circle(k, out_xrgb, stride_pixels, width, height,
                                 op->bounds_px, (int32_t)op->param0, active,
                                 wui_tk_color_to_argb32(op->color0), op->opacity);
@@ -4035,10 +4994,10 @@ static void render_scene_cpu_clipped_images(
             break;
         case WUI_TK_OP_SHADOW:
             if (!px_op_outside_clip(op, active)) {
-                wui_tk_rect2i vis = wui_tk_rect2i_intersect(op->bounds_px, active);
-                bool masked = px_rclips_save_bg(
-                    &rclip_save, rclips, rclip_count, vis, out_xrgb, stride_pixels);
-                px_paint_shadow(k, out_xrgb, stride_pixels, width, height,
+                bool masked = rclip_count != 0u && px_rclips_save_bg(
+                    &rclip_save, rclips, rclip_count,
+                    wui_tk_rect2i_intersect(op->bounds_px, active), out_xrgb, stride_pixels);
+                px_paint_shadow(k, &lut_cache, out_xrgb, stride_pixels, width, height,
                                 op->bounds_px, (int32_t)op->corner_radii[0],
                                 (int32_t)op->stroke_width, active,
                                 wui_tk_color_to_argb32(op->color0));
@@ -4063,7 +5022,7 @@ static void render_scene_cpu_clipped_images(
                 fi_resolved = true;
             }
             if (fi) {
-                bool masked = px_rclips_save_bg(
+                bool masked = rclip_count != 0u && px_rclips_save_bg(
                     &rclip_save, rclips, rclip_count, text_clip, out_xrgb, stride_pixels);
                 px_paint_text(k, &lut_cache, fi, out_xrgb, stride_pixels, width, height,
                               scene, op, text_clip);
@@ -4085,7 +5044,7 @@ static void render_scene_cpu_clipped_images(
             if (!lut_cache.luts) {
                 lut_cache.luts = px_luts_get();
             }
-            bool masked = px_rclips_save_bg(
+            bool masked = rclip_count != 0u && px_rclips_save_bg(
                 &rclip_save, rclips, rclip_count, text_clip, out_xrgb, stride_pixels);
             px_paint_text_run(k, &lut_cache, fonts, out_xrgb, stride_pixels, scene, op, text_clip);
             if (masked) {
@@ -4095,9 +5054,9 @@ static void render_scene_cpu_clipped_images(
         }
         case WUI_TK_OP_IMAGE:
             if (!px_op_outside_clip(op, active)) {
-                wui_tk_rect2i vis = wui_tk_rect2i_intersect(op->bounds_px, active);
-                bool masked = px_rclips_save_bg(
-                    &rclip_save, rclips, rclip_count, vis, out_xrgb, stride_pixels);
+                bool masked = rclip_count != 0u && px_rclips_save_bg(
+                    &rclip_save, rclips, rclip_count,
+                    wui_tk_rect2i_intersect(op->bounds_px, active), out_xrgb, stride_pixels);
                 if ((op->flags & WUI_TK_OP_FLAG_IMAGE_CPU_PIXELS) != 0u) {
                     (void)px_paint_image(
                         k->isa, out_xrgb, stride_pixels, width, height, scene, op, active);
@@ -4194,6 +5153,33 @@ wui_tk_status wui_tk_render_scene_cpu_rgba8_images(
         if (st == WUI_TK_OK) {
             int32_t y_end = target.y + target.height;
             int32_t x_end = target.x + target.width;
+#if defined(WUI_TK_KERNEL_NEON) && defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+            static const uint8_t swiz_idx[16] = {
+                2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15
+            };
+            uint8x16_t swiz = vld1q_u8(swiz_idx);
+            for (int32_t y = target.y; y < y_end; y++) {
+                uint8_t *row = out_rgba8 + (size_t)y * (size_t)stride_bytes;
+                int32_t x = target.x;
+                for (; x + 16 <= x_end; x += 16) {
+                    uint8_t *p = row + (size_t)x * 4u;
+                    vst1q_u8(p, vqtbl1q_u8(vld1q_u8(p), swiz));
+                    vst1q_u8(p + 16, vqtbl1q_u8(vld1q_u8(p + 16), swiz));
+                    vst1q_u8(p + 32, vqtbl1q_u8(vld1q_u8(p + 32), swiz));
+                    vst1q_u8(p + 48, vqtbl1q_u8(vld1q_u8(p + 48), swiz));
+                }
+                for (; x + 4 <= x_end; x += 4) {
+                    uint8_t *p = row + (size_t)x * 4u;
+                    vst1q_u8(p, vqtbl1q_u8(vld1q_u8(p), swiz));
+                }
+                for (; x < x_end; x++) {
+                    uint8_t *p = row + (size_t)x * 4u;
+                    uint8_t t = p[0];
+                    p[0] = p[2];
+                    p[2] = t;
+                }
+            }
+#else
             for (int32_t y = target.y; y < y_end; y++) {
                 uint8_t *row = out_rgba8 + (size_t)y * (size_t)stride_bytes;
                 for (int32_t x = target.x; x < x_end; x++) {
@@ -4206,6 +5192,7 @@ wui_tk_status wui_tk_render_scene_cpu_rgba8_images(
                     p[3] = (uint8_t)((argb >> 24) & 0xFFu);
                 }
             }
+#endif
         }
         return st;
     }
@@ -4223,6 +5210,38 @@ wui_tk_status wui_tk_render_scene_cpu_rgba8_images(
     if (st == WUI_TK_OK) {
         int32_t y_end = target.y + target.height;
         int32_t x_end = target.x + target.width;
+#if defined(WUI_TK_KERNEL_NEON) && defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+        static const uint8_t swiz_idx[16] = {
+            2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15
+        };
+        uint8x16_t swiz = vld1q_u8(swiz_idx);
+        for (int32_t y = target.y; y < y_end; y++) {
+            uint8_t *dst = out_rgba8 + (size_t)y * (size_t)stride_bytes;
+            const uint32_t *src = tmp + (size_t)y * (size_t)width;
+            int32_t x = target.x;
+            for (; x + 16 <= x_end; x += 16) {
+                uint8_t *p = dst + (size_t)x * 4u;
+                const uint8_t *s = (const uint8_t *)(const void *)(src + x);
+                vst1q_u8(p, vqtbl1q_u8(vld1q_u8(s), swiz));
+                vst1q_u8(p + 16, vqtbl1q_u8(vld1q_u8(s + 16), swiz));
+                vst1q_u8(p + 32, vqtbl1q_u8(vld1q_u8(s + 32), swiz));
+                vst1q_u8(p + 48, vqtbl1q_u8(vld1q_u8(s + 48), swiz));
+            }
+            for (; x + 4 <= x_end; x += 4) {
+                uint8_t *p = dst + (size_t)x * 4u;
+                const uint8_t *s = (const uint8_t *)(const void *)(src + x);
+                vst1q_u8(p, vqtbl1q_u8(vld1q_u8(s), swiz));
+            }
+            for (; x < x_end; x++) {
+                uint32_t argb = src[x];
+                uint8_t *p = dst + (size_t)x * 4u;
+                p[0] = (uint8_t)((argb >> 16) & 0xFFu);
+                p[1] = (uint8_t)((argb >> 8) & 0xFFu);
+                p[2] = (uint8_t)(argb & 0xFFu);
+                p[3] = (uint8_t)((argb >> 24) & 0xFFu);
+            }
+        }
+#else
         for (int32_t y = target.y; y < y_end; y++) {
             uint8_t *dst = out_rgba8 + (size_t)y * (size_t)stride_bytes;
             const uint32_t *src = tmp + (size_t)y * (size_t)width;
@@ -4235,6 +5254,7 @@ wui_tk_status wui_tk_render_scene_cpu_rgba8_images(
                 p[3] = (uint8_t)((argb >> 24) & 0xFFu);
             }
         }
+#endif
     }
     free(tmp);
     return st;

@@ -464,19 +464,22 @@ static inline wui_tk_color wui_tk_color_opacity(wui_tk_color c, float opacity) {
 
 /* Rounds a float pixel value to int32_t, clamping to [0, INT32_MAX] when nonnegative. */
 static inline int32_t wui_tk_css_float_to_int(float v, bool nonnegative) {
+    if (nonnegative) {
+        if (v >= 0.0f && v < 2147483648.0f) {
+            return (int32_t)lroundf(v);
+        }
+        if (!isfinite(v) || v < 0.0f) {
+            return 0;
+        }
+        return INT32_MAX;
+    }
+    if (v > -2147483648.0f && v < 2147483648.0f) {
+        return (int32_t)lroundf(v);
+    }
     if (!isfinite(v)) {
         return 0;
     }
-    if (nonnegative && v < 0.0f) {
-        return 0;
-    }
-    if (v >= (float)INT32_MAX) {
-        return INT32_MAX;
-    }
-    if (v <= (float)INT32_MIN) {
-        return nonnegative ? 0 : INT32_MIN;
-    }
-    return (int32_t)lroundf(v);
+    return v >= 2147483648.0f ? INT32_MAX : INT32_MIN;
 }
 
 /* Resolves v to whole pixels with fallback when non-positive or overflowing. */
@@ -533,6 +536,13 @@ static inline int32_t wui_tk_css_border_edge(
 static inline int32_t wui_tk_css_border_width(
     const wui_tk_css_style *style,
     const wui_tk_css_scale_ctx *scale) {
+    if (!style || (style->has_flags & WUI_TK_CSS_HAS_BORDER_COLOR) == 0u) {
+        return 0;
+    }
+    if ((style->border_edges.edges[0].unit | style->border_edges.edges[1].unit |
+         style->border_edges.edges[2].unit | style->border_edges.edges[3].unit) == 0u) {
+        return wui_tk_css_resolve_int(style->border_width, 0.0f, 0.0f, scale, true);
+    }
     int32_t width = 0;
     for (int edge = 0; edge < 4; edge++) {
         int32_t w = wui_tk_css_border_edge(style, scale, edge);
@@ -548,6 +558,22 @@ static inline wui_tk_insets2i wui_tk_css_border_insets(
     const wui_tk_css_style *style,
     const wui_tk_css_scale_ctx *scale) {
     wui_tk_insets2i out;
+    if (!style || (style->has_flags & WUI_TK_CSS_HAS_BORDER_COLOR) == 0u) {
+        out.top = 0;
+        out.right = 0;
+        out.bottom = 0;
+        out.left = 0;
+        return out;
+    }
+    if ((style->border_edges.edges[0].unit | style->border_edges.edges[1].unit |
+         style->border_edges.edges[2].unit | style->border_edges.edges[3].unit) == 0u) {
+        int32_t w = wui_tk_css_resolve_int(style->border_width, 0.0f, 0.0f, scale, true);
+        out.top = w;
+        out.right = w;
+        out.bottom = w;
+        out.left = w;
+        return out;
+    }
     out.top = wui_tk_css_border_edge(style, scale, 0);
     out.right = wui_tk_css_border_edge(style, scale, 1);
     out.bottom = wui_tk_css_border_edge(style, scale, 2);

@@ -30,7 +30,7 @@
 #  include <malloc.h>
 #endif
 
-#define MOVE_PS_PER_BYTE_PRIOR 18
+#define MOVE_FS_PER_BYTE_PRIOR 18000
 #define MOVE_SAMPLE_BYTES 65536
 #define PAINT_SAMPLE_CELLS 64
 
@@ -56,7 +56,7 @@ struct wui_tk_grid_renderer {
     size_t cursor_band_px;
 #endif
     int64_t paint_ps;
-    int64_t move_ps;
+    int64_t move_fs;
     int paint_samples;
     uint64_t *keys;
     wui_tk_plan_span *ui;
@@ -121,11 +121,12 @@ static bool pixels_ensure(wui_tk_framebuffer *fb) {
 #ifdef WUI_TK_ENABLE_CPU_RENDER
 
 static void *worker_alloc(size_t bytes) {
-    size_t size = (bytes + 63u) & ~(size_t)63u;
+    size_t align = WUI_TK_RASTER_WORKER_ALIGN;
+    size_t size = (bytes + align - 1u) & ~(align - 1u);
 #ifdef _WIN32
-    return _aligned_malloc(size, 64);
+    return _aligned_malloc(size, align);
 #else
-    return aligned_alloc(64, size);
+    return aligned_alloc(align, size);
 #endif
 }
 
@@ -351,9 +352,119 @@ static void fill_outside(
     fill_rect(gr, px, stride, wui_tk_rect2i_make(ie.x, in.y, qe.x - ie.x, in.height), color);
 }
 
+struct move_ctx {
+    uint32_t *px;
+    int stride;
+    wui_tk_rect2i grid;
+    int ch;
+    const wui_tk_plan_move *moves;
+    int n_moves;
+    int n_stripes;
+};
+
+/* Partitions [0, grid.width) at 32-pixel (128-byte) boundaries so parallel workers
+ * do not false-share cache lines while copying disjoint vertical stripes. */
+static int move_stripe_x(wui_tk_rect2i grid, int s, int n_stripes) {
+    if (s <= 0) {
+        return 0;
+    }
+    if (s >= n_stripes) {
+        return grid.width;
+    }
+    int raw = (int)(((int64_t)grid.width * s) / n_stripes);
+    int x = ((grid.x + raw + 16) & ~31) - grid.x;
+    if (x < 0) {
+        x = 0;
+    } else if (x > grid.width) {
+        x = grid.width;
+    }
+    return x;
+}
+
+static inline void move_copy_row(uint32_t *dst, const uint32_t *src, int n) {
+#if defined(WUI_TK_KERNEL_NEON)
+    int x = 0;
+    for (; x + 32 <= n; x += 32) {
+        uint32x4_t v0 = vld1q_u32(src + x);
+        uint32x4_t v1 = vld1q_u32(src + x + 4);
+        uint32x4_t v2 = vld1q_u32(src + x + 8);
+        uint32x4_t v3 = vld1q_u32(src + x + 12);
+        uint32x4_t v4 = vld1q_u32(src + x + 16);
+        uint32x4_t v5 = vld1q_u32(src + x + 20);
+        uint32x4_t v6 = vld1q_u32(src + x + 24);
+        uint32x4_t v7 = vld1q_u32(src + x + 28);
+        vst1q_u32(dst + x, v0);
+        vst1q_u32(dst + x + 4, v1);
+        vst1q_u32(dst + x + 8, v2);
+        vst1q_u32(dst + x + 12, v3);
+        vst1q_u32(dst + x + 16, v4);
+        vst1q_u32(dst + x + 20, v5);
+        vst1q_u32(dst + x + 24, v6);
+        vst1q_u32(dst + x + 28, v7);
+    }
+    for (; x + 8 <= n; x += 8) {
+        uint32x4_t v0 = vld1q_u32(src + x);
+        uint32x4_t v1 = vld1q_u32(src + x + 4);
+        vst1q_u32(dst + x, v0);
+        vst1q_u32(dst + x + 4, v1);
+    }
+    for (; x < n; x++) {
+        dst[x] = src[x];
+    }
+#else
+    memcpy(dst, src, (size_t)n * sizeof(*dst));
+#endif
+}
+
+static void move_stripe_run(void *ctx, int worker, int begin, int end) {
+    (void)worker;
+    const struct move_ctx *mc = (const struct move_ctx *)ctx;
+    int x0 = move_stripe_x(mc->grid, begin, mc->n_stripes);
+    int x1 = move_stripe_x(mc->grid, end, mc->n_stripes);
+    if (x0 >= x1) {
+        return;
+    }
+    int n_px = x1 - x0;
+    size_t stride = (size_t)mc->stride;
+    for (int i = 0; i < mc->n_moves; i++) {
+        const wui_tk_plan_move *m = &mc->moves[i];
+        if (m->dst == m->src) {
+            continue;
+        }
+        size_t lines = (size_t)m->count * (size_t)mc->ch;
+        uint32_t *dst = mc->px + ((size_t)mc->grid.y + (size_t)m->dst * (size_t)mc->ch) * stride +
+                        mc->grid.x + x0;
+        const uint32_t *src =
+            mc->px + ((size_t)mc->grid.y + (size_t)m->src * (size_t)mc->ch) * stride +
+            mc->grid.x + x0;
+        if (m->dst < m->src) {
+            for (size_t l = 0; l < lines; l++) {
+                move_copy_row(dst + l * stride, src + l * stride, n_px);
+            }
+        } else {
+            for (size_t l = lines; l-- > 0;) {
+                move_copy_row(dst + l * stride, src + l * stride, n_px);
+            }
+        }
+    }
+}
+
 static void run_moves(
-    uint32_t *px, int stride, wui_tk_rect2i grid, int ch,
-    const wui_tk_plan_move *moves, int n) {
+    const struct wui_tk_grid_renderer *gr, uint32_t *px, int stride, wui_tk_rect2i grid, int ch,
+    const wui_tk_plan_move *moves, int n, int64_t moved_bytes) {
+    if (gr->pool && gr->n_workers > 1 && grid.width >= 128 && moved_bytes >= MOVE_SAMPLE_BYTES) {
+        struct move_ctx mc = {
+            .px = px,
+            .stride = stride,
+            .grid = grid,
+            .ch = ch,
+            .moves = moves,
+            .n_moves = n,
+            .n_stripes = gr->n_workers,
+        };
+        wui_tk_pool_run(gr->pool, mc.n_stripes, 1, move_stripe_run, &mc);
+        return;
+    }
     for (int i = 0; i < n; i++) {
         const wui_tk_plan_move *m = &moves[i];
         if (m->dst == m->src) {
@@ -366,16 +477,202 @@ static void run_moves(
             memmove(dst, src, lines * (size_t)stride * sizeof(*px));
             continue;
         }
-        size_t row_bytes = (size_t)grid.width * sizeof(*px);
         /* Distinct source and destination rows cannot overlap on one scanline,
-         * so memcpy is safe in the direction-ordered scanline loop. */
+         * so a non-overlapping row copy is safe in the direction-ordered loop. */
         if (m->dst < m->src) {
             for (size_t l = 0; l < lines; l++) {
-                memcpy(dst + l * (size_t)stride, src + l * (size_t)stride, row_bytes);
+                move_copy_row(dst + l * (size_t)stride, src + l * (size_t)stride, grid.width);
             }
         } else {
             for (size_t l = lines; l-- > 0;) {
-                memcpy(dst + l * (size_t)stride, src + l * (size_t)stride, row_bytes);
+                move_copy_row(dst + l * (size_t)stride, src + l * (size_t)stride, grid.width);
+            }
+        }
+    }
+}
+
+static bool image_rect_opaque(
+    const uint32_t *pixels, int32_t stride, int32_t x0, int32_t y0, int32_t w, int32_t h) {
+    for (int32_t y = 0; y < h; y++) {
+        const uint32_t *s = pixels + (size_t)(y0 + y) * (size_t)stride + x0;
+        int32_t x = 0;
+#if defined(WUI_TK_KERNEL_NEON)
+        for (; x + 16 <= w; x += 16) {
+            uint32x4_t a0 = vandq_u32(vld1q_u32(s + x), vld1q_u32(s + x + 4));
+            uint32x4_t a1 = vandq_u32(vld1q_u32(s + x + 8), vld1q_u32(s + x + 12));
+            if (vminvq_u32(vandq_u32(a0, a1)) < 0xFF000000u) {
+                return false;
+            }
+        }
+        for (; x + 4 <= w; x += 4) {
+            if (vminvq_u32(vld1q_u32(s + x)) < 0xFF000000u) {
+                return false;
+            }
+        }
+#endif
+        for (; x < w; x++) {
+            if ((s[x] >> 24) != 255u) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static void subtract_opaque_rect(
+    wui_tk_rect2i cov, wui_tk_rect2i grid, int rows, int ch,
+    wui_tk_plan_window *windows, int *n_windows) {
+    cov = wui_tk_rect2i_intersect(cov, grid);
+    if (wui_tk_rect2i_is_empty(cov)) {
+        return;
+    }
+    int32_t rx0 = cov.x - grid.x;
+    int32_t rx1 = cov.x + cov.width - grid.x;
+    int out_n = 0;
+    for (int i = 0; i < *n_windows; i++) {
+        wui_tk_plan_window win = windows[i];
+        int32_t y0 = win.row < rows ? grid.y + win.row * ch : grid.y + rows * ch;
+        int32_t y1 = win.row < rows ? y0 + ch : grid.y + grid.height;
+        if (cov.y <= y0 && cov.y + cov.height >= y1) {
+            if (rx0 <= win.x.x0 && rx1 >= win.x.x1) {
+                continue;
+            }
+            if (rx0 <= win.x.x0 && rx1 > win.x.x0) {
+                win.x.x0 = rx1;
+            } else if (rx0 < win.x.x1 && rx1 >= win.x.x1) {
+                win.x.x1 = rx0;
+            }
+        }
+        if (win.x.x0 < win.x.x1) {
+            windows[out_n++] = win;
+        }
+    }
+    *n_windows = out_n;
+}
+
+/* Drops or trims underlay window spans that an unclipped, 100% opaque op in scene
+ * will overwrite completely during the subsequent UI pass. Leaves out.damage and
+ * retained UI ink unchanged so future frames still repaint uncovered areas. */
+static void clip_windows_opaque_scene(
+    const wui_tk_scene *scene, wui_tk_rect2i canvas, wui_tk_rect2i grid, int rows, int ch,
+    const wui_tk_damage *ui, wui_tk_plan_window *windows, int *n_windows) {
+    if (!scene || *n_windows <= 0 || wui_tk_rect2i_is_empty(grid)) {
+        return;
+    }
+    bool ui_all = wui_tk_damage_is_all(ui);
+    if (!ui_all && ui->count <= 0) {
+        return;
+    }
+    wui_tk_rect2i bounds = scene->scope_count > 0u ? wui_tk_scene_bounds_px(scene) : canvas;
+    wui_tk_rect2i active = wui_tk_rect2i_intersect(canvas, bounds);
+    if (wui_tk_rect2i_is_empty(active)) {
+        return;
+    }
+
+    wui_tk_rect2i stack[32];
+    uint32_t depth = 0u;
+    uint32_t rclip_depths[16];
+    uint32_t rclip_count = 0u;
+
+    for (uint32_t i = 0u; i < scene->op_count && *n_windows > 0; i++) {
+        const wui_tk_scene_op *op = &scene->ops[i];
+        if (!(op->flags & WUI_TK_OP_FLAG_PIXEL_COORDS)) {
+            continue;
+        }
+        if (op->kind == WUI_TK_OP_PUSH_CLIP) {
+            if (depth < 32u) {
+                stack[depth] = active;
+            }
+            depth++;
+            active = wui_tk_rect2i_intersect(active, op->bounds_px);
+            bool any_r = op->corner_radii[0] > 0.0f || op->corner_radii[1] > 0.0f ||
+                         op->corner_radii[2] > 0.0f || op->corner_radii[3] > 0.0f;
+            if (any_r) {
+                if (rclip_count >= 16u) {
+                    return;
+                }
+                rclip_depths[rclip_count++] = depth;
+            }
+            continue;
+        }
+        if (op->kind == WUI_TK_OP_POP_CLIP) {
+            if (depth > 0u) {
+                while (rclip_count > 0u && rclip_depths[rclip_count - 1u] >= depth) {
+                    rclip_count--;
+                }
+                depth--;
+                if (depth < 32u) {
+                    active = stack[depth];
+                } else {
+                    return;
+                }
+            }
+            continue;
+        }
+        if (depth > 32u || rclip_count > 0u || wui_tk_rect2i_is_empty(active)) {
+            continue;
+        }
+
+        wui_tk_rect2i opaque_r = wui_tk_rect2i_make(0, 0, 0, 0);
+        if (op->kind == WUI_TK_OP_RECT && !(op->flags & WUI_TK_OP_FLAG_RECT_F) &&
+            (int32_t)op->corner_radii[0] <= 0 && op->color0.a == 255u &&
+            (op->blend == WUI_TK_BLEND_PREMUL || op->blend == WUI_TK_BLEND_NONE)) {
+            opaque_r = wui_tk_rect2i_intersect(op->bounds_px, active);
+        } else if (op->kind == WUI_TK_OP_BLEND_RECT && op->opacity == 255u &&
+                   (op->blend == WUI_TK_BLEND_PREMUL || op->blend == WUI_TK_BLEND_NONE)) {
+            opaque_r = wui_tk_rect2i_intersect(op->bounds_px, active);
+        } else if (op->kind == WUI_TK_OP_IMAGE &&
+                   (op->flags & WUI_TK_OP_FLAG_IMAGE_CPU_PIXELS) != 0u &&
+                   (op->flags & WUI_TK_OP_FLAG_IMAGE_LINEAR) == 0u &&
+                   (int32_t)op->corner_radii[0] <= 0 && op->opacity >= 255u) {
+            uint32_t tint = wui_tk_color_to_argb32(op->color0);
+            const wui_tk_image_ref *img = (tint == 0u || tint == 0xFFFFFFFFu)
+                ? wui_tk_scene_op_cpu_image(scene, op)
+                : NULL;
+            wui_tk_rect2i dst = op->bounds_px;
+            wui_tk_rect2i uv = op->uv_px;
+            if (img && img->pixels && img->size.x > 0 && img->size.y > 0 &&
+                dst.width > 0 && dst.height > 0 &&
+                dst.width == uv.width && dst.height == uv.height &&
+                uv.x >= 0 && uv.y >= 0 &&
+                uv.x + uv.width <= img->size.x && uv.y + uv.height <= img->size.y) {
+                wui_tk_rect2i cand = wui_tk_rect2i_intersect(
+                    wui_tk_rect2i_intersect(dst, active), grid);
+                if (!wui_tk_rect2i_is_empty(cand)) {
+                    int32_t min_y = cand.y + cand.height;
+                    int32_t max_y = cand.y;
+                    int32_t rx0 = cand.x - grid.x;
+                    int32_t rx1 = cand.x + cand.width - grid.x;
+                    for (int w = 0; w < *n_windows; w++) {
+                        const wui_tk_plan_window *win = &windows[w];
+                        int32_t y0 = win->row < rows ? grid.y + win->row * ch : grid.y + rows * ch;
+                        int32_t y1 = win->row < rows ? y0 + ch : grid.y + grid.height;
+                        if (cand.y <= y0 && cand.y + cand.height >= y1 &&
+                            rx0 < win->x.x1 && rx1 > win->x.x0) {
+                            if (y0 < min_y) min_y = y0;
+                            if (y1 > max_y) max_y = y1;
+                        }
+                    }
+                    if (min_y < max_y) {
+                        int32_t sx0 = uv.x + (cand.x - dst.x);
+                        int32_t sy0 = uv.y + (min_y - dst.y);
+                        if (image_rect_opaque(img->pixels, img->size.x, sx0, sy0,
+                                              cand.width, max_y - min_y)) {
+                            opaque_r = wui_tk_rect2i_make(cand.x, min_y, cand.width, max_y - min_y);
+                        }
+                    }
+                }
+            }
+        }
+        if (wui_tk_rect2i_is_empty(opaque_r)) {
+            continue;
+        }
+        if (ui_all) {
+            subtract_opaque_rect(opaque_r, grid, rows, ch, windows, n_windows);
+        } else {
+            for (int j = 0; j < ui->count && *n_windows > 0; j++) {
+                subtract_opaque_rect(wui_tk_rect2i_intersect(opaque_r, ui->rects[j]),
+                                     grid, rows, ch, windows, n_windows);
             }
         }
     }
@@ -398,10 +695,10 @@ static bool paint_moves(
         if (moved * (int64_t)cols < WUI_TK_POOL_SERIAL_CELLS) {
             return false;
         }
-        /* Measure real move bandwidth first, then run warm parallel scroll
+        /* Measure real parallel move bandwidth first, then run warm parallel scroll
          * probes past the 2-hit cell-cache promotion frame so paint_ps reflects
          * steady-state L0-hit throughput. */
-        if (!gr->move_ps) {
+        if (!gr->move_fs) {
             return false;
         }
         if (gr->paint_samples >= 2 && gr->paint_ps) {
@@ -439,7 +736,8 @@ static bool paint_moves(
                 : (paint_jobs < pool_workers ? paint_jobs : pool_workers);
             int64_t moved_bytes = moved * (int64_t)ch * (int64_t)width *
                                   (int64_t)sizeof(uint32_t);
-            int64_t move_est = moved_bytes * gr->move_ps +
+            /* gr->move_fs already reflects parallel striped move wall-clock rate. */
+            int64_t move_est = (moved_bytes * gr->move_fs) / 1000 +
                                move_cells * gr->paint_ps / threads_move;
             int64_t paint_est = paint_cells * gr->paint_ps / threads_paint;
             if (10 * paint_est >= 9 * move_est) {
@@ -667,10 +965,18 @@ wui_tk_grid_result wui_tk_grid_draw_exec(
     const wui_tk_scene *scene = frame->ui;
     bool scene_ok = scene && wui_tk_scene_is_valid(scene);
     bool scene_draws = scene_ok && scene->op_count > 0u;
-    for (int i = 0; i < rows; i++) {
-        gr->keys[i] = grid_view->ops->row_key(grid_view->source, i);
+    const wui_tk_scene *graphics = frame->graphics;
+    bool graphics_ok = graphics && wui_tk_scene_is_valid(graphics);
+    bool behind_cells = has_grid && frame->behind_cells && wui_tk_scene_is_valid(frame->behind_cells);
+    bool behind_text = has_grid && frame->behind_text && wui_tk_scene_is_valid(frame->behind_text);
+    bool underlay = behind_cells || behind_text;
+    bool will_commit = keep && !graphics_ok && !underlay;
+    if (will_commit) {
+        for (int i = 0; i < rows; i++) {
+            gr->keys[i] = grid_view->ops->row_key(grid_view->source, i);
+        }
+        wui_tk_grid_plan_ui_ink(scene_draws ? scene : NULL, grid, ch, rows, gr->ui);
     }
-    wui_tk_grid_plan_ui_ink(scene_draws ? scene : NULL, grid, ch, rows, gr->ui);
 
     uint64_t ufont_version = (same_ui_font && has_grid)
         ? key.font_version
@@ -686,13 +992,8 @@ wui_tk_grid_result wui_tk_grid_draw_exec(
     if ((scene && !scene_ok) || ufont_version != s->ui_font_version) {
         ui_damage = NULL;
     }
-    const wui_tk_scene *graphics = frame->graphics;
-    bool graphics_ok = graphics && wui_tk_scene_is_valid(graphics);
-    bool behind_cells = has_grid && frame->behind_cells && wui_tk_scene_is_valid(frame->behind_cells);
-    bool behind_text = has_grid && frame->behind_text && wui_tk_scene_is_valid(frame->behind_text);
-    bool underlay = behind_cells || behind_text;
-    bool invalid = !keep || !s->valid || fb->fresh || frame->repaint || gr->force_full ||
-                   graphics_ok || underlay || !wui_tk_grid_surface_key_eq(&s->key, &key);
+    bool invalid = !will_commit || !s->valid || fb->fresh || frame->repaint || gr->force_full ||
+                   !wui_tk_grid_surface_key_eq(&s->key, &key);
 
     wui_tk_plan_input in = {
         .canvas = canvas,
@@ -752,6 +1053,12 @@ wui_tk_grid_result wui_tk_grid_draw_exec(
     uint32_t *px = fb->pixels;
     const bool cold = !s->valid || fb->fresh;
 
+    if (scene_draws && out.n_windows > 0 && !underlay && !graphics_ok) {
+        clip_windows_opaque_scene(
+            scene, wui_tk_rect2i_from_pos_size(wui_tk_vec2i_splat(0), canvas),
+            grid, rows, ch, &out.ui, out.windows, &out.n_windows);
+    }
+
     bool painted_moves = paint_moves(gr, &out, s->reach, rows, cols, cw, ch, grid.width);
     if (out.n_moves) {
         int64_t moved_rows = 0;
@@ -760,16 +1067,24 @@ wui_tk_grid_result wui_tk_grid_draw_exec(
         }
         int64_t moved_bytes = moved_rows * (int64_t)ch * (int64_t)grid.width *
                               (int64_t)sizeof(uint32_t);
+        if (moved_bytes >= MOVE_SAMPLE_BYTES && grid.width >= 128) {
+            cpu_pool_ensure(gr);
+        }
         bool sample_move = moved_bytes >= MOVE_SAMPLE_BYTES;
         uint64_t mt0 = sample_move ? wui_tk_time_now_ns() : 0;
-        run_moves(px, stride, grid, ch, out.moves, out.n_moves);
+        run_moves(gr, px, stride, grid, ch, out.moves, out.n_moves, moved_bytes);
         if (sample_move) {
-            int64_t dt = elapsed_ps(mt0);
-            int64_t sample = dt > 0 ? dt / moved_bytes : MOVE_PS_PER_BYTE_PRIOR;
+            int64_t dt_ns = (int64_t)(wui_tk_time_now_ns() - mt0);
+            int64_t sample = MOVE_FS_PER_BYTE_PRIOR;
+            if (dt_ns > 0) {
+                sample = dt_ns <= INT64_MAX / 1000000
+                    ? (dt_ns * 1000000) / moved_bytes
+                    : (dt_ns / moved_bytes) * 1000000;
+            }
             if (sample < 1) {
                 sample = 1;
             }
-            gr->move_ps = gr->move_ps ? (3 * gr->move_ps + sample) / 4 : sample;
+            gr->move_fs = gr->move_fs ? (3 * gr->move_fs + sample) / 4 : sample;
         }
     }
 
@@ -991,7 +1306,8 @@ bool wui_tk_grid_cursor_band_exec(
         gr->decor = wui_tk_decor_cache_create();
     }
     if (!gr->cursor_worker) {
-        size_t bytes = (sizeof(*gr->cursor_worker) + 63u) & ~(size_t)63u;
+        size_t align = WUI_TK_RASTER_WORKER_ALIGN;
+        size_t bytes = (sizeof(*gr->cursor_worker) + align - 1u) & ~(align - 1u);
         gr->cursor_worker = worker_alloc(bytes);
         if (gr->cursor_worker) {
             memset(gr->cursor_worker, 0, bytes);

@@ -1000,8 +1000,16 @@ wui_tk_vec2i wui_tk_widget_measure(wui_tk_widget *widget, wui_tk_constraints con
     }
     widget->impl.invalidation &= (uint8_t)~WUI_TK_WIDGET_INVALIDATE_MEASURE;
     wui_tk_constraints limits = constraints;
-    measure_axis_limits(widget, 0, &limits);
-    measure_axis_limits(widget, 1, &limits);
+    if (limits.min.x != limits.max.x &&
+        (limits.min.x < 0 || widget->impl.fixed_size.x > 0 ||
+         (widget->style.min_width.unit | widget->style.max_width.unit | widget->style.width.unit) != 0u)) {
+        measure_axis_limits(widget, 0, &limits);
+    }
+    if (limits.min.y != limits.max.y &&
+        (limits.min.y < 0 || widget->impl.fixed_size.y > 0 ||
+         (widget->style.min_height.unit | widget->style.max_height.unit | widget->style.height.unit) != 0u)) {
+        measure_axis_limits(widget, 1, &limits);
+    }
     wui_tk_vec2i size;
     if (widget->ops && widget->ops->measure) {
         size = widget->ops->measure(widget, limits);

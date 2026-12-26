@@ -8,9 +8,22 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+
+#if defined(__GNUC__) || defined(__clang__)
+#  define WUI_TK_LAYOUT_LIKELY(x) __builtin_expect(!!(x), 1)
+#  define WUI_TK_LAYOUT_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#  define WUI_TK_LAYOUT_NOINLINE __attribute__((noinline))
+#else
+#  define WUI_TK_LAYOUT_LIKELY(x) (x)
+#  define WUI_TK_LAYOUT_UNLIKELY(x) (x)
+#  define WUI_TK_LAYOUT_NOINLINE
+#endif
 
 #define LAYOUT_EPSILON 0.01f
-#define LAYOUT_INLINE_CAP 64u
+#define LAYOUT_INLINE_CAP 128u
 /* Available extent that the children of a scroll container receive on its growth axis. */
 #define LAYOUT_UNBOUNDED ((float)INT32_MAX)
 
@@ -33,17 +46,17 @@ typedef struct flex_axis {
 typedef struct layout_node {
     wui_tk_widget *widget;
     wui_tk_box_params params;
-    flex_axis axis[2];
     wui_tk_insets2i margin;
     float natural[2];
     float inner[2];
     float pos[2];
     float size[2];
-    size_t first_child;
-    size_t child_count;
-    bool container;
-    bool out_of_flow;
+    uint32_t first_child;
+    uint32_t child_count;
+    uint8_t container;
+    uint8_t out_of_flow;
     uint8_t scroll_axes;
+    uint8_t align;
 } layout_node;
 
 typedef struct layout_pass {
@@ -57,11 +70,13 @@ typedef struct layout_pass {
     bool measuring;
     bool applying;
     bool failed;
+    bool has_width_sensitive;
+    bool needs_measure_place;
     layout_node inline_nodes[LAYOUT_INLINE_CAP];
     size_t inline_scratch[LAYOUT_INLINE_CAP];
 } layout_pass;
 
-static void pass_init(layout_pass *pass, bool measuring, bool applying) {
+static inline void pass_init(layout_pass *pass, bool measuring, bool applying) {
     pass->nodes = pass->inline_nodes;
     pass->count = 0u;
     pass->capacity = LAYOUT_INLINE_CAP;
@@ -72,17 +87,33 @@ static void pass_init(layout_pass *pass, bool measuring, bool applying) {
     pass->measuring = measuring;
     pass->applying = applying;
     pass->failed = false;
+    pass->has_width_sensitive = false;
+    pass->needs_measure_place = false;
 }
 
-static int32_t round_edge(float value) {
+static inline int32_t round_edge(float value) {
     return wui_tk_css_float_to_int(value, false);
 }
 
-static wui_tk_vec2i raster_size(const float size[2]) {
+static inline wui_tk_vec2i raster_size(const float size[2]) {
     return wui_tk_vec2i_make(round_edge(size[0]), round_edge(size[1]));
 }
 
-static wui_tk_rect2i raster_rect(const float pos[2], const float size[2]) {
+static inline wui_tk_rect2i raster_rect(const float pos[2], const float size[2]) {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    float32x4_t v = { pos[0], pos[1], pos[0] + size[0], pos[1] + size[1] };
+    uint32x4_t ok = vandq_u32(
+        vcgtq_f32(v, vdupq_n_f32(-2147483648.0f)),
+        vcltq_f32(v, vdupq_n_f32(2147483648.0f)));
+    if (WUI_TK_LAYOUT_LIKELY(vminvq_u32(ok) != 0u)) {
+        int32x4_t r = vcvtaq_s32_f32(v);
+        int32_t left = vgetq_lane_s32(r, 0);
+        int32_t top = vgetq_lane_s32(r, 1);
+        int32_t right = vgetq_lane_s32(r, 2);
+        int32_t bottom = vgetq_lane_s32(r, 3);
+        return wui_tk_rect2i_make(left, top, right - left, bottom - top);
+    }
+#endif
     int32_t left = round_edge(pos[0]);
     int32_t top = round_edge(pos[1]);
     int32_t right = round_edge(pos[0] + size[0]);
@@ -90,9 +121,10 @@ static wui_tk_rect2i raster_rect(const float pos[2], const float size[2]) {
     return wui_tk_rect2i_make(left, top, right - left, bottom - top);
 }
 
-static bool pass_reserve(layout_pass *pass, size_t count) {
-    if (count <= pass->capacity - pass->count) {
-        return true;
+static WUI_TK_LAYOUT_NOINLINE bool pass_reserve_slow(layout_pass *pass, size_t count) {
+    if (count > (size_t)UINT32_MAX - pass->count) {
+        pass->failed = true;
+        return false;
     }
     size_t needed = pass->count + count;
     size_t capacity = pass->capacity ? pass->capacity : LAYOUT_INLINE_CAP;
@@ -121,10 +153,14 @@ static bool pass_reserve(layout_pass *pass, size_t count) {
     return true;
 }
 
-static bool pass_reserve_scratch(layout_pass *pass, size_t count) {
-    if (count <= pass->scratch_capacity) {
+static inline bool pass_reserve(layout_pass *pass, size_t count) {
+    if (WUI_TK_LAYOUT_LIKELY(count <= pass->capacity - pass->count)) {
         return true;
     }
+    return pass_reserve_slow(pass, count);
+}
+
+static WUI_TK_LAYOUT_NOINLINE bool pass_reserve_scratch_slow(layout_pass *pass, size_t count) {
     size_t capacity = pass->scratch_capacity ? pass->scratch_capacity : LAYOUT_INLINE_CAP;
     while (capacity < count) {
         capacity *= 2u;
@@ -144,7 +180,14 @@ static bool pass_reserve_scratch(layout_pass *pass, size_t count) {
     return true;
 }
 
-static bool pass_reserve_flex(layout_pass *pass, size_t count) {
+static inline bool pass_reserve_scratch(layout_pass *pass, size_t count) {
+    if (WUI_TK_LAYOUT_LIKELY(count <= pass->scratch_capacity)) {
+        return true;
+    }
+    return pass_reserve_scratch_slow(pass, count);
+}
+
+static WUI_TK_LAYOUT_NOINLINE bool pass_reserve_flex(layout_pass *pass, size_t count) {
     if (count <= pass->flex_capacity) {
         return true;
     }
@@ -162,37 +205,43 @@ static bool pass_reserve_flex(layout_pass *pass, size_t count) {
     return true;
 }
 
-static void pass_destroy(layout_pass *pass) {
-    if (pass->nodes != pass->inline_nodes) {
+static inline void pass_destroy(layout_pass *pass) {
+    if (WUI_TK_LAYOUT_UNLIKELY(pass->nodes != pass->inline_nodes)) {
         free(pass->nodes);
     }
-    if (pass->scratch != pass->inline_scratch) {
+    if (WUI_TK_LAYOUT_UNLIKELY(pass->scratch != pass->inline_scratch)) {
         free(pass->scratch);
     }
-    free(pass->flex_items);
+    if (WUI_TK_LAYOUT_UNLIKELY(pass->flex_items != NULL)) {
+        free(pass->flex_items);
+    }
 }
 
-static bool pass_start(layout_pass *pass) {
-    if (!pass_reserve(pass, 1u)) {
-        return false;
-    }
+static inline bool pass_start(layout_pass *pass) {
     pass->count = 1u;
     pass->nodes[0] = (layout_node){ 0 };
     return true;
 }
 
+static inline uint8_t widget_scroll_axes_fast(const wui_tk_widget *widget) {
+    if ((widget->style.has_flags & (WUI_TK_CSS_HAS_OVERFLOW_X | WUI_TK_CSS_HAS_OVERFLOW_Y)) == 0u) {
+        return 0u;
+    }
+    return wui_tk_widget_scroll_axes(widget);
+}
+
 static bool is_layout_container(const wui_tk_widget *widget, bool is_root) {
-    if (wui_tk_widget_is_box(widget)) {
+    if (!widget->ops) {
         return true;
     }
-    if (!widget->ops) {
+    if (wui_tk_widget_is_box(widget)) {
         return true;
     }
     return !widget->ops->layout && (!widget->ops->measure || is_root);
 }
 
 static wui_tk_box_params node_params(const wui_tk_widget *widget, wui_tk_vec2i basis) {
-    if (wui_tk_widget_is_box(widget)) {
+    if (widget->ops && wui_tk_widget_is_box(widget)) {
         const wui_tk_box *box = widget->userdata
             ? (const wui_tk_box *)widget->userdata
             : (const wui_tk_box *)widget;
@@ -219,7 +268,7 @@ static flex_axis axis_weighted(flex_axis axis, const wui_tk_css_style *style) {
     return axis;
 }
 
-static flex_axis axis_sizing(
+static WUI_TK_LAYOUT_NOINLINE flex_axis axis_sizing_slow(
     const wui_tk_widget *widget,
     int axis,
     float basis,
@@ -241,9 +290,13 @@ static flex_axis axis_sizing(
     /* A percentage of the unbounded extent inside a scroll container is indefinite, so
        it behaves as auto, as a percentage of an auto-sized CSS box does. */
     bool definite = basis < 1e9f;
-    out.min = (definite || min_v.unit != WUI_TK_CSS_UNIT_PERCENT)
+    out.min = (min_v.unit != WUI_TK_CSS_UNIT_AUTO &&
+               min_v.unit != WUI_TK_CSS_UNIT_NONE &&
+               (definite || min_v.unit != WUI_TK_CSS_UNIT_PERCENT))
         ? wui_tk_css_value_resolve(min_v, basis, 0.0f, scale) : 0.0f;
-    float max_lim = (definite || max_v.unit != WUI_TK_CSS_UNIT_PERCENT)
+    float max_lim = (max_v.unit != WUI_TK_CSS_UNIT_AUTO &&
+                     max_v.unit != WUI_TK_CSS_UNIT_NONE &&
+                     (definite || max_v.unit != WUI_TK_CSS_UNIT_PERCENT))
         ? wui_tk_css_value_resolve(max_v, basis, (float)INT32_MAX, scale) : (float)INT32_MAX;
     out.min = fmaxf(0.0f, out.min);
     out.max = fmaxf(out.min, max_lim);
@@ -276,6 +329,45 @@ static flex_axis axis_sizing(
     return out;
 }
 
+static inline flex_axis axis_sizing(
+    const wui_tk_widget *widget,
+    int axis,
+    float basis,
+    bool grow,
+    bool placing) {
+    const wui_tk_css_style *style = &widget->style;
+    if (WUI_TK_LAYOUT_LIKELY((style->has_flags &
+                              (WUI_TK_CSS_HAS_FLEX_GROW | WUI_TK_CSS_HAS_FLEX_SHRINK)) == 0u)) {
+        int32_t fixed = axis == 0 ? widget->impl.fixed_size.x : widget->impl.fixed_size.y;
+        uint32_t min_u = axis == 0 ? style->min_width.unit : style->min_height.unit;
+        uint32_t max_u = axis == 0 ? style->max_width.unit : style->max_height.unit;
+        if (WUI_TK_LAYOUT_LIKELY((min_u | max_u) == 0u)) {
+            if (fixed > 0) {
+                return (flex_axis){
+                    .kind = FLEX_FIXED,
+                    .value = (float)fixed,
+                    .min = 0.0f,
+                    .max = 0.0f,
+                    .grow = 1.0f,
+                    .shrink = 1.0f
+                };
+            }
+            uint32_t val_u = axis == 0 ? style->width.unit : style->height.unit;
+            if (WUI_TK_LAYOUT_LIKELY(val_u == 0u)) {
+                return (flex_axis){
+                    .kind = (grow && placing) ? FLEX_GROW : FLEX_FIT,
+                    .value = 0.0f,
+                    .min = 0.0f,
+                    .max = (float)INT32_MAX,
+                    .grow = 1.0f,
+                    .shrink = 1.0f
+                };
+            }
+        }
+    }
+    return axis_sizing_slow(widget, axis, basis, grow, placing);
+}
+
 static float axis_clamp(const flex_axis *axis, float natural) {
     if (axis->kind == FLEX_FIXED) {
         return axis->value;
@@ -288,8 +380,12 @@ static float axis_stretch(const flex_axis *axis, float content) {
 }
 
 static wui_tk_insets2i child_margin(const wui_tk_widget *widget, const float basis[2]) {
+    const wui_tk_css_box *m = &widget->style.margin;
+    if ((m->edges[0].unit | m->edges[1].unit | m->edges[2].unit | m->edges[3].unit) == 0u) {
+        return (wui_tk_insets2i){ 0, 0, 0, 0 };
+    }
     wui_tk_vec2i parent = wui_tk_vec2i_make(round_edge(basis[0]), round_edge(basis[1]));
-    return wui_tk_css_resolve_insets(widget->style.margin, parent, &widget->style_scale, true);
+    return wui_tk_css_resolve_insets(*m, parent, &widget->style_scale, true);
 }
 
 static float margin_start(const wui_tk_insets2i *margin, int axis) {
@@ -345,13 +441,17 @@ static float auto_minimum(const layout_node *child, const flex_axis *rule, int a
     return axis_clamp(rule, child->natural[axis]);
 }
 
-static void distribute_space(
+static WUI_TK_LAYOUT_NOINLINE void distribute_space(
     layout_pass *pass,
     size_t first,
     size_t count,
     int axis,
+    float inner_axis,
     bool floors,
     float *remaining) {
+    if (!pass_reserve_scratch(pass, count)) {
+        return;
+    }
     wui_tk_flex_item stack_items[64];
     wui_tk_flex_item *items = stack_items;
     if (count > sizeof(stack_items) / sizeof(stack_items[0])) {
@@ -362,15 +462,15 @@ static void distribute_space(
     }
     for (size_t i = 0u; i < count; i++) {
         const layout_node *child = &pass->nodes[first + i];
-        const flex_axis *rule = &child->axis[axis];
+        flex_axis rule = axis_sizing(child->widget, axis, inner_axis, false, true);
         items[i] = (wui_tk_flex_item){
             .size = child->size[axis],
-            .min_size = floors ? auto_minimum(child, rule, axis) : rule->min,
-            .max_size = rule->max,
-            .grow = rule->grow,
-            .shrink = rule->shrink,
-            .can_grow = axis_grows(rule) ? 1u : 0u,
-            .can_shrink = axis_resizable(rule) ? 1u : 0u,
+            .min_size = floors ? auto_minimum(child, &rule, axis) : rule.min,
+            .max_size = rule.max,
+            .grow = rule.grow,
+            .shrink = rule.shrink,
+            .can_grow = axis_grows(&rule) ? 1u : 0u,
+            .can_shrink = axis_resizable(&rule) ? 1u : 0u,
             .reserved = { 0u, 0u }
         };
     }
@@ -418,11 +518,11 @@ static float flow_percent_basis(
 static float flow_hypothetical(
     const layout_node *child,
     int axis,
-    float basis,
-    float percent_basis,
+    const float inner[2],
     bool placing) {
-    flex_axis rule = axis_sizing(child->widget, axis, basis, false, placing);
+    flex_axis rule = axis_sizing(child->widget, axis, inner[axis], false, placing);
     if (rule.kind == FLEX_PERCENT) {
+        float percent_basis = flow_percent_basis(child, axis, inner, 0.0f);
         return fminf(rule.max, fmaxf(rule.min, rule.value * percent_basis));
     }
     return axis_clamp(&rule, child->natural[axis]);
@@ -442,19 +542,46 @@ static void place_flow_line(
     wui_tk_box_params p = node->params;
     float gaps = child_gap(&p, count);
     float total = 0.0f;
+    bool can_grow = false;
+    bool can_shrink = false;
+    layout_node *children = pass->nodes + first;
     for (size_t i = 0u; i < count; i++) {
-        layout_node *child = &pass->nodes[first + i];
+        layout_node *child = &children[i];
         wui_tk_css_align align = child_align(child->widget, (wui_tk_css_align)p.align);
+        child->align = (uint8_t)align;
         bool stretch = align == WUI_TK_CSS_ALIGN_STRETCH;
-        for (int axis = 0; axis < 2; axis++) {
-            float percent_basis = flow_percent_basis(child, axis, inner, axis == main ? gaps : 0.0f);
-            child->axis[axis] = axis_sizing(
-                child->widget, axis, inner[axis], axis == cross && stretch, true);
-            if (child->axis[axis].kind == FLEX_PERCENT) {
-                float sz = child->axis[axis].value * percent_basis;
-                child->size[axis] = fminf(child->axis[axis].max, fmaxf(child->axis[axis].min, sz));
-            } else {
-                child->size[axis] = axis_clamp(&child->axis[axis], child->natural[axis]);
+        flex_axis main_axis = axis_sizing(child->widget, main, inner[main], false, true);
+        if (WUI_TK_LAYOUT_UNLIKELY(main_axis.kind == FLEX_PERCENT)) {
+            float percent_basis = flow_percent_basis(child, main, inner, gaps);
+            float sz = main_axis.value * percent_basis;
+            child->size[main] = fminf(main_axis.max, fmaxf(main_axis.min, sz));
+        } else {
+            child->size[main] = axis_clamp(&main_axis, child->natural[main]);
+        }
+        flex_axis cross_axis = axis_sizing(child->widget, cross, inner[cross], stretch, true);
+        if (WUI_TK_LAYOUT_UNLIKELY(cross_axis.kind == FLEX_PERCENT)) {
+            float percent_basis = flow_percent_basis(child, cross, inner, 0.0f);
+            float sz = cross_axis.value * percent_basis;
+            child->size[cross] = fminf(cross_axis.max, fmaxf(cross_axis.min, sz));
+        } else {
+            child->size[cross] = axis_clamp(&cross_axis, child->natural[cross]);
+        }
+        if (axis_grows(&main_axis) && child->size[main] < main_axis.max) {
+            can_grow = true;
+        }
+        if (axis_resizable(&main_axis) && child->size[main] > main_axis.min) {
+            can_shrink = true;
+        }
+        if (cross_axis.kind != FLEX_FIXED && cross_axis.kind != FLEX_PERCENT) {
+            float content_cross = cross_size - margin_start(&child->margin, cross) -
+                                  margin_end(&child->margin, cross);
+            /* Per CSS Flexbox, flex-shrink applies only on the main axis; an auto cross
+               size stretches regardless of flex-shrink: 0. */
+            if (stretch) {
+                child->size[cross] = axis_stretch(&cross_axis, content_cross);
+            } else if (cross_axis.shrink > 0.0f) {
+                child->size[cross] = fminf(
+                    cross_axis.max, fmaxf(cross_axis.min, fminf(child->size[cross], content_cross)));
             }
         }
         total += child->size[main] + margin_start(&child->margin, main) +
@@ -462,77 +589,83 @@ static void place_flow_line(
     }
 
     float remaining = inner[main] - total - gaps;
-    if (remaining < 0.0f || remaining > 0.0f) {
-        if (!pass_reserve_scratch(pass, count)) {
+    if (WUI_TK_LAYOUT_UNLIKELY((remaining > LAYOUT_EPSILON && can_grow) ||
+                               (remaining < -LAYOUT_EPSILON && can_shrink))) {
+        bool floors = (scroll_growth_axis(node) & axis_bit(main)) != 0u;
+        distribute_space(pass, first, count, main, inner[main], floors, &remaining);
+        if (pass->failed) {
             return;
         }
-        bool floors = (scroll_growth_axis(node) & axis_bit(main)) != 0u;
-        distribute_space(pass, first, count, main, floors, &remaining);
-    }
-
-    total = 0.0f;
-    for (size_t i = 0u; i < count; i++) {
-        layout_node *child = &pass->nodes[first + i];
-        flex_axis *axis = &child->axis[cross];
-        float content_cross = cross_size - margin_start(&child->margin, cross) -
-                              margin_end(&child->margin, cross);
-        float sz = child->size[cross];
-        if (axis->kind != FLEX_FIXED && axis->kind != FLEX_PERCENT) {
-            /* Per CSS Flexbox, flex-shrink applies only on the main axis; an auto cross
-               size stretches regardless of flex-shrink: 0. */
-            if (child_align(child->widget, (wui_tk_css_align)p.align) == WUI_TK_CSS_ALIGN_STRETCH) {
-                child->size[cross] = axis_stretch(axis, content_cross);
-            } else if (axis->shrink > 0.0f) {
-                child->size[cross] = fminf(axis->max, fmaxf(axis->min, fminf(sz, content_cross)));
-            }
+        children = pass->nodes + first;
+        total = 0.0f;
+        for (size_t i = 0u; i < count; i++) {
+            const layout_node *child = &children[i];
+            total += child->size[main] + margin_start(&child->margin, main) +
+                     margin_end(&child->margin, main);
         }
-        total += child->size[main] + margin_start(&child->margin, main) +
-                 margin_end(&child->margin, main);
     }
 
-    float extra = inner[main] - total - gaps;
-    if (extra < 0.0f) {
-        extra = 0.0f;
-    }
     float lead = 0.0f;
     float between = 0.0f;
-    switch ((wui_tk_css_justify)p.justify) {
-    case WUI_TK_CSS_JUSTIFY_CENTER: lead = extra / 2.0f; break;
-    case WUI_TK_CSS_JUSTIFY_END: lead = extra; break;
-    case WUI_TK_CSS_JUSTIFY_SPACE_BETWEEN:
-        if (count > 1u) between = extra / (float)(count - 1u);
-        break;
-    case WUI_TK_CSS_JUSTIFY_SPACE_AROUND:
-        between = extra / (float)count;
-        lead = between / 2.0f;
-        break;
-    case WUI_TK_CSS_JUSTIFY_SPACE_EVENLY:
-        between = extra / (float)(count + 1u);
-        lead = between;
-        break;
-    case WUI_TK_CSS_JUSTIFY_START:
-    default:
-        break;
+    if (WUI_TK_LAYOUT_UNLIKELY(p.justify != WUI_TK_CSS_JUSTIFY_START)) {
+        float extra = inner[main] - total - gaps;
+        if (extra < 0.0f) {
+            extra = 0.0f;
+        }
+        switch ((wui_tk_css_justify)p.justify) {
+        case WUI_TK_CSS_JUSTIFY_CENTER: lead = extra / 2.0f; break;
+        case WUI_TK_CSS_JUSTIFY_END: lead = extra; break;
+        case WUI_TK_CSS_JUSTIFY_SPACE_BETWEEN:
+            if (count > 1u) between = extra / (float)(count - 1u);
+            break;
+        case WUI_TK_CSS_JUSTIFY_SPACE_AROUND:
+            between = extra / (float)count;
+            lead = between / 2.0f;
+            break;
+        case WUI_TK_CSS_JUSTIFY_SPACE_EVENLY:
+            between = extra / (float)(count + 1u);
+            lead = between;
+            break;
+        case WUI_TK_CSS_JUSTIFY_START:
+        default:
+            break;
+        }
     }
 
     float cursor = content[main] + lead;
+    float step_gap = (float)p.gap + between;
+    bool applying = pass->applying;
     for (size_t i = 0u; i < count; i++) {
         size_t index = first + i;
         layout_node *child = &pass->nodes[index];
-        wui_tk_css_align align = child_align(child->widget, (wui_tk_css_align)p.align);
-        float free_cross = cross_size - margin_start(&child->margin, cross) -
-                           margin_end(&child->margin, cross) - child->size[cross];
-        float pos[2] = { content[0], content[1] };
-        pos[main] = cursor + margin_start(&child->margin, main);
-        pos[cross] = cross_pos + margin_start(&child->margin, cross);
-        if (align == WUI_TK_CSS_ALIGN_CENTER) {
-            pos[cross] += free_cross / 2.0f;
-        } else if (align == WUI_TK_CSS_ALIGN_END) {
-            pos[cross] += free_cross;
+        wui_tk_css_align align = (wui_tk_css_align)child->align;
+        float pos[2];
+        float ms = margin_start(&child->margin, main);
+        float cs = margin_start(&child->margin, cross);
+        pos[main] = cursor + ms;
+        pos[cross] = cross_pos + cs;
+        if (WUI_TK_LAYOUT_UNLIKELY(align == WUI_TK_CSS_ALIGN_CENTER ||
+                                   align == WUI_TK_CSS_ALIGN_END)) {
+            float free_cross = cross_size - cs -
+                               margin_end(&child->margin, cross) - child->size[cross];
+            pos[cross] += align == WUI_TK_CSS_ALIGN_CENTER ? free_cross / 2.0f : free_cross;
         }
-        place_node(pass, index, pos, child->size);
-        cursor += margin_start(&child->margin, main) + child->size[main] +
-                  margin_end(&child->margin, main) + (float)p.gap + between;
+        float cmain = child->size[main];
+        float me = margin_end(&child->margin, main);
+        if (child->container && child->child_count == 0u &&
+            child->scroll_axes == 0u && !child->widget->impl.scroll) {
+            child->pos[0] = pos[0];
+            child->pos[1] = pos[1];
+            if (applying) {
+                wui_tk_widget *w = child->widget;
+                w->bounds = raster_rect(pos, child->size);
+                w->layout_bounds = wui_tk_rect2f_make(pos[0], pos[1], child->size[0], child->size[1]);
+                w->impl.invalidation &= (uint8_t)~WUI_TK_WIDGET_INVALIDATE_LAYOUT;
+            }
+        } else {
+            place_node(pass, index, pos, child->size);
+        }
+        cursor += ms + cmain + me + step_gap;
     }
 }
 
@@ -553,16 +686,14 @@ static size_t wrap_line(
     for (size_t i = first; i < node->child_count; i++) {
         const layout_node *child = &pass->nodes[node->first_child + i];
         float child_main =
-            flow_hypothetical(child, main, inner[main],
-                              flow_percent_basis(child, main, inner, 0.0f), true) +
+            flow_hypothetical(child, main, inner, true) +
             margin_start(&child->margin, main) +
             margin_end(&child->margin, main);
         if (count > 0u && extent + gap + child_main > inner[main] + LAYOUT_EPSILON) {
             break;
         }
         float child_cross =
-            flow_hypothetical(child, cross, inner[cross],
-                              flow_percent_basis(child, cross, inner, 0.0f), true) +
+            flow_hypothetical(child, cross, inner, true) +
             margin_start(&child->margin, cross) +
             margin_end(&child->margin, cross);
         extent += (count > 0u ? gap : 0.0f) + child_main;
@@ -573,7 +704,7 @@ static size_t wrap_line(
     return count;
 }
 
-static void place_flow_wrapped(
+static WUI_TK_LAYOUT_NOINLINE void place_flow_wrapped(
     layout_pass *pass,
     layout_node *node,
     const float content[2],
@@ -621,7 +752,7 @@ static void content_box(const layout_node *node, float content[2], float inner[2
 
 /* Stores in extent the size that ops->content_size of widget reports (0 without the
    callback) plus the border of widget, so that the size compares with the border box. */
-static void virtual_extent(const wui_tk_widget *widget, float extent[2]) {
+static WUI_TK_LAYOUT_NOINLINE void virtual_extent(const wui_tk_widget *widget, float extent[2]) {
     wui_tk_vec2i size = (widget->ops && widget->ops->content_size)
         ? widget->ops->content_size(widget) : wui_tk_vec2i_make(0, 0);
     wui_tk_insets2i border = wui_tk_css_border_insets(&widget->style, &widget->style_scale);
@@ -633,7 +764,7 @@ static void virtual_extent(const wui_tk_widget *widget, float extent[2]) {
    node, before their placement determines its scroll range. Estimates the maximum offset
    from the natural size of node, or from virtual_ext (see virtual_extent()) when larger, and
    lets wui_tk_scroll_placement_offset() limit the requested offset with that estimate. */
-static wui_tk_vec2i placement_offset(const layout_node *node, const float virtual_ext[2]) {
+static WUI_TK_LAYOUT_NOINLINE wui_tk_vec2i placement_offset(const layout_node *node, const float virtual_ext[2]) {
     wui_tk_vec2i estimate = wui_tk_vec2i_make(
         round_edge(fmaxf(node->natural[0], virtual_ext[0]) - node->size[0]),
         round_edge(fmaxf(node->natural[1], virtual_ext[1]) - node->size[1]));
@@ -689,7 +820,7 @@ static void node_content_end(const layout_pass *pass, const layout_node *node, f
    of their content plus the end padding, or virtual_ext (see virtual_extent()) when larger.
    Then clamps the requested offset to the maximum and moves the children when the clamped
    offset differs from placed. */
-static void settle_scroll(
+static WUI_TK_LAYOUT_NOINLINE void settle_scroll(
     const layout_pass *pass,
     const layout_node *node,
     wui_tk_vec2i placed,
@@ -788,7 +919,7 @@ static float stack_growth_extent(
    (wui_tk_widget_place_child()) inside its bounds. place_node() calls it after
    settle_scroll(), so that clamping the scroll offset, which moves every child, does not
    move them away from their placement. */
-static void place_out_of_flow(const layout_pass *pass, const layout_node *node) {
+static WUI_TK_LAYOUT_NOINLINE void place_out_of_flow(const layout_pass *pass, const layout_node *node) {
     for (size_t i = 0u; i < node->child_count; i++) {
         const layout_node *child = &pass->nodes[node->first_child + i];
         if (child->out_of_flow) {
@@ -797,7 +928,7 @@ static void place_out_of_flow(const layout_pass *pass, const layout_node *node) 
     }
 }
 
-static void place_stack_children(
+static WUI_TK_LAYOUT_NOINLINE void place_stack_children(
     layout_pass *pass,
     layout_node *node,
     const float content[2],
@@ -879,6 +1010,10 @@ static void place_node(
         widget->layout_bounds = wui_tk_rect2f_make(pos[0], pos[1], size[0], size[1]);
         widget->impl.invalidation &= (uint8_t)~WUI_TK_WIDGET_INVALIDATE_LAYOUT;
     }
+    if (node->child_count == 0u &&
+        (!pass->applying || (node->scroll_axes == 0u && !widget->impl.scroll))) {
+        return;
+    }
     float content[2];
     float inner[2];
     content_box(node, content, inner);
@@ -915,41 +1050,63 @@ static wui_tk_vec2f flow_natural(layout_pass *pass, layout_node *node) {
     int main = p.direction == WUI_TK_BOX_COLUMN ? 1 : 0;
     int cross = 1 - main;
     bool wrap = p.wrap != WUI_TK_CSS_WRAP_NONE;
+    bool measuring = pass->measuring;
     float line_main = 0.0f;
     float line_cross = 0.0f;
     float main_extent = 0.0f;
     float cross_extent = 0.0f;
     size_t line_count = 0u;
     size_t lines_done = 0u;
-    for (size_t i = 0u; i < node->child_count; i++) {
-        layout_node *child = &pass->nodes[node->first_child + i];
-        for (int axis = 0; axis < 2; axis++) {
-            child->axis[axis] = axis_sizing(child->widget, axis, inner[axis], false, false);
-            child->size[axis] = axis_clamp(&child->axis[axis], child->natural[axis]);
-        }
-        if (child->container) {
-            child->widget->measured_size = raster_size(child->size);
+    float gap = (float)p.gap;
+    layout_node *children = pass->nodes + node->first_child;
+    size_t n = node->child_count;
+    for (size_t i = 0u; i < n; i++) {
+        layout_node *child = &children[i];
+        wui_tk_widget *cw = child->widget;
+        flex_axis ax0 = axis_sizing(cw, 0, inner[0], false, false);
+        flex_axis ax1 = axis_sizing(cw, 1, inner[1], false, false);
+        child->size[0] = axis_clamp(&ax0, child->natural[0]);
+        child->size[1] = axis_clamp(&ax1, child->natural[1]);
+        if (measuring) {
+            if (child->container) {
+                cw->measured_size = raster_size(child->size);
+                if (child->child_count > 0u &&
+                    (child->size[0] != child->natural[0] || child->size[1] != child->natural[1])) {
+                    pass->needs_measure_place = true;
+                }
+            }
+            if (WUI_TK_LAYOUT_UNLIKELY(
+                    ((cw->style.has_flags & WUI_TK_CSS_HAS_ALIGN_SELF) != 0u &&
+                     cw->style.align_self == WUI_TK_CSS_ALIGN_STRETCH) ||
+                    cw->style.width.unit == WUI_TK_CSS_UNIT_PERCENT ||
+                    cw->style.width.unit == WUI_TK_CSS_UNIT_GROW ||
+                    cw->style.height.unit == WUI_TK_CSS_UNIT_PERCENT ||
+                    cw->style.height.unit == WUI_TK_CSS_UNIT_GROW)) {
+                pass->needs_measure_place = true;
+            }
+        } else if (child->container) {
+            cw->measured_size = raster_size(child->size);
         }
         float child_main = child->size[main] +
             margin_start(&child->margin, main) + margin_end(&child->margin, main);
         float child_cross = child->size[cross] +
             margin_start(&child->margin, cross) + margin_end(&child->margin, cross);
-        if (wrap && line_count > 0u &&
-            line_main + (float)p.gap + child_main > inner[main] + LAYOUT_EPSILON) {
+        if (WUI_TK_LAYOUT_UNLIKELY(wrap && line_count > 0u &&
+                                   line_main + gap + child_main > inner[main] + LAYOUT_EPSILON)) {
             main_extent = fmaxf(main_extent, line_main);
-            cross_extent += (lines_done ? (float)p.gap : 0.0f) + line_cross;
+            cross_extent += (lines_done ? gap : 0.0f) + line_cross;
             lines_done++;
             line_main = 0.0f;
             line_cross = 0.0f;
             line_count = 0u;
         }
-        line_main += (line_count > 0u ? (float)p.gap : 0.0f) + child_main;
+        line_main += (line_count > 0u ? gap : 0.0f) + child_main;
         line_cross = fmaxf(line_cross, child_cross);
         line_count++;
     }
     if (line_count > 0u) {
         main_extent = fmaxf(main_extent, line_main);
-        cross_extent += (lines_done ? (float)p.gap : 0.0f) + line_cross;
+        cross_extent += (lines_done ? gap : 0.0f) + line_cross;
     }
     if (main == 0) {
         return wui_tk_vec2f_make(
@@ -961,7 +1118,7 @@ static wui_tk_vec2f flow_natural(layout_pass *pass, layout_node *node) {
         main_extent + (float)(p.padding.top + p.padding.bottom));
 }
 
-static wui_tk_vec2f stack_natural(layout_pass *pass, layout_node *node) {
+static WUI_TK_LAYOUT_NOINLINE wui_tk_vec2f stack_natural(layout_pass *pass, layout_node *node) {
     const float *inner = node->inner;
     wui_tk_box_params p = node->params;
     wui_tk_vec2f extent = wui_tk_vec2f_make(0.0f, 0.0f);
@@ -971,8 +1128,8 @@ static wui_tk_vec2f stack_natural(layout_pass *pass, layout_node *node) {
             continue;
         }
         for (int axis = 0; axis < 2; axis++) {
-            child->axis[axis] = axis_sizing(child->widget, axis, inner[axis], false, false);
-            child->size[axis] = axis_clamp(&child->axis[axis], child->natural[axis]);
+            flex_axis ax = axis_sizing(child->widget, axis, inner[axis], false, false);
+            child->size[axis] = axis_clamp(&ax, child->natural[axis]);
         }
         if (child->container) {
             child->widget->measured_size = raster_size(child->size);
@@ -993,9 +1150,16 @@ static void collect_node(
     bool is_container) {
     layout_node *node = &pass->nodes[index];
     node->widget = widget;
-    node->container = is_container;
-    node->scroll_axes = wui_tk_widget_scroll_axes(widget);
+    node->container = is_container ? 1u : 0u;
+    uint8_t s_axes = widget_scroll_axes_fast(widget);
+    node->scroll_axes = s_axes;
+    if (WUI_TK_LAYOUT_UNLIKELY(s_axes != 0u)) {
+        pass->needs_measure_place = true;
+    }
     if (!is_container) {
+        if (widget->ops && widget->ops->width_sensitive) {
+            pass->has_width_sensitive = true;
+        }
         wui_tk_vec2i measured;
         if (pass->measuring) {
             wui_tk_constraints constraints = { 0 };
@@ -1012,10 +1176,39 @@ static void collect_node(
     if (pass->measuring) {
         widget->impl.invalidation &= (uint8_t)~WUI_TK_WIDGET_INVALIDATE_MEASURE;
     }
+    if (!widget->first_child) {
+        node->first_child = (uint32_t)pass->count;
+        node->child_count = 0u;
+        if (widget->ops && wui_tk_widget_is_box(widget)) {
+            wui_tk_vec2i basis = wui_tk_vec2i_make(round_edge(available[0]), round_edge(available[1]));
+            const wui_tk_box *box = widget->userdata
+                ? (const wui_tk_box *)widget->userdata
+                : (const wui_tk_box *)widget;
+            node->params = wui_tk_box_params_resolve(box, basis);
+            content_extent(&node->params, available, node->inner);
+            node->natural[0] = (float)(node->params.padding.left + node->params.padding.right);
+            node->natural[1] = (float)(node->params.padding.top + node->params.padding.bottom);
+        } else {
+            node->params = (wui_tk_box_params){
+                .direction = WUI_TK_BOX_STACK,
+                .align = WUI_TK_CSS_ALIGN_STRETCH,
+            };
+            node->inner[0] = fmaxf(0.0f, available[0]);
+            node->inner[1] = fmaxf(0.0f, available[1]);
+            node->natural[0] = 0.0f;
+            node->natural[1] = 0.0f;
+        }
+        return;
+    }
     wui_tk_vec2i basis = wui_tk_vec2i_make(round_edge(available[0]), round_edge(available[1]));
     node->params = node_params(widget, basis);
     content_extent(&node->params, available, node->inner);
     bool stack = node->params.direction == WUI_TK_BOX_STACK;
+    if (pass->measuring &&
+        (stack || node->params.wrap != WUI_TK_CSS_WRAP_NONE ||
+         node->params.align == WUI_TK_CSS_ALIGN_STRETCH)) {
+        pass->needs_measure_place = true;
+    }
     size_t count = 0u;
     for (wui_tk_widget *child = widget->first_child; child; child = child->next_sibling) {
         if (!child->impl.hidden) {
@@ -1028,18 +1221,37 @@ static void collect_node(
     }
     pass->count += count;
     node = &pass->nodes[index];
-    node->first_child = first;
-    node->child_count = count;
+    node->first_child = (uint32_t)first;
+    node->child_count = (uint32_t)count;
 
     float inner[2] = { node->inner[0], node->inner[1] };
     uint8_t growth = scroll_growth_axis(node);
     size_t slot = first;
+    bool measuring = pass->measuring;
     for (wui_tk_widget *child = widget->first_child; child; child = child->next_sibling) {
         if (child->impl.hidden) {
             continue;
         }
         layout_node *entry = &pass->nodes[slot];
         entry->margin = child_margin(child, inner);
+        if (!stack && !child->first_child && !child->ops) {
+            uint8_t child_scroll = widget_scroll_axes_fast(child);
+            if (WUI_TK_LAYOUT_LIKELY(child_scroll == 0u)) {
+                entry->widget = child;
+                entry->container = 1u;
+                entry->out_of_flow = 0u;
+                entry->scroll_axes = 0u;
+                entry->first_child = (uint32_t)pass->count;
+                entry->child_count = 0u;
+                entry->natural[0] = 0.0f;
+                entry->natural[1] = 0.0f;
+                if (measuring) {
+                    child->impl.invalidation &= (uint8_t)~WUI_TK_WIDGET_INVALIDATE_MEASURE;
+                }
+                slot++;
+                continue;
+            }
+        }
         float child_available[2] = {
             fmaxf(0.0f, inner[0] - (float)(entry->margin.left + entry->margin.right)),
             fmaxf(0.0f, inner[1] - (float)(entry->margin.top + entry->margin.bottom))
@@ -1056,7 +1268,7 @@ static void collect_node(
             return;
         }
         entry = &pass->nodes[slot];
-        entry->out_of_flow = stack && child->impl.placement.kind != WUI_TK_PLACE_FILL;
+        entry->out_of_flow = (stack && child->impl.placement.kind != WUI_TK_PLACE_FILL) ? 1u : 0u;
         slot++;
     }
     node = &pass->nodes[index];
@@ -1065,10 +1277,10 @@ static void collect_node(
     node->natural[1] = natural.y;
 }
 
-static void compute_naturals(layout_pass *pass) {
+static WUI_TK_LAYOUT_NOINLINE void compute_naturals(layout_pass *pass) {
     for (size_t i = pass->count; i-- > 0u;) {
         layout_node *node = &pass->nodes[i];
-        if (!node->container) {
+        if (!node->container || node->child_count == 0u) {
             continue;
         }
         wui_tk_vec2f natural = node->params.direction == WUI_TK_BOX_STACK
@@ -1079,7 +1291,10 @@ static void compute_naturals(layout_pass *pass) {
     }
 }
 
-static bool remeasure_width_sensitive(layout_pass *pass) {
+static WUI_TK_LAYOUT_NOINLINE bool remeasure_width_sensitive(layout_pass *pass) {
+    if (!pass->has_width_sensitive) {
+        return false;
+    }
     bool changed = false;
     for (size_t i = 0u; i < pass->count; i++) {
         layout_node *node = &pass->nodes[i];
@@ -1111,10 +1326,216 @@ static bool remeasure_width_sensitive(layout_pass *pass) {
     return changed;
 }
 
-wui_tk_vec2i wui_tk_layout_measure(wui_tk_widget *root, wui_tk_constraints constraints) {
-    if (!root) {
-        return wui_tk_vec2i_make(0, 0);
+/* Fast single-pass checks for simple auto-sized flow boxes (ROW/COLUMN, no wrap,
+ * align=start, justify=start, no scroll, no margins, no CSS size overrides or flex
+ * weights, and only box / empty-leaf descendants). Falls back to the full layout_pass
+ * on any other tree or on overflow/clamping, guaranteeing bit-exact results. */
+static inline bool widget_is_simple_sizing(const wui_tk_widget *w) {
+    const wui_tk_css_style *s = &w->style;
+    if ((s->has_flags & (WUI_TK_CSS_HAS_FLEX_GROW | WUI_TK_CSS_HAS_FLEX_SHRINK |
+                         WUI_TK_CSS_HAS_ALIGN_SELF |
+                         WUI_TK_CSS_HAS_OVERFLOW_X | WUI_TK_CSS_HAS_OVERFLOW_Y)) != 0u) {
+        return false;
     }
+    if ((s->width.unit | s->height.unit | s->min_width.unit | s->max_width.unit |
+         s->min_height.unit | s->max_height.unit) != 0u) {
+        return false;
+    }
+    const wui_tk_css_box *m = &s->margin;
+    if ((m->edges[0].unit | m->edges[1].unit | m->edges[2].unit | m->edges[3].unit) != 0u) {
+        return false;
+    }
+    return true;
+}
+
+static inline bool box_fast_params(
+    const wui_tk_widget *widget,
+    wui_tk_vec2i basis,
+    wui_tk_box_params *out) {
+    if (!wui_tk_widget_is_box(widget)) {
+        return false;
+    }
+    const wui_tk_box *box = widget->userdata
+        ? (const wui_tk_box *)widget->userdata
+        : (const wui_tk_box *)widget;
+    *out = wui_tk_box_params_resolve(box, basis);
+    return out->direction != WUI_TK_BOX_STACK &&
+           out->wrap == WUI_TK_CSS_WRAP_NONE &&
+           out->align == WUI_TK_CSS_ALIGN_START &&
+           out->justify == WUI_TK_CSS_JUSTIFY_START;
+}
+
+static bool measure_box_fast(
+    wui_tk_widget *widget,
+    int32_t avail_w,
+    int32_t avail_h,
+    int32_t *out_w,
+    int32_t *out_h) {
+    if (WUI_TK_LAYOUT_UNLIKELY(widget_scroll_axes_fast(widget) != 0u)) {
+        return false;
+    }
+    wui_tk_box_params p;
+    if (WUI_TK_LAYOUT_UNLIKELY(!box_fast_params(widget, wui_tk_vec2i_make(avail_w, avail_h), &p))) {
+        return false;
+    }
+    int32_t pad_w = p.padding.left + p.padding.right;
+    int32_t pad_h = p.padding.top + p.padding.bottom;
+    int32_t inner_w = avail_w - pad_w;
+    int32_t inner_h = avail_h - pad_h;
+    if (WUI_TK_LAYOUT_UNLIKELY(inner_w < 0 || inner_h < 0)) {
+        return false;
+    }
+    bool is_col = (p.direction == WUI_TK_BOX_COLUMN);
+    int32_t gap = p.gap;
+    int64_t main_ext = 0;
+    int32_t cross_ext = 0;
+    uint32_t count = 0u;
+    for (wui_tk_widget *c = widget->first_child; c; c = c->next_sibling) {
+        if (WUI_TK_LAYOUT_UNLIKELY(c->impl.hidden)) {
+            continue;
+        }
+        if (WUI_TK_LAYOUT_UNLIKELY(!widget_is_simple_sizing(c))) {
+            return false;
+        }
+        int32_t cw, ch;
+        if (!c->first_child && !c->ops) {
+            cw = c->impl.fixed_size.x;
+            ch = c->impl.fixed_size.y;
+            c->impl.invalidation &= (uint8_t)~WUI_TK_WIDGET_INVALIDATE_MEASURE;
+            c->measured_size = wui_tk_vec2i_make(cw, ch);
+        } else {
+            if (WUI_TK_LAYOUT_UNLIKELY(c->impl.fixed_size.x > 0 || c->impl.fixed_size.y > 0)) {
+                return false;
+            }
+            if (WUI_TK_LAYOUT_UNLIKELY(!measure_box_fast(c, inner_w, inner_h, &cw, &ch))) {
+                return false;
+            }
+            c->measured_size = wui_tk_vec2i_make(cw, ch);
+        }
+        int32_t cm = is_col ? ch : cw;
+        int32_t cc = is_col ? cw : ch;
+        if (count > 0u) {
+            main_ext += gap;
+        }
+        main_ext += cm;
+        if (cc > cross_ext) {
+            cross_ext = cc;
+        }
+        count++;
+    }
+    int64_t total_w = (is_col ? (int64_t)cross_ext : main_ext) + pad_w;
+    int64_t total_h = (is_col ? main_ext : (int64_t)cross_ext) + pad_h;
+    if (WUI_TK_LAYOUT_UNLIKELY(total_w > avail_w || total_h > avail_h ||
+                               total_w >= 1000000 || total_h >= 1000000)) {
+        return false;
+    }
+    widget->impl.invalidation &= (uint8_t)~WUI_TK_WIDGET_INVALIDATE_MEASURE;
+    *out_w = (int32_t)total_w;
+    *out_h = (int32_t)total_h;
+    return true;
+}
+
+static inline void set_widget_bounds_int(
+    wui_tk_widget *w,
+    int32_t x,
+    int32_t y,
+    int32_t width,
+    int32_t height) {
+    w->bounds = wui_tk_rect2i_make(x, y, width, height);
+    w->layout_bounds = wui_tk_rect2f_make((float)x, (float)y, (float)width, (float)height);
+    w->impl.invalidation &= (uint8_t)~WUI_TK_WIDGET_INVALIDATE_LAYOUT;
+}
+
+static bool place_box_fast(
+    wui_tk_widget *widget,
+    int32_t x,
+    int32_t y,
+    int32_t avail_w,
+    int32_t avail_h,
+    bool is_root,
+    int32_t *out_w,
+    int32_t *out_h) {
+    if (WUI_TK_LAYOUT_UNLIKELY(widget_scroll_axes_fast(widget) != 0u || widget->impl.scroll != NULL)) {
+        return false;
+    }
+    wui_tk_box_params p;
+    if (WUI_TK_LAYOUT_UNLIKELY(!box_fast_params(widget, wui_tk_vec2i_make(avail_w, avail_h), &p))) {
+        return false;
+    }
+    int32_t pad_w = p.padding.left + p.padding.right;
+    int32_t pad_h = p.padding.top + p.padding.bottom;
+    int32_t inner_w = avail_w - pad_w;
+    int32_t inner_h = avail_h - pad_h;
+    if (WUI_TK_LAYOUT_UNLIKELY(inner_w < 0 || inner_h < 0)) {
+        return false;
+    }
+    bool is_col = (p.direction == WUI_TK_BOX_COLUMN);
+    int32_t gap = p.gap;
+    int32_t cx = x + p.padding.left;
+    int32_t cy = y + p.padding.top;
+    int64_t main_ext = 0;
+    int32_t cross_ext = 0;
+    uint32_t count = 0u;
+    int32_t cursor = is_col ? cy : cx;
+    for (wui_tk_widget *c = widget->first_child; c; c = c->next_sibling) {
+        if (WUI_TK_LAYOUT_UNLIKELY(c->impl.hidden)) {
+            continue;
+        }
+        if (WUI_TK_LAYOUT_UNLIKELY(!widget_is_simple_sizing(c))) {
+            return false;
+        }
+        int32_t child_x = is_col ? cx : cursor;
+        int32_t child_y = is_col ? cursor : cy;
+        int32_t cw, ch;
+        if (!c->first_child && !c->ops) {
+            if (WUI_TK_LAYOUT_UNLIKELY(c->impl.scroll != NULL)) {
+                return false;
+            }
+            cw = c->impl.fixed_size.x;
+            ch = c->impl.fixed_size.y;
+            c->measured_size = wui_tk_vec2i_make(cw, ch);
+            set_widget_bounds_int(c, child_x, child_y, cw, ch);
+        } else {
+            if (WUI_TK_LAYOUT_UNLIKELY(c->impl.fixed_size.x > 0 || c->impl.fixed_size.y > 0)) {
+                return false;
+            }
+            if (WUI_TK_LAYOUT_UNLIKELY(
+                    !place_box_fast(c, child_x, child_y, inner_w, inner_h, false, &cw, &ch))) {
+                return false;
+            }
+            c->measured_size = wui_tk_vec2i_make(cw, ch);
+        }
+        int32_t cm = is_col ? ch : cw;
+        int32_t cc = is_col ? cw : ch;
+        if (count > 0u) {
+            main_ext += gap;
+        }
+        main_ext += cm;
+        if (cc > cross_ext) {
+            cross_ext = cc;
+        }
+        cursor += cm + gap;
+        count++;
+    }
+    int64_t total_w = (is_col ? (int64_t)cross_ext : main_ext) + pad_w;
+    int64_t total_h = (is_col ? main_ext : (int64_t)cross_ext) + pad_h;
+    if (WUI_TK_LAYOUT_UNLIKELY(total_w > avail_w || total_h > avail_h ||
+                               total_w >= 1000000 || total_h >= 1000000)) {
+        return false;
+    }
+    if (is_root) {
+        set_widget_bounds_int(widget, x, y, avail_w, avail_h);
+    } else {
+        set_widget_bounds_int(widget, x, y, (int32_t)total_w, (int32_t)total_h);
+    }
+    *out_w = (int32_t)total_w;
+    *out_h = (int32_t)total_h;
+    return true;
+}
+
+static WUI_TK_LAYOUT_NOINLINE wui_tk_vec2i layout_measure_full(
+    wui_tk_widget *root,
+    wui_tk_constraints constraints) {
     layout_pass pass;
     pass_init(&pass, true, false);
     float available[2] = { (float)constraints.max.x, (float)constraints.max.y };
@@ -1124,26 +1545,39 @@ wui_tk_vec2i wui_tk_layout_measure(wui_tk_widget *root, wui_tk_constraints const
         return wui_tk_vec2i_make(0, 0);
     }
     collect_node(&pass, 0u, root, available, true);
-    for (int attempt = 0; !pass.failed && attempt < 4; attempt++) {
-        if (attempt > 0) {
-            compute_naturals(&pass);
-        }
-        for (int axis = 0; axis < 2; axis++) {
-            size[axis] = fminf(fmaxf(pass.nodes[0].natural[axis], 0.0f), available[axis]);
-        }
-        float origin[2] = { 0.0f, 0.0f };
-        place_node(&pass, 0u, origin, size);
-        if (!remeasure_width_sensitive(&pass)) {
-            break;
-        }
-        if (attempt == 3) {
-            wui_tk_widget_invalidate_flags(root, WUI_TK_WIDGET_INVALIDATE_MEASURE);
-        }
-    }
-    for (size_t i = 0u; !pass.failed && i < pass.count; i++) {
-        layout_node *node = &pass.nodes[i];
-        if (node->container) {
-            node->widget->measured_size = raster_size(node->size);
+    if (!pass.failed) {
+        size[0] = fminf(fmaxf(pass.nodes[0].natural[0], 0.0f), available[0]);
+        size[1] = fminf(fmaxf(pass.nodes[0].natural[1], 0.0f), available[1]);
+        bool skip_place = !pass.needs_measure_place &&
+                          !pass.has_width_sensitive &&
+                          available[0] >= 0.0f && available[1] >= 0.0f &&
+                          size[0] == pass.nodes[0].natural[0] &&
+                          size[1] == pass.nodes[0].natural[1] &&
+                          size[0] < 1e6f && size[1] < 1e6f;
+        if (skip_place) {
+            root->measured_size = raster_size(size);
+        } else {
+            for (int attempt = 0; !pass.failed && attempt < 4; attempt++) {
+                if (attempt > 0) {
+                    compute_naturals(&pass);
+                    size[0] = fminf(fmaxf(pass.nodes[0].natural[0], 0.0f), available[0]);
+                    size[1] = fminf(fmaxf(pass.nodes[0].natural[1], 0.0f), available[1]);
+                }
+                float origin[2] = { 0.0f, 0.0f };
+                place_node(&pass, 0u, origin, size);
+                if (!pass.has_width_sensitive || !remeasure_width_sensitive(&pass)) {
+                    break;
+                }
+                if (attempt == 3) {
+                    wui_tk_widget_invalidate_flags(root, WUI_TK_WIDGET_INVALIDATE_MEASURE);
+                }
+            }
+            for (size_t i = 0u; !pass.failed && i < pass.count; i++) {
+                layout_node *node = &pass.nodes[i];
+                if (node->container) {
+                    node->widget->measured_size = raster_size(node->size);
+                }
+            }
         }
     }
     bool failed = pass.failed;
@@ -1156,10 +1590,9 @@ wui_tk_vec2i wui_tk_layout_measure(wui_tk_widget *root, wui_tk_constraints const
     return wui_tk_vec2i_clamp(natural, constraints.min, hi);
 }
 
-void wui_tk_layout_place(wui_tk_widget *root, wui_tk_rect2i bounds) {
-    if (!root) {
-        return;
-    }
+static WUI_TK_LAYOUT_NOINLINE void layout_place_full(
+    wui_tk_widget *root,
+    wui_tk_rect2i bounds) {
     layout_pass pass;
     pass_init(&pass, false, true);
     float size[2] = { (float)bounds.width, (float)bounds.height };
@@ -1174,7 +1607,7 @@ void wui_tk_layout_place(wui_tk_widget *root, wui_tk_rect2i bounds) {
             compute_naturals(&pass);
         }
         place_node(&pass, 0u, pos, size);
-        if (!remeasure_width_sensitive(&pass)) {
+        if (!pass.has_width_sensitive || !remeasure_width_sensitive(&pass)) {
             break;
         }
         if (attempt == 3) {
@@ -1182,6 +1615,40 @@ void wui_tk_layout_place(wui_tk_widget *root, wui_tk_rect2i bounds) {
         }
     }
     pass_destroy(&pass);
+}
+
+wui_tk_vec2i wui_tk_layout_measure(wui_tk_widget *root, wui_tk_constraints constraints) {
+    if (!root) {
+        return wui_tk_vec2i_make(0, 0);
+    }
+    if (WUI_TK_LAYOUT_LIKELY(constraints.max.x >= 0 && constraints.max.y >= 0 &&
+                             constraints.max.x < 1000000 && constraints.max.y < 1000000)) {
+        int32_t fw = 0, fh = 0;
+        if (WUI_TK_LAYOUT_LIKELY(measure_box_fast(root, constraints.max.x, constraints.max.y, &fw, &fh))) {
+            wui_tk_vec2i natural = wui_tk_vec2i_make(fw, fh);
+            root->measured_size = natural;
+            wui_tk_vec2i hi = wui_tk_vec2i_max(constraints.max, constraints.min);
+            return wui_tk_vec2i_clamp(natural, constraints.min, hi);
+        }
+    }
+    return layout_measure_full(root, constraints);
+}
+
+void wui_tk_layout_place(wui_tk_widget *root, wui_tk_rect2i bounds) {
+    if (!root) {
+        return;
+    }
+    if (WUI_TK_LAYOUT_LIKELY(bounds.width >= 0 && bounds.height >= 0 &&
+                             bounds.width < 1000000 && bounds.height < 1000000 &&
+                             bounds.x > -1000000 && bounds.x < 1000000 &&
+                             bounds.y > -1000000 && bounds.y < 1000000)) {
+        int32_t fw = 0, fh = 0;
+        if (WUI_TK_LAYOUT_LIKELY(place_box_fast(root, bounds.x, bounds.y,
+                                                bounds.width, bounds.height, true, &fw, &fh))) {
+            return;
+        }
+    }
+    layout_place_full(root, bounds);
 }
 
 static bool flex_feq(float a, float b) {

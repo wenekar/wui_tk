@@ -3,6 +3,7 @@
 #ifndef WUI_TK_RENDER_CPU_KERNELS_H
 #define WUI_TK_RENDER_CPU_KERNELS_H
 
+#include "base/spi/compiler.h"
 #include "render/cpu/blend.h"
 #include "render/cpu/isa.h"
 
@@ -177,6 +178,7 @@ static inline void wui_tk_blend_any_scalar(uint32_t *dst, const uint8_t *cov, in
     bool have_bg = false;
     bool far = false;
 
+    const bool opaque_fg = (fg >> 24) == 255u;
     for (int i = 0; i < n; i++) {
         uint8_t a = cov[i];
         if (!a) {
@@ -187,6 +189,9 @@ static inline void wui_tk_blend_any_scalar(uint32_t *dst, const uint8_t *cov, in
             continue;
         }
         uint32_t bg = dst[i];
+        if (opaque_fg && bg == fg) {
+            continue;
+        }
         if (!have_bg || bg != last_bg) {
             if (!have_fg) {
                 fg_l = (int)wui_tk_blend_lum16_raw(fg);
@@ -2099,9 +2104,86 @@ static inline void wui_tk_blend_rect_avx512(uint32_t *dst, int n, uint32_t color
 
 #endif /* WUI_TK_KERNEL_X86 */
 
+/* Direct-mapped 16-entry (bg -> blended) cache persisted across rows of a constant-alpha rect. */
+#define WUI_TK_BLEND_RECT_CACHE_SIZE 16u
+
+struct wui_tk_blend_rect_cache {
+    uint32_t bg[WUI_TK_BLEND_RECT_CACHE_SIZE];
+    uint32_t out[WUI_TK_BLEND_RECT_CACHE_SIZE];
+    uint32_t last_bg;
+    uint32_t last_out;
+    int fg_l;
+    uint16_t valid_mask;
+    bool fg_ready;
+    bool have_last;
+};
+
+static inline WUI_TK_ALWAYS_INLINE void wui_tk_blend_rect_cache_init(
+    struct wui_tk_blend_rect_cache *c) {
+    c->valid_mask = 0u;
+    c->fg_ready = false;
+    c->have_last = false;
+}
+
+static WUI_TK_NOINLINE uint32_t wui_tk_blend_rect_cache_lookup_miss(
+    struct wui_tk_blend_rect_cache *c, uint32_t color, uint8_t a, uint32_t bg, unsigned slot) {
+    if (!c->fg_ready) {
+        c->fg_l = (int)wui_tk_blend_lum16_raw(color);
+        c->fg_ready = true;
+    }
+    uint32_t out = wui_tk_blend_px_lum_raw(
+        color, bg, c->fg_l, (int)wui_tk_blend_lum16_raw(bg), a);
+    c->bg[slot] = bg;
+    c->out[slot] = out;
+    c->valid_mask |= (uint16_t)(1u << slot);
+    return out;
+}
+
+static inline WUI_TK_ALWAYS_INLINE uint32_t wui_tk_blend_rect_cache_lookup(
+    struct wui_tk_blend_rect_cache *c, uint32_t color, uint8_t a, uint32_t bg) {
+    if (((bg ^ color) & 0x00FFFFFFu) == 0u && (bg >> 24) == 255u) {
+        return bg;
+    }
+    unsigned slot = (unsigned)((bg * 2654435761u) >> 28);
+    uint16_t bit = (uint16_t)(1u << slot);
+    if (WUI_TK_EXPECT((c->valid_mask & bit) != 0u && c->bg[slot] == bg, 1)) {
+        return c->out[slot];
+    }
+    return wui_tk_blend_rect_cache_lookup_miss(c, color, a, bg, slot);
+}
+
+static inline void wui_tk_blend_rect_row_cached_scalar(
+    uint32_t *dst, int n, uint32_t color, uint8_t a, struct wui_tk_blend_rect_cache *c) {
+    if (n <= 0 || !a) {
+        return;
+    }
+    if (a == 255u) {
+        wui_tk_fill_scalar(dst, n, color);
+        return;
+    }
+    wui_tk_srgb_ensure_luts();
+    uint32_t last_bg = c->last_bg;
+    uint32_t last_out = c->last_out;
+    bool have_last = c->have_last;
+    for (int i = 0; i < n; i++) {
+        uint32_t bg = dst[i];
+        if (!have_last || bg != last_bg) {
+            last_bg = bg;
+            last_out = wui_tk_blend_rect_cache_lookup(c, color, a, bg);
+            have_last = true;
+        }
+        dst[i] = last_out;
+    }
+    c->last_bg = last_bg;
+    c->last_out = last_out;
+    c->have_last = have_last;
+}
+
 /* ---- aarch64: NEON --------------------------------------------------- */
 
 #if defined(WUI_TK_KERNEL_NEON)
+
+extern const uint32_t wui_tk_premul_recip24[256];
 
 static inline void wui_tk_fill_neon(uint32_t *dst, int n, uint32_t color) {
     if (n < 4) {
@@ -2110,6 +2192,16 @@ static inline void wui_tk_fill_neon(uint32_t *dst, int n, uint32_t color) {
     }
     uint32x4_t v = vdupq_n_u32(color);
     int i = 0;
+    for (; i + 32 <= n; i += 32) {
+        vst1q_u32(dst + i, v);
+        vst1q_u32(dst + i + 4, v);
+        vst1q_u32(dst + i + 8, v);
+        vst1q_u32(dst + i + 12, v);
+        vst1q_u32(dst + i + 16, v);
+        vst1q_u32(dst + i + 20, v);
+        vst1q_u32(dst + i + 24, v);
+        vst1q_u32(dst + i + 28, v);
+    }
     for (; i + 16 <= n; i += 16) {
         vst1q_u32(dst + i, v);
         vst1q_u32(dst + i + 4, v);
@@ -2148,28 +2240,667 @@ static inline void wui_tk_blit_tile_neon(uint32_t *dst, size_t dst_stride_px,
 
 static inline void wui_tk_compose_alpha_lut_neon(uint32_t *dst, const uint8_t *cov, int n,
                                                  const uint32_t *lut256) {
-    wui_tk_compose_alpha_lut_scalar(dst, cov, n, lut256);
+    int i = 0;
+    uint32x4_t v0 = vdupq_n_u32(lut256[0]);
+    for (; i + 8 <= n; i += 8) {
+        uint64_t c;
+        memcpy(&c, cov + i, 8);
+        if (c == 0u) {
+            vst1q_u32(dst + i, v0);
+            vst1q_u32(dst + i + 4, v0);
+            continue;
+        }
+        uint32_t p0[4] = {
+            lut256[c & 255u],
+            lut256[(c >> 8) & 255u],
+            lut256[(c >> 16) & 255u],
+            lut256[(c >> 24) & 255u],
+        };
+        uint32_t p1[4] = {
+            lut256[(c >> 32) & 255u],
+            lut256[(c >> 40) & 255u],
+            lut256[(c >> 48) & 255u],
+            lut256[c >> 56],
+        };
+        vst1q_u32(dst + i, vld1q_u32(p0));
+        vst1q_u32(dst + i + 4, vld1q_u32(p1));
+    }
+    for (; i + 4 <= n; i += 4) {
+        uint32_t c;
+        memcpy(&c, cov + i, 4);
+        if (c == 0u) {
+            vst1q_u32(dst + i, v0);
+            continue;
+        }
+        uint32_t p[4] = {
+            lut256[c & 255u],
+            lut256[(c >> 8) & 255u],
+            lut256[(c >> 16) & 255u],
+            lut256[c >> 24],
+        };
+        vst1q_u32(dst + i, vld1q_u32(p));
+    }
+    for (; i < n; i++) {
+        dst[i] = lut256[cov[i]];
+    }
 }
 
 static inline void wui_tk_compose_subpx_lut_neon(uint32_t *dst, const uint8_t *cov, int n,
                                                  const struct wui_tk_subpx_lut *lut, uint32_t bg) {
-    wui_tk_compose_subpx_lut_scalar(dst, cov, n, lut, bg);
+    if (n <= 0) {
+        return;
+    }
+    unsigned bg_a = bg >> 24;
+    uint32x4_t vbg = vdupq_n_u32(bg);
+    const uint32_t *lr = lut->r;
+    const uint32_t *lg = lut->g;
+    const uint32_t *lb = lut->b;
+    int i = 0;
+
+    if (bg_a == 255u) {
+        for (; i + 8 <= n; i += 8) {
+            uint8x8x3_t c = vld3_u8(cov + 3 * i);
+            uint8x8_t any = vorr_u8(vorr_u8(c.val[0], c.val[1]), c.val[2]);
+            if (vget_lane_u64(vreinterpret_u64_u8(any), 0) == 0u) {
+                vst1q_u32(dst + i, vbg);
+                vst1q_u32(dst + i + 4, vbg);
+                continue;
+            }
+            const uint8_t *p = cov + 3 * i;
+            uint32_t out0[4], out1[4];
+            for (int j = 0; j < 4; j++, p += 3) {
+                uint8_t sr = p[0], sg = p[1], sb = p[2];
+                out0[j] = (sr | sg | sb)
+                    ? (0xFF000000u | lr[sr] | lg[sg] | lb[sb])
+                    : bg;
+            }
+            for (int j = 0; j < 4; j++, p += 3) {
+                uint8_t sr = p[0], sg = p[1], sb = p[2];
+                out1[j] = (sr | sg | sb)
+                    ? (0xFF000000u | lr[sr] | lg[sg] | lb[sb])
+                    : bg;
+            }
+            vst1q_u32(dst + i, vld1q_u32(out0));
+            vst1q_u32(dst + i + 4, vld1q_u32(out1));
+        }
+        for (; i < n; i++) {
+            uint8_t sr = cov[3 * i];
+            uint8_t sg = cov[3 * i + 1];
+            uint8_t sb = cov[3 * i + 2];
+            dst[i] = (sr | sg | sb)
+                ? (0xFF000000u | lr[sr] | lg[sg] | lb[sb])
+                : bg;
+        }
+        return;
+    }
+
+    uint8x8_t vbg_a8 = vdup_n_u8((uint8_t)bg_a);
+    uint16x8_t v127 = vdupq_n_u16(127u);
+    uint16x8_t v1 = vdupq_n_u16(1u);
+    for (; i + 8 <= n; i += 8) {
+        uint8x8x3_t c = vld3_u8(cov + 3 * i);
+        uint8x8_t max_a = vmax_u8(vmax_u8(c.val[0], c.val[1]), c.val[2]);
+        if (vget_lane_u64(vreinterpret_u64_u8(max_a), 0) == 0u) {
+            vst1q_u32(dst + i, vbg);
+            vst1q_u32(dst + i + 4, vbg);
+            continue;
+        }
+        uint16x8_t x = vmlal_u8(v127, vbg_a8, vmvn_u8(max_a));
+        uint16x8_t oa16 = vaddq_u16(
+            vmovl_u8(max_a), vshrq_n_u16(vaddq_u16(vaddq_u16(x, v1), vshrq_n_u16(x, 8)), 8));
+        uint16_t oa_arr[8];
+        vst1q_u16(oa_arr, oa16);
+        const uint8_t *p = cov + 3 * i;
+        uint32_t out0[4], out1[4];
+        for (int j = 0; j < 4; j++, p += 3) {
+            uint8_t sr = p[0], sg = p[1], sb = p[2];
+            out0[j] = (sr | sg | sb)
+                ? (((uint32_t)oa_arr[j] << 24) | lr[sr] | lg[sg] | lb[sb])
+                : bg;
+        }
+        for (int j = 0; j < 4; j++, p += 3) {
+            uint8_t sr = p[0], sg = p[1], sb = p[2];
+            out1[j] = (sr | sg | sb)
+                ? (((uint32_t)oa_arr[j + 4] << 24) | lr[sr] | lg[sg] | lb[sb])
+                : bg;
+        }
+        vst1q_u32(dst + i, vld1q_u32(out0));
+        vst1q_u32(dst + i + 4, vld1q_u32(out1));
+    }
+    for (; i < n; i++) {
+        uint8_t sr = cov[3 * i];
+        uint8_t sg = cov[3 * i + 1];
+        uint8_t sb = cov[3 * i + 2];
+        if (!(sr | sg | sb)) {
+            dst[i] = bg;
+            continue;
+        }
+        unsigned rgb = lr[sr] | lg[sg] | lb[sb];
+        unsigned oa = wui_tk_blend_out_alpha_fast(bg_a, wui_tk_blend_max3(sr, sg, sb));
+        dst[i] = (oa << 24) | rgb;
+    }
+}
+
+static inline uint32x4_t wui_tk_compose_color_ch_4_neon(
+    uint32x4_t c_raw, uint32x4_t bg_c, uint32x4_t av, uint32x4_t half,
+    uint32x4_t recip, uint32x4_t cov, uint32x4_t icov) {
+    uint32x4_t cc = vminq_u32(c_raw, av);
+    uint32x4_t num = vaddq_u32(vsubq_u32(vshlq_n_u32(cc, 8), cc), half);
+    uint32x4_t q = vshrq_n_u32(vmulq_u32(num, recip), 24);
+    uint32_t lfg_arr[4] = {
+        wui_tk_srgb_to_linear[vgetq_lane_u32(q, 0)],
+        wui_tk_srgb_to_linear[vgetq_lane_u32(q, 1)],
+        wui_tk_srgb_to_linear[vgetq_lane_u32(q, 2)],
+        wui_tk_srgb_to_linear[vgetq_lane_u32(q, 3)],
+    };
+    uint32_t lbg_arr[4] = {
+        wui_tk_srgb_to_linear[vgetq_lane_u32(bg_c, 0)],
+        wui_tk_srgb_to_linear[vgetq_lane_u32(bg_c, 1)],
+        wui_tk_srgb_to_linear[vgetq_lane_u32(bg_c, 2)],
+        wui_tk_srgb_to_linear[vgetq_lane_u32(bg_c, 3)],
+    };
+    uint32x4_t t = vaddq_u32(
+        vmlaq_u32(vmulq_u32(vld1q_u32(lfg_arr), cov), vld1q_u32(lbg_arr), icov),
+        vdupq_n_u32(127u));
+    uint32x4_t d = vcombine_u32(
+        vshrn_n_u64(vmull_u32(vget_low_u32(t), vdup_n_u32(0x808081u)), 31),
+        vshrn_n_u64(vmull_high_u32(t, vdupq_n_u32(0x808081u)), 31));
+    uint32_t out_arr[4] = {
+        wui_tk_srgb_from_linear[vgetq_lane_u32(d, 0)],
+        wui_tk_srgb_from_linear[vgetq_lane_u32(d, 1)],
+        wui_tk_srgb_from_linear[vgetq_lane_u32(d, 2)],
+        wui_tk_srgb_from_linear[vgetq_lane_u32(d, 3)],
+    };
+    return vld1q_u32(out_arr);
+}
+
+static inline uint32_t wui_tk_blend_premul_px_recip(uint32_t premul, uint32_t bg, bool faint) {
+    unsigned a = premul >> 24;
+    if (!a) {
+        return bg;
+    }
+    if (a == 255u && !faint) {
+        return premul;
+    }
+    unsigned cov = faint ? ((a + 1u) >> 1) : a;
+    unsigned half = a >> 1;
+    uint32_t recip = wui_tk_premul_recip24[a];
+
+    unsigned sr = (premul >> 16) & 255u;
+    unsigned sg = (premul >> 8) & 255u;
+    unsigned sb = premul & 255u;
+    unsigned qr = ((sr < a ? sr : a) * 255u + half) * recip >> 24;
+    unsigned qg = ((sg < a ? sg : a) * 255u + half) * recip >> 24;
+    unsigned qb = ((sb < a ? sb : a) * 255u + half) * recip >> 24;
+
+    uint32_t r = wui_tk_blend_channel_lut((uint8_t)qr, (uint8_t)((bg >> 16) & 255u), (uint8_t)cov);
+    uint32_t g = wui_tk_blend_channel_lut((uint8_t)qg, (uint8_t)((bg >> 8) & 255u), (uint8_t)cov);
+    uint32_t b = wui_tk_blend_channel_lut((uint8_t)qb, (uint8_t)(bg & 255u), (uint8_t)cov);
+    return 0xFF000000u | (r << 16) | (g << 8) | b;
 }
 
 static inline void wui_tk_compose_color_neon(uint32_t *dst, const uint32_t *premul, int n, bool faint) {
-    wui_tk_compose_color_scalar(dst, premul, n, faint);
+    if (n <= 0) {
+        return;
+    }
+    wui_tk_srgb_ensure_luts();
+    uint32x4_t v0 = vdupq_n_u32(0u);
+    uint32x4_t v1 = vdupq_n_u32(1u);
+    uint32x4_t v255 = vdupq_n_u32(255u);
+    uint32x4_t vff00 = vdupq_n_u32(0xFF000000u);
+    int i = 0;
+    for (; i + 4 <= n; i += 4) {
+        uint32x4_t pv = vld1q_u32(premul + i);
+        uint32x4_t av = vshrq_n_u32(pv, 24);
+        if (vmaxvq_u32(av) == 0u) {
+            continue;
+        }
+        if (!faint && vminvq_u32(av) == 255u) {
+            vst1q_u32(dst + i, pv);
+            continue;
+        }
+        uint32x4_t bgv = vld1q_u32(dst + i);
+        uint32_t rec_arr[4] = {
+            wui_tk_premul_recip24[vgetq_lane_u32(av, 0)],
+            wui_tk_premul_recip24[vgetq_lane_u32(av, 1)],
+            wui_tk_premul_recip24[vgetq_lane_u32(av, 2)],
+            wui_tk_premul_recip24[vgetq_lane_u32(av, 3)],
+        };
+        uint32x4_t recip = vld1q_u32(rec_arr);
+        uint32x4_t cov = faint ? vshrq_n_u32(vaddq_u32(av, v1), 1) : av;
+        uint32x4_t icov = vsubq_u32(v255, cov);
+        uint32x4_t half = vshrq_n_u32(av, 1);
+
+        uint32x4_t r = wui_tk_compose_color_ch_4_neon(
+            vandq_u32(vshrq_n_u32(pv, 16), v255),
+            vandq_u32(vshrq_n_u32(bgv, 16), v255), av, half, recip, cov, icov);
+        uint32x4_t g = wui_tk_compose_color_ch_4_neon(
+            vandq_u32(vshrq_n_u32(pv, 8), v255),
+            vandq_u32(vshrq_n_u32(bgv, 8), v255), av, half, recip, cov, icov);
+        uint32x4_t b = wui_tk_compose_color_ch_4_neon(
+            vandq_u32(pv, v255),
+            vandq_u32(bgv, v255), av, half, recip, cov, icov);
+
+        uint32x4_t res = vorrq_u32(
+            vorrq_u32(vff00, vshlq_n_u32(r, 16)),
+            vorrq_u32(vshlq_n_u32(g, 8), b));
+        res = vbslq_u32(vceqq_u32(av, v0), bgv, res);
+        vst1q_u32(dst + i, res);
+    }
+    for (; i < n; i++) {
+        dst[i] = wui_tk_blend_premul_px_recip(premul[i], dst[i], faint);
+    }
+}
+
+static inline void wui_tk_blend_any_chunk4_neon(
+    uint32_t *d, uint32_t c4, uint32_t fg, uint32x4_t vfg, bool opaque_fg,
+    int *fg_l, bool *have_fg, struct wui_tk_blend_pair_ctx *pctx, bool *have_pair) {
+    if (c4 == 0u) {
+        return;
+    }
+    if (c4 == 0xFFFFFFFFu) {
+        vst1q_u32(d, vfg);
+        return;
+    }
+    uint32x4_t bgv = vld1q_u32(d);
+    uint32_t bg0 = vgetq_lane_u32(bgv, 0);
+    if (vmaxvq_u32(veorq_u32(bgv, vdupq_n_u32(bg0))) == 0u) {
+        if (opaque_fg && bg0 == fg) {
+            return;
+        }
+        if (!*have_pair || pctx->bg != bg0) {
+            if (!*have_fg) {
+                *fg_l = (int)wui_tk_blend_lum16_raw(fg);
+                *have_fg = true;
+            }
+            wui_tk_blend_pair_init_fg_lum(pctx, fg, *fg_l, bg0);
+            *have_pair = true;
+        }
+        uint32_t a_arr[4] = {
+            c4 & 255u,
+            (c4 >> 8) & 255u,
+            (c4 >> 16) & 255u,
+            c4 >> 24,
+        };
+        wui_tk_blend_const_bg_4_neon(d, vld1q_u32(a_arr), pctx);
+        return;
+    }
+    for (int j = 0; j < 4; j++, c4 >>= 8) {
+        uint8_t aj = (uint8_t)(c4 & 255u);
+        if (!aj) {
+            continue;
+        }
+        if (aj == 255u) {
+            d[j] = fg;
+            continue;
+        }
+        uint32_t bg = d[j];
+        if (opaque_fg && bg == fg) {
+            continue;
+        }
+        if (!*have_pair || pctx->bg != bg) {
+            if (!*have_fg) {
+                *fg_l = (int)wui_tk_blend_lum16_raw(fg);
+                *have_fg = true;
+            }
+            wui_tk_blend_pair_init_fg_lum(pctx, fg, *fg_l, bg);
+            *have_pair = true;
+        }
+        d[j] = wui_tk_blend_pair_eval(pctx, aj);
+    }
 }
 
 static inline void wui_tk_blend_any_neon(uint32_t *dst, const uint8_t *cov, int n, uint32_t fg) {
-    wui_tk_blend_any_scalar(dst, cov, n, fg);
+    if (n <= 0) {
+        return;
+    }
+    wui_tk_srgb_ensure_luts();
+    const bool opaque_fg = (fg >> 24) == 255u;
+    int fg_l = 0;
+    bool have_fg = false;
+    struct wui_tk_blend_pair_ctx pctx;
+    bool have_pair = false;
+    uint32x4_t vfg = vdupq_n_u32(fg);
+
+    int i = 0;
+    while (i + 4 <= n) {
+        if ((i & 15) == 0 && i + 16 <= n) {
+            uint8x16_t c16 = vld1q_u8(cov + i);
+            if (vmaxvq_u8(c16) == 0u) {
+                i += 16;
+                continue;
+            }
+            if (vminvq_u8(c16) == 255u) {
+                vst1q_u32(dst + i, vfg);
+                vst1q_u32(dst + i + 4, vfg);
+                vst1q_u32(dst + i + 8, vfg);
+                vst1q_u32(dst + i + 12, vfg);
+                i += 16;
+                continue;
+            }
+        }
+        uint32_t c4;
+        memcpy(&c4, cov + i, 4);
+        wui_tk_blend_any_chunk4_neon(
+            dst + i, c4, fg, vfg, opaque_fg, &fg_l, &have_fg, &pctx, &have_pair);
+        i += 4;
+    }
+    for (; i < n; i++) {
+        uint8_t a = cov[i];
+        if (!a) {
+            continue;
+        }
+        if (a == 255u) {
+            dst[i] = fg;
+            continue;
+        }
+        uint32_t bg = dst[i];
+        if (opaque_fg && bg == fg) {
+            continue;
+        }
+        if (!have_pair || pctx.bg != bg) {
+            if (!have_fg) {
+                fg_l = (int)wui_tk_blend_lum16_raw(fg);
+                have_fg = true;
+            }
+            wui_tk_blend_pair_init_fg_lum(&pctx, fg, fg_l, bg);
+            have_pair = true;
+        }
+        dst[i] = wui_tk_blend_pair_eval(&pctx, a);
+    }
+}
+
+struct wui_tk_subpx_bg_ctx {
+    uint32_t bg;
+    unsigned bg_r, bg_g, bg_b, bg_a;
+    uint32_t lbg_r, lbg_g, lbg_b;
+    int diff_r, diff_g, diff_b;
+    uint32_t half_r, half_g, half_b;
+    uint64_t inv_r, inv_g, inv_b;
+    bool far_r, far_g, far_b;
+    bool valid;
+};
+
+static inline void wui_tk_subpx_bg_ctx_set(
+    struct wui_tk_subpx_bg_ctx *s, uint32_t bg,
+    uint32_t lfg_r, uint32_t lfg_g, uint32_t lfg_b) {
+    s->bg = bg;
+    s->bg_a = bg >> 24;
+    s->bg_r = (bg >> 16) & 0xFFu;
+    s->bg_g = (bg >> 8) & 0xFFu;
+    s->bg_b = bg & 0xFFu;
+    s->lbg_r = wui_tk_srgb_to_linear[s->bg_r];
+    s->lbg_g = wui_tk_srgb_to_linear[s->bg_g];
+    s->lbg_b = wui_tk_srgb_to_linear[s->bg_b];
+    s->diff_r = (int)lfg_r - (int)s->lbg_r;
+    s->diff_g = (int)lfg_g - (int)s->lbg_g;
+    s->diff_b = (int)lfg_b - (int)s->lbg_b;
+    uint32_t ar = (uint32_t)(s->diff_r > 0 ? s->diff_r : -s->diff_r);
+    uint32_t ag = (uint32_t)(s->diff_g > 0 ? s->diff_g : -s->diff_g);
+    uint32_t ab = (uint32_t)(s->diff_b > 0 ? s->diff_b : -s->diff_b);
+    s->half_r = ar >> 1;
+    s->half_g = ag >> 1;
+    s->half_b = ab >> 1;
+    s->far_r = ar >= 66u;
+    s->far_g = ag >= 66u;
+    s->far_b = ab >= 66u;
+    if (s->far_r) {
+        s->inv_r = wui_tk_blend_inv_u40(ar);
+    }
+    if (s->far_g) {
+        s->inv_g = wui_tk_blend_inv_u40(ag);
+    }
+    if (s->far_b) {
+        s->inv_b = wui_tk_blend_inv_u40(ab);
+    }
+    s->valid = true;
+}
+
+static inline WUI_TK_ALWAYS_INLINE void wui_tk_blend_any_subpx_chunk4_neon(
+    uint32_t *d, uint32x4_t sr, uint32x4_t sg, uint32x4_t sb,
+    unsigned fg_r, unsigned fg_g, unsigned fg_b,
+    uint32_t lfg_r, uint32_t lfg_g, uint32_t lfg_b,
+    struct wui_tk_subpx_bg_ctx *sc) {
+    uint32x4_t any = vorrq_u32(vorrq_u32(sr, sg), sb);
+    if (vmaxvq_u32(any) == 0u) {
+        return;
+    }
+    uint32x4_t bgv = vld1q_u32(d);
+    uint32_t bg0 = vgetq_lane_u32(bgv, 0);
+    if (vminvq_u32(vceqq_u32(bgv, vdupq_n_u32(bg0))) == 0xFFFFFFFFu) {
+        if (!sc->valid || sc->bg != bg0) {
+            wui_tk_subpx_bg_ctx_set(sc, bg0, lfg_r, lfg_g, lfg_b);
+        }
+        uint32x4_t r = wui_tk_subpx_ch_4_neon(
+            fg_r, lfg_r, sc->bg_r, sc->lbg_r, sc->diff_r, sc->half_r, sc->inv_r, sc->far_r, sr);
+        uint32x4_t g = wui_tk_subpx_ch_4_neon(
+            fg_g, lfg_g, sc->bg_g, sc->lbg_g, sc->diff_g, sc->half_g, sc->inv_g, sc->far_g, sg);
+        uint32x4_t b = wui_tk_subpx_ch_4_neon(
+            fg_b, lfg_b, sc->bg_b, sc->lbg_b, sc->diff_b, sc->half_b, sc->inv_b, sc->far_b, sb);
+        uint32x4_t oa_sh;
+        if (sc->bg_a == 255u) {
+            oa_sh = vdupq_n_u32(0xFF000000u);
+        } else {
+            uint32x4_t max_a = vmaxq_u32(vmaxq_u32(sr, sg), sb);
+            uint32x4_t x = vmlaq_n_u32(vdupq_n_u32(127u), vsubq_u32(vdupq_n_u32(255u), max_a), sc->bg_a);
+            uint32x4_t oa = vaddq_u32(
+                max_a, vshrq_n_u32(vaddq_u32(vaddq_u32(x, vdupq_n_u32(1u)), vshrq_n_u32(x, 8)), 8));
+            oa_sh = vshlq_n_u32(oa, 24);
+        }
+        uint32x4_t out = vorrq_u32(
+            vorrq_u32(oa_sh, vshlq_n_u32(r, 16)),
+            vorrq_u32(vshlq_n_u32(g, 8), b));
+        vst1q_u32(d, vbslq_u32(vceqq_u32(any, vdupq_n_u32(0u)), bgv, out));
+        return;
+    }
+    uint32_t r_arr[4], g_arr[4], b_arr[4];
+    vst1q_u32(r_arr, sr);
+    vst1q_u32(g_arr, sg);
+    vst1q_u32(b_arr, sb);
+    for (int j = 0; j < 4; j++) {
+        uint8_t cr = (uint8_t)r_arr[j];
+        uint8_t cg = (uint8_t)g_arr[j];
+        uint8_t cb = (uint8_t)b_arr[j];
+        if (!(cr | cg | cb)) {
+            continue;
+        }
+        uint32_t bg = d[j];
+        if (!sc->valid || sc->bg != bg) {
+            wui_tk_subpx_bg_ctx_set(sc, bg, lfg_r, lfg_g, lfg_b);
+        }
+        uint32_t r = wui_tk_subpx_ch_cached(fg_r, lfg_r, sc->bg_r, sc->lbg_r, sc->diff_r, sc->inv_r, sc->far_r, cr);
+        uint32_t g = wui_tk_subpx_ch_cached(fg_g, lfg_g, sc->bg_g, sc->lbg_g, sc->diff_g, sc->inv_g, sc->far_g, cg);
+        uint32_t b = wui_tk_subpx_ch_cached(fg_b, lfg_b, sc->bg_b, sc->lbg_b, sc->diff_b, sc->inv_b, sc->far_b, cb);
+        uint32_t oa = wui_tk_blend_out_alpha_fast(sc->bg_a, wui_tk_blend_max3(cr, cg, cb));
+        d[j] = (oa << 24) | (r << 16) | (g << 8) | b;
+    }
 }
 
 static inline void wui_tk_blend_any_subpx_neon(uint32_t *dst, const uint8_t *cov, int n, uint32_t fg) {
-    wui_tk_blend_any_subpx_scalar(dst, cov, n, fg);
+    if (n <= 0) {
+        return;
+    }
+    wui_tk_srgb_ensure_luts();
+    unsigned fg_r = (fg >> 16) & 0xFFu;
+    unsigned fg_g = (fg >> 8) & 0xFFu;
+    unsigned fg_b = fg & 0xFFu;
+    uint32_t lfg_r = wui_tk_srgb_to_linear[fg_r];
+    uint32_t lfg_g = wui_tk_srgb_to_linear[fg_g];
+    uint32_t lfg_b = wui_tk_srgb_to_linear[fg_b];
+    struct wui_tk_subpx_bg_ctx sc = {0};
+
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint8x8x3_t c = vld3_u8(cov + 3 * i);
+        uint8x8_t any = vorr_u8(vorr_u8(c.val[0], c.val[1]), c.val[2]);
+        if (vget_lane_u64(vreinterpret_u64_u8(any), 0) == 0u) {
+            continue;
+        }
+        uint16x8_t r16 = vmovl_u8(c.val[0]);
+        uint16x8_t g16 = vmovl_u8(c.val[1]);
+        uint16x8_t b16 = vmovl_u8(c.val[2]);
+        wui_tk_blend_any_subpx_chunk4_neon(
+            dst + i, vmovl_u16(vget_low_u16(r16)), vmovl_u16(vget_low_u16(g16)),
+            vmovl_u16(vget_low_u16(b16)), fg_r, fg_g, fg_b, lfg_r, lfg_g, lfg_b, &sc);
+        wui_tk_blend_any_subpx_chunk4_neon(
+            dst + i + 4, vmovl_high_u16(r16), vmovl_high_u16(g16),
+            vmovl_high_u16(b16), fg_r, fg_g, fg_b, lfg_r, lfg_g, lfg_b, &sc);
+    }
+    for (; i < n; i++) {
+        uint8_t cr = cov[3 * i];
+        uint8_t cg = cov[3 * i + 1];
+        uint8_t cb = cov[3 * i + 2];
+        if (!(cr | cg | cb)) {
+            continue;
+        }
+        uint32_t bg = dst[i];
+        if (!sc.valid || sc.bg != bg) {
+            wui_tk_subpx_bg_ctx_set(&sc, bg, lfg_r, lfg_g, lfg_b);
+        }
+        uint32_t r = wui_tk_subpx_ch_cached(fg_r, lfg_r, sc.bg_r, sc.lbg_r, sc.diff_r, sc.inv_r, sc.far_r, cr);
+        uint32_t g = wui_tk_subpx_ch_cached(fg_g, lfg_g, sc.bg_g, sc.lbg_g, sc.diff_g, sc.inv_g, sc.far_g, cg);
+        uint32_t b = wui_tk_subpx_ch_cached(fg_b, lfg_b, sc.bg_b, sc.lbg_b, sc.diff_b, sc.inv_b, sc.far_b, cb);
+        uint32_t oa = wui_tk_blend_out_alpha_fast(sc.bg_a, wui_tk_blend_max3(cr, cg, cb));
+        dst[i] = (oa << 24) | (r << 16) | (g << 8) | b;
+    }
+}
+
+static inline WUI_TK_ALWAYS_INLINE void wui_tk_blend_rect_vec4_neon(
+    uint32_t *d, uint32x4_t v, uint32_t color, uint8_t a,
+    struct wui_tk_blend_rect_cache *c,
+    uint32_t *last_bg, uint32_t *last_out) {
+    uint32_t b0 = vgetq_lane_u32(v, 0);
+    if (vmaxvq_u32(veorq_u32(v, vdupq_n_u32(b0))) == 0u) {
+        if (b0 != *last_bg) {
+            *last_bg = b0;
+            *last_out = wui_tk_blend_rect_cache_lookup(c, color, a, b0);
+        }
+        if (*last_out != b0) {
+            vst1q_u32(d, vdupq_n_u32(*last_out));
+        }
+        return;
+    }
+    uint32_t b[4];
+    vst1q_u32(b, v);
+    uint32_t lb = *last_bg;
+    uint32_t lo = *last_out;
+    uint32_t o[4];
+    for (int j = 0; j < 4; j++) {
+        uint32_t bg = b[j];
+        if (bg != lb) {
+            lb = bg;
+            lo = wui_tk_blend_rect_cache_lookup(c, color, a, bg);
+        }
+        o[j] = lo;
+    }
+    *last_bg = lb;
+    *last_out = lo;
+    vst1q_u32(d, vld1q_u32(o));
+}
+
+static inline void wui_tk_blend_rect_row_cached_neon(
+    uint32_t *dst, int n, uint32_t color, uint8_t a, struct wui_tk_blend_rect_cache *c) {
+    if (n <= 0 || !a) {
+        return;
+    }
+    if (a == 255u) {
+        wui_tk_fill_neon(dst, n, color);
+        return;
+    }
+    wui_tk_srgb_ensure_luts();
+    uint32_t last_bg = c->last_bg;
+    uint32_t last_out = c->last_out;
+    uint32_t first_bg = dst[0];
+    if (!c->have_last || first_bg != last_bg) {
+        last_bg = first_bg;
+        last_out = wui_tk_blend_rect_cache_lookup(c, color, a, first_bg);
+        c->have_last = true;
+    }
+
+    int i = 0;
+    while (i + 16 <= n) {
+        if (last_out == last_bg) {
+            uint32x4_t vref = vdupq_n_u32(last_bg);
+            for (; i + 32 <= n; i += 32) {
+                uint32_t *p = dst + i;
+                uint32x4_t d0 = vorrq_u32(
+                    veorq_u32(vld1q_u32(p), vref), veorq_u32(vld1q_u32(p + 4), vref));
+                uint32x4_t d1 = vorrq_u32(
+                    veorq_u32(vld1q_u32(p + 8), vref), veorq_u32(vld1q_u32(p + 12), vref));
+                uint32x4_t d2 = vorrq_u32(
+                    veorq_u32(vld1q_u32(p + 16), vref), veorq_u32(vld1q_u32(p + 20), vref));
+                uint32x4_t d3 = vorrq_u32(
+                    veorq_u32(vld1q_u32(p + 24), vref), veorq_u32(vld1q_u32(p + 28), vref));
+                if (WUI_TK_EXPECT(
+                        vmaxvq_u32(vorrq_u32(vorrq_u32(d0, d1), vorrq_u32(d2, d3))) != 0u, 0)) {
+                    break;
+                }
+            }
+        }
+        for (; i + 16 <= n; i += 16) {
+            uint32_t *p = dst + i;
+            uint32x4_t v0 = vld1q_u32(p);
+            uint32x4_t v1 = vld1q_u32(p + 4);
+            uint32x4_t v2 = vld1q_u32(p + 8);
+            uint32x4_t v3 = vld1q_u32(p + 12);
+            uint32_t bg0 = vgetq_lane_u32(v0, 0);
+            uint32x4_t ref = vdupq_n_u32(bg0);
+            uint32x4_t diff = vorrq_u32(
+                vorrq_u32(veorq_u32(v0, ref), veorq_u32(v1, ref)),
+                vorrq_u32(veorq_u32(v2, ref), veorq_u32(v3, ref)));
+            if (vmaxvq_u32(diff) == 0u) {
+                if (bg0 != last_bg) {
+                    last_bg = bg0;
+                    last_out = wui_tk_blend_rect_cache_lookup(c, color, a, bg0);
+                }
+                if (last_out == bg0) {
+                    i += 16;
+                    break;
+                }
+                uint32x4_t ov = vdupq_n_u32(last_out);
+                vst1q_u32(p, ov);
+                vst1q_u32(p + 4, ov);
+                vst1q_u32(p + 8, ov);
+                vst1q_u32(p + 12, ov);
+                continue;
+            }
+            wui_tk_blend_rect_vec4_neon(p, v0, color, a, c, &last_bg, &last_out);
+            wui_tk_blend_rect_vec4_neon(p + 4, v1, color, a, c, &last_bg, &last_out);
+            wui_tk_blend_rect_vec4_neon(p + 8, v2, color, a, c, &last_bg, &last_out);
+            wui_tk_blend_rect_vec4_neon(p + 12, v3, color, a, c, &last_bg, &last_out);
+            if (last_out == last_bg) {
+                i += 16;
+                break;
+            }
+        }
+    }
+    for (; i + 4 <= n; i += 4) {
+        uint32x4_t v0 = vld1q_u32(dst + i);
+        wui_tk_blend_rect_vec4_neon(dst + i, v0, color, a, c, &last_bg, &last_out);
+    }
+    for (; i < n; i++) {
+        uint32_t bg = dst[i];
+        if (bg != last_bg) {
+            last_bg = bg;
+            last_out = wui_tk_blend_rect_cache_lookup(c, color, a, bg);
+        }
+        dst[i] = last_out;
+    }
+    c->last_bg = last_bg;
+    c->last_out = last_out;
 }
 
 static inline void wui_tk_blend_rect_neon(uint32_t *dst, int n, uint32_t color, uint8_t a) {
-    wui_tk_blend_rect_scalar(dst, n, color, a);
+    if (n <= 0 || !a) {
+        return;
+    }
+    if (a == 255u) {
+        wui_tk_fill_neon(dst, n, color);
+        return;
+    }
+    struct wui_tk_blend_rect_cache c;
+    wui_tk_blend_rect_cache_init(&c);
+    wui_tk_blend_rect_row_cached_neon(dst, n, color, a, &c);
 }
 
 #endif /* WUI_TK_KERNEL_NEON */

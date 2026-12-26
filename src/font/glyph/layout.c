@@ -37,6 +37,8 @@ struct analysis {
     hb_set_t *seen_sets;
     hb_set_t *lookups;
     hb_set_t *pending;
+    hb_set_t *gsub_lookups;
+    hb_set_t *gpos_lookups;
     uint64_t next_id;
     unsigned ascii_gid[WUI_TK_LAYOUT_PAIR_CPS];
     ascii_mask ascii_all;
@@ -753,9 +755,820 @@ static bool analyze_table(struct analysis *a, hb_face_t *face, hb_tag_t tag) {
             visit_lookup(a, l);
         }
         hb_set_destroy(direct);
+        if (!a->bad) {
+            hb_set_t *save = (tag == HB_OT_TAG_GSUB) ? a->gsub_lookups : a->gpos_lookups;
+            if (save) {
+                hb_set_union(save, a->lookups);
+            }
+        }
     }
     hb_blob_destroy(blob);
     return !a->bad;
+}
+
+/* Exact GSUB/GPOS reach-closure boundary link analysis for code points < 256.
+ * Computes, for every glyph g, which code points in [32, 126] U [160, 255] can
+ * produce g as their leftmost (rleft) or rightmost (rright) output glyph across
+ * arbitrary GSUB cascades, then marks pair_links[a][b] (and the [0..127] mirror
+ * ascii_links[a][b]) for every adjacent pattern step (including OpenType ignore
+ * rules) that can span across boundary (a, b). */
+#define AL_WORDS (WUI_TK_LAYOUT_PAIR_CPS / 64)
+
+struct ascii_link_ctx {
+    struct table t;
+    wui_tk_font_layout *out;
+    uint64_t (*rleft)[AL_WORDS];
+    uint64_t (*rright)[AL_WORDS];
+    unsigned glyphs;
+    bool changed;
+    bool bad;
+};
+
+static inline bool al_mask_any(const uint64_t m[AL_WORDS]) {
+    return (m[0] | m[1] | m[2] | m[3]) != 0u;
+}
+
+static inline void al_mask_zero(uint64_t m[AL_WORDS]) {
+    m[0] = m[1] = m[2] = m[3] = 0u;
+}
+
+static inline void al_mask_and(uint64_t dst[AL_WORDS], const uint64_t src[AL_WORDS]) {
+    for (int w = 0; w < AL_WORDS; w++) {
+        dst[w] &= src[w];
+    }
+}
+
+static inline void al_mask_or(uint64_t dst[AL_WORDS], const uint64_t src[AL_WORDS]) {
+    for (int w = 0; w < AL_WORDS; w++) {
+        dst[w] |= src[w];
+    }
+}
+
+static unsigned al_u16(struct ascii_link_ctx *c, unsigned off) {
+    if (off + 2u > c->t.len) {
+        c->bad = true;
+        return 0u;
+    }
+    return ((unsigned)c->t.data[off] << 8) | c->t.data[off + 1u];
+}
+
+static unsigned al_u32(struct ascii_link_ctx *c, unsigned off) {
+    return (al_u16(c, off) << 16) | al_u16(c, off + 2u);
+}
+
+static int al_cov_index(struct ascii_link_ctx *c, unsigned off, unsigned g) {
+    unsigned fmt = al_u16(c, off), n = al_u16(c, off + 2u);
+    if (!n || c->bad) {
+        return -1;
+    }
+    if (fmt == 1u) {
+        unsigned lo = 0u, hi = n;
+        while (lo < hi && !c->bad) {
+            unsigned mid = (lo + hi) / 2u;
+            unsigned v = al_u16(c, off + 4u + 2u * mid);
+            if (v == g) return (int)mid;
+            if (v < g) lo = mid + 1u;
+            else hi = mid;
+        }
+        return -1;
+    }
+    if (fmt == 2u) {
+        unsigned lo = 0u, hi = n;
+        while (lo < hi && !c->bad) {
+            unsigned mid = (lo + hi) / 2u, r = off + 4u + 6u * mid;
+            unsigned first = al_u16(c, r), last = al_u16(c, r + 2u);
+            if (g >= first && g <= last) return (int)(al_u16(c, r + 4u) + g - first);
+            if (last < g) lo = mid + 1u;
+            else hi = mid;
+        }
+        return -1;
+    }
+    c->bad = true;
+    return -1;
+}
+
+static unsigned al_class_get(struct ascii_link_ctx *c, unsigned off, unsigned g) {
+    if (!off) {
+        return 0u;
+    }
+    unsigned fmt = al_u16(c, off);
+    if (fmt == 1u) {
+        unsigned first = al_u16(c, off + 2u), n = al_u16(c, off + 4u);
+        return (g >= first && g - first < n) ? al_u16(c, off + 6u + 2u * (g - first)) : 0u;
+    }
+    if (fmt != 2u) {
+        c->bad = true;
+        return 0u;
+    }
+    unsigned hi = al_u16(c, off + 2u), lo = 0u;
+    while (lo < hi && !c->bad) {
+        unsigned mid = (lo + hi) / 2u, r = off + 4u + 6u * mid;
+        unsigned first = al_u16(c, r), last = al_u16(c, r + 2u);
+        if (g >= first && g <= last) return al_u16(c, r + 4u);
+        if (last < g) lo = mid + 1u;
+        else hi = mid;
+    }
+    return 0u;
+}
+
+static void al_or_mask(struct ascii_link_ctx *c, uint64_t dst[AL_WORDS],
+                       const uint64_t src[AL_WORDS]) {
+    for (int w = 0; w < AL_WORDS; w++) {
+        uint64_t n = dst[w] | src[w];
+        if (n != dst[w]) {
+            dst[w] = n;
+            c->changed = true;
+        }
+    }
+}
+
+static void al_propagate_gsub(struct ascii_link_ctx *c, unsigned type, unsigned st) {
+    switch (type) {
+    case 1u: {
+        unsigned fmt = al_u16(c, st);
+        unsigned cov = st + al_u16(c, st + 2u);
+        unsigned cfmt = al_u16(c, cov), cn = al_u16(c, cov + 2u);
+        if (fmt == 1u) {
+            int delta = (int16_t)al_u16(c, st + 4u);
+            if (cfmt == 1u) {
+                for (unsigned i = 0u; i < cn && !c->bad; i++) {
+                    unsigned g = al_u16(c, cov + 4u + 2u * i);
+                    unsigned out = (g + (unsigned)delta) & 0xFFFFu;
+                    if (g < c->glyphs && out < c->glyphs) {
+                        al_or_mask(c, c->rleft[out], c->rleft[g]);
+                        al_or_mask(c, c->rright[out], c->rright[g]);
+                    }
+                }
+            } else if (cfmt == 2u) {
+                for (unsigned i = 0u; i < cn && !c->bad; i++) {
+                    unsigned r = cov + 4u + 6u * i;
+                    unsigned first = al_u16(c, r), last = al_u16(c, r + 2u);
+                    for (unsigned g = first; g <= last && g < c->glyphs; g++) {
+                        unsigned out = (g + (unsigned)delta) & 0xFFFFu;
+                        if (out < c->glyphs) {
+                            al_or_mask(c, c->rleft[out], c->rleft[g]);
+                            al_or_mask(c, c->rright[out], c->rright[g]);
+                        }
+                    }
+                }
+            } else {
+                c->bad = true;
+            }
+        } else if (fmt == 2u) {
+            unsigned cnt = al_u16(c, st + 4u);
+            if (cfmt == 1u) {
+                for (unsigned i = 0u; i < cn && i < cnt && !c->bad; i++) {
+                    unsigned g = al_u16(c, cov + 4u + 2u * i);
+                    unsigned out = al_u16(c, st + 6u + 2u * i);
+                    if (g < c->glyphs && out < c->glyphs) {
+                        al_or_mask(c, c->rleft[out], c->rleft[g]);
+                        al_or_mask(c, c->rright[out], c->rright[g]);
+                    }
+                }
+            } else if (cfmt == 2u) {
+                for (unsigned i = 0u; i < cn && !c->bad; i++) {
+                    unsigned r = cov + 4u + 6u * i;
+                    unsigned first = al_u16(c, r), last = al_u16(c, r + 2u);
+                    unsigned base = al_u16(c, r + 4u);
+                    for (unsigned g = first; g <= last && g < c->glyphs; g++) {
+                        unsigned idx = base + (g - first);
+                        if (idx < cnt) {
+                            unsigned out = al_u16(c, st + 6u + 2u * idx);
+                            if (out < c->glyphs) {
+                                al_or_mask(c, c->rleft[out], c->rleft[g]);
+                                al_or_mask(c, c->rright[out], c->rright[g]);
+                            }
+                        }
+                    }
+                }
+            } else {
+                c->bad = true;
+            }
+        } else {
+            c->bad = true;
+        }
+        break;
+    }
+    case 2u: {
+        unsigned cov = st + al_u16(c, st + 2u);
+        unsigned cnt = al_u16(c, st + 4u);
+        for (unsigned g = 0u; g < c->glyphs && !c->bad; g++) {
+            if (!al_mask_any(c->rleft[g]) && !al_mask_any(c->rright[g])) {
+                continue;
+            }
+            int idx = al_cov_index(c, cov, g);
+            if (idx < 0 || (unsigned)idx >= cnt) {
+                continue;
+            }
+            unsigned seq = st + al_u16(c, st + 6u + 2u * (unsigned)idx);
+            unsigned gc = al_u16(c, seq);
+            if (!gc) {
+                /* Deletion can bring non-adjacent neighbors together across a boundary. */
+                c->bad = true;
+                return;
+            }
+            unsigned first = al_u16(c, seq + 2u);
+            unsigned last = al_u16(c, seq + 2u + 2u * (gc - 1u));
+            if (first < c->glyphs) al_or_mask(c, c->rleft[first], c->rleft[g]);
+            if (last < c->glyphs) al_or_mask(c, c->rright[last], c->rright[g]);
+        }
+        break;
+    }
+    case 3u: {
+        unsigned cov = st + al_u16(c, st + 2u);
+        unsigned cnt = al_u16(c, st + 4u);
+        for (unsigned g = 0u; g < c->glyphs && !c->bad; g++) {
+            if (!al_mask_any(c->rleft[g]) && !al_mask_any(c->rright[g])) {
+                continue;
+            }
+            int idx = al_cov_index(c, cov, g);
+            if (idx < 0 || (unsigned)idx >= cnt) {
+                continue;
+            }
+            unsigned aset = st + al_u16(c, st + 6u + 2u * (unsigned)idx);
+            unsigned gc = al_u16(c, aset);
+            for (unsigned k = 0u; k < gc && !c->bad; k++) {
+                unsigned out = al_u16(c, aset + 2u + 2u * k);
+                if (out < c->glyphs) {
+                    al_or_mask(c, c->rleft[out], c->rleft[g]);
+                    al_or_mask(c, c->rright[out], c->rright[g]);
+                }
+            }
+        }
+        break;
+    }
+    case 4u: {
+        unsigned cov = st + al_u16(c, st + 2u);
+        unsigned sets = al_u16(c, st + 4u);
+        for (unsigned g = 0u; g < c->glyphs && !c->bad; g++) {
+            if (!al_mask_any(c->rleft[g])) {
+                continue;
+            }
+            int idx = al_cov_index(c, cov, g);
+            if (idx < 0 || (unsigned)idx >= sets) {
+                continue;
+            }
+            unsigned set = st + al_u16(c, st + 6u + 2u * (unsigned)idx);
+            unsigned ligs = al_u16(c, set);
+            for (unsigned li = 0u; li < ligs && !c->bad; li++) {
+                unsigned lig = set + al_u16(c, set + 2u + 2u * li);
+                unsigned out = al_u16(c, lig);
+                unsigned comps = al_u16(c, lig + 2u);
+                if (out >= c->glyphs || !comps) {
+                    continue;
+                }
+                al_or_mask(c, c->rleft[out], c->rleft[g]);
+                unsigned last_g = comps == 1u ? g : al_u16(c, lig + 4u + 2u * (comps - 2u));
+                if (last_g < c->glyphs) {
+                    al_or_mask(c, c->rright[out], c->rright[last_g]);
+                }
+            }
+        }
+        break;
+    }
+    case 5u:
+    case 6u:
+        break;
+    case 8u: {
+        unsigned cov = st + al_u16(c, st + 2u);
+        unsigned p = st + 4u;
+        unsigned back = al_u16(c, p);
+        p += 2u + 2u * back;
+        unsigned ahead = al_u16(c, p);
+        p += 2u + 2u * ahead;
+        unsigned scnt = al_u16(c, p);
+        for (unsigned g = 0u; g < c->glyphs && !c->bad; g++) {
+            if (!al_mask_any(c->rleft[g]) && !al_mask_any(c->rright[g])) {
+                continue;
+            }
+            int idx = al_cov_index(c, cov, g);
+            if (idx < 0 || (unsigned)idx >= scnt) {
+                continue;
+            }
+            unsigned out = al_u16(c, p + 2u + 2u * (unsigned)idx);
+            if (out < c->glyphs) {
+                al_or_mask(c, c->rleft[out], c->rleft[g]);
+                al_or_mask(c, c->rright[out], c->rright[g]);
+            }
+        }
+        break;
+    }
+    default:
+        c->bad = true;
+        break;
+    }
+}
+
+static void al_match(struct ascii_link_ctx *c, enum elem_kind kind, unsigned off,
+                     unsigned val, bool use_right, uint64_t out[AL_WORDS]) {
+    al_mask_zero(out);
+    uint64_t (*rm)[AL_WORDS] = use_right ? c->rright : c->rleft;
+    switch (kind) {
+    case ELEM_ALL:
+        for (unsigned g = 0u; g < c->glyphs; g++) {
+            al_mask_or(out, rm[g]);
+        }
+        break;
+    case ELEM_GLYPH:
+        if (val < c->glyphs) {
+            memcpy(out, rm[val], sizeof(uint64_t) * AL_WORDS);
+        }
+        break;
+    case ELEM_COVERAGE: {
+        unsigned fmt = al_u16(c, off), n = al_u16(c, off + 2u);
+        if (fmt == 1u) {
+            for (unsigned i = 0u; i < n && !c->bad; i++) {
+                unsigned g = al_u16(c, off + 4u + 2u * i);
+                if (g < c->glyphs) {
+                    al_mask_or(out, rm[g]);
+                }
+            }
+        } else if (fmt == 2u) {
+            for (unsigned i = 0u; i < n && !c->bad; i++) {
+                unsigned r = off + 4u + 6u * i;
+                unsigned first = al_u16(c, r), last = al_u16(c, r + 2u);
+                for (unsigned g = first; g <= last && g < c->glyphs; g++) {
+                    al_mask_or(out, rm[g]);
+                }
+            }
+        } else {
+            c->bad = true;
+        }
+        break;
+    }
+    case ELEM_CLASS:
+        for (unsigned g = 0u; g < c->glyphs && !c->bad; g++) {
+            if (!al_mask_any(rm[g])) {
+                continue;
+            }
+            if (al_class_get(c, off, g) == val) {
+                al_mask_or(out, rm[g]);
+            }
+        }
+        break;
+    }
+}
+
+static void al_link_pair(struct ascii_link_ctx *c, const uint64_t left_a[AL_WORDS],
+                         const uint64_t right_b[AL_WORDS]) {
+    if (!al_mask_any(right_b)) {
+        return;
+    }
+    for (int w = 0; w < AL_WORDS; w++) {
+        uint64_t bits = left_a[w];
+        while (bits) {
+            int bit = __builtin_ctzll(bits);
+            bits &= bits - 1u;
+            unsigned cp = (unsigned)(w * 64 + bit);
+            al_mask_or(c->out->pair_links[cp], right_b);
+        }
+    }
+}
+
+static void al_link_seq(struct ascii_link_ctx *c, uint64_t (*seq_r)[AL_WORDS],
+                        uint64_t (*seq_l)[AL_WORDS], int n) {
+    for (int k = 0; k + 1 < n; k++) {
+        al_link_pair(c, seq_r[k], seq_l[k + 1]);
+    }
+}
+
+static void al_collect_context(struct ascii_link_ctx *c, unsigned st) {
+    unsigned fmt = al_u16(c, st);
+    if (fmt == 1u || fmt == 2u) {
+        unsigned cov = st + al_u16(c, st + 2u);
+        unsigned cd = fmt == 2u ? st + al_u16(c, st + 4u) : 0u;
+        unsigned head = fmt == 1u ? 4u : 6u;
+        unsigned sets = al_u16(c, st + head);
+        for (unsigned s = 0u; s < sets && !c->bad; s++) {
+            unsigned so = al_u16(c, st + head + 2u + 2u * s);
+            if (!so) continue;
+            unsigned set = st + so, rules = al_u16(c, set);
+            for (unsigned r = 0u; r < rules && !c->bad; r++) {
+                unsigned rule = set + al_u16(c, set + 2u + 2u * r);
+                unsigned glyphs = al_u16(c, rule);
+                if (glyphs > SEQ_MAX) {
+                    c->bad = true;
+                    return;
+                }
+                if (glyphs < 2u) {
+                    continue;
+                }
+                uint64_t sr[SEQ_MAX][AL_WORDS], sl[SEQ_MAX][AL_WORDS];
+                al_match(c, ELEM_COVERAGE, cov, 0u, true, sr[0]);
+                al_match(c, ELEM_COVERAGE, cov, 0u, false, sl[0]);
+                if (fmt == 2u) {
+                    uint64_t cr[AL_WORDS], cl[AL_WORDS];
+                    al_match(c, ELEM_CLASS, cd, s, true, cr);
+                    al_match(c, ELEM_CLASS, cd, s, false, cl);
+                    al_mask_and(sr[0], cr);
+                    al_mask_and(sl[0], cl);
+                }
+                for (unsigned i = 1u; i < glyphs; i++) {
+                    unsigned v = al_u16(c, rule + 4u + 2u * (i - 1u));
+                    enum elem_kind k = fmt == 1u ? ELEM_GLYPH : ELEM_CLASS;
+                    al_match(c, k, cd, v, true, sr[i]);
+                    al_match(c, k, cd, v, false, sl[i]);
+                }
+                al_link_seq(c, sr, sl, (int)glyphs);
+            }
+        }
+    } else if (fmt == 3u) {
+        unsigned glyphs = al_u16(c, st + 2u);
+        if (glyphs > SEQ_MAX) {
+            c->bad = true;
+            return;
+        }
+        if (glyphs < 2u) {
+            return;
+        }
+        uint64_t sr[SEQ_MAX][AL_WORDS], sl[SEQ_MAX][AL_WORDS];
+        for (unsigned i = 0u; i < glyphs && !c->bad; i++) {
+            unsigned cov = st + al_u16(c, st + 6u + 2u * i);
+            al_match(c, ELEM_COVERAGE, cov, 0u, true, sr[i]);
+            al_match(c, ELEM_COVERAGE, cov, 0u, false, sl[i]);
+        }
+        al_link_seq(c, sr, sl, (int)glyphs);
+    } else {
+        c->bad = true;
+    }
+}
+
+static void al_collect_chain(struct ascii_link_ctx *c, unsigned st) {
+    unsigned fmt = al_u16(c, st);
+    if (fmt == 1u || fmt == 2u) {
+        unsigned cov = st + al_u16(c, st + 2u);
+        unsigned cds[3] = { 0u, 0u, 0u };
+        unsigned head = 4u;
+        if (fmt == 2u) {
+            for (int k = 0; k < 3; k++) {
+                unsigned cd = al_u16(c, st + 4u + 2u * (unsigned)k);
+                cds[k] = cd ? st + cd : 0u;
+            }
+            head = 10u;
+        }
+        unsigned sets = al_u16(c, st + head);
+        for (unsigned s = 0u; s < sets && !c->bad; s++) {
+            unsigned so = al_u16(c, st + head + 2u + 2u * s);
+            if (!so) continue;
+            unsigned set = st + so, rules = al_u16(c, set);
+            for (unsigned r = 0u; r < rules && !c->bad; r++) {
+                unsigned rule = set + al_u16(c, set + 2u + 2u * r);
+                unsigned p = rule;
+                unsigned back = al_u16(c, p);
+                p += 2u + 2u * back;
+                unsigned input = al_u16(c, p);
+                p += 2u + 2u * (input ? input - 1u : 0u);
+                unsigned ahead = al_u16(c, p);
+                if (!input) {
+                    continue;
+                }
+                unsigned total = back + input + ahead;
+                if (total > SEQ_MAX) {
+                    c->bad = true;
+                    return;
+                }
+                if (total < 2u) {
+                    continue;
+                }
+                uint64_t sr[SEQ_MAX][AL_WORDS], sl[SEQ_MAX][AL_WORDS];
+                enum elem_kind kind = fmt == 1u ? ELEM_GLYPH : ELEM_CLASS;
+                unsigned q = rule;
+                for (unsigned i = 0u; i < back; i++) {
+                    unsigned v = al_u16(c, q + 2u + 2u * i);
+                    al_match(c, kind, cds[0], v, true, sr[back - 1u - i]);
+                    al_match(c, kind, cds[0], v, false, sl[back - 1u - i]);
+                }
+                q += 2u + 2u * back;
+                al_match(c, ELEM_COVERAGE, cov, 0u, true, sr[back]);
+                al_match(c, ELEM_COVERAGE, cov, 0u, false, sl[back]);
+                if (fmt == 2u) {
+                    uint64_t cr[AL_WORDS], cl[AL_WORDS];
+                    al_match(c, ELEM_CLASS, cds[1], s, true, cr);
+                    al_match(c, ELEM_CLASS, cds[1], s, false, cl);
+                    al_mask_and(sr[back], cr);
+                    al_mask_and(sl[back], cl);
+                }
+                for (unsigned i = 1u; i < input; i++) {
+                    unsigned v = al_u16(c, q + 2u + 2u * (i - 1u));
+                    al_match(c, kind, cds[1], v, true, sr[back + i]);
+                    al_match(c, kind, cds[1], v, false, sl[back + i]);
+                }
+                q += 2u + 2u * (input - 1u);
+                for (unsigned i = 0u; i < ahead; i++) {
+                    unsigned v = al_u16(c, q + 2u + 2u * i);
+                    al_match(c, kind, cds[2], v, true, sr[back + input + i]);
+                    al_match(c, kind, cds[2], v, false, sl[back + input + i]);
+                }
+                al_link_seq(c, sr, sl, (int)total);
+            }
+        }
+    } else if (fmt == 3u) {
+        unsigned p = st + 2u;
+        unsigned back = al_u16(c, p);
+        p += 2u + 2u * back;
+        unsigned input = al_u16(c, p);
+        p += 2u + 2u * input;
+        unsigned ahead = al_u16(c, p);
+        if (!input) {
+            return;
+        }
+        unsigned total = back + input + ahead;
+        if (total > SEQ_MAX) {
+            c->bad = true;
+            return;
+        }
+        if (total < 2u) {
+            return;
+        }
+        uint64_t sr[SEQ_MAX][AL_WORDS], sl[SEQ_MAX][AL_WORDS];
+        unsigned q = st + 2u;
+        for (unsigned i = 0u; i < back && !c->bad; i++) {
+            unsigned cov = st + al_u16(c, q + 2u + 2u * i);
+            al_match(c, ELEM_COVERAGE, cov, 0u, true, sr[back - 1u - i]);
+            al_match(c, ELEM_COVERAGE, cov, 0u, false, sl[back - 1u - i]);
+        }
+        q += 2u + 2u * back;
+        for (unsigned i = 0u; i < input && !c->bad; i++) {
+            unsigned cov = st + al_u16(c, q + 2u + 2u * i);
+            al_match(c, ELEM_COVERAGE, cov, 0u, true, sr[back + i]);
+            al_match(c, ELEM_COVERAGE, cov, 0u, false, sl[back + i]);
+        }
+        q += 2u + 2u * input;
+        for (unsigned i = 0u; i < ahead && !c->bad; i++) {
+            unsigned cov = st + al_u16(c, q + 2u + 2u * i);
+            al_match(c, ELEM_COVERAGE, cov, 0u, true, sr[back + input + i]);
+            al_match(c, ELEM_COVERAGE, cov, 0u, false, sl[back + input + i]);
+        }
+        al_link_seq(c, sr, sl, (int)total);
+    } else {
+        c->bad = true;
+    }
+}
+
+static void al_walk_table(hb_face_t *face, hb_tag_t tag, const hb_set_t *lookups,
+                          struct ascii_link_ctx *c, bool propagate_only) {
+    if (!lookups || hb_set_is_empty(lookups)) {
+        return;
+    }
+    hb_blob_t *blob = hb_face_reference_table(face, tag);
+    c->t = (struct table){ .tag = tag };
+    c->t.data = (const uint8_t *)hb_blob_get_data(blob, &c->t.len);
+    if (!c->t.len) {
+        hb_blob_destroy(blob);
+        return;
+    }
+    unsigned list = al_u16(c, 8u);
+    unsigned nlookups = al_u16(c, list);
+    bool gsub = (tag == HB_OT_TAG_GSUB);
+    hb_codepoint_t lu = HB_SET_VALUE_INVALID;
+    while (!c->bad && hb_set_next(lookups, &lu)) {
+        if (lu >= nlookups) {
+            c->bad = true;
+            break;
+        }
+        unsigned lookup = list + al_u16(c, list + 2u + 2u * lu);
+        unsigned type = al_u16(c, lookup);
+        unsigned flags = al_u16(c, lookup + 2u);
+        unsigned subs = al_u16(c, lookup + 4u);
+        if (flags & 0x0006u) {
+            /* IgnoreBase or IgnoreLigatures can skip across a split boundary. */
+            c->bad = true;
+            break;
+        }
+        for (unsigned s = 0u; s < subs && !c->bad; s++) {
+            unsigned st = lookup + al_u16(c, lookup + 6u + 2u * s);
+            unsigned ty = type;
+            if ((gsub && type == 7u) || (!gsub && type == 9u)) {
+                ty = al_u16(c, st + 2u);
+                st += al_u32(c, st + 4u);
+            }
+            if (propagate_only) {
+                if (gsub) {
+                    al_propagate_gsub(c, ty, st);
+                }
+                continue;
+            }
+            if (gsub) {
+                if (ty == 4u) {
+                    unsigned cov = st + al_u16(c, st + 2u);
+                    unsigned sets = al_u16(c, st + 4u);
+                    for (unsigned g = 0u; g < c->glyphs && !c->bad; g++) {
+                        if (!al_mask_any(c->rright[g])) {
+                            continue;
+                        }
+                        int idx = al_cov_index(c, cov, g);
+                        if (idx < 0 || (unsigned)idx >= sets) {
+                            continue;
+                        }
+                        unsigned set = st + al_u16(c, st + 6u + 2u * (unsigned)idx);
+                        unsigned ligs = al_u16(c, set);
+                        for (unsigned li = 0u; li < ligs && !c->bad; li++) {
+                            unsigned lig = set + al_u16(c, set + 2u + 2u * li);
+                            unsigned comps = al_u16(c, lig + 2u);
+                            if (comps > SEQ_MAX) {
+                                c->bad = true;
+                                break;
+                            }
+                            if (comps < 2u) {
+                                continue;
+                            }
+                            uint64_t sr[SEQ_MAX][AL_WORDS], sl[SEQ_MAX][AL_WORDS];
+                            memcpy(sr[0], c->rright[g], sizeof(sr[0]));
+                            memcpy(sl[0], c->rleft[g], sizeof(sl[0]));
+                            for (unsigned k = 1u; k < comps; k++) {
+                                unsigned cg = al_u16(c, lig + 4u + 2u * (k - 1u));
+                                al_match(c, ELEM_GLYPH, 0u, cg, true, sr[k]);
+                                al_match(c, ELEM_GLYPH, 0u, cg, false, sl[k]);
+                            }
+                            al_link_seq(c, sr, sl, (int)comps);
+                        }
+                    }
+                } else if (ty == 5u) {
+                    al_collect_context(c, st);
+                } else if (ty == 6u) {
+                    al_collect_chain(c, st);
+                } else if (ty == 8u) {
+                    unsigned cov = st + al_u16(c, st + 2u);
+                    unsigned p = st + 4u;
+                    unsigned back = al_u16(c, p);
+                    p += 2u + 2u * back;
+                    unsigned ahead = al_u16(c, p);
+                    unsigned total = back + 1u + ahead;
+                    if (total > SEQ_MAX) {
+                        c->bad = true;
+                        break;
+                    }
+                    if (total >= 2u) {
+                        uint64_t sr[SEQ_MAX][AL_WORDS], sl[SEQ_MAX][AL_WORDS];
+                        unsigned q = st + 4u;
+                        for (unsigned i = 0u; i < back && !c->bad; i++) {
+                            unsigned bc = st + al_u16(c, q + 2u + 2u * i);
+                            al_match(c, ELEM_COVERAGE, bc, 0u, true, sr[back - 1u - i]);
+                            al_match(c, ELEM_COVERAGE, bc, 0u, false, sl[back - 1u - i]);
+                        }
+                        al_match(c, ELEM_COVERAGE, cov, 0u, true, sr[back]);
+                        al_match(c, ELEM_COVERAGE, cov, 0u, false, sl[back]);
+                        q += 2u + 2u * back;
+                        for (unsigned i = 0u; i < ahead && !c->bad; i++) {
+                            unsigned ac = st + al_u16(c, q + 2u + 2u * i);
+                            al_match(c, ELEM_COVERAGE, ac, 0u, true, sr[back + 1u + i]);
+                            al_match(c, ELEM_COVERAGE, ac, 0u, false, sl[back + 1u + i]);
+                        }
+                        al_link_seq(c, sr, sl, (int)total);
+                    }
+                }
+            } else {
+                if (ty == 2u) {
+                    unsigned fmt = al_u16(c, st);
+                    unsigned cov = st + al_u16(c, st + 2u);
+                    unsigned vf1 = al_u16(c, st + 4u), vf2 = al_u16(c, st + 6u);
+                    if (fmt == 1u) {
+                        unsigned sets = al_u16(c, st + 8u);
+                        unsigned rec_sz = 2u + value_size(vf1) + value_size(vf2);
+                        for (unsigned g = 0u; g < c->glyphs && !c->bad; g++) {
+                            if (!al_mask_any(c->rright[g])) {
+                                continue;
+                            }
+                            int idx = al_cov_index(c, cov, g);
+                            if (idx < 0 || (unsigned)idx >= sets) {
+                                continue;
+                            }
+                            unsigned set = st + al_u16(c, st + 10u + 2u * (unsigned)idx);
+                            unsigned n = al_u16(c, set);
+                            for (unsigned i = 0u; i < n && !c->bad; i++) {
+                                unsigned g2 = al_u16(c, set + 2u + rec_sz * i);
+                                uint64_t sl[AL_WORDS];
+                                al_match(c, ELEM_GLYPH, 0u, g2, false, sl);
+                                al_link_pair(c, c->rright[g], sl);
+                            }
+                        }
+                    } else if (fmt == 2u) {
+                        uint64_t sr[AL_WORDS], sl[AL_WORDS];
+                        al_match(c, ELEM_COVERAGE, cov, 0u, true, sr);
+                        al_match(c, ELEM_ALL, 0u, 0u, false, sl);
+                        al_link_pair(c, sr, sl);
+                    } else {
+                        c->bad = true;
+                    }
+                } else if (ty == 3u) {
+                    unsigned cov = st + al_u16(c, st + 2u);
+                    uint64_t sr[AL_WORDS], sl[AL_WORDS];
+                    al_match(c, ELEM_COVERAGE, cov, 0u, true, sr);
+                    al_match(c, ELEM_COVERAGE, cov, 0u, false, sl);
+                    al_link_pair(c, sr, sl);
+                } else if (ty == 4u || ty == 5u || ty == 6u) {
+                    /* If any reachable glyph is covered as a mark, bail out. */
+                    unsigned mark_cov = st + al_u16(c, st + 2u);
+                    uint64_t m[AL_WORDS];
+                    al_match(c, ELEM_COVERAGE, mark_cov, 0u, false, m);
+                    if (al_mask_any(m)) {
+                        c->bad = true;
+                    }
+                } else if (ty == 7u) {
+                    al_collect_context(c, st);
+                } else if (ty == 8u) {
+                    al_collect_chain(c, st);
+                }
+            }
+        }
+    }
+    hb_blob_destroy(blob);
+}
+
+static void build_ascii_links(wui_tk_font_layout *l, hb_face_t *face,
+                              hb_font_t *font, const struct analysis *a) {
+    l->ascii_links_valid = false;
+    memset(l->ascii_links, 0, sizeof(l->ascii_links));
+    memset(l->pair_links, 0, sizeof(l->pair_links));
+    if (!a->glyphs) {
+        return;
+    }
+    struct ascii_link_ctx c = {
+        .out = l,
+        .glyphs = a->glyphs
+    };
+    c.rleft = (uint64_t (*)[AL_WORDS])calloc(a->glyphs, sizeof(*c.rleft));
+    c.rright = (uint64_t (*)[AL_WORDS])calloc(a->glyphs, sizeof(*c.rright));
+    if (!c.rleft || !c.rright) {
+        free(c.rleft);
+        free(c.rright);
+        return;
+    }
+
+    uint64_t mapped[AL_WORDS] = { 0u, 0u, 0u, 0u };
+    for (unsigned cp = 32u; cp < WUI_TK_LAYOUT_PAIR_CPS; cp++) {
+        if (cp >= 127u && cp < 160u) {
+            continue;
+        }
+        hb_codepoint_t g = 0u;
+        if (hb_font_get_nominal_glyph(font, cp, &g) && g < a->glyphs) {
+            if (cp >= 128u &&
+                hb_ot_layout_get_glyph_class(face, g) == HB_OT_LAYOUT_GLYPH_CLASS_MARK) {
+                continue;
+            }
+            uint64_t bit = UINT64_C(1) << (cp & 63u);
+            c.rleft[g][cp >> 6] |= bit;
+            c.rright[g][cp >> 6] |= bit;
+            mapped[cp >> 6] |= bit;
+        }
+    }
+
+    int iters = 0;
+    do {
+        c.changed = false;
+        al_walk_table(face, HB_OT_TAG_GSUB, a->gsub_lookups, &c, true);
+        iters++;
+    } while (!c.bad && c.changed && iters < 32);
+    if (c.changed) {
+        c.bad = true;
+    }
+
+    /* Ensure no reachable glyph is a GDEF Mark (which IgnoreMarks could skip). */
+    for (unsigned g = 0u; !c.bad && g < a->glyphs; g++) {
+        if ((al_mask_any(c.rleft[g]) || al_mask_any(c.rright[g])) &&
+            hb_ot_layout_get_glyph_class(face, g) == HB_OT_LAYOUT_GLYPH_CLASS_MARK) {
+            c.bad = true;
+        }
+    }
+
+    if (!c.bad) {
+        al_walk_table(face, HB_OT_TAG_GSUB, a->gsub_lookups, &c, false);
+    }
+    if (!c.bad) {
+        al_walk_table(face, HB_OT_TAG_GPOS, a->gpos_lookups, &c, false);
+    }
+
+    if (!c.bad) {
+        /* Never split across runs of '=' so wui_tk_cell_shape_text()'s 4+ '='
+         * ligature suppression always sees the full contiguous run. */
+        l->pair_links['=']['=' >> 6] |= UINT64_C(1) << ('=' & 63u);
+        /* Conservatively link unmapped or control code points to everything
+         * so boundary splitting never divides across them. */
+        uint64_t unmapped[AL_WORDS];
+        for (int w = 0; w < AL_WORDS; w++) {
+            unmapped[w] = ~mapped[w];
+        }
+        for (unsigned cp = 0u; cp < WUI_TK_LAYOUT_PAIR_CPS; cp++) {
+            if ((unmapped[cp >> 6] >> (cp & 63u)) & 1u) {
+                for (int w = 0; w < AL_WORDS; w++) {
+                    l->pair_links[cp][w] = ~UINT64_C(0);
+                }
+            } else {
+                al_mask_or(l->pair_links[cp], unmapped);
+            }
+        }
+        for (unsigned cp = 0u; cp < 128u; cp++) {
+            l->ascii_links[cp][0] = l->pair_links[cp][0];
+            l->ascii_links[cp][1] = l->pair_links[cp][1];
+        }
+        l->ascii_links_valid = true;
+    } else {
+        memset(l->pair_links, 0xFF, sizeof(l->pair_links));
+        memset(l->ascii_links, 0xFF, sizeof(l->ascii_links));
+    }
+
+    free(c.rleft);
+    free(c.rright);
 }
 
 static bool face_has_table(hb_face_t *face, hb_tag_t tag) {
@@ -810,13 +1623,25 @@ static uint32_t make_entry(enum wui_tk_layout_role role, uint32_t cp) {
     return ((uint32_t)role << WUI_TK_LAYOUT_ROLE_SHIFT) | (cp & WUI_TK_LAYOUT_CP_MASK);
 }
 
+static void fill_ascii_is_input(wui_tk_font_layout *l) {
+    const uint32_t input_thresh =
+        (uint32_t)WUI_TK_LAYOUT_INPUT << WUI_TK_LAYOUT_ROLE_SHIFT;
+    for (uint32_t cp = 0u; cp < 128u; cp++) {
+        l->ascii_is_input[cp] = l->ascii[cp] >= input_thresh ? 1u : 0u;
+    }
+}
+
 static void make_opaque(wui_tk_font_layout *l) {
     l->opaque = true;
+    l->ascii_links_valid = false;
     memset(l->pairs, 0xFF, sizeof(l->pairs));
     memset(l->chain_pairs, 0xFF, sizeof(l->chain_pairs));
+    memset(l->pair_links, 0xFF, sizeof(l->pair_links));
+    memset(l->ascii_links, 0xFF, sizeof(l->ascii_links));
     memset(l->trigger, 0xFF, sizeof(l->trigger));
     for (uint32_t cp = 0u; cp < 128u; cp++) {
         l->ascii[cp] = make_entry(WUI_TK_LAYOUT_COMPLEX, cp);
+        l->ascii_is_input[cp] = 1u;
     }
 }
 
@@ -974,7 +1799,6 @@ wui_tk_font_layout *wui_tk_font_layout_build(hb_face_t *face) {
             a.ascii_all[cp >> 6] |= UINT64_C(1) << (cp & 63u);
         }
     }
-    hb_font_destroy(font);
     a.sig = (uint64_t *)calloc(a.glyphs ? a.glyphs : 1u, sizeof(*a.sig));
     a.input = (uint64_t *)calloc(a.glyphs / 64u + 1u, sizeof(*a.input));
     bool ok = a.sig && a.input;
@@ -983,6 +1807,8 @@ wui_tk_font_layout *wui_tk_font_layout_build(hb_face_t *face) {
         a.seen_sets = hb_set_create();
         a.lookups = hb_set_create();
         a.pending = hb_set_create();
+        a.gsub_lookups = hb_set_create();
+        a.gpos_lookups = hb_set_create();
         ok = analyze_table(&a, face, HB_OT_TAG_GSUB) &&
              analyze_table(&a, face, HB_OT_TAG_GPOS);
     }
@@ -999,11 +1825,17 @@ wui_tk_font_layout *wui_tk_font_layout_build(hb_face_t *face) {
         l->values = NULL;
         l->mask = 0u;
         make_opaque(l);
+    } else {
+        fill_ascii_is_input(l);
+        build_ascii_links(l, face, font, &a);
     }
+    hb_font_destroy(font);
     if (a.seen_sets) {
         hb_set_destroy(a.seen_sets);
         hb_set_destroy(a.lookups);
         hb_set_destroy(a.pending);
+        hb_set_destroy(a.gsub_lookups);
+        hb_set_destroy(a.gpos_lookups);
     }
     free(a.sig);
     free(a.input);
@@ -1032,9 +1864,12 @@ wui_tk_font_layout *wui_tk_font_layout_build(hb_face_t *face) {
     l->opaque = true;
     memset(l->pairs, 0xFF, sizeof(l->pairs));
     memset(l->chain_pairs, 0xFF, sizeof(l->chain_pairs));
+    memset(l->pair_links, 0xFF, sizeof(l->pair_links));
+    memset(l->ascii_links, 0xFF, sizeof(l->ascii_links));
     memset(l->trigger, 0xFF, sizeof(l->trigger));
     for (uint32_t cp = 0u; cp < 128u; cp++) {
         l->ascii[cp] = ((uint32_t)WUI_TK_LAYOUT_COMPLEX << WUI_TK_LAYOUT_ROLE_SHIFT) | cp;
+        l->ascii_is_input[cp] = 1u;
     }
     return l;
 }

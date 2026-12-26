@@ -540,19 +540,20 @@ vertex GridGlyphVertexOut grid_glyph_vertex(
     out.local_px = float2(0.0f);
     out.box_size = float2(0.0f);
     out.frag_pos = pos;
-    if (in.mode == GRID_MODE_LINE || in.mode == GRID_MODE_LINEAR_GRAD ||
-        in.mode == GRID_MODE_RADIAL_GRAD) {
+    out.uv_rect = in.uv;
+    if (in.mode == GRID_MODE_ALPHA || in.mode == GRID_MODE_SOLID ||
+        in.mode == GRID_MODE_SUBPX || in.mode == GRID_MODE_COLOR) {
+        out.uv = mix(in.uv.xy, in.uv.zw, corner);
+    } else if (in.mode == GRID_MODE_LINE || in.mode == GRID_MODE_LINEAR_GRAD ||
+               in.mode == GRID_MODE_RADIAL_GRAD) {
         out.uv = pos;
-        out.uv_rect = in.uv;
     } else if (in.mode == GRID_MODE_GPU_IMAGE || in.mode == GRID_MODE_GPU_IMAGE_LINEAR ||
                in.mode == GRID_MODE_IMAGE || in.mode == GRID_MODE_IMAGE_LINEAR) {
         out.uv = mix(in.uv.xy, in.uv.zw, corner);
-        out.uv_rect = in.uv;
         out.local_px = corner * in.rect.zw;
         out.box_size = in.rect.zw;
     } else {
         out.uv = mix(in.uv.xy, in.uv.zw, corner);
-        out.uv_rect = in.uv;
     }
     out.color = in.color;
     out.mode = in.mode;
@@ -579,47 +580,37 @@ fragment float4 grid_glyph_fragment(
     texture2d<float, access::read> atlas [[texture(0)]],
     texture2d<float> image [[texture(1)]],
     constant GridFragUniforms &u [[buffer(0)]]) {
-    float rclip_cov = grid_eval_rclip(floor(in.frag_pos), u);
+    float rclip_cov = (u.rclip_count == 0u) ? 1.0f : grid_eval_rclip(floor(in.frag_pos), u);
     if (rclip_cov <= 0.0f) {
         discard_fragment();
     }
     float4 c = in.color;
+    /* Check the common terminal modes first so glyph and solid fills avoid
+     * falling through gradient, line, and image branches. */
+    if (in.mode == GRID_MODE_ALPHA) {
+        float a = c.a * atlas.read(uint2(in.uv)).a * rclip_cov;
+        return float4(c.rgb * a, a);
+    }
     float dim = (in.blend == GRID_BLEND_NONE) ? 1.0f : c.a;
     if (in.mode == GRID_MODE_SOLID || in.mode == GRID_MODE_TRIANGLE) {
         return float4(c.rgb * dim, c.a) * rclip_cov;
     }
-    if (in.mode == GRID_MODE_LINEAR_GRAD || in.mode == GRID_MODE_RADIAL_GRAD) {
-        float t;
-        if (in.mode == GRID_MODE_RADIAL_GRAD) {
-            float radius = in.uv_rect.z;
-            t = radius > 0.0f ? length(in.uv - in.uv_rect.xy) / radius : 1.0f;
-        } else {
-            float2 v = in.uv_rect.zw - in.uv_rect.xy;
-            float len2 = dot(v, v);
-            t = len2 > 0.0f ? dot(in.uv - in.uv_rect.xy, v) / len2 : 0.0f;
-        }
-        t = clamp(t, 0.0f, 1.0f);
-        float4 c1 = unpackUnorm4x8_le(in.extra0);
-        float4 g = mix(c, c1, t);
-        if (in.blend != GRID_BLEND_NONE && g.a <= 0.0f) {
-            discard_fragment();
-        }
-        float dim_g = (in.blend == GRID_BLEND_NONE) ? 1.0f : g.a;
-        return float4(g.rgb * dim_g, g.a) * rclip_cov;
+    if (in.mode == GRID_MODE_SUBPX) {
+        float3 cov = atlas.read(uint2(in.uv)).rgb;
+        float a = c.a * cov[u.channel] * rclip_cov;
+        return float4(c.rgb * a, a);
     }
-    if (in.mode == GRID_MODE_LINE) {
-        float half_w = as_type<float>(in.extra0);
-        float dist = sdSegment(in.uv, in.uv_rect.xy, in.uv_rect.zw);
-        float cov = clamp(half_w + 0.5f - dist, 0.0f, 1.0f);
+    if (in.mode == GRID_MODE_COLOR) {
+        return atlas.read(uint2(in.uv)) * (dim * rclip_cov);
+    }
+    if (in.mode == GRID_MODE_IMAGE || in.mode == GRID_MODE_IMAGE_LINEAR) {
+        float cov = grid_image_corner_cov(in.local_px, in.box_size, as_type<float>(in.extra0));
         if (cov <= 0.0f) {
             discard_fragment();
         }
-        float a = c.a * cov;
-        if (in.blend != GRID_BLEND_NONE && a <= 0.0f) {
-            discard_fragment();
-        }
-        float dim_a = (in.blend == GRID_BLEND_NONE) ? 1.0f : a;
-        return float4(c.rgb * dim_a, a) * rclip_cov;
+        float4 t = grid_image_sample(image, in.uv, in.mode == GRID_MODE_IMAGE_LINEAR, in.uv_rect);
+        float a = t.a * c.a * cov * rclip_cov;
+        return float4(t.rgb * c.rgb * (dim * cov * rclip_cov), a);
     }
     if (in.mode == GRID_MODE_GPU_IMAGE || in.mode == GRID_MODE_GPU_IMAGE_LINEAR) {
         float cov = grid_image_corner_cov(in.local_px, in.box_size, as_type<float>(in.extra0));
@@ -644,21 +635,38 @@ fragment float4 grid_glyph_fragment(
         float dim_a = (in.blend == GRID_BLEND_NONE) ? 1.0f : a;
         return float4(t.rgb * c.rgb * dim_a, a) * rclip_cov;
     }
-    if (in.mode == GRID_MODE_ALPHA) {
-        float a = c.a * atlas.read(uint2(in.uv)).a * rclip_cov;
-        return float4(c.rgb * a, a);
-    }
-    if (in.mode == GRID_MODE_COLOR) {
-        return atlas.read(uint2(in.uv)) * (dim * rclip_cov);
-    }
-    if (in.mode == GRID_MODE_IMAGE || in.mode == GRID_MODE_IMAGE_LINEAR) {
-        float cov = grid_image_corner_cov(in.local_px, in.box_size, as_type<float>(in.extra0));
+    if (in.mode == GRID_MODE_LINE) {
+        float half_w = as_type<float>(in.extra0);
+        float dist = sdSegment(in.uv, in.uv_rect.xy, in.uv_rect.zw);
+        float cov = clamp(half_w + 0.5f - dist, 0.0f, 1.0f);
         if (cov <= 0.0f) {
             discard_fragment();
         }
-        float4 t = grid_image_sample(image, in.uv, in.mode == GRID_MODE_IMAGE_LINEAR, in.uv_rect);
-        float a = t.a * c.a * cov * rclip_cov;
-        return float4(t.rgb * c.rgb * (dim * cov * rclip_cov), a);
+        float a = c.a * cov;
+        if (in.blend != GRID_BLEND_NONE && a <= 0.0f) {
+            discard_fragment();
+        }
+        float dim_a = (in.blend == GRID_BLEND_NONE) ? 1.0f : a;
+        return float4(c.rgb * dim_a, a) * rclip_cov;
+    }
+    if (in.mode == GRID_MODE_LINEAR_GRAD || in.mode == GRID_MODE_RADIAL_GRAD) {
+        float t;
+        if (in.mode == GRID_MODE_RADIAL_GRAD) {
+            float radius = in.uv_rect.z;
+            t = radius > 0.0f ? length(in.uv - in.uv_rect.xy) / radius : 1.0f;
+        } else {
+            float2 v = in.uv_rect.zw - in.uv_rect.xy;
+            float len2 = dot(v, v);
+            t = len2 > 0.0f ? dot(in.uv - in.uv_rect.xy, v) / len2 : 0.0f;
+        }
+        t = clamp(t, 0.0f, 1.0f);
+        float4 c1 = unpackUnorm4x8_le(in.extra0);
+        float4 g = mix(c, c1, t);
+        if (in.blend != GRID_BLEND_NONE && g.a <= 0.0f) {
+            discard_fragment();
+        }
+        float dim_g = (in.blend == GRID_BLEND_NONE) ? 1.0f : g.a;
+        return float4(g.rgb * dim_g, g.a) * rclip_cov;
     }
     float3 cov = atlas.read(uint2(in.uv)).rgb;
     float a = c.a * cov[u.channel] * rclip_cov;

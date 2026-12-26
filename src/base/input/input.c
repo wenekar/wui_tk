@@ -4,6 +4,20 @@
 
 #include <stdlib.h>
 #include <string.h>
+#if defined(__aarch64__) && defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+#  include <arm_neon.h>
+#  define WUI_TK_INPUT_NEON_TAKE 1
+#else
+#  define WUI_TK_INPUT_NEON_TAKE 0
+#endif
+
+#if defined(__GNUC__) || defined(__clang__)
+#  define WUI_TK_INPUT_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#  define WUI_TK_INPUT_COLD __attribute__((noinline, cold))
+#else
+#  define WUI_TK_INPUT_UNLIKELY(x) (x)
+#  define WUI_TK_INPUT_COLD
+#endif
 
 static char *dup_cstr(const char *s) {
     size_t len = strlen(s);
@@ -66,33 +80,45 @@ static bool scrolls_merge(const wui_tk_input_event *a, const wui_tk_input_event 
                wui_tk_pointer_wheel_is_horizontal(b->mouse.button);
 }
 
-wui_tk_input_push_result wui_tk_input_queue_add(
+static WUI_TK_INPUT_COLD wui_tk_input_push_result queue_add_slow(
     wui_tk_input_queue *q,
     const wui_tk_input_event *ev) {
-    if (!q || !ev || ev->kind == WUI_TK_INPUT_KIND_NONE) {
+    wui_tk_input_kind kind = ev->kind;
+    if (kind == WUI_TK_INPUT_KIND_NONE) {
         return WUI_TK_INPUT_PUSH_DROPPED;
     }
-    if ((ev->kind == WUI_TK_INPUT_KIND_PASTE || ev->kind == WUI_TK_INPUT_KIND_DROP_FILES) &&
-        ((!ev->paste.data && ev->paste.len) ||
-         ev->paste.len > WUI_TK_TEXT_LIMIT_INPUT - q->text_bytes)) {
-        return WUI_TK_INPUT_PUSH_DROPPED;
-    }
-    if (ev->kind == WUI_TK_INPUT_KIND_KEY &&
-        ((!ev->key.text_utf8 && ev->key.text_len) ||
-         ev->key.text_len > WUI_TK_TEXT_LIMIT_INPUT - q->text_bytes)) {
-        return WUI_TK_INPUT_PUSH_DROPPED;
+    size_t add_len = 0u;
+    if (kind == WUI_TK_INPUT_KIND_KEY) {
+        if (ev->key.text_len) {
+            if (!ev->key.text_utf8 ||
+                ev->key.text_len > WUI_TK_TEXT_LIMIT_INPUT - q->text_bytes) {
+                return WUI_TK_INPUT_PUSH_DROPPED;
+            }
+            add_len = ev->key.text_len;
+        }
+    } else if (kind == WUI_TK_INPUT_KIND_PASTE || kind == WUI_TK_INPUT_KIND_DROP_FILES) {
+        if (ev->paste.len) {
+            if (!ev->paste.data ||
+                ev->paste.len > WUI_TK_TEXT_LIMIT_INPUT - q->text_bytes) {
+                return WUI_TK_INPUT_PUSH_DROPPED;
+            }
+            add_len = ev->paste.len;
+        }
     }
 
-    if (q->head != q->tail) {
-        unsigned last = (q->tail - 1u) & (WUI_TK_INPUT_QUEUE_SIZE - 1u);
+    unsigned head = q->head;
+    unsigned tail = q->tail;
+    if (head != tail && kind == WUI_TK_INPUT_KIND_MOUSE) {
+        unsigned last = (tail - 1u) & (WUI_TK_INPUT_QUEUE_SIZE - 1u);
         wui_tk_input_event *prev = &q->ev[last];
-        if (is_motion(ev) && is_motion(prev) &&
-            prev->mouse.button == ev->mouse.button &&
-            prev->mouse.mods == ev->mouse.mods) {
-            *prev = *ev;
-            return WUI_TK_INPUT_PUSH_OK;
-        }
-        if (scrolls_merge(prev, ev)) {
+        if (ev->mouse.kind == WUI_TK_PTR_MOTION) {
+            if (is_motion(prev) &&
+                prev->mouse.button == ev->mouse.button &&
+                prev->mouse.mods == ev->mouse.mods) {
+                *prev = *ev;
+                return WUI_TK_INPUT_PUSH_OK;
+            }
+        } else if (ev->mouse.kind == WUI_TK_PTR_SCROLL && scrolls_merge(prev, ev)) {
             prev->mouse.scroll_lines = wui_tk_input_scroll_clamp(
                 prev->mouse.scroll_lines + ev->mouse.scroll_lines);
             prev->mouse.scroll_delta += ev->mouse.scroll_delta;
@@ -102,25 +128,45 @@ wui_tk_input_push_result wui_tk_input_queue_add(
         }
     }
 
-    unsigned next = queue_next(q->tail);
+    unsigned next = queue_next(tail);
     bool evicted = false;
-    if (next == q->head) {
-        if (is_motion(&q->ev[q->head])) {
-            q->head = queue_next(q->head);
+    if (next == head) {
+        if (is_motion(&q->ev[head])) {
+            q->head = queue_next(head);
             evicted = true;
         } else {
             return WUI_TK_INPUT_PUSH_DROPPED;
         }
     }
-    if (ev->kind == WUI_TK_INPUT_KIND_PASTE || ev->kind == WUI_TK_INPUT_KIND_DROP_FILES) {
-        q->text_bytes += ev->paste.len;
+    if (add_len) {
+        q->text_bytes += add_len;
     }
-    if (ev->kind == WUI_TK_INPUT_KIND_KEY) {
-        q->text_bytes += ev->key.text_len;
-    }
-    q->ev[q->tail] = *ev;
-    q->tail = queue_next(q->tail);
+    q->ev[tail] = *ev;
+    q->tail = next;
     return evicted ? WUI_TK_INPUT_PUSH_EVICTED_MOTION : WUI_TK_INPUT_PUSH_OK;
+}
+
+wui_tk_input_push_result wui_tk_input_queue_add(
+    wui_tk_input_queue *q,
+    const wui_tk_input_event *ev) {
+    if (WUI_TK_INPUT_UNLIKELY(!q || !ev)) {
+        return WUI_TK_INPUT_PUSH_DROPPED;
+    }
+    unsigned head = q->head;
+    unsigned tail = q->tail;
+    unsigned next = queue_next(tail);
+    wui_tk_input_kind kind = ev->kind;
+    if (WUI_TK_INPUT_UNLIKELY(next == head ||
+                              kind == WUI_TK_INPUT_KIND_NONE ||
+                              kind == WUI_TK_INPUT_KIND_PASTE ||
+                              kind == WUI_TK_INPUT_KIND_DROP_FILES ||
+                              (kind == WUI_TK_INPUT_KIND_KEY && ev->key.text_len != 0u) ||
+                              (kind == WUI_TK_INPUT_KIND_MOUSE && head != tail))) {
+        return queue_add_slow(q, ev);
+    }
+    q->ev[tail] = *ev;
+    q->tail = next;
+    return WUI_TK_INPUT_PUSH_OK;
 }
 
 static size_t push_data(
@@ -265,30 +311,86 @@ size_t wui_tk_input_queue_push_ime(
     return len;
 }
 
+static WUI_TK_INPUT_COLD bool queue_take_slow(
+    wui_tk_input_queue *q,
+    wui_tk_input_event *out,
+    wui_tk_input_kind kind,
+    unsigned head,
+    unsigned tail) {
+    if (kind == WUI_TK_INPUT_KIND_PASTE || kind == WUI_TK_INPUT_KIND_DROP_FILES) {
+        if (out->paste.len) {
+            q->text_bytes -= out->paste.len;
+        }
+    } else if (kind == WUI_TK_INPUT_KIND_KEY) {
+        if (out->key.text_len) {
+            q->text_bytes -= out->key.text_len;
+        }
+    } else if (kind == WUI_TK_INPUT_KIND_MOUSE && head != tail &&
+               out->mouse.kind == WUI_TK_PTR_SCROLL) {
+        while (head != tail) {
+            const wui_tk_input_event *next = &q->ev[head];
+            if (!scrolls_merge(out, next)) {
+                break;
+            }
+            out->mouse.scroll_lines = wui_tk_input_scroll_clamp(
+                out->mouse.scroll_lines + next->mouse.scroll_lines);
+            out->mouse.scroll_delta += next->mouse.scroll_delta;
+            out->mouse.pos = next->mouse.pos;
+            out->mouse.button = next->mouse.button;
+            head = queue_next(head);
+        }
+        q->head = head;
+    }
+    return true;
+}
+
+#if WUI_TK_INPUT_NEON_TAKE
+WUI_TK_STATIC_ASSERT(offsetof(wui_tk_input_event, kind) == 56u,
+                     "NEON take expects kind at byte offset 56");
+WUI_TK_STATIC_ASSERT(offsetof(wui_tk_input_event, key.text_len) == 40u,
+                     "NEON take expects key.text_len at byte offset 40");
+#endif
+
 bool wui_tk_input_queue_take(wui_tk_input_queue *q, wui_tk_input_event *out) {
-    if (!q || !out || q->head == q->tail) {
+    if (WUI_TK_INPUT_UNLIKELY(!q || !out)) {
         return false;
     }
-    *out = q->ev[q->head];
-    if (out->kind == WUI_TK_INPUT_KIND_PASTE || out->kind == WUI_TK_INPUT_KIND_DROP_FILES) {
-        q->text_bytes -= out->paste.len;
+    unsigned head = q->head;
+    unsigned tail = q->tail;
+    if (WUI_TK_INPUT_UNLIKELY(head == tail)) {
+        return false;
     }
-    if (out->kind == WUI_TK_INPUT_KIND_KEY) {
-        q->text_bytes -= out->key.text_len;
-    }
-    q->head = queue_next(q->head);
-
-    while (q->head != q->tail) {
-        const wui_tk_input_event *next = &q->ev[q->head];
-        if (!scrolls_merge(out, next)) {
-            break;
-        }
-        out->mouse.scroll_lines = wui_tk_input_scroll_clamp(
-            out->mouse.scroll_lines + next->mouse.scroll_lines);
-        out->mouse.scroll_delta += next->mouse.scroll_delta;
-        out->mouse.pos = next->mouse.pos;
-        out->mouse.button = next->mouse.button;
-        q->head = queue_next(q->head);
+    const wui_tk_input_event *src = &q->ev[head];
+#if WUI_TK_INPUT_NEON_TAKE
+    /* Copy with 128-bit loads matching queue_add's 16-byte stores and extract
+     * kind / key.text_len from the loaded vectors to avoid narrow store-to-load
+     * forwarding stalls. */
+    const uint8_t *sp = (const uint8_t *)src;
+    uint8x16_t v0 = vld1q_u8(sp + 0);
+    uint8x16_t v1 = vld1q_u8(sp + 16);
+    uint8x16_t v2 = vld1q_u8(sp + 32);
+    uint8x16_t v3 = vld1q_u8(sp + 48);
+    uint8_t *dp = (uint8_t *)out;
+    vst1q_u8(dp + 0, v0);
+    vst1q_u8(dp + 16, v1);
+    vst1q_u8(dp + 32, v2);
+    vst1q_u8(dp + 48, v3);
+    wui_tk_input_kind kind = (wui_tk_input_kind)vgetq_lane_u32(vreinterpretq_u32_u8(v3), 2);
+    uint64_t key_tlen = (kind == WUI_TK_INPUT_KIND_KEY)
+        ? vgetq_lane_u64(vreinterpretq_u64_u8(v2), 1)
+        : 0u;
+#else
+    *out = *src;
+    wui_tk_input_kind kind = out->kind;
+    uint64_t key_tlen = (kind == WUI_TK_INPUT_KIND_KEY) ? out->key.text_len : 0u;
+#endif
+    head = queue_next(head);
+    q->head = head;
+    if (WUI_TK_INPUT_UNLIKELY(kind == WUI_TK_INPUT_KIND_PASTE ||
+                              kind == WUI_TK_INPUT_KIND_DROP_FILES ||
+                              key_tlen != 0u ||
+                              (kind == WUI_TK_INPUT_KIND_MOUSE && head != tail))) {
+        return queue_take_slow(q, out, kind, head, tail);
     }
     return true;
 }
@@ -306,33 +408,37 @@ void wui_tk_input_queue_reset(wui_tk_input_queue *q) {
 }
 
 void wui_tk_input_event_release(wui_tk_input_event *ev) {
-    if (ev && ev->kind == WUI_TK_INPUT_KIND_KEY) {
+    if (!ev) {
+        return;
+    }
+    switch (ev->kind) {
+    case WUI_TK_INPUT_KIND_PASTE:
+    case WUI_TK_INPUT_KIND_DROP_FILES:
+        free(ev->paste.data);
+        ev->paste.data = NULL;
+        ev->paste.len = 0u;
+        break;
+    case WUI_TK_INPUT_KIND_KEY:
         free(ev->key.text_utf8);
         ev->key.text_utf8 = NULL;
         ev->key.text_len = 0u;
-        return;
-    }
-    if (ev && (ev->kind == WUI_TK_INPUT_KIND_DROP || ev->kind == WUI_TK_INPUT_KIND_DRAG)) {
+        break;
+    case WUI_TK_INPUT_KIND_DROP:
+    case WUI_TK_INPUT_KIND_DRAG:
         free(ev->drop_type.mime);
         free(ev->drop_type.data);
         ev->drop_type.mime = NULL;
         ev->drop_type.data = NULL;
         ev->drop_type.len = 0u;
-        return;
-    }
-    if (ev && ev->kind == WUI_TK_INPUT_KIND_IME) {
+        break;
+    case WUI_TK_INPUT_KIND_IME:
         free(ev->ime.data);
         ev->ime.data = NULL;
         ev->ime.len = 0u;
-        return;
+        break;
+    default:
+        break;
     }
-    if (!ev || (ev->kind != WUI_TK_INPUT_KIND_PASTE &&
-                ev->kind != WUI_TK_INPUT_KIND_DROP_FILES)) {
-        return;
-    }
-    free(ev->paste.data);
-    ev->paste.data = NULL;
-    ev->paste.len = 0u;
 }
 
 size_t wui_tk_input_queue_push_text(

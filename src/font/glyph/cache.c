@@ -8,6 +8,7 @@
 #include "font/internal/shared.h"
 
 #include <wui_tk/str.h>
+#include <wui_tk/unicode.h>
 
 #include <stdlib.h>
 #include <string.h>
@@ -35,7 +36,7 @@ void wui_tk_glyph_cache_set_parallel(wui_tk_font_session *session, bool on) {
 }
 
 #define TLS_POOL_MAX 128u
-#define GLOBAL_POOL_MAX 64u
+#define GLOBAL_POOL_MAX 256u
 
 _Static_assert(WUI_TK_BK_RUN_DATA + 1 == WUI_TK_BUF_KIND_COUNT,
                "WUI_TK_BUF_KIND_COUNT must match the highest buffer kind");
@@ -252,21 +253,22 @@ void wui_tk_buf_retire_run(wui_tk_font_session *session, void *p) {
         return;
     }
     wui_tk_bufhead *h = (wui_tk_bufhead *)p - 1;
-    wui_tk_font_mutex_lock(&session->cache.retire_mu);
-    h->next = atomic_load_explicit(&session->cache.retire_pending, memory_order_relaxed);
-    atomic_store_explicit(&session->cache.retire_pending, h, memory_order_release);
-    wui_tk_font_mutex_unlock(&session->cache.retire_mu);
+    wui_tk_bufhead *head = atomic_load_explicit(&session->cache.retire_pending,
+                                                memory_order_relaxed);
+    do {
+        h->next = head;
+    } while (!atomic_compare_exchange_weak_explicit(
+        &session->cache.retire_pending, &head, h,
+        memory_order_acq_rel, memory_order_relaxed));
 }
 
 void wui_tk_glyph_cache_flush_frame(wui_tk_font_session *session) {
     if (!session) {
         return;
     }
-    if (atomic_load_explicit(&session->cache.retire_pending, memory_order_acquire)) {
-        wui_tk_font_mutex_lock(&session->cache.retire_mu);
+    if (atomic_load_explicit(&session->cache.retire_pending, memory_order_relaxed)) {
         wui_tk_bufhead *list = atomic_exchange_explicit(
-            &session->cache.retire_pending, NULL, memory_order_relaxed);
-        wui_tk_font_mutex_unlock(&session->cache.retire_mu);
+            &session->cache.retire_pending, NULL, memory_order_acquire);
         wui_tk_bufhead *overflow = NULL;
         if (list) {
             wui_tk_font_mutex_lock(&session->cache.pool_mu);
@@ -406,6 +408,67 @@ wui_tk_cache_slot *wui_tk_slot_cache_ensure(_Atomic(wui_tk_cache_slot *) *ptr, i
     return cache;
 }
 
+_Static_assert(WUI_TK_FONT_STYLE_BOLD == (1u << 0) &&
+               WUI_TK_FONT_STYLE_ITALIC == (1u << 1) &&
+               WUI_TK_FONT_STYLE_EMOJI == (1u << 6) &&
+               WUI_TK_FONT_STYLE_TEXT == (1u << 7) &&
+               WUI_TK_FONT_STYLE_WIDE == (1u << 8),
+               "cluster_cache_key() bit packing assumes style flag positions");
+
+static _Thread_local uint32_t cjk_victim;
+
+static inline uint32_t cluster_cache_key(uint32_t handle_idx, uint16_t style,
+                                         uint8_t phase, uint32_t epoch) {
+    uint32_t s5 = (uint32_t)(style & 3u) | (((uint32_t)style >> 4) & 0x1Cu);
+    return (handle_idx & 0xFFFFu) |
+           (s5 << 16) |
+           ((uint32_t)(phase & WUI_TK_GLYPH_KEY_PHASE_MAX) << 21) |
+           ((epoch & 0x1FFu) << 23);
+}
+
+static const wui_tk_glyph *cluster_cache_fetch(wui_tk_font_instance *fi, uint32_t cp,
+                                               uint16_t style, uint8_t phase) {
+    uint32_t handle_idx = cp - WUI_TK_GRAPHEME_HANDLE_BASE;
+    struct glyph_fill_ctx ctx = { .fi = fi, .phase = phase };
+    if (handle_idx >= 65536u) {
+        return (const wui_tk_glyph *)glyph_slot_slow(cp, style, &ctx);
+    }
+    wui_tk_cache_slot *clusters =
+        wui_tk_slot_cache_ensure(&fi->clusters, WUI_TK_CLUSTER_CACHE_SIZE);
+    if (!clusters) {
+        return (const wui_tk_glyph *)glyph_slot_slow(cp, style, &ctx);
+    }
+    uint32_t epoch = wui_tk_glyph_intern_epoch(fi->session);
+    uint32_t key = cluster_cache_key(handle_idx, style, phase, epoch);
+    uint32_t idx = (key * WUI_TK_KNUTH_HASH_MULT) >> (32u - WUI_TK_CLUSTER_CACHE_BITS);
+    wui_tk_cache_slot *slot = &clusters[idx];
+    void *p = wui_tk_cache_slot_lookup(slot, key);
+    if (WUI_TK_EXPECT(p != NULL, 1)) {
+        return (const wui_tk_glyph *)p;
+    }
+
+    bool parallel = atomic_load_explicit(&fi->session->cache.parallel, memory_order_relaxed);
+    void *old = parallel ? NULL : atomic_load_explicit(&slot->payload, memory_order_relaxed);
+    void *produced = glyph_slot_produce(cp, style, old, &ctx);
+    if (!produced) {
+        return (const wui_tk_glyph *)glyph_slot_slow(cp, style, &ctx);
+    }
+    /* Avoid publishing a cluster glyph if the intern table reset while rendering. */
+    if (wui_tk_glyph_intern_epoch(fi->session) != epoch) {
+        if (produced == old) {
+            atomic_store_explicit(&slot->payload, NULL, memory_order_release);
+        }
+        wui_tk_buf_retire(fi->session, produced);
+        return (const wui_tk_glyph *)glyph_slot_slow(cp, style, &ctx);
+    }
+    ((wui_tk_bufhead *)produced - 1)->key = key;
+    void *prev = atomic_exchange_explicit(&slot->payload, produced, memory_order_acq_rel);
+    if (prev != produced) {
+        wui_tk_buf_retire(fi->session, prev);
+    }
+    return (const wui_tk_glyph *)produced;
+}
+
 const wui_tk_glyph *wui_tk_glyph_cache_fetch_at(wui_tk_font_instance *fi, uint32_t cp,
                                                 uint16_t style, uint8_t phase) {
     if (!fi || !fi->session) {
@@ -413,14 +476,17 @@ const wui_tk_glyph *wui_tk_glyph_cache_fetch_at(wui_tk_font_instance *fi, uint32
     }
     style = wui_tk_instance_style(fi, style);
     if (WUI_TK_EXPECT(cp > WUI_TK_GLYPH_KEY_CP_MAX, 0)) {
-        return wui_tk_glyph_scratch_fill(fi, cp, style);
+        if (wui_tk_grapheme_is_handle(cp)) {
+            return cluster_cache_fetch(fi, cp, style, phase);
+        }
+        struct glyph_fill_ctx ctx = { .fi = fi, .phase = phase };
+        return (const wui_tk_glyph *)glyph_slot_slow(cp, style, &ctx);
     }
 
     wui_tk_cache_slot *slot;
-    if (WUI_TK_EXPECT(phase == 0u && cp < 128u && !style, 1)) {
-        slot = &fi->ascii[cp];
-    } else if (phase == 0u && cp < 128u && style == WUI_TK_FONT_STYLE_ITALIC) {
-        slot = &fi->ascii_italic[cp];
+    if (WUI_TK_EXPECT((phase | (style & ~WUI_TK_FONT_STYLE_VARIANT_MASK)) == 0u &&
+                      cp < 128u, 1)) {
+        slot = &fi->ascii[style][cp];
     } else if (WUI_TK_EXPECT(phase == 0u && cp < WUI_TK_LATIN_CACHE_SIZE && !style, 1)) {
         wui_tk_cache_slot *latin = wui_tk_slot_cache_ensure(&fi->latin, WUI_TK_LATIN_CACHE_SIZE);
         if (!latin) {
@@ -430,9 +496,32 @@ const wui_tk_glyph *wui_tk_glyph_cache_fetch_at(wui_tk_font_instance *fi, uint32
     } else {
         wui_tk_cache_slot *cjk = wui_tk_slot_cache_ensure(&fi->cjk, WUI_TK_CJK_CACHE_SIZE);
         if (!cjk) {
-            return wui_tk_glyph_scratch_fill(fi, cp, style);
+            struct glyph_fill_ctx ctx = { .fi = fi, .phase = phase };
+            return (const wui_tk_glyph *)glyph_slot_slow(cp, style, &ctx);
         }
-        slot = &cjk[(wui_tk_glyph_key_at(cp, style, phase) * WUI_TK_KNUTH_HASH_MULT) >> 20];
+        uint32_t key = wui_tk_glyph_key_at(cp, style, phase);
+        uint32_t set_idx = (key * WUI_TK_KNUTH_HASH_MULT) >>
+                           (32u - WUI_TK_CJK_CACHE_SETS_BITS);
+        wui_tk_cache_slot *set = &cjk[(size_t)set_idx * WUI_TK_CJK_CACHE_WAYS];
+        void *p0 = wui_tk_cache_slot_lookup(&set[0], key);
+        if (WUI_TK_EXPECT(p0 != NULL, 1)) {
+            return (const wui_tk_glyph *)p0;
+        }
+        void *p1 = wui_tk_cache_slot_lookup(&set[1], key);
+        if (WUI_TK_EXPECT(p1 != NULL, 1)) {
+            return (const wui_tk_glyph *)p1;
+        }
+        if (!atomic_load_explicit(&set[0].payload, memory_order_relaxed)) {
+            slot = &set[0];
+        } else if (!atomic_load_explicit(&set[1].payload, memory_order_relaxed)) {
+            slot = &set[1];
+        } else {
+            slot = &set[cjk_victim++ & 1u];
+        }
+        struct glyph_fill_ctx ctx = { .fi = fi, .phase = phase };
+        const wui_tk_slot_fill_ops ops = { glyph_slot_produce, glyph_slot_slow, &ctx };
+        return (const wui_tk_glyph *)wui_tk_cache_slot_fill(
+            fi->session, slot, key, cp, style, &ops);
     }
     return slot_fill(fi, slot, cp, style, phase);
 }
@@ -473,8 +562,9 @@ static void drop_glyph_slots(wui_tk_font_session *session, wui_tk_cache_slot *sl
 
 static void drop_all(wui_tk_font_instance *fi) {
     wui_tk_font_session *session = fi->session;
-    drop_glyph_slots(session, fi->ascii, 128);
-    drop_glyph_slots(session, fi->ascii_italic, 128);
+    for (int v = 0; v < WUI_TK_FONT_VARIANT_COUNT; v++) {
+        drop_glyph_slots(session, fi->ascii[v], 128);
+    }
     wui_tk_cache_slot *latin = atomic_load_explicit(&fi->latin, memory_order_acquire);
     if (latin) {
         drop_glyph_slots(session, latin, WUI_TK_LATIN_CACHE_SIZE);
@@ -482,6 +572,10 @@ static void drop_all(wui_tk_font_instance *fi) {
     wui_tk_cache_slot *cjk = atomic_load_explicit(&fi->cjk, memory_order_acquire);
     if (cjk) {
         drop_glyph_slots(session, cjk, WUI_TK_CJK_CACHE_SIZE);
+    }
+    wui_tk_cache_slot *clusters = atomic_load_explicit(&fi->clusters, memory_order_acquire);
+    if (clusters) {
+        drop_glyph_slots(session, clusters, WUI_TK_CLUSTER_CACHE_SIZE);
     }
     for (int i = 0; i < WUI_TK_RUN_CACHE_SIZE; i++) {
         wui_tk_run_data *d = atomic_load_explicit(&fi->runs[i].data, memory_order_relaxed);
@@ -689,6 +783,7 @@ static void instance_free(wui_tk_font_instance *fi) {
     }
     free(atomic_load_explicit(&fi->latin, memory_order_relaxed));
     free(atomic_load_explicit(&fi->cjk, memory_order_relaxed));
+    free(atomic_load_explicit(&fi->clusters, memory_order_relaxed));
     free(atomic_load_explicit(&fi->tiles, memory_order_relaxed));
     inst_free64(fi);
 }
