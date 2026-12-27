@@ -519,17 +519,45 @@ void wui_tk_scroll_paint_bars(const wui_tk_widget *widget, wui_tk_paint_context 
     }
 }
 
+/* Returns the hit-test rectangle of axis, widened to the hover thickness so cold presses
+   match the expanded hover lane while keeping the idle rendered bar slim. */
+static wui_tk_rect2i bar_hit_rect(const wui_tk_widget *widget, int axis, const bar_geom *geom) {
+    int32_t hover_thick = bar_thickness(widget, axis, BAR_HOVER);
+    wui_tk_rect2i viewport = padding_box(widget);
+    wui_tk_rect2i hit = geom->track;
+    if (axis == 1) {
+        if (hover_thick > hit.width) {
+            int32_t max_w = viewport.width > 0 ? viewport.width : hit.width;
+            int32_t w = hover_thick < max_w ? hover_thick : max_w;
+            hit.x = wui_tk_rect2i_end(hit).x - w;
+            hit.width = w;
+        }
+    } else if (hover_thick > hit.height) {
+        int32_t max_h = viewport.height > 0 ? viewport.height : hit.height;
+        int32_t h = hover_thick < max_h ? hover_thick : max_h;
+        hit.y = wui_tk_rect2i_end(hit).y - h;
+        hit.height = h;
+    }
+    return hit;
+}
+
 bool wui_tk_scroll_bar_at(const wui_tk_widget *widget, wui_tk_vec2i pos, wui_tk_scroll_hit *out) {
     if (!widget || !widget->impl.scroll) {
         return false;
     }
     for (int axis = 1; axis >= 0; axis--) {
         bar_geom geom;
-        if (bar_geometry(widget, axis, &geom) && wui_tk_rect2i_contains(geom.track, pos)) {
+        if (bar_geometry(widget, axis, &geom) &&
+            wui_tk_rect2i_contains(bar_hit_rect(widget, axis, &geom), pos)) {
             if (out) {
+                int32_t at = axis_of(pos, axis);
+                int32_t thumb_at = axis_of(wui_tk_rect2i_pos(geom.thumb), axis);
+                int32_t thumb_end = axis_of(wui_tk_rect2i_end(geom.thumb), axis);
                 out->widget = (wui_tk_widget *)widget;
                 out->axis = (uint8_t)axis;
-                out->thumb = wui_tk_rect2i_contains(geom.thumb, pos);
+                /* Match the full hit lane thickness along the thumb span so presses on track
+                   side gutters grab the thumb instead of paging the track. */
+                out->thumb = at >= thumb_at && at < thumb_end;
             }
             return true;
         }
@@ -593,12 +621,18 @@ void wui_tk_scroll_bar_press(
     }
     int axis = hit->axis;
     int32_t at = axis_of(pos, axis);
+    set_bar_state(widget, axis, BAR_ACTIVE);
+    /* Recompute after entering BAR_ACTIVE so scroll_grab matches active track padding and
+       thumb minimum length used by wui_tk_scroll_drag_event(). */
+    bar_geom active_geom;
+    if (bar_geometry(widget, axis, &active_geom)) {
+        geom = active_geom;
+    }
     int32_t thumb_at = axis_of(wui_tk_rect2i_pos(geom.thumb), axis);
     surface->impl.scroll_drag = widget;
     surface->impl.scroll_drag_axis = (uint8_t)axis;
     surface->impl.scroll_drag_thumb = hit->thumb;
     surface->impl.scroll_grab = at - thumb_at;
-    set_bar_state(widget, axis, BAR_ACTIVE);
     if (!hit->thumb) {
         wui_tk_widget_scroll *st = widget->impl.scroll;
         wui_tk_vec2i target = st->offset;
@@ -614,12 +648,24 @@ static void end_drag(wui_tk_surface *surface, wui_tk_vec2i pos) {
     int axis = surface->impl.scroll_drag_axis;
     surface->impl.scroll_drag = NULL;
     surface->impl.scroll_drag_thumb = false;
-    set_bar_state(widget, axis, BAR_IDLE);
-    wui_tk_scroll_hit hit = { 0 };
+    wui_tk_widget_scroll *st = widget ? widget->impl.scroll : NULL;
     if (surface->impl.scroll_hover == widget && surface->impl.scroll_hover_axis == axis) {
         surface->impl.scroll_hover = NULL;
     }
-    if (wui_tk_scroll_bar_at(widget, pos, &hit)) {
+    /* Test release against hover geometry so releasing on the expanded hover track keeps it
+       hovered instead of shrinking out from under the pointer. */
+    uint8_t saved = st ? st->bar_state[axis] : BAR_IDLE;
+    if (st) {
+        st->bar_state[axis] = BAR_HOVER;
+    }
+    wui_tk_scroll_hit hit = { 0 };
+    bool over = wui_tk_scroll_bar_at(widget, pos, &hit);
+    if (st) {
+        st->bar_state[axis] = saved;
+    }
+    set_bar_state(
+        widget, axis, (over && hit.widget == widget && hit.axis == axis) ? BAR_HOVER : BAR_IDLE);
+    if (over) {
         wui_tk_scroll_set_hover(surface, &hit);
     }
 }

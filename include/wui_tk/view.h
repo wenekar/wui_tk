@@ -1177,6 +1177,7 @@ typedef struct wui_tk_widget_style_anim {
     uint64_t start_ms;
     uint32_t duration_ms;
     bool valid;
+    bool target_dirty;
 } wui_tk_widget_style_anim;
 
 typedef struct wui_tk_widget_impl {

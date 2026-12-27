@@ -1336,9 +1336,11 @@ uint64_t wui_tk_widget_animate_style(wui_tk_widget *widget, uint64_t now_ms) {
         ? (uint32_t)style->transition_duration : 0u;
     if (duration == 0u) {
         a->valid = false;
+        a->target_dirty = false;
     } else {
         float opacity = wui_tk_css_effective_opacity(style);
-        bool changed = false;
+        bool changed = a->target_dirty;
+        a->target_dirty = false;
         if (!a->valid) {
             for (int i = 0; i < WUI_TK_STYLE_CHANNEL_COUNT; i++) {
                 wui_tk_color c = style_channel(style, (wui_tk_style_channel)i);
@@ -1368,11 +1370,21 @@ uint64_t wui_tk_widget_animate_style(wui_tk_widget *widget, uint64_t now_ms) {
             }
         }
         a->duration_ms = duration;
+        bool settled = (style->has_flags & WUI_TK_CSS_HAS_OPACITY) == 0u ||
+                       a->opacity_from == a->opacity_to;
+        for (int i = 0; i < WUI_TK_STYLE_CHANNEL_COUNT; i++) {
+            if (!wui_tk_color_eq(a->from[i], a->to[i])) {
+                settled = false;
+                break;
+            }
+        }
         float progress = 1.0f;
-        if (now_ms < a->start_ms) {
-            progress = 0.0f;
-        } else if (now_ms - a->start_ms < a->duration_ms) {
-            progress = (float)(now_ms - a->start_ms) / (float)a->duration_ms;
+        if (!settled) {
+            if (now_ms < a->start_ms) {
+                progress = 0.0f;
+            } else if (now_ms - a->start_ms < a->duration_ms) {
+                progress = (float)(now_ms - a->start_ms) / (float)a->duration_ms;
+            }
         }
         float eased = wui_tk_easing_eval(WUI_TK_EASING_EASE_OUT_CUBIC, progress);
         for (int i = 0; i < WUI_TK_STYLE_CHANNEL_COUNT; i++) {

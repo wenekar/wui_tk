@@ -166,6 +166,7 @@ void wui_tk_yasl_menu_reap(wui_tk_yasl_window *w)
     }
     if (reaped) {
         wui_tk_yasl_menu_sync(w);
+        wui_tk_yasl_window_redraw(w);
     }
 }
 
@@ -356,6 +357,24 @@ void wui_tk_yasl_menu_close(wui_tk_yasl_window *w)
     }
     wui_tk_menu_close(wui_tk_yasl_ui_ptr(w)->menu);
     wui_tk_yasl_menu_sync(w);
+}
+
+bool wui_tk_yasl_menu_is_open(const wui_tk_yasl_window *w)
+{
+    const struct wui_tk_yasl_ui *ui = wui_tk_yasl_ui_of(w);
+    return ui && wui_tk_menu_is_open(ui->menu);
+}
+
+void wui_tk_yasl_menu_set_escape(
+    wui_tk_yasl_window *w,
+    wui_tk_menu_escape_fn fn,
+    void *userdata)
+{
+    struct wui_tk_yasl_ui *ui = wui_tk_yasl_ui_of(w);
+    if (!ui || !ui->menu) {
+        return;
+    }
+    wui_tk_menu_set_escape_handler(ui->menu, fn, userdata);
 }
 
 static int popup_level_of(const wui_tk_yasl_window *w, const struct yasl_surface *s)

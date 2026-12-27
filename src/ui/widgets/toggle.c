@@ -590,7 +590,9 @@ wui_tk_toggle *wui_tk_checkbox_new(wui_tk_widget *parent, const char *label, boo
 }
 
 void wui_tk_checkbox_on_toggle(wui_tk_toggle *toggle, wui_tk_checkbox_toggle_fn fn, void *userdata) {
-    if (!toggle || toggle->widget.impl.destroyed || wui_tk_toggle_kind_of(toggle) != WUI_TK_TOGGLE_CHECKBOX) {
+    wui_tk_toggle_kind kind = wui_tk_toggle_kind_of(toggle);
+    if (!toggle || toggle->widget.impl.destroyed ||
+        (kind != WUI_TK_TOGGLE_CHECKBOX && kind != WUI_TK_TOGGLE_SWITCH)) {
         return;
     }
     toggle->state.on_toggle = fn;

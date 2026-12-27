@@ -125,9 +125,97 @@ static void box_without_transition_test(void) {
     wui_tk_scene_destroy(&scene);
 }
 
+static void fast_hover_enter_leave_does_not_stick_test(void) {
+    wui_tk_css_sheet sheet = {0};
+    ui_test_parse_css(&sheet,
+        ".sash { background: #00000000; transition-duration: 130ms; }"
+        ".sash:hover { background: #61afef; }");
+
+    wui_tk_box box = {0};
+    wui_tk_box_init(&box);
+    wui_tk_widget_set_style_identity(&box.widget, "sash", NULL, "box");
+    wui_tk_widget_set_event_handler(&box.widget, quiet_event, NULL);
+    wui_tk_widget_set_fixed_size(&box.widget, wui_tk_vec2i_make(4, 100));
+    wui_tk_surface surface = {0};
+    wui_tk_scene scene = {0};
+    ui_test_show(&surface, &box.widget, &sheet, wui_tk_vec2i_make(100, 100));
+
+    /* Settle initial animation with zero idle deadline. */
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    wui_tk_surface_tick(&surface, 1000u);
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(wui_tk_surface_next_deadline(&surface) == 0u);
+
+    /* Enter at t=1000ms (starts transition at progress=0 where cur == transparent),
+     * then leave before the next tick; widget must not animate to the stale hover color. */
+    (void)ui_test_motion(&surface, 2, 20, 1000u);
+    wui_tk_surface_tick(&surface, 1000u);
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    (void)ui_test_leave(&surface, 1002u);
+    wui_tk_surface_tick(&surface, 1016u);
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    wui_tk_surface_tick(&surface, 1200u);
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(!ui_test_scene_has_color(&scene, 0xFF61AFEFu));
+    assert(wui_tk_surface_next_deadline(&surface) == 0u);
+
+    ui_test_finish(&surface, &box.widget, &sheet);
+    wui_tk_scene_destroy(&scene);
+}
+
+static void hover_exit_transparent_preserves_rgb_test(void) {
+    wui_tk_css_sheet sheet = {0};
+    ui_test_parse_css(&sheet,
+        ".row { background-color: transparent; transition-duration: 120ms; }"
+        ".row:hover { background-color: #2f343e; }");
+
+    wui_tk_box box = {0};
+    wui_tk_box_init(&box);
+    wui_tk_widget_set_style_identity(&box.widget, "row", NULL, "box");
+    wui_tk_widget_set_event_handler(&box.widget, quiet_event, NULL);
+    wui_tk_widget_set_fixed_size(&box.widget, wui_tk_vec2i_make(80, 24));
+    wui_tk_surface surface = {0};
+    wui_tk_scene scene = {0};
+    ui_test_show(&surface, &box.widget, &sheet, wui_tk_vec2i_make(100, 100));
+
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    wui_tk_surface_tick(&surface, 1000u);
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+
+    /* Settle in hover state (#ff2f343e). */
+    (void)ui_test_motion(&surface, 10, 10, 1010u);
+    wui_tk_surface_tick(&surface, 1010u);
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    wui_tk_surface_tick(&surface, 1200u);
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(ui_test_scene_has_color(&scene, 0xFF2F343Eu));
+
+    /* Leave and sample mid-fade: RGB must remain (47, 52, 62), never pulled toward black. */
+    (void)ui_test_leave(&surface, 1210u);
+    wui_tk_surface_tick(&surface, 1210u);
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    wui_tk_surface_tick(&surface, 1250u);
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(box.widget.style.bg_color.r == 0x2Fu);
+    assert(box.widget.style.bg_color.g == 0x34u);
+    assert(box.widget.style.bg_color.b == 0x3Eu);
+    assert(box.widget.style.bg_color.a > 0u && box.widget.style.bg_color.a < 255u);
+
+    /* Settle back to exact transparent. */
+    wui_tk_surface_tick(&surface, 1400u);
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(box.widget.style.bg_color.a == 0u);
+    assert(wui_tk_surface_next_deadline(&surface) == 0u);
+
+    ui_test_finish(&surface, &box.widget, &sheet);
+    wui_tk_scene_destroy(&scene);
+}
+
 int main(void) {
     box_hover_transition_test();
     box_without_transition_test();
+    fast_hover_enter_leave_does_not_stick_test();
+    hover_exit_transparent_preserves_rgb_test();
     wui_tk_ui_shutdown();
     return 0;
 }

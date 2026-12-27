@@ -218,11 +218,56 @@ static void popup_shadow_press_test(void)
     destroy_window(w, &in);
 }
 
+static void menu_open_escape_probe(wui_tk_menu *m, int32_t dir, void *ud)
+{
+    (void)m;
+    int *last = ud;
+    *last = dir;
+}
+
+static void menu_is_open_and_escape_test(void)
+{
+    wui_tk_input in;
+    wui_tk_yasl_window *w = make_window(&in, "");
+    assert(!wui_tk_yasl_menu_is_open(NULL));
+    assert(!wui_tk_yasl_menu_is_open(w));
+
+    const wui_tk_menu_item items[] = { { .label = "One" } };
+    int escaped_dir = 0;
+    assert(wui_tk_yasl_menu_open(w, items, 1, (wui_tk_vec2i){ 20, 20 },
+                                 NULL, NULL, NULL));
+    assert(wui_tk_yasl_menu_is_open(w));
+    wui_tk_yasl_menu_set_escape(w, menu_open_escape_probe, &escaped_dir);
+
+    wui_tk_surface *surf = wui_tk_yasl_ui_key_surface(w);
+    wui_tk_ui_event right = wui_tk_ui_event_key(
+        (wui_tk_key_event){ .key = WUI_TK_UI_KEY_RIGHT, .action = WUI_TK_UI_KEY_PRESS }, 0);
+    wui_tk_surface_dispatch(surf, &right);
+    assert(escaped_dir == 1);
+
+    wui_tk_ui_event left = wui_tk_ui_event_key(
+        (wui_tk_key_event){ .key = WUI_TK_UI_KEY_LEFT, .action = WUI_TK_UI_KEY_PRESS }, 0);
+    wui_tk_surface_dispatch(surf, &left);
+    assert(escaped_dir == -1);
+
+    /* Re-opening via wui_tk_yasl_menu_open clears the previous escape handler. */
+    escaped_dir = 0;
+    assert(wui_tk_yasl_menu_open(w, items, 1, (wui_tk_vec2i){ 20, 20 },
+                                 NULL, NULL, NULL));
+    wui_tk_surface_dispatch(surf, &right);
+    assert(escaped_dir == 0);
+
+    wui_tk_yasl_menu_close(w);
+    assert(!wui_tk_yasl_menu_is_open(w));
+    destroy_window(w, &in);
+}
+
 int main(void)
 {
     text_menu_test();
     edit_shortcut_runs_the_text_command_test();
     disabled_command_test();
     popup_shadow_press_test();
+    menu_is_open_and_escape_test();
     return 0;
 }

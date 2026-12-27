@@ -4,6 +4,7 @@
 
 #include "wui_tk/accessibility.h"
 #include "wui_tk/icons.h"
+#include "wui_tk/scene.h"
 #include "wui_tk/unicode.h"
 #include "wui_tk/widgets.h"
 
@@ -35,6 +36,59 @@ static wui_tk_ui_font icon_font(const wui_tk_widget *widget, const char *label) 
     return font;
 }
 
+static bool icon_definite_size(wui_tk_css_value v, int32_t basis) {
+    return v.unit == WUI_TK_CSS_UNIT_PX ||
+           v.unit == WUI_TK_CSS_UNIT_EM ||
+           v.unit == WUI_TK_CSS_UNIT_REM ||
+           v.unit == WUI_TK_CSS_UNIT_CH ||
+           (v.unit == WUI_TK_CSS_UNIT_PERCENT && basis < INT32_MAX / 2);
+}
+
+static int32_t icon_axis_px(
+    wui_tk_css_value v,
+    int32_t lo,
+    int32_t hi,
+    const wui_tk_css_scale_ctx *scale) {
+    if (lo == hi) {
+        return hi;
+    }
+    int32_t resolved = wui_tk_css_resolve_int(v, (float)hi, 0.0f, scale, true);
+    return wui_tk_clamp_i32(resolved, lo, wui_tk_max_i32(hi, lo));
+}
+
+static wui_tk_rect2i icon_fit_centered(
+    wui_tk_rect2i box,
+    int32_t src_w,
+    int32_t src_h) {
+    if (box.width <= 0 || box.height <= 0 || src_w <= 0 || src_h <= 0) {
+        return wui_tk_rect2i_make(box.x, box.y, 0, 0);
+    }
+    int64_t fit_w = box.width;
+    int64_t fit_h = box.height;
+    if ((int64_t)src_w * box.height > (int64_t)src_h * box.width) {
+        fit_h = ((int64_t)box.width * src_h + src_w / 2) / src_w;
+    } else {
+        fit_w = ((int64_t)box.height * src_w + src_h / 2) / src_h;
+    }
+    if (fit_w < 1) {
+        fit_w = 1;
+    }
+    if (fit_h < 1) {
+        fit_h = 1;
+    }
+    if (fit_w > box.width) {
+        fit_w = box.width;
+    }
+    if (fit_h > box.height) {
+        fit_h = box.height;
+    }
+    return wui_tk_rect2i_make(
+        wui_tk_sat_i32((int64_t)box.x + wui_tk_half_up((int64_t)box.width - fit_w)),
+        wui_tk_sat_i32((int64_t)box.y + wui_tk_half_up((int64_t)box.height - fit_h)),
+        (int32_t)fit_w,
+        (int32_t)fit_h);
+}
+
 static wui_tk_vec2i icon_measure(
     const wui_tk_widget *widget,
     wui_tk_constraints constraints) {
@@ -43,23 +97,49 @@ static wui_tk_vec2i icon_measure(
     if (!icon) {
         return wui_tk_vec2i_make(0, 0);
     }
-    wui_tk_insets2i pad = wui_tk_css_ctx_insets(&widget->style_scale, widget->style.padding, 0);
+    const wui_tk_css_style *style = &widget->style;
+    const wui_tk_css_scale_ctx *scale = &widget->style_scale;
+    wui_tk_insets2i pad = wui_tk_css_ctx_insets(scale, style->padding, 0);
     wui_tk_vec2i extent = wui_tk_insets2i_extent(pad);
     wui_tk_vec2i border = wui_tk_insets2i_extent(wui_tk_widget_border_insets(widget));
-    int64_t width = 0;
-    int64_t height = 0;
+    int64_t chrome_x = (int64_t)extent.x + border.x;
+    int64_t chrome_y = (int64_t)extent.y + border.y;
+    wui_tk_vec2i natural;
     if (icon->state.image.pixels && icon->state.image.size.x > 0 && icon->state.image.size.y > 0) {
-        width = icon->state.image.size.x;
-        height = icon->state.image.size.y;
+        int32_t img_w = icon->state.image.size.x;
+        int32_t img_h = icon->state.image.size.y;
+        bool has_w = icon_definite_size(style->width, constraints.max.x);
+        bool has_h = icon_definite_size(style->height, constraints.max.y);
+        if (has_w && has_h) {
+            natural = wui_tk_vec2i_make(
+                icon_axis_px(style->width, constraints.min.x, constraints.max.x, scale),
+                icon_axis_px(style->height, constraints.min.y, constraints.max.y, scale));
+        } else if (has_w) {
+            int32_t css_w = icon_axis_px(style->width, constraints.min.x, constraints.max.x, scale);
+            int64_t inner_w = (int64_t)css_w > chrome_x ? (int64_t)css_w - chrome_x : 0;
+            int64_t inner_h = (inner_w * img_h + img_w / 2) / img_w;
+            natural = wui_tk_vec2i_make(css_w, wui_tk_sat_i32(inner_h + chrome_y));
+        } else if (has_h) {
+            int32_t css_h = icon_axis_px(style->height, constraints.min.y, constraints.max.y, scale);
+            int64_t inner_h = (int64_t)css_h > chrome_y ? (int64_t)css_h - chrome_y : 0;
+            int64_t inner_w = (inner_h * img_w + img_h / 2) / img_h;
+            natural = wui_tk_vec2i_make(wui_tk_sat_i32(inner_w + chrome_x), css_h);
+        } else {
+            int64_t width = wui_tk_ctx_px(scale, img_w);
+            int64_t height = wui_tk_ctx_px(scale, img_h);
+            natural = wui_tk_vec2i_make(
+                wui_tk_sat_i32(width + chrome_x),
+                wui_tk_sat_i32(height + chrome_y));
+        }
     } else {
         const char *label = wui_tk_icon_label(icon);
         wui_tk_ui_font font = icon_font(widget, label);
-        width = wui_tk_ui_text_width(&font, wui_tk_cstr(label));
-        height = font.line_h;
+        int64_t width = wui_tk_ui_text_width(&font, wui_tk_cstr(label));
+        int64_t height = font.line_h;
+        natural = wui_tk_vec2i_make(
+            wui_tk_sat_i32(width + chrome_x),
+            wui_tk_sat_i32(height + chrome_y));
     }
-    wui_tk_vec2i natural = wui_tk_vec2i_make(
-        wui_tk_sat_i32(width + extent.x + border.x),
-        wui_tk_sat_i32(height + extent.y + border.y));
     return wui_tk_constraints_clamp(constraints, natural);
 }
 
@@ -88,7 +168,50 @@ static void icon_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint)
         if (!wui_tk_paint_push_clip(paint, content)) {
             return;
         }
-        wui_tk_paint_image(paint, wui_tk_rect2i_pos(content), &icon->state.image);
+        float opacity = wui_tk_css_effective_opacity(&widget->style);
+        if (opacity <= 0.0f) {
+            wui_tk_paint_pop_clip(paint);
+            return;
+        }
+        int32_t img_w = icon->state.image.size.x;
+        int32_t img_h = icon->state.image.size.y;
+        bool has_css_size =
+            icon_definite_size(widget->style.width, content.width) ||
+            icon_definite_size(widget->style.height, content.height);
+        int32_t target_w = wui_tk_ctx_px(&widget->style_scale, img_w);
+        int32_t target_h = wui_tk_ctx_px(&widget->style_scale, img_h);
+        wui_tk_rect2i dst;
+        if (!has_css_size && content.width >= target_w && content.height >= target_h) {
+            dst = wui_tk_rect2i_make(
+                wui_tk_sat_i32((int64_t)content.x + wui_tk_half_up((int64_t)content.width - target_w)),
+                wui_tk_sat_i32((int64_t)content.y + wui_tk_half_up((int64_t)content.height - target_h)),
+                target_w,
+                target_h);
+        } else {
+            /* Explicit CSS bounds and smaller HiDPI fixed-size boxes fit preserving aspect ratio. */
+            dst = icon_fit_centered(content, img_w, img_h);
+        }
+        bool scaled = (dst.width != img_w || dst.height != img_h);
+        if (!scaled && opacity >= 1.0f) {
+            wui_tk_paint_image(paint, wui_tk_rect2i_pos(dst), &icon->state.image);
+        } else {
+            uint32_t a = 255u;
+            if (opacity < 1.0f) {
+                a = (uint32_t)(opacity * 255.0f + 0.5f);
+                if (a == 0u) {
+                    wui_tk_paint_pop_clip(paint);
+                    return;
+                }
+                if (a > 255u) {
+                    a = 255u;
+                }
+            }
+            wui_tk_cpu_image_options opt = {
+                .opacity = (uint8_t)a,
+                .flags = scaled ? (uint16_t)WUI_TK_OP_FLAG_IMAGE_LINEAR : 0u,
+            };
+            wui_tk_scene_add_cpu_image_rect_px(paint->scene, dst, &icon->state.image, &opt);
+        }
         wui_tk_paint_pop_clip(paint);
         return;
     }

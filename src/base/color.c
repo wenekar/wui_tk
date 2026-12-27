@@ -83,6 +83,23 @@ static uint8_t lerp_u8(uint8_t a, uint8_t b, float t) {
 
 wui_tk_color wui_tk_color_lerp(wui_tk_color from, wui_tk_color to, float t) {
     float u = clamp01(t);
+    if (u <= 0.0f) {
+        return from;
+    }
+    if (u >= 1.0f) {
+        return to;
+    }
+    /* Hold the visible endpoint's RGB when interpolating to or from transparent
+     * so fades do not flash dark (0, 0, 0) on intermediate frames. */
+    if (from.a == 0u && to.a != 0u) {
+        from.r = to.r;
+        from.g = to.g;
+        from.b = to.b;
+    } else if (to.a == 0u && from.a != 0u) {
+        to.r = from.r;
+        to.g = from.g;
+        to.b = from.b;
+    }
     return wui_tk_rgba(
         lerp_u8(from.r, to.r, u),
         lerp_u8(from.g, to.g, u),

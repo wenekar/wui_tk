@@ -598,10 +598,38 @@ static void reopening_menu_and_submenu_resets_selection_test(void) {
     teardown(&f);
 }
 
+static bool focus_target_on_activate(wui_tk_widget *source, const wui_tk_action *action, void *userdata) {
+    (void)source;
+    wui_tk_widget *target = userdata;
+    if (action->kind == WUI_TK_ACTION_ACTIVATE) {
+        wui_tk_widget_focus(target);
+    }
+    return true;
+}
+
+static void menu_action_focus_survives_close_test(void) {
+    struct fixture f;
+    setup(&f, NULL);
+    wui_tk_widget target;
+    wui_tk_widget_init(&target, NULL, NULL);
+    wui_tk_widget_set_focusable(&target, true);
+    assert(wui_tk_widget_add_child(&f.root, &target));
+    wui_tk_menu_set_action_handler(&f.menu, focus_target_on_activate, &target);
+    open_menu(&f, ITEMS, N_ITEMS);
+    key(&f, WUI_TK_UI_KEY_DOWN);
+    key(&f, WUI_TK_UI_KEY_ENTER);
+    assert(!wui_tk_menu_is_open(&f.menu));
+    assert(wui_tk_widget_is_hidden(wui_tk_menu_layer_widget(&f.layer)));
+    assert(wui_tk_surface_focused(&f.surface) == &target);
+    wui_tk_widget_destroy(&target);
+    teardown(&f);
+}
+
 int main(void) {
     close_handler_can_close_again_test();
     closed_menu_does_nothing_test();
     open_and_keyboard_test();
+    menu_action_focus_survives_close_test();
     menu_keys_request_frame_test();
     submenu_first_row_aligns_with_trigger_test();
     closing_submenu_reports_parent_highlight_test();

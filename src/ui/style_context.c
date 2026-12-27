@@ -396,14 +396,20 @@ static void apply_widget_subtree(
         widget->style_scale = target_scale;
 
         bool style_changed = !same_sheet || !wui_tk_css_style_eq(&before, &widget->style);
-        if (!style_changed && widget->impl.style_anim.valid) {
-            const wui_tk_widget_style_anim *a = &widget->impl.style_anim;
+        if (widget->impl.style_anim.valid) {
+            wui_tk_widget_style_anim *a = &widget->impl.style_anim;
             float opacity = wui_tk_css_effective_opacity(&widget->style);
-            style_changed =
+            bool target_changed =
                 !wui_tk_color_eq(a->to[WUI_TK_STYLE_CHANNEL_BG], widget->style.bg_color) ||
                 !wui_tk_color_eq(a->to[WUI_TK_STYLE_CHANNEL_BORDER], widget->style.border_color) ||
                 !wui_tk_color_eq(a->to[WUI_TK_STYLE_CHANNEL_TEXT], widget->style.text_color) ||
                 fabsf(a->opacity_to - opacity) >= 1e-6f;
+            /* Record target changes explicitly so animate_style() does not miss a
+             * CSS revert that happens to match the in-flight interpolated value. */
+            a->target_dirty = target_changed;
+            if (!style_changed) {
+                style_changed = target_changed;
+            }
         }
         if (style_changed) {
             bool layout = !same_sheet || !wui_tk_css_style_layout_eq(&before, &widget->style);

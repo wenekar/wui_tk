@@ -713,6 +713,18 @@ WUI_TK_EXPORT bool wui_tk_yasl_menu_open(
 /* Closes the menu of the mounted UI of w and syncs the popup menu surfaces of
  * w. Does nothing when w has no mounted UI. */
 WUI_TK_EXPORT void wui_tk_yasl_menu_close(wui_tk_yasl_window *w);
+/* Returns true when the menu of the mounted UI of w is open, including when it
+ * is rendered inline without a native popup surface. Returns false when w is
+ * NULL or has no mounted UI. */
+WUI_TK_EXPORT bool wui_tk_yasl_menu_is_open(const wui_tk_yasl_window *w);
+/* Sets the horizontal-escape handler and its borrowed userdata on the menu of
+ * the mounted UI of w (invoked on Left at root depth or Right on a non-submenu
+ * item). Pass NULL fn to clear the handler. Does nothing when w has no mounted
+ * UI. */
+WUI_TK_EXPORT void wui_tk_yasl_menu_set_escape(
+    wui_tk_yasl_window *w,
+    wui_tk_menu_escape_fn fn,
+    void *userdata);
 /* Syncs the popup menu surfaces of w with the levels and anchors of the current
  * menu of w, opening and closing popup surfaces to match the menu. Does nothing
  * when w has no mounted UI or the menu generation is unchanged since the last

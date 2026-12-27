@@ -1076,6 +1076,169 @@ static void scroll_action_modifiers_test(void) {
     }
 }
 
+static const wui_tk_scene_op *find_first_image_op(const wui_tk_scene *scene) {
+    for (uint32_t i = 0u; i < scene->op_count; ++i) {
+        if (scene->ops[i].kind == WUI_TK_OP_IMAGE) {
+            return &scene->ops[i];
+        }
+    }
+    return NULL;
+}
+
+static void icon_hidpi_test(void) {
+    static uint32_t pixels16[16 * 16];
+    static uint32_t pixels32[32 * 32];
+    static uint32_t pixels_wide[32 * 16];
+    for (size_t i = 0; i < sizeof(pixels16) / sizeof(pixels16[0]); ++i) {
+        pixels16[i] = 0xFF61AFEFu;
+    }
+    for (size_t i = 0; i < sizeof(pixels32) / sizeof(pixels32[0]); ++i) {
+        pixels32[i] = 0xFF98C379u;
+    }
+    for (size_t i = 0; i < sizeof(pixels_wide) / sizeof(pixels_wide[0]); ++i) {
+        pixels_wide[i] = 0xFFE5C07Bu;
+    }
+
+    const wui_tk_constraints unb = wui_tk_constraints_unbounded();
+    const wui_tk_image_ref img16 = { pixels16, wui_tk_vec2i_make(16, 16), 1u };
+    const wui_tk_image_ref img32 = { pixels32, wui_tk_vec2i_make(32, 32), 2u };
+    const wui_tk_image_ref img_wide = { pixels_wide, wui_tk_vec2i_make(32, 16), 3u };
+    const float scales[3] = { 1.0f, 1.5f, 2.0f };
+    const int32_t expect_px[3] = { 16, 24, 32 };
+
+    wui_tk_css_sheet sheet = {0};
+    assert(wui_tk_css_parse(&sheet, WUI_TK_LIT(
+        ".fixed-icon { width: 16px; height: 16px; }")) == WUI_TK_OK);
+
+    /* Unstyled icon scales natural image size by dpi_scale and paints linearly when resized. */
+    struct fixture f;
+    wui_tk_widget *host = wui_tk_row_new(NULL);
+    assert(host != NULL);
+    wui_tk_icon icon = {0};
+    wui_tk_icon_init(&icon);
+    assert(wui_tk_widget_add_child(host, wui_tk_icon_widget(&icon)));
+    wui_tk_icon_set_image(&icon, &img16);
+    show(&f, host);
+    wui_tk_scene scene = {0};
+    for (size_t s = 0; s < 3u; ++s) {
+        wui_tk_surface_set_scale(&f.surface, (wui_tk_css_scale_ctx){
+            .dpi_scale = scales[s],
+            .cell_w = 8.0f * scales[s],
+            .cell_h = 16.0f * scales[s],
+        });
+        wui_tk_surface_prepare(&f.surface);
+        wui_tk_vec2i m = wui_tk_widget_measure(wui_tk_icon_widget(&icon), unb);
+        assert(m.x == expect_px[s] && m.y == expect_px[s]);
+        assert(wui_tk_surface_build_scene(&f.surface, &scene) == WUI_TK_OK);
+        const wui_tk_scene_op *op = find_first_image_op(&scene);
+        assert(op != NULL);
+        assert(op->bounds_px.width == expect_px[s] && op->bounds_px.height == expect_px[s]);
+        bool expect_linear = (expect_px[s] != 16);
+        assert(((op->flags & WUI_TK_OP_FLAG_IMAGE_LINEAR) != 0u) == expect_linear);
+    }
+
+    /* Explicit CSS size renders a 32x32 @2x bitmap 1:1 at 2.0x without linear filtering. */
+    wui_tk_surface_set_sheet(&f.surface, &sheet);
+    assert(wui_tk_widget_set_class(wui_tk_icon_widget(&icon), "fixed-icon") == WUI_TK_OK);
+    wui_tk_icon_set_image(&icon, &img32);
+    wui_tk_surface_set_scale(&f.surface, (wui_tk_css_scale_ctx){
+        .dpi_scale = 2.0f, .cell_w = 16.0f, .cell_h = 32.0f,
+    });
+    wui_tk_surface_prepare(&f.surface);
+    wui_tk_vec2i m = wui_tk_widget_measure(wui_tk_icon_widget(&icon), unb);
+    assert(m.x == 32 && m.y == 32);
+    assert(wui_tk_surface_build_scene(&f.surface, &scene) == WUI_TK_OK);
+    const wui_tk_scene_op *op = find_first_image_op(&scene);
+    assert(op != NULL && op->bounds_px.width == 32 && op->bounds_px.height == 32);
+    assert((op->flags & WUI_TK_OP_FLAG_IMAGE_LINEAR) == 0u);
+
+    /* Non-square 32x16 image inside 32x32 CSS box centers vertically without stretching. */
+    wui_tk_icon_set_image(&icon, &img_wide);
+    wui_tk_surface_prepare(&f.surface);
+    assert(wui_tk_surface_build_scene(&f.surface, &scene) == WUI_TK_OK);
+    op = find_first_image_op(&scene);
+    assert(op != NULL);
+    assert(op->bounds_px.width == 32 && op->bounds_px.height == 16);
+    assert(op->bounds_px.y == wui_tk_icon_widget(&icon)->bounds.y + 8);
+    assert((op->flags & WUI_TK_OP_FLAG_IMAGE_LINEAR) == 0u);
+
+    /* A @2x bitmap with fixed_size(32, 32) stays 32x32 1:1 even without CSS width/height. */
+    assert(wui_tk_widget_set_class(wui_tk_icon_widget(&icon), "") == WUI_TK_OK);
+    wui_tk_icon_set_image(&icon, &img32);
+    wui_tk_widget_set_fixed_size(wui_tk_icon_widget(&icon), wui_tk_vec2i_make(32, 32));
+    wui_tk_surface_prepare(&f.surface);
+    assert(wui_tk_surface_build_scene(&f.surface, &scene) == WUI_TK_OK);
+    op = find_first_image_op(&scene);
+    assert(op != NULL && op->bounds_px.width == 32 && op->bounds_px.height == 32);
+    assert((op->flags & WUI_TK_OP_FLAG_IMAGE_LINEAR) == 0u);
+
+    wui_tk_scene_destroy(&scene);
+    teardown(&f);
+    wui_tk_css_sheet_clear(&sheet);
+}
+
+struct switch_toggle_probe {
+    int count;
+    bool last_checked;
+};
+
+static void record_switch_toggle(wui_tk_toggle *toggle, bool checked, void *userdata) {
+    (void)toggle;
+    struct switch_toggle_probe *probe = (struct switch_toggle_probe *)userdata;
+    probe->count++;
+    probe->last_checked = checked;
+}
+
+static void switch_on_toggle_test(void) {
+    wui_tk_widget *root = wui_tk_row_new(NULL);
+    wui_tk_toggle *sw = wui_tk_toggle_new(root, WUI_TK_TOGGLE_SWITCH, "Minimap", true);
+    wui_tk_toggle *radio = wui_tk_toggle_new(root, WUI_TK_TOGGLE_RADIO, "Mode", false);
+    assert(root != NULL && sw != NULL && radio != NULL);
+
+    struct switch_toggle_probe probe = {0};
+    wui_tk_checkbox_on_toggle(sw, record_switch_toggle, &probe);
+    wui_tk_checkbox_on_toggle(radio, record_switch_toggle, &probe);
+
+    struct fixture f;
+    show(&f, root);
+    wui_tk_rect2i sb = wui_tk_widget_bounds(wui_tk_toggle_widget(sw));
+    wui_tk_vec2i center = wui_tk_vec2i_make(sb.x + sb.width / 2, sb.y + sb.height / 2);
+
+    /* Clicking a switch invokes the callback registered via wui_tk_checkbox_on_toggle(). */
+    pointer_at(&f, WUI_TK_POINTER_PRESS, center, 0u);
+    pointer_at(&f, WUI_TK_POINTER_RELEASE, center, 0u);
+    assert(probe.count == 1 && !probe.last_checked);
+    assert(!wui_tk_toggle_is_checked(sw));
+
+    /* Pressing Space toggles it back on and invokes the callback with true. */
+    wui_tk_surface_focus(&f.surface, wui_tk_toggle_widget(sw));
+    wui_tk_ui_event space = wui_tk_ui_event_key(
+        (wui_tk_key_event){
+            .key = WUI_TK_UI_KEY_CHAR,
+            .text = ' ',
+            .action = WUI_TK_UI_KEY_PRESS,
+        },
+        0u);
+    assert(wui_tk_surface_dispatch(&f.surface, &space));
+    assert(probe.count == 2 && probe.last_checked);
+    assert(wui_tk_toggle_is_checked(sw));
+
+    /* Radio toggles still ignore wui_tk_checkbox_on_toggle(). */
+    wui_tk_rect2i rb = wui_tk_widget_bounds(wui_tk_toggle_widget(radio));
+    wui_tk_vec2i rcenter = wui_tk_vec2i_make(rb.x + rb.width / 2, rb.y + rb.height / 2);
+    pointer_at(&f, WUI_TK_POINTER_PRESS, rcenter, 0u);
+    pointer_at(&f, WUI_TK_POINTER_RELEASE, rcenter, 0u);
+    assert(probe.count == 2);
+
+    /* Passing NULL clears the switch toggle callback. */
+    wui_tk_checkbox_on_toggle(sw, NULL, NULL);
+    wui_tk_surface_focus(&f.surface, wui_tk_toggle_widget(sw));
+    assert(wui_tk_surface_dispatch(&f.surface, &space));
+    assert(probe.count == 2 && !wui_tk_toggle_is_checked(sw));
+
+    teardown(&f);
+}
+
 int main(void) {
     modal_button_style_test();
     buttons_and_checkboxes_pointer_states_test();
@@ -1096,8 +1259,10 @@ int main(void) {
     menu_activate_modifiers_test();
     scroll_action_modifiers_test();
     icon_test();
+    icon_hidpi_test();
     icon_click_test();
     icon_press_keeps_focus_test();
+    switch_on_toggle_test();
     wui_tk_ui_shutdown();
     printf("control widget tests passed\n");
     return 0;

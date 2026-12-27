@@ -521,17 +521,31 @@ static void scrollbar_drag_and_page_test(void) {
     const wui_tk_widget_scroll *st = list->impl.scroll;
     assert(st && vec_eq(st->max, 0, 200));
 
-    /* overflow: scroll shows both bars; the idle vertical track is 8 px wide. */
+    /* overflow: scroll shows both bars; the rendered idle vertical track is 8 px wide while
+       its hit lane already spans the 12 px hover width. */
     wui_tk_scroll_hit hit = { 0 };
     assert(wui_tk_scroll_bar_at(list, wui_tk_vec2i_make(195, 50), &hit));
     assert(hit.widget == list && hit.axis == 1 && !hit.thumb);
     assert(wui_tk_scroll_bar_at(list, wui_tk_vec2i_make(195, 5), &hit) && hit.thumb);
     assert(wui_tk_scroll_bar_at(list, wui_tk_vec2i_make(50, 95), &hit) && hit.axis == 0);
-    assert(!wui_tk_scroll_bar_at(list, wui_tk_vec2i_make(190, 50), &hit));
+    assert(wui_tk_scroll_bar_at(list, wui_tk_vec2i_make(190, 50), &hit) && hit.axis == 1);
+    assert(!wui_tk_scroll_bar_at(list, wui_tk_vec2i_make(187, 50), &hit));
+
+    wui_tk_debug_parts idle_parts = { 0 };
+    wui_tk_debug_collect_parts(list, &idle_parts);
+    bool idle_slim = false;
+    for (int32_t i = 0; i < idle_parts.n; i++) {
+        if (strcmp(idle_parts.items[i].name, "scrollbar") == 0 && idle_parts.items[i].index == 1) {
+            assert(idle_parts.items[i].rect.width == 8);
+            idle_slim = true;
+        }
+    }
+    assert(idle_slim);
+    wui_tk_debug_parts_free(&idle_parts);
 
     assert(!pointer(&surface, WUI_TK_POINTER_MOTION, 195, 50, 0u));
     assert(st->bar_state[1] == 1u && st->bar_state[0] == 0u);
-    /* The hovered track grows to 12 px, which keeps the pointer on it. */
+    /* The hovered track grows visually to 12 px, keeping the pointer on it. */
     assert(wui_tk_scroll_bar_at(list, wui_tk_vec2i_make(190, 50), &hit) && hit.axis == 1);
     assert(!pointer(&surface, WUI_TK_POINTER_MOTION, 50, 96, 0u));
     assert(st->bar_state[1] == 0u && st->bar_state[0] == 1u);
@@ -1404,6 +1418,139 @@ static void offset_axes_test(void) {
     finish(&surface, list, &sheet);
 }
 
+/* Pressing anywhere along the main-axis span of a tall thumb, including track side gutters
+   in both idle and hovered states, drags smoothly without jumping. */
+static void tall_thumb_body_drag_test(void) {
+    wui_tk_css_sheet sheet = { 0 };
+    parse(&sheet, ".list { overflow-y: auto; }");
+    wui_tk_widget *list = column("list");
+    probe rows[11];
+    for (int i = 0; i < 11; i++) {
+        probe_init(&rows[i], 150, 30);
+        assert(wui_tk_widget_add_child(list, &rows[i].widget));
+    }
+    wui_tk_surface surface = { 0 };
+    show(&surface, list, &sheet, wui_tk_vec2i_make(200, 200));
+    const wui_tk_widget_scroll *st = list->impl.scroll;
+    assert(st && vec_eq(st->max, 0, 130));
+
+    /* A 330 px content height in a 200 px viewport gives a 121 px thumb with 79 px travel,
+       sitting at y = 79..200 (~40% down to the bottom) when scrolled to max. */
+    assert(wui_tk_widget_set_scroll_offset(list, wui_tk_vec2i_make(0, 130)) == WUI_TK_OK);
+    wui_tk_debug_parts parts = { 0 };
+    wui_tk_debug_collect_parts(list, &parts);
+    wui_tk_rect2i idle_track = { 0 }, idle_thumb = { 0 };
+    for (int32_t i = 0; i < parts.n; i++) {
+        if (strcmp(parts.items[i].name, "scrollbar") == 0) {
+            idle_track = parts.items[i].rect;
+        } else if (strcmp(parts.items[i].name, "scrollbar-thumb") == 0) {
+            idle_thumb = parts.items[i].rect;
+        }
+    }
+    wui_tk_debug_parts_free(&parts);
+    assert(idle_track.width == 8 && idle_thumb.width == 3);
+    assert(idle_thumb.y == 79 && idle_thumb.height == 121);
+
+    /* Idle hit lane spans the 12 px hover width ([188, 200)) even while the rendered idle
+       track remains 8 px wide ([192, 200)); every x along the thumb body hits the thumb, while
+       the track above the thumb stays a page-up region. */
+    wui_tk_scroll_hit hit = { 0 };
+    int32_t idle_hit_x = wui_tk_rect2i_end(idle_track).x - 12;
+    int32_t body_y = idle_thumb.y + idle_thumb.height / 2;
+    int32_t bot_y = wui_tk_rect2i_end(idle_thumb).y - 4;
+    assert(!wui_tk_scroll_bar_at(list, wui_tk_vec2i_make(idle_hit_x - 1, body_y), &hit));
+    for (int32_t x = idle_hit_x; x < wui_tk_rect2i_end(idle_track).x; x++) {
+        assert(wui_tk_scroll_bar_at(list, wui_tk_vec2i_make(x, body_y), &hit) && hit.thumb);
+        assert(wui_tk_scroll_bar_at(list, wui_tk_vec2i_make(x, bot_y), &hit) && hit.thumb);
+    }
+    assert(wui_tk_scroll_bar_at(list, wui_tk_vec2i_make(idle_hit_x, 10), &hit) && !hit.thumb);
+
+    /* Cold press on the outer hover-lane edge (x = 188, outside the 8 px idle visual track)
+       without prior motion grabs the thumb and drags smoothly. */
+    assert(pointer(&surface, WUI_TK_POINTER_PRESS, idle_hit_x, body_y, 0u));
+    assert(surface.impl.scroll_drag == list && surface.impl.scroll_drag_thumb);
+    assert(st->bar_state[1] == 2u);
+    assert(pointer(&surface, WUI_TK_POINTER_MOTION, idle_hit_x, body_y, 0u));
+    assert(vec_eq(wui_tk_widget_scroll_offset(list), 0, 130));
+    assert(pointer(&surface, WUI_TK_POINTER_MOTION, idle_hit_x, body_y - 40, 0u));
+    assert(wui_tk_widget_scroll_offset(list).y == (39 * 130 + 39) / 79);
+    assert(pointer(&surface, WUI_TK_POINTER_RELEASE, idle_hit_x, body_y - 40, 0u));
+
+    /* Hovered track (12 px wide, 8 px thumb): dragging from head, middle, bottom, and both
+       2 px side gutters moves by the exact same delta without jumping. */
+    assert(wui_tk_widget_set_scroll_offset(list, wui_tk_vec2i_make(0, 130)) == WUI_TK_OK);
+    assert(!pointer(&surface, WUI_TK_POINTER_MOTION, 195, body_y, 0u));
+    assert(st->bar_state[1] == 1u);
+    wui_tk_debug_collect_parts(list, &parts);
+    wui_tk_rect2i hov_track = { 0 }, hov_thumb = { 0 };
+    for (int32_t i = 0; i < parts.n; i++) {
+        if (strcmp(parts.items[i].name, "scrollbar") == 0) {
+            hov_track = parts.items[i].rect;
+        } else if (strcmp(parts.items[i].name, "scrollbar-thumb") == 0) {
+            hov_thumb = parts.items[i].rect;
+        }
+    }
+    wui_tk_debug_parts_free(&parts);
+    assert(hov_track.width == 12 && hov_thumb.width == 8);
+    const int32_t xs[] = {
+        hov_track.x,
+        hov_track.x + 1,
+        hov_thumb.x + hov_thumb.width / 2,
+        wui_tk_rect2i_end(hov_track).x - 2,
+        wui_tk_rect2i_end(hov_track).x - 1,
+    };
+    const int32_t ys[] = { hov_thumb.y + 4, body_y, bot_y };
+    const int32_t expected_y = (39 * 130 + 39) / 79;
+    for (size_t xi = 0u; xi < sizeof(xs) / sizeof(xs[0]); xi++) {
+        for (size_t yi = 0u; yi < sizeof(ys) / sizeof(ys[0]); yi++) {
+            assert(wui_tk_widget_set_scroll_offset(list, wui_tk_vec2i_make(0, 130)) == WUI_TK_OK);
+            assert(!pointer(&surface, WUI_TK_POINTER_MOTION, xs[xi], ys[yi], 0u));
+            assert(pointer(&surface, WUI_TK_POINTER_PRESS, xs[xi], ys[yi], 0u));
+            assert(surface.impl.scroll_drag == list && surface.impl.scroll_drag_thumb);
+            assert(pointer(&surface, WUI_TK_POINTER_MOTION, xs[xi], ys[yi], 0u));
+            assert(vec_eq(wui_tk_widget_scroll_offset(list), 0, 130));
+            assert(pointer(&surface, WUI_TK_POINTER_MOTION, xs[xi], ys[yi] - 40, 0u));
+            assert(wui_tk_widget_scroll_offset(list).y == expected_y);
+            assert(pointer(&surface, WUI_TK_POINTER_RELEASE, xs[xi], ys[yi] - 40, 0u));
+            assert(surface.impl.scroll_drag == NULL);
+        }
+    }
+
+    /* Pressing above the thumb still pages up rather than starting a thumb drag. */
+    assert(wui_tk_widget_set_scroll_offset(list, wui_tk_vec2i_make(0, 130)) == WUI_TK_OK);
+    assert(pointer(&surface, WUI_TK_POINTER_PRESS, hov_track.x + 1, 10, 0u));
+    assert(surface.impl.scroll_drag == list && !surface.impl.scroll_drag_thumb);
+    assert(vec_eq(wui_tk_widget_scroll_offset(list), 0, 0));
+    assert(pointer(&surface, WUI_TK_POINTER_RELEASE, hov_track.x + 1, 10, 0u));
+
+    /* Changing track top padding on :active keeps scroll_grab anchored to the active thumb. */
+    wui_tk_css_sheet active_sheet = { 0 };
+    parse(&active_sheet,
+          ".list { overflow-y: auto; }"
+          ".scrollbar { width: 10px; padding: 0px; }"
+          ".scrollbar:active { width: 10px; padding: 10px 0px 0px 0px; }");
+    wui_tk_surface_set_sheet(&surface, &active_sheet);
+    wui_tk_surface_prepare(&surface);
+    assert(wui_tk_widget_set_scroll_offset(list, wui_tk_vec2i_make(0, 130)) == WUI_TK_OK);
+    wui_tk_debug_collect_parts(list, &parts);
+    wui_tk_rect2i pad_thumb = { 0 };
+    for (int32_t i = 0; i < parts.n; i++) {
+        if (strcmp(parts.items[i].name, "scrollbar-thumb") == 0) {
+            pad_thumb = parts.items[i].rect;
+        }
+    }
+    wui_tk_debug_parts_free(&parts);
+    int32_t py = pad_thumb.y + pad_thumb.height / 2;
+    assert(pointer(&surface, WUI_TK_POINTER_PRESS, 195, py, 0u));
+    assert(surface.impl.scroll_drag_thumb);
+    assert(pointer(&surface, WUI_TK_POINTER_MOTION, 195, py, 0u));
+    assert(vec_eq(wui_tk_widget_scroll_offset(list), 0, 130));
+    assert(pointer(&surface, WUI_TK_POINTER_RELEASE, 195, py, 0u));
+    wui_tk_surface_set_sheet(&surface, &sheet);
+    wui_tk_css_sheet_clear(&active_sheet);
+    finish(&surface, list, &sheet);
+}
+
 int main(void) {
     layout_offsets_and_clamping_test();
     unconstrained_children_test();
@@ -1416,6 +1563,7 @@ int main(void) {
     wheel_with_captured_pointer_test();
     horizontal_wheel_test();
     scrollbar_drag_and_page_test();
+    tall_thumb_body_drag_test();
     focus_reveal_test();
     virtual_content_test();
     damage_on_scroll_test();

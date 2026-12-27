@@ -566,6 +566,9 @@ bool wui_tk_menu_open(
     return true;
 }
 
+static const wui_tk_widget_ops LAYER_OPS;
+static void layer_prepare(wui_tk_widget *widget);
+
 void wui_tk_menu_close(wui_tk_menu *m) {
     if (!wui_tk_menu_is_open(m)) {
         return;
@@ -576,6 +579,15 @@ void wui_tk_menu_close(wui_tk_menu *m) {
     m->state.pending_level = 0;
     m->state.aim_level = 0;
     changed(m);
+    /* Hide any owning inline menu layer immediately so end-of-dispatch modal
+     * sync does not steal focus back from a widget focused by the menu action. */
+    for (int32_t d = 0; d < WUI_TK_MENU_MAX_LEVELS; d++) {
+        wui_tk_widget *p = m->levels[d].widget.parent;
+        if (p && p->ops == &LAYER_OPS) {
+            layer_prepare(p);
+            break;
+        }
+    }
     emit(m, source, WUI_TK_ACTION_CLOSE, -1, -1, 0u);
 }
 
@@ -653,6 +665,11 @@ static void layer_prepare(wui_tk_widget *widget) {
     layer->state.shown = gen;
     int32_t first = layer->state.first_level;
     int32_t count = wui_tk_menu_level_count(m);
+    if (count <= first) {
+        /* Hide before removing levels so remove_child's sync_modal does not see
+         * an empty visible modal layer and clear focus set by the menu action. */
+        wui_tk_widget_set_hidden(widget, true);
+    }
     for (wui_tk_widget *c = widget->first_child, *next = NULL; c; c = next) {
         next = c->next_sibling;
         int32_t depth = level_of(c)->depth;
