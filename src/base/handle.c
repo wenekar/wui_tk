@@ -1,6 +1,6 @@
 /* Generational slot pool allocator implementation. */
 
-#include "wui_tk/handle.h"
+#include "base/spi/handle.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -84,9 +84,9 @@ void wui_tk_slot_pool_clear(wui_tk_slot_pool *pool) {
     pool->count = 0u;
 }
 
-wui_tk_slot_handle wui_tk_slot_pool_alloc(wui_tk_slot_pool *pool) {
+wui_tk_image_handle wui_tk_slot_pool_alloc(wui_tk_slot_pool *pool) {
     if (!pool) {
-        return wui_tk_slot_handle_nil();
+        return wui_tk_image_handle_nil();
     }
     uint32_t idx = 0u;
     if (pool->free_head != 0u) {
@@ -96,10 +96,10 @@ wui_tk_slot_handle wui_tk_slot_pool_alloc(wui_tk_slot_pool *pool) {
     } else {
         uint32_t next_hw = pool->high_water == 0u ? 1u : pool->high_water;
         if (next_hw == UINT32_MAX) {
-            return wui_tk_slot_handle_nil();
+            return wui_tk_image_handle_nil();
         }
         if (!slot_pool_ensure_capacity(pool, next_hw + 1u)) {
-            return wui_tk_slot_handle_nil();
+            return wui_tk_image_handle_nil();
         }
         idx = pool->high_water;
         pool->high_water += 1u;
@@ -111,13 +111,13 @@ wui_tk_slot_handle wui_tk_slot_pool_alloc(wui_tk_slot_pool *pool) {
     pool->slots[idx].occupied = 1u;
     pool->count += 1u;
 
-    wui_tk_slot_handle h;
+    wui_tk_image_handle h;
     h.index = idx;
     h.generation = pool->slots[idx].generation;
     return h;
 }
 
-bool wui_tk_slot_pool_free(wui_tk_slot_pool *pool, wui_tk_slot_handle handle) {
+bool wui_tk_slot_pool_free(wui_tk_slot_pool *pool, wui_tk_image_handle handle) {
     if (!wui_tk_slot_pool_is_valid(pool, handle)) {
         return false;
     }
@@ -130,7 +130,7 @@ bool wui_tk_slot_pool_free(wui_tk_slot_pool *pool, wui_tk_slot_handle handle) {
     return true;
 }
 
-bool wui_tk_slot_pool_is_valid(const wui_tk_slot_pool *pool, wui_tk_slot_handle handle) {
+bool wui_tk_slot_pool_is_valid(const wui_tk_slot_pool *pool, wui_tk_image_handle handle) {
     if (!pool || !pool->slots) {
         return false;
     }
@@ -141,7 +141,7 @@ bool wui_tk_slot_pool_is_valid(const wui_tk_slot_pool *pool, wui_tk_slot_handle 
     return meta->occupied != 0u && meta->generation == handle.generation;
 }
 
-uint32_t wui_tk_slot_pool_lookup(const wui_tk_slot_pool *pool, wui_tk_slot_handle handle) {
+uint32_t wui_tk_slot_pool_lookup(const wui_tk_slot_pool *pool, wui_tk_image_handle handle) {
     return wui_tk_slot_pool_is_valid(pool, handle) ? handle.index : 0u;
 }
 

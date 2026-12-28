@@ -247,6 +247,9 @@ typedef struct wui_tk_yasl_open_spec {
      * title bar. The window then draws its own title bar: see
      * wui_tk_yasl_window_titlebar(). The size includes the title bar. */
     bool titlebar_overlay;
+    /* Requests a window without a system frame. Check YASL_STATE_CSD before
+     * drawing controls: the compositor decides which decoration mode applies. */
+    bool client_decorations;
 } wui_tk_yasl_open_spec;
 
 typedef struct wui_tk_yasl_drag_target {
@@ -572,11 +575,12 @@ WUI_TK_EXPORT void wui_tk_yasl_window_set_titlebar_style(
  * w is NULL. */
 WUI_TK_EXPORT wui_tk_yasl_titlebar_style wui_tk_yasl_window_titlebar_style(
     const wui_tk_yasl_window *w);
-/* Stores a copy of the count rectangles in areas as the titlebar areas of w and
- * applies the rectangles divided by the scale of w to the main surface of w
- * when w has a main surface. Returns false for invalid arguments, on allocation
- * failure, when YASL rejects the areas, or when changed areas are stored for w
- * without a main surface. */
+/* Copies count draggable title bar rectangles in device pixels. On a mounted
+ * client-decorated Linux window, a nonempty list also enables double-click
+ * maximize and edge resizing. Pass count 0 to disable these gestures. Other
+ * windows forward the areas in logical units to YASL. Returns false for invalid
+ * arguments, allocation failure, rejected areas, or changed areas without a
+ * main surface. */
 WUI_TK_EXPORT bool wui_tk_yasl_window_set_titlebar_areas(
     wui_tk_yasl_window *w,
     const wui_tk_rect2i *areas,

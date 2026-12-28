@@ -72,8 +72,10 @@ static void probe_vulkan(void)
     for (size_t i = 0; i < sizeof(names) / sizeof(names[0]) && !handle; i++)
         handle = dlopen(names[i], RTLD_LAZY | RTLD_LOCAL);
     if (!handle) return;
-    PFN_vkGetInstanceProcAddr get_proc =
-        (PFN_vkGetInstanceProcAddr)dlsym(handle, "vkGetInstanceProcAddr");
+    PFN_vkGetInstanceProcAddr get_proc = NULL;
+    void *symbol = dlsym(handle, "vkGetInstanceProcAddr");
+    _Static_assert(sizeof(symbol) == sizeof(get_proc), "POSIX function pointer size");
+    if (symbol) memcpy(&get_proc, &symbol, sizeof(get_proc));
     PFN_vkEnumerateInstanceExtensionProperties enumerate = get_proc
         ? (PFN_vkEnumerateInstanceExtensionProperties)
               get_proc(VK_NULL_HANDLE, "vkEnumerateInstanceExtensionProperties")

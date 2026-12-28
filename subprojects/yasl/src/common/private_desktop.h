@@ -16,7 +16,7 @@ extern "C" {
 #endif
 
 /** Appearance preference flags returned by yasl_private_display_appearance(). */
-enum yasl_private_appearance : uint32_t {
+enum yasl_private_appearance {
     YASL_PRIVATE_APPEARANCE_DARK          = 1 << 0, /**< The user prefers dark colors. */
     YASL_PRIVATE_APPEARANCE_LIGHT         = 1 << 1, /**< The user prefers light colors. */
     YASL_PRIVATE_APPEARANCE_HIGH_CONTRAST = 1 << 2, /**< The user asks for higher contrast. */

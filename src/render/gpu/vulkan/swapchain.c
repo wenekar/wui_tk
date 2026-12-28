@@ -933,12 +933,13 @@ bool wui_tk_vk_target_ensure_swapchain(wui_tk_gpu_target *target, uint32_t req_w
     }
 
     VkCompositeAlphaFlagBitsKHR alpha_flag = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
-    if ((caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR) == 0u) {
-        if ((caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR) != 0u) {
-            alpha_flag = VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR;
-        } else if ((caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR) != 0u) {
-            alpha_flag = VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
-        }
+    bool opaque = (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR) != 0u;
+    if ((target->transparent || !opaque) &&
+        (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR)) {
+        alpha_flag = VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR;
+    } else if (!opaque) {
+        alpha_flag = (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR)
+            ? VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR : VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR;
     }
 
     bool capture_supported = (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0u;
@@ -1187,6 +1188,7 @@ wui_tk_gpu_target *wui_tk_gpu_target_create(
     target->surface = surf;
     target->owns_surface = desc->owns_vk_surface;
     target->allow_tearing = desc->allow_tearing;
+    target->transparent = desc->transparent;
     target->present_hook = desc->present;
     target->req_width = desc->width;
     target->req_height = desc->height;

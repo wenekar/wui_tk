@@ -1539,7 +1539,7 @@ static bool resolve_gpu_images(
             handle = ctx->image_resolve_fn(ctx->image_resolve_user, handle);
         }
         uint32_t idx = wui_tk_slot_pool_lookup(
-            &ctx->image_pool, wui_tk_slot_handle_from_image(handle));
+            &ctx->image_pool, handle);
         if (idx == 0u || idx >= ctx->image_slots_cap ||
             !ctx->image_slots[idx].live || ctx->image_slots[idx].view == VK_NULL_HANDLE) {
             g->resolved_gpu_sets[k] = g->fallback_white_set;

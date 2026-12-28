@@ -83,10 +83,10 @@ static bool write_fake_notify_send(const char *path) {
 }
 
 static bool wait_for_file(const char *path, uint64_t timeout_ms) {
-    uint64_t deadline = wui_tk_time_now_ms() + timeout_ms;
+    uint64_t deadline = wui_tk_time_now_ns() + WUI_TK_MS_TO_NS(timeout_ms);
     struct stat st;
     while (stat(path, &st) != 0) {
-        if (wui_tk_time_now_ms() >= deadline) {
+        if (wui_tk_time_now_ns() >= deadline) {
             return false;
         }
         struct timespec ts = { .tv_sec = 0, .tv_nsec = 5000000L };

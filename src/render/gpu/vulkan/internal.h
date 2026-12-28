@@ -32,7 +32,7 @@ typedef pthread_t wui_tk_vk_thread;
 #include <vulkan/vulkan.h>
 
 #include "wui_tk/gpu.h"
-#include "wui_tk/handle.h"
+#include "base/spi/handle.h"
 
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -459,6 +459,7 @@ struct wui_tk_gpu_target {
     wui_tk_gpu_context *ctx;
     VkSurfaceKHR surface;
     bool owns_surface;
+    bool transparent;
     bool allow_tearing;
     bool needs_rebuild;
     bool surface_lost;

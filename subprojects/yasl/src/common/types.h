@@ -114,7 +114,7 @@ static inline int yasl_private_scale_to_logical(int device, uint32_t scale_120)
 
 /* Capabilities */
 /** Optional backend/server features, returned as a bitmask by yasl_private_display_caps(). */
-enum yasl_private_display_cap : uint32_t {
+enum yasl_private_display_cap {
     YASL_PRIVATE_CAP_POPUPS            = 1 << 0, /**< Popup creation and placement. */
     YASL_PRIVATE_CAP_DRAG              = 1 << 1, /**< Surface-drag source and target support. */
     YASL_PRIVATE_CAP_DRAG_CARRY        = 1 << 2, /**< Carry a toplevel during a drag. */
@@ -132,13 +132,13 @@ enum yasl_private_display_cap : uint32_t {
 };
 
 /** Independent selections. An unsupported selection never aliases the clipboard. */
-enum yasl_private_selection : uint8_t {
+enum yasl_private_selection {
     YASL_PRIVATE_CLIPBOARD, /**< Explicit copy/paste selection. */
     YASL_PRIVATE_PRIMARY, /**< Independent primary selection, if supported. */
 };
 
 /** Reported surface state flags; absent flags may also mean unsupported state. */
-enum yasl_private_surface_state : uint32_t {
+enum yasl_private_surface_state {
     YASL_PRIVATE_STATE_FULLSCREEN = 1 << 0, /**< Fullscreen. */
     YASL_PRIVATE_STATE_MAXIMIZED  = 1 << 1, /**< Maximized. */
     YASL_PRIVATE_STATE_ACTIVATED  = 1 << 2, /**< Active window. */
@@ -283,7 +283,7 @@ enum yasl_private_key_action {
 };
 
 /** Modifier bitmask. SUPER is Command on macOS. */
-enum yasl_private_mod : uint32_t {
+enum yasl_private_mod {
     YASL_PRIVATE_MOD_SHIFT = 1 << 0, /**< Shift modifier. */
     YASL_PRIVATE_MOD_ALT   = 1 << 1, /**< Alt/Option modifier. */
     YASL_PRIVATE_MOD_CTRL  = 1 << 2, /**< Control modifier. */

@@ -1082,7 +1082,8 @@ wui_tk_yasl_window *wui_tk_yasl_window_open(
         /* Vsync is on unless the configuration asks for tearing. The platform
          * permits unpaced presentation only when this is set. */
         .tearing = config->tearing,
-        .titlebar_overlay = spec ? spec->titlebar_overlay : false,
+        .titlebar_overlay = spec && spec->titlebar_overlay,
+        .undecorated = spec && spec->client_decorations,
     };
     w->surface = window_surface_create(&options);
     w->unpaced = config->tearing;
@@ -1119,6 +1120,7 @@ wui_tk_yasl_window *wui_tk_yasl_window_open(
     struct yasl_surface_info info = yasl_surface_get_info(w->surface);
     w->scale_120 = wui_tk_yasl_scale_120_of(info.scale);
     w->titlebar = wui_tk_yasl_titlebar_of(&info);
+    w->chrome_state = info.state;
 
     w->suspended = (info.state & YASL_STATE_SUSPENDED) != 0;
     w->focused = (info.state & YASL_STATE_ACTIVATED) != 0;
@@ -1182,6 +1184,11 @@ void wui_tk_yasl_apply_geometry(
      * without a layout of its own: wui_tk_yasl_ui_configure lays out once for
      * all three, after it builds the fonts for the new scale. */
     bool retitled = store_titlebar(w, wui_tk_yasl_titlebar_of(info));
+    /* A compositor can change decorations without changing the viewport. */
+    unsigned changed = w->chrome_state ^ info->state;
+    w->chrome_state = info->state;
+    retitled |= (changed & (YASL_STATE_CSD | YASL_STATE_FULLSCREEN |
+                            YASL_STATE_MAXIMIZED | YASL_STATE_TILED)) != 0u;
     if (wui_tk_yasl_window_mounted(w)) {
         wui_tk_yasl_ui_configure(w, g, retitled);
     } else {
@@ -1275,6 +1282,9 @@ bool wui_tk_yasl_window_set_titlebar_areas(
     w->titlebar_area_count = count;
     if (!w->surface) {
         return false;
+    }
+    if (w->chrome_state & YASL_STATE_CSD) {
+        return true;
     }
     double scale = wui_tk_yasl_window_scale(w);
     struct yasl_rect *logical = count ? malloc((size_t)count * sizeof(*logical)) : NULL;

@@ -4,8 +4,10 @@
 #include "wui_tk/css.h"
 #include "wui_tk/look.h"
 #include "wui_tk/str.h"
+#include "../common/temp_path.h"
 
 #include <assert.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -26,11 +28,10 @@ static void write_file_str(const char *path, const char *text) {
 }
 
 static void catalog_load_preview_commit_and_rescan_test(void) {
-    char dir_tmpl[] = "/tmp/wui_tk_look_cat_XXXXXX";
-    char *dir = mkdtemp(dir_tmpl);
-    assert(dir != NULL);
+    char dir[PATH_MAX];
+    assert(wui_tk_test_temp_dir(dir, sizeof(dir), "wui_tk_look_cat_XXXXXX"));
 
-    char css_a[512], theme_a[512], css_b[512], theme_b[512];
+    char css_a[PATH_MAX + 32], theme_a[PATH_MAX + 32], css_b[PATH_MAX + 32], theme_b[PATH_MAX + 32];
     snprintf(css_a, sizeof(css_a), "%s/ocean.css", dir);
     snprintf(theme_a, sizeof(theme_a), "%s/ocean.theme", dir);
     snprintf(css_b, sizeof(css_b), "%s/sand.css", dir);

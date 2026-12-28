@@ -406,11 +406,11 @@ static void links_and_lifetime_test(void) {
     f.take_action = true;
     assert(key(&f, WUI_TK_UI_KEY_CHAR, ' ', 0));
     assert(f.actions == 3 && f.opens == 2);
-    wui_tk_label_set_disabled(&f.label, true);
+    wui_tk_widget_set_disabled(wui_tk_label_widget(&f.label), true);
     assert(!pointer(&f, WUI_TK_POINTER_PRESS, pos, 0, 1000));
     pointer(&f, WUI_TK_POINTER_MOTION, pos, 0, 1001);
     assert(wui_tk_surface_cursor(&f.surface) == WUI_TK_CURSOR_ARROW);
-    wui_tk_label_set_disabled(&f.label, false);
+    wui_tk_widget_set_disabled(wui_tk_label_widget(&f.label), false);
     wui_tk_label_set_selectable(&f.label, true);
     assert(pointer(&f, WUI_TK_POINTER_PRESS, pos, 0, 2000));
     assert(pointer(&f, WUI_TK_POINTER_MOTION, wui_tk_vec2i_make(64, 8), 0, 2001));
@@ -487,7 +487,7 @@ static void link_hover_and_focus_styles_test(void) {
     build(&f);
     assert(rect_count(&f, 0xFFFF0000u, 0) == 4);
 
-    wui_tk_label_set_disabled(&f.label, true);
+    wui_tk_widget_set_disabled(wui_tk_label_widget(&f.label), true);
     build(&f);
     assert(rect_count(&f, 0xFFFF0000u, 0) == 0);
     destroy(&f);

@@ -783,6 +783,21 @@ int yasl_surface_set_text_input(yasl_surface *s, const struct yasl_text_input *i
 }
 
 /* Window management */
+int yasl_surface_begin_move_resize(yasl_surface *s, unsigned edges)
+{
+    if (!yasl_public_connected(s))
+        return -errno;
+    if ((edges & ~(unsigned)(YASL_EDGE_TOP | YASL_EDGE_BOTTOM | YASL_EDGE_LEFT | YASL_EDGE_RIGHT)) ||
+        (edges & (YASL_EDGE_TOP | YASL_EDGE_BOTTOM)) == (YASL_EDGE_TOP | YASL_EDGE_BOTTOM) ||
+        (edges & (YASL_EDGE_LEFT | YASL_EDGE_RIGHT)) == (YASL_EDGE_LEFT | YASL_EDGE_RIGHT))
+        return yasl_public_error(EINVAL);
+    if (s->popup)
+        return yasl_public_error(EINVAL);
+    const struct yasl_backend_ops *ops = s->display->ops;
+    if (!ops->surface_start_interactive_move_resize)
+        return yasl_public_error(ENOTSUP);
+    return STATUS(ops->surface_start_interactive_move_resize(s, edges));
+}
 int yasl_surface_set_titlebar_style(yasl_surface *s, enum yasl_titlebar_style style)
 {
     if (!yasl_public_surface(s, false))
@@ -1408,14 +1423,19 @@ int yasl_gl_make_current(yasl_surface *s)
 }
 yasl_gl_proc yasl_gl_get_proc_address(const char *name)
 {
+    int error = 0;
     if (!display)
-        return yasl_public_fail(ENODEV), NULL;
-    if (!name || !*name)
-        return yasl_public_fail(EINVAL), NULL;
-    if (atomic_load(&display->offline))
-        return yasl_public_fail(ENOTCONN), NULL;
-    if (!display->ops->gl_get_proc_address)
-        return yasl_public_fail(ENOTSUP), NULL;
+        error = ENODEV;
+    else if (!name || !*name)
+        error = EINVAL;
+    else if (atomic_load(&display->offline))
+        error = ENOTCONN;
+    else if (!display->ops->gl_get_proc_address)
+        error = ENOTSUP;
+    if (error) {
+        yasl_public_fail(error);
+        return NULL;
+    }
     yasl_gl_proc p = display->ops->gl_get_proc_address(display, name);
     if (!p)
         yasl_public_fail(ENOENT);

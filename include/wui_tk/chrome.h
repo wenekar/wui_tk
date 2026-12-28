@@ -3,7 +3,6 @@
 #ifndef WUI_TK_CHROME_H
 #define WUI_TK_CHROME_H
 
-#include "wui_tk/str.h"
 #include "wui_tk/types.h"
 
 #ifdef __cplusplus
@@ -62,20 +61,6 @@ typedef struct wui_tk_window_decoration_layout {
     float width;
 } wui_tk_window_decoration_layout;
 
-/* Desktop environment variables and toolkit configuration specs used for Linux chrome detection. */
-typedef struct wui_tk_platform_decoration_env {
-    wui_tk_str xdg_current_desktop;
-    wui_tk_str xdg_session_desktop;
-    wui_tk_str desktop_session;
-    wui_tk_str kde_full_session;
-    wui_tk_str qt_platform_theme;
-    wui_tk_str qt_style_override;
-    wui_tk_str gtk_theme;
-    wui_tk_str gtk_decoration_layout;
-    wui_tk_str kwin_buttons_on_left;
-    wui_tk_str kwin_buttons_on_right;
-} wui_tk_platform_decoration_env;
-
 /* Geometry and interactive exclusion rectangles passed to wui_tk_chrome_compute_hit_area(). */
 typedef struct wui_tk_window_hit_test_input {
     float width;
@@ -91,15 +76,8 @@ typedef struct wui_tk_window_hit_test_input {
 /* Returns the compile-time host OS platform identifier. */
 WUI_TK_EXPORT wui_tk_host_platform wui_tk_chrome_current_platform(void);
 
-/* Returns a human-readable static string name for style ("Windows", "macOS", "GTK", or "Qt"). */
-WUI_TK_EXPORT const char *wui_tk_chrome_decoration_style_name(wui_tk_window_decoration_style style);
-
-/* Resolves button style, side, and completed 3-button order from platform and optional env overrides. */
-WUI_TK_EXPORT wui_tk_window_decoration_layout wui_tk_chrome_resolve_layout(
-    wui_tk_host_platform platform,
-    const wui_tk_platform_decoration_env *env);
-
-/* Detects desktop environment variables and GTK/KWin user configuration files at runtime. */
+/* Returns the native button style, side, order, and logical width. On Linux, reads
+ * the desktop environment and GTK or KWin settings, using defaults for missing values. */
 WUI_TK_EXPORT wui_tk_window_decoration_layout wui_tk_chrome_detect_layout(void);
 
 /* Classifies window coordinates (x, y) into normal client area, draggable title bar, or resize edge/corner. */

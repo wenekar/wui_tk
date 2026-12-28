@@ -47,7 +47,7 @@ static void test_slice_conversions(void) {
     assert(roundtrip.size() == 4u && roundtrip[2] == 3u);
 }
 
-static void test_raii_arena_and_pool(void) {
+static void test_raii_arena(void) {
     wui_tk::Arena arena(4096u);
     int *values = arena.alloc_array<int>(4u);
     assert(values != nullptr);
@@ -59,13 +59,6 @@ static void test_raii_arena_and_pool(void) {
 
     wui_tk::Arena moved = std::move(arena);
     assert(moved.raw()->current != nullptr);
-
-    wui_tk::SlotPool pool(8u);
-    const wui_tk_slot_handle h = pool.alloc();
-    assert(pool.is_valid(h));
-    assert(pool.count() == 1u);
-    assert(pool.free(h));
-    assert(!pool.is_valid(h));
 }
 
 static void test_scene_slice_and_c_umbrella(void) {
@@ -216,8 +209,8 @@ static void test_v002_cxx_bindings(void) {
     assert(wui_tk::audit::scene_lint(ui_scene.raw(), lint) == WUI_TK_OK);
     assert(wui_tk::audit::scene_lint(ui_scene.raw(), lint, moved_fonts.raw(), nullptr) == WUI_TK_OK);
 
-    const auto win_layout = wui_tk::chrome::resolve_layout(WUI_TK_PLATFORM_WINDOWS);
-    assert(win_layout.style == WUI_TK_DECOR_WINDOWS);
+    const auto layout = wui_tk::chrome::detect_layout();
+    assert(layout.width > 0.0f && layout.order[0] != layout.order[1]);
 
     wui_tk::Script script;
     assert(script.parse("mark-log\nclick-target apply_btn 1\nexpect-log clicked 1\nquit\n") == WUI_TK_OK);
@@ -332,7 +325,7 @@ int main(void) {
     test_busy_surface_release(true);
 #endif
     test_slice_conversions();
-    test_raii_arena_and_pool();
+    test_raii_arena();
     test_scene_slice_and_c_umbrella();
     test_v002_cxx_bindings();
     wui_tk_ui_shutdown();

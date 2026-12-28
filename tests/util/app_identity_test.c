@@ -6,6 +6,7 @@
 #endif
 
 #include "wui_tk/platform.h"
+#include "../common/temp_path.h"
 
 #include <assert.h>
 #include <limits.h>
@@ -37,14 +38,14 @@ static void copy_self(const char *dest) {
 }
 
 static void test_data_dir_follows_the_executable(void) {
-    char base[] = "/tmp/wui-tk-app-identity-data-XXXXXX";
-    assert(mkdtemp(base));
-    char bin[PATH_MAX], share[PATH_MAX], app[PATH_MAX + 64];
+    char base[PATH_MAX];
+    assert(wui_tk_test_temp_dir(base, sizeof(base), "wui-tk-app-identity-data-XXXXXX"));
+    char bin[PATH_MAX + 32], share[PATH_MAX + 32], app[PATH_MAX + 64];
     snprintf(bin, sizeof(bin), "%s/bin", base);
     snprintf(share, sizeof(share), "%s/share/demo", base);
     assert(snprintf(app, sizeof(app), "%s/app-identity-test", bin) < (int)sizeof(app));
     assert(mkdir(bin, 0700) == 0);
-    char share_root[PATH_MAX];
+    char share_root[PATH_MAX + 32];
     snprintf(share_root, sizeof(share_root), "%s/share", base);
     assert(mkdir(share_root, 0700) == 0);
     assert(mkdir(share, 0700) == 0);
@@ -82,9 +83,9 @@ int main(void) {
         return 0;
     }
 #endif
-    char base[] = "/tmp/wui-tk-app-identity-test-XXXXXX";
-    assert(mkdtemp(base));
-    char config_home[PATH_MAX], cache_home[PATH_MAX];
+    char base[PATH_MAX];
+    assert(wui_tk_test_temp_dir(base, sizeof(base), "wui-tk-app-identity-test-XXXXXX"));
+    char config_home[PATH_MAX + 32], cache_home[PATH_MAX + 32];
     snprintf(config_home, sizeof(config_home), "%s/config", base);
     snprintf(cache_home, sizeof(cache_home), "%s/cache", base);
     assert(setenv("XDG_CONFIG_HOME", config_home, 1) == 0);

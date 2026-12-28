@@ -176,9 +176,9 @@ static void live_actions_and_modal_scope(void) {
         .action = WUI_TK_ACCESSIBILITY_ACTION_INVOKE,
     };
     assert(wui_tk_accessibility_dispatch_action(root_widget, &request));
-    wui_tk_button_set_disabled(&outside, true);
+    wui_tk_widget_set_disabled(wui_tk_button_widget(&outside), true);
     assert(!wui_tk_accessibility_dispatch_action(root_widget, &request));
-    wui_tk_button_set_disabled(&outside, false);
+    wui_tk_widget_set_disabled(wui_tk_button_widget(&outside), false);
     wui_tk_widget_set_modal(dialog_widget, true);
     assert(!wui_tk_accessibility_dispatch_action(root_widget, &request));
     request.node_id = wui_tk_widget_accessibility_id(inside_widget);

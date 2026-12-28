@@ -23,6 +23,34 @@ static const wui_tk_css_scale_ctx *button_scale_ctx(const wui_tk_button *button)
     return &button->widget.style_scale;
 }
 
+/* Detaches the automatic tooltip when a caller replaced or cleared it. */
+static void button_release_external_tooltip(wui_tk_button *button) {
+    if (!button->state.auto_tooltip) {
+        return;
+    }
+    const char *tip = wui_tk_widget_tooltip(&button->widget);
+    if (!tip || strcmp(tip, wui_tk_button_text(button)) != 0) {
+        button->state.auto_tooltip = false;
+    }
+}
+
+/* Reconciles the automatic tooltip with the text and centered icon of button. When the
+ * button owns its tooltip, the tooltip follows the text; a tooltip the caller set is kept. */
+static void button_sync_tooltip(wui_tk_button *button) {
+    const char *text = wui_tk_button_text(button);
+    if (button->state.icon == WUI_TK_SVG_NONE || !text[0]) {
+        if (button->state.auto_tooltip) {
+            (void)wui_tk_widget_set_tooltip(&button->widget, NULL);
+            button->state.auto_tooltip = false;
+        }
+        return;
+    }
+    if (button->state.auto_tooltip || !wui_tk_widget_tooltip(&button->widget)) {
+        button->state.auto_tooltip =
+            wui_tk_widget_set_tooltip(&button->widget, text) == WUI_TK_OK;
+    }
+}
+
 /* Writes the width of the trailing icon and its distance from the text, or 0 for a button
  * without one. */
 static int32_t trailing_icon_width(
@@ -47,13 +75,18 @@ static wui_tk_vec2i button_measure(
     wui_tk_insets2i pad = wui_tk_css_ctx_insets(ctx, widget->style.padding, 0);
     wui_tk_vec2i extent = wui_tk_insets2i_extent(pad);
     wui_tk_vec2i border = wui_tk_insets2i_extent(wui_tk_widget_border_insets(widget));
-    const char *text = wui_tk_button_text(button);
-    int32_t icon_gap = 0;
-    int32_t icon_w = trailing_icon_width(button, &font, &icon_gap);
+    int32_t content_w = 0;
+    if (button->state.icon != WUI_TK_SVG_NONE) {
+        content_w = wui_tk_svg_icon_width(button->state.icon, font.line_h);
+    } else {
+        const char *text = wui_tk_button_text(button);
+        int32_t icon_gap = 0;
+        int32_t icon_w = trailing_icon_width(button, &font, &icon_gap);
+        content_w = wui_tk_sat_i32((int64_t)wui_tk_ui_text_width(&font, wui_tk_cstr(text)) +
+                                   icon_gap + icon_w);
+    }
     wui_tk_vec2i natural = wui_tk_vec2i_make(
-        wui_tk_sat_i32((int64_t)wui_tk_ui_text_width(&font, wui_tk_cstr(text)) +
-                       icon_gap + icon_w +
-                       extent.x + border.x),
+        wui_tk_sat_i32((int64_t)content_w + extent.x + border.x),
         wui_tk_sat_i32((int64_t)font.line_h + extent.y + border.y));
     return wui_tk_constraints_clamp(constraints, natural);
 }
@@ -80,14 +113,21 @@ static void button_paint(const wui_tk_widget *widget, wui_tk_paint_context *pain
         wui_tk_paint_rect_stroke(paint, bounds, wui_tk_widget_hairline_width(widget), fg);
     }
 
-    const char *text = wui_tk_button_text(button);
-    if ((!text[0] && !button->state.trailing_icon) || wui_tk_rect2i_is_empty(fill)) {
+    if (wui_tk_rect2i_is_empty(fill)) {
         return;
     }
     wui_tk_ui_font font;
     wui_tk_widget_font(widget, NULL, 0u, &font);
     wui_tk_insets2i pad = wui_tk_css_ctx_insets(ctx, widget->style.padding, 0);
     wui_tk_rect2i content = wui_tk_rect2i_apply_insets(fill, pad);
+    if (button->state.icon != WUI_TK_SVG_NONE) {
+        wui_tk_svg_icon_draw(paint->scene, button->state.icon, content, font.line_h, fg);
+        return;
+    }
+    const char *text = wui_tk_button_text(button);
+    if (!text[0] && !button->state.trailing_icon) {
+        return;
+    }
     int32_t icon_gap = 0;
     int32_t icon_w = trailing_icon_width(button, &font, &icon_gap);
     if (icon_w > 0) {
@@ -358,7 +398,9 @@ wui_tk_status wui_tk_button_set_text(wui_tk_button *button, const char *text) {
     if (copy) {
         memcpy(copy, text, len + 1u);
     }
+    button_release_external_tooltip(button);
     wui_tk_button_take_text(button, copy);
+    button_sync_tooltip(button);
     return WUI_TK_OK;
 }
 
@@ -374,14 +416,24 @@ void wui_tk_button_set_action_id(wui_tk_button *button, int32_t id) {
     button->state.action_id = id;
 }
 
-void wui_tk_button_set_disabled(wui_tk_button *button, bool disabled) {
-    wui_tk_widget_set_disabled(wui_tk_button_widget(button), disabled);
-}
-
-bool wui_tk_button_is_disabled(const wui_tk_button *button) {
-    return button && wui_tk_widget_is_disabled(&button->widget);
-}
-
 bool wui_tk_button_is_pressed(const wui_tk_button *button) {
     return button && (button->state.flags & BUTTON_PRESSED) != 0u;
+}
+
+void wui_tk_button_set_icon(wui_tk_button *button, wui_tk_svg_icon_id icon) {
+    if (!button || button->widget.impl.destroyed) {
+        return;
+    }
+    button_ensure_init(button);
+    if (icon <= WUI_TK_SVG_NONE || icon >= WUI_TK_SVG_COUNT) {
+        icon = WUI_TK_SVG_NONE;
+    }
+    if (button->state.icon == icon) {
+        return;
+    }
+    button_release_external_tooltip(button);
+    button->state.icon = icon;
+    button_sync_tooltip(button);
+    wui_tk_widget_invalidate_flags(
+        &button->widget, WUI_TK_WIDGET_INVALIDATE_MEASURE | WUI_TK_WIDGET_INVALIDATE_PAINT);
 }

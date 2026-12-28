@@ -37,7 +37,3 @@ uint64_t wui_tk_time_now_ns(void) {
     return 0u;
 #endif
 }
-
-uint32_t wui_tk_time_now_ms(void) {
-    return (uint32_t)(wui_tk_time_now_ns() / UINT64_C(1000000));
-}

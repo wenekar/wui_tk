@@ -1,6 +1,6 @@
 /* Pure C window decoration resolution and border/title-bar hit testing. */
 
-#include "wui_tk/chrome.h"
+#include "chrome_internal.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -382,16 +382,6 @@ wui_tk_host_platform wui_tk_chrome_current_platform(void) {
 #else
     return WUI_TK_PLATFORM_LINUX;
 #endif
-}
-
-const char *wui_tk_chrome_decoration_style_name(wui_tk_window_decoration_style style) {
-    switch (style) {
-    case WUI_TK_DECOR_WINDOWS: return "Windows";
-    case WUI_TK_DECOR_MACOS: return "macOS";
-    case WUI_TK_DECOR_GTK: return "GTK";
-    case WUI_TK_DECOR_QT: return "Qt";
-    default: return "Windows";
-    }
 }
 
 wui_tk_window_decoration_layout wui_tk_chrome_resolve_layout(

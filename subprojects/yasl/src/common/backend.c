@@ -382,7 +382,7 @@ static void surface_clear_timers(struct yasl_surface *s)
 yasl_private_timer_id yasl_private_surface_add_timer(struct yasl_surface *s, uint64_t interval_ns,
                                      yasl_private_timer_cb cb, void *ud)
 {
-    if (!s || !s->display || !s->display->loop || !cb || interval_ns == 0)
+    if (!s || !s->display || !s->display->loop || !cb)
         return 0;
 
     yasl_private_timer_id id = yasl_loop_add_timer(s->display->loop, interval_ns, cb, ud);

@@ -657,14 +657,6 @@ bool wui_tk_toggle_is_checked(const wui_tk_toggle *toggle) {
     return toggle && toggle->state.checked;
 }
 
-void wui_tk_toggle_set_disabled(wui_tk_toggle *toggle, bool disabled) {
-    wui_tk_widget_set_disabled(wui_tk_toggle_widget(toggle), disabled);
-}
-
-bool wui_tk_toggle_is_disabled(const wui_tk_toggle *toggle) {
-    return toggle && wui_tk_widget_is_disabled(&toggle->widget);
-}
-
 void wui_tk_toggle_set_action_id(wui_tk_toggle *toggle, int32_t id) {
     if (!toggle) {
         return;

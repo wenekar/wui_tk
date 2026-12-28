@@ -25,9 +25,6 @@
 #include <X11/extensions/XInput2.h>
 #include <X11/extensions/XShm.h>
 #include <X11/extensions/presenttokens.h>
-#if YASL_HAS_VULKAN
-#include <vulkan/vulkan.h>
-#endif
 #include <sys/ipc.h>
 #include <sys/shm.h>
 #if YASL_HAS_XRANDR
@@ -791,6 +788,7 @@ struct x11_display {
     Atom protocols, delete_window, utf8, clipboard, targets, paste_property, incr;
     Atom timestamp, multiple, pair;
     Atom net_name, net_state, fullscreen, maximized_h, maximized_v, motif_hints, hidden;
+    Atom net_moveresize, net_supported;
     Atom net_workarea;
     Atom xdnd_aware, xdnd_enter, xdnd_position, xdnd_status, xdnd_leave, xdnd_drop, xdnd_finished;
     Atom xdnd_selection, xdnd_action_copy, xdnd_type_list;
@@ -1741,6 +1739,38 @@ static unsigned held_button(struct x11_display *d, Window window, int *root_x, i
     for (unsigned b = 1; b <= 5; b++)
         if (mask & (Button1Mask << (b - 1))) return b;
     return 0;
+}
+
+/* Whether the window manager lists want in _NET_SUPPORTED on the root. Reads a
+ * bounded number of chunks so a malformed property cannot loop forever. */
+static bool wm_supports(struct x11_display *d, Atom want)
+{
+    enum { WM_SUPPORTED_CHUNK = 1024, WM_SUPPORTED_PAGES = 4 };
+    if (!d->native || !d->net_supported || !want) return false;
+    Window root = RootWindow(d->native, d->screen);
+    for (int page = 0; page < WM_SUPPORTED_PAGES; page++) {
+        Atom actual;
+        int format;
+        unsigned long count = 0, left = 0;
+        unsigned char *data = NULL;
+        if (XGetWindowProperty(d->native, root, d->net_supported,
+                (long)page * WM_SUPPORTED_CHUNK, WM_SUPPORTED_CHUNK, False, XA_ATOM,
+                &actual, &format, &count, &left, &data) != Success) {
+            if (data) XFree(data);
+            return false;
+        }
+        bool valid = actual == XA_ATOM && format == 32;
+        bool found = false;
+        if (valid && data) {
+            const Atom *atoms = (const Atom *)data;
+            for (unsigned long i = 0; i < count && !found; i++)
+                found = atoms[i] == want;
+        }
+        if (data) XFree(data);
+        if (found) return true;
+        if (!valid || !left || count == 0) return false;
+    }
+    return false;
 }
 
 static uint32_t modifiers(unsigned state)
@@ -2763,6 +2793,36 @@ static bool movable_toplevel(struct yasl_surface *base, struct x11_surface **out
     if (!d->native || !s->window) { errno = ENODEV; return false; }
     *out = s;
     *display = d;
+    return true;
+}
+
+/* Sends _NET_WM_MOVERESIZE with the EWMH direction for a YASL_EDGE_* mask, or
+ * 8 for a move when edges is 0. */
+static bool surface_start_interactive_move_resize(struct yasl_surface *base, unsigned edges)
+{
+    struct x11_surface *s;
+    struct x11_display *d;
+    if (!movable_toplevel(base, &s, &d)) return false;
+    long dir;
+    switch (edges) {
+    case 0:                                  dir = 8; break;
+    case YASL_EDGE_TOP | YASL_EDGE_LEFT:     dir = 0; break;
+    case YASL_EDGE_TOP:                      dir = 1; break;
+    case YASL_EDGE_TOP | YASL_EDGE_RIGHT:    dir = 2; break;
+    case YASL_EDGE_RIGHT:                    dir = 3; break;
+    case YASL_EDGE_BOTTOM | YASL_EDGE_RIGHT: dir = 4; break;
+    case YASL_EDGE_BOTTOM:                   dir = 5; break;
+    case YASL_EDGE_BOTTOM | YASL_EDGE_LEFT:  dir = 6; break;
+    case YASL_EDGE_LEFT:                     dir = 7; break;
+    default: errno = EINVAL; return false;
+    }
+    int rx, ry;
+    unsigned button = held_button(d, s->window, &rx, &ry);
+    if (!button) { errno = ESTALE; return false; }
+    if (!wm_supports(d, d->net_moveresize)) { errno = ENOTSUP; return false; }
+    XUngrabPointer(d->native, CurrentTime);
+    if (!net_message(s, d->net_moveresize, rx, ry, dir, button, 1)) { errno = ENOTSUP; return false; }
+    XFlush(d->native);
     return true;
 }
 
@@ -5366,6 +5426,8 @@ static struct yasl_private_display *display_open(struct yasl_loop *loop,
     ATOM(maximized_h, "_NET_WM_STATE_MAXIMIZED_HORZ");
     ATOM(maximized_v, "_NET_WM_STATE_MAXIMIZED_VERT");
     ATOM(hidden, "_NET_WM_STATE_HIDDEN");
+    ATOM(net_moveresize, "_NET_WM_MOVERESIZE");
+    ATOM(net_supported, "_NET_SUPPORTED");
     ATOM(net_workarea, "_NET_WORKAREA");
     ATOM(xdnd_aware, "XdndAware");
     ATOM(xdnd_enter, "XdndEnter");
@@ -5450,44 +5512,15 @@ static void display_close(struct yasl_private_display *base)
     free(d);
 }
 
-#if YASL_HAS_VULKAN
-/* The loader is not linked here, so load it to read the instance extensions of
- * the installed ICDs. The Xlib WSI needs both surface extensions. */
-static bool vulkan_icd_ready(void)
-{
-    void *lib = dlopen("libvulkan.so.1", RTLD_LAZY | RTLD_LOCAL);
-    if (!lib) return false;
-    PFN_vkEnumerateInstanceExtensionProperties enumerate = NULL;
-    void *symbol = dlsym(lib, "vkEnumerateInstanceExtensionProperties");
-    if (symbol) memcpy(&enumerate, &symbol, sizeof(enumerate));
-    bool surface = false, xlib = false;
-    uint32_t count = 0;
-    if (enumerate && enumerate(NULL, &count, NULL) == VK_SUCCESS && count) {
-        VkExtensionProperties *extensions = calloc(count, sizeof(*extensions));
-        if (extensions) {
-            if (enumerate(NULL, &count, extensions) == VK_SUCCESS)
-                for (uint32_t i = 0; i < count; i++) {
-                    if (!strcmp(extensions[i].extensionName, "VK_KHR_surface")) surface = true;
-                    if (!strcmp(extensions[i].extensionName, "VK_KHR_xlib_surface")) xlib = true;
-                }
-            free(extensions);
-        }
-    }
-    dlclose(lib);
-    return surface && xlib;
-}
-#endif
-
-/* A Vulkan surface needs a driver with the X11 WSI and a server path to show
- * it: DRI3 or MIT-SHM. A missing path reports no feature instead of failing at
- * the first swapchain. The result is cached per display. */
+/* Query the X server here. Only yasl_has_feature() probes the Vulkan loader
+ * and checks for VK_KHR_surface and VK_KHR_xlib_surface. */
 static bool vulkan_ready(struct x11_display *d)
 {
     if (!d->vulkan_probed) {
         d->vulkan_probed = true;
 #if YASL_HAS_VULKAN
         int opcode, event, error;
-        d->vulkan_ready = vulkan_icd_ready() && d->native &&
+        d->vulkan_ready = d->native &&
             (d->has_shm || XQueryExtension(d->native, "DRI3", &opcode, &event, &error));
 #endif
     }
@@ -5990,6 +6023,7 @@ const struct yasl_backend_ops yasl_x11_backend = {
     .surface_set_fullscreen = surface_set_fullscreen,
     .surface_set_maximized = surface_set_maximized,
     .surface_minimize = surface_minimize,
+    .surface_start_interactive_move_resize = surface_start_interactive_move_resize,
     .surface_set_title = set_title,
     .surface_schedule_redraw = schedule_redraw,
     .surface_frame_in_flight = present_in_flight,

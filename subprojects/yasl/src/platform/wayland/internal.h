@@ -564,6 +564,7 @@ bool wayland_surface_set_size(struct yasl_surface *s, struct yasl_private_vector
 bool wayland_surface_set_fullscreen(struct yasl_surface *s, bool enabled);
 bool wayland_surface_set_maximized(struct yasl_surface *s, bool enabled);
 bool wayland_surface_minimize(struct yasl_surface *s);
+bool wayland_surface_start_interactive_move_resize(struct yasl_surface *s, unsigned edges);
 void wayland_surface_set_title(struct yasl_surface *s, const char *title);
 void wayland_surface_schedule_redraw(struct yasl_surface *s);
 bool wayland_surface_frame_in_flight(const struct yasl_surface *s);
@@ -705,6 +706,7 @@ void seat_note_input(struct seat *s, uint32_t serial);
 uint64_t seat_time_ms_to_ns(struct seat *s, uint32_t time_ms);
 uint64_t seat_time_us_to_ns(struct seat *s, uint64_t time_us);
 uint32_t seat_held_press_serial(const struct seat *s);
+struct seat *seat_with_held_press(struct wayland_display *c, struct wayland_surface *surface);
 void seat_clear_press_if_idle(struct seat *s);
 void seat_ensure_text_input(struct seat *s);
 void seat_forget_surface(struct seat *s, struct wayland_surface *w);

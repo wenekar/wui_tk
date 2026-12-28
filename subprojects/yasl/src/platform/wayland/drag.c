@@ -112,19 +112,6 @@ static const struct wl_data_source_listener source_listener = {
     .dnd_drop_performed = source_dropped, .dnd_finished = source_finished, .action = source_action,
 };
 
-/* Find the seat whose held pointer press over the origin root provides the drag serial. */
-static struct seat *drag_seat(struct wayland_display *c, struct wayland_surface *origin)
-{
-    struct wayland_surface *root = surface_root(origin);
-    struct seat *active = c->active_seat ? c->active_seat : c->seats;
-    if (active && seat_held_press_serial(active) && surface_root(active->press_surface) == root)
-        return active;
-    for (struct seat *s = c->seats; s; s = s->next)
-        if (seat_held_press_serial(s) && surface_root(s->press_surface) == root)
-            return s;
-    return NULL;
-}
-
 bool wayland_display_drag_start(struct yasl_private_display *d, struct yasl_surface *origin,
                                 const struct yasl_private_drag_image *image,
                                 const struct yasl_private_drag_listener *l, void *ud)
@@ -133,7 +120,7 @@ bool wayland_display_drag_start(struct yasl_private_display *d, struct yasl_surf
     struct wayland_surface *orig = (struct wayland_surface *)origin;
     if (!c || !orig || orig->conn != c || !l) { errno = EINVAL; return false; }
     if (c->drag.source) { errno = EBUSY; return false; }
-    struct seat *seat = drag_seat(c, orig);
+    struct seat *seat = seat_with_held_press(c, orig);
     if (!seat) { errno = ESTALE; return false; }
     struct wl_data_device *device = clipboard_data_device(seat->clipboard);
     if (!device || wl_data_device_get_version(device) < 3) { errno = ENOTSUP; return false; }

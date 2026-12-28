@@ -246,7 +246,10 @@ typedef struct wui_tk_gpu_target_desc {
     uint32_t flags;
     bool allow_tearing;
     bool owns_vk_surface;
-    uint8_t reserved[2];
+    /* Prefers premultiplied alpha at Vulkan swapchain creation. An opaque
+     * compositor falls back to the default presentation mode. */
+    bool transparent;
+    uint8_t reserved[1];
 } wui_tk_gpu_target_desc;
 
 /* Borrowed native Vulkan or Metal handles for surface integration. */

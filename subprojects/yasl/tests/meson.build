@@ -100,6 +100,7 @@ if has_wayland
     wayland_units = [
         'state', 'clipboard', 'drop', 'keyboard', 'modifiers', 'input',
         'tablet', 'cursor', 'relative_pointer', 'app_input',
+        'move_resize',
         'popup_positioner', 'surface_lifetime', 'timestamp', 'monitors',
         'stage6_protocols', 'presentation', 'gl_swap_concurrency',
     ] + repro_wayland

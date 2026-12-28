@@ -154,10 +154,6 @@ WUI_TK_EXPORT size_t wui_tk_utf8_sanitize(char *dst, size_t cap, wui_tk_str src)
  * Caller owns the returned buffer and must release it with free(). Returns NULL on OOM. */
 WUI_TK_EXPORT char *wui_tk_utf8_sanitize_dup(wui_tk_str src);
 
-/* Computes total terminal cell width of s using wui_tk_unicode_width().
- * Never reads s.data when s.len == 0. */
-WUI_TK_EXPORT int wui_tk_utf8_cell_width(wui_tk_str s);
-
 /* Returns -1 for nonprintable, 0 for zero-width, 1 for narrow, or 2 for wide code points. */
 WUI_TK_EXPORT int wui_tk_unicode_width(uint32_t cp);
 

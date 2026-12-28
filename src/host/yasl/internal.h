@@ -170,6 +170,7 @@ struct wui_tk_yasl_window {
     wui_tk_yasl_pointer pointer;
     uint32_t bg;
     wui_tk_yasl_titlebar titlebar;
+    unsigned chrome_state;
     wui_tk_yasl_titlebar_style titlebar_style;
     /* The yasl refresh callback is drawing: its frame shows together with the
      * change of the native surface that asked for it. */

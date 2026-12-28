@@ -25,6 +25,18 @@ Meson installs `yasl.h` and `keycodes.h` when the `install` option is enabled an
 | `YASL_SURFACE_GL` | OpenGL through EGL on Linux |
 | `YASL_SURFACE_NATIVE` | Vulkan, Metal, or the native handles |
 
+## Moving and resizing a client-decorated window
+
+Set `yasl_surface_options.undecorated` to request a window without a system frame. Check `YASL_STATE_CSD` in `yasl_surface_get_info(surface).state` before drawing controls. On Wayland and X11, call `yasl_surface_begin_move_resize(surface, edges)` synchronously while processing the primary pointer press on a top-level window. The window system performs the interaction. Do not defer the request to a timer or the next frame.
+
+| `edges` | Operation |
+|---|---|
+| `0` | Move the window |
+| One `YASL_EDGE_*` bit | Resize from that edge |
+| Two adjacent edge bits, such as `YASL_EDGE_BOTTOM \| YASL_EDGE_RIGHT` | Resize from the corner |
+
+The call returns zero on success. Invalid edges and popups produce `-EINVAL`. A missing active press can produce `-ESTALE`. An unsupported backend or window manager returns `-ENOTSUP`. On macOS, use the title bar overlay and native controls instead.
+
 ## Platforms and backends
 
 Meson configuration supports Linux and macOS.

@@ -10,6 +10,7 @@
 
 #include "host/yasl/internal.h"
 #include "host/yasl/ui_input_internal.h"
+#include "wui_tk/chrome.h"
 #include "wui_tk/host_yasl_inspector.h"
 #include "wui_tk/input.h"
 
@@ -76,6 +77,54 @@ static wui_tk_edit_command shortcut_edit(wui_tk_command_id action)
     case WUI_TK_COMMAND_SELECT_ALL: return WUI_TK_EDIT_SELECT_ALL;
     default:                        return WUI_TK_EDIT_NONE;
     }
+}
+
+static wui_tk_window_hit_area chrome_hit(wui_tk_yasl_window *w, wui_tk_vec2i pos)
+{
+    if (!w->titlebar_area_count || !(w->chrome_state & YASL_STATE_CSD) ||
+        (w->chrome_state & YASL_STATE_FULLSCREEN) || wui_tk_menu_is_open(w->ui.menu) ||
+        wui_tk_surface_has_modal(&w->ui.screen) || wui_tk_surface_captured(&w->ui.screen)) {
+        return WUI_TK_HIT_NORMAL;
+    }
+    if (!(w->chrome_state & (YASL_STATE_TILED | YASL_STATE_MAXIMIZED))) {
+        wui_tk_vec2i size = wui_tk_surface_viewport(&w->ui.screen);
+        wui_tk_window_hit_test_input input = {
+            .width = (float)size.x, .height = (float)size.y,
+            .resize_border = 4.0f * (float)wui_tk_yasl_window_scale(w),
+        };
+        wui_tk_window_hit_area hit = wui_tk_chrome_compute_hit_area(&input, (float)pos.x, (float)pos.y);
+        if (hit != WUI_TK_HIT_NORMAL) return hit;
+    }
+    for (int i = 0; i < w->titlebar_area_count; ++i) {
+        if (wui_tk_rect2i_contains(w->titlebar_areas[i], pos)) return WUI_TK_HIT_DRAGGABLE;
+    }
+    return WUI_TK_HIT_NORMAL;
+}
+
+static bool chrome_press(wui_tk_yasl_window *w, const wui_tk_input_mouse_event *mouse)
+{
+    if (mouse->popup || mouse->kind != WUI_TK_PTR_PRESS ||
+        mouse->button != WUI_TK_POINTER_BUTTON_PRIMARY || mouse->device != WUI_TK_POINTER_DEVICE_MOUSE) {
+        return false;
+    }
+    wui_tk_window_hit_area hit = chrome_hit(w, mouse->pos);
+    if (hit == WUI_TK_HIT_NORMAL) return false;
+    if (hit == WUI_TK_HIT_DRAGGABLE && mouse->clicks == 2) {
+        return yasl_surface_request(w->surface, (w->chrome_state & YASL_STATE_MAXIMIZED)
+            ? YASL_REQUEST_RESTORE : YASL_REQUEST_MAXIMIZE) == 0;
+    }
+    static const unsigned edges[] = {
+        [WUI_TK_HIT_DRAGGABLE] = 0,
+        [WUI_TK_HIT_RESIZE_TOP_LEFT] = YASL_EDGE_TOP | YASL_EDGE_LEFT,
+        [WUI_TK_HIT_RESIZE_TOP] = YASL_EDGE_TOP,
+        [WUI_TK_HIT_RESIZE_TOP_RIGHT] = YASL_EDGE_TOP | YASL_EDGE_RIGHT,
+        [WUI_TK_HIT_RESIZE_RIGHT] = YASL_EDGE_RIGHT,
+        [WUI_TK_HIT_RESIZE_BOTTOM_RIGHT] = YASL_EDGE_BOTTOM | YASL_EDGE_RIGHT,
+        [WUI_TK_HIT_RESIZE_BOTTOM] = YASL_EDGE_BOTTOM,
+        [WUI_TK_HIT_RESIZE_BOTTOM_LEFT] = YASL_EDGE_BOTTOM | YASL_EDGE_LEFT,
+        [WUI_TK_HIT_RESIZE_LEFT] = YASL_EDGE_LEFT,
+    };
+    return yasl_surface_begin_move_resize(w->surface, edges[hit]) == 0;
 }
 
 static enum wui_tk_yasl_input_result ui_input_dispatch(
@@ -193,6 +242,7 @@ static enum wui_tk_yasl_input_result ui_input_dispatch(
         return WUI_TK_YASL_INPUT_HANDLED;
     }
     case WUI_TK_INPUT_KIND_MOUSE: {
+        if (chrome_press(w, &ev->mouse)) return WUI_TK_YASL_INPUT_HANDLED;
         wui_tk_surface *surf = wui_tk_yasl_ui_surface_at(w, ev->mouse.popup);
         event = wui_tk_ui_event_pointer(
             wui_tk_yasl_ui_pointer_from_input(&ev->mouse), now_ms);
@@ -245,11 +295,19 @@ void wui_tk_yasl_ui_update_cursor(wui_tk_yasl_window *w)
     if (!ui || !surface || !wui_tk_yasl_window_pointer(w).inside) {
         return;
     }
-    yasl_surface_set_cursor(
-        surface,
-        ui->pointer_hidden
-            ? YASL_CURSOR_HIDDEN
-            : cursor_for(wui_tk_surface_cursor(&ui->screen)));
+    enum yasl_cursor cursor = cursor_for(wui_tk_surface_cursor(&ui->screen));
+    switch (chrome_hit(w, w->pointer.pos)) {
+    case WUI_TK_HIT_RESIZE_TOP_LEFT:
+    case WUI_TK_HIT_RESIZE_BOTTOM_RIGHT: cursor = YASL_CURSOR_RESIZE_NWSE; break;
+    case WUI_TK_HIT_RESIZE_TOP_RIGHT:
+    case WUI_TK_HIT_RESIZE_BOTTOM_LEFT: cursor = YASL_CURSOR_RESIZE_NESW; break;
+    case WUI_TK_HIT_RESIZE_TOP:
+    case WUI_TK_HIT_RESIZE_BOTTOM: cursor = YASL_CURSOR_RESIZE_NS; break;
+    case WUI_TK_HIT_RESIZE_LEFT:
+    case WUI_TK_HIT_RESIZE_RIGHT: cursor = YASL_CURSOR_RESIZE_EW; break;
+    default: break;
+    }
+    yasl_surface_set_cursor(surface, ui->pointer_hidden ? YASL_CURSOR_HIDDEN : cursor);
 }
 
 void wui_tk_yasl_ui_hide_pointer(wui_tk_yasl_window *w)

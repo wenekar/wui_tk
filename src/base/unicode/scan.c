@@ -252,34 +252,3 @@ char *wui_tk_utf8_sanitize_dup(wui_tk_str src) {
     (void)wui_tk_utf8_sanitize(dst, cap, src);
     return dst;
 }
-
-int wui_tk_utf8_cell_width(wui_tk_str s) {
-    if (wui_tk_str_is_empty(s)) {
-        return 0;
-    }
-    size_t off = 0;
-    int cells = 0;
-    while (off < s.len) {
-        wui_tk_str rem = wui_tk_str_from(s.data + off, s.len - off);
-        size_t span = wui_tk_utf8_printable_span(rem, 0x7Fu);
-        if (span > 0) {
-            cells += (int)span;
-            off += span;
-            if (off >= s.len) {
-                break;
-            }
-            rem = wui_tk_str_from(s.data + off, s.len - off);
-        }
-        uint32_t cp = 0;
-        int n = wui_tk_utf8_decode_one(rem, &cp);
-        if (n <= 0) {
-            cells += 1;
-            off += 1;
-            continue;
-        }
-        int w = wui_tk_unicode_width(cp);
-        cells += (w < 0) ? 1 : w;
-        off += (size_t)n;
-    }
-    return cells;
-}

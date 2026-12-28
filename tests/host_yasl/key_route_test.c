@@ -1,7 +1,9 @@
 #define _GNU_SOURCE
 #include "../../src/ui/widgets_internal.h"
+#include "../common/temp_path.h"
 
 #include <assert.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -440,8 +442,8 @@ static void public_scope_workflow_test(void)
     assert(wui_tk_keymap_lookup_scoped(wui_tk_yasl_window_keymap(two), &ctrl_k, scope) == id);
 
     /* A reload with a clear line replaces the app bindings only. */
-    char path[] = "/tmp/wui-tk-key-route-XXXXXX";
-    int fd = mkstemp(path);
+    char path[PATH_MAX];
+    int fd = wui_tk_test_temp_file(path, sizeof(path), "wui-tk-key-route-XXXXXX");
     assert(fd >= 0);
     FILE *file = fdopen(fd, "w");
     assert(file);

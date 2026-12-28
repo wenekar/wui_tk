@@ -394,6 +394,24 @@ bool wayland_surface_minimize(struct yasl_surface *s)
     return true;
 }
 
+_Static_assert(YASL_EDGE_TOP == 1 && YASL_EDGE_BOTTOM == 2 &&
+               YASL_EDGE_LEFT == 4 && YASL_EDGE_RIGHT == 8,
+               "xdg_toplevel.resize uses the YASL_EDGE_* bit values");
+
+bool wayland_surface_start_interactive_move_resize(struct yasl_surface *s, unsigned edges)
+{
+    struct wayland_surface *w = toplevel_ready(s);
+    if (!w) return false;
+    struct seat *seat = seat_with_held_press(w->conn, w);
+    if (!seat) { errno = ESTALE; return false; }
+    uint32_t serial = seat_held_press_serial(seat);
+    if (!edges)
+        xdg_toplevel_move(w->toplevel, seat->proxy, serial);
+    else
+        xdg_toplevel_resize(w->toplevel, seat->proxy, serial, (uint32_t)edges);
+    return true;
+}
+
 /* Wayland wire messages are limited to 4,096 bytes (WL_MAX_MESSAGE_SIZE);
  * xdg_toplevel.set_title uses an 8-byte header, a 4-byte string length, and
  * a trailing NUL byte, leaving 4,083 payload bytes. */

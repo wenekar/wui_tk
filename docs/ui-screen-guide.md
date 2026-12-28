@@ -130,6 +130,19 @@ The view registers a destroy observer on every widget it owns. If external code 
 
 When `wui_tk_view_mount()` or `wui_tk_view_update()` fails with a non-NULL `out_diag`, the diagnostic records an error code (`wui_tk_view_error`), a detail slice (`detail`), and, when applicable, a borrowed `node` pointer into the input descriptor tree. Read `diagnostic.node` before the descriptor tree leaves scope, and call `wui_tk_view_error_message()` for a static description of the error code. A `WUI_TK_NODE_DROPDOWN` opens its popup on the surface overlay layer so the popup can extend outside scrollviews. `wui_tk_view_root()` returns the root `wui_tk_widget` of the mounted view.
 
+## Client-side window decorations
+
+The YASL host does not draw a title bar for you. On Linux, set `wui_tk_yasl_open_spec.client_decorations` to request a window without a system frame. Read `yasl_surface_get_info(wui_tk_yasl_window_surface(window)).state` after configuration and when the window state changes. The compositor can select a different mode from the request.
+
+| State or operation | Application responsibility |
+|---|---|
+| `YASL_STATE_CSD` | Draw the controls. `wui_tk_chrome_detect_layout()` reports the platform style, side, and button order. Hide duplicate controls when the system supplies a frame. |
+| Draggable title area | After layout, pass the noninteractive title rectangles in device pixels to `wui_tk_yasl_window_set_titlebar_areas()`. Exclude buttons, menus, and inputs. A count of zero disables these gestures. |
+| Mounted Linux window with client decorations | With an area registered, the host starts a system move on a primary mouse press in the title, toggles maximize on a double-click, and handles resize edges and cursors. Menus, modals, and pointer capture take precedence. |
+| Maximized, tiled, or fullscreen | Use square corners. The host disables edge resizing. Hide client window controls in fullscreen mode. |
+| Floating Wayland window | For rounded corners, leave the host background transparent and clip content to the rounded root. Vulkan requests premultiplied alpha when the surface supports it. |
+| macOS title bar overlay | Set `titlebar_overlay` instead and reserve the native controls' bounds from `wui_tk_yasl_window_titlebar()`. Do not paint duplicate buttons. |
+
 ## Actions and state
 
 The source widget's generic action handler runs first. If the handler is absent or returns `false`, the source's matching typed callback consumes the action. If neither consumes it, the action bubbles to generic ancestor handlers until a handler returns `true`. Each `wui_tk_action` carries a kind, an integer `id`, an item `index`, an extra `arg`, a `pos` coordinate, and a `WUI_TK_UI_MOD_*` `modifiers` mask, with each widget populating the fields relevant to its action; see [Actions](ui-library-state.md#actions) for the action kinds.
@@ -139,6 +152,20 @@ An enabled `wui_tk_input` emits `WUI_TK_ACTION_CHANGE` for user and accessibilit
 `wui_tk_input_set_text()` loads a value without emitting a change action: unchanged normalized text preserves the caret, selection, undo history, and pending commit, while a different value replaces the text, clears undo history, and moves the caret to the end. Multi-window SDL3 hosts can wire clipboard, IME, and double-click callbacks with `wui_tk_host_sdl3_surface_host()` and forward per-window `SDL_Event` values into a `wui_tk_surface` with `wui_tk_host_sdl3_dispatch_surface_event()` (`wui_tk/host_sdl3.h`).
 
 Call `wui_tk_yasl_host_request_close()` to trigger the host's close hook, or `wui_tk_yasl_window_close()` to close the window directly. Never free the screen struct or its view from inside an input or action callback; keep callback userdata and widgets valid until the callback returns.
+
+## SVG buttons
+
+Use a meaningful label even when the button shows only an icon. The inspector and accessibility tree retain that label. The automatic tooltip follows the label unless the application supplies its own tooltip. A button still uses the standard activation and focus behavior.
+
+```c
+wui_tk_button *pause = wui_tk_button_new(toolbar, "Pause");
+if (pause) {
+    wui_tk_button_set_icon(pause, WUI_TK_SVG_PAUSE);
+    wui_tk_widget_set_disabled(wui_tk_button_widget(pause), !playing);
+}
+```
+
+Choose an icon from `wui_tk_svg_icon_id` in `wui_tk/widgets.h`. Pass `WUI_TK_SVG_NONE` to display the text again. Set or query disabled state through the base widget, including for labels, toggles, and sliders.
 
 ## Tooltips
 

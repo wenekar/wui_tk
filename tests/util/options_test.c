@@ -9,8 +9,10 @@
 #endif
 
 #include "wui_tk/platform.h"
+#include "../common/temp_path.h"
 
 #include <assert.h>
+#include <limits.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -72,7 +74,7 @@ static const wui_tk_opts_spec SPEC = {
     .usage_tail = "Every option also reads OPTTEST_<KEY>.\n",
 };
 
-static char dir[] = "/tmp/wui-tk-options-test-XXXXXX";
+static char dir[PATH_MAX];
 
 static void write_text(const char *path, const char *text) {
     FILE *f = fopen(path, "w");
@@ -129,7 +131,7 @@ static void test_defaults_and_args(void) {
 }
 
 static void test_precedence(void) {
-    char file[256];
+    char file[PATH_MAX + 32];
     snprintf(file, sizeof(file), "%s/precedence.conf", dir);
     write_text(file, "size = 100\nmode = slow\n");
 
@@ -219,7 +221,7 @@ static void test_argument_errors(void) {
 }
 
 static void test_save_keeps_other_lines(void) {
-    char file[256];
+    char file[PATH_MAX + 32];
     snprintf(file, sizeof(file), "%s/save.conf", dir);
     write_text(file, "# my comment\nsize = 100\n");
 
@@ -241,7 +243,7 @@ static void test_save_keeps_other_lines(void) {
 }
 
 static void test_default_file_is_created(void) {
-    char file[256];
+    char file[PATH_MAX + 32];
     snprintf(file, sizeof(file), "%s/created.conf", dir);
     unlink(file);
 
@@ -298,7 +300,7 @@ static void test_validate_and_copy(void) {
 }
 
 int main(void) {
-    assert(mkdtemp(dir));
+    assert(wui_tk_test_temp_dir(dir, sizeof(dir), "wui-tk-options-test-XXXXXX"));
     test_defaults_and_args();
     test_precedence();
     test_empty_value_resets();

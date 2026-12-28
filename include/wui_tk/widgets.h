@@ -51,6 +51,55 @@ typedef struct wui_tk_tab_preview wui_tk_tab_preview;
 typedef struct wui_tk_tabbar wui_tk_tabbar;
 
 
+/* Built-in SVG icon identifiers. IDs at or above WUI_TK_SVG_COUNT are not icons;
+ * WUI_TK_SVG_NONE selects no icon. */
+typedef enum wui_tk_svg_icon_id {
+    WUI_TK_SVG_NONE = 0,
+    WUI_TK_SVG_CHECK,
+    WUI_TK_SVG_CHEVRON_DOWN,
+    WUI_TK_SVG_CHEVRON_RIGHT,
+    WUI_TK_SVG_CLOSE,
+    WUI_TK_SVG_PLUS,
+    WUI_TK_SVG_SIDEBAR,
+    WUI_TK_SVG_TERMINAL,
+    WUI_TK_SVG_PALETTE,
+    WUI_TK_SVG_SETTINGS,
+    WUI_TK_SVG_MINIMIZE,
+    WUI_TK_SVG_MAXIMIZE,
+    WUI_TK_SVG_RESTORE,
+    WUI_TK_SVG_ARROW_UP,
+    WUI_TK_SVG_ARROW_DOWN,
+    WUI_TK_SVG_DEBUG,
+    WUI_TK_SVG_PLAY,
+    WUI_TK_SVG_CONTINUE,
+    WUI_TK_SVG_PAUSE,
+    WUI_TK_SVG_STOP,
+    WUI_TK_SVG_STEP_OVER,
+    WUI_TK_SVG_STEP_INTO,
+    WUI_TK_SVG_STEP_OUT,
+    WUI_TK_SVG_RESTART,
+    WUI_TK_SVG_MINUS,
+    WUI_TK_SVG_SEARCH,
+    WUI_TK_SVG_REFRESH,
+    WUI_TK_SVG_COLLAPSE,
+    WUI_TK_SVG_EXPAND,
+    WUI_TK_SVG_FILE_PLUS,
+    WUI_TK_SVG_FOLDER_PLUS,
+    WUI_TK_SVG_FOLDER_MINUS,
+    WUI_TK_SVG_FILTER,
+    WUI_TK_SVG_EDIT,
+    WUI_TK_SVG_TRASH,
+    WUI_TK_SVG_SAVE,
+    WUI_TK_SVG_SPLIT,
+    WUI_TK_SVG_GIT,
+    WUI_TK_SVG_FILE,
+    WUI_TK_SVG_FOLDER,
+    WUI_TK_SVG_OUTLINE,
+    WUI_TK_SVG_WARNING,
+    WUI_TK_SVG_MENU,
+    WUI_TK_SVG_COUNT
+} wui_tk_svg_icon_id;
+
 /* Callback invoked when a button is activated by pointer, keyboard, or accessibility input. */
 typedef void (*wui_tk_button_click_fn)(struct wui_tk_button *button, void *userdata);
 
@@ -70,13 +119,13 @@ WUI_TK_EXPORT wui_tk_status wui_tk_button_set_text(wui_tk_button *button, const 
 WUI_TK_EXPORT const char *wui_tk_button_text(const wui_tk_button *button);
 /* Sets the action ID reported in button actions. Accepts NULL. */
 WUI_TK_EXPORT void wui_tk_button_set_action_id(wui_tk_button *button, int32_t id);
-/* Sets whether the button is disabled. Accepts NULL. */
-WUI_TK_EXPORT void wui_tk_button_set_disabled(wui_tk_button *button, bool disabled);
-/* Returns true when the button is disabled. Returns false for a NULL button. */
-WUI_TK_EXPORT bool wui_tk_button_is_disabled(const wui_tk_button *button);
-/* Returns whether the button is currently pressed. Returns false for a NULL button. */
-WUI_TK_EXPORT bool wui_tk_button_is_pressed(const wui_tk_button *button);
 
+/* Sets the centered icon shown instead of the button text. The button keeps its text for
+ * accessibility, inspection, and an automatic tooltip that follows the text while no
+ * caller tooltip is set. Pass WUI_TK_SVG_NONE to restore the text; an ID outside the range
+ * from WUI_TK_SVG_NONE to WUI_TK_SVG_COUNT restores it too. Does nothing for a NULL or
+ * destroyed button. */
+WUI_TK_EXPORT void wui_tk_button_set_icon(wui_tk_button *button, wui_tk_svg_icon_id icon);
 /* Returns the base widget borrowed from button, or NULL for a NULL handle. */
 WUI_TK_EXPORT wui_tk_widget *wui_tk_button_widget(wui_tk_button *button);
 
@@ -107,26 +156,8 @@ WUI_TK_EXPORT void wui_tk_label_set_align(wui_tk_label *label, wui_tk_label_alig
 /* Sets whether label text is selectable. Passing false clears the current selection.
  * Accepts NULL. */
 WUI_TK_EXPORT void wui_tk_label_set_selectable(wui_tk_label *label, bool selectable);
-/* Writes the selected byte range to start and end and returns true. Returns false for a
- * NULL label or when no range is selected. Pass NULL for start or end to omit that output. */
-WUI_TK_EXPORT bool wui_tk_label_selection(const wui_tk_label *label, size_t *start, size_t *end);
-/* Selects all label text. Does nothing for a NULL label or a label that is not selectable. */
-WUI_TK_EXPORT void wui_tk_label_select_all(wui_tk_label *label);
-/* Clears the label selection. Accepts NULL. */
-WUI_TK_EXPORT void wui_tk_label_clear_selection(wui_tk_label *label);
-/* Copies the selected label text to the clipboard through the surface. Returns false when
- * no range is selected, allocation fails, or the surface has no copy operation. */
-WUI_TK_EXPORT bool wui_tk_label_copy_selection(wui_tk_label *label);
-/* Copies the link target or clears it when target is NULL. Returns WUI_TK_ERR_INVALID_ARG
- * for a NULL or destroyed label, or WUI_TK_ERR_OUT_OF_MEMORY. */
-WUI_TK_EXPORT wui_tk_status wui_tk_label_set_link(wui_tk_label *label, const char *target);
-/* Returns the link target borrowed until the link changes or the label is destroyed.
- * Returns an empty string for a NULL label or when no link is set. */
-WUI_TK_EXPORT const char *wui_tk_label_link(const wui_tk_label *label);
 /* Sets the action ID reported in label actions. Accepts NULL. */
 WUI_TK_EXPORT void wui_tk_label_set_action_id(wui_tk_label *label, int32_t id);
-/* Sets whether the label is disabled. Accepts NULL. */
-WUI_TK_EXPORT void wui_tk_label_set_disabled(wui_tk_label *label, bool disabled);
 
 /* Returns the base widget borrowed from label, or NULL for a NULL handle. */
 WUI_TK_EXPORT wui_tk_widget *wui_tk_label_widget(wui_tk_label *label);
@@ -178,13 +209,6 @@ WUI_TK_EXPORT wui_tk_status wui_tk_input_set_placeholder(wui_tk_input *in, const
 WUI_TK_EXPORT void wui_tk_input_set_action_id(wui_tk_input *in, int32_t id);
 /* Selects all input text. Accepts NULL. */
 WUI_TK_EXPORT void wui_tk_input_select_all(wui_tk_input *in);
-/* Clears the input text and resets the caret and horizontal scroll to 0. Emits a change
- * action. Accepts NULL. */
-WUI_TK_EXPORT void wui_tk_input_clear(wui_tk_input *in);
-/* Inserts normalized UTF-8 text at the caret, replacing the selection, and emits a change
- * action. Returns false for a NULL input or text, text longer than INT_MAX bytes, empty
- * text with no selection, or allocation failure. */
-WUI_TK_EXPORT bool wui_tk_input_insert_text(wui_tk_input *in, const char *utf8);
 /* Runs the edit command on the input. Returns false for a NULL input, an unrecognized
  * command, or a command that cannot run in the current state. */
 WUI_TK_EXPORT bool wui_tk_input_command(wui_tk_input *in, wui_tk_edit_command command);
@@ -192,9 +216,6 @@ WUI_TK_EXPORT bool wui_tk_input_command(wui_tk_input *in, wui_tk_edit_command co
  * NULL input, undo or redo without history, copy or cut without a selection or copy
  * support, paste without paste support, and select-all with empty text. */
 WUI_TK_EXPORT bool wui_tk_input_can_command(const wui_tk_input *in, wui_tk_edit_command command);
-/* Returns the border width plus the left padding applied before the input text. Returns 0
- * for a NULL input. */
-WUI_TK_EXPORT int32_t wui_tk_input_text_inset(const wui_tk_input *in);
 /* Returns an input handle borrowed from widget, or NULL when widget is NULL or another
  * type. */
 WUI_TK_EXPORT wui_tk_input *wui_tk_input_of(wui_tk_widget *widget);
@@ -266,20 +287,8 @@ WUI_TK_EXPORT void wui_tk_list_set_focusable(wui_tk_list *l, bool focusable);
  * on allocation failure. The list retains its previous items on failure. */
 WUI_TK_EXPORT wui_tk_status wui_tk_list_set_items(
     wui_tk_list *list, const wui_tk_list_item *items, int32_t n);
-/* Replaces remove_count items starting at index with copies of add_count items.
- * Pass zero counts to insert or remove. Preserves selection and returns the same
- * statuses as wui_tk_list_set_items, or WUI_TK_ERR_OVERFLOW if the size exceeds INT32_MAX. */
-WUI_TK_EXPORT wui_tk_status wui_tk_list_splice(
-    wui_tk_list *list, int32_t index, int32_t remove_count,
-    const wui_tk_list_item *items, int32_t add_count);
 /* Sets whether navigation wraps past the first and last items. Accepts NULL. */
 WUI_TK_EXPORT void wui_tk_list_set_wrap_navigation(wui_tk_list *l, bool wrap);
-/* Copies the metrics from like when like is non-NULL and has valid metrics, then pins the
- * list metrics. Accepts NULL for either handle. */
-WUI_TK_EXPORT void wui_tk_list_pin_metrics(wui_tk_list *l, const wui_tk_list *like);
-/* Returns true when the list holds the same items as the array. Returns false for a NULL
- * list, a NULL array with a positive count, or a count mismatch. */
-WUI_TK_EXPORT bool wui_tk_list_has_items(const wui_tk_list *l, const wui_tk_list_item *items, int32_t n);
 /* Returns the number of list items. Returns 0 for a NULL list. */
 WUI_TK_EXPORT int32_t wui_tk_list_count(const wui_tk_list *l);
 /* Returns a read-only item borrowed until the next item update or destruction.
@@ -293,35 +302,17 @@ WUI_TK_EXPORT int32_t wui_tk_list_hovered(const wui_tk_list *l);
 /* Selects the item at index, or clears the selection when index is out of range or the
  * item is not selectable. Accepts NULL. */
 WUI_TK_EXPORT void wui_tk_list_select(wui_tk_list *l, int32_t index);
-/* Selects the first selectable item from the start for a positive dir or from the end for
- * a negative dir. Does nothing for a zero dir, an empty list, or a NULL list. */
-WUI_TK_EXPORT void wui_tk_list_select_edge(wui_tk_list *l, int32_t dir);
-/* Moves the selection to the next selectable item in the dir direction, wrapping around
- * the list. Returns the new selected index, or -1 for a NULL or empty list, a zero dir, or
- * when no item is selectable. */
-WUI_TK_EXPORT int32_t wui_tk_list_step(wui_tk_list *l, int32_t dir);
 /* Returns the bounds of the item row at index. Returns a zero rectangle for a NULL list or
  * an out-of-range index. */
 WUI_TK_EXPORT wui_tk_rect2i wui_tk_list_item_rect(const wui_tk_list *l, int32_t index);
 /* Returns the horizontal offset of item labels from the list edge. Returns 0 for a NULL
  * list. */
 WUI_TK_EXPORT int32_t wui_tk_list_label_inset(const wui_tk_list *l);
-/* Returns the list shadow insets. Returns zero insets for a NULL list. */
-WUI_TK_EXPORT wui_tk_insets2i wui_tk_list_shadow(const wui_tk_list *l);
 /* Returns the row height from the current list metrics, at least the minimum row height.
  * Returns 0 for a NULL list or invalid metrics. */
 WUI_TK_EXPORT int32_t wui_tk_list_row_height(const wui_tk_list *l);
 /* Returns the list edge padding. Returns 0 for a NULL list or invalid metrics. */
 WUI_TK_EXPORT int32_t wui_tk_list_edge_pad(const wui_tk_list *l);
-/* Returns the active drop indicator borrowed from the list, or NULL when no drop is active
- * or the list is NULL. */
-WUI_TK_EXPORT const wui_tk_drop_indicator *wui_tk_list_drop_indicator(const wui_tk_list *l);
-/* Returns the row index targeted as a drop-into row, or -1 when no row is targeted or the
- * list is NULL. */
-WUI_TK_EXPORT int32_t wui_tk_list_drop_into(const wui_tk_list *l);
-/* Returns the insertion slot index for the current drop, or -1 when no drop slot is set or
- * the list is NULL. */
-WUI_TK_EXPORT int32_t wui_tk_list_drop_slot(const wui_tk_list *l);
 
 /* Returns the base widget borrowed from l, or NULL for a NULL handle. */
 WUI_TK_EXPORT wui_tk_widget *wui_tk_list_widget(wui_tk_list *l);
@@ -340,12 +331,6 @@ WUI_TK_EXPORT wui_tk_status wui_tk_dropdown_set_items(
     wui_tk_dropdown *dropdown,
     const wui_tk_dropdown_item *items,
     size_t count);
-/* Replaces remove_count choices at index with add_count copied choices. Keeps the
- * selected value when it survives. Returns WUI_TK_ERR_INVALID_ARG for an invalid range,
- * WUI_TK_ERR_OVERFLOW for too many choices, or WUI_TK_ERR_OUT_OF_MEMORY on allocation failure. */
-WUI_TK_EXPORT wui_tk_status wui_tk_dropdown_splice(
-    wui_tk_dropdown *dropdown, size_t index, size_t remove_count,
-    const wui_tk_dropdown_item *items, size_t add_count);
 /* Selects the choice with the given value. Pass NULL to clear the selection.
  * Returns WUI_TK_ERR_INVALID_ARG for a NULL or destroyed dropdown, WUI_TK_ERR_NOT_FOUND
  * for an unknown value, or WUI_TK_ERR_OUT_OF_MEMORY if the caption cannot be allocated.
@@ -356,13 +341,6 @@ WUI_TK_EXPORT void wui_tk_dropdown_set_action_id(wui_tk_dropdown *dropdown, int3
 /* Returns the selected value borrowed until choices change or the dropdown is destroyed.
  * Returns an empty string when the dropdown or selection is absent. */
 WUI_TK_EXPORT const char *wui_tk_dropdown_value(const wui_tk_dropdown *dropdown);
-/* Opens the searchable popup on the dropdown's surface. Returns false for a missing,
- * disabled, detached, or empty dropdown, or if the popup cannot be prepared. */
-WUI_TK_EXPORT bool wui_tk_dropdown_open(wui_tk_dropdown *dropdown);
-/* Closes the dropdown popup. Does nothing for a NULL or closed dropdown. */
-WUI_TK_EXPORT void wui_tk_dropdown_close(wui_tk_dropdown *dropdown);
-/* Returns true when the dropdown popup is open. Returns false for a NULL dropdown. */
-WUI_TK_EXPORT bool wui_tk_dropdown_is_open(const wui_tk_dropdown *dropdown);
 
 /* Returns the base widget borrowed from dropdown, or NULL for a NULL handle. */
 WUI_TK_EXPORT wui_tk_widget *wui_tk_dropdown_widget(wui_tk_dropdown *dropdown);
@@ -398,15 +376,11 @@ WUI_TK_EXPORT void wui_tk_menu_set_submenu_provider(wui_tk_menu *m, wui_tk_menu_
  * root depth (direction -1) or Right on a non-submenu item (direction +1) is pressed. Pass
  * NULL fn to clear the handler. Accepts a NULL menu. */
 WUI_TK_EXPORT void wui_tk_menu_set_escape_handler(wui_tk_menu *m, wui_tk_menu_escape_fn fn, void *userdata);
-/* Sets the hover delay in milliseconds before a submenu opens. Accepts a NULL menu. */
-WUI_TK_EXPORT void wui_tk_menu_set_hover_delay(wui_tk_menu *m, uint32_t ms);
 /* Opens the menu at the first level with copies of n items. Returns false for a NULL menu,
  * NULL items, a nonpositive count, or allocation failure. */
 WUI_TK_EXPORT bool wui_tk_menu_open(wui_tk_menu *m, const wui_tk_menu_item *items, int32_t n);
 /* Closes the menu and emits a close action. Does nothing for a NULL or closed menu. */
 WUI_TK_EXPORT void wui_tk_menu_close(wui_tk_menu *m);
-/* Closes all submenu levels above the first level. Does nothing for a NULL or closed menu. */
-WUI_TK_EXPORT void wui_tk_menu_close_submenus(wui_tk_menu *m);
 /* Returns true when the menu is open. Returns false for a NULL menu. */
 WUI_TK_EXPORT bool wui_tk_menu_is_open(const wui_tk_menu *m);
 /* Returns the menu generation, which increments on each menu change. Returns 0 for a NULL
@@ -423,10 +397,6 @@ WUI_TK_EXPORT wui_tk_rect2i wui_tk_menu_level_anchor(const wui_tk_menu *m, int32
 /* Returns the shadow insets for the menu level at depth. Returns zero insets for a NULL
  * menu or an out-of-range depth. */
 WUI_TK_EXPORT wui_tk_insets2i wui_tk_menu_level_shadow(const wui_tk_menu *m, int32_t depth);
-/* Advances the pending submenu-opening and submenu-closing timers to now_ms. Returns the
- * earliest pending deadline in milliseconds, or 0 when the menu is closed or no timer is
- * pending. */
-WUI_TK_EXPORT uint64_t wui_tk_menu_tick(wui_tk_menu *m, uint64_t now_ms);
 
 /* Creates a menu layer with its own menu and appends it to parent. Pass NULL for a
  * detached layer. Returns NULL on allocation failure or when parent rejects the child. */
@@ -442,8 +412,6 @@ WUI_TK_EXPORT void wui_tk_menu_layer_set_first_level(wui_tk_menu_layer *layer, i
 /* Returns the base widget borrowed from layer, or NULL for a NULL handle. */
 WUI_TK_EXPORT wui_tk_widget *wui_tk_menu_layer_widget(wui_tk_menu_layer *layer);
 
-
-#define WUI_TK_PALETTE_MAX_ROWS 12
 
 typedef struct wui_tk_palette_cmd {
     const char *label;
@@ -494,8 +462,6 @@ WUI_TK_EXPORT void wui_tk_checkbox_on_toggle(wui_tk_toggle *toggle, wui_tk_check
  * Returns NULL for an invalid kind, on allocation failure, or when parent rejects the child. */
 WUI_TK_EXPORT wui_tk_toggle *wui_tk_toggle_new(
     wui_tk_widget *parent, wui_tk_toggle_kind kind, const char *label, bool checked);
-/* Returns the toggle kind. Returns WUI_TK_TOGGLE_CHECKBOX for a NULL toggle. */
-WUI_TK_EXPORT wui_tk_toggle_kind wui_tk_toggle_kind_of(const wui_tk_toggle *toggle);
 /* Copies the toggle label. Pass NULL to clear. Returns WUI_TK_ERR_INVALID_ARG for a
  * NULL or destroyed toggle, WUI_TK_ERR_OVERFLOW for more than INT_MAX bytes, or
  * WUI_TK_ERR_OUT_OF_MEMORY. */
@@ -507,10 +473,6 @@ WUI_TK_EXPORT const char *wui_tk_toggle_label(const wui_tk_toggle *toggle);
 WUI_TK_EXPORT void wui_tk_toggle_set_checked(wui_tk_toggle *toggle, bool checked);
 /* Returns true when the toggle is checked. Returns false for a NULL toggle. */
 WUI_TK_EXPORT bool wui_tk_toggle_is_checked(const wui_tk_toggle *toggle);
-/* Sets whether the toggle is disabled. Accepts NULL. */
-WUI_TK_EXPORT void wui_tk_toggle_set_disabled(wui_tk_toggle *toggle, bool disabled);
-/* Returns true when the toggle is disabled. Returns false for a NULL toggle. */
-WUI_TK_EXPORT bool wui_tk_toggle_is_disabled(const wui_tk_toggle *toggle);
 /* Sets the action ID reported in toggle actions. Accepts NULL. */
 WUI_TK_EXPORT void wui_tk_toggle_set_action_id(wui_tk_toggle *toggle, int32_t id);
 
@@ -535,10 +497,6 @@ WUI_TK_EXPORT float wui_tk_slider_value(const wui_tk_slider *slider);
 WUI_TK_EXPORT float wui_tk_slider_min(const wui_tk_slider *slider);
 /* Returns the range maximum. Returns 0 for a NULL slider. */
 WUI_TK_EXPORT float wui_tk_slider_max(const wui_tk_slider *slider);
-/* Sets whether the slider is disabled. Accepts NULL. */
-WUI_TK_EXPORT void wui_tk_slider_set_disabled(wui_tk_slider *slider, bool disabled);
-/* Returns true when the slider is disabled. Returns false for a NULL slider. */
-WUI_TK_EXPORT bool wui_tk_slider_is_disabled(const wui_tk_slider *slider);
 /* Sets the action ID reported in slider actions. Accepts NULL. */
 WUI_TK_EXPORT void wui_tk_slider_set_action_id(wui_tk_slider *slider, int32_t id);
 
@@ -564,10 +522,6 @@ WUI_TK_EXPORT wui_tk_widget *wui_tk_progress_widget(wui_tk_progress *progress);
 /* Creates a spinner and appends it to parent. Pass NULL for a detached widget.
  * Returns NULL on allocation failure or when parent rejects the child. */
 WUI_TK_EXPORT wui_tk_spinner *wui_tk_spinner_new(wui_tk_widget *parent);
-/* Sets the cell span, clamped to at least 1. Accepts NULL. */
-WUI_TK_EXPORT void wui_tk_spinner_set_cell_span(wui_tk_spinner *spinner, int32_t cells);
-/* Returns the cell span. Returns 1 for a NULL spinner. */
-WUI_TK_EXPORT int32_t wui_tk_spinner_cell_span(const wui_tk_spinner *spinner);
 /* Sets whether the spinner is running. Accepts NULL. */
 WUI_TK_EXPORT void wui_tk_spinner_set_running(wui_tk_spinner *spinner, bool running);
 /* Returns true when the spinner is running. Returns false for a NULL spinner. */
@@ -644,10 +598,7 @@ WUI_TK_EXPORT int32_t wui_tk_tab_preview_image_width(const wui_tk_tab_preview *p
 /* Returns the base widget borrowed from p, or NULL for a NULL handle. */
 WUI_TK_EXPORT wui_tk_widget *wui_tk_tab_preview_widget(wui_tk_tab_preview *p);
 
-#define WUI_TK_TABBAR_ANIM_DURATION_MS 150
 #define WUI_TK_TABBAR_RESIZE_ANIM_MS   200
-#define WUI_TK_TABBAR_SLIDE_ANIM_MS    250
-#define WUI_TK_TABBAR_FADE_DP          32
 #define WUI_TK_TABBAR_NEW_TAB         (-2)
 
 typedef enum wui_tk_tab_action_kind {
@@ -662,9 +613,6 @@ typedef enum wui_tk_tab_drag_state {
     WUI_TK_TAB_DRAG_REORDER = 2,
     WUI_TK_TAB_DRAG_DETACH = 3
 } wui_tk_tab_drag_state;
-
-/* Ripples from successive presses overlap: one slot per in-flight press. */
-#define WUI_TK_TAB_RIPPLE_SLOTS 4
 
 typedef struct wui_tk_tab_label {
     const char *text;

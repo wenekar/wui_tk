@@ -262,15 +262,6 @@ bool wui_tk_ui_text_draw_offset(
 
 /* Built-in icons (src/ui/svg_icon.c). tools/embed_svg.py converts each file of
  * assets/ui/icons/ at build time, and the entry name is the upper-case file name. */
-typedef enum wui_tk_svg_icon_id {
-    WUI_TK_SVG_NONE = 0,
-    WUI_TK_SVG_CHECK,
-    WUI_TK_SVG_CHEVRON_DOWN,
-    WUI_TK_SVG_CHEVRON_RIGHT,
-    WUI_TK_SVG_CLOSE,
-    WUI_TK_SVG_PLUS,
-    WUI_TK_SVG_COUNT
-} wui_tk_svg_icon_id;
 /* Returns the ink width of icon id in physical pixels, rounded up, for a view box of size
  * pixels, or 0 for WUI_TK_SVG_NONE. */
 int32_t wui_tk_svg_icon_width(wui_tk_svg_icon_id id, int32_t size);

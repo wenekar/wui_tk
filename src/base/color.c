@@ -107,11 +107,6 @@ wui_tk_color wui_tk_color_lerp(wui_tk_color from, wui_tk_color to, float t) {
         lerp_u8(from.a, to.a, u));
 }
 
-wui_tk_color wui_tk_color_with_alpha(wui_tk_color c, float alpha) {
-    float scaled = ((float)c.a / 255.0f) * clamp01(alpha);
-    return wui_tk_rgba(c.r, c.g, c.b, float_to_u8(scaled));
-}
-
 wui_tk_color wui_tk_color_scale_alpha(wui_tk_color c, float opacity) {
     if (!(opacity > 0.0f)) {
         return wui_tk_rgba(c.r, c.g, c.b, 0u);

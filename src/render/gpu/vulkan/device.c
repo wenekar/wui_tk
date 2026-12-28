@@ -2088,8 +2088,8 @@ wui_tk_image_handle wui_tk_gpu_create_image(
         return wui_tk_image_handle_nil();
     }
 
-    wui_tk_slot_handle sh = wui_tk_slot_pool_alloc(&ctx->image_pool);
-    if (wui_tk_slot_handle_is_nil(sh)) {
+    wui_tk_image_handle sh = wui_tk_slot_pool_alloc(&ctx->image_pool);
+    if (wui_tk_image_handle_is_nil(sh)) {
         return wui_tk_image_handle_nil();
     }
     if (sh.index >= ctx->image_slots_cap) {
@@ -2114,7 +2114,7 @@ wui_tk_image_handle wui_tk_gpu_create_image(
         wui_tk_slot_pool_free(&ctx->image_pool, sh);
         return wui_tk_image_handle_nil();
     }
-    return wui_tk_image_handle_from_slot(sh);
+    return sh;
 }
 
 wui_tk_status wui_tk_gpu_update_image(
@@ -2122,7 +2122,7 @@ wui_tk_status wui_tk_gpu_update_image(
     if (!ctx || !desc || desc->width == 0u || desc->height == 0u) {
         return WUI_TK_ERR_INVALID_ARG;
     }
-    uint32_t idx = wui_tk_slot_pool_lookup(&ctx->image_pool, wui_tk_slot_handle_from_image(handle));
+    uint32_t idx = wui_tk_slot_pool_lookup(&ctx->image_pool, handle);
     if (idx == 0u || idx >= ctx->image_slots_cap) {
         return WUI_TK_ERR_INVALID_ARG;
     }
@@ -2168,8 +2168,8 @@ wui_tk_image_handle wui_tk_gpu_backend_register_external(
     if (!ctx || !desc || !desc->view || desc->flags != 0u || desc->reserved != 0u) {
         return wui_tk_image_handle_nil();
     }
-    wui_tk_slot_handle sh = wui_tk_slot_pool_alloc(&ctx->image_pool);
-    if (wui_tk_slot_handle_is_nil(sh)) {
+    wui_tk_image_handle sh = wui_tk_slot_pool_alloc(&ctx->image_pool);
+    if (wui_tk_image_handle_is_nil(sh)) {
         return wui_tk_image_handle_nil();
     }
     if (sh.index >= ctx->image_slots_cap) {
@@ -2196,14 +2196,14 @@ wui_tk_image_handle wui_tk_gpu_backend_register_external(
     slot->wait_semaphore = (VkSemaphore)desc->wait;
     slot->wait_semaphore_value = desc->wait_value;
     slot->wait_pending = desc->wait != NULL;
-    return wui_tk_image_handle_from_slot(sh);
+    return sh;
 }
 
 void wui_tk_gpu_retire_image(wui_tk_gpu_context *ctx, wui_tk_image_handle handle) {
     if (!ctx || wui_tk_image_handle_is_nil(handle)) {
         return;
     }
-    wui_tk_slot_handle sh = wui_tk_slot_handle_from_image(handle);
+    wui_tk_image_handle sh = handle;
     uint32_t idx = wui_tk_slot_pool_lookup(&ctx->image_pool, sh);
     if (idx == 0u || idx >= ctx->image_slots_cap) {
         return;
@@ -2231,7 +2231,7 @@ bool wui_tk_gpu_is_image_valid(const wui_tk_gpu_context *ctx, wui_tk_image_handl
     if (!ctx || wui_tk_image_handle_is_nil(handle)) {
         return false;
     }
-    uint32_t idx = wui_tk_slot_pool_lookup(&ctx->image_pool, wui_tk_slot_handle_from_image(handle));
+    uint32_t idx = wui_tk_slot_pool_lookup(&ctx->image_pool, handle);
     return idx > 0u && idx < ctx->image_slots_cap && ctx->image_slots[idx].live;
 }
 

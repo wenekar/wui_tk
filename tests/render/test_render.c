@@ -784,8 +784,8 @@ static void test_srgb_and_pair_luts(void) {
     wui_tk_srgb_build_luts();
     assert(wui_tk_srgb_to_linear[0] == 0u);
     assert(wui_tk_srgb_to_linear[255] == 65535u);
-    assert(wui_tk_blend_channel_u8(200u, 40u, 0u) == 40u);
-    assert(wui_tk_blend_channel_u8(200u, 40u, 255u) == 200u);
+    assert(wui_tk_blend_channel_lut(200u, 40u, 0u) == 40u);
+    assert(wui_tk_blend_channel_lut(200u, 40u, 255u) == 200u);
 
     wui_tk_pair_lut lut = {0};
     /* First two accesses populate hot-pair cache cleanly. */

@@ -122,9 +122,6 @@ WUI_TK_EXPORT const char *wui_tk_status_string(wui_tk_status status);
 /* Returns monotonic clock time in nanoseconds. */
 WUI_TK_EXPORT uint64_t wui_tk_time_now_ns(void);
 
-/* Returns monotonic clock time in milliseconds. */
-WUI_TK_EXPORT uint32_t wui_tk_time_now_ms(void);
-
 /* Expands buffer *buf to hold at least need elements of elem bytes and updates *cap.
  * Returns false when allocation fails or capacity overflows uint32_t / size_t. */
 WUI_TK_EXPORT bool wui_tk_grow(void *buf, uint32_t *cap, uint32_t need, size_t elem);

@@ -574,9 +574,7 @@ add_custom_command(
 )
 
 set(WUI_TK_SVG_ICONS_HDR "${CMAKE_CURRENT_BINARY_DIR}/generated/ui/wui_tk_svg_icons.h")
-set(WUI_TK_SVG_ICONS check chevron-down chevron-right close plus)
-list(TRANSFORM WUI_TK_SVG_ICONS PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/assets/ui/icons/")
-list(TRANSFORM WUI_TK_SVG_ICONS APPEND ".svg")
+file(GLOB WUI_TK_SVG_ICONS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/assets/ui/icons/*.svg")
 add_custom_command(
     OUTPUT "${WUI_TK_SVG_ICONS_HDR}"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/generated/ui"

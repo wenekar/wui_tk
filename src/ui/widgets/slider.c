@@ -417,14 +417,6 @@ float wui_tk_slider_max(const wui_tk_slider *slider) {
     return slider ? slider->state.max : 0.0f;
 }
 
-void wui_tk_slider_set_disabled(wui_tk_slider *slider, bool disabled) {
-    wui_tk_widget_set_disabled(wui_tk_slider_widget(slider), disabled);
-}
-
-bool wui_tk_slider_is_disabled(const wui_tk_slider *slider) {
-    return slider && wui_tk_widget_is_disabled(&slider->widget);
-}
-
 void wui_tk_slider_set_action_id(wui_tk_slider *slider, int32_t id) {
     if (!slider) {
         return;

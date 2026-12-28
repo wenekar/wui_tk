@@ -460,12 +460,6 @@ inline void prepare(float scale, wui_tk_font_session *fonts = nullptr) noexcept 
 
 namespace chrome {
 
-[[nodiscard]] inline wui_tk_window_decoration_layout resolve_layout(
-    wui_tk_host_platform platform,
-    const wui_tk_platform_decoration_env *env = nullptr) noexcept {
-    return wui_tk_chrome_resolve_layout(platform, env);
-}
-
 [[nodiscard]] inline wui_tk_window_decoration_layout detect_layout() noexcept {
     return wui_tk_chrome_detect_layout();
 }

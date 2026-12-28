@@ -408,7 +408,7 @@ static bool prepare_scene_buffers(wui_tk_gpu_context *ctx, wui_tk_vk_frame_slot 
                 image = ctx->image_resolve_fn(ctx->image_resolve_user, image);
             }
             uint32_t idx = wui_tk_slot_pool_lookup(
-                &ctx->image_pool, wui_tk_slot_handle_from_image(image));
+                &ctx->image_pool, image);
             uint8_t resolved_slot = 0u;
             /* The generation check keeps a retired handle from sampling a newer image that
              * reuses its index; such a handle samples the white fallback in slot 0. */

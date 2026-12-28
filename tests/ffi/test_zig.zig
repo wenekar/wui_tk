@@ -66,8 +66,8 @@ test "wui_tk version, uax29, chrome, and flex" {
     try std.testing.expectApproxEqAbs(@as(f32, 0.0), rem, 1e-4);
     try std.testing.expectApproxEqAbs(@as(f32, 40.0), items[0].size, 1e-4);
 
-    const layout = c.wui_tk_chrome_resolve_layout(c.WUI_TK_PLATFORM_MACOS, null);
-    try std.testing.expectEqual(@as(u8, 1), layout.on_left);
+    const layout = c.wui_tk_chrome_detect_layout();
+    try std.testing.expect(layout.width > 0.0 and layout.order[0] != layout.order[1]);
 }
 
 test "wui_tk_arena and wui_tk_scene lifecycle" {

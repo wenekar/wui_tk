@@ -5,6 +5,13 @@
 
 #include "wui_tk/widgets.h"
 
+#define WUI_TK_PALETTE_MAX_ROWS 12
+#define WUI_TK_TABBAR_ANIM_DURATION_MS 150
+#define WUI_TK_TABBAR_SLIDE_ANIM_MS    250
+#define WUI_TK_TABBAR_FADE_DP          32
+/* Ripples from successive presses overlap: one slot per in-flight press. */
+#define WUI_TK_TAB_RIPPLE_SLOTS 4
+
 struct wui_tk_box {
     wui_tk_widget widget;
     uint8_t direction;
@@ -16,8 +23,12 @@ typedef struct wui_tk_button_state {
     char *text;
     unsigned flags;
     int32_t action_id;
+    /* Icon (wui_tk_svg_icon_id) drawn centered instead of the text, or WUI_TK_SVG_NONE. */
+    wui_tk_svg_icon_id icon;
     /* Icon (wui_tk_svg_icon_id) after the text, or 0 for none. */
     uint8_t trailing_icon;
+    /* True while the button owns the tooltip it copied from its text. */
+    bool auto_tooltip;
 } wui_tk_button_state;
 
 struct wui_tk_button {
@@ -390,6 +401,40 @@ struct wui_tk_tabbar {
     wui_tk_widget widget;
     wui_tk_tabbar_state state;
 };
+
+bool wui_tk_button_is_pressed(const wui_tk_button *button);
+void wui_tk_label_select_all(wui_tk_label *label);
+void wui_tk_label_clear_selection(wui_tk_label *label);
+bool wui_tk_label_copy_selection(wui_tk_label *label);
+bool wui_tk_label_selection(const wui_tk_label *label, size_t *start, size_t *end);
+wui_tk_status wui_tk_label_set_link(wui_tk_label *label, const char *target);
+const char *wui_tk_label_link(const wui_tk_label *label);
+int32_t wui_tk_input_text_inset(const wui_tk_input *in);
+void wui_tk_input_clear(wui_tk_input *in);
+bool wui_tk_input_insert_text(wui_tk_input *in, const char *utf8);
+void wui_tk_list_select_edge(wui_tk_list *l, int32_t dir);
+int32_t wui_tk_list_step(wui_tk_list *l, int32_t dir);
+wui_tk_status wui_tk_list_splice(
+    wui_tk_list *list, int32_t index, int32_t remove_count,
+    const wui_tk_list_item *items, int32_t add_count);
+void wui_tk_list_pin_metrics(wui_tk_list *l, const wui_tk_list *like);
+bool wui_tk_list_has_items(const wui_tk_list *l, const wui_tk_list_item *items, int32_t n);
+wui_tk_insets2i wui_tk_list_shadow(const wui_tk_list *l);
+const wui_tk_drop_indicator *wui_tk_list_drop_indicator(const wui_tk_list *l);
+int32_t wui_tk_list_drop_into(const wui_tk_list *l);
+int32_t wui_tk_list_drop_slot(const wui_tk_list *l);
+wui_tk_status wui_tk_dropdown_splice(
+    wui_tk_dropdown *dropdown, size_t index, size_t remove_count,
+    const wui_tk_dropdown_item *items, size_t add_count);
+bool wui_tk_dropdown_open(wui_tk_dropdown *dropdown);
+void wui_tk_dropdown_close(wui_tk_dropdown *dropdown);
+bool wui_tk_dropdown_is_open(const wui_tk_dropdown *dropdown);
+void wui_tk_menu_set_hover_delay(wui_tk_menu *m, uint32_t ms);
+void wui_tk_menu_close_submenus(wui_tk_menu *m);
+uint64_t wui_tk_menu_tick(wui_tk_menu *m, uint64_t now_ms);
+wui_tk_toggle_kind wui_tk_toggle_kind_of(const wui_tk_toggle *toggle);
+void wui_tk_spinner_set_cell_span(wui_tk_spinner *spinner, int32_t cells);
+int32_t wui_tk_spinner_cell_span(const wui_tk_spinner *spinner);
 
 void wui_tk_box_init(wui_tk_box *box);
 void wui_tk_button_init(wui_tk_button *button);

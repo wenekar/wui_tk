@@ -851,7 +851,7 @@ typedef struct stderr_capture {
 
 static void capture_stderr_begin(stderr_capture *c) {
     const char *tmp = getenv("TMPDIR");
-    snprintf(c->path, sizeof(c->path), "%s/wui_tk_pools_XXXXXX", (tmp && *tmp) ? tmp : "/tmp");
+    snprintf(c->path, sizeof(c->path), "%s/wui_tk_pools_XXXXXX", (tmp && *tmp) ? tmp : ".");
     fflush(stderr);
     c->fd = mkstemp(c->path);
     assert(c->fd >= 0);

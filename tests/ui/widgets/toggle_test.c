@@ -123,8 +123,8 @@ static void checkbox_keyboard_test(void) {
 static void disabled_test(void) {
     struct fixture f;
     show(&f, WUI_TK_TOGGLE_CHECKBOX);
-    wui_tk_toggle_set_disabled(&f.toggle, true);
-    assert(wui_tk_toggle_is_disabled(&f.toggle));
+    wui_tk_widget_set_disabled(wui_tk_toggle_widget(&f.toggle), true);
+    assert(wui_tk_widget_is_disabled(wui_tk_toggle_widget(&f.toggle)));
     assert(!wui_tk_widget_is_focusable(wui_tk_toggle_widget(&f.toggle)));
     wui_tk_widget_focus(wui_tk_toggle_widget(&f.toggle));
     press_space(&f);
@@ -132,8 +132,8 @@ static void disabled_test(void) {
     assert(f.activations == 0);
     wui_tk_toggle_set_checked(&f.toggle, true);
     assert(wui_tk_toggle_is_checked(&f.toggle));
-    wui_tk_toggle_set_disabled(&f.toggle, false);
-    assert(!wui_tk_toggle_is_disabled(&f.toggle));
+    wui_tk_widget_set_disabled(wui_tk_toggle_widget(&f.toggle), false);
+    assert(!wui_tk_widget_is_disabled(wui_tk_toggle_widget(&f.toggle)));
     lint(&f);
     teardown(&f);
 }
@@ -359,7 +359,7 @@ static void disabled_toggle_ignores_hover_test(void) {
     struct fixture f;
     show(&f, WUI_TK_TOGGLE_CHECKBOX);
     wui_tk_widget *widget = wui_tk_toggle_widget(&f.toggle);
-    wui_tk_toggle_set_disabled(&f.toggle, true);
+    wui_tk_widget_set_disabled(widget, true);
     wui_tk_surface_prepare(&f.surface);
     wui_tk_ui_event motion = wui_tk_ui_event_pointer((wui_tk_pointer_event){
         .kind = WUI_TK_POINTER_MOTION,
@@ -368,7 +368,7 @@ static void disabled_toggle_ignores_hover_test(void) {
     wui_tk_surface_prepare(&f.surface);
     assert((wui_tk_widget_style_pseudo(widget) & WUI_TK_CSS_PSEUDO_HOVER) == 0u);
     assert((widget->style.has_flags & WUI_TK_CSS_HAS_BG_COLOR) == 0u);
-    wui_tk_toggle_set_disabled(&f.toggle, false);
+    wui_tk_widget_set_disabled(widget, false);
     wui_tk_surface_prepare(&f.surface);
     assert((wui_tk_widget_style_pseudo(widget) & WUI_TK_CSS_PSEUDO_HOVER) != 0u);
     teardown(&f);

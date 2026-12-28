@@ -12,6 +12,7 @@
 #include "wui_tk/version.h"
 
 #include "base/png.h"
+#include "base/spi/handle.h"
 
 #include <assert.h>
 #include <math.h>
@@ -92,7 +93,7 @@ static void test_poisoned_empty_slices(void) {
     char buf[16];
     assert(wui_tk_utf8_sanitize(buf, sizeof(buf), empty_poison) == 0u);
     assert(buf[0] == '\0');
-    assert(wui_tk_utf8_cell_width(empty_poison) == 0);
+    assert(wui_tk_utf8_run_cells(empty_poison) == 0);
 
     /* Normal string operations */
     wui_tk_str padded = WUI_TK_LIT("  AbC  ");
@@ -181,18 +182,18 @@ static void test_arena(void) {
 }
 
 static void test_handle_pool(void) {
-    wui_tk_handle_pool pool = {0};
+    wui_tk_slot_pool pool = {0};
 
-    wui_tk_slot_handle nil_h = wui_tk_slot_handle_nil();
-    assert(wui_tk_slot_handle_is_nil(nil_h));
+    wui_tk_image_handle nil_h = wui_tk_image_handle_nil();
+    assert(wui_tk_image_handle_is_nil(nil_h));
     assert(!wui_tk_slot_pool_is_valid(&pool, nil_h));
     assert(wui_tk_slot_pool_lookup(&pool, nil_h) == 0u);
     assert(!wui_tk_slot_pool_free(&pool, nil_h));
 
-    wui_tk_slot_handle h1 = wui_tk_slot_pool_alloc(&pool);
-    wui_tk_slot_handle h2 = wui_tk_slot_pool_alloc(&pool);
-    assert(!wui_tk_slot_handle_is_nil(h1));
-    assert(!wui_tk_slot_handle_is_nil(h2));
+    wui_tk_image_handle h1 = wui_tk_slot_pool_alloc(&pool);
+    wui_tk_image_handle h2 = wui_tk_slot_pool_alloc(&pool);
+    assert(!wui_tk_image_handle_is_nil(h1));
+    assert(!wui_tk_image_handle_is_nil(h2));
     assert(h1.index != h2.index);
     assert(wui_tk_slot_pool_count(&pool) == 2u);
     assert(wui_tk_slot_pool_lookup(&pool, h1) == h1.index);
@@ -204,14 +205,14 @@ static void test_handle_pool(void) {
     assert(wui_tk_slot_pool_count(&pool) == 1u);
 
     /* Reallocating should reuse h1.index with bumped generation. */
-    wui_tk_slot_handle h1_reused = wui_tk_slot_pool_alloc(&pool);
+    wui_tk_image_handle h1_reused = wui_tk_slot_pool_alloc(&pool);
     assert(h1_reused.index == h1.index);
     assert(h1_reused.generation != h1.generation);
     assert(!wui_tk_slot_pool_is_valid(&pool, h1));
     assert(wui_tk_slot_pool_is_valid(&pool, h1_reused));
 
     /* Grow past default capacity (16) */
-    wui_tk_slot_handle extra[40];
+    wui_tk_image_handle extra[40];
     for (int i = 0; i < 40; i++) {
         extra[i] = wui_tk_slot_pool_alloc(&pool);
         assert(wui_tk_slot_pool_is_valid(&pool, extra[i]));
@@ -340,7 +341,7 @@ static void test_png_writer(void) {
 static void test_unicode_and_time(void) {
     /* ASCII + CJK + combining accent */
     wui_tk_str txt = WUI_TK_LIT("A\xE4\xB8\xAD" "e\xCC\x81");
-    assert(wui_tk_utf8_cell_width(txt) == 4);
+    assert(wui_tk_utf8_run_cells(txt) == 4);
     assert(wui_tk_utf8_printable_span(txt, 0x7Fu) == 1u);
 
     char out[4];

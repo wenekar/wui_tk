@@ -1,6 +1,7 @@
 /* Unified renderer coordinating GPU backend and optional SIMD CPU scene rasterizer. */
 
 #include "wui_tk/render.h"
+#include "base/spi/handle.h"
 #include "wui_tk/grid.h"
 #include "wui_tk/font.h"
 #include "font/spi/atlas.h"
@@ -55,7 +56,7 @@ static renderer_image *renderer_image_get(wui_tk_renderer *r, wui_tk_image_handl
     if (!r || (h.generation & RENDERER_IMAGE_TAG) == 0u) {
         return NULL;
     }
-    wui_tk_slot_handle sh = { .index = h.index, .generation = h.generation & ~RENDERER_IMAGE_TAG };
+    wui_tk_image_handle sh = { .index = h.index, .generation = h.generation & ~RENDERER_IMAGE_TAG };
     uint32_t idx = wui_tk_slot_pool_lookup(&r->images, sh);
     return (idx != 0u && idx < r->image_cap) ? &r->image_data[idx] : NULL;
 }
@@ -153,9 +154,9 @@ wui_tk_image_handle wui_tk_renderer_create_image(
     if (!rgba) {
         return wui_tk_image_handle_nil();
     }
-    wui_tk_slot_handle sh = wui_tk_slot_pool_alloc(&r->images);
+    wui_tk_image_handle sh = wui_tk_slot_pool_alloc(&r->images);
     uint32_t old_cap = r->image_cap;
-    if (wui_tk_slot_handle_is_nil(sh) || (sh.generation & RENDERER_IMAGE_TAG) != 0u ||
+    if (wui_tk_image_handle_is_nil(sh) || (sh.generation & RENDERER_IMAGE_TAG) != 0u ||
         !WUI_TK_GROW(r->image_data, r->image_cap, sh.index + 1u)) {
         (void)wui_tk_slot_pool_free(&r->images, sh);
         free(rgba);
@@ -218,7 +219,7 @@ void wui_tk_renderer_retire_image(wui_tk_renderer *r, wui_tk_image_handle image)
     }
     free(img->rgba);
     *img = (renderer_image){0};
-    (void)wui_tk_slot_pool_free(&r->images, (wui_tk_slot_handle){
+    (void)wui_tk_slot_pool_free(&r->images, (wui_tk_image_handle){
         .index = image.index,
         .generation = image.generation & ~RENDERER_IMAGE_TAG,
     });

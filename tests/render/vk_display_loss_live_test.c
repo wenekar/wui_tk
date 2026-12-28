@@ -169,8 +169,8 @@ int main(void) {
     }
 
     /* Phase 1: present at least one Vulkan grid frame before injecting display loss. */
-    uint64_t deadline = wui_tk_time_now_ms() + PHASE_TIMEOUT_MS;
-    while (st.pre_loss_presented == 0u && wui_tk_time_now_ms() < deadline) {
+    uint64_t deadline = wui_tk_time_now_ns() + WUI_TK_MS_TO_NS(PHASE_TIMEOUT_MS);
+    while (st.pre_loss_presented == 0u && wui_tk_time_now_ns() < deadline) {
         wui_tk_yasl_window_redraw(win);
         assert(yasl_loop_step(loop, 20) >= 0);
     }
@@ -187,8 +187,8 @@ int main(void) {
     wl_surface_set_buffer_scale(before_nat.wl_surface, -1);
     (void)wl_display_flush(before_nat.wl_display);
 
-    deadline = wui_tk_time_now_ms() + PHASE_TIMEOUT_MS;
-    while (!st.saw_offline && wui_tk_time_now_ms() < deadline) {
+    deadline = wui_tk_time_now_ns() + WUI_TK_MS_TO_NS(PHASE_TIMEOUT_MS);
+    while (!st.saw_offline && wui_tk_time_now_ns() < deadline) {
         assert(yasl_loop_step(loop, 10) >= 0);
         check_offline_state(&st);
     }
@@ -200,9 +200,9 @@ int main(void) {
     assert(yasl_loop_step(loop, 10) >= 0);
 
     /* Phase 3: wait for YASL to reconnect to the running compositor and rebuild the surface. */
-    deadline = wui_tk_time_now_ms() + PHASE_TIMEOUT_MS;
+    deadline = wui_tk_time_now_ns() + WUI_TK_MS_TO_NS(PHASE_TIMEOUT_MS);
     struct yasl_native after_nat = {0};
-    while (!st.restored && wui_tk_time_now_ms() < deadline) {
+    while (!st.restored && wui_tk_time_now_ns() < deadline) {
         assert(yasl_loop_step(loop, 20) >= 0);
         if (yasl_surface_get_native(st.surface, &after_nat) == 0 &&
             after_nat.wl_display != NULL && after_nat.wl_surface != NULL) {
@@ -213,9 +213,9 @@ int main(void) {
     assert(!st.close_requested);
 
     /* Phase 4: present new Vulkan grid frames after reconnection. */
-    deadline = wui_tk_time_now_ms() + PHASE_TIMEOUT_MS;
+    deadline = wui_tk_time_now_ns() + WUI_TK_MS_TO_NS(PHASE_TIMEOUT_MS);
     while (st.post_restore_presented < POST_RECONNECT_FRAMES &&
-           wui_tk_time_now_ms() < deadline) {
+           wui_tk_time_now_ns() < deadline) {
         wui_tk_yasl_window_redraw(win);
         assert(yasl_loop_step(loop, 20) >= 0);
     }

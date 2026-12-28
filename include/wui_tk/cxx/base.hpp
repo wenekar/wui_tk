@@ -1,4 +1,4 @@
-/* Header-only C++20 bindings for wui_tk base types, arenas, pools, PNG, and UTF-8/UAX#29. */
+/* Header-only C++20 bindings for wui_tk base types, arenas, PNG, and UTF-8/UAX#29. */
 
 #ifndef WUI_TK_CXX_BASE_HPP
 #define WUI_TK_CXX_BASE_HPP
@@ -7,7 +7,6 @@
 #include "wui_tk/color.h"
 #include "wui_tk/damage.h"
 #include "wui_tk/geom.h"
-#include "wui_tk/handle.h"
 #include "wui_tk/png.h"
 #include "wui_tk/str.h"
 #include "wui_tk/types.h"
@@ -121,49 +120,6 @@ public:
 
 private:
     wui_tk_arena m_arena{};
-};
-
-/* Owning RAII wrapper around wui_tk_slot_pool. */
-class SlotPool {
-public:
-    SlotPool() noexcept = default;
-
-    explicit SlotPool(uint32_t initial_capacity) noexcept {
-        (void)wui_tk_slot_pool_init(&m_pool, initial_capacity);
-    }
-
-    ~SlotPool() noexcept {
-        wui_tk_slot_pool_destroy(&m_pool);
-    }
-
-    SlotPool(const SlotPool&) = delete;
-    SlotPool& operator=(const SlotPool&) = delete;
-
-    SlotPool(SlotPool&& other) noexcept : m_pool(other.m_pool) {
-        other.m_pool = wui_tk_slot_pool{};
-    }
-
-    SlotPool& operator=(SlotPool&& other) noexcept {
-        if (this != &other) {
-            wui_tk_slot_pool_destroy(&m_pool);
-            m_pool = other.m_pool;
-            other.m_pool = wui_tk_slot_pool{};
-        }
-        return *this;
-    }
-
-    void clear() noexcept { wui_tk_slot_pool_clear(&m_pool); }
-    wui_tk_slot_handle alloc() noexcept { return wui_tk_slot_pool_alloc(&m_pool); }
-    bool free(wui_tk_slot_handle handle) noexcept { return wui_tk_slot_pool_free(&m_pool, handle); }
-    bool is_valid(wui_tk_slot_handle handle) const noexcept { return wui_tk_slot_pool_is_valid(&m_pool, handle); }
-    uint32_t lookup(wui_tk_slot_handle handle) const noexcept { return wui_tk_slot_pool_lookup(&m_pool, handle); }
-    uint32_t count() const noexcept { return wui_tk_slot_pool_count(&m_pool); }
-
-    wui_tk_slot_pool *raw() noexcept { return &m_pool; }
-    const wui_tk_slot_pool *raw() const noexcept { return &m_pool; }
-
-private:
-    wui_tk_slot_pool m_pool{};
 };
 
 /* Encodes RGBA8 pixel data into an in-memory PNG byte vector. */

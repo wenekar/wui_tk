@@ -90,8 +90,8 @@ static wui_tk_loop_work work_for(struct gate *gate, wui_tk_loop_work_fn run) {
 }
 
 static void wait_flag(_Atomic int *flag, uint32_t timeout_ms) {
-    uint32_t deadline = wui_tk_time_now_ms() + timeout_ms;
-    while (!atomic_load(flag) && (int32_t)(deadline - wui_tk_time_now_ms()) > 0) {
+    uint64_t deadline = wui_tk_time_now_ns() + WUI_TK_MS_TO_NS(timeout_ms);
+    while (!atomic_load(flag) && wui_tk_time_now_ns() < deadline) {
         usleep(200);
     }
     assert(atomic_load(flag));
@@ -106,17 +106,17 @@ static void test_submit_does_not_block(void) {
     gate.result = (void *)(uintptr_t)0x1234;
     wui_tk_loop_work work = work_for(&gate, blocking_run);
 
-    uint32_t start = wui_tk_time_now_ms();
+    uint64_t start = wui_tk_time_now_ns();
     assert(wui_tk_loop_worker_submit(worker, &work) == 0);
-    uint32_t elapsed = wui_tk_time_now_ms() - start;
-    assert(elapsed < 300u);
+    uint64_t elapsed = wui_tk_time_now_ns() - start;
+    assert(elapsed < WUI_TK_MS_TO_NS(300u));
 
     wait_flag(&gate.started, 2000u);
     assert(!atomic_load(&gate.done));
     atomic_store(&gate.release, 1);
 
-    uint32_t deadline = wui_tk_time_now_ms() + 5000u;
-    while (!atomic_load(&gate.done) && (int32_t)(deadline - wui_tk_time_now_ms()) > 0) {
+    uint64_t deadline = wui_tk_time_now_ns() + WUI_TK_MS_TO_NS(5000u);
+    while (!atomic_load(&gate.done) && wui_tk_time_now_ns() < deadline) {
         yasl_loop_step(loop, 5);
     }
     assert(atomic_load(&gate.done));

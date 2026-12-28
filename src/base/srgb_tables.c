@@ -76,19 +76,14 @@ static uint8_t srgb_coverage_raw(int32_t fg_s, int32_t bg_s, uint8_t a) {
     return (uint8_t)c;
 }
 
-uint8_t wui_tk_blend_channel_u8(uint8_t fg, uint8_t bg, uint8_t alpha) {
-    srgb_ensure_luts();
-    return wui_tk_blend_channel_lut(fg, bg, alpha);
-}
-
-uint32_t wui_tk_blend_lum16_u32(uint32_t rgb) {
+static uint32_t blend_lum16_u32(uint32_t rgb) {
     srgb_ensure_luts();
     return (2126u * wui_tk_srgb_to_linear[(rgb >> 16) & 0xFFu] +
             7152u * wui_tk_srgb_to_linear[(rgb >> 8) & 0xFFu] +
              722u * wui_tk_srgb_to_linear[rgb & 0xFFu] + 5000u) / 10000u;
 }
 
-uint8_t wui_tk_blend_correct_coverage_u8(int32_t fg_l, int32_t bg_l, uint8_t alpha) {
+static uint8_t blend_correct_coverage_u8(int32_t fg_l, int32_t bg_l, uint8_t alpha) {
     int32_t diff = fg_l - bg_l;
     if (diff > -66 && diff < 66) {
         return alpha;
@@ -115,32 +110,7 @@ uint8_t wui_tk_blend_correct_channel_u8(int32_t fg_c, int32_t bg_c, uint8_t cov)
     return srgb_coverage_raw(fg_c & 0xFF, bg_c & 0xFF, cov);
 }
 
-uint32_t wui_tk_blend_subpx_u32(
-    uint32_t fg, uint32_t bg, uint8_t subpx_r, uint8_t subpx_g, uint8_t subpx_b) {
-    if (!subpx_r && !subpx_g && !subpx_b) {
-        return bg;
-    }
-    uint8_t fg_r = (uint8_t)((fg >> 16) & 0xFFu);
-    uint8_t fg_g = (uint8_t)((fg >> 8) & 0xFFu);
-    uint8_t fg_b = (uint8_t)(fg & 0xFFu);
-    uint8_t bg_r = (uint8_t)((bg >> 16) & 0xFFu);
-    uint8_t bg_g = (uint8_t)((bg >> 8) & 0xFFu);
-    uint8_t bg_b = (uint8_t)(bg & 0xFFu);
-
-    uint8_t ar = wui_tk_blend_correct_channel_u8((int32_t)fg_r, (int32_t)bg_r, subpx_r);
-    uint8_t ag = wui_tk_blend_correct_channel_u8((int32_t)fg_g, (int32_t)bg_g, subpx_g);
-    uint8_t ab = wui_tk_blend_correct_channel_u8((int32_t)fg_b, (int32_t)bg_b, subpx_b);
-
-    uint32_t r = wui_tk_blend_channel_lut(fg_r, bg_r, ar);
-    uint32_t g = wui_tk_blend_channel_lut(fg_g, bg_g, ag);
-    uint32_t b = wui_tk_blend_channel_lut(fg_b, bg_b, ab);
-
-    uint32_t out_a = wui_tk_blend_out_alpha(
-        bg >> 24, wui_tk_blend_max3(subpx_r, subpx_g, subpx_b));
-    return (out_a << 24) | (r << 16) | (g << 8) | b;
-}
-
-uint32_t wui_tk_blend_px_lum_u32(
+static uint32_t blend_px_lum_u32(
     uint32_t fg, uint32_t bg, int32_t fg_l, int32_t bg_l, uint8_t alpha) {
     if (!alpha) {
         return bg;
@@ -148,7 +118,7 @@ uint32_t wui_tk_blend_px_lum_u32(
     if (alpha == 255u) {
         return fg;
     }
-    alpha = wui_tk_blend_correct_coverage_u8(fg_l, bg_l, alpha);
+    alpha = blend_correct_coverage_u8(fg_l, bg_l, alpha);
     if (!alpha) {
         return bg;
     }
@@ -163,6 +133,6 @@ uint32_t wui_tk_blend_px_lum_u32(
 }
 
 uint32_t wui_tk_blend_px_u32(uint32_t fg, uint32_t bg, uint8_t alpha) {
-    return wui_tk_blend_px_lum_u32(
-        fg, bg, (int32_t)wui_tk_blend_lum16_u32(fg), (int32_t)wui_tk_blend_lum16_u32(bg), alpha);
+    return blend_px_lum_u32(
+        fg, bg, (int32_t)blend_lum16_u32(fg), (int32_t)blend_lum16_u32(bg), alpha);
 }

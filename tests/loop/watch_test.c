@@ -9,6 +9,7 @@
 #endif
 
 #include "wui_tk/host_yasl.h"
+#include "../common/temp_path.h"
 
 #include <yasl/yasl.h>
 
@@ -42,8 +43,8 @@ static void on_change(void *userdata, const char *path, unsigned events) {
 }
 
 static bool step_until(struct capture *capture, yasl_loop *loop, int target, int timeout_ms) {
-    uint32_t deadline = wui_tk_time_now_ms() + (uint32_t)timeout_ms;
-    while (capture->count < target && (int32_t)(deadline - wui_tk_time_now_ms()) > 0) {
+    uint64_t deadline = wui_tk_time_now_ns() + WUI_TK_MS_TO_NS((uint64_t)timeout_ms);
+    while (capture->count < target && wui_tk_time_now_ns() < deadline) {
         yasl_loop_step(loop, 5);
     }
     return capture->count >= target;
@@ -56,9 +57,9 @@ static void pump_quiet(yasl_loop *loop, int steps) {
 }
 
 int main(void) {
-    char directory[] = "/tmp/wui-tk-watch-XXXXXX";
-    assert(mkdtemp(directory));
-    char file[PATH_MAX];
+    char directory[PATH_MAX];
+    assert(wui_tk_test_temp_dir(directory, sizeof(directory), "wui-tk-watch-XXXXXX"));
+    char file[PATH_MAX + 32];
     assert(snprintf(file, sizeof(file), "%s/file.txt", directory) > 0);
     int fd = open(file, O_CREAT | O_WRONLY | O_APPEND, 0600);
     assert(fd >= 0);
@@ -90,7 +91,7 @@ int main(void) {
     pump_quiet(loop, 4);
     assert(file_events.count == before + 1);
 
-    char missing[PATH_MAX];
+    char missing[PATH_MAX + 32];
     assert(snprintf(missing, sizeof(missing), "%s/missing.txt", directory) > 0);
     errno = 0;
     assert(wui_tk_fs_watch_add(loop, missing, on_change, &file_events) == NULL);
@@ -100,7 +101,7 @@ int main(void) {
     struct wui_tk_fs_watch *directory_watch =
         wui_tk_fs_watch_add(loop, directory, on_change, &directory_events);
     assert(directory_watch);
-    char created[PATH_MAX];
+    char created[PATH_MAX + 32];
     assert(snprintf(created, sizeof(created), "%s/new.txt", directory) > 0);
     int created_fd = open(created, O_CREAT | O_WRONLY, 0600);
     assert(created_fd >= 0);

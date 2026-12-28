@@ -84,6 +84,22 @@ uint32_t seat_held_press_serial(const struct seat *s)
     return seat_has_held_press(s) ? s->press_serial : 0;
 }
 
+/* The seat whose held press on the root of `surface` supplies an implicit-grab
+ * serial, preferring the seat that last delivered input. */
+struct seat *seat_with_held_press(struct wayland_display *c, struct wayland_surface *surface)
+{
+    if (!c || !surface) return NULL;
+    struct wayland_surface *root = surface_root(surface);
+    struct seat *active = c->active_seat ? c->active_seat : c->seats;
+    if (active && active->proxy && seat_held_press_serial(active) &&
+        surface_root(active->press_surface) == root)
+        return active;
+    for (struct seat *s = c->seats; s; s = s->next)
+        if (s->proxy && seat_held_press_serial(s) && surface_root(s->press_surface) == root)
+            return s;
+    return NULL;
+}
+
 void seat_clear_press_if_idle(struct seat *s)
 {
     if (!seat_has_held_press(s)) { s->press_surface = NULL; s->press_serial = 0; }

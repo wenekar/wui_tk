@@ -719,7 +719,7 @@ static int case_external_vk_image(void) {
     wui_tk_image_handle unref_handle = wui_tk_gpu_register_external(ctx, &unref_desc);
     assert(!wui_tk_image_handle_is_nil(unref_handle));
     uint32_t unref_idx = wui_tk_slot_pool_lookup(
-        &ctx->image_pool, wui_tk_slot_handle_from_image(unref_handle));
+        &ctx->image_pool, unref_handle);
     assert(unref_idx != 0u);
 
     wui_tk_scene scene = {0};

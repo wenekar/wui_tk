@@ -63,7 +63,7 @@ wui_tk_palette wui_tk_palette_preset(wui_tk_theme_preset preset) {
             p.text_muted = wui_tk_rgb(152, 160, 174);
             p.accent = wui_tk_rgb(96, 170, 255);
             p.accent_hover = wui_tk_color_lighten(p.accent, 0.25f);
-            p.accent_soft = wui_tk_color_with_alpha(p.accent, 48.0f / 255.0f);
+            p.accent_soft = wui_tk_color_scale_alpha(p.accent, 48.0f / 255.0f);
             p.action = wui_tk_rgb(30, 96, 196);
             p.action_hover = wui_tk_rgb(40, 112, 214);
             p.action_active = wui_tk_rgb(24, 78, 162);
@@ -82,7 +82,7 @@ wui_tk_palette wui_tk_palette_preset(wui_tk_theme_preset preset) {
             p.text_muted = wui_tk_rgb(186, 189, 196);
             p.accent = wui_tk_rgb(112, 180, 255);
             p.accent_hover = wui_tk_color_lighten(p.accent, 0.25f);
-            p.accent_soft = wui_tk_color_with_alpha(p.accent, 48.0f / 255.0f);
+            p.accent_soft = wui_tk_color_scale_alpha(p.accent, 48.0f / 255.0f);
             p.action = wui_tk_rgb(34, 104, 210);
             p.action_hover = wui_tk_rgb(48, 122, 230);
             p.action_active = wui_tk_rgb(26, 84, 174);
@@ -413,7 +413,7 @@ wui_tk_status wui_tk_palette_builder_build(
     wui_tk_palette p = builder->initialized ? builder->palette : make_dark_base();
     if (builder->derive_accent && !builder->has_explicit_accent_derived) {
         p.accent_hover = wui_tk_color_lighten(p.accent, 0.25f);
-        p.accent_soft = wui_tk_color_with_alpha(p.accent, 48.0f / 255.0f);
+        p.accent_soft = wui_tk_color_scale_alpha(p.accent, 48.0f / 255.0f);
     }
     wui_tk_status st = wui_tk_palette_validate(&p, out_error);
     if (st != WUI_TK_OK) {

@@ -1012,7 +1012,3 @@ void wui_tk_label_set_action_id(wui_tk_label *label, int32_t id) {
     label_ensure_init(label);
     label->state.action_id = id;
 }
-
-void wui_tk_label_set_disabled(wui_tk_label *label, bool disabled) {
-    wui_tk_widget_set_disabled(wui_tk_label_widget(label), disabled);
-}

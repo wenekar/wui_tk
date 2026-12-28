@@ -139,6 +139,8 @@ bool wui_tk_yasl_gpu_draw(
     wui_tk_yasl_window *w = (wui_tk_yasl_window *)yasl_surface_get_userdata(s);
     if (w && w->surface == s) {
         wv->drawable.allow_tearing = w->unpaced;
+        wv->drawable.transparent = w->ui.mounted && w->ui.background == 0u &&
+                                   yasl_get_backend() == YASL_BACKEND_WAYLAND;
         wv->drawable.present = &w->hook;
     } else {
         wv->drawable.present = NULL;

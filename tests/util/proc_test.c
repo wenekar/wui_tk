@@ -107,9 +107,9 @@ static void test_reap(void) {
     assert(wui_tk_proc_reap(&child, &status) == 0);
     close(child.in_fd);
     child.in_fd = -1;
-    uint64_t deadline = wui_tk_time_now_ms() + 5000u;
+    uint64_t deadline = wui_tk_time_now_ns() + WUI_TK_MS_TO_NS(5000u);
     int reaped = 0;
-    while (!reaped && wui_tk_time_now_ms() < deadline) {
+    while (!reaped && wui_tk_time_now_ns() < deadline) {
         reaped = wui_tk_proc_reap(&child, &status);
         assert(reaped >= 0);
         if (!reaped) {

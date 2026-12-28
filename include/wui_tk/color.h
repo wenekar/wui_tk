@@ -61,9 +61,6 @@ WUI_TK_EXPORT uint8_t wui_tk_linear_to_srgb_u8(float linear);
 /* Interpolates linearly between from and to channel-by-channel for t clamped to [0, 1]. */
 WUI_TK_EXPORT wui_tk_color wui_tk_color_lerp(wui_tk_color from, wui_tk_color to, float t);
 
-/* Returns c with its alpha channel multiplied by alpha clamped to [0, 1]. */
-WUI_TK_EXPORT wui_tk_color wui_tk_color_with_alpha(wui_tk_color c, float alpha);
-
 /* Returns c with its alpha channel scaled by opacity clamped to [0, 1]. */
 WUI_TK_EXPORT wui_tk_color wui_tk_color_scale_alpha(wui_tk_color c, float opacity);
 
@@ -104,25 +101,8 @@ static inline uint32_t wui_tk_blend_out_alpha(uint32_t bg_a, uint32_t a) {
     return bg_a == 255u ? 255u : a + (bg_a * (255u - a) + 127u) / 255u;
 }
 
-/* Linear-light blends 8-bit foreground channel fg over background channel bg at coverage alpha [0, 255]. */
-WUI_TK_EXPORT uint8_t wui_tk_blend_channel_u8(uint8_t fg, uint8_t bg, uint8_t alpha);
-
-/* Returns 16-bit linear luminance [0, 65535] for packed 0xAARRGGBB color rgb. */
-WUI_TK_EXPORT uint32_t wui_tk_blend_lum16_u32(uint32_t rgb);
-
-/* Adjusts alpha coverage to compensate for sRGB gamma perception between linear fg_l and bg_l. */
-WUI_TK_EXPORT uint8_t wui_tk_blend_correct_coverage_u8(int32_t fg_l, int32_t bg_l, uint8_t alpha);
-
 /* Adjusts coverage cov to compensate for sRGB gamma perception between 8-bit sRGB channels fg_c and bg_c. */
 WUI_TK_EXPORT uint8_t wui_tk_blend_correct_channel_u8(int32_t fg_c, int32_t bg_c, uint8_t cov);
-
-/* Linear-light blends packed 0xAARRGGBB fg over bg using RGB subpixel coverages. */
-WUI_TK_EXPORT uint32_t wui_tk_blend_subpx_u32(
-    uint32_t fg, uint32_t bg, uint8_t subpx_r, uint8_t subpx_g, uint8_t subpx_b);
-
-/* Linear-light blends packed 0xAARRGGBB fg over bg using precomputed linear luminances and alpha. */
-WUI_TK_EXPORT uint32_t wui_tk_blend_px_lum_u32(
-    uint32_t fg, uint32_t bg, int32_t fg_l, int32_t bg_l, uint8_t alpha);
 
 /* Linear-light blends packed 0xAARRGGBB fg over bg at scalar coverage alpha [0, 255]. */
 WUI_TK_EXPORT uint32_t wui_tk_blend_px_u32(uint32_t fg, uint32_t bg, uint8_t alpha);

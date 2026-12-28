@@ -1613,8 +1613,8 @@ static void paint_cpu_instance(
 
     if (!(xf.fade <= 0.0f)) {
         float opacity = wui_tk_xform_opacity(xf);
-        fill = wui_tk_color_with_alpha(fill, opacity);
-        border = wui_tk_color_with_alpha(border, opacity);
+        fill = wui_tk_color_scale_alpha(fill, opacity);
+        border = wui_tk_color_scale_alpha(border, opacity);
     }
     if (fill.a == 0u && border.a == 0u) {
         return;

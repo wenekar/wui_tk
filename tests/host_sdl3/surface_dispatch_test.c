@@ -1,3 +1,4 @@
+#include "../../src/ui/widgets_internal.h"
 #include "wui_tk/host_sdl3.h"
 #include "wui_tk/ui.h"
 #include "wui_tk/view.h"

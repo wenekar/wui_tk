@@ -2457,7 +2457,7 @@ static void scene_gradient(
     float opacity = wui_tk_xform_opacity(xf);
     float color0[4];
     gpu_color_lut(wui_tk_color_to_argb32(op->color0), opacity, color0);
-    wui_tk_color c1 = wui_tk_color_with_alpha(op->color1, opacity);
+    wui_tk_color c1 = wui_tk_color_scale_alpha(op->color1, opacity);
     wui_tk_rect2i eff_clip = wui_tk_rect2i_intersect(clip, canvas_rect);
     wui_tk_rect2i scissor = choose_scissor(b, op->bounds_px, eff_clip, canvas_rect);
     struct wui_tk_gpu_cmd *c =

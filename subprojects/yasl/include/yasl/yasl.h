@@ -208,6 +208,12 @@ struct yasl_text_input {
 YASL_API int yasl_surface_set_text_input(yasl_surface *surface, const struct yasl_text_input *input);
 
 enum yasl_edge { YASL_EDGE_TOP = 1, YASL_EDGE_BOTTOM = 2, YASL_EDGE_LEFT = 4, YASL_EDGE_RIGHT = 8 };
+/** Starts a system move when edges is 0, or a resize from one edge or a corner
+ * (two adjacent YASL_EDGE_* values). Call synchronously on a primary pointer
+ * press of a toplevel, because the active press supplies the serial. Returns 0,
+ * -EINVAL for a popup or an invalid edge, -ENOTSUP when the backend or window
+ * manager does not support the request, or -ESTALE without a press in progress. */
+YASL_API int yasl_surface_begin_move_resize(yasl_surface *surface, unsigned edges);
 /** A rectangle in logical units from the top left of the content. */
 struct yasl_rect {
     double x, y, width, height;

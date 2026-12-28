@@ -534,7 +534,7 @@ static void test_powerline_extra_suppresses_lcd_subpx(void) {
 
     const char *tmp = getenv("TMPDIR");
     if (!tmp || !tmp[0]) {
-        tmp = "/tmp";
+        tmp = ".";
     }
     char path[512];
     int n = snprintf(path, sizeof(path), "%s/wui_tk_pl_extra_XXXXXX.ttf", tmp);

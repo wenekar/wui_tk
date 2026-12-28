@@ -1,6 +1,7 @@
 #include "../../src/ui/widgets_internal.h"
 
 #include <assert.h>
+#include <limits.h>
 #include <string.h>
 
 #include "ui_test_helpers.h"
@@ -139,7 +140,7 @@ static void button_activation_and_disabled_test(void) {
     assert(wui_tk_widget_event(&button.widget, &release));
     assert(count == 1 && !wui_tk_button_is_pressed(&button));
 
-    wui_tk_button_set_disabled(&button, true);
+    wui_tk_widget_set_disabled(wui_tk_button_widget(&button), true);
     assert(!wui_tk_widget_event(&button.widget, &press));
     assert(!wui_tk_button_is_pressed(&button));
     assert(count == 1);
@@ -173,6 +174,187 @@ static void button_long_text_test(void) {
     assert(strlen(wui_tk_button_text(&button)) == sizeof(text) - 2);
     assert(wui_tk_button_set_text(&button, NULL) == WUI_TK_OK);
     assert(!wui_tk_button_text(&button)[0]);
+    wui_tk_widget_destroy(&button.widget);
+}
+
+static void button_icon_test(void) {
+    /* Existing IDs keep their numeric values after the public enum move. */
+    assert(WUI_TK_SVG_NONE == 0 && WUI_TK_SVG_CHECK == 1 &&
+           WUI_TK_SVG_CHEVRON_DOWN == 2 && WUI_TK_SVG_CHEVRON_RIGHT == 3 &&
+           WUI_TK_SVG_CLOSE == 4 && WUI_TK_SVG_PLUS == 5);
+
+    /* Every icon paints paths instead of the text while the label and tooltip remain. */
+    for (int id = (int)WUI_TK_SVG_CHECK; id < (int)WUI_TK_SVG_COUNT; id++) {
+        wui_tk_button button = {0};
+        wui_tk_button_init(&button);
+        assert(wui_tk_button_set_text(&button, "Tool") == WUI_TK_OK);
+        wui_tk_button_set_icon(&button, (wui_tk_svg_icon_id)id);
+        wui_tk_widget_set_fixed_size(&button.widget, wui_tk_vec2i_make(24, 24));
+        wui_tk_widget_place(&button.widget, wui_tk_rect2i_make(4, 4, 24, 24));
+        wui_tk_scene scene = {0};
+        assert(build_scene(&button.widget, &scene));
+        bool path = false, text = false;
+        for (uint32_t i = 0; i < scene.op_count; i++) {
+            path = path || scene.ops[i].kind == WUI_TK_OP_PATH;
+            text = text || scene.ops[i].kind == WUI_TK_OP_GRID_TEXT;
+        }
+        assert(path && !text);
+        assert(strcmp(wui_tk_button_text(&button), "Tool") == 0);
+        assert(strcmp(wui_tk_widget_tooltip(&button.widget), "Tool") == 0);
+        wui_tk_scene_destroy(&scene);
+        wui_tk_widget_destroy(&button.widget);
+    }
+
+    /* The icon is centered in the button, shrinks the natural width, and keeps its name. */
+    wui_tk_button button = {0};
+    wui_tk_button_init(&button);
+    assert(wui_tk_button_set_text(&button, "A long button label") == WUI_TK_OK);
+    wui_tk_constraints limits = { .max = { .x = 400, .y = 100 } };
+    wui_tk_vec2i text_size = wui_tk_widget_measure(&button.widget, limits);
+    wui_tk_button_set_icon(&button, WUI_TK_SVG_SETTINGS);
+    wui_tk_vec2i icon_size = wui_tk_widget_measure(&button.widget, limits);
+    assert(icon_size.x < text_size.x && icon_size.y == text_size.y);
+    assert(strcmp(wui_tk_button_text(&button), "A long button label") == 0);
+
+    wui_tk_accessibility_tree tree = {0};
+    assert(wui_tk_accessibility_tree_build(&button.widget, &tree));
+    const wui_tk_accessibility_node *node =
+        wui_tk_accessibility_tree_find(&tree, wui_tk_widget_accessibility_id(&button.widget));
+    assert(node && !strcmp(node->name, "A long button label"));
+    wui_tk_accessibility_tree_destroy(&tree);
+
+    wui_tk_widget_set_fixed_size(&button.widget, wui_tk_vec2i_make(40, 20));
+    wui_tk_widget_place(&button.widget, wui_tk_rect2i_make(5, 5, 40, 20));
+    wui_tk_scene scene = {0};
+    assert(build_scene(&button.widget, &scene));
+    int32_t min_x = INT32_MAX, min_y = INT32_MAX;
+    int32_t max_x = INT32_MIN, max_y = INT32_MIN;
+    for (uint32_t i = 0; i < scene.op_count; i++) {
+        const wui_tk_scene_op *op = &scene.ops[i];
+        if (op->kind != WUI_TK_OP_PATH) {
+            continue;
+        }
+        min_x = op->bounds_px.x < min_x ? op->bounds_px.x : min_x;
+        min_y = op->bounds_px.y < min_y ? op->bounds_px.y : min_y;
+        max_x = op->bounds_px.x + op->bounds_px.width > max_x
+            ? op->bounds_px.x + op->bounds_px.width : max_x;
+        max_y = op->bounds_px.y + op->bounds_px.height > max_y
+            ? op->bounds_px.y + op->bounds_px.height : max_y;
+    }
+    assert(max_x > min_x && max_y > min_y);
+    int32_t path_center2 = min_x + max_x;
+    int32_t box_center2 = button.widget.bounds.x * 2 + button.widget.bounds.width;
+    assert(path_center2 - box_center2 >= -2 && path_center2 - box_center2 <= 2);
+    int32_t path_center_y2 = min_y + max_y;
+    int32_t box_center_y2 = button.widget.bounds.y * 2 + button.widget.bounds.height;
+    assert(path_center_y2 - box_center_y2 >= -2 && path_center_y2 - box_center_y2 <= 2);
+    wui_tk_scene_destroy(&scene);
+
+    /* Restoring text clears only the automatic tooltip and paints the text again. */
+    assert(strcmp(wui_tk_widget_tooltip(&button.widget), "A long button label") == 0);
+    wui_tk_button_set_icon(&button, WUI_TK_SVG_NONE);
+    assert(wui_tk_widget_tooltip(&button.widget) == NULL);
+    assert(build_scene(&button.widget, &scene));
+    bool text = false;
+    for (uint32_t i = 0; i < scene.op_count; i++) {
+        text = text || scene.ops[i].kind == WUI_TK_OP_GRID_TEXT;
+    }
+    assert(text);
+    wui_tk_scene_destroy(&scene);
+
+    /* A caller tooltip survives icon changes, and an out-of-range icon restores text. */
+    assert(wui_tk_widget_set_tooltip(&button.widget, "Custom") == WUI_TK_OK);
+    wui_tk_button_set_icon(&button, WUI_TK_SVG_PLAY);
+    assert(strcmp(wui_tk_widget_tooltip(&button.widget), "Custom") == 0);
+    wui_tk_button_set_icon(&button, WUI_TK_SVG_COUNT);
+    assert(strcmp(wui_tk_widget_tooltip(&button.widget), "Custom") == 0);
+    assert(build_scene(&button.widget, &scene));
+    text = false;
+    for (uint32_t i = 0; i < scene.op_count; i++) {
+        text = text || scene.ops[i].kind == WUI_TK_OP_GRID_TEXT;
+    }
+    assert(text);
+    wui_tk_scene_destroy(&scene);
+    wui_tk_widget_destroy(&button.widget);
+
+    /* The automatic tooltip follows text updates until the caller replaces it. */
+    wui_tk_button_init(&button);
+    assert(wui_tk_button_set_text(&button, "Play") == WUI_TK_OK);
+    wui_tk_button_set_icon(&button, WUI_TK_SVG_PLAY);
+    assert(strcmp(wui_tk_widget_tooltip(&button.widget), "Play") == 0);
+    assert(wui_tk_button_set_text(&button, "Run") == WUI_TK_OK);
+    assert(strcmp(wui_tk_widget_tooltip(&button.widget), "Run") == 0);
+    assert(wui_tk_widget_set_tooltip(&button.widget, "Custom") == WUI_TK_OK);
+    assert(wui_tk_button_set_text(&button, "Pause") == WUI_TK_OK);
+    assert(strcmp(wui_tk_widget_tooltip(&button.widget), "Custom") == 0);
+    wui_tk_button_set_icon(&button, WUI_TK_SVG_NONE);
+    assert(strcmp(wui_tk_widget_tooltip(&button.widget), "Custom") == 0);
+    wui_tk_widget_destroy(&button.widget);
+
+    /* An explicit tooltip set before the icon survives later icon changes. */
+    wui_tk_button_init(&button);
+    assert(wui_tk_button_set_text(&button, "Stop") == WUI_TK_OK);
+    assert(wui_tk_widget_set_tooltip(&button.widget, "Before") == WUI_TK_OK);
+    wui_tk_button_set_icon(&button, WUI_TK_SVG_STOP);
+    assert(strcmp(wui_tk_widget_tooltip(&button.widget), "Before") == 0);
+    assert(wui_tk_button_set_text(&button, "Halt") == WUI_TK_OK);
+    assert(strcmp(wui_tk_widget_tooltip(&button.widget), "Before") == 0);
+    wui_tk_button_set_icon(&button, WUI_TK_SVG_NONE);
+    assert(strcmp(wui_tk_widget_tooltip(&button.widget), "Before") == 0);
+
+    /* An explicit accessible name overrides the text and survives icon changes. */
+    assert(wui_tk_widget_set_accessible_name(&button.widget, "Stop control"));
+    wui_tk_button_set_icon(&button, WUI_TK_SVG_STOP);
+    wui_tk_accessibility_tree name_tree = {0};
+    assert(wui_tk_accessibility_tree_build(&button.widget, &name_tree));
+    const wui_tk_accessibility_node *name_node =
+        wui_tk_accessibility_tree_find(&name_tree, wui_tk_widget_accessibility_id(&button.widget));
+    assert(name_node && !strcmp(name_node->name, "Stop control"));
+    wui_tk_accessibility_tree_destroy(&name_tree);
+    wui_tk_widget_destroy(&button.widget);
+
+    /* Empty text clears the automatic tooltip, and new text restores it. */
+    wui_tk_button_init(&button);
+    assert(wui_tk_button_set_text(&button, "Play") == WUI_TK_OK);
+    wui_tk_button_set_icon(&button, WUI_TK_SVG_PLAY);
+    assert(wui_tk_button_set_text(&button, NULL) == WUI_TK_OK);
+    assert(wui_tk_widget_tooltip(&button.widget) == NULL);
+    assert(wui_tk_button_set_text(&button, "Resume") == WUI_TK_OK);
+    assert(strcmp(wui_tk_widget_tooltip(&button.widget), "Resume") == 0);
+    wui_tk_widget_destroy(&button.widget);
+
+    /* A trailing icon keeps its text, accessible name, and no automatic tooltip. */
+    wui_tk_button_init(&button);
+    button.state.trailing_icon = (uint8_t)WUI_TK_SVG_CHEVRON_DOWN;
+    assert(wui_tk_button_set_text(&button, "Choices") == WUI_TK_OK);
+    assert(wui_tk_widget_tooltip(&button.widget) == NULL);
+    wui_tk_widget_set_fixed_size(&button.widget, wui_tk_vec2i_make(80, 24));
+    wui_tk_widget_place(&button.widget, wui_tk_rect2i_make(0, 0, 80, 24));
+    assert(build_scene(&button.widget, &scene));
+    bool trail_path = false, trail_text = false;
+    for (uint32_t i = 0; i < scene.op_count; i++) {
+        trail_path = trail_path || scene.ops[i].kind == WUI_TK_OP_PATH;
+        trail_text = trail_text || scene.ops[i].kind == WUI_TK_OP_GRID_TEXT;
+    }
+    assert(trail_path && trail_text);
+    wui_tk_scene_destroy(&scene);
+    name_tree = (wui_tk_accessibility_tree){0};
+    assert(wui_tk_accessibility_tree_build(&button.widget, &name_tree));
+    name_node = wui_tk_accessibility_tree_find(
+        &name_tree, wui_tk_widget_accessibility_id(&button.widget));
+    assert(name_node && !strcmp(name_node->name, "Choices"));
+    wui_tk_accessibility_tree_destroy(&name_tree);
+    wui_tk_button_set_icon(&button, WUI_TK_SVG_PLAY);
+    assert(button.state.trailing_icon == WUI_TK_SVG_CHEVRON_DOWN);
+    wui_tk_button_set_icon(&button, WUI_TK_SVG_NONE);
+    assert(build_scene(&button.widget, &scene));
+    trail_path = false, trail_text = false;
+    for (uint32_t i = 0; i < scene.op_count; i++) {
+        trail_path = trail_path || scene.ops[i].kind == WUI_TK_OP_PATH;
+        trail_text = trail_text || scene.ops[i].kind == WUI_TK_OP_GRID_TEXT;
+    }
+    assert(trail_path && trail_text);
+    wui_tk_scene_destroy(&scene);
     wui_tk_widget_destroy(&button.widget);
 }
 
@@ -409,7 +591,7 @@ static void disabling_clears_focus_test(void) {
     wui_tk_surface_set_root(&surface, &button.widget);
     wui_tk_surface_focus(&surface, &button.widget);
     assert(wui_tk_widget_has_focus(&button.widget));
-    wui_tk_button_set_disabled(&button, true);
+    wui_tk_widget_set_disabled(wui_tk_button_widget(&button), true);
     assert(!wui_tk_widget_has_focus(&button.widget));
     assert(!wui_tk_button_is_pressed(&button));
     assert(!(wui_tk_widget_style_pseudo(&button.widget) & WUI_TK_CSS_PSEUDO_HOVER));
@@ -429,12 +611,12 @@ static void disabled_button_leaves_tab_order_test(void) {
     assert(wui_tk_widget_add_child(wui_tk_box_widget(&panel), &second.widget));
     wui_tk_surface_set_root(&context, wui_tk_box_widget(&panel));
 
-    wui_tk_button_set_disabled(&first, true);
+    wui_tk_widget_set_disabled(wui_tk_button_widget(&first), true);
     assert(!wui_tk_widget_is_focusable(&first.widget));
     assert(wui_tk_surface_focus_next(&context));
     assert(wui_tk_surface_focused(&context) == &second.widget);
 
-    wui_tk_button_set_disabled(&first, false);
+    wui_tk_widget_set_disabled(wui_tk_button_widget(&first), false);
     assert(wui_tk_widget_is_focusable(&first.widget));
     assert(wui_tk_surface_focus_next(&context));
     assert(wui_tk_surface_focused(&context) == &first.widget);
@@ -621,6 +803,7 @@ int main(void) {
     label_utf8_storage_test();
     button_activation_and_disabled_test();
     button_long_text_test();
+    button_icon_test();
     button_paint_and_focus_test();
     button_key_activation_test();
     context_requests_state_redraw_test();

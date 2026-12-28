@@ -283,6 +283,10 @@ struct yasl_backend_ops {
     /* Optional; NULL means ENOTSUP. Returns false for a toplevel without the
      * title bar overlay. */
     bool (*surface_set_titlebar_style)(struct yasl_surface *s, enum yasl_private_titlebar_style style);
+    /* Optional; NULL means ENOTSUP. Start an interactive move when edges is 0
+     * or a resize from a YASL_EDGE_* mask using the active press, or return
+     * false with errno set (ESTALE without one). */
+    bool (*surface_start_interactive_move_resize)(struct yasl_surface *s, unsigned edges);
     bool (*surface_update_text_input)(struct yasl_surface *);
     const char *(*surface_ime_preedit)(const struct yasl_surface *s);
     bool (*surface_ime_preedit_cursor)(const struct yasl_surface *s, int *begin, int *end);

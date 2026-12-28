@@ -776,7 +776,7 @@ static bool node_set_props(wui_tk_view_node *node, wui_tk_view_error *error) {
         wui_tk_label_set_wrap(label, (wui_tk_label_wrap)desc->props.label.wrap);
         wui_tk_label_set_align(label, (wui_tk_label_align)desc->props.label.align);
         wui_tk_label_set_selectable(label, desc->props.label.selectable != 0u);
-        wui_tk_label_set_disabled(label, desc->props.label.disabled != 0u);
+        wui_tk_widget_set_disabled(&label->widget, desc->props.label.disabled != 0u);
         wui_tk_label_set_action_id(label, desc->action_id);
         return true;
     }
@@ -793,7 +793,7 @@ static bool node_set_props(wui_tk_view_node *node, wui_tk_view_error *error) {
             *error = WUI_TK_VIEW_ERR_INIT_FAILED;
             return false;
         }
-        wui_tk_button_set_disabled(button, desc->props.button.disabled != 0u);
+        wui_tk_widget_set_disabled(&button->widget, desc->props.button.disabled != 0u);
         wui_tk_button_set_action_id(button, desc->action_id);
         return true;
     }
@@ -813,7 +813,7 @@ static bool node_set_props(wui_tk_view_node *node, wui_tk_view_error *error) {
             return false;
         }
         wui_tk_toggle_set_checked(toggle, desc->props.checkbox.checked != 0u);
-        wui_tk_toggle_set_disabled(toggle, desc->props.checkbox.disabled != 0u);
+        wui_tk_widget_set_disabled(&toggle->widget, desc->props.checkbox.disabled != 0u);
         wui_tk_toggle_set_action_id(toggle, desc->action_id);
         return true;
     }
@@ -903,7 +903,7 @@ static bool node_set_props(wui_tk_view_node *node, wui_tk_view_error *error) {
         wui_tk_slider_set_range(slider, desc->props.slider.min, desc->props.slider.max);
         wui_tk_slider_set_step(slider, desc->props.slider.step);
         wui_tk_slider_set_value(slider, desc->props.slider.value);
-        wui_tk_slider_set_disabled(slider, desc->props.slider.disabled);
+        wui_tk_widget_set_disabled(&slider->widget, desc->props.slider.disabled);
         wui_tk_slider_set_action_id(slider, desc->action_id);
         return true;
     }

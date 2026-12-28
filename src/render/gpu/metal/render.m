@@ -7,7 +7,7 @@
 #import <simd/simd.h>
 
 #include "wui_tk/gpu.h"
-#include "wui_tk/handle.h"
+#include "base/spi/handle.h"
 #include "wui_tk/types.h"
 #include "render/gpu/metal/frame_log.h"
 #include "render/gpu/metal/metal_shader_source.h"
@@ -642,16 +642,16 @@ static void retire_mtl_objects(wui_tk_gpu_context *ctx, id<MTLTexture> texture, 
 }
 
 /* Allocates an image pool slot and grows image_slots to cover it. Returns nil on failure. */
-static wui_tk_slot_handle alloc_mtl_image_slot(wui_tk_gpu_context *ctx) {
-    wui_tk_slot_handle sh = wui_tk_slot_pool_alloc(&ctx->image_pool);
-    if (wui_tk_slot_handle_is_nil(sh)) {
+static wui_tk_image_handle alloc_mtl_image_slot(wui_tk_gpu_context *ctx) {
+    wui_tk_image_handle sh = wui_tk_slot_pool_alloc(&ctx->image_pool);
+    if (wui_tk_image_handle_is_nil(sh)) {
         return sh;
     }
     if (sh.index >= ctx->image_slots_cap) {
         uint32_t old_cap = ctx->image_slots_cap;
         if (!WUI_TK_GROW(ctx->image_slots, ctx->image_slots_cap, sh.index + 1u)) {
             wui_tk_slot_pool_free(&ctx->image_pool, sh);
-            return wui_tk_slot_handle_nil();
+            return wui_tk_image_handle_nil();
         }
         memset(ctx->image_slots + old_cap, 0,
                (size_t)(ctx->image_slots_cap - old_cap) * sizeof(*ctx->image_slots));
@@ -669,8 +669,8 @@ wui_tk_image_handle wui_tk_gpu_create_image(
     if (fmt == MTLPixelFormatInvalid) {
         return wui_tk_image_handle_nil();
     }
-    wui_tk_slot_handle sh = alloc_mtl_image_slot(ctx);
-    if (wui_tk_slot_handle_is_nil(sh)) {
+    wui_tk_image_handle sh = alloc_mtl_image_slot(ctx);
+    if (wui_tk_image_handle_is_nil(sh)) {
         return wui_tk_image_handle_nil();
     }
 
@@ -694,7 +694,7 @@ wui_tk_image_handle wui_tk_gpu_create_image(
         .height = desc->height,
         .live = true,
     };
-    return wui_tk_image_handle_from_slot(sh);
+    return sh;
 }
 
 wui_tk_status wui_tk_gpu_update_image(
@@ -702,7 +702,7 @@ wui_tk_status wui_tk_gpu_update_image(
     if (!ctx || !desc || desc->width == 0u || desc->height == 0u) {
         return WUI_TK_ERR_INVALID_ARG;
     }
-    uint32_t idx = wui_tk_slot_pool_lookup(&ctx->image_pool, wui_tk_slot_handle_from_image(handle));
+    uint32_t idx = wui_tk_slot_pool_lookup(&ctx->image_pool, handle);
     if (idx == 0u || idx >= ctx->image_slots_cap || !ctx->image_slots[idx].live ||
         ctx->image_slots[idx].external) {
         return WUI_TK_ERR_INVALID_ARG;
@@ -813,8 +813,8 @@ wui_tk_image_handle wui_tk_gpu_backend_register_external(
             return wui_tk_image_handle_nil();
         }
     }
-    wui_tk_slot_handle sh = alloc_mtl_image_slot(ctx);
-    if (wui_tk_slot_handle_is_nil(sh)) {
+    wui_tk_image_handle sh = alloc_mtl_image_slot(ctx);
+    if (wui_tk_image_handle_is_nil(sh)) {
         return wui_tk_image_handle_nil();
     }
     ctx->image_slots[sh.index] = (wui_tk_mtl_image_slot){
@@ -827,14 +827,14 @@ wui_tk_image_handle wui_tk_gpu_backend_register_external(
         .external = true,
         .wait_pending = event != nil,
     };
-    return wui_tk_image_handle_from_slot(sh);
+    return sh;
 }
 
 void wui_tk_gpu_retire_image(wui_tk_gpu_context *ctx, wui_tk_image_handle handle) {
     if (!ctx || wui_tk_image_handle_is_nil(handle)) {
         return;
     }
-    wui_tk_slot_handle sh = wui_tk_slot_handle_from_image(handle);
+    wui_tk_image_handle sh = handle;
     uint32_t idx = wui_tk_slot_pool_lookup(&ctx->image_pool, sh);
     if (idx > 0u && idx < ctx->image_slots_cap && ctx->image_slots[idx].live) {
         retire_mtl_objects(ctx, ctx->image_slots[idx].texture, ctx->image_slots[idx].wait_event);
@@ -847,7 +847,7 @@ bool wui_tk_gpu_is_image_valid(const wui_tk_gpu_context *ctx, wui_tk_image_handl
     if (!ctx || wui_tk_image_handle_is_nil(handle)) {
         return false;
     }
-    uint32_t idx = wui_tk_slot_pool_lookup(&ctx->image_pool, wui_tk_slot_handle_from_image(handle));
+    uint32_t idx = wui_tk_slot_pool_lookup(&ctx->image_pool, handle);
     return idx > 0u && idx < ctx->image_slots_cap && ctx->image_slots[idx].live;
 }
 
@@ -1285,7 +1285,7 @@ static bool resolve_scene_textures(
                 image = ctx->image_resolve_fn(ctx->image_resolve_user, image);
             }
             idx = wui_tk_slot_pool_lookup(
-                &ctx->image_pool, wui_tk_slot_handle_from_image(image));
+                &ctx->image_pool, image);
             /* The generation check keeps a retired handle from sampling a newer image that
              * reuses its index; such a handle samples the white fallback in slot 0. */
             if (idx >= ctx->image_slots_cap || !ctx->image_slots[idx].live ||
@@ -2071,7 +2071,7 @@ static bool mtl_resolve_grid_gpu_images(
             handle = ctx->image_resolve_fn(ctx->image_resolve_user, handle);
         }
         uint32_t idx = wui_tk_slot_pool_lookup(
-            &ctx->image_pool, wui_tk_slot_handle_from_image(handle));
+            &ctx->image_pool, handle);
         if (idx == 0u || idx >= ctx->image_slots_cap ||
             !ctx->image_slots[idx].live || ctx->image_slots[idx].texture == nil) {
             g->resolved_gpu_textures[k] = ctx->fallback_white;

@@ -5,6 +5,7 @@
  * calls; other builds run the same frames and check their results only. */
 
 #include "../common/alloc_count.h"
+#include "../../src/ui/widgets_internal.h"
 
 #include "../font/fixture_font.h"
 #include "wui_tk/font.h"

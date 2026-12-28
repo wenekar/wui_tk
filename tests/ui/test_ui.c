@@ -1,5 +1,6 @@
 /* Unit tests for retained UI views, CSS, look, chrome, audits, input scripts, and SDL3 host. */
 
+#include "../../src/ui/chrome_internal.h"
 #include "../../src/ui/widgets_internal.h"
 
 #include "wui_tk/wui_tk.h"
@@ -385,7 +386,7 @@ static void test_window_chrome_layouts_and_hit_testing(void) {
     wui_tk_window_decoration_layout qt = wui_tk_chrome_resolve_layout(WUI_TK_PLATFORM_LINUX, &kde);
     assert(qt.style == WUI_TK_DECOR_QT && qt.on_left == 1u);
     assert(qt.order[0] == WUI_TK_WIN_CTRL_CLOSE);
-    assert(strcmp(wui_tk_chrome_decoration_style_name(WUI_TK_DECOR_QT), "Qt") == 0);
+    assert(qt.order[0] != qt.order[1] && qt.order[1] != qt.order[2] && qt.order[0] != qt.order[2]);
 }
 
 static void test_flex_distributor_and_inline_audit(void) {

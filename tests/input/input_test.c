@@ -9,8 +9,10 @@
 #endif
 
 #include "wui_tk/input.h"
+#include "../common/temp_path.h"
 
 #include <assert.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -358,9 +360,8 @@ static void write_input_config(const char *path, const char *text) {
     assert(fclose(f) == 0);
 }
 
-static void temp_cfg_open(char path[40], const char *text) {
-    strcpy(path, "/tmp/wui-tk-input-config-XXXXXX");
-    int fd = mkstemp(path);
+static void temp_cfg_open(char path[PATH_MAX], const char *text) {
+    int fd = wui_tk_test_temp_file(path, PATH_MAX, "wui-tk-input-config-XXXXXX");
     assert(fd >= 0 && close(fd) == 0);
     write_input_config(path, text);
     assert(setenv("WUI_TK_INPUT_CONFIG", path, 1) == 0);
@@ -383,7 +384,7 @@ static void fill_queue_keys(wui_tk_input_queue *q, int count) {
 }
 
 static void config_style_order_test(void) {
-    char path[40];
+    char path[PATH_MAX];
     temp_cfg_open(path, "ctrl+alt+k = new_tab\nstyle = legacy\n");
     wui_tk_keymap km;
     wui_tk_keymap_init(&km);
@@ -401,7 +402,7 @@ static void config_style_order_test(void) {
 }
 
 static void config_reload_style_test(void) {
-    char path[40];
+    char path[PATH_MAX];
     temp_cfg_open(path, "style = modern\n");
 
     wui_tk_keymap km;
@@ -434,7 +435,7 @@ static void config_reload_style_test(void) {
 }
 
 static void config_reload_keeps_widget_scope_test(void) {
-    char path[40];
+    char path[PATH_MAX];
     temp_cfg_open(path, "ctrl+k = new_tab\n");
 
     uint8_t scope = wui_tk_command_scope_new();
@@ -495,7 +496,7 @@ static void clear_scope_test(void) {
     assert(wui_tk_keymap_lookup(&km, &ctrl_w) == WUI_TK_COMMAND_NONE);
     assert(wui_tk_keymap_lookup_scoped(&km, &ctrl_e, 7) == WUI_TK_COMMAND_COMMAND_PALETTE);
 
-    char path[40];
+    char path[PATH_MAX];
     temp_cfg_open(path, "clear\nctrl+k = new_tab\n");
     wui_tk_input_config_load(&km);
     wui_tk_input_key_event ctrl_k = { .codepoint = 'k', .mods = WUI_TK_INPUT_MOD_CTRL };

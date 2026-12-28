@@ -14,6 +14,7 @@
 #include "wui_tk/host_yasl.h"
 #include "wui_tk/host_yasl_testing.h"
 #include "wui_tk/input.h"
+#include "../common/temp_path.h"
 
 /* The window is zeroed for each case. It has no surface and no popups, so
  * native input only queues events. */
@@ -398,8 +399,7 @@ static void image_drop_writes_no_file_test(void)
 {
     static const char image_bytes[] = { 'P', 'N', 'G', 0, 1, 0, 2, 'x' };
     char runtime[PATH_MAX];
-    snprintf(runtime, PATH_MAX, "/tmp/wui-tk-drop-XXXXXX");
-    assert(mkdtemp(runtime));
+    assert(wui_tk_test_temp_dir(runtime, sizeof(runtime), "wui-tk-drop-XXXXXX"));
     assert(setenv("XDG_RUNTIME_DIR", runtime, 1) == 0);
 
     fresh_window();
