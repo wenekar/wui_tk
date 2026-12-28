@@ -16,7 +16,7 @@ static const wui_tk_rect2f regions[] = {
 typedef struct probe {
     wui_tk_vec2f available, measured, text, motion, tooltip;
     wui_tk_vec2i raw;
-    wui_tk_vec2f scroll, drag;
+    wui_tk_vec2f scroll, drag, offset;
     bool distance;
     wui_tk_rect2f root, child;
 } probe;
@@ -95,6 +95,7 @@ static bool event(wui_tk_widget *widget, const wui_tk_custom_event *ev) {
     if (ev->raw->kind != WUI_TK_EVENT_POINTER) return false;
     if (ev->raw->data.pointer.kind == WUI_TK_POINTER_SCROLL) {
         p->scroll = ev->scroll;
+        p->offset = wui_tk_scroll_delta(ev, wui_tk_vec2f_make(32, 20));
         p->distance = ev->scroll_is_distance;
         return true;
     }
@@ -167,6 +168,7 @@ static void check_regions(wui_tk_surface *surface, wui_tk_widget *child,
     ev = wui_tk_ui_event_pointer(scroll, 2);
     assert(wui_tk_surface_dispatch(surface, &ev));
     assert(p->distance && wui_tk_vec2f_eq(p->scroll, wui_tk_vec2f_make(4, -8)));
+    assert(wui_tk_vec2f_eq(p->offset, wui_tk_vec2f_make(4, 8)));
     scroll.scroll_x = 0;
     scroll.scroll_y = 2;
     scroll.notches = true;
@@ -180,6 +182,12 @@ static void check_regions(wui_tk_surface *surface, wui_tk_widget *child,
     ev = wui_tk_ui_event_pointer(scroll, 4);
     assert(wui_tk_surface_dispatch(surface, &ev));
     assert(!p->distance && p->scroll.x == -0.25f);
+    assert(wui_tk_vec2f_eq(p->offset, wui_tk_vec2f_make(-8, 0)));
+    scroll.scroll_x = -0.25f;
+    scroll.scroll_y = 0.125f;
+    ev = wui_tk_ui_event_pointer(scroll, 5);
+    assert(wui_tk_surface_dispatch(surface, &ev));
+    assert(!p->distance && wui_tk_vec2f_eq(p->offset, wui_tk_vec2f_make(-8, -2.5f)));
 }
 
 static void check_text(const wui_tk_scene *scene, wui_tk_font_session *fonts,
@@ -198,7 +206,58 @@ static void check_text(const wui_tk_scene *scene, wui_tk_font_session *fonts,
                            px(scale, p->text.x), px(scale, p->text.y)));
 }
 
+static void check_scroll_units(void) {
+    wui_tk_vec2f step = wui_tk_vec2f_make(40, 24);
+    wui_tk_pointer_event p = {
+        .kind = WUI_TK_POINTER_SCROLL, .scroll_x = 0.25f, .scroll_y = -0.5f,
+    };
+    /* An axes-only event is already a distance, even without a surface. */
+    assert(wui_tk_vec2f_eq(wui_tk_scroll_delta_px(&p, step), wui_tk_vec2f_make(0.25f, 0.5f)));
+    p.notches = true;
+    p.mods = WUI_TK_UI_MOD_SHIFT;
+    assert(wui_tk_vec2f_eq(wui_tk_scroll_delta_px(&p, step), wui_tk_vec2f_make(10, 12)));
+    p.scroll_x = 0;
+    assert(wui_tk_vec2f_eq(wui_tk_scroll_delta_px(&p, step), wui_tk_vec2f_make(20, 0)));
+    p.scroll_y = 0;
+    p.notches = false;
+    p.scroll_lines = 1;
+    p.scroll_delta = 0.125f;
+    assert(wui_tk_vec2f_eq(wui_tk_scroll_delta_px(&p, step), wui_tk_vec2f_make(-5, 0)));
+    p.scroll_is_distance = true;
+    p.button = WUI_TK_POINTER_WHEEL_RIGHT;
+    assert(wui_tk_vec2f_eq(wui_tk_scroll_delta_px(&p, step), wui_tk_vec2f_make(0.125f, 0)));
+    p.scroll_x = NAN;
+    p.scroll_y = -0.5f;
+    p.mods = 0;
+    assert(wui_tk_vec2f_eq(wui_tk_scroll_delta_px(&p, step), wui_tk_vec2f_make(0, 0.5f)));
+
+    float fraction = 0;
+    assert(wui_tk_scroll_accumulate(&fraction, -0.75f) == 0);
+    assert(wui_tk_scroll_accumulate(&fraction, NAN) == 0);
+    assert(wui_tk_scroll_accumulate(&fraction, -0.5f) == -1);
+    assert(wui_tk_scroll_accumulate(&fraction, 1.25f) == 1 && fraction == 0);
+    assert(wui_tk_scroll_accumulate(&fraction, 1e30f) == (1 << 24) && fraction == 0);
+
+    int64_t end = INT64_C(1) << 35;
+    fraction = 0.5f;
+    assert(wui_tk_scroll_clamp(-1, end, &fraction) == 0 && fraction == 0.5f);
+    assert(wui_tk_scroll_clamp(end + 1, end, &fraction) == end && fraction == 0);
+    fraction = -0.5f;
+    assert(wui_tk_scroll_clamp(1, -1, &fraction) == 0 && fraction == 0);
+
+    /* A terminal row is exactly forty one-pixel updates in either direction. */
+    for (int sign = -1; sign <= 1; sign += 2) {
+        for (int n = 1; n < 40; n++) {
+            assert(wui_tk_scroll_accumulate_steps(&fraction, sign, 40) == 0);
+        }
+        assert(wui_tk_scroll_accumulate_steps(&fraction, sign, 0) == 0);
+        assert(wui_tk_scroll_accumulate_steps(&fraction, sign, 40) == sign);
+        assert(fraction == 0.0f);
+    }
+}
+
 int main(void) {
+    check_scroll_units();
     static const wui_tk_widget_ops root_ops = {
         .paint_px = paint_pixels, .measure = measure_root, .layout = layout_root,
     };

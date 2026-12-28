@@ -87,19 +87,11 @@ wui_tk_cursor wui_tk_custom_cursor_at(const wui_tk_widget *widget, wui_tk_vec2i 
 
 static void scroll_event(wui_tk_custom_event *local, const wui_tk_widget *widget,
                          const wui_tk_pointer_event *p) {
-    /* The surface derives a dominant-axis delta for raw axis events.
-     * Direct widget dispatch can also receive the original axes alone. */
-    bool axes_only = !p->scroll_lines && p->scroll_delta == 0.0f;
-    local->scroll_is_distance = !p->notches && (p->scroll_is_distance ||
-        (axes_only && (p->scroll_x != 0.0f || p->scroll_y != 0.0f)));
-    float scale = local->scroll_is_distance ? wui_tk_widget_scale(widget) : 1.0f;
-    if ((axes_only || local->scroll_is_distance || p->notches) &&
-        (p->scroll_x != 0.0f || p->scroll_y != 0.0f)) {
-        local->scroll = wui_tk_vec2f_make(p->scroll_x / scale, p->scroll_y / scale);
-    } else if (wui_tk_pointer_is_horizontal_wheel(p)) {
-        local->scroll.x = wui_tk_wheel_delta(p) / scale;
-    } else {
-        local->scroll.y = wui_tk_wheel_delta(p) / scale;
+    local->scroll = wui_tk_scroll_axes_raw(p, &local->scroll_is_distance);
+    if (local->scroll_is_distance) {
+        float scale = wui_tk_widget_scale(widget);
+        local->scroll.x /= scale;
+        local->scroll.y /= scale;
     }
 }
 

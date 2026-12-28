@@ -36,7 +36,7 @@ wui_tk_vec2i wui_tk_custom_measure_px(const wui_tk_widget *widget, wui_tk_constr
 wui_tk_vec2i wui_tk_custom_content_px(const wui_tk_widget *widget);
 wui_tk_cursor wui_tk_custom_cursor_at(const wui_tk_widget *widget, wui_tk_vec2i pos);
 bool wui_tk_custom_deliver(wui_tk_widget *widget, const wui_tk_ui_event *raw);
-float wui_tk_wheel_delta(const wui_tk_pointer_event *pointer);
+wui_tk_vec2f wui_tk_scroll_axes_raw(const wui_tk_pointer_event *pointer, bool *distance);
 
 /* Zero selects automatic sizing. Keep a positive request fixed even below 1x. */
 static inline int32_t wui_tk_fixed_axis_px(const wui_tk_widget *widget, int axis) {

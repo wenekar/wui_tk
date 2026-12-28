@@ -298,14 +298,22 @@ static void test_mouse_wheel_diagonal_and_nan(void) {
     assert(wheel.data.pointer.notches && !wheel.data.pointer.scroll_is_distance);
     assert(wheel.data.pointer.scroll_x == -0.25f && wheel.data.pointer.scroll_y == 1.5f);
 
-    /* Diagonal wheel emits one vertical event (scroll_x == 0) and one horizontal event
-     * (scroll_y == 0) without duplicating both axes on each event. */
+    /* A diagonal gesture reaches the same target once, with both notch counts. */
+    state.dpr = 2.0f;
     dispatch_wheel(&state, &surface, 2.5f, -3.0f, 50.0f, 40.0f, SDL_MOUSEWHEEL_NORMAL);
-    assert(cap.count == 2);
+    assert(cap.count == 1);
     assert(cap.events[0].button == (uint32_t)WUI_TK_POINTER_WHEEL_DOWN);
-    assert(cap.events[0].scroll_x == 0.0f && fabsf(cap.events[0].scroll_y - (-3.0f)) < 1e-6f);
-    assert(cap.events[1].button == (uint32_t)WUI_TK_POINTER_WHEEL_RIGHT);
-    assert(fabsf(cap.events[1].scroll_x - 2.5f) < 1e-6f && cap.events[1].scroll_y == 0.0f);
+    assert(cap.events[0].pos.x == 100 && cap.events[0].pos.y == 80);
+    assert(cap.events[0].notches && !cap.events[0].scroll_is_distance);
+    assert(cap.events[0].scroll_x == 2.5f && cap.events[0].scroll_y == -3.0f);
+    wui_tk_vec2f step = wui_tk_vec2f_make(20, 30);
+    assert(wui_tk_vec2f_eq(wui_tk_scroll_delta_px(&cap.events[0], step), wui_tk_vec2f_make(50, 90)));
+    dispatch_wheel(&state, &surface, -0.5f, 0.25f, 50.0f, 40.0f, SDL_MOUSEWHEEL_FLIPPED);
+    assert(cap.count == 2 && cap.events[1].button == (uint32_t)WUI_TK_POINTER_WHEEL_RIGHT);
+    assert(cap.events[1].scroll_x == 0.5f && cap.events[1].scroll_y == -0.25f);
+    raw.wheel.direction = SDL_MOUSEWHEEL_FLIPPED;
+    assert(wui_tk_host_sdl3_translate_ui_event(&raw, &wheel));
+    assert(wheel.data.pointer.scroll_x == 0.25f && wheel.data.pointer.scroll_y == -1.5f);
 
     /* NaN deltas are ignored per axis without dispatching bogus wheel events. */
     cap.count = 0;

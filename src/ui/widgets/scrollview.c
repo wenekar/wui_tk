@@ -254,24 +254,24 @@ static void bar_drag_to(wui_tk_scrollview *sv, int32_t y, uint32_t modifiers) {
 }
 
 static bool wheel(wui_tk_scrollview *sv, const wui_tk_pointer_event *p) {
-    if (sv->state.has_metrics || !wui_tk_rect2i_contains(sv->widget.bounds, p->pos) ||
-        wui_tk_pointer_is_horizontal_wheel(p)) {
+    if (sv->state.has_metrics || !wui_tk_rect2i_contains(sv->widget.bounds, p->pos)) {
         return false;
     }
+    float dy = wui_tk_scroll_delta_px(p, wui_tk_vec2f_splat((float)sv_step(sv))).y;
+    if (dy == 0.0f) return false;
     int32_t before = sv->state.scroll_y;
-    float delta = p->scroll_delta != 0.0f ? p->scroll_delta : (float)p->scroll_lines;
-    if (!isfinite(delta) || delta == 0.0f) return false;
-    if ((delta > 0.0f && before == 0) || (delta < 0.0f && before >= sv_max_offset(sv))) {
+    int32_t max = sv_max_offset(sv);
+    if ((dy < 0.0f && before == 0) || (dy > 0.0f && before >= max)) {
         sv->state.scroll_remainder = 0.0f;
         return false;
     }
-    float step = p->scroll_is_distance ? 1.0f : (float)sv_step(sv);
-    float pixels = sv->state.scroll_remainder - delta * step;
-    const float limit = (float)(1 << 24);
-    pixels = isnan(pixels) ? 0.0f : fminf(fmaxf(pixels, -limit), limit);
-    int32_t dy = (int32_t)pixels;
-    sv->state.scroll_remainder = pixels - (float)dy;
-    wui_tk_scrollview_scroll_by(sv, dy);
+    int32_t pixels = wui_tk_scroll_accumulate(&sv->state.scroll_remainder, dy);
+    if (pixels != 0) {
+        wui_tk_scrollview_scroll_by(sv, pixels);
+        if (sv->state.scroll_y == 0 || sv->state.scroll_y == max) {
+            sv->state.scroll_remainder = 0.0f;
+        }
+    }
     /* A fractional movement retained here must not also scroll an ancestor. */
     return true;
 }
@@ -620,6 +620,7 @@ void wui_tk_scrollview_scroll_to(wui_tk_scrollview *sv, int32_t y) {
         return;
     }
     scrollview_ensure_init(sv);
+    sv->state.scroll_remainder = 0.0f;
     set_scroll(sv, y);
 }
 

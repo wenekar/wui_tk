@@ -8,6 +8,7 @@
 #define _GNU_SOURCE
 #include "host/yasl/native_input_internal.h"
 
+#include <float.h>
 #include <limits.h>
 #include <math.h>
 #include <stdio.h>
@@ -279,12 +280,16 @@ static wui_tk_input_key_route queue_key(
     return WUI_TK_INPUT_KEY_PASSTHROUGH;
 }
 
+static wui_tk_vec2i scaled_pos(const struct yasl_event *in, double scale)
+{
+    return wui_tk_vec2i_make((int32_t)lround(in->x * scale), (int32_t)lround(in->y * scale));
+}
+
 static wui_tk_vec2i device_pos(
     const wui_tk_yasl_window *w,
     const struct yasl_event *in)
 {
-    double scale = wui_tk_yasl_window_scale(w);
-    return wui_tk_vec2i_make((int32_t)lround(in->x * scale), (int32_t)lround(in->y * scale));
+    return scaled_pos(in, wui_tk_yasl_window_scale(w));
 }
 
 static int popup_of(const wui_tk_yasl_window *w, const struct yasl_surface *s)
@@ -380,57 +385,60 @@ static void queue_pen(wui_tk_yasl_window *w, const struct yasl_event *in)
     wui_tk_input_queue_add(&w->input, &ev);
 }
 
-static float wheel_lines(double offset)
+static float scroll_axis(double value, float limit)
 {
-    if (offset > WUI_TK_INPUT_SCROLL_MAX_LINES) {
-        return WUI_TK_INPUT_SCROLL_MAX_LINES;
+    if (!isfinite(value)) {
+        return 0.0f;
     }
-    if (offset < -WUI_TK_INPUT_SCROLL_MAX_LINES) {
-        return -WUI_TK_INPUT_SCROLL_MAX_LINES;
+    if (value > limit) {
+        return limit;
     }
-    return (float)offset;
+    if (value < -limit) {
+        return -limit;
+    }
+    return (float)value;
 }
 
-static void queue_wheel(
-    wui_tk_yasl_window *w,
+bool wui_tk_yasl_scroll_input(
     const struct yasl_event *in,
-    float lines,
-    wui_tk_pointer_button button)
+    double scale,
+    wui_tk_input_mouse_event *out)
 {
-    wui_tk_input_queue_add(&w->input, &(wui_tk_input_event){
-        .kind = WUI_TK_INPUT_KIND_MOUSE,
-        .mouse = {
-            .pos = device_pos(w, in),
-            .button = button,
-            .mods = (unsigned)wui_tk_yasl_input_modifiers_from_yasl(in->mods),
-            .scroll_delta = lines,
-            .kind = WUI_TK_PTR_SCROLL,
-            .device = WUI_TK_POINTER_DEVICE_MOUSE,
-            .notches = in->scroll.source == YASL_SCROLL_WHEEL,
-            .popup = popup_of(w, in->surface),
-        },
-    });
+    const struct yasl_scroll_event *s = &in->scroll;
+    /* Both representations can describe the same gesture. Choose one unit
+     * for the entire vector, including native momentum samples. */
+    bool notches = s->source == YASL_SCROLL_WHEEL && (s->lines_x != 0.0 || s->lines_y != 0.0);
+    bool distance = !notches && (s->pixels_x != 0.0 || s->pixels_y != 0.0);
+    float limit = distance ? FLT_MAX : WUI_TK_INPUT_SCROLL_MAX_LINES;
+    float x = scroll_axis(distance ? s->pixels_x * scale : s->lines_x, limit);
+    float y = -scroll_axis(distance ? s->pixels_y * scale : s->lines_y, limit);
+    if (x == 0.0f && y == 0.0f) {
+        return false;
+    }
+    bool horizontal = fabsf(x) > fabsf(y);
+    *out = (wui_tk_input_mouse_event){
+        .kind = WUI_TK_PTR_SCROLL,
+        .device = WUI_TK_POINTER_DEVICE_MOUSE,
+        .pos = scaled_pos(in, scale),
+        .mods = (unsigned)wui_tk_yasl_input_modifiers_from_yasl(in->mods),
+        .notches = notches,
+        .scroll_is_distance = distance,
+        .scroll_x = x,
+        .scroll_y = y,
+        .scroll_delta = horizontal ? x : y,
+        .button = horizontal
+            ? (x > 0.0f ? WUI_TK_POINTER_WHEEL_RIGHT : WUI_TK_POINTER_WHEEL_LEFT)
+            : (y > 0.0f ? WUI_TK_POINTER_WHEEL_UP : WUI_TK_POINTER_WHEEL_DOWN),
+    };
+    return true;
 }
 
 static void queue_scroll(wui_tk_yasl_window *w, const struct yasl_event *in)
 {
-    double lines_x = in->scroll.lines_x;
-    double lines_y = in->scroll.lines_y;
-    if (lines_y == 0.0 && lines_x == 0.0) {
-        lines_x = in->scroll.pixels_x / 20.0;
-        lines_y = in->scroll.pixels_y / 20.0;
-    }
-    double up = -lines_y;
-    double right = lines_x;
-    if (up != 0.0) {
-        queue_wheel(
-            w, in, wheel_lines(up),
-            up > 0 ? WUI_TK_POINTER_WHEEL_UP : WUI_TK_POINTER_WHEEL_DOWN);
-    }
-    if (right != 0.0) {
-        queue_wheel(
-            w, in, wheel_lines(right),
-            right > 0 ? WUI_TK_POINTER_WHEEL_RIGHT : WUI_TK_POINTER_WHEEL_LEFT);
+    wui_tk_input_event ev = { .kind = WUI_TK_INPUT_KIND_MOUSE };
+    if (wui_tk_yasl_scroll_input(in, wui_tk_yasl_window_scale(w), &ev.mouse)) {
+        ev.mouse.popup = popup_of(w, in->surface);
+        wui_tk_input_queue_add(&w->input, &ev);
     }
 }
 

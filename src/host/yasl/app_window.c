@@ -146,16 +146,6 @@ static bool ascii_ieq(const char *a, const char *b) {
     return *a == '\0' && *b == '\0';
 }
 
-static float clamp_scroll_lines(double value) {
-    if (value > WUI_TK_INPUT_SCROLL_MAX_LINES) {
-        return WUI_TK_INPUT_SCROLL_MAX_LINES;
-    }
-    if (value < -WUI_TK_INPUT_SCROLL_MAX_LINES) {
-        return -WUI_TK_INPUT_SCROLL_MAX_LINES;
-    }
-    return (float)value;
-}
-
 static void yasl_app_dispatch(wui_tk_app_window *window, const yasl_event *event, uint64_t now) {
     yasl_app_window *state = window->state;
     wui_tk_surface *ui = window->ui;
@@ -184,55 +174,11 @@ static void yasl_app_dispatch(wui_tk_app_window *window, const yasl_event *event
         case YASL_EVENT_INPUT_RESET:
             converted = wui_tk_ui_event_window_focus(false, now);
             break;
-        case YASL_EVENT_SCROLL: {
-            double lines_x = event->scroll.lines_x;
-            double lines_y = event->scroll.lines_y;
-            if (lines_y == 0.0 && lines_x == 0.0) {
-                lines_x = event->scroll.pixels_x / 20.0;
-                lines_y = event->scroll.pixels_y / 20.0;
+        case YASL_EVENT_SCROLL:
+            if (!wui_tk_yasl_translate_scroll(event, yasl_app_scale(state), now, &converted)) {
+                return;
             }
-            double up = -lines_y;
-            double right = lines_x;
-            double scale = yasl_app_scale(state);
-            wui_tk_vec2i pos = wui_tk_vec2i_make(
-                (int32_t)lround(event->x * scale), (int32_t)lround(event->y * scale));
-            uint32_t mods = wui_tk_yasl_translate_mods(event->mods);
-            if (up != 0.0) {
-                wui_tk_ui_event ev = {
-                    .kind = WUI_TK_EVENT_POINTER,
-                    .time_ms = now,
-                    .data.pointer = {
-                        .kind = WUI_TK_POINTER_SCROLL,
-                        .button = up > 0.0
-                            ? (uint32_t)WUI_TK_POINTER_WHEEL_UP
-                            : (uint32_t)WUI_TK_POINTER_WHEEL_DOWN,
-                        .pos = pos,
-                        .scroll_delta = clamp_scroll_lines(up),
-                        .scroll_lines = up > 0.0 ? 1 : -1,
-                        .mods = mods,
-                    },
-                };
-                (void)wui_tk_surface_dispatch(ui, &ev);
-            }
-            if (right != 0.0) {
-                wui_tk_ui_event ev = {
-                    .kind = WUI_TK_EVENT_POINTER,
-                    .time_ms = now,
-                    .data.pointer = {
-                        .kind = WUI_TK_POINTER_SCROLL,
-                        .button = right > 0.0
-                            ? (uint32_t)WUI_TK_POINTER_WHEEL_RIGHT
-                            : (uint32_t)WUI_TK_POINTER_WHEEL_LEFT,
-                        .pos = pos,
-                        .scroll_delta = clamp_scroll_lines(right),
-                        .scroll_lines = right > 0.0 ? 1 : -1,
-                        .mods = mods,
-                    },
-                };
-                (void)wui_tk_surface_dispatch(ui, &ev);
-            }
-            return;
-        }
+            break;
         case YASL_EVENT_DROP:
             if (event->action == YASL_DROP_RELEASE && event->text && event->length > 0u &&
                 (!event->drop.mime[0] || ascii_ieq(event->drop.mime, "text/uri-list"))) {

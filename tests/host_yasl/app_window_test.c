@@ -4,17 +4,22 @@
  * blocked wait do. */
 
 #include <yasl/yasl.h>
+#include "wui_tk/view.h"
 
 static int fake_step(yasl_loop *loop, int timeout_ms);
 static uint64_t fake_add_timer(yasl_loop *loop, uint64_t delay_ns,
                                uint64_t (*callback)(void *, uint64_t, uint64_t), void *userdata);
 static bool fake_del_timer(yasl_loop *loop, uint64_t id);
 static void *fake_get_userdata(const yasl_surface *surface);
+static struct yasl_surface_info fake_get_info(const yasl_surface *surface);
+static bool fake_dispatch(wui_tk_surface *surface, const wui_tk_ui_event *event);
 
 #define yasl_loop_step fake_step
 #define yasl_loop_add_timer fake_add_timer
 #define yasl_loop_del_timer fake_del_timer
 #define yasl_surface_get_userdata fake_get_userdata
+#define yasl_surface_get_info fake_get_info
+#define wui_tk_surface_dispatch fake_dispatch
 #include "../../src/host/yasl/app_window.c"
 
 #include <assert.h>
@@ -72,6 +77,45 @@ static void *fake_get_userdata(const yasl_surface *surface) {
     return &window;
 }
 
+static struct yasl_surface_info fake_get_info(const yasl_surface *surface) {
+    (void)surface;
+    return (struct yasl_surface_info){ .scale = 2.0 };
+}
+
+static unsigned dispatches;
+static wui_tk_ui_event dispatched;
+
+static bool fake_dispatch(wui_tk_surface *surface, const wui_tk_ui_event *event) {
+    (void)surface;
+    dispatches++;
+    dispatched = *event;
+    return true;
+}
+
+static void scroll_dispatch_test(void) {
+    yasl_event event = {
+        .type = YASL_EVENT_SCROLL, .x = 3.5, .y = 6, .mods = YASL_MOD_ALT,
+        .scroll = {
+            .source = YASL_SCROLL_CONTINUOUS,
+            .pixels_x = -0.25, .pixels_y = 12.5, .lines_x = -0.125, .lines_y = 0.5,
+        },
+    };
+    yasl_app_dispatch(&window, &event, 42u);
+    assert(dispatches == 1 && dispatched.time_ms == 42u && dispatched.kind == WUI_TK_EVENT_POINTER);
+    const wui_tk_pointer_event *p = &dispatched.data.pointer;
+    assert(p->kind == WUI_TK_POINTER_SCROLL && p->mods == WUI_TK_UI_MOD_ALT);
+    assert(p->pos.x == 7 && p->pos.y == 12 && p->scroll_is_distance && !p->notches);
+    assert(p->scroll_x == -0.5f && p->scroll_y == -25.0f);
+
+    event.scroll.source = YASL_SCROLL_WHEEL;
+    yasl_app_dispatch(&window, &event, 43u);
+    assert(dispatches == 2 && p->notches && !p->scroll_is_distance);
+    assert(p->scroll_x == -0.125f && p->scroll_y == -0.5f);
+    event.scroll = (struct yasl_scroll_event){ .phase = YASL_SCROLL_END };
+    yasl_app_dispatch(&window, &event, 44u);
+    assert(dispatches == 2);
+}
+
 static int fake_step(yasl_loop *loop, int timeout_ms) {
     (void)loop;
     (void)timeout_ms;
@@ -106,6 +150,7 @@ static void pump(int timeout_ms, unsigned passes, bool event, bool refresh) {
 int main(void) {
     window.state = &state;
     window.draw = draw;
+    scroll_dispatch_test();
 
     /* A pump that returns after one pass leaves the frame to the runner. */
     next_wait = -1;

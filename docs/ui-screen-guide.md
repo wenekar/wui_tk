@@ -283,6 +283,8 @@ const wui_tk_node_desc control = {
 
 The caller owns the custom widget's backing storage and keeps it alive through `wui_tk_view_destroy()`. If mounting fails, the caller destroys the detached widget. Look up a mounted widget with `wui_tk_view_find_key(view, WUI_TK_LIT("custom"))`. Pass NUL-terminated class strings to `wui_tk_widget_set_class()` or supply classes, an ID, and a tag with `wui_tk_widget_set_style_identity()`. The toolkit copies the strings and preserves the widget's built-in classes. See [Custom widgets](ui-library-state.md#custom-widgets) and [Lifetime](ui-library-state.md#lifetime).
 
+For a scrollable viewport, prefer CSS `overflow: auto` to a custom wheel handler. For a custom scrolling model, call `wui_tk_scroll_delta(event, wui_tk_vec2f_splat(48))` in `.event` to move by 48 logical pixels per wheel notch or line and by the actual distance for touchpad gestures. Add both components to the content offset. See [Custom scroll handlers](ui-library-state.md#custom-scroll-handlers) for pixel and cell-based targets.
+
 ## Run a single window
 
 Create controls with `_new(parent, ...)` and pass the detached root to `wui_tk_app_run()`. The runner takes ownership of a valid root once it accepts the descriptor, including on startup failure. Supply application CSS as a string and let the runner combine the core rules, the theme, and application rules. Use `wui_tk_app_set_theme()` to switch presets at runtime.

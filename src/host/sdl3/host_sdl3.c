@@ -308,60 +308,6 @@ bool wui_tk_host_sdl3_dispatch_surface_event(
         return true;
     }
 
-    if (event->type == SDL_EVENT_MOUSE_WHEEL) {
-        float dpr = hs3_surface_dpr(state);
-        wui_tk_vec2i pos = wui_tk_vec2i_make(
-            (int32_t)lroundf(event->wheel.mouse_x * dpr),
-            (int32_t)lroundf(event->wheel.mouse_y * dpr));
-        uint32_t mods = hs3_translate_ui_mods(SDL_GetModState());
-        float wx = event->wheel.x;
-        float wy = event->wheel.y;
-        if (event->wheel.direction == SDL_MOUSEWHEEL_FLIPPED) {
-            wx = -wx;
-            wy = -wy;
-        }
-        if (isfinite(wy) && wy != 0.0f) {
-            wui_tk_ui_event ev = {
-                .kind = WUI_TK_EVENT_POINTER,
-                .time_ms = now,
-                .data.pointer = {
-                    .kind = WUI_TK_POINTER_SCROLL,
-                    .button = wy > 0.0f
-                        ? (uint32_t)WUI_TK_POINTER_WHEEL_UP
-                        : (uint32_t)WUI_TK_POINTER_WHEEL_DOWN,
-                    .pos = pos,
-                    .mods = mods,
-                    .scroll_x = 0.0f,
-                    .scroll_y = wy,
-                    .scroll_delta = hs3_clamp_scroll(wy),
-                    .scroll_lines = wy > 0.0f ? 1 : -1,
-                },
-            };
-            (void)wui_tk_surface_dispatch(surface, &ev);
-        }
-        if (isfinite(wx) && wx != 0.0f) {
-            wui_tk_ui_event ev = {
-                .kind = WUI_TK_EVENT_POINTER,
-                .time_ms = now,
-                .data.pointer = {
-                    .kind = WUI_TK_POINTER_SCROLL,
-                    .button = wx > 0.0f
-                        ? (uint32_t)WUI_TK_POINTER_WHEEL_RIGHT
-                        : (uint32_t)WUI_TK_POINTER_WHEEL_LEFT,
-                    .pos = pos,
-                    .mods = mods,
-                    .scroll_x = wx,
-                    .scroll_y = 0.0f,
-                    .scroll_delta = hs3_clamp_scroll(wx),
-                    .scroll_lines = wx > 0.0f ? 1 : -1,
-                },
-            };
-            (void)wui_tk_surface_dispatch(surface, &ev);
-        }
-        hs3_flush_paste(state, surface, now);
-        return true;
-    }
-
     wui_tk_ui_event converted;
     if (event->type == SDL_EVENT_WINDOW_MOUSE_LEAVE) {
         converted = (wui_tk_ui_event){
@@ -385,7 +331,15 @@ bool wui_tk_host_sdl3_dispatch_surface_event(
         return false;
     } else if (converted.kind == WUI_TK_EVENT_POINTER) {
         float dpr = hs3_surface_dpr(state);
-        if (event->type == SDL_EVENT_MOUSE_MOTION) {
+        if (event->type == SDL_EVENT_MOUSE_WHEEL) {
+            if (!converted.data.pointer.scroll_x && !converted.data.pointer.scroll_y) {
+                hs3_flush_paste(state, surface, now);
+                return true;
+            }
+            converted.data.pointer.pos = wui_tk_vec2i_make(
+                (int32_t)lroundf(event->wheel.mouse_x * dpr),
+                (int32_t)lroundf(event->wheel.mouse_y * dpr));
+        } else if (event->type == SDL_EVENT_MOUSE_MOTION) {
             converted.data.pointer.pos = wui_tk_vec2i_make(
                 (int32_t)lroundf(event->motion.x * dpr),
                 (int32_t)lroundf(event->motion.y * dpr));
@@ -446,8 +400,12 @@ bool wui_tk_host_sdl3_translate_ui_event(
             out_event->kind = WUI_TK_EVENT_POINTER;
             out_event->data.pointer.kind = WUI_TK_POINTER_SCROLL;
             out_event->data.pointer.notches = true;
-            out_event->data.pointer.scroll_x = event->wheel.x;
-            out_event->data.pointer.scroll_y = event->wheel.y;
+            out_event->data.pointer.scroll_x = hs3_clamp_scroll(event->wheel.x);
+            out_event->data.pointer.scroll_y = hs3_clamp_scroll(event->wheel.y);
+            if (event->wheel.direction == SDL_MOUSEWHEEL_FLIPPED) {
+                out_event->data.pointer.scroll_x *= -1.0f;
+                out_event->data.pointer.scroll_y *= -1.0f;
+            }
             out_event->data.pointer.pos = wui_tk_vec2i_make(
                 (int32_t)event->wheel.mouse_x, (int32_t)event->wheel.mouse_y);
             return true;

@@ -360,7 +360,12 @@ typedef struct wui_tk_input_mouse_event {
     uint8_t kind;   /* wui_tk_ptr_kind */
     uint8_t device; /* wui_tk_pointer_device */
     uint8_t clicks; /* Host-reported click count; 0 when unreported */
-    bool notches;   /* True when a scroll event counts wheel notches rather than a distance */
+    bool notches;   /* True for fractional wheel notches rather than lines */
+    bool scroll_is_distance; /* True for device pixels rather than lines or notches */
+    /* Positive right and up. For a nonzero vector, button and scroll_delta
+     * describe the dominant axis. A zero vector leaves the scalar fields in use. */
+    float scroll_x;
+    float scroll_y;
 } wui_tk_input_mouse_event;
 
 typedef enum wui_tk_input_text_source {

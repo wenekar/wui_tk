@@ -2,6 +2,7 @@
 
 #include "wui_tk/input.h"
 
+#include <float.h>
 #include <stdlib.h>
 #include <string.h>
 #if defined(__aarch64__) && defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
@@ -70,14 +71,35 @@ static bool is_motion(const wui_tk_input_event *ev) {
     return ev->kind == WUI_TK_INPUT_KIND_MOUSE && ev->mouse.kind == WUI_TK_PTR_MOTION;
 }
 
-static bool scrolls_merge(const wui_tk_input_event *a, const wui_tk_input_event *b) {
-    return a->kind == WUI_TK_INPUT_KIND_MOUSE && a->mouse.kind == WUI_TK_PTR_SCROLL &&
-           b->kind == WUI_TK_INPUT_KIND_MOUSE && b->mouse.kind == WUI_TK_PTR_SCROLL &&
-           a->mouse.mods == b->mouse.mods &&
-           a->mouse.popup == b->mouse.popup &&
-           a->mouse.notches == b->mouse.notches &&
-           wui_tk_pointer_wheel_is_horizontal(a->mouse.button) ==
-               wui_tk_pointer_wheel_is_horizontal(b->mouse.button);
+/* Keep reversals separate at scroll limits. A zero axis must stay zero so
+ * Shift can distinguish a vertical sample from a diagonal one. */
+static bool scroll_axis_merges(float a, float b) {
+    return (a == 0.0f && b == 0.0f) ||
+           (a > 0.0f && b > 0.0f && (double)a + b <= FLT_MAX) ||
+           (a < 0.0f && b < 0.0f && (double)a + b >= -FLT_MAX);
+}
+
+static bool merge_scroll(wui_tk_input_event *prev, const wui_tk_input_event *next) {
+    wui_tk_input_mouse_event *a = &prev->mouse;
+    const wui_tk_input_mouse_event *b = &next->mouse;
+    if (prev->kind != WUI_TK_INPUT_KIND_MOUSE || a->kind != WUI_TK_PTR_SCROLL ||
+        next->kind != WUI_TK_INPUT_KIND_MOUSE || b->kind != WUI_TK_PTR_SCROLL ||
+        a->mods != b->mods || a->popup != b->popup || a->device != b->device ||
+        !wui_tk_vec2i_eq(a->pos, b->pos) || a->button != b->button ||
+        a->notches != b->notches || a->scroll_is_distance != b->scroll_is_distance ||
+        (!a->scroll_lines && a->scroll_delta == 0.0f && a->scroll_x == 0.0f && a->scroll_y == 0.0f) ||
+        !scroll_axis_merges(a->scroll_x, b->scroll_x) ||
+        !scroll_axis_merges(a->scroll_y, b->scroll_y) ||
+        !scroll_axis_merges(a->scroll_delta, b->scroll_delta) ||
+        !scroll_axis_merges((float)a->scroll_lines, (float)b->scroll_lines)) {
+        return false;
+    }
+    a->scroll_lines = wui_tk_input_scroll_clamp(
+        wui_tk_sat_i32((int64_t)a->scroll_lines + b->scroll_lines));
+    a->scroll_delta += b->scroll_delta;
+    a->scroll_x += b->scroll_x;
+    a->scroll_y += b->scroll_y;
+    return true;
 }
 
 static WUI_TK_INPUT_COLD wui_tk_input_push_result queue_add_slow(
@@ -118,12 +140,7 @@ static WUI_TK_INPUT_COLD wui_tk_input_push_result queue_add_slow(
                 *prev = *ev;
                 return WUI_TK_INPUT_PUSH_OK;
             }
-        } else if (ev->mouse.kind == WUI_TK_PTR_SCROLL && scrolls_merge(prev, ev)) {
-            prev->mouse.scroll_lines = wui_tk_input_scroll_clamp(
-                prev->mouse.scroll_lines + ev->mouse.scroll_lines);
-            prev->mouse.scroll_delta += ev->mouse.scroll_delta;
-            prev->mouse.pos = ev->mouse.pos;
-            prev->mouse.button = ev->mouse.button;
+        } else if (ev->mouse.kind == WUI_TK_PTR_SCROLL && merge_scroll(prev, ev)) {
             return WUI_TK_INPUT_PUSH_OK;
         }
     }
@@ -327,16 +344,7 @@ static WUI_TK_INPUT_COLD bool queue_take_slow(
         }
     } else if (kind == WUI_TK_INPUT_KIND_MOUSE && head != tail &&
                out->mouse.kind == WUI_TK_PTR_SCROLL) {
-        while (head != tail) {
-            const wui_tk_input_event *next = &q->ev[head];
-            if (!scrolls_merge(out, next)) {
-                break;
-            }
-            out->mouse.scroll_lines = wui_tk_input_scroll_clamp(
-                out->mouse.scroll_lines + next->mouse.scroll_lines);
-            out->mouse.scroll_delta += next->mouse.scroll_delta;
-            out->mouse.pos = next->mouse.pos;
-            out->mouse.button = next->mouse.button;
+        while (head != tail && merge_scroll(out, &q->ev[head])) {
             head = queue_next(head);
         }
         q->head = head;

@@ -375,8 +375,10 @@ typedef struct wui_tk_pointer_event {
     uint32_t kind;
     uint32_t button;
     uint32_t mods;
-    /* With no line count or delta, the axes report device-pixel distances
-     * unless notches is set. The surface derives a dominant-axis delta. */
+    /* Both axes can move in one event. Positive x means right and positive
+     * y means up. Axes alone report device pixels unless notches is set.
+     * The scalar fields describe just the dominant axis. Use the scroll
+     * helpers below to get the change in content offset on both axes. */
     float scroll_x;
     float scroll_y;
     int32_t scroll_lines;
@@ -396,8 +398,7 @@ static inline bool wui_tk_pointer_is_button_press(const wui_tk_pointer_event *p)
 }
 
 static inline bool wui_tk_pointer_is_horizontal_wheel(const wui_tk_pointer_event *p) {
-    return p && (p->button == (uint32_t)(WUI_TK_POINTER_WHEEL_UP + 2) ||
-                 p->button == (uint32_t)(WUI_TK_POINTER_WHEEL_UP + 3));
+    return p && wui_tk_pointer_wheel_is_horizontal((int)p->button);
 }
 
 /* Key input payload for wui_tk_ui_event. */
@@ -1113,6 +1114,34 @@ typedef struct wui_tk_custom_event {
     wui_tk_vec2f scroll;
     bool scroll_is_distance;
 } wui_tk_custom_event;
+
+/* Returns the change in scroll offset, positive right and down, in device
+ * pixels. Precise input moves by its reported distance. Lines and notches
+ * multiply by step_px on each axis. Shift redirects vertical-only input
+ * horizontally (down moves right). NULL or non-scroll input returns zero. */
+WUI_TK_EXPORT wui_tk_vec2f wui_tk_scroll_delta_px(
+    const wui_tk_pointer_event *pointer, wui_tk_vec2f step_px);
+
+/* Returns the same offset change in logical units for a custom widget.
+ * Pass logical units per line or notch in step. Do not scale the result. */
+WUI_TK_EXPORT wui_tk_vec2f wui_tk_scroll_delta(
+    const wui_tk_custom_event *event, wui_tk_vec2f step);
+
+/* Adds delta to a signed fraction and returns the whole units toward zero,
+ * capped at ±2^24. Keeps the fraction in *remainder unless remainder is NULL.
+ * Start at zero and keep a separate remainder per view and axis.
+ * A nonfinite delta returns zero and leaves the fraction unchanged. */
+WUI_TK_EXPORT int32_t wui_tk_scroll_accumulate(float *remainder, float delta);
+
+/* Returns whole steps as above, keeping the remainder in the same units as
+ * delta. For a row-based view, pass pixel deltas and the row height in pixels.
+ * A nonpositive or nonfinite step returns zero without changing the remainder. */
+WUI_TK_EXPORT int32_t wui_tk_scroll_accumulate_steps(float *remainder, float delta, float step);
+
+/* Clamps offset to [0, maximum] and clears any fraction pointing past an
+ * edge. A nonpositive maximum leaves no scroll range. Pass NULL if the
+ * view has no fractional remainder. Offsets can span a 64-bit document. */
+WUI_TK_EXPORT int64_t wui_tk_scroll_clamp(int64_t offset, int64_t maximum, float *remainder);
 
 /* Drawing context borrowed during paint. Use pixels for exact device-pixel
  * operations, including scene commands with the _px suffix. */

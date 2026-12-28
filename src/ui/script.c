@@ -1656,6 +1656,7 @@ wui_tk_script_run_status wui_tk_script_runner_step(
             ? (uint32_t)WUI_TK_POINTER_WHEEL_UP
             : (uint32_t)WUI_TK_POINTER_WHEEL_DOWN;
         pe.mods = runner->alt_held ? (uint32_t)WUI_TK_UI_MOD_ALT : 0u;
+        pe.notches = true;
         pe.scroll_y = cmd->wheel_y;
         pe.scroll_delta = cmd->wheel_y;
         int32_t lines = runner_round_to_i32(cmd->wheel_y);

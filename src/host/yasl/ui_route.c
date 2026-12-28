@@ -459,7 +459,8 @@ static void track_pointer(
         w->pointer.inside = false;
         return;
     }
-    if ((m->scroll_lines || m->scroll_delta != 0.0f) && m->kind != WUI_TK_PTR_SCROLL) {
+    if (m->kind != WUI_TK_PTR_SCROLL &&
+        (m->scroll_lines || m->scroll_delta != 0.0f || m->scroll_x != 0.0f || m->scroll_y != 0.0f)) {
         m->kind = WUI_TK_PTR_SCROLL;
     }
     wui_tk_vec2i pos = m->pos;

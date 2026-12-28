@@ -511,7 +511,73 @@ static void clear_scope_test(void) {
     temp_cfg_close(path);
 }
 
+static void expect_separate_scrolls(wui_tk_input_event a, wui_tk_input_event b) {
+    wui_tk_input_queue q = {0};
+    assert(wui_tk_input_queue_add(&q, &a) == WUI_TK_INPUT_PUSH_OK);
+    assert(wui_tk_input_queue_add(&q, &b) == WUI_TK_INPUT_PUSH_OK);
+    wui_tk_input_event out;
+    assert(wui_tk_input_queue_take(&q, &out) && out.mouse.scroll_x == a.mouse.scroll_x);
+    assert(wui_tk_input_queue_take(&q, &out) && out.mouse.scroll_x == b.mouse.scroll_x);
+    assert(!wui_tk_input_queue_take(&q, &out));
+}
+
+static void scroll_queue_test(void) {
+    wui_tk_input_event a = {
+        .kind = WUI_TK_INPUT_KIND_MOUSE,
+        .mouse = {
+            .kind = WUI_TK_PTR_SCROLL, .button = WUI_TK_POINTER_WHEEL_DOWN,
+            .scroll_is_distance = true, .scroll_x = 0.125f, .scroll_y = -0.5f,
+            .scroll_delta = -0.5f, .mods = WUI_TK_INPUT_MOD_SHIFT,
+        },
+    };
+    wui_tk_input_queue q = {0};
+    assert(wui_tk_input_queue_add(&q, &a) == WUI_TK_INPUT_PUSH_OK);
+    assert(wui_tk_input_queue_add(&q, &a) == WUI_TK_INPUT_PUSH_OK);
+    assert(q.tail == 1u);
+    wui_tk_input_event out;
+    assert(wui_tk_input_queue_take(&q, &out));
+    assert(out.mouse.scroll_x == 0.25f && out.mouse.scroll_y == -1.0f);
+    assert(out.mouse.scroll_delta == -1.0f && out.mouse.scroll_is_distance);
+
+    wui_tk_input_event b = a;
+    b.mouse.scroll_x = -0.125f;
+    expect_separate_scrolls(a, b);
+    b.mouse.scroll_x = 0;
+    expect_separate_scrolls(a, b);
+    b = a;
+    b.mouse.pos.x++;
+    expect_separate_scrolls(a, b);
+    b = a;
+    b.mouse.mods = 0;
+    expect_separate_scrolls(a, b);
+    b = a;
+    b.mouse.device = WUI_TK_POINTER_DEVICE_TOUCH;
+    expect_separate_scrolls(a, b);
+    b = a;
+    b.mouse.popup = 1;
+    expect_separate_scrolls(a, b);
+    b = a;
+    b.mouse.scroll_is_distance = false;
+    expect_separate_scrolls(a, b);
+    a = b;
+    b.mouse.notches = true;
+    expect_separate_scrolls(a, b);
+    b = a;
+    b.mouse.scroll_x = b.mouse.scroll_y = 0;
+    expect_separate_scrolls(a, b);
+    b.mouse.scroll_delta = 0;
+    expect_separate_scrolls(b, b);
+
+    b.mouse.scroll_lines = INT_MIN;
+    assert(wui_tk_input_queue_add(&q, &b) == WUI_TK_INPUT_PUSH_OK);
+    assert(wui_tk_input_queue_add(&q, &b) == WUI_TK_INPUT_PUSH_OK);
+    assert(wui_tk_input_queue_take(&q, &out));
+    assert(out.mouse.scroll_lines == -WUI_TK_INPUT_SCROLL_MAX_LINES);
+    assert(!wui_tk_input_queue_take(&q, &out));
+}
+
 int main(void) {
+    scroll_queue_test();
     command_registry_test();
     default_chord_table_test();
     scoped_binding_wins_test();

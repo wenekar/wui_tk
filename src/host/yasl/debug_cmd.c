@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -560,6 +561,13 @@ static bool inject_pointer(
     });
 }
 
+static bool parse_distance(const char *s, float *out)
+{
+    char *end;
+    *out = strtof(s, &end);
+    return end != s && !*end && fabsf(*out) <= 1000000.0f;
+}
+
 static enum dbg_status cmd_pointer(struct dbg_cmd *cmd, wui_tk_json_writer *j)
 {
     const char *verb = cmd->argv[0];
@@ -575,6 +583,12 @@ static enum dbg_status cmd_pointer(struct dbg_cmd *cmd, wui_tk_json_writer *j)
                 0));
     }
     bool scroll = !strcmp(verb, "scroll");
+    bool pan = !strcmp(verb, "pan");
+    wui_tk_vec2f delta = { 0 };
+    if (pan && (cmd->argc != 5 || !parse_distance(cmd->argv[3], &delta.x) ||
+                !parse_distance(cmd->argv[4], &delta.y))) {
+        return cmd_fail(cmd, "usage: pan X Y DX DY");
+    }
     if (cmd->argc < 3) {
         return cmd_fail(cmd, "usage: %s X Y%s", verb, scroll ? " LINES" : " [BUTTON]");
     }
@@ -588,7 +602,7 @@ static enum dbg_status cmd_pointer(struct dbg_cmd *cmd, wui_tk_json_writer *j)
         st = cmd->argc < 4
             ? cmd_fail(cmd, "usage: scroll X Y LINES")
             : int_arg(cmd, cmd->argv[3], &lines);
-    } else if (st == DBG_OK && cmd->argc > 3 && !parse_button(cmd->argv[3], &button)) {
+    } else if (st == DBG_OK && !pan && cmd->argc > 3 && !parse_button(cmd->argv[3], &button)) {
         st = cmd_fail(cmd, "unknown button '%s'", cmd->argv[3]);
     }
     if (st != DBG_OK) {
@@ -606,6 +620,14 @@ static enum dbg_status cmd_pointer(struct dbg_cmd *cmd, wui_tk_json_writer *j)
     }
     if (scroll) {
         ok &= inject_pointer(cmd, WUI_TK_PTR_SCROLL, p, 0, lines);
+    } else if (pan) {
+        ok &= wui_tk_yasl_dbg_inject(cmd->window, &(wui_tk_input_event){
+            .kind = WUI_TK_INPUT_KIND_MOUSE,
+            .mouse = {
+                .pos = p, .kind = WUI_TK_PTR_SCROLL, .mods = cmd->mods, .popup = cmd->surface,
+                .scroll_x = delta.x, .scroll_y = -delta.y, .scroll_is_distance = true,
+            },
+        });
     }
     return injected(cmd, ok);
 }
@@ -696,6 +718,7 @@ static const struct {
     { "click", cmd_pointer, CMD_WINDOW | CMD_LOOP | CMD_INJECTS,
       "click X Y [left|middle|right]" },
     { "scroll", cmd_pointer, CMD_WINDOW | CMD_LOOP | CMD_INJECTS, "scroll X Y LINES" },
+    { "pan", cmd_pointer, CMD_WINDOW | CMD_LOOP | CMD_INJECTS, "pan X Y DX DY" },
     { "leave", cmd_pointer, CMD_WINDOW | CMD_LOOP | CMD_INJECTS, "leave" },
     { "shortcut", cmd_shortcut, CMD_WINDOW | CMD_LOOP | CMD_INJECTS, "shortcut ACTION" },
     { "font", cmd_font, 0, "font [FAMILY]" },

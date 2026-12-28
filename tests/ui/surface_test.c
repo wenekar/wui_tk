@@ -1,6 +1,7 @@
 #include "../../src/ui/widgets_internal.h"
 
 #include <assert.h>
+#include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
 
@@ -1423,6 +1424,7 @@ static void hover_leave_skips_a_destroyed_subtree_test(void) {
 
 struct scroll_probe {
     float last_delta;
+    wui_tk_vec2f offset;
     uint32_t last_button;
     int32_t last_lines;
     int count;
@@ -1433,6 +1435,7 @@ static bool scroll_probe_event(wui_tk_widget *widget, const wui_tk_ui_event *eve
     if (event->kind == WUI_TK_EVENT_POINTER &&
         event->data.pointer.kind == WUI_TK_POINTER_SCROLL) {
         p->last_delta = event->data.pointer.scroll_delta;
+        p->offset = wui_tk_scroll_delta_px(&event->data.pointer, wui_tk_vec2f_splat(32));
         p->last_button = event->data.pointer.button;
         p->last_lines = event->data.pointer.scroll_lines;
         p->count++;
@@ -1475,6 +1478,25 @@ static void scroll_delta_preserves_sign_test(void) {
         assert(probe.last_delta > cases[i].lo && probe.last_delta < cases[i].hi);
         assert(probe.last_lines == cases[i].lines && probe.last_button == cases[i].button);
     }
+    wui_tk_ui_event motion = wui_tk_ui_event_pointer((wui_tk_pointer_event){
+        .kind = WUI_TK_POINTER_SCROLL, .pos = { 20, 20 }, .scroll_is_distance = true,
+        .scroll_x = 0.25f, .scroll_y = -0.125f, .scroll_delta = 0.25f,
+    }, 0);
+    assert(wui_tk_surface_dispatch(&surface, &motion));
+    assert(wui_tk_vec2f_eq(probe.offset, wui_tk_vec2f_make(0.25f, 0.125f)));
+    assert(probe.last_button == WUI_TK_POINTER_WHEEL_RIGHT);
+    motion.data.pointer.scroll_x = NAN;
+    assert(wui_tk_surface_dispatch(&surface, &motion));
+    assert(probe.last_button == WUI_TK_POINTER_WHEEL_DOWN);
+    assert(wui_tk_vec2f_eq(probe.offset, wui_tk_vec2f_make(0, 0.125f)));
+
+    /* A stationary gesture end is not a wheel step. */
+    int count = probe.count;
+    motion.data.pointer.scroll_x = motion.data.pointer.scroll_y = 0;
+    motion.data.pointer.scroll_delta = 0;
+    motion.data.pointer.button = WUI_TK_POINTER_WHEEL_DOWN;
+    assert(!wui_tk_surface_dispatch(&surface, &motion));
+    assert(probe.count == count);
 
     wui_tk_surface_destroy(&surface);
     wui_tk_widget_destroy(&root);

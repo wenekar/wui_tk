@@ -472,6 +472,55 @@ static void wheel_with_captured_pointer_test(void) {
     finish(&c.surface, c.root, &c.sheet);
 }
 
+static bool pan(wui_tk_surface *surface, float dx, float dy) {
+    wui_tk_ui_event ev = wui_tk_ui_event_pointer((wui_tk_pointer_event){
+        .kind = WUI_TK_POINTER_SCROLL, .pos = { 10, 10 },
+        .scroll_x = dx, .scroll_y = -dy, .scroll_is_distance = true,
+    }, 0);
+    return wui_tk_surface_dispatch(surface, &ev);
+}
+
+static void diagonal_pan_test(void) {
+    wui_tk_css_sheet sheet = { 0 };
+    parse(&sheet, ".outer { overflow-y: auto; } .inner { overflow: auto; height: 50px; }"
+                  ".wide { width: 360px; height: 180px; } .below { height: 160px; }");
+    wui_tk_widget *outer = column("outer");
+    wui_tk_widget *inner = column("inner");
+    assert(wui_tk_widget_add_child(outer, inner));
+    assert(wui_tk_widget_add_child(outer, column("below")));
+    assert(wui_tk_widget_add_child(inner, column("wide")));
+    action_log log = { 0 };
+    wui_tk_widget_set_action_handler(outer, log_action, &log);
+    wui_tk_surface surface = { 0 };
+    show(&surface, outer, &sheet, wui_tk_vec2i_make(100, 90));
+
+    /* Subpixel input stays in the inner viewport. Both axes move in one
+       notification when they cross whole-pixel boundaries together. */
+    assert(pan(&surface, 0.25f, 0.5f));
+    assert(log.count == 0);
+    for (int i = 0; i < 3; i++) assert(pan(&surface, 0.25f, 0.5f));
+    assert(log.count == 2 && log.source == inner && vec_eq(log.last.pos, 1, 2));
+    assert(vec_eq(wui_tk_widget_scroll_offset(outer), 0, 0));
+    assert(pan(&surface, 12, 3));
+    assert(log.count == 3 && vec_eq(log.last.pos, 13, 5));
+
+    /* Only the axis at its limit bubbles, and a clipped fraction must
+       not delay the first pixel of a reversal. */
+    assert(pan(&surface, 0, 200.75f));
+    assert(vec_eq(wui_tk_widget_scroll_offset(inner), 13, 130));
+    assert(pan(&surface, 2, 4));
+    assert(vec_eq(wui_tk_widget_scroll_offset(inner), 15, 130));
+    assert(vec_eq(wui_tk_widget_scroll_offset(outer), 0, 4));
+    assert(pan(&surface, -1, -1));
+    assert(vec_eq(wui_tk_widget_scroll_offset(inner), 14, 129));
+    assert(vec_eq(wui_tk_widget_scroll_offset(outer), 0, 4));
+    assert(pan(&surface, 0.75f, 0.75f));
+    assert(wui_tk_widget_set_scroll_offset(inner, wui_tk_vec2i_make(10, 10)) == WUI_TK_OK);
+    assert(pan(&surface, 0.25f, 0.25f));
+    assert(vec_eq(wui_tk_widget_scroll_offset(inner), 10, 10));
+    finish(&surface, outer, &sheet);
+}
+
 /* Shift with a vertical wheel and a horizontal wheel scroll the x axis of a horizontal
    strip. */
 static void horizontal_wheel_test(void) {
@@ -1562,6 +1611,7 @@ int main(void) {
     wheel_stays_inside_passive_modal_test(false);
     wheel_with_captured_pointer_test();
     horizontal_wheel_test();
+    diagonal_pan_test();
     scrollbar_drag_and_page_test();
     tall_thumb_body_drag_test();
     focus_reveal_test();

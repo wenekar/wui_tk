@@ -123,6 +123,9 @@ wui_tk_pointer_event wui_tk_yasl_ui_pointer_from_input(
     out.button = (uint32_t)ev->button;
     out.scroll_lines = ev->scroll_lines;
     out.scroll_delta = ev->scroll_delta;
+    out.scroll_x = ev->scroll_x;
+    out.scroll_y = ev->scroll_y;
+    out.scroll_is_distance = ev->scroll_is_distance;
     out.mods = ev->mods;
     out.device = ev->device;
     out.clicks = ev->clicks;

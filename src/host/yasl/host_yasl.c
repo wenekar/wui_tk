@@ -4,6 +4,7 @@
 
 #ifdef WUI_TK_ENABLE_YASL
 #  include "host/yasl/events.h"
+#  include "host/yasl/native_input_internal.h"
 #  include <yasl/yasl.h>
 #  include <string.h>
 
@@ -69,6 +70,16 @@ int wui_tk_yasl_translate_button(unsigned button) {
     }
 }
 
+bool wui_tk_yasl_translate_scroll(
+    const struct yasl_event *event, double scale, uint64_t time_ms, wui_tk_ui_event *out_event) {
+    wui_tk_input_mouse_event mouse;
+    if (!wui_tk_yasl_scroll_input(event, scale, &mouse)) {
+        return false;
+    }
+    *out_event = wui_tk_ui_event_pointer(wui_tk_yasl_ui_pointer_from_input(&mouse), time_ms);
+    return true;
+}
+
 bool wui_tk_host_yasl_translate_event(
     const struct yasl_event *event,
     uint64_t time_ms,
@@ -109,19 +120,10 @@ bool wui_tk_host_yasl_translate_event(
                     return false;
             }
 
-        case YASL_EVENT_SCROLL:
-            out_event->kind = WUI_TK_EVENT_POINTER;
-            out_event->data.pointer.kind = WUI_TK_POINTER_SCROLL;
-            out_event->data.pointer.scroll_x = event->scroll.pixels_x != 0.0
-                ? (float)event->scroll.pixels_x
-                : (float)(event->scroll.lines_x * 24.0);
-            out_event->data.pointer.scroll_y = event->scroll.pixels_y != 0.0
-                ? (float)event->scroll.pixels_y
-                : (float)(event->scroll.lines_y * 24.0);
-            out_event->data.pointer.pos = wui_tk_vec2i_make(
-                (int32_t)event->x, (int32_t)event->y);
-            out_event->data.pointer.mods = wui_tk_yasl_translate_mods(event->mods);
-            return true;
+        case YASL_EVENT_SCROLL: {
+            double scale = event->surface ? yasl_surface_get_info(event->surface).scale : 1.0;
+            return wui_tk_yasl_translate_scroll(event, scale, time_ms, out_event);
+        }
 
         case YASL_EVENT_KEY: {
             uint32_t text = 0u;

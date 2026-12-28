@@ -310,13 +310,34 @@ Pressing the primary button on a thumb captures the pointer for the drag, which 
 
 | Input | Effect |
 |---|---|
-| Vertical wheel | Scrolls y |
-| Horizontal wheel (`wui_tk_pointer_is_horizontal_wheel()`) or Shift with a vertical wheel | Scrolls x |
+| Vertical wheel | Scrolls vertically |
+| Horizontal wheel or Shift with vertical-only input | Scrolls horizontally. Shift+wheel down moves right. |
+| Diagonal wheel or touchpad gesture | Moves both axes in one event, even with Shift held |
+| Precise distance, including native momentum | Moves by the reported distance, independent of the wheel step |
 | Page Up and Page Down not consumed by a widget | Scrolls the innermost ancestor of the key target (the focused widget) that can scroll vertically with `overflow-y` `auto` or `scroll` by one viewport |
 | Focus moving to a widget | Each scroll container ancestor, `overflow: hidden` included, scrolls the minimum distance that reveals the widget, innermost first |
 | Up, Down, Home, or End in a focused `wui_tk_list` | Reveals the newly selected row through every scrolling ancestor, including the list itself when its CSS makes it a scroll container |
 
-A wheel event first goes to the widget under the pointer and bubbles through its ancestors as for any pointer event. When no widget consumes it, scrolling starts at the topmost widget under the pointer that takes pointer input (an event handler or a tooltip, within its `hit_test` region) or whose overflow is `auto` or `scroll` on either axis. From that widget outward through its ancestors, the first container whose overflow on the wheel axis is `auto` or `scroll` and that can still move in the wheel direction scrolls; an open modal bounds the chain. The wheel therefore passes through the same passive widgets as a click: a full-surface overlay or a stack sibling without an event handler, a tooltip, or scrolling overflow does not block the containers behind it, while a widget that takes pointer input, such as a popup, does. A wheel line (`scroll_delta` 1.0, or `scroll_lines` 1 when `scroll_delta` is 0) scrolls three times the line height of the container's text, which is the height of the line box of its font on a proportional surface ("Text and fonts"). On a fontless surface, where text ignores `line-height`, the CSS `line-height` of the container resolves under the same rules and rounds up to whole pixels, and `normal`, unset, or a value that resolves to 0 or less selects the UI cell height, so a `line-height` that resolves to a positive height scrolls by the same distance on both kinds of surface. Fractional deltas from precise devices accumulate per container and axis. After a wheel scroll, the surface updates hover state for the content that moved under the resting pointer.
+The widget under the pointer receives the event first. It can consume the event or let it bubble through its ancestors. If no widget consumes it, the toolkit finds the topmost widget under the pointer that takes pointer input or has scrolling overflow. Passive overlays do not block scrolling. An open modal bounds the search.
+
+Each axis scrolls the nearest container that can move in that direction and has `auto` or `scroll` overflow on that axis. For example, a diagonal gesture over a horizontal strip inside a vertical page can move both. A container retains fractional movement until it reaches a whole device pixel. An axis at its limit passes further input to its parent. When both axes move the same container, it emits one scroll action. The surface updates hover for the content that moved under the pointer.
+
+One wheel line or notch moves a CSS container by three line heights. The container's font determines the line box height on a proportional surface. On a fontless surface, a positive CSS `line-height` rounds up to whole pixels; `normal`, an unset value, or a nonpositive height selects the UI cell height.
+
+### Custom scroll handlers
+
+Raw `scroll_x` and `scroll_y` are positive right and up. The scroll helpers return **content offset changes**, positive right and down. They preserve both axes and apply the Shift rule. Pass the distance per wheel notch or line on each axis. A precise distance bypasses those multipliers.
+
+| Callback or target | Helper |
+|---|---|
+| Logical `.event` | `wui_tk_scroll_delta(event, step)` takes and returns logical distances |
+| Physical `.event_px` or raw event handler | `wui_tk_scroll_delta_px(pointer, step_px)` takes and returns device pixels |
+| Integer pixel offsets | `wui_tk_scroll_accumulate(&remainder, delta)` retains fractional pixels |
+| Discrete rows or columns | `wui_tk_scroll_accumulate_steps(&remainder, delta, cell_size)` accumulates distance before dividing by the cell size |
+
+Keep one remainder per axis and view. Use `wui_tk_scroll_clamp(offset, maximum, &remainder)` to discard outward movement at a boundary. Reset the remainder when changing units or targets. Consume a fraction that the view retains, even if it has not moved a full pixel. A vertical-only widget should return false for purely horizontal input.
+
+YASL preserves precise distances when the platform supplies them. It converts logical samples to device pixels once at the host boundary. A logical widget receives the distance in its own units. YASL wheel notches, line-only devices, and SDL3 fractional wheel counts are not pixel distances. Do not multiply them by the display scale.
 
 ### Scroll API
 

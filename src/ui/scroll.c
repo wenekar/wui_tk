@@ -12,8 +12,8 @@
 /* A wheel line scrolls three line heights, the distance desktop browsers scroll for one
    wheel notch. */
 #define WHEEL_LINE_HEIGHTS 3.0f
-/* Wheel pixel sums stay below 2^24, where a float still holds every whole pixel. */
-#define WHEEL_PIXEL_LIMIT 16777216.0f
+/* A float represents every whole unit up to 2^24. */
+#define SCROLL_STEP_LIMIT 16777216
 /* Half the extent of the open axis of a single-axis clip, far past any surface and small
    enough that clip edges stay inside int32_t. */
 #define CLIP_OPEN_EXTENT (1 << 28)
@@ -368,6 +368,7 @@ wui_tk_status wui_tk_widget_set_scroll_offset(wui_tk_widget *widget, wui_tk_vec2
     if (!st) {
         return WUI_TK_ERR_OUT_OF_MEMORY;
     }
+    st->remainder[0] = st->remainder[1] = 0.0f;
     (void)apply_offset(widget, st, scrolling_axes_only(widget, offset));
     return WUI_TK_OK;
 }
@@ -736,23 +737,92 @@ static float wheel_step(const wui_tk_widget *widget) {
     return WHEEL_LINE_HEIGHTS * (float)wui_tk_widget_line_height(widget);
 }
 
-float wui_tk_wheel_delta(const wui_tk_pointer_event *pointer) {
-    if (pointer->scroll_delta != 0.0f && isfinite(pointer->scroll_delta)) {
-        return pointer->scroll_delta;
+/* Hosts supply both axes together. Scalar wheel events (including scripted
+   input and direct widget dispatch) still identify their axis by button. */
+wui_tk_vec2f wui_tk_scroll_axes_raw(const wui_tk_pointer_event *p, bool *distance) {
+    bool axes = p->scroll_x != 0.0f || p->scroll_y != 0.0f;
+    *distance = !p->notches && (p->scroll_is_distance ||
+        (axes && p->scroll_lines == 0 && p->scroll_delta == 0.0f));
+    if (axes) {
+        return wui_tk_vec2f_make(isfinite(p->scroll_x) ? p->scroll_x : 0.0f,
+                                 isfinite(p->scroll_y) ? p->scroll_y : 0.0f);
     }
-    if (pointer->scroll_lines != 0) {
-        return (float)pointer->scroll_lines;
+    float d = p->scroll_delta;
+    if (!isfinite(d)) d = 0.0f;
+    else if (d == 0.0f) {
+        d = (float)p->scroll_lines;
+        if (d == 0.0f && !*distance) {
+            switch (p->button) {
+            case WUI_TK_POINTER_WHEEL_UP:
+            case WUI_TK_POINTER_WHEEL_RIGHT: d = 1.0f; break;
+            case WUI_TK_POINTER_WHEEL_DOWN:
+            case WUI_TK_POINTER_WHEEL_LEFT: d = -1.0f; break;
+            default: break;
+            }
+        }
     }
-    switch (pointer->button) {
-    case WUI_TK_POINTER_WHEEL_UP:
-    case WUI_TK_POINTER_WHEEL_RIGHT:
-        return 1.0f;
-    case WUI_TK_POINTER_WHEEL_DOWN:
-    case WUI_TK_POINTER_WHEEL_LEFT:
-        return -1.0f;
-    default:
-        return 0.0f;
+    return wui_tk_pointer_is_horizontal_wheel(p)
+        ? wui_tk_vec2f_make(d, 0.0f) : wui_tk_vec2f_make(0.0f, d);
+}
+
+static wui_tk_vec2f offset_delta(
+    wui_tk_vec2f axes, bool distance, uint32_t mods, wui_tk_vec2f step) {
+    axes.y = -axes.y;
+    if (axes.x == 0.0f && (mods & WUI_TK_UI_MOD_SHIFT)) {
+        axes.x = axes.y;
+        axes.y = 0.0f;
     }
+    if (!distance) {
+        axes.x *= step.x;
+        axes.y *= step.y;
+    }
+    return wui_tk_vec2f_make(isfinite(axes.x) ? axes.x : 0.0f, isfinite(axes.y) ? axes.y : 0.0f);
+}
+
+wui_tk_vec2f wui_tk_scroll_delta_px(const wui_tk_pointer_event *p, wui_tk_vec2f step_px) {
+    if (!p || p->kind != WUI_TK_POINTER_SCROLL) return wui_tk_vec2f_splat(0.0f);
+    bool distance;
+    wui_tk_vec2f axes = wui_tk_scroll_axes_raw(p, &distance);
+    return offset_delta(axes, distance, p->mods, step_px);
+}
+
+wui_tk_vec2f wui_tk_scroll_delta(const wui_tk_custom_event *event, wui_tk_vec2f step) {
+    if (!event || !event->raw || event->raw->kind != WUI_TK_EVENT_POINTER ||
+        event->raw->data.pointer.kind != WUI_TK_POINTER_SCROLL) {
+        return wui_tk_vec2f_splat(0.0f);
+    }
+    return offset_delta(event->scroll, event->scroll_is_distance, event->raw->data.pointer.mods, step);
+}
+
+int32_t wui_tk_scroll_accumulate_steps(float *remainder, float delta, float step) {
+    if (delta == 0.0f || !isfinite(delta) || !(step > 0.0f) || !isfinite(step)) return 0;
+    /* Accumulate before dividing. Adding 1/40 of a row forty times in
+       float can leave a terminal one report short. */
+    double total = delta;
+    if (remainder && isfinite(*remainder)) total += *remainder;
+    double steps = total / step;
+    if (fabs(steps) >= SCROLL_STEP_LIMIT) {
+        if (remainder) *remainder = 0.0f;
+        return steps < 0 ? -SCROLL_STEP_LIMIT : SCROLL_STEP_LIMIT;
+    }
+    int32_t whole = (int32_t)steps;
+    if (remainder) *remainder = (float)(total - (double)whole * step);
+    return whole;
+}
+
+int32_t wui_tk_scroll_accumulate(float *remainder, float delta) {
+    return wui_tk_scroll_accumulate_steps(remainder, delta, 1.0f);
+}
+
+int64_t wui_tk_scroll_clamp(int64_t offset, int64_t maximum, float *remainder) {
+    if (maximum < 0) maximum = 0;
+    if (offset < 0) offset = 0;
+    if (offset > maximum) offset = maximum;
+    if (remainder && ((offset == 0 && *remainder < 0.0f) ||
+                      (offset == maximum && *remainder > 0.0f))) {
+        *remainder = 0.0f;
+    }
+    return offset;
 }
 
 bool wui_tk_scroll_wheel(
@@ -762,33 +832,45 @@ bool wui_tk_scroll_wheel(
     if (!start || !pointer) {
         return false;
     }
-    bool horizontal = wui_tk_pointer_is_horizontal_wheel(pointer);
-    bool shifted = !horizontal && (pointer->mods & WUI_TK_UI_MOD_SHIFT) != 0u;
-    int axis = (horizontal || shifted) ? 0 : 1;
-    /* Positive deltas mean wheel up or wheel right; up scrolls toward the start of the
-       content and right toward its end. */
-    float direction = wui_tk_wheel_delta(pointer) * (horizontal ? 1.0f : -1.0f);
-    if (direction == 0.0f) {
-        return false;
-    }
-    for (wui_tk_widget *w = start; w; w = w->parent) {
-        if (!w->impl.destroyed && can_move(w, axis, direction)) {
-            wui_tk_widget_scroll *st = w->impl.scroll;
-            float step = pointer->scroll_is_distance ? 1.0f : wheel_step(w);
-            float pixels = st->remainder[axis] + direction * step;
-            pixels = fminf(fmaxf(pixels, -WHEEL_PIXEL_LIMIT), WHEEL_PIXEL_LIMIT);
-            int32_t delta = (int32_t)pixels;
-            st->remainder[axis] = pixels - (float)delta;
+    bool distance;
+    wui_tk_vec2f axes = wui_tk_scroll_axes_raw(pointer, &distance);
+    wui_tk_vec2f delta = offset_delta(axes, distance, pointer->mods, wui_tk_vec2f_splat(1.0f));
+    float pending[2] = { delta.x, delta.y };
+    bool handled = false;
+    wui_tk_surface *surface = start->impl.surface;
+    /* Each axis belongs to the nearest container that can move on it. Commit
+       a diagonal move in one action when both axes belong to the same box. */
+    for (wui_tk_widget *w = start; w && (pending[0] || pending[1]); w = w->parent) {
+        wui_tk_widget_scroll *st = w->impl.scroll;
+        if (st && st->laid_out) {
             wui_tk_vec2i target = st->offset;
-            axis_set(&target, axis, wui_tk_sat_i32((int64_t)axis_of(target, axis) + delta));
-            (void)scroll_by_user(w, st, target, pointer->mods);
-            return true;
+            float step = distance ? 1.0f : wheel_step(w);
+            for (int axis = 0; axis < 2; axis++) {
+                if (!pending[axis]) continue;
+                if (!can_move(w, axis, pending[axis])) {
+                    st->remainder[axis] = 0.0f;
+                    continue;
+                }
+                float *rem = &st->remainder[axis];
+                int32_t amount = wui_tk_scroll_accumulate(rem, pending[axis] * step);
+                int64_t next = (int64_t)axis_of(target, axis) + amount;
+                axis_set(&target, axis, (int32_t)wui_tk_scroll_clamp(next, axis_of(st->max, axis), rem));
+                pending[axis] = 0.0f;
+                handled = true;
+            }
+            if (!wui_tk_vec2i_eq(target, st->offset)) {
+                (void)scroll_by_user(w, st, target, pointer->mods);
+                /* A scroll action can detach the target or open a modal. */
+                if ((!pending[0] && !pending[1]) || wui_tk_widget_stale(surface, w) ||
+                    (surface && surface->impl.modal != stop) ||
+                    (stop && !wui_tk_widget_is_ancestor(stop, w))) {
+                    break;
+                }
+            }
         }
-        if (w == stop) {
-            break;
-        }
+        if (w == stop) break;
     }
-    return false;
+    return handled;
 }
 
 bool wui_tk_scroll_page(

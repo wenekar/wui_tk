@@ -1215,6 +1215,12 @@ static void fractional_distance_test(void) {
     assert(wui_tk_scrollview_offset(&f.sv) == 0);
     assert(wui_tk_surface_dispatch(&f.surface, &ev));
     assert(wui_tk_scrollview_offset(&f.sv) == 1);
+    ev.data.pointer.mods = WUI_TK_UI_MOD_SHIFT;
+    assert(!wui_tk_surface_dispatch(&f.surface, &ev));
+    ev.data.pointer.mods = 0;
+    ev.data.pointer.scroll_x = 8;
+    ev.data.pointer.scroll_y = 0;
+    assert(!wui_tk_surface_dispatch(&f.surface, &ev));
     ev.data.pointer.scroll_y = 1.0f;
     assert(wui_tk_surface_dispatch(&f.surface, &ev));
     assert(wui_tk_scrollview_offset(&f.sv) == 0);

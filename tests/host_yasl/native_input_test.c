@@ -311,7 +311,7 @@ static void scroll_notches_test(void)
         fresh_window();
         struct yasl_event event = {
             .type = YASL_EVENT_SCROLL,
-            .scroll = { .lines_y = 1.0, .source = cases[i].source },
+            .scroll = { .lines_y = 0.125, .source = cases[i].source },
         };
         wui_tk_yasl_window_native_input(w, &event);
         wui_tk_input_event out;
@@ -319,9 +319,54 @@ static void scroll_notches_test(void)
         assert(out.kind == WUI_TK_INPUT_KIND_MOUSE && out.mouse.kind == WUI_TK_PTR_SCROLL);
         assert(out.mouse.notches == cases[i].want);
         wui_tk_pointer_event ptr = wui_tk_yasl_ui_pointer_from_input(&out.mouse);
-        assert(ptr.notches == cases[i].want);
+        assert(ptr.notches == cases[i].want && !ptr.scroll_is_distance);
+        assert(ptr.scroll_y == -0.125f && ptr.scroll_delta == -0.125f);
+        assert(wui_tk_scroll_delta_px(&ptr, wui_tk_vec2f_splat(24)).y == 3.0f);
         wui_tk_input_event_release(&out);
     }
+}
+
+static void scroll_vector_test(void)
+{
+    fresh_window();
+    wui_tk_yasl_window_test_apply_geometry(w, &(wui_tk_yasl_geometry_info){ .scale = 1.5 });
+    wui_tk_input_queue *queue = wui_tk_yasl_window_input_queue(w);
+    struct yasl_event e = {
+        .type = YASL_EVENT_SCROLL, .x = 7, .y = 14, .mods = YASL_MOD_CTRL | YASL_MOD_SHIFT,
+        .scroll = {
+            .source = YASL_SCROLL_FINGER, .phase = YASL_SCROLL_END, .momentum = true,
+            .lines_x = 0.25, .lines_y = -0.125, .pixels_x = 0.75, .pixels_y = -0.25,
+        },
+    };
+    wui_tk_input_mouse_event m = feed(&e);
+    wui_tk_input_event extra;
+    assert(!wui_tk_input_queue_take(queue, &extra));
+    assert(m.scroll_is_distance && !m.notches);
+    assert(m.scroll_x == 1.125f && m.scroll_y == 0.375f);
+    assert(m.button == WUI_TK_POINTER_WHEEL_RIGHT && m.scroll_delta == m.scroll_x);
+    wui_tk_pointer_event p = wui_tk_yasl_ui_pointer_from_input(&m);
+    assert(p.kind == WUI_TK_POINTER_SCROLL && p.device == WUI_TK_POINTER_DEVICE_MOUSE);
+    assert(p.pos.x == 11 && p.pos.y == 21);
+    assert(p.mods == (WUI_TK_UI_MOD_CTRL | WUI_TK_UI_MOD_SHIFT));
+    assert(p.scroll_is_distance && !p.notches);
+    wui_tk_vec2f step = wui_tk_vec2f_make(12, 24);
+    wui_tk_vec2f delta = wui_tk_scroll_delta_px(&p, step);
+    assert(delta.x == 1.125f && delta.y == -0.375f);
+
+    e.scroll.source = YASL_SCROLL_WHEEL;
+    e.scroll.momentum = false;
+    e.scroll.phase = YASL_SCROLL_PHASE_NONE;
+    m = feed(&e);
+    assert(!wui_tk_input_queue_take(queue, &extra));
+    assert(!m.scroll_is_distance && m.notches);
+    assert(m.scroll_x == 0.25f && m.scroll_y == 0.125f);
+    p = wui_tk_yasl_ui_pointer_from_input(&m);
+    delta = wui_tk_scroll_delta_px(&p, step);
+    assert(delta.x == 3 && delta.y == -3);
+
+    e.scroll = (struct yasl_scroll_event){ .source = YASL_SCROLL_FINGER, .phase = YASL_SCROLL_END };
+    wui_tk_yasl_window_native_input(w, &e);
+    assert(!wui_tk_input_queue_take(queue, &extra));
 }
 
 /* Caps Lock changes letter keys only. Shift cancels it on letters. */
@@ -599,6 +644,7 @@ int main(void)
     num_lock_modifier_test();
     iso_level3_shift_test();
     scroll_notches_test();
+    scroll_vector_test();
     if (w) {
         wui_tk_yasl_window_destroy(w);
         w = NULL;

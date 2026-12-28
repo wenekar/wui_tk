@@ -1102,29 +1102,24 @@ bool wui_tk_surface_drop_event(
         target, (modal && wui_tk_widget_is_ancestor(modal, target)) ? modal : NULL, event);
 }
 
-static wui_tk_ui_event normalize_event(const wui_tk_ui_event *event) {
-    wui_tk_ui_event ev = *event;
-    if (ev.kind == WUI_TK_EVENT_POINTER && ev.data.pointer.kind == WUI_TK_POINTER_SCROLL) {
-        if (ev.data.pointer.scroll_lines == 0 && ev.data.pointer.scroll_delta == 0.0f &&
-            (ev.data.pointer.scroll_x != 0.0f || ev.data.pointer.scroll_y != 0.0f)) {
-            /* Preserve the axes' unit when deriving the button and delta. */
-            ev.data.pointer.scroll_is_distance = !ev.data.pointer.notches;
-            if (fabsf(ev.data.pointer.scroll_y) >= fabsf(ev.data.pointer.scroll_x)) {
-                ev.data.pointer.button = ev.data.pointer.scroll_y > 0.0f
-                    ? (uint32_t)WUI_TK_POINTER_WHEEL_UP
-                    : (uint32_t)WUI_TK_POINTER_WHEEL_DOWN;
-                ev.data.pointer.scroll_delta = ev.data.pointer.scroll_y;
-                ev.data.pointer.scroll_lines = ev.data.pointer.scroll_y > 0.0f ? 1 : -1;
-            } else {
-                ev.data.pointer.button = ev.data.pointer.scroll_x > 0.0f
-                    ? (uint32_t)WUI_TK_POINTER_WHEEL_RIGHT
-                    : (uint32_t)WUI_TK_POINTER_WHEEL_LEFT;
-                ev.data.pointer.scroll_delta = ev.data.pointer.scroll_x;
-                ev.data.pointer.scroll_lines = ev.data.pointer.scroll_x > 0.0f ? 1 : -1;
-            }
-        }
+/* Keep the vector intact for scrolling and supply the dominant component
+   to handlers that inspect only the wheel button or scalar delta. */
+static bool normalize_scroll(wui_tk_pointer_event *p) {
+    bool distance;
+    wui_tk_vec2f axes = wui_tk_scroll_axes_raw(p, &distance);
+    if (axes.x == 0.0f && axes.y == 0.0f) return false;
+    if (p->scroll_x != 0.0f || p->scroll_y != 0.0f) {
+        p->scroll_is_distance = distance;
+        p->scroll_x = axes.x;
+        p->scroll_y = axes.y;
+        bool horizontal = fabsf(axes.x) > fabsf(axes.y);
+        p->button = horizontal
+            ? (axes.x > 0.0f ? WUI_TK_POINTER_WHEEL_RIGHT : WUI_TK_POINTER_WHEEL_LEFT)
+            : (axes.y > 0.0f ? WUI_TK_POINTER_WHEEL_UP : WUI_TK_POINTER_WHEEL_DOWN);
+        p->scroll_delta = horizontal ? axes.x : axes.y;
+        if (!p->scroll_lines) p->scroll_lines = p->scroll_delta > 0.0f ? 1 : -1;
     }
-    return ev;
+    return true;
 }
 
 /* A pointer press hides focus rings and a navigation or typing key shows
@@ -1442,7 +1437,13 @@ bool wui_tk_surface_dispatch(wui_tk_surface *surface, const wui_tk_ui_event *raw
     if (!raw_event || !wui_tk_surface_begin_work(surface)) {
         return false;
     }
-    wui_tk_ui_event normalized = normalize_event(raw_event);
+    wui_tk_ui_event normalized = *raw_event;
+    if (normalized.kind == WUI_TK_EVENT_POINTER &&
+        normalized.data.pointer.kind == WUI_TK_POINTER_SCROLL &&
+        !normalize_scroll(&normalized.data.pointer)) {
+        wui_tk_surface_end_work(surface);
+        return false;
+    }
     const wui_tk_ui_event *event = &normalized;
 
     surface->impl.key_text_kept = false;

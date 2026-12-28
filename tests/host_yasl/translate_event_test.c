@@ -139,19 +139,33 @@ static void pointer_and_scroll_test(void) {
     assert(out.data.pointer.pos.x == 10 && out.data.pointer.pos.y == 20);
     assert(out.data.pointer.mods == WUI_TK_UI_MOD_SUPER);
 
-    /* Scroll prefers pixel deltas when non-zero and falls back to lines * 24 otherwise. */
+    /* Axes share a unit. Never fill a zero pixel axis from the line vector. */
     static const struct {
+        enum yasl_scroll_source source;
         double px_x, px_y, ln_x, ln_y;
-        float want_x, want_y;
+        float want_x, want_y, delta;
+        uint32_t button;
+        bool distance, notches;
     } scroll_cases[] = {
-        { 12.5, -30.25, 2.0, -4.0, 12.5f, -30.25f },
-        { 0.0, 0.0, -1.5, 2.0, -36.0f, 48.0f },
-        { 5.0, 0.0, 9.0, -1.0, 5.0f, -24.0f },
+        { YASL_SCROLL_UNKNOWN, 12.5, -30.25, 2, -4, 12.5f, 30.25f, 30.25f,
+          WUI_TK_POINTER_WHEEL_UP, true, false },
+        { YASL_SCROLL_FINGER, 0, 0, -0.125, 0.25, -0.125f, -0.25f, -0.25f,
+          WUI_TK_POINTER_WHEEL_DOWN, false, false },
+        { YASL_SCROLL_CONTINUOUS, 5, 0, 9, -1, 5, 0, 5,
+          WUI_TK_POINTER_WHEEL_RIGHT, true, false },
+        { YASL_SCROLL_WHEEL, -10, 5, -0.5, 0.25, -0.5f, -0.25f, -0.5f,
+          WUI_TK_POINTER_WHEEL_LEFT, false, true },
+        { YASL_SCROLL_WHEEL, 0, 0, 0.125, 0, 0.125f, 0, 0.125f,
+          WUI_TK_POINTER_WHEEL_RIGHT, false, true },
+        { YASL_SCROLL_WHEEL, 0, 0, 20, 32, WUI_TK_INPUT_SCROLL_MAX_LINES,
+          -WUI_TK_INPUT_SCROLL_MAX_LINES, -WUI_TK_INPUT_SCROLL_MAX_LINES,
+          WUI_TK_POINTER_WHEEL_DOWN, false, true },
     };
     for (size_t i = 0u; i < sizeof(scroll_cases) / sizeof(scroll_cases[0]); i++) {
         ev = (struct yasl_event){
             .type = YASL_EVENT_SCROLL, .x = 50.0, .y = 60.0, .mods = YASL_MOD_SHIFT,
             .scroll = {
+                .source = scroll_cases[i].source,
                 .pixels_x = scroll_cases[i].px_x, .pixels_y = scroll_cases[i].px_y,
                 .lines_x = scroll_cases[i].ln_x, .lines_y = scroll_cases[i].ln_y,
             },
@@ -161,9 +175,15 @@ static void pointer_and_scroll_test(void) {
         assert(out.data.pointer.kind == WUI_TK_POINTER_SCROLL);
         assert(near_f(out.data.pointer.scroll_x, scroll_cases[i].want_x));
         assert(near_f(out.data.pointer.scroll_y, scroll_cases[i].want_y));
+        assert(near_f(out.data.pointer.scroll_delta, scroll_cases[i].delta));
+        assert(out.data.pointer.button == scroll_cases[i].button);
+        assert(out.data.pointer.scroll_is_distance == scroll_cases[i].distance);
+        assert(out.data.pointer.notches == scroll_cases[i].notches);
         assert(out.data.pointer.pos.x == 50 && out.data.pointer.pos.y == 60);
         assert(out.data.pointer.mods == WUI_TK_UI_MOD_SHIFT);
     }
+    ev.scroll = (struct yasl_scroll_event){ .source = YASL_SCROLL_FINGER, .phase = YASL_SCROLL_END };
+    assert(!wui_tk_host_yasl_translate_event(&ev, 90u, &out));
 }
 
 static void keys_mods_actions_and_editing_test(void) {
