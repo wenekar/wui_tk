@@ -4,6 +4,7 @@
 #define WUI_TK_UI_INTERNAL_H
 
 #include "wui_tk/css.h"
+#include "wui_tk/custom.h"
 #include "wui_tk/font.h"
 #include "wui_tk/scene.h"
 #include "widgets_internal.h"
@@ -13,6 +14,38 @@
 #include <stdint.h>
 
 struct wui_tk_scroll_hit;
+
+/* A missing callback selects default layout or leaves input to another widget. */
+static inline bool wui_tk_has_layout(const wui_tk_widget *w) {
+    return w->ops && (w->ops->layout || w->ops->layout_px);
+}
+
+static inline bool wui_tk_has_measure(const wui_tk_widget *w) {
+    return w->ops && (w->ops->measure || w->ops->measure_px);
+}
+
+static inline bool wui_tk_has_tooltip(const wui_tk_widget *w) {
+    return w->ops && (w->ops->tooltip || w->ops->tooltip_px);
+}
+
+static inline bool wui_tk_has_event(const wui_tk_widget *w) {
+    return w->ops && (w->ops->event || w->ops->event_px);
+}
+
+wui_tk_vec2i wui_tk_custom_measure_px(const wui_tk_widget *widget, wui_tk_constraints limits);
+wui_tk_vec2i wui_tk_custom_content_px(const wui_tk_widget *widget);
+wui_tk_cursor wui_tk_custom_cursor_at(const wui_tk_widget *widget, wui_tk_vec2i pos);
+bool wui_tk_custom_deliver(wui_tk_widget *widget, const wui_tk_ui_event *raw);
+float wui_tk_wheel_delta(const wui_tk_pointer_event *pointer);
+
+/* Zero selects automatic sizing. Keep a positive request fixed even below 1x. */
+static inline int32_t wui_tk_fixed_axis_px(const wui_tk_widget *widget, int axis) {
+    int32_t size = axis == 0 ? widget->impl.fixed_size.x : widget->impl.fixed_size.y;
+    if (size == 0 || widget->impl.fixed_device_pixels || widget->style_scale.dpi_scale == 1.0f) {
+        return size;
+    }
+    return wui_tk_max_i32(1, wui_tk_ctx_px(&widget->style_scale, size));
+}
 
 /* Box layout parameters resolved from widget state and CSS. */
 typedef struct wui_tk_box_params {
@@ -114,12 +147,6 @@ bool wui_tk_widget_notify_with_fallback(
     wui_tk_widget *source,
     wui_tk_action action,
     bool (*fallback)(wui_tk_widget *source, const wui_tk_action *action));
-struct wui_tk_retired_storage {
-    struct wui_tk_retired_storage *next;
-    void (*release)(struct wui_tk_retired_storage *storage);
-};
-/* Releases storage when the outermost widget operation ends, or immediately if idle. */
-void wui_tk_widget_storage_retire(struct wui_tk_retired_storage *storage);
 void wui_tk_widget_storage_enter(void);
 void wui_tk_widget_storage_leave(void);
 void wui_tk_widget_mark_style_dirty(struct wui_tk_widget *widget);

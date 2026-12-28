@@ -311,10 +311,10 @@ static void palette_destroy(wui_tk_widget *widget) {
 static const wui_tk_widget_ops PALETTE_OPS = {
     .name = "palette",
     .prepare = palette_prepare,
-    .measure = palette_measure,
-    .layout = palette_layout,
-    .event = palette_event,
-    .paint = palette_paint,
+    .measure_px = palette_measure,
+    .layout_px = palette_layout,
+    .event_px = palette_event,
+    .paint_px = palette_paint,
     .style_changed = palette_style_changed,
     .destroy = palette_destroy
 };

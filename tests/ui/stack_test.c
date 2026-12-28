@@ -30,7 +30,7 @@ static void probe_destroy(wui_tk_widget *widget) {
 
 static const wui_tk_widget_ops PROBE_OPS = {
     .name = "stack-probe",
-    .measure = probe_measure,
+    .measure_px = probe_measure,
     .destroy = probe_destroy,
 };
 

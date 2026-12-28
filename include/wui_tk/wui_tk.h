@@ -43,6 +43,7 @@
 #include "wui_tk/css.h"
 #include "wui_tk/look.h"
 #include "wui_tk/view.h"
+#include "wui_tk/custom.h"
 #include "wui_tk/widgets.h"
 #include "wui_tk/chrome.h"
 #include "wui_tk/audit.h"

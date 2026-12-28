@@ -21,7 +21,7 @@ static wui_tk_vec2i measure(const wui_tk_widget *widget, wui_tk_constraints cons
     return wui_tk_constraints_clamp(constraints, p->preferred);
 }
 
-static const wui_tk_widget_ops OPS = { .name = "probe", .measure = measure };
+static const wui_tk_widget_ops OPS = { .name = "probe", .measure_px = measure };
 
 static void probe_init(struct probe *p, const char *class_name, wui_tk_vec2i preferred) {
     wui_tk_widget_init(&p->widget, &OPS, NULL);
@@ -380,6 +380,30 @@ static void root_measure_only_test(void) {
 
     wui_tk_surface_destroy(&surface);
     wui_tk_widget_destroy(&root.widget);
+}
+
+static void fixed_size_scale_test(void) {
+    wui_tk_surface surface = {0};
+    wui_tk_box row = {0};
+    wui_tk_widget logical, pixels;
+    wui_tk_box_init(&row);
+    wui_tk_widget_init(&logical, NULL, NULL);
+    wui_tk_widget_init(&pixels, NULL, NULL);
+    wui_tk_widget_set_fixed_size(&logical, wui_tk_vec2i_make(21, 12));
+    wui_tk_widget_set_fixed_size_px(&pixels, wui_tk_vec2i_make(21, 12));
+    assert(wui_tk_widget_add_child(&row.widget, &logical));
+    assert(wui_tk_widget_add_child(&row.widget, &pixels));
+    show(&surface, &row.widget, NULL, wui_tk_vec2i_make(300, 100));
+    assert(logical.bounds.width == 21 && pixels.bounds.width == 21);
+    wui_tk_surface_set_scale(&surface, (wui_tk_css_scale_ctx){ .dpi_scale = 1.5f });
+    assert(logical.bounds.width == 32 && logical.bounds.height == 18);
+    assert(pixels.bounds.width == 21 && pixels.bounds.height == 12);
+    wui_tk_widget_set_fixed_size_px(&logical, wui_tk_vec2i_make(21, 12));
+    wui_tk_widget_set_fixed_size(&pixels, wui_tk_vec2i_make(21, 12));
+    wui_tk_surface_prepare(&surface);
+    assert(logical.bounds.width == 21 && pixels.bounds.width == 32);
+    wui_tk_surface_destroy(&surface);
+    wui_tk_widget_destroy(&row.widget);
 }
 
 static void fixed_size_limits_test(void) {
@@ -858,6 +882,7 @@ int main(void) {
     indefinite_percent_test();
     root_measure_only_test();
     fixed_size_limits_test();
+    fixed_size_scale_test();
     justify_test();
     align_and_stack_placement_test();
     wui_tk_ui_shutdown();

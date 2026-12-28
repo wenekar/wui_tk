@@ -62,7 +62,7 @@ static bool probe_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
     return false;
 }
 
-static const wui_tk_widget_ops OPS = { .event = probe_event };
+static const wui_tk_widget_ops OPS = { .event_px = probe_event };
 
 static void targeted_focus_test(void) {
     focus_probe a = {0}, b = {0};

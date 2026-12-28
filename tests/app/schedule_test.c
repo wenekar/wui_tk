@@ -775,7 +775,7 @@ static void store_app(wui_tk_app *app, void *userdata) {
 static wui_tk_status run_mode(fake_mode mode, uint64_t refresh_ns, uint64_t report_delay) {
     static const wui_tk_widget_ops ops = { .name = "ScheduleRoot", .tick = schedule_tick };
     static const wui_tk_widget_ops block_ops = {
-        .name = "ScheduleBlock", .measure = measure_block, .paint = paint_block,
+        .name = "ScheduleBlock", .measure_px = measure_block, .paint_px = paint_block,
     };
     memset(&g_host, 0, sizeof(g_host));
     g_host.mode = mode;

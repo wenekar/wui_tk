@@ -54,15 +54,17 @@ static bool pointer_held(const wui_tk_surface *surface) {
 }
 
 static bool may_have_tooltip(const wui_tk_widget *widget) {
-    return widget->impl.tooltip || (widget->ops && widget->ops->tooltip);
+    return widget->impl.tooltip || wui_tk_has_tooltip(widget);
 }
 
 static const char *tooltip_at(const wui_tk_widget *widget, wui_tk_vec2i pos) {
     if (widget->impl.tooltip) {
         return widget->impl.tooltip;
     }
-    if (widget->ops && widget->ops->tooltip) {
-        const char *text = widget->ops->tooltip(widget, pos);
+    if (wui_tk_has_tooltip(widget)) {
+        const char *text = widget->ops->tooltip
+            ? widget->ops->tooltip(widget, wui_tk_widget_local(widget, pos))
+            : widget->ops->tooltip_px(widget, pos);
         if (text && text[0]) {
             return text;
         }

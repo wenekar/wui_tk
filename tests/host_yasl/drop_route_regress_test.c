@@ -41,7 +41,7 @@ static bool probe_event(wui_tk_widget *widget, const wui_tk_ui_event *event);
 
 static const wui_tk_widget_ops PROBE_OPS = {
     .name = "drop-route-regress-probe",
-    .event = probe_event,
+    .event_px = probe_event,
 };
 
 static bool probe_event(wui_tk_widget *widget, const wui_tk_ui_event *event)

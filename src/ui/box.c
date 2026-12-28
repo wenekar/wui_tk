@@ -137,9 +137,9 @@ static void box_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint) 
 
 static const wui_tk_widget_ops BOX_OPS = {
     .name = "box",
-    .paint = box_paint,
-    .measure = box_measure,
-    .layout = box_layout,
+    .paint_px = box_paint,
+    .measure_px = box_measure,
+    .layout_px = box_layout,
     .debug_parts = box_debug_parts,
 };
 

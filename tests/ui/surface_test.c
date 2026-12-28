@@ -39,7 +39,7 @@ static void paint_widget(const wui_tk_widget *widget, wui_tk_paint_context *pain
     assert(wui_tk_paint_rect(paint, wui_tk_rect2i_make(1, 2, 4, 5), wui_tk_color_from_argb32(color)));
 }
 
-static const wui_tk_widget_ops OPS = { .paint = paint_widget };
+static const wui_tk_widget_ops OPS = { .paint_px = paint_widget };
 
 static void independent_surfaces_test(void) {
     struct host_probe first_host = {0};
@@ -110,7 +110,7 @@ static wui_tk_vec2i flex_measure(const wui_tk_widget *widget, wui_tk_constraints
     return wui_tk_constraints_clamp(constraints, probe->preferred);
 }
 
-static const wui_tk_widget_ops FLEX_OPS = { .measure = flex_measure };
+static const wui_tk_widget_ops FLEX_OPS = { .measure_px = flex_measure };
 
 static void primary_and_text_input_host_test(void) {
     struct host_probe probe = {0};
@@ -332,7 +332,7 @@ static bool focus_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
     return true;
 }
 
-static const wui_tk_widget_ops FOCUS_OPS = { .event = focus_event };
+static const wui_tk_widget_ops FOCUS_OPS = { .event_px = focus_event };
 
 static void destroy_releases_focus_capture_test(void) {
     struct host_probe host = {0};
@@ -526,9 +526,9 @@ static wui_tk_vec2i overlay_measure(const wui_tk_widget *widget, wui_tk_constrai
 
 static const wui_tk_widget_ops LAYER_OPS = {
     .name = "overlay-probe",
-    .measure = overlay_measure,
-    .event = layer_event,
-    .paint = layer_paint,
+    .measure_px = overlay_measure,
+    .event_px = layer_event,
+    .paint_px = layer_paint,
 };
 
 struct changing_measure {
@@ -552,7 +552,7 @@ static void measurement_change_requests_another_frame_test(void) {
     wui_tk_box box = {0};
     wui_tk_widget child = {0};
     struct changing_measure state = { .width = 20 };
-    const wui_tk_widget_ops ops = { .measure = changing_measure_cb };
+    const wui_tk_widget_ops ops = { .measure_px = changing_measure_cb };
     wui_tk_box_init(&box);
     wui_tk_widget_init(&child, &ops, &state);
     assert(wui_tk_widget_add_child(&box.widget, &child));
@@ -793,7 +793,7 @@ static bool modal_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
 
 static const wui_tk_widget_ops MODAL_OPS = {
     .name = "modal-probe",
-    .event = modal_event,
+    .event_px = modal_event,
 };
 
 static void open_two_modals(
@@ -909,7 +909,7 @@ static bool post_handler(wui_tk_widget *widget, const wui_tk_ui_event *event, vo
 
 static const wui_tk_widget_ops POST_OPS = {
     .name = "post-probe",
-    .event = post_press,
+    .event_px = post_press,
 };
 
 static void surface_post_runs_after_dispatch_test(void) {
@@ -958,7 +958,7 @@ static bool destroy_while_busy(wui_tk_widget *widget, const wui_tk_ui_event *eve
 }
 
 static void busy_heap_surface_destroy_test(void) {
-    static const wui_tk_widget_ops ops = { .event = destroy_while_busy };
+    static const wui_tk_widget_ops ops = { .event_px = destroy_while_busy };
     wui_tk_widget root = {0};
     wui_tk_widget_init(&root, &ops, NULL);
     wui_tk_surface *surface = wui_tk_surface_create(NULL);
@@ -997,7 +997,7 @@ static bool queue_destroy(wui_tk_widget *widget, const wui_tk_ui_event *event) {
 }
 
 static void destroy_during_post_drain_test(void) {
-    static const wui_tk_widget_ops ops = { .event = queue_destroy };
+    static const wui_tk_widget_ops ops = { .event_px = queue_destroy };
     struct post_probe probe = {0};
     wui_tk_widget_init(&probe.widget, &ops, &probe);
     wui_tk_surface *surface = wui_tk_surface_create(NULL);
@@ -1025,7 +1025,7 @@ static void destroy_during_post_drain_test(void) {
 }
 
 static void direct_focus_posts_destroy_test(void) {
-    static const wui_tk_widget_ops ops = { .event = queue_destroy };
+    static const wui_tk_widget_ops ops = { .event_px = queue_destroy };
     struct post_probe probe = {0};
     wui_tk_widget_init(&probe.widget, &ops, &probe);
     wui_tk_surface *surface = wui_tk_surface_create(NULL);
@@ -1167,7 +1167,7 @@ static uint64_t request_next_frame(wui_tk_widget *widget, uint64_t now_ms) {
 }
 
 static void post_closes_window_after_frame_request_test(void) {
-    static const wui_tk_widget_ops ops = { .event = handle_window_focus, .tick = request_next_frame };
+    static const wui_tk_widget_ops ops = { .event_px = handle_window_focus, .tick = request_next_frame };
     const wui_tk_surface_host host = { .request_frame = close_on_frame_request };
     for (int tick = 0; tick < 2; tick++) {
         struct post_window *window = calloc(1, sizeof(*window));
@@ -1192,7 +1192,7 @@ static void post_closes_window_after_frame_request_test(void) {
 static void post_releases_enclosing_window_test(void) {
     static const wui_tk_widget_ops ops = {
         .prepare = queue_window_close,
-        .event = close_from_focus_out,
+        .event_px = close_from_focus_out,
     };
     wui_tk_widget root = {0};
     struct post_window *window = calloc(1, sizeof(*window));
@@ -1229,7 +1229,7 @@ static bool attach_on_focus_out(wui_tk_widget *widget, const wui_tk_ui_event *ev
 }
 
 static void root_attached_during_replacement_test(void) {
-    static const wui_tk_widget_ops ops = { .event = attach_on_focus_out };
+    static const wui_tk_widget_ops ops = { .event_px = attach_on_focus_out };
     wui_tk_surface surface = {0};
     wui_tk_widget old = {0}, next = {0};
     wui_tk_widget_init(&next, NULL, NULL);
@@ -1377,7 +1377,7 @@ static bool pointer_probe_event(wui_tk_widget *widget, const wui_tk_ui_event *ev
 
 static const wui_tk_widget_ops POINTER_PROBE_OPS = {
     .name = "pointer-probe",
-    .event = pointer_probe_event,
+    .event_px = pointer_probe_event,
 };
 
 static void hover_leave_skips_a_destroyed_subtree_test(void) {
@@ -1441,7 +1441,7 @@ static bool scroll_probe_event(wui_tk_widget *widget, const wui_tk_ui_event *eve
     return false;
 }
 
-static const wui_tk_widget_ops SCROLL_PROBE_OPS = { .event = scroll_probe_event };
+static const wui_tk_widget_ops SCROLL_PROBE_OPS = { .event_px = scroll_probe_event };
 
 static void scroll_delta_preserves_sign_test(void) {
     wui_tk_surface surface = {0};
@@ -1505,7 +1505,7 @@ static bool window_focus_event(wui_tk_widget *widget, const wui_tk_ui_event *eve
 
 static const wui_tk_widget_ops WINDOW_FOCUS_OPS = {
     .name = "window-focus-probe",
-    .event = window_focus_event,
+    .event_px = window_focus_event,
 };
 
 static void check_focus_delivery(

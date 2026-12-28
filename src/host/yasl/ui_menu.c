@@ -28,7 +28,7 @@ static bool popup_root_accessibility(
 
 static const wui_tk_widget_ops POPUP_ROOT_OPS = {
     .name = "menu-popup-root",
-    .event = popup_root_event,
+    .event_px = popup_root_event,
     .accessibility = popup_root_accessibility,
     .child_limit = 1,
 };

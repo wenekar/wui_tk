@@ -79,9 +79,9 @@ static void probe_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint
 }
 
 static const wui_tk_widget_ops PROBE_OPS = {
-    .measure = probe_measure,
-    .event = probe_event,
-    .paint = probe_paint,
+    .measure_px = probe_measure,
+    .event_px = probe_event,
+    .paint_px = probe_paint,
 };
 
 static void probe_init(struct probe_child *p, wui_tk_vec2i preferred) {
@@ -444,7 +444,7 @@ static void test_capture_released_before_fallback(void) {
     wui_tk_scrollview outer = {0}, inner = {0};
     wui_tk_widget child = {0};
     int deliveries = 0;
-    const wui_tk_widget_ops ops = { .event = release_capture_event };
+    const wui_tk_widget_ops ops = { .event_px = release_capture_event };
     init_plain(&outer);
     init_plain(&inner);
     wui_tk_widget_init(&child, &ops, &deliveries);
@@ -495,7 +495,7 @@ static bool frame_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
 
 static const wui_tk_widget_ops FRAME_OPS = {
     .name = "frame",
-    .event = frame_event,
+    .event_px = frame_event,
 };
 
 static bool on_action(wui_tk_widget *source, const wui_tk_action *action, void *userdata) {
@@ -1009,8 +1009,8 @@ static bool text_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
 
 static const wui_tk_widget_ops TEXT_OPS = {
     .name = "text",
-    .event = text_event,
-    .cursor = text_cursor,
+    .event_px = text_event,
+    .cursor_px = text_cursor,
 };
 
 static wui_tk_cursor cursor_after_motion(wui_tk_surface *surface, wui_tk_vec2i pos) {
@@ -1202,6 +1202,23 @@ static void pixel_wheel_scrolls_test(void) {
     wui_tk_ui_event ev = scroll_event(wui_tk_vec2i_make(5, 5), -1);
     assert(wui_tk_surface_dispatch(&f.surface, &ev));
     assert(wui_tk_scrollview_offset(&f.sv) == 48);
+    teardown(&f);
+}
+
+static void fractional_distance_test(void) {
+    struct fixture f;
+    setup(&f, NULL, (wui_tk_vec2i){0}, wui_tk_vec2i_make(100, 200), 1000);
+    wui_tk_ui_event ev = wui_tk_ui_event_pointer((wui_tk_pointer_event){
+        .kind = WUI_TK_POINTER_SCROLL, .pos = { 5, 5 }, .scroll_y = -0.5f,
+    }, 0);
+    assert(wui_tk_surface_dispatch(&f.surface, &ev));
+    assert(wui_tk_scrollview_offset(&f.sv) == 0);
+    assert(wui_tk_surface_dispatch(&f.surface, &ev));
+    assert(wui_tk_scrollview_offset(&f.sv) == 1);
+    ev.data.pointer.scroll_y = 1.0f;
+    assert(wui_tk_surface_dispatch(&f.surface, &ev));
+    assert(wui_tk_scrollview_offset(&f.sv) == 0);
+    assert(!wui_tk_surface_dispatch(&f.surface, &ev));
     teardown(&f);
 }
 
@@ -1398,6 +1415,7 @@ int main(void) {
     set_scrollbar_off_test();
     pixel_drag_scrolls_child_test();
     pixel_wheel_scrolls_test();
+    fractional_distance_test();
     part_sheet_drives_bar_test();
     overlay_default_test();
     hover_widens_without_moving_child_test();

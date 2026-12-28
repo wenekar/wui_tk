@@ -530,14 +530,35 @@ WUI_TK_EXPORT bool wui_tk_spinner_is_running(const wui_tk_spinner *spinner);
 /* Returns the base widget borrowed from spinner, or NULL for a NULL handle. */
 WUI_TK_EXPORT wui_tk_widget *wui_tk_spinner_widget(wui_tk_spinner *spinner);
 
-/* Creates a icon and appends it to parent. Pass NULL for a detached widget.
+/* Image source called synchronously on the UI thread during paint, never during
+ * measurement. target_px is the fitted size in device pixels, including display scale.
+ * Return true and fill out_image with a borrowed bitmap. If its dimensions differ
+ * from target_px, the icon resamples it to those target dimensions. Keep the pixels
+ * alive and unchanged until all scenes that reference them have been consumed.
+ * Returning false or an empty image skips the image for this paint. Do not mutate
+ * the widget tree or reenter paint. */
+typedef bool (*wui_tk_icon_image_source_fn)(
+    void *userdata, wui_tk_vec2i target_px, wui_tk_image_ref *out_image);
+
+/* Creates an icon and appends it to parent. Pass NULL for a detached widget.
  * Returns NULL on allocation failure or when parent rejects the child. */
 WUI_TK_EXPORT wui_tk_icon *wui_tk_icon_new(wui_tk_widget *parent);
-/* Stores a copy of the image reference. Pass NULL image to clear the image. Accepts a NULL
- * icon. */
+/* Replaces any image source with a copy of the image reference. The bitmap dimensions
+ * set the intrinsic size in logical pixels. Pass NULL to clear either kind of image.
+ * Keep the pixels alive and unchanged while the icon or any unconsumed scene
+ * references them. */
 WUI_TK_EXPORT void wui_tk_icon_set_image(wui_tk_icon *icon, const wui_tk_image_ref *image);
-/* Returns true when the icon has an image with pixels and a positive size. Returns false
- * for a NULL icon or when no image is set. */
+/* Replaces any fixed image or previous source. The icon measures and fits the image
+ * using intrinsic_size in logical pixels. It borrows userdata until the source is
+ * replaced or the icon is destroyed. A NULL source or a nonpositive dimension clears
+ * either kind of image. */
+WUI_TK_EXPORT void wui_tk_icon_set_image_source(
+    wui_tk_icon *icon,
+    wui_tk_vec2i intrinsic_size,
+    wui_tk_icon_image_source_fn source,
+    void *userdata);
+/* Returns true for a nonempty fixed image or a configured source without calling it.
+ * Returns false for a NULL icon. */
 WUI_TK_EXPORT bool wui_tk_icon_has_image(const wui_tk_icon *icon);
 /* Copies the accessible label. Pass NULL to clear. Returns WUI_TK_ERR_INVALID_ARG
  * for a NULL or destroyed icon, WUI_TK_ERR_OVERFLOW for more than INT_MAX bytes, or

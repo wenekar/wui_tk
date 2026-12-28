@@ -377,7 +377,7 @@ static void dropdown_cancel_interaction(wui_tk_widget *widget) {
 
 static const wui_tk_widget_ops DROPDOWN_OPS = {
     .name = "dropdown",
-    .event = dropdown_event,
+    .event_px = dropdown_event,
     .destroy = dropdown_destroy,
     .accessibility = dropdown_accessibility,
     .accessibility_action = dropdown_accessibility_action,
@@ -430,10 +430,10 @@ static void layer_layout(wui_tk_widget *widget, wui_tk_rect2i bounds) {
 
 static const wui_tk_widget_ops LAYER_OPS = {
     .name = "dropdown-layer",
-    .event = layer_event,
-    .measure = layer_measure,
+    .event_px = layer_event,
+    .measure_px = layer_measure,
     .prepare = layer_prepare,
-    .layout = layer_layout
+    .layout_px = layer_layout
 };
 
 bool wui_tk_dropdown_init(wui_tk_dropdown *d) {

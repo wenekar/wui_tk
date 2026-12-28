@@ -321,10 +321,10 @@ static void button_cancel_interaction(wui_tk_widget *widget) {
 static const wui_tk_widget_ops BUTTON_OPS = {
     .cancel_interaction = button_cancel_interaction,
     .name = "button",
-    .measure = button_measure,
-    .event = button_event,
+    .measure_px = button_measure,
+    .event_px = button_event,
     .key_release = true,
-    .paint = button_paint,
+    .paint_px = button_paint,
     .destroy = button_destroy,
     .accessibility = button_accessibility,
     .accessibility_action = button_accessibility_action

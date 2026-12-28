@@ -536,10 +536,10 @@ static void toggle_cancel_interaction(wui_tk_widget *widget) {
 static const wui_tk_widget_ops TOGGLE_OPS = {
     .cancel_interaction = toggle_cancel_interaction,
     .name = "toggle",
-    .measure = toggle_measure,
-    .event = toggle_event,
+    .measure_px = toggle_measure,
+    .event_px = toggle_event,
     .key_release = true,
-    .paint = toggle_paint,
+    .paint_px = toggle_paint,
     .destroy = toggle_destroy,
     .accessibility = toggle_accessibility,
     .accessibility_action = toggle_accessibility_action

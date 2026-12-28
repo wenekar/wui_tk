@@ -103,7 +103,7 @@ static bool parent_fills_root(
     const wui_tk_widget *root = wui_tk_surface_root(surface);
     return parent && parent->parent == root &&
            wui_tk_widget_placement(parent).kind == WUI_TK_PLACE_FILL &&
-           root && (!root->ops || (!root->ops->layout && !root->ops->measure));
+           root && !wui_tk_has_layout(root) && !wui_tk_has_measure(root);
 }
 
 static bool container_bounds(const wui_tk_tab_preview *p, wui_tk_rect2i *out) {
@@ -628,10 +628,10 @@ static void preview_destroy(wui_tk_widget *widget) {
 static const wui_tk_widget_ops TAB_PREVIEW_OPS = {
     .name = "tab-preview",
     .prepare = preview_prepare,
-    .measure = preview_measure,
-    .layout = preview_layout,
+    .measure_px = preview_measure,
+    .layout_px = preview_layout,
     .tick = preview_tick,
-    .paint = preview_paint,
+    .paint_px = preview_paint,
     .style_changed = preview_style_changed,
     .debug_parts = preview_debug_parts,
     .destroy = preview_destroy

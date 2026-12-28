@@ -30,8 +30,8 @@ static bool probe_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
 
 static const wui_tk_widget_ops PROBE_OPS = {
     .name = "probe",
-    .measure = probe_measure,
-    .event = probe_event,
+    .measure_px = probe_measure,
+    .event_px = probe_event,
 };
 
 static void probe_init(probe *p, int w, int h, const char *class_name) {

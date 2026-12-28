@@ -48,9 +48,9 @@ static void probe_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint
 
 static const wui_tk_widget_ops PROBE_OPS = {
     .name = "probe",
-    .measure = probe_measure,
-    .event = probe_event,
-    .paint = probe_paint,
+    .measure_px = probe_measure,
+    .event_px = probe_event,
+    .paint_px = probe_paint,
 };
 
 static void probe_init(probe *p, int w, int h) {
@@ -347,9 +347,9 @@ static bool top_half_hit(const wui_tk_widget *widget, wui_tk_vec2i pos) {
 
 static const wui_tk_widget_ops TOP_HALF_OPS = {
     .name = "top_half",
-    .measure = probe_measure,
-    .event = probe_event,
-    .hit_test = top_half_hit,
+    .measure_px = probe_measure,
+    .event_px = probe_event,
+    .hit_test_px = top_half_hit,
 };
 
 /* The wheel passes through the widgets that a click passes through and stops at the widgets
@@ -726,9 +726,9 @@ static void timeline_paint(const wui_tk_widget *widget, wui_tk_paint_context *pa
 
 static const wui_tk_widget_ops TIMELINE_OPS = {
     .name = "timeline",
-    .layout = timeline_layout,
-    .paint = timeline_paint,
-    .content_size = timeline_content,
+    .layout_px = timeline_layout,
+    .paint_px = timeline_paint,
+    .content_size_px = timeline_content,
 };
 
 /* A widget that paints its own large content reports its size, reads the offset in paint,
@@ -1004,8 +1004,8 @@ static void clipper_layout(wui_tk_widget *widget, wui_tk_rect2i bounds) {
 
 static const wui_tk_widget_ops CLIPPER_OPS = {
     .name = "clipper",
-    .measure = clipper_measure,
-    .layout = clipper_layout,
+    .measure_px = clipper_measure,
+    .layout_px = clipper_layout,
     .clip_children = true,
 };
 

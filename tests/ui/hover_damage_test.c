@@ -46,7 +46,7 @@ static void probe_style_changed(wui_tk_widget *widget) {
 
 static const wui_tk_widget_ops STYLE_PROBE_OPS = {
     .name = "style-probe",
-    .measure = probe_measure,
+    .measure_px = probe_measure,
     .style_changed = probe_style_changed,
 };
 
@@ -270,7 +270,7 @@ static void secondary_widgets_motion_leave_hygiene_test(void) {
         wui_tk_ui_event leave = wui_tk_ui_event_pointer((wui_tk_pointer_event){
             .kind = WUI_TK_POINTER_LEAVE,
         }, 60u);
-        assert(!toggle.widget.ops->event(&toggle.widget, &leave));
+        assert(!toggle.widget.ops->event_px(&toggle.widget, &leave));
         assert(host.frame_requests == 0u);
         assert(!wui_tk_surface_frame_pending(&surface));
 
@@ -426,7 +426,7 @@ static void secondary_widgets_motion_leave_hygiene_test(void) {
         wui_tk_ui_event leave = wui_tk_ui_event_pointer((wui_tk_pointer_event){
             .kind = WUI_TK_POINTER_LEAVE,
         }, 1u);
-        assert(!list.widget.ops->event(&list.widget, &leave));
+        assert(!list.widget.ops->event_px(&list.widget, &leave));
         assert(host.frame_requests == 0u);
         assert(!wui_tk_surface_frame_pending(&surface));
 

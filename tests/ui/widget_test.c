@@ -84,9 +84,9 @@ static void destroy(wui_tk_widget *widget) {
 }
 
 static const wui_tk_widget_ops OPS = {
-    .measure = measure,
-    .layout = layout,
-    .event = event,
+    .measure_px = measure,
+    .layout_px = layout,
+    .event_px = event,
     .tick = tick,
     .destroy = destroy,
 };
@@ -489,7 +489,7 @@ static void add_children_test(void) {
 }
 
 static void layout_only_widget_measure_test(void) {
-    static const wui_tk_widget_ops layout_ops = {.layout = layout};
+    static const wui_tk_widget_ops layout_ops = {.layout_px = layout};
     struct probe probe = {0};
     wui_tk_widget parent;
     wui_tk_widget child;

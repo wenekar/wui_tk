@@ -1333,11 +1333,11 @@ static void input_destroy(wui_tk_widget *widget) {
 static const wui_tk_widget_ops INPUT_OPS = {
     .name = "input",
     .destroy = input_destroy,
-    .measure = input_measure,
-    .layout = input_layout,
-    .event = input_event,
+    .measure_px = input_measure,
+    .layout_px = input_layout,
+    .event_px = input_event,
     .tick = input_tick,
-    .paint = input_paint,
+    .paint_px = input_paint,
     .accessibility = input_accessibility,
     .accessibility_action = input_accessibility_action
 };

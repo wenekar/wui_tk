@@ -13,7 +13,10 @@ static _Thread_local unsigned g_widget_storage_depth;
 static _Thread_local wui_tk_widget *g_widget_storage_retired;
 static _Thread_local struct wui_tk_retired_storage *g_retired_storage;
 
-void wui_tk_widget_storage_retire(struct wui_tk_retired_storage *storage) {
+void wui_tk_widget_storage_retire(wui_tk_retired_storage *storage) {
+    if (!storage || !storage->release) {
+        return;
+    }
     if (!g_widget_storage_depth) {
         storage->release(storage);
         return;
@@ -687,16 +690,25 @@ bool wui_tk_widget_is_style_current(const wui_tk_widget *widget) {
            widget->impl.style_generation == wui_tk_style_context_generation(&surface->impl.style);
 }
 
-void wui_tk_widget_set_fixed_size(wui_tk_widget *widget, wui_tk_vec2i size) {
+static void set_fixed_size(wui_tk_widget *widget, wui_tk_vec2i size, bool device_pixels) {
     if (!widget) {
         return;
     }
     size = wui_tk_vec2i_max(size, wui_tk_vec2i_make(0, 0));
-    if (wui_tk_vec2i_eq(widget->impl.fixed_size, size)) {
+    if (widget->impl.fixed_device_pixels == device_pixels && wui_tk_vec2i_eq(widget->impl.fixed_size, size)) {
         return;
     }
+    widget->impl.fixed_device_pixels = device_pixels;
     widget->impl.fixed_size = size;
     wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_MEASURE);
+}
+
+void wui_tk_widget_set_fixed_size(wui_tk_widget *widget, wui_tk_vec2i size) {
+    set_fixed_size(widget, size, false);
+}
+
+void wui_tk_widget_set_fixed_size_px(wui_tk_widget *widget, wui_tk_vec2i size) {
+    set_fixed_size(widget, size, true);
 }
 
 void wui_tk_widget_focus(wui_tk_widget *widget) {
@@ -968,7 +980,7 @@ static void measure_axis_limits(
     if (style_min > style_max) {
         style_max = style_min;
     }
-    int32_t fixed = axis == 0 ? widget->impl.fixed_size.x : widget->impl.fixed_size.y;
+    int32_t fixed = wui_tk_fixed_axis_px(widget, axis);
     bool percent = val.unit == WUI_TK_CSS_UNIT_PERCENT && basis < 1e9f;
     bool definite = fixed > 0 || percent ||
                     val.unit == WUI_TK_CSS_UNIT_PX ||
@@ -1012,7 +1024,9 @@ wui_tk_vec2i wui_tk_widget_measure(wui_tk_widget *widget, wui_tk_constraints con
     }
     wui_tk_vec2i size;
     if (widget->ops && widget->ops->measure) {
-        size = widget->ops->measure(widget, limits);
+        size = wui_tk_custom_measure_px(widget, limits);
+    } else if (widget->ops && widget->ops->measure_px) {
+        size = widget->ops->measure_px(widget, limits);
     } else {
         size = wui_tk_layout_measure(widget, limits);
     }
@@ -1079,8 +1093,8 @@ void wui_tk_widget_layout(wui_tk_widget *widget, wui_tk_rect2i bounds) {
         (float)bounds.x, (float)bounds.y, (float)bounds.width, (float)bounds.height);
     widget->impl.invalidation &= (uint8_t)~WUI_TK_WIDGET_INVALIDATE_LAYOUT;
     if (wui_tk_widget_is_box(widget)) {
-        widget->ops->layout(widget, bounds);
-    } else if (widget->first_child && (!widget->ops || !widget->ops->layout)) {
+        widget->ops->layout_px(widget, bounds);
+    } else if (widget->first_child && !wui_tk_has_layout(widget)) {
         wui_tk_layout_place(widget, bounds);
     } else {
         wui_tk_scroll_custom_layout(widget, bounds);
@@ -1118,7 +1132,7 @@ wui_tk_widget *wui_tk_widget_modal(wui_tk_widget *root) {
 }
 
 static bool takes_pointer(const wui_tk_widget *widget) {
-    return (widget->ops && (widget->ops->event || widget->ops->tooltip)) ||
+    return wui_tk_has_event(widget) || wui_tk_has_tooltip(widget) ||
            widget->impl.event_fn != NULL || widget->impl.tooltip != NULL;
 }
 
@@ -1154,8 +1168,12 @@ static wui_tk_widget *hit_tree(
     if (!takes_pointer(widget)) {
         return NULL;
     }
-    bool hit = (widget->ops && widget->ops->hit_test)
-        ? widget->ops->hit_test(widget, pos) : inside;
+    bool hit = inside;
+    if (widget->ops && widget->ops->hit_test) {
+        hit = widget->ops->hit_test(widget, wui_tk_widget_local(widget, pos));
+    } else if (widget->ops && widget->ops->hit_test_px) {
+        hit = widget->ops->hit_test_px(widget, pos);
+    }
     /* A passive widget, such as a plain label or a decorative icon, lets the pointer through
        to the widget behind it; a tooltip makes its whole box a hover target instead. */
     if (!hit && inside && widget->impl.tooltip) {
@@ -1186,7 +1204,7 @@ wui_tk_widget *wui_tk_widget_wheel_target(wui_tk_widget *root, wui_tk_vec2i pos)
 }
 
 static bool wants(const wui_tk_widget *widget, const wui_tk_ui_event *event) {
-    if ((!widget->ops || !widget->ops->event) && !widget->impl.event_fn) {
+    if (!wui_tk_has_event(widget) && !widget->impl.event_fn) {
         return false;
     }
     return event->kind != WUI_TK_EVENT_KEY ||
@@ -1209,9 +1227,8 @@ bool wui_tk_widget_deliver(wui_tk_widget *widget, const wui_tk_ui_event *event) 
     }
     bool key_release = event->kind == WUI_TK_EVENT_KEY &&
                        event->data.key.action == WUI_TK_UI_KEY_RELEASE;
-    bool handled = widget->ops && widget->ops->event &&
-                   (!key_release || widget->ops->key_release) &&
-                   widget->ops->event(widget, event);
+    bool handled = wui_tk_has_event(widget) && (!key_release || widget->ops->key_release) &&
+                   wui_tk_custom_deliver(widget, event);
     if (!handled && !widget->impl.destroyed && widget->impl.event_fn) {
         handled = widget->impl.event_fn(widget, event, widget->impl.event_userdata);
     }

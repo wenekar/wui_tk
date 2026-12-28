@@ -590,7 +590,7 @@ static bool row_accessibility_action(
 
 static const wui_tk_widget_ops ROW_OPS = {
     .name = "list-row",
-    .paint = row_paint,
+    .paint_px = row_paint,
     .debug_parts = row_debug_parts,
     .accessibility = row_accessibility,
     .accessibility_action = row_accessibility_action
@@ -919,11 +919,11 @@ static bool list_accessibility(
 
 static const wui_tk_widget_ops LIST_OPS = {
     .name = "list",
-    .measure = list_measure,
-    .layout = list_layout,
-    .event = list_event,
-    .cursor = list_cursor,
-    .paint = list_paint,
+    .measure_px = list_measure,
+    .layout_px = list_layout,
+    .event_px = list_event,
+    .cursor_px = list_cursor,
+    .paint_px = list_paint,
     .style_changed = list_style_changed,
     .destroy = list_destroy,
     .accessibility = list_accessibility,

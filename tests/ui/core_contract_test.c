@@ -428,7 +428,7 @@ static bool capture_and_decline(
 
 static const wui_tk_widget_ops CAPTURE_OPS = {
     .name = "capture-probe",
-    .event = capture_and_decline,
+    .event_px = capture_and_decline,
 };
 
 typedef struct parent_probe {
@@ -445,7 +445,7 @@ static bool bubble_probe(wui_tk_widget *widget, const wui_tk_ui_event *event) {
 
 static const wui_tk_widget_ops PARENT_OPS = {
     .name = "bubble-probe",
-    .event = bubble_probe,
+    .event_px = bubble_probe,
 };
 
 static void capture_bubbles_without_sibling_fallback_test(void) {
@@ -511,8 +511,8 @@ static void nested_build_paint(
 
 static const wui_tk_widget_ops NESTED_BUILD_OPS = {
     .name = "nested-build-probe",
-    .event = nested_build_event,
-    .paint = nested_build_paint,
+    .event_px = nested_build_event,
+    .paint_px = nested_build_paint,
 };
 
 static void nested_scene_build_is_rejected_test(void) {

@@ -289,6 +289,15 @@ static void test_mouse_wheel_diagonal_and_nan(void) {
     wui_tk_surface_resize(&surface, wui_tk_vec2i_make(200, 120));
     wui_tk_surface_prepare(&surface);
 
+    /* The standalone translator preserves fractional wheel counts at any scale. */
+    SDL_Event raw = { .wheel = {
+        .type = SDL_EVENT_MOUSE_WHEEL, .x = -0.25f, .y = 1.5f, .mouse_x = 50, .mouse_y = 40,
+    } };
+    wui_tk_ui_event wheel;
+    assert(wui_tk_host_sdl3_translate_ui_event(&raw, &wheel));
+    assert(wheel.data.pointer.notches && !wheel.data.pointer.scroll_is_distance);
+    assert(wheel.data.pointer.scroll_x == -0.25f && wheel.data.pointer.scroll_y == 1.5f);
+
     /* Diagonal wheel emits one vertical event (scroll_x == 0) and one horizontal event
      * (scroll_y == 0) without duplicating both axes on each event. */
     dispatch_wheel(&state, &surface, 2.5f, -3.0f, 50.0f, 40.0f, SDL_MOUSEWHEEL_NORMAL);

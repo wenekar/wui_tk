@@ -176,7 +176,7 @@ static bool press_popup_shadow(wui_tk_widget *widget, const wui_tk_ui_event *eve
 
 static const wui_tk_widget_ops POPUP_SHADOW_OPS = {
     .name = "popup-shadow-probe",
-    .event = press_popup_shadow,
+    .event_px = press_popup_shadow,
 };
 
 /* A popup's shadow can receive a press over the parent menu strip. Keep both

@@ -115,6 +115,30 @@ static void scale_feeds_widget_resolution_test(void) {
     wui_tk_css_sheet_clear(&sheet);
 }
 
+static void update_scale(wui_tk_widget *widget) {
+    float *scale = widget->userdata;
+    *scale = widget->style_scale.dpi_scale;
+}
+
+static void independent_scales_test(void) {
+    wui_tk_style_context a, b;
+    wui_tk_style_context_init(&a);
+    wui_tk_style_context_init(&b);
+    wui_tk_style_context_set_scale(&a, (wui_tk_css_scale_ctx){ .dpi_scale = 1.5f });
+    wui_tk_style_context_set_scale(&b, (wui_tk_css_scale_ctx){ .dpi_scale = 2.0f });
+    static const wui_tk_widget_ops ops = { .style_changed = update_scale };
+    wui_tk_widget widget;
+    float scale = 0;
+    wui_tk_widget_init(&widget, &ops, &scale);
+    wui_tk_style_context_apply(&a, &widget);
+    assert(scale == 1.5f);
+    wui_tk_style_context_apply(&b, &widget);
+    assert(scale == 2.0f);
+    wui_tk_widget_destroy(&widget);
+    wui_tk_style_context_destroy(&a);
+    wui_tk_style_context_destroy(&b);
+}
+
 static void generic_style_sizing_test(void) {
     wui_tk_css_sheet sheet = {0};
     assert(wui_tk_css_parse(&sheet, WUI_TK_LIT(
@@ -315,6 +339,7 @@ int main(void) {
     style_resolution_and_inheritance_test();
     set_sheet_rebuilds_same_pointer_test();
     scale_feeds_widget_resolution_test();
+    independent_scales_test();
     generic_style_sizing_test();
     host_sheet_with_defaults_is_not_duplicated_test();
     plain_host_sheet_gets_defaults_test();

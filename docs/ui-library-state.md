@@ -83,7 +83,7 @@ A `wui_tk_action` contains a kind (`wui_tk_action_kind`), an integer action ID (
 
 Attach an action handler to any widget with `wui_tk_widget_set_action_handler()`. A control offers each action to its own generic handler first. If that handler is absent or returns `false`, a matching `wui_tk_button_on_click()`, `wui_tk_input_on_change()`, `wui_tk_input_on_submit()`, or `wui_tk_checkbox_on_toggle()` callback runs on the UI thread and consumes the action. Without a matching callback, the action bubbles through generic ancestor handlers until a handler returns `true`. Destroying the source stops delivery. An explicit `wui_tk_widget_notify()` invokes generic handlers only. Registering or clearing a typed callback does not affect the generic handler, and vice versa.
 
-Use `wui_tk_widget_set_event_handler()` for screen-level input handling. The widget's own `wui_tk_widget_ops.event` callback runs first, and the attached event handler runs when the widget type does not consume the event (including key releases when `key_release` is set). Keep handler userdata valid until the widget is destroyed.
+Use `wui_tk_widget_set_event_handler()` for screen-level input handling. The widget's `.event` or `.event_px` callback runs first. If it does not consume the event, the attached handler receives the raw `wui_tk_ui_event` (including key releases when `key_release` is set). Keep handler userdata valid until the widget is destroyed.
 
 A menu (`wui_tk_menu`) can span multiple native popup surfaces, and its menu actions use the same `wui_tk_action_fn` callback type (`wui_tk_menu_set_action_handler()`). Submenu population uses a separate `wui_tk_menu_submenu_provider_fn` callback (`wui_tk_menu_set_submenu_provider()`) that returns borrowed `wui_tk_menu_item` model data.
 
@@ -128,7 +128,7 @@ A font change that can change text measurement, such as a settings change, an at
 3. Render the scene with a renderer of the same session (`wui_tk_renderer_desc.fonts` or `wui_tk_gpu_grid_frame.fonts`) and present it.
 4. When `wui_tk_font_needs_frame(fonts)` returns true after presenting, render another frame with full damage, even without other changes, because the frame omitted glyphs that the next frame start makes room for.
 
-Custom widgets draw proportional text with `wui_tk_paint_text_run(paint, local, style, color, text)`, which resolves the font from the CSS font properties of `style` (the widget style or a part style from `wui_tk_widget_part()`), with the painting widget's style supplying the properties that `style` does not set. On a fontless surface, the helper records cell-grid text instead. To measure, fit, or hit-test the same text, pass the font style that `wui_tk_widget_get_font_style()` writes, with `wui_tk_surface_fonts(wui_tk_widget_surface(widget))`, to the measurement helpers of `wui_tk/font.h`; the function also writes the line height that the paint helper uses, and returns `WUI_TK_ERR_UNSUPPORTED` on a fontless surface. `wui_tk_css_font_size()` and `wui_tk_css_line_height()` (`wui_tk/css.h`) apply the rules of this section to a CSS style without a font session: for the resolved style of a widget (`wui_tk_widget_resolved_style()`) and its scale context, they return the font size and line height of the widget's proportional text, or their fallback argument when the style does not set the property, sets `line-height` to `normal`, or sets a value that resolves to 0 or less. Proportional text rounds the line height up to whole pixels.
+For single-line [canvas text](#mix-logical-and-device-pixels), specify a font in logical pixels. For CSS-styled text in a device-pixel rectangle, call `wui_tk_paint_text_run(paint, local, style, color, text)`. It resolves the font from the CSS font properties of `style` (the widget style or a part style from `wui_tk_widget_part()`), with the painting widget's style supplying the properties that `style` does not set. On a fontless surface, the helper records cell-grid text instead. To measure, fit, or hit-test the same text, pass the font style that `wui_tk_widget_get_font_style()` writes, with `wui_tk_surface_fonts(wui_tk_widget_surface(widget))`, to the measurement helpers of `wui_tk/font.h`; the function also writes the line height that the paint helper uses, and returns `WUI_TK_ERR_UNSUPPORTED` on a fontless surface. `wui_tk_css_font_size()` and `wui_tk_css_line_height()` (`wui_tk/css.h`) apply the rules of this section to a CSS style without a font session: for the resolved style of a widget (`wui_tk_widget_resolved_style()`) and its scale context, they return the font size and line height of the widget's proportional text, or their fallback argument when the style does not set the property, sets `line-height` to `normal`, or sets a value that resolves to 0 or less. Proportional text rounds the line height up to whole pixels.
 
 ## Buttons
 
@@ -178,7 +178,7 @@ Child widgets paint in insertion order, so the last child paints on top. Pointer
 
 The surface tracks the hovered widget and sends a `WUI_TK_POINTER_LEAVE` event when the hover target changes. A `wui_tk_icon` without a nonzero `action_id`, an event handler, or a tooltip acts as passive decoration, leaving hover state and cursor selection to the widget behind it. A modal subtree (`wui_tk_widget_set_modal()`) blocks pointer input outside the modal, confines Tab focus traversal to the modal subtree, and restores the previous focus when the modal closes.
 
-Widget bounds (`widget.bounds`) and pointer coordinates use surface coordinates, while paint commands (`wui_tk_paint_*`) use widget-local coordinates. The bounds of a widget inside scroll containers include their scroll offsets, so the bounds are the on-screen rectangle (see [Scrolling](#scrolling)). Convert between coordinate spaces with `wui_tk_widget_to_local()` and `wui_tk_widget_rect_to_surface()` in `wui_tk/view.h`, and manipulate points, rectangles, and insets with `wui_tk/geom.h`.
+`wui_tk_widget_bounds()` and raw pointer positions use device pixels relative to the surface. The bounds include ancestor scroll offsets (see [Scrolling](#scrolling)). `wui_tk_widget_to_local()` and `wui_tk_widget_rect_to_surface()` change the origin without changing units. [Custom widget callbacks](#custom-widgets) default to logical pixels relative to the widget.
 
 ## Tooltips
 
@@ -216,13 +216,41 @@ While a widget has no accessible description, the accessibility tree reports its
 
 ## Custom widgets
 
-Assign a static `name` to every `wui_tk_widget_ops` table. A `paint` callback draws only its own content, because the framework paints child widgets after the parent. Set `clip_children` to clip child painting and pointer hit testing to widget bounds, and provide `hit_test` when the hit region differs from `widget.bounds`. Provide `tooltip` to report a tooltip per painted region (see [Tooltips](#tooltips)). A custom widget scrolls like any other widget when its CSS sets `overflow: auto` or `overflow: scroll`; a widget that paints its own large content reports that content through `wui_tk_widget_ops.content_size` (see [Virtual content](#virtual-content)).
+Include [`wui_tk/custom.h`](../include/wui_tk/custom.h) and pass a static `wui_tk_widget_ops` table with a `.name` to `wui_tk_widget_init()`. A logical pixel is a unit of length that scales with the display: at scale 1.5, 10 logical pixels span 15 device pixels. Layout, drawing, and pointer input share an origin at the widget's top left. Keep fractional coordinates until drawing or placing a child. See the [color swatch example](ui-screen-guide.md#custom-widgets-in-a-view).
 
-A container's `measure` callback measures its children, and its `layout` callback positions children with `wui_tk_widget_place()`. Widgets without `measure` and `layout` callbacks receive the default stack layout. Use `prepare` to update internal state and child links before style and layout passes; never modify content or layout inside `paint` callbacks.
+A container measures children with `wui_tk_custom_measure_child()` and positions them with `wui_tk_custom_place_child()` in its own logical coordinates. Omit measurement and layout callbacks for the default stack layout. Use `prepare` to update state and child links before style and layout. Draw only the widget's own content in `paint`, without changing content or layout. The toolkit paints children afterward. Set `clip_children` to clip child painting and pointer hit testing to the widget's bounds.
 
 Setters mark dirty state with `wui_tk_widget_invalidate()` (or `wui_tk_widget_invalidate_flags()` with `WUI_TK_WIDGET_INVALIDATE_MEASURE`, `WUI_TK_WIDGET_INVALIDATE_LAYOUT`, or `WUI_TK_WIDGET_INVALIDATE_PAINT`). Invalidating measurement also invalidates layout, and any invalidation requests a frame on the owning surface. The surface runs `prepare`, style resolution, measurement, and layout before dispatching events or building scenes.
 
 Report internal hit regions and text lines through `wui_tk_widget_ops.debug_parts` using `wui_tk_debug_part()` and `wui_tk_debug_part_text()` (`wui_tk/audit.h`). Inspect modified screens with the YASL UI inspector (`wui_tk/host_yasl_inspector.h`) and alignment audits (`wui_tk/audit.h`), ensuring `lint` reports zero findings and verifying visual output with a screenshot.
+
+### Migrate device-pixel widgets
+
+**Breaking change:** The [callback table](../include/wui_tk/view.h) changed layout and signatures. Rebuild consumers and regenerate bindings. Keep `wui_tk_widget_init()` and move existing device-pixel callbacks to the `_px` fields. For example, change `.paint = draw_grid` to `.paint_px = draw_grid` without changing `draw_grid()` or casting its function pointer. The `_px` layout and input callbacks take surface coordinates. `.paint_px` draws in widget-local device pixels.
+
+You can migrate one operation at a time. Supply at most one callback per operation. If you set both fields, the logical callback takes precedence.
+
+| Logical field | Logical contract | Field for existing device-pixel code |
+|---|---|---|
+| `.measure` | Takes `wui_tk_constraintsf` limits (`INFINITY` for an unbounded maximum) and returns `wui_tk_vec2f` | `.measure_px` |
+| `.layout` | Takes local `wui_tk_rect2f` bounds, not a surface rectangle | `.layout_px` |
+| `.paint` | Takes a borrowed `wui_tk_canvas *` with local `bounds` | `.paint_px` |
+| `.event` | Takes a borrowed `const wui_tk_custom_event *` with the original event in `raw` | `.event_px` |
+| `.hit_test`, `.cursor`, `.tooltip` | Take a local `wui_tk_vec2f` position | `.hit_test_px`, `.cursor_px`, `.tooltip_px` |
+| `.content_size` | Returns a `wui_tk_vec2f` extent for [virtual content](#virtual-content) | `.content_size_px` |
+
+Check fixed sizes even if the code compiles unchanged. `wui_tk_widget_set_fixed_size()` takes integer logical pixels and applies the current scale during layout, even if called before attachment. Remove manual scaling or call `wui_tk_widget_set_fixed_size_px()` for dimensions already in device pixels. A nonpositive dimension clears that axis with either setter.
+
+### Mix logical and device pixels
+
+| Task | Coordinate and unit rules |
+|---|---|
+| Pointer and drag input | Read `event->pos` directly. For a raw surface position, `wui_tk_widget_local(widget, pos_px)` changes both origin and units. Use `wui_tk_custom_contains()` to match a region's rounded canvas edges. |
+| Wheel input | When `event->scroll_is_distance` is true, `event->scroll` contains logical distances. Otherwise, it counts fractional lines or wheel notches. Do not scale those counts. |
+| Single-line text | Pass the same `wui_tk_text_spec` to `wui_tk_widget_measure_text()` and `wui_tk_canvas_text()`. The font size, advance, and line height are logical pixels. Both helpers process the first UTF-8 line and fall back to cell metrics without a font session. |
+| Terminal grids | Keep cell dimensions and grid drawing in device pixels. Call `wui_tk_paint_text()` with `canvas->pixels` for a grid inside a logical widget, or implement `.paint_px` for an entire grid. |
+| Bitmaps | Pass a logical destination to `wui_tk_canvas_image()`. Keep `wui_tk_image_ref.size` in device pixels and the borrowed pixel data alive until the scene is consumed. |
+| Surface overlays | Set `wui_tk_placement.anchor` in surface device pixels. Use `wui_tk_widget_bounds(widget)` for the whole widget. For a local region, convert it with `wui_tk_rect_to_px(wui_tk_widget_scale(widget), rect)`, then call `wui_tk_widget_rect_to_surface(widget, local_px)`. Convert a logical gap with `wui_tk_widget_px()`. |
 
 ## Scrolling
 
@@ -294,16 +322,18 @@ A wheel event first goes to the widget under the pointer and bubbles through its
 
 | Function or value | Contract |
 |---|---|
-| `wui_tk_widget_scroll_offset()` | Returns the offset in pixels (x right, y down); 0 for a widget that is not a scroll container. Before the widget is styled on a surface, or while its restyle is pending, a requested offset reads back unchanged until the next layout clamps it |
-| `wui_tk_widget_set_scroll_offset()` | Clamps to the scroll range from the latest layout, moves the children, and requests paint, also for `overflow: hidden`; a widget whose layout is pending keeps the request until its next layout clamps it |
+| `wui_tk_widget_scroll_offset()` | Returns the offset in device pixels (x right, y down); 0 for a widget that is not a scroll container. Before the widget is styled on a surface, or while its restyle is pending, a requested offset reads back unchanged until the next layout clamps it |
+| `wui_tk_widget_set_scroll_offset()` | Takes device pixels, clamps to the scroll range from the latest layout, moves the children, and requests paint, also for `overflow: hidden`; a widget whose layout is pending keeps the request until its next layout clamps it |
 | `wui_tk_widget_scroll_into_view()` | Reveals a widget through every scroll container ancestor, `overflow: hidden` included, innermost first; waits for the next layout when layout is pending |
-| `WUI_TK_ACTION_SCROLL` | Emitted by the container through normal action bubbling when wheel input, scrollbar dragging or paging, or Page Up and Page Down move the offset; `pos` carries the new offset, and `id`, `index`, and `arg` are 0 |
+| `WUI_TK_ACTION_SCROLL` | Emitted by the container through normal action bubbling when wheel input, scrollbar dragging or paging, or Page Up and Page Down move the offset; `pos` carries the new offset in device pixels, and `id`, `index`, and `arg` are 0 |
 
 Setting the offset, scrolling into view, revealing focus, and clamping during layout do not emit `WUI_TK_ACTION_SCROLL`, because the application or the toolkit caused them. Read `source` in the action handler to identify the container.
 
 ### Virtual content
 
-A widget that paints its own large content, such as a timeline, terminal scrollback, or long text editor, sets `overflow: auto` or `overflow: scroll` and implements `wui_tk_widget_ops.content_size`. The callback returns the size in pixels of the content the widget paints, measured from the top-left corner of its padding box. During layout, the scroll extent covers the larger of this size and the extent of the children (see [Scroll container layout](#scroll-container-layout)). The widget's own `paint` callback is not translated: it reads `wui_tk_widget_scroll_offset()` and paints only the visible range, pushing a clip with `wui_tk_paint_push_clip()` when its content can cross the padding box. Its children, if any, move by the offset like the children of any scroll container. When the content size changes, the widget invalidates its layout with `wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_LAYOUT)` so the toolkit clamps the offset again.
+For a timeline, terminal scrollback, or other content that the widget paints itself, set `overflow: auto` or `overflow: scroll`. Report the content extent from the top-left corner of the padding box through `.content_size` in logical pixels or `.content_size_px` in device pixels. Layout scrolls over the larger of this extent and the children's extent.
+
+The toolkit translates the children but not the widget's own drawing. Subtract `wui_tk_custom_scroll_offset()` in `.paint` or `wui_tk_widget_scroll_offset()` in `.paint_px` when drawing the visible range. If the content extends beyond the padding box, clip it to that box. Pair each successful `wui_tk_canvas_push_clip()` with `wui_tk_canvas_pop_clip()` before returning. When the content size changes, call `wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_LAYOUT)` so the toolkit clamps the offset again.
 
 ## Lifetime
 
@@ -311,7 +341,9 @@ Built-in widgets use opaque typed handles. A `_new(parent, ...)` constructor att
 
 Custom widgets can embed `wui_tk_widget` and initialize it with `wui_tk_widget_init()`. The caller owns the enclosing storage. `wui_tk_widget_destroy()` runs destroy callbacks and destroys descendants. The toolkit releases constructor-owned storage after active dispatch. Overlays added with `wui_tk_surface_add_overlay()` detach during surface teardown. The overlay's owner releases its storage.
 
-Detaching a widget cancels its focus, pointer capture, hover, drag-hover, and context-target registrations on the surface. An event or action handler can detach or destroy any widget, including its own widget; use `wui_tk_surface_post()` to release caller-owned widget or surface storage after the busy section ends. `wui_tk_surface_finish()` returns `false` when the surface is `NULL` or busy (`wui_tk_surface_busy()`), and `wui_tk_surface_destroy()` calls `wui_tk_surface_finish()` and frees heap storage allocated by `wui_tk_surface_create()`. Never copy a `wui_tk_widget` struct after initialization or attachment.
+Detaching a widget cancels its focus, pointer capture, hover, drag-hover, and context-target registrations on the surface. An event or action handler can detach or destroy any widget, including its own widget. For caller-owned widgets, embed a `wui_tk_retired_storage` record in the owner, set its `release` callback, and call `wui_tk_widget_storage_retire()` after destruction. The callback can free the owner once dispatch unwinds, even for direct `wui_tk_widget_event()` calls without a surface. When idle, the toolkit calls `release` immediately.
+
+Use `wui_tk_surface_post()` to release surface storage after the busy section ends. `wui_tk_surface_finish()` returns `false` when the surface is `NULL` or busy (`wui_tk_surface_busy()`), and `wui_tk_surface_destroy()` calls `wui_tk_surface_finish()` and frees heap storage allocated by `wui_tk_surface_create()`. Never copy a `wui_tk_widget` struct after initialization or attachment.
 
 ## Accessibility
 
@@ -346,7 +378,7 @@ UI behavior tests live in `tests/ui/` (including the integrated screen test `wui
 
 The UI flex layout in `src/ui/layout.c` calculates bounds for `wui_tk_box` containers (row, column, stack) and default containers without external layout dependencies. Each layout pass uses an inline stack buffer for up to 64 nodes and falls back to heap allocation only for larger trees, freeing any heap buffer when the pass ends.
 
-Set layout sizes and alignment with CSS:
+Set layout sizes and alignment with CSS. CSS `px` lengths are logical pixels:
 
 ```css
 .panel { flex-direction: column; width: grow; height: grow; gap: 8px; }
@@ -357,7 +389,7 @@ Set layout sizes and alignment with CSS:
 
 `fit` and `auto` size an element to its measured content or control default. `grow` distributes available space among growing items on that axis, weighted by `flex-grow` (default `1.0`). A fixed or percentage size does not shrink; a `fit` or `grow` item with `flex-shrink > 0` (default `1.0`) can shrink down to its minimum size, compressing the largest items first via `wui_tk_flex_distribute_space()`. On the main axis of a nowrap row or column that is a scroll container, an item shrinks no further than its automatic minimum size instead (see [Scroll container layout](#scroll-container-layout)). Percentage sizes compute against available parent space after subtracting parent padding, child margins, and container gaps. Use `min-width`, `min-height`, `max-width`, and `max-height` to bound sizes, `padding` and `gap` to space container contents, and `margin` to space a child from its siblings and parent bounds. The layout places each child's margin box; the surface ignores root margin, and anchored overlays follow placement rules (`wui_tk_placement`) rather than margin. Individual widget sub-parts, such as `.menu-separator`, can also use margins. Containers support `flex-wrap` (`nowrap`, `wrap`, `wrap-reverse`), `align-items` and `align-self` (`stretch`, `start`/`flex-start`, `center`, `end`/`flex-end`), and `justify-content` (`start`/`flex-start`, `center`, `end`/`flex-end`, `space-between`, `space-around`, `space-evenly`).
 
-Layout calculates floating-point bounds stored in `widget.layout_bounds` (`wui_tk_rect2f`) in surface space, and rounds outer edges to integers in `widget.bounds` (`wui_tk_rect2i`) for painting and pointer hit testing. The UI inspector reports both rectangles.
+Layout stores floating-point bounds in `widget.layout_bounds` (`wui_tk_rect2f`) and rounds the outer edges to integers in `widget.bounds` (`wui_tk_rect2i`) for painting and pointer hit testing. Both rectangles use surface device pixels. The UI inspector reports both rectangles.
 
 Nested rows and columns participate in the same layout pass as their parent. A stack (`WUI_TK_BOX_STACK`) places each in-flow child inside the parent's content box, and a default non-box container expands children to fill its bounds. Out-of-flow anchored children follow `wui_tk_anchor_place_below()` and `wui_tk_anchor_place_right()` placement rules, preserving automatic flip and clamp behavior.
 

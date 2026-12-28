@@ -333,9 +333,9 @@ static void slider_cancel_interaction(wui_tk_widget *widget) {
 static const wui_tk_widget_ops SLIDER_OPS = {
     .cancel_interaction = slider_cancel_interaction,
     .name = "slider",
-    .measure = slider_measure,
-    .event = slider_event,
-    .paint = slider_paint,
+    .measure_px = slider_measure,
+    .event_px = slider_event,
+    .paint_px = slider_paint,
     .accessibility = slider_accessibility,
     .accessibility_action = slider_accessibility_action
 };

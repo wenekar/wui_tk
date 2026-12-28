@@ -2,6 +2,8 @@
 
 `wui_tk` is a zero-initialized C17 GPU/CPU user interface toolkit with a strict C ABI, an optional C++20 header facade, and bindings for Rust and Zig consumers.
 
+**Breaking change:** Custom widget callbacks default to widget-local logical pixels. `wui_tk_widget_set_fixed_size()` interprets its `wui_tk_vec2i` size as logical pixels. [Migrate existing widgets](docs/ui-library-state.md#migrate-device-pixel-widgets) or [build a custom widget](docs/ui-screen-guide.md#custom-widgets-in-a-view).
+
 ## Architecture and module dependencies
 
 `tools/dev/dirgraph.py` enforces the module dependency DAG, public header mappings, and cross-module SPI boundaries in Meson and CMake test suites. Core modules (`base`, `scene`, `font`, `render`, `ui`) can include lower-rank core headers only through public headers or vetted `src/<module>/spi/` headers. Public-only modules (`host`, `host/*`, `app`) can include only public headers across module boundaries. Keep native window headers in their host adapter modules.
@@ -12,7 +14,7 @@
 | `scene` | `palette.h`, `anim.h`, `scene.h` | `base` | Theme palettes, animation easing, analytical Gaussian shadows, retained slices, textured-instance tracking (`WUI_TK_SCENE_FLAG_TEX_COUNT_VALID`), and 64-byte GPU primitive instances |
 | `font` | `font.h`, `cell_font.h`, `icons.h` | `scene`, `base` | Per-session (`wui_tk_font_session`) FreeType, HarfBuzz, and Core Text shaping, cell-font metrics and grapheme interning, `5x7` fallback bitmap glyphs, monospace phase caching, `512x512` R8 and lazy RGBA8 glyph atlases, and read-only memory-mapped font files |
 | `render` | `gpu.h`, `render.h`, `grid.h` | `font`, `scene`, `base` | Dynamic Vulkan 1.3 and Metal GPU compositors, runtime-dispatched SIMD CPU rasterizers (including direct XRGB output via `wui_tk_renderer_render_xrgb()`), and cell-grid damage planners |
-| `ui` | `ui.h`, `css.h`, `look.h`, `view.h`, `widgets.h`, `accessibility.h`, `chrome.h`, `audit.h`, `script.h` | `font`, `scene`, `base` | Retained widget trees and built-in controls, CSS stylesheets, theme catalogs with JSON export, accessibility trees, window chrome layout detection, UI audits, and retained input replay scripts |
+| `ui` | `ui.h`, `css.h`, `look.h`, `view.h`, `custom.h`, `dpi.h`, `widget_text.h`, `widgets.h`, `accessibility.h`, `chrome.h`, `audit.h`, `script.h` | `font`, `scene`, `base` | Retained widget trees and built-in controls, CSS stylesheets, theme catalogs with JSON export, accessibility trees, window chrome layout detection, UI audits, and retained input replay scripts |
 | `host` | `host_spi.h` | `ui`, `render`, `font`, `scene`, `base` | Window host adapter operations table (`wui_tk_app_window_ops`), shared frame pacer (`wui_tk_host_common`), and Metal presentation observer bridge |
 | `host/sdl3` | `host_sdl3.h` | `host`, `ui`, `render`, `font`, `scene`, `base` | SDL3 retained event translation, wake latches, resize pacing, clipboard, IME, cursor caching, and Vulkan surface creation |
 | `host/yasl` | `host_yasl.h`, `host_yasl_inspector.h`, `host_yasl_testing.h` | `host`, `ui`, `render`, `font`, `scene`, `base` | YASL multi-window host, input adapter, AccessKit accessibility provider, UI inspector server, and headless test hooks |

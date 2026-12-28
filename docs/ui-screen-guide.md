@@ -6,7 +6,8 @@ Use this guide to build and mount a retained screen inside a YASL host window us
 |---|---|
 | `wui_tk/app.h` | Single-window runner, built-in widgets, themes, callbacks, and timers |
 | `wui_tk/widgets.h` | Built-in widget constructors, handles, and control state |
-| `wui_tk/view.h` | Widget trees, custom widgets, surfaces, and declarative views |
+| `wui_tk/view.h` | Widget trees, callback tables, surfaces, and declarative views |
+| `wui_tk/custom.h` | Logical widget geometry, drawing, text, and device-pixel conversions |
 | `wui_tk/css.h` | Stylesheets, diagnostics, and resolved styles |
 | `wui_tk/host_yasl.h` | Multi-window hosts and applications with their own event loop |
 
@@ -141,7 +142,9 @@ The YASL host does not draw a title bar for you. On Linux, set `wui_tk_yasl_open
 | Mounted Linux window with client decorations | With an area registered, the host starts a system move on a primary mouse press in the title, toggles maximize on a double-click, and handles resize edges and cursors. Menus, modals, and pointer capture take precedence. |
 | Maximized, tiled, or fullscreen | Use square corners. The host disables edge resizing. Hide client window controls in fullscreen mode. |
 | Floating Wayland window | For rounded corners, leave the host background transparent and clip content to the rounded root. Vulkan requests premultiplied alpha when the surface supports it. |
-| macOS title bar overlay | Set `titlebar_overlay` instead and reserve the native controls' bounds from `wui_tk_yasl_window_titlebar()`. Do not paint duplicate buttons. |
+| macOS title bar overlay | Set `titlebar_overlay` instead and reserve the native controls' device-pixel bounds from `wui_tk_yasl_window_titlebar()`. Do not paint duplicate buttons. |
+
+For native geometry, `wui_tk_yasl_ui_display_scale(window, &viewport_px)` returns the number of device pixels per logical pixel and writes the viewport size in device pixels. Pass native dimensions directly to `wui_tk_widget_set_fixed_size_px()` to avoid scaling them twice.
 
 ## Actions and state
 
@@ -237,13 +240,44 @@ wsap-debug screenshot -w N ./example.png
 
 ## Custom widgets in a view
 
-Use `WUI_TK_NODE_WIDGET` to embed a custom widget or a widget configured outside descriptor properties. Initialize the widget first and keep it detached until `wui_tk_view_mount()` succeeds:
+Use `WUI_TK_NODE_WIDGET` to embed a widget that you initialize yourself. This color swatch leaves a gap of 2 logical pixels around the fill. It shows a tooltip over the fill but not in the gap. `wui_tk_custom_contains()` tests the edges that the canvas rounds to device pixels, so the tooltip matches the fill at fractional scales.
 
 ```c
+#include "wui_tk/custom.h"
+
+static wui_tk_rect2f swatch_fill(wui_tk_rect2f bounds)
+{
+    return wui_tk_rect2f_inset(bounds, 2.0f);
+}
+
+static void swatch_paint(const wui_tk_widget *widget, wui_tk_canvas *canvas)
+{
+    (void)widget;
+    wui_tk_canvas_rect(canvas, swatch_fill(canvas->bounds), wui_tk_rgb(61, 174, 233));
+}
+
+static const char *swatch_tooltip(const wui_tk_widget *widget, wui_tk_vec2f pos)
+{
+    wui_tk_rect2f fill = swatch_fill(wui_tk_custom_bounds(widget));
+    return wui_tk_custom_contains(widget, fill, pos) ? "#3DAEE9" : NULL;
+}
+
+static const wui_tk_widget_ops swatch_ops = {
+    .name = "swatch",
+    .paint = swatch_paint,
+    .tooltip = swatch_tooltip,
+};
+```
+
+Add a `wui_tk_widget swatch` member to the screen struct. Initialize it once, leave it detached until mounting, and include `control` in the view's child array. Reuse the same widget pointer on view updates.
+
+```c
+wui_tk_widget_init(&screen->swatch, &swatch_ops, NULL);
+wui_tk_widget_set_fixed_size(&screen->swatch, wui_tk_vec2i_make(32, 24));
 const wui_tk_node_desc control = {
     .kind = WUI_TK_NODE_WIDGET,
     .key = WUI_TK_LIT("custom"),
-    .props.widget = &custom->widget,
+    .props.widget = &screen->swatch,
 };
 ```
 

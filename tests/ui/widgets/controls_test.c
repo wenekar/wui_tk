@@ -1085,6 +1085,25 @@ static const wui_tk_scene_op *find_first_image_op(const wui_tk_scene *scene) {
     return NULL;
 }
 
+struct icon_source_probe {
+    wui_tk_vec2i target_px;
+    int calls;
+    bool fail;
+    uint32_t pixels[32 * 32];
+};
+
+static bool icon_source_image(void *userdata, wui_tk_vec2i target_px, wui_tk_image_ref *out_image) {
+    struct icon_source_probe *probe = userdata;
+    probe->calls++;
+    probe->target_px = target_px;
+    if (probe->fail) {
+        return false;
+    }
+    assert(target_px.x > 0 && target_px.x <= 32 && target_px.y > 0 && target_px.y <= 32);
+    *out_image = (wui_tk_image_ref){probe->pixels, target_px, 42u};
+    return true;
+}
+
 static void icon_hidpi_test(void) {
     static uint32_t pixels16[16 * 16];
     static uint32_t pixels32[32 * 32];
@@ -1137,9 +1156,45 @@ static void icon_hidpi_test(void) {
         assert(((op->flags & WUI_TK_OP_FLAG_IMAGE_LINEAR) != 0u) == expect_linear);
     }
 
-    /* Explicit CSS size renders a 32x32 @2x bitmap 1:1 at 2.0x without linear filtering. */
+    struct icon_source_probe probe = {0};
+    wui_tk_icon_set_image_source(&icon, wui_tk_vec2i_make(16, 8), icon_source_image, &probe);
+    assert(wui_tk_icon_has_image(&icon));
+    for (size_t s = 0; s < 3u; ++s) {
+        wui_tk_surface_set_scale(&f.surface, (wui_tk_css_scale_ctx){
+            .dpi_scale = scales[s], .cell_w = 8.0f * scales[s], .cell_h = 16.0f * scales[s],
+        });
+        wui_tk_surface_prepare(&f.surface);
+        wui_tk_vec2i m = wui_tk_widget_measure(wui_tk_icon_widget(&icon), unb);
+        assert(m.x == expect_px[s] && m.y == expect_px[s] / 2);
+        assert(probe.calls == 0);
+        assert(wui_tk_surface_build_scene(&f.surface, &scene) == WUI_TK_OK);
+        assert(probe.calls == 1 && probe.target_px.x == m.x && probe.target_px.y == m.y);
+        const wui_tk_scene_op *op = find_first_image_op(&scene);
+        assert(op && op->bounds_px.width == m.x && op->bounds_px.height == m.y);
+        assert((op->flags & WUI_TK_OP_FLAG_IMAGE_LINEAR) == 0u);
+        const wui_tk_image_ref *image = wui_tk_scene_op_cpu_image(&scene, op);
+        assert(image && image->pixels == probe.pixels && image->gen == 42u);
+        probe.calls = 0;
+    }
+
+    /* Fit a 12x6 logical source into the 16x16 CSS box at 2x. */
     wui_tk_surface_set_sheet(&f.surface, &sheet);
     assert(wui_tk_widget_set_class(wui_tk_icon_widget(&icon), "fixed-icon") == WUI_TK_OK);
+    wui_tk_icon_set_image_source(&icon, wui_tk_vec2i_make(12, 6), icon_source_image, &probe);
+    wui_tk_surface_prepare(&f.surface);
+    assert(wui_tk_surface_build_scene(&f.surface, &scene) == WUI_TK_OK);
+    assert(probe.calls == 1 && probe.target_px.x == 32 && probe.target_px.y == 16);
+    const wui_tk_scene_op *fitted = find_first_image_op(&scene);
+    assert(fitted && fitted->bounds_px.y == icon.widget.bounds.y + 8);
+    assert((fitted->flags & WUI_TK_OP_FLAG_IMAGE_LINEAR) == 0u);
+
+    probe.fail = true;
+    wui_tk_widget_invalidate(&icon.widget);
+    assert(wui_tk_surface_build_scene(&f.surface, &scene) == WUI_TK_OK);
+    assert(probe.calls == 2 && !find_first_image_op(&scene));
+    assert(wui_tk_icon_has_image(&icon));
+
+    /* Explicit CSS size renders a 32x32 @2x bitmap 1:1 at 2.0x without linear filtering. */
     wui_tk_icon_set_image(&icon, &img32);
     wui_tk_surface_set_scale(&f.surface, (wui_tk_css_scale_ctx){
         .dpi_scale = 2.0f, .cell_w = 16.0f, .cell_h = 32.0f,
@@ -1152,6 +1207,11 @@ static void icon_hidpi_test(void) {
     assert(op != NULL && op->bounds_px.width == 32 && op->bounds_px.height == 32);
     assert((op->flags & WUI_TK_OP_FLAG_IMAGE_LINEAR) == 0u);
 
+    assert(probe.calls == 2);
+    wui_tk_icon_set_image_source(&icon, wui_tk_vec2i_make(16, 8), icon_source_image, &probe);
+    wui_tk_icon_set_image(&icon, NULL);
+    assert(!wui_tk_icon_has_image(&icon));
+
     /* Non-square 32x16 image inside 32x32 CSS box centers vertically without stretching. */
     wui_tk_icon_set_image(&icon, &img_wide);
     wui_tk_surface_prepare(&f.surface);
@@ -1162,10 +1222,10 @@ static void icon_hidpi_test(void) {
     assert(op->bounds_px.y == wui_tk_icon_widget(&icon)->bounds.y + 8);
     assert((op->flags & WUI_TK_OP_FLAG_IMAGE_LINEAR) == 0u);
 
-    /* A @2x bitmap with fixed_size(32, 32) stays 32x32 1:1 even without CSS width/height. */
+    /* An explicit device size keeps a 32x32 bitmap at 1:1 without a CSS size. */
     assert(wui_tk_widget_set_class(wui_tk_icon_widget(&icon), "") == WUI_TK_OK);
     wui_tk_icon_set_image(&icon, &img32);
-    wui_tk_widget_set_fixed_size(wui_tk_icon_widget(&icon), wui_tk_vec2i_make(32, 32));
+    wui_tk_widget_set_fixed_size_px(wui_tk_icon_widget(&icon), wui_tk_vec2i_make(32, 32));
     wui_tk_surface_prepare(&f.surface);
     assert(wui_tk_surface_build_scene(&f.surface, &scene) == WUI_TK_OK);
     op = find_first_image_op(&scene);

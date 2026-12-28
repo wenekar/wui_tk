@@ -470,7 +470,7 @@ static uint64_t level_tick(wui_tk_widget *widget, uint64_t now_ms) {
 
 static const wui_tk_widget_ops LEVEL_OPS = {
     .name = "menu-level",
-    .event = level_event,
+    .event_px = level_event,
     .tick = level_tick
 };
 
@@ -721,7 +721,7 @@ static void layer_destroy(wui_tk_widget *widget) {
 static const wui_tk_widget_ops LAYER_OPS = {
     .name = "menu-layer",
     .prepare = layer_prepare,
-    .event = layer_event,
+    .event_px = layer_event,
     .destroy = layer_destroy,
 };
 

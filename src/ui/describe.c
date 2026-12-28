@@ -60,8 +60,8 @@ static void slice_node_destroy(struct wui_tk_widget *widget) {
 
 static const wui_tk_widget_ops SLICE_NODE_OPS = {
     .name = "slice",
-    .measure = slice_node_measure,
-    .paint = slice_node_paint,
+    .measure_px = slice_node_measure,
+    .paint_px = slice_node_paint,
     .destroy = slice_node_destroy,
 };
 

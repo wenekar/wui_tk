@@ -168,8 +168,8 @@ static bool spinner_accessibility(
 
 static const wui_tk_widget_ops SPINNER_OPS = {
     .name = "spinner",
-    .measure = spinner_measure,
-    .paint = spinner_paint,
+    .measure_px = spinner_measure,
+    .paint_px = spinner_paint,
     .tick = spinner_tick,
     .accessibility = spinner_accessibility
 };

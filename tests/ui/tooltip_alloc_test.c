@@ -17,7 +17,7 @@ static const char *region_tooltip(const wui_tk_widget *widget, wui_tk_vec2i pos)
     return wui_tk_widget_to_local(widget, pos).x < 50 ? "Clip A" : "Clip B";
 }
 
-static const wui_tk_widget_ops REGION_OPS = { .name = "test-region", .tooltip = region_tooltip };
+static const wui_tk_widget_ops REGION_OPS = { .name = "test-region", .tooltip_px = region_tooltip };
 
 static wui_tk_widget *place(wui_tk_widget *widget, int32_t x, int32_t y, int32_t w, int32_t h) {
     wui_tk_widget_set_fixed_size(widget, wui_tk_vec2i_make(w, h));

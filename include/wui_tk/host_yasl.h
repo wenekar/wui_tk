@@ -671,9 +671,16 @@ WUI_TK_EXPORT void wui_tk_yasl_ui_frame_done(
  * and the main UI surface of w otherwise. Returns NULL when w has no mounted
  * UI. */
 WUI_TK_EXPORT struct wui_tk_surface *wui_tk_yasl_ui_key_surface(wui_tk_yasl_window *w);
+/* Returns the number of device pixels per logical pixel and, when viewport_px
+ * is non-NULL, stores the viewport size in device pixels. The native window
+ * takes precedence over the mounted UI surface. With neither surface, including
+ * when w is NULL, returns 1 and stores a zero size. */
+WUI_TK_EXPORT float wui_tk_yasl_ui_display_scale(
+    const wui_tk_yasl_window *w,
+    wui_tk_vec2i *viewport_px);
 /* Returns the CSS scale context for the mounted UI of w from the scale of w and
  * the cell metrics of the font session of the host of w. Returns a zero context
- * when w has no mounted UI and substitutes 8x16 cell metrics when font cell
+ * when w has no mounted UI and substitutes 8x16 logical pixels when font cell
  * metrics are unavailable for w. */
 WUI_TK_EXPORT wui_tk_css_scale_ctx wui_tk_yasl_ui_scale(const wui_tk_yasl_window *w);
 /* Recomputes the UI font and the UI scale of the mounted UI of w, applies the

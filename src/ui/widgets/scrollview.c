@@ -260,13 +260,20 @@ static bool wheel(wui_tk_scrollview *sv, const wui_tk_pointer_event *p) {
     }
     int32_t before = sv->state.scroll_y;
     float delta = p->scroll_delta != 0.0f ? p->scroll_delta : (float)p->scroll_lines;
-    float pixels = sv->state.scroll_remainder - delta * (float)sv_step(sv);
+    if (!isfinite(delta) || delta == 0.0f) return false;
+    if ((delta > 0.0f && before == 0) || (delta < 0.0f && before >= sv_max_offset(sv))) {
+        sv->state.scroll_remainder = 0.0f;
+        return false;
+    }
+    float step = p->scroll_is_distance ? 1.0f : (float)sv_step(sv);
+    float pixels = sv->state.scroll_remainder - delta * step;
     const float limit = (float)(1 << 24);
     pixels = isnan(pixels) ? 0.0f : fminf(fmaxf(pixels, -limit), limit);
     int32_t dy = (int32_t)pixels;
     sv->state.scroll_remainder = pixels - (float)dy;
     wui_tk_scrollview_scroll_by(sv, dy);
-    return sv->state.scroll_y != before;
+    /* A fractional movement retained here must not also scroll an ancestor. */
+    return true;
 }
 
 static int hit_state(const wui_tk_scrollview *sv) {
@@ -367,7 +374,7 @@ static bool scrollview_event(wui_tk_widget *widget, const wui_tk_ui_event *event
 static wui_tk_cursor scrollview_cursor(const wui_tk_widget *widget, wui_tk_vec2i pos) {
     const wui_tk_scrollview *sv = WUI_TK_CONTAINER_OF(widget, const wui_tk_scrollview, widget);
     wui_tk_widget *child = sv_child(sv);
-    if (!child || !child->ops || !child->ops->cursor) {
+    if (!child) {
         return WUI_TK_CURSOR_AUTO;
     }
     if (wui_tk_widget_is_captured(widget) ||
@@ -377,7 +384,7 @@ static wui_tk_cursor scrollview_cursor(const wui_tk_widget *widget, wui_tk_vec2i
     if (!wui_tk_rect2i_contains(child->bounds, pos)) {
         return WUI_TK_CURSOR_AUTO;
     }
-    return child->ops->cursor(child, pos);
+    return wui_tk_custom_cursor_at(child, pos);
 }
 
 static bool bar_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
@@ -421,8 +428,8 @@ static void bar_parts(const wui_tk_widget *widget, wui_tk_debug_parts *out) {
 
 static const wui_tk_widget_ops BAR_OPS = {
     .name = "scrollbar",
-    .event = bar_event,
-    .paint = bar_paint,
+    .event_px = bar_event,
+    .paint_px = bar_paint,
     .debug_parts = bar_parts
 };
 
@@ -542,12 +549,12 @@ static void scrollview_reveal(wui_tk_widget *widget, wui_tk_widget *descendant) 
 static const wui_tk_widget_ops SCROLLVIEW_OPS = {
     .name = "scrollview",
     .prepare = scrollview_prepare,
-    .measure = scrollview_measure,
-    .layout = scrollview_layout,
-    .event = scrollview_event,
+    .measure_px = scrollview_measure,
+    .layout_px = scrollview_layout,
+    .event_px = scrollview_event,
     .tick = scrollview_tick,
     .reveal = scrollview_reveal,
-    .cursor = scrollview_cursor,
+    .cursor_px = scrollview_cursor,
     .debug_parts = scrollview_parts,
     .clip_children = true,
     .child_limit = 2u

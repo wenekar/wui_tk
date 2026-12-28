@@ -46,7 +46,7 @@ static void probe_parts(const wui_tk_widget *w, wui_tk_debug_parts *out) {
 
 static const wui_tk_widget_ops PROBE_OPS = {
     .name = "probe",
-    .paint = probe_paint,
+    .paint_px = probe_paint,
     .debug_parts = probe_parts,
 };
 

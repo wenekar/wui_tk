@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include <wui_tk/app.h>
+#include <wui_tk/custom.h>
 
 static const char *const THEME_NAMES[] = { "Dark", "Midnight", "Contrast", "Light" };
 static const char *const REGION_NAMES[] = { "Full", "Top", "Bottom" };
@@ -16,6 +17,7 @@ enum {
 };
 
 static const float DEFAULT_SPLIT = 0.55f;
+static const float DIVIDER_WIDTH = 12.0f;
 
 static const char DEMO_CSS[] =
     ":root { --fg: var(--text); --muted: var(--text-muted); --control-bg: var(--surface-raised);"
@@ -55,9 +57,9 @@ typedef struct demo {
     wui_tk_widget *drag;
     wui_tk_vec2f point;
     float split_fraction;
-    int32_t grab_x;
+    float grab_x;
     uint64_t grip_click_ms;
-    wui_tk_vec2i grip_click_pos;
+    wui_tk_vec2f grip_click_pos;
     int region;
     unsigned fits, fills, drops;
     /* wui_tk_time_now_ns() when the current frame started. Read on the UI thread only. */
@@ -145,86 +147,81 @@ static bool demo_action(wui_tk_widget *source, const wui_tk_action *action, void
     }
 }
 
-static wui_tk_vec2i preferred_size(const wui_tk_widget *widget, wui_tk_constraints constraints,
-                                    int32_t width, int32_t height) {
-    const wui_tk_css_scale_ctx *scale = &widget->style_scale;
-    return wui_tk_constraints_clamp(constraints, wui_tk_vec2i_make(wui_tk_ctx_px(scale, width),
-                                                                 wui_tk_ctx_px(scale, height)));
+static wui_tk_vec2f measure_split(const wui_tk_widget *widget, wui_tk_constraintsf limits) {
+    (void)widget;
+    (void)limits;
+    return wui_tk_vec2f_make(640, 400);
 }
 
-static wui_tk_vec2i measure_split(const wui_tk_widget *widget, wui_tk_constraints constraints) {
-    return preferred_size(widget, constraints, 640, 400);
+static wui_tk_vec2f measure_grip(const wui_tk_widget *widget, wui_tk_constraintsf limits) {
+    (void)widget;
+    (void)limits;
+    return wui_tk_vec2f_make(DIVIDER_WIDTH, 48);
 }
 
-static wui_tk_vec2i measure_grip(const wui_tk_widget *widget, wui_tk_constraints constraints) {
-    return preferred_size(widget, constraints, 12, 48);
+static wui_tk_vec2f measure_pad(const wui_tk_widget *widget, wui_tk_constraintsf limits) {
+    (void)widget;
+    (void)limits;
+    return wui_tk_vec2f_make(160, 216);
 }
 
-static wui_tk_vec2i measure_pad(const wui_tk_widget *widget, wui_tk_constraints constraints) {
-    return preferred_size(widget, constraints, 160, 216);
-}
-
-static int32_t divider_width(const demo *ui, int32_t width) {
-    return wui_tk_min_i32(wui_tk_ctx_px(&ui->split.style_scale, 12), width);
-}
-
-static void layout_split(wui_tk_widget *widget, wui_tk_rect2i bounds) {
+static void layout_split(wui_tk_widget *widget, wui_tk_rect2f bounds) {
     demo *ui = widget->userdata;
-    int32_t divider = divider_width(ui, bounds.width);
-    int32_t available = bounds.width - divider;
-    int32_t left = (int32_t)lroundf(ui->split_fraction * (float)available);
+    float divider = wui_tk_min_f(DIVIDER_WIDTH, bounds.width);
+    float available = bounds.width - divider;
+    float left = ui->split_fraction * available;
+    /* Keep the shared edges fractional until the toolkit places the children. */
     for (int i = 0; i < 2; i++) {
-        int32_t width = i == 0 ? left : available - left;
-        int32_t x = i == 0 ? bounds.x : bounds.x + left + divider;
-        wui_tk_vec2i size = wui_tk_vec2i_make(width, bounds.height);
-        (void)wui_tk_widget_measure(ui->panes[i], (wui_tk_constraints){ .min = size, .max = size });
-        wui_tk_widget_place(ui->panes[i], wui_tk_rect2i_make(x, bounds.y, width, bounds.height));
+        float width = i == 0 ? left : available - left;
+        float x = i == 0 ? 0 : left + divider;
+        wui_tk_vec2f size = wui_tk_vec2f_make(width, bounds.height);
+        (void)wui_tk_custom_measure_child(ui->panes[i], (wui_tk_constraintsf){ .min = size, .max = size });
+        wui_tk_custom_place_child(ui->panes[i], wui_tk_rect2f_make(x, 0, width, bounds.height));
     }
-    wui_tk_widget_place(&ui->grip, wui_tk_rect2i_make(bounds.x + left, bounds.y, divider, bounds.height));
+    wui_tk_custom_place_child(&ui->grip, wui_tk_rect2f_make(left, 0, divider, bounds.height));
 }
 
-static void paint_grip(const wui_tk_widget *widget, wui_tk_paint_context *paint) {
-    wui_tk_rect2i r = wui_tk_paint_bounds(paint);
-    int32_t width = wui_tk_min_i32(r.width, wui_tk_ctx_px(&widget->style_scale, 2));
-    int32_t height = wui_tk_min_i32(r.height, wui_tk_ctx_px(&widget->style_scale, 48));
-    r = wui_tk_rect2i_make((r.width - width) / 2, (r.height - height) / 2, width, height);
-    wui_tk_paint_rounded_rect(paint, r, width, widget->style.text_color);
+static void paint_grip(const wui_tk_widget *widget, wui_tk_canvas *canvas) {
+    wui_tk_rect2f r = canvas->bounds;
+    float width = wui_tk_min_f(r.width, 2);
+    float height = wui_tk_min_f(r.height, 48);
+    r = wui_tk_rect2f_make((r.width - width) / 2, (r.height - height) / 2, width, height);
+    wui_tk_canvas_rounded_rect(canvas, r, width, widget->style.text_color);
 }
 
-static wui_tk_rect2i pad_area(const wui_tk_widget *widget, wui_tk_rect2i bounds) {
-    return wui_tk_rect2i_inset(bounds, wui_tk_ctx_px(&widget->style_scale, 18));
+static wui_tk_rect2f pad_area(wui_tk_rect2f bounds) {
+    return wui_tk_rect2f_inset(bounds, 18);
 }
 
-static void paint_pad(const wui_tk_widget *widget, wui_tk_paint_context *paint) {
+static void paint_pad(const wui_tk_widget *widget, wui_tk_canvas *canvas) {
     const demo *ui = widget->userdata;
+    /* The CSS box painter returns the inside edge of the border in device pixels. */
     wui_tk_paint_box_style box = wui_tk_paint_box_style_of(&widget->style, &widget->style_scale);
-    wui_tk_rect2i fill;
-    if (!wui_tk_paint_box(paint, wui_tk_paint_bounds(paint), &box, &fill)) return;
-    wui_tk_rect2i area = pad_area(widget, wui_tk_paint_bounds(paint));
-    if (wui_tk_rect2i_is_empty(area) || !wui_tk_paint_push_clip(paint, fill)) return;
+    wui_tk_rect2i fill_px;
+    if (!wui_tk_paint_box(canvas->pixels, wui_tk_paint_bounds(canvas->pixels), &box, &fill_px)) return;
+    wui_tk_rect2f fill = wui_tk_rect_from_px(wui_tk_widget_scale(widget), fill_px);
+    wui_tk_rect2f area = pad_area(canvas->bounds);
+    if (wui_tk_rect2f_is_empty(area) || !wui_tk_canvas_push_clip(canvas, fill)) return;
     wui_tk_palette palette = wui_tk_palette_preset(ui->theme);
-    wui_tk_rect2i region = fill;
+    wui_tk_rect2f region = fill;
     if (ui->region != 0) {
-        int32_t half = fill.height / 2;
-        region.y += ui->region == 2 ? half : 0;
-        region.height = ui->region == 2 ? fill.height - half : half;
+        region.height *= 0.5f;
+        if (ui->region == 2) region.y += region.height;
     }
-    wui_tk_paint_rect(paint, region, wui_tk_color_opacity(palette.accent, 0.10f));
-    wui_tk_vec2i middle = wui_tk_rect2i_center(area);
-    wui_tk_paint_rect(paint, wui_tk_rect2i_make(fill.x, middle.y, fill.width, 1), palette.border);
-    wui_tk_paint_rect(paint, wui_tk_rect2i_make(middle.x, fill.y, 1, fill.height), palette.border);
-    int32_t x = area.x + (int32_t)lroundf(ui->point.x * (float)area.width);
-    int32_t y = area.y + (int32_t)lroundf(ui->point.y * (float)area.height);
-    int32_t radius = wui_tk_ctx_px(&widget->style_scale, 8);
+    wui_tk_canvas_rect(canvas, region, wui_tk_color_opacity(palette.accent, 0.10f));
+    wui_tk_vec2f middle = wui_tk_rect2f_center(area);
+    wui_tk_canvas_rect(canvas, wui_tk_rect2f_make(fill.x, middle.y, fill.width, 1), palette.border);
+    wui_tk_canvas_rect(canvas, wui_tk_rect2f_make(middle.x, fill.y, 1, fill.height), palette.border);
+    wui_tk_vec2f center = wui_tk_vec2f_make(area.x + ui->point.x * area.width, area.y + ui->point.y * area.height);
+    const float radius = 8.0f;
     float angle = wui_tk_slider_value(ui->rotation) * 0.0174532925f;
-    int32_t tip_x = x + (int32_t)lroundf(1.6f * (float)radius * cosf(angle));
-    int32_t tip_y = y + (int32_t)lroundf(1.6f * (float)radius * sinf(angle));
+    wui_tk_vec2f direction = wui_tk_vec2f_make(cosf(angle), sinf(angle));
+    wui_tk_vec2f tip = wui_tk_vec2f_add(center, wui_tk_vec2f_scale(direction, 1.6f * radius));
     wui_tk_color accent = ui->drag == widget ? palette.accent_hover : palette.accent;
     accent = wui_tk_color_opacity(accent, wui_tk_slider_value(ui->opacity) / 100.0f);
-    wui_tk_paint_rounded_rect(paint, wui_tk_rect2i_make(x - radius, y - radius, radius * 2, radius * 2), radius, accent);
-    int32_t tip = wui_tk_ctx_px(&widget->style_scale, 2);
-    wui_tk_paint_rounded_rect(paint, wui_tk_rect2i_make(tip_x - tip, tip_y - tip, tip * 2, tip * 2), tip, accent);
-    wui_tk_paint_pop_clip(paint);
+    wui_tk_canvas_circle(canvas, center, radius, accent);
+    wui_tk_canvas_circle(canvas, tip, 2, accent);
+    wui_tk_canvas_pop_clip(canvas);
 }
 
 static void set_split(demo *ui, float fraction) {
@@ -249,6 +246,12 @@ static void set_pseudo(wui_tk_widget *widget, unsigned flag, bool on) {
     wui_tk_widget_set_style_pseudo(widget, on ? state | flag : state & ~flag);
 }
 
+static void begin_drag(demo *ui, wui_tk_widget *widget) {
+    ui->drag = widget;
+    wui_tk_widget_capture_pointer(widget);
+    set_pseudo(widget, WUI_TK_CSS_PSEUDO_ACTIVE, true);
+}
+
 static void end_drag(demo *ui) {
     wui_tk_widget_release_pointer(ui->drag);
     set_pseudo(ui->drag, WUI_TK_CSS_PSEUDO_ACTIVE, false);
@@ -256,99 +259,128 @@ static void end_drag(demo *ui) {
     ui->drag = NULL;
 }
 
-static bool over_drop_target(const demo *ui, wui_tk_vec2i pos) {
-    return wui_tk_rect2i_contains(wui_tk_rect2i_intersect(ui->target->bounds, wui_tk_widget_bounds(wui_tk_scrollview_widget(ui->scroll[1]))), pos);
-}
-
-static void drag_to(demo *ui, wui_tk_widget *widget, wui_tk_vec2i pos) {
-    if (widget == &ui->grip) {
-        int32_t width = ui->split.bounds.width;
-        int32_t span = width - divider_width(ui, width);
-        int32_t x = wui_tk_widget_to_local(&ui->split, pos).x;
-        if (span > 0) set_split(ui, ((float)x - (float)ui->grab_x) / (float)span);
-        ui->grip_click_ms = 0u;
-    } else if (widget == &ui->pad) {
-        wui_tk_rect2i area = pad_area(widget, widget->bounds);
-        if (!wui_tk_rect2i_is_empty(area)) {
-            set_point(ui, wui_tk_vec2f_make((float)((int64_t)pos.x - area.x) / (float)area.width,
-                                            (float)((int64_t)pos.y - area.y) / (float)area.height));
-        }
-    } else {
-        set_pseudo(ui->target, WUI_TK_CSS_PSEUDO_CHECKED, over_drop_target(ui, pos));
-    }
-}
-
-static bool drag_event(wui_tk_widget *widget, const wui_tk_ui_event *event, void *userdata) {
-    demo *ui = userdata;
+/* Accept a primary press, then motion and primary release for the captured widget. */
+static const wui_tk_pointer_event *drag_pointer(demo *ui, wui_tk_widget *widget, const wui_tk_ui_event *event) {
     if (event->kind == WUI_TK_EVENT_CAPTURE_LOST || event->kind == WUI_TK_EVENT_FOCUS_OUT ||
         (event->kind == WUI_TK_EVENT_WINDOW_FOCUS && !event->data.window_focused)) {
         if (ui->drag == widget) {
             if (widget == &ui->grip) ui->grip_click_ms = 0u;
             end_drag(ui);
         }
-        return false;
+        return NULL;
     }
-    if (event->kind == WUI_TK_EVENT_KEY && event->data.key.action != WUI_TK_UI_KEY_RELEASE) {
-        uint8_t key = event->data.key.key;
-        int dx = (key == WUI_TK_UI_KEY_RIGHT) - (key == WUI_TK_UI_KEY_LEFT);
-        int dy = (key == WUI_TK_UI_KEY_DOWN) - (key == WUI_TK_UI_KEY_UP);
-        if (widget == &ui->grip && (dx || key == WUI_TK_UI_KEY_HOME)) {
-            set_split(ui, dx ? ui->split_fraction + (float)dx * 0.025f : DEFAULT_SPLIT);
-            return true;
-        }
-        if (widget == &ui->pad && (dx || dy)) {
-            set_point(ui, wui_tk_vec2f_make(ui->point.x + (float)dx * 0.025f, ui->point.y + (float)dy * 0.025f));
-            return true;
-        }
-        if (widget == ui->tile && key == WUI_TK_UI_KEY_ENTER) {
-            record_drop(ui);
-            return true;
-        }
-    }
-    if (event->kind != WUI_TK_EVENT_POINTER) return false;
+    if (event->kind != WUI_TK_EVENT_POINTER) return NULL;
     const wui_tk_pointer_event *p = &event->data.pointer;
     if (p->kind == WUI_TK_POINTER_PRESS && p->button == WUI_TK_POINTER_BUTTON_PRIMARY && !ui->drag) {
         wui_tk_widget_focus(widget);
-        if (widget == &ui->grip) {
-            int32_t near = wui_tk_ctx_px(&widget->style_scale, 4);
-            wui_tk_vec2i delta = wui_tk_vec2i_sub(p->pos, ui->grip_click_pos);
-            uint32_t interval = wui_tk_surface_double_click_interval_ms(wui_tk_widget_surface(widget));
-            bool quick = ui->grip_click_ms && event->time_ms >= ui->grip_click_ms &&
-                event->time_ms - ui->grip_click_ms <= interval;
-            if (p->clicks == 2u || (quick && delta.x >= -near && delta.x <= near &&
-                                   delta.y >= -near && delta.y <= near)) {
-                ui->grip_click_ms = 0u;
-                set_split(ui, DEFAULT_SPLIT);
-                return true;
-            }
-            ui->grip_click_ms = event->time_ms;
-            ui->grip_click_pos = p->pos;
-            ui->grab_x = wui_tk_widget_to_local(widget, p->pos).x;
+        return p;
+    }
+    if (ui->drag != widget) return NULL;
+    if (p->kind == WUI_TK_POINTER_MOTION) return p;
+    if (p->kind == WUI_TK_POINTER_RELEASE && p->button == WUI_TK_POINTER_BUTTON_PRIMARY) return p;
+    return NULL;
+}
+
+static bool grip_event(wui_tk_widget *widget, const wui_tk_custom_event *event) {
+    demo *ui = widget->userdata;
+    const wui_tk_ui_event *raw = event->raw;
+    if (raw->kind == WUI_TK_EVENT_KEY && raw->data.key.action != WUI_TK_UI_KEY_RELEASE) {
+        uint8_t key = raw->data.key.key;
+        int dx = (key == WUI_TK_UI_KEY_RIGHT) - (key == WUI_TK_UI_KEY_LEFT);
+        if (dx || key == WUI_TK_UI_KEY_HOME) {
+            set_split(ui, dx ? ui->split_fraction + (float)dx * 0.025f : DEFAULT_SPLIT);
+            return true;
         }
-        ui->drag = widget;
-        wui_tk_widget_capture_pointer(widget);
-        set_pseudo(widget, WUI_TK_CSS_PSEUDO_ACTIVE, true);
-        if (widget == &ui->pad) drag_to(ui, widget, p->pos);
-        return true;
     }
-    if (ui->drag != widget) return false;
-    if (p->kind == WUI_TK_POINTER_MOTION) {
-        drag_to(ui, widget, p->pos);
-        return true;
+    const wui_tk_pointer_event *p = drag_pointer(ui, widget, raw);
+    if (!p) return false;
+    /* The grip moves during a drag. Track the pointer relative to the split instead. */
+    wui_tk_vec2f pos = wui_tk_widget_local(&ui->split, p->pos);
+    if (p->kind == WUI_TK_POINTER_PRESS) {
+        wui_tk_vec2f delta = wui_tk_vec2f_sub(pos, ui->grip_click_pos);
+        uint32_t interval = wui_tk_surface_double_click_interval_ms(wui_tk_widget_surface(widget));
+        bool quick = ui->grip_click_ms && raw->time_ms >= ui->grip_click_ms &&
+            raw->time_ms - ui->grip_click_ms <= interval;
+        if (p->clicks == 2u || (quick && fabsf(delta.x) <= 4 && fabsf(delta.y) <= 4)) {
+            ui->grip_click_ms = 0u;
+            set_split(ui, DEFAULT_SPLIT);
+            return true;
+        }
+        ui->grip_click_ms = raw->time_ms;
+        ui->grip_click_pos = pos;
+        ui->grab_x = event->pos.x;
+        begin_drag(ui, widget);
+    } else if (p->kind == WUI_TK_POINTER_MOTION) {
+        float span = wui_tk_custom_bounds(&ui->split).width - DIVIDER_WIDTH;
+        if (span > 0) set_split(ui, (pos.x - ui->grab_x) / span);
+        ui->grip_click_ms = 0u;
+    } else {
+        end_drag(ui);
     }
-    if (p->kind == WUI_TK_POINTER_RELEASE && p->button == WUI_TK_POINTER_BUTTON_PRIMARY) {
-        if (widget == ui->tile && over_drop_target(ui, p->pos)) record_drop(ui);
+    return true;
+}
+
+static bool pad_event(wui_tk_widget *widget, const wui_tk_custom_event *event) {
+    demo *ui = widget->userdata;
+    const wui_tk_ui_event *raw = event->raw;
+    if (raw->kind == WUI_TK_EVENT_KEY && raw->data.key.action != WUI_TK_UI_KEY_RELEASE) {
+        uint8_t key = raw->data.key.key;
+        int dx = (key == WUI_TK_UI_KEY_RIGHT) - (key == WUI_TK_UI_KEY_LEFT);
+        int dy = (key == WUI_TK_UI_KEY_DOWN) - (key == WUI_TK_UI_KEY_UP);
+        if (dx || dy) {
+            set_point(ui, wui_tk_vec2f_make(ui->point.x + (float)dx * 0.025f, ui->point.y + (float)dy * 0.025f));
+            return true;
+        }
+    }
+    const wui_tk_pointer_event *p = drag_pointer(ui, widget, raw);
+    if (!p) return false;
+    if (p->kind == WUI_TK_POINTER_RELEASE) {
         end_drag(ui);
         return true;
     }
-    return false;
+    if (p->kind == WUI_TK_POINTER_PRESS) begin_drag(ui, widget);
+    wui_tk_rect2f area = pad_area(wui_tk_custom_bounds(widget));
+    if (!wui_tk_rect2f_is_empty(area)) {
+        set_point(ui, wui_tk_vec2f_make((event->pos.x - area.x) / area.width, (event->pos.y - area.y) / area.height));
+    }
+    return true;
+}
+
+/* The tile overrides a built-in column. Its raw pointer position and the drop
+ * target's visible bounds are both in surface pixels. */
+static bool tile_event(wui_tk_widget *widget, const wui_tk_ui_event *event, void *userdata) {
+    demo *ui = userdata;
+    if (event->kind == WUI_TK_EVENT_KEY && event->data.key.action != WUI_TK_UI_KEY_RELEASE &&
+        event->data.key.key == WUI_TK_UI_KEY_ENTER) {
+        record_drop(ui);
+        return true;
+    }
+    const wui_tk_pointer_event *p = drag_pointer(ui, widget, event);
+    if (!p) return false;
+    if (p->kind == WUI_TK_POINTER_PRESS) {
+        begin_drag(ui, widget);
+        return true;
+    }
+    wui_tk_rect2i viewport = wui_tk_widget_bounds(wui_tk_scrollview_widget(ui->scroll[1]));
+    bool over = wui_tk_rect2i_contains(wui_tk_rect2i_intersect(ui->target->bounds, viewport), p->pos);
+    if (p->kind == WUI_TK_POINTER_MOTION) {
+        set_pseudo(ui->target, WUI_TK_CSS_PSEUDO_CHECKED, over);
+    } else {
+        if (over) record_drop(ui);
+        end_drag(ui);
+    }
+    return true;
 }
 
 static const wui_tk_widget_ops SPLIT_OPS = {
     .name = "demo-split", .measure = measure_split, .layout = layout_split, .clip_children = true,
 };
-static const wui_tk_widget_ops GRIP_OPS = { .name = "demo-divider", .measure = measure_grip, .paint = paint_grip };
-static const wui_tk_widget_ops PAD_OPS = { .name = "demo-pad", .measure = measure_pad, .paint = paint_pad };
+static const wui_tk_widget_ops GRIP_OPS = {
+    .name = "demo-divider", .measure = measure_grip, .paint = paint_grip, .event = grip_event,
+};
+static const wui_tk_widget_ops PAD_OPS = {
+    .name = "demo-pad", .measure = measure_pad, .paint = paint_pad, .event = pad_event,
+};
 
 /* Runs at the start of every frame, before layout and paint. The runner discards frame
  * requests raised before the scene is built, so these label updates join this frame
@@ -476,9 +508,8 @@ static bool build_controls(demo *ui, wui_tk_widget *panel) {
     return label(panel, "Double-click a word or triple-click a line.", "demo-meta") != NULL;
 }
 
-static bool drag_control(demo *ui, wui_tk_widget *widget, const char *name, const char *help) {
+static bool drag_control(wui_tk_widget *widget, const char *name, const char *help) {
     wui_tk_widget_set_focusable(widget, true);
-    wui_tk_widget_set_event_handler(widget, drag_event, ui);
     return wui_tk_widget_set_accessible_name(widget, name) && wui_tk_widget_set_accessible_description(widget, help);
 }
 
@@ -489,9 +520,10 @@ static bool build_sandbox(demo *ui, wui_tk_widget *panel) {
     ui->target = wui_tk_column_new(panel);
     if (!ui->tile || !ui->target) return false;
     identify(ui->tile, "demo-tile", "tile");
+    wui_tk_widget_set_event_handler(ui->tile, tile_event, ui);
     identify(ui->target, "demo-target", "drop-target");
     wui_tk_label *text = label(ui->tile, "Drag sample tile #42", "demo-title");
-    if (!text || !drag_control(ui, ui->tile, "Sample tile", "Drag to the drop target or press Enter.")) return false;
+    if (!text || !drag_control(ui->tile, "Sample tile", "Drag to the drop target or press Enter.")) return false;
     wui_tk_widget_set_pointer_transparent(wui_tk_label_widget(text), true);
     ui->drops_value = label(ui->target, "Drop target (0)", "demo-title");
     if (!ui->drops_value || !label(panel, "2D drag pad", "demo-heading")) return false;
@@ -499,7 +531,7 @@ static bool build_sandbox(demo *ui, wui_tk_widget *panel) {
     if (!wui_tk_widget_add_child(panel, &ui->pad)) return false;
     identify(&ui->pad, "demo-pad", "drag-pad");
     ui->coords = label(panel, "X: 0.50  Y: 0.50", "demo-meta");
-    return ui->coords && drag_control(ui, &ui->pad, "2D drag pad", "Drag the dot or use the arrow keys.");
+    return ui->coords && drag_control(&ui->pad, "2D drag pad", "Drag the dot or use the arrow keys.");
 }
 
 static bool build_demo(demo *ui) {
@@ -538,7 +570,7 @@ static bool build_demo(demo *ui) {
     wui_tk_widget_init(&ui->grip, &GRIP_OPS, ui);
     if (!wui_tk_widget_insert_child(&ui->split, &ui->grip, ui->panes[1])) return false;
     identify(&ui->grip, "demo-grip", "divider");
-    if (!drag_control(ui, &ui->grip, "Pane divider", "Drag or use Left and Right. Double-click or press Home to reset.")) return false;
+    if (!drag_control(&ui->grip, "Pane divider", "Drag or use Left and Right. Double-click or press Home to reset.")) return false;
     ui->status = label(ui->root, "Ready", "demo-status");
     return ui->status != NULL;
 }

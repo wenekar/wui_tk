@@ -1013,9 +1013,7 @@ wui_tk_cursor wui_tk_surface_cursor(const wui_tk_surface *surface) {
     }
     const wui_tk_widget *w = surface->impl.captured ? surface->impl.captured : surface->impl.hovered;
     for (; w && wui_tk_widget_visible(w); w = w->parent) {
-        wui_tk_cursor c = (w->ops && w->ops->cursor)
-            ? w->ops->cursor(w, surface->impl.pointer)
-            : WUI_TK_CURSOR_AUTO;
+        wui_tk_cursor c = wui_tk_custom_cursor_at(w, surface->impl.pointer);
         if (c == WUI_TK_CURSOR_AUTO && (w->style.has_flags & WUI_TK_CSS_HAS_CURSOR) != 0u) {
             c = (wui_tk_cursor)w->style.cursor;
         }
@@ -1115,6 +1113,8 @@ static wui_tk_ui_event normalize_event(const wui_tk_ui_event *event) {
     if (ev.kind == WUI_TK_EVENT_POINTER && ev.data.pointer.kind == WUI_TK_POINTER_SCROLL) {
         if (ev.data.pointer.scroll_lines == 0 && ev.data.pointer.scroll_delta == 0.0f &&
             (ev.data.pointer.scroll_x != 0.0f || ev.data.pointer.scroll_y != 0.0f)) {
+            /* Preserve the axes' unit when deriving the button and delta. */
+            ev.data.pointer.scroll_is_distance = !ev.data.pointer.notches;
             if (fabsf(ev.data.pointer.scroll_y) >= fabsf(ev.data.pointer.scroll_x)) {
                 ev.data.pointer.button = ev.data.pointer.scroll_y > 0.0f
                     ? (uint32_t)WUI_TK_POINTER_WHEEL_UP

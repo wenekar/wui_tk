@@ -22,8 +22,6 @@ extern "C" {
 #  define WUI_TK_VIEW_ZERO_ { 0 }
 #endif
 
-#define WUI_TK_DEFAULT_CELL_W 8
-#define WUI_TK_DEFAULT_CELL_H 16
 #define WUI_TK_DOUBLE_CLICK_FALLBACK_MS 400u
 /* Default hover delay in milliseconds before a retained widget tooltip appears. */
 #define WUI_TK_TOOLTIP_DELAY_MS 500u
@@ -377,9 +375,12 @@ typedef struct wui_tk_pointer_event {
     uint32_t kind;
     uint32_t button;
     uint32_t mods;
+    /* With no line count or delta, the axes report device-pixel distances
+     * unless notches is set. The surface derives a dominant-axis delta. */
     float scroll_x;
     float scroll_y;
     int32_t scroll_lines;
+    /* Fractional lines or notches, or device pixels when scroll_is_distance. */
     float scroll_delta;
     wui_tk_pointer_pen pen;
     uint8_t device;
@@ -387,7 +388,7 @@ typedef struct wui_tk_pointer_event {
     uint8_t clicks;
     /* True when a scroll event counts wheel notches rather than a distance. */
     bool notches;
-    uint8_t reserved[1];
+    bool scroll_is_distance;
 } wui_tk_pointer_event;
 
 static inline bool wui_tk_pointer_is_button_press(const wui_tk_pointer_event *p) {
@@ -1024,9 +1025,8 @@ WUI_TK_EXPORT void wui_tk_style_context_set_sheet(
 WUI_TK_EXPORT void wui_tk_style_context_set_overlay_sheet(
     wui_tk_style_context *context,
     const wui_tk_css_sheet *sheet);
-/* Stores the finite positive dpi_scale, cell_w, and cell_h values of scale in context and
- * clears a nonpositive or nonfinite font_size; increments the generation when the stored
- * scale changes. Accepts NULL context as a no-op. */
+/* Applies wui_tk_css_scale_set() and clears a nonpositive or nonfinite font_size.
+ * Increments the generation when the stored scale changes. Accepts NULL. */
 WUI_TK_EXPORT void wui_tk_style_context_set_scale(
     wui_tk_style_context *context,
     wui_tk_css_scale_ctx scale);
@@ -1097,34 +1097,63 @@ typedef enum wui_tk_widget_invalidation {
     WUI_TK_WIDGET_INVALIDATE_PAINT = 1 << 2
 } wui_tk_widget_invalidation;
 
-/* Callback table borrowed by a custom widget for its lifetime. Callbacks run on the UI
- * thread. Omit callbacks that use the toolkit defaults. */
+/* Logical size limits. A positive infinite maximum means unbounded. */
+typedef struct wui_tk_constraintsf {
+    wui_tk_vec2f min;
+    wui_tk_vec2f max;
+} wui_tk_constraintsf;
+
+/* Logical input borrowed during an event callback. pos is local for pointer
+ * and drag events. scroll carries fractional lines or wheel notches
+ * without display scaling. When scroll_is_distance is true, it carries a
+ * logical distance instead. raw points to the unmodified surface event. */
+typedef struct wui_tk_custom_event {
+    const wui_tk_ui_event *raw;
+    wui_tk_vec2f pos;
+    wui_tk_vec2f scroll;
+    bool scroll_is_distance;
+} wui_tk_custom_event;
+
+/* Drawing context borrowed during paint. Use pixels for exact device-pixel
+ * operations, including scene commands with the _px suffix. */
+typedef struct wui_tk_canvas {
+    wui_tk_rect2f bounds;
+    wui_tk_paint_context *pixels;
+} wui_tk_canvas;
+
+/* Callback table borrowed by a widget for its lifetime. Callbacks run on the
+ * UI thread. Geometry uses widget-local logical pixels. The toolkit converts
+ * between logical and device pixels at dispatch and snaps shared edges once.
+ * See wui_tk/custom.h for child layout, hit testing, and drawing helpers.
+ *
+ * Supply at most one callback per operation. A logical callback takes
+ * precedence over its _px variant. Omit both to use the toolkit default. */
 typedef struct wui_tk_widget_ops {
     /* Static type name used by the inspector. */
     const char *name;
     /* Updates model-derived state and children before CSS resolution and layout. */
     void (*prepare)(struct wui_tk_widget *widget);
-    /* Returns the preferred size within the given pixel constraints. The default
-     * measures visible, in-flow children as a stack. */
-    wui_tk_vec2i (*measure)(const struct wui_tk_widget *widget, wui_tk_constraints constraints);
-    /* Positions children inside bounds, which use surface pixel coordinates. The
-     * default places visible children as a stack and honors explicit placements. */
-    void (*layout)(struct wui_tk_widget *widget, wui_tk_rect2i bounds);
-    /* Returns true to consume an event. The event and its data are borrowed for the call. */
-    bool (*event)(struct wui_tk_widget *widget, const wui_tk_ui_event *event);
-    /* Reports whether pos hits the widget in surface coordinates. The default tests bounds. */
-    bool (*hit_test)(const struct wui_tk_widget *widget, wui_tk_vec2i pos);
+    /* Returns a preferred size. The toolkit clamps it to the constraints.
+     * The default measures visible, in-flow children as a stack. */
+    wui_tk_vec2f (*measure)(const struct wui_tk_widget *widget, wui_tk_constraintsf limits);
+    /* Positions children in local bounds. The default stacks visible children
+     * and honors explicit placements. */
+    void (*layout)(struct wui_tk_widget *widget, wui_tk_rect2f bounds);
+    /* Returns true to consume the event. The event and its data are borrowed for the call. */
+    bool (*event)(struct wui_tk_widget *widget, const wui_tk_custom_event *event);
+    /* Reports whether pos hits the widget. The default tests bounds. */
+    bool (*hit_test)(const struct wui_tk_widget *widget, wui_tk_vec2f pos);
     /* Updates time-dependent state. Returns the next absolute deadline in milliseconds on
      * the now_ms clock, or 0 when idle. Invalidate any state that changes the scene. */
     uint64_t (*tick)(struct wui_tk_widget *widget, uint64_t now_ms);
     /* Releases widget resources after its children are destroyed. The owner frees storage. */
     void (*destroy)(struct wui_tk_widget *widget);
-    /* Adds the widget's own paint commands in widget-local pixels after layout. */
-    void (*paint)(const struct wui_tk_widget *widget, wui_tk_paint_context *paint);
+    /* Records the widget's paint commands after layout. */
+    void (*paint)(const struct wui_tk_widget *widget, wui_tk_canvas *canvas);
     /* Refreshes style-dependent state after CSS resolution and before layout. */
     void (*style_changed)(struct wui_tk_widget *widget);
     void (*reveal)(struct wui_tk_widget *widget, struct wui_tk_widget *descendant);
-    wui_tk_cursor (*cursor)(const struct wui_tk_widget *widget, wui_tk_vec2i pos);
+    wui_tk_cursor (*cursor)(const struct wui_tk_widget *widget, wui_tk_vec2f pos);
     void (*debug_parts)(const struct wui_tk_widget *widget, struct wui_tk_debug_parts *out);
     bool (*accessibility)(const struct wui_tk_widget *widget, wui_tk_accessibility_node_spec *out);
     size_t (*accessibility_child_count)(const struct wui_tk_widget *widget);
@@ -1136,15 +1165,15 @@ typedef struct wui_tk_widget_ops {
     bool width_sensitive;
     /* Releases widget-specific interaction state when the widget becomes disabled. */
     void (*cancel_interaction)(struct wui_tk_widget *widget);
-    /* Returns the size in pixels of content that the widget paints itself, measured from
+    /* Returns the logical size of content that the widget paints itself, measured from
      * the top-left corner of its padding box, such as a timeline or a scrollback buffer.
      * wui_tk calls it during layout of a scroll container (computed overflow hidden, scroll,
      * or auto) and scrolls over the larger of this size and the children's extent. The
-     * widget reads wui_tk_widget_scroll_offset() in paint and paints the visible range
+     * widget reads wui_tk_custom_scroll_offset() in paint and paints the visible range
      * itself, because wui_tk translates only its children. Invalidate layout with
      * wui_tk_widget_invalidate_flags() when the returned size changes. */
-    wui_tk_vec2i (*content_size)(const struct wui_tk_widget *widget);
-    /* Returns the tooltip for the widget region under pos, in surface coordinates, or NULL
+    wui_tk_vec2f (*content_size)(const struct wui_tk_widget *widget);
+    /* Returns the tooltip for the widget region under pos, or NULL
      * or an empty string when that region has no tooltip, which passes the query on to the
      * ancestors. The surface calls the callback while the widget has no static tooltip
      * (wui_tk_widget_set_tooltip() or wui_tk_node_desc.tooltip) and the pointer rests on the
@@ -1157,7 +1186,19 @@ typedef struct wui_tk_widget_ops {
      * visible tooltip. A widget with this callback is a pointer hit target where
      * ops->hit_test reports a hit, or across its bounds without ops->hit_test. Do not modify
      * the widget tree inside the callback. */
-    const char *(*tooltip)(const struct wui_tk_widget *widget, wui_tk_vec2i pos);
+    const char *(*tooltip)(const struct wui_tk_widget *widget, wui_tk_vec2f pos);
+
+    /* Device-pixel callbacks. Layout bounds and input positions use surface
+     * coordinates. Painting uses a widget-local origin. The event is the
+     * unmodified surface event. All other callback contracts apply. */
+    wui_tk_vec2i (*measure_px)(const struct wui_tk_widget *widget, wui_tk_constraints limits);
+    void (*layout_px)(struct wui_tk_widget *widget, wui_tk_rect2i bounds);
+    void (*paint_px)(const struct wui_tk_widget *widget, wui_tk_paint_context *paint);
+    bool (*event_px)(struct wui_tk_widget *widget, const wui_tk_ui_event *event);
+    bool (*hit_test_px)(const struct wui_tk_widget *widget, wui_tk_vec2i pos);
+    wui_tk_cursor (*cursor_px)(const struct wui_tk_widget *widget, wui_tk_vec2i pos);
+    const char *(*tooltip_px)(const struct wui_tk_widget *widget, wui_tk_vec2i pos);
+    wui_tk_vec2i (*content_size_px)(const struct wui_tk_widget *widget);
 } wui_tk_widget_ops;
 
 typedef enum wui_tk_style_channel {
@@ -1195,6 +1236,7 @@ typedef struct wui_tk_widget_impl {
     bool modal;
     bool pointer_transparent;
     bool keeps_press_focus;
+    bool fixed_device_pixels;
     wui_tk_vec2i fixed_size;
     wui_tk_placement placement;
     struct wui_tk_surface *surface;
@@ -1248,7 +1290,7 @@ typedef struct wui_tk_widget {
     wui_tk_css_scale_ctx style_scale;
 } wui_tk_widget;
 
-/* Initializes caller-owned storage for a custom widget. The widget borrows ops and
+/* Initializes caller-owned storage for a widget. The widget borrows ops and
  * userdata until destruction. Call on the UI thread before attaching the widget. */
 WUI_TK_EXPORT void wui_tk_widget_init(
     struct wui_tk_widget *widget,
@@ -1257,6 +1299,20 @@ WUI_TK_EXPORT void wui_tk_widget_init(
 /* Destroys a widget and its descendants. Releases constructor-owned storage after active
  * dispatch completes. The caller releases storage passed to an init function. Accepts NULL. */
 WUI_TK_EXPORT void wui_tk_widget_destroy(struct wui_tk_widget *widget);
+
+/* A release record embedded in caller-owned widget storage. Set release before
+ * retirement. The toolkit manages next. The callback may free the enclosing object. */
+typedef struct wui_tk_retired_storage {
+    struct wui_tk_retired_storage *next;
+    void (*release)(struct wui_tk_retired_storage *storage);
+} wui_tk_retired_storage;
+
+/* Calls release after the outermost active widget dispatch or destruction on this UI
+ * thread, or immediately if idle. Destroy the widget first. Keep the record and storage
+ * alive and do not retire them again before release runs. No allocation is required.
+ * Does nothing for NULL storage or a NULL release callback. */
+WUI_TK_EXPORT void wui_tk_widget_storage_retire(wui_tk_retired_storage *storage);
+
 /* Returns the accessibility ID assigned to widget. Returns 0 for a NULL widget. */
 WUI_TK_EXPORT uint64_t wui_tk_widget_accessibility_id(const struct wui_tk_widget *widget);
 /* Allocates and returns a new nonzero accessibility ID from the process-wide counter. */
@@ -1336,9 +1392,13 @@ WUI_TK_EXPORT bool wui_tk_widget_is_destroyed(const struct wui_tk_widget *widget
 WUI_TK_EXPORT void wui_tk_widget_set_placement(struct wui_tk_widget *widget, wui_tk_placement placement);
 /* Returns the explicit placement of widget. Returns a zeroed placement for a NULL widget. */
 WUI_TK_EXPORT wui_tk_placement wui_tk_widget_placement(const struct wui_tk_widget *widget);
-/* Sets the fixed size of widget with each dimension clamped to at least 0 and invalidates
- * measurement when the size changes. Accepts NULL widget as a no-op. */
+/* Sets fixed dimensions in logical pixels. The widget resolves them at its current
+ * display scale during layout, even when set before attachment. A nonpositive
+ * dimension clears that axis. Accepts NULL widget as a no-op. */
 WUI_TK_EXPORT void wui_tk_widget_set_fixed_size(struct wui_tk_widget *widget, wui_tk_vec2i size);
+/* Sets fixed dimensions in device pixels without display scaling. Use for native
+ * geometry or measured pixel extents. Clears nonpositive axes. Accepts NULL. */
+WUI_TK_EXPORT void wui_tk_widget_set_fixed_size_px(struct wui_tk_widget *widget, wui_tk_vec2i size);
 /* Sets the modal flag of widget and resyncs the modal widget of its surface. Does nothing
  * for a NULL widget or when the flag is unchanged. */
 WUI_TK_EXPORT void wui_tk_widget_set_modal(struct wui_tk_widget *widget, bool modal);
@@ -1365,8 +1425,8 @@ WUI_TK_EXPORT bool wui_tk_widget_is_style_current(const struct wui_tk_widget *wi
  * delivery. Pass NULL for fn to clear only the generic handler. The toolkit borrows
  * userdata and accepts a NULL widget. */
 WUI_TK_EXPORT void wui_tk_widget_set_action_handler(struct wui_tk_widget *widget, wui_tk_action_fn fn, void *userdata);
-/* Registers fn and userdata as the direct event handler of widget, replacing any previous
- * handler. Pass NULL for fn to clear the handler. Does nothing for a NULL or destroyed
+/* Registers fn and userdata to receive raw surface events after the widget's own
+ * callback. Pass NULL for fn to clear the handler. Does nothing for a NULL or destroyed
  * widget. */
 WUI_TK_EXPORT void wui_tk_widget_set_event_handler(struct wui_tk_widget *widget, wui_tk_event_fn fn, void *userdata);
 /* Registers fn and userdata as the top-down key-capture callback of widget, replacing any
@@ -1815,11 +1875,11 @@ WUI_TK_EXPORT void wui_tk_surface_set_fonts(struct wui_tk_surface *surface, wui_
  * session attached. */
 WUI_TK_EXPORT wui_tk_font_session *wui_tk_surface_fonts(const struct wui_tk_surface *surface);
 /* Sets the scale context that resolves the CSS lengths and the default font size of the
- * widgets of surface, and restyles and measures the widgets again when the context changes. A
- * dpi_scale, cell_w, or cell_h that is not a positive finite number keeps the current
- * value. A font_size that is not a positive finite number selects
- * WUI_TK_CSS_DEFAULT_FONT_SIZE logical pixels at dpi_scale. Accepts NULL surface as a
- * no-op. */
+ * widgets of surface, and restyles and measures the widgets when it changes.
+ * Supply dpi_scale alone for 8x16 logical fallback cells, or set cell_w and
+ * cell_h to measured device-pixel dimensions. See wui_tk_css_scale_set().
+ * A nonpositive or nonfinite font_size selects WUI_TK_CSS_DEFAULT_FONT_SIZE
+ * logical pixels at dpi_scale. Accepts NULL. */
 WUI_TK_EXPORT void wui_tk_surface_set_scale(struct wui_tk_surface *surface, wui_tk_css_scale_ctx scale);
 /* Returns the scale context of surface, with the values of wui_tk_css_scale_default() for
  * values that are not positive; font_size is 0 when the default font size applies. Returns a

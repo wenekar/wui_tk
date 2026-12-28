@@ -659,8 +659,8 @@ static void probe_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint
 
 static const wui_tk_widget_ops PROBE_OPS = {
     .name = "probe",
-    .measure = probe_measure,
-    .paint = probe_paint,
+    .measure_px = probe_measure,
+    .paint_px = probe_paint,
 };
 
 static void font_epoch_change_invalidates_test(void) {

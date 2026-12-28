@@ -45,7 +45,7 @@ static bool probe_event(wui_tk_widget *widget, const wui_tk_ui_event *event);
 
 static const wui_tk_widget_ops PROBE_OPS = {
     .name = "drop-route-probe",
-    .event = probe_event,
+    .event_px = probe_event,
 };
 
 static bool probe_event(wui_tk_widget *widget, const wui_tk_ui_event *event)
@@ -481,9 +481,9 @@ static wui_tk_vec2i hanging_measure(
 
 static const wui_tk_widget_ops HANGING_OPS = {
     .name = "drop-route-hanging-modal",
-    .event = probe_event,
-    .measure = hanging_measure,
-    .layout = hanging_layout,
+    .event_px = probe_event,
+    .measure_px = hanging_measure,
+    .layout_px = hanging_layout,
 };
 
 /* A part of the modal sits outside the bounds of the modal. A drop on the

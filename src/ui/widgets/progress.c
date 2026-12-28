@@ -128,8 +128,8 @@ static bool progress_accessibility(
 
 static const wui_tk_widget_ops PROGRESS_OPS = {
     .name = "progress",
-    .measure = progress_measure,
-    .paint = progress_paint,
+    .measure_px = progress_measure,
+    .paint_px = progress_paint,
     .tick = progress_tick,
     .accessibility = progress_accessibility
 };

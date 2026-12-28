@@ -445,6 +445,7 @@ bool wui_tk_host_sdl3_translate_ui_event(
         case SDL_EVENT_MOUSE_WHEEL:
             out_event->kind = WUI_TK_EVENT_POINTER;
             out_event->data.pointer.kind = WUI_TK_POINTER_SCROLL;
+            out_event->data.pointer.notches = true;
             out_event->data.pointer.scroll_x = event->wheel.x;
             out_event->data.pointer.scroll_y = event->wheel.y;
             out_event->data.pointer.pos = wui_tk_vec2i_make(

@@ -35,7 +35,7 @@ static void paint_probe_widget(
 }
 
 static const wui_tk_widget_ops PAINT_OPS = {
-    .paint = paint_probe_widget,
+    .paint_px = paint_probe_widget,
 };
 
 static bool build_scene(wui_tk_widget *root, wui_tk_scene *scene) {
@@ -214,7 +214,7 @@ static void box_probe_paint(
 }
 
 static const wui_tk_widget_ops BOX_PROBE_OPS = {
-    .paint = box_probe_paint,
+    .paint_px = box_probe_paint,
 };
 
 static void paint_box_and_stroke_test(void) {

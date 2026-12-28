@@ -317,7 +317,10 @@ struct wui_tk_spinner {
 };
 
 typedef struct wui_tk_icon_state {
+    wui_tk_vec2i intrinsic_size;
     wui_tk_image_ref image;
+    wui_tk_icon_image_source_fn image_source;
+    void *image_userdata;
     char *label;
     int32_t action_id;
     bool pressed;

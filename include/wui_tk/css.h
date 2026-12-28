@@ -387,12 +387,15 @@ WUI_TK_EXPORT float wui_tk_flex_distribute_space(
     float remaining_space,
     size_t *scratch_indices);
 
-/* Returns default scale context (1.0 DPI scale, 8x16 cell fallback, default font size). */
+#define WUI_TK_DEFAULT_CELL_W 8
+#define WUI_TK_DEFAULT_CELL_H 16
+
+/* Returns the default scale context (1x, 8x16 cell fallback, default font size). */
 static inline wui_tk_css_scale_ctx wui_tk_css_scale_default(void) {
     wui_tk_css_scale_ctx ctx;
     ctx.dpi_scale = 1.0f;
-    ctx.cell_w = 8.0f;
-    ctx.cell_h = 16.0f;
+    ctx.cell_w = WUI_TK_DEFAULT_CELL_W;
+    ctx.cell_h = WUI_TK_DEFAULT_CELL_H;
     ctx.font_size = 0.0f;
     return ctx;
 }
@@ -423,18 +426,9 @@ static inline float wui_tk_css_dpi_scale(float dpi_scale) {
     return wui_tk_css_positive_or(dpi_scale, 1.0f);
 }
 
-/* Resolves px logical pixels to physical pixels at dpi_scale. */
-static inline int32_t wui_tk_px(float dpi_scale, int32_t px) {
-    float v = (float)px * wui_tk_css_dpi_scale(dpi_scale);
-    return (v > 0.0f && v < (float)INT32_MAX) ? (int32_t)lroundf(v) : px;
-}
-
-/* Resolves px logical pixels to physical pixels under ctx. */
-static inline int32_t wui_tk_ctx_px(const wui_tk_css_scale_ctx *ctx, int32_t px) {
-    return wui_tk_px(ctx ? ctx->dpi_scale : 0.0f, px);
-}
-
-/* Stores dpi_scale, cell_w, and cell_h in ctx when finite and strictly positive. */
+/* Stores a finite positive scale and device-pixel cell dimensions. Supplying a
+ * scale without a valid dimension selects the scaled default for that axis.
+ * Without a valid scale, only positive finite dimensions change. */
 static inline void wui_tk_css_scale_set(
     wui_tk_css_scale_ctx *ctx,
     float dpi_scale,
@@ -443,7 +437,11 @@ static inline void wui_tk_css_scale_set(
     if (!ctx) {
         return;
     }
-    if (isfinite(dpi_scale) && dpi_scale > 0.0f) ctx->dpi_scale = dpi_scale;
+    if (isfinite(dpi_scale) && dpi_scale > 0.0f) {
+        ctx->dpi_scale = dpi_scale;
+        cell_w = wui_tk_css_positive_or(cell_w, WUI_TK_DEFAULT_CELL_W * dpi_scale);
+        cell_h = wui_tk_css_positive_or(cell_h, WUI_TK_DEFAULT_CELL_H * dpi_scale);
+    }
     if (isfinite(cell_w) && cell_w > 0.0f) ctx->cell_w = cell_w;
     if (isfinite(cell_h) && cell_h > 0.0f) ctx->cell_h = cell_h;
 }
@@ -480,6 +478,21 @@ static inline int32_t wui_tk_css_float_to_int(float v, bool nonnegative) {
         return 0;
     }
     return v >= 2147483648.0f ? INT32_MAX : INT32_MIN;
+}
+
+/* Snaps a signed logical coordinate to a device pixel. Invalid scales select 1. */
+static inline int32_t wui_tk_snap_px(float scale, float logical) {
+    return wui_tk_css_float_to_int(logical * wui_tk_css_dpi_scale(scale), false);
+}
+
+/* Resolves an integer logical distance to device pixels. */
+static inline int32_t wui_tk_px(float dpi_scale, int32_t px) {
+    return wui_tk_snap_px(dpi_scale, (float)px);
+}
+
+/* Resolves px logical pixels to physical pixels under ctx. */
+static inline int32_t wui_tk_ctx_px(const wui_tk_css_scale_ctx *ctx, int32_t px) {
+    return wui_tk_px(ctx ? ctx->dpi_scale : 0.0f, px);
 }
 
 /* Resolves v to whole pixels with fallback when non-positive or overflowing. */

@@ -43,7 +43,7 @@ static bool probe_event(wui_tk_widget *widget, const wui_tk_ui_event *event);
 
 static const wui_tk_widget_ops PROBE_OPS = {
     .name = "key-route-probe",
-    .event = probe_event,
+    .event_px = probe_event,
 };
 
 /* A probe keeps the shortcut that it takes, so a test sees which widget the

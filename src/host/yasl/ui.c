@@ -28,6 +28,23 @@ static void update_ui_font(wui_tk_yasl_window *w)
     };
 }
 
+float wui_tk_yasl_ui_display_scale(
+    const wui_tk_yasl_window *w,
+    wui_tk_vec2i *viewport_px)
+{
+    if (wui_tk_yasl_window_surface(w)) {
+        if (viewport_px) {
+            *viewport_px = wui_tk_yasl_window_size(w);
+        }
+        return (float)wui_tk_yasl_window_scale(w);
+    }
+    const wui_tk_yasl_ui *ui = wui_tk_yasl_ui_of(w);
+    if (viewport_px) {
+        *viewport_px = ui ? wui_tk_surface_viewport(&ui->screen) : (wui_tk_vec2i){0};
+    }
+    return ui ? wui_tk_surface_scale(&ui->screen).dpi_scale : 1.0f;
+}
+
 wui_tk_css_scale_ctx wui_tk_yasl_ui_scale(const wui_tk_yasl_window *w)
 {
     const struct wui_tk_yasl_ui *ui = wui_tk_yasl_ui_of(w);
@@ -38,12 +55,10 @@ wui_tk_css_scale_ctx wui_tk_yasl_ui_scale(const wui_tk_yasl_window *w)
     wui_tk_font_session *fonts = wui_tk_yasl_host_fonts(host);
     wui_tk_grid_cell_metrics m = {0};
     bool ok = fonts != NULL && wui_tk_grid_get_cell_metrics(fonts, ui->ui_font, &m) == WUI_TK_OK;
-    wui_tk_css_scale_ctx scale = {
-        .dpi_scale = (float)wui_tk_yasl_window_scale(w),
-        .cell_w = ok && m.cell_w > 0 ? (float)m.cell_w : 8.0f,
-        .cell_h = ok && m.cell_h > 0 ? (float)m.cell_h : 16.0f,
-        .font_size = ok && m.pixel_size > 0 ? (float)m.pixel_size : 0.0f,
-    };
+    wui_tk_css_scale_ctx scale = wui_tk_css_scale_default();
+    wui_tk_css_scale_set(&scale, (float)wui_tk_yasl_window_scale(w),
+                         ok ? (float)m.cell_w : 0.0f, ok ? (float)m.cell_h : 0.0f);
+    if (ok && m.pixel_size > 0) scale.font_size = (float)m.pixel_size;
     return scale;
 }
 

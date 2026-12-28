@@ -261,7 +261,7 @@ static bool modal_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
     return false;
 }
 
-static const wui_tk_widget_ops MODAL_OPS = { .name = "test-modal", .event = modal_event };
+static const wui_tk_widget_ops MODAL_OPS = { .name = "test-modal", .event_px = modal_event };
 
 static void hide_trigger_test(trigger which) {
     fixture f;
@@ -555,7 +555,7 @@ static const char *timeline_tooltip(const wui_tk_widget *widget, wui_tk_vec2i po
     return t->buffer;
 }
 
-static const wui_tk_widget_ops TIMELINE_OPS = { .name = "test-timeline", .tooltip = timeline_tooltip };
+static const wui_tk_widget_ops TIMELINE_OPS = { .name = "test-timeline", .tooltip_px = timeline_tooltip };
 
 static void region_callback_test(void) {
     fixture f;
@@ -770,8 +770,8 @@ static const char *panel_tooltip(const wui_tk_widget *widget, wui_tk_vec2i pos) 
 
 static const wui_tk_widget_ops PANEL_OPS = {
     .name = "test-panel",
-    .event = modal_event,
-    .tooltip = panel_tooltip,
+    .event_px = modal_event,
+    .tooltip_px = panel_tooltip,
 };
 
 static void parent_modal_test(void) {

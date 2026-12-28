@@ -317,7 +317,7 @@ static bool consume_press_event(wui_tk_widget *widget, const wui_tk_ui_event *ev
 
 static const wui_tk_widget_ops KEEPER_OPS = {
     .name = "keeper",
-    .event = consume_press_event,
+    .event_px = consume_press_event,
 };
 
 static void timing_click_reset_guards_test(void) {

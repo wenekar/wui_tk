@@ -237,7 +237,7 @@ static bool is_layout_container(const wui_tk_widget *widget, bool is_root) {
     if (wui_tk_widget_is_box(widget)) {
         return true;
     }
-    return !widget->ops->layout && (!widget->ops->measure || is_root);
+    return !wui_tk_has_layout(widget) && (!wui_tk_has_measure(widget) || is_root);
 }
 
 static wui_tk_box_params node_params(const wui_tk_widget *widget, wui_tk_vec2i basis) {
@@ -276,7 +276,7 @@ static WUI_TK_LAYOUT_NOINLINE flex_axis axis_sizing_slow(
     bool placing) {
     const wui_tk_css_style *style = &widget->style;
     const wui_tk_css_scale_ctx *scale = &widget->style_scale;
-    int32_t fixed = axis == 0 ? widget->impl.fixed_size.x : widget->impl.fixed_size.y;
+    int32_t fixed = wui_tk_fixed_axis_px(widget, axis);
     wui_tk_css_value min_v = axis == 0 ? style->min_width : style->min_height;
     wui_tk_css_value max_v = axis == 0 ? style->max_width : style->max_height;
     wui_tk_css_value val = axis == 0 ? style->width : style->height;
@@ -338,7 +338,7 @@ static inline flex_axis axis_sizing(
     const wui_tk_css_style *style = &widget->style;
     if (WUI_TK_LAYOUT_LIKELY((style->has_flags &
                               (WUI_TK_CSS_HAS_FLEX_GROW | WUI_TK_CSS_HAS_FLEX_SHRINK)) == 0u)) {
-        int32_t fixed = axis == 0 ? widget->impl.fixed_size.x : widget->impl.fixed_size.y;
+        int32_t fixed = wui_tk_fixed_axis_px(widget, axis);
         uint32_t min_u = axis == 0 ? style->min_width.unit : style->min_height.unit;
         uint32_t max_u = axis == 0 ? style->max_width.unit : style->max_height.unit;
         if (WUI_TK_LAYOUT_LIKELY((min_u | max_u) == 0u)) {
@@ -753,8 +753,7 @@ static void content_box(const layout_node *node, float content[2], float inner[2
 /* Stores in extent the size that ops->content_size of widget reports (0 without the
    callback) plus the border of widget, so that the size compares with the border box. */
 static WUI_TK_LAYOUT_NOINLINE void virtual_extent(const wui_tk_widget *widget, float extent[2]) {
-    wui_tk_vec2i size = (widget->ops && widget->ops->content_size)
-        ? widget->ops->content_size(widget) : wui_tk_vec2i_make(0, 0);
+    wui_tk_vec2i size = wui_tk_custom_content_px(widget);
     wui_tk_insets2i border = wui_tk_css_border_insets(&widget->style, &widget->style_scale);
     extent[0] = (float)size.x + (float)(border.left + border.right);
     extent[1] = (float)size.y + (float)(border.top + border.bottom);
@@ -1399,8 +1398,8 @@ static bool measure_box_fast(
         }
         int32_t cw, ch;
         if (!c->first_child && !c->ops) {
-            cw = c->impl.fixed_size.x;
-            ch = c->impl.fixed_size.y;
+            cw = wui_tk_fixed_axis_px(c, 0);
+            ch = wui_tk_fixed_axis_px(c, 1);
             c->impl.invalidation &= (uint8_t)~WUI_TK_WIDGET_INVALIDATE_MEASURE;
             c->measured_size = wui_tk_vec2i_make(cw, ch);
         } else {
@@ -1491,8 +1490,8 @@ static bool place_box_fast(
             if (WUI_TK_LAYOUT_UNLIKELY(c->impl.scroll != NULL)) {
                 return false;
             }
-            cw = c->impl.fixed_size.x;
-            ch = c->impl.fixed_size.y;
+            cw = wui_tk_fixed_axis_px(c, 0);
+            ch = wui_tk_fixed_axis_px(c, 1);
             c->measured_size = wui_tk_vec2i_make(cw, ch);
             set_widget_bounds_int(c, child_x, child_y, cw, ch);
         } else {

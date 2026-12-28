@@ -289,7 +289,10 @@ static void paint_tree(const struct wui_tk_widget *widget, wui_tk_scene *scene) 
     if (defer_box_border) {
         (void)paint_box_fill(&paint, wui_tk_paint_bounds(&paint), &box_style, NULL);
     } else if (widget->ops && widget->ops->paint) {
-        widget->ops->paint(widget, &paint);
+        wui_tk_canvas canvas = { .bounds = wui_tk_custom_bounds(widget), .pixels = &paint };
+        widget->ops->paint(widget, &canvas);
+    } else if (widget->ops && widget->ops->paint_px) {
+        widget->ops->paint_px(widget, &paint);
     }
     wui_tk_rect2i clip_rect = wui_tk_widget_clip_rect(widget);
     if (clip) {

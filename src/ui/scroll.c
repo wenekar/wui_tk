@@ -181,7 +181,7 @@ static void shift_widget(wui_tk_widget *widget, wui_tk_vec2i delta, bool resync)
     /* A custom layout can keep surface coordinates in its own state, such as the caret
        rectangle that an input reports to the input method, so it runs again at the moved
        bounds. Its children already sit at their new positions, so placing them is free. */
-    if (resync && widget->ops && widget->ops->layout && !wui_tk_widget_is_box(widget) &&
+    if (resync && wui_tk_has_layout(widget) && !wui_tk_widget_is_box(widget) &&
         !widget->impl.destroyed) {
         wui_tk_scroll_custom_layout(widget, widget->bounds);
     }
@@ -253,8 +253,12 @@ void wui_tk_scroll_custom_layout(wui_tk_widget *widget, wui_tk_rect2i bounds) {
         shift_children(widget, st->applied, false);
         st->applied = wui_tk_vec2i_make(0, 0);
     }
-    if (widget->ops && widget->ops->layout) {
-        widget->ops->layout(widget, bounds);
+    if (wui_tk_has_layout(widget)) {
+        if (widget->ops->layout) {
+            widget->ops->layout(widget, wui_tk_custom_bounds(widget));
+        } else {
+            widget->ops->layout_px(widget, bounds);
+        }
         if (widget->impl.destroyed) {
             return;
         }
@@ -273,9 +277,7 @@ void wui_tk_scroll_custom_layout(wui_tk_widget *widget, wui_tk_rect2i bounds) {
                     wui_tk_vec2i_sub(wui_tk_rect2i_end(c->bounds), wui_tk_rect2i_pos(viewport)));
             }
         }
-        if (widget->ops && widget->ops->content_size) {
-            extent = wui_tk_vec2i_max(extent, widget->ops->content_size(widget));
-        }
+        extent = wui_tk_vec2i_max(extent, wui_tk_custom_content_px(widget));
     }
     wui_tk_vec2i offset = commit_offset(
         widget, axes, wui_tk_vec2i_sub(extent, wui_tk_rect2i_size(viewport)));
@@ -734,7 +736,7 @@ static float wheel_step(const wui_tk_widget *widget) {
     return WHEEL_LINE_HEIGHTS * (float)wui_tk_widget_line_height(widget);
 }
 
-static float wheel_lines(const wui_tk_pointer_event *pointer) {
+float wui_tk_wheel_delta(const wui_tk_pointer_event *pointer) {
     if (pointer->scroll_delta != 0.0f && isfinite(pointer->scroll_delta)) {
         return pointer->scroll_delta;
     }
@@ -765,14 +767,15 @@ bool wui_tk_scroll_wheel(
     int axis = (horizontal || shifted) ? 0 : 1;
     /* Positive deltas mean wheel up or wheel right; up scrolls toward the start of the
        content and right toward its end. */
-    float direction = wheel_lines(pointer) * (horizontal ? 1.0f : -1.0f);
+    float direction = wui_tk_wheel_delta(pointer) * (horizontal ? 1.0f : -1.0f);
     if (direction == 0.0f) {
         return false;
     }
     for (wui_tk_widget *w = start; w; w = w->parent) {
         if (!w->impl.destroyed && can_move(w, axis, direction)) {
             wui_tk_widget_scroll *st = w->impl.scroll;
-            float pixels = st->remainder[axis] + direction * wheel_step(w);
+            float step = pointer->scroll_is_distance ? 1.0f : wheel_step(w);
+            float pixels = st->remainder[axis] + direction * step;
             pixels = fminf(fmaxf(pixels, -WHEEL_PIXEL_LIMIT), WHEEL_PIXEL_LIMIT);
             int32_t delta = (int32_t)pixels;
             st->remainder[axis] = pixels - (float)delta;

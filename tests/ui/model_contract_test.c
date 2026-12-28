@@ -240,9 +240,9 @@ static bool key_probe_event(wui_tk_widget *widget, const wui_tk_ui_event *event)
     return true;
 }
 
-static const wui_tk_widget_ops PLAIN_KEYS_OPS = { .event = key_probe_event };
+static const wui_tk_widget_ops PLAIN_KEYS_OPS = { .event_px = key_probe_event };
 static const wui_tk_widget_ops RELEASE_KEYS_OPS = {
-    .event = key_probe_event,
+    .event_px = key_probe_event,
     .key_release = true,
 };
 
@@ -414,7 +414,7 @@ static void supplied_control_destroy(wui_tk_widget *widget) {
 
 static const wui_tk_widget_ops SUPPLIED_CONTROL_OPS = {
     .name = "supplied-control",
-    .event = supplied_control_event,
+    .event_px = supplied_control_event,
     .destroy = supplied_control_destroy,
 };
 
@@ -1521,7 +1521,7 @@ static bool focus_out_event(wui_tk_widget *widget, const wui_tk_ui_event *event)
 
 static const wui_tk_widget_ops FOCUS_OUT_OPS = {
     .name = "focus-out",
-    .event = focus_out_event,
+    .event_px = focus_out_event,
 };
 
 static void view_update_fails_when_a_handler_fills_a_container_test(void) {
@@ -1790,7 +1790,7 @@ static bool focus_out_hook_event(wui_tk_widget *widget, const wui_tk_ui_event *e
 
 static const wui_tk_widget_ops FOCUS_OUT_HOOK_OPS = {
     .name = "focus-out-hook",
-    .event = focus_out_hook_event,
+    .event_px = focus_out_hook_event,
 };
 
 static void free_victim_and_fill(struct focus_out_hook *hook) {

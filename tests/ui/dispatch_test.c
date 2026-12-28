@@ -110,7 +110,7 @@ static bool probe_capture(
 
 static const wui_tk_widget_ops PROBE_OPS = {
     .name = "probe",
-    .event = probe_event,
+    .event_px = probe_event,
 };
 
 static const wui_tk_widget_ops HANDLER_ONLY_OPS = {
@@ -412,7 +412,45 @@ static void ime_events_go_to_focused_widget_test(void) {
     wui_tk_widget_destroy(&root.widget);
 }
 
+typedef struct closing_widget {
+    wui_tk_widget widget;
+    wui_tk_retired_storage storage;
+    bool released;
+} closing_widget;
+
+static void release_storage(wui_tk_retired_storage *storage) {
+    closing_widget *owner = WUI_TK_CONTAINER_OF(storage, closing_widget, storage);
+    assert(wui_tk_widget_is_destroyed(&owner->widget));
+    assert(!owner->released);
+    owner->released = true;
+}
+
+static bool close_during_event(wui_tk_widget *widget, const wui_tk_ui_event *event, void *userdata) {
+    closing_widget *owner = userdata;
+    if (event->kind != WUI_TK_EVENT_TEXT) return false;
+    wui_tk_widget_destroy(widget);
+    wui_tk_widget_storage_retire(&owner->storage);
+    assert(!owner->released);
+    return true;
+}
+
+static void caller_storage_test(void) {
+    closing_widget owner = { .storage.release = release_storage };
+    wui_tk_widget_init(&owner.widget, NULL, NULL);
+    wui_tk_widget_set_event_handler(&owner.widget, close_during_event, &owner);
+    wui_tk_ui_event event = wui_tk_ui_event_text("x", 1u, 0u);
+    assert(wui_tk_widget_event(&owner.widget, &event));
+    assert(owner.released);
+
+    closing_widget idle = { .storage.release = release_storage };
+    wui_tk_widget_init(&idle.widget, NULL, NULL);
+    wui_tk_widget_destroy(&idle.widget);
+    wui_tk_widget_storage_retire(&idle.storage);
+    assert(idle.released);
+}
+
 int main(void) {
+    caller_storage_test();
     ime_events_go_to_focused_widget_test();
     default_focus_test();
     focus_beats_default_test();

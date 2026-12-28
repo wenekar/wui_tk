@@ -340,10 +340,11 @@ static void apply_widget_subtree(
 
     uint64_t generation = wui_tk_style_context_generation(context);
     wui_tk_css_scale_ctx target_scale = context ? context->scale : (wui_tk_css_scale_ctx){ 0 };
-    bool same_sheet = widget->impl.style_generation == generation;
-    bool same_scale = wui_tk_css_scale_eq(&widget->style_scale, &target_scale);
-    bool changed = parent_changed || !widget->impl.style_valid || !same_sheet;
-    if (!changed && same_scale &&
+    /* Independent style contexts can have the same generation at different scales. */
+    bool context_changed = widget->impl.style_generation != generation ||
+                           !wui_tk_css_scale_eq(&widget->style_scale, &target_scale);
+    bool changed = parent_changed || !widget->impl.style_valid || context_changed;
+    if (!changed &&
         (widget->impl.invalidation & WUI_TK_WIDGET_INVALIDATE_SUBTREE_STYLE) == 0u) {
         return;
     }
@@ -395,7 +396,7 @@ static void apply_widget_subtree(
         widget->impl.style_valid = true;
         widget->style_scale = target_scale;
 
-        bool style_changed = !same_sheet || !wui_tk_css_style_eq(&before, &widget->style);
+        bool style_changed = context_changed || !wui_tk_css_style_eq(&before, &widget->style);
         if (widget->impl.style_anim.valid) {
             wui_tk_widget_style_anim *a = &widget->impl.style_anim;
             float opacity = wui_tk_css_effective_opacity(&widget->style);
@@ -412,7 +413,7 @@ static void apply_widget_subtree(
             }
         }
         if (style_changed) {
-            bool layout = !same_sheet || !wui_tk_css_style_layout_eq(&before, &widget->style);
+            bool layout = context_changed || !wui_tk_css_style_layout_eq(&before, &widget->style);
             wui_tk_widget_invalidate_flags(
                 widget,
                 layout ? WUI_TK_WIDGET_INVALIDATE_MEASURE : WUI_TK_WIDGET_INVALIDATE_PAINT);
@@ -431,10 +432,8 @@ static void apply_widget_subtree(
             ((before.has_flags & WUI_TK_CSS_HAS_OPACITY) !=
              (widget->style.has_flags & WUI_TK_CSS_HAS_OPACITY)) ||
             fabsf(before.opacity - widget->style.opacity) >= 1e-6f;
-        child_parent_changed = !same_sheet || text_color_changed || opacity_changed ||
+        child_parent_changed = context_changed || text_color_changed || opacity_changed ||
                                !font_eq(&before, &widget->style);
-    } else if (!same_scale) {
-        widget->style_scale = target_scale;
     }
 
     if (!widget->first_child) {
