@@ -194,9 +194,8 @@ static bool poll_wake(struct wui_tk_pool *p, uint32_t seen, uint32_t *now) {
     uint64_t end = 0u;
     uint64_t idle = 0u;
     for (int i = 0;; i++) {
-        *now = atomic_load_explicit(&p->wake, memory_order_relaxed);
+        *now = atomic_load_explicit(&p->wake, memory_order_acquire);
         if (*now != seen) {
-            atomic_thread_fence(memory_order_acquire);
             return true;
         }
         cpu_relax();
@@ -214,9 +213,8 @@ static bool poll_wake(struct wui_tk_pool *p, uint32_t seen, uint32_t *now) {
 #else
     int64_t end = 0;
     for (int i = 0;; i++) {
-        *now = atomic_load_explicit(&p->wake, memory_order_relaxed);
+        *now = atomic_load_explicit(&p->wake, memory_order_acquire);
         if (*now != seen) {
-            atomic_thread_fence(memory_order_acquire);
             return true;
         }
         cpu_relax();
@@ -270,8 +268,7 @@ static void wake_main(struct wui_tk_pool *p) {
 
 static void wait_done(struct wui_tk_pool *p, int n) {
     for (int i = 0; i < WUI_TK_POOL_JOIN_SPINS; i++) {
-        if (atomic_load_explicit(&p->done, memory_order_relaxed) == n) {
-            atomic_thread_fence(memory_order_acquire);
+        if (atomic_load_explicit(&p->done, memory_order_acquire) == n) {
             return;
         }
         cpu_relax();
