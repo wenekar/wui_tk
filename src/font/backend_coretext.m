@@ -79,6 +79,44 @@ static void ct_read_table_metrics(CTFontRef ct_font, hb_face_t *hb_face, wui_tk_
     meta->cap_height_units = 0.0f;
 }
 
+/* CSS weights and their Core Text weight traits in [-1, 1], with the values of the
+ * NSFontWeight constants (ultralight -0.8 through black 0.62). */
+static const double k_ct_weights[][2] = {
+    { 0.0, -1.0 }, { 100.0, -0.8 }, { 200.0, -0.6 }, { 300.0, -0.4 }, { 400.0, 0.0 },
+    { 500.0, 0.23 }, { 600.0, 0.3 }, { 700.0, 0.4 }, { 800.0, 0.56 }, { 900.0, 0.62 },
+    { 1000.0, 0.7 }
+};
+
+/* Interpolates k_ct_weights from column `from` to the other column, clamping at both ends. */
+static double ct_map_weight(double w, int from) {
+    const size_t count = sizeof(k_ct_weights) / sizeof(k_ct_weights[0]);
+    const int to = 1 - from;
+    if (w <= k_ct_weights[0][from]) {
+        return k_ct_weights[0][to];
+    }
+    for (size_t i = 1u; i < count; i++) {
+        const double *lo = k_ct_weights[i - 1u];
+        const double *hi = k_ct_weights[i];
+        if (w <= hi[from]) {
+            return lo[to] + (w - lo[from]) / (hi[from] - lo[from]) * (hi[to] - lo[to]);
+        }
+    }
+    return k_ct_weights[count - 1u][to];
+}
+
+static uint32_t ct_font_css_weight(CTFontRef font) {
+    double trait = 0.0;
+    CFDictionaryRef traits = CTFontCopyTraits(font);
+    if (traits) {
+        CFNumberRef value = (CFNumberRef)CFDictionaryGetValue(traits, kCTFontWeightTrait);
+        if (value) {
+            CFNumberGetValue(value, kCFNumberDoubleType, &trait);
+        }
+        CFRelease(traits);
+    }
+    return (uint32_t)lround(ct_map_weight(trait, 1));
+}
+
 /* Cap height must match the FreeType derivation (backend_ft.c) so both
  * backends report identical metrics for the same font: measure the ink top of
  * 'H', fall back to OS/2 sCapHeight, then to 0.72x the hhea ascender.
@@ -207,6 +245,46 @@ static CTFontRef ct_font_from_data(const uint8_t *bytes, size_t len, uint32_t co
     return ct_font;
 }
 
+enum { WUI_TK_CT_MAX_AXES = 16 };
+
+/* Returns a copy of font at the named instance of face, or NULL when the instance does not
+ * exist or Core Text cannot apply it. */
+static CTFontRef ct_font_at_instance(CTFontRef font, hb_face_t *face, unsigned int instance) {
+    hb_ot_var_axis_info_t axes[WUI_TK_CT_MAX_AXES];
+    float coords[WUI_TK_CT_MAX_AXES];
+    unsigned int axis_count = WUI_TK_CT_MAX_AXES;
+    unsigned int coord_count = WUI_TK_CT_MAX_AXES;
+    if (instance >= hb_ot_var_get_named_instance_count(face)) {
+        return NULL;
+    }
+    hb_ot_var_get_axis_infos(face, 0u, &axis_count, axes);
+    hb_ot_var_named_instance_get_design_coords(face, instance, &coord_count, coords);
+    CFMutableDictionaryRef variation = CFDictionaryCreateMutable(
+        kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    for (unsigned int i = 0u; variation && i < axis_count && i < coord_count; i++) {
+        int64_t tag = (int64_t)axes[i].tag;
+        CFNumberRef key = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt64Type, &tag);
+        CFNumberRef value = CFNumberCreate(kCFAllocatorDefault, kCFNumberFloatType, &coords[i]);
+        if (key && value) {
+            CFDictionarySetValue(variation, key, value);
+        }
+        if (key) CFRelease(key);
+        if (value) CFRelease(value);
+    }
+    const void *keys[] = { kCTFontVariationAttribute };
+    const void *values[] = { variation };
+    CFDictionaryRef attrs = variation
+        ? CFDictionaryCreate(kCFAllocatorDefault, keys, values, 1, &kCFTypeDictionaryKeyCallBacks,
+                             &kCFTypeDictionaryValueCallBacks)
+        : NULL;
+    CTFontDescriptorRef desc = attrs ? CTFontDescriptorCreateWithAttributes(attrs) : NULL;
+    CTFontRef styled = desc ? CTFontCreateCopyWithAttributes(font, 0.0, NULL, desc) : NULL;
+    if (desc) CFRelease(desc);
+    if (attrs) CFRelease(attrs);
+    if (variation) CFRelease(variation);
+    return styled;
+}
+
 static void *ct_be_open_memory_face(wui_tk_font_system *sys, const uint8_t *bytes, size_t len,
                                     uint32_t face_index, wui_tk_font_source *out_meta) {
     (void)sys;
@@ -234,8 +312,22 @@ static void *ct_be_open_memory_face(wui_tk_font_system *sys, const uint8_t *byte
     }
     hb_font_set_scale(hb_font, WUI_TK_FONT_REF_SIZE_PX * 64, WUI_TK_FONT_REF_SIZE_PX * 64);
 
+    /* Core Text rasterizes and HarfBuzz shapes, so both take the same named instance. An
+     * instance that Core Text cannot open leaves both at the default one. */
+    uint32_t instance = face_index >> 16;
+    CTFontRef styled = instance != 0u ? ct_font_at_instance(ct_font, hb_face, instance - 1u) : NULL;
+    if (styled) {
+        CFRelease(ct_font);
+        ct_font = styled;
+        hb_font_set_var_named_instance(hb_font, instance - 1u);
+    }
+
     if (out_meta) {
         ct_read_table_metrics(ct_font, hb_face, out_meta);
+        if (styled) {
+            /* The OS/2 table describes the default instance only. */
+            out_meta->weight = ct_font_css_weight(ct_font);
+        }
         out_meta->family_hash = ct_family_hash(ct_font);
     }
 
@@ -573,8 +665,63 @@ static uint32_t ct_collection_index(const char *path, const char *ps_name) {
     return found;
 }
 
-/* Writes the file path and collection face index of a font descriptor. Returns false when
- * the font has no file URL, such as an unregistered memory font. */
+/* Returns 1 plus the index of the named instance nearest to the variation of desc in face
+ * collection_index of the font at path, or 0 when the default instance is at least as near.
+ * Axes that desc omits are at their defaults. The nearest instance is not always exact: Core
+ * Text gives the system UI font an optical size that none of its instances use. */
+static uint32_t ct_nearest_instance(CTFontDescriptorRef desc, const char *path,
+                                    uint32_t collection_index) {
+    CFDictionaryRef variation =
+        (CFDictionaryRef)CTFontDescriptorCopyAttribute(desc, kCTFontVariationAttribute);
+    if (!variation || CFDictionaryGetCount(variation) == 0) {
+        if (variation) CFRelease(variation);
+        return 0u;
+    }
+    hb_blob_t *blob = hb_blob_create_from_file(path);
+    hb_face_t *face = hb_face_create(blob, (unsigned int)collection_index);
+    hb_ot_var_axis_info_t axes[WUI_TK_CT_MAX_AXES];
+    unsigned int axis_count = WUI_TK_CT_MAX_AXES;
+    hb_ot_var_get_axis_infos(face, 0u, &axis_count, axes);
+    double want[WUI_TK_CT_MAX_AXES];
+    double best = 0.0;
+    for (unsigned int a = 0u; a < axis_count; a++) {
+        want[a] = (double)axes[a].default_value;
+        int64_t tag = (int64_t)axes[a].tag;
+        CFNumberRef key = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt64Type, &tag);
+        CFNumberRef value = key ? (CFNumberRef)CFDictionaryGetValue(variation, key) : NULL;
+        if (value) {
+            CFNumberGetValue(value, kCFNumberDoubleType, &want[a]);
+        }
+        if (key) CFRelease(key);
+        double range = (double)axes[a].max_value - (double)axes[a].min_value;
+        best += range > 0.0 ? fabs((double)axes[a].default_value - want[a]) / range : 0.0;
+    }
+    uint32_t found = 0u;
+    unsigned int instance_count = hb_ot_var_get_named_instance_count(face);
+    for (unsigned int i = 0u; i < instance_count && i < 0x7FFFu; i++) {
+        float coords[WUI_TK_CT_MAX_AXES];
+        unsigned int coord_count = WUI_TK_CT_MAX_AXES;
+        hb_ot_var_named_instance_get_design_coords(face, i, &coord_count, coords);
+        double distance = 0.0;
+        for (unsigned int a = 0u; a < axis_count && a < coord_count; a++) {
+            double range = (double)axes[a].max_value - (double)axes[a].min_value;
+            distance += range > 0.0 ? fabs((double)coords[a] - want[a]) / range : 0.0;
+        }
+        if (distance < best - 1e-6) {
+            best = distance;
+            found = (uint32_t)i + 1u;
+        }
+    }
+    hb_face_destroy(face);
+    hb_blob_destroy(blob);
+    CFRelease(variation);
+    return found;
+}
+
+/* Writes the file path and face index of a font descriptor. As in FreeType, bits 0-15 of the
+ * index select the collection face and bits 16-30 hold 1 plus the named instance of a variable
+ * font, or 0 for its default instance. Returns false when the font has no file URL, such as an
+ * unregistered memory font. */
 static bool ct_descriptor_path(CTFontDescriptorRef desc, char *out_path, size_t out_path_cap,
                                uint32_t *out_face_index) {
     CFURLRef url = (CFURLRef)CTFontDescriptorCopyAttribute(desc, kCTFontURLAttribute);
@@ -596,6 +743,7 @@ static bool ct_descriptor_path(CTFontDescriptorRef desc, char *out_path, size_t 
         }
         CFRelease(ps);
     }
+    *out_face_index |= ct_nearest_instance(desc, out_path, *out_face_index) << 16;
     return true;
 }
 
@@ -626,24 +774,6 @@ static bool ct_font_path_with_traits(CTFontRef font, uint32_t weight, bool itali
         CFRelease(styled);
     }
     return ok;
-}
-
-/* Converts a CSS weight to the Core Text weight trait scale [-1, 1] with the values of the
- * NSFontWeight constants (ultralight -0.8 through black 0.62). */
-static double ct_weight_trait_from_css(uint32_t css_weight) {
-    static const double k_map[][2] = {
-        { 0.0, -1.0 }, { 100.0, -0.8 }, { 200.0, -0.6 }, { 300.0, -0.4 }, { 400.0, 0.0 },
-        { 500.0, 0.23 }, { 600.0, 0.3 }, { 700.0, 0.4 }, { 800.0, 0.56 }, { 900.0, 0.62 },
-        { 1000.0, 0.7 }
-    };
-    double w = css_weight > 1000u ? 1000.0 : (double)css_weight;
-    for (size_t i = 1u; i < sizeof(k_map) / sizeof(k_map[0]); i++) {
-        if (w <= k_map[i][0]) {
-            double t = (w - k_map[i - 1u][0]) / (k_map[i][0] - k_map[i - 1u][0]);
-            return k_map[i - 1u][1] + t * (k_map[i][1] - k_map[i - 1u][1]);
-        }
-    }
-    return 0.7;
 }
 
 static const char *ct_generic_family(wui_tk_font_generic generic) {
@@ -726,7 +856,7 @@ static bool ct_be_find_family_font(wui_tk_font_system *sys, const char *family, 
      * the weight second wins, as in CSS font matching. A face of another family (a fuzzy
      * match) never wins. */
     uint64_t want = wui_tk_font_family_hash(name, strlen(name));
-    double target = ct_weight_trait_from_css(weight);
+    double target = ct_map_weight((double)weight, 0);
     CTFontDescriptorRef best = NULL;
     double best_score = 0.0;
     CFIndex count = CFArrayGetCount(matches);

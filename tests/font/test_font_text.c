@@ -1511,6 +1511,68 @@ static void test_run_cache_atlas_updates(void) {
     printf("test_font_text: run cache atlas updates OK\n");
 }
 
+/* Returns the advances of glyph 'W' at size_px from the shaper and from the rasterizer. */
+static void glyph_advances(wui_tk_font_system *sys, const wui_tk_font_source *src, float size_px,
+                           float *shaped, float *rastered) {
+    const uint32_t cp = (uint32_t)'W';
+    wui_tk_be_shaped_glyph glyph;
+    uint32_t count = 0u;
+    void *face = src->shared_face->be_face;
+    assert(sys->backend->shape_run(sys, face, &cp, 1u, 0u, false, &glyph, 1u, &count) && count == 1u);
+    float scale = size_px / (float)WUI_TK_FONT_REF_SIZE_PX;
+    *shaped = (float)glyph.x_advance_26 / 64.0f * scale;
+    wui_tk_raster_bitmap bm = {0};
+    assert(sys->backend->rasterize_glyph(sys, face, glyph.glyph_index, scale, scale, 1.0f, 0u, 0u, &bm));
+    *rastered = bm.advance_x_px;
+    wui_tk_raster_bitmap_destroy(&bm);
+}
+
+/* A session without attached faces draws each role with a system face of that role's style. */
+static void test_role_system_faces(void) {
+    static const char *const samples[] = { "iiii", "WWWW", "\xE6\xBC\xA2" };
+    /* A script that the monospace family lacks must not decide the face of later text, so
+     * each sample gets to be the first text of a session. */
+    for (size_t first = 0u; first < sizeof(samples) / sizeof(samples[0]); first++) {
+        wui_tk_font_session *s = NULL;
+        assert(wui_tk_font_new_session(&s) == WUI_TK_OK);
+        wui_tk_font_system *sys = wui_tk_font_shared_system(s);
+        assert(sys != NULL);
+        (void)desc_width(sys, NULL, WUI_TK_FONT_MONO, 0u, false, 20.0f, samples[first]);
+        (void)desc_width(sys, NULL, WUI_TK_FONT_MONO, 700u, false, 20.0f, samples[first]);
+        for (size_t i = 0u; i < 2u; i++) {
+            for (uint32_t weight = 400u; weight <= 700u; weight += 300u) {
+                assert(desc_width(sys, NULL, WUI_TK_FONT_MONO, weight, false, 20.0f, samples[i]) ==
+                       desc_width(sys, "monospace", WUI_TK_FONT_REGULAR, weight, false, 20.0f, samples[i]));
+            }
+        }
+        if (strcmp(sys->backend->name, "coretext") == 0) {
+            float narrow = desc_width(sys, NULL, WUI_TK_FONT_MONO, 0u, false, 20.0f, "iiii");
+            float wide = desc_width(sys, NULL, WUI_TK_FONT_MONO, 0u, false, 20.0f, "WWWW");
+            assert(narrow == wide);
+
+            /* The bold system UI font is a named instance in the file of the regular one. */
+            float regular = desc_width(sys, NULL, WUI_TK_FONT_REGULAR, 0u, false, 20.0f, "Heading");
+            float bold = desc_width(sys, NULL, WUI_TK_FONT_REGULAR, 700u, false, 20.0f, "Heading");
+            assert(bold > regular);
+            assert(bold == desc_width(sys, "system-ui", WUI_TK_FONT_REGULAR, 700u, false, 20.0f, "Heading"));
+            static const uint32_t roles[] = { WUI_TK_FONT_REGULAR, WUI_TK_FONT_BOLD };
+            float advance[2];
+            for (size_t i = 0u; i < 2u; i++) {
+                const wui_tk_font_source *src = &sys->sources[sys->roles[roles[i]].sys_indices[0] - 1u];
+                float rastered = 0.0f;
+                glyph_advances(sys, src, 64.0f, &advance[i], &rastered);
+                /* Core Text adds tracking to the system font. Two different instances would
+                 * differ by several times this tolerance. */
+                assert(fabsf(rastered - advance[i]) < 0.5f);
+                assert((src->weight >= 600u) == (i == 1u));
+            }
+            assert(advance[1] > advance[0]);
+        }
+        wui_tk_font_done_session(s);
+    }
+    printf("test_font_text: role system faces OK\n");
+}
+
 int main(void) {
     /* Keep libfontconfig mapped across subtests to avoid repeated dlopen/FcFini churn. */
     bool fc_retained = wui_tk_test_fc_retain();
@@ -1526,6 +1588,7 @@ int main(void) {
     test_caret_helpers_multibyte();
     test_attached_fixture_resolution();
     test_platform_family_resolution();
+    test_role_system_faces();
     test_lru_bound_and_recycling();
     face_pair fp;
     if (find_face_pair(&fp)) {

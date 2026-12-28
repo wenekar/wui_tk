@@ -1398,26 +1398,12 @@ static void font_clear_fallback_misses_locked(wui_tk_font_system *sys) {
     }
 }
 
-static uint32_t open_system_fallback_source_locked(wui_tk_font_system *sys, uint32_t role,
-                                                  uint32_t cp, uint32_t weight, bool italic) {
-    if ((sys->sys_flags & WUI_TK_FONT_SYS_DISABLE_SYSTEM_FONTS) != 0u) {
-        return 0u;
-    }
-    if (!sys->backend || !sys->backend->find_system_font || !sys->backend->open_memory_face) {
-        return 0u;
-    }
-    uint64_t miss_key = font_fallback_miss_key(cp, weight, italic);
-    if (*font_fallback_miss_slot(sys, miss_key) == miss_key) {
-        return 0u;
-    }
-
-    char path_buf[4096];
-    uint32_t face_index = 0u;
-    if (!sys->backend->find_system_font(sys, cp, weight, italic, path_buf, sizeof(path_buf), &face_index)) {
-        font_record_fallback_miss_locked(sys, miss_key, WUI_TK_ERR_NOT_FOUND);
-        return 0u;
-    }
-
+/* Opens a face that a platform lookup found and appends it to the system fallback faces of
+ * role. Returns its source index, or 0 on failure, recording a miss under miss_key when the
+ * face itself is unusable. */
+static uint32_t add_system_fallback_face_locked(wui_tk_font_system *sys, uint32_t role,
+                                                const char *path_buf, uint32_t face_index,
+                                                uint64_t miss_key) {
     wui_tk_font_blob *blob = NULL;
     wui_tk_status st = font_acquire_file_blob_locked(sys, path_buf, &blob);
     if (st != WUI_TK_OK) {
@@ -1461,6 +1447,52 @@ static uint32_t open_system_fallback_source_locked(wui_tk_font_system *sys, uint
     sys->source_count++;
     sys->shape_epoch++;
     return slot_idx;
+}
+
+static uint32_t open_system_fallback_source_locked(wui_tk_font_system *sys, uint32_t role,
+                                                  uint32_t cp, uint32_t weight, bool italic) {
+    if ((sys->sys_flags & WUI_TK_FONT_SYS_DISABLE_SYSTEM_FONTS) != 0u) {
+        return 0u;
+    }
+    if (!sys->backend || !sys->backend->find_system_font || !sys->backend->open_memory_face) {
+        return 0u;
+    }
+    uint64_t miss_key = font_fallback_miss_key(cp, weight, italic);
+    if (*font_fallback_miss_slot(sys, miss_key) == miss_key) {
+        return 0u;
+    }
+
+    char path_buf[4096];
+    uint32_t face_index = 0u;
+    if (!sys->backend->find_system_font(sys, cp, weight, italic, path_buf, sizeof(path_buf), &face_index)) {
+        font_record_fallback_miss_locked(sys, miss_key, WUI_TK_ERR_NOT_FOUND);
+        return 0u;
+    }
+    return add_system_fallback_face_locked(sys, role, path_buf, face_index, miss_key);
+}
+
+/* Makes the platform's monospace family the first system fallback face of a monospace role.
+ * find_system_font() receives only a code point and a style, so it returns the proportional
+ * system font for the text that most needs a fixed pitch. */
+static void open_monospace_fallback_source_locked(wui_tk_font_system *sys, uint32_t role,
+                                                  uint32_t weight) {
+    if ((sys->sys_flags & WUI_TK_FONT_SYS_DISABLE_SYSTEM_FONTS) != 0u ||
+        !sys->backend || !sys->backend->find_family_font || !sys->backend->open_memory_face) {
+        return;
+    }
+    /* UINT32_C(0x1FFFFF) fits the key but is not a code point, so no text records it. */
+    uint64_t miss_key = font_fallback_miss_key(UINT32_C(0x1FFFFF), weight, false);
+    if (*font_fallback_miss_slot(sys, miss_key) == miss_key) {
+        return;
+    }
+    char path_buf[4096];
+    uint32_t face_index = 0u;
+    if (!sys->backend->find_family_font(sys, "monospace", weight, false, path_buf, sizeof(path_buf),
+                                        &face_index)) {
+        font_record_fallback_miss_locked(sys, miss_key, WUI_TK_ERR_NOT_FOUND);
+        return;
+    }
+    (void)add_system_fallback_face_locked(sys, role, path_buf, face_index, miss_key);
 }
 
 static uint32_t check_chain_for_cp(const wui_tk_font_system *sys, uint32_t role, uint32_t cp,
@@ -1553,14 +1585,18 @@ uint32_t wui_tk_font_resolve_source_locked(wui_tk_font_system *sys, uint32_t rol
     /* System font fallback excludes Lucide PUA icons and whitespace/replacement chars. */
     if (!wui_tk_icon_is_pua(cp) && cp != (uint32_t)'\t' && cp != (uint32_t)'\n' &&
         cp != 0xFFFDu && sys->roles[role].system_fallback_enabled) {
-        found = check_chain_for_cp(sys, role, cp, true);
-        if (found != 0u) {
-            return found;
-        }
         uint32_t weight = sys->roles[role].system_fallback_weight > 0u
             ? sys->roles[role].system_fallback_weight
             : ((role == WUI_TK_FONT_BOLD || role == WUI_TK_FONT_MONO_BOLD ||
                 (style_flags & WUI_TK_GRID_BOLD) != 0u) ? 700u : 400u);
+        if ((role == WUI_TK_FONT_MONO || role == WUI_TK_FONT_MONO_BOLD) &&
+            sys->roles[role].sys_count == 0u) {
+            open_monospace_fallback_source_locked(sys, role, weight);
+        }
+        found = check_chain_for_cp(sys, role, cp, true);
+        if (found != 0u) {
+            return found;
+        }
         bool italic = (style_flags & WUI_TK_GRID_ITALIC) != 0u;
         found = open_system_fallback_source_locked(sys, role, cp, weight, italic);
         if (found != 0u) {

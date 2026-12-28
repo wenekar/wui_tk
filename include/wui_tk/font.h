@@ -138,9 +138,9 @@ typedef struct wui_tk_font_text_style {
      * or more selects WUI_TK_FONT_BOLD for WUI_TK_FONT_REGULAR and WUI_TK_FONT_MONO_BOLD for
      * WUI_TK_FONT_MONO. */
     wui_tk_font_role role;
-    /* CSS font weight in [0, 1000]; 0 selects 400. On macOS and Windows, a variable font of
-     * an installed family opens at its default instance, so weight does not change that
-     * font's advances (docs/font-api.md, "Variable fonts"). */
+    /* CSS font weight in [0, 1000]; 0 selects 400. On Windows, a variable font of an
+     * installed family opens at its default instance, so weight does not change that font's
+     * advances (docs/font-api.md, "Variable fonts"). */
     uint32_t weight;
     /* Selects italic faces of the listed families. A family without an italic face
      * measures with its upright face. */

@@ -127,6 +127,7 @@ wui_tk_font_system *wui_tk_font_shared_system(wui_tk_font_session *session) {
         (void)wui_tk_font_enable_system_fallback(session->role_system, WUI_TK_FONT_REGULAR, 400u);
         (void)wui_tk_font_enable_system_fallback(session->role_system, WUI_TK_FONT_BOLD, 700u);
         (void)wui_tk_font_enable_system_fallback(session->role_system, WUI_TK_FONT_MONO, 400u);
+        (void)wui_tk_font_enable_system_fallback(session->role_system, WUI_TK_FONT_MONO_BOLD, 700u);
         /* Resolve fallback faces lazily on first miss instead of spawning a boot scan thread;
          * keep shared_scan_finished wired for callers that opt in to wui_tk_font_start_system_scan(). */
         wui_tk_font_set_scan_wake(session->role_system, shared_scan_finished, session);
