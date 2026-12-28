@@ -116,6 +116,10 @@ struct wui_tk_yasl_ui {
      * dropped. */
     bool key_to_keymap;
     bool suspended;
+    /* True while wui_tk_surface_tick() runs as part of preparing the current
+     * frame, so widget invalidations for this frame do not schedule a redundant
+     * follow-up redraw. */
+    bool in_tick;
 };
 
 struct wui_tk_yasl_window {

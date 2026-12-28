@@ -118,6 +118,9 @@ static bool root_action(
 static void window_ui_request_frame(void *userdata)
 {
     wui_tk_yasl_window *w = userdata;
+    if (w && w->ui.in_tick) {
+        return;
+    }
     wui_tk_yasl_window_redraw(w);
 }
 

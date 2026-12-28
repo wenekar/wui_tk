@@ -25,12 +25,12 @@ void *wui_tk_yasl_gpu_attach(struct yasl_surface *s, void *device)
     }
     layer.device = (__bridge id<MTLDevice>)handles->metal_device;
     layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
-    /* Two drawables, not the default of three. With three, a window that
-     * draws at each refresh showed its frames one refresh later: about 8 ms
-     * more from a key press to the screen on a 120 Hz panel. Flood
-     * throughput was the same with two and with three. Two drawables also
-     * need one drawable less memory while the window draws. */
-    layer.maximumDrawableCount = 2;
+    /* Use triple buffering (Apple's default of three drawables). Under
+     * WindowServer compositing, one drawable is on screen and one is queued
+     * for the next refresh; forcing two drawables stalls [layer nextDrawable]
+     * on the main thread for 7-9 ms on every continuous animation frame at
+     * 100-120 Hz, exhausting the frame budget and dropping refreshes. */
+    layer.maximumDrawableCount = 3;
     return layer;
 }
 

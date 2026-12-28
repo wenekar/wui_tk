@@ -28,15 +28,24 @@
 #define WUI_TK_ATLAS_DROP_KEY_SLOTS 256u
 #define WUI_TK_FONT_GRID_SLOTS 4096u
 
-#define WUI_TK_WORD_CACHE_SETS 128u
+#define WUI_TK_WORD_CACHE_SETS 2048u
 #define WUI_TK_WORD_CACHE_WAYS 2u
 #define WUI_TK_WORD_CACHE_SLOTS (WUI_TK_WORD_CACHE_SETS * WUI_TK_WORD_CACHE_WAYS)
-#define WUI_TK_WORD_CACHE_KEY_POOL 4096u
-#define WUI_TK_WORD_CACHE_GLYPH_POOL 1200u
-#define WUI_TK_WORD_CACHE_MAX_KEY_LEN 64u
-#define WUI_TK_WORD_CACHE_MAX_CPS 32u
-#define WUI_TK_WORD_CACHE_MAX_GLYPHS 32u
-#define WUI_TK_WORD_CACHE_SEEN_SLOTS 256u
+#define WUI_TK_WORD_CACHE_KEY_POOL 65536u
+#define WUI_TK_WORD_CACHE_GLYPH_POOL 49152u
+#define WUI_TK_WORD_CACHE_MAX_KEY_LEN 128u
+#define WUI_TK_WORD_CACHE_MAX_CPS 96u
+#define WUI_TK_WORD_CACHE_MAX_GLYPHS 96u
+#define WUI_TK_WORD_CACHE_SEEN_SLOTS 4096u
+#define WUI_TK_FONT_FAMILY_FAST_SLOTS 4u
+
+WUI_TK_STATIC_ASSERT(WUI_TK_WORD_CACHE_KEY_POOL <= 65536u &&
+                     WUI_TK_WORD_CACHE_GLYPH_POOL <= 65536u,
+                     "word cache pool offsets must fit uint16_t");
+WUI_TK_STATIC_ASSERT(WUI_TK_WORD_CACHE_MAX_CPS <= 127u &&
+                     WUI_TK_WORD_CACHE_MAX_GLYPHS <= 255u &&
+                     WUI_TK_WORD_CACHE_MAX_KEY_LEN <= 255u,
+                     "word cache limits must fit compact slot fields");
 
 #define WUI_TK_FONT_DYN_CHAIN_MAX 16u
 #define WUI_TK_FONT_DYN_FACE_MAX 8u
@@ -282,11 +291,11 @@ typedef struct wui_tk_word_cache_glyph {
 WUI_TK_STATIC_ASSERT(sizeof(wui_tk_word_cache_glyph) == 10,
                      "wui_tk_word_cache_glyph must be 10 bytes");
 
-/* Single-allocation lazily allocated proportional word shaping cache (~20.4 KiB). */
+/* Single-allocation lazily allocated proportional word shaping cache. */
 typedef struct wui_tk_word_shape_cache {
     uint64_t shape_epoch;
-    uint16_t key_used;
-    uint16_t glyph_used;
+    uint32_t key_used;
+    uint32_t glyph_used;
     uint32_t hit_count;
     wui_tk_word_cache_slot slots[WUI_TK_WORD_CACHE_SLOTS];
     uint16_t seen_tag[WUI_TK_WORD_CACHE_SEEN_SLOTS];
@@ -294,6 +303,19 @@ typedef struct wui_tk_word_shape_cache {
     uint8_t key_pool[WUI_TK_WORD_CACHE_KEY_POOL];
     wui_tk_word_cache_glyph glyph_pool[WUI_TK_WORD_CACHE_GLYPH_POOL];
 } wui_tk_word_shape_cache;
+
+struct wui_tk_run_shape_cache;
+
+/* Fast lookup entry mapping a raw CSS family list + weight/slant to its live dyn chain. */
+typedef struct wui_tk_font_family_fast {
+    uint32_t chain;
+    uint32_t weight;
+    uint32_t fallback_role;
+    uint16_t raw_len;
+    bool italic;
+    bool valid;
+    char raw[WUI_TK_FONT_FAMILY_KEY_MAX];
+} wui_tk_font_family_fast;
 
 /* Shelf-packed R8 + lazy RGBA8 glyph atlas backing storage. */
 typedef struct wui_tk_atlas_storage {
@@ -407,6 +429,9 @@ struct wui_tk_font_system {
     _Atomic uint64_t fallback_epoch;
     bool has_missing_glyphs;
     struct wui_tk_word_shape_cache *word_cache;
+    struct wui_tk_run_shape_cache *run_cache;
+    wui_tk_font_family_fast family_fast[WUI_TK_FONT_FAMILY_FAST_SLOTS];
+    uint32_t family_fast_next;
 
     wui_tk_font_scan_wake_fn scan_wake_fn;
     void *scan_wake_user;

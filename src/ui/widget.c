@@ -1318,7 +1318,9 @@ uint64_t wui_tk_widget_tick(wui_tk_widget *widget, uint64_t now_ms) {
     return next;
 }
 
-#define UI_STYLE_ANIM_STEP_MS 16u
+/* Step at <= 4 ms so style transitions wake before the next refresh on
+ * high-refresh displays (100/120/144/240 Hz) instead of quantizing to 50/40 FPS. */
+#define UI_STYLE_ANIM_STEP_MS 4u
 
 static wui_tk_color style_channel(const wui_tk_css_style *style, wui_tk_style_channel ch) {
     switch (ch) {

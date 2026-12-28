@@ -1784,6 +1784,120 @@ static size_t font_family_key(wui_tk_str list, char *key, size_t key_cap, uint32
     return used;
 }
 
+#define WUI_TK_RUN_CACHE_SETS 2048u
+#define WUI_TK_RUN_CACHE_WAYS 2u
+#define WUI_TK_RUN_CACHE_SLOTS (WUI_TK_RUN_CACHE_SETS * WUI_TK_RUN_CACHE_WAYS)
+#define WUI_TK_RUN_CACHE_KEY_POOL 98304u
+#define WUI_TK_RUN_CACHE_GLYPH_POOL 49152u
+#define WUI_TK_RUN_CACHE_MAX_KEY_LEN 256u
+#define WUI_TK_RUN_CACHE_MAX_GLYPHS 256u
+
+typedef struct wui_tk_run_cache_slot {
+    uint64_t hash;
+    uint32_t key_off;
+    uint32_t glyph_off;
+    float size_px;
+    float wrap_width;
+    float line_height;
+    float icon_y_offset;
+    uint16_t key_len;
+    uint16_t glyph_count;
+    uint8_t chain;
+    uint8_t occupied;
+} wui_tk_run_cache_slot;
+
+typedef struct wui_tk_run_shape_cache {
+    uint64_t epoch;
+    uint64_t shape_epoch;
+    uint64_t rgba8_upload_serial;
+    uint32_t key_used;
+    uint32_t glyph_used;
+    wui_tk_run_cache_slot slots[WUI_TK_RUN_CACHE_SLOTS];
+    uint8_t lru_bits[WUI_TK_RUN_CACHE_SETS];
+    uint8_t key_pool[WUI_TK_RUN_CACHE_KEY_POOL];
+    wui_tk_font_run_glyph glyph_pool[WUI_TK_RUN_CACHE_GLYPH_POOL];
+} wui_tk_run_shape_cache;
+
+static inline uint32_t run_cache_f32_bits(float v) {
+    if (v == 0.0f) {
+        v = 0.0f;
+    }
+    uint32_t u = 0u;
+    memcpy(&u, &v, sizeof(u));
+    return u;
+}
+
+static uint64_t run_cache_hash(
+    uint32_t chain, float size_px, float wrap_width, float line_height,
+    float icon_y_offset, const uint8_t *bytes, uint32_t len) {
+    uint64_t h = WUI_TK_FNV1A64_BASIS;
+    h = wui_tk_hash64_step(h, chain);
+    h = wui_tk_hash64_step(h, run_cache_f32_bits(size_px));
+    h = wui_tk_hash64_step(h, run_cache_f32_bits(wrap_width));
+    h = wui_tk_hash64_step(h, run_cache_f32_bits(line_height));
+    h = wui_tk_hash64_step(h, run_cache_f32_bits(icon_y_offset));
+    for (uint32_t i = 0u; i < len; i++) {
+        h ^= (uint64_t)bytes[i];
+        h *= WUI_TK_FNV1A64_PRIME;
+    }
+    h ^= h >> 33;
+    h *= UINT64_C(0xFF51AFD7ED558CCD);
+    h ^= h >> 33;
+    return h;
+}
+
+static void run_cache_reset(
+    wui_tk_run_shape_cache *cache, uint64_t epoch, uint64_t shape_epoch,
+    uint64_t rgba8_upload_serial) {
+    cache->epoch = epoch;
+    cache->shape_epoch = shape_epoch;
+    cache->rgba8_upload_serial = rgba8_upload_serial;
+    cache->key_used = 0u;
+    cache->glyph_used = 0u;
+    memset(cache->slots, 0, sizeof(cache->slots));
+    memset(cache->lru_bits, 0, sizeof(cache->lru_bits));
+}
+
+static void run_cache_purge_chain(wui_tk_run_shape_cache *cache, uint32_t chain) {
+    if (!cache) {
+        return;
+    }
+    for (uint32_t i = 0u; i < WUI_TK_RUN_CACHE_SLOTS; i++) {
+        if (cache->slots[i].occupied && cache->slots[i].chain == (uint8_t)chain) {
+            cache->slots[i].occupied = 0u;
+            cache->slots[i].hash = 0u;
+        }
+    }
+}
+
+static void family_fast_purge_chain(wui_tk_font_system *sys, uint32_t chain) {
+    for (uint32_t i = 0u; i < WUI_TK_FONT_FAMILY_FAST_SLOTS; i++) {
+        if (sys->family_fast[i].valid && sys->family_fast[i].chain == chain) {
+            sys->family_fast[i].valid = false;
+        }
+    }
+}
+
+static void family_fast_record(
+    wui_tk_font_system *sys, wui_tk_str raw, uint32_t weight, bool italic,
+    uint32_t fallback_role, uint32_t chain) {
+    if (raw.len >= WUI_TK_FONT_FAMILY_KEY_MAX || (raw.len > 0u && !raw.data)) {
+        return;
+    }
+    uint32_t slot = sys->family_fast_next++ & (WUI_TK_FONT_FAMILY_FAST_SLOTS - 1u);
+    wui_tk_font_family_fast *e = &sys->family_fast[slot];
+    e->chain = chain;
+    e->weight = weight;
+    e->fallback_role = fallback_role;
+    e->raw_len = (uint16_t)raw.len;
+    e->italic = italic;
+    if (raw.len > 0u) {
+        memcpy(e->raw, raw.data, raw.len);
+    }
+    e->raw[raw.len] = '\0';
+    e->valid = true;
+}
+
 static void word_cache_purge_chain(wui_tk_word_shape_cache *cache, uint32_t chain) {
     if (!cache) {
         return;
@@ -1927,7 +2041,10 @@ static void font_dyn_chain_release_locked(wui_tk_font_system *sys, uint32_t dyn_
     if (!d->live) {
         return;
     }
-    word_cache_purge_chain(sys->word_cache, WUI_TK_FONT_ROLE_COUNT + dyn_index);
+    uint32_t chain_id = WUI_TK_FONT_ROLE_COUNT + dyn_index;
+    word_cache_purge_chain(sys->word_cache, chain_id);
+    run_cache_purge_chain(sys->run_cache, chain_id);
+    family_fast_purge_chain(sys, chain_id);
     for (uint32_t k = 0u; k < d->chain.source_count; k++) {
         font_dyn_source_unref_locked(sys, d->chain.source_indices[k]);
     }
@@ -2019,6 +2136,24 @@ static uint32_t font_chain_for_desc_locked(wui_tk_font_system *sys, const wui_tk
     bool italic = (desc->flags & WUI_TK_FONT_DESC_ITALIC) != 0u;
     uint32_t role = font_role_for_desc(desc, weight);
 
+    if (wui_tk_str_is_empty(desc->family_list) && !italic) {
+        return role;
+    }
+    if (sys->dyn_chains && desc->family_list.len < WUI_TK_FONT_FAMILY_KEY_MAX) {
+        for (uint32_t i = 0u; i < WUI_TK_FONT_FAMILY_FAST_SLOTS; i++) {
+            const wui_tk_font_family_fast *e = &sys->family_fast[i];
+            if (e->valid && e->weight == weight && e->italic == italic &&
+                e->fallback_role == role && e->raw_len == (uint16_t)desc->family_list.len &&
+                (e->raw_len == 0u || memcmp(e->raw, desc->family_list.data, e->raw_len) == 0)) {
+                wui_tk_font_dyn_chain *d = &sys->dyn_chains[e->chain - WUI_TK_FONT_ROLE_COUNT];
+                if (d->live) {
+                    d->last_use = ++sys->dyn_clock;
+                    return e->chain;
+                }
+            }
+        }
+    }
+
     char key[WUI_TK_FONT_FAMILY_KEY_MAX];
     uint32_t entries = 0u;
     size_t key_len = font_family_key(desc->family_list, key, sizeof(key), &entries);
@@ -2041,7 +2176,9 @@ static uint32_t font_chain_for_desc_locked(wui_tk_font_system *sys, const wui_tk
                 d->weight == weight && d->italic == italic && d->fallback_role == role &&
                 memcmp(d->key, key, key_len) == 0) {
                 d->last_use = ++sys->dyn_clock;
-                return WUI_TK_FONT_ROLE_COUNT + i;
+                uint32_t chain = WUI_TK_FONT_ROLE_COUNT + i;
+                family_fast_record(sys, desc->family_list, weight, italic, role, chain);
+                return chain;
             }
         }
     } else {
@@ -2075,7 +2212,9 @@ static uint32_t font_chain_for_desc_locked(wui_tk_font_system *sys, const wui_tk
     d->last_use = ++sys->dyn_clock;
     d->live = true;
     font_dyn_chain_resolve_locked(sys, d, desc->family_list, entries);
-    return WUI_TK_FONT_ROLE_COUNT + victim;
+    uint32_t chain = WUI_TK_FONT_ROLE_COUNT + victim;
+    family_fast_record(sys, desc->family_list, weight, italic, role, chain);
+    return chain;
 }
 
 /* Returns the device pixel ratio that the measurement functions use for desc: its own ratio
@@ -2199,6 +2338,8 @@ void wui_tk_font_system_destroy(wui_tk_font_system *sys) {
     free(sys->scratch_run);
     free(sys->word_cache);
     sys->word_cache = NULL;
+    free(sys->run_cache);
+    sys->run_cache = NULL;
     wui_tk_raster_bitmap_destroy(&sys->scratch_bm);
     wui_tk_atlas_destroy(&sys->atlas);
 
@@ -3000,13 +3141,13 @@ static bool shape_word_range_locked(
             } else {
                 way = (uint32_t)(cache->lru_bits[set_idx] & 1u);
             }
-            uint16_t key_off = cache->key_used;
-            uint16_t glyph_off = cache->glyph_used;
+            uint16_t key_off = (uint16_t)cache->key_used;
+            uint16_t glyph_off = (uint16_t)cache->glyph_used;
             memcpy(cache->key_pool + key_off, word_bytes, key_len);
             memcpy(cache->glyph_pool + glyph_off, stage,
                    (size_t)tmp_count * sizeof(wui_tk_word_cache_glyph));
-            cache->key_used = (uint16_t)(key_off + key_len);
-            cache->glyph_used = (uint16_t)(glyph_off + tmp_count);
+            cache->key_used = (uint32_t)key_off + key_len;
+            cache->glyph_used = (uint32_t)glyph_off + tmp_count;
 
             wui_tk_word_cache_slot *sl = &cache->slots[slot_base + way];
             sl->hash = hash;
@@ -3680,6 +3821,31 @@ wui_tk_status wui_tk_font_shape_text_run_arena(
     return st;
 }
 
+static void font_fill_run_layout_atlas_locked(
+    const wui_tk_font_system *sys,
+    wui_tk_font_session *session,
+    wui_tk_font_text_run_layout *alayout) {
+    wui_tk_glyph_atlas *a = &alayout->atlas;
+    a->r8_pixels = sys->atlas.r8_pixels;
+    a->rgba8_pixels = sys->atlas.rgba8_pixels;
+    a->width = sys->atlas.width;
+    a->height = sys->atlas.height;
+    a->r8_stride = sys->atlas.width;
+    a->rgba8_stride = sys->atlas.rgba8_pixels ? sys->atlas.width * 4u : 0u;
+    a->upload_serial = sys->atlas.upload_serial;
+    a->dirty_base_serial = sys->atlas.dirty_base_serial;
+    a->dirty_rect = sys->atlas.dirty_rect;
+    a->dirty_flags = sys->atlas.dirty_flags;
+    a->rgba8_upload_serial = sys->atlas.rgba8_upload_serial;
+    a->rgba8_dirty_base_serial = sys->atlas.rgba8_dirty_base_serial;
+    a->rgba8_dirty_rect = sys->atlas.rgba8_dirty_rect;
+    a->rgba8_dirty_flags = sys->atlas.rgba8_dirty_flags;
+    (void)wui_tk_font_get_epoch(session, &alayout->epoch);
+    /* Sessions have separate atlases whose rectangles hold different bitmaps at equal epochs,
+     * so the key carries the process-unique session ID. */
+    alayout->cache_key = (session->id << 32) ^ alayout->epoch;
+}
+
 wui_tk_status wui_tk_font_shape_text_run_px(
     wui_tk_font_session *session,
     const wui_tk_font_text_run_desc *desc,
@@ -3701,12 +3867,67 @@ wui_tk_status wui_tk_font_shape_text_run_px(
     const float dpr = sys->dpr;
     const font_run_params rp = font_run_params_of(sys, desc);
     const uint32_t chain = font_chain_for_desc_locked(sys, &rp.desc);
+
+    const bool full_before = sys->atlas.overflowed;
+    const bool run_cacheable = !full_before && utf8.len > 0u &&
+                               utf8.len <= WUI_TK_RUN_CACHE_MAX_KEY_LEN &&
+                               chain < WUI_TK_FONT_CHAIN_COUNT;
+    wui_tk_run_shape_cache *rcache = NULL;
+    uint64_t rhash = 0u;
+    uint32_t rset = 0u;
+    uint32_t rbase = 0u;
+    if (run_cacheable) {
+        rcache = sys->run_cache;
+        if (!rcache) {
+            rcache = (wui_tk_run_shape_cache *)calloc(1u, sizeof(*rcache));
+            if (rcache) {
+                rcache->epoch = sys->epoch;
+                rcache->shape_epoch = sys->shape_epoch;
+                rcache->rgba8_upload_serial = sys->atlas.rgba8_upload_serial;
+                sys->run_cache = rcache;
+            }
+        }
+        if (rcache) {
+            if (rcache->epoch != sys->epoch || rcache->shape_epoch != sys->shape_epoch ||
+                rcache->rgba8_upload_serial != sys->atlas.rgba8_upload_serial) {
+                run_cache_reset(rcache, sys->epoch, sys->shape_epoch,
+                                sys->atlas.rgba8_upload_serial);
+            }
+            rhash = run_cache_hash(chain, rp.desc.size_px, rp.wrap_width, rp.line_height,
+                                   rp.icon_y_offset, (const uint8_t *)utf8.data,
+                                   (uint32_t)utf8.len);
+            rset = (uint32_t)(rhash & (WUI_TK_RUN_CACHE_SETS - 1u));
+            rbase = rset * WUI_TK_RUN_CACHE_WAYS;
+            for (uint32_t way = 0u; way < WUI_TK_RUN_CACHE_WAYS; way++) {
+                const wui_tk_run_cache_slot *sl = &rcache->slots[rbase + way];
+                if (sl->occupied &&
+                    sl->hash == rhash &&
+                    sl->chain == (uint8_t)chain &&
+                    sl->key_len == (uint16_t)utf8.len &&
+                    sl->size_px == rp.desc.size_px &&
+                    sl->wrap_width == rp.wrap_width &&
+                    sl->line_height == rp.line_height &&
+                    sl->icon_y_offset == rp.icon_y_offset &&
+                    memcmp(rcache->key_pool + sl->key_off, utf8.data, utf8.len) == 0) {
+                    rcache->lru_bits[rset] = (uint8_t)(way ^ 1u);
+                    alayout->glyphs = sl->glyph_count > 0u
+                        ? (rcache->glyph_pool + sl->glyph_off)
+                        : NULL;
+                    alayout->glyph_count = sl->glyph_count;
+                    alayout->dropped_count = 0u;
+                    font_fill_run_layout_atlas_locked(sys, session, alayout);
+                    wui_tk_font_mutex_unlock(&sys->mutex);
+                    return WUI_TK_OK;
+                }
+            }
+        }
+    }
+
     uint32_t count = 0u;
     /* Only a run whose own glyphs filled the atlas reclaims it, at most once per frame: an
      * atlas that was already full stays full until the next frame starts, and a second reclaim
      * in one frame would evict the glyphs of the earlier runs, which they need again in the
      * next frame (wui_tk_font_atlas_begin_frame()). */
-    const bool full_before = sys->atlas.overflowed;
     wui_tk_status st = font_layout_lh_locked(sys, chain, rp.desc.size_px, dpr,
                                              wui_tk_vec2f_make(0.0f, 0.0f), utf8, rp.wrap_width,
                                              rp.line_height, rp.icon_y_offset,
@@ -3733,8 +3954,12 @@ wui_tk_status wui_tk_font_shape_text_run_px(
     const bool has_rgba8 = sys->atlas.rgba8_pixels != NULL;
     uint32_t n = 0u;
     uint32_t dropped = 0u;
+    bool had_missing_or_fallback = false;
     for (uint32_t i = 0u; i < count; i++) {
         const wui_tk_shaped_glyph *g = &sys->scratch_glyphs[i];
+        if ((g->flags & (WUI_TK_GLYPH_MISSING | WUI_TK_GLYPH_FALLBACK_5X7)) != 0u) {
+            had_missing_or_fallback = true;
+        }
         if ((g->flags & WUI_TK_GLYPH_DROPPED) != 0u) {
             dropped++;
             continue;
@@ -3756,28 +3981,55 @@ wui_tk_status wui_tk_font_shape_text_run_px(
             .flags = kind,
         };
     }
+
+    if (rcache && dropped == 0u && !sys->atlas.overflowed && !had_missing_or_fallback &&
+        n <= WUI_TK_RUN_CACHE_MAX_GLYPHS) {
+        if (rcache->epoch != sys->epoch || rcache->shape_epoch != sys->shape_epoch ||
+            rcache->rgba8_upload_serial != sys->atlas.rgba8_upload_serial) {
+            run_cache_reset(rcache, sys->epoch, sys->shape_epoch,
+                            sys->atlas.rgba8_upload_serial);
+        }
+        if (rcache->key_used + (uint32_t)utf8.len > WUI_TK_RUN_CACHE_KEY_POOL ||
+            rcache->glyph_used + n > WUI_TK_RUN_CACHE_GLYPH_POOL) {
+            run_cache_reset(rcache, sys->epoch, sys->shape_epoch,
+                            sys->atlas.rgba8_upload_serial);
+        }
+        uint32_t way = 0u;
+        if (!rcache->slots[rbase].occupied) {
+            way = 0u;
+        } else if (!rcache->slots[rbase + 1u].occupied) {
+            way = 1u;
+        } else {
+            way = (uint32_t)(rcache->lru_bits[rset] & 1u);
+        }
+        uint32_t key_off = rcache->key_used;
+        uint32_t glyph_off = rcache->glyph_used;
+        memcpy(rcache->key_pool + key_off, utf8.data, utf8.len);
+        if (n > 0u) {
+            memcpy(rcache->glyph_pool + glyph_off, sys->scratch_run,
+                   (size_t)n * sizeof(wui_tk_font_run_glyph));
+        }
+        rcache->key_used = key_off + (uint32_t)utf8.len;
+        rcache->glyph_used = glyph_off + n;
+        wui_tk_run_cache_slot *sl = &rcache->slots[rbase + way];
+        sl->hash = rhash;
+        sl->key_off = key_off;
+        sl->glyph_off = glyph_off;
+        sl->size_px = rp.desc.size_px;
+        sl->wrap_width = rp.wrap_width;
+        sl->line_height = rp.line_height;
+        sl->icon_y_offset = rp.icon_y_offset;
+        sl->key_len = (uint16_t)utf8.len;
+        sl->glyph_count = (uint16_t)n;
+        sl->chain = (uint8_t)chain;
+        sl->occupied = 1u;
+        rcache->lru_bits[rset] = (uint8_t)(way ^ 1u);
+    }
+
     alayout->glyphs = sys->scratch_run;
     alayout->glyph_count = n;
     alayout->dropped_count = dropped;
-    wui_tk_glyph_atlas *a = &alayout->atlas;
-    a->r8_pixels = sys->atlas.r8_pixels;
-    a->rgba8_pixels = sys->atlas.rgba8_pixels;
-    a->width = sys->atlas.width;
-    a->height = sys->atlas.height;
-    a->r8_stride = sys->atlas.width;
-    a->rgba8_stride = sys->atlas.rgba8_pixels ? sys->atlas.width * 4u : 0u;
-    a->upload_serial = sys->atlas.upload_serial;
-    a->dirty_base_serial = sys->atlas.dirty_base_serial;
-    a->dirty_rect = sys->atlas.dirty_rect;
-    a->dirty_flags = sys->atlas.dirty_flags;
-    a->rgba8_upload_serial = sys->atlas.rgba8_upload_serial;
-    a->rgba8_dirty_base_serial = sys->atlas.rgba8_dirty_base_serial;
-    a->rgba8_dirty_rect = sys->atlas.rgba8_dirty_rect;
-    a->rgba8_dirty_flags = sys->atlas.rgba8_dirty_flags;
-    (void)wui_tk_font_get_epoch(session, &alayout->epoch);
-    /* Sessions have separate atlases whose rectangles hold different bitmaps at equal epochs,
-     * so the key carries the process-unique session ID. */
-    alayout->cache_key = (session->id << 32) ^ alayout->epoch;
+    font_fill_run_layout_atlas_locked(sys, session, alayout);
     wui_tk_font_mutex_unlock(&sys->mutex);
     return WUI_TK_OK;
 }

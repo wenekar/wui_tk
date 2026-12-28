@@ -1719,6 +1719,54 @@ static bool emit_sliced_shape(
     return true;
 }
 
+static bool emit_sliced_rounded_stroke(
+    struct wui_tk_gpu_build *b, wui_tk_rect2i box, wui_tk_rect2i visible,
+    wui_tk_rect2i canvas, const float color[4], int radius, int stroke) {
+    if (radius <= 0 || stroke <= 0 || (int64_t)visible.width * visible.height < 1024) {
+        return false;
+    }
+    int m = wui_tk_max_i32(radius, stroke);
+    if (box.width <= 2 * m || box.height <= 2 * m) {
+        return false;
+    }
+    wui_tk_vec2i end = wui_tk_rect2i_end(box);
+    int inner_x = wui_tk_sat_i32((int64_t)box.x + m);
+    int inner_y = wui_tk_sat_i32((int64_t)box.y + m);
+    int inner_w = (end.x - m) - inner_x;
+    int inner_h = (end.y - m) - inner_y;
+    if (inner_w <= 0 || inner_h <= 0) {
+        return false;
+    }
+    /* Four solid straight border strips between the corner quadrants. */
+    wui_tk_rect2i edges[] = {
+        { inner_x,        box.y,          inner_w, stroke  },
+        { inner_x,        end.y - stroke, inner_w, stroke  },
+        { box.x,          inner_y,        stroke,  inner_h },
+        { end.x - stroke, inner_y,        stroke,  inner_h },
+    };
+    for (size_t i = 0; i < sizeof(edges) / sizeof(edges[0]); i++) {
+        wui_tk_rect2i r = wui_tk_rect2i_intersect(edges[i], visible);
+        if (!wui_tk_rect2i_is_empty(r)) {
+            emit_solid(b, r, color, WUI_TK_GPU_BLEND_PREMUL, canvas);
+        }
+    }
+    /* Four m x m corner quadrants evaluated by the exact rounded-stroke shader. */
+    wui_tk_rect2i corners[] = {
+        { box.x,     box.y,     m, m },
+        { end.x - m, box.y,     m, m },
+        { box.x,     end.y - m, m, m },
+        { end.x - m, end.y - m, m, m },
+    };
+    for (size_t i = 0; i < sizeof(corners) / sizeof(corners[0]); i++) {
+        wui_tk_rect2i sc = wui_tk_rect2i_intersect(corners[i], visible);
+        if (!wui_tk_rect2i_is_empty(sc)) {
+            emit_shape(b, sc, box, color, (float)radius,
+                       WUI_TK_GPU_SHAPE_ROUNDED, (uint32_t)stroke);
+        }
+    }
+    return true;
+}
+
 static int image_slot(struct wui_tk_gpu_build *b, const wui_tk_image_ref *image) {
     struct wui_tk_gpu_image_slot *victim = NULL;
     for (int i = 0; i < b->n_images; i++) {
@@ -2652,8 +2700,12 @@ static bool build_scene(
                 }
                 float c[4];
                 gpu_color_lut(color, 1.0f, c);
-                if (stroke > 0 || !b->cache_shape_masks ||
-                    !emit_sliced_shape(b, op->bounds_px, visible, canvas_rect, c, radius, 0)) {
+                bool sliced = stroke > 0
+                    ? emit_sliced_rounded_stroke(
+                          b, op->bounds_px, visible, canvas_rect, c, radius, stroke)
+                    : (b->cache_shape_masks &&
+                       emit_sliced_shape(b, op->bounds_px, visible, canvas_rect, c, radius, 0));
+                if (!sliced) {
                     wui_tk_rect2i eff_clip = wui_tk_rect2i_intersect(clip, canvas_rect);
                     wui_tk_rect2i scissor = choose_scissor(b, op->bounds_px, eff_clip, canvas_rect);
                     emit_shape(b, scissor, op->bounds_px, c, (float)radius,
