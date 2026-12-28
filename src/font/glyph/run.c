@@ -806,10 +806,49 @@ shape_segment_slow(wui_tk_font_instance *fi, const wui_tk_font_layout *l,
 
     uint8_t *roles = NULL;
     if (!l->opaque) {
+        const uint32_t *ascii = l->ascii;
+        /* Single-pass pure-ASCII bypass: skip segment scratch writes, island
+         * splitting, and reach-closure walks when no code point in the maximal
+         * shaping span triggers GSUB/GPOS, pairs, or a 2-link chain. */
+        int pstart = hit > l->reach_back ? hit - l->reach_back : 0;
+        bool need_shape = false;
+        bool chain = false;
+        uint32_t prev_c = 0u;
+        int pi = pstart;
+        for (; pi < count; pi++) {
+            uint32_t cp = cps[pi];
+            if (cp >= 128u) {
+                need_shape = true;
+                break;
+            }
+            uint32_t c = ascii[cp] & WUI_TK_LAYOUT_CP_MASK;
+            if ((l->trigger[c >> 6] >> (c & 63u)) & 1u) {
+                need_shape = true;
+                break;
+            }
+            if (pi > pstart) {
+                const wui_tk_layout_ascii_pair *pair = &l->ascii_pairs[prev_c];
+                uint32_t word = c >> 6;
+                unsigned bit = c & 63u;
+                if ((pair->pair[word] >> bit) & 1u) {
+                    need_shape = true;
+                    break;
+                }
+                bool link = ((pair->chain[word] >> bit) & 1u) != 0u;
+                if (link && chain) {
+                    need_shape = true;
+                    break;
+                }
+                chain = link;
+            }
+            prev_c = c;
+        }
+        if (!need_shape) {
+            return;
+        }
         if (!ensure_segment(count)) {
             return;
         }
-        const uint32_t *ascii = l->ascii;
         uint32_t *canon = seg_canon;
         roles = seg_roles;
         uint32_t top = 0u;

@@ -298,6 +298,11 @@ typedef struct wui_tk_grid_frame {
     bool repaint;
     bool cpu_only;
     uint8_t reserved[2];
+    /* Optional embedded grid views referenced by WUI_TK_OP_GRID_SLOT ops in ui.
+     * Borrowed for the duration of the draw call. Ignored when grid_slot_count is 0. */
+    const wui_tk_grid_view *grid_slots;
+    uint32_t grid_slot_count;
+    uint32_t reserved2;
 } wui_tk_grid_frame;
 
 /* Incremental damage and GPU presentation outcome of wui_tk_renderer_draw_grid(). */

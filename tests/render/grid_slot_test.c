@@ -1,0 +1,675 @@
+/* Unit tests for embedded WUI_TK_OP_GRID_SLOT rendering across CPU and Vulkan backends. */
+
+#ifdef NDEBUG
+#  undef NDEBUG
+#endif
+
+#include "font/internal/cell_resolver.h"
+#include "render/gpu/grid_build.h"
+#include "wui_tk/font.h"
+#include "wui_tk/gpu.h"
+#include "wui_tk/grid.h"
+#include "wui_tk/render.h"
+#include "wui_tk/scene.h"
+
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define SKIP 77
+
+#define MAX_ROWS 32
+#define MAX_COLS 48
+
+struct test_grid {
+    char text[MAX_ROWS][MAX_COLS + 1];
+    uint64_t keys[MAX_ROWS];
+    uint32_t fg;
+    uint32_t bg;
+    int32_t rows;
+    int32_t cols;
+    int32_t read_calls;
+    uint32_t row_reads[MAX_ROWS];
+};
+
+static void test_grid_init(
+    struct test_grid *g, int32_t cols, int32_t rows, uint32_t fg, uint32_t bg, char tag) {
+    memset(g, 0, sizeof(*g));
+    g->cols = cols;
+    g->rows = rows;
+    g->fg = fg;
+    g->bg = bg;
+    for (int32_t r = 0; r < rows; r++) {
+        for (int32_t c = 0; c < cols; c++) {
+            g->text[r][c] = (c % 2 == 0) ? (char)('A' + ((r + tag) % 26)) : 'M';
+        }
+        g->text[r][cols] = '\0';
+        g->keys[r] = (uint64_t)(r + 1) | ((uint64_t)(uint8_t)tag << 32) | (UINT64_C(1) << 40);
+    }
+}
+
+static void test_grid_scroll_up_1(struct test_grid *g, uint64_t new_seq) {
+    for (int32_t r = 0; r + 1 < g->rows; r++) {
+        memcpy(g->text[r], g->text[r + 1], (size_t)g->cols + 1u);
+        g->keys[r] = g->keys[r + 1];
+    }
+    int32_t last = g->rows - 1;
+    for (int32_t c = 0; c < g->cols; c++) {
+        g->text[last][c] = (c % 3 == 0) ? 'Z' : '#';
+    }
+    g->text[last][g->cols] = '\0';
+    g->keys[last] = UINT64_C(0x900000) + new_seq;
+}
+
+static void test_grid_set_row(struct test_grid *g, int32_t row, char fill, uint64_t key) {
+    for (int32_t c = 0; c < g->cols; c++) {
+        g->text[row][c] = fill;
+    }
+    g->text[row][g->cols] = '\0';
+    g->keys[row] = key;
+}
+
+static void test_grid_reset_counts(struct test_grid *g) {
+    g->read_calls = 0;
+    memset(g->row_reads, 0, sizeof(g->row_reads));
+}
+
+static void test_read_row(
+    const void *source, wui_tk_font_session *fonts,
+    int32_t row, int32_t c0, int32_t c1, wui_tk_grid_cell *out_cells) {
+    (void)fonts;
+    struct test_grid *g = (struct test_grid *)(void *)source;
+    g->read_calls++;
+    if (row >= 0 && row < MAX_ROWS) {
+        g->row_reads[row]++;
+    }
+    for (int32_t c = c0; c < c1; c++) {
+        char ch = (row >= 0 && row < g->rows && c >= 0 && c < g->cols) ? g->text[row][c] : ' ';
+        out_cells[c - c0] = (wui_tk_grid_cell){
+            .fg = g->fg,
+            .bg = g->bg,
+            .text = (uint32_t)(uint8_t)ch,
+            .flags = (ch == ' ') ? WUI_TK_CELL_BLANK : 0u,
+        };
+    }
+}
+
+static uint64_t test_row_key(const void *source, int32_t row) {
+    const struct test_grid *g = (const struct test_grid *)source;
+    if (row < 0 || row >= g->rows) {
+        return 0u;
+    }
+    return g->keys[row];
+}
+
+static const wui_tk_grid_ops TEST_OPS = {
+    .read_row = test_read_row,
+    .line_size = NULL,
+    .row_key = test_row_key,
+};
+
+static uint32_t px_at(const uint32_t *buf, int32_t stride, int32_t x, int32_t y) {
+    return buf[(size_t)y * (size_t)stride + (size_t)x];
+}
+
+static bool rect_has_not_color(
+    const uint32_t *buf, int32_t stride, wui_tk_rect2i r, uint32_t bg) {
+    for (int32_t y = r.y; y < r.y + r.height; y++) {
+        for (int32_t x = r.x; x < r.x + r.width; x++) {
+            if (px_at(buf, stride, x, y) != bg) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static void assert_rect_eq(
+    const uint32_t *buf, int32_t stride, wui_tk_rect2i r, uint32_t expected) {
+    for (int32_t y = r.y; y < r.y + r.height; y++) {
+        for (int32_t x = r.x; x < r.x + r.width; x++) {
+            uint32_t got = px_at(buf, stride, x, y);
+            if (got != expected) {
+                fprintf(stderr, "assert_rect_eq mismatch at (%d,%d) rect=(%d,%d %dx%d): got 0x%08x expected 0x%08x\n",
+                        x, y, r.x, r.y, r.width, r.height, got, expected);
+                assert(false);
+            }
+        }
+    }
+}
+
+static void assert_buf_eq(
+    const uint32_t *a, const uint32_t *b, int32_t w, int32_t h) {
+    for (int32_t y = 0; y < h; y++) {
+        for (int32_t x = 0; x < w; x++) {
+            if (px_at(a, w, x, y) != px_at(b, w, x, y)) {
+                fprintf(stderr, "pixel mismatch at (%d,%d): got 0x%08x expected 0x%08x\n",
+                        x, y, px_at(a, w, x, y), px_at(b, w, x, y));
+                assert(false);
+            }
+        }
+    }
+}
+
+static wui_tk_grid_view make_view(struct test_grid *g, wui_tk_rect2i rect) {
+    return (wui_tk_grid_view){
+        .ops = &TEST_OPS,
+        .source = g,
+        .rect = rect,
+        .cells = wui_tk_vec2i_make(g->cols, g->rows),
+        .palette_gen = 1u,
+        .default_fg = g->fg,
+        .default_bg = g->bg,
+        .cursor_color = 0xFFFFFFFFu,
+        .selection_fg = g->bg,
+        .selection_bg = g->fg,
+    };
+}
+
+static void test_zorder_and_clip(
+    wui_tk_renderer *r, wui_tk_font_session *fonts, int32_t cw, int32_t ch) {
+    const int32_t W = 400;
+    const int32_t H = 260;
+    const uint32_t BASE = 0xFF000000u;
+    const uint32_t BG = 0xFF203040u;
+    const uint32_t GRID_BG = 0xFF101820u;
+    const uint32_t GRID_FG = 0xFFF0F4F8u;
+    const uint32_t OVERLAY = 0xFFFF4455u;
+
+    uint32_t *px = (uint32_t *)calloc((size_t)W * (size_t)H, sizeof(uint32_t));
+    assert(px);
+    wui_tk_framebuffer_history hist = {0};
+    wui_tk_framebuffer fb = {
+        .pixels = px,
+        .history = &hist,
+        .size = wui_tk_vec2i_make(W, H),
+    };
+
+    struct test_grid g;
+    test_grid_init(&g, 20, 8, GRID_FG, GRID_BG, 0);
+    wui_tk_rect2i slot_rect = wui_tk_rect2i_make(40, 40, 20 * cw, 8 * ch);
+    wui_tk_rect2i overlay_rect = wui_tk_rect2i_make(60, 40 + ch, 5 * cw, ch);
+
+    /* Background behind grid, overlay above grid, out-of-range slot and empty slot ignored. */
+    wui_tk_scene scene = {0};
+    assert(wui_tk_scene_reset(&scene, wui_tk_rect2f_make(0.0f, 0.0f, (float)W, (float)H)) == WUI_TK_OK);
+    assert(wui_tk_scene_add_rect_px(&scene, wui_tk_rect2i_make(0, 0, W, H), wui_tk_color_from_argb32(BG)) == WUI_TK_OK);
+    assert(wui_tk_scene_add_grid_slot_px(&scene, slot_rect, 0u) == WUI_TK_OK);
+    assert(wui_tk_scene_add_grid_slot_px(&scene, wui_tk_rect2i_make(0, 0, 0, 0), 0u) == WUI_TK_OK);
+    assert(wui_tk_scene_add_grid_slot_px(&scene, wui_tk_rect2i_make(200, 10, 40, 40), 99u) == WUI_TK_OK);
+    assert(wui_tk_scene_add_rect_px(&scene, overlay_rect, wui_tk_color_from_argb32(OVERLAY)) == WUI_TK_OK);
+
+    wui_tk_grid_view gv = make_view(&g, slot_rect);
+    wui_tk_grid_frame frame = {
+        .ui = &scene,
+        .base = BASE,
+        .repaint = true,
+        .cpu_only = true,
+        .grid_slots = &gv,
+        .grid_slot_count = 1u,
+    };
+    (void)wui_tk_renderer_draw_grid(r, &fb, &frame);
+
+    assert_rect_eq(px, W, wui_tk_rect2i_make(0, 0, 38, H), BG);
+    assert_rect_eq(px, W, overlay_rect, OVERLAY);
+    assert(rect_has_not_color(px, W, wui_tk_rect2i_make(slot_rect.x, slot_rect.y, 4 * cw, ch), GRID_BG));
+    assert_rect_eq(px, W, wui_tk_rect2i_make(200, 10, 30, 30), BG);
+
+    /* Ancestor clip scope + negative-origin pixel scroll keeps outside pixels untouched. */
+    wui_tk_rect2i clip = wui_tk_rect2i_make(40 + cw / 2, 40 + ch / 2, 10 * cw, 4 * ch);
+    wui_tk_rect2i scrolled_grid = wui_tk_rect2i_make(40, 40 - ch / 2, 20 * cw, 8 * ch);
+    wui_tk_scene clipped = {0};
+    assert(wui_tk_scene_reset(&clipped, wui_tk_rect2f_make(0.0f, 0.0f, (float)W, (float)H)) == WUI_TK_OK);
+    assert(wui_tk_scene_add_rect_px(&clipped, wui_tk_rect2i_make(0, 0, W, H), wui_tk_color_from_argb32(BG)) == WUI_TK_OK);
+    assert(wui_tk_scene_push_clip_px(&clipped, clip) == WUI_TK_OK);
+    assert(wui_tk_scene_add_grid_slot_px(&clipped, scrolled_grid, 0u) == WUI_TK_OK);
+    assert(wui_tk_scene_pop_clip_px(&clipped) == WUI_TK_OK);
+
+    gv = make_view(&g, scrolled_grid);
+    frame.ui = &clipped;
+    frame.grid_slots = &gv;
+    (void)wui_tk_renderer_draw_grid(r, &fb, &frame);
+    assert_rect_eq(px, W, wui_tk_rect2i_make(0, 0, W, clip.y), BG);
+    assert_rect_eq(px, W, wui_tk_rect2i_make(0, clip.y + clip.height, W, H - (clip.y + clip.height)), BG);
+    assert_rect_eq(px, W, wui_tk_rect2i_make(0, 0, clip.x, H), BG);
+    assert_rect_eq(px, W, wui_tk_rect2i_make(clip.x + clip.width, 0, W - (clip.x + clip.width), H), BG);
+    assert(rect_has_not_color(px, W, clip, GRID_BG));
+
+    /* Rounded clip preserves outer corner pixels behind the grid. */
+    wui_tk_rect2i rbox = wui_tk_rect2i_make(40, 40, 14 * cw, 6 * ch);
+    wui_tk_scene rscene = {0};
+    assert(wui_tk_scene_reset(&rscene, wui_tk_rect2f_make(0.0f, 0.0f, (float)W, (float)H)) == WUI_TK_OK);
+    assert(wui_tk_scene_add_rect_px(&rscene, wui_tk_rect2i_make(0, 0, W, H), wui_tk_color_from_argb32(BG)) == WUI_TK_OK);
+    assert(wui_tk_scene_push_rounded_clip_px(&rscene, rbox, 16) == WUI_TK_OK);
+    assert(wui_tk_scene_add_grid_slot_px(&rscene, rbox, 0u) == WUI_TK_OK);
+    assert(wui_tk_scene_pop_clip_px(&rscene) == WUI_TK_OK);
+
+    gv = make_view(&g, rbox);
+    frame.ui = &rscene;
+    frame.grid_slots = &gv;
+    (void)wui_tk_renderer_draw_grid(r, &fb, &frame);
+    assert(px_at(px, W, rbox.x, rbox.y) == BG);
+    assert(px_at(px, W, rbox.x + rbox.width - 1, rbox.y) == BG);
+    assert(rect_has_not_color(px, W, wui_tk_rect2i_make(rbox.x + 20, rbox.y + 20, 4 * cw, ch), GRID_BG));
+
+    (void)fonts;
+    wui_tk_scene_destroy(&rscene);
+    wui_tk_scene_destroy(&clipped);
+    wui_tk_scene_destroy(&scene);
+    wui_tk_framebuffer_history_release(&hist);
+    free(px);
+}
+
+static void test_two_independent_slots_and_overlay_scroll(
+    wui_tk_renderer *r, int32_t cw, int32_t ch) {
+    const int32_t COLS = 16;
+    const int32_t ROWS = 10;
+    const int32_t GW = COLS * cw;
+    const int32_t GH = ROWS * ch;
+    const int32_t W = 2 * GW + 64;
+    const int32_t H = GH + 48;
+    const uint32_t BG = 0xFF1E222Au;
+    const uint32_t SPLIT = 0xFF00CC66u;
+    const uint32_t OVERLAY = 0xFFEE5544u;
+
+    uint32_t *px = (uint32_t *)calloc((size_t)W * (size_t)H, sizeof(uint32_t));
+    uint32_t *ref = (uint32_t *)calloc((size_t)W * (size_t)H, sizeof(uint32_t));
+    assert(px && ref);
+    wui_tk_framebuffer_history hist = {0};
+    wui_tk_framebuffer_history ref_hist = {0};
+    wui_tk_framebuffer fb = { .pixels = px, .history = &hist, .size = wui_tk_vec2i_make(W, H) };
+    wui_tk_framebuffer ref_fb = { .pixels = ref, .history = &ref_hist, .size = wui_tk_vec2i_make(W, H) };
+
+    struct test_grid g0, g1;
+    test_grid_init(&g0, COLS, ROWS, 0xFFEAEFF5u, 0xFF10141Au, 0);
+    test_grid_init(&g1, COLS, ROWS, 0xFFF5E6C8u, 0xFF1A1410u, 7);
+
+    wui_tk_rect2i r0 = wui_tk_rect2i_make(20, 24, GW, GH);
+    wui_tk_rect2i split = wui_tk_rect2i_make(20 + GW + 2, 24, 4, GH);
+    wui_tk_rect2i r1 = wui_tk_rect2i_make(20 + GW + 8, 24, GW, GH);
+    wui_tk_rect2i pill = wui_tk_rect2i_make(r0.x + 2 * cw, r0.y + 2 * ch, 6 * cw, ch);
+
+    wui_tk_scene scene = {0};
+    assert(wui_tk_scene_reset(&scene, wui_tk_rect2f_make(0.0f, 0.0f, (float)W, (float)H)) == WUI_TK_OK);
+    assert(wui_tk_scene_add_rect_px(&scene, wui_tk_rect2i_make(0, 0, W, H), wui_tk_color_from_argb32(BG)) == WUI_TK_OK);
+    assert(wui_tk_scene_add_grid_slot_px(&scene, r0, 0u) == WUI_TK_OK);
+    assert(wui_tk_scene_add_rect_px(&scene, pill, wui_tk_color_from_argb32(OVERLAY)) == WUI_TK_OK);
+    assert(wui_tk_scene_add_rect_px(&scene, split, wui_tk_color_from_argb32(SPLIT)) == WUI_TK_OK);
+    assert(wui_tk_scene_add_grid_slot_px(&scene, r1, 1u) == WUI_TK_OK);
+
+    wui_tk_grid_view views[2] = { make_view(&g0, r0), make_view(&g1, r1) };
+    wui_tk_damage empty = {0};
+    wui_tk_grid_frame frame = {
+        .ui = &scene,
+        .ui_damage = &empty,
+        .base = BG,
+        .repaint = true,
+        .cpu_only = true,
+        .grid_slots = views,
+        .grid_slot_count = 2u,
+    };
+    (void)wui_tk_renderer_draw_grid(r, &fb, &frame);
+    assert_rect_eq(px, W, split, SPLIT);
+    assert_rect_eq(px, W, pill, OVERLAY);
+
+    /* Scroll slot 0 only; slot 1 must not be re-read, and pill must not smear into row 1. */
+    frame.repaint = false;
+    test_grid_scroll_up_1(&g0, 1u);
+    test_grid_reset_counts(&g0);
+    test_grid_reset_counts(&g1);
+    (void)wui_tk_renderer_draw_grid(r, &fb, &frame);
+    assert(g1.read_calls == 0);
+    assert(g0.row_reads[0] == 0u);
+    assert(g0.row_reads[ROWS - 1] > 0u);
+    assert_rect_eq(px, W, pill, OVERLAY);
+
+    wui_tk_grid_frame ref_frame = frame;
+    ref_frame.repaint = true;
+    (void)wui_tk_renderer_draw_grid(r, &ref_fb, &ref_frame);
+    assert_buf_eq(px, ref, W, H);
+
+    /* Update one row in slot 1 only; slot 0 must not be re-read. */
+    test_grid_set_row(&g1, 4, 'Q', UINT64_C(0x555555));
+    test_grid_reset_counts(&g0);
+    test_grid_reset_counts(&g1);
+    (void)wui_tk_renderer_draw_grid(r, &fb, &frame);
+    assert(g0.read_calls == 0);
+    assert(g1.row_reads[4] > 0u);
+    assert(g1.row_reads[0] == 0u);
+    (void)wui_tk_renderer_draw_grid(r, &ref_fb, &ref_frame);
+    assert_buf_eq(px, ref, W, H);
+
+    /* Classic single-grid path still works with grid_slot_count == 0. */
+    wui_tk_grid_view single = make_view(&g0, wui_tk_rect2i_make(0, 0, GW, GH));
+    wui_tk_grid_frame sframe = {
+        .grid = &single,
+        .base = BG,
+        .repaint = true,
+        .cpu_only = true,
+    };
+    (void)wui_tk_renderer_draw_grid(r, &fb, &sframe);
+    assert(rect_has_not_color(px, W, wui_tk_rect2i_make(0, 0, GW, GH), g0.bg));
+
+    wui_tk_scene_destroy(&scene);
+    wui_tk_framebuffer_history_release(&ref_hist);
+    wui_tk_framebuffer_history_release(&hist);
+    free(ref);
+    free(px);
+}
+
+static bool test_vulkan_slots(wui_tk_font_session *fonts, int32_t cw, int32_t ch) {
+#ifdef WUI_TK_ENABLE_VULKAN
+    wui_tk_gpu_context *ctx = wui_tk_gpu_create(&(wui_tk_gpu_desc){
+        .allow_software_vulkan = true,
+    });
+    if (!ctx || wui_tk_gpu_backend(ctx) != WUI_TK_GPU_BACKEND_VULKAN) {
+        wui_tk_gpu_destroy(ctx);
+        return false;
+    }
+
+    const int32_t COLS = 12;
+    const int32_t ROWS = 6;
+    const int32_t GW = COLS * cw;
+    const int32_t GH = ROWS * ch;
+    const int32_t W = 2 * GW + 64;
+    const int32_t H = GH + 48;
+    const uint32_t BG = 0xFF203040u;
+    const uint32_t SPLIT = 0xFF00CC66u;
+    const uint32_t OVERLAY = 0xFFFF4455u;
+
+    struct test_grid g0, g1;
+    test_grid_init(&g0, COLS, ROWS, 0xFFEAEFF5u, 0xFF10141Au, 1);
+    test_grid_init(&g1, COLS, ROWS, 0xFFF5E6C8u, 0xFF1A1410u, 9);
+
+    wui_tk_rect2i r0 = wui_tk_rect2i_make(16, 20, GW, GH);
+    wui_tk_rect2i split = wui_tk_rect2i_make(16 + GW + 4, 20, 4, GH);
+    wui_tk_rect2i r1 = wui_tk_rect2i_make(16 + GW + 12, 20, GW, GH);
+    wui_tk_rect2i overlay = wui_tk_rect2i_make(r0.x + cw, r0.y + ch, 4 * cw, ch);
+    wui_tk_rect2i clip1 = wui_tk_rect2i_make(r1.x, r1.y + ch / 2, GW - cw, GH - ch);
+    wui_tk_rect2i r1_scrolled = wui_tk_rect2i_make(r1.x, r1.y - ch / 2, GW, GH);
+
+    wui_tk_scene scene = {0};
+    assert(wui_tk_scene_reset(&scene, wui_tk_rect2f_make(0.0f, 0.0f, (float)W, (float)H)) == WUI_TK_OK);
+    assert(wui_tk_scene_add_rect_px(&scene, wui_tk_rect2i_make(0, 0, W, H), wui_tk_color_from_argb32(BG)) == WUI_TK_OK);
+    assert(wui_tk_scene_add_grid_slot_px(&scene, r0, 0u) == WUI_TK_OK);
+    assert(wui_tk_scene_add_rect_px(&scene, overlay, wui_tk_color_from_argb32(OVERLAY)) == WUI_TK_OK);
+    assert(wui_tk_scene_add_rect_px(&scene, split, wui_tk_color_from_argb32(SPLIT)) == WUI_TK_OK);
+    assert(wui_tk_scene_push_clip_px(&scene, clip1) == WUI_TK_OK);
+    assert(wui_tk_scene_add_grid_slot_px(&scene, r1_scrolled, 1u) == WUI_TK_OK);
+    assert(wui_tk_scene_pop_clip_px(&scene) == WUI_TK_OK);
+
+    wui_tk_grid_view views[2] = { make_view(&g0, r0), make_view(&g1, r1_scrolled) };
+    wui_tk_gpu_grid_frame frame = {
+        .fonts = fonts,
+        .ui = &scene,
+        .base = BG,
+        .repaint = true,
+        .grid_slots = views,
+        .grid_slot_count = 2u,
+    };
+
+    size_t bytes = (size_t)W * (size_t)H * sizeof(uint32_t);
+    uint32_t *out = (uint32_t *)calloc((size_t)W * (size_t)H, sizeof(uint32_t));
+    assert(out);
+    assert(wui_tk_gpu_grid_render_offscreen(ctx, &frame, wui_tk_vec2i_make(W, H), out, bytes) == WUI_TK_OK);
+    assert_rect_eq(out, W, wui_tk_rect2i_make(0, 0, 14, H), BG);
+    assert_rect_eq(out, W, overlay, OVERLAY);
+    assert_rect_eq(out, W, split, SPLIT);
+    assert_rect_eq(out, W, wui_tk_rect2i_make(r1.x, r1.y, GW, ch / 2), BG);
+    assert_rect_eq(out, W, wui_tk_rect2i_make(clip1.x + clip1.width, r1.y, cw, GH), BG);
+    assert(rect_has_not_color(out, W, wui_tk_rect2i_make(r0.x, r0.y, 4 * cw, ch), g0.bg));
+    assert(rect_has_not_color(out, W, clip1, g1.bg));
+
+    /* Scroll slot 0 only; GPU slot_row_caches keep slot 1 warm (0 read_row calls). */
+    frame.repaint = false;
+    test_grid_scroll_up_1(&g0, 2u);
+    test_grid_reset_counts(&g0);
+    test_grid_reset_counts(&g1);
+    assert(wui_tk_gpu_grid_render_offscreen(ctx, &frame, wui_tk_vec2i_make(W, H), out, bytes) == WUI_TK_OK);
+    assert(g1.read_calls == 0);
+    assert(g0.row_reads[0] == 0u);
+    assert(g0.row_reads[ROWS - 1] > 0u);
+    assert_rect_eq(out, W, overlay, OVERLAY);
+
+    /* Single-slot zero-copy swap path (1 slot -> scroll -> 2 slots transition). */
+    wui_tk_scene single_scene = {0};
+    assert(wui_tk_scene_reset(&single_scene, wui_tk_rect2f_make(0.0f, 0.0f, (float)W, (float)H)) == WUI_TK_OK);
+    assert(wui_tk_scene_add_rect_px(&single_scene, wui_tk_rect2i_make(0, 0, W, H), wui_tk_color_from_argb32(BG)) == WUI_TK_OK);
+    assert(wui_tk_scene_add_grid_slot_px(&single_scene, r0, 0u) == WUI_TK_OK);
+    assert(wui_tk_scene_add_rect_px(&single_scene, overlay, wui_tk_color_from_argb32(OVERLAY)) == WUI_TK_OK);
+    wui_tk_gpu_grid_frame sframe = {
+        .fonts = fonts,
+        .ui = &single_scene,
+        .base = BG,
+        .grid_slots = &views[0],
+        .grid_slot_count = 1u,
+    };
+    uint32_t *ref_out = (uint32_t *)calloc((size_t)W * (size_t)H, sizeof(uint32_t));
+    assert(ref_out);
+    assert(wui_tk_gpu_grid_render_offscreen(ctx, &sframe, wui_tk_vec2i_make(W, H), out, bytes) == WUI_TK_OK);
+    test_grid_scroll_up_1(&g0, 3u);
+    test_grid_reset_counts(&g0);
+    assert(wui_tk_gpu_grid_render_offscreen(ctx, &sframe, wui_tk_vec2i_make(W, H), out, bytes) == WUI_TK_OK);
+    assert(g0.row_reads[0] == 0u);
+    assert(g0.row_reads[ROWS - 1] > 0u);
+    assert_rect_eq(out, W, overlay, OVERLAY);
+    sframe.repaint = true;
+    assert(wui_tk_gpu_grid_render_offscreen(ctx, &sframe, wui_tk_vec2i_make(W, H), ref_out, bytes) == WUI_TK_OK);
+    assert_buf_eq(out, ref_out, W, H);
+    /* Transition back to 2 slots (swapped_mask 0x0F -> 0x00) must match a fresh repaint. */
+    assert(wui_tk_gpu_grid_render_offscreen(ctx, &frame, wui_tk_vec2i_make(W, H), out, bytes) == WUI_TK_OK);
+    frame.repaint = true;
+    assert(wui_tk_gpu_grid_render_offscreen(ctx, &frame, wui_tk_vec2i_make(W, H), ref_out, bytes) == WUI_TK_OK);
+    assert_buf_eq(out, ref_out, W, H);
+    free(ref_out);
+    wui_tk_scene_destroy(&single_scene);
+
+    free(out);
+    wui_tk_scene_destroy(&scene);
+    wui_tk_gpu_destroy(ctx);
+    return true;
+#else
+    (void)fonts;
+    (void)cw;
+    (void)ch;
+    return false;
+#endif
+}
+
+static void build_scoped_ui_scene(
+    wui_tk_scene *scene, int32_t W, int32_t H,
+    wui_tk_rect2i r0, uint32_t bg, uint32_t path_col, int32_t clip_r, float tri_dx) {
+    int dummy_owner = 0;
+    assert(wui_tk_scene_reset(scene, wui_tk_rect2f_make(0.0f, 0.0f, (float)W, (float)H)) == WUI_TK_OK);
+    assert(wui_tk_scene_begin_node(scene, &dummy_owner, wui_tk_vec2i_make(0, 0)) == WUI_TK_OK);
+    assert(wui_tk_scene_add_rect_px(scene, wui_tk_rect2i_make(0, 0, W, H), wui_tk_color_from_argb32(bg)) == WUI_TK_OK);
+
+    wui_tk_vec2f poly[4] = {
+        wui_tk_vec2f_make(8.0f + tri_dx, 8.0f),
+        wui_tk_vec2f_make(40.0f + tri_dx, 14.0f),
+        wui_tk_vec2f_make(22.0f + tri_dx, 28.0f),
+        wui_tk_vec2f_make(12.0f + tri_dx, 44.0f),
+    };
+    wui_tk_scene_style pstyle = {
+        .color = wui_tk_color_from_argb32(path_col),
+        .blend = WUI_TK_BLEND_PREMUL,
+        .xform = wui_tk_xform_identity(),
+    };
+    assert(wui_tk_scene_add_path_px(scene, poly, 4u, true, true, 0.0f, &pstyle) == WUI_TK_OK);
+
+    assert(wui_tk_scene_push_rounded_clip_px(scene, r0, clip_r) == WUI_TK_OK);
+    assert(wui_tk_scene_add_grid_slot_px(scene, r0, 0u) == WUI_TK_OK);
+    assert(wui_tk_scene_pop_clip_px(scene) == WUI_TK_OK);
+
+    wui_tk_rect2i overlay = wui_tk_rect2i_make(r0.x + 12, r0.y + 12, 24, 14);
+    assert(wui_tk_scene_add_rect_px(scene, overlay, wui_tk_color_from_argb32(0xFFFF6633u)) == WUI_TK_OK);
+    assert(wui_tk_scene_end_scope(scene) == WUI_TK_OK);
+}
+
+static void assert_builds_equal(
+    const struct wui_tk_gpu_build *a, const struct wui_tk_gpu_build *b, bool exact_uv) {
+    for (int s = 0; s < WUI_TK_GPU_ST_COUNT; s++) {
+        assert(a->streams[s].n == b->streams[s].n);
+        if (a->streams[s].n == 0u) {
+            continue;
+        }
+        if (exact_uv || s == WUI_TK_GPU_ST_SHAPE || s == WUI_TK_GPU_ST_UI) {
+            size_t bytes = (size_t)a->streams[s].n *
+                           wui_tk_gpu_stream_stride((enum wui_tk_gpu_stream_id)s);
+            assert(memcmp(a->streams[s].data, b->streams[s].data, bytes) == 0);
+        } else {
+            const struct wui_tk_gpu_glyph_inst *ga =
+                (const struct wui_tk_gpu_glyph_inst *)(const void *)a->streams[s].data;
+            const struct wui_tk_gpu_glyph_inst *gb =
+                (const struct wui_tk_gpu_glyph_inst *)(const void *)b->streams[s].data;
+            for (uint32_t i = 0u; i < a->streams[s].n; i++) {
+                assert(memcmp(ga[i].rect, gb[i].rect, sizeof(ga[i].rect)) == 0);
+                assert(memcmp(ga[i].color, gb[i].color, sizeof(ga[i].color)) == 0);
+                assert(ga[i].mode == gb[i].mode);
+                assert(ga[i].blend == gb[i].blend);
+                assert(memcmp(ga[i].pad, gb[i].pad, sizeof(ga[i].pad)) == 0);
+            }
+        }
+    }
+    assert(a->n_cmds == b->n_cmds);
+    if (a->n_cmds > 0u) {
+        assert(memcmp(a->cmds, b->cmds, (size_t)a->n_cmds * sizeof(*a->cmds)) == 0);
+    }
+    assert(a->n_rclips == b->n_rclips);
+    if (a->n_rclips > 0) {
+        assert(memcmp(a->rclips, b->rclips, (size_t)a->n_rclips * sizeof(*a->rclips)) == 0);
+    }
+}
+
+static void test_ui_cache_hit_and_invalidation(
+    wui_tk_font_session *fonts, int32_t cw, int32_t ch) {
+    const int32_t COLS = 12;
+    const int32_t ROWS = 6;
+    const int32_t GW = COLS * cw;
+    const int32_t GH = ROWS * ch;
+    const int32_t W = GW + 80;
+    const int32_t H = GH + 60;
+    wui_tk_rect2i r0 = wui_tk_rect2i_make(50, 20, GW, GH);
+
+    struct test_grid g0;
+    test_grid_init(&g0, COLS, ROWS, 0xFFEAEFF5u, 0xFF10141Au, 3);
+    wui_tk_grid_view gv = make_view(&g0, r0);
+    wui_tk_scene scene = {0};
+    build_scoped_ui_scene(&scene, W, H, r0, 0xFF223344u, 0xFF33CC99u, 10, 0.0f);
+
+    struct wui_tk_gpu_build cached = {0};
+    struct wui_tk_gpu_build fresh = {0};
+    assert(wui_tk_gpu_build_init(&cached));
+    assert(wui_tk_gpu_build_init(&fresh));
+
+    wui_tk_gpu_grid_frame frame = {
+        .fonts = fonts,
+        .ui = &scene,
+        .base = 0xFF223344u,
+        .repaint = true,
+        .grid_slots = &gv,
+        .grid_slot_count = 1u,
+    };
+    assert(wui_tk_gpu_build_frame(&cached, &frame, wui_tk_vec2i_make(W, H)));
+    wui_tk_gpu_build_commit(&cached);
+    assert(cached.ui_cache != NULL);
+    assert(wui_tk_gpu_build_frame(&fresh, &frame, wui_tk_vec2i_make(W, H)));
+    assert_builds_equal(&cached, &fresh, true);
+
+    /* Static UI cache hit with slot scroll must update slot rows and match a fresh build. */
+    frame.repaint = false;
+    test_grid_scroll_up_1(&g0, 11u);
+    test_grid_reset_counts(&g0);
+    assert(wui_tk_gpu_build_frame(&cached, &frame, wui_tk_vec2i_make(W, H)));
+    wui_tk_gpu_build_commit(&cached);
+    assert(g0.row_reads[0] == 0u);
+    assert(g0.row_reads[ROWS - 1] > 0u);
+    wui_tk_gpu_grid_frame fresh_frame = frame;
+    fresh_frame.repaint = true;
+    wui_tk_gpu_build_release(&fresh);
+    assert(wui_tk_gpu_build_init(&fresh));
+    assert(wui_tk_gpu_build_frame(&fresh, &fresh_frame, wui_tk_vec2i_make(W, H)));
+    assert_builds_equal(&cached, &fresh, false);
+
+    /* Scene mutation (path vertex + rounded clip radius) must invalidate ui_cache. */
+    build_scoped_ui_scene(&scene, W, H, r0, 0xFF223344u, 0xFFCC4488u, 2, 6.0f);
+    assert(wui_tk_gpu_build_frame(&cached, &frame, wui_tk_vec2i_make(W, H)));
+    wui_tk_gpu_build_commit(&cached);
+    wui_tk_gpu_build_release(&fresh);
+    assert(wui_tk_gpu_build_init(&fresh));
+    assert(wui_tk_gpu_build_frame(&fresh, &fresh_frame, wui_tk_vec2i_make(W, H)));
+    assert_builds_equal(&cached, &fresh, false);
+
+    /* Canvas resize must invalidate ui_cache. */
+    int32_t W2 = W + 24;
+    int32_t H2 = H + 16;
+    assert(wui_tk_gpu_build_frame(&cached, &frame, wui_tk_vec2i_make(W2, H2)));
+    wui_tk_gpu_build_commit(&cached);
+    wui_tk_gpu_build_release(&fresh);
+    assert(wui_tk_gpu_build_init(&fresh));
+    assert(wui_tk_gpu_build_frame(&fresh, &fresh_frame, wui_tk_vec2i_make(W2, H2)));
+    assert_builds_equal(&cached, &fresh, false);
+
+#ifdef WUI_TK_ENABLE_VULKAN
+    /* Verify Vulkan offscreen parity across cache hit and rounded-clip mutation. */
+    wui_tk_gpu_context *ctx = wui_tk_gpu_create(&(wui_tk_gpu_desc){
+        .allow_software_vulkan = true,
+    });
+    if (ctx && wui_tk_gpu_backend(ctx) == WUI_TK_GPU_BACKEND_VULKAN) {
+        size_t bytes = (size_t)W * (size_t)H * sizeof(uint32_t);
+        uint32_t *out1 = (uint32_t *)calloc((size_t)W * (size_t)H, sizeof(uint32_t));
+        uint32_t *out2 = (uint32_t *)calloc((size_t)W * (size_t)H, sizeof(uint32_t));
+        assert(out1 && out2);
+        build_scoped_ui_scene(&scene, W, H, r0, 0xFF223344u, 0xFF33CC99u, 14, 0.0f);
+        assert(wui_tk_gpu_grid_render_offscreen(ctx, &frame, wui_tk_vec2i_make(W, H), out1, bytes) == WUI_TK_OK);
+        assert(px_at(out1, W, r0.x, r0.y) == 0xFF223344u);
+        build_scoped_ui_scene(&scene, W, H, r0, 0xFF223344u, 0xFF33CC99u, 0, 0.0f);
+        assert(wui_tk_gpu_grid_render_offscreen(ctx, &frame, wui_tk_vec2i_make(W, H), out2, bytes) == WUI_TK_OK);
+        assert(px_at(out2, W, r0.x, r0.y) != 0xFF223344u);
+        free(out2);
+        free(out1);
+    }
+    wui_tk_gpu_destroy(ctx);
+#endif
+
+    wui_tk_gpu_build_release(&fresh);
+    wui_tk_gpu_build_release(&cached);
+    wui_tk_scene_destroy(&scene);
+}
+
+int main(void) {
+    wui_tk_font_session *fonts = NULL;
+    assert(wui_tk_font_new_session(&fonts) == WUI_TK_OK);
+    assert(wui_tk_cell_font_init(fonts));
+    wui_tk_font_begin_frame(fonts, 1.0f);
+
+    wui_tk_font_instance *fi = wui_tk_grid_font_resolve(fonts, NULL);
+    assert(fi);
+    const wui_tk_cell_metrics *m = wui_tk_font_instance_metrics(fi);
+    assert(m && m->cell_w > 0 && m->cell_h > 0);
+
+    wui_tk_renderer *r = wui_tk_renderer_create(&(wui_tk_renderer_desc){
+        .fonts = fonts,
+        .disable_gpu = true,
+        .cpu_threads = 2,
+    });
+    assert(r);
+
+    test_zorder_and_clip(r, fonts, m->cell_w, m->cell_h);
+    test_two_independent_slots_and_overlay_scroll(r, m->cell_w, m->cell_h);
+
+    wui_tk_renderer_destroy(r);
+
+    test_ui_cache_hit_and_invalidation(fonts, m->cell_w, m->cell_h);
+    bool vk_ran = test_vulkan_slots(fonts, m->cell_w, m->cell_h);
+
+    wui_tk_font_done_session(fonts);
+    if (!vk_ran) {
+        puts("grid_slot_test: cpu passed (vulkan skipped)");
+        return SKIP;
+    }
+    puts("grid_slot_test: cpu + vulkan passed");
+    return 0;
+}

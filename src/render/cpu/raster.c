@@ -165,6 +165,253 @@ static WUI_TK_NOINLINE void subpx_ch_fill_neon(uint8_t out[256], unsigned fg_c, 
 }
 #endif
 
+#if defined(WUI_TK_KERNEL_X86)
+WUI_TK_TARGET_AVX2
+static inline __m256i mul_inv_u40_avx2(__m256i num, __m256i inv_lo, __m256i inv_hi) {
+    __m256i pe = _mm256_add_epi64(
+        _mm256_mul_epu32(num, inv_lo),
+        _mm256_slli_epi64(_mm256_mul_epu32(num, inv_hi), 32));
+    __m256i num_odd = _mm256_srli_epi64(num, 32);
+    __m256i po = _mm256_add_epi64(
+        _mm256_mul_epu32(num_odd, inv_lo),
+        _mm256_slli_epi64(_mm256_mul_epu32(num_odd, inv_hi), 32));
+    return _mm256_blend_epi32(_mm256_srli_epi64(pe, 40), _mm256_srli_epi64(po, 8), 0xAA);
+}
+
+WUI_TK_TARGET_AVX2
+static void blend_const_bg_avx2_rows(
+    uint32_t *dst, size_t ds, uint8_t *const *alpha_rows, const uint8_t *single_cov,
+    int y0, int y1, int lo, int n, const struct wui_tk_blend_pair_ctx *ctx, bool faint) {
+    if (ctx->bg_a != 255u) {
+        for (int y = y0; y < y1; y++, dst += ds) {
+            const uint8_t *cov = single_cov ? single_cov : (alpha_rows[y] + lo);
+            wui_tk_blend_const_bg_scalar(dst, cov, n, ctx, faint);
+        }
+        return;
+    }
+    if (ctx->fg == ctx->bg) {
+        return;
+    }
+    const __m256i zero = _mm256_setzero_si256();
+    const __m256i v1 = WUI_TK_V8(1);
+    const __m256i v127 = WUI_TK_V8(127);
+    const __m256i v255 = WUI_TK_V8(255);
+    const __m256i vff00 = WUI_TK_V8((int)0xFF000000u);
+    const __m256i vfg = WUI_TK_V8((int)ctx->fg);
+    const __m256i vlfg_r = WUI_TK_V8((int)ctx->lfg_r);
+    const __m256i vlfg_g = WUI_TK_V8((int)ctx->lfg_g);
+    const __m256i vlfg_b = WUI_TK_V8((int)ctx->lfg_b);
+    const __m256i vlbg_r = WUI_TK_V8((int)ctx->lbg_r);
+    const __m256i vlbg_g = WUI_TK_V8((int)ctx->lbg_g);
+    const __m256i vlbg_b = WUI_TK_V8((int)ctx->lbg_b);
+    const __m256i vfg_s = WUI_TK_V8(ctx->fg_s);
+    const __m256i vbg_s = WUI_TK_V8(ctx->bg_s);
+    const __m256i vbg_l = WUI_TK_V8(ctx->bg_l);
+    const __m256i vhalf = WUI_TK_V8((int)ctx->half);
+    const __m256i vinv_lo = _mm256_set1_epi64x((long long)(uint32_t)ctx->inv);
+    const __m256i vinv_hi = _mm256_set1_epi64x((long long)(uint32_t)(ctx->inv >> 32));
+    const bool need_corr = ctx->need_corr;
+    const bool diff_pos = ctx->diff > 0;
+
+    for (int y = y0; y < y1; y++, dst += ds) {
+        const uint8_t *cov = single_cov ? single_cov : (alpha_rows[y] + lo);
+        int i = 0;
+        for (; i < n; i += 8) {
+            int m = n - i < 8 ? n - i : 8;
+            uint64_t w64 = 0u;
+            memcpy(&w64, cov + i, (size_t)m);
+            if (!w64) {
+                continue;
+            }
+            __m256i a = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128((int64_t)w64));
+            if (faint) {
+                a = _mm256_srli_epi32(_mm256_add_epi32(a, v1), 1);
+            }
+            __m256i act = _mm256_cmpgt_epi32(a, zero);
+            __m256i ca = a;
+            if (need_corr) {
+                __m256i ia0 = _mm256_sub_epi32(v255, a);
+                __m256i mix = _mm256_add_epi32(
+                    _mm256_mullo_epi32(vfg_s, a), _mm256_mullo_epi32(vbg_s, ia0));
+                __m256i idx = _mm256_srli_epi32(
+                    _mm256_add_epi32(_mm256_add_epi32(mix, v1), _mm256_srli_epi32(mix, 8)), 8);
+                __m256i f = _mm256_sub_epi32(mix, _mm256_sub_epi32(_mm256_slli_epi32(idx, 8), idx));
+                __m256i lohi = wui_tk_avx2_lin_pair(idx, m);
+                __m256i llo = _mm256_and_si256(lohi, WUI_TK_V8(0xFFFF));
+                __m256i lhi = _mm256_srli_epi32(lohi, 16);
+                __m256i delta = _mm256_mullo_epi32(_mm256_sub_epi32(lhi, llo), f);
+                __m256i blend_l = _mm256_add_epi32(llo, wui_tk_avx2_div255_wide(delta));
+                __m256i adiff_bl = diff_pos
+                    ? _mm256_sub_epi32(blend_l, vbg_l)
+                    : _mm256_sub_epi32(vbg_l, blend_l);
+                __m256i num = _mm256_add_epi32(
+                    _mm256_sub_epi32(_mm256_slli_epi32(adiff_bl, 8), adiff_bl), vhalf);
+                __m256i c = _mm256_min_epu32(mul_inv_u40_avx2(num, vinv_lo, vinv_hi), v255);
+                ca = _mm256_blendv_epi8(c, v255, _mm256_cmpeq_epi32(a, v255));
+                act = _mm256_and_si256(act, _mm256_cmpgt_epi32(ca, zero));
+                if (_mm256_testz_si256(act, act)) {
+                    continue;
+                }
+            }
+            __m256i ia = _mm256_sub_epi32(v255, ca);
+            __m256i dr = wui_tk_avx2_div255_wide(_mm256_add_epi32(
+                _mm256_add_epi32(_mm256_mullo_epi32(vlfg_r, ca), _mm256_mullo_epi32(vlbg_r, ia)), v127));
+            __m256i dg = wui_tk_avx2_div255_wide(_mm256_add_epi32(
+                _mm256_add_epi32(_mm256_mullo_epi32(vlfg_g, ca), _mm256_mullo_epi32(vlbg_g, ia)), v127));
+            __m256i db = wui_tk_avx2_div255_wide(_mm256_add_epi32(
+                _mm256_add_epi32(_mm256_mullo_epi32(vlfg_b, ca), _mm256_mullo_epi32(vlbg_b, ia)), v127));
+            __m256i r = wui_tk_avx2_enc(dr, m);
+            __m256i g = wui_tk_avx2_enc(dg, m);
+            __m256i b = wui_tk_avx2_enc(db, m);
+            __m256i px = _mm256_or_si256(
+                vff00, _mm256_or_si256(_mm256_slli_epi32(r, 16),
+                                       _mm256_or_si256(_mm256_slli_epi32(g, 8), b)));
+            px = _mm256_blendv_epi8(px, vfg, _mm256_cmpeq_epi32(ca, v255));
+            if (m == 8) {
+                _mm256_maskstore_epi32((int *)(dst + i), act, px);
+            } else {
+                uint32_t out[8], mask_w[8];
+                _mm256_storeu_si256((__m256i *)out, px);
+                _mm256_storeu_si256((__m256i *)mask_w, act);
+                for (int j = 0; j < m; j++) {
+                    if (mask_w[j]) {
+                        dst[i + j] = out[j];
+                    }
+                }
+            }
+        }
+    }
+}
+
+WUI_TK_TARGET_AVX512
+static inline __m512i mul_inv_u40_avx512(__m512i num, __m512i inv_lo, __m512i inv_hi) {
+    __m512i pe = _mm512_add_epi64(
+        _mm512_mul_epu32(num, inv_lo),
+        _mm512_slli_epi64(_mm512_mul_epu32(num, inv_hi), 32));
+    __m512i num_odd = _mm512_srli_epi64(num, 32);
+    __m512i po = _mm512_add_epi64(
+        _mm512_mul_epu32(num_odd, inv_lo),
+        _mm512_slli_epi64(_mm512_mul_epu32(num_odd, inv_hi), 32));
+    return _mm512_mask_blend_epi32(
+        (__mmask16)0xAAAAu, _mm512_srli_epi64(pe, 40), _mm512_srli_epi64(po, 8));
+}
+
+WUI_TK_TARGET_AVX512
+static void blend_const_bg_avx512_rows(
+    uint32_t *dst, size_t ds, uint8_t *const *alpha_rows, const uint8_t *single_cov,
+    int y0, int y1, int lo, int n, const struct wui_tk_blend_pair_ctx *ctx, bool faint) {
+    if (ctx->bg_a != 255u) {
+        for (int y = y0; y < y1; y++, dst += ds) {
+            const uint8_t *cov = single_cov ? single_cov : (alpha_rows[y] + lo);
+            wui_tk_blend_const_bg_scalar(dst, cov, n, ctx, faint);
+        }
+        return;
+    }
+    if (ctx->fg == ctx->bg) {
+        return;
+    }
+    const __m512i v1 = WUI_TK_V16(1);
+    const __m512i v127 = WUI_TK_V16(127);
+    const __m512i v255 = WUI_TK_V16(255);
+    const __m512i vffff = WUI_TK_V16(0xFFFF);
+    const __m512i vff00 = WUI_TK_V16((int)0xFF000000u);
+    const __m512i vfg = WUI_TK_V16((int)ctx->fg);
+    const __m512i vlfg_r = WUI_TK_V16((int)ctx->lfg_r);
+    const __m512i vlfg_g = WUI_TK_V16((int)ctx->lfg_g);
+    const __m512i vlfg_b = WUI_TK_V16((int)ctx->lfg_b);
+    const __m512i vlbg_r = WUI_TK_V16((int)ctx->lbg_r);
+    const __m512i vlbg_g = WUI_TK_V16((int)ctx->lbg_g);
+    const __m512i vlbg_b = WUI_TK_V16((int)ctx->lbg_b);
+    const __m512i vfg_s = WUI_TK_V16(ctx->fg_s);
+    const __m512i vbg_s = WUI_TK_V16(ctx->bg_s);
+    const __m512i vbg_l = WUI_TK_V16(ctx->bg_l);
+    const __m512i vhalf = WUI_TK_V16((int)ctx->half);
+    const __m512i vinv_lo = _mm512_set1_epi64((long long)(uint32_t)ctx->inv);
+    const __m512i vinv_hi = _mm512_set1_epi64((long long)(uint32_t)(ctx->inv >> 32));
+    const bool need_corr = ctx->need_corr;
+    const bool diff_pos = ctx->diff > 0;
+    struct wui_tk_avx512_lin lin;
+    if (need_corr) {
+        wui_tk_avx512_lin_load(&lin);
+    }
+
+    for (int y = y0; y < y1; y++, dst += ds) {
+        const uint8_t *cov = single_cov ? single_cov : (alpha_rows[y] + lo);
+        for (int i = 0; i < n; i += 16) {
+            int m = n - i < 16 ? n - i : 16;
+            __m128i cb;
+            if (m <= 8) {
+                uint64_t w64 = 0u;
+                memcpy(&w64, cov + i, (size_t)m);
+                if (!w64) {
+                    continue;
+                }
+                cb = _mm_cvtsi64_si128((int64_t)w64);
+            } else if (m == 16) {
+                cb = _mm_loadu_si128((const __m128i *)(const void *)(cov + i));
+                if (_mm_testz_si128(cb, cb)) {
+                    continue;
+                }
+            } else {
+                uint8_t pad[16] = {0};
+                memcpy(pad, cov + i, (size_t)m);
+                cb = _mm_loadu_si128((const __m128i *)(const void *)pad);
+                if (_mm_testz_si128(cb, cb)) {
+                    continue;
+                }
+            }
+            __m512i a = _mm512_cvtepu8_epi32(cb);
+            if (faint) {
+                a = _mm512_srli_epi32(_mm512_add_epi32(a, v1), 1);
+            }
+            __mmask16 act = _mm512_test_epi32_mask(a, a);
+            __m512i ca = a;
+            if (need_corr) {
+                __m512i ia0 = _mm512_sub_epi32(v255, a);
+                __m512i mix = _mm512_add_epi32(
+                    _mm512_mullo_epi32(vfg_s, a), _mm512_mullo_epi32(vbg_s, ia0));
+                __m512i idx = _mm512_srli_epi32(
+                    _mm512_add_epi32(_mm512_add_epi32(mix, v1), _mm512_srli_epi32(mix, 8)), 8);
+                __m512i f = _mm512_sub_epi32(mix, _mm512_sub_epi32(_mm512_slli_epi32(idx, 8), idx));
+                __m512i lohi = wui_tk_avx512_lin16(
+                    &lin, _mm512_or_si512(idx, _mm512_slli_epi32(_mm512_add_epi32(idx, v1), 16)));
+                __m512i llo = _mm512_and_si512(lohi, vffff);
+                __m512i lhi = _mm512_srli_epi32(lohi, 16);
+                __m512i delta = _mm512_mullo_epi32(_mm512_sub_epi32(lhi, llo), f);
+                __m512i blend_l = _mm512_add_epi32(llo, wui_tk_avx512_div255_wide(delta));
+                __m512i adiff_bl = diff_pos
+                    ? _mm512_sub_epi32(blend_l, vbg_l)
+                    : _mm512_sub_epi32(vbg_l, blend_l);
+                __m512i num = _mm512_add_epi32(
+                    _mm512_sub_epi32(_mm512_slli_epi32(adiff_bl, 8), adiff_bl), vhalf);
+                __m512i c = _mm512_min_epu32(mul_inv_u40_avx512(num, vinv_lo, vinv_hi), v255);
+                ca = _mm512_mask_mov_epi32(c, _mm512_cmpeq_epi32_mask(a, v255), v255);
+                act = _mm512_kand(act, _mm512_test_epi32_mask(ca, ca));
+                if (!act) {
+                    continue;
+                }
+            }
+            __m512i ia = _mm512_sub_epi32(v255, ca);
+            /* wui_tk_avx512_div255_wide matches (t * 0x808081) >> 31 over [0, 65535*255+127]. */
+            __m512i dr = wui_tk_avx512_div255_wide(_mm512_add_epi32(
+                _mm512_add_epi32(_mm512_mullo_epi32(vlfg_r, ca), _mm512_mullo_epi32(vlbg_r, ia)), v127));
+            __m512i dg = wui_tk_avx512_div255_wide(_mm512_add_epi32(
+                _mm512_add_epi32(_mm512_mullo_epi32(vlfg_g, ca), _mm512_mullo_epi32(vlbg_g, ia)), v127));
+            __m512i db = wui_tk_avx512_div255_wide(_mm512_add_epi32(
+                _mm512_add_epi32(_mm512_mullo_epi32(vlfg_b, ca), _mm512_mullo_epi32(vlbg_b, ia)), v127));
+            __m512i r = wui_tk_avx512_enc(dr, m);
+            __m512i g = wui_tk_avx512_enc(dg, m);
+            __m512i b = wui_tk_avx512_enc(db, m);
+            __m512i px = _mm512_or_si512(
+                vff00, _mm512_or_si512(_mm512_slli_epi32(r, 16),
+                                       _mm512_or_si512(_mm512_slli_epi32(g, 8), b)));
+            px = _mm512_mask_mov_epi32(px, _mm512_cmpeq_epi32_mask(ca, v255), vfg);
+            _mm512_mask_storeu_epi32(dst + i, act, px);
+        }
+    }
+}
+#endif
+
 static inline void subpx_ch_fill(int isa, uint8_t out[256], unsigned fg_c, unsigned bg_c) {
 #if defined(WUI_TK_KERNEL_X86)
     if (isa == WUI_TK_ISA_AVX512) {
@@ -1158,6 +1405,14 @@ static inline WUI_TK_ALWAYS_INLINE void compose_single(
                             wui_tk_blend_const_bg_neon(d, g->alpha[y] + lo, n, &pctx, faint);
                         }
                     } else
+#elif defined(WUI_TK_KERNEL_X86)
+                    if (isa == WUI_TK_ISA_AVX512) {
+                        blend_const_bg_avx512_rows(
+                            d, ds, g->alpha, NULL, ink->y0, ink->y1, lo, n, &pctx, faint);
+                    } else if (isa == WUI_TK_ISA_AVX2) {
+                        blend_const_bg_avx2_rows(
+                            d, ds, g->alpha, NULL, ink->y0, ink->y1, lo, n, &pctx, faint);
+                    } else
 #endif
                     {
                         for (int y = ink->y0; y < ink->y1; y++, d += ds) {
@@ -1288,6 +1543,14 @@ static inline WUI_TK_ALWAYS_INLINE void compose_double_w_body(
 #if defined(WUI_TK_KERNEL_NEON)
                         if (isa == WUI_TK_ISA_NEON) {
                             wui_tk_blend_const_bg_neon(row_dst, a_exp, 2 * m, &pctx, faint);
+                        } else
+#elif defined(WUI_TK_KERNEL_X86)
+                        if (isa == WUI_TK_ISA_AVX512) {
+                            blend_const_bg_avx512_rows(
+                                row_dst, 0u, NULL, a_exp, 0, 1, 0, 2 * m, &pctx, faint);
+                        } else if (isa == WUI_TK_ISA_AVX2) {
+                            blend_const_bg_avx2_rows(
+                                row_dst, 0u, NULL, a_exp, 0, 1, 0, 2 * m, &pctx, faint);
                         } else
 #endif
                         {

@@ -146,6 +146,7 @@ struct wui_tk_gpu_shelf;
 #ifdef WUI_TK_ENABLE_CELL_GRID
 struct wui_tk_gpu_ascii_l0;
 struct wui_tk_gpu_row_cache;
+struct wui_tk_gpu_ui_cache;
 #endif
 
 struct wui_tk_gpu_atlas {
@@ -200,6 +201,9 @@ struct wui_tk_gpu_build {
 #ifdef WUI_TK_ENABLE_CELL_GRID
     struct wui_tk_decor_cache *decor;
     struct wui_tk_gpu_row_cache *row_cache;
+    struct wui_tk_gpu_row_cache *slot_row_caches;
+    uint32_t slot_row_cache_count;
+    struct wui_tk_gpu_ui_cache *ui_cache;
 #endif
     wui_tk_rect2i *clips;
     wui_tk_vec2f *path_pts;

@@ -1316,6 +1316,10 @@ void wui_tk_vk_timing_collect_inline(wui_tk_gpu_target *target) {
     if (!target || !target->timing.locks_initialized) {
         return;
     }
+    if (atomic_load_explicit(&target->timing.active_outstanding_timed, memory_order_acquire) == 0u &&
+        target->retire_count == 0u) {
+        return;
+    }
     if (!vk_mutex_trylock(&target->timing.collect_lock)) {
         return;
     }
@@ -1874,7 +1878,7 @@ int32_t wui_tk_vk_timing_begin_present(wui_tk_gpu_target *target, uint64_t prese
     wui_tk_vk_tracked_present *e = &ts->ring[slot_idx];
     e->present_id = present_id;
     e->chain = sc->generation;
-    e->submit_ns = wui_tk_time_now_ns();
+    e->submit_ns = 0u;
     e->target_ns = req->target_ns;
     e->frame_start_ns = req->frame_start_ns;
     e->queue_done_ns = 0u;

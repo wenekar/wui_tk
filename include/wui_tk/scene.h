@@ -77,7 +77,8 @@ typedef enum wui_tk_scene_op_kind {
     WUI_TK_OP_TEXT_RUN = 15,
     WUI_TK_OP_IMAGE = 16,
     WUI_TK_OP_BLEND_RECT = 17,
-    WUI_TK_OP_GRID_TEXT = 18
+    WUI_TK_OP_GRID_TEXT = 18,
+    WUI_TK_OP_GRID_SLOT = 19
 } wui_tk_scene_op_kind;
 
 /* Option flags stored in wui_tk_scene_op.flags. */
@@ -804,6 +805,17 @@ WUI_TK_EXPORT wui_tk_status wui_tk_scene_add_radial_gradient_px(
 WUI_TK_EXPORT wui_tk_status wui_tk_scene_add_grid_text_px(
     wui_tk_scene *scene, wui_tk_rect2i bounds, wui_tk_grid_text_style style,
     wui_tk_color color, wui_tk_str utf8);
+
+/* Appends a pixel-space placeholder op for an embedded cell grid slot to scene, placing
+ * bounds in current scope coordinates and storing slot in op->data_offset. Renderers
+ * draw the matching grid view from wui_tk_grid_frame.grid_slots in op order, clipped to
+ * bounds and the active clip stack; renderers without grid slots skip the op. Records
+ * nothing for empty bounds.
+ * Errors: WUI_TK_ERR_INVALID_ARG when scene is NULL; WUI_TK_ERR_OVERFLOW when scene has
+ * overflowed; WUI_TK_ERR_OUT_OF_MEMORY when allocation fails, which marks scene
+ * overflowed. */
+WUI_TK_EXPORT wui_tk_status wui_tk_scene_add_grid_slot_px(
+    wui_tk_scene *scene, wui_tk_rect2i bounds, uint32_t slot);
 
 /* Appends a proportional UTF-8 text run in pixel space to scene, copying the bytes of utf8 and
  * of style->family into scene. bounds is the layout box in the coordinates of the current

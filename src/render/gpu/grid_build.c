@@ -21,6 +21,8 @@
 #include <string.h>
 #if defined(__aarch64__)
 #include <arm_neon.h>
+#elif defined(__SSE2__)
+#include <emmintrin.h>
 #endif
 
 #define ATLAS_MAP_INITIAL_CAP (1u << 11)
@@ -99,6 +101,7 @@ struct gpu_row_cache_key {
     int32_t rect_x;
     int32_t cw;
     int32_t ch;
+    int32_t col_start;
     int32_t cols;
     int32_t cells_x;
     bool reverse_video;
@@ -114,20 +117,25 @@ struct gpu_row_slice {
     uint32_t cnt[4];
 };
 
-/* Cross-frame per-row GPU instance cache. Swapping b->streams[0..3] with spare[0..3] at the
- * start of build_grid turns the previous frame's streams into a read-only source with zero
- * extra copies; prev_rows and cur_rows track each row's slice offsets across the four grid
- * streams (BG, INK, SUBPX, DECO). */
+/* Cross-frame per-row GPU instance cache. For the single-grid path, swapping
+ * b->streams[0..3] with spare[0..3] at the start of build_grid turns the previous frame's
+ * streams into a read-only source with zero extra copies. Embedded grid slots instead
+ * copy their own stream slices through cur_spare[0..3] so multiple slots coexist in
+ * b->streams[0..3] without overwriting each other. */
 struct wui_tk_gpu_row_cache {
     struct gpu_row_cache_key key;
     struct wui_tk_gpu_stream spare[4];
+    struct wui_tk_gpu_stream cur_spare[4];
     struct gpu_row_slice *prev_rows;
     struct gpu_row_slice *cur_rows;
+    uint64_t prev_frame;
+    int prev_r0;
     int prev_n;
     int prev_cap;
     int cur_cap;
     uint32_t *hash_slots;
     uint32_t hash_cap;
+    uint8_t prev_swapped_mask;
     bool valid;
 };
 #endif
@@ -308,6 +316,36 @@ static void cmd_whole_stream(
     c->start = 0u;
     c->count = n;
     c->mode_mask |= mode_mask;
+}
+
+static void cmd_stream_range(
+    struct wui_tk_gpu_build *b, enum wui_tk_gpu_cmd_kind kind,
+    enum wui_tk_gpu_stream_id stream, uint32_t start, uint32_t count,
+    wui_tk_rect2i scissor, uint16_t mode_mask) {
+    if (!count) {
+        return;
+    }
+    if (b->n_cmds == b->cap_cmds) {
+        uint32_t cap = b->cap_cmds ? b->cap_cmds * 2u : 64u;
+        struct wui_tk_gpu_cmd *p =
+            (struct wui_tk_gpu_cmd *)realloc(b->cmds, (size_t)cap * sizeof(*p));
+        if (!p) {
+            b->failed = true;
+            return;
+        }
+        b->cmds = p;
+        b->cap_cmds = cap;
+    }
+    b->cmds[b->n_cmds++] = (struct wui_tk_gpu_cmd){
+        .scissor = scissor,
+        .start = start,
+        .count = count,
+        .kind = (uint8_t)kind,
+        .stream = (uint8_t)stream,
+        .image = 0,
+        .rclip = b->active_rclip,
+        .mode_mask = mode_mask,
+    };
 }
 #endif
 
@@ -863,7 +901,9 @@ static void bg_flush(struct grid_walk *w) {
 static void bg_add(struct grid_walk *w, int c0, int c1, uint32_t bg) {
     bg |= 0xFF000000u;
     if (bg == w->default_bg) {
-        bg_flush(w);
+        if (w->run_open) {
+            bg_flush(w);
+        }
         return;
     }
     if (w->run_open && w->run_x1 == c0 && w->run_bg == bg) {
@@ -879,6 +919,37 @@ static void bg_add(struct grid_walk *w, int c0, int c1, uint32_t bg) {
 
 static void grid_run(void *ctx, int32_t c0, int32_t c1, uint32_t bg) {
     bg_add((struct grid_walk *)ctx, c0, c1, bg);
+}
+
+static inline void write_grid_glyph(
+    struct wui_tk_gpu_glyph_inst *out,
+    float x, float y, float w, float h,
+    float u, float v, const float color[4], uint32_t mode) {
+#if defined(__SSE2__)
+    _mm_storeu_ps(out->rect, _mm_set_ps(h, w, y, x));
+    _mm_storeu_ps(out->uv, _mm_set_ps(v + h, u + w, v, u));
+    _mm_storeu_ps(out->color, _mm_loadu_ps(color));
+    _mm_storeu_si128(
+        (__m128i *)(void *)&out->mode,
+        _mm_set_epi32(0, 0, (int)WUI_TK_GPU_BLEND_PREMUL, (int)mode));
+#else
+    out->rect[0] = x;
+    out->rect[1] = y;
+    out->rect[2] = w;
+    out->rect[3] = h;
+    out->uv[0] = u;
+    out->uv[1] = v;
+    out->uv[2] = u + w;
+    out->uv[3] = v + h;
+    out->color[0] = color[0];
+    out->color[1] = color[1];
+    out->color[2] = color[2];
+    out->color[3] = color[3];
+    out->mode = mode;
+    out->blend = WUI_TK_GPU_BLEND_PREMUL;
+    out->pad[0] = 0u;
+    out->pad[1] = 0u;
+#endif
 }
 
 static int32_t grid_text(
@@ -899,10 +970,6 @@ static int32_t grid_text(
     if (b->failed) {
         return end;
     }
-    uint32_t count = (uint32_t)(end - first);
-    if (!stream_reserve(b, WUI_TK_GPU_ST_INK, count)) {
-        return end;
-    }
 
     const struct grid_geometry *geo = w->geo;
     const int cw = geo->cw;
@@ -912,13 +979,18 @@ static int32_t grid_text(
 
     float fg_color[4];
     opaque_color_of(fg, 1.0f, fg_color);
+    static const float color_white[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
 
     const uint32_t variant = (uint32_t)(style & WUI_TK_FONT_STYLE_VARIANT_MASK);
     const struct wui_tk_gpu_ascii_entry *l0_row = b->atlas.ascii_l0->entries[variant];
+    /* Reserve ST_SUBPX and ST_INK lazily on first glyph of each kind so
+     * subpixel-only frames avoid reserving ST_INK altogether. */
+    struct wui_tk_gpu_stream *subpx_s = &b->streams[WUI_TK_GPU_ST_SUBPX];
+    struct wui_tk_gpu_glyph_inst *subpx_base = NULL;
+    struct wui_tk_gpu_glyph_inst *subpx_out = NULL;
     struct wui_tk_gpu_stream *ink_s = &b->streams[WUI_TK_GPU_ST_INK];
-    struct wui_tk_gpu_glyph_inst *ink_base =
-        (struct wui_tk_gpu_glyph_inst *)(void *)ink_s->data;
-    struct wui_tk_gpu_glyph_inst *ink_out = ink_base + ink_s->n;
+    struct wui_tk_gpu_glyph_inst *ink_base = NULL;
+    struct wui_tk_gpu_glyph_inst *ink_out = NULL;
 
     for (int32_t col = first; col < end; col++, cell_x += cw, text += stride) {
         uint32_t cp = *text;
@@ -929,65 +1001,53 @@ static int32_t grid_text(
                 break;
             }
         }
-        if (WUI_TK_EXPECT(e->kind == KIND_ALPHA, 1)) {
-            int rows = (int)e->rows < ch ? (int)e->rows : ch;
-            if (WUI_TK_EXPECT(e->w > 0u && rows > 0, 1)) {
-                ink_out->rect[0] = (float)(cell_x + e->x_offset);
-                ink_out->rect[1] = row_y;
-                ink_out->rect[2] = (float)e->w;
-                ink_out->rect[3] = (float)rows;
-                ink_out->uv[0] = (float)e->x;
-                ink_out->uv[1] = (float)e->y;
-                ink_out->uv[2] = (float)(e->x + e->w);
-                ink_out->uv[3] = (float)(e->y + rows);
-                ink_out->color[0] = fg_color[0];
-                ink_out->color[1] = fg_color[1];
-                ink_out->color[2] = fg_color[2];
-                ink_out->color[3] = 1.0f;
-                ink_out->mode = WUI_TK_GPU_MODE_ALPHA;
-                ink_out->blend = WUI_TK_GPU_BLEND_PREMUL;
-                ink_out->pad[0] = 0u;
-                ink_out->pad[1] = 0u;
-                ink_out++;
-            }
-        } else if (e->kind == KIND_SUBPX) {
-            int rows = (int)e->rows < ch ? (int)e->rows : ch;
-            if (e->w > 0u && rows > 0) {
-                struct wui_tk_gpu_glyph_inst *in = push_glyph(b, WUI_TK_GPU_ST_SUBPX);
-                if (!in) {
+        uint8_t kind = e->kind;
+        if (kind == KIND_NONE) {
+            continue;
+        }
+        int rows = (int)e->rows < ch ? (int)e->rows : ch;
+        if (WUI_TK_EXPECT(e->w == 0u || rows <= 0, 0)) {
+            continue;
+        }
+        if (kind == KIND_SUBPX) {
+            if (!subpx_out) {
+                uint32_t rem = (uint32_t)(end - col);
+                if (rem > subpx_s->cap - subpx_s->n &&
+                    !stream_reserve(b, WUI_TK_GPU_ST_SUBPX, rem)) {
                     break;
                 }
-                rect_to_vec4((float)(cell_x + e->x_offset), row_y,
-                             (float)e->w, (float)rows, in->rect);
-                rect_to_vec4((float)e->x, (float)e->y,
-                             (float)(e->x + e->w), (float)(e->y + rows), in->uv);
-                memcpy(in->color, fg_color, sizeof(in->color));
-                in->mode = WUI_TK_GPU_MODE_SUBPX;
-                in->blend = WUI_TK_GPU_BLEND_PREMUL;
-                in->pad[0] = 0u;
-                in->pad[1] = 0u;
+                subpx_base = (struct wui_tk_gpu_glyph_inst *)(void *)subpx_s->data;
+                subpx_out = subpx_base + subpx_s->n;
             }
-        } else if (e->kind == KIND_COLOR) {
-            int rows = (int)e->rows < ch ? (int)e->rows : ch;
-            if (e->w > 0u && rows > 0) {
-                ink_out->rect[0] = (float)(cell_x + e->x_offset);
-                ink_out->rect[1] = row_y;
-                ink_out->rect[2] = (float)e->w;
-                ink_out->rect[3] = (float)rows;
-                ink_out->uv[0] = (float)e->x;
-                ink_out->uv[1] = (float)e->y;
-                ink_out->uv[2] = (float)(e->x + e->w);
-                ink_out->uv[3] = (float)(e->y + rows);
-                white_of(1.0f, ink_out->color);
-                ink_out->mode = WUI_TK_GPU_MODE_COLOR;
-                ink_out->blend = WUI_TK_GPU_BLEND_PREMUL;
-                ink_out->pad[0] = 0u;
-                ink_out->pad[1] = 0u;
-                ink_out++;
+            write_grid_glyph(
+                subpx_out++,
+                (float)(cell_x + e->x_offset), row_y, (float)e->w, (float)rows,
+                (float)e->x, (float)e->y, fg_color, WUI_TK_GPU_MODE_SUBPX);
+        } else if (kind == KIND_ALPHA || kind == KIND_COLOR) {
+            if (!ink_out) {
+                uint32_t rem = (uint32_t)(end - col);
+                if (rem > ink_s->cap - ink_s->n &&
+                    !stream_reserve(b, WUI_TK_GPU_ST_INK, rem)) {
+                    break;
+                }
+                ink_base = (struct wui_tk_gpu_glyph_inst *)(void *)ink_s->data;
+                ink_out = ink_base + ink_s->n;
             }
+            bool is_color = (kind == KIND_COLOR);
+            write_grid_glyph(
+                ink_out++,
+                (float)(cell_x + e->x_offset), row_y, (float)e->w, (float)rows,
+                (float)e->x, (float)e->y,
+                is_color ? color_white : fg_color,
+                is_color ? WUI_TK_GPU_MODE_COLOR : WUI_TK_GPU_MODE_ALPHA);
         }
     }
-    ink_s->n = (uint32_t)(ink_out - ink_base);
+    if (subpx_out) {
+        subpx_s->n = (uint32_t)(subpx_out - subpx_base);
+    }
+    if (ink_out) {
+        ink_s->n = (uint32_t)(ink_out - ink_base);
+    }
     return end;
 }
 
@@ -1227,6 +1287,7 @@ static bool gpu_row_cache_key_eq(
            a->rect_x == b->rect_x &&
            a->cw == b->cw &&
            a->ch == b->ch &&
+           a->col_start == b->col_start &&
            a->cols == b->cols &&
            a->cells_x == b->cells_x &&
            a->reverse_video == b->reverse_video &&
@@ -1248,6 +1309,20 @@ static void copy_glyph_insts_shift_y(
         vst1q_f32(dst[i].uv, uv);
         vst1q_f32(dst[i].color, col);
         vst1q_u32(&dst[i].mode, meta);
+    }
+#elif defined(__SSE2__)
+    /* Fuse the shift in registers so GCC does not split this into memcpy plus a
+     * store-forwarding-stalling read-modify-write loop on rect[1]. */
+    const __m128 v_dy = _mm_set_ps(0.0f, 0.0f, dy, 0.0f);
+    for (uint32_t i = 0u; i < count; i++) {
+        __m128 r = _mm_loadu_ps(src[i].rect);
+        __m128 uv = _mm_loadu_ps(src[i].uv);
+        __m128 col = _mm_loadu_ps(src[i].color);
+        __m128i meta = _mm_loadu_si128((const __m128i *)(const void *)&src[i].mode);
+        _mm_storeu_ps(dst[i].rect, _mm_add_ps(r, v_dy));
+        _mm_storeu_ps(dst[i].uv, uv);
+        _mm_storeu_ps(dst[i].color, col);
+        _mm_storeu_si128((__m128i *)(void *)&dst[i].mode, meta);
     }
 #else
     for (uint32_t i = 0u; i < count; i++) {
@@ -1546,6 +1621,437 @@ static bool build_grid(
         }
     }
     return ok;
+}
+
+#define WUI_TK_GPU_SLOT_ROW_CACHE_LIMIT 256u
+
+static void row_cache_release(struct wui_tk_gpu_row_cache *rc) {
+    if (!rc) {
+        return;
+    }
+    for (int i = 0; i < 4; i++) {
+        free(rc->spare[i].data);
+        free(rc->cur_spare[i].data);
+    }
+    free(rc->prev_rows);
+    free(rc->cur_rows);
+    free(rc->hash_slots);
+    *rc = (struct wui_tk_gpu_row_cache){0};
+}
+
+static struct wui_tk_gpu_row_cache *slot_row_cache_get(
+    struct wui_tk_gpu_build *b, uint32_t slot) {
+    if (slot >= WUI_TK_GPU_SLOT_ROW_CACHE_LIMIT) {
+        return NULL;
+    }
+    if (slot >= b->slot_row_cache_count) {
+        uint32_t next_count = slot + 1u;
+        struct wui_tk_gpu_row_cache *p = (struct wui_tk_gpu_row_cache *)realloc(
+            b->slot_row_caches, (size_t)next_count * sizeof(*p));
+        if (!p) {
+            return NULL;
+        }
+        memset(p + b->slot_row_cache_count, 0,
+               (size_t)(next_count - b->slot_row_cache_count) * sizeof(*p));
+        b->slot_row_caches = p;
+        b->slot_row_cache_count = next_count;
+    }
+    return &b->slot_row_caches[slot];
+}
+
+static bool build_grid_slot(
+    struct wui_tk_gpu_build *b, wui_tk_font_session *fonts,
+    const wui_tk_grid_view *grid, uint32_t slot, wui_tk_rect2i eff_clip,
+    bool has_later_slot, bool repaint) {
+    if (!fonts || !grid || !grid->ops || grid->cells.x <= 0 || grid->cells.y <= 0 ||
+        wui_tk_rect2i_is_empty(eff_clip)) {
+        return true;
+    }
+    wui_tk_font_instance *font = wui_tk_grid_font_resolve(fonts, &grid->font);
+    if (!font) {
+        return true;
+    }
+    const wui_tk_cell_metrics *metrics = wui_tk_font_instance_metrics(font);
+    if (!metrics || metrics->cell_w <= 0 || metrics->cell_h <= 0) {
+        return true;
+    }
+    wui_tk_rect2i fill_rect = wui_tk_rect2i_intersect(grid->rect, eff_clip);
+    if (wui_tk_rect2i_is_empty(fill_rect)) {
+        return true;
+    }
+
+    int32_t cw = metrics->cell_w;
+    int32_t ch = metrics->cell_h;
+    int32_t r0 = 0;
+    if (fill_rect.y > grid->rect.y) {
+        int64_t top = ((int64_t)fill_rect.y - grid->rect.y) / ch;
+        r0 = top > grid->cells.y ? grid->cells.y : (int32_t)top;
+    }
+    int64_t r1_64 = ((int64_t)fill_rect.y + fill_rect.height - grid->rect.y + ch - 1) / ch;
+    int32_t r1 = r1_64 <= r0 ? r0 : (r1_64 > grid->cells.y ? grid->cells.y : (int32_t)r1_64);
+
+    int32_t c0 = 0;
+    if (fill_rect.x > grid->rect.x) {
+        int64_t left = ((int64_t)fill_rect.x - grid->rect.x) / cw;
+        /* Include one neighbor column so glyph overhang and wide heads stay intact. */
+        if (left > 0) {
+            left--;
+        }
+        c0 = left > grid->cells.x ? grid->cells.x : (int32_t)left;
+    }
+    int64_t c1_64 = ((int64_t)fill_rect.x + fill_rect.width - grid->rect.x + cw - 1) / cw + 1;
+    int32_t c1 = c1_64 <= c0 ? c0 : (c1_64 > grid->cells.x ? grid->cells.x : (int32_t)c1_64);
+
+    struct grid_geometry geo = {
+        .grid = grid,
+        .font = font,
+        .rect = grid->rect,
+        .cw = cw,
+        .ch = ch,
+        .cols = c1,
+        .rows = r1,
+    };
+    struct grid_walk w = {
+        .b = b,
+        .geo = &geo,
+        .decor = wui_tk_decor_get(b->decor, metrics),
+        .font_version = wui_tk_font_instance_cache_key(font),
+        .default_bg = grid->default_bg | 0xFF000000u,
+        .cursor_color = grid->cursor_color,
+    };
+    struct wui_tk_decor_key dk = wui_tk_decor_key_of(metrics);
+    w.decor_version =
+        wui_tk_hash64_finish(((uint64_t)(uint32_t)dk.cw << 32) | (uint32_t)dk.ch) ^
+        wui_tk_hash64_finish(((uint64_t)(uint32_t)dk.baseline << 32) | (uint32_t)dk.thickness);
+
+    struct wui_tk_gpu_ascii_l0 *l0 = b->atlas.ascii_l0;
+    if (l0->font_version != w.font_version || l0->atlas_gen != b->atlas.gen) {
+        memset(l0->entries, 0, sizeof(l0->entries));
+        l0->font_version = w.font_version;
+        l0->atlas_gen = b->atlas.gen;
+    }
+
+    wui_tk_font_session *session = wui_tk_font_instance_session(font);
+    struct gpu_row_cache_key cur_key = {
+        .ops = grid->ops,
+        .font_version = w.font_version,
+        .atlas_gen = b->atlas.gen,
+        .decor_version = w.decor_version,
+        .palette_gen = grid->palette_gen,
+        .intern_epoch = wui_tk_glyph_intern_epoch(session),
+        .default_fg = grid->default_fg,
+        .default_bg = grid->default_bg,
+        .cursor_color = grid->cursor_color,
+        .selection_fg = grid->selection_fg,
+        .selection_bg = grid->selection_bg,
+        .rect_x = geo.rect.x,
+        .cw = cw,
+        .ch = ch,
+        .col_start = c0,
+        .cols = c1 - c0,
+        .cells_x = grid->cells.x,
+        .reverse_video = grid->reverse_video,
+        .blink_on = grid->blink_on,
+        .has_decor = (w.decor != NULL),
+    };
+
+    int32_t vis_rows = r1 - r0;
+    struct wui_tk_gpu_row_cache *rc = slot_row_cache_get(b, slot);
+    /* Swap empty streams directly with rc->spare[s] when no later grid slot can append
+     * to them, matching build_grid()'s zero-copy path without touching cur_spare. */
+    uint8_t swapped_mask = 0u;
+    if (rc && !has_later_slot) {
+        for (int s = 0; s < 4; s++) {
+            if (b->streams[s].n == 0u) {
+                swapped_mask |= (uint8_t)(1u << s);
+            }
+        }
+    }
+    bool swap_match = rc && swapped_mask == rc->prev_swapped_mask &&
+                      (swapped_mask == 0u || rc->prev_frame + 1u == b->frame);
+    bool use_cache = rc && rc->valid && !repaint && swap_match &&
+                     gpu_row_cache_key_eq(&rc->key, &cur_key);
+    for (int s = 0; s < 4; s++) {
+        if ((swapped_mask & (1u << s)) != 0u) {
+            struct wui_tk_gpu_stream tmp = b->streams[s];
+            b->streams[s] = rc->spare[s];
+            rc->spare[s] = tmp;
+            b->streams[s].n = 0u;
+        }
+    }
+    if (use_cache) {
+        struct gpu_row_slice *tmp_rows = rc->prev_rows;
+        rc->prev_rows = rc->cur_rows;
+        rc->cur_rows = tmp_rows;
+        int tmp_cap = rc->prev_cap;
+        rc->prev_cap = rc->cur_cap;
+        rc->cur_cap = tmp_cap;
+    } else if (rc) {
+        rc->valid = false;
+    }
+    uint32_t read_base[4] = {
+        (rc && (rc->prev_swapped_mask & 1u) != 0u) ? 1u : 0u, 0u, 0u, 0u,
+    };
+
+    bool record_rows = false;
+    if (rc && vis_rows > 0) {
+        if (vis_rows <= rc->cur_cap) {
+            record_rows = true;
+        } else {
+            struct gpu_row_slice *p = (struct gpu_row_slice *)realloc(
+                rc->cur_rows, (size_t)vis_rows * sizeof(*p));
+            if (p) {
+                rc->cur_rows = p;
+                rc->cur_cap = vis_rows;
+                record_rows = true;
+            }
+        }
+    }
+
+    uint32_t base[4] = {
+        b->streams[0].n, b->streams[1].n, b->streams[2].n, b->streams[3].n,
+    };
+    struct wui_tk_gpu_glyph_inst *fill = push_glyph(b, WUI_TK_GPU_ST_BG);
+    if (!fill) {
+        if (rc) {
+            rc->valid = false;
+        }
+        return false;
+    }
+    rect2i_to_vec4(fill_rect, fill->rect);
+    rect_to_vec4(0.0f, 0.0f, 0.0f, 0.0f, fill->uv);
+    opaque_color_of(w.default_bg, 1.0f, fill->color);
+    fill->mode = WUI_TK_GPU_MODE_SOLID;
+    fill->blend = WUI_TK_GPU_BLEND_PREMUL;
+    fill->pad[0] = 0u;
+    fill->pad[1] = 0u;
+
+    uint32_t row_base[4] = {
+        b->streams[0].n, b->streams[1].n, b->streams[2].n, b->streams[3].n,
+    };
+
+    const wui_tk_grid_walk_sink sink = {
+        .cell = grid_cell,
+        .run = grid_run,
+        .text = grid_text,
+        .ctx = &w,
+    };
+
+    bool walk_reserved = false;
+    bool hash_built = false;
+    bool hash_failed = false;
+    uint32_t hash_mask = 0u;
+    int last_delta = 0;
+    int32_t total = grid->cells.x;
+    bool all_hit_unmoved = use_cache && r0 == rc->prev_r0 && vis_rows == rc->prev_n;
+
+    for (int32_t row = r0; row < r1 && !b->failed && !b->atlas.full; row++) {
+        int row_idx = row - r0;
+        uint64_t rk = grid->ops->row_key ? grid->ops->row_key(grid->source, row) : 0u;
+        wui_tk_grid_line_size ls = grid->ops->line_size
+            ? grid->ops->line_size(grid->source, row)
+            : WUI_TK_LINE_SINGLE;
+        int32_t cur_row_y = geo.rect.y + row * ch;
+        uint32_t start[4] = {
+            b->streams[0].n - row_base[0],
+            b->streams[1].n - row_base[1],
+            b->streams[2].n - row_base[2],
+            b->streams[3].n - row_base[3],
+        };
+        w.row_uncacheable = false;
+
+        int hit_idx = -1;
+        if (use_cache && rk != 0u) {
+            uint8_t ls_u8 = (uint8_t)ls;
+            if (row_slice_matches(rc, row_idx, rk, ls_u8)) {
+                hit_idx = row_idx;
+            } else if (row_slice_matches(rc, row_idx + 1, rk, ls_u8)) {
+                hit_idx = row_idx + 1;
+                last_delta = -1;
+            } else if (row_slice_matches(rc, row_idx - 1, rk, ls_u8)) {
+                hit_idx = row_idx - 1;
+                last_delta = 1;
+            } else if (last_delta != 0 && row_slice_matches(rc, row_idx - last_delta, rk, ls_u8)) {
+                hit_idx = row_idx - last_delta;
+            } else if (!hash_failed) {
+                if (!hash_built) {
+                    hash_built = row_cache_build_hash(rc, &hash_mask);
+                    hash_failed = !hash_built;
+                }
+                if (hash_built) {
+                    hit_idx = row_cache_find_hash(rc, hash_mask, rk, ls_u8);
+                    if (hit_idx >= 0) {
+                        last_delta = row_idx - hit_idx;
+                    }
+                }
+            }
+        }
+
+        if (hit_idx >= 0) {
+            const struct gpu_row_slice *src = &rc->prev_rows[hit_idx];
+            float dy = (float)(cur_row_y - src->row_y);
+            if (hit_idx != row_idx || dy != 0.0f) {
+                all_hit_unmoved = false;
+            }
+            for (int s = 0; s < 4; s++) {
+                uint32_t cnt = src->cnt[s];
+                if (cnt == 0u) {
+                    continue;
+                }
+                if (!stream_reserve(b, (enum wui_tk_gpu_stream_id)s, cnt)) {
+                    break;
+                }
+                const struct wui_tk_gpu_glyph_inst *s_ptr =
+                    (const struct wui_tk_gpu_glyph_inst *)(const void *)rc->spare[s].data +
+                    read_base[s] + src->off[s];
+                struct wui_tk_gpu_glyph_inst *d_ptr =
+                    (struct wui_tk_gpu_glyph_inst *)(void *)b->streams[s].data +
+                    b->streams[s].n;
+                if (dy == 0.0f) {
+                    memcpy(d_ptr, s_ptr, (size_t)cnt * sizeof(*d_ptr));
+                } else {
+                    copy_glyph_insts_shift_y(d_ptr, s_ptr, cnt, dy);
+                }
+                b->streams[s].n += cnt;
+            }
+        } else {
+            all_hit_unmoved = false;
+            if (!walk_reserved) {
+                if (!wui_tk_grid_walk_reserve(total)) {
+                    b->failed = true;
+                    break;
+                }
+                walk_reserved = true;
+            }
+            w.row = row;
+            w.line_size = ls;
+            bool double_w = (ls != WUI_TK_LINE_SINGLE);
+            int32_t logical_cols = double_w
+                ? (total / 2 > 0 ? total / 2 : (total > 0 ? 1 : 0))
+                : total;
+            int32_t c0_walk = double_w ? c0 / 2 : c0;
+            int32_t c1_walk = double_w ? (c1 + 1) / 2 : c1;
+            if (c1_walk > logical_cols) {
+                c1_walk = logical_cols;
+            }
+            if (c0_walk < c1_walk) {
+                if (!wui_tk_grid_walk_row_cols(font, grid, row, logical_cols, c0_walk, c1_walk,
+                                               WUI_TK_GRID_WALK_PEEK, &sink)) {
+                    b->failed = true;
+                    break;
+                }
+                bg_flush(&w);
+            }
+        }
+
+        if (record_rows) {
+            rc->cur_rows[row_idx] = (struct gpu_row_slice){
+                .key = w.row_uncacheable ? 0u : rk,
+                .row_y = cur_row_y,
+                .line_size = (uint8_t)ls,
+                .off = { start[0], start[1], start[2], start[3] },
+                .cnt = {
+                    (b->streams[0].n - row_base[0]) - start[0],
+                    (b->streams[1].n - row_base[1]) - start[1],
+                    (b->streams[2].n - row_base[2]) - start[2],
+                    (b->streams[3].n - row_base[3]) - start[3],
+                },
+            };
+        }
+    }
+
+    bool ok = !b->failed && !b->atlas.full;
+    if (rc) {
+        if (ok && record_rows && wui_tk_glyph_intern_epoch(session) == cur_key.intern_epoch) {
+            bool copy_ok = true;
+            if (!all_hit_unmoved && swapped_mask != 0x0Fu) {
+                for (int s = 0; s < 4; s++) {
+                    if ((swapped_mask & (1u << s)) != 0u) {
+                        continue;
+                    }
+                    uint32_t cnt = b->streams[s].n - row_base[s];
+                    if (cnt > rc->cur_spare[s].cap) {
+                        uint32_t cap = rc->cur_spare[s].cap ? rc->cur_spare[s].cap : 256u;
+                        while (cap < cnt) {
+                            cap = cap > UINT32_MAX / 2u ? cnt : cap * 2u;
+                        }
+                        uint8_t *p = (uint8_t *)realloc(
+                            rc->cur_spare[s].data,
+                            (size_t)cap * sizeof(struct wui_tk_gpu_glyph_inst));
+                        if (!p) {
+                            copy_ok = false;
+                            break;
+                        }
+                        rc->cur_spare[s].data = p;
+                        rc->cur_spare[s].cap = cap;
+                    }
+                    if (cnt > 0u) {
+                        memcpy(rc->cur_spare[s].data,
+                               b->streams[s].data +
+                                   (size_t)row_base[s] * sizeof(struct wui_tk_gpu_glyph_inst),
+                               (size_t)cnt * sizeof(struct wui_tk_gpu_glyph_inst));
+                    }
+                    rc->cur_spare[s].n = cnt;
+                }
+                if (copy_ok) {
+                    for (int s = 0; s < 4; s++) {
+                        if ((swapped_mask & (1u << s)) != 0u) {
+                            continue;
+                        }
+                        struct wui_tk_gpu_stream tmp = rc->spare[s];
+                        rc->spare[s] = rc->cur_spare[s];
+                        rc->cur_spare[s] = tmp;
+                    }
+                }
+            } else if (all_hit_unmoved && swapped_mask == 0u) {
+                struct gpu_row_slice *tmp_rows = rc->prev_rows;
+                rc->prev_rows = rc->cur_rows;
+                rc->cur_rows = tmp_rows;
+                int tmp_cap = rc->prev_cap;
+                rc->prev_cap = rc->cur_cap;
+                rc->cur_cap = tmp_cap;
+            }
+            if (copy_ok) {
+                rc->key = cur_key;
+                rc->prev_frame = b->frame;
+                rc->prev_r0 = r0;
+                rc->prev_n = vis_rows;
+                rc->prev_swapped_mask = swapped_mask;
+                rc->valid = true;
+            } else {
+                rc->valid = false;
+            }
+        } else {
+            rc->valid = false;
+        }
+    }
+    if (!ok) {
+        return false;
+    }
+
+    int64_t gx1 = (int64_t)grid->rect.x + (int64_t)grid->cells.x * (int64_t)cw;
+    int64_t gy1 = (int64_t)grid->rect.y + (int64_t)grid->cells.y * (int64_t)ch;
+    int64_t cx0 = fill_rect.x > grid->rect.x ? fill_rect.x : grid->rect.x;
+    int64_t cy0 = fill_rect.y > grid->rect.y ? fill_rect.y : grid->rect.y;
+    int64_t cx1 = (int64_t)fill_rect.x + fill_rect.width;
+    int64_t cy1 = (int64_t)fill_rect.y + fill_rect.height;
+    if (gx1 < cx1) cx1 = gx1;
+    if (gy1 < cy1) cy1 = gy1;
+    wui_tk_rect2i cell_scissor = (cx1 > cx0 && cy1 > cy0)
+        ? wui_tk_rect2i_make((int32_t)cx0, (int32_t)cy0, (int32_t)(cx1 - cx0), (int32_t)(cy1 - cy0))
+        : wui_tk_rect2i_make(0, 0, 0, 0);
+
+    cmd_stream_range(b, WUI_TK_GPU_CMD_GLYPH, WUI_TK_GPU_ST_BG,
+                     base[0], b->streams[0].n - base[0], eff_clip, WUI_TK_GPU_CMD_MODE_SOLID);
+    cmd_stream_range(b, WUI_TK_GPU_CMD_GLYPH, WUI_TK_GPU_ST_INK,
+                     base[1], b->streams[1].n - base[1], cell_scissor,
+                     WUI_TK_GPU_CMD_MODE_ALPHA | WUI_TK_GPU_CMD_MODE_COLOR);
+    cmd_stream_range(b, WUI_TK_GPU_CMD_SUBPX, WUI_TK_GPU_ST_SUBPX,
+                     base[2], b->streams[2].n - base[2], cell_scissor, WUI_TK_GPU_CMD_MODE_SUBPX);
+    cmd_stream_range(b, WUI_TK_GPU_CMD_GLYPH, WUI_TK_GPU_ST_DECO,
+                     base[3], b->streams[3].n - base[3], cell_scissor,
+                     WUI_TK_GPU_CMD_MODE_SOLID | WUI_TK_GPU_CMD_MODE_ALPHA);
+    return !b->failed && !b->atlas.full;
 }
 #endif /* WUI_TK_ENABLE_CELL_GRID */
 
@@ -2840,10 +3346,362 @@ static wui_tk_rect2i gpu_op_vis(
     return wui_tk_rect2i_intersect(vis, canvas_rect);
 }
 
+#ifdef WUI_TK_ENABLE_CELL_GRID
+struct gpu_ui_cache_key {
+    const wui_tk_font_session *fonts;
+    wui_tk_rect2i canvas_rect;
+    wui_tk_grid_font ui_font;
+    uint64_t font_epoch;
+    uint64_t atlas_gen;
+    uint64_t scene_hash;
+    uint32_t op_count;
+    uint32_t point_count;
+    uint32_t text_len;
+    uint32_t text_run_count;
+    uint32_t xform_count;
+    uint32_t cpu_image_count;
+    uint32_t scope_count;
+    uint32_t grid_slot_count;
+    bool has_grid_slots;
+    bool cache_shape_masks;
+};
+
+struct gpu_ui_cache_seg {
+    uint32_t cmd_start;
+    uint32_t cmd_count;
+    uint32_t slot;
+    wui_tk_rect2i eff_clip;
+    int16_t rclip;
+    bool has_later_slot;
+    bool is_slot;
+};
+
+/* Compiled ST_UI/ST_SHAPE streams and draw commands for a static scoped UI scene,
+ * split around WUI_TK_OP_GRID_SLOT segments so slot updates replay without re-emitting
+ * UI geometry, ear-clipped paths, or proportional text runs. */
+struct wui_tk_gpu_ui_cache {
+    struct gpu_ui_cache_key key;
+    uint64_t ufont_version;
+    struct wui_tk_gpu_stream ui_stream;
+    struct wui_tk_gpu_stream shape_stream;
+    struct wui_tk_gpu_cmd *cmds;
+    uint32_t n_cmds;
+    uint32_t cap_cmds;
+    struct gpu_ui_cache_seg *segs;
+    uint32_t n_segs;
+    uint32_t cap_segs;
+    struct wui_tk_gpu_rclip *rclips;
+    int n_rclips;
+    int cap_rclips;
+    wui_tk_image_handle *gpu_images;
+    int n_gpu_images;
+    int cap_gpu_images;
+    uint32_t cmd_cursor;
+    uint32_t seg_cmd_start;
+    bool used_ufont;
+    bool recording;
+    bool uncacheable;
+    bool valid;
+};
+
+static void ui_cache_release(struct wui_tk_gpu_ui_cache *c) {
+    if (!c) {
+        return;
+    }
+    free(c->ui_stream.data);
+    free(c->shape_stream.data);
+    free(c->cmds);
+    free(c->segs);
+    free(c->rclips);
+    free(c->gpu_images);
+    *c = (struct wui_tk_gpu_ui_cache){0};
+}
+
+static bool ui_cache_key_eq(
+    const struct gpu_ui_cache_key *a, const struct gpu_ui_cache_key *b) {
+    return a->fonts == b->fonts &&
+           wui_tk_rect2i_eq(a->canvas_rect, b->canvas_rect) &&
+           a->ui_font.size_pt == b->ui_font.size_pt &&
+           a->ui_font.scale_120 == b->ui_font.scale_120 &&
+           a->font_epoch == b->font_epoch &&
+           a->atlas_gen == b->atlas_gen &&
+           a->scene_hash == b->scene_hash &&
+           a->op_count == b->op_count &&
+           a->point_count == b->point_count &&
+           a->text_len == b->text_len &&
+           a->text_run_count == b->text_run_count &&
+           a->xform_count == b->xform_count &&
+           a->cpu_image_count == b->cpu_image_count &&
+           a->scope_count == b->scope_count &&
+           a->grid_slot_count == b->grid_slot_count &&
+           a->has_grid_slots == b->has_grid_slots &&
+           a->cache_shape_masks == b->cache_shape_masks;
+}
+
+static struct gpu_ui_cache_key ui_cache_key_of(
+    const struct wui_tk_gpu_build *b, const struct wui_tk_gpu_grid_frame *frame,
+    const wui_tk_scene *scene, wui_tk_rect2i canvas_rect) {
+    uint64_t font_epoch = 0u;
+    if (frame->fonts) {
+        (void)wui_tk_font_get_epoch(frame->fonts, &font_epoch);
+    }
+    uint64_t h = UINT64_C(14695981039346656037);
+    for (uint32_t i = 0u; i < scene->scope_count; i++) {
+        const wui_tk_scene_scope *sc = &scene->scopes[i];
+        uint64_t ink0 = ((uint64_t)(uint32_t)sc->ink.x << 32) | (uint32_t)sc->ink.y;
+        uint64_t ink1 = ((uint64_t)(uint32_t)sc->ink.width << 32) | (uint32_t)sc->ink.height;
+        uint64_t range = ((uint64_t)(uint32_t)sc->first_op << 32) | (uint32_t)sc->end_op;
+        h = (h ^ sc->key) * UINT64_C(1099511628211);
+        h = (h ^ sc->hash) * UINT64_C(1099511628211);
+        h = (h ^ ink0) * UINT64_C(1099511628211);
+        h = (h ^ ink1) * UINT64_C(1099511628211);
+        h = (h ^ range) * UINT64_C(1099511628211);
+    }
+    wui_tk_grid_font norm_font = {
+        .size_pt = frame->ui_font.size_pt > 0 ? frame->ui_font.size_pt : 0,
+        .scale_120 = frame->ui_font.scale_120 ? frame->ui_font.scale_120 : 120u,
+    };
+    return (struct gpu_ui_cache_key){
+        .fonts = frame->fonts,
+        .canvas_rect = canvas_rect,
+        .ui_font = norm_font,
+        .font_epoch = font_epoch,
+        .atlas_gen = b->atlas.gen,
+        .scene_hash = h,
+        .op_count = scene->op_count,
+        .point_count = scene->point_count,
+        .text_len = scene->text_len,
+        .text_run_count = scene->text_run_count,
+        .xform_count = scene->xform_count,
+        .cpu_image_count = scene->cpu_image_count,
+        .scope_count = scene->scope_count,
+        .grid_slot_count = frame->grid_slot_count,
+        .has_grid_slots = frame->grid_slots != NULL,
+        .cache_shape_masks = b->cache_shape_masks,
+    };
+}
+
+static bool ui_cache_grow_buf(void **ptr, uint32_t *cap, uint32_t need, size_t elem) {
+    if (need <= *cap) {
+        return true;
+    }
+    uint32_t next = *cap ? *cap : 64u;
+    while (next < need) {
+        next = next > UINT32_MAX / 2u ? need : next * 2u;
+    }
+    void *p = realloc(*ptr, (size_t)next * elem);
+    if (!p) {
+        return false;
+    }
+    *ptr = p;
+    *cap = next;
+    return true;
+}
+
+static void ui_cache_flush_cmds(
+    struct wui_tk_gpu_ui_cache *c, const struct wui_tk_gpu_build *b) {
+    if (!c || !c->recording || c->uncacheable) {
+        return;
+    }
+    uint32_t avail = b->n_cmds > c->cmd_cursor ? b->n_cmds - c->cmd_cursor : 0u;
+    if (avail > 0u) {
+        for (uint32_t k = 0u; k < avail; k++) {
+            if (b->cmds[c->cmd_cursor + k].image > 0) {
+                /* External CPU image slots rely on per-frame upload tracking (b->images[].frame). */
+                c->uncacheable = true;
+                return;
+            }
+        }
+        if (avail > UINT32_MAX - c->n_cmds ||
+            !ui_cache_grow_buf((void **)&c->cmds, &c->cap_cmds, c->n_cmds + avail,
+                               sizeof(*c->cmds))) {
+            c->uncacheable = true;
+            return;
+        }
+        memcpy(c->cmds + c->n_cmds, b->cmds + c->cmd_cursor,
+               (size_t)avail * sizeof(*c->cmds));
+        c->n_cmds += avail;
+    }
+    c->cmd_cursor = b->n_cmds;
+    if (c->n_cmds > c->seg_cmd_start) {
+        if (c->n_segs == UINT32_MAX ||
+            !ui_cache_grow_buf((void **)&c->segs, &c->cap_segs, c->n_segs + 1u,
+                               sizeof(*c->segs))) {
+            c->uncacheable = true;
+            return;
+        }
+        c->segs[c->n_segs++] = (struct gpu_ui_cache_seg){
+            .cmd_start = c->seg_cmd_start,
+            .cmd_count = c->n_cmds - c->seg_cmd_start,
+            .is_slot = false,
+        };
+        c->seg_cmd_start = c->n_cmds;
+    }
+}
+
+static void ui_cache_record_slot(
+    struct wui_tk_gpu_ui_cache *c, const struct wui_tk_gpu_build *b,
+    uint32_t slot, wui_tk_rect2i eff_clip, int16_t rclip, bool has_later_slot) {
+    if (!c || !c->recording || c->uncacheable) {
+        return;
+    }
+    ui_cache_flush_cmds(c, b);
+    if (c->uncacheable) {
+        return;
+    }
+    if (c->n_segs == UINT32_MAX ||
+        !ui_cache_grow_buf((void **)&c->segs, &c->cap_segs, c->n_segs + 1u,
+                           sizeof(*c->segs))) {
+        c->uncacheable = true;
+        return;
+    }
+    c->segs[c->n_segs++] = (struct gpu_ui_cache_seg){
+        .slot = slot,
+        .eff_clip = eff_clip,
+        .rclip = rclip,
+        .has_later_slot = has_later_slot,
+        .is_slot = true,
+    };
+}
+
+static void ui_cache_finish_record(
+    struct wui_tk_gpu_ui_cache *c, const struct wui_tk_gpu_build *b,
+    const struct gpu_ui_cache_key *key, wui_tk_font_instance *ufont, bool used_ufont) {
+    if (!c || !c->recording) {
+        return;
+    }
+    if (c->uncacheable || b->failed || b->atlas.full) {
+        c->recording = false;
+        c->valid = false;
+        return;
+    }
+    ui_cache_flush_cmds(c, b);
+    c->recording = false;
+    if (c->uncacheable) {
+        c->valid = false;
+        return;
+    }
+    uint32_t ui_n = b->streams[WUI_TK_GPU_ST_UI].n;
+    uint32_t shape_n = b->streams[WUI_TK_GPU_ST_SHAPE].n;
+    if (ui_n > 0u) {
+        if (!ui_cache_grow_buf((void **)&c->ui_stream.data, &c->ui_stream.cap, ui_n,
+                               sizeof(struct wui_tk_gpu_glyph_inst))) {
+            c->valid = false;
+            return;
+        }
+        memcpy(c->ui_stream.data, b->streams[WUI_TK_GPU_ST_UI].data,
+               (size_t)ui_n * sizeof(struct wui_tk_gpu_glyph_inst));
+    }
+    c->ui_stream.n = ui_n;
+
+    if (shape_n > 0u) {
+        if (!ui_cache_grow_buf((void **)&c->shape_stream.data, &c->shape_stream.cap, shape_n,
+                               sizeof(struct wui_tk_gpu_shape_inst))) {
+            c->valid = false;
+            return;
+        }
+        memcpy(c->shape_stream.data, b->streams[WUI_TK_GPU_ST_SHAPE].data,
+               (size_t)shape_n * sizeof(struct wui_tk_gpu_shape_inst));
+    }
+    c->shape_stream.n = shape_n;
+
+    if (b->n_rclips > 0) {
+        uint32_t rc_cap = c->cap_rclips > 0 ? (uint32_t)c->cap_rclips : 0u;
+        if (!ui_cache_grow_buf((void **)&c->rclips, &rc_cap, (uint32_t)b->n_rclips,
+                               sizeof(*c->rclips))) {
+            c->valid = false;
+            return;
+        }
+        c->cap_rclips = (int)rc_cap;
+        memcpy(c->rclips, b->rclips, (size_t)b->n_rclips * sizeof(*c->rclips));
+    }
+    c->n_rclips = b->n_rclips;
+
+    if (b->n_gpu_images > 0) {
+        uint32_t gi_cap = c->cap_gpu_images > 0 ? (uint32_t)c->cap_gpu_images : 0u;
+        if (!ui_cache_grow_buf((void **)&c->gpu_images, &gi_cap, (uint32_t)b->n_gpu_images,
+                               sizeof(*c->gpu_images))) {
+            c->valid = false;
+            return;
+        }
+        c->cap_gpu_images = (int)gi_cap;
+        memcpy(c->gpu_images, b->gpu_images, (size_t)b->n_gpu_images * sizeof(*c->gpu_images));
+    }
+    c->n_gpu_images = b->n_gpu_images;
+
+    c->key = *key;
+    c->used_ufont = used_ufont;
+    c->ufont_version = (used_ufont && ufont) ? wui_tk_font_instance_cache_key(ufont) : 0u;
+    c->valid = true;
+}
+
+static bool ui_cache_replay(
+    struct wui_tk_gpu_build *b, const struct wui_tk_gpu_ui_cache *c,
+    const struct wui_tk_gpu_grid_frame *frame) {
+    if (c->n_rclips > 0) {
+        if (!wui_tk_grow_i32(&b->rclips, &b->cap_rclips, c->n_rclips, sizeof(*b->rclips))) {
+            b->failed = true;
+            return false;
+        }
+        memcpy(b->rclips, c->rclips, (size_t)c->n_rclips * sizeof(*c->rclips));
+        b->n_rclips = c->n_rclips;
+    }
+    if (c->n_gpu_images > 0) {
+        if (!wui_tk_grow_i32(&b->gpu_images, &b->cap_gpu_images, c->n_gpu_images,
+                             sizeof(*b->gpu_images))) {
+            b->failed = true;
+            return false;
+        }
+        memcpy(b->gpu_images, c->gpu_images, (size_t)c->n_gpu_images * sizeof(*c->gpu_images));
+        b->n_gpu_images = c->n_gpu_images;
+    }
+    if (c->ui_stream.n > 0u) {
+        if (!stream_reserve(b, WUI_TK_GPU_ST_UI, c->ui_stream.n)) {
+            return false;
+        }
+        memcpy(b->streams[WUI_TK_GPU_ST_UI].data, c->ui_stream.data,
+               (size_t)c->ui_stream.n * sizeof(struct wui_tk_gpu_glyph_inst));
+        b->streams[WUI_TK_GPU_ST_UI].n = c->ui_stream.n;
+    }
+    if (c->shape_stream.n > 0u) {
+        if (!stream_reserve(b, WUI_TK_GPU_ST_SHAPE, c->shape_stream.n)) {
+            return false;
+        }
+        memcpy(b->streams[WUI_TK_GPU_ST_SHAPE].data, c->shape_stream.data,
+               (size_t)c->shape_stream.n * sizeof(struct wui_tk_gpu_shape_inst));
+        b->streams[WUI_TK_GPU_ST_SHAPE].n = c->shape_stream.n;
+    }
+    for (uint32_t i = 0u; i < c->n_segs && !b->failed && !b->atlas.full; i++) {
+        const struct gpu_ui_cache_seg *seg = &c->segs[i];
+        if (!seg->is_slot) {
+            if (seg->cmd_count > UINT32_MAX - b->n_cmds ||
+                !WUI_TK_GROW(b->cmds, b->cap_cmds, b->n_cmds + seg->cmd_count)) {
+                b->failed = true;
+                return false;
+            }
+            memcpy(b->cmds + b->n_cmds, c->cmds + seg->cmd_start,
+                   (size_t)seg->cmd_count * sizeof(*b->cmds));
+            b->n_cmds += seg->cmd_count;
+        } else {
+            b->active_rclip = seg->rclip;
+            (void)build_grid_slot(
+                b, frame->fonts, &frame->grid_slots[seg->slot], seg->slot,
+                seg->eff_clip, seg->has_later_slot, frame->repaint);
+            b->active_rclip = -1;
+        }
+    }
+    b->active_rclip = -1;
+    return !b->failed && !b->atlas.full;
+}
+#endif
+
 static bool build_scene(
     struct wui_tk_gpu_build *b, wui_tk_font_session *fonts, wui_tk_font_instance *ufont,
     const wui_tk_grid_font *ui_font_desc, const wui_tk_scene *scene,
-    wui_tk_rect2i canvas_rect, wui_tk_rect2i clip, bool allow_mixed_instances) {
+    wui_tk_rect2i canvas_rect, wui_tk_rect2i clip, bool allow_mixed_instances,
+    const struct wui_tk_grid_view *grid_slots, uint32_t grid_slot_count, bool repaint,
+    struct wui_tk_gpu_ui_cache *ui_rec, bool *out_used_ufont,
+    wui_tk_font_instance **out_ufont) {
     wui_tk_rect2i inline_stack[32];
     wui_tk_rect2i *stack = b->clips ? b->clips : inline_stack;
     int stack_cap = b->clips ? b->cap_clips : (int)(sizeof(inline_stack) / sizeof(inline_stack[0]));
@@ -2851,6 +3709,7 @@ static bool build_scene(
     struct gpu_rclip_stack_entry rclip_stack[16];
     int rclip_count = 0;
     bool ufont_resolved = (ufont != NULL);
+    bool used_ufont = false;
     const wui_tk_vec2i canvas_size = { canvas_rect.width, canvas_rect.height };
 
     if (!allow_mixed_instances && scene->instance_count > 0u) {
@@ -3030,12 +3889,51 @@ static bool build_scene(
             }
             break;
         }
+        case WUI_TK_OP_GRID_SLOT:
+#ifdef WUI_TK_ENABLE_CELL_GRID
+            if (grid_slots && op->data_offset < grid_slot_count && fonts &&
+                !op_outside_clip(scene, op, clip)) {
+                wui_tk_rect2i eff_clip = wui_tk_rect2i_intersect(
+                    wui_tk_rect2i_intersect(clip, op->bounds_px), canvas_rect);
+                if (!wui_tk_rect2i_is_empty(eff_clip)) {
+                    bool has_later_slot = false;
+                    for (uint32_t j = i + 1u; j < scene->op_count; j++) {
+                        if (scene->ops[j].kind == WUI_TK_OP_GRID_SLOT &&
+                            scene->ops[j].data_offset < grid_slot_count) {
+                            has_later_slot = true;
+                            break;
+                        }
+                    }
+                    b->active_rclip = gpu_rclip_resolve(
+                        b, rclip_stack, rclip_count, eff_clip);
+                    if (ui_rec) {
+                        ui_cache_record_slot(
+                            ui_rec, b, op->data_offset, eff_clip, b->active_rclip,
+                            has_later_slot);
+                    }
+                    (void)build_grid_slot(
+                        b, fonts, &grid_slots[op->data_offset], op->data_offset,
+                        eff_clip, has_later_slot, repaint);
+                    if (ui_rec && ui_rec->recording) {
+                        ui_rec->cmd_cursor = b->n_cmds;
+                    }
+                    b->active_rclip = -1;
+                }
+            }
+#else
+            (void)grid_slots;
+            (void)grid_slot_count;
+            (void)repaint;
+            (void)ui_rec;
+#endif
+            break;
         case WUI_TK_OP_GRID_TEXT:
             if (!op_outside_clip(scene, op, clip)) {
                 if (!ufont_resolved && fonts) {
                     ufont = wui_tk_grid_font_resolve(fonts, ui_font_desc);
                     ufont_resolved = true;
                 }
+                used_ufont = true;
                 b->active_rclip = gpu_rclip_resolve(
                     b, rclip_stack, rclip_count, gpu_op_vis(scene, op, clip, canvas_rect));
                 scene_text(b, ufont, scene, op, clip, canvas_rect);
@@ -3060,6 +3958,12 @@ static bool build_scene(
         }
     }
     b->active_rclip = -1;
+    if (out_used_ufont) {
+        *out_used_ufont = used_ufont;
+    }
+    if (out_ufont) {
+        *out_ufont = ufont;
+    }
     return !b->failed && !b->atlas.full;
 }
 
@@ -3085,7 +3989,8 @@ static bool build_frame(
             base->count = 1u;
             base->mode_mask |= WUI_TK_GPU_CMD_MODE_SOLID;
             if (!build_scene(b, frame->fonts, geo.font, NULL, frame->behind_cells,
-                             canvas_rect, geo.rect, false)) {
+                             canvas_rect, geo.rect, false, NULL, 0u, false,
+                             NULL, NULL, NULL)) {
                 return false;
             }
             if (b->streams[WUI_TK_GPU_ST_BG].n > 1u) {
@@ -3105,7 +4010,8 @@ static bool build_frame(
         }
         if (frame->behind_text && wui_tk_scene_is_valid(frame->behind_text) &&
             !build_scene(b, frame->fonts, geo.font, NULL, frame->behind_text,
-                         canvas_rect, geo.rect, false)) {
+                         canvas_rect, geo.rect, false, NULL, 0u, false,
+                         NULL, NULL, NULL)) {
             return false;
         }
         wui_tk_rect2i cell_scissor = wui_tk_rect2i_make(
@@ -3118,14 +4024,63 @@ static bool build_frame(
                          WUI_TK_GPU_CMD_MODE_SOLID | WUI_TK_GPU_CMD_MODE_ALPHA);
         if (frame->graphics && wui_tk_scene_is_valid(frame->graphics) &&
             !build_scene(b, frame->fonts, geo.font, NULL, frame->graphics,
-                         canvas_rect, geo.rect, false)) {
+                         canvas_rect, geo.rect, false, NULL, 0u, false,
+                         NULL, NULL, NULL)) {
             return false;
         }
     }
     const wui_tk_scene *scene = frame->ui;
     if (scene && wui_tk_scene_is_valid(scene)) {
+        /* Restrict compiled UI caching to embedded grid-slot frames so single-grid
+         * callers and text-run parity fixtures (which redirect baked glyphs in place
+         * via shape_epoch without bumping wui_tk_font_get_epoch) are unaffected. */
+        bool cacheable = frame->grid_slot_count > 0u &&
+                         scene->scope_count > 0u &&
+                         scene->instance_count == 0u &&
+                         b->streams[WUI_TK_GPU_ST_UI].n == 0u &&
+                         b->streams[WUI_TK_GPU_ST_SHAPE].n == 0u &&
+                         b->n_cmds == 0u &&
+                         b->n_rclips == 0 &&
+                         b->n_gpu_images == 0;
+        if (cacheable) {
+            if (!b->ui_cache) {
+                b->ui_cache = (struct wui_tk_gpu_ui_cache *)calloc(1u, sizeof(*b->ui_cache));
+            }
+            struct wui_tk_gpu_ui_cache *c = b->ui_cache;
+            if (c) {
+                struct gpu_ui_cache_key key = ui_cache_key_of(b, frame, scene, canvas_rect);
+                bool hit = c->valid && ui_cache_key_eq(&c->key, &key);
+                if (hit && c->used_ufont && frame->fonts) {
+                    wui_tk_font_instance *ufont =
+                        wui_tk_grid_font_resolve(frame->fonts, &frame->ui_font);
+                    hit = ufont && wui_tk_font_instance_cache_key(ufont) == c->ufont_version;
+                }
+                if (hit) {
+                    return ui_cache_replay(b, c, frame);
+                }
+                c->n_cmds = 0u;
+                c->n_segs = 0u;
+                c->cmd_cursor = 0u;
+                c->seg_cmd_start = 0u;
+                c->used_ufont = false;
+                c->uncacheable = false;
+                c->valid = false;
+                c->recording = true;
+                bool used_ufont = false;
+                wui_tk_font_instance *ufont = NULL;
+                bool ok = build_scene(
+                    b, frame->fonts, NULL, &frame->ui_font, scene,
+                    canvas_rect, canvas_rect, false,
+                    frame->grid_slots, frame->grid_slot_count, frame->repaint,
+                    c, &used_ufont, &ufont);
+                ui_cache_finish_record(c, b, &key, ufont, used_ufont);
+                return ok;
+            }
+        }
         if (!build_scene(b, frame->fonts, NULL, &frame->ui_font, scene,
-                         canvas_rect, canvas_rect, false)) {
+                         canvas_rect, canvas_rect, false,
+                         frame->grid_slots, frame->grid_slot_count, frame->repaint,
+                         NULL, NULL, NULL)) {
             return false;
         }
     }
@@ -3139,7 +4094,8 @@ static bool build_scene_only(
     begin_build(b);
     const wui_tk_rect2i canvas_rect = wui_tk_rect2i_from_pos_size(wui_tk_vec2i_splat(0), canvas);
     if (scene && wui_tk_scene_is_valid(scene)) {
-        if (!build_scene(b, fonts, NULL, ui_font, scene, canvas_rect, canvas_rect, true)) {
+        if (!build_scene(b, fonts, NULL, ui_font, scene, canvas_rect, canvas_rect, true,
+                         NULL, 0u, false, NULL, NULL, NULL)) {
             return false;
         }
     }
@@ -3185,15 +4141,14 @@ void wui_tk_gpu_build_release(struct wui_tk_gpu_build *b) {
     free(b->atlas.uploads);
 #ifdef WUI_TK_ENABLE_CELL_GRID
     free(b->atlas.ascii_l0);
-    if (b->row_cache) {
-        for (int i = 0; i < 4; i++) {
-            free(b->row_cache->spare[i].data);
-        }
-        free(b->row_cache->prev_rows);
-        free(b->row_cache->cur_rows);
-        free(b->row_cache->hash_slots);
-        free(b->row_cache);
+    row_cache_release(b->row_cache);
+    free(b->row_cache);
+    for (uint32_t i = 0u; i < b->slot_row_cache_count; i++) {
+        row_cache_release(&b->slot_row_caches[i]);
     }
+    free(b->slot_row_caches);
+    ui_cache_release(b->ui_cache);
+    free(b->ui_cache);
     wui_tk_decor_cache_destroy(b->decor);
 #endif
     *b = (struct wui_tk_gpu_build){0};
@@ -3255,6 +4210,13 @@ void wui_tk_gpu_build_abort(struct wui_tk_gpu_build *b) {
 #ifdef WUI_TK_ENABLE_CELL_GRID
     if (b->row_cache) {
         b->row_cache->valid = false;
+    }
+    for (uint32_t i = 0u; i < b->slot_row_cache_count; i++) {
+        b->slot_row_caches[i].valid = false;
+    }
+    if (b->ui_cache) {
+        b->ui_cache->valid = false;
+        b->ui_cache->recording = false;
     }
 #endif
 }

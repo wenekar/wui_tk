@@ -23,6 +23,31 @@ typedef struct wui_tk_cpu_image_source {
     void *user;
 } wui_tk_cpu_image_source;
 
+/* Paints an embedded WUI_TK_OP_GRID_SLOT op clipped to clip_px onto out_xrgb. */
+typedef void (*wui_tk_cpu_grid_slot_fn)(
+    void *user,
+    uint32_t slot,
+    wui_tk_rect2i bounds_px,
+    wui_tk_rect2i clip_px,
+    uint32_t *out_xrgb,
+    int32_t width,
+    int32_t height,
+    int32_t stride_pixels);
+
+void wui_tk_render_scene_cpu_clipped_ex(
+    const wui_tk_scene *scene,
+    wui_tk_font_session *fonts,
+    const wui_tk_grid_font *ui_font,
+    const wui_tk_cpu_image_source *images,
+    uint32_t *out_xrgb,
+    int32_t width,
+    int32_t height,
+    int32_t stride_pixels,
+    wui_tk_rect2i clip,
+    uint32_t skip_draw_before,
+    wui_tk_cpu_grid_slot_fn grid_slot_cb,
+    void *grid_slot_user);
+
 wui_tk_status wui_tk_render_scene_cpu_images(
     const wui_tk_scene *scene,
     wui_tk_font_session *fonts,

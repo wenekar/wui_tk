@@ -481,6 +481,11 @@ typedef struct wui_tk_gpu_grid_frame {
     uint32_t base;
     bool repaint;
     uint8_t reserved[3];
+    /* Optional embedded grid views referenced by WUI_TK_OP_GRID_SLOT ops in ui.
+     * Borrowed for the duration of the draw call. Ignored when grid_slot_count is 0. */
+    const struct wui_tk_grid_view *grid_slots;
+    uint32_t grid_slot_count;
+    uint32_t reserved2;
 } wui_tk_gpu_grid_frame;
 
 /* Renders and presents a cell-grid frame onto fb->drawable when backed by GPU.

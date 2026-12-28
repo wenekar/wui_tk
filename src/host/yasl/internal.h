@@ -290,6 +290,7 @@ void wui_tk_yasl_apply_geometry(
 wui_tk_yasl_titlebar wui_tk_yasl_titlebar_of(const struct yasl_surface_info *info);
 void wui_tk_yasl_ui_closing(wui_tk_yasl_window *w);
 void wui_tk_yasl_ui_destroy(wui_tk_yasl_window *w);
+void wui_tk_yasl_ui_scene_cache_drop(struct wui_tk_yasl_ui *ui);
 void wui_tk_yasl_menu_relayout(wui_tk_yasl_window *w);
 void wui_tk_yasl_menu_reap(wui_tk_yasl_window *w);
 wui_tk_surface *wui_tk_yasl_ui_surface_of(

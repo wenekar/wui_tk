@@ -3322,10 +3322,11 @@ static wui_tk_gpu_grid_status mtl_draw_grid_frame(
 
     float cc[4];
     wui_tk_gpu_color(frame->base, 1.0f, cc);
+    bool has_any_grid = frame->grid || frame->grid_slot_count > 0u;
     bool may_partial = cache_valid && fb->history && surface && !fb->transaction &&
-        frame->ui && !frame->grid && !frame->graphics && !frame->behind_cells && !frame->behind_text &&
+        frame->ui && !has_any_grid && !frame->graphics && !frame->behind_cells && !frame->behind_text &&
         frame->ui_damage && !wui_tk_damage_is_all(frame->ui_damage) && !frame->repaint && !fb->fresh;
-    if (frame->ui && !frame->grid) {
+    if (frame->ui && !has_any_grid) {
         mtl_grid_optimize_and_cull(&g->build, fb->size, !may_partial, cc);
     }
 
@@ -3375,7 +3376,7 @@ static wui_tk_gpu_grid_status mtl_draw_grid_frame(
     /* Only pure UI frames have a damage contract for the entire frame. For
      * large changes a direct render wins over reading back the cached color. */
     if (fb->history && surface && !drawable.texture.framebufferOnly && !fb->transaction &&
-        frame->ui && !frame->grid && !frame->graphics && !frame->behind_cells && !frame->behind_text &&
+        frame->ui && !has_any_grid && !frame->graphics && !frame->behind_cells && !frame->behind_text &&
         frame->ui_damage && !wui_tk_damage_is_all(frame->ui_damage) && !frame->repaint && !fb->fresh) {
         wui_tk_rect2i dirty = wui_tk_rect2i_intersect(wui_tk_damage_bounds(frame->ui_damage), canvas);
         if ((int64_t)dirty.width * dirty.height <= (int64_t)canvas.width * canvas.height / 3) {

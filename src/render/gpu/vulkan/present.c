@@ -130,7 +130,8 @@ bool wui_tk_vk_acquire_image(wui_tk_gpu_target *target, uint64_t wait_ns,
         }
     }
 
-    uint64_t acq_start_ns = wui_tk_time_now_ns();
+    bool track_wait = sc->uses_timing && sc->has_target_domain;
+    uint64_t acq_start_ns = track_wait ? wui_tk_time_now_ns() : 0u;
     uint32_t acq_idx = 0u;
     if (!acquire_sem_slot(target, wait_ns, observed_completed, &acq_idx)) {
         if (out_vr) {
@@ -159,8 +160,12 @@ bool wui_tk_vk_acquire_image(wui_tk_gpu_target *target, uint64_t wait_ns,
         vr = ctx->vk.AcquireNextImageKHR(
             ctx->device, sc->swapchain, wait_ns, acq_sem, VK_NULL_HANDLE, &image_index);
     }
-    uint64_t acq_end_ns = wui_tk_time_now_ns();
-    target->last_acquire_wait_ns = acq_end_ns >= acq_start_ns ? (acq_end_ns - acq_start_ns) : 0u;
+    if (track_wait) {
+        uint64_t acq_end_ns = wui_tk_time_now_ns();
+        target->last_acquire_wait_ns = acq_end_ns >= acq_start_ns ? (acq_end_ns - acq_start_ns) : 0u;
+    } else {
+        target->last_acquire_wait_ns = 0u;
+    }
 
     if (out_vr) {
         *out_vr = vr;
@@ -602,7 +607,11 @@ enum wui_tk_vk_present_status wui_tk_vk_present(wui_tk_gpu_target *target, uint3
     }
 
     VkResult pres = ctx->vk.QueuePresentKHR(ctx->graphics_queue, &pinfo);
-    uint64_t submit_ns = wui_tk_time_now_ns();
+    bool tracked = hook != NULL && hook->report != NULL &&
+                   (req.flags & WUI_TK_GPU_PRESENT_TRACK) != 0u;
+    bool need_submit_ns = ring_idx >= 0 || tracked ||
+                          (pres != VK_SUCCESS && pres != VK_SUBOPTIMAL_KHR);
+    uint64_t submit_ns = need_submit_ns ? wui_tk_time_now_ns() : 0u;
 
     enum wui_tk_vk_present_status status = WUI_TK_VK_PRESENT_NOT_SHOWN;
     if (pres == VK_SUCCESS) {

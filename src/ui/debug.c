@@ -465,6 +465,8 @@ static const char *op_kind_name(const wui_tk_scene_op *op) {
     case WUI_TK_OP_GRID_TEXT:
     case WUI_TK_OP_TEXT_RUN:
         return "text";
+    case WUI_TK_OP_GRID_SLOT:
+        return "grid_slot";
     default:
         return "?";
     }
@@ -884,6 +886,10 @@ static void write_op(
         write_color(j, wui_tk_color_to_argb32(op->color0));
         break;
     }
+    case WUI_TK_OP_GRID_SLOT:
+        wui_tk_json_key(j, "slot");
+        wui_tk_json_int(j, (int64_t)op->data_offset);
+        break;
     default:
         wui_tk_json_key(j, "color");
         write_color(j, wui_tk_color_to_argb32(op->color0));

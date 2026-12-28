@@ -1738,6 +1738,9 @@ static uint64_t px_hash_op(uint64_t h, const wui_tk_scene *s, const wui_tk_scene
             h = px_hash_bytes(h, s->text_buf + r->text_offset, r->text_len);
         }
     }
+    if (op->kind == WUI_TK_OP_GRID_SLOT) {
+        h = px_hash_u64(h, (uint64_t)op->data_offset);
+    }
     if (op->kind == WUI_TK_OP_GRID_TEXT) {
         uint64_t gt0 = (uint64_t)(uint32_t)op->grid_text.advance |
                        ((uint64_t)(uint32_t)op->grid_text.cell_h << 32);
@@ -2483,6 +2486,25 @@ wui_tk_status wui_tk_scene_add_grid_text_px(
     return px_commit_op(scene, op);
 }
 
+wui_tk_status wui_tk_scene_add_grid_slot_px(
+    wui_tk_scene *scene, wui_tk_rect2i bounds, uint32_t slot) {
+    if (!scene) {
+        return WUI_TK_ERR_INVALID_ARG;
+    }
+    if (scene->overflow) {
+        return WUI_TK_ERR_OVERFLOW;
+    }
+    if (wui_tk_rect2i_is_empty(bounds)) {
+        return WUI_TK_OK;
+    }
+    wui_tk_scene_op *op = px_alloc_op(scene, WUI_TK_OP_GRID_SLOT, bounds);
+    if (!op) {
+        return WUI_TK_ERR_OUT_OF_MEMORY;
+    }
+    op->data_offset = slot;
+    return px_commit_op(scene, op);
+}
+
 static bool px_text_length_valid(float v, float max) {
     return isfinite(v) && v >= 0.0f && v <= max;
 }
@@ -2772,6 +2794,8 @@ bool wui_tk_scene_op_draws(const wui_tk_scene_op *op) {
     case WUI_TK_OP_PUSH_XFORM:
     case WUI_TK_OP_POP_XFORM:
         return false;
+    case WUI_TK_OP_GRID_SLOT:
+        return !wui_tk_rect2i_is_empty(op->bounds_px);
     case WUI_TK_OP_BLEND_RECT:
         return op->opacity > 0u;
     case WUI_TK_OP_CIRCLE:

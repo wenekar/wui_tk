@@ -2119,7 +2119,10 @@ static void render_scene_cpu_clipped_images(
     int32_t width,
     int32_t height,
     int32_t stride_pixels,
-    wui_tk_rect2i clip);
+    wui_tk_rect2i clip,
+    uint32_t skip_draw_before,
+    wui_tk_cpu_grid_slot_fn grid_slot_cb,
+    void *grid_slot_user);
 
 wui_tk_status wui_tk_render_scene_cpu_images(
     const wui_tk_scene *scene,
@@ -2168,7 +2171,8 @@ wui_tk_status wui_tk_render_scene_cpu_images(
         long scaled = lroundf(safe_dpr * 120.0f);
         wui_tk_grid_font ui_font = { .scale_120 = scaled > 0L ? (uint32_t)scaled : 120u };
         render_scene_cpu_clipped_images(
-            scene, fonts, &ui_font, images, out_xrgb, width, height, stride_pixels, target);
+            scene, fonts, &ui_font, images, out_xrgb, width, height, stride_pixels, target,
+            0u, NULL, NULL);
     }
 
     return WUI_TK_OK;
@@ -4757,7 +4761,10 @@ static void render_scene_cpu_clipped_images(
     int32_t width,
     int32_t height,
     int32_t stride_pixels,
-    wui_tk_rect2i clip) {
+    wui_tk_rect2i clip,
+    uint32_t skip_draw_before,
+    wui_tk_cpu_grid_slot_fn grid_slot_cb,
+    void *grid_slot_user) {
     if (!out_xrgb || !wui_tk_scene_is_valid(scene) ||
         width <= 0 || height <= 0 || stride_pixels < width) {
         return;
@@ -4795,6 +4802,10 @@ static void render_scene_cpu_clipped_images(
     for (uint32_t i = 0u; i < scene->op_count; i++) {
         const wui_tk_scene_op *op = &scene->ops[i];
         if (!(op->flags & WUI_TK_OP_FLAG_PIXEL_COORDS)) {
+            continue;
+        }
+        if (i < skip_draw_before &&
+            op->kind != WUI_TK_OP_PUSH_CLIP && op->kind != WUI_TK_OP_POP_CLIP) {
             continue;
         }
         switch (op->kind) {
@@ -5006,6 +5017,21 @@ static void render_scene_cpu_clipped_images(
                 }
             }
             break;
+        case WUI_TK_OP_GRID_SLOT:
+            if (grid_slot_cb) {
+                wui_tk_rect2i slot_clip = wui_tk_rect2i_intersect(active, op->bounds_px);
+                if (!wui_tk_rect2i_is_empty(slot_clip)) {
+                    bool masked = rclip_count != 0u && px_rclips_save_bg(
+                        &rclip_save, rclips, rclip_count, slot_clip, out_xrgb, stride_pixels);
+                    grid_slot_cb(grid_slot_user, op->data_offset, op->bounds_px, slot_clip,
+                                 out_xrgb, width, height, stride_pixels);
+                    if (masked) {
+                        px_rclips_apply_mask(&rclip_save, rclips, rclip_count,
+                                             out_xrgb, stride_pixels);
+                    }
+                }
+            }
+            break;
         case WUI_TK_OP_GRID_TEXT: {
             if (!fonts) {
                 break;
@@ -5084,6 +5110,24 @@ static void render_scene_cpu_clipped_images(
     }
 }
 
+void wui_tk_render_scene_cpu_clipped_ex(
+    const wui_tk_scene *scene,
+    wui_tk_font_session *fonts,
+    const wui_tk_grid_font *ui_font,
+    const wui_tk_cpu_image_source *images,
+    uint32_t *out_xrgb,
+    int32_t width,
+    int32_t height,
+    int32_t stride_pixels,
+    wui_tk_rect2i clip,
+    uint32_t skip_draw_before,
+    wui_tk_cpu_grid_slot_fn grid_slot_cb,
+    void *grid_slot_user) {
+    render_scene_cpu_clipped_images(
+        scene, fonts, ui_font, images, out_xrgb, width, height, stride_pixels, clip,
+        skip_draw_before, grid_slot_cb, grid_slot_user);
+}
+
 void wui_tk_render_scene_cpu_clipped(
     const wui_tk_scene *scene,
     wui_tk_font_session *fonts,
@@ -5094,7 +5138,8 @@ void wui_tk_render_scene_cpu_clipped(
     int32_t stride_pixels,
     wui_tk_rect2i clip) {
     render_scene_cpu_clipped_images(
-        scene, fonts, ui_font, NULL, out_xrgb, width, height, stride_pixels, clip);
+        scene, fonts, ui_font, NULL, out_xrgb, width, height, stride_pixels, clip,
+        0u, NULL, NULL);
 }
 
 wui_tk_status wui_tk_render_scene_cpu_rgba8(
