@@ -57,8 +57,61 @@ bool wui_tk_widget_finish_new(wui_tk_widget *widget, wui_tk_widget *parent, bool
     return false;
 }
 
+#define WUI_TK_LEAF_MEASURE_SETS 512u
+#define WUI_TK_LEAF_MEASURE_WAYS 4u
+
+typedef struct widget_measure_slot {
+    const wui_tk_widget *widget;
+    const wui_tk_surface *surface;
+    const wui_tk_font_session *fonts;
+    uint64_t a11y_id;
+    uint64_t surf_gen;
+    uint64_t surf_style_gen;
+    uint64_t widget_style_gen;
+    uint64_t font_epoch;
+    wui_tk_constraints constraints;
+    wui_tk_vec2i measured;
+    float metrics_scale;
+    float metrics_body;
+} widget_measure_slot;
+
+static widget_measure_slot g_leaf_measure_cache[WUI_TK_LEAF_MEASURE_SETS][WUI_TK_LEAF_MEASURE_WAYS];
+static uint8_t g_leaf_measure_lru[WUI_TK_LEAF_MEASURE_SETS];
+
+static inline uint8_t leaf_plru4_touch(uint8_t bits, uint32_t way) {
+    static const uint8_t clear_mask[4] = { 0x00u, 0x02u, 0x01u, 0x05u };
+    static const uint8_t set_mask[4]   = { 0x03u, 0x01u, 0x04u, 0x00u };
+    return (uint8_t)((bits & (uint8_t)~clear_mask[way]) | set_mask[way]);
+}
+
+static inline uint32_t leaf_plru4_victim(uint8_t bits) {
+    if ((bits & 1u) == 0u) {
+        return (bits & 2u) != 0u ? 1u : 0u;
+    }
+    return (bits & 4u) != 0u ? 3u : 2u;
+}
+
+static inline uint32_t leaf_measure_set(const wui_tk_widget *widget) {
+    uint64_t k = (uint64_t)(uintptr_t)widget;
+    k ^= k >> 33;
+    k *= UINT64_C(0xFF51AFD7ED558CCD);
+    k ^= k >> 33;
+    return (uint32_t)(k & (WUI_TK_LEAF_MEASURE_SETS - 1u));
+}
+
+static inline void leaf_measure_invalidate(const wui_tk_widget *widget) {
+    uint32_t set = leaf_measure_set(widget);
+    for (uint32_t w = 0u; w < WUI_TK_LEAF_MEASURE_WAYS; w++) {
+        if (g_leaf_measure_cache[set][w].widget == widget) {
+            g_leaf_measure_cache[set][w].widget = NULL;
+        }
+    }
+}
+
 void wui_tk_widget_shutdown(void) {
     atomic_store_explicit(&g_next_accessibility_id, 1u, memory_order_relaxed);
+    memset(g_leaf_measure_cache, 0, sizeof(g_leaf_measure_cache));
+    memset(g_leaf_measure_lru, 0, sizeof(g_leaf_measure_lru));
 }
 
 uint64_t wui_tk_widget_accessibility_id_allocate(void) {
@@ -117,11 +170,59 @@ bool wui_tk_widget_visible(const wui_tk_widget *widget) {
     return widget != NULL;
 }
 
+/* Subtree summary bits stored in the unused bits 3..6 of widget->impl.invalidation so
+ * per-frame prepare, tick, modal lookup, and CSS style transition passes skip inactive
+ * subtrees in O(1) without touching public struct layouts. */
+#define WUI_TK_WIDGET_SUBTREE_PREPARE    ((uint8_t)(1u << 3))
+#define WUI_TK_WIDGET_SUBTREE_TICK       ((uint8_t)(1u << 4))
+#define WUI_TK_WIDGET_SUBTREE_MODAL      ((uint8_t)(1u << 5))
+#define WUI_TK_WIDGET_SUBTREE_STYLE_ANIM ((uint8_t)(1u << 6))
+#define WUI_TK_WIDGET_SUBTREE_PROPAGATE_MASK \
+    ((uint8_t)(WUI_TK_WIDGET_SUBTREE_PREPARE | WUI_TK_WIDGET_SUBTREE_TICK | \
+               WUI_TK_WIDGET_SUBTREE_MODAL | WUI_TK_WIDGET_SUBTREE_STYLE_ANIM))
+
+static void propagate_subtree_flags(wui_tk_widget *widget, uint8_t flags) {
+    if (!flags) {
+        return;
+    }
+    for (wui_tk_widget *p = widget; p; p = p->parent) {
+        uint8_t prev = p->impl.invalidation;
+        if ((prev & flags) == flags) {
+            break;
+        }
+        p->impl.invalidation = (uint8_t)(prev | flags);
+    }
+}
+
+static void recompute_subtree_modal(wui_tk_widget *widget) {
+    for (wui_tk_widget *p = widget; p; p = p->parent) {
+        bool has = p->impl.modal;
+        if (!has) {
+            for (wui_tk_widget *c = p->first_child; c; c = c->next_sibling) {
+                if ((c->impl.invalidation & WUI_TK_WIDGET_SUBTREE_MODAL) != 0u) {
+                    has = true;
+                    break;
+                }
+            }
+        }
+        if (has) {
+            p->impl.invalidation |= WUI_TK_WIDGET_SUBTREE_MODAL;
+            break;
+        }
+        if ((p->impl.invalidation & WUI_TK_WIDGET_SUBTREE_MODAL) == 0u) {
+            break;
+        }
+        p->impl.invalidation &= (uint8_t)~WUI_TK_WIDGET_SUBTREE_MODAL;
+    }
+}
+
 void wui_tk_widget_mark_style_dirty(wui_tk_widget *widget) {
     /* Walk all the way to the root because a newly inserted or unhidden child may
      * already carry the bit while its ancestors cleared theirs in an earlier pass. */
+    uint8_t bits = (uint8_t)(WUI_TK_WIDGET_INVALIDATE_SUBTREE_STYLE |
+                             WUI_TK_WIDGET_SUBTREE_STYLE_ANIM);
     for (wui_tk_widget *p = widget; p; p = p->parent) {
-        p->impl.invalidation |= WUI_TK_WIDGET_INVALIDATE_SUBTREE_STYLE;
+        p->impl.invalidation |= bits;
     }
 }
 
@@ -135,9 +236,19 @@ void wui_tk_widget_init(
     memset(widget, 0, sizeof(*widget));
     widget->ops = ops;
     widget->userdata = userdata;
-    widget->impl.invalidation = WUI_TK_WIDGET_INVALIDATE_MEASURE |
-                                WUI_TK_WIDGET_INVALIDATE_LAYOUT |
-                                WUI_TK_WIDGET_INVALIDATE_SUBTREE_STYLE;
+    uint8_t inv = WUI_TK_WIDGET_INVALIDATE_MEASURE |
+                  WUI_TK_WIDGET_INVALIDATE_LAYOUT |
+                  WUI_TK_WIDGET_INVALIDATE_SUBTREE_STYLE |
+                  WUI_TK_WIDGET_SUBTREE_STYLE_ANIM;
+    if (ops) {
+        if (ops->prepare) {
+            inv |= WUI_TK_WIDGET_SUBTREE_PREPARE;
+        }
+        if (ops->tick) {
+            inv |= WUI_TK_WIDGET_SUBTREE_TICK;
+        }
+    }
+    widget->impl.invalidation = inv;
     widget->impl.accessibility_id = wui_tk_widget_accessibility_id_allocate();
 }
 
@@ -244,6 +355,7 @@ static void invalidate_subtree_style(wui_tk_widget *widget, bool reset_generatio
     if (reset_generation) {
         widget->impl.style_generation = 0u;
     }
+    widget->impl.invalidation |= WUI_TK_WIDGET_SUBTREE_STYLE_ANIM;
     if (widget->first_child) {
         widget->impl.invalidation |= WUI_TK_WIDGET_INVALIDATE_SUBTREE_STYLE;
         for (wui_tk_widget *c = widget->first_child; c; c = c->next_sibling) {
@@ -547,6 +659,11 @@ void wui_tk_widget_set_modal(wui_tk_widget *widget, bool modal) {
         return;
     }
     widget->impl.modal = modal;
+    if (modal) {
+        propagate_subtree_flags(widget, WUI_TK_WIDGET_SUBTREE_MODAL);
+    } else {
+        recompute_subtree_modal(widget);
+    }
     if (widget->impl.surface) {
         wui_tk_surface_sync_modal(widget->impl.surface);
     }
@@ -750,19 +867,36 @@ bool wui_tk_widget_is_captured(const wui_tk_widget *widget) {
 }
 
 void wui_tk_widget_prepare(wui_tk_widget *widget) {
-    if (!widget || widget->impl.destroyed) {
+    if (!widget || widget->impl.destroyed ||
+        (widget->impl.invalidation & WUI_TK_WIDGET_SUBTREE_PREPARE) == 0u) {
         return;
     }
-    if (widget->ops && widget->ops->prepare) {
+    bool has_prepare = (widget->ops && widget->ops->prepare != NULL);
+    if (has_prepare) {
         widget->ops->prepare(widget);
     }
     wui_tk_widget *child = widget->first_child;
     while (!widget->impl.destroyed && child) {
         wui_tk_widget *next = child->next_sibling;
-        if (child->parent == widget) {
+        if (child->parent == widget &&
+            (child->impl.invalidation & WUI_TK_WIDGET_SUBTREE_PREPARE) != 0u) {
             wui_tk_widget_prepare(child);
+            if ((child->impl.invalidation & WUI_TK_WIDGET_SUBTREE_PREPARE) != 0u) {
+                has_prepare = true;
+            }
         }
         child = next;
+    }
+    if (!widget->impl.destroyed && !has_prepare) {
+        for (wui_tk_widget *c = widget->first_child; c; c = c->next_sibling) {
+            if ((c->impl.invalidation & WUI_TK_WIDGET_SUBTREE_PREPARE) != 0u) {
+                has_prepare = true;
+                break;
+            }
+        }
+        if (!has_prepare) {
+            widget->impl.invalidation &= (uint8_t)~WUI_TK_WIDGET_SUBTREE_PREPARE;
+        }
     }
 }
 
@@ -824,6 +958,9 @@ bool wui_tk_widget_insert_child(
     child->parent = parent;
     link_child(parent, child, before);
     parent->impl.child_count++;
+    uint8_t propagate = (uint8_t)((child->impl.invalidation & WUI_TK_WIDGET_SUBTREE_PROPAGATE_MASK) |
+                                  (child->impl.modal ? WUI_TK_WIDGET_SUBTREE_MODAL : 0u));
+    propagate_subtree_flags(parent, propagate);
     invalidate_subtree_style(child, true);
     wui_tk_widget_mark_style_dirty(child);
     wui_tk_widget_part_cache_stale_subtree(child);
@@ -861,6 +998,9 @@ bool wui_tk_widget_remove_child(wui_tk_widget *parent, wui_tk_widget *child) {
     unlink_child(parent, child);
     child->parent = NULL;
     parent->impl.child_count--;
+    if ((child->impl.invalidation & WUI_TK_WIDGET_SUBTREE_MODAL) != 0u || child->impl.modal) {
+        recompute_subtree_modal(parent);
+    }
     wui_tk_widget_part_cache_stale_subtree(child);
 
     wui_tk_widget_detach(child);
@@ -915,12 +1055,14 @@ bool wui_tk_widget_add_children(
 }
 
 static void clear_surface(wui_tk_widget *widget, wui_tk_surface *origin) {
+    leaf_measure_invalidate(widget);
     if (widget->impl.surface == origin) {
         widget->impl.surface = NULL;
     }
     widget->impl.style_valid = false;
     widget->impl.style_generation = 0u;
-    widget->impl.invalidation |= WUI_TK_WIDGET_INVALIDATE_SUBTREE_STYLE;
+    widget->impl.invalidation |= (uint8_t)(WUI_TK_WIDGET_INVALIDATE_SUBTREE_STYLE |
+                                           WUI_TK_WIDGET_SUBTREE_STYLE_ANIM);
     wui_tk_widget_part_cache_stale(widget);
     for (wui_tk_widget *c = widget->first_child; c; c = c->next_sibling) {
         if (!c->impl.surface || c->impl.surface == origin) {
@@ -1010,6 +1152,51 @@ wui_tk_vec2i wui_tk_widget_measure(wui_tk_widget *widget, wui_tk_constraints con
     if (!widget || widget->impl.destroyed) {
         return wui_tk_vec2i_make(0, 0);
     }
+    const wui_tk_surface *surface = widget->impl.surface;
+    bool leaf_cacheable = surface != NULL &&
+                          widget->impl.style_valid &&
+                          !widget->first_child &&
+                          widget->ops != NULL &&
+                          widget->ops->measure_px != NULL &&
+                          widget->ops->measure == NULL;
+    uint32_t cache_set = 0u;
+    uint64_t surf_style_gen = 0u;
+    if (leaf_cacheable) {
+        surf_style_gen = wui_tk_style_context_generation(&surface->impl.style);
+        if (widget->impl.style_generation != surf_style_gen) {
+            leaf_cacheable = false;
+        }
+    }
+    if (leaf_cacheable) {
+        cache_set = leaf_measure_set(widget);
+        if ((widget->impl.invalidation & WUI_TK_WIDGET_INVALIDATE_MEASURE) == 0u) {
+            uint64_t a11y_id = widget->impl.accessibility_id;
+            uint64_t surf_gen = surface->impl.generation;
+            uint64_t font_epoch = surface->impl.font_epoch;
+            const wui_tk_font_session *fonts = surface->impl.fonts;
+            float m_scale = surface->impl.metrics.scale;
+            float m_body = surface->impl.metrics.body_size;
+            for (uint32_t w = 0u; w < WUI_TK_LEAF_MEASURE_WAYS; w++) {
+                const widget_measure_slot *sl = &g_leaf_measure_cache[cache_set][w];
+                if (sl->widget == widget &&
+                    sl->a11y_id == a11y_id &&
+                    sl->surface == surface &&
+                    sl->surf_gen == surf_gen &&
+                    sl->surf_style_gen == surf_style_gen &&
+                    sl->widget_style_gen == surf_style_gen &&
+                    sl->fonts == fonts &&
+                    sl->font_epoch == font_epoch &&
+                    sl->metrics_scale == m_scale &&
+                    sl->metrics_body == m_body &&
+                    wui_tk_vec2i_eq(sl->constraints.min, constraints.min) &&
+                    wui_tk_vec2i_eq(sl->constraints.max, constraints.max)) {
+                    g_leaf_measure_lru[cache_set] = leaf_plru4_touch(g_leaf_measure_lru[cache_set], w);
+                    widget->measured_size = sl->measured;
+                    return sl->measured;
+                }
+            }
+        }
+    }
     widget->impl.invalidation &= (uint8_t)~WUI_TK_WIDGET_INVALIDATE_MEASURE;
     wui_tk_constraints limits = constraints;
     if (limits.min.x != limits.max.x &&
@@ -1031,6 +1218,39 @@ wui_tk_vec2i wui_tk_widget_measure(wui_tk_widget *widget, wui_tk_constraints con
         size = wui_tk_layout_measure(widget, limits);
     }
     widget->measured_size = wui_tk_vec2i_clamp(size, limits.min, limits.max);
+    if (leaf_cacheable && !widget->impl.destroyed && !widget->first_child &&
+        widget->impl.surface == surface &&
+        (widget->impl.invalidation & WUI_TK_WIDGET_INVALIDATE_MEASURE) == 0u) {
+        uint32_t way = WUI_TK_LEAF_MEASURE_WAYS;
+        for (uint32_t w = 0u; w < WUI_TK_LEAF_MEASURE_WAYS; w++) {
+            const widget_measure_slot *sl = &g_leaf_measure_cache[cache_set][w];
+            if (sl->widget == NULL ||
+                (sl->widget == widget &&
+                 wui_tk_vec2i_eq(sl->constraints.min, constraints.min) &&
+                 wui_tk_vec2i_eq(sl->constraints.max, constraints.max))) {
+                way = w;
+                break;
+            }
+        }
+        if (way == WUI_TK_LEAF_MEASURE_WAYS) {
+            way = leaf_plru4_victim(g_leaf_measure_lru[cache_set]);
+        }
+        g_leaf_measure_cache[cache_set][way] = (widget_measure_slot){
+            .widget = widget,
+            .surface = surface,
+            .fonts = surface->impl.fonts,
+            .a11y_id = widget->impl.accessibility_id,
+            .surf_gen = surface->impl.generation,
+            .surf_style_gen = surf_style_gen,
+            .widget_style_gen = widget->impl.style_generation,
+            .font_epoch = surface->impl.font_epoch,
+            .constraints = constraints,
+            .measured = widget->measured_size,
+            .metrics_scale = surface->impl.metrics.scale,
+            .metrics_body = surface->impl.metrics.body_size,
+        };
+        g_leaf_measure_lru[cache_set] = leaf_plru4_touch(g_leaf_measure_lru[cache_set], way);
+    }
     return widget->measured_size;
 }
 
@@ -1117,18 +1337,36 @@ void wui_tk_widget_place(wui_tk_widget *widget, wui_tk_rect2i bounds) {
     }
 }
 
-wui_tk_widget *wui_tk_widget_modal(wui_tk_widget *root) {
+static wui_tk_widget *widget_modal_rec(wui_tk_widget *root) {
     if (!root || root->impl.destroyed || root->impl.hidden || root->impl.pointer_transparent ||
-        wui_tk_widget_is_disabled(root)) {
+        root->impl.disabled) {
+        return NULL;
+    }
+    if ((root->impl.invalidation & WUI_TK_WIDGET_SUBTREE_MODAL) == 0u && !root->impl.modal) {
         return NULL;
     }
     for (wui_tk_widget *c = root->last_child; c; c = c->prev_sibling) {
-        wui_tk_widget *modal = wui_tk_widget_modal(c);
-        if (modal) {
-            return modal;
+        if ((c->impl.invalidation & WUI_TK_WIDGET_SUBTREE_MODAL) != 0u || c->impl.modal) {
+            wui_tk_widget *modal = widget_modal_rec(c);
+            if (modal) {
+                return modal;
+            }
         }
     }
     return root->impl.modal ? root : NULL;
+}
+
+wui_tk_widget *wui_tk_widget_modal(wui_tk_widget *root) {
+    if (!root || root->impl.destroyed || root->impl.hidden || root->impl.pointer_transparent) {
+        return NULL;
+    }
+    if ((root->impl.invalidation & WUI_TK_WIDGET_SUBTREE_MODAL) == 0u && !root->impl.modal) {
+        return NULL;
+    }
+    if (wui_tk_widget_is_disabled(root)) {
+        return NULL;
+    }
+    return widget_modal_rec(root);
 }
 
 static bool takes_pointer(const wui_tk_widget *widget) {
@@ -1151,7 +1389,7 @@ static wui_tk_widget *hit_tree(
         return NULL;
     }
     bool inside = wui_tk_rect2i_contains(widget->bounds, pos);
-    if (reaches_children(widget, pos)) {
+    if ((widget->last_child || widget->impl.scroll) && reaches_children(widget, pos)) {
         if (widget->impl.scroll && wui_tk_scroll_bar_at(widget, pos, bar)) {
             return widget;
         }
@@ -1301,19 +1539,39 @@ bool wui_tk_widget_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
 }
 
 uint64_t wui_tk_widget_tick(wui_tk_widget *widget, uint64_t now_ms) {
-    if (!widget || widget->impl.destroyed || widget->impl.hidden) {
+    if (!widget || widget->impl.destroyed || widget->impl.hidden ||
+        (widget->impl.invalidation & WUI_TK_WIDGET_SUBTREE_TICK) == 0u) {
         return 0u;
     }
-    uint64_t next = (widget->ops && widget->ops->tick) ? widget->ops->tick(widget, now_ms) : 0u;
+    bool has_tick = (widget->ops && widget->ops->tick != NULL);
+    uint64_t next = has_tick ? widget->ops->tick(widget, now_ms) : 0u;
     widget->impl.deadline = next;
     wui_tk_widget *c = widget->first_child;
     while (!widget->impl.destroyed && c) {
         wui_tk_widget *following = c->next_sibling;
-        uint64_t child = wui_tk_widget_tick(c, now_ms);
-        if (child && (!next || child < next)) {
-            next = child;
+        if ((c->impl.invalidation & WUI_TK_WIDGET_SUBTREE_TICK) != 0u) {
+            if (!c->impl.hidden) {
+                uint64_t child = wui_tk_widget_tick(c, now_ms);
+                if (child && (!next || child < next)) {
+                    next = child;
+                }
+            }
+            if ((c->impl.invalidation & WUI_TK_WIDGET_SUBTREE_TICK) != 0u) {
+                has_tick = true;
+            }
         }
         c = following;
+    }
+    if (!widget->impl.destroyed && !has_tick) {
+        for (wui_tk_widget *k = widget->first_child; k; k = k->next_sibling) {
+            if ((k->impl.invalidation & WUI_TK_WIDGET_SUBTREE_TICK) != 0u) {
+                has_tick = true;
+                break;
+            }
+        }
+        if (!has_tick) {
+            widget->impl.invalidation &= (uint8_t)~WUI_TK_WIDGET_SUBTREE_TICK;
+        }
     }
     return next;
 }
@@ -1344,7 +1602,8 @@ static void style_channel_set(
 }
 
 uint64_t wui_tk_widget_animate_style(wui_tk_widget *widget, uint64_t now_ms) {
-    if (!widget || widget->impl.destroyed) {
+    if (!widget || widget->impl.destroyed ||
+        (widget->impl.invalidation & WUI_TK_WIDGET_SUBTREE_STYLE_ANIM) == 0u) {
         return 0u;
     }
     uint64_t next = 0u;
@@ -1397,35 +1656,49 @@ uint64_t wui_tk_widget_animate_style(wui_tk_widget *widget, uint64_t now_ms) {
                 break;
             }
         }
-        float progress = 1.0f;
         if (!settled) {
+            float progress = 1.0f;
             if (now_ms < a->start_ms) {
                 progress = 0.0f;
             } else if (now_ms - a->start_ms < a->duration_ms) {
                 progress = (float)(now_ms - a->start_ms) / (float)a->duration_ms;
             }
-        }
-        float eased = wui_tk_easing_eval(WUI_TK_EASING_EASE_OUT_CUBIC, progress);
-        for (int i = 0; i < WUI_TK_STYLE_CHANNEL_COUNT; i++) {
-            a->current[i] = wui_tk_color_lerp(a->from[i], a->to[i], eased);
-            style_channel_set(style, (wui_tk_style_channel)i, a->current[i]);
-        }
-        a->opacity_current = a->opacity_from + (a->opacity_to - a->opacity_from) * eased;
-        if ((style->has_flags & WUI_TK_CSS_HAS_OPACITY) != 0u) {
-            style->opacity = a->opacity_current;
-        }
-        if (progress < 1.0f) {
-            uint64_t end_ms = a->start_ms + a->duration_ms;
-            uint64_t step_ms = now_ms + UI_STYLE_ANIM_STEP_MS;
-            next = step_ms < end_ms ? step_ms : end_ms;
+            float eased = wui_tk_easing_eval(WUI_TK_EASING_EASE_OUT_CUBIC, progress);
+            for (int i = 0; i < WUI_TK_STYLE_CHANNEL_COUNT; i++) {
+                a->current[i] = wui_tk_color_lerp(a->from[i], a->to[i], eased);
+                style_channel_set(style, (wui_tk_style_channel)i, a->current[i]);
+            }
+            a->opacity_current = a->opacity_from + (a->opacity_to - a->opacity_from) * eased;
+            if ((style->has_flags & WUI_TK_CSS_HAS_OPACITY) != 0u) {
+                style->opacity = a->opacity_current;
+            }
+            if (progress < 1.0f) {
+                uint64_t end_ms = a->start_ms + a->duration_ms;
+                uint64_t step_ms = now_ms + UI_STYLE_ANIM_STEP_MS;
+                next = step_ms < end_ms ? step_ms : end_ms;
+            } else {
+                for (int i = 0; i < WUI_TK_STYLE_CHANNEL_COUNT; i++) {
+                    a->from[i] = a->to[i];
+                }
+                a->opacity_from = a->opacity_to;
+            }
         }
     }
 
+    bool keep_bit = (next != 0u);
     for (wui_tk_widget *c = widget->first_child; c; c = c->next_sibling) {
-        uint64_t child = wui_tk_widget_animate_style(c, now_ms);
-        if (child && (!next || child < next)) {
-            next = child;
+        if ((c->impl.invalidation & WUI_TK_WIDGET_SUBTREE_STYLE_ANIM) != 0u) {
+            uint64_t child = wui_tk_widget_animate_style(c, now_ms);
+            if (child && (!next || child < next)) {
+                next = child;
+            }
+            if ((c->impl.invalidation & WUI_TK_WIDGET_SUBTREE_STYLE_ANIM) != 0u) {
+                keep_bit = true;
+            }
         }
+    }
+    if (!keep_bit) {
+        widget->impl.invalidation &= (uint8_t)~WUI_TK_WIDGET_SUBTREE_STYLE_ANIM;
     }
     return next;
 }
@@ -1436,8 +1709,24 @@ void wui_tk_widget_invalidate_flags(wui_tk_widget *widget, uint32_t flags) {
     }
     if ((flags & WUI_TK_WIDGET_INVALIDATE_MEASURE) != 0u) {
         flags |= WUI_TK_WIDGET_INVALIDATE_LAYOUT;
+        leaf_measure_invalidate(widget);
     }
     uint8_t mask = (uint8_t)(flags & (WUI_TK_WIDGET_INVALIDATE_MEASURE | WUI_TK_WIDGET_INVALIDATE_LAYOUT));
+    if ((widget->style.has_flags & WUI_TK_CSS_HAS_TRANSITION_DURATION) != 0u ||
+        widget->impl.style_anim.valid) {
+        const wui_tk_widget_style_anim *a = &widget->impl.style_anim;
+        bool needs_anim = !a->valid || a->target_dirty ||
+            (widget->style.has_flags & WUI_TK_CSS_HAS_TRANSITION_DURATION) == 0u ||
+            widget->style.transition_duration < 1.0f ||
+            !wui_tk_color_eq(a->current[WUI_TK_STYLE_CHANNEL_BG], widget->style.bg_color) ||
+            !wui_tk_color_eq(a->current[WUI_TK_STYLE_CHANNEL_BORDER], widget->style.border_color) ||
+            !wui_tk_color_eq(a->current[WUI_TK_STYLE_CHANNEL_TEXT], widget->style.text_color) ||
+            ((widget->style.has_flags & WUI_TK_CSS_HAS_OPACITY) != 0u &&
+             a->opacity_current != widget->style.opacity);
+        if (needs_anim) {
+            mask |= WUI_TK_WIDGET_SUBTREE_STYLE_ANIM;
+        }
+    }
     bool visible = true;
     for (wui_tk_widget *p = widget; p; p = p->parent) {
         p->impl.invalidation |= mask;
@@ -1465,6 +1754,7 @@ void wui_tk_widget_destroy(wui_tk_widget *widget) {
         return;
     }
     wui_tk_widget_storage_enter();
+    leaf_measure_invalidate(widget);
     widget->impl.destroyed = true;
     if (widget->parent) {
         (void)wui_tk_widget_remove_child(widget->parent, widget);

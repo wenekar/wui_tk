@@ -728,13 +728,41 @@ struct gpu_draw {
     struct wui_tk_yasl_native *n;
 };
 
-/* Asks for the next frame of one surface. The display paces the answer, even
- * when the window draws unpaced, so a failing draw cannot spin. */
+static uint64_t window_unpaced_retry_due(void *userdata, uint64_t id, uint64_t interval_ns)
+{
+    (void)id;
+    (void)interval_ns;
+    wui_tk_yasl_window *w = userdata;
+    w->frame_timer = 0;
+    if (w->closed || w->suspended ||
+        (w->display_lost && wui_tk_yasl_surface_offline(w->surface))) {
+        return 0;
+    }
+    wui_tk_yasl_window_native_request_draw(w, w->surface);
+    wui_tk_yasl_host_schedule(w->host);
+    return 0;
+}
+
+/* Asks for the next frame of one surface. Paced windows wait for the display;
+ * unpaced main surfaces back off briefly (1 ms) on the event loop so a
+ * transient drop avoids a full display-refresh stall while a persistent
+ * failure still cannot tight-spin. */
 static void window_retry(wui_tk_yasl_window *w, struct yasl_surface *s)
 {
-    if (w && !w->closed && !w->display_lost && s) {
-        yasl_surface_request_frame(s);
+    if (!w || w->closed || w->display_lost || !s) {
+        return;
     }
+    if (w->unpaced && s == w->surface && w->host && w->host->loop) {
+        if (w->frame_timer) {
+            return;
+        }
+        w->frame_timer = yasl_loop_add_timer(
+            w->host->loop, WUI_TK_MS_TO_NS(1), window_unpaced_retry_due, w);
+        if (w->frame_timer) {
+            return;
+        }
+    }
+    yasl_surface_request_frame(s);
 }
 
 /* The CPU canvas of one GPU frame, when the renderer paints it there. The

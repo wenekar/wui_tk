@@ -1784,11 +1784,52 @@ static size_t font_family_key(wui_tk_str list, char *key, size_t key_cap, uint32
     return used;
 }
 
+static inline uint64_t font_hash_bytes_fast(uint64_t h, const uint8_t *bytes, uint32_t len) {
+    uint32_t i = 0u;
+    while (i + 8u <= len) {
+        uint64_t v = 0u;
+        memcpy(&v, bytes + i, 8u);
+        h ^= v;
+        h *= UINT64_C(0xBF58476D1CE4E5B9);
+        h ^= h >> 31;
+        i += 8u;
+    }
+    if (i + 4u <= len) {
+        uint32_t v = 0u;
+        memcpy(&v, bytes + i, 4u);
+        h ^= (uint64_t)v;
+        h *= UINT64_C(0x94D049BB133111EB);
+        i += 4u;
+    }
+    while (i < len) {
+        h ^= (uint64_t)bytes[i++];
+        h *= WUI_TK_FNV1A64_PRIME;
+    }
+    return h;
+}
+
+static inline uint8_t cache_hash_tag(uint64_t h) {
+    return (uint8_t)((h >> 56) | 1u);
+}
+
+static inline uint8_t plru4_touch(uint8_t bits, uint32_t way) {
+    static const uint8_t clear_mask[4] = { 0x00u, 0x02u, 0x01u, 0x05u };
+    static const uint8_t set_mask[4]   = { 0x03u, 0x01u, 0x04u, 0x00u };
+    return (uint8_t)((bits & (uint8_t)~clear_mask[way]) | set_mask[way]);
+}
+
+static inline uint32_t plru4_victim(uint8_t bits) {
+    if ((bits & 1u) == 0u) {
+        return (bits & 2u) != 0u ? 1u : 0u;
+    }
+    return (bits & 4u) != 0u ? 3u : 2u;
+}
+
 #define WUI_TK_RUN_CACHE_SETS 2048u
-#define WUI_TK_RUN_CACHE_WAYS 2u
+#define WUI_TK_RUN_CACHE_WAYS 4u
 #define WUI_TK_RUN_CACHE_SLOTS (WUI_TK_RUN_CACHE_SETS * WUI_TK_RUN_CACHE_WAYS)
-#define WUI_TK_RUN_CACHE_KEY_POOL 98304u
-#define WUI_TK_RUN_CACHE_GLYPH_POOL 49152u
+#define WUI_TK_RUN_CACHE_KEY_POOL 262144u
+#define WUI_TK_RUN_CACHE_GLYPH_POOL 131072u
 #define WUI_TK_RUN_CACHE_MAX_KEY_LEN 256u
 #define WUI_TK_RUN_CACHE_MAX_GLYPHS 256u
 
@@ -1803,7 +1844,6 @@ typedef struct wui_tk_run_cache_slot {
     uint16_t key_len;
     uint16_t glyph_count;
     uint8_t chain;
-    uint8_t occupied;
 } wui_tk_run_cache_slot;
 
 typedef struct wui_tk_run_shape_cache {
@@ -1812,8 +1852,9 @@ typedef struct wui_tk_run_shape_cache {
     uint64_t rgba8_upload_serial;
     uint32_t key_used;
     uint32_t glyph_used;
-    wui_tk_run_cache_slot slots[WUI_TK_RUN_CACHE_SLOTS];
+    uint8_t tags[WUI_TK_RUN_CACHE_SETS][WUI_TK_RUN_CACHE_WAYS];
     uint8_t lru_bits[WUI_TK_RUN_CACHE_SETS];
+    wui_tk_run_cache_slot slots[WUI_TK_RUN_CACHE_SLOTS];
     uint8_t key_pool[WUI_TK_RUN_CACHE_KEY_POOL];
     wui_tk_font_run_glyph glyph_pool[WUI_TK_RUN_CACHE_GLYPH_POOL];
 } wui_tk_run_shape_cache;
@@ -1836,10 +1877,7 @@ static uint64_t run_cache_hash(
     h = wui_tk_hash64_step(h, run_cache_f32_bits(wrap_width));
     h = wui_tk_hash64_step(h, run_cache_f32_bits(line_height));
     h = wui_tk_hash64_step(h, run_cache_f32_bits(icon_y_offset));
-    for (uint32_t i = 0u; i < len; i++) {
-        h ^= (uint64_t)bytes[i];
-        h *= WUI_TK_FNV1A64_PRIME;
-    }
+    h = font_hash_bytes_fast(h, bytes, len);
     h ^= h >> 33;
     h *= UINT64_C(0xFF51AFD7ED558CCD);
     h ^= h >> 33;
@@ -1854,7 +1892,7 @@ static void run_cache_reset(
     cache->rgba8_upload_serial = rgba8_upload_serial;
     cache->key_used = 0u;
     cache->glyph_used = 0u;
-    memset(cache->slots, 0, sizeof(cache->slots));
+    memset(cache->tags, 0, sizeof(cache->tags));
     memset(cache->lru_bits, 0, sizeof(cache->lru_bits));
 }
 
@@ -1862,12 +1900,197 @@ static void run_cache_purge_chain(wui_tk_run_shape_cache *cache, uint32_t chain)
     if (!cache) {
         return;
     }
-    for (uint32_t i = 0u; i < WUI_TK_RUN_CACHE_SLOTS; i++) {
-        if (cache->slots[i].occupied && cache->slots[i].chain == (uint8_t)chain) {
-            cache->slots[i].occupied = 0u;
-            cache->slots[i].hash = 0u;
+    for (uint32_t s = 0u; s < WUI_TK_RUN_CACHE_SETS; s++) {
+        for (uint32_t w = 0u; w < WUI_TK_RUN_CACHE_WAYS; w++) {
+            if (cache->tags[s][w] != 0u &&
+                cache->slots[s * WUI_TK_RUN_CACHE_WAYS + w].chain == (uint8_t)chain) {
+                cache->tags[s][w] = 0u;
+            }
         }
     }
+}
+
+#define WUI_TK_MEASURE_CACHE_SETS 2048u
+#define WUI_TK_MEASURE_CACHE_WAYS 4u
+#define WUI_TK_MEASURE_CACHE_SLOTS (WUI_TK_MEASURE_CACHE_SETS * WUI_TK_MEASURE_CACHE_WAYS)
+#define WUI_TK_MEASURE_CACHE_KEY_POOL 262144u
+#define WUI_TK_MEASURE_CACHE_MAX_KEY_LEN 256u
+#define WUI_TK_MEASURE_FLAG_SIMPLE_FIT    1u
+#define WUI_TK_MEASURE_FLAG_MONOTONIC_FIT 2u
+
+typedef struct wui_tk_measure_cache_slot {
+    uint64_t hash;
+    uint32_t key_off;
+    int32_t size_key;
+    float dpr;
+    float wrap_width;
+    float width;
+    float height;
+    float cap_center_y;
+    uint32_t line_count;
+    uint32_t glyph_count;
+    uint16_t key_len;
+    uint8_t chain;
+    uint8_t flags;
+} wui_tk_measure_cache_slot;
+
+typedef struct wui_tk_measure_cache {
+    uint64_t layout_epoch;
+    uint64_t shape_epoch;
+    uint32_t key_used;
+    uint8_t tags[WUI_TK_MEASURE_CACHE_SETS][WUI_TK_MEASURE_CACHE_WAYS];
+    uint8_t lru_bits[WUI_TK_MEASURE_CACHE_SETS];
+    wui_tk_measure_cache_slot slots[WUI_TK_MEASURE_CACHE_SLOTS];
+    uint8_t key_pool[WUI_TK_MEASURE_CACHE_KEY_POOL];
+} wui_tk_measure_cache;
+
+static inline int32_t font_size_key_of(float size_px) {
+    float eff_size = size_px > 0.0f ? size_px : WUI_TK_FONT_DEFAULT_SIZE_PX;
+    int32_t size_key = (int32_t)lroundf(eff_size * 16.0f);
+    return size_key < 16 ? 16 : size_key;
+}
+
+static uint64_t measure_cache_hash(
+    uint32_t chain, int32_t size_key, float dpr, float wrap_width,
+    const uint8_t *bytes, uint32_t len) {
+    uint64_t h = WUI_TK_FNV1A64_BASIS;
+    h = wui_tk_hash64_step(h, chain);
+    h = wui_tk_hash64_step(h, (uint32_t)size_key);
+    h = wui_tk_hash64_step(h, run_cache_f32_bits(dpr));
+    h = wui_tk_hash64_step(h, run_cache_f32_bits(wrap_width));
+    h = font_hash_bytes_fast(h, bytes, len);
+    h ^= h >> 33;
+    h *= UINT64_C(0xFF51AFD7ED558CCD);
+    h ^= h >> 33;
+    return h;
+}
+
+static void measure_cache_reset(
+    wui_tk_measure_cache *cache, uint64_t layout_epoch, uint64_t shape_epoch) {
+    cache->layout_epoch = layout_epoch;
+    cache->shape_epoch = shape_epoch;
+    cache->key_used = 0u;
+    memset(cache->tags, 0, sizeof(cache->tags));
+    memset(cache->lru_bits, 0, sizeof(cache->lru_bits));
+}
+
+static void measure_cache_purge_chain(wui_tk_measure_cache *cache, uint32_t chain) {
+    if (!cache) {
+        return;
+    }
+    for (uint32_t s = 0u; s < WUI_TK_MEASURE_CACHE_SETS; s++) {
+        for (uint32_t w = 0u; w < WUI_TK_MEASURE_CACHE_WAYS; w++) {
+            if (cache->tags[s][w] != 0u &&
+                cache->slots[s * WUI_TK_MEASURE_CACHE_WAYS + w].chain == (uint8_t)chain) {
+                cache->tags[s][w] = 0u;
+            }
+        }
+    }
+}
+
+static const wui_tk_measure_cache_slot *measure_cache_lookup_locked(
+    wui_tk_font_system *sys,
+    uint32_t chain,
+    int32_t size_key,
+    float eff_dpr,
+    float eff_wrap,
+    wui_tk_str utf8,
+    uint64_t *out_hash,
+    uint32_t *out_set,
+    uint8_t *out_tag) {
+    wui_tk_measure_cache *cache = sys->measure_cache;
+    if (!cache) {
+        cache = (wui_tk_measure_cache *)calloc(1u, sizeof(*cache));
+        if (!cache) {
+            return NULL;
+        }
+        cache->layout_epoch = sys->layout_epoch;
+        cache->shape_epoch = sys->shape_epoch;
+        sys->measure_cache = cache;
+    } else if (cache->layout_epoch != sys->layout_epoch ||
+               cache->shape_epoch != sys->shape_epoch) {
+        measure_cache_reset(cache, sys->layout_epoch, sys->shape_epoch);
+    }
+    uint64_t hash = measure_cache_hash(
+        chain, size_key, eff_dpr, eff_wrap, (const uint8_t *)utf8.data, (uint32_t)utf8.len);
+    uint32_t set = (uint32_t)(hash & (WUI_TK_MEASURE_CACHE_SETS - 1u));
+    uint8_t tag = cache_hash_tag(hash);
+    *out_hash = hash;
+    *out_set = set;
+    *out_tag = tag;
+    const uint8_t *tags = cache->tags[set];
+    uint32_t base = set * WUI_TK_MEASURE_CACHE_WAYS;
+    for (uint32_t way = 0u; way < WUI_TK_MEASURE_CACHE_WAYS; way++) {
+        if (tags[way] != tag) {
+            continue;
+        }
+        const wui_tk_measure_cache_slot *sl = &cache->slots[base + way];
+        if (sl->hash == hash &&
+            sl->chain == (uint8_t)chain &&
+            sl->size_key == size_key &&
+            sl->key_len == (uint16_t)utf8.len &&
+            sl->dpr == eff_dpr &&
+            sl->wrap_width == eff_wrap &&
+            memcmp(cache->key_pool + sl->key_off, utf8.data, utf8.len) == 0) {
+            cache->lru_bits[set] = plru4_touch(cache->lru_bits[set], way);
+            return sl;
+        }
+    }
+    return NULL;
+}
+
+static void measure_cache_insert_locked(
+    wui_tk_font_system *sys,
+    uint32_t chain,
+    int32_t size_key,
+    float eff_dpr,
+    float eff_wrap,
+    wui_tk_str utf8,
+    uint64_t hash,
+    uint32_t set,
+    uint8_t tag,
+    const wui_tk_text_bounds *bounds,
+    uint8_t fit_flags) {
+    wui_tk_measure_cache *cache = sys->measure_cache;
+    if (!cache) {
+        return;
+    }
+    if (cache->layout_epoch != sys->layout_epoch || cache->shape_epoch != sys->shape_epoch) {
+        measure_cache_reset(cache, sys->layout_epoch, sys->shape_epoch);
+    }
+    if (cache->key_used + (uint32_t)utf8.len > WUI_TK_MEASURE_CACHE_KEY_POOL) {
+        measure_cache_reset(cache, sys->layout_epoch, sys->shape_epoch);
+    }
+    uint32_t way = WUI_TK_MEASURE_CACHE_WAYS;
+    for (uint32_t w = 0u; w < WUI_TK_MEASURE_CACHE_WAYS; w++) {
+        if (cache->tags[set][w] == 0u) {
+            way = w;
+            break;
+        }
+    }
+    if (way == WUI_TK_MEASURE_CACHE_WAYS) {
+        way = plru4_victim(cache->lru_bits[set]);
+    }
+    uint32_t key_off = cache->key_used;
+    memcpy(cache->key_pool + key_off, utf8.data, utf8.len);
+    cache->key_used = key_off + (uint32_t)utf8.len;
+
+    wui_tk_measure_cache_slot *sl = &cache->slots[set * WUI_TK_MEASURE_CACHE_WAYS + way];
+    sl->hash = hash;
+    sl->key_off = key_off;
+    sl->size_key = size_key;
+    sl->dpr = eff_dpr;
+    sl->wrap_width = eff_wrap;
+    sl->width = bounds->width;
+    sl->height = bounds->height;
+    sl->cap_center_y = bounds->cap_center_y;
+    sl->line_count = bounds->line_count;
+    sl->glyph_count = bounds->glyph_count;
+    sl->key_len = (uint16_t)utf8.len;
+    sl->chain = (uint8_t)chain;
+    sl->flags = fit_flags;
+    cache->tags[set][way] = tag;
+    cache->lru_bits[set] = plru4_touch(cache->lru_bits[set], way);
 }
 
 static void family_fast_purge_chain(wui_tk_font_system *sys, uint32_t chain) {
@@ -1884,7 +2107,16 @@ static void family_fast_record(
     if (raw.len >= WUI_TK_FONT_FAMILY_KEY_MAX || (raw.len > 0u && !raw.data)) {
         return;
     }
-    uint32_t slot = sys->family_fast_next++ & (WUI_TK_FONT_FAMILY_FAST_SLOTS - 1u);
+    uint32_t slot = WUI_TK_FONT_FAMILY_FAST_SLOTS;
+    for (uint32_t i = 0u; i < WUI_TK_FONT_FAMILY_FAST_SLOTS; i++) {
+        if (!sys->family_fast[i].valid) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot == WUI_TK_FONT_FAMILY_FAST_SLOTS) {
+        slot = sys->family_fast_next++ & (WUI_TK_FONT_FAMILY_FAST_SLOTS - 1u);
+    }
     wui_tk_font_family_fast *e = &sys->family_fast[slot];
     e->chain = chain;
     e->weight = weight;
@@ -1896,6 +2128,7 @@ static void family_fast_record(
     }
     e->raw[raw.len] = '\0';
     e->valid = true;
+    sys->family_fast_mru = slot;
 }
 
 static void word_cache_purge_chain(wui_tk_word_shape_cache *cache, uint32_t chain) {
@@ -2044,6 +2277,7 @@ static void font_dyn_chain_release_locked(wui_tk_font_system *sys, uint32_t dyn_
     uint32_t chain_id = WUI_TK_FONT_ROLE_COUNT + dyn_index;
     word_cache_purge_chain(sys->word_cache, chain_id);
     run_cache_purge_chain(sys->run_cache, chain_id);
+    measure_cache_purge_chain(sys->measure_cache, chain_id);
     family_fast_purge_chain(sys, chain_id);
     for (uint32_t k = 0u; k < d->chain.source_count; k++) {
         font_dyn_source_unref_locked(sys, d->chain.source_indices[k]);
@@ -2140,7 +2374,21 @@ static uint32_t font_chain_for_desc_locked(wui_tk_font_system *sys, const wui_tk
         return role;
     }
     if (sys->dyn_chains && desc->family_list.len < WUI_TK_FONT_FAMILY_KEY_MAX) {
+        uint32_t mru = sys->family_fast_mru & (WUI_TK_FONT_FAMILY_FAST_SLOTS - 1u);
+        const wui_tk_font_family_fast *first = &sys->family_fast[mru];
+        if (first->valid && first->weight == weight && first->italic == italic &&
+            first->fallback_role == role && first->raw_len == (uint16_t)desc->family_list.len &&
+            (first->raw_len == 0u || memcmp(first->raw, desc->family_list.data, first->raw_len) == 0)) {
+            wui_tk_font_dyn_chain *d = &sys->dyn_chains[first->chain - WUI_TK_FONT_ROLE_COUNT];
+            if (d->live) {
+                d->last_use = ++sys->dyn_clock;
+                return first->chain;
+            }
+        }
         for (uint32_t i = 0u; i < WUI_TK_FONT_FAMILY_FAST_SLOTS; i++) {
+            if (i == mru) {
+                continue;
+            }
             const wui_tk_font_family_fast *e = &sys->family_fast[i];
             if (e->valid && e->weight == weight && e->italic == italic &&
                 e->fallback_role == role && e->raw_len == (uint16_t)desc->family_list.len &&
@@ -2148,6 +2396,7 @@ static uint32_t font_chain_for_desc_locked(wui_tk_font_system *sys, const wui_tk
                 wui_tk_font_dyn_chain *d = &sys->dyn_chains[e->chain - WUI_TK_FONT_ROLE_COUNT];
                 if (d->live) {
                     d->last_use = ++sys->dyn_clock;
+                    sys->family_fast_mru = i;
                     return e->chain;
                 }
             }
@@ -2340,6 +2589,8 @@ void wui_tk_font_system_destroy(wui_tk_font_system *sys) {
     sys->word_cache = NULL;
     free(sys->run_cache);
     sys->run_cache = NULL;
+    free(sys->measure_cache);
+    sys->measure_cache = NULL;
     wui_tk_raster_bitmap_destroy(&sys->scratch_bm);
     wui_tk_atlas_destroy(&sys->atlas);
 
@@ -2886,10 +3137,7 @@ static void bucket_ensure_space_locked(
 static uint64_t word_cache_hash(uint32_t role, const uint8_t *bytes, uint32_t len) {
     uint64_t h = WUI_TK_FNV1A64_BASIS ^ (uint64_t)role;
     h *= WUI_TK_FNV1A64_PRIME;
-    for (uint32_t i = 0u; i < len; i++) {
-        h ^= (uint64_t)bytes[i];
-        h *= WUI_TK_FNV1A64_PRIME;
-    }
+    h = font_hash_bytes_fast(h, bytes, len);
     h ^= h >> 33;
     h *= UINT64_C(0xFF51AFD7ED558CCD);
     h ^= h >> 33;
@@ -3185,12 +3433,20 @@ static wui_tk_status font_layout_lh_locked(
     wui_tk_shaped_glyph *out_glyphs,
     uint32_t out_cap,
     uint32_t *out_count,
-    wui_tk_text_bounds *out_bounds) {
+    wui_tk_text_bounds *out_bounds,
+    bool *out_had_missing,
+    uint8_t *out_fit_flags) {
     if (out_count) {
         *out_count = 0u;
     }
     if (out_bounds) {
         memset(out_bounds, 0, sizeof(*out_bounds));
+    }
+    if (out_had_missing) {
+        *out_had_missing = false;
+    }
+    if (out_fit_flags) {
+        *out_fit_flags = 0u;
     }
 
     bool skip_bake = (mode == LAYOUT_MEASURE_ONLY || mode == LAYOUT_SCRATCH_METRICS);
@@ -3240,6 +3496,18 @@ static wui_tk_status font_layout_lh_locked(
     emit.out_glyphs = out_glyphs;
     emit.out_cap = out_cap;
 
+    const float bucket_dpr = bucket->dpr;
+    const float inv_bucket_dpr = 1.0f / bucket_dpr;
+    const bool is_dyn_chain = role >= WUI_TK_FONT_ROLE_COUNT;
+    const bool has_explicit = chain_has_explicit_faces(sys, role);
+    uint32_t cached_line_idx = UINT32_MAX;
+    float cached_line_top = 0.0f;
+
+    bool had_missing = false;
+    bool monotonic_fit = !has_cr;
+    bool simple_fit = !has_cr;
+    uint32_t expected_cluster = 0u;
+
     float cursor_x = 0.0f;
     float max_line_w = 0.0f;
     uint32_t line_idx = 0u;
@@ -3249,6 +3517,8 @@ static wui_tk_status font_layout_lh_locked(
     while (i < cp_count) {
         uint32_t cp = sys->scratch_cps[i];
         if (cp == (uint32_t)'\n') {
+            monotonic_fit = false;
+            simple_fit = false;
             if (cursor_x > max_line_w) {
                 max_line_w = cursor_x;
             }
@@ -3261,6 +3531,9 @@ static wui_tk_status font_layout_lh_locked(
 
         if (cp == (uint32_t)' ' || cp == (uint32_t)'\t') {
             bucket_ensure_space_locked(sys, role, bucket);
+            if (bucket->space_source_idx == 0u || bucket->space_glyph_index == 0u) {
+                had_missing = true;
+            }
             float space_adv = bucket->space_advance_px;
             float tab_stop = space_adv * 4.0f > 1.0f ? space_adv * 4.0f : 1.0f;
             float adv = space_adv;
@@ -3272,6 +3545,8 @@ static wui_tk_status font_layout_lh_locked(
                 }
             }
             if (wrap_width_px > 0.0f && line_has_content && cursor_x + adv > wrap_width_px) {
+                monotonic_fit = false;
+                simple_fit = false;
                 if (cursor_x > max_line_w) {
                     max_line_w = cursor_x;
                 }
@@ -3280,6 +3555,14 @@ static wui_tk_status font_layout_lh_locked(
                 line_has_content = false;
                 i++;
                 continue;
+            }
+            if (adv < 0.0f) {
+                monotonic_fit = false;
+                simple_fit = false;
+            } else if (i != expected_cluster) {
+                simple_fit = false;
+            } else {
+                expected_cluster++;
             }
 
             if (mode == LAYOUT_MEASURE_ONLY) {
@@ -3333,23 +3616,14 @@ static wui_tk_status font_layout_lh_locked(
             return WUI_TK_ERR_OUT_OF_MEMORY;
         }
 
-        float word_w = 0.0f;
-        for (uint32_t k = 0u; k < word_glyph_count; k++) {
-            word_w += sys->scratch_word[k].advance_x;
-        }
-
-        if (wrap_width_px > 0.0f && line_has_content && cursor_x + word_w > wrap_width_px) {
-            if (cursor_x > max_line_w) {
-                max_line_w = cursor_x;
+        if (wrap_width_px > 0.0f && line_has_content) {
+            float word_w = 0.0f;
+            for (uint32_t k = 0u; k < word_glyph_count; k++) {
+                word_w += sys->scratch_word[k].advance_x;
             }
-            cursor_x = 0.0f;
-            line_idx++;
-            line_has_content = false;
-        }
-
-        for (uint32_t k = 0u; k < word_glyph_count; k++) {
-            const wui_tk_word_glyph_tmp *wt = &sys->scratch_word[k];
-            if (wrap_width_px > 0.0f && line_has_content && cursor_x + wt->advance_x > wrap_width_px) {
+            if (cursor_x + word_w > wrap_width_px) {
+                monotonic_fit = false;
+                simple_fit = false;
                 if (cursor_x > max_line_w) {
                     max_line_w = cursor_x;
                 }
@@ -3357,11 +3631,35 @@ static wui_tk_status font_layout_lh_locked(
                 line_idx++;
                 line_has_content = false;
             }
+        }
+
+        for (uint32_t k = 0u; k < word_glyph_count; k++) {
+            const wui_tk_word_glyph_tmp *wt = &sys->scratch_word[k];
+            if (wrap_width_px > 0.0f && line_has_content && cursor_x + wt->advance_x > wrap_width_px) {
+                monotonic_fit = false;
+                simple_fit = false;
+                if (cursor_x > max_line_w) {
+                    max_line_w = cursor_x;
+                }
+                cursor_x = 0.0f;
+                line_idx++;
+                line_has_content = false;
+            }
+            if (wt->advance_x < 0.0f) {
+                monotonic_fit = false;
+                simple_fit = false;
+            } else if (wt->cluster != expected_cluster) {
+                simple_fit = false;
+            } else {
+                expected_cluster++;
+            }
 
             if (skip_bake) {
-                if ((wt->source_idx == 0u || wt->glyph_index == 0u) &&
-                    chain_has_explicit_faces(sys, role)) {
-                    sys->has_missing_glyphs = true;
+                if (wt->source_idx == 0u || wt->glyph_index == 0u) {
+                    had_missing = true;
+                    if (has_explicit) {
+                        sys->has_missing_glyphs = true;
+                    }
                 }
                 if (mode == LAYOUT_MEASURE_ONLY) {
                     emit.total_count++;
@@ -3383,29 +3681,43 @@ static wui_tk_status font_layout_lh_locked(
             }
 
             float pen_x = origin.x + cursor_x + wt->x_offset;
-            float raw_line_y = origin.y + (float)line_idx * line_adv - wt->y_offset;
-            float line_top = snap_device_px(raw_line_y, bucket->dpr);
-            double dev_x = (double)pen_x * (double)bucket->dpr;
+            float base_line_y = origin.y + (float)line_idx * line_adv;
+            float raw_line_y = base_line_y - wt->y_offset;
+            float line_top;
+            if (wt->y_offset == 0.0f) {
+                if (cached_line_idx != line_idx) {
+                    cached_line_idx = line_idx;
+                    cached_line_top = rintf(base_line_y * bucket_dpr) * inv_bucket_dpr;
+                }
+                line_top = cached_line_top;
+            } else {
+                line_top = rintf(raw_line_y * bucket_dpr) * inv_bucket_dpr;
+            }
+            double dev_x = (double)pen_x * (double)bucket_dpr;
             double q_scaled = dev_x * 4.0;
             int64_t q_step = q_scaled >= 0.0
                 ? (int64_t)(q_scaled + 0.5)
                 : -(int64_t)(-q_scaled + 0.5);
             int64_t dev_int = (q_step >= 0) ? (q_step / 4) : -((-q_step + 3) / 4);
             uint8_t phase = (uint8_t)(q_step - dev_int * 4);
-            float aligned_pen_x = (float)dev_int / bucket->dpr;
+            float aligned_pen_x = (float)dev_int * inv_bucket_dpr;
 
+            uint32_t synth = is_dyn_chain
+                ? chain_synth_bits(sys, role, wt->source_idx, wt->center_on_line)
+                : 0u;
             const wui_tk_baked_glyph *baked = wui_tk_font_bake_glyph_locked(
                 sys, role, bucket, wt->source_idx, wt->glyph_index, wt->codepoint,
-                chain_synth_bits(sys, role, wt->source_idx, wt->center_on_line),
-                phase, wt->center_on_line);
+                synth, phase, wt->center_on_line);
             if (!baked) {
                 return WUI_TK_ERR_OUT_OF_MEMORY;
             }
 
             wui_tk_shaped_glyph sg = baked->shaped;
-            if ((sg.flags & (WUI_TK_GLYPH_MISSING | WUI_TK_GLYPH_FALLBACK_5X7)) != 0u &&
-                chain_has_explicit_faces(sys, role)) {
-                sys->has_missing_glyphs = true;
+            if ((sg.flags & (WUI_TK_GLYPH_MISSING | WUI_TK_GLYPH_FALLBACK_5X7)) != 0u) {
+                had_missing = true;
+                if (has_explicit) {
+                    sys->has_missing_glyphs = true;
+                }
             }
             sg.codepoint = wt->codepoint;
             sg.byte_offset = wt->byte_offset;
@@ -3416,7 +3728,7 @@ static wui_tk_status font_layout_lh_locked(
 
             if ((sg.flags & WUI_TK_GLYPH_VISIBLE) != 0u) {
                 float quad_y = wt->center_on_line
-                    ? snap_device_px(raw_line_y + sg.offset_y + icon_y_offset, bucket->dpr)
+                    ? (rintf((raw_line_y + sg.offset_y + icon_y_offset) * bucket_dpr) * inv_bucket_dpr)
                     : (line_top + sg.offset_y);
                 sg.quad = wui_tk_rect2f_make(
                     aligned_pen_x + sg.offset_x,
@@ -3439,6 +3751,19 @@ static wui_tk_status font_layout_lh_locked(
 
     if (cursor_x > max_line_w) {
         max_line_w = cursor_x;
+    }
+    if (line_idx != 0u) {
+        monotonic_fit = false;
+        simple_fit = false;
+    } else if (expected_cluster != cp_count) {
+        simple_fit = false;
+    }
+    if (out_had_missing) {
+        *out_had_missing = had_missing;
+    }
+    if (out_fit_flags) {
+        *out_fit_flags = (uint8_t)((simple_fit ? WUI_TK_MEASURE_FLAG_SIMPLE_FIT : 0u) |
+                                   (monotonic_fit ? WUI_TK_MEASURE_FLAG_MONOTONIC_FIT : 0u));
     }
 
     if (!skip_bake && (sys->atlas.width != start_atlas_w || sys->atlas.height != start_atlas_h)) {
@@ -3491,7 +3816,69 @@ static wui_tk_status font_layout_locked(
     uint32_t *out_count,
     wui_tk_text_bounds *out_bounds) {
     return font_layout_lh_locked(sys, role, size_px, dpr, origin, utf8, wrap_width_px, 0.0f, 0.0f,
-                                 mode, out_glyphs, out_cap, out_count, out_bounds);
+                                 mode, out_glyphs, out_cap, out_count, out_bounds, NULL, NULL);
+}
+
+static wui_tk_status font_measure_cached_locked(
+    wui_tk_font_system *sys,
+    uint32_t chain,
+    float size_px,
+    float dpr,
+    wui_tk_str utf8,
+    float wrap_width_px,
+    wui_tk_text_bounds *out_bounds) {
+    bool cacheable = utf8.data != NULL && utf8.len > 0u &&
+                     utf8.len <= WUI_TK_MEASURE_CACHE_MAX_KEY_LEN &&
+                     chain < WUI_TK_FONT_CHAIN_COUNT;
+    int32_t size_key = 0;
+    float eff_dpr = 0.0f;
+    float eff_wrap = 0.0f;
+    uint64_t hash = 0u;
+    uint32_t set = 0u;
+    uint8_t tag = 0u;
+    if (cacheable) {
+        size_key = font_size_key_of(size_px);
+        eff_dpr = clamp_dpr(dpr);
+        eff_wrap = wrap_width_px > 0.0f ? wrap_width_px : 0.0f;
+        const wui_tk_measure_cache_slot *sl = measure_cache_lookup_locked(
+            sys, chain, size_key, eff_dpr, eff_wrap, utf8, &hash, &set, &tag);
+        if (sl) {
+            if (out_bounds) {
+                out_bounds->width = sl->width;
+                out_bounds->height = sl->height;
+                out_bounds->ink_min_x = 0.0f;
+                out_bounds->ink_min_y = 0.0f;
+                out_bounds->ink_max_x = 0.0f;
+                out_bounds->ink_max_y = 0.0f;
+                out_bounds->cap_center_y = sl->cap_center_y;
+                out_bounds->line_count = sl->line_count;
+                out_bounds->glyph_count = sl->glyph_count;
+            }
+            return WUI_TK_OK;
+        }
+    }
+
+    wui_tk_text_bounds bounds;
+    bool had_missing = false;
+    uint8_t fit_flags = 0u;
+    wui_tk_status st = font_layout_lh_locked(
+        sys, chain, size_px, dpr, wui_tk_vec2f_make(0.0f, 0.0f),
+        utf8, wrap_width_px, 0.0f, 0.0f, LAYOUT_MEASURE_ONLY,
+        NULL, 0u, NULL, &bounds, &had_missing, &fit_flags);
+    if (st != WUI_TK_OK) {
+        if (out_bounds) {
+            memset(out_bounds, 0, sizeof(*out_bounds));
+        }
+        return st;
+    }
+    if (cacheable && !had_missing) {
+        measure_cache_insert_locked(
+            sys, chain, size_key, eff_dpr, eff_wrap, utf8, hash, set, tag, &bounds, fit_flags);
+    }
+    if (out_bounds) {
+        *out_bounds = bounds;
+    }
+    return WUI_TK_OK;
 }
 
 wui_tk_status wui_tk_font_measure_text(
@@ -3508,9 +3895,8 @@ wui_tk_status wui_tk_font_measure_text(
         return WUI_TK_ERR_INVALID_ARG;
     }
     wui_tk_font_mutex_lock(&sys->mutex);
-    wui_tk_status st = font_layout_locked(
-        sys, role, size_px, sys->dpr, wui_tk_vec2f_make(0.0f, 0.0f),
-        utf8, wrap_width_px, LAYOUT_MEASURE_ONLY, NULL, 0u, NULL, out_bounds);
+    wui_tk_status st = font_measure_cached_locked(
+        sys, role, size_px, sys->dpr, utf8, wrap_width_px, out_bounds);
     wui_tk_font_mutex_unlock(&sys->mutex);
     return st;
 }
@@ -3567,7 +3953,7 @@ static wui_tk_status font_shape_arena_locked(
     uint32_t count = 0u;
     wui_tk_status st = font_layout_lh_locked(
         sys, chain, size_px, sys->dpr, origin, utf8, wrap_width_px, line_height_px, icon_y_offset,
-        LAYOUT_SCRATCH_BAKED, NULL, 0u, &count, &bounds);
+        LAYOUT_SCRATCH_BAKED, NULL, 0u, &count, &bounds, NULL, NULL);
     if (st != WUI_TK_OK) {
         return st;
     }
@@ -3771,9 +4157,39 @@ typedef struct font_run_params {
 
 /* Converts desc with the device pixel ratio of sys, which stays unchanged. Caller holds
  * sys->mutex. */
-static font_run_params font_run_params_of(const wui_tk_font_system *sys,
-                                          const wui_tk_font_text_run_desc *desc) {
+static inline font_run_params font_run_params_of(const wui_tk_font_system *sys,
+                                                 const wui_tk_font_text_run_desc *desc) {
     const float dpr = sys->dpr;
+    if (dpr == 1.0f) {
+        return (font_run_params){
+            .desc = {
+                .role = desc->role,
+                .weight = desc->weight,
+                .flags = desc->italic ? (uint32_t)WUI_TK_FONT_DESC_ITALIC : 0u,
+                .size_px = desc->size_px,
+                .device_pixel_ratio = 1.0f,
+                .family_list = desc->family,
+            },
+            .wrap_width = desc->wrap_width_px > 0.0f ? desc->wrap_width_px : 0.0f,
+            .line_height = desc->line_height_px,
+            .icon_y_offset = desc->center_y_offset_px,
+        };
+    }
+    if (dpr == 2.0f) {
+        return (font_run_params){
+            .desc = {
+                .role = desc->role,
+                .weight = desc->weight,
+                .flags = desc->italic ? (uint32_t)WUI_TK_FONT_DESC_ITALIC : 0u,
+                .size_px = desc->size_px * 0.5f,
+                .device_pixel_ratio = 2.0f,
+                .family_list = desc->family,
+            },
+            .wrap_width = desc->wrap_width_px > 0.0f ? desc->wrap_width_px * 0.5f : 0.0f,
+            .line_height = desc->line_height_px * 0.5f,
+            .icon_y_offset = desc->center_y_offset_px * 0.5f,
+        };
+    }
     return (font_run_params){
         .desc = {
             .role = desc->role,
@@ -3821,7 +4237,7 @@ wui_tk_status wui_tk_font_shape_text_run_arena(
     return st;
 }
 
-static void font_fill_run_layout_atlas_locked(
+static inline void font_fill_run_layout_atlas_locked(
     const wui_tk_font_system *sys,
     wui_tk_font_session *session,
     wui_tk_font_text_run_layout *alayout) {
@@ -3840,10 +4256,14 @@ static void font_fill_run_layout_atlas_locked(
     a->rgba8_dirty_base_serial = sys->atlas.rgba8_dirty_base_serial;
     a->rgba8_dirty_rect = sys->atlas.rgba8_dirty_rect;
     a->rgba8_dirty_flags = sys->atlas.rgba8_dirty_flags;
-    (void)wui_tk_font_get_epoch(session, &alayout->epoch);
+    uint64_t epoch = session->retired_epoch +
+                     atomic_load_explicit(&session->generation, memory_order_acquire) +
+                     sys->epoch +
+                     atomic_load_explicit(&sys->fallback_epoch, memory_order_acquire);
+    alayout->epoch = epoch;
     /* Sessions have separate atlases whose rectangles hold different bitmaps at equal epochs,
      * so the key carries the process-unique session ID. */
-    alayout->cache_key = (session->id << 32) ^ alayout->epoch;
+    alayout->cache_key = (session->id << 32) ^ epoch;
 }
 
 wui_tk_status wui_tk_font_shape_text_run_px(
@@ -3851,15 +4271,16 @@ wui_tk_status wui_tk_font_shape_text_run_px(
     const wui_tk_font_text_run_desc *desc,
     wui_tk_str utf8,
     wui_tk_font_text_run_layout *alayout) {
-    if (alayout) {
-        memset(alayout, 0, sizeof(*alayout));
-    }
     if (!session || !desc || !alayout || (utf8.len > 0u && !utf8.data) ||
         !font_text_run_desc_valid(desc)) {
+        if (alayout) {
+            memset(alayout, 0, sizeof(*alayout));
+        }
         return WUI_TK_ERR_INVALID_ARG;
     }
     wui_tk_font_system *sys = wui_tk_font_shared_system_peek(session);
     if (!sys) {
+        memset(alayout, 0, sizeof(*alayout));
         return WUI_TK_ERR_NOT_FOUND;
     }
 
@@ -3876,6 +4297,7 @@ wui_tk_status wui_tk_font_shape_text_run_px(
     uint64_t rhash = 0u;
     uint32_t rset = 0u;
     uint32_t rbase = 0u;
+    uint8_t rtag = 0u;
     if (run_cacheable) {
         rcache = sys->run_cache;
         if (!rcache) {
@@ -3898,10 +4320,14 @@ wui_tk_status wui_tk_font_shape_text_run_px(
                                    (uint32_t)utf8.len);
             rset = (uint32_t)(rhash & (WUI_TK_RUN_CACHE_SETS - 1u));
             rbase = rset * WUI_TK_RUN_CACHE_WAYS;
+            rtag = cache_hash_tag(rhash);
+            const uint8_t *rtags = rcache->tags[rset];
             for (uint32_t way = 0u; way < WUI_TK_RUN_CACHE_WAYS; way++) {
+                if (rtags[way] != rtag) {
+                    continue;
+                }
                 const wui_tk_run_cache_slot *sl = &rcache->slots[rbase + way];
-                if (sl->occupied &&
-                    sl->hash == rhash &&
+                if (sl->hash == rhash &&
                     sl->chain == (uint8_t)chain &&
                     sl->key_len == (uint16_t)utf8.len &&
                     sl->size_px == rp.desc.size_px &&
@@ -3909,7 +4335,7 @@ wui_tk_status wui_tk_font_shape_text_run_px(
                     sl->line_height == rp.line_height &&
                     sl->icon_y_offset == rp.icon_y_offset &&
                     memcmp(rcache->key_pool + sl->key_off, utf8.data, utf8.len) == 0) {
-                    rcache->lru_bits[rset] = (uint8_t)(way ^ 1u);
+                    rcache->lru_bits[rset] = plru4_touch(rcache->lru_bits[rset], way);
                     alayout->glyphs = sl->glyph_count > 0u
                         ? (rcache->glyph_pool + sl->glyph_off)
                         : NULL;
@@ -3931,7 +4357,8 @@ wui_tk_status wui_tk_font_shape_text_run_px(
     wui_tk_status st = font_layout_lh_locked(sys, chain, rp.desc.size_px, dpr,
                                              wui_tk_vec2f_make(0.0f, 0.0f), utf8, rp.wrap_width,
                                              rp.line_height, rp.icon_y_offset,
-                                             LAYOUT_SCRATCH_BAKED, NULL, 0u, &count, NULL);
+                                             LAYOUT_SCRATCH_BAKED, NULL, 0u, &count, NULL,
+                                             NULL, NULL);
     if (st == WUI_TK_OK && !full_before && sys->atlas.overflowed &&
         !sys->atlas.frame_reclaimed) {
         /* The run has not been drawn yet, so emptying the atlas here loses no bitmap that
@@ -3940,13 +4367,14 @@ wui_tk_status wui_tk_font_shape_text_run_px(
         st = font_layout_lh_locked(sys, chain, rp.desc.size_px, dpr,
                                    wui_tk_vec2f_make(0.0f, 0.0f), utf8, rp.wrap_width,
                                    rp.line_height, rp.icon_y_offset, LAYOUT_SCRATCH_BAKED,
-                                   NULL, 0u, &count, NULL);
+                                   NULL, 0u, &count, NULL, NULL, NULL);
     }
     if (st == WUI_TK_OK && count > 0u &&
         !WUI_TK_GROW(sys->scratch_run, sys->scratch_run_cap, count)) {
         st = WUI_TK_ERR_OUT_OF_MEMORY;
     }
     if (st != WUI_TK_OK) {
+        memset(alayout, 0, sizeof(*alayout));
         wui_tk_font_mutex_unlock(&sys->mutex);
         return st;
     }
@@ -3994,13 +4422,15 @@ wui_tk_status wui_tk_font_shape_text_run_px(
             run_cache_reset(rcache, sys->epoch, sys->shape_epoch,
                             sys->atlas.rgba8_upload_serial);
         }
-        uint32_t way = 0u;
-        if (!rcache->slots[rbase].occupied) {
-            way = 0u;
-        } else if (!rcache->slots[rbase + 1u].occupied) {
-            way = 1u;
-        } else {
-            way = (uint32_t)(rcache->lru_bits[rset] & 1u);
+        uint32_t way = WUI_TK_RUN_CACHE_WAYS;
+        for (uint32_t w = 0u; w < WUI_TK_RUN_CACHE_WAYS; w++) {
+            if (rcache->tags[rset][w] == 0u) {
+                way = w;
+                break;
+            }
+        }
+        if (way == WUI_TK_RUN_CACHE_WAYS) {
+            way = plru4_victim(rcache->lru_bits[rset]);
         }
         uint32_t key_off = rcache->key_used;
         uint32_t glyph_off = rcache->glyph_used;
@@ -4022,8 +4452,8 @@ wui_tk_status wui_tk_font_shape_text_run_px(
         sl->key_len = (uint16_t)utf8.len;
         sl->glyph_count = (uint16_t)n;
         sl->chain = (uint8_t)chain;
-        sl->occupied = 1u;
-        rcache->lru_bits[rset] = (uint8_t)(way ^ 1u);
+        rcache->tags[rset][way] = rtag;
+        rcache->lru_bits[rset] = plru4_touch(rcache->lru_bits[rset], way);
     }
 
     alayout->glyphs = sys->scratch_run;
@@ -4192,17 +4622,16 @@ wui_tk_status wui_tk_font_measure_text_desc(
     wui_tk_str utf8,
     float wrap_width_px,
     wui_tk_text_bounds *out_bounds) {
-    if (out_bounds) {
-        memset(out_bounds, 0, sizeof(*out_bounds));
-    }
     if (!sys || !desc) {
+        if (out_bounds) {
+            memset(out_bounds, 0, sizeof(*out_bounds));
+        }
         return WUI_TK_ERR_INVALID_ARG;
     }
     wui_tk_font_mutex_lock(&sys->mutex);
     uint32_t chain = font_chain_for_desc_locked(sys, desc);
-    wui_tk_status st = font_layout_locked(
-        sys, chain, desc->size_px, font_desc_dpr(sys, desc), wui_tk_vec2f_make(0.0f, 0.0f),
-        utf8, wrap_width_px, LAYOUT_MEASURE_ONLY, NULL, 0u, NULL, out_bounds);
+    wui_tk_status st = font_measure_cached_locked(
+        sys, chain, desc->size_px, font_desc_dpr(sys, desc), utf8, wrap_width_px, out_bounds);
     wui_tk_font_mutex_unlock(&sys->mutex);
     return st;
 }
@@ -4226,15 +4655,19 @@ static wui_tk_str font_first_line(wui_tk_str utf8) {
  * their first code points, so a caret can stop inside the ligature. */
 static wui_tk_status font_caret_layout_locked(wui_tk_font_system *sys, uint32_t chain,
                                               float size_px, float dpr, wui_tk_str line,
-                                              uint32_t *out_cp_count) {
+                                              uint32_t *out_cp_count,
+                                              wui_tk_text_bounds *out_bounds,
+                                              bool *out_had_missing,
+                                              uint8_t *out_fit_flags) {
     *out_cp_count = 0u;
     if (wui_tk_str_is_empty(line)) {
         return WUI_TK_OK;
     }
     uint32_t glyph_count = 0u;
-    wui_tk_status st = font_layout_locked(
+    wui_tk_status st = font_layout_lh_locked(
         sys, chain, size_px, dpr, wui_tk_vec2f_make(0.0f, 0.0f),
-        line, 0.0f, LAYOUT_SCRATCH_METRICS, NULL, 0u, &glyph_count, NULL);
+        line, 0.0f, 0.0f, 0.0f, LAYOUT_SCRATCH_METRICS, NULL, 0u, &glyph_count,
+        out_bounds, out_had_missing, out_fit_flags);
     if (st != WUI_TK_OK) {
         return st;
     }
@@ -4321,7 +4754,8 @@ wui_tk_status wui_tk_font_caret_x_desc(
     uint32_t chain = font_chain_for_desc_locked(sys, desc);
     uint32_t cp_count = 0u;
     wui_tk_status st = font_caret_layout_locked(sys, chain, desc->size_px,
-                                                font_desc_dpr(sys, desc), line, &cp_count);
+                                                font_desc_dpr(sys, desc), line, &cp_count,
+                                                NULL, NULL, NULL);
     if (st != WUI_TK_OK) {
         wui_tk_font_mutex_unlock(&sys->mutex);
         return st;
@@ -4372,7 +4806,8 @@ wui_tk_status wui_tk_font_hit_test_desc(
     uint32_t chain = font_chain_for_desc_locked(sys, desc);
     uint32_t cp_count = 0u;
     wui_tk_status st = font_caret_layout_locked(sys, chain, desc->size_px,
-                                                font_desc_dpr(sys, desc), line, &cp_count);
+                                                font_desc_dpr(sys, desc), line, &cp_count,
+                                                NULL, NULL, NULL);
     if (st != WUI_TK_OK) {
         wui_tk_font_mutex_unlock(&sys->mutex);
         return st;
@@ -4439,12 +4874,52 @@ wui_tk_status wui_tk_font_fit_text_desc(
 
     wui_tk_font_mutex_lock(&sys->mutex);
     uint32_t chain = font_chain_for_desc_locked(sys, desc);
+    float eff_dpr = font_desc_dpr(sys, desc);
+    bool cacheable = line.data != NULL && line.len > 0u &&
+                     line.len <= WUI_TK_MEASURE_CACHE_MAX_KEY_LEN &&
+                     chain < WUI_TK_FONT_CHAIN_COUNT;
+    int32_t size_key = 0;
+    uint64_t mhash = 0u;
+    uint32_t mset = 0u;
+    uint8_t mtag = 0u;
+    bool already_cached = false;
+    if (cacheable) {
+        size_key = font_size_key_of(desc->size_px);
+        const wui_tk_measure_cache_slot *sl = measure_cache_lookup_locked(
+            sys, chain, size_key, eff_dpr, 0.0f, line, &mhash, &mset, &mtag);
+        if (sl) {
+            already_cached = true;
+            bool fits = ((sl->flags & WUI_TK_MEASURE_FLAG_SIMPLE_FIT) != 0u &&
+                         sl->width <= max_width_px + 1e-3f) ||
+                        ((sl->flags & WUI_TK_MEASURE_FLAG_MONOTONIC_FIT) != 0u &&
+                         sl->width <= max_width_px + 0.5e-3f);
+            if (fits) {
+                float w = sl->width;
+                wui_tk_font_mutex_unlock(&sys->mutex);
+                *out_byte_len = line.len;
+                if (out_width) {
+                    *out_width = w;
+                }
+                return WUI_TK_OK;
+            }
+        }
+    }
     uint32_t cp_count = 0u;
-    wui_tk_status st = font_caret_layout_locked(sys, chain, desc->size_px,
-                                                font_desc_dpr(sys, desc), line, &cp_count);
+    wui_tk_text_bounds bounds;
+    bool had_missing = false;
+    uint8_t fit_flags = 0u;
+    bool want_cache = cacheable && !already_cached;
+    wui_tk_status st = font_caret_layout_locked(
+        sys, chain, desc->size_px, eff_dpr, line, &cp_count,
+        want_cache ? &bounds : NULL, want_cache ? &had_missing : NULL,
+        want_cache ? &fit_flags : NULL);
     if (st != WUI_TK_OK) {
         wui_tk_font_mutex_unlock(&sys->mutex);
         return st;
+    }
+    if (want_cache && !had_missing) {
+        measure_cache_insert_locked(
+            sys, chain, size_key, eff_dpr, 0.0f, line, mhash, mset, mtag, &bounds, fit_flags);
     }
     /* The tolerance absorbs float rounding, so a width that a measurement returned fits the
      * same string again. */

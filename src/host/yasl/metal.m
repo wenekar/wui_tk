@@ -9,6 +9,7 @@
 #include <yasl/yasl.h>
 
 #include "host/yasl/gpu_surface_internal.h"
+#include "host/yasl/internal.h"
 #include "wui_tk/gpu.h"
 #include "wui_tk/platform.h"
 
@@ -25,6 +26,10 @@ void *wui_tk_yasl_gpu_attach(struct yasl_surface *s, void *device)
     }
     layer.device = (__bridge id<MTLDevice>)handles->metal_device;
     layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+    /* Keep framebufferOnly enabled (Apple's recommended default) so Apple
+     * Silicon TBDR framebuffer compression remains active and Metal skips the
+     * full-surface retained copy blit. */
+    layer.framebufferOnly = YES;
     /* Use triple buffering (Apple's default of three drawables). Under
      * WindowServer compositing, one drawable is on screen and one is queued
      * for the next refresh; forcing two drawables stalls [layer nextDrawable]
@@ -156,6 +161,8 @@ struct acquire_state {
     wui_tk_yasl_gpu_watch watch;
     /* The layer paces its presentation at a display refresh. */
     bool paced;
+    /* The window permits unpaced/immediate presentation (VSync disabled). */
+    bool allow_tearing;
     id<CAMetalDrawable> drawable;
     wui_tk_gpu_target_desc target_desc;
 };
@@ -206,6 +213,7 @@ static void *acquire_drawable(void *ud)
     state->target_desc = (wui_tk_gpu_target_desc){
         .metal_layer = (__bridge void *)state->layer,
         .userdata = (__bridge void *)state->drawable,
+        .allow_tearing = state->allow_tearing,
     };
     return &state->target_desc;
 }
@@ -219,13 +227,25 @@ bool wui_tk_yasl_gpu_draw(
     void *ud)
 {
     CAMetalLayer *metal = (CAMetalLayer *)layer;
+    if (!metal) {
+        return false;
+    }
     CGSize size = metal.drawableSize;
     wui_tk_vec2i canvas = { .x = (int32_t)size.width, .y = (int32_t)size.height };
     if (canvas.x <= 0 || canvas.y <= 0) {
         return false;
     }
     transaction = transaction || in_live_resize(s);
+    wui_tk_yasl_window *w = s ? (wui_tk_yasl_window *)yasl_surface_get_userdata(s) : NULL;
+    bool has_window = w && w->surface == s;
     @autoreleasepool {
+        if (has_window) {
+            BOOL want_sync = w->unpaced ? NO : YES;
+            if (metal.displaySyncEnabled != want_sync) {
+                metal.displaySyncEnabled = want_sync;
+            }
+        }
+        bool allow_tearing = has_window ? w->unpaced : !metal.displaySyncEnabled;
         metal.presentsWithTransaction = transaction;
         /* The frame data is built against the size of the next drawable. The
          * backend takes the drawable when it encodes, and it drops the frame
@@ -238,6 +258,7 @@ bool wui_tk_yasl_gpu_draw(
              * presents inside the Core Animation transaction, so that frame
              * waits for no refresh. */
             .paced = metal.displaySyncEnabled && !transaction,
+            .allow_tearing = allow_tearing,
         };
         wui_tk_yasl_gpu_frame frame = {
             .drawable = NULL,

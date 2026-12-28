@@ -25,6 +25,9 @@ struct popup_accessibility {
     wui_tk_accessibility_tree tree;
 };
 
+#define WUI_TK_YASL_A11Y_ACTIVE_INTERVAL_NS WUI_TK_MS_TO_NS(50)
+#define WUI_TK_YASL_A11Y_IDLE_INTERVAL_NS   WUI_TK_MS_TO_NS(250)
+
 struct wui_tk_yasl_accessibility {
     wui_tk_yasl_window *window;
     wui_tk_accessibility_provider provider;
@@ -33,13 +36,135 @@ struct wui_tk_yasl_accessibility {
     pthread_mutex_t mutex;
     struct queued_action *head;
     struct queued_action *tail;
+    uint64_t publish_timer;
+    uint64_t last_publish_ns;
+    uint64_t last_state_sig;
+    uint64_t last_scene_sig;
     int event_fd;
     int event_wr;
     int event_watch;
     bool active;
     bool stopped;
     bool refresh;
+    bool published_once;
+    bool force_publish;
 };
+
+static void accessibility_cancel_timer(struct wui_tk_yasl_accessibility *accessibility)
+{
+    if (!accessibility || !accessibility->publish_timer) {
+        return;
+    }
+    uint64_t timer = accessibility->publish_timer;
+    accessibility->publish_timer = 0;
+    wui_tk_yasl_host *host = accessibility->window
+        ? wui_tk_yasl_window_host(accessibility->window)
+        : NULL;
+    if (host && host->loop) {
+        yasl_loop_del_timer(host->loop, timer);
+    }
+}
+
+static uint64_t accessibility_state_sig(const wui_tk_yasl_window *window)
+{
+    const struct wui_tk_yasl_ui *ui = wui_tk_yasl_ui_ptr(window);
+    const wui_tk_surface *screen = &ui->screen;
+    uint64_t h = WUI_TK_HASH64_BASIS;
+    h = wui_tk_hash64_step(h, (uint64_t)(uintptr_t)screen->impl.root);
+    h = wui_tk_hash64_step(h, (uint64_t)(uintptr_t)screen->impl.focused);
+    h = wui_tk_hash64_step(h, (uint64_t)(uintptr_t)screen->impl.modal);
+    h = wui_tk_hash64_step(h, (uint64_t)screen->impl.overlay_count);
+    h = wui_tk_hash64_step(h, ((uint64_t)(uint32_t)screen->impl.viewport.x << 32) |
+                              (uint32_t)screen->impl.viewport.y);
+    h = wui_tk_hash64_step(h, screen->impl.style.generation);
+    h = wui_tk_hash64_step(h, (uint64_t)(uint32_t)ui->menu_popups);
+    h = wui_tk_hash64_step(h, window->focused ? 1u : 0u);
+    if (window->title) {
+        h = wui_tk_fnv1a64_bytes((const uint8_t *)window->title, strlen(window->title), h);
+    }
+    return wui_tk_hash64_finish(h);
+}
+
+static uint64_t accessibility_scene_sig(const wui_tk_yasl_window *window)
+{
+    const wui_tk_scene *scene = wui_tk_yasl_ui_ptr(window)->scene_scratch;
+    if (!scene) {
+        return 0u;
+    }
+    uint64_t h = WUI_TK_HASH64_BASIS;
+    h = wui_tk_hash64_step(h, ((uint64_t)scene->scope_count << 32) | scene->op_count);
+    const wui_tk_scene_scope *scopes = scene->scopes;
+    uint32_t n = scene->scope_count;
+    for (uint32_t i = 0u; i < n; i++) {
+        h = wui_tk_hash64_step(h, scopes[i].key ^ (scopes[i].hash * UINT64_C(0x9E3779B97F4A7C15)));
+    }
+    return wui_tk_hash64_finish(h);
+}
+
+static void accessibility_publish_now(
+    struct wui_tk_yasl_accessibility *accessibility,
+    uint64_t now_ns,
+    uint64_t state_sig,
+    uint64_t scene_sig)
+{
+    wui_tk_yasl_window *window = accessibility->window;
+    accessibility_cancel_timer(accessibility);
+    if (!wui_tk_accessibility_tree_build_surface(
+            &wui_tk_yasl_ui_ptr(window)->screen, &accessibility->tree)) {
+        return;
+    }
+    wui_tk_accessibility_provider_publish_snapshot(
+        &accessibility->provider, &accessibility->tree);
+    accessibility->last_publish_ns = now_ns;
+    accessibility->last_state_sig = state_sig;
+    accessibility->last_scene_sig = scene_sig;
+    accessibility->published_once = true;
+    accessibility->force_publish = false;
+    for (int i = 0; i < wui_tk_yasl_ui_ptr(window)->menu_popups; i++) {
+        struct wui_tk_yasl_menu_popup *popup = &wui_tk_yasl_ui_ptr(window)->menu_popup[i];
+        struct popup_accessibility *popup_accessibility =
+            &accessibility->popups[i];
+        if (!popup->surface || !popup_accessibility->provider.instance) {
+            continue;
+        }
+        if (!wui_tk_accessibility_provider_is_active(&popup_accessibility->provider)) {
+            continue;
+        }
+        /* The frame path already prepared the popup. A prepare here would
+         * run layout a second time inside the publish. */
+        if (!wui_tk_accessibility_tree_build(
+                &popup->root, &popup_accessibility->tree)) {
+            continue;
+        }
+        wui_tk_accessibility_provider_publish_snapshot(
+            &popup_accessibility->provider, &popup_accessibility->tree);
+    }
+}
+
+static uint64_t deferred_publish_cb(void *userdata, uint64_t id, uint64_t interval_ns)
+{
+    (void)id;
+    (void)interval_ns;
+    struct wui_tk_yasl_accessibility *accessibility = userdata;
+    if (!accessibility) {
+        return 0;
+    }
+    accessibility->publish_timer = 0;
+    wui_tk_yasl_window *window = accessibility->window;
+    if (accessibility->stopped || !window || wui_tk_yasl_window_closed(window) ||
+        wui_tk_yasl_ui_ptr(window)->accessibility != accessibility) {
+        return 0;
+    }
+    if (!wui_tk_accessibility_provider_is_active(&accessibility->provider)) {
+        accessibility->published_once = false;
+        return 0;
+    }
+    uint64_t now_ns = wui_tk_time_now_ns();
+    accessibility_publish_now(accessibility, now_ns,
+                              accessibility_state_sig(window),
+                              accessibility_scene_sig(window));
+    return 0;
+}
 
 static void queued_action_free(struct queued_action *action)
 {
@@ -131,11 +256,13 @@ static void actions_ready(void *userdata, int fd, short revents)
     wui_tk_yasl_window *window = accessibility->window;
     /* The next frame publishes the snapshot. */
     if (refresh && !accessibility->stopped) {
+        accessibility->force_publish = true;
         wui_tk_yasl_window_redraw(window);
     }
     while (actions) {
         struct queued_action *next = actions->next;
         if (!wui_tk_yasl_window_closed(window) && !accessibility->stopped) {
+            accessibility->force_publish = true;
             bool handled = wui_tk_accessibility_dispatch_surface_action(
                 &wui_tk_yasl_ui_ptr(window)->screen, &actions->request);
             for (int i = 0; !handled && i < wui_tk_yasl_ui_ptr(window)->menu_popups; i++) {
@@ -165,6 +292,7 @@ static void accessibility_stop_instance(
         return;
     }
     accessibility->stopped = true;
+    accessibility_cancel_timer(accessibility);
     wui_tk_accessibility_provider_detach(&accessibility->provider);
     for (int i = 0; i < WUI_TK_MENU_MAX_LEVELS; i++) {
         wui_tk_accessibility_provider_detach(&accessibility->popups[i].provider);
@@ -296,32 +424,42 @@ void wui_tk_yasl_accessibility_publish(wui_tk_yasl_window *window)
     struct wui_tk_yasl_accessibility *accessibility =
         wui_tk_yasl_ui_ptr(window)->accessibility;
     if (!wui_tk_accessibility_provider_is_active(&accessibility->provider)) {
+        accessibility->published_once = false;
+        accessibility_cancel_timer(accessibility);
         return;
     }
-    if (!wui_tk_accessibility_tree_build_surface(
-            &wui_tk_yasl_ui_ptr(window)->screen, &accessibility->tree)) {
+    uint64_t now_ns = wui_tk_time_now_ns();
+    uint64_t state_sig = accessibility_state_sig(window);
+    uint64_t scene_sig = accessibility_scene_sig(window);
+    if (!accessibility->published_once ||
+        accessibility->force_publish ||
+        state_sig != accessibility->last_state_sig) {
+        accessibility_publish_now(accessibility, now_ns, state_sig, scene_sig);
         return;
     }
-    wui_tk_accessibility_provider_publish_snapshot(
-        &accessibility->provider, &accessibility->tree);
-    for (int i = 0; i < wui_tk_yasl_ui_ptr(window)->menu_popups; i++) {
-        struct wui_tk_yasl_menu_popup *popup = &wui_tk_yasl_ui_ptr(window)->menu_popup[i];
-        struct popup_accessibility *popup_accessibility =
-            &accessibility->popups[i];
-        if (!popup->surface || !popup_accessibility->provider.instance) {
-            continue;
+    uint64_t elapsed_ns = now_ns >= accessibility->last_publish_ns
+        ? (now_ns - accessibility->last_publish_ns)
+        : WUI_TK_YASL_A11Y_IDLE_INTERVAL_NS;
+    if (scene_sig == accessibility->last_scene_sig) {
+        if (elapsed_ns < WUI_TK_YASL_A11Y_IDLE_INTERVAL_NS) {
+            return;
         }
-        if (!wui_tk_accessibility_provider_is_active(&popup_accessibility->provider)) {
-            continue;
+        accessibility_publish_now(accessibility, now_ns, state_sig, scene_sig);
+        return;
+    }
+    if (elapsed_ns >= WUI_TK_YASL_A11Y_ACTIVE_INTERVAL_NS) {
+        accessibility_publish_now(accessibility, now_ns, state_sig, scene_sig);
+        return;
+    }
+    if (!accessibility->publish_timer) {
+        wui_tk_yasl_host *host = wui_tk_yasl_window_host(window);
+        if (host && host->loop) {
+            accessibility->publish_timer = yasl_loop_add_timer(
+                host->loop,
+                WUI_TK_YASL_A11Y_ACTIVE_INTERVAL_NS - elapsed_ns,
+                deferred_publish_cb,
+                accessibility);
         }
-        /* The frame path already prepared the popup. A prepare here would
-         * run layout a second time inside the publish. */
-        if (!wui_tk_accessibility_tree_build(
-                &popup->root, &popup_accessibility->tree)) {
-            continue;
-        }
-        wui_tk_accessibility_provider_publish_snapshot(
-            &popup_accessibility->provider, &popup_accessibility->tree);
     }
 }
 
@@ -338,6 +476,7 @@ void wui_tk_yasl_accessibility_menu_popup_open(
     }
     struct wui_tk_yasl_accessibility *accessibility =
         wui_tk_yasl_ui_ptr(window)->accessibility;
+    accessibility->force_publish = true;
     struct wui_tk_yasl_menu_popup *popup = &wui_tk_yasl_ui_ptr(window)->menu_popup[depth];
     struct popup_accessibility *popup_accessibility =
         &accessibility->popups[depth];
@@ -376,6 +515,7 @@ void wui_tk_yasl_accessibility_menu_popup_close(
     }
     struct popup_accessibility *popup =
         &wui_tk_yasl_ui_ptr(window)->accessibility->popups[depth];
+    wui_tk_yasl_ui_ptr(window)->accessibility->force_publish = true;
     wui_tk_accessibility_provider_detach(&popup->provider);
     wui_tk_accessibility_tree_clear(&popup->tree);
 }

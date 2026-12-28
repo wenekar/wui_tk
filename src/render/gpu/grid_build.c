@@ -35,7 +35,9 @@ enum atlas_space {
     SPACE_UI = 1,
     SPACE_DECOR = 2,
     SPACE_PROP = 3,
-    SPACE_SHAPE = 4
+    SPACE_SHAPE = 4,
+    SPACE_STROKE = 5,
+    SPACE_IMAGE = 6
 };
 
 enum glyph_kind {
@@ -293,7 +295,7 @@ static struct wui_tk_gpu_cmd *cmd_open(
 #ifdef WUI_TK_ENABLE_CELL_GRID
 static void cmd_whole_stream(
     struct wui_tk_gpu_build *b, enum wui_tk_gpu_cmd_kind kind,
-    enum wui_tk_gpu_stream_id stream, wui_tk_rect2i scissor) {
+    enum wui_tk_gpu_stream_id stream, wui_tk_rect2i scissor, uint16_t mode_mask) {
     uint32_t n = b->streams[stream].n;
     if (!n) {
         return;
@@ -305,6 +307,7 @@ static void cmd_whole_stream(
     }
     c->start = 0u;
     c->count = n;
+    c->mode_mask |= mode_mask;
 }
 #endif
 
@@ -345,29 +348,30 @@ static inline uint64_t atlas_hash(const struct wui_tk_gpu_atlas_entry *k) {
     return wui_tk_hash64_finish(h);
 }
 
-static bool atlas_key_eq(
-    const struct wui_tk_gpu_atlas_entry *e, const struct wui_tk_gpu_atlas_entry *k) {
-    return e->id == k->id && e->version == k->version && e->space == k->space;
-}
-
-static const struct wui_tk_gpu_atlas_entry *atlas_find(
-    const struct wui_tk_gpu_atlas *a, uint64_t id, uint64_t version, enum atlas_space space) {
+static inline const struct wui_tk_gpu_atlas_entry *atlas_find_prehashed(
+    const struct wui_tk_gpu_atlas *a, uint64_t id, uint64_t version,
+    enum atlas_space space, uint64_t ver_space_mix) {
     if (!a->map || !a->map_cap) {
         return NULL;
     }
     uint32_t mask = a->map_cap - 1u;
-    struct wui_tk_gpu_atlas_entry key = {
-        .id = id, .version = version, .space = (uint32_t)space
-    };
-    for (uint32_t i = (uint32_t)atlas_hash(&key) & mask;; i = (i + 1u) & mask) {
+    uint32_t i = (uint32_t)wui_tk_hash64_finish(id ^ ver_space_mix) & mask;
+    for (;; i = (i + 1u) & mask) {
         const struct wui_tk_gpu_atlas_entry *e = &a->map[i];
         if (!e->used) {
             return NULL;
         }
-        if (atlas_key_eq(e, &key)) {
+        if (e->id == id && e->version == version && e->space == (uint32_t)space) {
             return e;
         }
     }
+}
+
+static inline const struct wui_tk_gpu_atlas_entry *atlas_find(
+    const struct wui_tk_gpu_atlas *a, uint64_t id, uint64_t version, enum atlas_space space) {
+    uint64_t ver_space_mix = (version * UINT64_C(0x9E3779B97F4A7C15)) ^
+                             ((uint64_t)space << 56) ^ UINT64_C(0xA5A5A5A5);
+    return atlas_find_prehashed(a, id, version, space, ver_space_mix);
 }
 
 static bool atlas_rehash(struct wui_tk_gpu_atlas *a, uint32_t new_cap) {
@@ -1555,6 +1559,10 @@ static void emit_solid(
         return;
     }
     c->count++;
+    c->mode_mask |= WUI_TK_GPU_CMD_MODE_SOLID;
+    if (color[3] < 1.0f) {
+        c->mode_mask |= WUI_TK_GPU_CMD_MODE_ALPHA_LT1;
+    }
     rect2i_to_vec4(r, in->rect);
     rect_to_vec4(0.0f, 0.0f, 0.0f, 0.0f, in->uv);
     memcpy(in->color, color, sizeof(in->color));
@@ -1636,6 +1644,50 @@ static const struct wui_tk_gpu_atlas_entry *shape_mask(
     return atlas_find(&b->atlas, entry.id, entry.version, SPACE_SHAPE);
 }
 
+static const struct wui_tk_gpu_atlas_entry *stroke_mask(
+    struct wui_tk_gpu_build *b, int radius, int stroke, int side) {
+    const struct wui_tk_gpu_atlas_entry *cached = atlas_find(
+        &b->atlas, (uint64_t)radius, (uint64_t)stroke, SPACE_STROKE);
+    if (cached) {
+        return cached;
+    }
+    uint32_t pixels = (uint32_t)(side * side);
+    if (b->atlas.shape_texels + pixels > (uint32_t)(b->atlas.size * b->atlas.size / 4)) {
+        return NULL;
+    }
+    struct wui_tk_gpu_atlas_entry entry = {
+        .id = (uint64_t)radius, .version = (uint64_t)stroke, .space = SPACE_STROKE,
+        .w = (uint16_t)side, .rows = (uint16_t)side, .kind = KIND_ALPHA,
+    };
+    uint32_t *dst = atlas_stage(b, side, side, &entry.x, &entry.y);
+    if (!dst) {
+        b->atlas.full = false;
+        return NULL;
+    }
+    float rf = (float)radius;
+    float ir = (float)(radius - stroke);
+    for (int y = 0; y < side; y++) {
+        float dy = (y < radius) ? (float)(y - radius) : 0.0f;
+        for (int x = 0; x < side; x++) {
+            float dx = (x < radius) ? (float)(x - radius) : 0.0f;
+            int outer_c = (dx == 0.0f || dy == 0.0f)
+                ? 255 : wui_tk_shape_corner_cov(dx, dy, rf);
+            if (outer_c > 0 && x >= stroke && y >= stroke) {
+                int inner_c = (ir > 0.0f)
+                    ? ((dx == 0.0f || dy == 0.0f) ? 255 : wui_tk_shape_corner_cov(dx, dy, ir))
+                    : 255;
+                outer_c = outer_c > inner_c ? outer_c - inner_c : 0;
+            }
+            *dst++ = (uint32_t)outer_c << 24;
+        }
+    }
+    b->atlas.shape_texels += pixels;
+    if (!atlas_insert(&b->atlas, &entry)) {
+        return NULL;
+    }
+    return atlas_find(&b->atlas, entry.id, entry.version, SPACE_STROKE);
+}
+
 static void emit_mask_patch(
     struct wui_tk_gpu_build *b, wui_tk_rect2i dst, wui_tk_rect2i clip,
     wui_tk_rect2i canvas, const float color[4], float u, float v, int du, int dv) {
@@ -1650,6 +1702,7 @@ static void emit_mask_patch(
         return;
     }
     c->count++;
+    c->mode_mask |= WUI_TK_GPU_CMD_MODE_ALPHA;
     u += (float)(paint.x - dst.x) * (float)du;
     v += (float)(paint.y - dst.y) * (float)dv;
     rect2i_to_vec4(paint, in->rect);
@@ -1673,17 +1726,21 @@ static bool emit_sliced_shape(
         }
         side = margin_x + 1;
     } else {
-        if (radius <= 0 || radius > 64 || (int64_t)visible.width * visible.height < 1024) {
+        if (radius <= 0 || radius > 64) {
             return false;
         }
         margin_x = wui_tk_min_i32(radius, box.width - radius - 1);
         margin_y = wui_tk_min_i32(radius, box.height - radius - 1);
+        if (margin_x <= 0 || margin_y <= 0) {
+            return false;
+        }
         side = radius;
     }
     const struct wui_tk_gpu_atlas_entry *mask = shape_mask(b, radius, blur, side);
     if (!mask) {
         return false;
     }
+    wui_tk_rect2i scissor = choose_scissor(b, visible, visible, canvas);
     wui_tk_vec2i end = wui_tk_rect2i_end(box);
     int x[] = { box.x, wui_tk_sat_i32((int64_t)box.x + margin_x), end.x - margin_x, end.x };
     int y[] = { box.y, wui_tk_sat_i32((int64_t)box.y + margin_y), end.y - margin_y, end.y };
@@ -1703,7 +1760,7 @@ static bool emit_sliced_shape(
         for (size_t i = 0; i < sizeof(strips) / sizeof(strips[0]); i++) {
             wui_tk_rect2i r = wui_tk_rect2i_intersect(strips[i], visible);
             if (!wui_tk_rect2i_is_empty(r)) {
-                emit_solid(b, r, color, WUI_TK_GPU_BLEND_PREMUL, canvas);
+                emit_solid(b, r, color, WUI_TK_GPU_BLEND_PREMUL, scissor);
             }
         }
     }
@@ -1713,7 +1770,7 @@ static bool emit_sliced_shape(
                 continue;
             }
             wui_tk_rect2i dst = { x[i], y[j], x[i + 1] - x[i], y[j + 1] - y[j] };
-            emit_mask_patch(b, dst, visible, canvas, color, u[i], v[j], step[i], step[j]);
+            emit_mask_patch(b, dst, visible, scissor, color, u[i], v[j], step[i], step[j]);
         }
     }
     return true;
@@ -1722,7 +1779,10 @@ static bool emit_sliced_shape(
 static bool emit_sliced_rounded_stroke(
     struct wui_tk_gpu_build *b, wui_tk_rect2i box, wui_tk_rect2i visible,
     wui_tk_rect2i canvas, const float color[4], int radius, int stroke) {
-    if (radius <= 0 || stroke <= 0 || (int64_t)visible.width * visible.height < 1024) {
+    if (radius <= 0 || stroke <= 0) {
+        return false;
+    }
+    if (!b->cache_shape_masks && (int64_t)visible.width * visible.height < 1024) {
         return false;
     }
     int m = wui_tk_max_i32(radius, stroke);
@@ -1737,6 +1797,7 @@ static bool emit_sliced_rounded_stroke(
     if (inner_w <= 0 || inner_h <= 0) {
         return false;
     }
+    wui_tk_rect2i scissor = choose_scissor(b, visible, visible, canvas);
     /* Four solid straight border strips between the corner quadrants. */
     wui_tk_rect2i edges[] = {
         { inner_x,        box.y,          inner_w, stroke  },
@@ -1747,16 +1808,35 @@ static bool emit_sliced_rounded_stroke(
     for (size_t i = 0; i < sizeof(edges) / sizeof(edges[0]); i++) {
         wui_tk_rect2i r = wui_tk_rect2i_intersect(edges[i], visible);
         if (!wui_tk_rect2i_is_empty(r)) {
-            emit_solid(b, r, color, WUI_TK_GPU_BLEND_PREMUL, canvas);
+            emit_solid(b, r, color, WUI_TK_GPU_BLEND_PREMUL, scissor);
         }
     }
-    /* Four m x m corner quadrants evaluated by the exact rounded-stroke shader. */
+    /* Four m x m corner quadrants: sample cached corner stroke mask in the glyph
+     * batch when shape mask caching is enabled, eliminating 4 full-box SHAPE draws. */
+    const struct wui_tk_gpu_atlas_entry *mask =
+        (b->cache_shape_masks && m <= 64) ? stroke_mask(b, radius, stroke, m) : NULL;
     wui_tk_rect2i corners[] = {
         { box.x,     box.y,     m, m },
         { end.x - m, box.y,     m, m },
         { box.x,     end.y - m, m, m },
         { end.x - m, end.y - m, m, m },
     };
+    if (mask) {
+        const float ux[4] = {
+            (float)mask->x, (float)(mask->x + m),
+            (float)mask->x, (float)(mask->x + m),
+        };
+        const float vy[4] = {
+            (float)mask->y, (float)mask->y,
+            (float)(mask->y + m), (float)(mask->y + m),
+        };
+        const int du[4] = { 1, -1, 1, -1 };
+        const int dv[4] = { 1, 1, -1, -1 };
+        for (size_t i = 0; i < 4u; i++) {
+            emit_mask_patch(b, corners[i], visible, scissor, color, ux[i], vy[i], du[i], dv[i]);
+        }
+        return true;
+    }
     for (size_t i = 0; i < sizeof(corners) / sizeof(corners[0]); i++) {
         wui_tk_rect2i sc = wui_tk_rect2i_intersect(corners[i], visible);
         if (!wui_tk_rect2i_is_empty(sc)) {
@@ -1858,6 +1938,7 @@ static void scene_gpu_image(
         return;
     }
     c->count++;
+    c->mode_mask |= WUI_TK_GPU_CMD_MODE_COMPLEX;
     wui_tk_rect2f uv = wui_tk_rect2f_is_empty(op->uv)
         ? wui_tk_rect2f_make(0.0f, 0.0f, 1.0f, 1.0f)
         : op->uv;
@@ -1875,6 +1956,42 @@ static void scene_gpu_image(
     in->blend = WUI_TK_GPU_BLEND_PREMUL;
     in->pad[0] = float_to_u32((float)r);
     in->pad[1] = 0u;
+}
+
+static const struct wui_tk_gpu_atlas_entry *atlas_pack_cpu_image(
+    struct wui_tk_gpu_build *b, const wui_tk_image_ref *image) {
+    int w = image->size.x;
+    int h = image->size.y;
+    if (w > b->atlas.size || h > b->atlas.size) {
+        return NULL;
+    }
+    uint64_t id = (uint64_t)(uintptr_t)image->pixels;
+    uint64_t ver = image->gen ^ ((uint64_t)(uint32_t)w << 32) ^ ((uint64_t)(uint32_t)h << 48);
+    const struct wui_tk_gpu_atlas_entry *cached =
+        atlas_find(&b->atlas, id, ver, SPACE_IMAGE);
+    if (cached) {
+        return cached;
+    }
+    uint32_t pixels = (uint32_t)(w * h);
+    if (b->atlas.shape_texels + pixels > (uint32_t)(b->atlas.size * b->atlas.size / 4)) {
+        return NULL;
+    }
+    struct wui_tk_gpu_atlas_entry entry = {
+        .id = id, .version = ver, .space = SPACE_IMAGE,
+        .w = (uint16_t)w, .rows = (uint16_t)h, .kind = KIND_COLOR,
+    };
+    bool prev_full = b->atlas.full;
+    uint32_t *dst = atlas_stage(b, w, h, &entry.x, &entry.y);
+    if (!dst) {
+        b->atlas.full = prev_full;
+        return NULL;
+    }
+    memcpy(dst, image->pixels, (size_t)pixels * 4u);
+    b->atlas.shape_texels += pixels;
+    if (!atlas_insert(&b->atlas, &entry)) {
+        return NULL;
+    }
+    return atlas_find(&b->atlas, id, ver, SPACE_IMAGE);
 }
 
 static void scene_image(
@@ -1897,17 +2014,51 @@ static void scene_image(
     if (!wui_tk_rect2i_clip(&r, canvas_size)) {
         return;
     }
-    int slot = image_slot(b, image);
-    if (slot < 0) {
-        b->failed = true;
-        return;
-    }
     int32_t radius = (int32_t)op->corner_radii[0];
     int32_t max_r = wui_tk_min_i32(dst.width, dst.height) / 2;
     if (radius > max_r) radius = max_r;
     if (radius < 0) radius = 0;
 
     wui_tk_rect2i eff_clip = wui_tk_rect2i_intersect(clip, canvas_rect);
+    uint32_t tint = wui_tk_color_to_argb32(op->color0);
+    /* Pack small 1:1 untinted nearest-sampled cached icons and thin dot strips
+     * directly into the shared atlas so they batch into the main UI draw call. */
+    if (b->cache_shape_masks && radius == 0 && !(op->flags & WUI_TK_OP_FLAG_IMAGE_LINEAR) &&
+        image->gen != 0u && image->size.x <= 1200 && image->size.y <= 64 &&
+        (int64_t)image->size.x * image->size.y <= 8192 &&
+        dst.width == uv.width && dst.height == uv.height &&
+        uv.x >= 0 && uv.y >= 0 &&
+        uv.x + uv.width <= image->size.x && uv.y + uv.height <= image->size.y &&
+        (tint == 0u || tint == 0xFFFFFFFFu)) {
+        const struct wui_tk_gpu_atlas_entry *e = atlas_pack_cpu_image(b, image);
+        if (e) {
+            wui_tk_rect2i scissor = choose_scissor(b, r, eff_clip, canvas_rect);
+            struct wui_tk_gpu_cmd *c = cmd_open(
+                b, WUI_TK_GPU_CMD_GLYPH, WUI_TK_GPU_ST_UI, scissor, 0, WUI_TK_GPU_BLEND_PREMUL);
+            struct wui_tk_gpu_glyph_inst *in = push_glyph(b, WUI_TK_GPU_ST_UI);
+            if (!c || !in) {
+                return;
+            }
+            c->count++;
+            c->mode_mask |= WUI_TK_GPU_CMD_MODE_COLOR;
+            int32_t ax = (int32_t)e->x + uv.x + (r.x - dst.x);
+            int32_t ay = (int32_t)e->y + uv.y + (r.y - dst.y);
+            rect2i_to_vec4(r, in->rect);
+            rect_to_vec4((float)ax, (float)ay, (float)(ax + r.width), (float)(ay + r.height),
+                         in->uv);
+            white_of(u8_to_f32[op->opacity], in->color);
+            in->mode = WUI_TK_GPU_MODE_COLOR;
+            in->blend = WUI_TK_GPU_BLEND_PREMUL;
+            in->pad[0] = 0u;
+            in->pad[1] = 0u;
+            return;
+        }
+    }
+    int slot = image_slot(b, image);
+    if (slot < 0) {
+        b->failed = true;
+        return;
+    }
     if (radius > 0) {
         wui_tk_rect2i scissor = choose_scissor(b, dst, eff_clip, canvas_rect);
         struct wui_tk_gpu_cmd *c = cmd_open(
@@ -1917,10 +2068,10 @@ static void scene_image(
             return;
         }
         c->count++;
+        c->mode_mask |= WUI_TK_GPU_CMD_MODE_COMPLEX;
         rect2i_to_vec4(dst, in->rect);
         rect_to_vec4((float)uv.x, (float)uv.y,
                      (float)(uv.x + uv.width), (float)(uv.y + uv.height), in->uv);
-        uint32_t tint = wui_tk_color_to_argb32(op->color0);
         gpu_color_lut(tint ? tint : 0xFFFFFFFFu, u8_to_f32[op->opacity], in->color);
         in->mode = (op->flags & WUI_TK_OP_FLAG_IMAGE_LINEAR)
             ? WUI_TK_GPU_MODE_IMAGE_LINEAR
@@ -1938,13 +2089,13 @@ static void scene_image(
         return;
     }
     c->count++;
+    c->mode_mask |= WUI_TK_GPU_CMD_MODE_COMPLEX;
     float sx = (float)(r.x - dst.x), sy = (float)(r.y - dst.y);
     float dx = (float)uv.width / (float)dst.width, dy = (float)uv.height / (float)dst.height;
     rect2i_to_vec4(r, in->rect);
     rect_to_vec4((float)uv.x + sx * dx, (float)uv.y + sy * dy,
                  (float)uv.x + (sx + (float)r.width) * dx,
                  (float)uv.y + (sy + (float)r.height) * dy, in->uv);
-    uint32_t tint = wui_tk_color_to_argb32(op->color0);
     gpu_color_lut(tint ? tint : 0xFFFFFFFFu, u8_to_f32[op->opacity], in->color);
     in->mode = (op->flags & WUI_TK_OP_FLAG_IMAGE_LINEAR)
         ? WUI_TK_GPU_MODE_IMAGE_LINEAR
@@ -1975,6 +2126,12 @@ static void scene_text(
     const uint64_t version = wui_tk_font_instance_cache_key(fi);
     float color[4];
     gpu_color_lut(wui_tk_color_to_argb32(op->color0), 1.0f, color);
+    const int64_t eff_x0 = eff_clip.x;
+    const int64_t eff_y0 = eff_clip.y;
+    const int64_t eff_x1 = (int64_t)eff_clip.x + eff_clip.width;
+    const int64_t eff_y1 = (int64_t)eff_clip.y + eff_clip.height;
+    const uint64_t ver_mix = (version * UINT64_C(0x9E3779B97F4A7C15)) ^
+                             ((uint64_t)SPACE_UI << 56) ^ UINT64_C(0xA5A5A5A5);
     int64_t tx = op->bounds_px.x;
     for (size_t i = 0u; i < text.len;) {
         uint32_t cp = 0u;
@@ -1984,11 +2141,11 @@ static void scene_text(
             break;
         }
         i += (size_t)adv;
-        if (tx + 382 > eff_clip.x) {
+        if (tx + 382 > eff_x0) {
             uint64_t id = (uint64_t)cp | ((uint64_t)flags << 32);
             struct wui_tk_gpu_atlas_entry e;
             const struct wui_tk_gpu_atlas_entry *hit =
-                atlas_find(&b->atlas, id, version, SPACE_UI);
+                atlas_find_prehashed(&b->atlas, id, version, SPACE_UI, ver_mix);
             if (hit) {
                 e = *hit;
             } else if (!atlas_add_glyph(b, id, version, SPACE_UI,
@@ -1999,9 +2156,7 @@ static void scene_text(
             if (e.kind != KIND_NONE && rows > 0) {
                 int64_t gx = tx + e.x_offset;
                 int64_t gy = op->bounds_px.y;
-                if (gx < (int64_t)eff_clip.x + eff_clip.width &&
-                    gy < (int64_t)eff_clip.y + eff_clip.height &&
-                    gx + e.w > eff_clip.x && gy + rows > eff_clip.y) {
+                if (gx < eff_x1 && gy < eff_y1 && gx + e.w > eff_x0 && gy + rows > eff_y0) {
                     wui_tk_rect2i quad = {
                         wui_tk_sat_i32(gx), wui_tk_sat_i32(gy), (int32_t)e.w, rows
                     };
@@ -2022,9 +2177,15 @@ static void scene_text(
                     if (e.kind == KIND_COLOR) {
                         white_of(color[3], in->color);
                         in->mode = WUI_TK_GPU_MODE_COLOR;
+                        c->mode_mask |= WUI_TK_GPU_CMD_MODE_COLOR;
+                    } else if (subpx) {
+                        memcpy(in->color, color, sizeof(in->color));
+                        in->mode = WUI_TK_GPU_MODE_SUBPX;
+                        c->mode_mask |= WUI_TK_GPU_CMD_MODE_SUBPX;
                     } else {
                         memcpy(in->color, color, sizeof(in->color));
-                        in->mode = subpx ? WUI_TK_GPU_MODE_SUBPX : WUI_TK_GPU_MODE_ALPHA;
+                        in->mode = WUI_TK_GPU_MODE_ALPHA;
+                        c->mode_mask |= WUI_TK_GPU_CMD_MODE_ALPHA;
                     }
                     in->blend = WUI_TK_GPU_BLEND_PREMUL;
                     in->pad[0] = 0u;
@@ -2033,7 +2194,7 @@ static void scene_text(
             }
         }
         tx += (int64_t)cells * op->grid_text.advance;
-        if (tx >= (int64_t)eff_clip.x + eff_clip.width + 128) {
+        if (tx >= eff_x1 + 128) {
             break;
         }
     }
@@ -2073,78 +2234,151 @@ static void scene_text_run(
         }
         return;
     }
-    wui_tk_rect2i run_bounds = {0};
-    for (uint32_t i = 0u; i < layout.glyph_count; i++) {
-        const wui_tk_font_run_glyph *g = &layout.glyphs[i];
-        if (g->width == 0u || g->height == 0u ||
-            (uint32_t)g->atlas_x + g->width > layout.atlas.width ||
-            (uint32_t)g->atlas_y + g->height > layout.atlas.height) {
-            continue;
-        }
-        int64_t gx = (int64_t)op->bounds_px.x + g->x;
-        int64_t gy = (int64_t)op->bounds_px.y + g->y;
-        if (gx >= (int64_t)eff_clip.x + eff_clip.width ||
-            gy >= (int64_t)eff_clip.y + eff_clip.height ||
-            gx + g->width <= eff_clip.x || gy + g->height <= eff_clip.y) {
-            continue;
-        }
-        wui_tk_rect2i gr = {
-            wui_tk_sat_i32(gx), wui_tk_sat_i32(gy), (int32_t)g->width, (int32_t)g->height
-        };
-        run_bounds = wui_tk_rect2i_union(run_bounds, gr);
-    }
-    if (wui_tk_rect2i_is_empty(run_bounds)) {
+    if (layout.glyph_count == 0u) {
         return;
     }
-    wui_tk_rect2i scissor = choose_scissor(b, run_bounds, eff_clip, canvas_rect);
-    float color[4];
-    gpu_color_lut(wui_tk_color_to_argb32(info.color), 1.0f, color);
+
+    const int64_t eff_x0 = eff_clip.x;
+    const int64_t eff_y0 = eff_clip.y;
+    const int64_t eff_x1 = (int64_t)eff_clip.x + eff_clip.width;
+    const int64_t eff_y1 = (int64_t)eff_clip.y + eff_clip.height;
+    const int64_t ox = op->bounds_px.x;
+    const int64_t oy = op->bounds_px.y;
+    const uint32_t atlas_w = layout.atlas.width;
+    const uint32_t atlas_h = layout.atlas.height;
+
+    int64_t min_x = INT64_MAX, min_y = INT64_MAX;
+    int64_t max_x = INT64_MIN, max_y = INT64_MIN;
+    uint32_t vis_count = 0u;
     for (uint32_t i = 0u; i < layout.glyph_count; i++) {
         const wui_tk_font_run_glyph *g = &layout.glyphs[i];
         if (g->width == 0u || g->height == 0u ||
-            (uint32_t)g->atlas_x + g->width > layout.atlas.width ||
-            (uint32_t)g->atlas_y + g->height > layout.atlas.height) {
+            (uint32_t)g->atlas_x + g->width > atlas_w ||
+            (uint32_t)g->atlas_y + g->height > atlas_h) {
             continue;
         }
-        int64_t gx = (int64_t)op->bounds_px.x + g->x;
-        int64_t gy = (int64_t)op->bounds_px.y + g->y;
-        if (gx >= (int64_t)eff_clip.x + eff_clip.width ||
-            gy >= (int64_t)eff_clip.y + eff_clip.height ||
-            gx + g->width <= eff_clip.x || gy + g->height <= eff_clip.y) {
+        int64_t gx = ox + g->x;
+        int64_t gy = oy + g->y;
+        int64_t gx1 = gx + g->width;
+        int64_t gy1 = gy + g->height;
+        if (gx >= eff_x1 || gy >= eff_y1 || gx1 <= eff_x0 || gy1 <= eff_y0) {
+            continue;
+        }
+        if (gx < min_x) min_x = gx;
+        if (gy < min_y) min_y = gy;
+        if (gx1 > max_x) max_x = gx1;
+        if (gy1 > max_y) max_y = gy1;
+        vis_count++;
+    }
+    if (vis_count == 0u) {
+        return;
+    }
+    if (!stream_reserve(b, WUI_TK_GPU_ST_UI, vis_count)) {
+        return;
+    }
+    wui_tk_rect2i run_bounds = {
+        wui_tk_sat_i32(min_x), wui_tk_sat_i32(min_y),
+        wui_tk_sat_i32(max_x - min_x), wui_tk_sat_i32(max_y - min_y)
+    };
+    const wui_tk_rect2i scissor = choose_scissor(b, run_bounds, eff_clip, canvas_rect);
+    float color[4];
+    gpu_color_lut(wui_tk_color_to_argb32(info.color), 1.0f, color);
+
+    const uint64_t cache_key = layout.cache_key;
+    const uint64_t ver_mix = (cache_key * UINT64_C(0x9E3779B97F4A7C15)) ^
+                             ((uint64_t)SPACE_PROP << 56) ^ UINT64_C(0xA5A5A5A5);
+
+    struct wui_tk_gpu_stream *ui_s = &b->streams[WUI_TK_GPU_ST_UI];
+    struct wui_tk_gpu_glyph_inst *base = (struct wui_tk_gpu_glyph_inst *)(void *)ui_s->data;
+    struct wui_tk_gpu_glyph_inst *out = base + ui_s->n;
+    struct wui_tk_gpu_cmd *active_cmd = NULL;
+    uint8_t active_kind = 255u;
+    uint32_t pending_cnt = 0u;
+    uint16_t pending_mask = 0u;
+
+    for (uint32_t i = 0u; i < layout.glyph_count; i++) {
+        const wui_tk_font_run_glyph *g = &layout.glyphs[i];
+        if (g->width == 0u || g->height == 0u ||
+            (uint32_t)g->atlas_x + g->width > atlas_w ||
+            (uint32_t)g->atlas_y + g->height > atlas_h) {
+            continue;
+        }
+        int64_t gx = ox + g->x;
+        int64_t gy = oy + g->y;
+        if (gx >= eff_x1 || gy >= eff_y1 || gx + g->width <= eff_x0 || gy + g->height <= eff_y0) {
             continue;
         }
         uint64_t id = (uint64_t)g->atlas_x | ((uint64_t)g->atlas_y << 16) |
                       ((uint64_t)g->width << 32) | ((uint64_t)g->height << 48);
         struct wui_tk_gpu_atlas_entry e;
         const struct wui_tk_gpu_atlas_entry *hit =
-            atlas_find(&b->atlas, id, layout.cache_key, SPACE_PROP);
+            atlas_find_prehashed(&b->atlas, id, cache_key, SPACE_PROP, ver_mix);
         if (hit) {
             e = *hit;
-        } else if (!atlas_add_prop_glyph(b, id, layout.cache_key, &layout.atlas, g, &e)) {
+        } else if (!atlas_add_prop_glyph(b, id, cache_key, &layout.atlas, g, &e)) {
+            if (active_cmd) {
+                active_cmd->count += pending_cnt;
+                active_cmd->mode_mask |= pending_mask;
+            }
+            ui_s->n = (uint32_t)(out - base);
             return;
         }
         bool subpx = (e.kind == KIND_SUBPX);
-        struct wui_tk_gpu_cmd *c = cmd_open(
-            b, subpx ? WUI_TK_GPU_CMD_SUBPX : WUI_TK_GPU_CMD_GLYPH, WUI_TK_GPU_ST_UI, scissor, 0,
-            WUI_TK_GPU_BLEND_PREMUL);
-        struct wui_tk_gpu_glyph_inst *in = push_glyph(b, WUI_TK_GPU_ST_UI);
-        if (!c || !in) {
-            return;
+        uint8_t kind = (uint8_t)(subpx ? WUI_TK_GPU_CMD_SUBPX : WUI_TK_GPU_CMD_GLYPH);
+        if (kind != active_kind) {
+            if (active_cmd) {
+                active_cmd->count += pending_cnt;
+                active_cmd->mode_mask |= pending_mask;
+                pending_cnt = 0u;
+                pending_mask = 0u;
+            }
+            ui_s->n = (uint32_t)(out - base);
+            active_cmd = cmd_open(
+                b, (enum wui_tk_gpu_cmd_kind)kind, WUI_TK_GPU_ST_UI, scissor, 0,
+                WUI_TK_GPU_BLEND_PREMUL);
+            if (!active_cmd) {
+                return;
+            }
+            active_kind = kind;
         }
-        c->count++;
-        rect_to_vec4((float)gx, (float)gy, (float)e.w, (float)e.rows, in->rect);
-        rect_to_vec4((float)e.x, (float)e.y, (float)(e.x + e.w), (float)(e.y + e.rows), in->uv);
+        out->rect[0] = (float)gx;
+        out->rect[1] = (float)gy;
+        out->rect[2] = (float)e.w;
+        out->rect[3] = (float)e.rows;
+        out->uv[0] = (float)e.x;
+        out->uv[1] = (float)e.y;
+        out->uv[2] = (float)(e.x + e.w);
+        out->uv[3] = (float)(e.y + e.rows);
         if (e.kind == KIND_COLOR) {
-            white_of(color[3], in->color);
-            in->mode = WUI_TK_GPU_MODE_COLOR;
+            white_of(color[3], out->color);
+            out->mode = WUI_TK_GPU_MODE_COLOR;
+            pending_mask |= WUI_TK_GPU_CMD_MODE_COLOR;
+        } else if (subpx) {
+            out->color[0] = color[0];
+            out->color[1] = color[1];
+            out->color[2] = color[2];
+            out->color[3] = color[3];
+            out->mode = WUI_TK_GPU_MODE_SUBPX;
+            pending_mask |= WUI_TK_GPU_CMD_MODE_SUBPX;
         } else {
-            memcpy(in->color, color, sizeof(in->color));
-            in->mode = subpx ? WUI_TK_GPU_MODE_SUBPX : WUI_TK_GPU_MODE_ALPHA;
+            out->color[0] = color[0];
+            out->color[1] = color[1];
+            out->color[2] = color[2];
+            out->color[3] = color[3];
+            out->mode = WUI_TK_GPU_MODE_ALPHA;
+            pending_mask |= WUI_TK_GPU_CMD_MODE_ALPHA;
         }
-        in->blend = WUI_TK_GPU_BLEND_PREMUL;
-        in->pad[0] = 0u;
-        in->pad[1] = 0u;
+        out->blend = WUI_TK_GPU_BLEND_PREMUL;
+        out->pad[0] = 0u;
+        out->pad[1] = 0u;
+        out++;
+        pending_cnt++;
     }
+    if (active_cmd) {
+        active_cmd->count += pending_cnt;
+        active_cmd->mode_mask |= pending_mask;
+    }
+    ui_s->n = (uint32_t)(out - base);
 }
 
 static bool op_outside_clip(
@@ -2181,6 +2415,7 @@ static void emit_triangle(
         return;
     }
     c->count++;
+    c->mode_mask |= WUI_TK_GPU_CMD_MODE_COMPLEX;
     rect_to_vec4(v0.x, v0.y, v1.x, v1.y, in->rect);
     rect_to_vec4(v2.x, v2.y, 0.0f, 0.0f, in->uv);
     memcpy(in->color, color, sizeof(in->color));
@@ -2211,19 +2446,19 @@ static void scene_rect_f(
         return;
     }
     wui_tk_rect2i eff_clip = wui_tk_rect2i_intersect(clip, canvas_rect);
-    wui_tk_rect2i scissor = choose_scissor(b, op->bounds_px, eff_clip, canvas_rect);
     wui_tk_rect2f br = op->bounds;
     if (xf.xy == 0.0f && xf.yx == 0.0f) {
         wui_tk_vec2f p0 = wui_tk_xform_apply(xf, wui_tk_vec2f_make(br.x, br.y));
         wui_tk_vec2f p1 = wui_tk_xform_apply(
             xf, wui_tk_vec2f_make(br.x + br.width, br.y + br.height));
-        float x0 = fminf(p0.x, p1.x);
-        float y0 = fminf(p0.y, p1.y);
-        float x1 = fmaxf(p0.x, p1.x);
-        float y1 = fmaxf(p0.y, p1.y);
+        float x0 = fmaxf(fminf(p0.x, p1.x), (float)eff_clip.x);
+        float y0 = fmaxf(fminf(p0.y, p1.y), (float)eff_clip.y);
+        float x1 = fminf(fmaxf(p0.x, p1.x), (float)(eff_clip.x + eff_clip.width));
+        float y1 = fminf(fmaxf(p0.y, p1.y), (float)(eff_clip.y + eff_clip.height));
         if (!(x1 > x0 && y1 > y0)) {
             return;
         }
+        wui_tk_rect2i scissor = choose_scissor(b, vis, eff_clip, canvas_rect);
         struct wui_tk_gpu_cmd *c =
             cmd_open(b, WUI_TK_GPU_CMD_GLYPH, WUI_TK_GPU_ST_UI, scissor, 0, blend);
         struct wui_tk_gpu_glyph_inst *in = push_glyph(b, WUI_TK_GPU_ST_UI);
@@ -2231,6 +2466,10 @@ static void scene_rect_f(
             return;
         }
         c->count++;
+        c->mode_mask |= WUI_TK_GPU_CMD_MODE_SOLID;
+        if (color[3] < 1.0f) {
+            c->mode_mask |= WUI_TK_GPU_CMD_MODE_ALPHA_LT1;
+        }
         rect_to_vec4(x0, y0, x1 - x0, y1 - y0, in->rect);
         rect_to_vec4(0.0f, 0.0f, 0.0f, 0.0f, in->uv);
         memcpy(in->color, color, sizeof(in->color));
@@ -2240,6 +2479,7 @@ static void scene_rect_f(
         in->pad[1] = 0u;
         return;
     }
+    wui_tk_rect2i scissor = choose_scissor(b, op->bounds_px, eff_clip, canvas_rect);
     wui_tk_vec2f c0 = wui_tk_xform_apply(xf, wui_tk_vec2f_make(br.x, br.y));
     wui_tk_vec2f c1 = wui_tk_xform_apply(xf, wui_tk_vec2f_make(br.x + br.width, br.y));
     wui_tk_vec2f c2 = wui_tk_xform_apply(xf, wui_tk_vec2f_make(br.x + br.width, br.y + br.height));
@@ -2462,6 +2702,7 @@ static void scene_path(
                 break;
             }
             c->count++;
+            c->mode_mask |= WUI_TK_GPU_CMD_MODE_COMPLEX;
             rect_to_vec4(x0, y0, x1 - x0, y1 - y0, in->rect);
             rect_to_vec4(pa.x, pa.y, pb.x, pb.y, in->uv);
             memcpy(in->color, color, sizeof(in->color));
@@ -2515,6 +2756,7 @@ static void scene_gradient(
         return;
     }
     c->count++;
+    c->mode_mask |= WUI_TK_GPU_CMD_MODE_COMPLEX;
     rect_to_vec4(x0, y0, x1 - x0, y1 - y0, in->rect);
     rect_to_vec4(op->param0, op->param1, op->param2, op->param3, in->uv);
     memcpy(in->color, color0, sizeof(in->color));
@@ -2841,6 +3083,7 @@ static bool build_frame(
             }
             base->start = 0u;
             base->count = 1u;
+            base->mode_mask |= WUI_TK_GPU_CMD_MODE_SOLID;
             if (!build_scene(b, frame->fonts, geo.font, NULL, frame->behind_cells,
                              canvas_rect, geo.rect, false)) {
                 return false;
@@ -2854,9 +3097,11 @@ static bool build_frame(
                 }
                 cells->start = 1u;
                 cells->count = b->streams[WUI_TK_GPU_ST_BG].n - 1u;
+                cells->mode_mask |= WUI_TK_GPU_CMD_MODE_SOLID;
             }
         } else {
-            cmd_whole_stream(b, WUI_TK_GPU_CMD_GLYPH, WUI_TK_GPU_ST_BG, canvas_rect);
+            cmd_whole_stream(b, WUI_TK_GPU_CMD_GLYPH, WUI_TK_GPU_ST_BG, canvas_rect,
+                             WUI_TK_GPU_CMD_MODE_SOLID);
         }
         if (frame->behind_text && wui_tk_scene_is_valid(frame->behind_text) &&
             !build_scene(b, frame->fonts, geo.font, NULL, frame->behind_text,
@@ -2865,9 +3110,12 @@ static bool build_frame(
         }
         wui_tk_rect2i cell_scissor = wui_tk_rect2i_make(
             geo.rect.x, geo.rect.y, geo.cols * geo.cw, geo.rows * geo.ch);
-        cmd_whole_stream(b, WUI_TK_GPU_CMD_GLYPH, WUI_TK_GPU_ST_INK, cell_scissor);
-        cmd_whole_stream(b, WUI_TK_GPU_CMD_SUBPX, WUI_TK_GPU_ST_SUBPX, cell_scissor);
-        cmd_whole_stream(b, WUI_TK_GPU_CMD_GLYPH, WUI_TK_GPU_ST_DECO, cell_scissor);
+        cmd_whole_stream(b, WUI_TK_GPU_CMD_GLYPH, WUI_TK_GPU_ST_INK, cell_scissor,
+                         WUI_TK_GPU_CMD_MODE_ALPHA | WUI_TK_GPU_CMD_MODE_COLOR);
+        cmd_whole_stream(b, WUI_TK_GPU_CMD_SUBPX, WUI_TK_GPU_ST_SUBPX, cell_scissor,
+                         WUI_TK_GPU_CMD_MODE_SUBPX);
+        cmd_whole_stream(b, WUI_TK_GPU_CMD_GLYPH, WUI_TK_GPU_ST_DECO, cell_scissor,
+                         WUI_TK_GPU_CMD_MODE_SOLID | WUI_TK_GPU_CMD_MODE_ALPHA);
         if (frame->graphics && wui_tk_scene_is_valid(frame->graphics) &&
             !build_scene(b, frame->fonts, geo.font, NULL, frame->graphics,
                          canvas_rect, geo.rect, false)) {

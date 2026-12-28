@@ -432,20 +432,15 @@ fragment FragOut scene_fragment(
 #define GRID_SHAPE_SHADOW 3u
 
 struct GridUniforms {
-    float2 viewport_size;
+    float2 ndc_scale;
 };
 
 static inline float2 grid_quad_corner(uint vertex_id) {
-    constexpr float2 corners[] = {
-        float2(0, 0), float2(1, 0), float2(1, 1),
-        float2(0, 0), float2(1, 1), float2(0, 1)
-    };
-    return corners[vertex_id];
+    return float2(float(vertex_id & 1u), float((vertex_id >> 1u) & 1u));
 }
 
-static inline float4 grid_pixel_to_ndc(float2 pos, float2 viewport) {
-    return float4(pos.x / (viewport.x * 0.5f) - 1.0f,
-                  1.0f - pos.y / (viewport.y * 0.5f), 0.0f, 1.0f);
+static inline float4 grid_pixel_to_ndc(float2 pos, float2 ndc_scale) {
+    return float4(fma(pos, ndc_scale, float2(-1.0f, 1.0f)), 0.0f, 1.0f);
 }
 
 struct GridGlyphInstance {
@@ -501,6 +496,173 @@ static inline float grid_image_corner_cov(float2 local_px, float2 box_size, floa
         : float(wui_tk_shape_corner_cov(d.x, d.y, radius)) / 255.0f;
 }
 
+struct GridDualFragOut {
+    half4 color [[color(0), index(0)]];
+    half4 mask [[color(0), index(1)]];
+};
+
+/* ---- Ultra-lean specialized pipelines (no rclip, minimal varyings) ---- */
+
+struct GridSolidVertexOut {
+    float4 position [[position]];
+    half4 color [[flat]];
+};
+
+vertex GridSolidVertexOut grid_solid_vertex(
+    uint vertex_id [[vertex_id]],
+    uint instance_id [[instance_id]],
+    const device GridGlyphInstance *instances [[buffer(0)]],
+    constant GridUniforms &uniforms [[buffer(1)]]) {
+    GridGlyphInstance in = instances[instance_id];
+    float2 corner = grid_quad_corner(vertex_id);
+    float2 pos = in.rect.xy + corner * in.rect.zw;
+    float dim = (in.blend == GRID_BLEND_NONE) ? 1.0f : in.color.a;
+    GridSolidVertexOut out;
+    out.position = grid_pixel_to_ndc(pos, uniforms.ndc_scale);
+    out.color = half4(half3(in.color.rgb * dim), half(in.color.a));
+    return out;
+}
+
+fragment half4 grid_solid_fragment(GridSolidVertexOut in [[stage_in]]) {
+    return in.color;
+}
+
+struct GridAlphaVertexOut {
+    float4 position [[position]];
+    float2 uv;
+    half4 color [[flat]];
+};
+
+vertex GridAlphaVertexOut grid_alpha_vertex(
+    uint vertex_id [[vertex_id]],
+    uint instance_id [[instance_id]],
+    const device GridGlyphInstance *instances [[buffer(0)]],
+    constant GridUniforms &uniforms [[buffer(1)]]) {
+    GridGlyphInstance in = instances[instance_id];
+    float2 corner = grid_quad_corner(vertex_id);
+    float2 pos = in.rect.xy + corner * in.rect.zw;
+    GridAlphaVertexOut out;
+    out.position = grid_pixel_to_ndc(pos, uniforms.ndc_scale);
+    out.uv = mix(in.uv.xy, in.uv.zw, corner);
+    out.color = half4(in.color);
+    return out;
+}
+
+fragment half4 grid_alpha_fragment(
+    GridAlphaVertexOut in [[stage_in]],
+    texture2d<half, access::read> atlas [[texture(0)]]) {
+    half a = in.color.a * atlas.read(uint2(in.uv)).a;
+    return half4(in.color.rgb * a, a);
+}
+
+fragment GridDualFragOut grid_subpx_fast_fragment(
+    GridAlphaVertexOut in [[stage_in]],
+    texture2d<half, access::read> atlas [[texture(0)]]) {
+    half3 cov = atlas.read(uint2(in.uv)).rgb;
+    half3 mask_rgb = cov * in.color.a;
+    GridDualFragOut out;
+    out.color = half4(in.color.rgb * mask_rgb, half(0.0));
+    out.mask = half4(mask_rgb, half(0.0));
+    return out;
+}
+
+fragment GridDualFragOut grid_subpx_rclip_fragment(
+    GridAlphaVertexOut in [[stage_in]],
+    texture2d<half, access::read> atlas [[texture(0)]],
+    constant GridFragUniforms &u [[buffer(0)]]) {
+    float rclip_cov = grid_eval_rclip(floor(in.position.xy), u);
+    if (rclip_cov <= 0.0f) {
+        discard_fragment();
+    }
+    half3 cov = atlas.read(uint2(in.uv)).rgb;
+    half3 mask_rgb = cov * (in.color.a * half(rclip_cov));
+    GridDualFragOut out;
+    out.color = half4(in.color.rgb * mask_rgb, half(0.0));
+    out.mask = half4(mask_rgb, half(0.0));
+    return out;
+}
+
+fragment half4 grid_copy_fragment(
+    GridAlphaVertexOut in [[stage_in]],
+    texture2d<half, access::read> pixels [[texture(0)]]) {
+    return pixels.read(uint2(in.uv));
+}
+
+struct GridFastVertexOut {
+    float4 position [[position]];
+    float2 uv;
+    half4 color [[flat]];
+    uint mode [[flat]];
+};
+
+vertex GridFastVertexOut grid_fast_vertex(
+    uint vertex_id [[vertex_id]],
+    uint instance_id [[instance_id]],
+    const device GridGlyphInstance *instances [[buffer(0)]],
+    constant GridUniforms &uniforms [[buffer(1)]]) {
+    GridGlyphInstance in = instances[instance_id];
+    float2 corner = grid_quad_corner(vertex_id);
+    float2 pos = in.rect.xy + corner * in.rect.zw;
+    GridFastVertexOut out;
+    out.position = grid_pixel_to_ndc(pos, uniforms.ndc_scale);
+    out.uv = mix(in.uv.xy, in.uv.zw, corner);
+    if (in.mode == GRID_MODE_SOLID) {
+        float dim = (in.blend == GRID_BLEND_NONE) ? 1.0f : in.color.a;
+        out.color = half4(half3(in.color.rgb * dim), half(in.color.a));
+    } else if (in.mode == GRID_MODE_COLOR) {
+        float dim = (in.blend == GRID_BLEND_NONE) ? 1.0f : in.color.a;
+        out.color = half4(half(1.0), half(1.0), half(1.0), half(dim));
+    } else {
+        out.color = half4(in.color);
+    }
+    out.mode = in.mode;
+    return out;
+}
+
+fragment half4 grid_fast_fragment(
+    GridFastVertexOut in [[stage_in]],
+    texture2d<half, access::read> atlas [[texture(0)]]) {
+    half4 c = in.color;
+    if (in.mode == GRID_MODE_ALPHA) {
+        half a = c.a * atlas.read(uint2(in.uv)).a;
+        return half4(c.rgb * a, a);
+    }
+    if (in.mode == GRID_MODE_SOLID) {
+        return c;
+    }
+    return atlas.read(uint2(in.uv)) * c.a;
+}
+
+fragment GridDualFragOut grid_fast_dual_fragment(
+    GridFastVertexOut in [[stage_in]],
+    texture2d<half, access::read> atlas [[texture(0)]]) {
+    half4 c = in.color;
+    GridDualFragOut out;
+    if (in.mode == GRID_MODE_SUBPX) {
+        half3 mask_rgb = atlas.read(uint2(in.uv)).rgb * c.a;
+        out.color = half4(c.rgb * mask_rgb, half(0.0));
+        out.mask = half4(mask_rgb, half(0.0));
+        return out;
+    }
+    if (in.mode == GRID_MODE_ALPHA) {
+        half a = c.a * atlas.read(uint2(in.uv)).a;
+        out.color = half4(c.rgb * a, a);
+        out.mask = half4(a);
+        return out;
+    }
+    if (in.mode == GRID_MODE_SOLID) {
+        out.color = c;
+        out.mask = half4(c.a);
+        return out;
+    }
+    half4 t = atlas.read(uint2(in.uv)) * c.a;
+    out.color = t;
+    out.mask = half4(t.a);
+    return out;
+}
+
+/* ---- General UI pipeline (images, lines, triangles, gradients, rclips) ---- */
+
 struct GridGlyphVertexOut {
     float4 position [[position]];
     float2 uv;
@@ -508,7 +670,6 @@ struct GridGlyphVertexOut {
     float4 color [[flat]];
     float2 local_px;
     float2 box_size [[flat]];
-    float2 frag_pos;
     uint mode [[flat]];
     uint blend [[flat]];
     uint extra0 [[flat]];
@@ -527,19 +688,16 @@ vertex GridGlyphVertexOut grid_glyph_vertex(
             pos = in.rect.xy;
         } else if (vertex_id == 1u) {
             pos = in.rect.zw;
-        } else if (vertex_id == 2u) {
-            pos = in.uv.xy;
         } else {
-            pos = in.rect.xy;
+            pos = in.uv.xy;
         }
     } else {
         pos = in.rect.xy + corner * in.rect.zw;
     }
     GridGlyphVertexOut out;
-    out.position = grid_pixel_to_ndc(pos, uniforms.viewport_size);
+    out.position = grid_pixel_to_ndc(pos, uniforms.ndc_scale);
     out.local_px = float2(0.0f);
     out.box_size = float2(0.0f);
-    out.frag_pos = pos;
     out.uv_rect = in.uv;
     if (in.mode == GRID_MODE_ALPHA || in.mode == GRID_MODE_SOLID ||
         in.mode == GRID_MODE_SUBPX || in.mode == GRID_MODE_COLOR) {
@@ -575,18 +733,12 @@ static inline float4 grid_image_sample(
     return image.sample(bilinear, clamp(uv, float2(lo) + 0.5f, float2(hi) + 0.5f));
 }
 
-fragment float4 grid_glyph_fragment(
-    GridGlyphVertexOut in [[stage_in]],
-    texture2d<float, access::read> atlas [[texture(0)]],
-    texture2d<float> image [[texture(1)]],
-    constant GridFragUniforms &u [[buffer(0)]]) {
-    float rclip_cov = (u.rclip_count == 0u) ? 1.0f : grid_eval_rclip(floor(in.frag_pos), u);
-    if (rclip_cov <= 0.0f) {
-        discard_fragment();
-    }
+static inline float4 grid_glyph_eval(
+    GridGlyphVertexOut in,
+    texture2d<float, access::read> atlas,
+    texture2d<float> image,
+    float rclip_cov) {
     float4 c = in.color;
-    /* Check the common terminal modes first so glyph and solid fills avoid
-     * falling through gradient, line, and image branches. */
     if (in.mode == GRID_MODE_ALPHA) {
         float a = c.a * atlas.read(uint2(in.uv)).a * rclip_cov;
         return float4(c.rgb * a, a);
@@ -594,11 +746,6 @@ fragment float4 grid_glyph_fragment(
     float dim = (in.blend == GRID_BLEND_NONE) ? 1.0f : c.a;
     if (in.mode == GRID_MODE_SOLID || in.mode == GRID_MODE_TRIANGLE) {
         return float4(c.rgb * dim, c.a) * rclip_cov;
-    }
-    if (in.mode == GRID_MODE_SUBPX) {
-        float3 cov = atlas.read(uint2(in.uv)).rgb;
-        float a = c.a * cov[u.channel] * rclip_cov;
-        return float4(c.rgb * a, a);
     }
     if (in.mode == GRID_MODE_COLOR) {
         return atlas.read(uint2(in.uv)) * (dim * rclip_cov);
@@ -649,34 +796,42 @@ fragment float4 grid_glyph_fragment(
         float dim_a = (in.blend == GRID_BLEND_NONE) ? 1.0f : a;
         return float4(c.rgb * dim_a, a) * rclip_cov;
     }
-    if (in.mode == GRID_MODE_LINEAR_GRAD || in.mode == GRID_MODE_RADIAL_GRAD) {
-        float t;
-        if (in.mode == GRID_MODE_RADIAL_GRAD) {
-            float radius = in.uv_rect.z;
-            t = radius > 0.0f ? length(in.uv - in.uv_rect.xy) / radius : 1.0f;
-        } else {
-            float2 v = in.uv_rect.zw - in.uv_rect.xy;
-            float len2 = dot(v, v);
-            t = len2 > 0.0f ? dot(in.uv - in.uv_rect.xy, v) / len2 : 0.0f;
-        }
-        t = clamp(t, 0.0f, 1.0f);
-        float4 c1 = unpackUnorm4x8_le(in.extra0);
-        float4 g = mix(c, c1, t);
-        if (in.blend != GRID_BLEND_NONE && g.a <= 0.0f) {
-            discard_fragment();
-        }
-        float dim_g = (in.blend == GRID_BLEND_NONE) ? 1.0f : g.a;
-        return float4(g.rgb * dim_g, g.a) * rclip_cov;
+    float t;
+    if (in.mode == GRID_MODE_RADIAL_GRAD) {
+        float radius = in.uv_rect.z;
+        t = radius > 0.0f ? length(in.uv - in.uv_rect.xy) / radius : 1.0f;
+    } else {
+        float2 v = in.uv_rect.zw - in.uv_rect.xy;
+        float len2 = dot(v, v);
+        t = len2 > 0.0f ? dot(in.uv - in.uv_rect.xy, v) / len2 : 0.0f;
     }
-    float3 cov = atlas.read(uint2(in.uv)).rgb;
-    float a = c.a * cov[u.channel] * rclip_cov;
-    return float4(c.rgb * a, a);
+    t = clamp(t, 0.0f, 1.0f);
+    float4 c1 = unpackUnorm4x8_le(in.extra0);
+    float4 g = mix(c, c1, t);
+    if (in.blend != GRID_BLEND_NONE && g.a <= 0.0f) {
+        discard_fragment();
+    }
+    float dim_g = (in.blend == GRID_BLEND_NONE) ? 1.0f : g.a;
+    return float4(g.rgb * dim_g, g.a) * rclip_cov;
 }
 
-fragment float4 grid_copy_fragment(
+fragment float4 grid_glyph_fragment(
     GridGlyphVertexOut in [[stage_in]],
-    texture2d<float, access::read> pixels [[texture(0)]]) {
-    return pixels.read(uint2(in.uv));
+    texture2d<float, access::read> atlas [[texture(0)]],
+    texture2d<float> image [[texture(1)]]) {
+    return grid_glyph_eval(in, atlas, image, 1.0f);
+}
+
+fragment float4 grid_glyph_rclip_fragment(
+    GridGlyphVertexOut in [[stage_in]],
+    texture2d<float, access::read> atlas [[texture(0)]],
+    texture2d<float> image [[texture(1)]],
+    constant GridFragUniforms &u [[buffer(0)]]) {
+    float rclip_cov = grid_eval_rclip(floor(in.position.xy), u);
+    if (rclip_cov <= 0.0f) {
+        discard_fragment();
+    }
+    return grid_glyph_eval(in, atlas, image, rclip_cov);
 }
 
 struct GridShapeInstance {
@@ -695,7 +850,6 @@ struct GridShapeVertexOut {
     float4 color [[flat]];
     float2 local_px;
     float2 box_size [[flat]];
-    float2 frag_pos;
     float radius [[flat]];
     uint mode [[flat]];
     uint blur [[flat]];
@@ -710,11 +864,10 @@ vertex GridShapeVertexOut grid_shape_vertex(
     float2 corner = grid_quad_corner(vertex_id);
     float2 pos = in.rect.xy + corner * in.rect.zw;
     GridShapeVertexOut out;
-    out.position = grid_pixel_to_ndc(pos, uniforms.viewport_size);
+    out.position = grid_pixel_to_ndc(pos, uniforms.ndc_scale);
     out.bounds = in.rect;
     out.local_px = corner * in.rect.zw;
     out.box_size = in.rect.zw;
-    out.frag_pos = pos;
     if (in.mode == GRID_SHAPE_ROUNDED) {
         /* Opposite corner centers are constant across the whole quad. */
         float2 first = in.rect.xy + in.radius;
@@ -773,14 +926,8 @@ static inline int grid_shadow_coverage(int2 pixel, float4 painted, int radius, i
     return (sx * sy + 127) / 255;
 }
 
-fragment float4 grid_shape_fragment(
-    GridShapeVertexOut in [[stage_in]],
-    constant GridFragUniforms &u [[buffer(0)]]) {
-    float rclip_cov = grid_eval_rclip(floor(in.frag_pos), u);
-    if (rclip_cov <= 0.0f) {
-        discard_fragment();
-    }
-    float2 p = floor(in.frag_pos);
+static inline float4 grid_shape_eval(GridShapeVertexOut in, float rclip_cov) {
+    float2 p = floor(in.position.xy);
     float cov;
     if (in.mode == GRID_SHAPE_ROUNDED) {
         float2 d = p - clamp(p, in.bounds.xy, in.bounds.zw);
@@ -806,4 +953,18 @@ fragment float4 grid_shape_fragment(
     }
     float a = in.color.a * cov * rclip_cov;
     return float4(in.color.rgb * a, a);
+}
+
+fragment float4 grid_shape_fragment(GridShapeVertexOut in [[stage_in]]) {
+    return grid_shape_eval(in, 1.0f);
+}
+
+fragment float4 grid_shape_rclip_fragment(
+    GridShapeVertexOut in [[stage_in]],
+    constant GridFragUniforms &u [[buffer(0)]]) {
+    float rclip_cov = grid_eval_rclip(floor(in.position.xy), u);
+    if (rclip_cov <= 0.0f) {
+        discard_fragment();
+    }
+    return grid_shape_eval(in, rclip_cov);
 }

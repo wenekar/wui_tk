@@ -24,9 +24,33 @@ static uint32_t damage_key_hash(uint64_t key) {
     return (uint32_t)key;
 }
 
-static int32_t damage_slot_find(const wui_tk_damage_tracker *t, uint64_t key) {
+static void damage_slot_insert(wui_tk_damage_tracker *t, int32_t index) {
+    uint32_t mask = (uint32_t)t->slot_cap - 1u;
+    uint32_t i = damage_key_hash(t->records[index].key) & mask;
+    while (t->slots[i]) {
+        i = (i + 1u) & mask;
+    }
+    t->slots[i] = index + 1;
+}
+
+/* Builds the open-addressed key lookup table lazily on the first non-sequential probe so
+ * steady-state and in-order updates never pay memset + hash insertion overhead. */
+static void damage_slots_build(wui_tk_damage_tracker *t) {
+    if (t->slot_cap <= 0) {
+        return;
+    }
+    memset(t->slots, 0, (size_t)t->slot_cap * sizeof(*t->slots));
+    for (int32_t i = 0; i < t->count; i++) {
+        damage_slot_insert(t, i);
+    }
+}
+
+static int32_t damage_slot_find(wui_tk_damage_tracker *t, uint64_t key) {
     if (!t->count) {
         return -1;
+    }
+    if (t->slots[0] < 0) {
+        damage_slots_build(t);
     }
     uint32_t mask = (uint32_t)t->slot_cap - 1u;
     uint32_t i = damage_key_hash(key) & mask;
@@ -43,17 +67,8 @@ static int32_t damage_slot_find(const wui_tk_damage_tracker *t, uint64_t key) {
     }
 }
 
-static void damage_slot_insert(wui_tk_damage_tracker *t, int32_t index) {
-    uint32_t mask = (uint32_t)t->slot_cap - 1u;
-    uint32_t i = damage_key_hash(t->records[index].key) & mask;
-    while (t->slots[i]) {
-        i = (i + 1u) & mask;
-    }
-    t->slots[i] = index + 1;
-}
-
-static int32_t damage_find_record(const wui_tk_damage_tracker *t, uint64_t key, int32_t hint) {
-    if (hint < t->count && !t->records[hint].used && t->records[hint].key == key) {
+static int32_t damage_find_record(wui_tk_damage_tracker *t, uint64_t key, int32_t hint) {
+    if (hint >= 0 && hint < t->count && !t->records[hint].used && t->records[hint].key == key) {
         return hint;
     }
     return damage_slot_find(t, key);
@@ -72,15 +87,16 @@ static WUI_TK_DT_COLD void damage_remember(wui_tk_damage_tracker *t, const wui_t
     }
     t->count = n;
     if (t->slot_cap > 0) {
-        memset(t->slots, 0, (size_t)t->slot_cap * sizeof(*t->slots));
+        /* Sentinel marking slots unbuilt until damage_slot_find() actually needs them. */
+        t->slots[0] = -1;
     }
     for (int32_t i = 0; i < n; i++) {
-        wui_tk_damage_record rec = {0};
-        rec.key = s->scopes[i].key;
-        rec.hash = s->scopes[i].hash;
-        rec.ink = s->scopes[i].ink;
-        t->records[i] = rec;
-        damage_slot_insert(t, i);
+        t->records[i] = (wui_tk_damage_record){
+            .key = s->scopes[i].key,
+            .hash = s->scopes[i].hash,
+            .ink = s->scopes[i].ink,
+            .used = false,
+        };
     }
     t->valid = true;
 }
@@ -135,8 +151,10 @@ static WUI_TK_DT_COLD void damage_track_slow_diff(
                  * update in place without clearing or rebuilding the hash table. */
                 for (; i < n; i++) {
                     if (records[i].hash != scopes[i].hash) {
-                        wui_tk_damage_add(out, records[i].ink);
-                        wui_tk_damage_add(out, scopes[i].ink);
+                        if ((out->flags & WUI_TK_DAMAGE_ALL) == 0u) {
+                            wui_tk_damage_add(out, records[i].ink);
+                            wui_tk_damage_add(out, scopes[i].ink);
+                        }
                         records[i].hash = scopes[i].hash;
                         records[i].ink = scopes[i].ink;
                     }
@@ -148,7 +166,7 @@ static WUI_TK_DT_COLD void damage_track_slow_diff(
     int32_t last_match = -1;
     for (uint32_t i = 0u; i < scene->scope_count; i++) {
         const wui_tk_scene_scope *sc = &scene->scopes[i];
-        int32_t j = damage_find_record(tracker, sc->key, (int32_t)i);
+        int32_t j = damage_find_record(tracker, sc->key, last_match + 1);
         if (j < 0) {
             wui_tk_damage_add(out, sc->ink);
             continue;

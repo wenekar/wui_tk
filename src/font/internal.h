@@ -37,7 +37,7 @@
 #define WUI_TK_WORD_CACHE_MAX_CPS 96u
 #define WUI_TK_WORD_CACHE_MAX_GLYPHS 96u
 #define WUI_TK_WORD_CACHE_SEEN_SLOTS 4096u
-#define WUI_TK_FONT_FAMILY_FAST_SLOTS 4u
+#define WUI_TK_FONT_FAMILY_FAST_SLOTS 16u
 
 WUI_TK_STATIC_ASSERT(WUI_TK_WORD_CACHE_KEY_POOL <= 65536u &&
                      WUI_TK_WORD_CACHE_GLYPH_POOL <= 65536u,
@@ -305,6 +305,7 @@ typedef struct wui_tk_word_shape_cache {
 } wui_tk_word_shape_cache;
 
 struct wui_tk_run_shape_cache;
+struct wui_tk_measure_cache;
 
 /* Fast lookup entry mapping a raw CSS family list + weight/slant to its live dyn chain. */
 typedef struct wui_tk_font_family_fast {
@@ -430,8 +431,10 @@ struct wui_tk_font_system {
     bool has_missing_glyphs;
     struct wui_tk_word_shape_cache *word_cache;
     struct wui_tk_run_shape_cache *run_cache;
+    struct wui_tk_measure_cache *measure_cache;
     wui_tk_font_family_fast family_fast[WUI_TK_FONT_FAMILY_FAST_SLOTS];
     uint32_t family_fast_next;
+    uint32_t family_fast_mru;
 
     wui_tk_font_scan_wake_fn scan_wake_fn;
     void *scan_wake_user;

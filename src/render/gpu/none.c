@@ -46,6 +46,11 @@ uint64_t wui_tk_gpu_completed_serial(const wui_tk_gpu_context *ctx) {
     return 0u;
 }
 
+uint64_t wui_tk_gpu_last_gpu_duration_ns(const wui_tk_gpu_context *ctx) {
+    (void)ctx;
+    return 0u;
+}
+
 bool wui_tk_gpu_wait_serial(wui_tk_gpu_context *ctx, uint64_t serial, uint64_t timeout_ns) {
     (void)ctx;
     (void)serial;

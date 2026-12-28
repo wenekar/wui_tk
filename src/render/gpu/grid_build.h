@@ -104,6 +104,15 @@ enum wui_tk_gpu_cmd_kind {
     WUI_TK_GPU_CMD_SHAPE = 2
 };
 
+enum wui_tk_gpu_cmd_mode_bits {
+    WUI_TK_GPU_CMD_MODE_SOLID     = 1u << 0,
+    WUI_TK_GPU_CMD_MODE_ALPHA     = 1u << 1,
+    WUI_TK_GPU_CMD_MODE_COLOR     = 1u << 2,
+    WUI_TK_GPU_CMD_MODE_SUBPX     = 1u << 3,
+    WUI_TK_GPU_CMD_MODE_COMPLEX   = 1u << 4,
+    WUI_TK_GPU_CMD_MODE_ALPHA_LT1 = 1u << 5
+};
+
 struct wui_tk_gpu_rclip {
     uint32_t count;
     float rect[2][4];
@@ -118,7 +127,7 @@ struct wui_tk_gpu_cmd {
     uint8_t stream;
     int16_t image;
     int16_t rclip;
-    uint16_t pad;
+    uint16_t mode_mask;
 };
 
 WUI_TK_STATIC_ASSERT(sizeof(struct wui_tk_gpu_cmd) == 32,

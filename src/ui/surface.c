@@ -429,6 +429,8 @@ static bool subtree_needs_style_apply(
     uint64_t generation = wui_tk_style_context_generation(ctx);
     return !root->impl.style_valid ||
            root->impl.style_generation != generation ||
+           !wui_tk_css_scale_eq(&root->style_scale, &ctx->scale) ||
+           root->impl.inherited_font_key != 0u ||
            (root->impl.invalidation & WUI_TK_WIDGET_INVALIDATE_SUBTREE_STYLE) != 0u;
 }
 
@@ -484,7 +486,9 @@ static void animate_styles(wui_tk_surface *surface) {
     /* Sync only the active hovered and focused ancestor chains rather than
        walking the entire tree; state transitions already clear retired chains. */
     wui_tk_surface_sync_pseudo_chain(surface, surface->impl.hovered);
-    wui_tk_surface_sync_pseudo_chain(surface, surface->impl.focused);
+    if (surface->impl.focused != surface->impl.hovered) {
+        wui_tk_surface_sync_pseudo_chain(surface, surface->impl.focused);
+    }
     if (surface->impl.root) {
         if (subtree_needs_style_apply(&surface->impl.style, surface->impl.root)) {
             wui_tk_style_context_apply(&surface->impl.style, surface->impl.root);
@@ -578,7 +582,9 @@ static void prepare(wui_tk_surface *surface) {
         return;
     }
     wui_tk_widget_prepare(root);
-    wui_tk_style_context_apply(&surface->impl.style, root);
+    if (subtree_needs_style_apply(&surface->impl.style, root)) {
+        wui_tk_style_context_apply(&surface->impl.style, root);
+    }
     prepare_overlays(surface);
     root = surface->impl.root;
     if (!root) {
