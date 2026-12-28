@@ -1222,10 +1222,15 @@ int main(void) {
     /* Test default GPU context creation (hardware or software fallback). */
     wui_tk_gpu_desc def_desc = { .allow_software_vulkan = true };
     wui_tk_gpu_context *ctx = wui_tk_gpu_create(&def_desc);
+#if defined(WUI_TK_ENABLE_VULKAN) || defined(WUI_TK_ENABLE_METAL)
     assert(ctx != NULL);
-    wui_tk_str def_name = wui_tk_gpu_description(ctx);
-    assert(!wui_tk_str_is_empty(def_name));
-    run_gpu_suite(ctx);
+#endif
+    wui_tk_str def_name = {0};
+    if (ctx) {
+        def_name = wui_tk_gpu_description(ctx);
+        assert(!wui_tk_str_is_empty(def_name));
+        run_gpu_suite(ctx);
+    }
 
 #ifdef WUI_TK_ENABLE_VULKAN
     /* Verify explicit preferred_device_name selection for llvmpipe, and run the suite on it

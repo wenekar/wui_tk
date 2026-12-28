@@ -36,7 +36,7 @@ if has_yasl
         'window.c',
     )
     host_yasl_private_deps = []
-    if system == 'darwin'
+    if has_metal
         host_yasl_sources += files('metal.m')
         host_yasl_deps += dependency(
             'appleframeworks',

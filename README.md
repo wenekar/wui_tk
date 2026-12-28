@@ -36,8 +36,7 @@ Use Meson to develop and test `wui_tk`. The CMake project exposes library target
 
 | Option | Type | Default | Effect |
 |---|---|---|---|
-| `vulkan_render` | feature | `auto` | Enables the dynamic Vulkan 1.3 backend and compiles GLSL shaders with `glslc`. Requires Vulkan headers 1.4.353 or later; `auto` builds without the backend if they are missing. |
-| `cpu_render` | feature | `auto` | Enables runtime-dispatched Scalar/AVX2/AVX-512/NEON CPU rasterization |
+| `enabled_renderers` | array | `auto` | Selects `auto`, `cpu`, `metal`, or `vulkan` as a comma-separated list. CPU rasterization (runtime-dispatched Scalar/AVX2/AVX-512/NEON) is always enabled; `auto` adds Metal on macOS or optional Vulkan elsewhere |
 | `cell_grid` | feature | `auto` | Enables incremental row-diff planning and persistent grid surface tracking |
 | `host_sdl3` | feature | `auto` | Builds `wui_tk_host_sdl3` using system SDL3 (`sdl3`/`SDL3`) or the `subprojects/sdl3.wrap` fallback |
 | `host_yasl` | feature | `auto` | Builds `wui_tk_host_yasl` using the bundled `yasl` subproject |
@@ -48,6 +47,20 @@ Use Meson to develop and test `wui_tk`. The CMake project exposes library target
 | `tests` | boolean | `false` | Builds and registers unit and FFI tests |
 | `benchmarks` | boolean | `false` | Builds and registers benchmarks; [font fallback benchmark](benchmarks/font-fallback-bench.md) (FreeType only) |
 | `examples` | boolean | `false` | Builds the retained counter and widget gallery when a host adapter is enabled |
+
+### Renderer selection
+
+`enabled_renderers` selects the renderers compiled into `wui_tk`. The option yields to a parent project option with the same array name, and `meson configure -Denabled_renderers=...` updates the selection and summary when the build directory reconfigures.
+
+| `enabled_renderers` | Host | Effective renderers | Summary values (`CPU render`, `Vulkan`, `Metal`) |
+|---|---|---|---|
+| `auto` (default) | macOS | Metal and CPU | `YES`, `NO`, `YES` |
+| `auto` (default) | other | CPU, plus Vulkan when Vulkan headers 1.4.353+ and `glslc` are available | `YES`, `YES` if available, `NO` |
+| `cpu` | any | CPU | `YES`, `NO`, `NO` |
+| `metal` or `metal,cpu` | macOS | Metal and CPU | `YES`, `NO`, `YES` |
+| `vulkan` or `vulkan,cpu` | non-macOS with Vulkan headers 1.4.353+ and `glslc` | Vulkan and CPU | `YES`, `YES`, `NO` |
+
+The summary also reports the requested value as `Renderer option`. Every configuration builds the CPU rasterizer, including an explicit GPU name on its own. Under `auto`, Vulkan is probed non-fatally on non-macOS hosts; explicit `metal` and `vulkan` requests require the backend's host and dependencies. The build rejects an empty list, `auto` mixed with another value, more than one GPU renderer, `metal` on a non-macOS host, `vulkan` on macOS, and an explicit Vulkan request whose dependencies are missing. Meson subprojects expose `enabled_renderers`, `has_cpu_render`, `has_metal`, and `has_vulkan` through `subproject.get_variable()`; the booleans report the effective build values.
 
 ### CMake options
 

@@ -32,7 +32,7 @@ typedef struct yasl_app_window {
     yasl_loop *loop;
     yasl_surface *surface;
     void *gpu_attachment;
-#ifdef __APPLE__
+#ifdef WUI_TK_ENABLE_METAL
     wui_tk_host_metal_observer_box *metal_observer;
 #endif
     wui_tk_yasl_present_ring present;
@@ -443,7 +443,7 @@ static wui_tk_status yasl_app_open(
         if (handles.backend == WUI_TK_GPU_BACKEND_METAL) {
             window->drawable.metal_layer = state->gpu_attachment;
         }
-#if defined(WUI_TK_ENABLE_VULKAN) && !defined(__APPLE__)
+#ifdef WUI_TK_ENABLE_VULKAN
         else {
             window->drawable.vk_surface = wui_tk_yasl_vulkan_attachment_surface(state->gpu_attachment);
         }
@@ -462,7 +462,7 @@ static wui_tk_status yasl_app_open(
         case YASL_BACKEND_COCOA: window->platform = "Cocoa"; break;
         default: window->platform = "YASL"; break;
     }
-#ifdef __APPLE__
+#ifdef WUI_TK_ENABLE_METAL
     if (window->observer.begin_present || window->observer.on_presented) {
         state->metal_observer = wui_tk_host_metal_observer_new(&window->observer);
         if (!state->metal_observer) {
@@ -479,7 +479,7 @@ static wui_tk_status yasl_app_open(
 
 static void yasl_app_close(wui_tk_app_window *window) {
     yasl_app_window *state = window->state;
-#ifdef __APPLE__
+#ifdef WUI_TK_ENABLE_METAL
     wui_tk_host_metal_observer_detach(state->metal_observer);
     state->metal_observer = NULL;
 #endif
@@ -633,7 +633,7 @@ static wui_tk_status yasl_app_present_cpu(
 #endif
 }
 
-#if defined(__APPLE__) && defined(WUI_TK_ENABLE_CELL_GRID)
+#if defined(WUI_TK_ENABLE_METAL) && defined(WUI_TK_ENABLE_CELL_GRID)
 static wui_tk_grid_result yasl_app_present_gpu(
     wui_tk_app_window *window,
     wui_tk_framebuffer_history *history,
@@ -669,7 +669,7 @@ const wui_tk_app_window_ops wui_tk_yasl_app_window_ops = {
     .native_window = yasl_app_native_window,
     .frame_interval_ns = yasl_app_frame_interval_ns,
     .present_cpu = yasl_app_present_cpu,
-#if defined(__APPLE__) && defined(WUI_TK_ENABLE_CELL_GRID)
+#if defined(WUI_TK_ENABLE_METAL) && defined(WUI_TK_ENABLE_CELL_GRID)
     .present_gpu = yasl_app_present_gpu,
 #endif
 };

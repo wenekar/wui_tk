@@ -121,30 +121,50 @@ else
     endif
 endif
 
-# Resolve optional feature toggles and dependencies
-vulkan_opt = get_option('vulkan_render')
+# Resolve renderer selection and dependencies
+enabled_renderers = get_option('enabled_renderers')
+renderer_names = ','.join(enabled_renderers)
+if enabled_renderers.length() == 0
+    error('enabled_renderers must list at least one renderer: auto, cpu, metal, or vulkan')
+endif
+if enabled_renderers.contains('auto') and enabled_renderers.length() > 1
+    error('enabled_renderers cannot combine auto with other renderers: ' + renderer_names)
+endif
+use_auto_renderers = enabled_renderers.contains('auto')
+if not use_auto_renderers
+    if enabled_renderers.contains('metal') and enabled_renderers.contains('vulkan')
+        error('enabled_renderers requests more than one GPU renderer (metal and vulkan); select one')
+    endif
+    if enabled_renderers.contains('metal') and system != 'darwin'
+        error('enabled_renderers=metal is only supported on macOS (host: ' + system + ')')
+    endif
+    if enabled_renderers.contains('vulkan') and system == 'darwin'
+        error('enabled_renderers=vulkan is not supported on macOS; use metal or cpu')
+    endif
+endif
+
+has_cpu_render = true
+has_metal = use_auto_renderers ? system == 'darwin' : enabled_renderers.contains('metal')
+want_vulkan = use_auto_renderers ? system != 'darwin' : enabled_renderers.contains('vulkan')
+vulkan_required = not use_auto_renderers
 has_vulkan = false
 vulkan_headers = []
-glslc = disabler()
-if vulkan_opt.allowed() and system != 'darwin'
+
+if want_vulkan
     # VK_EXT_multisampled_render_to_swapchain first appears in the headers of this version.
     vulkan_headers_version = '>=1.4.353'
     vulkan_dep = dependency('VulkanHeaders', version: vulkan_headers_version, method: 'cmake', modules: 'Vulkan::Headers', required: false)
     if not vulkan_dep.found()
-        vulkan_dep = dependency('vulkan', version: vulkan_headers_version, required: vulkan_opt)
+        vulkan_dep = dependency('vulkan', version: vulkan_headers_version, required: vulkan_required)
     endif
     vulkan_sdk = run_command(python, '-c', 'import os; print(os.getenv("VULKAN_SDK", ""))', check: true).stdout().strip()
     glslc_dirs = vulkan_sdk == '' ? [] : [vulkan_sdk / 'bin', vulkan_sdk / 'Bin']
-    glslc = find_program('glslc', native: true, dirs: glslc_dirs, required: vulkan_opt)
+    glslc = find_program('glslc', native: true, dirs: glslc_dirs, required: vulkan_required)
     if vulkan_dep.found() and glslc.found()
         has_vulkan = true
         vulkan_headers += [vulkan_dep.partial_dependency(compile_args: true, includes: true)]
     endif
 endif
-has_metal = (system == 'darwin')
-
-cpu_opt = get_option('cpu_render')
-has_cpu_render = not cpu_opt.disabled()
 
 grid_opt = get_option('cell_grid')
 has_cell_grid = not grid_opt.disabled()
@@ -238,6 +258,9 @@ endif
 
 public_defines = []
 private_defines = []
+if has_metal
+    public_defines += ['-DWUI_TK_ENABLE_METAL=1']
+endif
 if has_vulkan
     public_defines += ['-DWUI_TK_ENABLE_VULKAN=1']
 endif
@@ -354,6 +377,7 @@ endif
 if not meson.is_subproject()
     summary(
         {
+            'Renderer option': renderer_names,
             'Font backend': font_backend,
             'CPU render': has_cpu_render,
             'Cell grid': has_cell_grid,

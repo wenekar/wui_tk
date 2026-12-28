@@ -5,7 +5,7 @@
 #ifdef WUI_TK_ENABLE_VULKAN
 #include <SDL3/SDL_vulkan.h>
 #endif
-#ifdef __APPLE__
+#ifdef WUI_TK_ENABLE_METAL
 #include <SDL3/SDL_metal.h>
 #endif
 
@@ -25,7 +25,7 @@ typedef struct sdl3_app_window {
     VkInstance vk_instance;
     VkSurfaceKHR vk_surface;
 #endif
-#ifdef __APPLE__
+#ifdef WUI_TK_ENABLE_METAL
     SDL_MetalView metal_view;
     wui_tk_host_metal_observer_box *metal_observer;
 #endif
@@ -59,8 +59,10 @@ static wui_tk_status sdl3_app_open(
     SDL_WindowFlags flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
     if (handles.backend == WUI_TK_GPU_BACKEND_VULKAN) {
         flags |= SDL_WINDOW_VULKAN;
+#ifdef WUI_TK_ENABLE_METAL
     } else if (handles.backend == WUI_TK_GPU_BACKEND_METAL) {
         flags |= SDL_WINDOW_METAL;
+#endif
     }
     state->window = SDL_CreateWindow(title, size.x, size.y, flags);
     if (!state->window) {
@@ -79,7 +81,7 @@ static wui_tk_status sdl3_app_open(
         window->drawable.vk_surface = (void *)state->vk_surface;
     }
 #endif
-#ifdef __APPLE__
+#ifdef WUI_TK_ENABLE_METAL
     if (handles.backend == WUI_TK_GPU_BACKEND_METAL) {
         state->metal_view = SDL_Metal_CreateView(state->window);
         if (!state->metal_view) {
@@ -93,7 +95,7 @@ static wui_tk_status sdl3_app_open(
 #endif
     window->platform = SDL_GetCurrentVideoDriver();
     window->ui_host = wui_tk_host_sdl3_surface_host(&state->surface_state, state->window);
-#ifdef __APPLE__
+#ifdef WUI_TK_ENABLE_METAL
     if (window->observer.begin_present || window->observer.on_presented) {
         state->metal_observer = wui_tk_host_metal_observer_new(&window->observer);
         if (!state->metal_observer) {
@@ -110,7 +112,7 @@ static wui_tk_status sdl3_app_open(
 
 static void sdl3_app_close(wui_tk_app_window *window) {
     sdl3_app_window *state = window->state;
-#ifdef __APPLE__
+#ifdef WUI_TK_ENABLE_METAL
     wui_tk_host_metal_observer_detach(state->metal_observer);
     state->metal_observer = NULL;
 #endif
@@ -119,7 +121,7 @@ static void sdl3_app_close(wui_tk_app_window *window) {
         SDL_Vulkan_DestroySurface(state->vk_instance, state->vk_surface, NULL);
     }
 #endif
-#ifdef __APPLE__
+#ifdef WUI_TK_ENABLE_METAL
     if (state->metal_view) {
         SDL_Metal_DestroyView(state->metal_view);
     }
@@ -330,7 +332,7 @@ static uint64_t sdl3_app_frame_interval_ns(wui_tk_app_window *window) {
     return sdl3_app_refresh_ns(state->window);
 }
 
-#if defined(__APPLE__) && defined(WUI_TK_ENABLE_CELL_GRID)
+#if defined(WUI_TK_ENABLE_METAL) && defined(WUI_TK_ENABLE_CELL_GRID)
 static wui_tk_grid_result sdl3_app_present_gpu(
     wui_tk_app_window *window,
     wui_tk_framebuffer_history *history,
@@ -366,7 +368,7 @@ const wui_tk_app_window_ops wui_tk_sdl3_app_window_ops = {
     .native_window = sdl3_app_native_window,
     .frame_interval_ns = sdl3_app_frame_interval_ns,
     .present_cpu = sdl3_app_present_cpu,
-#if defined(__APPLE__) && defined(WUI_TK_ENABLE_CELL_GRID)
+#if defined(WUI_TK_ENABLE_METAL) && defined(WUI_TK_ENABLE_CELL_GRID)
     .present_gpu = sdl3_app_present_gpu,
 #endif
 };

@@ -9,7 +9,7 @@
 #include "wui_tk/host_spi.h"
 #include "wui_tk/types.h"
 
-#if defined(__APPLE__) && defined(WUI_TK_ENABLE_CELL_GRID)
+#if defined(WUI_TK_ENABLE_METAL) && defined(WUI_TK_ENABLE_CELL_GRID)
 #define WUI_TK_APP_ASYNC_METAL
 #endif
 
@@ -524,7 +524,7 @@ static wui_tk_status open_window(wui_tk_app *app, const wui_tk_app_desc *desc, w
     wui_tk_app_renderer backends[] = {
 #if defined(WUI_TK_ENABLE_VULKAN)
         WUI_TK_APP_RENDERER_VULKAN,
-#elif defined(__APPLE__)
+#elif defined(WUI_TK_ENABLE_METAL)
         WUI_TK_APP_RENDERER_METAL,
 #endif
         WUI_TK_APP_RENDERER_CPU

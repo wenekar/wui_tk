@@ -143,6 +143,9 @@ endfunction()
 
 # Public feature defines propagated to targets and consumers.
 set(WUI_TK_PUBLIC_DEFINES "")
+if(APPLE)
+    list(APPEND WUI_TK_PUBLIC_DEFINES WUI_TK_ENABLE_METAL=1)
+endif()
 if(WUI_TK_ENABLE_VULKAN AND NOT APPLE)
     list(APPEND WUI_TK_PUBLIC_DEFINES WUI_TK_ENABLE_VULKAN=1)
 endif()

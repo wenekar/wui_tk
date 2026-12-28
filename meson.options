@@ -1,14 +1,10 @@
 option(
-    'vulkan_render',
-    type: 'feature',
-    value: 'auto',
-    description: 'Build the Vulkan 1.3 GPU rendering backend.',
-)
-option(
-    'cpu_render',
-    type: 'feature',
-    value: 'auto',
-    description: 'Build the SIMD CPU scene rasterizer.',
+    'enabled_renderers',
+    type: 'array',
+    choices: ['auto', 'cpu', 'metal', 'vulkan'],
+    value: ['auto'],
+    yield: true,
+    description: 'Select rendering backends: auto, cpu, metal, or vulkan. Explicit lists always include the CPU fallback.',
 )
 option(
     'cell_grid',

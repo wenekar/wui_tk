@@ -5,6 +5,17 @@ dirgraph_script = meson.project_source_root() / 'tools' / 'dev' / 'dirgraph.py'
 test('wui_tk_dirgraph_self_test', python, args: ['-I', dirgraph_script, '--self-test'])
 test('wui_tk_dirgraph', python, args: ['-I', dirgraph_script, meson.project_source_root()])
 
+renderer_options_script = meson.project_source_root() / 'tests' / 'render' / 'renderer_options_test.py'
+meson_program = find_program('meson', required: false)
+if meson_program.found() and not meson.is_subproject()
+    test(
+        'wui_tk_renderer_options',
+        python,
+        args: ['-I', renderer_options_script, meson_program.full_path()],
+        timeout: 180,
+    )
+endif
+
 # `meson test --setup weston` runs the tests under a private headless Weston, so tests that
 # require a display run instead of returning 77, without reaching the session that runs meson.
 # The setup omits the portal suite: wui_tk_file_dialog_portal fails with a display, because
@@ -586,7 +597,7 @@ if has_vulkan and has_yasl and system == 'linux'
     endif
 endif
 
-if host_machine.system() == 'darwin'
+if has_metal
     test_metal_external = executable(
         'wui_tk_test_metal_external',
         files('render/test_metal_external.m'),

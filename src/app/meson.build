@@ -12,7 +12,7 @@ if has_sdl3
     app_deps += wui_tk_host_sdl3_dep
     app_defines += '-DWUI_TK_APP_HAS_SDL3=1'
 endif
-if system == 'darwin'
+if has_metal
     app_sources += files('../host/metal_present.m')
     app_deps += dependency('appleframeworks', modules: ['Metal', 'QuartzCore', 'CoreGraphics', 'Foundation'])
 endif
