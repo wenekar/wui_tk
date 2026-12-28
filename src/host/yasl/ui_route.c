@@ -288,26 +288,41 @@ static enum yasl_cursor cursor_for(wui_tk_cursor cursor)
     }
 }
 
+static enum yasl_cursor window_cursor(wui_tk_yasl_window *w)
+{
+    if (w->ui.pointer_hidden) {
+        return YASL_CURSOR_HIDDEN;
+    }
+    switch (chrome_hit(w, w->pointer.pos)) {
+    case WUI_TK_HIT_RESIZE_TOP_LEFT:
+    case WUI_TK_HIT_RESIZE_BOTTOM_RIGHT: return YASL_CURSOR_RESIZE_NWSE;
+    case WUI_TK_HIT_RESIZE_TOP_RIGHT:
+    case WUI_TK_HIT_RESIZE_BOTTOM_LEFT: return YASL_CURSOR_RESIZE_NESW;
+    case WUI_TK_HIT_RESIZE_TOP:
+    case WUI_TK_HIT_RESIZE_BOTTOM: return YASL_CURSOR_RESIZE_NS;
+    case WUI_TK_HIT_RESIZE_LEFT:
+    case WUI_TK_HIT_RESIZE_RIGHT: return YASL_CURSOR_RESIZE_EW;
+    default: return cursor_for(wui_tk_surface_cursor(&w->ui.screen));
+    }
+}
+
 void wui_tk_yasl_ui_update_cursor(wui_tk_yasl_window *w)
 {
     struct wui_tk_yasl_ui *ui = wui_tk_yasl_ui_of(w);
-    struct yasl_surface *surface = wui_tk_yasl_window_surface(w);
-    if (!ui || !surface || !wui_tk_yasl_window_pointer(w).inside) {
+    if (!ui) {
         return;
     }
-    enum yasl_cursor cursor = cursor_for(wui_tk_surface_cursor(&ui->screen));
-    switch (chrome_hit(w, w->pointer.pos)) {
-    case WUI_TK_HIT_RESIZE_TOP_LEFT:
-    case WUI_TK_HIT_RESIZE_BOTTOM_RIGHT: cursor = YASL_CURSOR_RESIZE_NWSE; break;
-    case WUI_TK_HIT_RESIZE_TOP_RIGHT:
-    case WUI_TK_HIT_RESIZE_BOTTOM_LEFT: cursor = YASL_CURSOR_RESIZE_NESW; break;
-    case WUI_TK_HIT_RESIZE_TOP:
-    case WUI_TK_HIT_RESIZE_BOTTOM: cursor = YASL_CURSOR_RESIZE_NS; break;
-    case WUI_TK_HIT_RESIZE_LEFT:
-    case WUI_TK_HIT_RESIZE_RIGHT: cursor = YASL_CURSOR_RESIZE_EW; break;
-    default: break;
+    struct yasl_surface *surface = wui_tk_yasl_window_surface(w);
+    if (!surface || !w->pointer.inside) {
+        ui->cursor_surface = NULL;
+        return;
     }
-    yasl_surface_set_cursor(surface, ui->pointer_hidden ? YASL_CURSOR_HIDDEN : cursor);
+    enum yasl_cursor cursor = window_cursor(w);
+    if (ui->cursor_surface == surface && ui->cursor == cursor) {
+        return;
+    }
+    ui->cursor_surface = yasl_surface_set_cursor(surface, cursor) == 0 ? surface : NULL;
+    ui->cursor = cursor;
 }
 
 void wui_tk_yasl_ui_hide_pointer(wui_tk_yasl_window *w)
@@ -360,6 +375,7 @@ void wui_tk_yasl_ui_route(wui_tk_yasl_window *w, wui_tk_input_event *ev)
         }
         break;
     case WUI_TK_INPUT_KIND_FOCUS: {
+        w->ui.cursor_surface = NULL;
         if (!ev->focus.focused) {
             wui_tk_yasl_ui_ptr(w)->replace_key_text = false;
             wui_tk_yasl_ui_ptr(w)->key_to_keymap = false;

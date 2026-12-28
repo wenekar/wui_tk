@@ -342,12 +342,23 @@ static void test_per_chain_cache_keying(const face_pair *fp) {
     float w_serif = 0.0f;
     int chain_sans = -1;
     int chain_serif = -1;
-    for (int round = 0; round < 4; round++) {
-        float a = desc_width(sys, fp->sans_family, WUI_TK_FONT_REGULAR, 0u, false, 14.0f, word);
+    /* Distinct sizes miss the measurement cache but share reference-size word shapes.
+     * The first two sizes promote each word, the third hits it, and the repeat hits only
+     * the measurement cache. */
+    const float sizes[] = { 12.0f, 13.0f, 14.0f, 14.0f };
+    for (size_t round = 0u; round < sizeof(sizes) / sizeof(sizes[0]); round++) {
+        float size = sizes[round];
+        float a = desc_width(sys, fp->sans_family, WUI_TK_FONT_REGULAR, 0u, false, size, word);
         chain_sans = last_used_chain(sys);
-        float b = desc_width(sys, fp->serif_family, WUI_TK_FONT_REGULAR, 0u, false, 14.0f, word);
+        float b = desc_width(sys, fp->serif_family, WUI_TK_FONT_REGULAR, 0u, false, size, word);
         chain_serif = last_used_chain(sys);
-        if (round == 0) {
+        assert(sys->word_cache != NULL);
+        if (round < 2u) {
+            assert(sys->word_cache->hit_count == 0u);
+            continue;
+        }
+        assert(sys->word_cache->hit_count == 2u);
+        if (round == 2u) {
             w_sans = a;
             w_serif = b;
             assert(w_sans != w_serif);
@@ -361,7 +372,6 @@ static void test_per_chain_cache_keying(const face_pair *fp) {
     uint32_t id_serif = WUI_TK_FONT_ROLE_COUNT + (uint32_t)chain_serif;
     assert(word_cache_entries(sys, id_sans) == 1u);
     assert(word_cache_entries(sys, id_serif) == 1u);
-    assert(sys->word_cache->hit_count > 0u);
 
     /* Evicting the serif chain purges its entries; the sans chain stays live and cached. */
     char family[64];
@@ -391,9 +401,9 @@ static void test_per_chain_cache_keying(const face_pair *fp) {
     char reused_family[WUI_TK_FONT_FAMILY_KEY_MAX];
     snprintf(reused_family, sizeof(reused_family), "%s", sys->dyn_chains[chain_serif].key);
     assert(strncmp(reused_family, "churn ", 6u) == 0);
-    for (int i = 0; i < 3; i++) {
-        assert(desc_width(sys, reused_family, WUI_TK_FONT_REGULAR, 0u, false, 14.0f, word) ==
-               role_width(sys, WUI_TK_FONT_REGULAR, 14.0f, word));
+    for (size_t i = 0u; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+        assert(desc_width(sys, reused_family, WUI_TK_FONT_REGULAR, 0u, false, sizes[i], word) ==
+               role_width(sys, WUI_TK_FONT_REGULAR, sizes[i], word));
     }
     assert(word_cache_entries(sys, id_serif) == 1u);
     assert(desc_width(sys, fp->serif_family, WUI_TK_FONT_REGULAR, 0u, false, 14.0f, word) == w_serif);
@@ -1450,6 +1460,57 @@ static void test_measurement_ignores_session_ratio(void) {
     printf("test_font_text: measurement independent of the session ratio OK\n");
 }
 
+static void test_run_cache_atlas_updates(void) {
+    uint8_t bytes[FIXTURE_FONT_MAX_BYTES];
+    size_t len = build_fixture(FIXTURE_FAMILY, bytes);
+    wui_tk_font_session *s = new_ratio_session(bytes, len);
+    wui_tk_font_begin_frame(s, 1.0f);
+    wui_tk_font_system *sys = wui_tk_font_shared_system_peek(s);
+    assert(sys != NULL);
+    wui_tk_font_set_aa_mode(sys, WUI_TK_FONT_AA_GRAYSCALE);
+
+    /* Repeating the word promotes it, so a second layout would increase the hit count. */
+    const wui_tk_str text = WUI_TK_LIT("H H H");
+    wui_tk_font_text_run_desc desc = { .size_px = 20.0f };
+    wui_tk_font_text_run_layout layout;
+    assert(wui_tk_font_shape_text_run_px(s, &desc, text, &layout) == WUI_TK_OK);
+    assert(layout.glyph_count == 3u && layout.dropped_count == 0u);
+    wui_tk_font_run_glyph glyphs[3];
+    memcpy(glyphs, layout.glyphs, sizeof(glyphs));
+    const uint64_t epoch = layout.epoch;
+    assert(sys->word_cache != NULL);
+    const uint32_t hits = sys->word_cache->hit_count;
+    assert(hits > 0u);
+
+    /* Pack color bitmaps directly so the test does not require an installed emoji font. */
+    uint8_t alpha = 255u;
+    uint8_t rgba[4] = { 255u, 0u, 0u, 255u };
+    const wui_tk_raster_bitmap bm = {
+        .alpha = &alpha, .rgba8 = rgba, .width = 1u, .height = 1u, .is_color = true,
+    };
+    for (int i = 0; i < 2; i++) {
+        const uint64_t serial = layout.atlas.rgba8_upload_serial;
+        int16_t x, y;
+        wui_tk_font_mutex_lock(&sys->mutex);
+        assert(wui_tk_atlas_pack(sys, &bm, &x, &y));
+        wui_tk_font_mutex_unlock(&sys->mutex);
+        assert(wui_tk_font_shape_text_run_px(s, &desc, text, &layout) == WUI_TK_OK);
+        assert(layout.epoch == epoch && layout.atlas.rgba8_upload_serial == serial + 1u);
+        assert(layout.atlas.rgba8_pixels == sys->atlas.rgba8_pixels);
+        assert(layout.glyph_count == 3u && memcmp(layout.glyphs, glyphs, sizeof(glyphs)) == 0);
+        assert(sys->word_cache->hit_count == hits);
+    }
+
+    /* The same logical size at a new ratio needs new bitmaps. */
+    wui_tk_font_begin_frame(s, 2.0f);
+    desc.size_px *= 2.0f;
+    assert(wui_tk_font_shape_text_run_px(s, &desc, text, &layout) == WUI_TK_OK);
+    assert(layout.epoch != epoch && sys->word_cache->hit_count > hits);
+    assert(layout.glyph_count == 3u && layout.glyphs[0].height > glyphs[0].height);
+    wui_tk_font_done_session(s);
+    printf("test_font_text: run cache atlas updates OK\n");
+}
+
 int main(void) {
     /* Keep libfontconfig mapped across subtests to avoid repeated dlopen/FcFini churn. */
     bool fc_retained = wui_tk_test_fc_retain();
@@ -1461,6 +1522,7 @@ int main(void) {
     test_fallback_miss_cache();
     test_dpr_conversion();
     test_measurement_ignores_session_ratio();
+    test_run_cache_atlas_updates();
     test_caret_helpers_multibyte();
     test_attached_fixture_resolution();
     test_platform_family_resolution();

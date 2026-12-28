@@ -245,20 +245,14 @@ static void window_frame_begin(wui_tk_yasl_window *w)
     w->frame_start_ns = now;
 }
 
-#ifdef __APPLE__
-bool wui_tk_yasl_window_defer_refresh(wui_tk_yasl_window *w)
-{
-    (void)w;
-    return false;
-}
-#else
 static uint64_t window_frame_due(void *userdata, uint64_t id, uint64_t interval_ns)
 {
     (void)id;
     (void)interval_ns;
     wui_tk_yasl_window *w = userdata;
     w->frame_timer = 0;
-    if (w->closed || (w->display_lost && wui_tk_yasl_surface_offline(w->surface))) {
+    if (w->closed || w->suspended || !w->surface ||
+        (w->display_lost && wui_tk_yasl_surface_offline(w->surface))) {
         return 0;
     }
     wui_tk_yasl_window_native_request_draw(w, w->surface);
@@ -266,6 +260,13 @@ static uint64_t window_frame_due(void *userdata, uint64_t id, uint64_t interval_
     return 0;
 }
 
+#ifdef __APPLE__
+bool wui_tk_yasl_window_defer_refresh(wui_tk_yasl_window *w)
+{
+    (void)w;
+    return false;
+}
+#else
 /* Schedules a paced frame for a native GPU main surface using the pacer's
  * just-in-time start instead of an open-loop frame-request timer. */
 static void window_schedule_native_draw(
@@ -394,6 +395,7 @@ void wui_tk_yasl_window_display_lost(wui_tk_yasl_window *w)
         return;
     }
     w->display_lost = true;
+    w->ui.cursor_surface = NULL;
     wui_tk_yasl_window_present_stop(w);
     for (int i = 0; i < w->native_count; i++) {
         struct wui_tk_yasl_native *n = &w->natives[i];
@@ -728,21 +730,6 @@ struct gpu_draw {
     struct wui_tk_yasl_native *n;
 };
 
-static uint64_t window_unpaced_retry_due(void *userdata, uint64_t id, uint64_t interval_ns)
-{
-    (void)id;
-    (void)interval_ns;
-    wui_tk_yasl_window *w = userdata;
-    w->frame_timer = 0;
-    if (w->closed || w->suspended ||
-        (w->display_lost && wui_tk_yasl_surface_offline(w->surface))) {
-        return 0;
-    }
-    wui_tk_yasl_window_native_request_draw(w, w->surface);
-    wui_tk_yasl_host_schedule(w->host);
-    return 0;
-}
-
 /* Asks for the next frame of one surface. Paced windows wait for the display;
  * unpaced main surfaces back off briefly (1 ms) on the event loop so a
  * transient drop avoids a full display-refresh stall while a persistent
@@ -757,7 +744,7 @@ static void window_retry(wui_tk_yasl_window *w, struct yasl_surface *s)
             return;
         }
         w->frame_timer = yasl_loop_add_timer(
-            w->host->loop, WUI_TK_MS_TO_NS(1), window_unpaced_retry_due, w);
+            w->host->loop, WUI_TK_MS_TO_NS(1), window_frame_due, w);
         if (w->frame_timer) {
             return;
         }
@@ -787,6 +774,7 @@ static void gpu_compose(const wui_tk_yasl_gpu_frame *f, void *ud)
         .acquire = f->acquire,
         .acquire_ud = f->acquire_ud,
         .transaction = f->transaction,
+        .unpaced = f->unpaced,
         .acquire_pixels = gpu_cpu_pixels,
         .acquire_pixels_ud = d->n,
     });
@@ -878,9 +866,8 @@ void wui_tk_yasl_window_native_draw(
      * presentation engine did not show it, no drawable was free, or the draw
      * reported no submit. A submitted frame is not on screen yet, so the
      * window never waits for it here. Ask for the next frame of this surface.
-     * The request coalesces and waits for the display, even when ordinary
-     * output of the window is unpaced, so a busy GPU cannot spin. A closed or
-     * suspended window asks for nothing. */
+     * A paced retry waits for the display. An unpaced retry uses a timer
+     * so a busy GPU cannot spin. */
     if (n->frame_drawable && !n->frame_submitted && !w->suspended) {
 #ifndef __APPLE__
         if (is_main && n->gpu_layer && !w->unpaced) {

@@ -27,6 +27,7 @@ typedef struct wui_tk_yasl_gpu_frame {
     void *(*acquire)(void *ud);
     void *acquire_ud;
     bool transaction;
+    bool unpaced;
 } wui_tk_yasl_gpu_frame;
 
 typedef void (*wui_tk_yasl_gpu_draw_fn)(

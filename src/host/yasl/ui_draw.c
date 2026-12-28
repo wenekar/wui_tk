@@ -1,109 +1,10 @@
 #include <stdlib.h>
 
 #include "host/yasl/internal.h"
-#include "wui_tk/chrome.h"
 #include "wui_tk/font.h"
 #include "wui_tk/host_yasl_inspector.h"
 #include "wui_tk/host_yasl_testing.h"
 #include "wui_tk/scene.h"
-
-#define WUI_TK_YASL_CURSOR_CACHE_SLOTS 8
-
-/* Per-window cursor cache avoiding redundant yasl_surface_set_cursor() / WindowServer
- * Mach IPC calls on every frame when the effective cursor has not changed. */
-struct cursor_cache_entry {
-    wui_tk_yasl_window *window;
-    struct yasl_surface *surface;
-    uint64_t screen_gen;
-    uint64_t root_a11y_id;
-    uint32_t last_frame;
-    wui_tk_cursor cursor;
-    wui_tk_window_hit_area hit;
-    bool pointer_hidden;
-    bool valid;
-};
-
-static struct cursor_cache_entry g_cursor_cache[WUI_TK_YASL_CURSOR_CACHE_SLOTS];
-static unsigned g_cursor_cache_next;
-
-static wui_tk_window_hit_area frame_resize_hit(
-    wui_tk_yasl_window *w,
-    const struct wui_tk_yasl_ui *ui)
-{
-    if (!w->titlebar_area_count || !(w->chrome_state & YASL_STATE_CSD) ||
-        (w->chrome_state & (YASL_STATE_FULLSCREEN | YASL_STATE_TILED | YASL_STATE_MAXIMIZED)) ||
-        wui_tk_menu_is_open(ui->menu) ||
-        wui_tk_surface_has_modal(&ui->screen) ||
-        wui_tk_surface_captured(&ui->screen)) {
-        return WUI_TK_HIT_NORMAL;
-    }
-    wui_tk_vec2i size = wui_tk_surface_viewport(&ui->screen);
-    wui_tk_window_hit_test_input input = {
-        .width = (float)size.x,
-        .height = (float)size.y,
-        .resize_border = 4.0f * (float)wui_tk_yasl_window_scale(w),
-    };
-    return wui_tk_chrome_compute_hit_area(&input, (float)w->pointer.pos.x, (float)w->pointer.pos.y);
-}
-
-static void maybe_update_cursor(wui_tk_yasl_window *w, struct yasl_surface *surface)
-{
-    struct wui_tk_yasl_ui *ui = wui_tk_yasl_ui_of(w);
-    if (!ui || !surface) {
-        return;
-    }
-    struct cursor_cache_entry *slot = NULL;
-    for (int i = 0; i < WUI_TK_YASL_CURSOR_CACHE_SLOTS; i++) {
-        if (g_cursor_cache[i].window == w) {
-            slot = &g_cursor_cache[i];
-            break;
-        }
-    }
-    if (!wui_tk_yasl_window_pointer(w).inside) {
-        if (slot) {
-            slot->valid = false;
-        }
-        return;
-    }
-    wui_tk_cursor cursor = wui_tk_surface_cursor(&ui->screen);
-    wui_tk_window_hit_area hit = frame_resize_hit(w, ui);
-    uint64_t screen_gen = ui->screen.impl.generation;
-    uint64_t root_id = wui_tk_widget_accessibility_id(&ui->root);
-    if (slot && slot->valid &&
-        slot->surface == surface &&
-        slot->screen_gen == screen_gen &&
-        slot->root_a11y_id == root_id &&
-        w->frame >= slot->last_frame &&
-        slot->pointer_hidden == ui->pointer_hidden &&
-        slot->cursor == cursor &&
-        slot->hit == hit) {
-        slot->last_frame = w->frame;
-        return;
-    }
-    wui_tk_yasl_ui_update_cursor(w);
-    if (!slot) {
-        for (int i = 0; i < WUI_TK_YASL_CURSOR_CACHE_SLOTS; i++) {
-            if (!g_cursor_cache[i].valid) {
-                slot = &g_cursor_cache[i];
-                break;
-            }
-        }
-        if (!slot) {
-            slot = &g_cursor_cache[g_cursor_cache_next++ & (WUI_TK_YASL_CURSOR_CACHE_SLOTS - 1)];
-        }
-    }
-    *slot = (struct cursor_cache_entry){
-        .window = w,
-        .surface = surface,
-        .screen_gen = screen_gen,
-        .root_a11y_id = root_id,
-        .last_frame = w->frame,
-        .cursor = cursor,
-        .hit = hit,
-        .pointer_hidden = ui->pointer_hidden,
-        .valid = true,
-    };
-}
 
 wui_tk_scene *wui_tk_yasl_ui_scene_scratch(wui_tk_yasl_window *w)
 {
@@ -151,25 +52,26 @@ static void begin_font_frame(wui_tk_yasl_window *w)
     wui_tk_font_begin_frame(fonts, (float)wui_tk_yasl_window_scale(w));
 }
 
+static bool tick_for_frame(wui_tk_surface *ui, uint64_t now_ms)
+{
+    (void)wui_tk_surface_take_frame_request(ui);
+    bool due = wui_tk_surface_tick(ui, now_ms);
+    (void)wui_tk_surface_take_frame_request(ui);
+    /* This frame consumes any CSS step that is due. Layout schedules its next
+     * deadline. Only a widget requesting continuous ticks needs an immediate redraw. */
+    return due && ui->impl.tick_deadline && ui->impl.tick_deadline <= now_ms;
+}
+
 void wui_tk_yasl_ui_prepare_frame(wui_tk_yasl_window *w, uint64_t now_ms)
 {
     begin_font_frame(w);
     struct wui_tk_yasl_ui *state = wui_tk_yasl_ui_ptr(w);
-    wui_tk_surface *ui = &state->screen;
-    (void)wui_tk_surface_take_frame_request(ui);
     state->in_tick = true;
-    bool animating = wui_tk_surface_tick(ui, now_ms);
-    /* Animation ticks request the next frame through wui_tk_yasl_window_redraw() below; clear
-     * the surface flag so passive pointer motion before that frame does not trigger an extra
-     * on-demand redraw and cancel the paced frame timer. */
-    (void)wui_tk_surface_take_frame_request(ui);
+    bool animating = tick_for_frame(&state->screen, now_ms);
     for (int i = 0; i < state->menu_popups; i++) {
-        wui_tk_surface *p_ui = &state->menu_popup[i].ui;
-        (void)wui_tk_surface_take_frame_request(p_ui);
-        if (wui_tk_surface_tick(p_ui, now_ms)) {
+        if (tick_for_frame(&state->menu_popup[i].ui, now_ms)) {
             animating = true;
         }
-        (void)wui_tk_surface_take_frame_request(p_ui);
     }
     state->in_tick = false;
     wui_tk_yasl_menu_reap(w);
@@ -209,11 +111,9 @@ bool wui_tk_yasl_ui_build_frame(
         if (!found) {
             return false;
         }
-        (void)wui_tk_surface_take_frame_request(ui);
         state->in_tick = true;
-        (void)wui_tk_surface_tick(ui, now_ms);
+        (void)tick_for_frame(ui, now_ms);
         state->in_tick = false;
-        (void)wui_tk_surface_take_frame_request(ui);
     }
     out->font = wui_tk_yasl_ui_of(w)->ui_font;
     out->background = is_main ? wui_tk_yasl_ui_of(w)->background : 0;
@@ -225,7 +125,7 @@ bool wui_tk_yasl_ui_build_frame(
     }
     wui_tk_scene *scene = build_ui(w, ui, surface_id);
     if (is_main) {
-        maybe_update_cursor(w, surface);
+        wui_tk_yasl_ui_update_cursor(w);
         wui_tk_damage_track(&wui_tk_yasl_ui_of(w)->ui_damage, scene, &out->damage);
         wui_tk_yasl_accessibility_publish(w);
     }

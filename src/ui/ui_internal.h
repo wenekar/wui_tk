@@ -149,6 +149,8 @@ bool wui_tk_widget_notify_with_fallback(
     bool (*fallback)(wui_tk_widget *source, const wui_tk_action *action));
 void wui_tk_widget_storage_enter(void);
 void wui_tk_widget_storage_leave(void);
+/* Forgets cached sizes during layout without scheduling another pass. */
+void wui_tk_widget_forget_measurements(const wui_tk_widget *widget);
 void wui_tk_widget_mark_style_dirty(struct wui_tk_widget *widget);
 void wui_tk_widget_borrow_style_identity(
     wui_tk_widget *widget, const char *class_name, const char *id_name, const char *tag_name);
@@ -327,7 +329,7 @@ void wui_tk_surface_tooltip_sync_modal(struct wui_tk_surface *surface, const str
 void wui_tk_surface_tooltip_changed(struct wui_tk_surface *surface, const struct wui_tk_widget *widget);
 void wui_tk_surface_tooltip_prepare(struct wui_tk_surface *surface);
 void wui_tk_surface_tooltip_layout(struct wui_tk_surface *surface);
-uint64_t wui_tk_surface_tooltip_tick(struct wui_tk_surface *surface, uint64_t now_ms);
+void wui_tk_surface_tooltip_tick(struct wui_tk_surface *surface, uint64_t now_ms);
 uint64_t wui_tk_surface_tooltip_deadline(const struct wui_tk_surface *surface);
 /* Returns NULL while no tooltip is visible. */
 struct wui_tk_widget *wui_tk_surface_tooltip_widget(const struct wui_tk_surface *surface);

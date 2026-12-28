@@ -209,10 +209,6 @@ static void tooltip_evaluate(wui_tk_surface *surface, struct wui_tk_surface_tool
     }
     tip->phase = TOOLTIP_PENDING;
     tip->show_at = tip->clock + tooltip_delay(surface);
-    uint64_t deadline = surface->impl.deadline;
-    if (!deadline || tip->show_at < deadline) {
-        surface->impl.deadline = tip->show_at;
-    }
     /* Hosts read wui_tk_surface_next_deadline() after a frame, so arming the delay requests
        one to publish the deadline. */
     wui_tk_surface_request_frame(surface);
@@ -333,20 +329,15 @@ void wui_tk_surface_tooltip_layout(wui_tk_surface *surface) {
     wui_tk_widget_place(widget, rect);
 }
 
-uint64_t wui_tk_surface_tooltip_tick(wui_tk_surface *surface, uint64_t now_ms) {
+void wui_tk_surface_tooltip_tick(wui_tk_surface *surface, uint64_t now_ms) {
     struct wui_tk_surface_tooltip *tip = surface->impl.tooltip;
     if (!tip) {
-        return 0u;
+        return;
     }
     advance_clock(tip, now_ms);
-    if (tip->phase != TOOLTIP_PENDING) {
-        return 0u;
+    if (tip->phase == TOOLTIP_PENDING && tip->show_at <= now_ms) {
+        tooltip_show(surface, tip);
     }
-    if (tip->show_at > now_ms) {
-        return tip->show_at;
-    }
-    tooltip_show(surface, tip);
-    return 0u;
 }
 
 uint64_t wui_tk_surface_tooltip_deadline(const wui_tk_surface *surface) {

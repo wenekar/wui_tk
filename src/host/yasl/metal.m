@@ -264,6 +264,7 @@ bool wui_tk_yasl_gpu_draw(
             .drawable = NULL,
             .size = canvas,
             .transaction = transaction,
+            .unpaced = allow_tearing,
             .acquire = acquire_drawable,
             .acquire_ud = &state,
         };

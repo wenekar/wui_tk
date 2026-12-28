@@ -437,6 +437,9 @@ static wui_tk_rect2i inject_glyph(wui_tk_font_system *sys, bool color, uint32_t 
             }
         }
     }
+    /* Unlike a normal atlas append, this fixture redirects existing glyphs.
+     * Invalidate their cached runs without simulating an atlas reclaim. */
+    sys->shape_epoch++;
     wui_tk_font_mutex_unlock(&sys->mutex);
     wui_tk_raster_bitmap_destroy(&bm);
     assert(replaced > 0u);

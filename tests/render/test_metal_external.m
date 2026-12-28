@@ -287,6 +287,23 @@ static void render(wui_tk_gpu_context *ctx, const wui_tk_scene *scene, uint8_t *
     }
 }
 
+static void test_leading_clipped_triangles(wui_tk_gpu_context *ctx) {
+    wui_tk_scene scene = {0};
+    assert(wui_tk_scene_reset(&scene, wui_tk_rect2f_make(0, 0, VIEW_W, VIEW_H)) == WUI_TK_OK);
+    const wui_tk_scene_style style = { .color = wui_tk_rgb(48, 128, 240) };
+    const wui_tk_vec2f left[] = { { 24, 4 }, { 0, 4 }, { 24, 28 } };
+    const wui_tk_vec2f top[] = { { 40, 24 }, { 40, -8 }, { 72, 24 } };
+    assert(wui_tk_scene_add_path_px(&scene, left, 3, true, true, 1, &style) == WUI_TK_OK);
+    assert(wui_tk_scene_add_path_px(&scene, top, 3, true, true, 1, &style) == WUI_TK_OK);
+
+    uint8_t buf[VIEW_W * VIEW_H * 4];
+    render(ctx, &scene, buf);
+    assert_pixel_near(buf, VIEW_W, 16, 8, 48, 128, 240, 255, 1);
+    assert_pixel_near(buf, VIEW_W, 44, 4, 48, 128, 240, 255, 1);
+    assert_pixel_near(buf, VIEW_W, 32, 8, 0, 0, 0, 255, 0);
+    wui_tk_scene_destroy(&scene);
+}
+
 static void drain_retirements(wui_tk_gpu_context *ctx) {
     assert(wui_tk_gpu_wait_serial(ctx, wui_tk_gpu_submitted_serial(ctx), UINT64_MAX));
     wui_tk_gpu_collect_retirements(ctx);
@@ -1080,6 +1097,48 @@ static void test_wait_serial_for_unsubmitted_frame(wui_tk_gpu_context *ctx) {
 }
 
 #ifdef WUI_TK_ENABLE_CELL_GRID
+static void *acquire_grid_target(void *userdata) {
+    return userdata;
+}
+
+/* The producer holds the first frame on the queue until every slot is busy.
+ * Separate layers keep the drawable pool from limiting the burst. */
+static void test_grid_slot_pressure(wui_tk_gpu_context *ctx, id<MTLDevice> dev) {
+    static atomic_bool tex_gone;
+    static atomic_bool event_gone;
+    gated_producer p = start_gated_producer(ctx, dev, &tex_gone, &event_gone);
+    wui_tk_scene scene = {0};
+    assert(wui_tk_scene_reset(&scene, wui_tk_rect2f_make(0, 0, VIEW_W, VIEW_H)) == WUI_TK_OK);
+    assert(wui_tk_scene_add_image_px(&scene, wui_tk_rect2i_make(0, 0, VIEW_W, VIEW_H),
+        p.handle, (wui_tk_rect2f){0}, wui_tk_rgb(255, 255, 255), 0, false) == WUI_TK_OK);
+    wui_tk_gpu_grid_frame frame = { .ui = &scene, .repaint = true };
+    wui_tk_gpu_target_desc target = {0};
+    wui_tk_framebuffer fb = {
+        .size = { VIEW_W, VIEW_H }, .acquire = acquire_grid_target, .acquire_ud = &target,
+    };
+    for (unsigned i = 0; i < 16; i++) {
+        target.metal_layer = [CAMetalLayer layer];
+        fb.drawable = NULL;
+        wui_tk_gpu_grid_status status = wui_tk_gpu_draw_grid_frame(ctx, &fb, NULL, &frame);
+        if (status == WUI_TK_GPU_GRID_DROPPED) {
+            assert(i > 0);
+            break;
+        }
+        assert(status == WUI_TK_GPU_GRID_PRESENTED && fb.drawable == &target);
+    }
+    assert(!fb.drawable);
+
+    /* An unpaced retry waits for a slot rather than dropping the frame. */
+    open_gate_soon(&p);
+    fb.unpaced = true;
+    assert(wui_tk_gpu_draw_grid_frame(ctx, &fb, NULL, &frame) == WUI_TK_GPU_GRID_PRESENTED);
+    assert(fb.drawable == &target);
+    finish_gated_producer(&p);
+    wui_tk_gpu_retire_image(ctx, p.handle);
+    drain_retirements(ctx);
+    wui_tk_scene_destroy(&scene);
+}
+
 static void test_grid_shader_pixels(wui_tk_gpu_context *ctx, id<MTLDevice> dev) {
     /* The red sentinel texels outside the crop must never bleed into it. */
     const uint32_t source[] = { 0xFFFF0000u, 0xFF400000u, 0xFFC00000u, 0xFFFF0000u };
@@ -1277,6 +1336,7 @@ int main(void) {
         dev = (id<MTLDevice>)wui_tk_gpu_native_device(ctx);
         assert(dev != nil);
 
+        test_leading_clipped_triangles(ctx);
         test_external_draw_and_retire(ctx, dev);
         test_external_wait_event(ctx, dev);
         test_external_wait_survives_frames_without_image(ctx, dev);
@@ -1291,6 +1351,7 @@ int main(void) {
     test_host_frames_without_pool(ctx, dev);
 #ifdef WUI_TK_ENABLE_CELL_GRID
     @autoreleasepool {
+        test_grid_slot_pressure(ctx, dev);
         test_grid_shader_pixels(ctx, dev);
         test_metal_sliced_shapes_and_damage(ctx, dev);
         test_metal_damage_group_reorder(ctx, dev);

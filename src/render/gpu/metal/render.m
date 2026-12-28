@@ -2548,6 +2548,12 @@ static inline bool mtl_frect_contains(const float outer[4], const float inner[4]
            outer[2] >= inner[2] && outer[3] >= inner[3];
 }
 
+static inline bool mtl_empty_quad(const struct wui_tk_gpu_glyph_inst *in) {
+    /* Triangles store their second vertex in rect[2..3], not a width and height. */
+    return in->mode != WUI_TK_GPU_MODE_TRIANGLE &&
+           (in->rect[2] <= 0.0f || in->rect[3] <= 0.0f);
+}
+
 /* Optimizes GPU commands on Metal in-place before buffer copy:
  * 1. Clips simple ST_UI glyph/solid commands with narrow scissors in-place so their
  *    scissor widens to canvas_rect and adjacent batches coalesce.
@@ -2898,7 +2904,7 @@ static void mtl_grid_optimize_and_cull(
                 if (cmd->stream == WUI_TK_GPU_ST_UI) {
                     while (cmd->count > 0u) {
                         struct wui_tk_gpu_glyph_inst *in = ui_base + cmd->start;
-                        if (in->rect[2] <= 0.0f || in->rect[3] <= 0.0f) {
+                        if (mtl_empty_quad(in)) {
                             cmd->start++;
                             cmd->count--;
                             continue;
@@ -3144,8 +3150,7 @@ static void mtl_grid_optimize_and_cull(
         if (c.stream == WUI_TK_GPU_ST_UI) {
             while (c.count > 0u) {
                 const struct wui_tk_gpu_glyph_inst *in = ui_base + c.start;
-                if (in->mode != WUI_TK_GPU_MODE_TRIANGLE &&
-                    (in->rect[2] <= 0.0f || in->rect[3] <= 0.0f)) {
+                if (mtl_empty_quad(in)) {
                     c.start++;
                     c.count--;
                 } else {
@@ -3154,8 +3159,7 @@ static void mtl_grid_optimize_and_cull(
             }
             while (c.count > 0u) {
                 const struct wui_tk_gpu_glyph_inst *in = ui_base + (c.start + c.count - 1u);
-                if (in->mode != WUI_TK_GPU_MODE_TRIANGLE &&
-                    (in->rect[2] <= 0.0f || in->rect[3] <= 0.0f)) {
+                if (mtl_empty_quad(in)) {
                     c.count--;
                 } else {
                     break;
@@ -3296,30 +3300,18 @@ static wui_tk_gpu_grid_status mtl_draw_grid_frame(
         return WUI_TK_GPU_GRID_UNUSED;
     }
 
-    /* Acquire a free frame slot without burning ctx->next_serial on drop. If all 4
-     * slots are in flight, wait cleanly for the oldest slot when presenting in a
-     * transaction or unpaced (allow_tearing / !displaySyncEnabled) mode. */
-    id<CAMetalDrawable> drawable = nil;
     uint32_t slot_idx = mtl_try_acquire_free_slot(ctx);
     if (slot_idx == UINT32_MAX) {
-        if (fb->transaction) {
-            slot_idx = mtl_wait_oldest_slot(ctx);
-        } else {
-            const wui_tk_gpu_target_desc *td = (const wui_tk_gpu_target_desc *)fb->drawable;
-            if (!td && fb->acquire) {
-                drawable = mtl_acquire_drawable(ctx, fb);
-                td = (const wui_tk_gpu_target_desc *)fb->drawable;
-                slot_idx = mtl_try_acquire_free_slot(ctx);
-            }
-            if (slot_idx == UINT32_MAX) {
-                bool unpaced = td && (td->allow_tearing ||
-                    (td->metal_layer && !((__bridge CAMetalLayer *)td->metal_layer).displaySyncEnabled));
-                if (!unpaced) {
-                    return WUI_TK_GPU_GRID_DROPPED;
-                }
-                slot_idx = mtl_wait_oldest_slot(ctx);
-            }
+        /* A late acquire can reserve a drawable and start presentation tracking.
+         * Decide whether to wait before calling it, so a paced drop does neither. */
+        const wui_tk_gpu_target_desc *td = fb->drawable;
+        CAMetalLayer *layer = td ? (__bridge CAMetalLayer *)td->metal_layer : nil;
+        bool wait = fb->transaction || fb->unpaced || (td && td->allow_tearing) ||
+            (layer && !layer.displaySyncEnabled);
+        if (!wait) {
+            return WUI_TK_GPU_GRID_DROPPED;
         }
+        slot_idx = mtl_wait_oldest_slot(ctx);
     }
     wui_tk_mtl_frame_slot *slot = &ctx->slots[slot_idx];
 
@@ -3348,9 +3340,7 @@ static wui_tk_gpu_grid_status mtl_draw_grid_frame(
         return WUI_TK_GPU_GRID_UNUSED;
     }
 
-    if (!drawable) {
-        drawable = mtl_acquire_drawable(ctx, fb);
-    }
+    id<CAMetalDrawable> drawable = mtl_acquire_drawable(ctx, fb);
     if (!drawable || !drawable.texture ||
         drawable.texture.width != (NSUInteger)fb->size.x ||
         drawable.texture.height != (NSUInteger)fb->size.y) {

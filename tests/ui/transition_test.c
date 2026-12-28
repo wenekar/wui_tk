@@ -100,6 +100,42 @@ static void box_hover_transition_test(void) {
     wui_tk_scene_destroy(&scene);
 }
 
+static uint64_t blink_tick(wui_tk_widget *widget, uint64_t now_ms) {
+    (void)widget;
+    return now_ms < 1500u ? 1500u : 0u;
+}
+
+/* The last frame of a hover transition must not disarm the next caret blink. */
+static void hover_preserves_tick_deadline_test(void) {
+    static const wui_tk_widget_ops ops = { .name = "caret", .tick = blink_tick };
+    wui_tk_widget caret;
+    wui_tk_widget_init(&caret, &ops, NULL);
+    wui_tk_widget_set_style_identity(&caret, "panel", NULL, "caret");
+    wui_tk_widget_set_event_handler(&caret, quiet_event, NULL);
+
+    wui_tk_css_sheet sheet = {0};
+    ui_test_parse_css(&sheet,
+        ".panel { background: #202020; transition-duration: 100ms; }"
+        ".panel:hover { background: #E0E0E0; }");
+    wui_tk_surface surface = {0};
+    ui_test_show(&surface, &caret, &sheet, wui_tk_vec2i_make(100, 60));
+    wui_tk_surface_tick(&surface, 1000u);
+    wui_tk_surface_prepare(&surface);
+    assert(wui_tk_surface_next_deadline(&surface) == 1500u);
+
+    (void)ui_test_motion(&surface, 10, 10, 1000u);
+    wui_tk_surface_prepare(&surface);
+    uint64_t next = wui_tk_surface_next_deadline(&surface);
+    assert(next > 1000u && next < 1100u);
+    wui_tk_surface_tick(&surface, 1100u);
+    wui_tk_surface_prepare(&surface);
+    assert(wui_tk_surface_next_deadline(&surface) == 1500u);
+
+    wui_tk_surface_tick(&surface, 1500u);
+    assert(wui_tk_surface_next_deadline(&surface) == 0u);
+    ui_test_finish(&surface, &caret, &sheet);
+}
+
 static void box_without_transition_test(void) {
     wui_tk_css_sheet sheet = {0};
     ui_test_parse_css(&sheet,
@@ -213,6 +249,7 @@ static void hover_exit_transparent_preserves_rgb_test(void) {
 
 int main(void) {
     box_hover_transition_test();
+    hover_preserves_tick_deadline_test();
     box_without_transition_test();
     fast_hover_enter_leave_does_not_stick_test();
     hover_exit_transparent_preserves_rgb_test();

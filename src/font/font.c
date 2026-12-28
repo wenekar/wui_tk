@@ -1846,10 +1846,11 @@ typedef struct wui_tk_run_cache_slot {
     uint8_t chain;
 } wui_tk_run_cache_slot;
 
+/* Appending an R8 or RGBA8 bitmap leaves existing rectangles intact. Atlas resets
+ * advance epoch, and each hit returns the current atlas and upload serials. */
 typedef struct wui_tk_run_shape_cache {
     uint64_t epoch;
     uint64_t shape_epoch;
-    uint64_t rgba8_upload_serial;
     uint32_t key_used;
     uint32_t glyph_used;
     uint8_t tags[WUI_TK_RUN_CACHE_SETS][WUI_TK_RUN_CACHE_WAYS];
@@ -1885,11 +1886,9 @@ static uint64_t run_cache_hash(
 }
 
 static void run_cache_reset(
-    wui_tk_run_shape_cache *cache, uint64_t epoch, uint64_t shape_epoch,
-    uint64_t rgba8_upload_serial) {
+    wui_tk_run_shape_cache *cache, uint64_t epoch, uint64_t shape_epoch) {
     cache->epoch = epoch;
     cache->shape_epoch = shape_epoch;
-    cache->rgba8_upload_serial = rgba8_upload_serial;
     cache->key_used = 0u;
     cache->glyph_used = 0u;
     memset(cache->tags, 0, sizeof(cache->tags));
@@ -4305,15 +4304,12 @@ wui_tk_status wui_tk_font_shape_text_run_px(
             if (rcache) {
                 rcache->epoch = sys->epoch;
                 rcache->shape_epoch = sys->shape_epoch;
-                rcache->rgba8_upload_serial = sys->atlas.rgba8_upload_serial;
                 sys->run_cache = rcache;
             }
         }
         if (rcache) {
-            if (rcache->epoch != sys->epoch || rcache->shape_epoch != sys->shape_epoch ||
-                rcache->rgba8_upload_serial != sys->atlas.rgba8_upload_serial) {
-                run_cache_reset(rcache, sys->epoch, sys->shape_epoch,
-                                sys->atlas.rgba8_upload_serial);
+            if (rcache->epoch != sys->epoch || rcache->shape_epoch != sys->shape_epoch) {
+                run_cache_reset(rcache, sys->epoch, sys->shape_epoch);
             }
             rhash = run_cache_hash(chain, rp.desc.size_px, rp.wrap_width, rp.line_height,
                                    rp.icon_y_offset, (const uint8_t *)utf8.data,
@@ -4413,14 +4409,9 @@ wui_tk_status wui_tk_font_shape_text_run_px(
     if (rcache && dropped == 0u && !sys->atlas.overflowed && !had_missing_or_fallback &&
         n <= WUI_TK_RUN_CACHE_MAX_GLYPHS) {
         if (rcache->epoch != sys->epoch || rcache->shape_epoch != sys->shape_epoch ||
-            rcache->rgba8_upload_serial != sys->atlas.rgba8_upload_serial) {
-            run_cache_reset(rcache, sys->epoch, sys->shape_epoch,
-                            sys->atlas.rgba8_upload_serial);
-        }
-        if (rcache->key_used + (uint32_t)utf8.len > WUI_TK_RUN_CACHE_KEY_POOL ||
+            rcache->key_used + (uint32_t)utf8.len > WUI_TK_RUN_CACHE_KEY_POOL ||
             rcache->glyph_used + n > WUI_TK_RUN_CACHE_GLYPH_POOL) {
-            run_cache_reset(rcache, sys->epoch, sys->shape_epoch,
-                            sys->atlas.rgba8_upload_serial);
+            run_cache_reset(rcache, sys->epoch, sys->shape_epoch);
         }
         uint32_t way = WUI_TK_RUN_CACHE_WAYS;
         for (uint32_t w = 0u; w < WUI_TK_RUN_CACHE_WAYS; w++) {

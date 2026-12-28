@@ -1045,8 +1045,59 @@ static void test_present_native_gpu_cancel_and_ui_frame_request(void)
 }
 #endif /* !__APPLE__ */
 
+static uint64_t next_widget_tick(wui_tk_widget *widget, uint64_t now_ms)
+{
+    (void)widget;
+    return now_ms < 1500u ? 1500u : now_ms;
+}
+
+static void test_transition_frame_pacing(void)
+{
+    struct present_fixture f;
+    fixture_init(&f, NULL);
+    f.w->unpaced = true;
+    static const wui_tk_widget_ops ops = { .name = "blink", .tick = next_widget_tick };
+    wui_tk_widget root;
+    wui_tk_widget_init(&root, &ops, NULL);
+    wui_tk_widget_set_class(&root, "idle");
+    wui_tk_css_sheet sheet = {0};
+    assert(wui_tk_css_parse(&sheet, WUI_TK_LIT(
+        ".idle { background: #202020; transition-duration: 100ms; }"
+        ".active { background: #eeeeee; transition-duration: 100ms; }")) == WUI_TK_OK);
+    wui_tk_surface *screen = &f.w->ui.screen;
+    wui_tk_surface_set_sheet(screen, &sheet);
+    assert(wui_tk_surface_set_root(screen, &root));
+    wui_tk_yasl_ui_prepare_frame(f.w, 1000u);
+    wui_tk_surface_prepare(screen);
+    wui_tk_widget_set_class(&root, "active");
+    wui_tk_surface_prepare(screen);
+
+    /* Drawing a scheduled CSS step consumes it. It must not queue another
+     * immediate frame before layout computes the next step. */
+    uint64_t step = wui_tk_surface_next_deadline(screen);
+    assert(step > 1000u && step < 1100u);
+    f.w->natives[0].needs_draw = false;
+    wui_tk_yasl_ui_prepare_frame(f.w, step);
+    assert(!f.w->natives[0].needs_draw);
+    wui_tk_surface_prepare(screen);
+    assert(wui_tk_surface_next_deadline(screen) > step);
+    wui_tk_yasl_ui_prepare_frame(f.w, 1100u);
+    wui_tk_surface_prepare(screen);
+    assert(!f.w->natives[0].needs_draw);
+    assert(wui_tk_surface_next_deadline(screen) == 1500u);
+
+    /* A widget asking for continuous frames still gets one immediately. */
+    wui_tk_yasl_ui_prepare_frame(f.w, 1500u);
+    assert(f.w->natives[0].needs_draw);
+    wui_tk_surface_destroy(screen);
+    wui_tk_widget_destroy(&root);
+    wui_tk_css_sheet_clear(&sheet);
+    fixture_done(&f);
+}
+
 int main(void)
 {
+    test_transition_frame_pacing();
     test_yasl_host_observer();
     test_present_round_trip();
     test_present_token_zero();

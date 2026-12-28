@@ -481,7 +481,6 @@ static void apply_dirty_styles(wui_tk_surface *surface) {
 }
 
 static void animate_styles(wui_tk_surface *surface) {
-    uint64_t previous = surface->impl.anim_deadline;
     uint64_t next = 0u;
     /* Sync only the active hovered and focused ancestor chains rather than
        walking the entire tree; state transitions already clear retired chains. */
@@ -510,15 +509,7 @@ static void animate_styles(wui_tk_surface *surface) {
     if (tooltip) {
         next = sooner(next, wui_tk_widget_animate_style(tooltip, surface->impl.now_ms));
     }
-    if (previous && surface->impl.deadline == previous) {
-        surface->impl.deadline = 0u;
-    }
     surface->impl.anim_deadline = next;
-    if (next && (!surface->impl.deadline ||
-                 surface->impl.deadline <= surface->impl.now_ms ||
-                 next < surface->impl.deadline)) {
-        surface->impl.deadline = next;
-    }
 }
 
 static void prepare_overlays(wui_tk_surface *surface) {
@@ -531,10 +522,6 @@ static void prepare_overlays(wui_tk_surface *surface) {
         }
     }
     apply_overlay_and_tooltip_styles(surface);
-}
-
-static void publish_tooltip_deadline(wui_tk_surface *surface) {
-    surface->impl.deadline = sooner(surface->impl.deadline, wui_tk_surface_tooltip_deadline(surface));
 }
 
 static void invalidate_text(wui_tk_surface *surface) {
@@ -578,7 +565,6 @@ static void prepare(wui_tk_surface *surface) {
         measure_and_layout(surface);
         animate_styles(surface);
         wui_tk_surface_sync_modal(surface);
-        publish_tooltip_deadline(surface);
         return;
     }
     wui_tk_widget_prepare(root);
@@ -590,14 +576,12 @@ static void prepare(wui_tk_surface *surface) {
     if (!root) {
         measure_and_layout(surface);
         animate_styles(surface);
-        publish_tooltip_deadline(surface);
         return;
     }
     measure_and_layout(surface);
     wui_tk_scroll_flush_reveal(surface);
     animate_styles(surface);
     wui_tk_surface_sync_modal(surface);
-    publish_tooltip_deadline(surface);
 }
 
 void wui_tk_surface_prepare(wui_tk_surface *surface) {
@@ -1018,7 +1002,11 @@ wui_tk_cursor wui_tk_surface_cursor(const wui_tk_surface *surface) {
         return WUI_TK_CURSOR_ARROW;
     }
     const wui_tk_widget *w = surface->impl.captured ? surface->impl.captured : surface->impl.hovered;
-    for (; w && wui_tk_widget_visible(w); w = w->parent) {
+    /* A visible widget already has a visible ancestor chain. */
+    if (!wui_tk_widget_visible(w)) {
+        return WUI_TK_CURSOR_ARROW;
+    }
+    for (; w; w = w->parent) {
         wui_tk_cursor c = wui_tk_custom_cursor_at(w, surface->impl.pointer);
         if (c == WUI_TK_CURSOR_AUTO && (w->style.has_flags & WUI_TK_CSS_HAS_CURSOR) != 0u) {
             c = (wui_tk_cursor)w->style.cursor;
@@ -1698,12 +1686,10 @@ bool wui_tk_surface_tick(wui_tk_surface *surface, uint64_t now_ms) {
         wui_tk_widget *overlay = surface->impl.overlays[i - 1u];
         deadline = sooner(deadline, wui_tk_widget_tick(overlay, now_ms));
     }
-    deadline = sooner(deadline, wui_tk_surface_tooltip_tick(surface, now_ms));
-    if (surface->impl.anim_deadline && (!deadline || surface->impl.anim_deadline < deadline)) {
-        deadline = surface->impl.anim_deadline;
-    }
-    surface->impl.deadline = deadline;
-    bool next_frame = surface->impl.deadline && surface->impl.deadline <= now_ms;
+    surface->impl.tick_deadline = deadline;
+    wui_tk_surface_tooltip_tick(surface, now_ms);
+    uint64_t next = wui_tk_surface_next_deadline(surface);
+    bool next_frame = next && next <= now_ms;
     if (next_frame) {
         wui_tk_surface_request_frame(surface);
     }
@@ -1712,7 +1698,13 @@ bool wui_tk_surface_tick(wui_tk_surface *surface, uint64_t now_ms) {
 }
 
 uint64_t wui_tk_surface_next_deadline(const wui_tk_surface *surface) {
-    return surface ? surface->impl.deadline : 0u;
+    if (!surface) {
+        return 0u;
+    }
+    /* A CSS transition or tooltip can finish between ticks. Keep the widget
+     * deadline intact so a later caret blink or autoscroll still runs. */
+    return sooner(sooner(surface->impl.tick_deadline, surface->impl.anim_deadline),
+                  wui_tk_surface_tooltip_deadline(surface));
 }
 
 wui_tk_status wui_tk_surface_build_scene(wui_tk_surface *surface, wui_tk_scene *scene) {

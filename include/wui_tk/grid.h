@@ -31,7 +31,10 @@ typedef struct wui_tk_framebuffer {
     wui_tk_vec2i size;
     bool fresh;
     bool transaction;
-    uint8_t reserved[2];
+    /* Allows Metal to wait for an in-flight frame slot before calling acquire.
+     * Paced targets can drop a busy frame without taking a drawable. */
+    bool unpaced;
+    uint8_t reserved[1];
 } wui_tk_framebuffer;
 
 /* Releases the opaque per-surface renderer history state (row history and GPU

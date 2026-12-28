@@ -772,7 +772,7 @@ void wui_tk_tab_preview_set_managed_anchor(wui_tk_tab_preview *p, bool managed) 
     }
 }
 
-bool wui_tk_tab_preview_sync_anchor(
+static bool sync_anchor(
     wui_tk_tab_preview *p,
     int32_t index,
     wui_tk_rect2i anchor) {
@@ -817,6 +817,18 @@ bool wui_tk_tab_preview_sync_anchor(
     wui_tk_vec2i want = p->state.shown ? card_layout(p, &s).size : (wui_tk_vec2i){0};
     return was_shown != p->state.shown ||
            !wui_tk_vec2i_eq(want, p->widget.measured_size);
+}
+
+bool wui_tk_tab_preview_sync_anchor(
+    wui_tk_tab_preview *p,
+    int32_t index,
+    wui_tk_rect2i anchor) {
+    if (!sync_anchor(p, index, anchor)) {
+        return false;
+    }
+    /* The parent remeasures during this layout pass, so do not request another frame. */
+    wui_tk_widget_forget_measurements(&p->widget);
+    return true;
 }
 
 int32_t wui_tk_tab_preview_image_width(const wui_tk_tab_preview *p, bool dragging) {

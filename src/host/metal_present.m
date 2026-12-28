@@ -390,12 +390,14 @@ wui_tk_grid_result wui_tk_host_metal_draw_grid(
             .refresh_ns = refresh_ns,
             .observer = observer,
         };
+        CAMetalLayer *layer = base_drawable ? (__bridge CAMetalLayer *)base_drawable->metal_layer : nil;
         wui_tk_framebuffer fb = {
             .history = history,
             .drawable = NULL,
             .size = pixels,
             .acquire = acquire_app_metal_drawable,
             .acquire_ud = &state,
+            .unpaced = layer && (base_drawable->allow_tearing || !layer.displaySyncEnabled),
         };
         result = wui_tk_renderer_draw_grid(renderer, &fb, frame);
         if (!result.presented && state.pending_ref) {

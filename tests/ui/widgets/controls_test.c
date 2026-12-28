@@ -393,6 +393,50 @@ static int ripple_circles(struct fixture *f, uint32_t argb,
     return count;
 }
 
+static bool capture_preview_title(
+    void *userdata, int32_t index, int32_t width, int32_t max_height, bool dragging,
+    const char **title, const wui_tk_image_ref **image) {
+    (void)userdata;
+    (void)index;
+    (void)width;
+    (void)max_height;
+    (void)dragging;
+    *title = "Tab";
+    *image = NULL;
+    return true;
+}
+
+static void tab_preview_anchor_remeasure_test(void) {
+    struct fixture f;
+    wui_tk_tab_preview *preview = wui_tk_tab_preview_new(NULL);
+    assert(preview);
+    wui_tk_widget *widget = wui_tk_tab_preview_widget(preview);
+    wui_tk_tab_preview_set_source(preview, &(wui_tk_tab_preview_source){
+        .capture = capture_preview_title,
+    });
+    wui_tk_tab_preview_set_managed_anchor(preview, true);
+    show(&f, widget);
+    wui_tk_rect2i anchor = wui_tk_rect2i_make(0, 0, 80, 20);
+    wui_tk_tab_preview_hover(preview, 0, anchor);
+    (void)wui_tk_surface_tick(&f.surface, 1000u);
+    (void)wui_tk_surface_tick(&f.surface, wui_tk_surface_next_deadline(&f.surface));
+    wui_tk_surface_prepare(&f.surface);
+
+    /* The parent remeasures with the same constraints after synchronizing the anchor. */
+    wui_tk_constraints limits = { .max = wui_tk_surface_viewport(&f.surface) };
+    wui_tk_vec2i shown = wui_tk_widget_measure(widget, limits);
+    assert(shown.x > 0 && shown.y > 0);
+    (void)wui_tk_surface_take_frame_request(&f.surface);
+    assert(wui_tk_tab_preview_sync_anchor(preview, 0, f.root.bounds));
+    assert(ui_test_vec_is(wui_tk_widget_measure(widget, limits), 0, 0));
+    assert(!wui_tk_surface_frame_pending(&f.surface));
+    assert(wui_tk_tab_preview_sync_anchor(preview, 0, anchor));
+    assert(wui_tk_vec2i_eq(wui_tk_widget_measure(widget, limits), shown));
+    assert(wui_tk_tab_preview_sync_anchor(preview, -1, (wui_tk_rect2i){0}));
+    assert(ui_test_vec_is(wui_tk_widget_measure(widget, limits), 0, 0));
+    teardown(&f);
+}
+
 static void tabbar_auxiliary_press_test(void) {
     struct fixture f;
     wui_tk_tabbar tabbar;
@@ -1302,6 +1346,7 @@ static void switch_on_toggle_test(void) {
 int main(void) {
     modal_button_style_test();
     buttons_and_checkboxes_pointer_states_test();
+    tab_preview_anchor_remeasure_test();
     tabbar_auxiliary_press_test();
     tabbar_icons_are_centered_test();
     tabbar_overlapping_ripples_test();

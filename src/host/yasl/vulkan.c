@@ -153,6 +153,7 @@ bool wui_tk_yasl_gpu_draw(
         .drawable = &wv->drawable,
         .size = size,
         .transaction = transaction,
+        .unpaced = wv->drawable.allow_tearing,
     };
     draw(&frame, ud);
     return true;

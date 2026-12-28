@@ -1739,7 +1739,7 @@ typedef struct wui_tk_surface_impl {
     wui_tk_metrics metrics;
     wui_tk_font_session *fonts;
     uint64_t font_epoch;
-    uint64_t deadline;
+    uint64_t tick_deadline;
     uint64_t anim_deadline;
     uint64_t now_ms;
     uint64_t generation;

@@ -1811,10 +1811,10 @@ static bool emit_sliced_rounded_stroke(
             emit_solid(b, r, color, WUI_TK_GPU_BLEND_PREMUL, scissor);
         }
     }
-    /* Four m x m corner quadrants: sample cached corner stroke mask in the glyph
-     * batch when shape mask caching is enabled, eliminating 4 full-box SHAPE draws. */
+    /* Even on backends that draw fills analytically, a shared corner mask keeps
+     * sliced strokes in one batch instead of changing the scissor at each corner. */
     const struct wui_tk_gpu_atlas_entry *mask =
-        (b->cache_shape_masks && m <= 64) ? stroke_mask(b, radius, stroke, m) : NULL;
+        m <= 64 ? stroke_mask(b, radius, stroke, m) : NULL;
     wui_tk_rect2i corners[] = {
         { box.x,     box.y,     m, m },
         { end.x - m, box.y,     m, m },

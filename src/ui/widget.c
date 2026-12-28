@@ -99,7 +99,7 @@ static inline uint32_t leaf_measure_set(const wui_tk_widget *widget) {
     return (uint32_t)(k & (WUI_TK_LEAF_MEASURE_SETS - 1u));
 }
 
-static inline void leaf_measure_invalidate(const wui_tk_widget *widget) {
+void wui_tk_widget_forget_measurements(const wui_tk_widget *widget) {
     uint32_t set = leaf_measure_set(widget);
     for (uint32_t w = 0u; w < WUI_TK_LEAF_MEASURE_WAYS; w++) {
         if (g_leaf_measure_cache[set][w].widget == widget) {
@@ -1055,7 +1055,7 @@ bool wui_tk_widget_add_children(
 }
 
 static void clear_surface(wui_tk_widget *widget, wui_tk_surface *origin) {
-    leaf_measure_invalidate(widget);
+    wui_tk_widget_forget_measurements(widget);
     if (widget->impl.surface == origin) {
         widget->impl.surface = NULL;
     }
@@ -1709,7 +1709,7 @@ void wui_tk_widget_invalidate_flags(wui_tk_widget *widget, uint32_t flags) {
     }
     if ((flags & WUI_TK_WIDGET_INVALIDATE_MEASURE) != 0u) {
         flags |= WUI_TK_WIDGET_INVALIDATE_LAYOUT;
-        leaf_measure_invalidate(widget);
+        wui_tk_widget_forget_measurements(widget);
     }
     uint8_t mask = (uint8_t)(flags & (WUI_TK_WIDGET_INVALIDATE_MEASURE | WUI_TK_WIDGET_INVALIDATE_LAYOUT));
     if ((widget->style.has_flags & WUI_TK_CSS_HAS_TRANSITION_DURATION) != 0u ||
@@ -1754,7 +1754,7 @@ void wui_tk_widget_destroy(wui_tk_widget *widget) {
         return;
     }
     wui_tk_widget_storage_enter();
-    leaf_measure_invalidate(widget);
+    wui_tk_widget_forget_measurements(widget);
     widget->impl.destroyed = true;
     if (widget->parent) {
         (void)wui_tk_widget_remove_child(widget->parent, widget);

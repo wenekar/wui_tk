@@ -109,6 +109,9 @@ struct wui_tk_yasl_ui {
     int menu_inline_from;
     uint32_t menu_shown;
 
+    /* Last cursor the native surface accepted, shared by input and frame updates. */
+    struct yasl_surface *cursor_surface;
+    enum yasl_cursor cursor;
     bool mounted;
     bool pointer_hidden;
     bool replace_key_text;

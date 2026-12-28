@@ -1,5 +1,6 @@
 #include "font/internal/cell_resolver.h"
 #include "render/gpu/grid_build.h"
+#include "scene/spi/shape_math.h"
 #include "wui_tk/font.h"
 #include "wui_tk/grid.h"
 #include "wui_tk/render.h"
@@ -120,6 +121,42 @@ static void test_float_rect_paths_and_gpu_images_build(wui_tk_font_session *font
     puts("PASS: float rect, paths, and GPU images build; rotated gradient falls back cleanly");
 }
 
+static void test_rounded_stroke_batching(void) {
+    const wui_tk_rect2i canvas = { 0, 0, CANVAS_W, CANVAS_H };
+    const int radius = 8;
+    wui_tk_scene scene = {0};
+    for (int row = 0; row < 2; row++) {
+        assert(wui_tk_scene_add_rounded_rect_stroke_px(
+                   &scene, wui_tk_rect2i_make(4, 4 + row * 48, 192, 40), radius, 1,
+                   wui_tk_rgb(58, 76, 110)) == WUI_TK_OK);
+    }
+
+    struct wui_tk_gpu_build b = {0};
+    assert(wui_tk_gpu_build_init(&b));
+    for (int frame = 0; frame < 2; frame++) {
+        assert(wui_tk_gpu_build_scene(&b, &scene, NULL, NULL, wui_tk_rect2i_size(canvas)));
+        assert(b.n_cmds == 1u && wui_tk_rect2i_eq(b.cmds[0].scissor, canvas));
+        assert(b.cmds[0].stream == WUI_TK_GPU_ST_UI && b.cmds[0].count == 16u);
+        assert(b.atlas.n_uploads == (frame == 0 ? 1u : 0u));
+        if (frame == 0) {
+            const struct wui_tk_gpu_upload *u = &b.atlas.uploads[0];
+            assert(u->w == radius && u->h == radius);
+            const uint32_t *mask = (const uint32_t *)(const void *)(b.atlas.stage + u->offset);
+            for (int y = 0; y < radius; y++) {
+                for (int x = 0; x < radius; x++) {
+                    int cov = wui_tk_shape_rrect_ring_cov(
+                        (float)x, (float)y, 0, 0, 192, 40, (float)radius, 1);
+                    assert((int)(mask[y * radius + x] >> 24) == cov);
+                }
+            }
+        }
+        wui_tk_gpu_build_commit(&b);
+    }
+    wui_tk_gpu_build_release(&b);
+    wui_tk_scene_destroy(&scene);
+    puts("PASS: large rounded strokes share a batch and reuse one corner mask");
+}
+
 static void test_text_rows(wui_tk_font_session *fonts) {
     const wui_tk_rect2i box = wui_tk_rect2i_make(4, 9, 40, 16);
     wui_tk_scene scene = {0};
@@ -187,6 +224,7 @@ int main(void) {
     assert(wui_tk_font_instance_default(fonts) != NULL);
     test_scene_kinds_build(fonts);
     test_float_rect_paths_and_gpu_images_build(fonts);
+    test_rounded_stroke_batching();
     test_text_rows(fonts);
     test_pixels_rects_and_pack();
     wui_tk_font_done_session(fonts);
