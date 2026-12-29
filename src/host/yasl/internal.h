@@ -170,9 +170,15 @@ struct wui_tk_yasl_window {
     bool x11;
     /* plan belongs to the next frame of the main surface. */
     bool plan_fresh;
-    /* Input or a state change arrived since the last frame of the main
-     * surface, so the next frame starts at once. */
+    /* Input other than pointer motion and scrolling, or a state change, arrived
+     * since the last frame of the main surface, so the next frame starts at
+     * once. */
     bool input_since_frame;
+    /* The pointer moved or scrolled since the last frame of the main surface.
+     * A mouse can report this many times per refresh, and the display shows
+     * only one of those frames, so a GPU surface paces them like an animation.
+     * A CPU surface already waits for a REFRESH and then draws at once. */
+    bool motion_since_frame;
 
     wui_tk_yasl_pointer pointer;
     uint32_t bg;

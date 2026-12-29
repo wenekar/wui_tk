@@ -242,6 +242,7 @@ static void window_frame_begin(wui_tk_yasl_window *w)
     w->active_plan = w->plan;
     w->plan_fresh = false;
     w->input_since_frame = false;
+    w->motion_since_frame = false;
     w->frame_start_ns = now;
 }
 
@@ -322,8 +323,8 @@ bool wui_tk_yasl_window_defer_refresh(wui_tk_yasl_window *w)
     uint64_t period = interval ? interval : WINDOW_DEFAULT_REFRESH_NS;
     /* A window that drew within two refreshes and saw no input since animates
      * or streams output, so its frame starts just in time for its refresh. */
-    bool continuous = !w->input_since_frame && w->frame_start_ns &&
-                      now - w->frame_start_ns <= 2 * period;
+    bool continuous = !w->input_since_frame && !w->motion_since_frame &&
+                      w->frame_start_ns && now - w->frame_start_ns <= 2 * period;
     wui_tk_host_plan_frame(&w->pacer, now,
                            continuous ? WUI_TK_HOST_FRAME_CONTINUOUS : WUI_TK_HOST_FRAME_ON_DEMAND,
                            w->present_caps, interval, &w->plan);

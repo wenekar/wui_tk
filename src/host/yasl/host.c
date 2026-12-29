@@ -600,7 +600,12 @@ static bool dispatch_event(wui_tk_yasl_host *host, const struct yasl_event *ev)
         }
         break;
     default:
-        w->input_since_frame = true;
+        if (ev->type == YASL_EVENT_SCROLL ||
+            (ev->type == YASL_EVENT_POINTER && ev->action == YASL_POINTER_MOVE)) {
+            w->motion_since_frame = true;
+        } else {
+            w->input_since_frame = true;
+        }
         wui_tk_yasl_window_native_input(w, ev);
         break;
     }

@@ -846,7 +846,40 @@ static void test_present_native_gpu_pacing(void)
     wui_tk_yasl_window_frame_timer_stop(f.w);
     assert(f.w->frame_timer == 0u && !f.w->plan_fresh);
 
-    /* (e) Mid-draw redraw updates w->plan while preserving w->active_plan for hook.prepare(). */
+    /* (e) Pointer motion soon after a frame shares one just-in-time frame. Motion after a pause, a
+     * click, and a key start a frame at once. */
+    const struct yasl_event motion = {
+        .type = YASL_EVENT_POINTER, .surface = f.surface, .action = YASL_POINTER_MOVE,
+    };
+    const struct yasl_event click = {
+        .type = YASL_EVENT_POINTER, .surface = f.surface, .action = YASL_POINTER_DOWN,
+    };
+    seed_continuous_report(&f);
+    fixture_dispatch(&f, motion);
+    wui_tk_yasl_window_redraw(f.w);
+    assert(f.w->frame_timer != 0u && !f.w->natives[0].needs_draw);
+    armed_timer = f.w->frame_timer;
+    fixture_dispatch(&f, motion);
+    wui_tk_yasl_window_redraw(f.w);
+    assert(f.w->frame_timer == armed_timer);
+    fixture_dispatch(&f, key_event(f.surface, YASL_KEY_PRESS));
+    wui_tk_yasl_window_redraw(f.w);
+    assert(f.w->frame_timer == 0u && f.w->natives[0].needs_draw);
+    assert(wait_for_frame(loop, f.w, 50) >= 0);
+    seed_continuous_report(&f);
+    fixture_dispatch(&f, motion);
+    wui_tk_yasl_window_redraw(f.w);
+    assert(f.w->frame_timer != 0u);
+    fixture_dispatch(&f, click);
+    wui_tk_yasl_window_redraw(f.w);
+    assert(f.w->frame_timer == 0u && f.w->natives[0].needs_draw);
+    assert(wait_for_frame(loop, f.w, 50) >= 0);
+    f.w->frame_start_ns = wui_tk_time_now_ns() - 10u * TIMER_REFRESH_NS;
+    fixture_dispatch(&f, motion);
+    wui_tk_yasl_window_redraw(f.w);
+    assert(f.w->frame_timer == 0u && f.w->natives[0].needs_draw);
+    assert(wait_for_frame(loop, f.w, 50) >= 0);
+    /* (f) Mid-draw redraw updates w->plan while preserving w->active_plan for hook.prepare(). */
     wui_tk_host_reset_pacer(&f.w->pacer, TIMER_REFRESH_NS, 0u);
     seed_continuous_report(&f);
     wui_tk_yasl_window_redraw(f.w);
