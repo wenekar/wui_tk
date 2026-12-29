@@ -208,8 +208,8 @@ Place `subprojects/wui_tk.wrap` in the consuming Meson project:
 
 ```ini
 [wrap-git]
-url = https://example.invalid/wui_tk.git
-revision = main
+url = https://github.com/wenekar/wui_tk.git
+revision = v0.1.0-beta
 depth = 1
 
 [provide]
@@ -231,8 +231,8 @@ Use `FetchContent` to consume `wui_tk` targets directly inside a CMake build:
 include(FetchContent)
 FetchContent_Declare(
     wui_tk
-    GIT_REPOSITORY https://example.invalid/wui_tk.git
-    GIT_TAG main
+    GIT_REPOSITORY https://github.com/wenekar/wui_tk.git
+    GIT_TAG v0.1.0-beta
 )
 set(WUI_TK_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(wui_tk)

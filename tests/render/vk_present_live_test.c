@@ -408,8 +408,8 @@ static void target_cases(wui_tk_gpu_context *ctx, wui_tk_gpu_target *t) {
         assert(found_view);
     }
 
-    /* Pre-submit drop paths release the acquired image with vkReleaseSwapchainImagesKHR and
-     * do not rebuild the swapchain when maintenance1 is active. */
+    /* With maintenance1, pre-submit drop paths consume the acquire semaphore with an empty submit
+     * and release the image on the next retire pass without rebuilding the swapchain. */
     for (int kind = 0; kind < 3; kind++) {
         VkSwapchainKHR before = t->sc.swapchain;
         unsigned presents = seen.presents;
@@ -424,10 +424,14 @@ static void target_cases(wui_tk_gpu_context *ctx, wui_tk_gpu_target *t) {
         assert(target_present(t, &scene) == WUI_TK_ERR_IO);
         assert(seen.presents == presents);
         if (ctx->maint1) {
-            assert(seen.releases == releases + 1u);
+            assert(seen.releases == releases);
+            assert(t->sc.deferred_release_mask != 0u);
             assert(!t->needs_rebuild);
             assert(t->sc.swapchain == before);
+            assert(wui_tk_gpu_wait_serial(ctx, wui_tk_gpu_submitted_serial(ctx), UINT64_MAX));
             expect_target_shown(t, &scene, false, "a pre-submit drop");
+            assert(seen.releases == releases + 1u);
+            assert(t->sc.deferred_release_mask == 0u);
         } else {
             assert(t->needs_rebuild);
             expect_target_shown(t, &scene, true, "a pre-submit drop");
@@ -725,7 +729,7 @@ static wui_tk_gpu_grid_status grid_present(struct grid_case *gc, enum grid_kind 
 }
 
 /* Draws one grid frame with a pre-submit fault injected and verifies that maintenance1 releases
- * the acquired image without rebuilding the swapchain. */
+ * the acquired image on the next retire pass without rebuilding the swapchain. */
 static void grid_pre_submit_drop(struct grid_case *gc, enum grid_kind kind, wui_tk_vec2i size,
                                  bool fail_submit) {
     assert(wui_tk_gpu_wait_serial(gc->ctx, wui_tk_gpu_submitted_serial(gc->ctx), UINT64_MAX));
@@ -755,8 +759,10 @@ static void grid_pre_submit_drop(struct grid_case *gc, enum grid_kind kind, wui_
     assert(seen.presents == presents);
     assert(seen.swapchains == swapchains);
     if (gc->ctx->maint1) {
-        assert(seen.releases == releases + 1u);
+        assert(seen.releases == releases);
+        assert(wui_tk_gpu_wait_serial(gc->ctx, wui_tk_gpu_submitted_serial(gc->ctx), UINT64_MAX));
         assert(grid_present(gc, kind, size, NULL) == WUI_TK_GPU_GRID_PRESENTED);
+        assert(seen.releases == releases + 1u);
         assert(seen.swapchains == swapchains);
     } else {
         assert(grid_present(gc, kind, size, NULL) == WUI_TK_GPU_GRID_PRESENTED);

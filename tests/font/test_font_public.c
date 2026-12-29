@@ -5,6 +5,10 @@
  * system; the tests then check that attaching the file's directory adds the family to
  * the family list and that a configured family resolves to the file after the
  * attachment. The Lucide.ttf fixture declares the family "lucide". */
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#  define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "../common/proc_maps.h"
 #include "font_test_helpers.h"
 #include "wui_tk/font.h"
